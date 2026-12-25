@@ -1,6 +1,10 @@
 package query
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
+)
 
 func TestCompareCells(t *testing.T) {
 	// Ascending; equal neighbours share a rank.
@@ -36,7 +40,7 @@ func TestCompareCells(t *testing.T) {
 			}
 		}
 	}
-	if n := testing.AllocsPerRun(10, func() {
+	if n := alloctest.PerRun(10, func() {
 		for i := range cells {
 			for j := range cells {
 				CompareCells(&cells[i], &cells[j])

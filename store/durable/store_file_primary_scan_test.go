@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -253,7 +254,7 @@ func TestFilePrimaryOrderedScanAllocatesZero(t *testing.T) {
 	if err := snapshot.RangeRaw(visit); err != nil {
 		t.Fatal(err)
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		if err := snapshot.RangeRaw(visit); err != nil {
 			panic(err)
 		}
@@ -263,7 +264,7 @@ func TestFilePrimaryOrderedScanAllocatesZero(t *testing.T) {
 	}
 	lower := []byte("primary-key-000000500")
 	upper := []byte("primary-key-000001500")
-	allocs = testing.AllocsPerRun(100, func() {
+	allocs = alloctest.PerRun(100, func() {
 		if err := snapshot.rangePrimaryGraph(
 			lower, upper, nil, visit,
 		); err != nil {
@@ -274,7 +275,7 @@ func TestFilePrimaryOrderedScanAllocatesZero(t *testing.T) {
 		t.Fatalf("ordered primary bounded scan allocations = %g, want 0", allocs)
 	}
 	prefix := []byte("primary-key-000001")
-	allocs = testing.AllocsPerRun(100, func() {
+	allocs = alloctest.PerRun(100, func() {
 		if err := snapshot.RangePrefixRaw(prefix, visit); err != nil {
 			panic(err)
 		}

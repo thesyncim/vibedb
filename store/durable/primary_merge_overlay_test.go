@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -54,7 +55,7 @@ func TestPrimaryOverlayHotPathsZeroAllocs(t *testing.T) {
 	changes := make([]storeio.CompactPrimaryChange, 0, 16)
 	var used [4]uint64
 	used[0] = ^uint64(0)
-	if a := testing.AllocsPerRun(100, func() {
+	if a := alloctest.PerRun(100, func() {
 		if _, ok := overlay.chooseLargeUnindexedSlotWithAdditional(bucket, 13, used); !ok {
 			panic("no slot")
 		}

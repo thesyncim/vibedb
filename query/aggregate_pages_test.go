@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/x/keyhash"
 )
@@ -165,7 +166,7 @@ func TestAggregatePagesReset(t *testing.T) {
 			a.Reset()
 		}
 		fold()
-		if got := testing.AllocsPerRun(30, fold); got != 0 {
+		if got := alloctest.PerRun(30, fold); got != 0 {
 			t.Errorf("%q allocs: %v", clause, got)
 		}
 		e.Release()

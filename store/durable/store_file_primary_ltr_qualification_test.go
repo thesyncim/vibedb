@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
@@ -387,7 +388,7 @@ func primaryLTRWarmLane(
 	// Convert the probe key once, outside the measured closure (borrowed []byte
 	// key; a per-call conversion would break the 0-alloc pin).
 	probe := []byte(keys[0])
-	allocs := testing.AllocsPerRun(1000, func() {
+	allocs := alloctest.PerRun(1000, func() {
 		out, ok, readErr := snapshot.AppendRaw(buffer[:0], probe)
 		if readErr != nil || !ok {
 			panic("warm allocation probe failed")
@@ -459,7 +460,7 @@ func primaryLTRScanLane(
 	// complete qualification artifact.
 	lower := []byte(primaryLTRKey(records / 2))
 	upper := []byte(primaryLTRKey(records/2 + 1))
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		if err := snapshot.rangePrimaryGraph(lower, upper, nil, func(_, _ []byte) error {
 			return nil
 		}); err != nil {

@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -245,7 +246,7 @@ func TestReplicatedSQLSingleFrameZeroAllocs(t *testing.T) {
 	if _, err := DecodeReplicatedSQLResponseInto(dst, &ws); err != nil {
 		t.Fatal(err)
 	}
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		var encErr error
 		dst, encErr = encodeSQLReadCursorInto(dst[:0], cursor, names, MaxReplicatedSQLResultBytes, nil)
 		if encErr != nil {

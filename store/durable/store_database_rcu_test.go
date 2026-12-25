@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestDatabaseRCUZeroAllocsAndStress(t *testing.T) {
@@ -25,7 +27,7 @@ func TestDatabaseRCUZeroAllocsAndStress(t *testing.T) {
 	}
 	// Warm gates: all 0 allocs/run warm.
 	var namesDst [tables]string
-	if a := testing.AllocsPerRun(100, func() {
+	if a := alloctest.PerRun(100, func() {
 		if _, ok := db.Table(names[7]); !ok {
 			t.Fatal("Table miss")
 		}

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -252,7 +253,7 @@ func TestCorrelatedValueWarmParameterizedLoweringAllocatesZero(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := testing.AllocsPerRun(200, func() {
+	if got := alloctest.PerRun(200, func() {
 		if err := statement.lower(args); err != nil {
 			panic(err)
 		}

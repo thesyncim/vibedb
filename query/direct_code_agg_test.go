@@ -5,6 +5,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func refMapGroupBy(codes []uint32, keyValid []uint64, vals []int64, valValid []uint64) []DirectAggResult {
@@ -177,7 +179,7 @@ func TestDirectCodeAggZeroAllocsWarm(t *testing.T) {
 		for range 5 {
 			tc.fn()
 		}
-		if allocs := testing.AllocsPerRun(100, tc.fn); allocs != 0 {
+		if allocs := alloctest.PerRun(100, tc.fn); allocs != 0 {
 			t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
 		}
 	}
@@ -197,7 +199,7 @@ func TestDirectCodeAggZeroAllocsWarm(t *testing.T) {
 		a.AddBatchInt64(hiCodes, hiVals)
 		hiOut = a.EmitInto(hiOut)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		a.Reset()
 		a.AddBatchInt64(hiCodes, hiVals)
 		hiOut = a.EmitInto(hiOut)

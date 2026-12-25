@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func seedAutoSidecarTable(t testing.TB, tbl *Table, rows int) {
@@ -101,7 +103,7 @@ func TestAutoSidecarLifecycleAndFailClosed(t *testing.T) {
 		t.Fatalf("Snapshot.AutoSidecarBundle mismatch: got %p want %p", got, sb)
 	}
 	// Warm lookup must allocate 0 times.
-	if a := testing.AllocsPerRun(50, func() {
+	if a := alloctest.PerRun(50, func() {
 		if snap.AutoSidecarBundle() == nil {
 			t.Fatal("nil AutoSidecarBundle")
 		}

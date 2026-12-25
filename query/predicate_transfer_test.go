@@ -4,6 +4,8 @@ import (
 	"math"
 	"math/rand"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func makeChainRelations(nFact, nDim, hotRange, coldRange int, seed int64) []PTColumnarRelation {
@@ -206,7 +208,7 @@ func TestPredicateTransferZeroAllocsWarm(t *testing.T) {
 	if _, err := PredicateTransfer(rels, edges, 3, &ptScratch); err != nil {
 		t.Fatal(err)
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		if _, err := PredicateTransfer(rels, edges, 3, &ptScratch); err != nil {
 			t.Fatal(err)
 		}
@@ -218,7 +220,7 @@ func TestPredicateTransferZeroAllocsWarm(t *testing.T) {
 	if _, _, err := ExecuteChainJoinCounts(rels, true, &chainScratch); err != nil {
 		t.Fatal(err)
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		if _, _, err := ExecuteChainJoinCounts(rels, true, &chainScratch); err != nil {
 			t.Fatal(err)
 		}

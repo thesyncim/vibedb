@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -461,19 +462,19 @@ func TestLiveComplexDispatchZeroAllocs(t *testing.T) {
 	var expBuf [256]byte
 	info, _ := LiveComplexExplain(&e)
 
-	allocsP2 := testing.AllocsPerRun(200, func() {
+	allocsP2 := alloctest.PerRun(200, func() {
 		_, _ = ExecuteLiveSemiJoinTopK(&e)
 	})
 	if allocsP2 != 0 {
 		t.Fatalf("expected 0 allocs/run warm on ExecuteLiveSemiJoinTopK, got %.2f", allocsP2)
 	}
-	allocsP3 := testing.AllocsPerRun(200, func() {
+	allocsP3 := alloctest.PerRun(200, func() {
 		_, _, _ = ExecuteLiveLateralPK(&e)
 	})
 	if allocsP3 != 0 {
 		t.Fatalf("expected 0 allocs/run warm on ExecuteLiveLateralPK, got %.2f", allocsP3)
 	}
-	allocsExp := testing.AllocsPerRun(200, func() {
+	allocsExp := alloctest.PerRun(200, func() {
 		_ = AppendLiveComplexExplainInto(expBuf[:0], info)
 	})
 	if allocsExp != 0 {

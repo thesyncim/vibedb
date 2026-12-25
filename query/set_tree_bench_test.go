@@ -1,6 +1,10 @@
 package query
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
+)
 
 type setTreeBenchmarkSource struct{ cells []Cell }
 
@@ -163,7 +167,7 @@ func TestSetTreeExecutorWarmExecutionAllocations(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantRows := result.Rows()
-	allocations := testing.AllocsPerRun(100, func() {
+	allocations := alloctest.PerRun(100, func() {
 		result, err = executor.Run(plan, program, SetTreeOptions{})
 	})
 	if err != nil || result.Rows() != wantRows {
@@ -192,7 +196,7 @@ func TestSetTreeBuilderAndIntegratedExecutionWarmAllocations(t *testing.T) {
 	}
 	wantRows := result.Rows()
 
-	builderAllocs := testing.AllocsPerRun(100, func() {
+	builderAllocs := alloctest.PerRun(100, func() {
 		plan, err = builder.BuildChain(specs, operations)
 	})
 	if err != nil {
@@ -202,7 +206,7 @@ func TestSetTreeBuilderAndIntegratedExecutionWarmAllocations(t *testing.T) {
 		t.Fatalf("warmed BuildChain allocations = %.2f, want 0", builderAllocs)
 	}
 
-	integratedAllocs := testing.AllocsPerRun(100, func() {
+	integratedAllocs := alloctest.PerRun(100, func() {
 		plan, err = builder.BuildChain(specs, operations)
 		if err == nil {
 			result, err = executor.Run(plan, program, SetTreeOptions{})

@@ -6,6 +6,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 )
@@ -126,7 +127,7 @@ func TestFileSnapshotOrderedIndexRangeTracksOverlayAndReopen(t *testing.T) {
 	if err != nil || !bounded || durableRangeMaskRows(masks) != 4 {
 		t.Fatalf("warm range = (%+v,%v,%v)", masks, bounded, err)
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		var runErr error
 		masks, bounded, runErr = current.AppendIndexRangeCandidateMasksInto(
 			masks[:0], &workspace, "score", span,

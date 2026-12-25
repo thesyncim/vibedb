@@ -1478,7 +1478,7 @@ func compareNumberToInt(raw []byte, v int64) int {
 	if negative {
 		digits = raw[1:]
 	}
-	// The exponent moves the point. One of over 18 digits is beyond any int64
+	// The exponent moves the point. One past a million is beyond any int64
 	// however far the digits themselves reach.
 	point := 0
 	if at := bytes.IndexAny(digits, "eE"); at >= 0 {
@@ -1489,7 +1489,7 @@ func compareNumberToInt(raw []byte, v int64) int {
 			exponent = exponent[1:]
 		}
 		for _, c := range exponent {
-			point = min(point*10+int(c-'0'), 1e18)
+			point = min(point*10+int(c-'0'), 1<<20)
 		}
 		if down {
 			point = -point

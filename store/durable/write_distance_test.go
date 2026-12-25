@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/store"
@@ -79,7 +80,7 @@ func TestFieldDeltaOverlayHitZeroLeaseVRT1AndZeroAllocs(t *testing.T) {
 	}
 
 	// Warm zero-alloc gates on the overlay-hit zero-lease VRT1 fast path.
-	singleAllocs := testing.AllocsPerRun(50, func() {
+	singleAllocs := alloctest.PerRun(50, func() {
 		h, upd, err := tbl.UpdateJSONIntFieldDirect(keys[4], fieldVal, FieldDeltaAddInt64, 1)
 		if !h || !upd || err != nil {
 			t.Fatalf("alloc gate single: h=%v upd=%v err=%v", h, upd, err)
@@ -92,7 +93,7 @@ func TestFieldDeltaOverlayHitZeroLeaseVRT1AndZeroAllocs(t *testing.T) {
 		{Key: keys[5], FieldKey: fieldVal, Op: FieldDeltaAddInt64, Operand: 1},
 		{Key: keys[6], FieldKey: fieldVal, Op: FieldDeltaAddInt64, Operand: 2},
 	}
-	batchAllocs := testing.AllocsPerRun(50, func() {
+	batchAllocs := alloctest.PerRun(50, func() {
 		if err := tbl.UpdateJSONIntFieldDirectBatch(batchOps); err != nil {
 			t.Fatalf("alloc gate batch: %v", err)
 		}

@@ -7,6 +7,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -744,7 +745,7 @@ func TestSetStatementAdversarialTreeWarmReuseAllocations(t *testing.T) {
 			parent.Result.RowCount, frame.intermediate.used, runErr)
 	}
 	wantRows := parent.Result.RowCount
-	allocations := testing.AllocsPerRun(100, run)
+	allocations := alloctest.PerRun(100, run)
 	if runErr != nil || parent.Result.RowCount != wantRows || frame.intermediate.used != 0 {
 		t.Fatalf("warmed rows=%d/%d bytes=%d err=%v",
 			parent.Result.RowCount, wantRows, frame.intermediate.used, runErr)

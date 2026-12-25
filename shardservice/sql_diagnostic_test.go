@@ -10,6 +10,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/query"
@@ -178,7 +179,7 @@ func TestLegacyResponsesKeepExactWireAndLayout(t *testing.T) {
 	}
 
 	completion := CompletionResponse(1)
-	if allocations := testing.AllocsPerRun(1000, func() {
+	if allocations := alloctest.PerRun(1000, func() {
 		if err := EncodeResponse(io.Discard, completion); err != nil {
 			panic(err)
 		}

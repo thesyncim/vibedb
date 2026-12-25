@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/tin"
 )
 
@@ -431,13 +432,13 @@ func TestTinBuildHandleWarmZeroAlloc(t *testing.T) {
 		out, _ = b.Score(q, 10, &scratch, out[:0])
 		ids, _ = b.Match(q, &scratch, ids[:0])
 		_, _ = b.RefreshScoreStats(q, &st, &scratch)
-		if n := testing.AllocsPerRun(50, func() { out, _ = b.Score(q, 10, &scratch, out[:0]) }); n != 0 {
+		if n := alloctest.PerRun(50, func() { out, _ = b.Score(q, 10, &scratch, out[:0]) }); n != 0 {
 			t.Errorf("%s: Score %v allocs/op, want 0", label, n)
 		}
-		if n := testing.AllocsPerRun(50, func() { ids, _ = b.Match(q, &scratch, ids[:0]) }); n != 0 {
+		if n := alloctest.PerRun(50, func() { ids, _ = b.Match(q, &scratch, ids[:0]) }); n != 0 {
 			t.Errorf("%s: Match %v allocs/op, want 0", label, n)
 		}
-		if n := testing.AllocsPerRun(50, func() { _, _ = b.RefreshScoreStats(q, &st, &scratch) }); n != 0 {
+		if n := alloctest.PerRun(50, func() { _, _ = b.RefreshScoreStats(q, &st, &scratch) }); n != 0 {
 			t.Errorf("%s: RefreshScoreStats %v allocs/op, want 0", label, n)
 		}
 	}
@@ -524,7 +525,7 @@ func TestTinExclusiveSnapshotRebind(t *testing.T) {
 		}
 	}
 	run()
-	if n := testing.AllocsPerRun(100, run); n != 0 {
+	if n := alloctest.PerRun(100, run); n != 0 {
 		t.Errorf("exclusive snapshot took %v allocs", n)
 	}
 	mustPut(t, c, "doc-00077", layeredDoc(77, 5))

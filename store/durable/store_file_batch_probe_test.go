@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func openBatchProbeTestTable(tb testing.TB, name string, n int) (*Table, [][]byte, [][]byte) {
@@ -179,7 +181,7 @@ func TestBatchProbeWarmZeroAllocs(t *testing.T) {
 		t.Fatalf("warmup: %v", err)
 	}
 
-	allocs := testing.AllocsPerRun(20, func() {
+	allocs := alloctest.PerRun(20, func() {
 		if err := snap.BatchProbeProjectedInto(probeKeys, projKeys, dst, foundOut, projOut, &sc); err != nil {
 			t.Fatalf("BatchProbeProjectedInto: %v", err)
 		}
@@ -193,7 +195,7 @@ func TestBatchProbeWarmZeroAllocs(t *testing.T) {
 	rawBuf, _, _ = bs.ProbeRaw(keys[0], rawBuf[:0])
 	bs.End()
 
-	rawAllocs := testing.AllocsPerRun(20, func() {
+	rawAllocs := alloctest.PerRun(20, func() {
 		s := snap.BeginBatchProbe(&sc)
 		for _, k := range probeKeys {
 			var ok bool

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/hnsw"
 	"github.com/thesyncim/vibedb/internal/hybrid"
 	"github.com/thesyncim/vibedb/internal/pgfts"
@@ -356,7 +357,7 @@ func TestMultiModalPlannerRegimeSelection(t *testing.T) {
 			t.Fatalf("%s: got %s, want %s (costs: bsi=%.1f ivf=%.1f hybrid=%.1f graph=%.1f)",
 				tc.name, got.Strategy, tc.want, got.CostBSIPre, got.CostIVFPost, got.CostHybridFuse, got.CostGraphFirst)
 		}
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			_ = PlanMultiModal(tc.spec, params)
 		})
 		if allocs != 0 {
@@ -607,7 +608,7 @@ func TestMultiModalWarmZeroAllocs(t *testing.T) {
 	}
 	for _, tc := range checks {
 		tc.fn() // warm
-		allocs := testing.AllocsPerRun(50, tc.fn)
+		allocs := alloctest.PerRun(50, tc.fn)
 		if allocs != 0 {
 			t.Fatalf("%s allocated %.2f times/run warm, want 0.00", tc.name, allocs)
 		}
@@ -822,7 +823,7 @@ func TestMultiModalPlannerVVR1ZeroAllocs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		if _, _, err := exec.ExecuteInto(q, sc); err != nil {
 			t.Fatal(err)
 		}

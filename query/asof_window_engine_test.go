@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sort"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func bruteASOFJoin(leftPart []uint64, leftTS []int64, rightPart []uint64, rightTS []int64, dir ASOFDirection, tol int64) []int32 {
@@ -279,7 +281,7 @@ func TestASOFWindowEngineZeroAllocsWarm(t *testing.T) {
 		for range 5 {
 			tc.fn()
 		}
-		if allocs := testing.AllocsPerRun(100, tc.fn); allocs != 0 {
+		if allocs := alloctest.PerRun(100, tc.fn); allocs != 0 {
 			t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
 		}
 	}

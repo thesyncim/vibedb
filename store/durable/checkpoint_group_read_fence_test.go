@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 // readFenceGroup is a two-member checkpoint group in one of the two replicated
@@ -282,14 +284,14 @@ func TestCheckpointGroupCurrentReadsAllocationFree(t *testing.T) {
 				t.Fatal(err)
 			}
 			syncs := f.syncs()
-			if allocs := testing.AllocsPerRun(100, func() {
+			if allocs := alloctest.PerRun(100, func() {
 				if _, _, err := f.user.AppendRaw(point[:0], key); err != nil {
 					t.Fatal(err)
 				}
 			}); allocs != 0 {
 				t.Fatalf("point read allocated %.1f times per run", allocs)
 			}
-			if allocs := testing.AllocsPerRun(20, func() {
+			if allocs := alloctest.PerRun(20, func() {
 				if scratch, err = f.user.RangeRawCurrentBuffer(scratch, visit); err != nil {
 					t.Fatal(err)
 				}

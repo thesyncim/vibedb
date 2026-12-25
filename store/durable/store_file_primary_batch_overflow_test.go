@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -685,7 +686,7 @@ func TestBatchOverflowExtentByteBoundMatchesAdversarialOracle(t *testing.T) {
 			t.Fatalf("%d shortest keys cost %d, literal enumeration %d", count, got, want)
 		}
 	}
-	if allocations := testing.AllocsPerRun(1_000, func() {
+	if allocations := alloctest.PerRun(1_000, func() {
 		if fileStoreBatchOverflowExtentBytes(
 			64, 256, 512, 4<<20, 20<<20, 4096, 64<<10,
 		) == 0 {
@@ -750,7 +751,7 @@ func TestOverlayPhysicalDirtyWindowSaturatesAndFitsSuffix(t *testing.T) {
 	if dirty == 0 || physical > budget || physical+pageSize <= budget {
 		t.Fatalf("dirty=%d buckets=%d physical=%d budget=%d", dirty, buckets, physical, budget)
 	}
-	if allocations := testing.AllocsPerRun(1_000, func() {
+	if allocations := alloctest.PerRun(1_000, func() {
 		if fileStoreOverlayPhysicalDirtyBytes(
 			math.MaxUint64, budget-pointSuffix, fixed, minimum,
 			parentDelta, bucketLimit, pageSize,

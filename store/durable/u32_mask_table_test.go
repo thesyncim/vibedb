@@ -4,6 +4,8 @@ import (
 	"math"
 	"runtime"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestU32MaskTableEdgeCasesAndZeroAllocs(t *testing.T) {
@@ -28,7 +30,7 @@ func TestU32MaskTableEdgeCasesAndZeroAllocs(t *testing.T) {
 		t.Fatal("absent key found")
 	}
 	// Stack-backed warm ops must allocate zero.
-	if allocs := testing.AllocsPerRun(1000, func() {
+	if allocs := alloctest.PerRun(1000, func() {
 		tbl.initStack(stack[:])
 		tbl.or(0, 1)
 		tbl.or(42, 2)

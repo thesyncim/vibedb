@@ -156,8 +156,15 @@ SELECT sku, qty FROM v_active_inv ORDER BY sku
 X	14
 Z	7
 
-statement ok
+statement error cannot change name of view column "qty" to "doubled"
 CREATE OR REPLACE VIEW v_active_inv AS
+SELECT sku, qty * 2 AS doubled FROM inv_target WHERE qty >= 10
+
+statement ok
+DROP VIEW v_active_inv
+
+statement ok
+CREATE VIEW v_active_inv AS
 SELECT sku, qty * 2 AS doubled FROM inv_target WHERE qty >= 10
 
 query TI

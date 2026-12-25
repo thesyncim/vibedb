@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -584,7 +585,7 @@ func TestSQLMultipleCorrelatedExistsComposeWithoutFanOutOrWarmAllocations(t *tes
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(200, run); allocs != 0 {
+	if allocs := alloctest.PerRun(200, run); allocs != 0 {
 		t.Fatalf("warmed two-predicate decorrelation allocated %.2f times, want zero", allocs)
 	}
 }
@@ -874,7 +875,7 @@ func TestSQLCorrelatedExistsWarmExecutionIsAllocationFree(t *testing.T) {
 	}
 	run()
 	run()
-	if got := testing.AllocsPerRun(100, run); got != 0 {
+	if got := alloctest.PerRun(100, run); got != 0 {
 		t.Fatalf("warmed correlated EXISTS allocations = %.2f, want 0", got)
 	}
 }

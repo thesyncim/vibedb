@@ -5,6 +5,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func refNestedLoopJoin(build, probe []AdaptiveJoinTuple) []AdaptiveJoinPair {
@@ -201,7 +203,7 @@ func TestAdaptiveJoinExecZeroAllocsWarm(t *testing.T) {
 				_ = exec.Finish()
 			}
 			run()
-			allocs := testing.AllocsPerRun(50, run)
+			allocs := alloctest.PerRun(50, run)
 			if allocs != 0 {
 				t.Fatalf("%s allocated %.2f allocs/run, want 0.00", tc.name, allocs)
 			}

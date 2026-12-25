@@ -4,6 +4,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func bruteForceAntiJoin(op AntiJoinOp, lhs, rhs AntiJoinRelation) []uint32 {
@@ -428,7 +430,7 @@ func TestAntiJoinAndOrUnionTopKZeroAllocsWarm(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if a := testing.AllocsPerRun(50, func() {
+		if a := alloctest.PerRun(50, func() {
 			dst, _, err = EvalAntiJoinInto(dst[:0], op, l, r, &ajSc)
 			if err != nil {
 				panic(err)
@@ -461,7 +463,7 @@ func TestAntiJoinAndOrUnionTopKZeroAllocsWarm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a := testing.AllocsPerRun(50, func() {
+	if a := alloctest.PerRun(50, func() {
 		out, _, err = EvalOrUnionTopKInto(out[:0], e, m, req, &scIdx)
 		if err != nil {
 			panic(err)
@@ -474,7 +476,7 @@ func TestAntiJoinAndOrUnionTopKZeroAllocsWarm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a := testing.AllocsPerRun(50, func() {
+	if a := alloctest.PerRun(50, func() {
 		out, _, err = EvalOrUnionTopKInto(out[:0], eNoOrder, m, req, &scScan)
 		if err != nil {
 			panic(err)

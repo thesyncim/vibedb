@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func tableFunctionRows(t *testing.T, sql string, args []any, rows ...string) []string {
@@ -284,7 +286,7 @@ func TestSQLUnnestWarmZeroAlloc(t *testing.T) {
 			}
 		}
 		run()
-		if allocs := testing.AllocsPerRun(50, run); allocs != 0 {
+		if allocs := alloctest.PerRun(50, run); allocs != 0 {
 			t.Errorf("%s: warm run allocated %.2f/run", tc.sql, allocs)
 		}
 		exec.Release()

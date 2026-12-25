@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/exprjit"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -158,12 +159,12 @@ func TestVecPipelineExprJITParityExplainAndZeroAllocs(t *testing.T) {
 	}
 
 	// Warm 0.00 allocs/run gates.
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		_, _ = aggPlan.ExecuteJITColumnsInto(&aggCols, &sc)
 	}); a != 0 {
 		t.Fatalf("ExecuteJITColumnsInto aggSQL allocs=%v want 0", a)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		_, _ = aggPlan.ExecuteBatchesInto(batches, &sc)
 	}); a != 0 {
 		t.Fatalf("ExecuteBatchesInto aggSQL allocs=%v want 0", a)
@@ -236,7 +237,7 @@ func TestVecPipelineExprJITParityExplainAndZeroAllocs(t *testing.T) {
 			t.Fatalf("group %d mismatch: got=(%d,%d) want=(%d,%d)", g, gotGrp.GroupSums[g], gotGrp.GroupCounts[g], wantGSum[g], wantGCnt[g])
 		}
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		_, _ = grpPlan.ExecuteJITColumnsInto(&grpCols, &sc)
 	}); a != 0 {
 		t.Fatalf("ExecuteJITColumnsInto grpSQL allocs=%v want 0", a)
@@ -295,7 +296,7 @@ func TestVecPipelineExprJITParityExplainAndZeroAllocs(t *testing.T) {
 	if gotScan.Eval.Count != wantScan {
 		t.Fatalf("scanSQL count mismatch: got=%d want=%d", gotScan.Eval.Count, wantScan)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		_, _ = scanPlan.ExecuteJITColumnsInto(&scanCols, &sc)
 	}); a != 0 {
 		t.Fatalf("ExecuteJITColumnsInto scanSQL allocs=%v want 0", a)
@@ -399,7 +400,7 @@ func TestVecPipelineExprJITParityExplainAndZeroAllocs(t *testing.T) {
 	if gotMath.Eval.Sum != wantMathSum {
 		t.Fatalf("mathSQL mismatch: got=%d want=%d", gotMath.Eval.Sum, wantMathSum)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		_, _ = mathPlan.ExecuteJITColumnsInto(&mathCols, &sc)
 	}); a != 0 {
 		t.Fatalf("ExecuteJITColumnsInto mathSQL allocs=%v want 0", a)
@@ -472,7 +473,7 @@ func TestVecPipelineExprJITParityExplainAndZeroAllocs(t *testing.T) {
 				wCnt[g], wSum[g], wMin[g], wMax[g])
 		}
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		_, _ = grpMMPlan.ExecuteJITColumnsInto(&grpMMCols, &sc)
 	}); a != 0 {
 		t.Fatalf("ExecuteJITColumnsInto grpMMSQL allocs=%v want 0", a)
@@ -511,7 +512,7 @@ func TestVecPipelineExprJITParityExplainAndZeroAllocs(t *testing.T) {
 	if gotNeon.Eval.Sum != wantNeon {
 		t.Fatalf("neonSQL mismatch: got=%d want=%d", gotNeon.Eval.Sum, wantNeon)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		_, _ = neonPlan.ExecuteJITColumnsInto(&neonCols, &sc)
 	}); a != 0 {
 		t.Fatalf("ExecuteJITColumnsInto neonSQL allocs=%v want 0", a)
@@ -859,28 +860,28 @@ func TestVecPipelineJITInBitsetZoneSkipPackedF64SemiJoin(t *testing.T) {
 	if err != nil || pRes.Count != wantPCnt || pRes.Sum != wantPSum {
 		t.Fatalf("EvalPacked(native=%v) got (%d,%d) want (%d,%d) err=%v", pNative, pRes.Count, pRes.Sum, wantPCnt, wantPSum, err)
 	}
-	if a := testing.AllocsPerRun(50, func() {
+	if a := alloctest.PerRun(50, func() {
 		if _, err := eng.EvalPacked(pq, pc, n, 0, nil, &pRes); err != nil {
 			panic(err)
 		}
 	}); a != 0 {
 		t.Fatalf("EvalPacked warm allocs=%.2f want 0", a)
 	}
-	if a := testing.AllocsPerRun(50, func() {
+	if a := alloctest.PerRun(50, func() {
 		if _, _, err := eng.EvalTPCHQ6F64(extF, discF); err != nil {
 			panic(err)
 		}
 	}); a != 0 {
 		t.Fatalf("EvalTPCHQ6F64 warm allocs=%.2f want 0", a)
 	}
-	if a := testing.AllocsPerRun(50, func() {
+	if a := alloctest.PerRun(50, func() {
 		if _, err := eng.EvalInBitset64Count(colI, 0, mask); err != nil {
 			panic(err)
 		}
 	}); a != 0 {
 		t.Fatalf("EvalInBitset64Count warm allocs=%.2f want 0", a)
 	}
-	if a := testing.AllocsPerRun(50, func() {
+	if a := alloctest.PerRun(50, func() {
 		if _, _, err := eng.EvalSemiJoinSum(colI, valsI, bs, 64); err != nil {
 			panic(err)
 		}

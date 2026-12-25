@@ -1,6 +1,10 @@
 package query
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
+)
 
 func TestPointerFromDottedEscaping(t *testing.T) {
 	tests := []struct {
@@ -18,7 +22,7 @@ func TestPointerFromDottedEscaping(t *testing.T) {
 			t.Fatalf("pointerFromDotted(%q) = %q, want %q", tc.spec, got, tc.want)
 		}
 	}
-	if allocs := testing.AllocsPerRun(200, func() {
+	if allocs := alloctest.PerRun(200, func() {
 		if got := pointerFromDotted("a~b.c/d.e~1f"); got != "/a~0b/c~1d/e~01f" {
 			panic(got)
 		}

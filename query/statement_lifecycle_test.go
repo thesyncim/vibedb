@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestSQLStatementRecoversAfterRejectedBinding(t *testing.T) {
@@ -118,7 +120,7 @@ func TestSQLStatementAcceptsPointerShapedZeroCopyBindings(t *testing.T) {
 			}
 		}
 		run()
-		if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+		if allocs := alloctest.PerRun(100, run); allocs != 0 {
 			t.Fatalf("warm pointer-shaped binding allocated %.2f times, want zero", allocs)
 		}
 	})

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestFileSnapshotIntoWarmedLoopDoesNotAllocate(t *testing.T) {
@@ -28,7 +30,7 @@ func TestFileSnapshotIntoWarmedLoopDoesNotAllocate(t *testing.T) {
 	if err := snapshot.Close(); err != nil {
 		t.Fatal(err)
 	}
-	allocations := testing.AllocsPerRun(1_000, func() {
+	allocations := alloctest.PerRun(1_000, func() {
 		if runErr := collection.SnapshotInto(&snapshot); runErr != nil {
 			panic(runErr)
 		}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -266,7 +267,7 @@ func TestSQLExistsScalarWarmZeroAlloc(t *testing.T) {
 			}
 		}
 		run()
-		if allocs := testing.AllocsPerRun(20, run); allocs != 0 {
+		if allocs := alloctest.PerRun(20, run); allocs != 0 {
 			t.Errorf("%s: warm allocs = %v, want 0", source, allocs)
 		}
 		exec.Release()

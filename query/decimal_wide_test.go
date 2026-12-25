@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/filterterm"
 )
 
@@ -146,14 +147,14 @@ func TestWideDecimalHotPathsAllocateZero(t *testing.T) {
 	exponent := []byte("1e" + strings.Repeat("9", 256))
 	adjusted := []byte("10e" + strings.Repeat("9", 256))
 
-	if got := testing.AllocsPerRun(1_000, func() {
+	if got := alloctest.PerRun(1_000, func() {
 		wideDecimalBenchmarkSink = filterterm.CompareValidatedJSONNumbers(exponent, adjusted)
 	}); got != 0 {
 		t.Fatalf("wide compare allocated %.2f times per call", got)
 	}
 
 	key := make([]byte, 0, len(adjusted)+32)
-	if got := testing.AllocsPerRun(1_000, func() {
+	if got := alloctest.PerRun(1_000, func() {
 		key = appendNumberKey(key[:0], adjusted)
 		wideDecimalBenchmarkSink = len(key)
 	}); got != 0 {

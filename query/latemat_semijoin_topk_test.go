@@ -5,6 +5,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 // naiveJoinedRow materializes full row state upfront to serve as an exact SQL
@@ -455,7 +457,7 @@ func TestLateMatSemiJoinTopKZeroAllocs(t *testing.T) {
 	}
 	// Warm scratch.
 	_ = LookupAndLateMatSemiJoinTopK(entities, idx, 42, qNoDup, &sc)
-	allocs := testing.AllocsPerRun(200, func() {
+	allocs := alloctest.PerRun(200, func() {
 		res := LookupAndLateMatSemiJoinTopK(entities, idx, 42, qNoDup, &sc)
 		if len(res) != 30 {
 			t.Fatalf("unexpected len %d", len(res))
@@ -470,7 +472,7 @@ func TestLateMatSemiJoinTopKZeroAllocs(t *testing.T) {
 	qDedup.RequiredAttrPairs = []AttrPair{{Key: 1, Val: 1}}
 	qDedup.Offset = 5
 	_ = LookupAndLateMatSemiJoinTopK(entities, idx, 42, qDedup, &sc)
-	allocsDedup := testing.AllocsPerRun(200, func() {
+	allocsDedup := alloctest.PerRun(200, func() {
 		_ = LookupAndLateMatSemiJoinTopK(entities, idx, 42, qDedup, &sc)
 	})
 	if allocsDedup != 0 {

@@ -8,6 +8,8 @@ import (
 	"time"
 
 	vibejson "github.com/thesyncim/vibejson"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 // TestFilePrimaryReadEpochAllocatesZero pins the complete epoch-protected
@@ -29,7 +31,7 @@ func TestFilePrimaryReadEpochAllocatesZero(t *testing.T) {
 	if _, ok, err := collection.AppendRaw(buffer[:0], target); err != nil || !ok {
 		t.Fatalf("warm AppendRaw = %v,%v", ok, err)
 	}
-	allocs := testing.AllocsPerRun(1_000, func() {
+	allocs := alloctest.PerRun(1_000, func() {
 		out, ok, err := collection.AppendRaw(buffer[:0], target)
 		if err != nil || !ok {
 			panic("epoch AppendRaw failed")

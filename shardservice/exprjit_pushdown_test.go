@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/exprjit"
 )
 
@@ -187,7 +188,7 @@ func TestShardExprJITPushdownParityAndSecurity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a := testing.AllocsPerRun(100, func() {
+	if a := alloctest.PerRun(100, func() {
 		var e error
 		outBuf, _, e = exec.ExecuteIRInto(outBuf[:0], scalarIR, &shards[0])
 		if e != nil {
@@ -197,7 +198,7 @@ func TestShardExprJITPushdownParityAndSecurity(t *testing.T) {
 		t.Fatalf("ExecuteIRInto(scalar) warm allocs: got %.2f, want 0", a)
 	}
 	var msa MergedScalarAgg
-	if a := testing.AllocsPerRun(100, func() {
+	if a := alloctest.PerRun(100, func() {
 		msa = MergedScalarAgg{}
 		if e := MergePartialAggInto(&msa, outBuf); e != nil {
 			panic(e)

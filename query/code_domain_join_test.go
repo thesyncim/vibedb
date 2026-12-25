@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestCodeDomainJoinZeroUnsafe(t *testing.T) {
@@ -224,7 +226,7 @@ func TestCodeDomainJoinZeroAllocsWarm(t *testing.T) {
 		{"DictJoinGroupBySumCount", func() { _ = DictJoinGroupBySumCount(&bCol, &pCol, pMeas, nil, &cm, &sc) }},
 	}
 	for _, tc := range checks {
-		if allocs := testing.AllocsPerRun(50, tc.fn); allocs != 0 {
+		if allocs := alloctest.PerRun(50, tc.fn); allocs != 0 {
 			t.Fatalf("%s warm allocs=%.2f, want 0.00", tc.name, allocs)
 		}
 	}

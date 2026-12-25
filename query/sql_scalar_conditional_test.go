@@ -3,6 +3,8 @@ package query
 import (
 	"errors"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestScalarConditionalWarmExecutionAndFailureRecovery(t *testing.T) {
@@ -32,7 +34,7 @@ func TestScalarConditionalWarmExecutionAndFailureRecovery(t *testing.T) {
 	}
 	run()
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("conditional warm execution allocated %v times", allocs)
 	}
 	bad := FromSegment(mustSegment(t, `{"id":1,"n":{},"name":"a"}`))

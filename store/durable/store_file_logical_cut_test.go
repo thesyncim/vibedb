@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestFileLogicalCutEncodingBoundaries(t *testing.T) {
@@ -344,7 +346,7 @@ func TestPackedLogicalCutWarmedPointMutationsAllocateNothing(t *testing.T) {
 	if created, err := collection.Put(key, values[1]); err != nil || created {
 		t.Fatalf("warm replacement = %v,%v", created, err)
 	}
-	replaceAllocs := testing.AllocsPerRun(100, func() {
+	replaceAllocs := alloctest.PerRun(100, func() {
 		flip ^= 1
 		if created, err := collection.Put(key, values[flip]); err != nil || created {
 			panic("packed replacement failed")
@@ -356,7 +358,7 @@ func TestPackedLogicalCutWarmedPointMutationsAllocateNothing(t *testing.T) {
 	if err := collection.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	deleteRestoreAllocs := testing.AllocsPerRun(100, func() {
+	deleteRestoreAllocs := alloctest.PerRun(100, func() {
 		if deleted, err := collection.Delete(key); err != nil || !deleted {
 			panic("packed delete failed")
 		}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -69,7 +70,7 @@ func TestFused3WayLeftPKHeapOrderingAndZeroAllocs(t *testing.T) {
 		t.Fatalf("heap root = (%d, %q), want (300, %q)", root.sortVal, string(root.tieBuf[:root.tieLen]), "ent-0009")
 	}
 
-	allocs := testing.AllocsPerRun(200, pushAll)
+	allocs := alloctest.PerRun(200, pushAll)
 	if allocs != 0 {
 		t.Fatalf("fused top-K heap warm allocs = %.2f, want 0.00", allocs)
 	}
@@ -237,7 +238,7 @@ func TestMaskSingleRowAggCoveredEqSkipParity(t *testing.T) {
 	if err := q.RunInto(&eIdx, FromFile(idxSnap)); err != nil {
 		t.Fatal(err)
 	}
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		if err := q.RunInto(&eIdx, FromFile(idxSnap)); err != nil {
 			t.Fatal(err)
 		}

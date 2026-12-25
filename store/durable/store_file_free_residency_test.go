@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -489,7 +490,7 @@ func TestFreeLogResidencyBookkeepingAllocatesNothing(t *testing.T) {
 		},
 	}
 	loaded := make([]storeio.FreeExtent, 0, 4)
-	allocations := testing.AllocsPerRun(1_000, func() {
+	allocations := alloctest.PerRun(1_000, func() {
 		c.reusable = append(reusable[:0],
 			storeio.FreeExtent{Offset: 16 * page, Length: page, RetiredGeneration: 1},
 			storeio.FreeExtent{Offset: 64 * page, Length: 2 * page, RetiredGeneration: 1},

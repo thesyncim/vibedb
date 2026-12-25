@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -255,14 +256,14 @@ func TestVecPipelineZeroAllocsWarm(t *testing.T) {
 		}
 		explainBuf = plan.ExplainInto(explainBuf[:0])
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		if _, err := plan.ExecuteBatchesInto(batches, &sc); err != nil {
 			t.Fatal(err)
 		}
 	}); allocs != 0 {
 		t.Fatalf("ExecuteBatchesInto warm allocs = %.2f, want 0", allocs)
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		explainBuf = plan.ExplainInto(explainBuf[:0])
 	}); allocs != 0 {
 		t.Fatalf("ExplainInto warm allocs = %.2f, want 0", allocs)

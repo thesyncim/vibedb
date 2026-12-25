@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -113,7 +114,7 @@ func TestColumnFastAggsParityAndZeroAllocs(t *testing.T) {
 			if tc.zeroAlloc {
 				prev := runtime.GOMAXPROCS(1)
 				run()
-				allocs := testing.AllocsPerRun(50, run)
+				allocs := alloctest.PerRun(50, run)
 				runtime.GOMAXPROCS(prev)
 				if allocs != 0 {
 					t.Fatalf("%s expected 0 warm allocs, got %.2f", tc.name, allocs)
@@ -185,7 +186,7 @@ func TestColumnFastAggsGroupsZeroAllocsViaRun(t *testing.T) {
 			if e.Stats.GroupedIntegerRows != tc.want {
 				t.Fatalf("GroupedIntegerRows=%d, want %d", e.Stats.GroupedIntegerRows, tc.want)
 			}
-			if allocs := testing.AllocsPerRun(20, run); allocs != 0 {
+			if allocs := alloctest.PerRun(20, run); allocs != 0 {
 				t.Fatalf("%s expected 0 warm allocs, got %.2f", tc.name, allocs)
 			}
 		})
@@ -265,7 +266,7 @@ func TestColumnFastAggsHyperGroupByParityAndZeroAllocs(t *testing.T) {
 				}
 				if w == 1 {
 					run() // warm
-					if allocs := testing.AllocsPerRun(5, run); allocs != 0 {
+					if allocs := alloctest.PerRun(5, run); allocs != 0 {
 						t.Fatalf("w=1 warm allocs = %.2f, want 0.00", allocs)
 					}
 				}

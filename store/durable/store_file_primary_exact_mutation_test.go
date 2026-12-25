@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -625,7 +626,7 @@ func TestExactDiffTermScratch(t *testing.T) {
 	before := map[string]uint16{"c": 1, "b": 2}
 	after := map[string]uint16{"a": 1, "b": 2}
 	want := []string{"a", "b", "c"}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		var scratch [16]string
 		if !slices.Equal(unionSortedExactDiffTerms(scratch[:0], after, before), want) {
 			t.Fatal("wrong term order or duplicate")

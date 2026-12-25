@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestRootVectorReadIntoAllocations(t *testing.T) {
@@ -31,7 +33,7 @@ func TestRootVectorReadIntoAllocations(t *testing.T) {
 		if len(c.path) >= 1024 {
 			t.Skip("long paths use portable stat")
 		}
-		if n := testing.AllocsPerRun(30, func() {
+		if n := alloctest.PerRun(30, func() {
 			got, floors, err := c.ReadInto(&scratch)
 			if err != nil || len(floors) != count || len(got.Members) != count || floors[count-1].Generation != v.Members[count-1].Root.Generation {
 				t.Fatalf("membership %d: %v", count, err)

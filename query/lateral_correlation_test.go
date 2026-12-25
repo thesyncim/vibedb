@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -199,7 +200,7 @@ func TestSQLLateralInheritedFrameWarmExecutionIsAllocationFree(t *testing.T) {
 		}
 	}
 	run()
-	if got := testing.AllocsPerRun(100, run); got != 0 {
+	if got := alloctest.PerRun(100, run); got != 0 {
 		t.Fatalf("warmed inherited LATERAL allocations = %.2f, want 0", got)
 	}
 }

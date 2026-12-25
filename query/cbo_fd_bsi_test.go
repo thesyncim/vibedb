@@ -5,6 +5,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -597,7 +598,7 @@ func TestSOTACBOWarmZeroAllocs(t *testing.T) {
 		}},
 	}
 	for _, c := range checks {
-		if a := testing.AllocsPerRun(100, c.fn); a != 0 {
+		if a := alloctest.PerRun(100, c.fn); a != 0 {
 			t.Errorf("%s allocated %.2f allocs/run, want 0", c.name, a)
 		}
 	}

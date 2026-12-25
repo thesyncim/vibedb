@@ -6,6 +6,8 @@ import (
 	"math/rand"
 	"strconv"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func naiveWindowExtreme(vals []int64, valid []bool, frame windowRowsFrame, isMax bool) (out []int64, outOK []bool) {
@@ -216,7 +218,7 @@ func TestWindowKernelMonotonicInt64ZeroAllocsWarm(t *testing.T) {
 				t.Fatal(err)
 			}
 			sf.intermediate.release(charge)
-			allocs := testing.AllocsPerRun(50, func() {
+			allocs := alloctest.PerRun(50, func() {
 				c, err := exec.execute(&input, &plan, &sf, nil)
 				if err != nil {
 					panic(err)
@@ -467,7 +469,7 @@ func TestWindowKernelRadixSortZeroAllocsWarm(t *testing.T) {
 	if err := exec.prepare(shape, nil); err != nil {
 		t.Fatal(err)
 	}
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		for i := range exec.order {
 			exec.order[i] = i
 		}

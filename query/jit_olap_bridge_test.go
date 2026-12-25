@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/exprjit"
 	"github.com/thesyncim/vibedb/internal/pipe"
 )
@@ -337,17 +338,17 @@ func TestStarOLAPJITParityAndZeroAllocs(t *testing.T) {
 			}
 
 			// Strict warm 0.00 allocs/run gates across all 3 entrypoints.
-			if a := testing.AllocsPerRun(20, func() {
+			if a := alloctest.PerRun(20, func() {
 				_, _ = ExecuteStarFilterAggJIT(eng, pAgg, &scJIT)
 			}); a != 0 {
 				t.Fatalf("ExecuteStarFilterAggJIT warm allocs = %v, want 0", a)
 			}
-			if a := testing.AllocsPerRun(20, func() {
+			if a := alloctest.PerRun(20, func() {
 				_, _ = ExecuteStarGroupSumJIT(eng, pGrp, &scJIT)
 			}); a != 0 {
 				t.Fatalf("ExecuteStarGroupSumJIT warm allocs = %v, want 0", a)
 			}
-			if a := testing.AllocsPerRun(20, func() {
+			if a := alloctest.PerRun(20, func() {
 				_, _ = ExecuteStarFilterIdxJIT(eng, pIdx, &scJIT)
 			}); a != 0 {
 				t.Fatalf("ExecuteStarFilterIdxJIT warm allocs = %v, want 0", a)

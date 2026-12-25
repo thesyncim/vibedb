@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -466,21 +467,21 @@ func TestSOTAEngineWarmReadZeroAllocsAndBytesPerRow(t *testing.T) {
 	_ = eng.GetRowInto(5000, &got)
 	_, _ = eng.FilterSumInt64(1, 2, 6, 2)
 
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		if _, ok := eng.GetInt64(5000, 2); !ok {
 			panic("missing")
 		}
 	}); a != 0 {
 		t.Errorf("GetInt64 allocated %.2f allocs/run, want 0", a)
 	}
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		if !eng.GetRowInto(5000, &got) {
 			panic("missing")
 		}
 	}); a != 0 {
 		t.Errorf("GetRowInto allocated %.2f allocs/run, want 0", a)
 	}
-	if a := testing.AllocsPerRun(100, func() {
+	if a := alloctest.PerRun(100, func() {
 		c, _ := eng.FilterSumInt64(1, 2, 6, 2)
 		if c == 0 {
 			panic("empty")

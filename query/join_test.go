@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -1123,7 +1124,7 @@ func runJoinAllocCase(t *testing.T, q *Query, catalog store.DatabaseSnapshot, me
 	if e.Result.RowCount == 0 {
 		t.Fatal("the fixture must select rows, or the measurement is of nothing")
 	}
-	allocs := testing.AllocsPerRun(25, func() {
+	allocs := alloctest.PerRun(25, func() {
 		if err := q.RunInto(&e, FromDatabase(catalog, "orders")); err != nil {
 			panic(err)
 		}
@@ -2467,7 +2468,7 @@ func TestFanOutRunIntoSteadyAllocs(t *testing.T) {
 					if e.Result.RowCount == 0 || e.Stats.JoinPairs == 0 {
 						t.Fatalf("the fixture must produce pairs: %+v", e.Stats)
 					}
-					allocs := testing.AllocsPerRun(25, func() {
+					allocs := alloctest.PerRun(25, func() {
 						if err := q.RunInto(&e, FromDatabase(catalog, "users")); err != nil {
 							panic(err)
 						}

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -199,7 +200,7 @@ func TestColumnStreamFallbackCliffsZeroAllocs(t *testing.T) {
 		for range 10 {
 			fn()
 		}
-		if allocs := testing.AllocsPerRun(50, fn); allocs != 0 {
+		if allocs := alloctest.PerRun(50, fn); allocs != 0 {
 			t.Fatalf("%q compileLeafQueryForStmt allocs = %.2f, want 0", sqlText, allocs)
 		}
 	}

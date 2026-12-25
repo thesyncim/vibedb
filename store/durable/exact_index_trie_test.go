@@ -7,6 +7,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -281,7 +282,7 @@ func TestExactIndexPlanZeroAllocsWarm(t *testing.T) {
 		for range 5 {
 			tc.fn()
 		}
-		if allocs := testing.AllocsPerRun(50, tc.fn); allocs != 0 {
+		if allocs := alloctest.PerRun(50, tc.fn); allocs != 0 {
 			t.Fatalf("%s warm allocs = %.2f, want 0.00", tc.name, allocs)
 		}
 	}
@@ -595,7 +596,7 @@ func TestExactIndexPlanTypedColumnsZeroAllocsWarm(t *testing.T) {
 		if ok, err := plan.EncodeFromTypedColumnsInto(cols, &sc, emit); !ok || err != nil {
 			t.Fatalf("warmup idx=%d ok=%v err=%v", nIdx, ok, err)
 		}
-		allocs := testing.AllocsPerRun(200, func() {
+		allocs := alloctest.PerRun(200, func() {
 			if ok, err := plan.EncodeFromTypedColumnsInto(cols, &sc, emit); !ok || err != nil {
 				t.Fatalf("run idx=%d ok=%v err=%v", nIdx, ok, err)
 			}

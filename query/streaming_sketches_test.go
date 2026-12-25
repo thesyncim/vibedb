@@ -7,6 +7,8 @@ import (
 	"runtime/debug"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func sketchRaceEnabled() bool {
@@ -170,7 +172,7 @@ func TestStreamingSketchesZeroAllocsWarm(t *testing.T) {
 	}
 	var h, hOther HLL16K
 	hWire := make([]byte, hllWireLen)
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		h.AddUint64(42)
 		_ = h.Estimate()
 		h.Merge(&hOther)
@@ -184,7 +186,7 @@ func TestStreamingSketchesZeroAllocsWarm(t *testing.T) {
 
 	var d, dOther DDSketch
 	dWire := make([]byte, ddWireLen)
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		d.Reset()
 		d.Add(12.34)
 		_, _ = d.Quantile(0.99)

@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"unsafe"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestPinnedDimStructsPointerFree(t *testing.T) {
@@ -382,7 +384,7 @@ func TestPinnedDimJoinCacheWarmZeroAllocs(t *testing.T) {
 		{"ProbeInt64Batch", func() { _ = tbl.ProbeInt64Batch(probeKeys, &sc) }},
 	}
 	for _, tc := range checks {
-		allocs := testing.AllocsPerRun(100, tc.fn)
+		allocs := alloctest.PerRun(100, tc.fn)
 		if allocs != 0 {
 			t.Fatalf("%s allocated %.2f times/run, want 0.00", tc.name, allocs)
 		}

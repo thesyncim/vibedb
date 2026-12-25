@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -733,7 +734,7 @@ func TestDurableTinTopKWarmAllocs(t *testing.T) {
 		t.Fatal("durable Top-K did not engage")
 	}
 
-	allocs := testing.AllocsPerRun(50, run)
+	allocs := alloctest.PerRun(50, run)
 	// store/durable.Snapshot.TinBuildForPath allocates 1 small *TinBuild handle;
 	// query's own Top-K execution allocates 0 objects.
 	if allocs > 2 {

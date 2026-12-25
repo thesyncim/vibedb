@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibejson"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestFindFlatObjectKeyLastWinsParity(t *testing.T) {
@@ -91,7 +93,7 @@ func TestFindFlatObjectKeyLastWinsParity(t *testing.T) {
 
 func TestRelationJoinFlatScannerZeroAllocs(t *testing.T) {
 	raw := []byte(`{"id":123,"t_id":7,"m_id":45,"a":9,"b":"g1","val":123}`)
-	if allocs := testing.AllocsPerRun(200, func() {
+	if allocs := alloctest.PerRun(200, func() {
 		v, found, ok := findFlatObjectKeyLastWins(raw, "m_id")
 		if !ok || !found {
 			panic("expected hit")

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -68,7 +69,7 @@ func TestSQLPostgreSQLTypedConstantJoinWarmExecutionIsAllocationFree(t *testing.
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(50, run); allocs != 0 {
+	if allocs := alloctest.PerRun(50, run); allocs != 0 {
 		t.Fatalf("warmed typed-constant JOIN allocated %.2f/run", allocs)
 	}
 }
@@ -159,7 +160,7 @@ func TestSQLPostgreSQLTypedDerivedJoinWarmExecutionIsAllocationFree(t *testing.T
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(50, run); allocs != 0 {
+	if allocs := alloctest.PerRun(50, run); allocs != 0 {
 		t.Fatalf("warmed typed-derived JOIN allocated %.2f/run", allocs)
 	}
 }

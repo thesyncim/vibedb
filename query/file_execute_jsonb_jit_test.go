@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/exprjit"
 )
 
@@ -266,7 +267,7 @@ func TestIndexedJSONBJITZeroAllocsWarm(t *testing.T) {
 	if err := EvalIndexedJSONBInto(cp, &in, &res); err != nil {
 		t.Fatal(err)
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		res = exprjit.EvalResult{}
 		if err := EvalIndexedJSONBInto(cp, &in, &res); err != nil {
 			t.Fatal(err)
@@ -362,7 +363,7 @@ func TestFileBP128JITParityAndZeroAllocsWarm(t *testing.T) {
 				i, inA.OutTopKIdx[i], inA.OutTopKScore[i], inB.OutTopKIdx[i], inB.OutTopKScore[i])
 		}
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		got = exprjit.EvalResult{}
 		if err := cp.Eval(&inA, &got); err != nil {
 			t.Fatal(err)

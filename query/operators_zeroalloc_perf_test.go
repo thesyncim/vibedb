@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -95,7 +96,7 @@ func TestExactAggAverageMatchesPostgreSQLNumericDivision(t *testing.T) {
 	if _, err := w.exactAverageCell(&acc); err != nil {
 		t.Fatal(err)
 	}
-	if allocs := testing.AllocsPerRun(200, func() {
+	if allocs := alloctest.PerRun(200, func() {
 		w.aggregateOut = w.aggregateOut[:0]
 		if _, err := w.exactAverageCell(&acc); err != nil {
 			t.Fatal(err)
@@ -735,7 +736,7 @@ func TestZeroAllocOperatorsRegressionGate(t *testing.T) {
 		t.Helper()
 		fn()
 		fn()
-		if allocs := testing.AllocsPerRun(25, fn); allocs != 0 {
+		if allocs := alloctest.PerRun(25, fn); allocs != 0 {
 			t.Fatalf("%s warm allocs/op = %.2f, want 0", name, allocs)
 		}
 	}

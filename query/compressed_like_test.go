@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestCompressedLikeZeroUnsafe(t *testing.T) {
@@ -229,7 +231,7 @@ func TestCompressedLikeBlockSkipAndZeroAlloc(t *testing.T) {
 		if _, err := c.ScanIndicesInto(col, idx, &sc); err != nil {
 			t.Fatal(err)
 		}
-		allocs := testing.AllocsPerRun(50, func() {
+		allocs := alloctest.PerRun(50, func() {
 			_, _ = c.ScanIndicesInto(col, idx, &sc)
 		})
 		if allocs != 0 {

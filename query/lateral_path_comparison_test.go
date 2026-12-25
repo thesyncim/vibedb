@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -314,7 +315,7 @@ func TestSQLLateralPathComparisonExactDomainsStayZeroAllocation(t *testing.T) {
 	}
 	run()
 	run()
-	if got := testing.AllocsPerRun(50, run); got != 0 {
+	if got := alloctest.PerRun(50, run); got != 0 {
 		t.Fatalf("warmed strict LATERAL path comparison allocates %.2f times", got)
 	}
 }

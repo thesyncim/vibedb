@@ -11,6 +11,8 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibejson"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 type setTreeTestSource struct {
@@ -487,7 +489,7 @@ func TestSetTreeControlAndPeakByteAccountingAreExact(t *testing.T) {
 	}
 
 	options.MaxBytes = wantPeak
-	allocations := testing.AllocsPerRun(100, func() {
+	allocations := alloctest.PerRun(100, func() {
 		result, err = executor.Run(plan, program, options)
 	})
 	if err != nil || result.Rows() != 3 || executor.PeakBytes() != wantPeak {

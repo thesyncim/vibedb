@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/colview"
 )
 
@@ -214,7 +215,7 @@ func TestTableVRS1ColViewContractAndZeroAllocs(t *testing.T) {
 	var sinkF float64
 	var sinkB bool
 	var sinkLen int
-	if a := testing.AllocsPerRun(100, func() {
+	if a := alloctest.PerRun(100, func() {
 		v, err := idx.AsColViewInto(&sc)
 		if err != nil {
 			t.Fatal(err)
@@ -236,7 +237,7 @@ func TestTableVRS1ColViewContractAndZeroAllocs(t *testing.T) {
 	}
 
 	// Warm TableReader interface accessors on idx must allocate 0 bytes.
-	if a := testing.AllocsPerRun(100, func() {
+	if a := alloctest.PerRun(100, func() {
 		if x, ok := reader.Int64(0, 42); ok {
 			sinkI += x
 		}

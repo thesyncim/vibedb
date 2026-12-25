@@ -3,6 +3,7 @@ package shardservice
 import (
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -27,7 +28,7 @@ func TestPointReplyAllocs(t *testing.T) {
 		t.Skip("the race detector drops pooled values")
 	}
 	for _, step := range pointReplySteps(t) {
-		if got := testing.AllocsPerRun(200, step.run); got > step.allocs {
+		if got := alloctest.PerRun(200, step.run); got > step.allocs {
 			t.Errorf("%s: %v allocs, want at most %v", step.name, got, step.allocs)
 		}
 	}

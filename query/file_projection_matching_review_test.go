@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -153,7 +154,7 @@ func TestProjectedMatchingFallbackContinuationReview(t *testing.T) {
 			if overflow && cap(execution.file.small.projectionFallback) < 8192 {
 				t.Fatal("small inline fallback discarded the larger shared overflow buffer")
 			}
-			if allocations := testing.AllocsPerRun(10, func() {
+			if allocations := alloctest.PerRun(10, func() {
 				if err := q.RunInto(&execution, FromFileRange(snapshot, &span)); err != nil {
 					t.Fatal(err)
 				}
@@ -190,7 +191,7 @@ func TestProjectedMatchingRetainedArenaAdmissionReview(t *testing.T) {
 				scan.work.eval.entries = make([]vibejson.IndexEntry, 1<<14)
 			}
 			var stats ExecStats
-			allocations := testing.AllocsPerRun(10, func() {
+			allocations := alloctest.PerRun(10, func() {
 				scan.work.heapWorkBudget.begin(64 << 10)
 				handled, err := scan.tryFileProjected(nil, &span, normalizedFileOptions{batchBytes: 4096}, &stats)
 				if handled || err != nil {

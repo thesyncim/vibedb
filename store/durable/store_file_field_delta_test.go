@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -129,7 +130,7 @@ func TestSpliceCanonicalJSONIntField(t *testing.T) {
 	// Verify 0 allocations warm.
 	doc := []byte(`{"body":"distributed consensus raft","grp":2,"id":1,"val":37}`)
 	fk := []byte(`"val":`)
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		out, _, _, ok := spliceCanonicalJSONIntField(buf[:0], doc, fk, FieldDeltaAddInt64, 1)
 		if !ok || len(out) == 0 {
 			t.Fatal("splice failed")
@@ -212,7 +213,7 @@ func TestUpdateJSONIntFieldDirectDurabilityAndZeroAllocs(t *testing.T) {
 				_ = tbl.Close()
 				t.Fatal(err)
 			}
-			allocs := testing.AllocsPerRun(20, func() {
+			allocs := alloctest.PerRun(20, func() {
 				h, u, uerr := tbl.UpdateJSONIntFieldDirect(key1, []byte(`"val":`), FieldDeltaAddInt64, 1)
 				if uerr != nil || !h || !u {
 					t.Fatalf("warm update: h=%v u=%v err=%v", h, u, uerr)
@@ -646,7 +647,7 @@ func TestUpdateJSONIntFieldDirectBatchCrossConnCoalescingAndZeroAllocs(t *testin
 	if err := tbl.UpdateJSONIntFieldDirectBatch(warmOps); err != nil {
 		t.Fatal(err)
 	}
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		if err := tbl.UpdateJSONIntFieldDirectBatch(warmOps); err != nil {
 			t.Fatal(err)
 		}
@@ -705,7 +706,7 @@ func TestUpdateJSONIntFieldDirectBatchCrossConnCoalescingAndZeroAllocs(t *testin
 	}
 	var expected [numRows]int64
 	for i := range 8 {
-		// testing.AllocsPerRun(50, ...) runs 1 warmup + 50 measured = 51, plus 1 explicit = 52.
+		// alloctest.PerRun(50, ...) runs 1 warmup + 50 measured = 51, plus 1 explicit = 52.
 		expected[i] = 52
 	}
 	for w := range workers {

@@ -6,6 +6,8 @@ import (
 	"math"
 	"math/rand/v2"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func refSumI64(vals []int64, nulls []uint8) CDEAggI64 {
@@ -756,7 +758,7 @@ func TestCDEZeroAllocsWarm(t *testing.T) {
 		}},
 	}
 	for _, tc := range checks {
-		if a := testing.AllocsPerRun(50, tc.fn); a != 0 {
+		if a := alloctest.PerRun(50, tc.fn); a != 0 {
 			t.Fatalf("%s allocs/run = %.2f, want 0", tc.name, a)
 		}
 	}

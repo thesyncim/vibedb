@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -220,7 +221,7 @@ func TestSingleRowPutZeroAllocsAndUsedSlotsParity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		k := copy(keyBuf[:], keys[0])
 		if _, err := tbl.Put(keyBuf[:k], repl[0]); err != nil {
 			t.Fatal(err)

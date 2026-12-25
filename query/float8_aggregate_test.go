@@ -4,6 +4,8 @@ import (
 	"errors"
 	"math"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 // TestFloat8SumAddsDoubles pins PostgreSQL's float8pl: SUM and AVG over
@@ -68,7 +70,7 @@ func TestFloat8SumSpillsAndMerges(t *testing.T) {
 func TestFloat8SumIsAllocationFree(t *testing.T) {
 	value := scalar{kind: kindNumber, num: []byte("0.1")}
 	var a aggAcc
-	if allocs := testing.AllocsPerRun(1000, func() { _ = a.accumulateFloat(value) }); allocs != 0 {
+	if allocs := alloctest.PerRun(1000, func() { _ = a.accumulateFloat(value) }); allocs != 0 {
 		t.Fatalf("accumulateFloat allocates %v times per input", allocs)
 	}
 }

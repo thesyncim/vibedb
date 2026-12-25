@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -548,7 +549,7 @@ func TestVRT1UniqueAndOnlineIndexTerms(t *testing.T) {
 	raw := encode(1, "ada@example.com", "t1", "ada", false)
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
 	var canonical [storeio.IndexTermMaxKeyBytes]byte
-	if got := testing.AllocsPerRun(50, func() {
+	if got := alloctest.PerRun(50, func() {
 		term, present, e := appendPrimaryUniqueDocumentTerm(canonical[:0], components[:], exact, schema, raw)
 		if e != nil || !present || len(term) == 0 {
 			t.Fatalf("unique term: len=%d present=%v err=%v", len(term), present, e)

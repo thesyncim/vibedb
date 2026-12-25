@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 // TestAppendRawAdmittedSizesEveryInlineStreamKind writes corpora whose
@@ -189,12 +191,12 @@ func TestAppendRawAdmittedWithPresizedDestinationDoesNotAllocate(t *testing.T) {
 		}
 	}
 	for _, key := range [][]byte{fixture.inlineKey, fixture.missingKey} {
-		allocs := testing.AllocsPerRun(200, func() {
+		allocs := alloctest.PerRun(200, func() {
 			if _, _, err := fixture.collection.AppendRawAdmitted(dst, key, admit); err != nil {
 				t.Fatal(err)
 			}
 		})
-		base := testing.AllocsPerRun(200, func() {
+		base := alloctest.PerRun(200, func() {
 			if _, _, err := fixture.collection.AppendRaw(dst, key); err != nil {
 				t.Fatal(err)
 			}

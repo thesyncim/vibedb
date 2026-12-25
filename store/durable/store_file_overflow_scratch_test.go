@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -137,7 +138,7 @@ func TestPrimaryOverflowLZ4CompactDiskAndZeroAllocRead(t *testing.T) {
 		t.Fatalf("warm AppendRaw mismatch: found=%t err=%v len=%d/%d", found, err, len(out), len(docs[15]))
 	}
 	dst = out[:0]
-	if allocs := testing.AllocsPerRun(200, func() {
+	if allocs := alloctest.PerRun(200, func() {
 		var runErr error
 		var ok bool
 		dst, ok, runErr = snap.AppendRaw(dst[:0], key)

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -43,7 +44,7 @@ func TestShardServiceRCUZeroAllocs(t *testing.T) {
 	t.Run("stmt_cache_key_empty_params", func(t *testing.T) {
 		sql := "SELECT id, val FROM users WHERE id = ?"
 		var scratch [64]byte
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			k, ok := shardStmtCacheKey(sql, nil, false, scratch[:0])
 			if !ok || k.sql == "" {
 				t.Fatal("expected cacheable key")
@@ -58,7 +59,7 @@ func TestShardServiceRCUZeroAllocs(t *testing.T) {
 		sql := "SELECT id, val FROM users WHERE id = ? AND flag = ?"
 		params := []sqldriver.ParamType{sqldriver.ParamTypeText, sqldriver.ParamTypeBool}
 		var scratch [64]byte
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			k, ok := shardStmtCacheKey(sql, params, false, scratch[:0])
 			if !ok || k.sql == "" {
 				t.Fatal("expected cacheable key")
@@ -71,7 +72,7 @@ func TestShardServiceRCUZeroAllocs(t *testing.T) {
 
 	t.Run("sql_cursor_len_empty", func(t *testing.T) {
 		var r sqlCursorRegistry
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			if r.Len() != 0 {
 				t.Fatal("expected 0")
 			}
@@ -102,7 +103,7 @@ func TestShardServiceRCUZeroAllocs(t *testing.T) {
 		}
 		r.finish(got, true)
 
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			cur, err := r.acquire(req, inner)
 			if err != nil || cur != c {
 				t.Fatalf("acquire: cur=%v err=%v", cur, err)
@@ -118,7 +119,7 @@ func TestShardServiceRCUZeroAllocs(t *testing.T) {
 		m := NewRowLockManager()
 		g := rcuTestGroup(7)
 		_ = m.getOrCreateGroup(g, 1)
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			if m.getGroup(g) == nil {
 				t.Fatal("expected group")
 			}
@@ -143,7 +144,7 @@ func TestShardServiceRCUZeroAllocs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Acquire: %v", err)
 		}
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			res, err := m.Renew(g, 1, owner, 30000)
 			if err != nil || !res.OwnerActive {
 				t.Fatalf("Renew: res=%+v err=%v", res, err)
@@ -171,7 +172,7 @@ func TestShardServiceRCUZeroAllocs(t *testing.T) {
 		}
 		view := testMutationCommandView(t, 1, rcuTestKey(9999))
 		ctx := context.Background()
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			if err := m.GateWrite(ctx, g, 1, rcuTestOwner(2), view, 0); err != nil {
 				t.Fatalf("GateWrite: %v", err)
 			}
@@ -197,7 +198,7 @@ func TestShardServiceRCUZeroAllocs(t *testing.T) {
 			t.Fatalf("Acquire: %v", err)
 		}
 		other := rcuTestOwner(99)
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			m.ReleaseAll(g, 1, other)
 		})
 		if allocs != 0 {

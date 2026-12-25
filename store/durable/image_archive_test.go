@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -362,7 +363,7 @@ func TestPublisherArchiveAppend(t *testing.T) {
 	if _, err = f.WriteAt(key[:], 8); err != nil {
 		t.Fatal(err)
 	}
-	allocs := testing.AllocsPerRun(5, func() {
+	allocs := alloctest.PerRun(5, func() {
 		if err := f.Truncate(int64(before)); err != nil {
 			t.Fatal(err)
 		}

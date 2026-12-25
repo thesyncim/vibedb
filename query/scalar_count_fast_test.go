@@ -4,6 +4,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -158,7 +159,7 @@ func TestDurableScalarCountTokenScanWarmAllocations(t *testing.T) {
 	if err := q.RunInto(&e, FromFile(snapshot)); err != nil {
 		t.Fatal(err)
 	}
-	if allocations := testing.AllocsPerRun(5, func() {
+	if allocations := alloctest.PerRun(5, func() {
 		if err := q.RunInto(&e, FromFile(snapshot)); err != nil {
 			t.Fatal(err)
 		}

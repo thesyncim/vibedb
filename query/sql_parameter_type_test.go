@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -27,7 +28,7 @@ func TestStatementTypedValuesParameterMetadata(t *testing.T) {
 		t.Fatalf("out-of-range metadata = %s/%s, want invalid",
 			statement.ParameterType(-1), statement.ParameterType(2))
 	}
-	if allocs := testing.AllocsPerRun(1000, func() {
+	if allocs := alloctest.PerRun(1000, func() {
 		if statement.ParameterType(0) != ParameterTypeBool ||
 			statement.ParameterType(1) != ParameterTypeText {
 			panic("unstable parameter metadata")
@@ -95,7 +96,7 @@ func TestStatementStandaloneUnknownScalarAndSetFinalizeText(t *testing.T) {
 		}
 	}
 	run()
-	if allocations := testing.AllocsPerRun(100, run); allocations != 0 {
+	if allocations := alloctest.PerRun(100, run); allocations != 0 {
 		t.Fatalf("warmed standalone text parameter allocated %.2f/run", allocations)
 	}
 }
@@ -232,7 +233,7 @@ func TestDMLNilParameterTypesPreserveAbsentMetadata(t *testing.T) {
 			statement.paramTypes, statement.paramTypePositions,
 			statement.ParameterType(0), statement.ParameterTypePosition(0))
 	}
-	if allocations := testing.AllocsPerRun(1000, func() {
+	if allocations := alloctest.PerRun(1000, func() {
 		if statement.ParameterType(0) != ParameterTypeUnspecified ||
 			statement.ParameterTypePosition(0) != -1 {
 			panic("unstable absent DML parameter metadata")

@@ -5,6 +5,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -111,7 +112,7 @@ func TestColumnFastFiltersParityAndZeroAllocs(t *testing.T) {
 			wantRun()
 			wantRun()
 			defer want.Release()
-			if allocs := testing.AllocsPerRun(50, wantRun); allocs != 0 {
+			if allocs := alloctest.PerRun(50, wantRun); allocs != 0 {
 				t.Fatalf("%s packed expected 0 warm allocs, got %.2f", tc.name, allocs)
 			}
 			got := Exec{Options: ExecOptions{Workers: 1}}
@@ -122,7 +123,7 @@ func TestColumnFastFiltersParityAndZeroAllocs(t *testing.T) {
 			if resultKey(got.Result) != resultKey(want.Result) {
 				t.Fatalf("%s mismatch: got=%s want=%s", tc.name, resultKey(got.Result), resultKey(want.Result))
 			}
-			if allocs := testing.AllocsPerRun(50, run); allocs != 0 {
+			if allocs := alloctest.PerRun(50, run); allocs != 0 {
 				t.Fatalf("%s unpacked expected 0 warm allocs, got %.2f", tc.name, allocs)
 			}
 		})

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/benchalloc"
 )
 
@@ -262,7 +263,7 @@ func TestSchemalessSyncCutAllocs(t *testing.T) {
 		insert()
 	}
 	base := c.state.Load()
-	if n := testing.AllocsPerRun(32, insert); n != 0 {
+	if n := alloctest.PerRun(32, insert); n != 0 {
 		t.Fatalf("warm synchronous inserts allocated %g times per op", n)
 	}
 	if c.state.Load() != base || c.Len() != uint64(i-100) {

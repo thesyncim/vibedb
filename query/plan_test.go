@@ -3,6 +3,7 @@ package query
 import (
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -71,7 +72,7 @@ func TestPreparedQueryUnifiesBuilderAndSQL(t *testing.T) {
 		}
 	}
 
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		schema = builder.AppendSchema(schema[:0])
 	})
 	if allocs != 0 {

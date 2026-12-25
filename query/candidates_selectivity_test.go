@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -805,7 +806,7 @@ func TestAndCandidatesSelectivitySteadyAllocs(t *testing.T) {
 			if err := q.RunInto(&e, src); err != nil {
 				t.Fatal(err)
 			}
-			allocs := testing.AllocsPerRun(100, func() {
+			allocs := alloctest.PerRun(100, func() {
 				if err := q.RunInto(&e, src); err != nil {
 					panic(err)
 				}

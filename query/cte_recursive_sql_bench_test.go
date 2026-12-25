@@ -1,6 +1,10 @@
 package query
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
+)
 
 func TestRecursiveSQLBridgeWarmedExecutionZeroAlloc(t *testing.T) {
 	edges := [][2]int{{0, 1}, {0, 2}, {1, 3}, {2, 3}, {3, 4}, {4, 5}, {5, 0}}
@@ -25,7 +29,7 @@ func TestRecursiveSQLBridgeWarmedExecutionZeroAlloc(t *testing.T) {
 	}
 	run()
 	run()
-	if got := testing.AllocsPerRun(100, run); got != 0 {
+	if got := alloctest.PerRun(100, run); got != 0 {
 		t.Fatalf("warmed recursive SQL execution allocated %.1f times, want 0", got)
 	}
 	exec.Release()

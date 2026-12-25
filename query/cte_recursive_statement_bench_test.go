@@ -1,6 +1,10 @@
 package query
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
+)
 
 func TestRecursiveCTEStatementWarmedExecutionZeroAlloc(t *testing.T) {
 	edges := [][2]int{
@@ -41,7 +45,7 @@ func TestRecursiveCTEStatementWarmedExecutionZeroAlloc(t *testing.T) {
 	run()
 	run()
 	run()
-	if got := testing.AllocsPerRun(100, run); got != 0 {
+	if got := alloctest.PerRun(100, run); got != 0 {
 		t.Fatalf("warmed prepared Statement recursion allocated %.1f times, want 0", got)
 	}
 	runtime.Release()

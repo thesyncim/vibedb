@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"hash"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestCheckpointGroupCertificateDecodeRejectsNonCanonicalPadding(t *testing.T) {
@@ -59,7 +61,7 @@ func TestCheckpointGroupCertificateDecodeRejectsNonCanonicalPadding(t *testing.T
 	// Verify zero-alloc decode into reused member slice.
 	var members [checkpointGroupMaxMembers]checkpointGroupMember
 	memberDst := members[:0]
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		var err error
 		_, memberDst, _, err = decodeCheckpointGroupCertificateInto(raw, memberDst)
 		if err != nil {
@@ -90,12 +92,12 @@ func TestCheckpointGroupRetentionCommitmentsZeroAllocs(t *testing.T) {
 		},
 	}
 	w := CheckpointRetentionWitness{applied: 10, commitment: [24]byte{1, 2, 3}}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		_ = checkpointRetentionWitnessCommitment(w)
 	}); allocs != 0 {
 		t.Fatalf("checkpointRetentionWitnessCommitment allocs=%v want=0", allocs)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		_ = checkpointRetentionSealCommitment(c, 10)
 	}); allocs != 0 {
 		t.Fatalf("checkpointRetentionSealCommitment allocs=%v want=0", allocs)
@@ -121,7 +123,7 @@ func TestDatabaseSnapshotTableBinarySearchParity(t *testing.T) {
 			t.Fatalf("Table(%q) = (%p,%v) want=(nil,false)", miss, got, ok)
 		}
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		_, ok := ds.Table("echo")
 		if !ok {
 			t.Fatal("miss")
@@ -163,7 +165,7 @@ func TestEncodeCheckpointGroupCertificateIntoZeroAllocs(t *testing.T) {
 	if !bytes.Equal(dst[:], want) {
 		t.Fatal("encodeCheckpointGroupCertificateInto mismatch")
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		if err := encodeCheckpointGroupCertificateInto(&dst, &h, c); err != nil {
 			t.Fatal(err)
 		}
@@ -196,7 +198,7 @@ func TestCheckpointGroupUpdateConsecutivePrivateMatchesAndZeroHandleAlloc(t *tes
 		t.Fatal("batch.private remained true after UpdateConsecutivePrivate")
 	}
 	next := uint64(3)
-	allocs := testing.AllocsPerRun(16, func() {
+	allocs := alloctest.PerRun(16, func() {
 		idx := next
 		next++
 		if err := group.UpdateConsecutivePrivate(idx, idx, members, defaultTxnLimits(),

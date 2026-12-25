@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -111,7 +112,7 @@ func TestScalarRelationWildcardBudgetsCancellationAndWarmReuse(t *testing.T) {
 	}
 	run()
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed wildcard allocations=%v", allocs)
 	}
 	exec.Options.IntermediateBytes = 1

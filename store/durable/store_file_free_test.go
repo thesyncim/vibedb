@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -794,7 +795,7 @@ func TestFileStoreResidentIndexedFirstFitAllocatesNothing(t *testing.T) {
 	if err := c.rebuildReusableIndex(); err != nil {
 		t.Fatal(err)
 	}
-	allocations := testing.AllocsPerRun(1_000, func() {
+	allocations := alloctest.PerRun(1_000, func() {
 		resident, changed, err := c.promoteReusable(4<<10, reusable[0].Offset, nil)
 		if err != nil {
 			panic(err)

@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/tin"
 )
 
@@ -16,7 +17,7 @@ func TestTinRCUZeroAllocs(t *testing.T) {
 	if got, err := build.ensureIndex("body"); err != nil || got != ix {
 		t.Fatalf("warm ensureIndex: got=%v err=%v", got, err)
 	}
-	if allocs := testing.AllocsPerRun(1000, func() {
+	if allocs := alloctest.PerRun(1000, func() {
 		got, err := build.ensureIndex("body")
 		if err != nil || got != ix {
 			t.Fatalf("ensureIndex: got=%v err=%v", got, err)
@@ -32,7 +33,7 @@ func TestTinRCUZeroAllocs(t *testing.T) {
 		t.Fatal("warm enterStripe failed")
 	}
 	pin.releaseStripe(s)
-	if allocs := testing.AllocsPerRun(1000, func() {
+	if allocs := alloctest.PerRun(1000, func() {
 		stripe, entered := pin.enterStripe()
 		if !entered {
 			t.Fatal("enterStripe failed")

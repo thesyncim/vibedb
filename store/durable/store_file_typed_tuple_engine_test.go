@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -118,7 +119,7 @@ func TestTypedTupleInPlacePatchReadAndCanonicalJSON(t *testing.T) {
 	}
 	encBuf := make([]byte, 0, 256)
 	jsBuf := make([]byte, 0, 512)
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		var e error
 		encBuf, e = EncodeTypedTupleInto(encBuf[:0], schema, vals)
 		if e != nil {
@@ -127,7 +128,7 @@ func TestTypedTupleInPlacePatchReadAndCanonicalJSON(t *testing.T) {
 	}); a != 0 {
 		t.Fatalf("EncodeTypedTupleInto warm allocs = %.2f, want 0", a)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		p, e := PatchTypedTupleInt64InPlace(encBuf, schema, 0, 123)
 		if e != nil || !p {
 			t.Fatalf("patch failed: p=%v e=%v", p, e)
@@ -135,7 +136,7 @@ func TestTypedTupleInPlacePatchReadAndCanonicalJSON(t *testing.T) {
 	}); a != 0 {
 		t.Fatalf("PatchTypedTupleInt64InPlace warm allocs = %.2f, want 0", a)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		var e error
 		jsBuf, e = AppendVRT1AsCanonicalJSON(jsBuf[:0], schema, encBuf)
 		if e != nil {
@@ -200,7 +201,7 @@ func TestPureVRT1TablePutPatchExactIndexReplayAndVRS1(t *testing.T) {
 		_ = tbl.Close()
 		t.Fatal(err)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		hh, uu, uerr := tbl.UpdateJSONIntFieldDirect(keys[1], []byte(`"val":`), FieldDeltaAddInt64, 1)
 		if uerr != nil || !hh || !uu {
 			t.Fatalf("warm VRT1 update: h=%v u=%v err=%v", hh, uu, uerr)

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -253,7 +254,7 @@ func TestSQLDerivedTableWarmExecutionIsAllocationFree(t *testing.T) {
 	}
 	run()
 	run()
-	if got := testing.AllocsPerRun(50, run); got != 0 {
+	if got := alloctest.PerRun(50, run); got != 0 {
 		t.Fatalf("warmed derived execution allocated %.1f times per run, want 0", got)
 	}
 }
@@ -361,7 +362,7 @@ func TestSQLDerivedTableLargePayloadWarmExecutionIsAllocationFree(t *testing.T) 
 	}
 	run()
 	run()
-	if got := testing.AllocsPerRun(50, run); got != 0 {
+	if got := alloctest.PerRun(50, run); got != 0 {
 		t.Fatalf("warmed large derived payload allocated %.1f times per run, want 0", got)
 	}
 }

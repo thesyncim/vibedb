@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -134,7 +135,7 @@ func TestLiveLateMatAggAndGroupByParity(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				allocs := testing.AllocsPerRun(50, func() {
+				allocs := alloctest.PerRun(50, func() {
 					if err := tc.q.RunInto(&got, FromFile(snap)); err != nil {
 						t.Fatal(err)
 					}

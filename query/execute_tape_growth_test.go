@@ -7,6 +7,8 @@ import (
 
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 // The containment haystack is indexed with build-and-retry rather than with a
@@ -112,7 +114,7 @@ func TestContainsTapeWarmBuildIsAllocationFree(t *testing.T) {
 	}
 
 	row := 0
-	allocs := testing.AllocsPerRun(200, func() {
+	allocs := alloctest.PerRun(200, func() {
 		if _, err := s.containsTapeFrom(docs[row%len(docs)], 1); err != nil {
 			t.Fatal(err)
 		}

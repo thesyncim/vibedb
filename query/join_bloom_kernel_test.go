@@ -3,6 +3,8 @@ package query
 import (
 	"math/rand/v2"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 // Compare the production dispatch with the original full signature, including
@@ -238,18 +240,18 @@ func TestJoinBloomBatchZeroAllocs(t *testing.T) {
 		hashes[i] = rng.Uint64()
 	}
 	var pr joinProbe
-	if n := testing.AllocsPerRun(50, func() {
+	if n := alloctest.PerRun(50, func() {
 		filter.insertBatch(hashes)
 	}); n != 0 {
 		t.Fatalf("insertBatch allocated %.2f times per run, want 0", n)
 	}
-	if n := testing.AllocsPerRun(50, func() {
+	if n := alloctest.PerRun(50, func() {
 		filter.admitsBatch(hashes, admitted, &pr)
 	}); n != 0 {
 		t.Fatalf("admitsBatch allocated %.2f times per run, want 0", n)
 	}
 	selected := make([]uint32, len(hashes))
-	if n := testing.AllocsPerRun(50, func() {
+	if n := alloctest.PerRun(50, func() {
 		filter.selectAdmitted(hashes, selected, &pr)
 	}); n != 0 {
 		t.Fatalf("selectAdmitted allocated %.2f times per run, want 0", n)

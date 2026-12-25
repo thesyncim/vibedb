@@ -3,6 +3,8 @@ package query
 import (
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 var tsvectorDocs = []string{
@@ -105,7 +107,7 @@ func TestSQLTSVectorToArrayWarmZeroAlloc(t *testing.T) {
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warm tsvector_to_array allocated %.2f/run", allocs)
 	}
 }

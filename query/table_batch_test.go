@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -447,7 +448,7 @@ func TestSingleTableBatchWarmZeroAllocs(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			allocs := testing.AllocsPerRun(50, func() {
+			allocs := alloctest.PerRun(50, func() {
 				cur, err := s.RunInto(&exec, batches, tc.args)
 				if err != nil {
 					t.Fatal(err)

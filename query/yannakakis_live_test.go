@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/colview"
 )
 
@@ -273,12 +274,12 @@ func TestYannakakisLiveZeroAllocsWarm(t *testing.T) {
 	if _, err := r.Enumerate(nil); err != nil {
 		t.Fatal(err)
 	}
-	aRed := testing.AllocsPerRun(100, func() {
+	aRed := alloctest.PerRun(100, func() {
 		if _, err := r.Reduce(q); err != nil {
 			t.Fatal(err)
 		}
 	})
-	aEnum := testing.AllocsPerRun(100, func() {
+	aEnum := alloctest.PerRun(100, func() {
 		if _, err := r.Enumerate(nil); err != nil {
 			t.Fatal(err)
 		}

@@ -7,6 +7,8 @@ import (
 	"slices"
 	"sync"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func refIndependentScan(tbl SharedScanTable, q SharedScanQuery) SharedScanResult {
@@ -230,7 +232,7 @@ func TestSharedScanHubZeroAllocsWarm(t *testing.T) {
 		for range 5 {
 			tc.fn()
 		}
-		if allocs := testing.AllocsPerRun(100, tc.fn); allocs != 0 {
+		if allocs := alloctest.PerRun(100, tc.fn); allocs != 0 {
 			t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
 		}
 	}

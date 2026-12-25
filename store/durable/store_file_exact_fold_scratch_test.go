@@ -4,6 +4,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -41,7 +42,7 @@ func TestPrimaryExactFoldScratchSlotSurvivesGCAndBoundsOversize(t *testing.T) {
 
 	// Zero-alloc gate on warm get/put cycle.
 	putPrimaryExactFoldScratch(got)
-	if a := testing.AllocsPerRun(500, func() {
+	if a := alloctest.PerRun(500, func() {
 		s := getPrimaryExactFoldScratch()
 		putPrimaryExactFoldScratch(s)
 	}); a != 0 {

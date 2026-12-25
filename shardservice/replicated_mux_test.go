@@ -61,6 +61,12 @@ func (o *muxTestOwner) setState(st raftservice.ServingState) {
 	o.mu.Unlock()
 }
 
+func (o *muxTestOwner) setReadHook(hook func(context.Context, raftservice.PointReadRequest) (raftservice.PointReadResult, error)) {
+	o.mu.Lock()
+	o.readHook = hook
+	o.mu.Unlock()
+}
+
 func (o *muxTestOwner) Probe(_ context.Context, _ raftmember.GroupKey) (raftservice.ServingState, error) {
 	return o.currentState(), nil
 }
@@ -79,8 +85,11 @@ func (o *muxTestOwner) ReadPoint(
 	req raftservice.PointReadRequest,
 ) (raftservice.PointReadResult, raftservice.PointReadLease, error) {
 	o.readCalls.Add(1)
-	if o.readHook != nil {
-		res, err := o.readHook(ctx, req)
+	o.mu.RLock()
+	hook := o.readHook
+	o.mu.RUnlock()
+	if hook != nil {
+		res, err := hook(ctx, req)
 		return res, nil, err
 	}
 	st := o.currentState()

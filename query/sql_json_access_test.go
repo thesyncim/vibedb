@@ -1,6 +1,10 @@
 package query
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
+)
 
 func TestSQLJSONAccessValuesNullsAndTextSemantics(t *testing.T) {
 	segment := mustSegment(t, `{"city":"Lisbon","score":92,"active":true,"nil":null,"nested":{"city":"Porto"},"items":["one",2],"a.b":"literal","q'k":"quote"}`)
@@ -85,7 +89,7 @@ func TestSQLJSONAccessWholeDocumentPredicatesAndZeroAlloc(t *testing.T) {
 			}
 			run()
 			run()
-			if n := testing.AllocsPerRun(100, run); n != 0 {
+			if n := alloctest.PerRun(100, run); n != 0 {
 				t.Fatalf("%g allocations", n)
 			}
 		})

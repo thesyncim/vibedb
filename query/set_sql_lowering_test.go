@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -319,7 +320,7 @@ func TestSQLSetTypedUnknownParametersAndPairwiseBoundaries(t *testing.T) {
 		[]string{`"x"`, `"y"`}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("parameter rows = %v, want %v", got, want)
 	}
-	if allocations := testing.AllocsPerRun(100, run); allocations != 0 {
+	if allocations := alloctest.PerRun(100, run); allocations != 0 {
 		t.Fatalf("warmed typed set parameter allocations = %.2f, want 0", allocations)
 	}
 
@@ -378,7 +379,7 @@ func TestSQLSetTypedUnknownParametersAndPairwiseBoundaries(t *testing.T) {
 	if got, want := setStatementCursorJSON(cursor), []string{"true", "false"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("grouped coercion rows = %v, want %v", got, want)
 	}
-	if allocations := testing.AllocsPerRun(100, groupRun); allocations != 0 {
+	if allocations := alloctest.PerRun(100, groupRun); allocations != 0 {
 		t.Fatalf("warmed grouped typed set allocations = %.2f, want 0", allocations)
 	}
 
@@ -511,7 +512,7 @@ func TestSQLSetTypedParenthesizedTailBoundaryAndEmptyLeafValidation(t *testing.T
 	if got, want := setStatementCursorJSON(boolCursor), []string{"true"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("empty boolean leaf rows = %v, want %v", got, want)
 	}
-	if allocations := testing.AllocsPerRun(100, boolRun); allocations != 0 {
+	if allocations := alloctest.PerRun(100, boolRun); allocations != 0 {
 		t.Fatalf("warmed empty boolean leaf allocated %.2f, want 0", allocations)
 	}
 
@@ -558,7 +559,7 @@ func TestSQLSetTypedSchemaPropagatesThroughDerivedAndCTE(t *testing.T) {
 				t.Fatalf("propagated schema = %+v, want SQL bool", schema)
 			}
 			buffer := make([]OutputColumn, 0, 1)
-			if allocations := testing.AllocsPerRun(100, func() {
+			if allocations := alloctest.PerRun(100, func() {
 				buffer = statement.AppendSchema(buffer[:0])
 			}); allocations != 0 {
 				t.Fatalf("warmed propagated schema allocated %.2f, want 0", allocations)
@@ -788,7 +789,7 @@ func TestSQLSetLoweringCancellationNoPartialAndWarmZeroAlloc(t *testing.T) {
 	if err != nil || execution.Result.RowCount != 3 {
 		t.Fatalf("warm run rows/error = %d/%v", execution.Result.RowCount, err)
 	}
-	if allocations := testing.AllocsPerRun(100, run); allocations != 0 {
+	if allocations := alloctest.PerRun(100, run); allocations != 0 {
 		t.Fatalf("warmed SQL set allocations = %.2f, want 0", allocations)
 	}
 	if err != nil {

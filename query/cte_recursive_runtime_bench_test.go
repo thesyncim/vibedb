@@ -1,6 +1,10 @@
 package query
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
+)
 
 func TestRecursiveCTEWarmedExecutionZeroAlloc(t *testing.T) {
 	input := buildRelationSpoolForTest(t, [][]string{
@@ -35,7 +39,7 @@ func TestRecursiveCTEWarmedExecutionZeroAlloc(t *testing.T) {
 		}
 	}
 	run()
-	if got := testing.AllocsPerRun(100, run); got != 0 {
+	if got := alloctest.PerRun(100, run); got != 0 {
 		t.Fatalf("warmed recursive CTE execution allocated %.1f times, want 0", got)
 	}
 	runtime.Release()
@@ -76,7 +80,7 @@ func TestRecursiveCTEBaseDeltaWarmedExecutionZeroAlloc(t *testing.T) {
 		runtime.releaseExecution(&frame)
 	}
 	run()
-	if got := testing.AllocsPerRun(100, run); got != 0 {
+	if got := alloctest.PerRun(100, run); got != 0 {
 		t.Fatalf("warmed base+delta recursive CTE allocated %.1f times, want 0", got)
 	}
 	runtime.Release()

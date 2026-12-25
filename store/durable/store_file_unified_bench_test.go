@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 )
@@ -442,7 +443,7 @@ func benchmarkUnifiedRenderedScan(b *testing.B, highCardinality, consumeAllBytes
 	}
 
 	var allocationErr error
-	allocs := testing.AllocsPerRun(5, func() {
+	allocs := alloctest.PerRun(5, func() {
 		rows = 0
 		_, allocationErr = snapshot.RangeRawBuffer(nil, visit)
 	})

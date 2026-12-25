@@ -3,6 +3,8 @@ package durable
 import (
 	"os"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 // Measure a whole block in one run. AllocsPerRun rounds fractional counts
@@ -45,7 +47,7 @@ func TestWriteBatchWarmedRecordAllocations(t *testing.T) {
 		}
 	}
 	batch.reset()
-	allocations := testing.AllocsPerRun(1_000, func() {
+	allocations := alloctest.PerRun(1_000, func() {
 		batch.reset()
 		for index := range values {
 			if putErr := batch.Put(key, values[index]); putErr != nil {
@@ -101,7 +103,7 @@ func testFileStoreWarmedPointMutationAllocations(
 	if _, err := collection.Put(key, value); err != nil {
 		t.Fatal(err)
 	}
-	replaceAllocs := testing.AllocsPerRun(1, func() {
+	replaceAllocs := alloctest.PerRun(1, func() {
 		for range pointAllocationBlock {
 			if created, putErr := collection.Put(key, value); putErr != nil || created {
 				panic("same-size replacement failed")
@@ -117,7 +119,7 @@ func testFileStoreWarmedPointMutationAllocations(
 	if err := collection.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	deleteRestoreAllocs := testing.AllocsPerRun(1, func() {
+	deleteRestoreAllocs := alloctest.PerRun(1, func() {
 		for range pointAllocationBlock {
 			if deleted, deleteErr := collection.Delete(key); deleteErr != nil || !deleted {
 				panic("delete failed")

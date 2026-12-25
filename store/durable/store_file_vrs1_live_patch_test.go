@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -112,7 +113,7 @@ func TestVRS1LivePatchBasicsAndFailClosed(t *testing.T) {
 	}
 	// Zero-alloc gate on warm ReadLivePointRowInt64.
 	lp := idx.LivePatch()
-	allocs := testing.AllocsPerRun(500, func() {
+	allocs := alloctest.PerRun(500, func() {
 		got, ok := lp.ReadLivePointRowInt64(0, 2)
 		if !ok || got != 10 {
 			t.Fatalf("got (%d, %v), want (10, true)", got, ok)
@@ -241,7 +242,7 @@ func TestVRS1DeltaOverlayOverflowZeroAllocsAndNoStorm(t *testing.T) {
 	}
 	wg.Wait()
 
-	allocs := testing.AllocsPerRun(500, func() {
+	allocs := alloctest.PerRun(500, func() {
 		if _, _, ok := tbl.AttachedVRS1LiveWithDelta(); ok {
 			t.Fatal("expected decline")
 		}

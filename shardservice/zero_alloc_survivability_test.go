@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -62,7 +63,7 @@ func TestZeroAllocHotPathsWireCursorAndMux(t *testing.T) {
 				t.Fatalf("warmup RoundTripInto: %v", err)
 			}
 		}
-		allocs := testing.AllocsPerRun(200, func() {
+		allocs := alloctest.PerRun(200, func() {
 			if err := mux.RoundTripInto(ctx, req, &dst, &payloadBuf); err != nil {
 				t.Fatalf("RoundTripInto: %v", err)
 			}
@@ -132,7 +133,7 @@ func TestZeroAllocHotPathsWireCursorAndMux(t *testing.T) {
 				t.Fatalf("warmup batch RoundTripInto: %v", err)
 			}
 		}
-		allocs := testing.AllocsPerRun(200, func() {
+		allocs := alloctest.PerRun(200, func() {
 			if err := mux.RoundTripInto(ctx, req, &dst, &payloadBuf); err != nil {
 				t.Fatalf("batch RoundTripInto: %v", err)
 			}
@@ -195,7 +196,7 @@ func TestZeroAllocHotPathsWireCursorAndMux(t *testing.T) {
 				t.Fatalf("warmup propose RoundTripInto: %v", err)
 			}
 		}
-		allocs := testing.AllocsPerRun(200, func() {
+		allocs := alloctest.PerRun(200, func() {
 			if err := mux.RoundTripInto(ctx, req, &dst, &payloadBuf); err != nil {
 				t.Fatalf("propose RoundTripInto: %v", err)
 			}
@@ -228,7 +229,7 @@ func TestZeroAllocHotPathsWireCursorAndMux(t *testing.T) {
 		if err := EncodeReplicatedResponse(io.Discard, resp); err != nil {
 			t.Fatalf("warmup EncodeReplicatedResponse: %v", err)
 		}
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			if err := EncodeReplicatedResponse(io.Discard, resp); err != nil {
 				t.Fatalf("EncodeReplicatedResponse: %v", err)
 			}
@@ -267,7 +268,7 @@ func TestZeroAllocHotPathsWireCursorAndMux(t *testing.T) {
 		if err != nil {
 			t.Fatalf("warmup stampEncodedSQLObservedTimestampInto: %v", err)
 		}
-		allocs := testing.AllocsPerRun(500, func() {
+		allocs := alloctest.PerRun(500, func() {
 			var encErr error
 			buf, encErr = encodeSQLReadCursorInto(buf, cursor, names, 64<<10, nil)
 			if encErr != nil {
@@ -304,7 +305,7 @@ func TestZeroAllocHotPathsWireCursorAndMux(t *testing.T) {
 		}
 		releasePooledShardRequest(pooled)
 
-		allocs := testing.AllocsPerRun(500, func() {
+		allocs := alloctest.PerRun(500, func() {
 			dst := acquirePooledShardRequest()
 			if decErr := decodeReplicatedSQLRequestInto(raw, dst); decErr != nil {
 				t.Fatal(decErr)
@@ -527,14 +528,14 @@ func TestMuxOverloadFrameBudgetAndHalfOpenTeardownZeroLeaks(t *testing.T) {
 	// Half-open teardown mid-flight: start blocked calls on a fresh gate, hard-close
 	// the underlying TCP socket, and verify all callers wake promptly with error.
 	blockGate := make(chan struct{})
-	owner.readHook = func(ctx context.Context, _ raftservice.PointReadRequest) (raftservice.PointReadResult, error) {
+	owner.setReadHook(func(ctx context.Context, _ raftservice.PointReadRequest) (raftservice.PointReadResult, error) {
 		select {
 		case <-blockGate:
 			return raftservice.PointReadResult{State: state, Applied: state.Status.Applied, Found: true, Value: []byte("x")}, nil
 		case <-ctx.Done():
 			return raftservice.PointReadResult{State: state}, ctx.Err()
 		}
-	}
+	})
 	var dropWG sync.WaitGroup
 	var dropErrs atomic.Int32
 	for range 8 {

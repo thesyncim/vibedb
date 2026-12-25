@@ -10,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -155,7 +156,7 @@ func TestMorselParallelLateMatParityAndZeroAllocSerial(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		clear(zAcc[:])
 		if _, err := snap.ExecuteLateMatAggWorkers(q, specs, zAcc[:], &sc, 1); err != nil {
 			t.Fatal(err)

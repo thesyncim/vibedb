@@ -1,6 +1,10 @@
 package query
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
+)
 
 func TestAppendPositionalNumber(t *testing.T) {
 	for in, want := range map[string]string{
@@ -19,10 +23,10 @@ func TestAppendPositionalNumber(t *testing.T) {
 	}
 	raw := []byte("1.25e1")
 	buf := make([]byte, 0, 32)
-	if n := testing.AllocsPerRun(100, func() { buf = AppendPositionalNumber(buf[:0], raw) }); n != 0 {
+	if n := alloctest.PerRun(100, func() { buf = AppendPositionalNumber(buf[:0], raw) }); n != 0 {
 		t.Fatalf("allocs = %v", n)
 	}
-	if n := testing.AllocsPerRun(100, func() { _ = PositionalNumberLen(raw) }); n != 0 {
+	if n := alloctest.PerRun(100, func() { _ = PositionalNumberLen(raw) }); n != 0 {
 		t.Fatalf("len allocs = %v", n)
 	}
 }

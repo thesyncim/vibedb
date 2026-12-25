@@ -3,6 +3,8 @@ package query
 import (
 	"errors"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestStatementRunIntermediateIntoExactSharedBoundary(t *testing.T) {
@@ -408,7 +410,7 @@ func TestStatementRunIntermediateIntoWarmPathsAllocateZero(t *testing.T) {
 			}
 			ordinary()
 			ordinary()
-			if allocs := testing.AllocsPerRun(100, ordinary); allocs != 0 {
+			if allocs := alloctest.PerRun(100, ordinary); allocs != 0 {
 				t.Fatalf("warm ordinary RunInto allocations = %.2f, want 0", allocs)
 			}
 
@@ -426,7 +428,7 @@ func TestStatementRunIntermediateIntoWarmPathsAllocateZero(t *testing.T) {
 			}
 			intermediate()
 			intermediate()
-			if allocs := testing.AllocsPerRun(100, intermediate); allocs != 0 {
+			if allocs := alloctest.PerRun(100, intermediate); allocs != 0 {
 				t.Fatalf("warm RunIntermediateInto allocations = %.2f, want 0", allocs)
 			}
 		})

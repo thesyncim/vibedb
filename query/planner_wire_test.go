@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -71,7 +72,7 @@ func TestSOTAPlannerFDGroupByRewriteEndToEnd(t *testing.T) {
 	}
 
 	// Warm re-plan + summary formatting must be 0 allocs.
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		if err := stmt.OptimizeJoinsFromVCS1SOTA(resolve, &fd); err != nil {
 			t.Fatal(err)
 		}
@@ -222,7 +223,7 @@ func TestSOTAPlannerBSIExactCorrelatedCardinalityAndJoinOrder(t *testing.T) {
 		Params: DefaultCBOCostParams(),
 	}
 	bsiTables := []BSITableIndex{bsiTbl}
-	if a := testing.AllocsPerRun(50, func() {
+	if a := alloctest.PerRun(50, func() {
 		res := OptimizeJoinOrderSOTA(in, bsiTables, nil, JoinTypeInner, nil, 0, nil, nil, &sotaSC)
 		if !res.OK || res.Estimates[0].ExactRows != 100 {
 			t.Fatalf("unexpected SOTA plan: %+v", res.Estimates[0])
@@ -303,7 +304,7 @@ func TestSOTAPlannerCyclicWCOJAndPredicateTransferDetection(t *testing.T) {
 		{Left: 1, Right: 2, LeftColID: 3, RightColID: 3, EquiJoin: true},
 		{Left: 2, Right: 0, LeftColID: 1, RightColID: 1, EquiJoin: true},
 	}
-	if a := testing.AllocsPerRun(100, func() {
+	if a := alloctest.PerRun(100, func() {
 		info := AnalyzeJoinGraphSOTA(edges, 3)
 		if !info.UseFreeJoinWCOJ {
 			t.Fatal("expected WCOJ")
@@ -361,7 +362,7 @@ func TestSOTAPlannerMultiModalSelectionAndZeroAlloc(t *testing.T) {
 		t.Fatalf("graph-first got %s, want GraphFirst", c2.Strategy)
 	}
 
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		_ = stmt.SelectMultiModalPlan(specSel, params)
 		_ = stmt.AppendSOTAPlanSummaryInto(buf[:0])
 	})

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -212,7 +213,7 @@ func TestUnifiedReadZeroAlloc(t *testing.T) {
 
 	key := []byte(keys[1234])
 	dst := make([]byte, 0, 4096)
-	if n := testing.AllocsPerRun(200, func() {
+	if n := alloctest.PerRun(200, func() {
 		out, found, err := snapshot.AppendRaw(dst[:0], key)
 		if err != nil || !found {
 			t.Fatal("AppendRaw")
@@ -234,7 +235,7 @@ func TestUnifiedReadZeroAlloc(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n := testing.AllocsPerRun(200, func() {
+	if n := alloctest.PerRun(200, func() {
 		out, found, err := snapshot.AppendField(dst[:0], probe, key)
 		if err != nil || !found {
 			t.Fatal("AppendField")
@@ -247,7 +248,7 @@ func TestUnifiedReadZeroAlloc(t *testing.T) {
 	if _, err := snapshot.RangeRawBuffer(nil, func(k, v []byte) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if n := testing.AllocsPerRun(3, func() {
+	if n := alloctest.PerRun(3, func() {
 		if _, err := snapshot.RangeRawBuffer(nil, func(k, v []byte) error { return nil }); err != nil {
 			t.Fatal("RangeRawBuffer")
 		}
@@ -262,7 +263,7 @@ func TestUnifiedReadZeroAlloc(t *testing.T) {
 	if _, err := snapshot.FilterEqCount(filter); err != nil {
 		t.Fatal(err)
 	}
-	if n := testing.AllocsPerRun(3, func() {
+	if n := alloctest.PerRun(3, func() {
 		result, err := snapshot.FilterEqCount(filter)
 		if err != nil || result.Matched == 0 {
 			t.Fatal("FilterEqCount")
@@ -290,7 +291,7 @@ func TestUnifiedReadZeroAlloc(t *testing.T) {
 		t.Fatalf("scalar number filter = (%+v,%v), want matched=%d fallback=0",
 			result, err, wantNumbers)
 	}
-	if n := testing.AllocsPerRun(3, func() {
+	if n := alloctest.PerRun(3, func() {
 		result, err := snapshot.FilterEqCount(numberFilter)
 		if err != nil || result.Matched != wantNumbers || result.Fallback != 0 {
 			t.Fatal("numeric FilterEqCount")
@@ -307,7 +308,7 @@ func TestUnifiedReadZeroAlloc(t *testing.T) {
 	if err != nil || result.Matched != 0 || result.Fallback != 0 {
 		t.Fatalf("fractional number filter = (%+v,%v), want no match/fallback", result, err)
 	}
-	if n := testing.AllocsPerRun(3, func() {
+	if n := alloctest.PerRun(3, func() {
 		result, err := snapshot.FilterEqCount(fractionFilter)
 		if err != nil || result.Matched != 0 || result.Fallback != 0 {
 			t.Fatal("fractional FilterEqCount")

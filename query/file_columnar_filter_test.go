@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 )
 
@@ -169,12 +170,12 @@ func TestColumnarBoolColWordFilterParityAndZeroAlloc(t *testing.T) {
 			col.AppendBool(i%5 == 0)
 		}
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		selBuf = filterBoolCol(&col, true, nil, selBuf)
 	}); allocs != 0 {
 		t.Fatalf("filterBoolCol(true) allocated %.2f allocs/op, want 0", allocs)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		selBuf = filterBoolCol(&col, false, nil, selBuf)
 	}); allocs != 0 {
 		t.Fatalf("filterBoolCol(false) allocated %.2f allocs/op, want 0", allocs)
@@ -300,7 +301,7 @@ func TestColumnarDictBytesCmpAndInParityAndZeroAlloc(t *testing.T) {
 	// Verify 0 allocs/op on warm filterBytesCmp & filterColumnarIn.
 	dictCol := makeBenchQueryDictCol(t, true)
 	tgt := []byte("eu-west-1")
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		selBuf = filterBytesCmp(Gt, dictCol, tgt, nil, selBuf)
 	}); allocs != 0 {
 		t.Fatalf("filterBytesCmp(dict) allocated %.2f allocs/op, want 0", allocs)
@@ -309,7 +310,7 @@ func TestColumnarDictBytesCmpAndInParityAndZeroAlloc(t *testing.T) {
 		{kind: kindString, sval: "us-east-1"},
 		{kind: kindString, sval: "eu-central-1"},
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		var ok bool
 		selBuf, ok = filterColumnarIn(dictCol, lits, nil, selBuf)
 		if !ok {

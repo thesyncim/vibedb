@@ -3,6 +3,7 @@ package query
 import (
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
@@ -24,7 +25,7 @@ func TestExtAggWholeRowNamesOrderedSlab(t *testing.T) {
 	var spec extAggColumnSpec
 	spec.wholeRowNames = slab
 	var out []byte
-	allocs := testing.AllocsPerRun(500, func() {
+	allocs := alloctest.PerRun(500, func() {
 		out = out[:0]
 		out = append(out, '{')
 		for k := range spec.wholeRowNames.Len() {

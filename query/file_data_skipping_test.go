@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -96,7 +97,7 @@ func TestRunFileCompactDataSkippingReopenAndMutation(t *testing.T) {
 	visit := func(_, _ []byte) error { return nil }
 	var scanErr error
 	var scanScratch []byte
-	if allocs := testing.AllocsPerRun(5, func() {
+	if allocs := alloctest.PerRun(5, func() {
 		scanScratch, scanErr = snapshot.RangeDataSkippingRawBuffer(
 			&direct, scanScratch, visit,
 		)

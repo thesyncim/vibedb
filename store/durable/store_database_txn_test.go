@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -1295,7 +1296,7 @@ func TestDatabaseTxnAllocationBudget(t *testing.T) {
 		t.Fatalf("warm: %v", err)
 	}
 	const perTargetBudget = 64
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		if err := UpdateTables(log, members, limits, workload); err != nil {
 			t.Fatalf("commit: %v", err)
 		}

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -143,7 +144,7 @@ func TestPrimaryLiveTableZeroAllocPatch(t *testing.T) {
 	}
 
 	// Revive tombstoned tile and verify 0 allocations on patch and word.
-	allocs := testing.AllocsPerRun(1000, func() {
+	allocs := alloctest.PerRun(1000, func() {
 		big.patch(0, 0xdeadbeef)
 		if big.word(0) != 0xdeadbeef {
 			t.Fatal("unexpected word after patch")
@@ -157,7 +158,7 @@ func TestPrimaryLiveTableZeroAllocPatch(t *testing.T) {
 	// Verify admitLookup performs 0 allocations for live & tombstoned tiles.
 	var scratch [storeio.TermPostingTileChunks]uint64
 	admit := big.admitLookup(&scratch)
-	admitAllocs := testing.AllocsPerRun(1000, func() {
+	admitAllocs := alloctest.PerRun(1000, func() {
 		m := admit(4)
 		if m == nil || m[0] != (uint64(1)<<1) {
 			t.Fatal("unexpected admitLookup result")
@@ -664,7 +665,7 @@ func TestStructuralEpochIsolation(t *testing.T) {
 			t.Fatal("changed published epoch")
 		}
 	}
-	if n := testing.AllocsPerRun(25, run); n != 0 {
+	if n := alloctest.PerRun(25, run); n != 0 {
 		t.Fatal("warm structural workspace allocations", n)
 	}
 	base.ensureOverlayLocked()
@@ -764,7 +765,7 @@ func TestExactRecordGrowthAndReuse(t *testing.T) {
 			t.Fatal(i)
 		}
 	}
-	if n := testing.AllocsPerRun(10, fill); n != 0 {
+	if n := alloctest.PerRun(10, fill); n != 0 {
 		t.Fatal("warmed allocations", n)
 	}
 	for i := range primaryExactOverlayTileRecordCap {

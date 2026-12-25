@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/query"
 )
@@ -34,7 +35,7 @@ func TestDecodeReplicatedSQLResponseIntoZeroAlloc(t *testing.T) {
 	if _, err := DecodeReplicatedSQLResponseInto(frame, &ws); err != nil {
 		t.Fatalf("warmup decode: %v", err)
 	}
-	allocs := testing.AllocsPerRun(200, func() {
+	allocs := alloctest.PerRun(200, func() {
 		got, err := DecodeReplicatedSQLResponseInto(frame, &ws)
 		if err != nil || got.Rows.Len() != 1 {
 			t.Fatalf("decode failed: %v", err)
@@ -65,7 +66,7 @@ func TestAppendRequestBytesZeroAlloc(t *testing.T) {
 	if err != nil {
 		t.Fatalf("warmup encode: %v", err)
 	}
-	allocs := testing.AllocsPerRun(200, func() {
+	allocs := alloctest.PerRun(200, func() {
 		var encErr error
 		buf, encErr = AppendRequestBytes(buf[:0], req)
 		if encErr != nil || len(buf) == 0 {
@@ -88,7 +89,7 @@ func TestParamRuntimeRefZeroAlloc(t *testing.T) {
 	var nums [5]query.Number
 	var strs [5]string
 	var dst [5]any
-	allocs := testing.AllocsPerRun(200, func() {
+	allocs := alloctest.PerRun(200, func() {
 		for i := range params {
 			dst[i] = params[i].RuntimeRef(&nums[i], &strs[i])
 		}
@@ -132,7 +133,7 @@ func TestReplicatedMuxRoundTripIntoZeroAlloc(t *testing.T) {
 			t.Fatalf("warmup RoundTripInto: %v", err)
 		}
 	}
-	allocs := testing.AllocsPerRun(200, func() {
+	allocs := alloctest.PerRun(200, func() {
 		if err := mux.RoundTripInto(ctx, req, &dst, &payloadBuf); err != nil {
 			t.Fatalf("RoundTripInto: %v", err)
 		}
@@ -155,7 +156,7 @@ func TestReplicatedMuxSlotFreelistZeroAlloc(t *testing.T) {
 	}
 	defer func() { _ = mux.Close() }()
 	ctx := context.Background()
-	if allocs := testing.AllocsPerRun(500, func() {
+	if allocs := alloctest.PerRun(500, func() {
 		idx, err := mux.acquireSlotIdx(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -181,7 +182,7 @@ func TestReplicatedMuxSlotFreelistZeroAlloc(t *testing.T) {
 	for i := len(mc.slots) - 1; i >= 0; i-- {
 		mc.pushFreeShard(&mc.freeShards[i&muxServerFreeMask], uint32(i))
 	}
-	if allocs := testing.AllocsPerRun(500, func() {
+	if allocs := alloctest.PerRun(500, func() {
 		slot, err := mc.acquireSlot()
 		if err != nil {
 			t.Fatal(err)

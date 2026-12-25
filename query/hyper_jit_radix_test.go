@@ -5,6 +5,7 @@ import (
 	"runtime/debug"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/exprjit"
 	"github.com/thesyncim/vibedb/internal/pipe"
 )
@@ -218,12 +219,12 @@ func TestOLAPJITEngineParityAndZeroAllocs(t *testing.T) {
 	if jitRadixRaceEnabled() {
 		return
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		_, _, _ = eng.EvalTPCHQ6(ship, disc, qty, ext)
 	}); a != 0 {
 		t.Fatalf("EvalTPCHQ6 warm allocs=%.2f, want 0", a)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		clear(mSums[:])
 		clear(mCnts[:])
 		clear(mMins[:])
@@ -232,29 +233,29 @@ func TestOLAPJITEngineParityAndZeroAllocs(t *testing.T) {
 	}); a != 0 {
 		t.Fatalf("EvalHitsQ7MultiAgg warm allocs=%.2f, want 0", a)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		_, _ = eng.EvalDateYearSum(ship)
 	}); a != 0 {
 		t.Fatalf("EvalDateYearSum warm allocs=%.2f, want 0", a)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		_, _ = eng.EvalClampSum(rw)
 	}); a != 0 {
 		t.Fatalf("EvalClampSum warm allocs=%.2f, want 0", a)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		_, _ = eng.EvalNonNullCount(rw, nullMask)
 	}); a != 0 {
 		t.Fatalf("EvalNonNullCount warm allocs=%.2f, want 0", a)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		clear(gSums[:])
 		clear(gCnts[:])
 		_ = eng.EvalHitsQ7(adv, gSums[:], gCnts[:])
 	}); a != 0 {
 		t.Fatalf("EvalHitsQ7 warm allocs=%.2f, want 0", a)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		_ = FastRadixCountDistinct(&rsc, keys, ones)
 	}); a != 0 {
 		t.Fatalf("FastRadixCountDistinct warm allocs=%.2f, want 0", a)

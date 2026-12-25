@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -407,7 +408,7 @@ func TestFilePrimaryDenseDeleteHygieneMetadataOnly(t *testing.T) {
 	// delete+restore logical operation as the competitive churn workload.
 	const at = documents / 2
 	key, value := []byte(keys[at]), docs[at]
-	allocs := testing.AllocsPerRun(100, func() {
+	allocs := alloctest.PerRun(100, func() {
 		deleted, deleteErr := collection.Delete(key)
 		if deleteErr != nil || !deleted {
 			panic(fmt.Sprintf("Delete = (%v,%v)", deleted, deleteErr))

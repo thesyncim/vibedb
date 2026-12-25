@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -282,7 +283,7 @@ func TestVecBatchWarmZeroAllocs(t *testing.T) {
 	check := func(name string, fn func()) {
 		t.Helper()
 		fn()
-		if allocs := testing.AllocsPerRun(100, fn); allocs != 0 {
+		if allocs := alloctest.PerRun(100, fn); allocs != 0 {
 			t.Fatalf("%s allocs/run = %.2f, want 0", name, allocs)
 		}
 	}

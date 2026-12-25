@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -491,7 +492,7 @@ func TestZeroAllocWarmPrefixAndInMultiProbe(t *testing.T) {
 					t.Fatalf("warm %s: masks=%v err=%v", tc.name, masks, err)
 				}
 			}
-			allocs := testing.AllocsPerRun(100, func() {
+			allocs := alloctest.PerRun(100, func() {
 				masks, err := p.fileCandidateMasks(durableSnap, &session, &w)
 				if err != nil || len(masks) == 0 {
 					panic("warm probe failed")
@@ -522,7 +523,7 @@ func TestZeroAllocWarmPrefixAndInMultiProbe(t *testing.T) {
 					t.Fatalf("warm %s: masks=%v err=%v", tc.name, masks, err)
 				}
 			}
-			allocs := testing.AllocsPerRun(100, func() {
+			allocs := alloctest.PerRun(100, func() {
 				masks, err := p.storeCandidateMasks(heapSnap, &w)
 				if err != nil || len(masks) == 0 {
 					panic("warm heap probe failed")

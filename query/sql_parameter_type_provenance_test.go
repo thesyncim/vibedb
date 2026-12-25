@@ -1,6 +1,10 @@
 package query
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
+)
 
 func TestStatementParameterTypeTargetDefaultProvenance(t *testing.T) {
 	for _, test := range []struct {
@@ -34,7 +38,7 @@ func TestStatementParameterTypeTargetDefaultProvenance(t *testing.T) {
 				t.Fatalf("ParameterTypeTargetDefault(0) = %v, want %v",
 					got, test.wantDefaulted)
 			}
-			if allocations := testing.AllocsPerRun(1000, func() {
+			if allocations := alloctest.PerRun(1000, func() {
 				_ = statement.ParameterTypeTargetDefault(0)
 			}); allocations != 0 {
 				t.Fatalf("provenance lookup allocated %.2f times, want zero", allocations)

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -238,7 +239,7 @@ func TestPrimaryLeafCoalesceIdleZeroAllocs(t *testing.T) {
 	if _, err := tbl.CoalesceUnderfilledLeaves(PrimaryCoalescePairsPerFlush); err != nil {
 		t.Fatal(err)
 	}
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		if _, err := tbl.CoalesceUnderfilledLeaves(PrimaryCoalescePairsPerFlush); err != nil {
 			t.Fatal(err)
 		}

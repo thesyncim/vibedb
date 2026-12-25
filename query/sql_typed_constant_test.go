@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -168,7 +169,7 @@ func TestSQLPostgreSQLTypedValuesInferParametersAndUnknownStrings(t *testing.T) 
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed typed VALUES binding allocated %.2f/run", allocs)
 	}
 
@@ -307,7 +308,7 @@ func TestSQLPostgreSQLTypedConstantLeftPredicateUsesNativeZeroCostLane(t *testin
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed typed-left predicate allocated %.2f/run", allocs)
 	}
 }
@@ -342,7 +343,7 @@ func TestSQLPostgreSQLTypedBooleanCASETruthPrunesWithoutScalarCondition(t *testi
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed typed CASE truth allocated %.2f/run", allocs)
 	}
 }
@@ -379,7 +380,7 @@ func TestSQLPostgreSQLTypedConstantsPreparedWarmZeroAlloc(t *testing.T) {
 		}
 	}
 	run()
-	if allocs := testing.AllocsPerRun(100, run); allocs != 0 {
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
 		t.Fatalf("warmed typed constants allocated %.2f/run", allocs)
 	}
 }

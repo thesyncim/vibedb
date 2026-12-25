@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -124,7 +125,7 @@ func TestFileScanAllocs(t *testing.T) {
 			for range 8 {
 				run()
 			}
-			if allocs := testing.AllocsPerRun(20, run); allocs != 0 {
+			if allocs := alloctest.PerRun(20, run); allocs != 0 {
 				t.Errorf("%s/%d: %.0f allocs per warm run, want 0", s.name, n, allocs)
 			}
 			exec.Release()

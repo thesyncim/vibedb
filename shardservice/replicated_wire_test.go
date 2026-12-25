@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -395,7 +396,7 @@ func TestReplicatedMembershipDecodeAllocationBound(t *testing.T) {
 	}
 	data := encoded.Bytes()
 	var reader bytes.Reader
-	allocations := testing.AllocsPerRun(1000, func() {
+	allocations := alloctest.PerRun(1000, func() {
 		reader.Reset(data)
 		decoded, err := DecodeReplicatedRequest(&reader)
 		if err != nil || decoded.Membership.TargetMember != 8 {
@@ -412,7 +413,7 @@ func TestReplicatedMembershipPreflightsExactBodyBeforeAllocation(t *testing.T) {
 	header[0] = tagReplicatedMembershipRequest
 	binary.BigEndian.PutUint32(header[1:], uint32(4+replicatedMembershipRequestBodyBytes+1))
 	var reader bytes.Reader
-	allocations := testing.AllocsPerRun(1000, func() {
+	allocations := alloctest.PerRun(1000, func() {
 		reader.Reset(header[:])
 		if _, err := DecodeReplicatedRequest(&reader); !errors.Is(err, ErrReplicatedWire) {
 			panic("membership preflight")
@@ -423,7 +424,7 @@ func TestReplicatedMembershipPreflightsExactBodyBeforeAllocation(t *testing.T) {
 	}
 	binary.BigEndian.PutUint32(header[1:], uint32(4+replicatedMembershipRequestBodyBytes))
 	badPrefix := append(header[:], replicatedWireVersion+1, byte(ReplicatedMembership))
-	allocations = testing.AllocsPerRun(1000, func() {
+	allocations = alloctest.PerRun(1000, func() {
 		reader.Reset(badPrefix)
 		if _, err := DecodeReplicatedRequest(&reader); !errors.Is(err, ErrReplicatedWire) {
 			panic("membership prefix preflight")
@@ -829,7 +830,7 @@ func TestReplicatedResponseRequestBoundRejectsOversizeHeaderBeforeAllocation(t *
 	var header [5]byte
 	header[0] = tagReplicatedResponse
 	binary.BigEndian.PutUint32(header[1:], uint32(maximum+1+4))
-	allocs := testing.AllocsPerRun(1000, func() {
+	allocs := alloctest.PerRun(1000, func() {
 		if _, err := decodeReplicatedResponseLimit(bytes.NewReader(header[:]), maximum); !errors.Is(err, errFrameTooLarge) {
 			panic(err)
 		}
@@ -948,7 +949,7 @@ func TestReplicatedCompletionWireValidatesFixedResultGrammar(t *testing.T) {
 	if !validReplicatedResponse(valid) {
 		t.Fatal("canonical mutation result was rejected")
 	}
-	if allocations := testing.AllocsPerRun(1000, func() {
+	if allocations := alloctest.PerRun(1000, func() {
 		if !validReplicatedResponse(valid) {
 			panic("canonical mutation result rejected")
 		}
@@ -1524,7 +1525,7 @@ func TestEncodeReplicatedResponseDirectSQLResultMatchesCanonical(t *testing.T) {
 				t.Fatal("EncodeReplicatedResponse mutated caller response")
 			}
 			// Warm FrameEncoder must emit 0 allocations for direct sqlResult encoding.
-			allocs := testing.AllocsPerRun(50, func() {
+			allocs := alloctest.PerRun(50, func() {
 				if err := reused.EncodeReplicatedResponse(io.Discard, directResp); err != nil {
 					t.Fatal(err)
 				}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -149,7 +150,7 @@ func TestColumnBlockShapes(t *testing.T) {
 		}
 	}
 	run()
-	if n := testing.AllocsPerRun(20, run); n != 0 {
+	if n := alloctest.PerRun(20, run); n != 0 {
 		t.Errorf("%v allocs per scan", n)
 	}
 }
@@ -207,7 +208,7 @@ func TestVisitColumnBlocksDeliversTypedRowsAsJSON(t *testing.T) {
 	if n != rows || mismatch != "" {
 		t.Fatalf("read %d rows, want %d; %s", n, rows, mismatch)
 	}
-	if allocs := testing.AllocsPerRun(20, read); allocs != 0 {
+	if allocs := alloctest.PerRun(20, read); allocs != 0 {
 		t.Fatalf("%v allocations per scan, want 0", allocs)
 	}
 }

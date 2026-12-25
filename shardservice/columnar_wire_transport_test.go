@@ -9,6 +9,7 @@ import (
 	"net"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/codec"
 	"github.com/thesyncim/vibedb/internal/exprjit"
 	"github.com/thesyncim/vibedb/internal/index"
@@ -161,7 +162,7 @@ func TestColumnarWireZeroAllocsWarm(t *testing.T) {
 	if err := cr.DecodeEnvelopeInto(&out, env); err != nil {
 		t.Fatal(err)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		env, err = cw.EncodeEnvelopeInto(env[:0], f)
 		if err != nil {
 			t.Fatal(err)
@@ -169,7 +170,7 @@ func TestColumnarWireZeroAllocsWarm(t *testing.T) {
 	}); a != 0 {
 		t.Fatalf("EncodeEnvelopeInto allocs=%.2f, want 0.00", a)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		if err := cr.DecodeEnvelopeInto(&out, env); err != nil {
 			t.Fatal(err)
 		}
@@ -293,7 +294,7 @@ func TestColumnarWireStatefulVWS1TCPDesyncResetAndZeroAllocs(t *testing.T) {
 	if err := rWarm.DecodeEnvelopeInto(&got, buf); err != nil {
 		t.Fatal(err)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		buf, err = wWarm.EncodeEnvelopeInto(buf[:0], fWarm)
 		if err != nil {
 			t.Fatal(err)
@@ -301,7 +302,7 @@ func TestColumnarWireStatefulVWS1TCPDesyncResetAndZeroAllocs(t *testing.T) {
 	}); a != 0 {
 		t.Fatalf("VWS1 EncodeEnvelopeInto allocs=%.2f, want 0.00", a)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		if err := rWarm.DecodeEnvelopeInto(&got, buf); err != nil {
 			t.Fatal(err)
 		}
@@ -588,7 +589,7 @@ func TestColumnarWirePushdownSnapshotsAndPointLookup(t *testing.T) {
 	if _, err := rp.FilterAndStreamVWS1(cp, stPart, &in, f, cwWarm); err != nil {
 		t.Fatal(err)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		if _, err := rp.FilterAndStreamVWS1(cp, stPart, &in, f, cwWarm); err != nil {
 			panic(err)
 		}
@@ -655,7 +656,7 @@ func TestColumnarWirePushdownSnapshotsAndPointLookup(t *testing.T) {
 		t.Fatalf("expected BFF1 to short-circuit >=1950/2000 misses, got %d", skipped)
 	}
 	binary.BigEndian.PutUint64(kb[:], keys[7])
-	if a := testing.AllocsPerRun(50, func() {
+	if a := alloctest.PerRun(50, func() {
 		_, _, _ = psc.Lookup(keys[7], kb[:])
 	}); a != 0 {
 		t.Fatalf("RemotePointShortCircuit.Lookup allocs=%.2f, want 0.00", a)

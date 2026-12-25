@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 )
 
@@ -369,7 +370,7 @@ func TestDisjunctiveORTopKZeroAllocsWarm(t *testing.T) {
 		for range 5 {
 			dst = idx.SearchTopKInto(tc.q, dst[:0], &sc)
 		}
-		allocs := testing.AllocsPerRun(100, func() {
+		allocs := alloctest.PerRun(100, func() {
 			dst = idx.SearchTopKInto(tc.q, dst[:0], &sc)
 		})
 		if allocs != 0 {
@@ -379,7 +380,7 @@ func TestDisjunctiveORTopKZeroAllocsWarm(t *testing.T) {
 	for range 5 {
 		dst = idx.SearchTextTopKInto(1, "alpha med005", DisjunctiveTermOR, false, 0, 0, nil, 20, 0, dst[:0], &sc)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		dst = idx.SearchTextTopKInto(1, "alpha med005", DisjunctiveTermOR, false, 0, 0, nil, 20, 0, dst[:0], &sc)
 	}); allocs != 0 {
 		t.Fatalf("SearchTextTopKInto warm allocs = %.2f, want 0", allocs)

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -111,7 +112,7 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 	if err := run(); err != nil {
 		t.Fatalf("warmup: %v", err)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		if err := run(); err != nil {
 			t.Fatal(err)
 		}
@@ -287,7 +288,7 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 			if fq.name == "tenant_in" && string(ws.RawStream[:4]) != "CWPT" {
 				t.Fatalf("%s: expected CWPT magic on 50%% dense leaf, got %q", fq.name, string(ws.RawStream[:4]))
 			}
-			if a := testing.AllocsPerRun(20, func() {
+			if a := alloctest.PerRun(20, func() {
 				if err := runFilt(); err != nil {
 					t.Fatal(err)
 				}
@@ -317,7 +318,7 @@ func TestLiveCWPTDispatchZeroAllocs(t *testing.T) {
 				// Verify warm zero-alloc workspace decode for CSBA frames within the
 				// workspace retention bound (<= 1024 rows and <= 8192 cells).
 				if fq.want <= 1024 && fq.want*len(names) <= 8192 {
-					if a := testing.AllocsPerRun(20, func() {
+					if a := alloctest.PerRun(20, func() {
 						ws.Reset()
 						ws.RawColwire = false
 						r, e := DecodeReplicatedSQLResponseInto(out, &ws)

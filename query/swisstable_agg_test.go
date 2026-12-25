@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestSwissMatchSIMDMatchesSWAR(t *testing.T) {
@@ -305,19 +307,19 @@ func TestSwissTableAggZeroAllocs(t *testing.T) {
 
 	it := NewSwissInt64Agg(groups, true)
 	it.AddInt64Batch(intKeys, vals, nil)
-	if n := testing.AllocsPerRun(20, func() {
+	if n := alloctest.PerRun(20, func() {
 		it.Reset()
 		it.AddInt64Batch(intKeys, vals, nil)
 	}); n != 0 {
 		t.Fatalf("SwissInt64Agg Reset+AddInt64Batch allocs/run = %v, want 0", n)
 	}
-	if n := testing.AllocsPerRun(20, func() {
+	if n := alloctest.PerRun(20, func() {
 		it.Reset()
 		it.AddInt64Batch(intKeys, vals, sel)
 	}); n != 0 {
 		t.Fatalf("SwissInt64Agg Reset+AddInt64Batch(sel) allocs/run = %v, want 0", n)
 	}
-	if n := testing.AllocsPerRun(50, func() {
+	if n := alloctest.PerRun(50, func() {
 		if _, ok := it.LookupInt64(intKeys[0]); !ok {
 			t.Fatal("missing key")
 		}
@@ -329,7 +331,7 @@ func TestSwissTableAggZeroAllocs(t *testing.T) {
 	if err := bt.AddFlatBytesBatch(flatData, flatEnds, vals, nil); err != nil {
 		t.Fatal(err)
 	}
-	if n := testing.AllocsPerRun(20, func() {
+	if n := alloctest.PerRun(20, func() {
 		bt.Reset()
 		if err := bt.AddFlatBytesBatch(flatData, flatEnds, vals, nil); err != nil {
 			t.Fatal(err)
@@ -337,7 +339,7 @@ func TestSwissTableAggZeroAllocs(t *testing.T) {
 	}); n != 0 {
 		t.Fatalf("SwissBytesAgg Reset+AddFlatBytesBatch allocs/run = %v, want 0", n)
 	}
-	if n := testing.AllocsPerRun(20, func() {
+	if n := alloctest.PerRun(20, func() {
 		bt.Reset()
 		if err := bt.AddBytesBatch(byteKeys, vals, sel); err != nil {
 			t.Fatal(err)
@@ -345,7 +347,7 @@ func TestSwissTableAggZeroAllocs(t *testing.T) {
 	}); n != 0 {
 		t.Fatalf("SwissBytesAgg Reset+AddBytesBatch(sel) allocs/run = %v, want 0", n)
 	}
-	if n := testing.AllocsPerRun(50, func() {
+	if n := alloctest.PerRun(50, func() {
 		if _, ok := bt.LookupBytes(byteKeys[0]); !ok {
 			t.Fatal("missing key")
 		}
@@ -634,7 +636,7 @@ func TestSwissInt64AggHyperParityAndZeroAllocs(t *testing.T) {
 	if _, err := tbl.AddInt64BatchHyper(keys, vals, HyperConfig{Workers: 1}); err != nil {
 		t.Fatal(err)
 	}
-	allocs := testing.AllocsPerRun(5, func() {
+	allocs := alloctest.PerRun(5, func() {
 		if _, err := tbl.AddInt64BatchHyper(keys, vals, HyperConfig{Workers: 1}); err != nil {
 			panic(err)
 		}
@@ -642,7 +644,7 @@ func TestSwissInt64AggHyperParityAndZeroAllocs(t *testing.T) {
 	if allocs != 0 {
 		t.Fatalf("AddInt64BatchHyper warm 1w allocs = %.2f, want 0.00", allocs)
 	}
-	allocsBatch := testing.AllocsPerRun(5, func() {
+	allocsBatch := alloctest.PerRun(5, func() {
 		tbl.Reset()
 		tbl.AddInt64Batch(keys, vals, nil)
 	})

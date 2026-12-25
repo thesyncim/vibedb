@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -794,7 +795,7 @@ func TestReplicatedSQLNestedLengthsRejectBeforeAllocation(t *testing.T) {
 		if err := decode(); !errors.Is(err, ErrReplicatedWire) {
 			t.Fatalf("response=%v malformed nested length error=%v", response, err)
 		}
-		if allocations := testing.AllocsPerRun(100, func() {
+		if allocations := alloctest.PerRun(100, func() {
 			if decode() == nil {
 				panic("invalid frame accepted")
 			}

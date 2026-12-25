@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func TestResetBoolSliceZeroAllocs(t *testing.T) {
@@ -16,7 +18,7 @@ func TestResetBoolSliceZeroAllocs(t *testing.T) {
 			t.Fatalf("buf[%d] not cleared", i)
 		}
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		buf = resetBoolSlice(buf, 32)
 	}); allocs != 0 {
 		t.Fatalf("resetBoolSlice allocs=%v want=0", allocs)
@@ -41,7 +43,7 @@ func TestWriteBatchReplaceValueZeroAllocsWithinCap(t *testing.T) {
 	if got := string(b.value(b.entries[1])); got != "tail" {
 		t.Fatalf("entry 1 got=%q want=tail", got)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		b.replaceValue(0, []byte("12"))
 		b.replaceValue(0, []byte("123456"))
 	}); allocs != 0 {
@@ -61,7 +63,7 @@ func TestCheckpointMembershipChecksummedZeroAllocs(t *testing.T) {
 	if !ok || gotSize != size {
 		t.Fatalf("checksummed got=(%d,%v) want=(%d,true)", gotSize, ok, size)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		s, good := checkpointMembershipChecksummed(buf)
 		if !good || s != size {
 			t.Fatal("unexpected checksum mismatch")

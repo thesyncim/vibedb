@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -220,7 +221,7 @@ func TestFileExecuteFTSBP128WarmZeroAllocs(t *testing.T) {
 	if err != nil || !ok || len(hits) == 0 {
 		t.Fatalf("SearchBP128TopKInto warm setup: len=%d ok=%v err=%v", len(hits), ok, err)
 	}
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		if !translateFileTINQLToPGFTS(&sc.tsq, "quantum lattice", &sc.terms) {
 			t.Fatal("unexpected decline")
 		}
@@ -287,7 +288,7 @@ func TestFileExecuteFTSBP128BMWParityAndZeroAllocs(t *testing.T) {
 	if _, usedBMW, ok, err := bundle.searchTopKInto(&sc.tsq, 10, &sc); err != nil || !ok || !usedBMW {
 		t.Fatalf("warm setup failed: usedBMW=%v ok=%v err=%v", usedBMW, ok, err)
 	}
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := alloctest.PerRun(50, func() {
 		if !translateFileTINQLToPGFTS(&sc.tsq, "quantum OR photon", &sc.terms) {
 			t.Fatal("unexpected decline")
 		}

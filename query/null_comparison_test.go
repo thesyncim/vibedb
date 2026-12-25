@@ -1,6 +1,10 @@
 package query
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
+)
 
 func TestNullSafeComparisonWarmExecution(t *testing.T) {
 	statement, err := PrepareStatement(`SELECT CASE WHEN n IS NOT DISTINCT FROM ? THEN TRUE ELSE FALSE END FROM docs ORDER BY id`)
@@ -35,7 +39,7 @@ func TestNullSafeComparisonWarmExecution(t *testing.T) {
 	}
 	run()
 	run()
-	if allocations := testing.AllocsPerRun(100, run); allocations != 0 {
+	if allocations := alloctest.PerRun(100, run); allocations != 0 {
 		t.Fatalf("warm allocations=%g", allocations)
 	}
 }

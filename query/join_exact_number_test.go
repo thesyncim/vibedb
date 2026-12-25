@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -61,7 +62,7 @@ func TestExactJoinNumberHashWarmAllocations(t *testing.T) {
 	number := []byte("123456789012345678901234567890e" +
 		"10000000000000000000000000000000000000000")
 	hashSink = hashExactJoinNumber(seed, number)
-	if got := testing.AllocsPerRun(1_000, func() {
+	if got := alloctest.PerRun(1_000, func() {
 		hashSink = hashExactJoinNumber(seed, number)
 	}); got != 0 {
 		t.Fatalf("exact numeric join hash allocated %.2f times per call", got)
@@ -164,7 +165,7 @@ func TestExactJoinInt64FastPathParity(t *testing.T) {
 	// Verify 0 allocs on int64 fast path.
 	cell := scalar{kind: kindNumber, isInt: true, ival: 123456789}
 	hashSink = hashJoinValue(seed, cell)
-	if allocs := testing.AllocsPerRun(1000, func() {
+	if allocs := alloctest.PerRun(1000, func() {
 		hashSink = hashJoinValue(seed, cell)
 	}); allocs != 0 {
 		t.Fatalf("hashJoinValue(isInt) allocated %.2f times/call", allocs)

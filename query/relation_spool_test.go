@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 )
@@ -200,7 +201,7 @@ func TestRelationSpoolMixedCellWarmMaterializationIsAllocationFree(t *testing.T)
 	}
 	run()
 	run()
-	if got := testing.AllocsPerRun(100, run); got != 0 {
+	if got := alloctest.PerRun(100, run); got != 0 {
 		t.Fatalf("warmed mixed relation materialization allocated %.1f times, want 0", got)
 	}
 }
@@ -500,7 +501,7 @@ func TestSQLRelationSpoolWarmExecutionIsAllocationFree(t *testing.T) {
 	}
 	run()
 	run()
-	if got := testing.AllocsPerRun(100, run); got != 0 {
+	if got := alloctest.PerRun(100, run); got != 0 {
 		t.Fatalf("warmed relation spool execution allocated %.1f times, want 0", got)
 	}
 }
@@ -922,7 +923,7 @@ func TestRelationSpoolSlabResetReuseZeroAliasingAndZeroWarmAllocs(t *testing.T) 
 	}
 	runA()
 	runA()
-	if allocs := testing.AllocsPerRun(50, runA); allocs != 0 {
+	if allocs := alloctest.PerRun(50, runA); allocs != 0 {
 		t.Fatalf("warm multi-slab + oversized re-materialization allocated %.2f times, want 0", allocs)
 	}
 
@@ -1127,7 +1128,7 @@ func TestRelationSpoolWindowGrowMultiSlabAndExactBudget(t *testing.T) {
 		frame.intermediate.release(ch)
 	}
 	run()
-	if allocs := testing.AllocsPerRun(20, run); allocs != 0 {
+	if allocs := alloctest.PerRun(20, run); allocs != 0 {
 		t.Fatalf("warm multi-slab window execution allocated %.2f times, want 0", allocs)
 	}
 
@@ -1174,13 +1175,13 @@ func TestRelationSpoolZeroAllocs(t *testing.T) {
 	}
 	run()
 	run()
-	if allocs := testing.AllocsPerRun(50, run); allocs != 0 {
+	if allocs := alloctest.PerRun(50, run); allocs != 0 {
 		t.Fatalf("warm relationSpool.materialize allocated %.2f allocs/run, want 0", allocs)
 	}
 	// Double reset must be safe and allocation-free.
 	spool.reset()
 	spool.reset()
-	if allocs := testing.AllocsPerRun(50, func() { spool.reset() }); allocs != 0 {
+	if allocs := alloctest.PerRun(50, func() { spool.reset() }); allocs != 0 {
 		t.Fatalf("relationSpool.reset allocated %.2f allocs/run, want 0", allocs)
 	}
 }

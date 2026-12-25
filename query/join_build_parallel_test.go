@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -291,24 +292,24 @@ func TestJoinBuildBatchZeroAllocs(t *testing.T) {
 	rows := make([]uint32, 0, probeN)
 	opts := joinProbeOptions{Workers: 1}
 	for _, kind := range []joinProbeKind{joinProbeInner, joinProbeLeft} {
-		if n := testing.AllocsPerRun(50, func() {
+		if n := alloctest.PerRun(50, func() {
 			pairs, _ = b.probePairsBatch(pairs, scalarProbe, kind, opts, nil)
 		}); n != 0 {
 			t.Fatalf("scalar probePairsBatch kind=%d allocated %.2f times per run, want 0", kind, n)
 		}
-		if n := testing.AllocsPerRun(50, func() {
+		if n := alloctest.PerRun(50, func() {
 			pairs, _ = b.probeInt64PairsBatch(pairs, intProbe, kind, opts, nil)
 		}); n != 0 {
 			t.Fatalf("int64 probeInt64PairsBatch kind=%d allocated %.2f times per run, want 0", kind, n)
 		}
 	}
 	for _, kind := range []joinProbeKind{joinProbeSemi, joinProbeAnti} {
-		if n := testing.AllocsPerRun(50, func() {
+		if n := alloctest.PerRun(50, func() {
 			rows, _ = b.probeRowsBatch(rows, scalarProbe, kind, opts, nil)
 		}); n != 0 {
 			t.Fatalf("scalar probeRowsBatch kind=%d allocated %.2f times per run, want 0", kind, n)
 		}
-		if n := testing.AllocsPerRun(50, func() {
+		if n := alloctest.PerRun(50, func() {
 			rows, _ = b.probeInt64RowsBatch(rows, intProbe, kind, opts, nil)
 		}); n != 0 {
 			t.Fatalf("int64 probeInt64RowsBatch kind=%d allocated %.2f times per run, want 0", kind, n)
@@ -432,7 +433,7 @@ func TestJoinBuildParallelHyperInt64ParityAndZeroAllocs(t *testing.T) {
 	var dst []joinProbePair
 	opts1 := joinProbeOptions{Workers: 1}
 	dst, _ = b.probeInt64PairsBatch(dst, probe, joinProbeInner, opts1, &arena)
-	allocs := testing.AllocsPerRun(10, func() {
+	allocs := alloctest.PerRun(10, func() {
 		dst, _ = b.probeInt64PairsBatch(dst, probe, joinProbeInner, opts1, &arena)
 	})
 	if allocs != 0 {

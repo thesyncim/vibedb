@@ -3,6 +3,8 @@ package query
 import (
 	"math/rand/v2"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func makeTopNWorkload(numRows, numGroups int, includeNulls bool, seed uint64) []TopNInputRow {
@@ -164,7 +166,7 @@ func TestDistinctOnAndPerGroupTopNWarmZeroAllocs(t *testing.T) {
 		if len(out) == 0 {
 			t.Fatal("expected output rows")
 		}
-		allocs := testing.AllocsPerRun(200, func() {
+		allocs := alloctest.PerRun(200, func() {
 			op.Reset()
 			for i := range rows {
 				r := rows[i]

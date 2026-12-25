@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -27,7 +28,7 @@ func TestExactRangeBitsetDrainSortedAndUnsorted(t *testing.T) {
 
 	// Second run on strictly sorted input must also produce exact output at 0 allocs.
 	dst := out[:0]
-	allocs := testing.AllocsPerRun(200, func() {
+	allocs := alloctest.PerRun(200, func() {
 		sc.add(1, 0b0001)
 		sc.add(3, 0b0010)
 		sc.add(7, 0b0100)
@@ -94,7 +95,7 @@ func TestAppendPrimaryExactPrefixRangeMasksBitsetParityAndZeroAllocs(t *testing.
 	}
 
 	// Prove 0.00 allocs/run warm via pooled ExactPrefixBitsetScratch.
-	allocs := testing.AllocsPerRun(50, func() {
+	allocs := alloctest.PerRun(50, func() {
 		dst, ok, err = snap.AppendIndexPrefixCandidateMasksInto(dst[:0], &ws, "idx_t_a_ts", p0, p1)
 		if err != nil || !ok {
 			t.Fatalf("warm probe failed: ok=%v err=%v", ok, err)

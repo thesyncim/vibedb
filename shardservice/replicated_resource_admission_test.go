@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
@@ -157,7 +158,7 @@ func TestReplicatedResourceAdmissionAdmitPathAllocatesNothing(t *testing.T) {
 	}
 	propose := &ReplicatedRequest{Operation: ReplicatedPropose, Capability: serviceauthz.CapabilityDataWrite}
 	query := &ReplicatedRequest{Operation: ReplicatedQueryLeader, Capability: serviceauthz.CapabilityDataRead}
-	if allocs := testing.AllocsPerRun(1000, func() {
+	if allocs := alloctest.PerRun(1000, func() {
 		if server.admitReplicatedResources(propose) != ReplicatedRefusalNone ||
 			server.admitReplicatedResources(query) != ReplicatedRefusalNone {
 			t.Fatal("untripped guard refused")

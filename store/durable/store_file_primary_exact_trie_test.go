@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
@@ -514,12 +515,12 @@ func TestPrimaryExactTrieZeroAllocWarmPaths(t *testing.T) {
 	warmCall(oldDoc, oldDoc)
 	warmCall(oldDoc, newDoc)
 
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		warmCall(oldDoc, oldDoc)
 	}); allocs != 0 {
 		t.Fatalf("unchanged preparePrimaryExactDeltaRaw allocs = %.2f, want 0", allocs)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		warmCall(oldDoc, newDoc)
 	}); allocs != 0 {
 		t.Fatalf("partial preparePrimaryExactDeltaRaw allocs = %.2f, want 0", allocs)
@@ -553,7 +554,7 @@ func TestPrimaryExactTrieZeroAllocWarmPaths(t *testing.T) {
 	if sinkBytes == 0 {
 		t.Fatal("expected non-empty derived terms")
 	}
-	if allocs := testing.AllocsPerRun(100, deriveTermsOnce); allocs != 0 {
+	if allocs := alloctest.PerRun(100, deriveTermsOnce); allocs != 0 {
 		t.Fatalf("live DeriveLeafTermsInto warm allocs = %.2f, want 0", allocs)
 	}
 }

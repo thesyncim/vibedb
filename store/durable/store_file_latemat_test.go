@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
 )
@@ -486,7 +487,7 @@ func TestDurableLateMatZeroAllocs(t *testing.T) {
 		if err != nil || !res.Handled {
 			t.Fatalf("%s warmup failed: res=%+v err=%v", name, res, err)
 		}
-		if allocs := testing.AllocsPerRun(50, func() {
+		if allocs := alloctest.PerRun(50, func() {
 			r, err := col.ExecuteLateMat(q, limit, &sc, visit)
 			if err != nil || !r.Handled {
 				t.Fatal("ExecuteLateMat failed")
@@ -499,7 +500,7 @@ func TestDurableLateMatZeroAllocs(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer snap.Close()
-		if allocs := testing.AllocsPerRun(50, func() {
+		if allocs := alloctest.PerRun(50, func() {
 			r, err := snap.ExecuteLateMat(q, limit, &sc, visit)
 			if err != nil || !r.Handled {
 				t.Fatal("snap ExecuteLateMat failed")

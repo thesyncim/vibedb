@@ -3,6 +3,7 @@ package query
 import (
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -343,7 +344,7 @@ func TestComplexRewriteOrExistsUnionTopKAndAntiJoin(t *testing.T) {
 	}
 
 	// Zero-alloc warm gate.
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		r := RewriteComplexQueryAST(stmt, ComplexRewriteOptions{}, &sc)
 		if r.Stats.OrExistsUnionRewrites != 1 || r.Stats.AntiJoinNormalizations != 2 {
 			t.Fatalf("unexpected stats: %+v", r.Stats)

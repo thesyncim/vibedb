@@ -5,6 +5,8 @@ import (
 	"math/rand"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func naiveSorted(ids []uint32) []uint32 {
@@ -451,7 +453,7 @@ func TestExactPostingCompressionAndZeroAllocsWarm(t *testing.T) {
 	checkZero := func(name string, fn func()) {
 		t.Helper()
 		fn()
-		if a := testing.AllocsPerRun(50, fn); a != 0 {
+		if a := alloctest.PerRun(50, fn); a != 0 {
 			t.Fatalf("%s: allocs/run=%.2f, want 0", name, a)
 		}
 	}

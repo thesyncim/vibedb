@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -289,7 +290,7 @@ func TestExecuteDecorrelatedLateralPKParityAndZeroAlloc(t *testing.T) {
 	// Zero-alloc warm gate.
 	sc.Out = make([]LateralPKOutputRow, 0, len(outer))
 	_ = ExecuteDecorrelatedLateralPK(tbl, 1, outer, true, 0, &sc)
-	if allocs := testing.AllocsPerRun(200, func() {
+	if allocs := alloctest.PerRun(200, func() {
 		_ = ExecuteDecorrelatedLateralPK(tbl, 1, outer, true, 0, &sc)
 	}); allocs != 0 {
 		t.Fatalf("ExecuteDecorrelatedLateralPK warm allocs=%.2f, want 0.00", allocs)

@@ -3,6 +3,7 @@ package query
 import (
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/exprjit"
 )
 
@@ -53,7 +54,7 @@ func TestTieredExprExecutorPromotionParityAndZeroAllocs(t *testing.T) {
 	}
 
 	// Warm zero-alloc gate.
-	if a := testing.AllocsPerRun(50, func() {
+	if a := alloctest.PerRun(50, func() {
 		var r exprjit.EvalResult
 		_ = exec.Eval(p, &inSmall, &r)
 	}); a != 0 {

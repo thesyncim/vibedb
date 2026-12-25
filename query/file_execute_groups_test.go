@@ -6,6 +6,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 
 	"github.com/thesyncim/vibedb/store"
@@ -485,7 +486,7 @@ func TestFileIntegerGroupsSupportsZeroAllocsEmptyAndMixedLeaves(t *testing.T) {
 	if err != nil || ok {
 		t.Fatalf("string snapshot SupportsIntegerGroups=(%v, %v), want (false, nil)", ok, err)
 	}
-	if allocs := testing.AllocsPerRun(100, func() {
+	if allocs := alloctest.PerRun(100, func() {
 		sup, probeErr := strSnap.SupportsIntegerGroups(filter)
 		if probeErr != nil || sup {
 			t.Fatalf("probe=(%v, %v), want (false, nil)", sup, probeErr)

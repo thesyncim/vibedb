@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/pipe"
 )
 
@@ -402,21 +403,21 @@ func TestComposedOLAPZeroAllocsWarm(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if a := testing.AllocsPerRun(200, func() {
+	if a := alloctest.PerRun(200, func() {
 		if _, err := fx.engine.RangeCube(100, 900); err != nil {
 			t.Fatal(err)
 		}
 	}); a != 0 {
 		t.Fatalf("RangeCube warm allocs=%.2f, want 0", a)
 	}
-	if a := testing.AllocsPerRun(100, func() {
+	if a := alloctest.PerRun(100, func() {
 		if _, err := fx.engine.JoinFused(progAgg, &sc); err != nil {
 			t.Fatal(err)
 		}
 	}); a != 0 {
 		t.Fatalf("JoinFusedAgg warm allocs=%.2f, want 0", a)
 	}
-	if a := testing.AllocsPerRun(100, func() {
+	if a := alloctest.PerRun(100, func() {
 		if _, err := fx.engine.JoinFused(progTopK, &sc); err != nil {
 			t.Fatal(err)
 		}
