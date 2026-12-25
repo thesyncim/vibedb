@@ -108,12 +108,14 @@ func TestFileLogicalCutFoldTransitionModel(t *testing.T) {
 	assertView("old-physical-reset-requires-retry", oldPhysical, resetCut, 12, 100)
 
 	collection.visibleState.Store(oldPhysical)
+	collection.writerCut.Store(oldCut)
 	collection.logicalCut.Store(oldCut)
 	previous := fileLogicalViewAfterStateLoadHook
 	var once sync.Once
 	fileLogicalViewAfterStateLoadHook = func() {
 		once.Do(func() {
 			collection.visibleState.Store(newPhysical)
+			collection.writerCut.Store(resetCut)
 			collection.logicalCut.Store(resetCut)
 		})
 	}
@@ -206,6 +208,7 @@ func TestPackedLogicalCutMaximumDeltaDeclinesInsert(t *testing.T) {
 		t.Fatal("pack maximum delta")
 	}
 	collection.primaryRouter.Load().AdvanceGeneration(fakeGeneration)
+	collection.writerCut.Store(cut)
 	collection.logicalCut.Store(cut)
 
 	existing := []byte(fixture.keys[0])
@@ -241,6 +244,7 @@ func TestPackedLogicalCutMaximumDeltaDeclinesInsert(t *testing.T) {
 	collection.primaryRouter.Load().AdvanceGeneration(baseGeneration)
 	collection.pageValidator.update(physical)
 	baseCut, _ := packFileLogicalCut(baseGeneration, 0)
+	collection.writerCut.Store(baseCut)
 	collection.logicalCut.Store(baseCut)
 }
 
@@ -260,6 +264,7 @@ func TestPackedLogicalCutMinimumDeltaDeclinesDelete(t *testing.T) {
 		t.Fatal("pack minimum delta")
 	}
 	collection.primaryRouter.Load().AdvanceGeneration(fakeGeneration)
+	collection.writerCut.Store(cut)
 	collection.logicalCut.Store(cut)
 
 	records := collection.primaryUnifiedOverlay.count.Load()
@@ -280,6 +285,7 @@ func TestPackedLogicalCutMinimumDeltaDeclinesDelete(t *testing.T) {
 	collection.primaryRouter.Load().AdvanceGeneration(baseGeneration)
 	collection.pageValidator.update(physical)
 	baseCut, _ := packFileLogicalCut(baseGeneration, 0)
+	collection.writerCut.Store(baseCut)
 	collection.logicalCut.Store(baseCut)
 }
 

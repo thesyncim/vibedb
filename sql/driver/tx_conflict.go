@@ -231,7 +231,7 @@ func collectionMutationPublished(
 	if collection == nil {
 		return false
 	}
-	if collection.Generation() != before {
+	if collection.LatestGeneration() != before {
 		return true
 	}
 	return err != nil && collection.PersistenceError() != nil

@@ -91,6 +91,7 @@ type txTable struct {
 	// INSERT/UPDATE/DELETE. Any later scan or non-point statement replaces it
 	// with a real snapshot via refreshStatementCut.
 	livePointCut     bool
+	readAck          durable.WriteAck
 	refreshLivePoint bool
 	writes           txWriteSet
 	// pointBacked is the bounded replicated point-read source. It owns one
@@ -566,7 +567,9 @@ func (t *tx) refreshStatementCutMode(
 	if t.done || t.conn == nil || t.conn.db == nil {
 		return errors.New("vibedb: transaction is finished")
 	}
-	if err := lockContext(ctx, &t.conn.db.mu); err != nil {
+	// The statement may read rows that wait for their sync, since it waits for
+	// them too once it has given up the lock.
+	if err := lockWriterContext(ctx, &t.conn.db.mu); err != nil {
 		return err
 	}
 	db := t.conn.db
@@ -719,7 +722,7 @@ func (t *tx) refreshStatementCutMode(
 			}
 			snapshot := collection.SnapshotInto
 			if rowReads && name == root {
-				snapshot = collection.SnapshotLiveInto
+				snapshot = collection.SnapshotLatestInto
 			}
 			if err := snapshot(state.refreshSnapshot); err != nil {
 				return err
@@ -776,11 +779,18 @@ func (t *tx) refreshStatementCutMode(
 		} else if state.conflicts != nil {
 			state.statementRevision = state.conflicts.observe()
 		}
+		if collection := state.incarnation.collection; collection != nil {
+			state.readAck = collection.TakeAck()
+		}
 	}
 	clear(t.refreshStaged)
 	db.mu.Unlock()
 	var closeErr error
 	for i, state := range t.refreshStates {
+		if err := state.readAck.Wait(); err != nil {
+			closeErr = errors.Join(closeErr, err)
+		}
+		state.readAck = durable.WriteAck{}
 		if state.refreshSnapshot == nil {
 			t.refreshStates[i] = nil
 			continue
@@ -2333,7 +2343,7 @@ type commitDirtyTable struct {
 	unchanged bool
 }
 
-func (t *tx) Commit() error {
+func (t *tx) Commit() (err error) {
 	if t.done {
 		return errors.New("vibedb: transaction is already finished")
 	}
@@ -2381,8 +2391,18 @@ func (t *tx) Commit() error {
 		}
 	}
 
-	t.conn.db.mu.Lock()
-	defer t.conn.db.mu.Unlock()
+	(*writerLock)(&t.conn.db.mu).Lock()
+	var held *table
+	defer func() {
+		err = t.conn.db.unlockWriter(held, err)
+		committed = err == nil
+	}()
+	if single := len(dirtyNames) == 1 && t.distributedTarget == nil; !single ||
+		t.conn.db.tables[dirtyNames[0]] == nil {
+		t.conn.db.mu.settle(nil)
+	} else if table := t.conn.db.tables[dirtyNames[0]]; t.conn.db.holdWritesLocked(dirtyNames[0], table) {
+		held = table
+	}
 	t.conn.db.drainPendingConflictsLocked()
 	if err := t.conn.db.settleCatalogLocked(); err != nil {
 		return err
@@ -2542,7 +2562,6 @@ func (t *tx) Commit() error {
 		return err
 	}
 
-	var err error
 	if singleEmptySortedIngest {
 		err = t.commitOneTable(dirty[0].name, dirty[0].table, dirty[0].state)
 	} else if !t.stagedFits(dirty) && t.stagedCommitAllowed(dirty) {
@@ -2551,9 +2570,6 @@ func (t *tx) Commit() error {
 		err = t.commitOneTable(dirty[0].name, dirty[0].table, dirty[0].state)
 	} else {
 		err = t.commitManyTables(dirty)
-	}
-	if err == nil {
-		committed = true
 	}
 	return err
 }
@@ -2630,7 +2646,7 @@ func stateHasDirtyOverlay(state *txTable) bool {
 
 func (t *tx) commitOneTable(name string, table *table, state *txTable) error {
 	collection := table.collection
-	beforeGeneration := collection.Generation()
+	beforeGeneration := collection.LatestGeneration()
 	var err error
 	if table.isColumnar() {
 		err = commitColumnarTxTable(table, state)
@@ -2683,7 +2699,7 @@ func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
 	for i := range dirty {
 		d := &dirty[i]
 		c := d.table.collection
-		d.before = c.Generation()
+		d.before = c.LatestGeneration()
 		members = append(members, durable.NamedTable{Name: d.name, Table: c, BatchDocumentsHint: min(d.state.writes.count(), c.MaxBatchDocuments())})
 	}
 	var di, wi int
@@ -2797,7 +2813,7 @@ func (t *tx) validateWriteSet(
 	if !state.incarnation.isColumnar() {
 		for wi := range state.writes.count() {
 			key, entry := state.writes.at(wi)
-			found, err := collection.ContainsKey(byteview.Bytes(key))
+			found, err := collection.LatestContainsKey(byteview.Bytes(key))
 			if err != nil {
 				return err
 			}
@@ -3107,71 +3123,6 @@ func materializeFilteredOverlayInto(seg *store.Segment, state *txTable) error {
 	})
 }
 
-const inflightKeyShardCount = 64
-
-type inflightKey struct {
-	table *table
-	key   string
-}
-
-type inflightKeyEntry struct {
-	ch chan struct{}
-}
-
-type inflightKeyShard struct {
-	mu   sync.Mutex
-	keys map[inflightKey]inflightKeyEntry
-}
-
-var inflightKeyShards [inflightKeyShardCount]inflightKeyShard
-
-func inflightShardFor(key string) *inflightKeyShard {
-	const (
-		offset32 = 2166136261
-		prime32  = 16777619
-	)
-	h := uint32(offset32)
-	for i := 0; i < len(key); i++ {
-		h ^= uint32(key[i])
-		h *= prime32
-	}
-	return &inflightKeyShards[h&(inflightKeyShardCount-1)]
-}
-
-func tryAcquireInflightKey(tbl *table, key string) (waitCh chan struct{}, acquired bool) {
-	shard := inflightShardFor(key)
-	k := inflightKey{table: tbl, key: key}
-	shard.mu.Lock()
-	if shard.keys == nil {
-		shard.keys = make(map[inflightKey]inflightKeyEntry, 8)
-	}
-	if entry, exists := shard.keys[k]; exists {
-		if entry.ch == nil {
-			entry.ch = make(chan struct{})
-			shard.keys[k] = entry
-		}
-		shard.mu.Unlock()
-		return entry.ch, false
-	}
-	shard.keys[k] = inflightKeyEntry{}
-	shard.mu.Unlock()
-	return nil, true
-}
-
-func releaseInflightKey(tbl *table, key string) {
-	shard := inflightShardFor(key)
-	k := inflightKey{table: tbl, key: key}
-	shard.mu.Lock()
-	entry, exists := shard.keys[k]
-	if exists {
-		delete(shard.keys, k)
-	}
-	shard.mu.Unlock()
-	if exists && entry.ch != nil {
-		close(entry.ch)
-	}
-}
-
 type pendingConflictEntry struct {
 	db        *database
 	tbl       *table
@@ -3285,9 +3236,8 @@ func (d *database) hasNonPGFTSDerivedIndexesLocked(name string) bool {
 }
 
 // tryCommitSinglePointRLock commits an eligible single-table, single-key
-// READ COMMITTED write under db.mu.RLock so concurrent point commits coalesce
-// inside store/durable's leader-follower group commit combiner instead of
-// serializing on db.mu.Lock across F_FULLFSYNC/fsync.
+// READ COMMITTED write under db.mu.RLock, so that it excludes only the other
+// writers of its table, and shares its sync with them.
 func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
 	state := t.tables[name]
 	if state == nil || state.copySlab != nil || state.copyBulk ||
@@ -3302,16 +3252,16 @@ func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
 	if d == nil {
 		return false, nil
 	}
-	for {
+	drainNow := false
+	ack, handled, err := func() (ack durable.WriteAck, handled bool, err error) {
 		d.mu.RLock()
+		defer d.mu.RUnlock()
 		if d.closed || d.catalogNeedsSettleLocked() {
-			d.mu.RUnlock()
-			return false, nil
+			return ack, false, nil
 		}
 		tbl := d.tables[name]
 		if tbl == nil || tbl != state.incarnation {
-			d.mu.RUnlock()
-			return true, fmt.Errorf(
+			return ack, true, fmt.Errorf(
 				"%w: table %q was dropped or replaced after BEGIN",
 				ErrTransactionConflict, name,
 			)
@@ -3322,79 +3272,55 @@ func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
 			(tbl.meta != nil && len(tbl.meta.ForeignKeys) > 0) ||
 			d.hasReferencingForeignKeysLocked(name) ||
 			d.hasNonPGFTSDerivedIndexesLocked(name) {
-			d.mu.RUnlock()
-			return false, nil
+			return ack, false, nil
 		}
-		waitCh, acquired := tryAcquireInflightKey(tbl, key)
-		if !acquired {
-			d.mu.RUnlock()
-			<-waitCh
-			continue
-		}
+		d.claimTable(tbl)
+		defer func() { ack = tbl.releaseTable() }()
 		if state.conflicts != nil && hasPendingConflictKey(d, tbl, key) {
-			d.mu.RUnlock()
-			releaseInflightKey(tbl, key)
-			d.mu.Lock()
-			d.drainPendingConflictsLocked()
-			d.mu.Unlock()
-			continue
+			return ack, false, nil // the exclusive path settles the queue
 		}
 		unchanged := state.conflicts != nil && !state.conflicts.changedSince(state.conflictRevision)
 		if !unchanged {
 			conflictKey, historyOverflow, conflict := t.writeConflict(state)
 			if conflict {
-				d.mu.RUnlock()
-				releaseInflightKey(tbl, key)
 				if historyOverflow {
-					return true, fmt.Errorf(
+					return ack, true, fmt.Errorf(
 						"%w: table %q exceeded its bounded conflict history after BEGIN",
 						ErrTransactionConflict, name,
 					)
 				}
-				return true, fmt.Errorf(
+				return ack, true, fmt.Errorf(
 					"%w: table %q key %q changed after BEGIN",
 					ErrTransactionConflict, name, conflictKey,
 				)
 			}
 		}
-		if verr := t.validateWriteSet(tbl.collection, name, state); verr != nil {
-			d.mu.RUnlock()
-			releaseInflightKey(tbl, key)
-			return true, verr
-		}
 		col := tbl.collection
-		beforeGeneration := col.Generation()
-		// Release db.mu.RLock before the durable Put/Delete so brief
-		// db.mu.Lock callers (e.g. refreshReadCommitted) cannot convoy 16-32
-		// concurrent commits behind F_FULLFSYNC/fsync. inflightKey keeps
-		// same-key operations serialized, and durable.Table.Close drains
-		// active mutations via mutationWait before tearing down storage.
-		d.mu.RUnlock()
-		var opErr error
-		if mut.remove {
-			_, opErr = col.Delete(byteview.Bytes(key))
-		} else {
-			_, opErr = col.Put(byteview.Bytes(key), mut.document())
+		if err := t.validateWriteSet(col, name, state); err != nil {
+			return ack, true, err
 		}
-		published := collectionMutationPublished(col, beforeGeneration, opErr)
-		drainNow := false
-		if published {
-			d.mu.RLock()
-			if !d.closed && d.tables[name] == tbl {
-				d.pgftsOnTxTableCommitLocked(name, tbl, state)
-			}
+		before := col.LatestGeneration()
+		if mut.remove {
+			_, err = col.Delete(byteview.Bytes(key))
+		} else {
+			_, err = col.Put(byteview.Bytes(key), mut.document())
+		}
+		if collectionMutationPublished(col, before, err) {
+			d.pgftsOnTxTableCommitLocked(name, tbl, state)
 			if state.conflicts != nil || len(tbl.conflicts.clock.Active) != 0 || tbl.conflicts.driverArmed {
 				drainNow = enqueuePendingConflict(d, tbl, key, state.conflicts, state.conflictRevision)
 				state.conflicts = nil
 			}
-			d.mu.RUnlock()
 		}
-		if drainNow {
-			d.mu.Lock()
-			d.drainPendingConflictsLocked()
-			d.mu.Unlock()
-		}
-		releaseInflightKey(tbl, key)
-		return true, transactionBatchError(opErr)
+		return ack, true, transactionBatchError(err)
+	}()
+	if drainNow {
+		d.mu.Lock()
+		d.drainPendingConflictsLocked()
+		d.mu.Unlock()
 	}
+	if ackErr := ack.Wait(); err == nil {
+		err = ackErr
+	}
+	return handled, err
 }

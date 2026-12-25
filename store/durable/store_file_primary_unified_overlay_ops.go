@@ -306,29 +306,26 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	// durable before the record becomes reader-visible. Buffered-visible adds
 	// its grouped journal record after this function returns, exactly like the
 	// existing COW publication.
-	if err := c.journalBeforePublishLocked(
-		false, generation, key, canonical,
-	); err != nil {
-		c.unwindPrimaryExactPrepared(&preparedExact)
-		return false, false, false, err
-	}
 	nextRoot := state.root
 	nextRoot.Generation = generation
 	if !found {
 		nextRoot.DocumentCount++
 	}
-	nextState, cut := c.prepareOverlayPublication(state, nextRoot)
+	held, err := c.journalOverlayMutationLocked(false, key, canonical, nextRoot)
+	if err != nil {
+		c.unwindPrimaryExactPrepared(&preparedExact)
+		return false, false, false, err
+	}
 
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	overlay.publish(prepared)
 	c.installPrimaryExactResidentLocked(preparedExact)
 	router := c.primaryRouter.Load()
-	router.AdvanceGeneration(generation)
 	if !found && leafWasEmpty && router.ClearEmpty(route) {
 		c.removePrimaryEmptyLeaf()
 	}
-	c.publishOverlayState(nextState, cut, generation)
+	c.publishOverlayMutationLocked(held, 1, state, nextRoot)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
 	return true, !found, false, nil
@@ -466,27 +463,24 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 		c.unwindPrimaryExactPrepared(&preparedExact)
 		return false, false, false, storeio.ErrInvalidWrite
 	}
-	if err := c.journalBeforePublishLocked(
-		true, generation, key, nil,
-	); err != nil {
-		c.unwindPrimaryExactPrepared(&preparedExact)
-		return false, false, false, err
-	}
 	nextRoot := state.root
 	nextRoot.Generation = generation
 	nextRoot.DocumentCount--
-	nextState, cut := c.prepareOverlayPublication(state, nextRoot)
+	held, err := c.journalOverlayMutationLocked(true, key, nil, nextRoot)
+	if err != nil {
+		c.unwindPrimaryExactPrepared(&preparedExact)
+		return false, false, false, err
+	}
 
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	overlay.publish(prepared)
 	c.installPrimaryExactResidentLocked(preparedExact)
 	router := c.primaryRouter.Load()
-	router.AdvanceGeneration(generation)
 	if becomesEmpty && router.MarkEmpty(route) {
 		c.primaryEmptyLeaves.Add(1)
 	}
-	c.publishOverlayState(nextState, cut, generation)
+	c.publishOverlayMutationLocked(held, 1, state, nextRoot)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
 	return true, true, false, nil
@@ -569,6 +563,7 @@ func (c *Table) publishOverlayState(state *fileStoreState, cut, generation uint6
 	if state == nil {
 		c.checkRowChanges(generation)
 		c.pageValidator.advanceGeneration(generation)
+		c.writerCut.Store(cut)
 		c.logicalCut.Store(cut)
 		return
 	}

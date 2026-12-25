@@ -64,7 +64,7 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 	var generations [8]uint64
 	before := slices.Grow(generations[:0], len(dirty))
 	for _, name := range dirty {
-		before = append(before, p.db.tables[name].collection.Generation())
+		before = append(before, p.db.tables[name].collection.LatestGeneration())
 	}
 	var err error
 	if len(dirty) == 1 {

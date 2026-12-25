@@ -362,6 +362,7 @@ type table struct {
 	file           *os.File
 	collection     *durable.Table
 	conflicts      txConflictClock
+	claim          sync.Mutex // see database.claimTable
 	columnarCols   []columnbatch.ColSpec
 	columnarSchema *query.ColumnarSchema
 	schemaRev      uint64
@@ -532,7 +533,7 @@ type database struct {
 	procedures       procedureCatalog
 	jobs             dbjob.Registry
 	catalogCommitBuf []byte
-	mu               sync.RWMutex
+	mu               databaseLock
 	path             string
 	dataDir          string
 	lockFile         *os.File

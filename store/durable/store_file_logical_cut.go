@@ -225,7 +225,7 @@ func (c *Table) writerLogicalView() (fileLogicalView, bool) {
 	if !c.packedLogicalCutEnabled() {
 		return filePhysicalView(state), true
 	}
-	return fileLogicalViewOfPacked(state, c.logicalCut.Load())
+	return fileLogicalViewOfPacked(state, c.writerCut.Load())
 }
 
 func (c *Table) packedLogicalCutPending() bool {
@@ -245,6 +245,10 @@ func (c *Table) resetPackedLogicalCut(state *fileStoreState) {
 	if !ok {
 		return
 	}
+	if c.heldGeneration != 0 {
+		panic("vibedb: a root replaced rows that are not synced yet")
+	}
+	c.writerCut.Store(cut)
 	c.logicalCut.Store(cut)
 }
 
@@ -263,6 +267,9 @@ func (v fileLogicalView) planningState() fileStoreState {
 // unchanged even if the subsequent batch fails. As with ordinary overlay
 // publication, the writer owns the table and readers may retain the old root.
 func (c *Table) expandSyncCutLocked() error {
+	if err := c.settleHeldLocked(); err != nil {
+		return err
+	}
 	view, ok := c.writerLogicalView()
 	if !ok || view.state == nil {
 		return storeio.ErrGenerationOrder

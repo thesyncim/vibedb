@@ -25,6 +25,7 @@ type liveSnapshotCut struct {
 	view     fileLogicalView
 	captured *primaryCurrentScanOverlayCapture
 	router   *storeio.ResidentPrimaryRouter // orders the leaves
+	leaves   uint64                         // the newest generation of its leaves
 	splits   []ramSplitLeaf                 // leaves that no root names yet
 }
 
@@ -47,6 +48,17 @@ func (cut *liveSnapshotCut) release() {
 // return [ErrLiveSnapshot]. When the rows in memory cannot be read in place,
 // this is SnapshotInto.
 func (c *Table) SnapshotLiveInto(dst *Snapshot) error {
+	return c.snapshotLiveInto(dst, false)
+}
+
+// SnapshotLatestInto is SnapshotLiveInto for a writer among held writes: it
+// also shows the rows that wait for a sync. What it reads may be reported only
+// after an acknowledgement taken later; see HoldAcks.
+func (c *Table) SnapshotLatestInto(dst *Snapshot) error {
+	return c.snapshotLiveInto(dst, true)
+}
+
+func (c *Table) snapshotLiveInto(dst *Snapshot, held bool) error {
 	if c == nil || dst == nil || c.isColumnar() ||
 		!c.primaryUnifiedOverlay.hasPending() {
 		return c.SnapshotInto(dst)
@@ -57,7 +69,7 @@ func (c *Table) SnapshotLiveInto(dst *Snapshot) error {
 	if c.SnapshotLagExceeded() {
 		return ErrSnapshotLagExceeded
 	}
-	live, err := c.captureLiveSnapshot(dst)
+	live, err := c.captureLiveSnapshot(dst, held)
 	if err != nil {
 		return err
 	}
@@ -74,7 +86,7 @@ func (s *Snapshot) Live() bool { return s != nil && s.live != nil }
 // captureLiveSnapshot binds dst to the current cut. The shared writer lock
 // keeps a fold from landing between the leaves, the records and the index
 // epoch. It reports false when folded rows still wait for their parents.
-func (c *Table) captureLiveSnapshot(dst *Snapshot) (bool, error) {
+func (c *Table) captureLiveSnapshot(dst *Snapshot, held bool) (bool, error) {
 	c.writer.RLock()
 	defer c.writer.RUnlock()
 	if c.closed {
@@ -87,6 +99,12 @@ func (c *Table) captureLiveSnapshot(dst *Snapshot) (bool, error) {
 	c.snapshotGate.RLock()
 	defer c.snapshotGate.RUnlock()
 	view, err := c.visibleLogicalView()
+	if held && err == nil {
+		var ok bool
+		if view, ok = c.writerLogicalView(); !ok {
+			err = storeio.ErrGenerationOrder
+		}
+	}
 	if err != nil {
 		if c.leases.Closing() {
 			return false, ErrClosed
@@ -111,6 +129,12 @@ func (c *Table) captureLiveSnapshot(dst *Snapshot) (bool, error) {
 	// Everything downstream reads its cut from the state, so the state carries
 	// the logical generation and row count over the older physical root.
 	cut.state = *view.state
+	// A fold publishes at the generation of the last row it folds. So a leaf of
+	// the cut's own generation is a later one, unless the root is as new.
+	cut.leaves = view.generation - 1
+	if view.state.root.Generation == view.generation {
+		cut.leaves = view.generation
+	}
 	cut.state.root.Generation = view.generation
 	cut.state.root.DocumentCount = view.documentCount
 	cut.view = view
@@ -149,7 +173,7 @@ func (cut *liveSnapshotCut) splitLeaf(bucket storeio.BucketID) (storeio.PageRef,
 // page, and then the old one is among the splits or under the root.
 func (cut *liveSnapshotCut) acquireLeaf(route storeio.ResidentPrimaryRoute) (storeio.PageLease, error) {
 	c, root := cut.table, &cut.state.root
-	if route.Ref.Generation <= root.Generation {
+	if route.Ref.Generation <= cut.leaves {
 		return cut.router.AcquireLeaf(c.cache, route)
 	}
 	if ref, ok := cut.splitLeaf(route.Bucket); ok {

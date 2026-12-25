@@ -237,7 +237,7 @@ func TestExecDirectPGv3Int64Batch(t *testing.T) {
 		t.Fatalf("batch: handled=%v err=%v", handled, err)
 	}
 	after := col.Stats()
-	if syncs := after.JournalStrictSyncs - before.JournalStrictSyncs; syncs != 1 {
+	if syncs := journalSyncs(after) - journalSyncs(before); syncs != 1 {
 		t.Fatalf("ExecDirectPGv3Int64Batch syncs = %d, want 1", syncs)
 	}
 	wantAff := []int64{1, 1, 1, 1, 1, 1, 1, 0}

@@ -99,7 +99,7 @@ func (p *fkMutationPlan) getSnapshot(name string) (*durable.Snapshot, error) {
 	} else {
 		s = new(durable.Snapshot)
 	}
-	if err := t.collection.SnapshotLiveInto(s); err != nil {
+	if err := t.collection.SnapshotLatestInto(s); err != nil {
 		return nil, err
 	}
 	p.snapshots[name] = s

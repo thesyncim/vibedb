@@ -136,7 +136,7 @@ func (c *conn) execMutationCoreContext(
 	statement *query.DMLStatement,
 	args []any,
 	prepared *stmt, jobID uint64,
-) (sqldriver.Result, error) {
+) (res sqldriver.Result, err error) {
 	if err := c.requireDirectWriteAllowed(); err != nil {
 		return nil, err
 	}
@@ -149,14 +149,25 @@ func (c *conn) execMutationCoreContext(
 	if statement.Kind() == query.DDLCreateIndex {
 		return d.createIndexContextJob(ctx, statement, jobID)
 	}
-	if err := lockContext(ctx, &d.mu); err != nil {
+	kind := statement.Kind()
+	rows := kind == query.DMLInsert || kind == query.DMLUpdate || kind == query.DMLDelete
+	if rows {
+		if err := lockWriterContext(ctx, &d.mu); err != nil {
+			return nil, err
+		}
+	} else if err := lockContext(ctx, &d.mu); err != nil {
 		return nil, err
 	}
+	var held *table
 	if !d.closed && (c.triggerTargetLocked(statement) || c.streamInsertTargetLocked(statement, prepared)) {
 		d.mu.Unlock()
 		return c.triggerAutocommit(ctx, statement, args, prepared, nil, nil)
 	}
-	defer d.mu.Unlock()
+	defer func() {
+		if err = d.unlockWriter(held, err); err != nil {
+			res = nil
+		}
+	}()
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
@@ -230,7 +241,10 @@ func (c *conn) execMutationCoreContext(
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, statement.Table())
 	}
-	switch statement.Kind() {
+	if rows && d.holdWritesLocked(statement.Table(), t) {
+		held = t
+	}
+	switch kind {
 	case query.DMLInsert:
 		var source *insertSelectPlan
 		if prepared != nil {
@@ -1274,13 +1288,12 @@ func (c *conn) mutationReturningCoreContext(
 	args []any,
 	returning *query.Statement,
 	prepared *stmt,
-) (query.Cursor, error) {
-	var cursor query.Cursor
+) (cursor query.Cursor, err error) {
 	if err := c.requireDirectWriteAllowed(); err != nil {
 		return cursor, err
 	}
 	d := c.db
-	if err := lockContext(ctx, &d.mu); err != nil {
+	if err := lockWriterContext(ctx, &d.mu); err != nil {
 		return cursor, err
 	}
 	if !d.closed && (c.triggerTargetLocked(statement) || c.streamInsertTargetLocked(statement, prepared)) {
@@ -1288,7 +1301,12 @@ func (c *conn) mutationReturningCoreContext(
 		_, err := c.triggerAutocommit(ctx, statement, args, prepared, returning, &cursor)
 		return cursor, err
 	}
-	defer d.mu.Unlock()
+	var held *table
+	defer func() {
+		if err = d.unlockWriter(held, err); err != nil {
+			cursor = query.Cursor{}
+		}
+	}()
 	if d.closed {
 		return cursor, sqldriver.ErrBadConn
 	}
@@ -1317,7 +1335,9 @@ func (c *conn) mutationReturningCoreContext(
 			"%w: %q", ErrTableNotFound, statement.Table(),
 		)
 	}
-	var err error
+	if d.holdWritesLocked(statement.Table(), t) {
+		held = t
+	}
 	switch statement.Kind() {
 	case query.DMLInsert:
 		var source *insertSelectPlan

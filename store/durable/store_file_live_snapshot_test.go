@@ -552,3 +552,52 @@ func TestRangeRawCurrentAfterLeafSplits(t *testing.T) {
 		}
 	}
 }
+
+// A fold with no write between it and the snapshot publishes at the snapshot's
+// own generation. The snapshot still reads the leaves from before it, whose
+// rows have other slots.
+func TestLiveSnapshotBeforeAFoldOfItsGeneration(t *testing.T) {
+	rows := make(map[string]string)
+	docs := make(map[string][]byte)
+	for at := range 40 {
+		key := liveSnapshotKey(at)
+		rows[key] = liveSnapshotDoc(at+1000, 0, 0)
+		docs[key] = []byte(rows[key])
+	}
+	options := primaryExactOverlayTestOptions("/group")
+	options.Durability, options.Indexes = DurabilitySync, nil
+	table := buildIndexedPrimaryFile(t, t.TempDir(), "live-*", docs, options)
+	defer table.Close()
+	for round := range 5 {
+		gone, changed := liveSnapshotKey(round), liveSnapshotKey(20+round)
+		if _, err := table.Delete([]byte(gone)); err != nil {
+			t.Fatal(err)
+		}
+		delete(rows, gone)
+		rows[changed] = liveSnapshotDoc(1020, 1, round+1)
+		if _, err := table.Put([]byte(changed), []byte(rows[changed])); err != nil {
+			t.Fatal(err)
+		}
+		var live Snapshot
+		if err := table.SnapshotLiveInto(&live); err != nil {
+			t.Fatal(err)
+		}
+		folded, err := table.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !live.Live() || live.Generation() != folded.Generation() {
+			t.Fatalf("live %v at %d, folded at %d", live.Live(), live.Generation(), folded.Generation())
+		}
+		got := make(map[string]string)
+		if err := live.RangeRaw(func(key, value []byte) error {
+			got[string(key)] = string(value)
+			return nil
+		}); err != nil || !maps.Equal(got, rows) {
+			t.Fatalf("round %d: %d rows, %v; want %d", round, len(got), err, len(rows))
+		}
+		if err := errors.Join(folded.Close(), live.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

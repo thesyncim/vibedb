@@ -1347,6 +1347,10 @@ func (s *Snapshot) rangePrimaryMasks(
 	var cursor storeio.PrimaryGraphCursor
 	defer cursor.Close()
 	rooted := false
+	newest := state.root.Generation
+	if s.live != nil {
+		newest = s.live.leaves
+	}
 	for groupAt := range s.maskGroups {
 		group := &s.maskGroups[groupAt]
 		if len(upper) != 0 && bytes.Compare(group.floor, upper) >= 0 {
@@ -1363,7 +1367,7 @@ func (s *Snapshot) rangePrimaryMasks(
 			lease   storeio.PageLease
 			err     error
 		)
-		if group.route.Ref.Generation <= state.root.Generation {
+		if group.route.Ref.Generation <= newest {
 			lease, err = router.AcquireLeaf(s.collection.cache, group.route)
 			if err != nil {
 				return scratch, err

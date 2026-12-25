@@ -38,6 +38,9 @@ const (
 func (c *Table) materializePrimaryParentsLocked(
 	reason primaryMaterializationReason,
 ) (err error) {
+	if err := c.settleHeldLocked(); err != nil {
+		return err
+	}
 	// A snapshot materialization publishes no root: the manual-checkpoint
 	// committer syncs nothing and writes no header at publication, the fold
 	// keeps the visible generation, and extent reuse stays behind

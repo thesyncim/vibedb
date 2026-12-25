@@ -116,7 +116,7 @@ func (c *conn) rejectExistingSeeds(
 				return err
 			}
 		}
-		found, err := collection.ContainsKey(byteview.Bytes(seed.key))
+		found, err := collection.LatestContainsKey(byteview.Bytes(seed.key))
 		if err != nil {
 			return err
 		}
