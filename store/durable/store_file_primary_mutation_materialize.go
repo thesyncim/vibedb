@@ -107,6 +107,12 @@ func (c *Table) materializePrimaryParentsLocked(
 	// cuts and retry the unchanged VCS1 overlay against the newly durable base.
 	// The internal sentinel is bounded backpressure, not a user-visible
 	// mutation failure.
+	if c.ramSplitFlushing {
+		// The published roots miss rows that this fold adds, so none of them may
+		// become the durable one. Admission leaves a flush of RAM splits enough
+		// room that this does not happen.
+		return err
+	}
 	if err := c.flushBufferedPublishedLocked(); err != nil {
 		return err
 	}

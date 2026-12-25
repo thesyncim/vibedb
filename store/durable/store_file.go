@@ -318,8 +318,11 @@ type tableWriteLane struct {
 	lastFlushReclaimGen     uint64
 	primaryStructuralActive bool
 	deferTopologyRecycle    bool
-	orderSplitHeader        bool
-	pendingSplitFence       uint64
+	// ramSplitFlushing keeps every root of a flush of RAM splits in memory until
+	// the last one, because only that one holds all rows of its generation.
+	ramSplitFlushing  bool
+	orderSplitHeader  bool
+	pendingSplitFence uint64
 	// primaryNextTabletID is the writer-owned monotonic identity high-water.
 	// Open reconstructs it from the authenticated resident graph; structural
 	// publication advances it only after the sibling tablet is durable.

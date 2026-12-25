@@ -1568,7 +1568,7 @@ stageStructuralExactAndState:
 	// mutation durable but does not by itself advance the recovered root. Structural
 	// transactions are amortized rare (one per full/empty leaf), so this device
 	// flush is not on the steady-state mutation path.
-	if silent {
+	if silent || c.ramSplitFlushing {
 		// The structural generation is published but not durable. Record it as
 		// the checkpoint base, exactly as a device-silent materialize does, so
 		// the next materialize derives from this cut (its FileEnd, its root and
