@@ -108,7 +108,7 @@ func (c *cancelOnDoneContext) Done() <-chan struct{} {
 }
 
 func TestContextLockBackgroundPathDoesNotAllocate(t *testing.T) {
-	var mu sync.RWMutex
+	var mu databaseLock
 	var connectorMu sync.Mutex
 	allocs := testing.AllocsPerRun(1_000, func() {
 		if err := mutexLockContext(context.Background(), &connectorMu); err != nil {
@@ -130,7 +130,7 @@ func TestContextLockBackgroundPathDoesNotAllocate(t *testing.T) {
 }
 
 func TestContendedContextLockReturnsOnCancellation(t *testing.T) {
-	var mu sync.RWMutex
+	var mu databaseLock
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -533,7 +533,7 @@ func TestContextCancellationScopeCancelsAndDoesNotPoisonConnection(t *testing.T)
 }
 
 func TestCooperativeCancelFlagInterruptsContendedCatalogLock(t *testing.T) {
-	var mu sync.RWMutex
+	var mu databaseLock
 	mu.Lock()
 
 	var flag query.CancelFlag
@@ -926,7 +926,7 @@ func TestExecutionCancellationReusesOnlyMatchingChannel(t *testing.T) {
 }
 
 func TestExecutionCancellationStillInterruptsCatalogWait(t *testing.T) {
-	var mu sync.RWMutex
+	var mu databaseLock
 	mu.Lock()
 	defer mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
@@ -1035,7 +1035,7 @@ func TestContextCancellationModes(t *testing.T) {
 	}
 	flag.Cancel()
 	for _, c := range []context.Context{wrapped, &wrapped} {
-		var mu sync.RWMutex
+		var mu databaseLock
 		if err := rlockContext(c, &mu); !errors.Is(err, query.ErrCanceled) {
 			t.Fatalf("canceled %T: %v", c, err)
 		}

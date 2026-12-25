@@ -10,8 +10,9 @@ import (
 )
 
 // contextLockPoll bounds cancellation latency when a catalog lock is
-// contended. The uncontended and non-cancellable paths never create a timer.
-const contextLockPoll = 100 * time.Microsecond
+// contended by a caller whose only signal is a CancelFlag. The uncontended and
+// non-cancellable paths never create a timer.
+const contextLockPoll = time.Millisecond
 
 // backgroundContext keeps the non-cancellable context interface boxed once.
 // Passing context.Background() from a database/sql fallback method otherwise
@@ -191,21 +192,17 @@ func mutexLockContext(ctx context.Context, mu *sync.Mutex) error {
 	}
 }
 
-type tryLocker interface {
+// awaitedLock is a databaseLock, or a view of one.
+type awaitedLock interface {
 	sync.Locker
 	TryLock() bool
-}
-
-type tryRLocker interface {
-	RLock()
-	RUnlock()
-	TryRLock() bool
+	await(context.Context, func() bool) error
 }
 
 // lockContext acquires mu for writing while the acquisition remains
 // cancellable. A context without a Done channel takes the ordinary Lock path,
 // which is the zero-allocation database/sql hot path.
-func lockContext(ctx context.Context, mu tryLocker) error {
+func lockContext(ctx context.Context, mu awaitedLock) error {
 	if !contextCanCancel(ctx) {
 		mu.Lock()
 		return nil
@@ -213,38 +210,20 @@ func lockContext(ctx context.Context, mu tryLocker) error {
 	if err := contextCancellationError(ctx); err != nil {
 		return err
 	}
-	if mu.TryLock() {
-		if err := contextCancellationError(ctx); err != nil {
-			mu.Unlock()
+	if !mu.TryLock() {
+		if err := mu.await(ctx, mu.TryLock); err != nil {
 			return err
 		}
-		return nil
 	}
-
-	timer := time.NewTimer(contextLockPoll)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return contextCancellationError(ctx)
-		case <-timer.C:
-			if err := contextCancellationError(ctx); err != nil {
-				return err
-			}
-			if mu.TryLock() {
-				if err := contextCancellationError(ctx); err != nil {
-					mu.Unlock()
-					return err
-				}
-				return nil
-			}
-			timer.Reset(contextLockPoll)
-		}
+	if err := contextCancellationError(ctx); err != nil {
+		mu.Unlock()
+		return err
 	}
+	return nil
 }
 
 // rlockContext is the read-lock counterpart to lockContext.
-func rlockContext(ctx context.Context, mu tryRLocker) error {
+func rlockContext(ctx context.Context, mu *databaseLock) error {
 	if !contextCanCancel(ctx) {
 		mu.RLock()
 		return nil
@@ -252,34 +231,16 @@ func rlockContext(ctx context.Context, mu tryRLocker) error {
 	if err := contextCancellationError(ctx); err != nil {
 		return err
 	}
-	if mu.TryRLock() {
-		if err := contextCancellationError(ctx); err != nil {
-			mu.RUnlock()
+	if !mu.TryRLock() {
+		if err := mu.await(ctx, mu.TryRLock); err != nil {
 			return err
 		}
-		return nil
 	}
-
-	timer := time.NewTimer(contextLockPoll)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return contextCancellationError(ctx)
-		case <-timer.C:
-			if err := contextCancellationError(ctx); err != nil {
-				return err
-			}
-			if mu.TryRLock() {
-				if err := contextCancellationError(ctx); err != nil {
-					mu.RUnlock()
-					return err
-				}
-				return nil
-			}
-			timer.Reset(contextLockPoll)
-		}
+	if err := contextCancellationError(ctx); err != nil {
+		mu.RUnlock()
+		return err
 	}
+	return nil
 }
 
 // contextCheckpoint is placed immediately before a durable publication.
