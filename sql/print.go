@@ -863,7 +863,7 @@ func (p *printer) path(path *PathExpr) {
 			p.raw("[")
 			p.rawInt(int64(segment.Index))
 			p.raw("]")
-		case segment.named() && !(path.JSONStep && i == len(segments)-1):
+		case segment.namedAt(i) && !(path.JSONStep && i == len(segments)-1):
 			p.raw(".")
 			p.rawIdent(segment.Key)
 		default:
@@ -878,12 +878,18 @@ func (p *printer) path(path *PathExpr) {
 // and [ ] would read a JSON value.
 func textStep(path *PathExpr) bool {
 	last := len(path.Segments) - 1
-	return last > 0 && !path.JSONStep && !path.Segments[last].named()
+	return last > 0 && !path.JSONStep && !path.Segments[last].namedAt(last)
 }
 
 // named reports whether an identifier can spell the segment.
 func (s *Segment) named() bool {
 	return !s.IsIndex && s.Key != "" && s.Key != DocumentColumn && strings.IndexByte(s.Key, 0) < 0
+}
+
+// namedAt is named for the segment at i of a path. Past the first one, the
+// reserved name is an ordinary field name.
+func (s *Segment) namedAt(i int) bool {
+	return s.named() || i > 0 && !s.IsIndex && s.Key == DocumentColumn
 }
 
 func (p *printer) operand(op Operand) {

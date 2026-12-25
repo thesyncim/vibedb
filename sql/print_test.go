@@ -304,6 +304,7 @@ func FuzzPrintSelect(f *testing.F) {
 		`SELECT a - (b - c), -a::int8, (-a)::text, a || (b || 'it''s') FROM t`,
 		`SELECT * FROM t WHERE (a OR b) AND NOT (c = 1 OR d IS NULL) AND e BETWEEN ? AND ?`,
 		`SELECT "a""b", t."$doc", t['x y'][0] FROM "T" AS t WHERE (a, b) >= (?, ?)`,
+		`SELECT a.id."$doc", t.a."$doc", t.a."$doc".b, t.a[0]."$doc", t."$doc"."$doc", t.a['$doc'] FROM t`,
 		`SELECT DATE '2024-01-01', TIMESTAMP '2024-01-01 00:00:00', int2 '7', TRUE::text, NULL::int4`,
 		`WITH RECURSIVE r (n) AS (SELECT a FROM t UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT * FROM r`,
 		`SELECT DISTINCT ON (a, upper(b)) a, upper(b) AS u FROM t ORDER BY a DESC LIMIT ? OFFSET ?`,
