@@ -38,7 +38,7 @@ func TestPGWireInheritedLateralSimpleExtendedSchemaAndReuse(t *testing.T) {
 			t, find(t, messages, msgRowDescription).body,
 		)
 		if len(description) != 2 || description[0].name != "id" ||
-			description[1].name != "q.id" || description[0].oid != oidJSON ||
+			description[1].name != "id" || description[0].oid != oidJSON ||
 			description[1].oid != oidJSON {
 			t.Fatalf("inherited LATERAL RowDescription = %+v", description)
 		}

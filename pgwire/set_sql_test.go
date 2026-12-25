@@ -106,8 +106,8 @@ func TestSQLSetValuesTableRootsSimpleExtendedAndPositionedRecovery(t *testing.T)
 		`EXPLAIN ANALYZE VALUES (1), (2) UNION ALL VALUES (3)`,
 	))
 	if len(planRows) != 1 || !strings.Contains(
-		string(planRows[0][0]), `\"kind\":\"values\"`,
-	) || !strings.Contains(string(planRows[0][0]), `\"rows\":3`) {
+		string(planRows[0][0]), `"kind":"values"`,
+	) || !strings.Contains(string(planRows[0][0]), `"rows":3`) {
 		t.Fatalf("VALUES EXPLAIN ANALYZE rows = %q", planRows)
 	}
 }
@@ -171,7 +171,7 @@ func TestSQLSetSimpleExtendedAndDuplicateRowDescription(t *testing.T) {
 	}
 	if planRows := rowsOf(t, c.query(
 		`EXPLAIN SELECT id FROM set_a INTERSECT SELECT id FROM set_b`,
-	)); len(planRows) != 1 || !strings.Contains(string(planRows[0][0]), `\"node\":\"set\"`) {
+	)); len(planRows) != 1 || !strings.Contains(string(planRows[0][0]), `"node":"set"`) {
 		t.Fatalf("set EXPLAIN rows = %q", planRows)
 	}
 }

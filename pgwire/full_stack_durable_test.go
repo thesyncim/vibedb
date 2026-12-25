@@ -272,10 +272,7 @@ func actualAccessPath(t *testing.T, c *testClient, explainSQL string) string {
 	if len(rows) != 1 || len(rows[0]) != 1 {
 		t.Fatalf("EXPLAIN ANALYZE returned %d rows, want one QUERY PLAN row", len(rows))
 	}
-	var planText string
-	if err := json.Unmarshal(rows[0][0], &planText); err != nil {
-		t.Fatalf("QUERY PLAN cell is not a JSON string: %q: %v", rows[0][0], err)
-	}
+	planText := string(rows[0][0])
 	var plan struct {
 		Plan struct {
 			Analyze struct {

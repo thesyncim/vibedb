@@ -187,7 +187,7 @@ func (r *rows) columnSchema() []query.OutputColumn {
 	if r.stmt != nil && r.stmt.explain {
 		if !r.schemaOK {
 			r.schema = append(r.schema[:0], query.OutputColumn{
-				Header: "QUERY PLAN", Type: query.TypeString,
+				Header: "QUERY PLAN", Type: query.TypeString, Representation: query.OutputSQLText,
 			})
 			r.schemaOK = true
 		}

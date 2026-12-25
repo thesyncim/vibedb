@@ -1,6 +1,7 @@
 package query
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -36,6 +37,9 @@ func stageAggregateResults(
 		// column of its own, so an expression over even a plain aggregate
 		// in the same statement reads it from the staged groups.
 		pos, nested = firstNestedAggregatePos(tree)
+		if !nested {
+			pos, nested = firstComputedResultPos(tree)
+		}
 	}
 	if !nested {
 		return tree, nil
@@ -45,6 +49,9 @@ func stageAggregateResults(
 			"an expression over a DISTINCT, FILTER or ordered aggregate in a correlated subquery requires a staged correlation frame")
 	}
 	_, moveHaving := predicateNestedAggregatePos(tree.Having)
+	if !moveHaving && hasExtendedAggregate(tree) {
+		_, moveHaving = predicateComputedPos(tree.Having)
+	}
 
 	groups := *tree
 	groups.With, groups.Columns, groups.OrderBy = nil, nil, nil
@@ -318,6 +325,54 @@ func firstNestedAggregatePos(tree *sqlast.SelectStmt) (int, bool) {
 		}
 	}
 	return predicateNestedAggregatePos(tree.Having)
+}
+
+// firstComputedResultPos reports the position of the first output column that
+// computes a value from the groups rather than being a grouping expression or
+// a whole aggregate. A constant is one.
+func firstComputedResultPos(tree *sqlast.SelectStmt) (int, bool) {
+	groupKeys := tree.GroupByScalarExprs()
+	computed := func(expr *sqlast.ScalarExpr) bool {
+		if expr == nil || expr.Kind == sqlast.ScalarAggregate {
+			return false
+		}
+		if _, _, whole := unwrapScalarExtendedAgg(expr); whole {
+			return false
+		}
+		return !slices.ContainsFunc(groupKeys, func(key *sqlast.ScalarExpr) bool {
+			return sqlast.SameScalarExpr(expr, key)
+		})
+	}
+	for i := range tree.Columns {
+		if expr := tree.Columns[i].Scalar; computed(expr) {
+			return expr.Pos, true
+		}
+	}
+	for i := range tree.OrderBy {
+		if expr := tree.OrderBy[i].Scalar; computed(expr) {
+			return expr.Pos, true
+		}
+	}
+	return predicateComputedPos(tree.Having)
+}
+
+// predicateComputedPos reports the position of the first computed value a
+// HAVING compares, which its native evaluation over groups does not read.
+func predicateComputedPos(expr *sqlast.Expr) (int, bool) {
+	if expr == nil {
+		return 0, false
+	}
+	for _, side := range [...]*sqlast.ScalarExpr{expr.ScalarLeft, expr.ScalarRight} {
+		if side != nil {
+			return side.Pos, true
+		}
+	}
+	for _, kid := range expr.Kids {
+		if pos, ok := predicateComputedPos(kid); ok {
+			return pos, true
+		}
+	}
+	return 0, false
 }
 
 // nestedOrderScalar is a computed ORDER BY key that is more than one

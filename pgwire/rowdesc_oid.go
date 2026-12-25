@@ -641,9 +641,63 @@ func directFieldPath(field *sqlast.ResultColumn) (*sqlast.PathExpr, bool) {
 	return nil, false
 }
 
+// outputName is the name PostgreSQL gives a result column, or "" for a
+// wildcard, whose columns keep their own names.
+func outputName(field *sqlast.ResultColumn) string {
+	switch {
+	case field.Alias != "":
+		return field.Alias
+	case field.Window != nil:
+		return strings.ToLower(field.Window.Kind.String())
+	case field.Agg != sqlast.AggNone:
+		return strings.ToLower(field.Agg.String())
+	case field.Scalar != nil:
+		if name := scalarOutputName(field.Scalar); name != "" {
+			return name
+		}
+		return "?column?"
+	}
+	return pathOutputName(field.Path)
+}
+
+func pathOutputName(path *sqlast.PathExpr) string {
+	if path == nil {
+		return ""
+	}
+	for i := len(path.Segments) - 1; i >= 0; i-- {
+		if !path.Segments[i].IsIndex {
+			return path.Segments[i].Key
+		}
+	}
+	return ""
+}
+
+func scalarOutputName(expr *sqlast.ScalarExpr) string {
+	switch expr.Kind {
+	case sqlast.ScalarPath:
+		return pathOutputName(expr.Path)
+	case sqlast.ScalarAggregate:
+		return strings.ToLower(expr.Agg.String())
+	case sqlast.ScalarFunc:
+		return expr.Value.Text
+	case sqlast.ScalarCase:
+		return "case"
+	case sqlast.ScalarSubquery:
+		if sub := expr.Subquery(); sub != nil && len(sub.Columns) == 1 {
+			return outputName(&sub.Columns[0])
+		}
+	case sqlast.ScalarCast:
+		if name := scalarOutputName(expr.Left); name != "" {
+			return name
+		}
+		return expr.CastTypeName()
+	}
+	return ""
+}
+
 func hasCandidateColumn(sel *sqlast.SelectStmt) bool {
 	for i := range sel.Columns {
-		if _, ok := directFieldPath(&sel.Columns[i]); ok {
+		if _, ok := directFieldPath(&sel.Columns[i]); ok || sel.Columns[i].Agg == sqlast.AggArrayAgg {
 			return true
 		}
 	}
@@ -838,6 +892,13 @@ func (s *session) enrichResultColumns(cols []column, sqlText string, applyTyped 
 	}
 	if sel == nil || len(sel.Columns) == 0 {
 		return
+	}
+	if len(cols) == len(sel.Columns) {
+		for i := range sel.Columns {
+			if name := outputName(&sel.Columns[i]); name != "" {
+				cols[i].name = name
+			}
+		}
 	}
 	// These built-ins return PostgreSQL int4, including calls with no FROM
 	// clause. A UNION may widen the output beyond the first branch's type.
@@ -1145,7 +1206,9 @@ func (c *rowDescCatalog) resolveDerivedOutputsWithCTEs(
 		field := &single.Columns[i]
 		path, ok := directFieldPath(field)
 		if !ok {
-			out = append(out, colOrigin{name: derivedFieldName(field, nil)})
+			origin := c.arrayAggOrigin(single, sources, field)
+			origin.name = derivedFieldName(field, nil)
+			out = append(out, origin)
 			continue
 		}
 		if len(path.Segments) == 0 {
@@ -1267,6 +1330,17 @@ func (c *rowDescCatalog) resolvePathOrigin(sel *sqlast.SelectStmt, sources []sou
 	return colOrigin{}
 }
 
+// arrayAggOrigin is the array type of an array_agg over a typed column.
+func (c *rowDescCatalog) arrayAggOrigin(sel *sqlast.SelectStmt, sources []sourceRelation, field *sqlast.ResultColumn) colOrigin {
+	if field.Agg != sqlast.AggArrayAgg || field.Path == nil || len(field.Path.Segments) == 0 {
+		return colOrigin{}
+	}
+	element := column{typ: typeJSON}
+	applyColOrigin(&element, c.resolvePathOrigin(sel, sources, field.Path), false, true)
+	array, ok := arrayOf(element.typ)
+	return colOrigin{virtualType: array, hasVirtualType: ok}
+}
+
 func applyColOrigin(col *column, origin colOrigin, allowOID, applyTyped bool) {
 	if allowOID && origin.tableOID != 0 {
 		col.tableOID = origin.tableOID
@@ -1308,6 +1382,7 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 		for i := range sel.Columns {
 			p, ok := directFieldPath(&sel.Columns[i])
 			if !ok {
+				applyColOrigin(&cols[i], c.arrayAggOrigin(sel, sources, &sel.Columns[i]), false, applyTyped)
 				continue
 			}
 			applyColOrigin(&cols[i], c.resolvePathOrigin(sel, sources, p), allowOID, applyTyped)
