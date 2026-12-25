@@ -249,6 +249,9 @@ type Snapshot struct {
 	// lexical floor preserves the same callback order as RangeRaw even after a
 	// structural split assigns a non-contiguous bucket identity.
 	maskGroups []primarySnapshotMaskGroup
+	// maskWaiting lists the rows of one leaf that wait in the overlay while
+	// they join its projected columns.
+	maskWaiting []storeio.MaskWaitingRow
 }
 
 // IndexWorkspace is the expert, low-level scratch for callers that invoke a
@@ -512,6 +515,8 @@ func (s *Snapshot) Close() error {
 		s.indexDefinitions = nil
 		clear(s.maskGroups)
 		s.maskGroups = s.maskGroups[:0]
+		clear(s.maskWaiting[:cap(s.maskWaiting)])
+		s.maskWaiting = s.maskWaiting[:0]
 		s.lease.Release()
 		if live != nil {
 			live.release()

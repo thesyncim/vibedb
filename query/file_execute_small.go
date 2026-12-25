@@ -1328,7 +1328,7 @@ func (p *plan) tryRunFileMasksProjected(
 	if opts.batchRows > 0 && stats.CandidateRows > uint64(opts.batchRows) {
 		return false, nil
 	}
-	if !snapshot.HasDocumentLeaves() {
+	if !snapshot.HasDocuments() {
 		return false, nil
 	}
 	for _, path := range p.valuePaths {
@@ -1510,6 +1510,7 @@ func (p *plan) tryRunFileMasksProjected(
 	if span != nil {
 		lower, upper, lowerExclusive = span.lower, span.upper, span.lowerExclusive
 	}
+	withKeys := span != nil && span.keep.filter != nil
 	var err error
 	if fusedAgg, aggOK := compileMaskSingleRowAgg(p, s.maskValColMap, s.maskNumColMap, coveredEq); aggOK {
 		s.maskAgg = fusedAgg
@@ -1600,7 +1601,7 @@ func (p *plan) tryRunFileMasksProjected(
 			)
 		} else {
 			e.file.overflow, err = snapshot.VisitMasksProjectedBounds(
-				masks, s.maskProjKeys, lower, upper, lowerExclusive,
+				masks, s.maskProjKeys, lower, upper, lowerExclusive, withKeys,
 				s.maskProject(), e.file.overflow[:0], s.maskAggBatchFn, s.maskRawFn,
 			)
 		}
@@ -1644,7 +1645,7 @@ func (p *plan) tryRunFileMasksProjected(
 		s.maskGroup.plan = fusedGrp
 		s.maskGroup.reset()
 		e.file.overflow, err = snapshot.VisitMasksProjectedBounds(
-			masks, s.maskProjKeys, lower, upper, lowerExclusive,
+			masks, s.maskProjKeys, lower, upper, lowerExclusive, withKeys,
 			s.maskProject(), e.file.overflow[:0], s.maskGroupBatchFn, s.maskRawFn,
 		)
 		if errors.Is(err, errFileSmallDeclined) || s.maskFellBack {
@@ -1671,7 +1672,7 @@ func (p *plan) tryRunFileMasksProjected(
 		}
 	}
 	e.file.overflow, err = snapshot.VisitMasksProjectedBounds(
-		masks, s.maskProjKeys, lower, upper, lowerExclusive,
+		masks, s.maskProjKeys, lower, upper, lowerExclusive, withKeys,
 		s.maskProject(), e.file.overflow[:0], s.maskBatchFn, s.maskRawFn,
 	)
 	if errors.Is(err, errFileSmallDeclined) || s.maskFellBack {
@@ -1935,8 +1936,7 @@ func convertMaskPointValue(
 // tryRunFileOrderedIndexTopK executes single-table ORDER BY ... LIMIT K
 // queries directly over a matching composite exact index in ASC or DESC order,
 // stopping immediately once K rows satisfy the full predicate. Returns
-// handled=false (leaving e.Result untouched) on any ineligible plan, overlay,
-// NULL/truncated/mixed-type order key, non-unique tie split, or projection
+// handled=false (leaving e.Result untouched) on any ineligible plan, NULL/truncated/mixed-type order key, non-unique tie split, or projection
 // fallback.
 func (p *plan) tryRunFileOrderedIndexTopK(
 	e *Exec,
@@ -1949,7 +1949,7 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 		p.limit > fileSmallMaxRows || p.where == nil || len(p.numPaths) != 0 {
 		return Result{}, ExecStats{}, false, nil
 	}
-	if !snapshot.HasDocumentLeaves() {
+	if !snapshot.HasDocuments() {
 		return Result{}, ExecStats{}, false, nil
 	}
 	dir := p.order[0].dir

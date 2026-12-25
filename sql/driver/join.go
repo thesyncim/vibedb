@@ -1680,7 +1680,7 @@ func (p *driverDurableJoinProber) ProbeIndexProjectedInto(
 	}
 	p.curRecv = recv
 	p.scanScratch, err = p.snapshot.VisitMasksProjectedBounds(
-		p.masks, projKeys, nil, nil, false, sc, p.scanScratch[:0],
+		p.masks, projKeys, nil, nil, false, false, sc, p.scanScratch[:0],
 		p.visitProjBatchFn, p.visitProjRawFn,
 	)
 	p.curRecv = nil

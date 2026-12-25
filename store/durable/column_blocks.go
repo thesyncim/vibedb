@@ -60,6 +60,12 @@ func (s *Snapshot) HasDocumentLeaves() bool {
 	return s != nil && s.collection != nil && s.live == nil && !s.collection.isColumnar()
 }
 
+// HasDocuments reports whether the snapshot's rows are documents, so that
+// VisitMasksProjectedBounds can read them.
+func (s *Snapshot) HasDocuments() bool {
+	return s != nil && s.collection != nil && !s.collection.isColumnar()
+}
+
 // VisitColumnBlocks reads the primary range [lower, upper) of the snapshot in
 // key order as typed columns, with column i holding f's path i. A call gets
 // rows of one stored leaf, at most chunk of them when chunk is positive. An

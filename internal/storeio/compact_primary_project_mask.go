@@ -86,6 +86,8 @@ type MaskProjectScratch struct {
 	tmpKey [CommonPrimaryLeafMaxKeyBytes]byte
 	// Temporary per-leaf shape ordinal counters for sparse multi-shape leaves.
 	shapeCursor [64]int
+	// The number of the leaf's rows before each waiting row.
+	waitingAt []int
 }
 
 // RowCount reports the number of selected rows extracted by the last call to
