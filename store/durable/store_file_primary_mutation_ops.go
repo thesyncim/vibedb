@@ -7,6 +7,11 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
+// errPrimaryPutPressure reports that one typed Put needs overlay space. The
+// batch lane can fold or split in RAM, so the caller retries there instead of
+// writing every pending leaf to the file.
+var errPrimaryPutPressure = errors.New("vibedb: primary overlay has no room for one put")
+
 func (c *Table) putPrimary(
 	key []byte,
 	src []byte,
@@ -108,6 +113,9 @@ retryAfterUnifiedFold:
 		if handled, inserted, err := c.mutateOnSyncCut(key, src, canonicalReady, false); handled || err != nil {
 			return inserted, err
 		}
+		if len(typedCols) > 0 && c.syncJournalLane() {
+			return false, errPrimaryPutPressure
+		}
 		if err := c.materializePrimaryOverlayPressureLocked(); err != nil {
 			return false, err
 		}
@@ -178,6 +186,9 @@ retryAfterUnifiedFold:
 		}
 	}
 	if !overlayPath && c.primaryUnifiedOverlay.hasPending() {
+		if len(typedCols) > 0 && c.syncJournalLane() {
+			return false, errPrimaryPutPressure
+		}
 		if err := c.materializePrimaryOverlayPressureLocked(); err != nil {
 			return false, err
 		}
@@ -217,6 +228,9 @@ retryAfterUnifiedFold:
 		}
 		if pressure || c.primaryUnifiedOverlay.hasPending() {
 			leafLease.Release()
+			if len(typedCols) > 0 && c.syncJournalLane() {
+				return false, errPrimaryPutPressure
+			}
 			if err := c.materializePrimaryOverlayPressureLocked(); err != nil {
 				return false, err
 			}
