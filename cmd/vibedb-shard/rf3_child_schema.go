@@ -413,9 +413,8 @@ func rf3RetainedCreateTableMatches(text string, table sqldriver.TableInfo) bool 
 
 // The persisted startup manifest is the generation-zero provisioning input.
 // Online DDL advances the authenticated SQL catalog without rewriting that
-// operator file. Reconstruct only the local-index portion of the cold split
-// template from the retained catalog; unrelated global-index declarations keep
-// their original explicit statements and identities.
+// operator file. Reconstruct the columns, local indexes and global indexes of
+// the cold split template from the retained catalog.
 func refreshRF3SplitChildSchema(registry rf3ManifestSplitChildRegistry,
 	description sqldriver.ReplicatedSchemaCatalogDescription,
 ) (rf3ManifestSplitChildRegistry, error) {
@@ -429,20 +428,38 @@ func refreshRF3SplitChildSchema(registry rf3ManifestSplitChildRegistry,
 		}
 		registry.CreateTable = create
 	}
-	statements := make([]string, 0, len(registry.SchemaStatements)+len(description.Table.Indexes))
+	// A schema change after the group was provisioned adds and removes global
+	// indexes, so the retained relations define them, not the provisioned list.
+	registry.GlobalIndexes = rf3RetainedGlobalIndexes(description.Store)
+	created := make([]bool, len(registry.GlobalIndexes))
+	statements := make([]string, 0, len(registry.SchemaStatements)+len(registry.GlobalIndexes)+len(description.Table.Indexes))
 	for _, source := range registry.SchemaStatements {
 		statement, err := query.PrepareDML(source)
 		if err != nil {
 			return registry, err
 		}
 		tree := statement.Tree()
-		// Only local indexes on the user table are reconstructed below.
-		// Preserve every other retained statement, including CREATE TABLE for
-		// colocated global-index relations in a multi-table bundle.
-		if tree.CreateIndex == nil || tree.CreateIndex.Table != registry.Table {
+		// Local indexes on the user table and the tables of new global indexes
+		// are reconstructed below. Preserve every other statement, except the
+		// table of a global index that was dropped.
+		keep := tree.CreateIndex == nil || tree.CreateIndex.Table != registry.Table
+		if tree.CreateTable != nil {
+			at := slices.IndexFunc(registry.GlobalIndexes, func(global sqldriver.ReplicatedGlobalIndexRelation) bool {
+				return global.Table == tree.CreateTable.Table
+			})
+			if keep = at >= 0; keep {
+				created[at] = true
+			}
+		}
+		if keep {
 			statements = append(statements, source)
 		}
 		statement.Release()
+	}
+	for i, global := range registry.GlobalIndexes {
+		if !created[i] {
+			statements = append(statements, "CREATE TABLE "+rf3QuoteIdentifier(global.Table)+" (PRIMARY KEY (key))")
+		}
 	}
 	for _, index := range description.Table.Indexes {
 		paths := make([]string, len(index.Paths))
@@ -471,6 +488,23 @@ func refreshRF3SplitChildSchema(registry rf3ManifestSplitChildRegistry,
 		return registry, errRF3Serving
 	}
 	return registry, nil
+}
+
+// rf3RetainedGlobalIndexes describes the global indexes among store's relations.
+func rf3RetainedGlobalIndexes(store sqldriver.ReplicatedShardStoreIdentity) []sqldriver.ReplicatedGlobalIndexRelation {
+	var globals []sqldriver.ReplicatedGlobalIndexRelation
+	for _, relation := range store.Relations[:store.RelationCount] {
+		if relation.Kind != sqldriver.ReplicatedShardRelationGlobalIndex {
+			continue
+		}
+		globals = append(globals, sqldriver.ReplicatedGlobalIndexRelation{
+			Relation: relation.Relation, Table: relation.Table, IndexID: relation.IndexID,
+			Incarnation: relation.Incarnation, LocatorCount: relation.LocatorCount, Unique: relation.Unique,
+			KeyEncoding: relation.KeyEncoding, KeyArity: relation.KeyArity,
+			TupleVersion: relation.TupleVersion, MapperVersion: relation.MapperVersion, BucketBits: relation.BucketBits,
+		})
+	}
+	return globals
 }
 
 func parseRF3ChildSchemaStatements(node vibejson.Node, used int) ([]string, error) {
