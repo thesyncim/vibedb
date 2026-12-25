@@ -136,11 +136,12 @@ func (sc *simpleInsertCache) store(spec *simpleInsertSpec, meta *tableMeta, epoc
 		_ = old.Close()
 	}
 	e := &sc.entries[slot]
-	e.table = spec.table
+	// The spec borrows the statement text, which may be a reused read buffer.
+	e.table = strings.Clone(spec.table)
 	e.nCols = spec.nCols
 	e.cols = [simpleInsertMaxCols]string{}
 	for c := range spec.nCols {
-		e.cols[c] = spec.cols[c]
+		e.cols[c] = strings.Clone(spec.cols[c])
 	}
 	e.meta = meta
 	e.epoch = epoch
@@ -248,10 +249,11 @@ func compileSimpleInsertDirectPlan(spec *simpleInsertSpec, meta *tableMeta, epoc
 	}
 	var specMatched [simpleInsertMaxCols]bool
 	var plan simpleInsertDirectPlan
-	plan.table = spec.table
+	// The spec borrows the statement text, which may be a reused read buffer.
+	plan.table = strings.Clone(spec.table)
 	plan.nCols = spec.nCols
 	for i := range spec.nCols {
-		plan.cols[i] = spec.cols[i]
+		plan.cols[i] = strings.Clone(spec.cols[i])
 		plan.colKinds[i] = spec.values[i].kind
 	}
 	plan.meta = meta
@@ -688,7 +690,7 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 		d.mu.RLock()
 		if !d.closed && d.tables[spec.table] == t {
 			if !t.conflicts.recordWriteNoActiveAtomic() {
-				drainNow = enqueuePendingConflict(d, spec.table, t, string(key), nil, 0)
+				drainNow = enqueuePendingConflict(d, t, string(key), nil, 0)
 			}
 			if hasGen {
 				d.pgftsOnPutNewTSVLocked(spec.table, t, string(key), genColPath, tsv, buf)
@@ -1142,7 +1144,7 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 				continue
 			}
 			if !t.conflicts.recordWriteNoActiveAtomic() {
-				if enqueuePendingConflict(db, ins.Table, t, string(sc.entries[r].Key), nil, 0) {
+				if enqueuePendingConflict(db, t, string(sc.entries[r].Key), nil, 0) {
 					drainNow = true
 				}
 			}

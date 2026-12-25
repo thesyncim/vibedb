@@ -3165,7 +3165,6 @@ func releaseInflightKey(tbl *table, key string) {
 
 type pendingConflictEntry struct {
 	db        *database
-	tableName string
 	tbl       *table
 	key       string
 	finishClk *txConflictClock
@@ -3180,11 +3179,10 @@ var (
 
 const pendingConflictsDrainLimit = 256
 
-func enqueuePendingConflict(d *database, tableName string, tbl *table, key string, finishClk *txConflictClock, finishRev uint64) bool {
+func enqueuePendingConflict(d *database, tbl *table, key string, finishClk *txConflictClock, finishRev uint64) bool {
 	pendingConflictsMu.Lock()
 	pendingConflictsBuf = append(pendingConflictsBuf, pendingConflictEntry{
 		db:        d,
-		tableName: tableName,
 		tbl:       tbl,
 		key:       key,
 		finishClk: finishClk,
@@ -3242,10 +3240,8 @@ func (d *database) drainPendingConflictsLocked() {
 
 	var one [1]string
 	for _, entry := range mine {
-		if d.tables[entry.tableName] == entry.tbl {
-			one[0] = entry.key
-			entry.tbl.conflicts.recordKeys(one[:])
-		}
+		one[0] = entry.key
+		entry.tbl.conflicts.recordKeys(one[:])
 		if entry.finishClk != nil {
 			entry.finishClk.finish(entry.finishRev)
 		}
@@ -3367,7 +3363,7 @@ func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
 				d.pgftsOnTxTableCommitLocked(name, tbl, state)
 			}
 			if state.conflicts != nil || len(tbl.conflicts.clock.Active) != 0 || tbl.conflicts.driverArmed {
-				drainNow = enqueuePendingConflict(d, name, tbl, key, state.conflicts, state.conflictRevision)
+				drainNow = enqueuePendingConflict(d, tbl, key, state.conflicts, state.conflictRevision)
 				state.conflicts = nil
 			}
 			d.mu.RUnlock()

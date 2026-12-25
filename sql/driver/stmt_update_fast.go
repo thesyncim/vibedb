@@ -205,7 +205,7 @@ func (p *Prepared) ExecDirectPGv3Int64(
 	if h && updated && derr == nil {
 		db.mu.RLock()
 		if !db.closed && db.tables[tableName] == tbl && !tbl.conflicts.recordWriteNoActiveAtomic() {
-			drainNow = enqueuePendingConflict(db, tableName, tbl, string(pkKey), nil, 0)
+			drainNow = enqueuePendingConflict(db, tbl, string(pkKey), nil, 0)
 		}
 		db.mu.RUnlock()
 	}
@@ -427,7 +427,7 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 			anyHandled = true
 			if ops[i].Updated && ops[i].Err == nil && active {
 				if !tbl.conflicts.recordWriteNoActiveAtomic() {
-					if enqueuePendingConflict(db, tableName, tbl, string(ops[i].Key), nil, 0) {
+					if enqueuePendingConflict(db, tbl, string(ops[i].Key), nil, 0) {
 						drainNow = true
 					}
 				}
