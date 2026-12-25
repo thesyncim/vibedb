@@ -2,7 +2,9 @@ package query
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
+	"slices"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -117,6 +119,20 @@ type inljLeftPKEmitSpec struct {
 	name string
 }
 
+const (
+	// leftPKBatchRows is how many rows of A are joined at a time.
+	leftPKBatchRows = 1024
+	// leftPKFirstRows is the least number of rows C is first asked for.
+	leftPKFirstRows = 64
+)
+
+// leftPKOrderedRow is a joined row of A and B, and what the result is ordered
+// by first.
+type leftPKOrderedRow struct {
+	sortVal int64
+	row     int32
+}
+
 type inljFused3WayLeftPKState struct {
 	plan   inljLeftPKPlan
 	aKeys  [store.MaxIndexColumns]JoinKeyValue
@@ -127,8 +143,19 @@ type inljFused3WayLeftPKState struct {
 	cTexts [16][64]byte
 	nConst int
 
-	bVals [MaxProjectedJoinFields]JoinProjectedValue
-	cVals [1]JoinProjectedValue
+	// Rows of A gathered from as many leaves as it takes to fill a batch, so
+	// that B and C find many rows in each leaf they visit.
+	aVals     []storeio.CompactPointValue
+	aRowsText []byte
+	rows      int
+	bAsk      []JoinKeyValue
+	keys      []JoinKeyValue
+	bVals     []JoinProjectedValue
+	bFound    []bool
+	cVals     []JoinProjectedValue
+	cFound    []bool
+	order     []leftPKOrderedRow
+	cAt       []int32 // the row's place in cVals, or -1
 
 	bBatch BatchJoinKeyProber
 	cBatch BatchJoinKeyProber
@@ -146,6 +173,12 @@ func (s *inljFused3WayLeftPKState) resetRun() {
 	s.declined = false
 	s.probes = 0
 	s.pairs = 0
+	s.resetBatch()
+}
+
+func (s *inljFused3WayLeftPKState) resetBatch() {
+	s.aVals, s.aRowsText = s.aVals[:0], s.aRowsText[:0]
+	s.rows, s.bAsk = 0, s.bAsk[:0]
 }
 
 func (s *inljFused3WayLeftPKState) better(
@@ -167,21 +200,21 @@ func (s *inljFused3WayLeftPKState) better(
 		}
 		return !tieStrA
 	}
-	var cmp int
+	var order int
 	if tieStrA {
-		cmp = bytes.Compare(tieBytesA, tieBytesB)
+		order = bytes.Compare(tieBytesA, tieBytesB)
 	} else {
 		switch {
 		case tieIntA < tieIntB:
-			cmp = -1
+			order = -1
 		case tieIntA > tieIntB:
-			cmp = 1
+			order = 1
 		}
 	}
 	if s.plan.tieDesc {
-		return cmp > 0
+		return order > 0
 	}
-	return cmp < 0
+	return order < 0
 }
 
 func (s *inljFused3WayLeftPKState) heapWorse(i, j int) bool {
@@ -235,13 +268,7 @@ func (s *inljFused3WayLeftPKState) OnIndexProjectedBatch(sc *storeio.MaskProject
 	p := &s.plan
 	nRows := sc.RowCount()
 	aFast := p.aFastPreds[:p.aFastPredCount]
-	bFast := p.bFastPreds[:p.bFastPredCount]
 	bArity := p.matchB.arity
-	cArity := p.matchC.arity
-	bProj := p.bProjKeys
-	cProj := p.cProjKeys
-	bVals := s.bVals[:len(bProj)]
-	cVals := s.cVals[:1]
 
 	for ri := 0; ri < nRows; ri++ {
 		if s.cancel != nil {
@@ -282,7 +309,19 @@ func (s *inljFused3WayLeftPKState) OnIndexProjectedBatch(sc *storeio.MaskProject
 			continue
 		}
 
-		// 2. Build B PK probe keys directly from consts + A's CompactPointValues.
+		// 2. Copy the row, and build its B PK probe key from consts and the copy.
+		first, text := len(s.aVals), len(s.aRowsText)
+		for ai := range len(p.aProjKeys) {
+			cv := sc.Col(ai, ri)
+			cv.Raw = nil
+			if cv.Kind == storeio.CompactPointString {
+				from := len(s.aRowsText)
+				s.aRowsText = append(s.aRowsText, cv.Text...)
+				cv.Text = s.aRowsText[from:len(s.aRowsText):len(s.aRowsText)]
+			}
+			s.aVals = append(s.aVals, cv)
+		}
+		aVals := s.aVals[first:]
 		bProbeable := true
 		for k := range bArity {
 			spec := p.bKeySpecs[k]
@@ -290,7 +329,7 @@ func (s *inljFused3WayLeftPKState) OnIndexProjectedBatch(sc *storeio.MaskProject
 			case leftPKKeyConst:
 				s.bKeys[k] = s.consts[spec.idx]
 			case leftPKKeyFromA:
-				cv := sc.Col(spec.idx, ri)
+				cv := aVals[spec.idx]
 				kv, ok := compactPointToJoinKey(cv)
 				if !ok {
 					if cv.Kind == storeio.CompactPointNull || cv.Kind == storeio.CompactPointMissing {
@@ -310,22 +349,52 @@ func (s *inljFused3WayLeftPKState) OnIndexProjectedBatch(sc *storeio.MaskProject
 			}
 		}
 		if !bProbeable {
+			s.aVals, s.aRowsText = s.aVals[:first], s.aRowsText[:text]
 			continue
 		}
 
-		// 3. Direct projected PK probe into B.
-		s.probes++
-		bFound, bProjected, err := s.bBatch.ProbePrimaryProjectedBatch(s.bKeys[:bArity], bProj, bVals)
-		if err != nil {
-			return err
+		s.bAsk = append(s.bAsk, s.bKeys[:bArity]...)
+		s.rows++
+	}
+	if s.rows < leftPKBatchRows {
+		return nil
+	}
+	return s.joinBatch()
+}
+
+// joinBatch joins the gathered rows of A with B and C, and offers the results
+// to the heap.
+func (s *inljFused3WayLeftPKState) joinBatch() error {
+	if s.rows == 0 {
+		return nil
+	}
+	defer s.resetBatch()
+	p := &s.plan
+	bFast := p.bFastPreds[:p.bFastPredCount]
+	bProj := p.bProjKeys
+
+	// 3. Direct projected PK probes into B.
+	s.probes += uint64(s.rows)
+	s.bVals = resize(s.bVals, s.rows*len(bProj))
+	s.bFound = resize(s.bFound, s.rows)
+	if ok, err := s.bBatch.ProbePrimaryProjectedMany(s.bAsk, bProj, s.bVals, s.bFound); err != nil {
+		return err
+	} else if !ok {
+		s.declined = true
+		return errFusedLeftPKDeclined
+	}
+
+	s.order = s.order[:0]
+	for i := range s.rows {
+		if s.cancel != nil {
+			if err := cancellationCheckpoint(s.cancel, i); err != nil {
+				return err
+			}
 		}
-		if !bProjected {
-			s.declined = true
-			return errFusedLeftPKDeclined
-		}
-		if !bFound {
+		if !s.bFound[i] {
 			continue
 		}
+		bVals := s.bVals[i*len(bProj) : (i+1)*len(bProj)]
 
 		// 4. Check B fast local predicates.
 		keepB := true
@@ -361,26 +430,59 @@ func (s *inljFused3WayLeftPKState) OnIndexProjectedBatch(sc *storeio.MaskProject
 		}
 
 		// 5. Read B comparison and sort scalars (NULL drops from strict comparison).
-		bCmpJV := bVals[p.bCmpColIdx]
-		if bCmpJV.Missing || bCmpJV.Kind == TypeNull {
+		cmpVal, sortVal := &bVals[p.bCmpColIdx], &bVals[p.bSortColIdx]
+		if cmpVal.Missing || cmpVal.Kind == TypeNull {
 			continue
 		}
-		if bCmpJV.Kind != TypeNumber {
+		if cmpVal.Kind != TypeNumber || sortVal.Missing || sortVal.Kind != TypeNumber {
 			s.declined = true
 			return errFusedLeftPKDeclined
 		}
-		bCmpVal := bCmpJV.Int64
+		s.order = append(s.order, leftPKOrderedRow{sortVal: sortVal.Int64, row: int32(i)})
+	}
 
-		bSortJV := bVals[p.bSortColIdx]
-		if bSortJV.Missing || bSortJV.Kind == TypeNull {
-			s.declined = true
-			return errFusedLeftPKDeclined
+	// Only C can still reject a row. Ask it for rows in the order of the
+	// result, until those left sort after everything in a full heap.
+	if p.bSortDesc {
+		slices.SortFunc(s.order, func(a, b leftPKOrderedRow) int { return cmp.Compare(b.sortVal, a.sortVal) })
+	} else {
+		slices.SortFunc(s.order, func(a, b leftPKOrderedRow) int { return cmp.Compare(a.sortVal, b.sortVal) })
+	}
+	chunk := max(p.limit, leftPKFirstRows)
+	for left := s.order; len(left) != 0; chunk *= 2 {
+		n := min(chunk, len(left))
+		if s.heapLen >= p.limit {
+			worst := s.heap[0].sortVal
+			for i := range n {
+				if v := left[i].sortVal; v != worst && (v < worst) == p.bSortDesc {
+					n, left = i, left[:i]
+					break
+				}
+			}
 		}
-		if bSortJV.Kind != TypeNumber {
-			s.declined = true
-			return errFusedLeftPKDeclined
+		if err := s.joinRows(left[:n]); err != nil {
+			return err
 		}
-		bSortVal := bSortJV.Int64
+		left = left[n:]
+	}
+	return nil
+}
+
+// joinRows joins rows of A and B with C, and offers the results to the heap.
+func (s *inljFused3WayLeftPKState) joinRows(rows []leftPKOrderedRow) error {
+	p := &s.plan
+	cArity := p.matchC.arity
+	aProj, bProj, cProj := p.aProjKeys, p.bProjKeys, p.cProjKeys
+	// Rows of A come in key order, which C's keys mostly follow.
+	slices.SortFunc(rows, func(a, b leftPKOrderedRow) int { return cmp.Compare(a.row, b.row) })
+
+	s.keys = s.keys[:0]
+	s.cAt = resize(s.cAt, len(rows))
+	cRows := 0
+	for i := range rows {
+		row := int(rows[i].row)
+		aVals := s.aVals[row*len(aProj) : (row+1)*len(aProj)]
+		bVals := s.bVals[row*len(bProj) : (row+1)*len(bProj)]
 
 		// 6. Build C PK probe keys directly from consts + A + B.
 		cProbeable := true
@@ -390,7 +492,7 @@ func (s *inljFused3WayLeftPKState) OnIndexProjectedBatch(sc *storeio.MaskProject
 			case leftPKKeyConst:
 				s.cKeys[k] = s.consts[spec.idx]
 			case leftPKKeyFromA:
-				cv := sc.Col(spec.idx, ri)
+				cv := aVals[spec.idx]
 				kv, ok := compactPointToJoinKey(cv)
 				if !ok {
 					if cv.Kind == storeio.CompactPointNull || cv.Kind == storeio.CompactPointMissing {
@@ -419,31 +521,44 @@ func (s *inljFused3WayLeftPKState) OnIndexProjectedBatch(sc *storeio.MaskProject
 			}
 		}
 
-		// 7. Direct 1-column projected PK probe into C.
+		s.cAt[i] = -1
+		if cProbeable {
+			s.keys = append(s.keys, s.cKeys[:cArity]...)
+			s.cAt[i] = int32(cRows)
+			cRows++
+		}
+	}
+
+	// 7. Direct 1-column projected PK probes into C.
+	s.cVals, s.cFound = resize(s.cVals, cRows), resize(s.cFound, cRows)
+	if cRows != 0 {
+		s.probes += uint64(cRows)
+		if ok, err := s.cBatch.ProbePrimaryProjectedMany(s.keys, cProj, s.cVals, s.cFound); err != nil {
+			return err
+		} else if !ok {
+			s.declined = true
+			return errFusedLeftPKDeclined
+		}
+	}
+
+	for i := range rows {
+		row := int(rows[i].row)
+		aVals := s.aVals[row*len(aProj) : (row+1)*len(aProj)]
+		bVals := s.bVals[row*len(bProj) : (row+1)*len(bProj)]
+		bCmpVal, bSortVal := bVals[p.bCmpColIdx].Int64, rows[i].sortVal
+
 		cHasRow := false
 		cIsNull := true
 		cVal := p.cDefault
-		if cProbeable {
-			s.probes++
-			cFound, cProjected, cerr := s.cBatch.ProbePrimaryProjectedBatch(s.cKeys[:cArity], cProj, cVals)
-			if cerr != nil {
-				return cerr
-			}
-			if !cProjected {
-				s.declined = true
-				return errFusedLeftPKDeclined
-			}
-			if cFound {
-				cHasRow = true
-				cv := cVals[0]
-				if !cv.Missing && cv.Kind != TypeNull {
-					if cv.Kind != TypeNumber {
-						s.declined = true
-						return errFusedLeftPKDeclined
-					}
-					cIsNull = false
-					cVal = cv.Int64
+		if at := s.cAt[i]; at >= 0 && s.cFound[at] {
+			cHasRow = true
+			if cv := s.cVals[at]; !cv.Missing && cv.Kind != TypeNull {
+				if cv.Kind != TypeNumber {
+					s.declined = true
+					return errFusedLeftPKDeclined
 				}
+				cIsNull = false
+				cVal = cv.Int64
 			}
 		}
 
@@ -475,7 +590,7 @@ func (s *inljFused3WayLeftPKState) OnIndexProjectedBatch(sc *storeio.MaskProject
 		var tieBytes []byte
 		if p.hasTie {
 			if p.tieFromA {
-				cv := sc.Col(p.tieColIdx, ri)
+				cv := aVals[p.tieColIdx]
 				switch cv.Kind {
 				case storeio.CompactPointString:
 					tieStr = true
@@ -540,8 +655,8 @@ func (s *inljFused3WayLeftPKState) OnIndexProjectedBatch(sc *storeio.MaskProject
 		dst.cIsNull = cIsNull
 		dst.cVal = cVal
 		dst.aText = dst.aText[:0]
-		for ai := range len(p.aProjKeys) {
-			cv := sc.Col(ai, ri)
+		for ai := range aVals {
+			cv := &aVals[ai]
 			switch cv.Kind {
 			case storeio.CompactPointMissing:
 				dst.aVals[ai] = inljLeftPKHeapVal{missing: true}
@@ -589,6 +704,19 @@ func (s *inljFused3WayLeftPKState) OnIndexProjectedBatch(sc *storeio.MaskProject
 		}
 	}
 	return nil
+}
+
+// acceptsKey reports whether every row found by key satisfies the predicate.
+func (fp *inljFastLocalPred) acceptsKey(key *JoinKeyValue) bool {
+	switch fp.kind {
+	case inljFastLocalEqInt:
+		return key.Kind == TypeNumber && key.IsInt && key.Int64 == fp.ival
+	case inljFastLocalEqStr:
+		return key.Kind == TypeString && key.String == fp.sval
+	case inljFastLocalEqBool:
+		return key.Kind == TypeBool && key.Bool == fp.bval
+	}
+	return false
 }
 
 func compactPointToJoinKey(cv storeio.CompactPointValue) (JoinKeyValue, bool) {
@@ -974,15 +1102,6 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 		}
 		plan.aFastPreds[i].colIdx = col
 	}
-	for i := range plan.bFastPredCount {
-		var col int
-		bProjKeys, col, ok = addUniqueKey(bProjKeys, plan.bFastPreds[i].key)
-		if !ok {
-			return Source{}, false, nil
-		}
-		plan.bFastPreds[i].colIdx = col
-	}
-
 	for c := range matchB.arity {
 		src := matchB.sources[c]
 		if src.kind == inljKeyFromOperand {
@@ -1014,6 +1133,30 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 		plan.bKeySpecs[c] = inljLeftPKKeySpec{kind: leftPKKeyFromA, idx: col, colKey: matchB.index.Columns[c]}
 	}
 
+	// A row of B has the key it was found by, so its key columns are not read.
+	bKeySpec := func(key string) (inljLeftPKKeySpec, bool) {
+		for c := range matchB.arity {
+			if trimSlash(plan.bKeySpecs[c].colKey) == key {
+				return plan.bKeySpecs[c], true
+			}
+		}
+		return inljLeftPKKeySpec{}, false
+	}
+	preds := plan.bFastPreds[:plan.bFastPredCount]
+	plan.bFastPredCount = 0
+	for _, pred := range preds {
+		if spec, isKey := bKeySpec(pred.key); isKey && spec.kind == leftPKKeyConst &&
+			pred.acceptsKey(&fs.consts[spec.idx]) {
+			continue
+		}
+		bProjKeys, pred.colIdx, ok = addUniqueKey(bProjKeys, pred.key)
+		if !ok {
+			return Source{}, false, nil
+		}
+		plan.bFastPreds[plan.bFastPredCount] = pred
+		plan.bFastPredCount++
+	}
+
 	bProjKeys, plan.bCmpColIdx, ok = addUniqueKey(bProjKeys, bCmpKey)
 	if !ok {
 		return Source{}, false, nil
@@ -1023,7 +1166,9 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 		return Source{}, false, nil
 	}
 	if hasTie {
-		if tieFromA {
+		if spec, isKey := bKeySpec(tieKey); !tieFromA && isKey && spec.kind == leftPKKeyFromA {
+			plan.tieFromA, plan.tieColIdx = true, spec.idx
+		} else if tieFromA {
 			aProjKeys, plan.tieColIdx, ok = addUniqueKey(aProjKeys, tieKey)
 		} else {
 			bProjKeys, plan.tieColIdx, ok = addUniqueKey(bProjKeys, tieKey)
@@ -1123,6 +1268,12 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 	for i, k := range bOut {
 		if idx := findKeyInList(bProjKeys, k); idx >= 0 {
 			plan.bEmit[i] = inljLeftPKEmitSpec{kind: leftPKEmitB, idx: idx, name: k}
+		} else if spec, isKey := bKeySpec(k); isKey {
+			kind := leftPKEmitConst
+			if spec.kind == leftPKKeyFromA {
+				kind = leftPKEmitA
+			}
+			plan.bEmit[i] = inljLeftPKEmitSpec{kind: kind, idx: spec.idx, name: k}
 		} else if ci, okC := findConstForEq(st.operandFilters[bOpIdx].eqs, k); okC {
 			plan.bEmit[i] = inljLeftPKEmitSpec{kind: leftPKEmitConst, idx: ci, name: k}
 		} else {
@@ -1184,6 +1335,9 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 	err = aProj.ProbeIndexProjectedInto(
 		matchA.index.Name, fs.aKeys[:matchA.arity], plan.aProjKeys, &st.maskScratch, fs,
 	)
+	if err == nil && !fs.declined {
+		err = fs.joinBatch()
+	}
 	if err != nil {
 		if errors.Is(err, errFusedLeftPKDeclined) || fs.declined {
 			return Source{}, false, nil

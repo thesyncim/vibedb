@@ -447,6 +447,63 @@ LIMIT 50`,
 	}
 }
 
+// TestIndexedLeftJoinDuringWrites compares the join over indexes with the same
+// join without them, while rows change under both.
+func TestIndexedLeftJoinDuringWrites(t *testing.T) {
+	ctx := context.Background()
+	sc := testJoinScale{accounts: 40, entities: 1500, memberships: 9000, events: 10, readMarkers: 5000, tenants: 2}
+	_, plain := openBenchSession(t, "left_join_writes_plain.vdb")
+	seedJoinWorkload(t, plain, sc, false)
+	_, indexed := openBenchSession(t, "left_join_writes_indexed.vdb")
+	seedJoinWorkload(t, indexed, sc, true)
+
+	random := rand.New(rand.NewSource(5))
+	var rows int
+	for round := range 40 {
+		for range 1 + random.Intn(12) {
+			entity, account := random.Intn(sc.entities), random.Intn(sc.accounts)
+			// Few distinct times, so that rows tie.
+			at := testSeedBaseTS + int64(random.Intn(60))*100_000
+			change := []string{
+				fmt.Sprintf(`UPDATE entities SET last_event_at = %d WHERE tenant_id = 1 AND entity_id = 'ent-%06d'`, at, entity),
+				fmt.Sprintf(`UPDATE entities SET last_event_at = NULL WHERE tenant_id = 1 AND entity_id = 'ent-%06d'`, entity),
+				fmt.Sprintf(`UPDATE memberships SET deleted_at = %d WHERE tenant_id = 1 AND entity_id = 'ent-%06d'`, at, entity),
+				fmt.Sprintf(`DELETE FROM read_markers WHERE tenant_id = 1 AND entity_id = 'ent-%06d'`, entity),
+				fmt.Sprintf(`UPDATE read_markers SET last_read_at = %d WHERE tenant_id = 1 AND entity_id = 'ent-%06d'`, at, entity),
+				fmt.Sprintf(`DELETE FROM memberships WHERE tenant_id = 1 AND entity_id = 'ent-%06d' AND account_id = 'acct-%05d'`, entity, account),
+			}[random.Intn(6)]
+			execSessionSQL(t, plain, change)
+			execSessionSQL(t, indexed, change)
+		}
+		direction := []string{"DESC", "ASC"}[random.Intn(2)]
+		tie := []string{"DESC", "ASC"}[random.Intn(2)]
+		query := testQueryP9
+		query = strings.Replace(query, "'acct-00010'", fmt.Sprintf("'acct-%05d'", random.Intn(sc.accounts)), 1)
+		query = strings.Replace(query, "e.last_event_at DESC, e.entity_id ASC", "e.last_event_at "+direction+", e.entity_id "+tie, 1)
+		query = strings.Replace(query, "LIMIT 30", fmt.Sprintf("LIMIT %d", []int{1, 3, 30, 200, 5000}[random.Intn(5)]), 1)
+		query = strings.Replace(query, "e.last_event_at >", "e.last_event_at "+[]string{">", "<=", "="}[random.Intn(3)], 1)
+		var got [2][]string
+		for i, session := range []*Session{plain, indexed} {
+			prepared, err := session.Prepare(ctx, query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got[i] = queryAllSessionRows(t, ctx, prepared)
+			if err := prepared.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !slices.Equal(got[0], got[1]) {
+			t.Fatalf("round %d: %s\nwithout indexes %d rows %v\nwith indexes %d rows %v",
+				round, query, len(got[0]), got[0], len(got[1]), got[1])
+		}
+		rows += len(got[0])
+	}
+	if rows < 200 {
+		t.Fatalf("only %d rows were compared", rows)
+	}
+}
+
 func TestMultiShapePointProjectAndProjectedIndexParity(t *testing.T) {
 	ctx := context.Background()
 	_, refSess := openBenchSession(t, "multishape_ref.vdb")

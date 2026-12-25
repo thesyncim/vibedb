@@ -127,6 +127,15 @@ type BatchJoinKeyProber interface {
 		projKeys []string,
 		dst []JoinProjectedValue,
 	) (found, projected bool, err error)
+	// ProbePrimaryProjectedMany is ProbePrimaryProjectedBatch for the rows of
+	// keys, one key after the other. Row i goes to dst[i*len(projKeys):] and
+	// found[i]. Text in dst is valid until the next call.
+	ProbePrimaryProjectedMany(
+		keys []JoinKeyValue,
+		projKeys []string,
+		dst []JoinProjectedValue,
+		found []bool,
+	) (projected bool, err error)
 }
 
 // IndexMaskBatchReceiver consumes projected columnar batches or per-leaf raw

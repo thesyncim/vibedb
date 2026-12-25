@@ -84,7 +84,8 @@ func testProjectedReadsSeeWaitingRows(t *testing.T, mode DurabilityMode, held in
 	var masks IndexWorkspace
 	var project storeio.MaskProjectScratch
 	var ordered OrderedTopKScratch
-	var waiting, supported int
+	var probe BatchProbeScratch
+	var waiting, supported, probed int
 	check := func(c *cut) {
 		group := random.IntN(6)
 		var want []string
@@ -136,6 +137,45 @@ func testProjectedReadsSeeWaitingRows(t *testing.T, mode DurabilityMode, held in
 		if !slices.Equal(got, want) {
 			t.Fatalf("masks of group %d in [%s, %s): %d rows, want %d\n got %v\nwant %v",
 				group, lower, upper, len(got), len(want), got, want)
+		}
+
+		var asked []string
+		for range 1 + random.IntN(120) {
+			key := fmt.Sprintf("k-%05d", random.IntN(4100))
+			asked = append(asked, key)
+			if random.IntN(8) == 0 {
+				asked = append(asked, key)
+			}
+		}
+		if random.IntN(4) != 0 {
+			slices.Sort(asked)
+		}
+		var keys []byte
+		var ends []int
+		for _, key := range asked {
+			keys = append(keys, key...)
+			ends = append(ends, len(keys))
+		}
+		values, found := make([]PointFieldValue, len(asked)*len(fields)), make([]bool, len(asked))
+		session := c.snapshot.BeginBatchProbe(&probe)
+		projected, err := session.ProbeProjectedMany(keys, ends, fields, values, found)
+		session.End()
+		if err != nil || !projected && c.snapshot.live != nil {
+			t.Fatalf("batch probe: projected %v, %v", projected, err)
+		}
+		if !projected {
+			asked = nil // Leaves have moved since this snapshot folded them.
+		} else {
+			probed++
+		}
+		for i, key := range asked {
+			row, exists := c.model[key]
+			if found[i] != exists {
+				t.Fatalf("batch probe: found %s %v, want %v", key, found[i], exists)
+			}
+			if exists {
+				cell("probe", key, row, func(col int) storeio.CompactPointValue { return values[i*len(fields)+col] })
+			}
 		}
 
 		desc := random.IntN(2) == 0
@@ -196,6 +236,9 @@ func testProjectedReadsSeeWaitingRows(t *testing.T, mode DurabilityMode, held in
 		if err := cuts[i].snapshot.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if probed < 100 {
+		t.Fatalf("only %d batch probes ran", probed)
 	}
 	if waiting == 0 {
 		t.Fatal("no leaf had waiting rows")

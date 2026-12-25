@@ -2430,30 +2430,10 @@ func (v compactStreamView) appendValue(dst []byte, row int) ([]byte, bool) {
 		return appendCompactDate(dst, value), true
 	case compactStreamPrefixInt, compactStreamRankAffine:
 		value, ok := v.prefixInteger(row)
-		if !ok || value < 0 {
+		if !ok {
 			return dst, false
 		}
-		prefix, _ := v.dictionaryEntry(0)
-		suffix, _ := v.dictionaryEntry(1)
-		dst = append(dst, prefix...)
-		digits := len(dst)
-		dst = strconv.AppendUint(dst, uint64(value), 10)
-		if v.data[0]&1 != 0 {
-			width := int(v.data[1])
-			n := len(dst) - digits
-			if n > width {
-				return dst[:start], false
-			}
-			if n < width {
-				gap := width - n
-				dst = slices.Grow(dst, gap)[:digits+width]
-				copy(dst[digits+gap:digits+width], dst[digits:digits+n])
-				for at := digits; at < digits+gap; at++ {
-					dst[at] = '0'
-				}
-			}
-		}
-		return append(dst, suffix...), true
+		return v.appendPrefixInteger(dst, value)
 	case compactStreamAlphabet:
 		return v.appendAlphabetValue(dst, row)
 	case compactStreamStructural:
@@ -2513,6 +2493,36 @@ func (v compactStreamView) appendAlphabetValue(dst []byte, row int) ([]byte, boo
 		return dst, false
 	}
 	return state.appendAlphabet(dst, &v, row)
+}
+
+// appendPrefixInteger appends the text of a stream of numbered names for one
+// of its numbers.
+func (v *compactStreamView) appendPrefixInteger(dst []byte, value int64) ([]byte, bool) {
+	start := len(dst)
+	if value < 0 {
+		return dst, false
+	}
+	prefix, _ := v.dictionaryEntry(0)
+	suffix, _ := v.dictionaryEntry(1)
+	dst = append(dst, prefix...)
+	digits := len(dst)
+	dst = strconv.AppendUint(dst, uint64(value), 10)
+	if v.data[0]&1 != 0 {
+		width := int(v.data[1])
+		n := len(dst) - digits
+		if n > width {
+			return dst[:start], false
+		}
+		if n < width {
+			gap := width - n
+			dst = slices.Grow(dst, gap)[:digits+width]
+			copy(dst[digits+gap:digits+width], dst[digits:digits+n])
+			for at := digits; at < digits+gap; at++ {
+				dst[at] = '0'
+			}
+		}
+	}
+	return append(dst, suffix...), true
 }
 
 func (v compactStreamView) prefixInteger(row int) (int64, bool) {

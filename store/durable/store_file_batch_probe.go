@@ -21,6 +21,11 @@ type BatchProbeScratch struct {
 	pinned    bool
 	isCol     bool
 	batchText []byte
+
+	// Rows of one leaf that a run of keys found, and the keys that found them.
+	project storeio.MaskProjectScratch
+	ranks   []int
+	keyOf   []int
 }
 
 func (sc *BatchProbeScratch) releaseLease() {
@@ -64,6 +69,10 @@ func (s *Snapshot) BeginBatchProbe(sc *BatchProbeScratch) BatchProbeSession {
 	router := s.collection.primaryRouter.Load()
 	canRoute := s.state.root.PrimaryRoot != (storeio.PageRef{}) &&
 		router != nil && router.Generation() == gen
+	if s.live != nil {
+		// A live snapshot finds the leaves of its cut wherever they moved.
+		router, canRoute = s.live.router, true
+	}
 	return BatchProbeSession{
 		snap:       s,
 		sc:         sc,
@@ -97,7 +106,8 @@ func (bs *BatchProbeSession) ensureLeaf(key []byte) (routed bool, err error) {
 	if bs == nil || bs.snap == nil || bs.sc == nil || !bs.canRoute {
 		return false, nil
 	}
-	if bs.router.Generation() != bs.generation {
+	live := bs.snap.live
+	if live == nil && bs.router.Generation() != bs.generation {
 		bs.sc.releaseLease()
 		bs.canRoute = false
 		return false, nil
@@ -114,20 +124,25 @@ func (bs *BatchProbeSession) ensureLeaf(key []byte) (routed bool, err error) {
 		sc.releaseLease()
 		return false, fmt.Errorf("%w: resident primary route", storeio.ErrSegmentedTabletRouterCorrupt)
 	}
-	if bs.router.Generation() != bs.generation || route.Ref.Generation > bs.generation {
+	if live == nil && (bs.router.Generation() != bs.generation || route.Ref.Generation > bs.generation) {
 		sc.releaseLease()
 		bs.canRoute = false
 		return false, nil
 	}
 	// If the router unexpectedly resolved to the exact same leaf ref, just
 	// expand our lower witness without re-pinning.
-	if sc.pinned && sc.route.Ref == route.Ref && sc.route.Bucket == route.Bucket {
+	if live == nil && sc.pinned && sc.route.Ref == route.Ref && sc.route.Bucket == route.Bucket {
 		sc.lower = append(sc.lower[:0], key...)
 		bs.LeafHits++
 		return true, nil
 	}
 	sc.releaseLease()
-	lease, err := bs.router.AcquireLeaf(bs.snap.collection.cache, route)
+	var lease storeio.PageLease
+	if live != nil {
+		lease, err = live.acquireLeaf(route)
+	} else {
+		lease, err = bs.router.AcquireLeaf(bs.snap.collection.cache, route)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -158,10 +173,17 @@ func (bs *BatchProbeSession) ensureLeaf(key []byte) (routed bool, err error) {
 	return true, nil
 }
 
+func (bs *BatchProbeSession) overlay() *primaryUnifiedOverlay {
+	if bs.snap.live != nil {
+		return bs.snap.live.overlay
+	}
+	return bs.snap.collection.overlayAt(bs.generation)
+}
+
 // lookupOverlay checks whether key has a pending or historical overlay record
 // visible at bs.generation. When overlay.count == 0, it performs zero hashing.
 func (bs *BatchProbeSession) lookupOverlay(key []byte) ([]byte, primaryUnifiedOverlayDisposition) {
-	overlay := bs.snap.collection.overlayAt(bs.generation)
+	overlay := bs.overlay()
 	if overlay.count.Load() == 0 {
 		return nil, primaryUnifiedOverlayMissing
 	}
@@ -277,6 +299,93 @@ func (bs *BatchProbeSession) ProbeProjected(
 		return PointFieldValue{}, false, true, nil
 	}
 	return wv, true, true, nil
+}
+
+// ProbeProjectedMany is ProbeProjected for many keys: key i ends at ends[i] in
+// keys, its fields go to dst[i*len(projKeys):] and found[i] tells whether it
+// exists. Keys in ascending order cost one route for each leaf, whose rows are
+// then decoded together, column by column. Text in dst is valid until the next
+// call. It reports false when a row cannot be projected.
+func (bs *BatchProbeSession) ProbeProjectedMany(
+	keys []byte, ends []int, projKeys []string, dst []PointFieldValue, found []bool,
+) (projected bool, err error) {
+	if bs == nil || bs.snap == nil || bs.snap.collection == nil || bs.snap.state == nil {
+		return false, ErrClosed
+	}
+	fields := len(projKeys)
+	if fields == 0 || len(found) < len(ends) || len(dst) < len(ends)*fields {
+		return false, nil
+	}
+	sc := bs.sc
+	sc.batchText = sc.batchText[:0]
+	start := 0
+	for i := 0; i < len(ends); {
+		key := keys[start:ends[i]]
+		if len(key) == 0 || len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
+			found[i] = false
+			start = ends[i]
+			i++
+			continue
+		}
+		routed, err := bs.ensureLeaf(key)
+		if err != nil || !routed || sc.isCol {
+			return false, err
+		}
+		waiting := bs.snap.waitingLeaf(sc.route.Bucket)
+		sc.ranks, sc.keyOf = sc.ranks[:0], sc.keyOf[:0]
+		for first := key; ; {
+			found[i] = false
+			value, disposition := []byte(nil), primaryUnifiedOverlayMissing
+			if waiting {
+				value, disposition = bs.lookupOverlay(key)
+			}
+			switch disposition {
+			case primaryUnifiedOverlayValue:
+				if !storeio.ProjectRow(value, projKeys, dst[i*fields:]) {
+					return false, nil
+				}
+				found[i] = true
+			case primaryUnifiedOverlayMissing:
+				if rank, ok := sc.stripe.FindKeyPointScratch(key, &sc.point); ok {
+					sc.ranks, sc.keyOf = append(sc.ranks, rank), append(sc.keyOf, i)
+				}
+			}
+			start = ends[i]
+			if i++; i == len(ends) {
+				break
+			}
+			next := keys[start:ends[i]]
+			if bytes.Compare(next, key) < 0 || bytes.Compare(next, first) < 0 ||
+				sc.hasUp && bytes.Compare(next, sc.upper) >= 0 {
+				break
+			}
+			key = next
+		}
+		if len(sc.ranks) == 0 {
+			continue
+		}
+		rows, ok, err := sc.stripe.ExtractRowColumns(sc.ranks, projKeys, &sc.project)
+		if err != nil || !ok || rows != len(sc.ranks) {
+			return false, err
+		}
+		for row, at := range sc.keyOf {
+			found[at] = true
+			for field := range fields {
+				value := sc.project.Col(field, row)
+				if len(value.Raw) != 0 {
+					// Text is the inside of Raw's quotes.
+					from := len(sc.batchText)
+					sc.batchText = append(sc.batchText, value.Raw...)
+					value.Raw = sc.batchText[from:len(sc.batchText):len(sc.batchText)]
+					if value.Kind == PointFieldString {
+						value.Text = value.Raw[1 : len(value.Raw)-1]
+					}
+				}
+				dst[at*fields+field] = value
+			}
+		}
+	}
+	return true, nil
 }
 
 // BatchProbeProjectedInto resolves a slice of ordered primary keys against s

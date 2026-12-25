@@ -190,6 +190,24 @@ func TestBatchProbeWarmZeroAllocs(t *testing.T) {
 		t.Fatalf("BatchProbeProjectedInto allocated %.2f allocs/run, want 0", allocs)
 	}
 
+	var joined []byte
+	var ends []int
+	for _, key := range probeKeys {
+		joined = append(joined, key...)
+		ends = append(ends, len(joined))
+	}
+	probeMany := func() {
+		s := snap.BeginBatchProbe(&sc)
+		defer s.End()
+		if ok, err := s.ProbeProjectedMany(joined, ends, projKeys, dst, foundOut); err != nil || !ok {
+			t.Fatalf("ProbeProjectedMany: ok=%v err=%v", ok, err)
+		}
+	}
+	probeMany()
+	if allocs := alloctest.PerRun(20, probeMany); allocs != 0 {
+		t.Fatalf("ProbeProjectedMany allocated %.2f allocs/run, want 0", allocs)
+	}
+
 	var rawBuf []byte
 	bs := snap.BeginBatchProbe(&sc)
 	rawBuf, _, _ = bs.ProbeRaw(keys[0], rawBuf[:0])

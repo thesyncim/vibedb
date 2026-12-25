@@ -89,6 +89,13 @@ func moveMaskRows[T any](values []T, shift, n int, at []int) {
 	}
 }
 
+// ProjectRow reads the members projKeys of one stored document into dst. The
+// values borrow from value. It declines the documents a leaf's projection
+// declines.
+func ProjectRow(value []byte, projKeys []string, dst []CompactPointValue) bool {
+	return projectWaitingRow(value, projKeys, dst, 1)
+}
+
 // projectWaitingRow reads the wanted members of one stored document into cols,
 // stride apart.
 func projectWaitingRow(value []byte, projKeys []string, cols []CompactPointValue, stride int) bool {

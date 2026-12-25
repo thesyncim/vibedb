@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/thesyncim/vibejson"
@@ -1141,6 +1142,10 @@ type driverDurableJoinProber struct {
 	batchSession     durable.BatchProbeSession
 	batchActive      bool
 	projVals         [query.MaxProjectedJoinFields]durable.PointFieldValue
+	manyKeys         []byte
+	manyEnds         []int
+	manyVals         []durable.PointFieldValue
+	manyText         []byte
 	prefixBitset     durable.ExactPrefixBitsetScratch
 	curRecv          query.IndexMaskBatchReceiver
 	visitProjBatchFn func(sc *storeio.MaskProjectScratch) error
@@ -1396,8 +1401,13 @@ func (p *driverDurableJoinProber) ProbePrimaryProjectedBatch(
 	if err != nil || !projected || !found {
 		return found, projected, err
 	}
-	for i := 0; i < n; i++ {
-		v := p.projVals[i]
+	return true, joinProjectedValues(dst, p.projVals[:n]), nil
+}
+
+// joinProjectedValues reports false when a value is not a scalar.
+func joinProjectedValues(dst []query.JoinProjectedValue, values []durable.PointFieldValue) bool {
+	for i := range values {
+		v := &values[i]
 		switch v.Kind {
 		case durable.PointFieldMissing:
 			dst[i] = query.JoinProjectedValue{Missing: true}
@@ -1410,10 +1420,83 @@ func (p *driverDurableJoinProber) ProbePrimaryProjectedBatch(
 		case durable.PointFieldString:
 			dst[i] = query.JoinProjectedValue{Kind: query.TypeString, Text: v.Text}
 		default:
-			return false, false, nil
+			return false
 		}
 	}
-	return true, true, nil
+	return true
+}
+
+// ProbePrimaryProjectedMany implements [query.BatchJoinKeyProber].
+func (p *driverDurableJoinProber) ProbePrimaryProjectedMany(
+	keys []query.JoinKeyValue, projKeys []string,
+	dst []query.JoinProjectedValue, found []bool,
+) (bool, error) {
+	arity, fields := int(p.primaryCount), len(projKeys)
+	if !p.batchActive || p.txState != nil || p.columnar || arity == 0 ||
+		fields == 0 || fields > query.MaxProjectedJoinFields {
+		return false, nil
+	}
+	if p.snapshot.TypedTupleSchema() != nil {
+		p.manyText = p.manyText[:0]
+		for i := range len(keys) / arity {
+			values := dst[i*fields : (i+1)*fields]
+			ok, projected, err := p.ProbePrimaryProjectedBatch(keys[i*arity:(i+1)*arity], projKeys, values)
+			if err != nil || !projected {
+				return false, err
+			}
+			found[i] = ok
+			for f := range values {
+				if ok && len(values[f].Text) != 0 {
+					from := len(p.manyText)
+					p.manyText = append(p.manyText, values[f].Text...)
+					values[f].Text = p.manyText[from:len(p.manyText):len(p.manyText)]
+				}
+			}
+		}
+		return true, nil
+	}
+	maxBytes := p.maxKeyBytes
+	if maxBytes <= 0 {
+		maxBytes = int(^uint(0) >> 1)
+	}
+	p.manyKeys, p.manyEnds = p.manyKeys[:0], p.manyEnds[:0]
+	var ends [store.MaxIndexColumns]int // of the previous key's columns, from its start
+	previous := 0
+	for i := range len(keys) / arity {
+		start := len(p.manyKeys)
+		row := keys[i*arity : (i+1)*arity]
+		same := 0
+		if i != 0 {
+			for same < arity && sameJoinKey(&row[same], &keys[(i-1)*arity+same]) {
+				same++
+			}
+			if same != 0 {
+				p.manyKeys = append(p.manyKeys, p.manyKeys[previous:previous+ends[same-1]]...)
+			}
+		}
+		previous = start
+		for c := same; c < arity; c++ {
+			key := row[c]
+			var ok bool
+			if p.manyKeys, ok = appendJoinKeyOrdered(p.manyKeys, key, maxBytes-(len(p.manyKeys)-start)); !ok {
+				return false, nil
+			}
+			ends[c] = len(p.manyKeys) - start
+		}
+		p.manyEnds = append(p.manyEnds, len(p.manyKeys))
+	}
+	rows := len(p.manyEnds)
+	p.manyVals = slices.Grow(p.manyVals[:0], rows*fields)[:rows*fields]
+	projected, err := p.batchSession.ProbeProjectedMany(p.manyKeys, p.manyEnds, projKeys, p.manyVals, found)
+	if err != nil || !projected {
+		return false, err
+	}
+	for i := range rows {
+		if found[i] && !joinProjectedValues(dst[i*fields:], p.manyVals[i*fields:(i+1)*fields]) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (p *driverDurableJoinProber) AppendJoinIndexes(dst []query.JoinIndexInfo) []query.JoinIndexInfo {
@@ -1685,6 +1768,21 @@ func (p *driverDurableJoinProber) ProbeIndexProjectedInto(
 	)
 	p.curRecv = nil
 	return err
+}
+
+// sameJoinKey reports whether two keys have the same encoding. It may miss
+// some that do.
+func sameJoinKey(a, b *query.JoinKeyValue) bool {
+	if a.Kind != b.Kind {
+		return false
+	}
+	switch a.Kind {
+	case query.TypeNumber:
+		return a.IsInt && b.IsInt && a.Int64 == b.Int64
+	case query.TypeString:
+		return a.String == b.String
+	}
+	return false
 }
 
 func appendJoinKeyOrdered(dst []byte, k query.JoinKeyValue, remaining int) ([]byte, bool) {
