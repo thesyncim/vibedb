@@ -957,7 +957,7 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 		}
 	}
 
-	t.Run("two_way_small_join_big_swaps_driving_side", func(t *testing.T) {
+	t.Run("two_way_small_join_big_builds_small", func(t *testing.T) {
 		tables := []string{"dim", "fact"}
 		var rows [][]shardservice.Cell
 		rows = append(rows, dimRows...)
@@ -966,8 +966,9 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 			`SELECT d.dlabel, f.id, f.val FROM dim AS d INNER JOIN fact AS f ON d.id = f.dim_id ORDER BY f.id`,
 			tables, rows,
 			func(t *testing.T, s *query.Statement) {
-				if s.Table() != "fact" {
-					t.Fatalf("expected 2-way small INNER JOIN big to swap driving side to fact, got %q", s.Table())
+				plan, err := s.Explain()
+				if err != nil || !strings.Contains(string(plan), `"build_side":"left"`) {
+					t.Fatalf("small INNER JOIN big does not build small: %s, %v", plan, err)
 				}
 			},
 		)
