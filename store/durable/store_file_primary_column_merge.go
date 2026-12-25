@@ -178,7 +178,7 @@ func (c *Table) foldPrimaryColumns(
 		if preserveSlots {
 			lane.changes, lane.replacements, slotMatches, err =
 				c.overlay().appendBucketSlotPreservingChanges(
-					lane.changes, lane.replacements[:0], stripe, bucket, generation,
+					lane.changes, lane.replacements[:0], stripe, bucket, visible.root.Generation,
 				)
 			if err != nil {
 				return nil, 0, nil, false, err
@@ -192,7 +192,7 @@ func (c *Table) foldPrimaryColumns(
 			}
 		} else {
 			lane.changes, err = c.overlay().appendBucketChanges(
-				lane.changes, bucket, generation,
+				lane.changes, bucket, visible.root.Generation,
 			)
 			if err != nil {
 				return nil, 0, nil, false, err

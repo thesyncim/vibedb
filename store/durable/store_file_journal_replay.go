@@ -335,6 +335,15 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	}
 	c.journal.BindReplayFold()
 	replayAfter := c.journal.BaseGeneration()
+	// A checkpoint that a crash interrupted between two of its commits left
+	// leaves without some of the journal's rows. Applying every record in order
+	// gives each row its last value whichever of them the leaf has.
+	if state := c.state.Load(); state != nil && replayAfter < rootGeneration &&
+		state.root.Options&storeio.StateOptionPartialFold != 0 {
+		keep = false
+		c.replayingPartialFold = true
+		defer func() { c.replayingPartialFold = false }()
+	}
 	conditionalOutcomes := make(map[uint64]bool)
 	recycleOutcomes := make(map[recoveryConditionalOutcomeIdentity]bool)
 	var firstMulti uint64
@@ -468,7 +477,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	// a root at its generation may be a checkpoint of only a sequential replay
 	// prefix under narrower reopen limits, so "covered" alone cannot prove the
 	// complete conditional batch was applied.
-	replayCoveredAtomicSuffix := false
+	replayCoveredAtomicSuffix := c.replayingPartialFold
 	applyFieldDelta := func(key, value []byte) (newDoc []byte, present, unchanged bool, err error) {
 		op, operand, fieldKey, ok := storeio.DecodeRecoveryFieldDeltaValue(value)
 		if !ok {
@@ -838,6 +847,17 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	// not reached.
 	c.writer.Lock()
 	defer c.writer.Unlock()
+	if c.replayingPartialFold {
+		c.replayingPartialFold = false
+		// The journal's last generation can be past that of the replayed rows,
+		// and the root has to reach it to recycle the journal.
+		if view, ok := c.writerLogicalView(); ok && c.overlay().hasPending() &&
+			view.generation < logicalGeneration && c.packedLogicalCutEnabled() {
+			if err := c.advanceLogicalCutLocked(view, logicalGeneration); err != nil {
+				return err
+			}
+		}
+	}
 	if err := c.checkpointBufferedLocked(); err != nil {
 		return err
 	}

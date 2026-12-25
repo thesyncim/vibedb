@@ -161,8 +161,11 @@ type primaryUnifiedOverlay struct {
 	// allowance that one fold may stage inside ResidentBytes. Same-shape native
 	// patch certificates reserve the routed extent's exact length; every other
 	// mutation reserves maxLeafBytes and upgrades an existing bucket if needed.
-	dirtyByteLimit   uint64
-	dirtyBytes       atomic.Uint64
+	dirtyByteLimit uint64
+	dirtyBytes     atomic.Uint64
+	// inParts lets dirtyBytes pass dirtyByteLimit, for a table whose next
+	// checkpoint can take several commits.
+	inParts          bool
 	waitingByteLimit uint64
 	waitingBytes     atomic.Int64
 	maxLeafBytes     uint32
@@ -504,6 +507,11 @@ func (o *primaryUnifiedOverlay) hasPending() bool {
 		return false
 	}
 	return o.bucketCount.Load() != 0 || o.ramSplitActive.Load()
+}
+
+// dirtyBytesExceed reports whether a checkpoint can't write that many bytes.
+func (o *primaryUnifiedOverlay) dirtyBytesExceed(dirty uint64) bool {
+	return dirty > o.dirtyByteLimit && !o.inParts
 }
 
 func (o *primaryUnifiedOverlay) waitingBytesExceeded() bool {

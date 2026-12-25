@@ -36,6 +36,12 @@ func (c *Table) DeferSyncs() error {
 	if c.redoOwned {
 		return ErrRedoOwnedConflict
 	}
+	if c.overlay().hasPending() && c.canFoldInPartsLocked() {
+		// These rows may need the journal for their checkpoint.
+		if err := c.checkpointBufferedLocked(); err != nil {
+			return err
+		}
+	}
 	c.syncDeferral.SetDeferred(true)
 	c.journalBypass = true
 	return nil

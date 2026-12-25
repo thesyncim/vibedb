@@ -131,6 +131,19 @@ func (c *Table) initializeFileState(state *fileStoreState) {
 // nothing.
 func (c *Table) publishFileState(state *fileStoreState) {
 	c.checkRowChanges(state.root.Generation)
+	c.installFileState(state)
+	// The physical pointer (including visibleState on the packed lane) is the
+	// first half of a fold/structural publication. Resetting the packed cut last
+	// closes the old-physical/new-reset race via readers' state-cut-state retry.
+	if fileLogicalCutBeforeResetHook != nil {
+		fileLogicalCutBeforeResetHook(state)
+	}
+	c.resetPackedLogicalCut(state)
+}
+
+// installFileState makes state the table's physical state and leaves the
+// logical cut as it is.
+func (c *Table) installFileState(state *fileStoreState) {
 	c.state.Store(state)
 	c.visibilityMu.Lock()
 	if c.committer.Failure() != nil {
@@ -141,13 +154,6 @@ func (c *Table) publishFileState(state *fileStoreState) {
 		state, c.committer.DurableGeneration(),
 	)
 	c.visibilityMu.Unlock()
-	// The physical pointer (including visibleState on the packed lane) is the
-	// first half of a fold/structural publication. Resetting the packed cut last
-	// closes the old-physical/new-reset race via readers' state-cut-state retry.
-	if fileLogicalCutBeforeResetHook != nil {
-		fileLogicalCutBeforeResetHook(state)
-	}
-	c.resetPackedLogicalCut(state)
 }
 
 // recordPendingFileStateLocked installs state in the fixed visibility ring

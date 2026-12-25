@@ -89,14 +89,19 @@ const (
 	// consistent between a writer that declares tin and a reader reopening
 	// it.
 	StateOptionTinIndexes
+	// StateOptionPartialFold marks the root of a checkpoint that needs several
+	// commits, except the last one. Rows in the recovery journal at or before
+	// its generation may be missing from the leaves, so Open replays the whole
+	// journal. DocumentCount counts the rows in the leaves.
+	StateOptionPartialFold
 )
 
-// stateRootCatalogOptions are catalog-content flags: they follow the index
-// catalog, so a later generation may set them (a declaration) or clear them
-// (dropping the last declaration). Every other option is fixed at creation.
+// stateRootCatalogOptions are the options that a later generation may set or
+// clear: flags that follow the index catalog, and the state of a checkpoint.
+// Every other option is fixed at creation.
 // Root-copy pairing compares only the fixed options; the catalog itself
 // verifies the content flags on open.
-const stateRootCatalogOptions = StateOptionTinIndexes
+const stateRootCatalogOptions = StateOptionTinIndexes | StateOptionPartialFold
 
 // optionsFollow reports whether newer's options may succeed older's in one
 // Store history.
@@ -108,7 +113,8 @@ const stateRootKnownOptions = StateOptionSchema |
 	StateOptionSkipIndexes |
 	StateOptionCanonicalMaterialization |
 	StateOptionOpaqueValues |
-	StateOptionTinIndexes
+	StateOptionTinIndexes |
+	StateOptionPartialFold
 
 // ErrStateRootCorrupt reports a common page that passed basic framing but does
 // not encode a valid Store state root.

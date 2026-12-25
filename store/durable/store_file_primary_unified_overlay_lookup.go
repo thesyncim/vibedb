@@ -327,7 +327,7 @@ func (o *primaryUnifiedOverlay) prepareSameSizeArenaReuse(
 		return primaryUnifiedOverlayPrepared{}, false
 	}
 	dirtyAfter := currentDirty - uint64(currentReserved) + uint64(reservedBytes)
-	if dirtyAfter > o.dirtyByteLimit {
+	if o.dirtyBytesExceed(dirtyAfter) {
 		return primaryUnifiedOverlayPrepared{}, false
 	}
 	index := o.count.Load()
@@ -555,7 +555,7 @@ func (o *primaryUnifiedOverlay) prepareWithResolvedBucket(
 		return primaryUnifiedOverlayPrepared{}, storeio.ErrCommonPrimaryLeafCorrupt
 	}
 	dirtyAfter := currentDirty - uint64(currentReserved) + uint64(reservedBytes)
-	if dirtyAfter > o.dirtyByteLimit {
+	if o.dirtyBytesExceed(dirtyAfter) {
 		return primaryUnifiedOverlayPrepared{}, fmt.Errorf(
 			"%w: unified row overlay dirty-byte pressure",
 			storeio.ErrPageCachePinned,
@@ -719,9 +719,6 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 		)
 	}
 	currentDirty := o.dirtyBytes.Load()
-	if currentDirty > o.dirtyByteLimit {
-		return primaryUnifiedOverlayBatchPrepared{}, storeio.ErrCommonPrimaryLeafCorrupt
-	}
 	publishedBuckets := o.bucketCount.Load()
 	if publishedBuckets > o.bucketLimit {
 		return primaryUnifiedOverlayBatchPrepared{}, storeio.ErrCommonPrimaryLeafCorrupt
@@ -976,7 +973,7 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 		}
 		currentDirty = remaining + uint64(bucket.reservedBytes)
 	}
-	if currentDirty > o.dirtyByteLimit {
+	if o.dirtyBytesExceed(currentDirty) {
 		return primaryUnifiedOverlayBatchPrepared{}, fmt.Errorf(
 			"%w: unified row overlay dirty-byte pressure",
 			storeio.ErrPageCachePinned,

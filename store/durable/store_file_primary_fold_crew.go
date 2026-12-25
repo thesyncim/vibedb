@@ -219,7 +219,7 @@ func (c *Table) encodeFoldedPrimaryLeaf(
 	if c.overlay().pendingBucket(bucket) {
 		_, waiting := c.overlay().pendingBucketDeltas(bucket)
 		records = slices.Grow(records, max(waiting, 0))
-		records, err = c.overlay().applyBucket(records, bucket, generation)
+		records, err = c.overlay().applyBucket(records, bucket, visible.root.Generation)
 		if err != nil {
 			return primaryFoldedLeaf{}, fmt.Errorf(
 				"apply compact checkpoint overlay bucket=%d base_rows=%d: %w", bucket, stripe.Len(), err,

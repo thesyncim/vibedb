@@ -217,7 +217,29 @@ func (c *Table) stageFoldedPrimaryLeaf(
 	return c.appendPrimaryRetirement(base, pending.leafRoute.Ref)
 }
 
-func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
+func (c *Table) materializePrimaryParentsOnceLocked() error {
+	skipped := false
+	for c.foldNeedsPartsLocked() {
+		skips, err := c.foldPartLocked()
+		if err != nil {
+			return err
+		}
+		skipped = skipped || skips
+	}
+	if err := c.materializePrimaryCutLocked(0); err != nil || !skipped {
+		return err
+	}
+	// The journal can't skip a generation, so its next record needs a new
+	// window.
+	return c.flushPublishedPhysicalLocked()
+}
+
+// materializePrimaryCutLocked writes the leaves of every pending change in one
+// commit. With a partGeneration it is one part of a checkpoint that needs
+// several: it writes some of the leaves under a root of that generation, and
+// the rows of the others keep waiting. The visible rows stay the same.
+func (c *Table) materializePrimaryCutLocked(partGeneration uint64) (err error) {
+	part := partGeneration != 0
 	overlayPending := c.overlay().hasPending()
 	if len(c.primaryPendingParents) == 0 &&
 		!overlayPending && c.primaryTailSplit == nil {
@@ -243,8 +265,12 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 	visibleValue.root.DocumentCount = logical.documentCount
 	visible := &visibleValue
 	if c.overlay().hasPending() {
+		limit := uint64(0)
+		if part {
+			limit = c.overlay().partBytes()
+		}
 		if err := c.preparePrimaryUnifiedOverlayParentsLocked(
-			visible,
+			visible, limit,
 		); err != nil {
 			return err
 		}
@@ -298,6 +324,9 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 		return storeio.ErrGenerationOrder
 	}
 	generation := visible.root.Generation
+	if part {
+		generation = partGeneration
+	}
 	for index := range c.primaryPendingParents {
 		pending := &c.primaryPendingParents[index]
 		pending.checkpointLeaf = storeio.PageRef{}
@@ -383,9 +412,12 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 		// qualification and encoding in small foreground waves, then consume every
 		// result in the same lexical order as before. AllocateNear, Stage, retirement,
 		// parent rewrites, and publication therefore remain strictly serial.
-		nativeContexts := c.primaryNativeFoldActiveContexts(
-			len(c.primaryPendingParents),
-		)
+		nativeContexts := 0
+		if !part {
+			nativeContexts = c.primaryNativeFoldActiveContexts(
+				len(c.primaryPendingParents),
+			)
+		}
 		if nativeContexts != 0 {
 			// Results borrow the overlay arena. Drop their live slice prefixes after
 			// workers have stopped, including every error/abort path.
@@ -1123,6 +1155,24 @@ stageCheckpointExactAndState:
 	if err != nil {
 		return err
 	}
+	storedRoot := nextState.root
+	storedRoot.Options &^= storeio.StateOptionPartialFold
+	if part {
+		// Readers add the logical cut's row count to that of their state, and the
+		// cut does not change here. Only the stored root counts the rows that
+		// its leaves have.
+		waiting := c.overlay().waitingRowsExcept(c.primaryPendingParents)
+		stored, ok := fileLogicalDocumentCount(storedRoot.DocumentCount, -waiting)
+		if !ok {
+			return storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		storedRoot.DocumentCount = stored
+		nextState.root.DocumentCount = c.state.Load().root.DocumentCount
+	}
+	if part || c.replayingPartialFold {
+		storedRoot.Options |= storeio.StateOptionPartialFold
+	}
+	nextState.root.Options = storedRoot.Options
 	// Volatile primary frames begin at this exact persisted-address boundary.
 	// Keep the normalization proof executable: if a future page kind or fold
 	// geometry can append more than the byte-exact transaction budget, refuse
@@ -1140,6 +1190,7 @@ stageCheckpointExactAndState:
 	}
 	if exactActive {
 		nextState.root.ExactIndexRoot = exactRoot
+		storedRoot.ExactIndexRoot = exactRoot
 	}
 	volatileRetirements := 0
 	if tailFold != nil {
@@ -1184,13 +1235,13 @@ stageCheckpointExactAndState:
 		absorbed := c.retirementAbsorbed
 		var extracted []storeio.FreeExtent
 		extracted, err = tx.PublishInlineRetiring(
-			nextState.root, nextInline,
+			storedRoot, nextInline,
 			c.retireRefScratch, c.retireScratch,
 			c.neverDurableRetirementOutput(),
 		)
 		c.retirementAbsorbed = absorbed[:len(extracted)]
 	} else {
-		err = tx.PublishInline(nextState.root, nextInline)
+		err = tx.PublishInline(storedRoot, nextInline)
 	}
 	if err != nil {
 		clear(c.retirementAbsorbed[absorbedStart:])
@@ -1232,9 +1283,13 @@ stageCheckpointExactAndState:
 	}
 	c.installPrimaryExactResidentLocked(exactPrepared)
 	c.pageValidator.update(nextState)
-	c.declareSameRows(generation)
-	c.publishFileState(nextState)
-	c.foldOverlayLocked(generation, !retiring)
+	if part {
+		c.publishFoldPart(nextState, visible.root.Generation)
+	} else {
+		c.declareSameRows(generation)
+		c.publishFileState(nextState)
+		c.foldOverlayLocked(generation, !retiring)
+	}
 	if retiring {
 		c.cache.MarkUnreachable(c.retireRefScratch)
 		c.cache.MarkUnreachable(c.primaryVolatileRetired)
