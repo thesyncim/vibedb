@@ -8,6 +8,9 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+
+	"github.com/thesyncim/vibejson"
+	jsondoc "github.com/thesyncim/vibejson/document"
 )
 
 // ErrNotImmutable refuses a generation expression whose result the row alone
@@ -175,4 +178,35 @@ func refuseLocalPredicate(text string, pos int, rule, predicate, selectSQL strin
 	return sqlast.NewFeatureNotSupportedError(text, pos, fmt.Sprintf(
 		"%s (%s) calls %s(), which returns a different value on every replica, and is not supported on the cluster endpoint",
 		rule, predicate, name))
+}
+
+func decodeConflictConstant(value []byte) (sqlast.Operand, error) {
+	if err := vibejson.Validate(value); err != nil {
+		return sqlast.Operand{}, errReplicatedConflictProgram
+	}
+	raw := vibejson.RawValue{Src: value}
+	switch raw.Kind() {
+	case jsondoc.Null:
+		return sqlast.Operand{Kind: sqlast.OperandNull}, nil
+	case jsondoc.Bool:
+		b, ok := raw.Bool()
+		if !ok {
+			return sqlast.Operand{}, errReplicatedConflictProgram
+		}
+		return sqlast.Operand{Kind: sqlast.OperandBool, Bool: b}, nil
+	case jsondoc.Number:
+		text, ok := raw.NumberText()
+		if !ok {
+			return sqlast.Operand{}, errReplicatedConflictProgram
+		}
+		return sqlast.Operand{Kind: sqlast.OperandNumber, Text: text}, nil
+	case jsondoc.String:
+		text, ok, err := raw.Text()
+		if err != nil || !ok {
+			return sqlast.Operand{}, errReplicatedConflictProgram
+		}
+		return sqlast.Operand{Kind: sqlast.OperandString, Text: text}, nil
+	default:
+		return sqlast.Operand{}, errReplicatedConflictProgram
+	}
 }

@@ -16,7 +16,6 @@ import (
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
-	jsondoc "github.com/thesyncim/vibejson/document"
 )
 
 const replicatedConflictAssignmentLimit = 1024
@@ -152,37 +151,6 @@ func EncodeReplicatedConflictProgram(action *sqlast.InsertConflictUpdate, args [
 		program = append(program, value...)
 	}
 	return program, nil
-}
-
-func decodeConflictConstant(value []byte) (sqlast.Operand, error) {
-	if err := vibejson.Validate(value); err != nil {
-		return sqlast.Operand{}, errReplicatedConflictProgram
-	}
-	raw := vibejson.RawValue{Src: value}
-	switch raw.Kind() {
-	case jsondoc.Null:
-		return sqlast.Operand{Kind: sqlast.OperandNull}, nil
-	case jsondoc.Bool:
-		b, ok := raw.Bool()
-		if !ok {
-			return sqlast.Operand{}, errReplicatedConflictProgram
-		}
-		return sqlast.Operand{Kind: sqlast.OperandBool, Bool: b}, nil
-	case jsondoc.Number:
-		text, ok := raw.NumberText()
-		if !ok {
-			return sqlast.Operand{}, errReplicatedConflictProgram
-		}
-		return sqlast.Operand{Kind: sqlast.OperandNumber, Text: text}, nil
-	case jsondoc.String:
-		text, ok, err := raw.Text()
-		if err != nil || !ok {
-			return sqlast.Operand{}, errReplicatedConflictProgram
-		}
-		return sqlast.Operand{Kind: sqlast.OperandString, Text: text}, nil
-	default:
-		return sqlast.Operand{}, errReplicatedConflictProgram
-	}
 }
 
 func openConflictProgram(program []byte) (template, bindings []byte, err error) {

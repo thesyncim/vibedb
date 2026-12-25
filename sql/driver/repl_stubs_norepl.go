@@ -301,17 +301,12 @@ func decodeReplicatedLowerHex(*vibejson.DecodeCursor, []byte, string, string) er
 	return errNoReplBuild
 }
 func requireReplicatedFields(uint64, []string, string) error { return errNoReplBuild }
-func checkReplicatedValueByteBound(*vibejson.DecodeCursor, int, string) error {
-	return errNoReplBuild
-}
+
 func decodeReplicatedStoreIdentityVibe(*vibejson.DecodeCursor, *ReplicatedShardStoreIdentity) error {
 	return errNoReplBuild
 }
 func decodeReplicatedApplyMetaVibe(*vibejson.DecodeCursor, *replicatedApplyMeta) error {
 	return errNoReplBuild
-}
-func decodeConflictConstant([]byte) (sqlast.Operand, error) {
-	return sqlast.Operand{}, errNoReplBuild
 }
 
 type relationDigestScratch struct {
