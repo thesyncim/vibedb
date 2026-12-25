@@ -215,7 +215,7 @@ func (s *Snapshot) VisitMasksProjectedBounds(
 		} else {
 			nRows, projected, err = stripe.ExtractMaskColumnsSkipKeys(
 				group.selected, projKeys, leafLower, leafUpper, leafExclusive,
-				interior && !withKeys, sc,
+				!withKeys, sc,
 			)
 		}
 		switch {
