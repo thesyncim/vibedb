@@ -237,6 +237,31 @@ func (c *Table) LatestAppendDocument(dst, key []byte) ([]byte, bool, error) {
 	return c.decodeAppended(out, len(dst), found, err)
 }
 
+// WarmKey loads the leaf that key belongs to, unless it is cached. A statement
+// calls it before it takes the lock that the lookups of other writers wait for.
+func (c *Table) WarmKey(key []byte) {
+	if !c.packedLogicalCutEnabled() || len(key) == 0 || len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
+		return
+	}
+	view, epoch, ok := c.enterPackedReadEpoch()
+	if !ok {
+		return
+	}
+	defer epoch.Exit()
+	router := c.primaryRouter.Load()
+	if view.state == nil || router == nil {
+		return
+	}
+	route, ok := router.Route(key)
+	if !ok {
+		return
+	}
+	// The page may be gone already. The statement then loads the leaf itself.
+	if lease, err := router.AcquireLeaf(c.cache, route); err == nil {
+		lease.Release()
+	}
+}
+
 // latestRow looks key up at writerCut. It leaves the lookup to the readers'
 // path when nothing is held.
 func (c *Table) latestRow(dst, key []byte, value bool) (out []byte, found, handled bool, err error) {

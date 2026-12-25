@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -152,4 +153,71 @@ func (q *writeTurns) waiting() (n int) {
 		n++
 	}
 	return n
+}
+
+// A prepared write knows the keys of its rows before it has the lock, and
+// loads their leaves then.
+func TestWritesWarmTheKeysTheyWrite(t *testing.T) {
+	db, err := sql.Open("vibedb", filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, ddl := range []string{
+		"CREATE TABLE n (v BIGINT, id BIGINT PRIMARY KEY)",
+		"CREATE TABLE s (id TEXT PRIMARY KEY, v BIGINT)",
+		"CREATE TABLE pair (a BIGINT, b BIGINT, PRIMARY KEY (a, b))",
+	} {
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct {
+		sql  string
+		args []any
+		key  any // of the last row, nil when it can't be known
+	}{
+		{"INSERT INTO n VALUES (?, ?)", []any{int64(1), int64(41)}, int64(41)},
+		{"INSERT INTO n (id, v) VALUES (?, ?), (?, 7)", []any{int64(50), int64(1), int64(51)}, int64(51)},
+		{"INSERT INTO n (v, id) VALUES (3, 77)", nil, int64(77)},
+		{"UPDATE n SET v = ? WHERE id = ?", []any{int64(5), int64(41)}, int64(41)},
+		{"DELETE FROM n WHERE id = ?", []any{int64(50)}, int64(50)},
+		{"UPDATE n SET v = 1 WHERE v = ?", []any{int64(50)}, nil},
+		{"INSERT INTO s VALUES (?, 1)", []any{"abc"}, "abc"},
+		{"UPDATE s SET v = 2 WHERE id = ?", []any{"abc"}, "abc"},
+		{"INSERT INTO pair VALUES (?, ?)", []any{int64(1), int64(2)}, nil},
+	} {
+		c, err := db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := c.PrepareContext(t.Context(), test.sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []byte
+		// The first write of a new table runs elsewhere, the next one learns
+		// where the keys are, and the third warms them even as a duplicate.
+		for range 3 {
+			if _, err := p.Exec(test.args...); err != nil && !errors.Is(err, ErrDuplicatePrimaryKey) {
+				t.Fatalf("%s: %v", test.sql, err)
+			}
+		}
+		if err := c.Raw(func(raw any) error { got = raw.(*conn).warmKey; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		var want []byte
+		if test.key != nil {
+			if want, err = appendPrimaryScalarKey(nil, test.key); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s warmed %x, want %x", test.sql, got, want)
+		}
+		raw := c.Raw(func(raw any) error { raw.(*conn).warmKey = nil; return nil })
+		if err := errors.Join(raw, p.Close(), c.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
