@@ -189,7 +189,7 @@ func (c *Table) trySnapshotIntoRCU(dst *Snapshot) (bool, error) {
 	if router != nil && router.Generation() != state.root.Generation {
 		return false, nil
 	}
-	epoch, ok := c.rcuEpochs.Enter(state.root.Generation)
+	epoch, ok := c.rcuEpochs.Enter(state.retentionGeneration())
 	if !ok {
 		return false, nil
 	}
@@ -205,7 +205,7 @@ func (c *Table) trySnapshotIntoRCU(dst *Snapshot) (bool, error) {
 		epoch.Exit()
 		return false, nil
 	}
-	lease, err := c.leases.Acquire(state.root.Generation)
+	lease, err := c.leases.Acquire(state.retentionGeneration())
 	epoch.Exit()
 	if err != nil {
 		return true, publicReaderLeaseError(err)

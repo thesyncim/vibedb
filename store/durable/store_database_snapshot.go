@@ -819,7 +819,7 @@ func (c *Table) snapshotGateHeldFreshInto(snapshot *Snapshot) error {
 	indexDefinitions := c.snapshotIndexDefinitions()
 	epoch := c.primaryEpoch
 	primaryRouter := c.primaryRouter.Load()
-	lease, err := c.leases.Acquire(state.root.Generation)
+	lease, err := c.leases.Acquire(state.retentionGeneration())
 	if err != nil {
 		return publicReaderLeaseError(err)
 	}

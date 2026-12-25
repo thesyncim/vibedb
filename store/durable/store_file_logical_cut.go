@@ -38,7 +38,18 @@ func (v fileLogicalView) retentionGeneration() uint64 {
 	if v.state == nil {
 		return 0
 	}
-	return v.state.root.Generation
+	return v.state.retentionGeneration()
+}
+
+// retentionGeneration is the generation of the checkpoint whose pages the
+// state names. An indexed buffered table publishes a state for every write,
+// over the leaves of its last checkpoint, and the next checkpoint retires
+// those leaves as of the last one, not as of the newest state that names them.
+func (s *fileStoreState) retentionGeneration() uint64 {
+	if primary := s.root.PrimaryRoot.Generation; primary != 0 {
+		return min(primary, s.root.Generation)
+	}
+	return s.root.Generation
 }
 
 func packFileLogicalCut(generation uint64, delta int) (uint64, bool) {

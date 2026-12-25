@@ -601,3 +601,62 @@ func TestLiveSnapshotBeforeAFoldOfItsGeneration(t *testing.T) {
 		}
 	}
 }
+
+// A write to an indexed buffered table publishes a new state over the leaves of
+// the last checkpoint. A snapshot of that state keeps those leaves after the
+// snapshots from before the write are gone.
+func TestLiveSnapshotKeepsItsLeaves(t *testing.T) {
+	rows := map[string]string{}
+	for i := range 2000 {
+		rows[liveSnapshotKey(i)] = liveSnapshotDoc(i, i%5, 0)
+	}
+	table := liveSnapshotTable(t, DurabilityBufferedVisible, rows)
+	random := rand.New(rand.NewPCG(3, 9))
+	held := make([]struct {
+		snapshot Snapshot
+		rows     map[string]string
+	}, 4)
+	for round := range 200 {
+		next := &held[round%len(held)]
+		if err := table.SnapshotLiveInto(&next.snapshot); err != nil {
+			t.Fatal(err)
+		}
+		next.rows = maps.Clone(rows)
+		if err := table.Update(func(b *WriteBatch) error {
+			for range 1 + random.IntN(12) {
+				i := random.IntN(2000)
+				key, doc := liveSnapshotKey(i), liveSnapshotDoc(i, random.IntN(5), round)
+				rows[key] = doc
+				if err := b.Put([]byte(key), []byte(doc)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if round%3 == 0 {
+			if err := table.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range held {
+			if held[i].rows == nil {
+				continue
+			}
+			seen := 0
+			if _, err := held[i].snapshot.RangeRawBuffer(nil, func(key, value []byte) error {
+				if held[i].rows[string(key)] != string(value) {
+					return fmt.Errorf("%s holds %s", key, value)
+				}
+				seen++
+				return nil
+			}); err != nil || seen != len(held[i].rows) {
+				t.Fatalf("round %d, snapshot %d: %d of %d rows, %v", round, i, seen, len(held[i].rows), err)
+			}
+		}
+	}
+	for i := range held {
+		held[i].snapshot.Close()
+	}
+}

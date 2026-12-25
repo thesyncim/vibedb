@@ -16,7 +16,7 @@ func (c *Table) enterPhysicalReadEpoch() (
 	if c.reusableColumnarState(state) {
 		return c.pinColumnarState()
 	}
-	epoch, ok := c.rcuEpochs.Enter(state.root.Generation)
+	epoch, ok := c.rcuEpochs.Enter(state.retentionGeneration())
 	if !ok {
 		return nil, primaryRCUEpoch{}, false
 	}
