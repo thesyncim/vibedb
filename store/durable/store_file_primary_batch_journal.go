@@ -70,6 +70,11 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			return stagedPrimaryBatch{}, err
 		}
 	}
+	if overlay := c.overlay(); overlay != nil && overlay.runCount != 0 {
+		if err := c.materializePrimaryParentsLocked(primaryMaterializationPressure); err != nil {
+			return stagedPrimaryBatch{}, err
+		}
+	}
 	if c.overlay().hasPending() {
 		if single {
 			c.absorbOverlayOnCOW = true

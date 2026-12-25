@@ -126,6 +126,8 @@ func TestPrimaryBatchTopologyBalancedSplitCrashSweep(t *testing.T) {
 		store      []byte
 		journal    []byte
 		faulted    bool
+		// acked is set when the last batch was accepted before the fault.
+		acked bool
 	}
 	run := func(plan storeio.FaultPlan, ops int) pass {
 		t.Helper()
@@ -161,6 +163,12 @@ func TestPrimaryBatchTopologyBalancedSplitCrashSweep(t *testing.T) {
 				}
 				return nil
 			})
+			// The rows wait in memory once they are in the journal. The flush
+			// splits their leaf.
+			p.acked = err == nil
+			if err == nil {
+				err = coll.Flush()
+			}
 			if dev.Faulted() {
 				break
 			}
@@ -239,6 +247,9 @@ func TestPrimaryBatchTopologyBalancedSplitCrashSweep(t *testing.T) {
 			outcome := ""
 			switch {
 			case mapsEqual(got, pre):
+				if p.acked {
+					t.Fatalf("%s: lost an accepted batch", label)
+				}
 				outcome = "pre-batch/" + topology
 			case mapsEqual(got, post):
 				outcome = "post-batch/" + topology

@@ -557,29 +557,18 @@ func (p *plan) tryRunLateMatGroupBy(
 	}
 
 	if len(p.order) > 0 && len(groups) > 1 {
-		desc := p.order[0].dir == Desc
+		direction := p.order[0].dir
 		slices.SortFunc(groups, func(a, b storeio.LeafGroupRow) int {
 			var c int
 			switch {
-			case a.IsNull && b.IsNull:
-				c = 0
-			case a.IsNull:
-				// PostgreSQL default: NULLS LAST on ASC, NULLS FIRST on DESC.
-				if desc {
-					return -1
-				}
-				return 1
-			case b.IsNull:
-				if desc {
-					return 1
-				}
-				return -1
+			case a.IsNull || b.IsNull:
+				return compareOrderedNulls(a.IsNull, b.IsNull, direction)
 			case a.IsIntKey && b.IsIntKey:
 				c = cmp.Compare(a.KeyInt, b.KeyInt)
 			default:
 				c = bytes.Compare(a.KeyRaw, b.KeyRaw)
 			}
-			if desc {
+			if direction.descending() {
 				return -c
 			}
 			return c

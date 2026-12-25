@@ -139,16 +139,19 @@ func (c *Table) buildPrimaryBatchLeaf(
 	if storeio.PrimaryLeafClassPayload(leafLease.Payload()) != storeio.CommonPrimaryLeafCompact {
 		return nil, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripePage(
+	stripe := &c.batchPrimaryStripe
+	var ok bool
+	*stripe, ok = storeio.AdmittedCachedCompactPrimaryStripePage(
 		leafLease.Header(), page, c.storeID, leaf.resident.Bucket,
 	)
 	if !ok {
 		return nil, storeio.ErrCommonPrimaryLeafCorrupt
 	}
+	defer func() { *stripe = storeio.CompactPrimaryStripeView{} }()
 	// A batch that adds many rows fills its leaves and pays for rewriting them.
 	if !c.journalReplaying && leaf.resident.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes &&
 		stripe.Len() >= primarySplitFullLeafRows &&
-		leaf.mutationEnd-leaf.mutationAt <= primarySplitFullLeafRows && c.primaryBatchLeafChanges(leaf, &stripe) {
+		leaf.mutationEnd-leaf.mutationAt <= primarySplitFullLeafRows && c.primaryBatchLeafChanges(leaf, stripe) {
 		key, ok := stripe.AppendKey(c.batchPrimarySplitKey[:0], stripe.Len()/2)
 		if !ok {
 			return nil, storeio.ErrCommonPrimaryLeafCorrupt
@@ -157,9 +160,9 @@ func (c *Table) buildPrimaryBatchLeaf(
 		c.primaryLeafSplitRequired.Add(1)
 		return key, errBatchLeafFull
 	}
-	if c.canMergePrimaryBatchColumns(state, leaf, &stripe) {
+	if c.canMergePrimaryBatchColumns(state, leaf, stripe) {
 		return c.mergePrimaryBatchColumns(
-			baseGen, leaf, &stripe, inputBounds, c.primaryBatchMaintainOverlaySlots(state.root),
+			baseGen, leaf, stripe, inputBounds, c.primaryBatchMaintainOverlaySlots(state.root),
 		)
 	}
 	baseRows, err := stripe.RenderRecordsWithScratch(c.primaryLeafMutationScratch)
@@ -315,7 +318,7 @@ func (c *Table) buildPrimaryBatchLeaf(
 	if len(final) > 0 {
 		firstKey = final[0].Key
 	}
-	c.keepPrimaryBatchLeafImage(leaf, &stripe, image, firstKey)
+	c.keepPrimaryBatchLeafImage(leaf, stripe, image, firstKey)
 	if !leaf.stableSlots && c.primaryEpoch != nil && !c.absorbOverlayOnCOW &&
 		(c.primaryTailSplit == nil || !leaf.tailAppendOnly) {
 		// Slot-rewriting batch on an indexed table: retain the base

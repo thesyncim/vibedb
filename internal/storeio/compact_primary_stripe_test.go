@@ -2277,6 +2277,24 @@ func TestCompactPrimaryStripeHeaderCacheZeroAllocsAndParity(t *testing.T) {
 	if _, ok := l.CompactPrimaryStripe(header.StoreID, 1); ok {
 		t.Fatal("wrong bucket admitted from header cache")
 	}
+	// A leaf that every commit rewrites gets a new frame epoch each time. Its
+	// parsed header reuses the one the reset frame gave back.
+	if allocs := testing.AllocsPerRun(100, func() {
+		frame := cache.frameAt(0)
+		frame.epoch.Add(1)
+		frame.flags.Store(0)
+		cache.dropStripe(0)
+		for range 3 {
+			if v, ok := l.CompactPrimaryStripe(header.StoreID, 0); !ok || v.rows != want.rows {
+				t.Fatalf("rewritten leaf rejected: ok=%v", ok)
+			}
+		}
+		if cache.stripeAt(0) == nil {
+			t.Fatal("rewritten leaf has no parsed header")
+		}
+	}); allocs != 0 {
+		t.Fatalf("CompactPrimaryStripe of a rewritten leaf allocs = %v, want 0", allocs)
+	}
 	// Concurrent readers hit cleanly with no data races.
 	done := make(chan struct{}, 8)
 	for range 8 {

@@ -309,6 +309,10 @@ type PageCache struct {
 	// stripeBlocks holds the parsed leaf headers of the frames, one block for
 	// each frame block. Frames keep no pointers, so the collector skips them.
 	stripeBlocks []atomic.Pointer[pageCacheStripeBlock]
+	// spareStripes holds parsed headers of frames that were reset. A leaf that
+	// every commit rewrites gets one of these instead of a new one.
+	spareStripeLock sync.Mutex
+	spareStripes    []*compactStripeHeaderCacheEntry
 	// Exclusive upper bound of all slots ever assigned under mu. Stats,
 	// hash rebuild and close must not touch the unused metadata suffix.
 	frameHigh     int
@@ -2934,6 +2938,7 @@ func (c *PageCache) Close() error {
 		c.table[i].Store(cacheTableEmpty)
 	}
 	clear(c.stripeBlocks)
+	c.spareStripes = nil
 	c.tombs = 0
 	c.tableLive = 0
 	c.s3 = pageCacheS3State{}

@@ -257,7 +257,7 @@ func (o *primaryUnifiedOverlay) appendBucketSlotPreservingChanges(
 	bucket storeio.BucketID,
 	generation uint64,
 ) ([]storeio.CompactPrimaryChange, []storeio.CommonPrimaryUnifiedReplacement, bool, error) {
-	if stripe == nil || stripe.Len() > storeio.CommonPrimaryLeafWideSlots {
+	if stripe == nil || stripe.Len() > storeio.CommonPrimaryLeafWideSlots || o.bucketMultiSlot(bucket) {
 		return dstChanges, dstReps, false, nil
 	}
 	var indexes [storeio.CommonPrimaryLeafWideSlots]uint16

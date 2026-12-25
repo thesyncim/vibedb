@@ -525,8 +525,10 @@ type tableWriteLane struct {
 	batchWaitingChanges          []storeio.CompactPrimaryChange
 	batchOverlayMutations        []primaryUnifiedOverlayBatchMutation
 	batchPrimarySplitKey         []byte
-	batchOverlayFilledEmpty      []storeio.ResidentPrimaryRoute
-	batchOverlayPlanned          bool
+	// batchPrimaryStripe is the parsed base leaf of buildPrimaryBatchLeaf.
+	batchPrimaryStripe      storeio.CompactPrimaryStripeView
+	batchOverlayFilledEmpty []storeio.ResidentPrimaryRoute
+	batchOverlayPlanned     bool
 	// absorbOverlayOnStructural is set by batch topology when the only pending
 	// overlay belongs to the leaf being split. The structural commit applies
 	// those rows into the replacement leaves and marks the overlay folded

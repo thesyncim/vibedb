@@ -379,10 +379,13 @@ func TestFilePrimarySyncBatchSplit(t *testing.T) {
 		}
 	}
 
+	if err := batched.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	stats := batched.Stats()
-	if stats.PrimaryLeafSplits < 3 {
-		t.Fatalf("batched inserts fired only %d splits, want >=3 (member splits per batch)",
-			stats.PrimaryLeafSplits)
+	if leaves := batched.primaryRouter.Load().Len(); stats.PrimaryLeafSplits == 0 || leaves < 4 {
+		t.Fatalf("batched inserts made %d leaves in %d splits, want at least 4 leaves",
+			leaves, stats.PrimaryLeafSplits)
 	}
 	if stats.ChainAcks != 0 {
 		t.Fatalf("sync batch lane must not take the retired chain fence, got chain=%d",

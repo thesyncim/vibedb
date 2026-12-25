@@ -979,7 +979,8 @@ func TestRelationSpoolNoPreGrowthBackingArrayPinning(t *testing.T) {
 	if err := frame.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
 		t.Fatal(err)
 	}
-	var spool relationSpool
+	// Pooled storage would count toward the capacity checked below.
+	spool := relationSpool{columns: make([]spoolColumn, 0, 2)}
 	charge, err := spool.materialize(stmt.cursor(&res), 2, &frame, nil, "heap pinning check")
 	if err != nil {
 		t.Fatal(err)

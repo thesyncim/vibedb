@@ -110,6 +110,10 @@ type primaryBatchSplitScratch struct {
 	split   primaryLocalizedLeafSplit
 	leaves  []structuralLeaf
 	arena   []byte
+
+	// payloads holds the encoded leaves of a run, which end at ends.
+	payloads []byte
+	ends     []int
 }
 
 func (c *Table) preparePrimaryBatchTopology(
@@ -117,9 +121,12 @@ func (c *Table) preparePrimaryBatchTopology(
 	batch *WriteBatch,
 	offendingKey []byte,
 ) (resultErr error) {
-	if batch == nil || len(offendingKey) == 0 {
+	if len(offendingKey) == 0 {
 		return storeio.ErrInvalidWrite
 	}
+	// Without a batch the waiting rows of the leaf are what fills it. The
+	// caller owns their fold.
+	run := batch == nil
 	state := c.state.Load()
 	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
 		return ErrClosed
@@ -128,7 +135,7 @@ func (c *Table) preparePrimaryBatchTopology(
 	if err != nil {
 		return err
 	}
-	absorb := c.canAbsorbOverlayIntoBatchTopology(route.Bucket)
+	absorb := run || c.canAbsorbOverlayIntoBatchTopology(route.Bucket)
 	if !absorb {
 		// A structural transaction rebuilds sealed parent pages. Materialize every
 		// deferred leaf first, then derive the topology from that exact published cut.
@@ -161,18 +168,20 @@ func (c *Table) preparePrimaryBatchTopology(
 			return err
 		}
 	}
-	if err := c.planPrimaryBatch(state, batch); err != nil {
-		return err
-	}
 	leafIndex := -1
-	for at := range c.batchPrimaryLeaves {
-		if c.batchPrimaryLeaves[at].resident.Bucket == route.Bucket {
-			leafIndex = at
-			break
+	if !run {
+		if err := c.planPrimaryBatch(state, batch); err != nil {
+			return err
 		}
-	}
-	if leafIndex < 0 {
-		return storeio.ErrSegmentedTabletRouterCorrupt
+		for at := range c.batchPrimaryLeaves {
+			if c.batchPrimaryLeaves[at].resident.Bucket == route.Bucket {
+				leafIndex = at
+				break
+			}
+		}
+		if leafIndex < 0 {
+			return storeio.ErrSegmentedTabletRouterCorrupt
+		}
 	}
 
 	var path filePrimaryMutationPath
@@ -246,7 +255,16 @@ func (c *Table) preparePrimaryBatchTopology(
 		}
 	}
 	var slots [storeio.CommonPrimaryLeafWideSlots]uint8
-	if absorb {
+	var prospective []storeio.CommonPrimaryLeafRecord
+	stored, planned := baseRows, false
+	if run {
+		if c.structuralRows, err = c.overlay().mergeBucketRows(
+			c.structuralRows[:0], baseRows, route.Bucket, state.root.Generation,
+		); err != nil {
+			return err
+		}
+		baseRows, prospective = c.structuralRows, c.structuralRows
+	} else if absorb {
 		baseRows = slices.Grow(baseRows, storeio.CommonPrimaryLeafWideSlots)
 		appliedRows, applyErr := c.overlay().applyBucket(
 			baseRows, route.Bucket, state.root.Generation,
@@ -265,21 +283,35 @@ func (c *Table) preparePrimaryBatchTopology(
 		}
 
 	}
-	prospective, applied, err := c.mergePrimaryBatchLeafRows(
-		baseRows, &c.batchPrimaryLeaves[leafIndex], c.structuralRows[:0],
-	)
-	if err != nil {
-		return err
+	if !run {
+		var applied int
+		prospective, applied, err = c.mergePrimaryBatchLeafRows(
+			baseRows, &c.batchPrimaryLeaves[leafIndex], c.structuralRows[:0],
+		)
+		if err != nil {
+			return err
+		}
+		if applied == 0 || len(prospective) == 0 {
+			// Deletes can shrink a leaf and never require topology preparation. An
+			// oversized signal without a live prospective row is an internal drift.
+			return storeio.ErrInvalidWrite
+		}
+		c.structuralRows = prospective
 	}
-	if applied == 0 || len(prospective) == 0 {
-		// Deletes can shrink a leaf and never require topology preparation. An
-		// oversized signal without a live prospective row is an internal drift.
-		return storeio.ErrInvalidWrite
-	}
-	c.structuralRows = prospective
 
 	var cuts, unionKeys [][]byte
-	if c.isColumnar() {
+	if run {
+		// Rows that go on after the leaf fill the next leaves. Rows between its
+		// rows are followed by more of them, so each leaf gets some room.
+		if planned = runAppends(stored, prospective); planned {
+			cuts, unionKeys, err = c.planRunCuts(prospective)
+		} else {
+			cuts, unionKeys, err = c.planPrimaryBatchTopologyCuts(stored, prospective, false)
+		}
+		if err == nil && len(cuts) == 0 {
+			return nil // The rows fit one leaf, so the fold needs no help.
+		}
+	} else if c.isColumnar() {
 		defer clear(prospective)
 		cuts, unionKeys, err = c.planColumnarPrimaryBatchTopologyCuts(typed, baseRows, prospective)
 	} else {
@@ -547,6 +579,14 @@ func (c *Table) preparePrimaryBatchTopology(
 					}
 					if encodeErr == nil {
 						ref, encodeErr = c.stageFittedStructuralLeaf(tx, storeio.BucketID(bucketU), extent, !unchanged)
+					}
+				} else if planned && baseEnd-baseAt > storeio.CommonPrimaryLeafWideSlots {
+					var image []byte
+					image, encodeErr = storeio.SealPlannedCompactPrimaryStripe(c.primaryLeafScratch,
+						storeio.CommonPrimaryLeafHeader{StoreID: c.storeID, Generation: generation, Bucket: storeio.BucketID(bucketU)},
+						c.runPayload(rank), baseEnd-baseAt)
+					if encodeErr == nil {
+						ref, encodeErr = c.stageFittedStructuralLeaf(tx, storeio.BucketID(bucketU), len(image), false)
 					}
 				} else {
 					ref, encodeErr = c.encodeStructuralLeafExact(tx, generation, storeio.BucketID(bucketU), baseRows[baseAt:baseEnd], !unchanged)

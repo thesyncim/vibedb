@@ -20,6 +20,11 @@ func NewPrimaryValueLeafWindowPlanner(
 	return NewPrimaryValueLeafWindowPlannerOptions(summaries, false)
 }
 
+// PlannerOver plans with a builder that the caller owns and keeps.
+func PlannerOver(builder *UnifiedPrimaryLeafBuilder) PrimaryValueLeafWindowPlanner {
+	return PrimaryValueLeafWindowPlanner{builder: builder}
+}
+
 // NewPrimaryValueLeafWindowPlannerOptions configures JSON summaries and the
 // table's immutable opaque-value policy on the one reusable builder.
 func NewPrimaryValueLeafWindowPlannerOptions(

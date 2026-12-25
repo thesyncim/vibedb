@@ -112,7 +112,10 @@ func TestSeglogActiveReaderLeaseSurvivesConcurrentRotateAndReclaim(t *testing.T)
 	lease.Close()
 	select {
 	case err := <-reclaimDone:
-		if err != nil {
+		// The engine's one-second maintenance tick may do this reclaim first.
+		// It then either finished or has its cleanup in flight, and Close
+		// below waits for that.
+		if err != nil && !errors.Is(err, errBoundsReclaimThreshold) && !errors.Is(err, errBoundsReclaimBusy) {
 			t.Fatalf("ReclaimDeadPrefix: %v", err)
 		}
 	case <-time.After(5 * time.Second):

@@ -838,7 +838,7 @@ var ramSplitTabletFlushedHook func()
 
 func (c *Table) flushOverlayRAMSplitsLocked() error {
 	overlay := c.overlay()
-	if overlay == nil || !overlay.ramSplitActive.Load() || len(overlay.ramSplits) == 0 {
+	if overlay == nil || overlay.runCount == 0 && len(overlay.ramSplits) == 0 {
 		return nil
 	}
 	if c.packedLogicalCutPending() {
@@ -869,6 +869,9 @@ func (c *Table) flushOverlayRAMSplitsLocked() error {
 	}
 	overlay.ramSplitActive.Store(false)
 	overlay.ramSplitLeaves = nil
+	if err := c.cutWaitingRunsLocked(); err != nil {
+		return err
+	}
 
 	if overlay.bucketCount.Load() > 0 {
 		// commitPrimaryStructural advanced both base and state to G+1. Advance
