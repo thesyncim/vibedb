@@ -2615,6 +2615,9 @@ func (rj *RecoveryJournal) GrowCapacity(
 	if err := recoveryJournalPreallocate(rj.file, total); err != nil {
 		return err
 	}
+	if err := rj.zeroNewSpace(int64(recoveryJournalRegionStart)+int64(rj.header.Capacity), total); err != nil {
+		return err
+	}
 	next := rj.header
 	next.Capacity = minimum
 	if next.AdaptiveCapacity {
@@ -2636,6 +2639,22 @@ func (rj *RecoveryJournal) GrowCapacity(
 	rj.headerSlot = slot
 	return nil
 }
+
+// zeroNewSpace writes the file's new space once. A file system marks reserved
+// space as unwritten, and the sync after each first write to it would also
+// have to commit that it is written now. The header sync covers these zeros.
+func (rj *RecoveryJournal) zeroNewSpace(from, to int64) error {
+	for from < to {
+		n := min(to-from, int64(len(recoveryJournalZeros)))
+		if err := writeRecoveryJournalFull(rj.file.WriteAt, recoveryJournalZeros[:n], from); err != nil {
+			return err
+		}
+		from += n
+	}
+	return nil
+}
+
+var recoveryJournalZeros [64 << 10]byte
 
 // ShrinkCapacity lowers an empty, non-sealed recovery journal's record-region
 // capacity back to at least target (sector-aligned) and truncates the
@@ -3224,8 +3243,12 @@ func (rj *RecoveryJournal) recycleHeader(
 	var shrinkTarget uint64
 	if !ordered && rj.header.AdaptiveCapacity &&
 		rj.header.InitialCapacity != 0 &&
-		rj.header.Capacity > rj.header.InitialCapacity {
-		shrinkTarget = rj.header.InitialCapacity
+		rj.header.Capacity > rj.header.InitialCapacity &&
+		rj.cursor <= rj.header.Capacity/4 {
+		// This window left most of the space unused. One that used it keeps it
+		// for the next: growing again takes several syncs, and the first write
+		// to new space makes the sync commit file system metadata as well.
+		shrinkTarget = max(rj.header.Capacity/2, rj.header.InitialCapacity)
 	}
 	if closing && rj.header.AdaptiveCapacity && !rj.header.SealedCapacity {
 		target := max(uint64(rj.header.SectorSize), uint64(4096))
