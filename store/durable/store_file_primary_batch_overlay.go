@@ -309,16 +309,15 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 				leafRowDelta--
 				overlayDocDelta--
 				c.batchOverlayMutations = append(c.batchOverlayMutations, primaryUnifiedOverlayBatchMutation{
-					bucket:          leaf.resident.Bucket,
-					hash:            mutation.resident.Hash,
-					key:             mutation.key,
-					rawDelta:        -oldLen,
-					countDelta:      -1,
-					kind:            primaryUnifiedOverlayDelete,
-					stableSlot:      stableSlot,
-					fixedLeafBytes:  overlay.maxLeafBytes,
-					reservationWide: true,
-					sharedSlot:      shared,
+					bucket:      leaf.resident.Bucket,
+					hash:        mutation.resident.Hash,
+					key:         mutation.key,
+					rawDelta:    -oldLen,
+					countDelta:  -1,
+					kind:        primaryUnifiedOverlayDelete,
+					stableSlot:  stableSlot,
+					leafPayload: stripe.EncodedPayloadBytes(),
+					sharedSlot:  shared,
 				})
 				continue
 			}
@@ -446,17 +445,16 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 			leafRowDelta += countDelta
 			overlayDocDelta += countDelta
 			c.batchOverlayMutations = append(c.batchOverlayMutations, primaryUnifiedOverlayBatchMutation{
-				bucket:          leaf.resident.Bucket,
-				hash:            mutation.resident.Hash,
-				key:             mutation.key,
-				value:           value,
-				rawDelta:        mutationDelta,
-				countDelta:      countDelta,
-				kind:            primaryUnifiedOverlayPut,
-				stableSlot:      stableSlot,
-				fixedLeafBytes:  overlay.maxLeafBytes,
-				reservationWide: true,
-				sharedSlot:      shared,
+				bucket:      leaf.resident.Bucket,
+				hash:        mutation.resident.Hash,
+				key:         mutation.key,
+				value:       value,
+				rawDelta:    mutationDelta,
+				countDelta:  countDelta,
+				kind:        primaryUnifiedOverlayPut,
+				stableSlot:  stableSlot,
+				leafPayload: stripe.EncodedPayloadBytes(),
+				sharedSlot:  shared,
 			})
 		}
 		if leafRowDelta < 0 && stripe.Len()+pendingRows+leafRowDelta <= 0 {

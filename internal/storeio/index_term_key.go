@@ -292,6 +292,8 @@ func IndexTermRouteHash(storeID [16]byte, canonical []byte) uint64 {
 type IndexTermKeyRecord struct {
 	RouteHash uint64
 	Canonical []byte
+	// canonical tells the leaf builder that the bytes have been checked.
+	canonical bool
 }
 
 // OpenIndexTermKeyRecord validates canonical and builds its keyed route.
@@ -302,7 +304,19 @@ func OpenIndexTermKeyRecord(storeID [16]byte, canonical []byte) (IndexTermKeyRec
 	return IndexTermKeyRecord{
 		RouteHash: IndexTermRouteHash(storeID, canonical),
 		Canonical: canonical,
+		canonical: true,
 	}, true
+}
+
+// AdmittedIndexTermKeyRecord is OpenIndexTermKeyRecord for a key read from an
+// opened leaf, which has been checked with its leaf. Decoding the key again
+// would cost more than all else that a fold does with it.
+func AdmittedIndexTermKeyRecord(storeID [16]byte, canonical []byte) IndexTermKeyRecord {
+	return IndexTermKeyRecord{
+		RouteHash: IndexTermRouteHash(storeID, canonical),
+		Canonical: canonical,
+		canonical: true,
+	}
 }
 
 // SameIdentity uses RouteHash as a fast rejection and always compares the full

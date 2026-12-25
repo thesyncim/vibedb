@@ -295,7 +295,7 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 				c.batchOverlayMutations = append(c.batchOverlayMutations, primaryUnifiedOverlayBatchMutation{
 					bucket: leaf.resident.Bucket, hash: m.resident.Hash, key: m.key,
 					rawDelta: -len(oldRaw), countDelta: -1, kind: primaryUnifiedOverlayDelete,
-					stableSlot: stableSlot, fixedLeafBytes: overlay.maxLeafBytes, reservationWide: true,
+					stableSlot: stableSlot, leafPayload: stripe.EncodedPayloadBytes(),
 				})
 				siblingMutSlice = append(siblingMutSlice, mi)
 				continue
@@ -373,7 +373,7 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 			c.batchOverlayMutations = append(c.batchOverlayMutations, primaryUnifiedOverlayBatchMutation{
 				bucket: leaf.resident.Bucket, hash: m.resident.Hash, key: m.key, value: value,
 				rawDelta: mutDelta, countDelta: countDelta, kind: primaryUnifiedOverlayPut,
-				stableSlot: stableSlot, fixedLeafBytes: overlay.maxLeafBytes, reservationWide: true,
+				stableSlot: stableSlot, leafPayload: stripe.EncodedPayloadBytes(),
 			})
 			siblingMutSlice = append(siblingMutSlice, mi)
 		}

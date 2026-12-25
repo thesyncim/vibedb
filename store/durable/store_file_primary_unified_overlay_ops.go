@@ -275,7 +275,9 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	prepared, err := overlay.prepareWithResolvedBucket(
 		route.Bucket, route.Hash, generation, key, canonical,
 		rawDelta, countDelta, primaryUnifiedOverlayPut, stableSlot,
-		overlay.maxLeafBytes, true,
+		overlay.foldedLeafBytes(
+			stripe.EncodedPayloadBytes(), bInfo.waiting+int64(len(key)+len(canonical)),
+		), false,
 		storeio.CommonPrimaryUnifiedScalarPatch{},
 		true, previousWide,
 		true, bInfo.slot, bInfo.found,
@@ -435,7 +437,9 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	prepared, err := overlay.prepareWithResolvedBucket(
 		route.Bucket, route.Hash, generation, key, nil,
 		rawDelta, -1, primaryUnifiedOverlayDelete, stableSlot,
-		overlay.maxLeafBytes, true,
+		overlay.foldedLeafBytes(
+			stripe.EncodedPayloadBytes(), bInfo.waiting+int64(len(key)),
+		), false,
 		storeio.CommonPrimaryUnifiedScalarPatch{},
 		true, previousWide,
 		true, bInfo.slot, bInfo.found,

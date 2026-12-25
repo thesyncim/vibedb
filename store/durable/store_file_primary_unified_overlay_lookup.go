@@ -701,7 +701,8 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 			mutation.kind == primaryUnifiedOverlayDelete && len(mutation.value) != 0 ||
 			int64(int32(mutation.rawDelta)) != int64(mutation.rawDelta) ||
 			mutation.countDelta < -1 || mutation.countDelta > 1 ||
-			mutation.fixedLeafBytes == 0 ||
+			mutation.fixedLeafBytes == 0 && mutation.leafPayload == 0 ||
+			mutation.leafPayload < 0 ||
 			mutation.fixedLeafBytes > o.maxLeafBytes {
 			return primaryUnifiedOverlayBatchPrepared{}, fmt.Errorf(
 				"%w: unified row overlay batch mutation", storeio.ErrInvalidWrite,
@@ -781,6 +782,7 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 				bucket.wideKeys = entry.wideKeys.Load()
 				bucket.rawBytes = entry.rawBytes.Load()
 				bucket.rows = entry.rows.Load()
+				bucket.waitingBytes = entry.waitingBytes.Load()
 				for slot := range bucket.insertSlots {
 					bucket.insertSlots[slot] = entry.insertSlots[slot].Load()
 				}
@@ -799,6 +801,7 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 			bucketMap[bucketSlot] = epochTag | uint64(bucketIndex+1)
 		}
 		bucket := &prepared.buckets[bucketIndex]
+		bucket.leafPayload = max(bucket.leafPayload, mutation.leafPayload)
 		fixedBytes64 := uint64(mutation.fixedLeafBytes) + uint64(o.parentBytes)
 		if fixedBytes64 > uint64(^uint32(0)) {
 			return primaryUnifiedOverlayBatchPrepared{}, storeio.ErrInvalidWrite
@@ -958,6 +961,11 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 	}
 	for index := range prepared.buckets {
 		bucket := &prepared.buckets[index]
+		if bucket.leafPayload != 0 {
+			bucket.fixedBytes = max(bucket.fixedBytes, o.parentBytes+o.foldedLeafBytes(
+				bucket.leafPayload, bucket.waitingBytes+bucket.waitingDelta,
+			))
+		}
 		if bucket.wideKeys != 0 {
 			bucket.reservedBytes = uint32(uint64(o.maxLeafBytes) + uint64(o.parentBytes))
 		} else {
