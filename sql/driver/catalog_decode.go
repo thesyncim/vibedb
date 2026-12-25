@@ -1684,3 +1684,22 @@ func duplicateCatalogMember(kind, name string) error {
 func unknownCatalogMember(kind, name string) error {
 	return fmt.Errorf("vibedb: SQL catalog %s has unknown member %q", kind, name)
 }
+
+func checkReplicatedValueByteBound(
+	c *vibejson.DecodeCursor,
+	maximum int,
+	message string,
+) error {
+	if c == nil || maximum <= 0 {
+		return errors.New(message)
+	}
+	probe := *c
+	raw, err := probe.Raw()
+	if err != nil {
+		return err
+	}
+	if len(raw.Bytes()) > maximum {
+		return errors.New(message)
+	}
+	return nil
+}

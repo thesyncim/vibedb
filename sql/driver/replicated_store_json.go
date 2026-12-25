@@ -769,25 +769,6 @@ func decodeReplicatedRelationArrayVibe(
 	return nil
 }
 
-func checkReplicatedValueByteBound(
-	c *vibejson.DecodeCursor,
-	maximum int,
-	message string,
-) error {
-	if c == nil || maximum <= 0 {
-		return errors.New(message)
-	}
-	probe := *c
-	raw, err := probe.Raw()
-	if err != nil {
-		return err
-	}
-	if len(raw.Bytes()) > maximum {
-		return errors.New(message)
-	}
-	return nil
-}
-
 func decodeBoundedReplicatedRelation(
 	data []byte,
 	dst *ReplicatedShardRelationIdentity,
