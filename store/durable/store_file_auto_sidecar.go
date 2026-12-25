@@ -449,7 +449,7 @@ func (c *Table) AutoSidecarBundle() *SidecarBundle {
 // it matches s's exact immutable SnapshotIdentity (wait-free, zero locks, zero
 // allocations on the hot read path).
 func (s *Snapshot) AutoSidecarBundle() *SidecarBundle {
-	if s == nil || s.collection == nil || s.state == nil {
+	if s == nil || s.collection == nil || s.state == nil || s.live != nil {
 		return nil
 	}
 	sb := s.collection.autoSidecar.Load()

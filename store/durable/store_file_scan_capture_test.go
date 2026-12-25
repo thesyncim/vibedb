@@ -15,7 +15,7 @@ func TestPrimaryCurrentScanOverlayCaptureCleanAndDirty(t *testing.T) {
 	overlay.directoryReady.Store(true)
 
 	// Clean overlay (bucketCount == 0) must not allocate or touch the 16 KiB directory.
-	got, err := capturePrimaryCurrentScanOverlay(nil, overlay, 1, 2)
+	got, err := capturePrimaryCurrentScanOverlay(nil, overlay)
 	if err != nil {
 		t.Fatalf("clean capture error: %v", err)
 	}
@@ -43,7 +43,7 @@ func TestPrimaryCurrentScanOverlayCaptureCleanAndDirty(t *testing.T) {
 	overlay.buckets[slotB].head.Store(2)
 	overlay.bucketCount.Store(2)
 
-	got, err = capturePrimaryCurrentScanOverlay(got, overlay, 1, 2)
+	got, err = capturePrimaryCurrentScanOverlay(got, overlay)
 	if err != nil {
 		t.Fatalf("dirty capture error: %v", err)
 	}
@@ -64,7 +64,7 @@ func TestPrimaryCurrentScanOverlayCaptureCleanAndDirty(t *testing.T) {
 	overlay.buckets[slotA].head.Store(0)
 	overlay.buckets[slotB].head.Store(0)
 	overlay.bucketCount.Store(0)
-	got, err = capturePrimaryCurrentScanOverlay(got, overlay, 1, 2)
+	got, err = capturePrimaryCurrentScanOverlay(got, overlay)
 	if err != nil {
 		t.Fatalf("post-clean capture error: %v", err)
 	}
@@ -82,7 +82,7 @@ func TestPrimaryCurrentScanOverlayCaptureCleanAndDirty(t *testing.T) {
 	releasePrimaryCurrentScanOverlayCapture(got)
 
 	allocs := alloctest.PerRun(200, func() {
-		c, cErr := capturePrimaryCurrentScanOverlay(nil, overlay, 1, 2)
+		c, cErr := capturePrimaryCurrentScanOverlay(nil, overlay)
 		if cErr != nil || c != nil {
 			t.Fatalf("warm clean capture failed: %v %v", c, cErr)
 		}
@@ -98,9 +98,40 @@ func BenchmarkPrimaryCurrentScanOverlayCaptureClean(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		got, err := capturePrimaryCurrentScanOverlay(nil, overlay, 1, 2)
+		got, err := capturePrimaryCurrentScanOverlay(nil, overlay)
 		if err != nil || got != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// Folding one leaf must not hide a leaf that its place in the directory pushed
+// further along the probe sequence.
+func TestPrimaryCurrentScanOverlayCaptureAfterDisplacingLeafFolds(t *testing.T) {
+	overlay := newPrimaryUnifiedOverlay(1<<20, 16, 4<<20, 4096, 4096)
+	const mask = uint32(primaryUnifiedOverlayBucketTable - 1)
+	first := storeio.BucketID(11)
+	second := first + 1
+	for primaryUnifiedOverlayBucketHash(second)&mask != primaryUnifiedOverlayBucketHash(first)&mask {
+		second++
+	}
+	for at, bucket := range []storeio.BucketID{first, second} {
+		prepared, err := overlay.prepareBatch(uint64(at+1), []primaryUnifiedOverlayBatchMutation{{
+			bucket: bucket, hash: uint64(at + 1), key: []byte{'k', byte('0' + at)}, value: []byte(`{"n":1}`),
+			rawDelta: 7, countDelta: 1, kind: primaryUnifiedOverlayPut, fixedLeafBytes: 4096, reservationWide: true,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		overlay.publishBatch(&prepared)
+	}
+	overlay.markBucketFolded(first, 2)
+	got, err := capturePrimaryCurrentScanOverlay(nil, overlay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releasePrimaryCurrentScanOverlayCapture(got)
+	if a, b := got.head(first), got.head(second); a != 0 || b != 2 {
+		t.Fatalf("heads = %d, %d, want 0, 2", a, b)
 	}
 }

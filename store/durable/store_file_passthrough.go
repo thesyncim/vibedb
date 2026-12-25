@@ -136,6 +136,9 @@ func (s *Snapshot) VisitRawColumnStreamsFiltered(
 	if s == nil || s.collection == nil || s.state == nil {
 		return RawStreamResult{}, ErrClosed
 	}
+	if s.live != nil {
+		return RawStreamResult{}, nil
+	}
 	if f == nil || f.inner == nil {
 		return RawStreamResult{}, fmt.Errorf("vibedb: invalid primary projection filter")
 	}

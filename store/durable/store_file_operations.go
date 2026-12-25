@@ -215,7 +215,10 @@ type Snapshot struct {
 	// keeps appending.
 	epoch *primaryExactEpoch
 	lease storeio.GenerationLease
-	once  sync.Once
+	// live is set when the snapshot reads rows that still wait in memory over
+	// an older root; see SnapshotLiveInto. state then points into it.
+	live *liveSnapshotCut
+	once sync.Once
 	// tinPin holds the one full-text build this snapshot exposed, from its
 	// first resolution until Close; tinClosed refuses a pin after Close.
 	tinPin       atomic.Pointer[tinSnapshotPin]
@@ -500,6 +503,8 @@ func (s *Snapshot) Close() error {
 		}
 		s.collection = nil
 		s.state = nil
+		live := s.live
+		s.live = nil
 		s.epoch = nil
 		s.primaryRouter = nil
 		s.indexes = nil
@@ -508,6 +513,9 @@ func (s *Snapshot) Close() error {
 		clear(s.maskGroups)
 		s.maskGroups = s.maskGroups[:0]
 		s.lease.Release()
+		if live != nil {
+			live.release()
+		}
 	})
 	return nil
 }
@@ -535,6 +543,13 @@ func (s *Snapshot) AppendRaw(dst []byte, key []byte) ([]byte, bool, error) {
 	if s == nil || s.collection == nil || s.state == nil {
 		return dst, false, ErrClosed
 	}
+	return s.appendRaw(dst, key)
+}
+
+func (s *Snapshot) appendRaw(dst, key []byte) ([]byte, bool, error) {
+	if s.live != nil {
+		return s.appendLive(dst, key)
+	}
 	return s.collection.appendRawAtState(dst, key, s.state)
 }
 
@@ -544,7 +559,7 @@ func (s *Snapshot) AppendDocument(dst []byte, key []byte) ([]byte, bool, error) 
 	if s == nil || s.collection == nil || s.state == nil {
 		return dst, false, ErrClosed
 	}
-	out, found, err := s.collection.appendRawAtState(dst, key, s.state)
+	out, found, err := s.appendRaw(dst, key)
 	return s.collection.decodeAppended(out, len(dst), found, err)
 }
 
@@ -554,6 +569,9 @@ func (s *Snapshot) AppendDocument(dst []byte, key []byte) ([]byte, bool, error) 
 func (s *Snapshot) ContainsKey(key []byte) (bool, error) {
 	if s == nil || s.collection == nil || s.state == nil {
 		return false, ErrClosed
+	}
+	if s.live != nil {
+		return s.containsLive(key)
 	}
 	return s.collection.containsPrimaryGraph(s.state, key)
 }
