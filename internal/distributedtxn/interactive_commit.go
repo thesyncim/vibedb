@@ -658,13 +658,19 @@ func acquirePooledFanoutCtx(parent context.Context) *pooledFanoutCtx {
 	return p
 }
 
+// releasePooledFanoutCtx recycles p when nobody asked for its Done channel.
+// A context derived from p watches that channel in a goroutine of its own,
+// which may still read p after the fan-out has returned, so such a p is
+// cancelled and left to the garbage collector.
 func releasePooledFanoutCtx(p *pooledFanoutCtx) {
-	p.parent = nil
-	p.canceled.Store(false)
 	p.mu.Lock()
-	p.closed = false
-	p.done = nil
+	watched := p.done != nil
 	p.mu.Unlock()
+	if watched {
+		p.triggerCancel()
+		return
+	}
+	p.parent = nil
 	pooledFanoutCtxPool.Put(p)
 }
 

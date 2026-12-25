@@ -100,23 +100,6 @@ func (c *Table) TypedTupleSchema() *TypedTupleSchema {
 	return c.typedTuples.Load()
 }
 
-// FixedInt64PlaneSpec returns the byte-plane coordinates for a fixed 8-byte
-// int64/timestamp column within a VRT1 tuple, or false if ineligible.
-func (s *TypedTupleSchema) FixedInt64PlaneSpec(colIdx int) (storeio.VRT1FixedInt64PlaneSpec, bool) {
-	if s == nil || colIdx < 0 || colIdx >= len(s.cols) {
-		return storeio.VRT1FixedInt64PlaneSpec{}, false
-	}
-	c := s.cols[colIdx]
-	if c.kind != TypedColInt64 && c.kind != TypedColTimestamp {
-		return storeio.VRT1FixedInt64PlaneSpec{}, false
-	}
-	return storeio.VRT1FixedInt64PlaneSpec{
-		ByteOffset: s.fixedStart + int(c.offset),
-		NullByte:   typedTupleHeaderBytes + (colIdx >> 3),
-		NullBit:    1 << (uint(colIdx) & 7),
-	}, true
-}
-
 // ColumnIndex returns the zero-based column index matching name, or -1 if absent.
 func (s *TypedTupleSchema) ColumnIndex(name string) int {
 	if s == nil || len(name) == 0 {
@@ -292,6 +275,12 @@ func AppendRowDocument(dst []byte, schema *TypedTupleSchema, row []byte) ([]byte
 		return AppendVRT1AsCanonicalJSON(dst, schema, row)
 	}
 	return append(dst, row...), nil
+}
+
+// appendTypedDocument renders binary rows for the table's leaves, which store
+// every row as columns of its document.
+func (c *Table) appendTypedDocument(dst, row []byte) ([]byte, error) {
+	return AppendVRT1AsCanonicalJSON(dst, c.TypedTupleSchema(), row)
 }
 
 // decodeRowTail rewrites the binary row at buf[start:] as its JSON form. The

@@ -98,8 +98,8 @@ func TestSeedBatchOverlayMultiBatchAndPureVRT1(t *testing.T) {
 		}
 	}
 
-	// Verify all rows inserted via the small-batch (100-row) path are stored
-	// on disk as pure native VRT1 binary tuples.
+	// A scan moves the rows of the small batches (100 rows) into leaves and
+	// reads each back as the document of its typed tuple.
 	smallTotal := smallBatches * smallBatch
 	rawDB := db.connector.db
 	rawDB.mu.RLock()
@@ -113,8 +113,15 @@ func TestSeedBatchOverlayMultiBatchAndPureVRT1(t *testing.T) {
 	seen := 0
 	if err := vrtCol.RangeRawCurrent(func(_, raw []byte) error {
 		seen++
-		if !durable.IsTypedTuple(raw) {
-			return fmt.Errorf("row %d not stored as pure VRT1: raw=%q", seen, raw)
+		got, err := storedDocument(vrtCol, raw)
+		if err != nil {
+			return err
+		}
+		var grp, id int
+		_, err = fmt.Sscanf(got, `{"grp":%d,"id":%d,`, &grp, &id)
+		want := fmt.Sprintf(`{"grp":%d,"id":%d,"name":"item-%05d","note":null}`, id%7, id, id)
+		if err != nil || got != want {
+			return fmt.Errorf("row %d = %s, %v, want %s", seen, got, err, want)
 		}
 		return nil
 	}); err != nil {

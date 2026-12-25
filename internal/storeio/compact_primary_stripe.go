@@ -507,7 +507,10 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		payload[11] = compactPrimaryHasOverflow
 	}
 	keyStart := len(payload)
-	keyEncoding := scratch.stream.encodeKeys(keys)
+	keyEncoding, kept := builder.keepKeys(keys)
+	if !kept {
+		keyEncoding = scratch.stream.encodeKeys(keys)
+	}
 	var err error
 	payload, err = keyEncoding.appendBinary(payload)
 	if err != nil {
@@ -734,6 +737,18 @@ func buildPreparedCompactPrimaryStripePayloadRowsWithDict(
 		for hole := range plan.holes {
 			scratch.stream.fsstHintBody = nil
 			scratch.stream.skipFSST = false
+			if builder.merge.from != nil {
+				stream, err := builder.mergeColumn(hole, shapeRows)
+				if err != nil {
+					return nil, err
+				}
+				hasStructural = hasStructural || stream.kind == compactStreamStructural
+				hasTableDict = hasTableDict || stream.kind == compactStreamDictFSST
+				if payload, err = stream.appendBinary(payload); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			if hintActive {
 				if hs, adm := admittedCompactStreamWithDict(hintStreamRaw, scratch.stream.fsstHintView.dict); adm {
 					if hs.kind == compactStreamStructural && len(hs.data) >= structuralHdrLen && StructuralKind(hs.data[3]) == StructuralFSST {

@@ -88,6 +88,8 @@ func (c *Table) startPrimaryFoldCrew(base, visible *fileStoreState, generation u
 	}
 	for i := range crew.lanes[:workers] {
 		builder := crew.lanes[i].builder
+		builder.SetTypedDocument(c.appendTypedDocument)
+		builder.SetKeepCodecs(true)
 		if err := builder.SetCompactPrimarySummaries(nil); err != nil {
 			return nil, err
 		}
@@ -181,6 +183,7 @@ func (crew *primaryFoldCrew) finish() {
 	crew.wave.Wait()
 	for i := range crew.lanes {
 		lane := &crew.lanes[i]
+		lane.builder.SetTypedDocument(nil)
 		clear(lane.changes[:cap(lane.changes)])
 		clear(lane.replacements[:cap(lane.replacements)])
 	}

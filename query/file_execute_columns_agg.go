@@ -2,7 +2,6 @@ package query
 
 import (
 	"cmp"
-	"errors"
 	"math"
 	"slices"
 
@@ -750,84 +749,29 @@ func (p *plan) tryRunFastIntGroups(
 		}
 	}
 
-	var vrtScratch durable.VRT1PlaneStreamScratch
-	var vrtDone bool
-	if vrt := snapshot.TypedTupleSchema(); vrt != nil && skipFilter == nil &&
-		groupColIdx < len(p.valuePaths) && p.valuePaths[groupColIdx].topLevel {
-		keyIdx := vrt.ColumnIndex(p.valuePaths[groupColIdx].name)
-		valIdx := -1
-		if shape.hasSum {
-			for _, c := range p.columns {
-				if c.agg == aggSum && c.num >= 0 && c.num < len(p.numPaths) && p.numPaths[c.num].topLevel {
-					valIdx = vrt.ColumnIndex(p.numPaths[c.num].name)
-					break
-				}
-			}
-		}
-		if keyIdx >= 0 && (!shape.hasSum || valIdx >= 0) {
-			var idxBuf [2]int
-			colIdxs := idxBuf[:1]
-			colIdxs[0] = keyIdx
-			if shape.hasSum {
-				colIdxs = idxBuf[:2]
-				colIdxs[1] = valIdx
-			}
-			_, handled, verr := snapshot.VisitVRT1FixedInt64Columns(
-				vrt, colIdxs, &vrtScratch,
-				func(rows int, cols [][]int64, nulls [][]bool) error {
-					if err := e.Workspace.checkCanceled(); err != nil {
-						return err
-					}
-					for r := range rows {
-						if nulls[0][r] || (shape.hasSum && nulls[1][r]) {
-							g.declined = true
-							return tableaccess.ErrStop
-						}
-					}
-					var vals []int64
-					if shape.hasSum {
-						vals = cols[1][:rows]
-					}
-					return g.consumeKeysVals(cols[0][:rows], vals)
-				},
-			)
-			if verr != nil && !errors.Is(verr, tableaccess.ErrStop) {
-				return Result{}, ExecStats{}, true, verr
-			}
-			if handled && !g.declined && g.rows == snapRows {
-				vrtDone = true
-			} else {
-				g.reset()
-				g.keyCol, g.valCol, g.hasSum, g.memoryLimit = keyCol, valCol, shape.hasSum, n.memoryBytes
-				g.hyperMode = snapRows > hyperDefaultRadixThreshold && (n.memoryBytes <= 0 || int64(snapRows)*16 <= n.memoryBytes)
-			}
-		}
+	if len(e.file.spans) < 1 {
+		e.file.spans = resize(e.file.spans, 1)
 	}
-	if !vrtDone {
-		if len(e.file.spans) < 1 {
-			e.file.spans = resize(e.file.spans, 1)
-		}
-		r := e.file.spans[0]
-		if r == nil {
-			r = &fileSpanReader{reader: tableaccess.NewDurableReader(nil), resume: make(chan bool, 1)}
-			r.sink = r.reduce
-			e.file.spans[0] = r
-		}
-		r.cancel.flag = e.Options.Cancel
-		r.reader.Reset(snapshot)
-		r.reader.Narrow.Skip = skipFilter
-		r.reader.MaxBytes = int(n.batchBytes)
-		err := r.reader.Scan(&r.cancel, tableaccess.Span{}, columns, n.batchRows, g.sink)
-		r.reader.Reset(nil)
-		r.reader.Narrow.Skip = nil
-		r.cancel.flag = nil
-		if err != nil {
-			return Result{}, ExecStats{}, true, err
-		}
-		if g.declined || g.rows != snapRows {
-			g.release()
-			return Result{}, ExecStats{}, false, nil
-		}
+	r := e.file.spans[0]
+	if r == nil {
+		r = &fileSpanReader{reader: tableaccess.NewDurableReader(nil), resume: make(chan bool, 1)}
+		r.sink = r.reduce
+		e.file.spans[0] = r
+	}
+	r.cancel.flag = e.Options.Cancel
+	r.reader.Reset(snapshot)
+	r.reader.Narrow.Skip = skipFilter
+	r.reader.MaxBytes = int(n.batchBytes)
+	err := r.reader.Scan(&r.cancel, tableaccess.Span{}, columns, n.batchRows, g.sink)
+	r.reader.Reset(nil)
+	r.reader.Narrow.Skip = nil
+	r.cancel.flag = nil
+	if err != nil {
+		return Result{}, ExecStats{}, true, err
+	}
+	if g.declined || g.rows != snapRows {
+		g.release()
+		return Result{}, ExecStats{}, false, nil
 	}
 	if g.hyperMode {
 		kSlice := g.hyperKeys

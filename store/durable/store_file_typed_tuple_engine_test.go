@@ -1,10 +1,12 @@
 package durable
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
@@ -289,10 +291,10 @@ func TestPureVRT1TablePutPatchExactIndexReplayAndVRS1(t *testing.T) {
 	reopened.SetTypedTupleSchema(schema)
 	defer reopened.Close()
 	got0, found, err := reopened.AppendRaw(nil, keys[0])
-	if err != nil || !found || !IsTypedTuple(got0) {
-		t.Fatalf("after reopen row 1 not VRT1: found=%v err=%v", found, err)
+	if err != nil || !found {
+		t.Fatalf("after reopen row 1: found=%v err=%v", found, err)
 	}
-	if v, isNull, ok := ReadTypedTupleInt64(got0, schema, 2); !ok || isNull || v != wantRow0Val {
+	if v, isNull, ok := typedRowInt64(got0, schema, 2); !ok || isNull || v != wantRow0Val {
 		t.Fatalf("after reopen row 1 val = (%d,%v,%v), want %d", v, isNull, ok, wantRow0Val)
 	}
 	// Verify exact secondary index still finds every grp=1 row accurately.
@@ -311,4 +313,23 @@ func TestPureVRT1TablePutPatchExactIndexReplayAndVRS1(t *testing.T) {
 	if gotV, isNull, err := vrs2.ReadRowInt64(2, 0); err != nil || isNull || gotV != wantRow0Val {
 		t.Fatalf("after reopen VRS1 row 0 val = (%d,%v,%v), want %d", gotV, isNull, err, wantRow0Val)
 	}
+}
+
+// typedRowInt64 reads an integer column of a stored row: a typed tuple while
+// the row is in the journal and the overlay, its document once a checkpoint
+// has moved it to a leaf.
+func typedRowInt64(raw []byte, schema *TypedTupleSchema, col int) (int64, bool, bool) {
+	if IsTypedTuple(raw) {
+		return ReadTypedTupleInt64(raw, schema, col)
+	}
+	var row map[string]json.RawMessage
+	if json.Unmarshal(raw, &row) != nil {
+		return 0, false, false
+	}
+	value := string(row[schema.names[col]])
+	if value == "" || value == "null" {
+		return 0, true, true
+	}
+	number, err := strconv.ParseInt(value, 10, 64)
+	return number, false, err == nil
 }

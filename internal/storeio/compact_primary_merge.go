@@ -24,10 +24,16 @@ type compactPrimaryMergeScratch struct {
 	ordinal []uint16
 	first   []int32 // base shape -> its first span
 	mapped  []int32 // base shape -> builder shape, or -1
+	raw     []bool  // base shape -> whether its rows are one value with no template
 	keys    []byte
 	keyEnds []uint32
 	rawDocs []byte
 	rawEnds []uint32
+
+	keep     bool                // see SetKeepCodecs
+	columns  []compactStreamView // the stored columns, while a merge takes them over
+	from     *CompactPrimaryStripeView
+	integers []int64
 }
 
 // CanMergeCompactPrimaryStripe reports whether MergeCompactPrimaryStripe can
@@ -54,7 +60,8 @@ func MergeCompactPrimaryStripe(
 	if !CanMergeCompactPrimaryStripe(base, builder) {
 		return nil, 0, fmt.Errorf("%w: compact merge input", ErrInvalidWrite)
 	}
-	if err := builder.loadMerge(base, changes, maxRows); err != nil {
+	defer func() { builder.merge.columns, builder.merge.from = builder.merge.columns[:0], nil }()
+	if err := builder.loadMerge(base, header, changes, maxRows); err != nil {
 		return nil, len(builder.merge.source), err
 	}
 	rows = len(builder.records)
@@ -68,7 +75,9 @@ func MergeCompactPrimaryStripe(
 
 // loadMerge fills the builder with the rows of base after changes, as extract
 // would from their documents.
-func (b *UnifiedPrimaryLeafBuilder) loadMerge(base *CompactPrimaryStripeView, changes []CompactPrimaryChange, maxRows int) error {
+func (b *UnifiedPrimaryLeafBuilder) loadMerge(
+	base *CompactPrimaryStripeView, header CommonPrimaryLeafHeader, changes []CompactPrimaryChange, maxRows int,
+) error {
 	m := &b.merge
 	if err := m.order(base, changes); err != nil {
 		return err
@@ -81,39 +90,19 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(base *CompactPrimaryStripeView, ch
 	b.heap = b.heap[:0]
 	b.rows = slices.Grow(b.rows[:0], len(m.source))[:0]
 	b.shapes = b.shapes[:0]
+	if b.beginColumns(base, header) {
+		if kept, err := b.loadColumns(base); kept || err != nil {
+			m.from = base
+			return err
+		}
+		m.columns = m.columns[:0]
+		b.heap, b.rows, b.shapes = b.heap[:0], b.rows[:0], b.shapes[:0]
+	}
 	if base.hasUnion {
 		return b.loadMergeUnion(base, m)
 	}
 	if err := b.decodeMergeColumns(base); err != nil {
 		return err
-	}
-	hasRaw := false
-	if !b.opaqueValues {
-		for shape := range base.shapeCount {
-			if entry, ok := base.shapeEntry(shape); ok && entry.template.holes == 1 && len(entry.template.static) == 0 {
-				hasRaw = true
-				break
-			}
-		}
-	}
-	var rawBuf []byte
-	var rawSlices [][]byte
-	if hasRaw {
-		rawSlices = make([][]byte, len(m.source))
-		for at, source := range m.source {
-			if source < 0 || base.IsOverflow(int(source)) {
-				continue
-			}
-			stored := int(m.shapeOf[source])
-			entry, ok := base.shapeEntry(stored)
-			if !ok || entry.template.holes != 1 || len(entry.template.static) != 0 {
-				continue
-			}
-			span := b.spans[int(m.first[stored])+int(m.ordinal[source])]
-			start := len(rawBuf)
-			rawBuf = append(rawBuf, b.heap[span.Start:span.End]...)
-			rawSlices[at] = rawBuf[start:]
-		}
 	}
 	for at, source := range m.source {
 		if source < 0 {
@@ -126,14 +115,17 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(base *CompactPrimaryStripeView, ch
 			b.rows = append(b.rows, unifiedPrimaryLeafRow{heapOff: -1, shape: -1})
 			continue
 		}
-		if hasRaw && rawSlices[at] != nil {
-			b.records[at].Value.Inline = rawSlices[at]
+		stored := int(m.shapeOf[source])
+		if m.raw[stored] {
+			// The row is its only value. Growing the heap leaves the bytes of
+			// this slice as they are.
+			span := b.spans[int(m.first[stored])+int(m.ordinal[source])]
+			b.records[at].Value.Inline = b.heap[span.Start:span.End:span.End]
 			if err := b.extractRow(at, len(m.source)); err != nil {
 				return err
 			}
 			continue
 		}
-		stored := int(m.shapeOf[source])
 		if m.mapped[stored] < 0 {
 			if err := b.adoptShape(base, stored, at); err != nil {
 				return err
@@ -148,7 +140,7 @@ func (b *UnifiedPrimaryLeafBuilder) loadMerge(base *CompactPrimaryStripeView, ch
 	}
 	// The spans of a stored row address the whole heap, which stops growing here.
 	for at, source := range m.source {
-		if source >= 0 && b.rows[at].shape >= 0 && (!hasRaw || rawSlices[at] == nil) {
+		if source >= 0 && b.rows[at].shape >= 0 && !m.raw[m.shapeOf[source]] {
 			b.rows[at].length = int32(len(b.heap))
 		}
 	}
@@ -299,6 +291,7 @@ func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumns(base *CompactPrimaryStrip
 	m := &b.merge
 	m.first = slices.Grow(m.first[:0], base.shapeCount)[:base.shapeCount]
 	m.mapped = slices.Grow(m.mapped[:0], base.shapeCount)[:base.shapeCount]
+	m.raw = slices.Grow(m.raw[:0], base.shapeCount)[:base.shapeCount]
 	m.shapeOf = slices.Grow(m.shapeOf[:0], base.rows)[:base.rows]
 	m.ordinal = slices.Grow(m.ordinal[:0], base.rows)[:base.rows]
 	total := 0
@@ -308,6 +301,7 @@ func (b *UnifiedPrimaryLeafBuilder) decodeMergeColumns(base *CompactPrimaryStrip
 			return ErrCommonPrimaryLeafCorrupt
 		}
 		m.first[shape], m.mapped[shape] = int32(total), 0
+		m.raw[shape] = !b.opaqueValues && entry.template.holes == 1 && len(entry.template.static) == 0
 		total += entry.rows * entry.template.holes
 	}
 	for row := range base.rows {

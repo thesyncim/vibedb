@@ -187,6 +187,9 @@ type DMLStatement struct {
 	// object key, including quotes and encoding/json-compatible escaping. It is
 	// compiled once so row execution never rescans immutable SQL identifiers.
 	insertFlatKeyJSONBytes uint64
+	// insertExpressions holds the plans of computed VALUES. See
+	// InsertRowExpressions.
+	insertExpressions map[*sqlast.InsertRow]*InsertRowExpressions
 	// all marks a DELETE written without a WHERE, which acts on every document.
 	// It is distinct from "filter is nil" so that no code path can arrive at
 	// "every document" by failing to look at one pointer.
@@ -1387,6 +1390,11 @@ func (d *DMLStatement) Release() {
 		*d.assignmentExpressions = assignmentProjection{}
 	}
 	d.scan.Release()
+	for _, expressions := range d.insertExpressions {
+		if expressions != nil {
+			expressions.Release()
+		}
+	}
 	*d = DMLStatement{}
 }
 
