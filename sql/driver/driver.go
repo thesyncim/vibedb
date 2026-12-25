@@ -317,6 +317,7 @@ type conn struct {
 	requestCancel    contextCancelScope
 	memory           *memoryConnector
 	turn             writeTurn
+	warmKey          []byte
 	db               *database
 	exec             query.Exec
 	args             []any

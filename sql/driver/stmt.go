@@ -46,6 +46,7 @@ type stmt struct {
 	projection         *columnProjection
 	pointPath          string
 	pointCandidate     bool
+	rowKeys            rowKeys
 	pointProjSc        *durable.PointFieldScratch
 	pointProjVals      [8]durable.PointFieldValue
 	vrs1Cache          *stmtVRS1Cache
@@ -332,7 +333,7 @@ func (s *stmt) Close() error {
 		s.conn.temps.spareProjection = p
 	}
 	s.projection = nil
-	s.pointPath = ""
+	s.pointPath, s.rowKeys = "", rowKeys{}
 	s.pointCandidate = false
 	s.primaryRange = nil
 	s.primaryPoint = false

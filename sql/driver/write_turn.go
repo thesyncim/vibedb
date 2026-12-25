@@ -10,6 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Statements that change a few rows hold the database's lock for less time than
@@ -22,6 +23,9 @@ import (
 // writeTurnsFor bounds how long one statement keeps running the turns of
 // others, whose results and its own wait until it stops.
 const writeTurnsFor = 500 * time.Microsecond
+
+// writeTurnRows is the most rows of an INSERT that runs for another client.
+const writeTurnRows = 16
 
 // writeTurnPoll is how often a queued statement looks for a cancellation that
 // has no channel. Its turn wakes it at once.
@@ -156,6 +160,7 @@ func (d *database) runTurn(t *writeTurn) (res sqldriver.Result, trigger bool, er
 		t.ctx, t.statement, t.args, t.prepared, t.returning, t.cursor = nil, nil, nil, nil, nil, nil
 		t.res, t.err, t.trigger, t.panicked = nil, nil, false, nil
 	}()
+	t.conn.warmRows(t)
 	signal := turnLead
 	if !d.turns.join(t) {
 		if signal, err = d.awaitTurn(t); err != nil {
@@ -176,6 +181,86 @@ func (d *database) runTurn(t *writeTurn) (res sqldriver.Result, trigger bool, er
 		panic(t.panicked)
 	}
 	return t.res, t.trigger, t.err
+}
+
+// rowKeys tells which operands of a prepared statement are the keys of its rows.
+type rowKeys struct {
+	table  *durable.Table
+	column int // of the key in an INSERT, or -1 if warmRows can't tell
+}
+
+// learnRowKeysLocked fills in s.rowKeys, which the next execution reads before
+// it has the lock. The table may be another one by then, or closed.
+func (s *stmt) learnRowKeysLocked(statement *query.DMLStatement, t *table) {
+	s.rowKeys = rowKeys{t.collection, -1}
+	if !s.serialMutationSafe || t.isColumnar() || len(t.primaries) > 1 {
+		return
+	}
+	tree := statement.Tree()
+	switch tree.Kind {
+	case sqlast.KindInsert:
+		for i, column := range tree.Insert.Columns {
+			if column.IsPointer(t.meta.PrimaryKey) {
+				s.rowKeys.column = i
+			}
+		}
+	case sqlast.KindUpdate, sqlast.KindDelete:
+		if s.pointCandidate && s.pointPath == t.rowKeyPath() {
+			s.rowKeys.column = 0
+		}
+	}
+}
+
+// warmRows loads the leaves that t's rows belong to, before t waits for the
+// lock. Loading one takes longer than the rest of a small statement, and the
+// clients that wait can do it at the same time.
+func (c *conn) warmRows(t *writeTurn) {
+	if t.prepared == nil || t.prepared.rowKeys.table == nil || t.prepared.rowKeys.column < 0 {
+		return
+	}
+	keys := t.prepared.rowKeys
+	tree := t.statement.Tree()
+	switch tree.Kind {
+	case sqlast.KindInsert:
+		if len(tree.Insert.Rows) > writeTurnRows {
+			return
+		}
+		for i := range tree.Insert.Rows {
+			row := &tree.Insert.Rows[i]
+			if keys.column < len(row.Values) && (row.Exprs == nil || row.Exprs[keys.column] == nil) {
+				c.warmRow(keys.table, &row.Values[keys.column], t.args)
+			}
+		}
+	case sqlast.KindUpdate:
+		c.warmWhere(keys.table, tree.Update.Filter.Where, t.args)
+	case sqlast.KindDelete:
+		c.warmWhere(keys.table, tree.Delete.Filter.Where, t.args)
+	}
+}
+
+func (c *conn) warmWhere(table *durable.Table, where *sqlast.Expr, args []any) {
+	if where != nil && where.Kind == sqlast.ExprCompare && where.RightPath == nil {
+		c.warmRow(table, &where.Value, args)
+	}
+}
+
+func (c *conn) warmRow(table *durable.Table, operand *sqlast.Operand, args []any) {
+	const longest = 256
+	var matchable bool
+	var err error
+	switch {
+	case operand.Kind == sqlast.OperandNumber:
+		c.warmKey, matchable, err = appendBoundedPrimaryNumber(c.warmKey[:0], byteview.Bytes(operand.Text), longest)
+	case operand.Kind == sqlast.OperandParam && operand.Ordinal < len(args) && args[operand.Ordinal] != nil:
+		if text, ok := args[operand.Ordinal].([]byte); ok {
+			c.warmKey, matchable, err = appendBoundedPrimaryString(c.warmKey[:0], text, longest)
+		} else {
+			c.warmKey, matchable, err = appendBoundedPrimaryScalarKey(c.warmKey[:0], args[operand.Ordinal], longest)
+		}
+	}
+	if matchable && err == nil {
+		table.WarmKey(c.warmKey)
+	}
 }
 
 // awaitTurn waits until t ran or is at the head of the queue.
@@ -264,13 +349,12 @@ func (t *writeTurn) wait() {
 // briefLocked reports whether the statement changes a few rows that it names,
 // so that running it for its client delays the others in the queue little.
 func (t *writeTurn) briefLocked() bool {
-	const rows = 16
 	if t.prepared == nil || !t.prepared.serialMutationSafe {
 		return false
 	}
 	tree := t.statement.Tree()
 	if tree.Kind == sqlast.KindInsert {
-		return len(tree.Insert.Rows) <= rows
+		return len(tree.Insert.Rows) <= writeTurnRows
 	}
 	table := t.conn.db.tables[t.statement.Table()]
 	return table != nil && t.prepared.pointCandidate && t.prepared.pointPath == table.rowKeyPath()
@@ -300,6 +384,9 @@ func (c *conn) changeTableLocked(t *writeTurn, held **table) (sqldriver.Result, 
 	target, ok := d.tables[statement.Table()]
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, statement.Table())
+	}
+	if t.prepared != nil && t.prepared.rowKeys.table != target.collection {
+		t.prepared.learnRowKeysLocked(statement, target)
 	}
 	if d.holdWritesLocked(statement.Table(), target) {
 		*held = target
