@@ -318,6 +318,9 @@ type tableWriteLane struct {
 	lastFlushReclaimGen     uint64
 	primaryStructuralActive bool
 	deferTopologyRecycle    bool
+	// replayingPartialFold is set while Open replays a journal over a root with
+	// StateOptionPartialFold. A root in between is as incomplete.
+	replayingPartialFold bool
 	// ramSplitFlushing keeps every root of a flush of RAM splits in memory until
 	// the last one, because only that one holds all rows of its generation.
 	ramSplitFlushing  bool

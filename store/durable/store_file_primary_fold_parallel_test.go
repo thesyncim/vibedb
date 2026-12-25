@@ -563,7 +563,7 @@ func TestFilePrimaryNativeFoldPrecomputeMatchesSerial(t *testing.T) {
 		collection.writer.Unlock()
 		t.Fatal("missing fold state")
 	}
-	if err := collection.preparePrimaryUnifiedOverlayParentsLocked(state); err != nil {
+	if err := collection.preparePrimaryUnifiedOverlayParentsLocked(state, 0); err != nil {
 		collection.writer.Unlock()
 		t.Fatal(err)
 	}

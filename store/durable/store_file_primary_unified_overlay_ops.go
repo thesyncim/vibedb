@@ -134,6 +134,7 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	}
 	c.primaryUnifiedSeen = true
 	c.recyclePrimaryUnifiedOverlayIfSafe()
+	overlay.inParts = c.canHoldRunLocked(state)
 	stripe, ok := lease.CompactPrimaryStripe(c.storeID, route.Bucket)
 	if !ok {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
@@ -344,6 +345,7 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	}
 	c.primaryUnifiedSeen = true
 	c.recyclePrimaryUnifiedOverlayIfSafe()
+	overlay.inParts = c.canHoldRunLocked(state)
 	stripe, ok := lease.CompactPrimaryStripe(c.storeID, route.Bucket)
 	if !ok {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
@@ -487,8 +489,10 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 // materializer already knows how to rewrite. The leaf handle remains the
 // durable base; the materializer detects the dirty bucket and encodes its
 // merged compact VCS1 image directly into the transaction.
+//
+// A limit other than 0 stops at the bucket whose reserved bytes reach it.
 func (c *Table) preparePrimaryUnifiedOverlayParentsLocked(
-	state *fileStoreState,
+	state *fileStoreState, limit uint64,
 ) error {
 	overlay := c.overlay()
 	if overlay == nil || !overlay.hasPending() {
@@ -509,6 +513,9 @@ func (c *Table) preparePrimaryUnifiedOverlayParentsLocked(
 	}
 	// With no previously staged parents the distinct bucket count is the
 	// exact reservation. Mixed batches can overlap and still admit per key.
+	if limit != 0 {
+		count = overlay.firstBuckets(buckets[:count], keys[:count], limit)
+	}
 	if len(c.primaryPendingParents) == 0 && !c.reservePrimaryParents(count) {
 		return storeio.ErrCheckpointRequired
 	}

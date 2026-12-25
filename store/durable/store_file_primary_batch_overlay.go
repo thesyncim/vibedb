@@ -162,6 +162,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 
 	generation := state.root.Generation + 1
 	overlay := c.overlay()
+	overlay.inParts = c.canHoldRunLocked(state)
 	if overlay.waitingBytesExceeded() {
 		return stagedPrimaryBatch{}, false, overlay.runCount != 0, nil
 	}

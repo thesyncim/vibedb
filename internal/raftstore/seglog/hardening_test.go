@@ -418,6 +418,12 @@ func TestConcurrentReclaimMaintenancePersistAndRotateRace(t *testing.T) {
 
 	close(stop)
 	wg.Wait()
+	// The goroutine may not have had a turn while segments were dead. If it
+	// did, too few are left, or its cleanup still runs and Close waits for it.
+	if err := e.ReclaimDeadPrefix(); err != nil &&
+		!errors.Is(err, errBoundsReclaimThreshold) && !errors.Is(err, errBoundsReclaimBusy) {
+		t.Fatalf("ReclaimDeadPrefix: %v", err)
+	}
 	if err := e.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
