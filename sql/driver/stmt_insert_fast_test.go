@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func TestExecSimpleInsertTemplateCacheParityAndInvalidation(t *testing.T) {
@@ -588,5 +589,69 @@ func BenchmarkSimpleInsertMultiIndexTypedBypass(b *testing.B) {
 				b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "ops/s")
 			})
 		}
+	}
+}
+
+// The wire server passes a view of its read buffer, which the next message
+// overwrites, so no cache may keep a string that points into the statement.
+func TestTryExecSimpleInsertDoesNotKeepStatementText(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct{ name, index string }{
+		{"direct", ""},
+		{"template", "CREATE INDEX t_a_lower ON t (a) WHERE id > 100"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := Open(filepath.Join(t.TempDir(), "borrowed.vdb"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			s, err := db.NewSession(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			exec := func(q string) {
+				t.Helper()
+				if _, err := s.Exec(ctx, q); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+			}
+			exec(`CREATE TABLE t (id INT PRIMARY KEY, a TEXT, b TEXT, n INT)`)
+			if tc.index != "" {
+				exec(tc.index)
+			}
+			var buf [128]byte
+			for i, q := range []string{
+				`INSERT INTO t (id, a) VALUES (1, 'a')`,
+				`INSERT INTO t (id, b) VALUES (2, 'b')`,
+				`INSERT INTO t (id, n) VALUES (3, 1)`,
+				`INSERT INTO t (id, a, b) VALUES (4, 'a', 'b')`,
+				`INSERT INTO t (id, b, a) VALUES (5, 'b', 'a')`,
+			} {
+				borrowed := byteview.String(buf[:copy(buf[:], q)])
+				if _, handled, err := s.TryExecSimpleInsert(ctx, borrowed); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				} else if !handled {
+					t.Fatalf("statement %d left the simple path", i)
+				}
+			}
+			for _, q := range []string{
+				`SELECT id FROM t WHERE a = 'a' AND b IS NULL AND n IS NULL AND id = 1`,
+				`SELECT id FROM t WHERE a IS NULL AND b = 'b' AND n IS NULL AND id = 2`,
+				`SELECT id FROM t WHERE a IS NULL AND b IS NULL AND n = 1 AND id = 3`,
+				`SELECT id FROM t WHERE a = 'a' AND b = 'b' AND id = 4`,
+				`SELECT id FROM t WHERE a = 'a' AND b = 'b' AND id = 5`,
+			} {
+				cur, err := s.Query(ctx, q)
+				if err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+				if !cur.Next() {
+					t.Errorf("no row for %s", q)
+				}
+				cur.Close()
+			}
+		})
 	}
 }

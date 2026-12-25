@@ -1431,7 +1431,7 @@ func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqld
 		if published {
 			d.mu.RLock()
 			if !d.closed && d.tables[spec.table] == t && (len(t.conflicts.clock.Active) != 0 || t.conflicts.driverArmed) {
-				drainNow = enqueuePendingConflict(d, spec.table, t, string(key), nil, 0)
+				drainNow = enqueuePendingConflict(d, t, string(key), nil, 0)
 			}
 			d.mu.RUnlock()
 		}
