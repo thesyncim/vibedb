@@ -147,6 +147,16 @@ func (r *reader) hasCompleteMessage() bool {
 	return int64(length)+1 <= int64(rem)
 }
 
+// syncFollows reports whether the next frontend message is a Sync that has
+// already arrived, without issuing any I/O.
+func (r *reader) syncFollows() bool {
+	if r == nil || r.br == nil || r.br.Buffered() < r.pending+5 {
+		return false
+	}
+	peek, err := r.br.Peek(r.pending + 5)
+	return err == nil && peek[r.pending] == msgSync && binary.BigEndian.Uint32(peek[r.pending+1:]) == 4
+}
+
 // body returns storage of exactly size bytes to read a message into.
 //
 // The split at retainedBuffer is the whole point: an ordinary message reuses

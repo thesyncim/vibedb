@@ -467,7 +467,7 @@ func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database
 	} else if len(key) > limits.MaxKeyBytes {
 		return nil, false, nil
 	}
-	found, err := t.collection.ContainsKey(key)
+	found, err := t.collection.LatestContainsKey(key)
 	if err != nil {
 		return nil, true, err
 	}
@@ -640,29 +640,6 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 	} else if len(key) > limits.MaxKeyBytes {
 		return nil, false, false, nil
 	}
-	keyStr := byteview.String(key)
-	waitCh, acquired := tryAcquireInflightKey(t, keyStr)
-	if !acquired {
-		d.mu.RUnlock()
-		select {
-		case <-waitCh:
-			return nil, false, true, nil
-		case <-ctx.Done():
-			return nil, true, false, ctx.Err()
-		}
-	}
-	col := t.collection
-	found, err := col.ContainsKey(key)
-	if err != nil {
-		d.mu.RUnlock()
-		releaseInflightKey(t, keyStr)
-		return nil, true, false, err
-	}
-	if found {
-		d.mu.RUnlock()
-		releaseInflightKey(t, keyStr)
-		return nil, true, false, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
-	}
 	nTyped := spec.nCols
 	for si := range spec.nCols {
 		lit := &spec.values[si]
@@ -688,38 +665,41 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 		}
 		nTyped++
 	}
-	before := col.Generation()
-	typedCols := c.simpleInserts.typedCols[:nTyped]
-	hasGen := plan.hasGen
-	genColPath := plan.genColPath
-	d.mu.RUnlock()
-
-	published, putErr := col.SubmitTypedInsert(key, buf, typedCols, before)
+	d.claimTable(t)
+	col := t.collection
 	drainNow := false
-	if published {
-		d.mu.RLock()
-		if !d.closed && d.tables[spec.table] == t {
+	found, err := col.LatestContainsKey(key)
+	if err == nil && found {
+		err = fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
+	}
+	if err == nil {
+		before := col.LatestGeneration()
+		_, err = col.PutWithTypedColumns(key, buf, c.simpleInserts.typedCols[:nTyped])
+		if err == nil || col.LatestGeneration() != before {
 			if !t.conflicts.recordWriteNoActiveAtomic() {
 				drainNow = enqueuePendingConflict(d, t, string(key), nil, 0)
 			}
-			if hasGen {
-				d.pgftsOnPutNewTSVLocked(spec.table, t, string(key), genColPath, tsv, buf)
+			if plan.hasGen {
+				d.pgftsOnPutNewTSVLocked(spec.table, t, string(key), plan.genColPath, tsv, buf)
 			} else {
 				d.pgftsOnPutNewTSVLocked(spec.table, t, string(key), "", nil, buf)
 			}
 		}
-		d.mu.RUnlock()
 	}
+	ack := t.releaseTable()
+	d.mu.RUnlock()
 	if drainNow {
 		d.mu.Lock()
 		d.drainPendingConflictsLocked()
 		d.mu.Unlock()
 	}
-	releaseInflightKey(t, keyStr)
-	if !published {
-		return nil, true, false, mapDurableUniqueConstraintError(putErr)
+	if ackErr := ack.Wait(); err == nil {
+		err = ackErr
 	}
-	return affectedResult(1), true, false, mapDurableUniqueConstraintError(putErr)
+	if err != nil {
+		return nil, true, false, mapDurableUniqueConstraintError(err)
+	}
+	return affectedResult(1), true, false, nil
 }
 
 // DirectInsertMaxParams bounds the inline parameter count supported by
@@ -959,9 +939,7 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 	}
 	col := t.collection
 	vrtSchema := col.TypedTupleSchema()
-	before := col.Generation()
 	hasGen := plan.hasGen
-	genColPath := plan.genColPath
 
 	docArena := sc.docArena[:0]
 	keyArena := sc.keyArena[:0]
@@ -1106,81 +1084,56 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 			Key:       kb,
 			Doc:       docArena[sc.docOff[r] : sc.docOff[r]+sc.docLen[r]],
 			TypedCols: sc.typedCols[r][:sc.typedCnt[r]],
-			Before:    before,
 		}
 	}
 
-	acquired := 0
-	releaseAll := func() {
-		for i := range acquired {
-			releaseInflightKey(t, sc.lockKeys[i])
-		}
-	}
+	db.claimTable(t)
 	for r := range k {
-		ks := sc.keyStrs[r]
-		_, gotLock := tryAcquireInflightKey(t, ks)
-		if !gotLock {
-			releaseAll()
+		found, err := col.LatestContainsKey(sc.entries[r].Key)
+		if err != nil || found {
+			ack := t.releaseTable()
 			db.mu.RUnlock()
-			return false, nil
-		}
-		sc.lockKeys[acquired] = ks
-		acquired++
-		found, cerr := col.ContainsKey(sc.entries[r].Key)
-		if cerr != nil {
-			releaseAll()
-			db.mu.RUnlock()
-			return true, cerr
-		}
-		if found {
-			releaseAll()
-			db.mu.RUnlock()
-			return false, nil
+			if ackErr := ack.Wait(); err == nil {
+				err = ackErr
+			}
+			return err != nil, err
 		}
 	}
-	db.mu.RUnlock()
-
+	before := col.LatestGeneration()
+	for r := range k {
+		sc.entries[r].Before = before
+	}
 	col.SubmitTypedInsertBatch(sc.entries[:k], sc.published[:k], sc.errs[:k])
-
 	drainNow := false
 	var firstErr error
-	db.mu.RLock()
-	if !db.closed && db.tables[ins.Table] == t {
-		for r := range k {
-			if !sc.published[r] {
-				if firstErr == nil && sc.errs[r] != nil {
-					firstErr = sc.errs[r]
-				}
-				continue
-			}
-			if !t.conflicts.recordWriteNoActiveAtomic() {
-				if enqueuePendingConflict(db, t, string(sc.entries[r].Key), nil, 0) {
-					drainNow = true
-				}
-			}
-			if hasGen {
-				db.pgftsOnPutNewTSVLocked(ins.Table, t, string(sc.entries[r].Key), genColPath, &sc.tsv[r], sc.entries[r].Doc)
-			} else {
-				db.pgftsOnPutNewTSVLocked(ins.Table, t, string(sc.entries[r].Key), "", nil, sc.entries[r].Doc)
-			}
-			outAffected[r] = 1
-		}
-	} else {
-		for r := range k {
-			if sc.published[r] {
-				outAffected[r] = 1
-			} else if firstErr == nil && sc.errs[r] != nil {
+	for r := range k {
+		if !sc.published[r] {
+			if firstErr == nil {
 				firstErr = sc.errs[r]
 			}
+			continue
 		}
+		if !t.conflicts.recordWriteNoActiveAtomic() &&
+			enqueuePendingConflict(db, t, string(sc.entries[r].Key), nil, 0) {
+			drainNow = true
+		}
+		if plan.hasGen {
+			db.pgftsOnPutNewTSVLocked(ins.Table, t, string(sc.entries[r].Key), plan.genColPath, &sc.tsv[r], sc.entries[r].Doc)
+		} else {
+			db.pgftsOnPutNewTSVLocked(ins.Table, t, string(sc.entries[r].Key), "", nil, sc.entries[r].Doc)
+		}
+		outAffected[r] = 1
 	}
+	ack := t.releaseTable()
 	db.mu.RUnlock()
 	if drainNow {
 		db.mu.Lock()
 		db.drainPendingConflictsLocked()
 		db.mu.Unlock()
 	}
-	releaseAll()
+	if ackErr := ack.Wait(); firstErr == nil {
+		firstErr = ackErr
+	}
 	if firstErr != nil {
 		return true, mapDurableUniqueConstraintError(firstErr)
 	}

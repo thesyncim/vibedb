@@ -766,6 +766,12 @@ func (s *session) defaultTransactionMode() transactionMode {
 	}
 }
 
+// autocommits reports whether one statement on its own does what it would do in
+// a transaction of this mode.
+func (m transactionMode) autocommits() bool {
+	return m.isolation == sqldriver.IsolationReadCommitted && !m.readOnly
+}
+
 // beginImplicitTransaction opens the implicit transaction around a Query
 // message or an extended-protocol batch, with the session's default modes
 // as PostgreSQL gives every transaction BEGIN does not describe.

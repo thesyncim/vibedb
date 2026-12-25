@@ -465,6 +465,9 @@ func (c *Table) deletePrimary(
 	if failure := c.PersistenceError(); failure != nil {
 		return false, failure
 	}
+	if err := c.settleUnheldLocked(); err != nil {
+		return false, err
+	}
 	if len(key) == 0 ||
 		len(key) > c.options.MaxKeyBytes ||
 		len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {

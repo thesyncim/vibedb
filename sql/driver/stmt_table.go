@@ -550,7 +550,7 @@ func (a *fileAccess) Get(ctx context.Context, keys [][]byte, dst *tableaccess.Ro
 	// A single row needs no consistent cut.
 	single := len(keys) == 1 && !t.collection.SnapshotLagExceeded()
 	if !single {
-		if err := t.collection.SnapshotLiveInto(&c.insertSnapshot); err != nil {
+		if err := t.collection.SnapshotLatestInto(&c.insertSnapshot); err != nil {
 			return err
 		}
 		defer c.insertSnapshot.Close()
@@ -569,7 +569,7 @@ func (a *fileAccess) Get(ctx context.Context, keys [][]byte, dst *tableaccess.Ro
 		case columnar:
 			a.raw, found[i], err = getColumnarRowJSONFromTable(a.raw[:0], t.collection, key)
 		default:
-			a.raw, found[i], err = t.collection.AppendDocument(a.raw[:0], key)
+			a.raw, found[i], err = t.collection.LatestAppendDocument(a.raw[:0], key)
 		}
 		if err != nil {
 			return err
@@ -598,7 +598,7 @@ func (a *fileAccess) Exists(ctx context.Context, keys [][]byte, found []bool) er
 		if columnar {
 			found[i], err = hasColumnarKeyInTable(collection, key)
 		} else {
-			found[i], err = collection.ContainsKey(key)
+			found[i], err = collection.LatestContainsKey(key)
 		}
 		if err != nil {
 			return err
@@ -707,7 +707,7 @@ func (a *fileAccess) Commit(ctx context.Context) error {
 	}
 	var err error
 	if len(a.removed) != 0 {
-		before := t.collection.Generation()
+		before := t.collection.LatestGeneration()
 		_, err = deleteKeysAtomicForTable(t, a.removed)
 		if collectionMutationPublished(t.collection, before, err) {
 			t.conflicts.recordKeys(a.removed)
@@ -723,7 +723,7 @@ func (a *fileAccess) Commit(ctx context.Context) error {
 			return err
 		}
 	} else {
-		before := t.collection.Generation()
+		before := t.collection.LatestGeneration()
 		err = a.put()
 		if !collectionMutationPublished(t.collection, before, err) {
 			return err
@@ -744,7 +744,7 @@ func (d *database) storeRowsLocked(name string, t *table, rows []seedDocument) e
 			return err
 		}
 	} else {
-		before := t.collection.Generation()
+		before := t.collection.LatestGeneration()
 		err = putSeedsAtomicForTable(t, rows)
 		if !collectionMutationPublished(t.collection, before, err) {
 			return err

@@ -207,6 +207,9 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 		c.primaryUnifiedOverlay == nil {
 		return false, false, nil
 	}
+	if err := c.settleUnheldLocked(); err != nil {
+		return false, false, err
+	}
 	if len(c.primaryPendingParents) != 0 {
 		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
 			return false, false, err
@@ -393,20 +396,22 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 		return false, false, nil
 	}
 	c.logRowChange(false, generation, key, newDoc)
-	if err := c.journalRecordBeforePublishLocked(
-		recKind, generation, key, recVal,
-	); err != nil {
+	var held heldWrite
+	if cut, ok := c.heldCut(c.state.Load(), generation, state.root.DocumentCount); ok {
+		held, err = c.journalHeldLocked(cut, recKind, generation, key, recVal)
+	} else {
+		err = c.journalRecordBeforePublishLocked(recKind, generation, key, recVal)
+	}
+	if err != nil {
 		return false, false, err
 	}
 	nextRoot := state.root
 	nextRoot.Generation = generation
-	nextState, cut := c.prepareOverlayPublication(state, nextRoot)
 
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	overlay.publish(prepared)
-	router.AdvanceGeneration(generation)
-	c.publishOverlayState(nextState, cut, generation)
+	c.publishOverlayMutationLocked(held, 1, state, nextRoot)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
 	return true, true, nil
@@ -822,7 +827,7 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 ) {
 	if c.closed || c.PersistenceError() != nil || c.onlineIndexBuild.Load() ||
 		!c.syncJournalLane() || c.journal == nil || c.journalReplaying || c.journalBypass ||
-		c.primaryUnifiedOverlay == nil {
+		c.primaryUnifiedOverlay == nil || c.settleUnheldLocked() != nil {
 		return
 	}
 	if len(c.primaryPendingParents) != 0 {
@@ -1252,7 +1257,14 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 		failStaged(nil)
 		return
 	}
-	if err := c.journalBatchBeforePublishLocked(generation); err != nil {
+	var held heldWrite
+	var err error
+	if cut, ok := c.heldCut(c.state.Load(), generation, state.root.DocumentCount); ok {
+		held, err = c.journalHeldBatchLocked(cut, generation)
+	} else {
+		err = c.journalBatchBeforePublishLocked(generation)
+	}
+	if err != nil {
 		overlay.abortBatch(&prepared)
 		failStaged(err)
 		return
@@ -1263,13 +1275,11 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 	}
 	nextRoot := state.root
 	nextRoot.Generation = generation
-	nextState, cut := c.prepareOverlayPublication(state, nextRoot)
 
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	overlay.publishBatch(&prepared)
-	router.AdvanceGeneration(generation)
-	c.publishOverlayState(nextState, cut, generation)
+	c.publishOverlayMutationLocked(held, uint64(len(c.batchOverlayMutations)), state, nextRoot)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
 }

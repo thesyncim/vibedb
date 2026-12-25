@@ -954,6 +954,13 @@ func (s *session) beforeExtendedExecute(stmt *prepared) error {
 		}
 		standalone = true
 	}
+	// A lone write is its whole implicit transaction, so it commits by itself,
+	// as in a simple Query, and shares its sync with other sessions.
+	if (kind == sqlast.KindInsert || kind == sqlast.KindUpdate || kind == sqlast.KindDelete) &&
+		!stmt.runtime.ReturnsRows() && !s.extendedSQL && s.sql.State() == sqldriver.SessionIdle && s.r.syncFollows() &&
+		s.defaultTransactionMode().autocommits() {
+		standalone = true
+	}
 	if standalone {
 		if s.extendedSQL {
 			return newError(sqlstateFeatureNotSupported,

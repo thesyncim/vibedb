@@ -133,7 +133,7 @@ func (c *Table) finishRecoveryJournalRecycleLocked(
 	// this recycle, so any group-commit waiter parked on an earlier ticket is now
 	// durable via the root and must complete without waiting for a sync of the
 	// records the recycle just discarded.
-	c.journalGroup.recycleAdvance()
+	c.journalGroup.recycleAdvance(c)
 	return nil
 }
 
@@ -417,6 +417,7 @@ func (c *Table) syncBeforePublishLocked(before, mutations uint64) error {
 		return c.poisonJournalCommitOutcomeUnknown(err)
 	}
 	syncNS := uint64(time.Since(started))
+	c.heldSyncedLocked()
 	if recoveryJournalPostSyncHook != nil {
 		recoveryJournalPostSyncHook()
 	}

@@ -697,7 +697,7 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 			return nil, nil
 		}
 		s := new(durable.Snapshot)
-		if err := pt.collection.SnapshotLiveInto(s); err != nil {
+		if err := pt.collection.SnapshotLatestInto(s); err != nil {
 			return nil, err
 		}
 		snaps.set(name, s)

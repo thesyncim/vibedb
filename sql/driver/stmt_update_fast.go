@@ -2,8 +2,8 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"math"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -11,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -133,88 +132,57 @@ func (p *Prepared) ExecDirectPGv3Int64(
 	}
 
 	tableName := upd.Table
-	var tbl *table
-	var col *durable.Table
-	var pkKey []byte
-	var keyStr string
-	var fieldKey []byte
-	var op durable.FieldDeltaOp
-	var operand int64
-	for {
-		db.mu.RLock()
-		if db.closed || db.catalogNeedsSettleLocked() {
-			db.mu.RUnlock()
-			return 0, false, nil
-		}
-		tbl = db.tables[tableName]
-		if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
-			db.mu.RUnlock()
-			return 0, false, nil
-		}
-		if db.hasReferencingForeignKeysLocked(tableName) ||
-			(db.rangeIdx != nil && db.rangeIdx.hasExcludes(tableName)) {
-			db.mu.RUnlock()
-			return 0, false, nil
-		}
-		epoch := db.layoutEpoch.Load()
-		entry, cached := fastIntUpdateCache.lookup(tableName, targetCol, tbl.meta, epoch, tbl)
-		if !cached {
-			var ok bool
-			entry, ok = validateFastIntUpdateCol(tableName, targetCol, tbl, epoch)
-			if !ok {
-				db.mu.RUnlock()
-				return 0, false, nil
-			}
-			fastIntUpdateCache.store(entry)
-		}
-		var pkParamIdx int
+	db.mu.RLock()
+	if db.closed || db.catalogNeedsSettleLocked() {
+		db.mu.RUnlock()
+		return 0, false, nil
+	}
+	tbl := db.tables[tableName]
+	if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
+		db.mu.RUnlock()
+		return 0, false, nil
+	}
+	if db.hasReferencingForeignKeysLocked(tableName) ||
+		(db.rangeIdx != nil && db.rangeIdx.hasExcludes(tableName)) {
+		db.mu.RUnlock()
+		return 0, false, nil
+	}
+	epoch := db.layoutEpoch.Load()
+	entry, cached := fastIntUpdateCache.lookup(tableName, targetCol, tbl.meta, epoch, tbl)
+	if !cached {
 		var ok bool
-		op, pkParamIdx, operand, ok = matchFastIntUpdateOperands(upd, assign, entry, params, paramCount)
+		entry, ok = validateFastIntUpdateCol(tableName, targetCol, tbl, epoch)
 		if !ok {
 			db.mu.RUnlock()
 			return 0, false, nil
 		}
-		pkKey = orderedkey.AppendInt64Ascending(c.pointKeyRaw[:0], params[pkParamIdx])
-		c.pointKeyRaw = pkKey
-		if len(pkKey) == 0 {
-			db.mu.RUnlock()
-			return 0, false, nil
-		}
-		keyStr = byteview.String(pkKey)
-		waitCh, acquired := tryAcquireInflightKey(tbl, keyStr)
-		if !acquired {
-			db.mu.RUnlock()
-			if ctx != nil {
-				select {
-				case <-waitCh:
-				case <-ctx.Done():
-					return 0, false, ctx.Err()
-				}
-			} else {
-				<-waitCh
-			}
-			continue
-		}
-		col = tbl.collection
-		fieldKey = entry.fieldKey
-		db.mu.RUnlock()
-		break
+		fastIntUpdateCache.store(entry)
 	}
-	h, updated, derr := col.UpdateJSONIntFieldDirect(pkKey, fieldKey, op, operand)
-	drainNow := false
-	if h && updated && derr == nil {
-		db.mu.RLock()
-		if !db.closed && db.tables[tableName] == tbl && !tbl.conflicts.recordWriteNoActiveAtomic() {
-			drainNow = enqueuePendingConflict(db, tbl, string(pkKey), nil, 0)
-		}
+	op, pkParamIdx, operand, ok := matchFastIntUpdateOperands(upd, assign, entry, params, paramCount)
+	if !ok {
 		db.mu.RUnlock()
+		return 0, false, nil
 	}
+	pkKey := orderedkey.AppendInt64Ascending(c.pointKeyRaw[:0], params[pkParamIdx])
+	c.pointKeyRaw = pkKey
+	if len(pkKey) == 0 {
+		db.mu.RUnlock()
+		return 0, false, nil
+	}
+	db.claimTable(tbl)
+	h, updated, derr := tbl.collection.UpdateJSONIntFieldDirect(pkKey, entry.fieldKey, op, operand)
+	drainNow := h && updated && derr == nil && !tbl.conflicts.recordWriteNoActiveAtomic() &&
+		enqueuePendingConflict(db, tbl, string(pkKey), nil, 0)
+	ack := tbl.releaseTable()
+	db.mu.RUnlock()
 	if drainNow {
 		db.mu.Lock()
 		db.drainPendingConflictsLocked()
 		db.mu.Unlock()
 	}
-	releaseInflightKey(tbl, keyStr)
+	if ackErr := ack.Wait(); derr == nil {
+		derr = ackErr
+	}
 	if !h || derr != nil {
 		return 0, false, derr
 	}
@@ -295,155 +263,99 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 
 	const inlineCap = 16
 	var (
-		scratch     *fastIntUpdateBatchScratch
-		ops         []durable.FieldDeltaBatchOp
-		keyStrs     []string
-		lockKeys    []string
-		tbl         *table
-		col         *durable.Table
-		acquiredCnt int
+		scratch *fastIntUpdateBatchScratch
+		ops     []durable.FieldDeltaBatchOp
 	)
 	if k <= inlineCap {
 		scratch = fastIntUpdateBatchPool.Get().(*fastIntUpdateBatchScratch)
 		defer func() {
 			clear(scratch.ops[:k])
-			clear(scratch.keyStrs[:k])
-			clear(scratch.lockKeys[:k])
 			fastIntUpdateBatchPool.Put(scratch)
 		}()
 		ops = scratch.ops[:k]
-		keyStrs = scratch.keyStrs[:k]
-		lockKeys = scratch.lockKeys[:0]
 	} else {
 		ops = make([]durable.FieldDeltaBatchOp, k)
-		keyStrs = make([]string, k)
-		lockKeys = make([]string, 0, k)
 	}
 
 	var extraKeys [][]byte
-	for {
-		lockKeys = lockKeys[:0]
-		acquiredCnt = 0
-		db.mu.RLock()
-		if db.closed || db.catalogNeedsSettleLocked() {
-			db.mu.RUnlock()
-			return false, nil
-		}
-		tbl = db.tables[tableName]
-		if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
-			db.mu.RUnlock()
-			return false, nil
-		}
-		if db.hasReferencingForeignKeysLocked(tableName) ||
-			(db.rangeIdx != nil && db.rangeIdx.hasExcludes(tableName)) {
-			db.mu.RUnlock()
-			return false, nil
-		}
-		epoch := db.layoutEpoch.Load()
-		entry, cached := fastIntUpdateCache.lookup(tableName, targetCol, tbl.meta, epoch, tbl)
-		if !cached {
-			var ok bool
-			entry, ok = validateFastIntUpdateCol(tableName, targetCol, tbl, epoch)
-			if !ok {
-				db.mu.RUnlock()
-				return false, nil
-			}
-			fastIntUpdateCache.store(entry)
-		}
-		for i := range k {
-			op, pkParamIdx, operand, ok := matchFastIntUpdateOperands(upd, assign, entry, params[i], paramCount)
-			if !ok {
-				db.mu.RUnlock()
-				return false, nil
-			}
-			var pkKey []byte
-			if i < inlineCap {
-				pkKey = orderedkey.AppendInt64Ascending(scratch.keys[i][:0], params[i][pkParamIdx])
-			} else {
-				if extraKeys == nil {
-					extraKeys = make([][]byte, k-inlineCap)
-				}
-				pkKey = orderedkey.AppendInt64Ascending(extraKeys[i-inlineCap][:0], params[i][pkParamIdx])
-				extraKeys[i-inlineCap] = pkKey
-			}
-			if len(pkKey) == 0 {
-				db.mu.RUnlock()
-				return false, nil
-			}
-			ks := byteview.String(pkKey)
-			ops[i] = durable.FieldDeltaBatchOp{
-				Key:      pkKey,
-				FieldKey: entry.fieldKey,
-				Op:       op,
-				Operand:  operand,
-			}
-			keyStrs[i] = ks
-			lockKeys = append(lockKeys, ks)
-		}
-		// Acquire unique keys in ascending order so concurrent batches cannot deadlock.
-		slices.Sort(lockKeys)
-		var waitCh <-chan struct{}
-		for i := range lockKeys {
-			if i > 0 && lockKeys[i] == lockKeys[i-1] {
-				continue
-			}
-			w, ok := tryAcquireInflightKey(tbl, lockKeys[i])
-			if !ok {
-				waitCh = w
-				break
-			}
-			lockKeys[acquiredCnt] = lockKeys[i]
-			acquiredCnt++
-		}
-		if waitCh != nil {
-			for j := acquiredCnt - 1; j >= 0; j-- {
-				releaseInflightKey(tbl, lockKeys[j])
-			}
-			db.mu.RUnlock()
-			if ctx != nil {
-				select {
-				case <-waitCh:
-				case <-ctx.Done():
-					return false, ctx.Err()
-				}
-			} else {
-				<-waitCh
-			}
-			continue
-		}
-		col = tbl.collection
+	db.mu.RLock()
+	if db.closed || db.catalogNeedsSettleLocked() {
 		db.mu.RUnlock()
-		break
+		return false, nil
 	}
-
-	batchErr := col.UpdateJSONIntFieldDirectBatch(ops)
+	tbl := db.tables[tableName]
+	if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
+		db.mu.RUnlock()
+		return false, nil
+	}
+	if db.hasReferencingForeignKeysLocked(tableName) ||
+		(db.rangeIdx != nil && db.rangeIdx.hasExcludes(tableName)) {
+		db.mu.RUnlock()
+		return false, nil
+	}
+	epoch := db.layoutEpoch.Load()
+	entry, cached := fastIntUpdateCache.lookup(tableName, targetCol, tbl.meta, epoch, tbl)
+	if !cached {
+		var ok bool
+		entry, ok = validateFastIntUpdateCol(tableName, targetCol, tbl, epoch)
+		if !ok {
+			db.mu.RUnlock()
+			return false, nil
+		}
+		fastIntUpdateCache.store(entry)
+	}
+	for i := range k {
+		op, pkParamIdx, operand, ok := matchFastIntUpdateOperands(upd, assign, entry, params[i], paramCount)
+		if !ok {
+			db.mu.RUnlock()
+			return false, nil
+		}
+		var pkKey []byte
+		if i < inlineCap {
+			pkKey = orderedkey.AppendInt64Ascending(scratch.keys[i][:0], params[i][pkParamIdx])
+		} else {
+			if extraKeys == nil {
+				extraKeys = make([][]byte, k-inlineCap)
+			}
+			pkKey = orderedkey.AppendInt64Ascending(extraKeys[i-inlineCap][:0], params[i][pkParamIdx])
+			extraKeys[i-inlineCap] = pkKey
+		}
+		if len(pkKey) == 0 {
+			db.mu.RUnlock()
+			return false, nil
+		}
+		ops[i] = durable.FieldDeltaBatchOp{
+			Key:      pkKey,
+			FieldKey: entry.fieldKey,
+			Op:       op,
+			Operand:  operand,
+		}
+	}
+	db.claimTable(tbl)
+	batchErr := tbl.collection.UpdateJSONIntFieldDirectBatch(ops)
 	drainNow := false
 	anyHandled := false
 	anyUnhandled := false
-	db.mu.RLock()
-	active := !db.closed && db.tables[tableName] == tbl
 	for i := range k {
-		if ops[i].Handled {
-			anyHandled = true
-			if ops[i].Updated && ops[i].Err == nil && active {
-				if !tbl.conflicts.recordWriteNoActiveAtomic() {
-					if enqueuePendingConflict(db, tbl, string(ops[i].Key), nil, 0) {
-						drainNow = true
-					}
-				}
-			}
-		} else {
+		if !ops[i].Handled {
 			anyUnhandled = true
+			continue
+		}
+		anyHandled = true
+		if ops[i].Updated && ops[i].Err == nil && !tbl.conflicts.recordWriteNoActiveAtomic() &&
+			enqueuePendingConflict(db, tbl, string(ops[i].Key), nil, 0) {
+			drainNow = true
 		}
 	}
+	ack := tbl.releaseTable()
 	db.mu.RUnlock()
 	if drainNow {
 		db.mu.Lock()
 		db.drainPendingConflictsLocked()
 		db.mu.Unlock()
 	}
-	for j := acquiredCnt - 1; j >= 0; j-- {
-		releaseInflightKey(tbl, lockKeys[j])
+	if err := ack.Wait(); err != nil {
+		return false, errors.Join(batchErr, err)
 	}
 
 	if !anyHandled {
@@ -483,10 +395,8 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 }
 
 type fastIntUpdateBatchScratch struct {
-	ops      [16]durable.FieldDeltaBatchOp
-	keys     [16][32]byte
-	keyStrs  [16]string
-	lockKeys [16]string
+	ops  [16]durable.FieldDeltaBatchOp
+	keys [16][32]byte
 }
 
 var fastIntUpdateBatchPool = sync.Pool{

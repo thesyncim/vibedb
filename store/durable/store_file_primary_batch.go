@@ -149,6 +149,7 @@ type stagedPrimaryBatch struct {
 	tailSplit       *primaryTailSplitStage
 	ramSplit        *multiBucketRAMSplitStage
 	syncOverlay     bool
+	held            heldWrite
 	columnarCut     bool
 	live            bool
 }
@@ -270,7 +271,7 @@ func (c *Table) updatePrimaryBatchWithHandle(
 		return err
 	}
 	if len(batch.entries) == 0 {
-		return nil
+		return c.settleUnheldLocked()
 	}
 	if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
 		return err
@@ -326,15 +327,21 @@ func (c *Table) applyPrimaryBatch(batch *WriteBatch) (published bool, ticket uin
 		return false, 0, err
 	}
 	if !staged.live {
-		return false, 0, nil
+		return false, 0, c.settleUnheldLocked()
+	}
+	if staged.syncOverlay && staged.preparedOverlay.live && staged.tailSplit == nil && staged.ramSplit == nil {
+		staged.held.cut, _ = c.heldCut(staged.state, staged.generation, staged.overlayCount)
 	}
 	// Point of no return for the sync lane: every fallible prepare has
 	// succeeded and every leaf frame is admitted dirty but not yet
 	// reader-visible. One kind-3 batch record covers the whole group with one
 	// sync; a device failure poisons and publishes nothing.
-	if err := c.journalBatchBeforePublishLocked(
-		staged.generation,
-	); err != nil {
+	if staged.held.cut != 0 {
+		staged.held, err = c.journalHeldBatchLocked(staged.held.cut, staged.generation)
+	} else {
+		err = c.journalBatchBeforePublishLocked(staged.generation)
+	}
+	if err != nil {
 		c.unwindStagedPrimaryBatch(&staged)
 		return false, 0, err
 	}
@@ -429,6 +436,9 @@ func (c *Table) stagePrimaryBatchLocked(
 // the transaction's joint snapshot gates. Group checkpoints own a different
 // recovery boundary and continue to stage against their physical roots.
 func (c *Table) stageTxnParticipantLocked(batch *WriteBatch) (stagedPrimaryBatch, error) {
+	if err := c.settleHeldLocked(); err != nil {
+		return stagedPrimaryBatch{}, err
+	}
 	c.maybePreGrowAdaptiveJournalLocked()
 	if c.checkpointGroup.Load() == nil && c.useSyncPointCut() {
 		if err := c.ensurePrimaryExactHydratedLocked(); err != nil {

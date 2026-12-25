@@ -208,7 +208,7 @@ func (c *conn) matchingKeysLocked(
 			if t.isColumnar() {
 				found, err = hasColumnarKeyInTable(t.collection, byteview.Bytes(key))
 			} else {
-				found, err = t.collection.ContainsKey(byteview.Bytes(key))
+				found, err = t.collection.LatestContainsKey(byteview.Bytes(key))
 			}
 			if err != nil {
 				return nil, err
@@ -269,7 +269,7 @@ func (c *conn) matchingKeysLocked(
 		c.matchKeys = keys
 		return keys, nil
 	}
-	snapshot := t.collection.SnapshotLiveInto
+	snapshot := t.collection.SnapshotLatestInto
 	if statement.UsesFullText() {
 		snapshot = t.collection.SnapshotInto // the text index covers folded leaves
 	}

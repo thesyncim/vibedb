@@ -21,7 +21,6 @@ import (
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func init() {
@@ -1404,51 +1403,30 @@ func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqld
 			return nil, false, nil
 		}
 		c.insertKeyRaw = key
-		keyStr := byteview.String(key)
-		waitCh, acquired := tryAcquireInflightKey(t, keyStr)
-		if !acquired {
-			d.mu.RUnlock()
-			select {
-			case <-waitCh:
-			case <-ctx.Done():
-				return nil, true, ctx.Err()
-			}
-			continue
-		}
-		found, err := t.collection.ContainsKey(key)
-		if err != nil {
-			d.mu.RUnlock()
-			releaseInflightKey(t, keyStr)
-			return nil, true, err
-		}
-		if found {
-			d.mu.RUnlock()
-			releaseInflightKey(t, keyStr)
-			return nil, true, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
-		}
+		d.claimTable(t)
 		col := t.collection
-		// Release db.mu.RLock before the durable Put so any concurrent brief
-		// db.mu.Lock (e.g. READ COMMITTED refresh or conflict drain) cannot
-		// convoy arriving writers behind F_FULLFSYNC/fsync. inflightKey keeps
-		// duplicate-PK checks on this key serialized, and durable.Table.Close
-		// waits on mutationWait before releasing storage.
-		d.mu.RUnlock()
-		_, err = col.Put(key, buf)
-		published := err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown)
 		drainNow := false
-		if published {
-			d.mu.RLock()
-			if !d.closed && d.tables[spec.table] == t && (len(t.conflicts.clock.Active) != 0 || t.conflicts.driverArmed) {
+		found, err := col.LatestContainsKey(key)
+		if err == nil && found {
+			err = fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
+		}
+		if err == nil {
+			_, err = col.Put(key, buf)
+			if (err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown)) &&
+				(len(t.conflicts.clock.Active) != 0 || t.conflicts.driverArmed) {
 				drainNow = enqueuePendingConflict(d, t, string(key), nil, 0)
 			}
-			d.mu.RUnlock()
 		}
+		ack := t.releaseTable()
+		d.mu.RUnlock()
 		if drainNow {
 			d.mu.Lock()
 			d.drainPendingConflictsLocked()
 			d.mu.Unlock()
 		}
-		releaseInflightKey(t, keyStr)
+		if ackErr := ack.Wait(); err == nil {
+			err = ackErr
+		}
 		if err != nil {
 			return nil, true, mapDurableUniqueConstraintError(err)
 		}

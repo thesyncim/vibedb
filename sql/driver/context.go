@@ -191,10 +191,21 @@ func mutexLockContext(ctx context.Context, mu *sync.Mutex) error {
 	}
 }
 
+type tryLocker interface {
+	sync.Locker
+	TryLock() bool
+}
+
+type tryRLocker interface {
+	RLock()
+	RUnlock()
+	TryRLock() bool
+}
+
 // lockContext acquires mu for writing while the acquisition remains
 // cancellable. A context without a Done channel takes the ordinary Lock path,
 // which is the zero-allocation database/sql hot path.
-func lockContext(ctx context.Context, mu *sync.RWMutex) error {
+func lockContext(ctx context.Context, mu tryLocker) error {
 	if !contextCanCancel(ctx) {
 		mu.Lock()
 		return nil
@@ -233,7 +244,7 @@ func lockContext(ctx context.Context, mu *sync.RWMutex) error {
 }
 
 // rlockContext is the read-lock counterpart to lockContext.
-func rlockContext(ctx context.Context, mu *sync.RWMutex) error {
+func rlockContext(ctx context.Context, mu tryRLocker) error {
 	if !contextCanCancel(ctx) {
 		mu.RLock()
 		return nil

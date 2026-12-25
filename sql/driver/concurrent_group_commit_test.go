@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 func TestConcurrentGroupCommitMixedAndDupPK(t *testing.T) {
@@ -238,7 +239,7 @@ func TestConcurrentGroupCommitMixedAndDupPK(t *testing.T) {
 				connector.db.mu.RLock()
 				stats := connector.db.tables["items"].collection.Stats()
 				connector.db.mu.RUnlock()
-				if stats.JournalStrictSyncs == 0 {
+				if journalSyncs(stats) == 0 {
 					t.Errorf("expected journal strict syncs > 0, got 0")
 				}
 			}
@@ -437,7 +438,7 @@ func BenchmarkConcurrentSQLGroupCommit(b *testing.B) {
 				connector.db.mu.RLock()
 				after := connector.db.tables["items"].collection.Stats()
 				connector.db.mu.RUnlock()
-				syncs := after.JournalStrictSyncs - before.JournalStrictSyncs
+				syncs := journalSyncs(after) - journalSyncs(before)
 				opsPerSync := float64(totalOps)
 				if syncs > 0 {
 					opsPerSync = float64(totalOps) / float64(syncs)
@@ -522,7 +523,7 @@ func BenchmarkConcurrentSQLGroupCommit(b *testing.B) {
 				connector.db.mu.RLock()
 				after := connector.db.tables["items"].collection.Stats()
 				connector.db.mu.RUnlock()
-				syncs := after.JournalStrictSyncs - before.JournalStrictSyncs
+				syncs := journalSyncs(after) - journalSyncs(before)
 				opsPerSync := float64(totalOps)
 				if syncs > 0 {
 					opsPerSync = float64(totalOps) / float64(syncs)
@@ -596,7 +597,7 @@ func TestConcurrentFastInsertAndDirectUpdateGroupCommit(t *testing.T) {
 
 			var before uint64
 			sess[0].conn.db.mu.RLock()
-			before = sess[0].conn.db.tables["items"].collection.Stats().JournalStrictSyncs
+			before = journalSyncs(sess[0].conn.db.tables["items"].collection.Stats())
 			sess[0].conn.db.mu.RUnlock()
 
 			var wg sync.WaitGroup
@@ -651,7 +652,7 @@ func TestConcurrentFastInsertAndDirectUpdateGroupCommit(t *testing.T) {
 
 			var after uint64
 			sess[0].conn.db.mu.RLock()
-			after = sess[0].conn.db.tables["items"].collection.Stats().JournalStrictSyncs
+			after = journalSyncs(sess[0].conn.db.tables["items"].collection.Stats())
 			sess[0].conn.db.mu.RUnlock()
 			totalUpdates := uint64(sessions * (disjointIters + hotIters))
 			syncs := after - before
@@ -752,3 +753,7 @@ func TestConcurrentFastInsertAndDirectUpdateGroupCommit(t *testing.T) {
 		})
 	}
 }
+
+// journalSyncs counts every sync of a table's journal, by a writer on its own
+// or for a group.
+func journalSyncs(s durable.Stats) uint64 { return s.JournalStrictSyncs + s.JournalSyncs }

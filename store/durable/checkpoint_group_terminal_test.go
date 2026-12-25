@@ -929,6 +929,7 @@ func TestCheckpointGroupRecoveryGenerationBudgetRefusesBeforeMemberReplay(t *tes
 		if !ok {
 			panic("terminal recovery generation did not fit logical cut")
 		}
+		collection.writerCut.Store(cut)
 		collection.logicalCut.Store(cut)
 	}
 	t.Cleanup(func() {
@@ -1107,11 +1108,13 @@ func checkpointGroupTestSetVisibleGeneration(
 		t.Fatalf("generation %d did not fit its canonical cut", generation)
 	}
 	collection.visibleState.Store(&exhausted)
+	collection.writerCut.Store(terminalCut)
 	collection.logicalCut.Store(terminalCut)
 	collection.writer.Unlock()
 	t.Cleanup(func() {
 		collection.writer.Lock()
 		collection.visibleState.Store(originalVisible)
+		collection.writerCut.Store(originalCut)
 		collection.logicalCut.Store(originalCut)
 		collection.writer.Unlock()
 	})

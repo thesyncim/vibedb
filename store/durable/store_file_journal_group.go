@@ -92,6 +92,8 @@ type journalCommitGroup struct {
 	// deposited record but may advance both by much more than one.
 	depositedBytes     uint64
 	depositedMutations uint64
+	// depositedCut is the newest held cut, 0 when none was held.
+	depositedCut uint64
 
 	// synced is the highest deposited ticket a completed sync — or a checkpoint
 	// recycle, which folds every deposited record into the durable root — has
@@ -145,6 +147,7 @@ func (c *Table) initJournalGroupLocked() {
 	g.deposited = 0
 	g.depositedBytes = 0
 	g.depositedMutations = 0
+	g.depositedCut = 0
 	g.synced = 0
 	g.syncedAtomic.Store(0)
 	g.failedAtomic.Store(false)
@@ -175,10 +178,11 @@ func (g *journalCommitGroup) depositBump(bytes, mutations uint64) uint64 {
 // c.writer from recycleRecoveryJournalLocked, only after the journal actually
 // recycled, so any waiter parked on an earlier ticket completes against the new
 // durable root instead of waiting for a sync of records the recycle discarded.
-func (g *journalCommitGroup) recycleAdvance() {
+func (g *journalCommitGroup) recycleAdvance(c *Table) {
 	g.mu.Lock()
 	if g.deposited > g.synced {
 		g.synced = g.deposited
+		c.showHeldCut(g.depositedCut)
 		g.syncedAtomic.Store(g.synced)
 		g.syncedBytes = g.depositedBytes
 		g.syncedMutations = g.depositedMutations
@@ -321,6 +325,7 @@ func (c *Table) journalGroupAwait(target uint64) error {
 		captured = g.deposited
 		capturedBytes = g.depositedBytes
 		capturedMutations = g.depositedMutations
+		capturedCut := g.depositedCut
 		g.syncState = journalSyncInFlight
 		g.syncingThrough = captured
 		groupSize = captured - g.synced
@@ -379,6 +384,7 @@ func (c *Table) journalGroupAwait(target uint64) error {
 		g.syncingThrough = 0
 		if captured > g.synced {
 			g.synced = captured
+			c.showHeldCut(capturedCut) // before anyone learns of the sync
 			g.syncedAtomic.Store(captured)
 			g.syncedBytes = capturedBytes
 			g.syncedMutations = capturedMutations

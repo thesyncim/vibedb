@@ -73,6 +73,7 @@ func TestPrimaryMutationGenerationExhaustionIsSideEffectFree(t *testing.T) {
 		collection.writer.Unlock()
 		t.Fatal("maximum generation did not fit logical cut")
 	}
+	collection.writerCut.Store(exhaustedCut)
 	collection.logicalCut.Store(exhaustedCut)
 	router.AdvanceGeneration(fileLogicalCutGenerationMask)
 	collection.pageValidator.advanceGeneration(fileLogicalCutGenerationMask)
@@ -82,6 +83,7 @@ func TestPrimaryMutationGenerationExhaustionIsSideEffectFree(t *testing.T) {
 		collection.state.Store(originalState)
 		collection.visibleState.Store(originalVisible)
 		collection.durableState.Store(originalDurable)
+		collection.writerCut.Store(originalCut)
 		collection.logicalCut.Store(originalCut)
 		router.AdvanceGeneration(originalRouterGeneration)
 		collection.pageValidator.advanceGeneration(originalValidatorGeneration)

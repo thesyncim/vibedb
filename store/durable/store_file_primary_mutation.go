@@ -346,13 +346,12 @@ func (c *Table) currentPrimaryResidentRoute(
 	key []byte,
 ) (storeio.ResidentPrimaryRoute, error) {
 	router := c.primaryRouter.Load()
-	if router == nil ||
-		router.Generation() != state.root.Generation {
+	if router == nil || !c.routerAt(router, state) {
 		return storeio.ResidentPrimaryRoute{},
 			storeio.ErrSegmentedTabletRouterCorrupt
 	}
 	route, ok := router.Route(key)
-	if !ok || router.Generation() != state.root.Generation {
+	if !ok || !c.routerAt(router, state) {
 		return storeio.ResidentPrimaryRoute{},
 			storeio.ErrSegmentedTabletRouterCorrupt
 	}

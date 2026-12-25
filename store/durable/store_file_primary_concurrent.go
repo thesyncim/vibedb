@@ -645,6 +645,7 @@ func (c *Table) publishConcurrentPrimaryMutationsInto(
 			}
 		}
 		c.pageValidator.advanceGeneration(finalGeneration)
+		c.writerCut.Store(finalCut)
 		c.logicalCut.Store(finalCut)
 		if reuseFence {
 			c.endReaderFence()

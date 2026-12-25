@@ -1384,7 +1384,7 @@ func (s *session) executeRuntimeExec(p *portal) error {
 	sessionLocal := isSessionLocalStatement(p.stmt.runtime)
 	if s.takeCancel() {
 		if (!runtimeKindIsDDL(kind) || sessionLocal) && !autocommitWrites(s.sql) &&
-			!(directAutocommit(s.sql) && s.sql.State() == sqldriver.SessionIdle) {
+			!((directAutocommit(s.sql) || s.extendedStandalone) && s.sql.State() == sqldriver.SessionIdle) {
 			return s.queryCanceledError()
 		}
 		// DDL's atomic catalog publication is the commit point and cannot

@@ -90,6 +90,9 @@ type tableHotRead struct {
 	// state/visibleState's physical root. The overlay and resident router are
 	// initialized first; one Store here is the reader-visible commit point.
 	logicalCut atomic.Uint64
+	// writerCut is the newest cut. It leads logicalCut only while rows are
+	// held; see HoldAcks.
+	writerCut atomic.Uint64
 	// primaryRouter is swapped wholesale by a structural split or empty reclaim
 	// transaction and mutated in place by ordinary COW UpdateLeaf. Lock-free
 	// point reads load it once; an atomic pointer keeps that swap race-free.
@@ -290,6 +293,12 @@ type tableWriteLane struct {
 	// on this group's fence; one leader shares one journal sync across every
 	// caller whose record it covers. See store_file_journal_group.go.
 	journalGroup journalCommitGroup
+	// holdAcks is set between HoldAcks and TakeAck. heldTicket covers every
+	// held write and heldGeneration is the newest one's until a sync shows it.
+	// writer guards all three.
+	holdAcks       bool
+	heldTicket     uint64
+	heldGeneration uint64
 	// journalDeltaDescs is fixed writer-owned, pointer-free framing scratch for
 	// one cheap checkpoint. Storing uint32 offsets into the overlay arena rather
 	// than []byte slices eliminates 65,536 permanently pinned GC pointers per

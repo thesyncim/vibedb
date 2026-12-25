@@ -85,7 +85,7 @@ func TestCombinerAndJournalGroupSOTA(t *testing.T) {
 	g := &tbl.journalGroup
 	g.cond.L = &g.mu
 	t1 := g.depositBump(64, 1)
-	g.recycleAdvance()
+	g.recycleAdvance(nil)
 	if err := tbl.journalGroupAwait(t1); err != nil {
 		t.Fatalf("journalGroupAwait failed: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestCombinerAndJournalGroupSOTA(t *testing.T) {
 	}
 	for range 200 {
 		_ = g.depositBump(64, 1)
-		g.recycleAdvance()
+		g.recycleAdvance(nil)
 	}
 	done.Store(true)
 	wg.Wait()
@@ -120,7 +120,7 @@ func BenchmarkJournalGroupAwaitCoveredParallel(b *testing.B) {
 	g := &tbl.journalGroup
 	g.cond.L = &g.mu
 	t1 := g.depositBump(64, 1)
-	g.recycleAdvance()
+	g.recycleAdvance(nil)
 
 	b.Run("LegacyMutex", func(b *testing.B) {
 		b.ReportAllocs()

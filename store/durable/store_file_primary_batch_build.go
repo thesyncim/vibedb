@@ -594,23 +594,29 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 		nextRoot.DocumentCount = staged.overlayCount
 		var nextState *fileStoreState
 		var cut uint64
-		if staged.syncOverlay {
+		if staged.syncOverlay && staged.held.cut == 0 {
 			nextState, cut = c.prepareOverlayPublication(state, nextRoot)
-		} else {
+		} else if staged.held.cut == 0 {
 			nextState = c.nextFileState(nextRoot, state.fileEnd, state.freeHead)
 		}
 		c.beginReaderFence()
 		c.primaryUnifiedOverlay.publishBatch(&staged.preparedOverlay)
 		c.installPrimaryExactResidentLocked(staged.preparedExact)
 		router := c.primaryRouter.Load()
-		router.AdvanceGeneration(generation)
+		if staged.held.cut == 0 {
+			router.AdvanceGeneration(generation)
+		}
 		for _, route := range c.batchOverlayFilledEmpty {
 			if router.ClearEmpty(route) {
 				c.removePrimaryEmptyLeaf()
 			}
 		}
 		c.batchOverlayFilledEmpty = c.batchOverlayFilledEmpty[:0]
-		c.publishOverlayState(nextState, cut, generation)
+		if staged.held.cut != 0 {
+			c.holdPublished(staged.held, uint64(len(c.batchJournalEntries)))
+		} else {
+			c.publishOverlayState(nextState, cut, generation)
+		}
 		c.endReaderFence()
 		return
 	}

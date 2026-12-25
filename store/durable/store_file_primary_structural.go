@@ -895,6 +895,9 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 			return err
 		}
 	}
+	if err := c.settleHeldLocked(); err != nil {
+		return err
+	}
 	start := time.Now()
 	generation := state.root.Generation + 1
 	if generation == 0 || generation >= uint64(1)<<48 {

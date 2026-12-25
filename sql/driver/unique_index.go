@@ -741,7 +741,7 @@ func (u *uniqueClaims) checkTable(ctx context.Context, table *table) error {
 	base := uniqueBase{table: table}
 	if table.collection != nil {
 		base.maxKeyBytes = table.collection.MaxKeyBytes()
-		if err := table.collection.SnapshotLiveInto(&u.snapshot); err != nil {
+		if err := table.collection.SnapshotLatestInto(&u.snapshot); err != nil {
 			return err
 		}
 		defer u.snapshot.Close()
@@ -1019,7 +1019,7 @@ func validateTransactionUniqueCommit(
 		return nil
 	}
 	var snapshot durable.Snapshot
-	if err := table.collection.SnapshotLiveInto(&snapshot); err != nil {
+	if err := table.collection.SnapshotLatestInto(&snapshot); err != nil {
 		return err
 	}
 	defer snapshot.Close()
