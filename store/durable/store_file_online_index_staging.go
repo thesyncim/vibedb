@@ -436,6 +436,7 @@ func (c *Table) commitStagingRegionLocked(
 	abort = false
 	c.primaryRouter.Load().AdvanceGeneration(generation)
 	c.pageValidator.update(nextState)
+	c.declareSameRows(nextState.root.Generation)
 	c.publishFileState(nextState)
 	if retiring {
 		c.cache.MarkUnreachable(c.retireRefScratch)

@@ -269,6 +269,7 @@ func (c *Table) beginOnlineGenerationMigrationLocked() (*storeio.GenerationMigra
 	abort = false
 	c.primaryRouter.Load().AdvanceGeneration(generation)
 	c.pageValidator.update(nextState)
+	c.declareSameRows(nextState.root.Generation)
 	c.publishFileState(nextState)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
@@ -346,6 +347,7 @@ func (c *Table) publishOnlineMigrationReservationLocked(
 	abort = false
 	c.primaryRouter.Load().AdvanceGeneration(generation)
 	c.pageValidator.update(nextState)
+	c.declareSameRows(nextState.root.Generation)
 	c.publishFileState(nextState)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
@@ -796,6 +798,7 @@ func (c *Table) compactOnlineAttempt() (OnlineCompactionReport, error) {
 		}
 	}
 	c.pageValidator.update(nextState)
+	c.declareSameRows(nextState.root.Generation)
 	c.publishFileState(nextState)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()

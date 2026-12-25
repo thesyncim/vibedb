@@ -1214,6 +1214,7 @@ stageCheckpointExactAndState:
 	}
 	c.installPrimaryExactResidentLocked(exactPrepared)
 	c.pageValidator.update(nextState)
+	c.declareSameRows(generation)
 	c.publishFileState(nextState)
 	c.primaryUnifiedOverlay.markFolded(generation, retiring)
 	if retiring {

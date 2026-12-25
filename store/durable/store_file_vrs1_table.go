@@ -62,6 +62,7 @@ type TableVRS1Index struct {
 	pgmView     storeio.VLI2View
 	hasPGM      bool
 	baseKeyKind vrs1BaseKeyKind
+	builder     *vrs1DeltaBuilder // nil until the copy follows a table
 	delta       atomic.Pointer[VRS1DeltaOverlay]
 	colView     atomic.Pointer[colview.TableView]
 }
@@ -459,49 +460,24 @@ func (idx *TableVRS1Index) MatchesSnapshot(s *Snapshot) bool {
 	return idx.Identity == snapshotIdentityOf(s)
 }
 
-// MatchesTableState reports whether idx matches c's currently published visible state.
+// MatchesTableState reports whether idx alone holds exactly c's visible rows.
 func (idx *TableVRS1Index) MatchesTableState(c *Table) bool {
-	if idx == nil || c == nil || c.primaryUnifiedOverlay.hasPending() {
-		return false
-	}
-	st := c.visibleState.Load()
-	if st == nil {
-		return false
-	}
-	if idx.Identity.StoreID != c.storeID ||
-		idx.Identity.Generation != st.root.Generation ||
-		idx.Identity.PrimaryRoot != st.root.PrimaryRoot ||
-		idx.Identity.FileEnd != st.fileEnd {
-		return false
-	}
-	return c.observeLogicalView(true).generation == idx.Identity.Generation
+	return idx != nil && c != nil && idx.builder != nil && idx.Identity.StoreID == c.storeID &&
+		idx.delta.Load() == nil && idx.changesCurrent(idx.Identity.Generation)
 }
 
-// MatchesBaseState reports whether idx matches c's currently published physical
-// root state, ignoring pending records in c.primaryUnifiedOverlay. Callers that
-// also apply a matching VRS1DeltaOverlay use this to keep VRS1 live across
-// buffered OLTP writes without rebuilding the full base stripe.
-func (idx *TableVRS1Index) MatchesBaseState(c *Table) bool {
-	if idx == nil || c == nil {
+// matchesVisibleRoot reports whether idx was built from c's current root and c
+// has no newer row outside of it.
+func (idx *TableVRS1Index) matchesVisibleRoot(c *Table) bool {
+	if c.primaryUnifiedOverlay.hasPending() {
 		return false
 	}
 	st := c.visibleState.Load()
-	if st == nil {
-		return false
-	}
-	return idx.Identity.StoreID == c.storeID &&
+	return st != nil && idx.Identity.StoreID == c.storeID &&
 		idx.Identity.Generation == st.root.Generation &&
 		idx.Identity.PrimaryRoot == st.root.PrimaryRoot &&
-		idx.Identity.FileEnd == st.fileEnd
-}
-
-// AttachVRS1 installs idx atomically on c. Readers validate SnapshotIdentity
-// wait-free, so any subsequent write invalidates idx automatically with zero locks.
-func (c *Table) AttachVRS1(idx *TableVRS1Index) {
-	if c == nil {
-		return
-	}
-	c.attachedVRS1.Store(idx)
+		idx.Identity.FileEnd == st.fileEnd &&
+		c.observeLogicalView(true).generation == idx.Identity.Generation
 }
 
 // AttachedVRS1ForSnapshot returns c's attached TableVRS1Index if it matches s exactly.
@@ -1467,6 +1443,7 @@ func DecodeTableVRS1Into(src []byte, schema *TypedTupleSchema, pkCol int, out *T
 	out.pgmView = decoded.pgmView
 	out.hasPGM = decoded.hasPGM
 	out.baseKeyKind = decoded.baseKeyKind
+	out.builder = nil
 	out.delta.Store(nil)
 	out.colView.Store(nil)
 	return nil

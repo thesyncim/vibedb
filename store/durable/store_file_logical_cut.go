@@ -271,6 +271,7 @@ func (c *Table) expandSyncCutLocked() error {
 	root.Generation = view.generation
 	root.DocumentCount = view.documentCount
 	next := c.nextFileState(root, view.state.fileEnd, view.state.freeHead)
+	c.declareSameRows(view.generation)
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	c.publishOverlayState(next, 0, view.generation)

@@ -392,6 +392,7 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 	if prepErr != nil {
 		return false, false, nil
 	}
+	c.logRowChange(false, generation, key, newDoc)
 	if err := c.journalRecordBeforePublishLocked(
 		recKind, generation, key, recVal,
 	); err != nil {
@@ -408,68 +409,7 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 	c.publishOverlayState(nextState, cut, generation)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
-	c.applyFieldDeltaLivePatch(key, fieldKey, newVal)
 	return true, true, nil
-}
-
-func (c *Table) applyFieldDeltaLivePatch(key, fieldKey []byte, newVal int64) {
-	idx := c.attachedVRS1.Load()
-	if idx == nil {
-		return
-	}
-	if !idx.MatchesBaseState(c) {
-		idx.InvalidateLivePatch()
-		return
-	}
-	pk, ok := decodeVRS1BaseKey(idx.baseKeyKind, key)
-	if !ok {
-		idx.InvalidateLivePatch()
-		return
-	}
-	colIdx := idx.schema.ColumnIndexBytes(fieldNameFromKeyToken(fieldKey))
-	if colIdx < 0 || !idx.ApplyLiveInt64PatchAt(colIdx, pk, newVal) {
-		idx.MarkRowMutated(pk)
-	}
-	if lp := idx.LivePatch(); lp != nil {
-		lp.RecordTrackedGeneration(c)
-	}
-}
-
-func (c *Table) applyFieldDeltaBatchLivePatch(staged []fieldDeltaStaged) {
-	idx := c.attachedVRS1.Load()
-	if idx == nil {
-		return
-	}
-	if !idx.MatchesBaseState(c) {
-		idx.InvalidateLivePatch()
-		return
-	}
-	var lastFieldKey []byte
-	lastColIdx := -1
-	for i := range staged {
-		st := &staged[i]
-		pk, ok := decodeVRS1BaseKey(idx.baseKeyKind, st.key)
-		if !ok {
-			idx.InvalidateLivePatch()
-			return
-		}
-		if !st.deltaOK {
-			idx.MarkRowMutated(pk)
-			continue
-		}
-		colIdx := lastColIdx
-		if !bytes.Equal(st.fieldKey, lastFieldKey) {
-			colIdx = idx.schema.ColumnIndexBytes(fieldNameFromKeyToken(st.fieldKey))
-			lastFieldKey = st.fieldKey
-			lastColIdx = colIdx
-		}
-		if colIdx < 0 || !idx.ApplyLiveInt64PatchAt(colIdx, pk, st.finalVal) {
-			idx.MarkRowMutated(pk)
-		}
-	}
-	if lp := idx.LivePatch(); lp != nil {
-		lp.RecordTrackedGeneration(c)
-	}
 }
 
 type fieldDeltaBatchWaiter struct {
@@ -1317,6 +1257,10 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 		failStaged(err)
 		return
 	}
+	for i := range c.batchOverlayMutations {
+		mutation := &c.batchOverlayMutations[i]
+		c.logRowChange(false, generation, mutation.key, mutation.value)
+	}
 	nextRoot := state.root
 	nextRoot.Generation = generation
 	nextState, cut := c.prepareOverlayPublication(state, nextRoot)
@@ -1328,7 +1272,6 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 	c.publishOverlayState(nextState, cut, generation)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
-	c.applyFieldDeltaBatchLivePatch(fc.staged)
 }
 
 func (c *Table) finishFieldDeltaLeader(

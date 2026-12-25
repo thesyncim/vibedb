@@ -728,7 +728,7 @@ func TestUpdateJSONIntFieldDirectBatchCrossConnCoalescingAndZeroAllocs(t *testin
 	}
 }
 
-func TestVRS1LivePatchPostCommitHooks(t *testing.T) {
+func TestFieldDeltaReachesVRS1(t *testing.T) {
 	prev := pageio.DefaultWALSyncMethod()
 	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
 		t.Fatal(err)
@@ -745,7 +745,7 @@ func TestVRS1LivePatchPostCommitHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	path := filepath.Join(t.TempDir(), "vrs1_lp_hooks.db")
+	path := filepath.Join(t.TempDir(), "field_delta_vrs1.db")
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -780,66 +780,51 @@ func TestVRS1LivePatchPostCommitHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	tbl.AttachVRS1(idx)
-	defer idx.InvalidateLivePatch()
 
-	// 1. Single-row UpdateJSONIntFieldDirect updates live patch and keeps CoversTable true.
+	// check compares the columns' value of row id with want; ok is false for a
+	// row that must be gone.
+	check := func(id, want int64, ok bool) {
+		t.Helper()
+		have, delta, live := tbl.AttachedVRS1LiveWithDelta()
+		if !live || have != idx {
+			t.Fatal("the columns stopped following the table")
+		}
+		got, found := int64(0), !delta.BaseDead(int(id-1))
+		if found {
+			if got, _, err = idx.ReadRowInt64(2, int(id-1)); err != nil {
+				t.Fatal(err)
+			}
+		} else if r := deltaRowOf(delta, id); r >= 0 {
+			got, found = delta.Ints[2][r], true
+		}
+		if found != ok || got != want {
+			t.Fatalf("row %d = (%d, %v), want (%d, %v)", id, got, found, want, ok)
+		}
+	}
 	h, u, err := tbl.UpdateJSONIntFieldDirect(keys[4], []byte(`"val":`), FieldDeltaSetInt64, 55555)
 	if err != nil || !h || !u {
 		t.Fatalf("direct delta: h=%v u=%v err=%v", h, u, err)
 	}
-	lp := idx.LivePatch()
-	if lp == nil || !lp.CoversTable(tbl) {
-		t.Fatalf("expected live patch to cover table after direct delta")
-	}
-	if got, ok := lp.ReadLivePointRowInt64(4, 2); !ok || got != 55555 {
-		t.Fatalf("row 4 live val = (%d, %v), want (55555, true)", got, ok)
-	}
+	check(5, 55555, true)
 
-	// 2. Batch UpdateJSONIntFieldDirectBatch (including FIFO same-key fold) updates live patch.
-	ops := []FieldDeltaBatchOp{
+	if err := tbl.UpdateJSONIntFieldDirectBatch([]FieldDeltaBatchOp{
 		{Key: keys[9], FieldKey: []byte(`"val":`), Op: FieldDeltaAddInt64, Operand: 7},
 		{Key: keys[9], FieldKey: []byte(`"val":`), Op: FieldDeltaAddInt64, Operand: 3},
 		{Key: keys[19], FieldKey: []byte(`"val":`), Op: FieldDeltaSetInt64, Operand: 99999},
-	}
-	if err := tbl.UpdateJSONIntFieldDirectBatch(ops); err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if !lp.CoversTable(tbl) {
-		t.Fatalf("expected live patch to cover table after batch delta")
-	}
-	if got, ok := lp.ReadLivePointRowInt64(9, 2); !ok || got != 110 {
-		t.Fatalf("row 9 live val = (%d, %v), want (110, true)", got, ok)
-	}
-	if got, ok := lp.ReadLivePointRowInt64(19, 2); !ok || got != 99999 {
-		t.Fatalf("row 19 live val = (%d, %v), want (99999, true)", got, ok)
-	}
-	if got, ok := lp.ReadLivePointRowInt64(0, 2); !ok || got != 10 {
-		t.Fatalf("row 0 live val = (%d, %v), want (10, true)", got, ok)
-	}
+	check(10, 110, true)
+	check(20, 99999, true)
+	check(1, 10, true)
 
-	// 3. Put marks row mutated so readers fail closed to AppendRaw.
 	if _, err := tbl.Put(keys[29], []byte(`{"body":"replaced","grp":1,"id":30,"val":777}`)); err != nil {
 		t.Fatal(err)
 	}
-	if !lp.IsRowMutated(29) {
-		t.Fatalf("expected row 29 to be marked mutated after Put")
-	}
-	if _, ok := lp.ReadLivePointRowInt64(29, 2); ok {
-		t.Fatalf("expected mutated row 29 ReadLivePointRowInt64 to return false")
-	}
-	// Neighbor remains live.
-	if got, ok := lp.ReadLivePointRowInt64(4, 2); !ok || got != 55555 {
-		t.Fatalf("row 4 after unrelated Put = (%d, %v), want (55555, true)", got, ok)
-	}
-
-	// 4. Delete marks row mutated.
+	check(30, 777, true)
+	check(5, 55555, true)
 	if deleted, err := tbl.Delete(keys[39]); err != nil || !deleted {
 		t.Fatalf("Delete(row 40): deleted=%v err=%v", deleted, err)
 	}
-	if !lp.IsRowMutated(39) {
-		t.Fatalf("expected row 39 to be marked mutated after Delete")
-	}
-	if _, ok := lp.ReadLivePointRowInt64(39, 2); ok {
-		t.Fatalf("expected deleted row 39 ReadLivePointRowInt64 to return false")
-	}
+	check(40, 0, false)
 }

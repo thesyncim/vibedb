@@ -1144,6 +1144,7 @@ stageTailRelocateState:
 	if err = tx.PublishInline(nextState.root, nextInline); err == nil {
 		router.UpdateLeaf(target, nextLeaf, generation)
 		c.pageValidator.update(nextState)
+		c.declareSameRows(nextState.root.Generation)
 		c.publishFileState(nextState)
 	}
 	c.endReaderFence()
@@ -1221,6 +1222,7 @@ func (c *Table) advanceFreeReclaimRootLocked() (err error) {
 			router.AdvanceGeneration(generation)
 		}
 		c.pageValidator.update(next)
+		c.declareSameRows(next.root.Generation)
 		c.publishFileState(next)
 	}
 	c.endReaderFence()

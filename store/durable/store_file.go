@@ -96,12 +96,16 @@ type tableHotRead struct {
 	primaryRouter atomic.Pointer[storeio.ResidentPrimaryRouter]
 	// lciDir caches a lazily built LCI1 learned-CDF directory over the current
 	// primaryRouter generation when it holds >= 64 fixed-width/shared-prefix leaves.
-	lciDir        atomic.Pointer[leafDirLCI]
-	lciBuilding   atomic.Bool
-	attachedVRS1  atomic.Pointer[TableVRS1Index]
-	attachedBSI   atomic.Pointer[attachedIndexSlot]
-	attachedBP128 atomic.Pointer[attachedIndexSlot]
-	columnarCuts  atomic.Pointer[columnarPublications]
+	lciDir       atomic.Pointer[leafDirLCI]
+	lciBuilding  atomic.Bool
+	attachedVRS1 atomic.Pointer[TableVRS1Index]
+	vrs1Build    sync.Mutex
+	// rowChanges is set while attachedVRS1 follows this table's writes.
+	rowChanges         atomic.Pointer[rowChangeLog]
+	sameRowsGeneration atomic.Uint64
+	attachedBSI        atomic.Pointer[attachedIndexSlot]
+	attachedBP128      atomic.Pointer[attachedIndexSlot]
+	columnarCuts       atomic.Pointer[columnarPublications]
 	// journal is the bounded redo log paired eagerly with DurabilitySync and
 	// explicit RecoveryJournal stores, and lazily on the first valid ordinary
 	// buffered-visible mutation. It is owned by the serialized writer exactly like

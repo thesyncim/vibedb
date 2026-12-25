@@ -91,7 +91,6 @@ type stmtVRS1JoinCache struct {
 	// Single-goroutine stmt-local cache of immutable dimension lookup tables,
 	// optional fact projected columns, and optional snowflake collapse mapping.
 	// Verified by pointer equality on the immutable *durable.TableVRS1Index handles.
-	factCols     *vrs1FactColCache
 	dimTables    [vrs1JoinMaxTables]*vrs1DimTable
 	collapse     *vrs1CollapsedDims
 	collapseIdxs [vrs1JoinMaxTables]*durable.TableVRS1Index
@@ -102,6 +101,86 @@ type vrs1FactColCache struct {
 	buildMu sync.Mutex
 	colMu   sync.RWMutex
 	cols    []vrs1CachedDimCol
+
+	liveMu sync.Mutex
+	live   []*vrs1LiveCol
+}
+
+// vrs1LiveCol is a base column followed by the overlay's rows. Views of it
+// share one backing array that only grows, so a new overlay costs its new rows.
+type vrs1LiveCol struct {
+	col   int
+	epoch uint32
+	rows  int // overlay rows appended
+	view  *vrs1ColBuf
+}
+
+// liveCol is getCol for a table with changes: overlay row r is at row
+// owner.RowCount+r.
+func (fc *vrs1FactColCache) liveCol(delta *durable.VRS1DeltaOverlay, col int, kind durable.TypedColumnKind) (*vrs1ColBuf, error) {
+	base, err := fc.getCol(col, kind)
+	if err != nil || delta == nil {
+		return base, err
+	}
+	fc.liveMu.Lock()
+	defer fc.liveMu.Unlock()
+	var lc *vrs1LiveCol
+	for i, have := range fc.live {
+		if have.col != col {
+			continue
+		}
+		if have.epoch == delta.Epoch {
+			lc = have
+			break
+		}
+		if have.epoch < delta.Epoch {
+			fc.live = slices.Delete(fc.live, i, i+1)
+			break
+		}
+		// This reader holds an overlay from before a renumbering.
+		return extendVRS1Col(base, delta, fc.owner.RowCount, 0, col), nil
+	}
+	if lc == nil {
+		lc = &vrs1LiveCol{col: col, epoch: delta.Epoch, view: base}
+		fc.live = append(fc.live, lc)
+	}
+	if delta.RowCount > lc.rows {
+		lc.view = extendVRS1Col(lc.view, delta, fc.owner.RowCount, lc.rows, col)
+		lc.rows = delta.RowCount
+	}
+	return lc.view, nil
+}
+
+// extendVRS1Col appends overlay rows from onward to a view that ends there.
+func extendVRS1Col(view *vrs1ColBuf, delta *durable.VRS1DeltaOverlay, baseRows, from, col int) *vrs1ColBuf {
+	next := *view
+	switch view.kind {
+	case durable.TypedColInt64, durable.TypedColTimestamp:
+		next.ints = append(next.ints, delta.Ints[col][from:delta.RowCount]...)
+	case durable.TypedColFloat64:
+		next.floats = append(next.floats, delta.Floats[col][from:delta.RowCount]...)
+	case durable.TypedColBool:
+		next.bools = append(next.bools, delta.Bools[col][from:delta.RowCount]...)
+	case durable.TypedColText:
+		next.tSpans = append(next.tSpans, delta.Texts[col][from:delta.RowCount]...)
+	}
+	// Two rows can share a byte of the NULL bitmap, so readers of the older
+	// view keep theirs.
+	hasNulls := len(view.nulls) != 0
+	for r := from; r < delta.RowCount && !hasNulls; r++ {
+		hasNulls = delta.IsNull(col, r)
+	}
+	if hasNulls {
+		next.nulls = make([]byte, (baseRows+delta.RowCount+7)>>3)
+		copy(next.nulls, view.nulls)
+		for r := from; r < delta.RowCount; r++ {
+			if delta.IsNull(col, r) {
+				row := baseRows + r
+				next.nulls[row>>3] |= 1 << (uint(row) & 7)
+			}
+		}
+	}
+	return &next
 }
 
 func (fc *vrs1FactColCache) getCol(col int, kind durable.TypedColumnKind) (*vrs1ColBuf, error) {
@@ -304,11 +383,81 @@ type vrs1DimTable struct {
 	semiBits  []uint64 // compact L1/L2 2-hash Bloom semi-filter for sparse hash dims
 	semiMask  uint64
 
-	colMu sync.RWMutex
-	cols  []vrs1CachedDimCol
+	columns *vrs1FactColCache
+
+	// Rows changed since owner was built: base rows that no longer count, and
+	// the keys of the rows that joined, numbered from rowCount.
+	delta  *durable.VRS1DeltaOverlay
+	joined []vrs1DimHashSlot
+}
+
+// withDelta returns dt with an overlay's rows. A key that two rows now share
+// makes the result a duplicate, as it does in buildVRS1DimTable.
+func (dt *vrs1DimTable) withDelta(delta *durable.VRS1DeltaOverlay) (*vrs1DimTable, error) {
+	next := *dt
+	next.delta = delta
+	next.joined = nil
+	if dt.duplicate {
+		return &next, nil
+	}
+	keys, err := dt.columns.liveCol(delta, dt.keyCol, durable.TypedColInt64)
+	if err != nil {
+		return nil, err
+	}
+	size := 16
+	for size < 2*delta.RowCount {
+		size <<= 1
+	}
+	next.joined = make([]vrs1DimHashSlot, size)
+	for i := range next.joined {
+		next.joined[i].row = -1
+	}
+	for r := range delta.RowCount {
+		row := dt.rowCount + r
+		if delta.RowDead(r) || isColNull(keys, row) {
+			continue
+		}
+		key := keys.ints[row]
+		if next.probe(key) >= 0 {
+			next.duplicate = true
+			return &next, nil
+		}
+		pos := next.joinedSlot(key)
+		next.joined[pos] = vrs1DimHashSlot{key: key, row: int32(row)}
+	}
+	return &next, nil
+}
+
+// joinedSlot returns key's slot, or the empty slot where it belongs.
+func (dt *vrs1DimTable) joinedSlot(key int64) uint64 {
+	mask := uint64(len(dt.joined) - 1)
+	pos := (uint64(key) * vrs1JoinHashMul >> 32) & mask
+	for dt.joined[pos].row >= 0 && dt.joined[pos].key != key {
+		pos = (pos + 1) & mask
+	}
+	return pos
+}
+
+// current turns the row probeBase found for fk into the row fk has now.
+func (dt *vrs1DimTable) current(fk int64, row int) int {
+	if row >= 0 && !dt.delta.BaseDead(row) {
+		return row
+	}
+	if len(dt.joined) == 0 {
+		return -1
+	}
+	return int(dt.joined[dt.joinedSlot(fk)].row)
 }
 
 func (dt *vrs1DimTable) probe(fk int64) int {
+	row := dt.probeBase(fk)
+	if dt.delta != nil {
+		row = dt.current(fk, row)
+	}
+	return row
+}
+
+func (dt *vrs1DimTable) probeBase(fk int64) int {
 	if dt.isDense {
 		off := uint64(fk) - uint64(dt.minPK)
 		if off >= uint64(len(dt.dense)) {
@@ -333,60 +482,8 @@ func (dt *vrs1DimTable) probe(fk int64) int {
 	}
 }
 
-// probeWithSemiFilter checks the compact 1-word 2-bit blocked Bloom bitset
-// before probing the hash table (1 memory load, ~95% miss rejection, zero
-// false negatives since every key in hashSlots sets both bits in its word).
-func (dt *vrs1DimTable) probeWithSemiFilter(fk int64) int {
-	if len(dt.semiBits) != 0 {
-		h := uint64(fk) * vrs1JoinHashMul
-		pat := (uint64(1) << (h & 63)) | (uint64(1) << ((h >> 6) & 63))
-		if dt.semiBits[(h>>32)&dt.semiMask]&pat != pat {
-			return -1
-		}
-	}
-	return dt.probe(fk)
-}
-
 func (dt *vrs1DimTable) getCol(col int, kind durable.TypedColumnKind) (*vrs1ColBuf, error) {
-	dt.colMu.RLock()
-	for i := range dt.cols {
-		if dt.cols[i].col == col {
-			cb := &dt.cols[i].buf
-			dt.colMu.RUnlock()
-			return cb, nil
-		}
-	}
-	dt.colMu.RUnlock()
-
-	var buf vrs1ColBuf
-	buf.kind = kind
-	var sc storeio.VRT1StripeScratch
-	var err error
-	switch kind {
-	case durable.TypedColInt64, durable.TypedColTimestamp:
-		buf.ints, buf.nulls, err = dt.owner.ProjectInt64ColumnInto(nil, nil, col)
-	case durable.TypedColFloat64:
-		buf.floats, buf.nulls, err = dt.owner.ProjectFloat64ColumnInto(nil, nil, col, &sc)
-	case durable.TypedColBool:
-		buf.bools, buf.nulls, err = dt.owner.ProjectBoolColumnInto(nil, nil, col)
-	case durable.TypedColText:
-		buf.tBytes, buf.tSpans, buf.nulls, err = dt.owner.ProjectTextColumnInto(nil, nil, nil, col, &sc)
-	default:
-		return nil, durable.ErrTableVRS1Schema
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	dt.colMu.Lock()
-	defer dt.colMu.Unlock()
-	for i := range dt.cols {
-		if dt.cols[i].col == col {
-			return &dt.cols[i].buf, nil
-		}
-	}
-	dt.cols = append(dt.cols, vrs1CachedDimCol{col: col, buf: buf})
-	return &dt.cols[len(dt.cols)-1].buf, nil
+	return dt.columns.liveCol(dt.delta, col, kind)
 }
 
 type vrs1DimCacheKey struct {
@@ -463,6 +560,7 @@ func buildVRS1DimTable(idx *durable.TableVRS1Index, keyCol int) (*vrs1DimTable, 
 		schemaHash: idx.SchemaHash,
 		keyCol:     keyCol,
 		rowCount:   idx.RowCount,
+		columns:    getOrBuildVRS1FactCache(idx),
 	}
 	if len(keys) == 0 {
 		dt.isDense = true
@@ -579,6 +677,11 @@ type vrs1CollapsedDims struct {
 }
 
 func buildVRS1CollapsedDims(plan *vrs1JoinPlan, dimTables [vrs1JoinMaxTables]*vrs1DimTable, dimIdxs [vrs1JoinMaxTables]*durable.TableVRS1Index) (*vrs1CollapsedDims, bool, error) {
+	for t := 1; t < plan.numTables; t++ {
+		if dimTables[t].delta != nil {
+			return nil, false, nil
+		}
+	}
 	d1 := dimTables[1]
 	if d1 == nil || !d1.isDense || d1.rowCount > vrs1JoinMaxCollapseDimRows {
 		return nil, false, nil
@@ -1333,6 +1436,7 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 	var cols [vrs1JoinMaxTables]*durable.Table
 	var metas [vrs1JoinMaxTables]*tableMeta
 	var idxs [vrs1JoinMaxTables]*durable.TableVRS1Index
+	var deltas [vrs1JoinMaxTables]*durable.VRS1DeltaOverlay
 	var needBuild [vrs1JoinMaxTables]bool
 	anyBig := false
 	anyMissing := false
@@ -1346,12 +1450,12 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 		}
 		cols[i] = t.collection
 		metas[i] = t.meta
-		idx := t.collection.AttachedVRS1Live()
-		idxs[i] = idx
+		var live bool
+		idxs[i], deltas[i], live = t.collection.AttachedVRS1LiveWithDelta()
 		if t.collection.Len() >= vrs1AutoBuildMinRows {
 			anyBig = true
 		}
-		if idx == nil {
+		if !live {
 			needBuild[i] = true
 			anyMissing = true
 		}
@@ -1437,20 +1541,8 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 		if !needBuild[i] {
 			continue
 		}
-		snap, err := cols[i].Snapshot()
-		if err != nil {
-			return nil, false, nil
-		}
-		built, bErr := durable.BuildTableVRS1FromSnapshot(snap, jc.schemas[i], jc.pkCols[i])
-		_ = snap.Close()
-		if bErr != nil {
-			return nil, false, nil
-		}
-		cols[i].AttachVRS1(built)
-		idxs[i] = built
-	}
-	for i := 0; i < numTables; i++ {
-		if !idxs[i].MatchesTableState(cols[i]) {
+		var err error
+		if idxs[i], deltas[i], err = cols[i].BuildVRS1(jc.schemas[i], jc.pkCols[i]); err != nil {
 			return nil, false, nil
 		}
 	}
@@ -1470,11 +1562,7 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 	}
 
 	// Acquire / validate immutable fact column cache & dimension lookup tables.
-	fc := jc.factCols
-	if fc == nil || fc.owner != idxs[0] {
-		fc = getOrBuildVRS1FactCache(idxs[0])
-		jc.factCols = fc
-	}
+	fc := getOrBuildVRS1FactCache(idxs[0])
 	var dimTables [vrs1JoinMaxTables]*vrs1DimTable
 	for i := 1; i < numTables; i++ {
 		dt := jc.dimTables[i]
@@ -1486,6 +1574,16 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 			jc.dimTables[i] = built
 			dt = built
 		}
+		if dt.delta != deltas[i] {
+			if base, err := getOrBuildVRS1DimTable(idxs[i], plan.tables[i].rightCol); err != nil {
+				return nil, false, nil
+			} else if deltas[i] == nil {
+				dt = base
+			} else if dt, err = base.withDelta(deltas[i]); err != nil {
+				return nil, false, nil
+			}
+			jc.dimTables[i] = dt
+		}
 		if dt.duplicate {
 			// Non-unique dim key -> exact standard executor preserves multiplicity.
 			return nil, false, nil
@@ -1496,6 +1594,12 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 	r := vrs1JoinRowsPool.Get().(*vrs1JoinRows)
 	r.reset(c, s, plan)
 	r.factCache = fc
+	if r.factDelta = deltas[0]; r.factDelta != nil {
+		r.factDead = r.factDelta.AppendDead(r.factDeadBuf[:0], idxs[0].RowCount)
+		if r.factDead != nil {
+			r.factDeadBuf = r.factDead
+		}
+	}
 
 	// Bind predicates using caller arguments.
 	r.boundPreds = r.boundPreds[:0]
@@ -1532,6 +1636,9 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 	if plan.collapseEligible {
 		cd := jc.collapse
 		cdOK := cd != nil
+		for i := 1; i < numTables; i++ {
+			cdOK = cdOK && deltas[i] == nil
+		}
 		if cdOK {
 			for i := 1; i < numTables; i++ {
 				if jc.collapseIdxs[i] != idxs[i] {
@@ -1751,6 +1858,11 @@ type vrs1JoinRows struct {
 	factCols  []*vrs1ColBuf
 	factMap   []int // col ordinal -> index in factCols
 
+	// Changes to the fact table, and a bit per row that no longer counts.
+	factDelta   *durable.VRS1DeltaOverlay
+	factDead    []uint64
+	factDeadBuf []uint64
+
 	// IN-list reusable slices.
 	inI64 []int64
 	inF64 []float64
@@ -1792,6 +1904,7 @@ func (r *vrs1JoinRows) reset(c *conn, s *stmt, plan vrs1JoinPlan) {
 	r.fastSumMode = false
 	r.collapseRef = nil
 	r.factCache = nil
+	r.factDelta, r.factDead = nil, nil
 	r.factMap = r.factMap[:0]
 	r.factCols = r.factCols[:0]
 	r.aggTextArena = r.aggTextArena[:0]
@@ -1814,6 +1927,7 @@ func (r *vrs1JoinRows) releaseToPool() {
 	r.stmt = nil
 	r.collapseRef = nil
 	r.factCache = nil
+	r.factDelta, r.factDead = nil, nil
 	clear(r.factCols)
 	vrs1JoinRowsPool.Put(r)
 }
@@ -1824,7 +1938,7 @@ func (r *vrs1JoinRows) loadFactCol(idx *durable.TableVRS1Index, col int, kind du
 			return i, nil
 		}
 	}
-	cb, err := r.factCache.getCol(col, kind)
+	cb, err := r.factCache.liveCol(r.factDelta, col, kind)
 	if err != nil {
 		return -1, err
 	}
@@ -2019,6 +2133,7 @@ func (r *vrs1JoinRows) execCollapsed(factIdx *durable.TableVRS1Index, plan *vrs1
 	hasFKNulls := len(fkNulls) != 0
 	rowCount := len(fkInts)
 	groupHits := r.groupHits
+	dead := r.factDead
 	denseToGroup := cd.denseToGroup
 	d1MinPK := cd.d1MinPK
 	d1Span := uint64(len(denseToGroup))
@@ -2048,6 +2163,9 @@ func (r *vrs1JoinRows) execCollapsed(factIdx *durable.TableVRS1Index, plan *vrs1
 			fastCounts := r.fastCounts
 			if !hasFKNulls && !hasVNulls {
 				for row := 0; row < rowCount; row++ {
+					if dead != nil && dead[row>>6]&(1<<(uint(row)&63)) != 0 {
+						continue
+					}
 					off := uint64(fkInts[row]) - uint64(d1MinPK)
 					if off >= d1Span {
 						continue
@@ -2067,6 +2185,9 @@ func (r *vrs1JoinRows) execCollapsed(factIdx *durable.TableVRS1Index, plan *vrs1
 				}
 			} else {
 				for row := 0; row < rowCount; row++ {
+					if dead != nil && dead[row>>6]&(1<<(uint(row)&63)) != 0 {
+						continue
+					}
 					if hasFKNulls && (fkNulls[row>>3]&(1<<(uint(row)&7))) != 0 {
 						continue
 					}
@@ -2097,6 +2218,9 @@ func (r *vrs1JoinRows) execCollapsed(factIdx *durable.TableVRS1Index, plan *vrs1
 		}
 		if ao1.agg == sqlast.AggCount && ao1.col < 0 {
 			for row := 0; row < rowCount; row++ {
+				if dead != nil && dead[row>>6]&(1<<(uint(row)&63)) != 0 {
+					continue
+				}
 				if hasFKNulls && (fkNulls[row>>3]&(1<<(uint(row)&7))) != 0 {
 					continue
 				}
@@ -2127,6 +2251,9 @@ func (r *vrs1JoinRows) execCollapsed(factIdx *durable.TableVRS1Index, plan *vrs1
 
 	// General collapsed fact loop (supports fact WHERE, NULL FKs, all aggs).
 	for row := 0; row < rowCount; row++ {
+		if dead != nil && dead[row>>6]&(1<<(uint(row)&63)) != 0 {
+			continue
+		}
 		if hasFKNulls && (fkNulls[row>>3]&(1<<(uint(row)&7))) != 0 {
 			continue
 		}
@@ -2302,6 +2429,10 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 	}
 
 	factRows := idxs[0].RowCount
+	if r.factDelta != nil {
+		factRows += r.factDelta.RowCount
+	}
+	dead := r.factDead
 	stage1Hash := plan.numTables >= 2 && plan.tables[1].joinLeft == 0 &&
 		dimTables[1] != nil && !dimTables[1].isDense && len(dimTables[1].semiBits) != 0
 
@@ -2325,13 +2456,16 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 			fkNulls := fkBuf.nulls
 			hasFKNulls := len(fkNulls) != 0
 			for frow := start; frow < end; frow++ {
+				if dead != nil && dead[frow>>6]&(1<<(uint(frow)&63)) != 0 {
+					continue
+				}
 				if hasFKNulls && (fkNulls[frow>>3]&(1<<(uint(frow)&7))) != 0 {
 					continue
 				}
 				fk := fkInts[frow]
 				h := uint64(fk) * vrs1JoinHashMul
 				pat := (uint64(1) << (h & 63)) | (uint64(1) << ((h >> 6) & 63))
-				if semiBits[(h>>32)&semiMask]&pat != pat {
+				if d1.delta == nil && semiBits[(h>>32)&semiMask]&pat != pat {
 					continue
 				}
 				idx := h & d1Mask
@@ -2346,6 +2480,9 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 						break
 					}
 					idx = (idx + 1) & d1Mask
+				}
+				if d1.delta != nil {
+					dr = d1.current(fk, dr)
 				}
 				if dr < 0 {
 					continue
@@ -2418,6 +2555,9 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 			return 0, 0, true
 		}
 		for frow := start; frow < end; frow++ {
+			if dead != nil && dead[frow>>6]&(1<<(uint(frow)&63)) != 0 {
+				continue
+			}
 			rows[0] = frow
 			if len(predsByTbl[0]) != 0 {
 				matched := true
@@ -2450,7 +2590,7 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 					fk := fkBuf.ints[pr]
 					h := uint64(fk) * vrs1JoinHashMul
 					pat := (uint64(1) << (h & 63)) | (uint64(1) << ((h >> 6) & 63))
-					if semiBits[(h>>32)&semiMask]&pat != pat {
+					if d1.delta == nil && semiBits[(h>>32)&semiMask]&pat != pat {
 						rowOK = false
 						break
 					}

@@ -123,23 +123,20 @@ func (d *Database) RefreshTableVRS1(tableName string) (*durable.TableVRS1Index, 
 	}
 	meta := t.meta
 	col := t.collection
-	snap, err := col.Snapshot()
 	db.mu.RUnlock()
-	if err != nil {
-		return nil, err
-	}
-	defer snap.Close()
 
 	schema, pkCol, _, ok := compileTableVRS1Schema(meta)
 	if !ok {
 		return nil, nil
 	}
-	idx, err := durable.BuildTableVRS1FromSnapshot(snap, schema, pkCol)
-	if err != nil {
-		return nil, err
+	for {
+		idx, delta, err := col.BuildVRS1(schema, pkCol)
+		if err != nil || delta == nil {
+			return idx, err
+		}
+		// Refresh asks for the rows in columns, without changes beside them.
+		col.AttachVRS1(nil)
 	}
-	col.AttachVRS1(idx)
-	return idx, nil
 }
 
 // TableVRS1Index returns the live snapshot-matching TableVRS1Index attached
@@ -203,10 +200,8 @@ type stmtVRS1Cache struct {
 	dirtyTextBuf []byte
 
 	// Stmt-local pointers to shared immutable wire-frame arena and live patch.
-	wfOwner        *durable.TableVRS1Index
-	wfEntry        *vrs1WireFrameEntry
-	livePatchOwner *durable.TableVRS1Index
-	livePatch      *durable.VRS1LivePatch
+	wfOwner *durable.TableVRS1Index
+	wfEntry *vrs1WireFrameEntry
 
 	// Cached immutable work columns (for agg / filter / order-limit) and
 	// compiled exprjit programs keyed on immutable *durable.TableVRS1Index.
@@ -1556,28 +1551,9 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 	}
 
 	if idx == nil {
-		snap, err := col.Snapshot()
-		if err != nil {
+		var err error
+		if idx, delta, err = col.BuildVRS1(schema, pkCol); err != nil {
 			return nil, false, nil
-		}
-		built, bErr := durable.BuildTableVRS1FromSnapshot(snap, schema, pkCol)
-		_ = snap.Close()
-		if bErr != nil {
-			return nil, false, nil
-		}
-		col.AttachVRS1(built)
-		idx = built
-		delta = nil
-	}
-
-	// Re-check snapshot/delta identity after any auto-build (concurrent write fallback).
-	if delta == nil {
-		if !idx.MatchesTableState(col) {
-			var ok bool
-			idx, delta, ok = col.AttachedVRS1LiveWithDelta()
-			if !ok {
-				return nil, false, nil
-			}
 		}
 	}
 
@@ -1613,21 +1589,13 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 			return nil, false, nil
 		}
 		if delta != nil {
-			if dIdx, ins := delta.LookupInsertPK(pkVal); ins {
-				clear(args)
-				r := vrs1RowsPool.Get().(*vrs1Rows)
-				r.reset(c, s, idx, plan, 0, 1)
-				if err := r.preparePointDelta(delta, dIdx); err != nil {
-					r.releaseToPool()
-					return nil, false, nil
-				}
-				c.open = true
-				return r, true, nil
-			}
+			// The table itself finds one row by key in less time than it takes
+			// to look through the changes.
+			return nil, false, nil
 		}
 		var row int
 		var found bool
-		if delta == nil && vc.ensureFactCache(idx) == nil && vc.ensureDensePK(idx) {
+		if vc.ensureFactCache(idx) == nil && vc.ensureDensePK(idx) {
 			row, found = vc.lookupDensePK(pkVal)
 		} else {
 			var err error
@@ -1642,21 +1610,6 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 			r.reset(c, s, idx, plan, 0, 0)
 			c.open = true
 			return r, true, nil
-		}
-		if delta != nil {
-			if dIdx, status := delta.LookupBasePatch(row); status == durable.VRS1PatchDeleted {
-				r.reset(c, s, idx, plan, 0, 0)
-				c.open = true
-				return r, true, nil
-			} else if status == durable.VRS1PatchUpdated {
-				r.reset(c, s, idx, plan, 0, 1)
-				if err := r.preparePointDelta(delta, dIdx); err != nil {
-					r.releaseToPool()
-					return nil, false, nil
-				}
-				c.open = true
-				return r, true, nil
-			}
 		}
 		r.reset(c, s, idx, plan, row, row+1)
 		if vc.ensureFactCache(idx) == nil {
@@ -2194,10 +2147,8 @@ func (r *vrs1Rows) execExtended(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, 
 		}
 		rows := r.rowList[:0]
 		for row := lo; row < hi; row++ {
-			if delta != nil {
-				if _, st := delta.LookupBasePatch(row); st != durable.VRS1PatchNone {
-					continue
-				}
+			if delta.BaseDead(row) {
+				continue
 			}
 			if activePreds == 0 || r.rowMatches(preds, row) {
 				rows = append(rows, row)
@@ -2208,6 +2159,9 @@ func (r *vrs1Rows) execExtended(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, 
 		}
 		if delta != nil && (!plan.hasLimit || int64(len(rows)) < limit) {
 			for dr := range delta.RowCount {
+				if delta.RowDead(dr) {
+					continue
+				}
 				if (lo != 0 || hi != idx.RowCount) && !vrs1DeltaRowInPKRange(delta, dr, idx, preds) {
 					continue
 				}
@@ -2270,11 +2224,22 @@ func (r *vrs1Rows) execExtended(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, 
 		}
 	}
 
+	if delta != nil && plan.hasLimit && limit > 0 && limit < int64(hi-lo) {
+		rows := r.topKWithDelta(idx, delta, plan, preds, activePreds, orderCB, lo, hi, int(limit))
+		r.rowList = rows
+		r.useRowList = true
+		r.cur, r.end = 0, len(rows)
+		if len(rows) == 0 {
+			return nil
+		}
+		return r.prepareTaggedRowOutput(idx, delta, plan, rows)
+	}
+
 	// Delta-aware ORDER BY path: collect live tagged rows, sort, limit, materialize.
 	if delta != nil {
 		rows := r.rowList[:0]
 		for row := lo; row < hi; row++ {
-			if _, st := delta.LookupBasePatch(row); st != durable.VRS1PatchNone {
+			if delta.BaseDead(row) {
 				continue
 			}
 			if activePreds == 0 || r.rowMatches(preds, row) {
@@ -2282,6 +2247,9 @@ func (r *vrs1Rows) execExtended(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, 
 			}
 		}
 		for dr := range delta.RowCount {
+			if delta.RowDead(dr) {
+				continue
+			}
 			if (lo != 0 || hi != idx.RowCount) && !vrs1DeltaRowInPKRange(delta, dr, idx, preds) {
 				continue
 			}
@@ -2379,6 +2347,103 @@ func (r *vrs1Rows) execExtended(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, 
 		return nil
 	}
 	return r.prepareSelectedOutput(idx, plan, rows)
+}
+
+// topKWithDelta returns the first k rows in order from the base rows that
+// still count and the overlay's rows, which are numbered from idx.RowCount.
+func (r *vrs1Rows) topKWithDelta(
+	idx *durable.TableVRS1Index, delta *durable.VRS1DeltaOverlay, plan vrs1QueryPlan,
+	preds []vrs1BoundPred, activePreds int, orderCB *vrs1ColBuf, lo, hi, k int,
+) []int {
+	baseCount := idx.RowCount
+	compare := func(a, b int) int {
+		return vrs1CompareTaggedOrder(a, b, baseCount, orderCB, delta, plan.orderCol, plan.orderDesc, plan.orderNullsFirst)
+	}
+	// h is a heap with the last of the k best rows on top.
+	h := r.rowList[:0]
+	if cap(h) < k {
+		h = make([]int, 0, k)
+	}
+	siftDown := func(i int) {
+		for {
+			m := 2*i + 1
+			if m >= len(h) {
+				return
+			}
+			if m+1 < len(h) && compare(h[m+1], h[m]) > 0 {
+				m++
+			}
+			if compare(h[i], h[m]) >= 0 {
+				return
+			}
+			h[i], h[m] = h[m], h[i]
+			i = m
+		}
+	}
+	offer := func(row int) {
+		if len(h) < k {
+			h = append(h, row)
+			if len(h) == k {
+				for i := k/2 - 1; i >= 0; i-- {
+					siftDown(i)
+				}
+			}
+			return
+		}
+		if compare(row, h[0]) < 0 {
+			h[0] = row
+			siftDown(0)
+		}
+	}
+	// The overlay first: it is small, and it may already hold a good bound.
+	for dr := range delta.RowCount {
+		if delta.RowDead(dr) ||
+			(lo != 0 || hi != baseCount) && !vrs1DeltaRowInPKRange(delta, dr, idx, preds) ||
+			activePreds > 0 && !vrs1DeltaRowMatches(delta, preds, dr) {
+			continue
+		}
+		offer(baseCount + dr)
+	}
+	ints := orderCB.ints
+	isInt := !vrs1HasAnyNullByte(orderCB.nulls, baseCount) &&
+		(plan.orderKind == durable.TypedColInt64 || plan.orderKind == durable.TypedColTimestamp)
+	for row := lo; row < hi; row++ {
+		if isInt && len(h) == k {
+			// One comparison rules out nearly every row. The bound is the
+			// worst row kept, wherever that row is.
+			var worst int64
+			if top := h[0]; top < baseCount {
+				worst = ints[top]
+			} else if delta.IsNull(plan.orderCol, top-baseCount) {
+				if plan.orderNullsFirst {
+					break // only NULLs can come first, and the base has none
+				}
+				isInt = false
+				row--
+				continue
+			} else {
+				worst = delta.Ints[plan.orderCol][top-baseCount]
+			}
+			if plan.orderDesc {
+				for row < hi && ints[row] <= worst {
+					row++
+				}
+			} else {
+				for row < hi && ints[row] >= worst {
+					row++
+				}
+			}
+			if row == hi {
+				break
+			}
+		}
+		if delta.BaseDead(row) || activePreds > 0 && !r.rowMatches(preds, row) {
+			continue
+		}
+		offer(row)
+	}
+	slices.SortFunc(h, compare)
+	return h
 }
 
 func (r *vrs1Rows) topKInt64NoNull(vals []int64, lo, hi, k int, desc bool) []int {
@@ -3192,10 +3257,8 @@ func (r *vrs1Rows) execAgg(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, delta
 	}
 
 	for row := startRow; row < hi; row++ {
-		if delta != nil {
-			if _, st := delta.LookupBasePatch(row); st != durable.VRS1PatchNone {
-				continue
-			}
+		if delta.BaseDead(row) {
+			continue
 		}
 		if activePreds > 0 && !r.rowMatches(preds, row) {
 			continue

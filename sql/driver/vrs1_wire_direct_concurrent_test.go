@@ -562,7 +562,7 @@ func TestVRS1WireDirectDirty16ReadersConcurrentWrites(t *testing.T) {
 	wg.Wait()
 }
 
-func TestVRS1WireDirectWireFrameLivePatchAndVRT1Parity(t *testing.T) {
+func TestVRS1WireDirectWireFrameChangesAndVRT1Parity(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(filepath.Join(t.TempDir(), "wf_lp_vrt1.vdb"))
 	if err != nil {
@@ -601,7 +601,6 @@ func TestVRS1WireDirectWireFrameLivePatchAndVRT1Parity(t *testing.T) {
 	if err != nil || idx == nil {
 		t.Fatalf("RefreshTableVRS1: idx=%v err=%v", idx, err)
 	}
-	defer idx.InvalidateLivePatch()
 
 	p, err := sess.Prepare(ctx, `SELECT id, grp, val, score, flag, body FROM docs WHERE id = $1`)
 	if err != nil {
@@ -638,39 +637,32 @@ func TestVRS1WireDirectWireFrameLivePatchAndVRT1Parity(t *testing.T) {
 		t.Fatalf("clean WireFrameCache warm allocs = %.2f, want 0", allocsClean)
 	}
 
-	// 2. Live-patched int64 parity & zero-alloc via WireFrameCache partial patch.
-	if !idx.ApplyLiveInt64Patch("val", 5, 987654321) {
-		t.Fatal("ApplyLiveInt64Patch failed")
+	// 2. A change elsewhere in the table leaves this row's frame as good, once a
+	// query has taken the change in.
+	if _, err := sess.Exec(ctx, `UPDATE docs SET val = 987654321 WHERE id = 6`); err != nil {
+		t.Fatal(err)
+	}
+	col := db.connector.db.tables["docs"].collection
+	if _, delta, ok := col.AttachedVRS1LiveWithDelta(); !ok || delta == nil {
+		t.Fatal("the columns stopped following the table")
 	}
 	vc := p.statement.vrs1Cache
-	vc.livePatchOwner = nil // force refresh to pick up newly registered patch
-	for _, fmts := range [][]int16{nil, {1}} {
-		var rows int64
-		var handled bool
-		dst, rows, handled, err = p.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, fmts, [2]int64{5}, 1, nil)
-		if err != nil || !handled || rows != 1 {
-			t.Fatalf("live-patched fmts=%v: rows=%d handled=%v err=%v", fmts, rows, handled, err)
-		}
-		if fmts == nil && !bytes.Contains(dst, []byte("987654321")) {
-			t.Fatalf("live-patched text frame missing 987654321: %q", dst)
-		}
-		if fmts != nil {
-			var binVal [8]byte
-			binary.BigEndian.PutUint64(binVal[:], 987654321)
-			if !bytes.Contains(dst, binVal[:]) {
-				t.Fatalf("live-patched binary frame missing 987654321")
-			}
+	for _, id := range []int64{5, 6} {
+		want, _ := encodeRowViaQueryForParity(t, p, ctx, id, colOIDs, nil)
+		dst, _, handled, err := p.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, nil, [2]int64{id}, 1, nil)
+		if err != nil || !handled || !bytes.Equal(dst, want) {
+			t.Fatalf("row %d after a change: %q, want %q (handled=%v err=%v)", id, dst, want, handled, err)
 		}
 	}
-	allocsLP := testing.AllocsPerRun(500, func() {
+	allocsChanged := testing.AllocsPerRun(500, func() {
 		var handled bool
 		dst, _, handled, err = p.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, nil, [2]int64{5}, 1, nil)
 		if err != nil || !handled {
-			t.Fatalf("live-patch wf hot err=%v handled=%v", err, handled)
+			t.Fatalf("frame after a change: err=%v handled=%v", err, handled)
 		}
 	})
-	if allocsLP != 0 {
-		t.Fatalf("live-patched WireFrameCache warm allocs = %.2f, want 0", allocsLP)
+	if allocsChanged != 0 {
+		t.Fatalf("frame after a change allocs = %.2f, want 0", allocsChanged)
 	}
 
 	// 3. Direct VRT1 binary tuple decode parity & zero-alloc.
@@ -711,11 +703,10 @@ func TestVRS1WireDirectWireFrameLivePatchAndVRT1Parity(t *testing.T) {
 		t.Fatalf("VRT1 binary decode warm allocs = %.2f, want 0", allocsVRT)
 	}
 
-	// 4. MarkRowMutated forces fallback to live MVCC-exact AppendRaw.
+	// 4. A changed row comes from the table.
 	if _, err := sess.Exec(ctx, `UPDATE docs SET val = 777777 WHERE id = 5`); err != nil {
 		t.Fatal(err)
 	}
-	idx.MarkRowMutated(5)
 	wantAfterMut, wantAfterRows := encodeRowViaQueryForParity(t, p, ctx, 5, colOIDs, nil)
 	var afterRows int64
 	var afterHandled bool
@@ -752,14 +743,13 @@ func BenchmarkWireFrameCache(b *testing.B) {
 		b.Fatal(err)
 	}
 	vc := p.statement.vrs1Cache
-	idx := vc.wfOwner
 	wf := vc.wfEntry
 
 	b.Run("wire_frame_clean", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			var ok bool
-			dst, ok = wf.encodeRow(dst[:0], 41, nil)
+			dst, ok = wf.encodeRow(dst[:0], 41)
 			if !ok {
 				b.Fatal("encodeRow failed")
 			}
@@ -772,21 +762,6 @@ func BenchmarkWireFrameCache(b *testing.B) {
 			dst, ok = encodeVRS1CachedRowDirectPGv3(dst[:0], vc.projCols, 41, colOIDs, nil)
 			if !ok {
 				b.Fatal("encodeVRS1CachedRowDirectPGv3 failed")
-			}
-		}
-	})
-	if !idx.ApplyLiveInt64Patch("val", 42, 999999) {
-		b.Fatal("ApplyLiveInt64Patch failed")
-	}
-	defer idx.InvalidateLivePatch()
-	lp := idx.LivePatch()
-	b.Run("wire_frame_live_patch", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			var ok bool
-			dst, ok = wf.encodeRow(dst[:0], 41, lp)
-			if !ok {
-				b.Fatal("encodeRow live patch failed")
 			}
 		}
 	})

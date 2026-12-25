@@ -393,6 +393,7 @@ func (c *Table) journalBeforePublishLocked(
 		kind = storeio.RecoveryRecordKindDelete
 		value = nil
 	}
+	c.logRowChange(deleting, generation, key, value)
 	return c.journalRecordBeforePublishLocked(kind, generation, key, value)
 }
 
