@@ -398,6 +398,7 @@ type primaryExactEpoch struct {
 	// leave a conservative true until the epoch is recycled.
 	mayHaveRebase  atomic.Bool
 	tileEntryCount atomic.Uint32
+	termEntryCount atomic.Uint32 // entries readers may visit
 
 	// liveStorage is the epoch-owned backing for the flat live table a dirty
 	// fold clones into: the previous epoch's slots are copied verbatim and
@@ -502,6 +503,7 @@ func (e *primaryExactEpoch) dropOverlaySlabs() {
 	e.tileRecordCount.Store(0)
 	e.mayHaveRebase.Store(false)
 	e.tileEntryCount.Store(0)
+	e.termEntryCount.Store(0)
 }
 
 func (e *primaryExactEpoch) termRecordCap() int {
@@ -600,6 +602,7 @@ func (e *primaryExactEpoch) reset() {
 	e.tileRecordCount.Store(0)
 	e.mayHaveRebase.Store(false)
 	e.tileEntryCount.Store(0)
+	e.termEntryCount.Store(0)
 	clear(e.liveStorage.slots)
 	e.liveStorage.count = 0
 }
@@ -691,6 +694,7 @@ func (e *primaryExactEpoch) reserveTermEntry(
 		at = (at + 1) & mask
 	}
 	e.termTable.fill(at, entryIdx)
+	e.termEntryCount.Store(entryIdx)
 	return entryIdx, true
 }
 

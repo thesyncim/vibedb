@@ -1415,14 +1415,7 @@ func (s *Snapshot) rangePrimaryMasks(
 				}
 			}
 		}
-		var overlaid bool
-		if s.live != nil {
-			overlaid = s.live.captured.head(group.bucket) != 0
-		} else {
-			overlaid = state.root.Generation > state.root.PrimaryRoot.Generation &&
-				s.collection.overlay().pendingBucket(group.bucket)
-		}
-		if overlaid {
+		if s.waitingLeaf(group.bucket) {
 			scratch, err = s.rangePrimaryOverlayMaskedLeaf(
 				header, payload, group.bucket, bounds, group.selected,
 				lower, upper, lowerExclusive, scratch, fn,
@@ -1476,9 +1469,7 @@ func (s *Snapshot) rangePrimaryMasks(
 // rangePrimaryOverlayMaskedLeaf visits the selected rows of one leaf that has
 // rows waiting in the overlay, in key order. Only selected rows are decoded. An
 // overlay record owns its slot: the leaf's row there is an older version of the
-// same row, or a row deleted before the slot was reused. The generation bound
-// is essential: the shared overlay may already hold records of a newer
-// publication than this snapshot's cut.
+// same row, or a row deleted before the slot was reused.
 func (s *Snapshot) rangePrimaryOverlayMaskedLeaf(
 	header storeio.PageHeader,
 	payload []byte,
@@ -1496,21 +1487,8 @@ func (s *Snapshot) rangePrimaryOverlayMaskedLeaf(
 	if !ok || stripe.Len() > storeio.CommonPrimaryLeafWideSlots {
 		return scratch, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	overlay := s.collection.overlayAt(s.state.root.Generation)
 	var buffer [storeio.CommonPrimaryLeafWideSlots]uint16
-	var records []uint16
-	var err error
-	if s.live != nil {
-		overlay = s.live.overlay
-		records, err = overlay.appendLatestBucketRecordsUnorderedFromHead(
-			buffer[:0], bucket, s.live.captured.head(bucket),
-			0, s.state.root.Generation,
-		)
-	} else {
-		records, err = overlay.appendLatestBucketRecordsUnordered(
-			buffer[:0], bucket, s.state.root.Generation,
-		)
-	}
+	overlay, records, err := s.waitingRecords(buffer[:0], bucket)
 	if err != nil {
 		return scratch, err
 	}

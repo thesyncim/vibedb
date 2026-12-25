@@ -3,6 +3,7 @@ package durable
 import (
 	"bytes"
 	"math/bits"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -49,10 +50,16 @@ type OrderedTopKScratch struct {
 	batchKeySt []uint32
 	batchKeyEn []uint32
 	rowVals    []storeio.CompactPointValue
+
+	// Terms of rows that no index leaf holds yet, in key order.
+	waiting [][]byte
+	probe   []store.Mask
+	index   IndexWorkspace
+	chunk   [256]orderedTopKPosting
 }
 
 // OrderedTopKResult reports progress from VisitIndexPrefixOrderedTopK.
-// Supported is false when any overlay, NULL/truncated/mixed-type order key,
+// Supported is false when any NULL/truncated/mixed-type order key,
 // non-unique tie cut, overflow, union, escaped string, or corruption guard
 // declined the fast path; the caller must then run the general executor.
 type OrderedTopKResult struct {
@@ -70,8 +77,9 @@ type OrderedTopKResult struct {
 // immediately once onRow has accepted need rows (after completing the current
 // term boundary).
 //
+// Rows and index terms that wait for the next checkpoint are read in place.
+//
 // Soundness guarantees (fail-closed -> Supported=false):
-//   - Declines when any exact-term or tile overlay is present.
 //   - Declines when any visited term (or any term in [start..end] under DESC
 //     NULLS FIRST) is truncated below len(prefix)+orderCols, contains NULL in
 //     an order column, or mixes orderedkey scalar kinds within an order column.
@@ -95,9 +103,6 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 ) (OrderedTopKResult, error) {
 	if s == nil || s.collection == nil || s.state == nil {
 		return OrderedTopKResult{}, ErrClosed
-	}
-	if s.live != nil {
-		return OrderedTopKResult{}, nil
 	}
 	if sc == nil || orderCols <= 0 || len(prefix) == 0 || len(projKeys) == 0 || need <= 0 || onRow == nil {
 		return OrderedTopKResult{}, nil
@@ -128,10 +133,9 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 			return OrderedTopKResult{}, err
 		}
 	}
-	// Post-mutation overlay fallback: decline cleanly to the exact general path.
-	if epoch.termRecordCount.Load() != 0 || epoch.tileRecordCount.Load() != 0 {
-		return OrderedTopKResult{}, nil
-	}
+	// merged is set when terms changed since the index leaves were written.
+	// Each term's postings are then resolved at the snapshot's generation.
+	merged := epoch.termRecordCount.Load() != 0 || epoch.tileRecordCount.Load() != 0
 	if int(indexID) >= len(epoch.exact) {
 		return OrderedTopKResult{Supported: true}, nil
 	}
@@ -197,7 +201,12 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 	}
 
 	resident := &epoch.exact[indexID]
-	if len(resident.leaves) == 0 {
+	sc.waiting = sc.waiting[:0]
+	if merged {
+		sc.waiting = s.appendWaitingTerms(sc.waiting, indexID, idxLower, idxUpper)
+		defer func() { clear(sc.waiting) }()
+	}
+	if len(resident.leaves) == 0 && len(sc.waiting) == 0 {
 		return OrderedTopKResult{Supported: true}, nil
 	}
 
@@ -209,37 +218,74 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 	if endLeaf < startLeaf {
 		endLeaf = startLeaf
 	}
-	if endLeaf >= len(resident.leaves) {
-		endLeaf = len(resident.leaves) - 1
+	if len(resident.leaves) != 0 {
+		endLeaf = min(endLeaf, len(resident.leaves)-1)
+		for endLeaf > startLeaf && bytes.Compare(resident.leaves[endLeaf].firstKey, idxUpper) >= 0 {
+			endLeaf--
+		}
 	}
 
 	minArity := prefixLen + orderCols
 	var orderKinds [store.MaxIndexColumns]orderedkey.Kind
 	var orderKindsSet [store.MaxIndexColumns]bool
 
-	// Under DESC NULLS FIRST, NULLs/truncated terms sort at the start of the
-	// index range. Verify in O(index terms) (zero primary leaf pins) that no
-	// term in [startLeaf..endLeaf] carries NULL or truncation in order columns.
-	// When startLeaf == endLeaf (common single-leaf hot entity), validate and
-	// collect termRefs in ONE single pass so we never decode the leaf twice.
-	singleLeafChecked := false
 	var termSeq uint32
-	if desc && nullsFirst {
-		if startLeaf == endLeaf {
-			leaf := &resident.leaves[startLeaf]
-			if bytes.Compare(leaf.firstKey, idxUpper) >= 0 {
-				return OrderedTopKResult{Supported: true}, nil
+	// collect reads the postings of the terms in one index leaf's part of the
+	// range, in key order, into sc.termRefs. It reports false when a term
+	// cannot be ordered by its key.
+	collect := func(at int) (bool, error) {
+		refs := sc.termRefs[:0]
+		sc.lastKey = sc.lastKey[:0]
+		waiting := sc.waiting
+		if at > startLeaf {
+			waiting = waiting[waitingTermsBefore(waiting, resident.leaves[at].firstKey):]
+		}
+		if at < endLeaf {
+			waiting = waiting[:waitingTermsBefore(waiting, resident.leaves[at+1].firstKey)]
+		}
+		resolve := func(key []byte) error {
+			var err error
+			sc.probe, err = s.appendPrimaryExactMasksKey(sc.probe[:0], &sc.index, indexID, key)
+			if err != nil || len(sc.probe) == 0 {
+				return err
 			}
-			refs := sc.termRefs[:0]
-			sc.lastKey = sc.lastKey[:0]
-			it := leaf.view.Range(idxLower, idxUpper)
+			termSeq++
+			for _, mask := range sc.probe {
+				refs = append(refs, orderedTopKPosting{tileID: mask.Chunk, bits: mask.Bits, termSeq: termSeq})
+			}
+			return nil
+		}
+		if at < len(resident.leaves) {
+			it := resident.leaves[at].view.Range(idxLower, idxUpper)
 			for {
 				key, match, next := it.Next()
 				if !next {
 					break
 				}
 				if !checkOrderedTermKey(key, prefixLen, minArity, &orderKinds, &orderKindsSet) {
-					return OrderedTopKResult{}, nil
+					return false, nil
+				}
+				if merged {
+					for len(waiting) != 0 && bytes.Compare(waiting[0], key) < 0 {
+						if err := resolve(waiting[0]); err != nil {
+							return false, err
+						}
+						waiting = waiting[1:]
+					}
+					// The postings of one term can fill several leaves. The
+					// lookup returns all of them, so only one leaf asks.
+					if at < endLeaf && bytes.Equal(key, resident.leaves[at+1].firstKey) {
+						continue
+					}
+					hash := storeio.IndexTermRouteHash(s.collection.storeID, key)
+					if epoch.mayHaveRebase.Load() || at > startLeaf && bytes.Equal(key, resident.leaves[at].firstKey) ||
+						epoch.lookupTermEntry(primaryExactTermChainHash(hash, indexID), indexID, key) != primaryExactNilIdx {
+						if err := resolve(key); err != nil {
+							return false, err
+						}
+						continue
+					}
+					// No row with this term changed, so its leaf is the answer.
 				}
 				if len(sc.lastKey) == 0 || !bytes.Equal(sc.lastKey, key) {
 					termSeq++
@@ -251,8 +297,9 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 					if !ok {
 						break
 					}
-					if mask.Chunk != 0 || mask.Bits == 0 {
-						return OrderedTopKResult{}, storeio.ErrPrimaryExactIndexCorrupt
+					if mask.Chunk != 0 || mask.Bits == 0 ||
+						merged && mask.Bits&^epoch.resolveLiveWord(tileID, s.state.root.Generation, true) != 0 {
+						return false, storeio.ErrPrimaryExactIndexCorrupt
 					}
 					refs = append(refs, orderedTopKPosting{
 						tileID:  tileID,
@@ -261,19 +308,40 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 					})
 				}
 			}
-			sc.termRefs = refs
-			singleLeafChecked = true
-			if len(refs) == 0 {
+		}
+		for _, key := range waiting {
+			if err := resolve(key); err != nil {
+				return false, err
+			}
+		}
+		sc.termRefs = refs
+		return true, nil
+	}
+
+	for _, key := range sc.waiting {
+		if !checkOrderedTermKey(key, prefixLen, minArity, &orderKinds, &orderKindsSet) {
+			return OrderedTopKResult{}, nil
+		}
+	}
+	// Under DESC NULLS FIRST, NULLs/truncated terms sort at the start of the
+	// index range. Verify in O(index terms) (zero primary leaf pins) that no
+	// term in [startLeaf..endLeaf] carries NULL or truncation in order columns.
+	// When startLeaf == endLeaf (common single-leaf hot entity), validate and
+	// collect termRefs in ONE single pass so we never decode the leaf twice.
+	collected := false
+	if desc && nullsFirst {
+		if startLeaf == endLeaf {
+			ok, err := collect(startLeaf)
+			if err != nil || !ok {
+				return OrderedTopKResult{}, err
+			}
+			collected = true
+			if len(sc.termRefs) == 0 {
 				return OrderedTopKResult{Supported: true}, nil
 			}
 		} else {
 			for at := startLeaf; at <= endLeaf; at++ {
-				leaf := &resident.leaves[at]
-				if bytes.Compare(leaf.firstKey, idxUpper) >= 0 {
-					endLeaf = at - 1
-					break
-				}
-				it := leaf.view.Range(idxLower, idxUpper)
+				it := resident.leaves[at].view.Range(idxLower, idxUpper)
 				for {
 					key, _, next := it.Next()
 					if !next {
@@ -283,9 +351,6 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 						return OrderedTopKResult{}, nil
 					}
 				}
-			}
-			if endLeaf < startLeaf {
-				return OrderedTopKResult{Supported: true}, nil
 			}
 		}
 	}
@@ -333,13 +398,15 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 		if !ok {
 			return storeio.CompactPrimaryStripeView{}, false, store.ErrMaskChunk
 		}
-		if state.root.Generation > state.root.PrimaryRoot.Generation &&
-			s.collection.overlay().pendingBucket(bucket) {
-			return storeio.CompactPrimaryStripeView{}, false, nil
-		}
 		res.PrimaryBuckets++
-		if route.Ref.Generation <= state.root.Generation {
-			lease, err := router.AcquireLeaf(s.collection.cache, route)
+		if s.live != nil || route.Ref.Generation <= state.root.Generation {
+			var lease storeio.PageLease
+			var err error
+			if s.live != nil {
+				lease, err = s.live.acquireLeaf(route)
+			} else {
+				lease, err = router.AcquireLeaf(s.collection.cache, route)
+			}
 			if err != nil {
 				return storeio.CompactPrimaryStripeView{}, false, err
 			}
@@ -401,11 +468,11 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 		}
 		// Ensure all postings in this chunk are single-bit and live; if any
 		// posting has multiple bits, fall back cleanly on the rare tie path.
-		// Chunks hold at most 64 postings so a linear scan beats AES map hashing.
+		// Few postings, so a linear scan beats AES map hashing.
 		buckets := sc.buckets[:0]
 		for i := range n {
 			p := chunk[i]
-			if p.bits&^epoch.live.word(p.tileID) != 0 {
+			if !merged && p.bits&^epoch.live.word(p.tileID) != 0 {
 				return false, false, storeio.ErrPrimaryExactIndexCorrupt
 			}
 			if bits.OnesCount64(p.bits) != 1 {
@@ -475,9 +542,19 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 			if !ok {
 				return false, false, nil
 			}
-			nRows, allProjected, pErr := stripe.ExtractMaskColumnsSkipKeys(
-				b.mask, projKeys, lower, upper, lowerExclusive, !hasKeyBounds, &sc.maskProj,
-			)
+			var nRows int
+			var allProjected bool
+			var pErr error
+			if s.waitingLeaf(b.bucket) {
+				nRows, allProjected, pErr = s.projectWaitingLeaf(
+					&stripe, b.bucket, b.mask, projKeys, lower, upper, lowerExclusive,
+					!hasKeyBounds, &sc.maskProj,
+				)
+			} else {
+				nRows, allProjected, pErr = stripe.ExtractMaskColumnsSkipKeys(
+					b.mask, projKeys, lower, upper, lowerExclusive, !hasKeyBounds, &sc.maskProj,
+				)
+			}
 			if pErr != nil {
 				return false, false, pErr
 			}
@@ -568,22 +645,14 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 
 	// Process a slice of postings in exact priority order using adaptive chunks:
 	// first chunk == need (so high-selectivity queries like p6 scan zero extra
-	// rows!), subsequent chunks grow up to 64 to amortize bucket pinning.
-	var chunkBuf [64]orderedTopKPosting
+	// rows!), subsequent chunks grow fast: each reads its rows' leaves again.
+	chunkBuf := &sc.chunk
 	processOrdered := func(refs []orderedTopKPosting, reverse bool) (stop, sup bool, err error) {
-		firstChunk := true
+		want := min(need, len(chunkBuf))
 		idx := 0
 		total := len(refs)
 		for idx < total {
-			want := 64
-			if firstChunk {
-				want = min(need, 64)
-				firstChunk = false
-			}
-			remain := total - idx
-			if want > remain {
-				want = remain
-			}
+			want = min(want, total-idx)
 			if reverse {
 				for j := range want {
 					chunkBuf[j] = refs[total-1-idx-j]
@@ -596,119 +665,29 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 			if err != nil || !sup || stop {
 				return stop, sup, err
 			}
+			want = min(max(4*want, 64), len(chunkBuf))
 		}
 		return false, true, nil
 	}
 
+	at, last, step := startLeaf, endLeaf, 1
 	if desc {
-		for at := endLeaf; at >= startLeaf; at-- {
-			var refs []orderedTopKPosting
-			if singleLeafChecked {
-				res.IndexLeaves++
-				refs = sc.termRefs
-			} else {
-				leaf := &resident.leaves[at]
-				if bytes.Compare(leaf.firstKey, idxUpper) >= 0 {
-					continue
-				}
-				res.IndexLeaves++
-				refs = sc.termRefs[:0]
-				sc.lastKey = sc.lastKey[:0]
-				it := leaf.view.Range(idxLower, idxUpper)
-				for {
-					key, match, next := it.Next()
-					if !next {
-						break
-					}
-					if !nullsFirst {
-						if !checkOrderedTermKey(key, prefixLen, minArity, &orderKinds, &orderKindsSet) {
-							return OrderedTopKResult{}, nil
-						}
-					}
-					if len(sc.lastKey) == 0 || !bytes.Equal(sc.lastKey, key) {
-						termSeq++
-						sc.lastKey = append(sc.lastKey[:0], key...)
-					}
-					maskIt := match.MaskIterator()
-					for {
-						tileID, mask, ok := maskIt.Next()
-						if !ok {
-							break
-						}
-						if mask.Chunk != 0 || mask.Bits == 0 {
-							return OrderedTopKResult{}, storeio.ErrPrimaryExactIndexCorrupt
-						}
-						refs = append(refs, orderedTopKPosting{
-							tileID:  tileID,
-							bits:    mask.Bits,
-							termSeq: termSeq,
-						})
-					}
-				}
-				sc.termRefs = refs
-			}
-			stop, sup, err := processOrdered(refs, true)
-			if err != nil {
+		at, last, step = endLeaf, startLeaf, -1
+	}
+	for ; ; at += step {
+		res.IndexLeaves++
+		if !collected {
+			ok, err := collect(at)
+			if err != nil || !ok {
 				return OrderedTopKResult{}, err
-			}
-			if !sup {
-				return OrderedTopKResult{}, nil
-			}
-			if stop {
-				res.Supported = true
-				return res, nil
 			}
 		}
-	} else {
-		for at := startLeaf; at <= endLeaf; at++ {
-			leaf := &resident.leaves[at]
-			if bytes.Compare(leaf.firstKey, idxUpper) >= 0 {
-				break
-			}
-			res.IndexLeaves++
-			refs := sc.termRefs[:0]
-			sc.lastKey = sc.lastKey[:0]
-			it := leaf.view.Range(idxLower, idxUpper)
-			for {
-				key, match, next := it.Next()
-				if !next {
-					break
-				}
-				if !checkOrderedTermKey(key, prefixLen, minArity, &orderKinds, &orderKindsSet) {
-					return OrderedTopKResult{}, nil
-				}
-				if len(sc.lastKey) == 0 || !bytes.Equal(sc.lastKey, key) {
-					termSeq++
-					sc.lastKey = append(sc.lastKey[:0], key...)
-				}
-				maskIt := match.MaskIterator()
-				for {
-					tileID, mask, ok := maskIt.Next()
-					if !ok {
-						break
-					}
-					if mask.Chunk != 0 || mask.Bits == 0 {
-						return OrderedTopKResult{}, storeio.ErrPrimaryExactIndexCorrupt
-					}
-					refs = append(refs, orderedTopKPosting{
-						tileID:  tileID,
-						bits:    mask.Bits,
-						termSeq: termSeq,
-					})
-				}
-			}
-			sc.termRefs = refs
-			stop, sup, err := processOrdered(refs, false)
-			if err != nil {
-				return OrderedTopKResult{}, err
-			}
-			if !sup {
-				return OrderedTopKResult{}, nil
-			}
-			if stop {
-				res.Supported = true
-				return res, nil
-			}
+		stop, sup, err := processOrdered(sc.termRefs, desc)
+		if err != nil || !sup {
+			return OrderedTopKResult{}, err
+		}
+		if stop || at == last {
+			break
 		}
 	}
 
@@ -837,4 +816,34 @@ func checkOrderedTermKeyFallback(
 		count++
 	}
 	return count >= minArity
+}
+
+// appendWaitingTerms appends, in key order, the index's terms in
+// [lower, upper) that the snapshot sees and that no index leaf holds. The keys
+// belong to the epoch.
+func (s *Snapshot) appendWaitingTerms(
+	dst [][]byte, indexID uint32, lower, upper []byte,
+) [][]byte {
+	epoch := s.epoch
+	resident := &epoch.exact[indexID]
+	for at := range epoch.termEntryCount.Load() {
+		entry := &epoch.termEntries[at]
+		if entry.indexID != indexID {
+			continue
+		}
+		key := epoch.termBytesFor(entry)
+		if primaryExactRangeContains(key, lower, upper) &&
+			!primaryExactResidentHasTerm(resident, s.collection.storeID, key) &&
+			primaryExactEntryVisible(epoch, entry, s.state.root.Generation) {
+			dst = append(dst, key)
+		}
+	}
+	slices.SortFunc(dst, bytes.Compare)
+	return dst
+}
+
+// waitingTermsBefore counts the keys below key.
+func waitingTermsBefore(keys [][]byte, key []byte) int {
+	n, _ := slices.BinarySearchFunc(keys, key, bytes.Compare)
+	return n
 }
