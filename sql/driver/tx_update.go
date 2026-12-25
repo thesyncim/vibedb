@@ -153,12 +153,9 @@ func (c *conn) matchingKeysTransaction(
 		}
 	}
 	if state.snapshot != nil && !state.truncated {
-		if err := c.rangeMutationRows(state.incarnation, state.snapshot, where, args, state.limits.MaxKeyBytes, func(key, document []byte) error {
-			if mutation, shadowed := state.writes.get(string(key)); shadowed {
-				if mutation.remove {
-					return nil
-				}
-				return filter.Add(key, mutation.document())
+		if err := c.rangeMutationRows(state.incarnation, state.snapshot, where, args, state.limits.MaxKeyBytes, filter, func(key, document []byte) error {
+			if state.writes.has(byteview.String(key)) {
+				return nil // below, as an index names rows by their old values
 			}
 			return filter.Add(key, document)
 		}); err != nil {
@@ -167,7 +164,7 @@ func (c *conn) matchingKeysTransaction(
 	}
 	for wi := range state.writes.count() {
 		key, mutation := state.writes.at(wi)
-		if (mutation.existed && !state.truncated) || mutation.remove {
+		if mutation.remove {
 			continue
 		}
 		if err := filter.Add(byteview.Bytes(key), mutation.document()); err != nil {

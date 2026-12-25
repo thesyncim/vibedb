@@ -273,9 +273,7 @@ func (c *conn) matchingKeysLocked(
 		return nil, err
 	}
 	defer c.insertSnapshot.Close()
-	if err := c.rangeMutationRows(t, &c.insertSnapshot, where, args, limits.MaxKeyBytes, func(key, document []byte) error {
-		return filter.Add(key, document)
-	}); err != nil {
+	if err := c.rangeMutationRows(t, &c.insertSnapshot, where, args, limits.MaxKeyBytes, filter, filter.Add); err != nil {
 		return nil, err
 	}
 	_ = c.insertSnapshot.Close()

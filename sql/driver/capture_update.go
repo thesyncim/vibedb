@@ -109,7 +109,8 @@ func (s *stmt) captureMutationInto(
 	visit func(key, document []byte) error,
 ) error {
 	defer clear(args)
-	if err := s.coerceArgs(args); err != nil {
+	args, err := s.completeArgs(args)
+	if err != nil {
 		return err
 	}
 	ctx = withCooperativeCancellation(ctx, s.conn.exec.Options.Cancel)
@@ -322,7 +323,8 @@ func (s *stmt) captureMutationImagesInto(
 	visit func(key, before, after []byte) error,
 ) error {
 	defer clear(args)
-	if err := s.coerceArgs(args); err != nil {
+	args, err := s.completeArgs(args)
+	if err != nil {
 		return err
 	}
 	ctx = withCooperativeCancellation(ctx, s.conn.exec.Options.Cancel)

@@ -90,6 +90,7 @@ type stmt struct {
 	// placeholders only. It remains nil for the scalar-only path.
 	paramPositions        []int
 	paramColumnTypes      []sqlast.SQLType
+	computed              *computedArgs
 	timestampCols         []sqlast.TimestampTypeKind
 	mutCTECols            []string
 	mutCTESchema          []query.OutputColumn
@@ -137,15 +138,19 @@ func (s *stmt) applyPreparedParamTypes(statement preparedParameterTyper, base in
 	if s == nil || statement == nil || statement.NumParams() == 0 {
 		return nil
 	}
-	if base < 0 || base > s.params || statement.NumParams() > s.params-base {
+	own := statement.NumParams()
+	if s.computed != nil && own > s.params {
+		own = s.params // the statement's computed parameters have no caller
+	}
+	if base < 0 || base > s.params || own > s.params-base {
 		return fmt.Errorf(
 			"vibedb: query parameter range [%d,%d) exceeds statement parameter count %d",
-			base, base+statement.NumParams(), s.params,
+			base, base+own, s.params,
 		)
 	}
 	positioner, hasPositions := statement.(preparedParameterTypePositioner)
 	defaulter, hasTargetDefaults := statement.(preparedParameterTypeTargetDefaulter)
-	for local := 0; local < statement.NumParams(); local++ {
+	for local := range own {
 		var inferred ParamType
 		switch statement.ParameterType(local) {
 		case query.ParameterTypeUnspecified:
@@ -276,6 +281,10 @@ func (s *stmt) Close() error {
 	}
 	if s.mutation != nil {
 		s.mutation.Release()
+	}
+	if s.computed != nil {
+		s.computed.close()
+		s.computed = nil
 	}
 	if s.parser != nil {
 		s.parser.Release()
@@ -470,7 +479,8 @@ func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, 
 	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
 		return nil, true, err
 	}
-	if err := s.coerceArgs(args); err != nil {
+	args, err := s.completeArgs(args)
+	if err != nil {
 		return nil, true, err
 	}
 	if err := s.conn.usable(ctx); err != nil {
@@ -647,7 +657,8 @@ func (s *stmt) queryRowsCandidates(
 	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
 		return nil, err
 	}
-	if err := s.coerceArgs(args); err != nil {
+	args, err := s.completeArgs(args)
+	if err != nil {
 		return nil, err
 	}
 	if err := s.conn.usable(ctx); err != nil {
@@ -744,7 +755,6 @@ func (s *stmt) queryRowsCandidates(
 			s, query.NewTextCursor("QUERY PLAN", plan), nil,
 		), nil
 	}
-	var err error
 	if s.tree != nil && s.tree.Kind == sqlast.KindMerge && s.tree.Merge != nil && s.tree.Merge.Returning != nil {
 		if candidateRead {
 			return nil, errors.New("vibedb: candidate keys require a read-only SELECT")
@@ -1983,7 +1993,8 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
 		return nil, err
 	}
-	if err := s.coerceArgs(args); err != nil {
+	args, err := s.completeArgs(args)
+	if err != nil {
 		return nil, err
 	}
 	if err := s.conn.usable(ctx); err != nil {
@@ -2141,7 +2152,7 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 			return s.conn.tx.execPreparedMutationContext(ctx, s, args)
 		})
 	}
-	res, err := s.conn.execMutationCoreContext(ctx, s.mutation, args, s, catalogJobID)
+	res, err = s.conn.execMutationCoreContext(ctx, s.mutation, args, s, catalogJobID)
 	if err != nil && errors.Is(err, durable.ErrBatchTooLarge) && s.stagedAutocommitEligible(catalogJobID) {
 		return s.execStagedAutocommit(ctx, args)
 	}

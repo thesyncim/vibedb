@@ -1094,6 +1094,13 @@ func (p *Parser) parseLeafTail(
 		}
 		return nil, p.errHere("a comparison parenthesis must contain a SELECT subquery")
 	}
+	if p.atKeyword(kwCase) || p.atKeyword(kwCast) || p.tok.kind == tokPlus || p.tok.kind == tokMinus {
+		right, err := p.parseScalarExpression(scalarContextForPredicate(ctx))
+		if err != nil {
+			return nil, err
+		}
+		return p.compareWithScalarRight(op, agg, path, right, operatorPos, pos), nil
+	}
 	value, err := p.parseOperand()
 	if err != nil {
 		return nil, err

@@ -51,7 +51,7 @@ type keyPageSource struct {
 // read), and a row-wise projection, a global sort or a paged aggregate whose
 // state survives a page boundary.
 func (s *stmt) pagesEligible(state *txTable) (pagesMode, bool) {
-	if state == nil || state.snapshot == nil || state.truncated || state.writes.count() != 0 || state.incarnation == nil || state.incarnation.isColumnar() {
+	if s.computed != nil || state == nil || state.snapshot == nil || state.truncated || state.writes.count() != 0 || state.incarnation == nil || state.incarnation.isColumnar() {
 		return 0, false
 	}
 	mode, ok := s.singleTablePages()

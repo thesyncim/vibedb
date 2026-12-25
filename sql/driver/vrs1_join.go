@@ -1515,7 +1515,8 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 		clear(args)
 		return nil, true, err
 	}
-	if err := s.coerceArgs(args); err != nil {
+	args, err := s.completeArgs(args)
+	if err != nil {
 		clear(args)
 		return nil, true, err
 	}
@@ -1631,7 +1632,6 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 		return r, true, nil
 	}
 
-	var err error
 	handled := false
 	if plan.collapseEligible {
 		cd := jc.collapse

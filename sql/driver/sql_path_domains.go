@@ -514,10 +514,3 @@ func CoerceParameters(args []any, types []sqlast.SQLType, now time.Time) error {
 	}
 	return nil
 }
-
-func (s *stmt) coerceArgs(args []any) error {
-	if s == nil || len(s.paramColumnTypes) == 0 {
-		return nil
-	}
-	return CoerceParameters(args, s.paramColumnTypes, s.conn.transactionNow())
-}
