@@ -870,27 +870,41 @@ func (o *primaryUnifiedOverlay) bucketStaleBefore(bucket storeio.BucketID, gener
 	if n <= len(entry.foldInline) {
 		return searchFoldBoundaryInline(entry.foldInline[:], n, generation)
 	}
-	ovPtr := entry.foldOverflow.Load()
+	spill := o.bucketFoldOverflow.Load()
+	if spill == nil {
+		return 0
+	}
+	ovPtr := spill[slot].Load()
 	if ovPtr == nil {
 		return 0
 	}
 	return searchFoldBoundarySlice(*ovPtr, n, generation)
 }
 
-func (b *primaryUnifiedOverlayBucket) recordFoldBoundary(generation uint64) {
+func (o *primaryUnifiedOverlay) recordBucketFoldBoundary(slot uint32, generation uint64) {
+	b := &o.buckets[slot]
 	n := int(b.foldCount.Load())
+	spill := o.bucketFoldOverflow.Load()
 	var last uint64
 	if n > 0 {
 		if n <= len(b.foldInline) {
 			last = b.foldInline[n-1].Load()
-		} else if ov := b.foldOverflow.Load(); ov != nil && len(*ov) >= n {
+		} else if ov := spill[slot].Load(); ov != nil && len(*ov) >= n {
 			last = (*ov)[n-1]
 		}
 	}
 	if generation <= last {
 		return
 	}
-	appendFoldBoundary(b.foldInline[:], &b.foldCount, &b.foldOverflow, generation)
+	var overflow *atomic.Pointer[[]uint64]
+	if n >= len(b.foldInline) {
+		if spill == nil {
+			spill = new([primaryUnifiedOverlayBucketTable]atomic.Pointer[[]uint64])
+			o.bucketFoldOverflow.Store(spill)
+		}
+		overflow = &spill[slot]
+	}
+	appendFoldBoundary(b.foldInline[:], &b.foldCount, overflow, generation)
 }
 
 // markBucketFolded retires one bucket's pending overlay directory while leaving
@@ -909,7 +923,7 @@ func (o *primaryUnifiedOverlay) markBucketFolded(bucket storeio.BucketID, genera
 	if entry.head.Load() == 0 {
 		return
 	}
-	entry.recordFoldBoundary(generation)
+	o.recordBucketFoldBoundary(slot, generation)
 	entry.foldedGen.Store(generation)
 	o.hasBucketFold.Store(true)
 	oldReserved := uint64(entry.reservedBytes.Load())
@@ -989,7 +1003,9 @@ func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 		if recycle {
 			bucket.foldedGen.Store(0)
 			bucket.foldCount.Store(0)
-			bucket.foldOverflow.Store(nil)
+			if spill := o.bucketFoldOverflow.Load(); spill != nil {
+				spill[i].Store(nil)
+			}
 			bucket.multiSlot.Store(false)
 		}
 	}

@@ -92,6 +92,8 @@ var (
 // bucket plus the aggregates before storing head. The serialized writer owns
 // updates, while atomics keep lock-free scans and online-index reconciliation
 // race-free.
+// The directory lives in an off-heap mapping that the garbage collector does
+// not scan, so a bucket must hold no Go pointer.
 type primaryUnifiedOverlayBucket struct {
 	bucket         atomic.Uint32
 	head           atomic.Uint32
@@ -116,10 +118,10 @@ type primaryUnifiedOverlayBucket struct {
 	// Per-leaf fold state: records folded into this bucket's leaf page are
 	// skipped for newer generations while older concurrent readers keep seeing
 	// records up to their own generation. Cleared on full overlay recycle.
-	foldedGen    atomic.Uint64
-	foldCount    atomic.Uint32
-	foldInline   [4]atomic.Uint64
-	foldOverflow atomic.Pointer[[]uint64]
+	// Boundaries past foldInline live in the overlay's bucketFoldOverflow.
+	foldedGen  atomic.Uint64
+	foldCount  atomic.Uint32
+	foldInline [4]atomic.Uint64
 	// multiSlot is set when a largeUnindexed bucket exceeds 256 distinct pending
 	// keys in one overlay window. Readers and folds then deduplicate by full key
 	// instead of the 256-entry uint8 slot table. Cleared only on full recycle so
@@ -177,6 +179,9 @@ type primaryUnifiedOverlay struct {
 	foldInline    [64]atomic.Uint64
 	foldOverflow  atomic.Pointer[[]uint64]
 	hasBucketFold atomic.Bool
+	// bucketFoldOverflow holds, by directory slot, the fold boundaries that do
+	// not fit in a bucket. It is allocated when the first bucket needs it.
+	bucketFoldOverflow atomic.Pointer[[primaryUnifiedOverlayBucketTable]atomic.Pointer[[]uint64]]
 
 	// Writer-owned prepareBatch scratch. One unpublished batch is live at a
 	// time; abortBatch/publishBatch drop the prepared view, and the backing
