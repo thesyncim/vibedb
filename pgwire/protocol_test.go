@@ -1060,11 +1060,7 @@ func TestSimpleQueryExplainAndAnalyzeReturnOnePlanRow(t *testing.T) {
 			if len(rows) != 1 || len(rows[0]) != 1 {
 				t.Fatalf("EXPLAIN rows = %q, want one row with one plan", rows)
 			}
-			var plan string
-			if err := json.Unmarshal(rows[0][0], &plan); err != nil {
-				t.Fatalf("QUERY PLAN wire value is not a JSON string: %q: %v",
-					rows[0][0], err)
-			}
+			plan := string(rows[0][0])
 			if !json.Valid([]byte(plan)) {
 				t.Fatalf("QUERY PLAN is not valid JSON: %s", plan)
 			}

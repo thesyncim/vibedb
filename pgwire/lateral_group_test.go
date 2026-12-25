@@ -38,7 +38,7 @@ func TestPGWireLateralGroupedAggregateSimpleExtendedSchemaAndRecovery(t *testing
 	} {
 		description := decodeRowDescription(t, find(t, messages, msgRowDescription).body)
 		if len(description) != 2 || description[0].name != "id" ||
-			description[1].name != "d.total" || description[0].oid != oidJSON ||
+			description[1].name != "total" || description[0].oid != oidJSON ||
 			description[1].oid != oidJSON {
 			t.Fatalf("grouped LATERAL RowDescription = %+v", description)
 		}

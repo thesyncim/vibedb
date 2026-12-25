@@ -194,14 +194,14 @@ func TestRowDescriptionTableOIDAndAttrNumSimpleAndTyped(t *testing.T) {
 			assertRowDescOrigin(t, desc, 0, "id", usersOID, attrs["users"]["id"])
 			assertRowDescOrigin(t, desc, 1, "name", usersOID, attrs["users"]["name"])
 			assertRowDescOrigin(t, desc, 2, "order_id", ordersOID, attrs["orders"]["id"])
-			assertRowDescOrigin(t, desc, 3, "o.total", ordersOID, attrs["orders"]["total"])
+			assertRowDescOrigin(t, desc, 3, "total", ordersOID, attrs["orders"]["total"])
 
 			// Mixed whole-row wildcard + qualified column across JOIN.
 			mixMsgs := c.query(`SELECT u.*, o.total FROM users u JOIN orders o ON u.id = o.user_id`)
 			requireWireOK(t, mixMsgs)
 			mixDesc := decodeRowDescription(t, find(t, mixMsgs, msgRowDescription).body)
 			assertRowDescOrigin(t, mixDesc, 0, "*", usersOID, 0)
-			assertRowDescOrigin(t, mixDesc, 1, "o.total", ordersOID, attrs["orders"]["total"])
+			assertRowDescOrigin(t, mixDesc, 1, "total", ordersOID, attrs["orders"]["total"])
 		})
 
 		t.Run(label+"/computed_expressions_stay_zero", func(t *testing.T) {
@@ -473,7 +473,7 @@ func TestRowDescriptionJoinUsingAndFullJoinUsing(t *testing.T) {
 	innerDesc := decodeRowDescription(t, find(t, innerMsgs, msgRowDescription).body)
 	assertRowDescOrigin(t, innerDesc, 0, "id", relOIDs["left_t"], attrs["left_t"]["id"])
 	assertRowDescOrigin(t, innerDesc, 1, "lv", relOIDs["left_t"], attrs["left_t"]["lv"])
-	assertRowDescOrigin(t, innerDesc, 2, "right_t.rv", relOIDs["right_t"], attrs["right_t"]["rv"])
+	assertRowDescOrigin(t, innerDesc, 2, "rv", relOIDs["right_t"], attrs["right_t"]["rv"])
 
 	// RIGHT JOIN ... USING (id): merged id comes from right_t.
 	rightMsgs := c.query(`SELECT id, left_t.lv, right_t.rv FROM left_t RIGHT JOIN right_t USING (id)`)
@@ -481,7 +481,7 @@ func TestRowDescriptionJoinUsingAndFullJoinUsing(t *testing.T) {
 	rightDesc := decodeRowDescription(t, find(t, rightMsgs, msgRowDescription).body)
 	assertRowDescOrigin(t, rightDesc, 0, "id", relOIDs["right_t"], attrs["right_t"]["id"])
 	assertRowDescOrigin(t, rightDesc, 1, "lv", relOIDs["left_t"], attrs["left_t"]["lv"])
-	assertRowDescOrigin(t, rightDesc, 2, "right_t.rv", relOIDs["right_t"], attrs["right_t"]["rv"])
+	assertRowDescOrigin(t, rightDesc, 2, "rv", relOIDs["right_t"], attrs["right_t"]["rv"])
 
 	// FULL JOIN ... USING (id): merged id is COALESCE(left_t.id, right_t.id) -> (0, 0).
 	fullMsgs := c.query(`SELECT id, left_t.lv, right_t.rv FROM left_t FULL JOIN right_t USING (id)`)
@@ -489,7 +489,7 @@ func TestRowDescriptionJoinUsingAndFullJoinUsing(t *testing.T) {
 	fullDesc := decodeRowDescription(t, find(t, fullMsgs, msgRowDescription).body)
 	assertRowDescOrigin(t, fullDesc, 0, "id", 0, 0)
 	assertRowDescOrigin(t, fullDesc, 1, "lv", relOIDs["left_t"], attrs["left_t"]["lv"])
-	assertRowDescOrigin(t, fullDesc, 2, "right_t.rv", relOIDs["right_t"], attrs["right_t"]["rv"])
+	assertRowDescOrigin(t, fullDesc, 2, "rv", relOIDs["right_t"], attrs["right_t"]["rv"])
 }
 
 func TestPGCatalogOIDFormulaParityAndCollisionSpill(t *testing.T) {

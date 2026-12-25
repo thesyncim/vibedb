@@ -884,7 +884,7 @@ func predicateScalarDependencyKinds(expr *Expr) (path, aggregate bool) {
 }
 
 func firstUngroupedScalarPath(p *Parser, expr *ScalarExpr) *PathExpr {
-	if expr == nil {
+	if expr == nil || p.isGroupScalar(expr) {
 		return nil
 	}
 	if expr.Kind == ScalarSubquery {

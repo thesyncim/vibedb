@@ -1038,8 +1038,13 @@ func (s *Statement) AppendSchema(dst []OutputColumn) []OutputColumn {
 		return dst
 	}
 	if s.extAgg != nil {
+		input := s.extAgg.input.AppendSchema(nil)
 		for i, sp := range s.extAgg.specs[:s.extAgg.visibleCount] {
-			col := OutputColumn{Header: sp.header, Ordinal: uint32(i), Type: TypeAny}
+			col := OutputColumn{Type: TypeAny}
+			if sp.agg == sqlast.AggNone && sp.inputCol >= 0 && sp.inputCol < len(input) {
+				col = input[sp.inputCol]
+			}
+			col.Header, col.Ordinal = sp.header, uint32(i)
 			switch sp.agg {
 			case sqlast.AggCount:
 				col.Reduction = ReductionCount
@@ -1060,8 +1065,10 @@ func (s *Statement) AppendSchema(dst []OutputColumn) []OutputColumn {
 				col.Representation = extremeRepresentation(sp.argType)
 			case sqlast.AggStringAgg:
 				col.Type = TypeString
+				col.Representation = OutputSQLText
 			case sqlast.AggBoolAnd, sqlast.AggBoolOr:
 				col.Type = TypeBool
+				col.Representation = OutputSQLBool
 			}
 			dst = append(dst, col)
 		}

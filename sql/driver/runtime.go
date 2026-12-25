@@ -1017,7 +1017,7 @@ func (p *Prepared) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
 	}
 	if p.statement.explain {
 		return append(dst, query.OutputColumn{
-			Header: "QUERY PLAN", Ordinal: 0, Type: query.TypeString,
+			Header: "QUERY PLAN", Ordinal: 0, Type: query.TypeString, Representation: query.OutputSQLText,
 		})
 	}
 	if p.statement.mutationCTE {

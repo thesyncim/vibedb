@@ -51,6 +51,7 @@ const (
 	opTimeTZBinary
 	opIntervalBinary
 	opUUIDBinary
+	opArray // of either format
 )
 
 func wireOpFor(oid int32, format int16) wireOp {
@@ -132,6 +133,7 @@ type rowEncoder struct {
 type encodedColumn struct {
 	op    wireOp
 	cells []query.Cell
+	array *arrayEncoder // for opArray
 }
 
 // wireOps holds wireOpFor's answers for the types with an oid below its size,
@@ -152,11 +154,16 @@ func (e *rowEncoder) reset(cols []column, formats []int16) {
 	e.cols = slices.Grow(e.cols[:0], len(cols))[:len(cols)]
 	for i := range cols {
 		oid, format := cols[i].typ.oid, formatFor(formats, i)&1
+		op := opUnknown
 		if uint32(oid) < uint32(len(wireOps[0])) {
-			e.cols[i].op = wireOps[format][oid]
-		} else {
-			e.cols[i].op = opUnknown
+			op = wireOps[format][oid]
 		}
+		if op == opUnknown {
+			if array := newArrayEncoder(oid, format); array != nil {
+				op, e.cols[i].array = opArray, array
+			}
+		}
+		e.cols[i].op = op
 	}
 	e.largest, e.last = 0, false
 }
@@ -709,6 +716,12 @@ func (e *rowEncoder) appendRow(dst []byte, row int) ([]byte, error) {
 				return dst, rowTooLarge()
 			}
 			dst = appendPGNumericBinarySpec(appendUint32(dst, uint32(spec.wireLen)), spec)
+
+		case opArray:
+			var err error
+			if dst, err = col.array.appendArray(dst, cell, end); err != nil {
+				return dst, err
+			}
 
 		case opUUIDBinary:
 			text, ok := query.CellText(cell)

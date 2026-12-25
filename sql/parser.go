@@ -1688,6 +1688,12 @@ func typedConstantOutputName(expr *ScalarExpr) string {
 	if !found {
 		return ""
 	}
+	return expr.CastTypeName()
+}
+
+// CastTypeName is the PostgreSQL name of a cast's target type, which names a
+// result column whose operand has no name of its own.
+func (expr *ScalarExpr) CastTypeName() string {
 	switch expr.Cast {
 	case ScalarCastText:
 		return "text"

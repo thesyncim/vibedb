@@ -99,11 +99,11 @@ func TestDerivedTableFeatureBoundariesAndJoinedRecovery(t *testing.T) {
 	}
 	description := decodeRowDescription(t, find(t, msgs, msgRowDescription).body)
 	if len(description) != 2 || description[0].name != "id" ||
-		description[1].name != "d.name" ||
+		description[1].name != "name" ||
 		description[0].oid != oidJSON || description[1].oid != oidJSON ||
 		description[0].size != -1 || description[1].size != -1 ||
 		description[0].format != formatText || description[1].format != formatText {
-		t.Fatalf("joined-derived RowDescription = %+v, want text JSON [id d.name]", description)
+		t.Fatalf("joined-derived RowDescription = %+v, want text JSON [id name]", description)
 	}
 	rows := rowsOf(t, msgs)
 	if len(rows) != 3 || len(rows[0]) != 2 || len(rows[1]) != 2 || len(rows[2]) != 2 ||
