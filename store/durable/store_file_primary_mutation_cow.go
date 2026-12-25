@@ -291,7 +291,7 @@ func (c *Table) cowBufferedPrimaryMutation(
 	c.primaryRouter.Load().UpdateLeaf(
 		resident, nextLeaf, generation,
 	)
-	c.installPrimaryExactResidentLocked(preparedExact)
+	c.installPrimaryExactInRAMLocked(preparedExact)
 	c.pageValidator.update(nextState)
 	c.publishFileState(nextState)
 	c.retirePrimaryVolatileRefLocked(previousVolatile)

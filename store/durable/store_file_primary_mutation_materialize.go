@@ -1257,6 +1257,7 @@ stageCheckpointExactAndState:
 		installPrimaryExactDurableMetadata(
 			c.primaryEpoch.exact, quietExact,
 		)
+		c.primaryEpoch.superseded = c.primaryEpoch.superseded[:0]
 	}
 	c.installPrimaryExactResidentLocked(exactPrepared)
 	c.pageValidator.update(nextState)

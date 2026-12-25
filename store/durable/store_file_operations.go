@@ -61,7 +61,7 @@ func (c *Table) Put(key []byte, src []byte) (created bool, err error) {
 			c.primaryConcurrentPressure.Unlock()
 			return false, concurrentErr
 		}
-		created, err = c.putPrimaryWithSplit(key, src)
+		created, err = c.putPrimaryInRAM(key, src, nil)
 		if err == nil {
 			c.concurrentPrimaryFallbacks.Add(1)
 		}
@@ -77,7 +77,7 @@ func (c *Table) Put(key []byte, src []byte) (created bool, err error) {
 		)
 		return created, err
 	}
-	created, err = c.putPrimaryWithSplit(key, src)
+	created, err = c.putPrimaryInRAM(key, src, nil)
 	return created, err
 }
 

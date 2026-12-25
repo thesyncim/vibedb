@@ -2,6 +2,7 @@ package durable
 
 import (
 	"bytes"
+	"cmp"
 	"math/bits"
 	"slices"
 	"sync"
@@ -360,6 +361,9 @@ type primaryExactEpoch struct {
 	exact   []primaryExactResident
 	live    *primaryLiveTable
 	baseGen uint64
+	// superseded are durable pages that the file's root still names and folds
+	// in RAM replaced. The next transaction to publish a root retires them.
+	superseded []storeio.PageRef
 
 	// Overlay — append-only between folds, stored in flat pointer-free slabs
 	// indexed by 1-based uint32 handles (0 = empty/nil). Slabs are
@@ -580,6 +584,7 @@ func (e *primaryExactEpoch) reset() {
 	}
 	e.live = nil
 	e.baseGen = 0
+	e.superseded = e.superseded[:0]
 	e.lazy = nil
 	e.hydrated.Store(true)
 	if e.termTable.slots() != 0 {
@@ -2402,9 +2407,55 @@ func (c *Table) foldPrimaryExactEpochInRAMLocked(atGen uint64) (bool, error) {
 	}
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
-	c.installPrimaryExactResidentLocked(prepared)
+	c.installPrimaryExactInRAMLocked(prepared)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
 	c.primaryExactRAMFolds.Add(1)
 	return true, nil
+}
+
+// inheritSuperseded notes the durable pages that no leaf of e names any more
+// after a fold of old in RAM.
+func (e *primaryExactEpoch) inheritSuperseded(old *primaryExactEpoch) {
+	e.superseded = append(e.superseded[:0], old.superseded...)
+	for indexID := range old.exact {
+		e.superseded = append(e.superseded, old.exact[indexID].catalog...)
+		// Leaves the fold carried keep their order and their pack, so the packs
+		// of e are a subsequence of old's. Only a pack left out of it is a
+		// candidate, and another of its members may have been carried.
+		leaves := e.exact[indexID].leaves
+		start, at := len(e.superseded), 0
+		for i := range old.exact[indexID].leaves {
+			ref := old.exact[indexID].leaves[i].ref
+			if ref == (storeio.PageRef{}) {
+				continue
+			}
+			for at < len(leaves) && leaves[at].ref == (storeio.PageRef{}) {
+				at++
+			}
+			if at < len(leaves) && leaves[at].ref == ref {
+				at++
+			} else {
+				e.superseded = append(e.superseded, ref)
+			}
+		}
+		dropped := e.superseded[start:]
+		if len(dropped) == 0 {
+			continue
+		}
+		slices.SortFunc(dropped, func(a, b storeio.PageRef) int { return cmp.Compare(a.Offset, b.Offset) })
+		dropped = slices.Compact(dropped)
+		for i := range leaves {
+			if len(dropped) == 0 {
+				break
+			}
+			found, ok := slices.BinarySearchFunc(dropped, leaves[i].ref.Offset, func(ref storeio.PageRef, offset uint64) int {
+				return cmp.Compare(ref.Offset, offset)
+			})
+			if ok && dropped[found] == leaves[i].ref {
+				dropped = slices.Delete(dropped, found, found+1)
+			}
+		}
+		e.superseded = e.superseded[:start+len(dropped)]
+	}
 }

@@ -47,6 +47,9 @@ const (
 	// primaryFoldParentLevels is the parent pages one leaf can add to a fold:
 	// its anchor, tablet, catalog and branch.
 	primaryFoldParentLevels = 4
+	// primaryFoldTabletParents bounds the parent pages any number of one
+	// tablet's leaves add to a fold: its anchors, tablet, catalog and branch.
+	primaryFoldTabletParents = storeio.SegmentedTabletRouterMaxPages + 3
 	// primaryFoldLeasedZones covers the clean parent pages the fold holds
 	// leased while it allocates (a tablet and its anchor at most). A pinned
 	// clean frame keeps its zone from taking a full-length extent.
@@ -173,6 +176,16 @@ func (c *Table) primaryFoldPlacementLocked(
 	}
 	if need = base + pending + primaryFoldParentLevels*routed; need <= free {
 		return need, free
+	}
+	if unrouted > write.unroutedLeaves {
+		// The overlay's buckets share the parents of the tablets they are in.
+		shared := c.overlay().pendingTablets() * primaryFoldTabletParents
+		if own := primaryFoldParentLevels * (unrouted - write.unroutedLeaves); shared < own {
+			base -= own - shared
+			if need = base + pending + primaryFoldParentLevels*routed; need <= free {
+				return need, free
+			}
+		}
 	}
 	unbuffered := 0
 	for index := range c.primaryPendingParents {
