@@ -153,3 +153,27 @@ func (s *compactStreamSequentialState) seek(v *compactStreamView, row int) {
 	next.next = row
 	*s = next
 }
+
+// skipAlphabet moves s on to a later row of the block it is in, and reports
+// whether it could.
+func (s *compactStreamSequentialState) skipAlphabet(v *compactStreamView, row int) bool {
+	if s.next == row {
+		return true
+	}
+	if row < s.next || row >= v.count || s.next%compactStreamRestart == 0 ||
+		uint64(s.value) > CommonPrimaryLeafMaxExtentBytes ||
+		row/compactStreamRestart != s.next/compactStreamRestart {
+		return false
+	}
+	skipped := row - s.next
+	symbols := int(s.value) * skipped
+	if s.width != 0 {
+		for range skipped {
+			symbols += int(compactReadBits(v.data, s.lengthBit, s.width))
+			s.lengthBit += s.width
+		}
+	}
+	s.bit += symbols * int(v.width)
+	s.next = row
+	return true
+}

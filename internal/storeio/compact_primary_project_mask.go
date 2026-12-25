@@ -231,6 +231,32 @@ func (v *CompactPrimaryStripeView) ExtractMaskColumnsSkipKeys(
 		}
 	}
 
+	return v.decodeMaskColumns(projKeys, sc)
+}
+
+// ExtractRowColumns decodes projKeys for the rows at ranks, which are in
+// ascending order and may repeat, into sc as ExtractMaskColumnsInto does, and
+// declines the same rows. Slot and Key of the result have no value.
+func (v *CompactPrimaryStripeView) ExtractRowColumns(
+	ranks []int, projKeys []string, sc *MaskProjectScratch,
+) (numRows int, allProjected bool, err error) {
+	if v == nil || sc == nil || len(projKeys) == 0 || len(projKeys) > maxCompactPointCols {
+		return 0, false, nil
+	}
+	sc.resetLeaf(len(projKeys))
+	for _, rank := range ranks {
+		if v.IsOverflow(rank) {
+			return 0, false, nil
+		}
+	}
+	sc.ranks = append(sc.ranks, ranks...)
+	return v.decodeMaskColumns(projKeys, sc)
+}
+
+// decodeMaskColumns fills sc's columns for the rows in sc.ranks.
+func (v *CompactPrimaryStripeView) decodeMaskColumns(
+	projKeys []string, sc *MaskProjectScratch,
+) (numRows int, allProjected bool, err error) {
 	nRows := len(sc.ranks)
 	if nRows == 0 {
 		return 0, true, nil
@@ -253,7 +279,15 @@ func (v *CompactPrimaryStripeView) ExtractMaskColumnsSkipKeys(
 			sc.rowCount = 0
 			return 0, false, nil
 		}
-		for _, rank := range sc.ranks {
+		counted := v.countShapeOrdinals(sc)
+		for i, rank := range sc.ranks {
+			if counted {
+				if shape := sc.shapes[i]; shape >= v.shapeCount || v.hasUnion && v.isUnionShape(shape) {
+					sc.rowCount = 0
+					return 0, false, nil
+				}
+				continue
+			}
 			shape := v.rowShape(rank)
 			if shape < 0 || shape >= v.shapeCount || (v.hasUnion && v.isUnionShape(shape)) {
 				sc.rowCount = 0
@@ -393,41 +427,48 @@ func (v *CompactPrimaryStripeView) ExtractMaskColumnsSkipKeys(
 			streams := sc.shapeStreams[s]
 			if m.isDirect {
 				h := int(m.holeStart)
-				st := streams[h]
+				st := &streams[h]
 				coord := st.shapeCoordinate(rank, ord)
 				var val CompactPointValue
 				var ok bool
 				if hasVCC1 && (st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD) {
-					val, ok = decodeMaskDirectHoleVCC1(st, h, rank, ord, &sc.shapeVCCRefs[s], &sc.valueBuf)
-				} else if st.kind == compactStreamDeltaPack && sc.shapeTplIdx[s] < maxMaskCachedShapes {
+					val, ok = decodeMaskDirectHoleVCC1(*st, h, rank, ord, &sc.shapeVCCRefs[s], &sc.valueBuf)
+				} else if packedAt := st.packedDeltaOffset(); packedAt >= 0 && sc.shapeTplIdx[s] < maxMaskCachedShapes {
 					ti := sc.shapeTplIdx[s]
 					bit := uint16(1) << uint(ti)
 					var iv int64
 					iv, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti], ok = packedDeltaIntegerSeq(
-						st, coord, dpPrimedMask&bit != 0, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti],
+						st, packedAt, coord, dpPrimedMask&bit != 0, dpBlock[ti], dpSteps[ti], dpVal[ti], dpBitPos[ti],
 					)
 					if ok {
 						dpPrimedMask |= bit
-						val = CompactPointValue{Kind: CompactPointInt64, IntVal: iv}
+						if st.kind == compactStreamDeltaPack {
+							val = CompactPointValue{Kind: CompactPointInt64, IntVal: iv}
+						} else {
+							start := len(sc.valueBuf)
+							if sc.valueBuf, ok = st.appendPrefixInteger(sc.valueBuf, iv); ok {
+								val, ok = parseCompactPointRaw(sc.valueBuf[start:])
+							}
+						}
 					} else {
 						dpPrimedMask &^= bit
 					}
 				} else if st.kind == compactStreamAlphabet && sc.shapeTplIdx[s] < maxMaskCachedShapes {
 					ti := sc.shapeTplIdx[s]
 					bit := uint16(1) << uint(ti)
-					if seqPrimedMask&bit == 0 || sc.seqState[ti].next != coord {
-						sc.seqState[ti].seek(&st, coord)
+					if seqPrimedMask&bit == 0 || !sc.seqState[ti].skipAlphabet(st, coord) {
+						sc.seqState[ti].seek(st, coord)
 						seqPrimedMask |= bit
 					}
 					start := len(sc.valueBuf)
 					var out []byte
-					out, ok = sc.seqState[ti].appendValue(sc.valueBuf, &st, coord)
+					out, ok = sc.seqState[ti].appendValue(sc.valueBuf, st, coord)
 					if ok {
 						sc.valueBuf = out
 						val, ok = parseCompactPointRaw(out[start:])
 					}
 				} else {
-					val, ok = decodeMaskDirectHole(st, coord, &sc.valueBuf)
+					val, ok = decodeMaskDirectHole(*st, coord, &sc.valueBuf)
 				}
 				if !ok {
 					sc.rowCount = 0
@@ -475,6 +516,57 @@ func (v *CompactPrimaryStripeView) ExtractMaskColumnsSkipKeys(
 	}
 
 	return nRows, true, nil
+}
+
+// countShapeOrdinals fills sc.shapes and sc.ordinals in one pass over the shape
+// codes. It declines when so few rows are wanted that looking up each is
+// cheaper.
+func (v *CompactPrimaryStripeView) countShapeOrdinals(sc *MaskProjectScratch) bool {
+	first, last := sc.ranks[0], sc.ranks[len(sc.ranks)-1]
+	block := first / compactStreamRestart
+	at := block * compactStreamRestart
+	if (last-at)/16 > len(sc.ranks) || v.shapeWidth > 5 {
+		return false
+	}
+	var next [32]int
+	for shape := range v.shapeCount {
+		next[shape] = int(binary.LittleEndian.Uint16(v.rankTable[(block*v.shapeCount+shape)*2:]))
+	}
+	width := uint(v.shapeWidth)
+	bit := at * v.shapeWidth
+	var word uint64
+	var loaded uint
+	for i, rank := range sc.ranks {
+		if i != 0 && rank == sc.ranks[i-1] {
+			sc.shapes = append(sc.shapes, sc.shapes[i-1])
+			sc.ordinals = append(sc.ordinals, sc.ordinals[i-1])
+			continue
+		}
+		for ; ; at++ {
+			if loaded < width {
+				var tail [8]byte
+				from := v.shapeCodes[bit>>3:]
+				if len(from) < 8 {
+					copy(tail[:], from)
+					from = tail[:]
+				}
+				word = binary.LittleEndian.Uint64(from) >> uint(bit&7)
+				loaded = 64 - uint(bit&7)
+			}
+			shape := word & 31 & (1<<width - 1)
+			word >>= width
+			loaded -= width
+			bit += v.shapeWidth
+			next[shape]++
+			if at == rank {
+				sc.shapes = append(sc.shapes, int(shape))
+				sc.ordinals = append(sc.ordinals, next[shape]-1)
+				at++
+				break
+			}
+		}
+	}
+	return true
 }
 
 func (sc *MaskProjectScratch) collectCandidate(
@@ -804,19 +896,32 @@ func isMaskWS(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
+// packedDeltaOffset is where the block offsets of a stream of packed deltas
+// start in its data, or -1 for other streams.
+func (v *compactStreamView) packedDeltaOffset() int {
+	if v.kind == compactStreamDeltaPack {
+		return 0
+	}
+	if v.kind == compactStreamPrefixInt && len(v.data) >= 2 && v.data[0]&6 == 4 {
+		return 2
+	}
+	return -1
+}
+
 func packedDeltaIntegerSeq(
-	v compactStreamView,
+	v *compactStreamView,
+	prefix int, // where the block offsets start in v.data
 	row int,
 	primed bool,
 	prevBlock, prevSteps int,
 	prevVal int64,
 	prevBitPos int,
 ) (int64, int, int, int64, int, bool) {
-	if v.kind != compactStreamDeltaPack || row < 0 || row >= v.count {
+	if row < 0 || row >= v.count {
 		return 0, 0, 0, 0, 0, false
 	}
 	block := row / compactStreamRestart
-	cursor := int(binary.LittleEndian.Uint32(v.data[block*4:]))
+	cursor := int(binary.LittleEndian.Uint32(v.data[prefix+block*4:]))
 	steps := row - block*compactStreamRestart
 	var value int64
 	var startStep, bitPos int
@@ -837,7 +942,7 @@ func packedDeltaIntegerSeq(
 		return value, block, steps, value, bitPos, true
 	}
 	if width > 32 {
-		val, ok := v.packedDeltaIntegerAt(row, 0)
+		val, ok := v.packedDeltaIntegerAt(row, prefix)
 		return val, -1, 0, 0, 0, ok
 	}
 	packed := v.data[cursor+9:]
