@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"math"
 	"math/bits"
@@ -1451,6 +1452,97 @@ func evalPredicateOnStreamRow(st *compactStreamView, p *LeafPredicate, row int, 
 	return evalPredicateOnValue(p, raw, true)
 }
 
+func isNumberSpelling(raw []byte) bool {
+	return len(raw) != 0 && (raw[0] == '-' || raw[0] >= '0' && raw[0] <= '9')
+}
+
+// numberInIntRange is LeafPredRangeInt for a number that is not spelled as an
+// int64. The ends of the int64 range stand for no bound.
+func numberInIntRange(p *LeafPredicate, raw []byte) bool {
+	if p.IntLo != math.MinInt64 || !p.LoIncl {
+		if c := compareNumberToInt(raw, p.IntLo); c < 0 || c == 0 && !p.LoIncl {
+			return false
+		}
+	}
+	if p.IntHi != math.MaxInt64 || !p.HiIncl {
+		if c := compareNumberToInt(raw, p.IntHi); c > 0 || c == 0 && !p.HiIncl {
+			return false
+		}
+	}
+	return true
+}
+
+// compareNumberToInt compares a JSON number with v exactly.
+func compareNumberToInt(raw []byte, v int64) int {
+	digits, negative := raw, raw[0] == '-'
+	if negative {
+		digits = raw[1:]
+	}
+	// The exponent moves the point. One of over 18 digits is beyond any int64
+	// however far the digits themselves reach.
+	point := 0
+	if at := bytes.IndexAny(digits, "eE"); at >= 0 {
+		exponent := digits[at+1:]
+		digits = digits[:at]
+		down := exponent[0] == '-'
+		if down || exponent[0] == '+' {
+			exponent = exponent[1:]
+		}
+		for _, c := range exponent {
+			point = min(point*10+int(c-'0'), 1e18)
+		}
+		if down {
+			point = -point
+		}
+	}
+	if at := bytes.IndexByte(digits, '.'); at >= 0 {
+		point += at
+	} else {
+		point += len(digits)
+	}
+	// whole takes the digits before the point; rest is whether any other is
+	// not zero.
+	var whole uint64
+	rest, huge, at := false, false, 0
+	for _, c := range digits {
+		if c == '.' {
+			continue
+		}
+		if at >= point {
+			rest = rest || c != '0'
+		} else if huge = huge || whole >= 1e18; !huge {
+			whole = whole*10 + uint64(c-'0')
+		}
+		at++
+	}
+	for ; at < point && whole != 0 && !huge; at++ {
+		if huge = whole >= 1e18; !huge {
+			whole *= 10
+		}
+	}
+	// whole is now under 1e19, which is over any int64.
+	order := 0
+	switch magnitude := uint64(v); {
+	case !huge && !rest && whole == 0:
+		return cmp.Compare(0, v)
+	case negative != (v < 0):
+		order = 1 // a number that is not zero, against zero or the other sign
+	case huge:
+		order = 1
+	default:
+		if negative {
+			magnitude = -magnitude
+		}
+		if order = cmp.Compare(whole, magnitude); order == 0 && rest {
+			order = 1
+		}
+	}
+	if negative {
+		return -order
+	}
+	return order
+}
+
 func evalPredicateOnValue(p *LeafPredicate, raw []byte, present bool) bool {
 	if !present {
 		hit := p.Op == LeafPredIsMissing || p.Op == LeafPredIsNull
@@ -1471,11 +1563,15 @@ func evalPredicateOnValue(p *LeafPredicate, raw []byte, present bool) bool {
 	case LeafPredEqInt:
 		if v, ok := CanonicalIntValue(raw); ok {
 			hit = v == p.IntLo
+		} else if isNumberSpelling(raw) {
+			hit = compareNumberToInt(raw, p.IntLo) == 0
 		}
 	case LeafPredRangeInt:
 		if v, ok := CanonicalIntValue(raw); ok {
 			hit = (v > p.IntLo || (p.LoIncl && v == p.IntLo)) &&
 				(v < p.IntHi || (p.HiIncl && v == p.IntHi))
+		} else if isNumberSpelling(raw) {
+			hit = numberInIntRange(p, raw)
 		}
 	case LeafPredEqDecimal:
 		if !isNull && len(raw) > 0 && raw[0] != '"' {

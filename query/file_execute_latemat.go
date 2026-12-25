@@ -229,6 +229,9 @@ func appendLateMatLeafPred(p *plan, pred *compiledPredicate, dst []storeio.LeafP
 				return false
 			}
 			v := pred.lit.ival
+			if pred.op == Le && v == math.MaxInt64 || pred.op == Ge && v == math.MinInt64 {
+				return false // the ends of the range stand for no bound
+			}
 			switch pred.op {
 			case Eq:
 				return push(storeio.LeafPredicate{Key: key, Op: storeio.LeafPredEqInt, IntLo: v})
