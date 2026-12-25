@@ -1285,7 +1285,7 @@ func TestSQLJoinAliasDoesNotShadowADrivingField(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := runStatement(t, stmt, FromDatabase(db.Snapshot(), "d"))
-	want := "|/o/b|o.b\n4:\"driving\"|4:\"joined\"|\n"
+	want := "|o.b|o.b\n4:\"driving\"|4:\"joined\"|\n"
 	if got != want {
 		t.Fatalf("got %q, want %q; a qualified driving path must not read the joined side", got, want)
 	}
@@ -1315,29 +1315,20 @@ func TestSQLJoinWhereRedirectionIsOnlyForTopLevelConjuncts(t *testing.T) {
 	}
 }
 
-// TestSQLJoinAliasMustBeSpellable asserts a range-variable name the engine's
-// path language cannot carry is refused rather than silently misresolved.
-//
-// A quoted alias holding a dot renders "o.x".b as "o.x.b", whose head is "o" —
-// a name no clause declared — so the engine reads the whole path as a nested
-// field of the driving table and projects null for every row. The wrong
-// answer arrives with no error, which is why the check is worth its lines.
-func TestSQLJoinAliasMustBeSpellable(t *testing.T) {
-	for _, src := range []string{
-		`SELECT "o.x".b FROM d JOIN j AS "o.x" ON "o.x".fk = d.k`,
-		`SELECT "o/x".b FROM d JOIN j AS "o/x" ON "o/x".fk = d.k`,
-	} {
-		_, err := PrepareStatement(src)
-		if err == nil {
-			t.Fatalf("%q lowered; its alias cannot be spelled in a path", src)
+// TestSQLJoinQuotedAliasReadsItsTable asserts a range variable whose name holds
+// a path separator still names its table, not a nested field of another one.
+func TestSQLJoinQuotedAliasReadsItsTable(t *testing.T) {
+	db := legacySQLJoinDatabase(t,
+		[]string{`{"id":"l","k":1,"o":{"x":{"b":"wrong"}}}`}, []string{`{"id":"r","k":1,"b":"right"}`}, false)
+	for _, alias := range []string{`"o.x"`, `"o/x"`, `"o x"`} {
+		statement, exec, err := runSQLJoin(t, db,
+			`SELECT `+alias+`.b FROM left_docs d JOIN right_docs AS `+alias+` ON `+alias+`.k = d.k`)
+		if err != nil {
+			t.Fatalf("%s: %v", alias, err)
 		}
-		if !strings.Contains(err.Error(), "range variable") {
-			t.Fatalf("%q = %v, want a message naming the alias", src, err)
+		if cur := statement.cursor(&exec.Result); exec.Result.RowCount != 1 || !cur.Next() || cur.Cell(0).String() != `"right"` {
+			t.Fatalf("%s: %d rows, want b of the joined table", alias, exec.Result.RowCount)
 		}
-	}
-	if _, err := PrepareStatement(
-		`SELECT "o x".b FROM d JOIN j AS "o x" ON "o x".fk = d.k`,
-	); err != nil {
-		t.Fatalf("a quoted alias with no separator byte must lower: %v", err)
+		statement.Release()
 	}
 }

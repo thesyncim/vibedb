@@ -1240,27 +1240,19 @@ func TestJoinInTheSQLSubset(t *testing.T) {
 // JoinKey for direct store consumers, but the SQL surface derives identity from
 // declared JSON primary-key fields and has no physical-key pseudo-column.
 func TestJoinSQLNeverUsesTheProgrammaticPhysicalKeySentinel(t *testing.T) {
-	for _, tc := range []struct {
-		sql    string
-		fanOut bool
-	}{
-		{`SELECT t.id FROM t JOIN u ON u."$key" = t.a`, true},
-		{`SELECT t.id FROM t JOIN u ON u."$key" = t.a WHERE u.tier = 'pro'`, true},
-		{`SELECT t.id, u.b FROM t JOIN u ON u."$key" = t.a`, true},
-		{`SELECT t.id FROM t JOIN u ON u.b = t.a`, true},
-		{`SELECT t.id FROM t JOIN u ON u."$key" = t.a ORDER BY u.b`, true},
-	} {
-		stmt, err := PrepareStatement(tc.sql)
+	db := legacySQLJoinDatabase(t,
+		[]string{`{"id":"by-field","a":"field"}`, `{"id":"by-key","a":"r0"}`},
+		[]string{`{"$key":"field","tier":"pro","b":2}`}, false)
+	for _, clause := range []string{``, ` WHERE u.tier = 'pro'`, ` ORDER BY u.b`} {
+		statement, exec, err := runSQLJoin(t, db,
+			`SELECT t.id FROM left_docs t JOIN right_docs u ON u."$key" = t.a`+clause)
 		if err != nil {
-			t.Fatalf("%q: %v", tc.sql, err)
+			t.Fatal(err)
 		}
-		p, err := stmt.q.compiled()
-		if err != nil {
-			t.Fatalf("%q: %v", tc.sql, err)
+		if cur := statement.cursor(&exec.Result); exec.Result.RowCount != 1 || !cur.Next() || cur.Cell(0).String() != `"by-field"` {
+			t.Fatalf("%q: %d rows, want the row matching the $key field", clause, exec.Result.RowCount)
 		}
-		if got := p.fanOutJoin >= 0; got != tc.fanOut {
-			t.Fatalf("%q fans out = %v, want %v", tc.sql, got, tc.fanOut)
-		}
+		statement.Release()
 	}
 }
 

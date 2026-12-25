@@ -88,15 +88,15 @@ func runRelationJoinSQL(t *testing.T, db *store.Database, src string) (*Statemen
 	return statement, &exec, rows
 }
 
-func TestRelationJoinSelectorPreservesLegacyFastPath(t *testing.T) {
+func TestRelationJoinSelector(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		sql         string
 		generalized bool
 	}{
 		{"absent", `SELECT a.k FROM a`, false},
-		{"physical inner", `SELECT a.k, b.label FROM a JOIN b ON a.k = b.k`, false},
-		{"physical left", `SELECT a.k, b.label FROM a LEFT JOIN b ON a.k = b.k`, false},
+		{"physical inner", `SELECT a.k, b.label FROM a JOIN b ON a.k = b.k`, true},
+		{"physical left", `SELECT a.k, b.label FROM a LEFT JOIN b ON a.k = b.k`, true},
 		{"chain", `SELECT a.k FROM a JOIN b ON a.k = b.k JOIN c ON a.k = c.k`, true},
 		{"mixed where", `SELECT a.k FROM a JOIN b ON a.k = b.k WHERE a.k = 2 OR b.k = 4`, true},
 		{"nullable where", `SELECT a.k FROM a LEFT JOIN b ON a.k = b.k WHERE b.k IS NULL`, true},
@@ -114,9 +114,6 @@ func TestRelationJoinSelectorPreservesLegacyFastPath(t *testing.T) {
 			}
 			if got := statement.relationJoin() != nil; got != tc.generalized {
 				t.Fatalf("generalized = %v, want %v", got, tc.generalized)
-			}
-			if !tc.generalized && len(statement.tree.From) > 1 && len(statement.q.joins) != 1 {
-				t.Fatalf("legacy join count = %d, want one storage-aware join", len(statement.q.joins))
 			}
 		})
 	}

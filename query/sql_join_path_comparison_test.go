@@ -50,7 +50,7 @@ func legacySQLJoinDatabase(
 	return db
 }
 
-func runLegacySQLJoin(
+func runSQLJoin(
 	t testing.TB,
 	db *store.Database,
 	source string,
@@ -60,25 +60,12 @@ func runLegacySQLJoin(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if statement.UsesGeneralizedRelationJoin() {
-		statement.Release()
-		t.Fatalf("statement unexpectedly selected generalized relation JOIN: %s", source)
-	}
-	plan, err := statement.q.compiled()
-	if err != nil {
-		statement.Release()
-		t.Fatal(err)
-	}
-	if len(plan.joins) != 1 || plan.joins[0].origin != joinOriginSQL {
-		statement.Release()
-		t.Fatalf("legacy JOIN provenance = %+v", plan.joins)
-	}
 	exec := new(Exec)
 	_, err = statement.RunInto(exec, FromDatabase(db.Snapshot(), "left_docs"), nil)
 	return statement, exec, err
 }
 
-func TestLegacySQLJoinRejectsUndefinedPathOperators(t *testing.T) {
+func TestSQLJoinRejectsUndefinedPathOperators(t *testing.T) {
 	tests := []struct {
 		name       string
 		left       string
@@ -122,7 +109,7 @@ func TestLegacySQLJoinRejectsUndefinedPathOperators(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			db := legacySQLJoinDatabase(t, []string{test.left}, []string{test.right}, false)
-			statement, _, err := runLegacySQLJoin(t, db, test.source)
+			statement, _, err := runSQLJoin(t, db, test.source)
 			defer statement.Release()
 			var undefined *sqlast.UndefinedOperatorError
 			if !errors.As(err, &undefined) {
@@ -145,18 +132,18 @@ func TestLegacySQLJoinRejectsUndefinedPathOperators(t *testing.T) {
 	}
 }
 
-func TestLegacySQLJoinNullAndMissingRemainUnknown(t *testing.T) {
+func TestSQLJoinNullAndMissingRemainUnknown(t *testing.T) {
 	db := legacySQLJoinDatabase(t,
 		[]string{`{"id":"null","k":null}`, `{"id":"missing"}`},
 		[]string{`{"id":"right","k":1}`}, false,
 	)
-	inner, innerExec, err := runLegacySQLJoin(t, db,
+	inner, innerExec, err := runSQLJoin(t, db,
 		`SELECT l.id FROM left_docs l JOIN right_docs r ON l.k = r.k`)
 	defer inner.Release()
 	if err != nil || innerExec.Result.RowCount != 0 {
 		t.Fatalf("INNER null/missing = (%d rows, %v)", innerExec.Result.RowCount, err)
 	}
-	left, leftExec, err := runLegacySQLJoin(t, db,
+	left, leftExec, err := runSQLJoin(t, db,
 		`SELECT l.id FROM left_docs l LEFT JOIN right_docs r ON l.k = r.k`)
 	defer left.Release()
 	if err != nil || leftExec.Result.RowCount != 2 {
@@ -165,13 +152,13 @@ func TestLegacySQLJoinNullAndMissingRemainUnknown(t *testing.T) {
 	}
 }
 
-func TestLegacySQLJoinForcesFullScanBeforeRuntimeDomainCheck(t *testing.T) {
+func TestSQLJoinForcesFullScanBeforeRuntimeDomainCheck(t *testing.T) {
 	db := legacySQLJoinDatabase(t,
 		[]string{`{"id":"bad","k":1}`},
 		[]string{`{"id":"right","k":"1"}`}, true,
 	)
 	source := `SELECT l.id FROM left_docs l JOIN right_docs r ON l.k = r.k WHERE l.k = 1`
-	statement, exec, err := runLegacySQLJoin(t, db, source)
+	statement, exec, err := runSQLJoin(t, db, source)
 	defer statement.Release()
 	var undefined *sqlast.UndefinedOperatorError
 	if !errors.As(err, &undefined) {
@@ -183,7 +170,7 @@ func TestLegacySQLJoinForcesFullScanBeforeRuntimeDomainCheck(t *testing.T) {
 	}
 }
 
-func TestLegacySQLJoinResolvesONBeforeOuterWhere(t *testing.T) {
+func TestSQLJoinResolvesONBeforeOuterWhere(t *testing.T) {
 	db := legacySQLJoinDatabase(t,
 		[]string{`{"id":"bad","k":1,"keep":false}`},
 		[]string{`{"id":"right","k":"1"}`}, false,
@@ -192,7 +179,7 @@ func TestLegacySQLJoinResolvesONBeforeOuterWhere(t *testing.T) {
 		`SELECT l.id FROM left_docs l JOIN right_docs r ON l.k = r.k WHERE l.keep = TRUE`,
 		`SELECT l.id FROM left_docs l LEFT JOIN right_docs r ON l.k = r.k WHERE l.keep = TRUE`,
 	} {
-		statement, exec, err := runLegacySQLJoin(t, db, source)
+		statement, exec, err := runSQLJoin(t, db, source)
 		statement.Release()
 		var undefined *sqlast.UndefinedOperatorError
 		if !errors.As(err, &undefined) || undefined.Left != "numeric" ||
@@ -217,9 +204,6 @@ func TestSQLJoinResolvesONBeforeJoinedSideWhere(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	if statement.UsesGeneralizedRelationJoin() {
-		t.Fatal("single-key INNER joined-side WHERE left the legacy physical pipeline")
-	}
 	var exec Exec
 	_, err = statement.RunInto(&exec, FromDatabase(db.Snapshot(), "left_docs"), nil)
 	var undefined *sqlast.UndefinedOperatorError
@@ -255,7 +239,7 @@ func TestGeneralizedSQLJoinResolvesResidualOperatorBeforeShortCircuit(t *testing
 	}
 }
 
-func TestLegacySQLJoinResolvesONBeforeLimitZero(t *testing.T) {
+func TestSQLJoinResolvesONBeforeLimitZero(t *testing.T) {
 	db := legacySQLJoinDatabase(t,
 		[]string{`{"id":"bad","k":1}`},
 		[]string{`{"id":"right","k":"1"}`}, false,
@@ -264,7 +248,7 @@ func TestLegacySQLJoinResolvesONBeforeLimitZero(t *testing.T) {
 		`SELECT l.id FROM left_docs l JOIN right_docs r ON l.k = r.k LIMIT 0`,
 		`SELECT l.id FROM left_docs l LEFT JOIN right_docs r ON l.k = r.k LIMIT 0`,
 	} {
-		statement, _, err := runLegacySQLJoin(t, db, source)
+		statement, _, err := runSQLJoin(t, db, source)
 		statement.Release()
 		var undefined *sqlast.UndefinedOperatorError
 		if !errors.As(err, &undefined) || undefined.Left != "numeric" ||
@@ -275,7 +259,7 @@ func TestLegacySQLJoinResolvesONBeforeLimitZero(t *testing.T) {
 	}
 }
 
-func TestLegacySQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
+func TestSQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 	switch unsafe.Sizeof(uintptr(0)) {
 	case 8:
 		if got := unsafe.Sizeof(Join{}); got != 208 {

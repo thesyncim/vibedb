@@ -362,7 +362,7 @@ func TestGeneralizedJoinBudgetCancellationAndRecovery(t *testing.T) {
 	}
 }
 
-func TestGeneralizedJoinSourceClassificationPreservesLegacyAndPointBaselines(t *testing.T) {
+func TestJoinSourceClassificationPreservesPointBaseline(t *testing.T) {
 	ctx := context.Background()
 	database, session := openRuntimeSession(t)
 	defer database.Close()
@@ -388,24 +388,19 @@ func TestGeneralizedJoinSourceClassificationPreservesLegacyAndPointBaselines(t *
 		FROM accounts AS a
 		JOIN orders AS o ON a.id = o.account_id
 		WHERE a.tenant = ?`)
-	if joined.statement.usesDirectDurableCatalog() {
-		t.Fatal("legacy physical equi-join was moved onto the generalized source path")
+	if !joined.statement.usesDirectDurableCatalog() {
+		t.Fatal("physical equi-join copies its tables")
 	}
 	cursor, err := joined.Query(ctx, []any{"t1"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !cursor.Next() || cursor.Cell(0).String() != `"a1"` || cursor.Next() {
-		t.Fatal("durable indexed semi-join returned the wrong rows")
+		t.Fatal("durable indexed join returned the wrong rows")
 	}
 	if err := cursor.Close(); err != nil {
 		t.Fatal(err)
 	}
-	stats := session.conn.exec.Stats
-	if stats.JoinBuilds+stats.JoinMemberships+stats.JoinLookups == 0 {
-		t.Fatalf("legacy physical join lost its join strategy: %+v", stats)
-	}
-
 	generalized := runtimePrepare(t, session, `
 		WITH filtered AS (
 			SELECT id FROM accounts WHERE tenant = ?

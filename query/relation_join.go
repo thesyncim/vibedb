@@ -410,6 +410,11 @@ func requiresGeneralizedRelationJoin(tree *sqlast.SelectStmt) bool {
 			return true
 		}
 	}
+	// Only a full-text driven join runs in the storage-aware executor without
+	// copying both tables.
+	if !selectSupportsDirectFileTinJoin(tree, shouldSwapLegacyTinJoin(tree)) {
+		return true
+	}
 	if tree.Where == nil {
 		return false
 	}

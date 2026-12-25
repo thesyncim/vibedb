@@ -111,9 +111,9 @@ func (s *Statement) catalogCapabilities(depth int) statementCatalogCapabilities 
 			}
 		}
 	}
-	if capabilities.blocked {
-		capabilities.direct = false
-	}
+	// A statement that reads through a catalog for any reason, such as an
+	// uncorrelated subquery, reads the durable one.
+	capabilities.direct = (capabilities.direct || capabilities.requires) && !capabilities.blocked
 	return capabilities
 }
 
