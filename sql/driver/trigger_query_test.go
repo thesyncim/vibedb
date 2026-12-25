@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
+	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -81,7 +82,7 @@ func TestTriggerTransitionQueryBudget(t *testing.T) {
 	if err := r.observe(nil, []byte(`{"id":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	r.batch.bytes = 1 << 31
+	r.batch.bytes = query.NoByteLimit
 	if err := r.observe([]byte(`{"id":2}`), nil); err != errTransitionQueryBudget {
 		t.Fatal(err)
 	}

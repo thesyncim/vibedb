@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	driverDefaultQueryMemory = int64(64 << 20)
+	driverDefaultQueryMemory = query.NoByteLimit
 	driverMinimumQueryMemory = int64(64 << 10)
 
 	// A heap table retains more than its source JSON: structural tapes,
@@ -774,6 +774,26 @@ func (c *conn) tempJoinStats(name string) (planner.JoinTableStats, bool) {
 		return planner.JoinTableStats{}, false
 	}
 	return planner.JoinTableStats{RowCount: uint64(t.rows.count)}, true
+}
+
+// optimizeMutationJoins plans the joins that select a mutation's rows like
+// those of a SELECT. Without it, UPDATE ... FROM compares every pair of rows.
+func (c *conn) optimizeMutationJoins(ctx context.Context, mutation *query.DMLStatement) error {
+	for _, s := range [...]*query.Statement{mutation.JoinFilter(), mutation.InsertSource()} {
+		if s == nil || !s.RequiresCatalog() {
+			continue
+		}
+		var err error
+		if c.db != nil {
+			err = c.optimizePreparedJoins(ctx, s)
+		} else {
+			err = s.OptimizeJoins(c.tempJoinStats)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // optimizePreparedJoins wires persisted ANALYZE HLL/min-max statistics (or

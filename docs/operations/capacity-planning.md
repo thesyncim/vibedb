@@ -59,7 +59,7 @@ for sampling and the Go soft limit.
 | RF3 native in-flight frames | 112 MiB (40 MiB worst-case SQL reservation) | Shard process |
 | Native read in-flight bytes | 256 MiB | Frontend |
 | Durable table page cache | 64 MiB, less when the node's page-cache share is short | Table |
-| Query result / intermediate / join / heap | 64 MiB each | Statement |
+| Query result / intermediate / join / heap | Unlimited unless configured | Statement |
 | Migration workspace & rates | 16 MiB workspace; 64 MiB/s CPU/disk, 32 MiB/s net, 2 active phases | Physical node |
 | Schema artifact retention | 1 GiB | Shard process until drain |
 | Request ledger | `request_ledger_capacity_bytes` minus `request_ledger_cleanup_reserve_bytes` (development cluster: 64 MiB − 8 MiB) | Ledger group |

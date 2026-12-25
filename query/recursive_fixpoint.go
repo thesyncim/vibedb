@@ -10,12 +10,13 @@ import (
 const (
 	// DefaultRecursiveIterations bounds recursive-term evaluations. The anchor
 	// term is not an iteration.
-	DefaultRecursiveIterations = 1_000
+	DefaultRecursiveIterations = noRowLimit
 	// DefaultRecursiveRows bounds the complete fixpoint result.
-	DefaultRecursiveRows = 100_000
+	DefaultRecursiveRows = noRowLimit
 	// DefaultRecursiveBytes bounds the owned result and DISTINCT identity
-	// workspace retained by one fixpoint execution.
-	DefaultRecursiveBytes int64 = 64 << 20
+	// workspace retained by one fixpoint execution. It is what stops a recursion
+	// that never ends.
+	DefaultRecursiveBytes int64 = 1 << 30
 )
 
 var (

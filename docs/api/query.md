@@ -168,17 +168,17 @@ statement has 1 placeholder(s) and 0 argument(s) were bound`.
 
 ## Resource controls
 
-Start with zero-valued `ExecOptions`. Each field has a finite default.
+Start with zero-valued `ExecOptions`. The memory limits are off until you set them.
 
 | Resource | Default | Disable |
 | --- | ---: | ---: |
-| Materialized result | 100,000 rows / 64 MiB | `ResultRows = -1`, `ResultBytes = -1` |
-| Relation intermediates | 64 MiB | `IntermediateBytes = -1` |
-| Exact aggregate state | 16 MiB (min 512 B) | — |
-| Join-pair workspace | 64 MiB | `JoinPairBytes = -1` |
+| Materialized result | Unlimited | `ResultRows = -1`, `ResultBytes = -1` |
+| Relation intermediates | Unlimited | `IntermediateBytes = -1` |
+| Exact aggregate state | Unlimited (min 512 B) | — |
+| Join-pair workspace | Unlimited | `JoinPairBytes = -1` |
 | Durable spill files | 1 GiB | `SpillBytes = -1` |
 | Durable batch / workers | 4,096 rows / `GOMAXPROCS` | Set `BatchRows` / `Workers` |
-| Execution memory target | 64 MiB (heap min 64 KiB) | — |
+| Execution memory target | Durable reads spill past 64 MiB; heap work is unlimited (min 64 KiB) | — |
 
 A durable read that fits in one batch runs on the calling goroutine and starts
 no workers. A larger one that needs only some paths of each document gives
@@ -199,7 +199,7 @@ exists. Only one join can multiply the rows. Switch to SQL for multiple
 such joins, `HAVING`, `OFFSET`, windows or set operations.
 
 View expansion stops at depth 32, 1,024 references or 16 MiB of SQL.
-Recursive CTEs allow 1,000 iterations, 100,000 rows and 64 MiB of state.
+Recursive CTEs stop at 1 GiB of state, so that endless recursion ends.
 
 ## Source map
 

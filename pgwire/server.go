@@ -162,15 +162,15 @@ type Options struct {
 	MessageReadTimeout time.Duration
 
 	// MaxResultRows and MaxResultBytes bound one materialized SELECT result
-	// before pgwire begins encoding it. Zero selects the finite defaults above;
-	// UnlimitedResults is the explicit unbounded opt-out for either field.
+	// before pgwire begins encoding it. Zero and UnlimitedResults
+	// leave them unbounded.
 	MaxResultRows  int
 	MaxResultBytes int64
 
 	// MaxIntermediateBytes bounds statement-wide logical storage retained by
 	// derived tables, predicate subqueries, CTE materializations, and other
-	// relation-valued subplans. Zero selects DefaultMaxIntermediateBytes and
-	// UnlimitedResults (-1) explicitly disables the bound. Caller-visible
+	// relation-valued subplans. Zero and UnlimitedResults (-1)
+	// leave them unbounded. Caller-visible
 	// result rows and bytes remain governed independently above.
 	MaxIntermediateBytes int64
 

@@ -108,20 +108,19 @@ type ExecOptions struct {
 	// heap Segment and bytes copied out of durable snapshots. A string charges
 	// both its exact JSON spelling and decoded contents when those are separate
 	// representations; a clean string shares its decoded view with the JSON
-	// payload and is charged once. Zero selects the conservative defaults [DefaultResultRows] and
-	// [DefaultResultBytes]; -1 explicitly disables that limit. Exceeding either
+	// payload and is charged once. Zero and -1 leave the result unlimited. Exceeding either
 	// returns *ResultBudgetError before the rejected result storage is grown.
 	ResultRows  int
 	ResultBytes int64
 	// IntermediateBytes bounds relation-valued subplans shared by one SQL
 	// statement, including nested derived tables and future materialized CTEs.
-	// Zero selects [DefaultIntermediateBytes]; -1 disables the bound. It is
+	// Zero and -1 leave them unbounded. It is
 	// separate from ResultBytes because an intermediate relation is not caller
 	// output and may be released before the final Result is materialized.
 	IntermediateBytes int64
 	// AggregateBytes bounds the whole execution's retained exact-decimal
 	// coefficient, exponent, extremum, and result-digit storage across every
-	// group and worker partial. Zero selects a conservative 16 MiB default.
+	// group and worker partial. Zero leaves it unbounded.
 	// Exceeding it returns *AggregateBudgetError before an unbounded decimal
 	// alignment or zero run can be allocated.
 	AggregateBytes int64
@@ -146,8 +145,8 @@ type ExecOptions struct {
 	JoinMembershipMax int
 
 	// JoinPairBytes bounds the retained pair-address, gathered-column, and
-	// decoded-text workspace of an inner join. Zero selects 64 MiB; -1
-	// explicitly disables the bound. A multiplicative fan-out that exceeds it
+	// decoded-text workspace of an inner join. Zero and -1 leave
+	// it unbounded. A multiplicative fan-out that exceeds it
 	// returns *JoinPairBudgetError rather than allocating until OOM. This is
 	// separate from ResultBytes because COUNT(*) may have one result cell while
 	// still needing to inspect every joined pair.

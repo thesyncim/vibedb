@@ -589,8 +589,7 @@ or `DISTINCT`. Page a single or combined result with
 at most one row. Choose either `LIMIT` or `FETCH` for one result.
 `WITH TIES` and a `LIMIT` combined with `FETCH` both return `42601`.
 
-For recursive queries, `WITH RECURSIVE` defaults to 1,000 iterations,
-100,000 rows and 64 MiB. The anchor must read a relation. An anchor of
+A `WITH RECURSIVE` query stops at 1 GiB of rows. The anchor must read a relation. An anchor of
 `SELECT 1` alone returns `0A000`.
 
 ```sql
@@ -1010,7 +1009,7 @@ catch an audit error after its own changes roll back.
 | Nesting | Depth 64, subqueries 32 |
 | Clause lists and savepoints | 1,024 items per list and 64 savepoints |
 | File-backed SQL writes | No row or table count limit per statement or transaction. On Unix, a table's pending rows spill to a file past about 64 MiB. Elsewhere they stay in memory, up to 1 GiB per table. [Large transactions](../transactions.md#large-transactions) lists the commits that keep a smaller bound. |
-| Materialized result | Unlimited over `pgwire` unless `vibedb.max_result_rows` or `vibedb.max_result_bytes` is set; 100,000 rows or 64 MiB by default through the embedded API |
+| Materialized result | Unlimited over `pgwire` unless `vibedb.max_result_rows` or `vibedb.max_result_bytes` is set or `ResultRows` or `ResultBytes` through the embedded API |
 
 See the [limits reference](limits.md#query-sql-and-pgwire) for other
 budgets. To inspect a query, use `EXPLAIN` or `EXPLAIN ANALYZE`. The

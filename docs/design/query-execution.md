@@ -125,7 +125,7 @@ helped.
   warmed queries.
 - Materializing common table expressions consumes intermediate space.
   View expansion allows 32 levels and 1,024 references. Recursion stops
-  at 1,000 iterations, 100,000 rows or 64 MiB.
+  at 1 GiB of rows.
 
 ## Distributed execution
 

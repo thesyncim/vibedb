@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	defaultHeapMemoryBytes = int64(64 << 20)
+	defaultHeapMemoryBytes = NoByteLimit
 	minimumHeapMemoryBytes = int64(64 << 10)
 )
 

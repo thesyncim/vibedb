@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
+	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -231,7 +232,7 @@ func TestTriggerTransitionGroupedIdentity(t *testing.T) {
 		t.Fatal(err, groups)
 	}
 	a.Reset()
-	a.groupBytes = 1 << 30
+	a.groupBytes = query.NoByteLimit
 	if err := a.Observe(c, ast.TriggerInsert, []byte(`{"team":1}`), nil); err != errGroupBudget {
 		t.Fatalf("budget: %v", err)
 	}

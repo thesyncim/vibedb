@@ -68,7 +68,7 @@ OIDs.
 | `vibedb.max_result_bytes` | Cell bytes of one materialized result | `0` (unlimited) | `54000` | `pgwire` |
 | `temp_file_limit` | Live temporary run files of one statement's sorts and groupings over durable pages (`ORDER BY`, `GROUP BY`); `0` allows none | `-1` (unlimited) | `53400` | `pgwire` |
 | `CONNECTION LIMIT` (`CREATE ROLE` / `ALTER ROLE`) | Concurrent sessions of a non-superuser role on one gateway | `-1` (unlimited) | `53300` | cluster `pgwire` |
-| `work_mem` | Logical storage for intermediate results of one statement | `64MB`, capped by the server's intermediate bound | `54000` | `pgwire` |
+| `work_mem` | Logical storage for intermediate results of one statement | shown as `64MB`, which bounds nothing until it is set | `54000` | `pgwire` |
 
 Timeout units follow PostgreSQL: a bare number is milliseconds, and
 `'5s'`, `'2min'` or `'1h'` work too. Byte settings accept `kB`, `MB`,
@@ -308,10 +308,10 @@ can produce many runs even if the final result contains few rows.
 
 | Resource | Value | Kind |
 | --- | ---: | --- |
-| Materialized result | Embedded query API: 100,000 rows / 64 MiB (`-1` disables). `pgwire`: unlimited unless the server's `MaxResultRows`/`MaxResultBytes` or the session's `vibedb.max_result_rows`/`vibedb.max_result_bytes` bound it. A [streamed cluster result](sql.md#distributed-result-streaming) is never limited | default |
-| Intermediate results / join pairs / heap work / exact aggregates | 64 MiB / 64 MiB / 64 MiB (min 64 KiB) / 16 MiB (min 512 B) | default |
-| Recursive CTE | 1,000 iterations, 100,000 rows, 64 MiB | default |
-| Set-operation tree (`UNION`, `INTERSECT`, `EXCEPT`) | 1,000,000 rows, 64 MiB, depth 256, 4,096 nodes | default |
+| Materialized result | Embedded query API: unlimited unless `ResultRows` or `ResultBytes` is set. `pgwire`: unlimited unless the server's `MaxResultRows`/`MaxResultBytes` or the session's `vibedb.max_result_rows`/`vibedb.max_result_bytes` bound it. A [streamed cluster result](sql.md#distributed-result-streaming) is never limited | default |
+| Intermediate results / join pairs / heap work / exact aggregates | Unlimited unless `IntermediateBytes`, `JoinPairBytes`, `MemoryBytes` (min 64 KiB) or `AggregateBytes` (min 512 B) is set | default |
+| Recursive CTE | 1 GiB of rows | default |
+| Set-operation tree (`UNION`, `INTERSECT`, `EXCEPT`) | Depth 256, 4,096 nodes | default |
 | SQL text / placeholders / depth / clause list | 16 MiB / 65,536 `?`, or `$n` up to `$65535` through `database/sql` / 64 (subquery 32) / 1,024 | hard |
 | `database/sql` single param / all params / savepoints | 4 MiB / 16 MiB / 64 | hard |
 
