@@ -54,6 +54,8 @@ type stmt struct {
 	primaryRange       *primaryRangeProgram
 	primaryPoint       bool
 	serialPointSafe    bool
+	indexLookup        bool // reads the rows of one index key
+	rowQuery           bool // reads one table and aggregates nothing
 	serialMutationSafe bool
 	catalogJoin        bool
 	virtualCatalog     bool
@@ -335,6 +337,7 @@ func (s *stmt) Close() error {
 	s.primaryRange = nil
 	s.primaryPoint = false
 	s.serialPointSafe = false
+	s.indexLookup, s.rowQuery = false, false
 	s.serialMutationSafe = false
 	s.catalogJoin = false
 	s.virtualCatalog = false
@@ -1246,13 +1249,13 @@ func (s *stmt) queryRowsCandidates(
 				if err == nil && s.query.UsesFullText() {
 					// The fetched rows carry no tin index; the search
 					// parses against the table's own snapshot.
-					snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection)
+					snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection, false)
 					if err == nil {
 						source = source.WithFullTextSnapshot(snapshot)
 					}
 				}
 				if !candidateRead && errors.Is(err, errPointMaterializationTooLarge) {
-					snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection)
+					snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection, false)
 					if err == nil {
 						if t.isColumnar() {
 							source = query.FromFileColumnar(snapshot, t.columnarSchema)
@@ -1277,12 +1280,13 @@ func (s *stmt) queryRowsCandidates(
 			case empty || t.collection == nil:
 				source = query.FromSnapshot(store.Snapshot{})
 			case !eligible:
-				snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection)
+				snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection, false)
 				if err == nil {
 					source = query.FromFile(snapshot)
 				}
 			default:
-				snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection)
+				short := s.rowQuery && bounds.lower != nil && bounds.upper != nil
+				snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection, short)
 				if err == nil {
 					s.conn.fileRange.Bind(
 						bounds.lower, bounds.upper, bounds.lowerExclusive,
@@ -1316,7 +1320,7 @@ func (s *stmt) queryRowsCandidates(
 					source = query.FromFileColumnar(&s.conn.columnarSnap, t.columnarSchema)
 				}
 			} else {
-				snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection)
+				snapshot, inlineQuerySnap, err = s.conn.acquireQuerySnapshot(t.collection, s.indexLookup)
 				if err == nil {
 					source = query.FromFile(snapshot)
 				}
@@ -1366,8 +1370,17 @@ func (s *stmt) queryRowsCandidates(
 	return rowset, nil
 }
 
-func (c *conn) acquireQuerySnapshot(collection *durable.Table) (*durable.Snapshot, bool, error) {
+// acquireQuerySnapshot pins the table for one query. A live snapshot leaves the
+// rows of the last writes in memory, which suits a query that reads few rows.
+func (c *conn) acquireQuerySnapshot(collection *durable.Table, live bool) (*durable.Snapshot, bool, error) {
 	if !c.querySnapInUse && c.rowset.snapshot != &c.querySnap {
+		if live {
+			if err := collection.SnapshotLiveInto(&c.querySnap); err != nil {
+				return nil, false, err
+			}
+			c.querySnapInUse = true
+			return &c.querySnap, true, nil
+		}
 		if err := collection.SnapshotIntoExclusive(&c.querySnap); err != nil {
 			return nil, false, err
 		}

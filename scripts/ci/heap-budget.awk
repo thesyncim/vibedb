@@ -5,7 +5,7 @@ $1 == name || $1 ~ ("^" name "-[0-9]+$") {
     bytes = allocs = 0
     for (i = 3; i <= NF; i++) {
         if ($i != "bytes/batch" && $i != "allocs/batch") continue
-        if ($(i-1) !~ /^[0-9]+$/) bad = 1
+        if ($(i-1) !~ /^[0-9]+(\.[0-9]+)?$/) bad = 1
         if ($i == "bytes/batch") { bytes++; size = $(i-1) }
         else { allocs++; count = $(i-1) }
     }
