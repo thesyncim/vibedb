@@ -152,7 +152,7 @@ func (p *Prepared) WriteDirectPGv3Int64(
 			return dst, 0, false, nil
 		}
 	}
-	if err := s.checkPositionalArgumentCount(paramCount); err != nil {
+	if s.computed != nil || s.checkPositionalArgumentCount(paramCount) != nil {
 		return dst, 0, false, nil
 	}
 	if err := c.usable(ctx); err != nil {

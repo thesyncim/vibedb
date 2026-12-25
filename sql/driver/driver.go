@@ -991,6 +991,10 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 			_ = s.Close()
 			return nil, err
 		}
+		if err := s.bindComputedOperands(src, tree, queryParameterTypes); err != nil {
+			_ = s.Close()
+			return nil, err
+		}
 		if reusable != nil && len(queryParameterTypes) == 0 {
 			s.query, err = reusable.compiler.Prepare(src, tree.Select)
 		} else {
@@ -1143,6 +1147,9 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		}
 		if err == nil {
 			err = c.bindStatementColumnTypes(ctx, tree, s, queryParameterTypes)
+		}
+		if err == nil {
+			err = s.bindComputedOperands(src, tree, queryParameterTypes)
 		}
 		if err == nil {
 			var scratch *query.DMLScratch

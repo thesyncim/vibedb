@@ -11,6 +11,7 @@ import (
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -1492,6 +1493,27 @@ type Filter struct {
 	buf     []byte
 	ends    []int
 	err     error
+	masks   []store.Mask
+}
+
+// Candidates returns the rows of snapshot that its indexes allow the filter
+// to select, and false when no index narrows them. The caller still offers
+// each one to [Filter.Add]. The masks are valid until the filter's next use.
+func (f *Filter) Candidates(snapshot *durable.Snapshot) ([]store.Mask, bool, error) {
+	if f.plan == nil || f.err != nil {
+		return nil, false, f.err
+	}
+	memoryBytes, err := normalizeHeapMemoryBytes(f.e.Options)
+	if err != nil {
+		return nil, false, err
+	}
+	masks, _, err := f.plan.fileCandidateMasksBounded(snapshot, &f.e.file.index, &f.e.Workspace, memoryBytes, false)
+	if err != nil || masks == nil {
+		return nil, false, err
+	}
+	// Filtering a batch reuses the workspace the masks are in.
+	f.masks = append(f.masks[:0], masks...)
+	return f.masks, true, nil
 }
 
 // Filter begins a filtered pass over the statement's table, binding args.
@@ -1629,7 +1651,7 @@ func (f *Filter) Release() {
 		return
 	}
 	f.docs.Reset()
-	f.keyBuf, f.keyEnds, f.buf, f.ends = nil, nil, nil, nil
+	f.keyBuf, f.keyEnds, f.buf, f.ends, f.masks = nil, nil, nil, nil, nil
 }
 
 // flush filters one batch.

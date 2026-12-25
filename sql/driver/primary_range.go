@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -449,42 +450,60 @@ func (c *conn) bindCompositePrimaryRangeProgram(
 }
 
 // rangeMutationRows visits the stored rows an UPDATE or DELETE has to test
-// against its filter. A condition on the leading columns of a multi-column key
-// bounds the scan to that key range; every other condition scans the table.
+// against its filter. Conditions on the key bound the scan to a key range,
+// and conditions on indexed columns to the rows the indexes name. Without
+// either it visits the table.
 func (c *conn) rangeMutationRows(
 	t *table,
 	snapshot *durable.Snapshot,
 	where *sqlast.Expr,
 	args []any,
 	maxKeyBytes int,
+	filter *query.Filter,
 	fn func(key, document []byte) error,
 ) error {
-	if !t.isColumnar() && len(t.primaries) > 1 {
-		program := compileCompositePrimaryRangeProgram(where, t.meta.PrimaryKeys)
-		bounds, eligible, empty, err := c.bindPrimaryRangeProgram(program, args, maxKeyBytes)
-		if err != nil || empty {
-			return err
-		}
-		if eligible {
-			// A subquery in the filter may bind its own key lookup in the
-			// connection's arena while this scan is running.
-			vrt := snapshot.TypedTupleSchema()
-			var vrtBuf []byte
-			return snapshot.RangeBoundsRaw(
-				bytes.Clone(bounds.lower), bytes.Clone(bounds.upper), bounds.lowerExclusive, func(key, document []byte) error {
-					if vrt != nil && durable.IsTypedTuple(document) {
-						var derr error
-						vrtBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtBuf[:0], vrt, document)
-						if derr != nil {
-							return derr
-						}
-						document = vrtBuf
-					}
-					return fn(key, document)
-				})
+	if t.isColumnar() {
+		return rangeTableSnapshotRaw(t, snapshot, maxKeyBytes, fn)
+	}
+	var program *primaryRangeProgram
+	if len(t.primaries) > 1 {
+		program = compileCompositePrimaryRangeProgram(where, t.meta.PrimaryKeys)
+	} else if key := t.rowKeyPath(); key != "" {
+		program = compilePrimaryRangeProgram(where, key)
+	}
+	bounds, bounded, empty, err := c.bindPrimaryRangeProgram(program, args, maxKeyBytes)
+	if err != nil || empty {
+		return err
+	}
+	masks, indexed, err := filter.Candidates(snapshot)
+	if err != nil {
+		return err
+	}
+	if !bounded && !indexed {
+		return rangeTableSnapshotRaw(t, snapshot, maxKeyBytes, fn)
+	}
+	if schema := snapshot.TypedTupleSchema(); schema != nil {
+		visit := fn
+		var document []byte
+		fn = func(key, row []byte) error {
+			if durable.IsTypedTuple(row) {
+				var err error
+				if document, err = durable.AppendVRT1AsCanonicalJSON(document[:0], schema, row); err != nil {
+					return err
+				}
+				row = document
+			}
+			return visit(key, row)
 		}
 	}
-	return rangeTableSnapshotRaw(t, snapshot, maxKeyBytes, fn)
+	// A subquery in the filter may bind its own key lookup in the connection's
+	// arena while this scan is running.
+	lower, upper := bytes.Clone(bounds.lower), bytes.Clone(bounds.upper)
+	if !indexed {
+		return snapshot.RangeBoundsRaw(lower, upper, bounds.lowerExclusive, fn)
+	}
+	_, err = snapshot.RangeMasksBoundsRawBuffer(masks, lower, upper, nil, bounds.lowerExclusive, fn)
+	return err
 }
 
 func appendPrimaryRangeOperand(

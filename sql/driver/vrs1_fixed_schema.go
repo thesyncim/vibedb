@@ -1517,7 +1517,8 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		clear(args)
 		return nil, true, err
 	}
-	if err := s.coerceArgs(args); err != nil {
+	args, err := s.completeArgs(args)
+	if err != nil {
 		clear(args)
 		return nil, true, err
 	}
