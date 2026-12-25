@@ -3,6 +3,7 @@ package durable
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/bits"
 	"slices"
 	"sync"
@@ -46,6 +47,32 @@ func (o *primaryUnifiedOverlay) pendingBuckets(
 		n++
 	}
 	return n, nil
+}
+
+// pendingTablets counts the tablets of the buckets dirtied since the last fold.
+func (o *primaryUnifiedOverlay) pendingTablets() int {
+	if o == nil || !o.directoryReady.Load() {
+		return 0
+	}
+	folded := o.folded.Load()
+	var seen [primaryUnifiedOverlayBuckets]uint32
+	n, last := 0, uint32(math.MaxUint32)
+	for i := range o.buckets {
+		head := o.buckets[i].head.Load()
+		if head == 0 || int(head) > len(o.records) || o.records[head-1].generation <= folded {
+			continue
+		}
+		tablet, _, ok := storeio.SplitTabletLocalIdentityBucket(o.records[head-1].bucket)
+		if !ok || tablet == last || slices.Contains(seen[:n], tablet) {
+			continue
+		}
+		if n == len(seen) {
+			return n + 1
+		}
+		seen[n], last = tablet, tablet
+		n++
+	}
+	return n
 }
 
 // applyBucket coalesces this bucket to its newest visible record per key, then

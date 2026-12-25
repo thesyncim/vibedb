@@ -87,7 +87,7 @@ func TestBufferedPrimarySnapshotReservationRepro(t *testing.T) {
 	}
 	defer snapshot.Close()
 	latest := make(map[int][]byte)
-	for revision := 1; revision <= 1200; revision++ {
+	for revision := 1; revision <= 6000; revision++ {
 		id := (revision * 47) % count
 		value := bufferedRetentionValue(t, id, revision)
 		if created, err := collection.Put([]byte(keys[id]), value); err != nil || created {
@@ -120,7 +120,7 @@ func TestBufferedPrimarySnapshotReservationRepro(t *testing.T) {
 		t.Fatalf("retirement table exceeds configured bound: cap=%d max=%d", cap(collection.primaryVolatileRetired), options.MaxRetiredExtents)
 	}
 	stats := collection.Stats()
-	t.Logf("held snapshot survived 1200 replacements: initial cap=%d generation=%d retired=%d/%d checkpoints=%d", initialCapacity, collection.Generation(), len(collection.primaryVolatileRetired), cap(collection.primaryVolatileRetired), stats.RetirementPressureCheckpoints)
+	t.Logf("held snapshot survived 6000 replacements: initial cap=%d generation=%d retired=%d/%d checkpoints=%d", initialCapacity, collection.Generation(), len(collection.primaryVolatileRetired), cap(collection.primaryVolatileRetired), stats.RetirementPressureCheckpoints)
 	if err := snapshot.Close(); err != nil {
 		t.Fatal(err)
 	}

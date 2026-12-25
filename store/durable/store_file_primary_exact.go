@@ -11,7 +11,6 @@ import (
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 
-	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -2997,21 +2996,7 @@ func appendPrimaryExactDocumentTerm(
 // only enforce full-arity (count == exact.N) non-NULL tuples; truncated
 // leading-prefix terms emitted for missing trailing columns never conflict.
 func primaryExactTermArityAndNull(term []byte) (count int, containsNull bool, valid bool) {
-	containsNull, valid = storeio.IndexTermKeyContainsNull(term)
-	if !valid {
-		return 0, false, false
-	}
-	body := term[1 : len(term)-1]
-	var scratch [storeio.IndexTermMaxKeyBytes + 32]byte
-	for offset := 0; offset < len(body); {
-		_, _, next, err := orderedkey.DecodeComponent(scratch[:0], body, offset)
-		if err != nil || next <= offset {
-			return 0, false, false
-		}
-		count++
-		offset = next
-	}
-	return count, containsNull, count != 0
+	return storeio.IndexTermKeyArity(term)
 }
 
 // appendPrimaryExactNeedleTerm canonicalizes a lookup needle from the caller's

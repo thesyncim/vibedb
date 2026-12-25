@@ -2122,7 +2122,7 @@ const (
 // l.Payload() so cached entries contain zero heap pointers and never alias a
 // recycled page buffer.
 type compactStripeHeaderCacheEntry struct {
-	cachePtr     uintptr
+	cacheID      uint64
 	payloadPtr   uintptr
 	epoch        uint64
 	storeID      [16]byte
@@ -2178,8 +2178,8 @@ type compactStripeHeaderCacheEntry struct {
 
 var compactStripeHeaderCache [compactStripeHeaderCacheSlots][compactStripeHeaderCacheWays]atomic.Pointer[compactStripeHeaderCacheEntry]
 
-func compactStripeHeaderCacheSlot(cachePtr, payloadPtr uintptr, epoch, generation uint64, bucket BucketID) uint64 {
-	h := uint64(cachePtr)*0x9e3779b97f4a7c15 ^
+func compactStripeHeaderCacheSlot(cacheID uint64, payloadPtr uintptr, epoch, generation uint64, bucket BucketID) uint64 {
+	h := cacheID*0x9e3779b97f4a7c15 ^
 		uint64(payloadPtr)*0xbf58476d1ce4e5b9 ^
 		epoch*0x94d049bb133111eb ^
 		generation*0x2545f4914f6cdd1d ^
@@ -2200,7 +2200,7 @@ func compactStripeSliceSpan(payload, sub []byte) (off, ln int, ok bool) {
 }
 
 func (e *compactStripeHeaderCacheEntry) matches(
-	cachePtr, payloadPtr uintptr,
+	cacheID uint64, payloadPtr uintptr,
 	epoch uint64,
 	pageHeader PageHeader,
 	payloadLen int,
@@ -2208,7 +2208,7 @@ func (e *compactStripeHeaderCacheEntry) matches(
 	bucket BucketID,
 ) bool {
 	return e != nil &&
-		e.cachePtr == cachePtr &&
+		e.cacheID == cacheID &&
 		e.payloadPtr == payloadPtr &&
 		e.epoch == epoch &&
 		e.storeID == storeID &&
@@ -2273,7 +2273,7 @@ func (e *compactStripeHeaderCacheEntry) materializeInto(
 }
 
 func buildCompactStripeHeaderCacheEntry(
-	cachePtr, payloadPtr uintptr,
+	cacheID uint64, payloadPtr uintptr,
 	epoch uint64,
 	payload []byte,
 	pageHeader PageHeader,
@@ -2307,7 +2307,7 @@ func buildCompactStripeHeaderCacheEntry(
 		}
 	}
 	e := &compactStripeHeaderCacheEntry{
-		cachePtr:     cachePtr,
+		cacheID:      cacheID,
 		payloadPtr:   payloadPtr,
 		epoch:        epoch,
 		storeID:      storeID,
@@ -2383,14 +2383,13 @@ func (l *PageLease) CompactPrimaryStripe(storeID [16]byte, bucket BucketID) (Com
 		return CompactPrimaryStripeView{}, false
 	}
 	epoch := frame.epoch.Load()
-	cachePtr := uintptr(unsafe.Pointer(l.cache))
 	payloadPtr := uintptr(unsafe.Pointer(&payload[0]))
-	slot := compactStripeHeaderCacheSlot(cachePtr, payloadPtr, epoch, header.Generation, bucket)
+	slot := compactStripeHeaderCacheSlot(l.cache.id, payloadPtr, epoch, header.Generation, bucket)
 	checked := frame.flags.Load()&pageCacheFrameCompactKeyChecked != 0
 	set := &compactStripeHeaderCache[slot]
 	if checked {
 		for way := range compactStripeHeaderCacheWays {
-			if e := set[way].Load(); e.matches(cachePtr, payloadPtr, epoch, header, len(payload), storeID, bucket) {
+			if e := set[way].Load(); e.matches(l.cache.id, payloadPtr, epoch, header, len(payload), storeID, bucket) {
 				var view CompactPrimaryStripeView
 				e.materializeInto(&view, payload, header, storeID, bucket)
 				return view, true
@@ -2402,7 +2401,7 @@ func (l *PageLease) CompactPrimaryStripe(storeID [16]byte, bucket BucketID) (Com
 		return CompactPrimaryStripeView{}, false
 	}
 	if checked {
-		if e, cacheOK := buildCompactStripeHeaderCacheEntry(cachePtr, payloadPtr, epoch, payload, header, storeID, bucket, &v); cacheOK {
+		if e, cacheOK := buildCompactStripeHeaderCacheEntry(l.cache.id, payloadPtr, epoch, payload, header, storeID, bucket, &v); cacheOK {
 			target := int(uint64(bucket) & (compactStripeHeaderCacheWays - 1))
 			for way := range compactStripeHeaderCacheWays {
 				if set[way].Load() == nil {

@@ -1210,7 +1210,7 @@ func (c *Table) publishPrimaryTailBatchGateHeld(staged stagedPrimaryBatch) {
 		c.absorbOverlayOnCOW = false
 	}
 	c.primaryTailSplit = lineage
-	c.installPrimaryExactResidentLocked(staged.preparedExact)
+	c.installPrimaryExactInRAMLocked(staged.preparedExact)
 	c.pageValidator.update(nextState)
 	c.publishFileState(nextState)
 	for _, ref := range stage.retireAtPublish {

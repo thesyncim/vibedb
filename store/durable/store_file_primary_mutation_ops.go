@@ -7,7 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-// errPrimaryPutPressure reports that one typed Put needs overlay space. The
+// errPrimaryPutPressure reports that one Put needs overlay space. The
 // batch lane can fold or split in RAM, so the caller retries there instead of
 // writing every pending leaf to the file.
 var errPrimaryPutPressure = errors.New("vibedb: primary overlay has no room for one put")
@@ -16,13 +16,16 @@ func (c *Table) putPrimary(
 	key []byte,
 	src []byte,
 ) (created bool, err error) {
-	return c.putPrimaryTyped(key, src, nil)
+	return c.putPrimaryTyped(key, src, nil, true)
 }
 
+// putPrimaryTyped stores one row. Without mayFold it returns
+// errPrimaryPutPressure where a table that splits its leaves in RAM would fold.
 func (c *Table) putPrimaryTyped(
 	key []byte,
 	src []byte,
 	typedCols []ExactTypedColumn,
+	mayFold bool,
 ) (created bool, err error) {
 	c.writer.Lock()
 	var generation uint64
@@ -113,7 +116,7 @@ retryAfterUnifiedFold:
 		if handled, inserted, err := c.mutateOnSyncCut(key, src, canonicalReady, false); handled || err != nil {
 			return inserted, err
 		}
-		if len(typedCols) > 0 && c.syncJournalLane() {
+		if !mayFold && c.canSplitIndexedOverlay() {
 			return false, errPrimaryPutPressure
 		}
 		if err := c.materializePrimaryOverlayPressureLocked(); err != nil {
@@ -186,7 +189,7 @@ retryAfterUnifiedFold:
 		}
 	}
 	if !overlayPath && c.overlay().hasPending() {
-		if len(typedCols) > 0 && c.syncJournalLane() {
+		if !mayFold && c.canSplitIndexedOverlay() {
 			return false, errPrimaryPutPressure
 		}
 		if err := c.materializePrimaryOverlayPressureLocked(); err != nil {
@@ -228,7 +231,7 @@ retryAfterUnifiedFold:
 		}
 		if pressure || c.overlay().hasPending() {
 			leafLease.Release()
-			if len(typedCols) > 0 && c.syncJournalLane() {
+			if !mayFold && c.canSplitIndexedOverlay() {
 				return false, errPrimaryPutPressure
 			}
 			if err := c.materializePrimaryOverlayPressureLocked(); err != nil {

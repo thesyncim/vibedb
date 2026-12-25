@@ -186,7 +186,7 @@ func (c *Table) validatePrimaryUniqueRecoveryBatch(
 		}
 	}
 
-	state := c.state.Load()
+	state := c.writerUniqueState()
 	if state == nil {
 		return storeio.ErrPrimaryExactIndexCorrupt
 	}
@@ -263,7 +263,7 @@ func (c *Table) validatePrimaryUniqueRecoveryBatch(
 func (c *Table) primaryUniqueCurrentPosting(
 	key []byte,
 ) (tileID uint32, bits uint64, found bool, err error) {
-	state := c.state.Load()
+	state := c.writerUniqueState()
 	if state == nil {
 		return 0, 0, false, storeio.ErrPrimaryExactIndexCorrupt
 	}
@@ -350,7 +350,7 @@ func (c *Table) validatePrimaryUniqueBatch() error {
 		ignored.add(tileID, uint64(1)<<uint(mutation.oldSlot&63))
 	}
 
-	state := c.state.Load()
+	state := c.writerUniqueState()
 	if state == nil {
 		return storeio.ErrPrimaryExactIndexCorrupt
 	}
@@ -537,6 +537,20 @@ func (s *uniqueIgnoredSet) lookup(tileID uint32) uint64 {
 	return 0
 }
 
+// writerUniqueState returns the table as the writer sees it, with the rows that
+// wait in the overlay. It is valid until the next call; the caller holds writer.
+func (c *Table) writerUniqueState() *fileStoreState {
+	view, ok := c.writerLogicalView()
+	if !ok || view.state == nil || view.generation == view.state.root.Generation {
+		return view.state
+	}
+	if c.uniqueState == nil {
+		c.uniqueState = new(fileStoreState)
+	}
+	*c.uniqueState = view.planningState()
+	return c.uniqueState
+}
+
 func (c *Table) rejectPrimaryUniqueTermConflict(
 	indexID uint32,
 	term []byte,
@@ -544,7 +558,7 @@ func (c *Table) rejectPrimaryUniqueTermConflict(
 	ignoredBits uint64,
 	ignored *uniqueIgnoredSet,
 ) error {
-	state := c.state.Load()
+	state := c.writerUniqueState()
 	if state == nil || int(indexID) >= len(c.options.indexes) {
 		return storeio.ErrPrimaryExactIndexCorrupt
 	}

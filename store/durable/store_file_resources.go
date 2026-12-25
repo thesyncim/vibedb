@@ -311,7 +311,7 @@ func newTableResources(
 	}
 	collection := &Table{
 		syncPointCuts: options.Durability == DurabilitySync &&
-			!options.OpaqueValues && len(options.uniqueIndexIDs) == 0 && len(options.ColumnarCols) == 0 &&
+			!options.OpaqueValues && len(options.ColumnarCols) == 0 &&
 			options.SealedRecoveryJournalBytes == 0,
 		file: file, options: options, storeID: storeID, committer: committer, cache: cache,
 		holePunchDisabled: options.PhysicalCapacityBytes != 0,

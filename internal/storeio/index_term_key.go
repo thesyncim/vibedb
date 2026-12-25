@@ -200,59 +200,78 @@ func AppendIndexTermPrefixUpper(dst []byte, components []IndexTermComponent) ([]
 // IndexTermKeyContainsNull reports whether a complete canonical ascending
 // tuple contains a NULL component. The second result reports whether key is a
 // valid tuple emitted by AppendIndexTermKey. It performs no allocation.
+func IndexTermKeyContainsNull(key []byte) (containsNull, valid bool) {
+	_, containsNull, valid = IndexTermKeyArity(key)
+	return containsNull, valid
+}
+
+// IndexTermKeyArity is IndexTermKeyContainsNull that also counts the tuple's
+// components.
 // orderedkey's ascending tags all have their high bit clear; descending tags
 // have it set.
-func IndexTermKeyContainsNull(key []byte) (bool, bool) {
+func IndexTermKeyArity(key []byte) (count int, containsNull, valid bool) {
+	// Most keys are short, and a stack array is cleared on every call.
+	if len(key) <= 64 {
+		var decoded, canonical [128]byte
+		return indexTermKeyArity(key, decoded[:0], canonical[:0])
+	}
+	return longIndexTermKeyArity(key)
+}
+
+//go:noinline
+func longIndexTermKeyArity(key []byte) (count int, containsNull, valid bool) {
+	var decoded [IndexTermMaxKeyBytes + 32]byte
+	var canonical [IndexTermMaxKeyBytes]byte
+	return indexTermKeyArity(key, decoded[:0], canonical[:0])
+}
+
+func indexTermKeyArity(key, decodedStorage, canonicalStorage []byte) (count int, containsNull, valid bool) {
 	if len(key) < 3 || len(key) > IndexTermMaxKeyBytes ||
 		key[0] != indexTermKeyVersion ||
 		key[len(key)-1] != indexTermKeyTerminator {
-		return false, false
+		return 0, false, false
 	}
 	body := key[1 : len(key)-1]
-	count := 0
-	containsNull := false
-	var decodedStorage [IndexTermMaxKeyBytes + 32]byte
-	var canonicalStorage [IndexTermMaxKeyBytes]byte
 	for offset := 0; offset < len(body); {
 		if body[offset]&0x80 != 0 || count == IndexTermMaxComponents {
-			return false, false
+			return 0, false, false
 		}
 		component, decoded, next, err := orderedkey.DecodeComponent(
-			decodedStorage[:0], body, offset,
+			decodedStorage, body, offset,
 		)
 		if err != nil || component.Descending || next <= offset {
-			return false, false
+			return 0, false, false
 		}
 		var canonical []byte
 		var ok bool
 		switch component.Kind {
 		case orderedkey.KindNull:
 			containsNull = true
-			canonical, ok = orderedkey.AppendNull(canonicalStorage[:0], orderedkey.Ascending)
+			canonical, ok = orderedkey.AppendNull(canonicalStorage, orderedkey.Ascending)
 		case orderedkey.KindBool:
-			canonical, ok = orderedkey.AppendBool(canonicalStorage[:0], component.Bool, orderedkey.Ascending)
+			canonical, ok = orderedkey.AppendBool(canonicalStorage, component.Bool, orderedkey.Ascending)
 		case orderedkey.KindNumber:
 			canonical, ok = orderedkey.AppendNumber(
-				canonicalStorage[:0],
+				canonicalStorage,
 				decoded[component.PayloadStart:component.PayloadEnd],
 				orderedkey.Ascending,
 			)
 		case orderedkey.KindString:
 			canonical, ok = orderedkey.AppendString(
-				canonicalStorage[:0],
+				canonicalStorage,
 				decoded[component.PayloadStart:component.PayloadEnd],
 				orderedkey.Ascending,
 			)
 		default:
-			return false, false
+			return 0, false, false
 		}
 		if !ok || !bytes.Equal(canonical, body[offset:next]) {
-			return false, false
+			return 0, false, false
 		}
 		offset = next
 		count++
 	}
-	return containsNull, count != 0
+	return count, containsNull, count != 0
 }
 
 // ValidIndexTermKey reports whether key is one complete canonical ascending

@@ -472,6 +472,15 @@ func (old *primaryExactEpoch) retainDisplacedLeaves(next *primaryExactEpoch) {
 	slices.Reverse(old.spareLeaves)
 }
 
+// installPrimaryExactInRAMLocked is installPrimaryExactResidentLocked for a
+// publication that leaves the file's root in place.
+func (c *Table) installPrimaryExactInRAMLocked(prepared primaryExactPrepared) {
+	if prepared.active && prepared.epoch != nil && c.primaryEpoch != nil {
+		prepared.epoch.inheritSuperseded(c.primaryEpoch)
+	}
+	c.installPrimaryExactResidentLocked(prepared)
+}
+
 // installPrimaryExactResidentLocked installs a prepared exact-index effect.
 // It must run inside the same snapshotGate (+ reader fence on the buffered
 // lane) section that publishes the mutation's state, so "state at G visible"
@@ -1799,6 +1808,11 @@ func (c *Table) stagePrimaryExactPagesLocked(
 				if err := c.appendPrimaryRetirement(state, ref); err != nil {
 					return storeio.PageRef{}, err
 				}
+			}
+		}
+		for _, ref := range c.primaryEpoch.superseded {
+			if err := c.appendPrimaryRetirement(state, ref); err != nil {
+				return storeio.PageRef{}, err
 			}
 		}
 		if err := c.appendPrimaryRetirement(

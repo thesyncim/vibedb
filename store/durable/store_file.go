@@ -795,7 +795,9 @@ type Table struct {
 	directWrite               bool
 	// Set at construction, before any readers can observe the first root.
 	syncPointCuts bool
-	options       normalizedFileStoreOptions
+	// uniqueState is the storage of writerUniqueState.
+	uniqueState *fileStoreState
+	options     normalizedFileStoreOptions
 
 	// Cache-line pad isolating read-mostly fields from write-lane mutations.
 	_ [64]byte

@@ -813,7 +813,7 @@ func (c *Table) publishMultiBucketRAMSplitGateHeld(staged stagedPrimaryBatch) {
 		}
 	}
 	c.primaryRouter.Store(stage.nextRouter)
-	c.installPrimaryExactResidentLocked(staged.preparedExact)
+	c.installPrimaryExactInRAMLocked(staged.preparedExact)
 	overlay.ramSplitStart = stage.volatileStart
 	for i := range stage.tablets {
 		if draft := &stage.tablets[i]; draft.at >= 0 {

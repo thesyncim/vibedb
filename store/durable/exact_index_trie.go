@@ -1026,26 +1026,32 @@ func (c *Table) PutWithTypedColumns(
 	if err := c.rejectCheckpointGroupOwner(); err != nil {
 		return false, err
 	}
-	created, err = c.putPrimaryTyped(key, src, cols)
+	return c.putPrimaryInRAM(key, src, cols)
+}
+
+// putPrimaryInRAM stores one row, using the batch lane when the row needs
+// overlay space or a leaf split, so that one full leaf doesn't write every
+// pending leaf to the file. cols may be empty.
+func (c *Table) putPrimaryInRAM(key, src []byte, cols []ExactTypedColumn) (created bool, err error) {
+	created, err = c.putPrimaryTyped(key, src, cols, false)
 	if err == nil || err != errPrimaryPutPressure && !errors.Is(err, ErrPrimaryLeafSplitRequired) {
 		return created, err
 	}
-	if c.syncJournalLane() {
-		c.writer.Lock()
-		created, handled, batchErr := c.putPrimaryViaBatchLocked(key, src)
-		c.writer.Unlock()
-		if handled {
-			return created, batchErr
-		}
+	c.writer.Lock()
+	created, handled, batchErr := c.putPrimaryViaBatchLocked(key, src)
+	c.writer.Unlock()
+	if handled {
+		return created, batchErr
 	}
 	return c.putPrimaryWithSplit(key, src)
 }
 
 // putPrimaryViaBatchLocked runs one Put through the batch lane, which keeps
 // folds and leaf splits in RAM. handled is false when nothing was published
-// and the ordinary lane must still decide the outcome.
+// and the ordinary lane must still decide the outcome, as it does on tables
+// without an index, whose leaves the batch lane splits in the file.
 func (c *Table) putPrimaryViaBatchLocked(key, src []byte) (created, handled bool, err error) {
-	if c.closed || c.PersistenceError() != nil {
+	if c.closed || c.PersistenceError() != nil || !c.canSplitIndexedOverlay() {
 		return false, false, nil
 	}
 	present, err := c.primaryKeyPresentLocked(key)

@@ -401,33 +401,45 @@ func TestVerifyIndexLiveStoreShapes(t *testing.T) {
 		}
 		requireVerifyIndexClean(t, runVerify(t, file), 0)
 	})
-	t.Run("rows", func(t *testing.T) {
-		file, collection := open(t)
-		pad := strings.Repeat("p", 1500)
-		live := 0
-		for row := range 1200 {
-			doc := fmt.Sprintf(`{"id":%d,"row":%d,"tag":%q}`, row, row, verifyIndexTag(row))
-			if row%7 == 0 {
-				doc = fmt.Sprintf(`{"id":%d,"pad":%q,"row":%d,"tag":%q}`,
-					row, pad, row, verifyIndexTag(row))
+	// Batches replace index pages in RAM between checkpoints.
+	for name, put := range map[string]func(c *Table, key, doc []byte) error{
+		"rows": func(c *Table, key, doc []byte) error {
+			_, err := c.Put(key, doc)
+			return err
+		},
+		"batches": func(c *Table, key, doc []byte) error {
+			return c.Update(func(batch *WriteBatch) error { return batch.Put(key, doc) })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			file, collection := open(t)
+			pad := strings.Repeat("p", 1500)
+			live := 0
+			for row := range 1200 {
+				doc := fmt.Sprintf(`{"id":%d,"row":%d,"tag":%q}`, row, row, verifyIndexTag(row))
+				if row%7 == 0 {
+					doc = fmt.Sprintf(`{"id":%d,"pad":%q,"row":%d,"tag":%q}`,
+						row, pad, row, verifyIndexTag(row))
+				}
+				if err := put(collection, []byte(verifyIndexKey(row)), []byte(doc)); err != nil {
+					t.Fatalf("put %d: %v", row, err)
+				}
+				live++
 			}
-			if _, err := collection.Put([]byte(verifyIndexKey(row)), []byte(doc)); err != nil {
-				t.Fatalf("put %d: %v", row, err)
+			for row := 0; row < 1200; row += 11 {
+				if _, err := collection.Delete([]byte(verifyIndexKey(row))); err != nil {
+					t.Fatal(err)
+				}
+				live--
 			}
-			live++
-		}
-		for row := 0; row < 1200; row += 11 {
-			if _, err := collection.Delete([]byte(verifyIndexKey(row))); err != nil {
+			if err := collection.Close(); err != nil {
 				t.Fatal(err)
 			}
-			live--
-		}
-		if err := collection.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if len(verifyScanFile(t, file, storeio.PageOverflow)) == 0 {
-			t.Fatal("corpus wrote no overflow value")
-		}
-		requireVerifyIndexClean(t, runVerify(t, file), int64(3*live))
-	})
+			if len(verifyScanFile(t, file, storeio.PageOverflow)) == 0 {
+				t.Fatal("corpus wrote no overflow value")
+			}
+			requireVerifyIndexClean(t, runVerify(t, file), int64(3*live))
+		})
+	}
+
 }

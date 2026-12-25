@@ -654,7 +654,7 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 		}
 		c.beginReaderFence()
 		c.overlay().publishBatch(&staged.preparedOverlay)
-		c.installPrimaryExactResidentLocked(staged.preparedExact)
+		c.installPrimaryExactInRAMLocked(staged.preparedExact)
 		router := c.primaryRouter.Load()
 		if staged.held.cut == 0 {
 			router.AdvanceGeneration(generation)
@@ -716,7 +716,7 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 		}
 		router.UpdateLeaf(leaf.resident, leaf.nextLeaf, generation)
 	}
-	c.installPrimaryExactResidentLocked(preparedExact)
+	c.installPrimaryExactInRAMLocked(preparedExact)
 	if staged.columnarCut {
 		c.publishColumnarCut(fileStoreState{root: nextRoot, fileEnd: c.batchPrimaryFileEnd, freeHead: state.freeHead})
 	} else {
