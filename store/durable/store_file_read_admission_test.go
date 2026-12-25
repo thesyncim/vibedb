@@ -169,7 +169,7 @@ func TestAppendRawAdmittedChargesOverlayValuesBeforeCopy(t *testing.T) {
 	if _, err := collection.Put(key, value); err != nil {
 		t.Fatal(err)
 	}
-	if !collection.primaryUnifiedOverlay.hasPending() {
+	if !collection.overlay().hasPending() {
 		t.Fatal("put did not publish an overlay record")
 	}
 	assertAdmittedRead(t, collection, key, value, true)

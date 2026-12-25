@@ -130,6 +130,14 @@ type primaryUnifiedOverlayBucket struct {
 }
 
 type primaryUnifiedOverlay struct {
+	// start is the physical root generation the window began at. The window
+	// holds the records of readers whose root is at least as new.
+	start uint64
+	// end is the root generation that replaced the window, and older the
+	// window before it, while a reader may still need that one.
+	end   uint64
+	older atomic.Pointer[primaryUnifiedOverlay]
+
 	records []primaryUnifiedOverlayRecord
 	heads   []atomic.Uint32
 	arena   []byte
@@ -429,6 +437,17 @@ func (o *primaryUnifiedOverlay) ensureBacking() {
 		o.arena = make([]byte, o.backingBytes)
 		o.directoryReady.Store(true)
 	})
+}
+
+func (o *primaryUnifiedOverlay) releaseBacking() error {
+	if o == nil || o.block == nil {
+		return nil
+	}
+	block := o.block
+	o.directoryReady.Store(false)
+	o.buckets = nil
+	o.records, o.heads, o.arena, o.block = nil, nil, nil, nil
+	return block.Close()
 }
 
 func (o *primaryUnifiedOverlay) capacityBytes() int {

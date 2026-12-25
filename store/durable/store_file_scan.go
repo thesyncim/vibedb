@@ -128,6 +128,7 @@ func (c *Table) rangeRawCurrentFrom(
 // 2,048-slot atomic sweep); dirty scans pool the directory and track written
 // slots via a 256 B bitmask.
 type primaryCurrentScanOverlayCapture struct {
+	overlay   *primaryUnifiedOverlay // the window the heads index
 	bucket    [primaryUnifiedOverlayBucketTable]uint64
 	dirtyMask [primaryUnifiedOverlayBucketTable / 64]uint64
 	dirty     bool
@@ -146,6 +147,7 @@ func releasePrimaryCurrentScanOverlayCapture(d *primaryCurrentScanOverlayCapture
 		return
 	}
 	d.clearDirty()
+	d.overlay = nil
 	primaryCurrentScanCapturePool.Put(d)
 }
 
@@ -194,6 +196,7 @@ func (d *primaryCurrentScanOverlayCapture) clearDirty() {
 // a root and leaves the other leaves' records waiting.
 func (d *primaryCurrentScanOverlayCapture) capture(overlay *primaryUnifiedOverlay) error {
 	d.clearDirty()
+	d.overlay = overlay
 	if overlay == nil || !overlay.directoryReady.Load() || overlay.bucketCount.Load() == 0 {
 		return nil
 	}
@@ -273,7 +276,7 @@ func (p *primaryCurrentScanPin) release() {
 // overlay's records show them.
 func (c *Table) leavesOutsideRoot() bool {
 	return c.primaryPendingParentsNonEmpty.Load() ||
-		c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.ramSplitActive.Load()
+		c.overlay() != nil && c.overlay().ramSplitActive.Load()
 }
 
 func (c *Table) capturePrimaryCurrentScan(
@@ -286,7 +289,7 @@ func (c *Table) capturePrimaryCurrentScan(
 				var err error
 				captured, err = capturePrimaryCurrentScanOverlay(
 					captured,
-					c.primaryUnifiedOverlay,
+					c.overlay(),
 				)
 				// A fold clears the heads it folds inside a reader fence that
 				// also publishes a new state. If neither shows up after the
@@ -328,7 +331,7 @@ func (c *Table) capturePrimaryCurrentScanMaterialized(
 		return fileLogicalView{}, primaryCurrentScanPin{}, captured, ErrClosed
 	}
 	if len(c.primaryPendingParents) != 0 ||
-		c.primaryUnifiedOverlay.hasPending() {
+		c.overlay().hasPending() {
 		if err := c.materializePrimaryParentsLocked(
 			primaryMaterializationSnapshot,
 		); err != nil {
@@ -358,7 +361,7 @@ func (c *Table) capturePrimaryCurrentScanWriterHeld(
 		var err error
 		captured, err = capturePrimaryCurrentScanOverlay(
 			captured,
-			c.primaryUnifiedOverlay,
+			c.overlay(),
 		)
 		if err != nil {
 			epoch.Exit()
@@ -390,7 +393,7 @@ func (c *Table) capturePrimaryCurrentScanWriterHeld(
 	var err error
 	captured, err = capturePrimaryCurrentScanOverlay(
 		captured,
-		c.primaryUnifiedOverlay,
+		c.overlay(),
 	)
 	if err != nil {
 		lease.Release()
@@ -502,7 +505,10 @@ func (c *Table) rangeRawCurrentAt(
 		}
 	}
 
-	overlay := c.primaryUnifiedOverlay
+	var overlay *primaryUnifiedOverlay
+	if captured != nil {
+		overlay = captured.overlay
+	}
 	var indexStack [storeio.CommonPrimaryLeafWideSlots]uint16
 	var baseKeyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
 	var visited uint64
@@ -1413,7 +1419,7 @@ func (s *Snapshot) rangePrimaryMasks(
 			overlaid = s.live.captured.head(group.bucket) != 0
 		} else {
 			overlaid = state.root.Generation > state.root.PrimaryRoot.Generation &&
-				s.collection.primaryUnifiedOverlay.pendingBucket(group.bucket)
+				s.collection.overlay().pendingBucket(group.bucket)
 		}
 		if overlaid {
 			scratch, err = s.rangePrimaryOverlayMaskedLeaf(
@@ -1489,11 +1495,12 @@ func (s *Snapshot) rangePrimaryOverlayMaskedLeaf(
 	if !ok || stripe.Len() > storeio.CommonPrimaryLeafWideSlots {
 		return scratch, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	overlay := s.collection.primaryUnifiedOverlay
+	overlay := s.collection.overlayAt(s.state.root.Generation)
 	var buffer [storeio.CommonPrimaryLeafWideSlots]uint16
 	var records []uint16
 	var err error
 	if s.live != nil {
+		overlay = s.live.overlay
 		records, err = overlay.appendLatestBucketRecordsUnorderedFromHead(
 			buffer[:0], bucket, s.live.captured.head(bucket),
 			0, s.state.root.Generation,

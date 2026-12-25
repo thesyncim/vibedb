@@ -145,6 +145,18 @@ func (c *Table) buildPrimaryBatchLeaf(
 	if !ok {
 		return nil, storeio.ErrCommonPrimaryLeafCorrupt
 	}
+	// A batch that adds many rows fills its leaves and pays for rewriting them.
+	if !c.journalReplaying && leaf.resident.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes &&
+		stripe.Len() >= primarySplitFullLeafRows &&
+		leaf.mutationEnd-leaf.mutationAt <= primarySplitFullLeafRows && c.primaryBatchLeafChanges(leaf, &stripe) {
+		key, ok := stripe.AppendKey(c.batchPrimarySplitKey[:0], stripe.Len()/2)
+		if !ok {
+			return nil, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		c.batchPrimarySplitKey = key
+		c.primaryLeafSplitRequired.Add(1)
+		return key, errBatchLeafFull
+	}
 	if c.canMergePrimaryBatchColumns(state, leaf, &stripe) {
 		return c.mergePrimaryBatchColumns(
 			baseGen, leaf, &stripe, inputBounds, c.primaryBatchMaintainOverlaySlots(state.root),
@@ -160,10 +172,10 @@ func (c *Table) buildPrimaryBatchLeaf(
 		return nil, err
 	}
 	overlayApplied := false
-	if c.absorbOverlayOnCOW && c.primaryUnifiedOverlay.pendingBucket(leaf.resident.Bucket) {
+	if c.absorbOverlayOnCOW && c.overlay().pendingBucket(leaf.resident.Bucket) {
 		overlayApplied = true
 		baseRows = slices.Grow(baseRows, storeio.CommonPrimaryLeafWideSlots)
-		appliedRows, applyErr := c.primaryUnifiedOverlay.applyBucket(
+		appliedRows, applyErr := c.overlay().applyBucket(
 			baseRows, leaf.resident.Bucket, state.root.Generation,
 		)
 		if applyErr != nil {
@@ -464,6 +476,47 @@ func (c *Table) retirePrimaryBatchOverflow(ref storeio.PageRef, bounds storeio.C
 	return nil
 }
 
+// primaryBatchLeafChanges reports whether the batch makes a small change to the
+// leaf: it changes a stored row, or it is a small batch that adds one. A large
+// batch counts only when its rows are scattered over the leaf, as the leaves at
+// the ends of a bulk rewrite are better kept full.
+func (c *Table) primaryBatchLeafChanges(leaf *primaryBatchLeaf, stripe *storeio.CompactPrimaryStripeView) bool {
+	small := len(c.batchPrimaryMutations) <= primarySplitFullLeafRows
+	changed, count, first, last := false, 0, 0, 0
+	for i := leaf.mutationAt; i < leaf.mutationEnd; i++ {
+		mutation := &c.batchPrimaryMutations[i]
+		if mutation.remove {
+			continue
+		}
+		rank, found := stripe.FindKey(mutation.key)
+		if !found {
+			if small {
+				return true
+			}
+			continue
+		}
+		if count == 0 {
+			first = rank
+		}
+		first, last = min(first, rank), max(last, rank)
+		count++
+		if changed {
+			continue
+		}
+		if _, overflow := stripe.OverflowRef(rank); overflow || mutation.stored.IsOverflow() {
+			changed = true
+		} else {
+			stored, ok := stripe.AppendValue(c.overflowValueScratch[:0], rank)
+			c.overflowValueScratch = stored
+			changed = !ok || !bytes.Equal(stored, mutation.stored.Inline)
+		}
+		if changed && small {
+			return true
+		}
+	}
+	return changed && last-first >= 2*count
+}
+
 func (c *Table) primaryBatchProspectiveSplitKey(
 	rows []storeio.CommonPrimaryLeafRecord,
 ) []byte {
@@ -600,7 +653,7 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 			nextState = c.nextFileState(nextRoot, state.fileEnd, state.freeHead)
 		}
 		c.beginReaderFence()
-		c.primaryUnifiedOverlay.publishBatch(&staged.preparedOverlay)
+		c.overlay().publishBatch(&staged.preparedOverlay)
 		c.installPrimaryExactResidentLocked(staged.preparedExact)
 		router := c.primaryRouter.Load()
 		if staged.held.cut == 0 {
@@ -677,7 +730,7 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 				if leaf.skip {
 					continue
 				}
-				c.primaryUnifiedOverlay.markBucketFolded(leaf.resident.Bucket, generation-1)
+				c.overlay().markBucketFolded(leaf.resident.Bucket, generation-1)
 			}
 			c.absorbTouchedOnly = false
 		} else {
@@ -685,7 +738,7 @@ func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 			// this batch's own rows supersede them in the leaves it just routed. A
 			// reader at this generation must resolve against those leaves alone;
 			// only a reader still at the prior generation keeps the overlay.
-			c.primaryUnifiedOverlay.markFolded(generation-1, false)
+			c.overlay().markFolded(generation-1, false)
 		}
 		c.absorbOverlayOnCOW = false
 	}

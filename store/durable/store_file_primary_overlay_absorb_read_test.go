@@ -57,7 +57,7 @@ func TestPrimaryOverlayAbsorbReadsSeeTheAbsorbingBatch(t *testing.T) {
 		[]string{"k-000", "k-007"},
 		[]string{document(2, 40), document(2, 140)})
 	for _, member := range members {
-		if !member.Table.primaryUnifiedOverlay.hasPending() {
+		if !member.Table.overlay().hasPending() {
 			t.Fatalf("member %q: the small update did not stay in the overlay", member.Name)
 		}
 	}
@@ -66,10 +66,10 @@ func TestPrimaryOverlayAbsorbReadsSeeTheAbsorbingBatch(t *testing.T) {
 	overlayAbsorbTestUpdate(t, group, 3, members, keys, values)
 	for _, member := range members {
 		collection := member.Table
-		if collection.primaryUnifiedOverlay.hasPending() ||
+		if collection.overlay().hasPending() ||
 			len(collection.primaryPendingParents) == 0 {
 			t.Fatalf("member %q: the batch did not absorb the overlay: overlay=%t parents=%d",
-				member.Name, collection.primaryUnifiedOverlay.hasPending(),
+				member.Name, collection.overlay().hasPending(),
 				len(collection.primaryPendingParents))
 		}
 		for index, key := range keys {

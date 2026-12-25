@@ -98,7 +98,7 @@ func (c *Table) canonicalPrimaryMutationValueSlow(src []byte) ([]byte, error) {
 func (c *Table) canonicalPrimaryUnifiedOverlayValue(
 	src []byte, canonicalReady bool,
 ) ([]byte, bool, error) {
-	if c == nil || c.primaryUnifiedOverlay == nil ||
+	if c == nil || c.overlay() == nil ||
 		len(src) > c.options.InlineValueBytes {
 		return nil, false, nil
 	}
@@ -127,7 +127,7 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	key, src []byte,
 	canonicalReady bool,
 ) (handled, created, pressure bool, err error) {
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	if overlay == nil ||
 		storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafCompact {
 		return false, false, false, nil
@@ -339,7 +339,7 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	lease *storeio.PageLease,
 	key []byte,
 ) (handled, deleted, pressure bool, err error) {
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	if overlay == nil ||
 		storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafCompact {
 		return false, false, false, nil
@@ -494,7 +494,7 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 func (c *Table) preparePrimaryUnifiedOverlayParentsLocked(
 	state *fileStoreState,
 ) error {
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	if overlay == nil || !overlay.hasPending() {
 		return nil
 	}

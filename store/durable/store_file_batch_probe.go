@@ -161,12 +161,12 @@ func (bs *BatchProbeSession) ensureLeaf(key []byte) (routed bool, err error) {
 // lookupOverlay checks whether key has a pending or historical overlay record
 // visible at bs.generation. When overlay.count == 0, it performs zero hashing.
 func (bs *BatchProbeSession) lookupOverlay(key []byte) ([]byte, primaryUnifiedOverlayDisposition) {
-	c := bs.snap.collection
-	if c.primaryUnifiedOverlay.count.Load() == 0 {
+	overlay := bs.snap.collection.overlayAt(bs.generation)
+	if overlay.count.Load() == 0 {
 		return nil, primaryUnifiedOverlayMissing
 	}
 	hash := storeio.KeyHashBytes(bs.storeID, key)
-	val, disp, _ := c.primaryUnifiedOverlay.lookup(bs.sc.route.Bucket, hash, key, bs.generation)
+	val, disp, _ := overlay.lookup(bs.sc.route.Bucket, hash, key, bs.generation)
 	return val, disp
 }
 

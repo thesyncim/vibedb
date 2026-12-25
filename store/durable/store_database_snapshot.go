@@ -126,7 +126,7 @@ func seizeSnapshotCut(order []*Table) (snapshotCutHold, error) {
 		if collection.deferredCanonicalLane() &&
 			collection.primaryRouter.Load() != nil &&
 			(len(collection.primaryPendingParents) != 0 ||
-				collection.primaryUnifiedOverlay.hasPending()) {
+				collection.overlay().hasPending()) {
 			if err := collection.materializePrimaryParentsLocked(primaryMaterializationSnapshot); err != nil {
 				hold.release()
 				return snapshotCutHold{}, err
@@ -169,7 +169,7 @@ func seizeSnapshotCutContext(
 		if collection.deferredCanonicalLane() &&
 			collection.primaryRouter.Load() != nil &&
 			(len(collection.primaryPendingParents) != 0 ||
-				collection.primaryUnifiedOverlay.hasPending()) {
+				collection.overlay().hasPending()) {
 			if err := collection.materializePrimaryParentsLocked(primaryMaterializationSnapshot); err != nil {
 				hold.release()
 				return snapshotCutHold{}, err

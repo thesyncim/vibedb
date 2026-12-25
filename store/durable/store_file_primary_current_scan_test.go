@@ -208,18 +208,18 @@ func TestBufferedUnifiedRangeRawCurrentBufferMergesOverlayInOrder(t *testing.T) 
 		[]byte(`{"scan":"insert"}`), true,
 	)
 	if len(collection.primaryPendingParents) != 0 ||
-		!collection.primaryUnifiedOverlay.hasPending() {
+		!collection.overlay().hasPending() {
 		t.Fatalf(
 			"current scan setup = %d pending parents, overlay pending %v; want 0/true",
 			len(collection.primaryPendingParents),
-			collection.primaryUnifiedOverlay.hasPending(),
+			collection.overlay().hasPending(),
 		)
 	}
 
 	beforeState := collection.state.Load()
 	beforePublished := collection.committer.PublishedGeneration()
-	beforeFolded := collection.primaryUnifiedOverlay.folded.Load()
-	beforeRecords := collection.primaryUnifiedOverlay.count.Load()
+	beforeFolded := collection.overlay().folded.Load()
+	beforeRecords := collection.overlay().count.Load()
 	assertBufferedCurrentScan(t, collection, oracle)
 	if got := collection.state.Load(); got != beforeState {
 		t.Fatalf("current scan changed logical state %p -> %p", beforeState, got)
@@ -230,13 +230,13 @@ func TestBufferedUnifiedRangeRawCurrentBufferMergesOverlayInOrder(t *testing.T) 
 			got, beforePublished,
 		)
 	}
-	if got := collection.primaryUnifiedOverlay.folded.Load(); got != beforeFolded {
+	if got := collection.overlay().folded.Load(); got != beforeFolded {
 		t.Fatalf("current scan advanced folded generation %d -> %d", beforeFolded, got)
 	}
-	if got := collection.primaryUnifiedOverlay.count.Load(); got != beforeRecords {
+	if got := collection.overlay().count.Load(); got != beforeRecords {
 		t.Fatalf("current scan changed overlay records %d -> %d", beforeRecords, got)
 	}
-	if !collection.primaryUnifiedOverlay.hasPending() {
+	if !collection.overlay().hasPending() {
 		t.Fatal("current scan physically folded the row overlay")
 	}
 
@@ -405,11 +405,11 @@ func TestBufferedUnifiedRangeRawCurrentBufferPinsGenerationDuringScan(t *testing
 		)
 	}
 	if len(collection.primaryPendingParents) != 0 ||
-		!collection.primaryUnifiedOverlay.hasPending() {
+		!collection.overlay().hasPending() {
 		t.Fatalf(
 			"future mutation = %d pending parents, overlay pending %v; want 0/true",
 			len(collection.primaryPendingParents),
-			collection.primaryUnifiedOverlay.hasPending(),
+			collection.overlay().hasPending(),
 		)
 	}
 
@@ -584,7 +584,7 @@ func TestBufferedUnifiedRangeRawCurrentBufferDoesNotBlockFlushCallback(t *testin
 		t, collection, oracle, fixture.keys[18],
 		[]byte(`{"scan":"flush-overlap","id":18}`), false,
 	)
-	if !collection.primaryUnifiedOverlay.hasPending() {
+	if !collection.overlay().hasPending() {
 		t.Fatal("flush-overlap fixture has no pending row overlay")
 	}
 	physicalGeneration := collection.state.Load().root.Generation

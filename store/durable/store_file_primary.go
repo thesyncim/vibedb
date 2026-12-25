@@ -103,7 +103,7 @@ func (c *Table) resolvePrimaryGraphRouted(
 	if router.Generation() != generation || route.Ref.Generation > generation {
 		return dst, false, true, nil
 	}
-	if value, disposition, _ := c.primaryUnifiedOverlay.lookup(
+	if value, disposition, _ := c.overlayAt(state.root.Generation).lookup(
 		route.Bucket, route.Hash, keyBytes, generation,
 	); disposition == primaryUnifiedOverlayValue {
 		if admission != nil && !admission.AdmitRead(len(value)) {
@@ -147,7 +147,7 @@ func (c *Table) containsPrimaryGraphRouted(
 	if router.Generation() != generation || route.Ref.Generation > generation {
 		return false, true, nil
 	}
-	if _, disposition, _ := c.primaryUnifiedOverlay.lookup(
+	if _, disposition, _ := c.overlayAt(state.root.Generation).lookup(
 		route.Bucket, route.Hash, key, generation,
 	); disposition == primaryUnifiedOverlayValue {
 		return true, false, nil
@@ -800,7 +800,7 @@ func (c *Table) setupResidentPrimaryLocked(state *fileStoreState) error {
 	); err != nil {
 		return fmt.Errorf("vibedb: configure compact summaries: %w", err)
 	}
-	if overlay := c.primaryUnifiedOverlay; overlay != nil {
+	if overlay := c.overlay(); overlay != nil {
 		c.primaryUnifiedReplacementScratch = make(
 			[]storeio.CommonPrimaryUnifiedReplacement,
 			0, storeio.CommonPrimaryLeafWideSlots,

@@ -177,7 +177,7 @@ func TestUpdateJSONIntFieldDirectDurabilityAndZeroAllocs(t *testing.T) {
 			handled, updated, err := tbl.UpdateJSONIntFieldDirect(key1, []byte(`"val":`), FieldDeltaAddInt64, 5)
 			if err != nil || !handled || !updated {
 				t.Logf("diag: syncJrn=%v jrn=%v overlay=%v pendingParents=%d packedPending=%v opaque=%v",
-					tbl.syncJournalLane(), tbl.journal != nil, tbl.primaryUnifiedOverlay != nil,
+					tbl.syncJournalLane(), tbl.journal != nil, tbl.overlay() != nil,
 					len(tbl.primaryPendingParents), tbl.packedLogicalCutPending(), tbl.options.OpaqueValues)
 				_ = tbl.Close()
 				t.Fatalf("add: handled=%v updated=%v err=%v", handled, updated, err)

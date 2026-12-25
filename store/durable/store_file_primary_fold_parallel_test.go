@@ -357,11 +357,11 @@ func TestRecoveryJournalPrimaryNativeFoldCorruptOverlayFailsClosed(t *testing.T)
 	if err != nil || created {
 		t.Fatalf("Put = created %v, err %v", created, err)
 	}
-	if collection.primaryUnifiedOverlay.count.Load() != 1 {
+	if collection.overlay().count.Load() != 1 {
 		t.Fatalf("overlay records = %d, want 1",
-			collection.primaryUnifiedOverlay.count.Load())
+			collection.overlay().count.Load())
 	}
-	record := &collection.primaryUnifiedOverlay.records[0]
+	record := &collection.overlay().records[0]
 	record.kind = 0xff
 	stateBefore := collection.state.Load()
 	statsBefore := collection.Stats()
@@ -610,7 +610,7 @@ func TestFilePrimaryNativeFoldPrecomputeMatchesSerial(t *testing.T) {
 		t.Fatal("serial source leaf is not admitted unified")
 	}
 	replacements, allPuts, err :=
-		collection.primaryUnifiedOverlay.primaryUnifiedFixedReplacements(
+		collection.overlay().primaryUnifiedFixedReplacements(
 			collection.primaryUnifiedReplacementScratch[:0],
 			pending.leafRoute.Bucket, state.root.Generation,
 		)

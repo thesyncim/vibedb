@@ -93,7 +93,7 @@ func (t *Table) VisitRawColumnStreams(
 	if t.isColumnar() {
 		return RawStreamResult{Handled: false}, nil
 	}
-	if t.primaryUnifiedOverlay.hasPending() {
+	if t.overlay().hasPending() {
 		return RawStreamResult{Handled: false}, nil
 	}
 	if err := t.SnapshotInto(&scratch.snap); err != nil {

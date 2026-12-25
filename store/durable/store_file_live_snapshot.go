@@ -24,6 +24,7 @@ type liveSnapshotCut struct {
 	state    fileStoreState
 	view     fileLogicalView
 	captured *primaryCurrentScanOverlayCapture
+	overlay  *primaryUnifiedOverlay         // the window with the cut's records
 	router   *storeio.ResidentPrimaryRouter // orders the leaves
 	leaves   uint64                         // the newest generation of its leaves
 	splits   []ramSplitLeaf                 // leaves that no root names yet
@@ -60,7 +61,7 @@ func (c *Table) SnapshotLatestInto(dst *Snapshot) error {
 
 func (c *Table) snapshotLiveInto(dst *Snapshot, held bool) error {
 	if c == nil || dst == nil || c.isColumnar() ||
-		!c.primaryUnifiedOverlay.hasPending() {
+		!c.overlay().hasPending() {
 		return c.SnapshotInto(dst)
 	}
 	if err := dst.Close(); err != nil {
@@ -92,7 +93,7 @@ func (c *Table) captureLiveSnapshot(dst *Snapshot, held bool) (bool, error) {
 	if c.closed {
 		return false, ErrClosed
 	}
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	if c.primaryPendingParentsNonEmpty.Load() || !overlay.directoryReady.Load() {
 		return false, nil
 	}
@@ -139,7 +140,8 @@ func (c *Table) captureLiveSnapshot(dst *Snapshot, held bool) (bool, error) {
 	cut.state.root.DocumentCount = view.documentCount
 	cut.view = view
 	cut.view.state = &cut.state
-	cut.table, cut.router, cut.splits = c, c.primaryRouter.Load(), overlay.ramSplitLeaves
+	cut.table, cut.overlay = c, overlay
+	cut.router, cut.splits = c.primaryRouter.Load(), overlay.ramSplitLeaves
 
 	dst.once = sync.Once{}
 	dst.exclusiveTin = nil
@@ -234,7 +236,7 @@ func (cut *liveSnapshotCut) locate(key []byte) (
 	if !ok {
 		return route, nil, disposition, storeio.ErrSegmentedTabletRouterCorrupt
 	}
-	value, disposition, _ = cut.table.primaryUnifiedOverlay.lookup(
+	value, disposition, _ = cut.overlay.lookup(
 		route.Bucket, route.Hash, key, cut.state.root.Generation,
 	)
 	return route, value, disposition, nil

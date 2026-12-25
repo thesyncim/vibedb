@@ -27,8 +27,8 @@ func TestConcurrentPrimaryDeleteRestorePhysicalFoldReopens(t *testing.T) {
 	if got := coll.committer.DurableGeneration(); got != deleteGeneration {
 		t.Fatalf("physical delete generation = %d, want %d", got, deleteGeneration)
 	}
-	if coll.primaryUnifiedOverlay.hasPending() ||
-		coll.primaryUnifiedOverlay.count.Load() != 0 {
+	if coll.overlay().hasPending() ||
+		coll.overlay().count.Load() != 0 {
 		t.Fatal("physical delete fold retained overlay tombstone")
 	}
 	if got, found, readErr := coll.AppendRaw(nil, key); readErr != nil || found {
@@ -55,8 +55,8 @@ func TestConcurrentPrimaryDeleteRestorePhysicalFoldReopens(t *testing.T) {
 	if got := coll.committer.DurableGeneration(); got != target {
 		t.Fatalf("physical generation = %d, want %d", got, target)
 	}
-	if coll.primaryUnifiedOverlay.hasPending() ||
-		coll.primaryUnifiedOverlay.count.Load() != 0 {
+	if coll.overlay().hasPending() ||
+		coll.overlay().count.Load() != 0 {
 		t.Fatal("physical fold retained delete/restore overlay records")
 	}
 	if err := coll.Close(); err != nil {

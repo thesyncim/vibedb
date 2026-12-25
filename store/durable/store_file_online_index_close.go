@@ -79,7 +79,7 @@ func (b *onlineIndexBuild) reconcileChangedLocked(
 		if exists {
 			retained++
 			if previous.ref == route.Ref &&
-				previous.overlayVersion == c.primaryUnifiedOverlay.bucketVersion(
+				previous.overlayVersion == c.overlay().bucketVersion(
 					route.Bucket, state.root.Generation,
 				) {
 				continue

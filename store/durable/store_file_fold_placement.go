@@ -125,7 +125,7 @@ func (c *Table) primaryOverlayFoldFitsLocked(buckets int) bool {
 func (c *Table) primaryFoldReliefAvailableLocked() bool {
 	return len(c.primaryPendingParents) != 0 ||
 		c.primaryTailSplit != nil ||
-		c.primaryUnifiedOverlay.hasPending() ||
+		c.overlay().hasPending() ||
 		c.committer.PublishedGeneration() > c.committer.DurableGeneration()
 }
 
@@ -146,7 +146,7 @@ func (c *Table) primaryFoldPlacementLocked(
 		write.placeValues + write.deferred
 	unrouted := write.unroutedLeaves
 	// A batch that absorbs the overlay carries its buckets as batch leaves.
-	if overlay := c.primaryUnifiedOverlay; overlay.hasPending() &&
+	if overlay := c.overlay(); overlay.hasPending() &&
 		!(write.batch && c.absorbOverlayOnCOW) {
 		buckets := int(overlay.bucketCount.Load())
 		copies += buckets

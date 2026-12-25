@@ -1334,6 +1334,10 @@ func TestFileStoreLongHeldSnapshotCostsBoundedBackpressure(t *testing.T) {
 			}
 			writes++
 		}
+		// Rows waiting in memory cost no retired page, so fold every round.
+		if failure == nil {
+			failure = fs.Flush()
+		}
 	}
 	if failure == nil {
 		pinned.Close()
@@ -1433,6 +1437,11 @@ func TestFileStoreLongHeldSnapshotCachePressureIsFailureAtomic(t *testing.T) {
 	const keys = 16
 	body := strings.Repeat("x", 300)
 	value := func(round int) []byte {
+		if round == 40 {
+			// Behind the snapshot the values are stored out of line. An inline
+			// row waits in memory and holds no page.
+			body = strings.Repeat("x", 9000)
+		}
 		return fmt.Appendf(nil, `{"round":%d,"v":%q}`, round, body)
 	}
 	current := make([][]byte, keys)

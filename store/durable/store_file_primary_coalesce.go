@@ -132,7 +132,7 @@ func (c *Table) CoalesceUnderfilledLeaves(maxPairs int) (PrimaryCoalesceStats, e
 func (c *Table) coalesceInlineAfterWriteLocked() {
 	if c == nil || c.closed || c.isColumnar() || c.primaryStructuralActive ||
 		c.journalReplaying || c.deferTopologyRecycle || c.absorbOverlayOnStructural ||
-		c.primaryUnifiedOverlay.hasPending() || c.checkpointGroup.Load() != nil ||
+		c.overlay().hasPending() || c.checkpointGroup.Load() != nil ||
 		(c.primaryUnderfilledCount == 0 && c.primaryEmptyCount == 0) {
 		return
 	}

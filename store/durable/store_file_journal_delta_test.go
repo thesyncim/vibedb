@@ -693,7 +693,7 @@ func TestBufferedJournalDeltaCrashReplayAndClose(t *testing.T) {
 			t.Fatalf("round %d generation = %d, want %d",
 				round, target, priorGeneration+uint64(len(mutations)))
 		}
-		if !coll.primaryUnifiedOverlay.hasPending() {
+		if !coll.overlay().hasPending() {
 			t.Fatalf("round %d produced no unified overlay", round)
 		}
 
@@ -739,7 +739,7 @@ func TestBufferedJournalDeltaCrashReplayAndClose(t *testing.T) {
 				round, coll.DurableGeneration(),
 				coll.committer.DurableGeneration(), target)
 		}
-		if !coll.primaryUnifiedOverlay.hasPending() {
+		if !coll.overlay().hasPending() {
 			t.Fatalf("round %d delta Flush physically folded the overlay", round)
 		}
 		route, routeErr := coll.currentPrimaryResidentRoute(
@@ -2321,7 +2321,7 @@ func TestBufferedJournalDeltaResumesAfterSuccessfulBatch(t *testing.T) {
 	}
 	want[pointKey] = journalDeltaCanonical(t, pointRaw)
 	groups[pointKey] = pointGroup
-	if !coll.primaryUnifiedOverlay.hasPending() {
+	if !coll.overlay().hasPending() {
 		t.Fatal("eligible point replacement produced no row overlay")
 	}
 	if !coll.bufferedJournalDeltaStateEligible(batchGeneration) {
@@ -2362,7 +2362,7 @@ func TestBufferedJournalDeltaResumesAfterSuccessfulBatch(t *testing.T) {
 			coll.DurableGeneration(), coll.committer.DurableGeneration(),
 			target, physicalBeforeDelta)
 	}
-	if !coll.primaryUnifiedOverlay.hasPending() {
+	if !coll.overlay().hasPending() {
 		t.Fatal("delta Flush physically folded the eligible point overlay")
 	}
 	if crashImage == nil {
@@ -2459,7 +2459,7 @@ func TestBufferedJournalDeltaIneligibleMutationsPhysicallyFold(t *testing.T) {
 				t.Fatalf("physical/logical durable = %d/%d want %d",
 					coll.committer.DurableGeneration(), coll.DurableGeneration(), target)
 			}
-			if coll.primaryUnifiedOverlay.hasPending() {
+			if coll.overlay().hasPending() {
 				t.Fatal("physical fallback left row overlay pending")
 			}
 			if after.JournalDeltaFullFallbacks == before.JournalDeltaFullFallbacks &&

@@ -59,7 +59,7 @@ func (c *Table) materializePrimaryParentsLocked(
 		}
 	}
 	c.primaryUnderfilledCount = 0
-	overlayPending := c.primaryUnifiedOverlay.hasPending()
+	overlayPending := c.overlay().hasPending()
 	if overlayPending {
 		started := time.Now()
 		defer func() {
@@ -146,8 +146,46 @@ func (c *Table) materializePrimaryOverlayPressureLocked() error {
 	return nil
 }
 
+// encodeFullLeafWithOverflow encodes a leaf whose pending changes left it
+// larger than the largest extent, by moving its longest values to overflow
+// pages. Any change to a nearly full leaf can end here, even a delete or a
+// shorter value, because the rows that stay may compress worse without it. A
+// fold cannot split the leaf, but the leaf's next write does.
+func (c *Table) encodeFullLeafWithOverflow(
+	tx *storeio.WriteTransaction, header storeio.CommonPrimaryLeafHeader,
+	records []storeio.CommonPrimaryLeafRecord, generation uint64,
+) ([]byte, error) {
+	for target := storeio.CommonPrimaryLeafMaxExtentBytes / 16; ; target *= 2 {
+		for moved := 0; moved < target; {
+			longest := -1
+			for row := range records {
+				if !records[row].Value.IsOverflow() && (longest < 0 ||
+					len(records[row].Value.Inline) > len(records[longest].Value.Inline)) {
+					longest = row
+				}
+			}
+			if longest < 0 {
+				return nil, storeio.ErrCommonPrimaryLeafFull
+			}
+			value := records[longest].Value.Inline
+			ref, err := c.stagePrimaryOverflowChain(tx, value, generation)
+			if err != nil {
+				return nil, err
+			}
+			records[longest].Value = storeio.CommonPrimaryLeafValue{Overflow: ref}
+			moved += len(value)
+		}
+		image, err := storeio.EncodeBestCompactPrimaryStripe(
+			c.primaryLeafScratch, header, c.storeID, records, c.primaryUnifiedBuilder,
+		)
+		if !errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
+			return image, err
+		}
+	}
+}
+
 func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
-	overlayPending := c.primaryUnifiedOverlay.hasPending()
+	overlayPending := c.overlay().hasPending()
 	if len(c.primaryPendingParents) == 0 &&
 		!overlayPending && c.primaryTailSplit == nil {
 		return nil
@@ -171,7 +209,7 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 	visibleValue.root.Generation = logical.generation
 	visibleValue.root.DocumentCount = logical.documentCount
 	visible := &visibleValue
-	if c.primaryUnifiedOverlay.hasPending() {
+	if c.overlay().hasPending() {
 		if err := c.preparePrimaryUnifiedOverlayParentsLocked(
 			visible,
 		); err != nil {
@@ -420,10 +458,10 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 							pending.leafRoute.Bucket, stripe.Len(), renderErr,
 						)
 					}
-					if renderErr == nil && c.primaryUnifiedOverlay.pendingBucket(
+					if renderErr == nil && c.overlay().pendingBucket(
 						pending.leafRoute.Bucket,
 					) {
-						records, renderErr = c.primaryUnifiedOverlay.applyBucket(
+						records, renderErr = c.overlay().applyBucket(
 							records, pending.leafRoute.Bucket, generation,
 						)
 						if renderErr != nil {
@@ -468,6 +506,11 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 								records, c.primaryUnifiedBuilder,
 							)
 						c.primaryUnifiedBuilder.SetBaseFSSTHint(nil)
+						if errors.Is(renderErr, storeio.ErrCommonPrimaryLeafFull) {
+							image, renderErr = c.encodeFullLeafWithOverflow(
+								tx, leafHeader, records, generation,
+							)
+						}
 						if renderErr != nil {
 							renderErr = fmt.Errorf(
 								"encode compact checkpoint bucket=%d rows=%d: %w",
@@ -1219,7 +1262,7 @@ stageCheckpointExactAndState:
 	c.pageValidator.update(nextState)
 	c.declareSameRows(generation)
 	c.publishFileState(nextState)
-	c.primaryUnifiedOverlay.markFolded(generation, retiring)
+	c.foldOverlayLocked(generation, !retiring)
 	if retiring {
 		c.cache.MarkUnreachable(c.retireRefScratch)
 		c.cache.MarkUnreachable(c.primaryVolatileRetired)

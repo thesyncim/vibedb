@@ -105,7 +105,7 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 ) (stagedPrimaryBatch, bool, error) {
 	if c == nil || batch == nil || !c.canSplitIndexedOverlay() ||
 		c.journalReplaying || c.isColumnar() || c.primaryTailSplit != nil ||
-		c.primaryUnifiedOverlay == nil || c.cache == nil {
+		c.overlay() == nil || c.cache == nil {
 		return stagedPrimaryBatch{}, false, nil
 	}
 	if len(c.primaryPendingParents) != 0 ||
@@ -123,7 +123,7 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 	if state.root.Generation == 0 || state.root.Generation >= uint64(1)<<48 {
 		return stagedPrimaryBatch{}, false, nil
 	}
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	if overlay.nearFull() || overlay.waitingBytesExceeded() {
 		return stagedPrimaryBatch{}, false, nil
 	}
@@ -350,7 +350,8 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 			}
 			value := m.stored.Inline
 			if found && (oldLen <= 0 ||
-				leaf.resident.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes && len(value) > oldLen) {
+				leaf.resident.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes &&
+					(disp != primaryUnifiedOverlayMissing || !bytes.Equal(value, oldRaw))) {
 				lease.Release()
 				return stagedPrimaryBatch{}, false, nil
 			}
@@ -793,7 +794,7 @@ func (c *Table) publishMultiBucketRAMSplitGateHeld(staged stagedPrimaryBatch) {
 	nextRoot.NextLogicalID = stage.nextLogicalID
 	nextRoot.DocumentCount = stage.nextDocumentCount
 	nextState := c.nextFileState(nextRoot, stage.nextFileEnd, state.freeHead)
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 
 	c.beginReaderFence()
 	if stage.hasOverlay {
@@ -837,7 +838,7 @@ func (c *Table) publishMultiBucketRAMSplitGateHeld(staged stagedPrimaryBatch) {
 // changes, zero changes to pending overlay buckets), clears ramSplits, and
 // then folds any remaining pending overlay buckets cleanly to disk.
 func (c *Table) flushOverlayRAMSplitsLocked() error {
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	if overlay == nil || !overlay.ramSplitActive.Load() || len(overlay.ramSplits) == 0 {
 		return nil
 	}
@@ -922,7 +923,7 @@ func (c *Table) flushRAMSplitTabletLocked(rs *overlayRAMSplitTablet) error {
 	}
 	defer path.Release()
 
-	volatileStart := c.primaryUnifiedOverlay.ramSplitStart
+	volatileStart := c.overlay().ramSplitStart
 	generation := curState.root.Generation + 1
 	var retireVolatile []storeio.PageRef
 	if err := c.commitPrimaryStructural(

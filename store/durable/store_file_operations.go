@@ -440,7 +440,7 @@ func (c *Table) SnapshotInto(dst *Snapshot) error {
 			return ErrClosed
 		}
 		if len(c.primaryPendingParents) != 0 ||
-			c.primaryUnifiedOverlay.hasPending() {
+			c.overlay().hasPending() {
 			if err := c.materializePrimaryParentsLocked(primaryMaterializationSnapshot); err != nil {
 				c.writer.Unlock()
 				return err
@@ -1018,7 +1018,7 @@ func (c *Table) Stats() Stats {
 	}
 	leases := c.leases.Stats(current)
 	retired := c.reclaimer.Stats()
-	overlay := c.primaryUnifiedOverlay.stats()
+	overlay := c.overlay().stats()
 	tinSaves, tinSaveErrors, _ := c.tinSidecarSaveStats()
 	tinCompactions, tinCompactionErrors, _ := c.tinCompactStats()
 	concurrentPrimaryScratch := c.primaryConcurrentContexts.capacityBytes()

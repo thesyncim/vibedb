@@ -204,7 +204,7 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 ) (handled bool, updated bool, err error) {
 	if c.closed || c.PersistenceError() != nil || c.onlineIndexBuild.Load() ||
 		!c.syncJournalLane() || c.journal == nil || c.journalReplaying || c.journalBypass ||
-		c.primaryUnifiedOverlay == nil {
+		c.overlay() == nil {
 		return false, false, nil
 	}
 	if err := c.settleUnheldLocked(); err != nil {
@@ -236,7 +236,7 @@ func (c *Table) updateJSONIntFieldDirectLocked(
 	if route.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes {
 		return false, false, nil
 	}
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	vrtSchema := c.TypedTupleSchema()
 	c.primaryUnifiedSeen = true
 	c.recyclePrimaryUnifiedOverlayIfSafe()
@@ -827,7 +827,7 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 ) {
 	if c.closed || c.PersistenceError() != nil || c.onlineIndexBuild.Load() ||
 		!c.syncJournalLane() || c.journal == nil || c.journalReplaying || c.journalBypass ||
-		c.primaryUnifiedOverlay == nil || c.settleUnheldLocked() != nil {
+		c.overlay() == nil || c.settleUnheldLocked() != nil {
 		return
 	}
 	if len(c.primaryPendingParents) != 0 {
@@ -850,7 +850,7 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 		return
 	}
 
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	c.primaryUnifiedSeen = true
 	c.recyclePrimaryUnifiedOverlayIfSafe()
 

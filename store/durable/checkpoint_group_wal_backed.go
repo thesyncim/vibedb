@@ -1239,7 +1239,7 @@ func (c *Table) hasPendingWALBackedStateLocked() bool {
 	if c == nil || c.closed {
 		return false
 	}
-	if c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.hasPending() {
+	if c.overlay() != nil && c.overlay().hasPending() {
 		return true
 	}
 	if len(c.primaryPendingParents) != 0 || c.primaryTailSplit != nil || c.packedLogicalCutPending() {

@@ -51,7 +51,7 @@ func (c *Table) primaryBatchMaintainOverlaySlots(root storeio.StateRoot) bool {
 	if primarySlotGeometryMaintained(root) {
 		return true
 	}
-	if c == nil || c.primaryUnifiedOverlay == nil {
+	if c == nil || c.overlay() == nil {
 		return false
 	}
 	g := c.checkpointGroup.Load()
@@ -402,7 +402,7 @@ func (c *Table) stagePrimaryBatchLocked(
 	// reuse pool, let the next split advance the physical root. A single
 	// continuous append window can still extend its existing lineage.
 	if len(c.primaryEpochRetired) >= primaryEpochPoolMaxSlabRetained &&
-		c.primaryTailSplit == nil && c.canSplitIndexedOverlay() && !c.primaryUnifiedOverlay.hasPending() {
+		c.primaryTailSplit == nil && c.canSplitIndexedOverlay() && !c.overlay().hasPending() {
 		c.recyclePrimaryExactEpochsLocked()
 		if len(c.primaryEpochRetired) >= primaryEpochPoolMaxSlabRetained {
 			c.primaryTailFallbackOnce = true
@@ -481,7 +481,7 @@ func (c *Table) stagePrimaryBatchOrdinaryOverlayLocked(
 	batch *WriteBatch,
 ) (staged stagedPrimaryBatch, handled bool, err error) {
 	if c == nil || batch == nil || len(batch.entries) == 0 ||
-		c.primaryUnifiedOverlay == nil {
+		c.overlay() == nil {
 		return stagedPrimaryBatch{}, false, nil
 	}
 	if len(c.primaryPendingOverflowRetire) != 0 ||
@@ -510,7 +510,7 @@ func (c *Table) stagePrimaryBatchOrdinaryOverlayLocked(
 		if !pressure {
 			return stagedPrimaryBatch{}, false, nil
 		}
-		if !c.primaryUnifiedOverlay.hasPending() &&
+		if !c.overlay().hasPending() &&
 			len(c.primaryPendingParents) == 0 {
 			return stagedPrimaryBatch{}, false, nil
 		}
@@ -527,7 +527,7 @@ func (c *Table) stagePrimaryBatchConditionalOverlayLocked(
 	batch *WriteBatch,
 ) (staged stagedPrimaryBatch, handled bool, err error) {
 	if c == nil || batch == nil || len(batch.entries) == 0 ||
-		c.primaryUnifiedOverlay == nil {
+		c.overlay() == nil {
 		return stagedPrimaryBatch{}, false, nil
 	}
 	if len(c.primaryPendingOverflowRetire) != 0 ||

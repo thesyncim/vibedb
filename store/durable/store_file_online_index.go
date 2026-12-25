@@ -223,7 +223,7 @@ func (c *Table) createIndexOwned(
 	// online exact scan must first fold that suffix into a wide physical leaf.
 	// The repartitioner can then split the wide leaf into the exact index's
 	// 256-slot geometry before any bucket is captured.
-	if c.packedLogicalCutPending() || c.primaryUnifiedOverlay.hasPending() {
+	if c.packedLogicalCutPending() || c.overlay().hasPending() {
 		err := c.materializePrimaryOverlayPressureLocked()
 		if err != nil {
 			if err = owner.relieve(c, err); err == nil {
@@ -747,7 +747,7 @@ func (b *onlineIndexBuild) reconcileOneLocked(
 		}
 		b.nextRank++
 		checked++
-		overlayVersion := c.primaryUnifiedOverlay.bucketVersion(
+		overlayVersion := c.overlay().bucketVersion(
 			route.Bucket, state.root.Generation,
 		)
 		if previous, exists := b.buckets[route.Bucket]; exists &&
@@ -798,7 +798,7 @@ func (b *onlineIndexBuild) scanBucket(
 ) (onlineIndexBucket, error) {
 	bucket := onlineIndexBucket{
 		ref: route.Ref,
-		overlayVersion: c.primaryUnifiedOverlay.bucketVersion(
+		overlayVersion: c.overlay().bucketVersion(
 			route.Bucket, state.root.Generation,
 		),
 		terms:     make(map[string]uint16, 32),
@@ -880,7 +880,7 @@ func (b *onlineIndexBuild) scanBucket(
 		b.splitKey = append(b.splitKey[:0], key...)
 		return onlineIndexBucket{}, errOnlineIndexWideBucket
 	}
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	var overlayIndexes [storeio.CommonPrimaryLeafWideSlots]uint16
 	overlayCount, overlayErr := overlay.latestBucketRecords(
 		&overlayIndexes, route.Bucket, state.root.Generation,

@@ -185,7 +185,7 @@ func BenchmarkWaitingRows(b *testing.B) {
 			}
 			defer c.Close()
 			baseSplits := c.primaryLeafSplitRequired.Load()
-			baseFolds := c.primaryUnifiedOverlay.folded.Load()
+			baseFolds := c.overlay().folded.Load()
 			baseFile := int64(0)
 			if info, statErr := f.Stat(); statErr == nil {
 				baseFile = info.Size()
@@ -217,7 +217,7 @@ func BenchmarkWaitingRows(b *testing.B) {
 			}
 			b.StopTimer()
 			splits := c.primaryLeafSplitRequired.Load() - baseSplits
-			folds := c.primaryUnifiedOverlay.folded.Load() - baseFolds
+			folds := c.overlay().folded.Load() - baseFolds
 			endFile := baseFile
 			if info, statErr := f.Stat(); statErr == nil {
 				endFile = info.Size()
@@ -230,8 +230,8 @@ func BenchmarkWaitingRows(b *testing.B) {
 			}
 			b.ReportMetric(float64(splits)/float64(b.N), "splits/batch")
 			b.ReportMetric(float64(folds), "foldedGen")
-			b.ReportMetric(float64(c.primaryUnifiedOverlay.bucketCount.Load()), "waitBuckets")
-			b.ReportMetric(float64(c.primaryUnifiedOverlay.count.Load()), "waitRows")
+			b.ReportMetric(float64(c.overlay().bucketCount.Load()), "waitBuckets")
+			b.ReportMetric(float64(c.overlay().count.Load()), "waitRows")
 			b.ReportMetric(float64(endFile-baseFile)/(totalRows*avgRowBytes), "fileGrowth/raw")
 			b.ReportMetric(float64(c.primaryRouter.Load().Len()), "leaves")
 		})

@@ -1113,6 +1113,11 @@ func (c *Table) promoteReusable(
 		// transaction remaps its rollback journal even on failure.
 		changed = true
 		if err := c.promoteFreeSegment(target, edits); err != nil {
+			if errors.Is(err, storeio.ErrRetiredExtentCapacity) {
+				// No room in memory for the segment's extents. They stay free
+				// on disk and the file grows instead.
+				return c.reusable, changed, c.rebuildReusableIndex()
+			}
 			return c.reusable, changed, err
 		}
 		if rank, ok := c.freeExtentIndex.FirstFit(c.reusable, want); ok &&

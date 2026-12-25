@@ -501,7 +501,7 @@ func (c *Table) publishConcurrentPrimaryMutationsInto(
 		for _, request := range requests {
 			if request.kind == primaryUnifiedOverlayPut &&
 				request.countDelta == 0 && request.rawDelta == 0 &&
-				c.primaryUnifiedOverlay.canReuseSameSizeArena(
+				c.overlay().canReuseSameSizeArena(
 					request.route.Bucket, request.route.Hash,
 					request.key, request.canonical, request.stableSlot,
 					journalCovered,
@@ -574,14 +574,14 @@ func (c *Table) publishConcurrentPrimaryMutationsInto(
 		}
 		var prepared primaryUnifiedOverlayPrepared
 		reused := false
-		leafBytes := c.primaryUnifiedOverlay.maxLeafBytes
+		leafBytes := c.overlay().maxLeafBytes
 		if request.fixedExtent {
 			leafBytes = request.route.Ref.Length
 		}
 		if reuseFence && request.kind == primaryUnifiedOverlayPut &&
 			request.countDelta == 0 && request.rawDelta == 0 {
 			prepared, reused =
-				c.primaryUnifiedOverlay.prepareSameSizeArenaReuse(
+				c.overlay().prepareSameSizeArenaReuse(
 					request.route.Bucket, request.route.Hash, generation,
 					request.key, request.canonical, request.stableSlot,
 					journalCovered, leafBytes, request.scalarPatch,
@@ -589,7 +589,7 @@ func (c *Table) publishConcurrentPrimaryMutationsInto(
 		}
 		var err error
 		if !reused {
-			prepared, err = c.primaryUnifiedOverlay.prepareWithLeafReservationKnownWide(
+			prepared, err = c.overlay().prepareWithLeafReservationKnownWide(
 				request.route.Bucket, request.route.Hash, generation,
 				request.key, request.canonical, request.rawDelta,
 				request.countDelta, request.kind, request.stableSlot,
@@ -617,7 +617,7 @@ func (c *Table) publishConcurrentPrimaryMutationsInto(
 		// the group's final state. Existing readers carry an older generation and
 		// filter it; no new reader can select the future generation yet.
 		c.logRowChange(request.kind == primaryUnifiedOverlayDelete, generation, request.key, request.canonical)
-		c.primaryUnifiedOverlay.publish(prepared)
+		c.overlay().publish(prepared)
 		results[index].handled = true
 		documentDelta = nextDocumentDelta
 		if request.kind == primaryUnifiedOverlayPut &&
@@ -745,7 +745,7 @@ func (c *Table) tryConcurrentPrimaryPut(
 		c.options.Table.Schema != nil ||
 		len(c.options.indexes) != 0 || c.primaryEpoch != nil ||
 		c.onlineIndexBuild.Load() || c.journalReplaying ||
-		c.primaryUnifiedOverlay == nil {
+		c.overlay() == nil {
 		return false, false, nil
 	}
 	if preflightErr != nil {
@@ -760,7 +760,7 @@ func (c *Table) tryConcurrentPrimaryPut(
 	// reader fence and declines while either a Snapshot lease or direct epoch is
 	// active. A long-lived Snapshot may therefore consume the bounded append
 	// window, but pressure still falls back through the established fenced fold.
-	if len(key)+len(canonical) > c.primaryUnifiedOverlay.capacityBytes() {
+	if len(key)+len(canonical) > c.overlay().capacityBytes() {
 		return false, false, nil
 	}
 
@@ -845,10 +845,10 @@ func (c *Table) tryConcurrentPrimaryPut(
 		leafLease.Release()
 		return false, false, ErrClosed
 	}
-	current, disposition, overlaySlot, previousWide := c.primaryUnifiedOverlay.lookupPendingWithWide(
+	current, disposition, overlaySlot, previousWide := c.overlay().lookupPendingWithWide(
 		route.Bucket, route.Hash, key,
 	)
-	pendingInfo := c.primaryUnifiedOverlay.pendingBucketInfo(route.Bucket)
+	pendingInfo := c.overlay().pendingBucketInfo(route.Bucket)
 	pendingRaw, pendingRows := pendingInfo.rawBytes, pendingInfo.rows
 	leafWasEmpty := leaf.Len()+pendingRows == 0
 	oldLen := 0
@@ -888,7 +888,7 @@ func (c *Table) tryConcurrentPrimaryPut(
 			oldLen = len(context.value)
 			baseValue = context.value
 			if largeUnindexed {
-				stableSlot, slotOK = c.primaryUnifiedOverlay.chooseLargeUnindexedSlot(
+				stableSlot, slotOK = c.overlay().chooseLargeUnindexedSlot(
 					route.Bucket, route.Hash,
 				)
 				if !slotOK {
@@ -899,7 +899,7 @@ func (c *Table) tryConcurrentPrimaryPut(
 			break
 		}
 		if largeUnindexed {
-			stableSlot, slotOK = c.primaryUnifiedOverlay.chooseLargeUnindexedSlot(
+			stableSlot, slotOK = c.overlay().chooseLargeUnindexedSlot(
 				route.Bucket, route.Hash,
 			)
 		} else {
@@ -928,7 +928,7 @@ func (c *Table) tryConcurrentPrimaryPut(
 		}
 		if disposition != primaryUnifiedOverlayValue ||
 			route.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes ||
-			c.primaryUnifiedOverlay.nearFull() {
+			c.overlay().nearFull() {
 			var decoded bool
 			context.value, decoded = leaf.AppendValue(context.value[:0], baseRank)
 			if !decoded {
@@ -1068,7 +1068,7 @@ func (c *Table) tryConcurrentPrimaryDelete(
 		c.options.Table.Schema != nil ||
 		len(c.options.indexes) != 0 || c.primaryEpoch != nil ||
 		c.onlineIndexBuild.Load() || c.journalReplaying ||
-		c.primaryUnifiedOverlay == nil {
+		c.overlay() == nil {
 		return false, false, nil
 	}
 	// See tryConcurrentPrimaryPut: immutable tombstones may overlap both direct
@@ -1077,7 +1077,7 @@ func (c *Table) tryConcurrentPrimaryDelete(
 		len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
 		return false, false, ErrKeyTooLarge
 	}
-	if len(key) > c.primaryUnifiedOverlay.capacityBytes() {
+	if len(key) > c.overlay().capacityBytes() {
 		return false, false, nil
 	}
 
@@ -1146,10 +1146,10 @@ func (c *Table) tryConcurrentPrimaryDelete(
 		leafLease.Release()
 		return false, false, ErrClosed
 	}
-	current, disposition, overlaySlot, previousWide := c.primaryUnifiedOverlay.lookupPendingWithWide(
+	current, disposition, overlaySlot, previousWide := c.overlay().lookupPendingWithWide(
 		route.Bucket, route.Hash, key,
 	)
-	pendingInfo := c.primaryUnifiedOverlay.pendingBucketInfo(route.Bucket)
+	pendingInfo := c.overlay().pendingBucketInfo(route.Bucket)
 	stableSlot := baseSlot
 	oldLen := 0
 	switch disposition {
@@ -1183,7 +1183,7 @@ func (c *Table) tryConcurrentPrimaryDelete(
 		}
 		oldLen = len(context.value)
 		if largeUnindexed {
-			stableSlot, slotOK = c.primaryUnifiedOverlay.chooseLargeUnindexedSlot(
+			stableSlot, slotOK = c.overlay().chooseLargeUnindexedSlot(
 				route.Bucket, route.Hash,
 			)
 			if !slotOK {

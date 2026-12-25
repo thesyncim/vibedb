@@ -583,7 +583,7 @@ func TestFreeLogStaleNonResidentPageNeverAdvertisesALivePage(t *testing.T) {
 						err = flushPhysicalForTest(fs)
 					}
 					if err != nil {
-						if preFix && restored > 0 && errors.Is(err, storeio.ErrFreeLogCorrupt) {
+						if preFix && restored > 0 && (errors.Is(err, storeio.ErrFreeLogCorrupt) || errors.Is(err, storeio.ErrInvalidWrite)) {
 							t.Logf("pre-fix state failed closed on injected double ownership after %d restored holders: %v", restored, err)
 							return
 						}

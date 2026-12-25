@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"bytes"
 	"errors"
 	"slices"
 
@@ -14,7 +15,7 @@ func (c *Table) primaryBatchShouldSkipInsertOverlay(
 		return false, nil
 	}
 	router := c.primaryRouter.Load()
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	if router == nil || overlay == nil {
 		return false, nil
 	}
@@ -157,7 +158,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	}
 
 	generation := state.root.Generation + 1
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	if overlay.waitingBytesExceeded() {
 		return stagedPrimaryBatch{}, false, false, nil
 	}
@@ -398,9 +399,11 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 				return stagedPrimaryBatch{}, false, false, nil
 			}
 			value := mutation.stored.Inline
+			// Even a shorter value can make the other rows of a full leaf
+			// compress worse, and a fold cannot split the leaf.
 			if found &&
 				leaf.resident.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes &&
-				len(value) > oldLen {
+				(disposition != primaryUnifiedOverlayMissing || !bytes.Equal(value, oldRaw)) {
 				lease.Release()
 				return stagedPrimaryBatch{}, false, false, nil
 			}
@@ -590,7 +593,7 @@ func (c *Table) stagePrimaryBatchUnifiedOverlayLocked(
 	batch *WriteBatch,
 ) (staged stagedPrimaryBatch, handled bool, err error) {
 	if c == nil || batch == nil || len(batch.entries) == 0 ||
-		c.checkpointGroup.Load() == nil || c.primaryUnifiedOverlay == nil ||
+		c.checkpointGroup.Load() == nil || c.overlay() == nil ||
 		c.options.OpaqueValues {
 		return stagedPrimaryBatch{}, false, nil
 	}
@@ -636,7 +639,7 @@ func (c *Table) stagePrimaryBatchUnifiedOverlayLocked(
 	}
 	c.batchPrimaryReplacements = slices.Grow(c.batchPrimaryReplacements[:0], maxReplacements)
 	defer clear(c.batchPrimaryReplacements[:maxReplacements])
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	if overlay.waitingBytesExceeded() {
 		return stagedPrimaryBatch{}, false, nil
 	}
@@ -938,7 +941,7 @@ func (c *Table) stagePrimaryBatchUnifiedOverlayLocked(
 func (c *Table) reservePrimaryUnifiedOverlayRetentionLocked(
 	leaves []primaryBatchLeaf,
 ) error {
-	if c == nil || c.primaryUnifiedOverlay == nil {
+	if c == nil || c.overlay() == nil {
 		return nil
 	}
 	var seen [primaryUnifiedOverlayBuckets]storeio.BucketID
@@ -963,7 +966,7 @@ func (c *Table) reservePrimaryUnifiedOverlayRetentionLocked(
 	}
 	var overlayBuckets [primaryUnifiedOverlayBuckets]storeio.BucketID
 	var overlayKeys [primaryUnifiedOverlayBuckets][]byte
-	overlayCount, err := c.primaryUnifiedOverlay.pendingBuckets(
+	overlayCount, err := c.overlay().pendingBuckets(
 		&overlayBuckets, &overlayKeys,
 	)
 	if err != nil {
@@ -997,10 +1000,10 @@ func (c *Table) reservePrimaryUnifiedOverlayRetentionLocked(
 // only its touched pending overlay bucket(s) into volatile COW leaves without
 // forcing a synchronous barrier across unrelated dirty overlay buckets.
 func (c *Table) canAbsorbTouchedOverlayIntoBatchCOW() bool {
-	if c == nil || c.primaryUnifiedOverlay == nil ||
-		!c.primaryUnifiedOverlay.hasPending() ||
-		c.primaryUnifiedOverlay.ramSplitActive.Load() ||
-		c.primaryUnifiedOverlay.nearFull() ||
+	if c == nil || c.overlay() == nil ||
+		!c.overlay().hasPending() ||
+		c.overlay().ramSplitActive.Load() ||
+		c.overlay().nearFull() ||
 		len(c.primaryPendingOverflowRetire) != 0 ||
 		c.primaryTailSplit != nil {
 		return false
@@ -1013,9 +1016,9 @@ func (c *Table) canAbsorbTouchedOverlayIntoBatchCOW() bool {
 }
 
 func (c *Table) canAbsorbAllOverlayIntoBatchCOW() bool {
-	if c == nil || c.primaryUnifiedOverlay == nil ||
-		!c.primaryUnifiedOverlay.hasPending() ||
-		c.primaryUnifiedOverlay.ramSplitActive.Load() ||
+	if c == nil || c.overlay() == nil ||
+		!c.overlay().hasPending() ||
+		c.overlay().ramSplitActive.Load() ||
 		len(c.primaryPendingOverflowRetire) != 0 ||
 		c.primaryTailSplit != nil {
 		return false
@@ -1030,7 +1033,7 @@ func (c *Table) canAbsorbAllOverlayIntoBatchCOW() bool {
 func (c *Table) appendPendingOverlayLeavesLocked(state *fileStoreState) error {
 	var overlayBuckets [primaryUnifiedOverlayBuckets]storeio.BucketID
 	var overlayKeys [primaryUnifiedOverlayBuckets][]byte
-	count, err := c.primaryUnifiedOverlay.pendingBuckets(
+	count, err := c.overlay().pendingBuckets(
 		&overlayBuckets, &overlayKeys,
 	)
 	if err != nil {

@@ -115,14 +115,14 @@ func TestPrimaryBatchOverlayAbsorbKeepsOverlayRows(t *testing.T) {
 				if !ok {
 					t.Fatal("seed leaf is not an admitted compact stripe")
 				}
-				pendingRaw, _ := collection.primaryUnifiedOverlay.pendingBucketDeltas(
+				pendingRaw, _ := collection.overlay().pendingBucketDeltas(
 					route.Bucket,
 				)
 				return maxPayload - stripe.EncodedPayloadBytes() - pendingRaw
 			}
 			assertOverlaid := func(what string, id int) {
 				t.Helper()
-				if !collection.primaryUnifiedOverlay.pendingBucket(route.Bucket) {
+				if !collection.overlay().pendingBucket(route.Bucket) {
 					t.Fatalf("%s %d left the row overlay (room %d)", what, id, room())
 				}
 			}
@@ -159,7 +159,7 @@ func TestPrimaryBatchOverlayAbsorbKeepsOverlayRows(t *testing.T) {
 			put([]int{rows - 1}, func(id int) []byte {
 				return doc(id, 555555555555555555, 0)
 			})
-			if collection.primaryUnifiedOverlay.pendingBucket(route.Bucket) {
+			if collection.overlay().pendingBucket(route.Bucket) {
 				t.Fatal("declined replacement did not absorb the pending overlay")
 			}
 			if got := collection.Stats().DeviceCommits; got != commits {

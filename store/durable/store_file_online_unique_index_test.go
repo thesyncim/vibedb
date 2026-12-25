@@ -258,25 +258,25 @@ func forceOnlineUniqueOverlayBaseSlotCollision(t *testing.T, c *Table) {
 			found, slotOK)
 	}
 	var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
-	count, err := c.primaryUnifiedOverlay.latestBucketRecords(
+	count, err := c.overlay().latestBucketRecords(
 		&indexes, route.Bucket, view.generation,
 	)
 	if err != nil || count != 1 {
 		t.Fatalf("collision witness overlay = (count=%d err=%v)", count, err)
 	}
-	record := &c.primaryUnifiedOverlay.records[indexes[0]]
+	record := &c.overlay().records[indexes[0]]
 	keyEnd := uint64(record.keyOffset) + uint64(record.keyLen)
-	if keyEnd > uint64(len(c.primaryUnifiedOverlay.arena)) ||
-		string(c.primaryUnifiedOverlay.arena[record.keyOffset:keyEnd]) != "k0256" {
+	if keyEnd > uint64(len(c.overlay().arena)) ||
+		string(c.overlay().arena[record.keyOffset:keyEnd]) != "k0256" {
 		t.Fatalf("collision witness overlay key is not k0256")
 	}
-	bucketSlot, found := c.primaryUnifiedOverlay.bucketSlot(route.Bucket)
+	bucketSlot, found := c.overlay().bucketSlot(route.Bucket)
 	if !found {
 		t.Fatalf("collision witness overlay bucket disappeared")
 	}
 	oldSlot := record.slot
 	oldWord, oldBit := oldSlot>>6, uint64(1)<<uint(oldSlot&63)
-	entry := &c.primaryUnifiedOverlay.buckets[bucketSlot]
+	entry := &c.overlay().buckets[bucketSlot]
 	entry.insertSlots[oldWord].Store(entry.insertSlots[oldWord].Load() &^ oldBit)
 	newWord, newBit := baseSlot>>6, uint64(1)<<uint(baseSlot&63)
 	entry.insertSlots[newWord].Store(entry.insertSlots[newWord].Load() | newBit)

@@ -25,13 +25,13 @@ func TestPrimaryUnifiedCheckpointEntriesKeepFullRedoForBaseRelativeCertificate(t
 		if err != nil || created {
 			t.Fatalf("Put = %v,%v", created, err)
 		}
-		if coll.primaryUnifiedOverlay.count.Load() != 1 ||
-			coll.primaryUnifiedOverlay.records[0].scalarPatch ==
+		if coll.overlay().count.Load() != 1 ||
+			coll.overlay().records[0].scalarPatch ==
 				(storeio.CommonPrimaryUnifiedScalarPatch{}) {
 			t.Fatal("compact replacement dropped its scalar-patch certificate")
 		}
 		entries, complete, err :=
-			coll.primaryUnifiedOverlay.checkpointEntries(
+			coll.overlay().checkpointEntries(
 				make([]storeio.RecoveryBatchEntry, 0, 1),
 				baseGeneration, coll.Generation(),
 			)
@@ -69,12 +69,12 @@ func TestPrimaryUnifiedCheckpointEntriesKeepFullRedoForBaseRelativeCertificate(t
 		if err != nil || created {
 			t.Fatalf("Put = %v,%v", created, err)
 		}
-		if fixture.collection.primaryUnifiedOverlay.records[0].scalarPatch ==
+		if fixture.collection.overlay().records[0].scalarPatch ==
 			(storeio.CommonPrimaryUnifiedScalarPatch{}) {
 			t.Fatal("document scalar dropped its compact admission certificate")
 		}
 		entries, complete, err :=
-			fixture.collection.primaryUnifiedOverlay.checkpointEntries(
+			fixture.collection.overlay().checkpointEntries(
 				make([]storeio.RecoveryBatchEntry, 0, 1),
 				baseGeneration, fixture.collection.Generation(),
 			)
@@ -125,13 +125,13 @@ func TestPrimaryUnifiedCheckpointEntriesDoNotReplayBaseRelativePatchOnPredecesso
 		}
 	}
 	for index := 0; index < 2; index++ {
-		if fixture.collection.primaryUnifiedOverlay.records[index].scalarPatch ==
+		if fixture.collection.overlay().records[index].scalarPatch ==
 			(storeio.CommonPrimaryUnifiedScalarPatch{}) {
 			t.Fatalf("record %d dropped compact fold certificate", index)
 		}
 	}
 	entries, complete, err :=
-		fixture.collection.primaryUnifiedOverlay.checkpointEntries(
+		fixture.collection.overlay().checkpointEntries(
 			make([]storeio.RecoveryBatchEntry, 0, 2),
 			baseGeneration, fixture.collection.Generation(),
 		)
@@ -181,7 +181,7 @@ func TestConcurrentPrimaryScalarPatchRequestReuse(t *testing.T) {
 	if err != nil || created {
 		t.Fatalf("certified Put = %v,%v", created, err)
 	}
-	overlay := fixture.collection.primaryUnifiedOverlay
+	overlay := fixture.collection.overlay()
 	if got := overlay.count.Load(); got != 1 {
 		t.Fatalf("overlay count after Put = %d, want 1", got)
 	}

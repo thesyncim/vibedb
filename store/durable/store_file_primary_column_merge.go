@@ -14,7 +14,7 @@ func (c *Table) canMergePrimaryBatchColumns(
 ) bool {
 	return !primarySlotGeometryMaintained(state.root) && !c.primaryExactActive() &&
 		c.primaryTailSplit == nil && !c.canSplitIndexedOverlay() &&
-		(c.absorbOverlayOnCOW || !c.primaryUnifiedOverlay.pendingBucket(leaf.resident.Bucket)) &&
+		(c.absorbOverlayOnCOW || !c.overlay().pendingBucket(leaf.resident.Bucket)) &&
 		storeio.CanMergeCompactPrimaryStripe(stripe, c.primaryUnifiedBuilder)
 }
 
@@ -30,7 +30,7 @@ func (c *Table) mergePrimaryBatchColumns(
 	c.batchPrimaryChanges = c.batchPrimaryChanges[:0]
 	c.batchPrimaryReplacements = c.batchPrimaryReplacements[:0]
 	c.batchWaitingChanges = c.batchWaitingChanges[:0]
-	overlay := c.primaryUnifiedOverlay
+	overlay := c.overlay()
 	if overlay.pendingBucket(leaf.resident.Bucket) {
 		if c.batchWaitingChanges, err = overlay.appendBucketChanges(
 			c.batchWaitingChanges, leaf.resident.Bucket, baseGen,
@@ -173,10 +173,10 @@ func (c *Table) foldPrimaryColumns(
 	header := stripe.Header()
 	c.batchPrimaryChanges = c.batchPrimaryChanges[:0]
 	var slotMatches bool
-	if c.primaryUnifiedOverlay.pendingBucket(bucket) {
+	if c.overlay().pendingBucket(bucket) {
 		if preserveSlots {
 			c.batchPrimaryChanges, c.batchPrimaryReplacements, slotMatches, err =
-				c.primaryUnifiedOverlay.appendBucketSlotPreservingChanges(
+				c.overlay().appendBucketSlotPreservingChanges(
 					c.batchPrimaryChanges, c.batchPrimaryReplacements[:0], stripe, bucket, generation,
 				)
 			if err != nil {
@@ -190,7 +190,7 @@ func (c *Table) foldPrimaryColumns(
 				return image, stripe.Len(), nil, err == nil, err
 			}
 		} else {
-			c.batchPrimaryChanges, err = c.primaryUnifiedOverlay.appendBucketChanges(
+			c.batchPrimaryChanges, err = c.overlay().appendBucketChanges(
 				c.batchPrimaryChanges, bucket, generation,
 			)
 			if err != nil {

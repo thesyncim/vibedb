@@ -300,7 +300,7 @@ func BenchmarkWaitingRowsFullLeafBurst(b *testing.B) {
 			hotVals[bi][j] = fmt.Appendf(nil, `{"n":%d,"s":"hot%08d"}`, id, id)
 		}
 	}
-	beforeBuckets := c.primaryUnifiedOverlay.bucketCount.Load()
+	beforeBuckets := c.overlay().bucketCount.Load()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -317,7 +317,7 @@ func BenchmarkWaitingRowsFullLeafBurst(b *testing.B) {
 		}
 	}
 	b.StopTimer()
-	afterBuckets := c.primaryUnifiedOverlay.bucketCount.Load()
+	afterBuckets := c.overlay().bucketCount.Load()
 	b.ReportMetric(float64(beforeBuckets), "bucketsBefore")
 	b.ReportMetric(float64(afterBuckets), "bucketsAfter")
 	b.ReportMetric(float64(c.primaryRouter.Load().Len()), "leaves")
@@ -480,13 +480,13 @@ func BenchmarkWaitingRowsLargeDocs(b *testing.B) {
 		}); err != nil {
 			b.Fatal(err)
 		}
-		if w := c.primaryUnifiedOverlay.waitingBytes.Load(); w > peakWaiting {
+		if w := c.overlay().waitingBytes.Load(); w > peakWaiting {
 			peakWaiting = w
 		}
 	}
 	b.StopTimer()
 	b.ReportMetric(float64(peakWaiting), "peakWaitB")
-	b.ReportMetric(float64(c.primaryUnifiedOverlay.waitingByteLimit), "waitLimitB")
+	b.ReportMetric(float64(c.overlay().waitingByteLimit), "waitLimitB")
 }
 
 func TestWaitingRowsUnindexedPendingParentSplitVerify(t *testing.T) {

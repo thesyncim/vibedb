@@ -435,7 +435,7 @@ func TestDurableLateMatParity(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if !dCol.primaryUnifiedOverlay.hasPending() {
+		if !dCol.overlay().hasPending() {
 			t.Skip("buffered write folded immediately; overlay already clean")
 		}
 		var sc DurableLateMatScratch

@@ -205,7 +205,7 @@ func BenchmarkUnifiedPrimaryReplace(b *testing.B) {
 		Durability: DurabilityBufferedVisible,
 	}
 	collection := unifiedBenchStoreWith(b, keys, docs, options, options)
-	if collection.primaryUnifiedOverlay == nil {
+	if collection.overlay() == nil {
 		b.Fatal("unified row overlay was not budgeted")
 	}
 	canonical := make([][]byte, documents)

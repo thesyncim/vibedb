@@ -86,7 +86,7 @@ func (c *Table) resetPrimaryNativeFoldResults(count int) {
 // construction: CPU count, resident allowance, and the normalized
 // pending-parent window.
 func (c *Table) setupPrimaryNativeFoldContexts() error {
-	if c == nil || c.primaryUnifiedOverlay == nil ||
+	if c == nil || c.overlay() == nil ||
 		!c.primaryNativeFoldContextEligible() ||
 		c.primaryUnifiedBuilder == nil ||
 		len(c.primaryLeafScratch) < storeio.CommonPrimaryLeafMaxExtentBytes ||
@@ -154,7 +154,7 @@ func (c *Table) setupPrimaryNativeFoldContexts() error {
 // device-independent fold even though it must retain exclusive publication and
 // recovery-journal ordering.
 func (c *Table) primaryNativeFoldContextEligible() bool {
-	return c != nil && c.buffered() && c.primaryUnifiedOverlay != nil &&
+	return c != nil && c.buffered() && c.overlay() != nil &&
 		!c.options.OpaqueValues &&
 		c.options.Table.Schema == nil
 }
@@ -258,7 +258,7 @@ func (c *Table) preparePrimaryNativeFold(
 	}
 	context.resetResult()
 	if c == nil || pending == nil || base == nil ||
-		c.primaryUnifiedOverlay == nil {
+		c.overlay() == nil {
 		return
 	}
 	var lease storeio.PageLease
@@ -305,7 +305,7 @@ func (c *Table) preparePrimaryNativeFold(
 	if !context.sourceSafe {
 		return
 	}
-	if !c.primaryUnifiedOverlay.pendingBucket(pending.leafRoute.Bucket) {
+	if !c.overlay().pendingBucket(pending.leafRoute.Bucket) {
 		header := stripe.Header()
 		if generation < header.Generation {
 			context.err = storeio.ErrGenerationOrder
@@ -318,7 +318,7 @@ func (c *Table) preparePrimaryNativeFold(
 		return
 	}
 	replacements, allPuts, inspectErr :=
-		c.primaryUnifiedOverlay.primaryUnifiedFixedReplacements(
+		c.overlay().primaryUnifiedFixedReplacements(
 			context.replacements[:0], pending.leafRoute.Bucket,
 			generation,
 		)
