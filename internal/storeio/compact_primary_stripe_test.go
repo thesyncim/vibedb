@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/bits"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -2224,7 +2225,7 @@ func TestCompactPrimaryStripeLeaseAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache := &PageCache{id: pageCacheIDs.Add(1), options: PageCacheOptions{StoreID: header.StoreID}, frameCount: 1, firstFrames: make([]pageCacheFrame, 1)}
+	cache := &PageCache{options: PageCacheOptions{StoreID: header.StoreID}, frameCount: 1, firstFrames: make([]pageCacheFrame, 1), stripeBlocks: make([]atomic.Pointer[pageCacheStripeBlock], 1)}
 	l := PageLease{cache: cache, key: pageCacheKey{logicalID: header.LogicalID, generation: header.Generation, length: header.PageSize, kind: header.Kind}, page: page, payloadLength: header.PayloadLength}
 	for range 2 {
 		got, ok := l.CompactPrimaryStripe(header.StoreID, 0)
@@ -2252,7 +2253,7 @@ func TestCompactPrimaryStripeHeaderCacheZeroAllocsAndParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache := &PageCache{id: pageCacheIDs.Add(1), options: PageCacheOptions{StoreID: header.StoreID}, frameCount: 1, firstFrames: make([]pageCacheFrame, 1)}
+	cache := &PageCache{options: PageCacheOptions{StoreID: header.StoreID}, frameCount: 1, firstFrames: make([]pageCacheFrame, 1), stripeBlocks: make([]atomic.Pointer[pageCacheStripeBlock], 1)}
 	l := PageLease{cache: cache, key: pageCacheKey{logicalID: header.LogicalID, generation: header.Generation, length: header.PageSize, kind: header.Kind}, page: page, payloadLength: header.PayloadLength}
 	got1, ok := l.CompactPrimaryStripe(header.StoreID, 0)
 	if !ok || got1.rows != want.rows || got1.shapeCount != want.shapeCount || got1.key.kind != want.key.kind || got1.key.count != want.key.count {
@@ -2301,7 +2302,7 @@ func BenchmarkCompactPrimaryStripeLeaseCached(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	cache := &PageCache{id: pageCacheIDs.Add(1), options: PageCacheOptions{StoreID: header.StoreID}, frameCount: 1, firstFrames: make([]pageCacheFrame, 1)}
+	cache := &PageCache{options: PageCacheOptions{StoreID: header.StoreID}, frameCount: 1, firstFrames: make([]pageCacheFrame, 1), stripeBlocks: make([]atomic.Pointer[pageCacheStripeBlock], 1)}
 	l := PageLease{cache: cache, key: pageCacheKey{logicalID: header.LogicalID, generation: header.Generation, length: header.PageSize, kind: header.Kind}, page: page, payloadLength: header.PayloadLength}
 	if _, ok := l.CompactPrimaryStripe(header.StoreID, 0); !ok {
 		b.Fatal("warmup failed")

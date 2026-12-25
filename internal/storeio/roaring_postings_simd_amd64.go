@@ -7,6 +7,22 @@ import "simd/archsimd"
 // Direct AVX2 kernels over fixed 8,192-byte bitmap containers (256 × 32 B vectors),
 // guarded by archsimd.X86.AVX2() with exact scalar fallback.
 
+var (
+	rpHasOnesCount = archsimd.X86.AVX512BITALG()
+	rpNibbleCounts = [32]uint8{0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4}
+)
+
+// rpOnesCount counts the set bits of each byte. Uint8x32.OnesCount is an
+// AVX-512 instruction, so processors without it look up both nibbles.
+func rpOnesCount(v archsimd.Uint8x32) archsimd.Uint8x32 {
+	if rpHasOnesCount {
+		return v.OnesCount()
+	}
+	counts, nibble := archsimd.LoadUint8x32Array(&rpNibbleCounts), archsimd.BroadcastUint8x32(15)
+	high := v.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(nibble)
+	return counts.PermuteOrZeroGrouped(v.And(nibble).AsInt8x32()).Add(counts.PermuteOrZeroGrouped(high.AsInt8x32()))
+}
+
 func rpBitmapPopCount(b []byte) int {
 	if !archsimd.X86.AVX2() {
 		return rpBitmapPopCountScalar(b)
@@ -15,8 +31,8 @@ func rpBitmapPopCount(b []byte) int {
 	var acc0, acc1 archsimd.Uint8x32
 	total := 0
 	for i := 0; i < vrpBmpBytes; i += 64 {
-		v0 := archsimd.LoadUint8x32Array((*[32]uint8)(b[i:])).OnesCount()
-		v1 := archsimd.LoadUint8x32Array((*[32]uint8)(b[i+32:])).OnesCount()
+		v0 := rpOnesCount(archsimd.LoadUint8x32Array((*[32]uint8)(b[i:])))
+		v1 := rpOnesCount(archsimd.LoadUint8x32Array((*[32]uint8)(b[i+32:])))
 		acc0 = acc0.Add(v0)
 		acc1 = acc1.Add(v1)
 		if (i+64)&1023 == 0 {
@@ -45,8 +61,8 @@ func rpBitmapAndCount(a, b []byte) int {
 	var acc0, acc1 archsimd.Uint8x32
 	total := 0
 	for i := 0; i < vrpBmpBytes; i += 64 {
-		v0 := archsimd.LoadUint8x32Array((*[32]uint8)(a[i:])).And(archsimd.LoadUint8x32Array((*[32]uint8)(b[i:]))).OnesCount()
-		v1 := archsimd.LoadUint8x32Array((*[32]uint8)(a[i+32:])).And(archsimd.LoadUint8x32Array((*[32]uint8)(b[i+32:]))).OnesCount()
+		v0 := rpOnesCount(archsimd.LoadUint8x32Array((*[32]uint8)(a[i:])).And(archsimd.LoadUint8x32Array((*[32]uint8)(b[i:]))))
+		v1 := rpOnesCount(archsimd.LoadUint8x32Array((*[32]uint8)(a[i+32:])).And(archsimd.LoadUint8x32Array((*[32]uint8)(b[i+32:]))))
 		acc0 = acc0.Add(v0)
 		acc1 = acc1.Add(v1)
 		if (i+64)&1023 == 0 {
@@ -80,8 +96,8 @@ func rpBitmapAndInto(dst, a, b []byte) int {
 		r1 := archsimd.LoadUint8x32Array((*[32]uint8)(a[i+32:])).And(archsimd.LoadUint8x32Array((*[32]uint8)(b[i+32:])))
 		r0.StoreArray((*[32]uint8)(dst[i:]))
 		r1.StoreArray((*[32]uint8)(dst[i+32:]))
-		acc0 = acc0.Add(r0.OnesCount())
-		acc1 = acc1.Add(r1.OnesCount())
+		acc0 = acc0.Add(rpOnesCount(r0))
+		acc1 = acc1.Add(rpOnesCount(r1))
 		if (i+64)&1023 == 0 {
 			var out [32]uint8
 			acc0.StoreArray(&out)
@@ -113,8 +129,8 @@ func rpBitmapOrInto(dst, a, b []byte) int {
 		r1 := archsimd.LoadUint8x32Array((*[32]uint8)(a[i+32:])).Or(archsimd.LoadUint8x32Array((*[32]uint8)(b[i+32:])))
 		r0.StoreArray((*[32]uint8)(dst[i:]))
 		r1.StoreArray((*[32]uint8)(dst[i+32:]))
-		acc0 = acc0.Add(r0.OnesCount())
-		acc1 = acc1.Add(r1.OnesCount())
+		acc0 = acc0.Add(rpOnesCount(r0))
+		acc1 = acc1.Add(rpOnesCount(r1))
 		if (i+64)&1023 == 0 {
 			var out [32]uint8
 			acc0.StoreArray(&out)
@@ -146,8 +162,8 @@ func rpBitmapAndNotInto(dst, a, b []byte) int {
 		r1 := archsimd.LoadUint8x32Array((*[32]uint8)(a[i+32:])).AndNot(archsimd.LoadUint8x32Array((*[32]uint8)(b[i+32:])))
 		r0.StoreArray((*[32]uint8)(dst[i:]))
 		r1.StoreArray((*[32]uint8)(dst[i+32:]))
-		acc0 = acc0.Add(r0.OnesCount())
-		acc1 = acc1.Add(r1.OnesCount())
+		acc0 = acc0.Add(rpOnesCount(r0))
+		acc1 = acc1.Add(rpOnesCount(r1))
 		if (i+64)&1023 == 0 {
 			var out [32]uint8
 			acc0.StoreArray(&out)
@@ -169,10 +185,10 @@ func rpArrayContainsU16(data []byte, n int, x uint16) bool {
 	if !archsimd.X86.AVX2() || n > 64 {
 		return rpArrayContainsBinaryU16(data, n, x)
 	}
-	needle := archsimd.BroadcastUint16x16(x)
+	needle, zero := archsimd.BroadcastUint16x16(x), archsimd.Int8x32{}
 	i := 0
 	for i+16 <= n {
-		if archsimd.LoadUint8x32Array((*[32]uint8)(data[i*2:])).ReshapeToUint16s().Equal(needle).ToBits() != 0 {
+		if archsimd.LoadUint8x32Array((*[32]uint8)(data[i*2:])).ReshapeToUint16s().Equal(needle).ToInt16x16().ToBits().ReshapeToUint8s().AsInt8x32().Less(zero).ToBits() != 0 {
 			return true
 		}
 		i += 16

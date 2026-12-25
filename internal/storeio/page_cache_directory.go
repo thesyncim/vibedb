@@ -27,6 +27,7 @@ func (c *PageCache) initDirectory(slots, span int) {
 	if slots > frameBlockSize {
 		c.frameBlocks = make([]atomic.Pointer[pageCacheFrameBlock], (slots-1)/frameBlockSize)
 	}
+	c.stripeBlocks = make([]atomic.Pointer[pageCacheStripeBlock], (slots+frameBlockSize-1)/frameBlockSize)
 	zones := (slots + span - 1) / span
 	fullTableSize := 2
 	for fullTableSize < slots*2 {
@@ -124,6 +125,35 @@ func installFrameBlock(slot *atomic.Pointer[pageCacheFrameBlock]) *pageCacheFram
 		return slot.Load()
 	}
 	return b
+}
+
+type pageCacheStripeBlock [frameBlockSize]atomic.Pointer[compactStripeHeaderCacheEntry]
+
+// stripeAt returns the parsed leaf header kept for frame i, or nil. The entry
+// names the epoch it was parsed in, so a reader checks it before use.
+func (c *PageCache) stripeAt(i int) *compactStripeHeaderCacheEntry {
+	if block := c.stripeBlocks[i/frameBlockSize].Load(); block != nil {
+		return block[i%frameBlockSize].Load()
+	}
+	return nil
+}
+
+func (c *PageCache) keepStripe(i int, e *compactStripeHeaderCacheEntry) {
+	slot := &c.stripeBlocks[i/frameBlockSize]
+	block := slot.Load()
+	if block == nil {
+		block = new(pageCacheStripeBlock)
+		if !slot.CompareAndSwap(nil, block) {
+			block = slot.Load()
+		}
+	}
+	block[i%frameBlockSize].Store(e)
+}
+
+func (c *PageCache) dropStripe(i int) {
+	if c.stripeAt(i) != nil {
+		c.keepStripe(i, nil)
+	}
 }
 
 // --- S3-FIFO scan-resistant eviction wired onto PageCache frames ---

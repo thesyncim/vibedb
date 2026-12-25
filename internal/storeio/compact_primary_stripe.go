@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math/bits"
 	"slices"
-	"sync/atomic"
 	"unsafe"
 )
 
@@ -2111,19 +2110,12 @@ func AdmittedCachedCompactPrimaryStripe(
 	return cachedCompactStripe(pageHeader, payload, storeID, bucket, false)
 }
 
-const (
-	compactStripeHeaderCacheSlots = 1024
-	compactStripeHeaderCacheWays  = 4
-)
-
 // compactStripeHeaderCacheEntry holds pointer-free pre-parsed geometry and key
 // stream metadata for one immutable PageCache frame. Every slice returned in
 // CompactPrimaryStripeView is re-sliced directly from the caller's live
 // l.Payload() so cached entries contain zero heap pointers and never alias a
 // recycled page buffer.
 type compactStripeHeaderCacheEntry struct {
-	cacheID      uint64
-	payloadPtr   uintptr
 	epoch        uint64
 	storeID      [16]byte
 	logicalID    uint64
@@ -2131,60 +2123,49 @@ type compactStripeHeaderCacheEntry struct {
 	pageSize     uint32
 	payloadLen   uint32
 	bucket       BucketID
-	rows         int
-	shapeCount   int
-	shapeWidth   int
-	slotOff      int
-	slotLen      int
-	overflowOff  int
-	overflowLen  int
-	overRefOff   int
-	overRefLen   int
-	shapeCodeOff int
-	shapeCodeLen int
-	rankOff      int
-	rankLen      int
-	shapeStart   int
-	shapeLen     int
-	summaryOff   int
-	summaryLen   int
-	summaryCount int
-	stampBytes   int
+	rows         uint32
+	shapeCount   uint32
+	shapeWidth   uint32
+	slotOff      uint32
+	slotLen      uint32
+	overflowOff  uint32
+	overflowLen  uint32
+	overRefOff   uint32
+	overRefLen   uint32
+	shapeCodeOff uint32
+	shapeCodeLen uint32
+	rankOff      uint32
+	rankLen      uint32
+	shapeStart   uint32
+	shapeLen     uint32
+	summaryOff   uint32
+	summaryLen   uint32
+	summaryCount uint32
+	stampBytes   uint32
 	stamped      bool
 	hasUnion     bool
 	keyKind      uint8
 	keyWidth     uint8
-	keyCount     int
-	keyDictCount int
-	keyEncoded   int
-	keyDirOff    int
-	keyDirLen    int
-	keyDictOff   int
-	keyDictLen   int
-	keyDataOff   int
-	keyDataLen   int
+	keyCount     uint32
+	keyDictCount uint32
+	keyEncoded   uint32
+	keyDirOff    uint32
+	keyDirLen    uint32
+	keyDictOff   uint32
+	keyDictLen   uint32
+	keyDataOff   uint32
+	keyDataLen   uint32
 	stampBase    RowStamp
-	stampWallW   int
-	stampLogW    int
-	stampIdxW    int
-	stampEntries int
-	stampWallOff int
-	stampWallLen int
-	stampLogOff  int
-	stampLogLen  int
-	stampIdxOff  int
-	stampIdxLen  int
-}
-
-var compactStripeHeaderCache [compactStripeHeaderCacheSlots][compactStripeHeaderCacheWays]atomic.Pointer[compactStripeHeaderCacheEntry]
-
-func compactStripeHeaderCacheSlot(cacheID uint64, payloadPtr uintptr, epoch, generation uint64, bucket BucketID) uint64 {
-	h := cacheID*0x9e3779b97f4a7c15 ^
-		uint64(payloadPtr)*0xbf58476d1ce4e5b9 ^
-		epoch*0x94d049bb133111eb ^
-		generation*0x2545f4914f6cdd1d ^
-		uint64(bucket)
-	return (h ^ (h >> 32)) & (compactStripeHeaderCacheSlots - 1)
+	stampWallW   uint32
+	stampLogW    uint32
+	stampIdxW    uint32
+	stampEntries uint32
+	stampWallOff uint32
+	stampWallLen uint32
+	stampLogOff  uint32
+	stampLogLen  uint32
+	stampIdxOff  uint32
+	stampIdxLen  uint32
 }
 
 func compactStripeSliceSpan(payload, sub []byte) (off, ln int, ok bool) {
@@ -2200,7 +2181,6 @@ func compactStripeSliceSpan(payload, sub []byte) (off, ln int, ok bool) {
 }
 
 func (e *compactStripeHeaderCacheEntry) matches(
-	cacheID uint64, payloadPtr uintptr,
 	epoch uint64,
 	pageHeader PageHeader,
 	payloadLen int,
@@ -2208,8 +2188,6 @@ func (e *compactStripeHeaderCacheEntry) matches(
 	bucket BucketID,
 ) bool {
 	return e != nil &&
-		e.cacheID == cacheID &&
-		e.payloadPtr == payloadPtr &&
 		e.epoch == epoch &&
 		e.storeID == storeID &&
 		e.logicalID == pageHeader.LogicalID &&
@@ -2236,14 +2214,14 @@ func (e *compactStripeHeaderCacheEntry) materializeInto(
 		PageSize:   pageHeader.PageSize,
 	}
 	v.payload = p
-	v.rows = e.rows
-	v.shapeCount = e.shapeCount
-	v.shapeWidth = e.shapeWidth
+	v.rows = int(e.rows)
+	v.shapeCount = int(e.shapeCount)
+	v.shapeWidth = int(e.shapeWidth)
 	v.key.kind = e.keyKind
 	v.key.width = e.keyWidth
-	v.key.count = e.keyCount
-	v.key.dictCount = e.keyDictCount
-	v.key.encoded = e.keyEncoded
+	v.key.count = int(e.keyCount)
+	v.key.dictCount = int(e.keyDictCount)
+	v.key.encoded = int(e.keyEncoded)
 	v.key.dictDir = p[e.keyDirOff : e.keyDirOff+e.keyDirLen]
 	v.key.dictData = p[e.keyDictOff : e.keyDictOff+e.keyDictLen]
 	v.key.data = p[e.keyDataOff : e.keyDataOff+e.keyDataLen]
@@ -2254,18 +2232,18 @@ func (e *compactStripeHeaderCacheEntry) materializeInto(
 	v.rankTable = p[e.rankOff : e.rankOff+e.rankLen]
 	v.shapeDir = p[compactPrimaryHeaderBytes : compactPrimaryHeaderBytes+4*e.shapeCount]
 	v.shapeData = p[e.shapeStart : e.shapeStart+e.shapeLen]
-	v.shapeStart = e.shapeStart
+	v.shapeStart = int(e.shapeStart)
 	v.summaryRaw = p[e.summaryOff : e.summaryOff+e.summaryLen]
-	v.summaryCount = e.summaryCount
+	v.summaryCount = int(e.summaryCount)
 	v.hasUnion = e.hasUnion
-	v.stampBytes = e.stampBytes
+	v.stampBytes = int(e.stampBytes)
 	if e.stamped {
 		v.stamped = true
 		v.stamps.base = e.stampBase
-		v.stamps.wallWidth = e.stampWallW
-		v.stamps.logicalWidth = e.stampLogW
-		v.stamps.indexWidth = e.stampIdxW
-		v.stamps.entries = e.stampEntries
+		v.stamps.wallWidth = int(e.stampWallW)
+		v.stamps.logicalWidth = int(e.stampLogW)
+		v.stamps.indexWidth = int(e.stampIdxW)
+		v.stamps.entries = int(e.stampEntries)
 		v.stamps.walls = p[e.stampWallOff : e.stampWallOff+e.stampWallLen]
 		v.stamps.logicals = p[e.stampLogOff : e.stampLogOff+e.stampLogLen]
 		v.stamps.indexes = p[e.stampIdxOff : e.stampIdxOff+e.stampIdxLen]
@@ -2273,7 +2251,6 @@ func (e *compactStripeHeaderCacheEntry) materializeInto(
 }
 
 func buildCompactStripeHeaderCacheEntry(
-	cacheID uint64, payloadPtr uintptr,
 	epoch uint64,
 	payload []byte,
 	pageHeader PageHeader,
@@ -2307,8 +2284,6 @@ func buildCompactStripeHeaderCacheEntry(
 		}
 	}
 	e := &compactStripeHeaderCacheEntry{
-		cacheID:      cacheID,
-		payloadPtr:   payloadPtr,
 		epoch:        epoch,
 		storeID:      storeID,
 		logicalID:    pageHeader.LogicalID,
@@ -2316,51 +2291,51 @@ func buildCompactStripeHeaderCacheEntry(
 		pageSize:     pageHeader.PageSize,
 		payloadLen:   uint32(len(payload)),
 		bucket:       bucket,
-		rows:         v.rows,
-		shapeCount:   v.shapeCount,
-		shapeWidth:   v.shapeWidth,
-		slotOff:      slotOff,
-		slotLen:      slotLen,
-		overflowOff:  ovOff,
-		overflowLen:  ovLen,
-		overRefOff:   ovRefOff,
-		overRefLen:   ovRefLen,
-		shapeCodeOff: scOff,
-		shapeCodeLen: scLen,
-		rankOff:      rkOff,
-		rankLen:      rkLen,
-		shapeStart:   v.shapeStart,
-		shapeLen:     len(v.shapeData),
-		summaryOff:   smOff,
-		summaryLen:   smLen,
-		summaryCount: v.summaryCount,
-		stampBytes:   v.stampBytes,
+		rows:         uint32(v.rows),
+		shapeCount:   uint32(v.shapeCount),
+		shapeWidth:   uint32(v.shapeWidth),
+		slotOff:      uint32(slotOff),
+		slotLen:      uint32(slotLen),
+		overflowOff:  uint32(ovOff),
+		overflowLen:  uint32(ovLen),
+		overRefOff:   uint32(ovRefOff),
+		overRefLen:   uint32(ovRefLen),
+		shapeCodeOff: uint32(scOff),
+		shapeCodeLen: uint32(scLen),
+		rankOff:      uint32(rkOff),
+		rankLen:      uint32(rkLen),
+		shapeStart:   uint32(v.shapeStart),
+		shapeLen:     uint32(len(v.shapeData)),
+		summaryOff:   uint32(smOff),
+		summaryLen:   uint32(smLen),
+		summaryCount: uint32(v.summaryCount),
+		stampBytes:   uint32(v.stampBytes),
 		stamped:      v.stamped,
 		hasUnion:     v.hasUnion,
 		keyKind:      v.key.kind,
 		keyWidth:     v.key.width,
-		keyCount:     v.key.count,
-		keyDictCount: v.key.dictCount,
-		keyEncoded:   v.key.encoded,
-		keyDirOff:    kDirOff,
-		keyDirLen:    kDirLen,
-		keyDictOff:   kDictOff,
-		keyDictLen:   kDictLen,
-		keyDataOff:   kDataOff,
-		keyDataLen:   kDataLen,
+		keyCount:     uint32(v.key.count),
+		keyDictCount: uint32(v.key.dictCount),
+		keyEncoded:   uint32(v.key.encoded),
+		keyDirOff:    uint32(kDirOff),
+		keyDirLen:    uint32(kDirLen),
+		keyDictOff:   uint32(kDictOff),
+		keyDictLen:   uint32(kDictLen),
+		keyDataOff:   uint32(kDataOff),
+		keyDataLen:   uint32(kDataLen),
 	}
 	if v.stamped {
 		e.stampBase = v.stamps.base
-		e.stampWallW = v.stamps.wallWidth
-		e.stampLogW = v.stamps.logicalWidth
-		e.stampIdxW = v.stamps.indexWidth
-		e.stampEntries = v.stamps.entries
-		e.stampWallOff = wOff
-		e.stampWallLen = wLen
-		e.stampLogOff = lOff
-		e.stampLogLen = lLen
-		e.stampIdxOff = iOff
-		e.stampIdxLen = iLen
+		e.stampWallW = uint32(v.stamps.wallWidth)
+		e.stampLogW = uint32(v.stamps.logicalWidth)
+		e.stampIdxW = uint32(v.stamps.indexWidth)
+		e.stampEntries = uint32(v.stamps.entries)
+		e.stampWallOff = uint32(wOff)
+		e.stampWallLen = uint32(wLen)
+		e.stampLogOff = uint32(lOff)
+		e.stampLogLen = uint32(lLen)
+		e.stampIdxOff = uint32(iOff)
+		e.stampIdxLen = uint32(iLen)
 	}
 	return e, true
 }
@@ -2383,36 +2358,24 @@ func (l *PageLease) CompactPrimaryStripe(storeID [16]byte, bucket BucketID) (Com
 		return CompactPrimaryStripeView{}, false
 	}
 	epoch := frame.epoch.Load()
-	payloadPtr := uintptr(unsafe.Pointer(&payload[0]))
-	slot := compactStripeHeaderCacheSlot(l.cache.id, payloadPtr, epoch, header.Generation, bucket)
 	checked := frame.flags.Load()&pageCacheFrameCompactKeyChecked != 0
-	set := &compactStripeHeaderCache[slot]
 	if checked {
-		for way := range compactStripeHeaderCacheWays {
-			if e := set[way].Load(); e.matches(l.cache.id, payloadPtr, epoch, header, len(payload), storeID, bucket) {
-				var view CompactPrimaryStripeView
-				e.materializeInto(&view, payload, header, storeID, bucket)
-				return view, true
-			}
+		if e := l.cache.stripeAt(l.frame); e.matches(epoch, header, len(payload), storeID, bucket) {
+			var view CompactPrimaryStripeView
+			e.materializeInto(&view, payload, header, storeID, bucket)
+			return view, true
 		}
 	}
 	v, ok := cachedCompactStripe(header, payload, storeID, bucket, checked)
 	if !ok {
 		return CompactPrimaryStripeView{}, false
 	}
-	if checked {
-		if e, cacheOK := buildCompactStripeHeaderCacheEntry(l.cache.id, payloadPtr, epoch, payload, header, storeID, bucket, &v); cacheOK {
-			target := int(uint64(bucket) & (compactStripeHeaderCacheWays - 1))
-			for way := range compactStripeHeaderCacheWays {
-				if set[way].Load() == nil {
-					target = way
-					break
-				}
-			}
-			set[target].Store(e)
-		}
-	} else {
+	if !checked {
+		// The first reader of these bytes. A second one makes the header worth
+		// keeping.
 		frame.flags.Or(pageCacheFrameCompactKeyChecked)
+	} else if e, ok := buildCompactStripeHeaderCacheEntry(epoch, payload, header, storeID, bucket, &v); ok {
+		l.cache.keepStripe(l.frame, e)
 	}
 	return v, true
 }
