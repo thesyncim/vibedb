@@ -808,7 +808,7 @@ func (p *plan) tryRunFastIntGroups(
 
 	groups := g.groups
 	if len(p.order) > 0 {
-		if p.order[0].dir == Desc {
+		if p.order[0].dir.descending() {
 			slices.SortFunc(groups, compareFastIntGroupDesc)
 		} else {
 			slices.SortFunc(groups, compareFastIntGroupAsc)

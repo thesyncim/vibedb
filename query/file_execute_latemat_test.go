@@ -87,6 +87,12 @@ func TestLiveLateMatAggAndGroupByParity(t *testing.T) {
 			GroupBy("note").OrderBy("note", Asc), true},
 		{"gb_note_null_desc", Select(Path("note"), Count(), Sum("id")).
 			GroupBy("note").OrderBy("note", Desc), true},
+		{"gb_note_null_asc_first", Select(Path("note"), Count(), Sum("id")).
+			GroupBy("note").OrderBy("note", AscNullsFirst), true},
+		{"gb_note_null_desc_last", Select(Path("note"), Count(), Sum("id")).
+			GroupBy("note").OrderBy("note", DescNullsLast), true},
+		{"gb_id_desc_nulls_last", Select(Path("id"), Count(), Sum("id")).
+			GroupBy("id").OrderBy("id", DescNullsLast), false},
 		{"gb_bucket_for_int", Select(Path("bucket"), Count(), Sum("id"), Min("id"), Max("id")).
 			GroupBy("bucket").OrderBy("bucket", Asc), true},
 	}

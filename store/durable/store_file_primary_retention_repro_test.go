@@ -165,6 +165,9 @@ func TestBufferedPrimaryBatchSnapshotReservationRepro(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer collection.Close()
+	// Only a batch that rewrites its leaves retires their memory-only pages.
+	// Without point cuts every batch does, instead of leaving its rows waiting.
+	collection.syncPointCuts = false
 	initialCapacity := cap(collection.primaryVolatileRetired)
 	if initialCapacity >= options.MaxRetiredExtents {
 		t.Fatalf("fixture did not retain a smaller fold window: initial cap=%d max=%d", initialCapacity, options.MaxRetiredExtents)

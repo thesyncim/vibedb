@@ -138,6 +138,29 @@ func (c *PageCache) stripeAt(i int) *compactStripeHeaderCacheEntry {
 	return nil
 }
 
+// takeStripe returns an entry that no reader can see, reusing one that
+// dropStripe took off a frame.
+func (c *PageCache) takeStripe() *compactStripeHeaderCacheEntry {
+	if c.spareStripeLock.TryLock() {
+		defer c.spareStripeLock.Unlock()
+		if n := len(c.spareStripes); n != 0 {
+			e := c.spareStripes[n-1]
+			c.spareStripes = c.spareStripes[:n-1]
+			return e
+		}
+	}
+	return new(compactStripeHeaderCacheEntry)
+}
+
+func (c *PageCache) returnStripe(e *compactStripeHeaderCacheEntry) {
+	c.spareStripeLock.Lock()
+	c.spareStripes = append(c.spareStripes, e)
+	c.spareStripeLock.Unlock()
+}
+
+// keepStripe publishes e for frame i, which the caller has pinned. The first
+// reader to publish wins. An entry of an earlier epoch, left by a reset that
+// failed, may still have readers, so it is replaced and not reused.
 func (c *PageCache) keepStripe(i int, e *compactStripeHeaderCacheEntry) {
 	slot := &c.stripeBlocks[i/frameBlockSize]
 	block := slot.Load()
@@ -147,12 +170,22 @@ func (c *PageCache) keepStripe(i int, e *compactStripeHeaderCacheEntry) {
 			block = slot.Load()
 		}
 	}
-	block[i%frameBlockSize].Store(e)
+	entry := &block[i%frameBlockSize]
+	old := entry.Load()
+	if old != nil && old.epoch == e.epoch || !entry.CompareAndSwap(old, e) {
+		c.returnStripe(e)
+	}
 }
 
+// dropStripe takes the entry off frame i. Only a pinned reader looks at an
+// entry, and the caller has drained the pins, so the next leaf can reuse it.
 func (c *PageCache) dropStripe(i int) {
-	if c.stripeAt(i) != nil {
-		c.keepStripe(i, nil)
+	if c.stripeAt(i) == nil {
+		return
+	}
+	block := c.stripeBlocks[i/frameBlockSize].Load()
+	if e := block[i%frameBlockSize].Swap(nil); e != nil {
+		c.returnStripe(e)
 	}
 }
 

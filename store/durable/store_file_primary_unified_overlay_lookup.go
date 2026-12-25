@@ -885,6 +885,7 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 			return primaryUnifiedOverlayBatchPrepared{}, storeio.ErrInvalidWrite
 		}
 		bucket.rows = rows
+		bucket.multiSlot = bucket.multiSlot || mutation.sharedSlot
 		if mutation.countDelta > 0 {
 			bucket.insertSlots[mutation.stableSlot>>6] |=
 				uint64(1) << uint(mutation.stableSlot&63)
@@ -1029,6 +1030,9 @@ func (o *primaryUnifiedOverlay) publishBatch(
 			bucket.insertSlots[slot].Store(state.insertSlots[slot])
 		}
 		bucket.usedSlotsEpoch.Store(0)
+		if state.multiSlot {
+			bucket.multiSlot.Store(true)
+		}
 		bucket.scalarBase = state.scalarBase
 		bucket.scalarShape = state.scalarShape
 		bucket.scalarHole = state.scalarHole

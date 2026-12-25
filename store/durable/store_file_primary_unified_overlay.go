@@ -208,6 +208,11 @@ type primaryUnifiedOverlay struct {
 	directoryReady atomic.Bool
 	buckets        []primaryUnifiedOverlayBucket
 
+	// runs[:runCount] are the leaves whose waiting rows may need more than one
+	// leaf each. The next fold cuts them before it folds the rest.
+	runs     [maxRuns]storeio.BucketID
+	runCount int
+
 	// Writer-owned RAM-only split tracking for sync-journal multi-bucket
 	// overlay bursts. Flushed to disk before any checkpoint/snapshot/close.
 	ramSplits      []overlayRAMSplitTablet
@@ -254,10 +259,12 @@ type primaryUnifiedOverlayBatchMutation struct {
 	stableSlot      uint8
 	fixedLeafBytes  uint32
 	reservationWide bool
-	scalarPatch     storeio.CommonPrimaryUnifiedScalarPatch
-	scalarBase      storeio.PageRef
-	scalarShape     int
-	scalarHole      int
+	// sharedSlot marks a row whose stableSlot another key of the leaf may have.
+	sharedSlot  bool
+	scalarPatch storeio.CommonPrimaryUnifiedScalarPatch
+	scalarBase  storeio.PageRef
+	scalarShape int
+	scalarHole  int
 }
 
 type primaryUnifiedOverlayBatchRecord struct {
@@ -290,6 +297,7 @@ type primaryUnifiedOverlayBatchBucket struct {
 	waitingDelta     int64
 	insertSlots      [4]uint64
 	newBucket        bool
+	multiSlot        bool
 	scalarBase       storeio.PageRef
 	scalarShape      uint16
 	scalarHole       uint16

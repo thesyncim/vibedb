@@ -220,6 +220,9 @@ func TestPrimaryBatchCompactWindowKeepsDeclaredSlotGeometry(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("seed wide rows: %v", err)
 			}
+			if err := collection.Flush(); err != nil {
+				t.Fatal(err)
+			}
 			if got := collection.primaryRouter.Load().Len(); got != 1 {
 				t.Fatalf("unindexed seed leaves = %d, want one wide leaf", got)
 			}

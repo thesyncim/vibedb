@@ -2102,7 +2102,7 @@ func (p *plan) tryRunFileAdaptiveIntGroups(
 	st.groups.ForEachInt64(st.forEach)
 	out := st.out
 	if len(p.order) > 0 {
-		if p.order[0].dir == Desc || p.order[0].dir == DescNullsLast {
+		if p.order[0].dir.descending() {
 			slices.SortFunc(out, compareFastIntGroupDesc)
 		} else {
 			slices.SortFunc(out, compareFastIntGroupAsc)

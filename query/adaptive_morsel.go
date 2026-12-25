@@ -73,7 +73,10 @@ type EddiesSnapshot struct {
 type eddiesWindowStat struct {
 	evalRows uint64
 	passRows uint64
-	evalNs   int64
+	// The cheapest morsel of the window. A sum would charge a predicate for the
+	// time its goroutine was descheduled.
+	bestNs   int64
+	bestRows int64
 }
 
 type eddiesCumStat struct {
@@ -245,7 +248,9 @@ func (ef *EddiesFilter) EvalMorsel(batch *EddiesBatch, outSel []uint16) int {
 		}
 		ef.win[pi].evalRows += uint64(curLen)
 		ef.win[pi].passRows += uint64(nextLen)
-		ef.win[pi].evalNs += dt
+		if w := &ef.win[pi]; w.bestRows == 0 || dt*w.bestRows < w.bestNs*int64(curLen) {
+			w.bestNs, w.bestRows = dt, int64(curLen)
+		}
 		ef.cum[pi].evalRows += uint64(curLen)
 		ef.cum[pi].passRows += uint64(nextLen)
 
@@ -318,7 +323,7 @@ func (ef *EddiesFilter) reorder() {
 		if w.evalRows > 0 {
 			// Laplace-smoothed selectivity prevents zero-variance lock-in.
 			wsel := float64(w.passRows+1) / float64(w.evalRows+2)
-			wcost := float64(w.evalNs) / float64(w.evalRows)
+			wcost := float64(w.bestNs) / float64(w.bestRows)
 			if wcost < 0.05 {
 				wcost = 0.05
 			}

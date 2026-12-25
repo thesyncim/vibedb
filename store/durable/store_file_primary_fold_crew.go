@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -216,6 +217,8 @@ func (c *Table) encodeFoldedPrimaryLeaf(
 		)
 	}
 	if c.overlay().pendingBucket(bucket) {
+		_, waiting := c.overlay().pendingBucketDeltas(bucket)
+		records = slices.Grow(records, max(waiting, 0))
 		records, err = c.overlay().applyBucket(records, bucket, generation)
 		if err != nil {
 			return primaryFoldedLeaf{}, fmt.Errorf(
@@ -223,7 +226,7 @@ func (c *Table) encodeFoldedPrimaryLeaf(
 			)
 		}
 		if !primarySlotGeometryMaintained(visible.root) &&
-			stripe.Len() >= storeio.CommonPrimaryLeafWideSlots {
+			(stripe.Len() >= storeio.CommonPrimaryLeafWideSlots || c.overlay().bucketMultiSlot(bucket)) {
 			// Overlay inserts on an unindexed >=256-row leaf carry
 			// overlay-local 8-bit slots that are independent of
 			// base posting slots. Clear slots before re-encoding so

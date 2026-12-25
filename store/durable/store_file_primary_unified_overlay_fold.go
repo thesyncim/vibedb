@@ -153,6 +153,10 @@ func (o *primaryUnifiedOverlay) applyBucket(
 	return records, nil
 }
 
+// errPrimaryOverlayShared reports a leaf with more waiting rows than slots to a
+// caller with room for one row per slot.
+var errPrimaryOverlayShared = fmt.Errorf("%w: more waiting rows than slots", storeio.ErrCommonPrimaryLeafCorrupt)
+
 // latestBucketRecordsUnordered collects the newest visible overlay record per
 // stable slot for one bucket. Its compact output is in slot order, not lexical
 // order. A stable slot belongs to one key throughout an overlay window, so the
@@ -204,6 +208,7 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 		}
 		return len(out), nil
 	}
+	first := head
 	records := o.records
 	recordsLen := uint32(len(records))
 	arena := o.arena
@@ -275,15 +280,6 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 		bit := uint64(1) << uint(slot&63)
 		if seenSlots[word]&bit != 0 {
 			other := &records[dst[slot]]
-			// A same-generation bucket chain is valid only for distinct final
-			// keys from one checkpoint batch. prepareBatch rejects duplicate
-			// keys, so seeing the same stable slot again at that generation
-			// cannot be a legitimate batch and must fail closed. This also keeps
-			// an older record whose generation was forged forward from being
-			// silently coalesced with the newer record below.
-			if record.generation == other.generation {
-				return 0, storeio.ErrCommonPrimaryLeafCorrupt
-			}
 			otherEnd := uint64(other.keyOffset) + uint64(other.keyLen)
 			if other.keyLen == 0 || otherEnd > used64 {
 				return 0, storeio.ErrCommonPrimaryLeafCorrupt
@@ -292,6 +288,26 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 				arena[record.keyOffset:uint32(keyEnd):uint32(keyEnd)],
 				arena[other.keyOffset:uint32(otherEnd):uint32(otherEnd)],
 			) {
+				// Two keys share the slot of a leaf with more waiting rows than
+				// slots. Its bucket says so only until the next fold.
+				out, err := o.appendLatestBucketRecordsMultiSlotFromHead(
+					dst[:0], bucket, first, afterGeneration, generation,
+				)
+				if err != nil {
+					return 0, err
+				}
+				if len(out) > len(dst) {
+					return 0, errPrimaryOverlayShared
+				}
+				return len(out), nil
+			}
+			// A same-generation bucket chain is valid only for distinct final
+			// keys from one checkpoint batch. prepareBatch rejects duplicate
+			// keys, so seeing the same stable slot again at that generation
+			// cannot be a legitimate batch and must fail closed. This also keeps
+			// an older record whose generation was forged forward from being
+			// silently coalesced with the newer record above.
+			if record.generation == other.generation {
 				return 0, storeio.ErrCommonPrimaryLeafCorrupt
 			}
 			continue
@@ -431,10 +447,11 @@ func (o *primaryUnifiedOverlay) appendLatestBucketRecordsUnorderedFromHead(
 		n, err := o.latestBucketRecordsUnorderedFromHead(
 			&stack, bucket, head, afterGeneration, generation,
 		)
-		if err != nil {
+		if err == nil {
+			return append(dst[:0], stack[:n]...), nil
+		} else if err != errPrimaryOverlayShared {
 			return dst[:0], err
 		}
-		return append(dst[:0], stack[:n]...), nil
 	}
 	return o.appendLatestBucketRecordsMultiSlotFromHead(
 		dst, bucket, head, afterGeneration, generation,

@@ -110,14 +110,21 @@ func (w *foldPlacementWorkload) load(t *testing.T, coll *Table) {
 func (w *foldPlacementWorkload) split(t *testing.T, coll *Table) {
 	t.Helper()
 	before := coll.Stats().PrimaryLeafSplits
-	rows := make([]foldPlacementRow, 0, 330)
-	for i := range 330 {
-		rows = append(rows, w.row(foldPlacementKeySpace/2, uint32(i)))
+	// Rows for a full leaf wait in memory, so it splits when the window fills.
+	const batch, most = 330, 330 * 32
+	rows := make([]foldPlacementRow, 0, batch)
+	for next := uint32(0); next < most; {
+		rows = rows[:0]
+		for range batch {
+			rows = append(rows, w.row(foldPlacementKeySpace/2, next))
+			next++
+		}
+		w.put(t, coll, rows)
+		if coll.Stats().PrimaryLeafSplits != before {
+			return
+		}
 	}
-	w.put(t, coll, rows)
-	if coll.Stats().PrimaryLeafSplits == before {
-		t.Fatal("the split trigger did not split a leaf")
-	}
+	t.Fatal("the split trigger did not split a leaf")
 }
 
 func (w *foldPlacementWorkload) verify(t *testing.T, coll *Table) {

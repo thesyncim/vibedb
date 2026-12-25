@@ -763,8 +763,9 @@ func TestPrimaryUnifiedOverlayLatestBucketRecordsFailsClosed(t *testing.T) {
 		}
 		var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
 		count, err := overlay.latestBucketRecords(&indexes, bucket, 2)
-		if count != 0 || !errors.Is(err, storeio.ErrCommonPrimaryLeafCorrupt) {
-			t.Fatalf("same-slot mismatch = %d,%v, want 0,corrupt", count, err)
+		// A leaf may have more waiting rows than slots, so its rows share them.
+		if count != 2 || err != nil {
+			t.Fatalf("two keys of one slot = %d,%v, want both", count, err)
 		}
 	})
 

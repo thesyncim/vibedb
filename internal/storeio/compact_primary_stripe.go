@@ -1059,6 +1059,19 @@ func EncodeBestCompactPrimaryStripeWithDict(
 	return encodeSmallestCompactPrimaryStripe(dst, header, payload)
 }
 
+// SealPlannedCompactPrimaryStripe writes the page of a leaf from the payload
+// that PrimaryValueLeafWindowPlanner.PlanUnplaced built for its rows. A leaf
+// within the slot geometry needs its slots placed, so its rows have to be
+// encoded again.
+func SealPlannedCompactPrimaryStripe(
+	dst []byte, header CommonPrimaryLeafHeader, payload []byte, rows int,
+) ([]byte, error) {
+	if rows <= CommonPrimaryLeafWideSlots || len(payload) == 0 {
+		return nil, fmt.Errorf("%w: planned leaf rows", ErrInvalidWrite)
+	}
+	return encodeSmallestCompactPrimaryStripe(dst, header, payload)
+}
+
 // encodeSmallestCompactPrimaryStripe seals payload in its smallest extent class.
 func encodeSmallestCompactPrimaryStripe(
 	dst []byte, header CommonPrimaryLeafHeader, payload []byte,
@@ -2265,7 +2278,7 @@ func (e *compactStripeHeaderCacheEntry) materializeInto(
 	}
 }
 
-func buildCompactStripeHeaderCacheEntry(
+func (c *PageCache) buildCompactStripeHeaderCacheEntry(
 	epoch uint64,
 	payload []byte,
 	pageHeader PageHeader,
@@ -2298,7 +2311,8 @@ func buildCompactStripeHeaderCacheEntry(
 			return nil, false
 		}
 	}
-	e := &compactStripeHeaderCacheEntry{
+	e := c.takeStripe()
+	*e = compactStripeHeaderCacheEntry{
 		epoch:        epoch,
 		storeID:      storeID,
 		logicalID:    pageHeader.LogicalID,
@@ -2389,7 +2403,7 @@ func (l *PageLease) CompactPrimaryStripe(storeID [16]byte, bucket BucketID) (Com
 		// The first reader of these bytes. A second one makes the header worth
 		// keeping.
 		frame.flags.Or(pageCacheFrameCompactKeyChecked)
-	} else if e, ok := buildCompactStripeHeaderCacheEntry(epoch, payload, header, storeID, bucket, &v); ok {
+	} else if e, ok := l.cache.buildCompactStripeHeaderCacheEntry(epoch, payload, header, storeID, bucket, &v); ok {
 		l.cache.keepStripe(l.frame, e)
 	}
 	return v, true
