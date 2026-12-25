@@ -833,6 +833,9 @@ func (c *Table) publishMultiBucketRAMSplitGateHeld(staged stagedPrimaryBatch) {
 // durable storage via restampPrimaryLeaf (content-equivalent, zero slot
 // changes, zero changes to pending overlay buckets), clears ramSplits, and
 // then folds any remaining pending overlay buckets cleanly to disk.
+// ramSplitTabletFlushedHook lets a test copy the files between two tablets.
+var ramSplitTabletFlushedHook func()
+
 func (c *Table) flushOverlayRAMSplitsLocked() error {
 	overlay := c.overlay()
 	if overlay == nil || !overlay.ramSplitActive.Load() || len(overlay.ramSplits) == 0 {
@@ -848,9 +851,11 @@ func (c *Table) flushOverlayRAMSplitsLocked() error {
 	c.deferTopologyRecycle = deferRecycle
 	defer func() { c.deferTopologyRecycle = false }()
 
-	// Each tablet is one structural generation. The recovery journal keeps its
-	// base until the last one is durable, so a crash in between replays every
-	// row on top of whichever tablets already reached the root.
+	// Each tablet is one structural generation, whose root misses the rows of
+	// other leaves that still wait in the overlay, while the index pages have
+	// them. So only the root after the last fold reaches the file.
+	c.ramSplitFlushing = deferRecycle
+	defer func() { c.ramSplitFlushing = false }()
 	for len(overlay.ramSplits) != 0 {
 		last := len(overlay.ramSplits) - 1
 		if err := c.flushRAMSplitTabletLocked(&overlay.ramSplits[last]); err != nil {
@@ -858,6 +863,9 @@ func (c *Table) flushOverlayRAMSplitsLocked() error {
 		}
 		overlay.ramSplits[last] = overlayRAMSplitTablet{}
 		overlay.ramSplits = overlay.ramSplits[:last]
+		if ramSplitTabletFlushedHook != nil {
+			ramSplitTabletFlushedHook()
+		}
 	}
 	overlay.ramSplitActive.Store(false)
 	overlay.ramSplitLeaves = nil
@@ -886,6 +894,10 @@ func (c *Table) flushOverlayRAMSplitsLocked() error {
 		c.endReaderFence()
 		c.snapshotGate.Unlock()
 		if err := c.flushPendingForStructural(); err != nil {
+			return err
+		}
+	} else if deferRecycle {
+		if err := c.flushPublishedPhysicalLocked(); err != nil {
 			return err
 		}
 	}
