@@ -31,6 +31,8 @@ type walRingBatchWaiter struct {
 	rem   atomic.Int32
 	done  chan struct{}
 	slots []*walRingSlot
+	// nextWake links the waiters one leader is about to wake.
+	nextWake *walRingBatchWaiter
 }
 
 var walRingBatchWaiterPool = sync.Pool{
@@ -63,6 +65,7 @@ type walRingSlot struct {
 	err         error
 	done        chan struct{}
 	batchWaiter *walRingBatchWaiter
+	nextWake    *walRingSlot // links the slots one leader is about to wake
 	promoted    bool
 	poolIdx     int8 // >=0 belongs to walRing.slots[poolIdx], -1 came from walRingSlotPool
 }
@@ -88,8 +91,6 @@ type walRing struct {
 	queue         []*walRingSlot
 	group         [walRingMaxBatch]*walRingSlot
 	sortOrder     [walRingMaxBatch]int
-	wakeWaiters   [walRingMaxBatch]*walRingBatchWaiter
-	wakeSlots     [walRingMaxBatch]*walRingSlot
 }
 
 var (
@@ -467,6 +468,10 @@ func (c *Table) applyTypedInsertBatchDirectLocked(entries []TypedInsertEntry, ou
 	return true
 }
 
+// walRingBeforeWakeHook lets a test hold a leader between giving up leadership
+// and waking its batch.
+var walRingBeforeWakeHook func()
+
 func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 	for {
 		if prev := int(ring.lastBatchSize.Load()); prev >= 2 {
@@ -501,9 +506,12 @@ func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 		}
 
 		// Collect wake targets under ring.mu, then signal channels outside the
-		// lock so pthread_cond_signal / goready never holds ring.mu.
-		nWakeW := 0
-		nWakeS := 0
+		// lock so pthread_cond_signal / goready never holds ring.mu. The lists
+		// are linked through their members, not stored on ring: once running is
+		// false, another leader can finish a whole batch before this one has
+		// signalled its own.
+		var wakeWaiters *walRingBatchWaiter
+		var wakeSlots *walRingSlot
 		var nextSlot *walRingSlot
 		var promotedSlot *walRingSlot
 		ring.mu.Lock()
@@ -512,12 +520,10 @@ func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 			ring.group[i] = nil
 			if bw := s.batchWaiter; bw != nil {
 				if bw.rem.Add(-1) == 0 {
-					ring.wakeWaiters[nWakeW] = bw
-					nWakeW++
+					bw.nextWake, wakeWaiters = wakeWaiters, bw
 				}
 			} else if i >= 1 {
-				ring.wakeSlots[nWakeS] = s
-				nWakeS++
+				s.nextWake, wakeSlots = wakeSlots, s
 			}
 		}
 		if len(ring.queue) > 0 {
@@ -550,15 +556,21 @@ func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 			}
 		}
 		ring.mu.Unlock()
-		for i := range nWakeW {
-			bw := ring.wakeWaiters[i]
-			ring.wakeWaiters[i] = nil
-			bw.done <- struct{}{}
+		if hook := walRingBeforeWakeHook; hook != nil {
+			hook()
 		}
-		for i := range nWakeS {
-			s := ring.wakeSlots[i]
-			ring.wakeSlots[i] = nil
+		// A woken member can be reused at once, so unlink it before signalling.
+		for bw := wakeWaiters; bw != nil; {
+			next := bw.nextWake
+			bw.nextWake = nil
+			bw.done <- struct{}{}
+			bw = next
+		}
+		for s := wakeSlots; s != nil; {
+			next := s.nextWake
+			s.nextWake = nil
 			s.done <- struct{}{}
+			s = next
 		}
 		if promotedSlot != nil {
 			promotedSlot.done <- struct{}{}
