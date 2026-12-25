@@ -852,7 +852,7 @@ func (v *CompactPrimaryStripeView) ProjectPointFields(
 		len(projKeys) > len(dst) || len(projKeys) > maxCompactPointCols {
 		return CompactPointValue{}, false, false
 	}
-	if v.shapeCount > 1 || v.hasUnion {
+	if v.shapeCount > 1 || v.hasUnion || len(v.overflow) != 0 {
 		return v.projectPointFieldsMultiShape(rank, whereKey, projKeys, dst, sc)
 	}
 	entry, ok := v.shapeEntry(0)
@@ -979,7 +979,7 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 ) (whereVal CompactPointValue, whereFound, supported bool) {
 	shape := 0
 	shapeRow := rank
-	if v.shapeCount > 1 {
+	if v.shapeCount > 1 || len(v.overflow) != 0 {
 		shape = v.rowShape(rank)
 		if shape < 0 || shape >= v.shapeCount {
 			return CompactPointValue{}, false, false
@@ -1148,7 +1148,7 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 				}
 				val, decOK = decodeCompactPointCellVCC1(stream, h, shapeRow, &vccRefs, sc)
 			} else {
-				val, decOK = decodeCompactPointCell(stream, shapeRow, sc)
+				val, decOK = decodeCompactPointCell(stream, stream.shapeCoordinate(rank, shapeRow), sc)
 			}
 			if !decOK {
 				return CompactPointValue{}, false, false

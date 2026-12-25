@@ -235,8 +235,9 @@ func (v *CompactPrimaryStripeView) ExtractMaskColumnsSkipKeys(
 	}
 
 	// Step 2: Determine (shape, ordinal) for each selected row. Single-shape
-	// leaves skip shape-code walking entirely (ordinal == rank).
-	if v.shapeCount == 1 {
+	// leaves without rows stored out of line skip shape-code walking entirely
+	// (ordinal == rank).
+	if v.shapeCount == 1 && len(v.overflow) == 0 {
 		if v.hasUnion && v.isUnionShape(0) {
 			sc.rowCount = 0
 			return 0, false, nil

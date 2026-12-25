@@ -237,14 +237,10 @@ func collectInplaceScalarPatchWrite(
 	if !found || stripe.IsOverflow(rank) {
 		return writes, true, false
 	}
-	var shape, ordinal int
-	if stripe.shapeCount == 1 {
-		shape = 0
-		ordinal = rank
-	} else {
-		shape = stripe.rowShape(rank)
-		ordinal = stripe.shapeOrdinal(rank, shape)
-	}
+	// A row stored out of line has no place in its shape's columns, so even with
+	// one shape a row's ordinal can be below its rank.
+	shape := stripe.rowShape(rank)
+	ordinal := stripe.shapeOrdinal(rank, shape)
 	if shape < 0 || shape >= inplaceCacheMaxShapes {
 		return writes, false, false
 	}
@@ -256,10 +252,7 @@ func collectInplaceScalarPatchWrite(
 	if !hm.ok {
 		return writes, false, false
 	}
-	coord := ordinal
-	if stripe.shapeCount != 1 {
-		coord = hm.stream.shapeCoordinate(rank, ordinal)
-	}
+	coord := hm.stream.shapeCoordinate(rank, ordinal)
 	w, needsWrite, canPatch := computeInplaceColumnWrite(
 		&hm.stream, hm.dataOff, coord, value[start:end], valueBuf,
 	)
@@ -367,14 +360,8 @@ func collectInplaceColumnWrites(
 	if !found || stripe.IsOverflow(rank) {
 		return writes, false, nil
 	}
-	var shape, ordinal int
-	if stripe.shapeCount == 1 {
-		shape = 0
-		ordinal = rank
-	} else {
-		shape = stripe.rowShape(rank)
-		ordinal = stripe.shapeOrdinal(rank, shape)
-	}
+	shape := stripe.rowShape(rank)
+	ordinal := stripe.shapeOrdinal(rank, shape)
 	entry, entryOK := stripe.shapeEntry(shape)
 	if !entryOK || ordinal < 0 || ordinal >= entry.rows {
 		return writes, false, nil
@@ -452,10 +439,7 @@ func collectInplaceColumnWrites(
 		if !stream.matchesShapeRows(entry.rows, stripe.rows) {
 			return writes, false, nil
 		}
-		coord := ordinal
-		if stripe.shapeCount != 1 {
-			coord = stream.shapeCoordinate(rank, ordinal)
-		}
+		coord := stream.shapeCoordinate(rank, ordinal)
 		newValue := canonical.canonical[span.Start:span.End]
 		isRefHole := hasVCC1Flag && hole < vccMaxRefHoles && refUsedMask&(1<<uint(hole)) != 0
 		if isRefHole {
