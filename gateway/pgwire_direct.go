@@ -59,6 +59,11 @@ func (p *postgresStatement) WriteDirectPGv3(
 	if p.tree != nil && p.tree.LockMode != sqlast.RowLockNone {
 		return dst, 0, false, nil
 	}
+	if s.backend.DistributedTxn != nil && s.backend.Write == nil {
+		// Rows live in the distributed transaction store, which only QueryInto
+		// reads.
+		return dst, 0, false, nil
+	}
 	width := len(colOIDs)
 	if width == 0 || width > 1664 {
 		return dst, 0, false, nil

@@ -483,7 +483,7 @@ func TestPrimaryBatchIndexedTailPointBarrier(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		for start := 0; start < 576; start += 64 {
+		for start := 0; start < 256; start += 64 {
 			appendBatch(start)
 		}
 		// Full scans require the public Snapshot barrier to bind the rooted
@@ -493,20 +493,20 @@ func TestPrimaryBatchIndexedTailPointBarrier(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer held.Close()
-		for start := 576; start < 1088; start += 64 {
+		for start := 256; start < 576; start += 64 {
 			appendBatch(start)
 		}
 		if table.primaryTailSplit == nil {
 			t.Fatal("missing tail")
 		}
-		key := indexedSplitKey(553)
+		key := indexedSplitKey(500)
 		if remove {
 			if deleted, err := table.Delete(key); err != nil || !deleted {
 				t.Fatalf("delete %v %v", deleted, err)
 			}
 			delete(ref, string(key))
 		} else {
-			if _, err := table.Put(key, indexedSplitDoc(553)); err != nil {
+			if _, err := table.Put(key, indexedSplitDoc(500)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -514,12 +514,50 @@ func TestPrimaryBatchIndexedTailPointBarrier(t *testing.T) {
 			t.Fatal("point mutation did not fold tail")
 		}
 		var count int
-		if err := held.RangeRaw(func(k, v []byte) error { count++; return nil }); err != nil || count != 576 {
+		if err := held.RangeRaw(func(k, v []byte) error { count++; return nil }); err != nil || count != 256 {
 			t.Fatalf("held count=%d err=%v", count, err)
 		}
 		if err := held.Close(); err != nil {
 			t.Fatal(err)
 		}
 		assertIndexedSplitState(t, table, indexedSplitKinds[0], ref, "point barrier")
+	}
+}
+
+// Leaves split in RAM have no path from the file's root. When a later batch
+// cannot split in RAM again, it must write the pending splits out before it
+// takes the copy-on-write path.
+func TestIndexedRAMSplitsSurviveLongAppend(t *testing.T) {
+	for _, hold := range []bool{false, true} {
+		options := primaryLargeTopologyOptions(64)
+		options.Indexes = []store.IndexDefinition{{Name: "tag", Paths: []string{"/tag"}}}
+		table, _ := openBatchTable(t, options)
+		ref := map[string]string{}
+		var ids [64]int
+		split := false
+		for start := 0; start < 6400; start += len(ids) {
+			if start == 576 {
+				held, err := table.Snapshot()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if hold {
+					defer held.Close()
+				} else if err := held.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := range ids {
+				ids[i] = start + i
+			}
+			if err := putIndexedSplitBatch(table, ids[:], ref); err != nil {
+				t.Fatalf("hold=%v batch %d: %v", hold, start, err)
+			}
+			split = split || table.primaryUnifiedOverlay.ramSplitActive.Load()
+		}
+		if !split {
+			t.Fatal("no leaf was split in RAM")
+		}
+		assertIndexedSplitState(t, table, indexedSplitKinds[0], ref, "after long append")
 	}
 }

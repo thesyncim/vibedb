@@ -1261,7 +1261,8 @@ func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqld
 	if err := c.usable(ctx); err != nil {
 		return nil, true, err
 	}
-	if c.open {
+	// A temporary table shadows the permanent table of the same name.
+	if c.open || c.isTempName(spec.table) {
 		return nil, false, nil
 	}
 	if err := c.requireDirectWriteAllowed(); err != nil {

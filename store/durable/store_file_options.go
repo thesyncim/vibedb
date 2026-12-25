@@ -1269,17 +1269,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	}
 	var catalogSchema *storeio.PageCatalogSchema
 	if o.Table.Schema != nil {
-		definition := o.Table.Schema.Definition()
-		catalogSchema = &storeio.PageCatalogSchema{
-			Root:   uint16(definition.Root),
-			Fields: make([]storeio.PageCatalogSchemaField, len(definition.Fields)),
-		}
-		for i, field := range definition.Fields {
-			catalogSchema.Fields[i] = storeio.PageCatalogSchemaField{
-				Path: field.Path, Types: uint16(field.Types),
-				Required: field.Required,
-			}
-		}
+		catalogSchema = pageCatalogSchema(o.Table.Schema.Definition())
 		if schemaErr := validateFilePageCatalogSchema(catalogSchema); schemaErr != nil {
 			return normalizedFileStoreOptions{}, fmt.Errorf(
 				"%w: %v", store.ErrSchemaDefinition, schemaErr,
@@ -1838,6 +1828,20 @@ func compilePageCatalogExactIndexes(
 // boundary where a valid in-memory schema enters the narrower durable format.
 // It mirrors the schema-only byte bounds without constructing and immediately
 // discarding a second canonical image during Open.
+func pageCatalogSchema(definition store.SchemaDefinition) *storeio.PageCatalogSchema {
+	schema := &storeio.PageCatalogSchema{
+		Root:   uint16(definition.Root),
+		Fields: make([]storeio.PageCatalogSchemaField, len(definition.Fields)),
+	}
+	for i, field := range definition.Fields {
+		schema.Fields[i] = storeio.PageCatalogSchemaField{
+			Path: field.Path, Types: uint16(field.Types),
+			Required: field.Required,
+		}
+	}
+	return schema
+}
+
 func validateFilePageCatalogSchema(schema *storeio.PageCatalogSchema) error {
 	if schema == nil {
 		return nil

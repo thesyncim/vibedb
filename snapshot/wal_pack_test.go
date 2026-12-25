@@ -125,7 +125,8 @@ func checkPackedCut(t *testing.T, random int) {
 			d = append(d, suffix...)
 		}
 	}
-	if total <= storeio.RecoveryJournalMaxCapacityBytes || (len(d) > storeio.MaxImageDelta) != (random == 2) {
+	// Only random values keep their size in the journals: a repeated byte packs.
+	if (total > storeio.RecoveryJournalMaxCapacityBytes) != (random == 2) || (len(d) > storeio.MaxImageDelta) != (random == 2) {
 		t.Fatal("fixture did not cross limit", total, len(d))
 	}
 	if err := d.Finish(); err != nil || random < 0 && len(d) > 1<<20 {

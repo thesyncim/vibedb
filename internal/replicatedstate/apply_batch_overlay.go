@@ -431,9 +431,9 @@ func (o *logicalOverlay) appendRawTracked(
 		*physicalBaseReads++
 	}
 	if o.live != nil {
-		return o.live.AppendRaw(dst, key)
+		return o.live.AppendDocument(dst, key)
 	}
-	return o.base.AppendRaw(dst, key)
+	return o.base.AppendDocument(dst, key)
 }
 
 func (o *logicalOverlay) sorted(matching func(*logicalOverlayEntry) bool) []int {

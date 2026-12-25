@@ -2735,42 +2735,17 @@ func (d *database) materializeLocked(name string, documents []seedDocument) (*ta
 	options := durableOptions(t)
 	collection, err := durable.Create(file, options)
 	if err == nil {
-		var vrtSchema *durable.TypedTupleSchema
 		if !t.isColumnar() && !t.meta.isMaterializedView() && !t.meta.isUnpopulatedMatView() {
 			if s, ok := compileSQLTypedTupleSchema(t.meta); ok {
 				collection.SetTypedTupleSchema(s)
-				vrtSchema = s
 			}
 		}
 		switch {
 		case len(documents) == 0:
 		case t.isColumnar():
 			err = putColumnarSeeds(t, collection, documents)
-		case len(documents) == 1:
-			doc := documents[0].document
-			if vrtSchema != nil {
-				if enc, ok := encodeJSONDocToVRT1(nil, vrtSchema, doc); ok {
-					doc = enc
-				}
-			}
-			_, err = collection.Put([]byte(documents[0].key), doc)
 		default:
-			err = collection.Update(func(batch *durable.WriteBatch) error {
-				var vrtBuf []byte
-				for _, document := range documents {
-					doc := document.document
-					if vrtSchema != nil {
-						if enc, ok := encodeJSONDocToVRT1(vrtBuf[:0], vrtSchema, doc); ok {
-							vrtBuf = enc
-							doc = enc
-						}
-					}
-					if putErr := batch.Put([]byte(document.key), doc); putErr != nil {
-						return putErr
-					}
-				}
-				return nil
-			})
+			err = putSeedsAtomic(collection, documents)
 		}
 	}
 	if err != nil {

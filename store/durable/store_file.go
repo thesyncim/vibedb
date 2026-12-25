@@ -642,6 +642,7 @@ type tableTelemetry struct {
 	primaryOverlayMaterializationFailures atomic.Uint64
 	primaryOverlayFoldNS                  atomicStatsHistogram
 	primaryOverlayPressureFolds           atomic.Uint64
+	primaryExactRAMFolds                  atomic.Uint64 // exact overlays folded without touching rows or the file
 	primaryOverlaySnapshotFolds           atomic.Uint64
 	primaryOverlayBarrierFolds            atomic.Uint64
 	primaryOverlayCheckpointFolds         atomic.Uint64
@@ -742,6 +743,9 @@ type Table struct {
 	// package-internal Table composite literals).
 	tableHotRead
 	cache *storeio.PageCache
+	// typedTuples decodes, and unless derived from the table schema encodes,
+	// this table's binary rows.
+	typedTuples atomic.Pointer[TypedTupleSchema]
 	// primaryUnifiedOverlay is the bounded, generation-stamped mutable row
 	// window for compact VCS1 inline puts and tombstones. Its byte arena is carved out of
 	// Options.ResidentBytes; PageCache owns the remainder.

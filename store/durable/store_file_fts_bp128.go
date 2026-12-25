@@ -102,13 +102,35 @@ func BuildBP128TableIndex(c *Table, fieldPath string, cfg pgfts.Config) (*BP128T
 	builder := pgfts.NewBP128Builder(cfg)
 	keyOffs := make([]uint32, 1, 256)
 	var keyArena []byte
-	var parser tinRowParser
+	parser := tinRowParser{typed: c.TypedTupleSchema()}
+	typedCol := parser.typed.pathColumn(fieldPath)
+	var rowJSON []byte
 	var scratch []byte
 	_, err := c.RangeRawCurrentBuffer(scratch, func(key, value []byte) error {
 		keyArena = append(keyArena, key...)
 		keyOffs = append(keyOffs, uint32(len(keyArena)))
 		if !hasPtr {
+			if IsTypedTuple(value) {
+				var err error
+				rowJSON, err = AppendVRT1AsCanonicalJSON(rowJSON[:0], parser.typed, value)
+				if err != nil {
+					return err
+				}
+				value = rowJSON
+			}
 			builder.AddDocBytes(value)
+			return nil
+		}
+		if IsTypedTuple(value) {
+			text, ok, err := parser.typedText(value, typedCol)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				builder.AddTSVector(nil)
+				return nil
+			}
+			builder.AddDocBytes(byteview.Bytes(text))
 			return nil
 		}
 		doc, pErr := parser.parse(value)

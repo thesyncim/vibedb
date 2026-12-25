@@ -333,19 +333,9 @@ func validateUniquePostimages(
 				continue
 			}
 			if !oldLoaded {
-				raw, oldFound, err = snapshot.AppendRaw(raw[:0], byteview.Bytes(key))
+				raw, oldFound, err = snapshot.AppendDocument(raw[:0], byteview.Bytes(key))
 				if err != nil {
 					return err
-				}
-				if oldFound {
-					if vrtSchema := snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(raw) {
-						var dec []byte
-						dec, err = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, raw)
-						if err != nil {
-							return err
-						}
-						raw = append(raw[:0], dec...)
-					}
 				}
 				oldLoaded = true
 			}
@@ -448,20 +438,12 @@ func validateUniquePostimages(
 				return err
 			}
 			var found bool
-			raw, found, err = snapshot.AppendRaw(raw[:0], byteview.Bytes(key))
+			raw, found, err = snapshot.AppendDocument(raw[:0], byteview.Bytes(key))
 			if err != nil {
 				return err
 			}
 			if !found {
 				continue
-			}
-			if vrtSchema := snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(raw) {
-				var dec []byte
-				dec, err = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, raw)
-				if err != nil {
-					return err
-				}
-				raw = append(raw[:0], dec...)
 			}
 			tuple, present, tupleErr := appendUniqueTupleKey(tupleBuf[:0], raw, index)
 			if tupleErr != nil {
@@ -638,20 +620,12 @@ func validateUniquePostimagesSmall(
 			}
 			var found bool
 			var err error
-			raw, found, err = snapshot.AppendRaw(raw[:0], byteview.Bytes(key))
+			raw, found, err = snapshot.AppendDocument(raw[:0], byteview.Bytes(key))
 			if err != nil {
 				return err
 			}
 			if !found {
 				continue
-			}
-			if vrtSchema := snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(raw) {
-				var dec []byte
-				dec, err = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, raw)
-				if err != nil {
-					return err
-				}
-				raw = append(raw[:0], dec...)
 			}
 			tuple, present, tupleErr := appendUniqueTupleKey(tupleBuf[:0], raw, index)
 			if tupleErr != nil {

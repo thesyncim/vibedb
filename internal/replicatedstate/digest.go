@@ -253,7 +253,7 @@ func canonicalImageDigest(
 	})
 	next := 0
 	if snapshot != nil {
-		err := snapshot.RangeRaw(func(key, value []byte) error {
+		err := snapshot.RangeDocuments(func(key, value []byte) error {
 			for next < len(ordered) && bytes.Compare(ordered[next].key, key) < 0 {
 				if !ordered[next].isDelete() {
 					if err := h.add(ordered[next].key, ordered[next].value); err != nil {

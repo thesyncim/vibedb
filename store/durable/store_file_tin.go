@@ -720,9 +720,16 @@ func tinDefSpecsEqual(a, b []tinDefSpec) bool {
 	return true
 }
 
+// tinRowParser reads the indexed text of one row at a time. typed is the binary
+// row layout of the table, nil when it stores only JSON. The zero value reads
+// JSON rows.
 type tinRowParser struct {
 	entries []vibejson.IndexEntry
 	textBuf []byte
+	typed   *TypedTupleSchema
+	// cols holds the binary column of each path in colPaths, -1 when absent.
+	cols     []int
+	colPaths []tinDefSpec
 }
 
 func (p *tinRowParser) parse(value []byte) (vibejson.Index, error) {
@@ -739,6 +746,30 @@ func (p *tinRowParser) parse(value []byte) (vibejson.Index, error) {
 		idx, err = vibejson.BuildIndex(value, p.entries)
 	}
 	return idx, err
+}
+
+// typedText returns the text of column col of a binary row without copying it.
+// ok is false for an absent, NULL or non-text column. The layouts SQL tables
+// use hold every string, UUIDs included, as text.
+func (p *tinRowParser) typedText(value []byte, col int) (string, bool, error) {
+	if p.typed == nil {
+		return "", false, fmt.Errorf("%w: binary row in a table without a binary layout", ErrTypedTupleSchema)
+	}
+	if col < 0 || p.typed.cols[col].kind != TypedColText {
+		return "", false, nil
+	}
+	text, null, err := ReadTypedText(p.typed, value, col)
+	return byteview.String(text), err == nil && !null, err
+}
+
+func (p *tinRowParser) bindColumns(paths []tinDefSpec) {
+	if len(p.colPaths) == len(paths) && (len(paths) == 0 || &p.colPaths[0] == &paths[0]) {
+		return
+	}
+	p.colPaths, p.cols = paths, p.cols[:0]
+	for _, path := range paths {
+		p.cols = append(p.cols, p.typed.pathColumn(path.path))
+	}
 }
 
 func (p *tinRowParser) nodeText(node vibejson.Node) (string, bool) {
@@ -785,7 +816,7 @@ func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, er
 			return nil, err
 		}
 	}
-	var parser tinRowParser
+	parser := tinRowParser{typed: snap.TypedTupleSchema()}
 	var keyArena []byte
 	ordinal := uint64(0)
 	err := snap.RangeRaw(func(key, value []byte) error {
@@ -811,28 +842,11 @@ func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, er
 			keyArena = append(keyArena, key...)
 			build.keys = append(build.keys, keyArena[start:len(keyArena):len(keyArena)])
 		}
-		doc, err := parser.parse(value)
-		if err != nil {
-			return fmt.Errorf("vibedb: tin build parses document: %v", err)
-		}
-		for i, path := range paths {
-			cell, found, err := doc.PointerCompiled(path.pointer)
-			if err != nil {
-				return fmt.Errorf(
-					"vibedb: tin build resolves tin index %q: %v",
-					path.name, err,
-				)
+		return parser.rowTexts(paths, value, func(i int, text string, ok bool) {
+			if ok {
+				idxSlice[i].Add(docID, text)
 			}
-			if !found {
-				continue
-			}
-			text, ok := parser.nodeText(cell)
-			if !ok {
-				continue
-			}
-			idxSlice[i].Add(docID, text)
-		}
-		return nil
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -926,9 +940,9 @@ func buildTinSnapshotIncremental(
 		}, file), true, nil
 	}
 	if base.diskBacked() {
-		return applyTinDiffLayered(base, paths, generation, diff)
+		return applyTinDiffLayered(snap.TypedTupleSchema(), base, paths, generation, diff)
 	}
-	return applyTinDiffHeap(base, paths, generation, diff)
+	return applyTinDiffHeap(snap.TypedTupleSchema(), base, paths, generation, diff)
 }
 
 // tinUpdatedRow is one live row of a changed leaf.
@@ -1456,6 +1470,17 @@ func (t *tinOrdinalTable) applyKeys(
 // rowTexts resolves one row's text per declared path (ok false where the
 // path is absent or not text), the shared tin row contract.
 func (p *tinRowParser) rowTexts(paths []tinDefSpec, value []byte, fn func(i int, text string, ok bool)) error {
+	if IsTypedTuple(value) {
+		p.bindColumns(paths)
+		for i := range paths {
+			text, ok, err := p.typedText(value, p.cols[i])
+			if err != nil {
+				return fmt.Errorf("vibedb: tin build reads row: %w", err)
+			}
+			fn(i, text, ok)
+		}
+		return nil
+	}
 	doc, err := p.parse(value)
 	if err != nil {
 		return fmt.Errorf("vibedb: tin build parses document: %v", err)
@@ -1483,6 +1508,7 @@ func (p *tinRowParser) rowTexts(paths []tinDefSpec, value []byte, fn func(i int,
 // every untouched sealed list), vanished keys removed, changed rows
 // re-added.
 func applyTinDiffHeap(
+	typed *TypedTupleSchema,
 	base *tinSnapshotBuild,
 	paths []tinDefSpec,
 	generation uint64,
@@ -1499,7 +1525,7 @@ func applyTinDiffHeap(
 		indexes[p.name] = idxSlice[i]
 	}
 	t := copyTinOrdinals(base)
-	var parser tinRowParser
+	parser := tinRowParser{typed: typed}
 	err := t.applyKeys(base, diff,
 		func(ord uint64) {
 			for _, ix := range idxSlice {
@@ -1632,6 +1658,7 @@ func (b *tinSnapshotBuild) compactionRows() int {
 // the live view and a key in a changed leaf was necessarily in a changed
 // or removed bucket of base (its old ordinal is found and killed there).
 func applyTinDiffLayered(
+	typed *TypedTupleSchema,
 	base *tinSnapshotBuild,
 	paths []tinDefSpec,
 	generation uint64,
@@ -1659,7 +1686,7 @@ func applyTinDiffLayered(
 		tin.TombstoneLayers(dead, lays, tin.DocID(ord))
 	}
 	t := copyTinOrdinals(base)
-	var parser tinRowParser
+	parser := tinRowParser{typed: typed}
 	err := t.applyKeys(base, diff, kill,
 		func(row *tinUpdatedRow, ord uint64, existed bool) error {
 			if existed {

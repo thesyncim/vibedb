@@ -181,7 +181,7 @@ func (cut *AsOfReadCut) AppendRaw(
 			return append(dst, record.before...), true, nil
 		}
 	}
-	return snapshot.AppendRaw(dst, key)
+	return snapshot.AppendDocument(dst, key)
 }
 
 // OwnsAsOfReadCut prevents binding an as-of cut to a different SQL owner.

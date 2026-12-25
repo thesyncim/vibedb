@@ -435,9 +435,6 @@ func TestSmallStoreFootprintEdgeCases(t *testing.T) {
 		if err := col.Flush(); err != nil {
 			t.Fatalf("Flush grown: %v", err)
 		}
-		if got := col.state.Load().root.PrimaryRoot.Kind; got != storeio.PagePrimaryCatalog {
-			t.Fatalf("buffered grown PrimaryRoot.Kind = %v, want PagePrimaryCatalog", got)
-		}
 		if err := col.Close(); err != nil {
 			t.Fatalf("Close: %v", err)
 		}
@@ -451,6 +448,11 @@ func TestSmallStoreFootprintEdgeCases(t *testing.T) {
 		defer col2.Close()
 		if col2.Len() != 600 {
 			t.Fatalf("reopened Len = %d, want 600", col2.Len())
+		}
+		// Flush made the new rows durable in the journal; the root changes
+		// when their pages are written.
+		if got := col2.state.Load().root.PrimaryRoot.Kind; got != storeio.PagePrimaryCatalog {
+			t.Fatalf("buffered grown PrimaryRoot.Kind = %v, want PagePrimaryCatalog", got)
 		}
 	})
 

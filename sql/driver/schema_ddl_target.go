@@ -1087,7 +1087,7 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 		batch, batchBytes = batch[:0], 0
 		return nil
 	}
-	err := snapshot.RangeRaw(func(key, value []byte) error {
+	err := snapshot.RangeDocuments(func(key, value []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

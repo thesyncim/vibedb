@@ -366,7 +366,7 @@ func restoreApplyRows(collection *durable.Table, rows replicatedstate.SnapshotAr
 func restoreProjectionPrefix(collection *durable.Table, rows []replicatedstate.ProjectionRow) bool {
 	var foundRows uint64
 	for _, row := range rows {
-		value, found, err := collection.AppendRaw(nil, row.Key)
+		value, found, err := collection.AppendDocument(nil, row.Key)
 		if err != nil || found && !bytes.Equal(value, row.Value) {
 			return false
 		}

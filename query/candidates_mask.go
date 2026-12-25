@@ -95,7 +95,7 @@ func snapshotCandidateMasks[S store.IndexSource](p *plan, snapshot S, caps sourc
 	}
 	w.storeMaskUsed = 0
 	w.storeIndexProbes = 0
-	w.storeCoveredEqCount = 0
+	w.storeCoveredEqCols = w.storeCoveredEqCols[:0]
 	w.storeTopLevelAnd = p.where.kind == predAnd && !requireExact
 	if p.requiresSQLDomainScan() {
 		return nil, false, nil
@@ -1304,10 +1304,7 @@ func evalCompoundPlan[S store.IndexSource](
 		w.keepStoreMasks(compoundMasks)
 		if w.storeTopLevelAnd && plan.index.Kind == store.IndexExact && plan.index.State == store.IndexReady {
 			for k := range plan.prefixLen {
-				if w.storeCoveredEqCount < len(w.storeCoveredEqCols) {
-					w.storeCoveredEqCols[w.storeCoveredEqCount] = plan.index.Columns[k]
-					w.storeCoveredEqCount++
-				}
+				w.storeCoveredEqCols = append(w.storeCoveredEqCols, plan.index.Columns[k])
 			}
 		}
 		return compoundMasks, true, plan.fullExact && requireExact, nil
@@ -1349,10 +1346,7 @@ func evalCompoundPlan[S store.IndexSource](
 		w.keepStoreMasks(compoundMasks)
 		if w.storeTopLevelAnd && plan.index.Kind == store.IndexExact && plan.index.State == store.IndexReady {
 			for k := range plan.prefixLen {
-				if w.storeCoveredEqCount < len(w.storeCoveredEqCols) {
-					w.storeCoveredEqCols[w.storeCoveredEqCount] = plan.index.Columns[k]
-					w.storeCoveredEqCount++
-				}
+				w.storeCoveredEqCols = append(w.storeCoveredEqCols, plan.index.Columns[k])
 			}
 		}
 		return compoundMasks, true, plan.fullExact && requireExact, nil
@@ -1410,10 +1404,7 @@ func evalCompoundPlan[S store.IndexSource](
 			if k == plan.inPos {
 				continue
 			}
-			if w.storeCoveredEqCount < len(w.storeCoveredEqCols) {
-				w.storeCoveredEqCols[w.storeCoveredEqCount] = plan.index.Columns[k]
-				w.storeCoveredEqCount++
-			}
+			w.storeCoveredEqCols = append(w.storeCoveredEqCols, plan.index.Columns[k])
 		}
 	}
 	return acc, true, plan.fullExact && requireExact, nil

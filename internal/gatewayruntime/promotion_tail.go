@@ -20,6 +20,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/snapshot"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 // runPrivateTail runs before opening any public listener. Only the supervisor
@@ -45,7 +46,8 @@ func (r *Runtime) runPrivateTail() error {
 	digest := sha256.Sum256(tenant)
 	var window promotionbatch.Window
 	var targets []gateway.ReplicatedTransactionTarget
-	var timed []bool // per target: its rows carry statement times
+	var timed []bool                        // per target: its rows carry statement times
+	var layouts []*durable.TypedTupleSchema // per target: how its table stores binary rows
 	index := make(map[string]uint32)
 	job, err := dbimage.ReadJob(cfg.PromotionRoot)
 	if err != nil || !job.RaftTail || job.ID != cfg.PromotionJob || job.Phase != "prepared" || len(job.Images) == 0 {
@@ -83,6 +85,7 @@ func (r *Runtime) runPrivateTail() error {
 		}
 		index[file] = uint32(len(targets))
 		timed = append(timed, snap.TableReadsClock(profile.Table))
+		layouts = append(layouts, snap.TableRowSchema(profile.Table))
 		bits := spec.EffectiveBucketBits()
 		targets = append(targets, gateway.ReplicatedTransactionTarget{
 			Route: route, BucketBits: bits,
@@ -99,6 +102,7 @@ func (r *Runtime) runPrivateTail() error {
 		rand.Read(lane[:])
 		key := requestledger.RequestKey{Scope: requestledger.ScopeAuthenticated, TenantDigest: digest, Principal: requestledger.PrincipalID(digest[:16]), IssuerEpoch: 1, IssuerLane: lane}
 		var mutations []replication.Mutation
+		var documents []byte
 		return func(id uint32, rows []storeio.RecoveryBatchEntry) error {
 			target := targets[id]
 			var times *hlc.StatementTimes
@@ -110,8 +114,18 @@ func (r *Runtime) runPrivateTail() error {
 			for len(rows) > 0 {
 				n := min(len(rows), replicatedstate.MaxDistinctMutations)
 				size := 0
-				mutations = mutations[:0]
+				mutations, documents = mutations[:0], documents[:0]
 				for i, row := range rows[:n] {
+					// The journal holds rows as the local table stored them.
+					// Replicated mutations carry JSON.
+					if durable.IsTypedTuple(row.Value) {
+						start := len(documents)
+						var err error
+						if documents, err = durable.AppendRowDocument(documents, layouts[id], row.Value); err != nil {
+							return err
+						}
+						row.Value = documents[start:len(documents):len(documents)]
+					}
 					size += len(row.Key) + len(row.Value)
 					if i > 0 && size > 64<<10 {
 						n = i

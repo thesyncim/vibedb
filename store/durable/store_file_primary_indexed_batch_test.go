@@ -447,9 +447,11 @@ func TestFilePrimaryIndexedBatchExactOverlayPressureKeepsRowOverlay(t *testing.T
 			t.Fatalf("update %d dirtied primary leaves", i)
 		}
 	}
-	if coll.primaryOverlayPressureFolds.Load() == 0 &&
-		coll.automaticCheckpoints.Load() == 0 {
+	if coll.primaryExactRAMFolds.Load() == 0 {
 		t.Fatal("exact overlay pressure did not fold and retry overlay")
+	}
+	if !coll.primaryUnifiedOverlay.hasPending() {
+		t.Fatal("exact overlay pressure folded the row overlay")
 	}
 	want := fmt.Sprintf(`{"country":"c%d","i":0}`, updates)
 	got, found, err := coll.AppendRaw(nil, key)

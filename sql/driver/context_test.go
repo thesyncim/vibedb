@@ -383,8 +383,11 @@ func TestReadCommittedCanceledRefreshKeepsPriorCutAndClosesStaging(t *testing.T)
 	for name, state := range transaction.tables {
 		var document []byte
 		if err := state.snapshot.RangeRaw(func(_, raw []byte) error {
-			document = append(document[:0], raw...)
-			return nil
+			var err error
+			document, err = durable.AppendRowDocument(
+				document[:0], state.snapshot.TypedTupleSchema(), raw,
+			)
+			return err
 		}); err != nil {
 			t.Fatalf("active %s snapshot: %v", name, err)
 		}

@@ -185,7 +185,7 @@ func (p *Partitioner) PartitionSnapshot(
 	if !ok || user == nil {
 		return PartitionStats{}, ErrInvalidPartition
 	}
-	return p.partitionRows(snapshot.State(), user.RangeRaw, sinks, workspace)
+	return p.partitionRows(snapshot.State(), user.RangeDocuments, sinks, workspace)
 }
 
 func (p *Partitioner) partitionRows(

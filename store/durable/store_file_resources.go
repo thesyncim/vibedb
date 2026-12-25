@@ -387,6 +387,11 @@ func newTableResources(
 		primaryConcurrentContexts: concurrentContexts,
 		primaryConcurrentStripes:  concurrentStripes,
 	}
+	if options.pageCatalog != nil && !collection.isColumnar() {
+		if layout, ok := typedTupleSchemaFromCatalog(options.pageCatalog.Definition().Schema); ok {
+			collection.typedTuples.Store(layout)
+		}
+	}
 	if overlay := collection.primaryUnifiedOverlay; overlay != nil {
 		overlay.tableOwned = true
 	}

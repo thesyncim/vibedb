@@ -574,6 +574,16 @@ func (s *Snapshot) AppendRaw(dst []byte, key []byte) ([]byte, bool, error) {
 	return s.collection.appendRawAtState(dst, key, s.state)
 }
 
+// AppendDocument is AppendRaw for readers of JSON: a binary row is appended in
+// its JSON form. It does not allocate once dst is large enough.
+func (s *Snapshot) AppendDocument(dst []byte, key []byte) ([]byte, bool, error) {
+	if s == nil || s.collection == nil || s.state == nil {
+		return dst, false, ErrClosed
+	}
+	out, found, err := s.collection.appendRawAtState(dst, key, s.state)
+	return s.collection.decodeAppended(out, len(dst), found, err)
+}
+
 // ContainsKey reports whether key exists in this pinned snapshot without
 // copying or resolving its document payload. It follows the same validated
 // primary route as AppendRaw and is allocation-free on warmed cache paths.
@@ -678,6 +688,22 @@ func (c *Table) AppendRaw(dst []byte, key []byte) ([]byte, bool, error) {
 	return c.appendRaw(dst, key, nil)
 }
 
+// AppendDocument is AppendRaw for readers of JSON: a binary row is appended in
+// its JSON form. It does not allocate once dst is large enough.
+func (c *Table) AppendDocument(dst []byte, key []byte) ([]byte, bool, error) {
+	out, found, err := c.appendRaw(dst, key, nil)
+	return c.decodeAppended(out, len(dst), found, err)
+}
+
+// decodeAppended finishes a lookup that appended a stored row at out[start:].
+func (c *Table) decodeAppended(out []byte, start int, found bool, err error) ([]byte, bool, error) {
+	if err != nil || !found || c.options.OpaqueValues {
+		return out, found, err
+	}
+	out, err = decodeRowTail(out, start, c.TypedTupleSchema())
+	return out, err == nil, err
+}
+
 // AppendRawAdmitted is AppendRaw with a response-memory admission step. Once
 // the key is located and the exact length of its value is known, and before
 // any value byte is appended, admission.AdmitRead receives that length. A
@@ -687,6 +713,26 @@ func (c *Table) AppendRawAdmitted(
 	dst []byte, key []byte, admission ReadAdmission,
 ) ([]byte, bool, error) {
 	return c.appendRaw(dst, key, admission)
+}
+
+// AppendDocumentAdmitted is AppendRawAdmitted for the row's JSON form. A
+// binary row is admitted at its stored length and, once decoded, again at the
+// length of its JSON. A refusal leaves nothing appended to dst.
+func (c *Table) AppendDocumentAdmitted(
+	dst []byte, key []byte, admission ReadAdmission,
+) ([]byte, bool, error) {
+	start := len(dst)
+	out, found, err := c.appendRaw(dst, key, admission)
+	if err != nil || !found || c.options.OpaqueValues || !IsTypedTuple(out[start:]) {
+		return out, found, err
+	}
+	if out, err = decodeRowTail(out, start, c.TypedTupleSchema()); err != nil {
+		return out, false, err
+	}
+	if admission != nil && !admission.AdmitRead(len(out)-start) {
+		return out[:start], false, ErrReadNotAdmitted
+	}
+	return out, true, nil
 }
 
 func (c *Table) appendRaw(

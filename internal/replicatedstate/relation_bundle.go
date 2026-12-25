@@ -426,7 +426,7 @@ func openedRelationImageDigest(
 		}
 	}
 	placement := newRelationPlacementAccumulator(placementRange, placementEnabled)
-	if err := snapshot.RangeRaw(func(key, value []byte) error {
+	if err := snapshot.RangeDocuments(func(key, value []byte) error {
 		if relation.kind == RelationGlobalIndex &&
 			!validGlobalIndexLocator(value, relation.globalIndex.LocatorCount) {
 			return ErrSchemaProfile
@@ -481,7 +481,7 @@ func openedRelationImageDigests(
 	}
 	placement = newRelationPlacementAccumulator(placementRange, placementEnabled)
 	var rowHasher incrementalRowHasher
-	err = snapshot.RangeRaw(func(key, value []byte) error {
+	err = snapshot.RangeDocuments(func(key, value []byte) error {
 		if relation.kind == RelationGlobalIndex &&
 			!validGlobalIndexLocator(value, relation.globalIndex.LocatorCount) {
 			return ErrSchemaProfile

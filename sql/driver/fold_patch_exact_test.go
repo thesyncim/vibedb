@@ -64,6 +64,14 @@ func TestFoldPrimaryColumnsExactIndexInPlacePatchAndInsert(t *testing.T) {
 		if err := sess.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
+		// A point UPDATE takes no snapshot, so fold its overlay row here.
+		snapshot, err := tbl.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := snapshot.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	_ = prep.Close()
 	after := tbl.Stats()

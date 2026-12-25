@@ -15,8 +15,9 @@ const ReadAdmissionScratchBytes = 512
 // ReadAdmission charges a point read for the exact value it is about to
 // copy. AdmitRead runs after the key is located and the value length is known
 // and before any value byte is appended; it may run while the reader holds a
-// publication epoch or snapshot lease, so it must not block. It is called at
-// most once per located value; a missing key never calls it.
+// publication epoch or snapshot lease, so it must not block. It is called
+// once per located value, and a second time with the JSON length when the
+// caller asked for the document of a binary row; a missing key never calls it.
 type ReadAdmission interface {
 	AdmitRead(valueBytes int) bool
 }

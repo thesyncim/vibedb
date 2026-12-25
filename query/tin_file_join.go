@@ -148,6 +148,7 @@ type fileTinJoinInner struct {
 	onInnerRow    func([]byte, []byte) error
 	curJoin       *planJoin
 	curWork       *Workspace
+	curTyped      *durable.TypedTupleSchema
 	curNeedKeys   bool
 	curBaseCols   int
 	curObserveDom bool
@@ -256,12 +257,14 @@ func (in *fileTinJoinInner) buildFromSnapshot(
 
 	in.curJoin = j
 	in.curWork = w
+	in.curTyped = innerSnap.TypedTupleSchema()
 	in.curNeedKeys = j.innerPath == joinPrimaryKey
 	in.curBaseCols = len(j.inner.valuePaths)
 	in.curObserveDom = runtimeSQLJoinComparison(j) && j.innerPath != joinPrimaryKey
 	defer func() {
 		in.curJoin = nil
 		in.curWork = nil
+		in.curTyped = nil
 	}()
 
 	var scanErr error
@@ -291,7 +294,10 @@ func (in *fileTinJoinInner) appendInnerRow(key, value []byte) error {
 	if err := in.curWork.checkCanceled(); err != nil {
 		return err
 	}
-	in.data = append(in.data, value...)
+	var err error
+	if in.data, err = durable.AppendRowDocument(in.data, in.curTyped, value); err != nil {
+		return err
+	}
 	in.ends = append(in.ends, len(in.data))
 	if in.curNeedKeys {
 		start := len(in.keyText)
@@ -891,7 +897,6 @@ func (p *plan) runFileTinJoinedFull(
 
 		var scanErr error
 		outerVRT := snapshot.TypedTupleSchema()
-		var vrtJSONBuf []byte
 		in.outerOverflow, scanErr = snapshot.RangeRawBuffer(in.outerOverflow[:0], func(_, value []byte) error {
 			if stopLimit {
 				return errFileExecutionStopped
@@ -899,15 +904,10 @@ func (p *plan) runFileTinJoinedFull(
 			if err := w.checkCanceled(); err != nil {
 				return err
 			}
-			if outerVRT != nil && durable.IsTypedTuple(value) {
-				var derr error
-				vrtJSONBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtJSONBuf[:0], outerVRT, value)
-				if derr != nil {
-					return derr
-				}
-				value = vrtJSONBuf
+			var err error
+			if in.outerData, err = durable.AppendRowDocument(in.outerData, outerVRT, value); err != nil {
+				return err
 			}
-			in.outerData = append(in.outerData, value...)
 			in.outerEnds = append(in.outerEnds, len(in.outerData))
 			if len(in.outerEnds) >= outerBatchRows {
 				if err := drainOuter(); err != nil {

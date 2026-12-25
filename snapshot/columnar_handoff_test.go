@@ -471,10 +471,8 @@ func BenchmarkColumnarSplitBacklog(b *testing.B) {
 
 func wideColumnarBacklog() []string {
 	queries := make([]string, 17)
-	padding := strings.Repeat("x", 160)
 	for i := range queries {
-		q := strings.Replace(columnarValues(i*512, 512), "id,kind", "id,kind,pad", 1)
-		queries[i] = strings.ReplaceAll(q, "'a')", "'a','"+padding+"')")
+		queries[i] = randomPadInsert(i*512, 240)
 	}
 	return queries
 }
@@ -577,16 +575,18 @@ func BenchmarkColumnarPostSplitNext(b *testing.B) {
 	b.ReportMetric(float64(p.Position().End-base.End)/float64(b.N), "WAL-B/op")
 }
 
-func wideColumnarInsert(first int) string {
-	// Per-row deterministic pseudorandom 64-symbol ASCII (6 bits/char,
-	// ~1056 B entropy/row) so columnar/rANS compression still exceeds the
-	// WAL window and frame budgets used by rotation and mirror tests.
+// wideColumnarInsert is about 1056 B of entropy a row, so 512 rows exceed the
+// WAL window and frame budgets used by rotation and mirror tests.
+func wideColumnarInsert(first int) string { return randomPadInsert(first, 1408) }
+
+// randomPadInsert inserts 512 rows whose padLen symbols are pseudorandom and
+// carry 6 bits each, which columnar and rANS compression cannot remove.
+func randomPadInsert(first, padLen int) string {
 	const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_"
-	const padLen = 1408
 	var s strings.Builder
 	s.Grow(64 + 512*(padLen+24))
 	s.WriteString("INSERT INTO items (id,kind,pad) VALUES ")
-	var pad [padLen]byte
+	pad := make([]byte, padLen)
 	for i := range 512 {
 		if i != 0 {
 			s.WriteByte(',')
@@ -603,7 +603,7 @@ func wideColumnarInsert(first int) string {
 			}
 		}
 		fmt.Fprintf(&s, "(%d,'a','", first+i)
-		s.Write(pad[:])
+		s.Write(pad)
 		s.WriteString("')")
 	}
 	return s.String()

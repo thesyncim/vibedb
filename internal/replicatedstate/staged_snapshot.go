@@ -190,7 +190,7 @@ func prepareStagedSnapshot(
 		)
 		err = hasherErr
 		if err == nil {
-			err = userSnapshot.RangeRaw(func(key, value []byte) error {
+			err = userSnapshot.RangeDocuments(func(key, value []byte) error {
 				if userRows == math.MaxUint64 {
 					return ErrStagedSnapshot
 				}

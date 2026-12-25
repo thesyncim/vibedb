@@ -214,6 +214,15 @@ func (bs *BatchProbeSession) ProbeRaw(key, dst []byte) ([]byte, bool, error) {
 	return out, true, nil
 }
 
+// ProbeDocument is ProbeRaw with a binary row appended in its JSON form.
+func (bs *BatchProbeSession) ProbeDocument(key, dst []byte) ([]byte, bool, error) {
+	out, found, err := bs.ProbeRaw(key, dst)
+	if err != nil || !found {
+		return out, found, err
+	}
+	return bs.snap.collection.decodeAppended(out, len(dst), found, err)
+}
+
 // ProbeProjected looks up key on the pinned compact primary leaf and decodes
 // ONLY whereKey and projKeys directly from its column streams without rendering
 // untouched columns to JSON.

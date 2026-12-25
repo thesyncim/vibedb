@@ -3076,12 +3076,12 @@ func (s pointSnapshot) appendRaw(dst []byte, key []byte) ([]byte, bool, error) {
 		return s.overlay.appendRaw(dst, key)
 	}
 	if s.live != nil {
-		return s.live.AppendRaw(dst, key)
+		return s.live.AppendDocument(dst, key)
 	}
 	if s.value == nil {
 		return dst, false, ErrInconsistentSnapshot
 	}
-	return s.value.AppendRaw(dst, key)
+	return s.value.AppendDocument(dst, key)
 }
 
 func (s pointSnapshot) rangePrefixRaw(

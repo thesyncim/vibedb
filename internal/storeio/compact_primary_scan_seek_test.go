@@ -115,3 +115,24 @@ func TestCompactPrimaryScanAlphabetBatchRejectsInvalidSymbols(t *testing.T) {
 		}
 	}
 }
+
+// A block whose values share one length stores no length bits. When its values
+// need no payload bits either, the block ends exactly at the stream's end.
+func TestCompactPrimaryScanSeeksAlphabetWithoutLengthBits(t *testing.T) {
+	for _, tail := range []string{"", "a"} {
+		values := make([][]byte, 130)
+		for row := range values {
+			if row < compactStreamRestart {
+				values[row] = []byte("ab"[:1+row%2])
+			} else {
+				values[row] = []byte(tail)
+			}
+		}
+		var scratch compactStreamScratch
+		encoded, ok := scratch.encodeAlphabet(0, values, 0)
+		if !ok {
+			t.Fatalf("tail %q: no alphabet stream", tail)
+		}
+		checkCompactSequentialSeeks(t, compactCodecRoundTrip(t, encoded, values))
+	}
+}

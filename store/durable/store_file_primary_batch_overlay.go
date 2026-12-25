@@ -999,6 +999,7 @@ func (c *Table) reservePrimaryUnifiedOverlayRetentionLocked(
 func (c *Table) canAbsorbTouchedOverlayIntoBatchCOW() bool {
 	if c == nil || c.primaryUnifiedOverlay == nil ||
 		!c.primaryUnifiedOverlay.hasPending() ||
+		c.primaryUnifiedOverlay.ramSplitActive.Load() ||
 		c.primaryUnifiedOverlay.nearFull() ||
 		len(c.primaryPendingOverflowRetire) != 0 ||
 		c.primaryTailSplit != nil {
@@ -1014,6 +1015,7 @@ func (c *Table) canAbsorbTouchedOverlayIntoBatchCOW() bool {
 func (c *Table) canAbsorbAllOverlayIntoBatchCOW() bool {
 	if c == nil || c.primaryUnifiedOverlay == nil ||
 		!c.primaryUnifiedOverlay.hasPending() ||
+		c.primaryUnifiedOverlay.ramSplitActive.Load() ||
 		len(c.primaryPendingOverflowRetire) != 0 ||
 		c.primaryTailSplit != nil {
 		return false

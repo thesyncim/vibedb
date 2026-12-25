@@ -724,6 +724,37 @@ func (s *Snapshot) RangeRaw(fn func(key, value []byte) error) error {
 	return err
 }
 
+// RangeDocuments is RangeRaw with each row in its JSON form. The value is
+// borrowed only for the callback.
+func (s *Snapshot) RangeDocuments(fn func(key, value []byte) error) error {
+	return s.RangeRaw(s.documentVisitor(fn))
+}
+
+// RangeAfterDocuments is RangeAfterRawBuffer with each row in its JSON form.
+func (s *Snapshot) RangeAfterDocuments(after, scratch []byte, fn func(key, value []byte) error) ([]byte, error) {
+	return s.RangeAfterRawBuffer(after, scratch, s.documentVisitor(fn))
+}
+
+// documentVisitor wraps fn to receive binary rows as JSON. It returns fn
+// itself for a table that cannot hold binary rows.
+func (s *Snapshot) documentVisitor(fn func(key, value []byte) error) func(key, value []byte) error {
+	schema := s.TypedTupleSchema()
+	if fn == nil || schema == nil || s.collection.options.OpaqueValues {
+		return fn
+	}
+	var document []byte
+	return func(key, value []byte) error {
+		if IsTypedTuple(value) {
+			var err error
+			if document, err = AppendRowDocument(document[:0], schema, value); err != nil {
+				return err
+			}
+			value = document
+		}
+		return fn(key, value)
+	}
+}
+
 // RangeRawBuffer is RangeRaw with optional caller-owned overflow storage. When
 // scratch is nil, the snapshot retains the grown buffer for subsequent scans;
 // when scratch is non-nil, the returned slice preserves its grown capacity for

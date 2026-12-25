@@ -128,46 +128,25 @@ func (c *conn) rejectExistingSeeds(
 }
 
 func putSeedsAtomic(collection *durable.Table, seeds []seedDocument) error {
-	vrtSchema := collection.TypedTupleSchema()
-	switch len(seeds) {
-	case 0:
+	if len(seeds) == 0 {
 		return nil
-	case 1:
-		doc := seeds[0].document
-		if vrtSchema != nil {
-			if enc, ok := encodeJSONDocToVRT1(nil, vrtSchema, doc); ok {
-				doc = enc
-			}
-		}
-		_, err := collection.Put(byteview.Bytes(seeds[0].key), doc)
-		return mapDurableUniqueConstraintError(err)
 	}
-	if vrtSchema != nil {
-		type vrtSeed struct {
-			key []byte
-			off int
-			len int
-		}
-		var buf []byte
-		var arena []byte
-		items := make([]vrtSeed, len(seeds))
-		allEncoded := true
-		for i := range seeds {
-			enc, ok := encodeJSONDocToVRT1(buf[:0], vrtSchema, seeds[i].document)
-			if !ok {
-				allEncoded = false
-				break
+	if typed := collection.TypedTupleSchema(); typed != nil {
+		e := typedRowEncoders.Get().(*typedRowEncoder)
+		defer e.release()
+		if e.encodeSeeds(typed, seeds) {
+			if len(e.seeds) == 1 {
+				_, err := collection.Put(e.seeds[0].key, e.rows)
+				return mapDurableUniqueConstraintError(err)
 			}
-			buf = enc
-			off := len(arena)
-			arena = append(arena, enc...)
-			items[i] = vrtSeed{key: byteview.Bytes(seeds[i].key), off: off, len: len(enc)}
-		}
-		if allEncoded {
-			return mapDurableUniqueConstraintError(durable.PutBatch(collection, items, func(it vrtSeed) ([]byte, []byte) {
-				return it.key, arena[it.off : it.off+it.len]
+			return mapDurableUniqueConstraintError(durable.PutBatch(collection, e.seeds, func(row typedSeed) ([]byte, []byte) {
+				return row.key, e.rows[row.start:row.end]
 			}))
 		}
+	}
+	if len(seeds) == 1 {
+		_, err := collection.Put(byteview.Bytes(seeds[0].key), seeds[0].document)
+		return mapDurableUniqueConstraintError(err)
 	}
 	return mapDurableUniqueConstraintError(durable.PutBatch(collection, seeds, func(seed seedDocument) ([]byte, []byte) {
 		return byteview.Bytes(seed.key), seed.document

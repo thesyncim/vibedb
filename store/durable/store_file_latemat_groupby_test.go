@@ -251,11 +251,14 @@ func TestDurableLateMatGroupByZeroAllocs(t *testing.T) {
 		{"null_group_note", "note", nil},
 		{"for_int_bucket", "bucket", nil},
 	} {
-		if _, res, err := col.ExecuteLateMatGroupBy(tc.q, storeio.LeafGroupKey{Key: []byte(tc.grp)}, specs, &gs); err != nil || !res.Handled {
+		// The key outlives the call, so converting it inside the measured
+		// function would count the conversion.
+		key := storeio.LeafGroupKey{Key: []byte(tc.grp)}
+		if _, res, err := col.ExecuteLateMatGroupBy(tc.q, key, specs, &gs); err != nil || !res.Handled {
 			t.Fatalf("%s warmup failed: res=%+v err=%v", tc.name, res, err)
 		}
 		allocs := testing.AllocsPerRun(50, func() {
-			if _, res, err := col.ExecuteLateMatGroupBy(tc.q, storeio.LeafGroupKey{Key: []byte(tc.grp)}, specs, &gs); err != nil || !res.Handled {
+			if _, res, err := col.ExecuteLateMatGroupBy(tc.q, key, specs, &gs); err != nil || !res.Handled {
 				t.Fatal("ExecuteLateMatGroupBy failed")
 			}
 		})
