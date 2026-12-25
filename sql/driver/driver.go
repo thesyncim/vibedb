@@ -316,6 +316,7 @@ type conn struct {
 	triggerDepth     int
 	requestCancel    contextCancelScope
 	memory           *memoryConnector
+	turn             writeTurn
 	db               *database
 	exec             query.Exec
 	args             []any

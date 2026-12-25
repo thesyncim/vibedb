@@ -134,9 +134,7 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	}
 	c.primaryUnifiedSeen = true
 	c.recyclePrimaryUnifiedOverlayIfSafe()
-	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-		lease.Header(), lease.Payload(), c.storeID, route.Bucket,
-	)
+	stripe, ok := lease.CompactPrimaryStripe(c.storeID, route.Bucket)
 	if !ok {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
@@ -346,9 +344,7 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	}
 	c.primaryUnifiedSeen = true
 	c.recyclePrimaryUnifiedOverlayIfSafe()
-	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-		lease.Header(), lease.Payload(), c.storeID, route.Bucket,
-	)
+	stripe, ok := lease.CompactPrimaryStripe(c.storeID, route.Bucket)
 	if !ok {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}

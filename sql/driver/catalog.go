@@ -534,6 +534,7 @@ type database struct {
 	jobs             dbjob.Registry
 	catalogCommitBuf []byte
 	mu               databaseLock
+	turns            writeTurns
 	path             string
 	dataDir          string
 	lockFile         *os.File

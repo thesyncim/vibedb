@@ -194,9 +194,7 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 			lease.Release()
 			return stagedPrimaryBatch{}, false, nil
 		}
-		stripe, stripeOK := storeio.AdmittedCachedCompactPrimaryStripe(
-			lease.Header(), lease.Payload(), c.storeID, leaf.resident.Bucket,
-		)
+		stripe, stripeOK := lease.CompactPrimaryStripe(c.storeID, leaf.resident.Bucket)
 		if !stripeOK || stripe.HasOverflowRows() {
 			lease.Release()
 			return stagedPrimaryBatch{}, false, nil
@@ -443,9 +441,7 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 		if aErr != nil {
 			return stagedPrimaryBatch{}, false, nil
 		}
-		stripe, sOK := storeio.AdmittedCachedCompactPrimaryStripe(
-			lease.Header(), lease.Payload(), c.storeID, orig.resident.Bucket,
-		)
+		stripe, sOK := lease.CompactPrimaryStripe(c.storeID, orig.resident.Bucket)
 		if !sOK || stripe.HasOverflowRows() {
 			lease.Release()
 			return stagedPrimaryBatch{}, false, nil
@@ -1005,9 +1001,7 @@ func (c *Table) newRAMSplitTablet(
 		return entry, false
 	}
 	defer lease.Release()
-	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-		lease.Header(), lease.Payload(), c.storeID, route.Bucket,
-	)
+	stripe, ok := lease.CompactPrimaryStripe(c.storeID, route.Bucket)
 	if !ok || stripe.Len() == 0 {
 		return entry, false
 	}
