@@ -1027,10 +1027,41 @@ func (c *Table) PutWithTypedColumns(
 		return false, err
 	}
 	created, err = c.putPrimaryTyped(key, src, cols)
-	if errors.Is(err, ErrPrimaryLeafSplitRequired) {
-		return c.putPrimaryWithSplit(key, src)
+	if err == nil || err != errPrimaryPutPressure && !errors.Is(err, ErrPrimaryLeafSplitRequired) {
+		return created, err
 	}
-	return created, err
+	if c.syncJournalLane() {
+		c.writer.Lock()
+		created, handled, batchErr := c.putPrimaryViaBatchLocked(key, src)
+		c.writer.Unlock()
+		if handled {
+			return created, batchErr
+		}
+	}
+	return c.putPrimaryWithSplit(key, src)
+}
+
+// putPrimaryViaBatchLocked runs one Put through the batch lane, which keeps
+// folds and leaf splits in RAM. handled is false when nothing was published
+// and the ordinary lane must still decide the outcome.
+func (c *Table) putPrimaryViaBatchLocked(key, src []byte) (created, handled bool, err error) {
+	if c.closed || c.PersistenceError() != nil {
+		return false, false, nil
+	}
+	present, err := c.primaryKeyPresentLocked(key)
+	if err != nil {
+		return false, true, err
+	}
+	batch := c.filePrivateWriteBatch()
+	defer c.releasePrivateFileWriteBatch(batch)
+	if err := batch.appendRecovery(key, src, false); err != nil {
+		return false, true, err
+	}
+	published, _, err := c.applyPrimaryBatch(batch)
+	if err != nil && !published && c.PersistenceError() == nil {
+		return false, false, nil
+	}
+	return !present, true, err
 }
 
 // DeriveLeafTermsInto extracts and encodes canonical exact-index terms for all

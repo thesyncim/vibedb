@@ -561,3 +561,38 @@ func TestIndexedRAMSplitsSurviveLongAppend(t *testing.T) {
 		assertIndexedSplitState(t, table, indexedSplitKinds[0], ref, "after long append")
 	}
 }
+
+// One indexed INSERT at a time fills the overlay as a batch does, and must
+// likewise make room in RAM: a pressure fold writes every pending leaf to the
+// file and stalls the writer for as long as that takes.
+func TestTypedPutsMakeRoomInRAM(t *testing.T) {
+	kind := indexedSplitKinds[0]
+	options := indexedSplitOptions(kind)
+	options.Durability, options.CheckpointStrength = DurabilitySync, CheckpointPowerSafe
+	table, file := createIndexedSplitTable(t, options)
+	if !table.syncJournalLane() {
+		t.Fatal("table does not acknowledge from its journal")
+	}
+	ref := map[string]string{}
+	for id := range 6000 {
+		created, err := table.PutWithTypedColumns(indexedSplitKey(id), indexedSplitDoc(id),
+			[]ExactTypedColumn{{Name: "tag", Kind: ExactTypedText, Text: indexedSplitTag(id)}})
+		if err != nil || !created {
+			t.Fatalf("put %d: created=%v err=%v", id, created, err)
+		}
+		ref[string(indexedSplitKey(id))] = string(indexedSplitDoc(id))
+	}
+	if n := table.primaryOverlayPressureFolds.Load(); n != 0 {
+		t.Errorf("%d folds wrote every pending leaf to the file", n)
+	}
+	assertIndexedSplitState(t, table, kind, ref, "after typed puts")
+	if err := table.Close(); err != nil {
+		t.Fatal(err)
+	}
+	table, err := Open(file, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer table.Close()
+	assertIndexedSplitState(t, table, kind, ref, "after reopen")
+}
