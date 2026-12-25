@@ -361,6 +361,7 @@ type tableWriteLane struct {
 	// same reservation failure on an empty pending set.
 	primaryTailFallbackOnce bool
 	primaryVolatileRetired  []storeio.PageRef
+	primaryVolatileEpochs   primaryVolatileEpochs
 	// overflowChainScratch and overflowOffsetScratch stage one out-of-line value's
 	// overflow-extent chain during a mutation transaction: the reserved transaction
 	// pages and each piece's start offset in the value. They are writer-private and

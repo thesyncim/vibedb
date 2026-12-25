@@ -132,6 +132,9 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	default:
 		return false, nil
 	}
+	if src.file.Live() {
+		return false, nil // it has rows outside its leaves
+	}
 	if err := s.bind(args); err != nil {
 		return false, err
 	}

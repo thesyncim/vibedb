@@ -1,5 +1,7 @@
 package query
 
+import sqlast "github.com/thesyncim/vibedb/sql"
+
 // statementCatalogCapabilities is cold prepared-plan metadata used by storage
 // adapters before execution. It is derived from the already-owned statement
 // graph instead of copied into every wrapper, keeping ordinary Statements free
@@ -134,4 +136,21 @@ func (set *statementSetSQL) catalogCapabilities(
 // [Source.WithFullTextSnapshot] so the search parses against its tin index.
 func (s *Statement) UsesFullText() bool {
 	return s != nil && s.tree != nil && countSelectExprMatches(s.tree.Where) > 0
+}
+
+// UsesFullText reports whether the filter of an UPDATE or DELETE reads a
+// full-text index.
+func (d *DMLStatement) UsesFullText() bool {
+	tree := d.Tree()
+	if tree == nil {
+		return false
+	}
+	var filter *sqlast.SelectStmt
+	switch {
+	case tree.Update != nil:
+		filter = tree.Update.Filter
+	case tree.Delete != nil:
+		filter = tree.Delete.Filter
+	}
+	return filter != nil && countSelectExprMatches(filter.Where) > 0
 }

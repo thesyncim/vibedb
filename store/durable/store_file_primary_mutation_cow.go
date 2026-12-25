@@ -8,6 +8,9 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
+// cowBufferedPrimaryMutation rewrites one leaf in memory. A Put has already
+// passed validatePrimaryUniquePutCurrent: slot is a place in the unpacked leaf,
+// not the row's posting, so unique terms cannot be checked against it here.
 func (c *Table) cowBufferedPrimaryMutation(
 	state *fileStoreState,
 	key, src []byte,
@@ -25,13 +28,6 @@ func (c *Table) cowBufferedPrimaryMutation(
 	if state == nil || leaf == nil || !c.deferredCanonicalLane() {
 		return storeio.PageRef{}, false, false,
 			storeio.ErrInvalidWrite
-	}
-	if !deleting {
-		if err := c.validatePrimaryUniquePut(
-			src, found, resident, slot,
-		); err != nil {
-			return storeio.PageRef{}, false, false, err
-		}
 	}
 	generation := state.root.Generation + 1
 	if generation == 0 || generation >= uint64(1)<<48 {
@@ -327,13 +323,6 @@ func (c *Table) cowPrimaryMutation(
 	filledEmpty bool,
 	err error,
 ) {
-	if !deleting {
-		if err := c.validatePrimaryUniquePut(
-			src, found, resident, slot,
-		); err != nil {
-			return storeio.PageRef{}, false, false, err
-		}
-	}
 	generation := state.root.Generation + 1
 	if generation == 0 || generation >= uint64(1)<<48 {
 		return storeio.PageRef{}, false, false,

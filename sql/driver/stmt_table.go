@@ -547,11 +547,10 @@ func (a *fileAccess) Get(ctx context.Context, keys [][]byte, dst *tableaccess.Ro
 		clear(found)
 		return nil
 	}
-	// A snapshot makes the write before this one rebuild its parents, so a
-	// single row is read without one.
+	// A single row needs no consistent cut.
 	single := len(keys) == 1 && !t.collection.SnapshotLagExceeded()
 	if !single {
-		if err := t.collection.SnapshotInto(&c.insertSnapshot); err != nil {
+		if err := t.collection.SnapshotLiveInto(&c.insertSnapshot); err != nil {
 			return err
 		}
 		defer c.insertSnapshot.Close()

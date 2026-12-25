@@ -43,6 +43,7 @@ type uniqueClaims struct {
 	stored    []store.IndexInfo
 	masks     []store.Mask
 	workspace durable.IndexWorkspace
+	snapshot  durable.Snapshot // base's, for a check that takes its own
 }
 
 // uniqueEvent is one value freed or taken. Its tuple starts with the index's

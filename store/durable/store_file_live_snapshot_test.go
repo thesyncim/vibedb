@@ -174,23 +174,39 @@ func TestLiveSnapshotMatchesItsCut(t *testing.T) {
 		mode   DurabilityMode
 		rounds int
 		live   int // snapshots that must not have folded
-	}{{"synchronous", DurabilitySync, 120, 60}, {"buffered", DurabilityBufferedVisible, 30, 0}} {
+		split  int // and of those, the ones with leaves split in memory
+	}{
+		{"synchronous", DurabilitySync, 120, 60, 0},
+		{"splitting", DurabilitySync, 90, 60, 6},
+		{"buffered", DurabilityBufferedVisible, 30, 0, 0},
+	} {
 		t.Run(mode.name, func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(7, uint64(mode.mode)))
+			doc := liveSnapshotDoc
+			if mode.split != 0 { // a leaf with a row out of line is not split in memory
+				doc = func(at, group, version int) string { return liveSnapshotDoc(97*at+1, group, version) }
+			}
 			rows := make(map[string]string)
 			for at := range 2000 {
-				rows[liveSnapshotKey(at)] = liveSnapshotDoc(at, at%20, 0)
+				rows[liveSnapshotKey(at)] = doc(at, at%20, 0)
 			}
 			table := liveSnapshotTable(t, mode.mode, rows)
 			held := make([]*liveSnapshotCase, 3)
-			live := 0
+			live, split := 0, 0
 			for round := range mode.rounds {
-				if round%10 == 9 { // batches split leaves in memory
-					for base := 2600 + round*30; base < 2900+round*30; base += 50 {
+				step := 50
+				if mode.split != 0 {
+					step = 1 + rng.IntN(4)
+				}
+				if round%10 == 9 || mode.split != 0 {
+					for base := 2600 + round*30; base < 2900+round*30; base += step {
 						if err := table.Update(func(batch *WriteBatch) error {
-							for at := base; at < base+50; at++ {
+							for at := base; at < base+step; at++ {
 								key := liveSnapshotKey(at)
-								rows[key] = liveSnapshotDoc(at, rng.IntN(20), round)
+								if mode.split != 0 && at%4 == 0 { // a row of any leaf
+									key = liveSnapshotKey(rng.IntN(2600))
+								}
+								rows[key] = doc(at, rng.IntN(20), round)
 								if err := batch.Put([]byte(key), []byte(rows[key])); err != nil {
 									return err
 								}
@@ -201,7 +217,11 @@ func TestLiveSnapshotMatchesItsCut(t *testing.T) {
 						}
 					}
 				}
-				for change := range 1 + rng.IntN(60) {
+				changes := 1 + rng.IntN(60)
+				if mode.split != 0 && round%4 != 0 {
+					changes = 0
+				}
+				for change := range changes {
 					at := rng.IntN(2600)
 					key := liveSnapshotKey(at)
 					var err error
@@ -209,11 +229,21 @@ func TestLiveSnapshotMatchesItsCut(t *testing.T) {
 						delete(rows, key)
 						_, err = table.Delete([]byte(key))
 					} else {
-						rows[key] = liveSnapshotDoc(at, rng.IntN(20), round*100+change)
+						rows[key] = doc(at, rng.IntN(20), round*100+change)
 						_, err = table.Put([]byte(key), []byte(rows[key]))
 					}
 					if err != nil {
 						t.Fatal(err)
+					}
+				}
+				if mode.split != 0 && round%8 == 0 { // the overlay is reused once no reader is left
+					for at, l := range held {
+						if l != nil {
+							if err := l.snapshot.Close(); err != nil {
+								t.Fatal(err)
+							}
+							held[at] = nil
+						}
 					}
 				}
 				slot := &held[round%len(held)]
@@ -226,6 +256,9 @@ func TestLiveSnapshotMatchesItsCut(t *testing.T) {
 				}
 				if next.snapshot.live != nil {
 					live++
+					if len(next.snapshot.live.splits) != 0 {
+						split++
+					}
 				}
 				next.rows = maps.Clone(rows)
 				next.keys = slices.Sorted(maps.Keys(rows))
@@ -250,12 +283,15 @@ func TestLiveSnapshotMatchesItsCut(t *testing.T) {
 				}
 			}
 			for _, l := range held {
+				if l == nil {
+					continue
+				}
 				if err := l.snapshot.Close(); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if live < mode.live {
-				t.Fatalf("%d of %d snapshots read rows in memory", live, mode.rounds)
+			if live < mode.live || split < mode.split {
+				t.Fatalf("%d of %d snapshots read rows in memory, %d with split leaves", live, mode.rounds, split)
 			}
 		})
 	}

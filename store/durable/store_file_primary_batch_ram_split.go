@@ -90,6 +90,7 @@ type multiBucketRAMSplitStage struct {
 	splitBuckets       []storeio.BucketID
 	hadOverlayMask     uint64
 	retireVolatile     []storeio.PageRef
+	leaves             []ramSplitLeaf
 }
 
 // stageMultiBucketRAMSplitLocked handles non-conditional sync-journal batches
@@ -758,9 +759,11 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 		hasOverlay:         hasOverlay,
 		filledEmpty:        slices.Clone(c.batchOverlayFilledEmpty),
 		splitBuckets:       make([]storeio.BucketID, len(metas)),
+		leaves:             make([]ramSplitLeaf, 0, 2*len(metas)),
 	}
 	for i := range metas {
 		m := &metas[i]
+		stage.leaves = append(stage.leaves, ramSplitLeaf{m.bucket, m.leftRef}, ramSplitLeaf{m.rightBucket, m.rightRef})
 		stage.splitBuckets[i] = m.bucket
 		if m.hadOverlay {
 			stage.hadOverlayMask |= uint64(1) << uint(i)
@@ -818,6 +821,7 @@ func (c *Table) publishMultiBucketRAMSplitGateHeld(staged stagedPrimaryBatch) {
 			overlay.ramSplits = append(overlay.ramSplits, draft.entry)
 		}
 	}
+	overlay.ramSplitLeaves = append(overlay.ramSplitLeaves, stage.leaves...)
 	overlay.ramSplitActive.Store(true)
 	c.pageValidator.update(nextState)
 	c.publishFileState(nextState)
@@ -859,6 +863,7 @@ func (c *Table) flushOverlayRAMSplitsLocked() error {
 		overlay.ramSplits = overlay.ramSplits[:last]
 	}
 	overlay.ramSplitActive.Store(false)
+	overlay.ramSplitLeaves = nil
 
 	if overlay.bucketCount.Load() > 0 {
 		// commitPrimaryStructural advanced both base and state to G+1. Advance
@@ -920,13 +925,15 @@ func (c *Table) flushRAMSplitTabletLocked(rs *overlayRAMSplitTablet) error {
 	volatileStart := c.primaryUnifiedOverlay.ramSplitStart
 	generation := curState.root.Generation + 1
 	var retireVolatile []storeio.PageRef
-	c.structuralExactOldReady = c.primaryExactActive()
 	if err := c.commitPrimaryStructural(
 		curState, &path, structuralSplit,
 		func(tx *storeio.WriteTransaction) (
 			[]storeio.SegmentedTabletRouterLeaf, []storeio.PageRef,
 			*primaryLocalizedLeafSplit, error,
 		) {
+			// The splits published their index changes, so this commit has
+			// none of its own and folds only what is waiting.
+			c.structuralExactOldReady = c.primaryExactActive()
 			layout, err := storeio.MutableStoreLayout(uint32(c.options.PageSize))
 			if err != nil {
 				return nil, nil, nil, err
