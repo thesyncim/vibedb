@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
@@ -49,6 +50,8 @@ const (
 type TypedColumnSpec struct {
 	Name string
 	Kind TypedColumnKind
+	// NotNull makes ValidateTypedTuple reject a tuple that holds NULL here.
+	NotNull bool
 }
 
 type typedColumnLayout struct {
@@ -64,6 +67,7 @@ type TypedTupleSchema struct {
 	names         []string
 	jsonOrder     []int
 	jsonKeyTokens [][]byte
+	notNull       []byte // same layout as the tuple NULL bitmap
 	bitmapBytes   int
 	fixedStart    int
 	fixedBytes    int
@@ -382,10 +386,14 @@ func CompileTypedTupleSchema(specs []TypedColumnSpec) (*TypedTupleSchema, error)
 	fixedStart := typedTupleHeaderBytes + bitmapBytes
 	varOffStart := fixedStart + int(fixedBytes)
 	varDataOff := varOffStart + varCount*4
+	notNull := make([]byte, bitmapBytes)
 	jsonOrder := make([]int, len(specs))
 	jsonKeyTokens := make([][]byte, len(specs))
 	for i, spec := range specs {
 		jsonOrder[i] = i
+		if spec.NotNull {
+			notNull[i>>3] |= 1 << (uint(i) & 7)
+		}
 		jsonKeyTokens[i] = append(appendJSONQuotedBytes(nil, []byte(spec.Name)), ':')
 	}
 	slices.SortFunc(jsonOrder, func(a, b int) int {
@@ -396,6 +404,7 @@ func CompileTypedTupleSchema(specs []TypedColumnSpec) (*TypedTupleSchema, error)
 		names:         names,
 		jsonOrder:     jsonOrder,
 		jsonKeyTokens: jsonKeyTokens,
+		notNull:       notNull,
 		bitmapBytes:   bitmapBytes,
 		fixedStart:    fixedStart,
 		fixedBytes:    int(fixedBytes),
@@ -530,12 +539,44 @@ func validateTypedTupleHeader(schema *TypedTupleSchema, src []byte) error {
 	return nil
 }
 
-// ValidateTypedTuple performs full canonical fail-closed validation on src.
+// notNullViolation reports the first NOT NULL column that bitmap marks NULL.
+func (s *TypedTupleSchema) notNullViolation(bitmap []byte) error {
+	for i, required := range s.notNull {
+		if hit := required & bitmap[i]; hit != 0 {
+			col := i<<3 + bits.TrailingZeros8(hit)
+			return &store.SchemaViolationError{
+				Path:     "/" + s.names[col],
+				Expected: typedColumnSchemaType(s.cols[col].kind),
+				Missing:  true,
+			}
+		}
+	}
+	return nil
+}
+
+func typedColumnSchemaType(kind TypedColumnKind) store.SchemaType {
+	switch kind {
+	case TypedColInt64, TypedColTimestamp:
+		return store.SchemaInteger
+	case TypedColFloat64:
+		return store.SchemaNumber
+	case TypedColBool:
+		return store.SchemaBool
+	default:
+		return store.SchemaString
+	}
+}
+
+// ValidateTypedTuple performs full canonical fail-closed validation on src,
+// including the schema's NOT NULL columns.
 func ValidateTypedTuple(schema *TypedTupleSchema, src []byte) error {
 	if err := validateTypedTupleHeader(schema, src); err != nil {
 		return err
 	}
 	bitmap := src[typedTupleHeaderBytes:schema.fixedStart]
+	if err := schema.notNullViolation(bitmap); err != nil {
+		return err
+	}
 	fixed := src[schema.fixedStart:schema.varOffStart]
 	varOff := src[schema.varOffStart:schema.varDataOff]
 	varLen := uint32(len(src) - schema.varDataOff)

@@ -84,7 +84,7 @@ func compileTableVRS1Schema(meta *tableMeta) (schema *durable.TypedTupleSchema, 
 		if meta.PrimaryKey != "" && f.Path == meta.PrimaryKey && kind == durable.TypedColInt64 {
 			pkCol = i
 		}
-		specs = append(specs, durable.TypedColumnSpec{Name: name, Kind: kind})
+		specs = append(specs, durable.TypedColumnSpec{Name: name, Kind: kind, NotNull: f.Required})
 		names = append(names, name)
 	}
 	compiled, err := durable.CompileTypedTupleSchema(specs)
