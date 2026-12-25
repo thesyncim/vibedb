@@ -10,13 +10,16 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
-// requireNoSQLCursors fails if a shard still holds a cursor.
+// requireNoSQLCursors fails if a shard keeps a cursor. A read that another
+// shard's error canceled may still be producing its page.
 func requireNoSQLCursors(t *testing.T, h *liveRF3MultiShardHarness) {
 	t.Helper()
 	for _, g := range []*liveRF3ShardGroup{h.left, h.right} {
 		for _, server := range g.servers {
-			if n := server.SQLCursorCount(); n != 0 {
-				t.Fatalf("shard %s kept %d cursors", g.shard, n)
+			for deadline := time.Now().Add(5 * time.Second); server.SQLCursorCount() != 0; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("shard %s kept %d cursors", g.shard, server.SQLCursorCount())
+				}
 			}
 		}
 	}

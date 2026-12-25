@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -120,6 +121,7 @@ func (e *driverPipelineExec) Close(byte, []byte) *PipelineError { return nil }
 func (e *driverPipelineExec) Sync(bool) byte                    { return statusIdle }
 
 type driverVBPExec struct {
+	mu     sync.Mutex // orders the batches of successive connections
 	st     *realDriverWireState
 	outVal []int64
 	cols   [1]VBPColumn
@@ -127,8 +129,8 @@ type driverVBPExec struct {
 	ends   atomic.Int64
 }
 
-func (e *driverVBPExec) Begin() error { e.begins.Add(1); return nil }
-func (e *driverVBPExec) End()         { e.ends.Add(1) }
+func (e *driverVBPExec) Begin() error { e.mu.Lock(); e.begins.Add(1); return nil }
+func (e *driverVBPExec) End()         { e.ends.Add(1); e.mu.Unlock() }
 func (e *driverVBPExec) Execute(req *VBPRequest, resp *VBPResponse, _ *VBPScratch) error {
 	n := int(req.QueryCount)
 	if cap(e.outVal) < n {
@@ -222,6 +224,7 @@ func startSOTATestServer(tb testing.TB, cfg SOTAWireConfig) (addr string, closeF
 	}
 	errCh := make(chan error, 4)
 	done := make(chan struct{})
+	var conns sync.WaitGroup
 	go func() {
 		defer close(done)
 		for {
@@ -232,7 +235,9 @@ func startSOTATestServer(tb testing.TB, cfg SOTAWireConfig) (addr string, closeF
 			if tc, ok := c.(*net.TCPConn); ok {
 				_ = tc.SetNoDelay(true)
 			}
+			conns.Add(1)
 			go func(conn net.Conn) {
+				defer conns.Done()
 				defer conn.Close()
 				if serr := ServeSOTAWireConn(conn, cfg); serr != nil {
 					select {
@@ -246,6 +251,7 @@ func startSOTATestServer(tb testing.TB, cfg SOTAWireConfig) (addr string, closeF
 	return ln.Addr().String(), func() {
 		_ = ln.Close()
 		<-done
+		conns.Wait()
 	}
 }
 
@@ -375,6 +381,10 @@ func TestSOTAWireNegotiationVBPLiveSQLAndZeroAllocs(t *testing.T) {
 				_ = client.Close()
 				t.Fatalf("stateful=%v row %d got=%d want=%d", stateful, i, got, 10000+i)
 			}
+		}
+		// The server counts the frame after it has sent the response.
+		for deadline := time.Now().Add(5 * time.Second); serverFrames.Load() == 0 && time.Now().Before(deadline); {
+			time.Sleep(time.Millisecond)
 		}
 		if vExec.begins.Load() != 1 || vExec.ends.Load() != 1 || serverFrames.Load() != 1 {
 			_ = client.Close()
