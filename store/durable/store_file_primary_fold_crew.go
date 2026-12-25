@@ -1,0 +1,270 @@
+package durable
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+)
+
+// primaryFoldLeavesPerWorker is how many leaves a crew encodes per worker
+// before the writer places them. More leaves share the work more evenly and
+// hold more images.
+const primaryFoldLeavesPerWorker = 4
+
+// primaryFoldLane is what encoding one checkpoint leaf needs. The writer's lane
+// is the table's own scratch.
+type primaryFoldLane struct {
+	page         []byte
+	rows         *storeio.PrimaryLeafMutationScratch
+	builder      *storeio.UnifiedPrimaryLeafBuilder
+	changes      []storeio.CompactPrimaryChange
+	replacements []storeio.CommonPrimaryUnifiedReplacement
+}
+
+// primaryFoldedLeaf is a leaf's checkpoint image.
+type primaryFoldedLeaf struct {
+	image    []byte
+	firstKey []byte // empty when the leaf's rows kept their keys
+	rows     int
+	was      int // rows before the checkpoint
+}
+
+// primaryFoldCrew encodes the leaves of one checkpoint on several cores while
+// the writer waits. Encoding is most of a checkpoint's time and reads only
+// what the writer has already stopped changing. The writer places the images,
+// in the same order as it would without a crew.
+//
+// Crews belong to the process, so a table that is not in a checkpoint holds no
+// memory for one, and a crew's goroutines end with its checkpoint.
+type primaryFoldCrew struct {
+	lanes   []primaryFoldLane
+	workers int
+	leaves  []primaryFoldSlot
+	work    chan bool // true to encode a wave, false to leave
+	wave    sync.WaitGroup
+	next    atomic.Int32
+
+	table         *Table
+	base, visible *fileStoreState
+	pending       []filePrimaryPendingParent
+	generation    uint64
+}
+
+type primaryFoldSlot struct {
+	primaryFoldedLeaf
+	// ok is false for a leaf that only the writer can encode: one that needs new
+	// overflow pages, or that failed. The writer then encodes it from the start,
+	// so its error is the same as without a crew.
+	ok bool
+}
+
+var primaryFoldCrews sync.Pool
+
+// startPrimaryFoldCrew returns a crew for a checkpoint of the pending leaves,
+// or nil when the writer should encode them alone.
+func (c *Table) startPrimaryFoldCrew(base, visible *fileStoreState, generation uint64) (*primaryFoldCrew, error) {
+	workers := min(runtime.GOMAXPROCS(0), len(c.primaryPendingParents))
+	if workers < 2 || c.isColumnar() {
+		return nil, nil
+	}
+	crew, _ := primaryFoldCrews.Get().(*primaryFoldCrew)
+	if crew == nil || len(crew.lanes) < workers {
+		crew = &primaryFoldCrew{
+			lanes:  make([]primaryFoldLane, workers),
+			leaves: make([]primaryFoldSlot, workers*primaryFoldLeavesPerWorker),
+			work:   make(chan bool, workers),
+		}
+		for i := range crew.lanes {
+			crew.lanes[i] = primaryFoldLane{
+				page:    make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes),
+				rows:    storeio.NewPrimaryLeafMutationScratch(storeio.CommonPrimaryLeafMaxExtentBytes),
+				builder: storeio.NewUnifiedPrimaryLeafBuilder(),
+			}
+		}
+	}
+	for i := range crew.lanes[:workers] {
+		builder := crew.lanes[i].builder
+		if err := builder.SetCompactPrimarySummaries(nil); err != nil {
+			return nil, err
+		}
+		if err := builder.SetOpaqueValues(c.options.OpaqueValues); err != nil {
+			return nil, err
+		}
+		if err := builder.SetCompactPrimarySummaries(c.options.skipIndexes); err != nil {
+			return nil, err
+		}
+	}
+	crew.workers = workers
+	crew.table, crew.base, crew.visible, crew.generation = c, base, visible, generation
+	for i := 1; i < workers; i++ {
+		go crew.run(&crew.lanes[i])
+	}
+	return crew, nil
+}
+
+// encode encodes the next leaves of pending and returns their images, which
+// stay valid until its next call.
+func (crew *primaryFoldCrew) encode(pending []filePrimaryPendingParent) []primaryFoldSlot {
+	leaves := crew.leaves[:min(len(pending), crew.workers*primaryFoldLeavesPerWorker)]
+	crew.pending = pending[:len(leaves)]
+	crew.next.Store(0)
+	helpers := min(crew.workers, len(leaves)) - 1
+	crew.wave.Add(helpers)
+	for range helpers {
+		crew.work <- true
+	}
+	crew.encodeWave(&crew.lanes[0])
+	crew.wave.Wait()
+	return leaves
+}
+
+func (crew *primaryFoldCrew) run(lane *primaryFoldLane) {
+	for <-crew.work {
+		crew.encodeWave(lane)
+		crew.wave.Done()
+	}
+	crew.wave.Done()
+}
+
+func (crew *primaryFoldCrew) encodeWave(lane *primaryFoldLane) {
+	for {
+		i := int(crew.next.Add(1)) - 1
+		if i >= len(crew.pending) {
+			return
+		}
+		crew.leaves[i].ok = crew.encodeLeaf(lane, &crew.pending[i], &crew.leaves[i].primaryFoldedLeaf)
+	}
+}
+
+func (crew *primaryFoldCrew) encodeLeaf(
+	lane *primaryFoldLane, pending *filePrimaryPendingParent, dst *primaryFoldedLeaf,
+) bool {
+	c := crew.table
+	lease, err := c.cache.Acquire(pending.volatileRef)
+	if err != nil {
+		return false
+	}
+	defer lease.Release()
+	if storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafCompact {
+		return false
+	}
+	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripePage(
+		lease.Header(), lease.Page(), c.storeID, pending.leafRoute.Bucket,
+	)
+	if !ok {
+		return false
+	}
+	leaf, err := c.encodeFoldedPrimaryLeaf(
+		lane, nil, crew.base, crew.visible, pending.volatileRef, lease.Page(), &stripe,
+		pending.leafRoute.Bucket, crew.generation,
+	)
+	if err != nil || leaf.rows == 0 && leaf.was > 0 {
+		// The writer notes the keys of emptied leaves from their pages.
+		return false
+	}
+	dst.image = append(dst.image[:0], leaf.image...)
+	dst.firstKey = append(dst.firstKey[:0], leaf.firstKey...)
+	dst.rows, dst.was = leaf.rows, leaf.was
+	return true
+}
+
+// finish ends the crew's goroutines and gives its memory back.
+func (crew *primaryFoldCrew) finish() {
+	crew.wave.Add(crew.workers - 1)
+	for range crew.workers - 1 {
+		crew.work <- false
+	}
+	crew.wave.Wait()
+	for i := range crew.lanes {
+		lane := &crew.lanes[i]
+		clear(lane.changes[:cap(lane.changes)])
+		clear(lane.replacements[:cap(lane.replacements)])
+	}
+	crew.table, crew.base, crew.visible, crew.pending = nil, nil, nil, nil
+	primaryFoldCrews.Put(crew)
+}
+
+// errPrimaryFoldNeedsWriter reports a leaf that needs new overflow pages.
+var errPrimaryFoldNeedsWriter = errors.New("vibedb: leaf needs the checkpoint's writer")
+
+// encodeFoldedPrimaryLeaf builds a checkpoint's image of one leaf from its page
+// and its waiting overlay rows. The result borrows lane until its next use. tx
+// takes the leaf's new overflow pages; without one, a leaf that needs them is
+// errPrimaryFoldNeedsWriter.
+func (c *Table) encodeFoldedPrimaryLeaf(
+	lane *primaryFoldLane, tx *storeio.WriteTransaction,
+	base, visible *fileStoreState, source storeio.PageRef, page []byte,
+	stripe *storeio.CompactPrimaryStripeView, bucket storeio.BucketID, generation uint64,
+) (primaryFoldedLeaf, error) {
+	image, rows, firstKey, merged, err := c.foldPrimaryColumns(
+		lane, base, visible, source, page, stripe, bucket, generation,
+	)
+	if merged || err != nil {
+		return primaryFoldedLeaf{image: image, firstKey: firstKey, rows: rows, was: stripe.Len()}, err
+	}
+	records, err := stripe.RenderRecordsWithScratch(lane.rows)
+	if err != nil {
+		return primaryFoldedLeaf{}, fmt.Errorf(
+			"render compact checkpoint bucket=%d rows=%d: %w", bucket, stripe.Len(), err,
+		)
+	}
+	if c.overlay().pendingBucket(bucket) {
+		records, err = c.overlay().applyBucket(records, bucket, generation)
+		if err != nil {
+			return primaryFoldedLeaf{}, fmt.Errorf(
+				"apply compact checkpoint overlay bucket=%d base_rows=%d: %w", bucket, stripe.Len(), err,
+			)
+		}
+		if !primarySlotGeometryMaintained(visible.root) &&
+			stripe.Len() >= storeio.CommonPrimaryLeafWideSlots {
+			// Overlay inserts on an unindexed >=256-row leaf carry
+			// overlay-local 8-bit slots that are independent of
+			// base posting slots. Clear slots before re-encoding so
+			// a folded <=256-row unindexed leaf uses canonical rank
+			// slots without duplicate-slot collisions.
+			for row := range records {
+				records[row].Slot = 0
+			}
+		}
+	}
+	for row := range records {
+		head := records[row].Value.Overflow
+		if !records[row].Value.IsOverflow() || head.Offset < base.fileEnd {
+			continue
+		}
+		if tx == nil {
+			return primaryFoldedLeaf{}, errPrimaryFoldNeedsWriter
+		}
+		records[row].Value.Overflow, err = c.restagePrimaryOverflowChain(
+			tx, head, c.primaryLeafBounds(visible), generation,
+		)
+		if err != nil {
+			return primaryFoldedLeaf{}, err
+		}
+	}
+	header := stripe.Header()
+	header.Generation = generation
+	lane.builder.SetBaseFSSTHint(stripe)
+	image, err = storeio.EncodeBestCompactPrimaryStripe(lane.page, header, c.storeID, records, lane.builder)
+	lane.builder.SetBaseFSSTHint(nil)
+	if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
+		if tx == nil {
+			return primaryFoldedLeaf{}, errPrimaryFoldNeedsWriter
+		}
+		image, err = c.encodeFullLeafWithOverflow(lane, tx, header, records, generation)
+	}
+	if err != nil {
+		return primaryFoldedLeaf{}, fmt.Errorf(
+			"encode compact checkpoint bucket=%d rows=%d: %w", bucket, len(records), err,
+		)
+	}
+	leaf := primaryFoldedLeaf{image: image, rows: len(records), was: stripe.Len()}
+	if len(records) > 0 {
+		leaf.firstKey = records[0].Key
+	}
+	return leaf, nil
+}

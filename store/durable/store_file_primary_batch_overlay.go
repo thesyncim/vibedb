@@ -55,9 +55,7 @@ func (c *Table) primaryBatchShouldSkipInsertOverlay(
 		if err != nil {
 			return false, err
 		}
-		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-			lease.Header(), lease.Payload(), c.storeID, resident.Bucket,
-		)
+		stripe, ok := lease.CompactPrimaryStripe(c.storeID, resident.Bucket)
 		if !ok {
 			lease.Release()
 			return false, nil
@@ -183,9 +181,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 			lease.Release()
 			return stagedPrimaryBatch{}, false, false, nil
 		}
-		stripe, stripeOK := storeio.AdmittedCachedCompactPrimaryStripe(
-			lease.Header(), lease.Payload(), c.storeID, leaf.resident.Bucket,
-		)
+		stripe, stripeOK := lease.CompactPrimaryStripe(c.storeID, leaf.resident.Bucket)
 		if !stripeOK {
 			lease.Release()
 			return stagedPrimaryBatch{}, true, false, storeio.ErrCommonPrimaryLeafCorrupt
@@ -660,9 +656,7 @@ func (c *Table) stagePrimaryBatchUnifiedOverlayLocked(
 		if acquireErr != nil {
 			return stagedPrimaryBatch{}, true, acquireErr
 		}
-		stripe, stripeOK := storeio.AdmittedCachedCompactPrimaryStripe(
-			lease.Header(), lease.Payload(), c.storeID, leaf.resident.Bucket,
-		)
+		stripe, stripeOK := lease.CompactPrimaryStripe(c.storeID, leaf.resident.Bucket)
 		if !stripeOK {
 			lease.Release()
 			return stagedPrimaryBatch{}, false, nil

@@ -152,7 +152,7 @@ func (c *Table) materializePrimaryOverlayPressureLocked() error {
 // shorter value, because the rows that stay may compress worse without it. A
 // fold cannot split the leaf, but the leaf's next write does.
 func (c *Table) encodeFullLeafWithOverflow(
-	tx *storeio.WriteTransaction, header storeio.CommonPrimaryLeafHeader,
+	lane *primaryFoldLane, tx *storeio.WriteTransaction, header storeio.CommonPrimaryLeafHeader,
 	records []storeio.CommonPrimaryLeafRecord, generation uint64,
 ) ([]byte, error) {
 	for target := storeio.CommonPrimaryLeafMaxExtentBytes / 16; ; target *= 2 {
@@ -176,12 +176,39 @@ func (c *Table) encodeFullLeafWithOverflow(
 			moved += len(value)
 		}
 		image, err := storeio.EncodeBestCompactPrimaryStripe(
-			c.primaryLeafScratch, header, c.storeID, records, c.primaryUnifiedBuilder,
+			lane.page, header, c.storeID, records, lane.builder,
 		)
 		if !errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
 			return image, err
 		}
 	}
+}
+
+// stageFoldedPrimaryLeaf writes a leaf's image near its place in key order and
+// retires the leaf's last page.
+func (c *Table) stageFoldedPrimaryLeaf(
+	tx *storeio.WriteTransaction, base *fileStoreState, pending *filePrimaryPendingParent,
+	dataStart uint64, leaf *primaryFoldedLeaf,
+) error {
+	page, err := tx.AllocateNear(
+		storeio.PagePrimaryLeaf, uint32(len(leaf.image)), pending.volatileRef.LogicalID,
+		primaryLeafPlacementHint(pending.leafRoute.Bucket, dataStart),
+	)
+	if err != nil {
+		return err
+	}
+	copy(page.Bytes(), leaf.image)
+	if err := page.Stage(); err != nil {
+		return err
+	}
+	if leaf.rows > 0 && leaf.rows < leaf.was && c.primaryUnderfilledCount < primaryLeafMergeBudgetPerFold {
+		if header, _, err := storeio.OpenPage(leaf.image); err == nil &&
+			primaryLeafIsUnderfilled(leaf.rows, int(header.PayloadLength), len(leaf.image)) {
+			c.recordUnderfilledPrimaryLeafLocked(leaf.firstKey)
+		}
+	}
+	pending.checkpointLeaf = page.Ref()
+	return c.appendPrimaryRetirement(base, pending.leafRoute.Ref)
 }
 
 func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
@@ -368,6 +395,26 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 				}
 			}()
 		}
+		lane := primaryFoldLane{
+			page: c.primaryLeafScratch, rows: c.primaryLeafMutationScratch,
+			builder: c.primaryUnifiedBuilder,
+			changes: c.batchPrimaryChanges, replacements: c.batchPrimaryReplacements,
+		}
+		defer func() {
+			c.batchPrimaryChanges, c.batchPrimaryReplacements = lane.changes, lane.replacements
+		}()
+		var crew *primaryFoldCrew
+		var folded []primaryFoldSlot
+		if nativeContexts == 0 {
+			if crew, err = c.startPrimaryFoldCrew(base, visible, generation); err != nil {
+				return err
+			}
+			defer func() {
+				if crew != nil {
+					crew.finish()
+				}
+			}()
+		}
 		waveWidth := max(1, nativeContexts)
 		for index := range c.primaryPendingParents {
 			waveIndex := index % waveWidth
@@ -420,6 +467,21 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 					continue
 				}
 			}
+			if crew != nil {
+				if len(folded) == 0 {
+					folded = crew.encode(c.primaryPendingParents[index:])
+				}
+				leaf := &folded[0]
+				folded = folded[1:]
+				if leaf.ok {
+					if stageErr := c.stageFoldedPrimaryLeaf(
+						tx, base, pending, layout.DataStart, &leaf.primaryFoldedLeaf,
+					); stageErr != nil {
+						return stageErr
+					}
+					continue
+				}
+			}
 			lease, acquireErr := c.cache.Acquire(
 				pending.volatileRef,
 			)
@@ -442,125 +504,24 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 						header, pageBytes,
 					)
 				}
-				image, rows, firstKey, merged, renderErr := c.foldPrimaryColumns(
-					base, visible, pending.volatileRef, lease.Page(), &stripe,
+				leaf, encodeErr := c.encodeFoldedPrimaryLeaf(
+					&lane, tx, base, visible, pending.volatileRef, lease.Page(), &stripe,
 					pending.leafRoute.Bucket, generation,
 				)
-				if !merged && renderErr == nil {
-					var records []storeio.CommonPrimaryLeafRecord
-					records, renderErr =
-						stripe.RenderRecordsWithScratch(
-							c.primaryLeafMutationScratch,
-						)
-					if renderErr != nil {
-						renderErr = fmt.Errorf(
-							"render compact checkpoint bucket=%d rows=%d: %w",
-							pending.leafRoute.Bucket, stripe.Len(), renderErr,
-						)
-					}
-					if renderErr == nil && c.overlay().pendingBucket(
-						pending.leafRoute.Bucket,
-					) {
-						records, renderErr = c.overlay().applyBucket(
-							records, pending.leafRoute.Bucket, generation,
-						)
-						if renderErr != nil {
-							renderErr = fmt.Errorf(
-								"apply compact checkpoint overlay bucket=%d base_rows=%d: %w",
-								pending.leafRoute.Bucket, stripe.Len(), renderErr,
-							)
-						} else if !primarySlotGeometryMaintained(visible.root) &&
-							stripe.Len() >= storeio.CommonPrimaryLeafWideSlots {
-							// Overlay inserts on an unindexed >=256-row leaf carry
-							// overlay-local 8-bit slots that are independent of
-							// base posting slots. Clear slots before re-encoding so
-							// a folded <=256-row unindexed leaf uses canonical rank
-							// slots without duplicate-slot collisions.
-							for row := range records {
-								records[row].Slot = 0
-							}
-						}
-					}
-					if renderErr == nil {
-						for row := range records {
-							head := records[row].Value.Overflow
-							if !records[row].Value.IsOverflow() || head.Offset < base.fileEnd {
-								continue
-							}
-							records[row].Value.Overflow, renderErr =
-								c.restagePrimaryOverflowChain(
-									tx, head, c.primaryLeafBounds(visible), generation,
-								)
-							if renderErr != nil {
-								break
-							}
-						}
-					}
-					leafHeader := stripe.Header()
-					leafHeader.Generation = generation
-					if renderErr == nil {
-						c.primaryUnifiedBuilder.SetBaseFSSTHint(&stripe)
-						image, renderErr =
-							storeio.EncodeBestCompactPrimaryStripe(
-								c.primaryLeafScratch, leafHeader, c.storeID,
-								records, c.primaryUnifiedBuilder,
-							)
-						c.primaryUnifiedBuilder.SetBaseFSSTHint(nil)
-						if errors.Is(renderErr, storeio.ErrCommonPrimaryLeafFull) {
-							image, renderErr = c.encodeFullLeafWithOverflow(
-								tx, leafHeader, records, generation,
-							)
-						}
-						if renderErr != nil {
-							renderErr = fmt.Errorf(
-								"encode compact checkpoint bucket=%d rows=%d: %w",
-								pending.leafRoute.Bucket, len(records), renderErr,
-							)
-						}
-					}
-					rows = len(records)
-					if rows > 0 {
-						firstKey = records[0].Key
-					}
+				if encodeErr == nil {
+					encodeErr = c.stageFoldedPrimaryLeaf(tx, base, pending, layout.DataStart, &leaf)
 				}
-				var page storeio.TransactionPage
-				if renderErr == nil {
-					page, renderErr = tx.AllocateNear(
-						storeio.PagePrimaryLeaf, uint32(len(image)),
-						pending.volatileRef.LogicalID,
-						primaryLeafPlacementHint(
-							pending.leafRoute.Bucket,
-							layout.DataStart,
-						),
-					)
-				}
-				if renderErr == nil {
-					copy(page.Bytes(), image)
-					renderErr = page.Stage()
-				}
-				if renderErr == nil && rows == 0 && stripe.Len() > 0 &&
+				if encodeErr == nil && leaf.rows == 0 && leaf.was > 0 &&
 					c.primaryEmptyCount < primaryLeafEmptyReclaimBudgetPerFold {
 					slot := c.primaryEmptyCount
 					if key, ok := stripe.AppendKey(c.primaryEmptyKeys[slot][:0], 0); ok && len(key) > 0 {
 						c.primaryEmptyKeys[slot] = key
 						c.primaryEmptyCount++
 					}
-				} else if renderErr == nil && rows > 0 && rows < stripe.Len() &&
-					c.primaryUnderfilledCount < primaryLeafMergeBudgetPerFold {
-					if hdr, _, hdrErr := storeio.OpenPage(image); hdrErr == nil &&
-						primaryLeafIsUnderfilled(rows, int(hdr.PayloadLength), len(image)) {
-						c.recordUnderfilledPrimaryLeafLocked(firstKey)
-					}
 				}
 				lease.Release()
-				if renderErr != nil {
-					return renderErr
-				}
-				pending.checkpointLeaf = page.Ref()
-				if appendErr := c.appendPrimaryRetirement(
-					base, pending.leafRoute.Ref,
-				); appendErr != nil {
-					return appendErr
+				if encodeErr != nil {
+					return encodeErr
 				}
 				continue
 			}
@@ -631,6 +592,10 @@ func (c *Table) materializePrimaryParentsOnceLocked() (err error) {
 			); appendErr != nil {
 				return appendErr
 			}
+		}
+		if crew != nil {
+			crew.finish()
+			crew = nil
 		}
 		if nativeWorkersRunning {
 			c.stopPrimaryNativeFoldWorkers(nativeContexts)

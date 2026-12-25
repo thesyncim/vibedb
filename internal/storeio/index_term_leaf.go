@@ -719,8 +719,23 @@ func OpenIndexTermLeaf(
 	storeID [16]byte,
 	live IndexTermLeafLiveLookup,
 ) (IndexTermLeafView, error) {
+	return openIndexTermLeaf(encoded, storeID, live, true)
+}
+
+// OpenBuiltIndexTermLeaf opens a leaf that the caller has just encoded, whose
+// bytes no other code has held. It checks the layout but not the checksum,
+// the keys or the postings.
+func OpenBuiltIndexTermLeaf(
+	encoded []byte, storeID [16]byte, live IndexTermLeafLiveLookup,
+) (IndexTermLeafView, error) {
+	return openIndexTermLeaf(encoded, storeID, live, false)
+}
+
+func openIndexTermLeaf(
+	encoded []byte, storeID [16]byte, live IndexTermLeafLiveLookup, admit bool,
+) (IndexTermLeafView, error) {
 	if len(encoded) >= indexTermLeafHeaderBytes && len(encoded) <= IndexTermLeafMaxBytes && string(encoded[:4]) == denseLeafMagic {
-		return openDenseLeaf(encoded, storeID, live)
+		return openDenseLeaf(encoded, storeID, live, admit)
 	}
 	if len(encoded) < indexTermLeafHeaderBytes ||
 		len(encoded) > IndexTermLeafMaxBytes ||
@@ -729,7 +744,7 @@ func OpenIndexTermLeaf(
 		encoded[5] != IndexTermLeafRestartInterval ||
 		binary.LittleEndian.Uint16(encoded[6:8])&^indexTermLeafKnownFlags != 0 ||
 		int(binary.LittleEndian.Uint32(encoded[8:12])) != len(encoded) ||
-		binary.LittleEndian.Uint32(encoded[28:32]) != indexTermLeafChecksum(encoded) {
+		admit && binary.LittleEndian.Uint32(encoded[28:32]) != indexTermLeafChecksum(encoded) {
 		return IndexTermLeafView{}, indexTermLeafCorrupt("header or checksum")
 	}
 	termCount := binary.LittleEndian.Uint16(encoded[12:14])
@@ -821,6 +836,9 @@ func OpenIndexTermLeaf(
 			)
 			view.globalStride = 0
 		}
+	}
+	if !admit {
+		return view, nil
 	}
 	if err := view.admitDictionaries(); err != nil {
 		return IndexTermLeafView{}, err

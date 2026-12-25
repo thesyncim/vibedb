@@ -27,6 +27,9 @@ func (a WriteAck) Pending() bool {
 	return a.table != nil && a.table.journalGroup.syncedAtomic.Load() < a.ticket
 }
 
+// SameTable reports whether one sync can cover both acknowledgements.
+func (a WriteAck) SameTable(b WriteAck) bool { return a.table == b.table }
+
 // Wait returns once the writes are durable and visible to readers.
 func (a WriteAck) Wait() error {
 	if a.table == nil {

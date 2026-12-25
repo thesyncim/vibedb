@@ -162,22 +162,23 @@ func (c *Table) mergePrimaryBatchColumns(
 // its rows: for an exact index, for overflow chains that this checkpoint makes
 // durable, or when the result doesn't fit.
 func (c *Table) foldPrimaryColumns(
+	lane *primaryFoldLane,
 	base, visible *fileStoreState, source storeio.PageRef, page []byte,
 	stripe *storeio.CompactPrimaryStripeView, bucket storeio.BucketID, generation uint64,
 ) (image []byte, rows int, firstKey []byte, ok bool, err error) {
 	if stripe.HasOverflowRows() && source.Offset >= base.fileEnd ||
-		!storeio.CanMergeCompactPrimaryStripe(stripe, c.primaryUnifiedBuilder) {
+		!storeio.CanMergeCompactPrimaryStripe(stripe, lane.builder) {
 		return nil, 0, nil, false, nil
 	}
 	preserveSlots := primarySlotGeometryMaintained(visible.root) || c.primaryExactActive()
 	header := stripe.Header()
-	c.batchPrimaryChanges = c.batchPrimaryChanges[:0]
+	lane.changes = lane.changes[:0]
 	var slotMatches bool
 	if c.overlay().pendingBucket(bucket) {
 		if preserveSlots {
-			c.batchPrimaryChanges, c.batchPrimaryReplacements, slotMatches, err =
+			lane.changes, lane.replacements, slotMatches, err =
 				c.overlay().appendBucketSlotPreservingChanges(
-					c.batchPrimaryChanges, c.batchPrimaryReplacements[:0], stripe, bucket, generation,
+					lane.changes, lane.replacements[:0], stripe, bucket, generation,
 				)
 			if err != nil {
 				return nil, 0, nil, false, err
@@ -185,26 +186,26 @@ func (c *Table) foldPrimaryColumns(
 			if !slotMatches {
 				return nil, 0, nil, false, nil
 			}
-			if len(c.batchPrimaryChanges) == 0 {
-				image, err = restampPrimaryLeaf(c.primaryLeafScratch, page, header.Generation, generation)
+			if len(lane.changes) == 0 {
+				image, err = restampPrimaryLeaf(lane.page, page, header.Generation, generation)
 				return image, stripe.Len(), nil, err == nil, err
 			}
 		} else {
-			c.batchPrimaryChanges, err = c.overlay().appendBucketChanges(
-				c.batchPrimaryChanges, bucket, generation,
+			lane.changes, err = c.overlay().appendBucketChanges(
+				lane.changes, bucket, generation,
 			)
 			if err != nil {
 				return nil, 0, nil, false, err
 			}
 		}
 	} else {
-		image, err = restampPrimaryLeaf(c.primaryLeafScratch, page, header.Generation, generation)
+		image, err = restampPrimaryLeaf(lane.page, page, header.Generation, generation)
 		return image, stripe.Len(), nil, err == nil, err
 	}
 	header.Generation = generation
-	allInlinePuts := len(c.batchPrimaryChanges) != 0
-	for i := range c.batchPrimaryChanges {
-		if c.batchPrimaryChanges[i].Remove || c.batchPrimaryChanges[i].Value.IsOverflow() {
+	allInlinePuts := len(lane.changes) != 0
+	for i := range lane.changes {
+		if lane.changes[i].Remove || lane.changes[i].Value.IsOverflow() {
 			allInlinePuts = false
 			break
 		}
@@ -212,7 +213,7 @@ func (c *Table) foldPrimaryColumns(
 	if allInlinePuts {
 		c.primaryCompactColumnPatchAttempts.Add(1)
 		if patched, rows, ok, patchErr := storeio.TryPatchCompactLeafInPlace(
-			c.primaryLeafScratch, header, stripe, c.batchPrimaryChanges, c.primaryUnifiedBuilder,
+			lane.page, header, stripe, lane.changes, lane.builder,
 		); patchErr != nil {
 			return nil, 0, nil, false, patchErr
 		} else if ok {
@@ -221,9 +222,9 @@ func (c *Table) foldPrimaryColumns(
 		}
 	}
 	if preserveSlots {
-		if generation > stripe.Header().Generation && len(c.batchPrimaryReplacements) > 0 {
+		if generation > stripe.Header().Generation && len(lane.replacements) > 0 {
 			if patched, ok, patchErr := stripe.PatchCompactPrimaryStripeReplacements(
-				c.primaryLeafScratch, generation, c.batchPrimaryReplacements, c.primaryUnifiedBuilder,
+				lane.page, generation, lane.replacements, lane.builder,
 			); patchErr != nil {
 				return nil, 0, nil, false, patchErr
 			} else if ok {
@@ -234,7 +235,7 @@ func (c *Table) foldPrimaryColumns(
 		return nil, 0, nil, false, nil
 	}
 	image, rows, err = storeio.MergeCompactPrimaryStripe(
-		c.primaryLeafScratch, header, stripe, c.batchPrimaryChanges, storeio.CompactPrimaryStripeMaxRows, c.primaryUnifiedBuilder,
+		lane.page, header, stripe, lane.changes, storeio.CompactPrimaryStripeMaxRows, lane.builder,
 	)
 	if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
 		return nil, 0, nil, false, nil
@@ -242,7 +243,7 @@ func (c *Table) foldPrimaryColumns(
 	if err != nil {
 		return nil, 0, nil, false, err
 	}
-	return image, rows, c.primaryUnifiedBuilder.MergedKey(0), true, nil
+	return image, rows, lane.builder.MergedKey(0), true, nil
 }
 
 // appendBucketSlotPreservingChanges collects sorted overlay changes when every

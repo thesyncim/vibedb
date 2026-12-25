@@ -1947,9 +1947,7 @@ func (c *Table) structuralSplitPrimaryMacroTablet(
 				if err != nil {
 					return nil, nil, nil, err
 				}
-				stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-					lease.Header(), lease.Payload(), c.storeID, source.bucket,
-				)
+				stripe, ok := lease.CompactPrimaryStripe(c.storeID, source.bucket)
 				if !ok {
 					lease.Release()
 					return nil, nil, nil, storeio.ErrCommonPrimaryLeafCorrupt
@@ -2086,9 +2084,7 @@ func (c *Table) primaryLeafEmpty(keyBytes []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	view, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-		lease.Header(), lease.Payload(), c.storeID, route.Bucket,
-	)
+	view, ok := lease.CompactPrimaryStripe(c.storeID, route.Bucket)
 	if !ok {
 		lease.Release()
 		return false, storeio.ErrCommonPrimaryLeafCorrupt
@@ -2504,12 +2500,8 @@ func (c *Table) structuralMergeUnderfilledPrimaryLeaf(
 	}
 	defer rightLease.Release()
 
-	leftStripe, leftOK := storeio.AdmittedCachedCompactPrimaryStripe(
-		leftLease.Header(), leftLease.Payload(), c.storeID, left.bucket,
-	)
-	rightStripe, rightOK := storeio.AdmittedCachedCompactPrimaryStripe(
-		rightLease.Header(), rightLease.Payload(), c.storeID, right.bucket,
-	)
+	leftStripe, leftOK := leftLease.CompactPrimaryStripe(c.storeID, left.bucket)
+	rightStripe, rightOK := rightLease.CompactPrimaryStripe(c.storeID, right.bucket)
 	if !leftOK || !rightOK {
 		return false, nil
 	}

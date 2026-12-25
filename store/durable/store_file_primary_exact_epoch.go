@@ -2297,6 +2297,10 @@ func (c *Table) foldRebuildRange(
 	return out, nil
 }
 
+// admitBuiltIndexLeaves makes folds check every index leaf they encode as if it
+// came from disk. Tests set it; it takes half of an index fold's time.
+var admitBuiltIndexLeaves = false
+
 // foldEmitCutLeaves runs the shared cutter over a merged term sequence and
 // encodes each emitted leaf into a fresh resident leaf (GC-owned bytes,
 // admitted view, zero ref — the staging layer writes it durable).
@@ -2329,11 +2333,15 @@ func (c *Table) foldEmitCutLeaves(
 		if err != nil {
 			return err
 		}
-		view, err := storeio.OpenIndexTermLeaf(encoded, c.storeID, admit)
+		if admitBuiltIndexLeaves {
+			if _, err := storeio.OpenIndexTermLeaf(encoded, c.storeID, admit); err != nil {
+				return err
+			}
+		}
+		view, err := storeio.OpenBuiltIndexTermLeaf(encoded, c.storeID, lookup)
 		if err != nil {
 			return err
 		}
-		view = view.WithLive(lookup)
 		leaf, err := c.newPrimaryExactResidentLeaf(encoded, view, piece)
 		leaf.writerOwned = writer
 		if err != nil {

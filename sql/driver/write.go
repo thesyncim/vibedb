@@ -149,25 +149,19 @@ func (c *conn) execMutationCoreContext(
 	if statement.Kind() == query.DDLCreateIndex {
 		return d.createIndexContextJob(ctx, statement, jobID)
 	}
-	kind := statement.Kind()
-	rows := kind == query.DMLInsert || kind == query.DMLUpdate || kind == query.DMLDelete
-	if rows {
-		if err := lockWriterContext(ctx, &d.mu); err != nil {
-			return nil, err
+	switch statement.Kind() {
+	case query.DMLInsert, query.DMLUpdate, query.DMLDelete:
+		c.turn.set(c, ctx, statement, args, prepared)
+		res, trigger, err := d.runTurn(&c.turn)
+		if trigger {
+			return c.triggerAutocommit(ctx, statement, args, prepared, nil, nil)
 		}
-	} else if err := lockContext(ctx, &d.mu); err != nil {
+		return res, err
+	}
+	if err := lockContext(ctx, &d.mu); err != nil {
 		return nil, err
 	}
-	var held *table
-	if !d.closed && (c.triggerTargetLocked(statement) || c.streamInsertTargetLocked(statement, prepared)) {
-		d.mu.Unlock()
-		return c.triggerAutocommit(ctx, statement, args, prepared, nil, nil)
-	}
-	defer func() {
-		if err = d.unlockWriter(held, err); err != nil {
-			res = nil
-		}
-	}()
+	defer d.mu.Unlock()
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
@@ -236,23 +230,6 @@ func (c *conn) execMutationCoreContext(
 			return nil, err
 		}
 		return result{}, nil
-	}
-	t, ok := d.tables[statement.Table()]
-	if !ok {
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, statement.Table())
-	}
-	if rows && d.holdWritesLocked(statement.Table(), t) {
-		held = t
-	}
-	switch kind {
-	case query.DMLInsert:
-		var source *insertSelectPlan
-		if prepared != nil {
-			source = prepared.insertSource
-		}
-		return c.insertLocked(ctx, statement, args, t, source, nil, nil)
-	case query.DMLUpdate, query.DMLDelete:
-		return c.changeRowsLocked(ctx, statement, args, t, nil, nil)
 	}
 	return nil, fmt.Errorf("vibedb: unsupported statement %s", statement.Kind())
 }
@@ -1292,65 +1269,22 @@ func (c *conn) mutationReturningCoreContext(
 	if err := c.requireDirectWriteAllowed(); err != nil {
 		return cursor, err
 	}
-	d := c.db
-	if err := lockWriterContext(ctx, &d.mu); err != nil {
-		return cursor, err
-	}
-	if !d.closed && (c.triggerTargetLocked(statement) || c.streamInsertTargetLocked(statement, prepared)) {
-		d.mu.Unlock()
-		_, err := c.triggerAutocommit(ctx, statement, args, prepared, returning, &cursor)
-		return cursor, err
-	}
-	var held *table
-	defer func() {
-		if err = d.unlockWriter(held, err); err != nil {
-			cursor = query.Cursor{}
-		}
-	}()
-	if d.closed {
-		return cursor, sqldriver.ErrBadConn
-	}
-	if err := contextCheckpoint(ctx); err != nil {
-		return cursor, err
-	}
-	if err := d.settleCatalogLocked(); err != nil {
-		return cursor, err
-	}
-	if prepared != nil {
-		if err := prepared.validateViewDependenciesLocked(); err != nil {
-			return cursor, err
-		}
-	}
-	if err := d.validateViewTableTargetLocked(statement.Tree()); err != nil {
-		return cursor, err
-	}
 	if returning == nil {
 		return cursor, errors.New(
 			"vibedb: internal returning execution requires a RETURNING projection",
 		)
 	}
-	t, ok := d.tables[statement.Table()]
-	if !ok {
-		return cursor, fmt.Errorf(
-			"%w: %q", ErrTableNotFound, statement.Table(),
-		)
-	}
-	if d.holdWritesLocked(statement.Table(), t) {
-		held = t
-	}
 	switch statement.Kind() {
-	case query.DMLInsert:
-		var source *insertSelectPlan
-		if prepared != nil {
-			source = prepared.insertSource
-		}
-		_, err = c.insertLocked(
-			ctx, statement, args, t, source, returning, &cursor,
-		)
-	case query.DMLUpdate, query.DMLDelete:
-		_, err = c.changeRowsLocked(ctx, statement, args, t, returning, &cursor)
+	case query.DMLInsert, query.DMLUpdate, query.DMLDelete:
 	default:
-		err = fmt.Errorf("vibedb: %s does not support RETURNING", statement.Kind())
+		return cursor, fmt.Errorf("vibedb: %s does not support RETURNING", statement.Kind())
+	}
+	c.turn.set(c, ctx, statement, args, prepared)
+	c.turn.returning, c.turn.cursor = returning, &cursor
+	_, trigger, err := c.db.runTurn(&c.turn)
+	if trigger {
+		_, err = c.triggerAutocommit(ctx, statement, args, prepared, returning, &cursor)
+		return cursor, err
 	}
 	if err != nil {
 		return query.Cursor{}, err
