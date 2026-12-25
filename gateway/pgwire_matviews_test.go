@@ -1123,3 +1123,109 @@ func TestRefreshJobCancelBeforePublish(t *testing.T) {
 	exec("REFRESH MATERIALIZED VIEW frozen")
 	check(2)
 }
+
+// refreshedPlan refreshes a materialized view after its statement found the
+// view current and before the plan runs.
+type refreshedPlan struct {
+	pgwire.BackendStatement
+	refresh func()
+	runs    int
+}
+
+func (p *refreshedPlan) run() {
+	if p.runs++; p.runs == 1 {
+		p.refresh()
+	}
+}
+
+func (p *refreshedPlan) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) error {
+	p.run()
+	return p.BackendStatement.QueryInto(ctx, args, rows)
+}
+
+func (p *refreshedPlan) Exec(ctx context.Context, args []any) (sqldriver.Result, error) {
+	p.run()
+	return p.BackendStatement.Exec(ctx, args)
+}
+
+func TestMatViewStatementsFollowRefresh(t *testing.T) {
+	h := newLiveRF3MatViewHarness(t)
+	server, b := h.openServer(t, &memoryViews{}, true)
+	defer server.Close()
+	ctx := t.Context()
+	owner, err := b.OpenSession(ctx, pgwire.SessionIdentity{User: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	exec := func(text string) {
+		t.Helper()
+		if _, err := owner.Exec(ctx, text); err != nil {
+			t.Fatalf("%s: %v", text, err)
+		}
+	}
+	exec("INSERT INTO customers (id, name, tier) VALUES (1, 'Alice', 'gold')")
+	exec("CREATE MATERIALIZED VIEW names AS SELECT id, name FROM customers")
+	opened, err := b.NewSession(ctx, pgwire.SessionIdentity{User: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	s := opened.(*postgresSession)
+	// prepare returns the statement of text, whose first run meets a refresh.
+	prepare := func(text string) (*viewStatement, *refreshedPlan) {
+		t.Helper()
+		stmt, err := s.Prepare(ctx, text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, ok := stmt.(*viewStatement)
+		if !ok {
+			t.Fatalf("%s prepares a %T", text, stmt)
+		}
+		plan := &refreshedPlan{BackendStatement: v.BackendStatement,
+			refresh: func() { exec("REFRESH MATERIALIZED VIEW names") }}
+		v.BackendStatement = plan
+		return v, plan
+	}
+
+	for _, inTx := range []bool{false, true} {
+		if inTx {
+			if err := s.Begin(ctx, sqldriver.TxOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		v, plan := prepare("SELECT name FROM names")
+		var rows pgwire.BackendRows
+		if err := v.QueryInto(ctx, nil, &rows); err != nil {
+			t.Fatalf("read in transaction %v: %v", inTx, err)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if plan.runs != 1 || v.BackendStatement == pgwire.BackendStatement(plan) {
+			t.Fatalf("the old plan ran %d times", plan.runs)
+		}
+		_ = v.Close()
+		if inTx {
+			if err := s.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	v, _ := prepare("INSERT INTO orders (id, customer_id, cat, amount) SELECT id, id, 'x', 5 FROM names")
+	if result, err := v.Exec(ctx, nil); err != nil || result.RowsAffected != 1 {
+		t.Fatalf("INSERT of the view's rows: %+v, %v", result, err)
+	}
+	_ = v.Close()
+
+	// A view that is gone stays an error.
+	v, plan := prepare("SELECT name FROM names")
+	plan.refresh = func() { exec("DROP MATERIALIZED VIEW names") }
+	var rows pgwire.BackendRows
+	if err := v.QueryInto(ctx, nil, &rows); !undefinedRelation(err) {
+		t.Fatalf("read of a dropped view: %v", err)
+	}
+	_ = v.Close()
+}
