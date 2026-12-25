@@ -570,7 +570,9 @@ func TestRelationSpoolSinglePassHintBounds(t *testing.T) {
 		if err := frame.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
 			t.Fatal(err)
 		}
-		var spool relationSpool
+		// With storage of its own the spool takes none from the pool, so its
+		// capacity shows only what this statement reserved.
+		spool := relationSpool{columns: make([]spoolColumn, 0, 1)}
 		charge, err := spool.materialize(cur, 1, &frame, nil, "having hint spool")
 		if err != nil {
 			t.Fatalf("materialize: %v", err)

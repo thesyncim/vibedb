@@ -162,64 +162,6 @@ func (s *Snapshot) catalogBounds() storeio.GlobalTabletCatalogBounds {
 	}
 }
 
-// VRT1PlaneStreamScratch holds reusable cursor and byte-plane buffers for
-// zero-allocation streaming of fixed int64 columns from StructuralVRT1 leaves.
-type VRT1PlaneStreamScratch struct {
-	cursor storeio.PrimaryGraphCursor
-	planes storeio.VRT1PlaneStreamScratch
-	specs  []storeio.VRT1FixedInt64PlaneSpec
-}
-
-// VisitVRT1FixedInt64Columns streams requested fixed 8-byte int64/timestamp
-// columns directly from compressed StructuralVRT1 leaves via byte-plane
-// decoding with zero row reconstruction, zero FSST text decompression, and
-// zero warm allocations. Returns handled=false if any leaf is not a pure
-// StructuralVRT1 leaf so callers fall back cleanly.
-func (s *Snapshot) VisitVRT1FixedInt64Columns(
-	schema *TypedTupleSchema,
-	colIdxs []int,
-	scratch *VRT1PlaneStreamScratch,
-	visit func(rows int, cols [][]int64, nulls [][]bool) error,
-) (rows int, handled bool, err error) {
-	if s == nil || s.collection == nil || s.state == nil || schema == nil || scratch == nil || len(colIdxs) == 0 {
-		return 0, false, nil
-	}
-	if s.live != nil {
-		return 0, false, nil
-	}
-	if s.collection.isColumnar() {
-		return 0, false, nil
-	}
-	if cap(scratch.specs) < len(colIdxs) {
-		scratch.specs = make([]storeio.VRT1FixedInt64PlaneSpec, len(colIdxs))
-	}
-	specs := scratch.specs[:len(colIdxs)]
-	for i, ci := range colIdxs {
-		sp, ok := schema.FixedInt64PlaneSpec(ci)
-		if !ok {
-			return 0, false, nil
-		}
-		specs[i] = sp
-	}
-	root := &s.state.root
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           s.state.fileEnd,
-		NextLogicalID:     root.NextLogicalID,
-		AllocationQuantum: root.PageSize,
-	}
-	cursor := &scratch.cursor
-	if err := storeio.InitPrimaryGraphCursor(
-		cursor, s.collection.cache, root.PrimaryRoot, s.catalogBounds(), leafBounds, nil, nil,
-	); err != nil {
-		return 0, false, err
-	}
-	defer func() {
-		cursor.Close()
-		*cursor = storeio.PrimaryGraphCursor{}
-	}()
-	return cursor.VisitVRT1FixedInt64Planes(specs, &scratch.planes, visit)
-}
-
 type leafSkipper DataSkippingFilter
 
 func (f *leafSkipper) SkipLeaf(leaf *storeio.CompactPrimaryStripeView, rows int) (bool, error) {

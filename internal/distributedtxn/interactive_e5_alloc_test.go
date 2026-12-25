@@ -92,6 +92,17 @@ func TestPooledFanoutCtxLifecycleAndZeroAllocs(t *testing.T) {
 	}
 	releasePooledFanoutCtx(p)
 
+	// A context derived from p may outlive the fan-out: it still has a parent,
+	// and p is not handed to the next one.
+	watched := acquirePooledFanoutCtx(bg)
+	derived, cancel := context.WithCancel(watched)
+	defer cancel()
+	releasePooledFanoutCtx(watched)
+	<-derived.Done()
+	if watched.Value(watched) != nil || context.Cause(derived) != context.Canceled {
+		t.Fatalf("derived context ended with %v", context.Cause(derived))
+	}
+
 	p2 := acquirePooledFanoutCtx(bg)
 	if p2.Err() != nil {
 		t.Fatalf("reused ctx should be live, got %v", p2.Err())

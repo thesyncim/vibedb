@@ -126,6 +126,7 @@ func (f *valuesInsert) encode(row *sqlast.InsertRow) ([]byte, error) {
 			arena = *f.documents
 		}
 		start := len(arena)
+		f.exprPlan.statement = f.statement
 		arena, err := encodeFlatInsertDocumentWithExprsPlanInto(
 			arena, f.statement.InsertFlatFieldOrdinals(),
 			f.statement.SQL(), f.insert, row, f.args, limit, f.rows.env, meta,

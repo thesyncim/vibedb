@@ -152,24 +152,26 @@ type UnifiedPrimaryLeafBuilder struct {
 	ws           CanonicalWorkspace
 	opaqueValues bool
 	vrt1Shape    int
-	heap         []byte
-	spans        []UnifiedTokenSpan
-	rows         []unifiedPrimaryLeafRow
-	shapes       []unifiedPrimaryLeafShape
-	records      []CommonPrimaryLeafRecord
-	graphRecords []PrimaryGraphRecord
-	graphPlaced  bool
-	unplaced     bool
-	plan         unifiedPrefixPlan
-	shapeRows    []int32
-	shapeSavings []int64
-	counts       map[string]int
-	dictionary   []unifiedDictionaryCandidate
-	dictionaryID map[string]uint8
-	patchValues  []unifiedPrimaryPatchValueDelta
-	patchInteger [24]byte
-	compact      compactPrimaryBuildScratch
-	merge        compactPrimaryMergeScratch
+
+	typedDocument func(dst, row []byte) ([]byte, error)
+	heap          []byte
+	spans         []UnifiedTokenSpan
+	rows          []unifiedPrimaryLeafRow
+	shapes        []unifiedPrimaryLeafShape
+	records       []CommonPrimaryLeafRecord
+	graphRecords  []PrimaryGraphRecord
+	graphPlaced   bool
+	unplaced      bool
+	plan          unifiedPrefixPlan
+	shapeRows     []int32
+	shapeSavings  []int64
+	counts        map[string]int
+	dictionary    []unifiedDictionaryCandidate
+	dictionaryID  map[string]uint8
+	patchValues   []unifiedPrimaryPatchValueDelta
+	patchInteger  [24]byte
+	compact       compactPrimaryBuildScratch
+	merge         compactPrimaryMergeScratch
 	// compactSummaryPointers are table-catalog paths in canonical order.
 	// The per-path extrema slices are reused across every leaf build; they hold
 	// canonical ordered scalar keys, never document strings.
@@ -199,6 +201,14 @@ func (b *UnifiedPrimaryLeafBuilder) SetOpaqueValues(enabled bool) error {
 	}
 	b.opaqueValues = enabled
 	return nil
+}
+
+// SetTypedDocument makes the builder store VRT1 tuples as the documents that
+// render returns, appended to dst, so that a leaf holds one set of columns
+// however its rows arrived. Without it tuples share one raw column. Call it
+// only while the builder is idle.
+func (b *UnifiedPrimaryLeafBuilder) SetTypedDocument(render func(dst, row []byte) ([]byte, error)) {
+	b.typedDocument = render
 }
 
 // isVRT1Row reports whether src is a VRT1 binary tuple. Its first byte cannot
@@ -259,11 +269,18 @@ func (b *UnifiedPrimaryLeafBuilder) SetCompactPrimarySummaries(
 	return nil
 }
 
+// unifiedRowInWholeHeap is the heapOff of a row whose spans address the heap
+// as a whole. It has no spelling of its own.
+const unifiedRowInWholeHeap = -2
+
 // canonicalOf resolves row i's canonical spelling against the builder heap or
 // the borrowed input record it aliases.
 func (b *UnifiedPrimaryLeafBuilder) canonicalOf(i int) []byte {
 	row := &b.rows[i]
 	if row.heapOff < 0 {
+		if row.heapOff == unifiedRowInWholeHeap {
+			return b.heap
+		}
 		return b.inlineValueAt(i)[:row.length]
 	}
 	return b.heap[row.heapOff : int(row.heapOff)+int(row.length)]
@@ -597,6 +614,15 @@ func (b *UnifiedPrimaryLeafBuilder) extractRow(i, count int) error {
 	if len(inline) == 0 {
 		return fmt.Errorf("%w: unified leaf empty value", ErrInvalidWrite)
 	}
+	heapOff := -1
+	if b.typedDocument != nil && !b.opaqueValues && isVRT1Row(inline) {
+		// A tuple of another layout than the table's stays as it is.
+		start := len(b.heap)
+		if heap, err := b.typedDocument(b.heap, inline); err == nil {
+			b.heap, heapOff = heap, start
+			inline = heap[start:len(heap):len(heap)]
+		}
+	}
 	if b.opaqueValues || isVRT1Row(inline) {
 		if len(inline) > math.MaxInt32 {
 			return fmt.Errorf("%w: opaque unified leaf value", ErrInvalidWrite)
@@ -647,14 +673,14 @@ func (b *UnifiedPrimaryLeafBuilder) extractRow(i, count int) error {
 	// buildIndex validates raw UTF-8. This check is deliberately adjacent
 	// to that successful admission so the private checker can skip a
 	// second UTF-8 validation pass over each unescaped string.
-	canonicalInput := b.compact.bulkCanonical
+	canonicalInput := b.compact.bulkCanonical && heapOff < 0
 	if !canonicalInput {
 		canonicalInput = indexIsCanonicalValidatedTape(index, &b.ws)
 	}
 	if err := b.addCompactPrimarySummaryRow(inline); err != nil {
 		return err
 	}
-	row := unifiedPrimaryLeafRow{heapOff: -1}
+	row := unifiedPrimaryLeafRow{heapOff: int32(heapOff)}
 	if canonicalInput {
 		row.length = int32(len(inline))
 	} else {

@@ -51,7 +51,8 @@ func TestVRT1SQLCutoverPureStorageAndParity(t *testing.T) {
 		_ = db.Close()
 		t.Fatalf("multi insert: %v", err)
 	}
-	// Verify raw storage is pure VRT1 on disk.
+	// Rows are written as typed tuples; a checkpoint turns them into columns,
+	// which are read as documents.
 	rawDB := db.connector.db
 	rawDB.mu.RLock()
 	col := rawDB.tables["items"].collection
@@ -65,10 +66,12 @@ func TestVRT1SQLCutoverPureStorageAndParity(t *testing.T) {
 	for _, id := range []int64{1, 16, 17, 18} {
 		k := orderedkey.AppendInt64Ascending(keyBuf[:0], id)
 		raw, found, rerr := col.AppendRaw(nil, k)
-		if rerr != nil || !found || !durable.IsTypedTuple(raw) {
+		want := fmt.Sprintf(`{"body":"item-%d","grp":%d,"id":%d,"val":%d}`, id, id%4, id, id*10)
+		got, derr := storedDocument(col, raw)
+		if rerr != nil || !found || derr != nil || got != want || id == 18 && !durable.IsTypedTuple(raw) {
 			_ = sess.Close()
 			_ = db.Close()
-			t.Fatalf("row id=%d not stored as pure VRT1: found=%v err=%v raw=%q", id, found, rerr, raw)
+			t.Fatalf("row id=%d: found=%v err=%v,%v raw=%q, want %s", id, found, rerr, derr, raw, want)
 		}
 	}
 	// Verify UPDATE, ANALYZE, secondary-index lookup, aggregation, and ORDER BY LIMIT.
@@ -128,4 +131,14 @@ func TestVRT1SQLCutoverPureStorageAndParity(t *testing.T) {
 	if got, ok := cur.Cell(0).Int64(); !ok || got != 15 {
 		t.Fatalf("after reopen id=1 val = (%d,%v), want 15", got, ok)
 	}
+}
+
+// storedDocument returns the document of a stored row, whether the row is
+// still the typed tuple a statement wrote or comes from a leaf's columns.
+func storedDocument(table *durable.Table, raw []byte) (string, error) {
+	if !durable.IsTypedTuple(raw) {
+		return string(raw), nil
+	}
+	document, err := durable.AppendVRT1AsCanonicalJSON(nil, table.TypedTupleSchema(), raw)
+	return string(document), err
 }

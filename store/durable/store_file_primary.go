@@ -790,6 +790,8 @@ func withOpenedPrimaryCatalogNode(
 // table. The writer must be held and the table not yet reachable.
 func (c *Table) setupResidentPrimaryLocked(state *fileStoreState) error {
 	c.primaryUnifiedBuilder = storeio.NewUnifiedPrimaryLeafBuilder()
+	c.primaryUnifiedBuilder.SetTypedDocument(c.appendTypedDocument)
+	c.primaryUnifiedBuilder.SetKeepCodecs(true)
 	if err := c.primaryUnifiedBuilder.SetOpaqueValues(
 		c.options.OpaqueValues,
 	); err != nil {

@@ -124,7 +124,7 @@ func TestFieldDeltaOverlayHitZeroLeaseVRT1AndZeroAllocs(t *testing.T) {
 			if err != nil || !found {
 				t.Fatalf("id=%d: found=%v err=%v", idx+1, found, err)
 			}
-			gotVal, isNull, ok := ReadTypedTupleInt64(buf, schema, valCol)
+			gotVal, isNull, ok := typedRowInt64(buf, schema, valCol)
 			if !ok || isNull || gotVal != wantVal {
 				t.Fatalf("id=%d: val=%d isNull=%v ok=%v, want %d", idx+1, gotVal, isNull, ok, wantVal)
 			}

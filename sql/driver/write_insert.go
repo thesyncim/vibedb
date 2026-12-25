@@ -321,9 +321,15 @@ type insertExprPlan struct {
 	ordinalsLen int
 	cols        []insertExprCol
 	quotedBuf   []byte
+	// statement keeps the compiled expressions between executions.
+	statement *query.DMLStatement
+	computed  []sqlast.ResultColumn
 }
 
 func (p *insertExprPlan) reset() {
+	p.statement = nil
+	clear(p.computed)
+	p.computed = p.computed[:0]
 	p.insert = nil
 	p.meta = nil
 	p.ordinalsLen = 0
@@ -514,7 +520,11 @@ func encodeFlatInsertDocumentWithExprsPlanInto(
 		tsvTexts = make([]string, nCols)
 		jsonTrims = make([]string, nCols)
 	}
-	var cols []sqlast.ResultColumn
+	var localPlan insertExprPlan
+	if plan == nil {
+		plan = &localPlan
+	}
+	cols := plan.computed[:0]
 	for i := range nCols {
 		exprMap[i] = -1
 		if i < len(row.Exprs) && row.Exprs[i] != nil {
@@ -535,16 +545,23 @@ func encodeFlatInsertDocumentWithExprsPlanInto(
 	}
 	var evalCursor query.Cursor
 	if len(cols) > 0 {
-		var evalExec query.Exec
-		env.bind(&evalExec.Options)
-		sel := &sqlast.SelectStmt{Columns: cols, Params: len(args)}
-		evalStmt, err := query.PrepareParsedStatement(src, sel)
+		plan.computed = cols
+		var expressions *query.InsertRowExpressions
+		var err error
+		owned := true
+		if plan.statement != nil {
+			expressions, owned, err = plan.statement.InsertRowExpressions(row, cols)
+		} else {
+			expressions, err = query.PrepareInsertRowExpressions(src, cols, len(args))
+		}
 		if err != nil {
 			return dst, err
 		}
-		defer evalStmt.Release()
-		defer evalExec.Release()
-		cur, err := evalStmt.RunInto(&evalExec, query.Source{}, args)
+		if owned {
+			defer expressions.Release()
+		}
+		env.bind(&expressions.Exec.Options)
+		cur, err := expressions.Run(args)
 		if err != nil {
 			return dst, err
 		}
@@ -567,10 +584,6 @@ func encodeFlatInsertDocumentWithExprsPlanInto(
 		tsvBuf = (*tsvBufPtr)[:0]
 	} else {
 		tsvBuf = tsvStack[:0]
-	}
-	var localPlan insertExprPlan
-	if plan == nil {
-		plan = &localPlan
 	}
 	planCols := plan.prepare(insert, ordinals, meta)
 	quotedBuf := plan.quotedBuf

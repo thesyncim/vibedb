@@ -155,13 +155,12 @@ func TestColumnBlockShapes(t *testing.T) {
 	}
 }
 
-// Rows without columns are delivered as JSON documents even when the table
-// stores them as typed tuples, and decoding them does not allocate.
-func TestVisitColumnBlocksDeliversTypedRowsAsJSON(t *testing.T) {
+// A table of typed tuples keeps its leaves as columns, so a scan reads them
+// like the columns of documents and does not allocate.
+func TestVisitColumnBlocksOfTypedRows(t *testing.T) {
 	_, table, schema := openPureVRT1TestTable(t, false)
 	defer table.Close()
 	const rows = 40
-	var want []string
 	for i := range rows {
 		raw, err := EncodeTypedTupleInto(nil, schema, []TypedValue{
 			{Kind: TypedColInt64, Int64: int64(i)}, {Kind: TypedColInt64, Int64: int64(i % 7)},
@@ -173,11 +172,6 @@ func TestVisitColumnBlocksDeliversTypedRowsAsJSON(t *testing.T) {
 		if _, err := table.Put([]byte(fmt.Sprintf("k%03d", i)), raw); err != nil {
 			t.Fatal(err)
 		}
-		document, err := AppendVRT1AsCanonicalJSON(nil, schema, raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		want = append(want, string(document))
 	}
 	snapshot, err := table.Snapshot()
 	if err != nil {
@@ -190,14 +184,20 @@ func TestVisitColumnBlocksDeliversTypedRowsAsJSON(t *testing.T) {
 	}
 	var scratch ColumnBlockScratch
 	n, mismatch := 0, ""
-	visit := func(int, []storeio.ColumnBlock) error { return errors.New("typed rows have no columns") }
-	row := func(raw []byte) error {
-		if n >= rows || string(raw) != want[n] {
-			mismatch = fmt.Sprintf("row %d = %q", n, raw)
+	visit := func(count int, columns []storeio.ColumnBlock) error {
+		if columns[0].Kind != storeio.ColumnBlockInts || columns[0].Nulls != nil {
+			mismatch = fmt.Sprintf("column of kind %v", columns[0].Kind)
+			return nil
 		}
-		n++
+		for _, id := range columns[0].Ints[:count] {
+			if id != int64(n) {
+				mismatch = fmt.Sprintf("row %d = %d", n, id)
+			}
+			n++
+		}
 		return nil
 	}
+	row := func(raw []byte) error { return errors.New("typed row outside a column") }
 	read := func() {
 		n = 0
 		if _, err := snapshot.VisitColumnBlocks(filter, nil, nil, false, -1, 0, nil, &scratch, visit, row); err != nil {
