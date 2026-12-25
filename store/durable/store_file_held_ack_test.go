@@ -7,6 +7,8 @@ import (
 	"slices"
 	"sync"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 func readAll(t testing.TB, scan func(func(key, value []byte) error) error) map[string]string {
@@ -182,5 +184,66 @@ func TestHeldWritersShareSyncs(t *testing.T) {
 	}
 	if got := table.Len(); got != 1+clients*50 {
 		t.Fatalf("%d rows", got)
+	}
+}
+
+// A copy fed from the journal gets each held row, after its sync.
+func TestHeldWritesReachImage(t *testing.T) {
+	log, err := NewTxnLog(t.TempDir(), TxnLogOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	table := liveSnapshotTable(t, DurabilitySync, map[string]string{liveSnapshotKey(0): liveSnapshotDoc(1, 0, 0)})
+	hold := func(at int) WriteAck {
+		table.HoldAcks()
+		_, err := table.Put([]byte(liveSnapshotKey(at)), []byte(liveSnapshotDoc(97*at+1, 1, 0)))
+		ack := table.TakeAck()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ack.Pending() {
+			t.Fatal("the write was not held")
+		}
+		return ack
+	}
+	if err := hold(1).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	pos := table.ImagePosition()
+	var delta storeio.ImageDelta
+	read := func(pending bool, ack WriteAck) {
+		t.Helper()
+		next, raw, err := log.ReadImageCommit(table, "t", pos, &delta)
+		if err != nil || len(raw) == 0 || next.Generation != pos.Generation+1 {
+			t.Fatal(next.Generation, len(raw), err)
+		}
+		if ack.Pending() != pending {
+			t.Fatal("pending:", !pending)
+		}
+		pos = next
+	}
+	first := hold(2)
+	read(false, first)
+	second := hold(3)
+	if err := second.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	third := hold(4)
+	read(true, third) // the row of second needs no further sync
+	if err := log.WithJournalCut(t.Context(), []*Table{table}, func(*storeio.TxnMarker) error {
+		if got, want := table.Generation(), table.ImagePosition().Generation; got != want {
+			t.Fatalf("readers are at %d, the journal at %d", got, want)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	read(false, third)
+	if err := first.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if err := third.Wait(); err != nil {
+		t.Fatal(err)
 	}
 }

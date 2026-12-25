@@ -73,8 +73,15 @@ func (l *TxnLog) ReadImageCommit(t *Table, name string, pos storeio.RecoveryPosi
 	if t.closed {
 		return pos, nil, ErrClosed
 	}
-	if t.journal == nil || t.journal.LiveEndGeneration() != t.Generation() {
+	if t.journal == nil || t.journal.LiveEndGeneration() != max(t.Generation(), t.heldGeneration) {
 		return pos, nil, storeio.ErrJournalGap
+	}
+	// The next commit is one that readers see, unless pos has reached the last
+	// of those. A held one must not leave this process before its sync.
+	if pos.Generation >= t.Generation() {
+		if err := t.settleHeldLocked(); err != nil {
+			return pos, nil, err
+		}
 	}
 	next, raw, err := t.journal.ReadCommit(name, pos, reader)
 	if split := t.imageSplit.Load(); split != nil && err == nil {
@@ -119,6 +126,10 @@ func (l *TxnLog) WithJournalCut(ctx context.Context, order []*Table, visit func(
 		hold.writers++
 		if t.closed {
 			return ErrClosed
+		}
+		// The journals and the generations the visitor reads must agree.
+		if err := t.settleHeldLocked(); err != nil {
+			return err
 		}
 	}
 	return visit(l.marker)

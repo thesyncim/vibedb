@@ -22,6 +22,35 @@ func init() {
 	maxSimSQ8AsymImpl = maxSimSQ8AsymStridedAVX2
 }
 
+var (
+	hasOnesCount = archsimd.X86.AVX512BITALG()
+	nibbleCounts = [32]uint8{0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4}
+)
+
+// onesCount32 and onesCount16 count the set bits of each byte. OnesCount is an
+// AVX-512 instruction, so processors without it look up both nibbles.
+func onesCount32(v archsimd.Uint8x32) archsimd.Uint8x32 {
+	if hasOnesCount {
+		return v.OnesCount()
+	}
+	return lookupOnes32(v)
+}
+
+func lookupOnes32(v archsimd.Uint8x32) archsimd.Uint8x32 {
+	counts, nibble := archsimd.LoadUint8x32Array(&nibbleCounts), archsimd.BroadcastUint8x32(15)
+	high := v.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(nibble)
+	return counts.PermuteOrZeroGrouped(v.And(nibble).AsInt8x32()).Add(counts.PermuteOrZeroGrouped(high.AsInt8x32()))
+}
+
+func onesCount16(v archsimd.Uint8x16) archsimd.Uint8x16 {
+	if hasOnesCount {
+		return v.OnesCount()
+	}
+	counts, nibble := archsimd.LoadUint8x16(nibbleCounts[:16]), archsimd.BroadcastUint8x16(15)
+	high := v.ReshapeToUint16s().ShiftAllRight(4).ReshapeToUint8s().And(nibble)
+	return counts.PermuteOrZero(v.And(nibble).AsInt8x16()).Add(counts.PermuteOrZero(high.AsInt8x16()))
+}
+
 func sumF32x8(v archsimd.Float32x8) float32 {
 	var tmp [8]float32
 	v.StoreArray(&tmp)
@@ -507,9 +536,9 @@ func dot2BitAVX2(qHi, qLo, dHi, dLo []byte) int {
 			vql := archsimd.LoadUint8x32Array((*[32]uint8)(qLo[i : i+32]))
 			vdh := archsimd.LoadUint8x32Array((*[32]uint8)(dHi[i : i+32]))
 			vdl := archsimd.LoadUint8x32Array((*[32]uint8)(dLo[i : i+32]))
-			accHH = accHH.Add(vqh.And(vdh).OnesCount())
-			accMid = accMid.Add(vqh.And(vdl).OnesCount()).Add(vql.And(vdh).OnesCount())
-			accLL = accLL.Add(vql.And(vdl).OnesCount())
+			accHH = accHH.Add(onesCount32(vqh.And(vdh)))
+			accMid = accMid.Add(onesCount32(vqh.And(vdl))).Add(onesCount32(vql.And(vdh)))
+			accLL = accLL.Add(onesCount32(vql.And(vdl)))
 		}
 		hh += sumUint8x32Pop(accHH)
 		mid += sumUint8x32Pop(accMid)
@@ -525,9 +554,9 @@ func dot2BitAVX2(qHi, qLo, dHi, dLo []byte) int {
 }
 
 func dot2Bit16AVX(qH, qL, dH, dL archsimd.Uint8x16) int {
-	hh := qH.And(dH).OnesCount()
-	mid := qH.And(dL).OnesCount().Add(qL.And(dH).OnesCount())
-	ll := qL.And(dL).OnesCount()
+	hh := onesCount16(qH.And(dH))
+	mid := onesCount16(qH.And(dL)).Add(onesCount16(qL.And(dH)))
+	ll := onesCount16(qL.And(dL))
 	hh2 := hh.Add(hh)
 	w := hh2.Add(hh2).Add(mid.Add(mid)).Add(ll)
 	return sumUint8x16PopAVX(w)
@@ -635,16 +664,16 @@ func maxSimBinaryStridedAVX2(qPlanes []byte, qScale []float32, dPlanes []byte, d
 			for dj := 0; dj < nD; dj++ {
 				vd := archsimd.LoadUint8x16(dPlanes[dj*16 : (dj+1)*16])
 				ds := dScale[dj]
-				if s := qs0 * ds * float32(dim-2*sumUint8x16PopAVX(vq0.Xor(vd).OnesCount())); s > m0 {
+				if s := qs0 * ds * float32(dim-2*sumUint8x16PopAVX(onesCount16(vq0.Xor(vd)))); s > m0 {
 					m0 = s
 				}
-				if s := qs1 * ds * float32(dim-2*sumUint8x16PopAVX(vq1.Xor(vd).OnesCount())); s > m1 {
+				if s := qs1 * ds * float32(dim-2*sumUint8x16PopAVX(onesCount16(vq1.Xor(vd)))); s > m1 {
 					m1 = s
 				}
-				if s := qs2 * ds * float32(dim-2*sumUint8x16PopAVX(vq2.Xor(vd).OnesCount())); s > m2 {
+				if s := qs2 * ds * float32(dim-2*sumUint8x16PopAVX(onesCount16(vq2.Xor(vd)))); s > m2 {
 					m2 = s
 				}
-				if s := qs3 * ds * float32(dim-2*sumUint8x16PopAVX(vq3.Xor(vd).OnesCount())); s > m3 {
+				if s := qs3 * ds * float32(dim-2*sumUint8x16PopAVX(onesCount16(vq3.Xor(vd)))); s > m3 {
 					m3 = s
 				}
 			}
@@ -656,7 +685,7 @@ func maxSimBinaryStridedAVX2(qPlanes []byte, qScale []float32, dPlanes []byte, d
 			best := float32(-math.MaxFloat32)
 			for dj := 0; dj < nD; dj++ {
 				vd := archsimd.LoadUint8x16(dPlanes[dj*16 : (dj+1)*16])
-				if s := qs * dScale[dj] * float32(dim-2*sumUint8x16PopAVX(vq.Xor(vd).OnesCount())); s > best {
+				if s := qs * dScale[dj] * float32(dim-2*sumUint8x16PopAVX(onesCount16(vq.Xor(vd)))); s > best {
 					best = s
 				}
 			}
@@ -687,12 +716,19 @@ func maxSimBinaryStridedAVX2(qPlanes []byte, qScale []float32, dPlanes []byte, d
 				a1 := archsimd.BroadcastUint8x32(0)
 				a2 := archsimd.BroadcastUint8x32(0)
 				a3 := archsimd.BroadcastUint8x32(0)
-				for ; i+32 <= end; i += 32 {
+				for ; hasOnesCount && i+32 <= end; i += 32 {
 					vd := archsimd.LoadUint8x32Array((*[32]uint8)(d[i : i+32]))
 					a0 = a0.Add(archsimd.LoadUint8x32Array((*[32]uint8)(q0[i : i+32])).Xor(vd).OnesCount())
 					a1 = a1.Add(archsimd.LoadUint8x32Array((*[32]uint8)(q1[i : i+32])).Xor(vd).OnesCount())
 					a2 = a2.Add(archsimd.LoadUint8x32Array((*[32]uint8)(q2[i : i+32])).Xor(vd).OnesCount())
 					a3 = a3.Add(archsimd.LoadUint8x32Array((*[32]uint8)(q3[i : i+32])).Xor(vd).OnesCount())
+				}
+				for ; i+32 <= end; i += 32 {
+					vd := archsimd.LoadUint8x32Array((*[32]uint8)(d[i : i+32]))
+					a0 = a0.Add(lookupOnes32(archsimd.LoadUint8x32Array((*[32]uint8)(q0[i : i+32])).Xor(vd)))
+					a1 = a1.Add(lookupOnes32(archsimd.LoadUint8x32Array((*[32]uint8)(q1[i : i+32])).Xor(vd)))
+					a2 = a2.Add(lookupOnes32(archsimd.LoadUint8x32Array((*[32]uint8)(q2[i : i+32])).Xor(vd)))
+					a3 = a3.Add(lookupOnes32(archsimd.LoadUint8x32Array((*[32]uint8)(q3[i : i+32])).Xor(vd)))
 				}
 				h0 += sumUint8x32Pop(a0)
 				h1 += sumUint8x32Pop(a1)
@@ -735,8 +771,11 @@ func maxSimBinaryStridedAVX2(qPlanes []byte, qScale []float32, dPlanes []byte, d
 					end = planeBytes
 				}
 				acc := archsimd.BroadcastUint8x32(0)
-				for ; i+32 <= end; i += 32 {
+				for ; hasOnesCount && i+32 <= end; i += 32 {
 					acc = acc.Add(archsimd.LoadUint8x32Array((*[32]uint8)(q[i : i+32])).Xor(archsimd.LoadUint8x32Array((*[32]uint8)(d[i : i+32]))).OnesCount())
+				}
+				for ; i+32 <= end; i += 32 {
+					acc = acc.Add(lookupOnes32(archsimd.LoadUint8x32Array((*[32]uint8)(q[i : i+32])).Xor(archsimd.LoadUint8x32Array((*[32]uint8)(d[i : i+32])))))
 				}
 				ham += sumUint8x32Pop(acc)
 			}

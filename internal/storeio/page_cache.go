@@ -290,8 +290,6 @@ type PageCacheStats struct {
 	LargestReadBatch uint32
 }
 
-var pageCacheIDs atomic.Uint64
-
 // PageCache owns a fixed off-heap slot arena on common Unix platforms and a
 // portable pointer-free byte arena elsewhere. Its control slice contains no
 // Go pointers: page and payload views are reconstructed only in a lease.
@@ -299,9 +297,6 @@ var pageCacheIDs atomic.Uint64
 // publication, and applies CLOCK replacement to whole extents. It never relies
 // on demand-paged mmap for admission or eviction decisions.
 type PageCache struct {
-	// id is unique in the process, unlike the address of a cache, which the
-	// next table to open can take over from one that closed.
-	id      uint64
 	file    *os.File
 	options PageCacheOptions
 	// dataStart is fixed once at construction so the Acquire hot path rejects
@@ -311,6 +306,9 @@ type PageCache struct {
 	firstFrames []pageCacheFrame // first block, stored inline in the directory
 	frameCount  int
 	frameBlocks []atomic.Pointer[pageCacheFrameBlock]
+	// stripeBlocks holds the parsed leaf headers of the frames, one block for
+	// each frame block. Frames keep no pointers, so the collector skips them.
+	stripeBlocks []atomic.Pointer[pageCacheStripeBlock]
 	// Exclusive upper bound of all slots ever assigned under mu. Stats,
 	// hash rebuild and close must not touch the unused metadata suffix.
 	frameHigh     int
@@ -448,7 +446,6 @@ func NewPageCache(file *os.File, options PageCacheOptions) (*PageCache, error) {
 	zoneSlots := normalized.MaxPageSize / normalized.PageSize
 	fullZones := slotCount / zoneSlots
 	c := &PageCache{
-		id:             pageCacheIDs.Add(1),
 		file:           file,
 		options:        normalized,
 		dataStart:      layout.DataStart,
@@ -1813,6 +1810,7 @@ func (c *PageCache) resetExtentLocked(index int) bool {
 	frame.state.Store(pageCacheEmpty)
 	frame.referenced.Store(false)
 	frame.flags.Store(0)
+	c.dropStripe(index)
 	for slot := 1; slot < reservedSpan; slot++ {
 		tail := c.frameAt(index + slot)
 		tail.dirty = 0
@@ -2935,6 +2933,7 @@ func (c *PageCache) Close() error {
 	for i := range c.table {
 		c.table[i].Store(cacheTableEmpty)
 	}
+	clear(c.stripeBlocks)
 	c.tombs = 0
 	c.tableLive = 0
 	c.s3 = pageCacheS3State{}
