@@ -18,7 +18,13 @@ func TestWaitingRunMatchesModel(t *testing.T) {
 		name          string
 		text, scatter int // bytes of random text per row, and rows out of order
 		keyBytes      int
-	}{{"short rows", 0, 0, 8}, {"long rows", 900, 0, 8}, {"some long rows", 60, 0, 8}, {"scattered", 30, 1, 8}, {"long keys", 10, 0, 90}} {
+		durability    DurabilityMode
+	}{
+		{"short rows", 0, 0, 8, DurabilitySync}, {"long rows", 900, 0, 8, DurabilitySync},
+		{"some long rows", 60, 0, 8, DurabilitySync}, {"scattered", 30, 1, 8, DurabilitySync},
+		{"long keys", 10, 0, 90, DurabilitySync},
+		{"buffered", 60, 0, 8, DurabilityBufferedVisible}, {"buffered long keys", 10, 0, 90, DurabilityBufferedVisible},
+	} {
 		t.Run(shape.name, func(t *testing.T) {
 			r := rand.New(rand.NewSource(int64(shape.text + shape.keyBytes)))
 			key := func(i int) string { return fmt.Sprintf("%0*d", shape.keyBytes, i) }
@@ -34,7 +40,7 @@ func TestWaitingRunMatchesModel(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			options := Options{Backend: BackendPortable, Durability: DurabilitySync, RecoveryJournal: true,
+			options := Options{Backend: BackendPortable, Durability: shape.durability, RecoveryJournal: true,
 				MaxDocumentBytes: 64 << 10, MaxBatchDocuments: 700, MaxBatchBytes: 1 << 20, ResidentBytes: 128 << 20}
 			c, err := Create(f, options)
 			if err != nil {
@@ -48,7 +54,7 @@ func TestWaitingRunMatchesModel(t *testing.T) {
 				at := 0
 				visit := func(k, v []byte) error {
 					if at == len(want) || string(k) != want[at] || string(v) != model[want[at]] {
-						return fmt.Errorf("row %d is %s %s", at, k, v)
+						return fmt.Errorf("row %d is %s %s, want %v", at, k, v, want[min(at, len(want)-1)]+" "+model[want[min(at, len(want)-1)]])
 					}
 					at++
 					return nil
@@ -82,6 +88,21 @@ func TestWaitingRunMatchesModel(t *testing.T) {
 				case 8:
 					batch[key(next)] = value(next)
 					next++
+				case 9: // single rows
+					for range 40 {
+						k, v := key(r.Intn(1+min(next, 3000))), value(r.Intn(1000))
+						if _, live := model[k]; live && r.Intn(4) == 0 {
+							if _, err := c.Delete([]byte(k)); err != nil {
+								t.Fatalf("step %d: %v", step, err)
+							}
+							delete(model, k)
+							continue
+						}
+						if _, err := c.Put([]byte(k), []byte(v)); err != nil {
+							t.Fatalf("step %d: %v", step, err)
+						}
+						model[k] = v
+					}
 				default:
 					for range []int{40, 100, 300, 700}[r.Intn(4)] {
 						i := next
@@ -135,7 +156,7 @@ func TestWaitingRunMatchesModel(t *testing.T) {
 					check(c, fmt.Sprint("step ", step))
 				}
 			}
-			if shape.keyBytes <= runKeyBytes && runs == 0 {
+			if shape.durability == DurabilitySync && shape.keyBytes <= runKeyBytes && runs == 0 {
 				t.Error("no rows ever waited past their leaf")
 			}
 			if err := c.Close(); err != nil {
