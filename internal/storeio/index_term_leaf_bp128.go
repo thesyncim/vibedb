@@ -966,6 +966,39 @@ func (c *bp128IterCursor) nextMask(encoded []byte) (tileID uint32, mask TermPost
 	return tileID, mask, rows, true
 }
 
+// seekMask returns the first posting at or after target. Postings in between
+// are stepped over by their tile deltas alone.
+func (c *bp128IterCursor) seekMask(encoded []byte, target uint32) (tileID uint32, mask TermPostingMask, ok bool) {
+	for c.idx < c.count {
+		if c.bufPos >= c.bufLen {
+			c.refill(encoded)
+		}
+		tile, at := c.tile, int(c.bufPos)
+		deltas := c.deltas[:c.bufLen]
+		if c.idx == 0 && tile < target {
+			at++ // The first posting's tile is the block's base.
+		}
+		if c.idx != 0 || at != 0 {
+			for at < len(deltas) {
+				next := tile + 1 + deltas[at]
+				if next >= target {
+					break
+				}
+				tile = next
+				at++
+			}
+		}
+		c.idx += int32(at - int(c.bufPos))
+		c.bufPos = uint8(at)
+		c.tile = tile
+		if at < len(deltas) {
+			tileID, mask, _, ok = c.nextMask(encoded)
+			return tileID, mask, ok
+		}
+	}
+	return 0, TermPostingMask{}, false
+}
+
 func isIndexTermLeafBP128Block(kind byte) bool {
 	return kind == indexTermLeafDirect1BP128 || kind == indexTermLeafDirectN1BP128
 }

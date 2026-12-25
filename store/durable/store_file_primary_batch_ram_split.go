@@ -10,14 +10,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-const (
-	// maxOverlayRAMSplitsPerTablet bounds the number of volatile RAM-split
-	// leaves allowed in a single tablet before flushing once to disk.
-	// Kept below TabletLocalIdentityLocalCount (256) so an entire 4-phase
-	// multi-writer insert burst stays in RAM without mid-burst flushes.
-	maxOverlayRAMSplitsPerTablet = 224
-)
-
 // overlayRAMSplitTablet records the durable anchor coordinates and replaced
 // durable leaf refs for one tablet that has volatile RAM-only split leaves
 // coexisting with pending primaryUnifiedOverlay buckets.
@@ -26,6 +18,40 @@ type overlayRAMSplitTablet struct {
 	sampleKey      []byte
 	sampleResident storeio.ResidentPrimaryRoute
 	retiredDurable []storeio.PageRef
+	// volatileLeaves counts the leaves the flush has to write.
+	volatileLeaves int
+	// fences proves the tablet's routing still fits its anchor pages.
+	fences storeio.TabletFenceBudget
+}
+
+// ramSplitTablet returns the pending entry for tabletID, or -1.
+func (o *primaryUnifiedOverlay) ramSplitTablet(tabletID uint32) int {
+	for i := range o.ramSplits {
+		if o.ramSplits[i].tabletID == tabletID {
+			return i
+		}
+	}
+	return -1
+}
+
+// ramSplitDraft is one tablet's share of a batch that splits leaves in RAM.
+// entry starts as a copy of the pending record and replaces it on publish.
+type ramSplitDraft struct {
+	at    int
+	entry overlayRAMSplitTablet
+	used  [storeio.TabletLocalIdentityLocalCount / 64]uint64
+}
+
+// allocLocal claims the lowest free local ID in the tablet.
+func (d *ramSplitDraft) allocLocal() (uint32, bool) {
+	for i, word := range d.used {
+		if word != ^uint64(0) {
+			bit := bits.TrailingZeros64(^word)
+			d.used[i] |= uint64(1) << bit
+			return uint32(i*64 + bit), true
+		}
+	}
+	return 0, false
 }
 
 type multiBucketRAMSplitMeta struct {
@@ -39,9 +65,16 @@ type multiBucketRAMSplitMeta struct {
 	rightFloor  []byte
 	rightOff    int
 	rightLen    int
-	basePage    []byte
 	leftRef     storeio.PageRef
 	rightRef    storeio.PageRef
+	exact       ramSplitExact
+}
+
+// ramSplitExact is what one split does to the exact index: the bucket's
+// published postings, overlay rows included, and those of the two halves.
+type ramSplitExact struct {
+	oldLive, leftLive, rightLive [4]uint64
+	old, left, right             []exactBucketIndexContribution
 }
 
 type multiBucketRAMSplitStage struct {
@@ -50,21 +83,19 @@ type multiBucketRAMSplitStage struct {
 	nextLogicalID      uint64
 	nextDocumentCount  uint64
 	documentCountDelta int
-	tabletID           uint32
-	sampleKey          []byte
-	sampleResident     storeio.ResidentPrimaryRoute
+	tablets            []ramSplitDraft
+	volatileStart      uint64
 	hasOverlay         bool
 	filledEmpty        []storeio.ResidentPrimaryRoute
 	splitBuckets       []storeio.BucketID
 	hadOverlayMask     uint64
-	retiredDurable     []storeio.PageRef
 	retireVolatile     []storeio.PageRef
 }
 
 // stageMultiBucketRAMSplitLocked handles non-conditional sync-journal batches
 // where one or more leaves overflow 256 rows while primaryUnifiedOverlay holds
 // multiple dirty buckets (ovB > 1). Only overflowing leaves split into volatile
-// RAM pages (via SplitLeaf or atomic ReplaceTablets); non-overflowing sibling
+// RAM pages, in any number of tablets; non-overflowing sibling
 // leaves stay on primaryUnifiedOverlay in the same atomic generation. The
 // durable root stays at G_base backed by the strict VJW WAL chain, avoiding
 // preparePrimaryBatchTopology(), flushPendingForStructural(), and DB-file sync.
@@ -145,9 +176,6 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 	// non-overflowing sibling leaves stage directly into primaryUnifiedOverlay.
 	var leafNeedsSplit [indexedTailLimit]bool
 	var splitsN int
-	var tabletID uint32
-	hasTablet := false
-
 	c.batchOverlayMutations = c.batchOverlayMutations[:0]
 	c.batchOldRawArena = c.batchOldRawArena[:0]
 	c.batchOverlayFilledEmpty = c.batchOverlayFilledEmpty[:0]
@@ -203,17 +231,6 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 			!hasDelete &&
 			leaf.resident.Ref.Length < storeio.CommonPrimaryLeafMaxExtentBytes {
 			lease.Release()
-			tid, _, ok := storeio.SplitTabletLocalIdentityBucket(uint32(leaf.resident.Bucket))
-			if !ok {
-				return stagedPrimaryBatch{}, false, nil
-			}
-			if !hasTablet {
-				tabletID = tid
-				hasTablet = true
-			} else if tid != tabletID {
-				// Multiple tablets overflowing simultaneously: let flush/topology handle.
-				return stagedPrimaryBatch{}, false, nil
-			}
 			leafNeedsSplit[li] = true
 			splitsN++
 			continue
@@ -366,79 +383,35 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 		lease.Release()
 	}
 
-	if splitsN == 0 || !hasTablet || splitsN > indexedTailLimit {
-		return stagedPrimaryBatch{}, false, nil
-	}
-	if len(overlay.ramSplits) > 0 && overlay.ramSplits[0].tabletID != tabletID {
-		// One RAM-split tablet at a time keeps flushOverlayRAMSplitsLocked
-		// minimal and guarantees deterministic anchor rewrite order.
+	if splitsN == 0 || splitsN > indexedTailLimit {
 		return stagedPrimaryBatch{}, false, nil
 	}
 	if err := c.validatePrimaryUniqueBatch(); err != nil {
 		return stagedPrimaryBatch{}, true, err
 	}
 
-	// Verify tablet capacity and local-ID headroom before building pages.
-	var allUsed [storeio.TabletLocalIdentityLocalCount / 64]uint64
-	if !router.CopyTabletLocalIDs(tabletID, &allUsed) {
-		return stagedPrimaryBatch{}, false, nil
-	}
-	usedCount := 0
-	for _, word := range allUsed {
-		usedCount += bits.OnesCount64(word)
-	}
-	if usedCount+splitsN > maxOverlayRAMSplitsPerTablet ||
-		usedCount+splitsN > storeio.TabletLocalIdentityLocalCount {
-		return stagedPrimaryBatch{}, false, nil
-	}
-	allocRightLocal := func() (uint16, bool) {
-		for local := 0; local < storeio.TabletLocalIdentityLocalCount; local++ {
-			if allUsed[local>>6]&(uint64(1)<<uint(local&63)) == 0 {
-				allUsed[local>>6] |= uint64(1) << uint(local&63)
-				usedCount++
-				return uint16(local), true
+	var drafts []ramSplitDraft
+	draftOf := func(route storeio.ResidentPrimaryRoute) (int, bool) {
+		tabletID, _, ok := storeio.SplitTabletLocalIdentityBucket(uint32(route.Bucket))
+		if !ok {
+			return 0, false
+		}
+		for i := range drafts {
+			if drafts[i].entry.tabletID == tabletID {
+				return i, true
 			}
 		}
-		return 0, false
-	}
-
-	// Find the durable tablet anchor coordinates for this tablet if not yet tracked.
-	var sampleKey []byte
-	var sampleResident storeio.ResidentPrimaryRoute
-	if len(overlay.ramSplits) == 0 {
-		for li := range c.batchPrimaryLeaves {
-			if !leafNeedsSplit[li] {
-				continue
-			}
-			rt := c.batchPrimaryLeaves[li].resident
-			lease, aErr := router.AcquireLeaf(c.cache, rt)
-			if aErr != nil {
-				return stagedPrimaryBatch{}, false, nil
-			}
-			st, sOK := storeio.AdmittedCachedCompactPrimaryStripe(
-				lease.Header(), lease.Payload(), c.storeID, rt.Bucket,
-			)
-			if !sOK || st.Len() == 0 {
-				lease.Release()
-				return stagedPrimaryBatch{}, false, nil
-			}
-			sampleKey, _ = st.AppendKey(nil, 0)
-			lease.Release()
-			sampleResident = rt
-			var path filePrimaryMutationPath
-			if err := c.acquirePrimaryRoutingPath(&path, base, sampleKey, sampleResident); err != nil {
-				return stagedPrimaryBatch{}, false, nil
-			}
-			anchorCount := path.anchor.Count()
-			path.Release()
-			if anchorCount <= 0 || anchorCount+splitsN >= storeio.SegmentedTabletRouterRowsPerPage {
-				return stagedPrimaryBatch{}, false, nil
-			}
-			break
+		draft := ramSplitDraft{at: overlay.ramSplitTablet(tabletID)}
+		if !router.CopyTabletLocalIDs(tabletID, &draft.used) {
+			return 0, false
 		}
-	} else {
-		sampleKey = overlay.ramSplits[0].sampleKey
-		sampleResident = overlay.ramSplits[0].sampleResident
+		if draft.at >= 0 {
+			draft.entry = overlay.ramSplits[draft.at]
+		} else if draft.entry, ok = c.newRAMSplitTablet(router, tabletID, route); !ok {
+			return 0, false
+		}
+		drafts = append(drafts, draft)
+		return len(drafts) - 1, true
 	}
 
 	// Build volatile (left, right) compact leaf pairs for every splitting leaf.
@@ -454,12 +427,14 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 	}
 	c.batchPrimaryLeafArena = c.batchPrimaryLeafArena[:0]
 	running := state.fileEnd
-	splitDocDelta := 0
-	var basePages [indexedTailLimit][]byte
-	if c.indexedTailScratch == nil {
-		c.indexedTailScratch = new(indexedTailScratch)
+	volatileStart := base.fileEnd
+	if len(overlay.ramSplits) != 0 {
+		volatileStart = overlay.ramSplitStart
 	}
-
+	splitDocDelta := 0
+	bounds := storeio.CommonPrimaryLeafBounds{
+		FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID, AllocationQuantum: state.root.PageSize,
+	}
 	for si := range origSplitCount {
 		orig := &origSplitLeaves[si]
 		lease, aErr := router.AcquireLeaf(c.cache, orig.resident)
@@ -474,12 +449,6 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 			return stagedPrimaryBatch{}, false, nil
 		}
 		hadOverlay := overlay.pendingBucket(orig.resident.Bucket)
-		var leftBasePage []byte
-		if !hadOverlay {
-			c.indexedTailScratch.sibBase[si] = append(c.indexedTailScratch.sibBase[si][:0], lease.Page()...)
-			leftBasePage = c.indexedTailScratch.sibBase[si]
-			basePages[si] = leftBasePage
-		}
 		bRows, rErr := stripe.RenderRecordsWithScratch(c.primaryLeafMutationScratch)
 		lease.Release()
 		if rErr != nil {
@@ -509,11 +478,16 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 		if mid <= 0 || mid >= len(finalRows) || mid > storeio.CommonPrimaryLeafWideSlots {
 			return stagedPrimaryBatch{}, false, nil
 		}
-		rightLocalID, idOK := allocRightLocal()
+		draftAt, draftOK := draftOf(orig.resident)
+		if !draftOK {
+			return stagedPrimaryBatch{}, false, nil
+		}
+		draft := &drafts[draftAt]
+		rightLocalID, idOK := draft.allocLocal()
 		if !idOK {
 			return stagedPrimaryBatch{}, false, nil
 		}
-		rightBucketU, bOK := storeio.MakeTabletLocalIdentityBucket(tabletID, uint32(rightLocalID))
+		rightBucketU, bOK := storeio.MakeTabletLocalIdentityBucket(draft.entry.tabletID, rightLocalID)
 		if !bOK {
 			return stagedPrimaryBatch{}, false, nil
 		}
@@ -543,6 +517,29 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 			placeCompactSlots(finalRows[:mid])
 		}
 		placeCompactSlots(finalRows[mid:])
+
+		// Old rows still sit at their published slots. Diffing them against
+		// the halves names every posting that changes. A bucket rebase would
+		// say less and make the next fold rebuild the whole index.
+		var exact ramSplitExact
+		if c.primaryEpoch != nil {
+			var err error
+			if exact.oldLive, exact.old, err = c.derivePublishedContribution(
+				nil, orig.resident.Bucket, bounds, bRows, nil,
+			); err == nil {
+				exact.leftLive, exact.left, err = c.derivePublishedContribution(
+					nil, orig.resident.Bucket, bounds, finalRows[:mid], nil,
+				)
+			}
+			if err == nil {
+				exact.rightLive, exact.right, err = c.derivePublishedContribution(
+					nil, rightBucket, bounds, finalRows[mid:], nil,
+				)
+			}
+			if err != nil {
+				return stagedPrimaryBatch{}, true, err
+			}
+		}
 
 		leftImg, lErr := storeio.EncodeBestCompactPrimaryStripe(
 			c.primaryLeafScratch,
@@ -581,12 +578,20 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 		rightRef := storeio.PageRef{Offset: running, LogicalID: rightLogical, Generation: generation, Length: uint32(rightLen), Kind: storeio.PagePrimaryLeaf}
 		running += uint64(rightLen)
 
+		oldDurable := orig.resident.Ref.Offset < volatileStart
+		draft.entry.volatileLeaves++
+		if oldDurable {
+			draft.entry.volatileLeaves++
+			draft.entry.retiredDurable = append(draft.entry.retiredDurable, orig.resident.Ref)
+		}
+		draft.entry.fences.Add(rightFloor)
 		metas = append(metas, multiBucketRAMSplitMeta{
 			bucket: orig.resident.Bucket, hadOverlay: hadOverlay,
-			oldRef: orig.resident.Ref, oldDurable: orig.resident.Ref.Offset < base.fileEnd,
-			leftOff: leftOff, leftLen: leftLen, leftRef: leftRef, basePage: leftBasePage,
+			oldRef: orig.resident.Ref, oldDurable: oldDurable,
+			leftOff: leftOff, leftLen: leftLen, leftRef: leftRef,
 			rightBucket: rightBucket, rightFloor: rightFloor,
 			rightOff: rightOff, rightLen: rightLen, rightRef: rightRef,
+			exact: exact,
 		})
 	}
 
@@ -601,107 +606,51 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 		return stagedPrimaryBatch{}, false, nil
 	}
 
-	// Build nextRouter: SplitLeaf for a single split, atomic ReplaceTablets for >= 2 splits.
-	var nextRouter *storeio.ResidentPrimaryRouter
-	if len(metas) == 1 {
-		m := &metas[0]
-		sel, selOK := router.ResolveBucketID(m.bucket)
-		if !selOK {
+	// The flush writes one tablet per transaction. Drain before a tablet
+	// outgrows one, and let the caller plan again from the new root.
+	for i := range drafts {
+		entry := &drafts[i].entry
+		if c.structuralTxExceedsBudget(
+			entry.volatileLeaves, len(entry.retiredDurable), storeio.SegmentedTabletRouterMaxPages,
+		) {
+			if len(overlay.ramSplits) != 0 {
+				if err := c.checkpointBufferedLocked(); err != nil {
+					return stagedPrimaryBatch{}, true, err
+				}
+				c.automaticCheckpoints.Add(1)
+			}
 			return stagedPrimaryBatch{}, false, nil
 		}
-		var sErr error
-		nextRouter, sErr = router.SplitLeaf(sel, m.leftRef, m.rightBucket, m.rightFloor, m.rightRef, generation)
-		if sErr != nil {
+	}
+
+	var splitsBuf [indexedTailLimit]storeio.ResidentPrimaryLeafSplit
+	splits := splitsBuf[:0]
+	for i := range metas {
+		m := &metas[i]
+		splits = append(splits, storeio.ResidentPrimaryLeafSplit{
+			Bucket: m.bucket, LeftRef: m.leftRef,
+			RightBucket: m.rightBucket, RightFence: m.rightFloor, RightRef: m.rightRef,
+		})
+	}
+	nextRouter, routerErr := router.SplitLeaves(splits, generation)
+	if routerErr != nil {
+		return stagedPrimaryBatch{}, false, nil
+	}
+	for i := range drafts {
+		if drafts[i].entry.fences.Fits() {
+			continue
+		}
+		leaves, ok := c.ramSplitTabletLeaves(nextRouter, drafts[i].entry.sampleResident.Bucket)
+		if !ok {
 			return stagedPrimaryBatch{}, false, nil
 		}
-	} else {
-		srcRoute, srcOK := router.ResolveBucketID(metas[0].bucket)
-		if !srcOK {
-			return stagedPrimaryBatch{}, false, nil
-		}
-		startRank := srcRoute.Rank()
-		for startRank > 0 {
-			prev, pOK := router.RouteAtRank(startRank - 1)
-			if !pOK {
-				break
-			}
-			tid, _, tOK := storeio.SplitTabletLocalIdentityBucket(uint32(prev.Bucket))
-			if !tOK || tid != tabletID {
-				break
-			}
-			startRank--
-		}
-		endRank := srcRoute.Rank()
-		totalLen := router.Len()
-		for endRank+1 < totalLen {
-			nxt, nOK := router.RouteAtRank(endRank + 1)
-			if !nOK {
-				break
-			}
-			tid, _, tOK := storeio.SplitTabletLocalIdentityBucket(uint32(nxt.Bucket))
-			if !tOK || tid != tabletID {
-				break
-			}
-			endRank++
-		}
-		var leafStack [maxOverlayRAMSplitsPerTablet + 8]storeio.SegmentedTabletRouterLeaf
-		allLeaves := leafStack[:0]
-		for r := startRank; r <= endRank; r++ {
-			rt, rOK := router.RouteAtRank(r)
-			if !rOK {
-				return stagedPrimaryBatch{}, false, nil
-			}
-			_, curLocal, lOK := storeio.SplitTabletLocalIdentityBucket(uint32(rt.Bucket))
-			if !lOK {
-				return stagedPrimaryBatch{}, false, nil
-			}
-			var fence []byte
-			if r > startRank {
-				_, f, fOK := router.ResolveBucketFloor(rt.Bucket)
-				if !fOK {
-					return stagedPrimaryBatch{}, false, nil
-				}
-				fence = f
-			}
-			var matched *multiBucketRAMSplitMeta
-			for i := range metas {
-				if metas[i].bucket == rt.Bucket {
-					matched = &metas[i]
-					break
-				}
-			}
-			if matched != nil {
-				_, rightLocal, rlOK := storeio.SplitTabletLocalIdentityBucket(uint32(matched.rightBucket))
-				if !rlOK {
-					return stagedPrimaryBatch{}, false, nil
-				}
-				allLeaves = append(allLeaves, storeio.SegmentedTabletRouterLeaf{
-					LocalID: uint16(curLocal), Fence: fence, Ref: matched.leftRef,
-				})
-				allLeaves = append(allLeaves, storeio.SegmentedTabletRouterLeaf{
-					LocalID: uint16(rightLocal), Fence: matched.rightFloor, Ref: matched.rightRef,
-				})
-			} else {
-				allLeaves = append(allLeaves, storeio.SegmentedTabletRouterLeaf{
-					LocalID: uint16(curLocal), Fence: fence, Ref: rt.Ref,
-				})
-			}
-		}
-		var sErr error
-		nextRouter, sErr = router.ReplaceTablets(
-			tabletID,
-			[]storeio.ResidentPrimaryTabletReplacement{{TabletID: tabletID, Leaves: allLeaves}},
-			generation,
-		)
-		if sErr != nil {
+		if _, _, err := storeio.PlanSegmentedTabletRouterAnchors(leaves); err != nil {
+			// The tablet is full. The structural lane moves leaves out of it.
 			return stagedPrimaryBatch{}, false, nil
 		}
 	}
 
 	// Stage exact-index records for both splitting leaves and sibling overlay deltas.
-	bounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd: running, NextLogicalID: state.root.NextLogicalID, AllocationQuantum: state.root.PageSize,
-	}
 	prepareExact := func() (primaryExactPrepared, bool, error) {
 		epoch := c.primaryEpoch
 		if epoch == nil {
@@ -717,34 +666,11 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 		}
 		for i := range metas {
 			m := &metas[i]
-			leftImg := c.batchPrimaryLeafArena[m.leftOff : m.leftOff+m.leftLen]
-			rightImg := c.batchPrimaryLeafArena[m.rightOff : m.rightOff+m.rightLen]
-			var ok bool
-			var err error
-			if !m.hadOverlay && len(m.basePage) != 0 {
-				var ckpt bool
-				ok, ckpt, err = c.preparePrimaryExactBucketDiff(epoch, &prep, m.basePage, leftImg, m.bucket, generation, bounds)
-				if err == nil && !ok && ckpt {
-					c.unwindPrimaryExactPrepared(&prep)
-					return primaryExactPrepared{}, true, nil
-				}
-			} else {
-				ok, err = c.preparePrimaryExactRebase(epoch, &prep, leftImg, m.bucket, generation, bounds)
-			}
-			if err != nil {
-				c.unwindPrimaryExactPrepared(&prep)
-				return primaryExactPrepared{}, false, err
-			}
-			if !ok {
-				c.unwindPrimaryExactPrepared(&prep)
-				return primaryExactPrepared{}, true, nil
-			}
-			ok, _, err = c.preparePrimaryExactNewBucket(epoch, &prep, rightImg, m.rightBucket, generation, bounds)
-			if err != nil {
-				c.unwindPrimaryExactPrepared(&prep)
-				return primaryExactPrepared{}, false, err
-			}
-			if !ok {
+			if !c.prepareExactContributionDiff(
+				epoch, &prep, m.exact.oldLive, m.exact.old, m.exact.leftLive, m.exact.left, m.bucket, generation,
+			) || !c.prepareExactContributionDiff(
+				epoch, &prep, [4]uint64{}, nil, m.exact.rightLive, m.exact.right, m.rightBucket, generation,
+			) {
 				c.unwindPrimaryExactPrepared(&prep)
 				return primaryExactPrepared{}, true, nil
 			}
@@ -827,9 +753,8 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 		nextLogicalID:      state.root.NextLogicalID,
 		nextDocumentCount:  nextDocCount,
 		documentCountDelta: totalDocDelta,
-		tabletID:           tabletID,
-		sampleKey:          sampleKey,
-		sampleResident:     sampleResident,
+		tablets:            drafts,
+		volatileStart:      volatileStart,
 		hasOverlay:         hasOverlay,
 		filledEmpty:        slices.Clone(c.batchOverlayFilledEmpty),
 		splitBuckets:       make([]storeio.BucketID, len(metas)),
@@ -840,9 +765,7 @@ func (c *Table) stageMultiBucketRAMSplitLocked(
 		if m.hadOverlay {
 			stage.hadOverlayMask |= uint64(1) << uint(i)
 		}
-		if m.oldDurable {
-			stage.retiredDurable = append(stage.retiredDurable, m.oldRef)
-		} else {
+		if !m.oldDurable {
 			stage.retireVolatile = append(stage.retireVolatile, m.oldRef)
 		}
 	}
@@ -887,15 +810,13 @@ func (c *Table) publishMultiBucketRAMSplitGateHeld(staged stagedPrimaryBatch) {
 	}
 	c.primaryRouter.Store(stage.nextRouter)
 	c.installPrimaryExactResidentLocked(staged.preparedExact)
-	if len(overlay.ramSplits) == 0 {
-		overlay.ramSplits = append(overlay.ramSplits, overlayRAMSplitTablet{
-			tabletID:       stage.tabletID,
-			sampleKey:      stage.sampleKey,
-			sampleResident: stage.sampleResident,
-			retiredDurable: stage.retiredDurable,
-		})
-	} else {
-		overlay.ramSplits[0].retiredDurable = append(overlay.ramSplits[0].retiredDurable, stage.retiredDurable...)
+	overlay.ramSplitStart = stage.volatileStart
+	for i := range stage.tablets {
+		if draft := &stage.tablets[i]; draft.at >= 0 {
+			overlay.ramSplits[draft.at] = draft.entry
+		} else {
+			overlay.ramSplits = append(overlay.ramSplits, draft.entry)
+		}
 	}
 	overlay.ramSplitActive.Store(true)
 	c.pageValidator.update(nextState)
@@ -921,134 +842,23 @@ func (c *Table) flushOverlayRAMSplitsLocked() error {
 			return err
 		}
 	}
-	base := c.primaryCheckpointBaseState()
-	curState := c.state.Load()
-	if base == nil || curState == nil {
-		return ErrClosed
-	}
-	rs := overlay.ramSplits[0]
-	var path filePrimaryMutationPath
-	if err := c.acquirePrimaryRoutingPath(&path, base, rs.sampleKey, rs.sampleResident); err != nil {
-		return err
-	}
-	defer path.Release()
-
 	deferRecycle := c.syncJournalLane() && c.checkpointGroup.Load() == nil &&
 		!c.journalReplaying && !c.journalBypass && c.journalEnabled()
 	c.deferTopologyRecycle = deferRecycle
 	defer func() { c.deferTopologyRecycle = false }()
 
-	router := c.primaryRouter.Load()
-	if router == nil {
-		return storeio.ErrSegmentedTabletRouterCorrupt
+	// Each tablet is one structural generation. The recovery journal keeps its
+	// base until the last one is durable, so a crash in between replays every
+	// row on top of whichever tablets already reached the root.
+	for len(overlay.ramSplits) != 0 {
+		last := len(overlay.ramSplits) - 1
+		if err := c.flushRAMSplitTabletLocked(&overlay.ramSplits[last]); err != nil {
+			return err
+		}
+		overlay.ramSplits[last] = overlayRAMSplitTablet{}
+		overlay.ramSplits = overlay.ramSplits[:last]
 	}
-	generation := curState.root.Generation + 1
-	var retireVolatile []storeio.PageRef
-	c.structuralExactOldReady = c.primaryExactActive()
-	commitErr := c.commitPrimaryStructural(
-		curState, &path, structuralSplit,
-		func(tx *storeio.WriteTransaction) (
-			[]storeio.SegmentedTabletRouterLeaf, []storeio.PageRef,
-			*primaryLocalizedLeafSplit, error,
-		) {
-			srcRoute, srcOK := router.ResolveBucketID(rs.sampleResident.Bucket)
-			if !srcOK {
-				return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
-			}
-			startRank := srcRoute.Rank()
-			for startRank > 0 {
-				prev, pOK := router.RouteAtRank(startRank - 1)
-				if !pOK {
-					break
-				}
-				tid, _, tOK := storeio.SplitTabletLocalIdentityBucket(uint32(prev.Bucket))
-				if !tOK || tid != rs.tabletID {
-					break
-				}
-				startRank--
-			}
-			endRank := srcRoute.Rank()
-			totalLen := router.Len()
-			for endRank+1 < totalLen {
-				nxt, nOK := router.RouteAtRank(endRank + 1)
-				if !nOK {
-					break
-				}
-				tid, _, tOK := storeio.SplitTabletLocalIdentityBucket(uint32(nxt.Bucket))
-				if !tOK || tid != rs.tabletID {
-					break
-				}
-				endRank++
-			}
-			layout, err := storeio.MutableStoreLayout(uint32(c.options.PageSize))
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			finalLeaves := make([]storeio.SegmentedTabletRouterLeaf, 0, endRank-startRank+1)
-			retired := slices.Clone(rs.retiredDurable)
-			for r := startRank; r <= endRank; r++ {
-				rt, rOK := router.RouteAtRank(r)
-				if !rOK {
-					return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
-				}
-				_, curLocal, lOK := storeio.SplitTabletLocalIdentityBucket(uint32(rt.Bucket))
-				if !lOK {
-					return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
-				}
-				var fence []byte
-				if r > startRank {
-					_, f, fOK := router.ResolveBucketFloor(rt.Bucket)
-					if !fOK {
-						return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
-					}
-					fence = slices.Clone(f)
-				}
-				leafRef := rt.Ref
-				if leafRef.Offset >= base.fileEnd {
-					lease, aErr := c.cache.Acquire(leafRef)
-					if aErr != nil {
-						return nil, nil, nil, aErr
-					}
-					img, cErr := restampPrimaryLeaf(
-						c.primaryLeafScratch, lease.Page(), lease.Header().Generation, generation,
-					)
-					lease.Release()
-					if cErr != nil {
-						return nil, nil, nil, cErr
-					}
-					page, allocErr := tx.AllocateNear(
-						storeio.PagePrimaryLeaf, uint32(len(img)), leafRef.LogicalID,
-						primaryLeafPlacementHint(rt.Bucket, layout.DataStart),
-					)
-					if allocErr != nil {
-						return nil, nil, nil, allocErr
-					}
-					copy(page.Bytes(), img)
-					if stErr := page.Stage(); stErr != nil {
-						return nil, nil, nil, stErr
-					}
-					retireVolatile = append(retireVolatile, leafRef)
-					leafRef = page.Ref()
-				}
-				finalLeaves = append(finalLeaves, storeio.SegmentedTabletRouterLeaf{
-					LocalID: uint16(curLocal), Fence: fence, Ref: leafRef,
-				})
-			}
-			return finalLeaves, retired, nil, nil
-		},
-	)
-	if commitErr != nil {
-		return commitErr
-	}
-	c.snapshotGate.Lock()
-	c.beginReaderFence()
-	for _, ref := range retireVolatile {
-		c.retirePrimaryVolatileRefLocked(ref)
-	}
-	overlay.ramSplits = overlay.ramSplits[:0]
 	overlay.ramSplitActive.Store(false)
-	c.endReaderFence()
-	c.snapshotGate.Unlock()
 
 	if overlay.bucketCount.Load() > 0 {
 		// commitPrimaryStructural advanced both base and state to G+1. Advance
@@ -1086,4 +896,158 @@ func (c *Table) flushOverlayRAMSplitsLocked() error {
 		}
 	}
 	return nil
+}
+
+// flushRAMSplitTabletLocked writes one tablet's memory-only leaves and commits
+// the routing that names them.
+func (c *Table) flushRAMSplitTabletLocked(rs *overlayRAMSplitTablet) error {
+	base := c.primaryCheckpointBaseState()
+	curState := c.state.Load()
+	router := c.primaryRouter.Load()
+	if base == nil || curState == nil {
+		return ErrClosed
+	}
+	if router == nil {
+		return storeio.ErrSegmentedTabletRouterCorrupt
+	}
+	var path filePrimaryMutationPath
+	if err := c.acquirePrimaryRoutingPath(&path, base, rs.sampleKey, rs.sampleResident); err != nil {
+		return err
+	}
+	defer path.Release()
+
+	volatileStart := c.primaryUnifiedOverlay.ramSplitStart
+	generation := curState.root.Generation + 1
+	var retireVolatile []storeio.PageRef
+	c.structuralExactOldReady = c.primaryExactActive()
+	if err := c.commitPrimaryStructural(
+		curState, &path, structuralSplit,
+		func(tx *storeio.WriteTransaction) (
+			[]storeio.SegmentedTabletRouterLeaf, []storeio.PageRef,
+			*primaryLocalizedLeafSplit, error,
+		) {
+			layout, err := storeio.MutableStoreLayout(uint32(c.options.PageSize))
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			borrowed, ok := c.ramSplitTabletLeaves(router, rs.sampleResident.Bucket)
+			if !ok {
+				return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
+			}
+			leaves := slices.Clone(borrowed)
+			retireVolatile = make([]storeio.PageRef, 0, rs.volatileLeaves)
+			for i := range leaves {
+				leaf := &leaves[i]
+				if leaf.Ref.Offset < volatileStart {
+					continue
+				}
+				lease, err := c.cache.Acquire(leaf.Ref)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				img, err := restampPrimaryLeaf(
+					c.primaryLeafScratch, lease.Page(), lease.Header().Generation, generation,
+				)
+				lease.Release()
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				bucket, ok := storeio.MakeTabletLocalIdentityBucket(rs.tabletID, uint32(leaf.LocalID))
+				if !ok {
+					return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
+				}
+				page, err := tx.AllocateNear(
+					storeio.PagePrimaryLeaf, uint32(len(img)), leaf.Ref.LogicalID,
+					primaryLeafPlacementHint(storeio.BucketID(bucket), layout.DataStart),
+				)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				copy(page.Bytes(), img)
+				if err := page.Stage(); err != nil {
+					return nil, nil, nil, err
+				}
+				retireVolatile = append(retireVolatile, leaf.Ref)
+				leaf.Ref = page.Ref()
+			}
+			return leaves, rs.retiredDurable, nil, nil
+		},
+	); err != nil {
+		return err
+	}
+	c.snapshotGate.Lock()
+	c.beginReaderFence()
+	for _, ref := range retireVolatile {
+		c.retirePrimaryVolatileRefLocked(ref)
+	}
+	c.endReaderFence()
+	c.snapshotGate.Unlock()
+	return nil
+}
+
+// newRAMSplitTablet starts the pending record of a tablet that is about to
+// split its first leaf in RAM. route is a leaf the durable root still names.
+func (c *Table) newRAMSplitTablet(
+	router *storeio.ResidentPrimaryRouter, tabletID uint32, route storeio.ResidentPrimaryRoute,
+) (overlayRAMSplitTablet, bool) {
+	entry := overlayRAMSplitTablet{tabletID: tabletID, sampleResident: route}
+	lease, err := router.AcquireLeaf(c.cache, route)
+	if err != nil {
+		return entry, false
+	}
+	defer lease.Release()
+	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+		lease.Header(), lease.Payload(), c.storeID, route.Bucket,
+	)
+	if !ok || stripe.Len() == 0 {
+		return entry, false
+	}
+	if entry.sampleKey, ok = stripe.AppendKey(nil, 0); !ok {
+		return entry, false
+	}
+	leaves, ok := c.ramSplitTabletLeaves(router, route.Bucket)
+	if !ok {
+		return entry, false
+	}
+	for i := range leaves {
+		entry.fences.Add(leaves[i].Fence)
+	}
+	return entry, true
+}
+
+// ramSplitTabletLeaves lists, in key order, the leaves of the tablet that owns
+// bucket. The slice is scratch and its fences belong to router.
+func (c *Table) ramSplitTabletLeaves(
+	router *storeio.ResidentPrimaryRouter, bucket storeio.BucketID,
+) ([]storeio.SegmentedTabletRouterLeaf, bool) {
+	c.ramSplitLeafScratch = c.ramSplitLeafScratch[:0]
+	tabletID, _, ok := storeio.SplitTabletLocalIdentityBucket(uint32(bucket))
+	source, found := router.ResolveBucketID(bucket)
+	if !ok || !found {
+		return nil, false
+	}
+	inTablet := func(rank int) bool {
+		route, ok := router.RouteAtRank(rank)
+		if !ok {
+			return false
+		}
+		id, _, ok := storeio.SplitTabletLocalIdentityBucket(uint32(route.Bucket))
+		return ok && id == tabletID
+	}
+	first := source.Rank()
+	for first > 0 && inTablet(first-1) {
+		first--
+	}
+	for rank := first; rank < router.Len() && inTablet(rank); rank++ {
+		route, _ := router.RouteAtRank(rank)
+		_, local, _ := storeio.SplitTabletLocalIdentityBucket(uint32(route.Bucket))
+		leaf := storeio.SegmentedTabletRouterLeaf{LocalID: uint16(local), Ref: route.Ref}
+		if rank > first {
+			if _, leaf.Fence, ok = router.ResolveBucketFloor(route.Bucket); !ok {
+				return nil, false
+			}
+		}
+		c.ramSplitLeafScratch = append(c.ramSplitLeafScratch, leaf)
+	}
+	return c.ramSplitLeafScratch, true
 }

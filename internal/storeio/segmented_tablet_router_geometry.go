@@ -97,6 +97,37 @@ func planSegmentedTabletRouterAnchors(leaves []SegmentedTabletRouterLeaf) (ends 
 	return ends, count, nil
 }
 
+// TabletFenceBudget bounds the anchor pages a tablet's fences can need, from
+// totals alone. It lets a writer that keeps adding leaves skip the exact
+// planner, whose cost grows with the tablet.
+type TabletFenceBudget struct {
+	leaves, bytes, longest int
+}
+
+// Add accounts for one more leaf.
+func (b *TabletFenceBudget) Add(fence []byte) {
+	b.leaves++
+	b.bytes += 1 + len(fence)
+	b.longest = max(b.longest, len(fence))
+}
+
+// Fits reports true only when every set of fences with these totals packs into
+// one tablet. False means that the exact planner has to decide.
+//
+// The planner closes a page when its rows or its key arena run out. Prefix
+// compression only shrinks a fence, so a page closed for bytes holds more than
+// the arena less one longest fence.
+func (b *TabletFenceBudget) Fits() bool {
+	const rootFences = segmentedTabletRouterRootTrailerAt - segmentedTabletRouterRootKeysAt
+	if b.longest > 255 || b.longest*SegmentedTabletRouterMaxPages > rootFences ||
+		b.leaves > TabletLocalIdentityLocalCount {
+		return false
+	}
+	perPage := segmentedTabletRouterAnchorKeyCapacity - 1 - b.longest
+	return b.leaves/SegmentedTabletRouterRowsPerPage+b.bytes/perPage+1 <=
+		SegmentedTabletRouterMaxPages
+}
+
 // validateSegmentedTabletAnchorFenceGeometry mirrors the exact fence-byte
 // arithmetic in segmentedTabletRouterEncodeAnchor. Keeping it beside the
 // public preflight makes the allocation boundary explicit while the encoder

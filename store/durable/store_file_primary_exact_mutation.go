@@ -650,18 +650,14 @@ func (c *Table) resolvePrimaryExactTermTileBitsPrepared(
 		return 0, nil
 	}
 	iterator := match.MaskIterator()
-	for {
-		tile, mask, more := iterator.Next()
-		if !more || tile > tileID {
-			return 0, nil
-		}
-		if tile == tileID {
-			if mask.Chunk != 0 {
-				return 0, storeio.ErrPrimaryExactIndexCorrupt
-			}
-			return mask.Bits, nil
-		}
+	tile, mask, more := iterator.Seek(tileID)
+	if !more || tile != tileID {
+		return 0, nil
 	}
+	if mask.Chunk != 0 {
+		return 0, storeio.ErrPrimaryExactIndexCorrupt
+	}
+	return mask.Bits, nil
 }
 
 func resolvePrimaryExactLiveWordPrepared(
@@ -944,6 +940,22 @@ func (c *Table) preparePrimaryExactBucketDiff(
 		return false, checkpoint, nil
 	}
 	return true, false, nil
+}
+
+// prepareExactContributionDiff emits the diff between two derived contributions
+// of one bucket when the overlay window has room for all of it. False means
+// pressure; the caller unwinds prepared.
+func (c *Table) prepareExactContributionDiff(
+	epoch *primaryExactEpoch, prepared *primaryExactPrepared,
+	baseLive [4]uint64, baseByIndex []exactBucketIndexContribution,
+	finalLive [4]uint64, finalByIndex []exactBucketIndexContribution,
+	bucket storeio.BucketID, generation uint64,
+) bool {
+	return countExactContributionDiff(baseLive, finalLive, baseByIndex, finalByIndex).
+		fitsExactWindowRoom(exactWindowRoom(epoch)) &&
+		c.emitExactContributionDiff(
+			epoch, prepared, baseLive, baseByIndex, finalLive, finalByIndex, bucket, generation,
+		)
 }
 
 // emitExactContributionDiff publishes the absolute records taking one

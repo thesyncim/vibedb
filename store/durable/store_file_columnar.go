@@ -1491,7 +1491,7 @@ func (c *Table) putColumnarTabletLocked(
 	)
 	allocLocalID := func() (uint16, storeio.BucketID, error) {
 		splitAllocs++
-		if c.columnarTxExceedsBudget(len(stagedImages)+splitAllocs, len(retiredLeaves), 1) {
+		if c.structuralTxExceedsBudget(len(stagedImages)+splitAllocs, len(retiredLeaves), 1) {
 			return 0, 0, storeio.ErrTooManyPages
 		}
 		return allocColumnarLocalID(tabletID, &usedLocal)
@@ -1660,7 +1660,7 @@ func (c *Table) putColumnarTabletLocked(
 		}
 		// Bail out early if this chunk already exceeds the bounded transaction
 		// page or retired-extent budget so PutColumnarBatches halves immediately.
-		if c.columnarTxExceedsBudget(len(stagedImages), len(retiredLeaves), 1) {
+		if c.structuralTxExceedsBudget(len(stagedImages), len(retiredLeaves), 1) {
 			return storeio.ErrTooManyPages
 		}
 	}
@@ -1669,7 +1669,7 @@ func (c *Table) putColumnarTabletLocked(
 	// before opening a write transaction. Check transaction budget first so an
 	// oversized chunk halves cleanly instead of macro-splitting an under-filled
 	// tablet.
-	if c.columnarTxExceedsBudget(len(stagedImages), len(retiredLeaves), 1) {
+	if c.structuralTxExceedsBudget(len(stagedImages), len(retiredLeaves), 1) {
 		return storeio.ErrTooManyPages
 	}
 	layout, planErr := storeio.PlanTabletLayout(newLeaves)
@@ -1687,7 +1687,7 @@ func (c *Table) putColumnarTabletLocked(
 		}
 		return ErrPrimaryMacroSplitRequired
 	}
-	if c.columnarTxExceedsBudget(len(stagedImages), len(retiredLeaves), pageCount) {
+	if c.structuralTxExceedsBudget(len(stagedImages), len(retiredLeaves), pageCount) {
 		return storeio.ErrTooManyPages
 	}
 
@@ -1698,10 +1698,10 @@ func (c *Table) putColumnarTabletLocked(
 	)
 }
 
-// columnarTxExceedsBudget reports whether staging stagedLeaves new leaves and
+// structuralTxExceedsBudget reports whether staging stagedLeaves new leaves and
 // retiring retiredLeaves old leaves with anchorPages router anchors would
 // exceed the bounded WriteTransaction page or retired-extent allowance.
-func (c *Table) columnarTxExceedsBudget(stagedLeaves, retiredLeaves, anchorPages int) bool {
+func (c *Table) structuralTxExceedsBudget(stagedLeaves, retiredLeaves, anchorPages int) bool {
 	metadataPages := anchorPages + 2 + 12 +
 		c.freeFoldLimit + storeio.FreeLogMaxIndexPages + storeio.FreeLogMaxDeltaPages
 	return stagedLeaves+metadataPages > c.options.maxTransactionPages ||
@@ -2541,7 +2541,7 @@ func (c *Table) deleteColumnarTabletLocked(
 	if pageCount == 0 || pageCount > storeio.SegmentedTabletRouterMaxPages {
 		return 0, ErrPrimaryMacroSplitRequired
 	}
-	if c.columnarTxExceedsBudget(len(stagedImages), len(retiredLeaves), pageCount) {
+	if c.structuralTxExceedsBudget(len(stagedImages), len(retiredLeaves), pageCount) {
 		return 0, storeio.ErrTooManyPages
 	}
 
