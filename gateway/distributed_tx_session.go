@@ -910,7 +910,7 @@ func (s *DistributedTxSession) routeTableKey(
 ) (uint64, distribution.ShardID, error) {
 	placement, spec, manifest, ok := snap.plannerTableFor(table)
 	if !ok || manifest == nil {
-		return 0, "", &CatalogError{Reason: fmt.Sprintf("table %q has no placement in pinned catalog generation", table)}
+		return 0, "", &PlanError{Table: table, Reason: "no placement in pinned catalog generation", cause: ErrTableNotPlaced}
 	}
 	point, err := pointForOrderedCompositeKey(orderedKey, spec.Arity, spec.EffectiveBucketBits())
 	if err != nil {
@@ -935,7 +935,7 @@ func (s *DistributedTxSession) tableShards(snap *Snapshot, table string) ([]dist
 func tableShardsInto(snap *Snapshot, table string, shards []distributedShardTarget) ([]distributedShardTarget, error) {
 	placement, _, manifest, ok := snap.plannerTableFor(table)
 	if !ok || manifest == nil {
-		return nil, &CatalogError{Reason: fmt.Sprintf("table %q has no placement in pinned catalog generation", table)}
+		return nil, &PlanError{Table: table, Reason: "no placement in pinned catalog generation", cause: ErrTableNotPlaced}
 	}
 	count := manifest.ShardCount()
 	shards = shards[:0]

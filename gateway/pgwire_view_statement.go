@@ -86,17 +86,39 @@ func (p *viewStatement) follow(ctx context.Context) error {
 }
 
 func (p *viewStatement) Exec(ctx context.Context, args []any) (driver.Result, error) {
-	if err := p.follow(ctx); err != nil {
-		return driver.Result{}, err
+	for {
+		if err := p.follow(ctx); err != nil {
+			return driver.Result{}, err
+		}
+		result, err := p.BackendStatement.Exec(ctx, args)
+		if err == nil || !p.outdated(ctx, err) {
+			return result, err
+		}
 	}
-	return p.BackendStatement.Exec(ctx, args)
 }
 
 func (p *viewStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) error {
-	if err := p.follow(ctx); err != nil {
-		return err
+	for {
+		if err := p.follow(ctx); err != nil {
+			return err
+		}
+		err := p.BackendStatement.QueryInto(ctx, args, rows)
+		if err == nil || !p.outdated(ctx, err) {
+			return err
+		}
 	}
-	return p.BackendStatement.QueryInto(ctx, args, rows)
+}
+
+// outdated reports whether err only tells that a view changed after follow. A
+// refresh of a materialized view moves it to another table and drops the old
+// one, which the plan still names. A statement that finds a table missing has
+// returned no row and written nothing, so it can run again.
+func (p *viewStatement) outdated(ctx context.Context, err error) bool {
+	s := p.session
+	return undefinedRelation(err) &&
+		s.state != driver.SessionClosed && s.state != driver.SessionFailedTransaction &&
+		s.backend.holdViews(ctx) == nil &&
+		s.backend.viewRegistry().currentGeneration() != p.generation
 }
 
 func (p *viewStatement) Close() error {
