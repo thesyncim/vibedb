@@ -338,7 +338,7 @@ func (scratch *IndexTermLeafBuilder) appendTermLeaf(dst []byte, storeID [16]byte
 	for i := range terms {
 		term := &terms[i]
 		key := term.Key.Canonical
-		if !ValidIndexTermKey(key) ||
+		if !term.Key.canonical && !ValidIndexTermKey(key) ||
 			term.Key.RouteHash != IndexTermRouteHash(storeID, key) ||
 			i != 0 && bytes.Compare(terms[i-1].Key.Canonical, key) >= 0 ||
 			len(term.Postings) == 0 {

@@ -262,6 +262,10 @@ type primaryUnifiedOverlayBatchMutation struct {
 	stableSlot      uint8
 	fixedLeafBytes  uint32
 	reservationWide bool
+	// leafPayload, if not 0, is the size of the stored leaf's payload. The
+	// overlay then reserves a bound on the folded leaf instead of
+	// fixedLeafBytes.
+	leafPayload int
 	// sharedSlot marks a row whose stableSlot another key of the leaf may have.
 	sharedSlot  bool
 	scalarPatch storeio.CommonPrimaryUnifiedScalarPatch
@@ -298,6 +302,8 @@ type primaryUnifiedOverlayBatchBucket struct {
 	rawBytes         int64
 	rows             int32
 	waitingDelta     int64
+	waitingBytes     int64
+	leafPayload      int
 	insertSlots      [4]uint64
 	newBucket        bool
 	multiSlot        bool
@@ -329,6 +335,7 @@ type primaryUnifiedOverlayBucketInfo struct {
 	found       bool
 	active      bool
 	rawBytes    int
+	waiting     int64
 	rows        int
 	insertSlots [4]uint64
 }
@@ -509,6 +516,24 @@ func (o *primaryUnifiedOverlay) hasPending() bool {
 	return o.bucketCount.Load() != 0 || o.ramSplitActive.Load()
 }
 
+// foldedLeafBytes bounds the image of a leaf after a fold: its waiting rows as
+// they are, and the stored ones, which may compress worse beside them. Most
+// leaves are far smaller than the largest one, and reserving that for each
+// makes a checkpoint write a few leaves with a few new rows. parentBytes is a
+// multiple of the page size.
+func (o *primaryUnifiedOverlay) foldedLeafBytes(payload int, waiting int64) uint32 {
+	extent, ok := primaryUnifiedOverlayFoldExtent(
+		2*payload+int(waiting)+primaryUnifiedFoldSlackBytes, o.parentBytes, o.maxLeafBytes,
+	)
+	if !ok {
+		return o.maxLeafBytes
+	}
+	return extent
+}
+
+// primaryUnifiedFoldSlackBytes covers a leaf's directories.
+const primaryUnifiedFoldSlackBytes = 4 << 10
+
 // dirtyBytesExceed reports whether a checkpoint can't write that many bytes.
 func (o *primaryUnifiedOverlay) dirtyBytesExceed(dirty uint64) bool {
 	return dirty > o.dirtyByteLimit && !o.inParts
@@ -604,6 +629,7 @@ func (o *primaryUnifiedOverlay) pendingBucketInfo(
 	}
 	info.active = true
 	info.rawBytes = int(entry.rawBytes.Load())
+	info.waiting = entry.waitingBytes.Load()
 	info.rows = int(entry.rows.Load())
 	for i := range info.insertSlots {
 		info.insertSlots[i] = entry.insertSlots[i].Load()

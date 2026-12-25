@@ -2246,9 +2246,14 @@ func (c *Table) foldRebuildRange(
 			}
 		}
 		if len(postings) != postingStart {
-			record, ok := storeio.OpenIndexTermKeyRecord(c.storeID, termBytes)
-			if !ok {
-				return nil, storeio.ErrPrimaryExactIndexCorrupt
+			var record storeio.IndexTermKeyRecord
+			if useBase {
+				record = storeio.AdmittedIndexTermKeyRecord(c.storeID, termBytes)
+			} else {
+				var ok bool
+				if record, ok = storeio.OpenIndexTermKeyRecord(c.storeID, termBytes); !ok {
+					return nil, storeio.ErrPrimaryExactIndexCorrupt
+				}
 			}
 			terms = append(terms, storeio.IndexTermLeafTerm{
 				Key:      record,
