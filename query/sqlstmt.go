@@ -1905,13 +1905,14 @@ func (s *Statement) runIntoFrameMode(
 		}
 		e.Options = options
 		if err != nil {
+			used := frame.intermediate.used
 			clearExecBorrowedViews(e)
 			s.releaseRelations(frame)
 			var resultErr *ResultBudgetError
 			if errors.As(err, &resultErr) && resultErr.ByteLimit == remaining {
 				return Cursor{}, &IntermediateBudgetError{
 					Resource: "scalar dependency result",
-					Bytes:    saturatedBytes(frame.intermediate.used, resultErr.Bytes),
+					Bytes:    saturatedBytes(used, resultErr.Bytes),
 					Limit:    frame.intermediate.limit,
 				}
 			}
@@ -1933,6 +1934,7 @@ func (s *Statement) runIntoFrameMode(
 		// A relation execution may have parked grouped/order state that borrows
 		// its spool before a later result-budget or cancellation error. Sever
 		// every parent view before resetting the statement-owned spool.
+		used := frame.intermediate.used
 		clearExecBorrowedViews(e)
 		s.releaseRelations(frame)
 		var resultErr *ResultBudgetError
@@ -1940,10 +1942,8 @@ func (s *Statement) runIntoFrameMode(
 			resultErr.ByteLimit == e.Options.ResultBytes {
 			return Cursor{}, &IntermediateBudgetError{
 				Resource: intermediateResource,
-				Bytes: saturatedBytes(
-					frame.intermediate.used, resultErr.Bytes,
-				),
-				Limit: frame.intermediate.limit,
+				Bytes:    saturatedBytes(used, resultErr.Bytes),
+				Limit:    frame.intermediate.limit,
 			}
 		}
 		return Cursor{}, runErr

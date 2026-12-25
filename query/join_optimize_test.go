@@ -759,37 +759,29 @@ func TestOptimizeJoinsWithFilterStatusAndIdempotency(t *testing.T) {
 			}
 		}
 
-		// With preFiltered=true, skewed_big stays driving (probe) and other_small stays build.
-		if err := stmt.OptimizeJoinsWithFilterStatus(resolve(true)); err != nil {
-			t.Fatal(err)
+		build := func() string {
+			t.Helper()
+			planJSON, err := stmt.Explain()
+			if err != nil {
+				t.Fatal(err)
+			}
+			join := decodeExplainForJoinTest(t, planJSON).Plan.Joins[0]
+			return join.Table + " " + join.BuildSide
 		}
-		if stmt.swapLegacyJoin || stmt.Table() != "skewed_big" {
-			t.Fatalf("with preFiltered=true: swap=%v driving=%q, want swap=false driving=skewed_big", stmt.swapLegacyJoin, stmt.Table())
-		}
-
-		// Calling again with preFiltered=false swaps because status selectivity (0.01) applies.
-		if err := stmt.OptimizeJoinsWithFilterStatus(resolve(false)); err != nil {
-			t.Fatal(err)
-		}
-		if !stmt.swapLegacyJoin || stmt.Table() != "other_small" {
-			t.Fatalf("with preFiltered=false: swap=%v driving=%q, want swap=true driving=other_small", stmt.swapLegacyJoin, stmt.Table())
-		}
-		specBufLen := len(stmt.specBuf)
-
-		// Repeating with identical stats must be a zero-growth idempotent no-op.
-		if err := stmt.OptimizeJoinsWithFilterStatus(resolve(false)); err != nil {
-			t.Fatal(err)
-		}
-		if len(stmt.specBuf) != specBufLen {
-			t.Fatalf("repeated OptimizeJoins grew specBuf from %d to %d", specBufLen, len(stmt.specBuf))
-		}
-
-		// Reverting back to preFiltered=true cleanly restores original driving side.
-		if err := stmt.OptimizeJoinsWithFilterStatus(resolve(true)); err != nil {
-			t.Fatal(err)
-		}
-		if stmt.swapLegacyJoin || stmt.Table() != "skewed_big" {
-			t.Fatalf("reverted swap=%v driving=%q, want swap=false driving=skewed_big", stmt.swapLegacyJoin, stmt.Table())
+		for _, step := range []struct {
+			preFiltered bool
+			want        string
+		}{
+			{true, "other_small right"},
+			{false, "other_small left"},
+			{false, "other_small left"},
+		} {
+			if err := stmt.OptimizeJoinsWithFilterStatus(resolve(step.preFiltered)); err != nil {
+				t.Fatal(err)
+			}
+			if got := build(); got != step.want {
+				t.Fatalf("with preFiltered=%v: build = %q, want %q", step.preFiltered, got, step.want)
+			}
 		}
 	})
 

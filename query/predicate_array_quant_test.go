@@ -94,7 +94,7 @@ func TestJoinInnerDenseIntColumnBatchPreservesScalar(t *testing.T) {
 	)
 
 	// Fan-out (drainBuild) + SQL origin with column-batch-eligible inner WHERE on join key k.
-	stmtFanOut, execFanOut, err := runLegacySQLJoin(
+	stmtFanOut, execFanOut, err := runSQLJoin(
 		t, db,
 		`SELECT l.id, r.v FROM left_docs l JOIN right_docs r ON l.k = r.k WHERE r.k > 15 ORDER BY l.id`,
 	)
@@ -107,7 +107,7 @@ func TestJoinInnerDenseIntColumnBatchPreservesScalar(t *testing.T) {
 	}
 
 	// Semi-join (drainCollect) + SQL origin with column-batch-eligible inner WHERE on join key k.
-	stmtSemi, execSemi, err := runLegacySQLJoin(
+	stmtSemi, execSemi, err := runSQLJoin(
 		t, db,
 		`SELECT l.id FROM left_docs l JOIN right_docs r ON l.k = r.k WHERE r.k > 15 ORDER BY l.id`,
 	)

@@ -95,8 +95,8 @@ func TestCostBasedTwoWayInnerJoinPreservesSemanticsAndSwapsBuildSide(t *testing.
 				ORDER BY b.payload ASC`
 			pSmallFirst := prepareBenchSQL(t, session, smallFirstSQL)
 
-			if got := pSmallFirst.statement.query.Table(); got != "big_t" {
-				t.Fatalf("small INNER JOIN big driving table = %q, want %q (swapped build side)", got, "big_t")
+			if plan := explainPrepared(t, pSmallFirst); !strings.Contains(plan, `"build_side":"left"`) {
+				t.Fatalf("small INNER JOIN big does not build small: %s", plan)
 			}
 			// Column headers MUST preserve authored order & spelling!
 			wantCols := []string{"tag", "b.payload"}
@@ -111,8 +111,8 @@ func TestCostBasedTwoWayInnerJoinPreservesSemanticsAndSwapsBuildSide(t *testing.
 				WHERE s.id = 7 AND b.payload < 100
 				ORDER BY b.payload ASC`
 			pBigFirst := prepareBenchSQL(t, session, bigFirstSQL)
-			if got := pBigFirst.statement.query.Table(); got != "big_t" {
-				t.Fatalf("big INNER JOIN small driving table = %q, want %q", got, "big_t")
+			if plan := explainPrepared(t, pBigFirst); !strings.Contains(plan, `"build_side":"right"`) {
+				t.Fatalf("big INNER JOIN small does not build small: %s", plan)
 			}
 
 			collect := func(p *Prepared) [][]string {
@@ -505,8 +505,17 @@ func BenchmarkSmallPointQueryNoRegression(b *testing.B) {
 	}
 }
 
+func explainPrepared(t *testing.T, p *Prepared) string {
+	t.Helper()
+	plan, err := p.statement.query.Explain()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(plan)
+}
+
 // TestCostBasedTwoWayInnerJoinPreservesSpecBufColumnNames verifies that swapping
-// a 2-way legacy INNER JOIN never overwrites or corrupts immutable Go strings
+// a 2-way INNER JOIN never overwrites or corrupts immutable Go strings
 // in s.Columns() backed by Statement.specBuf.
 func TestCostBasedTwoWayInnerJoinPreservesSpecBufColumnNames(t *testing.T) {
 	ctx := context.Background()
@@ -535,7 +544,7 @@ func TestCostBasedTwoWayInnerJoinPreservesSpecBufColumnNames(t *testing.T) {
 	execSessionSQL(t, session, `ANALYZE`)
 
 	// Multiple columns + aggregate header so later names live in specBuf's final
-	// backing array before swapLegacyJoin re-lowers and writes over them if
+	// backing array before a swap re-lowers and writes over them if
 	// specBuf is erroneously truncated to [:0].
 	q := `
 		SELECT s.alpha, s.beta, s.gamma, s.id, b.delta, b.epsilon, b.id, b.sid
@@ -543,8 +552,8 @@ func TestCostBasedTwoWayInnerJoinPreservesSpecBufColumnNames(t *testing.T) {
 		INNER JOIN big_b AS b ON s.id = b.sid
 		LIMIT 3`
 	p := prepareBenchSQL(t, session, q)
-	if got := p.statement.query.Table(); got != "big_b" {
-		t.Fatalf("expected swapped driving table big_b, got %q", got)
+	if plan := explainPrepared(t, p); !strings.Contains(plan, `"build_side":"left"`) {
+		t.Fatalf("small INNER JOIN big does not build small: %s", plan)
 	}
 	wantCols := []string{"alpha", "beta", "gamma", "id", "b.delta", "b.epsilon", "b.id", "b.sid"}
 	if gotCols := p.statement.query.Columns(); !reflect.DeepEqual(gotCols, wantCols) {
@@ -808,5 +817,36 @@ func TestDynamicQueryWorkersConcurrentPoolRace(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+}
+
+// TestJoinsDoNotCopyTheirTables reads tables whose heap copy would exceed the
+// default query memory.
+func TestJoinsDoNotCopyTheirTables(t *testing.T) {
+	db := openTestDB(t)
+	for _, table := range []string{"parents", "children"} {
+		if _, err := db.Exec(`CREATE TABLE ` + table + ` (id INT PRIMARY KEY, ref INT, pad TEXT)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO ` + table + ` SELECT n, n % 500, repeat('x', 1500) FROM generate_series(1, 2000) AS g(n)`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		sql  string
+		want int
+	}{
+		{`SELECT count(*) FROM parents p JOIN children c ON c.ref = p.id`, 1996},
+		{`SELECT count(*) FROM parents p LEFT JOIN children c ON c.ref = p.id`, 3497},
+		{`SELECT count(*) FROM parents WHERE id IN (SELECT ref FROM children)`, 499},
+		{`WITH j AS MATERIALIZED (SELECT p.id FROM parents p JOIN children c ON c.ref = p.id) SELECT count(*) FROM j`, 1996},
+	} {
+		var got int
+		if err := db.QueryRow(tc.sql).Scan(&got); err != nil {
+			t.Fatalf("%s: %v", tc.sql, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s = %d, want %d", tc.sql, got, tc.want)
+		}
 	}
 }

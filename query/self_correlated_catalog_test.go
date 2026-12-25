@@ -88,7 +88,7 @@ func TestSameTableUncorrelatedSubqueryKeepsSingleSourceFastPath(t *testing.T) {
 	}
 }
 
-func TestCatalogCapabilitiesKeepNestedLegacyFanOutOnHeapAdapter(t *testing.T) {
+func TestCatalogCapabilitiesNestedJoinReadsTheCatalog(t *testing.T) {
 	statement, err := PrepareStatement(`
 		WITH joined(doc) AS MATERIALIZED (
 			SELECT s.*
@@ -106,8 +106,8 @@ func TestCatalogCapabilitiesKeepNestedLegacyFanOutOnHeapAdapter(t *testing.T) {
 	}
 	defer statement.Release()
 	if !statement.RequiresCatalog() || statement.NumJoins() != 1 ||
-		statement.UsesDirectCatalogExecution() {
-		t.Fatalf("capabilities = catalog:%t direct:%t joins:%d, want true/false/1",
+		!statement.UsesDirectCatalogExecution() {
+		t.Fatalf("capabilities = catalog:%t direct:%t joins:%d, want true/true/1",
 			statement.RequiresCatalog(), statement.UsesDirectCatalogExecution(),
 			statement.NumJoins())
 	}
