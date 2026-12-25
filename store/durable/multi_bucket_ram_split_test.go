@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
@@ -61,6 +62,8 @@ func TestMultiBucketRAMSplitKeepsOverlayLiveAndPreservesExactIndex(t *testing.T)
 
 	barBefore := tbl.primaryOverlayBarrierFolds.Load()
 	ckptBefore := tbl.automaticCheckpoints.Load()
+	// A fold can end the split before the burst does.
+	var split atomic.Bool
 	runDisjoint := func(baseID int64, conns, total, pipe int) {
 		var wg sync.WaitGroup
 		per := total / conns
@@ -84,6 +87,9 @@ func TestMultiBucketRAMSplitKeepsOverlayLiveAndPreservesExactIndex(t *testing.T)
 						}
 					}
 					tbl.SubmitTypedInsertBatch(entries[:n], pub[:n], errs[:n])
+					if tbl.overlay().ramSplitActive.Load() {
+						split.Store(true)
+					}
 					for j := range n {
 						if !pub[j] || errs[j] != nil {
 							t.Errorf("baseID=%d w=%d i=%d: pub=%v err=%v", baseID, w, i+j, pub[j], errs[j])
@@ -97,7 +103,7 @@ func TestMultiBucketRAMSplitKeepsOverlayLiveAndPreservesExactIndex(t *testing.T)
 	}
 
 	runDisjoint(seedN+1, 16, 2000, 1)
-	if !tbl.overlay().ramSplitActive.Load() && tbl.primaryTailSplit == nil {
+	if !split.Load() && tbl.primaryTailSplit == nil {
 		t.Fatalf("expected RAM split or lineage active after 16c pipe=1 disjoint burst (ovB=%d pp=%d bar=%d ckpt=%d)",
 			tbl.overlay().bucketCount.Load(), len(tbl.primaryPendingParents),
 			tbl.primaryOverlayBarrierFolds.Load()-barBefore,

@@ -88,7 +88,9 @@ func TestSchemaChangeSurvivesLeaderChangeAndRollingRestart(t *testing.T) {
 
 	columns := 0
 	for moved := false; !moved; columns++ {
-		if columns == 12 {
+		// Only every third try freezes the leader, and it must do so between the
+		// member's record and its proposal.
+		if columns == 48 {
 			t.Fatal("no leader change moved a schema change in the log")
 		}
 		watch := watchSchemaActivations(t, state)
