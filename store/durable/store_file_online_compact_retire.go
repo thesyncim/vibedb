@@ -513,6 +513,7 @@ func (c *Table) publishOnlineMigrationRetirementLocked(
 	if err == nil {
 		c.primaryRouter.Load().AdvanceGeneration(generation)
 		c.pageValidator.update(next)
+		c.declareSameRows(next.root.Generation)
 		c.publishFileState(next)
 	}
 	c.endReaderFence()

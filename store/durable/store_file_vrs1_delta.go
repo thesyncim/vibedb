@@ -5,27 +5,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
-	"sort"
+	"math/bits"
+	"slices"
 	"strconv"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
-)
-
-// VRS1MaxDeltaRows caps the number of distinct mutated keys tracked in an
-// in-memory VRS1DeltaOverlay before reads fall back to rebuilding the base
-// TableVRS1Index from a fresh snapshot.
-const VRS1MaxDeltaRows = 2048
-
-// VRS1PatchStatus classifies how a VRS1DeltaOverlay supersedes a base row.
-type VRS1PatchStatus uint8
-
-const (
-	VRS1PatchNone VRS1PatchStatus = iota
-	VRS1PatchUpdated
-	VRS1PatchDeleted
 )
 
 type vrs1BaseKeyKind uint8
@@ -134,666 +121,507 @@ func decodeVRS1BaseKey(kind vrs1BaseKeyKind, key []byte) (int64, bool) {
 	}
 }
 
-// VRS1DeltaOverlay is an immutable, MVCC-exact typed column patch layer on top
-// of a snapshot-pinned TableVRS1Index representing pending writes stored in
-// Table.primaryUnifiedOverlay up to Generation.
+// VRS1DeltaOverlay is the rows a table changed since its TableVRS1Index was
+// built: base rows that no longer count, and the rows that replaced or joined
+// them. A published overlay is immutable and safe for concurrent readers.
 //
-// Once published onto TableVRS1Index.delta, every slice inside VRS1DeltaOverlay
-// is strictly read-only and safe for lock-free concurrent readers.
+// Each overlay extends the one before it. The columns share their backing
+// arrays, and a newer overlay only appends past the end of an older one, so
+// taking in a change costs the change and not the overlay.
 type VRS1DeltaOverlay struct {
-	BaseIdentity      SnapshotIdentity
-	Generation        uint64
-	RowCount          int // live patched + inserted rows in column arrays
-	EffectiveRowCount int // base.RowCount - len(DeletedBase) + len(InsertedIdx)
+	BaseIdentity SnapshotIdentity
+	// Generation is the newest change in this overlay.
+	Generation uint64
+	// RowCount is the length of the columns below, dead rows included.
+	RowCount int
+	// EffectiveRowCount is the table's row count.
+	EffectiveRowCount int
 	PKCol             int
 
-	PKVals  []int64 // PK value for delta row [0..RowCount)
-	BaseRow []int32 // base row index in TableVRS1Index, or -1 for inserts
+	PKVals []int64
+	// DeadBase lists the base rows this overlay deleted or replaced, in no
+	// particular order.
+	DeadBase []int32
 
-	DeletedBase []int32 // sorted ascending base rows deleted in overlay
-	PatchedBase []int32 // sorted ascending base rows updated in overlay
-	PatchedIdx  []int32 // parallel to PatchedBase -> index into delta cols
+	Ints   [][]int64
+	Floats [][]float64
+	Bools  [][]bool
+	Texts  [][][]byte
+	nulls  [][]bool
 
-	InsertedIdx   []int32 // indices into delta cols where BaseRow[i] == -1
-	InsertedPKs   []int64 // sorted ascending PKs for inserted rows
-	InsertedPKIdx []int32 // parallel to InsertedPKs -> index into delta cols
+	baseDead []uint64 // bit per base row, nil when all count
+	rowDead  []uint64 // bit per overlay row, nil when all count
+	deadRows int
 
-	Ints      [][]int64
-	Floats    [][]float64
-	Bools     [][]bool
-	Texts     [][][]byte
-	Nulls     [][]byte
-	textArena []byte
-
-	// Negative-cache sentinels stored on TableVRS1Index.delta so failed or
-	// superseded cuts fail fast in ~1 ns with zero allocations instead of
-	// repeatedly scanning and allocating overlay maps across reactor shards.
-	failed    bool
-	permanent bool
+	// Epoch changes when overlay rows are renumbered.
+	Epoch uint32
 }
 
-var vrs1DeltaBuildLocks [32]sync.Mutex
-
-func vrs1DeltaLockShard(id SnapshotIdentity) int {
-	h := id.Generation ^ id.FileEnd ^ id.PrimaryRoot.Offset ^ id.PrimaryRoot.LogicalID
-	h ^= uint64(id.StoreID[0])<<8 | uint64(id.StoreID[1])
-	return int((h ^ (h >> 16)) & uint64(len(vrs1DeltaBuildLocks)-1))
-}
-
-func publishVRS1DeltaFailed(idx *TableVRS1Index, gen uint64, permanent bool) {
-	sentinel := &VRS1DeltaOverlay{
-		BaseIdentity: idx.Identity,
-		Generation:   gen,
-		failed:       true,
-		permanent:    permanent,
+// AppendDead writes one bit per base row and then per overlay row, set where
+// the row no longer counts. It returns nil when every row counts.
+func (d *VRS1DeltaOverlay) AppendDead(dst []uint64, baseRows int) []uint64 {
+	if d.baseDead == nil && d.rowDead == nil {
+		return nil
 	}
-	for {
-		cur := idx.delta.Load()
-		if cur != nil && cur.BaseIdentity == idx.Identity {
-			if cur.permanent {
-				return
-			}
-			if cur.failed && cur.Generation >= gen && !permanent {
-				return
-			}
-			if !cur.failed && cur.Generation > gen && !permanent {
-				return
-			}
-		}
-		if idx.delta.CompareAndSwap(cur, sentinel) {
-			return
+	dst = append(dst, d.baseDead...)
+	for words := (baseRows + d.RowCount + 63) >> 6; len(dst) < words; {
+		dst = append(dst, 0)
+	}
+	for i, word := range d.rowDead {
+		for ; word != 0; word &= word - 1 {
+			row := baseRows + i<<6 + bits.TrailingZeros64(word)
+			dst[row>>6] |= 1 << (uint(row) & 63)
 		}
 	}
+	return dst
 }
 
 // IsNull reports whether column col at delta row r is NULL.
 func (d *VRS1DeltaOverlay) IsNull(col, r int) bool {
-	if d == nil || col < 0 || col >= len(d.Nulls) {
+	if d == nil || col < 0 || col >= len(d.nulls) {
 		return true
 	}
-	bm := d.Nulls[col]
-	return len(bm) != 0 && (bm[r>>3]&(1<<(uint(r)&7))) != 0
+	return d.nulls[col][r]
 }
 
-// LookupBasePatch reports whether baseRow in the base TableVRS1Index was
-// updated or deleted by d. If status is VRS1PatchUpdated, deltaIdx indexes into
-// d's typed column arrays.
-func (d *VRS1DeltaOverlay) LookupBasePatch(baseRow int) (deltaIdx int, status VRS1PatchStatus) {
-	if d == nil || (len(d.DeletedBase) == 0 && len(d.PatchedBase) == 0) {
-		return -1, VRS1PatchNone
-	}
-	target := int32(baseRow)
-	if len(d.PatchedBase) != 0 {
-		pos := sort.Search(len(d.PatchedBase), func(i int) bool { return d.PatchedBase[i] >= target })
-		if pos < len(d.PatchedBase) && d.PatchedBase[pos] == target {
-			return int(d.PatchedIdx[pos]), VRS1PatchUpdated
-		}
-	}
-	if len(d.DeletedBase) != 0 {
-		pos := sort.Search(len(d.DeletedBase), func(i int) bool { return d.DeletedBase[i] >= target })
-		if pos < len(d.DeletedBase) && d.DeletedBase[pos] == target {
-			return -1, VRS1PatchDeleted
-		}
-	}
-	return -1, VRS1PatchNone
+// BaseDead reports whether the overlay deleted or replaced a base row.
+func (d *VRS1DeltaOverlay) BaseDead(row int) bool {
+	return d != nil && d.baseDead != nil && d.baseDead[row>>6]&(1<<(uint(row)&63)) != 0
 }
 
-// LookupInsertPK looks up target among newly inserted rows in d.
-func (d *VRS1DeltaOverlay) LookupInsertPK(target int64) (deltaIdx int, ok bool) {
-	if d == nil || len(d.InsertedPKs) == 0 {
-		return -1, false
-	}
-	pos := sort.Search(len(d.InsertedPKs), func(i int) bool { return d.InsertedPKs[i] >= target })
-	if pos < len(d.InsertedPKs) && d.InsertedPKs[pos] == target {
-		return int(d.InsertedPKIdx[pos]), true
-	}
-	return -1, false
+// RowDead reports whether a later change deleted or replaced overlay row r.
+func (d *VRS1DeltaOverlay) RowDead(r int) bool {
+	return d.rowDead != nil && r>>6 < len(d.rowDead) && d.rowDead[r>>6]&(1<<(uint(r)&63)) != 0
 }
 
-// LookupInsertRange returns the half-open slice [lo, hi) within InsertedPKs /
-// InsertedPKIdx covering minPK <= pk <= maxPK.
-func (d *VRS1DeltaOverlay) LookupInsertRange(minPK, maxPK int64) (lo, hi int) {
-	if d == nil || len(d.InsertedPKs) == 0 || maxPK < minPK {
-		return 0, 0
-	}
-	lo = sort.Search(len(d.InsertedPKs), func(i int) bool { return d.InsertedPKs[i] >= minPK })
-	hi = sort.Search(len(d.InsertedPKs), func(i int) bool { return d.InsertedPKs[i] > maxPK })
-	return lo, hi
+// AllRowsLive reports whether every overlay row counts.
+func (d *VRS1DeltaOverlay) AllRowsLive() bool { return d.deadRows == 0 }
+
+// vrs1DeltaBuilder turns a table's logged changes into overlays of one base
+// copy. Readers take turns: whoever finds the newest overlay behind the table
+// brings it up to date for everybody.
+type vrs1DeltaBuilder struct {
+	mu      sync.Mutex
+	log     *rowChangeLog
+	waiting [][]rowChange // taken from the log, not yet visible or not yet applied
+	rowOf   map[int64]int32
+	text    []byte
+	entries [32]vibejson.IndexEntry
 }
 
-// AttachedVRS1LiveWithDelta returns c's attached TableVRS1Index together with an
-// optional immutable VRS1DeltaOverlay matching c's current visible logical
-// generation.
-//
-// Unlike AttachedVRS1Live (which requires zero pending overlay records), this
-// method keeps VRS1 serving live MVCC-exact reads across bounded buffered writes
-// in c.primaryUnifiedOverlay without rebuilding the full base stripe.
-// Returns (nil, nil, false) whenever no live base matches, the overlay folded
-// past idx, the key bijection is unproven, or distinct mutations exceed
-// VRS1MaxDeltaRows.
-func (c *Table) AttachedVRS1LiveWithDelta() (*TableVRS1Index, *VRS1DeltaOverlay, bool) {
+// changesCurrent reports whether every logged change is at or below
+// generation. The writer logs before it publishes, so no newer row is visible.
+func (idx *TableVRS1Index) changesCurrent(generation uint64) bool {
+	log := idx.builder.log
+	return !log.broken.Load() && log.last.Load() <= generation
+}
+
+// AttachedVRS1Current is AttachedVRS1LiveWithDelta for a reader with a cheaper
+// way to its rows: it returns false when changes wait to be applied.
+func (c *Table) AttachedVRS1Current() (*TableVRS1Index, *VRS1DeltaOverlay, bool) {
 	if c == nil {
 		return nil, nil, false
 	}
 	idx := c.attachedVRS1.Load()
-	if idx == nil || !idx.MatchesBaseState(c) {
+	if idx == nil || idx.builder == nil {
 		return nil, nil, false
 	}
-	// Fast path: clean table with zero pending overlay records (wait-free, 0 allocs).
-	if !c.primaryUnifiedOverlay.hasPending() {
-		if c.observeLogicalView(true).generation == idx.Identity.Generation {
-			return idx, nil, true
-		}
+	delta := idx.delta.Load()
+	generation := idx.Identity.Generation
+	if delta != nil {
+		generation = delta.Generation
+	}
+	return idx, delta, idx.changesCurrent(generation)
+}
+
+// AttachedVRS1LiveWithDelta returns c's attached TableVRS1Index and the rows
+// changed since it was built, nil when there are none. Together they hold
+// exactly the table's visible rows. It returns false when there is no copy or
+// too much changed for this one to be worth keeping.
+func (c *Table) AttachedVRS1LiveWithDelta() (*TableVRS1Index, *VRS1DeltaOverlay, bool) {
+	if c == nil {
 		return nil, nil, false
 	}
-	view := c.observeLogicalView(true)
-	if view.generation < idx.Identity.Generation {
-		return nil, nil, false
+	idx, delta, ok := c.AttachedVRS1Current()
+	if ok || idx == nil {
+		return idx, delta, ok
 	}
-	if view.generation == idx.Identity.Generation {
-		return idx, nil, true
-	}
-	// Wait-free hit on previously materialized delta overlay or negative-cache
-	// sentinel for this base snapshot (0 B / 0 allocs).
-	if d := idx.delta.Load(); d != nil && d.BaseIdentity == idx.Identity {
-		if d.failed {
-			if d.permanent || d.Generation == view.generation {
-				return nil, nil, false
-			}
-		} else if d.Generation == view.generation {
-			return idx, d, true
-		}
-	}
-	// Fail fast before touching snapshotGate or allocating scratch maps when
-	// the base index or overlay is permanently ineligible for delta overlays.
-	if idx.schema == nil || idx.PKCol < 0 || idx.baseKeyKind == vrs1KeyUnknown {
-		publishVRS1DeltaFailed(idx, view.generation, true)
-		return nil, nil, false
-	}
-	o := c.primaryUnifiedOverlay
-	if o == nil || !o.directoryReady.Load() {
-		return nil, nil, false
-	}
-	if o.hasBucketFold.Load() || o.folded.Load() > idx.Identity.Generation {
-		publishVRS1DeltaFailed(idx, view.generation, true)
-		return nil, nil, false
-	}
-	// Prevent a thundering herd of concurrent readers from allocating and
-	// scanning duplicate delta overlays for the same base snapshot.
-	mu := &vrs1DeltaBuildLocks[vrs1DeltaLockShard(idx.Identity)]
-	if !mu.TryLock() {
-		return nil, nil, false
-	}
-	defer mu.Unlock()
-	// Re-check after acquiring the build token.
-	if d := idx.delta.Load(); d != nil && d.BaseIdentity == idx.Identity {
-		if d.failed {
-			if d.permanent || d.Generation == view.generation {
-				return nil, nil, false
-			}
-		} else if d.Generation == view.generation {
-			return idx, d, true
-		}
-	}
-	d, permanentFail, ok := buildVRS1DeltaOverlay(c, idx, view.generation)
+	delta, ok = idx.builder.update(c, idx)
 	if !ok {
-		publishVRS1DeltaFailed(idx, view.generation, permanentFail)
+		c.dropRowChanges(idx.builder.log)
 		return nil, nil, false
 	}
-	if d == nil {
-		return idx, nil, true
-	}
-	// Publish newest immutable delta; never overwrite a permanent failure
-	// sentinel or a higher generation if racing.
-	for {
-		cur := idx.delta.Load()
-		if cur != nil && cur.BaseIdentity == d.BaseIdentity {
-			if cur.permanent {
-				return nil, nil, false
-			}
-			if !cur.failed && cur.Generation >= d.Generation {
-				if cur.Generation == d.Generation {
-					return idx, cur, true
-				}
-				// Return the exact delta matching our observed view so callers never
-				// observe a cut newer than view.generation inconsistently.
-				return idx, d, true
-			}
-		}
-		if idx.delta.CompareAndSwap(cur, d) {
-			return idx, d, true
-		}
-	}
+	return idx, delta, true
 }
 
-type vrs1RawDeltaEntry struct {
-	key  []byte
-	val  []byte
-	kind uint8
-	gen  uint64
-}
-
-func buildVRS1DeltaOverlay(c *Table, idx *TableVRS1Index, wantGen uint64) (overlay *VRS1DeltaOverlay, permanentFail bool, ok bool) {
-	if c == nil || idx == nil || idx.schema == nil || idx.PKCol < 0 || idx.baseKeyKind == vrs1KeyUnknown {
-		return nil, true, false
-	}
-	if wantGen <= idx.Identity.Generation {
-		return nil, false, true
-	}
-
-	// Hold snapshotGate.RLock to prevent destructive same-size arena reuse or
-	// overlay recycle while copying dirty record payloads out of overlay.arena.
-	c.snapshotGate.RLock()
-	st := c.visibleState.Load()
-	if st == nil ||
-		idx.Identity.StoreID != c.storeID ||
-		idx.Identity.Generation != st.root.Generation ||
-		idx.Identity.PrimaryRoot != st.root.PrimaryRoot ||
-		idx.Identity.FileEnd != st.fileEnd {
-		c.snapshotGate.RUnlock()
-		return nil, true, false
-	}
-	view, err := c.visibleLogicalView()
-	if err != nil || view.generation < idx.Identity.Generation {
-		c.snapshotGate.RUnlock()
-		return nil, false, false
-	}
-	if view.generation == idx.Identity.Generation {
-		c.snapshotGate.RUnlock()
-		return nil, false, true
-	}
-	targetGen := view.generation
-	o := c.primaryUnifiedOverlay
-	if o == nil || !o.directoryReady.Load() {
-		c.snapshotGate.RUnlock()
-		return nil, false, false
-	}
-	// If any fold modified leaf pages since idx was built, fail closed so the
-	// caller rebuilds a fresh base VRS1 stripe.
-	if o.hasBucketFold.Load() || o.folded.Load() > idx.Identity.Generation {
-		c.snapshotGate.RUnlock()
-		return nil, true, false
-	}
-
-	records := o.records
-	recLen := uint32(len(records))
-	arena := o.arena
-	arenaLen := uint64(len(arena))
-	baseGen := idx.Identity.Generation
-
-	var rawEntries []vrs1RawDeltaEntry
-	seen := make(map[string]int)
-	var keyArena []byte
-	var valArena []byte
-	type keySpan struct{ off, n uint32 }
-	type valSpan struct{ off, n uint32 }
-	var kSpans []keySpan
-	var vSpans []valSpan
-
-	for i := range o.buckets {
-		head := o.buckets[i].head.Load()
-		if head == 0 {
-			continue
-		}
-		if head > recLen {
-			c.snapshotGate.RUnlock()
-			return nil, false, false
-		}
-		bkt := records[head-1].bucket
-		for head != 0 {
-			if head > recLen {
-				c.snapshotGate.RUnlock()
-				return nil, false, false
-			}
-			rec := &records[head-1]
-			if rec.bucket != bkt {
-				c.snapshotGate.RUnlock()
-				return nil, false, false
-			}
-			if rec.generation <= baseGen {
-				break
-			}
-			if rec.generation <= targetGen {
-				kEnd := uint64(rec.keyOffset) + uint64(rec.keyLen)
-				if kEnd > arenaLen {
-					c.snapshotGate.RUnlock()
-					return nil, false, false
-				}
-				key := arena[rec.keyOffset:kEnd:kEnd]
-				// Bucket chains walk strictly newest-to-oldest, so keep only the
-				// newest visible record per key (or replace if an out-of-order
-				// record carries a strictly higher generation <= targetGen).
-				if existingIdx, dup := seen[string(key)]; dup {
-					if rec.generation <= rawEntries[existingIdx].gen {
-						prev := rec.bucketPrevious
-						if prev >= head {
-							c.snapshotGate.RUnlock()
-							return nil, false, false
-						}
-						head = prev
-						continue
-					}
-					var vs valSpan
-					if rec.kind == primaryUnifiedOverlayPut {
-						vEnd := uint64(rec.valueOff) + uint64(rec.valueLen)
-						if rec.valueLen == 0 || vEnd > arenaLen {
-							c.snapshotGate.RUnlock()
-							return nil, false, false
-						}
-						vs = valSpan{off: uint32(len(valArena)), n: rec.valueLen}
-						valArena = append(valArena, arena[rec.valueOff:vEnd:vEnd]...)
-					} else if rec.kind != primaryUnifiedOverlayDelete {
-						c.snapshotGate.RUnlock()
-						return nil, false, false
-					}
-					vSpans[existingIdx] = vs
-					rawEntries[existingIdx].kind = rec.kind
-					rawEntries[existingIdx].gen = rec.generation
-				} else {
-					if len(rawEntries) >= VRS1MaxDeltaRows {
-						c.snapshotGate.RUnlock()
-						return nil, true, false
-					}
-					ks := keySpan{off: uint32(len(keyArena)), n: uint32(rec.keyLen)}
-					keyArena = append(keyArena, key...)
-					var vs valSpan
-					if rec.kind == primaryUnifiedOverlayPut {
-						vEnd := uint64(rec.valueOff) + uint64(rec.valueLen)
-						if rec.valueLen == 0 || vEnd > arenaLen {
-							c.snapshotGate.RUnlock()
-							return nil, false, false
-						}
-						vs = valSpan{off: uint32(len(valArena)), n: rec.valueLen}
-						valArena = append(valArena, arena[rec.valueOff:vEnd:vEnd]...)
-					} else if rec.kind != primaryUnifiedOverlayDelete {
-						c.snapshotGate.RUnlock()
-						return nil, false, false
-					}
-					entryIdx := len(rawEntries)
-					seen[string(keyArena[ks.off:ks.off+ks.n])] = entryIdx
-					kSpans = append(kSpans, ks)
-					vSpans = append(vSpans, vs)
-					rawEntries = append(rawEntries, vrs1RawDeltaEntry{
-						kind: rec.kind,
-						gen:  rec.generation,
-					})
-				}
-			}
-			prev := rec.bucketPrevious
-			if prev >= head {
-				c.snapshotGate.RUnlock()
-				return nil, false, false
-			}
-			head = prev
-		}
-	}
-	c.snapshotGate.RUnlock()
-
-	if len(rawEntries) == 0 {
-		return nil, false, true
-	}
-
-	// Materialize copied spans now that arenas stopped growing.
-	for i := range rawEntries {
-		rawEntries[i].key = keyArena[kSpans[i].off : kSpans[i].off+kSpans[i].n]
-		if rawEntries[i].kind == primaryUnifiedOverlayPut {
-			rawEntries[i].val = valArena[vSpans[i].off : vSpans[i].off+vSpans[i].n]
-		}
-	}
-
-	d, ok := compileVRS1DeltaEntries(idx, targetGen, rawEntries)
-	if !ok {
-		return nil, false, false
-	}
-	return d, false, true
-}
-
-func compileVRS1DeltaEntries(idx *TableVRS1Index, targetGen uint64, entries []vrs1RawDeltaEntry) (*VRS1DeltaOverlay, bool) {
-	schema := idx.schema
-	ncols := len(schema.cols)
-
-	putCount := 0
-	for i := range entries {
-		if entries[i].kind == primaryUnifiedOverlayPut {
-			putCount++
-		}
-	}
-
-	d := &VRS1DeltaOverlay{
-		BaseIdentity: idx.Identity,
-		Generation:   targetGen,
-		PKCol:        idx.PKCol,
-		PKVals:       make([]int64, 0, putCount),
-		BaseRow:      make([]int32, 0, putCount),
-		Ints:         make([][]int64, ncols),
-		Floats:       make([][]float64, ncols),
-		Bools:        make([][]bool, ncols),
-		Texts:        make([][][]byte, ncols),
-		Nulls:        make([][]byte, ncols),
-	}
-	for ci, c := range schema.cols {
-		switch c.kind {
-		case TypedColInt64, TypedColTimestamp:
-			d.Ints[ci] = make([]int64, 0, putCount)
-		case TypedColFloat64:
-			d.Floats[ci] = make([]float64, 0, putCount)
-		case TypedColBool:
-			d.Bools[ci] = make([]bool, 0, putCount)
-		case TypedColText:
-			d.Texts[ci] = make([][]byte, 0, putCount)
-		default:
-			return nil, false
-		}
-	}
-
-	var parsedIdx [32]vibejson.IndexEntry
-	var unescBuf []byte
-	type deltaTextSpan struct {
-		col, row, off, n uint32
-	}
-	var textSpans []deltaTextSpan
-	hasNull := make([]bool, ncols)
-	var nullBits [][]byte
-	if putCount > 0 {
-		nb := (putCount + 7) / 8
-		nullBits = make([][]byte, ncols)
-		for ci := range ncols {
-			nullBits[ci] = make([]byte, nb)
-		}
-	}
-
-	type basePatchPair struct {
-		baseRow  int32
-		deltaIdx int32
-	}
-	type insPKPair struct {
-		pk       int64
-		deltaIdx int32
-	}
-	var patches []basePatchPair
-	var inserts []insPKPair
-	var deletedBase []int32
-	seenBaseRow := make(map[int32]struct{}, len(entries))
-
-	for i := range entries {
-		e := &entries[i]
-		keyPK, ok := decodeVRS1BaseKey(idx.baseKeyKind, e.key)
-		if !ok {
-			return nil, false
-		}
-		if e.kind == primaryUnifiedOverlayDelete {
-			baseRow, found, lerr := idx.LookupInt64Key(keyPK)
-			if lerr != nil {
-				return nil, false
-			}
-			if !found {
-				// Insert-then-delete inside the same overlay window: net no-op.
-				continue
-			}
-			if _, dup := seenBaseRow[int32(baseRow)]; dup {
-				return nil, false
-			}
-			seenBaseRow[int32(baseRow)] = struct{}{}
-			deletedBase = append(deletedBase, int32(baseRow))
-			continue
-		}
-
-		// Parse Put JSON document using stack-backed vibejson index.
-		jidx, err := vibejson.BuildIndex(e.val, parsedIdx[:])
-		var root vibejson.Node
-		if errors.Is(err, document.ErrIndexFull) {
-			parsed, parseErr := vibejson.ParseOptions(e.val, vibejson.Options{ZeroCopy: true})
-			if parseErr != nil {
-				return nil, false
-			}
-			root = parsed.Node()
-		} else if err != nil {
-			return nil, false
-		} else {
-			root = jidx.Root()
-		}
-
-		deltaRow := len(d.PKVals)
-		var rowPK int64
-		gotPK := false
-		for ci, c := range schema.cols {
-			node, exists := root.Get(schema.names[ci])
-			if !exists || node.Kind() == document.Null {
-				if ci == idx.PKCol {
-					return nil, false
-				}
-				nullBits[ci][deltaRow>>3] |= 1 << (uint(deltaRow) & 7)
-				hasNull[ci] = true
-				switch c.kind {
-				case TypedColInt64, TypedColTimestamp:
-					d.Ints[ci] = append(d.Ints[ci], 0)
-				case TypedColFloat64:
-					d.Floats[ci] = append(d.Floats[ci], 0)
-				case TypedColBool:
-					d.Bools[ci] = append(d.Bools[ci], false)
-				case TypedColText:
-					d.Texts[ci] = append(d.Texts[ci], nil)
-				}
-				continue
-			}
-			switch c.kind {
-			case TypedColInt64, TypedColTimestamp:
-				if node.Kind() != document.Number {
-					return nil, false
-				}
-				v, ok := node.Int64()
-				if !ok {
-					return nil, false
-				}
-				d.Ints[ci] = append(d.Ints[ci], v)
-				if ci == idx.PKCol {
-					rowPK = v
-					gotPK = true
-				}
-			case TypedColFloat64:
-				if node.Kind() != document.Number {
-					return nil, false
-				}
-				f, ok := node.Float64()
-				if !ok {
-					return nil, false
-				}
-				d.Floats[ci] = append(d.Floats[ci], f)
-			case TypedColBool:
-				if node.Kind() != document.Bool {
-					return nil, false
-				}
-				b, ok := node.Bool()
-				if !ok {
-					return nil, false
-				}
-				d.Bools[ci] = append(d.Bools[ci], b)
-			case TypedColText:
-				if node.Kind() != document.String {
-					return nil, false
-				}
-				var raw []byte
-				if cleanRaw, clean := node.StringBytes(); clean {
-					raw = cleanRaw
-				} else {
-					var ok bool
-					unescBuf, ok = node.AppendText(unescBuf[:0])
-					if !ok {
-						return nil, false
-					}
-					raw = unescBuf
-				}
-				off := len(d.textArena)
-				if uint64(off)+uint64(len(raw)) > math.MaxUint32 {
-					return nil, false
-				}
-				d.textArena = append(d.textArena, raw...)
-				textSpans = append(textSpans, deltaTextSpan{
-					col: uint32(ci), row: uint32(deltaRow),
-					off: uint32(off), n: uint32(len(raw)),
-				})
-				d.Texts[ci] = append(d.Texts[ci], nil)
-			}
-		}
-		if !gotPK || rowPK != keyPK {
-			return nil, false
-		}
-		baseRow, found, lerr := idx.LookupInt64Key(rowPK)
-		if lerr != nil {
-			return nil, false
-		}
-		d.PKVals = append(d.PKVals, rowPK)
-		if found {
-			br := int32(baseRow)
-			if _, dup := seenBaseRow[br]; dup {
-				return nil, false
-			}
-			seenBaseRow[br] = struct{}{}
-			d.BaseRow = append(d.BaseRow, br)
-			patches = append(patches, basePatchPair{baseRow: br, deltaIdx: int32(deltaRow)})
-		} else {
-			d.BaseRow = append(d.BaseRow, -1)
-			inserts = append(inserts, insPKPair{pk: rowPK, deltaIdx: int32(deltaRow)})
-		}
-	}
-
-	// Materialize borrowed text slices after textArena stops growing.
-	for _, sp := range textSpans {
-		d.Texts[sp.col][sp.row] = d.textArena[sp.off : sp.off+sp.n : sp.off+sp.n]
-	}
-	for ci := range ncols {
-		if hasNull[ci] {
-			d.Nulls[ci] = nullBits[ci]
-		}
-	}
-
-	sort.Slice(deletedBase, func(i, j int) bool { return deletedBase[i] < deletedBase[j] })
-	sort.Slice(patches, func(i, j int) bool { return patches[i].baseRow < patches[j].baseRow })
-	sort.Slice(inserts, func(i, j int) bool { return inserts[i].pk < inserts[j].pk })
-
-	d.RowCount = len(d.PKVals)
-	d.DeletedBase = deletedBase
-	if len(patches) > 0 {
-		d.PatchedBase = make([]int32, len(patches))
-		d.PatchedIdx = make([]int32, len(patches))
-		for i, p := range patches {
-			d.PatchedBase[i] = p.baseRow
-			d.PatchedIdx[i] = p.deltaIdx
-		}
-	}
-	if len(inserts) > 0 {
-		d.InsertedIdx = make([]int32, len(inserts))
-		d.InsertedPKs = make([]int64, len(inserts))
-		d.InsertedPKIdx = make([]int32, len(inserts))
-		for i, ins := range inserts {
-			d.InsertedIdx[i] = ins.deltaIdx
-			d.InsertedPKs[i] = ins.pk
-			d.InsertedPKIdx[i] = ins.deltaIdx
-		}
-	}
-	d.EffectiveRowCount = idx.RowCount - len(d.DeletedBase) + len(d.InsertedIdx)
-	if d.EffectiveRowCount < 0 {
+// update applies every change visible now and publishes the result.
+func (b *vrs1DeltaBuilder) update(c *Table, idx *TableVRS1Index) (*VRS1DeltaOverlay, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.log.broken.Load() {
 		return nil, false
+	}
+	// The changes up to this cut are in the log by now, or in b.waiting.
+	view := c.observeLogicalView(true)
+	b.waiting = append(b.waiting, b.log.take()...)
+	if b.log.broken.Load() {
+		return nil, false
+	}
+	previous := idx.delta.Load()
+	if len(b.waiting) == 0 || b.waiting[0][0].generation > view.generation {
+		return previous, true
+	}
+	if idx.baseKeyKind == vrs1KeyUnknown || idx.PKCol < 0 || idx.schema == nil {
+		return nil, false
+	}
+	next, ok := b.apply(idx, previous, view.generation)
+	if !ok {
+		b.log.breakOff()
+		return nil, false
+	}
+	idx.delta.Store(next)
+	return next, true
+}
+
+// apply extends previous by the waiting changes up to generation.
+func (b *vrs1DeltaBuilder) apply(idx *TableVRS1Index, previous *VRS1DeltaOverlay, generation uint64) (*VRS1DeltaOverlay, bool) {
+	d := newVRS1DeltaOverlay(idx, previous)
+	if b.rowOf == nil {
+		b.rowOf = make(map[int64]int32)
+	}
+	for len(b.waiting) > 0 {
+		chunk := b.waiting[0]
+		applied := 0
+		for applied < len(chunk) && chunk[applied].generation <= generation {
+			change := &chunk[applied]
+			if change.generation > idx.Identity.Generation && !b.applyChange(idx, d, change) {
+				return nil, false
+			}
+			applied++
+		}
+		if applied < len(chunk) {
+			b.waiting[0] = chunk[applied:]
+			break
+		}
+		b.waiting[0] = nil
+		b.waiting = b.waiting[1:]
+		b.log.giveBack(chunk)
+	}
+	if d.RowCount > rowChangeLimit(idx.RowCount) {
+		if d.deadRows*2 < d.RowCount {
+			return nil, false
+		}
+		d = b.dropDeadRows(idx, d)
 	}
 	return d, true
 }
+
+// newVRS1DeltaOverlay returns a private overlay that starts as previous.
+func newVRS1DeltaOverlay(idx *TableVRS1Index, previous *VRS1DeltaOverlay) *VRS1DeltaOverlay {
+	if previous != nil {
+		d := *previous
+		d.Ints = slices.Clone(d.Ints)
+		d.Floats = slices.Clone(d.Floats)
+		d.Bools = slices.Clone(d.Bools)
+		d.Texts = slices.Clone(d.Texts)
+		d.nulls = slices.Clone(d.nulls)
+		d.baseDead = slices.Clone(d.baseDead)
+		d.rowDead = slices.Clone(d.rowDead)
+		return &d
+	}
+	columns := len(idx.schema.cols)
+	return &VRS1DeltaOverlay{
+		BaseIdentity:      idx.Identity,
+		EffectiveRowCount: idx.RowCount,
+		PKCol:             idx.PKCol,
+		Ints:              make([][]int64, columns),
+		Floats:            make([][]float64, columns),
+		Bools:             make([][]bool, columns),
+		Texts:             make([][][]byte, columns),
+		nulls:             make([][]bool, columns),
+	}
+}
+
+func (b *vrs1DeltaBuilder) applyChange(idx *TableVRS1Index, d *VRS1DeltaOverlay, change *rowChange) bool {
+	pk, ok := decodeVRS1BaseKey(idx.baseKeyKind, change.key)
+	if !ok {
+		return false
+	}
+	existed := false
+	if old, found := b.rowOf[pk]; found {
+		for len(d.rowDead) <= int(old)>>6 {
+			d.rowDead = append(d.rowDead, 0)
+		}
+		d.rowDead[old>>6] |= 1 << (uint(old) & 63)
+		d.deadRows++
+		delete(b.rowOf, pk)
+		existed = true
+	} else if row, found, err := idx.LookupInt64Key(pk); err != nil {
+		return false
+	} else if found && !d.BaseDead(row) {
+		if d.baseDead == nil {
+			d.baseDead = make([]uint64, (idx.RowCount+63)>>6)
+		}
+		d.baseDead[row>>6] |= 1 << (uint(row) & 63)
+		d.DeadBase = append(d.DeadBase, int32(row))
+		existed = true
+	}
+	d.Generation = change.generation
+	if existed {
+		d.EffectiveRowCount--
+	}
+	if change.value == nil {
+		return true
+	}
+	if !b.appendRow(idx.schema, d, change.value) || d.PKVals[d.RowCount-1] != pk {
+		return false
+	}
+	b.rowOf[pk] = int32(d.RowCount - 1)
+	d.EffectiveRowCount++
+	return true
+}
+
+// appendRow decodes one stored row onto the end of d's columns.
+func (b *vrs1DeltaBuilder) appendRow(schema *TypedTupleSchema, d *VRS1DeltaOverlay, value []byte) bool {
+	if IsTypedTuple(value) {
+		if !b.appendTuple(schema, d, value) {
+			return false
+		}
+	} else if !b.appendDocument(schema, d, value) {
+		return false
+	}
+	if d.nulls[d.PKCol][d.RowCount] {
+		return false
+	}
+	d.PKVals = append(d.PKVals, d.Ints[d.PKCol][d.RowCount])
+	d.RowCount++
+	return true
+}
+
+func (b *vrs1DeltaBuilder) appendTuple(schema *TypedTupleSchema, d *VRS1DeltaOverlay, tuple []byte) bool {
+	if validateTypedTupleHeader(schema, tuple) != nil {
+		return false
+	}
+	bitmap := tuple[typedTupleHeaderBytes:schema.fixedStart]
+	fixed := tuple[schema.fixedStart:schema.varOffStart]
+	varOff := tuple[schema.varOffStart:schema.varDataOff]
+	varData := tuple[schema.varDataOff:]
+	start := uint32(0)
+	for i, c := range schema.cols {
+		isNull := bitmap[i>>3]&(1<<(uint(i)&7)) != 0
+		d.nulls[i] = append(d.nulls[i], isNull)
+		switch c.kind {
+		case TypedColInt64, TypedColTimestamp:
+			v := int64(0)
+			if !isNull {
+				v = int64(binary.LittleEndian.Uint64(fixed[c.offset:]))
+			}
+			d.Ints[i] = append(d.Ints[i], v)
+		case TypedColFloat64:
+			v := 0.0
+			if !isNull {
+				v = math.Float64frombits(binary.LittleEndian.Uint64(fixed[c.offset:]))
+			}
+			d.Floats[i] = append(d.Floats[i], v)
+		case TypedColBool:
+			d.Bools[i] = append(d.Bools[i], !isNull && fixed[c.offset] == 1)
+		case TypedColText:
+			end := binary.LittleEndian.Uint32(varOff[int(c.offset)*4:])
+			if end < start || uint64(end) > uint64(len(varData)) {
+				return false
+			}
+			var text []byte
+			if !isNull {
+				text = b.keepText(varData[start:end])
+			}
+			start = end
+			d.Texts[i] = append(d.Texts[i], text)
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (b *vrs1DeltaBuilder) appendDocument(schema *TypedTupleSchema, d *VRS1DeltaOverlay, doc []byte) bool {
+	index, err := vibejson.BuildIndex(doc, b.entries[:])
+	var root vibejson.Node
+	if errors.Is(err, document.ErrIndexFull) {
+		parsed, err := vibejson.ParseOptions(doc, vibejson.Options{ZeroCopy: true})
+		if err != nil {
+			return false
+		}
+		root = parsed.Node()
+	} else if err != nil {
+		return false
+	} else {
+		root = index.Root()
+	}
+	for i, c := range schema.cols {
+		node, exists := root.Get(schema.names[i])
+		isNull := !exists || node.Kind() == document.Null
+		d.nulls[i] = append(d.nulls[i], isNull)
+		ok := true
+		switch c.kind {
+		case TypedColInt64, TypedColTimestamp:
+			v := int64(0)
+			if !isNull {
+				ok = node.Kind() == document.Number
+				if ok {
+					v, ok = node.Int64()
+				}
+			}
+			d.Ints[i] = append(d.Ints[i], v)
+		case TypedColFloat64:
+			v := 0.0
+			if !isNull {
+				ok = node.Kind() == document.Number
+				if ok {
+					v, ok = node.Float64()
+				}
+			}
+			d.Floats[i] = append(d.Floats[i], v)
+		case TypedColBool:
+			v := false
+			if !isNull {
+				ok = node.Kind() == document.Bool
+				if ok {
+					v, ok = node.Bool()
+				}
+			}
+			d.Bools[i] = append(d.Bools[i], v)
+		case TypedColText:
+			var text []byte
+			if !isNull {
+				ok = node.Kind() == document.String
+				if ok {
+					if raw, clean := node.StringBytes(); clean {
+						text = b.keepText(raw)
+					} else if text, ok = node.AppendText(nil); ok && text == nil {
+						text = []byte{}
+					}
+				}
+			}
+			d.Texts[i] = append(d.Texts[i], text)
+		default:
+			return false
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// keepText copies text into memory the overlays own.
+func (b *vrs1DeltaBuilder) keepText(text []byte) []byte {
+	if cap(b.text)-len(b.text) < len(text) {
+		b.text = make([]byte, 0, max(len(text), 16<<10))
+	}
+	at := len(b.text)
+	b.text = append(b.text, text...)
+	return b.text[at:len(b.text):len(b.text)]
+}
+
+// dropDeadRows copies d's live rows, so that rows written again and again do
+// not use up the overlay.
+func (b *vrs1DeltaBuilder) dropDeadRows(idx *TableVRS1Index, d *VRS1DeltaOverlay) *VRS1DeltaOverlay {
+	next := *d
+	live := d.RowCount - d.deadRows
+	next.PKVals = keepLiveRows(d, d.PKVals, live)
+	next.Ints = make([][]int64, len(d.Ints))
+	next.Floats = make([][]float64, len(d.Floats))
+	next.Bools = make([][]bool, len(d.Bools))
+	next.Texts = make([][][]byte, len(d.Texts))
+	next.nulls = make([][]bool, len(d.nulls))
+	b.text = nil
+	for i, c := range idx.schema.cols {
+		next.nulls[i] = keepLiveRows(d, d.nulls[i], live)
+		switch c.kind {
+		case TypedColInt64, TypedColTimestamp:
+			next.Ints[i] = keepLiveRows(d, d.Ints[i], live)
+		case TypedColFloat64:
+			next.Floats[i] = keepLiveRows(d, d.Floats[i], live)
+		case TypedColBool:
+			next.Bools[i] = keepLiveRows(d, d.Bools[i], live)
+		case TypedColText:
+			next.Texts[i] = keepLiveRows(d, d.Texts[i], live)
+			for r, text := range next.Texts[i] {
+				if text != nil {
+					next.Texts[i][r] = b.keepText(text)
+				}
+			}
+		}
+	}
+	next.RowCount, next.deadRows, next.rowDead = live, 0, nil
+	next.Epoch++
+	clear(b.rowOf)
+	for r, pk := range next.PKVals {
+		b.rowOf[pk] = int32(r)
+	}
+	return &next
+}
+
+func keepLiveRows[T any](d *VRS1DeltaOverlay, column []T, live int) []T {
+	kept := make([]T, 0, live+live/4)
+	for r, v := range column {
+		if !d.RowDead(r) {
+			kept = append(kept, v)
+		}
+	}
+	return kept
+}
+
+// AttachVRS1 installs idx as c's columnar copy. A copy of the current rows
+// then follows every later write; any other copy serves no reads.
+func (c *Table) AttachVRS1(idx *TableVRS1Index) {
+	if c == nil {
+		return
+	}
+	if idx != nil && idx.builder == nil {
+		c.writer.Lock()
+		if !c.closed && idx.matchesVisibleRoot(c) {
+			idx.builder = &vrs1DeltaBuilder{log: c.startRowChangesLocked()}
+		}
+		c.writer.Unlock()
+	}
+	c.attachedVRS1.Store(idx)
+}
+
+// BuildVRS1 copies c's rows into columns, attaches the copy and returns it
+// with the rows changed meanwhile. Concurrent callers share one build.
+func (c *Table) BuildVRS1(schema *TypedTupleSchema, pkCol int) (*TableVRS1Index, *VRS1DeltaOverlay, error) {
+	c.vrs1Build.Lock()
+	defer c.vrs1Build.Unlock()
+	if idx, delta, ok := c.AttachedVRS1LiveWithDelta(); ok && idx.SchemaHash == computeTypedSchemaHash(schema) {
+		return idx, delta, nil
+	}
+	c.writer.Lock()
+	if c.closed {
+		c.writer.Unlock()
+		return nil, nil, ErrClosed
+	}
+	// Log first, then read: a write between the two is in both, and the
+	// overlay skips changes the copy already has.
+	log := c.startRowChangesLocked()
+	c.writer.Unlock()
+	snapshot, err := c.Snapshot()
+	if err != nil {
+		return nil, nil, err
+	}
+	idx, err := BuildTableVRS1FromSnapshot(snapshot, schema, pkCol)
+	_ = snapshot.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+	idx.builder = &vrs1DeltaBuilder{log: log}
+	c.attachedVRS1.Store(idx)
+	if idx, delta, ok := c.AttachedVRS1LiveWithDelta(); ok {
+		return idx, delta, nil
+	}
+	return nil, nil, errVRS1Outrun
+}
+
+// errVRS1Outrun reports a table that changed more than a copy can follow while
+// the copy was being built.
+var errVRS1Outrun = errors.New("vibedb: table changed too much during its columnar copy")

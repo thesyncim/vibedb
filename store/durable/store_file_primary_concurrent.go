@@ -616,6 +616,7 @@ func (c *Table) publishConcurrentPrimaryMutationsInto(
 		// Link the fully initialized future-generation record before publishing
 		// the group's final state. Existing readers carry an older generation and
 		// filter it; no new reader can select the future generation yet.
+		c.logRowChange(request.kind == primaryUnifiedOverlayDelete, generation, request.key, request.canonical)
 		c.primaryUnifiedOverlay.publish(prepared)
 		results[index].handled = true
 		documentDelta = nextDocumentDelta

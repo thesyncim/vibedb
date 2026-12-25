@@ -577,6 +577,7 @@ func (c *Table) publishPrimaryBatch(staged stagedPrimaryBatch) {
 // Update acquires the gate itself via publishPrimaryBatch. The writer must
 // already be held. Infallible by construction — see publishPrimaryBatch.
 func (c *Table) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
+	c.logBatchRowChanges(staged.generation)
 	if staged.tailSplit != nil {
 		c.publishPrimaryTailBatchGateHeld(staged)
 		return

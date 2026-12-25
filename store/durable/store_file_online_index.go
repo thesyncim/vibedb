@@ -1633,6 +1633,7 @@ catalogChanges:
 	}
 	c.primaryRouter.Load().AdvanceGeneration(generation)
 	c.pageValidator.update(nextState)
+	c.declareSameRows(nextState.root.Generation)
 	c.publishFileState(nextState)
 	// publishFileState installs the indexed physical root and resets any former
 	// packed suffix. From this point onward indexes permanently exclude the

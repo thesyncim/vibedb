@@ -1,9 +1,11 @@
 package driver
 
 import (
+	"cmp"
 	"encoding/binary"
 	"math"
 	"math/bits"
+	"slices"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/colview"
@@ -562,10 +564,6 @@ func (r *vrs1Rows) execVRS1UngroupedAggJIT(
 				return false, nil
 			}
 		case sqlast.AggMin, sqlast.AggMax:
-			if delta != nil {
-				// Deleting or replacing a base row could invalidate MIN/MAX.
-				return false, nil
-			}
 			if ao.colKind != durable.TypedColInt64 && ao.colKind != durable.TypedColTimestamp {
 				return false, nil
 			}
@@ -754,6 +752,7 @@ func (r *vrs1Rows) execVRS1UngroupedAggJIT(
 	countI64 := int64(res.Count)
 	minI64 := res.Min
 	maxI64 := res.Max
+	hasMin := res.HasMin
 	hasVal := res.Count > 0 && valCol >= 0
 
 	// Apply exact O(D) delta compensation when buffered writes are pending.
@@ -783,6 +782,10 @@ func (r *vrs1Rows) execVRS1UngroupedAggJIT(
 			if len(valCB.nulls) != 0 && (valCB.nulls[br>>3]&(1<<(uint(br)&7))) != 0 {
 				return true
 			}
+			if hasMinMax && (valCB.ints[br] <= minI64 || valCB.ints[br] >= maxI64) {
+				// The next smallest or largest value takes a look at every row.
+				return false
+			}
 			var ok bool
 			sumI64, ok = vrs1SafeSubI64(sumI64, valCB.ints[br])
 			if !ok {
@@ -791,17 +794,15 @@ func (r *vrs1Rows) execVRS1UngroupedAggJIT(
 			countI64--
 			return true
 		}
-		for _, br := range delta.DeletedBase {
-			if !subtractBase(int(br)) {
-				return false, nil
-			}
-		}
-		for _, br := range delta.PatchedBase {
+		for _, br := range delta.DeadBase {
 			if !subtractBase(int(br)) {
 				return false, nil
 			}
 		}
 		for dr := range delta.RowCount {
+			if delta.RowDead(dr) {
+				continue
+			}
 			if activePreds > 0 && !vrs1DeltaRowMatches(delta, preds, dr) {
 				continue
 			}
@@ -816,7 +817,17 @@ func (r *vrs1Rows) execVRS1UngroupedAggJIT(
 				continue
 			}
 			if delta.IsNull(valCol, dr) {
+				if hasCountStar {
+					// COUNT(*) counts this row and the value's COUNT does not.
+					return false, nil
+				}
 				continue
+			}
+			if v := delta.Ints[valCol][dr]; hasMinMax {
+				if !hasMin {
+					minI64, maxI64, hasMin = v, v, true
+				}
+				minI64, maxI64 = min(minI64, v), max(maxI64, v)
 			}
 			var ok bool
 			sumI64, ok = vrs1SafeAddI64(sumI64, delta.Ints[valCol][dr])
@@ -840,10 +851,10 @@ func (r *vrs1Rows) execVRS1UngroupedAggJIT(
 			acc.hasVal = hasVal
 		case sqlast.AggMin:
 			acc.minI64 = minI64
-			acc.hasVal = hasVal && res.HasMin
+			acc.hasVal = hasVal && hasMin
 		case sqlast.AggMax:
 			acc.maxI64 = maxI64
-			acc.hasVal = hasVal && res.HasMin
+			acc.hasVal = hasVal && hasMin
 		}
 	}
 	r.groupOrder = append(r.groupOrder, 0)
@@ -986,25 +997,6 @@ func (r *vrs1Rows) execVRS1GroupByAggJIT(
 	// Apply exact O(D) delta compensation directly on the pooled hash table.
 	if delta != nil {
 		mask := uint64(hashCap - 1)
-		subEntry := func(key, val int64) bool {
-			slot := exprjit.HashMix64(uint64(key)) & mask
-			for range hashCap {
-				if hashCounts[slot] == 0 {
-					return false
-				}
-				if hashKeys[slot] == key {
-					next, ok := vrs1SafeSubI64(hashSums[slot], val)
-					if !ok {
-						return false
-					}
-					hashSums[slot] = next
-					hashCounts[slot]--
-					return true
-				}
-				slot = (slot + 1) & mask
-			}
-			return false
-		}
 		addEntry := func(key, val int64) bool {
 			for {
 				slot := exprjit.HashMix64(uint64(key)) & mask
@@ -1029,28 +1021,41 @@ func (r *vrs1Rows) execVRS1GroupByAggJIT(
 				return false
 			}
 		}
-		for _, br := range delta.DeletedBase {
-			i := int(br)
-			if i >= lo && i < hi {
-				if !subEntry(gCB.ints[i], vCB.ints[i]) {
-					return false, nil
-				}
-			}
-		}
-		for _, br := range delta.PatchedBase {
-			i := int(br)
-			if i >= lo && i < hi {
-				if !subEntry(gCB.ints[i], vCB.ints[i]) {
-					return false, nil
-				}
-			}
-		}
+		// Add before taking away, so that no group empties while keys that
+		// probed past it are still being looked up.
 		for dr := range delta.RowCount {
+			if delta.RowDead(dr) {
+				continue
+			}
 			if delta.IsNull(plan.groupCol, dr) || delta.IsNull(valCol, dr) {
 				// NULL group or NULL value in delta: fall back to general Go path.
 				return false, nil
 			}
 			if !addEntry(delta.Ints[plan.groupCol][dr], delta.Ints[valCol][dr]) {
+				return false, nil
+			}
+		}
+		// Every row taken away is in the table, so its group is too. A group
+		// that reaches zero rows on the way still has others behind it.
+		subEntry := func(key, val int64) bool {
+			slot := exprjit.HashMix64(uint64(key)) & mask
+			for range hashCap {
+				if hashCounts[slot] != 0 && hashKeys[slot] == key {
+					next, ok := vrs1SafeSubI64(hashSums[slot], val)
+					if !ok {
+						return false
+					}
+					hashSums[slot] = next
+					hashCounts[slot]--
+					return true
+				}
+				slot = (slot + 1) & mask
+			}
+			return false
+		}
+		for _, br := range delta.DeadBase {
+			i := int(br)
+			if i >= lo && i < hi && !subEntry(gCB.ints[i], vCB.ints[i]) {
 				return false, nil
 			}
 		}
@@ -1413,45 +1418,6 @@ func vrs1EvalDeltaPredVal(bp *vrs1BoundPred, delta *durable.VRS1DeltaOverlay, dr
 	return false
 }
 
-func (r *vrs1Rows) preparePointDelta(delta *durable.VRS1DeltaOverlay, dIdx int) error {
-	r.isPoint = true
-	n := len(r.plan.projCols)
-	if cap(r.pointTxt) < n {
-		r.pointTxt = make([][]byte, n)
-		r.pointInt = make([]int64, n)
-		r.pointNul = make([]bool, n)
-		r.pointFlt = make([]float64, n)
-		r.pointBol = make([]bool, n)
-	} else {
-		r.pointTxt = r.pointTxt[:n]
-		r.pointInt = r.pointInt[:n]
-		r.pointNul = r.pointNul[:n]
-		r.pointFlt = r.pointFlt[:n]
-		r.pointBol = r.pointBol[:n]
-	}
-	r.pointFromCache = true // clear borrowed delta byte slices on close
-	for i, col := range r.plan.projCols {
-		if delta.IsNull(col, dIdx) {
-			r.pointNul[i] = true
-			continue
-		}
-		r.pointNul[i] = false
-		switch r.plan.colKinds[i] {
-		case durable.TypedColInt64, durable.TypedColTimestamp:
-			r.pointInt[i] = delta.Ints[col][dIdx]
-		case durable.TypedColFloat64:
-			r.pointFlt[i] = delta.Floats[col][dIdx]
-		case durable.TypedColBool:
-			r.pointBol[i] = delta.Bools[col][dIdx]
-		case durable.TypedColText:
-			r.pointTxt[i] = delta.Texts[col][dIdx]
-		default:
-			return durable.ErrTableVRS1Schema
-		}
-	}
-	return nil
-}
-
 func (r *vrs1Rows) prepareRangeDelta(
 	idx *durable.TableVRS1Index,
 	delta *durable.VRS1DeltaOverlay,
@@ -1465,7 +1431,7 @@ func (r *vrs1Rows) prepareRangeDelta(
 	}
 	items := make([]pkTagged, 0, (hi-lo)+delta.RowCount)
 	for row := lo; row < hi; row++ {
-		if _, st := delta.LookupBasePatch(row); st != durable.VRS1PatchNone {
+		if delta.BaseDead(row) {
 			continue
 		}
 		pk, _, err := idx.ReadRowInt64(idx.PKCol, row)
@@ -1474,9 +1440,8 @@ func (r *vrs1Rows) prepareRangeDelta(
 		}
 		items = append(items, pkTagged{pk: pk, tag: row})
 	}
-	for dr := range delta.RowCount {
-		pk := delta.PKVals[dr]
-		if pk >= loVal && pk <= hiVal {
+	for dr, pk := range delta.PKVals {
+		if pk >= loVal && pk <= hiVal && !delta.RowDead(dr) {
 			items = append(items, pkTagged{pk: pk, tag: idx.RowCount + dr})
 		}
 	}
@@ -1484,26 +1449,9 @@ func (r *vrs1Rows) prepareRangeDelta(
 		r.cur, r.end = 0, 0
 		return nil
 	}
+	slices.SortFunc(items, func(a, b pkTagged) int { return cmp.Compare(a.pk, b.pk) })
 	if desc {
-		for i := 1; i < len(items); i++ {
-			cur := items[i]
-			j := i - 1
-			for j >= 0 && items[j].pk < cur.pk {
-				items[j+1] = items[j]
-				j--
-			}
-			items[j+1] = cur
-		}
-	} else {
-		for i := 1; i < len(items); i++ {
-			cur := items[i]
-			j := i - 1
-			for j >= 0 && items[j].pk > cur.pk {
-				items[j+1] = items[j]
-				j--
-			}
-			items[j+1] = cur
-		}
+		slices.Reverse(items)
 	}
 	rows := r.rowList[:0]
 	for _, it := range items {
@@ -1525,7 +1473,7 @@ func (r *vrs1Rows) prepareScanDelta(
 	}
 	rows := r.rowList[:0]
 	for row := range idx.RowCount {
-		if _, st := delta.LookupBasePatch(row); st != durable.VRS1PatchNone {
+		if delta.BaseDead(row) {
 			continue
 		}
 		rows = append(rows, row)
@@ -1535,6 +1483,9 @@ func (r *vrs1Rows) prepareScanDelta(
 	}
 	if !hasLimit || int64(len(rows)) < limit {
 		for dr := range delta.RowCount {
+			if delta.RowDead(dr) {
+				continue
+			}
 			rows = append(rows, idx.RowCount+dr)
 			if hasLimit && int64(len(rows)) >= limit {
 				break
@@ -1562,125 +1513,53 @@ func (r *vrs1Rows) prepareTaggedRowOutput(
 	} else {
 		r.cols = r.cols[:nCols]
 	}
-	baseCount := idx.RowCount
-	nb := (nRows + 7) / 8
+	fc := getOrBuildVRS1FactCache(idx)
 	for i, col := range plan.projCols {
-		kind := plan.colKinds[i]
-		var baseCB vrs1ColBuf
-		var err error
-		switch kind {
-		case durable.TypedColInt64, durable.TypedColTimestamp:
-			baseCB.ints, baseCB.nulls, err = idx.ProjectInt64ColumnInto(nil, nil, col)
-		case durable.TypedColFloat64:
-			baseCB.floats, baseCB.nulls, err = idx.ProjectFloat64ColumnInto(nil, nil, col, &r.scratch)
-		case durable.TypedColBool:
-			baseCB.bools, baseCB.nulls, err = idx.ProjectBoolColumnInto(nil, nil, col)
-		case durable.TypedColText:
-			baseCB.tBytes, baseCB.tSpans, baseCB.nulls, err = idx.ProjectTextColumnInto(nil, nil, nil, col, &r.scratch)
-		default:
-			return durable.ErrTableVRS1Schema
-		}
+		src, err := fc.liveCol(delta, col, plan.colKinds[i])
 		if err != nil {
 			return err
 		}
-
-		dst := vrs1ColBuf{kind: kind}
-		var nullBuf []byte
-		hasNull := false
-		markNull := func(pos int) {
-			if nullBuf == nil {
-				nullBuf = make([]byte, nb)
+		dst := &r.cols[i]
+		dst.kind = src.kind
+		dst.nulls = dst.nulls[:0]
+		if len(src.nulls) != 0 {
+			for pos, tag := range tags {
+				if isColNull(src, tag) {
+					if len(dst.nulls) == 0 {
+						dst.nulls = append(dst.nulls, make([]byte, (nRows+7)/8)...)
+					}
+					dst.nulls[pos>>3] |= 1 << (uint(pos) & 7)
+				}
 			}
-			nullBuf[pos>>3] |= 1 << (uint(pos) & 7)
-			hasNull = true
 		}
-		switch kind {
+		switch src.kind {
 		case durable.TypedColInt64, durable.TypedColTimestamp:
-			vals := make([]int64, nRows)
-			for pos, tag := range tags {
-				if tag >= baseCount {
-					dr := tag - baseCount
-					if delta.IsNull(col, dr) {
-						markNull(pos)
-					} else {
-						vals[pos] = delta.Ints[col][dr]
-					}
-				} else if len(baseCB.nulls) != 0 && (baseCB.nulls[tag>>3]&(1<<(uint(tag)&7))) != 0 {
-					markNull(pos)
-				} else {
-					vals[pos] = baseCB.ints[tag]
-				}
+			dst.ints = slices.Grow(dst.ints[:0], nRows)
+			for _, tag := range tags {
+				dst.ints = append(dst.ints, src.ints[tag])
 			}
-			dst.ints = vals
 		case durable.TypedColFloat64:
-			vals := make([]float64, nRows)
-			for pos, tag := range tags {
-				if tag >= baseCount {
-					dr := tag - baseCount
-					if delta.IsNull(col, dr) {
-						markNull(pos)
-					} else {
-						vals[pos] = delta.Floats[col][dr]
-					}
-				} else if len(baseCB.nulls) != 0 && (baseCB.nulls[tag>>3]&(1<<(uint(tag)&7))) != 0 {
-					markNull(pos)
-				} else {
-					vals[pos] = baseCB.floats[tag]
-				}
+			dst.floats = slices.Grow(dst.floats[:0], nRows)
+			for _, tag := range tags {
+				dst.floats = append(dst.floats, src.floats[tag])
 			}
-			dst.floats = vals
 		case durable.TypedColBool:
-			vals := make([]bool, nRows)
-			for pos, tag := range tags {
-				if tag >= baseCount {
-					dr := tag - baseCount
-					if delta.IsNull(col, dr) {
-						markNull(pos)
-					} else {
-						vals[pos] = delta.Bools[col][dr]
-					}
-				} else if len(baseCB.nulls) != 0 && (baseCB.nulls[tag>>3]&(1<<(uint(tag)&7))) != 0 {
-					markNull(pos)
-				} else {
-					vals[pos] = baseCB.bools[tag]
-				}
+			dst.bools = slices.Grow(dst.bools[:0], nRows)
+			for _, tag := range tags {
+				dst.bools = append(dst.bools, src.bools[tag])
 			}
-			dst.bools = vals
 		case durable.TypedColText:
-			spans := make([][]byte, nRows)
-			var arena []byte
-			type sp struct{ off, n int }
-			offs := make([]sp, nRows)
-			for pos, tag := range tags {
-				var raw []byte
-				if tag >= baseCount {
-					dr := tag - baseCount
-					if delta.IsNull(col, dr) {
-						markNull(pos)
-						continue
-					}
-					raw = delta.Texts[col][dr]
-				} else if len(baseCB.nulls) != 0 && (baseCB.nulls[tag>>3]&(1<<(uint(tag)&7))) != 0 {
-					markNull(pos)
-					continue
-				} else {
-					raw = baseCB.tSpans[tag]
-				}
-				offs[pos] = sp{off: len(arena), n: len(raw)}
-				arena = append(arena, raw...)
+			dst.tSpans = slices.Grow(dst.tSpans[:0], nRows)
+			for _, tag := range tags {
+				dst.tSpans = append(dst.tSpans, src.tSpans[tag])
 			}
-			for pos := range nRows {
-				if !hasNull || (nullBuf[pos>>3]&(1<<(uint(pos)&7))) == 0 {
-					spans[pos] = arena[offs[pos].off : offs[pos].off+offs[pos].n]
-				}
+			// The texts belong to the table's columns, so release drops them.
+			if i < 64 {
+				r.colBorrowedMask |= 1 << uint(i)
+			} else {
+				r.colOverflowBorrowed = true
 			}
-			dst.tBytes = arena
-			dst.tSpans = spans
 		}
-		if hasNull {
-			dst.nulls = nullBuf
-		}
-		r.cols[i] = dst
 	}
 	r.useRowList = false
 	r.reverseSeq = false
@@ -1822,6 +1701,9 @@ func (r *vrs1Rows) foldDeltaAggRows(
 	lo, hi int,
 ) error {
 	for dr := range delta.RowCount {
+		if delta.RowDead(dr) {
+			continue
+		}
 		if (lo != 0 || hi != idx.RowCount) && !vrs1DeltaRowInPKRange(delta, dr, idx, preds) {
 			continue
 		}

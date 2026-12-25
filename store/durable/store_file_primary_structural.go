@@ -1503,6 +1503,9 @@ stageStructuralExactAndState:
 		}
 		c.primaryRouter.Store(nextRouter)
 	}
+	if kind != structuralIngest && edits == nil && docCountDelta == 0 {
+		c.declareSameRows(generation)
+	}
 	c.publishFileState(nextState)
 	if retiring {
 		c.cache.MarkUnreachable(c.retireRefScratch)

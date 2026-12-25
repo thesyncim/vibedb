@@ -348,7 +348,6 @@ func (c *Table) applyPrimaryBatch(batch *WriteBatch) (published bool, ticket uin
 	if staged.tailSplit != nil && staged.tailSplit.nextRouter != nil {
 		c.advanceLeafDirLCITailLocked(staged.tailSplit.nextRouter, staged.generation)
 	}
-	c.markVRS1MutationsAfterPublishLocked(staged)
 	if c.buffered() {
 		// Buffered-visible deposits its already-published batch's redo record
 		// for the shared group sync after the writer is released.
@@ -361,25 +360,6 @@ func (c *Table) applyPrimaryBatch(batch *WriteBatch) (published bool, ticket uin
 		return true, target, nil
 	}
 	return true, 0, nil
-}
-
-func (c *Table) markVRS1MutationsAfterPublishLocked(staged stagedPrimaryBatch) {
-	idx := c.attachedVRS1.Load()
-	if idx == nil {
-		return
-	}
-	if staged.tailSplit != nil || !staged.preparedOverlay.live || !idx.MatchesBaseState(c) {
-		idx.InvalidateLivePatch()
-		return
-	}
-	for i := range c.batchPrimaryMutations {
-		pk, ok := decodeVRS1BaseKey(idx.baseKeyKind, c.batchPrimaryMutations[i].key)
-		if !ok {
-			idx.InvalidateLivePatch()
-			return
-		}
-		idx.MarkRowMutated(pk)
-	}
 }
 
 // stagePrimaryBatchLocked materializes any pending overlay, plans and builds
