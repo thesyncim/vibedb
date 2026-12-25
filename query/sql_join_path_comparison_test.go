@@ -334,8 +334,11 @@ func TestLegacySQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// liveComplex pointer (#1621: +8 B; -8 B alignment delta -> +168 B total).
 		// Making Workspace.topKScratch a lazy *vecTopKScratch pointer (-88 B)
 		// brings joinBinding down to 3608 (+72 B bloom + 8 B liveComplex).
-		if got := unsafe.Sizeof(joinBinding{}); got != 3608 {
-			t.Fatalf("joinBinding size = %d, want unchanged 3608", got)
+		// 3608 before index-covered WHERE elision and binary rows: the Workspace
+		// gains the covered-column slice and its AND flag (24 + 8 bytes), and
+		// fileJoinSide a row decode buffer (24 bytes).
+		if got := unsafe.Sizeof(joinBinding{}); got != 3664 {
+			t.Fatalf("joinBinding size = %d, want unchanged 3664", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 8 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 8", got)

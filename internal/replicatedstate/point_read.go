@@ -105,7 +105,7 @@ func (m *Machine) PointReadAdmittedInto(
 			return PointReadResult{}, &TransactionIntentActiveError{Owner: owner}
 		}
 	}
-	value, found, err := selected.target.Table.AppendRawAdmitted(dst[:0], key, admission)
+	value, found, err := selected.target.Table.AppendDocumentAdmitted(dst[:0], key, admission)
 	if err != nil {
 		if errors.Is(err, ErrPointReadNotAdmitted) {
 			return PointReadResult{}, err

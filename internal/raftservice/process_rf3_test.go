@@ -1529,7 +1529,10 @@ func buildProcessRuntimeForRole(
 		if err != nil {
 			return nil, expected.Base, nil, err
 		}
-		db, apply, err := raftmember.OpenBoundSQLWithApply(filepath.Join(root, "member.vdb"), wal, processAuthority(), expected.Base, expected.Apply)
+		db, apply, err := raftmember.OpenBoundSQLWithApply(filepath.Join(root, "member.vdb"), wal, processAuthority(), expected.Base, expected.Apply,
+			// The shard waits as long: the kernel can hold the registered
+			// files of a killed io_uring owner after its exit.
+			sqldriver.ReplicatedOpenOptions{WriterLockContext: context.Background(), WriterLockDeadline: time.Now().Add(2 * time.Second)})
 		if err != nil {
 			return nil, expected.Base, nil, errors.Join(err, wal.Close())
 		}

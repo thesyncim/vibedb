@@ -2,7 +2,9 @@ package driver
 
 import (
 	"errors"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/store"
@@ -75,65 +77,83 @@ func attachSQLTypedTupleSchema(t *table) *durable.TypedTupleSchema {
 	}
 	schema, ok := compileSQLTypedTupleSchema(t.meta)
 	if !ok {
-		return nil
+		schema = nil // also drops the layout the table derived on its own
 	}
 	t.collection.SetTypedTupleSchema(schema)
 	return schema
 }
 
-// decodeVRT1IfNeeded converts raw VRT1 binary tuple bytes into canonical JSON
-// into dst when a generic JSON-expecting boundary encounters a VRT1 row.
-// Returns raw unchanged with zero overhead for ordinary JSON rows.
-func decodeVRT1IfNeeded(dst []byte, schema *durable.TypedTupleSchema, raw []byte) ([]byte, error) {
-	if schema == nil || !durable.IsTypedTuple(raw) {
-		return raw, nil
-	}
-	return durable.AppendVRT1AsCanonicalJSON(dst[:0], schema, raw)
+// typedRowEncoder turns JSON rows into binary rows. It keeps its buffers, so a
+// warm encoder does not allocate.
+type typedRowEncoder struct {
+	entries []vibejson.IndexEntry
+	vals    []durable.TypedValue
+	text    []byte // unescaped strings of the current row
+	rows    []byte
+	seeds   []typedSeed
 }
 
-// encodeJSONDocToVRT1 converts a canonical flat JSON row document into a pure
-// VRT1 binary tuple using schema. Returns (nil, false) on any non-matching
-// value so callers fail closed cleanly.
-func encodeJSONDocToVRT1(dst []byte, schema *durable.TypedTupleSchema, doc []byte) ([]byte, bool) {
-	if schema == nil || len(doc) == 0 || durable.IsTypedTuple(doc) {
-		return doc, durable.IsTypedTuple(doc)
+// typedSeed locates one encoded row in typedRowEncoder.rows.
+type typedSeed struct {
+	key        []byte
+	start, end int
+}
+
+var typedRowEncoders = sync.Pool{New: func() any {
+	return &typedRowEncoder{entries: make([]vibejson.IndexEntry, 64)}
+}}
+
+// release returns e to the pool without the rows it encoded.
+func (e *typedRowEncoder) release() {
+	clear(e.vals[:cap(e.vals)])
+	clear(e.seeds[:cap(e.seeds)])
+	if cap(e.rows) > maxRetainedFlatInsertBuf || cap(e.text) > maxRetainedFlatInsertBuf ||
+		cap(e.seeds) > maxRetainedInsertSeeds {
+		return
 	}
-	var parsedIdx [32]vibejson.IndexEntry
-	jidx, err := vibejson.BuildIndex(doc, parsedIdx[:])
-	var root vibejson.Node
+	typedRowEncoders.Put(e)
+}
+
+// append encodes the flat JSON row doc after dst. ok is false when a value does
+// not fit its column exactly, and the caller then stores doc as it is. dst must
+// not hold doc.
+func (e *typedRowEncoder) append(dst []byte, schema *durable.TypedTupleSchema, doc []byte) ([]byte, bool) {
+	if schema == nil || len(doc) == 0 {
+		return dst, false
+	}
+	if durable.IsTypedTuple(doc) {
+		return append(dst, doc...), true
+	}
+	index, err := vibejson.BuildIndex(doc, e.entries)
 	if errors.Is(err, jsondoc.ErrIndexFull) {
-		parsed, parseErr := vibejson.ParseOptions(doc, vibejson.Options{ZeroCopy: true})
-		if parseErr != nil {
-			return nil, false
+		need, sizeErr := vibejson.RequiredIndexEntries(doc)
+		if sizeErr != nil {
+			return dst, false
 		}
-		root = parsed.Node()
-	} else if err != nil {
-		return nil, false
-	} else {
-		root = jidx.Root()
+		e.entries = make([]vibejson.IndexEntry, need)
+		index, err = vibejson.BuildIndex(doc, e.entries)
 	}
+	if err != nil {
+		return dst, false
+	}
+	root := index.Root()
 	if root.Kind() != jsondoc.Object {
-		return nil, false
+		return dst, false
 	}
 	ncols := schema.ColumnCount()
-	var stackVals [32]durable.TypedValue
-	var vals []durable.TypedValue
-	if ncols <= len(stackVals) {
-		vals = stackVals[:ncols]
-	} else {
-		vals = make([]durable.TypedValue, ncols)
-	}
-	var unescBuf []byte
+	e.vals = slices.Grow(e.vals[:0], ncols)[:ncols]
+	e.text = e.text[:0]
+	vals := e.vals
 	for ci := range ncols {
 		kind, kerr := schema.ColumnKind(ci)
 		if kerr != nil {
-			return nil, false
+			return dst, false
 		}
 		vals[ci] = durable.TypedValue{Kind: kind, Null: true}
 	}
 	it, isObj := root.ObjectIter()
 	if !isObj {
-		return nil, false
+		return dst, false
 	}
 	for {
 		keyNode, node, ok := it.Next()
@@ -144,15 +164,15 @@ func encodeJSONDocToVRT1(dst []byte, schema *durable.TypedTupleSchema, doc []byt
 		if kb, clean := keyNode.StringBytes(); clean {
 			idx = schema.ColumnIndexBytes(kb)
 		} else {
+			start := len(e.text)
 			var uok bool
-			unescBuf, uok = keyNode.AppendText(unescBuf[:0])
-			if !uok {
-				return nil, false
+			if e.text, uok = keyNode.AppendText(e.text); !uok {
+				return dst, false
 			}
-			idx = schema.ColumnIndexBytes(unescBuf)
+			idx = schema.ColumnIndexBytes(e.text[start:])
 		}
 		if idx < 0 {
-			return nil, false
+			return dst, false
 		}
 		if node.Kind() == jsondoc.Null {
 			vals[idx].Null = true
@@ -161,58 +181,75 @@ func encodeJSONDocToVRT1(dst []byte, schema *durable.TypedTupleSchema, doc []byt
 		switch vals[idx].Kind {
 		case durable.TypedColInt64, durable.TypedColTimestamp:
 			if node.Kind() != jsondoc.Number {
-				return nil, false
+				return dst, false
 			}
 			v, vok := node.Int64()
 			if !vok {
-				return nil, false
+				return dst, false
 			}
 			vals[idx].Int64 = v
 			vals[idx].Null = false
 		case durable.TypedColFloat64:
 			if node.Kind() != jsondoc.Number {
-				return nil, false
+				return dst, false
 			}
 			f, fok := node.Float64()
 			if !fok {
-				return nil, false
+				return dst, false
 			}
 			vals[idx].Float = f
 			vals[idx].Null = false
 		case durable.TypedColBool:
 			if node.Kind() != jsondoc.Bool {
-				return nil, false
+				return dst, false
 			}
 			b, bok := node.Bool()
 			if !bok {
-				return nil, false
+				return dst, false
 			}
 			vals[idx].Bool = b
 			vals[idx].Null = false
 		case durable.TypedColText:
 			if node.Kind() != jsondoc.String {
-				return nil, false
+				return dst, false
 			}
 			if raw, clean := node.StringBytes(); clean {
 				vals[idx].Text = raw
 			} else {
+				// A later append may move e.text. This slice keeps the old one.
+				start := len(e.text)
 				var uok bool
-				unescBuf, uok = node.AppendText(unescBuf[:0])
-				if !uok {
-					return nil, false
+				if e.text, uok = node.AppendText(e.text); !uok {
+					return dst, false
 				}
-				vals[idx].Text = append([]byte(nil), unescBuf...)
+				vals[idx].Text = e.text[start:]
 			}
 			vals[idx].Null = false
 		default:
-			return nil, false
+			return dst, false
 		}
 	}
-	out, err := durable.EncodeTypedTupleInto(dst[:0], schema, vals)
+	out, err := durable.EncodeTypedTupleInto(dst, schema, vals)
 	if err != nil {
-		return nil, false
+		return dst, false
 	}
 	return out, true
+}
+
+// encodeSeeds encodes every seed, or reports false if one has no binary form.
+func (e *typedRowEncoder) encodeSeeds(schema *durable.TypedTupleSchema, seeds []seedDocument) bool {
+	e.rows, e.seeds = e.rows[:0], e.seeds[:0]
+	for i := range seeds {
+		start := len(e.rows)
+		var ok bool
+		if e.rows, ok = e.append(e.rows, schema, seeds[i].document); !ok {
+			return false
+		}
+		e.seeds = append(e.seeds, typedSeed{
+			key: byteview.Bytes(seeds[i].key), start: start, end: len(e.rows),
+		})
+	}
+	return true
 }
 
 // encodeSimpleInsertVRT1 encodes a single-row simple INSERT literal directly

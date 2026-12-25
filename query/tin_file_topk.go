@@ -59,6 +59,7 @@ type fileTinScratch struct {
 	fetched    []fileTinRow
 	batchBytes int64
 	maxBytes   int64
+	typed      *durable.TypedTupleSchema
 	onRow      func(store.Location, []byte, []byte) error
 
 	work  Workspace
@@ -95,10 +96,13 @@ func (t *fileTinScratch) appendFetchedRow(loc store.Location, _, value []byte) e
 	if !ok {
 		return nil
 	}
-	rowIdx := len(t.ends)
-	t.data = append(t.data, value...)
+	rowIdx, start := len(t.ends), len(t.data)
+	var err error
+	if t.data, err = durable.AppendRowDocument(t.data, t.typed, value); err != nil {
+		return err
+	}
 	t.ends = append(t.ends, len(t.data))
-	t.batchBytes += int64(len(value))
+	t.batchBytes += int64(len(t.data) - start)
 	t.fetched = append(t.fetched, fileTinRow{
 		idx:     rowIdx,
 		arrival: rowIdx,
@@ -186,6 +190,7 @@ func (t *fileTinScratch) fetchHitsBatch(
 	t.fetched = t.fetched[:0]
 	t.batchBytes = 0
 	t.maxBytes = maxBytes
+	t.typed = snapshot.TypedTupleSchema()
 	e.file.overflow, err = snapshot.RangeMasksRawRowsBuffer(t.masks, e.file.overflow[:0], t.onRow)
 	if err != nil {
 		if errors.Is(err, errFileTinBatchTooLarge) {

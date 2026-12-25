@@ -2405,5 +2405,6 @@ func (c *Table) foldPrimaryExactEpochInRAMLocked(atGen uint64) (bool, error) {
 	c.installPrimaryExactResidentLocked(prepared)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
+	c.primaryExactRAMFolds.Add(1)
 	return true, nil
 }

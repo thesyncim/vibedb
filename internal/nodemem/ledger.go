@@ -541,7 +541,11 @@ func (s *Share) Release(n int64) {
 func (s *Share) Add(n int64) {
 	if s != nil {
 		s.direct.Add(n)
-		s.committed.Add(n)
+		if s.committed.Add(n) > s.limit && n > 0 && s.cacheBatch != 0 {
+			// Credits cached before the gauge filled the share would
+			// otherwise admit more on top of it.
+			s.drainCredits()
+		}
 	}
 }
 

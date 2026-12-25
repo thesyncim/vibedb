@@ -156,6 +156,7 @@ func subtractBootstrapRow(sum *[32]byte, row [32]byte) {
 type BootstrapScratch struct {
 	row incrementalRowHasher
 	old []byte
+	new []byte
 }
 
 // Rows have unique keys within a batch. Removing the old contribution before
@@ -166,8 +167,9 @@ func (scratch *BootstrapScratch) delta(snap *durable.Snapshot, sum [32]byte, val
 		sum = [32]byte{}
 	}
 
+	schema := snap.TypedTupleSchema()
 	for _, row := range rows {
-		old, found, e := snap.AppendRaw(scratch.old[:0], row.Key)
+		old, found, e := snap.AppendDocument(scratch.old[:0], row.Key)
 		if e != nil {
 			return sum, 0, e
 		}
@@ -177,10 +179,19 @@ func (scratch *BootstrapScratch) delta(snap *durable.Snapshot, sum [32]byte, val
 			count--
 		}
 		if row.Kind == storeio.RecoveryRecordKindPut {
-			if e := validateImageRow(validator, row.Key, row.Value); e != nil {
+			// The journal holds rows as the source table stored them.
+			// The image digest covers their JSON form.
+			value := row.Value
+			if durable.IsTypedTuple(value) {
+				if scratch.new, e = durable.AppendRowDocument(scratch.new[:0], schema, value); e != nil {
+					return sum, 0, e
+				}
+				value = scratch.new
+			}
+			if e := validateImageRow(validator, row.Key, value); e != nil {
 				return sum, 0, e
 			}
-			addCertifiedIncrementalDigest(&sum, scratch.row.digest(row.Key, row.Value))
+			addCertifiedIncrementalDigest(&sum, scratch.row.digest(row.Key, value))
 			count++
 		}
 	}

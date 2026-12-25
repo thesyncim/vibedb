@@ -119,6 +119,15 @@ func (s *compactStreamSequentialState) seek(v *compactStreamView, row int) {
 		valBit := next.bit
 		maxBit := len(v.data) * 8
 		elemW := int(v.width)
+		if lw == 0 {
+			// Equal lengths store no length bits, and an all-empty block ends
+			// the stream here.
+			valBit += steps * int(base) * elemW
+			if valBit > maxBit {
+				return
+			}
+			steps = 0
+		}
 		for range steps {
 			var delta uint64
 			if lw <= 8 && (lBit&7)+lw <= 8 {

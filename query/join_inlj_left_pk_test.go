@@ -220,8 +220,8 @@ func TestMaskSingleRowAggCoveredEqSkipParity(t *testing.T) {
 	if resultKey(eIdx.Result) != resultKey(ePlain.Result) {
 		t.Fatalf("single-row agg parity mismatch:\ngot:  %s\nwant: %s", resultKey(eIdx.Result), resultKey(ePlain.Result))
 	}
-	if eIdx.Workspace.storeCoveredEqCount != 2 {
-		t.Fatalf("storeCoveredEqCount = %d, want 2 (tenant_id, account_id)", eIdx.Workspace.storeCoveredEqCount)
+	if len(eIdx.Workspace.storeCoveredEqCols) != 2 {
+		t.Fatalf("storeCoveredEqCols = %q, want tenant_id and account_id", eIdx.Workspace.storeCoveredEqCols)
 	}
 	if len(eIdx.file.small.maskProjKeys) != 1 || eIdx.file.small.maskProjKeys[0] != "unread_count" {
 		t.Fatalf("maskProjKeys = %v, want [unread_count]", eIdx.file.small.maskProjKeys)

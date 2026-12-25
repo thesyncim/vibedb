@@ -381,7 +381,10 @@ func (g *sessionGraphs) finish() {
 	if cap(w.row) > maxRetainedFlatInsertBuf {
 		w.row = nil
 	}
-	w.schema = nil
+	if cap(w.doc) > maxRetainedFlatInsertBuf {
+		w.doc = nil
+	}
+	w.schema, w.typed = nil, nil
 	w.edgeKey = ""
 	w.Frontier.Finish()
 	w.graph = nil
@@ -573,6 +576,7 @@ func (g *sessionGraphs) pinFast(ctx context.Context, p *propertyGraph, compiled 
 		return ErrGraphLimit
 	}
 	w.graph, w.count, w.indexes = p, uint32(n), indexes
+	w.bindEdgeSnapshot()
 	return nil
 }
 

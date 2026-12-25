@@ -430,7 +430,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 				// satisfies WHERE is released cleanly.
 				refreshed := false
 				if s.conn.tx.isolation == IsolationReadCommitted {
-					s.conn.db.mu.RLock()
+					s.conn.db.rlockSettledConflicts()
 					changed := state.incarnation.conflicts.changedSince(snapRev)
 					s.conn.db.mu.RUnlock()
 					if changed {
@@ -446,7 +446,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 					// transaction modified any of the locked rows after our
 					// snapshot began, report a serialization conflict instead
 					// of returning a stale row version.
-					s.conn.db.mu.RLock()
+					s.conn.db.rlockSettledConflicts()
 					_, _, conflict := state.conflicts.conflict(state.conflictRevision, lockedPKs)
 					s.conn.db.mu.RUnlock()
 					if conflict {
@@ -566,7 +566,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 				// stale row version.
 				changed := anyWaited
 				if !changed && (attempt == 0 || anyTransitioned) && state.incarnation != nil && len(candidatePKs) > 0 {
-					s.conn.db.mu.RLock()
+					s.conn.db.rlockSettledConflicts()
 					changed = state.incarnation.conflicts.changedSince(snapRev)
 					s.conn.db.mu.RUnlock()
 				}
@@ -578,7 +578,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 				// transaction modified any of the locked rows after our snapshot
 				// began (whether or not lock acquisition blocked), report a
 				// serialization conflict instead of returning a stale row version.
-				s.conn.db.mu.RLock()
+				s.conn.db.rlockSettledConflicts()
 				_, _, conflict := state.conflicts.conflict(state.conflictRevision, candidatePKs)
 				s.conn.db.mu.RUnlock()
 				if conflict {

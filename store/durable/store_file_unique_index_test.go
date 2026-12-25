@@ -643,7 +643,8 @@ func TestRecoveryJournalUniqueSameLeafExactPressure(t *testing.T) {
 		replayed *Table, _ storeio.RecoveryRecord, _ int,
 	) error {
 		if replayed.automaticCheckpoints.Load() != 0 ||
-			replayed.primaryOverlayPressureFolds.Load() != 0 {
+			replayed.primaryOverlayPressureFolds.Load() != 0 ||
+			replayed.primaryExactRAMFolds.Load() != 0 {
 			pressureCheckpointed = true
 		}
 		return nil

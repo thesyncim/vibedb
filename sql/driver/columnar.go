@@ -188,20 +188,7 @@ func snapshotAppendRawForTable(t *table, snapshot *durable.Snapshot, dst []byte,
 	if t.isColumnar() {
 		return getColumnarRowJSONFromSnapshot(dst, snapshot, key)
 	}
-	raw, found, err := snapshot.AppendRaw(dst, key)
-	if err != nil || !found {
-		return raw, found, err
-	}
-	vrtSchema := snapshot.TypedTupleSchema()
-	if vrtSchema != nil && durable.IsTypedTuple(raw) {
-		var jsonBuf []byte
-		jsonBuf, err = durable.AppendVRT1AsCanonicalJSON(jsonBuf[:0], vrtSchema, raw)
-		if err != nil {
-			return dst[:0], false, err
-		}
-		return append(dst[:0], jsonBuf...), true, nil
-	}
-	return raw, true, nil
+	return snapshot.AppendDocument(dst, key)
 }
 
 func collectionContainsKeyForTable(t *table, key []byte) (bool, error) {

@@ -161,6 +161,9 @@ func BenchmarkLiveLateMat(b *testing.B) {
 		{"agg_sel_1pct", Select(Count(), Count("note"), Sum("id"), Min("id"), Max("id")).
 			Where(And(Cmp("id", Ge, 4000), Cmp("id", Le, 4650), Cmp("tenant", Eq, "acme")))},
 		{"agg_short_circuit", Select(Count(), Sum("id")).Where(Cmp("id", Eq, 999999))},
+		{"agg_sum_text_eq", Select(Count(), Sum("id")).Where(Cmp("tenant", Eq, "acme"))},
+		{"agg_sum_int_eq", Select(Count(), Sum("id")).Where(Cmp("bucket", Eq, 3))},
+		{"agg_sum_int_ge", Select(Count(), Sum("id")).Where(Cmp("bucket", Ge, 3))},
 		{"agg_absent_key", Select(Count(), Sum("id")).Where(Cmp("missing_col", Eq, 1))},
 		{"gb_tenant_full", Select(Path("tenant"), Count(), Count("note"), Sum("id"), Min("id"), Max("id")).
 			GroupBy("tenant").OrderBy("tenant", Asc)},

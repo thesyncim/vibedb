@@ -90,20 +90,12 @@ func (c *conn) materializeDurableJoinSourceFiltered(
 					keyBytes := byteview.Bytes(k)
 					var found bool
 					var err error
-					pointBuf, found, err = snapshot.AppendRaw(pointBuf[:0], keyBytes)
+					pointBuf, found, err = snapshot.AppendDocument(pointBuf[:0], keyBytes)
 					if err != nil {
 						return err
 					}
 					if !found {
 						continue
-					}
-					if vrtSchema := snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(pointBuf) {
-						var dec []byte
-						dec, err = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, pointBuf)
-						if err != nil {
-							return err
-						}
-						pointBuf = append(pointBuf[:0], dec...)
 					}
 					if err := visit(dependency.name, keyBytes, pointBuf); err != nil {
 						return err
@@ -1306,20 +1298,10 @@ func (p *driverDurableJoinProber) ProbePrimaryBatchInto(
 		}
 	}
 	start := len(dst.Data)
-	data, found, err := p.batchSession.ProbeRaw(p.keyBuf, dst.Data)
+	data, found, err := p.batchSession.ProbeDocument(p.keyBuf, dst.Data)
 	if err != nil || !found {
 		dst.Data = data[:start]
 		return false, err
-	}
-	if p.snapshot != nil && durable.IsTypedTuple(data[start:]) {
-		if vrt := p.snapshot.TypedTupleSchema(); vrt != nil {
-			dec, derr := durable.AppendVRT1AsCanonicalJSON(nil, vrt, data[start:])
-			if derr != nil {
-				dst.Data = data[:start]
-				return false, derr
-			}
-			data = append(data[:start], dec...)
-		}
 	}
 	dst.Data = data
 	dst.Ends = append(dst.Ends, len(dst.Data))
@@ -1351,7 +1333,7 @@ func (p *driverDurableJoinProber) ProbePrimaryProjectedBatch(
 	n := len(projKeys)
 	if p.snapshot != nil {
 		if vrt := p.snapshot.TypedTupleSchema(); vrt != nil {
-			raw, ok, rerr := p.batchSession.ProbeRaw(p.keyBuf, p.vrtBuf[:0])
+			raw, ok, rerr := p.batchSession.ProbeDocument(p.keyBuf, p.vrtBuf[:0])
 			if rerr != nil {
 				return false, false, rerr
 			}
@@ -1498,18 +1480,10 @@ func (p *driverDurableJoinProber) ProbePrimaryInto(
 			return false, nil
 		}
 		start := len(dst.Data)
-		data, found, err := p.txState.snapshot.AppendRaw(dst.Data, p.keyBuf)
+		data, found, err := p.txState.snapshot.AppendDocument(dst.Data, p.keyBuf)
 		if err != nil || !found {
 			dst.Data = data[:start]
 			return false, err
-		}
-		if vrtSchema := p.txState.snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(data[start:]) {
-			dec, derr := durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, data[start:])
-			if derr != nil {
-				dst.Data = data[:start]
-				return false, derr
-			}
-			data = append(data[:start], dec...)
 		}
 		dst.Data = data
 		dst.Ends = append(dst.Ends, len(dst.Data))
@@ -1519,18 +1493,10 @@ func (p *driverDurableJoinProber) ProbePrimaryInto(
 		return false, nil
 	}
 	start := len(dst.Data)
-	data, found, err := p.snapshot.AppendRaw(dst.Data, p.keyBuf)
+	data, found, err := p.snapshot.AppendDocument(dst.Data, p.keyBuf)
 	if err != nil || !found {
 		dst.Data = data[:start]
 		return false, err
-	}
-	if vrtSchema := p.snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(data[start:]) {
-		dec, derr := durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, data[start:])
-		if derr != nil {
-			dst.Data = data[:start]
-			return false, derr
-		}
-		data = append(data[:start], dec...)
 	}
 	dst.Data = data
 	dst.Ends = append(dst.Ends, len(dst.Data))

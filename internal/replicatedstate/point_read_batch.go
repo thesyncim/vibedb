@@ -324,11 +324,11 @@ func (m *Machine) PointReadBatchAdmittedInto(
 		direct := cap(dst)-len(dst) >= maximum
 		readDst := dst
 		if !direct {
-			// AppendRaw grows to the actual document size. The schema maximum
+			// The lookup grows to the actual document size. The schema maximum
 			// is an admission bound, not a scratch allocation requirement.
 			readDst = scratch[:0]
 		}
-		value, found, readErr := selected.target.Table.AppendRaw(readDst, key)
+		value, found, readErr := selected.target.Table.AppendDocument(readDst, key)
 		if readErr != nil {
 			return readErr
 		}
@@ -393,7 +393,7 @@ func (m *Machine) pointReadBatchAdmitted(
 		selected := m.relations[int(relation)-1]
 		start := len(dst)
 		admission.BatchBuffer(len(dst), cap(dst))
-		value, found, readErr := selected.target.Table.AppendRawAdmitted(dst, key, admission)
+		value, found, readErr := selected.target.Table.AppendDocumentAdmitted(dst, key, admission)
 		if readErr != nil {
 			return readErr
 		}

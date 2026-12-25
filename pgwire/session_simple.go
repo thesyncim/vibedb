@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"time"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -47,6 +48,10 @@ func (s *session) simpleQuery(sql string) error {
 				s.writeReadyForQuery()
 				return s.flush()
 			}
+			var execStart time.Time
+			if s.server != nil && s.server.stmtStats != nil {
+				execStart = time.Now()
+			}
 			if rows, handled, err := fast.TryExecSimpleInsert(s.operationContext(), sql); handled {
 				if err != nil {
 					pg := s.backendError(err, sql)
@@ -56,8 +61,10 @@ func (s *session) simpleQuery(sql string) error {
 						return pg
 					}
 				} else if rows == 1 {
+					s.server.recordBorrowedStatementStat(s.database, s.user, sql, time.Since(execStart), rows)
 					s.w.commandComplete("INSERT 0 1")
 				} else {
+					s.server.recordBorrowedStatementStat(s.database, s.user, sql, time.Since(execStart), rows)
 					var tagBuf [24]byte
 					tag := strconv.AppendInt(append(tagBuf[:0], "INSERT 0 "...), rows, 10)
 					s.w.commandComplete(string(tag))

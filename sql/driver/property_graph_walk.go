@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"errors"
+	"math"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/graphwalk"
@@ -39,7 +40,9 @@ type graphWalk struct {
 	index                        durable.IndexWorkspace
 	masks                        []store.Mask
 	entry                        [1]vibejson.IndexEntry
-	row                          []byte
+	row, doc                     []byte
+	typed                        *durable.TypedTupleSchema
+	fromCol, toCol               int
 	visit                        func([]byte, []byte) error
 
 	ctx context.Context
@@ -132,6 +135,36 @@ func (w *graphWalk) accept(doc []byte) error {
 	if err != nil {
 		return err
 	}
+	return w.reach(id)
+}
+
+// acceptTyped follows one binary edge row. An unfiltered hop reads only the
+// endpoint column. Predicates and routes run on the JSON form.
+func (w *graphWalk) acceptTyped(row []byte) error {
+	if w.graph.Predicate != "" || w.routing {
+		var err error
+		w.doc, err = durable.AppendVRT1AsCanonicalJSON(w.doc[:0], w.typed, row)
+		if err != nil {
+			return err
+		}
+		return w.accept(w.doc)
+	}
+	col := w.toCol
+	if w.incoming {
+		col = w.fromCol
+	}
+	n, null, err := durable.ReadTypedInt64(w.typed, row, col)
+	if err != nil {
+		return err
+	}
+	if null || n < 0 || n > math.MaxUint32 {
+		return errGraphID
+	}
+	return w.reach(uint32(n))
+}
+
+// reach records one neighbor of the vertex being expanded.
+func (w *graphWalk) reach(id uint32) error {
 	if w.exporting {
 		if w.Limit >= 0 && int64(len(w.export)-w.exportStart) >= w.Limit/4 {
 			return ErrGraphLimit
@@ -159,7 +192,17 @@ func (w *graphWalk) visitEdge(key, doc []byte) error {
 	if w.etx != nil && w.etx.writes.has(string(key)) {
 		return nil
 	}
+	if durable.IsTypedTuple(doc) {
+		return w.acceptTyped(doc)
+	}
 	return w.accept(doc)
+}
+
+// bindEdgeSnapshot resolves the endpoint columns of binary edge rows.
+func (w *graphWalk) bindEdgeSnapshot() {
+	w.typed = w.esnap.TypedTupleSchema()
+	w.fromCol = w.typed.ColumnIndex(w.graph.Source[1:])
+	w.toCol = w.typed.ColumnIndex(w.graph.Target[1:])
 }
 
 func (w *graphWalk) expand(id uint32) error {

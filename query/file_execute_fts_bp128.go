@@ -582,7 +582,7 @@ func (p *plan) tryRunFileFTSBP128(
 			return true, err
 		}
 		var found bool
-		sc.docBuf, found, err = snapshot.AppendRaw(sc.docBuf[:0], hit.Key)
+		sc.docBuf, found, err = snapshot.AppendDocument(sc.docBuf[:0], hit.Key)
 		if err != nil {
 			e.Result.abortResult()
 			return true, err
@@ -593,14 +593,6 @@ func (p *plan) tryRunFileFTSBP128(
 			return false, nil
 		}
 		doc := sc.docBuf
-		if vrtSchema := snapshot.TypedTupleSchema(); vrtSchema != nil && durable.IsTypedTuple(doc) {
-			var derr error
-			doc, derr = durable.AppendVRT1AsCanonicalJSON(nil, vrtSchema, doc)
-			if derr != nil {
-				e.Result.abortResult()
-				return true, derr
-			}
-		}
 		if t.maxBytes > 0 && t.batchBytes+int64(len(doc)) > t.maxBytes {
 			e.Result.abortResult()
 			return false, nil

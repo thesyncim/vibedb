@@ -36,7 +36,8 @@ type ReplicatedGraphProbe struct {
 	schema        *store.Schema
 	target        int
 	visit         func([]byte, []byte) error
-	row, out      []byte
+	row, out, doc []byte
+	typed         *durable.TypedTupleSchema
 	ctx           context.Context
 	cut           *replicatedstate.DataReadCut
 	relation      replication.RelationID
@@ -68,6 +69,13 @@ func (p *ReplicatedGraphProbe) accept(key, doc []byte) error {
 		}
 		p.count++
 		return nil
+	}
+	if durable.IsTypedTuple(doc) {
+		var err error
+		if p.doc, err = durable.AppendVRT1AsCanonicalJSON(p.doc[:0], p.typed, doc); err != nil {
+			return err
+		}
+		doc = p.doc
 	}
 	if len(p.projection.Predicate) > 0 {
 		if ok, err := p.filter.match(doc, p.work); err != nil || !ok {
@@ -186,6 +194,7 @@ func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicated
 	p.work = work
 	p.projection = g.Projection
 	p.schema, p.target = schema, int(g.Target)-1
+	p.typed = snap.TypedTupleSchema()
 	p.ctx, p.cut, p.relation, p.limit = ctx, cut, id, limit
 	p.counting, p.count, p.probes, p.out = len(g.IDs) == 0, 0, 0, dst[:0]
 	if p.visit == nil {
@@ -193,7 +202,10 @@ func (a *ReplicatedApply) ReadGraphPageInto(ctx context.Context, cut *replicated
 	}
 	defer func() {
 		p.projection = graphwalk.Projection{}
-		p.ctx, p.cut, p.out, p.schema = nil, nil, nil, nil
+		p.ctx, p.cut, p.out, p.schema, p.typed = nil, nil, nil, nil, nil
+		if cap(p.doc) > 64<<10 {
+			p.doc = nil
+		}
 		if cap(p.row) > 64<<10 {
 			p.row = nil
 		}

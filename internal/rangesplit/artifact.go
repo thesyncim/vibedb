@@ -241,7 +241,7 @@ func (p *Partitioner) WriteChildArtifacts(
 		if !ok || user == nil {
 			return ChildArtifactSet{}, ErrInvalidPartition
 		}
-		return p.writeChildArtifacts(snapshot.State(), user.RangeRaw, options, workspace)
+		return p.writeChildArtifacts(snapshot.State(), user.RangeDocuments, options, workspace)
 	}
 	if snapshot.RelationCount() != p.RelationCount() {
 		return ChildArtifactSet{}, ErrSourceFence
@@ -315,7 +315,7 @@ func (p *Partitioner) writeChildBundleArtifacts(
 			}
 		}
 		if err := p.partitionRelationRows(
-			rel, state, collection.RangeRaw, workspace.sinks[:p.childCount], &workspace.partition, &stats,
+			rel, state, collection.RangeDocuments, workspace.sinks[:p.childCount], &workspace.partition, &stats,
 		); err != nil {
 			return ChildArtifactSet{}, err
 		}

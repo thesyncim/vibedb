@@ -25,6 +25,7 @@ func (c *Table) canAbsorbOverlayIntoBatchTopology(
 	source storeio.BucketID,
 ) bool {
 	if c == nil || c.primaryUnifiedOverlay == nil ||
+		c.primaryUnifiedOverlay.ramSplitActive.Load() ||
 		len(c.primaryPendingOverflowRetire) != 0 {
 		return false
 	}
@@ -72,11 +73,15 @@ func (c *Table) canAbsorbOverlayIntoBatchTopology(
 		c.primaryUnifiedOverlay.pendingBucket(source)
 }
 
+// canAbsorbOverlayIntoBatchCOW and its siblings refuse while leaves are split
+// only in RAM. The file's root has no path to those leaves, so the splits must
+// be written out before a copy-on-write batch can start.
 func (c *Table) canAbsorbOverlayIntoBatchCOW(
 	source storeio.BucketID,
 ) bool {
 	if c == nil || c.primaryUnifiedOverlay == nil ||
 		!c.primaryUnifiedOverlay.hasPending() ||
+		c.primaryUnifiedOverlay.ramSplitActive.Load() ||
 		len(c.primaryPendingOverflowRetire) != 0 {
 		return false
 	}

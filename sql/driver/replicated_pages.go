@@ -180,7 +180,7 @@ func (r *keyPageSource) ReadPage(_, limit int, sink *query.PageSink) (bool, erro
 	seen := 0
 	r.last = r.last[:0]
 	var err error
-	r.scratch, err = state.snapshot.RangeAfterRawBuffer(r.after, r.scratch, func(key, value []byte) error {
+	r.scratch, err = state.snapshot.RangeAfterDocuments(r.after, r.scratch, func(key, value []byte) error {
 		if seen == limit {
 			return errPageInputFull
 		}

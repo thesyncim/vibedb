@@ -72,7 +72,7 @@ func (s *ChildStage) verifyTailPreimages(batch TailBatch, resuming bool) error {
 				}
 			}
 		}
-		value, found, err := s.image.snapshot.AppendRaw(s.image.scratch[:0], operation.Key)
+		value, found, err := s.image.snapshot.AppendDocument(s.image.scratch[:0], operation.Key)
 		s.image.scratch = value
 		if err != nil {
 			return err

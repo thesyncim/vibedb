@@ -797,6 +797,8 @@ func (st *txStageTable) firstPass() uint64 {
 func (d *database) applyStageLocked(s *txStage) error {
 	var chunk stagedChunk
 	var sinceFence uint64
+	encoder := typedRowEncoders.Get().(*typedRowEncoder)
+	defer encoder.release()
 	for ti := s.mark.table; ti < uint64(len(s.tables)); ti++ {
 		st := &s.tables[ti]
 		set := st.set
@@ -857,7 +859,7 @@ func (d *database) applyStageLocked(s *txStage) error {
 					del = remove
 				}
 				if !del && vrtSchema != nil {
-					if enc, ok := encodeJSONDocToVRT1(vrtBuf[:0], vrtSchema, doc); ok {
+					if enc, ok := encoder.append(vrtBuf[:0], vrtSchema, doc); ok {
 						vrtBuf = enc
 						doc = enc
 					}

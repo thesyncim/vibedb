@@ -9,6 +9,7 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 // ReplicatedTableDeclaration is cold discovery metadata, supplied by the
@@ -264,6 +265,12 @@ func (s *Snapshot) declaredTableSchema(table string) *store.Schema {
 		return nil
 	}
 	return s.replicatedTableDeclarations[i].schema
+}
+
+// TableRowSchema returns the layout of the binary rows a local table declared
+// like table holds, or nil when its rows are JSON.
+func (s *Snapshot) TableRowSchema(table string) *durable.TypedTupleSchema {
+	return durable.RowSchema(s.declaredTableSchema(table))
 }
 
 func (s *Snapshot) declaredTableUniqueConstraints(table string) [][]string {

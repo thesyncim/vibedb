@@ -415,7 +415,7 @@ func (p *RetainedPruner) advanceRetainedVerification(
 	workspace.resume = append(workspace.resume[:0], p.cursor.scanAfter...)
 	var rows, byteCount uint64
 	stopped := false
-	buffer, scanErr := collection.RangeAfterRawBuffer(
+	buffer, scanErr := collection.RangeAfterDocuments(
 		p.cursor.scanAfter, workspace.scanRaw, func(key, document []byte) error {
 			if rows >= limits.MaxScanRows {
 				stopped = true
@@ -512,7 +512,7 @@ func (p *RetainedPruner) scan(
 		workspace.visit = workspace.scan.visitRow
 		workspace.bound = &workspace.scan
 	}
-	buffer, scanErr := collection.RangeAfterRawBuffer(
+	buffer, scanErr := collection.RangeAfterDocuments(
 		p.cursor.scanAfter, workspace.scanRaw, workspace.visit,
 	)
 	workspace.scanRaw = buffer

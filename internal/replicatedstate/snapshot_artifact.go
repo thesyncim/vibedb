@@ -590,10 +590,10 @@ func WriteSnapshotArtifact(
 			return SnapshotArtifactManifest{}, err
 		}
 		before := writer.userRows
-		rows := user.RangeRaw
+		rows := user.RangeDocuments
 		if options.AsOf != nil {
 			if undo := options.AsOf.artifactUndo(relation.id); len(undo) != 0 {
-				rows = options.AsOf.relationRows(user.RangeRaw, undo)
+				rows = options.AsOf.relationRows(user.RangeDocuments, undo)
 			}
 		}
 		if err := writer.writeTable(SnapshotArtifactUser, rows); err != nil {

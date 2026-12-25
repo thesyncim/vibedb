@@ -371,7 +371,7 @@ func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Table, m
 			}
 		}
 		var found bool
-		value, found, err = snapshot.AppendRaw(value[:0], mutation.Key)
+		value, found, err = snapshot.AppendDocument(value[:0], mutation.Key)
 		if err != nil {
 			return err
 		}

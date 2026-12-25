@@ -92,6 +92,11 @@ type verifyIndexCheck struct {
 	disabled bool
 	skipped  string
 
+	// typed decodes binary rows; nil when the table's schema has no binary
+	// layout.
+	typed       *TypedTupleSchema
+	jsonScratch []byte
+
 	maxDocumentBytes uint64
 	seed0, seed1     maphash.Seed
 	hashScratch      []byte
@@ -147,6 +152,7 @@ func newVerifyIndexCheck(w *verifyWalker) *verifyIndexCheck {
 		seed0:            maphash.MakeSeed(),
 		seed1:            maphash.MakeSeed(),
 	}
+	check.typed, _ = typedTupleSchemaFromCatalog(catalog.Definition().Schema)
 	for i := range check.allLive {
 		check.allLive[i] = ^uint64(0)
 	}
@@ -252,9 +258,27 @@ func (x *verifyIndexCheck) resolveOverflow(
 	return dst, nil
 }
 
-// rowDocument returns the document bytes of one stripe row, resolving an
-// overflow value.
+// rowDocument returns one stripe row as a JSON document, resolving an overflow
+// value and decoding a binary row.
 func (x *verifyIndexCheck) rowDocument(
+	w *verifyWalker, stripe *storeio.CompactPrimaryStripeView, rank int,
+) ([]byte, error) {
+	raw, err := x.rowValue(w, stripe, rank)
+	if err != nil || !IsTypedTuple(raw) {
+		return raw, err
+	}
+	if x.typed == nil {
+		return nil, fmt.Errorf("%w: binary row %d in a table without a binary layout",
+			storeio.ErrCommonPrimaryLeafCorrupt, rank)
+	}
+	if err := ValidateTypedTuple(x.typed, raw); err != nil {
+		return nil, err
+	}
+	x.jsonScratch, err = AppendVRT1AsCanonicalJSON(x.jsonScratch[:0], x.typed, raw)
+	return x.jsonScratch, err
+}
+
+func (x *verifyIndexCheck) rowValue(
 	w *verifyWalker, stripe *storeio.CompactPrimaryStripeView, rank int,
 ) ([]byte, error) {
 	raw, overflow, ok := stripe.AppendRawValue(x.valueScratch[:0], rank)

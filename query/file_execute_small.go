@@ -79,7 +79,9 @@ type fileSmallScan struct {
 	rawNumMap   []int
 
 	// Reusable scratch for direct mask-projected compact-stripe extraction.
-	maskProj         storeio.MaskProjectScratch
+	// These two are tens of KiB, so only the plans that use them allocate them:
+	// recycling an Exec clears the whole fileSmallScan.
+	maskProj         *storeio.MaskProjectScratch
 	maskProjPlan     *plan
 	maskProjKeys     []string
 	maskValColMap    []int
@@ -105,7 +107,7 @@ type fileSmallScan struct {
 	maskProjMode     uint8 // 0=full, 1=singleRowAgg, 2=groupAgg
 
 	// Reusable scratch for ordered composite-index Top-K early-stop scans.
-	orderedTopK   durable.OrderedTopKScratch
+	orderedTopK   *durable.OrderedTopKScratch
 	topKRowVals   [][]scalar
 	topKRowSlots  []scalar
 	topKOutCells  []scalar
@@ -119,6 +121,20 @@ type fileSmallScan struct {
 	topKConstBuf  []byte
 	topKPrefixIdx int
 	topKPrefixLen int
+}
+
+func (s *fileSmallScan) maskProject() *storeio.MaskProjectScratch {
+	if s.maskProj == nil {
+		s.maskProj = new(storeio.MaskProjectScratch)
+	}
+	return s.maskProj
+}
+
+func (s *fileSmallScan) orderedScratch() *durable.OrderedTopKScratch {
+	if s.orderedTopK == nil {
+		s.orderedTopK = new(durable.OrderedTopKScratch)
+	}
+	return s.orderedTopK
 }
 
 type maskProjectedSpan struct {
@@ -1336,7 +1352,7 @@ func (p *plan) tryRunFileMasksProjected(
 		s.maskGroupBatchFn = s.onMaskProjectedGroupAggBatch
 		s.maskRawFn = s.onMaskProjectedRaw
 	}
-	coveredEq := e.Workspace.storeCoveredEqCols[:e.Workspace.storeCoveredEqCount]
+	coveredEq := e.Workspace.storeCoveredEqCols
 	coveredSame := s.maskProjCoveredN == len(coveredEq)
 	if coveredSame {
 		for i := range coveredEq {
@@ -1585,7 +1601,7 @@ func (p *plan) tryRunFileMasksProjected(
 		} else {
 			e.file.overflow, err = snapshot.VisitMasksProjectedBounds(
 				masks, s.maskProjKeys, lower, upper, lowerExclusive,
-				&s.maskProj, e.file.overflow[:0], s.maskAggBatchFn, s.maskRawFn,
+				s.maskProject(), e.file.overflow[:0], s.maskAggBatchFn, s.maskRawFn,
 			)
 		}
 		if errors.Is(err, errFileSmallDeclined) || s.maskFellBack {
@@ -1629,7 +1645,7 @@ func (p *plan) tryRunFileMasksProjected(
 		s.maskGroup.reset()
 		e.file.overflow, err = snapshot.VisitMasksProjectedBounds(
 			masks, s.maskProjKeys, lower, upper, lowerExclusive,
-			&s.maskProj, e.file.overflow[:0], s.maskGroupBatchFn, s.maskRawFn,
+			s.maskProject(), e.file.overflow[:0], s.maskGroupBatchFn, s.maskRawFn,
 		)
 		if errors.Is(err, errFileSmallDeclined) || s.maskFellBack {
 			s.stats.RowsScanned, s.stats.Batches, s.stats.PeakBatchRows, s.stats.PeakBatchBytes, s.stats.BufferedBytes = 0, 0, 0, 0, 0
@@ -1656,7 +1672,7 @@ func (p *plan) tryRunFileMasksProjected(
 	}
 	e.file.overflow, err = snapshot.VisitMasksProjectedBounds(
 		masks, s.maskProjKeys, lower, upper, lowerExclusive,
-		&s.maskProj, e.file.overflow[:0], s.maskBatchFn, s.maskRawFn,
+		s.maskProject(), e.file.overflow[:0], s.maskBatchFn, s.maskRawFn,
 	)
 	if errors.Is(err, errFileSmallDeclined) || s.maskFellBack {
 		s.stats.RowsScanned, s.stats.Batches, s.stats.PeakBatchRows, s.stats.PeakBatchBytes, s.stats.BufferedBytes = 0, 0, 0, 0, 0
@@ -2138,7 +2154,7 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 		s.maskProjKeys,
 		p.limit,
 		lower, upper, lowerExclusive,
-		&s.orderedTopK,
+		s.orderedScratch(),
 		s.topKRowFn,
 	)
 	if err != nil {

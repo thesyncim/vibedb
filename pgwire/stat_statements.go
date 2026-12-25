@@ -267,6 +267,17 @@ func (r *stmtStatsRegistry) record(database, user, rawSQL string, dur time.Durat
 	_, _ = r.recordAndGetShard(database, user, rawSQL, 0, dur, rows)
 }
 
+// recordBorrowed is record for text in a reused read buffer. A single-use
+// statement with literals never repeats, so its raw text is not cached.
+func (r *stmtStatsRegistry) recordBorrowed(database, user, rawSQL string, dur time.Duration, rows int64) {
+	if r == nil || r.maxEntries <= 0 || rawSQL == "" {
+		return
+	}
+	if queryID, ok := hashNormalizedSQL(rawSQL); ok {
+		r.recordQuery(stmtStatsKey{database: database, user: user, queryID: queryID}, rawSQL, 0, dur, rows)
+	}
+}
+
 func (r *stmtStatsRegistry) recordAndGet(database, user, rawSQL string, dur time.Duration, rows int64) (*stmtStatsTable, *stmtStatsEntry) {
 	return r.recordAndGetShard(database, user, rawSQL, 0, dur, rows)
 }
@@ -297,8 +308,10 @@ func (r *stmtStatsRegistry) recordAndGetShard(database, user, rawSQL string, sha
 	if !ok {
 		return nil, nil
 	}
-	key := stmtStatsKey{database: database, user: user, queryID: queryID}
+	return r.recordQuery(stmtStatsKey{database: database, user: user, queryID: queryID}, rawSQL, shardIdx, dur, rows)
+}
 
+func (r *stmtStatsRegistry) recordQuery(key stmtStatsKey, rawSQL string, shardIdx uint64, dur time.Duration, rows int64) (*stmtStatsTable, *stmtStatsEntry) {
 	// Lock-free, zero-allocation fast path for known statement fingerprints
 	// regardless of SQL length.
 	if tbl := r.table.Load(); tbl != nil {

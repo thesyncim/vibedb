@@ -81,6 +81,9 @@ type txTable struct {
 	incarnation     *table
 	snapshot        *durable.Snapshot
 	refreshSnapshot *durable.Snapshot
+	// idleSnapshot is a closed snapshot kept for its buffers while a live
+	// point cut leaves both snapshots above unused.
+	idleSnapshot    *durable.Snapshot
 	refreshCaptured bool
 	// livePointCut marks a READ COMMITTED single-key mutation cut backed by
 	// lock-free Table.AppendRaw / Table.ContainsKey instead of a materialized
@@ -412,6 +415,7 @@ func resetTableState(
 ) {
 	snapshot := state.snapshot
 	refreshSnapshot := state.refreshSnapshot
+	idleSnapshot := state.idleSnapshot
 	writes := state.writes
 	reusable := writes.recycle(state.reusable)
 	serialReadOrder := state.serialReadOrder[:0]
@@ -457,6 +461,7 @@ func resetTableState(
 		batchBytes:       layout.batchBytes,
 		snapshot:         snapshot,
 		refreshSnapshot:  refreshSnapshot,
+		idleSnapshot:     idleSnapshot,
 		writes:           writes,
 		serialReadSet:    serialReadSet,
 		serialReadOrder:  serialReadOrder,
@@ -657,6 +662,7 @@ func (t *tx) refreshStatementCutMode(
 			if layout.incarnation.collection == nil {
 				state.snapshot = nil
 				state.refreshSnapshot = nil
+				state.idleSnapshot = nil
 			}
 			if !t.readOnly {
 				state.conflicts = &layout.incarnation.conflicts
@@ -704,7 +710,7 @@ func (t *tx) refreshStatementCutMode(
 			state.refreshLivePoint = true
 		} else {
 			if state.refreshSnapshot == nil {
-				state.refreshSnapshot = new(durable.Snapshot)
+				state.refreshSnapshot = state.takeIdleSnapshot()
 			}
 			if err := collection.SnapshotInto(state.refreshSnapshot); err != nil {
 				return err
@@ -729,8 +735,10 @@ func (t *tx) refreshStatementCutMode(
 	}
 	for _, state := range t.refreshStates {
 		if state.refreshLivePoint {
-			if state.snapshot != nil && state.refreshSnapshot == nil {
+			if state.refreshSnapshot == nil {
 				state.refreshSnapshot = state.snapshot
+			} else if state.snapshot != nil {
+				state.idleSnapshot = state.snapshot
 			}
 			state.snapshot = nil
 			state.livePointCut = true
@@ -1382,13 +1390,22 @@ func (s *txTable) ensureMaterializedSnapshot() error {
 	if !s.livePointCut || s.snapshot != nil || s.incarnation == nil || s.incarnation.collection == nil {
 		return nil
 	}
-	snap := new(durable.Snapshot)
+	snap := s.takeIdleSnapshot()
 	if err := s.incarnation.collection.SnapshotInto(snap); err != nil {
+		s.idleSnapshot = snap
 		return err
 	}
 	s.snapshot = snap
 	s.livePointCut = false
 	return nil
+}
+
+func (s *txTable) takeIdleSnapshot() *durable.Snapshot {
+	if snap := s.idleSnapshot; snap != nil {
+		s.idleSnapshot = nil
+		return snap
+	}
+	return new(durable.Snapshot)
 }
 
 func (t *tx) querySource(tableName string) (query.Source, error) {
@@ -1554,18 +1571,7 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 		return dst, false, nil
 	}
 	if s.livePointCut {
-		raw, found, err := s.incarnation.collection.AppendRaw(dst, byteview.Bytes(key))
-		if err != nil || !found || !durable.IsTypedTuple(raw) {
-			return raw, found, err
-		}
-		if vrt := s.incarnation.collection.TypedTupleSchema(); vrt != nil {
-			dec, derr := durable.AppendVRT1AsCanonicalJSON(nil, vrt, raw)
-			if derr != nil {
-				return dst, false, derr
-			}
-			return append(dst[:len(dst)], dec...), true, nil
-		}
-		return raw, true, nil
+		return s.incarnation.collection.AppendDocument(dst, byteview.Bytes(key))
 	}
 	if s.snapshot == nil {
 		return dst, false, nil
@@ -1573,18 +1579,7 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 	if s.incarnation.isColumnar() {
 		return getColumnarRowJSONFromSnapshot(dst, s.snapshot, byteview.Bytes(key))
 	}
-	raw, found, err := s.snapshot.AppendRaw(dst, byteview.Bytes(key))
-	if err != nil || !found || !durable.IsTypedTuple(raw) {
-		return raw, found, err
-	}
-	if vrt := s.snapshot.TypedTupleSchema(); vrt != nil {
-		dec, derr := durable.AppendVRT1AsCanonicalJSON(nil, vrt, raw)
-		if derr != nil {
-			return dst, false, derr
-		}
-		return append(dst[:len(dst)], dec...), true, nil
-	}
-	return raw, true, nil
+	return s.snapshot.AppendDocument(dst, byteview.Bytes(key))
 }
 
 func (s *txTable) contains(key string) (bool, error) {
@@ -3209,6 +3204,18 @@ func hasPendingConflictKey(d *database, tbl *table, key string) bool {
 	}
 	pendingConflictsMu.Unlock()
 	return found
+}
+
+// rlockSettledConflicts takes d.mu for reading after every commit that finished
+// before the call is in its table's conflict clock. Point commits queue their
+// key instead of taking d.mu, so a reader that skips this can miss them.
+func (d *database) rlockSettledConflicts() {
+	if pendingConflictsNonEmpty.Load() {
+		d.mu.Lock()
+		d.drainPendingConflictsLocked()
+		d.mu.Unlock()
+	}
+	d.mu.RLock()
 }
 
 func (d *database) drainPendingConflictsLocked() {

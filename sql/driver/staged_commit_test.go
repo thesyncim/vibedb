@@ -849,7 +849,9 @@ func TestStagedColumnarStreamCrashAfterFirstChunk(t *testing.T) {
 	defer tail.Close()
 	var q strings.Builder
 	q.WriteString("INSERT INTO items (id,kind) VALUES ")
-	for i := range 129 {
+	// One row more than an atomic batch holds makes the insert staged.
+	const rows = defaultSQLMaxBatchDocuments + 1
+	for i := range rows {
 		if i != 0 {
 			q.WriteByte(',')
 		}
@@ -872,10 +874,10 @@ func TestStagedColumnarStreamCrashAfterFirstChunk(t *testing.T) {
 	}
 	recovered := openStagedTestDB(t, image)
 	defer recovered.Close()
-	if got := stagedCount(t, recovered, "SELECT count(*) FROM items"); got != 129 {
+	if got := stagedCount(t, recovered, "SELECT count(*) FROM items"); got != rows {
 		t.Fatalf("recovered %d rows", got)
 	}
-	if got := stagedCount(t, recovered, "SELECT count(*) FROM items WHERE id = 128 AND kind = 'row-128'"); got != 1 {
+	if got := stagedCount(t, recovered, fmt.Sprintf("SELECT count(*) FROM items WHERE id = %d AND kind = 'row-%[1]d'", rows-1)); got != 1 {
 		t.Fatal("missing last row")
 	}
 	if _, err := os.Stat(image + stagedCommitSuffix); !os.IsNotExist(err) {

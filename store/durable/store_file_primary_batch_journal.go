@@ -78,8 +78,16 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 			c.absorbTouchedOnly = true
 		} else if c.canAbsorbAllOverlayIntoBatchCOW() {
 			c.absorbOverlayOnCOW = true
-		} else if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
-			return stagedPrimaryBatch{}, err
+		} else {
+			reason := primaryMaterializationBarrier
+			if c.primaryUnifiedOverlay.ramSplitActive.Load() {
+				// The RAM split lane declined this batch, so the window it
+				// had been extending is out of room.
+				reason = primaryMaterializationPressure
+			}
+			if err := c.materializePrimaryParentsLocked(reason); err != nil {
+				return stagedPrimaryBatch{}, err
+			}
 		}
 	}
 	// Each split strictly grows its tablet and each capacity checkpoint drains the

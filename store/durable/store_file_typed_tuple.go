@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
@@ -75,29 +74,22 @@ type TypedTupleSchema struct {
 	varOffStart   int
 	varDataOff    int
 	stripe        *storeio.VRT1Schema
+	decodeOnly    bool // derived from a table schema; see typedTupleSchemaFromCatalog
 }
-
-var tableTypedTupleSchemas sync.Map // map[*Table]*TypedTupleSchema
 
 // SetTypedTupleSchema attaches an immutable compiled VRT1 schema to c so
 // VRT1-aware read, write, delta-patch, and VRS1-transpose paths operate
 // directly on binary tuples while AppendRaw converts transparently to JSON.
 // Passing nil detaches any previously registered schema.
+//
+// Until the first call the table uses the layout its persisted table schema
+// implies, so a table opened without its SQL catalog, or one replaying its
+// journal, still reads its binary rows. That layout never encodes new ones.
 func (c *Table) SetTypedTupleSchema(schema *TypedTupleSchema) {
 	if c == nil {
 		return
 	}
-	if schema == nil {
-		tableTypedTupleSchemas.Delete(c)
-		if c.primaryUnifiedBuilder != nil {
-			c.primaryUnifiedBuilder.SetAllowVRT1(false)
-		}
-		return
-	}
-	tableTypedTupleSchemas.Store(c, schema)
-	if c.primaryUnifiedBuilder != nil {
-		c.primaryUnifiedBuilder.SetAllowVRT1(true)
-	}
+	c.typedTuples.Store(schema)
 }
 
 // TypedTupleSchema returns the compiled VRT1 schema attached to c, or nil.
@@ -105,10 +97,7 @@ func (c *Table) TypedTupleSchema() *TypedTupleSchema {
 	if c == nil {
 		return nil
 	}
-	if v, ok := tableTypedTupleSchemas.Load(c); ok {
-		return v.(*TypedTupleSchema)
-	}
-	return nil
+	return c.typedTuples.Load()
 }
 
 // FixedInt64PlaneSpec returns the byte-plane coordinates for a fixed 8-byte
@@ -153,6 +142,16 @@ func (s *TypedTupleSchema) ColumnIndexBytes(name []byte) int {
 		}
 	}
 	return -1
+}
+
+// pathColumn returns the column a JSON pointer names, or -1 if it names none.
+// Every column is a top-level scalar with an unescaped name.
+func (s *TypedTupleSchema) pathColumn(path string) int {
+	name, ok := strings.CutPrefix(path, "/")
+	if !ok {
+		return -1
+	}
+	return s.ColumnIndex(name)
 }
 
 // IsTypedTuple reports whether b begins with the canonical 4-byte VRT1 magic
@@ -286,6 +285,30 @@ func AppendVRT1AsCanonicalJSON(dst []byte, schema *TypedTupleSchema, src []byte)
 	return dst, nil
 }
 
+// AppendRowDocument appends one stored row to dst as a JSON document. row must
+// not alias the spare capacity of dst.
+func AppendRowDocument(dst []byte, schema *TypedTupleSchema, row []byte) ([]byte, error) {
+	if IsTypedTuple(row) {
+		return AppendVRT1AsCanonicalJSON(dst, schema, row)
+	}
+	return append(dst, row...), nil
+}
+
+// decodeRowTail rewrites the binary row at buf[start:] as its JSON form. The
+// JSON is written after the row and moved down over it, so buf is the only
+// memory the decode needs.
+func decodeRowTail(buf []byte, start int, schema *TypedTupleSchema) ([]byte, error) {
+	end := len(buf)
+	if !IsTypedTuple(buf[start:]) {
+		return buf, nil
+	}
+	out, err := AppendVRT1AsCanonicalJSON(buf, schema, buf[start:end])
+	if err != nil {
+		return buf[:start], err
+	}
+	return out[:start+copy(out[start:], out[end:])], nil
+}
+
 func appendJSONQuotedBytes(dst, s []byte) []byte {
 	dst = append(dst, '"')
 	start := 0
@@ -415,6 +438,56 @@ func CompileTypedTupleSchema(specs []TypedColumnSpec) (*TypedTupleSchema, error)
 	}, nil
 }
 
+// RowSchema returns the layout of the binary rows of a table that has schema,
+// for code that receives the rows without their file. The layout only decodes.
+// It returns nil when such a table has no binary rows.
+func RowSchema(schema *store.Schema) *TypedTupleSchema {
+	if schema == nil {
+		return nil
+	}
+	layout, _ := typedTupleSchemaFromCatalog(pageCatalogSchema(schema.Definition()))
+	return layout
+}
+
+// typedTupleSchemaFromCatalog rebuilds the row layout of a file's binary rows
+// from its persisted table schema, for readers that hold only the file. The
+// catalog keeps fields in the canonical order the rows were encoded in. A
+// table whose numbers must stay exact never stores binary rows, so a number
+// column of one that does is a float. The table schema alone cannot tell the
+// two apart, so the result refuses to encode. ok is false when no binary layout
+// exists.
+func typedTupleSchemaFromCatalog(schema *storeio.PageCatalogSchema) (*TypedTupleSchema, bool) {
+	if schema == nil {
+		return nil, false
+	}
+	specs := make([]TypedColumnSpec, len(schema.Fields))
+	for i, field := range schema.Fields {
+		name, top := strings.CutPrefix(field.Path, "/")
+		if !top || name == "" || strings.ContainsAny(name, "/~") {
+			return nil, false
+		}
+		specs[i] = TypedColumnSpec{Name: name, NotNull: field.Required}
+		switch store.SchemaType(field.Types) &^ store.SchemaNull {
+		case store.SchemaInteger:
+			specs[i].Kind = TypedColInt64
+		case store.SchemaNumber, store.SchemaNumber | store.SchemaInteger:
+			specs[i].Kind = TypedColFloat64
+		case store.SchemaBool:
+			specs[i].Kind = TypedColBool
+		case store.SchemaString:
+			specs[i].Kind = TypedColText
+		default:
+			return nil, false
+		}
+	}
+	compiled, err := CompileTypedTupleSchema(specs)
+	if err != nil {
+		return nil, false
+	}
+	compiled.decodeOnly = true
+	return compiled, true
+}
+
 // ColumnCount returns the number of columns in the compiled schema.
 func (s *TypedTupleSchema) ColumnCount() int {
 	if s == nil {
@@ -437,6 +510,9 @@ func EncodeTypedTupleInto(dst []byte, schema *TypedTupleSchema, vals []TypedValu
 	if schema == nil || len(vals) != len(schema.cols) {
 		return nil, fmt.Errorf("%w: value count mismatch", ErrTypedTupleSchema)
 	}
+	if schema.decodeOnly {
+		return nil, fmt.Errorf("%w: layout is decode-only", ErrTypedTupleSchema)
+	}
 	varBytes := 0
 	for i := range schema.cols {
 		c := schema.cols[i]
@@ -456,12 +532,7 @@ func EncodeTypedTupleInto(dst []byte, schema *TypedTupleSchema, vals []TypedValu
 	}
 	total := schema.varDataOff + varBytes
 	start := len(dst)
-	if need := start + total; need > cap(dst) {
-		grown := make([]byte, start, need)
-		copy(grown, dst)
-		dst = grown
-	}
-	dst = dst[:start+total]
+	dst = slices.Grow(dst, total)[:start+total]
 	buf := dst[start : start+total]
 
 	buf[0] = typedTupleMagic[0]

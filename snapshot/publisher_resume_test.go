@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/thesyncim/vibedb"
@@ -1221,9 +1222,14 @@ func TestPublisherResumeCrashAcrossColumnarSplit(t *testing.T) {
 	}
 	t.Run("immediate", func(t *testing.T) { resumeAcrossColumnarSplit(t, 0, false) })
 	t.Run("writers-first", func(t *testing.T) { resumeAcrossColumnarSplit(t, 7808, false) })
-	t.Run("second-crash", func(t *testing.T) { resumeAcrossColumnarSplit(t, restartBacklog, true) })
+	// Random padding keeps its size in the packed journal, so the backlog
+	// spills the archive, and passes storeio.MaxImageDelta when it is wide.
+	t.Run("second-crash", func(t *testing.T) {
+		t.Setenv("VIBEDB_SPLIT_PAD", "64")
+		resumeAcrossColumnarSplit(t, restartBacklog, true)
+	})
 	t.Run("large-archive", func(t *testing.T) {
-		t.Setenv("VIBEDB_SPLIT_WIDE", "1")
+		t.Setenv("VIBEDB_SPLIT_PAD", "1408")
 		resumeAcrossColumnarSplit(t, restartBacklog, true)
 	})
 }
@@ -1256,9 +1262,9 @@ func resumeAcrossColumnarSplit(t *testing.T, ahead int, twice bool) {
 	if writer {
 		ahead = restartBacklog
 	}
-	wide := os.Getenv("VIBEDB_SPLIT_WIDE") == "1"
+	pad, _ := strconv.Atoi(os.Getenv("VIBEDB_SPLIT_PAD"))
 	if child && !writer {
-		if wide {
+		if pad != 0 {
 			execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL, pad TEXT) USING columnar")
 		} else {
 			execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
@@ -1268,8 +1274,8 @@ func resumeAcrossColumnarSplit(t *testing.T, ahead int, twice bool) {
 	// Let ordinary writers reuse the previous window before reattachment.
 	if writer || (!child && !twice) {
 		for i := 0; i < ahead; i += 512 {
-			if wide {
-				execSQL(t, db, wideColumnarInsert(4097+i))
+			if pad != 0 {
+				execSQL(t, db, randomPadInsert(4097+i, pad))
 			} else {
 				execSQL(t, db, columnarValues(4097+i, min(512, ahead-i)))
 			}
@@ -1320,7 +1326,7 @@ func resumeAcrossColumnarSplit(t *testing.T, ahead int, twice bool) {
 		if err != nil || len(files) != 1 {
 			t.Fatal("missing recovery file", files, err)
 		}
-		if info, err := os.Stat(files[0]); err != nil || info.Size() <= storeio.SplitArchiveLimit || wide && info.Size() <= int64(storeio.MaxImageDelta) {
+		if info, err := os.Stat(files[0]); err != nil || info.Size() <= storeio.SplitArchiveLimit || pad == 1408 && info.Size() <= int64(storeio.MaxImageDelta) {
 			t.Fatal("expected spilled restart", info, err)
 		}
 		if err = p.Checkpoint(t.Context()); err != nil {

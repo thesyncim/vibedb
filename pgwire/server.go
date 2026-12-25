@@ -980,6 +980,13 @@ func (s *Server) recordStatementStat(database, user, rawSQL string, dur time.Dur
 	s.stmtStats.record(database, user, rawSQL, dur, rows)
 }
 
+func (s *Server) recordBorrowedStatementStat(database, user, rawSQL string, dur time.Duration, rows int64) {
+	if s == nil || s.stmtStats == nil {
+		return
+	}
+	s.stmtStats.recordBorrowed(database, user, rawSQL, dur, rows)
+}
+
 func (s *Server) recordStatementStatForPrepared(stmt *prepared, database, user string, dur time.Duration, rows int64) {
 	if s == nil || s.stmtStats == nil {
 		return
