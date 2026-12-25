@@ -129,6 +129,9 @@ func (s *Snapshot) FilterProjectedRangeWithIntegerBatch(
 	if s == nil || s.collection == nil || s.state == nil {
 		return ProjectedRangeResult{}, valueScratch, ErrClosed
 	}
+	if s.live != nil {
+		return ProjectedRangeResult{}, valueScratch, nil
+	}
 	if f == nil || f.inner == nil || f.FieldCount() == 0 || visit == nil ||
 		filterCount < 0 || filterCount > f.FieldCount() {
 		return ProjectedRangeResult{}, valueScratch,

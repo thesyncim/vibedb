@@ -123,12 +123,11 @@ func InitPrimaryGraphCursor(
 	return nil
 }
 
-// InitPrimaryGraphCursorLeafAt initializes an unbounded cursor at the first
-// row of the leaf that holds seek, or of the first leaf when seek is empty.
-// Rows of that leaf below seek are still visited, so an overlay-aware scan
-// can merge the leaf's edits from its first rank; every row at or above seek
-// lies in that leaf or a later one.
-func InitPrimaryGraphCursorLeafAt(
+// InitPrimaryGraphCursorFrom initializes an unbounded cursor at the first row
+// at or above seek, or at the first row when seek is empty. Unlike a cursor
+// with a lower bound it can stop inside a leaf, so an overlay-aware scan can
+// merge the leaf's edits.
+func InitPrimaryGraphCursorFrom(
 	dst *PrimaryGraphCursor,
 	cache *PageCache,
 	root PageRef,
@@ -140,7 +139,6 @@ func InitPrimaryGraphCursorLeafAt(
 		return err
 	}
 	dst.lower = nil
-	dst.row = 0
 	return nil
 }
 

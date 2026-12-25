@@ -47,6 +47,9 @@ func (s *Snapshot) SupportsIntegerGroups(f *IntegerGroupFilter) (bool, error) {
 	if s == nil || s.collection == nil || s.state == nil {
 		return false, ErrClosed
 	}
+	if s.live != nil {
+		return false, nil
+	}
 	if f == nil || f.inner == nil {
 		return false, fmt.Errorf("vibedb: nil unified integer group filter")
 	}
@@ -97,6 +100,9 @@ func (s *Snapshot) FilterIntegerGroupsWithScratch(
 ) (FilterIntegerGroupsResult, error) {
 	if s == nil || s.collection == nil || s.state == nil {
 		return FilterIntegerGroupsResult{}, ErrClosed
+	}
+	if s.live != nil {
+		return FilterIntegerGroupsResult{}, ErrLiveSnapshot
 	}
 	if f == nil || f.inner == nil || visit == nil {
 		return FilterIntegerGroupsResult{}, fmt.Errorf("vibedb: nil unified integer group filter")
@@ -163,6 +169,9 @@ func (s *Snapshot) FilterIntegerGroupsBatchWithScratch(
 ) (FilterIntegerGroupsResult, error) {
 	if s == nil || s.collection == nil || s.state == nil {
 		return FilterIntegerGroupsResult{}, ErrClosed
+	}
+	if s.live != nil {
+		return FilterIntegerGroupsResult{}, ErrLiveSnapshot
 	}
 	if f == nil || f.inner == nil || visitBatch == nil {
 		return FilterIntegerGroupsResult{}, fmt.Errorf("vibedb: nil unified integer group filter")

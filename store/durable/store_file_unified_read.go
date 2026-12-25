@@ -167,6 +167,9 @@ func (s *Snapshot) FilterEqCount(f *EqFilter) (FilterEqResult, error) {
 	if s == nil || s.collection == nil || s.state == nil {
 		return FilterEqResult{}, ErrClosed
 	}
+	if s.live != nil {
+		return FilterEqResult{}, ErrLiveSnapshot
+	}
 	if f == nil || f.inner == nil {
 		return FilterEqResult{}, fmt.Errorf("vibedb: nil unified filter")
 	}
@@ -236,6 +239,9 @@ func (s *Snapshot) FilterIntegerOrderCount(
 	if s == nil || s.collection == nil || s.state == nil {
 		return FilterIntegerOrderResult{}, ErrClosed
 	}
+	if s.live != nil {
+		return FilterIntegerOrderResult{}, ErrLiveSnapshot
+	}
 	if f == nil || f.inner == nil {
 		return FilterIntegerOrderResult{}, fmt.Errorf("vibedb: nil unified integer filter")
 	}
@@ -285,6 +291,9 @@ func (s *Snapshot) FilterIntegerIntervalCount(
 	if s == nil || s.collection == nil || s.state == nil {
 		return FilterIntegerIntervalResult{}, ErrClosed
 	}
+	if s.live != nil {
+		return FilterIntegerIntervalResult{}, ErrLiveSnapshot
+	}
 	if f == nil || f.inner == nil {
 		return FilterIntegerIntervalResult{}, fmt.Errorf("vibedb: nil unified integer interval filter")
 	}
@@ -333,6 +342,9 @@ func (s *Snapshot) FilterIntegerExtrema(
 ) (FilterIntegerExtremaResult, error) {
 	if s == nil || s.collection == nil || s.state == nil {
 		return FilterIntegerExtremaResult{}, ErrClosed
+	}
+	if s.live != nil {
+		return FilterIntegerExtremaResult{}, ErrLiveSnapshot
 	}
 	if f == nil || f.inner == nil {
 		return FilterIntegerExtremaResult{}, fmt.Errorf("vibedb: nil unified integer extrema filter")
@@ -414,6 +426,9 @@ func (s *Snapshot) AppendField(
 	}
 	if p == nil {
 		return dst, false, fmt.Errorf("vibedb: nil field probe")
+	}
+	if s.live != nil {
+		return s.appendFieldFallback(dst, p, key)
 	}
 	state := s.state
 	if state.root.PrimaryRoot == (storeio.PageRef{}) ||

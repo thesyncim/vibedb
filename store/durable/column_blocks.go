@@ -57,7 +57,7 @@ type ColumnBlockResult struct{ Rows, Native int }
 // HasDocumentLeaves reports whether VisitColumnBlocks can read the snapshot: a
 // columnar table stores no documents.
 func (s *Snapshot) HasDocumentLeaves() bool {
-	return s != nil && s.collection != nil && !s.collection.isColumnar()
+	return s != nil && s.collection != nil && s.live == nil && !s.collection.isColumnar()
 }
 
 // VisitColumnBlocks reads the primary range [lower, upper) of the snapshot in
@@ -79,6 +79,9 @@ func (s *Snapshot) VisitColumnBlocks(
 ) (ColumnBlockResult, error) {
 	if s == nil || s.collection == nil || s.state == nil {
 		return ColumnBlockResult{}, ErrClosed
+	}
+	if s.live != nil {
+		return ColumnBlockResult{}, ErrLiveSnapshot
 	}
 	if f == nil || f.inner == nil {
 		return ColumnBlockResult{}, fmt.Errorf("vibedb: invalid primary projection filter")
@@ -181,6 +184,9 @@ func (s *Snapshot) VisitVRT1FixedInt64Columns(
 	if s == nil || s.collection == nil || s.state == nil || schema == nil || scratch == nil || len(colIdxs) == 0 {
 		return 0, false, nil
 	}
+	if s.live != nil {
+		return 0, false, nil
+	}
 	if s.collection.isColumnar() {
 		return 0, false, nil
 	}
@@ -241,6 +247,9 @@ type SpanCursor struct {
 func (s *Snapshot) Spans(c *SpanCursor, lower, upper []byte, rows, maxBytes int) error {
 	if s == nil || s.collection == nil || s.state == nil {
 		return ErrClosed
+	}
+	if s.live != nil {
+		return ErrLiveSnapshot
 	}
 	root := &s.state.root
 	c.upper, c.last = upper, append(c.last[:0], lower...)

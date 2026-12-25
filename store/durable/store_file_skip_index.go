@@ -99,6 +99,9 @@ func (s *Snapshot) CompileDataSkippingFilter(
 	if s == nil || s.collection == nil || s.state == nil {
 		return false, ErrClosed
 	}
+	if s.live != nil {
+		return false, nil
+	}
 	if dst == nil || len(s.collection.options.SkipIndexes) == 0 {
 		return false, nil
 	}

@@ -46,10 +46,8 @@ func (c *Table) RangeRawCurrentBuffer(
 }
 
 // RangeFromRawCurrentBuffer is RangeRawCurrentBuffer starting at the first
-// key at or above lower. The graph seeks to the leaf that holds lower, so the
-// rows visited below lower are at most one leaf's; a callback that returns
-// an error at its upper bound stops the scan there. An empty lower scans
-// from the first key.
+// key at or above lower. A callback that returns an error at its upper bound
+// stops the scan there. An empty lower scans from the first key.
 func (c *Table) RangeFromRawCurrentBuffer(
 	lower, scratch []byte,
 	fn func(key, value []byte) error,
@@ -57,12 +55,7 @@ func (c *Table) RangeFromRawCurrentBuffer(
 	if len(lower) == 0 || fn == nil {
 		return c.rangeRawCurrentFrom(nil, scratch, fn)
 	}
-	return c.rangeRawCurrentFrom(lower, scratch, func(key, value []byte) error {
-		if bytes.Compare(key, lower) < 0 {
-			return nil
-		}
-		return fn(key, value)
-	})
+	return c.rangeRawCurrentFrom(lower, scratch, fn)
 }
 
 func (c *Table) rangeRawCurrentFrom(
@@ -129,7 +122,7 @@ func (c *Table) rangeRawCurrentFrom(
 	return c.rangeRawCurrentAt(view, captured, lower, scratch, fn)
 }
 
-// primaryCurrentScanOverlayCapture mirrors the overlay's fixed open-addressed
+// primaryCurrentScanOverlayCapture is an open-addressed copy of the overlay's
 // bucket directory. Each packed word is bucket<<32|head; head zero is empty.
 // Clean scans leave captured nil (zero pool access, zero 16 KiB zero, zero
 // 2,048-slot atomic sweep); dirty scans pool the directory and track written
@@ -159,10 +152,8 @@ func releasePrimaryCurrentScanOverlayCapture(d *primaryCurrentScanOverlayCapture
 func capturePrimaryCurrentScanOverlay(
 	d *primaryCurrentScanOverlayCapture,
 	overlay *primaryUnifiedOverlay,
-	baseGeneration, generation uint64,
 ) (*primaryCurrentScanOverlayCapture, error) {
-	if overlay == nil || generation <= baseGeneration ||
-		!overlay.directoryReady.Load() || overlay.bucketCount.Load() == 0 {
+	if overlay == nil || !overlay.directoryReady.Load() || overlay.bucketCount.Load() == 0 {
 		if d != nil {
 			d.clearDirty()
 		}
@@ -171,7 +162,7 @@ func capturePrimaryCurrentScanOverlay(
 	if d == nil {
 		d = acquirePrimaryCurrentScanOverlayCapture()
 	}
-	if err := d.capture(overlay, baseGeneration, generation); err != nil {
+	if err := d.capture(overlay); err != nil {
 		return d, err
 	}
 	return d, nil
@@ -197,13 +188,13 @@ func (d *primaryCurrentScanOverlayCapture) clearDirty() {
 	d.dirty = false
 }
 
-func (d *primaryCurrentScanOverlayCapture) capture(
-	overlay *primaryUnifiedOverlay,
-	baseGeneration, generation uint64,
-) error {
+// capture copies the head of every leaf's chain of unfolded records. A fold
+// clears the heads of the leaves it folds and no others, so what a chain holds
+// is newer than its leaf even where the root is newer still: a split publishes
+// a root and leaves the other leaves' records waiting.
+func (d *primaryCurrentScanOverlayCapture) capture(overlay *primaryUnifiedOverlay) error {
 	d.clearDirty()
-	if overlay == nil || generation <= baseGeneration ||
-		!overlay.directoryReady.Load() || overlay.bucketCount.Load() == 0 {
+	if overlay == nil || !overlay.directoryReady.Load() || overlay.bucketCount.Load() == 0 {
 		return nil
 	}
 	for index := range overlay.buckets {
@@ -222,11 +213,23 @@ func (d *primaryCurrentScanOverlayCapture) capture(
 		if record.generation == 0 {
 			return storeio.ErrCommonPrimaryLeafCorrupt
 		}
-		d.bucket[index] = uint64(record.bucket)<<32 | uint64(head)
-		d.dirtyMask[index>>6] |= uint64(1) << uint(index&63)
-		d.dirty = true
+		d.insert(storeio.BucketID(record.bucket), head)
 	}
 	return nil
+}
+
+// insert places a chain by the capture's own probe sequence. A leaf's place in
+// the overlay's directory may follow that of a leaf folded since, which the
+// capture leaves out, so copying places would end the probe before it.
+func (d *primaryCurrentScanOverlayCapture) insert(bucket storeio.BucketID, head uint32) {
+	const mask = uint32(primaryUnifiedOverlayBucketTable - 1)
+	slot := primaryUnifiedOverlayBucketHash(bucket) & mask
+	for d.bucket[slot] != 0 {
+		slot = (slot + 1) & mask
+	}
+	d.bucket[slot] = uint64(bucket)<<32 | uint64(head)
+	d.dirtyMask[slot>>6] |= uint64(1) << (slot & 63)
+	d.dirty = true
 }
 
 func (d *primaryCurrentScanOverlayCapture) head(
@@ -265,21 +268,31 @@ func (p *primaryCurrentScanPin) release() {
 	}
 }
 
+// leavesOutsideRoot reports whether some leaf's newest rows are reachable only
+// through the resident router, so that neither the published root nor the
+// overlay's records show them.
+func (c *Table) leavesOutsideRoot() bool {
+	return c.primaryPendingParentsNonEmpty.Load() ||
+		c.primaryUnifiedOverlay != nil && c.primaryUnifiedOverlay.ramSplitActive.Load()
+}
+
 func (c *Table) capturePrimaryCurrentScan(
 	captured *primaryCurrentScanOverlayCapture,
 ) (fileLogicalView, primaryCurrentScanPin, bool, *primaryCurrentScanOverlayCapture, error) {
-	if !c.rcuEpochs.Diverted() && !c.primaryPendingParentsNonEmpty.Load() {
+	if !c.rcuEpochs.Diverted() && !c.leavesOutsideRoot() {
 		if view, epoch, ok := c.enterReadEpoch(); ok {
-			if !c.rcuEpochs.Diverted() && !c.primaryPendingParentsNonEmpty.Load() &&
+			if !c.leavesOutsideRoot() &&
 				view.state.root.PrimaryRoot != (storeio.PageRef{}) {
 				var err error
 				captured, err = capturePrimaryCurrentScanOverlay(
 					captured,
 					c.primaryUnifiedOverlay,
-					view.state.root.PrimaryRoot.Generation,
-					view.generation,
 				)
-				if err == nil {
+				// A fold clears the heads it folds inside a reader fence that
+				// also publishes a new state. If neither shows up after the
+				// copy, no fold came between the view and the heads.
+				if err == nil && !c.rcuEpochs.Diverted() &&
+					c.state.Load() == view.state {
 					return view, primaryCurrentScanPin{
 						epoch: epoch, direct: true,
 					}, true, captured, nil
@@ -293,7 +306,7 @@ func (c *Table) capturePrimaryCurrentScan(
 	if c.closed {
 		return fileLogicalView{}, primaryCurrentScanPin{}, false, captured, ErrClosed
 	}
-	if len(c.primaryPendingParents) != 0 {
+	if c.leavesOutsideRoot() {
 		return fileLogicalView{}, primaryCurrentScanPin{}, false, captured, nil
 	}
 	return c.capturePrimaryCurrentScanWriterHeld(captured)
@@ -346,8 +359,6 @@ func (c *Table) capturePrimaryCurrentScanWriterHeld(
 		captured, err = capturePrimaryCurrentScanOverlay(
 			captured,
 			c.primaryUnifiedOverlay,
-			state.root.PrimaryRoot.Generation,
-			view.generation,
 		)
 		if err != nil {
 			epoch.Exit()
@@ -380,8 +391,6 @@ func (c *Table) capturePrimaryCurrentScanWriterHeld(
 	captured, err = capturePrimaryCurrentScanOverlay(
 		captured,
 		c.primaryUnifiedOverlay,
-		state.root.PrimaryRoot.Generation,
-		view.generation,
 	)
 	if err != nil {
 		lease.Release()
@@ -410,9 +419,9 @@ func releaseCompactPrimaryScanBundle(b *compactPrimaryScanBundle) {
 }
 
 // rangeRawCurrentAt visits the captured cut in key order. A non-empty seek
-// starts at the first row of the leaf that holds seek instead of the first
-// leaf; every overlay record of that leaf or a later one is still merged, and
-// the row-count certificate, which needs the whole table, is skipped.
+// starts at the first key at or above it; every overlay record from there on is
+// still merged, and the row-count certificate, which needs the whole table, is
+// skipped. A visitor that returns errCurrentScanStop gets it back unwrapped.
 func (c *Table) rangeRawCurrentAt(
 	view fileLogicalView,
 	captured *primaryCurrentScanOverlayCapture,
@@ -436,7 +445,7 @@ func (c *Table) rangeRawCurrentAt(
 	defer releaseCompactPrimaryScanBundle(bundle)
 	decoder := &bundle.decoder
 	fast := &bundle.fast
-	if err := storeio.InitPrimaryGraphCursorLeafAt(
+	if err := storeio.InitPrimaryGraphCursorFrom(
 		&cursor, c.cache, state.root.PrimaryRoot,
 		catalogBounds, bounds, seek,
 	); err != nil {
@@ -444,11 +453,14 @@ func (c *Table) rangeRawCurrentAt(
 	}
 	bounded := len(seek) != 0
 	defer cursor.Close()
-	if view.generation == state.root.PrimaryRoot.Generation {
+	if captured == nil || !captured.dirty {
 		cursor.AdoptSpliceScratch(scratch)
 		for {
 			key, ref, err := cursor.VisitInlineFast(decoder, fast, fn)
 			scratch = cursor.ReleaseSpliceScratch()
+			if err == errCurrentScanStop {
+				return scratch, err
+			}
 			if err != nil {
 				return scratch, fmt.Errorf("current rooted scan: %w", err)
 			}
@@ -498,6 +510,9 @@ func (c *Table) rangeRawCurrentAt(
 			scratch, err = c.visitRangeRawCurrentBaseUntilFast(
 				&cursor, decoder, fast, leaf.Len(), scratch, bounds, fn,
 			)
+			if err == errCurrentScanStop {
+				return scratch, err
+			}
 			if err != nil {
 				return scratch, fmt.Errorf(
 					"current scan clean bucket=%d limit=%d: %w",
@@ -515,9 +530,7 @@ func (c *Table) rangeRawCurrentAt(
 		indexes := indexStack[:0]
 		if overlay != nil {
 			indexes, err = overlay.appendLatestBucketRecordsFromHead(
-				indexes, bucket, head,
-				state.root.PrimaryRoot.Generation,
-				view.generation,
+				indexes, bucket, head, 0, view.generation,
 			)
 			if err != nil {
 				return scratch, fmt.Errorf(
@@ -554,6 +567,9 @@ func (c *Table) rangeRawCurrentAt(
 				)
 			}
 			previousKey = key
+			if bounded && bytes.Compare(key, seek) < 0 {
+				continue
+			}
 
 			rank, matchesBase := leaf.FindKey(key)
 			if matchesBase && leaf.Len() <= storeio.CommonPrimaryLeafWideSlots {
@@ -608,6 +624,9 @@ func (c *Table) rangeRawCurrentAt(
 			scratch, err = c.visitRangeRawCurrentBaseUntilFast(
 				&cursor, decoder, fast, rank, scratch, bounds, fn,
 			)
+			if err == errCurrentScanStop {
+				return scratch, err
+			}
 			if err != nil {
 				return scratch, fmt.Errorf(
 					"current scan base bucket=%d limit=%d: %w",
@@ -641,6 +660,9 @@ func (c *Table) rangeRawCurrentAt(
 		scratch, err = c.visitRangeRawCurrentBaseUntilFast(
 			&cursor, decoder, fast, leaf.Len(), scratch, bounds, fn,
 		)
+		if err == errCurrentScanStop {
+			return scratch, err
+		}
 		if err != nil {
 			return scratch, fmt.Errorf(
 				"current scan tail bucket=%d limit=%d: %w",
@@ -942,6 +964,11 @@ func (s *Snapshot) RangeBoundsKeysBuffer(
 		)
 		return err
 	}
+	if s.live != nil {
+		scratch, err := s.rangeLive(lower, upper, nil, s.overflowScanValue, true, fn)
+		s.overflowScanValue = scratch
+		return err
+	}
 	state := s.state
 	var cursor storeio.PrimaryGraphCursor
 	err := storeio.InitPrimaryGraphCursor(
@@ -1030,6 +1057,9 @@ func (s *Snapshot) rangePrimaryGraphBuffer(
 		return s.collection.rangeColumnarPrimaryGraphBuffer(
 			s.state, s.state.root.Generation, lower, upper, prefix, scratch, fn,
 		)
+	}
+	if s.live != nil {
+		return s.rangeLive(lower, upper, prefix, scratch, false, fn)
 	}
 	state := s.state
 	catalogBounds := storeio.GlobalTabletCatalogBounds{
@@ -1359,8 +1389,14 @@ func (s *Snapshot) rangePrimaryMasks(
 				}
 			}
 		}
-		if state.root.Generation > state.root.PrimaryRoot.Generation &&
-			s.collection.primaryUnifiedOverlay.pendingBucket(group.bucket) {
+		var overlaid bool
+		if s.live != nil {
+			overlaid = s.live.captured.head(group.bucket) != 0
+		} else {
+			overlaid = state.root.Generation > state.root.PrimaryRoot.Generation &&
+				s.collection.primaryUnifiedOverlay.pendingBucket(group.bucket)
+		}
+		if overlaid {
 			scratch, err = s.rangePrimaryOverlayMaskedLeaf(
 				header, payload, group.bucket, bounds, group.selected,
 				lower, upper, lowerExclusive, scratch, fn,
@@ -1411,11 +1447,12 @@ func (s *Snapshot) rangePrimaryMasks(
 	return scratch, nil
 }
 
-// rangePrimaryOverlayMaskedLeaf merges one snapshot generation's row-overlay
-// records with its immutable compact base in lexical order. The generation
-// bound is essential: the shared overlay may already contain records from a
-// newer publication, but an older snapshot must consume only records visible at
-// its own cut.
+// rangePrimaryOverlayMaskedLeaf visits the selected rows of one leaf that has
+// rows waiting in the overlay, in key order. Only selected rows are decoded. An
+// overlay record owns its slot: the leaf's row there is an older version of the
+// same row, or a row deleted before the slot was reused. The generation bound
+// is essential: the shared overlay may already hold records of a newer
+// publication than this snapshot's cut.
 func (s *Snapshot) rangePrimaryOverlayMaskedLeaf(
 	header storeio.PageHeader,
 	payload []byte,
@@ -1430,113 +1467,98 @@ func (s *Snapshot) rangePrimaryOverlayMaskedLeaf(
 	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
 		header, payload, s.state.root.StoreID, bucket,
 	)
-	if !ok {
-		return scratch, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	if stripe.Len() > storeio.CommonPrimaryLeafWideSlots {
+	if !ok || stripe.Len() > storeio.CommonPrimaryLeafWideSlots {
 		return scratch, storeio.ErrCommonPrimaryLeafCorrupt
 	}
 	overlay := s.collection.primaryUnifiedOverlay
-	var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
-	overlayCount, overlayErr := overlay.latestBucketRecords(
-		&indexes, bucket, s.state.root.Generation,
-	)
-	if overlayErr != nil {
-		return scratch, overlayErr
+	var buffer [storeio.CommonPrimaryLeafWideSlots]uint16
+	var records []uint16
+	var err error
+	if s.live != nil {
+		records, err = overlay.appendLatestBucketRecordsUnorderedFromHead(
+			buffer[:0], bucket, s.live.captured.head(bucket),
+			0, s.state.root.Generation,
+		)
+	} else {
+		records, err = overlay.appendLatestBucketRecordsUnordered(
+			buffer[:0], bucket, s.state.root.Generation,
+		)
 	}
-	emit := func(
-		slot uint8, key, raw []byte,
-	) error {
-		quadrant := slot >> 6
-		if selected[quadrant]&(uint64(1)<<uint(slot&63)) == 0 {
-			return nil
+	if err != nil {
+		return scratch, err
+	}
+	fromLeaf, puts := selected, 0
+	for _, index := range records {
+		record := &overlay.records[index]
+		bit := uint64(1) << (record.slot & 63)
+		fromLeaf[record.slot>>6] &^= bit
+		if record.kind == primaryUnifiedOverlayPut && selected[record.slot>>6]&bit != 0 {
+			records[puts] = index
+			puts++
 		}
-		if !rawKeyWithinBounds(key, lower, upper, lowerExclusive) {
-			return nil
-		}
+	}
+	if puts, err = overlay.sortLatestBucketRecordsSlice(records[:puts]); err != nil {
+		return scratch, err
+	}
+	records = records[:puts]
+	emit := func(slot uint8, key, value []byte) error {
 		return fn(store.Location{
-			Chunk: uint32(bucket)<<2 | uint32(quadrant),
+			Chunk: uint32(bucket)<<2 | uint32(slot>>6),
 			Slot:  slot & 63,
-		}, key, raw)
+		}, key, value)
 	}
-
-	baseRank, overlayAt := 0, 0
-	var keyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
-	for baseRank < stripe.Len() || overlayAt < overlayCount {
-		var baseKey, baseValue []byte
-		if baseRank < stripe.Len() {
-			var keyOK, valueOK, overflow bool
-			baseKey, keyOK = stripe.AppendKey(keyScratch[:0], baseRank)
-			baseValue, overflow, valueOK = stripe.AppendRawValue(scratch[:0], baseRank)
-			if !keyOK || !valueOK {
-				return scratch, storeio.ErrCommonPrimaryLeafCorrupt
+	// waiting visits the overlay's rows below key, or all of them when key is
+	// nil.
+	waiting := func(key []byte) error {
+		for len(records) != 0 {
+			record := &overlay.records[records[0]]
+			keyEnd := record.keyOffset + uint32(record.keyLen)
+			valueEnd := record.valueOff + record.valueLen
+			if record.valueLen == 0 || keyEnd > uint32(len(overlay.arena)) ||
+				valueEnd > uint32(len(overlay.arena)) {
+				return storeio.ErrCommonPrimaryLeafCorrupt
 			}
-			scratch = baseValue
-			if overflow && rawKeyWithinBounds(
-				baseKey, lower, upper, lowerExclusive,
-			) {
-				resolved, resolveErr := s.collection.appendPrimaryOverflowValue(
+			rowKey := overlay.arena[record.keyOffset:keyEnd:keyEnd]
+			if key != nil && bytes.Compare(rowKey, key) >= 0 {
+				return nil
+			}
+			records = records[1:]
+			if !rawKeyWithinBounds(rowKey, lower, upper, lowerExclusive) {
+				continue
+			}
+			if err := emit(record.slot, rowKey, overlay.arena[record.valueOff:valueEnd:valueEnd]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	scratch, err = stripe.VisitSelectedPostingRows(
+		fromLeaf, scratch,
+		func(slot uint8, key, value []byte, overflow bool) error {
+			if err := waiting(key); err != nil {
+				return err
+			}
+			if !rawKeyWithinBounds(key, lower, upper, lowerExclusive) {
+				return nil
+			}
+			if overflow {
+				resolved, err := s.collection.appendPrimaryOverflowValue(
 					s.overflowScanValue[:0],
-					storeio.DecodePrimaryOverflowRef(baseValue), bounds,
+					storeio.DecodePrimaryOverflowRef(value), bounds,
 				)
-				if resolveErr != nil {
-					return scratch, resolveErr
+				if err != nil {
+					return err
 				}
 				s.overflowScanValue = resolved
-				baseValue = resolved
+				value = resolved
 			}
-		}
-		var record *primaryUnifiedOverlayRecord
-		var overlayKey []byte
-		if overlayAt < overlayCount {
-			record = &overlay.records[indexes[overlayAt]]
-			keyEnd := record.keyOffset + uint32(record.keyLen)
-			if keyEnd > uint32(len(overlay.arena)) {
-				return scratch, storeio.ErrCommonPrimaryLeafCorrupt
-			}
-			overlayKey = overlay.arena[record.keyOffset:keyEnd:keyEnd]
-		}
-		order := 0
-		switch {
-		case baseRank >= stripe.Len():
-			order = 1
-		case overlayAt >= overlayCount:
-			order = -1
-		default:
-			order = bytes.Compare(baseKey, overlayKey)
-		}
-		if order < 0 {
-			slot, slotOK := stripe.PostingSlot(baseRank)
-			if !slotOK {
-				return scratch, storeio.ErrCommonPrimaryLeafCorrupt
-			}
-			if err := emit(slot, baseKey, baseValue); err != nil {
-				return scratch, err
-			}
-			baseRank++
-			continue
-		}
-		if record.kind == primaryUnifiedOverlayPut {
-			valueEnd := record.valueOff + record.valueLen
-			if record.valueLen == 0 ||
-				valueEnd > uint32(len(overlay.arena)) {
-				return scratch, storeio.ErrCommonPrimaryLeafCorrupt
-			}
-			if err := emit(
-				record.slot, overlayKey,
-				overlay.arena[record.valueOff:valueEnd:valueEnd],
-			); err != nil {
-				return scratch, err
-			}
-		} else if record.kind != primaryUnifiedOverlayDelete {
-			return scratch, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		overlayAt++
-		if order == 0 {
-			baseRank++
-		}
+			return emit(slot, key, value)
+		},
+	)
+	if err != nil {
+		return scratch, err
 	}
-	return scratch, nil
+	return scratch, waiting(nil)
 }
 
 func rawKeyWithinBounds(key, lower, upper []byte, lowerExclusive bool) bool {

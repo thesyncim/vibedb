@@ -298,6 +298,9 @@ func (p *tinSnapshotPin) live() bool {
 // lives until the snapshot closes; a closed snapshot reports ErrClosed. A
 // pinned snapshot resolves without tinMu.
 func (c *Table) tinPin(snap *Snapshot) (*tinSnapshotPin, error) {
+	if snap.live != nil {
+		return nil, ErrLiveSnapshot
+	}
 	if p := snap.tinPin.Load(); p != nil {
 		return p, nil
 	}

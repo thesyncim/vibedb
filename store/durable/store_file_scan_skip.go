@@ -17,6 +17,9 @@ func (s *Snapshot) RangeDataSkippingRawBuffer(
 	if s == nil || s.collection == nil || s.state == nil {
 		return scratch, ErrClosed
 	}
+	if s.live != nil {
+		return s.RangeRawBuffer(scratch, fn)
+	}
 	if filter == nil || filter.count == 0 {
 		return s.RangeRawBuffer(scratch, fn)
 	}

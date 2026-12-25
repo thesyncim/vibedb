@@ -99,6 +99,9 @@ func (s *Snapshot) ExecuteLateMat(
 	if s == nil || s.collection == nil || s.state == nil {
 		return DurableLateMatResult{}, ErrClosed
 	}
+	if s.live != nil {
+		return DurableLateMatResult{}, nil
+	}
 	if query == nil || sc == nil {
 		return DurableLateMatResult{Handled: false}, nil
 	}
@@ -259,6 +262,9 @@ func (s *Snapshot) ExecuteLateMatAgg(
 ) (DurableLateMatResult, error) {
 	if s == nil || s.collection == nil || s.state == nil {
 		return DurableLateMatResult{}, ErrClosed
+	}
+	if s.live != nil {
+		return DurableLateMatResult{}, nil
 	}
 	if sc == nil || len(specs) != len(acc) || len(specs) > 32 {
 		return DurableLateMatResult{Handled: false}, nil
@@ -446,6 +452,9 @@ func (s *Snapshot) ExecuteLateMatGroupBy(
 ) ([]storeio.LeafGroupRow, DurableLateMatResult, error) {
 	if s == nil || s.collection == nil || s.state == nil {
 		return nil, DurableLateMatResult{}, ErrClosed
+	}
+	if s.live != nil {
+		return nil, DurableLateMatResult{}, nil
 	}
 	if gs == nil || len(specs) > storeio.MaxLateMatGroupAggs {
 		return nil, DurableLateMatResult{Handled: false}, nil

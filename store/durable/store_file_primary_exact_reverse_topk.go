@@ -96,6 +96,9 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 	if s == nil || s.collection == nil || s.state == nil {
 		return OrderedTopKResult{}, ErrClosed
 	}
+	if s.live != nil {
+		return OrderedTopKResult{}, nil
+	}
 	if sc == nil || orderCols <= 0 || len(prefix) == 0 || len(projKeys) == 0 || need <= 0 || onRow == nil {
 		return OrderedTopKResult{}, nil
 	}

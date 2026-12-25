@@ -32,6 +32,9 @@ func (s *Snapshot) VisitMasksProjectedBounds(
 	if s == nil || s.collection == nil || s.state == nil {
 		return rawScratch, ErrClosed
 	}
+	if s.live != nil {
+		return s.RangeMasksBoundsRawBuffer(masks, lower, upper, rawScratch, lowerExclusive, onRaw)
+	}
 	if len(masks) == 0 || (len(lower) != 0 && len(upper) != 0 && bytes.Compare(lower, upper) >= 0) {
 		return rawScratch, nil
 	}
