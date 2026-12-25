@@ -707,6 +707,10 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	if errors.As(err, &invalidText) {
 		return newError(sqlstateInvalidTextRepresentation, invalidText.Msg)
 	}
+	var invalidParameter *sqlast.InvalidParameterError
+	if errors.As(err, &invalidParameter) {
+		return newError(sqlstateInvalidParameterValue, invalidParameter.Msg)
+	}
 	var undefinedType *sqlast.UndefinedTypeError
 	if errors.As(err, &undefinedType) {
 		return newError(sqlstateUndefinedObject, undefinedType.Msg).

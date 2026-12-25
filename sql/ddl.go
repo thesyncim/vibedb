@@ -7,49 +7,20 @@ import "strings"
 //
 // # The type vocabulary is JSON's
 //
-// SQL's type system is a tower of widths and precisions — INT, BIGINT,
-// SMALLINT, NUMERIC(10,2), VARCHAR(255) — and none of those distinctions exists
-// underneath this engine. A stored number is compared by exact decimal value
-// (query/scalar.go), deliberately, so that 9007199254740992 and
-// 9007199254740993 stay distinct and nothing routes through float64 on its way
-// to a comparison. Declaring one column INT and another BIGINT would therefore
-// declare a difference the storage, the index, the comparison, and the
-// aggregate all refuse to make.
-//
-// So the vocabulary is the JSON scalar domain the engine has:
+// A column has a JSON type and, for a type PostgreSQL gives assignment rules,
+// the recorded SQL type (ColumnDef.SQLType). The JSON type is one of
 //
 //	NULL  BOOL  NUMBER  INTEGER  STRING  OBJECT  ARRAY
 //
-// INTEGER is in the list because the store's own schema has it — it is the
-// subset of NUMBER written without a fraction or an exponent — and leaving it
-// out would make a real constraint unreachable from SQL.
+// INTEGER is the subset of NUMBER written without a fraction or an exponent. A
+// stored number is compared by exact decimal value (query/scalar.go), so
+// 9007199254740992 and 9007199254740993 stay distinct.
 //
-// # Aliases, and the one place an alias would have been a lie
-//
-// Common SQL spellings whose only relevant promise is a JSON value category
-// are accepted as aliases: TEXT, unparameterized VARCHAR, and CLOB are STRING;
-// INT, BIGINT, SMALLINT, and TINYINT are INTEGER; FLOAT, REAL, DOUBLE, DECIMAL,
-// and NUMERIC are NUMBER; BOOLEAN is BOOL; JSON is ANY. These aliases select a
-// JSON kind only; this dialect does not import another database's width,
-// precision, or storage representation.
-//
-// Spellings that promise behavior beyond a JSON kind are refused rather than
-// weakened silently. SERIAL would create a sequence-backed default; MONEY has
-// fixed-scale currency behavior; bare CHAR/CHARACTER/NCHAR are fixed-width;
-// RECORD and STRUCT imply a declared composite shape. None of those semantics
-// exists here.
-//
-// A parenthesised precision is refused rather than accepted and ignored.
-// VARCHAR(255) means something everywhere it is written, and a dialect that
-// took the word and dropped the 255 would be storing a promise it does not
-// keep — the first 256-byte string would prove it. Refusing costs the paster
-// one edit and tells them exactly what was dropped; accepting costs them a
-// constraint they believe they have.
-//
-// Date/time, UUID, BYTEA, network, and XML names are accepted as STRING
-// aliases: the column holds a JSON string that is never validated as such a
-// value. Types with no mapping at all are refused by name: BLOB, ENUM,
-// RECORD, GEOMETRY, and the rest (see refusedTypeReason).
+// The SQL type decides how a write assigns a value: the integer widths, the
+// date and time types, UUID, BYTEA, VECTOR(n), VARCHAR(n), CHAR(n), NUMERIC and
+// NUMERIC(p,s) convert and check it as PostgreSQL does. TEXT, VARCHAR without a
+// length and CLOB are plain STRING. Types with no mapping are refused by name:
+// BLOB, ENUM, RECORD, GEOMETRY, and the rest (see refusedTypeReason).
 
 // A JSONType is a set of JSON types one column may hold. The values are a bit
 // set so a column may accept several — which is how NULL is spelled: a column

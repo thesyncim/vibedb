@@ -91,8 +91,8 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 		if f.Identity != "" || f.GeneratedExpr != "" || f.DefaultSQL != "" || f.ExactNumeric {
 			return nil, false, nil
 		}
-		width, _ := classifyTypedSQLType(f.SQLType)
-		if f.SQLType != "" && width < typedInt2 {
+		width, limit := classifyTypedSQLType(f.SQLType)
+		if f.SQLType != "" && width < typedInt2 && width != typedVarchar {
 			return nil, false, nil
 		}
 		inIdx, present := seen[fName]
@@ -104,6 +104,8 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 		if width >= typedInt2 {
 			bits := width.integerBits()
 			lo, hi = int64(-1)<<(bits-1), int64(1)<<(bits-1)-1
+		} else if width == typedVarchar {
+			hi = int64(limit)
 		}
 		isPK := f.Path == tbl.meta.PrimaryKey
 		var isText, isTextPK bool
@@ -204,6 +206,15 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 	}, true, nil
 }
 
+// cutText reads the column's text in row and enforces its VARCHAR(n).
+func (mc *memoryBulkCol) cutText(cb *CopyColumnBatch, row int) ([]byte, error) {
+	raw := cb.BytesAt(row)
+	if int64(len(raw)) <= mc.hi {
+		return raw, nil
+	}
+	return cutText(&typedColumn{key: mc.name, kind: typedVarchar, dim: int(mc.hi)}, raw)
+}
+
 // WriteBatch appends one column-major batch into the owning tempTable.
 // All constraint checks are applied atomically for the batch: on any error the
 // table is rewound to its pre-batch state.
@@ -274,7 +285,10 @@ func (w *MemoryCopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) erro
 	for r := range rows {
 		at := prevCount + r
 		if d.keys != nil {
-			raw := pkBatch.BytesAt(r)
+			raw, err := pkCol.cutText(pkBatch, r)
+			if err != nil {
+				return err
+			}
 			if !utf8.Valid(raw) {
 				return fmt.Errorf("invalid byte sequence for encoding \"UTF8\"")
 			}
@@ -327,7 +341,10 @@ func (w *MemoryCopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) erro
 			f := &d.fields[i]
 			cb := &cols[mc.inputIdx]
 			if mc.isText {
-				raw := cb.BytesAt(r)
+				raw, err := mc.cutText(cb, r)
+				if err != nil {
+					return err
+				}
 				if !utf8.Valid(raw) {
 					return fmt.Errorf("invalid byte sequence for encoding \"UTF8\"")
 				}
@@ -424,7 +441,10 @@ func (w *MemoryCopyBulkWriter) writeBatchRows(cols []CopyColumnBatch, rows int) 
 		pkMC := &w.cols[pkIdx]
 		pkCB := &cols[pkMC.inputIdx]
 		if pkMC.isTextPK {
-			raw := pkCB.BytesAt(r)
+			raw, err := pkMC.cutText(pkCB, r)
+			if err != nil {
+				return err
+			}
 			if !utf8.Valid(raw) {
 				return fmt.Errorf("invalid byte sequence for encoding \"UTF8\"")
 			}
@@ -449,7 +469,10 @@ func (w *MemoryCopyBulkWriter) writeBatchRows(cols []CopyColumnBatch, rows int) 
 			cb := &cols[mc.inputIdx]
 			doc = append(doc, mc.prefix...)
 			if mc.isText {
-				raw := cb.BytesAt(r)
+				raw, err := mc.cutText(cb, r)
+				if err != nil {
+					return err
+				}
 				if !utf8.Valid(raw) {
 					return fmt.Errorf("invalid byte sequence for encoding \"UTF8\"")
 				}

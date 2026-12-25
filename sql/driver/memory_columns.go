@@ -31,7 +31,8 @@ type memoryField struct {
 	pages  []integerPage
 	text   *memoryDictionary
 	// lo and hi bound a declared integer width; a value outside defers the
-	// statement to the ordinary writer, which reports 22003.
+	// statement to the ordinary writer, which reports 22003. For VARCHAR(n)
+	// hi is n: a longer text in bytes defers the same way.
 	lo, hi int64
 }
 

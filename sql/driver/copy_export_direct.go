@@ -200,6 +200,9 @@ func resolveCopyExportColKind(f *schemaFieldMeta) (copyExportColKind, bool) {
 			return 0, false
 		}
 	default:
+		if kind, _ := modifiedSQLType(rawSQL); kind == typedVarchar || kind == typedBPChar {
+			return ceText, true
+		}
 		if sqlast.ClassifyTimestampSQLType(rawSQL) == sqlast.TimestampTypeWithTZ {
 			return ceTimestamptz, true
 		}

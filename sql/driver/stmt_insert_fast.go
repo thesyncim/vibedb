@@ -4,6 +4,7 @@ import (
 	"context"
 	sqldriver "database/sql/driver"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +35,7 @@ type simpleInsertDirectPlan struct {
 	nCols      int
 	cols       [simpleInsertMaxCols]string
 	colKinds   [simpleInsertMaxCols]simpleInsertLiteralKind
+	textLimits [simpleInsertMaxCols]int // the n of a VARCHAR(n) column
 	meta       *tableMeta
 	epoch      *catalogLayoutEpoch
 	hasGen     bool
@@ -306,9 +308,14 @@ func compileSimpleInsertDirectPlan(spec *simpleInsertSpec, meta *tableMeta, epoc
 				return simpleInsertDirectPlan{}, false
 			}
 		case simpleInsertLitText:
+			plan.textLimits[matched] = math.MaxInt
 			if f.SQLType != "" && !strings.EqualFold(f.SQLType, "text") &&
 				!strings.EqualFold(f.SQLType, "varchar") {
-				return simpleInsertDirectPlan{}, false
+				kind, limit := classifyTypedSQLType(f.SQLType)
+				if kind != typedVarchar {
+					return simpleInsertDirectPlan{}, false
+				}
+				plan.textLimits[matched] = limit
 			}
 		default:
 			return simpleInsertDirectPlan{}, false
@@ -364,6 +371,9 @@ func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database
 	for si := range spec.nCols {
 		lit := &spec.values[si]
 		if lit.kind == simpleInsertLitText {
+			if len(lit.text) > plan.textLimits[si] {
+				return nil, false, nil
+			}
 			for k := 0; k < len(lit.text); k++ {
 				b := lit.text[k]
 				if b < 0x20 || b == '"' || b == '\\' || b >= 0x80 {

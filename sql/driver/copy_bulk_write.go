@@ -169,7 +169,13 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 				}
 			case CopyColumnBytes:
 				raw := cb.BytesAt(r)
-				if cm.typed.kind == typedNone {
+				if cm.typed.kind == typedVarchar || cm.typed.kind == typedBPChar {
+					var err error
+					if raw, err = cutText(&cm.typed, raw); err != nil {
+						return err
+					}
+				}
+				if cm.typed.kind == typedNone || cm.typed.kind == typedVarchar || cm.typed.kind == typedBPChar {
 					doc = appendJSONStringBytes(doc, raw)
 					if cm.isPK {
 						pkBytes = raw
