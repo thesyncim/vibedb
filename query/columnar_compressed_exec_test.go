@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -787,5 +788,88 @@ func TestDecodeWideStripeChunkWithScratchParityAndZeroAlloc(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("DecodeWideStripeChunkWithScratchInto warm allocs = %.2f, want 0", allocs)
+	}
+}
+
+func TestSingleSnapshotMultiBlockParallelAndSparseOrder(t *testing.T) {
+	dir := t.TempDir()
+	tbl, f := openExecTestTable(t, filepath.Join(dir, "logs_par.vjc"), execTestLogSpecs())
+	defer f.Close()
+	defer tbl.Close()
+
+	const (
+		blockRows = 4096
+		numBlocks = 4
+	)
+	var allKeys [][]byte
+	batches := make([]*columnbatch.Batch, 0, numBlocks)
+	for bi := 0; bi < numBlocks; bi++ {
+		baseTS := int64(1_700_000_000_000) + int64(bi)*10_000_000
+		ks, wb, _ := buildExecLogBlock(blockRows, baseTS, bi, 2, "fatal upstream_timeout shard=09")
+		allKeys = append(allKeys, ks...)
+		b := columnbatch.GetBatch()
+		b.ResetSchema(execTestLogSpecs()...)
+		for r := 0; r < blockRows; r++ {
+			b.Cols[0].AppendInt64(wb.Cols[0].I64[r])
+			b.Cols[1].AppendInt64(wb.Cols[1].I64[r])
+			b.Cols[2].AppendFloat64(wb.Cols[2].F64[r])
+			if wb.Cols[3].IsNull(r) {
+				b.Cols[3].AppendNull()
+			} else {
+				b.Cols[3].AppendBytes(wb.Cols[3].Bytes(r))
+			}
+			b.Cols[4].AppendBytes(wb.Cols[4].Bytes(r))
+		}
+		b.Rows = blockRows
+		batches = append(batches, b)
+	}
+	if err := tbl.PutColumnarBatches(allKeys, batches); err != nil {
+		t.Fatalf("PutColumnarBatches: %v", err)
+	}
+	for _, b := range batches {
+		columnbatch.PutBatch(b)
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	defer snap.Close()
+
+	// Exercise scanWideBlocksParallel with workers=4 over a SINGLE snapshot with 4 blocks.
+	snaps := []*durable.Snapshot{snap}
+	var cScs [4]*CompressedExecScratch
+	for i := range cScs {
+		cScs[i] = &CompressedExecScratch{}
+	}
+	var totalMatched uint64
+	var mu sync.Mutex
+	cs, err := scanWideBlocksParallel(snaps, 4, []CompressedPredicate{
+		{Kind: PredBytesEq, Col: 3, BytesVal: []byte("svc-02")},
+		{Kind: PredBytesLike, Col: 4, Pattern: "%upstream_timeout%"},
+	}, cScs[:], func(_ int, _ int, stripe []byte, sel []uint32, hasSel bool, _ []CompressedPredicate) error {
+		if hasSel && len(sel) > 0 {
+			dst := columnbatch.GetBatch()
+			defer columnbatch.PutBatch(dst)
+			var sc columnbatch.CompressedOpScratch
+			if derr := columnbatch.DecodeSelectedRowsInto(dst, stripe, sel, []int{0, 2, 3, 4}, &sc); derr != nil {
+				return derr
+			}
+			if dst.Rows != len(sel) {
+				return fmt.Errorf("sparse rows=%d want %d", dst.Rows, len(sel))
+			}
+			mu.Lock()
+			totalMatched += uint64(len(sel))
+			mu.Unlock()
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("scanWideBlocksParallel: %v", err)
+	}
+	if cs.BlocksTotal != numBlocks {
+		t.Fatalf("BlocksTotal=%d want %d", cs.BlocksTotal, numBlocks)
+	}
+	if cs.RowsMatched != totalMatched {
+		t.Fatalf("RowsMatched=%d want %d", cs.RowsMatched, totalMatched)
 	}
 }

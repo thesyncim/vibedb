@@ -431,3 +431,127 @@ func decodeALPRow(batch *Batch, col *Column, rows, rowIdx int, data []byte) erro
 	col.Rows = 1
 	return nil
 }
+
+// decodeALPSelectedRows decodes ONLY the strictly ascending row indices in sel
+// from an EncALP payload into col (setting col.Rows = len(sel)).
+// For mode 0 (FOR), each row is unpacked in O(1) bit extraction; for mode 1
+// (DeltaFOR), a streaming integer prefix sum stops at sel[len(sel)-1] with
+// zero full-column float64 conversions or allocations.
+func decodeALPSelectedRows(col *Column, rows int, sel []uint32, nullData []byte, hasNulls bool, data []byte) error {
+	m, err := parseALPMeta(data, rows)
+	if err != nil {
+		return err
+	}
+	n := len(sel)
+	col.resizeF64(n)
+	col.resizeNulls(n)
+	clear(col.Nulls)
+	col.hasNulls = false
+	dst := col.F64
+	if n == 0 {
+		col.Rows = 0
+		return nil
+	}
+
+	excCount := m.excCount
+	excPos := 0
+	nextExc := uint32(0)
+	hasExc := false
+	if excCount > 0 {
+		nextExc = binary.LittleEndian.Uint32(m.excIdx[0:4])
+		hasExc = true
+	}
+	scale := alpPow10[m.exp]
+	fac := alpPow10[m.fac]
+
+	if m.mode == 0 {
+		for i, rU32 := range sel {
+			r := int(rU32)
+			if r >= rows {
+				return ErrBoundsExceeded
+			}
+			if hasNulls {
+				w := binary.LittleEndian.Uint64(nullData[(r>>6)*8 : (r>>6)*8+8])
+				if (w>>uint(r&63))&1 != 0 {
+					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+					col.hasNulls = true
+					dst[i] = 0
+					continue
+				}
+			}
+			if hasExc {
+				// Use two-pointer advance when excPos is close; binary search skips large gaps.
+				for excPos < excCount && nextExc < rU32 {
+					excPos++
+					if excPos < excCount {
+						nextExc = binary.LittleEndian.Uint32(m.excIdx[excPos*4 : excPos*4+4])
+					}
+				}
+				if excPos < excCount && nextExc == rU32 {
+					bitsVal := binary.LittleEndian.Uint64(m.excBits[excPos*8 : excPos*8+8])
+					dst[i] = math.Float64frombits(bitsVal)
+					excPos++
+					if excPos < excCount {
+						nextExc = binary.LittleEndian.Uint32(m.excIdx[excPos*4 : excPos*4+4])
+					}
+					continue
+				}
+			}
+			u := unpackBitWidthAt(m.packed, r, m.bw)
+			dst[i] = float64(int64(uint64(m.minM)+u)) * fac / scale
+		}
+		col.Rows = n
+		return nil
+	}
+
+	// mode == 1 (DeltaFOR): stream integer prefix sum up to sel[n-1], converting
+	// ONLY selected non-null, non-exception mantissas to float64.
+	curRow := 0
+	curM := m.base
+	bw := m.bw
+	minDelta := uint64(m.minDelta)
+	packed := m.packed
+	for i, rU32 := range sel {
+		r := int(rU32)
+		if r >= rows {
+			return ErrBoundsExceeded
+		}
+		if r < curRow {
+			return ErrBoundsExceeded
+		}
+		for curRow < r {
+			u := unpackBitWidthAt(packed, curRow, bw)
+			curM = int64(uint64(curM) + minDelta + u)
+			curRow++
+		}
+		if hasNulls {
+			w := binary.LittleEndian.Uint64(nullData[(r>>6)*8 : (r>>6)*8+8])
+			if (w>>uint(r&63))&1 != 0 {
+				col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+				col.hasNulls = true
+				dst[i] = 0
+				continue
+			}
+		}
+		if hasExc {
+			for excPos < excCount && nextExc < rU32 {
+				excPos++
+				if excPos < excCount {
+					nextExc = binary.LittleEndian.Uint32(m.excIdx[excPos*4 : excPos*4+4])
+				}
+			}
+			if excPos < excCount && nextExc == rU32 {
+				bitsVal := binary.LittleEndian.Uint64(m.excBits[excPos*8 : excPos*8+8])
+				dst[i] = math.Float64frombits(bitsVal)
+				excPos++
+				if excPos < excCount {
+					nextExc = binary.LittleEndian.Uint32(m.excIdx[excPos*4 : excPos*4+4])
+				}
+				continue
+			}
+		}
+		dst[i] = float64(curM) * fac / scale
+	}
+	col.Rows = n
+	return nil
+}

@@ -614,6 +614,419 @@ func TestWideStripeRoundTripAndFailClosed(t *testing.T) {
 	}
 }
 
+func TestMatchEncodedTextLikeRange(t *testing.T) {
+	const rows = 512
+	var b Batch
+	b.ResetSchema(
+		ColSpec{Name: "c_const", Type: TypeBytes},
+		ColSpec{Name: "c_rle", Type: TypeBytes},
+		ColSpec{Name: "c_dict", Type: TypeBytes},
+		ColSpec{Name: "c_fsst", Type: TypeBytes},
+		ColSpec{Name: "c_tpl", Type: TypeBytes},
+	)
+	for i := 0; i < rows; i++ {
+		b.Cols[0].AppendString("constant-needle-val")
+		b.Cols[1].AppendString(fmt.Sprintf("svc-%02d", i/64))
+		b.Cols[2].AppendString(fmt.Sprintf("tag-%02d", i%12))
+		if i == 135 || i == 199 || i == 300 {
+			b.Cols[3].AppendString(fmt.Sprintf("request failed err=upstream_timeout id=%d path=/api/v1/items/%d", i, i*7))
+		} else {
+			b.Cols[3].AppendString(fmt.Sprintf("request completed status=200 id=%d path=/api/v1/orders/%d", i, i*13))
+		}
+		if i%5 == 0 {
+			b.Cols[4].AppendNull()
+		} else if i == 141 || i == 257 {
+			b.Cols[4].AppendString(fmt.Sprintf("ERR code=504 msg=upstream_timeout req=%d", i))
+		} else {
+			b.Cols[4].AppendString(fmt.Sprintf("INFO code=200 msg=ok req=%d", i))
+		}
+	}
+	b.Rows = rows
+	stripe, err := EncodeBatch(nil, &b)
+	if err != nil {
+		t.Fatalf("EncodeBatch: %v", err)
+	}
+	var sc CompressedOpScratch
+	var full, got, want []uint32
+	cases := []struct {
+		col int
+		pat string
+		ci  bool
+		lo  int
+		hi  int
+	}{
+		{0, "%needle%", false, 10, 90},
+		{1, "svc-02%", false, 100, 220},
+		{2, "%-03", false, 50, 180},
+		{3, "%upstream_timeout%", false, 128, 256},
+		{3, "request failed%", false, 128, 256},
+		{3, "%UPSTREAM_TIMEOUT%", true, 128, 305},
+		{3, "%upstream_time_ut%", false, 128, 256},
+		{4, "%upstream_timeout%", false, 100, 260},
+		{4, "ERR%", false, 100, 260},
+		{4, "%INFO%", false, 0, 100},
+		{3, "%upstream_timeout%", false, 200, 200}, // empty range
+	}
+	for _, tc := range cases {
+		var okF, okR bool
+		full, okF, err = MatchEncodedTextLike(stripe, tc.col, tc.pat, tc.ci, full, &sc)
+		if err != nil || !okF {
+			t.Fatalf("full MatchEncodedTextLike(col=%d, pat=%q): ok=%v err=%v", tc.col, tc.pat, okF, err)
+		}
+		want = want[:0]
+		for _, r := range full {
+			if int(r) >= tc.lo && int(r) < tc.hi {
+				want = append(want, r)
+			}
+		}
+		got, okR, err = MatchEncodedTextLikeRange(stripe, tc.col, tc.pat, tc.ci, tc.lo, tc.hi, got, &sc)
+		if err != nil || !okR {
+			t.Fatalf("MatchEncodedTextLikeRange(col=%d, pat=%q, [%d,%d)): ok=%v err=%v", tc.col, tc.pat, tc.lo, tc.hi, okR, err)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("col=%d pat=%q [%d,%d): got=%v want=%v", tc.col, tc.pat, tc.lo, tc.hi, got, want)
+		}
+	}
+	// Warm EncFSST range scan must allocate 0 B/op.
+	allocs := testing.AllocsPerRun(50, func() {
+		got, _, _ = MatchEncodedTextLikeRange(stripe, 3, "%upstream_timeout%", false, 128, 256, got, &sc)
+	})
+	if allocs != 0 {
+		t.Fatalf("MatchEncodedTextLikeRange warm allocs = %.2f, want 0", allocs)
+	}
+}
+
+func TestDecodeSelectedRowsInto(t *testing.T) {
+	const rows = 4096
+	var b Batch
+	b.ResetSchema(
+		ColSpec{Name: "i_dod", Type: TypeInt64},
+		ColSpec{Name: "i_dfor", Type: TypeInt64},
+		ColSpec{Name: "i_rle", Type: TypeInt64},
+		ColSpec{Name: "i_const", Type: TypeInt64},
+		ColSpec{Name: "i_dict", Type: TypeInt64},
+		ColSpec{Name: "f_alp", Type: TypeFloat64},
+		ColSpec{Name: "f_const", Type: TypeFloat64},
+		ColSpec{Name: "b_rle", Type: TypeBool},
+		ColSpec{Name: "s_rle", Type: TypeBytes},
+		ColSpec{Name: "s_fsst", Type: TypeBytes},
+		ColSpec{Name: "s_tpl", Type: TypeBytes},
+		ColSpec{Name: "s_null", Type: TypeBytes},
+	)
+	ts := int64(1_700_000_000_000)
+	for i := 0; i < rows; i++ {
+		ts += 1000 + int64(i%7)
+		b.Cols[0].AppendInt64(ts)
+		b.Cols[1].AppendInt64(1000 + int64((i*37)%5000))
+		b.Cols[2].AppendInt64(int64(i / 256))
+		b.Cols[3].AppendInt64(42)
+		b.Cols[4].AppendInt64(int64((i%8)*100 + 1))
+		if i == 17 || i == 2049 {
+			b.Cols[5].AppendFloat64(math.Copysign(0, -1)) // -0.0 ALP exception
+		} else if i%29 == 0 {
+			b.Cols[5].AppendNull()
+		} else {
+			b.Cols[5].AppendFloat64(1.25 + float64(i%300)*0.25)
+		}
+		b.Cols[6].AppendFloat64(9.5)
+		b.Cols[7].AppendBool((i/128)%2 == 1)
+		b.Cols[8].AppendString(fmt.Sprintf("svc-%02d", i/256))
+		b.Cols[9].AppendString(fmt.Sprintf("request completed status=200 id=%d path=/api/v1/items/%d", i, i%64))
+		if i%17 == 0 {
+			b.Cols[10].AppendNull()
+		} else {
+			b.Cols[10].AppendString(fmt.Sprintf("INFO service=svc-%02d req=%d status=%d", i%16, 10000+i, 200+(i%3)))
+		}
+		b.Cols[11].AppendNull()
+	}
+	b.Rows = rows
+	stripe, err := EncodeBatch(nil, &b)
+	if err != nil {
+		t.Fatalf("EncodeBatch: %v", err)
+	}
+	sel := []uint32{0, 1, 17, 29, 63, 64, 127, 255, 256, 513, 1024, 2049, 4095}
+	proj := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+	dst := GetBatch()
+	defer PutBatch(dst)
+	var sc CompressedOpScratch
+
+	if err := DecodeSelectedRowsInto(dst, stripe, sel, proj, &sc); err != nil {
+		t.Fatalf("DecodeSelectedRowsInto: %v", err)
+	}
+	if dst.Rows != len(sel) {
+		t.Fatalf("dst.Rows=%d want %d", dst.Rows, len(sel))
+	}
+	for i, rU32 := range sel {
+		r := int(rU32)
+		for ci := range proj {
+			gc := &dst.Cols[ci]
+			wc := &b.Cols[ci]
+			if gc.IsNull(i) != wc.IsNull(r) {
+				t.Fatalf("col %d sel[%d]=%d null got=%v want=%v", ci, i, r, gc.IsNull(i), wc.IsNull(r))
+			}
+			if gc.IsNull(i) {
+				continue
+			}
+			switch gc.Type {
+			case TypeInt64, TypeDecimal:
+				if gc.I64[i] != wc.I64[r] {
+					t.Fatalf("col %d sel[%d]=%d got=%d want=%d", ci, i, r, gc.I64[i], wc.I64[r])
+				}
+			case TypeFloat64:
+				if math.Float64bits(gc.F64[i]) != math.Float64bits(wc.F64[r]) {
+					t.Fatalf("col %d sel[%d]=%d got=%v want=%v", ci, i, r, gc.F64[i], wc.F64[r])
+				}
+			case TypeBool:
+				if gc.Bool(i) != wc.Bool(r) {
+					t.Fatalf("col %d sel[%d]=%d got=%v want=%v", ci, i, r, gc.Bool(i), wc.Bool(r))
+				}
+			case TypeBytes:
+				if !bytes.Equal(gc.Bytes(i), wc.Bytes(r)) {
+					t.Fatalf("col %d sel[%d]=%d got=%q want=%q", ci, i, r, gc.Bytes(i), wc.Bytes(r))
+				}
+			}
+		}
+	}
+
+	// Empty selection.
+	if err := DecodeSelectedRowsInto(dst, stripe, nil, proj, &sc); err != nil || dst.Rows != 0 {
+		t.Fatalf("empty sel: rows=%d err=%v", dst.Rows, err)
+	}
+	// Warm sparse decode of non-template columns must allocate 0 B/op.
+	noTplProj := []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11}
+	allocs := testing.AllocsPerRun(50, func() {
+		if err := DecodeSelectedRowsInto(dst, stripe, sel, noTplProj, &sc); err != nil {
+			t.Fatalf("warm DecodeSelectedRowsInto: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("DecodeSelectedRowsInto warm allocs = %.2f, want 0", allocs)
+	}
+}
+
+func TestProbeAndSmallDimJoinSelected(t *testing.T) {
+	const factRows = 2048
+	var dimDictB, dimUniqueB, factB Batch
+	dimDictB.ResetSchema(ColSpec{Name: "name", Type: TypeBytes}, ColSpec{Name: "id", Type: TypeInt64})
+	for i := 0; i < 64; i++ {
+		s := i % 6
+		dimDictB.Cols[0].AppendString(fmt.Sprintf("svc-%02d", s))
+		dimDictB.Cols[1].AppendInt64(int64(s))
+	}
+	dimDictB.Rows = 64
+	dimDictStripe, err := EncodeBatch(nil, &dimDictB)
+	if err != nil {
+		t.Fatalf("EncodeBatch dimDict: %v", err)
+	}
+
+	dimUniqueB.ResetSchema(ColSpec{Name: "name", Type: TypeBytes}, ColSpec{Name: "id", Type: TypeInt64})
+	for i := 0; i < 6; i++ {
+		dimUniqueB.Cols[0].AppendString(fmt.Sprintf("svc-%02d", i))
+		dimUniqueB.Cols[1].AppendInt64(int64(((i*7)%16)*1_000_003 + 17))
+	}
+	dimUniqueB.Cols[0].AppendString("svc-02")
+	dimUniqueB.Cols[1].AppendInt64(int64(((2*7)%16)*1_000_003 + 17))
+	dimUniqueB.Rows = 7
+
+	factB.ResetSchema(ColSpec{Name: "service", Type: TypeBytes}, ColSpec{Name: "svc_id", Type: TypeInt64})
+	for i := 0; i < factRows; i++ {
+		s := i / 128 // RLE runs of 128 rows on service
+		factB.Cols[0].AppendString(fmt.Sprintf("svc-%02d", s))
+		// Interleaved large integers so svc_id uses EncDict (not EncRLE/EncDeltaFOR).
+		idS := (i*5 + s) % 16
+		factB.Cols[1].AppendInt64(int64(((idS*7)%16)*1_000_003 + 17))
+	}
+	factB.Rows = factRows
+	factStripe, err := EncodeBatch(nil, &factB)
+	if err != nil {
+		t.Fatalf("EncodeBatch fact: %v", err)
+	}
+
+	sel := []uint32{5, 130, 260, 300, 390, 900, 1024, 1900}
+	var sc CompressedOpScratch
+	var cm EncodedDictCodeMap
+	var fullPairs, gotPairs, smallPairs []JoinPair
+	ok, err := BuildEncodedDictCodeMap(dimDictStripe, 0, factStripe, 0, &cm, &sc)
+	if err != nil || !ok {
+		t.Fatalf("BuildEncodedDictCodeMap: ok=%v err=%v", ok, err)
+	}
+	fullPairs, ok, err = JoinEncodedDictStripes(dimDictStripe, 0, factStripe, 0, JoinInner, &cm, fullPairs, &sc)
+	if err != nil || !ok {
+		t.Fatalf("JoinEncodedDictStripes: ok=%v err=%v", ok, err)
+	}
+	var wantPairs []JoinPair
+	for _, p := range fullPairs {
+		if slices.Contains(sel, p.ProbeRow) {
+			wantPairs = append(wantPairs, p)
+		}
+	}
+	gotPairs, ok, err = ProbeEncodedDictSelected(dimDictStripe, 0, factStripe, 0, sel, &cm, gotPairs, &sc)
+	if err != nil || !ok {
+		t.Fatalf("ProbeEncodedDictSelected: ok=%v err=%v", ok, err)
+	}
+	if !slices.Equal(gotPairs, wantPairs) {
+		t.Fatalf("ProbeEncodedDictSelected mismatch: got=%v want=%v", gotPairs, wantPairs)
+	}
+	// Build reference pairs for unique-key star-schema dim (including duplicate svc-02).
+	var wantSmall []JoinPair
+	for _, pr := range sel {
+		sv := factB.Cols[0].Bytes(int(pr))
+		for br := 0; br < dimUniqueB.Rows; br++ {
+			if bytes.Equal(sv, dimUniqueB.Cols[0].Bytes(br)) {
+				wantSmall = append(wantSmall, JoinPair{BuildRow: uint32(br), ProbeRow: pr})
+			}
+		}
+	}
+	dimKeys := make([][]byte, dimUniqueB.Rows)
+	dimRows := make([]uint32, dimUniqueB.Rows)
+	for i := 0; i < dimUniqueB.Rows; i++ {
+		dimKeys[i] = dimUniqueB.Cols[0].Bytes(i)
+		dimRows[i] = uint32(i)
+	}
+	smallPairs, ok, err = JoinSmallDimBytesToEncodedFact(factStripe, 0, dimKeys, dimRows, sel, true, smallPairs, &sc)
+	if err != nil || !ok {
+		t.Fatalf("JoinSmallDimBytesToEncodedFact: ok=%v err=%v", ok, err)
+	}
+	if !slices.Equal(smallPairs, wantSmall) {
+		t.Fatalf("JoinSmallDimBytesToEncodedFact mismatch: got=%v want=%v", smallPairs, wantSmall)
+	}
+	// Verify JoinSmallDimInt64ToEncodedFact parity.
+	var wantSmallI64 []JoinPair
+	for _, pr := range sel {
+		iv := factB.Cols[1].I64[int(pr)]
+		for br := 0; br < dimUniqueB.Rows; br++ {
+			if iv == dimUniqueB.Cols[1].I64[br] {
+				wantSmallI64 = append(wantSmallI64, JoinPair{BuildRow: uint32(br), ProbeRow: pr})
+			}
+		}
+	}
+	dimI64 := make([]int64, dimUniqueB.Rows)
+	for i := 0; i < dimUniqueB.Rows; i++ {
+		dimI64[i] = dimUniqueB.Cols[1].I64[i]
+	}
+	smallPairs, ok, err = JoinSmallDimInt64ToEncodedFact(factStripe, 1, dimI64, dimRows, sel, true, smallPairs, &sc)
+	if err != nil || !ok {
+		t.Fatalf("JoinSmallDimInt64ToEncodedFact: ok=%v err=%v", ok, err)
+	}
+	if !slices.Equal(smallPairs, wantSmallI64) {
+		t.Fatalf("JoinSmallDimInt64ToEncodedFact mismatch: got=%v want=%v", smallPairs, wantSmallI64)
+	}
+	// Warm small-dim probe must allocate 0 B/op.
+	allocs := testing.AllocsPerRun(50, func() {
+		smallPairs, _, _ = JoinSmallDimBytesToEncodedFact(factStripe, 0, dimKeys, dimRows, sel, true, smallPairs, &sc)
+	})
+	if allocs != 0 {
+		t.Fatalf("JoinSmallDimBytesToEncodedFact warm allocs = %.2f, want 0", allocs)
+	}
+}
+
+func TestAggregateEncodedTimeBucketDictALPFused(t *testing.T) {
+	const rows = 4096
+	var b Batch
+	b.ResetSchema(
+		ColSpec{Name: "ts", Type: TypeInt64},
+		ColSpec{Name: "svc", Type: TypeBytes},
+		ColSpec{Name: "lat", Type: TypeFloat64},
+	)
+	base := int64(1_700_000_000_000)
+	for i := 0; i < rows; i++ {
+		b.Cols[0].AppendInt64(base + int64(i)*1000)
+		b.Cols[1].AppendString(fmt.Sprintf("svc-%02d", i/256))
+		switch {
+		case i == 10:
+			b.Cols[2].AppendFloat64(math.Copysign(0, -1)) // ALP exception
+		case i == 300:
+			b.Cols[2].AppendFloat64(9999.123456789123) // ALP exception (high max)
+		case i%41 == 0:
+			b.Cols[2].AppendNull()
+		default:
+			b.Cols[2].AppendFloat64(float64(i%500) * 0.25)
+		}
+	}
+	b.Rows = rows
+	stripe, err := EncodeBatch(nil, &b)
+	if err != nil {
+		t.Fatalf("EncodeBatch: %v", err)
+	}
+	// Confirm lat is EncALP.
+	var encs [1]Encoding
+	if err := StripeColEncodings(stripe, []int{2}, encs[:]); err != nil || encs[0] != EncALP {
+		t.Fatalf("expected EncALP on lat, got %v err=%v", encs[0], err)
+	}
+	specs := []TimeBucketAggSpec{
+		{Col: -1, Op: TimeBucketAggCountStar},
+		{Col: 2, Op: TimeBucketAggMin},
+		{Col: 2, Op: TimeBucketAggMax},
+		{Col: 2, Op: TimeBucketAggSum},
+	}
+	type ref struct {
+		cnt int64
+		has bool
+		min float64
+		max float64
+		sum float64
+	}
+	want := make(map[string]*ref)
+	for i := 0; i < rows; i++ {
+		bk := ((b.Cols[0].I64[i]) / 60000) * 60000
+		svc := string(b.Cols[1].Bytes(i))
+		key := fmt.Sprintf("%d|%s", bk, svc)
+		r := want[key]
+		if r == nil {
+			r = &ref{}
+			want[key] = r
+		}
+		r.cnt++
+		if !b.Cols[2].IsNull(i) {
+			f := b.Cols[2].F64[i]
+			r.sum += f
+			if !r.has {
+				r.min, r.max = f, f
+				r.has = true
+			} else {
+				if f < r.min {
+					r.min = f
+				}
+				if f > r.max {
+					r.max = f
+				}
+			}
+		}
+	}
+	var res TimeBucketDictResult
+	var sc CompressedOpScratch
+	ok, err := AggregateEncodedTimeBucketDict(stripe, 0, 60000, true, 1, specs, nil, false, &res, &sc)
+	if err != nil || !ok {
+		t.Fatalf("AggregateEncodedTimeBucketDict: ok=%v err=%v", ok, err)
+	}
+	if len(res.Keys) != len(want) {
+		t.Fatalf("group count got=%d want=%d", len(res.Keys), len(want))
+	}
+	for gi, k := range res.Keys {
+		svc := string(res.GroupArena[res.GroupBytesOff[k.GroupCode] : res.GroupBytesOff[k.GroupCode]+res.GroupBytesLen[k.GroupCode]])
+		w := want[fmt.Sprintf("%d|%s", k.Bucket, svc)]
+		ag := res.Aggs[gi*len(specs):]
+		if ag[0].Count != w.cnt {
+			t.Fatalf("%d|%s count got=%d want=%d", k.Bucket, svc, ag[0].Count, w.cnt)
+		}
+		if ag[1].HasExtreme != w.has || (w.has && ag[1].MinF64 != w.min) {
+			t.Fatalf("%d|%s min got=%v want=%v", k.Bucket, svc, ag[1].MinF64, w.min)
+		}
+		if ag[2].HasExtreme != w.has || (w.has && ag[2].MaxF64 != w.max) {
+			t.Fatalf("%d|%s max got=%v want=%v", k.Bucket, svc, ag[2].MaxF64, w.max)
+		}
+		if w.has && math.Abs(ag[3].SumF64-w.sum) > 1e-6 {
+			t.Fatalf("%d|%s sum got=%v want=%v", k.Bucket, svc, ag[3].SumF64, w.sum)
+		}
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		_, _ = AggregateEncodedTimeBucketDict(stripe, 0, 60000, true, 1, specs, nil, false, &res, &sc)
+	})
+	if allocs != 0 {
+		t.Fatalf("fused ALP TimeBucketDict warm allocs = %.2f, want 0", allocs)
+	}
+}
+
 func BenchmarkNewCodecsVsLZ4(b *testing.B) {
 	rng := rand.New(rand.NewSource(42))
 	const rows = 4096
