@@ -52,7 +52,7 @@ type CondLearnOptions struct {
 	MaxDepth        int       // clamped to [1, 3]; default 3
 }
 
-func (o CondLearnOptions) normalized(nCols int) CondLearnOptions {
+func (o CondLearnOptions) normalized() CondLearnOptions {
 	if o.MinSupport <= 0 {
 		o.MinSupport = 8
 	}
@@ -217,7 +217,7 @@ func LearnCondModelInto(dst *CondModel, cols [][]uint32, cards []uint32, opts Co
 			}
 		}
 	}
-	opts = opts.normalized(mCols)
+	opts = opts.normalized()
 	if cap(dst.Edges) < mCols {
 		dst.Edges = make([]CondEdge, mCols)
 	} else {
@@ -690,9 +690,8 @@ func (m *CondModel) MarshalModelInto(dst []byte) ([]byte, error) {
 	return dst, nil
 }
 
-// OpenCondModel validates and decodes a serialized CMDL frame, rejecting
-// corruption, truncation, cycles, depth > 3, and out-of-bounds arena indices.
-// OpenCondModel validates a CMDL model frame and returns an immutable CondModel.
+// OpenCondModel validates a CMDL model frame (magic, version, CRC32C, cycles,
+// depth > 3, and out-of-bounds arena indices) and returns an immutable CondModel.
 func OpenCondModel(src []byte) (*CondModel, error) {
 	m := &CondModel{}
 	if err := OpenCondModelInto(m, src); err != nil {

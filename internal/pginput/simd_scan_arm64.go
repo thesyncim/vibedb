@@ -8,12 +8,10 @@ import (
 	"unsafe"
 )
 
-var (
-	allBits01Impl               = allBits01NEON
-	allHexASCIIImpl             = allHexASCIINEON
-	findQuoteOrSlashImpl        = findQuoteOrSlashNEON
-	findJSONBOutsideSpecialImpl = findJSONBOutsideSpecialNEON
-)
+func allBits01(s string) bool              { return allBits01NEON(s) }
+func allHexASCII(s string) bool            { return allHexASCIINEON(s) }
+func findQuoteOrSlash(s string) int        { return findQuoteOrSlashNEON(s) }
+func findJSONBOutsideSpecial(s string) int { return findJSONBOutsideSpecialNEON(s) }
 
 func strPtr16(s string, i int) *[16]uint8 {
 	return (*[16]uint8)(unsafe.Add(unsafe.Pointer(unsafe.StringData(s)), i))

@@ -336,8 +336,6 @@ type XCR1Scratch struct {
 	decTmp3 []byte
 	ptDict  []uint32
 	ptModal []uint32
-	ptIntD  []int64
-	ptIntM  []int64
 	ptNull  []byte
 	ptCodes [][]uint32
 	ptDec   XCR1Decoded

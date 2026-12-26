@@ -136,13 +136,6 @@ var alpEncodePool = sync.Pool{
 	New: func() any { return &alpEncodeScratch{} },
 }
 
-func growU32(s []uint32, n int) []uint32 {
-	if cap(s) < n {
-		return make([]uint32, n)
-	}
-	return s[:n]
-}
-
 func growU64(s []uint64, n int) []uint64 {
 	if cap(s) < n {
 		return make([]uint64, n)
@@ -248,24 +241,6 @@ func transposeXORBytes(dst, raw []byte, n int, delta bool) {
 			} else {
 				dst[base+i] = cur ^ prev
 			}
-			prev = cur
-		}
-	}
-}
-
-func untransposeXORBytes(dst, src []byte, n int, delta bool) {
-	for lane := range 8 {
-		base := lane * n
-		prev := src[base]
-		dst[lane] = prev
-		for i := 1; i < n; i++ {
-			var cur byte
-			if delta {
-				cur = prev + src[base+i]
-			} else {
-				cur = prev ^ src[base+i]
-			}
-			dst[i*8+lane] = cur
 			prev = cur
 		}
 	}

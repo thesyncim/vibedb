@@ -194,7 +194,7 @@ func (t *BytesTable) Put(key, val []byte) (replaced bool) {
 	g := grp.ctrl
 	for m := matchH2(g, tag); m != 0; m &= m - 1 {
 		e := &grp.entries[bits.TrailingZeros64(m)>>3]
-		if int(e.keyLen) == kLen && eqArenaBytes(kArena, e.keyOff, e.keyLen, key) {
+		if int(e.keyLen) == kLen && eqArenaBytes(kArena, e.keyOff, key) {
 			if len(val) <= int(e.valLen) {
 				copy(t.valArena[e.valOff:], val)
 				t.valDeadBytes += int(e.valLen) - len(val)
@@ -249,7 +249,7 @@ func (t *BytesTable) Put(key, val []byte) (replaced bool) {
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.keyLen) == kLen && eqArenaBytes(kArena, e.keyOff, e.keyLen, key) {
+			if int(e.keyLen) == kLen && eqArenaBytes(kArena, e.keyOff, key) {
 				if len(val) <= int(e.valLen) {
 					copy(t.valArena[e.valOff:], val)
 					t.valDeadBytes += int(e.valLen) - len(val)
@@ -353,7 +353,7 @@ func (t *BytesTable) PutString(key, val string) (replaced bool) {
 	g := grp.ctrl
 	for m := matchH2(g, tag); m != 0; m &= m - 1 {
 		e := &grp.entries[bits.TrailingZeros64(m)>>3]
-		if int(e.keyLen) == kLen && eqArenaString(kArena, e.keyOff, e.keyLen, key) {
+		if int(e.keyLen) == kLen && eqArenaString(kArena, e.keyOff, key) {
 			if len(val) <= int(e.valLen) {
 				copy(t.valArena[e.valOff:], val)
 				t.valDeadBytes += int(e.valLen) - len(val)
@@ -408,7 +408,7 @@ func (t *BytesTable) PutString(key, val string) (replaced bool) {
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.keyLen) == kLen && eqArenaString(kArena, e.keyOff, e.keyLen, key) {
+			if int(e.keyLen) == kLen && eqArenaString(kArena, e.keyOff, key) {
 				if len(val) <= int(e.valLen) {
 					copy(t.valArena[e.valOff:], val)
 					t.valDeadBytes += int(e.valLen) - len(val)
@@ -492,16 +492,16 @@ func (t *BytesTable) insertUniqueString(h uint64, tag uint8, key, val string) {
 	}
 }
 
-func (t *BytesTable) appendArenaItem(arena *[]byte, reg **memlife.Region, dead *int, compact func(), itemLen int) (uint32, uint32) {
+func (t *BytesTable) appendArenaItem(arena *[]byte, reg **memlife.Region, dead *int, isKey bool, itemLen int) (uint32, uint32) {
 	if uint64(len(*arena))+uint64(itemLen) > math.MaxUint32 {
 		if *dead > 0 {
-			compact()
+			t.compactArena(isKey)
 		}
 		if uint64(len(*arena))+uint64(itemLen) > math.MaxUint32 {
 			panic(ErrArenaOverflow)
 		}
 	} else if len(*arena)+itemLen > cap(*arena) && *dead > len(*arena)/2 && *dead >= minCompactDeadBytes {
-		compact()
+		t.compactArena(isKey)
 	}
 	if t.backend != nil && len(*arena)+itemLen > cap(*arena) {
 		*arena, *reg = growArenaSlice(t.backend, *arena, *reg, itemLen)
@@ -510,67 +510,56 @@ func (t *BytesTable) appendArenaItem(arena *[]byte, reg **memlife.Region, dead *
 }
 
 func (t *BytesTable) appendKeyString(key string) (uint32, uint32) {
-	off, l := t.appendArenaItem(&t.keyArena, &t.keyReg, &t.keyDeadBytes, t.compactKeyArena, len(key))
+	off, l := t.appendArenaItem(&t.keyArena, &t.keyReg, &t.keyDeadBytes, true, len(key))
 	t.keyArena = append(t.keyArena, key...)
 	return off, l
 }
 
 func (t *BytesTable) appendValString(val string) (uint32, uint32) {
-	off, l := t.appendArenaItem(&t.valArena, &t.valReg, &t.valDeadBytes, t.compactValArena, len(val))
+	off, l := t.appendArenaItem(&t.valArena, &t.valReg, &t.valDeadBytes, false, len(val))
 	t.valArena = append(t.valArena, val...)
 	return off, l
 }
 
 func (t *BytesTable) appendKey(key []byte) (uint32, uint32) {
-	off, l := t.appendArenaItem(&t.keyArena, &t.keyReg, &t.keyDeadBytes, t.compactKeyArena, len(key))
+	off, l := t.appendArenaItem(&t.keyArena, &t.keyReg, &t.keyDeadBytes, true, len(key))
 	t.keyArena = append(t.keyArena, key...)
 	return off, l
 }
 
 func (t *BytesTable) appendVal(val []byte) (uint32, uint32) {
-	off, l := t.appendArenaItem(&t.valArena, &t.valReg, &t.valDeadBytes, t.compactValArena, len(val))
+	off, l := t.appendArenaItem(&t.valArena, &t.valReg, &t.valDeadBytes, false, len(val))
 	t.valArena = append(t.valArena, val...)
 	return off, l
 }
 
-func (t *BytesTable) compactKeyArena() {
-	liveBytes := max(len(t.keyArena)-t.keyDeadBytes, 0)
+func (t *BytesTable) compactArena(isKey bool) {
+	arena, reg, dead := &t.valArena, &t.valReg, &t.valDeadBytes
+	if isKey {
+		arena, reg, dead = &t.keyArena, &t.keyReg, &t.keyDeadBytes
+	}
+	liveBytes := max(len(*arena)-*dead, 0)
 	newArena, newReg := allocArenaSlice(t.backend, liveBytes)
 	for gi := range t.groups {
 		grp := &t.groups[gi]
 		for m := ^grp.ctrl & hiBits; m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
 			newOff := uint32(len(newArena))
-			newArena = append(newArena, t.keyArena[e.keyOff:e.keyOff+e.keyLen]...)
-			e.keyOff = newOff
+			if isKey {
+				newArena = append(newArena, (*arena)[e.keyOff:e.keyOff+e.keyLen]...)
+				e.keyOff = newOff
+			} else {
+				newArena = append(newArena, (*arena)[e.valOff:e.valOff+e.valLen]...)
+				e.valOff = newOff
+			}
 		}
 	}
-	if t.keyReg != nil {
-		_ = t.keyReg.Close()
+	if *reg != nil {
+		_ = (*reg).Close()
 	}
-	t.keyArena = newArena
-	t.keyReg = newReg
-	t.keyDeadBytes = 0
-}
-
-func (t *BytesTable) compactValArena() {
-	liveBytes := max(len(t.valArena)-t.valDeadBytes, 0)
-	newArena, newReg := allocArenaSlice(t.backend, liveBytes)
-	for gi := range t.groups {
-		grp := &t.groups[gi]
-		for m := ^grp.ctrl & hiBits; m != 0; m &= m - 1 {
-			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			newOff := uint32(len(newArena))
-			newArena = append(newArena, t.valArena[e.valOff:e.valOff+e.valLen]...)
-			e.valOff = newOff
-		}
-	}
-	if t.valReg != nil {
-		_ = t.valReg.Close()
-	}
-	t.valArena = newArena
-	t.valReg = newReg
-	t.valDeadBytes = 0
+	*arena = newArena
+	*reg = newReg
+	*dead = 0
 }
 
 func (t *BytesTable) growOrCompact() {
@@ -676,7 +665,7 @@ func (t *BytesTable) Get(key []byte) ([]byte, bool) {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.keyLen) == kLen && eqArenaBytes(kArena, e.keyOff, e.keyLen, key) {
+			if int(e.keyLen) == kLen && eqArenaBytes(kArena, e.keyOff, key) {
 				return t.valArena[e.valOff : e.valOff+e.valLen : e.valOff+e.valLen], true
 			}
 		}
@@ -705,7 +694,7 @@ func (t *BytesTable) Has(key []byte) bool {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.keyLen) == kLen && eqArenaBytes(kArena, e.keyOff, e.keyLen, key) {
+			if int(e.keyLen) == kLen && eqArenaBytes(kArena, e.keyOff, key) {
 				return true
 			}
 		}
@@ -735,7 +724,7 @@ func (t *BytesTable) Delete(key []byte) bool {
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			shift := uint(bits.TrailingZeros64(m)) &^ 7
 			e := &grp.entries[shift>>3]
-			if int(e.keyLen) == kLen && eqArenaBytes(kArena, e.keyOff, e.keyLen, key) {
+			if int(e.keyLen) == kLen && eqArenaBytes(kArena, e.keyOff, key) {
 				t.keyDeadBytes += int(e.keyLen)
 				t.valDeadBytes += int(e.valLen)
 				if matchEmpty(g) != 0 {
@@ -783,7 +772,7 @@ func (t *BytesTable) GetString(key string) ([]byte, bool) {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.keyLen) == kLen && eqArenaString(kArena, e.keyOff, e.keyLen, key) {
+			if int(e.keyLen) == kLen && eqArenaString(kArena, e.keyOff, key) {
 				return t.valArena[e.valOff : e.valOff+e.valLen : e.valOff+e.valLen], true
 			}
 		}
@@ -813,7 +802,7 @@ func (t *BytesTable) HasString(key string) bool {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.keyLen) == kLen && eqArenaString(kArena, e.keyOff, e.keyLen, key) {
+			if int(e.keyLen) == kLen && eqArenaString(kArena, e.keyOff, key) {
 				return true
 			}
 		}
@@ -844,7 +833,7 @@ func (t *BytesTable) DeleteString(key string) bool {
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			shift := uint(bits.TrailingZeros64(m)) &^ 7
 			e := &grp.entries[shift>>3]
-			if int(e.keyLen) == kLen && eqArenaString(kArena, e.keyOff, e.keyLen, key) {
+			if int(e.keyLen) == kLen && eqArenaString(kArena, e.keyOff, key) {
 				t.keyDeadBytes += int(e.keyLen)
 				t.valDeadBytes += int(e.valLen)
 				if matchEmpty(g) != 0 {

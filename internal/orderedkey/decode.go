@@ -205,13 +205,13 @@ func DecodeComponent(dst, key []byte, off int) (Component, []byte, int, error) {
 		c.Kind = KindString
 		out, next, allASCII, err := decodeString(dst, key, off+1, mask)
 		if err != nil {
-			return Component{}, dst[:], 0, err
+			return Component{}, dst, 0, err
 		}
 		// AppendString only ever encodes valid UTF-8, so content that is not
 		// valid UTF-8 did not come from this encoder. Pure-ASCII strings were
 		// already verified during single-pass SWAR decoding.
 		if !allASCII && !utf8.Valid(out[c.PayloadStart:]) {
-			return Component{}, dst[:], 0, ErrMalformedKey
+			return Component{}, dst, 0, ErrMalformedKey
 		}
 		c.PayloadEnd = len(out)
 		return c, out, next, nil
@@ -502,18 +502,8 @@ func appendDecodedPairsWithDot(dst, pairs []byte, valMask byte, n, dotAt int) []
 		out[pos] = '.'
 		pos++
 	}
-	last := len(pairs) - 1
-	for ; k < last; k++ {
-		binary.LittleEndian.PutUint16(out[pos:], base100DigitsU16[(pairs[k]^valMask)-1])
-		pos += 2
-	}
-	if k == last {
-		d := base100DigitsU16[(pairs[last]^valMask)-1]
-		if n&1 == 0 {
-			binary.LittleEndian.PutUint16(out[pos:], d)
-		} else {
-			out[pos] = byte(d)
-		}
+	if k < len(pairs) {
+		writeDecodedPairs(out[pos:], pairs[k:], valMask, n-k*2)
 	}
 	return dst
 }
