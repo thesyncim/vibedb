@@ -75,11 +75,13 @@ func dotAndStatsF32U8NEON(q []float32, codes []uint8) (dot float64, sumC, sumC2 
 	q = q[:n]
 	codes = codes[:n]
 
-	// Process in blocks of at most 4096 elements so both float32 FMA lanes
-	// (max 256 terms/lane) and uint32 horizontal sums stay tightly accurate and
-	// overflow-free for any slice length.
+	// Process in blocks of at most 2048 elements (128 iterations of 16 bytes)
+	// so float32 FMA lanes (max 128 terms/lane), uint16 sumC lanes
+	// (128 * 2 * 255 = 65280 <= 65535), and uint32 horizontal sums all stay
+	// tightly accurate and overflow-free without an inner-loop flush branch.
+	const neonStatsBlockSize = 2048
 	for off := 0; off < n; {
-		end := off + neonBlockSize
+		end := off + neonStatsBlockSize
 		if end > n {
 			end = n
 		}
@@ -89,27 +91,17 @@ func dotAndStatsF32U8NEON(q []float32, codes []uint8) (dot float64, sumC, sumC2 
 		acc3 := archsimd.BroadcastFloat32x4(0)
 
 		c1Acc16 := archsimd.BroadcastUint16x8(0)
-		c1Acc32 := archsimd.BroadcastUint32x4(0)
 		c2Acc0 := archsimd.BroadcastUint32x4(0)
 		c2Acc1 := archsimd.BroadcastUint32x4(0)
 
 		i := off
-		iters := 0
 		for ; i+16 <= end; i += 16 {
 			vb := archsimd.LoadUint8x16Array((*[16]uint8)(codes[i : i+16]))
 			pq := (*[16]float32)(q[i : i+16])
 			lo16 := vb.ExtendLo8ToUint16()
 			hi16 := vb.HiToLo().ExtendLo8ToUint16()
 
-			// Max 2*255 = 510 per uint16 lane per iter; flush every 128 iters
-			// (max 65280 <= 65535) for overflow-free sumC accumulation.
 			c1Acc16 = c1Acc16.Add(lo16).Add(hi16)
-			iters++
-			if iters == 128 {
-				c1Acc32 = c1Acc32.Add(c1Acc16.ExtendLo4ToUint32()).Add(c1Acc16.HiToLo().ExtendLo4ToUint32())
-				c1Acc16 = archsimd.BroadcastUint16x8(0)
-				iters = 0
-			}
 
 			// Exact uint16 squares (max 255*255 = 65025 <= 65535) widened to uint32.
 			sqLo := vb.MulWidenLo(vb)
@@ -127,9 +119,7 @@ func dotAndStatsF32U8NEON(q []float32, codes []uint8) (dot float64, sumC, sumC2 
 			acc2 = archsimd.LoadFloat32x4Array((*[4]float32)(pq[8:12])).MulAdd(f2, acc2)
 			acc3 = archsimd.LoadFloat32x4Array((*[4]float32)(pq[12:16])).MulAdd(f3, acc3)
 		}
-		if iters > 0 {
-			c1Acc32 = c1Acc32.Add(c1Acc16.ExtendLo4ToUint32()).Add(c1Acc16.HiToLo().ExtendLo4ToUint32())
-		}
+		c1Acc32 := c1Acc16.ExtendLo4ToUint32().Add(c1Acc16.HiToLo().ExtendLo4ToUint32())
 		dot += sumF32x4ToF64(acc0.Add(acc1).Add(acc2.Add(acc3)))
 		sumC += uint64(c1Acc32.ReduceSum())
 		sumC2 += uint64(c2Acc0.Add(c2Acc1).ReduceSum())

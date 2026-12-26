@@ -638,14 +638,16 @@ func verifyRank(rep *EquivalenceReport, beforeLive, afterLive *liveSet, opts Ver
 			overlapSum++
 			continue
 		}
-		inTail := make(map[uint64]int, len(tail))
-		for pos, extID := range tail {
-			inTail[extID] = pos
-		}
 		kept := 0
 		for _, extID := range head {
-			pos, found := inTail[extID]
-			if !found {
+			pos := -1
+			for j := len(tail) - 1; j >= 0; j-- {
+				if tail[j] == extID {
+					pos = j
+					break
+				}
+			}
+			if pos < 0 {
 				rep.Top10DropsOutsideTop50++
 				continue
 			}

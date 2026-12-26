@@ -2057,3 +2057,129 @@ func TestConcurrentPublishPinGCStress(t *testing.T) {
 		t.Fatalf("reopened CurrentGen = %d, want %d", m2.CurrentGen(), totalGens)
 	}
 }
+
+func TestAppendCanonicalBodyJSONMatchesMarshal(t *testing.T) {
+	digest := strings.Repeat("b", 64)
+	cases := []struct {
+		name   string
+		m      *GenerationManifest
+		wantOK bool
+	}{
+		{
+			name: "empty_tables",
+			m: &GenerationManifest{
+				SchemaVersion: SchemaVersion,
+				Gen:           1,
+				Base:          ArtifactRef{ID: "base", Path: "base/b.bin", SHA256: digest, SizeBytes: 12},
+			},
+			wantOK: true,
+		},
+		{
+			name: "full_manifest_unsorted_freshness",
+			m: &GenerationManifest{
+				SchemaVersion:   SchemaVersion,
+				Gen:             7,
+				PublishedAtUnix: 1700000000,
+				Base:            ArtifactRef{ID: "base-0", Path: "base/b.bin", SHA256: digest, SizeBytes: 4096},
+				Deltas: []DeltaRef{
+					{ID: "d-1", Path: "deltas/d1.vdelta", SHA256: digest, SizeBytes: 100, SourceTag: "src-a", SeqFrom: 1, SeqTo: 5},
+					{ID: "d-2", Path: "deltas/d2.vdelta", SHA256: digest, SizeBytes: 200, SourceTag: "src-b", SeqFrom: 10, SeqTo: 12},
+				},
+				Sidecars: []SidecarRef{
+					{Name: "lex", Path: "sidecars/lex.vlxs", SHA256: digest, SizeBytes: 512, SchemaTag: "v1"},
+				},
+				ShadowBitmap: &ArtifactRef{ID: "sh-1", Path: "shadow/s.bin", SHA256: digest, SizeBytes: 64},
+				LexStats:     LexStats{DocCount: 42, TotalTokens: 999, AvgDocLen: 23.785714285714285, VocabSize: 300},
+				Freshness:    map[string]int64{"z": 3, "a": 1, "m": 2},
+				Rollback:     &RollbackMeta{RollbackOf: 3, TargetManifestSHA256: digest},
+			},
+			wantOK: true,
+		},
+		{
+			name: "neg_zero_float",
+			m: &GenerationManifest{
+				SchemaVersion: SchemaVersion,
+				Gen:           2,
+				Base:          ArtifactRef{ID: "base", Path: "b", SHA256: digest},
+				LexStats:      LexStats{AvgDocLen: math.Copysign(0, -1)},
+			},
+			wantOK: true,
+		},
+		{
+			name: "boundary_floats_fast_low",
+			m: &GenerationManifest{
+				SchemaVersion: SchemaVersion,
+				Gen:           3,
+				Base:          ArtifactRef{ID: "base", Path: "b", SHA256: digest},
+				LexStats:      LexStats{AvgDocLen: 1e-6},
+			},
+			wantOK: true,
+		},
+		{
+			name: "boundary_floats_fast_high",
+			m: &GenerationManifest{
+				SchemaVersion: SchemaVersion,
+				Gen:           4,
+				Base:          ArtifactRef{ID: "base", Path: "b", SHA256: digest},
+				LexStats:      LexStats{AvgDocLen: 1e20},
+			},
+			wantOK: true,
+		},
+		{
+			name: "fallback_tiny_float",
+			m: &GenerationManifest{
+				SchemaVersion: SchemaVersion,
+				Gen:           5,
+				Base:          ArtifactRef{ID: "base", Path: "b", SHA256: digest},
+				LexStats:      LexStats{AvgDocLen: 1e-7},
+			},
+			wantOK: false,
+		},
+		{
+			name: "fallback_huge_float",
+			m: &GenerationManifest{
+				SchemaVersion: SchemaVersion,
+				Gen:           6,
+				Base:          ArtifactRef{ID: "base", Path: "b", SHA256: digest},
+				LexStats:      LexStats{AvgDocLen: 1e21},
+			},
+			wantOK: false,
+		},
+		{
+			name: "fallback_html_escape",
+			m: &GenerationManifest{
+				SchemaVersion: SchemaVersion,
+				Gen:           8,
+				Base:          ArtifactRef{ID: "base<1>", Path: "b", SHA256: digest},
+			},
+			wantOK: false,
+		},
+		{
+			name: "fallback_non_ascii_key",
+			m: &GenerationManifest{
+				SchemaVersion: SchemaVersion,
+				Gen:           9,
+				Base:          ArtifactRef{ID: "base", Path: "b", SHA256: digest},
+				Freshness:     map[string]int64{"\xff": 1},
+			},
+			wantOK: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf [2048]byte
+			got, ok := appendCanonicalBodyJSON(buf[:0], tc.m)
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tc.wantOK)
+			}
+			want, err := json.Marshal(tc.m.canonicalBody())
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			if ok && string(got) != string(want) {
+				t.Fatalf("mismatch:\ngot:  %s\nwant: %s", got, want)
+			}
+		})
+	}
+}
