@@ -80,11 +80,14 @@ func parseBindZeroCopy(body []byte, dst *pgBindView) bool {
 	}
 	dst.paramFmtCount = uint16(paramFmtCount)
 	dst.paramFmtOff = uint32(pos)
-	for range paramFmtCount {
-		if binary.BigEndian.Uint16(body[pos:pos+2]) > formatBinary {
-			return false
+	if paramFmtCount > 0 {
+		fmts := body[pos : pos+paramFmtCount*2]
+		for i := 0; i < len(fmts); i += 2 {
+			if fmts[i] != 0 || fmts[i+1] > formatBinary {
+				return false
+			}
 		}
-		pos += 2
+		pos += len(fmts)
 	}
 
 	if n-pos < 2 {
@@ -105,11 +108,14 @@ func parseBindZeroCopy(body []byte, dst *pgBindView) bool {
 		}
 		plen := int32(binary.BigEndian.Uint32(body[pos : pos+4]))
 		pos += 4
-		if plen == -1 {
-			dst.params[i] = pgParamSpan{isNull: true}
-			continue
+		if plen < 0 {
+			if plen == -1 {
+				dst.params[i] = pgParamSpan{isNull: true}
+				continue
+			}
+			return false
 		}
-		if plen < -1 || int(plen) > n-pos {
+		if int(plen) > n-pos {
 			return false
 		}
 		dst.params[i] = pgParamSpan{off: uint32(pos), len: uint32(plen)}
@@ -126,11 +132,13 @@ func parseBindZeroCopy(body []byte, dst *pgBindView) bool {
 	}
 	dst.resultFmtCount = uint16(resultFmtCount)
 	dst.resultFmtOff = uint32(pos)
-	for range resultFmtCount {
-		if binary.BigEndian.Uint16(body[pos:pos+2]) > formatBinary {
-			return false
+	if resultFmtCount > 0 {
+		fmts := body[pos : pos+resultFmtCount*2]
+		for i := 0; i < len(fmts); i += 2 {
+			if fmts[i] != 0 || fmts[i+1] > formatBinary {
+				return false
+			}
 		}
-		pos += 2
 	}
 	return true
 }
