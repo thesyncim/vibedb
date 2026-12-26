@@ -4,6 +4,7 @@ package wasmext
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -24,11 +25,14 @@ type PoolConfig struct {
 
 // PoolStats reports point-in-time pool telemetry.
 type PoolStats struct {
-	MaxInstances int
-	Created      int
-	Idle         int
-	Acquires     uint64
-	Quarantines  uint64
+	MaxInstances   int
+	Created        int
+	Idle           int
+	InUse          int
+	Acquires       uint64
+	Quarantines    uint64
+	DoubleReleases uint64
+	Closed         bool
 }
 
 type poolSlot struct {
@@ -41,7 +45,7 @@ type poolSlot struct {
 // InstancePool manages a bounded, thread-safe pool of pre-allocated WebAssembly
 // Instances with lock-free, zero-allocation Acquire/Release on the warm path,
 // automatic poison quarantine & replacement after traps/cancellations, and
-// deterministic instant teardown via Close.
+// deterministic instant teardown via Close and Drain.
 type InstancePool struct {
 	mod    *Module
 	max    int
@@ -55,8 +59,13 @@ type InstancePool struct {
 	created int
 	waiters atomic.Int64
 
-	coldAcquires atomic.Uint64
-	quarantines  atomic.Uint64
+	live      atomic.Int64
+	drained   chan struct{}
+	drainOnce sync.Once
+
+	coldAcquires   atomic.Uint64
+	quarantines    atomic.Uint64
+	doubleReleases atomic.Uint64
 }
 
 // NewInstancePool creates a bounded InstancePool for a compiled Module.
@@ -80,22 +89,34 @@ func NewInstancePool(ctx context.Context, mod *Module, cfg PoolConfig) (*Instanc
 	}
 
 	p := &InstancePool{
-		mod:   mod,
-		max:   maxInst,
-		slots: make([]poolSlot, maxInst),
+		mod:     mod,
+		max:     maxInst,
+		slots:   make([]poolSlot, maxInst),
+		drained: make(chan struct{}),
 	}
 	p.cond = sync.NewCond(&p.mu)
 
 	for i := 0; i < prewarm; i++ {
+		p.live.Add(1)
 		inst, err := mod.NewInstance(ctx)
 		if err != nil {
+			p.live.Add(-1)
 			p.Close()
 			return nil, err
 		}
+		inst.pool = p
+		inst.poolSlot = i
+		inst.inPool.Store(true)
 		p.slots[i].inst.Store(inst)
 		p.created++
 	}
 	return p, nil
+}
+
+func (p *InstancePool) checkDrained() {
+	if p.closed.Load() && p.live.Load() == 0 {
+		p.drainOnce.Do(func() { close(p.drained) })
+	}
 }
 
 func poolSlotHint(n int) int {
@@ -115,6 +136,7 @@ func (p *InstancePool) tryPopSlot() (*Instance, int) {
 		slot := &p.slots[idx]
 		if inst := slot.inst.Load(); inst != nil && slot.inst.CompareAndSwap(inst, nil) {
 			inst.poolSlot = idx
+			inst.inPool.Store(false)
 			return inst, idx
 		}
 	}
@@ -165,6 +187,10 @@ func (p *InstancePool) Acquire(ctx context.Context) (*Instance, error) {
 			p.mu.Unlock()
 			return nil, ErrPoolClosed
 		}
+		if p.mod.Closed() {
+			p.mu.Unlock()
+			return nil, ErrModuleClosed
+		}
 		if inst, idx := p.tryPopSlot(); inst != nil {
 			p.mu.Unlock()
 			p.slots[idx].acquires.Add(1)
@@ -172,20 +198,45 @@ func (p *InstancePool) Acquire(ctx context.Context) (*Instance, error) {
 		}
 		if p.created < p.max {
 			p.created++
+			p.live.Add(1)
 			p.mu.Unlock()
 			inst, err := p.mod.NewInstance(ctx)
 			if err != nil {
+				p.live.Add(-1)
 				p.mu.Lock()
 				p.created--
 				if p.waiters.Load() > 0 {
 					p.cond.Signal()
 				}
 				p.mu.Unlock()
+				p.checkDrained()
 				return nil, err
 			}
+			if p.closed.Load() || p.mod.Closed() {
+				inst.Close(context.Background())
+				p.live.Add(-1)
+				p.mu.Lock()
+				p.created--
+				if p.waiters.Load() > 0 {
+					p.cond.Broadcast()
+				}
+				p.mu.Unlock()
+				p.checkDrained()
+				if p.closed.Load() {
+					return nil, ErrPoolClosed
+				}
+				return nil, ErrModuleClosed
+			}
+			inst.pool = p
 			inst.poolSlot = poolSlotHint(len(p.slots))
 			p.coldAcquires.Add(1)
 			return inst, nil
+		}
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				p.mu.Unlock()
+				return nil, err
+			}
 		}
 		p.waiters.Add(1)
 		// Re-check slots after publishing waiter so Release cannot miss our wakeup.
@@ -195,17 +246,42 @@ func (p *InstancePool) Acquire(ctx context.Context) (*Instance, error) {
 			p.slots[idx].acquires.Add(1)
 			return inst, nil
 		}
+		var stopCancel func() bool
+		if ctx != nil && ctx.Done() != nil {
+			stopCancel = context.AfterFunc(ctx, func() {
+				p.mu.Lock()
+				p.cond.Broadcast()
+				p.mu.Unlock()
+			})
+		}
 		p.cond.Wait()
+		if stopCancel != nil {
+			stopCancel()
+		}
 		p.waiters.Add(-1)
+		if ctx != nil {
+			if err := ctx.Err(); err != nil && !p.closed.Load() {
+				p.mu.Unlock()
+				return nil, err
+			}
+		}
 	}
 }
 
 // Release returns an Instance to the pool with zero locks and 0 allocations on
 // the healthy warm path. If the instance was poisoned by a trap or canceled via
 // context timeout, Release immediately destroys the tainted instance and frees
-// its slot so subsequent callers get a fresh, clean sandbox.
+// its slot so subsequent callers get a fresh, clean sandbox. Double-releases
+// and instances belonging to another pool are ignored safely.
 func (p *InstancePool) Release(inst *Instance) {
 	if inst == nil {
+		return
+	}
+	if inst.pool != nil && inst.pool != p {
+		return
+	}
+	if !inst.inPool.CompareAndSwap(false, true) {
+		p.doubleReleases.Add(1)
 		return
 	}
 	if p.closed.Load() || inst.Poisoned() {
@@ -213,12 +289,14 @@ func (p *InstancePool) Release(inst *Instance) {
 			p.quarantines.Add(1)
 		}
 		inst.Close(context.Background())
+		p.live.Add(-1)
 		p.mu.Lock()
 		p.created--
 		if p.waiters.Load() > 0 {
 			p.cond.Signal()
 		}
 		p.mu.Unlock()
+		p.checkDrained()
 		return
 	}
 
@@ -229,6 +307,8 @@ func (p *InstancePool) Release(inst *Instance) {
 				p.created--
 				p.mu.Unlock()
 				stolen.Close(context.Background())
+				p.live.Add(-1)
+				p.checkDrained()
 			}
 			return
 		}
@@ -241,13 +321,15 @@ func (p *InstancePool) Release(inst *Instance) {
 	}
 
 	p.mu.Lock()
-	if p.closed.Load() {
-		p.created--
-		p.mu.Unlock()
-		inst.Close(context.Background())
-		return
-	}
 	for {
+		if p.closed.Load() {
+			p.created--
+			p.mu.Unlock()
+			inst.Close(context.Background())
+			p.live.Add(-1)
+			p.checkDrained()
+			return
+		}
 		if idx := p.tryPushSlot(inst); idx >= 0 {
 			if p.waiters.Load() > 0 {
 				p.cond.Signal()
@@ -255,6 +337,9 @@ func (p *InstancePool) Release(inst *Instance) {
 			p.mu.Unlock()
 			return
 		}
+		p.mu.Unlock()
+		runtime.Gosched()
+		p.mu.Lock()
 	}
 }
 
@@ -278,6 +363,26 @@ func (p *InstancePool) Close() {
 	bg := context.Background()
 	for _, inst := range idle {
 		inst.Close(bg)
+		p.live.Add(-1)
+	}
+	p.checkDrained()
+}
+
+// Drain closes the pool and waits until every checked-out instance has been
+// released and destroyed, or until ctx expires.
+func (p *InstancePool) Drain(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	p.Close()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case <-p.drained:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -292,12 +397,19 @@ func (p *InstancePool) Stats() PoolStats {
 		}
 		acquires += p.slots[i].acquires.Load()
 	}
+	inUse := p.created - idle
+	if inUse < 0 {
+		inUse = 0
+	}
 	s := PoolStats{
-		MaxInstances: p.max,
-		Created:      p.created,
-		Idle:         idle,
-		Acquires:     acquires,
-		Quarantines:  p.quarantines.Load(),
+		MaxInstances:   p.max,
+		Created:        p.created,
+		Idle:           idle,
+		InUse:          inUse,
+		Acquires:       acquires,
+		Quarantines:    p.quarantines.Load(),
+		DoubleReleases: p.doubleReleases.Load(),
+		Closed:         p.closed.Load(),
 	}
 	p.mu.Unlock()
 	return s

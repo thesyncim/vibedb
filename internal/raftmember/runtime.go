@@ -2316,6 +2316,7 @@ func (runtime *Runtime) Close() error {
 		return ErrResultSettlementPending
 	}
 	runtime.state = runtimeStopping
+	runtime.invalidateAuthority()
 	if runtime.configurationReplay != nil {
 		runtime.configurationReplay.closed.Store(true)
 	}

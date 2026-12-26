@@ -332,6 +332,11 @@ func (c *NodeCheckpointCoordinator) Close() error {
 	}
 	c.mu.Unlock()
 	<-c.done
+	if c.workspace != nil {
+		clear(c.workspace[:cap(c.workspace)])
+		c.workspace = nil
+	}
+	c.hold.Store(nil)
 	c.release.Do(c.sequencer.ReleaseMaintenanceLane)
 	return c.MaintenanceError()
 }

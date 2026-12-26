@@ -763,6 +763,10 @@ func (runtime *Runtime) stopWALGeneration() {
 	}
 	runtime.releaseWALSettlementWindow()
 	runtime.applyGate.Store(false)
+	if driver.workspace != nil {
+		clear(driver.workspace[:cap(driver.workspace)])
+		driver.workspace = nil
+	}
 	driver.state = walGenStopped
 }
 

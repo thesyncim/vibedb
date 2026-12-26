@@ -161,3 +161,20 @@ func BenchmarkInstancePoolAcquireReleaseParallel(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkModuleResolveFunc(b *testing.B) {
+	ctx := context.Background()
+	mod, err := Compile(ctx, buildSIMDBatchKernelModule(), Config{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = mod.Close(ctx) }()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		h, err := mod.ResolveFunc(ExportEvalI64Batch)
+		if err != nil || !h.Valid() {
+			b.Fatalf("ResolveFunc failed: %v", err)
+		}
+	}
+}
