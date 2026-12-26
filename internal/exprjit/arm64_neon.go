@@ -472,20 +472,12 @@ func planARM64NEON(vp *VerifiedProgram) (*neonPlan, bool) {
 						}
 						constScrA[i] = s
 					}
-				} else if bm == betweenSpanZero {
-					if isScalarConst(n.C) {
-						if loc[i] != loc[n.A] {
-							constScrA[i] = loc[i]
-						} else {
-							s, ok := needScr(-1)
-							if !ok {
-								return nil, false
-							}
-							constScrA[i] = s
-						}
+				} else if bm == betweenSpanZero || bm == betweenEq {
+					constIdx := n.C
+					if bm == betweenEq {
+						constIdx = n.B
 					}
-				} else if bm == betweenEq {
-					if isScalarConst(n.B) {
+					if isScalarConst(constIdx) {
 						if loc[i] != loc[n.A] {
 							constScrA[i] = loc[i]
 						} else {
@@ -542,18 +534,12 @@ func planARM64NEON(vp *VerifiedProgram) (*neonPlan, bool) {
 						}
 						constScrA[i] = loc[i]
 						constScrB[i] = s
-					} else if sA {
-						if loc[i] != loc[n.B] {
-							constScrA[i] = loc[i]
-						} else {
-							s, ok := needScr(-1)
-							if !ok {
-								return nil, false
-							}
-							constScrA[i] = s
+					} else if sA || sB {
+						other := n.B
+						if sB {
+							other = n.A
 						}
-					} else if sB {
-						if loc[i] != loc[n.A] {
+						if loc[i] != loc[other] {
 							constScrA[i] = loc[i]
 						} else {
 							s, ok := needScr(-1)
@@ -703,6 +689,15 @@ func EmitARM64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		return v
 	}
 
+	binOps := func(n Node, scrA, scrB int8) (uint32, uint32) {
+		va := matVec(n.A, scrA)
+		bScr := scrA
+		if pl.loc[n.A] < 0 {
+			bScr = scrB
+		}
+		return va, matVec(n.B, bScr)
+	}
+
 	emitNEONPair := func(rowOff uint32) {
 		for i, n := range nodes {
 			if !pl.live[i] || n.Op == OpConstI64 {
@@ -720,51 +715,40 @@ func EmitARM64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			case OpAbs:
 				a.neonAbs2D(vd, uint32(pl.loc[n.A]))
 			case OpAdd:
-				va := matVec(n.A, scrA)
-				vb := matVec(n.B, condScr(pl.loc[n.A] < 0, scrB, scrA))
+				va, vb := binOps(n, scrA, scrB)
 				a.neonAdd2D(vd, va, vb)
 			case OpSub:
-				va := matVec(n.A, scrA)
-				vb := matVec(n.B, condScr(pl.loc[n.A] < 0, scrB, scrA))
+				va, vb := binOps(n, scrA, scrB)
 				a.neonSub2D(vd, va, vb)
 			case OpBitAnd, OpAnd:
-				va := matVec(n.A, scrA)
-				vb := matVec(n.B, condScr(pl.loc[n.A] < 0, scrB, scrA))
+				va, vb := binOps(n, scrA, scrB)
 				a.neonAnd16B(vd, va, vb)
 			case OpBitOr, OpOr:
-				va := matVec(n.A, scrA)
-				vb := matVec(n.B, condScr(pl.loc[n.A] < 0, scrB, scrA))
+				va, vb := binOps(n, scrA, scrB)
 				a.neonOrr16B(vd, va, vb)
 			case OpBitXor:
-				va := matVec(n.A, scrA)
-				vb := matVec(n.B, condScr(pl.loc[n.A] < 0, scrB, scrA))
+				va, vb := binOps(n, scrA, scrB)
 				a.neonEor16B(vd, va, vb)
 			case OpNot:
 				a.neonNot16B(vd, uint32(pl.loc[n.A]))
 			case OpEq:
-				va := matVec(n.A, scrA)
-				vb := matVec(n.B, condScr(pl.loc[n.A] < 0, scrB, scrA))
+				va, vb := binOps(n, scrA, scrB)
 				a.neonCmeq2D(vd, va, vb)
 			case OpNe:
-				va := matVec(n.A, scrA)
-				vb := matVec(n.B, condScr(pl.loc[n.A] < 0, scrB, scrA))
+				va, vb := binOps(n, scrA, scrB)
 				a.neonCmeq2D(vd, va, vb)
 				a.neonNot16B(vd, vd)
 			case OpGt:
-				va := matVec(n.A, scrA)
-				vb := matVec(n.B, condScr(pl.loc[n.A] < 0, scrB, scrA))
+				va, vb := binOps(n, scrA, scrB)
 				a.neonCmgt2D(vd, va, vb)
 			case OpLt:
-				va := matVec(n.A, scrA)
-				vb := matVec(n.B, condScr(pl.loc[n.A] < 0, scrB, scrA))
+				va, vb := binOps(n, scrA, scrB)
 				a.neonCmgt2D(vd, vb, va)
 			case OpGe:
-				va := matVec(n.A, scrA)
-				vb := matVec(n.B, condScr(pl.loc[n.A] < 0, scrB, scrA))
+				va, vb := binOps(n, scrA, scrB)
 				a.neonCmge2D(vd, va, vb)
 			case OpLe:
-				va := matVec(n.A, scrA)
-				vb := matVec(n.B, condScr(pl.loc[n.A] < 0, scrB, scrA))
+				va, vb := binOps(n, scrA, scrB)
 				a.neonCmge2D(vd, vb, va)
 			case OpBetween:
 				switch pl.betweenMode[i] {
@@ -867,13 +851,6 @@ func EmitARM64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	a.emit(a64RET)
 
 	return a.finalize(VerifyARM64Code, "neon")
-}
-
-func condScr(first bool, a, b int8) int8 {
-	if first {
-		return a
-	}
-	return b
 }
 
 // emitNEONScalarTail emits the trailing 0..3 row loop using the same slot

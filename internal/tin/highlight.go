@@ -1,6 +1,7 @@
 package tin
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 	"unicode"
@@ -297,34 +298,17 @@ func ExtractSnippets(text string, q Query, opts HighlightOptions) []Snippet {
 	// otherwise all windows survive and are sorted by document order below.
 	if len(windows) > opts.MaxSnippets {
 		slices.SortStableFunc(windows, func(a, b window) int {
-			na := a.hitEnd - a.hitStart
-			nb := b.hitEnd - b.hitStart
-			if na != nb {
-				if na > nb {
-					return -1
-				}
-				return 1
+			if c := cmp.Compare(b.hitEnd-b.hitStart, a.hitEnd-a.hitStart); c != 0 {
+				return c
 			}
-			if a.start < b.start {
-				return -1
-			}
-			if a.start > b.start {
-				return 1
-			}
-			return 0
+			return cmp.Compare(a.start, b.start)
 		})
 		windows = windows[:opts.MaxSnippets]
 	}
 	// Present selected snippets in document order.
 	if len(windows) > 1 {
 		slices.SortFunc(windows, func(a, b window) int {
-			if a.start < b.start {
-				return -1
-			}
-			if a.start > b.start {
-				return 1
-			}
-			return 0
+			return cmp.Compare(a.start, b.start)
 		})
 	}
 	tagBytes := len(opts.OpenTag) + len(opts.CloseTag)

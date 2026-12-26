@@ -1167,28 +1167,6 @@ func bp128BitsetAnyInRange(bitsSlice []uint64, lo, hi uint32) bool {
 	return (bitsSlice[wHi] & hiMask) != 0
 }
 
-func compareBytesToString(b []byte, s string) int {
-	n := len(b)
-	if len(s) < n {
-		n = len(s)
-	}
-	for i := range n {
-		if b[i] < s[i] {
-			return -1
-		}
-		if b[i] > s[i] {
-			return 1
-		}
-	}
-	if len(b) < len(s) {
-		return -1
-	}
-	if len(b) > len(s) {
-		return 1
-	}
-	return 0
-}
-
 func nextafterPosInf(x float64) float64 {
 	if x <= 0 || math.IsInf(x, 1) || math.IsNaN(x) {
 		return math.Nextafter(x, math.Inf(1))

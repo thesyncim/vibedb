@@ -397,10 +397,6 @@ func (ix *Index) allocOpenPostingsLocked(hash uint64) *postings {
 	return ix.putPostingsLocked(hash, postings{ids: ids, off: off, pos: pos})
 }
 
-func (ix *Index) spellBytes(off, length uint32) []byte {
-	return ix.spellArena[off : off+length]
-}
-
 // NewIndex returns an empty Index.
 func NewIndex() *Index {
 	return &Index{

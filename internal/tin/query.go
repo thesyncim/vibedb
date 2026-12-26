@@ -1727,14 +1727,6 @@ func cmpScoredDesc(a, b Scored) int {
 	return cmp.Compare(a.Doc, b.Doc)
 }
 
-func sortScoredByDoc(s []Scored) {
-	slices.SortFunc(s, cmpScoredDoc)
-}
-
-func cmpScoredDoc(a, b Scored) int {
-	return cmp.Compare(a.Doc, b.Doc)
-}
-
 func sortDocIDs(s []DocID) {
 	slices.Sort(s)
 }

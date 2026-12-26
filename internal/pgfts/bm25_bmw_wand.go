@@ -266,6 +266,26 @@ func bmwBetter(docID uint32, score float32, h BM25Hit) bool {
 	return score > h.Score || (score == h.Score && docID < h.DocID)
 }
 
+// bmwSiftDown restores min-heap order starting at i (heap[0] is the worst hit).
+func bmwSiftDown(heap []BM25Hit, i int) {
+	n := len(heap)
+	for {
+		left := i*2 + 1
+		if left >= n {
+			break
+		}
+		worst := left
+		if right := left + 1; right < n && bmwBetter(heap[left].DocID, heap[left].Score, heap[right]) {
+			worst = right
+		}
+		if !bmwBetter(heap[i].DocID, heap[i].Score, heap[worst]) {
+			break
+		}
+		heap[i], heap[worst] = heap[worst], heap[i]
+		i = worst
+	}
+}
+
 // bmwMinHeapPush inserts (docID, score) into a min-heap of max capacity k where
 // heap[0] is the WORST hit (lowest Score, or highest DocID on tie).
 func bmwMinHeapPush(heap []BM25Hit, k int, docID uint32, score float32) []BM25Hit {
@@ -288,24 +308,7 @@ func bmwMinHeapPush(heap []BM25Hit, k int, docID uint32, score float32) []BM25Hi
 		return heap
 	}
 	heap[0] = BM25Hit{DocID: docID, Score: score}
-	n := len(heap)
-	i := 0
-	for {
-		left := i*2 + 1
-		if left >= n {
-			break
-		}
-		worst := left
-		if right := left + 1; right < n && bmwBetter(heap[left].DocID, heap[left].Score, heap[right]) {
-			worst = right
-		}
-		if bmwBetter(heap[i].DocID, heap[i].Score, heap[worst]) {
-			heap[i], heap[worst] = heap[worst], heap[i]
-			i = worst
-		} else {
-			break
-		}
-	}
+	bmwSiftDown(heap, 0)
 	return heap
 }
 
@@ -326,23 +329,7 @@ func bmwFinalizeHeap(dst, heap []BM25Hit) []BM25Hit {
 		last := len(heap) - 1
 		heap[0] = heap[last]
 		heap = heap[:last]
-		i := 0
-		for {
-			left := i*2 + 1
-			if left >= last {
-				break
-			}
-			worst := left
-			if right := left + 1; right < last && bmwBetter(heap[left].DocID, heap[left].Score, heap[right]) {
-				worst = right
-			}
-			if bmwBetter(heap[i].DocID, heap[i].Score, heap[worst]) {
-				heap[i], heap[worst] = heap[worst], heap[i]
-				i = worst
-			} else {
-				break
-			}
-		}
+		bmwSiftDown(heap, 0)
 	}
 	return dst
 }
@@ -483,35 +470,6 @@ func (m *BP128BMWIndex) advanceSkip(c *bmwCursor, target uint32, sc *BP128BMWScr
 	c.docIdx = i
 	c.curDoc = c.docs[i]
 	c.curTF = c.tfs[i]
-}
-
-// advanceSkipBlockOnly moves c to the first block >= target with blockMax >= minBlockMax
-// without decoding skipped blocks. Used by single-term BMW fast path.
-func (m *BP128BMWIndex) advanceSkipSingleTerm(c *bmwCursor, k int, heap []BM25Hit, sc *BP128BMWScratch) {
-	for {
-		if c.exhausted {
-			return
-		}
-		if len(heap) == k && bmwCannotBeat(c.blockMax, heap[0].Score) {
-			next := c.blockIdx + 1
-			for next < c.blockEnd {
-				if !bmwCannotBeat(m.BlockMaxScore(c.termIdx, next), heap[0].Score) {
-					break
-				}
-				if sc.RecordStats {
-					sc.Stats.BlocksSkipped++
-				}
-				next++
-			}
-			if next >= c.blockEnd {
-				c.exhausted = true
-				return
-			}
-			m.decodeBlock(c, next, sc)
-			continue
-		}
-		return
-	}
 }
 
 // SearchTopKBMWInto evaluates exact Okapi BM25 top-K scoring over terms using
@@ -829,18 +787,44 @@ func (m *BP128BMWIndex) lookupDocAt(c *bmwCursor, target uint32, scoreSoFar, rem
 	return 0, false
 }
 
+// sumCanonicalEvalScores sums evalScores in ascending termIdx order so float64
+// addition matches BP128Index bit-for-bit.
+func sumCanonicalEvalScores(cursors []bmwCursor, evalIdxs []int, evalScores []float64) float64 {
+	if len(evalIdxs) == 1 {
+		return evalScores[0]
+	}
+	for a := 1; a < len(evalIdxs); a++ {
+		keyIdx := evalIdxs[a]
+		keySc := evalScores[a]
+		keyTI := cursors[keyIdx].termIdx
+		b := a - 1
+		for b >= 0 && cursors[evalIdxs[b]].termIdx > keyTI {
+			evalIdxs[b+1] = evalIdxs[b]
+			evalScores[b+1] = evalScores[b]
+			b--
+		}
+		evalIdxs[b+1] = keyIdx
+		evalScores[b+1] = keySc
+	}
+	var sum float64
+	for _, cs := range evalScores {
+		sum += cs
+	}
+	return sum
+}
+
 // spanBlockMax returns the tight upper-bound BM25 score for cursor c across
 // all blocks overlapping [firstDoc, lastDoc], scanning up to maxScan blocks
-// before falling back to the term-level max. Returns (bound, firstBlock, ok).
-func (m *BP128BMWIndex) spanBlockMax(c *bmwCursor, start int, firstDoc, lastDoc uint32, maxScan int) (float64, int, bool) {
+// before falling back to the term-level max. Returns (bound, ok).
+func (m *BP128BMWIndex) spanBlockMax(c *bmwCursor, start int, firstDoc, lastDoc uint32, maxScan int) (float64, bool) {
 	bj := m.findBlockAt(c, start, firstDoc)
 	if bj >= c.blockEnd {
-		return 0, bj, false
+		return 0, false
 	}
 	bm := m.idx.blockMeta
 	bmax := m.BlockMaxScore(c.termIdx, bj)
 	if bm[bj].lastDocID >= lastDoc {
-		return bmax, bj, true
+		return bmax, true
 	}
 	scanned := 1
 	cur := bj + 1
@@ -849,15 +833,15 @@ func (m *BP128BMWIndex) spanBlockMax(c *bmwCursor, start int, firstDoc, lastDoc 
 			bmax = sc
 		}
 		if bm[cur].lastDocID >= lastDoc {
-			return bmax, bj, true
+			return bmax, true
 		}
 		cur++
 		scanned++
 	}
 	if cur >= c.blockEnd {
-		return bmax, bj, true
+		return bmax, true
 	}
-	return c.termMax, bj, true
+	return c.termMax, true
 }
 
 func (m *BP128BMWIndex) searchOR(cursors []bmwCursor, k int, sc *BP128BMWScratch) {
@@ -964,7 +948,7 @@ func (m *BP128BMWIndex) searchOR(cursors []bmwCursor, k int, sc *BP128BMWScratch
 						if cj.decoded && cj.blockLast < essFirst {
 							st = cj.blockIdx + 1
 						}
-						bound, _, ok := m.spanBlockMax(cj, st, essFirst, essLast, 4)
+						bound, ok := m.spanBlockMax(cj, st, essFirst, essLast, 4)
 						if !ok {
 							cj.exhausted = true
 							nonEssMax -= cj.termMax
@@ -1025,27 +1009,7 @@ func (m *BP128BMWIndex) searchOR(cursors []bmwCursor, k int, sc *BP128BMWScratch
 						if !alive || running <= 0 {
 							continue
 						}
-						var exactScore float64
-						if len(evalIdxs) == 1 {
-							exactScore = essScore
-						} else {
-							for a := 1; a < len(evalIdxs); a++ {
-								keyIdx := evalIdxs[a]
-								keySc := evalScores[a]
-								keyTI := cursors[keyIdx].termIdx
-								b := a - 1
-								for b >= 0 && cursors[evalIdxs[b]].termIdx > keyTI {
-									evalIdxs[b+1] = evalIdxs[b]
-									evalScores[b+1] = evalScores[b]
-									b--
-								}
-								evalIdxs[b+1] = keyIdx
-								evalScores[b+1] = keySc
-							}
-							for _, cs := range evalScores {
-								exactScore += cs
-							}
-						}
+						exactScore := sumCanonicalEvalScores(cursors, evalIdxs, evalScores)
 						if sc.RecordStats {
 							sc.Stats.DocsScored++
 						}
@@ -1101,27 +1065,7 @@ func (m *BP128BMWIndex) searchOR(cursors []bmwCursor, k int, sc *BP128BMWScratch
 				evalScores = append(evalScores, bm25Score(cursors[ci].idf, cursors[ci].curTF, dl, avgDocLen))
 				endP++
 			}
-			var exactScore float64
-			if len(evalIdxs) == 1 {
-				exactScore = evalScores[0]
-			} else {
-				for a := 1; a < len(evalIdxs); a++ {
-					keyIdx := evalIdxs[a]
-					keySc := evalScores[a]
-					keyTI := cursors[keyIdx].termIdx
-					b := a - 1
-					for b >= 0 && cursors[evalIdxs[b]].termIdx > keyTI {
-						evalIdxs[b+1] = evalIdxs[b]
-						evalScores[b+1] = evalScores[b]
-						b--
-					}
-					evalIdxs[b+1] = keyIdx
-					evalScores[b+1] = keySc
-				}
-				for _, cs := range evalScores {
-					exactScore += cs
-				}
-			}
+			exactScore := sumCanonicalEvalScores(cursors, evalIdxs, evalScores)
 			if sc.RecordStats {
 				sc.Stats.DocsScored++
 			}
@@ -1223,27 +1167,7 @@ func (m *BP128BMWIndex) searchOR(cursors []bmwCursor, k int, sc *BP128BMWScratch
 				evalIdxs = append(evalIdxs, ci)
 				evalScores = append(evalScores, bm25Score(cursors[ci].idf, cursors[ci].curTF, dl, avgDocLen))
 			}
-			var exactScore float64
-			if len(evalIdxs) == 1 {
-				exactScore = evalScores[0]
-			} else {
-				for a := 1; a < len(evalIdxs); a++ {
-					keyIdx := evalIdxs[a]
-					keySc := evalScores[a]
-					keyTI := cursors[keyIdx].termIdx
-					b := a - 1
-					for b >= 0 && cursors[evalIdxs[b]].termIdx > keyTI {
-						evalIdxs[b+1] = evalIdxs[b]
-						evalScores[b+1] = evalScores[b]
-						b--
-					}
-					evalIdxs[b+1] = keyIdx
-					evalScores[b+1] = keySc
-				}
-				for _, cs := range evalScores {
-					exactScore += cs
-				}
-			}
+			exactScore := sumCanonicalEvalScores(cursors, evalIdxs, evalScores)
 			if sc.RecordStats {
 				sc.Stats.DocsScored++
 			}
@@ -1352,7 +1276,7 @@ func (m *BP128BMWIndex) searchAND(cursors []bmwCursor, k int, sc *BP128BMWScratc
 						start = ci.blockIdx + 1
 					}
 				}
-				bound, _, ok := m.spanBlockMax(ci, start, driverFirst, driverLast, 4)
+				bound, ok := m.spanBlockMax(ci, start, driverFirst, driverLast, 4)
 				if !ok {
 					if sc.RecordStats {
 						sc.Stats.BlocksSkipped += uint64(driver.blockEnd - driverBlock)
