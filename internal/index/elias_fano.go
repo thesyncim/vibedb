@@ -199,6 +199,13 @@ func efLowWordCount(n uint64, lowBits uint8) uint64 {
 	return (lo + 63) >> 6
 }
 
+func reuseSlice[T any](buf []T, n int) []T {
+	if cap(buf) < n {
+		return make([]T, n)
+	}
+	return buf[:n]
+}
+
 func reuseClearU64(buf []uint64, n int) []uint64 {
 	if cap(buf) < n {
 		return make([]uint64, n)
@@ -1275,12 +1282,12 @@ func (ef *EliasFano) UnmarshalInto(src []byte) error {
 		ef.lowMask = (uint64(1) << lowBits) - 1
 	}
 
-	ef.lower = reuseClearU64(ef.lower, int(lowWords))
-	ef.upper = reuseClearU64(ef.upper, int(upperWords))
-	ef.sel1Super = reuseClearU32(ef.sel1Super, int(sel1SuperLen))
-	ef.sel1Long = reuseClearU64(ef.sel1Long, int(sel1LongLen))
-	ef.sel0Super = reuseClearU32(ef.sel0Super, int(sel0SuperLen))
-	ef.sel0Long = reuseClearU64(ef.sel0Long, int(sel0LongLen))
+	ef.lower = reuseSlice(ef.lower, int(lowWords))
+	ef.upper = reuseSlice(ef.upper, int(upperWords))
+	ef.sel1Super = reuseSlice(ef.sel1Super, int(sel1SuperLen))
+	ef.sel1Long = reuseSlice(ef.sel1Long, int(sel1LongLen))
+	ef.sel0Super = reuseSlice(ef.sel0Super, int(sel0SuperLen))
+	ef.sel0Long = reuseSlice(ef.sel0Long, int(sel0LongLen))
 
 	off := efHdrLen
 	for i := range ef.lower {

@@ -203,16 +203,24 @@ func (idx *TrigramIndex) QueryLikeCandidatesInto(needle []byte, dst []uint32, sc
 	sc.grams = sc.grams[:0]
 	for i := 0; i+3 <= len(needle); i++ {
 		g := packTrigram(needle[i], needle[i+1], needle[i+2])
-		dup := false
-		for _, prev := range sc.grams {
-			if prev == g {
-				dup = true
-				break
+		if len(sc.grams) <= 16 {
+			dup := false
+			for _, prev := range sc.grams {
+				if prev == g {
+					dup = true
+					break
+				}
 			}
-		}
-		if !dup {
+			if !dup {
+				sc.grams = append(sc.grams, g)
+			}
+		} else {
 			sc.grams = append(sc.grams, g)
 		}
+	}
+	if len(sc.grams) > 16 {
+		slices.Sort(sc.grams)
+		sc.grams = slices.Compact(sc.grams)
 	}
 
 	sc.spans = sc.spans[:0]
@@ -241,8 +249,12 @@ func (idx *TrigramIndex) QueryLikeCandidatesInto(needle []byte, dst []uint32, sc
 		ch := idx.arena.Chunks[ci]
 		// Resolve each other span's chunk index once per driver chunk so both
 		// the rare-array probe loop and bitmap/run intersection avoid redundant
-		// binary searches.
+		// binary searches. Track the smallest ChunkArray across all spans so a
+		// sparse non-driver chunk avoids clearing/loading an 8 KiB chunk buffer.
 		allPresent := true
+		driverCI := int(ci)
+		driverChunk := ch
+		swapIdx := -1
 		for i, sp := range others {
 			oi := idx.findChunk(sp, ch.Key)
 			if oi < 0 {
@@ -250,15 +262,23 @@ func (idx *TrigramIndex) QueryLikeCandidatesInto(needle []byte, dst []uint32, sc
 				break
 			}
 			otherChunks[i] = oi
+			oc := idx.arena.Chunks[oi]
+			if oc.Kind == bitmap.ChunkArray && oc.ArrLen <= trgSparseFast && oc.Card < driverChunk.Card {
+				driverChunk = oc
+				swapIdx = i
+			}
 		}
 		if !allPresent {
 			continue
 		}
+		if swapIdx >= 0 {
+			otherChunks[swapIdx] = driverCI
+		}
 
 		// Rare-array fast path: probe directly without zeroing an 8 KiB chunk buffer.
-		if ch.Kind == bitmap.ChunkArray && ch.ArrLen <= trgSparseFast {
-			arr := idx.arena.Arrays[ch.ArrOff : ch.ArrOff+uint32(ch.ArrLen)]
-			base := uint32(ch.Key) << bitmap.ChunkBits
+		if driverChunk.Kind == bitmap.ChunkArray && driverChunk.ArrLen <= trgSparseFast {
+			arr := idx.arena.Arrays[driverChunk.ArrOff : driverChunk.ArrOff+uint32(driverChunk.ArrLen)]
+			base := uint32(driverChunk.Key) << bitmap.ChunkBits
 			for _, lo := range arr {
 				matched := true
 				for _, oi := range otherChunks {
@@ -274,7 +294,7 @@ func (idx *TrigramIndex) QueryLikeCandidatesInto(needle []byte, dst []uint32, sc
 			continue
 		}
 
-		idx.loadChunkInto(&sc.chunkBuf, ch)
+		idx.loadChunkInto(&sc.chunkBuf, driverChunk)
 		alive := true
 		for _, oi := range otherChunks {
 			sc.hitBuf, alive = idx.andChunkInto(&sc.chunkBuf, idx.arena.Chunks[oi], sc.hitBuf)
@@ -285,7 +305,7 @@ func (idx *TrigramIndex) QueryLikeCandidatesInto(needle []byte, dst []uint32, sc
 		if !alive {
 			continue
 		}
-		base := uint32(ch.Key) << bitmap.ChunkBits
+		base := uint32(driverChunk.Key) << bitmap.ChunkBits
 		for w, word := range sc.chunkBuf {
 			for word != 0 {
 				tz := uint32(bits.TrailingZeros64(word))

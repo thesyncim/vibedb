@@ -236,4 +236,18 @@ func BenchmarkFilterSetSIMD(b *testing.B) {
 			}
 		}
 	})
+	b.Run("popcount_1M_scalar", func(b *testing.B) {
+		b.SetBytes(bytes)
+		b.ReportAllocs()
+		for range b.N {
+			_ = popcountWordsScalar(a)
+		}
+	})
+	b.Run("popcount_1M_impl", func(b *testing.B) {
+		b.SetBytes(bytes)
+		b.ReportAllocs()
+		for range b.N {
+			_ = popcountWordsImpl(a)
+		}
+	})
 }

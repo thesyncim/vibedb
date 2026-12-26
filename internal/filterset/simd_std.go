@@ -2,15 +2,6 @@ package filterset
 
 import "math/bits"
 
-var (
-	andWordsImpl      = andWordsScalar
-	orWordsCommonImpl = orWordsCommonScalar
-	andNotCommonImpl  = andNotCommonScalar
-	popcountWordsImpl = popcountWordsScalar
-	anyNonZeroImpl    = anyNonZeroScalar
-	equalWordsImpl    = equalWordsScalar
-)
-
 func andWordsScalar(dst, a, b []uint64) int {
 	pop := 0
 	for i := range dst {

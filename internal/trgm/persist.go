@@ -479,7 +479,7 @@ func readVTRGM(r io.Reader, expectedSize int64, strictVerify bool) (*TrigramInde
 		maxAllowed = uint64(expectedSize)
 	}
 	minBodyBytes := packedBytes + tailBytes
-	if minBodyBytes < packedBytes || minBodyBytes+vtrgmHeaderSize+vtrgmFooterSize > maxAllowed {
+	if minBodyBytes < packedBytes || minBodyBytes > maxAllowed-(vtrgmHeaderSize+vtrgmFooterSize) {
 		return nil, fmt.Errorf("%w: declared payload exceeds file bounds", ErrCorruptFile)
 	}
 	// Each slot uses at least 2 bytes (docID + trgmLen); each dict entry uses at least 2 bytes; each block uses at least 3 bytes.

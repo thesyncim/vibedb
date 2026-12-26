@@ -175,7 +175,7 @@ func anyNonZeroNEON(words []uint64) bool {
 		v1 := archsimd.LoadUint64x2Array((*[2]uint64)(wa[2:4]))
 		v2 := archsimd.LoadUint64x2Array((*[2]uint64)(wa[4:6]))
 		v3 := archsimd.LoadUint64x2Array((*[2]uint64)(wa[6:8]))
-		acc := v0.Or(v1).Or(v2).Or(v3)
+		acc := v0.Or(v1).Or(v2.Or(v3))
 		if (acc.GetElem(0) | acc.GetElem(1)) != 0 {
 			return true
 		}
@@ -207,7 +207,7 @@ func equalWordsNEON(a, b []uint64) bool {
 		x5 := archsimd.LoadUint64x2Array((*[2]uint64)(aa[10:12])).Xor(archsimd.LoadUint64x2Array((*[2]uint64)(ba[10:12])))
 		x6 := archsimd.LoadUint64x2Array((*[2]uint64)(aa[12:14])).Xor(archsimd.LoadUint64x2Array((*[2]uint64)(ba[12:14])))
 		x7 := archsimd.LoadUint64x2Array((*[2]uint64)(aa[14:16])).Xor(archsimd.LoadUint64x2Array((*[2]uint64)(ba[14:16])))
-		acc := x0.Or(x1).Or(x2).Or(x3).Or(x4).Or(x5).Or(x6).Or(x7)
+		acc := x0.Or(x1).Or(x2.Or(x3)).Or(x4.Or(x5).Or(x6.Or(x7)))
 		if (acc.GetElem(0) | acc.GetElem(1)) != 0 {
 			return false
 		}

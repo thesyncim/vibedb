@@ -73,6 +73,37 @@ func TestTRG1ExactParityAndShortFallback(t *testing.T) {
 	}
 }
 
+func TestTRG1LongNeedleAndMixedSkewSwap(t *testing.T) {
+	// Build a corpus where one trigram ("aaa") is very common (bitmap chunk) and
+	// another ("zzz") is very rare inside chunk 0 (small array chunk), while
+	// having a long needle (>16 unique trigrams) with duplicates.
+	const n = 5000
+	docs := make([][]byte, n)
+	for i := range n {
+		if i == 7 || i == 42 || i == 3000 {
+			docs[i] = []byte("aaa_common_pad_zzz_unique_long_needle_0123456789abcdef_common_pad_aaa")
+		} else {
+			docs[i] = []byte("aaa_common_pad_filler_doc_body_repeated_common_pad_aaa")
+		}
+	}
+	idx := BuildTrigramIndex(docs)
+	var sc TrigramScratch
+	var got, want []uint32
+	for _, pat := range [][]byte{
+		[]byte("aaa_common_pad_zzz_unique_long_needle_0123456789abcdef_common_pad_aaa"),
+		[]byte("zzz_unique"),
+		[]byte("common_pad_zzz"),
+	} {
+		want = linearScanContains(docs, pat, want)
+		got = idx.QueryLikeInto(pat, func(id uint32) bool {
+			return bytes.Contains(docs[id], pat)
+		}, got, &sc)
+		if !slicesEqualU32(got, want) {
+			t.Fatalf("pattern %q mismatch: got=%v want=%v", pat, got, want)
+		}
+	}
+}
+
 func TestTRG1SerializationFailClosed(t *testing.T) {
 	docs := genLogCorpus(500)
 	idx := BuildTrigramIndex(docs)
