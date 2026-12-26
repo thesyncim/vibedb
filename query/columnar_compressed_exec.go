@@ -136,6 +136,7 @@ type tbMergeScratch struct {
 	preds      []CompressedPredicate
 	aggSpecs   []columnbatch.TimeBucketAggSpec
 	outSlot    []int
+	singleSnap [1]*durable.Snapshot
 	groupScale int8
 }
 
@@ -4383,26 +4384,19 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 	if s == nil || s.extAgg == nil || s.tree == nil || e == nil {
 		return Cursor{}, false, 0, nil
 	}
-	var (
-		snaps  []*durable.Snapshot
-		schema *ColumnarSchema
-		stack  [1]*durable.Snapshot
-	)
+	var schema *ColumnarSchema
 	switch src.kind {
 	case sourceMultiFileColumnar:
 		mp := (*multiFileColumnarPayload)(src.payload)
 		if mp == nil || mp.schema == nil {
 			return Cursor{}, false, 0, nil
 		}
-		snaps = mp.snaps
 		schema = mp.schema
 	case sourceFileColumnar:
 		schema = (*ColumnarSchema)(src.payload)
 		if schema == nil || src.file == nil {
 			return Cursor{}, false, 0, nil
 		}
-		stack[0] = src.file
-		snaps = stack[:]
 	default:
 		return Cursor{}, false, 0, nil
 	}
@@ -4520,6 +4514,14 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 	aggSpecs := ms.aggSpecs
 	nAggs := len(aggSpecs)
 
+	var snaps []*durable.Snapshot
+	if src.kind == sourceMultiFileColumnar {
+		snaps = (*multiFileColumnarPayload)(src.payload).snaps
+	} else {
+		ms.singleSnap[0] = src.file
+		snaps = ms.singleSnap[:]
+	}
+
 	var (
 		totalRows uint64
 		nonEmpty  int
@@ -4539,6 +4541,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 	if !alwaysFalse && nonEmpty > 0 {
 		nOpt, nerr := normalizeFileOptions(e.Options)
 		if nerr != nil {
+			ms.singleSnap[0] = nil
 			return Cursor{}, true, 0, nerr
 		}
 		workers := nOpt.workers
@@ -4625,6 +4628,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 				}
 				return nil
 			})
+		ms.singleSnap[0] = nil
 		if errors.Is(scanErr, errColumnarNeedFallback) {
 			return Cursor{}, false, 0, nil
 		}
@@ -4676,6 +4680,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 			}
 		}
 	} else {
+		ms.singleSnap[0] = nil
 		cs.RowsTotal = totalRows
 	}
 
