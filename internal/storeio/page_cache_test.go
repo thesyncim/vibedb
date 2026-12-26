@@ -1391,7 +1391,7 @@ func TestPageCacheBlockAllocatorExactSpanRoundTrips(t *testing.T) {
 		if got := blocks.zoneClasses[0]; got != pageCacheBlockUnassigned {
 			t.Fatalf("put(%d) zone class = %d, want unassigned", span, got)
 		}
-		if got := blocks.spans[0]; got != 16 {
+		if got := blocks.spanAt(0); got != 16 {
 			t.Fatalf("put(%d) restored run length %d, want 16", span, got)
 		}
 	}
@@ -1405,7 +1405,7 @@ func TestPageCacheBlockAllocatorExactSpanRoundTrips(t *testing.T) {
 	if got := partial.zoneClasses[2]; got != pageCacheBlockUnassigned {
 		t.Fatalf("partial zone reset class = %d, want unassigned", got)
 	}
-	if got := partial.spans[32]; got != 5 {
+	if got := partial.spanAt(32); got != 5 {
 		t.Fatalf("partial zone restored run length %d, want 5", got)
 	}
 }
@@ -1416,7 +1416,7 @@ func TestPageCacheBlockAllocatorFilesExactSplitRemainders(t *testing.T) {
 	if !ok || first != 0 {
 		t.Fatalf("take(5) = (%d,%v), want (0,true)", first, ok)
 	}
-	if got := blocks.spans[5]; got != 11 {
+	if got := blocks.spanAt(5); got != 11 {
 		t.Fatalf("first remainder length = %d, want 11", got)
 	}
 	if got := blocks.head(pageCacheBlockLarge, 11); got != 5 {
@@ -1426,7 +1426,7 @@ func TestPageCacheBlockAllocatorFilesExactSplitRemainders(t *testing.T) {
 	if !ok || second != 5 {
 		t.Fatalf("take(6) = (%d,%v), want (5,true)", second, ok)
 	}
-	if got := blocks.spans[11]; got != 5 {
+	if got := blocks.spanAt(11); got != 5 {
 		t.Fatalf("second remainder length = %d, want 5", got)
 	}
 	third, ok := blocks.take(5)
@@ -1451,7 +1451,7 @@ func TestPageCacheBlockAllocatorThreeWayCoalescing(t *testing.T) {
 	blocks.put(allocated[0], 4)
 	blocks.put(allocated[2], 4)
 	blocks.put(allocated[1], 4)
-	if got := blocks.spans[0]; got != 12 {
+	if got := blocks.spanAt(0); got != 12 {
 		t.Fatalf("three-way merged run length = %d, want 12", got)
 	}
 	index, ok := blocks.take(12)
@@ -1463,7 +1463,7 @@ func TestPageCacheBlockAllocatorThreeWayCoalescing(t *testing.T) {
 	if got := blocks.zoneClasses[0]; got != pageCacheBlockUnassigned {
 		t.Fatalf("fully coalesced zone class = %d, want unassigned", got)
 	}
-	if got := blocks.spans[0]; got != 16 {
+	if got := blocks.spanAt(0); got != 16 {
 		t.Fatalf("fully coalesced run length = %d, want 16", got)
 	}
 }
@@ -2211,13 +2211,23 @@ func newPageCacheBlocks(slots, maxSpan int) pageCacheBlocks {
 func TestPageCacheRunLinkWidthBoundary(t *testing.T) {
 	for _, slots := range []int{65535, 65536, 65537} {
 		blocks := newPageCacheBlocks(slots, 1)
-		if (blocks.narrow != nil) != (slots <= 65535) || len(blocks.narrow)+len(blocks.wide) != slots {
-			t.Fatalf("slots=%d narrow=%d wide=%d", slots, len(blocks.narrow), len(blocks.wide))
+		if blocks.isWide != (slots > 65535) ||
+			(blocks.narrowBlocks != nil) != (slots <= 65535) ||
+			(blocks.wideBlocks != nil) != (slots > 65535) ||
+			int(blocks.totalSlots) != slots {
+			t.Fatalf("slots=%d isWide=%v narrowBlocks=%d wideBlocks=%d total=%d",
+				slots, blocks.isWide, len(blocks.narrowBlocks), len(blocks.wideBlocks), blocks.totalSlots)
+		}
+		if got := blocks.allocatedBlocks(); got != 0 {
+			t.Fatalf("slots=%d allocated %d blocks eagerly on init", slots, got)
 		}
 		// Remove the middle and tail, then make the highest address a head.
 		middle := slots / 2
 		blocks.takeAt(middle)
 		blocks.takeAt(slots - 1)
+		if got := blocks.allocatedBlocks(); got > 2 {
+			t.Fatalf("slots=%d allocated %d blocks after touching 2 slots", slots, got)
+		}
 		blocks.put(middle, 1)
 		blocks.put(slots-1, 1)
 		check := func(want int) {
