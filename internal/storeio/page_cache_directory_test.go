@@ -98,4 +98,7 @@ func TestPageCacheSparseDirectoryScan(t *testing.T) {
 			t.Fatalf("allocated block %d during scan", i)
 		}
 	}
+	if got := c.blocks.allocatedBlocks(); got != 1 {
+		t.Fatalf("allocated %d run-allocator blocks, want 1 (tail only)", got)
+	}
 }

@@ -19,36 +19,154 @@ type pageCacheBlockLink[T uint16 | uint32] struct {
 	next, prev T
 }
 
+const (
+	pageCacheBlockDirShift = 8
+	pageCacheBlockDirSize  = 1 << pageCacheBlockDirShift
+	pageCacheBlockDirMask  = pageCacheBlockDirSize - 1
+)
+
+type pageCacheBlockNarrow struct {
+	spans [pageCacheBlockDirSize]uint8
+	links [pageCacheBlockDirSize]pageCacheBlockLink[uint16]
+}
+
+type pageCacheBlockWide struct {
+	spans [pageCacheBlockDirSize]uint8
+	links [pageCacheBlockDirSize]pageCacheBlockLink[uint32]
+}
+
 // pageCacheBlocks is a bounded exact-span run allocator for the cache arena.
 // Free runs never cross max-page-sized zone boundaries. Each zone's runs live
 // in exact-length lists belonging to the zone's current size class.
+//
+// Backing span and link arrays are partitioned into lazy 256-slot blocks and
+// zones are seeded on demand so a small table sharing a large ResidentBytes
+// budget allocates only the directory blocks it actually touches.
 type pageCacheBlocks struct {
 	// heads is class-major: each class owns one intrusive free-list head for
 	// every exact run length from one through zoneSlots.
 	heads []uint32
-	// Only free-run heads have a nonzero span. Exactly one link array
-	// is present. Scanning a zone needs only the contiguous span bytes.
-	spans           []uint8
-	narrow          []pageCacheBlockLink[uint16]
-	wide            []pageCacheBlockLink[uint32]
-	zoneClasses     []pageCacheBlockClass
-	zoneSlots       uint32
-	crossClassTakes uint64
+	// Exactly one block slice is non-nil based on isWide. Blocks start nil and
+	// are allocated when a zone inside that 256-slot range is first seeded.
+	narrowBlocks     []*pageCacheBlockNarrow
+	wideBlocks       []*pageCacheBlockWide
+	zoneClasses      []pageCacheBlockClass
+	zoneSeeded       []uint64
+	zoneSeededInline uint64
+	totalSlots       uint32
+	zoneSlots        uint32
+	fullZones        uint32
+	nextFreeZone     uint32
+	tailSize         uint8
+	isWide           bool
+	crossClassTakes  uint64
 }
 
-func (blocks *pageCacheBlocks) init(maxSpan int) {
-	slots := len(blocks.spans)
-	blocks.zoneSlots = uint32(maxSpan)
-	for index := range blocks.heads {
-		blocks.heads[index] = pageCacheNoBlock
+func (b *pageCacheBlocks) init(slots, maxSpan int) {
+	b.totalSlots = uint32(slots)
+	b.zoneSlots = uint32(maxSpan)
+	b.fullZones = uint32(slots / maxSpan)
+	b.tailSize = uint8(slots % maxSpan)
+	b.nextFreeZone = 0
+	b.isWide = slots > 1<<16-1
+	b.crossClassTakes = 0
+
+	zones := (slots + maxSpan - 1) / maxSpan
+	blockCount := (slots + pageCacheBlockDirSize - 1) / pageCacheBlockDirSize
+
+	b.heads = make([]uint32, int(pageCacheBlockClassCount)*maxSpan)
+	for index := range b.heads {
+		b.heads[index] = pageCacheNoBlock
 	}
-	// Only free-run heads use next/prev. A zero span already marks
-	// non-head slots, so avoid touching the full links array on open.
-	// add prepends. Seed in reverse so a cold cache touches a compact
-	// prefix of both the frame directory and the backing arena.
-	for start := (slots - 1) / maxSpan * maxSpan; slots > 0 && start >= 0; start -= maxSpan {
-		blocks.add(uint32(start), uint8(min(maxSpan, slots-start)))
+	if !b.isWide {
+		b.narrowBlocks = make([]*pageCacheBlockNarrow, blockCount)
+		b.wideBlocks = nil
+	} else {
+		b.narrowBlocks = nil
+		b.wideBlocks = make([]*pageCacheBlockWide, blockCount)
 	}
+	b.zoneClasses = make([]pageCacheBlockClass, zones)
+	if zones <= 64 {
+		b.zoneSeeded = nil
+		b.zoneSeededInline = 0
+	} else {
+		b.zoneSeeded = make([]uint64, (zones+63)/64)
+		b.zoneSeededInline = 0
+	}
+}
+
+func (b *pageCacheBlocks) isZoneSeeded(zone uint32) bool {
+	if b.zoneSeeded == nil {
+		return b.zoneSeededInline&(uint64(1)<<zone) != 0
+	}
+	return b.zoneSeeded[zone>>6]&(uint64(1)<<(zone&63)) != 0
+}
+
+func (b *pageCacheBlocks) seedZone(zone uint32) {
+	start := zone * b.zoneSlots
+	end := min(start+b.zoneSlots, b.totalSlots)
+	if b.zoneSeeded == nil {
+		b.zoneSeededInline |= uint64(1) << zone
+	} else {
+		b.zoneSeeded[zone>>6] |= uint64(1) << (zone & 63)
+	}
+	b.ensureBlock(start)
+	if end > start+1 {
+		b.ensureBlock(end - 1)
+	}
+	b.add(start, uint8(end-start))
+}
+
+func (b *pageCacheBlocks) ensureBlock(index uint32) {
+	bi := index >> pageCacheBlockDirShift
+	if !b.isWide {
+		if b.narrowBlocks[bi] == nil {
+			b.narrowBlocks[bi] = new(pageCacheBlockNarrow)
+		}
+		return
+	}
+	if b.wideBlocks[bi] == nil {
+		b.wideBlocks[bi] = new(pageCacheBlockWide)
+	}
+}
+
+func (b *pageCacheBlocks) spanAt(index uint32) uint8 {
+	if !b.isWide {
+		if block := b.narrowBlocks[index>>pageCacheBlockDirShift]; block != nil {
+			return block.spans[index&pageCacheBlockDirMask]
+		}
+		return 0
+	}
+	if block := b.wideBlocks[index>>pageCacheBlockDirShift]; block != nil {
+		return block.spans[index&pageCacheBlockDirMask]
+	}
+	return 0
+}
+
+func (b *pageCacheBlocks) setSpan(index uint32, span uint8) {
+	if !b.isWide {
+		b.narrowBlocks[index>>pageCacheBlockDirShift].spans[index&pageCacheBlockDirMask] = span
+		return
+	}
+	b.wideBlocks[index>>pageCacheBlockDirShift].spans[index&pageCacheBlockDirMask] = span
+}
+
+func (b *pageCacheBlocks) allocatedBlocks() int {
+	n := 0
+	if !b.isWide {
+		for _, blk := range b.narrowBlocks {
+			if blk != nil {
+				n++
+			}
+		}
+		return n
+	}
+	for _, blk := range b.wideBlocks {
+		if blk != nil {
+			n++
+		}
+	}
+	return n
 }
 
 // take removes the lowest-address part of the first available exact-size run.
@@ -58,9 +176,27 @@ func (b *pageCacheBlocks) take(span int) (int, bool) {
 		return 0, false
 	}
 	class := pageCacheBlockClassForSpan(span)
-	index, runSpan, ok := b.takeClass(class, uint8(span))
+	want := uint8(span)
+	index, runSpan, ok := b.takeClass(class, want)
 	if !ok {
-		index, runSpan, ok = b.takeClass(pageCacheBlockUnassigned, uint8(span))
+		index, runSpan, ok = b.takeClass(pageCacheBlockUnassigned, want)
+		if !ok && b.tailSize != 0 && want <= b.tailSize && !b.isZoneSeeded(b.fullZones) {
+			// Match eager seeding: prefer the trailing partial zone for small
+			// requests so full zones stay intact for MaxPageSize extents.
+			b.seedZone(b.fullZones)
+			index, runSpan, ok = b.takeClass(pageCacheBlockUnassigned, want)
+		}
+		if !ok {
+			for b.nextFreeZone < b.fullZones {
+				z := b.nextFreeZone
+				b.nextFreeZone++
+				if !b.isZoneSeeded(z) {
+					b.seedZone(z)
+					index, runSpan, ok = b.takeClass(pageCacheBlockUnassigned, want)
+					break
+				}
+			}
+		}
 		if ok {
 			b.setZoneClass(index/b.zoneSlots, class)
 		}
@@ -70,13 +206,13 @@ func (b *pageCacheBlocks) take(span int) (int, bool) {
 		if class == pageCacheBlockSmall {
 			fallback = pageCacheBlockLarge
 		}
-		index, runSpan, ok = b.takeClass(fallback, uint8(span))
+		index, runSpan, ok = b.takeClass(fallback, want)
 		if !ok {
 			return 0, false
 		}
 		b.crossClassTakes++
 	}
-	if remainder := runSpan - uint8(span); remainder != 0 {
+	if remainder := runSpan - want; remainder != 0 {
 		b.add(index+uint32(span), remainder)
 	}
 	return int(index), true
@@ -88,9 +224,12 @@ func (b *pageCacheBlocks) take(span int) (int, bool) {
 func (b *pageCacheBlocks) takeAt(index int) {
 	at := uint32(index)
 	zone := at / b.zoneSlots
+	if !b.isZoneSeeded(zone) {
+		b.seedZone(zone)
+	}
 	head, span := pageCacheNoBlock, uint8(0)
 	for candidate := zone * b.zoneSlots; candidate <= at; candidate++ {
-		if runSpan := b.spans[candidate]; runSpan != 0 &&
+		if runSpan := b.spanAt(candidate); runSpan != 0 &&
 			candidate+uint32(runSpan) > at {
 			head, span = candidate, runSpan
 			break
@@ -122,12 +261,12 @@ func (b *pageCacheBlocks) put(index, span int) {
 	mergedSpan := uint8(span)
 	zone := current / b.zoneSlots
 	zoneStart := zone * b.zoneSlots
-	zoneEnd := min(zoneStart+b.zoneSlots, uint32(len(b.spans)))
+	zoneEnd := min(zoneStart+b.zoneSlots, b.totalSlots)
 
 	var previous uint32
 	hasPrevious := false
 	for candidate := zoneStart; candidate < current; candidate++ {
-		candidateSpan := b.spans[candidate]
+		candidateSpan := b.spanAt(candidate)
 		if candidateSpan != 0 && candidate+uint32(candidateSpan) == current {
 			previous = candidate
 			hasPrevious = true
@@ -135,7 +274,7 @@ func (b *pageCacheBlocks) put(index, span int) {
 		}
 	}
 	if hasPrevious {
-		previousSpan := b.spans[previous]
+		previousSpan := b.spanAt(previous)
 		b.remove(previous, previousSpan)
 		current = previous
 		mergedSpan += previousSpan
@@ -143,7 +282,7 @@ func (b *pageCacheBlocks) put(index, span int) {
 
 	next := current + uint32(mergedSpan)
 	if next < zoneEnd {
-		if nextSpan := b.spans[next]; nextSpan != 0 {
+		if nextSpan := b.spanAt(next); nextSpan != 0 {
 			b.remove(next, nextSpan)
 			mergedSpan += nextSpan
 		}
@@ -191,9 +330,9 @@ func (b *pageCacheBlocks) setZoneClass(zone uint32, class pageCacheBlockClass) {
 		return
 	}
 	start := zone * b.zoneSlots
-	end := min(start+b.zoneSlots, uint32(len(b.spans)))
+	end := min(start+b.zoneSlots, b.totalSlots)
 	for index := start; index < end; index++ {
-		span := b.spans[index]
+		span := b.spanAt(index)
 		if span == 0 {
 			continue
 		}
@@ -225,20 +364,22 @@ func (b *pageCacheBlocks) addClass(
 	index uint32, span uint8, class pageCacheBlockClass,
 ) {
 	head := b.head(class, span)
-	b.spans[index] = span
-	if b.narrow != nil {
-		prependRun(b.narrow, index, head)
+	b.ensureBlock(index)
+	b.setSpan(index, span)
+	if !b.isWide {
+		bi, off := index>>pageCacheBlockDirShift, index&pageCacheBlockDirMask
+		b.narrowBlocks[bi].links[off] = pageCacheBlockLink[uint16]{next: uint16(head + 1)}
+		if head != pageCacheNoBlock {
+			b.narrowBlocks[head>>pageCacheBlockDirShift].links[head&pageCacheBlockDirMask].prev = uint16(index + 1)
+		}
 	} else {
-		prependRun(b.wide, index, head)
+		bi, off := index>>pageCacheBlockDirShift, index&pageCacheBlockDirMask
+		b.wideBlocks[bi].links[off] = pageCacheBlockLink[uint32]{next: head + 1}
+		if head != pageCacheNoBlock {
+			b.wideBlocks[head>>pageCacheBlockDirShift].links[head&pageCacheBlockDirMask].prev = index + 1
+		}
 	}
 	b.setHead(class, span, index)
-}
-
-func prependRun[T uint16 | uint32](links []pageCacheBlockLink[T], index, head uint32) {
-	links[index] = pageCacheBlockLink[T]{next: T(head + 1)}
-	if head != pageCacheNoBlock {
-		links[head].prev = T(index + 1)
-	}
 }
 
 func (b *pageCacheBlocks) remove(index uint32, span uint8) {
@@ -248,27 +389,34 @@ func (b *pageCacheBlocks) remove(index uint32, span uint8) {
 func (b *pageCacheBlocks) removeClass(
 	index uint32, span uint8, class pageCacheBlockClass,
 ) {
-	if b.spans[index] != span {
+	if b.spanAt(index) != span {
 		panic("storeio: page-cache free-run invariant")
 	}
-	b.spans[index] = 0
-	if b.narrow != nil {
-		unlinkRun(b.narrow, index, &b.heads[b.listIndex(class, span)])
-	} else {
-		unlinkRun(b.wide, index, &b.heads[b.listIndex(class, span)])
+	b.setSpan(index, 0)
+	head := &b.heads[b.listIndex(class, span)]
+	if !b.isWide {
+		link := b.narrowBlocks[index>>pageCacheBlockDirShift].links[index&pageCacheBlockDirMask]
+		if link.prev == 0 {
+			*head = uint32(link.next) - 1
+		} else {
+			prev := uint32(link.prev) - 1
+			b.narrowBlocks[prev>>pageCacheBlockDirShift].links[prev&pageCacheBlockDirMask].next = link.next
+		}
+		if link.next != 0 {
+			next := uint32(link.next) - 1
+			b.narrowBlocks[next>>pageCacheBlockDirShift].links[next&pageCacheBlockDirMask].prev = link.prev
+		}
+		return
 	}
-}
-
-// The span byte invalidates this link. prependRun overwrites both
-// fields before another run at this index can become reachable.
-func unlinkRun[T uint16 | uint32](links []pageCacheBlockLink[T], index uint32, head *uint32) {
-	link := links[index]
+	link := b.wideBlocks[index>>pageCacheBlockDirShift].links[index&pageCacheBlockDirMask]
 	if link.prev == 0 {
-		*head = uint32(link.next) - 1
+		*head = link.next - 1
 	} else {
-		links[link.prev-1].next = link.next
+		prev := link.prev - 1
+		b.wideBlocks[prev>>pageCacheBlockDirShift].links[prev&pageCacheBlockDirMask].next = link.next
 	}
 	if link.next != 0 {
-		links[link.next-1].prev = link.prev
+		next := link.next - 1
+		b.wideBlocks[next>>pageCacheBlockDirShift].links[next&pageCacheBlockDirMask].prev = link.prev
 	}
 }

@@ -49,15 +49,7 @@ func (c *PageCache) initDirectory(slots, span int) {
 	c.dirtyZoneSlots = make([]uint16, zones)
 	c.dirtyOpenZones = make([]uint64, (zones+63)/64)
 	c.evictionScratch = make([]uint32, span)
-	c.blocks.heads = make([]uint32, int(pageCacheBlockClassCount)*span)
-	c.blocks.spans = make([]uint8, slots)
-	if slots <= 1<<16-1 {
-		c.blocks.narrow = make([]pageCacheBlockLink[uint16], slots)
-	} else {
-		c.blocks.wide = make([]pageCacheBlockLink[uint32], slots)
-	}
-	c.blocks.zoneClasses = make([]pageCacheBlockClass, zones)
-	c.blocks.init(span)
+	c.blocks.init(slots, span)
 }
 
 func (c *PageCache) growTableLocked() {

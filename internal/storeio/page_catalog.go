@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 const (
@@ -348,17 +350,22 @@ func BuildCanonicalPageCatalog(
 		cursor += 4 + len(suffix)
 		previous = value
 	}
+	var lookupStack [128]byte
+	lookup := func(s string) uint16 {
+		id, _ := stringIDs.Get(append(lookupStack[:0], s...))
+		return id
+	}
 	for _, definition := range physical {
 		canonical[cursor] = byte(len(definition.paths))
 		cursor += 2
 		for _, path := range definition.paths {
-			binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], stringIDs[path])
+			binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], lookup(path))
 			cursor += 2
 		}
 	}
 	for _, index := range normalized.Indexes {
 		physicalID := pageCatalogPhysicalIndex(physical, index.Paths)
-		binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], stringIDs[index.Name])
+		binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], lookup(index.Name))
 		canonical[cursor+2] = byte(physicalID)
 		if index.Unique {
 			canonical[cursor+3] = pageCatalogIndexUnique
@@ -366,12 +373,12 @@ func BuildCanonicalPageCatalog(
 		cursor += 4
 	}
 	for _, path := range normalized.SkipPaths {
-		binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], stringIDs[path])
+		binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], lookup(path))
 		cursor += 2
 	}
 	if normalized.Schema != nil {
 		for _, field := range normalized.Schema.Fields {
-			binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], stringIDs[field.Path])
+			binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], lookup(field.Path))
 			binary.LittleEndian.PutUint16(canonical[cursor+2:cursor+4], field.Types)
 			if field.Required {
 				canonical[cursor+4] = 1
@@ -380,8 +387,8 @@ func BuildCanonicalPageCatalog(
 		}
 	}
 	for _, tin := range normalizedTin {
-		binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], stringIDs[tin.Name])
-		binary.LittleEndian.PutUint16(canonical[cursor+2:cursor+4], stringIDs[tin.Path])
+		binary.LittleEndian.PutUint16(canonical[cursor:cursor+2], lookup(tin.Name))
+		binary.LittleEndian.PutUint16(canonical[cursor+2:cursor+4], lookup(tin.Path))
 		binary.LittleEndian.PutUint16(
 			canonical[cursor+4:cursor+6], pageCatalogTinEncodingVersion,
 		)
@@ -662,7 +669,7 @@ func normalizePageCatalogSchema(schema *PageCatalogSchema) (*PageCatalogSchema, 
 func pageCatalogStrings(
 	definition PageCatalogDefinition,
 	physical []pageCatalogPhysicalDefinition,
-) ([]string, map[string]uint16, error) {
+) ([]string, *bytemap.Table[uint16], error) {
 	capacity := len(definition.Indexes) + len(definition.TinIndexes)*2 + len(definition.SkipPaths)
 	for _, entry := range physical {
 		capacity += len(entry.paths)
@@ -694,9 +701,10 @@ func pageCatalogStrings(
 			ErrPageCatalogDefinition, len(values), PageCatalogMaxUniqueStrings,
 		)
 	}
-	ids := make(map[string]uint16, len(values))
+	ids := bytemap.NewTable[uint16](len(values))
+	var scratchStack [128]byte
 	for i, value := range values {
-		ids[value] = uint16(i)
+		ids.Put(append(scratchStack[:0], value...), uint16(i))
 	}
 	return values, ids, nil
 }
@@ -817,19 +825,19 @@ func decodeCanonicalPageCatalogDefinition(
 		cursor += suffix
 	}
 	allStrings := string(strArena)
-	values := make([]string, len(spans))
-	for i, sp := range spans {
-		values[i] = allStrings[sp.off:sp.end]
+	stringAt := func(id uint16) string {
+		sp := spans[id]
+		return allStrings[sp.off:sp.end]
 	}
 
 	physicalEnd := cursor + int(physicalBytes)
 	physical := make([]pageCatalogPhysicalDefinition, int(physicalCount))
 	var usedStringsStack [256]bool
 	var usedStrings []bool
-	if len(values) <= len(usedStringsStack) {
-		usedStrings = usedStringsStack[:len(values)]
+	if len(spans) <= len(usedStringsStack) {
+		usedStrings = usedStringsStack[:len(spans)]
 	} else {
-		usedStrings = make([]bool, len(values))
+		usedStrings = make([]bool, len(spans))
 	}
 	var physicalArena []string
 	if maxPaths := (int(physicalBytes) - 2*int(physicalCount)) / 2; maxPaths > 0 {
@@ -854,13 +862,13 @@ func decodeCanonicalPageCatalogDefinition(
 		for range count {
 			id := binary.LittleEndian.Uint16(src[cursor : cursor+2])
 			cursor += 2
-			if int(id) >= len(values) ||
-				pageCatalogPointerSyntax(values[id], true) != nil {
+			if int(id) >= len(spans) ||
+				pageCatalogPointerSyntax(stringAt(id), true) != nil {
 				return PageCatalogDefinition{}, nil, fmt.Errorf(
 					"%w: physical index string", ErrPageCatalogCorrupt,
 				)
 			}
-			physicalArena = append(physicalArena, values[id])
+			physicalArena = append(physicalArena, stringAt(id))
 			usedStrings[id] = true
 		}
 		end := len(physicalArena)
@@ -902,10 +910,15 @@ func decodeCanonicalPageCatalogDefinition(
 		physicalID := src[cursor+2]
 		recordFlags := src[cursor+3]
 		cursor += 4
-		if int(nameID) >= len(values) ||
+		if int(nameID) >= len(spans) ||
 			int(physicalID) >= len(physical) ||
-			recordFlags&^pageCatalogIndexUnique != 0 ||
-			values[nameID] == "" || i != 0 && values[nameID] <= previousName {
+			recordFlags&^pageCatalogIndexUnique != 0 {
+			return PageCatalogDefinition{}, nil, fmt.Errorf(
+				"%w: logical index alias", ErrPageCatalogCorrupt,
+			)
+		}
+		name := stringAt(nameID)
+		if name == "" || i != 0 && name <= previousName {
 			return PageCatalogDefinition{}, nil, fmt.Errorf(
 				"%w: logical index alias", ErrPageCatalogCorrupt,
 			)
@@ -914,11 +927,11 @@ func decodeCanonicalPageCatalogDefinition(
 		aliasArena = append(aliasArena, physical[physicalID].paths...)
 		end := len(aliasArena)
 		indexes[i] = PageCatalogIndex{
-			Name:   values[nameID],
+			Name:   name,
 			Paths:  aliasArena[start:end:end],
 			Unique: recordFlags&pageCatalogIndexUnique != 0,
 		}
-		previousName = values[nameID]
+		previousName = name
 		usedStrings[nameID] = true
 		usedPhysical[physicalID] = true
 	}
@@ -935,15 +948,20 @@ func decodeCanonicalPageCatalogDefinition(
 	for i := range skipPaths {
 		id := binary.LittleEndian.Uint16(src[cursor : cursor+2])
 		cursor += 2
-		if int(id) >= len(values) ||
-			pageCatalogPointerSyntax(values[id], true) != nil ||
-			i != 0 && values[id] <= previous {
+		if int(id) >= len(spans) {
 			return PageCatalogDefinition{}, nil, fmt.Errorf(
 				"%w: skip path", ErrPageCatalogCorrupt,
 			)
 		}
-		skipPaths[i] = values[id]
-		previous = values[id]
+		path := stringAt(id)
+		if pageCatalogPointerSyntax(path, true) != nil ||
+			i != 0 && path <= previous {
+			return PageCatalogDefinition{}, nil, fmt.Errorf(
+				"%w: skip path", ErrPageCatalogCorrupt,
+			)
+		}
+		skipPaths[i] = path
+		previous = path
 		usedStrings[id] = true
 	}
 
@@ -959,20 +977,25 @@ func decodeCanonicalPageCatalogDefinition(
 			required := src[cursor+4]
 			reserved := src[cursor+5]
 			cursor += 6
-			if int(id) >= len(values) ||
-				pageCatalogPointerSyntax(values[id], false) != nil ||
+			if int(id) >= len(spans) {
+				return PageCatalogDefinition{}, nil, fmt.Errorf(
+					"%w: schema field", ErrPageCatalogCorrupt,
+				)
+			}
+			path := stringAt(id)
+			if pageCatalogPointerSyntax(path, false) != nil ||
 				!validPageCatalogSchemaTypes(types) ||
 				canonicalPageCatalogSchemaTypes(types) != types ||
 				required > 1 || reserved != 0 ||
-				i != 0 && values[id] <= previous {
+				i != 0 && path <= previous {
 				return PageCatalogDefinition{}, nil, fmt.Errorf(
 					"%w: schema field", ErrPageCatalogCorrupt,
 				)
 			}
 			schema.Fields[i] = PageCatalogSchemaField{
-				Path: values[id], Types: types, Required: required != 0,
+				Path: path, Types: types, Required: required != 0,
 			}
-			previous = values[id]
+			previous = path
 			usedStrings[id] = true
 		}
 	}
@@ -984,17 +1007,23 @@ func decodeCanonicalPageCatalogDefinition(
 		version := binary.LittleEndian.Uint16(src[cursor+4 : cursor+6])
 		reserved := binary.LittleEndian.Uint16(src[cursor+6 : cursor+8])
 		cursor += pageCatalogTinRecordSize
-		if int(nameID) >= len(values) || int(pathID) >= len(values) ||
-			version != pageCatalogTinEncodingVersion || reserved != 0 ||
-			values[nameID] == "" ||
-			pageCatalogPointerSyntax(values[pathID], true) != nil ||
-			i != 0 && values[nameID] <= previousTin {
+		if int(nameID) >= len(spans) || int(pathID) >= len(spans) ||
+			version != pageCatalogTinEncodingVersion || reserved != 0 {
 			return PageCatalogDefinition{}, nil, fmt.Errorf(
 				"%w: tin index", ErrPageCatalogCorrupt,
 			)
 		}
-		tin[i] = PageCatalogTinIndex{Name: values[nameID], Path: values[pathID]}
-		previousTin = values[nameID]
+		name := stringAt(nameID)
+		path := stringAt(pathID)
+		if name == "" ||
+			pageCatalogPointerSyntax(path, true) != nil ||
+			i != 0 && name <= previousTin {
+			return PageCatalogDefinition{}, nil, fmt.Errorf(
+				"%w: tin index", ErrPageCatalogCorrupt,
+			)
+		}
+		tin[i] = PageCatalogTinIndex{Name: name, Path: path}
+		previousTin = name
 		usedStrings[nameID] = true
 		usedStrings[pathID] = true
 	}

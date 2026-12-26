@@ -19,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
@@ -413,15 +415,17 @@ func ViewFloat32(b []byte) ([]float32, error) { return ViewSlice[float32](b) }
 // idempotent Close lifecycle (no runtime.SetFinalizer) and lock-free reader
 // pinning so Close drains in-flight readers before unmapping.
 type MmapRegion struct {
-	mu        sync.Mutex
-	pinState  atomic.Int64
-	drainCh   chan struct{}
-	unmapped  bool
-	data      []byte
-	baseAddr  uintptr
-	mappedLen uintptr
-	handle    mmapPlatformHandle
-	size      int64
+	mu              sync.Mutex
+	pinState        atomic.Int64
+	drainCh         chan struct{}
+	unmapped        bool
+	data            []byte
+	baseAddr        uintptr
+	mappedLen       uintptr
+	handle          mmapPlatformHandle
+	size            int64
+	memID           uint64
+	memTrackedBytes uint64
 }
 
 // OpenMmapReadOnly opens path read-only and maps its complete contents into
@@ -455,13 +459,20 @@ func OpenMmapReadOnly(path string) (*MmapRegion, error) {
 		return nil, err
 	}
 	clamped := SliceBytes3(data)
+	var memID, memTrackedBytes uint64
+	if handle.isOSMapped() {
+		memTrackedBytes = uint64(len(clamped))
+		memID = memlife.RecordAlloc(memlife.TagStoreIOArena, memTrackedBytes)
+	}
 	return &MmapRegion{
-		drainCh:   make(chan struct{}),
-		data:      clamped,
-		baseAddr:  uintptr(unsafe.Pointer(unsafe.SliceData(clamped))),
-		mappedLen: uintptr(len(clamped)),
-		handle:    handle,
-		size:      size,
+		drainCh:         make(chan struct{}),
+		data:            clamped,
+		baseAddr:        uintptr(unsafe.Pointer(unsafe.SliceData(clamped))),
+		mappedLen:       uintptr(len(clamped)),
+		handle:          handle,
+		size:            size,
+		memID:           memID,
+		memTrackedBytes: memTrackedBytes,
 	}, nil
 }
 
@@ -527,8 +538,13 @@ func (r *MmapRegion) Unpin() {
 
 // Close marks r closed, blocks until all pinned in-flight readers call Unpin,
 // and unmaps the underlying memory region. Close is idempotent and safe to
-// call concurrently with pinned readers.
+// call concurrently with pinned readers. memlife counters are decremented only
+// after the OS unmap succeeds, so a failed unmap remains tracked and retryable.
 func (r *MmapRegion) Close() error {
+	return r.closeWith(munmapRegion)
+}
+
+func (r *MmapRegion) closeWith(unmap func([]byte, mmapPlatformHandle) error) error {
 	if r == nil {
 		return nil
 	}
@@ -552,12 +568,19 @@ func (r *MmapRegion) Close() error {
 	if prev&^pinClosedBit != 0 && r.drainCh != nil {
 		<-r.drainCh
 	}
+	if err := unmap(r.data, r.handle); err != nil {
+		return err
+	}
 	r.unmapped = true
-	data := r.data
-	handle := r.handle
 	r.data = nil
 	r.handle = mmapPlatformHandle{}
-	return munmapRegion(data, handle)
+	if r.memTrackedBytes != 0 {
+		memID, tracked := r.memID, r.memTrackedBytes
+		r.memID = 0
+		r.memTrackedBytes = 0
+		memlife.RecordFree(memlife.TagStoreIOArena, memID, tracked)
+	}
+	return nil
 }
 
 // Closed reports whether Close has been initiated on r.
