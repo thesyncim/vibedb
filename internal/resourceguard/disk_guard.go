@@ -238,11 +238,7 @@ func NewDiskSpaceGuard(opts DiskSpaceOptions) *DiskSpaceGuard {
 	hard := opts.HardReserveBytes
 	soft := opts.SoftReserveBytes
 	if soft < hard {
-		if hard > math.MaxUint64/2 {
-			soft = math.MaxUint64
-		} else {
-			soft = hard * 2
-		}
+		soft = addSatUint64(hard, hard)
 	}
 	hardPct := min(opts.HardReservePercent, 99)
 	softPct := min(opts.SoftReservePercent, 99)
@@ -253,9 +249,7 @@ func NewDiskSpaceGuard(opts DiskSpaceOptions) *DiskSpaceGuard {
 	if hysteresis == 0 && !opts.DisableHysteresis && hard > 0 {
 		hysteresis = hard / 16
 		if soft > hard {
-			if halfBand := (soft - hard) / 2; halfBand < hysteresis {
-				hysteresis = halfBand
-			}
+			hysteresis = min(hysteresis, (soft-hard)/2)
 		}
 	}
 
@@ -466,22 +460,13 @@ func (g *DiskSpaceGuard) Refresh() {
 func (g *DiskSpaceGuard) effectiveThresholds(totalBytes uint64) (hard, soft uint64) {
 	hard = g.hardReserveBytes
 	if g.hardReservePercent > 0 && totalBytes > 0 {
-		pctBytes := totalBytes / 100 * uint64(g.hardReservePercent)
-		if pctBytes > hard {
-			hard = pctBytes
-		}
+		hard = max(hard, totalBytes/100*uint64(g.hardReservePercent))
 	}
 	soft = g.softReserveBytes
 	if g.softReservePercent > 0 && totalBytes > 0 {
-		pctBytes := totalBytes / 100 * uint64(g.softReservePercent)
-		if pctBytes > soft {
-			soft = pctBytes
-		}
+		soft = max(soft, totalBytes/100*uint64(g.softReservePercent))
 	}
-	if soft < hard {
-		soft = hard
-	}
-	return hard, soft
+	return hard, max(soft, hard)
 }
 
 func (g *DiskSpaceGuard) evaluateDirTier(prev DiskTier, avail, hard, soft uint64) DiskTier {

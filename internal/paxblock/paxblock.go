@@ -16,10 +16,8 @@
 package paxblock
 
 import (
-	"encoding/binary"
 	"errors"
 	"math"
-	"math/bits"
 
 	"github.com/thesyncim/vibedb/internal/index"
 )
@@ -157,7 +155,6 @@ func (bc *bytesCol) growDictTable() {
 		if c == pkCtrlEmpty {
 			continue
 		}
-		h := uint64(bc.dictHash[i])
 		idx := bc.dictIdx[i]
 		// Re-hash using exact bytes for full 64-bit spread.
 		fh := hashBytes64(bc.bytesAt(idx))
@@ -169,7 +166,6 @@ func (bc *bytesCol) growDictTable() {
 		ctrl[pos] = h2
 		hashes[pos] = uint32(fh)
 		idxs[pos] = idx
-		_ = h
 	}
 	bc.dictCtrl = ctrl
 	bc.dictHash = hashes
@@ -428,13 +424,49 @@ func (b *Block) ReserveRow() (int, error) {
 	return row, nil
 }
 
-// SetInt64 sets row's int64 value in column col, updating the PK index and zone map.
-func (b *Block) SetInt64(col, row int, val int64) error {
+func updateZoneI64(zm *ZoneMap, val int64) {
+	zm.AllNull = false
+	if !zm.Valid {
+		zm.MinI64, zm.MaxI64, zm.Valid = val, val, true
+		return
+	}
+	zm.MinI64 = min(zm.MinI64, val)
+	zm.MaxI64 = max(zm.MaxI64, val)
+}
+
+func updateZoneF64(zm *ZoneMap, val float64) {
+	zm.AllNull = false
+	if math.IsNaN(val) {
+		return
+	}
+	if !zm.Valid {
+		zm.MinF64, zm.MaxF64, zm.Valid = val, val, true
+		return
+	}
+	zm.MinF64 = min(zm.MinF64, val)
+	zm.MaxF64 = max(zm.MaxF64, val)
+}
+
+func (b *Block) clearNullHot(col, row int) {
+	if len(b.nulls[col]) > 0 {
+		b.nulls[col][row>>6] &^= uint64(1) << uint(row&63)
+	}
+}
+
+func (b *Block) checkHotWrite(col, row int, kind ColKind) error {
 	if b.sealed {
 		return ErrBlockSealed
 	}
-	if col < 0 || col >= len(b.schema) || b.schema[col].Kind != ColInt64 || row < 0 || row >= b.rows {
+	if col < 0 || col >= len(b.schema) || b.schema[col].Kind != kind || row < 0 || row >= b.rows {
 		return ErrOutOfRange
+	}
+	return nil
+}
+
+// SetInt64 sets row's int64 value in column col, updating the PK index and zone map.
+func (b *Block) SetInt64(col, row int, val int64) error {
+	if err := b.checkHotWrite(col, row, ColInt64); err != nil {
+		return err
 	}
 	if col == b.pkCol {
 		if err := b.insertPK(val, uint16(row)); err != nil {
@@ -442,97 +474,44 @@ func (b *Block) SetInt64(col, row int, val int64) error {
 		}
 	}
 	b.ints[col][row] = val
-	if len(b.nulls[col]) > 0 {
-		b.nulls[col][row>>6] &^= uint64(1) << uint(row&63)
-	}
-	zm := &b.zones[col]
-	zm.AllNull = false
-	if !zm.Valid {
-		zm.MinI64, zm.MaxI64, zm.Valid = val, val, true
-	} else {
-		if val < zm.MinI64 {
-			zm.MinI64 = val
-		}
-		if val > zm.MaxI64 {
-			zm.MaxI64 = val
-		}
-	}
+	b.clearNullHot(col, row)
+	updateZoneI64(&b.zones[col], val)
 	return nil
 }
 
 // SetFloat64 sets row's float64 value in column col, updating the zone map.
 func (b *Block) SetFloat64(col, row int, val float64) error {
-	if b.sealed {
-		return ErrBlockSealed
-	}
-	if col < 0 || col >= len(b.schema) || b.schema[col].Kind != ColFloat64 || row < 0 || row >= b.rows {
-		return ErrOutOfRange
+	if err := b.checkHotWrite(col, row, ColFloat64); err != nil {
+		return err
 	}
 	b.floats[col][row] = val
-	if len(b.nulls[col]) > 0 {
-		b.nulls[col][row>>6] &^= uint64(1) << uint(row&63)
-	}
-	zm := &b.zones[col]
-	zm.AllNull = false
-	if !math.IsNaN(val) {
-		if !zm.Valid {
-			zm.MinF64, zm.MaxF64, zm.Valid = val, val, true
-		} else {
-			if val < zm.MinF64 {
-				zm.MinF64 = val
-			}
-			if val > zm.MaxF64 {
-				zm.MaxF64 = val
-			}
-		}
-	}
+	b.clearNullHot(col, row)
+	updateZoneF64(&b.zones[col], val)
 	return nil
 }
 
 // SetBool sets row's boolean value in column col.
 func (b *Block) SetBool(col, row int, val bool) error {
-	if b.sealed {
-		return ErrBlockSealed
-	}
-	if col < 0 || col >= len(b.schema) || b.schema[col].Kind != ColBool || row < 0 || row >= b.rows {
-		return ErrOutOfRange
+	if err := b.checkHotWrite(col, row, ColBool); err != nil {
+		return err
 	}
 	b.bools[col][row] = val
-	if len(b.nulls[col]) > 0 {
-		b.nulls[col][row>>6] &^= uint64(1) << uint(row&63)
-	}
+	b.clearNullHot(col, row)
 	iv := int64(0)
 	if val {
 		iv = 1
 	}
-	zm := &b.zones[col]
-	zm.AllNull = false
-	if !zm.Valid {
-		zm.MinI64, zm.MaxI64, zm.Valid = iv, iv, true
-	} else {
-		if iv < zm.MinI64 {
-			zm.MinI64 = iv
-		}
-		if iv > zm.MaxI64 {
-			zm.MaxI64 = iv
-		}
-	}
+	updateZoneI64(&b.zones[col], iv)
 	return nil
 }
 
 // SetBytes interns val into column col's dictionary arena and stores its code at row.
 func (b *Block) SetBytes(col, row int, val []byte) error {
-	if b.sealed {
-		return ErrBlockSealed
+	if err := b.checkHotWrite(col, row, ColBytes); err != nil {
+		return err
 	}
-	if col < 0 || col >= len(b.schema) || b.schema[col].Kind != ColBytes || row < 0 || row >= b.rows {
-		return ErrOutOfRange
-	}
-	code := b.bytes[col].intern(val)
-	b.bytes[col].codes[row] = code
-	if len(b.nulls[col]) > 0 {
-		b.nulls[col][row>>6] &^= uint64(1) << uint(row&63)
-	}
+	b.bytes[col].codes[row] = b.bytes[col].intern(val)
+	b.clearNullHot(col, row)
 	b.zones[col].AllNull = false
 	return nil
 }
@@ -634,7 +613,3 @@ func encodeNullBytes(dst []byte, words []uint64, rows int) []byte {
 	}
 	return dst
 }
-
-// Used to keep imports strictly utilized when sealing metadata is parsed.
-var _ = binary.LittleEndian
-var _ = bits.TrailingZeros64

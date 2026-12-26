@@ -10,6 +10,7 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/crc32c"
 )
@@ -127,7 +128,6 @@ type UCT1RadixSpiller struct {
 	decArena []byte
 	deltaTmp []byte
 	forTmp   []byte
-	dictTmp  []byte
 }
 
 // NewUCT1RadixSpiller creates a new spiller and its temporary partition directory.
@@ -587,14 +587,8 @@ func packBitsU64(dst []byte, vals []int64, base int64, bw int) []byte {
 	n := len(vals)
 	outLen := (n*bw + 7) >> 3
 	start := len(dst)
-	if cap(dst) < start+outLen {
-		nd := make([]byte, start+outLen)
-		copy(nd, dst)
-		dst = nd
-	} else {
-		dst = dst[:start+outLen]
-		clear(dst[start:])
-	}
+	dst = slices.Grow(dst, outLen)[:start+outLen]
+	clear(dst[start:])
 	var acc uint64
 	var accBits uint
 	pos := start
@@ -765,34 +759,38 @@ func (s *UCT1RadixSpiller) encodeBytesCol(dst []byte, payloads [][]byte) []byte 
 	return dst
 }
 
+func decodeLenPrefixedBytes(dst [][]byte, arena, src []byte, pos, count int) ([][]byte, []byte, int, error) {
+	if cap(dst) < count {
+		dst = make([][]byte, count)
+	} else {
+		dst = dst[:count]
+	}
+	for i := range count {
+		if len(src)-pos < 4 {
+			return dst, arena, pos, ErrUCTSpillCorrupt
+		}
+		l := int(binary.LittleEndian.Uint32(src[pos:]))
+		pos += 4
+		if l < 0 || len(src)-pos < l {
+			return dst, arena, pos, ErrUCTSpillCorrupt
+		}
+		start := len(arena)
+		arena = append(arena, src[pos:pos+l]...)
+		dst[i] = arena[start : start+l]
+		pos += l
+	}
+	return dst, arena, pos, nil
+}
+
 func decodeBytesCol(dst [][]byte, arena, src []byte, pos, n int) ([][]byte, []byte, int, error) {
 	if pos >= len(src) {
 		return dst, arena, pos, ErrUCTSpillCorrupt
 	}
 	mode := src[pos]
 	pos++
-	if cap(dst) < n {
-		dst = make([][]byte, n)
-	} else {
-		dst = dst[:n]
-	}
 	switch mode {
 	case colModeRaw:
-		for i := range n {
-			if len(src)-pos < 4 {
-				return dst, arena, pos, ErrUCTSpillCorrupt
-			}
-			l := int(binary.LittleEndian.Uint32(src[pos:]))
-			pos += 4
-			if l < 0 || len(src)-pos < l {
-				return dst, arena, pos, ErrUCTSpillCorrupt
-			}
-			start := len(arena)
-			arena = append(arena, src[pos:pos+l]...)
-			dst[i] = arena[start : start+l]
-			pos += l
-		}
-		return dst, arena, pos, nil
+		return decodeLenPrefixedBytes(dst, arena, src, pos, n)
 
 	case colModeDict:
 		if len(src)-pos < 4 {
@@ -803,31 +801,24 @@ func decodeBytesCol(dst [][]byte, arena, src []byte, pos, n int) ([][]byte, []by
 		if dc < 0 || dc > 4096 {
 			return dst, arena, pos, ErrUCTSpillCorrupt
 		}
-		dict := make([][]byte, dc)
-		for i := range dc {
-			if len(src)-pos < 4 {
-				return dst, arena, pos, ErrUCTSpillCorrupt
-			}
-			l := int(binary.LittleEndian.Uint32(src[pos:]))
-			pos += 4
-			if l < 0 || len(src)-pos < l {
-				return dst, arena, pos, ErrUCTSpillCorrupt
-			}
-			start := len(arena)
-			arena = append(arena, src[pos:pos+l]...)
-			dict[i] = arena[start : start+l]
-			pos += l
+		var dict [][]byte
+		var err error
+		dict, arena, pos, err = decodeLenPrefixedBytes(nil, arena, src, pos, dc)
+		if err != nil {
+			return dst, arena, pos, err
 		}
 		if pos >= len(src) {
 			return dst, arena, pos, ErrUCTSpillCorrupt
 		}
 		codeW := int(src[pos])
 		pos++
-		if codeW != 1 && codeW != 2 {
+		if codeW != 1 && codeW != 2 || len(src)-pos < n*codeW {
 			return dst, arena, pos, ErrUCTSpillCorrupt
 		}
-		if len(src)-pos < n*codeW {
-			return dst, arena, pos, ErrUCTSpillCorrupt
+		if cap(dst) < n {
+			dst = make([][]byte, n)
+		} else {
+			dst = dst[:n]
 		}
 		for i := range n {
 			var c int

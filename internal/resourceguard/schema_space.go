@@ -1,7 +1,5 @@
 package resourceguard
 
-import "math"
-
 // SpaceIntent is what a schema change does to disk usage once it settles.
 // Admission refuses only consuming changes at the hard reserve, so an
 // operator can always free space with DDL and finish or abort jobs that were
@@ -75,11 +73,7 @@ func NodeDiskSpaceOptions(paths []string, softUsedPct, hardUsedPct int, minFreeB
 		hardReservePct = uint8(100 - hardUsedPct)
 	}
 	if softMinFreeBytes == 0 && minFreeBytes > 0 {
-		if minFreeBytes > math.MaxUint64/2 {
-			softMinFreeBytes = math.MaxUint64
-		} else {
-			softMinFreeBytes = minFreeBytes * 2
-		}
+		softMinFreeBytes = addSatUint64(minFreeBytes, minFreeBytes)
 	}
 	if len(paths) == 0 || minFreeBytes == 0 && softMinFreeBytes == 0 && hardReservePct == 0 && softReservePct == 0 {
 		return DiskSpaceOptions{}, false

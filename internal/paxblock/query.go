@@ -227,10 +227,25 @@ func (b *Block) SumColI64(col int, q *QueryScratch) (sum int64, count uint64, er
 	return sum, count, nil
 }
 
+func (b *Block) checkCell(col, row int, kind ColKind) error {
+	if col < 0 || col >= len(b.schema) || b.schema[col].Kind != kind || row < 0 || row >= b.rows {
+		return ErrOutOfRange
+	}
+	return nil
+}
+
+func (b *Block) cellDecoded(col, row int, q *QueryScratch) (*codec.UnifiedDecoded, bool, error) {
+	dec, err := b.ensureDecoded(q)
+	if err != nil {
+		return nil, false, err
+	}
+	return dec, isNullDecoded(dec, col, row), nil
+}
+
 // ReadCellI64 reads (col, row) as int64 transparently in hot or sealed mode.
 func (b *Block) ReadCellI64(col, row int, q *QueryScratch) (int64, bool, error) {
-	if col < 0 || col >= len(b.schema) || b.schema[col].Kind != ColInt64 || row < 0 || row >= b.rows {
-		return 0, false, ErrOutOfRange
+	if err := b.checkCell(col, row, ColInt64); err != nil {
+		return 0, false, err
 	}
 	if !b.sealed {
 		if b.isNullHot(col, row) {
@@ -238,20 +253,17 @@ func (b *Block) ReadCellI64(col, row int, q *QueryScratch) (int64, bool, error) 
 		}
 		return b.ints[col][row], false, nil
 	}
-	dec, err := b.ensureDecoded(q)
-	if err != nil {
-		return 0, false, err
-	}
-	if isNullDecoded(dec, col, row) {
-		return 0, true, nil
+	dec, isNull, err := b.cellDecoded(col, row, q)
+	if err != nil || isNull {
+		return 0, isNull, err
 	}
 	return dec.IntsData[col][row], false, nil
 }
 
 // ReadCellF64 reads (col, row) as float64 transparently in hot or sealed mode.
 func (b *Block) ReadCellF64(col, row int, q *QueryScratch) (float64, bool, error) {
-	if col < 0 || col >= len(b.schema) || b.schema[col].Kind != ColFloat64 || row < 0 || row >= b.rows {
-		return 0, false, ErrOutOfRange
+	if err := b.checkCell(col, row, ColFloat64); err != nil {
+		return 0, false, err
 	}
 	if !b.sealed {
 		if b.isNullHot(col, row) {
@@ -259,20 +271,17 @@ func (b *Block) ReadCellF64(col, row int, q *QueryScratch) (float64, bool, error
 		}
 		return b.floats[col][row], false, nil
 	}
-	dec, err := b.ensureDecoded(q)
-	if err != nil {
-		return 0, false, err
-	}
-	if isNullDecoded(dec, col, row) {
-		return 0, true, nil
+	dec, isNull, err := b.cellDecoded(col, row, q)
+	if err != nil || isNull {
+		return 0, isNull, err
 	}
 	return dec.FltData[col][row], false, nil
 }
 
 // ReadCellBool reads (col, row) as bool transparently in hot or sealed mode.
 func (b *Block) ReadCellBool(col, row int, q *QueryScratch) (bool, bool, error) {
-	if col < 0 || col >= len(b.schema) || b.schema[col].Kind != ColBool || row < 0 || row >= b.rows {
-		return false, false, ErrOutOfRange
+	if err := b.checkCell(col, row, ColBool); err != nil {
+		return false, false, err
 	}
 	if !b.sealed {
 		if b.isNullHot(col, row) {
@@ -280,20 +289,17 @@ func (b *Block) ReadCellBool(col, row int, q *QueryScratch) (bool, bool, error) 
 		}
 		return b.bools[col][row], false, nil
 	}
-	dec, err := b.ensureDecoded(q)
-	if err != nil {
-		return false, false, err
-	}
-	if isNullDecoded(dec, col, row) {
-		return false, true, nil
+	dec, isNull, err := b.cellDecoded(col, row, q)
+	if err != nil || isNull {
+		return false, isNull, err
 	}
 	return dec.IntsData[col][row] != 0, false, nil
 }
 
 // ReadCellBytesInto appends (col, row)'s bytes into dst[:0] transparently in hot or sealed mode.
 func (b *Block) ReadCellBytesInto(col, row int, dst []byte, q *QueryScratch) ([]byte, bool, error) {
-	if col < 0 || col >= len(b.schema) || b.schema[col].Kind != ColBytes || row < 0 || row >= b.rows {
-		return dst[:0], false, ErrOutOfRange
+	if err := b.checkCell(col, row, ColBytes); err != nil {
+		return dst[:0], false, err
 	}
 	if !b.sealed {
 		if b.isNullHot(col, row) {
@@ -302,12 +308,9 @@ func (b *Block) ReadCellBytesInto(col, row int, dst []byte, q *QueryScratch) ([]
 		bc := &b.bytes[col]
 		return append(dst[:0], bc.bytesAt(bc.codes[row])...), false, nil
 	}
-	dec, err := b.ensureDecoded(q)
-	if err != nil {
-		return dst[:0], false, err
-	}
-	if isNullDecoded(dec, col, row) {
-		return dst[:0], true, nil
+	dec, isNull, err := b.cellDecoded(col, row, q)
+	if err != nil || isNull {
+		return dst[:0], isNull, err
 	}
 	return append(dst[:0], dec.BytesData[col][row]...), false, nil
 }

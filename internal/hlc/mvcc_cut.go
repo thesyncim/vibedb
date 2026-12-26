@@ -179,6 +179,36 @@ func closedShardIdx(groupID uint64) uint64 {
 	return (groupID * fibHashMul64) >> 58
 }
 
+func (s *closedTimestampSlot) tryAdvance(closedTS Timestamp, yield bool) (done, advanced bool) {
+	if s.raw {
+		if !s.rawTS.Less(closedTS) {
+			return true, false
+		}
+		return false, false
+	}
+	for spins := 0; ; spins++ {
+		p := s.packed.Load()
+		if p&packedSlowBit != 0 {
+			return false, false
+		}
+		curW, curL := decodePacked(s.baseWall, p)
+		cur := Timestamp{WallTime: curW, Logical: curL}
+		if !cur.Less(closedTS) {
+			return true, false
+		}
+		nextP, ok := encodePacked(s.baseWall, closedTS.WallTime, closedTS.Logical)
+		if !ok {
+			return false, false
+		}
+		if s.packed.CompareAndSwap(p, nextP) {
+			return true, true
+		}
+		if yield && spins >= maxSpinIters {
+			runtime.Gosched()
+		}
+	}
+}
+
 // Advance monotonically advances the closed-timestamp watermark for groupID to closedTS.
 // It returns true if the watermark strictly increased, and false if closedTS is not
 // strictly greater than the zero Timestamp or does not exceed the group's current closed timestamp.
@@ -191,32 +221,8 @@ func (t *ClosedTimestampTracker) Advance(groupID uint64, closedTS Timestamp) boo
 	// Lock-free fast path: check/advance existing slot without acquiring shard.mu.
 	if snap := shard.snap.Load(); snap != nil {
 		if slot := (*snap)[groupID]; slot != nil {
-			if slot.raw {
-				if !slot.rawTS.Less(closedTS) {
-					return false
-				}
-			} else {
-				for spins := 0; ; spins++ {
-					p := slot.packed.Load()
-					if p&packedSlowBit != 0 {
-						break
-					}
-					curW, curL := decodePacked(slot.baseWall, p)
-					cur := Timestamp{WallTime: curW, Logical: curL}
-					if !cur.Less(closedTS) {
-						return false
-					}
-					nextP, ok := encodePacked(slot.baseWall, closedTS.WallTime, closedTS.Logical)
-					if !ok {
-						break
-					}
-					if slot.packed.CompareAndSwap(p, nextP) {
-						return true
-					}
-					if spins >= maxSpinIters {
-						runtime.Gosched()
-					}
-				}
+			if done, advanced := slot.tryAdvance(closedTS, true); done {
+				return advanced
 			}
 		}
 	}
@@ -226,31 +232,9 @@ func (t *ClosedTimestampTracker) Advance(groupID uint64, closedTS Timestamp) boo
 		shard.groups = make(map[uint64]*closedTimestampSlot)
 	}
 	if old := shard.groups[groupID]; old != nil {
-		if !old.raw {
-			// Try advancing in place before retiring for a new epoch window.
-			for {
-				p := old.packed.Load()
-				if p&packedSlowBit != 0 {
-					break
-				}
-				curW, curL := decodePacked(old.baseWall, p)
-				cur := Timestamp{WallTime: curW, Logical: curL}
-				if !cur.Less(closedTS) {
-					shard.mu.Unlock()
-					return false
-				}
-				nextP, ok := encodePacked(old.baseWall, closedTS.WallTime, closedTS.Logical)
-				if !ok {
-					break
-				}
-				if old.packed.CompareAndSwap(p, nextP) {
-					shard.mu.Unlock()
-					return true
-				}
-			}
-		} else if !old.rawTS.Less(closedTS) {
+		if done, advanced := old.tryAdvance(closedTS, false); done {
 			shard.mu.Unlock()
-			return false
+			return advanced
 		}
 		// Retire old slot first so concurrent lock-free Advances cannot mutate it
 		// after we capture its final watermark.
@@ -423,46 +407,29 @@ func (vc *VersionChain[T]) Read(cut ReadCut, readerTxnID uint64) ReadResult[T] {
 	for i := len(vc.entries) - 1; i >= 0; i-- {
 		entry := vc.entries[i]
 		decision := cut.Classify(entry.TS)
-		switch decision {
-		case ReadInvisible:
+		if decision == ReadInvisible {
 			continue
-
-		case ReadUncertainRestart:
-			if entry.Intent && readerTxnID != 0 && entry.TxnID == readerTxnID {
-				return ReadResult[T]{
-					Decision: ReadVisible,
-					Entry:    entry,
-					Found:    !entry.Deleted,
-				}
+		}
+		if entry.Intent && readerTxnID != 0 && entry.TxnID == readerTxnID {
+			return ReadResult[T]{
+				Decision: ReadVisible,
+				Entry:    entry,
+				Found:    !entry.Deleted,
 			}
+		}
+		if decision == ReadUncertainRestart {
 			return ReadResult[T]{
 				Decision:       ReadUncertainRestart,
 				Entry:          entry,
 				Found:          false,
 				IntentConflict: entry.Intent,
 			}
-
-		case ReadVisible:
-			if entry.Intent {
-				if readerTxnID != 0 && entry.TxnID == readerTxnID {
-					return ReadResult[T]{
-						Decision: ReadVisible,
-						Entry:    entry,
-						Found:    !entry.Deleted,
-					}
-				}
-				return ReadResult[T]{
-					Decision:       ReadVisible,
-					Entry:          entry,
-					Found:          false,
-					IntentConflict: true,
-				}
-			}
-			return ReadResult[T]{
-				Decision: ReadVisible,
-				Entry:    entry,
-				Found:    !entry.Deleted,
-			}
+		}
+		return ReadResult[T]{
+			Decision:       ReadVisible,
+			Entry:          entry,
+			Found:          !entry.Deleted && !entry.Intent,
+			IntentConflict: entry.Intent,
 		}
 	}
 	return ReadResult[T]{Decision: ReadVisible, Found: false}

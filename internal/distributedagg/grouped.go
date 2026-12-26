@@ -155,21 +155,17 @@ func (m *Merger) Reserve(groupsHint int) {
 		maxReserveCells = 4 << 20
 	)
 	hintCap := min(reserveCap, max(1, maxReserveCells/len(m.kinds)))
-	if uint64(groupsHint) > maxGroups {
-		groupsHint = int(min(maxGroups, uint64(hintCap)))
-	}
-	if groupsHint > hintCap {
-		groupsHint = hintCap
-	}
+	groupsHint = int(min(uint64(groupsHint), maxGroups, uint64(hintCap)))
 	if groupsHint <= 0 {
 		return
 	}
 	m.groups.reserve(groupsHint)
 	for column, kind := range m.kinds {
-		if kind == None && cap(m.cells[column]) < groupsHint {
-			m.cells[column] = make([]queryengine.Cell, 0, groupsHint)
-		}
 		switch kind {
+		case None:
+			if cap(m.cells[column]) < groupsHint {
+				m.cells[column] = make([]queryengine.Cell, 0, groupsHint)
+			}
 		case Count:
 			if cap(m.counts[column]) < groupsHint {
 				m.counts[column] = make([]exactCount, 0, groupsHint)

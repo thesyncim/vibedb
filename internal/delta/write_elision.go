@@ -365,12 +365,7 @@ func ApplyWEL1(src []byte, apply func(key uint64, col int, xorDelta uint64)) (WE
 	}
 
 	mWidth := maskByteWidth(cols)
-	var validMask uint64
-	if cols == 64 {
-		validMask = ^uint64(0)
-	} else {
-		validMask = (uint64(1) << uint(cols)) - 1
-	}
+	validMask := ^uint64(0) >> (64 - uint(cols))
 
 	pos := welHeaderSize
 	for range entryCount {

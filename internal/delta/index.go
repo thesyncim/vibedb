@@ -1,7 +1,5 @@
 package delta
 
-import "math/bits"
-
 const (
 	// offsetMask masks the lower 48 bits of a packed slab entry (up to 256 TiB).
 	offsetMask uint64 = (1 << 48) - 1
@@ -92,8 +90,7 @@ func deltaHashKey(leafID uint32, keyFP uint16) uint64 {
 	return x ^ (x >> 31)
 }
 
-func makeTag16(leafID uint32, keyFP uint16) uint16 {
-	h := deltaHashKey(leafID, keyFP)
+func tagFromHash(h uint64) uint16 {
 	t := uint16(h ^ (h >> 16) ^ (h >> 32))
 	if t == 0 {
 		t = 1
@@ -115,10 +112,11 @@ func (d *DeltaIndex) Put(leafID uint32, keyFP uint16, logOffset uint64) error {
 	if int(leafID) >= len(d.heads) {
 		return ErrIndexFull
 	}
-	tag := makeTag16(leafID, keyFP)
+	h := deltaHashKey(leafID, keyFP)
+	tag := tagFromHash(h)
 	packed := packSlot(tag, logOffset)
 	mask := d.mask
-	idx := deltaHashKey(leafID, keyFP) & mask
+	idx := h & mask
 
 	for {
 		cur := d.slots[idx]
@@ -153,9 +151,10 @@ func (d *DeltaIndex) Lookup(leafID uint32, keyFP uint16) (uint64, bool) {
 	if int(leafID) >= len(d.heads) {
 		return 0, false
 	}
-	tag := makeTag16(leafID, keyFP)
+	h := deltaHashKey(leafID, keyFP)
+	tag := tagFromHash(h)
 	mask := d.mask
-	idx := deltaHashKey(leafID, keyFP) & mask
+	idx := h & mask
 	for {
 		cur := d.slots[idx]
 		if cur == 0 {
@@ -174,9 +173,10 @@ func (d *DeltaIndex) Delete(leafID uint32, keyFP uint16) bool {
 	if int(leafID) >= len(d.heads) {
 		return false
 	}
-	tag := makeTag16(leafID, keyFP)
+	h := deltaHashKey(leafID, keyFP)
+	tag := tagFromHash(h)
 	mask := d.mask
-	idx := deltaHashKey(leafID, keyFP) & mask
+	idx := h & mask
 	for {
 		cur := d.slots[idx]
 		if cur == 0 {
@@ -312,7 +312,5 @@ func (d *DeltaIndex) ProbeStats() (avg float64, maxDist int) {
 			maxDist = dist
 		}
 	}
-	// Reference bits package usage eliminated by explicit cast; ensure 32-bit clean.
-	_ = bits.OnesCount64(mask)
 	return float64(sum) / float64(d.count), maxDist
 }
