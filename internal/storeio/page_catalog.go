@@ -1216,22 +1216,3 @@ func clonePageCatalogTinIndexes(tin []PageCatalogTinIndex) []PageCatalogTinIndex
 	}
 	return out
 }
-
-func clonePageCatalogPhysical(
-	physical []pageCatalogPhysicalDefinition,
-) []pageCatalogPhysicalDefinition {
-	out := make([]pageCatalogPhysicalDefinition, len(physical))
-	for i, definition := range physical {
-		out[i] = pageCatalogPhysicalDefinition{paths: slices.Clone(definition.paths)}
-	}
-	return out
-}
-
-func clonePageCatalogSchema(schema *PageCatalogSchema) *PageCatalogSchema {
-	if schema == nil {
-		return nil
-	}
-	return &PageCatalogSchema{
-		Root: schema.Root, Fields: slices.Clone(schema.Fields),
-	}
-}

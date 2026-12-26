@@ -63,6 +63,7 @@ func (c *Committer) run(file *os.File, initialized chan<- committerInit, open de
 		if bufferErr != nil {
 			_ = device.Close()
 			c.setFailure(bufferErr)
+			c.notifyFailureDrained()
 			initialized <- committerInit{err: bufferErr}
 			close(c.done)
 			c.broadcast()
@@ -704,11 +705,6 @@ func (c *Committer) release(batch *Batch) {
 		released = append(released, uint32(batch.journal.Buffer))
 	}
 	c.freeBuffers.pushN(released)
-	batch.pages = batch.pages[:0]
-	batch.bufferIndexes = batch.bufferIndexes[:0]
-	batch.root = Write{}
-	batch.rootGeneration = 0
-	batch.rootFileEnd = 0
 	batch.journal = Write{}
 	batch.journalSequence = 0
 	batch.journalSlot = 0
@@ -717,6 +713,18 @@ func (c *Committer) release(batch *Batch) {
 	batch.materializationTargetMask = 0
 	batch.materializationPatchChecksums = [MaterializationJournalMaxPatches]uint32{}
 	batch.materialized = false
+	c.recycleBatchCoreLocked(batch)
+	if c.options.ManualCheckpoint {
+		c.rebuildManualPendingLocked()
+	}
+}
+
+func (c *Committer) recycleBatchCoreLocked(batch *Batch) {
+	batch.pages = batch.pages[:0]
+	batch.bufferIndexes = batch.bufferIndexes[:0]
+	batch.root = Write{}
+	batch.rootGeneration = 0
+	batch.rootFileEnd = 0
 	batch.dataBufferCount = 0
 	batch.publicationDescriptor = nil
 	batch.expectedPreviousGeneration = 0
@@ -724,9 +732,6 @@ func (c *Committer) release(batch *Batch) {
 	batch.generation = 0
 	batch.state.Store(batchFree)
 	c.freeBatches.push(batch.index)
-	if c.options.ManualCheckpoint {
-		c.rebuildManualPendingLocked()
-	}
 }
 
 func (c *Committer) broadcast() {

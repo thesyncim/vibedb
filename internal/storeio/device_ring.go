@@ -127,12 +127,8 @@ func classifyRingSetupError(operation string, err error) error {
 func (*ringDevice) Backend() Backend { return BackendIOUring }
 
 func (d *ringDevice) bindFrameArena(arena []byte, frameSize int) error {
-	if d.closed || len(arena) == 0 || frameSize <= 0 ||
-		len(arena)%frameSize != 0 {
-		return ErrInvalidWrite
-	}
-	if len(d.frameArena) != 0 && &d.frameArena[0] != &arena[0] {
-		return ErrInvalidWrite
+	if err := validateFrameArena(d.closed, d.frameArena, arena, frameSize); err != nil {
+		return err
 	}
 	d.frameArena = arena
 	d.frameSize = frameSize
@@ -141,6 +137,21 @@ func (d *ringDevice) bindFrameArena(arena []byte, frameSize int) error {
 	// trades per-I/O pinning work for avoiding eager cache-capacity residency;
 	// ownership remains held through the ordinary completion/durability fence.
 	return nil
+}
+
+func (d *ringDevice) awaitSingleRoot(root Write) error {
+	ring := d.ioRing()
+	if err := ring.SubmitAndWait(1); err != nil {
+		return err
+	}
+	completions, err := ring.PopBatch(1)
+	if err != nil {
+		return err
+	}
+	if len(completions) != 1 || completions[0].UserData != ringRootTag {
+		return ErrOverflow
+	}
+	return completionResult(completions[0], root.Length)
 }
 
 func (d *ringDevice) Buffer(index int) ([]byte, error) { return d.ioRing().Buffer(index) }
@@ -178,17 +189,7 @@ func (d *ringDevice) Commit(pages []Write, root Write) error {
 			return err
 		}
 		countSync(d.syncs.rootSyncs())
-		if err := ring.SubmitAndWait(1); err != nil {
-			return commitOutcomeUnknown(err)
-		}
-		completions, err := ring.PopBatch(1)
-		if err != nil {
-			return commitOutcomeUnknown(err)
-		}
-		if len(completions) != 1 || completions[0].UserData != ringRootTag {
-			return commitOutcomeUnknown(ErrOverflow)
-		}
-		rootErr := completionResult(completions[0], root.Length)
+		rootErr := d.awaitSingleRoot(root)
 		if errors.Is(rootErr, syscall.EOPNOTSUPP) {
 			d.dsyncOff = true
 			return d.commitRootWithSync(root, false)
@@ -258,17 +259,7 @@ func (d *ringDevice) commitDeferred(pages []Write, root Write) error {
 	); err != nil {
 		return err
 	}
-	if err := ring.SubmitAndWait(1); err != nil {
-		return commitOutcomeUnknown(err)
-	}
-	completions, err := ring.PopBatch(1)
-	if err != nil {
-		return commitOutcomeUnknown(err)
-	}
-	if len(completions) != 1 || completions[0].UserData != ringRootTag {
-		return commitOutcomeUnknown(ErrOverflow)
-	}
-	return commitOutcomeUnknown(completionResult(completions[0], root.Length))
+	return commitOutcomeUnknown(d.awaitSingleRoot(root))
 }
 
 // commitRootWithSync is the compatibility path for filesystems that reject
@@ -289,17 +280,7 @@ func (d *ringDevice) commitRootWithSync(root Write, dataBarrier bool) error {
 		); err != nil {
 			return err
 		}
-		if err := ring.SubmitAndWait(1); err != nil {
-			return commitOutcomeUnknown(err)
-		}
-		completions, err := ring.PopBatch(1)
-		if err != nil {
-			return commitOutcomeUnknown(err)
-		}
-		if len(completions) != 1 || completions[0].UserData != ringRootTag {
-			return commitOutcomeUnknown(ErrOverflow)
-		}
-		if err := completionResult(completions[0], root.Length); err != nil {
+		if err := d.awaitSingleRoot(root); err != nil {
 			return commitOutcomeUnknown(err)
 		}
 		return commitOutcomeUnknown(d.submitSync(ringRootSyncTag, d.syncs.rootSyncs()))
@@ -538,12 +519,9 @@ func (d *ringDevice) validateDataWriteBatch(batch []Write) error {
 			continue
 		}
 		if len(d.seen) != 0 {
-			word, bit := int(write.Buffer)>>6, uint(write.Buffer)&63
-			mask := uint64(1) << bit
-			if d.seen[word]&mask != 0 {
-				return ErrDuplicateBuffer
+			if err := checkDuplicateBuffer(d.seen, write); err != nil {
+				return err
 			}
-			d.seen[word] |= mask
 		}
 	}
 	return nil
@@ -576,19 +554,8 @@ func (d *ringDevice) CommitMaterialized(
 	root Write,
 	mode materializationCommitMode,
 ) (materializationCommitResult, error) {
-	if d.closed {
-		return materializationCommitResult{}, ErrClosed
-	}
-	if mode != materializationPatchOnly && mode != materializationHybrid {
-		return materializationCommitResult{}, ErrInvalidWrite
-	}
-	if _, err := validateWrite(
-		d.buffers, d.bufferSize, journal,
-	); err != nil {
-		return materializationCommitResult{}, err
-	}
-	if err := validateCommit(
-		d.buffers, d.bufferSize, d.seen, targets, root,
+	if err := validateMaterializationCommit(
+		d.closed, d.buffers, d.bufferSize, d.seen, journal, targets, root, mode,
 	); err != nil {
 		return materializationCommitResult{}, err
 	}

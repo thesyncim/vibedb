@@ -240,6 +240,48 @@ func ringFallbackError(err error) bool {
 		errors.Is(err, syscall.ENFILE)
 }
 
+func validateFrameArena(closed bool, current, arena []byte, frameSize int) error {
+	if closed || len(arena) == 0 || frameSize <= 0 ||
+		len(arena)%frameSize != 0 {
+		return ErrInvalidWrite
+	}
+	if len(current) != 0 && &current[0] != &arena[0] {
+		return ErrInvalidWrite
+	}
+	return nil
+}
+
+func validateMaterializationCommit(
+	closed bool,
+	buffers, bufferSize int,
+	seen []uint64,
+	journal Write,
+	targets []Write,
+	root Write,
+	mode materializationCommitMode,
+) error {
+	if closed {
+		return ErrClosed
+	}
+	if mode != materializationPatchOnly && mode != materializationHybrid {
+		return ErrInvalidWrite
+	}
+	if _, err := validateWrite(buffers, bufferSize, journal); err != nil {
+		return err
+	}
+	return validateCommit(buffers, bufferSize, seen, targets, root)
+}
+
+func checkDuplicateBuffer(seen []uint64, write Write) error {
+	word, bit := int(write.Buffer)>>6, uint(write.Buffer)&63
+	mask := uint64(1) << bit
+	if seen[word]&mask != 0 {
+		return ErrDuplicateBuffer
+	}
+	seen[word] |= mask
+	return nil
+}
+
 func validateCommit(bufferCount, bufferSize int, seen []uint64, pages []Write, root Write) error {
 	clear(seen)
 	var previousEnd int64
@@ -249,12 +291,9 @@ func validateCommit(bufferCount, bufferSize int, seen []uint64, pages []Write, r
 			return err
 		}
 		if !write.frameNative() {
-			word, bit := int(write.Buffer)>>6, uint(write.Buffer)&63
-			mask := uint64(1) << bit
-			if seen[word]&mask != 0 {
-				return ErrDuplicateBuffer
+			if err := checkDuplicateBuffer(seen, write); err != nil {
+				return err
 			}
-			seen[word] |= mask
 		}
 		if i != 0 && write.Offset < previousEnd {
 			return ErrOverlappingWrite
