@@ -4,10 +4,10 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/store"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // errTinSlotSkew fails the key join closed: a visited key the build never
@@ -324,11 +324,11 @@ func (s *Snapshot) PrimaryRouter() *storeio.ResidentPrimaryRouter {
 // whole proof — a rewritten leaf, a missed bucket, or any skew fails it and
 // declines every probe.
 func joinTinSlotsWithLeaves(
-	keys [][]byte,
+	keys tinKeySlab,
 	snap *Snapshot,
 ) (
 	*tinSlotMap,
-	map[string]uint64,
+	*bytemap.Table[uint64],
 	map[storeio.BucketID]storeio.PageRef,
 	map[storeio.BucketID][][]byte,
 ) {
@@ -338,16 +338,21 @@ func joinTinSlotsWithLeaves(
 	}
 	generation := snap.Generation()
 	routerStable := router.Generation() == generation
-	slots := make([]TinSlotHit, len(keys))
-	keyToOrdinal := make(map[string]uint64, len(keys))
-	for o, key := range keys {
-		s := byteview.String(key)
-		if _, dup := keyToOrdinal[s]; dup {
+	nKeys := keys.len()
+	slots := make([]TinSlotHit, nKeys)
+	keyToOrdinal := bytemap.NewTable[uint64](nKeys)
+	keepTable := false
+	defer func() {
+		if !keepTable && keyToOrdinal != nil {
+			_ = keyToOrdinal.Close()
+		}
+	}()
+	for o := 0; o < nKeys; o++ {
+		if _, replaced := keyToOrdinal.Put(keys.at(o), uint64(o)); replaced {
 			return nil, nil, nil, nil
 		}
-		keyToOrdinal[s] = uint64(o)
 	}
-	found := make([]bool, len(keys))
+	found := make([]bool, nKeys)
 	seen := 0
 	var (
 		leafRefs         map[storeio.BucketID]storeio.PageRef
@@ -357,7 +362,7 @@ func joinTinSlotsWithLeaves(
 	if routerStable {
 		leafRefs = make(map[storeio.BucketID]storeio.PageRef, router.Len())
 		bucketKeys = make(map[storeio.BucketID][][]byte, router.Len())
-		bucketKeyBacking = make([][]byte, 0, len(keys))
+		bucketKeyBacking = make([][]byte, 0, nKeys)
 	}
 	c := snap.collection
 	state := snap.state
@@ -380,7 +385,7 @@ func joinTinSlotsWithLeaves(
 		scratch, err = storeio.VisitPrimaryLeafPostingRows(
 			lease.Page(), state.root.StoreID, route.Bucket, bounds, scratch,
 			func(slot uint8, key, _ []byte, _ bool) error {
-				o, ok := keyToOrdinal[byteview.String(key)]
+				o, ok := keyToOrdinal.Get(key)
 				if !ok || found[o] {
 					return errTinSlotSkew
 				}
@@ -388,7 +393,7 @@ func joinTinSlotsWithLeaves(
 				slots[o] = TinSlotHit{Chunk: bucket<<2 | uint32(slot>>6), Bit: slot & 63}
 				seen++
 				if routerStable {
-					bucketKeyBacking = append(bucketKeyBacking, keys[o])
+					bucketKeyBacking = append(bucketKeyBacking, keys.at(int(o)))
 				}
 				return nil
 			},
@@ -402,13 +407,14 @@ func joinTinSlotsWithLeaves(
 			bucketKeys[route.Bucket] = bucketKeyBacking[bStart:end:end]
 		}
 	}
-	if seen != len(keys) {
+	if seen != nKeys {
 		return nil, nil, nil, nil
 	}
-	slotMap := &tinSlotMap{slots: slots, rows: len(keys)}
+	slotMap := &tinSlotMap{slots: slots, rows: nKeys}
 	if !routerStable || router.Generation() != generation {
 		return slotMap, nil, nil, nil
 	}
+	keepTable = true
 	return slotMap, keyToOrdinal, leafRefs, bucketKeys
 }
 

@@ -8,7 +8,8 @@ import (
 )
 
 type packPendingLeaf struct {
-	firstKey  []byte
+	keyOff    uint32
+	keyLen    uint32
 	firstTile uint32
 	piece     bool
 	runCut    bool
@@ -25,6 +26,7 @@ type primaryExactPackBuilder struct {
 	encoder               *storeio.PrimaryExactPackEncoder
 	pending               []packPendingLeaf
 	staged                []primaryExactStagedLeaf
+	keyArena              []byte
 	wire                  []byte
 }
 
@@ -63,8 +65,10 @@ func (b *primaryExactPackBuilder) AddEncoded(
 			return err
 		}
 	}
+	off := uint32(len(b.keyArena))
+	b.keyArena = append(b.keyArena, firstKey...)
 	b.pending = append(b.pending, packPendingLeaf{
-		firstKey:  append([]byte(nil), firstKey...),
+		keyOff: off, keyLen: uint32(len(firstKey)),
 		firstTile: firstTile, piece: piece, runCut: runCut,
 	})
 	return nil
@@ -87,10 +91,12 @@ func (b *primaryExactPackBuilder) flush() error {
 	}
 	for i := range b.pending {
 		member := uint16(i)
+		p := b.pending[i]
+		end := p.keyOff + p.keyLen
 		b.staged = append(b.staged, primaryExactStagedLeaf{
-			ref: ref, member: member, firstKey: b.pending[i].firstKey,
-			firstTile: b.pending[i].firstTile, piece: b.pending[i].piece,
-			runCut: b.pending[i].runCut,
+			ref: ref, member: member, firstKey: b.keyArena[p.keyOff:end:end],
+			firstTile: p.firstTile, piece: p.piece,
+			runCut: p.runCut,
 		})
 	}
 	b.encoder.Reset()
@@ -113,6 +119,9 @@ func drainExactPackStaged(
 		}
 	}
 	builder.staged = builder.staged[:0]
+	if len(builder.pending) == 0 {
+		builder.keyArena = builder.keyArena[:0]
+	}
 	return nil
 }
 

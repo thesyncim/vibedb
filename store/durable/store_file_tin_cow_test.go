@@ -278,11 +278,11 @@ func TestTinCOWSharedMapsAndOdeltaPerDerivation10k(t *testing.T) {
 		t.Fatal("expected compacted build for gen3 in cache")
 	}
 	if compacted.deltaKeyToOrdinal != nil || compacted.deltaBucketKeys != nil || compacted.deltaLeafRefs != nil ||
-		compacted.keyOverrides != nil || compacted.keyAppended != nil ||
+		compacted.keyOverrides != nil || compacted.keyAppended.len() != 0 ||
 		compacted.slots.overrides != nil || compacted.slots.appended != nil {
 		t.Fatalf("compacted build retained unflattened deltas: k2o=%d bk=%d lr=%d ko=%d ka=%d so=%d sa=%d",
 			tinTableLen(compacted.deltaKeyToOrdinal), len(compacted.deltaBucketKeys), len(compacted.deltaLeafRefs),
-			len(compacted.keyOverrides), len(compacted.keyAppended),
+			len(compacted.keyOverrides), compacted.keyAppended.len(),
 			len(compacted.slots.overrides), len(compacted.slots.appended))
 	}
 	if compacted.liveRows != initialRows || compacted.numOrdinals() != initialRows {
@@ -428,8 +428,8 @@ func TestTinCOWDeleteReinsertAcrossGenerations(t *testing.T) {
 				t.Fatal(err)
 			}
 			ord1, ok := gen2.ordinalOf([]byte("doc-00042"))
-			if !ok || ord1 == ord0 || ord1 < uint64(len(gen2.keys)) {
-				t.Fatalf("gen2 re-inserted ordinal = (%d, %v), want >= %d and != %d", ord1, ok, len(gen2.keys), ord0)
+			if !ok || ord1 == ord0 || ord1 < uint64(gen2.keys.len()) {
+				t.Fatalf("gen2 re-inserted ordinal = (%d, %v), want >= %d and != %d", ord1, ok, gen2.keys.len(), ord0)
 			}
 			if gen2.keyAt(ord0) != nil || !bytes.Equal(gen2.keyAt(ord1), []byte("doc-00042")) {
 				t.Fatalf("gen2 keyAt(ord0)=%q keyAt(ord1)=%q", gen2.keyAt(ord0), gen2.keyAt(ord1))
@@ -583,8 +583,8 @@ func TestTinSaveSnapshotBuildPureInsertsNilRemap(t *testing.T) {
 	if build.numOrdinals() != build.liveRows || build.liveRows != 1600 {
 		t.Fatalf("expected pure-insert nOrds==liveRows==1600, got %d/%d", build.numOrdinals(), build.liveRows)
 	}
-	if len(build.keyAppended) != 100 || tinTableLen(build.deltaKeyToOrdinal) != 100 {
-		t.Fatalf("expected 100 appended keys & delta ordinals, got %d/%d", len(build.keyAppended), tinTableLen(build.deltaKeyToOrdinal))
+	if build.keyAppended.len() != 100 || tinTableLen(build.deltaKeyToOrdinal) != 100 {
+		t.Fatalf("expected 100 appended keys & delta ordinals, got %d/%d", build.keyAppended.len(), tinTableLen(build.deltaKeyToOrdinal))
 	}
 
 	// Explicitly persist via saveTinSnapshotBuild (taking the nil remap path).
@@ -598,15 +598,15 @@ func TestTinSaveSnapshotBuildPureInsertsNilRemap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openTinSnapshotBuild: %v", err)
 	}
-	if len(opened.keys) != 1600 || opened.liveRows != 1600 {
+	if opened.keys.len() != 1600 || opened.liveRows != 1600 {
 		_ = openedFile.Close()
-		t.Fatalf("opened keys/liveRows = %d/%d, want 1600/1600", len(opened.keys), opened.liveRows)
+		t.Fatalf("opened keys/liveRows = %d/%d, want 1600/1600", opened.keys.len(), opened.liveRows)
 	}
 	for o := 0; o < 1600; o++ {
 		wantKey := build.keyAt(uint64(o))
-		if !bytes.Equal(opened.keys[o], wantKey) {
+		if !bytes.Equal(opened.keys.at(o), wantKey) {
 			_ = openedFile.Close()
-			t.Fatalf("opened.keys[%d] = %q, want %q", o, opened.keys[o], wantKey)
+			t.Fatalf("opened.keys[%d] = %q, want %q", o, opened.keys.at(o), wantKey)
 		}
 		if ord, ok := opened.ordinalOf(wantKey); !ok || ord != uint64(o) {
 			_ = openedFile.Close()
@@ -839,7 +839,7 @@ func TestTinCOWOrdinalTableOverlayEdges(t *testing.T) {
 	baseKeyToOrd.Put(k1, 1)
 	baseKeyToOrd.Put(k2, 2)
 	base := &tinSnapshotBuild{
-		keys:             [][]byte{k0, k1, k2},
+		keys:             tinKeySlabFromSlices(k0, k1, k2),
 		slots:            &tinSlotMap{slots: []TinSlotHit{{Chunk: 4, Bit: 0}, {Chunk: 4, Bit: 1}, {Chunk: 8, Bit: 0}}, rows: 3},
 		baseKeyToOrdinal: baseKeyToOrd,
 		leafRefs: map[storeio.BucketID]storeio.PageRef{

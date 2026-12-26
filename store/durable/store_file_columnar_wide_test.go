@@ -820,3 +820,19 @@ func TestWideColumnarExpireBeforeO1DropKeepAndStraddle(t *testing.T) {
 		t.Fatalf("Verify expire_all failed: err=%v findings=%+v", err, reportAll.Findings)
 	}
 }
+
+func BenchmarkEncodeBytesColRanks(b *testing.B) {
+	_, wb := makeLogWideBatch(16384, 1, -1, "")
+	col := &wb.Cols[2]
+	if col.Type != columnbatch.TypeBytes {
+		col = &wb.Cols[3]
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ranks, card, ok := encodeBytesColRanks(col, wb.Rows, 4096)
+		if !ok || len(ranks) != wb.Rows || card <= 1 {
+			b.Fatalf("encodeBytesColRanks: ok=%v len=%d card=%d", ok, len(ranks), card)
+		}
+	}
+}

@@ -163,7 +163,7 @@ func assertDurableTinMatchesFresh(t *testing.T, docs *Table, snap *Snapshot, lab
 			gotMap[h.Key] = h.Score
 		}
 		for _, w := range wantScored {
-			wKey := string(fresh.keys[uint64(w.Doc)])
+			wKey := string(fresh.keys.at(int(w.Doc)))
 			gScore, ok := gotMap[wKey]
 			if !ok {
 				t.Fatalf("%s query %q: missing key %q in incremental hits", label, query, wKey)

@@ -83,6 +83,109 @@ type tinIndexEntry struct {
 	index *tin.Index
 }
 
+// tinKeySlab stores an ordered sequence of keys in a flat byte arena with a
+// packed span table (0 = nil tombstone; non-zero packs
+// ((off + 1) << tinKeyLenBits) | len), so Go's GC scans zero pointers
+// regardless of key count. Supports keys up to 16 MiB - 1 and arenas up to
+// 1 TiB.
+const (
+	tinKeyLenBits = 24
+	tinKeyLenMask = (1 << tinKeyLenBits) - 1
+	tinKeyMaxOff  = (uint64(1) << (64 - tinKeyLenBits)) - 2
+)
+
+type tinKeySlab struct {
+	arena []byte
+	spans []uint64
+}
+
+func makeTinKeySlab(countCap, byteCap int) tinKeySlab {
+	var s tinKeySlab
+	if countCap > 0 {
+		s.spans = make([]uint64, 0, countCap)
+	}
+	if byteCap > 0 {
+		s.arena = make([]byte, 0, byteCap)
+	}
+	return s
+}
+
+func tinKeySlabFromSlices(keys ...[]byte) tinKeySlab {
+	total := 0
+	for _, k := range keys {
+		total += len(k)
+	}
+	s := makeTinKeySlab(len(keys), total)
+	for _, k := range keys {
+		s.appendKey(k)
+	}
+	return s
+}
+
+func (s *tinKeySlab) len() int {
+	return len(s.spans)
+}
+
+func (s *tinKeySlab) at(i int) []byte {
+	if i < 0 || i >= len(s.spans) {
+		return nil
+	}
+	span := s.spans[i]
+	if span == 0 {
+		return nil
+	}
+	off := (span >> tinKeyLenBits) - 1
+	n := span & tinKeyLenMask
+	end := off + n
+	return s.arena[off:end:end]
+}
+
+func (s *tinKeySlab) appendNil() {
+	s.spans = append(s.spans, 0)
+}
+
+func (s *tinKeySlab) appendKey(key []byte) {
+	if len(key) == 0 {
+		s.spans = append(s.spans, 0)
+		return
+	}
+	off := uint64(len(s.arena))
+	if len(key) > tinKeyLenMask || off > tinKeyMaxOff {
+		panic("vibedb: tin key slab span overflow")
+	}
+	s.arena = append(s.arena, key...)
+	s.spans = append(s.spans, ((off+1)<<tinKeyLenBits)|uint64(len(key)))
+}
+
+func (s *tinKeySlab) clearAt(i int) {
+	s.spans[i] = 0
+}
+
+func (s *tinKeySlab) cloneWithExtra(extra int) tinKeySlab {
+	var cp tinKeySlab
+	if len(s.spans) > 0 || extra > 0 {
+		cp.spans = make([]uint64, len(s.spans), len(s.spans)+extra)
+		copy(cp.spans, s.spans)
+	}
+	if len(s.arena) > 0 || extra > 0 {
+		cp.arena = make([]byte, len(s.arena), len(s.arena)+extra*16)
+		copy(cp.arena, s.arena)
+	}
+	return cp
+}
+
+func (s *tinKeySlab) seal() {
+	if len(s.spans) == 0 {
+		s.spans = nil
+		s.arena = nil
+		return
+	}
+	s.spans = s.spans[:len(s.spans):len(s.spans)]
+	if len(s.arena) > 0 {
+		s.arena = s.arena[:len(s.arena):len(s.arena)]
+	}
+}
+
 type tinSnapshotBuild struct {
 	generation     uint64
 	indexes        map[string]*tin.Index
@@ -97,12 +200,12 @@ type tinSnapshotBuild struct {
 	// in: derivations prefer the newest base.
 	baseEpoch     uint64
 	materializeMu sync.Mutex
-	// keys is the immutable base ordinal-to-key slice (shared COW across
-	// derived generations); keyOverrides holds tombstoned/updated base ordinals
-	// and keyAppended holds newly appended ordinals >= len(keys).
-	keys         [][]byte
-	keyOverrides map[uint64][]byte
-	keyAppended  [][]byte
+	// keys is the immutable base ordinal-to-key slab (shared COW across
+	// derived generations); keyOverrides holds tombstoned base ordinals
+	// and keyAppended holds newly appended ordinals >= keys.len().
+	keys         tinKeySlab
+	keyOverrides map[uint64]struct{}
+	keyAppended  tinKeySlab
 	slots        *tinSlotMap
 	paths        []tinDefSpec
 	// baseKeyToOrdinal, leafRefs, and baseBucketKeys are immutable base maps
@@ -226,41 +329,42 @@ func (b *tinSnapshotBuild) numOrdinals() int {
 	if b == nil {
 		return 0
 	}
-	return len(b.keys) + len(b.keyAppended)
+	return b.keys.len() + b.keyAppended.len()
 }
 
 func (b *tinSnapshotBuild) keyAt(ord uint64) []byte {
 	if b == nil {
 		return nil
 	}
-	baseLen := uint64(len(b.keys))
+	baseLen := uint64(b.keys.len())
 	if ord < baseLen {
 		if b.keyOverrides != nil {
-			if k, ok := b.keyOverrides[ord]; ok {
-				return k
+			if _, tomb := b.keyOverrides[ord]; tomb {
+				return nil
 			}
 		}
-		return b.keys[ord]
+		return b.keys.at(int(ord))
 	}
 	idx := ord - baseLen
-	if idx >= uint64(len(b.keyAppended)) {
+	if idx >= uint64(b.keyAppended.len()) {
 		return nil
 	}
-	return b.keyAppended[idx]
+	return b.keyAppended.at(int(idx))
 }
 
-func (b *tinSnapshotBuild) flattenKeys() [][]byte {
+func (b *tinSnapshotBuild) flattenKeys() tinKeySlab {
 	if b == nil {
-		return nil
+		return tinKeySlab{}
 	}
-	if len(b.keyOverrides) == 0 && len(b.keyAppended) == 0 {
+	if len(b.keyOverrides) == 0 && b.keyAppended.len() == 0 {
 		return b.keys
 	}
 	n := b.numOrdinals()
-	out := make([][]byte, n)
+	out := makeTinKeySlab(n, len(b.keys.arena)+len(b.keyAppended.arena))
 	for i := 0; i < n; i++ {
-		out[i] = b.keyAt(uint64(i))
+		out.appendKey(b.keyAt(uint64(i)))
 	}
+	out.seal()
 	return out
 }
 
@@ -812,7 +916,7 @@ func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, er
 	}
 	if len(paths) > 0 {
 		if n := snap.Len(); n > 0 {
-			build.keys = make([][]byte, 0, n)
+			build.keys = makeTinKeySlab(int(n), int(n)*16)
 		}
 	}
 	var mem nodemem.Reservation
@@ -827,7 +931,6 @@ func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, er
 		}
 	}
 	parser := tinRowParser{typed: snap.TypedTupleSchema()}
-	var keyArena []byte
 	ordinal := uint64(0)
 	err := snap.RangeRaw(func(key, value []byte) error {
 		docID := tin.DocID(ordinal)
@@ -841,17 +944,7 @@ func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, er
 				return err
 			}
 		}
-		if len(key) == 0 {
-			build.keys = append(build.keys, nil)
-		} else {
-			if cap(keyArena)-len(keyArena) < len(key) {
-				slabSize := max(4096, len(key))
-				keyArena = make([]byte, 0, slabSize)
-			}
-			start := len(keyArena)
-			keyArena = append(keyArena, key...)
-			build.keys = append(build.keys, keyArena[start:len(keyArena):len(keyArena)])
-		}
+		build.keys.appendKey(key)
 		return parser.rowTexts(paths, value, func(i int, text string, ok bool) {
 			if ok {
 				idxSlice[i].Add(docID, text)
@@ -861,6 +954,7 @@ func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, er
 	if err != nil {
 		return nil, err
 	}
+	build.keys.seal()
 	// Builds are immutable after publication, so seal every index now: the
 	// scan above is the list's only mutation, and all generation-pinned
 	// queries read packed postings from here on.
@@ -869,18 +963,10 @@ func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, er
 	}
 	// The slot map joins the leaf walk against the indexed keys and only
 	// publishes when the join proves itself exact.
-	var baseKeyMap map[string]uint64
-	build.slots, baseKeyMap, build.leafRefs, build.baseBucketKeys =
+	build.slots, build.baseKeyToOrdinal, build.leafRefs, build.baseBucketKeys =
 		joinTinSlotsWithLeaves(build.keys, snap)
-	if baseKeyMap != nil {
-		tbl := bytemap.NewTable[uint64](len(build.keys))
-		for o, key := range build.keys {
-			tbl.Put(key, uint64(o))
-		}
-		build.baseKeyToOrdinal = tbl
-	}
 	build.leafRefCount = len(build.leafRefs)
-	build.liveRows = len(build.keys)
+	build.liveRows = build.keys.len()
 	return build, nil
 }
 
@@ -1151,10 +1237,10 @@ func diffTinLeaves(snap *Snapshot, base *tinSnapshotBuild) (*tinLeafDiff, bool) 
 // shared read-only with the ancestor build, while sparse modifications and
 // appends live in per-derivation overlay tables (O(delta)).
 type tinOrdinalTable struct {
-	baseKeys            [][]byte
-	keyOverrides        map[uint64][]byte
+	baseKeys            tinKeySlab
+	keyOverrides        map[uint64]struct{}
 	keyOverridesShared  bool
-	keyAppended         [][]byte
+	keyAppended         tinKeySlab
 	keyAppendedShared   bool
 	baseSlots           []TinSlotHit
 	slotOverrides       map[uint64]TinSlotHit
@@ -1183,15 +1269,15 @@ func copyTinOrdinals(base *tinSnapshotBuild) *tinOrdinalTable {
 		liveRows: base.liveRows,
 	}
 	flattenOrdinals := tinTableLen(base.deltaKeyToOrdinal) > tinTableLen(base.baseKeyToOrdinal)/2+1024 ||
-		len(base.keyAppended) > len(base.keys)/2+1024 ||
-		len(base.keyOverrides) > len(base.keys)/2+1024 ||
+		base.keyAppended.len() > base.keys.len()/2+1024 ||
+		len(base.keyOverrides) > base.keys.len()/2+1024 ||
 		len(base.slots.overrides) > len(base.slots.slots)/2+1024
 	if !flattenOrdinals {
 		t.baseKeys = base.keys
 		t.keyOverrides = base.keyOverrides
 		t.keyOverridesShared = len(base.keyOverrides) > 0
 		t.keyAppended = base.keyAppended
-		t.keyAppendedShared = len(base.keyAppended) > 0
+		t.keyAppendedShared = base.keyAppended.len() > 0
 		t.baseSlots = base.slots.slots
 		t.slotOverrides = base.slots.overrides
 		t.slotOverridesShared = len(base.slots.overrides) > 0
@@ -1208,8 +1294,8 @@ func copyTinOrdinals(base *tinSnapshotBuild) *tinOrdinalTable {
 			t.baseKeyToOrdinal = base.baseKeyToOrdinal
 		} else {
 			flatKeyToOrd := bytemap.NewTable[uint64](base.liveRows)
-			for o, k := range flatKeys {
-				if k != nil {
+			for o := 0; o < flatKeys.len(); o++ {
+				if k := flatKeys.at(o); k != nil {
 					flatKeyToOrd.Put(k, uint64(o))
 				}
 			}
@@ -1250,7 +1336,7 @@ func copyTinOrdinals(base *tinSnapshotBuild) *tinOrdinalTable {
 }
 
 func (t *tinOrdinalTable) numOrdinals() int {
-	return len(t.baseKeys) + len(t.keyAppended)
+	return t.baseKeys.len() + t.keyAppended.len()
 }
 
 func (t *tinOrdinalTable) slotAt(ord uint64) (TinSlotHit, bool) {
@@ -1289,9 +1375,9 @@ func (t *tinOrdinalTable) unshareKeyOverrides(extra int) {
 	if !t.keyOverridesShared && t.keyOverrides != nil {
 		return
 	}
-	cp := make(map[uint64][]byte, len(t.keyOverrides)+extra)
-	for ord, k := range t.keyOverrides {
-		cp[ord] = k
+	cp := make(map[uint64]struct{}, len(t.keyOverrides)+extra)
+	for ord := range t.keyOverrides {
+		cp[ord] = struct{}{}
 	}
 	t.keyOverrides = cp
 	t.keyOverridesShared = false
@@ -1301,9 +1387,7 @@ func (t *tinOrdinalTable) unshareKeyAppended(extra int) {
 	if !t.keyAppendedShared {
 		return
 	}
-	cp := make([][]byte, len(t.keyAppended), len(t.keyAppended)+extra)
-	copy(cp, t.keyAppended)
-	t.keyAppended = cp
+	t.keyAppended = t.keyAppended.cloneWithExtra(extra)
 	t.keyAppendedShared = false
 }
 
@@ -1402,8 +1486,8 @@ func (t *tinOrdinalTable) finalize() {
 	if !t.deltaBucketShared && len(t.deltaBucketKeys) == 0 {
 		t.deltaBucketKeys = nil
 	}
-	if !t.keyAppendedShared && len(t.keyAppended) > 0 {
-		t.keyAppended = t.keyAppended[:len(t.keyAppended):len(t.keyAppended)]
+	if !t.keyAppendedShared && t.keyAppended.len() > 0 {
+		t.keyAppended.seal()
 	}
 	if !t.slotAppendedShared && len(t.slotAppended) > 0 {
 		t.slotAppended = t.slotAppended[:len(t.slotAppended):len(t.slotAppended)]
@@ -1432,7 +1516,7 @@ func (t *tinOrdinalTable) applyKeys(
 	kill func(ord uint64),
 	upsert func(row *tinUpdatedRow, ord uint64, existed bool) error,
 ) error {
-	baseLen := uint64(len(t.baseKeys))
+	baseLen := uint64(t.baseKeys.len())
 	removeKey := func(k []byte) {
 		if diff.newKeySet != nil && diff.newKeySet.Has(k) {
 			return
@@ -1444,10 +1528,10 @@ func (t *tinOrdinalTable) applyKeys(
 		t.deleteOrdinal(k)
 		if ord < baseLen {
 			t.unshareKeyOverrides(1)
-			t.keyOverrides[ord] = nil
-		} else if idx := ord - baseLen; idx < uint64(len(t.keyAppended)) {
+			t.keyOverrides[ord] = struct{}{}
+		} else if idx := ord - baseLen; idx < uint64(t.keyAppended.len()) {
 			t.unshareKeyAppended(0)
-			t.keyAppended[idx] = nil
+			t.keyAppended.clearAt(int(idx))
 		}
 		t.liveRows--
 		kill(ord)
@@ -1491,7 +1575,7 @@ func (t *tinOrdinalTable) applyKeys(
 		if !existed {
 			ord = uint64(t.numOrdinals())
 			t.unshareKeyAppended(1)
-			t.keyAppended = append(t.keyAppended, row.key)
+			t.keyAppended.appendKey(row.key)
 			t.unshareSlotAppended(1)
 			t.slotAppended = append(t.slotAppended, row.slot)
 			t.setOrdinal(row.key, ord)
