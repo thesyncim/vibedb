@@ -2,6 +2,7 @@ package query
 
 import (
 	"cmp"
+	"encoding/binary"
 	"math/bits"
 	"slices"
 )
@@ -130,9 +131,7 @@ func (a *DirectCodeAgg) Reset() {
 	a.nullSlot = DirectAggSlot{}
 	a.hasNullGroup = false
 	if a.promoted {
-		for i := range a.swissCtrl {
-			a.swissCtrl[i] = swissEmpty
-		}
+		fillSwissCtrlEmpty(a.swissCtrl)
 		a.swissLen = 0
 		a.promoted = false
 	}
@@ -239,6 +238,7 @@ func (a *DirectCodeAgg) AddBatchInt64(codes []uint32, vals []int64) {
 	if !a.promoted && len(a.slots) > 0 {
 		slots := a.slots
 		stamps := a.seen.stamps
+		active := a.active
 		epoch := a.seen.epoch
 		limit := uint32(len(slots))
 		_ = codes[n-1]
@@ -252,7 +252,7 @@ func (a *DirectCodeAgg) AddBatchInt64(codes []uint32, vals []int64) {
 			if stamps[c] != epoch {
 				stamps[c] = epoch
 				slots[c] = DirectAggSlot{CountAll: 1, CountVal: 1, Sum: v, Min: v, Max: v}
-				a.active = append(a.active, c)
+				active = append(active, c)
 				continue
 			}
 			s := &slots[c]
@@ -266,6 +266,75 @@ func (a *DirectCodeAgg) AddBatchInt64(codes []uint32, vals []int64) {
 				s.Max = v
 			}
 		}
+		a.active = active
+	}
+	if i < n && a.promoted {
+		ctrl := a.swissCtrl
+		keys := a.swissKeys
+		slots := a.swissSlots
+		mask := a.swissMask
+		sLen := a.swissLen
+		sGrow := a.swissGrow
+		_ = codes[n-1]
+		_ = vals[n-1]
+		for ; i < n; i++ {
+			key := codes[i]
+			v := vals[i]
+			h := swissHashU32(key)
+			h2 := uint8(h>>57) & 0x7f
+			g := int(h&mask) &^ (swissGroup - 1)
+			for {
+				word := binary.LittleEndian.Uint64(ctrl[g:])
+				x := word ^ (uint64(h2) * swissOnes)
+				match := (x - swissOnes) &^ x & swissHighs
+				found := -1
+				for match != 0 {
+					idx := g + (bits.TrailingZeros64(match) >> 3)
+					if keys[idx] == key {
+						found = idx
+						break
+					}
+					match &= match - 1
+				}
+				if found >= 0 {
+					s := &slots[found]
+					s.CountAll++
+					s.CountVal++
+					s.Sum += v
+					if v < s.Min {
+						s.Min = v
+					}
+					if v > s.Max {
+						s.Max = v
+					}
+					break
+				}
+				empty := word & swissHighs
+				if empty != 0 {
+					if sLen >= sGrow {
+						a.swissLen = sLen
+						a.growSwiss()
+						ctrl = a.swissCtrl
+						keys = a.swissKeys
+						slots = a.swissSlots
+						mask = a.swissMask
+						sLen = a.swissLen
+						sGrow = a.swissGrow
+						g = int(h&mask) &^ (swissGroup - 1)
+						continue
+					}
+					idx := g + (bits.TrailingZeros64(empty) >> 3)
+					ctrl[idx] = h2
+					keys[idx] = key
+					slots[idx] = DirectAggSlot{CountAll: 1, CountVal: 1, Sum: v, Min: v, Max: v}
+					sLen++
+					break
+				}
+				g = (g + swissGroup) & int(mask)
+			}
+		}
+		a.swissLen = sLen
+		return
 	}
 	for ; i < n; i++ {
 		a.AddRow(codes[i], false, vals[i], false)
@@ -283,6 +352,7 @@ func (a *DirectCodeAgg) AddBatchSumOnly(codes []uint32, vals []int64) {
 	if !a.promoted && len(a.slots) > 0 {
 		slots := a.slots
 		stamps := a.seen.stamps
+		active := a.active
 		epoch := a.seen.epoch
 		limit := uint32(len(slots))
 		_ = codes[n-1]
@@ -296,7 +366,7 @@ func (a *DirectCodeAgg) AddBatchSumOnly(codes []uint32, vals []int64) {
 			if stamps[c] != epoch {
 				stamps[c] = epoch
 				slots[c] = DirectAggSlot{CountAll: 1, CountVal: 1, Sum: v}
-				a.active = append(a.active, c)
+				active = append(active, c)
 				continue
 			}
 			s := &slots[c]
@@ -304,6 +374,7 @@ func (a *DirectCodeAgg) AddBatchSumOnly(codes []uint32, vals []int64) {
 			s.CountVal++
 			s.Sum += v
 		}
+		a.active = active
 	}
 	for ; i < n; i++ {
 		c := codes[i]
@@ -415,24 +486,18 @@ func (a *DirectCodeAgg) initSwiss(capacity int) {
 		// Preserve already-warmed Swiss capacity across Reset -> Promote cycles.
 		sz = len(a.swissCtrl)
 		if a.swissLen != 0 {
-			for i := range a.swissCtrl {
-				a.swissCtrl[i] = swissEmpty
-			}
+			fillSwissCtrlEmpty(a.swissCtrl)
 		}
 	} else if cap(a.swissCtrl) < sz {
 		a.swissCtrl = make([]uint8, sz)
 		a.swissKeys = make([]uint32, sz)
 		a.swissSlots = make([]DirectAggSlot, sz)
-		for i := range a.swissCtrl {
-			a.swissCtrl[i] = swissEmpty
-		}
+		fillSwissCtrlEmpty(a.swissCtrl)
 	} else {
 		a.swissCtrl = a.swissCtrl[:sz]
 		a.swissKeys = a.swissKeys[:sz]
 		a.swissSlots = a.swissSlots[:sz]
-		for i := range a.swissCtrl {
-			a.swissCtrl[i] = swissEmpty
-		}
+		fillSwissCtrlEmpty(a.swissCtrl)
 	}
 	a.swissMask = uint64(sz - 1)
 	a.swissLen = 0
@@ -458,9 +523,7 @@ func (a *DirectCodeAgg) growSwiss() {
 	a.swissCtrl = make([]uint8, newSz)
 	a.swissKeys = make([]uint32, newSz)
 	a.swissSlots = make([]DirectAggSlot, newSz)
-	for i := range a.swissCtrl {
-		a.swissCtrl[i] = swissEmpty
-	}
+	fillSwissCtrlEmpty(a.swissCtrl)
 	a.swissMask = uint64(newSz - 1)
 	a.swissLen = 0
 	a.swissGrow = (newSz * 3) / 4
@@ -483,14 +546,7 @@ func (a *DirectCodeAgg) swissGetOrInsert(key uint32) *DirectAggSlot {
 	g &^= swissGroup - 1
 
 	for {
-		word := uint64(a.swissCtrl[g]) |
-			uint64(a.swissCtrl[g+1])<<8 |
-			uint64(a.swissCtrl[g+2])<<16 |
-			uint64(a.swissCtrl[g+3])<<24 |
-			uint64(a.swissCtrl[g+4])<<32 |
-			uint64(a.swissCtrl[g+5])<<40 |
-			uint64(a.swissCtrl[g+6])<<48 |
-			uint64(a.swissCtrl[g+7])<<56
+		word := binary.LittleEndian.Uint64(a.swissCtrl[g:])
 
 		// Match h2 tag across all 8 slots in parallel (SWAR).
 		x := word ^ (uint64(h2) * swissOnes)
