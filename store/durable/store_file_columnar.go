@@ -1616,13 +1616,35 @@ func (c *Table) putColumnarTabletLocked(
 				// untouched (zero decode, zero COW rewrite) and emit brand-new
 				// leaves right after it.
 				if len(page) >= 48*1024 || view.Len() >= 3072 {
-					if lk, lkOK := view.AppendKey(tailLastKeyBuf[:0], view.Len()-1); lkOK &&
-						bytes.Compare(lk, inKeys[r.start]) < 0 {
-						if !view.MatchesSchema(inSrc.schema) {
+					var lk []byte
+					var lkOK bool
+					if view.HasKeysOverflow() {
+						lk, lkOK = view.ExtLastKey()
+					} else {
+						lk, lkOK = view.AppendKey(tailLastKeyBuf[:0], view.Len()-1)
+					}
+					if lkOK && bytes.Compare(lk, inKeys[r.start]) < 0 {
+						schemaOK := false
+						if view.HasStripeOverflow() {
+							// Wide overflow stripe header lives in PageOverflow; verify against
+							// the table's immutable persisted ColumnarCols schema.
+							if len(c.options.ColumnarCols) == len(inSrc.schema.Cols) {
+								schemaOK = true
+								for ci, spec := range c.options.ColumnarCols {
+									if spec.Type != inSrc.schema.Cols[ci].Type || spec.Name != inSrc.schema.Cols[ci].Name {
+										schemaOK = false
+										break
+									}
+								}
+							}
+						} else {
+							schemaOK = view.MatchesSchema(inSrc.schema)
+						}
+						if !schemaOK {
 							lease.Release()
 							return ErrColumnarSchemaMismatch
 						}
-						tailLastKey = lk
+						tailLastKey = append(tailLastKeyBuf[:0], lk...)
 						tailAppendNoRewrite = true
 					}
 				}

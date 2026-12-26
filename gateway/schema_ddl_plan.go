@@ -1644,6 +1644,13 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 			if !renamed {
 				return nil, false, fmt.Errorf("%w: constraint %q of relation %q does not exist", sqldriver.ErrConstraintNotFound, oldName, table)
 			}
+		case sqlast.AlterSeal:
+			return declarations, false, nil
+		case sqlast.AlterExpirePartitions:
+			if ct.PartitionBy == nil || ct.PartitionBy.Strategy != "RANGE" {
+				return nil, false, fmt.Errorf("vibedb: table %q is not a partitioned table", table)
+			}
+			return declarations, false, nil
 		default:
 			return nil, false, ErrSchemaRollout
 		}
@@ -1821,6 +1828,26 @@ func renderReplicatedCreateTable(table *sqlast.CreateTableStmt) string {
 	b.WriteByte(')')
 	if strings.EqualFold(table.AccessMethod, "columnar") {
 		b.WriteString(" USING columnar")
+	}
+	if table.PartitionBy != nil && table.PartitionBy.Column != nil {
+		b.WriteString(" PARTITION BY ")
+		b.WriteString(table.PartitionBy.Strategy)
+		b.WriteString(" (")
+		appendDDLPath(&b, table.PartitionBy.Column)
+		b.WriteByte(')')
+	}
+	if len(table.StorageOptions) > 0 {
+		b.WriteString(" WITH (")
+		for i, opt := range table.StorageOptions {
+			if i != 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(opt.Name)
+			b.WriteString(" = '")
+			b.WriteString(strings.ReplaceAll(opt.Value, "'", "''"))
+			b.WriteByte('\'')
+		}
+		b.WriteByte(')')
 	}
 	return b.String()
 }

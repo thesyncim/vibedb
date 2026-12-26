@@ -564,3 +564,259 @@ func TestWideColumnarSealThenInsertVerify(t *testing.T) {
 		t.Fatalf("Verify after seal+insert failed: err=%v findings=%+v", err, report.Findings)
 	}
 }
+
+func makeLogWideBatchWithRange(rows int, keyBase uint64, tsStart, tsStep int64, nullEvery int, needleRow int, needle string) ([][]byte, *columnbatch.WideBatch) {
+	specs := logColumnarSpecs()
+	var wb columnbatch.WideBatch
+	wb.ResetSchema(specs...)
+	nw := columnbatch.NullWords(rows)
+	for i := range wb.Cols {
+		wb.Cols[i].Rows = rows
+		wb.Cols[i].Nulls = make([]uint64, nw)
+	}
+	wb.Cols[0].I64 = make([]int64, rows)
+	wb.Cols[1].I64 = make([]int64, rows)
+	wb.Cols[2].F64 = make([]float64, rows)
+	wb.Cols[3].Refs = make([]uint64, rows)
+	wb.Cols[4].Refs = make([]uint64, rows)
+
+	services := []string{"auth", "billing", "catalog", "gateway", "orders", "search"}
+	keys := make([][]byte, rows)
+	keyArena := make([]byte, rows*8)
+	for r := 0; r < rows; r++ {
+		off := r * 8
+		binary.BigEndian.PutUint64(keyArena[off:off+8], keyBase+uint64(r))
+		keys[r] = keyArena[off : off+8 : off+8]
+
+		if nullEvery > 0 && r%nullEvery == 0 {
+			wb.Cols[0].SetNull(r)
+		} else {
+			wb.Cols[0].I64[r] = tsStart + int64(r)*tsStep
+		}
+		wb.Cols[1].I64[r] = 200
+		wb.Cols[2].F64[r] = 3.5 + float64(r%40)*0.25
+		sv := services[r%len(services)]
+		ao := len(wb.Cols[3].Arena)
+		wb.Cols[3].Arena = append(wb.Cols[3].Arena, sv...)
+		wb.Cols[3].Refs[r] = columnbatch.PackRef(ao, len(sv))
+		body := fmt.Sprintf("INFO req=%d service=%s path=/api/v2/events/%d payload=ok_status_200_%d", r, sv, r%128, r%17)
+		if r == needleRow {
+			body = needle
+		}
+		bo := len(wb.Cols[4].Arena)
+		wb.Cols[4].Arena = append(wb.Cols[4].Arena, body...)
+		wb.Cols[4].Refs[r] = columnbatch.PackRef(bo, len(body))
+	}
+	wb.Rows = rows
+	return keys, &wb
+}
+
+func TestWideColumnarExpireBeforeO1DropKeepAndStraddle(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "expire_wide.vjc")
+	f := openTestFile(t, path)
+	tbl, err := Create(f, Options{
+		ColumnarCols: logColumnarSpecs(),
+		Durability:   DurabilitySync,
+	})
+	if err != nil {
+		f.Close()
+		t.Fatalf("Create: %v", err)
+	}
+
+	const blockRows = storeio.ColumnarWideLeafMaxRows
+	const cutoff = int64(5_000_000)
+
+	// Block 0: all ts in [0, 65536) < cutoff -> O(1) full drop.
+	keys0, wb0 := makeLogWideBatchWithRange(blockRows, 1, 0, 1, 0, -1, "")
+	// Block 1: straddles cutoff (ts in [4_967_232, 5_032_768)), plus NULL ts rows preserved.
+	keys1, wb1 := makeLogWideBatchWithRange(blockRows, uint64(blockRows+1), cutoff-32_768, 1, 10_000, -1, "")
+	// Block 2: all ts >= 7_200_000 -> untouched keep (overflow chains reused!).
+	const needle = "surviving_block2_needle_99"
+	keys2, wb2 := makeLogWideBatchWithRange(blockRows, uint64(2*blockRows+1), 7_200_000, 1, 0, 500, needle)
+
+	var wantKept1, wantNull1 uint64
+	for r := 0; r < blockRows; r++ {
+		if wb1.Cols[0].IsNull(r) {
+			wantKept1++
+			wantNull1++
+		} else if wb1.Cols[0].I64[r] >= cutoff {
+			wantKept1++
+		}
+	}
+	wantDropped1 := uint64(blockRows) - wantKept1
+
+	var bldr storeio.ColumnarWideLeafBuilder
+	p0, err := PrepareColumnarWideBlock(keys0, wb0, nil, []int{3, 4}, 1, &bldr)
+	if err != nil {
+		t.Fatalf("Prepare 0: %v", err)
+	}
+	p1, err := PrepareColumnarWideBlock(keys1, wb1, nil, []int{3, 4}, 1, &bldr)
+	if err != nil {
+		t.Fatalf("Prepare 1: %v", err)
+	}
+	p2, err := PrepareColumnarWideBlock(keys2, wb2, nil, []int{3, 4}, 1, &bldr)
+	if err != nil {
+		t.Fatalf("Prepare 2: %v", err)
+	}
+	if err := tbl.PutColumnarWideBlocks([]PreparedWideBlock{p0, p1, p2}); err != nil {
+		t.Fatalf("PutColumnarWideBlocks: %v", err)
+	}
+
+	// Expire < cutoff on a fresh reopened handle (c.freeLoaded == false).
+	if err := tbl.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	f.Close()
+
+	rf := openTestFile(t, path)
+	tbl, err = Open(rf, Options{ColumnarCols: logColumnarSpecs(), Durability: DurabilitySync})
+	if err != nil {
+		rf.Close()
+		t.Fatalf("Open: %v", err)
+	}
+	stats, err := tbl.ExpireWideColumnarBefore(0, cutoff, []int{3, 4})
+	if err != nil {
+		tbl.Close()
+		rf.Close()
+		t.Fatalf("ExpireWideColumnarBefore: %v", err)
+	}
+	wantRowsDropped := uint64(blockRows) + wantDropped1
+	wantRowsKept := wantKept1 + uint64(blockRows)
+	if stats.InputLeaves != 3 || stats.DroppedBlocks != 1 || stats.FilteredBlocks != 1 || stats.KeptBlocks != 1 {
+		tbl.Close()
+		rf.Close()
+		t.Fatalf("unexpected block stats: %+v", stats)
+	}
+	if stats.RowsDropped != wantRowsDropped || stats.RowsKept != wantRowsKept {
+		tbl.Close()
+		rf.Close()
+		t.Fatalf("unexpected row stats: %+v (want dropped=%d kept=%d)", stats, wantRowsDropped, wantRowsKept)
+	}
+
+	// No-op expire (cutoff <= min remaining non-null ts) touches nothing.
+	noopStats, err := tbl.ExpireWideColumnarBefore(0, 0, []int{3, 4})
+	if err != nil {
+		tbl.Close()
+		rf.Close()
+		t.Fatalf("noop ExpireWideColumnarBefore: %v", err)
+	}
+	if noopStats.DroppedBlocks != 0 || noopStats.FilteredBlocks != 0 || noopStats.KeptBlocks != 2 || noopStats.RowsKept != wantRowsKept {
+		tbl.Close()
+		rf.Close()
+		t.Fatalf("unexpected noop stats: %+v", noopStats)
+	}
+
+	// Verify surviving rows, zero expired rows, NULL preservation, and needle.
+	scanDst := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(scanDst)
+	var gotRows, gotNulls uint64
+	var sawNeedle bool
+	if err := tbl.ScanColumnarInto([]int{0, 4}, scanDst, func(b *columnbatch.Batch) error {
+		for r := 0; r < b.Rows; r++ {
+			gotRows++
+			if b.Cols[0].IsNull(r) {
+				gotNulls++
+			} else if b.Cols[0].I64[r] < cutoff {
+				return fmt.Errorf("found expired ts=%d < cutoff=%d", b.Cols[0].I64[r], cutoff)
+			}
+			if string(b.Cols[1].Bytes(r)) == needle {
+				sawNeedle = true
+			}
+		}
+		return nil
+	}); err != nil {
+		tbl.Close()
+		rf.Close()
+		t.Fatalf("ScanColumnarInto after expire: %v", err)
+	}
+	if gotRows != wantRowsKept || gotNulls != wantNull1 || !sawNeedle {
+		tbl.Close()
+		rf.Close()
+		t.Fatalf("gotRows=%d (want %d) gotNulls=%d (want %d) sawNeedle=%v", gotRows, wantRowsKept, gotNulls, wantNull1, sawNeedle)
+	}
+
+	// Post-expire INSERT exercises reclaimer / refreshReusable cleanly!
+	var newKey [8]byte
+	binary.BigEndian.PutUint64(newKey[:], uint64(3*blockRows+1))
+	nb := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(nb)
+	nb.ResetSchema(logColumnarSpecs()...)
+	nb.Cols[0].AppendInt64(9_000_000)
+	nb.Cols[1].AppendInt64(201)
+	nb.Cols[2].AppendFloat64(1.25)
+	nb.Cols[3].AppendString("auth")
+	nb.Cols[4].AppendString("post_expire_row")
+	nb.Rows = 1
+	if err := tbl.PutColumnarBatches([][]byte{newKey[:]}, []*columnbatch.Batch{nb}); err != nil {
+		tbl.Close()
+		rf.Close()
+		t.Fatalf("post-expire INSERT: %v", err)
+	}
+
+	if err := tbl.Close(); err != nil {
+		rf.Close()
+		t.Fatalf("Close after expire+insert: %v", err)
+	}
+	rf.Close()
+
+	// Reopen and Verify() integrity.
+	rf2 := openTestFile(t, path)
+	defer rf2.Close()
+	report, err := Verify(rf2)
+	if err != nil || !report.OK() {
+		t.Fatalf("Verify after expire+insert failed: err=%v findings=%+v", err, report.Findings)
+	}
+	tbl2, err := Open(rf2, Options{ColumnarCols: logColumnarSpecs(), Durability: DurabilitySync})
+	if err != nil {
+		t.Fatalf("Open after verify: %v", err)
+	}
+	defer tbl2.Close()
+
+	// Verify exact row count = wantRowsKept + 1 after reopen.
+	var finalRows uint64
+	if err := tbl2.ScanColumnarInto([]int{0}, scanDst, func(b *columnbatch.Batch) error {
+		finalRows += uint64(b.Rows)
+		return nil
+	}); err != nil {
+		t.Fatalf("final scan: %v", err)
+	}
+	if finalRows != wantRowsKept+1 {
+		t.Fatalf("finalRows=%d want %d", finalRows, wantRowsKept+1)
+	}
+
+	// Verify dropping 100% of blocks (fresh NULL-free table) leaves empty valid file.
+	pathAll := filepath.Join(dir, "expire_all.vjc")
+	fa := openTestFile(t, pathAll)
+	ta, err := Create(fa, Options{ColumnarCols: logColumnarSpecs(), Durability: DurabilitySync})
+	if err != nil {
+		fa.Close()
+		t.Fatalf("Create expire_all: %v", err)
+	}
+	ka, wba := makeLogWideBatchWithRange(4096, 1, 100, 1, 0, -1, "")
+	if err := ta.PutColumnarWideBatch(ka, wba, nil, []int{3, 4}); err != nil {
+		ta.Close()
+		fa.Close()
+		t.Fatalf("PutColumnarWideBatch expire_all: %v", err)
+	}
+	allStats, err := ta.ExpireWideColumnarBefore(0, 10_000, []int{3, 4})
+	if err != nil {
+		ta.Close()
+		fa.Close()
+		t.Fatalf("ExpireWideColumnarBefore all: %v", err)
+	}
+	if allStats.DroppedBlocks != 1 || allStats.RowsDropped != 4096 || allStats.RowsKept != 0 {
+		ta.Close()
+		fa.Close()
+		t.Fatalf("unexpected expire_all stats: %+v", allStats)
+	}
+	if err := ta.Close(); err != nil {
+		fa.Close()
+		t.Fatalf("Close expire_all: %v", err)
+	}
+	reportAll, err := Verify(fa)
+	fa.Close()
+	if err != nil || !reportAll.OK() {
+		t.Fatalf("Verify expire_all failed: err=%v findings=%+v", err, reportAll.Findings)
+	}
+}

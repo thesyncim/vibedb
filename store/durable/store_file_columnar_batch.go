@@ -921,6 +921,77 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 		if view.Len() == 0 {
 			return nil
 		}
+		if view.IsWide() {
+			totalRows := view.Len()
+			hasStripeOv := view.HasStripeOverflow()
+			hasKeysOv := view.HasKeysOverflow()
+			var stripe []byte
+			if hasStripeOv {
+				var sErr error
+				stripe, sErr = c.readColumnarOverflowChainInto(nil, view.StripeOverflowHead(), view.StripeTotalBytes(), state)
+				if sErr != nil {
+					return sErr
+				}
+			} else {
+				stripe = view.InlineStripe()
+			}
+			if hasKeysOv {
+				keyBuf, kErr := c.readColumnarOverflowChainInto(nil, view.KeyOverflowHead(), view.KeyBlockTotalBytes(), state)
+				if kErr != nil {
+					return kErr
+				}
+				var kOK bool
+				keys, keyArena, kOK = storeio.DecodeKeyBlockInto(keyBuf, totalRows, keys[:0], keyArena[:0])
+				if !kOK {
+					return storeio.ErrCommonPrimaryLeafCorrupt
+				}
+			} else {
+				var kOK bool
+				keys, keyArena, kOK = view.DecodeKeysInto(keys[:0], keyArena[:0])
+				if !kOK {
+					return storeio.ErrCommonPrimaryLeafCorrupt
+				}
+			}
+			start := 0
+			if len(effLower) != 0 {
+				lo, hi := 0, len(keys)
+				for lo < hi {
+					mid := int(uint(lo+hi) >> 1)
+					if bytes.Compare(keys[mid], effLower) < 0 {
+						lo = mid + 1
+					} else {
+						hi = mid
+					}
+				}
+				start = lo
+			}
+			if start >= len(keys) {
+				return nil
+			}
+			if len(effUpper) != 0 && bytes.Compare(keys[start], effUpper) >= 0 {
+				return stopErr
+			}
+			for off := start; off < totalRows; off += columnbatch.MaxBatchRows {
+				chunkRows := min(columnbatch.MaxBatchRows, totalRows-off)
+				if err := columnbatch.DecodeWideStripeChunkInto(batch, stripe, off, chunkRows, nil); err != nil {
+					return err
+				}
+				for i := 0; i < chunkRows; i++ {
+					k := keys[off+i]
+					if len(effUpper) != 0 && bytes.Compare(k, effUpper) >= 0 {
+						return stopErr
+					}
+					if len(prefix) != 0 && !bytes.HasPrefix(k, prefix) {
+						return stopErr
+					}
+					scratch = appendColumnarBatchRowJSON(scratch[:0], batch, i)
+					if err := fn(k, scratch); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
 		var kOK bool
 		keys, keyArena, kOK = view.DecodeKeysInto(keys[:0], keyArena[:0])
 		if !kOK {

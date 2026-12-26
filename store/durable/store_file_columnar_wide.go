@@ -27,6 +27,17 @@ type WideSealStats struct {
 	DiskBytes        uint64
 }
 
+// WideExpireStats summarizes one synchronous ExpireWideColumnarBefore COW swap.
+type WideExpireStats struct {
+	InputLeaves      int
+	DroppedBlocks    int
+	KeptBlocks       int
+	FilteredBlocks   int
+	RowsDropped      uint64
+	RowsKept         uint64
+	OverflowRefsKept int
+}
+
 // ColumnarRawScanScratch owns reusable buffers for zero-alloc-warm scanning
 // over wide (and legacy v1) "VCSB" columnar blocks.
 type ColumnarRawScanScratch struct {
@@ -1758,6 +1769,389 @@ func (c *Table) SealWideColumnar(clusterByCols []int, skipTextCols []int) (WideS
 	stats, err = c.publishWideBlocksLocked(state, blocks, totalRows)
 	stats.InputLeaves = inputLeaves
 	return stats, err
+}
+
+// ExpireWideColumnarBefore synchronously drops all wide "VCSB" blocks whose
+// inline WSK1 metadata proves max(partCol) < cutoff (O(1) drop without
+// decompressing a single byte or reading overflow extents), keeps blocks where
+// min(partCol) >= cutoff or allNull untouched (zero rewrite, preserving their
+// PageOverflow chains), and filters only straddling boundary blocks or legacy
+// small leaves. Rows with NULL partCol are preserved (matching SQL semantics).
+// Exact original primary keys are preserved for filtered blocks.
+// Zero background goroutines are spawned.
+func (c *Table) ExpireWideColumnarBefore(
+	partCol int,
+	cutoff int64,
+	skipTextCols []int,
+) (WideExpireStats, error) {
+	var stats WideExpireStats
+	if c == nil {
+		return stats, ErrClosed
+	}
+	if !c.isColumnar() || len(c.options.indexes) != 0 {
+		return stats, ErrColumnarLeafMismatch
+	}
+	if partCol < 0 || partCol >= len(c.options.ColumnarCols) {
+		return stats, fmt.Errorf("%w: partition col %d out of range", columnbatch.ErrInvalidColumn, partCol)
+	}
+	partType := c.options.ColumnarCols[partCol].Type
+	if partType != columnbatch.TypeInt64 && partType != columnbatch.TypeDecimal {
+		return stats, fmt.Errorf("%w: ExpireWideColumnarBefore requires int64/decimal column, got %v", columnbatch.ErrInvalidColumn, partType)
+	}
+	c.writer.Lock()
+	defer c.writer.Unlock()
+	if c.closed {
+		return stats, ErrClosed
+	}
+	state := c.state.Load()
+	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
+		return stats, nil
+	}
+
+	type expireAction uint8
+	const (
+		expireDrop expireAction = iota
+		expireKeep
+		expireFilter
+	)
+	type leafPlan struct {
+		ref    storeio.PageRef
+		bucket storeio.BucketID
+		action expireAction
+		rows   uint64
+	}
+	catBounds := storeio.GlobalTabletCatalogBounds{
+		StoreID:                c.storeID,
+		SelectedRootGeneration: state.root.Generation,
+		FileEnd:                state.fileEnd,
+		NextLogicalID:          state.root.NextLogicalID,
+	}
+	var plans []leafPlan
+	var needsMutation bool
+	var preKeptRows uint64
+	var preKeptBlocks int
+
+	// Phase 1: classify every leaf from inline metadata only (zero overflow reads).
+	err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
+		lease, err := c.cache.Acquire(route.Ref)
+		if err != nil {
+			return err
+		}
+		payload := lease.Payload()
+		if storeio.PrimaryLeafClassPayload(payload) != storeio.CommonPrimaryLeafColumnar {
+			lease.Release()
+			return ErrColumnarLeafMismatch
+		}
+		wv, ok := storeio.AdmittedCachedColumnarWideLeaf(lease.Header(), payload, c.storeID, route.Bucket)
+		if !ok {
+			lease.Release()
+			return storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		rows := uint64(wv.Rows())
+		isWide := wv.IsWide()
+		var action expireAction
+		if rows == 0 {
+			action = expireDrop
+		} else if isWide {
+			minV, maxV, hasNull, allNull, boundsOK := wv.SkipMeta().Int64Bounds(partCol)
+			switch {
+			case boundsOK && !hasNull && !allNull && maxV < cutoff:
+				action = expireDrop
+				needsMutation = true
+			case boundsOK && (allNull || minV >= cutoff):
+				action = expireKeep
+				preKeptBlocks++
+				preKeptRows += rows
+			default:
+				action = expireFilter
+				needsMutation = true
+			}
+		} else {
+			action = expireFilter
+			needsMutation = true
+		}
+		lease.Release()
+		plans = append(plans, leafPlan{
+			ref:    route.Ref,
+			bucket: route.Bucket,
+			action: action,
+			rows:   rows,
+		})
+		return nil
+	})
+	if err != nil {
+		return stats, err
+	}
+	stats.InputLeaves = len(plans)
+	if !needsMutation {
+		stats.KeptBlocks = preKeptBlocks
+		stats.RowsKept = preKeptRows
+		return stats, nil
+	}
+
+	// Phase 2: atomic COW root swap dropping disjoint leaves and reusing kept overflow chains.
+	if err := c.checkpointGroupPhysicalFence(); err != nil {
+		return stats, err
+	}
+	if err := c.settleHeldLocked(); err != nil {
+		return stats, err
+	}
+	generation := state.root.Generation + 1
+	if generation == 0 || generation >= uint64(1)<<48 {
+		return stats, storeio.ErrGenerationOrder
+	}
+	c.retireScratch = c.retireScratch[:0]
+	c.retireRefScratch = c.retireRefScratch[:0]
+	if err := c.refreshReusableFor(
+		state, c.options.maxTransactionPages, c.options.freeFoldLimit,
+	); err != nil {
+		return stats, err
+	}
+	tx, err := c.beginWriteTransaction(
+		c.options.maxTransactionPages,
+		storeio.WriteTransactionOptions{
+			StoreID: c.storeID, Generation: generation,
+			PageSize: uint32(c.options.PageSize), FileEnd: state.fileEnd,
+			NextLogicalID: state.root.NextLogicalID, Reusable: c.reusable,
+			ReuseJournal: c.reuseJournal, ReusableIndex: &c.freeExtentIndex,
+		},
+	)
+	if err != nil {
+		return stats, err
+	}
+	abort := true
+	retirementReserved := false
+	defer func() {
+		if abort {
+			if retirementReserved {
+				_ = c.reclaimer.CancelRetiredGeneration(state.root.Generation)
+			}
+			_ = tx.Abort()
+		}
+	}()
+
+	colBuilder, err := storeio.NewColumnarPrimaryGraphStreamBuilder(tx)
+	if err != nil {
+		return stats, err
+	}
+	var (
+		wideBuilder      storeio.ColumnarWideLeafBuilder
+		leafBuf          = make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes)
+		sealStats        WideSealStats
+		keptOverflowRefs = make(map[storeio.PageRef]struct{})
+		lastKeyBuf       []byte
+		scanBatch        = columnbatch.GetBatch()
+		scanKeys         ColumnarKeys
+		totalKeptRows    uint64
+	)
+	defer columnbatch.PutBatch(scanBatch)
+
+	for _, lp := range plans {
+		switch lp.action {
+		case expireDrop:
+			if lp.rows > 0 {
+				stats.DroppedBlocks++
+				stats.RowsDropped += lp.rows
+			}
+		case expireKeep:
+			lease, err := c.cache.Acquire(lp.ref)
+			if err != nil {
+				return stats, err
+			}
+			payload := lease.Payload()
+			wv, ok := storeio.AdmittedCachedColumnarWideLeaf(lease.Header(), payload, c.storeID, lp.bucket)
+			if !ok {
+				lease.Release()
+				return stats, storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			fk, fkOK := wv.FirstKey()
+			var lkOK bool
+			lastKeyBuf, lkOK = wv.LastKey(lastKeyBuf[:0])
+			if !fkOK || !lkOK {
+				lease.Release()
+				return stats, storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			rawPage := lease.Page()
+			stageErr := colBuilder.StageRawLeaf(rawPage, fk, lastKeyBuf, uint64(wv.Rows()))
+			hasStripeOv := wv.HasStripeOverflow()
+			sHead := wv.StripeOverflowHead()
+			hasKeysOv := wv.HasKeysOverflow()
+			kHead := wv.KeyOverflowHead()
+			rows := uint64(wv.Rows())
+			lease.Release()
+			if stageErr != nil {
+				return stats, stageErr
+			}
+			if hasStripeOv {
+				if cerr := c.collectColumnarOverflowRefs(sHead, state, keptOverflowRefs); cerr != nil {
+					return stats, cerr
+				}
+			}
+			if hasKeysOv {
+				if cerr := c.collectColumnarOverflowRefs(kHead, state, keptOverflowRefs); cerr != nil {
+					return stats, cerr
+				}
+			}
+			stats.KeptBlocks++
+			stats.RowsKept += rows
+			totalKeptRows += rows
+		case expireFilter:
+			lease, err := c.cache.Acquire(lp.ref)
+			if err != nil {
+				return stats, err
+			}
+			var filteredWB columnbatch.WideBatch
+			initWideBatchSchema(&filteredWB, c.options.ColumnarCols)
+			var filteredKeys [][]byte
+			var filteredKeyArena []byte
+			var keptInLeaf, droppedInLeaf uint64
+			_, err = c.decodeColumnarLeafLease(&lease, lp.bucket, nil, scanBatch, &scanKeys, func(b *columnbatch.Batch) error {
+				pCol := &b.Cols[partCol]
+				for r := 0; r < b.Rows; r++ {
+					if !pCol.IsNull(r) && pCol.I64[r] < cutoff {
+						droppedInLeaf++
+						continue
+					}
+					if aerr := appendWideRowFromBatch(&filteredWB, b, r); aerr != nil {
+						return aerr
+					}
+					k := scanKeys.Keys[r]
+					start := len(filteredKeyArena)
+					filteredKeyArena = append(filteredKeyArena, k...)
+					filteredKeys = append(filteredKeys, filteredKeyArena[start:len(filteredKeyArena):len(filteredKeyArena)])
+					keptInLeaf++
+				}
+				return nil
+			})
+			if err != nil {
+				return stats, err
+			}
+			stats.RowsDropped += droppedInLeaf
+			if keptInLeaf == 0 {
+				if droppedInLeaf > 0 {
+					stats.DroppedBlocks++
+				}
+				continue
+			}
+			finalKeys := make([][]byte, len(filteredKeys))
+			off := 0
+			for i, k := range filteredKeys {
+				n := len(k)
+				finalKeys[i] = filteredKeyArena[off : off+n : off+n]
+				off += n
+			}
+			// Pass clusterByCols=nil to preserve exact original primary keys.
+			blk, err := c.prepareWideBlock(&filteredWB, finalKeys, nil, skipTextCols, 1, &wideBuilder)
+			if err != nil {
+				return stats, err
+			}
+			if err := c.stagePreparedWideBlock(tx, colBuilder, &blk, generation, leafBuf, &wideBuilder, &sealStats); err != nil {
+				return stats, err
+			}
+			stats.FilteredBlocks++
+			stats.RowsKept += keptInLeaf
+			totalKeptRows += keptInLeaf
+		}
+	}
+
+	var newRoot storeio.PageRef
+	if totalKeptRows > 0 {
+		newRoot, err = colBuilder.Finish()
+		if err != nil {
+			return stats, err
+		}
+	} else {
+		newRoot, err = storeio.BuildEmptyPrimaryGraphSummarized(tx, c.options.skipIndexes)
+		if err != nil {
+			return stats, err
+		}
+	}
+
+	// Retire every old reachable primary ref except overflow chains reused by kept leaves.
+	if err := storeio.VisitPrimaryGraphRefs(c.cache, state.root.PrimaryRoot, catBounds, func(ref storeio.PageRef) error {
+		if len(keptOverflowRefs) > 0 {
+			if _, keep := keptOverflowRefs[ref]; keep {
+				return nil
+			}
+		}
+		return c.appendPrimaryRetirement(state, ref)
+	}); err != nil {
+		return stats, err
+	}
+	stats.OverflowRefsKept = len(keptOverflowRefs)
+
+	freeLog, err := c.syncFreeLogFor(tx, state, c.options.freeFoldLimit)
+	if err != nil {
+		return stats, fmt.Errorf("vibedb: persist wide expire reusable extents: %w", err)
+	}
+	value, err := c.primaryStateValue(tx, state, generation, newRoot, freeLog.head, freeLog.inline, totalKeptRows)
+	if err != nil {
+		return stats, err
+	}
+	nextInline := *freeLog.inline
+	if err := c.reserveFileRetirements(); err != nil {
+		return stats, fmt.Errorf("vibedb: reserve wide expire retirements: %w", err)
+	}
+	retirementReserved = true
+
+	c.snapshotGate.Lock()
+	c.beginReaderFence()
+	retiring := !c.anyActiveReaders()
+	absorbedStart := len(c.retirementAbsorbed)
+	if retiring {
+		absorbed := c.retirementAbsorbed
+		var extracted []storeio.FreeExtent
+		extracted, err = tx.PublishInlineRetiring(
+			value.root, nextInline,
+			c.retireRefScratch, c.retireScratch,
+			c.neverDurableRetirementOutput(),
+		)
+		c.retirementAbsorbed = absorbed[:len(extracted)]
+	} else {
+		err = tx.PublishInline(value.root, nextInline)
+	}
+	if err != nil {
+		clear(c.retirementAbsorbed[absorbedStart:])
+		c.retirementAbsorbed = c.retirementAbsorbed[:absorbedStart]
+		c.endReaderFence()
+		c.snapshotGate.Unlock()
+		return stats, err
+	}
+	abort = false
+	nextState := c.nextFileState(value.root, value.fileEnd, value.freeHead)
+	c.pageValidator.update(nextState)
+	c.primaryRouter.Store(nil)
+	c.publishFileState(nextState)
+	if retiring {
+		c.cache.MarkUnreachable(c.retireRefScratch)
+		c.extractNeverDurableRetirements(absorbedStart)
+	}
+	c.endReaderFence()
+	c.snapshotGate.Unlock()
+	c.finalizeReusable()
+	c.commitFreeLog(freeLog)
+	c.inlineFree = nextInline
+
+	if c.deferredCanonicalLane() {
+		err = c.flushPublishedPhysicalLocked()
+	} else {
+		err = c.waitPublished(generation)
+	}
+	if err != nil {
+		return stats, err
+	}
+	if newRoot != (storeio.PageRef{}) {
+		newBounds := storeio.GlobalTabletCatalogBounds{
+			StoreID:                c.storeID,
+			SelectedRootGeneration: nextState.root.Generation,
+			FileEnd:                nextState.fileEnd,
+			NextLogicalID:          nextState.root.NextLogicalID,
+		}
+		if nextRouter, rerr := storeio.BuildResidentPrimaryRouter(c.cache, newRoot, newBounds); rerr == nil {
+			c.primaryRouter.Store(nextRouter)
+		}
+	}
+	return stats, nil
 }
 
 // --- Point lookup & decode helpers for wide overflow leaves -----------------

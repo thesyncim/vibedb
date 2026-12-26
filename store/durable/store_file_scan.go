@@ -1104,6 +1104,13 @@ func (s *Snapshot) rangePrimaryGraphBuffer(
 		)
 	}
 	if err != nil {
+		if errors.Is(err, storeio.ErrCommonPrimaryLeafCorrupt) {
+			if isCol, colErr := s.collection.snapshotIsColumnar(s.state); colErr == nil && isCol {
+				return s.collection.rangeColumnarPrimaryGraphBuffer(
+					s.state, s.state.root.Generation, lower, upper, prefix, scratch, fn,
+				)
+			}
+		}
 		return scratch, err
 	}
 	// Seed the cursor's splice buffer from the Snapshot's retained scratch and

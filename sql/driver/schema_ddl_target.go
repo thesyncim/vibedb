@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/schemachange"
@@ -243,6 +244,9 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 					rowTransform = &transform
 				}
 				err = copyReplicatedSchemaRelation(ctx, &cut, sourceID, collection, checkMeta, rowTransform, relation.Limits.MaxDocumentBytes)
+				if err == nil && ordinal == 0 && candidate.isColumnar() && (transform.seal || transform.expirePartitions) {
+					_, err = collection.SealWideColumnar(nil, resolveColumnarSkipTextCols(candidate))
+				}
 			}
 		}
 		if collection != nil {
@@ -884,6 +888,15 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 			if !renamed {
 				return transform, false, fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, oldName, name)
 			}
+		case sqlast.AlterSeal:
+			transform.seal = true
+		case sqlast.AlterExpirePartitions:
+			if meta.Partitioning == nil || !meta.Partitioning.isParent() {
+				return transform, false, fmt.Errorf("vibedb: table %q is not a partitioned table", name)
+			}
+			if err := prepareExpireTransform(&transform, meta.Partitioning, alt.ExpireBefore); err != nil {
+				return transform, false, err
+			}
 		default:
 			return transform, false, ErrReplicatedSchemaCatalogImage
 		}
@@ -1059,6 +1072,28 @@ func lowerReplicatedSchemaDDLWithTransform(target *catalogFile, statement *query
 	return transform, false, nil
 }
 
+func resolveColumnarSkipTextCols(t *table) []int {
+	if t == nil || len(t.columnarCols) == 0 {
+		return nil
+	}
+	var skipCols []int
+	if t.meta != nil && t.meta.Partitioning != nil {
+		for _, colName := range t.meta.Partitioning.SkipColumns {
+			if idx := findColumnarColIndex(t.columnarCols, colName); idx >= 0 && t.columnarCols[idx].Type == columnbatch.TypeBytes {
+				skipCols = append(skipCols, idx)
+			}
+		}
+	}
+	if len(skipCols) == 0 {
+		for i := range t.columnarCols {
+			if t.columnarCols[i].Type == columnbatch.TypeBytes {
+				skipCols = append(skipCols, i)
+			}
+		}
+	}
+	return skipCols
+}
+
 func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.DataReadCut, id replication.RelationID, target *durable.Table, checkMeta *tableMeta, transform *schemaDDLTransform, maxDocumentBytes int) error {
 	snapshot, ok := cut.Relation(id)
 	if !ok {
@@ -1093,6 +1128,15 @@ func copyReplicatedSchemaRelation(ctx context.Context, cut *replicatedstate.Data
 		}
 		if !cut.OwnsKey(id, key) {
 			return nil
+		}
+		if transform != nil && transform.expirePartitions {
+			expired, expErr := transform.shouldExpireDocument(value)
+			if expErr != nil {
+				return expErr
+			}
+			if expired {
+				return nil
+			}
 		}
 		doc, rewriteErr := transform.copyDocument(value, maxDocumentBytes)
 		if rewriteErr != nil {
