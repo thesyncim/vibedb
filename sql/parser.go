@@ -273,8 +273,16 @@ type commandParserState struct {
 	createGraph       CreatePropertyGraphStmt
 	dropGraph         DropPropertyGraphStmt
 	ddlPaths          chunkArena[*PathExpr]
+	ddlFKPtrs         chunkArena[ForeignKeyDef]
 	ddlOptions        []TableOption
+	ddlParams         []IndexStorageParam
 	ddlAlterOps       []AlterTableOp
+	ddlUnique         [][]*PathExpr
+	ddlChecks         []*Expr
+	ddlCheckSQL       []string
+	ddlCheckNames     []string
+	ddlFKs            []ForeignKeyDef
+	ddlExcludes       []ExcludeConstraintDef
 }
 
 func (p *Parser) initCommand() {

@@ -452,10 +452,13 @@ func (p *printer) derivedValues(ref *TableRef) {
 func numberSeries(rows []SetValuesRow) (first, last, step int64, ok bool) {
 	previous := int64(0)
 	for i := range rows {
+		if len(rows[i].Values) != 1 {
+			return 0, 0, 0, false
+		}
 		value := rows[i].Values[0]
 		n, err := strconv.ParseInt(value.Operand.Text, 10, 64)
 		var intBuf [24]byte
-		if len(rows[i].Values) != 1 || value.Null || value.TypedConstant || value.Cast != 0 ||
+		if value.Null || value.TypedConstant || value.Cast != 0 ||
 			value.Operand.Kind != OperandNumber || err != nil || string(strconv.AppendInt(intBuf[:0], n, 10)) != value.Operand.Text {
 			return 0, 0, 0, false
 		}
@@ -551,7 +554,7 @@ func (p *printer) orderBy(s *SelectStmt, distinctOn []*ScalarExpr) {
 	p.list(len(terms), func(i int) {
 		term := &terms[i]
 		switch shared := s.columnOf(term.Path, nil); {
-		case term.Output > len(s.Columns):
+		case term.Output < 0 || term.Output > len(s.Columns):
 			p.fail("an ORDER BY position outside the SELECT list")
 		case term.Output != 0 && !wildcard:
 			p.wordInt(int64(term.Output))
@@ -1018,7 +1021,7 @@ func (p *printer) scalar(e *ScalarExpr, precedence int) {
 		if e.IsExists() {
 			p.word("EXISTS")
 		}
-		p.subquery(e.Whens[0].Predicate.Subquery)
+		p.subquery(e.Subquery())
 	default:
 		p.fail("an unknown expression")
 	}
@@ -1269,7 +1272,7 @@ func (p *printer) scalarAggregate(e *ScalarExpr) {
 	}
 	for i := range e.Whens {
 		order[i].Scalar = e.Whens[i].Match
-		if tag := e.Whens[i].Result; tag != nil {
+		if tag := e.Whens[i].Result; tag != nil && len(tag.Value.Text) > 0 {
 			order[i].Desc = tag.Value.Text[0] == 'D'
 			switch tag.Value.Text[len(tag.Value.Text)-1] {
 			case 'F':
@@ -1398,6 +1401,10 @@ func (p *printer) expr(e *Expr) {
 	case ExprAnd, ExprOr:
 		p.boolean(e)
 	case ExprNot:
+		if len(e.Kids) != 1 {
+			p.fail("a NOT condition without one operand")
+			return
+		}
 		p.word("NOT (")
 		p.expr(e.Kids[0])
 		p.raw(")")
@@ -1429,6 +1436,10 @@ func (p *printer) expr(e *Expr) {
 		p.operands(e.List)
 		p.raw(")")
 	case ExprBetween:
+		if len(e.List) != 2 {
+			p.fail("a BETWEEN condition without two bounds")
+			return
+		}
 		p.leaf(e)
 		p.not(e)
 		p.word("BETWEEN")
@@ -1641,7 +1652,13 @@ func booleanTest(e *ScalarExpr) (tested *ScalarExpr, truth, ok bool) {
 		return nil, false, false
 	}
 	test := e.Whens[0].Predicate
+	if test == nil {
+		return nil, false, false
+	}
 	if truth = test.Kind != ExprNot; !truth {
+		if len(test.Kids) != 1 || test.Kids[0] == nil {
+			return nil, false, false
+		}
 		test = test.Kids[0]
 	}
 	return test.ScalarLeft, truth, test.Kind == ExprScalarTruth && !test.Negated
@@ -1698,7 +1715,7 @@ func sharedNode(e *Expr) sharedKey {
 	switch {
 	case e.Kind == ExprCompare && e.Subquery == nil && e.Path != nil:
 		return sharedKey{path: e.Path}
-	case e.Kind == ExprScalarCompare:
+	case e.Kind == ExprScalarCompare && e.ScalarLeft != nil:
 		if left := e.ScalarLeft; left.Path != nil {
 			return sharedKey{path: left.Path}
 		}

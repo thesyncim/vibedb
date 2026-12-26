@@ -126,7 +126,7 @@ func BenchmarkParseOneShot(b *testing.B) {
 // BenchmarkParseRejection measures the refusal path, which a driver exercises
 // whenever an application sends SQL outside the subset.
 func BenchmarkParseRejection(b *testing.B) {
-	const src = `SELECT a FROM t WHERE b SIMILAR TO 'x%'`
+	const src = `SELECT a FROM t WHERE b = NULL`
 	var p Parser
 	var stmt SelectStmt
 	b.ReportAllocs()

@@ -879,9 +879,9 @@ func firstUngroupedScalarPath(p *Parser, expr *ScalarExpr) *PathExpr {
 				if b.Depth != 1 {
 					continue
 				}
-				candidate := &PathExpr{Source: b.Source, Segments: b.Segments, Pos: b.Pos}
-				if !p.isGroupKey(candidate) {
-					return candidate
+				candidate := PathExpr{Source: b.Source, Segments: b.Segments, Pos: b.Pos}
+				if !p.isGroupKey(&candidate) {
+					return &candidate
 				}
 			}
 		}
@@ -1059,6 +1059,71 @@ func (p *Parser) validateWindowPath(
 		clause, path.Spec())
 }
 
+func (p *Parser) validateJoinScalar(sc *ScalarExpr, limit int) error {
+	if sc == nil {
+		return nil
+	}
+	if sc.Path != nil && !p.isCorrelationReference(sc.Path) && sc.Path.Source > limit {
+		return p.errfAt(sc.Path.Pos,
+			"ON references %q, which this statement joins later",
+			p.out.From[sc.Path.Source].Alias)
+	}
+	if err := p.validateJoinScalar(sc.Left, limit); err != nil {
+		return err
+	}
+	if err := p.validateJoinScalar(sc.Right, limit); err != nil {
+		return err
+	}
+	if err := p.validateJoinScalar(sc.Else, limit); err != nil {
+		return err
+	}
+	for _, arm := range sc.Whens {
+		if err := p.validateJoinExpr(arm.Predicate, limit); err != nil {
+			return err
+		}
+		if err := p.validateJoinScalar(arm.Match, limit); err != nil {
+			return err
+		}
+		if err := p.validateJoinScalar(arm.Result, limit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Parser) validateJoinExpr(expr *Expr, limit int) error {
+	if expr == nil {
+		return nil
+	}
+	if expr.Subquery != nil || expr.Kind == ExprExists {
+		return newFeatureNotSupportedError(
+			p.lx.src, expr.Pos, joinOnPredicateSubqueryUnsupported,
+		)
+	}
+	if expr.Path != nil && !p.isCorrelationReference(expr.Path) && expr.Path.Source > limit {
+		return p.errfAt(expr.Path.Pos,
+			"ON references %q, which this statement joins later",
+			p.out.From[expr.Path.Source].Alias)
+	}
+	if expr.RightPath != nil && !p.isCorrelationReference(expr.RightPath) && expr.RightPath.Source > limit {
+		return p.errfAt(expr.RightPath.Pos,
+			"ON references %q, which this statement joins later",
+			p.out.From[expr.RightPath.Source].Alias)
+	}
+	if err := p.validateJoinScalar(expr.ScalarLeft, limit); err != nil {
+		return err
+	}
+	if err := p.validateJoinScalar(expr.ScalarRight, limit); err != nil {
+		return err
+	}
+	for _, kid := range expr.Kids {
+		if err := p.validateJoinExpr(kid, limit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (p *Parser) validateJoins() error {
 	for i := 1; i < len(p.out.From); i++ {
 		ref := &p.out.From[i]
@@ -1083,72 +1148,7 @@ func (p *Parser) validateJoins() error {
 		if condition.Expr == nil {
 			return p.errAt(condition.Pos, "ON requires a predicate")
 		}
-		var validateExpr func(*Expr) error
-		var validateScalar func(*ScalarExpr) error
-		validateScalar = func(sc *ScalarExpr) error {
-			if sc == nil {
-				return nil
-			}
-			if sc.Path != nil && !p.isCorrelationReference(sc.Path) && sc.Path.Source > i {
-				return p.errfAt(sc.Path.Pos,
-					"ON references %q, which this statement joins later",
-					p.out.From[sc.Path.Source].Alias)
-			}
-			if err := validateScalar(sc.Left); err != nil {
-				return err
-			}
-			if err := validateScalar(sc.Right); err != nil {
-				return err
-			}
-			if err := validateScalar(sc.Else); err != nil {
-				return err
-			}
-			for _, arm := range sc.Whens {
-				if err := validateExpr(arm.Predicate); err != nil {
-					return err
-				}
-				if err := validateScalar(arm.Match); err != nil {
-					return err
-				}
-				if err := validateScalar(arm.Result); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		validateExpr = func(expr *Expr) error {
-			if expr == nil {
-				return nil
-			}
-			if expr.Subquery != nil || expr.Kind == ExprExists {
-				return newFeatureNotSupportedError(
-					p.lx.src, expr.Pos, joinOnPredicateSubqueryUnsupported,
-				)
-			}
-			if expr.Path != nil && !p.isCorrelationReference(expr.Path) && expr.Path.Source > i {
-				return p.errfAt(expr.Path.Pos,
-					"ON references %q, which this statement joins later",
-					p.out.From[expr.Path.Source].Alias)
-			}
-			if expr.RightPath != nil && !p.isCorrelationReference(expr.RightPath) && expr.RightPath.Source > i {
-				return p.errfAt(expr.RightPath.Pos,
-					"ON references %q, which this statement joins later",
-					p.out.From[expr.RightPath.Source].Alias)
-			}
-			if err := validateScalar(expr.ScalarLeft); err != nil {
-				return err
-			}
-			if err := validateScalar(expr.ScalarRight); err != nil {
-				return err
-			}
-			for _, kid := range expr.Kids {
-				if err := validateExpr(kid); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		if err := validateExpr(condition.Expr); err != nil {
+		if err := p.validateJoinExpr(condition.Expr, i); err != nil {
 			return err
 		}
 		base := len(p.joinKeyScratch)
@@ -1341,7 +1341,7 @@ func SameScalarExpr(a, b *ScalarExpr) bool {
 		return false
 	}
 	if a.Kind != b.Kind || a.Op != b.Op || a.Agg != b.Agg || a.Cast != b.Cast ||
-		a.TypedConstant != b.TypedConstant {
+		a.CastHint != b.CastHint || a.TypedConstant != b.TypedConstant || a.Kind == ScalarSubquery {
 		return false
 	}
 	if !sameOperand(a.Value, b.Value) || !sameOptionalSpec(a.Path, b.Path) {

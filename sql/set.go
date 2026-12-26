@@ -156,6 +156,7 @@ type setParserState struct {
 	orders   chunkArena[SetOrderTerm]
 	outputs  chunkArena[SetOutputColumn]
 	contexts chunkArena[setParseContext]
+	setExprs chunkArena[SetExpression]
 
 	orderScratch []SetOrderTerm
 	valueScratch []SetValue
@@ -180,6 +181,7 @@ func (s *setParserState) reset() {
 		s.orders.first = 4
 		s.outputs.first = 4
 		s.contexts.first = 4
+		s.setExprs.first = 2
 		s.sized = true
 	}
 	s.nodes.rewind()
@@ -195,6 +197,7 @@ func (s *setParserState) reset() {
 	s.orders.rewind()
 	s.outputs.rewind()
 	s.contexts.rewind()
+	s.setExprs.rewind()
 	s.orderScratch = s.orderScratch[:0]
 	s.valueScratch = s.valueScratch[:0]
 	s.rowScratch = s.rowScratch[:0]
