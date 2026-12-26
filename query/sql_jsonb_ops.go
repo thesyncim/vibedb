@@ -407,6 +407,9 @@ func jsonbKeyHashString(s string) uint32 {
 
 func (ks *jsonbKeySet) addBytes(b []byte) {
 	if !ks.useSet {
+		if ks.hasBytes(b) {
+			return
+		}
 		if ks.inlineLen < len(ks.inlineKeys) && ks.inlineUsed+len(b) <= len(ks.inlineBuf) {
 			off := ks.inlineUsed
 			copy(ks.inlineBuf[off:], b)
@@ -516,27 +519,28 @@ func evalJSONBDeleteKeys(
 	resource string,
 ) (statementScalarValue, error) {
 	if lf == '{' {
-		// Reserve accurately for re-escaped keys + values before writing into arena.
-		var outNeed int64 = 2
-		if err := vibejson.EachObject(leftRaw, func(k string, v vibejson.RawValue) error {
-			if keys.hasString(k) {
-				return nil
-			}
-			outNeed = saturatedBytes(outNeed, saturatedBytes(saturatedBytes(jsonStringEncodedLen(k), int64(len(v.Bytes()))), 2))
-			return nil
-		}); err != nil {
-			return statementScalarValue{}, fmt.Errorf("%w: invalid jsonb object: %v", ErrScalarInvalidText, err)
-		}
-		if err := reserveScalarArena(intermediate, charge, arena, outNeed, resource); err != nil {
-			return statementScalarValue{}, err
-		}
+		// Single-pass emit: evalJSONBDelete already reserved len(leftRaw)+4,
+		// which covers standard RFC 8259 objects. Track remaining slack and
+		// charge any re-escaping expansion before appending.
+		slack := saturatedBytes(int64(len(leftRaw)), 4) - 2
 		start := len(*arena)
 		*arena = append(*arena, '{')
 		wrote := false
+		var budgetErr error
 		if err := vibejson.EachObject(leftRaw, func(k string, v vibejson.RawValue) error {
 			if keys.hasString(k) {
 				return nil
 			}
+			entryNeed := saturatedBytes(saturatedBytes(jsonStringEncodedLen(k), int64(len(v.Bytes()))), 2)
+			if entryNeed > slack {
+				grow := entryNeed - slack
+				if err := reserveScalarArena(intermediate, charge, arena, grow, resource); err != nil {
+					budgetErr = err
+					return err
+				}
+				slack += grow
+			}
+			slack -= entryNeed
 			if wrote {
 				*arena = append(*arena, ',')
 			}
@@ -546,6 +550,10 @@ func evalJSONBDeleteKeys(
 			wrote = true
 			return nil
 		}); err != nil {
+			*arena = (*arena)[:start]
+			if budgetErr != nil {
+				return statementScalarValue{}, budgetErr
+			}
 			return statementScalarValue{}, fmt.Errorf("%w: invalid jsonb object: %v", ErrScalarInvalidText, err)
 		}
 		*arena = append(*arena, '}')

@@ -22,7 +22,7 @@ func textIndex(text, needle []byte) int {
 			archsimd.LoadUint8x32(text[at+gap : at+gap+32]).Equal(last)).ToBits()
 		for ; found != 0; found &= found - 1 {
 			begin := at + bits.TrailingZeros32(found)
-			if string(text[begin:begin+gap+1]) == string(needle) {
+			if bytes.Equal(text[begin+1:begin+gap], needle[1:gap]) {
 				archsimd.ClearAVXUpperBits()
 				return begin
 			}

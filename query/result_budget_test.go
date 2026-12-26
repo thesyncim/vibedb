@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -230,8 +231,10 @@ func TestSpillRemoveFailurePreservesLiveAccounting(t *testing.T) {
 		t.Fatal(err)
 	}
 	removeErr := errors.New("injected remove failure")
+	files := bytemap.NewSet(1)
+	files.AddString(path)
 	manager := spillManager{
-		files: map[string]struct{}{path: {}},
+		files: files,
 		live:  5,
 		removeFile: func(string) error {
 			return removeErr
@@ -244,7 +247,7 @@ func TestSpillRemoveFailurePreservesLiveAccounting(t *testing.T) {
 	if manager.live != 5 {
 		t.Fatalf("live bytes = %d, want 5", manager.live)
 	}
-	if _, ok := manager.files[path]; !ok {
+	if !manager.files.HasString(path) {
 		t.Fatal("failed removal was dropped from the live-run set")
 	}
 	if _, err := manager.cleanup(); !errors.Is(err, removeErr) {

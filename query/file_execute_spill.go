@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -712,7 +713,7 @@ type spillManager struct {
 	phase        int
 	output       *spillOutput
 	dir          string
-	files        map[string]struct{}
+	files        *bytemap.Set
 	columns      []planColumn
 	groupScalars int
 	budget       *aggregateBudget
@@ -738,7 +739,7 @@ type spillManager struct {
 // the next execution to reuse.
 func newSpillManager(
 	dir string,
-	files map[string]struct{},
+	files *bytemap.Set,
 	columns []planColumn,
 	groupScalars int,
 	budget *aggregateBudget,
@@ -749,20 +750,28 @@ func newSpillManager(
 		dir: dir, files: files, columns: columns, groupScalars: groupScalars,
 		budget: budget, limit: limit, cancel: cancel,
 	}
-	for path := range files {
-		info, err := os.Stat(path)
-		switch {
-		case err == nil:
-			manager.live = saturatedBytes(manager.live, info.Size())
-		case errors.Is(err, os.ErrNotExist):
-			delete(files, path)
-		default:
-			// An unstatable leftover still consumes unknown storage. Charge
-			// the whole quota so another run cannot be admitted on the
-			// assumption that it disappeared.
-			if limit >= 0 {
-				manager.live = limit
+	if files != nil && files.Len() > 0 {
+		var missing []string
+		files.Iterate(func(key []byte) bool {
+			path := string(key)
+			info, err := os.Stat(path)
+			switch {
+			case err == nil:
+				manager.live = saturatedBytes(manager.live, info.Size())
+			case errors.Is(err, os.ErrNotExist):
+				missing = append(missing, path)
+			default:
+				// An unstatable leftover still consumes unknown storage. Charge
+				// the whole quota so another run cannot be admitted on the
+				// assumption that it disappeared.
+				if limit >= 0 {
+					manager.live = limit
+				}
 			}
+			return true
+		})
+		for _, path := range missing {
+			files.DeleteString(path)
 		}
 	}
 	return manager
@@ -833,9 +842,9 @@ func (s *spillManager) create(pattern string) (*os.File, error) {
 	f, err := os.CreateTemp(s.dir, pattern)
 	if err == nil {
 		if s.files == nil {
-			s.files = make(map[string]struct{})
+			s.files = bytemap.NewSet(8)
 		}
-		s.files[f.Name()] = struct{}{}
+		s.files.AddString(f.Name())
 	}
 	return f, err
 }
@@ -877,7 +886,9 @@ func (s *spillManager) finish(f *os.File) (spillRun, error) {
 			s.live = saturatedBytes(s.live, run.size)
 			return spillRun{}, errors.Join(budgetErr, removeErr)
 		}
-		delete(s.files, run.path)
+		if s.files != nil {
+			s.files.DeleteString(run.path)
+		}
 		return spillRun{}, budgetErr
 	}
 	s.runs++
@@ -899,14 +910,16 @@ func (s *spillManager) remove(run spillRun) error {
 	if err := s.unlink(run.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	delete(s.files, run.path)
+	if s.files != nil {
+		s.files.DeleteString(run.path)
+	}
 	s.live = max(s.live-run.size, 0)
 	return nil
 }
 
 // cleanup removes every run this execution left behind and returns the emptied
 // set so the next execution can reuse its buckets.
-func (s *spillManager) cleanup() (map[string]struct{}, error) {
+func (s *spillManager) cleanup() (*bytemap.Set, error) {
 	var cleanupErr error
 	for phase, b := range s.batch {
 		if b != nil {
@@ -916,12 +929,24 @@ func (s *spillManager) cleanup() (map[string]struct{}, error) {
 			s.batch[phase] = nil
 		}
 	}
-	for path := range s.files {
-		if err := s.unlink(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			cleanupErr = errors.Join(cleanupErr, err)
-			continue
+	if s.files != nil && s.files.Len() > 0 {
+		var removed []string
+		s.files.Iterate(func(key []byte) bool {
+			path := string(key)
+			if err := s.unlink(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				cleanupErr = errors.Join(cleanupErr, err)
+				return true
+			}
+			removed = append(removed, path)
+			return true
+		})
+		if cleanupErr == nil {
+			s.files.Reset()
+		} else {
+			for _, path := range removed {
+				s.files.DeleteString(path)
+			}
 		}
-		delete(s.files, path)
 	}
 	if cleanupErr == nil {
 		s.live = 0

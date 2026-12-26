@@ -35,8 +35,8 @@ func TestSpillReductionCarriesSingleton(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(got) != 2 || &got[0] != &input[0] || got[1] != last || len(m.files) != 2 || m.live != got[0].size+last.size {
-				t.Fatal(got, len(m.files), m.live)
+			if len(got) != 2 || &got[0] != &input[0] || got[1] != last || m.files == nil || m.files.Len() != 2 || m.live != got[0].size+last.size {
+				t.Fatal(got, m.files, m.live)
 			}
 			for _, r := range input[2:] {
 				if r != (spillRun{}) {
@@ -48,7 +48,7 @@ func TestSpillReductionCarriesSingleton(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if len(m.files) != 0 || m.live != 0 {
+			if (m.files != nil && m.files.Len() != 0) || m.live != 0 {
 				t.Fatal("unreleased spill")
 			}
 		})

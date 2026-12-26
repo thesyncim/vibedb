@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -296,7 +297,7 @@ type fileWorkspace struct {
 	mergedGroups []fileGroup
 	rowRuns      []spillRun
 	groupRuns    []spillRun
-	spillFiles   map[string]struct{}
+	spillFiles   *bytemap.Set
 
 	// pool holds the parked scanner and worker goroutines, and the channels
 	// between them. It is a pointer to a separate object because parked

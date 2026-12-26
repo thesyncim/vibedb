@@ -70,13 +70,12 @@ func (s *Statement) decorrelateScalarAggregateSubqueries() bool {
 	}
 
 	var (
-		usedAliases map[string]struct{}
-		cloned      sqlast.SelectStmt
-		newCols     []sqlast.ResultColumn
-		newFrom     []sqlast.TableRef
-		nextAlias   int
-		rewritten   bool
-		outerAlias  = tree.From[0].Alias
+		cloned     sqlast.SelectStmt
+		newCols    []sqlast.ResultColumn
+		newFrom    []sqlast.TableRef
+		nextAlias  int
+		rewritten  bool
+		outerAlias = tree.From[0].Alias
 	)
 	if outerAlias == "" {
 		outerAlias = tree.From[0].Name
@@ -95,21 +94,10 @@ func (s *Statement) decorrelateScalarAggregateSubqueries() bool {
 	}
 
 	allocAlias := func() string {
-		if usedAliases == nil {
-			usedAliases = make(map[string]struct{}, len(tree.From)+2)
-			for i := range tree.From {
-				if tree.From[i].Alias != "" {
-					usedAliases[tree.From[i].Alias] = struct{}{}
-				} else if tree.From[i].Name != "" {
-					usedAliases[tree.From[i].Name] = struct{}{}
-				}
-			}
-		}
 		for {
 			cand := fmt.Sprintf("__dec_%d", nextAlias)
 			nextAlias++
-			if _, exists := usedAliases[cand]; !exists {
-				usedAliases[cand] = struct{}{}
+			if cand != outerAlias {
 				return cand
 			}
 		}
