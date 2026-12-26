@@ -692,7 +692,9 @@ func (c *Table) ensureBufferedPrimaryMutationCapacity(
 func (c *Table) ensureSyncJournalMutationRoomLocked(
 	valueLen int,
 ) (checkpointed bool, err error) {
-	if !c.syncJournalLane() {
+	if !c.syncJournalLane() || c.journalReplaying {
+		// A replayed mutation appends no record, and the journal, which may be
+		// full, keeps its records until the replay ends.
 		return false, nil
 	}
 	if c.journalBypass {

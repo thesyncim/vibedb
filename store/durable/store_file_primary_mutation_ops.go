@@ -349,7 +349,7 @@ transactionalPrimaryPut:
 	// checkpoint. Fold and recycle a journal that cannot hold the record now, using
 	// the real value length rather than the inline bound, so an out-of-line value's
 	// large record is guaranteed to fit.
-	if c.syncJournalLane() && !c.journal.Fits(len(keyBytes), len(src)) {
+	if c.syncJournalLane() && !c.journalReplaying && !c.journal.Fits(len(keyBytes), len(src)) {
 		if err := c.checkpointBufferedLocked(); err != nil {
 			return false, err
 		}
