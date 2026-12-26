@@ -2871,6 +2871,19 @@ func (c *PageCache) DirtyWindow() (dirty, capacity uint64) {
 // caller still owns a lease, Close returns ErrPageCachePinned without releasing
 // the arena; release those leases and call Close again.
 func (c *PageCache) Close() error {
+	return c.closeWithPolicy(false)
+}
+
+// CloseDiscard stops admission and prefetch, then directly unmaps the fixed
+// arena without clearing resident pages or returning it to the idle pool.
+// Callers may use it only for doomed caches whose backing files are detached
+// and about to be removed. If a caller still owns a lease, CloseDiscard
+// returns ErrPageCachePinned without releasing the arena.
+func (c *PageCache) CloseDiscard() error {
+	return c.closeWithPolicy(true)
+}
+
+func (c *PageCache) closeWithPolicy(discard bool) error {
 	if c == nil {
 		return nil
 	}
@@ -2954,7 +2967,13 @@ func (c *PageCache) Close() error {
 	c.dirtyFrames = c.dirtyFrames[:0]
 	c.closed = true
 	c.mu.Unlock()
-	if err := releaseArena(arena); err != nil {
+	var err error
+	if discard {
+		err = releaseArenaDirectUnmap(arena)
+	} else {
+		err = releaseArena(arena)
+	}
+	if err != nil {
 		return fmt.Errorf("vibedb: release Store page cache: %w", err)
 	}
 	return nil

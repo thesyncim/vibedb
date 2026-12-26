@@ -6,6 +6,8 @@ func allocateArena(size int) ([]byte, error) { return make([]byte, size), nil }
 
 func releaseArena([]byte) error { return nil }
 
+func releaseArenaDirectUnmap([]byte) error { return nil }
+
 func reclaimArena([]byte) {}
 
 // DrainPooledArenas is a no-op on heap-fallback platforms.
