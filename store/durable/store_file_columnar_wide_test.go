@@ -478,3 +478,89 @@ func TestWideColumnarMultiBlockSealAppendAndVerify(t *testing.T) {
 		t.Fatalf("got total=%d (want %d) needles=(%v,%v,%v)", total, wantTotal, found0, found1, found2)
 	}
 }
+
+func TestWideColumnarSealThenInsertVerify(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "seal_insert.vjc")
+	f := openTestFile(t, path)
+	tbl, err := Create(f, Options{
+		ColumnarCols: logColumnarSpecs(),
+		Durability:   DurabilitySync,
+	})
+	if err != nil {
+		f.Close()
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Reopen on a fresh handle so c.freeLoaded starts false — exact condition
+	// that triggered "reclaimer already holds N extents" on INSERT after SEAL.
+	if err := tbl.Close(); err != nil {
+		t.Fatalf("Close initial: %v", err)
+	}
+	f.Close()
+
+	rf := openTestFile(t, path)
+	tbl, err = Open(rf, Options{ColumnarCols: logColumnarSpecs(), Durability: DurabilitySync})
+	if err != nil {
+		rf.Close()
+		t.Fatalf("Open: %v", err)
+	}
+
+	const initialRows = 5_000
+	keys, wb := makeLogWideBatch(initialRows, 1_700_000_000_000, 123, "needle_before_seal")
+	if err := tbl.PutColumnarWideBatch(keys, wb, []int{3, 0}, []int{3, 4}); err != nil {
+		tbl.Close()
+		rf.Close()
+		t.Fatalf("PutColumnarWideBatch: %v", err)
+	}
+
+	// Seal while c.freeLoaded was false at the start of publishWideBlocksModeLocked.
+	if _, err := tbl.SealWideColumnar([]int{3, 0}, []int{3, 4}); err != nil {
+		tbl.Close()
+		rf.Close()
+		t.Fatalf("SealWideColumnar: %v", err)
+	}
+	if err := tbl.Close(); err != nil {
+		rf.Close()
+		t.Fatalf("Close after seal: %v", err)
+	}
+	rf.Close()
+
+	// Reopen and insert a new row (forces c.refreshReusable -> Restore!).
+	rf2 := openTestFile(t, path)
+	defer rf2.Close()
+	tbl2, err := Open(rf2, Options{ColumnarCols: logColumnarSpecs(), Durability: DurabilitySync})
+	if err != nil {
+		t.Fatalf("Open after seal: %v", err)
+	}
+
+	// Also seal on this fresh handle (c.freeLoaded == false), then immediately
+	// insert on the SAME handle without reopening!
+	if _, err := tbl2.SealWideColumnar([]int{3, 0}, []int{3, 4}); err != nil {
+		tbl2.Close()
+		t.Fatalf("second SealWideColumnar: %v", err)
+	}
+	var newKey [8]byte
+	binary.BigEndian.PutUint64(newKey[:], uint64(initialRows+1))
+	nb := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(nb)
+	nb.ResetSchema(logColumnarSpecs()...)
+	nb.Cols[0].AppendInt64(1_700_000_999_000)
+	nb.Cols[1].AppendInt64(200)
+	nb.Cols[2].AppendFloat64(4.25)
+	nb.Cols[3].AppendString("gateway")
+	nb.Cols[4].AppendString("needle_after_seal")
+	nb.Rows = 1
+	if err := tbl2.PutColumnarBatches([][]byte{newKey[:]}, []*columnbatch.Batch{nb}); err != nil {
+		tbl2.Close()
+		t.Fatalf("PutColumnarBatches immediately after SealWideColumnar: %v", err)
+	}
+	if err := tbl2.Close(); err != nil {
+		t.Fatalf("Close after insert: %v", err)
+	}
+
+	report, err := Verify(rf2)
+	if err != nil || !report.OK() {
+		t.Fatalf("Verify after seal+insert failed: err=%v findings=%+v", err, report.Findings)
+	}
+}

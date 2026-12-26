@@ -60,6 +60,61 @@ const (
 
 var wideSkipCRCTable = crc32.MakeTable(crc32.Castagnoli)
 
+type vsk1HashSet struct {
+	slots   []uint64
+	uniq    []uint64
+	hasZero bool
+}
+
+func (s *vsk1HashSet) reset(minCap int) {
+	size := 256
+	for size < minCap {
+		size <<= 1
+	}
+	if cap(s.slots) < size {
+		s.slots = make([]uint64, size)
+	} else {
+		s.slots = s.slots[:size]
+		clear(s.slots)
+	}
+	s.uniq = s.uniq[:0]
+	s.hasZero = false
+}
+
+func (s *vsk1HashSet) add(h uint64) bool {
+	if h == 0 {
+		if s.hasZero {
+			return false
+		}
+		s.hasZero = true
+		s.uniq = append(s.uniq, 0)
+		return true
+	}
+	mask := uint64(len(s.slots) - 1)
+	idx := (h ^ (h >> 32)) & mask
+	for {
+		cur := s.slots[idx]
+		if cur == h {
+			return false
+		}
+		if cur == 0 {
+			s.slots[idx] = h
+			s.uniq = append(s.uniq, h)
+			return true
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func hashBytesFNV64(b []byte) uint64 {
+	h := vsk1FNVOffset64
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= vsk1FNVPrime64
+	}
+	return vsk1Mix64(h)
+}
+
 // ColumnarWideLeafBuilder owns reusable scratch buffers for encoding wide
 // "VCSB" primary leaves and their inline WSK1/VTT1 skip metadata.
 type ColumnarWideLeafBuilder struct {
@@ -68,6 +123,10 @@ type ColumnarWideLeafBuilder struct {
 	skipMeta   []byte
 	vttScratch VSK1TokenScratch
 	textVals   [][]byte
+	tokSet     vsk1HashSet
+	triSet     vsk1HashSet
+	rawHashes  []uint64
+	valSeen    []uint32
 }
 
 // Reset clears scratch lengths while retaining capacities for warm reuse.
@@ -80,6 +139,166 @@ func (b *ColumnarWideLeafBuilder) Reset() {
 	b.skipMeta = b.skipMeta[:0]
 	b.vttScratch.Reset()
 	b.textVals = b.textVals[:0]
+	b.tokSet.uniq = b.tokSet.uniq[:0]
+	b.triSet.uniq = b.triSet.uniq[:0]
+	b.rawHashes = b.rawHashes[:0]
+}
+
+// encodeWideColVTT1Into builds a CRC32C-protected standalone VTT1
+// token+trigram filter trailer directly from a TypeBytes column using O(N)
+// streaming deduplication of both strings and hashes. If the encoded filter
+// cannot possibly fit in colVTTBudget bytes, it bails out immediately and
+// returns (dst, false, nil) without completing the scan or building Fuse8.
+func encodeWideColVTT1Into(
+	dst []byte,
+	col *columnbatch.Column,
+	rows int,
+	colVTTBudget int,
+	builder *ColumnarWideLeafBuilder,
+) ([]byte, bool, error) {
+	if colVTTBudget <= vsk1TTHdrLen || rows <= 0 {
+		return dst, false, nil
+	}
+	var localBuilder ColumnarWideLeafBuilder
+	if builder == nil {
+		builder = &localBuilder
+	}
+	maxSafeKeys := colVTTBudget - vsk1TTHdrLen
+	// Size hash sets so load factor stays <= 0.5 up to maxSafeKeys.
+	minSlots := (maxSafeKeys + 1) * 2
+	builder.tokSet.reset(minSlots)
+	builder.triSet.reset(minSlots)
+	rawHashes := builder.rawHashes[:0]
+
+	// Compact bounded open-addressing table for skipping duplicate string values
+	// (stores row+1; 0 = empty). 8-step probe cap guarantees zero rehashing.
+	valSlots := 1024
+	for valSlots < rows*2 && valSlots < (1<<16) {
+		valSlots <<= 1
+	}
+	if cap(builder.valSeen) < valSlots {
+		builder.valSeen = make([]uint32, valSlots)
+	}
+	valSeen := builder.valSeen[:valSlots]
+	clear(valSeen)
+	valMask := uint64(valSlots - 1)
+
+	hasFold := false
+	for r := 0; r < rows; r++ {
+		if col.IsNull(r) {
+			continue
+		}
+		s := col.Bytes(r)
+		// Skip duplicate values using bounded linear probing.
+		if len(s) > 0 {
+			vh := hashBytesFNV64(s)
+			slot := vh & valMask
+			dup := false
+			for step := 0; step < 8; step++ {
+				ent := valSeen[slot]
+				if ent == 0 {
+					valSeen[slot] = uint32(r + 1)
+					break
+				}
+				if bytes.Equal(col.Bytes(int(ent-1)), s) {
+					dup = true
+					break
+				}
+				slot = (slot + 1) & valMask
+			}
+			if dup {
+				continue
+			}
+		}
+		if !hasFold && vsk1TextHasFoldToASCII(s) {
+			hasFold = true
+		}
+		// Extract & deduplicate token hashes.
+		rawHashes = vsk1AppendValueTokenHashes(rawHashes[:0], s)
+		for _, h := range rawHashes {
+			if builder.tokSet.add(h) {
+				if len(builder.tokSet.uniq)+len(builder.triSet.uniq) > maxSafeKeys {
+					builder.rawHashes = rawHashes[:0]
+					return dst, false, nil
+				}
+			}
+		}
+		// Extract & deduplicate trigram hashes.
+		rawHashes = vsk1AppendValueTrigramHashes(rawHashes[:0], s)
+		for _, h := range rawHashes {
+			if builder.triSet.add(h) {
+				if len(builder.tokSet.uniq)+len(builder.triSet.uniq) > maxSafeKeys {
+					builder.rawHashes = rawHashes[:0]
+					return dst, false, nil
+				}
+			}
+		}
+	}
+	builder.rawHashes = rawHashes[:0]
+
+	uniqTok := builder.tokSet.uniq
+	uniqTri := builder.triSet.uniq
+	if len(uniqTok) == 0 && len(uniqTri) == 0 {
+		return dst, false, nil
+	}
+
+	var (
+		flags       uint8
+		tokSegLen   uint32
+		tokSegCount uint16
+		tokSeed     uint32
+		triSegLen   uint32
+		triSegCount uint16
+		triSeed     uint32
+	)
+	start := len(dst)
+	dst = slices.Grow(dst, vsk1TTHdrLen)[:start+vsk1TTHdrLen]
+	if len(uniqTok) > 0 {
+		if fp, sl, sc, sd, ok := vsk1BuildFuse8Filter(uniqTok, 0x544f4b4e, &builder.vttScratch); ok {
+			if len(dst)-start+len(fp) > colVTTBudget {
+				return dst[:start], false, nil
+			}
+			flags |= VSK1TTFlagHasToken
+			tokSegLen = sl
+			tokSegCount = sc
+			tokSeed = sd
+			dst = append(dst, fp...)
+		}
+	}
+	if len(uniqTri) > 0 {
+		if fp, sl, sc, sd, ok := vsk1BuildFuse8Filter(uniqTri, 0x54524947, &builder.vttScratch); ok {
+			if len(dst)-start+len(fp) > colVTTBudget {
+				return dst[:start], false, nil
+			}
+			flags |= VSK1TTFlagHasTrigram
+			triSegLen = sl
+			triSegCount = sc
+			triSeed = sd
+			dst = append(dst, fp...)
+		}
+	}
+	if hasFold {
+		flags |= VSK1TTFlagHasFoldToASCII
+	}
+
+	hdr := dst[start : start+vsk1TTHdrLen]
+	hdr[0] = vsk1TTMagic0
+	hdr[1] = vsk1TTMagic1
+	hdr[2] = vsk1TTMagic2
+	hdr[3] = vsk1TTMagic3
+	hdr[4] = vsk1TTVersion
+	hdr[5] = flags
+	hdr[6] = 0
+	hdr[7] = 0
+	binary.LittleEndian.PutUint32(hdr[8:12], tokSegLen)
+	binary.LittleEndian.PutUint16(hdr[12:14], tokSegCount)
+	binary.LittleEndian.PutUint16(hdr[14:16], triSegCount)
+	binary.LittleEndian.PutUint32(hdr[16:20], tokSeed)
+	binary.LittleEndian.PutUint32(hdr[20:24], triSegLen)
+	binary.LittleEndian.PutUint32(hdr[24:28], triSeed)
+	sum := vsk1CRC32(hdr[:vsk1TTCRCOffset], dst[start+vsk1TTHdrLen:])
+	binary.LittleEndian.PutUint32(hdr[vsk1TTCRCOffset:vsk1TTHdrLen], sum)
+	return dst, true, nil
 }
 
 // EncodeColumnarKeyBlockInto encodes strictly sorted primary keys into the
@@ -129,13 +348,6 @@ func BuildColumnarWideSkipMetaInto(
 		}
 	}
 
-	var vttScratch *VSK1TokenScratch
-	var textVals [][]byte
-	if builder != nil {
-		vttScratch = &builder.vttScratch
-		textVals = builder.textVals[:0]
-	}
-
 	start := len(dst)
 	tableEnd := columnarWideSkipHeaderBytes + numCols*4
 	dst = slices.Grow(dst, tableEnd)[:start+tableEnd]
@@ -150,35 +362,23 @@ func BuildColumnarWideSkipMetaInto(
 		}
 		var flags uint8
 		hasNull := false
-		nonNull := 0
-		for r := 0; r < wb.Rows; r++ {
-			if col.IsNull(r) {
-				hasNull = true
-			} else {
-				nonNull++
-			}
-		}
-		if wb.Rows == 0 || nonNull == 0 {
+		if wb.Rows == 0 {
 			flags |= wideSkipAllNull
-			if hasNull {
-				flags |= wideSkipHasNull
-			}
 			dst = append(dst, uint8(col.Type), flags)
 			continue
-		}
-		if hasNull {
-			flags |= wideSkipHasNull
 		}
 
 		metaPos := len(dst)
 		dst = append(dst, uint8(col.Type), 0) // patch flags after computing bounds/VTT1
 
+		// Fuse null check + min/max computation in a single pass per column.
+		first := true
 		switch col.Type {
 		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
 			var minV, maxV int64
-			first := true
 			for r := 0; r < wb.Rows; r++ {
 				if col.IsNull(r) {
+					hasNull = true
 					continue
 				}
 				v := col.I64[r]
@@ -194,24 +394,29 @@ func BuildColumnarWideSkipMetaInto(
 					}
 				}
 			}
-			flags |= wideSkipHasMinMax
-			dst = binary.LittleEndian.AppendUint64(dst, uint64(minV))
-			dst = binary.LittleEndian.AppendUint64(dst, uint64(maxV))
+			if first {
+				flags |= wideSkipAllNull | wideSkipHasNull
+			} else {
+				if hasNull {
+					flags |= wideSkipHasNull
+				}
+				flags |= wideSkipHasMinMax
+				dst = binary.LittleEndian.AppendUint64(dst, uint64(minV))
+				dst = binary.LittleEndian.AppendUint64(dst, uint64(maxV))
+			}
 
 		case columnbatch.TypeFloat64:
 			var minV, maxV float64
-			first := true
 			hasNaN := false
 			for r := 0; r < wb.Rows; r++ {
 				if col.IsNull(r) {
+					hasNull = true
 					continue
 				}
 				v := col.F64[r]
 				if math.IsNaN(v) {
 					hasNaN = true
-					break
-				}
-				if first {
+				} else if first {
 					minV, maxV = v, v
 					first = false
 				} else {
@@ -223,35 +428,48 @@ func BuildColumnarWideSkipMetaInto(
 					}
 				}
 			}
-			if !hasNaN {
-				flags |= wideSkipHasMinMax
-				dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(minV))
-				dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(maxV))
+			if first && !hasNaN {
+				flags |= wideSkipAllNull | wideSkipHasNull
+			} else {
+				if hasNull {
+					flags |= wideSkipHasNull
+				}
+				if !hasNaN {
+					flags |= wideSkipHasMinMax
+					dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(minV))
+					dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(maxV))
+				}
 			}
 
 		case columnbatch.TypeBool:
 			minB, maxB := uint8(1), uint8(0)
 			for r := 0; r < wb.Rows; r++ {
 				if col.IsNull(r) {
+					hasNull = true
 					continue
 				}
+				first = false
 				if col.Bool(r) {
 					maxB = 1
 				} else {
 					minB = 0
 				}
-				if minB == 0 && maxB == 1 {
-					break
-				}
 			}
-			flags |= wideSkipHasMinMax
-			dst = append(dst, minB, maxB)
+			if first {
+				flags |= wideSkipAllNull | wideSkipHasNull
+			} else {
+				if hasNull {
+					flags |= wideSkipHasNull
+				}
+				flags |= wideSkipHasMinMax
+				dst = append(dst, minB, maxB)
+			}
 
 		case columnbatch.TypeBytes:
 			var minB, maxB []byte
-			first := true
 			for r := 0; r < wb.Rows; r++ {
 				if col.IsNull(r) {
+					hasNull = true
 					continue
 				}
 				v := col.Bytes(r)
@@ -267,74 +485,87 @@ func BuildColumnarWideSkipMetaInto(
 					}
 				}
 			}
-			if len(minB) > ColumnarWideSkipMaxBoundBytes {
-				minB = minB[:ColumnarWideSkipMaxBoundBytes]
-			}
-			if len(maxB) > ColumnarWideSkipMaxBoundBytes {
-				maxB = maxB[:ColumnarWideSkipMaxBoundBytes]
-				flags |= wideSkipMaxTruncated
-			}
-			flags |= wideSkipHasMinMax
-			dst = binary.LittleEndian.AppendUint16(dst, uint16(len(minB)))
-			dst = append(dst, minB...)
-			dst = binary.LittleEndian.AppendUint16(dst, uint16(len(maxB)))
-			dst = append(dst, maxB...)
+			if first {
+				flags |= wideSkipAllNull | wideSkipHasNull
+			} else {
+				if hasNull {
+					flags |= wideSkipHasNull
+				}
+				if len(minB) > ColumnarWideSkipMaxBoundBytes {
+					minB = minB[:ColumnarWideSkipMaxBoundBytes]
+				}
+				if len(maxB) > ColumnarWideSkipMaxBoundBytes {
+					maxB = maxB[:ColumnarWideSkipMaxBoundBytes]
+					flags |= wideSkipMaxTruncated
+				}
+				flags |= wideSkipHasMinMax
+				dst = binary.LittleEndian.AppendUint16(dst, uint16(len(minB)))
+				dst = append(dst, minB...)
+				dst = binary.LittleEndian.AppendUint16(dst, uint16(len(maxB)))
+				dst = append(dst, maxB...)
 
-			if wantVTT[ci] {
-				// Reserve worst-case min/max metadata space for all remaining columns
-				// so VTT1 filters never crowd out min/max bounds or push the leaf past
-				// the 64 KiB PagePrimaryLeaf extent limit.
-				remMinMax := 0
-				for rci := ci + 1; rci < numCols; rci++ {
-					switch wb.Cols[rci].Type {
-					case columnbatch.TypeBytes:
-						remMinMax += 2 + 2 + ColumnarWideSkipMaxBoundBytes + 2 + ColumnarWideSkipMaxBoundBytes
-					case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeFloat64:
-						remMinMax += 2 + 16
-					case columnbatch.TypeBool:
-						remMinMax += 2 + 2
-					default:
-						remMinMax += 2
-					}
-				}
-				used := len(dst) - start
-				remBudget := ColumnarWideSkipMaxTotalBytes - used - remMinMax - 4
-				colVTTBudget := min(ColumnarWideSkipMaxInlineVTT1BytesPerCol, remBudget)
-				if colVTTBudget > 0 {
-					textVals = textVals[:0]
-					if cap(textVals) < nonNull {
-						textVals = make([][]byte, 0, nonNull)
-					}
-					for r := 0; r < wb.Rows; r++ {
-						if col.IsNull(r) {
-							continue
+				if wantVTT[ci] {
+					// Reserve worst-case min/max metadata space for all remaining columns
+					// so VTT1 filters never crowd out min/max bounds or push the leaf past
+					// the 64 KiB PagePrimaryLeaf extent limit.
+					remMinMax := 0
+					for rci := ci + 1; rci < numCols; rci++ {
+						switch wb.Cols[rci].Type {
+						case columnbatch.TypeBytes:
+							remMinMax += 2 + 2 + ColumnarWideSkipMaxBoundBytes + 2 + ColumnarWideSkipMaxBoundBytes
+						case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeFloat64:
+							remMinMax += 2 + 16
+						case columnbatch.TypeBool:
+							remMinMax += 2 + 2
+						default:
+							remMinMax += 2
 						}
-						textVals = append(textVals, col.Bytes(r))
 					}
-					vttLenPos := len(dst)
-					dst = binary.LittleEndian.AppendUint32(dst, 0)
-					vttStart := len(dst)
-					var err error
-					dst, err = EncodeTokenTrigramFilterInto(dst, textVals, true, true, vttScratch)
-					if err != nil {
-						return dst[:start], fmt.Errorf("%w: build VTT1 col %d: %w", ErrInvalidWrite, ci, err)
-					}
-					vttLen := len(dst) - vttStart
-					if vttLen <= colVTTBudget {
-						binary.LittleEndian.PutUint32(dst[vttLenPos:], uint32(vttLen))
-						flags |= wideSkipHasVTT1
-					} else {
-						// Omit oversized VTT1 filter (e.g. unique UUID/trace_id) while
-						// keeping min/max bounds intact.
-						dst = dst[:vttLenPos]
+					used := len(dst) - start
+					remBudget := ColumnarWideSkipMaxTotalBytes - used - remMinMax - 4
+					colVTTBudget := min(ColumnarWideSkipMaxInlineVTT1BytesPerCol, remBudget)
+					if colVTTBudget > 0 {
+						vttLenPos := len(dst)
+						dst = binary.LittleEndian.AppendUint32(dst, 0)
+						vttStart := len(dst)
+						var fitted bool
+						var err error
+						dst, fitted, err = encodeWideColVTT1Into(dst, col, wb.Rows, colVTTBudget, builder)
+						if err != nil {
+							return dst[:start], fmt.Errorf("%w: build VTT1 col %d: %w", ErrInvalidWrite, ci, err)
+						}
+						vttLen := len(dst) - vttStart
+						if fitted && vttLen > 0 && vttLen <= colVTTBudget {
+							binary.LittleEndian.PutUint32(dst[vttLenPos:], uint32(vttLen))
+							flags |= wideSkipHasVTT1
+						} else {
+							// Omit oversized VTT1 filter (e.g. unique UUID/trace_id) while
+							// keeping min/max bounds intact.
+							dst = dst[:vttLenPos]
+						}
 					}
 				}
+			}
+
+		default:
+			for r := 0; r < wb.Rows; r++ {
+				if col.IsNull(r) {
+					hasNull = true
+				} else {
+					first = false
+				}
+			}
+			if first {
+				flags |= wideSkipAllNull
+			}
+			if hasNull {
+				flags |= wideSkipHasNull
 			}
 		}
 		dst[metaPos+1] = flags
 	}
 	if builder != nil {
-		builder.textVals = textVals[:0]
+		builder.textVals = builder.textVals[:0]
 	}
 
 	hdr := dst[start : start+columnarWideSkipHeaderBytes]
