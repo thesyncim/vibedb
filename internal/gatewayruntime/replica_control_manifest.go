@@ -15,6 +15,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rebalance"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -164,7 +165,8 @@ func openGatewayReplicaControlManifest(raw []byte, local rafttransport.NodeID) (
 	}
 	manifest.Shards = make([]gateway.ReplicatedEndpoint, len(persisted.ShardEndpoints))
 	manifest.SplitSnapshots = make([]string, len(persisted.ShardEndpoints))
-	shardAddresses := make(map[string]struct{}, len(persisted.ShardEndpoints))
+	var seenAddresses bytemap.Set
+	seenAddresses.Reserve(len(persisted.ShardEndpoints))
 	for index, encoded := range persisted.ShardEndpoints {
 		node, parseErr := parseGatewayReplicaNode(encoded.Node)
 		if parseErr != nil || !validGatewayReplicaAddress(encoded.ControlAddress) ||
@@ -177,27 +179,26 @@ func openGatewayReplicaControlManifest(raw []byte, local rafttransport.NodeID) (
 		if index != 0 && bytes.Compare(manifest.Shards[index-1].Node[:], node[:]) >= 0 {
 			return gatewayReplicaControlManifest{}, errGatewayReplicaControlManifest
 		}
-		if _, duplicate := shardAddresses[encoded.ControlAddress]; duplicate {
+		if !seenAddresses.AddString(encoded.ControlAddress) {
 			return gatewayReplicaControlManifest{}, errGatewayReplicaControlManifest
 		}
-		shardAddresses[encoded.ControlAddress] = struct{}{}
 	}
 	manifest.SplitSources, err = openGatewaySplitSources(persisted.SplitSources, manifest.Shards)
 	if err != nil {
 		return gatewayReplicaControlManifest{}, err
 	}
 	manifest.Gateways = make([]gatewayControlEndpoint, len(persisted.GatewayEndpoints))
-	gatewayAddresses := make(map[string]struct{}, len(persisted.GatewayEndpoints))
+	seenAddresses.Reset()
+	seenAddresses.Reserve(len(persisted.GatewayEndpoints))
 	for index, encoded := range persisted.GatewayEndpoints {
 		endpoint, parseErr := openGatewayControlEndpoint(encoded)
 		if parseErr != nil || index != 0 && bytes.Compare(manifest.Gateways[index-1].Member.Node[:], endpoint.Member.Node[:]) >= 0 {
 			return gatewayReplicaControlManifest{}, errGatewayReplicaControlManifest
 		}
 		manifest.Gateways[index] = endpoint
-		if _, duplicate := gatewayAddresses[endpoint.Address]; duplicate {
+		if !seenAddresses.AddString(endpoint.Address) {
 			return gatewayReplicaControlManifest{}, errGatewayReplicaControlManifest
 		}
-		gatewayAddresses[endpoint.Address] = struct{}{}
 		if endpoint.Member.Node == local {
 			manifest.Local = endpoint
 		}

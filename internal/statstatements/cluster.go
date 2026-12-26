@@ -4,6 +4,7 @@ package statstatements
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 const (
@@ -23,15 +26,63 @@ const (
 	maxPeerResponseBytes = 16 << 20 // 16 MiB safety cap per peer response
 )
 
+type nodeError struct {
+	node string
+	msg  string
+}
+
+func buildNodeErrorsMap(errs []nodeError) map[string]string {
+	if len(errs) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(errs))
+	for _, e := range errs {
+		out[e.node] = e.msg
+	}
+	return out
+}
+
+func appendStatKey(dst []byte, queryID uint64, dbName, userName string) []byte {
+	var hdr [12]byte
+	binary.LittleEndian.PutUint64(hdr[0:8], queryID)
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(dbName)))
+	dst = append(dst, hdr[:]...)
+	dst = append(dst, dbName...)
+	dst = append(dst, userName...)
+	return dst
+}
+
 // MergeStatements merges pg_stat_statements snapshots collected from multiple
 // gateway nodes using Chan's parallel Welford algorithm for exact combined
 // mean and standard deviation.
 func MergeStatements(snapshots [][]StatementStat, opts SnapshotOptions) []StatementStat {
 	type mergedEntry struct {
 		stat  StatementStat
-		nodes map[string]struct{}
+		nodes []uint32
 	}
-	merged := make(map[statKey]*mergedEntry)
+	var mergedIdx bytemap.Table[uint32]
+	var entries []mergedEntry
+	var nodeIdx bytemap.Table[uint32]
+	var nodeNames []string
+	var keyBuf [128]byte
+
+	addNodes := func(dst []uint32, nodes []string) []uint32 {
+		for _, node := range nodes {
+			if node == "" {
+				continue
+			}
+			id, ok := nodeIdx.GetString(node)
+			if !ok {
+				id = uint32(len(nodeNames))
+				nodeNames = append(nodeNames, node)
+				nodeIdx.PutString(node, id)
+			}
+			if !slices.Contains(dst, id) {
+				dst = append(dst, id)
+			}
+		}
+		return dst
+	}
 
 	for _, snap := range snapshots {
 		for _, s := range snap {
@@ -44,11 +95,7 @@ func MergeStatements(snapshots [][]StatementStat, opts SnapshotOptions) []Statem
 			if opts.UserName != "" && s.UserName != opts.UserName {
 				continue
 			}
-			key := statKey{
-				queryID:  s.QueryID,
-				dbName:   s.DBName,
-				userName: s.UserName,
-			}
+			key := appendStatKey(keyBuf[:0], s.QueryID, s.DBName, s.UserName)
 
 			// Reconstruct M2 if caller only populated StdDevExecTimeNs.
 			inM2 := s.M2
@@ -60,21 +107,21 @@ func MergeStatements(snapshots [][]StatementStat, opts SnapshotOptions) []Statem
 				inMean = float64(s.TotalExecTimeNs) / float64(s.Calls)
 			}
 
-			acc, ok := merged[key]
+			idx, ok := mergedIdx.Get(key)
 			if !ok {
 				cp := s
 				cp.MeanExecTimeNs = inMean
 				cp.M2 = inM2
 				cp.Nodes = nil
-				nodeSet := make(map[string]struct{}, len(s.Nodes))
-				for _, node := range s.Nodes {
-					if node != "" {
-						nodeSet[node] = struct{}{}
-					}
-				}
-				merged[key] = &mergedEntry{stat: cp, nodes: nodeSet}
+				idx = uint32(len(entries))
+				mergedIdx.Put(key, idx)
+				entries = append(entries, mergedEntry{
+					stat:  cp,
+					nodes: addNodes(nil, s.Nodes),
+				})
 				continue
 			}
+			acc := &entries[idx]
 
 			// Chan's parallel Welford combination of (nA, meanA, m2A) and (nB, meanB, m2B).
 			nA := float64(acc.stat.Calls)
@@ -103,25 +150,22 @@ func MergeStatements(snapshots [][]StatementStat, opts SnapshotOptions) []Statem
 			if acc.stat.NormalizedQuery == "" && s.NormalizedQuery != "" {
 				acc.stat.NormalizedQuery = s.NormalizedQuery
 			}
-			for _, node := range s.Nodes {
-				if node != "" {
-					acc.nodes[node] = struct{}{}
-				}
-			}
+			acc.nodes = addNodes(acc.nodes, s.Nodes)
 		}
 	}
 
-	out := make([]StatementStat, 0, len(merged))
-	for _, entry := range merged {
+	out := make([]StatementStat, 0, len(entries))
+	for i := range entries {
+		entry := &entries[i]
 		if entry.stat.Calls > 0 && entry.stat.M2 > 0 {
 			entry.stat.StdDevExecTimeNs = math.Sqrt(entry.stat.M2 / float64(entry.stat.Calls))
 		} else {
 			entry.stat.StdDevExecTimeNs = 0
 		}
 		if len(entry.nodes) > 0 {
-			nodes := make([]string, 0, len(entry.nodes))
-			for node := range entry.nodes {
-				nodes = append(nodes, node)
+			nodes := make([]string, len(entry.nodes))
+			for j, id := range entry.nodes {
+				nodes[j] = nodeNames[id]
 			}
 			slices.Sort(nodes)
 			entry.stat.Nodes = nodes
@@ -229,7 +273,7 @@ func (a *ClusterAggregator) CollectStatements(ctx context.Context, opts Snapshot
 
 	var mu sync.Mutex
 	snapshots := make([][]StatementStat, 0, 1+len(a.peers))
-	nodeErrors := make(map[string]string)
+	var nodeErrs []nodeError
 
 	if a.localStatements != nil {
 		// Fetch unfiltered limit=0 locally so cluster-wide merge is exact before sorting/limiting.
@@ -258,7 +302,7 @@ func (a *ClusterAggregator) CollectStatements(ctx context.Context, opts Snapshot
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				nodeErrors[baseURL] = err.Error()
+				nodeErrs = append(nodeErrs, nodeError{node: baseURL, msg: err.Error()})
 				return
 			}
 			nodeName := payload.Node
@@ -275,13 +319,10 @@ func (a *ClusterAggregator) CollectStatements(ctx context.Context, opts Snapshot
 	}
 	wg.Wait()
 
-	res := ClusterStatementsResult{
+	return ClusterStatementsResult{
 		Statements: MergeStatements(snapshots, opts),
+		NodeErrors: buildNodeErrorsMap(nodeErrs),
 	}
-	if len(nodeErrors) > 0 {
-		res.NodeErrors = nodeErrors
-	}
-	return res
 }
 
 // CollectActivity gathers live session activity from the local gateway and all
@@ -296,7 +337,7 @@ func (a *ClusterAggregator) CollectActivity(ctx context.Context) ClusterActivity
 
 	var mu sync.Mutex
 	snapshots := make([][]ActivityEntry, 0, 1+len(a.peers))
-	nodeErrors := make(map[string]string)
+	var nodeErrs []nodeError
 
 	if a.localActivity != nil {
 		local, err := a.localActivity.ActivitySnapshot(ctx)
@@ -305,7 +346,7 @@ func (a *ClusterAggregator) CollectActivity(ctx context.Context) ClusterActivity
 			if key == "" {
 				key = "local"
 			}
-			nodeErrors[key] = err.Error()
+			nodeErrs = append(nodeErrs, nodeError{node: key, msg: err.Error()})
 		} else {
 			if a.localNode != "" {
 				for i := range local {
@@ -331,7 +372,7 @@ func (a *ClusterAggregator) CollectActivity(ctx context.Context) ClusterActivity
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				nodeErrors[baseURL] = err.Error()
+				nodeErrs = append(nodeErrs, nodeError{node: baseURL, msg: err.Error()})
 				return
 			}
 			nodeName := payload.Node
@@ -348,13 +389,10 @@ func (a *ClusterAggregator) CollectActivity(ctx context.Context) ClusterActivity
 	}
 	wg.Wait()
 
-	res := ClusterActivityResult{
-		Activity: MergeActivity(snapshots),
+	return ClusterActivityResult{
+		Activity:   MergeActivity(snapshots),
+		NodeErrors: buildNodeErrorsMap(nodeErrs),
 	}
-	if len(nodeErrors) > 0 {
-		res.NodeErrors = nodeErrors
-	}
-	return res
 }
 
 // ResetCluster resets local statement statistics and issues non-recursive POST
@@ -374,7 +412,7 @@ func (a *ClusterAggregator) ResetCluster(ctx context.Context) map[string]string 
 	}
 
 	var mu sync.Mutex
-	errs := make(map[string]string)
+	var nodeErrs []nodeError
 	var wg sync.WaitGroup
 	for _, peer := range a.peers {
 		wg.Add(1)
@@ -385,14 +423,14 @@ func (a *ClusterAggregator) ResetCluster(ctx context.Context) map[string]string 
 			req, err := http.NewRequestWithContext(peerCtx, http.MethodPost, baseURL+"/debug/v1/stat_statements/reset?cluster=false", nil)
 			if err != nil {
 				mu.Lock()
-				errs[baseURL] = err.Error()
+				nodeErrs = append(nodeErrs, nodeError{node: baseURL, msg: err.Error()})
 				mu.Unlock()
 				return
 			}
 			resp, err := a.client.Do(req)
 			if err != nil {
 				mu.Lock()
-				errs[baseURL] = err.Error()
+				nodeErrs = append(nodeErrs, nodeError{node: baseURL, msg: err.Error()})
 				mu.Unlock()
 				return
 			}
@@ -400,16 +438,13 @@ func (a *ClusterAggregator) ResetCluster(ctx context.Context) map[string]string 
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				mu.Lock()
-				errs[baseURL] = fmt.Sprintf("HTTP %d", resp.StatusCode)
+				nodeErrs = append(nodeErrs, nodeError{node: baseURL, msg: fmt.Sprintf("HTTP %d", resp.StatusCode)})
 				mu.Unlock()
 			}
 		}(peer)
 	}
 	wg.Wait()
-	if len(errs) == 0 {
-		return nil
-	}
-	return errs
+	return buildNodeErrorsMap(nodeErrs)
 }
 
 func fetchJSON[T any](ctx context.Context, client *http.Client, url string) (T, error) {

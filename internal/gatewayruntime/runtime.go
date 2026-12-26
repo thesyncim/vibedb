@@ -542,13 +542,16 @@ func (config Config) validate() error {
 				return fmt.Errorf("%w: plaintext semantic serving requires a loopback listener", ErrInvalidConfig)
 			}
 		}
-		for label, path := range map[string]string{
-			"catalog route seed path": config.CatalogRouteSeedPath,
-			"catalog session journal": config.CatalogSessionJournal,
-			"durable ACK key path":    config.DurableAckKeyPath,
+		for _, item := range [...]struct {
+			label    string
+			path     string
+			required bool
+		}{
+			{"catalog route seed path", config.CatalogRouteSeedPath, true},
+			{"catalog session journal", config.CatalogSessionJournal, true},
+			{"durable ACK key path", config.DurableAckKeyPath, config.AckKey == (gateway.DurableRequestAckDerivationKey{})},
 		} {
-			required := label != "durable ACK key path" || config.AckKey == (gateway.DurableRequestAckDerivationKey{})
-			if err := validateGatewayConfigPath(label, path, required); err != nil {
+			if err := validateGatewayConfigPath(item.label, item.path, item.required); err != nil {
 				return err
 			}
 		}
@@ -572,18 +575,18 @@ func (config Config) validate() error {
 			return fmt.Errorf("%w: durable ACK key and key path are mutually exclusive", ErrInvalidConfig)
 		}
 	}
-	for label, path := range map[string]string{
-		"table catalogs path":      config.TableCatalogsPath,
-		"PostgreSQL DDL socket":    config.PGDDLSocket,
-		"hot-shard capacity path":  config.HotShardCapacityPath,
-		"replica-control manifest": config.ReplicaControlManifestPath,
-		"backup repository":        config.BackupRepositoryPath,
-		"schema rollout plan":      config.SchemaRolloutPlan,
+	for _, item := range [...]struct{ label, path string }{
+		{"table catalogs path", config.TableCatalogsPath},
+		{"PostgreSQL DDL socket", config.PGDDLSocket},
+		{"hot-shard capacity path", config.HotShardCapacityPath},
+		{"replica-control manifest", config.ReplicaControlManifestPath},
+		{"backup repository", config.BackupRepositoryPath},
+		{"schema rollout plan", config.SchemaRolloutPlan},
 	} {
-		if path == "" {
+		if item.path == "" {
 			continue
 		}
-		if err := validateGatewayConfigPath(label, path, false); err != nil {
+		if err := validateGatewayConfigPath(item.label, item.path, false); err != nil {
 			return err
 		}
 	}

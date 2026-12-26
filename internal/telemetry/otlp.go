@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 const (
@@ -101,12 +103,17 @@ func ResolveOTLPEndpoint(explicit string) string {
 	return ""
 }
 
+type otlpHeader struct {
+	key   string
+	value string
+}
+
 // OTLPExporter asynchronously batches spans in a fixed-capacity ring buffer
 // and POSTs OpenTelemetry OTLP v1 ExportTraceServiceRequest JSON payloads.
 // Enqueue never blocks on network I/O and never allocates unbounded memory.
 type OTLPExporter struct {
 	endpoint      string
-	headers       map[string]string
+	headers       []otlpHeader
 	resourceAttrs []Attribute
 	scopeName     string
 	scopeVersion  string
@@ -184,9 +191,10 @@ func NewOTLPExporter(cfg OTLPConfig) (*OTLPExporter, error) {
 		client = &http.Client{Transport: tr}
 	}
 
-	headers := parseEnvHeaders(os.Getenv(envOTLPHeaders))
+	var headerIdx bytemap.Table[uint32]
+	headers := appendEnvHeaders(nil, &headerIdx, os.Getenv(envOTLPHeaders))
 	for k, v := range cfg.Headers {
-		headers[k] = v
+		headers = upsertOTLPHeader(headers, &headerIdx, k, v)
 	}
 
 	resAttrs := buildResourceAttributes(cfg.ServiceName, cfg.ServiceVersion, cfg.ResourceAttributes)
@@ -462,8 +470,8 @@ func (e *OTLPExporter) exportBatch(parentCtx context.Context, spans []ReadOnlySp
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	for k, v := range e.headers {
-		req.Header.Set(k, v)
+	for _, h := range e.headers {
+		req.Header.Set(h.key, h.value)
 	}
 
 	resp, err := e.client.Do(req)
@@ -653,10 +661,18 @@ func buildResourceAttributes(serviceName, serviceVersion string, extra []Attribu
 	return out
 }
 
-func parseEnvHeaders(raw string) map[string]string {
-	out := make(map[string]string)
+func upsertOTLPHeader(dst []otlpHeader, idx *bytemap.Table[uint32], key, value string) []otlpHeader {
+	if slot, ok := idx.GetString(key); ok {
+		dst[slot].value = value
+		return dst
+	}
+	idx.PutString(key, uint32(len(dst)))
+	return append(dst, otlpHeader{key: key, value: value})
+}
+
+func appendEnvHeaders(dst []otlpHeader, idx *bytemap.Table[uint32], raw string) []otlpHeader {
 	if strings.TrimSpace(raw) == "" {
-		return out
+		return dst
 	}
 	for _, pair := range strings.Split(raw, ",") {
 		k, v, ok := strings.Cut(pair, "=")
@@ -666,10 +682,10 @@ func parseEnvHeaders(raw string) map[string]string {
 		k = strings.TrimSpace(k)
 		v = strings.TrimSpace(v)
 		if k != "" {
-			out[k] = v
+			dst = upsertOTLPHeader(dst, idx, k, v)
 		}
 	}
-	return out
+	return dst
 }
 
 // InMemoryExporter is a thread-safe bounded in-memory SpanExporter useful for

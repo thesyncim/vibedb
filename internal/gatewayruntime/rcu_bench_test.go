@@ -31,15 +31,15 @@ func addControlRosterMemberForTest(rt *Runtime, node rafttransport.NodeID, inc u
 func newWriteTableBenchFixture(tb testing.TB, count int) *postgresTableWriters {
 	tb.Helper()
 	w := &postgresTableWriters{
-		writers:   make(map[string]*postgresDurableWriter, count),
-		gates:     make(map[string]*postgresTableGate, count),
-		closeDone: make(chan struct{}),
+		tablePairs: make([]postgresTablePair, 0, count),
+		closeDone:  make(chan struct{}),
 	}
+	w.tableIndex.Reserve(count)
 	w.drained.L = &w.mu
 	for i := range count {
 		name := fmt.Sprintf("tbl_%02d", i)
-		w.writers[name] = &postgresDurableWriter{}
-		w.gates[name] = &postgresTableGate{}
+		idx := w.setWriterLocked(name, &postgresDurableWriter{})
+		w.tablePairs[idx].gate = &postgresTableGate{}
 	}
 	w.publishDirLocked()
 	return w
@@ -50,10 +50,11 @@ func (w *postgresTableWriters) enterTableFast(table string) (*postgresTableActiv
 	if dir == nil || dir.closed {
 		return nil, false
 	}
-	if _, ok := dir.tables[table]; !ok {
+	idx, ok := dir.index.GetString(table)
+	if !ok {
 		return nil, false
 	}
-	shard := &w.activeShards[postgresTableSQLHash(table)&(postgresTableActiveShards-1)]
+	shard := &w.activeShards[idx&(postgresTableActiveShards-1)]
 	if !w.acquireActive(shard) {
 		return nil, false
 	}
