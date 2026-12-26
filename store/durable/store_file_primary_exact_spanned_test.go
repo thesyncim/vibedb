@@ -136,8 +136,8 @@ func TestFilePrimaryIndexedSpannedFoldIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	kindID := coll.options.indexNameIDs["kind"]
-	groupID := coll.options.indexNameIDs["group"]
+	kindID, _ := lookupIndexNameID(coll.options.indexNameIDs, "kind")
+	groupID, _ := lookupIndexNameID(coll.options.indexNameIDs, "group")
 	kindLeaves, kindPieces := spannedLeafShape(
 		&coll.primaryEpoch.exact[kindID],
 	)

@@ -198,9 +198,17 @@ func TestRecoveryConditionalBatchFramingGolden(t *testing.T) {
 	if got := binary.LittleEndian.Uint32(encoded[bodyEnd+4 : bodyEnd+8]); got != ^checksum {
 		t.Fatalf("CRC complement = %#x, want %#x", got, ^checksum)
 	}
-	for i := bodyEnd + RecoveryJournalRecordTrailerSize; i < len(encoded); i++ {
-		if encoded[i] != 0 {
-			t.Fatalf("padding byte %d = %#x, want 0", i, encoded[i])
+	tail := encoded[bodyEnd+RecoveryJournalRecordTrailerSize:]
+	if len(tail) >= 8 {
+		wantSentinel := ^(uint64(4) ^ (uint64(checksum)<<32 | uint64(^checksum)))
+		if got := binary.LittleEndian.Uint64(tail[:8]); got != wantSentinel {
+			t.Fatalf("tail sentinel = %#x, want %#x", got, wantSentinel)
+		}
+	} else {
+		for i, b := range tail {
+			if b != 0 {
+				t.Fatalf("padding byte %d = %#x, want 0", bodyEnd+RecoveryJournalRecordTrailerSize+i, b)
+			}
 		}
 	}
 	if len(encoded)%RecoveryJournalMinSectorSize != 0 {

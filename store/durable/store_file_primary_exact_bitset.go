@@ -138,7 +138,7 @@ func (s *Snapshot) AppendIndexPrefixCandidateMasksUnboundedInto(
 	if len(prefix) == 0 {
 		return dst, false, nil
 	}
-	indexID, ok := s.indexNameIDs[name]
+	indexID, ok := lookupIndexNameID(s.indexNameIDs, name)
 	if !ok {
 		return dst, false, store.ErrIndexNotFound
 	}

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -205,7 +206,7 @@ type Snapshot struct {
 	// snapshotGate, so an older snapshot keeps resolving names against the
 	// same physical catalog generation as its postings.
 	indexes          []*store.ExactIndex
-	indexNameIDs     map[string]uint32
+	indexNameIDs     *bytemap.Table[uint32]
 	indexDefinitions []store.IndexDefinition
 	// epoch is the index epoch captured at Snapshot creation under
 	// snapshotGate: one pointer pins the fold base and the overlay chains for

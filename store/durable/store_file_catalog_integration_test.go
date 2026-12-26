@@ -121,6 +121,8 @@ func TestFileStoreExactCatalogZeroOptionReopenAndRootPreservation(
 	if err != nil {
 		t.Fatal(err)
 	}
+	idIdx, idOK := lookupIndexNameID(reopened.options.indexNameIDs, "id")
+	aliasIdx, aliasOK := lookupIndexNameID(reopened.options.indexNameIDs, "id_alias")
 	if reopened.options.MaxKeyBytes != options.MaxKeyBytes ||
 		reopened.options.InlineValueBytes != options.InlineValueBytes ||
 		reopened.options.MaxDocumentBytes != options.MaxDocumentBytes ||
@@ -133,8 +135,8 @@ func TestFileStoreExactCatalogZeroOptionReopenAndRootPreservation(
 		) ||
 		!reflect.DeepEqual(reopened.options.Indexes, options.Indexes) ||
 		len(reopened.options.indexes) != 1 ||
-		reopened.options.indexNameIDs["id"] != 0 ||
-		reopened.options.indexNameIDs["id_alias"] != 0 {
+		!idOK || idIdx != 0 ||
+		!aliasOK || aliasIdx != 0 {
 		t.Fatalf("zero-option reopen did not rehydrate catalog: %+v", reopened.options.Options)
 	}
 	raw, ok, err := reopened.AppendRaw(nil, []byte("key"))

@@ -175,7 +175,7 @@ func TestCheckpointGroupDropMemberIndexCrashSweep(t *testing.T) {
 func (c *Table) declaresIndexName(name string) bool {
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	if _, ok := c.options.indexNameIDs[name]; ok {
+	if _, ok := lookupIndexNameID(c.options.indexNameIDs, name); ok {
 		return true
 	}
 	return slices.ContainsFunc(c.options.tinIndexes, func(d store.IndexDefinition) bool {
