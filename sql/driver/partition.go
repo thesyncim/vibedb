@@ -577,24 +577,91 @@ func anyToPartitionPoint(val any, keyType string) (partitionPoint, bool) {
 	switch v := val.(type) {
 	case int64:
 		return partitionPoint{num: v, str: strconv.FormatInt(v, 10), isNum: true}, true
+	case *int64:
+		if v == nil {
+			return partitionPoint{}, false
+		}
+		return partitionPoint{num: *v, str: strconv.FormatInt(*v, 10), isNum: true}, true
 	case int:
 		return partitionPoint{num: int64(v), str: strconv.Itoa(v), isNum: true}, true
+	case *int:
+		if v == nil {
+			return partitionPoint{}, false
+		}
+		return partitionPoint{num: int64(*v), str: strconv.Itoa(*v), isNum: true}, true
+	case int32:
+		return partitionPoint{num: int64(v), str: strconv.FormatInt(int64(v), 10), isNum: true}, true
+	case *int32:
+		if v == nil {
+			return partitionPoint{}, false
+		}
+		return partitionPoint{num: int64(*v), str: strconv.FormatInt(int64(*v), 10), isNum: true}, true
+	case uint32:
+		return partitionPoint{num: int64(v), str: strconv.FormatUint(uint64(v), 10), isNum: true}, true
+	case *uint32:
+		if v == nil {
+			return partitionPoint{}, false
+		}
+		return partitionPoint{num: int64(*v), str: strconv.FormatUint(uint64(*v), 10), isNum: true}, true
 	case uint64:
 		if v > math.MaxInt64 {
 			return partitionPoint{}, false
 		}
 		return partitionPoint{num: int64(v), str: strconv.FormatUint(v, 10), isNum: true}, true
+	case *uint64:
+		if v == nil || *v > math.MaxInt64 {
+			return partitionPoint{}, false
+		}
+		return partitionPoint{num: int64(*v), str: strconv.FormatUint(*v, 10), isNum: true}, true
 	case float64:
 		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
 			return partitionPoint{}, false
 		}
 		n := int64(v)
 		return partitionPoint{num: n, str: strconv.FormatInt(n, 10), isNum: true}, true
+	case *float64:
+		if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) || math.Trunc(*v) != *v {
+			return partitionPoint{}, false
+		}
+		n := int64(*v)
+		return partitionPoint{num: n, str: strconv.FormatInt(n, 10), isNum: true}, true
+	case float32:
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+			return partitionPoint{}, false
+		}
+		n := int64(f)
+		return partitionPoint{num: n, str: strconv.FormatInt(n, 10), isNum: true}, true
+	case *float32:
+		if v == nil {
+			return partitionPoint{}, false
+		}
+		f := float64(*v)
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+			return partitionPoint{}, false
+		}
+		n := int64(f)
+		return partitionPoint{num: n, str: strconv.FormatInt(n, 10), isNum: true}, true
 	case time.Time:
+		utc := v.UTC()
+		return partitionPoint{num: utc.UnixNano(), str: utc.Format(time.RFC3339Nano), isNum: true}, true
+	case *time.Time:
+		if v == nil {
+			return partitionPoint{}, false
+		}
 		utc := v.UTC()
 		return partitionPoint{num: utc.UnixNano(), str: utc.Format(time.RFC3339Nano), isNum: true}, true
 	case query.Number:
 		num, str, isNum, err := parsePartitionBoundKey(keyType, string(v), true)
+		if err != nil {
+			return partitionPoint{}, false
+		}
+		return partitionPoint{num: num, str: str, isNum: isNum}, true
+	case *query.Number:
+		if v == nil {
+			return partitionPoint{}, false
+		}
+		num, str, isNum, err := parsePartitionBoundKey(keyType, string(*v), true)
 		if err != nil {
 			return partitionPoint{}, false
 		}
@@ -605,8 +672,26 @@ func anyToPartitionPoint(val any, keyType string) (partitionPoint, bool) {
 			return partitionPoint{}, false
 		}
 		return partitionPoint{num: num, str: str, isNum: isNum}, true
+	case *string:
+		if v == nil {
+			return partitionPoint{}, false
+		}
+		num, str, isNum, err := parsePartitionBoundKey(keyType, *v, false)
+		if err != nil {
+			return partitionPoint{}, false
+		}
+		return partitionPoint{num: num, str: str, isNum: isNum}, true
 	case []byte:
 		num, str, isNum, err := parsePartitionBoundKey(keyType, string(v), false)
+		if err != nil {
+			return partitionPoint{}, false
+		}
+		return partitionPoint{num: num, str: str, isNum: isNum}, true
+	case *[]byte:
+		if v == nil {
+			return partitionPoint{}, false
+		}
+		num, str, isNum, err := parsePartitionBoundKey(keyType, string(*v), false)
 		if err != nil {
 			return partitionPoint{}, false
 		}
@@ -1325,6 +1410,16 @@ func (d *database) dropPartitionBatchLocked(
 // Non-columnar and empty tables succeed as a no-op; columnar wide-block
 // sealing wires into this single entry point.
 func (d *database) sealTableStorage(ctx context.Context, name string, t *table) error {
+	return d.sealTableStorageWithMeta(ctx, name, t, nil, nil)
+}
+
+func (d *database) sealTableStorageWithMeta(
+	ctx context.Context,
+	name string,
+	t *table,
+	parentClusterBy []string,
+	parentSkipColumns []string,
+) error {
 	if err := contextCheckpoint(ctx); err != nil {
 		return err
 	}
@@ -1336,14 +1431,14 @@ func (d *database) sealTableStorage(ctx context.Context, name string, t *table) 
 		for i := range pm.Children {
 			chName := pm.Children[i].Name
 			if ch := d.tables[chName]; ch != nil {
-				if err := d.sealTableStorage(ctx, chName, ch); err != nil {
+				if err := d.sealTableStorageWithMeta(ctx, chName, ch, pm.ClusterBy, pm.SkipColumns); err != nil {
 					return err
 				}
 			}
 		}
 		if pm.DefaultChild != "" {
 			if ch := d.tables[pm.DefaultChild]; ch != nil {
-				if err := d.sealTableStorage(ctx, pm.DefaultChild, ch); err != nil {
+				if err := d.sealTableStorageWithMeta(ctx, pm.DefaultChild, ch, pm.ClusterBy, pm.SkipColumns); err != nil {
 					return err
 				}
 			}
@@ -1353,16 +1448,36 @@ func (d *database) sealTableStorage(ctx context.Context, name string, t *table) 
 	if t.collection == nil || !t.isColumnar() {
 		return nil
 	}
-	var clusterByCols []int
-	var skipTextCols []int
+	clusterByNames := parentClusterBy
+	skipColNames := parentSkipColumns
 	if pm := t.meta.Partitioning; pm != nil {
-		for _, colName := range pm.ClusterBy {
-			if idx := findColumnarColIndex(t.columnarCols, colName); idx >= 0 {
-				clusterByCols = append(clusterByCols, idx)
+		if len(clusterByNames) == 0 {
+			clusterByNames = pm.ClusterBy
+		}
+		if len(skipColNames) == 0 {
+			skipColNames = pm.SkipColumns
+		}
+		if pm.isChild() && (len(clusterByNames) == 0 || len(skipColNames) == 0) {
+			if parent := d.tables[pm.Parent]; parent != nil && parent.meta != nil && parent.meta.Partitioning != nil {
+				if len(clusterByNames) == 0 {
+					clusterByNames = parent.meta.Partitioning.ClusterBy
+				}
+				if len(skipColNames) == 0 {
+					skipColNames = parent.meta.Partitioning.SkipColumns
+				}
 			}
 		}
-		for _, colName := range pm.SkipColumns {
-			if idx := findColumnarColIndex(t.columnarCols, colName); idx >= 0 {
+	}
+	var clusterByCols []int
+	var skipTextCols []int
+	for _, colName := range clusterByNames {
+		if idx := findColumnarColIndex(t.columnarCols, colName); idx >= 0 {
+			clusterByCols = append(clusterByCols, idx)
+		}
+	}
+	for _, colName := range skipColNames {
+		if idx := findColumnarColIndex(t.columnarCols, colName); idx >= 0 {
+			if t.columnarCols[idx].Type == columnbatch.TypeBytes {
 				skipTextCols = append(skipTextCols, idx)
 			}
 		}
@@ -1954,14 +2069,40 @@ func parseOperandInt64(op sqlast.Operand, args []any) (int64, bool) {
 		switch v := args[op.Ordinal].(type) {
 		case int64:
 			return v, true
+		case *int64:
+			if v == nil {
+				return 0, false
+			}
+			return *v, true
 		case int:
 			return int64(v), true
+		case *int:
+			if v == nil {
+				return 0, false
+			}
+			return int64(*v), true
 		case int32:
 			return int64(v), true
+		case *int32:
+			if v == nil {
+				return 0, false
+			}
+			return int64(*v), true
 		case uint32:
 			return int64(v), true
+		case *uint32:
+			if v == nil {
+				return 0, false
+			}
+			return int64(*v), true
 		case query.Number:
 			n, err := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64)
+			return n, err == nil
+		case *query.Number:
+			if v == nil {
+				return 0, false
+			}
+			n, err := strconv.ParseInt(strings.TrimSpace(string(*v)), 10, 64)
 			return n, err == nil
 		}
 	}
@@ -1986,18 +2127,65 @@ func parseOperandFloat64(op sqlast.Operand, args []any) (float64, bool) {
 				return 0, false
 			}
 			return v, true
+		case *float64:
+			if v == nil || math.IsNaN(*v) {
+				return 0, false
+			}
+			return *v, true
 		case float32:
 			f := float64(v)
 			if math.IsNaN(f) {
 				return 0, false
 			}
 			return f, true
+		case *float32:
+			if v == nil {
+				return 0, false
+			}
+			f := float64(*v)
+			if math.IsNaN(f) {
+				return 0, false
+			}
+			return f, true
 		case int64:
 			return float64(v), true
+		case *int64:
+			if v == nil {
+				return 0, false
+			}
+			return float64(*v), true
 		case int:
 			return float64(v), true
+		case *int:
+			if v == nil {
+				return 0, false
+			}
+			return float64(*v), true
+		case int32:
+			return float64(v), true
+		case *int32:
+			if v == nil {
+				return 0, false
+			}
+			return float64(*v), true
+		case uint32:
+			return float64(v), true
+		case *uint32:
+			if v == nil {
+				return 0, false
+			}
+			return float64(*v), true
 		case query.Number:
 			f, err := strconv.ParseFloat(strings.TrimSpace(string(v)), 64)
+			if err != nil || math.IsNaN(f) {
+				return 0, false
+			}
+			return f, true
+		case *query.Number:
+			if v == nil {
+				return 0, false
+			}
+			f, err := strconv.ParseFloat(strings.TrimSpace(string(*v)), 64)
 			if err != nil || math.IsNaN(f) {
 				return 0, false
 			}
@@ -2018,8 +2206,18 @@ func parseOperandString(op sqlast.Operand, args []any) (string, bool) {
 		switch v := args[op.Ordinal].(type) {
 		case string:
 			return v, true
+		case *string:
+			if v == nil {
+				return "", false
+			}
+			return *v, true
 		case []byte:
 			return string(v), true
+		case *[]byte:
+			if v == nil {
+				return "", false
+			}
+			return string(*v), true
 		}
 	}
 	return "", false
