@@ -25,7 +25,7 @@ func TestSnapshotBundle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	raw, err := json.Marshal(snapshotManifest{1, map[string][32]byte{"data.vdb": sum, "x.vjc": sum, "y.vjc": empty}})
+	raw, err := json.Marshal(snapshotManifest{1, manifestFiles{{"data.vdb", sum}, {"x.vjc", sum}, {"y.vjc", empty}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,5 +109,70 @@ func TestSnapshotBundleResume(t *testing.T) {
 	p := snapshotPeer{ts.URL, "key", ts.Client()}
 	if got, err := p.pull(t.Context(), dst); err != nil || got != id || downloads.Load() != 0 {
 		t.Fatal(got, err, downloads.Load())
+	}
+}
+
+func TestManifestFilesJSONCompat(t *testing.T) {
+	s1 := sha256.Sum256([]byte("one"))
+	s2 := sha256.Sum256([]byte("two"))
+	s3 := sha256.Sum256([]byte("three"))
+
+	type legacy struct {
+		Version int
+		Files   map[string][32]byte
+	}
+	for _, tc := range []struct {
+		name string
+		m    snapshotManifest
+		leg  legacy
+	}{
+		{"nil", snapshotManifest{Version: 1}, legacy{Version: 1}},
+		{"empty", snapshotManifest{Version: 2, Files: newManifestFiles()}, legacy{Version: 2, Files: map[string][32]byte{}}},
+		{"sorted-and-html", func() snapshotManifest {
+			var f manifestFiles
+			f.Set("z.vjc", s1)
+			f.Set("a<b&c>.vjc", s2)
+			f.Set("data.vdb", s3)
+			return snapshotManifest{Version: 2, Files: f}
+		}(), legacy{Version: 2, Files: map[string][32]byte{"z.vjc": s1, "a<b&c>.vjc": s2, "data.vdb": s3}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := json.Marshal(tc.m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := json.Marshal(tc.leg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("marshal mismatch:\n got=%s\nwant=%s", got, want)
+			}
+			var decoded snapshotManifest
+			if err := json.Unmarshal(got, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			reencoded, err := json.Marshal(decoded)
+			if err != nil || !bytes.Equal(reencoded, want) {
+				t.Fatalf("roundtrip mismatch: err=%v got=%s want=%s", err, reencoded, want)
+			}
+		})
+	}
+
+	// Duplicate keys follow encoding/json last-wins semantics.
+	dupJSON, err := json.Marshal(s1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupJSON2, err := json.Marshal(s2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dup manifestFiles
+	if err := json.Unmarshal([]byte(`{"data.vdb":`+string(dupJSON)+`,"data.vdb":`+string(dupJSON2)+`}`), &dup); err != nil {
+		t.Fatal(err)
+	}
+	if len(dup) != 1 || dup.Hash("data.vdb") != s2 {
+		t.Fatalf("dup last-wins failed: %+v", dup)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/codec"
+	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -51,64 +52,58 @@ func TranscodeToPGv3DataRowsInto(
 	if sc == nil {
 		sc = &PGTranscodeScratch{}
 	}
+	_ = sc
 	out := dst[:0]
+	hasFormats := len(formats) > 0
 	for r := range frame.Rows {
-		out = append(out, 'D', 0, 0, 0, 0, 0, 0)
-		msgStart := len(out) - 7
-		binary.BigEndian.PutUint16(out[msgStart+5:msgStart+7], uint16(nCols))
+		var msgStart int
+		out, msgStart = pgv3enc.BeginDataRow(out, uint16(nCols))
 
 		for ci := range nCols {
 			col := &frame.Cols[ci]
 			if len(col.Valid) > 0 && !col.Valid[r] {
-				out = binary.BigEndian.AppendUint32(out, 0xFFFFFFFF) // -1 = SQL NULL
+				out = pgv3enc.AppendNull(out)
 				continue
 			}
 			fmtCode := PGFormatText
-			if len(formats) > 0 {
+			if hasFormats {
 				fmtCode = formats[ci]
 			}
-			val := formatCell(sc.valBuf[:0], col, r, fmtCode)
-			sc.valBuf = val
-			out = binary.BigEndian.AppendUint32(out, uint32(len(val)))
-			out = append(out, val...)
+			switch col.Kind {
+			case ColInt64:
+				if fmtCode == PGFormatBinary {
+					out = pgv3enc.AppendInt64Bin(out, col.Ints[r])
+				} else {
+					out = pgv3enc.AppendInt64Text(out, col.Ints[r])
+				}
+			case ColFloat64:
+				if fmtCode == PGFormatBinary {
+					out = pgv3enc.AppendFloat64Bin(out, col.Floats[r])
+				} else {
+					out = appendFloat64TextG(out, col.Floats[r])
+				}
+			case ColBool:
+				if fmtCode == PGFormatBinary {
+					out = pgv3enc.AppendBoolBin(out, col.Bools[r])
+				} else {
+					out = pgv3enc.AppendBoolText(out, col.Bools[r])
+				}
+			case ColBytes:
+				out = pgv3enc.AppendBytes(out, col.Bytes[r])
+			default:
+				out = append(out, 0, 0, 0, 0)
+			}
 		}
-		msgLen := uint32(len(out) - msgStart - 1)
-		binary.BigEndian.PutUint32(out[msgStart+1:msgStart+5], msgLen)
+		out = pgv3enc.FinishDataRow(out, msgStart)
 	}
 	return out, nil
 }
 
-func formatCell(dst []byte, col *Column, r int, f PGFormat) []byte {
-	switch col.Kind {
-	case ColInt64:
-		v := col.Ints[r]
-		if f == PGFormatBinary {
-			return binary.BigEndian.AppendUint64(dst, uint64(v))
-		}
-		return strconv.AppendInt(dst, v, 10)
-	case ColFloat64:
-		v := col.Floats[r]
-		if f == PGFormatBinary {
-			return binary.BigEndian.AppendUint64(dst, math.Float64bits(v))
-		}
-		return strconv.AppendFloat(dst, v, 'g', -1, 64)
-	case ColBool:
-		v := col.Bools[r]
-		if f == PGFormatBinary {
-			if v {
-				return append(dst, 1)
-			}
-			return append(dst, 0)
-		}
-		if v {
-			return append(dst, 't')
-		}
-		return append(dst, 'f')
-	case ColBytes:
-		return append(dst, col.Bytes[r]...)
-	default:
-		return dst
-	}
+func appendFloat64TextG(dst []byte, v float64) []byte {
+	at := len(dst)
+	dst = strconv.AppendFloat(append(dst, 0, 0, 0, 0), v, 'g', -1, 64)
+	binary.BigEndian.PutUint32(dst[at:at+4], uint32(len(dst)-at-4))
+	return dst
 }
 
 // ParsePGv3DataRows validates and decodes a sequence of PostgreSQL v3 DataRow
@@ -217,6 +212,23 @@ func unpackI64FOR(dst []int64, src []byte, base int64, bw uint8) {
 	mask := (uint64(1) << bw) - 1
 	var bitPos uint64
 	srcLen := len(src)
+	if bw <= 57 {
+		for i := range n {
+			bi := int(bitPos >> 3)
+			sh := uint(bitPos & 7)
+			var word uint64
+			if bi+8 <= srcLen {
+				word = binary.LittleEndian.Uint64(src[bi:])
+			} else {
+				for k := 0; bi+k < srcLen && k < 8; k++ {
+					word |= uint64(src[bi+k]) << uint(k*8)
+				}
+			}
+			dst[i] = int64(baseU + ((word >> sh) & mask))
+			bitPos += uint64(bw)
+		}
+		return
+	}
 	for i := range n {
 		bi := int(bitPos >> 3)
 		sh := uint(bitPos & 7)

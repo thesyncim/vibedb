@@ -27,7 +27,7 @@ func snapshotTestVersion(t testing.TB, root string, data []byte) string {
 	if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("%x.blob", digest)), data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := json.Marshal(snapshotManifest{1, map[string][32]byte{"data.vdb": digest}})
+	raw, err := json.Marshal(snapshotManifest{1, manifestFiles{{"data.vdb", digest}}})
 	if err != nil {
 		t.Fatal(err)
 	}

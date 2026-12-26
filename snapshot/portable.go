@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
@@ -100,14 +101,20 @@ func copyPortableTable(ctx context.Context, db vibedb.DB, out *vibedb.Session, t
 	}
 	var columns, names, defs []string
 	var pk string
-	lookup := map[string]string{}
+	var lookup bytemap.Table[int]
+	if len(t.Indexes) > 0 {
+		lookup.Reserve(len(t.Columns))
+		defer lookup.Close()
+	}
 	for _, c := range t.Columns {
 		if !strings.HasPrefix(c.Path, "/") || strings.ContainsAny(c.Path[1:], "/~") || c.GeneratedExpr != "" || c.Identity != "" || c.DefaultSQL != "" || c.IdentitySequence != "" || c.Serial || !portableSQLType(c) {
 			return fmt.Errorf("unsupported portable column %q", c.Path)
 		}
 		name := c.Path[1:]
 		quoted := ident(name)
-		lookup[c.Path] = quoted
+		if len(t.Indexes) > 0 {
+			lookup.PutString(c.Path, len(names))
+		}
 		columns = append(columns, name)
 		names = append(names, quoted)
 		def := quoted + " "
@@ -146,10 +153,11 @@ func copyPortableTable(ctx context.Context, db vibedb.DB, out *vibedb.Session, t
 	for _, idx := range t.Indexes {
 		var keys []string
 		for _, path := range idx.Paths {
-			if lookup[path] == "" {
+			colIdx, ok := lookup.GetString(path)
+			if !ok {
 				return errors.New("undeclared index column")
 			}
-			keys = append(keys, lookup[path])
+			keys = append(keys, names[colIdx])
 		}
 		prefix := "CREATE "
 		if idx.Unique {

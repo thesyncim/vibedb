@@ -8,8 +8,8 @@ import (
 
 func TestGeneratedManifestCodecCurrent(t *testing.T) {
 	t.Chdir("../../..")
-	for name, target := range targets {
-		t.Run(name, func(t *testing.T) {
+	for _, target := range targets {
+		t.Run(target.name, func(t *testing.T) {
 			t.Chdir(target.dir)
 			actual, err := os.ReadFile(target.output)
 			if err != nil {

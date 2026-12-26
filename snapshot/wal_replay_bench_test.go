@@ -17,7 +17,7 @@ func BenchmarkLargeJournalReplay(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer w.f.Close()
-	m := snapshotManifest{Version: 2, Files: make(map[string][32]byte)}
+	m := snapshotManifest{Version: 2, Files: newManifestFiles()}
 	const size = 25 << 19
 	frame := make([]byte, 0, 2*size+1024)
 	for _, name := range []string{"a.vjc.rjournal", "b.vjc.rjournal"} {
@@ -31,7 +31,7 @@ func BenchmarkLargeJournalReplay(b *testing.B) {
 		if err = f.Close(); err != nil {
 			b.Fatal(err)
 		}
-		m.Files[name] = [32]byte{}
+		m.Files.Set(name, [32]byte{})
 		frame = append(frame, byte(len(name)))
 		frame = binary.LittleEndian.AppendUint64(frame, 1024)
 		frame = binary.LittleEndian.AppendUint64(frame, 0)
@@ -59,13 +59,13 @@ func alternatingReplay(t testing.TB, tables int) (string, string, snapshotManife
 		t.Fatal(err)
 	}
 	defer w.f.Close()
-	m := snapshotManifest{Version: 2, Files: make(map[string][32]byte)}
+	m := snapshotManifest{Version: 2, Files: newManifestFiles()}
 	for i := range tables {
 		name := string(rune('a'+i)) + ".vjc.rjournal"
 		if err := os.WriteFile(filepath.Join(dir, name), make([]byte, 8192), 0600); err != nil {
 			t.Fatal(err)
 		}
-		m.Files[name] = [32]byte{}
+		m.Files.Set(name, [32]byte{})
 	}
 	var buf [512]byte
 	for j := range 16 {
@@ -86,7 +86,8 @@ func TestAlternatingJournalReplay(t *testing.T) {
 		if err := replayWAL(root, dir, m, pos, false); err != nil {
 			t.Fatal(err)
 		}
-		for name := range m.Files {
+		for _, entry := range m.Files {
+			name := entry.Name
 			raw, err := os.ReadFile(filepath.Join(dir, name))
 			if err != nil || len(raw) != 8192 {
 				t.Fatal(name, len(raw), err)
@@ -122,7 +123,7 @@ func TestReplayRejectsSecondMarkerCreation(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, journal), []byte{0}, 0600); err != nil {
 		t.Fatal(err)
 	}
-	m := snapshotManifest{Version: 2, Files: map[string][32]byte{journal: {}}}
+	m := snapshotManifest{Version: 2, Files: manifestFiles{{journal, [32]byte{}}}}
 	var frame []byte
 	for _, name := range []string{"txn.vtm", journal, "txn.vtm"} {
 		frame = append(frame, byte(len(name)))

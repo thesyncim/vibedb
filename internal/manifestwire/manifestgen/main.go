@@ -14,13 +14,15 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 type generator struct {
 	bytes.Buffer
-	structs map[string]*ast.StructType
+	structs bytemap.Table[*ast.StructType]
 	queue   []string
-	emitted map[string]bool
+	emitted bytemap.Set
 }
 
 func encoderName(name string) string { return "appendWire" + strings.ToUpper(name[:1]) + name[1:] }
@@ -66,7 +68,7 @@ func (g *generator) field(expr ast.Expr, path, key string, omit bool) {
 		case "int", "int64":
 			emit("w.Integer(%q,int64(%s))", literal, path)
 		default:
-			if g.structs[t.Name] == nil {
+			if st, ok := g.structs.GetString(t.Name); !ok || st == nil {
 				panic("unsupported: " + t.Name)
 			}
 			g.queue = append(g.queue, t.Name)
@@ -116,15 +118,24 @@ func (g *generator) field(expr ast.Expr, path, key string, omit bool) {
 	}
 }
 
-type target struct{ dir, pkg, output, roots, files string }
+type target struct{ name, dir, pkg, output, roots, files string }
 
-var targets = map[string]target{
-	"bootstrap": {"cmd/vibedb", "main", "cluster_dev_wire_generated.go", "devPrepareNodeManifest devReplicaControlManifest devClusterManifest devPolicy devTableInventory devCatalogGenesisPlan", "cluster_dev.go cluster_dev_node.go cluster_dev_tables.go cluster_dev_catalog_genesis.go"},
-	"catalog":   {"gateway", "gateway", "catalog_wire_generated.go", "persistedCatalog", "catalog.go replicated_table.go replicated_table_retirement.go replicated_catalog.go replicated_request_ledger_catalog.go replicated_split_origin.go"},
+var targets = []target{
+	{"bootstrap", "cmd/vibedb", "main", "cluster_dev_wire_generated.go", "devPrepareNodeManifest devReplicaControlManifest devClusterManifest devPolicy devTableInventory devCatalogGenesisPlan", "cluster_dev.go cluster_dev_types.go cluster_dev_node.go cluster_dev_tables.go cluster_dev_catalog_genesis.go"},
+	{"catalog", "gateway", "gateway", "catalog_wire_generated.go", "persistedCatalog", "catalog.go replicated_table.go replicated_table_retirement.go replicated_catalog.go replicated_request_ledger_catalog.go replicated_split_origin.go"},
+}
+
+func lookupTarget(name string) (target, bool) {
+	for _, t := range targets {
+		if t.name == name {
+			return t, true
+		}
+	}
+	return target{}, false
 }
 
 func generate(t target) []byte {
-	g := generator{structs: make(map[string]*ast.StructType), emitted: make(map[string]bool), queue: strings.Fields(t.roots)}
+	g := generator{queue: strings.Fields(t.roots)}
 	for _, file := range strings.Fields(t.files) {
 		src, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
 		if err != nil {
@@ -133,7 +144,7 @@ func generate(t target) []byte {
 		ast.Inspect(src, func(node ast.Node) bool {
 			if t, ok := node.(*ast.TypeSpec); ok {
 				if st, ok := t.Type.(*ast.StructType); ok {
-					g.structs[t.Name.Name] = st
+					g.structs.PutString(t.Name.Name, st)
 				}
 			}
 			return true
@@ -143,12 +154,15 @@ func generate(t target) []byte {
 	for len(g.queue) > 0 {
 		name := g.queue[0]
 		g.queue = g.queue[1:]
-		if g.emitted[name] {
+		if !g.emitted.AddString(name) {
 			continue
 		}
-		g.emitted[name] = true
+		st, ok := g.structs.GetString(name)
+		if !ok || st == nil {
+			panic("missing struct: " + name)
+		}
 		fmt.Fprintf(&g.Buffer, "func %s(w *manifestwire.Writer,x *%s){w.Raw(\"{\")\n", encoderName(name), name)
-		for _, f := range g.structs[name].Fields.List {
+		for _, f := range st.Fields.List {
 			if len(f.Names) != 1 {
 				panic("embedded or grouped field in " + name)
 			}
@@ -175,7 +189,7 @@ func generate(t target) []byte {
 	return raw
 }
 func main() {
-	t, ok := targets[os.Args[1]]
+	t, ok := lookupTarget(os.Args[1])
 	if !ok {
 		panic("unknown manifest target")
 	}

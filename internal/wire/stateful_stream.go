@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
+	"slices"
 
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -374,7 +375,7 @@ func (e *StatefulEncoder) encodeInt64Col(body []byte, vals []int64, valid []bool
 	allConst := true
 	firstSet := false
 	var first int64
-	raw := e.rawBuf[:0]
+	raw := slices.Grow(e.rawBuf[:0], rows*8)[:rows*8]
 	var prev int64
 	for r := range rows {
 		var v int64
@@ -387,9 +388,10 @@ func (e *StatefulEncoder) encodeInt64Col(body []byte, vals []int64, valid []bool
 				allConst = false
 			}
 		}
-		zz := uint64(((v - prev) << 1) ^ ((v - prev) >> 63))
+		d := v - prev
+		zz := uint64((d << 1) ^ (d >> 63))
 		prev = v
-		raw = binary.LittleEndian.AppendUint64(raw, zz)
+		binary.LittleEndian.PutUint64(raw[r*8:], zz)
 	}
 	e.rawBuf = raw
 	if allConst {
@@ -415,7 +417,7 @@ func (e *StatefulEncoder) encodeFloat64Col(body []byte, vals []float64, valid []
 	allConst := true
 	firstSet := false
 	var first uint64
-	raw := e.rawBuf[:0]
+	raw := slices.Grow(e.rawBuf[:0], rows*8)[:rows*8]
 	var prev uint64
 	for r := range rows {
 		var b uint64
@@ -430,7 +432,7 @@ func (e *StatefulEncoder) encodeFloat64Col(body []byte, vals []float64, valid []
 		}
 		x := b ^ prev
 		prev = b
-		raw = binary.LittleEndian.AppendUint64(raw, x)
+		binary.LittleEndian.PutUint64(raw[r*8:], x)
 	}
 	e.rawBuf = raw
 	if allConst {
@@ -816,8 +818,12 @@ func (d *StatefulDecoder) decodeBytesCol(col *Column, body []byte, pos, rows int
 			if bw > 0 {
 				bIdx, shift := bitPos>>3, uint(bitPos&7)
 				var w uint64
-				for k := uint64(0); k < 8 && bIdx+k < uint64(len(pack)); k++ {
-					w |= uint64(pack[bIdx+k]) << (8 * k)
+				if bIdx+8 <= uint64(len(pack)) {
+					w = binary.LittleEndian.Uint64(pack[bIdx:])
+				} else {
+					for k := uint64(0); bIdx+k < uint64(len(pack)); k++ {
+						w |= uint64(pack[bIdx+k]) << (8 * k)
+					}
 				}
 				code = uint32((w >> shift) & mask)
 				bitPos += uint64(bw)

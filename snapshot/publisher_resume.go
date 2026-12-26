@@ -140,8 +140,8 @@ func (c *Cursor) readPublisherState(saved *publisherState) ([32]byte, bool) {
 	if len(prefix) > 0 && !os.IsPathSeparator(prefix[len(prefix)-1]) {
 		prefix = append(prefix, os.PathSeparator)
 	}
-	for _, sum := range m.Files {
-		path := appendBlobName(prefix, sum)
+	for _, entry := range m.Files {
+		path := appendBlobName(prefix, entry.Hash)
 		if !dbimage.IsRegular(string(path)) {
 			return [32]byte{}, false
 		}

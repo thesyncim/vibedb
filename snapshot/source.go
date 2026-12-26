@@ -2,7 +2,6 @@ package snapshot
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -177,7 +176,7 @@ func stageSnapshot(ctx context.Context, db vibedb.DB, root string, tail *driver.
 	if err != nil {
 		return "", err
 	}
-	m := snapshotManifest{Version: 2, Files: make(map[string][32]byte)}
+	m := snapshotManifest{Version: 2, Files: newManifestFiles()}
 	block := imageblock.Borrow()
 	defer block.Release()
 	buf := block[:]
@@ -189,7 +188,7 @@ func stageSnapshot(ctx context.Context, db vibedb.DB, root string, tail *driver.
 		if e != nil {
 			return e
 		}
-		m.Files[filepath.Base(file)] = sum
+		m.Files.Set(filepath.Base(file), sum)
 		return (dbimage.File{Path: file, Digest: sum}).Install(filepath.Join(root, blobName(sum)), buf)
 	}
 	if err = add(path); err != nil {
@@ -249,7 +248,7 @@ func stageSnapshot(ctx context.Context, db vibedb.DB, root string, tail *driver.
 	if err = ctx.Err(); err != nil {
 		return "", err
 	}
-	id := fmt.Sprintf("%x", sha256.Sum256(data))
+	id := hexSum(data)
 	return id, publishSnapshot(root, id, data)
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -331,11 +332,11 @@ func (p snapshotPeer) pullFenced(ctx context.Context, root string, fence func(st
 	}
 	buf := imageblock.Borrow()
 	defer buf.Release()
-	for name, hash := range m.Files {
+	for _, entry := range m.Files {
 		if err = ctx.Err(); err != nil {
 			return "", err
 		}
-		if err = p.fetch(ctx, root, stage, hash, base.Files[name], buf[:]); err != nil {
+		if err = p.fetch(ctx, root, stage, entry.Hash, base.Files.Hash(entry.Name), buf[:]); err != nil {
 			return "", err
 		}
 	}
@@ -357,7 +358,11 @@ func (p snapshotPeer) fetch(ctx context.Context, root, stage string, hash, base 
 		return err
 	}
 	if base != ([32]byte{}) {
-		name += fmt.Sprintf("?base=%x", base)
+		var queryBuf [64 + len(".blob") + len("?base=") + 64]byte
+		q := append(queryBuf[:0], name...)
+		q = append(q, "?base="...)
+		q = hex.AppendEncode(q, base[:])
+		name = string(q)
 	}
 	resp, err := p.get(ctx, name)
 	if err != nil {

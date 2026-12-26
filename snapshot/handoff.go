@@ -178,7 +178,14 @@ func (h Handoff) Promote(ctx context.Context, root string, p Position, dst strin
 	}
 	// Bind a persisted claim to one destination, even when several
 	// candidates use the same parent directory.
-	work := filepath.Join(filepath.Dir(dst), fmt.Sprintf(".handoff-%x", sha256.Sum256([]byte(ticket+dst))))
+	digest := sha256.New()
+	_, _ = io.WriteString(digest, ticket)
+	_, _ = io.WriteString(digest, dst)
+	var sum [32]byte
+	var nameBuf [len(".handoff-") + 64]byte
+	name := append(nameBuf[:0], ".handoff-"...)
+	name = hex.AppendEncode(name, digest.Sum(sum[:0]))
+	work := filepath.Join(filepath.Dir(dst), string(name))
 	unlock, err := dbimage.LockRoot(work)
 	if err != nil {
 		return err

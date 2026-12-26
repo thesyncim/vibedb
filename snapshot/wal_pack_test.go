@@ -32,10 +32,10 @@ func checkPackedCut(t *testing.T, random int) {
 	}
 	defer w.f.Close()
 	base := w.pos
-	c := JournalChanges{root: root, headers: make(map[string]journalSource)}
+	c := JournalChanges{root: root}
 	c.log.pos = base
 	c.log.f = w.f
-	manifest := snapshotManifest{Version: 2, Files: make(map[string][32]byte)}
+	manifest := snapshotManifest{Version: 2, Files: newManifestFiles()}
 	var d storeio.ImageDelta
 	var marker storeio.TxnMarkerHeader
 	if random == 2 {
@@ -80,8 +80,8 @@ func checkPackedCut(t *testing.T, random int) {
 		}
 		defer r.Close()
 		p := r.Position()
-		c.headers[name] = journalSource{name, p.Header}
-		manifest.Files[name] = [32]byte{}
+		c.headers.PutString(name, journalSource{name, p.Header})
+		manifest.Files.Set(name, [32]byte{})
 		dst, err := os.Create(filepath.Join(dir, name))
 		if err != nil {
 			t.Fatal(err)

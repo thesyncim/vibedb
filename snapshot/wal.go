@@ -499,7 +499,7 @@ func replayWAL(root, dir string, m snapshotManifest, want Position, latest bool)
 				}
 				flags |= os.O_CREATE | os.O_EXCL
 			}
-		} else if _, ok := m.Files[name]; !ok || !validJournal(name) {
+		} else if _, ok := m.Files.Get(name); !ok || !validJournal(name) {
 			return errWAL
 		}
 		var target *replayTarget
