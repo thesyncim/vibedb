@@ -83,15 +83,6 @@ type compactPrimaryUnionScratch struct {
 	keyBlock     []byte
 }
 
-func hashUnionBytes(b []byte) uint64 {
-	h := uint64(14695981039346656037)
-	for _, c := range b {
-		h ^= uint64(c)
-		h *= 1099511628211
-	}
-	return h
-}
-
 func parseASCIIUint(b []byte) (int, bool) {
 	if len(b) == 0 {
 		return 0, false
@@ -125,7 +116,7 @@ func resetUnionBuckets(buf []int32, entries int) []int32 {
 
 func (u *compactPrimaryUnionScratch) lookupKey(unquoted []byte) int {
 	mask := uint64(len(u.keyBuckets) - 1)
-	idx := hashUnionBytes(unquoted) & mask
+	idx := inplaceKeyHash(unquoted) & mask
 	for {
 		slot := u.keyBuckets[idx]
 		if slot < 0 {
@@ -148,7 +139,7 @@ func (u *compactPrimaryUnionScratch) insertKey(quoted, unquoted []byte) int {
 		u.keyBuckets = resetUnionBuckets(u.keyBuckets, newSize/2)
 		mask := uint64(len(u.keyBuckets) - 1)
 		for i, ks := range u.keySpans {
-			idx := hashUnionBytes(u.unquotedHeap[ks.uStart:ks.uEnd]) & mask
+			idx := inplaceKeyHash(u.unquotedHeap[ks.uStart:ks.uEnd]) & mask
 			for u.keyBuckets[idx] >= 0 {
 				idx = (idx + 1) & mask
 			}
@@ -156,7 +147,7 @@ func (u *compactPrimaryUnionScratch) insertKey(quoted, unquoted []byte) int {
 		}
 	}
 	mask := uint64(len(u.keyBuckets) - 1)
-	idx := hashUnionBytes(unquoted) & mask
+	idx := inplaceKeyHash(unquoted) & mask
 	for {
 		slot := u.keyBuckets[idx]
 		if slot < 0 {
@@ -182,7 +173,7 @@ func (u *compactPrimaryUnionScratch) insertKey(quoted, unquoted []byte) int {
 
 func (u *compactPrimaryUnionScratch) findOrInsertDictMask(m []byte, varMaskBytes int) uint16 {
 	mask := uint64(len(u.dictBuckets) - 1)
-	idx := hashUnionBytes(m) & mask
+	idx := inplaceKeyHash(m) & mask
 	for {
 		slot := u.dictBuckets[idx]
 		if slot < 0 {
