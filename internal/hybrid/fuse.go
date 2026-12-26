@@ -186,6 +186,17 @@ func FuseRRFInto(lists [][]Hit, kRRF float32, topK int, scratch *FuseScratch) []
 	return scratch.finalizeTopK(topK)
 }
 
+func totalWeightedHits(lists [][]Hit, weights []float32) int {
+	total := 0
+	for i, list := range lists {
+		if i < len(weights) && weights[i] == 0 {
+			continue
+		}
+		total += len(list)
+	}
+	return total
+}
+
 // FuseWeightedRRFInto combines ranked lists via weighted Reciprocal Rank Fusion:
 //
 //	WRRF(d) = sum_l weights[l] / (kRRF + rank_l(d) + 1)
@@ -205,13 +216,7 @@ func FuseWeightedRRFInto(lists [][]Hit, weights []float32, kRRF float32, topK in
 	if kRRF <= 0 {
 		kRRF = DefaultRRFK
 	}
-	total := 0
-	for i, list := range lists {
-		if i < len(weights) && weights[i] == 0 {
-			continue
-		}
-		total += len(list)
-	}
+	total := totalWeightedHits(lists, weights)
 	if total == 0 {
 		scratch.out = scratch.out[:0]
 		return scratch.out
@@ -247,13 +252,7 @@ func FuseWeightedInto(lists [][]Hit, weights []float32, norm ScoreNorm, topK int
 	if scratch == nil {
 		scratch = NewFuseScratch()
 	}
-	total := 0
-	for i, list := range lists {
-		if i < len(weights) && weights[i] == 0 {
-			continue
-		}
-		total += len(list)
-	}
+	total := totalWeightedHits(lists, weights)
 	if total == 0 {
 		scratch.out = scratch.out[:0]
 		return scratch.out
@@ -347,10 +346,8 @@ func pushHitHeap(h []Hit, item Hit) []Hit {
 	return h
 }
 
-func replaceHitHeapRoot(h []Hit, item Hit) {
-	h[0] = item
+func siftDownHit(h []Hit, i int) {
 	n := len(h)
-	i := 0
 	for {
 		l := (i << 1) + 1
 		if l >= n {
@@ -368,6 +365,11 @@ func replaceHitHeapRoot(h []Hit, item Hit) {
 	}
 }
 
+func replaceHitHeapRoot(h []Hit, item Hit) {
+	h[0] = item
+	siftDownHit(h, 0)
+}
+
 func popHitHeap(h []Hit) ([]Hit, Hit) {
 	top := h[0]
 	last := len(h) - 1
@@ -376,22 +378,6 @@ func popHitHeap(h []Hit) ([]Hit, Hit) {
 	}
 	h[0] = h[last]
 	h = h[:last]
-	n := len(h)
-	i := 0
-	for {
-		l := (i << 1) + 1
-		if l >= n {
-			break
-		}
-		smallest := l
-		if r := l + 1; r < n && worseHit(h[r], h[l]) {
-			smallest = r
-		}
-		if !worseHit(h[smallest], h[i]) {
-			break
-		}
-		h[i], h[smallest] = h[smallest], h[i]
-		i = smallest
-	}
+	siftDownHit(h, 0)
 	return h, top
 }

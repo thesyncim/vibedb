@@ -322,7 +322,7 @@ func (c *compiler) emitCursor(s *cursorStmt) error {
 			c.pushScope()
 			defer c.popScope()
 			for i, param := range params {
-				c.scopes[len(c.scopes)-1][param.name] = localBinding{slot: uint32(first + i), isConst: true, cursorArg: true}
+				c.bindLocal(param.name, localBinding{slot: uint32(first + i), isConst: true, cursorArg: true})
 			}
 		}
 		index := c.mutations

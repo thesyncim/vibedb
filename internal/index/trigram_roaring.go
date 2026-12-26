@@ -53,10 +53,11 @@ type trgEntry struct {
 // TrigramScratch holds reusable caller-owned working memory so warm TRG1
 // substring queries execute with 0 B/op, 0 allocs/op.
 type TrigramScratch struct {
-	chunkBuf [bitmap.ChunkWords]uint64
-	hitBuf   []uint16
-	grams    []uint32
-	spans    []bitmap.Span
+	chunkBuf    [bitmap.ChunkWords]uint64
+	hitBuf      []uint16
+	grams       []uint32
+	spans       []bitmap.Span
+	otherChunks []int
 }
 
 // TrigramIndex (TRG1) maps packed 3-byte trigrams to roaring bitmaps stored in
@@ -229,18 +230,39 @@ func (idx *TrigramIndex) QueryLikeCandidatesInto(needle []byte, dst []uint32, sc
 		return idx.materializeSpan(driver, out)
 	}
 	others := sc.spans[1:]
+	if cap(sc.otherChunks) < len(others) {
+		sc.otherChunks = make([]int, len(others))
+	} else {
+		sc.otherChunks = sc.otherChunks[:len(others)]
+	}
+	otherChunks := sc.otherChunks
 	end := driver.Off + driver.Len
 	for ci := driver.Off; ci < end; ci++ {
 		ch := idx.arena.Chunks[ci]
+		// Resolve each other span's chunk index once per driver chunk so both
+		// the rare-array probe loop and bitmap/run intersection avoid redundant
+		// binary searches.
+		allPresent := true
+		for i, sp := range others {
+			oi := idx.findChunk(sp, ch.Key)
+			if oi < 0 {
+				allPresent = false
+				break
+			}
+			otherChunks[i] = oi
+		}
+		if !allPresent {
+			continue
+		}
+
 		// Rare-array fast path: probe directly without zeroing an 8 KiB chunk buffer.
 		if ch.Kind == bitmap.ChunkArray && ch.ArrLen <= trgSparseFast {
 			arr := idx.arena.Arrays[ch.ArrOff : ch.ArrOff+uint32(ch.ArrLen)]
 			base := uint32(ch.Key) << bitmap.ChunkBits
 			for _, lo := range arr {
 				matched := true
-				for _, sp := range others {
-					oi := idx.findChunk(sp, ch.Key)
-					if oi < 0 || !idx.chunkContains(oi, lo) {
+				for _, oi := range otherChunks {
+					if !idx.chunkContains(oi, lo) {
 						matched = false
 						break
 					}
@@ -252,21 +274,9 @@ func (idx *TrigramIndex) QueryLikeCandidatesInto(needle []byte, dst []uint32, sc
 			continue
 		}
 
-		// Check all other spans own this 64K chunk before decoding driver.
-		allPresent := true
-		for _, sp := range others {
-			if idx.findChunk(sp, ch.Key) < 0 {
-				allPresent = false
-				break
-			}
-		}
-		if !allPresent {
-			continue
-		}
 		idx.loadChunkInto(&sc.chunkBuf, ch)
 		alive := true
-		for _, sp := range others {
-			oi := idx.findChunk(sp, ch.Key)
+		for _, oi := range otherChunks {
 			sc.hitBuf, alive = idx.andChunkInto(&sc.chunkBuf, idx.arena.Chunks[oi], sc.hitBuf)
 			if !alive {
 				break
@@ -656,6 +666,49 @@ func OpenTRG1(raw []byte) (*TrigramIndex, error) {
 	for i := range int(nRun) {
 		runs[i] = binary.LittleEndian.Uint32(raw[p : p+4])
 		p += 4
+	}
+
+	// Validate per-chunk container invariants so queries can trust sortedness,
+	// non-overlap, bounds, and cardinality without defensive checks on hot paths.
+	for _, ch := range chunks {
+		switch ch.Kind {
+		case bitmap.ChunkArray:
+			arr := arrs[ch.ArrOff : ch.ArrOff+uint32(ch.ArrLen)]
+			if uint32(len(arr)) != ch.Card {
+				return nil, ErrTrigramCorrupt
+			}
+			for j := 1; j < len(arr); j++ {
+				if arr[j] <= arr[j-1] {
+					return nil, ErrTrigramCorrupt
+				}
+			}
+		case bitmap.ChunkBitmap:
+			words := bmps[ch.BmpOff : ch.BmpOff+bitmap.ChunkWords]
+			var pop uint32
+			for _, w := range words {
+				pop += uint32(bits.OnesCount64(w))
+			}
+			if pop != ch.Card {
+				return nil, ErrTrigramCorrupt
+			}
+		case bitmap.ChunkRun:
+			rs := runs[ch.RunOff : ch.RunOff+uint32(ch.RunLen)]
+			var pop uint32
+			var prevEnd uint32
+			for j, packed := range rs {
+				s := uint32(uint16(packed))
+				ln := uint32(uint16(packed >> 16))
+				e := s + ln
+				if e >= bitmap.ChunkSize || (j > 0 && s <= prevEnd) {
+					return nil, ErrTrigramCorrupt
+				}
+				prevEnd = e
+				pop += ln + 1
+			}
+			if pop != ch.Card {
+				return nil, ErrTrigramCorrupt
+			}
+		}
 	}
 
 	idx := &TrigramIndex{

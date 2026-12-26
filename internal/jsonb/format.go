@@ -35,6 +35,7 @@
 package jsonb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 )
@@ -162,13 +163,49 @@ func keyCompare[K ~string | ~[]byte](a []byte, b K) int {
 		}
 		return 1
 	}
-	for i := range a {
-		if a[i] != b[i] {
-			if a[i] < b[i] {
-				return -1
+	if len(a) == 0 {
+		return 0
+	}
+	if len(a) <= 16 {
+		for i := range a {
+			if a[i] != b[i] {
+				if a[i] < b[i] {
+					return -1
+				}
+				return 1
 			}
-			return 1
 		}
+		return 0
+	}
+	if string(a) < string(b) {
+		return -1
+	}
+	if string(a) > string(b) {
+		return 1
 	}
 	return 0
+}
+
+// keyCompareBytes compares two byte slices in PostgreSQL jsonb key storage order
+// (length, then lexicographic bytes), staying inline for short keys and calling
+// assembly-accelerated bytes.Compare for keys longer than 16 bytes.
+func keyCompareBytes(a, b []byte) int {
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	if len(a) <= 16 {
+		for i := range a {
+			if a[i] != b[i] {
+				if a[i] < b[i] {
+					return -1
+				}
+				return 1
+			}
+		}
+		return 0
+	}
+	return bytes.Compare(a, b)
 }

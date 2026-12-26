@@ -213,68 +213,37 @@ func (t *ART) freeLeaf(ref uint32) {
 	t.freeLeaves = append(t.freeLeaves, idx)
 }
 
-func (t *ART) allocNode4() (uint32, *artNode4) {
+func allocNodeSlot[T any](slab *[]T, free *[]uint32, kind uint32) (uint32, *T) {
+	var zero T
 	var idx uint32
-	if n := len(t.free4); n > 0 {
-		idx = t.free4[n-1]
-		t.free4 = t.free4[:n-1]
-		t.node4s[idx] = artNode4{}
+	if n := len(*free); n > 0 {
+		idx = (*free)[n-1]
+		*free = (*free)[:n-1]
+		(*slab)[idx] = zero
 	} else {
-		if len(t.node4s) >= int(artIdxMask) {
+		if len(*slab) >= int(artIdxMask) {
 			panic(ErrARTOverflow)
 		}
-		idx = uint32(len(t.node4s))
-		t.node4s = append(t.node4s, artNode4{})
+		idx = uint32(len(*slab))
+		*slab = append(*slab, zero)
 	}
-	return makeNodeRef(artKindNode4, idx), &t.node4s[idx]
+	return makeNodeRef(kind, idx), &(*slab)[idx]
+}
+
+func (t *ART) allocNode4() (uint32, *artNode4) {
+	return allocNodeSlot(&t.node4s, &t.free4, artKindNode4)
 }
 
 func (t *ART) allocNode16() (uint32, *artNode16) {
-	var idx uint32
-	if n := len(t.free16); n > 0 {
-		idx = t.free16[n-1]
-		t.free16 = t.free16[:n-1]
-		t.node16s[idx] = artNode16{}
-	} else {
-		if len(t.node16s) >= int(artIdxMask) {
-			panic(ErrARTOverflow)
-		}
-		idx = uint32(len(t.node16s))
-		t.node16s = append(t.node16s, artNode16{})
-	}
-	return makeNodeRef(artKindNode16, idx), &t.node16s[idx]
+	return allocNodeSlot(&t.node16s, &t.free16, artKindNode16)
 }
 
 func (t *ART) allocNode48() (uint32, *artNode48) {
-	var idx uint32
-	if n := len(t.free48); n > 0 {
-		idx = t.free48[n-1]
-		t.free48 = t.free48[:n-1]
-		t.node48s[idx] = artNode48{}
-	} else {
-		if len(t.node48s) >= int(artIdxMask) {
-			panic(ErrARTOverflow)
-		}
-		idx = uint32(len(t.node48s))
-		t.node48s = append(t.node48s, artNode48{})
-	}
-	return makeNodeRef(artKindNode48, idx), &t.node48s[idx]
+	return allocNodeSlot(&t.node48s, &t.free48, artKindNode48)
 }
 
 func (t *ART) allocNode256() (uint32, *artNode256) {
-	var idx uint32
-	if n := len(t.free256); n > 0 {
-		idx = t.free256[n-1]
-		t.free256 = t.free256[:n-1]
-		t.node256[idx] = artNode256{}
-	} else {
-		if len(t.node256) >= int(artIdxMask) {
-			panic(ErrARTOverflow)
-		}
-		idx = uint32(len(t.node256))
-		t.node256 = append(t.node256, artNode256{})
-	}
-	return makeNodeRef(artKindNode256, idx), &t.node256[idx]
+	return allocNodeSlot(&t.node256, &t.free256, artKindNode256)
 }
 
 func (t *ART) freeNode(ref uint32) {
