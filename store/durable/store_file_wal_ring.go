@@ -402,8 +402,23 @@ func (c *Table) SubmitTypedInsertBatch(entries []TypedInsertEntry, outPublished 
 		if ring.queueLen.Load() != 0 || !c.writer.TryLock() {
 			return false
 		}
-		fallback := c.applyTypedInsertBatchDirectLocked(entries, outPublished, outErr)
+		ticket, fallback := c.applyTypedInsertBatchDirectLocked(entries, outPublished, outErr)
+		if ticket != 0 {
+			c.durabilityWait.Add(1)
+		}
 		c.writer.Unlock()
+		if ticket != 0 {
+			syncErr := c.journalGroupAwait(ticket)
+			c.durabilityWait.Done()
+			if syncErr != nil {
+				for i := range n {
+					if outErr[i] == nil {
+						outErr[i] = syncErr
+					}
+				}
+				return true
+			}
+		}
 		if fallback {
 			// Pre-publish failure without poison: isolate per-row outside writer.Lock.
 			for i := range n {
@@ -483,21 +498,21 @@ func (c *Table) SubmitTypedInsertBatch(entries []TypedInsertEntry, outPublished 
 	walRingBatchWaiterPool.Put(bw)
 }
 
-func (c *Table) applyTypedInsertBatchDirectLocked(entries []TypedInsertEntry, outPublished []bool, outErr []error) (needsFallback bool) {
+func (c *Table) applyTypedInsertBatchDirectLocked(entries []TypedInsertEntry, outPublished []bool, outErr []error) (ticket uint64, needsFallback bool) {
 	n := len(entries)
 	if c.closed {
 		for i := range n {
 			outPublished[i] = false
 			outErr[i] = ErrClosed
 		}
-		return false
+		return 0, false
 	}
 	if failure := c.PersistenceError(); failure != nil {
 		for i := range n {
 			outPublished[i] = false
 			outErr[i] = failure
 		}
-		return false
+		return 0, false
 	}
 	var order [walRingMaxBatch]int
 	sorted := true
@@ -511,7 +526,10 @@ func (c *Table) applyTypedInsertBatchDirectLocked(entries []TypedInsertEntry, ou
 	}
 	if !sorted {
 		slices.SortFunc(order[:n], func(a, b int) int {
-			return bytes.Compare(entries[a].Key, entries[b].Key)
+			if cmp := bytes.Compare(entries[a].Key, entries[b].Key); cmp != 0 {
+				return cmp
+			}
+			return a - b
 		})
 	}
 	batch := c.filePrivateWriteBatch()
@@ -544,7 +562,7 @@ func (c *Table) applyTypedInsertBatchDirectLocked(entries []TypedInsertEntry, ou
 	var batchErr error
 	var published bool
 	if staged > 0 {
-		published, _, batchErr = c.applyPrimaryBatch(batch)
+		published, ticket, batchErr = c.applyPrimaryBatch(batch)
 	}
 	c.releasePrivateFileWriteBatch(batch)
 	if batchErr == nil {
@@ -561,7 +579,7 @@ func (c *Table) applyTypedInsertBatchDirectLocked(entries []TypedInsertEntry, ou
 			hasPrev = true
 			outPublished[idx] = true
 		}
-		return deferred > 0
+		return ticket, deferred > 0
 	}
 	if published || c.PersistenceError() != nil {
 		for _, idx := range order[:n] {
@@ -570,9 +588,9 @@ func (c *Table) applyTypedInsertBatchDirectLocked(entries []TypedInsertEntry, ou
 				outErr[idx] = batchErr
 			}
 		}
-		return false
+		return ticket, false
 	}
-	return true
+	return ticket, true
 }
 
 // walRingBeforeWakeHook lets a test hold a leader between giving up leadership
@@ -607,8 +625,9 @@ func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 				ring.syncEWMA.record(time.Since(syncStart))
 			}
 		} else {
-			c.flushWALRingBatch(ring.group[:n], ring.sortOrder[:n])
-			ring.syncEWMA.record(time.Since(syncStart))
+			if c.flushWALRingBatch(ring.group[:n], ring.sortOrder[:n]) {
+				ring.syncEWMA.record(time.Since(syncStart))
+			}
 		}
 
 		// Collect wake targets under ring.mu, then signal outside the lock
@@ -683,19 +702,24 @@ func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 	}
 }
 
-func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) {
+func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) (syncedOK bool) {
 	// Sort indices by key ascending for optimal VJW front-coding and leaf
-	// locality, skipping the sort when the wave is already ordered.
+	// locality, breaking ties by FIFO enqueue index so duplicate keys keep
+	// their exact submission order. Skip sorting when already ordered.
 	sorted := true
 	for i := 1; i < len(order); i++ {
-		if bytes.Compare(group[order[i-1]].key, group[order[i]].key) > 0 {
+		cmp := bytes.Compare(group[order[i-1]].key, group[order[i]].key)
+		if cmp > 0 || (cmp == 0 && order[i-1] > order[i]) {
 			sorted = false
 			break
 		}
 	}
 	if !sorted {
 		slices.SortFunc(order, func(a, b int) int {
-			return bytes.Compare(group[a].key, group[b].key)
+			if cmp := bytes.Compare(group[a].key, group[b].key); cmp != 0 {
+				return cmp
+			}
+			return a - b
 		})
 	}
 
@@ -706,7 +730,7 @@ func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) {
 			s.published = false
 			s.err = ErrClosed
 		}
-		return
+		return false
 	}
 	if failure := c.PersistenceError(); failure != nil {
 		c.writer.Unlock()
@@ -714,7 +738,7 @@ func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) {
 			s.published = false
 			s.err = failure
 		}
-		return
+		return false
 	}
 
 	batch := c.filePrivateWriteBatch()
@@ -752,11 +776,29 @@ func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) {
 	}
 	var batchErr error
 	var published bool
+	var ticket uint64
 	if staged > 0 {
-		published, _, batchErr = c.applyPrimaryBatch(batch)
+		published, ticket, batchErr = c.applyPrimaryBatch(batch)
 	}
 	c.releasePrivateFileWriteBatch(batch)
+	if ticket != 0 {
+		c.durabilityWait.Add(1)
+	}
 	c.writer.Unlock()
+	if ticket != 0 {
+		syncErr := c.journalGroupAwait(ticket)
+		c.durabilityWait.Done()
+		if syncErr != nil {
+			for _, idx := range order {
+				s := group[idx]
+				if s.err == nil {
+					s.published = published || c.Generation() != s.before
+					s.err = syncErr
+				}
+			}
+			return false
+		}
+	}
 
 	if batchErr == nil {
 		prevKey = nil
@@ -778,7 +820,7 @@ func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) {
 			hasPrev = true
 			s.published = true
 		}
-		return
+		return staged > 0
 	}
 	// Poisoned durability error applies to all staged rows cleanly.
 	if published || c.PersistenceError() != nil {
@@ -789,9 +831,10 @@ func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) {
 				s.err = batchErr
 			}
 		}
-		return
+		return false
 	}
 	// Pre-publish failure without poison: isolate per-row so valid siblings commit.
+	allOK := true
 	for _, idx := range order {
 		s := group[idx]
 		if s.err != nil {
@@ -800,5 +843,9 @@ func (c *Table) flushWALRingBatch(group []*walRingSlot, order []int) {
 		_, rErr := c.PutWithTypedColumns(s.key, s.doc, s.typedCols)
 		s.published = rErr == nil || c.Generation() != s.before
 		s.err = rErr
+		if rErr != nil {
+			allOK = false
+		}
 	}
+	return allOK
 }

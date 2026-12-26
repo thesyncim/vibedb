@@ -389,7 +389,7 @@ func (g *CheckpointGroup) addMemberWALBackedLocked(member NamedTable) error {
 	g.log.registerTableLocked(c)
 	c.checkpointGroup.Store(g)
 	// The new member's budget window starts at the add, not at zero.
-	c.walBackedRetiredBaseline.Store(c.reclaimer.Stats().RetiredBytes)
+	c.walBackedRetiredBaseline.Store(c.walBackedRetiredBytes())
 	g.rootVectorSequence = selected.Sequence
 	g.members = nextMembers
 	g.namedMembers = checkpointNamedMembers(nextMembers)

@@ -15,9 +15,11 @@ func (e *SOTAEngine) existsInHotOrColdLocked(pk int64) bool {
 		if _, ok := hf.lookup(pk); ok {
 			return true
 		}
-	} else if snap := e.hot.Snapshot(); snap != nil {
-		if _, ok := snap.LookupInt64PK(pk); ok {
-			return true
+	} else if tbl := e.hot.Load(); tbl != nil {
+		if snap := tbl.Snapshot(); snap != nil {
+			if _, ok := snap.LookupInt64PK(pk); ok {
+				return true
+			}
 		}
 	}
 	if _, _, ok := e.findInColdLocked(pk); ok {
@@ -67,12 +69,14 @@ func (e *SOTAEngine) GetInt64(pk int64, col int) (int64, bool) {
 			}
 			return hf.getInt64(col, rowID)
 		}
-		if snap := e.hot.Snapshot(); snap != nil {
-			rowID, ok := snap.LookupInt64PK(pk)
-			if !ok {
-				return 0, false
+		if tbl := e.hot.Load(); tbl != nil {
+			if snap := tbl.Snapshot(); snap != nil {
+				rowID, ok := snap.LookupInt64PK(pk)
+				if !ok {
+					return 0, false
+				}
+				return snap.GetInt64(col, rowID)
 			}
-			return snap.GetInt64(col, rowID)
 		}
 	}
 	e.mu.RLock()
@@ -87,11 +91,13 @@ func (e *SOTAEngine) GetInt64(pk int64, col int) (int64, bool) {
 		e.mu.RUnlock()
 		return val, v
 	}
-	if snap := e.hot.Snapshot(); snap != nil {
-		if rowID, ok := snap.LookupInt64PK(pk); ok {
-			val, vok := snap.GetInt64(col, rowID)
-			e.mu.RUnlock()
-			return val, vok
+	if tbl := e.hot.Load(); tbl != nil {
+		if snap := tbl.Snapshot(); snap != nil {
+			if rowID, ok := snap.LookupInt64PK(pk); ok {
+				val, vok := snap.GetInt64(col, rowID)
+				e.mu.RUnlock()
+				return val, vok
+			}
 		}
 	}
 	li, ri, ok := e.findInColdLocked(pk)
@@ -118,34 +124,36 @@ func (e *SOTAEngine) GetRowInto(pk int64, dst *SOTARow) bool {
 		e.delta.readRowInto(slot, dst)
 		return true
 	}
-	if snap := e.hot.Snapshot(); snap != nil {
-		if rowID, ok := snap.LookupInt64PK(pk); ok {
-			dst.StrBuf = dst.StrBuf[:0]
-			for c, cs := range e.schema.Cols {
-				switch cs.Kind {
-				case storeio.VPK1Int64:
-					v, vok := snap.GetInt64(c, rowID)
-					dst.Ints[c] = v
-					dst.Valid[c] = vok
-				case storeio.VPK1String:
-					b, vok := snap.GetDictBytes(c, rowID)
-					dst.Valid[c] = vok
-					if vok {
-						off := uint32(len(dst.StrBuf))
-						dst.StrBuf = append(dst.StrBuf, b...)
-						dst.StrOff[c] = off
-						dst.StrLen[c] = uint32(len(b))
-					}
-				default:
-					// Fall back to cold VPK1 leaf for float64/bool (InMemSnapshot omits public float/bool getter).
-					if li, ri, cok := e.findInColdLocked(pk); cok {
-						e.readColdColInto(li, ri, c, cs.Kind, dst)
-					} else {
-						dst.Valid[c] = false
+	if tbl := e.hot.Load(); tbl != nil {
+		if snap := tbl.Snapshot(); snap != nil {
+			if rowID, ok := snap.LookupInt64PK(pk); ok {
+				dst.StrBuf = dst.StrBuf[:0]
+				for c, cs := range e.schema.Cols {
+					switch cs.Kind {
+					case storeio.VPK1Int64:
+						v, vok := snap.GetInt64(c, rowID)
+						dst.Ints[c] = v
+						dst.Valid[c] = vok
+					case storeio.VPK1String:
+						b, vok := snap.GetDictBytes(c, rowID)
+						dst.Valid[c] = vok
+						if vok {
+							off := uint32(len(dst.StrBuf))
+							dst.StrBuf = append(dst.StrBuf, b...)
+							dst.StrOff[c] = off
+							dst.StrLen[c] = uint32(len(b))
+						}
+					default:
+						// Fall back to cold VPK1 leaf for float64/bool (InMemSnapshot omits public float/bool getter).
+						if li, ri, cok := e.findInColdLocked(pk); cok {
+							e.readColdColInto(li, ri, c, cs.Kind, dst)
+						} else {
+							dst.Valid[c] = false
+						}
 					}
 				}
+				return true
 			}
-			return true
 		}
 	}
 	li, ri, ok := e.findInColdLocked(pk)
@@ -197,8 +205,10 @@ func (e *SOTAEngine) FilterSumInt64(filterCol int, lo, hi int64, sumCol int) (co
 		if hf := e.hotFast.Load(); hf != nil {
 			return hf.filterSumInt64(filterCol, lo, hi, sumCol)
 		}
-		if snap := e.hot.Snapshot(); snap != nil {
-			return snap.FilterSumInt64(filterCol, lo, hi, sumCol)
+		if tbl := e.hot.Load(); tbl != nil {
+			if snap := tbl.Snapshot(); snap != nil {
+				return snap.FilterSumInt64(filterCol, lo, hi, sumCol)
+			}
 		}
 	}
 	e.mu.RLock()
@@ -228,32 +238,34 @@ func (e *SOTAEngine) FilterSumInt64(filterCol int, lo, hi int64, sumCol int) (co
 
 	// 2. Scan hot snapshot (if it reflects cold only), otherwise cold VPK1 leaves.
 	// This prevents double-counting delta rows after PublishHot() + subsequent writes.
-	if snap := e.hot.Snapshot(); snap != nil && !e.hotMergedDelta {
-		if !e.delta.hasOverrides {
-			hc, hs := snap.FilterSumInt64(filterCol, lo, hi, sumCol)
-			return count + hc, sum + hs
+	if tbl := e.hot.Load(); tbl != nil && !e.hotMergedDelta {
+		if snap := tbl.Snapshot(); snap != nil {
+			if !e.delta.hasOverrides {
+				hc, hs := snap.FilterSumInt64(filterCol, lo, hi, sumCol)
+				return count + hc, sum + hs
+			}
+			// Exact fallback when uncompacted delta overrides/tombstones overlap hot.
+			st := snap.Stats()
+			for rowID := uint32(0); uint64(rowID) < st.Rows; rowID++ {
+				pk, ok := snap.GetInt64(0, rowID)
+				if !ok {
+					continue
+				}
+				if _, _, tag := e.delta.pkIndex.getAny(pk); tag != 0 {
+					continue // overridden or deleted in delta
+				}
+				fv, fok := snap.GetInt64(filterCol, rowID)
+				if !fok || fv < lo || fv > hi {
+					continue
+				}
+				sv, sok := snap.GetInt64(sumCol, rowID)
+				if sok {
+					count++
+					sum += sv
+				}
+			}
+			return count, sum
 		}
-		// Exact fallback when uncompacted delta overrides/tombstones overlap hot.
-		st := snap.Stats()
-		for rowID := uint32(0); uint64(rowID) < st.Rows; rowID++ {
-			pk, ok := snap.GetInt64(0, rowID)
-			if !ok {
-				continue
-			}
-			if _, _, tag := e.delta.pkIndex.getAny(pk); tag != 0 {
-				continue // overridden or deleted in delta
-			}
-			fv, fok := snap.GetInt64(filterCol, rowID)
-			if !fok || fv < lo || fv > hi {
-				continue
-			}
-			sv, sok := snap.GetInt64(sumCol, rowID)
-			if sok {
-				count++
-				sum += sv
-			}
-		}
-		return count, sum
 	}
 
 	for li := range e.leaves {

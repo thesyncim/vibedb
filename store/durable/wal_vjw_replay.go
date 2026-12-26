@@ -158,6 +158,8 @@ func (e *SOTAEngine) applyDeleteLocked(pk int64, lsn uint64) {
 // MANIFEST.sota with fsync + dirSync, truncates wal.vjw2, removes obsolete
 // leaves, and optionally refreshes the wait-free InMemColumnarTable snapshot.
 func (e *SOTAEngine) Checkpoint() error {
+	e.walMu.Lock()
+	defer e.walMu.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
@@ -298,6 +300,18 @@ func (e *SOTAEngine) Checkpoint() error {
 		return err
 	}
 
+	// MANIFEST.sota is now durable on disk; commit in-memory metadata before
+	// truncating WAL or refreshing the hot snapshot so a later error cannot
+	// leave delta/leaves out of sync with the durable manifest.
+	e.leaves = newLeaves
+	e.coldCount = totalCold
+	e.checkpointLSN = ckptLSN
+	e.delta.reset()
+	e.hotMergedDelta = false
+	// Keep deltaDirty=true until the replacement hot snapshot is published so
+	// wait-free readers never observe a stale pre-checkpoint snapshot.
+	e.deltaDirty.Store(true)
+
 	// Safe to reset/truncate wal.vjw2 now that MANIFEST.sota is durable.
 	if err := e.truncateWALLocked(); err != nil {
 		return err
@@ -308,25 +322,22 @@ func (e *SOTAEngine) Checkpoint() error {
 		_ = os.Remove(e.leafPath(old.meta.seq))
 	}
 
-	e.leaves = newLeaves
-	e.coldCount = totalCold
-	e.checkpointLSN = ckptLSN
-	e.delta.reset()
-	e.hotMergedDelta = false
-	e.deltaDirty.Store(false)
-
 	if e.keepHot {
 		if err := e.publishHotSnapshotFromRowsLocked(rows, false); err != nil {
+			e.hotFast.Store(nil)
 			return err
 		}
 	} else {
 		// Clear hot snapshot if cold-only mode was requested.
 		emptyHot, err := store.NewInMemColumnarTable(toInMemSchema(e.schema))
-		if err == nil {
-			e.hot = emptyHot
+		if err != nil {
+			e.hotFast.Store(nil)
+			return err
 		}
+		e.hot.Store(emptyHot)
 		e.hotFast.Store(nil)
 		e.hasHotRows.Store(false)
+		e.deltaDirty.Store(false)
 	}
 	return nil
 }
@@ -461,7 +472,7 @@ func (e *SOTAEngine) publishHotSnapshotFromRowsLocked(rows []SOTARow, mergedDelt
 			return err
 		}
 	}
-	e.hot = tbl
+	e.hot.Store(tbl)
 	e.hotFast.Store(buildSotaHotFast(e.schema, rows))
 	e.hasHotRows.Store(len(rows) > 0)
 	e.hotMergedDelta = mergedDelta

@@ -645,3 +645,202 @@ func TestWALVJWSOTARowStringLenFastPathBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestWALVJWStrictConcurrentCheckpointCloseRace(t *testing.T) {
+	dir := t.TempDir()
+	schema := testSOTASchema()
+	eng, err := OpenSOTAEngine(SOTAEngineOptions{
+		Dir:         dir,
+		Schema:      schema,
+		SyncMode:    SOTASyncStrict,
+		MaxLeafRows: 128,
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	const writers = 8
+	const perWriter = 60
+	var acknowledged sync.Map // map[int64]bool
+	stop := make(chan struct{})
+
+	var auxWG sync.WaitGroup
+	// Concurrent checkpointer.
+	auxWG.Add(1)
+	go func() {
+		defer auxWG.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if err := eng.Checkpoint(); err != nil && !errors.Is(err, ErrSOTAClosed) {
+					t.Errorf("Checkpoint: %v", err)
+					return
+				}
+			}
+		}
+	}()
+	// Concurrent readers (exercise both wait-free fast path and slow path).
+	for range 2 {
+		auxWG.Add(1)
+		go func() {
+			defer auxWG.Done()
+			var r SOTARow
+			for i := int64(0); ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _ = eng.GetInt64(i%512, 2)
+					_ = eng.GetRowInto(i%512, &r)
+					_, _ = eng.FilterSumInt64(1, 0, 15, 2)
+				}
+			}
+		}()
+	}
+
+	var writeWG sync.WaitGroup
+	for w := range writers {
+		writeWG.Add(1)
+		go func(w int) {
+			defer writeWG.Done()
+			var r SOTARow
+			for i := range perWriter {
+				pk := int64(w*1000 + i + 1)
+				fillTestSOTARow(&r, pk)
+				if _, err := eng.Put(&r); err != nil {
+					t.Errorf("Put(%d): %v", pk, err)
+					return
+				}
+				acknowledged.Store(pk, true)
+				if i%7 == 0 {
+					if _, err := eng.Delete(pk); err != nil {
+						t.Errorf("Delete(%d): %v", pk, err)
+						return
+					}
+					acknowledged.Store(pk, false)
+				}
+			}
+		}(w)
+	}
+	writeWG.Wait()
+	close(stop)
+	auxWG.Wait()
+
+	// Concurrent Close calls while a trailing Put races Close must never panic
+	// or report a data race.
+	var closeWG sync.WaitGroup
+	closeWG.Add(2)
+	go func() {
+		defer closeWG.Done()
+		var r SOTARow
+		fillTestSOTARow(&r, 999999)
+		if _, err := eng.Put(&r); err == nil {
+			acknowledged.Store(int64(999999), true)
+		} else if !errors.Is(err, ErrSOTAClosed) {
+			t.Errorf("trailing Put unexpected error: %v", err)
+		}
+	}()
+	go func() {
+		defer closeWG.Done()
+		if err := eng.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+	closeWG.Wait()
+
+	reopened, err := OpenSOTAEngine(SOTAEngineOptions{
+		Dir:      dir,
+		Schema:   schema,
+		SyncMode: SOTASyncStrict,
+	})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	acknowledged.Range(func(k, v any) bool {
+		pk := k.(int64)
+		wantLive := v.(bool)
+		got, ok := reopened.GetInt64(pk, 2)
+		if wantLive {
+			want := (pk * 37) % 10000
+			if !ok || got != want {
+				t.Errorf("reopened pk=%d got=(%d,%v), want=(%d,true)", pk, got, ok, want)
+			}
+		} else if ok {
+			t.Errorf("reopened deleted pk=%d still present with %d", pk, got)
+		}
+		return true
+	})
+}
+
+func TestWALVJWColdOnlyCheckpointRaceAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	schema := testSOTASchema()
+	eng, err := OpenSOTAEngine(SOTAEngineOptions{
+		Dir:                    dir,
+		Schema:                 schema,
+		SyncMode:               SOTASyncBuffered,
+		KeepHotAfterCheckpoint: false,
+		disableDefaultKeepHot:  true,
+		MaxLeafRows:            64,
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	var r SOTARow
+	for i := int64(1); i <= 150; i++ {
+		fillTestSOTARow(&r, i)
+		if _, err := eng.Put(&r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_, _ = eng.GetInt64(42, 2)
+				_, _ = eng.FilterSumInt64(1, 0, 15, 2)
+			}
+		}
+	}()
+	for range 5 {
+		if err := eng.Checkpoint(); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	if err := eng.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenSOTAEngine(SOTAEngineOptions{
+		Dir:      dir,
+		Schema:   schema,
+		SyncMode: SOTASyncBuffered,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reopened.Close() }()
+	for i := int64(1); i <= 150; i++ {
+		got, ok := reopened.GetInt64(i, 2)
+		want := (i * 37) % 10000
+		if !ok || got != want {
+			t.Fatalf("pk=%d got=(%d,%v), want=(%d,true)", i, got, ok, want)
+		}
+	}
+}

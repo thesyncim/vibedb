@@ -647,8 +647,14 @@ func (c *Table) applyPrimaryMutationGroupLocked(
 	defer combiner.resetGroupCommitPresence()
 
 	stagedCount := 0
+	batchFull := false
 	for _, request := range group {
 		if request.err != nil {
+			continue
+		}
+		if batchFull {
+			request.needsDirect = true
+			needsDirect = true
 			continue
 		}
 		// A typed row was already checked against the schema above.
@@ -671,8 +677,11 @@ func (c *Table) applyPrimaryMutationGroupLocked(
 			if err != nil {
 				if errors.Is(err, ErrBatchTooLarge) {
 					// Caller issued a single-doc Put; never surface batch limits.
+					// Defer this and all later requests so FIFO order (and
+					// same-key visibility) is strictly preserved.
 					request.needsDirect = true
 					needsDirect = true
+					batchFull = true
 				} else {
 					request.err = err
 				}
@@ -691,6 +700,7 @@ func (c *Table) applyPrimaryMutationGroupLocked(
 				if errors.Is(err, ErrBatchTooLarge) {
 					request.needsDirect = true
 					needsDirect = true
+					batchFull = true
 				} else {
 					request.err = err
 				}
@@ -705,6 +715,7 @@ func (c *Table) applyPrimaryMutationGroupLocked(
 				if errors.Is(err, ErrBatchTooLarge) {
 					request.needsDirect = true
 					needsDirect = true
+					batchFull = true
 				} else {
 					request.err = err
 				}
