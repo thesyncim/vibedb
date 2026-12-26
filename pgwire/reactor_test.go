@@ -531,3 +531,69 @@ func TestReactorSoloSpinAndActiveConnsAccounting(t *testing.T) {
 		t.Fatalf("activeConns after close = %d, want 0", got)
 	}
 }
+
+func TestReactorFastConnsAndLazyScratch(t *testing.T) {
+	poller, err := newReactorPoller()
+	if err != nil {
+		t.Fatalf("newReactorPoller: %v", err)
+	}
+	defer poller.close()
+
+	sh := &reactorShard{
+		poller:    poller,
+		connsByFD: make([]*reactorConn, 8),
+		maxFD:     -1,
+	}
+	if sh.rxBuf != nil || sh.txBuf != nil {
+		t.Fatal("expected nil initial scratch slices")
+	}
+	rx := sh.ensureRxBuf()
+	tx := sh.ensureTxBuf()
+	if len(rx) != reactorInitialScratchSize || cap(tx) != reactorInitialScratchSize {
+		t.Fatalf("initial scratch sizes = rx:%d txCap:%d, want %d", len(rx), cap(tx), reactorInitialScratchSize)
+	}
+	sh.growRxBufIfFull(len(rx) - 1)
+	if len(sh.rxBuf) != reactorInitialScratchSize {
+		t.Fatalf("partial read should not grow rxBuf: got %d", len(sh.rxBuf))
+	}
+	sh.growRxBufIfFull(len(rx))
+	if len(sh.rxBuf) != reactorInitialScratchSize*2 {
+		t.Fatalf("full read should double rxBuf: got %d, want %d", len(sh.rxBuf), reactorInitialScratchSize*2)
+	}
+	for len(sh.rxBuf) < reactorScratchSize {
+		sh.growRxBufIfFull(len(sh.rxBuf))
+	}
+	sh.growRxBufIfFull(len(sh.rxBuf))
+	if len(sh.rxBuf) != reactorScratchSize {
+		t.Fatalf("rxBuf exceeded cap: got %d, want %d", len(sh.rxBuf), reactorScratchSize)
+	}
+	sh.saveTxBuf(make([]byte, reactorScratchSize+1))
+	if sh.txBuf != nil {
+		t.Fatalf("oversized txBuf should be released, got cap=%d", cap(sh.txBuf))
+	}
+
+	rc1 := &reactorConn{fd: 3}
+	rc2 := &reactorConn{fd: 5}
+	rc3 := &reactorConn{fd: 7}
+	sh.attachConn(rc1)
+	if sh.fastConns[0] != rc1 || sh.fastConns[1] != nil {
+		t.Fatalf("after rc1 attach: fastConns=%v", sh.fastConns)
+	}
+	sh.attachConn(rc2)
+	if sh.fastConns[0] != rc1 || sh.fastConns[1] != rc2 {
+		t.Fatalf("after rc2 attach: fastConns=%v", sh.fastConns)
+	}
+	sh.attachConn(rc3)
+	if sh.fastConns[0] != nil || sh.fastConns[1] != nil {
+		t.Fatalf("after rc3 attach (>2 conns): fastConns=%v, want empty", sh.fastConns)
+	}
+	sh.detachConn(rc2)
+	if sh.fastConns[0] != rc1 || sh.fastConns[1] != rc3 {
+		t.Fatalf("after rc2 detach (2 conns): fastConns=%v", sh.fastConns)
+	}
+	sh.detachConn(rc1)
+	sh.detachConn(rc3)
+	if sh.fastConns[0] != nil || sh.fastConns[1] != nil {
+		t.Fatalf("after detach all: fastConns=%v, want empty", sh.fastConns)
+	}
+}

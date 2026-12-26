@@ -37,16 +37,18 @@ const (
 )
 
 const (
-	reactorScratchSize      = 64 << 10
-	reactorMaxIdleTickMS    = 100
-	reactorMinIdleTimeout   = 200 * time.Millisecond
-	reactorQueueCap         = 512
-	reactorTimeoutWaitStep  = 100 * time.Millisecond
-	reactorMaxFlatFD        = 65536
-	reactorInitialFlatFD    = 128
-	reactorSoloMaxConns     = 2
-	reactorSoloSpinBudget   = 20 * time.Microsecond
-	reactorSoloSpinCheckMod = 16
+	reactorScratchSize        = 64 << 10
+	reactorInitialScratchSize = 4 << 10
+	reactorMaxIdleTickMS      = 100
+	reactorMinIdleTimeout     = 200 * time.Millisecond
+	reactorQueueCap           = 512
+	reactorTimeoutWaitStep    = 100 * time.Millisecond
+	reactorMaxFlatFD          = 65536
+	reactorInitialFlatFD      = 128
+	reactorSoloMaxConns       = 2
+	reactorSoloSpinBudget     = 80 * time.Microsecond
+	reactorPairSpinBudget     = 40 * time.Microsecond
+	reactorSoloSpinCheckMod   = 16
 )
 
 type reactorTimeoutErr struct{}
@@ -256,11 +258,62 @@ type reactorShard struct {
 	addCh      chan *reactorConn
 	connsByFD  []*reactorConn
 	extra      map[int]*reactorConn
+	fastConns  [reactorSoloMaxConns]*reactorConn
 	connCount  int
 	maxFD      int
 	timedConns int
-	rxBuf      [reactorScratchSize]byte
-	txBuf      [reactorScratchSize]byte
+	rxBuf      []byte
+	txBuf      []byte
+}
+
+func (sh *reactorShard) ensureRxBuf() []byte {
+	if sh.rxBuf == nil {
+		sh.rxBuf = make([]byte, reactorInitialScratchSize)
+	}
+	return sh.rxBuf
+}
+
+func (sh *reactorShard) growRxBufIfFull(rn int) {
+	if rn == len(sh.rxBuf) && len(sh.rxBuf) < reactorScratchSize {
+		next := min(len(sh.rxBuf)*2, reactorScratchSize)
+		sh.rxBuf = make([]byte, next)
+	}
+}
+
+func (sh *reactorShard) ensureTxBuf() []byte {
+	if sh.txBuf == nil {
+		sh.txBuf = make([]byte, 0, reactorInitialScratchSize)
+	}
+	return sh.txBuf[:0]
+}
+
+func (sh *reactorShard) saveTxBuf(out []byte) {
+	if cap(out) <= reactorScratchSize {
+		sh.txBuf = out[:0]
+	} else {
+		sh.txBuf = nil
+	}
+}
+
+func (sh *reactorShard) syncFastConns() {
+	sh.fastConns = [reactorSoloMaxConns]*reactorConn{}
+	if sh.connCount == 0 || sh.connCount > reactorSoloMaxConns {
+		return
+	}
+	idx := 0
+	for fd := 0; fd <= sh.maxFD && idx < reactorSoloMaxConns; fd++ {
+		if rc := sh.connsByFD[fd]; rc != nil {
+			sh.fastConns[idx] = rc
+			idx++
+		}
+	}
+	for _, rc := range sh.extra {
+		if idx >= reactorSoloMaxConns {
+			break
+		}
+		sh.fastConns[idx] = rc
+		idx++
+	}
 }
 
 func (sh *reactorShard) lookupConn(fd int) *reactorConn {
@@ -301,6 +354,7 @@ func (sh *reactorShard) attachConn(rc *reactorConn) {
 		if fd > sh.maxFD {
 			sh.maxFD = fd
 		}
+		sh.syncFastConns()
 		return
 	}
 	if sh.extra == nil {
@@ -313,6 +367,7 @@ func (sh *reactorShard) attachConn(rc *reactorConn) {
 		}
 	}
 	sh.extra[fd] = rc
+	sh.syncFastConns()
 }
 
 func (sh *reactorShard) detachConn(rc *reactorConn) {
@@ -339,6 +394,7 @@ func (sh *reactorShard) detachConn(rc *reactorConn) {
 			}
 		}
 	}
+	sh.syncFastConns()
 	sh.poller.deleteSync(fd, rc.armed)
 	rc.armed = reactorArmNone
 }
@@ -527,26 +583,49 @@ func drainInlineFrames(sess *session, data, out []byte) ([]byte, int) {
 	return out, pos
 }
 
-func (sh *reactorShard) trySoloReadSpin(rc *reactorConn) (data []byte, ok bool, closed bool) {
-	deadline := time.Now().Add(reactorSoloSpinBudget)
+func (sh *reactorShard) tryFastReadSpin() (rc *reactorConn, data []byte, ok bool, closed bool) {
+	n := sh.connCount
+	solo := n == 1 && sh.pool.activeConns.Load() <= reactorSoloMaxConns
+	budget := reactorPairSpinBudget
+	if solo {
+		budget = reactorSoloSpinBudget
+	}
+	rc0 := sh.fastConns[0]
+	rc1 := sh.fastConns[1]
+	rxBuf := sh.ensureRxBuf()
+	deadline := time.Now().Add(budget)
 	for spin := 0; ; spin++ {
 		if spin&reactorSoloSpinCheckMod == 0 {
-			if rc.closed.Load() || sh.pool.closed.Load() ||
-				sh.pool.activeConns.Load() > reactorSoloMaxConns ||
-				len(sh.addCh) > 0 ||
+			if sh.pool.closed.Load() || len(sh.addCh) > 0 ||
 				(spin > 0 && !time.Now().Before(deadline)) {
-				return nil, false, false
+				return nil, nil, false, false
+			}
+			if rc0 != nil && rc0.closed.Load() {
+				return rc0, nil, false, true
+			}
+			if n == 2 && rc1 != nil && rc1.closed.Load() {
+				return rc1, nil, false, true
 			}
 		}
-		rn, rerr := unix.Read(rc.fd, sh.rxBuf[:])
-		if rn > 0 {
-			return sh.rxBuf[:rn], true, false
+		if rc0 != nil && rc0.armed == reactorArmRead && (rc0.rxRing == nil || rc0.rxRing.IsEmpty()) {
+			rn, rerr := unix.Read(rc0.fd, rxBuf)
+			if rn > 0 {
+				sh.growRxBufIfFull(rn)
+				return rc0, rxBuf[:rn], true, false
+			}
+			if rn == 0 || (rerr != unix.EAGAIN && rerr != unix.EWOULDBLOCK && rerr != unix.EINTR) {
+				return rc0, nil, false, true
+			}
 		}
-		if rn == 0 {
-			return nil, false, true
-		}
-		if rerr != unix.EAGAIN && rerr != unix.EWOULDBLOCK && rerr != unix.EINTR {
-			return nil, false, true
+		if n == 2 && rc1 != nil && rc1.armed == reactorArmRead && (rc1.rxRing == nil || rc1.rxRing.IsEmpty()) {
+			rn, rerr := unix.Read(rc1.fd, rxBuf)
+			if rn > 0 {
+				sh.growRxBufIfFull(rn)
+				return rc1, rxBuf[:rn], true, false
+			}
+			if rn == 0 || (rerr != unix.EAGAIN && rerr != unix.EWOULDBLOCK && rerr != unix.EINTR) {
+				return rc1, nil, false, true
+			}
 		}
 	}
 }
@@ -554,32 +633,32 @@ func (sh *reactorShard) trySoloReadSpin(rc *reactorConn) (data []byte, ok bool, 
 func (sh *reactorShard) run() {
 	defer sh.pool.wg.Done()
 	defer sh.poller.close()
-	var lastReadRC *reactorConn
+	spinReady := false
 	for {
 		sh.drainAddCh()
 		if sh.pool.closed.Load() {
-			lastReadRC = nil
+			spinReady = false
 			sh.closeAllConns()
 			sh.drainAddCh()
 			if sh.connCount == 0 {
 				return
 			}
 		}
-		if lastReadRC != nil && sh.connCount == 1 && sh.pool.activeConns.Load() <= reactorSoloMaxConns && len(sh.addCh) == 0 {
-			rc := lastReadRC
-			if data, ok, eof := sh.trySoloReadSpin(rc); eof {
-				lastReadRC = nil
-				sh.detachConn(rc)
-				go rc.finalize()
-				continue
-			} else if ok {
-				if sh.processReadData(rc, data) {
-					continue
+		if spinReady && sh.connCount > 0 && sh.connCount <= reactorSoloMaxConns && len(sh.addCh) == 0 {
+			rc, data, ok, eof := sh.tryFastReadSpin()
+			if eof {
+				spinReady = false
+				if rc != nil {
+					sh.detachConn(rc)
+					go rc.finalize()
 				}
-				lastReadRC = nil
 				continue
 			}
-			lastReadRC = nil
+			if ok {
+				spinReady = sh.processReadData(rc, data)
+				continue
+			}
+			spinReady = false
 		}
 		var n int
 		var err error
@@ -589,7 +668,7 @@ func (sh *reactorShard) run() {
 			sh.closeAllConns()
 			return
 		}
-		lastReadRC = nil
+		spinReady = false
 		for i := range n {
 			fd, kind := sh.poller.eventAt(i)
 			if kind == reactorEventWake {
@@ -607,8 +686,8 @@ func (sh *reactorShard) run() {
 			if kind == reactorEventWrite {
 				sh.handleWrite(rc)
 			} else if kind == reactorEventRead {
-				if sh.handleRead(rc) && n == 1 {
-					lastReadRC = rc
+				if sh.handleRead(rc) {
+					spinReady = true
 				}
 			}
 		}
@@ -661,19 +740,24 @@ func (sh *reactorShard) handleWrite(rc *reactorConn) {
 }
 
 func (sh *reactorShard) handleRead(rc *reactorConn) bool {
+	rxBuf := sh.ensureRxBuf()
 	var data []byte
 	if rc.rxRing != nil && !rc.rxRing.IsEmpty() {
-		rn, rerr := unix.Read(rc.fd, sh.rxBuf[:])
+		rn, rerr := unix.Read(rc.fd, rxBuf)
 		if rn > 0 {
-			rc.rxRing.Write(sh.rxBuf[:rn])
+			rc.rxRing.Write(rxBuf[:rn])
+			sh.growRxBufIfFull(rn)
 		} else if rn == 0 || (rerr != nil && rerr != unix.EAGAIN && rerr != unix.EWOULDBLOCK && rerr != unix.EINTR) {
 			sh.detachConn(rc)
 			go rc.finalize()
 			return false
 		}
 		data = rc.rxRing.DrainInto(sh.rxBuf[:0])
+		if cap(data) <= reactorScratchSize {
+			sh.rxBuf = data[:cap(data)]
+		}
 	} else {
-		rn, rerr := unix.Read(rc.fd, sh.rxBuf[:])
+		rn, rerr := unix.Read(rc.fd, rxBuf)
 		if rn == 0 {
 			sh.detachConn(rc)
 			go rc.finalize()
@@ -688,7 +772,8 @@ func (sh *reactorShard) handleRead(rc *reactorConn) bool {
 			go rc.finalize()
 			return false
 		}
-		data = sh.rxBuf[:rn]
+		data = rxBuf[:rn]
+		sh.growRxBufIfFull(rn)
 	}
 	return sh.processReadData(rc, data)
 }
@@ -700,7 +785,8 @@ func (sh *reactorShard) processReadData(rc *reactorConn, data []byte) bool {
 
 	// Fast inline path: drain single or back-to-back pipelined requests
 	// straight into sh.txBuf (supports both VDB1 native binary and PGv3).
-	out, pos := drainInlineFrames(rc.sess, data, sh.txBuf[:0])
+	out, pos := drainInlineFrames(rc.sess, data, sh.ensureTxBuf())
+	defer sh.saveTxBuf(out)
 
 	if len(out) > 0 {
 		wn, werr := unix.Write(rc.fd, out)
@@ -884,12 +970,12 @@ func (sh *reactorShard) trySimpleQueryDirect(rc *reactorConn, sess *session, dat
 //   - (false, false): connection EOF/error/closed; caller must finalize rc.
 //   - (true, true):   return rc to the reactor shard and exit the worker.
 //   - (false, true):  next request is ready on rc; continue on this worker.
-func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probeInline bool) (toReactor, alive bool) {
+func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probeInline bool) (toReactor, alive, keepProbe bool) {
 	var rxBuf [reactorStickyProbeCap]byte
 	didDML := false
 	for {
 		if rc.closed.Load() || sh.pool.closed.Load() || sess.notifyPending.Load() {
-			return true, true
+			return true, true, false
 		}
 		var rn int
 		var rerr error
@@ -899,7 +985,7 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 			for spin := 0; ; spin++ {
 				if spin&reactorSoloSpinCheckMod == 0 {
 					if rc.closed.Load() || sh.pool.closed.Load() || sess.notifyPending.Load() {
-						return true, true
+						return true, true, false
 					}
 					if sh.pool.activeConns.Load() > reactorSoloMaxConns || (spin > 0 && !time.Now().Before(deadline)) {
 						break
@@ -915,7 +1001,7 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 		if !gotRead {
 			w, err := rc.waiter()
 			if err != nil {
-				return true, true
+				return true, true, false
 			}
 			now := time.Now()
 			until := w.readUntil
@@ -925,7 +1011,7 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 			if rc.idleDeadlineNS != 0 {
 				idle := time.Unix(0, rc.idleDeadlineNS)
 				if !idle.After(now) {
-					return true, true
+					return true, true, false
 				}
 				if idle.Before(until) {
 					until = idle
@@ -933,20 +1019,20 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 			}
 			rn, rerr = w.Read(rxBuf[:], until)
 			if rerr == os.ErrDeadlineExceeded || rc.closed.Load() || sh.pool.closed.Load() {
-				return true, true
+				return true, true, false
 			}
 			if rerr != nil {
-				return false, false
+				return false, false, false
 			}
 		}
 		if rn == 0 {
-			return false, false
+			return false, false, false
 		}
 		if rn < 0 {
 			if rerr == unix.EAGAIN || rerr == unix.EWOULDBLOCK || rerr == unix.EINTR {
 				continue
 			}
-			return false, false
+			return false, false, false
 		}
 		if sess.idleSessionTimeout > 0 {
 			rc.idleDeadlineNS = time.Now().Add(sess.idleSessionTimeout).UnixNano()
@@ -956,12 +1042,12 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 			if probeInline && !didDML {
 				toReactor, alive, hit := tryStickyReadInline(rc, sess, data)
 				if hit {
-					return toReactor, alive
+					return toReactor, alive, false
 				}
 			}
 			consumed, ok, alive := sess.tryInlineDML(data, rc)
 			if !alive {
-				return false, false
+				return false, false, false
 			}
 			if ok {
 				if consumed == len(data) {
@@ -972,25 +1058,26 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 					rc.rxRing = new(reactorRing)
 				}
 				rc.rxRing.Write(data[consumed:])
-				return false, true
+				return false, true, false
 			}
 		}
 		if len(data) >= 6 && data[0] == msgQuery {
 			if stayInline, ok, alive := sh.trySimpleQueryDirect(rc, sess, data); ok {
 				if !alive {
-					return false, false
+					return false, false, false
 				}
 				if stayInline {
 					continue
 				}
-				return false, true
+				return false, true, false
 			}
 		}
+		keep := !didDML && (data[0] == msgParse || data[0] == msgDescribe || data[0] == msgClose)
 		if rc.rxRing == nil {
 			rc.rxRing = new(reactorRing)
 		}
 		rc.rxRing.Write(data)
-		return false, true
+		return false, true, keep
 	}
 }
 
@@ -1037,13 +1124,17 @@ func (sh *reactorShard) runWorker(rc *reactorConn, initial []byte, expired bool)
 				rc.idleDeadlineNS = 0
 			}
 			probeInline := missStreak == 0 || missStreak%reactorStickyRecheck == 0
-			toReactor, alive := sh.stickyWaitOrInline(rc, sess, probeInline)
+			toReactor, alive, keepProbe := sh.stickyWaitOrInline(rc, sess, probeInline)
 			if !alive {
 				rc.finalize()
 				return
 			}
 			if !toReactor {
-				missStreak++
+				if keepProbe {
+					missStreak = 0
+				} else {
+					missStreak++
+				}
 				continue
 			}
 			rc.endWait()
