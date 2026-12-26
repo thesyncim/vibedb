@@ -211,6 +211,9 @@ func (c *listCursor) windowMaxUpper(wStart, wEnd uint32) float32 {
 			return 0
 		}
 	}
+	if c.curBlockMaxDoc >= wEnd-1 {
+		return c.qVal * c.pl.blockMaxW[c.blkIdx]
+	}
 	bMaxW := c.pl.blockMaxW
 	bMaxDoc := c.pl.blockMaxDoc
 	ids := c.pl.docIDs
@@ -980,10 +983,15 @@ func searchCursorsInto(
 		nActive := len(actIdx)
 		if len(heap) == k && pruneThresh > 0 {
 			var winEssMax float32
+			pruned := true
 			for i := winNonEss; i < T; i++ {
 				winEssMax += cursors[i].windowMaxUpper(wStart, wEnd)
+				if winEssMax+winNonEssMax > pruneThresh {
+					pruned = false
+					break
+				}
 			}
-			if winEssMax+winNonEssMax <= pruneThresh {
+			if pruned {
 				for i := winNonEss; i < T; i++ {
 					cursors[i].advanceGE(wEnd)
 				}
@@ -1032,7 +1040,7 @@ func searchCursorsInto(
 				m := chunkMaxes[cIdx]
 				if m > 0 {
 					base := cIdx << 4
-					chunk := scores[base : base+16]
+					chunk := scores[base : base+16 : base+16]
 					if m >= liveCut {
 						for j := 0; j < 16; j++ {
 							s := chunk[j]
@@ -1066,7 +1074,7 @@ func searchCursorsInto(
 							}
 						}
 					}
-					clear(chunk)
+					*(*[16]float32)(chunk) = [16]float32{}
 				}
 			}
 			for i := numChunks << 4; i < winLen; i++ {

@@ -12,8 +12,10 @@ func AccumulatePageRank(ctx context.Context, base *Reader, delta *DeltaOverlay, 
 		outOffsets := base.outOffsets
 		outEdges := base.outEdges
 		nodeCount := base.header.NodeCount
+		typeOnly := f.HasType && !f.HasMaxFromDay && f.MinConfidence == 0
+		var targetBuf [64]uint32
 		for i, mass := range rank {
-			if i%1024 == 0 && ctx.Err() != nil {
+			if i&1023 == 0 && ctx.Err() != nil {
 				return 0, ctx.Err()
 			}
 			if mass == 0 {
@@ -24,7 +26,8 @@ func AccumulatePageRank(ctx context.Context, base *Reader, delta *DeltaOverlay, 
 				dangling += mass
 				continue
 			}
-			edges := outEdges[outOffsets[u]:outOffsets[u+1]]
+			off := outOffsets[u : u+2]
+			edges := outEdges[off[0]:off[1]]
 			if !filtered {
 				degree := len(edges)
 				if degree == 0 {
@@ -32,21 +35,76 @@ func AccumulatePageRank(ctx context.Context, base *Reader, delta *DeltaOverlay, 
 					continue
 				}
 				share := mass / float64(degree)
-				for j := range edges {
-					if j%4096 == 4095 && ctx.Err() != nil {
+				if degree <= 4096 {
+					for j := range edges {
+						next[edges[j].Target] += share
+					}
+					continue
+				}
+				for start := 0; start < degree; start += 4096 {
+					end := start + 4096
+					if end > degree {
+						end = degree
+					}
+					for j := start; j < end; j++ {
+						next[edges[j].Target] += share
+					}
+					if end < degree && ctx.Err() != nil {
 						return 0, ctx.Err()
 					}
-					next[edges[j].Target] += share
+				}
+				continue
+			}
+			if len(edges) <= len(targetBuf) {
+				degree := 0
+				if typeOnly {
+					ft := f.Type
+					for j := range edges {
+						if edges[j].Type == ft {
+							targetBuf[degree] = edges[j].Target
+							degree++
+						}
+					}
+				} else {
+					for j := range edges {
+						if f.Matches(edges[j]) {
+							targetBuf[degree] = edges[j].Target
+							degree++
+						}
+					}
+				}
+				if degree == 0 {
+					dangling += mass
+					continue
+				}
+				share := mass / float64(degree)
+				for _, t := range targetBuf[:degree] {
+					next[t] += share
 				}
 				continue
 			}
 			degree := 0
-			for j := range edges {
-				if j%4096 == 4095 && ctx.Err() != nil {
-					return 0, ctx.Err()
+			for start := 0; start < len(edges); start += 4096 {
+				end := start + 4096
+				if end > len(edges) {
+					end = len(edges)
 				}
-				if f.Matches(edges[j]) {
-					degree++
+				if typeOnly {
+					ft := f.Type
+					for j := start; j < end; j++ {
+						if edges[j].Type == ft {
+							degree++
+						}
+					}
+				} else {
+					for j := start; j < end; j++ {
+						if f.Matches(edges[j]) {
+							degree++
+						}
+					}
+				}
+				if end < len(edges) && ctx.Err() != nil {
+					return 0, ctx.Err()
 				}
 			}
 			if degree == 0 {
@@ -54,12 +112,27 @@ func AccumulatePageRank(ctx context.Context, base *Reader, delta *DeltaOverlay, 
 				continue
 			}
 			share := mass / float64(degree)
-			for j := range edges {
-				if j%4096 == 4095 && ctx.Err() != nil {
-					return 0, ctx.Err()
+			for start := 0; start < len(edges); start += 4096 {
+				end := start + 4096
+				if end > len(edges) {
+					end = len(edges)
 				}
-				if f.Matches(edges[j]) {
-					next[edges[j].Target] += share
+				if typeOnly {
+					ft := f.Type
+					for j := start; j < end; j++ {
+						if edges[j].Type == ft {
+							next[edges[j].Target] += share
+						}
+					}
+				} else {
+					for j := start; j < end; j++ {
+						if f.Matches(edges[j]) {
+							next[edges[j].Target] += share
+						}
+					}
+				}
+				if end < len(edges) && ctx.Err() != nil {
+					return 0, ctx.Err()
 				}
 			}
 		}

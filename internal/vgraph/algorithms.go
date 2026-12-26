@@ -933,6 +933,94 @@ func stronglyConnectedComponentsInto(
 	next := uint32(1)
 
 	sealed := delta == nil && base != nil && len(base.outOffsets) > 0
+	if sealed && filterZero {
+		outOffsets := base.outOffsets
+		outEdges := base.outEdges
+		limit := min(n, base.header.NodeCount)
+		for root := range n {
+			if index[root] != 0 {
+				continue
+			}
+			index[root] = next
+			low[root] = next
+			next++
+			stack[sp] = root
+			sp++
+			var rootCur uint64
+			if root < limit {
+				rootCur = outOffsets[root]
+			}
+			frames = append(frames, componentFrame{node: root, cursor: rootCur})
+			for len(frames) > 0 {
+				top := len(frames) - 1
+				u := frames[top].node
+				cur := frames[top].cursor
+				lowU := low[u]
+				pushed := false
+				if u < limit {
+					end := outOffsets[u+1]
+					for cur < end {
+						v := outEdges[cur].Target
+						cur++
+						if v >= n {
+							continue
+						}
+						iv := index[v]
+						if iv == 0 {
+							low[u] = lowU
+							frames[top].cursor = cur
+							index[v] = next
+							low[v] = next
+							next++
+							stack[sp] = v
+							sp++
+							var vCur uint64
+							if v < limit {
+								vCur = outOffsets[v]
+							}
+							frames = append(frames, componentFrame{node: v, cursor: vCur})
+							pushed = true
+							break
+						}
+						if iv < lowU {
+							lowU = iv
+						}
+					}
+					if !pushed {
+						low[u] = lowU
+					}
+				}
+				if pushed {
+					continue
+				}
+				frames = frames[:top]
+				if top > 0 {
+					if parent := frames[top-1].node; low[u] < low[parent] {
+						low[parent] = low[u]
+					}
+				}
+				if low[u] == index[u] {
+					start := len(members)
+					for {
+						sp--
+						w := stack[sp]
+						index[w] = math.MaxUint32
+						members = append(members, w)
+						if w == u {
+							break
+						}
+					}
+					if len(members)-start > 1 {
+						slices.Sort(members[start:])
+					}
+					offsets = append(offsets, uint32(len(members)-m0))
+				}
+			}
+		}
+		scratch.frames = frames[:0]
+		return members, offsets
+	}
+
 	var outOffsets []uint64
 	var outEdges []CSREdge
 	if sealed {
@@ -1093,12 +1181,18 @@ func weaklyConnectedComponentsInto(
 		outEdges := base.outEdges
 		limit := min(n, base.header.NodeCount)
 		if filterZero {
+			start := outOffsets[0]
 			for u := range limit {
+				end := outOffsets[u+1]
+				if start == end {
+					continue
+				}
+				edges := outEdges[start:end]
+				start = end
 				ru := find(u)
-				edges := outEdges[outOffsets[u]:outOffsets[u+1]]
 				for i := range edges {
 					v := edges[i].Target
-					if v >= n || v == u {
+					if v >= n || v == u || parent[v] == ru {
 						continue
 					}
 					rv := find(v)

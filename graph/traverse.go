@@ -1,6 +1,10 @@
 package graph
 
-import "github.com/thesyncim/vibedb/internal/vgraph"
+import (
+	"slices"
+
+	"github.com/thesyncim/vibedb/internal/vgraph"
+)
 
 // Direction selects adjacency traversal orientation.
 type Direction uint8
@@ -812,8 +816,18 @@ func (r *VGraphReader) WeaklyConnectedComponentsInto(
 }
 
 func appendNodeIDs(dst []NodeID, ids []uint32) []NodeID {
-	for _, id := range ids {
-		dst = append(dst, NodeID(id))
+	n := len(ids)
+	if n == 0 {
+		return dst
+	}
+	start := len(dst)
+	if cap(dst)-start < n {
+		dst = slices.Grow(dst, n)
+	}
+	dst = dst[:start+n]
+	out := dst[start:]
+	for i, id := range ids {
+		out[i] = NodeID(id)
 	}
 	return dst
 }

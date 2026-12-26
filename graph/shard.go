@@ -215,13 +215,7 @@ func (s *TraversalShard) Expand(q *Expansion, p *ExpansionPage) error {
 			skip = 0
 			take := min(len(row), budget)
 			if !q.Details && q.Filter == (EdgeFilter{}) {
-				if take >= 32 {
-					p.IDs = appendTargets(p.IDs, row[:take])
-				} else {
-					for _, e := range row[:take] {
-						p.IDs = append(p.IDs, NodeID(e.Target))
-					}
-				}
+				p.IDs = appendTargets(p.IDs, row[:take])
 			} else {
 				for _, e := range row[:take] {
 					if !q.Filter.Matches(fromVGraphEdge(e)) {

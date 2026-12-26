@@ -453,6 +453,69 @@ func TraversePinnedInto[T ~uint32](
 		dst = append(dst, T(s))
 	}
 
+	// Fast path: sealed CSR, single direction, unfiltered.
+	if delta == nil && base != nil && filterZero && (dir == DirOut || dir == DirIn) {
+		var offsets []uint64
+		var edgesAll []CSREdge
+		if dir == DirOut {
+			offsets = base.outOffsets
+			edgesAll = base.outEdges
+		} else {
+			offsets = base.inOffsets
+			edgesAll = base.inEdges
+		}
+		if len(offsets) == 0 {
+			return dst
+		}
+		baseNodeCount := base.header.NodeCount
+		vis := visited[:n]
+		if cap(dst)-len(dst) >= int(n) {
+			w := len(dst)
+			buf := dst[:cap(dst)]
+			for hop := 0; hop < maxHops && head < w; hop++ {
+				levelEnd := w
+				for head < levelEnd {
+					u := uint32(buf[head])
+					head++
+					if u >= baseNodeCount {
+						continue
+					}
+					off := offsets[u : u+2]
+					edges := edgesAll[off[0]:off[1]]
+					for i := range edges {
+						v := edges[i].Target
+						if vis[v] != epoch {
+							vis[v] = epoch
+							buf[w] = T(v)
+							w++
+						}
+					}
+				}
+			}
+			return buf[:w]
+		}
+		for hop := 0; hop < maxHops && head < len(dst); hop++ {
+			levelEnd := len(dst)
+			for head < levelEnd {
+				u := uint32(dst[head])
+				head++
+				if u >= baseNodeCount {
+					continue
+				}
+				off := offsets[u : u+2]
+				edges := edgesAll[off[0]:off[1]]
+				for i := range edges {
+					v := edges[i].Target
+					if vis[v] != epoch {
+						vis[v] = epoch
+						dst = append(dst, T(v))
+					}
+				}
+			}
+		}
+		return dst
+	}
+
 	for hop := 0; hop < maxHops && head < len(dst); hop++ {
 		levelEnd := len(dst)
 		for head < levelEnd {
