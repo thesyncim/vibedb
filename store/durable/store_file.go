@@ -370,6 +370,9 @@ type tableWriteLane struct {
 	indexedTailScratch         *indexedTailScratch
 	foldProbe                  foldBaseProbe
 	ramSplitLeafScratch        []storeio.SegmentedTabletRouterLeaf
+	runKeyScratch              []byte
+	waitingLeaves              []primaryWaitingLeaf // reused by the writer
+	runCuts                    []runCut             // reusable
 	// primaryTailFallbackOnce suppresses one retry of the volatile-tail lane
 	// after its bounded admission declines, so the checkpoint-group pressure
 	// retry can use the established structural path instead of repeating the

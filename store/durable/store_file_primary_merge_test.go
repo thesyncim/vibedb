@@ -58,9 +58,8 @@ func TestFileStoreInlineSiblingLeafMergeOnUnderfillAndCrashReopen(t *testing.T) 
 		t.Fatalf("initial Flush: %v", err)
 	}
 
-	splitsBefore := collection.Stats().PrimaryLeafSplits
-	if splitsBefore < 4 {
-		t.Fatalf("expected multiple leaf splits before delete, got %d", splitsBefore)
+	if leaves := collection.primaryRouter.Load().Len(); leaves < 5 {
+		t.Fatalf("expected several leaves before delete, got %d", leaves)
 	}
 
 	// Delete 98% of keys across all leaves, leaving each leaf non-empty (~4 rows,

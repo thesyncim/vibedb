@@ -31,7 +31,8 @@ const (
 	// distinct-bucket limit. Open addressing therefore gives the mutation and
 	// scan lanes a bounded, allocation-free bucket lookup without the previous
 	// record-window rescans (including the quadratic distinct-bucket census).
-	primaryUnifiedOverlayBucketTable = 2048
+	primaryUnifiedOverlayBucketTable = 16384
+	primaryUnifiedOverlayLeaves      = 8192
 	primaryUnifiedOverlayMax         = 8 << 20
 
 	primaryUnifiedOverlayPut    = 1
@@ -210,11 +211,14 @@ type primaryUnifiedOverlay struct {
 	// writer. Publish the immutable slice header before any bucket head.
 	directoryReady atomic.Bool
 	buckets        []primaryUnifiedOverlayBucket
+	// bucketsUsed has a bit for every place in buckets that got a head since the
+	// last full recycle, so that a visit of the waiting leaves costs what they
+	// are and not what the directory could hold.
+	bucketsUsed []atomic.Uint64
 
-	// runs[:runCount] are the leaves whose waiting rows may need more than one
-	// leaf each. The next fold cuts them before it folds the rest.
-	runs     [maxRuns]storeio.BucketID
-	runCount int
+	// runs are the leaves whose waiting rows may need more than one leaf each.
+	// The next fold cuts them before it folds the rest.
+	runs waitingRuns
 
 	// Writer-owned RAM-only split tracking for sync-journal multi-bucket
 	// overlay bursts. Flushed to disk before any checkpoint/snapshot/close.
@@ -436,7 +440,8 @@ func (o *primaryUnifiedOverlay) ensureBacking() {
 		// Keep standalone overlays and a failed optional mapping on the heap.
 		const headsAt = primaryUnifiedOverlayRecords * primaryUnifiedOverlayRecordBytes
 		const bucketsAt = headsAt + primaryUnifiedOverlayTable*int(unsafe.Sizeof(atomic.Uint32{}))
-		const arenaAt = bucketsAt + primaryUnifiedOverlayBucketTable*int(unsafe.Sizeof(primaryUnifiedOverlayBucket{}))
+		const usedAt = bucketsAt + primaryUnifiedOverlayBucketTable*int(unsafe.Sizeof(primaryUnifiedOverlayBucket{}))
+		const arenaAt = usedAt + primaryUnifiedOverlayBucketTable/8
 		if o.tableOwned && o.backingBytes <= int(^uint(0)>>1)-arenaAt {
 			if block, err := storemem.Allocate(arenaAt + o.backingBytes); err == nil {
 				data := block.Bytes()
@@ -444,6 +449,7 @@ func (o *primaryUnifiedOverlay) ensureBacking() {
 				o.records = unsafe.Slice((*primaryUnifiedOverlayRecord)(unsafe.Pointer(&data[0])), primaryUnifiedOverlayRecords)
 				o.heads = unsafe.Slice((*atomic.Uint32)(unsafe.Pointer(&data[headsAt])), primaryUnifiedOverlayTable)
 				o.buckets = unsafe.Slice((*primaryUnifiedOverlayBucket)(unsafe.Pointer(&data[bucketsAt])), primaryUnifiedOverlayBucketTable)
+				o.bucketsUsed = unsafe.Slice((*atomic.Uint64)(unsafe.Pointer(&data[usedAt])), primaryUnifiedOverlayBucketTable/64)
 				o.arena = data[arenaAt:]
 				o.directoryReady.Store(true)
 				return
@@ -452,6 +458,7 @@ func (o *primaryUnifiedOverlay) ensureBacking() {
 		o.records = make([]primaryUnifiedOverlayRecord, primaryUnifiedOverlayRecords)
 		o.heads = make([]atomic.Uint32, primaryUnifiedOverlayTable)
 		o.buckets = make([]primaryUnifiedOverlayBucket, primaryUnifiedOverlayBucketTable)
+		o.bucketsUsed = make([]atomic.Uint64, primaryUnifiedOverlayBucketTable/64)
 		o.arena = make([]byte, o.backingBytes)
 		o.directoryReady.Store(true)
 	})
@@ -463,7 +470,7 @@ func (o *primaryUnifiedOverlay) releaseBacking() error {
 	}
 	block := o.block
 	o.directoryReady.Store(false)
-	o.buckets = nil
+	o.buckets, o.bucketsUsed = nil, nil
 	o.records, o.heads, o.arena, o.block = nil, nil, nil, nil
 	return block.Close()
 }
@@ -587,6 +594,34 @@ func primaryUnifiedOverlayBucketHash(bucket storeio.BucketID) uint32 {
 // bucketSlot returns the matching directory slot, or the first empty slot.
 // Entries are never deleted individually: markFolded clears the whole table,
 // so encountering an empty slot proves the bucket is absent.
+// usedBuckets visits the places of the directory that got a head since the last
+// full recycle.
+func (o *primaryUnifiedOverlay) usedBuckets(yield func(slot int) bool) {
+	for i := range o.bucketsUsed {
+		for word := o.bucketsUsed[i].Load(); word != 0; word &= word - 1 {
+			if !yield(i<<6 + bits.TrailingZeros64(word)) {
+				return
+			}
+		}
+	}
+}
+
+// setBucketHead publishes the newest record of a leaf.
+func (o *primaryUnifiedOverlay) setBucketHead(slot, head uint32) {
+	if used, bit := &o.bucketsUsed[slot>>6], uint64(1)<<(slot&63); used.Load()&bit == 0 {
+		used.Or(bit)
+	}
+	o.buckets[slot].head.Store(head)
+}
+
+// leafLimit is how many leaves may wait for one checkpoint.
+func (o *primaryUnifiedOverlay) leafLimit() uint32 {
+	if o.inParts {
+		return primaryUnifiedOverlayLeaves
+	}
+	return o.bucketLimit
+}
+
 func (o *primaryUnifiedOverlay) bucketSlot(
 	bucket storeio.BucketID,
 ) (slot uint32, found bool) {

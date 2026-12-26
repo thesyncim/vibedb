@@ -64,11 +64,47 @@ func MergeCompactPrimaryStripe(
 	maxRows int,
 	builder *UnifiedPrimaryLeafBuilder,
 ) (page []byte, rows int, err error) {
+	return mergeCompactPrimaryStripe(dst, header, base, changes, 0, math.MaxInt, maxRows, builder)
+}
+
+// MergeCompactPrimaryStripePart is MergeCompactPrimaryStripe for a leaf that
+// is cut: it encodes only the rows from up to to of those that the merge
+// leaves.
+func MergeCompactPrimaryStripePart(
+	dst []byte,
+	header CommonPrimaryLeafHeader,
+	base *CompactPrimaryStripeView,
+	changes []CompactPrimaryChange,
+	from, to int,
+	builder *UnifiedPrimaryLeafBuilder,
+) (page []byte, rows int, err error) {
+	return mergeCompactPrimaryStripe(dst, header, base, changes, from, to, CompactPrimaryStripeMaxRows, builder)
+}
+
+// MoveCompactPrimaryStripe copies the leaf of page to dst under another
+// header.
+func MoveCompactPrimaryStripe(dst []byte, header CommonPrimaryLeafHeader, page []byte) ([]byte, error) {
+	_, payload, err := OpenPage(page)
+	if err != nil {
+		return nil, err
+	}
+	header.PageSize = uint32(len(page))
+	return encodeCompactPrimaryStripePayload(dst, header, payload)
+}
+
+func mergeCompactPrimaryStripe(
+	dst []byte,
+	header CommonPrimaryLeafHeader,
+	base *CompactPrimaryStripeView,
+	changes []CompactPrimaryChange,
+	from, to, maxRows int,
+	builder *UnifiedPrimaryLeafBuilder,
+) (page []byte, rows int, err error) {
 	if !CanMergeCompactPrimaryStripe(base, builder) {
 		return nil, 0, fmt.Errorf("%w: compact merge input", ErrInvalidWrite)
 	}
 	defer func() { builder.merge.columns, builder.merge.from = builder.merge.columns[:0], nil }()
-	if err := builder.loadMerge(base, header, changes, maxRows); err != nil {
+	if err := builder.loadMerge(base, header, changes, from, to, maxRows); err != nil {
 		return nil, len(builder.merge.source), err
 	}
 	rows = len(builder.records)
@@ -81,13 +117,20 @@ func MergeCompactPrimaryStripe(
 }
 
 // loadMerge fills the builder with the rows of base after changes, as extract
-// would from their documents.
+// would from their documents, and keeps those from up to to.
 func (b *UnifiedPrimaryLeafBuilder) loadMerge(
-	base *CompactPrimaryStripeView, header CommonPrimaryLeafHeader, changes []CompactPrimaryChange, maxRows int,
+	base *CompactPrimaryStripeView, header CommonPrimaryLeafHeader, changes []CompactPrimaryChange, from, to, maxRows int,
 ) error {
 	m := &b.merge
 	if err := m.order(base, changes); err != nil {
 		return err
+	}
+	if to = min(to, len(m.source)); from >= to && from != 0 {
+		return fmt.Errorf("%w: compact merge part", ErrInvalidWrite)
+	} else if to-from != len(m.source) {
+		m.replaces = false
+		m.source = m.source[:copy(m.source, m.source[from:to])]
+		m.records = m.records[:copy(m.records, m.records[from:to])]
 	}
 	if len(m.source) > min(maxRows, CompactPrimaryStripeMaxRows) {
 		return ErrCommonPrimaryLeafFull

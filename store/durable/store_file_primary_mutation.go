@@ -721,6 +721,11 @@ func (c *Table) ensureSyncJournalMutationRoomLocked(
 	if c.journal.Fits(c.options.MaxKeyBytes, valueBytes) {
 		return false, nil
 	}
+	if grown, err := c.growJournalWindowLocked(recordBytes); err != nil {
+		return false, err
+	} else if grown && c.journal.Fits(c.options.MaxKeyBytes, valueBytes) {
+		return false, nil
+	}
 	if err := c.checkpointBufferedLocked(); err != nil {
 		return false, err
 	}
@@ -791,8 +796,15 @@ func (c *Table) useSyncPointCut() bool {
 // pressure, including the need to grow the journal, rejoins the ordinary
 // checkpoint path. The borrowed view cannot escape to an installed state.
 func (c *Table) mutateOnSyncCut(key, src []byte, canonicalReady, deleting bool) (bool, bool, error) {
-	if !c.useSyncPointCut() || !c.journal.Fits(c.options.MaxKeyBytes, max(c.options.InlineValueBytes, len(src))) {
+	if !c.useSyncPointCut() {
 		return false, false, nil
+	}
+	if valueBytes := max(c.options.InlineValueBytes, len(src)); !c.journal.Fits(c.options.MaxKeyBytes, valueBytes) {
+		recordBytes := storeio.RecoveryRecordPaddedSize(c.journal.Header().SectorSize, c.options.MaxKeyBytes, valueBytes)
+		if grown, err := c.growJournalWindowLocked(recordBytes); !grown || err != nil ||
+			!c.journal.Fits(c.options.MaxKeyBytes, valueBytes) {
+			return false, false, err
+		}
 	}
 	view, ok := c.writerLogicalView()
 	if !ok || view.state == nil {

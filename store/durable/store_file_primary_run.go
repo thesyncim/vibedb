@@ -18,17 +18,31 @@ import (
 const runBatchRowsPerLeaf = storeio.CompactPrimaryStripeMaxRows / 4
 
 const (
-	// maxRuns bounds the leaves that a fold may have to cut.
-	maxRuns = 8
-	// runLeaves bounds the leaves of one run. No row of a run takes more than
-	// half a leaf, so all leaves but the last are at least half full: runBytes
-	// fills less than 29 of them, and rows without bytes at most three.
-	runLeaves = 32
-	runBytes  = 14 * (storeio.CommonPrimaryLeafMaxExtentBytes - storeio.PageHeaderSize - storeio.PageTrailerSize)
+	// maxRuns bounds the leaves that a fold may have to cut, and maxRunLeaves
+	// the leaves they turn into, which all stay in the cache until the fold.
+	maxRuns      = 64
+	maxRunLeaves = 256
+	// runBytes bounds the bytes of one run, so that runLeavesOf is at most 32.
+	runBytes = 14 * runPayload
+	// runPayload is what one leaf holds.
+	runPayload = storeio.CommonPrimaryLeafMaxExtentBytes - storeio.PageHeaderSize - storeio.PageTrailerSize
 )
 
-// runKeyBytes is the longest key a run admits, which bounds the fences between
-// its leaves.
+// waitingRuns are the leaves that hold a run, with the leaves each may need and
+// its longest key.
+type waitingRuns struct {
+	buckets [maxRuns]storeio.BucketID
+	leaves  [maxRuns]uint8
+	longest [maxRuns]uint8
+	count   int
+}
+
+// runLeavesOf bounds the leaves of a run. No row of a run takes more than half
+// a leaf, so all leaves but the last are at least half full, and the most rows
+// a run can have fill at most three more.
+func runLeavesOf(bytes int) int { return 2*((bytes+runPayload-1)/runPayload) + 4 }
+
+// runKeyBytes is the longest key of a run.
 const runKeyBytes = 64
 
 // canHoldRunLocked reports whether the table's leaves may outgrow one leaf
@@ -38,45 +52,74 @@ func (c *Table) canHoldRunLocked(state *fileStoreState) bool {
 		!c.primaryBatchMaintainOverlaySlots(state.root)
 }
 
-// canCutRunLocked reports whether the tablet of bucket has room for the leaves
-// of that many runs, whatever their fences. A fold can't move leaves to another tablet
-// while rows wait on them, so the room has to be there before the rows are.
-func (c *Table) canCutRunLocked(router *storeio.ResidentPrimaryRouter, bucket storeio.BucketID, runs int) bool {
-	if c.structuralTxExceedsBudget(runLeaves, 1, storeio.SegmentedTabletRouterMaxPages) {
+// admitRunLocked adds a leaf to runs, for waiting rows that take up to bytes
+// with the stored ones, and reports whether they may wait. The longest of their
+// keys that is new to the run has keyBytes.
+//
+// A fold can't move leaves to another tablet while rows wait on them, so the
+// tablet has to have room for the leaves of its runs before the rows wait.
+func (c *Table) admitRunLocked(
+	runs *waitingRuns, router *storeio.ResidentPrimaryRouter, bucket storeio.BucketID,
+	stripe *storeio.CompactPrimaryStripeView, bytes, waiting, keyBytes int,
+) bool {
+	if bytes > runBytes || waiting > storeio.CompactPrimaryStripeMaxRows || keyBytes > runKeyBytes {
 		return false
 	}
-	leaves, ok := c.ramSplitTabletLeaves(router, bucket)
-	if !ok || len(leaves)+runs*runLeaves > storeio.TabletLocalIdentityLocalCount {
+	leaves := runLeavesOf(bytes)
+	at := slices.Index(runs.buckets[:runs.count], bucket)
+	if at < 0 {
+		if at = runs.count; at == maxRuns {
+			return false
+		}
+		if keyBytes = max(keyBytes, c.longestKey(stripe)); keyBytes > runKeyBytes {
+			return false
+		}
+	} else if keyBytes = max(keyBytes, int(runs.longest[at])); int(runs.leaves[at]) >= leaves &&
+		int(runs.longest[at]) == keyBytes {
+		return true
+	}
+	all := leaves
+	for i := range runs.count {
+		if i != at {
+			all += int(runs.leaves[i])
+		}
+	}
+	if all > maxRunLeaves || c.structuralTxExceedsBudget(leaves, 1, storeio.SegmentedTabletRouterMaxPages) {
 		return false
 	}
-	var fences storeio.TabletFenceBudget
-	for i := range leaves {
-		fences.Add(leaves[i].Fence)
+	tablet, ok := c.ramSplitTabletLeaves(router, bucket)
+	if !ok {
+		return false
 	}
-	var fence [runKeyBytes]byte
-	for range runs * runLeaves {
-		fences.Add(fence[:])
+	id, _, _ := storeio.SplitTabletLocalIdentityBucket(uint32(bucket))
+	if !storeio.TabletFitsCuts(tablet, func(rank int) (int, int) {
+		u, _ := storeio.MakeTabletLocalIdentityBucket(id, uint32(tablet[rank].LocalID))
+		if storeio.BucketID(u) == bucket {
+			return leaves, keyBytes
+		}
+		if i := slices.Index(runs.buckets[:runs.count], storeio.BucketID(u)); i >= 0 {
+			return int(runs.leaves[i]), int(runs.longest[i])
+		}
+		return 0, 0
+	}) {
+		return false
 	}
-	return fences.Fits()
+	runs.buckets[at], runs.leaves[at], runs.longest[at] = bucket, uint8(leaves), uint8(keyBytes)
+	runs.count = max(runs.count, at+1)
+	return true
 }
 
-// cutWaitingRunsLocked splits each leaf that holds a run into the leaves its
-// rows need. The rows of other leaves keep waiting, so the caller must not let the
-// new root reach the file before their fold.
-func (c *Table) cutWaitingRunsLocked() error {
-	overlay := c.overlay()
-	runs := overlay.runs[:overlay.runCount]
-	overlay.runCount = 0
-	for _, bucket := range runs {
-		key := overlay.pendingBucketKey(bucket)
-		if key == nil {
-			continue
+// longestKey is the length of the longest key of a stored leaf.
+func (c *Table) longestKey(stripe *storeio.CompactPrimaryStripeView) int {
+	longest := 0
+	for row := range stripe.Len() {
+		key, ok := stripe.AppendKey(c.runKeyScratch[:0], row)
+		if !ok {
+			return runKeyBytes + 1
 		}
-		if err := c.preparePrimaryBatchTopology(nil, nil, key); err != nil {
-			return err
-		}
+		c.runKeyScratch, longest = key, max(longest, len(key))
 	}
-	return nil
+	return longest
 }
 
 // runAppends reports whether every row of merged that base lacks follows base.

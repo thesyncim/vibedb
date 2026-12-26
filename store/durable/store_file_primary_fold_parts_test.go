@@ -337,3 +337,62 @@ func TestFoldPartsCrashSweep(t *testing.T) {
 		t.Fatal("no crash left a root between two parts")
 	}
 }
+
+// TestFoldPartsByLeafCount has more waiting leaves than one commit writes,
+// while their bytes would fit in it.
+func TestFoldPartsByLeafCount(t *testing.T) {
+	f := newFoldPartsTable(t)
+	defer func() { f.Close() }()
+	overlay := f.overlay()
+	overlay.dirtyByteLimit = 1 << 40
+	overlay.bucketLimit, f.primaryParentBudget = 5, 5
+	parts := 0
+	foldPartHook = func() { parts++ }
+	defer func() { foldPartHook = nil }()
+	for step := range 10 {
+		most := uint32(0)
+		for range 40 {
+			f.write(t, f.change(1))
+			most = max(most, f.overlay().bucketCount.Load())
+		}
+		f.write(t, f.change(12))
+		if most <= 5 {
+			t.Fatalf("%d leaves waited", most)
+		}
+		if err := f.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkFoldPartsRows(f.Table, f.model); err != nil {
+			t.Fatalf("step %d: %v", step, err)
+		}
+	}
+	if parts < 10 {
+		t.Fatalf("%d parts", parts)
+	}
+	f.checkCrash(t, "after the checkpoints")
+}
+
+// TestFoldPartSkipsGeneration stops a checkpoint after a part that moved the
+// rows to a generation without a journal record. The table must take more
+// writes and recover them.
+func TestFoldPartSkipsGeneration(t *testing.T) {
+	f := newFoldPartsTable(t)
+	defer func() { f.Close() }()
+	f.overlay().bucketLimit = 1
+	f.write(t, map[string]string{f.key(0): "", f.key(foldPartsKeys / 2): "", f.key(foldPartsKeys - 2): ""})
+	f.writer.Lock()
+	err := f.foldPartLocked()
+	if err != nil || !f.journal.WindowEnded() || !f.overlay().hasPending() {
+		f.writer.Unlock()
+		t.Fatalf("the part: %v, window ended %v, rows wait %v", err, f.journal.WindowEnded(), f.overlay().hasPending())
+	}
+	f.writer.Unlock()
+	f.checkCrash(t, "after the part")
+	for step := range 30 {
+		f.write(t, f.change(1+step%2*3))
+		f.checkCrash(t, fmt.Sprint("write ", step))
+	}
+	if err := checkFoldPartsRows(f.Table, f.model); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -39,8 +39,8 @@ func TestPrimaryCurrentScanOverlayCaptureCleanAndDirty(t *testing.T) {
 	}
 	overlay.records[0] = primaryUnifiedOverlayRecord{generation: 2, bucket: uint32(bucketA)}
 	overlay.records[1] = primaryUnifiedOverlayRecord{generation: 2, bucket: uint32(bucketB)}
-	overlay.buckets[slotA].head.Store(1)
-	overlay.buckets[slotB].head.Store(2)
+	overlay.setBucketHead(slotA, 1)
+	overlay.setBucketHead(slotB, 2)
 	overlay.bucketCount.Store(2)
 
 	got, err = capturePrimaryCurrentScanOverlay(got, overlay)
@@ -61,8 +61,8 @@ func TestPrimaryCurrentScanOverlayCaptureCleanAndDirty(t *testing.T) {
 	}
 
 	// Clearing via a clean overlay transition must wipe only dirty slots and leave no stale heads.
-	overlay.buckets[slotA].head.Store(0)
-	overlay.buckets[slotB].head.Store(0)
+	overlay.setBucketHead(slotA, 0)
+	overlay.setBucketHead(slotB, 0)
 	overlay.bucketCount.Store(0)
 	got, err = capturePrimaryCurrentScanOverlay(got, overlay)
 	if err != nil {

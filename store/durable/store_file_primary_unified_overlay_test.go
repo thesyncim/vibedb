@@ -443,15 +443,13 @@ func TestPrimaryUnifiedOverlayBucketDirectory(t *testing.T) {
 		t.Fatalf("first bucket version = %d, want 2", got)
 	}
 
-	var buckets [primaryUnifiedOverlayBuckets]storeio.BucketID
-	var keys [primaryUnifiedOverlayBuckets][]byte
-	n, err := overlay.pendingBuckets(&buckets, &keys)
-	if err != nil || n != 2 {
-		t.Fatalf("pending buckets = %d,%v, want 2,nil", n, err)
+	leaves, err := overlay.appendWaitingLeaves(nil)
+	if err != nil || len(leaves) != 2 {
+		t.Fatalf("waiting leaves = %d,%v, want 2,nil", len(leaves), err)
 	}
-	representatives := make(map[storeio.BucketID]string, n)
-	for i := range n {
-		representatives[buckets[i]] = string(keys[i])
+	representatives := make(map[storeio.BucketID]string)
+	for _, leaf := range leaves {
+		representatives[leaf.bucket] = string(leaf.key)
 	}
 	if representatives[first] != "first" ||
 		representatives[second] != "second" {
@@ -878,7 +876,7 @@ func TestPrimaryUnifiedOverlayLatestBucketRecordsFailsClosed(t *testing.T) {
 		}
 		// Match publish's first visibility word while count and used still name
 		// generation 1. An old snapshot must skip the initialized future record.
-		overlay.buckets[future.bucketSlot].head.Store(future.index + 1)
+		overlay.setBucketHead(future.bucketSlot, future.index+1)
 		var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
 		count, err := overlay.latestBucketRecords(&indexes, bucket, 1)
 		if err != nil || count != 1 || indexes[0] != 0 {

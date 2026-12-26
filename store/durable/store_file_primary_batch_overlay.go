@@ -164,9 +164,9 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	overlay := c.overlay()
 	overlay.inParts = c.canHoldRunLocked(state)
 	if overlay.waitingBytesExceeded() {
-		return stagedPrimaryBatch{}, false, overlay.runCount != 0, nil
+		return stagedPrimaryBatch{}, false, overlay.runs.count != 0, nil
 	}
-	runs, runCount := overlay.runs, overlay.runCount
+	runs := overlay.runs
 	maxPayload := storeio.CommonPrimaryLeafMaxExtentBytes -
 		storeio.PageHeaderSize - storeio.PageTrailerSize
 	c.batchOverlayMutations = c.batchOverlayMutations[:0]
@@ -468,15 +468,8 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 		if full && run {
 			// The rows of one leaf at a time may wait until they fill several.
 			bucket := leaf.resident.Bucket
-			fits := longest <= runKeyBytes && widest <= maxPayload/2 &&
-				pendingRows+leafRowDelta <= storeio.CompactPrimaryStripeMaxRows &&
-				stripe.EncodedPayloadBytes()+pendingRaw+rawDelta <= runBytes
-			if fits && !slices.Contains(runs[:runCount], bucket) {
-				if fits = runCount < maxRuns && c.canCutRunLocked(router, bucket, runCount+1); fits {
-					runs[runCount] = bucket
-					runCount++
-				}
-			}
+			fits := widest <= maxPayload/2 && c.admitRunLocked(&runs, router, bucket, &stripe,
+				stripe.EncodedPayloadBytes()+pendingRaw+rawDelta, pendingRows+leafRowDelta, longest)
 			if !fits {
 				lease.Release()
 				return stagedPrimaryBatch{}, false, overlay.hasPending(), nil
@@ -563,7 +556,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 		}
 		return stagedPrimaryBatch{}, true, false, prepareErr
 	}
-	overlay.runs, overlay.runCount = runs, runCount
+	overlay.runs = runs
 	preparedExact, exactPressure, exactErr :=
 		c.preparePrimaryBatchExactOverlayDeltas(generation)
 	if exactErr != nil {
@@ -976,45 +969,17 @@ func (c *Table) reservePrimaryUnifiedOverlayRetentionLocked(
 	if c == nil || c.overlay() == nil {
 		return nil
 	}
-	var seen [primaryUnifiedOverlayBuckets]storeio.BucketID
-	count := 0
-	add := func(bucket storeio.BucketID) bool {
-		for index := 0; index < count; index++ {
-			if seen[index] == bucket {
-				return true
-			}
-		}
-		if count == len(seen) {
-			return false
-		}
-		seen[count] = bucket
-		count++
-		return true
-	}
+	overlay := c.overlay()
+	count := int(overlay.bucketCount.Load())
 	for index := range c.primaryPendingParents {
-		if !add(c.primaryPendingParents[index].leafRoute.Bucket) {
-			return ErrCheckpointGroupPressure
-		}
-	}
-	var overlayBuckets [primaryUnifiedOverlayBuckets]storeio.BucketID
-	var overlayKeys [primaryUnifiedOverlayBuckets][]byte
-	overlayCount, err := c.overlay().pendingBuckets(
-		&overlayBuckets, &overlayKeys,
-	)
-	if err != nil {
-		if errors.Is(err, storeio.ErrPageCachePinned) {
-			return ErrCheckpointGroupPressure
-		}
-		return err
-	}
-	for index := 0; index < overlayCount; index++ {
-		if !add(overlayBuckets[index]) {
-			return ErrCheckpointGroupPressure
+		if !overlay.pendingBucket(c.primaryPendingParents[index].leafRoute.Bucket) {
+			count++
 		}
 	}
 	for index := range leaves {
-		if !add(leaves[index].resident.Bucket) {
-			return ErrCheckpointGroupPressure
+		bucket := leaves[index].resident.Bucket
+		if !overlay.pendingBucket(bucket) && c.primaryPendingParentIndex(bucket) < 0 {
+			count++
 		}
 	}
 	if !c.reservePrimaryParents(count) {
@@ -1063,19 +1028,13 @@ func (c *Table) canAbsorbAllOverlayIntoBatchCOW() bool {
 // already touched by the current batch as an overlay-only leaf so one volatile
 // COW pass absorbs the entire overlay window in RAM with zero disk fsync.
 func (c *Table) appendPendingOverlayLeavesLocked(state *fileStoreState) error {
-	var overlayBuckets [primaryUnifiedOverlayBuckets]storeio.BucketID
-	var overlayKeys [primaryUnifiedOverlayBuckets][]byte
-	count, err := c.overlay().pendingBuckets(
-		&overlayBuckets, &overlayKeys,
-	)
+	waiting, err := c.overlay().appendWaitingLeaves(c.waitingLeaves[:0])
+	c.waitingLeaves = waiting
 	if err != nil {
-		if errors.Is(err, storeio.ErrPageCachePinned) {
-			return ErrCheckpointGroupPressure
-		}
 		return err
 	}
-	for i := 0; i < count; i++ {
-		bucket := overlayBuckets[i]
+	for _, leaf := range waiting {
+		bucket := leaf.bucket
 		present := false
 		for j := range c.batchPrimaryLeaves {
 			if c.batchPrimaryLeaves[j].resident.Bucket == bucket {
@@ -1089,13 +1048,13 @@ func (c *Table) appendPendingOverlayLeavesLocked(state *fileStoreState) error {
 		if !c.reservePrimaryParents(len(c.batchPrimaryLeaves) + 1) {
 			return ErrCheckpointGroupPressure
 		}
-		resident, routeErr := c.currentPrimaryResidentRoute(state, overlayKeys[i])
+		resident, routeErr := c.currentPrimaryResidentRoute(state, leaf.key)
 		if routeErr != nil {
 			return routeErr
 		}
 		c.batchPrimaryLeaves = append(c.batchPrimaryLeaves, primaryBatchLeaf{
 			resident:         resident,
-			firstKey:         overlayKeys[i],
+			firstKey:         leaf.key,
 			pendingIndex:     c.primaryPendingParentIndex(bucket),
 			tailLineageIndex: -1,
 		})

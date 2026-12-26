@@ -486,6 +486,27 @@ func (c *Table) growJournalForRecordLocked(recordBytes int) error {
 	return c.journal.GrowCapacity(minimum, c.journalPowerSafe)
 }
 
+// journalWindowRowsPerLeaf is how many waiting rows make the rewrite of a leaf
+// cheap next to their records in the journal.
+const journalWindowRowsPerLeaf = 512
+
+// growJournalWindowLocked lets more rows wait in a full journal instead of a
+// checkpoint, for a table whose rows are spread over so many leaves that the
+// checkpoint would rewrite one for every few rows. The journal keeps its new size
+// until the table closes. It never outgrows the rows that can wait. A record that
+// even an empty journal can't take is left to growJournalForRecordLocked.
+func (c *Table) growJournalWindowLocked(recordBytes int) (grown bool, err error) {
+	header, overlay := c.journal.Header(), c.overlay()
+	limit := min(primaryUnifiedOverlayRecords*uint64(header.SectorSize), recoveryJournalMaxCapacityBytes)
+	if !header.AdaptiveCapacity || header.SealedCapacity || header.MaxCapacity >= limit ||
+		recordBytes <= 0 || uint64(recordBytes) > header.MaxCapacity || c.journal.WindowEnded() ||
+		!overlay.hasPending() || !c.canFoldInPartsLocked() ||
+		overlay.count.Load() >= journalWindowRowsPerLeaf*overlay.bucketCount.Load() {
+		return false, nil
+	}
+	return true, c.journal.RaiseAdaptiveMax(min(limit, 4*header.MaxCapacity), c.journalPowerSafe)
+}
+
 // nominalRecoveryJournalCapacityLocked computes the table's steady-state
 // preallocated journal capacity. Temporary outlier growth above this size is
 // shrunk back on clean checkpoint/recycle.

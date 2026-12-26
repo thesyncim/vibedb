@@ -38,17 +38,17 @@ func (c *Table) canFoldInPartsLocked() bool {
 // before the last commit of the checkpoint.
 func (c *Table) foldNeedsPartsLocked() bool {
 	overlay := c.overlay()
-	return overlay != nil && overlay.dirtyBytes.Load() > overlay.dirtyByteLimit &&
-		!overlay.ramSplitActive.Load() && overlay.runCount == 0 && c.canFoldInPartsLocked()
+	return overlay != nil &&
+		(overlay.dirtyBytes.Load() > overlay.dirtyByteLimit || overlay.bucketCount.Load() > overlay.bucketLimit) &&
+		!overlay.ramSplitActive.Load() && overlay.runs.count == 0 && c.canFoldInPartsLocked()
 }
 
 // foldPartLocked commits some of the waiting leaves and writes the commit to
-// the file, so that the next part finds a clean cache. It reports whether the
-// table's rows moved to a generation that the journal has no record of.
-func (c *Table) foldPartLocked() (skips bool, err error) {
+// the file, so that the next part finds a clean cache.
+func (c *Table) foldPartLocked() error {
 	view, ok := c.writerLogicalView()
 	if !ok || view.state == nil {
-		return false, storeio.ErrGenerationOrder
+		return storeio.ErrGenerationOrder
 	}
 	// The root of a part takes a generation between the last root's and that of
 	// the newest row, which the last commit takes.
@@ -58,22 +58,22 @@ func (c *Table) foldPartLocked() (skips bool, err error) {
 	}
 	generation++
 	if generation >= view.generation {
-		skips = true
 		if err := c.advanceLogicalCutLocked(view, generation+1); err != nil {
-			return skips, err
+			return err
 		}
+		c.journal.EndWindow()
 	}
 	if err := c.materializePrimaryCutLocked(generation); err != nil {
-		return skips, err
+		return err
 	}
 	deferred := c.deferTopologyRecycle
 	c.deferTopologyRecycle = true
-	err = c.flushPublishedPhysicalLocked()
+	err := c.flushPublishedPhysicalLocked()
 	c.deferTopologyRecycle = deferred
 	if err == nil && foldPartHook != nil {
 		foldPartHook()
 	}
-	return skips, err
+	return err
 }
 
 // advanceLogicalCutLocked shows the same rows at a later generation.
@@ -109,38 +109,26 @@ func (c *Table) publishFoldPart(state *fileStoreState, visible uint64) {
 // the cache with the leaf splits that wait for the same checkpoint.
 func (o *primaryUnifiedOverlay) partBytes() uint64 { return o.dirtyByteLimit / 2 }
 
-// firstBuckets moves the first buckets in key order with up to limit reserved
-// bytes to the front, and returns their number. It always takes one.
-func (o *primaryUnifiedOverlay) firstBuckets(
-	buckets []storeio.BucketID, keys [][]byte, limit uint64,
-) int {
-	type entry struct {
-		bucket storeio.BucketID
-		key    []byte
-	}
-	var space [primaryUnifiedOverlayBuckets]entry
-	sorted := space[:len(buckets)]
-	for i := range sorted {
-		sorted[i] = entry{buckets[i], keys[i]}
-	}
-	slices.SortFunc(sorted, func(a, b entry) int { return cmp.Compare(a.bucket, b.bucket) })
-	count, total := 0, uint64(0)
-	for ; count < len(sorted); count++ {
-		slot, _ := o.bucketSlot(sorted[count].bucket)
+// firstLeaves returns the first leaves by bucket with up to limit reserved
+// bytes, and no more than one commit takes. It always returns one.
+func (o *primaryUnifiedOverlay) firstLeaves(leaves []primaryWaitingLeaf, limit uint64) []primaryWaitingLeaf {
+	slices.SortFunc(leaves, func(a, b primaryWaitingLeaf) int { return cmp.Compare(a.bucket, b.bucket) })
+	total := uint64(0)
+	for i := range leaves {
+		slot, _ := o.bucketSlot(leaves[i].bucket)
 		total += uint64(o.buckets[slot].reservedBytes.Load())
-		if count != 0 && total > limit {
-			break
+		if i != 0 && total > limit || i == int(o.bucketLimit) {
+			return leaves[:i]
 		}
-		buckets[count], keys[count] = sorted[count].bucket, sorted[count].key
 	}
-	return count
+	return leaves
 }
 
 // waitingRowsExcept is the net number of rows that the waiting changes add to
 // all leaves but those of parents.
 func (o *primaryUnifiedOverlay) waitingRowsExcept(parents []filePrimaryPendingParent) int {
 	rows, folded := 0, o.folded.Load()
-	for i := range o.buckets {
+	for i := range o.usedBuckets {
 		bucket := &o.buckets[i]
 		if head := bucket.head.Load(); head != 0 && o.records[head-1].generation > folded {
 			rows += int(bucket.rows.Load())

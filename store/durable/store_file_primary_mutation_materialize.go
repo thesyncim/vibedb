@@ -218,19 +218,16 @@ func (c *Table) stageFoldedPrimaryLeaf(
 }
 
 func (c *Table) materializePrimaryParentsOnceLocked() error {
-	skipped := false
 	for c.foldNeedsPartsLocked() {
-		skips, err := c.foldPartLocked()
-		if err != nil {
+		if err := c.foldPartLocked(); err != nil {
 			return err
 		}
-		skipped = skipped || skips
 	}
-	if err := c.materializePrimaryCutLocked(0); err != nil || !skipped {
+	if err := c.materializePrimaryCutLocked(0); err != nil || !c.journal.WindowEnded() {
 		return err
 	}
-	// The journal can't skip a generation, so its next record needs a new
-	// window.
+	// The journal has no record of a generation that a part skipped, so its next
+	// record needs a new window.
 	return c.flushPublishedPhysicalLocked()
 }
 

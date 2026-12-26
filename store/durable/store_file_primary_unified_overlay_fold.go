@@ -12,18 +12,20 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-// pendingBuckets returns one representative key for each bucket dirtied since
-// the last fold. The returned slices borrow the overlay arena.
-func (o *primaryUnifiedOverlay) pendingBuckets(
-	buckets *[primaryUnifiedOverlayBuckets]storeio.BucketID,
-	keys *[primaryUnifiedOverlayBuckets][]byte,
-) (int, error) {
+// primaryWaitingLeaf is a leaf with waiting records and the key of one of them.
+type primaryWaitingLeaf struct {
+	bucket storeio.BucketID
+	key    []byte
+}
+
+// appendWaitingLeaves adds each leaf that got records since the last fold to
+// dst. The keys borrow the overlay arena.
+func (o *primaryUnifiedOverlay) appendWaitingLeaves(dst []primaryWaitingLeaf) ([]primaryWaitingLeaf, error) {
 	if o == nil || !o.directoryReady.Load() {
-		return 0, nil
+		return dst, nil
 	}
 	folded := o.folded.Load()
-	n := 0
-	for i := range o.buckets {
+	for i := range o.usedBuckets {
 		head := o.buckets[i].head.Load()
 		if head == 0 || int(head) > len(o.records) {
 			continue
@@ -32,21 +34,16 @@ func (o *primaryUnifiedOverlay) pendingBuckets(
 		if record.generation <= folded {
 			continue
 		}
-		if n == len(buckets) {
-			return 0, fmt.Errorf(
-				"%w: unified row overlay bucket pressure",
-				storeio.ErrPageCachePinned,
-			)
-		}
 		end := record.keyOffset + uint32(record.keyLen)
 		if end > uint32(len(o.arena)) {
-			return 0, storeio.ErrCommonPrimaryLeafCorrupt
+			return dst, storeio.ErrCommonPrimaryLeafCorrupt
 		}
-		buckets[n] = storeio.BucketID(record.bucket)
-		keys[n] = o.arena[record.keyOffset:end:end]
-		n++
+		dst = append(dst, primaryWaitingLeaf{
+			bucket: storeio.BucketID(record.bucket),
+			key:    o.arena[record.keyOffset:end:end],
+		})
 	}
-	return n, nil
+	return dst, nil
 }
 
 // pendingTablets counts the tablets of the buckets dirtied since the last fold.
@@ -55,24 +52,20 @@ func (o *primaryUnifiedOverlay) pendingTablets() int {
 		return 0
 	}
 	folded := o.folded.Load()
-	var seen [primaryUnifiedOverlayBuckets]uint32
-	n, last := 0, uint32(math.MaxUint32)
-	for i := range o.buckets {
+	var space [64]uint32
+	seen, last := space[:0], uint32(math.MaxUint32)
+	for i := range o.usedBuckets {
 		head := o.buckets[i].head.Load()
 		if head == 0 || int(head) > len(o.records) || o.records[head-1].generation <= folded {
 			continue
 		}
 		tablet, _, ok := storeio.SplitTabletLocalIdentityBucket(o.records[head-1].bucket)
-		if !ok || tablet == last || slices.Contains(seen[:n], tablet) {
+		if !ok || tablet == last || slices.Contains(seen, tablet) {
 			continue
 		}
-		if n == len(seen) {
-			return n + 1
-		}
-		seen[n], last = tablet, tablet
-		n++
+		seen, last = append(seen, tablet), tablet
 	}
-	return n
+	return len(seen)
 }
 
 // applyBucket coalesces this bucket to its newest visible record per key, then
@@ -1020,7 +1013,7 @@ func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 	// when an old epoch reader pins the global record/hash chains; those chains
 	// retain the old reader's history while a later window starts from an empty
 	// per-bucket directory.
-	for i := range o.buckets {
+	for i := range o.usedBuckets {
 		bucket := &o.buckets[i]
 		if bucket.head.Load() == 0 && (!recycle || bucket.foldedGen.Load() == 0) {
 			continue
@@ -1058,6 +1051,9 @@ func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 	o.waitingBytes.Store(0)
 	if !recycle {
 		return
+	}
+	for i := range o.bucketsUsed {
+		o.bucketsUsed[i].Store(0)
 	}
 	count := o.count.Load()
 	// Only hash slots reached by a sparse record window can be nonzero. Avoid

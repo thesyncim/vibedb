@@ -838,7 +838,7 @@ var ramSplitTabletFlushedHook func()
 
 func (c *Table) flushOverlayRAMSplitsLocked() error {
 	overlay := c.overlay()
-	if overlay == nil || overlay.runCount == 0 && len(overlay.ramSplits) == 0 {
+	if overlay == nil || overlay.runs.count == 0 && len(overlay.ramSplits) == 0 {
 		return nil
 	}
 	if c.packedLogicalCutPending() {

@@ -1599,6 +1599,7 @@ type RecoveryJournal struct {
 	atomicLastGeneration uint64
 	atomicLastKind       uint16
 	conditionalChain     recoveryConditionalChain
+	windowEnded          bool // see EndWindow
 	// cursor is the in-memory byte offset within the record region (0-based
 	// from the region start) where the next record will be appended. It is
 	// derived by scanning on Open and reset to zero on Recycle; it is never
@@ -2221,6 +2222,9 @@ func (rj *RecoveryJournal) MaxCapacity() uint64 {
 }
 
 func (rj *RecoveryJournal) capacityLimit() uint64 {
+	if rj.windowEnded {
+		return rj.cursor
+	}
 	if rj.header.AdaptiveCapacity && rj.header.MaxCapacity > rj.header.Capacity {
 		return rj.header.MaxCapacity
 	}
@@ -2505,6 +2509,14 @@ func (rj *RecoveryJournal) Fits(keyLen, valueLen int) bool {
 	return ok && end <= rj.capacityLimit()
 }
 
+// EndWindow leaves no room for another record until the next Recycle. A table
+// whose generation moved without a record calls it, because the records of a
+// window form one chain of generations.
+func (rj *RecoveryJournal) EndWindow() { rj.windowEnded = true }
+
+// WindowEnded reports whether the journal waits for Recycle after EndWindow.
+func (rj *RecoveryJournal) WindowEnded() bool { return rj != nil && rj.windowEnded }
+
 // UseAdaptiveWorkingCapacity restores the ordinary working window on the
 // first growth after a compact close. Read-only opens never preallocate.
 func (rj *RecoveryJournal) UseAdaptiveWorkingCapacity() {
@@ -2548,6 +2560,24 @@ func (rj *RecoveryJournal) RaiseAdaptiveFloor(target uint64, powerSafe bool) err
 	}
 	if err := rj.GrowCapacity(target, powerSafe); err != nil {
 		rj.adaptiveWorkingCapacity = prev
+		return err
+	}
+	return nil
+}
+
+// RaiseAdaptiveMax lets an adaptive journal grow to target, and grows it there
+// at once. The live records stay, and so does the size until the journal closes.
+func (rj *RecoveryJournal) RaiseAdaptiveMax(target uint64, powerSafe bool) error {
+	if rj == nil || !rj.header.AdaptiveCapacity || target <= rj.header.MaxCapacity {
+		return nil
+	}
+	if target > RecoveryJournalMaxCapacityBytes || target%uint64(rj.header.SectorSize) != 0 {
+		return fmt.Errorf("%w: journal growth capacity", ErrInvalidWrite)
+	}
+	prev := rj.header.MaxCapacity
+	rj.header.MaxCapacity = target
+	if err := rj.RaiseAdaptiveFloor(target, powerSafe); err != nil {
+		rj.header.MaxCapacity = prev
 		return err
 	}
 	return nil
@@ -3316,6 +3346,7 @@ func (rj *RecoveryJournal) recycleHeader(
 	rj.foldOnReplay = false
 	rj.imageAnchor = nil
 	rj.cursor = 0
+	rj.windowEnded = false
 	if rj.hasBufferedBytes.Load() {
 		rj.writeBufMu.Lock()
 		rj.writeBuf = rj.writeBuf[:0]

@@ -121,6 +121,13 @@ func (c *Table) preparePrimaryBatchTopology(
 	batch *WriteBatch,
 	offendingKey []byte,
 ) (resultErr error) {
+	return c.prepareTopology(batch, offendingKey, nil)
+}
+
+// prepareTopology splits the leaf of offendingKey for batch or, without one,
+// for the rows that wait for it. cut has the leaves of such a run, unless they
+// are still to be planned.
+func (c *Table) prepareTopology(batch *WriteBatch, offendingKey []byte, cut *runCut) (resultErr error) {
 	if len(offendingKey) == 0 {
 		return storeio.ErrInvalidWrite
 	}
@@ -134,6 +141,9 @@ func (c *Table) preparePrimaryBatchTopology(
 	route, err := c.currentPrimaryResidentRoute(state, offendingKey)
 	if err != nil {
 		return err
+	}
+	if cut != nil && cut.route.Ref != route.Ref {
+		cut = nil
 	}
 	absorb := run || c.canAbsorbOverlayIntoBatchTopology(route.Bucket)
 	if !absorb {
@@ -221,7 +231,9 @@ func (c *Table) preparePrimaryBatchTopology(
 
 	var typed *columnarSplitRows
 	var baseRows []storeio.CommonPrimaryLeafRecord
-	if c.isColumnar() {
+	if cut != nil {
+		// Its leaves are encoded already.
+	} else if c.isColumnar() {
 		typed = splitRowsPool.Get().(*columnarSplitRows)
 		defer typed.release()
 		err = c.loadColumnarSplit(typed, &path.leafLease, route.Bucket)
@@ -257,7 +269,8 @@ func (c *Table) preparePrimaryBatchTopology(
 	var slots [storeio.CommonPrimaryLeafWideSlots]uint8
 	var prospective []storeio.CommonPrimaryLeafRecord
 	stored, planned := baseRows, false
-	if run {
+	if cut != nil {
+	} else if run {
 		if c.structuralRows, err = c.overlay().mergeBucketRows(
 			c.structuralRows[:0], baseRows, route.Bucket, state.root.Generation,
 		); err != nil {
@@ -300,7 +313,8 @@ func (c *Table) preparePrimaryBatchTopology(
 	}
 
 	var cuts, unionKeys [][]byte
-	if run {
+	if cut != nil {
+	} else if run {
 		// Rows that go on after the leaf fill the next leaves. Rows between its
 		// rows are followed by more of them, so each leaf gets some room.
 		if planned = runAppends(stored, prospective); planned {
@@ -322,7 +336,7 @@ func (c *Table) preparePrimaryBatchTopology(
 	if err != nil {
 		return err
 	}
-	if len(cuts) == 0 && len(unionKeys) > 1 {
+	if cut == nil && len(cuts) == 0 && len(unionKeys) > 1 {
 		// The final image still fits, but its leaf has the largest extent and
 		// is split early. Rows past the end of the leaf start the new one.
 		var cut []byte
@@ -338,7 +352,7 @@ func (c *Table) preparePrimaryBatchTopology(
 		}
 		cuts = [][]byte{cut}
 	}
-	if len(cuts) == 0 {
+	if cut == nil && len(cuts) == 0 {
 		// The planner found no legal subdivision, so one row cannot fit any
 		// leaf extent.
 		return fmt.Errorf(
@@ -348,7 +362,9 @@ func (c *Table) preparePrimaryBatchTopology(
 	}
 
 	floors := scratch.floors[:]
-	if len(cuts) != 1 {
+	if cut != nil {
+		floors = cut.floors
+	} else if len(cuts) != 1 {
 		floors = make([][]byte, len(cuts)+1)
 	}
 	floors[0] = currentLeaves[sourceIndex].fence
@@ -571,7 +587,12 @@ func (c *Table) preparePrimaryBatchTopology(
 				}
 				var ref storeio.PageRef
 				var encodeErr error
-				if typed != nil {
+				if cut != nil {
+					var image []byte
+					if image, encodeErr = cut.seal(c.primaryLeafScratch, rank, generation, storeio.BucketID(bucketU)); encodeErr == nil {
+						ref, encodeErr = c.stageStructuralLeaf(tx, storeio.BucketID(bucketU), image)
+					}
+				} else if typed != nil {
 					var extent int
 					extent, encodeErr = typed.fit(c, baseRows[baseAt:baseEnd], generation, storeio.BucketID(bucketU))
 					if errors.Is(encodeErr, storeio.ErrCommonPrimaryLeafFull) {
