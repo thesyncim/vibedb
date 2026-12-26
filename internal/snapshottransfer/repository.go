@@ -1669,15 +1669,22 @@ func writeFull(w io.Writer, b []byte) error {
 }
 
 func openRegular(root *os.Root, name string, flags int, mode os.FileMode) (*os.File, error) {
+	return openRegularWithErr(root, name, flags, mode, flags&os.O_CREATE == 0, ErrRepository)
+}
+
+func openRegularWithErr(root *os.Root, name string, flags int, mode os.FileMode, checkBefore bool, invalidErr error) (*os.File, error) {
 	var before os.FileInfo
-	var err error
-	if flags&os.O_CREATE == 0 {
-		before, err = root.Lstat(name)
-		if err != nil {
-			return nil, err
+	var beforeErr error
+	if checkBefore {
+		before, beforeErr = root.Lstat(name)
+		if beforeErr != nil && !errors.Is(beforeErr, os.ErrNotExist) {
+			return nil, beforeErr
 		}
-		if !before.Mode().IsRegular() {
-			return nil, ErrRepository
+		if beforeErr == nil && !before.Mode().IsRegular() {
+			return nil, invalidErr
+		}
+		if beforeErr != nil && flags&os.O_CREATE == 0 {
+			return nil, beforeErr
 		}
 	}
 	f, err := root.OpenFile(name, flags, mode)
@@ -1692,7 +1699,7 @@ func openRegular(root *os.Root, name string, flags int, mode os.FileMode) (*os.F
 	}
 	if !stable {
 		_ = f.Close()
-		return nil, errors.Join(ErrRepository, openErr, entryErr)
+		return nil, errors.Join(invalidErr, openErr, entryErr)
 	}
 	return f, nil
 }

@@ -270,17 +270,36 @@ func (service *SourceControlService) Serve(ctx context.Context, connection raftt
 		return err
 	}
 	if command == sourceControlAbandon {
-		var raw [AbandonmentWitnessBytes]byte
-		if _, err = io.ReadFull(connection, raw[:]); err != nil {
-			return err
-		}
-		witness, openErr := OpenAbandonmentWitness(raw[:])
-		if openErr != nil {
-			return openErr
+		witness, witnessErr := readAbandonmentWitness(connection)
+		if witnessErr != nil {
+			return witnessErr
 		}
 		return service.serveAbandonCommand(ctx, connection, request, witness)
 	}
 	return service.serveCommand(ctx, connection, command, request)
+}
+
+func (service *SourceControlService) authorizeControlPeer(
+	connection rafttransport.PeerConnection, request SourceControlRequest,
+) bool {
+	peer := connection.PeerIdentity()
+	wantDomain := rafttransport.TrustDomain{
+		ClusterID: request.Group.ClusterID, ClusterIncarnation: request.Group.ClusterIncarnation,
+	}
+	return peer.TrustDomain == wantDomain && service.authorize(peer, request)
+}
+
+func (service *SourceControlService) writeControlResponse(
+	connection rafttransport.PeerConnection, record SourceControlRecord,
+) error {
+	deadline := service.writeDeadline()
+	if deadline.IsZero() {
+		return ErrSourceControl
+	}
+	if err := connection.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	return WriteSourceControlResponse(connection, record)
 }
 
 func (service *SourceControlService) serveCommand(
@@ -289,14 +308,8 @@ func (service *SourceControlService) serveCommand(
 ) error {
 	if service == nil || ctx == nil || connection == nil ||
 		connection.TrafficClass() != rafttransport.TrafficShardControl ||
-		command > sourceControlRelease || !validSourceControlRequest(request) {
-		return ErrSourceUnauthorized
-	}
-	peer := connection.PeerIdentity()
-	wantDomain := rafttransport.TrustDomain{
-		ClusterID: request.Group.ClusterID, ClusterIncarnation: request.Group.ClusterIncarnation,
-	}
-	if peer.TrustDomain != wantDomain || !service.authorize(peer, request) {
+		command > sourceControlRelease || !validSourceControlRequest(request) ||
+		!service.authorizeControlPeer(connection, request) {
 		return ErrSourceUnauthorized
 	}
 	var (
@@ -311,12 +324,7 @@ func (service *SourceControlService) serveCommand(
 	if err != nil {
 		return err
 	}
-	if deadline := service.writeDeadline(); deadline.IsZero() {
-		return ErrSourceControl
-	} else if err = connection.SetWriteDeadline(deadline); err != nil {
-		return err
-	}
-	return WriteSourceControlResponse(connection, record)
+	return service.writeControlResponse(connection, record)
 }
 
 func (service *SourceControlService) serveAbandonCommand(
@@ -325,25 +333,29 @@ func (service *SourceControlService) serveAbandonCommand(
 ) error {
 	if service == nil || ctx == nil || connection == nil ||
 		connection.TrafficClass() != rafttransport.TrafficShardControl ||
-		!validSourceControlRequest(request) || !witness.Valid() {
-		return ErrSourceUnauthorized
-	}
-	peer := connection.PeerIdentity()
-	wantDomain := rafttransport.TrustDomain{ClusterID: request.Group.ClusterID,
-		ClusterIncarnation: request.Group.ClusterIncarnation}
-	if peer.TrustDomain != wantDomain || !service.authorize(peer, request) {
+		!validSourceControlRequest(request) || !witness.Valid() ||
+		!service.authorizeControlPeer(connection, request) {
 		return ErrSourceUnauthorized
 	}
 	record, err := service.Abandon(ctx, request, witness)
 	if err != nil {
 		return err
 	}
-	if deadline := service.writeDeadline(); deadline.IsZero() {
-		return ErrSourceControl
-	} else if err = connection.SetWriteDeadline(deadline); err != nil {
-		return err
+	return service.writeControlResponse(connection, record)
+}
+
+func (service *SourceControlService) acquireOperation(operation [32]byte) (func(), error) {
+	select {
+	case service.slots <- struct{}{}:
+	default:
+		return nil, ErrBound
 	}
-	return WriteSourceControlResponse(connection, record)
+	stripe := &service.stripes[binary.LittleEndian.Uint64(operation[:8])%uint64(len(service.stripes))]
+	stripe.Lock()
+	return func() {
+		stripe.Unlock()
+		<-service.slots
+	}, nil
 }
 
 // Execute records immutable intent before invoking the exporter. Unknown
@@ -356,15 +368,11 @@ func (service *SourceControlService) Execute(ctx context.Context, request Source
 	if cause := context.Cause(ctx); cause != nil {
 		return SourceControlRecord{}, cause
 	}
-	select {
-	case service.slots <- struct{}{}:
-		defer func() { <-service.slots }()
-	default:
-		return SourceControlRecord{}, ErrBound
+	release, err := service.acquireOperation(request.Operation)
+	if err != nil {
+		return SourceControlRecord{}, err
 	}
-	stripe := &service.stripes[binary.LittleEndian.Uint64(request.Operation[:8])%uint64(len(service.stripes))]
-	stripe.Lock()
-	defer stripe.Unlock()
+	defer release()
 	record, err := service.loadOrCreate(ctx, request)
 	if err != nil || record.State == SourceControlComplete || record.State == SourceControlReleased {
 		return record, err
@@ -410,15 +418,11 @@ func (service *SourceControlService) Release(
 	if cause := context.Cause(ctx); cause != nil {
 		return SourceControlRecord{}, cause
 	}
-	select {
-	case service.slots <- struct{}{}:
-		defer func() { <-service.slots }()
-	default:
-		return SourceControlRecord{}, ErrBound
+	release, err := service.acquireOperation(request.Operation)
+	if err != nil {
+		return SourceControlRecord{}, err
 	}
-	stripe := &service.stripes[binary.LittleEndian.Uint64(request.Operation[:8])%uint64(len(service.stripes))]
-	stripe.Lock()
-	defer stripe.Unlock()
+	defer release()
 	record, err := service.journal.ReadSourceExport(ctx, request.Operation)
 	if err != nil {
 		return SourceControlRecord{}, err
@@ -460,15 +464,11 @@ func (service *SourceControlService) Abandon(
 	if !ok {
 		return SourceControlRecord{}, ErrAbandonment
 	}
-	select {
-	case service.slots <- struct{}{}:
-		defer func() { <-service.slots }()
-	default:
-		return SourceControlRecord{}, ErrBound
+	release, err := service.acquireOperation(request.Operation)
+	if err != nil {
+		return SourceControlRecord{}, err
 	}
-	stripe := &service.stripes[binary.LittleEndian.Uint64(request.Operation[:8])%uint64(len(service.stripes))]
-	stripe.Lock()
-	defer stripe.Unlock()
+	defer release()
 	record, err := service.journal.ReadSourceExport(ctx, request.Operation)
 	if err != nil || !validSourceControlRecord(record) || record.Request != request {
 		return SourceControlRecord{}, errors.Join(err, ErrSourceConflict)
@@ -643,6 +643,14 @@ func appendSourceControlAbandonRequest(
 		return dst[:start], err
 	}
 	return dst, nil
+}
+
+func readAbandonmentWitness(reader io.Reader) (ArtifactAbandonmentWitness, error) {
+	var raw [AbandonmentWitnessBytes]byte
+	if _, err := io.ReadFull(reader, raw[:]); err != nil {
+		return ArtifactAbandonmentWitness{}, err
+	}
+	return OpenAbandonmentWitness(raw[:])
 }
 
 func readSourceControlCommand(reader io.Reader) (

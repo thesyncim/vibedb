@@ -247,11 +247,7 @@ func (registry *GroupSourceControlRegistry) Serve(
 	// that actor and the exact source/target request before journal access.
 	// Snapshot data access independently remains bound to the target member.
 	if command == sourceControlAbandon {
-		var witnessRaw [AbandonmentWitnessBytes]byte
-		if _, err = io.ReadFull(connection, witnessRaw[:]); err != nil {
-			return err
-		}
-		witness, witnessErr := OpenAbandonmentWitness(witnessRaw[:])
+		witness, witnessErr := readAbandonmentWitness(connection)
 		if witnessErr != nil {
 			return witnessErr
 		}

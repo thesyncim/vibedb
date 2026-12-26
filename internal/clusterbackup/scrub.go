@@ -1082,67 +1082,45 @@ func scrubChunkedArtifact(
 			return false, chunkReadBuf, chunkDecompBuf, snapPayloadBuf, cause
 		}
 		referencedChunks[entry.ChunkHash] = struct{}{}
-		cName, exists := chunkFiles[entry.ChunkHash]
-		if !exists {
+		chunkHashHex := digestText(entry.ChunkHash)
+		addChunkFinding := func(kind, file, detail string) {
 			ok = false
 			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       "missing_chunk",
+				Kind:       kind,
 				Backup:     backupHex,
-				File:       chunkName(entry.ChunkHash),
+				File:       file,
 				GroupIndex: groupIndex,
 				ChunkIndex: chunkIdx,
-				ChunkHash:  digestText(entry.ChunkHash),
-				Detail:     fmt.Sprintf("missing chunk %s (group %d chunk %d)", digestText(entry.ChunkHash), groupIndex, chunkIdx),
+				ChunkHash:  chunkHashHex,
+				Detail:     detail,
 			})
+		}
+		cName, exists := chunkFiles[entry.ChunkHash]
+		if !exists {
+			addChunkFinding("missing_chunk", chunkName(entry.ChunkHash),
+				fmt.Sprintf("missing chunk %s (group %d chunk %d)", chunkHashHex, groupIndex, chunkIdx))
 			continue
 		}
 
 		cf, openErr := openBackupRegular(root, cName, os.O_RDONLY, 0)
 		if openErr != nil {
-			ok = false
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       "chunk_unreadable",
-				Backup:     backupHex,
-				File:       cName,
-				GroupIndex: groupIndex,
-				ChunkIndex: chunkIdx,
-				ChunkHash:  digestText(entry.ChunkHash),
-				Detail:     openErr.Error(),
-			})
+			addChunkFinding("chunk_unreadable", cName, openErr.Error())
 			continue
 		}
 		cInfo, cStatErr := cf.Stat()
 		maxChunkFile := int64(chunkBlobHeaderBytes) + int64(MaxDedupChunkBytes) + int64(chunkBlobTrailerBytes)
 		if cStatErr != nil || cInfo.Size() <= 0 || cInfo.Size() > maxChunkFile {
 			_ = cf.Close()
-			ok = false
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       "chunk_truncated",
-				Backup:     backupHex,
-				File:       cName,
-				GroupIndex: groupIndex,
-				ChunkIndex: chunkIdx,
-				ChunkHash:  digestText(entry.ChunkHash),
-				Detail:     fmt.Sprintf("chunk file size invalid: err=%v", cStatErr),
-			})
+			addChunkFinding("chunk_truncated", cName, fmt.Sprintf("chunk file size invalid: err=%v", cStatErr))
 			continue
 		}
 		if uint64(cInfo.Size()) != uint64(entry.StoredBytes) {
 			_ = cf.Close()
-			ok = false
 			kind := "chunk_size_mismatch"
 			if uint64(cInfo.Size()) < uint64(entry.StoredBytes) {
 				kind = "chunk_truncated"
 			}
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       kind,
-				Backup:     backupHex,
-				File:       cName,
-				GroupIndex: groupIndex,
-				ChunkIndex: chunkIdx,
-				ChunkHash:  digestText(entry.ChunkHash),
-				Detail:     fmt.Sprintf("chunk %s size=%d expected=%d", digestText(entry.ChunkHash), cInfo.Size(), entry.StoredBytes),
-			})
+			addChunkFinding(kind, cName, fmt.Sprintf("chunk %s size=%d expected=%d", chunkHashHex, cInfo.Size(), entry.StoredBytes))
 			continue
 		}
 		if cap(chunkReadBuf) < int(cInfo.Size()) {
@@ -1153,16 +1131,7 @@ func scrubChunkedArtifact(
 		_, cReadErr := io.ReadFull(cf, chunkReadBuf)
 		cCloseErr := cf.Close()
 		if cReadErr != nil || cCloseErr != nil {
-			ok = false
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       "chunk_unreadable",
-				Backup:     backupHex,
-				File:       cName,
-				GroupIndex: groupIndex,
-				ChunkIndex: chunkIdx,
-				ChunkHash:  digestText(entry.ChunkHash),
-				Detail:     fmt.Sprintf("read chunk: %v", errors.Join(cReadErr, cCloseErr)),
-			})
+			addChunkFinding("chunk_unreadable", cName, fmt.Sprintf("read chunk: %v", errors.Join(cReadErr, cCloseErr)))
 			continue
 		}
 		if err := limiter.WaitN(ctx, len(chunkReadBuf)); err != nil {
@@ -1171,7 +1140,6 @@ func scrubChunkedArtifact(
 
 		rawChunk, hdr, decErr := decodeChunkBlob(chunkReadBuf, entry.ChunkHash, chunkDecompBuf)
 		if decErr != nil {
-			ok = false
 			kind := "chunk_checksum_mismatch"
 			msg := decErr.Error()
 			switch {
@@ -1182,31 +1150,14 @@ func scrubChunkedArtifact(
 			case strings.Contains(msg, "raw payload sha256"):
 				kind = "chunk_raw_hash_mismatch"
 			}
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       kind,
-				Backup:     backupHex,
-				File:       cName,
-				GroupIndex: groupIndex,
-				ChunkIndex: chunkIdx,
-				ChunkHash:  digestText(entry.ChunkHash),
-				Detail:     decErr.Error(),
-			})
+			addChunkFinding(kind, cName, decErr.Error())
 			continue
 		}
 		if hdr.CompressedLZ4() {
 			chunkDecompBuf = rawChunk
 		}
 		if hdr.RawBytes != entry.RawBytes {
-			ok = false
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:       "chunk_size_mismatch",
-				Backup:     backupHex,
-				File:       cName,
-				GroupIndex: groupIndex,
-				ChunkIndex: chunkIdx,
-				ChunkHash:  digestText(entry.ChunkHash),
-				Detail:     fmt.Sprintf("chunk raw bytes=%d expected=%d", hdr.RawBytes, entry.RawBytes),
-			})
+			addChunkFinding("chunk_size_mismatch", cName, fmt.Sprintf("chunk raw bytes=%d expected=%d", hdr.RawBytes, entry.RawBytes))
 			continue
 		}
 		if _, alreadyCounted := verifiedChunkCache[entry.ChunkHash]; !alreadyCounted {

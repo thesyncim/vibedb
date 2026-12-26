@@ -204,6 +204,38 @@ type ArchiveStatus struct {
 	Gaps              []ArchiveGap     `json:"gaps"`
 }
 
+func newBackupSummary(m *BaseBackupManifest, totalBytes int64) BackupSummary {
+	return BackupSummary{
+		BackupID:          m.BackupID,
+		BaseLSN:           m.BaseLSN,
+		TimestampUnixNano: m.TimestampUnixNano,
+		BaseBackupID:      m.BaseBackupID,
+		ParentBackupID:    m.ParentBackupID,
+		ChainDepth:        m.ChainDepth,
+		ReusedChunkCount:  m.ReusedChunkCount,
+		NewChunkCount:     m.NewChunkCount,
+		SavedBytes:        m.SavedBytes,
+		ArtifactCount:     len(m.Artifacts),
+		TotalBytes:        totalBytes,
+	}
+}
+
+func newSegmentSummary(key string, hdr SegmentHeader, sum [32]byte, sizeBytes int64) SegmentSummary {
+	return SegmentSummary{
+		Key:               key,
+		SegmentID:         hdr.SegmentID,
+		FirstLSN:          hdr.FirstLSN,
+		LastLSN:           hdr.LastLSN,
+		MinTimestamp:      hdr.MinTimestamp,
+		MaxTimestamp:      hdr.MaxTimestamp,
+		RecordCount:       hdr.RecordCount,
+		SizeBytes:         sizeBytes,
+		UncompressedBytes: hdr.UncompressedLen,
+		Compression:       compressionName(hdr.Compression),
+		SHA256:            hex.EncodeToString(sum[:]),
+	}
+}
+
 func compressionName(c CompressionKind) string {
 	switch c {
 	case CompressionNone:
@@ -290,19 +322,7 @@ func InspectArchive(ctx context.Context, store ObjectStore) (ArchiveStatus, erro
 			status.TotalArchiveBytes += int64(len(data))
 			backupBytes += art.SizeBytes
 		}
-		status.Backups = append(status.Backups, BackupSummary{
-			BackupID:          m.manifest.BackupID,
-			BaseLSN:           m.manifest.BaseLSN,
-			TimestampUnixNano: m.manifest.TimestampUnixNano,
-			BaseBackupID:      m.manifest.BaseBackupID,
-			ParentBackupID:    m.manifest.ParentBackupID,
-			ChainDepth:        m.manifest.ChainDepth,
-			ReusedChunkCount:  m.manifest.ReusedChunkCount,
-			NewChunkCount:     m.manifest.NewChunkCount,
-			SavedBytes:        m.manifest.SavedBytes,
-			ArtifactCount:     len(m.manifest.Artifacts),
-			TotalBytes:        backupBytes,
-		})
+		status.Backups = append(status.Backups, newBackupSummary(m.manifest, backupBytes))
 		if m.manifest.BaseLSN > status.LatestLSN {
 			status.LatestLSN = m.manifest.BaseLSN
 		}
@@ -387,19 +407,7 @@ func InspectArchive(ctx context.Context, store ObjectStore) (ArchiveStatus, erro
 			return ArchiveStatus{}, fmt.Errorf("pitr: segment %q: %w", obj.Key, err)
 		}
 
-		status.Segments = append(status.Segments, SegmentSummary{
-			Key:               obj.Key,
-			SegmentID:         hdr.SegmentID,
-			FirstLSN:          hdr.FirstLSN,
-			LastLSN:           hdr.LastLSN,
-			MinTimestamp:      hdr.MinTimestamp,
-			MaxTimestamp:      hdr.MaxTimestamp,
-			RecordCount:       hdr.RecordCount,
-			SizeBytes:         int64(len(raw)),
-			UncompressedBytes: hdr.UncompressedLen,
-			Compression:       compressionName(hdr.Compression),
-			SHA256:            hex.EncodeToString(sum[:]),
-		})
+		status.Segments = append(status.Segments, newSegmentSummary(obj.Key, hdr, sum, int64(len(raw))))
 		status.TotalRecords += uint64(hdr.RecordCount)
 		status.TotalArchiveBytes += int64(len(raw))
 

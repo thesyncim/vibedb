@@ -249,6 +249,35 @@ func (provider *RetainedSourceExportProvider) ObserveSourceExport(
 	return provider.repository.findPublishedSource(request)
 }
 
+func (provider *RetainedSourceExportProvider) withIdleExportPin(
+	ctx context.Context, request SourceControlRequest, fn func(*Repository) error,
+) error {
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	repository, _, err := provider.retainPlan()
+	if err != nil {
+		return err
+	}
+	defer provider.releasePlan()
+	pin, err := provider.claimIdleExportPin(request)
+	if err != nil {
+		return err
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		provider.idleExportPin(request, pin)
+		return cause
+	}
+	if err = fn(repository); err != nil {
+		provider.idleExportPin(request, pin)
+		return err
+	}
+	if pin != nil {
+		return provider.finishExportPin(request, pin, true)
+	}
+	return nil
+}
+
 func (provider *RetainedSourceExportProvider) AbandonSourceExport(
 	ctx context.Context, request SourceControlRequest, witness ArtifactAbandonmentWitness,
 ) error {
@@ -257,34 +286,10 @@ func (provider *RetainedSourceExportProvider) AbandonSourceExport(
 		witness.Owner != request.SourceNode || !descriptorMatchesSourceRequest(witness.Descriptor, request) {
 		return ErrAbandonment
 	}
-	if cause := context.Cause(ctx); cause != nil {
-		return cause
-	}
-	repository, _, err := provider.retainPlan()
-	if err != nil {
+	return provider.withIdleExportPin(ctx, request, func(repository *Repository) error {
+		_, err := repository.AbandonArtifact(witness)
 		return err
-	}
-	pin, err := provider.claimIdleExportPin(request)
-	if err != nil {
-		provider.releasePlan()
-		return err
-	}
-	if cause := context.Cause(ctx); cause != nil {
-		provider.idleExportPin(request, pin)
-		provider.releasePlan()
-		return cause
-	}
-	_, err = repository.AbandonArtifact(witness)
-	if err != nil {
-		provider.idleExportPin(request, pin)
-		provider.releasePlan()
-		return err
-	}
-	if pin != nil {
-		err = provider.finishExportPin(request, pin, true)
-	}
-	provider.releasePlan()
-	return err
+	})
 }
 
 func (provider *RetainedSourceExportProvider) PinSourceExport(
@@ -673,35 +678,11 @@ func (provider *RetainedSourceExportProvider) ReleaseSourceExport(
 		!descriptorMatchesSourceRequest(descriptor, request) {
 		return ErrSourceConflict
 	}
-	if cause := context.Cause(ctx); cause != nil {
-		return cause
-	}
-	repository, _, err := provider.retainPlan()
-	if err != nil {
-		return err
-	}
-	pin, err := provider.claimIdleExportPin(request)
-	if err != nil {
-		provider.releasePlan()
-		return err
-	}
-	if cause := context.Cause(ctx); cause != nil {
-		provider.idleExportPin(request, pin)
-		provider.releasePlan()
-		return cause
-	}
-	if err = repository.ReleasePublished(ArtifactReleaseRequest{
-		Operation: request.Operation, Step: request.Step, Descriptor: descriptor,
-	}); err != nil {
-		provider.idleExportPin(request, pin)
-		provider.releasePlan()
-		return err
-	}
-	if pin != nil {
-		err = provider.finishExportPin(request, pin, true)
-	}
-	provider.releasePlan()
-	return err
+	return provider.withIdleExportPin(ctx, request, func(repository *Repository) error {
+		return repository.ReleasePublished(ArtifactReleaseRequest{
+			Operation: request.Operation, Step: request.Step, Descriptor: descriptor,
+		})
+	})
 }
 
 // Close releases the repository writer claim. Callers must first stop the

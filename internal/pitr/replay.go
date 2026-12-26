@@ -1119,14 +1119,11 @@ func (b *restoreTableBatcher) add(key, val []byte, isDelete bool) error {
 	return nil
 }
 
-func (b *restoreTableBatcher) ApplyEntry(entry ArchivedEntry) error {
-	if len(entry.Data) == 0 {
-		return nil
-	}
-	payload := entry.Data
+func decodeArchivedCommand(data []byte) ([]byte, replication.CommandView, bool) {
+	payload := data
 	cmd, err := replication.OpenCommand(payload)
 	if err != nil {
-		if _, stripped, splitErr := raftmodel.SplitEntryData(entry.Data); splitErr == nil {
+		if _, stripped, splitErr := raftmodel.SplitEntryData(data); splitErr == nil {
 			if strippedCmd, openErr := replication.OpenCommand(stripped); openErr == nil {
 				payload = stripped
 				cmd = strippedCmd
@@ -1134,7 +1131,15 @@ func (b *restoreTableBatcher) ApplyEntry(entry ArchivedEntry) error {
 			}
 		}
 	}
-	if err == nil && cmd.Kind() == replication.CommandMutationBatch {
+	return payload, cmd, err == nil && cmd.Kind() == replication.CommandMutationBatch
+}
+
+func (b *restoreTableBatcher) ApplyEntry(entry ArchivedEntry) error {
+	if len(entry.Data) == 0 {
+		return nil
+	}
+	payload, cmd, isBatch := decodeArchivedCommand(entry.Data)
+	if isBatch {
 		if cmd.MutationCount() == 0 {
 			return nil
 		}
@@ -1202,18 +1207,8 @@ func applyEntryToRestoredTable(col *durable.Table, entry ArchivedEntry) error {
 	if len(entry.Data) == 0 {
 		return nil
 	}
-	payload := entry.Data
-	cmd, err := replication.OpenCommand(payload)
-	if err != nil {
-		if _, stripped, splitErr := raftmodel.SplitEntryData(entry.Data); splitErr == nil {
-			if strippedCmd, openErr := replication.OpenCommand(stripped); openErr == nil {
-				payload = stripped
-				cmd = strippedCmd
-				err = nil
-			}
-		}
-	}
-	if err == nil && cmd.Kind() == replication.CommandMutationBatch {
+	payload, cmd, isBatch := decodeArchivedCommand(entry.Data)
+	if isBatch {
 		if cmd.MutationCount() == 0 {
 			return nil
 		}

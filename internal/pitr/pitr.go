@@ -772,13 +772,9 @@ func (r *Replayer) Recover(
 			lastKey := walObjs[len(walObjs)-1].Key
 			_, lastLSN, _, keyOK := parseWALSegmentObjectKey(lastKey)
 			if !keyOK {
-				lastRaw, err := r.store.Get(ctx, lastKey)
+				lastHdr, err := readSegmentHeaderFromStore(ctx, r.store, lastKey)
 				if err != nil {
-					return RecoveryResult{}, fmt.Errorf("pitr: read latest wal segment %q: %w", lastKey, err)
-				}
-				lastHdr, _, err := decodeSegmentHeader(lastRaw)
-				if err != nil {
-					return RecoveryResult{}, fmt.Errorf("pitr: segment %q: %w", lastKey, err)
+					return RecoveryResult{}, err
 				}
 				lastLSN = lastHdr.LastLSN
 			}
@@ -789,14 +785,9 @@ func (r *Replayer) Recover(
 		if target.Kind == TargetKindTime {
 			latest := selected.manifest.TimestampUnixNano
 			if len(walObjs) > 0 {
-				lastKey := walObjs[len(walObjs)-1].Key
-				lastRaw, err := r.store.Get(ctx, lastKey)
+				lastHdr, err := readSegmentHeaderFromStore(ctx, r.store, walObjs[len(walObjs)-1].Key)
 				if err != nil {
-					return RecoveryResult{}, fmt.Errorf("pitr: read latest wal segment %q: %w", lastKey, err)
-				}
-				lastHdr, _, err := decodeSegmentHeader(lastRaw)
-				if err != nil {
-					return RecoveryResult{}, fmt.Errorf("pitr: segment %q: %w", lastKey, err)
+					return RecoveryResult{}, err
 				}
 				latest = max(latest, lastHdr.MaxTimestamp)
 			}
@@ -1181,6 +1172,30 @@ type loadedManifest struct {
 	manifest *BaseBackupManifest
 }
 
+func readSegmentHeaderFromStore(ctx context.Context, store ObjectStore, key string) (SegmentHeader, error) {
+	raw, err := store.Get(ctx, key)
+	if err != nil {
+		return SegmentHeader{}, fmt.Errorf("pitr: read latest wal segment %q: %w", key, err)
+	}
+	hdr, _, err := decodeSegmentHeader(raw)
+	if err != nil {
+		return SegmentHeader{}, fmt.Errorf("pitr: segment %q: %w", key, err)
+	}
+	return hdr, nil
+}
+
+func sortManifests(manifests []loadedManifest) {
+	sort.Slice(manifests, func(i, j int) bool {
+		if manifests[i].manifest.BaseLSN != manifests[j].manifest.BaseLSN {
+			return manifests[i].manifest.BaseLSN < manifests[j].manifest.BaseLSN
+		}
+		if manifests[i].manifest.TimestampUnixNano != manifests[j].manifest.TimestampUnixNano {
+			return manifests[i].manifest.TimestampUnixNano < manifests[j].manifest.TimestampUnixNano
+		}
+		return manifests[i].manifest.BackupID < manifests[j].manifest.BackupID
+	})
+}
+
 func loadAllManifests(ctx context.Context, store ObjectStore) ([]loadedManifest, error) {
 	objs, err := store.List(ctx, prefixBackups)
 	if err != nil {
@@ -1201,15 +1216,7 @@ func loadAllManifests(ctx context.Context, store ObjectStore) ([]loadedManifest,
 		}
 		manifests = append(manifests, loadedManifest{key: obj.Key, manifest: m})
 	}
-	sort.Slice(manifests, func(i, j int) bool {
-		if manifests[i].manifest.BaseLSN != manifests[j].manifest.BaseLSN {
-			return manifests[i].manifest.BaseLSN < manifests[j].manifest.BaseLSN
-		}
-		if manifests[i].manifest.TimestampUnixNano != manifests[j].manifest.TimestampUnixNano {
-			return manifests[i].manifest.TimestampUnixNano < manifests[j].manifest.TimestampUnixNano
-		}
-		return manifests[i].manifest.BackupID < manifests[j].manifest.BackupID
-	})
+	sortManifests(manifests)
 	return manifests, nil
 }
 
