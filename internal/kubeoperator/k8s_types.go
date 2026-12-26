@@ -2,6 +2,7 @@ package kubeoperator
 
 import (
 	"encoding/json"
+	"maps"
 	"time"
 )
 
@@ -49,16 +50,10 @@ func (m ObjectMeta) DeepCopy() ObjectMeta {
 		out.DeletionTimestamp = &t
 	}
 	if len(m.Labels) > 0 {
-		out.Labels = make(map[string]string, len(m.Labels))
-		for k, v := range m.Labels {
-			out.Labels[k] = v
-		}
+		out.Labels = maps.Clone(m.Labels)
 	}
 	if len(m.Annotations) > 0 {
-		out.Annotations = make(map[string]string, len(m.Annotations))
-		for k, v := range m.Annotations {
-			out.Annotations[k] = v
-		}
+		out.Annotations = maps.Clone(m.Annotations)
 	}
 	if len(m.Finalizers) > 0 {
 		out.Finalizers = make([]string, len(m.Finalizers))

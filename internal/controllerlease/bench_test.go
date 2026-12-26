@@ -57,6 +57,35 @@ func TestControllerLeaseHotPathsZeroAlloc(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("MemoryStore.Read allocs = %v, want 0", allocs)
 	}
+	var dstRec LeaseRecord
+	if allocs := testing.AllocsPerRun(1000, func() {
+		exists, rerr := store.ReadInto(ctx, "vibedb/controller/split", &dstRec)
+		if rerr != nil || !exists || dstRec.Epoch != 1 {
+			panic("expected lease record")
+		}
+	}); allocs != 0 {
+		t.Fatalf("MemoryStore.ReadInto allocs = %v, want 0", allocs)
+	}
+	binBuf := make([]byte, 0, 19+maxHolderBytes)
+	if allocs := testing.AllocsPerRun(1000, func() {
+		var exists bool
+		var rerr error
+		binBuf, exists, rerr = store.ReadBinaryInto(ctx, "vibedb/controller/split", binBuf[:0])
+		if rerr != nil || !exists || len(binBuf) == 0 {
+			panic("expected binary lease record")
+		}
+	}); allocs != 0 {
+		t.Fatalf("MemoryStore.ReadBinaryInto allocs = %v, want 0", allocs)
+	}
+	recBuf := make([]LeaseRecord, 0, 4)
+	if allocs := testing.AllocsPerRun(1000, func() {
+		recBuf = store.AppendRecords(recBuf[:0])
+		if len(recBuf) != 1 || recBuf[0].Epoch != 1 {
+			panic("expected appended lease record")
+		}
+	}); allocs != 0 {
+		t.Fatalf("MemoryStore.AppendRecords allocs = %v, want 0", allocs)
+	}
 
 	rec := LeaseRecord{Holder: "frontend-1", Epoch: 7, ExpiresAtUnixNano: clock.Now().UnixNano() + 1e9}
 	buf := make([]byte, 0, 19+maxHolderBytes+sha256.Size)

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"strings"
 	"time"
@@ -502,16 +503,10 @@ func (c *VibeDBCluster) DeepCopy() *VibeDBCluster {
 func (r ResourceRequirements) DeepCopy() ResourceRequirements {
 	var out ResourceRequirements
 	if len(r.Requests) > 0 {
-		out.Requests = make(map[string]string, len(r.Requests))
-		for k, v := range r.Requests {
-			out.Requests[k] = v
-		}
+		out.Requests = maps.Clone(r.Requests)
 	}
 	if len(r.Limits) > 0 {
-		out.Limits = make(map[string]string, len(r.Limits))
-		for k, v := range r.Limits {
-			out.Limits[k] = v
-		}
+		out.Limits = maps.Clone(r.Limits)
 	}
 	return out
 }

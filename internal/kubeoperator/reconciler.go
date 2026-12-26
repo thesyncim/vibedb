@@ -18,9 +18,80 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
 )
+
+const (
+	shardMemberFlagLeader uint8 = 1 << iota
+	shardMemberFlagHealthy
+	shardMemberFlagCaughtUp
+)
+
+type shardMemberEntry struct {
+	health ShardMemberHealth
+	flags  uint8
+}
+
+type shardMemberIndex struct {
+	byPod   bytemap.Table[uint32]
+	entries []shardMemberEntry
+}
+
+func (idx *shardMemberIndex) reset(members []ShardMemberHealth) {
+	idx.byPod.Reset()
+	idx.entries = idx.entries[:0]
+	if len(members) == 0 {
+		return
+	}
+	idx.byPod.Reserve(len(members))
+	if cap(idx.entries) < len(members) {
+		idx.entries = make([]shardMemberEntry, 0, len(members))
+	}
+	for _, m := range members {
+		var flags uint8
+		if m.Role == ShardRoleLeader {
+			flags |= shardMemberFlagLeader
+		}
+		if m.Healthy {
+			flags |= shardMemberFlagHealthy
+		}
+		if m.CaughtUp {
+			flags |= shardMemberFlagCaughtUp
+		}
+		slot := uint32(len(idx.entries))
+		idx.entries = append(idx.entries, shardMemberEntry{health: m, flags: flags})
+		idx.byPod.PutString(m.PodName, slot)
+	}
+}
+
+func (idx *shardMemberIndex) has(podName string) bool {
+	if idx == nil {
+		return false
+	}
+	return idx.byPod.HasString(podName)
+}
+
+func (idx *shardMemberIndex) lookup(podName string) (ShardMemberHealth, uint8, bool) {
+	if idx == nil {
+		return ShardMemberHealth{}, 0, false
+	}
+	slot, ok := idx.byPod.GetString(podName)
+	if !ok {
+		return ShardMemberHealth{}, 0, false
+	}
+	e := idx.entries[slot]
+	return e.health, e.flags, true
+}
+
+func (idx *shardMemberIndex) isLeader(podName string) bool {
+	if idx == nil {
+		return false
+	}
+	slot, ok := idx.byPod.GetString(podName)
+	return ok && idx.entries[slot].flags&shardMemberFlagLeader != 0
+}
 
 const (
 	defaultRequeueDelay     = 5 * time.Second
@@ -47,6 +118,31 @@ type Reconciler struct {
 
 	waitMu           sync.Mutex
 	rolloutWaitSince map[NamespacedName]time.Time
+	memberIndexPool  sync.Pool
+}
+
+func (r *Reconciler) acquireMemberIndex(members []ShardMemberHealth) *shardMemberIndex {
+	if len(members) == 0 {
+		return nil
+	}
+	var idx *shardMemberIndex
+	if v := r.memberIndexPool.Get(); v != nil {
+		idx = v.(*shardMemberIndex)
+	} else {
+		idx = &shardMemberIndex{}
+	}
+	idx.reset(members)
+	return idx
+}
+
+func (r *Reconciler) releaseMemberIndex(idx *shardMemberIndex) {
+	if idx == nil {
+		return
+	}
+	idx.byPod.Reset()
+	clear(idx.entries)
+	idx.entries = idx.entries[:0]
+	r.memberIndexPool.Put(idx)
 }
 
 // NewReconciler constructs a Reconciler with safe defaults.
@@ -427,20 +523,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 		}, r.now())
 	}
 
-	memberByPod := make(map[string]ShardMemberHealth, len(quorum.Members))
-	for _, m := range quorum.Members {
-		memberByPod[m.PodName] = m
-	}
+	memberByPod := r.acquireMemberIndex(quorum.Members)
+	defer r.releaseMemberIndex(memberByPod)
 
 	// 11. Scale-out: wait for new pods to become ready and join them into the Raft cluster.
 	if r.Admin != nil && quorumErr == nil && quorum.QuorumHealthy && len(quorum.Members) > 0 {
-		sortedAsc := sortPodsByOrdinal(shardPods, false)
+		var sortBuf [8]Pod
+		sortedAsc := appendPodsSortedByOrdinal(sortBuf[:0], shardPods, false)
 		joinedAny := false
 		for _, pod := range sortedAsc {
 			if !isPodReady(pod) {
 				continue
 			}
-			if _, known := memberByPod[pod.Metadata.Name]; known {
+			if memberByPod.has(pod.Metadata.Name) {
 				continue
 			}
 			if joinErr := r.Admin.JoinNode(ctx, desired, pod.Metadata.Name); joinErr != nil {
@@ -676,7 +771,7 @@ func (r *Reconciler) reconcileRollingUpgrade(
 	outdatedGateways []Pod,
 	quorum ClusterQuorumStatus,
 	quorumHealthy bool,
-	memberByPod map[string]ShardMemberHealth,
+	memberByPod *shardMemberIndex,
 ) (ReconcileResult, bool, error) {
 	now := r.now()
 
@@ -715,7 +810,7 @@ func (r *Reconciler) reconcileRollingUpgrade(
 				break
 			}
 			if r.Admin != nil {
-				member, ok := memberByPod[pod.Metadata.Name]
+				member, flags, ok := memberByPod.lookup(pod.Metadata.Name)
 				if !ok {
 					var hErr error
 					member, hErr = r.Admin.GetPodHealth(ctx, desired, pod.Metadata.Name)
@@ -723,8 +818,14 @@ func (r *Reconciler) reconcileRollingUpgrade(
 						waitingReason = fmt.Sprintf("waiting for shard pod %s health: %v", pod.Metadata.Name, hErr)
 						break
 					}
+					if member.Healthy {
+						flags |= shardMemberFlagHealthy
+					}
+					if member.CaughtUp {
+						flags |= shardMemberFlagCaughtUp
+					}
 				}
-				if !member.Healthy || !member.CaughtUp {
+				if flags&(shardMemberFlagHealthy|shardMemberFlagCaughtUp) != (shardMemberFlagHealthy | shardMemberFlagCaughtUp) {
 					waitingReason = fmt.Sprintf("waiting for shard pod %s Raft replica catch-up (healthy=%t caughtUp=%t lag=%d)",
 						pod.Metadata.Name, member.Healthy, member.CaughtUp, member.LagEntries)
 					break
@@ -1057,21 +1158,14 @@ func (r *Reconciler) inspectTLS(ctx context.Context, cluster *VibeDBCluster) (tl
 		return nil
 	}
 
-	keys := make([]string, 0, len(secret.Data))
-	for k := range secret.Data {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	var keyBuf [16]string
+	keys := appendSortedMapKeys(keyBuf[:0], secret.Data)
 	for _, k := range keys {
 		if failure := checkPEM(k, secret.Data[k]); failure != nil {
 			return *failure, nil
 		}
 	}
-	sKeys := make([]string, 0, len(secret.StringData))
-	for k := range secret.StringData {
-		sKeys = append(sKeys, k)
-	}
-	sort.Strings(sKeys)
+	sKeys := appendSortedMapKeys(keyBuf[:0], secret.StringData)
 	for _, k := range sKeys {
 		if failure := checkPEM(k, []byte(secret.StringData[k])); failure != nil {
 			return *failure, nil
@@ -1116,31 +1210,34 @@ func (r *Reconciler) inspectTLS(ctx context.Context, cluster *VibeDBCluster) (tl
 	}, nil
 }
 
+func appendSortedMapKeys[V any](dst []string, m map[string]V) []string {
+	start := len(dst)
+	for k := range m {
+		dst = append(dst, k)
+	}
+	slices.Sort(dst[start:])
+	return dst
+}
+
 func hashSecretData(secret *Secret) string {
 	h := sha256.New()
-	keys := make([]string, 0, len(secret.Data))
-	for k := range secret.Data {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
+	var keyBuf [16]string
+	keys := appendSortedMapKeys(keyBuf[:0], secret.Data)
+	var sep [1]byte
 	for _, k := range keys {
 		_, _ = io.WriteString(h, "d:")
 		_, _ = io.WriteString(h, k)
-		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(sep[:])
 		_, _ = h.Write(secret.Data[k])
-		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(sep[:])
 	}
-	sKeys := make([]string, 0, len(secret.StringData))
-	for k := range secret.StringData {
-		sKeys = append(sKeys, k)
-	}
-	sort.Strings(sKeys)
+	sKeys := appendSortedMapKeys(keyBuf[:0], secret.StringData)
 	for _, k := range sKeys {
 		_, _ = io.WriteString(h, "s:")
 		_, _ = io.WriteString(h, k)
-		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(sep[:])
 		_, _ = io.WriteString(h, secret.StringData[k])
-		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(sep[:])
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -1857,14 +1954,11 @@ func findOutdatedGatewayPods(pods []Pod, desiredImage, desiredTLSHash string) []
 	return outdated
 }
 
-func isLeaderPod(podName string, quorum ClusterQuorumStatus, memberByPod map[string]ShardMemberHealth) bool {
+func isLeaderPod(podName string, quorum ClusterQuorumStatus, memberByPod *shardMemberIndex) bool {
 	if quorum.LeaderPod != "" && quorum.LeaderPod == podName {
 		return true
 	}
-	if member, ok := memberByPod[podName]; ok && member.Role == ShardRoleLeader {
-		return true
-	}
-	return false
+	return memberByPod.isLeader(podName)
 }
 
 func extractOrdinal(podName string) int {
@@ -1879,11 +1973,12 @@ func extractOrdinal(podName string) int {
 	return n
 }
 
-func sortPodsByOrdinal(pods []Pod, descending bool) []Pod {
-	out := make([]Pod, len(pods))
-	copy(out, pods)
-	sort.Slice(out, func(i, j int) bool {
-		oi, oj := extractOrdinal(out[i].Metadata.Name), extractOrdinal(out[j].Metadata.Name)
+func appendPodsSortedByOrdinal(dst, pods []Pod, descending bool) []Pod {
+	start := len(dst)
+	dst = append(dst, pods...)
+	sort.Slice(dst[start:], func(i, j int) bool {
+		a, b := dst[start+i].Metadata.Name, dst[start+j].Metadata.Name
+		oi, oj := extractOrdinal(a), extractOrdinal(b)
 		if oi != oj {
 			if descending {
 				return oi > oj
@@ -1891,11 +1986,15 @@ func sortPodsByOrdinal(pods []Pod, descending bool) []Pod {
 			return oi < oj
 		}
 		if descending {
-			return out[i].Metadata.Name > out[j].Metadata.Name
+			return a > b
 		}
-		return out[i].Metadata.Name < out[j].Metadata.Name
+		return a < b
 	})
-	return out
+	return dst
+}
+
+func sortPodsByOrdinal(pods []Pod, descending bool) []Pod {
+	return appendPodsSortedByOrdinal(make([]Pod, 0, len(pods)), pods, descending)
 }
 
 func extractImageTag(image string) string {
