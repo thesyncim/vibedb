@@ -22,7 +22,6 @@ const (
 	ctrCRCLen = 4
 
 	treeMaxDictInt = 4096
-	treeMaxDictFlt = 4096
 	treeMaxDictStr = 8192
 )
 
@@ -150,7 +149,6 @@ type TreeEncodeScratch struct {
 
 	bestBuf []byte
 	rawBuf  []byte
-	candBuf []byte
 	ransBuf []byte
 
 	deltas     []int64
@@ -186,7 +184,6 @@ type TreeEncodeScratch struct {
 	shredComp      []byte
 	oct            [4][]int64
 	dotOut         []byte
-	dotEnc         []byte
 	condPack       []byte
 	condComp       []byte
 	condModelBuf   []byte
@@ -807,10 +804,6 @@ func encodeBestBytes(rows [][]byte, ci, nRows int, prevCards []uint32, sc *TreeE
 	}
 	sc.bestBuf = best
 	return bestStrat, bestP0, best, myCard
-}
-
-func encodeRawBytesPayload(rows [][]byte) []byte {
-	return encodeRawBytesPayloadInto(nil, rows)
 }
 
 func encodeRawBytesPayloadInto(dst []byte, rows [][]byte) []byte {

@@ -15,6 +15,11 @@ var (
 	findJSONBOutsideSpecialImpl = findJSONBOutsideSpecialScalar
 )
 
+func allBits01(s string) bool              { return allBits01Impl(s) }
+func allHexASCII(s string) bool            { return allHexASCIIImpl(s) }
+func findQuoteOrSlash(s string) int        { return findQuoteOrSlashImpl(s) }
+func findJSONBOutsideSpecial(s string) int { return findJSONBOutsideSpecialImpl(s) }
+
 func init() {
 	if !archsimd.X86.AVX2() {
 		return

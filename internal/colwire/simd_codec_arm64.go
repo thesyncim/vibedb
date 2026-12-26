@@ -7,15 +7,21 @@ import (
 	"simd/archsimd"
 )
 
-var (
-	bitpackEncodeU64Impl    = bitpackEncodeU64NEON
-	bitpackDecodeU64Impl    = bitpackDecodeU64NEON
-	bitpackDecodeU32Impl    = bitpackDecodeU32NEON
-	findJSONEscapeImpl      = findJSONEscapeNEON
-	bitmapAndNotImpl        = bitmapAndNotNEON
-	bitmapFilterIndicesImpl = bitmapFilterIndicesNEON
-	popCountBitsImpl        = popCountBitsNEON
-)
+func bitpackEncodeU64Impl(out []byte, vals []uint64, bw uint8) bool {
+	return bitpackEncodeU64NEON(out, vals, bw)
+}
+func bitpackDecodeU64Impl(dst []uint64, src []byte, bw uint8) {
+	bitpackDecodeU64NEON(dst, src, bw)
+}
+func bitpackDecodeU32Impl(dst []uint32, src []byte, bw uint8) {
+	bitpackDecodeU32NEON(dst, src, bw)
+}
+func findJSONEscapeImpl(b []byte) int     { return findJSONEscapeNEON(b) }
+func bitmapAndNotImpl(dst, a, b []uint64) { bitmapAndNotNEON(dst, a, b) }
+func bitmapFilterIndicesImpl(out []uint32, bm []uint64, n int) []uint32 {
+	return bitmapFilterIndicesNEON(out, bm, n)
+}
+func popCountBitsImpl(bm []uint64) int { return popCountBitsNEON(bm) }
 
 func findJSONEscapeNEON(b []byte) int {
 	n := len(b)

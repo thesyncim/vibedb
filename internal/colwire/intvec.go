@@ -265,7 +265,6 @@ func (d *Decoder) readModeVec(r *reader, mode byte, n int) []int64 {
 		base := r.varint()
 		bw := int(mode)
 		if r.bad {
-			r.bad = true
 			return nil
 		}
 		packed := r.bytes(columnbatch.PackedByteLen(n, bw))

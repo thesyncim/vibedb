@@ -2,9 +2,7 @@
 
 package pginput
 
-var (
-	allBits01Impl               = allBits01Scalar
-	allHexASCIIImpl             = allHexASCIIScalar
-	findQuoteOrSlashImpl        = findQuoteOrSlashScalar
-	findJSONBOutsideSpecialImpl = findJSONBOutsideSpecialScalar
-)
+func allBits01(s string) bool              { return allBits01Scalar(s) }
+func allHexASCII(s string) bool            { return allHexASCIIScalar(s) }
+func findQuoteOrSlash(s string) int        { return findQuoteOrSlashScalar(s) }
+func findJSONBOutsideSpecial(s string) int { return findJSONBOutsideSpecialScalar(s) }

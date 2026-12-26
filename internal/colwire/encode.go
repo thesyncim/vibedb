@@ -240,7 +240,6 @@ type Encoder struct {
 	shapes          shapeWork
 	kept            storeio.ColumnBlock
 	keptNulls       []uint64
-	keptNonNull     []uint64
 	keptIdx         []uint32
 	forDeltaScratch []uint64
 }

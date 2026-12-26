@@ -403,7 +403,7 @@ func hashString(s string) uint64 {
 // eqArenaBytes compares arena[off:off+len(key)] against key using inline word
 // comparisons for short keys (<=24B) to avoid calling runtime.memequal.
 // Callers must verify int(e.len) == len(key) first.
-func eqArenaBytes(arena []byte, off, _ uint32, key []byte) bool {
+func eqArenaBytes(arena []byte, off uint32, key []byte) bool {
 	klen := len(key)
 	a := arena[int(off) : int(off)+klen]
 	if klen <= 16 {
@@ -428,7 +428,7 @@ func eqArenaBytes(arena []byte, off, _ uint32, key []byte) bool {
 // eqArenaString compares arena[off:off+len(key)] against string key using inline
 // word comparisons for short keys (<=24B) to avoid calling runtime.memequal.
 // Callers must verify int(e.len) == len(key) first.
-func eqArenaString(arena []byte, off, _ uint32, key string) bool {
+func eqArenaString(arena []byte, off uint32, key string) bool {
 	klen := len(key)
 	a := arena[int(off) : int(off)+klen]
 	if klen <= 16 {
@@ -556,7 +556,7 @@ func (t *Table[V]) Put(key []byte, val V) (prev V, replaced bool) {
 	g := grp.ctrl
 	for m := matchH2(g, tag); m != 0; m &= m - 1 {
 		e := &grp.entries[bits.TrailingZeros64(m)>>3]
-		if int(e.len) == klen && eqArenaBytes(arena, e.off, e.len, key) {
+		if int(e.len) == klen && eqArenaBytes(arena, e.off, key) {
 			prev = e.val
 			e.val = val
 			return prev, true
@@ -596,7 +596,7 @@ func (t *Table[V]) Put(key []byte, val V) (prev V, replaced bool) {
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && eqArenaBytes(arena, e.off, e.len, key) {
+			if int(e.len) == klen && eqArenaBytes(arena, e.off, key) {
 				prev = e.val
 				e.val = val
 				return prev, true
@@ -659,7 +659,7 @@ func (t *Table[V]) GetOrPut(key []byte, val V) (out V, inserted bool) {
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && eqArenaBytes(arena, e.off, e.len, key) {
+			if int(e.len) == klen && eqArenaBytes(arena, e.off, key) {
 				return e.val, false
 			}
 		}
@@ -747,7 +747,7 @@ func (t *Table[V]) PutString(key string, val V) (prev V, replaced bool) {
 	g := grp.ctrl
 	for m := matchH2(g, tag); m != 0; m &= m - 1 {
 		e := &grp.entries[bits.TrailingZeros64(m)>>3]
-		if int(e.len) == klen && eqArenaString(arena, e.off, e.len, key) {
+		if int(e.len) == klen && eqArenaString(arena, e.off, key) {
 			prev = e.val
 			e.val = val
 			return prev, true
@@ -787,7 +787,7 @@ func (t *Table[V]) PutString(key string, val V) (prev V, replaced bool) {
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && eqArenaString(arena, e.off, e.len, key) {
+			if int(e.len) == klen && eqArenaString(arena, e.off, key) {
 				prev = e.val
 				e.val = val
 				return prev, true
@@ -989,7 +989,7 @@ func (t *Table[V]) Get(key []byte) (val V, ok bool) {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && eqArenaBytes(arena, e.off, e.len, key) {
+			if int(e.len) == klen && eqArenaBytes(arena, e.off, key) {
 				return e.val, true
 			}
 		}
@@ -1019,7 +1019,7 @@ func (t *Table[V]) GetPtr(key []byte) (*V, bool) {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && eqArenaBytes(arena, e.off, e.len, key) {
+			if int(e.len) == klen && eqArenaBytes(arena, e.off, key) {
 				return &e.val, true
 			}
 		}
@@ -1049,7 +1049,7 @@ func (t *Table[V]) Has(key []byte) bool {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && eqArenaBytes(arena, e.off, e.len, key) {
+			if int(e.len) == klen && eqArenaBytes(arena, e.off, key) {
 				return true
 			}
 		}
@@ -1080,7 +1080,7 @@ func (t *Table[V]) Delete(key []byte) (prev V, deleted bool) {
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			shift := uint(bits.TrailingZeros64(m)) &^ 7
 			e := &grp.entries[shift>>3]
-			if int(e.len) == klen && eqArenaBytes(arena, e.off, e.len, key) {
+			if int(e.len) == klen && eqArenaBytes(arena, e.off, key) {
 				prev = e.val
 				t.deadBytes += int(e.len)
 				if t.hasPtr {
@@ -1130,7 +1130,7 @@ func (t *Table[V]) GetString(key string) (val V, ok bool) {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && eqArenaString(arena, e.off, e.len, key) {
+			if int(e.len) == klen && eqArenaString(arena, e.off, key) {
 				return e.val, true
 			}
 		}
@@ -1161,7 +1161,7 @@ func (t *Table[V]) GetPtrString(key string) (*V, bool) {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && eqArenaString(arena, e.off, e.len, key) {
+			if int(e.len) == klen && eqArenaString(arena, e.off, key) {
 				return &e.val, true
 			}
 		}
@@ -1192,7 +1192,7 @@ func (t *Table[V]) HasString(key string) bool {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && eqArenaString(arena, e.off, e.len, key) {
+			if int(e.len) == klen && eqArenaString(arena, e.off, key) {
 				return true
 			}
 		}
@@ -1223,7 +1223,7 @@ func (t *Table[V]) DeleteString(key string) (prev V, deleted bool) {
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			shift := uint(bits.TrailingZeros64(m)) &^ 7
 			e := &grp.entries[shift>>3]
-			if int(e.len) == klen && eqArenaString(arena, e.off, e.len, key) {
+			if int(e.len) == klen && eqArenaString(arena, e.off, key) {
 				prev = e.val
 				t.deadBytes += int(e.len)
 				if t.hasPtr {

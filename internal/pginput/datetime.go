@@ -346,7 +346,7 @@ func finishISOClock(dt *dateTime, hh, mm, ss int, rest string) bool {
 			rest = rest[i:]
 		}
 	}
-	if err := dt.setClock(hh, mm, ss, frac, true); err != nil {
+	if err := dt.setClock(hh, mm, ss, frac); err != nil {
 		return false
 	}
 	if rest == "" {
@@ -484,7 +484,7 @@ func decodeDateTime(text string, preferTime bool) (dateTime, error) {
 				if len(field) == 6 {
 					sec = atoi(field[4:])
 				}
-				if err := dt.setClock(h, m, sec, 0, false); err != nil {
+				if err := dt.setClock(h, m, sec, 0); err != nil {
 					return dt, err
 				}
 			default:
@@ -810,10 +810,10 @@ func (dt *dateTime) setClockText(s string) error {
 		frac++
 	}
 	dt.hasTime = true
-	return dt.setClock(nums[0], nums[1], nums[2], frac, true)
+	return dt.setClock(nums[0], nums[1], nums[2], frac)
 }
 
-func (dt *dateTime) setClock(h, m, s int, frac int64, _ bool) error {
+func (dt *dateTime) setClock(h, m, s int, frac int64) error {
 	// PostgreSQL allows second 60 (a leap second) and 24:00:00, and rolls
 	// rounding up to 24:00:00; anything past it is out of range.
 	if h < 0 || h > 24 || m < 0 || m > 59 || s < 0 || s > 60 {
@@ -936,7 +936,7 @@ func monthNumber(s string) int {
 		if (len(s) == 3 && equalFoldASCII(s, "mar")) || equalFoldASCII(s, "march") {
 			return 3
 		}
-		if (len(s) == 3 && equalFoldASCII(s, "may")) || equalFoldASCII(s, "may") {
+		if equalFoldASCII(s, "may") {
 			return 5
 		}
 	case 'a':
@@ -1014,13 +1014,4 @@ func indexByte(s string, a, b byte) int {
 func append2(dst []byte, v int) []byte {
 	p := (v % 100) * 2
 	return append(dst, fastconv.DigitPairs[p], fastconv.DigitPairs[p+1])
-}
-
-func append4(dst []byte, v int) []byte {
-	pHi := (v / 100 % 100) * 2
-	pLo := (v % 100) * 2
-	return append(dst,
-		fastconv.DigitPairs[pHi], fastconv.DigitPairs[pHi+1],
-		fastconv.DigitPairs[pLo], fastconv.DigitPairs[pLo+1],
-	)
 }

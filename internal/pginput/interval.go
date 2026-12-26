@@ -683,28 +683,18 @@ func intervalUnitOf(w string) intervalUnit {
 	return unitNone
 }
 
-// intervalUnitWords is PostgreSQL's deltatktbl.
+// intervalUnitWords holds PostgreSQL's deltatktbl entries of length >= 8;
+// shorter unit words are matched directly in intervalUnitOf.
 var intervalUnitWords = [...]struct {
 	word string
 	unit intervalUnit
 }{
-	{"us", unitMicrosecond}, {"usec", unitMicrosecond}, {"usecs", unitMicrosecond},
 	{"useconds", unitMicrosecond}, {"microsecon", unitMicrosecond},
 	{"microsecond", unitMicrosecond}, {"microseconds", unitMicrosecond},
-	{"ms", unitMillisecond}, {"msec", unitMillisecond}, {"msecs", unitMillisecond},
 	{"mseconds", unitMillisecond}, {"millisecon", unitMillisecond},
 	{"millisecond", unitMillisecond}, {"milliseconds", unitMillisecond},
-	{"sec", unitSecond}, {"secs", unitSecond}, {"second", unitSecond}, {"seconds", unitSecond},
-	{"min", unitMinute}, {"mins", unitMinute}, {"minute", unitMinute}, {"minutes", unitMinute},
-	{"hr", unitHour}, {"hrs", unitHour}, {"hour", unitHour}, {"hours", unitHour},
-	{"day", unitDay}, {"days", unitDay},
-	{"week", unitWeek}, {"weeks", unitWeek},
-	{"mon", unitMonth}, {"mons", unitMonth}, {"month", unitMonth}, {"months", unitMonth},
-	{"yr", unitYear}, {"yrs", unitYear}, {"year", unitYear}, {"years", unitYear},
-	{"dec", unitDecade}, {"decs", unitDecade}, {"decade", unitDecade}, {"decades", unitDecade},
-	{"cent", unitCentury}, {"century", unitCentury}, {"centuries", unitCentury},
-	{"mil", unitMillennium}, {"mils", unitMillennium}, {"millennium", unitMillennium},
-	{"millennia", unitMillennium},
+	{"centuries", unitCentury},
+	{"millennium", unitMillennium}, {"millennia", unitMillennium},
 }
 
 // AppendInterval appends iv in PostgreSQL's IntervalStyle postgres output:
