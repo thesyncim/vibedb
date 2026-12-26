@@ -8,7 +8,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+
+	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 func makeStructuredJSONEntries(n int, delta bool) []RecoveryBatchEntry {
@@ -363,6 +367,57 @@ func TestVJW1JournalZeroAllocs(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("warm VJW1 Replay allocated %.2f allocs/run", allocs)
+	}
+}
+
+func TestVJWCompressorCacheSurvivesGCAndBoundsCap(t *testing.T) {
+	DrainVJWCompressorCache()
+	t.Cleanup(DrainVJWCompressorCache)
+
+	// Push more than vjwCompressorCacheCap instances; only the cap may be retained.
+	ptrs := make([]*lz4.Compressor, vjwCompressorCacheCap+3)
+	for i := range ptrs {
+		ptrs[i] = new(lz4.Compressor)
+		putVJWCompressor(ptrs[i])
+	}
+	retained := 0
+	for i := range vjwCompressorSlots {
+		if vjwCompressorSlots[i].Load() != nil {
+			retained++
+		}
+	}
+	if retained != vjwCompressorCacheCap {
+		t.Fatalf("retained %d compressors, want cap %d", retained, vjwCompressorCacheCap)
+	}
+
+	// Must survive multiple GC cycles even under low GOGC.
+	runtime.GC()
+	runtime.GC()
+	got := getVJWCompressor()
+	found := false
+	for i := range vjwCompressorCacheCap {
+		if got == ptrs[i] {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("cached compressor was dropped across GC")
+	}
+	putVJWCompressor(got)
+
+	if a := alloctest.PerRun(500, func() {
+		c := getVJWCompressor()
+		putVJWCompressor(c)
+	}); a != 0 {
+		t.Fatalf("warm get/put compressor allocs = %.2f, want 0", a)
+	}
+
+	DrainVJWCompressorCache()
+	for i := range vjwCompressorSlots {
+		if vjwCompressorSlots[i].Load() != nil {
+			t.Fatalf("slot %d still populated after DrainVJWCompressorCache", i)
+		}
 	}
 }
 

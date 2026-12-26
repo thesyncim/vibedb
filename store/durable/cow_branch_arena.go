@@ -3,6 +3,8 @@ package durable
 import (
 	"hash/crc32"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // Pointer-free open-addressed hash tables, free-list node/leaf/branch pools,
@@ -293,10 +295,35 @@ func (s *CowBranchStore) allocPayload(n uint64) uint64 {
 	need := int(off + n)
 	if cap(s.payload) < need {
 		s.payload = slices.Grow(s.payload, int(n))
+		s.retrackPayloadLocked(uint64(cap(s.payload)))
 	}
 	s.payload = s.payload[:need]
 	clear(s.payload[off:need])
 	return off
+}
+
+func (s *CowBranchStore) retrackPayloadLocked(newCap uint64) {
+	if newCap == s.payloadTracked {
+		return
+	}
+	if s.payloadTracked > 0 {
+		memlife.RecordFree(memlife.TagCowBranch, s.payloadTrackID, s.payloadTracked)
+		s.payloadTracked = 0
+		s.payloadTrackID = 0
+	}
+	if newCap > 0 {
+		s.payloadTrackID = memlife.RecordAlloc(memlife.TagCowBranch, newCap)
+		s.payloadTracked = newCap
+	}
+}
+
+func (s *CowBranchStore) releasePayloadLocked() {
+	if s.payloadTracked > 0 {
+		memlife.RecordFree(memlife.TagCowBranch, s.payloadTrackID, s.payloadTracked)
+		s.payloadTracked = 0
+		s.payloadTrackID = 0
+	}
+	s.payload = nil
 }
 
 func (s *CowBranchStore) freePayload(off, n uint64) {

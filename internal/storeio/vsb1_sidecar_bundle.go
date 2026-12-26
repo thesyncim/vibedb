@@ -4,9 +4,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // VSB1 is a single, snapshot-pinned, Castagnoli CRC32C-verified, mmap-loadable
@@ -233,9 +235,11 @@ func WriteVSB1FileAtomic(path string, data []byte) error {
 
 // VSB1MmapFile owns a read-only mapping (or fallback slice) backing a VSB1View.
 type VSB1MmapFile struct {
-	View   VSB1View
-	mapped []byte
-	isMap  bool
+	mu      sync.Mutex
+	View    VSB1View
+	mapped  []byte
+	isMap   bool
+	trackID uint64
 }
 
 // OpenVSB1Mmap opens path read-only, maps it (falling back to ReadFile on
@@ -260,7 +264,11 @@ func OpenVSB1Mmap(path string) (*VSB1MmapFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	mf := &VSB1MmapFile{mapped: data, isMap: isMap}
+	var trackID uint64
+	if isMap && cap(data) > 0 {
+		trackID = memlife.RecordAlloc(memlife.TagStoreIOArena, uint64(cap(data)))
+	}
+	mf := &VSB1MmapFile{mapped: data, isMap: isMap, trackID: trackID}
 	if err := OpenVSB1Into(data, &mf.View); err != nil {
 		_ = mf.Close()
 		return nil, err
@@ -269,17 +277,30 @@ func OpenVSB1Mmap(path string) (*VSB1MmapFile, error) {
 }
 
 // Close releases the underlying mmap (if mapped). Safe to call multiple times.
+// If munmap fails, the mapping remains tracked in memlife so a caller can retry.
 func (m *VSB1MmapFile) Close() error {
-	if m == nil || m.mapped == nil {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mapped == nil {
 		return nil
 	}
 	data := m.mapped
 	isMap := m.isMap
+	trackID := m.trackID
+	if isMap {
+		if err := munmapReadOnly(data); err != nil {
+			return err
+		}
+		if cap(data) > 0 {
+			memlife.RecordFree(memlife.TagStoreIOArena, trackID, uint64(cap(data)))
+		}
+	}
 	m.mapped = nil
 	m.isMap = false
+	m.trackID = 0
 	m.View = VSB1View{}
-	if isMap {
-		return munmapReadOnly(data)
-	}
 	return nil
 }

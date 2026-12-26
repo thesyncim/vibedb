@@ -357,18 +357,18 @@ func (r *Ring) mapQueues(params *ioUringParams) error {
 		}
 	}
 	if err != nil {
-		r.unmapQueues()
+		_ = r.unmapQueues()
 		return fmt.Errorf("io_uring mmap queues: %w", err)
 	}
 	sqeBytes64 := uint64(params.SQEntries) * uint64(unsafe.Sizeof(ioUringSQE{}))
 	if sqeBytes64 > uint64(maxInt()) {
-		r.unmapQueues()
+		_ = r.unmapQueues()
 		return fmt.Errorf("%w: invalid SQE mapping", ErrOverflow)
 	}
 	r.sqesMap, err = syscall.Mmap(r.fd, ioUringOffSQEs, int(sqeBytes64),
 		syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 	if err != nil {
-		r.unmapQueues()
+		_ = r.unmapQueues()
 		return fmt.Errorf("io_uring mmap SQEs: %w", err)
 	}
 
@@ -385,7 +385,7 @@ func (r *Ring) mapQueues(params *ioUringParams) error {
 		!validU32Offset(r.cqRing, params.CQOffsets.Overflow) ||
 		params.CQOffsets.CQEs&7 != 0 ||
 		!validSlice(r.cqRing, params.CQOffsets.CQEs, params.CQEntries, 16) {
-		r.unmapQueues()
+		_ = r.unmapQueues()
 		return fmt.Errorf("%w: kernel returned invalid ring offsets", ErrOverflow)
 	}
 
@@ -401,7 +401,7 @@ func (r *Ring) mapQueues(params *ioUringParams) error {
 	r.cqOverflow = u32At(r.cqRing, params.CQOffsets.Overflow)
 	if *r.sqEntries != params.SQEntries || *r.cqEntries != params.CQEntries ||
 		*r.sqMask+1 != *r.sqEntries || *r.cqMask+1 != *r.cqEntries {
-		r.unmapQueues()
+		_ = r.unmapQueues()
 		return fmt.Errorf("%w: inconsistent ring dimensions", ErrOverflow)
 	}
 	r.sqArray = unsafe.Slice((*uint32)(unsafe.Pointer(&r.sqRing[params.SQOffsets.Array])), params.SQEntries)
@@ -1076,58 +1076,88 @@ func (r *Ring) Close() error {
 	if r.buffers != 0 {
 		if err := ioUringRegister(r.fd, ioUringUnregisterBuffers, nil, 0); err != nil {
 			result = errors.Join(result, fmt.Errorf("io_uring unregister buffers: %w", err))
+		} else {
+			r.buffers = 0
 		}
 	}
 	if r.files != 0 {
 		if err := ioUringRegister(r.fd, ioUringUnregisterFiles, nil, 0); err != nil {
 			result = errors.Join(result, fmt.Errorf("io_uring unregister files: %w", err))
+		} else {
+			r.files = 0
 		}
 	}
-	if err := syscall.Close(r.fd); err != nil {
-		result = errors.Join(result, err)
+	if r.fd >= 0 {
+		if err := syscall.Close(r.fd); err != nil {
+			result = errors.Join(result, err)
+		} else {
+			r.fd = -1
+		}
 	}
 	if len(r.bufferMap) != 0 {
 		if err := releaseArena(r.bufferMap); err != nil {
 			result = errors.Join(result, err)
+		} else {
+			r.bufferMap = nil
+			r.readArena = nil
 		}
 	}
 	if len(r.writeVectorMap) != 0 {
 		if err := releaseArena(r.writeVectorMap); err != nil {
 			result = errors.Join(result, err)
+		} else {
+			r.writeVectorMap = nil
+			r.writeVectors = nil
+			r.writeVectorBuffers = nil
 		}
 	}
-	r.unmapQueues()
+	if err := r.unmapQueues(); err != nil {
+		result = errors.Join(result, err)
+	}
+	if r.fd >= 0 || len(r.bufferMap) != 0 || len(r.writeVectorMap) != 0 ||
+		len(r.sqesMap) != 0 || len(r.sqRing) != 0 || len(r.cqRing) != 0 {
+		return result
+	}
 	r.closed = true
-	r.bufferMap = nil
-	r.writeVectorMap = nil
-	r.writeVectors = nil
-	r.writeVectorBuffers = nil
-	r.readArena = nil
 	r.requests = nil
 	r.freeRequests = nil
 	r.popScratch = nil
 	return result
 }
 
-func (r *Ring) unmapQueues() {
+func (r *Ring) unmapQueues() error {
+	var result error
 	if len(r.sqesMap) != 0 {
-		_ = syscall.Munmap(r.sqesMap)
-		r.sqesMap = nil
+		if err := syscall.Munmap(r.sqesMap); err != nil {
+			result = errors.Join(result, fmt.Errorf("io_uring munmap SQEs: %w", err))
+		} else {
+			r.sqesMap = nil
+		}
 	}
 	if len(r.sqRing) != 0 && len(r.cqRing) != 0 && &r.sqRing[0] == &r.cqRing[0] {
-		_ = syscall.Munmap(r.sqRing)
-		r.sqRing = nil
-		r.cqRing = nil
-		return
+		if err := syscall.Munmap(r.sqRing); err != nil {
+			result = errors.Join(result, fmt.Errorf("io_uring munmap rings: %w", err))
+		} else {
+			r.sqRing = nil
+			r.cqRing = nil
+		}
+		return result
 	}
 	if len(r.sqRing) != 0 {
-		_ = syscall.Munmap(r.sqRing)
-		r.sqRing = nil
+		if err := syscall.Munmap(r.sqRing); err != nil {
+			result = errors.Join(result, fmt.Errorf("io_uring munmap SQ ring: %w", err))
+		} else {
+			r.sqRing = nil
+		}
 	}
 	if len(r.cqRing) != 0 {
-		_ = syscall.Munmap(r.cqRing)
-		r.cqRing = nil
+		if err := syscall.Munmap(r.cqRing); err != nil {
+			result = errors.Join(result, fmt.Errorf("io_uring munmap CQ ring: %w", err))
+		} else {
+			r.cqRing = nil
+		}
 	}
+	return result
 }
 
 func ioUringSetup(entries uint32, params *ioUringParams) (int, error) {

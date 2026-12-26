@@ -4,7 +4,9 @@ package graph
 
 import (
 	"os"
+	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"golang.org/x/sys/unix"
 )
 
@@ -25,5 +27,17 @@ func mapShardFile(f *os.File, size int) ([]byte, func() error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return b, func() error { return unix.Munmap(b) }, nil
+	trackID := memlife.RecordAlloc(memlife.TagVGraph, uint64(cap(b)))
+	var unmapped atomic.Bool
+	return b, func() error {
+		if !unmapped.CompareAndSwap(false, true) {
+			return nil
+		}
+		if err := unix.Munmap(b); err != nil {
+			unmapped.Store(false)
+			return err
+		}
+		memlife.RecordFree(memlife.TagVGraph, trackID, uint64(cap(b)))
+		return nil
+	}, nil
 }

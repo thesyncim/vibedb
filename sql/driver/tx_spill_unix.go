@@ -3,10 +3,12 @@
 package driver
 
 import (
+	"errors"
 	"os"
 	"sync"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"golang.org/x/sys/unix"
 )
 
@@ -50,6 +52,9 @@ func mapSpillRegion(file *os.File, offset uint64, length int, writable bool) ([]
 		}
 		return nil, err
 	}
+	if addr == nil && length > 0 {
+		memlife.AddLive(memlife.TagSpill, uint64(length))
+	}
 	return unsafe.Slice((*byte)(ptr), length), nil
 }
 
@@ -85,4 +90,47 @@ func releaseSpillAddress(addr unsafe.Pointer, length int) {
 	}
 	spillAddressPool.free[length] = append(spillAddressPool.free[length], addr)
 	spillAddressPool.Unlock()
+}
+
+// DrainSpillAddressPool unmaps all retired virtual address ranges cached in
+// spillAddressPool and decrements memlife.TagSpill only for ranges whose OS
+// munmap succeeds.
+func DrainSpillAddressPool() error {
+	spillAddressPool.Lock()
+	pending := spillAddressPool.free
+	spillAddressPool.free = nil
+	spillAddressPool.Unlock()
+
+	if len(pending) == 0 {
+		return nil
+	}
+	var result error
+	var failed map[int][]unsafe.Pointer
+	for length, list := range pending {
+		for _, addr := range list {
+			if err := unix.MunmapPtr(addr, uintptr(length)); err != nil {
+				result = errors.Join(result, err)
+				if failed == nil {
+					failed = make(map[int][]unsafe.Pointer)
+				}
+				failed[length] = append(failed[length], addr)
+				continue
+			}
+			if length > 0 {
+				memlife.SubLive(memlife.TagSpill, uint64(length))
+			}
+		}
+	}
+	if len(failed) > 0 {
+		spillAddressPool.Lock()
+		if spillAddressPool.free == nil {
+			spillAddressPool.free = failed
+		} else {
+			for length, list := range failed {
+				spillAddressPool.free[length] = append(spillAddressPool.free[length], list...)
+			}
+		}
+		spillAddressPool.Unlock()
+	}
+	return result
 }

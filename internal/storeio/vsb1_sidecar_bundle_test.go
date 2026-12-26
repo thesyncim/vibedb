@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 func TestVSB1RoundTripMmapAndCorruption(t *testing.T) {
@@ -126,4 +129,75 @@ func FuzzVSB1Bundle(f *testing.F) {
 			t.Fatal("canonical round-trip mismatch")
 		}
 	})
+}
+
+func TestVSB1AndImageSpoolMemLifecycle(t *testing.T) {
+	disable := memlife.EnableDebugTracking()
+	defer disable()
+	before := memlife.Snapshot()
+
+	// 1. VSB1MmapFile normal open/close + double close.
+	id := VSB1Identity{Generation: 3, RowCount: 64}
+	raw, err := AppendVSB1Into(nil, id, VSB1Sections{VZM1: []byte("z"), VCS1: []byte("s")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ok.vsb1")
+	if err := WriteVSB1FileAtomic(path, raw); err != nil {
+		t.Fatal(err)
+	}
+	mf, err := OpenVSB1Mmap(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mf.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := mf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Corrupt VSB1 file must unmap and leave zero memlife delta.
+	badPath := filepath.Join(dir, "bad.vsb1")
+	bad := append([]byte(nil), raw...)
+	bad[len(bad)-1] ^= 0xff
+	if err := os.WriteFile(badPath, bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if leaked, err := OpenVSB1Mmap(badPath); err == nil {
+		_ = leaked.Close()
+		t.Fatal("corrupt VSB1 opened unexpectedly")
+	}
+
+	// 3. ImageSpool write/map/close + idempotent double close.
+	sp, err := NewImageSpool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("a"), 4096)
+	if err := sp.WriteAt(payload, 0); err != nil {
+		sp.Close()
+		t.Fatal(err)
+	}
+	mapped, err := sp.Map(len(payload))
+	if err != nil {
+		sp.Close()
+		t.Fatal(err)
+	}
+	if len(mapped) != len(payload) {
+		sp.Close()
+		t.Fatalf("mapped len = %d, want %d", len(mapped), len(payload))
+	}
+	sp.Close()
+	sp.Close()
+
+	// 4. ImageSpool closed without mapping.
+	sp2, err := NewImageSpool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp2.Close()
+
+	memlife.AssertDeltaZero(t, before, memlife.TagStoreIOArena, memlife.TagSpill)
 }

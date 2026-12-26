@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 func makeTestLeaf(seed uint64, size int) []byte {
@@ -679,4 +680,70 @@ func BenchmarkCowDiffBranches(b *testing.B) {
 			b.Fatalf("len=%d err=%v", len(dst), err)
 		}
 	}
+}
+
+func TestCowBranchMemLifecycleAndClose(t *testing.T) {
+	disable := memlife.EnableDebugTracking()
+	defer disable()
+	before := memlife.Snapshot()
+
+	s := NewCowBranchStore()
+	if err := s.CreateBranch(1); err != nil {
+		t.Fatal(err)
+	}
+	for i := uint64(0); i < 16; i++ {
+		if _, _, err := s.PutLeaf(1, i, makeTestLeaf(i+1, 256)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := memlife.LiveBytes(memlife.TagCowBranch); got < before.Tags[memlife.TagCowBranch].LiveBytes+16*256 {
+		t.Fatalf("TagCowBranch liveBytes = %d, expected at least +%d", got, 16*256)
+	}
+
+	raw, err := s.MarshalManifestInto(nil)
+	if err != nil {
+		_ = s.Close()
+		t.Fatal(err)
+	}
+	reopened, err := UnmarshalCowBranchStore(raw)
+	if err != nil {
+		_ = s.Close()
+		t.Fatal(err)
+	}
+	if got := memlife.LiveBytes(memlife.TagCowBranch); got <= before.Tags[memlife.TagCowBranch].LiveBytes+uint64(cap(s.payload)) {
+		_ = reopened.Close()
+		_ = s.Close()
+		t.Fatalf("UnmarshalCowBranchStore did not account payload in TagCowBranch (live=%d)", got)
+	}
+	if err := reopened.Close(); err != nil {
+		_ = s.Close()
+		t.Fatal(err)
+	}
+	if err := reopened.Close(); err != nil {
+		_ = s.Close()
+		t.Fatal(err)
+	}
+	if err := reopened.CreateBranch(2); !errors.Is(err, ErrClosed) {
+		_ = s.Close()
+		t.Fatalf("CreateBranch after Close = %v, want ErrClosed", err)
+	}
+	if _, err := reopened.MarshalManifestInto(nil); !errors.Is(err, ErrClosed) {
+		_ = s.Close()
+		t.Fatalf("MarshalManifestInto after Close = %v, want ErrClosed", err)
+	}
+
+	// Corrupt manifest after payload allocation must unwind and release tracking.
+	bad := append([]byte(nil), raw...)
+	bad[vcduHdrLen+16] ^= 0xff // corrupt leaf dataOff after payload alloc, before CRC check
+	bad = resignManifest(t, bad)
+	if leaked, err := UnmarshalCowBranchStore(bad); err == nil {
+		_ = leaked.Close()
+		_ = s.Close()
+		t.Fatal("corrupt manifest succeeded unexpectedly")
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	memlife.AssertDeltaZero(t, before, memlife.TagCowBranch)
 }

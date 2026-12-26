@@ -44,6 +44,9 @@ const (
 func (s *CowBranchStore) MarshalManifestInto(dst []byte) ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.closed {
+		return dst[:0], ErrClosed
+	}
 
 	leafMap := make([]uint32, len(s.leaves))
 	var leafCount uint32
@@ -205,6 +208,12 @@ func UnmarshalCowBranchStore(src []byte) (*CowBranchStore, error) {
 	arena := src[payloadOff:payloadEnd]
 
 	s := NewCowBranchStore()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = s.Close()
+		}
+	}()
 	if cap(s.leaves) < int(leafCount)+1 {
 		s.leaves = make([]cowLeaf, 1, int(leafCount)+1)
 	}
@@ -214,8 +223,10 @@ func UnmarshalCowBranchStore(src []byte) (*CowBranchStore, error) {
 	if cap(s.branches) < int(branchCount)+1 {
 		s.branches = make([]cowBranch, 1, int(branchCount)+1)
 	}
-	s.payload = make([]byte, len(arena))
-	copy(s.payload, arena)
+	if len(arena) > 0 {
+		off := s.allocPayload(uint64(len(arena)))
+		copy(s.payload[off:off+uint64(len(arena))], arena)
+	}
 
 	// 1. Validate leaves and populate dedup index.
 	pos := vcduHdrLen
@@ -387,6 +398,7 @@ func UnmarshalCowBranchStore(src []byte) (*CowBranchStore, error) {
 			return nil, ErrCowCorrupt
 		}
 	}
+	ok = true
 	return s, nil
 }
 

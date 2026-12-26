@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/corpus/delta"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"golang.org/x/sys/unix"
 )
@@ -317,4 +318,41 @@ func TestWriteFileAndSweepWithSymlinkedParentDirUnix(t *testing.T) {
 	if err != nil || removed != 1 {
 		t.Fatalf("SweepOrphanTemps(linkDir) = (%d, %v), want (1, nil)", removed, err)
 	}
+}
+
+func TestOpenMmapNoFollowMemLifecycleIdempotent(t *testing.T) {
+	disable := memlife.EnableDebugTracking()
+	defer disable()
+	before := memlife.Snapshot()
+
+	b, err := NewBuilder(BuilderConfig{BaseGen: 9, LiveDocCount: 2, LiveTotalDocLen: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = b.AddTerm("beta", 1)
+	target := filepath.Join(t.TempDir(), "stats.vlxs")
+	if _, err := b.WriteFile(target); err != nil {
+		t.Fatal(err)
+	}
+	region, unmap, err := openMmapNoFollow(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := memlife.LiveBytes(memlife.TagStoreIOArena); got <= before.Tags[memlife.TagStoreIOArena].LiveBytes {
+		_ = region.Close()
+		_ = unmap()
+		t.Fatalf("TagStoreIOArena not incremented on openMmapNoFollow (live=%d)", got)
+	}
+	if err := region.Close(); err != nil {
+		_ = unmap()
+		t.Fatal(err)
+	}
+	if err := unmap(); err != nil {
+		t.Fatal(err)
+	}
+	// Second unmap must be idempotent and not double-free.
+	if err := unmap(); err != nil {
+		t.Fatal(err)
+	}
+	memlife.AssertDeltaZero(t, before, memlife.TagStoreIOArena)
 }

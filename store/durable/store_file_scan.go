@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
@@ -134,12 +135,20 @@ type primaryCurrentScanOverlayCapture struct {
 	dirty     bool
 }
 
-var primaryCurrentScanCapturePool = sync.Pool{
-	New: func() any { return new(primaryCurrentScanOverlayCapture) },
-}
+// primaryCurrentScanCaptureCacheCap bounds retained overlay capture directories
+// (~130 KiB each) across GC cycles so low GOGC does not wipe a sync.Pool and
+// churn multi-MiB allocations while keeping retained memory strictly bounded.
+const primaryCurrentScanCaptureCacheCap = 4
+
+var primaryCurrentScanCaptureSlots [primaryCurrentScanCaptureCacheCap]atomic.Pointer[primaryCurrentScanOverlayCapture]
 
 func acquirePrimaryCurrentScanOverlayCapture() *primaryCurrentScanOverlayCapture {
-	return primaryCurrentScanCapturePool.Get().(*primaryCurrentScanOverlayCapture)
+	for i := range primaryCurrentScanCaptureSlots {
+		if d := primaryCurrentScanCaptureSlots[i].Swap(nil); d != nil {
+			return d
+		}
+	}
+	return new(primaryCurrentScanOverlayCapture)
 }
 
 func releasePrimaryCurrentScanOverlayCapture(d *primaryCurrentScanOverlayCapture) {
@@ -148,7 +157,19 @@ func releasePrimaryCurrentScanOverlayCapture(d *primaryCurrentScanOverlayCapture
 	}
 	d.clearDirty()
 	d.overlay = nil
-	primaryCurrentScanCapturePool.Put(d)
+	for i := range primaryCurrentScanCaptureSlots {
+		if primaryCurrentScanCaptureSlots[i].CompareAndSwap(nil, d) {
+			return
+		}
+	}
+}
+
+// DrainPrimaryCurrentScanCaptureCache releases all cached overlay capture
+// directories so callers or tests can reclaim retained memory explicitly.
+func DrainPrimaryCurrentScanCaptureCache() {
+	for i := range primaryCurrentScanCaptureSlots {
+		primaryCurrentScanCaptureSlots[i].Store(nil)
+	}
 }
 
 func capturePrimaryCurrentScanOverlay(
