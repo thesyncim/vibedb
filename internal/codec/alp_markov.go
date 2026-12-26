@@ -477,59 +477,82 @@ func writeAFMHdr(out []byte, mode, exp, fac uint8, count, patches, bodyLen uint3
 // OpenALPFrame strictly validates an AFM1 frame (magic, version, header/body
 // Castagnoli CRC32C, bounds) and returns an immutable read view.
 func OpenALPFrame(data []byte) (*ALPFrame, error) {
-	if len(data) < afmHdrLen+afmCRCLen || string(data[:4]) != ALPMagic || data[4] != ALPVersion {
-		return nil, ErrALPCorrupt
+	f := &ALPFrame{}
+	if err := openALPFrameValue(f, data); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+// openALPFrameValue validates an AFM1 frame into a caller-provided ALPFrame
+// value so CTR1 -> AFM1 warm decoding performs zero heap allocations.
+func openALPFrameValue(f *ALPFrame, data []byte) error {
+	if f == nil || len(data) < afmHdrLen+afmCRCLen || string(data[:4]) != ALPMagic || data[4] != ALPVersion {
+		return ErrALPCorrupt
 	}
 	if crc32.Checksum(data[:20], shredCRCTable) != binary.LittleEndian.Uint32(data[20:24]) {
-		return nil, ErrALPCorrupt
+		return ErrALPCorrupt
 	}
 	mode, exp, fac := data[5], data[6], data[7]
 	count := binary.LittleEndian.Uint32(data[8:12])
 	patchCount := binary.LittleEndian.Uint32(data[12:16])
 	bodyLen := binary.LittleEndian.Uint32(data[16:20])
 	if mode > afmModeALP || exp > alpMaxExp || fac > exp || patchCount > count {
-		return nil, ErrALPCorrupt
+		return ErrALPCorrupt
 	}
 	if uint64(afmHdrLen)+uint64(bodyLen)+uint64(afmCRCLen) != uint64(len(data)) {
-		return nil, ErrALPCorrupt
+		return ErrALPCorrupt
 	}
 	body := data[afmHdrLen : afmHdrLen+int(bodyLen)]
 	if crc32.Checksum(body, shredCRCTable) != binary.LittleEndian.Uint32(data[afmHdrLen+int(bodyLen):]) {
-		return nil, ErrALPCorrupt
+		return ErrALPCorrupt
 	}
-	f := &ALPFrame{body: body, mode: mode, exp: exp, fac: fac, count: count, patchCount: patchCount}
+	*f = ALPFrame{body: body, mode: mode, exp: exp, fac: fac, count: count, patchCount: patchCount}
 	switch mode {
 	case afmModeRaw:
 		if uint64(count)*8 != uint64(bodyLen) {
-			return nil, ErrALPCorrupt
+			return ErrALPCorrupt
 		}
 	case afmModeConst:
 		if count > 0 && bodyLen != 8 {
-			return nil, ErrALPCorrupt
+			return ErrALPCorrupt
 		}
 	case afmModeALP:
 		if len(body) < 15 {
-			return nil, ErrALPCorrupt
+			return ErrALPCorrupt
 		}
 		f.subMode = body[0]
 		flags := body[1]
 		if f.subMode > afmSubDeltaFOR || flags&^0x03 != 0 {
-			return nil, ErrALPCorrupt
+			return ErrALPCorrupt
 		}
 		f.bitPacked = flags&0x01 != 0
 		f.ransEncoded = flags&0x02 != 0
+		if f.bitPacked && f.ransEncoded {
+			return ErrALPCorrupt
+		}
 		f.forBase = binary.LittleEndian.Uint64(body[2:10])
 		f.forWidth = body[10]
 		f.dataLen = binary.LittleEndian.Uint32(body[11:15])
 		f.dataOff = 15
-		patchBytes := uint64(patchCount) * 12
-		if uint64(f.dataOff)+uint64(f.dataLen)+patchBytes != uint64(bodyLen) {
-			return nil, ErrALPCorrupt
+		if uint64(f.dataOff)+uint64(f.dataLen)+uint64(patchCount)*12 != uint64(bodyLen) {
+			return ErrALPCorrupt
+		}
+		if f.forWidth == 0 {
+			if f.dataLen != 0 || f.bitPacked || f.ransEncoded {
+				return ErrALPCorrupt
+			}
+		} else if f.bitPacked {
+			if f.forWidth > 64 || uint64(f.dataLen) < packedByteLen(uint64(count), f.forWidth) {
+				return ErrALPCorrupt
+			}
+		} else if f.forWidth > 8 || (!f.ransEncoded && uint64(f.dataLen) != uint64(count)*uint64(f.forWidth)) {
+			return ErrALPCorrupt
 		}
 		f.patchIdxOff = f.dataOff + f.dataLen
 		f.patchBitsOff = f.patchIdxOff + patchCount*4
 	}
-	return f, nil
+	return nil
 }
 
 // DecodeALPBatchInto decodes all float64 values bit-exact into dst[:0],
@@ -571,7 +594,6 @@ func (f *ALPFrame) DecodeALPBatchInto(dst []float64, sc *ALPDecodeScratch) ([]fl
 			return out[:0], ErrALPCorrupt
 		}
 		sc.tmp = tr
-		need := n * 8
 		// Decode directly into out via 8-byte stack assembly to avoid an extra slice.
 		var raw8 [8]byte
 		isDelta := f.mode == afmModeByteDeltaRANS
@@ -591,7 +613,6 @@ func (f *ALPFrame) DecodeALPBatchInto(dst []float64, sc *ALPDecodeScratch) ([]fl
 			}
 			out[i] = math.Float64frombits(binary.LittleEndian.Uint64(raw8[:]))
 		}
-		_ = need
 		return out, nil
 	case afmModeALP:
 		data := f.body[f.dataOff : f.dataOff+f.dataLen]
@@ -663,6 +684,11 @@ func (f *ALPFrame) DecodeALPBatchInto(dst []float64, sc *ALPDecodeScratch) ([]fl
 					for i := range n {
 						out[i] = float64(int64(base+uint64(binary.LittleEndian.Uint32(raw[i*4:])))) / scale
 					}
+				case 8:
+					_ = raw[n*8-1]
+					for i := range n {
+						out[i] = float64(int64(base+binary.LittleEndian.Uint64(raw[i*8:]))) / scale
+					}
 				default:
 					for i := range n {
 						var d uint64
@@ -697,6 +723,14 @@ func (f *ALPFrame) DecodeALPBatchInto(dst []float64, sc *ALPDecodeScratch) ([]fl
 					out[0] = float64(acc) / scale
 					for i := 1; i < n; i++ {
 						acc += int64(base + uint64(binary.LittleEndian.Uint32(raw[i*4:])))
+						out[i] = float64(acc) / scale
+					}
+				case 8:
+					_ = raw[n*8-1]
+					acc := int64(base + binary.LittleEndian.Uint64(raw[0:]))
+					out[0] = float64(acc) / scale
+					for i := 1; i < n; i++ {
+						acc += int64(base + binary.LittleEndian.Uint64(raw[i*8:]))
 						out[i] = float64(acc) / scale
 					}
 				default:

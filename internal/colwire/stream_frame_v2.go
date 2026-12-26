@@ -3,6 +3,7 @@ package colwire
 import (
 	"encoding/binary"
 	"errors"
+	"math"
 
 	"github.com/pierrec/lz4/v4"
 
@@ -281,6 +282,10 @@ func (e *StreamBatchEncoder) EncodeBatchIndexedInto(dst []byte, cols []StreamCol
 			}
 		}
 		colLen := len(dst) - colStart
+		if uint64(colLen) > math.MaxUint32 {
+			rollback()
+			return dst[:start], ErrStreamBatchCorrupt
+		}
 		off := dirOff + i*streamBatchDirEntryLen
 		dst[off] = uint8(enc)
 		binary.LittleEndian.PutUint32(dst[off+1:off+5], uint32(colLen))

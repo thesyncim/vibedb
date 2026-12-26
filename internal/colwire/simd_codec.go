@@ -142,39 +142,16 @@ func BitpackDecodeU32Into(dst []uint32, src []byte, count int, bitWidth uint8) (
 // Format: [base: 8B LE][bitWidth: 1B][packed (n-1) zigzag deltas].
 // Zero allocations when dst and scratch are sized by caller.
 func FORDeltaEncodeU64Into(dst []byte, vals []uint64, scratch []uint64) ([]byte, []uint64, uint8, bool) {
-	n := len(vals)
-	if n == 0 {
-		return dst, scratch[:0], 0, true
-	}
-	base := vals[0]
-	if n == 1 {
-		var hdr [9]byte
-		binary.LittleEndian.PutUint64(hdr[0:8], base)
-		hdr[8] = 0
-		return append(dst, hdr[:]...), scratch[:0], 0, true
-	}
-	deltas := n - 1
-	if cap(scratch) < deltas {
-		scratch = make([]uint64, deltas)
-	} else {
-		scratch = scratch[:deltas]
-	}
-	var orAll uint64
-	prev := base
-	for i := range deltas {
-		cur := vals[i+1]
-		d := int64(cur - prev)
-		z := uint64((d << 1) ^ (d >> 63))
-		scratch[i] = z
-		orAll |= z
-		prev = cur
-	}
-	return finishFORDeltaEncode(dst, base, scratch, orAll)
+	return forDeltaEncodeInto(dst, vals, scratch)
 }
 
 // FORDeltaEncodeI64Into encodes signed int64 values using the same wire format
 // as FORDeltaEncodeU64Into without requiring unsafe slice conversion.
 func FORDeltaEncodeI64Into(dst []byte, vals []int64, scratch []uint64) ([]byte, []uint64, uint8, bool) {
+	return forDeltaEncodeInto(dst, vals, scratch)
+}
+
+func forDeltaEncodeInto[T ~int64 | ~uint64](dst []byte, vals []T, scratch []uint64) ([]byte, []uint64, uint8, bool) {
 	n := len(vals)
 	if n == 0 {
 		return dst, scratch[:0], 0, true
@@ -233,6 +210,17 @@ func finishFORDeltaEncode(dst []byte, base uint64, scratch []uint64, orAll uint6
 // FORDeltaEncodeU64Into or FORDeltaEncodeI64Into using caller-owned scratch
 // without requiring unsafe slice conversion.
 func FORDeltaDecodeI64Into(dst []int64, src []byte, count int, scratch []uint64) ([]int64, []uint64, bool) {
+	return forDeltaDecodeInto(dst, src, count, scratch)
+}
+
+// FORDeltaDecodeU64Into decodes count values encoded by FORDeltaEncodeU64Into.
+// Fails closed on truncated input or invalid bitwidth > 64.
+func FORDeltaDecodeU64Into(dst []uint64, src []byte, count int) ([]uint64, bool) {
+	out, _, ok := forDeltaDecodeInto(dst, src, count, nil)
+	return out, ok
+}
+
+func forDeltaDecodeInto[T ~int64 | ~uint64](dst []T, src []byte, count int, scratch []uint64) ([]T, []uint64, bool) {
 	if count == 0 {
 		return dst[:0], scratch[:0], true
 	}
@@ -250,16 +238,16 @@ func FORDeltaDecodeI64Into(dst []int64, src []byte, count int, scratch []uint64)
 		return dst[:0], scratch[:0], false
 	}
 	if cap(dst) < count {
-		dst = make([]int64, count)
+		dst = make([]T, count)
 	} else {
 		dst = dst[:count]
 	}
-	dst[0] = int64(base)
+	dst[0] = T(base)
 	if deltas == 0 {
 		return dst, scratch[:0], true
 	}
 	if bw == 0 {
-		v := int64(base)
+		v := T(base)
 		for i := 1; i < count; i++ {
 			dst[i] = v
 		}
@@ -272,28 +260,31 @@ func FORDeltaDecodeI64Into(dst []int64, src []byte, count int, scratch []uint64)
 		for i, b := range packed[:deltas] {
 			z := uint64(b)
 			cur += uint64(int64(z>>1) ^ -int64(z&1))
-			dst[i+1] = int64(cur)
+			dst[i+1] = T(cur)
 		}
 		return dst, scratch, true
 	case 16:
+		_ = packed[deltas*2-1]
 		for i := range deltas {
 			z := uint64(binary.LittleEndian.Uint16(packed[i*2:]))
 			cur += uint64(int64(z>>1) ^ -int64(z&1))
-			dst[i+1] = int64(cur)
+			dst[i+1] = T(cur)
 		}
 		return dst, scratch, true
 	case 32:
+		_ = packed[deltas*4-1]
 		for i := range deltas {
 			z := uint64(binary.LittleEndian.Uint32(packed[i*4:]))
 			cur += uint64(int64(z>>1) ^ -int64(z&1))
-			dst[i+1] = int64(cur)
+			dst[i+1] = T(cur)
 		}
 		return dst, scratch, true
 	case 64:
+		_ = packed[deltas*8-1]
 		for i := range deltas {
 			z := binary.LittleEndian.Uint64(packed[i*8:])
 			cur += uint64(int64(z>>1) ^ -int64(z&1))
-			dst[i+1] = int64(cur)
+			dst[i+1] = T(cur)
 		}
 		return dst, scratch, true
 	}
@@ -309,7 +300,7 @@ func FORDeltaDecodeI64Into(dst []int64, src []byte, count int, scratch []uint64)
 			}
 			z := (binary.LittleEndian.Uint64(packed[bytePos:]) >> uint(bitPos&7)) & mask
 			cur += uint64(int64(z>>1) ^ -int64(z&1))
-			dst[i+1] = int64(cur)
+			dst[i+1] = T(cur)
 			bitPos += uint64(bw)
 			i++
 		}
@@ -322,7 +313,7 @@ func FORDeltaDecodeI64Into(dst []int64, src []byte, count int, scratch []uint64)
 			}
 			z := (v >> shift) & mask
 			cur += uint64(int64(z>>1) ^ -int64(z&1))
-			dst[i+1] = int64(cur)
+			dst[i+1] = T(cur)
 			bitPos += uint64(bw)
 		}
 		return dst, scratch, true
@@ -336,54 +327,9 @@ func FORDeltaDecodeI64Into(dst []int64, src []byte, count int, scratch []uint64)
 	for i, z := range scratch {
 		d := uint64(int64(z>>1) ^ -int64(z&1))
 		cur += d
-		dst[i+1] = int64(cur)
+		dst[i+1] = T(cur)
 	}
 	return dst, scratch, true
-}
-
-// FORDeltaDecodeU64Into decodes count values encoded by FORDeltaEncodeU64Into.
-// Fails closed on truncated input or invalid bitwidth > 64.
-func FORDeltaDecodeU64Into(dst []uint64, src []byte, count int) ([]uint64, bool) {
-	if count == 0 {
-		return dst[:0], true
-	}
-	if len(src) < 9 {
-		return dst[:0], false
-	}
-	base := binary.LittleEndian.Uint64(src[0:8])
-	bw := src[8]
-	if bw > 64 {
-		return dst[:0], false
-	}
-	deltas := count - 1
-	need, ok := BitpackByteLen(deltas, bw)
-	if !ok || len(src) < 9+need {
-		return dst[:0], false
-	}
-	if cap(dst) < count {
-		dst = make([]uint64, count)
-	} else {
-		dst = dst[:count]
-	}
-	dst[0] = base
-	if deltas == 0 {
-		return dst, true
-	}
-	if bw == 0 {
-		for i := 1; i < count; i++ {
-			dst[i] = base
-		}
-		return dst, true
-	}
-	bitpackDecodeU64Impl(dst[1:], src[9:9+need], bw)
-	cur := base
-	for i := 1; i < count; i++ {
-		z := dst[i]
-		d := uint64(int64(z>>1) ^ -int64(z&1))
-		cur += d
-		dst[i] = cur
-	}
-	return dst, true
 }
 
 // FindJSONEscape returns the index of the first byte in b that requires JSON

@@ -201,6 +201,24 @@ func bitpackEncodeU64NEON(out []byte, vals []uint64, bw uint8) bool {
 			return false
 		}
 		return bitpackEncodeU64Scalar(out[i*4:], vals[i:], bw)
+	case 64:
+		i := 0
+		for n-i >= 8 {
+			v0 := archsimd.LoadUint64x2Array((*[2]uint64)(vals[i:]))
+			v1 := archsimd.LoadUint64x2Array((*[2]uint64)(vals[i+2:]))
+			v2 := archsimd.LoadUint64x2Array((*[2]uint64)(vals[i+4:]))
+			v3 := archsimd.LoadUint64x2Array((*[2]uint64)(vals[i+6:]))
+			v0.ReshapeToUint8s().Store(out[i*8:])
+			v1.ReshapeToUint8s().Store(out[i*8+16:])
+			v2.ReshapeToUint8s().Store(out[i*8+32:])
+			v3.ReshapeToUint8s().Store(out[i*8+48:])
+			i += 8
+		}
+		for n-i >= 2 {
+			archsimd.LoadUint64x2Array((*[2]uint64)(vals[i:])).ReshapeToUint8s().Store(out[i*8:])
+			i += 2
+		}
+		return bitpackEncodeU64Scalar(out[i*8:], vals[i:], bw)
 	}
 	return bitpackEncodeU64Scalar(out, vals, bw)
 }

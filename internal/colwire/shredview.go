@@ -257,7 +257,7 @@ func (d *Decoder) readNode(r *reader, v *View, n, depth int) error {
 
 // plainContent reports whether b can stand between quotes unescaped.
 func plainContent(b []byte) bool {
-	if len(b) >= 16 {
+	if len(b) >= 8 {
 		return FindJSONEscape(b) < 0
 	}
 	for _, c := range b {

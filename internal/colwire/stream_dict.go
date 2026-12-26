@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"math/bits"
 	"slices"
 
@@ -156,7 +157,13 @@ func (e *StreamDictEncoder) EncodeFrameInto(dst []byte, rows [][]byte, sc *Strea
 		}
 	}
 
-	deltaCount := uint32(len(e.ends) - baseCount)
+	dst = appendCSD1Frame(dst, e.generation, baseCount, e.data, e.ends, ids, maxID)
+	e.generation++
+	return dst, uint32(len(e.ends) - baseCount), nil
+}
+
+func appendCSD1Frame(dst []byte, gen uint64, baseCount int, data []byte, ends []uint32, ids []uint32, maxID uint32) []byte {
+	deltaCount := uint32(len(ends) - baseCount)
 	var bitWidth uint8
 	if len(ids) > 0 && maxID > 0 {
 		bitWidth = uint8(bits.Len32(maxID))
@@ -168,19 +175,19 @@ func (e *StreamDictEncoder) EncodeFrameInto(dst []byte, rows [][]byte, sc *Strea
 	binary.LittleEndian.PutUint16(hdr[4:6], streamDictVersion)
 	hdr[6] = bitWidth
 	hdr[7] = 0
-	binary.LittleEndian.PutUint64(hdr[8:16], e.generation)
+	binary.LittleEndian.PutUint64(hdr[8:16], gen)
 	binary.LittleEndian.PutUint32(hdr[16:20], deltaCount)
-	binary.LittleEndian.PutUint32(hdr[20:24], uint32(len(rows)))
+	binary.LittleEndian.PutUint32(hdr[20:24], uint32(len(ids)))
 	dst = append(dst, hdr[:]...)
 
 	// Append only new entries added in this frame (0 bytes on steady-state frames).
 	var varBuf [binary.MaxVarintLen64]byte
-	for i := baseCount; i < len(e.ends); i++ {
+	for i := baseCount; i < len(ends); i++ {
 		s := uint32(0)
 		if i > 0 {
-			s = e.ends[i-1]
+			s = ends[i-1]
 		}
-		entry := e.data[s:e.ends[i]]
+		entry := data[s:ends[i]]
 		n := binary.PutUvarint(varBuf[:], uint64(len(entry)))
 		dst = append(dst, varBuf[:n]...)
 		dst = append(dst, entry...)
@@ -190,9 +197,7 @@ func (e *StreamDictEncoder) EncodeFrameInto(dst []byte, rows [][]byte, sc *Strea
 	crc := storeio.PageChecksum(dst[start:])
 	var crcBuf [streamDictCRCBytes]byte
 	binary.LittleEndian.PutUint32(crcBuf[:], crc)
-	dst = append(dst, crcBuf[:]...)
-	e.generation++
-	return dst, deltaCount, nil
+	return append(dst, crcBuf[:]...)
 }
 
 func (e *StreamDictEncoder) rollback(baseCount, baseDataLen int) {
@@ -393,7 +398,7 @@ func (d *StreamDictDecoder) DecodeFrameIDsInto(dstIDs []uint32, frame []byte) ([
 			return dstIDs, ErrStreamDictCorrupt
 		}
 		pos += n
-		if uint64(len(body)-pos) < entryLen {
+		if uint64(len(body)-pos) < entryLen || uint64(len(d.data))+entryLen > math.MaxUint32 {
 			d.ends = d.ends[:origCount]
 			d.data = d.data[:origDataLen]
 			return dstIDs, ErrStreamDictCorrupt
@@ -463,42 +468,17 @@ func EncodeStructuralWireInto(dst []byte, rows [][]byte, sc *StreamDictScratch) 
 	if len(sc.structBuf) >= 4 {
 		kind = storeio.StructuralKind(sc.structBuf[3])
 	}
-	start := len(dst)
-	var hdr [structuralWireHeaderBytes]byte
-	copy(hdr[:4], structuralWireMagic)
-	binary.LittleEndian.PutUint16(hdr[4:6], structuralWireVersion)
-	hdr[6] = uint8(kind)
-	hdr[7] = 0
-	binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(rows)))
-	dst = append(dst, hdr[:]...)
-	dst = append(dst, sc.structBuf...)
-	crc := storeio.PageChecksum(dst[start:])
-	var crcBuf [streamDictCRCBytes]byte
-	binary.LittleEndian.PutUint32(crcBuf[:], crc)
-	return append(dst, crcBuf[:]...), kind
+	return appendCSW1Frame(dst, uint8(kind), len(rows), sc.structBuf), kind
 }
 
 // DecodeStructuralWireInto validates CRC32C and framing, then decodes the
 // structural column payload into dstBytes/dstRows via storeio.
 func DecodeStructuralWireInto(dstBytes []byte, dstRows [][]byte, frame []byte, sc *StreamDictScratch) ([]byte, [][]byte, storeio.StructuralKind, error) {
-	if len(frame) < structuralWireHeaderBytes+streamDictCRCBytes {
+	rawKind, hdrRows, body, err := parseCSW1Header(frame)
+	if err != nil || rawKind >= CSWKindALPFloat64 {
 		return dstBytes, dstRows, storeio.StructuralRaw, ErrStreamDictCorrupt
 	}
-	payloadLen := len(frame) - streamDictCRCBytes
-	wantCRC := binary.LittleEndian.Uint32(frame[payloadLen:])
-	if storeio.PageChecksum(frame[:payloadLen]) != wantCRC {
-		return dstBytes, dstRows, storeio.StructuralRaw, ErrStreamDictCorrupt
-	}
-	if string(frame[:4]) != structuralWireMagic ||
-		binary.LittleEndian.Uint16(frame[4:6]) != structuralWireVersion ||
-		frame[7] != 0 {
-		return dstBytes, dstRows, storeio.StructuralRaw, ErrStreamDictCorrupt
-	}
-	hdrKind := storeio.StructuralKind(frame[6])
-	if uint8(hdrKind) >= CSWKindALPFloat64 {
-		return dstBytes, dstRows, storeio.StructuralRaw, ErrStreamDictCorrupt
-	}
-	hdrRows := int(binary.LittleEndian.Uint32(frame[8:12]))
+	hdrKind := storeio.StructuralKind(rawKind)
 	var localCol storeio.StructuralColumn
 	col := &localCol
 	var stSc *storeio.StructuralScratch
@@ -506,13 +486,13 @@ func DecodeStructuralWireInto(dstBytes []byte, dstRows [][]byte, frame []byte, s
 		col = &sc.structCol
 		stSc = &sc.structSc
 	}
-	if err := storeio.DecodeStructuralColumnInto(col, frame[structuralWireHeaderBytes:payloadLen]); err != nil {
+	if err := storeio.DecodeStructuralColumnInto(col, body); err != nil {
 		return dstBytes, dstRows, storeio.StructuralRaw, ErrStreamDictCorrupt
 	}
 	if col.Kind() != hdrKind || col.Len() != hdrRows {
 		return dstBytes, dstRows, storeio.StructuralRaw, ErrStreamDictCorrupt
 	}
-	dstBytes, dstRows, err := col.DecodeAllInto(dstBytes[:0], dstRows[:0], stSc)
+	dstBytes, dstRows, err = col.DecodeAllInto(dstBytes[:0], dstRows[:0], stSc)
 	if err != nil {
 		return dstBytes, dstRows, storeio.StructuralRaw, ErrStreamDictCorrupt
 	}
@@ -567,29 +547,35 @@ func appendCSW1Frame(dst []byte, kind uint8, rows int, payload []byte) []byte {
 	return dst
 }
 
-// OpenALPWire validates CRC32C, CSW1 framing, and the inner ALP1 block,
-// populating dst for zero-alloc decoding or direct compressed range pushdown
-// (CountALPFloat64Range / FilterALPFloat64RangeInto / FilterALPDecimalRangeInto).
-func OpenALPWire(frame []byte, dst *storeio.ALPView) (uint8, error) {
-	if dst == nil || len(frame) < structuralWireHeaderBytes+streamDictCRCBytes {
-		return 0, ErrStreamDictCorrupt
+func parseCSW1Header(frame []byte) (kind uint8, rows int, body []byte, err error) {
+	if len(frame) < structuralWireHeaderBytes+streamDictCRCBytes {
+		return 0, 0, nil, ErrStreamDictCorrupt
 	}
 	payloadLen := len(frame) - streamDictCRCBytes
 	wantCRC := binary.LittleEndian.Uint32(frame[payloadLen:])
 	if storeio.PageChecksum(frame[:payloadLen]) != wantCRC {
-		return 0, ErrStreamDictCorrupt
+		return 0, 0, nil, ErrStreamDictCorrupt
 	}
 	if string(frame[:4]) != structuralWireMagic ||
 		binary.LittleEndian.Uint16(frame[4:6]) != structuralWireVersion ||
 		frame[7] != 0 {
+		return 0, 0, nil, ErrStreamDictCorrupt
+	}
+	return frame[6], int(binary.LittleEndian.Uint32(frame[8:12])), frame[structuralWireHeaderBytes:payloadLen], nil
+}
+
+// OpenALPWire validates CRC32C, CSW1 framing, and the inner ALP1 block,
+// populating dst for zero-alloc decoding or direct compressed range pushdown
+// (CountALPFloat64Range / FilterALPFloat64RangeInto / FilterALPDecimalRangeInto).
+func OpenALPWire(frame []byte, dst *storeio.ALPView) (uint8, error) {
+	if dst == nil {
 		return 0, ErrStreamDictCorrupt
 	}
-	kind := frame[6]
-	if kind != CSWKindALPFloat64 && kind != CSWKindALPDecimal {
+	kind, hdrRows, body, err := parseCSW1Header(frame)
+	if err != nil || (kind != CSWKindALPFloat64 && kind != CSWKindALPDecimal) {
 		return 0, ErrStreamDictCorrupt
 	}
-	hdrRows := int(binary.LittleEndian.Uint32(frame[8:12]))
-	rest, err := storeio.OpenALP(frame[structuralWireHeaderBytes:payloadLen], dst)
+	rest, err := storeio.OpenALP(body, dst)
 	if err != nil || len(rest) != 0 || dst.Rows() != hdrRows {
 		return 0, ErrStreamDictCorrupt
 	}
@@ -743,6 +729,7 @@ func unpackBitPackedU32(dst []uint32, src []byte, width uint8, maxExclusive uint
 		}
 		return nil
 	case 16:
+		_ = src[len(dst)*2-1]
 		for i := range dst {
 			id := uint32(binary.LittleEndian.Uint16(src[i*2:]))
 			if id >= maxExclusive {
@@ -752,6 +739,7 @@ func unpackBitPackedU32(dst []uint32, src []byte, width uint8, maxExclusive uint
 		}
 		return nil
 	case 32:
+		_ = src[len(dst)*4-1]
 		for i := range dst {
 			id := binary.LittleEndian.Uint32(src[i*4:])
 			if id >= maxExclusive {

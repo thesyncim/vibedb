@@ -73,12 +73,12 @@ func ScanPassthroughStream(src []byte, limits DecodeLimits) (rows int, rest []by
 		}
 		emitRows := nrows
 		if hasRowMask {
-			maskBytes := (int(nrows) + 7) / 8
-			if nrows == 0 || uint64(len(body)) < uint64(4+maskBytes) {
+			maskBytes := (uint64(nrows) + 7) / 8
+			if nrows == 0 || uint64(len(body)) < 4+maskBytes {
 				return 0, nil, ErrCorrupt
 			}
 			kr := binary.LittleEndian.Uint32(body[0:4])
-			pop, ok := popcountValidMask(body[4:4+maskBytes], int(nrows))
+			pop, ok := popcountValidMask(body[4:4+int(maskBytes)], int(nrows))
 			if !ok || kr == 0 || uint64(pop) != uint64(kr) {
 				return 0, nil, ErrCorrupt
 			}
