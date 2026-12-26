@@ -448,3 +448,171 @@ func TestOrderedTopKSubfieldsAndMultiLeafDesc(t *testing.T) {
 		t.Fatalf("subfields DESC mismatch:\n got: %v\nwant: %v", got, want)
 	}
 }
+
+func TestOrderedTopKJoinFilterPushdown(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "revtopk-jf-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	tbl, err := Create(f, Options{
+		Durability: DurabilityBufferedVisible,
+		Indexes: []store.IndexDefinition{
+			{Name: "idx_tece", Paths: []string{"/tenant_id", "/entity_id", "/event_id", "/created_at"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+
+	const n = 200
+	for start := 0; start < n; start += 50 {
+		end := min(start+50, n)
+		if err := tbl.Update(func(b *WriteBatch) error {
+			for i := start; i < end; i++ {
+				doc := fmt.Sprintf(
+					`{"tenant_id":1,"entity_id":"ent-hot","event_id":"evt-%04d","created_at":%d,"deleted_at":null}`,
+					i, 1000+int64(i)*10,
+				)
+				if err := b.Put([]byte(fmt.Sprintf("k-%04d", i)), []byte(doc)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+
+	allow := []string{"evt-0190", "evt-0150", "evt-0100", "evt-0042"}
+	var jf storeio.JoinKeyFilter
+	jf.BuildJSONStrings(allow)
+
+	prefix := []vibejson.Index{mustIndexVal(t, "1"), mustIndexVal(t, `"ent-hot"`)}
+	projKeys := []string{"event_id", "created_at"}
+	opts := OrderedTopKOptions{
+		SkipPrimaryKeys: true,
+		OrderKeyCols:    []int{0, -1},
+		JoinFilter:      &jf,
+		FilterOrderCol:  0,
+	}
+	var sc OrderedTopKScratch
+	var got []string
+	res, err := snap.VisitIndexPrefixOrderedTopKWithOptions(
+		"idx_tece", prefix, store.IndexRange{}, 2, true, true, projKeys, 10,
+		nil, nil, false, opts, &sc,
+		func(_ []byte, vals []storeio.CompactPointValue) (bool, error) {
+			got = append(got, string(vals[0].Text))
+			return true, nil
+		},
+	)
+	if err != nil || !res.Supported {
+		t.Fatalf("JoinFilter pushdown topk failed: res=%+v err=%v", res, err)
+	}
+	if !slices.Equal(got, allow) {
+		t.Fatalf("got=%v want=%v (scanned=%d buckets=%d)", got, allow, res.Scanned, res.PrimaryBuckets)
+	}
+	if res.Scanned > len(allow)+2 {
+		t.Fatalf("expected bloom pushdown to prune non-matching terms before decoding, scanned=%d", res.Scanned)
+	}
+}
+
+func BenchmarkPrimaryExactReverseTopK(b *testing.B) {
+	f, err := os.CreateTemp(b.TempDir(), "revtopk-bench-*")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.Close()
+
+	tbl, err := Create(f, Options{
+		Durability: DurabilityBufferedVisible,
+		Indexes: []store.IndexDefinition{
+			{Name: "idx_tece", Paths: []string{"/tenant_id", "/entity_id", "/created_at", "/event_id"}},
+		},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer tbl.Close()
+
+	const total = 1200
+	batchSize := min(tbl.MaxBatchDocuments(), 50)
+	if batchSize <= 0 {
+		batchSize = 50
+	}
+	for start := 0; start < total; start += batchSize {
+		end := min(start+batchSize, total)
+		if err := tbl.Update(func(wb *WriteBatch) error {
+			for i := start; i < end; i++ {
+				doc := fmt.Sprintf(
+					`{"tenant_id":1,"entity_id":"ent-hot","created_at":%d,"event_id":"evt-%06d","deleted_at":null,"body":"wide payload %d"}`,
+					1700000000000+int64(i)*10, i, i,
+				)
+				if err := wb.Put([]byte(fmt.Sprintf("k-%06d", i)), []byte(doc)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer snap.Close()
+
+	tHelper := &testing.T{}
+	prefix := []vibejson.Index{mustIndexVal(tHelper, "1"), mustIndexVal(tHelper, `"ent-hot"`)}
+	projKeys := []string{"event_id", "created_at", "deleted_at"}
+	optsCovered := OrderedTopKOptions{SkipPrimaryKeys: true, OrderKeyCols: []int{1, -1, -1}}
+	var sc OrderedTopKScratch
+	var jf storeio.JoinKeyFilter
+	jf.BuildJSONStrings([]string{"evt-001190", "evt-001150", "evt-001100", "evt-001050", "evt-001000"})
+	optsFilter := OrderedTopKOptions{
+		SkipPrimaryKeys: true,
+		OrderKeyCols:    []int{1, -1, -1},
+		JoinFilter:      &jf,
+		FilterOrderCol:  1,
+	}
+
+	b.Run("DESC_Limit50", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_, err := snap.VisitIndexPrefixOrderedTopKWithOptions(
+				"idx_tece", prefix, store.IndexRange{}, 2, true, true, projKeys, 50,
+				nil, nil, false, optsCovered, &sc,
+				func(_ []byte, vals []storeio.CompactPointValue) (bool, error) {
+					return vals[2].Kind == storeio.CompactPointNull, nil
+				},
+			)
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("DESC_JoinFilterPushdown", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_, err := snap.VisitIndexPrefixOrderedTopKWithOptions(
+				"idx_tece", prefix, store.IndexRange{}, 2, true, true, projKeys, 5,
+				nil, nil, false, optsFilter, &sc,
+				func(_ []byte, vals []storeio.CompactPointValue) (bool, error) {
+					return vals[2].Kind == storeio.CompactPointNull, nil
+				},
+			)
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

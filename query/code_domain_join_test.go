@@ -2,12 +2,14 @@ package query
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 func TestCodeDomainJoinZeroUnsafe(t *testing.T) {
@@ -165,6 +167,93 @@ func TestCodeDomainJoinParityAndEdgeCases(t *testing.T) {
 	}
 	if err := DictJoinGroupBySumCount(&bCol, &pCol, pMeasures[:1], nil, cm, &sc); err == nil {
 		t.Fatal("expected error for mismatched measure length")
+	}
+
+	// 5. Large probe dictionary direct-accumulation + negative/extreme 128-bit SUM + BuildDictJoinFilter.
+	const nDict = 32
+	const nProbe = 256
+	lbKeys := make([]string, nDict*3) // mult = 3 per build key
+	for i := range lbKeys {
+		lbKeys[i] = fmt.Sprintf("k_%02d", i%nDict)
+	}
+	lpKeys := make([]string, nProbe)
+	lpMeas := make([]int64, nProbe)
+	for i := range lpKeys {
+		if i%5 == 0 {
+			lpKeys[i] = fmt.Sprintf("miss_%02d", i%nDict)
+		} else {
+			lpKeys[i] = fmt.Sprintf("k_%02d", i%nDict)
+		}
+		if i&1 == 0 {
+			lpMeas[i] = math.MinInt64 / 2
+		} else {
+			lpMeas[i] = -(math.MinInt64 / 2) - int64(i%7)
+		}
+	}
+	var lbCol, lpCol CDEDictColumn
+	if err := EncodeCDEDictColumnInto(&lbCol, toByteSlices(lbKeys), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := EncodeCDEDictColumnInto(&lpCol, toByteSlices(lpKeys), nil); err != nil {
+		t.Fatal(err)
+	}
+	cmL, err := BuildDictCodeMap(nil, &lbCol, &lpCol, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wantInnerL, wantGroupsL := refStringJoinGroupBy(lbKeys, nil, lpKeys, nil, lpMeas, nil)
+	gotInnerL, err := DictInnerJoinCount(&lbCol, &lpCol, cmL, &sc)
+	if err != nil || gotInnerL != wantInnerL {
+		t.Fatalf("large inner count got=%d want=%d err=%v", gotInnerL, wantInnerL, err)
+	}
+	if err := DictJoinGroupBySumCount(&lbCol, &lpCol, lpMeas, nil, cmL, &sc); err != nil {
+		t.Fatal(err)
+	}
+	if len(sc.ActiveCodes) != len(wantGroupsL) {
+		t.Fatalf("large active groups=%d want=%d", len(sc.ActiveCodes), len(wantGroupsL))
+	}
+	for _, bc := range sc.ActiveCodes {
+		raw, _ := lbCol.Entry(bc)
+		wg := wantGroupsL[string(raw)]
+		if sc.GroupCounts[bc] != wg.count || sc.GroupValCounts[bc] != wg.valCount || !sc.GroupSums[bc].Equal(wg.sum) {
+			t.Fatalf("large group %q mismatch: got=(%d,%d,%+v) want=(%d,%d,%+v)",
+				raw, sc.GroupCounts[bc], sc.GroupValCounts[bc], sc.GroupSums[bc], wg.count, wg.valCount, wg.sum)
+		}
+	}
+	var jf storeio.JoinKeyFilter
+	if err := BuildDictJoinFilter(&jf, &lbCol); err != nil {
+		t.Fatal(err)
+	}
+	for i := range nDict {
+		if !jf.MayContainBytes([]byte(fmt.Sprintf("k_%02d", i))) {
+			t.Fatalf("BuildDictJoinFilter false negative for k_%02d", i)
+		}
+	}
+
+	// 6. colHash L1 SplitBlockBloom64 pushdown + single-column fused probe parity.
+	var ch colHash
+	ch.reset(1)
+	buildVec := colVec{ints: make([]int64, 256)}
+	for i := range buildVec.ints {
+		buildVec.ints[i] = int64(i) * 1_000_000 // wide sparse domain -> forces hash + bloom!
+	}
+	ch.add([]colVec{buildVec}, len(buildVec.ints))
+	if err := ch.build(true); err != nil {
+		t.Fatal(err)
+	}
+	if ch.dense || !ch.bloom.Active() {
+		t.Fatalf("expected sparse colHash with active SplitBlockBloom64, got dense=%v bloom=%v", ch.dense, ch.bloom.Active())
+	}
+	for i := range 256 {
+		if !ch.mayContainInt64(int64(i) * 1_000_000) {
+			t.Fatalf("colHash bloom false negative at %d", i)
+		}
+	}
+	var ck colKeys
+	ck.vecs = []colVec{{ints: []int64{0, 1_000_000, 123_456, 255_000_000, -5}}}
+	hits := ck.find(&ch, 5)
+	if hits != 3 || ck.hits[0] == 0 || ck.hits[1] == 0 || ck.hits[2] != 0 || ck.hits[3] == 0 || ck.hits[4] != 0 {
+		t.Fatalf("colKeys.find single-col bloom mismatch: hits=%d got=%v", hits, ck.hits)
 	}
 }
 

@@ -180,6 +180,180 @@ func TestLateMatGroupByAndSIMD(t *testing.T) {
 	}
 }
 
+func TestSplitBlockBloom64DenseFilterAndGroupByJoinFilterPushdown(t *testing.T) {
+	// 1. SplitBlockBloom64: zero false negatives & low false positive rate.
+	var bf SplitBlockBloom64
+	const nKeys = 10_000
+	bf.Reset(nKeys)
+	for i := range nKeys {
+		bf.InsertUint64(uint64(i * 97))
+	}
+	for i := range nKeys {
+		if !bf.MayContainUint64(uint64(i * 97)) {
+			t.Fatalf("false negative for key %d", i)
+		}
+	}
+	var fps int
+	for i := nKeys; i < nKeys*2; i++ {
+		if bf.MayContainUint64(uint64(i*97 + 1)) {
+			fps++
+		}
+	}
+	if fps > nKeys/50 { // < 2% (expect ~0.01%)
+		t.Fatalf("unexpectedly high FPR: %d/%d", fps, nKeys)
+	}
+
+	// Zero allocs warm on Reset + Insert + Probe.
+	allocs := testing.AllocsPerRun(50, func() {
+		bf.Reset(1024)
+		for i := range 256 {
+			bf.InsertUint64(uint64(i))
+		}
+		for i := range 256 {
+			_ = bf.MayContainUint64(uint64(i + 1000))
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("SplitBlockBloom64 warm allocs=%.2f, want 0", allocs)
+	}
+
+	// 2. DenseDomainFilter: exact zero-hash O(1) lookup for domain <= 65536.
+	var df DenseDomainFilter
+	if !df.Reset(1000, 1000+DenseDomainFilterMax-1) {
+		t.Fatal("expected DenseDomainFilter to accept span == 65536")
+	}
+	df.InsertInt64(1000)
+	df.InsertInt64(1000 + DenseDomainFilterMax - 1)
+	if !df.MayContainInt64(1000) || !df.MayContainInt64(1000+DenseDomainFilterMax-1) || df.MayContainInt64(1001) {
+		t.Fatal("DenseDomainFilter lookup mismatch")
+	}
+	if df.Reset(0, DenseDomainFilterMax) {
+		t.Fatal("expected DenseDomainFilter to reject span > 65536")
+	}
+
+	// 3. JoinKeyFilter pushdown directly into ExecuteLateMatGroupByWithJoinFilter.
+	train, _ := makeRichLateMatRecords(128, 1)
+	test, _ := makeRichLateMatRecords(128, 2)
+	dict := buildTableDictFromStripe(t, train)
+	storeID := unifiedTestStoreID()
+	logicalID, _ := CommonPrimaryLeafLogicalID(0)
+	bounds := unifiedTestBounds()
+	builder := NewUnifiedPrimaryLeafBuilder()
+	page := make([]byte, CommonPrimaryLeafMaxExtentBytes)
+	enc, err := EncodeBestCompactPrimaryStripeWithDict(page, CommonPrimaryLeafHeader{StoreID: storeID, Generation: 2, Bucket: 0}, storeID, test, builder, dict)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := OpenCompactPrimaryStripeWithDict(enc, storeID, 0, PageRef{Offset: 4096, Length: uint32(len(enc)), LogicalID: logicalID, Generation: 2, Kind: PagePrimaryLeaf}, 2, bounds, dict)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specs := []LeafAggSpec{
+		{Op: LeafAggCountStar},
+		{Op: LeafAggSumInt, Key: []byte("id")},
+	}
+	// First run without filter to learn an exact subset of tenant keys.
+	var gsBase, gsFilt GroupByScratch
+	gsBase.Reset(len(specs))
+	if _, ok, err := view.ExecuteLateMatGroupBy(nil, LeafGroupKey{Key: []byte("tenant")}, specs, &gsBase); err != nil || !ok {
+		t.Fatalf("base groupby failed: ok=%v err=%v", ok, err)
+	}
+	baseRows := gsBase.Finalize()
+	if len(baseRows) < 2 {
+		t.Fatalf("need >=2 tenants, got %d", len(baseRows))
+	}
+	wantKey := append([]byte(nil), baseRows[0].KeyRaw...)
+	var jf JoinKeyFilter
+	jf.BuildBytes([][]byte{wantKey})
+
+	gsFilt.Reset(len(specs))
+	mFilt, ok, err := view.ExecuteLateMatGroupByWithJoinFilter(nil, LeafGroupKey{Key: []byte("tenant")}, specs, &jf, &gsFilt)
+	if err != nil || !ok {
+		t.Fatalf("filtered groupby failed: ok=%v err=%v", ok, err)
+	}
+	filtRows := gsFilt.Finalize()
+	// Verify every matching row for wantKey is present with exact aggregates.
+	foundWant := false
+	for _, r := range filtRows {
+		if string(r.KeyRaw) == string(wantKey) {
+			foundWant = true
+			if r.Matched != baseRows[0].Matched || r.Aggs[0] != baseRows[0].Aggs[0] || r.Aggs[1] != baseRows[0].Aggs[1] {
+				t.Fatalf("filtered row mismatch: got=%+v want=%+v", r, baseRows[0])
+			}
+		}
+	}
+	if !foundWant || int64(mFilt) < baseRows[0].Matched {
+		t.Fatalf("expected wantKey=%q in filtered results: mFilt=%d rows=%+v", wantKey, mFilt, filtRows)
+	}
+
+	// Disjoint filter must skip the entire leaf!
+	jf.BuildJSONStrings([]string{"__no_such_tenant_xyz__"})
+	gsFilt.Reset(len(specs))
+	mEmpty, ok, err := view.ExecuteLateMatGroupByWithJoinFilter(nil, LeafGroupKey{Key: []byte("tenant")}, specs, &jf, &gsFilt)
+	if err != nil || !ok || mEmpty != 0 || !gsFilt.LateMat.SkippedByTemplate {
+		t.Fatalf("expected full leaf skip on disjoint join filter, got m=%d ok=%v skipped=%v err=%v",
+			mEmpty, ok, gsFilt.LateMat.SkippedByTemplate, err)
+	}
+
+	// Zero allocs warm on filtered groupby.
+	jf.BuildBytes([][]byte{wantKey})
+	allocsFilt := testing.AllocsPerRun(100, func() {
+		gsFilt.Reset(len(specs))
+		if _, ok, err := view.ExecuteLateMatGroupByWithJoinFilter(nil, LeafGroupKey{Key: []byte("tenant")}, specs, &jf, &gsFilt); err != nil || !ok {
+			t.Fatal("filtered groupby failed")
+		}
+		_ = gsFilt.Finalize()
+	})
+	if allocsFilt != 0 {
+		t.Fatalf("ExecuteLateMatGroupByWithJoinFilter warm allocs=%.2f, want 0", allocsFilt)
+	}
+}
+
+func BenchmarkCompactLeafFilterGroupByJoinPushdown(b *testing.B) {
+	train, _ := makeRichLateMatRecords(128, 1)
+	test, _ := makeRichLateMatRecords(128, 2)
+	tb := &testing.T{}
+	dict := buildTableDictFromStripe(tb, train)
+	storeID := unifiedTestStoreID()
+	logicalID, _ := CommonPrimaryLeafLogicalID(0)
+	bounds := unifiedTestBounds()
+	builder := NewUnifiedPrimaryLeafBuilder()
+	page := make([]byte, CommonPrimaryLeafMaxExtentBytes)
+	enc, err := EncodeBestCompactPrimaryStripeWithDict(page, CommonPrimaryLeafHeader{StoreID: storeID, Generation: 2, Bucket: 0}, storeID, test, builder, dict)
+	if err != nil {
+		b.Fatal(err)
+	}
+	view, err := OpenCompactPrimaryStripeWithDict(enc, storeID, 0, PageRef{Offset: 4096, Length: uint32(len(enc)), LogicalID: logicalID, Generation: 2, Kind: PagePrimaryLeaf}, 2, bounds, dict)
+	if err != nil {
+		b.Fatal(err)
+	}
+	specs := []LeafAggSpec{
+		{Op: LeafAggCountStar},
+		{Op: LeafAggSumInt, Key: []byte("id")},
+		{Op: LeafAggSumDecimal, Key: []byte("price"), Scale: 2},
+	}
+	var gs GroupByScratch
+	var jfDisjoint JoinKeyFilter
+	jfDisjoint.BuildJSONStrings([]string{"__absent_tenant__"})
+
+	b.Run("NoFilter", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			gs.Reset(len(specs))
+			_, _, _ = view.ExecuteLateMatGroupBy(nil, LeafGroupKey{Key: []byte("tenant")}, specs, &gs)
+			_ = gs.Finalize()
+		}
+	})
+	b.Run("JoinFilter_DisjointLeafSkip", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			gs.Reset(len(specs))
+			_, _, _ = view.ExecuteLateMatGroupByWithJoinFilter(nil, LeafGroupKey{Key: []byte("tenant")}, specs, &jfDisjoint, &gs)
+			_ = gs.Finalize()
+		}
+	})
+}
+
 func FuzzLateMatGroupBy(f *testing.F) {
 	f.Add(uint64(0x1234), int64(-10), uint8(4))
 	f.Add(uint64(0xdeadbeef), int64(50), uint8(7))

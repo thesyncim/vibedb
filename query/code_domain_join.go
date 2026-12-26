@@ -1,6 +1,11 @@
 package query
 
-import "bytes"
+import (
+	"bytes"
+	"math/bits"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+)
 
 // DictCodeMap holds an immutable dictionary code-remapping table from probe
 // dictionary codes to build dictionary codes.
@@ -22,6 +27,24 @@ type DictCodeMap struct {
 	ProbeMatched []uint64
 }
 
+// BuildDictJoinFilter populates dst with a pushdown JoinKeyFilter built from
+// build's dictionary entries (JSON-raw bytes) for leaf-scan/group-by pushdown.
+func BuildDictJoinFilter(dst *storeio.JoinKeyFilter, build *CDEDictColumn) error {
+	if dst == nil {
+		return ErrCDEInvalidInput
+	}
+	if err := validateDictMeta(build); err != nil {
+		return err
+	}
+	bLen := build.DictLen()
+	dst.BeginBytes(bLen)
+	for bc := range bLen {
+		lo, hi := build.DictOffsets[bc], build.DictOffsets[bc+1]
+		dst.AddBytes(build.DictData[lo:hi])
+	}
+	return nil
+}
+
 // CodeDomainJoinScratch holds reusable, pointer-free working buffers for
 // zero-allocation code-domain joins and fused GROUP BY aggregations.
 //
@@ -29,10 +52,16 @@ type DictCodeMap struct {
 // goroutine or morsel worker should own its own instance.
 type CodeDomainJoinScratch struct {
 	slots       []uint32
+	slotTags    []uint8
 	buildCounts []uint32
 	buildOff    []uint32
 	buildCursor []uint32
 	buildRows   []uint32
+
+	// Direct probe-code accumulation buffers for fused GROUP BY / COUNT when
+	// probe dictionary domain <= 65536 and probe rows amortize folding.
+	probeCounts []uint64
+	probeSums   []CDEInt128
 
 	// Fused GROUP BY output buffers indexed by build dictionary code.
 	GroupCounts    []uint64
@@ -117,50 +146,69 @@ func BuildDictCodeMap(dst *DictCodeMap, build, probe *CDEDictColumn, sc *CodeDom
 	}
 	if cap(sc.slots) < need {
 		sc.slots = make([]uint32, need)
+		sc.slotTags = make([]uint8, need)
 	} else {
 		sc.slots = sc.slots[:need]
+		sc.slotTags = sc.slotTags[:need]
 		clear(sc.slots)
 	}
 	mask := uint32(need - 1)
+	bOff := build.DictOffsets
+	bData := build.DictData
+	slots := sc.slots
+	tags := sc.slotTags
 	for bc := range bLen {
-		lo, hi := build.DictOffsets[bc], build.DictOffsets[bc+1]
-		key := build.DictData[lo:hi]
-		idx := cdeHashBytes(key) & mask
+		lo, hi := bOff[bc], bOff[bc+1]
+		key := bData[lo:hi]
+		h := cdeHashBytes(key)
+		tag := uint8(h >> 24)
+		idx := h & mask
 		dup := false
-		for sc.slots[idx] != 0 {
-			existing := sc.slots[idx] - 1
-			elo, ehi := build.DictOffsets[existing], build.DictOffsets[existing+1]
-			if bytes.Equal(build.DictData[elo:ehi], key) {
-				dup = true
-				break
+		for slots[idx] != 0 {
+			if tags[idx] == tag {
+				existing := slots[idx] - 1
+				elo, ehi := bOff[existing], bOff[existing+1]
+				if bytes.Equal(bData[elo:ehi], key) {
+					dup = true
+					break
+				}
 			}
 			idx = (idx + 1) & mask
 		}
 		if !dup {
-			sc.slots[idx] = uint32(bc + 1)
+			slots[idx] = uint32(bc + 1)
+			tags[idx] = tag
 		}
 	}
+	pOff := probe.DictOffsets
+	pData := probe.DictData
+	ptb := dst.ProbeToBuild
+	pm := dst.ProbeMatched
 	for pc := range pLen {
-		lo, hi := probe.DictOffsets[pc], probe.DictOffsets[pc+1]
-		key := probe.DictData[lo:hi]
-		idx := cdeHashBytes(key) & mask
+		lo, hi := pOff[pc], pOff[pc+1]
+		key := pData[lo:hi]
+		h := cdeHashBytes(key)
+		tag := uint8(h >> 24)
+		idx := h & mask
 		mapped := CDEDictNoMatch
 		for {
-			sl := sc.slots[idx]
+			sl := slots[idx]
 			if sl == 0 {
 				break
 			}
-			bc := sl - 1
-			blo, bhi := build.DictOffsets[bc], build.DictOffsets[bc+1]
-			if bytes.Equal(build.DictData[blo:bhi], key) {
-				mapped = bc
-				break
+			if tags[idx] == tag {
+				bc := sl - 1
+				blo, bhi := bOff[bc], bOff[bc+1]
+				if bytes.Equal(bData[blo:bhi], key) {
+					mapped = bc
+					break
+				}
 			}
 			idx = (idx + 1) & mask
 		}
-		dst.ProbeToBuild[pc] = mapped
+		ptb[pc] = mapped
 		if mapped != CDEDictNoMatch {
-			dst.ProbeMatched[pc>>6] |= uint64(1) << (uint(pc) & 63)
+			pm[pc>>6] |= uint64(1) << (uint(pc) & 63)
 		}
 	}
 	return dst, nil
@@ -186,7 +234,7 @@ func DictSemiJoinCount(probe *CDEDictColumn, m *DictCodeMap) (uint64, error) {
 		return 0, nil
 	}
 	pDict := uint32(m.ProbeDictLen)
-	pm := m.ProbeMatched
+	pm := m.ProbeMatched[:(m.ProbeDictLen+63)/64]
 	var count uint64
 	for _, pc := range probe.Codes {
 		if pc == CDEDictNullCode {
@@ -195,9 +243,7 @@ func DictSemiJoinCount(probe *CDEDictColumn, m *DictCodeMap) (uint64, error) {
 		if pc >= pDict {
 			return 0, ErrCDEInvalidInput
 		}
-		if (pm[pc>>6] & (uint64(1) << (uint(pc) & 63))) != 0 {
-			count++
-		}
+		count += (pm[pc>>6] >> (uint(pc) & 63)) & 1
 	}
 	return count, nil
 }
@@ -213,8 +259,24 @@ func DictSemiJoinIndicesInto(dst []uint32, probe *CDEDictColumn, m *DictCodeMap)
 		return out, nil
 	}
 	pDict := uint32(m.ProbeDictLen)
-	pm := m.ProbeMatched
-	for i, pc := range probe.Codes {
+	pm := m.ProbeMatched[:(m.ProbeDictLen+63)/64]
+	codes := probe.Codes
+	if cap(out) >= len(codes) {
+		buf := out[:len(codes)]
+		w := 0
+		for i, pc := range codes {
+			if pc == CDEDictNullCode {
+				continue
+			}
+			if pc >= pDict {
+				return out[:0], ErrCDEInvalidInput
+			}
+			buf[w] = uint32(i)
+			w += int((pm[pc>>6] >> (uint(pc) & 63)) & 1)
+		}
+		return buf[:w], nil
+	}
+	for i, pc := range codes {
 		if pc == CDEDictNullCode {
 			continue
 		}
@@ -237,8 +299,26 @@ func DictAntiJoinIndicesInto(dst []uint32, probe *CDEDictColumn, m *DictCodeMap)
 		return out, err
 	}
 	pDict := uint32(m.ProbeDictLen)
-	pm := m.ProbeMatched
-	for i, pc := range probe.Codes {
+	pm := m.ProbeMatched[:(m.ProbeDictLen+63)/64]
+	codes := probe.Codes
+	if cap(out) >= len(codes) {
+		buf := out[:len(codes)]
+		w := 0
+		for i, pc := range codes {
+			if pc == CDEDictNullCode {
+				buf[w] = uint32(i)
+				w++
+				continue
+			}
+			if pc >= pDict {
+				return out[:0], ErrCDEInvalidInput
+			}
+			buf[w] = uint32(i)
+			w += int(((pm[pc>>6] >> (uint(pc) & 63)) & 1) ^ 1)
+		}
+		return buf[:w], nil
+	}
+	for i, pc := range codes {
 		if pc == CDEDictNullCode {
 			out = append(out, uint32(i))
 			continue
@@ -292,6 +372,33 @@ func DictInnerJoinCount(build, probe *CDEDictColumn, m *DictCodeMap, sc *CodeDom
 	ptb := m.ProbeToBuild
 	counts := sc.buildCounts
 	var total uint64
+	if m.ProbeDictLen <= storeio.DenseDomainFilterMax && len(probe.Codes) >= m.ProbeDictLen*2 {
+		if cap(sc.probeCounts) < m.ProbeDictLen {
+			sc.probeCounts = make([]uint64, m.ProbeDictLen)
+		} else {
+			sc.probeCounts = sc.probeCounts[:m.ProbeDictLen]
+			clear(sc.probeCounts)
+		}
+		pCounts := sc.probeCounts
+		for _, pc := range probe.Codes {
+			if pc == CDEDictNullCode {
+				continue
+			}
+			if pc >= pDict {
+				return 0, ErrCDEInvalidInput
+			}
+			pCounts[pc]++
+		}
+		for pc, cnt := range pCounts {
+			if cnt == 0 {
+				continue
+			}
+			if bc := ptb[pc]; bc != CDEDictNoMatch {
+				total += cnt * uint64(counts[bc])
+			}
+		}
+		return total, nil
+	}
 	for _, pc := range probe.Codes {
 		if pc == CDEDictNullCode {
 			continue
@@ -421,44 +528,121 @@ func DictJoinGroupBySumCount(
 	if err := sc.countBuildCodes(build, bLen); err != nil {
 		return err
 	}
-	pDict := uint32(m.ProbeDictLen)
+	pDictLen := m.ProbeDictLen
+	pDict := uint32(pDictLen)
 	ptb := m.ProbeToBuild
 	bCounts := sc.buildCounts
 	gCounts := sc.GroupCounts
 	gValCounts := sc.GroupValCounts
 	gSums := sc.GroupSums
+	codes := probe.Codes
 	if len(probeMeasureNulls) == 0 {
-		for r, pc := range probe.Codes {
-			if pc == CDEDictNullCode {
-				continue
+		if len(codes) == 0 {
+			return nil
+		}
+		_ = probeMeasure[len(codes)-1]
+		// Dense direct-array fast path: accumulate directly by probe dictionary
+		// code (zero ptb[pc] gather, zero bCounts[bc] gather, zero ActiveCodes
+		// branch, zero mult==1 branch in the inner loop). Fold once per dict code
+		// and multiply by build multiplicity once per active build code.
+		if pDictLen <= storeio.DenseDomainFilterMax && len(codes) >= pDictLen*2 {
+			if cap(sc.probeCounts) < pDictLen {
+				sc.probeCounts = make([]uint64, pDictLen)
+			} else {
+				sc.probeCounts = sc.probeCounts[:pDictLen]
+				clear(sc.probeCounts)
 			}
-			if pc >= pDict {
-				return ErrCDEInvalidInput
+			if cap(sc.probeSums) < pDictLen {
+				sc.probeSums = make([]CDEInt128, pDictLen)
+			} else {
+				sc.probeSums = sc.probeSums[:pDictLen]
+				clear(sc.probeSums)
 			}
-			bc := ptb[pc]
-			if bc == CDEDictNoMatch {
+			pCounts := sc.probeCounts
+			pSums := sc.probeSums
+			for r, pc := range codes {
+				if pc == CDEDictNullCode {
+					continue
+				}
+				if pc >= pDict {
+					return ErrCDEInvalidInput
+				}
+				v := probeMeasure[r]
+				pCounts[pc]++
+				s := &pSums[pc]
+				lo, c := bits.Add64(s.Lo, uint64(v), 0)
+				s.Lo = lo
+				s.Hi = int64(uint64(s.Hi) + uint64(v>>63) + c)
+			}
+			for pc, cnt := range pCounts {
+				if cnt == 0 {
+					continue
+				}
+				bc := ptb[pc]
+				if bc == CDEDictNoMatch {
+					continue
+				}
+				gCounts[bc] += cnt
+				s := pSums[pc]
+				d := &gSums[bc]
+				lo, c := bits.Add64(d.Lo, s.Lo, 0)
+				d.Lo = lo
+				d.Hi = int64(uint64(d.Hi) + uint64(s.Hi) + c)
+			}
+		} else {
+			for r, pc := range codes {
+				if pc == CDEDictNullCode {
+					continue
+				}
+				if pc >= pDict {
+					return ErrCDEInvalidInput
+				}
+				bc := ptb[pc]
+				if bc == CDEDictNoMatch {
+					continue
+				}
+				v := probeMeasure[r]
+				gCounts[bc]++
+				s := &gSums[bc]
+				lo, c := bits.Add64(s.Lo, uint64(v), 0)
+				s.Lo = lo
+				s.Hi = int64(uint64(s.Hi) + uint64(v>>63) + c)
+			}
+		}
+		// Multiply by build-side multiplicity once per active build code.
+		active := sc.ActiveCodes[:0]
+		for bc, cnt := range gCounts {
+			if cnt == 0 {
 				continue
 			}
 			mult := uint64(bCounts[bc])
 			if mult == 0 {
+				gCounts[bc] = 0
+				gSums[bc] = CDEInt128{}
 				continue
 			}
-			prev := gCounts[bc]
-			if prev == 0 {
-				sc.ActiveCodes = append(sc.ActiveCodes, bc)
-			}
-			gCounts[bc] = prev + mult
-			gValCounts[bc] += mult
-			v := probeMeasure[r]
+			active = append(active, uint32(bc))
 			if mult == 1 {
-				gSums[bc] = gSums[bc].AddInt64(v)
-			} else {
-				gSums[bc] = gSums[bc].AddMulI64U64(v, mult)
+				gValCounts[bc] = cnt
+				continue
 			}
+			scaled := cnt * mult
+			gCounts[bc] = scaled
+			gValCounts[bc] = scaled
+			s := gSums[bc]
+			loHi, loLo := bits.Mul64(s.Lo, mult)
+			_, hiLo := bits.Mul64(uint64(s.Hi), mult)
+			gSums[bc] = CDEInt128{Hi: int64(loHi + hiLo), Lo: loLo}
 		}
+		sc.ActiveCodes = active
 		return nil
 	}
-	for r, pc := range probe.Codes {
+	if len(codes) == 0 {
+		return nil
+	}
+	_ = probeMeasure[len(codes)-1]
+	_ = probeMeasureNulls[len(codes)-1]
+	for r, pc := range codes {
 		if pc == CDEDictNullCode {
 			continue
 		}
@@ -469,25 +653,40 @@ func DictJoinGroupBySumCount(
 		if bc == CDEDictNoMatch {
 			continue
 		}
-		mult := uint64(bCounts[bc])
-		if mult == 0 {
-			continue
-		}
-		prev := gCounts[bc]
-		if prev == 0 {
-			sc.ActiveCodes = append(sc.ActiveCodes, bc)
-		}
-		gCounts[bc] = prev + mult
+		gCounts[bc]++
 		if probeMeasureNulls[r] != 0 {
 			continue
 		}
-		gValCounts[bc] += mult
+		gValCounts[bc]++
 		v := probeMeasure[r]
-		if mult == 1 {
-			gSums[bc] = gSums[bc].AddInt64(v)
-		} else {
-			gSums[bc] = gSums[bc].AddMulI64U64(v, mult)
-		}
+		s := &gSums[bc]
+		lo, c := bits.Add64(s.Lo, uint64(v), 0)
+		s.Lo = lo
+		s.Hi = int64(uint64(s.Hi) + uint64(v>>63) + c)
 	}
+	active := sc.ActiveCodes[:0]
+	for bc, cnt := range gCounts {
+		if cnt == 0 {
+			continue
+		}
+		mult := uint64(bCounts[bc])
+		if mult == 0 {
+			gCounts[bc] = 0
+			gValCounts[bc] = 0
+			gSums[bc] = CDEInt128{}
+			continue
+		}
+		active = append(active, uint32(bc))
+		if mult == 1 {
+			continue
+		}
+		gCounts[bc] = cnt * mult
+		gValCounts[bc] *= mult
+		s := gSums[bc]
+		loHi, loLo := bits.Mul64(s.Lo, mult)
+		_, hiLo := bits.Mul64(uint64(s.Hi), mult)
+		gSums[bc] = CDEInt128{Hi: int64(loHi + hiLo), Lo: loLo}
+	}
+	sc.ActiveCodes = active
 	return nil
 }

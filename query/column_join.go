@@ -4,6 +4,8 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 // colColumn is one column of a colStore.
@@ -156,6 +158,7 @@ type colHash struct {
 	slots   []colHashSlot
 	shift   uint8
 	packed  []uint64
+	bloom   storeio.SplitBlockBloom64
 }
 
 type colHashSlot struct {
@@ -214,6 +217,7 @@ func (h *colHash) build(chain bool) error {
 	}
 	h.dense = h.size <= uint64(8*h.rows+4096)
 	h.pack(h.keys, h.rows)
+	h.bloom.Disable()
 	if h.dense {
 		h.heads = colGrow(h.heads, int(h.size))
 		clear(h.heads)
@@ -222,10 +226,18 @@ func (h *colHash) build(chain bool) error {
 		h.shift = uint8(64 - log)
 		h.slots = colGrow(h.slots, 1<<log)
 		clear(h.slots)
+		if h.rows >= 16 {
+			h.bloom.Reset(h.rows)
+		}
 	}
+	useBloom := h.bloom.Active()
 	// Last to first, so that a chain runs in row order.
 	for r := h.rows - 1; r >= 0; r-- {
-		head := h.headOf(h.packed[r], true)
+		key := h.packed[r]
+		if useBloom {
+			h.bloom.InsertUint64(key)
+		}
+		head := h.headOf(key, true)
 		if chain {
 			h.next[r] = *head
 			h.chained = h.chained || *head != 0
@@ -233,6 +245,40 @@ func (h *colHash) build(chain bool) error {
 		*head = int32(r + 1)
 	}
 	return nil
+}
+
+// mayContainPacked exposes the build-side L1 SplitBlockBloom64 (or dense array)
+// so fact-table scans can reject non-matching packed keys before decoding payload columns.
+func (h *colHash) mayContainPacked(key uint64) bool {
+	if h.rows == 0 {
+		return false
+	}
+	if h.dense {
+		return key < uint64(len(h.heads)) && h.heads[key] != 0
+	}
+	if h.bloom.Active() {
+		return h.bloom.MayContainUint64(key)
+	}
+	return true
+}
+
+// mayContainInt64 tests a single-column int64 probe key against the build-side
+// direct array or L1 SplitBlockBloom64 without touching h.slots.
+func (h *colHash) mayContainInt64(k int64) bool {
+	if h.rows == 0 || len(h.mins) != 1 {
+		return h.rows != 0
+	}
+	d := uint64(k) - uint64(h.mins[0])
+	if d >= h.spans[0] {
+		return false
+	}
+	if h.dense {
+		return h.heads[d] != 0
+	}
+	if h.bloom.Active() {
+		return h.bloom.MayContainUint64(d)
+	}
+	return true
 }
 
 func (h *colHash) headOf(key uint64, insert bool) *int32 {
@@ -308,12 +354,81 @@ func (k *colKeys) eval(run *colRun, b *colBatch) error {
 // find leaves 1 + the first row of h matching each of n key tuples in k.hits,
 // zero for none, and returns how many match. h is only read.
 func (k *colKeys) find(h *colHash, n int) int {
-	k.packed, k.hits = colGrow(k.packed, n), colGrow(k.hits, n)
-	packed, hits, vecs := k.packed, k.hits, k.vecs
-	if h.rows == 0 {
+	k.hits = colGrow(k.hits, n)
+	hits, vecs := k.hits, k.vecs
+	if h.rows == 0 || n == 0 {
 		clear(hits)
 		return 0
 	}
+	// Single-column fast path: fuse range check and direct-array / bloom+hash
+	// probe in one pass, avoiding writing and re-reading k.packed.
+	if len(vecs) == 1 {
+		v := &vecs[0]
+		low, span, m := uint64(h.mins[0]), h.spans[0], v.mask()
+		ints := v.ints
+		nulls := v.nulls
+		found := 0
+		if h.dense {
+			heads := h.heads
+			if nulls == nil {
+				for r := range hits {
+					d := uint64(ints[r&m]) - low
+					var hit int32
+					if d < span {
+						hit = heads[d]
+					}
+					hits[r] = hit
+					found += int(colBit(hit != 0))
+				}
+			} else {
+				for r := range hits {
+					if nulls[r&m] {
+						hits[r] = 0
+						continue
+					}
+					d := uint64(ints[r&m]) - low
+					var hit int32
+					if d < span {
+						hit = heads[d]
+					}
+					hits[r] = hit
+					found += int(colBit(hit != 0))
+				}
+			}
+			return found
+		}
+		useBloom := h.bloom.Active()
+		slots := h.slots
+		mask := uint64(len(slots) - 1)
+		shift := h.shift
+		for r := range hits {
+			if nulls != nil && nulls[r&m] {
+				hits[r] = 0
+				continue
+			}
+			d := uint64(ints[r&m]) - low
+			if d >= span || (useBloom && !h.bloom.MayContainUint64(d)) {
+				hits[r] = 0
+				continue
+			}
+			var hit int32
+			for at := d * 0x9E3779B97F4A7C15 >> shift; ; at = (at + 1) & mask {
+				s := &slots[at]
+				if s.head == 0 {
+					break
+				}
+				if s.key == d {
+					hit = s.head
+					break
+				}
+			}
+			hits[r] = hit
+			found += int(colBit(hit != 0))
+		}
+		return found
+	}
+	k.packed = colGrow(k.packed, n)
+	packed := k.packed
 	for i := range vecs {
 		v := &vecs[i]
 		low, span, m := uint64(h.mins[i]), h.spans[i], v.mask()
@@ -349,12 +464,28 @@ func (k *colKeys) find(h *colHash, n int) int {
 		}
 		return found
 	}
+	useBloom := h.bloom.Active()
+	slots := h.slots
+	mask := uint64(len(slots) - 1)
+	shift := h.shift
 	for r, key := range packed {
-		hits[r] = 0
-		if key != colHashMiss {
-			hits[r] = *h.headOf(key, false)
-			found += int(colBit(hits[r] != 0))
+		if key == colHashMiss || (useBloom && !h.bloom.MayContainUint64(key)) {
+			hits[r] = 0
+			continue
 		}
+		var hit int32
+		for at := key * 0x9E3779B97F4A7C15 >> shift; ; at = (at + 1) & mask {
+			s := &slots[at]
+			if s.head == 0 {
+				break
+			}
+			if s.key == key {
+				hit = s.head
+				break
+			}
+		}
+		hits[r] = hit
+		found += int(colBit(hit != 0))
 	}
 	return found
 }
