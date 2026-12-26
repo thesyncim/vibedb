@@ -234,15 +234,14 @@ func (r *raft) campaign(t CampaignType) {
 			stackIDs[i] = r.fastVoters[i].id
 		}
 		ids = stackIDs[:r.fastVoterCount]
-		slices.Sort(ids)
 	} else {
 		idMap := r.trk.Voters.IDs()
 		ids = make([]uint64, 0, len(idMap))
 		for id := range idMap {
 			ids = append(ids, id)
 		}
-		slices.Sort(ids)
 	}
+	slices.Sort(ids)
 	for _, id := range ids {
 		if id == r.id {
 			// The candidate votes for itself and should account for this self

@@ -338,26 +338,17 @@ func (store *Store) settlePendingLocked() error {
 		if ioErr != nil {
 			return ioErr
 		}
-		if pending.mustSync {
-			store.unsynced = false
-		} else {
-			store.unsynced = true
-		}
+		store.unsynced = !pending.mustSync
 		if err := store.proveCurrentNamespace(); err != nil {
 			store.poisonNamespace(err, true)
 			return persistenceError("prove WAL after Ready group sync", true, err)
 		}
-		store.current = pending.next
 		for index := 0; index < pending.groupCount; index++ {
 			if pending.groupPublish[index] {
 				commitImageDelta(&store.image, pending.groupDeltas[index])
 			}
 		}
-		store.observedReadyID = pending.key.readyID
-		store.observedReadyDigest = pending.semanticDigest
-		store.attemptedReady = retryKey{}
-		store.attemptedReadyDigest = [32]byte{}
-		store.pending = nil
+		store.completeReadyPendingLocked(pending)
 		return nil
 	}
 	if pending.kind == pendingPersist {
@@ -374,13 +365,8 @@ func (store *Store) settlePendingLocked() error {
 			store.poisonNamespace(err, true)
 			return persistenceError("prove WAL after Ready sync", true, err)
 		}
-		store.current = pending.next
 		commitImageDelta(&store.image, pending.delta)
-		store.observedReadyID = pending.key.readyID
-		store.observedReadyDigest = pending.semanticDigest
-		store.attemptedReady = retryKey{}
-		store.attemptedReadyDigest = [32]byte{}
-		store.pending = nil
+		store.completeReadyPendingLocked(pending)
 		return nil
 	}
 	if err := store.proveCurrentNamespace(); err != nil {
@@ -417,8 +403,7 @@ func (store *Store) settlePendingLocked() error {
 		return persistenceError("prove WAL after current slot", true, err)
 	}
 	store.current = pending.next
-	switch pending.kind {
-	case pendingBegin:
+	if pending.kind == pendingBegin {
 		store.begun = true
 		store.observedReadyID = 0
 		store.observedReadyDigest = [32]byte{}
@@ -427,6 +412,15 @@ func (store *Store) settlePendingLocked() error {
 	}
 	store.pending = nil
 	return nil
+}
+
+func (store *Store) completeReadyPendingLocked(pending *pendingMutation) {
+	store.current = pending.next
+	store.observedReadyID = pending.key.readyID
+	store.observedReadyDigest = pending.semanticDigest
+	store.attemptedReady = retryKey{}
+	store.attemptedReadyDigest = [32]byte{}
+	store.pending = nil
 }
 
 // writeReadyGroupUnlocked performs one Ready group's record write and, when

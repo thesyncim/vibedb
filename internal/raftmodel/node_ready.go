@@ -159,36 +159,40 @@ func (n *Node) validateOutboundMessages() error {
 // snapshot bytes or ConfState ever reach transport; AdvanceReady clears the
 // snapshot pause with SnapshotFailure so only a real AppendEntries response
 // from the peer can advance Match.
+func unsupportedSnapshotTransferError() error {
+	return &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+}
+
 func (n *Node) snapshotBaseProbe(message *pb.Message) (*pb.Message, error) {
 	if message == nil || message.GetType() != pb.MsgSnap ||
 		message.GetFrom() != n.id || message.GetTo() == raft.None ||
 		message.GetTo() == n.id || raft.IsLocalMsgTarget(message.GetTo()) ||
 		message.GetTerm() == 0 || message.GetTerm() == math.MaxUint64 ||
 		len(message.ProtoReflect().GetUnknown()) != 0 {
-		return nil, &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+		return nil, unsupportedSnapshotTransferError()
 	}
 	snapshot := message.GetSnapshot()
 	if snapshot == nil || len(snapshot.GetData()) != 0 {
-		return nil, &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+		return nil, unsupportedSnapshotTransferError()
 	}
 	if err := validateSnapshotEnvelope(snapshot); err != nil {
-		return nil, &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+		return nil, unsupportedSnapshotTransferError()
 	}
 	metadata := snapshot.GetMetadata()
 	if metadata.GetTerm() > message.GetTerm() {
-		return nil, &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+		return nil, unsupportedSnapshotTransferError()
 	}
 	first, err := n.stable.FirstIndex()
 	if err != nil || first <= 1 {
-		return nil, &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+		return nil, unsupportedSnapshotTransferError()
 	}
 	base := first - 1
 	baseTerm, err := n.stable.Term(base)
 	if err != nil || baseTerm == 0 || baseTerm == math.MaxUint64 {
-		return nil, &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+		return nil, unsupportedSnapshotTransferError()
 	}
 	if metadata.GetIndex() != base || metadata.GetTerm() != baseTerm {
-		return nil, &UnsupportedError{Feature: "snapshot transfer and ReportSnapshot lifecycle"}
+		return nil, unsupportedSnapshotTransferError()
 	}
 	from, to, term := message.GetFrom(), message.GetTo(), message.GetTerm()
 	index, logTerm := base, baseTerm

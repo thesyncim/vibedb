@@ -260,6 +260,92 @@ func openCreatedSource(
 	return store, nil
 }
 
+type recoveredWAL struct {
+	file          *os.File
+	header        headerState
+	current       currentState
+	image         logImage
+	generation    generationRecovery
+	recoveredTorn bool
+}
+
+func (wal recoveredWAL) release(cause error) error {
+	if wal.file == nil {
+		return cause
+	}
+	cause = errors.Join(cause, storeio.UnlockWriter(wal.file))
+	return errors.Join(cause, wal.file.Close())
+}
+
+func openAndRecoverWAL(
+	root *os.Root,
+	parentPath string,
+	directoryInfo os.FileInfo,
+	base string,
+	expected Identity,
+	key Key,
+	options normalizedOptions,
+) (recoveredWAL, error) {
+	file, err := root.OpenFile(base, os.O_RDWR, 0)
+	if err != nil {
+		return recoveredWAL{}, err
+	}
+	wal := recoveredWAL{file: file}
+	if err := storeio.LockWriter(file); err != nil {
+		return recoveredWAL{}, errors.Join(errors.Join(ErrLocked, err), file.Close())
+	}
+	if err := proveNamedFile(root, parentPath, directoryInfo, base, file, options.maxFileBytes); err != nil {
+		return recoveredWAL{}, wal.release(err)
+	}
+	staticBytes := make([]byte, StaticHeaderBytes)
+	if _, err := file.ReadAt(staticBytes, 0); err != nil {
+		return recoveredWAL{}, wal.release(fmt.Errorf("%w: read static header: %v", ErrCorrupt, err))
+	}
+	header, _, err := unmarshalStaticHeader(staticBytes, expected, key, options)
+	if err != nil {
+		return recoveredWAL{}, wal.release(err)
+	}
+	current, recoveredTorn, err := recoverCurrent(file, header, options)
+	if err != nil {
+		return recoveredWAL{}, wal.release(err)
+	}
+	image, generation, err := recoverRecords(file, &header, current, options)
+	if err != nil {
+		return recoveredWAL{}, wal.release(err)
+	}
+	current, image, err = recoverReadyTail(file, header, current, image, options)
+	if err != nil {
+		return recoveredWAL{}, wal.release(err)
+	}
+	wal.header = header
+	wal.current = current
+	wal.image = image
+	wal.generation = generation
+	wal.recoveredTorn = recoveredTorn
+	return wal, nil
+}
+
+func proveFamilyAndWAL(
+	root *os.Root,
+	parentPath string,
+	directoryInfo os.FileInfo,
+	family *familyManifest,
+	logicalBase string,
+	file *os.File,
+	maxFileBytes int64,
+) error {
+	if err := proveNamedSizedFile(
+		root, parentPath, directoryInfo,
+		family.base, family.file, familyManifestBytes,
+	); err != nil {
+		return err
+	}
+	return proveNamedFile(
+		root, parentPath, directoryInfo,
+		logicalBase, file, maxFileBytes,
+	)
+}
+
 func resumeCreatedSource(
 	absPath string,
 	parentPath string,
@@ -271,59 +357,23 @@ func resumeCreatedSource(
 	bootstrap Bootstrap,
 	options normalizedOptions,
 ) (*Store, error) {
-	file, err := root.OpenFile(base, os.O_RDWR, 0)
+	wal, err := openAndRecoverWAL(root, parentPath, directoryInfo, base, identity, key, options)
 	if err != nil {
 		return nil, err
 	}
-	locked := false
-	cleanup := func(cause error) (*Store, error) {
-		if locked {
-			cause = errors.Join(cause, storeio.UnlockWriter(file))
-		}
-		return nil, errors.Join(cause, file.Close())
-	}
-	if err := storeio.LockWriter(file); err != nil {
-		return cleanup(errors.Join(ErrLocked, err))
-	}
-	locked = true
-	if err := proveNamedFile(
-		root, parentPath, directoryInfo, base, file, options.maxFileBytes,
-	); err != nil {
-		return cleanup(err)
-	}
-	staticBytes := make([]byte, StaticHeaderBytes)
-	if _, err := file.ReadAt(staticBytes, 0); err != nil {
-		return cleanup(fmt.Errorf("%w: read static header: %v", ErrCorrupt, err))
-	}
-	header, _, err := unmarshalStaticHeader(staticBytes, identity, key, options)
+	fileInfo, err := wal.file.Stat()
 	if err != nil {
-		return cleanup(err)
-	}
-	current, recoveredTorn, err := recoverCurrent(file, header, options)
-	if err != nil {
-		return cleanup(err)
-	}
-	image, generation, err := recoverRecords(file, &header, current, options)
-	if err != nil {
-		return cleanup(err)
-	}
-	current, image, err = recoverReadyTail(file, header, current, image, options)
-	if err != nil {
-		return cleanup(err)
-	}
-	fileInfo, err := file.Stat()
-	if err != nil {
-		return cleanup(err)
+		return nil, wal.release(err)
 	}
 	store := &Store{
 		path: absPath, logicalPath: absPath, parentPath: parentPath,
 		base: base, logicalBase: base, root: root, directoryInfo: directoryInfo,
-		file: file, fileInfo: fileInfo, locked: true, options: options, header: header,
-		current: current, image: image, generation: generation,
-		recoveredTornSlot: recoveredTorn, syncCount: 1,
+		file: wal.file, fileInfo: fileInfo, locked: true, options: options, header: wal.header,
+		current: wal.current, image: wal.image, generation: wal.generation,
+		recoveredTornSlot: wal.recoveredTorn, syncCount: 1,
 	}
 	if !store.pristineCreatedSourceLocked(bootstrap) {
-		return cleanup(ErrInvalid)
+		return nil, wal.release(ErrInvalid)
 	}
 	family, err := createFamilyManifest(
 		root, parentPath, directoryInfo,
@@ -331,13 +381,13 @@ func resumeCreatedSource(
 			slotGeneration: 1, phase: familyPhaseSource,
 			familyID:           generationFamilyID(base, identity),
 			identityDigest:     generationIdentityDigest(identity),
-			activeFileID:       header.fileID,
-			activeHeaderDigest: header.headerDigest,
+			activeFileID:       wal.header.fileID,
+			activeHeaderDigest: wal.header.headerDigest,
 		},
 		key, options,
 	)
 	if err != nil {
-		return cleanup(persistenceError("resume WAL family manifest", true, err))
+		return nil, wal.release(persistenceError("resume WAL family manifest", true, err))
 	}
 	store.family = family
 	store.readSnap.Store(nil)
@@ -357,15 +407,9 @@ func (store *Store) settleCreatedSourceLocked() error {
 	if err := store.options.ops.syncDirectory(store.root); err != nil {
 		return persistenceError("settle WAL creation namespace", true, err)
 	}
-	if err := proveNamedFile(
+	if err := proveFamilyAndWAL(
 		store.root, store.parentPath, store.directoryInfo,
-		store.base, store.file, store.options.maxFileBytes,
-	); err != nil {
-		return err
-	}
-	if err := proveNamedSizedFile(
-		store.root, store.parentPath, store.directoryInfo,
-		store.family.base, store.family.file, familyManifestBytes,
+		store.family, store.base, store.file, store.options.maxFileBytes,
 	); err != nil {
 		return err
 	}
@@ -389,15 +433,9 @@ func (store *Store) settleCreatedSourceLocked() error {
 	if err := store.reclaimCreateAliasLocked(); err != nil {
 		return err
 	}
-	if err := proveNamedSizedFile(
+	return proveFamilyAndWAL(
 		store.root, store.parentPath, store.directoryInfo,
-		store.family.base, store.family.file, familyManifestBytes,
-	); err != nil {
-		return err
-	}
-	return proveNamedFile(
-		store.root, store.parentPath, store.directoryInfo,
-		store.base, store.file, store.options.maxFileBytes,
+		store.family, store.base, store.file, store.options.maxFileBytes,
 	)
 }
 
@@ -435,28 +473,14 @@ func settleWALCreateStage(
 	tempName := walCreateStageBase(logicalBase)
 	entry, err := root.Lstat(tempName)
 	if errors.Is(err, os.ErrNotExist) {
-		if err := proveNamedSizedFile(
-			root, parentPath, directoryInfo, family.base, family.file, familyManifestBytes,
-		); err != nil {
-			return err
-		}
-		return proveNamedFile(
-			root, parentPath, directoryInfo, logicalBase, file, options.maxFileBytes,
-		)
+		return proveFamilyAndWAL(root, parentPath, directoryInfo, family, logicalBase, file, options.maxFileBytes)
 	}
 	if err != nil || !entry.Mode().IsRegular() || !os.SameFile(entry, fileInfo) {
 		return errors.Join(ErrNamespaceChanged, err)
 	}
 	// The surviving hard link witnesses an unsettled prior publication or
 	// removal. Confirm both official names before dropping that witness.
-	if err := proveNamedFile(
-		root, parentPath, directoryInfo, logicalBase, file, options.maxFileBytes,
-	); err != nil {
-		return err
-	}
-	if err := proveNamedSizedFile(
-		root, parentPath, directoryInfo, family.base, family.file, familyManifestBytes,
-	); err != nil {
+	if err := proveFamilyAndWAL(root, parentPath, directoryInfo, family, logicalBase, file, options.maxFileBytes); err != nil {
 		return err
 	}
 	if err := root.Remove(tempName); err != nil {
@@ -465,12 +489,7 @@ func settleWALCreateStage(
 	if err := options.ops.syncDirectory(root); err != nil {
 		return persistenceError("reclaim WAL creation alias", true, err)
 	}
-	if err := proveNamedSizedFile(
-		root, parentPath, directoryInfo, family.base, family.file, familyManifestBytes,
-	); err != nil {
-		return err
-	}
-	return proveNamedFile(root, parentPath, directoryInfo, logicalBase, file, options.maxFileBytes)
+	return proveFamilyAndWAL(root, parentPath, directoryInfo, family, logicalBase, file, options.maxFileBytes)
 }
 
 // inspectWALCreateStage permits an exact same-inode creation witness while the
@@ -743,62 +762,23 @@ func openFamilySelectedStore(root *os.Root, parentPath string, directoryInfo os.
 	if !entryInfo.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: WAL leaf is not a regular file", ErrNamespaceChanged)
 	}
-	file, err := root.OpenFile(base, os.O_RDWR, 0)
+	wal, err := openAndRecoverWAL(root, parentPath, directoryInfo, base, expected, key, normalized)
 	if err != nil {
 		return nil, err
 	}
-	locked := false
-	cleanup := func() {
-		if locked {
-			_ = storeio.UnlockWriter(file)
-		}
-		_ = file.Close()
-	}
-	if err := storeio.LockWriter(file); err != nil {
-		cleanup()
-		return nil, errors.Join(ErrLocked, err)
-	}
-	locked = true
-	if err := proveNamedFile(root, parentPath, directoryInfo, base, file, normalized.maxFileBytes); err != nil {
-		cleanup()
-		return nil, err
-	}
-	staticBytes := make([]byte, StaticHeaderBytes)
-	if _, err := file.ReadAt(staticBytes, 0); err != nil {
-		cleanup()
-		return nil, fmt.Errorf("%w: read static header: %v", ErrCorrupt, err)
-	}
-	header, _, err := unmarshalStaticHeader(staticBytes, expected, key, normalized)
-	if err != nil {
-		cleanup()
-		return nil, err
-	}
-	current, recoveredTorn, err := recoverCurrent(file, header, normalized)
-	if err != nil {
-		cleanup()
-		return nil, err
-	}
-	image, generation, err := recoverRecords(file, &header, current, normalized)
-	if err != nil {
-		cleanup()
-		return nil, err
-	}
-	current, image, err = recoverReadyTail(file, header, current, image, normalized)
-	if err != nil {
-		cleanup()
-		return nil, err
+	file, header, current, image, generation, recoveredTorn := wal.file, wal.header, wal.current, wal.image, wal.generation, wal.recoveredTorn
+	cleanup := func(cause error) (*Store, error) {
+		return nil, wal.release(cause)
 	}
 	if header.topologyRecoveryEpoch != expectedTopologyRecoveryEpoch {
-		cleanup()
-		return nil, fmt.Errorf("%w: expected topology recovery epoch %d, sealed %d", ErrIdentityMismatch, expectedTopologyRecoveryEpoch, header.topologyRecoveryEpoch)
+		return cleanup(fmt.Errorf("%w: expected topology recovery epoch %d, sealed %d", ErrIdentityMismatch, expectedTopologyRecoveryEpoch, header.topologyRecoveryEpoch))
 	}
 	state := family.state
 	switch state.phase {
 	case familyPhaseSource:
 		if generation.present || base != logicalBase || header.fileID != state.activeFileID ||
 			header.headerDigest != state.activeHeaderDigest {
-			cleanup()
-			return nil, fmt.Errorf("%w: WAL family source mismatch", ErrCorrupt)
+			return cleanup(fmt.Errorf("%w: WAL family source mismatch", ErrCorrupt))
 		}
 	case familyPhaseSelecting, familyPhaseActive:
 		if !generation.present || generation.seal.familyID != state.familyID ||
@@ -812,38 +792,30 @@ func openFamilySelectedStore(root *os.Root, parentPath string, directoryInfo os.
 			generation.seal.snapshotBaseDigest != state.snapshotBaseDigest ||
 			generation.seal.retentionCommitment != state.retentionCommitment ||
 			(state.phase == familyPhaseActive && base != logicalBase) {
-			cleanup()
-			return nil, fmt.Errorf("%w: WAL family selection mismatch", ErrCorrupt)
+			return cleanup(fmt.Errorf("%w: WAL family selection mismatch", ErrCorrupt))
 		}
 	default:
-		cleanup()
-		return nil, ErrCorrupt
+		return cleanup(ErrCorrupt)
 	}
 	if state.phase == familyPhaseSource {
 		if err := inspectWALCreateStage(root, entryInfo, logicalBase); err != nil {
-			cleanup()
-			return nil, err
+			return cleanup(err)
 		}
 	} else if err := requireWALCreateStageAbsent(root, logicalBase); err != nil {
-		cleanup()
-		return nil, err
+		return cleanup(err)
 	}
 	if err := normalized.ops.ensureAllocated(file, normalized.maxFileBytes); err != nil {
-		cleanup()
-		return nil, persistenceError("restore physical WAL allocation", false, err)
+		return cleanup(persistenceError("restore physical WAL allocation", false, err))
 	}
 	if err := normalized.ops.sync(file); err != nil {
-		cleanup()
-		return nil, persistenceError("sync restored WAL allocation", false, err)
+		return cleanup(persistenceError("sync restored WAL allocation", false, err))
 	}
 	if err := proveNamedFile(root, parentPath, directoryInfo, base, file, normalized.maxFileBytes); err != nil {
-		cleanup()
-		return nil, err
+		return cleanup(err)
 	}
 	fileInfo, err := file.Stat()
 	if err != nil {
-		cleanup()
-		return nil, err
+		return cleanup(err)
 	}
 	store := &Store{
 		path: absPath, logicalPath: logicalPath, parentPath: parentPath,

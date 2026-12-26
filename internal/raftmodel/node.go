@@ -182,14 +182,10 @@ func NewNodeWithOptions(
 	return newNode(id, incarnation, stable, machine, false, options)
 }
 
-// NewPipelinedNode constructs a Node around upstream Raft's ordered
-// MsgStorageAppend/MsgStorageApply protocol. The caller must service each
-// local target reliably and in order and must never call the synchronous Ready
-// lifecycle methods.
-
 // NewPipelinedNodeWithOptions constructs an asynchronous Node with its owner
-// hooks bound before RawNode recovery. The caller still owns the same ordered
-// MsgStorageAppend/MsgStorageApply lifecycle as NewPipelinedNode.
+// hooks bound before RawNode recovery. The caller must service each local
+// target reliably and in order and must never call the synchronous Ready
+// lifecycle methods.
 func NewPipelinedNodeWithOptions(
 	id, incarnation uint64,
 	stable StableStore,

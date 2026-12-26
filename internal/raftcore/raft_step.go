@@ -102,23 +102,23 @@ func (r *raft) Step(m *pb.Message) error {
 			// However, this disruption is inevitable to free this stuck node with
 			// fresh election. This can be prevented with Pre-Vote phase.
 			r.send(&pb.Message{To: m.From, Type: pb.MsgAppResp.Enum()})
-		} else if m.GetType() == pb.MsgPreVote {
+		} else if mt == pb.MsgPreVote {
 			// Before Pre-Vote enable, there may have candidate with higher term,
 			// but less log. After update to Pre-Vote, the cluster may deadlock if
 			// we drop messages with a lower term.
 			last := r.raftLog.lastEntryID()
 			// TODO(pav-kv): it should be ok to simply print %+v of the lastEntryID.
 			r.logger.Infof("%x [logterm: %d, index: %d, vote: %x] rejected %s from %x [logterm: %d, index: %d] at term %d",
-				r.id, last.term, last.index, r.Vote, m.GetType(), m.GetFrom(), m.GetLogTerm(), m.GetIndex(), r.Term)
+				r.id, last.term, last.index, r.Vote, mt, m.GetFrom(), m.GetLogTerm(), m.GetIndex(), r.Term)
 			r.send(&pb.Message{To: m.From, Term: new(r.Term), Type: pb.MsgPreVoteResp.Enum(), Reject: new(true)})
-		} else if m.GetType() == pb.MsgStorageAppendResp {
+		} else if mt == pb.MsgStorageAppendResp {
 			if m.GetIndex() != 0 {
 				// Don't consider the appended log entries to be stable because
 				// they may have been overwritten in the unstable log during a
 				// later term. See the comment in newStorageAppendResp for more
 				// about this race.
 				r.logger.Infof("%x [term: %d] ignored entry appends from a %s message with lower term [term: %d]",
-					r.id, r.Term, m.GetType(), m.GetTerm())
+					r.id, r.Term, mt, mTerm)
 			}
 			if m.GetSnapshot() != nil {
 				// Even if the snapshot applied under a different term, its
@@ -129,12 +129,12 @@ func (r *raft) Step(m *pb.Message) error {
 		} else {
 			// ignore other cases
 			r.logger.Infof("%x [term: %d] ignored a %s message with lower term from %x [term: %d]",
-				r.id, r.Term, m.GetType(), m.GetFrom(), m.GetTerm())
+				r.id, r.Term, mt, m.GetFrom(), mTerm)
 		}
 		return nil
 	}
 
-	switch m.GetType() {
+	switch mt {
 	case pb.MsgHup:
 		if r.preVote {
 			r.hup(campaignPreElection)
@@ -163,7 +163,7 @@ func (r *raft) Step(m *pb.Message) error {
 			// ...we haven't voted and we don't think there's a leader yet in this term...
 			(r.Vote == None && r.lead == None) ||
 			// ...or this is a PreVote for a future term...
-			(m.GetType() == pb.MsgPreVote && m.GetTerm() > r.Term)
+			(mt == pb.MsgPreVote && mTerm > r.Term)
 		// ...and we believe the candidate is up to date.
 		lastID := r.raftLog.lastEntryID()
 		candLastID := entryID{term: m.GetLogTerm(), index: m.GetIndex()}
@@ -187,7 +187,7 @@ func (r *raft) Step(m *pb.Message) error {
 			// in:
 			// https://github.com/etcd-io/etcd/issues/7625#issuecomment-488798263.
 			r.logger.Infof("%x [logterm: %d, index: %d, vote: %x] cast %s for %x [logterm: %d, index: %d] at term %d",
-				r.id, lastID.term, lastID.index, r.Vote, m.GetType(), m.GetFrom(), candLastID.term, candLastID.index, r.Term)
+				r.id, lastID.term, lastID.index, r.Vote, mt, m.GetFrom(), candLastID.term, candLastID.index, r.Term)
 			// When responding to Msg{Pre,}Vote messages we include the term
 			// from the message, not the local term. To see why, consider the
 			// case where a single node was previously partitioned away and
@@ -197,16 +197,16 @@ func (r *raft) Step(m *pb.Message) error {
 			// the message (it ignores all out of date messages).
 			// The term in the original message and current local term are the
 			// same in the case of regular votes, but different for pre-votes.
-			r.send(&pb.Message{To: m.From, Term: m.Term, Type: voteRespMsgType(m.GetType()).Enum()})
-			if m.GetType() == pb.MsgVote {
+			r.send(&pb.Message{To: m.From, Term: m.Term, Type: voteRespMsgType(mt).Enum()})
+			if mt == pb.MsgVote {
 				// Only record real votes.
 				r.electionElapsed = 0
 				r.Vote = m.GetFrom()
 			}
 		} else {
 			r.logger.Infof("%x [logterm: %d, index: %d, vote: %x] rejected %s from %x [logterm: %d, index: %d] at term %d",
-				r.id, lastID.term, lastID.index, r.Vote, m.GetType(), m.GetFrom(), candLastID.term, candLastID.index, r.Term)
-			r.send(&pb.Message{To: m.From, Term: new(r.Term), Type: voteRespMsgType(m.GetType()).Enum(), Reject: new(true)})
+				r.id, lastID.term, lastID.index, r.Vote, mt, m.GetFrom(), candLastID.term, candLastID.index, r.Term)
+			r.send(&pb.Message{To: m.From, Term: new(r.Term), Type: voteRespMsgType(mt).Enum(), Reject: new(true)})
 		}
 
 	default:
@@ -358,7 +358,7 @@ func stepLeader(r *raft, m *pb.Message) error {
 			// even cause outright outages. The probes are thus optimized as
 			// described below.
 			r.logger.Debugf("%x received MsgAppResp(rejected, hint: (index %d, term %d)) from %x for index %d",
-				r.id, m.GetRejectHint(), m.GetLogTerm(), m.GetFrom(), m.GetIndex())
+				r.id, m.GetRejectHint(), m.GetLogTerm(), from, m.GetIndex())
 			nextProbeIdx := m.GetRejectHint()
 			if m.GetLogTerm() > 0 {
 				// If the follower has an uncommitted log tail, we would end up
@@ -484,7 +484,7 @@ func stepLeader(r *raft, m *pb.Message) error {
 					// the follower from the log, we will accept it. This gives
 					// systems more flexibility in how they implement snapshots;
 					// see the comments on PendingSnapshot.
-					r.logger.Debugf("%x recovered from needing snapshot, resumed sending replication messages to %x [%s]", r.id, m.GetFrom(), pr)
+					r.logger.Debugf("%x recovered from needing snapshot, resumed sending replication messages to %x [%s]", r.id, from, pr)
 					// Transition back to replicating state via probing state
 					// (which takes the snapshot into account). If we didn't
 					// move to replicating state, that would only happen with
@@ -550,7 +550,7 @@ func stepLeader(r *raft, m *pb.Message) error {
 			return nil
 		}
 
-		r.readOnly.recvAck(m.GetFrom(), m.GetContext())
+		r.readOnly.recvAck(from, m.GetContext())
 		rss := r.readOnly.maybeAdvance(r.trk.Voters)
 		for _, rs := range rss {
 			if resp := r.responseToReadIndexReq(rs.req, rs.index); resp.GetTo() != None {
@@ -563,13 +563,13 @@ func stepLeader(r *raft, m *pb.Message) error {
 		}
 		if !m.GetReject() {
 			pr.BecomeProbe()
-			r.logger.Debugf("%x snapshot succeeded, resumed sending replication messages to %x [%s]", r.id, m.GetFrom(), pr)
+			r.logger.Debugf("%x snapshot succeeded, resumed sending replication messages to %x [%s]", r.id, from, pr)
 		} else {
 			// NB: the order here matters or we'll be probing erroneously from
 			// the snapshot index, but the snapshot never applied.
 			pr.PendingSnapshot = 0
 			pr.BecomeProbe()
-			r.logger.Debugf("%x snapshot failed, resumed sending replication messages to %x [%s]", r.id, m.GetFrom(), pr)
+			r.logger.Debugf("%x snapshot failed, resumed sending replication messages to %x [%s]", r.id, from, pr)
 		}
 		// If snapshot finish, wait for the MsgAppResp from the remote node before sending
 		// out the next MsgApp.
@@ -581,13 +581,13 @@ func stepLeader(r *raft, m *pb.Message) error {
 		if pr.State == tracker.StateReplicate {
 			pr.BecomeProbe()
 		}
-		r.logger.Debugf("%x failed to send message to %x because it is unreachable [%s]", r.id, m.GetFrom(), pr)
+		r.logger.Debugf("%x failed to send message to %x because it is unreachable [%s]", r.id, from, pr)
 	case pb.MsgTransferLeader:
 		if pr.IsLearner {
 			r.logger.Debugf("%x is learner. Ignored transferring leadership", r.id)
 			return nil
 		}
-		leadTransferee := m.GetFrom()
+		leadTransferee := from
 		lastLeadTransferee := r.leadTransferee
 		if lastLeadTransferee != None {
 			if lastLeadTransferee == leadTransferee {

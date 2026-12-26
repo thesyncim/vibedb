@@ -49,7 +49,6 @@ const (
 	StateCandidate
 	StateLeader
 	StatePreCandidate
-	numStates
 )
 
 const (
@@ -325,8 +324,6 @@ func newRaft(c *Config) *raft {
 		r.id, strings.Join(nodesStrs, ","), r.Term, r.raftLog.committed, r.raftLog.applied, lastID.index, lastID.term)
 	return r
 }
-
-func (r *raft) hasLeader() bool { return r.lead != None }
 
 func (r *raft) softState() SoftState { return SoftState{Lead: r.lead, RaftState: r.state} }
 
