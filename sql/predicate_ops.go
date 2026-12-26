@@ -400,6 +400,49 @@ func (p *Parser) combineScalarQuantItems(
 	return e
 }
 
+func (p *Parser) combinePathQuantItems(
+	agg AggKind,
+	path *PathExpr,
+	list []Operand,
+	op CmpOp,
+	isAll bool,
+	pos int,
+) *Expr {
+	if len(list) == 0 {
+		e := p.exprs.one()
+		*e = Expr{Kind: ExprConstant, Column: -1, Value: Operand{Kind: OperandBool, Bool: isAll, Pos: pos}, Pos: pos}
+		return e
+	}
+	if !isAll && op == OpEq {
+		e := p.exprs.one()
+		*e = Expr{Kind: ExprIn, Agg: agg, Column: -1, Path: path, List: list, Pos: pos}
+		return e
+	}
+	if isAll && op == OpNe {
+		e := p.exprs.one()
+		*e = Expr{Kind: ExprIn, Negated: true, Agg: agg, Column: -1, Path: path, List: list, Pos: pos}
+		return e
+	}
+	if len(list) == 1 {
+		e := p.exprs.one()
+		*e = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: list[0], Pos: pos}
+		return e
+	}
+	kids := p.kids.allocDirty(len(list))
+	for i, item := range list {
+		cmp := p.exprs.one()
+		*cmp = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: item, Pos: pos}
+		kids[i] = cmp
+	}
+	kind := ExprOr
+	if isAll {
+		kind = ExprAnd
+	}
+	e := p.exprs.one()
+	*e = Expr{Kind: kind, Column: -1, Kids: kids, Pos: pos}
+	return e
+}
+
 func (p *Parser) parseScalarArrayQuantTail(
 	scalarCtx scalarExprContext,
 	left *ScalarExpr,
@@ -572,8 +615,14 @@ func (p *Parser) parsePathArrayQuantTail(
 		scalarItems := scalarItemBuf[:0]
 		allOperands := true
 		scalarCtx := scalarContextForPredicate(ctx)
+		count := 0
 		if p.tok.kind != tokRBracket {
 			for {
+				count++
+				if count > maxClauseItems {
+					p.opScratch = p.opScratch[:start]
+					return nil, p.errfHere("an ARRAY[...] literal may hold at most %d items", maxClauseItems)
+				}
 				if allOperands && (p.atSimpleOperandStart() || p.atParenthesizedArrayElement()) {
 					v, err := p.parseSimpleArrayElementOperand()
 					if err != nil {
@@ -650,72 +699,20 @@ func (p *Parser) parsePathArrayQuantTail(
 			return p.combineScalarQuantItems(left, scalarItems, op, isAll, pos), nil
 		}
 		n := len(p.opScratch) - start
-		if n == 0 {
-			p.opScratch = p.opScratch[:start]
-			e := p.exprs.one()
-			*e = Expr{Kind: ExprConstant, Column: -1, Value: Operand{Kind: OperandBool, Bool: isAll, Pos: pos}, Pos: pos}
-			return e, nil
+		var list []Operand
+		if n > 0 {
+			list = p.ops.allocDirty(n)
+			copy(list, p.opScratch[start:])
 		}
-		list := p.ops.allocDirty(n)
-		copy(list, p.opScratch[start:])
 		p.opScratch = p.opScratch[:start]
-		if !isAll && op == OpEq {
-			e := p.exprs.one()
-			*e = Expr{Kind: ExprIn, Agg: agg, Column: -1, Path: path, List: list, Pos: pos}
-			return e, nil
-		}
-		if isAll && op == OpNe {
-			e := p.exprs.one()
-			*e = Expr{Kind: ExprIn, Negated: true, Agg: agg, Column: -1, Path: path, List: list, Pos: pos}
-			return e, nil
-		}
-		if len(list) == 1 {
-			e := p.exprs.one()
-			*e = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: list[0], Pos: pos}
-			return e, nil
-		}
-		kids := p.kids.allocDirty(len(list))
-		for i, item := range list {
-			cmp := p.exprs.one()
-			*cmp = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: item, Pos: pos}
-			kids[i] = cmp
-		}
-		kind := ExprOr
-		if isAll {
-			kind = ExprAnd
-		}
-		e := p.exprs.one()
-		*e = Expr{Kind: kind, Column: -1, Kids: kids, Pos: pos}
-		return e, nil
+		return p.combinePathQuantItems(agg, path, list, op, isAll, pos), nil
 	}
 	if p.tok.kind == tokIdent && (equalFoldASCII(p.tok.text, "current_schemas") || equalFoldASCII(p.tok.text, "pg_catalog")) {
 		list, err := p.parseCurrentSchemasList(opPos)
 		if err != nil {
 			return nil, err
 		}
-		if !isAll && op == OpEq {
-			e := p.exprs.one()
-			*e = Expr{Kind: ExprIn, Agg: agg, Column: -1, Path: path, List: list, Pos: pos}
-			return e, nil
-		}
-		if isAll && op == OpNe {
-			e := p.exprs.one()
-			*e = Expr{Kind: ExprIn, Negated: true, Agg: agg, Column: -1, Path: path, List: list, Pos: pos}
-			return e, nil
-		}
-		kids := p.kids.allocDirty(len(list))
-		for i, item := range list {
-			cmp := p.exprs.one()
-			*cmp = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: item, Pos: pos}
-			kids[i] = cmp
-		}
-		kind := ExprOr
-		if isAll {
-			kind = ExprAnd
-		}
-		e := p.exprs.one()
-		*e = Expr{Kind: kind, Column: -1, Kids: kids, Pos: pos}
-		return e, nil
+		return p.combinePathQuantItems(agg, path, list, op, isAll, pos), nil
 	}
 	if p.tok.kind == tokParam || p.tok.kind == tokString || p.atKeyword(kwNull) {
 		v, err := p.parseOperand()
@@ -933,13 +930,19 @@ func (p *Parser) buildRegexpLikePredicate(
 ) *Expr {
 	fn := p.newScalar(ScalarFunc, opPos)
 	fn.Value = Operand{Kind: OperandString, Text: "regexp_like", Pos: opPos}
-	fn.Whens = append(fn.Whens, ScalarWhen{Result: left, Pos: left.Pos})
-	fn.Whens = append(fn.Whens, ScalarWhen{Result: pattern, Pos: pattern.Pos})
+	n := 2
+	if insensitive {
+		n = 3
+	}
+	args := p.scalarState().whenRuns.allocDirty(n)
+	args[0] = ScalarWhen{Result: left, Pos: left.Pos}
+	args[1] = ScalarWhen{Result: pattern, Pos: pattern.Pos}
 	if insensitive {
 		flags := p.newScalar(ScalarLiteral, opPos)
 		flags.Value = Operand{Kind: OperandString, Text: "i", Pos: opPos}
-		fn.Whens = append(fn.Whens, ScalarWhen{Result: flags, Pos: opPos})
+		args[2] = ScalarWhen{Result: flags, Pos: opPos}
 	}
+	fn.Whens = args
 	target := p.newScalar(ScalarLiteral, opPos)
 	target.Value = Operand{Kind: OperandBool, Bool: !negated, Pos: opPos}
 	node := p.exprs.one()

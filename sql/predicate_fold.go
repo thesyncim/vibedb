@@ -74,8 +74,8 @@ func lowerConstantPathComparison(node *Expr) bool {
 	if !ok {
 		return false
 	}
-	value, typed := directTypedConstantOperand(node.ScalarLeft)
-	if !typed && (node.ScalarLeft == nil || node.ScalarLeft.Kind != ScalarLiteral || value.Kind != OperandNumber) {
+	value, typed, ok := foldTypedConstantOperand(node.ScalarLeft)
+	if !ok || (!typed && value.Kind != OperandNumber) {
 		return false
 	}
 	*node = Expr{

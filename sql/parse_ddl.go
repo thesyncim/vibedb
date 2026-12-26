@@ -711,7 +711,15 @@ func (p *Parser) parseCreateTable() error {
 func (p *Parser) parseCreateTableWithTemporary(temporary bool) error {
 	p.tbl = CreateTableStmt{}
 	p.ddlPaths.rewind()
+	p.ddlFKPtrs.rewind()
 	p.ddlOptions = p.ddlOptions[:0]
+	p.ddlParams = p.ddlParams[:0]
+	p.ddlUnique = p.ddlUnique[:0]
+	p.ddlChecks = p.ddlChecks[:0]
+	p.ddlCheckSQL = p.ddlCheckSQL[:0]
+	p.ddlCheckNames = p.ddlCheckNames[:0]
+	p.ddlFKs = p.ddlFKs[:0]
+	p.ddlExcludes = p.ddlExcludes[:0]
 	p.out = &p.sel
 	*p.out = SelectStmt{}
 	// The synthetic single range variable is what lets a column path be parsed
@@ -1111,27 +1119,33 @@ func (p *Parser) parseTableItems() error {
 			if err != nil {
 				return err
 			}
-			p.tbl.UniqueConstraints = append(p.tbl.UniqueConstraints, uPaths)
+			p.ddlUnique = append(p.ddlUnique, uPaths)
+			p.tbl.UniqueConstraints = p.ddlUnique
 		} else if tokenTextEqual(p.tok, "CHECK") {
 			chk, chkSQL, err := p.parseCheckConstraint()
 			if err != nil {
 				return err
 			}
-			p.tbl.CheckConstraints = append(p.tbl.CheckConstraints, chk)
-			p.tbl.CheckSQLs = append(p.tbl.CheckSQLs, chkSQL)
-			p.tbl.CheckNames = append(p.tbl.CheckNames, constraintName)
+			p.ddlChecks = append(p.ddlChecks, chk)
+			p.ddlCheckSQL = append(p.ddlCheckSQL, chkSQL)
+			p.ddlCheckNames = append(p.ddlCheckNames, constraintName)
+			p.tbl.CheckConstraints = p.ddlChecks
+			p.tbl.CheckSQLs = p.ddlCheckSQL
+			p.tbl.CheckNames = p.ddlCheckNames
 		} else if tokenTextEqual(p.tok, "FOREIGN") {
 			fk, err := p.parseForeignKeyConstraint(constraintName)
 			if err != nil {
 				return err
 			}
-			p.tbl.ForeignKeys = append(p.tbl.ForeignKeys, fk)
+			p.ddlFKs = append(p.ddlFKs, fk)
+			p.tbl.ForeignKeys = p.ddlFKs
 		} else if tokenTextEqual(p.tok, "EXCLUDE") {
 			ex, err := p.parseExcludeConstraint(constraintName)
 			if err != nil {
 				return err
 			}
-			p.tbl.Excludes = append(p.tbl.Excludes, ex)
+			p.ddlExcludes = append(p.ddlExcludes, ex)
+			p.tbl.Excludes = p.ddlExcludes
 		} else {
 			column, err := p.parseColumnDef()
 			if err != nil {
@@ -1150,7 +1164,8 @@ func (p *Parser) parseTableItems() error {
 			}
 			if column.ForeignKey != nil {
 				fk := *column.ForeignKey
-				p.tbl.ForeignKeys = append(p.tbl.ForeignKeys, fk)
+				p.ddlFKs = append(p.ddlFKs, fk)
+				p.tbl.ForeignKeys = p.ddlFKs
 			}
 		}
 		if p.tok.kind != tokComma {
@@ -1194,20 +1209,7 @@ func (p *Parser) parseExcludeConstraint(constraintName string) (ExcludeConstrain
 		if err != nil {
 			return ExcludeConstraintDef{}, err
 		}
-		var opClass string
-		if p.tok.kind == tokIdent && !p.atKeyword(kwWith) && p.tok.kw == kwNone {
-			if isPublicSchemaToken(p.tok) {
-				peek := p.lx
-				if peek.next().kind == tokDot {
-					p.advance() // public
-					p.advance() // '.'
-				}
-			}
-			if p.tok.kind == tokIdent && !p.atKeyword(kwWith) && p.tok.kw == kwNone {
-				opClass = p.internString(p.tok.text)
-				p.advance()
-			}
-		}
+		opClass := p.parseOptionalOpClass()
 		if !p.acceptKeyword(kwWith) {
 			return ExcludeConstraintDef{}, p.errHere("expected WITH <operator> in EXCLUDE element")
 		}
@@ -1273,9 +1275,10 @@ func (p *Parser) parseExcludeConstraint(constraintName string) (ExcludeConstrain
 
 func (p *Parser) parseColumnPathList(clause string) ([]*PathExpr, error) {
 	p.advance() // keyword
-	if err := p.expect(tokLParen, "'(' after "+clause); err != nil {
-		return nil, err
+	if p.tok.kind != tokLParen {
+		return nil, p.errfHere("expected '(' after %s", clause)
 	}
+	p.advance()
 	return p.parseBoundedPathList(clause, false)
 }
 
@@ -1437,30 +1440,14 @@ func (p *Parser) parsePrimaryKeyList(dst []*PathExpr) ([]*PathExpr, error) {
 		return dst, p.errHere("expected '(' after PRIMARY KEY: a table-level primary key names the paths it is derived from")
 	}
 	p.advance()
-	if dst == nil {
-		return p.parseBoundedPathList("a primary key", true)
-	}
-	for {
-		path, err := p.parsePath(false)
-		if err != nil {
-			return dst, err
-		}
-		if len(path.Segments) == 0 {
-			return dst, p.errAt(path.Pos, "a primary key names a path inside the document, not the whole document")
-		}
-		dst = append(dst, path)
-		if len(dst) > maxIndexColumns {
-			return dst, p.errfAt(path.Pos, "a primary key may name at most %d paths", maxIndexColumns)
-		}
-		if p.tok.kind != tokComma {
-			break
-		}
-		p.advance()
-	}
-	if err := p.expect(tokRParen, "')'"); err != nil {
+	out, err := p.parseBoundedPathList("a primary key", true)
+	if err != nil {
 		return nil, err
 	}
-	return dst, nil
+	if dst == nil {
+		return out, nil
+	}
+	return append(dst, out...), nil
 }
 
 func (p *Parser) parseColumnDef() (ColumnDef, error) {
@@ -1666,7 +1653,8 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 			column.References = ref
 			fkCols := p.ddlPaths.allocDirty(1)
 			fkCols[0] = column.Path
-			column.ForeignKey = &ForeignKeyDef{
+			fk := p.ddlFKPtrs.one()
+			*fk = ForeignKeyDef{
 				Name:       colConstraintName,
 				Columns:    fkCols,
 				RefTable:   ref,
@@ -1675,6 +1663,7 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 				OnUpdate:   onUpdate,
 				Pos:        refPos,
 			}
+			column.ForeignKey = fk
 			colConstraintName = ""
 		case tokenTextEqual(p.tok, "CONSTRAINT"):
 			p.advance()
@@ -2224,6 +2213,9 @@ func (p *Parser) parseCreateIndex(unique bool) error {
 					return err
 				}
 				p.idx.Include = append(p.idx.Include, incPath)
+				if len(p.idx.Include) > maxClauseItems {
+					return p.errfAt(incPath.Pos, "INCLUDE may name at most %d paths", maxClauseItems)
+				}
 				if p.tok.kind != tokComma {
 					break
 				}
@@ -2320,7 +2312,7 @@ func (p *Parser) parseWithParams() ([]IndexStorageParam, error) {
 	if p.tok.kind == tokRParen {
 		return nil, p.errHere("WITH (...) storage parameter list may not be empty")
 	}
-	var params []IndexStorageParam
+	params := p.ddlParams[:0]
 	for {
 		paramPos := p.tok.pos
 		rawName, err := p.parseAliasName("a storage parameter name")
@@ -2361,6 +2353,7 @@ func (p *Parser) parseWithParams() ([]IndexStorageParam, error) {
 	if err := p.expect(tokRParen, "')' after WITH (...)"); err != nil {
 		return nil, err
 	}
+	p.ddlParams = params
 	return params, nil
 }
 
@@ -2430,20 +2423,7 @@ func (p *Parser) parseIndexPath() (*PathExpr, string, error) {
 	if p.atKeyword(kwCollate) {
 		return nil, "", p.featureNotSupportedHere("COLLATE is not supported: strings compare by decoded content")
 	}
-	var opClass string
-	if p.tok.kind == tokIdent && p.tok.kw == kwNone {
-		if isPublicSchemaToken(p.tok) {
-			peek := p.lx
-			if peek.next().kind == tokDot {
-				p.advance() // public
-				p.advance() // '.'
-			}
-		}
-		if p.tok.kind == tokIdent && p.tok.kw == kwNone {
-			opClass = p.internString(p.tok.text)
-			p.advance()
-		}
-	}
+	opClass := p.parseOptionalOpClass()
 	if p.atKeyword(kwAsc) || p.atKeyword(kwDesc) {
 		p.advance()
 	}
@@ -2456,6 +2436,25 @@ func (p *Parser) parseIndexPath() (*PathExpr, string, error) {
 		}
 	}
 	return path, opClass, nil
+}
+
+func (p *Parser) parseOptionalOpClass() string {
+	if p.tok.kind != tokIdent || p.tok.kw != kwNone {
+		return ""
+	}
+	if isPublicSchemaToken(p.tok) {
+		peek := p.lx
+		if peek.next().kind == tokDot {
+			p.advance() // public
+			p.advance() // '.'
+		}
+	}
+	if p.tok.kind != tokIdent || p.tok.kw != kwNone {
+		return ""
+	}
+	opClass := p.internString(p.tok.text)
+	p.advance()
+	return opClass
 }
 
 func (p *Parser) indexExpr(pos int) {

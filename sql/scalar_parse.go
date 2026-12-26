@@ -558,14 +558,10 @@ func scalarContinues(tok token) bool {
 }
 
 func (p *Parser) scalarFromColumn(col ResultColumn) *ScalarExpr {
-	kind := ScalarPath
-	if col.Agg != AggNone {
-		kind = ScalarAggregate
-	}
 	if col.Agg != AggNone {
 		return p.newAggregateCall(col.Agg, col.Pos, col.Path, nil, col.AggDistinct, col.AggSeparator, col.AggOrder, col.AggFilter)
 	}
-	node := p.newScalar(kind, col.Pos)
+	node := p.newScalar(ScalarPath, col.Pos)
 	node.Path = col.Path
 	return node
 }
@@ -628,7 +624,7 @@ func (p *Parser) encodeAggOrderWhens(order []WindowOrderTerm) []ScalarWhen {
 	if len(order) == 0 {
 		return nil
 	}
-	whens := make([]ScalarWhen, len(order))
+	whens := p.scalarState().whenRuns.allocDirty(len(order))
 	for i, term := range order {
 		matchExpr := term.Scalar
 		if matchExpr == nil && term.Path != nil {
@@ -981,15 +977,20 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 		p.advance()
 		if p.tok.kind == tokLBracket {
 			p.advance() // '['
-			node := p.newScalar(ScalarFunc, head.pos)
-			node.Value = Operand{Kind: OperandString, Text: "jsonb_build_array", Pos: head.pos}
+			state := p.scalarState()
+			base := len(state.whenScratch)
 			if p.tok.kind != tokRBracket {
 				for {
 					elem, err := p.parseScalarExpression(ctx)
 					if err != nil {
+						state.whenScratch = state.whenScratch[:base]
 						return nil, err
 					}
-					node.Whens = append(node.Whens, ScalarWhen{Result: elem, Pos: elem.Pos})
+					state.whenScratch = append(state.whenScratch, ScalarWhen{Result: elem, Pos: elem.Pos})
+					if len(state.whenScratch)-base > maxClauseItems {
+						state.whenScratch = state.whenScratch[:base]
+						return nil, p.errfHere("an ARRAY[...] literal may hold at most %d items", maxClauseItems)
+					}
 					if p.tok.kind != tokComma {
 						break
 					}
@@ -997,8 +998,17 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 				}
 			}
 			if err := p.expect(tokRBracket, "']' after ARRAY[...] elements"); err != nil {
+				state.whenScratch = state.whenScratch[:base]
 				return nil, err
 			}
+			node := p.newScalar(ScalarFunc, head.pos)
+			node.Value = Operand{Kind: OperandString, Text: "jsonb_build_array", Pos: head.pos}
+			if n := len(state.whenScratch) - base; n > 0 {
+				args := state.whenRuns.allocDirty(n)
+				copy(args, state.whenScratch[base:])
+				node.Whens = args
+			}
+			state.whenScratch = state.whenScratch[:base]
 			return node, nil
 		}
 		path, err := p.continuePath(head, ctx == scalarSelect)

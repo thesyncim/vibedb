@@ -124,3 +124,133 @@ func TestGenerateSeriesAndUnnestDerivedValues(t *testing.T) {
 		}
 	}
 }
+
+func TestReversedNumericComparisonFoldsToExprCompare(t *testing.T) {
+	var p Parser
+	var stmt SelectStmt
+	if err := p.Parse(&stmt, `SELECT id FROM docs WHERE 10 < score`); err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if stmt.Where == nil || stmt.Where.Kind != ExprCompare || stmt.Where.Op != OpGt {
+		t.Fatalf("got Where = %+v, want ExprCompare OpGt", stmt.Where)
+	}
+	if stmt.Where.Value.Kind != OperandNumber || stmt.Where.Value.Text != "10" {
+		t.Fatalf("got Value = %+v, want OperandNumber 10", stmt.Where.Value)
+	}
+	// Verify AppendSelect round-trips the folded comparison cleanly.
+	var buf [128]byte
+	printed, err := AppendSelect(buf[:0], &stmt)
+	if err != nil {
+		t.Fatalf("AppendSelect: %v", err)
+	}
+	var reparsed SelectStmt
+	if err := p.Parse(&reparsed, string(printed)); err != nil {
+		t.Fatalf("reparse %q: %v", printed, err)
+	}
+	if reparsed.Where == nil || reparsed.Where.Kind != ExprCompare || reparsed.Where.Op != OpGt {
+		t.Fatalf("reparsed Where = %+v, want ExprCompare OpGt", reparsed.Where)
+	}
+}
+
+func TestSameScalarExprChecksCastHintAndSubqueryIdentity(t *testing.T) {
+	i4 := &ScalarExpr{Kind: ScalarCast, Cast: ScalarCastNumeric, CastHint: ScalarCastHintInt4}
+	i8 := &ScalarExpr{Kind: ScalarCast, Cast: ScalarCastNumeric, CastHint: ScalarCastHintInt8}
+	if SameScalarExpr(i4, i8) {
+		t.Fatal("SameScalarExpr treated int4 and int8 casts as equal")
+	}
+	if !SameScalarExpr(i4, &ScalarExpr{Kind: ScalarCast, Cast: ScalarCastNumeric, CastHint: ScalarCastHintInt4}) {
+		t.Fatal("SameScalarExpr rejected identical int4 casts")
+	}
+	sub1 := &ScalarExpr{Kind: ScalarSubquery}
+	sub2 := &ScalarExpr{Kind: ScalarSubquery}
+	if SameScalarExpr(sub1, sub2) {
+		t.Fatal("SameScalarExpr treated distinct ScalarSubquery nodes as equal")
+	}
+	if !SameScalarExpr(sub1, sub1) {
+		t.Fatal("SameScalarExpr rejected identical ScalarSubquery pointer")
+	}
+}
+
+func TestArrayLiteralBoundsAndNesting(t *testing.T) {
+	var p Parser
+	var stmt SelectStmt
+	var b strings.Builder
+	b.WriteString("SELECT id FROM docs WHERE a = ANY(ARRAY[")
+	for i := range maxClauseItems + 1 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('1')
+	}
+	b.WriteString("])")
+	if err := p.Parse(&stmt, b.String()); err == nil {
+		t.Fatal("expected rejection for oversized ANY(ARRAY[...])")
+	}
+
+	b.Reset()
+	b.WriteString("SELECT ARRAY[")
+	for i := range maxClauseItems + 1 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('1')
+	}
+	b.WriteString("] FROM docs")
+	if err := p.Parse(&stmt, b.String()); err == nil {
+		t.Fatal("expected rejection for oversized scalar ARRAY[...]")
+	}
+
+	if err := p.Parse(&stmt, "SELECT ARRAY[ARRAY[1, 2], ARRAY[3, 4]] FROM docs"); err != nil {
+		t.Fatalf("nested ARRAY[...] failed: %v", err)
+	}
+	outer := stmt.Columns[0].Scalar
+	if outer == nil || outer.Kind != ScalarFunc || len(outer.Whens) != 2 {
+		t.Fatalf("unexpected outer ARRAY AST: %+v", outer)
+	}
+	for i, w := range outer.Whens {
+		if w.Result == nil || w.Result.Kind != ScalarFunc || len(w.Result.Whens) != 2 {
+			t.Fatalf("unexpected inner ARRAY[%d] AST: %+v", i, w.Result)
+		}
+	}
+}
+
+func TestPrintMalformedASTNoPanic(t *testing.T) {
+	if _, _, _, ok := numberSeries([]SetValuesRow{{Values: nil}}); ok {
+		t.Fatal("numberSeries accepted empty row")
+	}
+	if _, _, ok := booleanTest(&ScalarExpr{
+		Kind: ScalarCase,
+		Whens: []ScalarWhen{{
+			Predicate: &Expr{Kind: ExprNot},
+			Result:    &ScalarExpr{Kind: ScalarLiteral, Value: Operand{Kind: OperandBool, Bool: true}},
+		}},
+		Else: &ScalarExpr{Kind: ScalarLiteral, Value: Operand{Kind: OperandBool, Bool: false}},
+	}); ok {
+		t.Fatal("booleanTest accepted malformed ExprNot")
+	}
+	if sharedNode(&Expr{Kind: ExprScalarCompare}) != (sharedKey{}) {
+		t.Fatal("sharedNode accepted nil ScalarLeft")
+	}
+	var buf [64]byte
+	for name, where := range map[string]*Expr{
+		"not_empty":     {Kind: ExprNot},
+		"between_short": {Kind: ExprBetween, Path: &PathExpr{Source: 0, Segments: []Segment{{Key: "x"}}}},
+	} {
+		stmt := &SelectStmt{
+			Columns: []ResultColumn{{Path: &PathExpr{Source: 0, Segments: []Segment{{Key: "x"}}}}},
+			From:    []TableRef{{Kind: RelationTable, Name: "t", Alias: "t"}},
+			Where:   where,
+		}
+		if _, err := AppendSelect(buf[:0], stmt); err == nil {
+			t.Fatalf("AppendSelect(%s) succeeded, want UnprintableError", name)
+		}
+	}
+	negOrder := &SelectStmt{
+		Columns: []ResultColumn{{Path: &PathExpr{Source: 0, Segments: []Segment{{Key: "x"}}}}},
+		From:    []TableRef{{Kind: RelationTable, Name: "t", Alias: "t"}},
+		OrderBy: []OrderTerm{{Output: -1}},
+	}
+	if _, err := AppendSelect(buf[:0], negOrder); err == nil {
+		t.Fatal("AppendSelect(negative ORDER BY output) succeeded, want UnprintableError")
+	}
+}

@@ -493,8 +493,9 @@ func (p *Parser) parseUnnestTableRef(ref TableRef, pos int) (TableRef, error) {
 		}
 		copy(colNames, parsed)
 	}
-	rows := make([]SetValuesRow, maxLen)
-	allVals := make([]SetValue, maxLen*numCols)
+	state := p.setState()
+	rows := state.rows.allocDirty(maxLen)
+	allVals := state.values.allocDirty(maxLen * numCols)
 	var ordBuf [24]byte
 	for rowIdx := 0; rowIdx < maxLen; rowIdx++ {
 		vals := allVals[rowIdx*numCols : (rowIdx+1)*numCols]
@@ -750,8 +751,9 @@ func (p *Parser) parseGenerateSeriesTableRef(ref TableRef, pos int) (TableRef, e
 	var rows []SetValuesRow
 	if ucount > 0 {
 		n := int(ucount)
-		rows = make([]SetValuesRow, n)
-		allVals := make([]SetValue, n)
+		state := p.setState()
+		rows = state.rows.allocDirty(n)
+		allVals := state.values.allocDirty(n)
 		var numBuf [24]byte
 		v := startVal
 		for idx := 0; idx < n; idx++ {
@@ -783,16 +785,6 @@ func (p *Parser) finishPlainTableName(ref TableRef, head token) (TableRef, error
 	return ref, nil
 }
 
-// derivedValuesPack packs the five wrapper structs of a synthetic VALUES
-// derived relation into one heap allocation instead of five.
-type derivedValuesPack struct {
-	query   SelectStmt
-	first   SelectStmt
-	setExpr SetExpression
-	root    SetExpr
-	values  SetValuesOperand
-}
-
 func (p *Parser) buildDerivedValuesTableRef(
 	ref TableRef,
 	alias string,
@@ -800,36 +792,40 @@ func (p *Parser) buildDerivedValuesTableRef(
 	rows []SetValuesRow,
 	pos int,
 ) TableRef {
-	cols := make([]ResultColumn, len(colNames))
-	outputs := make([]SetOutputColumn, len(colNames))
+	state := p.setState()
+	cols := state.columns.allocDirty(len(colNames))
+	outputs := state.outputs.allocDirty(len(colNames))
 	for i, cn := range colNames {
 		cols[i] = ResultColumn{Alias: cn, Pos: pos}
 		outputs[i] = SetOutputColumn{Name: cn, Pos: pos}
 	}
-	pack := derivedValuesPack{
-		values: SetValuesOperand{Rows: rows, Pos: pos},
-		first:  SelectStmt{Columns: cols},
-	}
-	pack.root = SetExpr{
+	values := state.operands.one()
+	*values = SetValuesOperand{Rows: rows, Pos: pos}
+	first := state.firsts.one()
+	*first = SelectStmt{Columns: cols}
+	root := state.nodes.one()
+	*root = SetExpr{
 		Kind:    SetValuesExpr,
-		Values:  &pack.values,
-		First:   &pack.first,
+		Values:  values,
+		First:   first,
 		Columns: len(colNames),
 		Pos:     pos,
 		End:     -1,
 	}
-	pack.setExpr = SetExpression{
-		Root:    &pack.root,
-		First:   &pack.first,
+	setExpr := state.setExprs.one()
+	*setExpr = SetExpression{
+		Root:    root,
+		First:   first,
 		Outputs: outputs,
 		Pos:     pos,
 	}
-	pack.query = SelectStmt{
+	query := state.firsts.one()
+	*query = SelectStmt{
 		Columns: cols,
-		Set:     &pack.setExpr,
+		Set:     setExpr,
 	}
 	ref.Kind = RelationDerived
-	ref.Query = &pack.query
+	ref.Query = query
 	ref.Alias = alias
 	ref.HasAlias = true
 	return ref

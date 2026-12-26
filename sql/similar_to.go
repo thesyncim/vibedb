@@ -150,10 +150,16 @@ func (p *Parser) parseSimilarToPattern(ctx scalarExprContext) (regex *ScalarExpr
 	}
 	fn := p.newScalar(ScalarFunc, pattern.Pos)
 	fn.Value = Operand{Kind: OperandString, Text: "similar_to_escape", Pos: pattern.Pos}
-	fn.Whens = append(fn.Whens, ScalarWhen{Result: pattern, Pos: pattern.Pos})
+	n := 1
 	if escape != nil {
-		fn.Whens = append(fn.Whens, ScalarWhen{Result: escape, Pos: escape.Pos})
+		n = 2
 	}
+	args := p.scalarState().whenRuns.allocDirty(n)
+	args[0] = ScalarWhen{Result: pattern, Pos: pattern.Pos}
+	if escape != nil {
+		args[1] = ScalarWhen{Result: escape, Pos: escape.Pos}
+	}
+	fn.Whens = args
 	return fn, false, nil
 }
 
