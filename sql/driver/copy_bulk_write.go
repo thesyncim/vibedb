@@ -54,8 +54,8 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 				}
 			}
 		}
-		if w.slab == nil && w.state.writes.pending == nil {
-			w.state.writes.pending = make(map[string]*txMutation, max(rows, 4096))
+		if w.slab == nil && w.state.writes.spill == nil && w.state.writes.index == nil {
+			w.state.writes.reserve(max(rows, 4096))
 		}
 		w.firstBatch = false
 	}
@@ -85,12 +85,15 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 	}
 	if w.slab != nil {
 		w.slab = nil
-		if w.state.writes.pending == nil && w.state.writes.spill == nil {
-			w.state.writes.pending = make(map[string]*txMutation, max(rows, 4096))
+		if w.state.writes.index == nil && w.state.writes.spill == nil {
+			w.state.writes.reserve(max(rows, 4096))
 		}
 	}
 
-	keyArena := make([]byte, 0, max(rows*12, 64))
+	keyArena := w.keyArena[:0]
+	if cap(keyArena) < max(rows*12, 64) {
+		keyArena = make([]byte, 0, max(rows*12, 64))
+	}
 	docArena := make([]byte, 0, max(rows*88, 256))
 	keyOffs := w.keyOffs[:0]
 	docOffs := w.docOffs[:0]
@@ -99,7 +102,6 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 
 	w.prevKey = w.prevKey[:0]
 	w.batchAsc = true
-	pending := w.state.writes.pending
 	snap := w.state.snapshot
 	trackHoles := w.state.copyHoleLensOK && w.state.copyHoleCount > 0 && len(w.state.copySegLens) == w.state.copyHoleCount+1
 	var holeLens []uint16
@@ -253,11 +255,7 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 			if cmpMax <= 0 {
 				w.allAscending = false
 				if bytes.Compare(kb, w.minKey) >= 0 {
-					if w.state.writes.spill != nil {
-						if _, ok := w.state.writes.spill.get(byteview.String(kb)); ok {
-							return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
-						}
-					} else if _, exists := pending[byteview.String(kb)]; exists {
+					if w.state.writes.hasBytes(kb) {
 						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(kb))
 					}
 				}
@@ -294,6 +292,7 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 		docOffs = append(docOffs, uint32(len(docArena)))
 	}
 
+	w.keyArena = keyArena
 	w.keyOffs = keyOffs
 	w.docOffs = docOffs
 	// Zero-map intra-batch duplicate detection when keys were not strictly ascending.
@@ -333,21 +332,7 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 		}
 	}
 	if w.state.writes.spill == nil {
-		allKeys := string(keyArena)
-		muts := make([]txMutation, rows)
-		baseOrder := len(w.state.writes.order)
-		rev := w.state.statementRevision
-		w.state.writes.order = slices.Grow(w.state.writes.order, rows)[:baseOrder+rows]
-		order := w.state.writes.order[baseOrder : baseOrder+rows]
-		for r := range rows {
-			ks := allKeys[keyOffs[r]:keyOffs[r+1]]
-			m := &muts[r]
-			m.bytes = docArena[docOffs[r]:docOffs[r+1]:docOffs[r+1]]
-			m.conflictRevision = rev
-			m.at = baseOrder + r
-			pending[ks] = m
-			order[r] = ks
-		}
+		w.state.writes.appendBulk(keyArena, keyOffs, docArena, docOffs, rows, w.state.statementRevision)
 		if trackHoles {
 			w.state.copyHoleLens = holeLens
 		} else {

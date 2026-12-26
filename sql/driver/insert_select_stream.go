@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -60,7 +59,6 @@ type insertSelectStream struct {
 	exec       *query.Exec
 	raw        []byte
 	extractKey func([]byte) (string, error)
-	preMark    map[string]struct{}
 	// arbiter, when set, arbitrates ON CONFLICT on a unique index that is
 	// not the primary key.
 	arbiter *streamArbiter
@@ -723,18 +721,8 @@ func (s *insertSelectStream) writtenByStatementLive(key string) bool {
 		ordinal, _, ok := w.spill.find(key, w.spill.hash(key))
 		return ok && ordinal >= uint64(s.mark.orderLen)
 	}
-	if s.mark.orderLen == 0 {
-		return true
-	}
-	if s.preMark == nil {
-		// The heap set is bounded by the spill threshold.
-		s.preMark = make(map[string]struct{}, s.mark.orderLen)
-		for _, k := range w.order[:s.mark.orderLen] {
-			s.preMark[k] = struct{}{}
-		}
-	}
-	_, before := s.preMark[key]
-	return !before
+	pos, ok := w.position(key)
+	return ok && pos >= s.mark.orderLen
 }
 
 // duplicate classifies a key that is already live: skipped under ON CONFLICT
@@ -769,7 +757,8 @@ func (s *insertSelectStream) writtenByStatement(key string) bool {
 		ordinal, _, ok := w.spill.find(key, w.spill.hash(key))
 		return ok && ordinal >= uint64(s.mark.orderLen)
 	}
-	return s.mark.orderLen < len(w.order) && slices.Contains(w.order[s.mark.orderLen:], key)
+	pos, ok := w.position(key)
+	return ok && pos >= s.mark.orderLen
 }
 
 // streamInsertTargetLocked reports whether an autocommit INSERT ... SELECT

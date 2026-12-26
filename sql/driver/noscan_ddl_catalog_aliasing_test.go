@@ -150,39 +150,36 @@ func TestNoscanClusterConstraintsNoAliasing(t *testing.T) {
 }
 
 func TestNoscanTxDDLNameSetNoAliasingAndClone(t *testing.T) {
-	var src *bytemap.Set
+	var src txDDLState
 	buf := make([]byte, 32)
 
 	names := []string{"alpha", "beta", "gamma_tbl"}
 	for _, n := range names {
 		copy(buf, n)
-		addDDLNameSet(&src, byteview.String(buf[:len(n)]))
+		src.markTableDropped(byteview.String(buf[:len(n)]))
 		for i := range buf {
 			buf[i] = 'Q'
 		}
 	}
 	for _, n := range names {
-		if !hasDDLNameSet(src, n) {
+		if !src.isTableDropped(n) {
 			t.Fatalf("missing %q after buffer overwrite", n)
 		}
 	}
-	cloned := cloneDDLNameSet(src)
-	deleteDDLNameSet(src, "beta")
-	if hasDDLNameSet(src, "beta") {
-		t.Fatal("expected beta deleted from src")
+	cloned := txDDLState{tables: src.tables.clone()}
+	src.unmarkTableDropped("beta")
+	if src.isTableDropped("beta") {
+		t.Fatal("expected beta unmarked from src")
 	}
-	if !hasDDLNameSet(cloned, "beta") {
-		t.Fatal("expected cloned set to retain beta independently")
-	}
-	if lenDDLNameSet(src) != 2 || lenDDLNameSet(cloned) != 3 {
-		t.Fatalf("lens = (%d, %d), want (2, 3)", lenDDLNameSet(src), lenDDLNameSet(cloned))
+	if !cloned.isTableDropped("beta") {
+		t.Fatal("expected cloned state to retain beta independently")
 	}
 
-	// Nil set safety.
-	var empty *bytemap.Set
-	deleteDDLNameSet(empty, "x")
-	if hasDDLNameSet(empty, "x") || lenDDLNameSet(empty) != 0 || cloneDDLNameSet(empty) != nil {
-		t.Fatal("unexpected non-empty behavior for nil set")
+	// Zero-value safety.
+	var empty txDDLState
+	empty.unmarkTableDropped("x")
+	if empty.isTableDropped("x") || empty.tables.clone().idx != nil {
+		t.Fatal("unexpected non-empty behavior for zero-value ddl state")
 	}
 }
 

@@ -233,7 +233,7 @@ func TestInsertSelectReturningPublicationBudgetIsAtomic(t *testing.T) {
 			}
 			if transaction {
 				state := session.conn.tx.tables[target]
-				if state == nil || len(state.writes.pending) != 0 || len(state.writes.order) != 0 ||
+				if state == nil || state.writes.count() != 0 ||
 					state.stagedBytes != 0 {
 					t.Fatalf("failed RETURNING changed transaction overlay: %+v", state)
 				}
@@ -322,7 +322,7 @@ func TestTransactionInsertSelectStagesExactNativeRecordSize(t *testing.T) {
 		t.Fatalf("native record boundary = %T %+v, want bytes %d limit %d",
 			err, intermediate, exact, exact-1)
 	}
-	if state := session.conn.tx.tables["publication_tx_target"]; len(state.writes.pending) != 0 || len(state.writes.order) != 0 || state.stagedBytes != 0 {
+	if state := session.conn.tx.tables["publication_tx_target"]; state.writes.count() != 0 || state.stagedBytes != 0 {
 		t.Fatalf("failed native staging changed overlay: %+v", state)
 	}
 	if err := session.Rollback(ctx); err != nil {

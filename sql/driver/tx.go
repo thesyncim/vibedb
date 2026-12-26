@@ -27,7 +27,6 @@ type txMutation struct {
 	remove           bool
 	existed          bool
 	conflictRevision uint64
-	at               int // place in the write set's order, while on the heap
 }
 
 // document returns the staged row image. The slice is valid until the next
@@ -71,7 +70,6 @@ func (w *txDMLWork) recycle() {
 }
 
 type txTable struct {
-	reusable        mutationPool
 	work            *txDMLWork
 	access          *txTableAccess
 	readCut         *driverReadCut
@@ -419,7 +417,6 @@ func resetTableState(
 	refreshSnapshot := state.refreshSnapshot
 	idleSnapshot := state.idleSnapshot
 	writes := state.writes
-	reusable := writes.recycle(state.reusable)
 	serialReadOrder := state.serialReadOrder[:0]
 	serialReadSet := state.serialReadSet
 	if serialReadSet != nil {
@@ -432,12 +429,6 @@ func resetTableState(
 	keyChunk := state.keyChunk[:0]
 	docChunk := state.docChunk
 	if len(docChunk) != 0 || len(state.docChunks) != 0 {
-		// Pooled mutation structs may reference slices inside docChunk; drop
-		// those slice headers before rewinding the arena for reuse.
-		for _, m := range reusable.entries {
-			m.bytes = nil
-		}
-		reusable.retained = 0
 		docChunk = docChunk[:0]
 	}
 	if cap(docChunk) > 256<<10 {
@@ -452,7 +443,6 @@ func resetTableState(
 		state.copyWide = nil
 	}
 	*state = txTable{
-		reusable:         reusable,
 		work:             state.work,
 		access:           state.access,
 		name:             name,
@@ -595,7 +585,7 @@ func (t *tx) refreshStatementCutMode(
 	if db.layoutEpoch.Load() != t.layoutEpoch {
 		for i := range viewDependencies {
 			dependency := &viewDependencies[i]
-			if t.ddl != nil && (t.ddl.createdViews[dependency.name] || t.ddl.droppedViews[dependency.name]) {
+			if t.ddl != nil && t.ddl.viewChanged(dependency.name) {
 				if t.views[dependency.name] != dependency.meta {
 					return fail(&viewDependencyError{
 						name: dependency.name, pos: dependency.pos,
@@ -634,9 +624,12 @@ func (t *tx) refreshStatementCutMode(
 			if state == nil {
 				return missingTableDependency(name, pos, true)
 			}
-			info := t.ddl.tableInfo[name]
+			info, _ := t.ddl.tableInfo(name)
 			if info.originName != "" {
-				base := t.ddl.baseTables[info.originName]
+				var base txDDLBaseTable
+				if rec, ok := t.ddl.tables.get(info.originName); ok {
+					base = rec.base
+				}
 				current := db.tables[info.originName]
 				if current == nil || current != base.incarnation || current.schemaRev != base.schemaRev {
 					return fmt.Errorf(
@@ -2146,7 +2139,7 @@ func (t *tx) stageKnown(
 	if spill := state.writes.spill; spill != nil {
 		previous, present := spill.get(key)
 		if present {
-			t.recordSavepointOverwrite(state, key, &previous)
+			t.recordSavepointOverwrite(state, key, 0, &previous)
 			if state.writes.unique != nil {
 				if at, ok := state.writes.position(key); ok {
 					state.writes.replace(at, &previous, document, remove)
@@ -2170,17 +2163,19 @@ func (t *tx) stageKnown(
 		t.trackHighWater(state)
 		return nil
 	}
-	entry, present := state.writes.entry(key)
+	idx, present := state.writes.findIndex(key)
 	if !present {
-		key = state.ownMutationKey(key)
-		entry = state.reusable.take()
-		entry.existed, entry.conflictRevision = existed, state.statementRevision
-		state.writes.insert(key, entry)
+		idx = state.writes.insertValue(key, txMutation{
+			existed:          existed,
+			conflictRevision: state.statementRevision,
+		})
 	} else {
-		t.recordSavepointOverwrite(state, key, entry)
-		state.writes.replace(entry.at, entry, document, remove)
+		entry := &state.writes.entries[idx]
+		t.recordSavepointOverwrite(state, key, idx, entry)
+		state.writes.replace(idx, entry, document, remove)
 		state.stagedBytes -= len(key) + len(entry.document())
 	}
+	entry := &state.writes.entries[idx]
 	state.setMutationDocument(entry, document, remove)
 	state.stagedBytes += len(key) + len(entry.document())
 	t.trackHighWater(state)
@@ -2256,8 +2251,7 @@ func (t *tx) spillWrites(state *txTable) error {
 		}
 		delta += rowDelta(m)
 	}
-	w.pending, w.order, w.spill, w.delta = nil, nil, set, delta
-	state.reusable = mutationPool{}
+	w.index, w.entries, w.keyArena, w.keySpans, w.spill, w.delta = nil, nil, nil, nil, set, delta
 	return nil
 }
 
@@ -2547,7 +2541,7 @@ func (t *tx) Commit() (err error) {
 			}
 		}
 	}
-	singleEmptySortedIngest := singleEmptySlabIngest || (len(dirty) == 1 && t.distributedTarget == nil && dirty[0].state.copyBulk && dirty[0].state.writes.spill == nil && len(dirty[0].state.writes.order) >= 256 && dirty[0].state.copyBytes <= 12<<20 && dirty[0].table.collection.IsEmpty() && dirty[0].table.collection.CanIngestSorted())
+	singleEmptySortedIngest := singleEmptySlabIngest || (len(dirty) == 1 && t.distributedTarget == nil && dirty[0].state.copyBulk && dirty[0].state.writes.spill == nil && len(dirty[0].state.writes.entries) >= 256 && dirty[0].state.copyBytes <= 12<<20 && dirty[0].table.collection.IsEmpty() && dirty[0].table.collection.CanIngestSorted())
 	for i := range dirty {
 		if dirty[i].unchanged {
 			continue
@@ -2597,7 +2591,12 @@ func (t *tx) writeConflict(
 ) (key string, historyOverflow, conflict bool) {
 	if t.isolation != IsolationReadCommitted {
 		if state.writes.spill == nil {
-			return state.conflicts.conflict(state.conflictRevision, state.writes.order)
+			state.conflicts.flushPendingAtomic()
+			k, overflow, conflict := state.conflicts.clock.ConflictBinary(state.conflictRevision, &state.writes)
+			if conflict {
+				return string(k), overflow, true
+			}
+			return "", overflow, false
 		}
 		// Every key shares one begin revision, so checking a spilled set
 		// in bounded batches answers exactly what one call over all keys
@@ -2772,27 +2771,28 @@ func (state *txTable) applyWrites(table *durable.Table) error {
 			return err
 		}
 	}
-	if state.copyBulk && state.writes.spill == nil && len(state.writes.order) >= 256 && table.CanIngestSorted() {
+	if state.copyBulk && state.writes.spill == nil && len(state.writes.entries) >= 256 && table.CanIngestSorted() {
+		w := &state.writes
+		n := len(w.entries)
+		var perm []uint32
 		if !state.copySorted {
-			slices.Sort(state.writes.order)
-			state.copySorted = true
+			perm = w.appendSortedPerm(nil)
 		}
-		lastI, lastAt := -1, 0
-		src := durable.NewCopyBulkIterSource(len(state.writes.order), func(i int) ([]byte, []byte) {
-			k := state.writes.order[i]
-			m := state.writes.pending[k]
-			lastI, lastAt = i, m.at
-			return byteview.Bytes(k), m.document()
+		src := durable.NewCopyBulkIterSource(n, func(i int) ([]byte, []byte) {
+			idx := i
+			if perm != nil {
+				idx = int(perm[i])
+			}
+			return w.keyBytes(idx), w.entries[idx].document()
 		}).SetCanonical(true)
 		if state.copyHoleLensOK && state.copyHoleCount > 0 &&
 			len(state.copySegLens) == state.copyHoleCount+1 &&
-			len(state.copyHoleLens) >= len(state.writes.order)*state.copyHoleCount {
+			len(state.copyHoleLens) >= n*state.copyHoleCount {
 			holes := state.copyHoleCount
 			src.SetFixedSchema(holes, state.copySegLens, func(i int) []uint16 {
-				at := lastAt
-				if i != lastI {
-					k := state.writes.order[i]
-					at = state.writes.pending[k].at
+				at := i
+				if perm != nil {
+					at = int(perm[i])
 				}
 				return state.copyHoleLens[at*holes : (at+1)*holes]
 			})

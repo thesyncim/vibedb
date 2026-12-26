@@ -36,10 +36,10 @@ func (c connSequences) Sequence(name string, write bool) (*sequence.Sequence, er
 			return nil, ErrReadOnlyTransaction
 		}
 		if ddl := c.tx.ddl; ddl != nil {
-			if seq := ddl.shadowSequences[name]; seq != nil {
+			if seq := ddl.shadowSequence(name); seq != nil {
 				return seq.Sequence, nil
 			}
-			if ddl.droppedSequences[name] {
+			if ddl.isSequenceDropped(name) {
 				return nil, fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
 			}
 		}

@@ -102,20 +102,19 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 			if !currentlyExists && !existedAtT {
 				return nil
 			}
-			keyStr := string(key)
-			var mutation *txMutation
+			var mutation txMutation
 			if !existedAtT {
 				// Inserted after cut.Timestamp(): hide from historical view.
-				mutation = &txMutation{remove: true, existed: true}
+				mutation = txMutation{remove: true, existed: true}
 			} else {
 				// Updated or deleted after cut.Timestamp(): restore pre-change image.
-				mutation = &txMutation{
+				mutation = txMutation{
 					bytes:   bytes.Clone(before),
 					remove:  false,
 					existed: currentlyExists,
 				}
 			}
-			state.writes.insert(keyStr, mutation)
+			state.writes.insertBytes(key, mutation)
 			return nil
 		}); err != nil {
 			return nil, err

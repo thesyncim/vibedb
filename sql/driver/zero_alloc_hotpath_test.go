@@ -143,9 +143,9 @@ func TestZeroAllocInsertAndColumnarUpdateScratchCapacityCaps(t *testing.T) {
 	if _, err := bulkStmt.Exec(args); err != nil {
 		t.Fatalf("bulk insert: %v", err)
 	}
-	if kept := &cn.fileUpsert.changes; cap(kept.writes.order) > maxReusableMutations || cap(cn.flatInsertBuf) > maxRetainedFlatInsertBuf {
-		t.Fatalf("oversized bulk INSERT retained huge scratch: cap(order)=%d cap(flatInsertBuf)=%d",
-			cap(kept.writes.order), cap(cn.flatInsertBuf))
+	if kept := &cn.fileUpsert.changes; cap(kept.writes.entries) > maxReusableMutations || cap(cn.flatInsertBuf) > maxRetainedFlatInsertBuf {
+		t.Fatalf("oversized bulk INSERT retained huge scratch: cap(entries)=%d cap(flatInsertBuf)=%d",
+			cap(kept.writes.entries), cap(cn.flatInsertBuf))
 	}
 
 	// Follow-up small multi-row INSERT must re-warm and succeed cleanly. A

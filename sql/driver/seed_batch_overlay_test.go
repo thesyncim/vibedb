@@ -441,15 +441,13 @@ func TestSeedZeroSpill256BatchAndDocArena(t *testing.T) {
 		keys[i] = fmt.Sprintf("k-%03d", i)
 	}
 	layout := transactionTableLayout{limits: durable.Options{MaxBatchBytes: 1 << 20}}
-	// Warm once to grow docChunk, keyChunk, and reusable mutation pool.
+	// Warm once to grow docChunk and the write-set value slab.
 	runOnce := func() {
 		resetTableState(&state, "members", layout, true)
 		for i := range keys {
-			entry := state.reusable.take()
-			k := state.ownMutationKey(keys[i])
-			state.writes.insert(k, entry)
-			state.setMutationDocument(entry, doc, false)
-			state.stagedBytes += len(k) + len(doc)
+			idx := state.writes.insertValue(keys[i], txMutation{})
+			state.setMutationDocument(&state.writes.entries[idx], doc, false)
+			state.stagedBytes += len(keys[i]) + len(doc)
 		}
 	}
 	runOnce()

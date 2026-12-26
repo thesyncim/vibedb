@@ -26,8 +26,7 @@ type fileChanges struct {
 
 	base   uniqueBase // the snapshot and writes
 	writes txWriteSet
-	spare  mutationPool
-	arena  []byte // keys and documents of writes and updated
+	arena  []byte // documents of writes and updated
 	size   int    // bytes in writes
 	claims tableaccess.Claims
 	staged []stagedTxMutation
@@ -89,13 +88,7 @@ func (a *fileChanges) close() {
 
 // forget drops the changes.
 func (a *fileChanges) forget() {
-	for _, entry := range a.writes.pending {
-		entry.bytes = nil // it is the arena's
-	}
-	a.spare = a.writes.recycle(a.spare)
-	if a.writes.clear(); len(a.writes.order) == 0 && cap(a.writes.order) > maxReusableMutations {
-		a.writes = txWriteSet{}
-	}
+	a.writes.clear()
 	clear(a.staged)
 	clear(a.updated)
 	a.staged, a.updated = a.staged[:0], a.updated[:0]
@@ -244,9 +237,9 @@ func (a *fileChanges) stage(key, document []byte, remove, stored bool) {
 }
 
 func (a *fileChanges) write(m *stagedTxMutation) error {
-	entry, written := a.writes.entry(m.key)
+	idx, written := a.writes.findIndex(m.key)
 	if written {
-		a.size -= len(entry.bytes)
+		a.size -= len(a.writes.entries[idx].bytes)
 	} else {
 		if a.writes.count() >= a.limits.MaxBatchDocuments {
 			return fmt.Errorf("vibedb: INSERT changes more than %d rows of table %q: %w",
@@ -258,12 +251,17 @@ func (a *fileChanges) write(m *stagedTxMutation) error {
 		return fmt.Errorf("vibedb: INSERT exceeds the %d-byte durable batch limit: %w",
 			a.limits.MaxBatchBytes, durable.ErrBatchTooLarge)
 	}
+	doc := a.keep(m.document)
 	if !written {
-		entry = a.spare.take()
-		entry.existed = m.existed
-		a.writes.insert(byteview.String(a.keep(byteview.Bytes(m.key))), entry)
+		a.writes.insertValue(m.key, txMutation{
+			bytes:   doc,
+			remove:  m.remove,
+			existed: m.existed,
+		})
+		return nil
 	}
-	entry.bytes, entry.remove = a.keep(m.document), m.remove
+	entry := &a.writes.entries[idx]
+	entry.bytes, entry.remove = doc, m.remove
 	return nil
 }
 
