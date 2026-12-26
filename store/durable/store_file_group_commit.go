@@ -2,7 +2,9 @@ package durable
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"math/bits"
 	"runtime"
 	"sync/atomic"
 	"time"
@@ -63,25 +65,133 @@ func groupCommitBurstWaitForSync() time.Duration {
 	return groupCommitBurstWaitFastSync
 }
 
+// syncDurationEWMA tracks an integer EWMA (alpha = 1/8) of observed WAL
+// barrier durations per sync method so coalescing wait caps and quiet gaps
+// adapt automatically to actual device fsync latency.
+type syncDurationEWMA struct {
+	mode  atomic.Int32
+	nanos atomic.Int64
+}
+
+func (e *syncDurationEWMA) record(d time.Duration) {
+	sample := d.Nanoseconds()
+	if sample <= 0 {
+		return
+	}
+	mode := int32(pageio.EffectiveWALSyncMethod())
+	if e.mode.Load() != mode {
+		e.mode.Store(mode)
+		e.nanos.Store(sample)
+		return
+	}
+	for {
+		prev := e.nanos.Load()
+		var next int64
+		if prev <= 0 {
+			next = sample
+		} else {
+			next = prev - (prev >> 3) + (sample >> 3)
+			if next <= 0 {
+				next = sample
+			}
+		}
+		if e.nanos.CompareAndSwap(prev, next) {
+			return
+		}
+	}
+}
+
+func (e *syncDurationEWMA) load() int64 {
+	if e == nil {
+		return 0
+	}
+	if e.mode.Load() != int32(pageio.EffectiveWALSyncMethod()) {
+		return 0
+	}
+	return e.nanos.Load()
+}
+
+func clampInt64(v, lo, hi int64) int64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func adaptiveFastSyncWindow(ewmaNanos int64, batchWave bool) (maxWait, quietGap time.Duration) {
+	if ewmaNanos <= 0 {
+		if batchWave {
+			return groupCommitBatchWaitFastSync, groupCommitBatchQuietGapFastSync
+		}
+		return groupCommitBurstWaitFastSync, groupCommitQuietGapFastSync
+	}
+	if batchWave {
+		maxWait = time.Duration(clampInt64(ewmaNanos*2, int64(20*time.Microsecond), int64(160*time.Microsecond)))
+		quietGap = time.Duration(clampInt64(ewmaNanos*3/5, int64(6*time.Microsecond), int64(40*time.Microsecond)))
+		return maxWait, quietGap
+	}
+	maxWait = time.Duration(clampInt64(ewmaNanos*3/5, int64(8*time.Microsecond), int64(80*time.Microsecond)))
+	quietGap = time.Duration(clampInt64(ewmaNanos*3/20, int64(2*time.Microsecond), int64(20*time.Microsecond)))
+	return maxWait, quietGap
+}
+
+func adaptiveFastSyncHold(ewmaNanos int64, batchWave bool) time.Duration {
+	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
+		return groupCommitBurstHold
+	}
+	if ewmaNanos <= 0 {
+		return groupCommitBurstHoldForSyncMode(batchWave)
+	}
+	if batchWave {
+		return time.Duration(clampInt64(ewmaNanos*2, int64(40*time.Microsecond), int64(250*time.Microsecond)))
+	}
+	return time.Duration(clampInt64(ewmaNanos, int64(15*time.Microsecond), int64(150*time.Microsecond)))
+}
+
 // groupCommitSeenBuckets is a power-of-two open-addressed hash table size
 // (>= 2 * groupCommitMaxBatch) used by the leader for O(1) duplicate-key
 // presence tracking inside one coalesced batch.
 const groupCommitSeenBuckets = 512
 
-// groupCommitHashKey hashes a key for the leader-local open-addressed table.
-// FNV-1a is branch-free, allocation-free, and more than sufficient for <= 256
-// entries in a 512-slot table.
+// groupCommitHashKey hashes a key for the leader-local open-addressed table
+// using 8-byte little-endian loads and 64x64->128 multiply-xor mixing (zero
+// unsafe, zero allocations, covers every byte for all lengths).
 func groupCommitHashKey(key []byte) uint32 {
 	const (
-		offset32 = 2166136261
-		prime32  = 16777619
+		s0 uint64 = 0xa0761d6478bd642f
+		s1 uint64 = 0xe7037ed1a0b428db
 	)
-	h := uint32(offset32)
-	for _, b := range key {
-		h ^= uint32(b)
-		h *= prime32
+	n := len(key)
+	var h uint64
+	switch {
+	case n >= 8:
+		a := binary.LittleEndian.Uint64(key[:8]) ^ s0
+		b := binary.LittleEndian.Uint64(key[n-8:]) ^ s1 ^ uint64(n)
+		hi, lo := bits.Mul64(a, b)
+		h = hi ^ lo
+		if n > 16 {
+			for i := 8; i < n-8; i += 8 {
+				w := binary.LittleEndian.Uint64(key[i:]) ^ s0
+				hi, lo = bits.Mul64(h^w, s1)
+				h = hi ^ lo
+			}
+		}
+	case n >= 4:
+		a := uint64(binary.LittleEndian.Uint32(key[:4])) ^ s0
+		b := uint64(binary.LittleEndian.Uint32(key[n-4:])) ^ s1 ^ uint64(n)
+		hi, lo := bits.Mul64(a, b)
+		h = hi ^ lo
+	case n > 0:
+		a := uint64(key[0]) | uint64(key[n>>1])<<8 | uint64(key[n-1])<<16 | uint64(n)<<24
+		hi, lo := bits.Mul64(a^s0, s1)
+		h = hi ^ lo
+	default:
+		return 0
 	}
-	return h
+	return uint32(h ^ (h >> 32))
 }
 
 // initGroupCommitPresence clears any previously used slots before a new batch.
@@ -159,13 +269,19 @@ func (c *primaryMutationCombiner) lookupOrInsertGroupCommitPresence(
 // in 20µs slices up to 450µs; on fsync/fdatasync (~20-30µs barriers) it never
 // sleeps and exits early once arrivals pause for groupCommitQuietGapFastSync.
 func awaitCombinerWave(queueLen *atomic.Int32, target int, closed *atomic.Bool) {
-	awaitCombinerWaveMode(queueLen, target, closed, false)
+	awaitCombinerWaveAdaptive(queueLen, target, closed, false, 0)
 }
 
 // awaitCombinerWaveMode tunes the fsync quiet-gap adaptive wait for pipelined
-// batch waves (batchWave=true: 9us quiet gap / 40us cap to coalesce up to 256
-// ops across concurrent pipe=16 clients) versus single-op waves (3us / 15us).
+// batch waves versus single-op waves.
 func awaitCombinerWaveMode(queueLen *atomic.Int32, target int, closed *atomic.Bool, batchWave bool) {
+	awaitCombinerWaveAdaptive(queueLen, target, closed, batchWave, 0)
+}
+
+// awaitCombinerWaveAdaptive uses ewmaNanos (when > 0) to adapt the fast-sync
+// wait cap and quiet-gap window to observed barrier latency, and batches atomic
+// queue polls to avoid per-iteration monotonic clock calls.
+func awaitCombinerWaveAdaptive(queueLen *atomic.Int32, target int, closed *atomic.Bool, batchWave bool, ewmaNanos int64) {
 	if target <= 0 {
 		return
 	}
@@ -184,55 +300,66 @@ func awaitCombinerWaveMode(queueLen *atomic.Int32, target int, closed *atomic.Bo
 			if int(queueLen.Load()) >= target {
 				return
 			}
+			if spin < 32 {
+				if spin&7 == 7 && !time.Now().Before(deadline) {
+					return
+				}
+				runtime.Gosched()
+				continue
+			}
 			remaining := time.Until(deadline)
 			if remaining <= 0 {
 				return
 			}
-			if spin < 32 || remaining <= 20*time.Microsecond {
+			if remaining <= 20*time.Microsecond {
 				runtime.Gosched()
 			} else {
 				time.Sleep(20 * time.Microsecond)
 			}
 		}
 	}
-	maxWait := groupCommitBurstWaitFastSync
-	quietGap := groupCommitQuietGapFastSync
-	if batchWave {
-		maxWait = groupCommitBatchWaitFastSync
-		quietGap = groupCommitBatchQuietGapFastSync
-	}
+	maxWait, quietGap := adaptiveFastSyncWindow(ewmaNanos, batchWave)
 	multiCore := cores.Count() > 1
 	now := time.Now()
 	deadline := now.Add(maxWait)
 	lastGrow := now
 	lastLen := queueLen.Load()
+	const pollBatch = 16
 	for {
-		if closed != nil && closed.Load() {
-			return
-		}
-		cur := queueLen.Load()
-		if int(cur) >= target {
-			return
+		grew := false
+		for range pollBatch {
+			if closed != nil && closed.Load() {
+				return
+			}
+			cur := queueLen.Load()
+			if int(cur) >= target {
+				return
+			}
+			if cur > lastLen {
+				lastLen = cur
+				grew = true
+				break
+			}
+			if !multiCore {
+				runtime.Gosched()
+				break
+			}
 		}
 		now = time.Now()
 		if !now.Before(deadline) {
 			return
 		}
-		if cur > lastLen {
-			lastLen = cur
+		if grew {
 			lastGrow = now
 		} else if now.Sub(lastGrow) >= quietGap {
 			return
-		}
-		if !multiCore {
-			runtime.Gosched()
 		}
 	}
 }
 
 func (c *Table) waitGroupCommitBurst(targetFollowers int) {
 	combiner := c.mutationCombiner
-	awaitCombinerWave(&combiner.queueLen, targetFollowers, &combiner.closedFlag)
+	awaitCombinerWaveAdaptive(&combiner.queueLen, targetFollowers, &combiner.closedFlag, false, combiner.syncEWMA.load())
 }
 
 func (c *Table) runGroupCommitLeader(self *primaryMutationRequest) {
@@ -280,24 +407,17 @@ func (c *Table) takePrimaryMutationGroupWithLeader(
 	group = combiner.group[:0]
 	group = append(group, self)
 	bytesUsed := len(self.key) + len(self.value)
-	taken := 0
-	for len(group) < combiner.groupMax && taken < len(combiner.queue) {
-		request := combiner.queue[taken]
+	for len(group) < combiner.groupMax && combiner.ringLen > 0 {
+		request := combiner.peekFront()
 		requestBytes := len(request.key) + len(request.value)
 		if bytesUsed > combiner.byteMax-requestBytes {
 			break
 		}
+		combiner.popFront()
 		group = append(group, request)
 		bytesUsed += requestBytes
-		taken++
 	}
-	remaining := len(combiner.queue) - taken
-	if remaining > 0 {
-		copy(combiner.queue, combiner.queue[taken:])
-	}
-	clear(combiner.queue[remaining:])
-	combiner.queue = combiner.queue[:remaining]
-	combiner.queueLen.Store(int32(remaining))
+	combiner.syncQueueLen()
 	combiner.group = group
 	if combiner.waiters > 0 {
 		combiner.cond.Broadcast()
@@ -334,12 +454,8 @@ func (c *Table) finishGroupCommitLeader(
 	}
 
 	if alreadyClosed || combiner.closed {
-		if len(combiner.queue) > 0 {
-			closedPending = make([]*primaryMutationRequest, len(combiner.queue))
-			copy(closedPending, combiner.queue)
-			clear(combiner.queue)
-			combiner.queue = combiner.queue[:0]
-			combiner.queueLen.Store(0)
+		if combiner.ringLen > 0 {
+			closedPending = combiner.drainAll()
 		}
 		combiner.running = false
 		combiner.lastBatchSize.Store(0)
@@ -348,23 +464,17 @@ func (c *Table) finishGroupCommitLeader(
 		if combiner.waiters > 0 {
 			combiner.cond.Broadcast()
 		}
-	} else if len(combiner.queue) > 0 {
+	} else if combiner.ringLen > 0 {
 		// Hand leadership directly to the oldest queued waiter, popping it
-		// from queue so stop() cannot also drain it. The mutationWait token
+		// from the ring so stop() cannot also drain it. The mutationWait token
 		// transfers logically to nextLeader.
 		if batchSize >= 2 {
 			combiner.lastBatchSize.Store(int32(batchSize))
 		} else {
 			combiner.lastBatchSize.Store(0)
 		}
-		nextLeader = combiner.queue[0]
-		remaining := len(combiner.queue) - 1
-		if remaining > 0 {
-			copy(combiner.queue, combiner.queue[1:])
-		}
-		combiner.queue[remaining] = nil
-		combiner.queue = combiner.queue[:remaining]
-		combiner.queueLen.Store(int32(remaining))
+		nextLeader = combiner.popFront()
+		combiner.syncQueueLen()
 		nextLeader.promoted = true
 		if combiner.waiters > 0 {
 			combiner.cond.Broadcast()
@@ -373,7 +483,8 @@ func (c *Table) finishGroupCommitLeader(
 		combiner.running = false
 		if batchSize >= 2 {
 			combiner.lastBatchSize.Store(int32(batchSize))
-			combiner.leaderState.Store(time.Now().Add(groupCommitBurstHoldForSync()).UnixNano())
+			hold := adaptiveFastSyncHold(combiner.syncEWMA.load(), false)
+			combiner.leaderState.Store(time.Now().Add(hold).UnixNano())
 		} else {
 			combiner.lastBatchSize.Store(0)
 			combiner.leaderState.Store(0)
@@ -567,8 +678,12 @@ func (c *Table) applyPrimaryMutationGroupLocked(
 		return needsDirect
 	}
 
+	syncStart := time.Now()
 	published, _, applyErr := c.applyPrimaryBatch(batch)
 	if applyErr == nil {
+		if published {
+			combiner.syncEWMA.record(time.Since(syncStart))
+		}
 		return needsDirect
 	}
 

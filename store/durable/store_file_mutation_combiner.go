@@ -129,9 +129,15 @@ type primaryMutationCombiner struct {
 	queueLen      atomic.Int32
 	lastBatchSize atomic.Int32
 	closedFlag    atomic.Bool
+	syncEWMA      syncDurationEWMA
 	mu            sync.Mutex
 	cond          *sync.Cond
-	queue         []*primaryMutationRequest
+	ring          []*primaryMutationRequest
+	ringMask      uint32
+	ringHead      uint32
+	ringTail      uint32
+	ringLen       int
+	queue         []*primaryMutationRequest // nil-element length mirror for len(combiner.queue)
 	group         []*primaryMutationRequest
 	seen          []primaryMutationPresence
 	seenTable     [groupCommitSeenBuckets]int16
@@ -146,6 +152,51 @@ type primaryMutationCombiner struct {
 	closed        bool
 }
 
+func combinerNextPow2(n int) int {
+	p := 1
+	for p < n {
+		p <<= 1
+	}
+	return p
+}
+
+func (c *primaryMutationCombiner) syncQueueLen() {
+	c.queue = c.queue[:c.ringLen]
+	c.queueLen.Store(int32(c.ringLen))
+}
+
+func (c *primaryMutationCombiner) push(req *primaryMutationRequest) {
+	c.ring[c.ringTail&c.ringMask] = req
+	c.ringTail++
+	c.ringLen++
+}
+
+func (c *primaryMutationCombiner) peekFront() *primaryMutationRequest {
+	return c.ring[c.ringHead&c.ringMask]
+}
+
+func (c *primaryMutationCombiner) popFront() *primaryMutationRequest {
+	idx := c.ringHead & c.ringMask
+	req := c.ring[idx]
+	c.ring[idx] = nil
+	c.ringHead++
+	c.ringLen--
+	return req
+}
+
+func (c *primaryMutationCombiner) drainAll() []*primaryMutationRequest {
+	n := c.ringLen
+	if n == 0 {
+		return nil
+	}
+	out := make([]*primaryMutationRequest, n)
+	for i := range n {
+		out[i] = c.popFront()
+	}
+	c.syncQueueLen()
+	return out
+}
+
 func newPrimaryMutationCombiner(
 	queueSlots, groupMax, byteMax int,
 ) *primaryMutationCombiner {
@@ -154,8 +205,11 @@ func newPrimaryMutationCombiner(
 	if groupMax < 1 {
 		groupMax = 1
 	}
+	ringCap := combinerNextPow2(capacity)
 	combiner := &primaryMutationCombiner{
-		queue:    make([]*primaryMutationRequest, 0, capacity),
+		ring:     make([]*primaryMutationRequest, ringCap),
+		ringMask: uint32(ringCap - 1),
+		queue:    make([]*primaryMutationRequest, 0, ringCap),
 		group:    make([]*primaryMutationRequest, 0, groupMax),
 		seen:     make([]primaryMutationPresence, 0, groupMax),
 		capacity: capacity,
@@ -167,18 +221,22 @@ func newPrimaryMutationCombiner(
 }
 
 func (c *Table) primaryMutationCombinerEligible() bool {
-	if c == nil || c.mutationCombiner == nil || !c.syncJournalLane() ||
+	if c == nil || c.mutationCombiner == nil ||
+		c.mutationCombiner.closedFlag.Load() ||
+		!c.synchronous() ||
 		c.onlineIndexBuild.Load() {
 		return false
 	}
-	// Keep exact-indexed requests on their qualified direct publication path for
-	// now: the concurrent combiner's admission/latency envelope has not yet been
-	// certified for posting pressure. Read the epoch under the same gate
-	// CreateIndex uses; a race simply falls back to the ordinary path.
-	c.snapshotGate.RLock()
-	indexed := c.primaryEpoch != nil
-	c.snapshotGate.RUnlock()
-	return !indexed
+	// Exact-indexed requests stay on their direct publication path. Checking
+	// the atomic visibleState avoids both snapshotGate.RLock cache-line
+	// contention and racing closeRecoveryJournalLocked on c.journal;
+	// primaryMutationCombinerEligibleLocked still checks c.journal and
+	// c.primaryEpoch == nil authoritatively under c.writer.
+	state := c.visibleState.Load()
+	return state != nil &&
+		state.root.JournalID != ([16]byte{}) &&
+		state.root.ExactIndexRoot == (storeio.PageRef{}) &&
+		state.root.IndexCount == 0
 }
 
 // shouldQueuePrimaryMutation keeps the uncontended single-writer path at its
@@ -236,7 +294,7 @@ func (c *Table) submitPrimaryMutation(
 		releasePrimaryMutationRequest(request)
 		return created, deleted, err
 	}
-	for len(combiner.queue) >= combiner.capacity && !combiner.closed {
+	for combiner.ringLen >= combiner.capacity && !combiner.closed {
 		combiner.waiters++
 		combiner.cond.Wait()
 		combiner.waiters--
@@ -256,8 +314,8 @@ func (c *Table) submitPrimaryMutation(
 		releasePrimaryMutationRequest(request)
 		return created, deleted, err
 	}
-	combiner.queue = append(combiner.queue, request)
-	combiner.queueLen.Store(int32(len(combiner.queue)))
+	combiner.push(request)
+	combiner.syncQueueLen()
 	combiner.mu.Unlock()
 
 	<-request.done
@@ -274,10 +332,10 @@ func (c *Table) takePrimaryMutationGroup() []*primaryMutationRequest {
 	combiner := c.mutationCombiner
 	combiner.mu.Lock()
 	defer combiner.mu.Unlock()
-	if len(combiner.queue) == 0 {
+	if combiner.ringLen == 0 {
 		combiner.running = false
 		combiner.leaderState.Store(0)
-		combiner.queueLen.Store(0)
+		combiner.syncQueueLen()
 		if combiner.waiters > 0 {
 			combiner.cond.Broadcast()
 		}
@@ -285,25 +343,18 @@ func (c *Table) takePrimaryMutationGroup() []*primaryMutationRequest {
 	}
 	group := combiner.group[:0]
 	bytesUsed := 0
-	taken := 0
-	for len(group) < combiner.groupMax && taken < len(combiner.queue) {
-		request := combiner.queue[taken]
+	for len(group) < combiner.groupMax && combiner.ringLen > 0 {
+		request := combiner.peekFront()
 		requestBytes := len(request.key) + len(request.value)
 		if len(group) != 0 &&
 			bytesUsed > combiner.byteMax-requestBytes {
 			break
 		}
+		combiner.popFront()
 		group = append(group, request)
 		bytesUsed += requestBytes
-		taken++
 	}
-	remaining := len(combiner.queue) - taken
-	if remaining > 0 {
-		copy(combiner.queue, combiner.queue[taken:])
-	}
-	clear(combiner.queue[remaining:])
-	combiner.queue = combiner.queue[:remaining]
-	combiner.queueLen.Store(int32(remaining))
+	combiner.syncQueueLen()
 	combiner.group = group
 	if combiner.waiters > 0 {
 		combiner.cond.Broadcast()
@@ -432,12 +483,8 @@ func (c *primaryMutationCombiner) stop() []*primaryMutationRequest {
 	c.leaderState.Store(0)
 	c.lastBatchSize.Store(0)
 	var pending []*primaryMutationRequest
-	if len(c.queue) != 0 {
-		pending = make([]*primaryMutationRequest, len(c.queue))
-		copy(pending, c.queue)
-		clear(c.queue)
-		c.queue = c.queue[:0]
-		c.queueLen.Store(0)
+	if combiner := c; combiner.ringLen != 0 {
+		pending = combiner.drainAll()
 	}
 	c.cond.Broadcast()
 	c.mu.Unlock()

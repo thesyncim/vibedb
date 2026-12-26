@@ -2,6 +2,7 @@ package durable
 
 import (
 	"bytes"
+	"math/bits"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -81,14 +82,18 @@ var walRingSlotPool = sync.Pool{
 
 type walRing struct {
 	slots         [walRingSize]walRingSlot
-	free          [walRingSize]uint8
-	freeLen       int
-	leaderState   atomic.Int64 // 0=idle, -1=running, >0=hold deadline ns
+	freeMask      atomic.Uint64 // bit i = 1 means slots[i] is free
+	leaderState   atomic.Int64  // 0=idle, -1=running, >0=hold deadline ns
 	queueLen      atomic.Int32
 	lastBatchSize atomic.Int32
+	syncEWMA      syncDurationEWMA
 	mu            sync.Mutex
 	running       bool
-	queue         []*walRingSlot
+	ringBuf       []*walRingSlot
+	ringMask      uint32
+	ringHead      uint32
+	ringTail      uint32
+	ringLen       int
 	group         [walRingMaxBatch]*walRingSlot
 	sortOrder     [walRingMaxBatch]int
 }
@@ -103,13 +108,13 @@ func getWALRing(c *Table) *walRing {
 		return v.(*walRing)
 	}
 	fresh := &walRing{
-		freeLen: walRingSize,
-		queue:   make([]*walRingSlot, 0, walRingSize),
+		ringBuf:  make([]*walRingSlot, walRingSize),
+		ringMask: walRingSize - 1,
 	}
+	fresh.freeMask.Store(^uint64(0))
 	for i := range fresh.slots {
 		fresh.slots[i].done = make(chan struct{}, 1)
 		fresh.slots[i].poolIdx = int8(i)
-		fresh.free[i] = uint8(walRingSize - 1 - i)
 	}
 	actual, loaded := walRings.LoadOrStore(c, fresh)
 	if !loaded {
@@ -118,37 +123,121 @@ func getWALRing(c *Table) *walRing {
 	return actual.(*walRing)
 }
 
-func (r *walRing) acquireSlot() *walRingSlot {
-	r.mu.Lock()
-	if r.freeLen > 0 {
-		r.freeLen--
-		idx := r.free[r.freeLen]
-		r.mu.Unlock()
-		return &r.slots[idx]
+func (r *walRing) ensureQueueCap(add int) {
+	need := r.ringLen + add
+	if need <= len(r.ringBuf) {
+		return
 	}
-	r.mu.Unlock()
-	return walRingSlotPool.Get().(*walRingSlot)
+	newCap := len(r.ringBuf)
+	if newCap == 0 {
+		newCap = walRingSize
+	}
+	for newCap < need {
+		newCap <<= 1
+	}
+	next := make([]*walRingSlot, newCap)
+	for i := range r.ringLen {
+		next[i] = r.ringBuf[(r.ringHead+uint32(i))&r.ringMask]
+	}
+	clear(r.ringBuf)
+	r.ringBuf = next
+	r.ringMask = uint32(newCap - 1)
+	r.ringHead = 0
+	r.ringTail = uint32(r.ringLen)
+}
+
+func (r *walRing) pushSlot(s *walRingSlot) {
+	r.ensureQueueCap(1)
+	r.ringBuf[r.ringTail&r.ringMask] = s
+	r.ringTail++
+	r.ringLen++
+}
+
+func (r *walRing) pushSlots(slots []*walRingSlot) {
+	r.ensureQueueCap(len(slots))
+	for _, s := range slots {
+		r.ringBuf[r.ringTail&r.ringMask] = s
+		r.ringTail++
+	}
+	r.ringLen += len(slots)
+}
+
+func (r *walRing) popSlot() *walRingSlot {
+	idx := r.ringHead & r.ringMask
+	s := r.ringBuf[idx]
+	r.ringBuf[idx] = nil
+	r.ringHead++
+	r.ringLen--
+	return s
+}
+
+func (r *walRing) acquireSlot() *walRingSlot {
+	for {
+		m := r.freeMask.Load()
+		if m == 0 {
+			return walRingSlotPool.Get().(*walRingSlot)
+		}
+		idx := bits.TrailingZeros64(m)
+		if r.freeMask.CompareAndSwap(m, m&^(uint64(1)<<idx)) {
+			return &r.slots[idx]
+		}
+	}
+}
+
+func (r *walRing) releaseSlot(s *walRingSlot) {
+	poolIdx := s.poolIdx
+	s.key = nil
+	s.doc = nil
+	s.typedCols = nil
+	s.err = nil
+	s.published = false
+	s.batchWaiter = nil
+	s.promoted = false
+	if poolIdx >= 0 {
+		r.freeMask.Or(uint64(1) << poolIdx)
+		return
+	}
+	walRingSlotPool.Put(s)
 }
 
 func (r *walRing) acquireSlots(dst []*walRingSlot, n int) []*walRingSlot {
-	inline := 0
-	r.mu.Lock()
-	for inline < n && r.freeLen > 0 {
-		r.freeLen--
-		dst = append(dst, &r.slots[r.free[r.freeLen]])
-		inline++
+	got := 0
+	for got < n {
+		m := r.freeMask.Load()
+		if m == 0 {
+			break
+		}
+		claim := m
+		take := 0
+		rem := n - got
+		var picked uint64
+		for take < rem && claim != 0 {
+			idx := bits.TrailingZeros64(claim)
+			bit := uint64(1) << idx
+			claim &^= bit
+			picked |= bit
+			take++
+		}
+		if r.freeMask.CompareAndSwap(m, m&^picked) {
+			for picked != 0 {
+				idx := bits.TrailingZeros64(picked)
+				picked &^= uint64(1) << idx
+				dst = append(dst, &r.slots[idx])
+			}
+			got += take
+		}
 	}
-	r.mu.Unlock()
-	for inline < n {
+	for got < n {
 		dst = append(dst, walRingSlotPool.Get().(*walRingSlot))
-		inline++
+		got++
 	}
 	return dst
 }
 
 func (r *walRing) releaseSlots(slots []*walRingSlot) {
-	needLock := false
+	var mask uint64
 	for _, s := range slots {
+		poolIdx := s.poolIdx
 		s.key = nil
 		s.doc = nil
 		s.typedCols = nil
@@ -156,23 +245,15 @@ func (r *walRing) releaseSlots(slots []*walRingSlot) {
 		s.published = false
 		s.batchWaiter = nil
 		s.promoted = false
-		if s.poolIdx >= 0 {
-			needLock = true
+		if poolIdx >= 0 {
+			mask |= uint64(1) << poolIdx
 		} else {
 			walRingSlotPool.Put(s)
 		}
 	}
-	if !needLock {
-		return
+	if mask != 0 {
+		r.freeMask.Or(mask)
 	}
-	r.mu.Lock()
-	for _, s := range slots {
-		if s.poolIdx >= 0 {
-			r.free[r.freeLen] = uint8(s.poolIdx)
-			r.freeLen++
-		}
-	}
-	r.mu.Unlock()
 }
 
 func walRingTimings() (hold, wait time.Duration) {
@@ -233,8 +314,8 @@ func (c *Table) SubmitTypedInsert(
 		ring.mu.Unlock()
 		c.runWALRingLeader(ring, slot)
 	} else {
-		ring.queue = append(ring.queue, slot)
-		ring.queueLen.Store(int32(len(ring.queue)))
+		ring.pushSlot(slot)
+		ring.queueLen.Store(int32(ring.ringLen))
 		ring.mu.Unlock()
 		<-slot.done
 		if slot.promoted {
@@ -243,9 +324,7 @@ func (c *Table) SubmitTypedInsert(
 		}
 	}
 	published, err = slot.published, slot.err
-	var one [1]*walRingSlot
-	one[0] = slot
-	ring.releaseSlots(one[:])
+	ring.releaseSlot(slot)
 	return published, err
 }
 
@@ -350,13 +429,13 @@ func (c *Table) SubmitTypedInsertBatch(entries []TypedInsertEntry, outPublished 
 	if !ring.running {
 		ring.running = true
 		ring.leaderState.Store(-1)
-		ring.queue = append(ring.queue, slots[1:]...)
-		ring.queueLen.Store(int32(len(ring.queue)))
+		ring.pushSlots(slots[1:])
+		ring.queueLen.Store(int32(ring.ringLen))
 		ring.mu.Unlock()
 		c.runWALRingLeader(ring, slots[0])
 	} else {
-		ring.queue = append(ring.queue, slots...)
-		ring.queueLen.Store(int32(len(ring.queue)))
+		ring.pushSlots(slots)
+		ring.queueLen.Store(int32(ring.ringLen))
 		ring.mu.Unlock()
 	}
 	<-bw.done
@@ -476,40 +555,38 @@ func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 	for {
 		if prev := int(ring.lastBatchSize.Load()); prev >= 2 {
 			target := min(prev-1, walRingMaxBatch-1)
-			awaitCombinerWave(&ring.queueLen, target, nil)
+			awaitCombinerWaveAdaptive(&ring.queueLen, target, nil, false, ring.syncEWMA.load())
 		}
 
 		ring.mu.Lock()
 		ring.group[0] = self
 		ring.sortOrder[0] = 0
-		take := min(len(ring.queue), walRingMaxBatch-1)
+		take := min(ring.ringLen, walRingMaxBatch-1)
 		for i := range take {
-			ring.group[1+i] = ring.queue[i]
+			ring.group[1+i] = ring.popSlot()
 			ring.sortOrder[1+i] = 1 + i
 		}
 		n := 1 + take
-		rem := len(ring.queue) - take
-		if rem > 0 {
-			copy(ring.queue, ring.queue[take:])
-		}
-		clear(ring.queue[rem:])
-		ring.queue = ring.queue[:rem]
-		ring.queueLen.Store(int32(rem))
+		ring.queueLen.Store(int32(ring.ringLen))
 		ring.mu.Unlock()
 
+		syncStart := time.Now()
 		if n == 1 && !c.primaryPendingParentsNonEmpty.Load() {
 			_, putErr := c.PutWithTypedColumns(self.key, self.doc, self.typedCols)
 			self.published = putErr == nil || c.Generation() != self.before
 			self.err = putErr
+			if putErr == nil {
+				ring.syncEWMA.record(time.Since(syncStart))
+			}
 		} else {
 			c.flushWALRingBatch(ring.group[:n], ring.sortOrder[:n])
+			ring.syncEWMA.record(time.Since(syncStart))
 		}
 
-		// Collect wake targets under ring.mu, then signal channels outside the
-		// lock so pthread_cond_signal / goready never holds ring.mu. The lists
-		// are linked through their members, not stored on ring: once running is
-		// false, another leader can finish a whole batch before this one has
-		// signalled its own.
+		// Collect wake targets under ring.mu, then signal outside the lock
+		// so goready never holds ring.mu. The lists are linked through their
+		// members, not stored on ring: once running is false, another leader
+		// can finish a whole batch before this one has signalled its own.
 		var wakeWaiters *walRingBatchWaiter
 		var wakeSlots *walRingSlot
 		var nextSlot *walRingSlot
@@ -526,20 +603,14 @@ func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 				s.nextWake, wakeSlots = wakeSlots, s
 			}
 		}
-		if len(ring.queue) > 0 {
+		if ring.ringLen > 0 {
 			if n >= 2 {
 				ring.lastBatchSize.Store(int32(n))
 			} else {
 				ring.lastBatchSize.Store(0)
 			}
-			nextSlot = ring.queue[0]
-			rem = len(ring.queue) - 1
-			if rem > 0 {
-				copy(ring.queue, ring.queue[1:])
-			}
-			ring.queue[rem] = nil
-			ring.queue = ring.queue[:rem]
-			ring.queueLen.Store(int32(rem))
+			nextSlot = ring.popSlot()
+			ring.queueLen.Store(int32(ring.ringLen))
 			if nextSlot.batchWaiter == nil {
 				nextSlot.promoted = true
 				promotedSlot = nextSlot
@@ -547,7 +618,7 @@ func (c *Table) runWALRingLeader(ring *walRing, self *walRingSlot) {
 		} else {
 			ring.running = false
 			if n >= 2 {
-				hold, _ := walRingTimings()
+				hold := adaptiveFastSyncHold(ring.syncEWMA.load(), false)
 				ring.lastBatchSize.Store(int32(n))
 				ring.leaderState.Store(time.Now().Add(hold).UnixNano())
 			} else {
