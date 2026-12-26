@@ -12,9 +12,10 @@ import (
 // 8-bit packed FOR deltas using 4-way unrolled NEON widened lane accumulation
 // (overflow-free for any count <= 2^48).
 func sumMinMaxPacked8SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
-	if count < 16 || len(data) < 16 {
+	if count < 16 || len(data) < count {
 		return sumMinMaxPacked8Scalar(data, count)
 	}
+	data = data[:count]
 	mnV0 := archsimd.BroadcastUint8x16(0xff)
 	mnV1 := mnV0
 	var mxV0, mxV1 archsimd.Uint8x16
@@ -78,6 +79,12 @@ func sumMinMaxPacked8SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
 		if iters == maxIters64 {
 			flush16()
 			flushes++
+			if flushes == maxFlushes {
+				sum += uint64(sum32.GetElem(0)) + uint64(sum32.GetElem(1)) +
+					uint64(sum32.GetElem(2)) + uint64(sum32.GetElem(3))
+				sum32 = archsimd.Uint32x4{}
+				flushes = 0
+			}
 		}
 	}
 	if iters > 0 {
@@ -104,9 +111,10 @@ func sumMinMaxPacked8SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
 // little-endian 16-bit packed FOR deltas using 4-way unrolled NEON widened
 // lane accumulation into uint64 lanes (never overflows for count < 2^32).
 func sumMinMaxPacked16SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
-	if count < 8 || len(data) < 16 {
+	if count < 8 || len(data) < count*2 {
 		return sumMinMaxPacked16Scalar(data, count)
 	}
+	data = data[:count*2]
 	mnV0 := archsimd.BroadcastUint16x8(0xffff)
 	mnV1 := mnV0
 	var mxV0, mxV1 archsimd.Uint16x8
@@ -184,9 +192,10 @@ func sumMinMaxPacked16SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
 // little-endian 32-bit packed FOR deltas using NEON widened uint64 lanes
 // (overflow-free for any count < 2^32).
 func sumMinMaxPacked32SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
-	if count < 4 || len(data) < 16 {
+	if count < 4 || len(data) < count*4 {
 		return sumMinMaxPacked32Scalar(data, count)
 	}
+	data = data[:count*4]
 	mnV0 := archsimd.BroadcastUint32x4(0xffffffff)
 	mnV1 := mnV0
 	var mxV0, mxV1 archsimd.Uint32x4

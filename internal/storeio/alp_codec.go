@@ -826,37 +826,41 @@ func alpCountRangeInt64Scalar(src []int64, loU, span uint64) int {
 // (zero heap allocations when cap(dst) >= matches, zero per-match cap check).
 func alpFilterRangeInt64Into(dst []uint32, src []int64, start uint32, loU, span uint64) []uint32 {
 	var hits [256]uint32
-	h := 0
-	i := 0
-	n := len(src)
-	for ; i+4 <= n; i += 4 {
-		hits[h] = start + uint32(i)
-		if uint64(src[i])-loU <= span {
-			h++
+	for off := 0; off < len(src); off += len(hits) {
+		chunk := src[off:min(off+len(hits), len(src))]
+		base := start + uint32(off)
+		h := 0
+		i := 0
+		n := len(chunk)
+		for ; i+4 <= n; i += 4 {
+			hits[h] = base + uint32(i)
+			if uint64(chunk[i])-loU <= span {
+				h++
+			}
+			hits[h] = base + uint32(i+1)
+			if uint64(chunk[i+1])-loU <= span {
+				h++
+			}
+			hits[h] = base + uint32(i+2)
+			if uint64(chunk[i+2])-loU <= span {
+				h++
+			}
+			hits[h] = base + uint32(i+3)
+			if uint64(chunk[i+3])-loU <= span {
+				h++
+			}
 		}
-		hits[h] = start + uint32(i+1)
-		if uint64(src[i+1])-loU <= span {
-			h++
+		for ; i < n; i++ {
+			hits[h] = base + uint32(i)
+			if uint64(chunk[i])-loU <= span {
+				h++
+			}
 		}
-		hits[h] = start + uint32(i+2)
-		if uint64(src[i+2])-loU <= span {
-			h++
-		}
-		hits[h] = start + uint32(i+3)
-		if uint64(src[i+3])-loU <= span {
-			h++
+		if h > 0 {
+			dst = append(dst, hits[:h]...)
 		}
 	}
-	for ; i < n; i++ {
-		hits[h] = start + uint32(i)
-		if uint64(src[i])-loU <= span {
-			h++
-		}
-	}
-	if h == 0 {
-		return dst
-	}
-	return append(dst, hits[:h]...)
+	return dst
 }
 
 // CountALPFloat64Range counts rows in [lo, hi] directly over compressed integer
