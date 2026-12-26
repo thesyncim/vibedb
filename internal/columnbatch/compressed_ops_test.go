@@ -1167,3 +1167,163 @@ func BenchmarkMatchEncodedTextLikeLongPattern(b *testing.B) {
 		}
 	}
 }
+
+func TestCompressedOpsNewFastPaths(t *testing.T) {
+	// 1. filterInt64SliceRange signed overflow boundaries & null words spanning 64-row boundaries.
+	vals := make([]int64, 150)
+	for i := range vals {
+		switch i {
+		case 0:
+			vals[i] = math.MinInt64
+		case 1:
+			vals[i] = math.MaxInt64
+		case 63, 64, 65:
+			vals[i] = -5 + int64(i-63)*5 // -5, 0, 5
+		default:
+			vals[i] = int64(i-75) * 10
+		}
+	}
+	var nullBuf [24]byte // 3 * 8 bytes for 150 rows
+	nullBuf[0] = 0b0000_0001
+	nullBuf[8] = 0b0000_0010 // row 65 null
+	ci := stripeColInfo{rows: len(vals), hasNulls: true, nullData: nullBuf[:]}
+	got := filterInt64SliceRange(&ci, vals, 0, len(vals), math.MinInt64, math.MaxInt64, true, true, nil)
+	if len(got) != len(vals)-2 {
+		t.Fatalf("full signed range got %d rows, want %d", len(got), len(vals)-2)
+	}
+	got = filterInt64SliceRange(&ci, vals, 0, len(vals), -10, 10, true, true, got[:0])
+	var want []uint32
+	for i, v := range vals {
+		if !ci.isNull(i) && v >= -10 && v <= 10 {
+			want = append(want, uint32(i))
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("signed [-10,10] got=%v want=%v", got, want)
+	}
+
+	// 2. EncFSST compressed-domain DFA with escapes, case-insensitive ASCII, and >64B KMP fallback.
+	const rows = 192
+	var fsstBatch Batch
+	fsstBatch.ResetSchema(ColSpec{Name: "msg", Type: TypeBytes})
+	longPat := strings.Repeat("token-", 12) + "END" // 75 bytes > fsstDFAMaxPatLen (64)
+	raw := make([]string, rows)
+	for i := 0; i < rows; i++ {
+		switch {
+		case i == 17:
+			raw[i] = "svc=api status=503 note=rare~`!@# byte"
+		case i == 88:
+			raw[i] = "svc=api " + longPat + " ok"
+		case i%11 == 0:
+			raw[i] = fmt.Sprintf("svc=api STATUS=500 req=%d path=/v1/orders/%d", i, i*3)
+		default:
+			raw[i] = fmt.Sprintf("svc=api status=200 req=%d path=/v1/items/%d", i, i*7)
+		}
+		fsstBatch.Cols[0].AppendString(raw[i])
+	}
+	fsstBatch.Rows = rows
+	var enc StripeEncoder
+	fsstBytes, ok := enc.tryEncodeFSST(&fsstBatch.Cols[0], rows, math.MaxInt)
+	if !ok {
+		t.Fatal("tryEncodeFSST failed")
+	}
+	fsstStripe := craftSingleColStripe(t, TypeBytes, rows, EncFSST, fsstBytes)
+	var sc CompressedOpScratch
+	for _, tc := range []struct {
+		pat string
+		ci  bool
+	}{
+		{"%status=500%", false},
+		{"%status=500%", true},
+		{"%rare~`!@#%", false},
+		{"%" + longPat + "%", false},
+	} {
+		res, handled, err := MatchEncodedTextLike(fsstStripe, 0, tc.pat, tc.ci, got[:0], &sc)
+		if err != nil || !handled {
+			t.Fatalf("MatchEncodedTextLike(%q, ci=%v): handled=%v err=%v", tc.pat, tc.ci, handled, err)
+		}
+		want = want[:0]
+		for i, s := range raw {
+			if matchLikeBytes([]byte(s), tc.pat, tc.ci) {
+				want = append(want, uint32(i))
+			}
+		}
+		if !slices.Equal(res, want) {
+			t.Fatalf("MatchEncodedTextLike(%q, ci=%v): got=%v want=%v", tc.pat, tc.ci, res, want)
+		}
+		got = res
+	}
+	// Warm DFA scan must allocate 0 B/op.
+	if allocs := testing.AllocsPerRun(50, func() {
+		got, _, _ = MatchEncodedTextLike(fsstStripe, 0, "%status=500%", false, got, &sc)
+	}); allocs != 0 {
+		t.Fatalf("FSST DFA warm allocs = %.2f, want 0", allocs)
+	}
+
+	// 3. BW8 Dict Semi/Anti join with nulls (repeat keys so EncodeBatch selects EncDict with bw=8).
+	var bB, pB Batch
+	bB.ResetSchema(ColSpec{Name: "k", Type: TypeBytes})
+	pB.ResetSchema(ColSpec{Name: "k", Type: TypeBytes})
+	for i := 0; i < 512; i++ {
+		idx := i % 160
+		if idx%2 == 0 {
+			bB.Cols[0].AppendString(fmt.Sprintf("k-%03d", idx))
+		} else {
+			bB.Cols[0].AppendString(fmt.Sprintf("b-%03d", idx))
+		}
+	}
+	bB.Rows = 512
+	const pRows = 1024
+	for i := 0; i < pRows; i++ {
+		if i%29 == 0 {
+			pB.Cols[0].AppendNull()
+		} else {
+			pB.Cols[0].AppendString(fmt.Sprintf("k-%03d", i%192))
+		}
+	}
+	pB.Rows = pRows
+	bStripe, err := EncodeBatch(nil, &bB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pStripe, err := EncodeBatch(nil, &pB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cm EncodedDictCodeMap
+	if ok, err := BuildEncodedDictCodeMap(bStripe, 0, pStripe, 0, &cm, &sc); err != nil || !ok {
+		t.Fatalf("BuildEncodedDictCodeMap: ok=%v err=%v", ok, err)
+	}
+	pairs := make([]JoinPair, 0, pRows)
+	for _, mode := range []JoinMode{JoinSemi, JoinAnti} {
+		pairs, ok, err = JoinEncodedDictStripes(bStripe, 0, pStripe, 0, mode, &cm, pairs, &sc)
+		if err != nil || !ok {
+			t.Fatalf("JoinEncodedDictStripes(mode=%d): ok=%v err=%v", mode, ok, err)
+		}
+		var wantPairs []JoinPair
+		for pr := 0; pr < pRows; pr++ {
+			if pB.Cols[0].IsNull(pr) {
+				continue
+			}
+			pk := pB.Cols[0].Bytes(pr)
+			matched := false
+			for br := 0; br < bB.Rows; br++ {
+				if bytes.Equal(bB.Cols[0].Bytes(br), pk) {
+					matched = true
+					break
+				}
+			}
+			if (mode == JoinSemi && matched) || (mode == JoinAnti && !matched) {
+				wantPairs = append(wantPairs, JoinPair{ProbeRow: uint32(pr)})
+			}
+		}
+		if !slices.Equal(pairs, wantPairs) {
+			t.Fatalf("BW8 mode %d mismatch: got %d want %d", mode, len(pairs), len(wantPairs))
+		}
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		pairs, _, _ = JoinEncodedDictStripes(bStripe, 0, pStripe, 0, JoinSemi, &cm, pairs, &sc)
+	}); allocs != 0 {
+		t.Fatalf("BW8 Dict SemiJoin warm allocs = %.2f, want 0", allocs)
+	}
+}
