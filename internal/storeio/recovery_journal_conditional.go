@@ -23,7 +23,7 @@ import (
 //
 // Kind 4 is the authenticated grammar discriminator. The current journal
 // container admits it alongside ordinary atomic and delta records, while its
-// body remains restricted to put/delete entries.
+// body remains restricted to put, delete, and stamped-put entries.
 
 func recoveryConditionalHeaderValid(h RecoveryConditionalHeader) bool {
 	return h.MarkerID != ([16]byte{}) && h.MarkerEpoch != 0 && h.TxnID != 0
@@ -121,9 +121,7 @@ func encodeRecoveryConditionalBatchRecordPrepared(
 	var prevKey []byte
 	for i := range rec.Entries {
 		entry := rec.Entries[i]
-		if entry.Kind != recoveryRecordKindPut &&
-			entry.Kind != recoveryRecordKindDelete &&
-			entry.Kind != recoveryRecordKindStampedPut ||
+		if !recoveryBatchEntryKindAllowed(recoveryRecordKindConditionalBatch, entry.Kind) ||
 			!recoveryBatchEntryWellFormed(entry.Kind, entry.Value) {
 			return 0, fmt.Errorf(
 				"%w: conditional batch entry kind", ErrInvalidWrite,

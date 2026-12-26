@@ -2,6 +2,7 @@ package pageio
 
 import (
 	"bytes"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -101,5 +102,26 @@ func BenchmarkWriteBufferWarmFlush(b *testing.B) {
 		if err := wb.FlushAt(f, 0); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestWriteBufferOverflowGuards(t *testing.T) {
+	// alignUp near math.MaxInt must not wrap negative.
+	if got := alignUp(math.MaxInt-1, 512); got != math.MaxInt-1 {
+		t.Fatalf("alignUp(MaxInt-1, 512) = %d, want %d", got, math.MaxInt-1)
+	}
+	wb := NewWriteBuffer(16, 512)
+	wb.Append([]byte("abc"))
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatal("expected panic on Reserve size overflow")
+		}
+	}()
+	_ = wb.Reserve(math.MaxInt)
+}
+
+func TestWriteFullAtEmptyNoOp(t *testing.T) {
+	if err := WriteFullAt(nil, nil, 0); err != nil {
+		t.Fatalf("WriteFullAt empty = %v, want nil", err)
 	}
 }

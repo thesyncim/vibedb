@@ -4,6 +4,7 @@ package pageio
 
 import (
 	"os"
+	"runtime"
 
 	"golang.org/x/sys/unix"
 )
@@ -12,7 +13,9 @@ import (
 // fallocate(0, 0, size), falling back to Truncate on filesystems without
 // fallocate support (such as older tmpfs kernels).
 func PreallocateExact(file *os.File, size int64) error {
-	if err := unix.Fallocate(int(file.Fd()), 0, 0, size); err != nil {
+	err := fallocateRetryEINTR(int(file.Fd()), 0, 0, size)
+	runtime.KeepAlive(file)
+	if err != nil {
 		if err == unix.EOPNOTSUPP || err == unix.ENOSYS {
 			return file.Truncate(size)
 		}

@@ -42,10 +42,10 @@ func PreallocateFileFromSize(f *os.File, currentSize, minBytes int64) error {
 		Offset:  0,
 		Length:  delta,
 	}
-	err := unix.FcntlFstore(fd, unix.F_PREALLOCATE, &store)
+	err := fcntlFstoreRetryEINTR(fd, &store)
 	if err != nil {
 		store.Flags = unix.F_ALLOCATEALL
-		err = unix.FcntlFstore(fd, unix.F_PREALLOCATE, &store)
+		err = fcntlFstoreRetryEINTR(fd, &store)
 	}
 	runtime.KeepAlive(f)
 	if err == nil {
@@ -55,4 +55,16 @@ func PreallocateFileFromSize(f *os.File, currentSize, minBytes int64) error {
 		return nil
 	}
 	return err
+}
+
+func fcntlFstoreRetryEINTR(fd uintptr, store *unix.Fstore_t) error {
+	for retries := 0; ; retries++ {
+		err := unix.FcntlFstore(fd, unix.F_PREALLOCATE, store)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, unix.EINTR) || retries == darwinSyncMaxEINTRRetries {
+			return err
+		}
+	}
 }
