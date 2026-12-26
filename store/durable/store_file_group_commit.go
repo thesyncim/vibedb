@@ -65,37 +65,60 @@ func groupCommitBurstWaitForSync() time.Duration {
 	return groupCommitBurstWaitFastSync
 }
 
-// syncDurationEWMA tracks an integer EWMA (alpha = 1/8) of observed WAL
-// barrier durations per sync method so coalescing wait caps and quiet gaps
-// adapt automatically to actual device fsync latency.
+// syncDurationEWMA packs (WALSyncMethod, duration nanos) into a single
+// atomic.Uint64 so mode transitions and EWMA updates are linearizable with zero
+// torn reads. It uses alpha = 1/4 on sharp upward steps (sample >= 2*prev) and
+// rounded alpha = 1/8 in steady state so coalescing waits and hold windows
+// adapt quickly to both fast-sync and F_FULLFSYNC device latency.
+const (
+	ewmaModeShift = 56
+	ewmaNanosMask = (uint64(1) << ewmaModeShift) - 1
+)
+
 type syncDurationEWMA struct {
-	mode  atomic.Int32
-	nanos atomic.Int64
+	state atomic.Uint64
+}
+
+func packSyncEWMA(mode pageio.WALSyncMethod, nanos int64) uint64 {
+	return (uint64(mode) << ewmaModeShift) | (uint64(nanos) & ewmaNanosMask)
 }
 
 func (e *syncDurationEWMA) record(d time.Duration) {
+	e.recordForMode(pageio.EffectiveWALSyncMethod(), d)
+}
+
+func (e *syncDurationEWMA) recordForMode(mode pageio.WALSyncMethod, d time.Duration) {
 	sample := d.Nanoseconds()
 	if sample <= 0 {
 		return
 	}
-	mode := int32(pageio.EffectiveWALSyncMethod())
-	if e.mode.Load() != mode {
-		e.mode.Store(mode)
-		e.nanos.Store(sample)
-		return
+	if uint64(sample) > ewmaNanosMask {
+		sample = int64(ewmaNanosMask)
 	}
+	targetMode := uint64(mode)
 	for {
-		prev := e.nanos.Load()
+		raw := e.state.Load()
+		prevMode := raw >> ewmaModeShift
+		prev := int64(raw & ewmaNanosMask)
 		var next int64
-		if prev <= 0 {
+		if prev <= 0 || prevMode != targetMode {
 			next = sample
 		} else {
-			next = prev - (prev >> 3) + (sample >> 3)
+			delta := sample - prev
+			switch {
+			case delta >= prev:
+				// Sharp upward step: react faster (alpha = 1/4) to slower barriers.
+				next = prev + (delta >> 2)
+			case delta >= 0:
+				next = prev + ((delta + 4) >> 3)
+			default:
+				next = prev - ((-delta + 4) >> 3)
+			}
 			if next <= 0 {
 				next = sample
 			}
 		}
-		if e.nanos.CompareAndSwap(prev, next) {
+		if e.state.CompareAndSwap(raw, packSyncEWMA(mode, next)) {
 			return
 		}
 	}
@@ -105,10 +128,18 @@ func (e *syncDurationEWMA) load() int64 {
 	if e == nil {
 		return 0
 	}
-	if e.mode.Load() != int32(pageio.EffectiveWALSyncMethod()) {
+	return e.loadForMode(pageio.EffectiveWALSyncMethod())
+}
+
+func (e *syncDurationEWMA) loadForMode(mode pageio.WALSyncMethod) int64 {
+	if e == nil {
 		return 0
 	}
-	return e.nanos.Load()
+	raw := e.state.Load()
+	if raw>>ewmaModeShift != uint64(mode) {
+		return 0
+	}
+	return int64(raw & ewmaNanosMask)
 }
 
 func clampInt64(v, lo, hi int64) int64 {
@@ -119,6 +150,13 @@ func clampInt64(v, lo, hi int64) int64 {
 		return hi
 	}
 	return v
+}
+
+func adaptiveFullSyncWait(ewmaNanos int64) time.Duration {
+	if ewmaNanos <= 0 {
+		return groupCommitBurstWait
+	}
+	return time.Duration(clampInt64(ewmaNanos/6, int64(80*time.Microsecond), int64(groupCommitBurstWait)))
 }
 
 func adaptiveFastSyncWindow(ewmaNanos int64, batchWave bool) (maxWait, quietGap time.Duration) {
@@ -139,11 +177,21 @@ func adaptiveFastSyncWindow(ewmaNanos int64, batchWave bool) (maxWait, quietGap 
 }
 
 func adaptiveFastSyncHold(ewmaNanos int64, batchWave bool) time.Duration {
-	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
-		return groupCommitBurstHold
+	return adaptiveSyncHold(pageio.EffectiveWALSyncMethod(), ewmaNanos, batchWave)
+}
+
+func adaptiveSyncHold(mode pageio.WALSyncMethod, ewmaNanos int64, batchWave bool) time.Duration {
+	if mode == pageio.WALSyncFsyncWritethrough {
+		if ewmaNanos <= 0 {
+			return groupCommitBurstHold
+		}
+		return time.Duration(clampInt64(ewmaNanos/5, int64(100*time.Microsecond), int64(groupCommitBurstHold)))
 	}
 	if ewmaNanos <= 0 {
-		return groupCommitBurstHoldForSyncMode(batchWave)
+		if batchWave {
+			return groupCommitBatchHoldFastSync
+		}
+		return groupCommitBurstHoldFastSync
 	}
 	if batchWave {
 		return time.Duration(clampInt64(ewmaNanos*2, int64(40*time.Microsecond), int64(250*time.Microsecond)))
@@ -194,14 +242,8 @@ func groupCommitHashKey(key []byte) uint32 {
 	return uint32(h ^ (h >> 32))
 }
 
-// initGroupCommitPresence clears any previously used slots before a new batch.
+// initGroupCommitPresence clears the batch-local seen slice before a new batch.
 func (c *primaryMutationCombiner) initGroupCommitPresence() {
-	if !c.seenReady {
-		for i := range c.seenTable {
-			c.seenTable[i] = -1
-		}
-		c.seenReady = true
-	}
 	c.seen = c.seen[:0]
 	c.seenUsed = 0
 }
@@ -278,9 +320,9 @@ func awaitCombinerWaveMode(queueLen *atomic.Int32, target int, closed *atomic.Bo
 	awaitCombinerWaveAdaptive(queueLen, target, closed, batchWave, 0)
 }
 
-// awaitCombinerWaveAdaptive uses ewmaNanos (when > 0) to adapt the fast-sync
-// wait cap and quiet-gap window to observed barrier latency, and batches atomic
-// queue polls to avoid per-iteration monotonic clock calls.
+// awaitCombinerWaveAdaptive uses ewmaNanos (when > 0) to adapt wait caps and
+// quiet-gap windows to observed barrier latency for both fast-sync and
+// F_FULLFSYNC, batching atomic queue polls to cut clock-read overhead.
 func awaitCombinerWaveAdaptive(queueLen *atomic.Int32, target int, closed *atomic.Bool, batchWave bool, ewmaNanos int64) {
 	if target <= 0 {
 		return
@@ -292,7 +334,7 @@ func awaitCombinerWaveAdaptive(queueLen *atomic.Int32, target int, closed *atomi
 		return
 	}
 	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
-		deadline := time.Now().Add(groupCommitBurstWait)
+		deadline := time.Now().Add(adaptiveFullSyncWait(ewmaNanos))
 		for spin := 0; ; spin++ {
 			if closed != nil && closed.Load() {
 				return
@@ -324,7 +366,7 @@ func awaitCombinerWaveAdaptive(queueLen *atomic.Int32, target int, closed *atomi
 	deadline := now.Add(maxWait)
 	lastGrow := now
 	lastLen := queueLen.Load()
-	const pollBatch = 16
+	const pollBatch = 64
 	for {
 		grew := false
 		for range pollBatch {
@@ -435,18 +477,20 @@ func (c *Table) finishGroupCommitLeader(
 	alreadyClosed bool,
 ) {
 	combiner := c.mutationCombiner
+	var wakeHead *primaryMutationRequest
 	var nextLeader *primaryMutationRequest
 	var closedPending []*primaryMutationRequest
 	finishWait := false
 
 	combiner.mu.Lock()
-	// Signal followers before releasing combiner.group or promoting nextLeader
-	// so no successor leader can overwrite combiner.group while we read it.
-	// Follower done channels are buffered (cap 1) and never block.
-	for i := 1; i < len(group); i++ {
+	// Unlink followers into a stack-local intrusive list before releasing
+	// combiner.group or promoting nextLeader so no successor leader can
+	// overwrite combiner.group while we signal outside combiner.mu.
+	for i := len(group) - 1; i >= 1; i-- {
 		req := group[i]
 		group[i] = nil
-		req.signal()
+		req.nextWake = wakeHead
+		wakeHead = req
 	}
 	if len(group) > 0 {
 		group[0] = nil
@@ -482,8 +526,9 @@ func (c *Table) finishGroupCommitLeader(
 	} else {
 		combiner.running = false
 		if batchSize >= 2 {
+			mode := pageio.EffectiveWALSyncMethod()
+			hold := adaptiveSyncHold(mode, combiner.syncEWMA.loadForMode(mode), false)
 			combiner.lastBatchSize.Store(int32(batchSize))
-			hold := adaptiveFastSyncHold(combiner.syncEWMA.load(), false)
 			combiner.leaderState.Store(time.Now().Add(hold).UnixNano())
 		} else {
 			combiner.lastBatchSize.Store(0)
@@ -493,6 +538,13 @@ func (c *Table) finishGroupCommitLeader(
 	}
 	combiner.mu.Unlock()
 
+	// Unlink before signaling because woken callers immediately recycle requests.
+	for req := wakeHead; req != nil; {
+		next := req.nextWake
+		req.nextWake = nil
+		req.signal()
+		req = next
+	}
 	for _, req := range closedPending {
 		req.err = ErrClosed
 		req.signal()
