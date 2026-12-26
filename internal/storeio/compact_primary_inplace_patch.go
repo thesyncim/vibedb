@@ -469,6 +469,68 @@ func TryPatchCompactLeafInPlaceReplacements(
 	return applyInplaceColumnWrites(dst, header.Generation, stripe, writes)
 }
 
+func recordVCCRef(
+	stream *compactStreamView,
+	hole, coord int,
+	refInt *[vccMaxRefHoles]int64,
+	refDict *[vccMaxRefHoles]uint32,
+	refIntMask, refDictMask *uint16,
+) bool {
+	switch stream.kind {
+	case compactStreamFOR, compactStreamDelta, compactStreamDeltaPack, compactStreamDate:
+		rv, ok := stream.vccIntAt(coord)
+		if !ok {
+			return false
+		}
+		refInt[hole] = rv
+		*refIntMask |= 1 << uint(hole)
+		return true
+	case compactStreamDictionary:
+		rid, ok := stream.vccDictIDAt(coord)
+		if !ok {
+			return false
+		}
+		refDict[hole] = rid
+		*refDictMask |= 1 << uint(hole)
+		return true
+	default:
+		return false
+	}
+}
+
+func checkVCCDepUnchanged(
+	stream *compactStreamView,
+	refHole, coord int,
+	newValue, valueBuf []byte,
+	refInt *[vccMaxRefHoles]int64,
+	refDict *[vccMaxRefHoles]uint32,
+	refIntMask, refDictMask uint16,
+) bool {
+	if refHole < 0 || refHole >= vccMaxRefHoles {
+		return false
+	}
+	switch stream.kind {
+	case compactStreamCrossDelta:
+		if refIntMask&(1<<uint(refHole)) == 0 {
+			return false
+		}
+		oldVal, ok := stream.appendCrossDeltaAt(valueBuf[:0], coord, refInt[refHole])
+		return ok && bytes.Equal(oldVal, newValue)
+	case compactStreamCrossFD:
+		if refDictMask&(1<<uint(refHole)) == 0 {
+			return false
+		}
+		bID, ok := stream.crossFDIDAt(coord, refDict[refHole])
+		if !ok {
+			return false
+		}
+		oldEntry, ok := stream.dictionaryEntry(bID)
+		return ok && bytes.Equal(oldEntry, newValue)
+	default:
+		return false
+	}
+}
+
 func collectInplaceColumnWritesCached(
 	stripe *CompactPrimaryStripeView,
 	key, value []byte,
@@ -525,59 +587,16 @@ func collectInplaceColumnWritesCached(
 		stream := &hm.stream
 		coord := stream.shapeCoordinate(rank, ordinal)
 		newValue := canonical.canonical[span.Start:span.End]
-		if hm.isRef {
-			switch stream.kind {
-			case compactStreamFOR, compactStreamDelta, compactStreamDeltaPack, compactStreamDate:
-				rv, ok := stream.vccIntAt(coord)
-				if !ok {
-					return writes, rank + 1, false, nil
-				}
-				refInt[hole] = rv
-				refIntMask |= 1 << uint(hole)
-			case compactStreamDictionary:
-				rid, ok := stream.vccDictIDAt(coord)
-				if !ok {
-					return writes, rank + 1, false, nil
-				}
-				refDict[hole] = rid
-				refDictMask |= 1 << uint(hole)
-			default:
-				return writes, rank + 1, false, nil
-			}
+		if hm.isRef && !recordVCCRef(stream, hole, coord, &refInt, &refDict, &refIntMask, &refDictMask) {
+			return writes, rank + 1, false, nil
 		}
 		var w inplaceColumnWrite
 		var needsWrite, canPatch bool
 		if hm.isVCCDep {
-			if !hasVCC1Flag || hm.refHole < 0 {
+			if !hasVCC1Flag || !checkVCCDepUnchanged(stream, int(hm.refHole), coord, newValue, valueBuf, &refInt, &refDict, refIntMask, refDictMask) {
 				return writes, rank + 1, false, nil
 			}
-			rh := int(hm.refHole)
-			switch stream.kind {
-			case compactStreamCrossDelta:
-				if refIntMask&(1<<uint(rh)) == 0 {
-					return writes, rank + 1, false, nil
-				}
-				oldVal, ok := stream.appendCrossDeltaAt(valueBuf[:0], coord, refInt[rh])
-				if !ok || !bytes.Equal(oldVal, newValue) {
-					return writes, rank + 1, false, nil
-				}
-				canPatch = true
-			case compactStreamCrossFD:
-				if refDictMask&(1<<uint(rh)) == 0 {
-					return writes, rank + 1, false, nil
-				}
-				bID, ok := stream.crossFDIDAt(coord, refDict[rh])
-				if !ok {
-					return writes, rank + 1, false, nil
-				}
-				oldEntry, ok := stream.dictionaryEntry(bID)
-				if !ok || !bytes.Equal(oldEntry, newValue) {
-					return writes, rank + 1, false, nil
-				}
-				canPatch = true
-			default:
-				return writes, rank + 1, false, nil
-			}
+			canPatch = true
 		} else {
 			if !hm.ok {
 				return writes, rank + 1, false, nil
@@ -608,22 +627,6 @@ func collectInplaceColumnWritesCached(
 		return writes, rank + 1, false, nil
 	}
 	return writes, rank + 1, true, nil
-}
-
-func collectInplaceColumnWrites(
-	stripe *CompactPrimaryStripeView,
-	key, value []byte,
-	builder *UnifiedPrimaryLeafBuilder,
-	writes []inplaceColumnWrite,
-	valueBuf []byte,
-) ([]inplaceColumnWrite, bool, error) {
-	rank, found := stripe.FindKey(key)
-	if !found || stripe.IsOverflow(rank) {
-		return writes, false, nil
-	}
-	shape := stripe.rowShape(rank)
-	ordinal := stripe.shapeOrdinal(rank, shape)
-	return collectInplaceColumnWritesAt(stripe, rank, shape, ordinal, value, builder, writes, valueBuf)
 }
 
 func collectInplaceColumnWritesAt(
@@ -715,25 +718,8 @@ func collectInplaceColumnWritesAt(
 		coord := stream.shapeCoordinate(rank, ordinal)
 		newValue := canonical.canonical[span.Start:span.End]
 		isRefHole := hasVCC1Flag && hole < vccMaxRefHoles && refUsedMask&(1<<uint(hole)) != 0
-		if isRefHole {
-			switch stream.kind {
-			case compactStreamFOR, compactStreamDelta, compactStreamDeltaPack, compactStreamDate:
-				rv, ok := stream.vccIntAt(coord)
-				if !ok {
-					return writes, false, nil
-				}
-				refInt[hole] = rv
-				refIntMask |= 1 << uint(hole)
-			case compactStreamDictionary:
-				rid, ok := stream.vccDictIDAt(coord)
-				if !ok {
-					return writes, false, nil
-				}
-				refDict[hole] = rid
-				refDictMask |= 1 << uint(hole)
-			default:
-				return writes, false, nil
-			}
+		if isRefHole && !recordVCCRef(&stream, hole, coord, &refInt, &refDict, &refIntMask, &refDictMask) {
+			return writes, false, nil
 		}
 		var w inplaceColumnWrite
 		var needsWrite, canPatch bool
@@ -743,11 +729,7 @@ func collectInplaceColumnWritesAt(
 				return writes, false, nil
 			}
 			refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-			if refHole >= hole || refHole >= vccMaxRefHoles || refIntMask&(1<<uint(refHole)) == 0 {
-				return writes, false, nil
-			}
-			oldVal, ok := stream.appendCrossDeltaAt(valueBuf[:0], coord, refInt[refHole])
-			if !ok || !bytes.Equal(oldVal, newValue) {
+			if refHole >= hole || !checkVCCDepUnchanged(&stream, refHole, coord, newValue, valueBuf, &refInt, &refDict, refIntMask, refDictMask) {
 				return writes, false, nil
 			}
 			canPatch = true
@@ -756,15 +738,7 @@ func collectInplaceColumnWritesAt(
 				return writes, false, nil
 			}
 			refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-			if refHole >= hole || refHole >= vccMaxRefHoles || refDictMask&(1<<uint(refHole)) == 0 {
-				return writes, false, nil
-			}
-			bID, ok := stream.crossFDIDAt(coord, refDict[refHole])
-			if !ok {
-				return writes, false, nil
-			}
-			oldEntry, ok := stream.dictionaryEntry(bID)
-			if !ok || !bytes.Equal(oldEntry, newValue) {
+			if refHole >= hole || !checkVCCDepUnchanged(&stream, refHole, coord, newValue, valueBuf, &refInt, &refDict, refIntMask, refDictMask) {
 				return writes, false, nil
 			}
 			canPatch = true

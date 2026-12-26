@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"math"
 	"math/bits"
+	"slices"
 )
 
 const (
@@ -188,7 +189,6 @@ type VRT1StripeScratch struct {
 	alpView    ALPView
 	structural StructuralScratch
 	structCol  StructuralColumn
-	rowEnds    []int
 	colDir     []uint32
 }
 
@@ -218,42 +218,6 @@ func vrt1PackedBytes(count int, width uint8) int {
 	return int((uint64(count)*uint64(width) + 7) / 8)
 }
 
-func vrt1PackBits(dst []byte, vals []uint64, width uint8) []byte {
-	need := vrt1PackedBytes(len(vals), width)
-	start := len(dst)
-	dst = vrt1GrowBytes(dst, need)
-	out := dst[start : start+need]
-	clear(out)
-	if width == 0 || len(vals) == 0 {
-		return dst
-	}
-	if width == 64 {
-		for i, v := range vals {
-			binary.LittleEndian.PutUint64(out[i*8:], v)
-		}
-		return dst
-	}
-	var bitPos uint64
-	for _, v := range vals {
-		byteIdx := bitPos >> 3
-		shift := bitPos & 7
-		rem := width
-		cur := v
-		for rem > 0 {
-			avail := uint8(8 - shift)
-			take := min(rem, avail)
-			mask := byte((1 << take) - 1)
-			out[byteIdx] |= byte(cur) & mask << shift
-			cur >>= take
-			rem -= take
-			bitPos += uint64(take)
-			byteIdx++
-			shift = 0
-		}
-	}
-	return dst
-}
-
 func vrt1UnpackBitAt(packed []byte, idx int, width uint8) uint64 {
 	if width == 0 {
 		return 0
@@ -263,7 +227,10 @@ func vrt1UnpackBitAt(packed []byte, idx int, width uint8) uint64 {
 	}
 	bitPos := uint64(idx) * uint64(width)
 	byteIdx := bitPos >> 3
-	shift := bitPos & 7
+	shift := uint(bitPos & 7)
+	if width <= 56 && byteIdx+8 <= uint64(len(packed)) {
+		return (binary.LittleEndian.Uint64(packed[byteIdx:]) >> shift) & ((uint64(1) << width) - 1)
+	}
 	var v uint64
 	var outShift uint8
 	rem := width
@@ -282,20 +249,7 @@ func vrt1UnpackBitAt(packed []byte, idx int, width uint8) uint64 {
 
 func vrt1GrowBytes(dst []byte, extra int) []byte {
 	need := len(dst) + extra
-	if need <= cap(dst) {
-		return dst[:need]
-	}
-	newCap := max(cap(dst)*2, need)
-	grown := make([]byte, need, newCap)
-	copy(grown, dst)
-	return grown
-}
-
-func vrt1BitWidth(v uint64) uint8 {
-	if v == 0 {
-		return 0
-	}
-	return uint8(bits.Len64(v))
+	return slices.Grow(dst, extra)[:need]
 }
 
 // encodeVRT1IntColumn picks the smallest of {Const, FOR, DeltaFOR}.
@@ -337,7 +291,7 @@ func encodeVRT1IntColumn(dst []byte, vals []int64, nulls []byte, hasNulls bool, 
 	}
 
 	forRange := uint64(maxV) - uint64(minV)
-	forWidth := vrt1BitWidth(forRange)
+	forWidth := uint8(bits.Len64(forRange))
 	forSize := 8 + 1 + vrt1PackedBytes(n, forWidth)
 
 	// Measure first-order delta-FOR using unsigned wrap-around deltas.
@@ -372,7 +326,7 @@ func encodeVRT1IntColumn(dst []byte, vals []int64, nulls []byte, hasNulls bool, 
 	}
 	deltaCount := n - 1 - firstNonNull
 	deltaRange := uint64(maxD) - uint64(minD)
-	deltaWidth := vrt1BitWidth(deltaRange)
+	deltaWidth := uint8(bits.Len64(deltaRange))
 	deltaSize := 8 + 8 + 1 + vrt1PackedBytes(deltaCount, deltaWidth)
 
 	// Choose strictly smallest encoding.
@@ -444,34 +398,35 @@ func vrt1PackInt64s(dst []byte, vals []int64, width uint8) []byte {
 		}
 		return dst
 	}
-	var bitPos uint64
+	mask := (uint64(1) << width) - 1
+	var acc uint64
+	var accBits uint8
+	byteIdx := 0
 	for _, sv := range vals {
-		cur := uint64(sv)
-		byteIdx := bitPos >> 3
-		shift := bitPos & 7
-		rem := width
-		for rem > 0 {
-			avail := uint8(8 - shift)
-			take := min(rem, avail)
-			mask := byte((1 << take) - 1)
-			out[byteIdx] |= (byte(cur) & mask) << shift
-			cur >>= take
-			rem -= take
-			bitPos += uint64(take)
-			byteIdx++
-			shift = 0
+		v := uint64(sv) & mask
+		acc |= v << accBits
+		tot := accBits + width
+		if tot >= 64 {
+			binary.LittleEndian.PutUint64(out[byteIdx:], acc)
+			byteIdx += 8
+			consumed := uint8(64) - accBits
+			acc = v >> consumed
+			accBits = width - consumed
+			continue
+		}
+		accBits = tot
+	}
+	for accBits > 0 {
+		out[byteIdx] = byte(acc)
+		acc >>= 8
+		byteIdx++
+		if accBits >= 8 {
+			accBits -= 8
+		} else {
+			accBits = 0
 		}
 	}
 	return dst
-}
-
-func vrt1HashBytes(b []byte) uint64 {
-	var h uint64 = 14695981039346656037
-	for _, c := range b {
-		h ^= uint64(c)
-		h *= 1099511628211
-	}
-	return h
 }
 
 // tryEncodeVRT1TextDict attempts a <=256-entry inline dictionary.
@@ -497,7 +452,7 @@ func tryEncodeVRT1TextDict(dst []byte, texts [][]byte, nulls []byte, hasNulls bo
 			scratch.dictCodes[i] = 0
 			continue
 		}
-		h := vrt1HashBytes(s) & slotMask
+		h := inplaceKeyHash(s) & slotMask
 		found := -1
 		for {
 			slot := scratch.dictSlots[h]
@@ -618,8 +573,14 @@ func EncodeCompactVRT1StripeInto(
 		if in.Kind != c.kind {
 			return nil, fmt.Errorf("%w: col %d got %d want %d", ErrCompactVRT1Type, i, in.Kind, c.kind)
 		}
-		if len(in.Nulls) != 0 && len(in.Nulls) < vrt1BitmapBytes(rows) {
-			return nil, fmt.Errorf("%w: col %d short NULL bitmap", ErrCompactVRT1Corrupt, i)
+		if len(in.Nulls) != 0 {
+			nb := vrt1BitmapBytes(rows)
+			if len(in.Nulls) < nb {
+				return nil, fmt.Errorf("%w: col %d short NULL bitmap", ErrCompactVRT1Corrupt, i)
+			}
+			if !vrt1UnusedBitmapBitsZero(in.Nulls[:nb], rows) {
+				return nil, fmt.Errorf("%w: col %d non-zero unused NULL bitmap bits", ErrCompactVRT1Corrupt, i)
+			}
 		}
 		switch c.kind {
 		case VRT1ColInt64, VRT1ColTimestamp:
@@ -945,6 +906,23 @@ func (s CompactVRT1Stripe) ReadRowInt64(col, row int) (int64, bool, error) {
 	}
 }
 
+func vrt1OpenTextDict(body []byte, rows int) (dictCount, endsOff, dataOff, codesOff int, ok bool) {
+	if len(body) < 2 {
+		return 0, 0, 0, 0, false
+	}
+	dictCount = int(binary.LittleEndian.Uint16(body[0:2]))
+	if dictCount == 0 || dictCount > maxVRT1DictEntries {
+		return 0, 0, 0, 0, false
+	}
+	endsOff = 2
+	dataOff = endsOff + dictCount*4
+	codesOff = len(body) - rows
+	if dataOff > codesOff || codesOff < 0 {
+		return 0, 0, 0, 0, false
+	}
+	return dictCount, endsOff, dataOff, codesOff, true
+}
+
 // ReadRowText projects a single text value into dst.
 func (s CompactVRT1Stripe) ReadRowText(dst []byte, col, row int, scratch *VRT1StripeScratch) ([]byte, bool, error) {
 	if s.schema == nil || col < 0 || col >= len(s.schema.cols) {
@@ -965,17 +943,8 @@ func (s CompactVRT1Stripe) ReadRowText(dst []byte, col, row int, scratch *VRT1St
 	}
 	switch codec {
 	case vrt1CodecTextDict:
-		if len(body) < 2 {
-			return dst, false, ErrCompactVRT1Corrupt
-		}
-		dictCount := int(binary.LittleEndian.Uint16(body[0:2]))
-		if dictCount == 0 || dictCount > maxVRT1DictEntries {
-			return dst, false, ErrCompactVRT1Corrupt
-		}
-		endsOff := 2
-		dataOff := endsOff + dictCount*4
-		codesOff := len(body) - s.rowCount
-		if dataOff > codesOff || codesOff < 0 {
+		dictCount, endsOff, dataOff, codesOff, ok := vrt1OpenTextDict(body, s.rowCount)
+		if !ok {
 			return dst, false, ErrCompactVRT1Corrupt
 		}
 		code := int(body[codesOff+row])
@@ -1187,22 +1156,18 @@ func (s CompactVRT1Stripe) ProjectUUIDColumnInto(dst [][16]byte, nullsDst []byte
 	}
 	switch codec {
 	case vrt1CodecConst:
-		if n == 0 {
-			if len(body) != 16 {
-				return nil, nil, ErrCompactVRT1Corrupt
-			}
-			return dst, copyNullBitmapInto(nullsDst, nulls, n), nil
-		}
 		if len(body) != 16 {
 			return nil, nil, ErrCompactVRT1Corrupt
 		}
-		var u [16]byte
-		copy(u[:], body)
-		for i := range n {
-			if s.checkNullAt(nulls, i) {
-				dst[i] = [16]byte{}
-			} else {
-				dst[i] = u
+		if n > 0 {
+			var u [16]byte
+			copy(u[:], body)
+			for i := range n {
+				if s.checkNullAt(nulls, i) {
+					dst[i] = [16]byte{}
+				} else {
+					dst[i] = u
+				}
 			}
 		}
 	case vrt1CodecUUIDRaw:
@@ -1243,17 +1208,8 @@ func (s CompactVRT1Stripe) ProjectTextColumnInto(dstBytes []byte, dstSpans [][]b
 	nullsDst = copyNullBitmapInto(nullsDst, nulls, n)
 	switch codec {
 	case vrt1CodecTextDict:
-		if len(body) < 2 {
-			return nil, nil, nil, ErrCompactVRT1Corrupt
-		}
-		dictCount := int(binary.LittleEndian.Uint16(body[0:2]))
-		if dictCount == 0 || dictCount > maxVRT1DictEntries {
-			return nil, nil, nil, ErrCompactVRT1Corrupt
-		}
-		endsOff := 2
-		dataOff := endsOff + dictCount*4
-		codesOff := len(body) - n
-		if dataOff > codesOff || codesOff < 0 {
+		dictCount, endsOff, dataOff, codesOff, ok := vrt1OpenTextDict(body, n)
+		if !ok {
 			return nil, nil, nil, ErrCompactVRT1Corrupt
 		}
 		data := body[dataOff:codesOff]

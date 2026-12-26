@@ -3,6 +3,7 @@ package storeio
 import (
 	"bytes"
 	"fmt"
+	"math"
 )
 
 // ConservativeScalarReplacementBatchPayload returns the physical payload
@@ -28,8 +29,12 @@ func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 		v.shapeCount == 0 {
 		return 0, false, nil
 	}
-	type changedStream struct{ shape, hole int }
-	changed := make([]changedStream, 0, len(replacements))
+	type changedStream struct {
+		shape, hole   int
+		rows, encoded int
+	}
+	var changedStack [16]changedStream
+	changed := changedStack[:0]
 	for replacementIndex := range replacements {
 		replacement := &replacements[replacementIndex]
 		if len(replacement.Key) == 0 || len(replacement.Value) == 0 ||
@@ -61,47 +66,31 @@ func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 			}
 			continue
 		}
-		shape, hole, columnOK, columnErr := v.ScalarReplacementColumn(
-			replacement.Key, replacement.Slot, replacement.ScalarPatch,
-		)
-		if columnErr != nil {
-			return 0, false, columnErr
-		}
-		if !columnOK {
-			return 0, false, nil
-		}
+		shape := v.rowShape(rank)
 		entry, entryOK := v.shapeEntry(shape)
 		if !entryOK {
 			return 0, false, fmt.Errorf(
 				"%w: scalar batch shape", ErrCommonPrimaryLeafCorrupt,
 			)
 		}
+		hole := int(replacement.ScalarPatch.bodyOffset)
 		start := int(replacement.ScalarPatch.canonicalOffset)
 		end := start + int(replacement.ScalarPatch.canonicalLength)
 		if hole < 0 || hole >= entry.template.holes || start < 0 ||
-			end <= start || end > len(replacement.Value) ||
-			len(replacement.Value[start:end]) == 0 {
+			end <= start || end > len(replacement.Value) {
 			return 0, false, nil
 		}
 		if _, integer := CanonicalIntValue(replacement.Value[start:end]); !integer {
 			return 0, false, nil
 		}
-		streamRaw := entry.streamRaw
-		var target compactStreamView
-		for at := 0; at <= hole; at++ {
-			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
-			if !admitted {
-				return 0, false, fmt.Errorf(
-					"%w: scalar batch source stream", ErrCommonPrimaryLeafCorrupt,
-				)
-			}
-			if at == hole {
-				target = stream
-				break
-			}
-			streamRaw = streamRaw[stream.encoded:]
+		target, admitted := compactStreamAtHole(entry.streamRaw, v.dict, hole)
+		if !admitted {
+			return 0, false, fmt.Errorf(
+				"%w: scalar batch source stream", ErrCommonPrimaryLeafCorrupt,
+			)
 		}
 		if replacement.ScalarPatch.oldBodyLength() <= 0 ||
+			!target.matchesShapeRows(entry.rows, v.rows) ||
 			!compactIntegerStream(target) {
 			return 0, false, nil
 		}
@@ -113,56 +102,49 @@ func (v *CompactPrimaryStripeView) ConservativeScalarReplacementBatchPayload(
 			}
 		}
 		if !foundStream {
-			changed = append(changed, changedStream{shape: shape, hole: hole})
+			changed = append(changed, changedStream{
+				shape:   shape,
+				hole:    hole,
+				rows:    entry.rows,
+				encoded: target.encoded,
+			})
 		}
 	}
 
 	payload = len(v.payload)
-	for _, changedStream := range changed {
-		entry, entryOK := v.shapeEntry(changedStream.shape)
-		if !entryOK {
-			return 0, false, fmt.Errorf(
-				"%w: scalar batch shape directory", ErrCommonPrimaryLeafCorrupt,
-			)
-		}
-		streamRaw := entry.streamRaw
-		for hole := 0; hole <= changedStream.hole; hole++ {
-			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
-			if !admitted {
-				return 0, false, fmt.Errorf(
-					"%w: scalar batch stream directory", ErrCommonPrimaryLeafCorrupt,
-				)
-			}
-			if hole == changedStream.hole {
-				if !stream.matchesShapeRows(entry.rows, v.rows) || !compactIntegerStream(stream) {
-					return 0, false, nil
-				}
-				bound, boundOK := conservativeIntegerStreamBytes(entry.rows)
-				if !boundOK || bound < stream.encoded ||
-					payload > int(^uint(0)>>1)-bound+stream.encoded {
-					return 0, false, nil
-				}
-				payload += bound - stream.encoded
-			}
-			streamRaw = streamRaw[stream.encoded:]
-		}
-	}
-	if len(changed) != 0 && v.summaryCount != 0 {
-		if len(v.summaryRaw) > CompactPrimarySummaryMaxBytes ||
-			payload > int(^uint(0)>>1)-CompactPrimarySummaryMaxBytes+
-				len(v.summaryRaw) {
+	for _, cs := range changed {
+		bound, boundOK := conservativeIntegerStreamBytes(cs.rows)
+		if !boundOK || bound < cs.encoded {
 			return 0, false, nil
 		}
-		payload += CompactPrimarySummaryMaxBytes - len(v.summaryRaw)
+		delta := bound - cs.encoded
+		if payload > math.MaxInt-delta {
+			return 0, false, nil
+		}
+		payload += delta
+	}
+	if len(changed) != 0 && v.summaryCount != 0 {
+		if len(v.summaryRaw) > CompactPrimarySummaryMaxBytes {
+			return 0, false, nil
+		}
+		extra := CompactPrimarySummaryMaxBytes - len(v.summaryRaw)
+		if payload > math.MaxInt-extra {
+			return 0, false, nil
+		}
+		payload += extra
 	}
 	if v.stamped {
+		if v.stampBytes < 0 {
+			return 0, false, nil
+		}
 		// Later batches bound by this value restamp rows too, and a new stamp
 		// can widen the section to its direct-mode ceiling.
 		ceiling := compactPrimaryStampSectionCeiling(v.rows)
-		if payload > int(^uint(0)>>1)-ceiling+v.stampBytes {
+		extra := max(0, ceiling-v.stampBytes)
+		if payload > math.MaxInt-extra {
 			return 0, false, nil
 		}
-		payload += max(0, ceiling-v.stampBytes)
+		payload += extra
 	}
 	return payload, true, nil
 }
@@ -204,20 +186,12 @@ func (v *CompactPrimaryStripeView) ScalarReplacementColumn(
 	if hole < 0 || hole >= entry.template.holes {
 		return 0, 0, false, nil
 	}
-	streamRaw := entry.streamRaw
-	for at := 0; at <= hole; at++ {
-		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
-		if !admitted {
-			return 0, 0, false, fmt.Errorf(
-				"%w: scalar replacement stream", ErrCommonPrimaryLeafCorrupt,
-			)
-		}
-		if at == hole {
-			return shape, hole, true, nil
-		}
-		streamRaw = streamRaw[stream.encoded:]
+	if _, admitted := compactStreamAtHole(entry.streamRaw, v.dict, hole); !admitted {
+		return 0, 0, false, fmt.Errorf(
+			"%w: scalar replacement stream", ErrCommonPrimaryLeafCorrupt,
+		)
 	}
-	return 0, 0, false, nil
+	return shape, hole, true, nil
 }
 
 // compactIntegerStream is a codec proof for the representations emitted from

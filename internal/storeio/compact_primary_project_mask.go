@@ -68,17 +68,6 @@ type maskShapeTemplate struct {
 	valid       bool
 }
 
-type maskShapeState struct {
-	tplIdx    int
-	maxHole   int
-	hasVCC1   bool
-	streams   []compactStreamView
-	vccRefs   [vccMaxRefHoles]compactStreamView
-	streamOk  bool
-	lastRank  int
-	lastCount int
-}
-
 // MaskProjectScratch owns all reusable buffers and per-shape template caches
 // for ExtractMaskColumnsInto. Safe for repeated zero-alloc calls across leaves
 // and queries on a single goroutine; never retains page-cache slices after
@@ -113,8 +102,6 @@ type MaskProjectScratch struct {
 	cols []CompactPointValue
 	// Scratch used while resolving projKeys against a cached shape template.
 	tmpKey [CommonPrimaryLeafMaxKeyBytes]byte
-	// Temporary per-leaf shape ordinal counters for sparse multi-shape leaves.
-	shapeCursor [64]int
 	// The number of the leaf's rows before each waiting row.
 	waitingAt []int
 	// Reusable dictionary-entry decode cache for compactStreamDictionary columns.
@@ -663,18 +650,7 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 						packedAt = st.packedDeltaOffset()
 						uvAt = st.uvarintDeltaOffset()
 						isCross = hasVCC1 && (st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD)
-						plainStr = false
-						if st.kind == compactStreamPrefixInt && st.dictCount == 2 {
-							p, pOK := st.dictionaryEntry(0)
-							sf, sOK := st.dictionaryEntry(1)
-							plainStr = pOK && sOK && isPlainJSONStringParts(p, nil, sf)
-						} else if st.kind == compactStreamAlphabet && st.dictCount == 3 && len(st.dictDir) >= 4 {
-							alphaEnd := int(binary.LittleEndian.Uint16(st.dictDir))
-							prefEnd := int(binary.LittleEndian.Uint16(st.dictDir[2:]))
-							if alphaEnd > 0 && prefEnd >= alphaEnd && prefEnd <= len(st.dictData) {
-								plainStr = isPlainJSONStringParts(st.dictData[alphaEnd:prefEnd], st.dictData[:alphaEnd], st.dictData[prefEnd:])
-							}
-						}
+						plainStr = isPlainJSONStreamParts(st)
 					}
 				}
 			}
@@ -713,31 +689,7 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 						val, ok = decodeMaskDirectHoleVCC1(*sst, sh, rank, ord, &sc.shapeVCCRefs[s], &sc.valueBuf, sc.KeepRaw)
 					} else if sst.kind == compactStreamDictionary {
 						id := int(compactReadBits(sst.data, coord*int(sst.width), int(sst.width)))
-						if id >= 0 && id < 64 && dictSeen&(uint64(1)<<uint(id)) != 0 {
-							val = sc.dictVals[id]
-							ok = true
-						} else {
-							var raw []byte
-							raw, ok = sst.dictionaryEntry(id)
-							if ok {
-								val, ok = parseCompactPointScalar(raw, sc.KeepRaw)
-								if ok && (val.Kind == CompactPointString || val.Kind == CompactPointRaw) {
-									start := len(sc.valueBuf)
-									sc.valueBuf = append(sc.valueBuf, raw...)
-									copied := sc.valueBuf[start:]
-									val.Raw = copied
-									if val.Kind == CompactPointString {
-										val.Text = copied[1 : len(copied)-1]
-									}
-								} else if ok {
-									val.Raw = nil
-								}
-								if ok && id >= 0 && id < 64 {
-									sc.dictVals[id] = val
-									dictSeen |= uint64(1) << uint(id)
-								}
-							}
-						}
+						val, ok = sc.decodeDictCached(sst, id, &dictSeen)
 					} else {
 						val, ok = decodeMaskDirectHole(*sst, coord, &sc.valueBuf, sc.KeepRaw)
 					}
@@ -823,31 +775,7 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 					}
 				} else if st.kind == compactStreamDictionary {
 					id := int(compactReadBits(st.data, coord*int(st.width), int(st.width)))
-					if id >= 0 && id < 64 && dictSeen&(uint64(1)<<uint(id)) != 0 {
-						val = sc.dictVals[id]
-						ok = true
-					} else {
-						var raw []byte
-						raw, ok = st.dictionaryEntry(id)
-						if ok {
-							val, ok = parseCompactPointScalar(raw, sc.KeepRaw)
-							if ok && (val.Kind == CompactPointString || val.Kind == CompactPointRaw) {
-								start := len(sc.valueBuf)
-								sc.valueBuf = append(sc.valueBuf, raw...)
-								copied := sc.valueBuf[start:]
-								val.Raw = copied
-								if val.Kind == CompactPointString {
-									val.Text = copied[1 : len(copied)-1]
-								}
-							} else if ok {
-								val.Raw = nil
-							}
-							if ok && id >= 0 && id < 64 {
-								sc.dictVals[id] = val
-								dictSeen |= uint64(1) << uint(id)
-							}
-						}
-					}
+					val, ok = sc.decodeDictCached(st, id, &dictSeen)
 				} else if st.kind == compactStreamFOR {
 					if len(st.data) >= 8 {
 						base := int64(binary.LittleEndian.Uint64(st.data))
@@ -1569,6 +1497,52 @@ func uvarintDeltaIntegerSeq(
 	return value, block, steps, value, cursor, true
 }
 
+func (sc *MaskProjectScratch) decodeDictCached(st *compactStreamView, id int, seen *uint64) (CompactPointValue, bool) {
+	if id >= 0 && id < 64 && *seen&(uint64(1)<<uint(id)) != 0 {
+		return sc.dictVals[id], true
+	}
+	raw, ok := st.dictionaryEntry(id)
+	if !ok {
+		return CompactPointValue{}, false
+	}
+	val, ok := parseCompactPointScalar(raw, sc.KeepRaw)
+	if !ok {
+		return CompactPointValue{}, false
+	}
+	if val.Kind == CompactPointString || val.Kind == CompactPointRaw {
+		start := len(sc.valueBuf)
+		sc.valueBuf = append(sc.valueBuf, raw...)
+		copied := sc.valueBuf[start:]
+		val.Raw = copied
+		if val.Kind == CompactPointString {
+			val.Text = copied[1 : len(copied)-1]
+		}
+	} else {
+		val.Raw = nil
+	}
+	if id >= 0 && id < 64 {
+		sc.dictVals[id] = val
+		*seen |= uint64(1) << uint(id)
+	}
+	return val, true
+}
+
+func isPlainJSONStreamParts(st *compactStreamView) bool {
+	if st.kind == compactStreamPrefixInt && st.dictCount == 2 {
+		p, pOK := st.dictionaryEntry(0)
+		sf, sOK := st.dictionaryEntry(1)
+		return pOK && sOK && isPlainJSONStringParts(p, nil, sf)
+	}
+	if st.kind == compactStreamAlphabet && st.dictCount == 3 && len(st.dictDir) >= 4 {
+		alphaEnd := int(binary.LittleEndian.Uint16(st.dictDir))
+		prefEnd := int(binary.LittleEndian.Uint16(st.dictDir[2:]))
+		if alphaEnd > 0 && prefEnd >= alphaEnd && prefEnd <= len(st.dictData) {
+			return isPlainJSONStringParts(st.dictData[alphaEnd:prefEnd], st.dictData[:alphaEnd], st.dictData[prefEnd:])
+		}
+	}
+	return false
+}
+
 func isPlainJSONStringParts(prefix, alphabet, suffix []byte) bool {
 	if len(prefix) == 0 || prefix[0] != '"' || len(suffix) == 0 || suffix[len(suffix)-1] != '"' {
 		return false
@@ -1700,32 +1674,9 @@ func (sc *MaskProjectScratch) decodeSingleShapeDirectColumn(
 					id = int(compactReadBits(dictData, bitPos, width))
 				}
 			}
-			if id >= 0 && id < 64 && seen&(uint64(1)<<uint(id)) != 0 {
-				cols[ri] = sc.dictVals[id]
-				continue
-			}
-			raw, ok := st.dictionaryEntry(id)
+			val, ok := sc.decodeDictCached(st, id, &seen)
 			if !ok {
 				return false
-			}
-			val, ok := parseCompactPointScalar(raw, sc.KeepRaw)
-			if !ok {
-				return false
-			}
-			if val.Kind == CompactPointString || val.Kind == CompactPointRaw {
-				start := len(sc.valueBuf)
-				sc.valueBuf = append(sc.valueBuf, raw...)
-				copied := sc.valueBuf[start:]
-				val.Raw = copied
-				if val.Kind == CompactPointString {
-					val.Text = copied[1 : len(copied)-1]
-				}
-			} else {
-				val.Raw = nil
-			}
-			if id >= 0 && id < 64 {
-				sc.dictVals[id] = val
-				seen |= uint64(1) << uint(id)
 			}
 			cols[ri] = val
 		}
@@ -1781,14 +1732,7 @@ func (sc *MaskProjectScratch) decodeSingleShapeDirectColumn(
 	case compactStreamAlphabet:
 		ti := sc.shapeTplIdx[shape]
 		if ti < maxMaskCachedShapes {
-			plainStr := false
-			if st.dictCount == 3 && len(st.dictDir) >= 4 {
-				alphaEnd := int(binary.LittleEndian.Uint16(st.dictDir))
-				prefEnd := int(binary.LittleEndian.Uint16(st.dictDir[2:]))
-				if alphaEnd > 0 && prefEnd >= alphaEnd && prefEnd <= len(st.dictData) {
-					plainStr = isPlainJSONStringParts(st.dictData[alphaEnd:prefEnd], st.dictData[:alphaEnd], st.dictData[prefEnd:])
-				}
-			}
+			plainStr := isPlainJSONStreamParts(st)
 			seq := &sc.seqState[ti]
 			primed := false
 			for ri, rank := range ranks {

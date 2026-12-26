@@ -248,14 +248,16 @@ func (s *compactPrimaryStampView) entry(i int) RowStamp {
 // validateEntries checks that dictionary entries are valid and strictly
 // ascending, the canonical order the writer emits.
 func (s *compactPrimaryStampView) validateEntries() bool {
+	var prev RowStamp
 	for i := 0; i < s.entries; i++ {
 		stamp := s.entry(i)
 		if stamp.IsZero() || !stamp.valid() {
 			return false
 		}
-		if i > 0 && compareRowStamps(s.entry(i-1), stamp) >= 0 {
+		if i > 0 && compareRowStamps(prev, stamp) >= 0 {
 			return false
 		}
+		prev = stamp
 	}
 	return true
 }
