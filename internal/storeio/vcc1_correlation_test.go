@@ -5,6 +5,7 @@ import (
 	"compress/flate"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -268,6 +269,64 @@ func TestVCC1FuncDepParityAndExceptions(t *testing.T) {
 	var tmp FuncDepView
 	if err := OpenVFD1Into(bad, &tmp); !errors.Is(err, ErrVCC1Corrupt) {
 		t.Fatalf("vfd bad crc: %v", err)
+	}
+}
+
+func TestBuildFuncDepEdgeCases(t *testing.T) {
+	// 1. All NULL colB (cardB == 0) with valid and NULL colA.
+	codesA := []uint32{0, 1, VFDNullCode, 0}
+	valsB := [][]byte{nil, nil, nil, nil}
+	validB := []bool{false, false, false, false}
+	raw, err := BuildFuncDepInto(nil, codesA, 2, valsB, validB, 5)
+	if err != nil {
+		t.Fatalf("all-null BuildFuncDepInto: %v", err)
+	}
+	var fd FuncDepView
+	if err := OpenVFD1Into(raw, &fd); err != nil {
+		t.Fatalf("all-null OpenVFD1Into: %v", err)
+	}
+	if fd.CardB() != 0 || fd.ExceptionCount() != 0 {
+		t.Fatalf("all-null got cardB=%d exc=%d", fd.CardB(), fd.ExceptionCount())
+	}
+
+	// 2. Single unique non-null value (cardB == 1), pure FD fast path.
+	raw, err = BuildFuncDepInto(nil, []uint32{0, 1, 2, 0}, 4, [][]byte{[]byte("USD"), []byte("USD"), []byte("USD"), []byte("USD")}, nil, 5)
+	if err != nil {
+		t.Fatalf("single-val BuildFuncDepInto: %v", err)
+	}
+	if err := OpenVFD1Into(raw, &fd); err != nil {
+		t.Fatalf("single-val OpenVFD1Into: %v", err)
+	}
+	if fd.CardB() != 1 || fd.MappedCode(3) != VFDNullCode || fd.MappedCode(0) != 0 || fd.ExceptionCount() != 0 {
+		t.Fatalf("single-val unexpected: cardB=%d m0=%d m3=%d exc=%d", fd.CardB(), fd.MappedCode(0), fd.MappedCode(3), fd.ExceptionCount())
+	}
+
+	// 3. Conflict tie-breaking: smallest sorted dictB code wins, and HT growth (>64 unique).
+	const uniqueCount = 80
+	cA := make([]uint32, 0, uniqueCount*2)
+	vB := make([][]byte, 0, uniqueCount*2)
+	for i := range uniqueCount {
+		s := []byte(fmt.Sprintf("val-%03d", i))
+		cA = append(cA, uint32(i), uint32(i))
+		vB = append(vB, s, s)
+	}
+	// Introduce exact 1-vs-1 tie on ca=0 between "val-000" (code 0) and "val-079" (code 79).
+	vB[1] = []byte("val-079")
+	raw, err = BuildFuncDepInto(nil, cA, uniqueCount, vB, nil, 5)
+	if err != nil {
+		t.Fatalf("ht-grow tie BuildFuncDepInto: %v", err)
+	}
+	if err := OpenVFD1Into(raw, &fd); err != nil {
+		t.Fatalf("ht-grow tie OpenVFD1Into: %v", err)
+	}
+	if fd.CardB() != uniqueCount {
+		t.Fatalf("ht-grow cardB=%d want %d", fd.CardB(), uniqueCount)
+	}
+	if fd.MappedCode(0) != 0 {
+		t.Fatalf("tie-break mapped code=%d want 0", fd.MappedCode(0))
+	}
+	if fd.ExceptionCount() != 1 {
+		t.Fatalf("tie-break exc=%d want 1", fd.ExceptionCount())
 	}
 }
 

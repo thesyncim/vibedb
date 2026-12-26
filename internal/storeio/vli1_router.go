@@ -319,7 +319,7 @@ func vli1SearchFloor(keys []uint64, m *vli1Model, window uint64) (int, bool) {
 				} else {
 					idx := pred - 1
 					if idx < 0 {
-						return 0, true
+						return 0, false
 					}
 					return idx, keys[idx] == window
 				}

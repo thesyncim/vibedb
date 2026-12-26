@@ -21,11 +21,13 @@ func OpenCascadeInto(src []byte, dst *CascadeView) error {
 	if flags&^cscFlagNulls != 0 {
 		return ErrSotaCascadeCorrupt
 	}
-	rows := int(binary.LittleEndian.Uint32(src[8:]))
-	bodyLen := int(binary.LittleEndian.Uint32(src[12:]))
-	if rows < 0 || bodyLen < 1 || cscHdrLen+bodyLen+cscCRCLen != len(src) {
+	rowsU := binary.LittleEndian.Uint32(src[8:])
+	bodyLenU := binary.LittleEndian.Uint32(src[12:])
+	if bodyLenU < 1 || uint64(cscHdrLen)+uint64(bodyLenU)+uint64(cscCRCLen) != uint64(len(src)) || uint64(rowsU) > uint64(^uint(0)>>1) {
 		return ErrSotaCascadeCorrupt
 	}
+	rows := int(rowsU)
+	bodyLen := int(bodyLenU)
 	wantCRC := binary.LittleEndian.Uint32(src[cscHdrLen+bodyLen:])
 	if crc32.Checksum(src[:cscHdrLen+bodyLen], cascadeCRCTable) != wantCRC {
 		return ErrSotaCascadeCorrupt
@@ -100,7 +102,7 @@ func validateCascadeNode(src []byte, colType CascadeType, rows, depth int) ([]by
 		}
 		return body[8:], nil
 	case CascadeUncompressedInt:
-		if colType != CascadeTypeInt64 || len(body) < rows*8 {
+		if colType != CascadeTypeInt64 || uint64(rows)*8 > uint64(len(body)) {
 			return nil, ErrSotaCascadeCorrupt
 		}
 		return body[rows*8:], nil
@@ -112,11 +114,11 @@ func validateCascadeNode(src []byte, colType CascadeType, rows, depth int) ([]by
 		if w > 64 {
 			return nil, ErrSotaCascadeCorrupt
 		}
-		need := cascadePackedBytes(rows, int(w))
-		if len(body)-9 < need {
+		need64 := (uint64(rows)*uint64(w) + 7) >> 3
+		if uint64(len(body)-9) < need64 {
 			return nil, ErrSotaCascadeCorrupt
 		}
-		return body[9+need:], nil
+		return body[9+int(need64):], nil
 	case CascadeDeltaFOR:
 		if colType != CascadeTypeInt64 || rows < 1 || len(body) < 17 {
 			return nil, ErrSotaCascadeCorrupt
@@ -125,11 +127,11 @@ func validateCascadeNode(src []byte, colType CascadeType, rows, depth int) ([]by
 		if w > 64 {
 			return nil, ErrSotaCascadeCorrupt
 		}
-		need := cascadePackedBytes(rows-1, int(w))
-		if len(body)-17 < need {
+		need64 := (uint64(rows-1)*uint64(w) + 7) >> 3
+		if uint64(len(body)-17) < need64 {
 			return nil, ErrSotaCascadeCorrupt
 		}
-		return body[17+need:], nil
+		return body[17+int(need64):], nil
 	case CascadeRLE:
 		if len(body) < 4 {
 			return nil, ErrSotaCascadeCorrupt
@@ -212,10 +214,11 @@ func validateCascadeNode(src []byte, colType CascadeType, rows, depth int) ([]by
 		if err != nil {
 			return nil, err
 		}
-		needExc := excN * 12
-		if len(afterMants) < needExc {
+		needExc64 := uint64(excN) * 12
+		if uint64(len(afterMants)) < needExc64 {
 			return nil, ErrSotaCascadeCorrupt
 		}
+		needExc := int(needExc64)
 		var prev uint32
 		for i := range excN {
 			pos := binary.LittleEndian.Uint32(afterMants[i*12:])
@@ -239,7 +242,7 @@ func validateCascadeNode(src []byte, colType CascadeType, rows, depth int) ([]by
 		}
 		return body[4+fl:], nil
 	case CascadeUncompressedBytes:
-		if colType != CascadeTypeBytes || len(body) < (rows+1)*4 {
+		if colType != CascadeTypeBytes || uint64(rows+1)*4 > uint64(len(body)) {
 			return nil, ErrSotaCascadeCorrupt
 		}
 		prev := uint32(0)
@@ -254,7 +257,7 @@ func validateCascadeNode(src []byte, colType CascadeType, rows, depth int) ([]by
 			prev = off
 		}
 		dataStart := (rows + 1) * 4
-		if len(body)-dataStart < int(prev) {
+		if uint64(len(body)-dataStart) < uint64(prev) {
 			return nil, ErrSotaCascadeCorrupt
 		}
 		return body[dataStart+int(prev):], nil
@@ -317,13 +320,17 @@ func walkCascadeInt(node []byte, rows int, fn func(i int, v int64) bool) error {
 	case CascadeRLE:
 		rc := int(binary.LittleEndian.Uint32(body))
 		valNode := body[4:]
-		valLen := cascadeNodeLen(valNode, CascadeTypeInt64, rc)
+		valLen := cascadeNodeLenFast(valNode, CascadeTypeInt64, rc)
 		lenNode := valNode[valLen:]
 		rowIdx := 0
-		// Decode run values & lengths sequentially via stack-bounded chunks.
-		var vals, lens []int64
-		vals, _ = decodeCascadeIntNodeInto(nil, valNode[:valLen], rc, nil)
-		lens, _ = decodeCascadeIntNodeInto(nil, lenNode, rc, nil)
+		vals, err := decodeCascadeIntNodeInto(nil, valNode[:valLen], rc, nil)
+		if err != nil {
+			return err
+		}
+		lens, err := decodeCascadeIntNodeInto(nil, lenNode, rc, nil)
+		if err != nil {
+			return err
+		}
 		for r := range rc {
 			v := vals[r]
 			rl := int(lens[r])
@@ -338,27 +345,21 @@ func walkCascadeInt(node []byte, rows int, fn func(i int, v int64) bool) error {
 	case CascadeDict:
 		dc := int(binary.LittleEndian.Uint32(body))
 		dNode := body[4:]
-		dLen := cascadeNodeLen(dNode, CascadeTypeInt64, dc)
+		dLen := cascadeNodeLenFast(dNode, CascadeTypeInt64, dc)
 		cNode := dNode[dLen:]
-		dict, _ := decodeCascadeIntNodeInto(nil, dNode[:dLen], dc, nil)
+		dict, err := decodeCascadeIntNodeInto(nil, dNode[:dLen], dc, nil)
+		if err != nil {
+			return err
+		}
 		rowIdx := 0
-		_ = walkCascadeInt(cNode, rows, func(_ int, code int64) bool {
+		return walkCascadeInt(cNode, rows, func(_ int, code int64) bool {
 			ok := fn(rowIdx, dict[code])
 			rowIdx++
 			return ok
 		})
-		return nil
 	default:
 		return ErrSotaCascadeCorrupt
 	}
-}
-
-func cascadeNodeLen(src []byte, colType CascadeType, rows int) int {
-	rest, err := validateCascadeNode(src, colType, rows, 0)
-	if err != nil {
-		return len(src)
-	}
-	return len(src) - len(rest)
 }
 
 func cascadeNodeLenFast(src []byte, colType CascadeType, rows int) int {

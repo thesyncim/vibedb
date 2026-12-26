@@ -3,6 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"hash/crc32"
+	"math"
 )
 
 // DecodeRANSInto validates and decodes a VRA1 frame into dst[:0], returning the
@@ -30,7 +31,7 @@ func DecodeRANSInto(dst, frame []byte, maxOrigLen int, sc *RANSScratch) ([]byte,
 
 	mode := RANSMode(frame[4])
 	origLenU := binary.LittleEndian.Uint32(frame[6:10])
-	if maxOrigLen > 0 && uint64(origLenU) > uint64(maxOrigLen) {
+	if (maxOrigLen > 0 && uint64(origLenU) > uint64(maxOrigLen)) || uint64(origLenU) > uint64(math.MaxInt) {
 		return dst[:0], mode, ErrRANSInputLimit
 	}
 	origLen := int(origLenU)
@@ -141,12 +142,13 @@ func decodeRANSStream(dst, payload []byte, sc *RANSScratch) error {
 		return ErrRANSCorrupt
 	}
 
-	streamCount := int(binary.LittleEndian.Uint32(payload[off : off+4]))
+	streamCountU := binary.LittleEndian.Uint32(payload[off : off+4])
 	off += 4
-	streamBytes := streamCount * 2
-	if len(payload)-off != streamBytes {
+	streamBytes64 := uint64(streamCountU) * 2
+	if streamBytes64 != uint64(len(payload)-off) {
 		return ErrRANSCorrupt
 	}
+	streamBytes := int(streamBytes64)
 	stream := payload[off:]
 	pos := 0
 	n := len(dst)

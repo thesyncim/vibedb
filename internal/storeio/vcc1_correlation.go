@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"math/bits"
 	"slices"
 )
@@ -180,10 +181,13 @@ func vccSelectPFORBitWidth(vals []uint64, baseU uint64, maxExc int) (bestBW, max
 // vccValidateExcRows verifies that count exception entries of stride bytes
 // begin with strictly ascending u32 rowIDs < rows.
 func vccValidateExcRows(excRaw []byte, count, rows, stride int) bool {
+	if rows < 0 {
+		return false
+	}
 	var prevID uint32
 	for i := range count {
 		id := binary.LittleEndian.Uint32(excRaw[i*stride : i*stride+4])
-		if int(id) >= rows || (i > 0 && id <= prevID) {
+		if uint64(id) >= uint64(rows) || (i > 0 && id <= prevID) {
 			return false
 		}
 		prevID = id
@@ -298,10 +302,11 @@ func BuildCrossDeltaInto(
 	flags := uint8(0)
 	if len(nullIDs) > 0 {
 		var err error
-		nullVRP, err = BuildVRP1Into(nil, nullIDs, &sc.rp)
+		sc.baseRaw, err = BuildVRP1Into(sc.baseRaw[:0], nullIDs, &sc.rp)
 		if err != nil {
 			return dst, err
 		}
+		nullVRP = sc.baseRaw
 		flags |= vcdFlagHasNullB
 	}
 
@@ -844,41 +849,88 @@ func BuildFuncDepInto(
 	if cardA < 0 {
 		return dst, errors.New("storeio: BuildFuncDepInto negative cardA")
 	}
+	if uint64(n) >= uint64(VFDNullCode) || uint64(cardA) > math.MaxUint32 {
+		return dst, errors.New("storeio: BuildFuncDepInto dimension overflow")
+	}
 
 	allNonNullB := len(validB) == 0
-	// Build sorted unique dictionary for colB.
-	dictMap := make(map[string]uint32)
-	uniqueB := make([][]byte, 0, min(n, 32))
-	for i, s := range valsB {
-		if !allNonNullB && !validB[i] {
-			continue
-		}
-		if _, ok := dictMap[string(s)]; ok {
-			continue
-		}
-		cp := make([]byte, len(s))
-		copy(cp, s)
-		dictMap[string(cp)] = 0
-		uniqueB = append(uniqueB, cp)
-	}
-	slices.SortFunc(uniqueB, bytes.Compare)
-	dataBLen := 0
-	for id, s := range uniqueB {
-		dictMap[string(s)] = uint32(id)
-		dataBLen += len(s)
-	}
+	// Build unique dictionary for colB using a dynamically grown flat
+	// open-addressed index table (no map[string], no per-entry byte copies).
+	ht := make([]uint32, 64)
+	mask := uint64(len(ht) - 1)
+	uniqueIdx := make([]uint32, 0, min(n, 32))
 	codesB := make([]uint32, n)
+	var dataBLen64 uint64
 	for i, s := range valsB {
 		if !allNonNullB && !validB[i] {
 			codesB[i] = VFDNullCode
 			continue
 		}
-		codesB[i] = dictMap[string(s)]
+		h := cascadeFNV1a(s)
+		slot := h & mask
+		for {
+			entry := ht[slot]
+			if entry == 0 {
+				rawID := uint32(len(uniqueIdx))
+				dataBLen64 += uint64(len(s))
+				if dataBLen64 > math.MaxUint32 {
+					return dst, errors.New("storeio: BuildFuncDepInto dictB overflow")
+				}
+				uniqueIdx = append(uniqueIdx, uint32(i))
+				codesB[i] = rawID
+				ht[slot] = rawID + 1
+				if len(uniqueIdx)*2 >= len(ht) {
+					newHT := make([]uint32, len(ht)*2)
+					newMask := uint64(len(newHT) - 1)
+					for k, rowIdx := range uniqueIdx {
+						ns := cascadeFNV1a(valsB[rowIdx]) & newMask
+						for newHT[ns] != 0 {
+							ns = (ns + 1) & newMask
+						}
+						newHT[ns] = uint32(k) + 1
+					}
+					ht = newHT
+					mask = newMask
+				}
+				break
+			}
+			rawID := entry - 1
+			if bytes.Equal(valsB[uniqueIdx[rawID]], s) {
+				codesB[i] = rawID
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+	cardB := len(uniqueIdx)
+	var perm []uint32
+	if cardB > 1 {
+		perm = make([]uint32, cardB)
+		for i := range perm {
+			perm[i] = uint32(i)
+		}
+		slices.SortFunc(perm, func(a, b uint32) int {
+			return bytes.Compare(valsB[uniqueIdx[a]], valsB[uniqueIdx[b]])
+		})
+		invPerm := make([]uint32, cardB)
+		for sortedID, rawID := range perm {
+			invPerm[rawID] = uint32(sortedID)
+		}
+		for i, cb := range codesB {
+			if cb != VFDNullCode {
+				codesB[i] = invPerm[cb]
+			}
+		}
 	}
 
-	// Find exact majority codeB for each codeA (excluding NULL colA rows, which
-	// are treated as exceptions if they occur).
-	freq := make([]map[uint32]int, cardA)
+	// Find exact majority codeB for each codeA using a pure-FD single-pass
+	// fast path and a flat sorted (codeA, codeB) fallback on conflicts (zero maps).
+	unseen := uint32(cardB) // strictly distinct from 0..cardB-1 and VFDNullCode
+	fdMap := make([]uint32, cardA)
+	for ca := range fdMap {
+		fdMap[ca] = unseen
+	}
+	hasConflict := false
 	for i := range n {
 		ca := codesA[i]
 		if ca == VFDNullCode {
@@ -887,26 +939,50 @@ func BuildFuncDepInto(
 		if int(ca) >= cardA {
 			return dst, errors.New("storeio: BuildFuncDepInto codeA >= cardA")
 		}
-		if freq[ca] == nil {
-			freq[ca] = make(map[uint32]int, 2)
+		cb := codesB[i]
+		cur := fdMap[ca]
+		if cur == unseen {
+			fdMap[ca] = cb
+		} else if cur != cb {
+			hasConflict = true
 		}
-		freq[ca][codesB[i]]++
 	}
-	fdMap := make([]uint32, cardA)
-	for ca := range cardA {
-		bestCode := VFDNullCode
-		bestCnt := -1
-		for cb, cnt := range freq[ca] {
-			if cnt > bestCnt || (cnt == bestCnt && cb < bestCode) {
-				bestCnt = cnt
-				bestCode = cb
+	if hasConflict {
+		pairs := make([]uint64, 0, n)
+		for i := range n {
+			ca := codesA[i]
+			if ca != VFDNullCode {
+				pairs = append(pairs, uint64(ca)<<32|uint64(codesB[i]))
 			}
 		}
-		fdMap[ca] = bestCode
+		slices.Sort(pairs)
+		for i := 0; i < len(pairs); {
+			ca := uint32(pairs[i] >> 32)
+			bestCode := VFDNullCode
+			bestCnt := 0
+			for i < len(pairs) && uint32(pairs[i]>>32) == ca {
+				cb := uint32(pairs[i])
+				j := i + 1
+				for j < len(pairs) && pairs[j] == pairs[i] {
+					j++
+				}
+				if cnt := j - i; cnt > bestCnt {
+					bestCnt = cnt
+					bestCode = cb
+				}
+				i = j
+			}
+			fdMap[ca] = bestCode
+		}
+	}
+	for ca, cb := range fdMap {
+		if cb == unseen {
+			fdMap[ca] = VFDNullCode
+		}
 	}
 
 	// Collect exceptions (including rows where colA is NULL and colB is non-null or vice-versa).
-	excMax := n * maxExcPct / 100
+	excMax := int(min(uint64(n)*uint64(maxExcPct)/100, uint64(n)))
 	var excRows []uint32
 	var excCodes []uint32
 	for i := range n {
@@ -925,7 +1001,6 @@ func BuildFuncDepInto(
 	}
 
 	start := len(dst)
-	cardB := len(uniqueB)
 	var hdr [vfdHdrLen]byte
 	hdr[0], hdr[1], hdr[2], hdr[3] = vfdMagic0, vfdMagic1, vfdMagic2, vfdMagic3
 	hdr[4] = vfdVer
@@ -933,7 +1008,7 @@ func BuildFuncDepInto(
 	binary.LittleEndian.PutUint32(hdr[12:16], uint32(cardA))
 	binary.LittleEndian.PutUint32(hdr[16:20], uint32(cardB))
 	binary.LittleEndian.PutUint32(hdr[20:24], uint32(len(excRows)))
-	binary.LittleEndian.PutUint32(hdr[24:28], uint32(dataBLen))
+	binary.LittleEndian.PutUint32(hdr[24:28], uint32(dataBLen64))
 	dst = append(dst, hdr[:]...)
 
 	for _, c := range fdMap {
@@ -941,12 +1016,18 @@ func BuildFuncDepInto(
 	}
 	off := uint32(0)
 	dst = binary.LittleEndian.AppendUint32(dst, off)
-	for _, s := range uniqueB {
-		off += uint32(len(s))
+	if cardB == 1 {
+		off += uint32(len(valsB[uniqueIdx[0]]))
 		dst = binary.LittleEndian.AppendUint32(dst, off)
-	}
-	for _, s := range uniqueB {
-		dst = append(dst, s...)
+		dst = append(dst, valsB[uniqueIdx[0]]...)
+	} else {
+		for _, rawID := range perm {
+			off += uint32(len(valsB[uniqueIdx[rawID]]))
+			dst = binary.LittleEndian.AppendUint32(dst, off)
+		}
+		for _, rawID := range perm {
+			dst = append(dst, valsB[uniqueIdx[rawID]]...)
+		}
 	}
 	for i := range excRows {
 		dst = binary.LittleEndian.AppendUint32(dst, excRows[i])

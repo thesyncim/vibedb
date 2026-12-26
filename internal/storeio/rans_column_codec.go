@@ -6,7 +6,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
-	"math/bits"
 )
 
 const (
@@ -90,18 +89,10 @@ func EncodeRANSInto(dst, src []byte, sc *RANSScratch) ([]byte, RANSMode, error) 
 	}
 
 	// Fast uniform/constant check.
-	first := src[0]
-	allSame := true
-	for i := 1; i < n; i++ {
-		if src[i] != first {
-			allSame = false
-			break
-		}
-	}
-	if allSame {
+	if isUniformBytes(src) {
 		base := len(dst)
 		out := appendRANSHeader(dst, RANSModeConst, uint32(n))
-		out = append(out, first)
+		out = append(out, src[0])
 		return appendRANSCRC(out, out[base:]), RANSModeConst, nil
 	}
 
@@ -130,10 +121,7 @@ func EncodeRANSInto(dst, src []byte, sc *RANSScratch) ([]byte, RANSMode, error) 
 	work := sc.work[:n]
 
 	// Candidate 2: order-1 byte delta + rANS.
-	work[0] = src[0]
-	for i := 1; i < n; i++ {
-		work[i] = src[i] - src[i-1]
-	}
+	fillRANSDelta(work, src)
 	if cand, ok := tryEncodeRANSMode(sc.cand[:0], work, RANSModeDeltaRANS, n, sc); ok {
 		sc.cand = cand
 		if len(cand) < bestLen {
@@ -144,10 +132,7 @@ func EncodeRANSInto(dst, src []byte, sc *RANSScratch) ([]byte, RANSMode, error) 
 	}
 
 	// Candidate 3: order-1 byte XOR + rANS.
-	work[0] = src[0]
-	for i := 1; i < n; i++ {
-		work[i] = src[i] ^ src[i-1]
-	}
+	fillRANSXor(work, src)
 	if cand, ok := tryEncodeRANSMode(sc.cand[:0], work, RANSModeXorRANS, n, sc); ok {
 		sc.cand = cand
 		if len(cand) < bestLen {
@@ -177,18 +162,12 @@ func EncodeRANSModeInto(dst, src []byte, mode RANSMode, sc *RANSScratch) ([]byte
 	case RANSModeRaw:
 		return appendRANSRaw(dst, src), nil
 	case RANSModeConst:
-		if n == 0 {
+		if n == 0 || !isUniformBytes(src) {
 			return dst, ErrRANSCorrupt
-		}
-		first := src[0]
-		for i := 1; i < n; i++ {
-			if src[i] != first {
-				return dst, ErrRANSCorrupt
-			}
 		}
 		base := len(dst)
 		out := appendRANSHeader(dst, RANSModeConst, uint32(n))
-		out = append(out, first)
+		out = append(out, src[0])
 		return appendRANSCRC(out, out[base:]), nil
 	case RANSModeRANS:
 		out, ok := tryEncodeRANSMode(dst, src, RANSModeRANS, n, sc)
@@ -201,12 +180,7 @@ func EncodeRANSModeInto(dst, src []byte, mode RANSMode, sc *RANSScratch) ([]byte
 			sc.work = make([]byte, n)
 		}
 		work := sc.work[:n]
-		if n > 0 {
-			work[0] = src[0]
-			for i := 1; i < n; i++ {
-				work[i] = src[i] - src[i-1]
-			}
-		}
+		fillRANSDelta(work, src)
 		out, ok := tryEncodeRANSMode(dst, work, RANSModeDeltaRANS, n, sc)
 		if !ok {
 			return appendRANSRaw(dst, src), nil
@@ -217,12 +191,7 @@ func EncodeRANSModeInto(dst, src []byte, mode RANSMode, sc *RANSScratch) ([]byte
 			sc.work = make([]byte, n)
 		}
 		work := sc.work[:n]
-		if n > 0 {
-			work[0] = src[0]
-			for i := 1; i < n; i++ {
-				work[i] = src[i] ^ src[i-1]
-			}
-		}
+		fillRANSXor(work, src)
 		out, ok := tryEncodeRANSMode(dst, work, RANSModeXorRANS, n, sc)
 		if !ok {
 			return appendRANSRaw(dst, src), nil
@@ -230,6 +199,39 @@ func EncodeRANSModeInto(dst, src []byte, mode RANSMode, sc *RANSScratch) ([]byte
 		return out, nil
 	default:
 		return dst, ErrRANSCorrupt
+	}
+}
+
+func isUniformBytes(src []byte) bool {
+	if len(src) == 0 {
+		return false
+	}
+	first := src[0]
+	for i := 1; i < len(src); i++ {
+		if src[i] != first {
+			return false
+		}
+	}
+	return true
+}
+
+func fillRANSDelta(dst, src []byte) {
+	if len(src) == 0 {
+		return
+	}
+	dst[0] = src[0]
+	for i := 1; i < len(src); i++ {
+		dst[i] = src[i] - src[i-1]
+	}
+}
+
+func fillRANSXor(dst, src []byte) {
+	if len(src) == 0 {
+		return
+	}
+	dst[0] = src[0]
+	for i := 1; i < len(src); i++ {
+		dst[i] = src[i] ^ src[i-1]
 	}
 }
 
@@ -415,6 +417,5 @@ func normalizeRANSFreqs(
 		cumFreq[s] = cum
 		cum += freqs[s]
 	}
-	_ = bits.OnesCount32(0)
 	return numSyms
 }
