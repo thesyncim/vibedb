@@ -53,6 +53,9 @@ func (f *triggerVMFrame) ExecMutation(_ context.Context, i int, locals []sqlfunc
 	defer clear(args)
 	defer clear(f.strings[:len(args)])
 	for j, n := range op.Order {
+		if n <= 0 || n > len(locals) {
+			return errTriggerShape
+		}
 		v := &locals[n-1]
 		switch v.Kind {
 		case sqlfunc.KindNull:

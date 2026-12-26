@@ -571,8 +571,8 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 		if col == nil || bytes.Equal(val.Src, jsonNullBytes) {
 			continue
 		}
-		if col.kind == typedText && val.Src[0] == '"' ||
-			col.kind == typedBool && (val.Src[0] == 't' || val.Src[0] == 'f') {
+		if len(val.Src) > 0 && (col.kind == typedText && val.Src[0] == '"' ||
+			col.kind == typedBool && (val.Src[0] == 't' || val.Src[0] == 'f')) {
 			continue
 		}
 		if col.kind == typedBool {
@@ -588,11 +588,16 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 			continue
 		}
 		if col.kind >= typedInt2 {
-			assign := assignInteger
+			var (
+				out     []byte
+				changed bool
+				err     error
+			)
 			if col.kind == typedFloat8 {
-				assign = assignFloat
+				out, changed, err = assignFloat(col, val.Src, &val, textScratch[:0], outScratch[:0])
+			} else {
+				out, changed, err = assignInteger(col, val.Src, &val, textScratch[:0], outScratch[:0])
 			}
-			out, changed, err := assign(col, val.Src, &val, textScratch[:0], outScratch[:0])
 			if err != nil {
 				releasePooledJSONIndex(poolBuf)
 				releaseCoerceTypedScratch(scratch)
@@ -754,7 +759,7 @@ func canonicalVector(col *typedColumn, src []byte, vec []float32, dst []byte) ([
 	text := src
 	isString := len(src) > 0 && src[0] == '"'
 	if isString {
-		if bytes.IndexByte(src[1:len(src)-1], '\\') >= 0 {
+		if len(src) < 2 || src[len(src)-1] != '"' || bytes.IndexByte(src[1:len(src)-1], '\\') >= 0 {
 			return nil, false, typedSyntaxError(col)
 		}
 		text = src[1 : len(src)-1]

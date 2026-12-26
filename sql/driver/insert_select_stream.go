@@ -525,22 +525,14 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 		}
 	}
 	var document []byte
-	if len(s.plan.fields) > 0 {
-		s.rowDoc = s.plan.appendRow(s.rowDoc[:0], cursor, limits.MaxDocumentBytes)
-		document = s.rowDoc
-	} else {
-		cell := cursor.Cell(0)
-		if cell.Kind() != query.TypeJSON {
-			return &query.InsertSelectShapeError{
-				Pos: insertSelectOutputPosition(s.insert), Columns: 1,
-				Type: cell.Kind(), Row: s.row,
-			}
-		}
-		document = cell.Payload()
+	var err error
+	document, s.rowDoc, err = s.plan.rowDocument(s.insert, cursor, s.rowDoc, s.row, limits.MaxDocumentBytes)
+	if err != nil {
+		return err
 	}
 	row := s.row
 	s.row++
-	document, err := applyColumnDefaultsAndIdentity(
+	document, err = applyColumnDefaultsAndIdentity(
 		document, s.meta, limits.MaxDocumentBytes, s.insert.Overriding, c.exprEnv(),
 	)
 	if err != nil {
