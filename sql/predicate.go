@@ -165,12 +165,51 @@ func (p *Parser) finishParenScalarOperand(ctx exprContext, inner *Expr, openPos 
 	return p.parseScalarCondition(ctx, inner.ScalarLeft, openPos)
 }
 
+func (p *Parser) newScalarTruth(left *ScalarExpr, negated bool, pos int) *Expr {
+	node := p.exprs.one()
+	*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: left, Negated: negated, Pos: pos}
+	return node
+}
+
+func (p *Parser) finishPathLeaf(ctx exprContext, agg AggKind, path *PathExpr, pos int) (*Expr, error) {
+	if scalarContinues(p.tok) {
+		return p.parseScalarCondition(ctx, p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos}), pos)
+	}
+	if p.atBooleanTruthTerminator() {
+		return p.newScalarTruth(p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos}), false, pos), nil
+	}
+	return p.parseLeafTail(ctx, agg, path, pos)
+}
+
+func (p *Parser) finishPathCompareRight(
+	ctx exprContext,
+	agg AggKind,
+	path, right *PathExpr,
+	op CmpOp,
+	operatorPos, pos int,
+) (*Expr, error) {
+	if scalarContinues(p.tok) {
+		rightScalar, err := p.continueScalarExpression(
+			p.scalarFromColumn(ResultColumn{Path: right, Pos: right.Pos}),
+			scalarContextForPredicate(ctx),
+		)
+		if err != nil {
+			return nil, err
+		}
+		return p.compareWithScalarRight(op, agg, path, rightScalar, operatorPos, pos), nil
+	}
+	e := p.exprs.one()
+	*e = Expr{
+		Kind: ExprCompare, Op: op, Agg: agg, Column: -1,
+		Path: path, RightPath: right, Value: Operand{Pos: operatorPos}, Pos: pos,
+	}
+	return e, nil
+}
+
 func (p *Parser) finishScalarFuncPrimary(ctx exprContext, left *ScalarExpr, pos int) (*Expr, error) {
 	if left.Kind == ScalarPath && !scalarContinues(p.tok) {
 		if p.atBooleanTruthTerminator() {
-			node := p.exprs.one()
-			*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: left, Pos: pos}
-			return node, nil
+			return p.newScalarTruth(left, false, pos), nil
 		}
 		return p.parseLeafTail(ctx, AggNone, left.Path, pos)
 	}
@@ -219,17 +258,7 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 				return p.parseRowValueComparison(ctx, firstPath, openPos)
 			}
 			// Not a row value: finish this leaf predicate and any AND/OR tail inside (...).
-			var firstExpr *Expr
-			if scalarContinues(p.tok) {
-				col := ResultColumn{Path: firstPath, Pos: firstPos}
-				firstExpr, err = p.parseScalarCondition(ctx, p.scalarFromColumn(col), firstPos)
-			} else if p.atBooleanTruthTerminator() {
-				node := p.exprs.one()
-				*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: p.scalarFromColumn(ResultColumn{Path: firstPath, Pos: firstPos}), Pos: firstPos}
-				firstExpr = node
-			} else {
-				firstExpr, err = p.parseLeafTail(ctx, AggNone, firstPath, firstPos)
-			}
+			firstExpr, err := p.finishPathLeaf(ctx, AggNone, firstPath, firstPos)
 			if err != nil {
 				return nil, err
 			}
@@ -392,20 +421,7 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 			path = p2
 		}
 	}
-	if scalarContinues(p.tok) {
-		column := ResultColumn{Agg: agg, Path: path, Pos: leafPos}
-		return p.parseScalarCondition(ctx, p.scalarFromColumn(column), leafPos)
-	}
-	if p.atBooleanTruthTerminator() {
-		node := p.exprs.one()
-		*node = Expr{
-			Kind: ExprScalarTruth, Column: -1,
-			ScalarLeft: p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: leafPos}),
-			Pos:        leafPos,
-		}
-		return node, nil
-	}
-	return p.parseLeafTail(ctx, agg, path, leafPos)
+	return p.finishPathLeaf(ctx, agg, path, leafPos)
 }
 
 // markDistinct makes every condition that a leaf over an aggregate of path
@@ -459,20 +475,7 @@ func (p *Parser) parseTypedHeadPrimary(ctx exprContext) (*Expr, error) {
 	if err := p.rejectQualifiedTypedStringPath(head, path); err != nil {
 		return nil, err
 	}
-	if scalarContinues(p.tok) {
-		column := ResultColumn{Path: path, Pos: leafPos}
-		return p.parseScalarCondition(ctx, p.scalarFromColumn(column), leafPos)
-	}
-	if p.atBooleanTruthTerminator() {
-		node := p.exprs.one()
-		*node = Expr{
-			Kind: ExprScalarTruth, Column: -1,
-			ScalarLeft: p.scalarFromColumn(ResultColumn{Path: path, Pos: leafPos}),
-			Pos:        leafPos,
-		}
-		return node, nil
-	}
-	return p.parseLeafTail(ctx, AggNone, path, leafPos)
+	return p.finishPathLeaf(ctx, AggNone, path, leafPos)
 }
 
 func scalarContextForPredicate(ctx exprContext) scalarExprContext {
@@ -512,12 +515,7 @@ func (p *Parser) parseScalarCondition(
 			}
 			return node, nil
 		}
-		node := p.exprs.one()
-		*node = Expr{
-			Kind: ExprScalarTruth, Column: -1,
-			ScalarLeft: left, Pos: pos,
-		}
-		return node, nil
+		return p.newScalarTruth(left, false, pos), nil
 	}
 	if p.acceptKeyword(kwIs) {
 		negated := p.acceptKeyword(kwNot)
@@ -531,11 +529,7 @@ func (p *Parser) parseScalarCondition(
 		}
 		if tokenTextEqual(p.tok, "UNKNOWN") {
 			p.advance()
-			e := p.exprs.one()
-			*e = Expr{Kind: ExprScalarIsNull, Negated: negated, Column: -1, ScalarLeft: left, Pos: pos}
-			return e, nil
-		}
-		if !p.acceptKeyword(kwNull) {
+		} else if !p.acceptKeyword(kwNull) {
 			return nil, p.errHere("a computed scalar supports IS [NOT] NULL; IS MISSING applies only to a stored path")
 		}
 		node := p.exprs.one()
@@ -546,10 +540,10 @@ func (p *Parser) parseScalarCondition(
 		return node, nil
 	}
 	if p.tok.kind == tokOverlaps {
-		return p.parseOverlapsTail(ctx, left, pos)
+		return p.parseScalarBinaryTruthTail(ctx, left, pos, ScalarOverlaps)
 	}
 	if p.tok.kind == tokTSMatch {
-		return p.parseTSMatchTail(ctx, left, pos)
+		return p.parseScalarBinaryTruthTail(ctx, left, pos, ScalarTSMatch)
 	}
 	if isRegexOp(p.tok.kind) {
 		return p.parseRegexTail(scalarCtx, left, pos)
@@ -605,9 +599,7 @@ func (p *Parser) parseLeafTail(
 	pos int,
 ) (*Expr, error) {
 	if predicateTruthTerminator(p.tok) || p.atBooleanTruthTerminator() {
-		node := p.exprs.one()
-		*node = Expr{Kind: ExprScalarTruth, Column: -1, Pos: pos, ScalarLeft: p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos})}
-		return node, nil
+		return p.newScalarTruth(p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos}), false, pos), nil
 	}
 	if p.acceptKeyword(kwIs) {
 		return p.parseIsTail(ctx, agg, path, pos)
@@ -642,13 +634,13 @@ func (p *Parser) parseLeafTail(
 		if agg != AggNone {
 			return nil, p.errHere("&& does not apply to an aggregate result")
 		}
-		return p.parseOverlapsTail(ctx, p.scalarFromColumn(ResultColumn{Path: path, Pos: pos}), pos)
+		return p.parseScalarBinaryTruthTail(ctx, p.scalarFromColumn(ResultColumn{Path: path, Pos: pos}), pos, ScalarOverlaps)
 	}
 	if p.tok.kind == tokTSMatch {
 		if agg != AggNone {
 			return nil, p.errHere("@@ does not apply to an aggregate result")
 		}
-		return p.parseTSMatchTail(ctx, p.scalarFromColumn(ResultColumn{Path: path, Pos: pos}), pos)
+		return p.parseScalarBinaryTruthTail(ctx, p.scalarFromColumn(ResultColumn{Path: path, Pos: pos}), pos, ScalarTSMatch)
 	}
 	if p.tok.kind == tokMatch {
 		return p.parseMatchTail(agg, path, pos, negated)
@@ -757,22 +749,7 @@ func (p *Parser) parseLeafTail(
 		if !pathComparison {
 			return nil, p.errHere("expected a literal or '?' on the right side of the comparison")
 		}
-		if scalarContinues(p.tok) {
-			rightScalar, err := p.continueScalarExpression(
-				p.scalarFromColumn(ResultColumn{Path: right, Pos: right.Pos}),
-				scalarContextForPredicate(ctx),
-			)
-			if err != nil {
-				return nil, err
-			}
-			return p.compareWithScalarRight(op, agg, path, rightScalar, operatorPos, pos), nil
-		}
-		e := p.exprs.one()
-		*e = Expr{
-			Kind: ExprCompare, Op: op, Agg: agg, Column: -1,
-			Path: path, RightPath: right, Value: Operand{Pos: operatorPos}, Pos: pos,
-		}
-		return e, nil
+		return p.finishPathCompareRight(ctx, agg, path, right, op, operatorPos, pos)
 	}
 	// kwScore rides the nameable-word lane: SCORE is a relevance function
 	// only with '(', so a bare score is a field reference exactly like an
@@ -785,22 +762,7 @@ func (p *Parser) parseLeafTail(
 		if err != nil {
 			return nil, err
 		}
-		if scalarContinues(p.tok) {
-			rightScalar, err := p.continueScalarExpression(
-				p.scalarFromColumn(ResultColumn{Path: right, Pos: right.Pos}),
-				scalarContextForPredicate(ctx),
-			)
-			if err != nil {
-				return nil, err
-			}
-			return p.compareWithScalarRight(op, agg, path, rightScalar, operatorPos, pos), nil
-		}
-		e := p.exprs.one()
-		*e = Expr{
-			Kind: ExprCompare, Op: op, Agg: agg, Column: -1,
-			Path: path, RightPath: right, Value: Operand{Pos: operatorPos}, Pos: pos,
-		}
-		return e, nil
+		return p.finishPathCompareRight(ctx, agg, path, right, op, operatorPos, pos)
 	}
 	if p.tok.kind == tokLParen {
 		peek := p.lx

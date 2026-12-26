@@ -229,9 +229,7 @@ func (p *Parser) continueSelectPredicate(
 			if leftScalar == nil {
 				leftScalar = p.scalarFromColumn(leftCol)
 			}
-			node := p.exprs.one()
-			*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: leftScalar, Pos: pos}
-			first = node
+			first = p.newScalarTruth(leftScalar, false, pos)
 		}
 	} else if leftScalar == nil {
 		first, err = p.parseLeafTail(ctxWhere, leftCol.Agg, leftCol.Path, pos)
@@ -1012,12 +1010,7 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 			return node, nil
 		}
 		path, err := p.continuePath(head, ctx == scalarSelect)
-		if err != nil {
-			return nil, p.normalizeUpdateScalarPrimaryError(ctx, pos, err)
-		}
-		node := p.newScalar(ScalarPath, path.Pos)
-		node.Path = path
-		return node, nil
+		return p.newScalarPath(ctx, pos, path, err)
 	}
 	if target, supported, known := scalarTypedStringHead(p.tok); known {
 		head := p.tok
@@ -1043,9 +1036,7 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 		if err := p.rejectQualifiedTypedStringPath(head, path); err != nil {
 			return nil, err
 		}
-		node := p.newScalar(ScalarPath, path.Pos)
-		node.Path = path
-		return node, nil
+		return p.newScalarPath(ctx, pos, path, nil)
 	}
 	if p.atKeyword(kwExists) {
 		if peek := p.lx; peek.next().kind == tokLParen {
@@ -1142,12 +1133,7 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 			return node, nil
 		}
 		path, err := p.continuePath(head, false)
-		if err != nil {
-			return nil, p.normalizeUpdateScalarPrimaryError(ctx, pos, err)
-		}
-		node := p.newScalar(ScalarPath, path.Pos)
-		node.Path = path
-		return node, nil
+		return p.newScalarPath(ctx, pos, path, err)
 	}
 	switch agg, head, state := p.tryAggregate(); state {
 	case aggCall:
@@ -1169,21 +1155,20 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 		return node, nil
 	case aggHeadOnly:
 		path, err := p.continuePath(head, false)
-		if err != nil {
-			return nil, p.normalizeUpdateScalarPrimaryError(ctx, pos, err)
-		}
-		node := p.newScalar(ScalarPath, path.Pos)
-		node.Path = path
-		return node, nil
+		return p.newScalarPath(ctx, pos, path, err)
 	default:
 		path, err := p.parsePath(false)
-		if err != nil {
-			return nil, p.normalizeUpdateScalarPrimaryError(ctx, pos, err)
-		}
-		node := p.newScalar(ScalarPath, path.Pos)
-		node.Path = path
-		return node, nil
+		return p.newScalarPath(ctx, pos, path, err)
 	}
+}
+
+func (p *Parser) newScalarPath(ctx scalarExprContext, pos int, path *PathExpr, err error) (*ScalarExpr, error) {
+	if err != nil {
+		return nil, p.normalizeUpdateScalarPrimaryError(ctx, pos, err)
+	}
+	node := p.newScalar(ScalarPath, path.Pos)
+	node.Path = path
+	return node, nil
 }
 
 func scalarQueryExpressionStarts(tok token) bool {
