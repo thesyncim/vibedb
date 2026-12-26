@@ -142,10 +142,16 @@ type IndexTermLeafMatch struct {
 // IndexTermLeafIterator streams distinct exact terms in canonical order. Key
 // borrows iterator-owned scratch and is valid until the next Next call.
 type IndexTermLeafIterator struct {
-	leaf IndexTermLeafView
-	next uint16
-	end  uint16
-	key  [IndexTermMaxKeyBytes]byte
+	leaf        IndexTermLeafView
+	next        uint16
+	end         uint16
+	prevLen     uint16
+	densePrefix uint16
+	denseMidLen uint16
+	denseRadix  uint8
+	haveKey     bool
+	denseBitmap bool
+	key         [IndexTermMaxKeyBytes]byte
 }
 
 // IndexTermLeafPostingIterator streams one exact term's tile postings.
@@ -1092,11 +1098,72 @@ func (it *IndexTermLeafIterator) Next() (
 		return nil, IndexTermLeafMatch{}, false
 	}
 	index := int(it.next)
+	if it.leaf.descriptorAt == 0 {
+		if !it.haveKey {
+			key, ok = it.leaf.reconstructKey(index, it.key[:0])
+			if !ok {
+				return nil, IndexTermLeafMatch{}, false
+			}
+			it.haveKey = true
+			it.prevLen = uint16(len(key))
+			it.densePrefix = binary.LittleEndian.Uint16(it.leaf.encoded[10:])
+			it.denseMidLen = binary.LittleEndian.Uint16(it.leaf.encoded[12:])
+			it.denseRadix = it.leaf.encoded[22]
+			it.denseBitmap = it.leaf.encoded[23] != 0
+		} else {
+			if it.denseRadix == 0 {
+				copy(it.key[it.densePrefix:], it.leaf.denseMiddle(index))
+			} else {
+				start := indexTermLeafHeaderBytes + int(it.prevLen)
+				ordinal := uint32(index)
+				if it.denseBitmap {
+					ordinal = denseSelect(it.leaf.encoded[start+int(it.denseRadix):it.leaf.postingAt], index)
+				}
+				x := binary.LittleEndian.Uint32(it.leaf.encoded[24:]) + ordinal
+				radix := uint32(it.denseRadix)
+				for i := int(it.densePrefix) + int(it.denseMidLen) - 1; i >= int(it.densePrefix); i-- {
+					it.key[i] = it.leaf.encoded[start+int(x%radix)]
+					x /= radix
+				}
+			}
+			key = it.key[:it.prevLen]
+		}
+		it.next++
+		return key, IndexTermLeafMatch{leaf: it.leaf, first: uint16(index), count: 1}, true
+	}
+	if it.haveKey && index%IndexTermLeafRestartInterval != 0 {
+		record := it.leaf.descriptor(index)
+		suffixAt := int(binary.LittleEndian.Uint16(record[0:2]))
+		keyLength := int(binary.LittleEndian.Uint16(record[4:6]))
+		shared := int(binary.LittleEndian.Uint16(record[6:8]))
+		suffixLength := int(binary.LittleEndian.Uint16(record[8:10]))
+		if shared > int(it.prevLen) || shared+suffixLength != keyLength || keyLength > len(it.key) {
+			return nil, IndexTermLeafMatch{}, false
+		}
+		keys := it.leaf.encoded[int(it.leaf.keyAt):]
+		copy(it.key[shared:keyLength], keys[suffixAt:suffixAt+suffixLength])
+		key = it.key[:keyLength]
+		it.prevLen = uint16(keyLength)
+		match = IndexTermLeafMatch{
+			leaf:  it.leaf,
+			first: binary.LittleEndian.Uint16(record[2:4]),
+			count: binary.LittleEndian.Uint16(record[10:12]),
+		}
+		it.next++
+		return key, match, true
+	}
 	key, ok = it.leaf.reconstructKey(index, it.key[:0])
 	if !ok {
 		return nil, IndexTermLeafMatch{}, false
 	}
-	match = it.leaf.matchAt(index)
+	it.haveKey = true
+	it.prevLen = uint16(len(key))
+	record := it.leaf.descriptor(index)
+	match = IndexTermLeafMatch{
+		leaf:  it.leaf,
+		first: binary.LittleEndian.Uint16(record[2:4]),
+		count: binary.LittleEndian.Uint16(record[10:12]),
+	}
 	it.next++
 	return key, match, true
 }
@@ -1105,18 +1172,43 @@ func (m IndexTermLeafMatch) Len() int { return int(m.count) }
 
 func (m IndexTermLeafMatch) Iterator() IndexTermLeafPostingIterator {
 	if m.leaf.flags != 0 || m.leaf.descriptorAt == 0 {
-		block, position, ok := m.leaf.globalDirectElementAt(int(m.first))
-		if ok {
+		return m.iteratorDirect()
+	}
+	return IndexTermLeafPostingIterator{
+		leaf: m.leaf, position: int(m.leaf.postingAt) + int(m.first),
+		remaining: m.count,
+	}
+}
+
+func (m IndexTermLeafMatch) iteratorDirect() IndexTermLeafPostingIterator {
+	v := m.leaf
+	idx := int(m.first)
+	if v.descriptorAt == 0 {
+		if idx >= 0 && idx < int(v.termCount) {
+			pos := v.densePosition(idx)
 			return IndexTermLeafPostingIterator{
-				leaf: m.leaf, position: position, remaining: 1,
-				sequenceKind: block.kind, sequenceTile: block.base,
-				sequenceChunk: block.chunk, sequenceRow: block.row,
-				sequenceMask: block.mask,
+				leaf: v, remaining: 1,
+				sequenceKind: indexTermLeafDirect1SameRow,
+				sequenceTile: uint32(pos >> 6),
+				sequenceRow:  uint16(pos & 63),
+			}
+		}
+	} else if idx >= 0 && idx < int(v.termCount) {
+		if kind := indexTermLeafGlobalDirectKind(v.flags); kind != indexTermLeafNoDirectBlock {
+			position := int(v.globalPayloadAt)
+			if kind != indexTermLeafDirect1SameRow && kind != indexTermLeafDirectN1SameMask {
+				position += idx * int(v.globalStride)
+			}
+			return IndexTermLeafPostingIterator{
+				leaf: v, position: position, remaining: 1,
+				sequenceKind: kind, sequenceTile: v.globalBase + uint32(idx),
+				sequenceChunk: v.globalChunk, sequenceRow: v.globalRow,
+				sequenceMask: v.globalMask,
 			}
 		}
 	}
 	return IndexTermLeafPostingIterator{
-		leaf: m.leaf, position: int(m.leaf.postingAt) + int(m.first),
+		leaf: v, position: int(v.postingAt) + idx,
 		remaining: m.count,
 	}
 }
@@ -1125,18 +1217,43 @@ func (m IndexTermLeafMatch) Iterator() IndexTermLeafPostingIterator {
 // masks rather than posting metadata.
 func (m IndexTermLeafMatch) MaskIterator() IndexTermLeafAggregateIterator {
 	if m.leaf.flags != 0 || m.leaf.descriptorAt == 0 {
-		block, position, ok := m.leaf.globalDirectElementAt(int(m.first))
-		if ok {
+		return m.maskIteratorDirect()
+	}
+	return IndexTermLeafAggregateIterator{
+		leaf: m.leaf, position: int(m.leaf.postingAt) + int(m.first),
+		remaining: m.count,
+	}
+}
+
+func (m IndexTermLeafMatch) maskIteratorDirect() IndexTermLeafAggregateIterator {
+	v := m.leaf
+	idx := int(m.first)
+	if v.descriptorAt == 0 {
+		if idx >= 0 && idx < int(v.termCount) {
+			pos := v.densePosition(idx)
 			return IndexTermLeafAggregateIterator{
-				leaf: m.leaf, position: position, remaining: 1,
-				sequenceKind: block.kind, sequenceTile: block.base,
-				sequenceChunk: block.chunk, sequenceRow: block.row,
-				sequenceMask: block.mask,
+				leaf: v, remaining: 1,
+				sequenceKind: indexTermLeafDirect1SameRow,
+				sequenceTile: uint32(pos >> 6),
+				sequenceRow:  uint16(pos & 63),
+			}
+		}
+	} else if idx >= 0 && idx < int(v.termCount) {
+		if kind := indexTermLeafGlobalDirectKind(v.flags); kind != indexTermLeafNoDirectBlock {
+			position := int(v.globalPayloadAt)
+			if kind != indexTermLeafDirect1SameRow && kind != indexTermLeafDirectN1SameMask {
+				position += idx * int(v.globalStride)
+			}
+			return IndexTermLeafAggregateIterator{
+				leaf: v, position: position, remaining: 1,
+				sequenceKind: kind, sequenceTile: v.globalBase + uint32(idx),
+				sequenceChunk: v.globalChunk, sequenceRow: v.globalRow,
+				sequenceMask: v.globalMask,
 			}
 		}
 	}
 	return IndexTermLeafAggregateIterator{
-		leaf: m.leaf, position: int(m.leaf.postingAt) + int(m.first),
+		leaf: v, position: int(v.postingAt) + idx,
 		remaining: m.count,
 	}
 }
@@ -1367,6 +1484,15 @@ func (it *IndexTermLeafAggregateIterator) Next() (
 ) {
 	if it == nil {
 		return 0, TermPostingMask{}, false
+	}
+	if it.sequenceKind == indexTermLeafDirect1SameRow && it.remaining != 0 {
+		tile := it.sequenceTile
+		it.sequenceTile++
+		it.remaining--
+		row := int(it.sequenceRow)
+		return tile, TermPostingMask{
+			Chunk: uint8(row >> 6), Bits: uint64(1) << uint(row&63),
+		}, true
 	}
 	if it.pendingAt < len(it.pending) {
 		record := it.pending[it.pendingAt:]

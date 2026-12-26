@@ -1836,33 +1836,36 @@ func appendJoinKeyOrdered(dst []byte, k query.JoinKeyValue, remaining int) ([]by
 	}
 	switch k.Kind {
 	case query.TypeBool:
-		if remaining < 1 {
-			return dst, false
-		}
 		out, ok := orderedkey.AppendBool(dst, k.Bool, orderedkey.Ascending)
 		return out, ok
 	case query.TypeString:
-		raw := byteview.Bytes(k.String)
-		size, ok := orderedkey.StringEncodedSize(raw)
-		if !ok || size > remaining {
-			return dst, false
+		// Each byte expands to at most 2 bytes plus 3 bytes of tag/terminator.
+		// Pre-check exact size only when the worst-case bound could exceed remaining.
+		if remaining < 3 || len(k.String) > (remaining-3)/2 {
+			size, ok := orderedkey.StringEncodedSize(byteview.Bytes(k.String))
+			if !ok || size > remaining {
+				return dst, false
+			}
 		}
-		out, ok := orderedkey.AppendString(dst, raw, orderedkey.Ascending)
-		return out, ok
+		return orderedkey.AppendStringString(dst, k.String, orderedkey.Ascending)
 	case query.TypeNumber:
-		var numBuf [32]byte
-		var num []byte
 		if k.IsInt {
-			num = strconv.AppendInt(numBuf[:0], k.Int64, 10)
-		} else {
-			num = k.Number
+			if remaining >= 15 {
+				return orderedkey.AppendInt64Ascending(dst, k.Int64), true
+			}
+			var encBuf [16]byte
+			enc := orderedkey.AppendInt64Ascending(encBuf[:0], k.Int64)
+			if len(enc) > remaining {
+				return dst, false
+			}
+			return append(dst, enc...), true
 		}
+		num := k.Number
 		size, ok := orderedkey.NumberEncodedSize(num)
 		if !ok || size > remaining {
 			return dst, false
 		}
-		out, ok := orderedkey.AppendNumber(dst, num, orderedkey.Ascending)
-		return out, ok
+		return orderedkey.AppendNumber(dst, num, orderedkey.Ascending)
 	default:
 		return dst, false
 	}

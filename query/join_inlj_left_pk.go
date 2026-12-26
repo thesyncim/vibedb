@@ -157,6 +157,14 @@ type inljFused3WayLeftPKState struct {
 	order     []leftPKOrderedRow
 	cAt       []int32 // the row's place in cVals, or -1
 
+	// Reusable projection/output key buffers to avoid per-run heap growth.
+	aProjKeysBuf []string
+	bProjKeysBuf []string
+	cProjKeysBuf [1]string
+	aOutKeysBuf  []string
+	bOutKeysBuf  []string
+	cOutKeysBuf  []string
+
 	bBatch BatchJoinKeyProber
 	cBatch BatchJoinKeyProber
 	cancel *CancelFlag
@@ -1092,8 +1100,8 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 		return Source{}, false, nil
 	}
 
-	aProjKeys := plan.aProjKeys[:0]
-	bProjKeys := plan.bProjKeys[:0]
+	aProjKeys := fs.aProjKeysBuf[:0]
+	bProjKeys := fs.bProjKeysBuf[:0]
 	for i := range plan.aFastPredCount {
 		var col int
 		aProjKeys, col, ok = addUniqueKey(aProjKeys, plan.aFastPreds[i].key)
@@ -1234,13 +1242,19 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 			return Source{}, false, nil
 		}
 	}
+	fs.cProjKeysBuf[0] = cColKey
 	plan.aProjKeys = aProjKeys
 	plan.bProjKeys = bProjKeys
-	plan.cProjKeys = []string{cColKey}
+	plan.cProjKeys = fs.cProjKeysBuf[:]
+	fs.aProjKeysBuf = aProjKeys
+	fs.bProjKeysBuf = bProjKeys
 
-	aOut, okAO := collectOperandProjectedKeys(owner, j, -1, aOpIdx)
-	bOut, okBO := collectOperandProjectedKeys(owner, j, -1, bOpIdx)
-	cOut, okCO := collectOperandProjectedKeys(owner, j, -1, cOpIdx)
+	aOut, okAO := collectLeftPKOperandKeys(owner, j, aOpIdx, fs.aOutKeysBuf[:0])
+	bOut, okBO := collectLeftPKOperandKeys(owner, j, bOpIdx, fs.bOutKeysBuf[:0])
+	cOut, okCO := collectLeftPKOperandKeys(owner, j, cOpIdx, fs.cOutKeysBuf[:0])
+	fs.aOutKeysBuf = aOut
+	fs.bOutKeysBuf = bOut
+	fs.cOutKeysBuf = cOut
 	if !okAO || !okBO || !okCO || len(aOut) > MaxProjectedJoinFields ||
 		len(bOut) > MaxProjectedJoinFields || len(cOut) > MaxProjectedJoinFields {
 		return Source{}, false, nil
@@ -1390,7 +1404,7 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 				case TypeNumber:
 					valsBuf[i] = JoinProjectedValue{Kind: TypeNumber, Int64: kv.Int64}
 				case TypeString:
-					valsBuf[i] = JoinProjectedValue{Kind: TypeString, Text: []byte(kv.String)}
+					valsBuf[i] = JoinProjectedValue{Kind: TypeString, Text: byteview.Bytes(kv.String)}
 				case TypeBool:
 					valsBuf[i] = JoinProjectedValue{Kind: TypeBool, Bool: kv.Bool}
 				default:
@@ -1476,4 +1490,130 @@ func heapValToProjected(hv inljLeftPKHeapVal, text []byte) JoinProjectedValue {
 	default:
 		return JoinProjectedValue{Kind: TypeNull}
 	}
+}
+
+type leftPKKeyCollector struct {
+	opIdx int
+	keys  []string
+}
+
+func (c *leftPKKeyCollector) addKey(p *sqlast.PathExpr) bool {
+	if p == nil {
+		return true
+	}
+	if p.MergedUsing != 0 {
+		return false
+	}
+	if p.Source != c.opIdx {
+		return true
+	}
+	if len(p.Segments) != 1 || p.Segments[0].IsIndex || p.Segments[0].Key == "" {
+		return false
+	}
+	name := p.Segments[0].Key
+	for _, k := range c.keys {
+		if k == name {
+			return true
+		}
+	}
+	c.keys = append(c.keys, name)
+	return len(c.keys) <= MaxProjectedJoinFields
+}
+
+func (c *leftPKKeyCollector) walkScalar(sc *sqlast.ScalarExpr) bool {
+	if sc == nil {
+		return true
+	}
+	if sc.Subquery() != nil {
+		return false
+	}
+	if !c.addKey(sc.Path) || !c.walkScalar(sc.Left) || !c.walkScalar(sc.Right) || !c.walkScalar(sc.Else) {
+		return false
+	}
+	for i := range sc.Whens {
+		if !c.walkScalar(sc.Whens[i].Match) || !c.walkScalar(sc.Whens[i].Result) || !c.walkExpr(sc.Whens[i].Predicate) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *leftPKKeyCollector) walkExpr(e *sqlast.Expr) bool {
+	if e == nil {
+		return true
+	}
+	if e.Subquery != nil {
+		return false
+	}
+	if !c.addKey(e.Path) || !c.addKey(e.RightPath) || !c.walkScalar(e.ScalarLeft) || !c.walkScalar(e.ScalarRight) {
+		return false
+	}
+	for _, k := range e.Kids {
+		if !c.walkExpr(k) {
+			return false
+		}
+	}
+	return true
+}
+
+// collectLeftPKOperandKeys mirrors collectOperandProjectedKeys(..., stageIdx=-1)
+// while reusing dst to avoid per-execution slice allocations.
+func collectLeftPKOperandKeys(
+	owner *Statement,
+	j *statementRelationJoin,
+	opIdx int,
+	dst []string,
+) ([]string, bool) {
+	if owner == nil || owner.tree == nil || j == nil {
+		return dst, false
+	}
+	tree := owner.tree
+	if tree.Set != nil || owner.window() != nil || owner.distinctOn != nil || owner.extAgg != nil {
+		return dst, false
+	}
+	c := leftPKKeyCollector{opIdx: opIdx, keys: dst[:0]}
+	for i := range tree.Columns {
+		col := &tree.Columns[i]
+		if col.Window != nil || col.AggFilter != nil || len(col.AggOrder) > 0 {
+			return c.keys, false
+		}
+		if !c.addKey(col.Path) || !c.walkScalar(col.Scalar) {
+			return c.keys, false
+		}
+	}
+	if !c.walkExpr(tree.Where) || !c.walkExpr(tree.Having) {
+		return c.keys, false
+	}
+	for _, g := range tree.GroupBy {
+		if !c.addKey(g) {
+			return c.keys, false
+		}
+	}
+	for i := range tree.OrderBy {
+		if !c.addKey(tree.OrderBy[i].Path) || !c.walkScalar(tree.OrderBy[i].Scalar) {
+			return c.keys, false
+		}
+	}
+	reordered := j.execPlan != nil && len(j.execPlan.stages) > 0
+	for s := range j.stages {
+		st := &j.stages[s]
+		if reordered && s < len(j.execPlan.stages) {
+			st = &j.execPlan.stages[s]
+		}
+		if len(st.using) > 0 {
+			return c.keys, false
+		}
+		if st.ref.On != nil {
+			for k := range st.ref.On.Keys {
+				if !c.addKey(st.ref.On.Keys[k].Left) || !c.addKey(st.ref.On.Keys[k].Right) {
+					return c.keys, false
+				}
+			}
+			if !c.walkExpr(st.ref.On.Expr) {
+				return c.keys, false
+			}
+		}
+	}
+	slices.Sort(c.keys)
+	return c.keys, true
 }

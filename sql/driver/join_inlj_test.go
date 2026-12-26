@@ -1,13 +1,19 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	stdsql "database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/query"
 )
 
 func queryAllSessionRows(t *testing.T, ctx context.Context, p *Prepared, args ...any) []string {
@@ -460,5 +466,65 @@ func TestDriverINLJWarmPreparedAllocationGate(t *testing.T) {
 	// wrapper allocations, never scaling with table size or per-probe allocations.
 	if allocs > 2 {
 		t.Fatalf("warm 3-way PK INLJ Prepared.Query allocated %.2f times/op, want <= 2", allocs)
+	}
+}
+
+func TestAppendJoinKeyOrderedFastPaths(t *testing.T) {
+	intCases := []int64{
+		0, 1, -1, 42, -42, 1000, -1000,
+		1700000000000, -1700000000000,
+		math.MaxInt32, math.MinInt32,
+		math.MaxInt64, math.MinInt64,
+		math.MaxInt64 - 1, math.MinInt64 + 1,
+	}
+	for _, v := range intCases {
+		want, ok := orderedkey.AppendNumber(nil, strconv.AppendInt(nil, v, 10), orderedkey.Ascending)
+		if !ok {
+			t.Fatalf("orderedkey.AppendNumber failed for %d", v)
+		}
+		kv := query.JoinKeyValue{Kind: query.TypeNumber, IsInt: true, Int64: v}
+		got, ok := appendJoinKeyOrdered(nil, kv, 64)
+		if !ok || !bytes.Equal(got, want) {
+			t.Fatalf("int %d (rem=64): ok=%v got=%x want=%x", v, ok, got, want)
+		}
+		// Exact remaining boundary
+		got, ok = appendJoinKeyOrdered(nil, kv, len(want))
+		if !ok || !bytes.Equal(got, want) {
+			t.Fatalf("int %d (rem=%d): ok=%v got=%x want=%x", v, len(want), ok, got, want)
+		}
+		// One byte short must reject without appending
+		got, ok = appendJoinKeyOrdered(nil, kv, len(want)-1)
+		if ok || len(got) != 0 {
+			t.Fatalf("int %d (rem=%d): expected reject, got ok=%v len=%d", v, len(want)-1, ok, len(got))
+		}
+	}
+
+	strCases := []string{"", "a", "acct-00010", "ent-000020", "a\x00b", "\x00\x00", "héllo-🌍"}
+	for _, s := range strCases {
+		want, ok := orderedkey.AppendString(nil, []byte(s), orderedkey.Ascending)
+		if !ok {
+			t.Fatalf("orderedkey.AppendString failed for %q", s)
+		}
+		kv := query.JoinKeyValue{Kind: query.TypeString, String: s}
+		got, ok := appendJoinKeyOrdered(nil, kv, 64)
+		if !ok || !bytes.Equal(got, want) {
+			t.Fatalf("str %q (rem=64): ok=%v got=%x want=%x", s, ok, got, want)
+		}
+		got, ok = appendJoinKeyOrdered(nil, kv, len(want))
+		if !ok || !bytes.Equal(got, want) {
+			t.Fatalf("str %q (rem=%d): ok=%v got=%x want=%x", s, len(want), ok, got, want)
+		}
+		got, ok = appendJoinKeyOrdered(nil, kv, len(want)-1)
+		if ok || len(got) != 0 {
+			t.Fatalf("str %q (rem=%d): expected reject, got ok=%v len=%d", s, len(want)-1, ok, len(got))
+		}
+	}
+	// Invalid UTF-8 string must reject.
+	if got, ok := appendJoinKeyOrdered(nil, query.JoinKeyValue{Kind: query.TypeString, String: "\xff"}, 64); ok || len(got) != 0 {
+		t.Fatalf("invalid UTF-8: expected reject, got ok=%v len=%d", ok, len(got))
+	}
+	// Remaining == 2 with empty string must reject.
+	if got, ok := appendJoinKeyOrdered(nil, query.JoinKeyValue{Kind: query.TypeString, String: ""}, 2); ok || len(got) != 0 {
+		t.Fatalf("empty str rem=2: expected reject, got ok=%v len=%d", ok, len(got))
 	}
 }
