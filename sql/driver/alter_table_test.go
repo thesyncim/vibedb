@@ -173,7 +173,7 @@ func TestAlterTableAddColumnDuplicateAndIfNotExists(t *testing.T) {
 		t.Fatalf("original nullable declaration changed: %v", err)
 	}
 	if err := testRuntimeExec(
-		session, `INSERT INTO docs VALUES ('{"id":"wrong-kind","kind":3}')`, nil,
+		session, `INSERT INTO docs VALUES ('{"id":"wrong-kind","kind":[3]}')`, nil,
 	); err == nil {
 		t.Fatal("IF NOT EXISTS changed the existing column type")
 	}

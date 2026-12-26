@@ -150,6 +150,16 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 				f.SQLType = sota5ToUpperASCIIFast(strings.TrimSpace(vibesql.ClusterColumnSQLType(&col)))
 				hasTypedCols = true
 				include = true
+			} else if trimmedSQLType == "" {
+				// TEXT and BOOLEAN are declared by their JSON type alone.
+				switch col.Type &^ vibesql.TypeNull {
+				case vibesql.TypeString:
+					f.Types = uint16(store.SchemaString | store.SchemaNull)
+					hasTypedCols, include = true, true
+				case vibesql.TypeBool:
+					f.Types = uint16(store.SchemaBool | store.SchemaNull)
+					hasTypedCols, include = true, true
+				}
 			}
 			if include {
 				fields = append(fields, f)
@@ -362,7 +372,7 @@ func (c *ClusterTableConstraints) CoerceJSONColumns(document []byte, maxDocument
 }
 
 // HasTypedColumns reports whether the table declares at least one column
-// whose input PostgreSQL validates: date/time, interval, uuid, bytea, vector.
+// that an assigned value may have to be converted for.
 func (c *ClusterTableConstraints) HasTypedColumns() bool {
 	return c != nil && c.hasTypedCols
 }

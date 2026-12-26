@@ -112,10 +112,10 @@ func TestFlatInsertDirectPlanWithStoreSchema(t *testing.T) {
 	if string(got) != `{"grp":"none","id":"k1","qty":7}` {
 		t.Fatalf("got %s", got)
 	}
-	// Wrong type falls back cleanly and reports SchemaViolationError.
+	// A null key falls back cleanly and reports SchemaViolationError.
 	var badParser sqlast.Parser
 	var badStmt sqlast.Statement
-	if err := badParser.ParseStatement(&badStmt, `INSERT INTO checked (id, qty) VALUES (123, 7)`); err != nil {
+	if err := badParser.ParseStatement(&badStmt, `INSERT INTO checked (id, qty) VALUES (NULL, 7)`); err != nil {
 		t.Fatal(err)
 	}
 	enc = NewFlatInsertEncoder(&layout, badStmt.Insert, c)

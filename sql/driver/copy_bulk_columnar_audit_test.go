@@ -162,31 +162,37 @@ func TestWideColumnarCopyRollbackNoGoroutineLeak(t *testing.T) {
 	}
 	st.Close()
 
+	rollback := func() {
+		t.Helper()
+		if err := sess.Begin(ctx, TxOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		cw, ok, err := sess.BeginCopyBulk(ctx, "rb_wide", []string{"id", "s"})
+		if err != nil || !ok || cw == nil {
+			t.Fatalf("BeginCopyBulk: ok=%v err=%v", ok, err)
+		}
+		const blockRows = 65536
+		ids := make([]int64, blockRows)
+		ss := make([]string, blockRows)
+		for i := range blockRows {
+			ids[i] = int64(i + 1)
+			ss[i] = strings.Repeat("x", 8)
+		}
+		noNulls := make([]uint64, (blockRows+63)/64)
+		if err := cw.WriteBatch([]CopyColumnBatch{
+			{Kind: CopyColumnInt64, Ints: ids, Nulls: noNulls},
+			copyTestBytesCol(ss, func(int) bool { return false }),
+		}, blockRows); err != nil {
+			t.Fatalf("WriteBatch: %v", err)
+		}
+		if err := sess.Rollback(ctx); err != nil {
+			t.Fatalf("Rollback: %v", err)
+		}
+	}
+	// The first bulk write starts the store's own goroutines, which stay.
+	rollback()
 	baseG := runtime.NumGoroutine()
-	if err := sess.Begin(ctx, TxOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	cw, ok, err := sess.BeginCopyBulk(ctx, "rb_wide", []string{"id", "s"})
-	if err != nil || !ok || cw == nil {
-		t.Fatalf("BeginCopyBulk: ok=%v err=%v", ok, err)
-	}
-	const blockRows = 65536
-	ids := make([]int64, blockRows)
-	ss := make([]string, blockRows)
-	for i := range blockRows {
-		ids[i] = int64(i + 1)
-		ss[i] = strings.Repeat("x", 8)
-	}
-	noNulls := make([]uint64, (blockRows+63)/64)
-	if err := cw.WriteBatch([]CopyColumnBatch{
-		{Kind: CopyColumnInt64, Ints: ids, Nulls: noNulls},
-		copyTestBytesCol(ss, func(int) bool { return false }),
-	}, blockRows); err != nil {
-		t.Fatalf("WriteBatch: %v", err)
-	}
-	if err := sess.Rollback(ctx); err != nil {
-		t.Fatalf("Rollback: %v", err)
-	}
+	rollback()
 	deadline := time.Now().Add(2 * time.Second)
 	for runtime.NumGoroutine() > baseG && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
