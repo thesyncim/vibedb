@@ -92,9 +92,22 @@ func allocateArena(size int) ([]byte, error) {
 // releaseArena returns a pooled-eligible mapping to the bounded idle pool
 // after clearing every resident OS page via mincore (without faulting virgin
 // pages, preventing cross-table data leakage). Untracked slices, double
-// releases, oversized mappings, or slices when the pool is full fall straight
-// through to syscall.Munmap, preserving exact ArenaMappedBytes accounting.
+// releases, oversized mappings, or slices when the pool is full with an entry
+// of the same size fall straight through to syscall.Munmap, preserving exact
+// ArenaMappedBytes accounting.
 func releaseArena(arena []byte) error {
+	return releaseArenaWithPolicy(arena, false)
+}
+
+// releaseArenaDirectUnmap unmaps arena immediately without running
+// clearResidentArenaPages or returning it to the idle pool. Callers use it
+// only when closing doomed resources whose mappings will not be reused; the OS
+// kernel reclaims and zero-fills unmapped pages automatically.
+func releaseArenaDirectUnmap(arena []byte) error {
+	return releaseArenaWithPolicy(arena, true)
+}
+
+func releaseArenaWithPolicy(arena []byte, directUnmap bool) error {
 	if len(arena) > 0 && len(arena) == cap(arena) &&
 		cap(arena) >= arenaPoolMinSize && cap(arena) <= arenaPoolMaxSingleBytes {
 		ptr := uintptr(unsafe.Pointer(&arena[0]))
@@ -110,7 +123,19 @@ func releaseArena(arena []byte) error {
 				}
 			}
 		}
-		canPool := tracked && wantCap == cap(arena)
+		canPool := !directUnmap && tracked && wantCap == cap(arena)
+		if canPool &&
+			(len(arenaPoolIdle) >= arenaPoolMaxEntries ||
+				arenaPoolIdleBytes+int64(cap(arena)) > arenaPoolMaxBytes) {
+			// Skip clearing and churning the pool when it is already full and
+			// holds a warm zeroed arena of the exact same size.
+			for _, entry := range arenaPoolIdle {
+				if cap(entry.arena) == cap(arena) {
+					canPool = false
+					break
+				}
+			}
+		}
 		arenaPoolMu.Unlock()
 
 		if canPool && clearResidentArenaPages(arena) {

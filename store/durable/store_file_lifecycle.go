@@ -492,7 +492,13 @@ func (c *Table) closeResourcesLocked(discard bool) (bool, error) {
 	}
 	if c.closePhase < closePhasePageCache {
 		if c.cache != nil {
-			if err := c.cache.Close(); err != nil {
+			var err error
+			if discard {
+				err = c.cache.CloseDiscard()
+			} else {
+				err = c.cache.Close()
+			}
+			if err != nil {
 				if errors.Is(err, storeio.ErrPageCachePinned) {
 					return false, errors.Join(c.closeErr, err)
 				}
