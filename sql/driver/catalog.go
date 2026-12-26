@@ -1981,6 +1981,16 @@ func (d *database) collectionCloseState(
 	return err, collection.CloseCompleted()
 }
 
+func (d *database) collectionCloseDiscardState(
+	collection *durable.Table,
+) (error, bool) {
+	if d.closeTable != nil {
+		return d.collectionCloseState(collection)
+	}
+	err := collection.CloseDiscard()
+	return err, collection.CloseCompleted()
+}
+
 // retryNamespaceFencesLocked closes the crash-consistency dependency chain
 // after a published namespace mutation whose directory sync failed. No later
 // mutation may acknowledge success while either fence is pending: a durable
@@ -2048,7 +2058,18 @@ func (d *database) settleDroppedTablesLocked() error {
 					))
 				}
 			}
-			closeErr, completed := d.collectionCloseState(retired.collection)
+			var closeErr error
+			var completed bool
+			if d.closeTable == nil &&
+				d.checkpointGroup == nil &&
+				!d.catalogWritePending &&
+				!d.catalogFencePending &&
+				!retired.removed &&
+				retired.path != "" {
+				closeErr, completed = d.collectionCloseDiscardState(retired.collection)
+			} else {
+				closeErr, completed = d.collectionCloseState(retired.collection)
+			}
 			if !completed {
 				if errors.Is(closeErr, storeio.ErrLeasesActive) {
 					remaining = append(remaining, *retired)
