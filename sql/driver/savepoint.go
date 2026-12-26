@@ -3,6 +3,7 @@ package driver
 import (
 	"fmt"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -11,6 +12,10 @@ import (
 // ErrTooManySavepoints with nothing changed.
 const maxSavepointFrames = 64
 
+// savepointTableIndexThreshold switches savepointFrame table lookup from a
+// linear scan over the contiguous value slice to a lazy byte-keyed index.
+const savepointTableIndexThreshold = 8
+
 type savepointTableMark struct {
 	orderLen    int
 	stagedBytes int
@@ -18,7 +23,7 @@ type savepointTableMark struct {
 	// existed in the overlay at the mark. Keys appended after the mark are
 	// discarded by truncating order; they need no undo entry. ROLLBACK TO does
 	// not lower high-water admission accounting.
-	undo map[string]txMutation
+	undo *bytemap.Table[txMutation]
 	// images holds the documents of undo.
 	images []byte
 }
@@ -26,8 +31,8 @@ type savepointTableMark struct {
 // reset readies a mark for reuse, keeping small buffers.
 func (m *savepointTableMark) reset(orderLen, stagedBytes int) {
 	kept := savepointTableMark{orderLen: orderLen, stagedBytes: stagedBytes}
-	if len(m.undo) <= 1024 {
-		clear(m.undo)
+	if m.undo != nil && m.undo.Len() <= 1024 && m.undo.SlotCount() <= 2048 {
+		m.undo.Reset()
 		kept.undo = m.undo
 	}
 	if cap(m.images) <= maxRetainedAccessBytes {
@@ -36,29 +41,76 @@ func (m *savepointTableMark) reset(orderLen, stagedBytes int) {
 	*m = kept
 }
 
+type savepointTableEntry struct {
+	name string
+	mark savepointTableMark
+}
+
 // Cache marks only for a shallow, narrow transaction. Nested savepoints
 // own their own marks so releasing a child cannot change parent undo data.
 type txMarkScratch struct {
-	tables map[string]*savepointTableMark
-	marks  [4]savepointTableMark
+	entries [4]savepointTableEntry
 }
 
-func (f *savepointFrame) markTable(name string, orderLen, stagedBytes int) {
-	var mark *savepointTableMark
-	if f.scratch != nil && len(f.tables) < len(f.scratch.marks) {
-		mark = &f.scratch.marks[len(f.tables)]
-	} else {
-		mark = new(savepointTableMark)
+func (f *savepointFrame) tableMark(name string) *savepointTableMark {
+	if f == nil || len(f.tables) == 0 {
+		return nil
 	}
-	mark.reset(orderLen, stagedBytes)
-	f.tables[name] = mark
+	if f.tableIdx != nil {
+		if idx, ok := f.tableIdx.GetString(name); ok {
+			return &f.tables[idx].mark
+		}
+		return nil
+	}
+	for i := range f.tables {
+		if f.tables[i].name == name {
+			return &f.tables[i].mark
+		}
+	}
+	return nil
+}
+
+func (f *savepointFrame) markTable(name string, orderLen, stagedBytes int) *savepointTableMark {
+	if existing := f.tableMark(name); existing != nil {
+		existing.reset(orderLen, stagedBytes)
+		return existing
+	}
+	if f.scratch != nil && len(f.tables) < len(f.scratch.entries) {
+		idx := len(f.tables)
+		f.tables = f.tables[:idx+1]
+		entry := &f.tables[idx]
+		entry.name = name
+		entry.mark.reset(orderLen, stagedBytes)
+		if f.tableIdx != nil {
+			f.tableIdx.PutString(name, uint32(idx))
+		}
+		return &entry.mark
+	}
+	if f.scratch != nil {
+		f.scratch = nil
+	}
+	idx := len(f.tables)
+	f.tables = append(f.tables, savepointTableEntry{
+		name: name,
+		mark: savepointTableMark{orderLen: orderLen, stagedBytes: stagedBytes},
+	})
+	if f.tableIdx != nil {
+		f.tableIdx.PutString(name, uint32(idx))
+	} else if len(f.tables) > savepointTableIndexThreshold {
+		f.tableIdx = bytemap.NewTable[uint32](len(f.tables) * 2)
+		for i := range f.tables {
+			f.tableIdx.PutString(f.tables[i].name, uint32(i))
+		}
+	}
+	return &f.tables[idx].mark
 }
 
 type savepointFrame struct {
 	portalMark uint64
 	scratch    *txMarkScratch
 	name       string
-	tables     map[string]*savepointTableMark
+	tables     []savepointTableEntry
+	tableIdx   *bytemap.Table[uint32]
 	rowLockLen int
 	ddlBackup  *txSavepointDDLBackup
 }
@@ -105,13 +157,12 @@ func (t *tx) pushMark(name string) {
 	}
 	if depth := len(t.savepoints); depth < len(t.markSpare) && len(t.tables) <= 4 && t.ddl == nil {
 		if t.markSpare[depth] == nil {
-			t.markSpare[depth] = &txMarkScratch{tables: make(map[string]*savepointTableMark)}
+			t.markSpare[depth] = &txMarkScratch{}
 		}
 		frame.scratch = t.markSpare[depth]
-		frame.tables = frame.scratch.tables
-		clear(frame.tables)
-	} else {
-		frame.tables = make(map[string]*savepointTableMark, len(t.tables))
+		frame.tables = frame.scratch.entries[:0]
+	} else if len(t.tables) > 0 {
+		frame.tables = make([]savepointTableEntry, 0, len(t.tables))
 	}
 	for tableName, state := range t.tables {
 		frame.markTable(tableName, state.writes.count(), state.stagedBytes)
@@ -130,10 +181,7 @@ func (t *tx) attachTableToSavepoints(state *txTable) {
 	}
 	for i := range t.savepoints {
 		frame := &t.savepoints[i]
-		if frame.tables == nil {
-			frame.tables = make(map[string]*savepointTableMark)
-		}
-		if frame.tables[state.name] != nil {
+		if frame.tableMark(state.name) != nil {
 			continue
 		}
 		frame.markTable(state.name, 0, 0)
@@ -174,13 +222,10 @@ func (t *tx) rollbackToSavepoint(name string) error {
 		// to the same savepoint starts from a fresh copy of the restored state.
 		restored := &t.savepoints[index]
 		restored.scratch = nil
-		restored.tables = make(map[string]*savepointTableMark, len(t.tables))
+		restored.tableIdx = nil
+		restored.tables = make([]savepointTableEntry, 0, len(t.tables))
 		for tableName, state := range t.tables {
-			restored.tables[tableName] = &savepointTableMark{
-				orderLen:    state.writes.count(),
-				stagedBytes: state.stagedBytes,
-				undo:        make(map[string]txMutation),
-			}
+			restored.markTable(tableName, state.writes.count(), state.stagedBytes)
 		}
 		restored.ddlBackup = t.captureDDLSavepoint()
 		if t.conn != nil && t.conn.temps != nil {
@@ -213,12 +258,13 @@ func (t *tx) releaseSince(frame *savepointFrame) {
 func (t *tx) restoreMark(index int) error {
 	frame := t.savepoints[index]
 	t.releaseSince(&frame)
-	for tableName, mark := range frame.tables {
-		state := t.tables[tableName]
+	for i := range frame.tables {
+		entry := &frame.tables[i]
+		state := t.tables[entry.name]
 		if state == nil {
 			continue
 		}
-		if err := restoreSavepointTable(state, mark); err != nil {
+		if err := restoreSavepointTable(state, &entry.mark); err != nil {
 			return err
 		}
 	}
@@ -227,12 +273,13 @@ func (t *tx) restoreMark(index int) error {
 	t.savepoints = t.savepoints[:index+1]
 	// Re-seed empty undo logs so subsequent mutations after ROLLBACK TO are
 	// captured against the restored mark.
-	for tableName, mark := range frame.tables {
-		orderLen, stagedBytes := mark.orderLen, mark.stagedBytes
-		if state := t.tables[tableName]; state != nil {
+	for i := range frame.tables {
+		entry := &frame.tables[i]
+		orderLen, stagedBytes := entry.mark.orderLen, entry.mark.stagedBytes
+		if state := t.tables[entry.name]; state != nil {
 			orderLen, stagedBytes = state.writes.count(), state.stagedBytes
 		}
-		mark.reset(orderLen, stagedBytes)
+		entry.mark.reset(orderLen, stagedBytes)
 	}
 	return nil
 }
@@ -255,28 +302,23 @@ func (t *tx) recordSavepointOverwrite(state *txTable, key string, at int, entry 
 		return
 	}
 	for i := range t.savepoints {
-		mark := t.savepoints[i].tables[state.name]
+		mark := t.savepoints[i].tableMark(state.name)
 		if mark == nil {
 			continue
 		}
 		if mark.undo == nil {
-			mark.undo = make(map[string]txMutation)
+			mark.undo = bytemap.NewTable[txMutation](8)
 		}
-		if _, seen := mark.undo[key]; seen {
+		if mark.undo.HasString(key) {
 			continue
-		}
-		// The caller's key can point into reusable statement scratch.
-		var owned string
-		if state.writes.spill == nil {
-			owned = byteview.String(state.writes.keyBytes(at))
-		} else {
-			owned = state.ownMutationKey(key)
 		}
 		previous := *entry
 		start := len(mark.images)
 		mark.images = append(mark.images, entry.document()...)
 		previous.bytes = mark.images[start:len(mark.images):len(mark.images)]
-		mark.undo[owned] = previous
+		// bytemap.Table copies key bytes into its own arena, so caller scratch
+		// and spilled keys need no separate string ownership copy.
+		mark.undo.PutString(key, previous)
 	}
 }
 
@@ -287,25 +329,34 @@ func restoreSavepointTable(state *txTable, mark *savepointTableMark) error {
 	if err := state.writes.truncate(mark.orderLen); err != nil {
 		return err
 	}
-	for key, previous := range mark.undo {
-		if spill := state.writes.spill; spill != nil {
-			current, exists := spill.get(key)
+	if mark.undo != nil {
+		var restoreErr error
+		mark.undo.Iterate(func(keyBytes []byte, previous txMutation) bool {
+			key := byteview.String(keyBytes)
+			if spill := state.writes.spill; spill != nil {
+				current, exists := spill.get(key)
+				if !exists {
+					return true
+				}
+				state.writes.delta += rowDelta(previous) - rowDelta(current)
+				if err := spill.restore(key, previous); err != nil {
+					restoreErr = err
+					return false
+				}
+				return true
+			}
+			entry, exists := state.writes.entry(key)
 			if !exists {
-				continue
+				return true
 			}
-			state.writes.delta += rowDelta(previous) - rowDelta(current)
-			if err := spill.restore(key, previous); err != nil {
-				return err
-			}
-			continue
+			entry.existed = previous.existed
+			entry.conflictRevision = previous.conflictRevision
+			state.setMutationDocument(entry, previous.document(), previous.remove)
+			return true
+		})
+		if restoreErr != nil {
+			return restoreErr
 		}
-		entry, exists := state.writes.entry(key)
-		if !exists {
-			continue
-		}
-		entry.existed = previous.existed
-		entry.conflictRevision = previous.conflictRevision
-		state.setMutationDocument(entry, previous.document(), previous.remove)
 	}
 	state.stagedBytes = mark.stagedBytes
 	// High-water admission fields are intentionally left alone: ROLLBACK TO

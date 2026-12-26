@@ -2971,9 +2971,9 @@ func (t *tx) finish() {
 	if t.native && t.isolation == IsolationReadCommitted && t.ddl == nil && len(t.tables) <= maxConnTableSpare && cap(t.refreshStates) <= 16 && cap(t.savepoints) <= 8 {
 		for _, spare := range t.markSpare {
 			if spare != nil {
-				clear(spare.tables)
-				for i := range spare.marks {
-					spare.marks[i].reset(0, 0)
+				for i := range spare.entries {
+					spare.entries[i].name = ""
+					spare.entries[i].mark.reset(0, 0)
 				}
 			}
 		}

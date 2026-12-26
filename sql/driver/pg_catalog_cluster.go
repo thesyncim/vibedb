@@ -74,8 +74,8 @@ func ApplyVirtualPGCatalogOutputSchema(tree *vibesql.SelectStmt, cols []query.Ou
 
 func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo, sequences []SequenceInfo) *pgCatalogSnapshot {
 	snap := &pgCatalogSnapshot{
-		oids:       newPGCatalogOIDAllocator(),
-		tableByNam: make(map[string]*pgCatalogTableSnap, len(tables)),
+		oids:     newPGCatalogOIDAllocator(),
+		tableIdx: bytemap.NewTable[uint32](len(tables)),
 	}
 	sortedTables := slices.Clone(tables)
 	slices.SortFunc(sortedTables, func(a, b TableInfo) int { return strings.Compare(a.Name, b.Name) })
@@ -148,7 +148,7 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 			pkSet.AddString(p)
 		}
 		cols := make([]pgCatalogColSnap, 0, len(tbl.Columns)+len(pkPtrs))
-		colByPtr := make(map[string]int64, len(tbl.Columns)+len(pkPtrs))
+		colByPtr := bytemap.NewTable[int64](len(tbl.Columns) + len(pkPtrs))
 		seenPtr.Reset()
 		seenPtr.Reserve(len(tbl.Columns) + len(pkPtrs))
 		if meta.Schema != nil {
@@ -179,7 +179,7 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 					serial:           isSerial,
 					generatedExpr:    f.GeneratedExpr,
 				})
-				colByPtr[f.Path] = attnum
+				colByPtr.PutString(f.Path, attnum)
 			}
 		}
 		if meta.isMaterializedView() && len(cols) == 0 {
@@ -196,7 +196,7 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 					pointer: ptr,
 					pgType:  pgBuiltinTypes[18], // jsonb
 				})
-				colByPtr[ptr] = attnum
+				colByPtr.PutString(ptr, attnum)
 			}
 		}
 		for _, ptr := range pkPtrs {
@@ -211,7 +211,7 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 				pgType:  pgBuiltinTypes[18],
 				notNull: true,
 			})
-			colByPtr[ptr] = attnum
+			colByPtr.PutString(ptr, attnum)
 		}
 		for _, idx := range meta.Indexes {
 			for _, ptr := range idx.Paths {
@@ -225,7 +225,7 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 					pointer: ptr,
 					pgType:  pgBuiltinTypes[18],
 				})
-				colByPtr[ptr] = attnum
+				colByPtr.PutString(ptr, attnum)
 			}
 		}
 		var pkIdxOID int64
@@ -247,7 +247,7 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 		})
 	}
 	for i := range snap.tables {
-		snap.tableByNam[snap.tables[i].name] = &snap.tables[i]
+		snap.tableIdx.PutString(snap.tables[i].name, uint32(i))
 	}
 
 	sortedViews := slices.Clone(views)
