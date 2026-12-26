@@ -200,18 +200,20 @@ func (c *Catalog) dropRows(match func(DBRoleEntry) bool) bool {
 	return len(c.DBRole) != n
 }
 
+func compareDBRole(a, b DBRoleEntry) int {
+	if x := strings.Compare(a.Database, b.Database); x != 0 {
+		return x
+	}
+	return strings.Compare(a.Role, b.Role)
+}
+
 func (c *Catalog) normalizeRows() {
 	c.DBRole = slices.DeleteFunc(c.DBRole, func(r DBRoleEntry) bool { return len(r.Config) == 0 })
 	if len(c.DBRole) == 0 {
 		c.DBRole = nil
 		return
 	}
-	slices.SortFunc(c.DBRole, func(a, b DBRoleEntry) int {
-		if x := strings.Compare(a.Database, b.Database); x != 0 {
-			return x
-		}
-		return strings.Compare(a.Role, b.Role)
-	})
+	slices.SortFunc(c.DBRole, compareDBRole)
 }
 
 // Normalize sorts c canonically so equal catalogs encode identically.
@@ -269,11 +271,8 @@ func (c Catalog) Validate() error {
 		if len(row.Config) == 0 {
 			return fmt.Errorf("settings: empty default row for database %q role %q", row.Database, row.Role)
 		}
-		if i > 0 {
-			prev := c.DBRole[i-1]
-			if prev.Database > row.Database || prev.Database == row.Database && prev.Role >= row.Role {
-				return fmt.Errorf("settings: default rows are not sorted and unique at database %q role %q", row.Database, row.Role)
-			}
+		if i > 0 && compareDBRole(c.DBRole[i-1], row) >= 0 {
+			return fmt.Errorf("settings: default rows are not sorted and unique at database %q role %q", row.Database, row.Role)
 		}
 		if err := check("ALTER ROLE/DATABASE", row.Config); err != nil {
 			return err
@@ -349,16 +348,9 @@ func CheckAlter(t Target, name, raw string, reset, superuser bool) (string, stri
 	}
 	switch {
 	case s.Context == ContextInternal || s.Context == ContextPostmaster && t.Kind != TargetSystem:
-		return "", "", &Error{
-			Code:    SQLStateCantChangeRuntimeParam,
-			Message: fmt.Sprintf("parameter %q cannot be changed", s.Name),
-		}
+		return "", "", cantChangeError(s.Name, "cannot be changed", "")
 	case s.Context == ContextSighup && t.Kind != TargetSystem:
-		return "", "", &Error{
-			Code:    SQLStateCantChangeRuntimeParam,
-			Message: fmt.Sprintf("parameter %q cannot be changed now", s.Name),
-			Hint:    "Set it cluster-wide with ALTER SYSTEM.",
-		}
+		return "", "", cantChangeError(s.Name, "cannot be changed now", "Set it cluster-wide with ALTER SYSTEM.")
 	}
 	if !superuser && (t.Kind == TargetSystem || s.Context == ContextSuperuser || s.Context == ContextSuperuserBackend) {
 		return "", "", privilegeError(s.Name, t)
@@ -378,19 +370,14 @@ func CheckAlter(t Target, name, raw string, reset, superuser bool) (string, stri
 func CheckSet(s *Setting, superuser bool) error {
 	switch s.Context {
 	case ContextInternal:
-		return &Error{Code: SQLStateCantChangeRuntimeParam,
-			Message: fmt.Sprintf("parameter %q cannot be changed", s.Name)}
+		return cantChangeError(s.Name, "cannot be changed", "")
 	case ContextPostmaster:
-		return &Error{Code: SQLStateCantChangeRuntimeParam,
-			Message: fmt.Sprintf("parameter %q cannot be changed without restarting the server", s.Name)}
+		return cantChangeError(s.Name, "cannot be changed without restarting the server", "")
 	case ContextSighup:
-		return &Error{Code: SQLStateCantChangeRuntimeParam,
-			Message: fmt.Sprintf("parameter %q cannot be changed now", s.Name),
-			Hint:    "Set it cluster-wide with ALTER SYSTEM."}
+		return cantChangeError(s.Name, "cannot be changed now", "Set it cluster-wide with ALTER SYSTEM.")
 	case ContextSuperuserBackend, ContextBackend:
-		return &Error{Code: SQLStateCantChangeRuntimeParam,
-			Message: fmt.Sprintf("parameter %q cannot be set after connection start", s.Name),
-			Hint:    "Set it with ALTER ROLE or ALTER DATABASE; it applies to new connections."}
+		return cantChangeError(s.Name, "cannot be set after connection start",
+			"Set it with ALTER ROLE or ALTER DATABASE; it applies to new connections.")
 	case ContextSuperuser:
 		if !superuser {
 			return &Error{Code: SQLStateInsufficientPrivilege,
@@ -398,6 +385,14 @@ func CheckSet(s *Setting, superuser bool) error {
 		}
 	}
 	return nil
+}
+
+func cantChangeError(name, reason, hint string) *Error {
+	return &Error{
+		Code:    SQLStateCantChangeRuntimeParam,
+		Message: fmt.Sprintf("parameter %q %s", name, reason),
+		Hint:    hint,
+	}
 }
 
 func privilegeError(name string, t Target) *Error {

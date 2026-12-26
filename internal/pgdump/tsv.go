@@ -194,7 +194,7 @@ func AppendPGArrayToJSON(dst, src []byte) ([]byte, error) {
 	inner := src[1 : len(src)-1]
 	allSpace := true
 	for _, b := range inner {
-		if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+		if !isArrayWS(b) {
 			allSpace = false
 			break
 		}
@@ -307,10 +307,10 @@ func AppendPGArrayToJSON(dst, src []byte) ([]byte, error) {
 			i++
 		}
 		rawElem := inner[elemStart:i]
-		for len(rawElem) > 0 && (rawElem[0] == ' ' || rawElem[0] == '\t' || rawElem[0] == '\r' || rawElem[0] == '\n') {
+		for len(rawElem) > 0 && isArrayWS(rawElem[0]) {
 			rawElem = rawElem[1:]
 		}
-		for len(rawElem) > 0 && (rawElem[len(rawElem)-1] == ' ' || rawElem[len(rawElem)-1] == '\t' || rawElem[len(rawElem)-1] == '\r' || rawElem[len(rawElem)-1] == '\n') {
+		for len(rawElem) > 0 && isArrayWS(rawElem[len(rawElem)-1]) {
 			rawElem = rawElem[:len(rawElem)-1]
 		}
 		if i < len(inner) && inner[i] == ',' {
@@ -349,8 +349,12 @@ func AppendPGArrayToJSON(dst, src []byte) ([]byte, error) {
 	return append(dst, ']'), nil
 }
 
+func isArrayWS(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
 func skipArrayWS(b []byte, i int) int {
-	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+	for i < len(b) && isArrayWS(b[i]) {
 		i++
 	}
 	return i

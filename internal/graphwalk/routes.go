@@ -266,17 +266,20 @@ func (w *Frontier) RelaxPage(data []byte, weighted bool) (bool, error) {
 		return false, ErrPage
 	}
 	if !weighted && !r.last.Edges {
+		var cost uint64
+		var hops, prevID uint32
 		if len(r.labels) > 0 {
 			prev := &r.labels[r.current]
-			cost := min(prev.cost+1, uint64(math.MaxInt64)+1)
+			cost = min(prev.cost+1, uint64(math.MaxInt64)+1)
 			if r.target != 0 && cost > r.labels[r.target-1].cost {
 				return false, nil
 			}
-			if Contains(data, r.last.Dst) {
-				return true, w.Relax(r.last.Dst, 1)
-			}
-			hops := prev.hops + 1
-			prevID := prev.id
+			hops, prevID = prev.hops+1, prev.id
+		}
+		if Contains(data, r.last.Dst) {
+			return true, w.Relax(r.last.Dst, 1)
+		}
+		if len(r.labels) > 0 {
 			for len(data) >= 4 {
 				id := binary.LittleEndian.Uint32(data)
 				data = data[4:]
@@ -285,9 +288,6 @@ func (w *Frontier) RelaxPage(data []byte, weighted bool) (bool, error) {
 				}
 			}
 			return false, nil
-		}
-		if Contains(data, r.last.Dst) {
-			return true, w.Relax(r.last.Dst, 1)
 		}
 	}
 	stride := 8 * width

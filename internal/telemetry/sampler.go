@@ -114,34 +114,23 @@ func ParentBased(root Sampler) Sampler {
 	return ParentBasedWithOptions(root, ParentBasedOptions{})
 }
 
+func orSampler(s, fallback Sampler) Sampler {
+	if s == nil {
+		return fallback
+	}
+	return s
+}
+
 // ParentBasedWithOptions returns a ParentBased sampler with customizable
 // delegate samplers for each parent state.
 func ParentBasedWithOptions(root Sampler, opts ParentBasedOptions) Sampler {
-	if root == nil {
-		root = AlwaysSample()
-	}
-	rps := opts.RemoteParentSampled
-	if rps == nil {
-		rps = AlwaysSample()
-	}
-	rpns := opts.RemoteParentNotSampled
-	if rpns == nil {
-		rpns = NeverSample()
-	}
-	lps := opts.LocalParentSampled
-	if lps == nil {
-		lps = AlwaysSample()
-	}
-	lpns := opts.LocalParentNotSampled
-	if lpns == nil {
-		lpns = NeverSample()
-	}
+	root = orSampler(root, AlwaysSample())
 	return parentBasedSampler{
 		root:                   root,
-		remoteParentSampled:    rps,
-		remoteParentNotSampled: rpns,
-		localParentSampled:     lps,
-		localParentNotSampled:  lpns,
+		remoteParentSampled:    orSampler(opts.RemoteParentSampled, AlwaysSample()),
+		remoteParentNotSampled: orSampler(opts.RemoteParentNotSampled, NeverSample()),
+		localParentSampled:     orSampler(opts.LocalParentSampled, AlwaysSample()),
+		localParentNotSampled:  orSampler(opts.LocalParentNotSampled, NeverSample()),
 		desc:                   fmt.Sprintf("ParentBased{root:%s}", root.Description()),
 	}
 }

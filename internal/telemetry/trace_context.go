@@ -332,13 +332,7 @@ func lowerHexNibble(b byte) (byte, bool) {
 //	byte  [24]    = TraceFlags
 func EncodeBinary(sc SpanContext) ([BinaryCarrierSize]byte, error) {
 	var out [BinaryCarrierSize]byte
-	if !sc.IsValid() {
-		return out, ErrInvalidSpanContext
-	}
-	copy(out[0:16], sc.TraceID[:])
-	copy(out[16:24], sc.SpanID[:])
-	out[24] = byte(sc.Flags)
-	return out, nil
+	return out, EncodeBinaryInto(sc, out[:])
 }
 
 // EncodeBinaryInto encodes a valid SpanContext into dst without allocating.

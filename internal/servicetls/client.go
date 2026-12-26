@@ -109,12 +109,15 @@ func buildEndpointTable(endpoints []Endpoint) (endpointTable, error) {
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
-	endpoints, err := buildEndpointTable(options.Endpoints)
 	if options.TLS == nil || options.TLS.LocalIdentity().Node == (rafttransport.NodeID{}) ||
 		options.Dial == nil || options.HandshakeDeadline == nil ||
 		options.MaxConnections <= 0 || options.MaxConnections > AbsoluteMaxConnections ||
-		options.MaxHandshakes <= 0 || options.MaxHandshakes > options.MaxConnections || err != nil {
-		return nil, errors.Join(ErrInvalidProfile, err)
+		options.MaxHandshakes <= 0 || options.MaxHandshakes > options.MaxConnections {
+		return nil, ErrInvalidProfile
+	}
+	endpoints, err := buildEndpointTable(options.Endpoints)
+	if err != nil {
+		return nil, err
 	}
 	// An arbitrary/unsupported ALPN is rejected before publication.
 	if _, err = options.TLS.ClientConfig(options.Endpoints[0].Node, options.Class); err != nil {
@@ -177,12 +180,16 @@ func (client *Client) Dial(ctx context.Context, address string) (net.Conn, error
 		return nil, ErrBound
 	}
 	raw, err := client.dial(ctx, address)
-	if err == nil && raw == nil {
-		err = ErrInvalidProfile
-	}
 	if err != nil {
+		if raw != nil {
+			_ = raw.Close()
+		}
 		<-client.handshakes
 		return nil, err
+	}
+	if raw == nil {
+		<-client.handshakes
+		return nil, ErrInvalidProfile
 	}
 	connection, err := profile.Client(ctx, raw, expected, client.class, client.deadline)
 	<-client.handshakes
@@ -205,27 +212,18 @@ func (client *Client) Dial(ctx context.Context, address string) (net.Conn, error
 	return tracked, nil
 }
 
-// Rotate publishes credentials and endpoint identities as one generation and
-// revokes every pooled or checked-out old-generation stream.
-func (client *Client) Rotate(profile *rafttransport.PeerTLS, endpoints []Endpoint) error {
-	next, err := buildEndpointTable(endpoints)
-	if client == nil || profile == nil || err != nil {
-		return ErrInvalidProfile
-	}
-	if _, err = profile.ClientConfig(endpoints[0].Node, client.class); err != nil {
-		return errors.Join(ErrInvalidProfile, err)
-	}
+func (client *Client) swapAndRetire(next *clientSnap, check func(*clientSnap) bool) bool {
 	client.mu.Lock()
 	cur := client.snap.Load()
-	if cur.closed || profile.LocalIdentity() != cur.tls.LocalIdentity() {
+	if check(cur) {
 		client.mu.Unlock()
-		return ErrInvalidProfile
+		return false
 	}
-	client.snap.Store(&clientSnap{
-		tls:        profile,
-		endpoints:  next,
-		generation: cur.generation + 1,
-	})
+	next.generation = cur.generation + 1
+	if next.closed {
+		next.tls, next.endpoints = cur.tls, cur.endpoints
+	}
+	client.snap.Store(next)
 	retired := make([]*clientConnection, 0, len(client.active))
 	for connection := range client.active {
 		retired = append(retired, connection)
@@ -233,6 +231,27 @@ func (client *Client) Rotate(profile *rafttransport.PeerTLS, endpoints []Endpoin
 	client.mu.Unlock()
 	for _, connection := range retired {
 		_ = connection.Close()
+	}
+	return true
+}
+
+// Rotate publishes credentials and endpoint identities as one generation and
+// revokes every pooled or checked-out old-generation stream.
+func (client *Client) Rotate(profile *rafttransport.PeerTLS, endpoints []Endpoint) error {
+	if client == nil || profile == nil {
+		return ErrInvalidProfile
+	}
+	next, err := buildEndpointTable(endpoints)
+	if err != nil {
+		return ErrInvalidProfile
+	}
+	if _, err = profile.ClientConfig(endpoints[0].Node, client.class); err != nil {
+		return errors.Join(ErrInvalidProfile, err)
+	}
+	if !client.swapAndRetire(&clientSnap{tls: profile, endpoints: next}, func(cur *clientSnap) bool {
+		return cur.closed || profile.LocalIdentity() != cur.tls.LocalIdentity()
+	}) {
+		return ErrInvalidProfile
 	}
 	return nil
 }
@@ -241,26 +260,7 @@ func (client *Client) Close() error {
 	if client == nil {
 		return ErrInvalidProfile
 	}
-	client.mu.Lock()
-	cur := client.snap.Load()
-	if cur.closed {
-		client.mu.Unlock()
-		return nil
-	}
-	client.snap.Store(&clientSnap{
-		tls:        cur.tls,
-		endpoints:  cur.endpoints,
-		generation: cur.generation + 1,
-		closed:     true,
-	})
-	retired := make([]*clientConnection, 0, len(client.active))
-	for connection := range client.active {
-		retired = append(retired, connection)
-	}
-	client.mu.Unlock()
-	for _, connection := range retired {
-		_ = connection.Close()
-	}
+	client.swapAndRetire(&clientSnap{closed: true}, func(cur *clientSnap) bool { return cur.closed })
 	return nil
 }
 

@@ -131,7 +131,7 @@ func ImportPGWireConn(
 	user, database, password string,
 	r io.Reader,
 	opts ...Option,
-) (Stats, error) {
+) (stats Stats, err error) {
 	if rw == nil {
 		return Stats{}, errors.New("pgdump: nil pgwire connection")
 	}
@@ -171,7 +171,10 @@ func ImportPGWireConn(
 	}
 
 	sr := NewStreamReader(r)
-	var stats Stats
+	defer func() {
+		stats.BytesRead = sr.BytesRead()
+		stats.Duration = time.Since(start)
+	}()
 	copyFrameBuf := make([]byte, 0, 32<<10)
 
 	reportProgress := func(table string, force bool) {
@@ -195,8 +198,6 @@ func ImportPGWireConn(
 
 	for {
 		if err := ctx.Err(); err != nil {
-			stats.BytesRead = sr.BytesRead()
-			stats.Duration = time.Since(start)
 			return stats, err
 		}
 		kind, sqlBytes, copyHdr, err := sr.NextStatement()
@@ -204,8 +205,6 @@ func ImportPGWireConn(
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			stats.BytesRead = sr.BytesRead()
-			stats.Duration = time.Since(start)
 			return stats, err
 		}
 
@@ -222,8 +221,6 @@ func ImportPGWireConn(
 					}
 					continue
 				}
-				stats.BytesRead = sr.BytesRead()
-				stats.Duration = time.Since(start)
 				return stats, fmt.Errorf("pgdump: pgwire statement #%d (%s): %w", stats.Statements+1, truncateSnippet(sqlText, 120), err)
 			}
 			stats.Statements++
@@ -235,8 +232,6 @@ func ImportPGWireConn(
 				reportProgress(copyHdr.Table, false)
 			})
 			if err != nil {
-				stats.BytesRead = sr.BytesRead()
-				stats.Duration = time.Since(start)
 				return stats, fmt.Errorf("pgdump: pgwire COPY %s: %w", copyHdr.Table, err)
 			}
 			_ = rows
@@ -246,8 +241,6 @@ func ImportPGWireConn(
 		}
 	}
 
-	stats.BytesRead = sr.BytesRead()
-	stats.Duration = time.Since(start)
 	reportProgress("", true)
 	return stats, nil
 }
@@ -350,15 +343,14 @@ func (c *pgWireConn) startup(user, database, password string) error {
 					return errors.New("short MD5 salt")
 				}
 				h1 := md5.Sum([]byte(password + user))
-				h2Input := make([]byte, 32+4)
+				var h2Input [32 + 4]byte
 				hex.Encode(h2Input[:32], h1[:])
 				copy(h2Input[32:], body[4:8])
-				h2 := md5.Sum(h2Input)
-				resp := make([]byte, 3+32+1)
+				h2 := md5.Sum(h2Input[:])
+				var resp [3 + 32 + 1]byte
 				copy(resp[:3], "md5")
 				hex.Encode(resp[3:35], h2[:])
-				resp[35] = 0
-				if err := c.writeFrame('p', resp); err != nil {
+				if err := c.writeFrame('p', resp[:]); err != nil {
 					return err
 				}
 				if err := c.w.Flush(); err != nil {
