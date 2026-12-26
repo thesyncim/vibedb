@@ -3,6 +3,7 @@ package storeio
 import (
 	"bytes"
 	"encoding/binary"
+	"math/bits"
 )
 
 // FSSTFilterScratch holds reusable caller-owned buffers for zero-alloc
@@ -59,13 +60,12 @@ func matchDecodedEqual(dec *fsstDecoder, src, needle []byte) bool {
 			return false
 		}
 		sym := dec.syms[code]
-		if l == 8 && pos+8 <= nLen {
-			if sym != binary.LittleEndian.Uint64(needle[pos:]) {
+		if pos+8 <= nLen {
+			if (sym^binary.LittleEndian.Uint64(needle[pos:]))&fsstMask(uint8(l)) != 0 {
 				return false
 			}
 		} else {
-			want := loadUpTo8(needle[pos : pos+l])
-			if sym != want {
+			if sym != loadUpTo8(needle[pos:pos+l]) {
 				return false
 			}
 		}
@@ -96,8 +96,8 @@ func matchDecodedPrefix(dec *fsstDecoder, src, prefix []byte) bool {
 		sym := dec.syms[code]
 		rem := pLen - pos
 		if l <= rem {
-			if l == 8 {
-				if sym != binary.LittleEndian.Uint64(prefix[pos:]) {
+			if rem >= 8 {
+				if (sym^binary.LittleEndian.Uint64(prefix[pos:]))&fsstMask(uint8(l)) != 0 {
 					return false
 				}
 			} else if sym != loadUpTo8(prefix[pos:pos+l]) {
@@ -155,6 +155,7 @@ func (c *TableDictFSSTColumn) FilterEqualInto(
 		sc.encoded = encNeedle
 		nLen := len(encNeedle)
 		nFirst := encNeedle[0]
+		nLast := encNeedle[nLen-1]
 		if c.idx.lenWidth == 1 && nLen <= 0xFF {
 			targetLen := uint8(nLen)
 			blocks := (c.rows + structuralOffsetBlockRows - 1) / structuralOffsetBlockRows
@@ -167,16 +168,20 @@ func (c *TableDictFSSTColumn) FilterEqualInto(
 					continue
 				}
 				pos := binary.LittleEndian.Uint32(c.idx.bases[b*4:])
-				for i := range cnt {
-					l := uint32(lens[i])
-					if mask&(uint32(1)<<uint(i)) != 0 {
-						s := int(pos)
-						e := int(pos + l)
-						if c.data[s] == nFirst && bytes.Equal(c.data[s:e], encNeedle) {
-							dst = append(dst, uint32(baseRow+i))
-						}
+				i := 0
+				for mask != 0 {
+					tz := bits.TrailingZeros32(mask)
+					for ; i < tz; i++ {
+						pos += uint32(lens[i])
 					}
-					pos += l
+					s := int(pos)
+					row := c.data[s : s+nLen]
+					if row[0] == nFirst && row[nLen-1] == nLast && bytes.Equal(row, encNeedle) {
+						dst = append(dst, uint32(baseRow+i))
+					}
+					pos += uint32(nLen)
+					i++
+					mask &= mask - 1
 				}
 			}
 			return dst, nil
@@ -276,6 +281,7 @@ func (c *TableDictFSSTColumn) CountEqual(needle []byte, dict *TableDict, sc *FSS
 		sc.encoded = encNeedle
 		nLen := len(encNeedle)
 		nFirst := encNeedle[0]
+		nLast := encNeedle[nLen-1]
 		hits := 0
 		if c.idx.lenWidth == 1 && nLen <= 0xFF {
 			targetLen := uint8(nLen)
@@ -289,15 +295,20 @@ func (c *TableDictFSSTColumn) CountEqual(needle []byte, dict *TableDict, sc *FSS
 					continue
 				}
 				pos := binary.LittleEndian.Uint32(c.idx.bases[b*4:])
-				for i := range cnt {
-					l := uint32(lens[i])
-					if mask&(uint32(1)<<uint(i)) != 0 {
-						s := int(pos)
-						if c.data[s] == nFirst && bytes.Equal(c.data[s:s+nLen], encNeedle) {
-							hits++
-						}
+				i := 0
+				for mask != 0 {
+					tz := bits.TrailingZeros32(mask)
+					for ; i < tz; i++ {
+						pos += uint32(lens[i])
 					}
-					pos += l
+					s := int(pos)
+					row := c.data[s : s+nLen]
+					if row[0] == nFirst && row[nLen-1] == nLast && bytes.Equal(row, encNeedle) {
+						hits++
+					}
+					pos += uint32(nLen)
+					i++
+					mask &= mask - 1
 				}
 			}
 			return hits, nil
@@ -376,17 +387,22 @@ func (c *TableDictFSSTColumn) FilterPrefixInto(
 				continue
 			}
 			pos := binary.LittleEndian.Uint32(c.idx.bases[b*4:])
-			for i := range cnt {
+			i := 0
+			for mask != 0 {
+				tz := bits.TrailingZeros32(mask)
+				for ; i < tz; i++ {
+					pos += uint32(lens[i])
+				}
 				l := uint32(lens[i])
-				if mask&(uint32(1)<<uint(i)) != 0 {
-					src := c.data[pos : pos+l]
-					code := src[0]
-					if (code == fsstEscapeCode || firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) != 0) &&
-						matchDecodedPrefix(c.dec, src, prefix) {
-						dst = append(dst, uint32(baseRow+i))
-					}
+				src := c.data[pos : pos+l]
+				code := src[0]
+				if (code == fsstEscapeCode || firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) != 0) &&
+					matchDecodedPrefix(c.dec, src, prefix) {
+					dst = append(dst, uint32(baseRow+i))
 				}
 				pos += l
+				i++
+				mask &= mask - 1
 			}
 		}
 		return dst, nil
@@ -478,30 +494,35 @@ func (c *TableDictFSSTColumn) FilterInInto(
 					continue
 				}
 				pos := binary.LittleEndian.Uint32(c.idx.bases[b*4:])
-				for i := range cnt {
+				i := 0
+				for mask != 0 {
+					tz := bits.TrailingZeros32(mask)
+					for ; i < tz; i++ {
+						pos += uint32(lens[i])
+					}
 					l := uint32(lens[i])
-					if mask&(uint32(1)<<uint(i)) != 0 {
-						if l == 0 {
-							if hasEmpty {
-								dst = append(dst, uint32(baseRow+i))
-							}
-						} else if sc.inLenMask[l>>6]&(uint64(1)<<(uint(l)&63)) != 0 {
-							src := c.data[pos : pos+l]
-							fb := src[0]
-							if sc.inFirstBM[fb>>6]&(uint64(1)<<(uint(fb)&63)) != 0 {
-								for k, nl := range sc.inLens {
-									if nl == int(l) && sc.inFirst[k] == fb {
-										end := sc.inEnds[k]
-										if bytes.Equal(src, sc.encoded[int(end)-nl:end]) {
-											dst = append(dst, uint32(baseRow+i))
-											break
-										}
+					if l == 0 {
+						if hasEmpty {
+							dst = append(dst, uint32(baseRow+i))
+						}
+					} else if sc.inLenMask[l>>6]&(uint64(1)<<(uint(l)&63)) != 0 {
+						src := c.data[pos : pos+l]
+						fb := src[0]
+						if sc.inFirstBM[fb>>6]&(uint64(1)<<(uint(fb)&63)) != 0 {
+							for k, nl := range sc.inLens {
+								if nl == int(l) && sc.inFirst[k] == fb {
+									end := sc.inEnds[k]
+									if bytes.Equal(src, sc.encoded[int(end)-nl:end]) {
+										dst = append(dst, uint32(baseRow+i))
+										break
 									}
 								}
 							}
 						}
 					}
 					pos += l
+					i++
+					mask &= mask - 1
 				}
 			}
 			return dst, nil

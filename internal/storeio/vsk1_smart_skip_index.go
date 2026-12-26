@@ -317,6 +317,11 @@ type VSK1Builder struct {
 	descs   []vsk1ColDesc
 	filters []byte
 	total   uint64
+
+	hashes []uint64
+	peelSc VSK1TokenScratch
+	fp8    []uint8
+	fp16   []uint16
 }
 
 type vsk1BBox struct {
@@ -377,7 +382,7 @@ func (b *VSK1Builder) AddLeaf(leaf VSK1LeafInput) error {
 	}
 
 	leafIdx := uint32(len(b.leaves) - 1)
-	var hashes []uint64
+	hashes := b.hashes
 	for ci, col := range leaf.Cols {
 		var desc vsk1ColDesc
 		if col.HasNull {
@@ -453,15 +458,15 @@ func (b *VSK1Builder) AddLeaf(leaf VSK1LeafInput) error {
 
 		segLen, segCount := vsk1FuseParams(len(hashes))
 		seedBase := b.cfg.Seed ^ (leafIdx * 0x9e3779b1) ^ (uint32(ci) * 0x85ebca6b)
-		order, seed, ok := vsk1PeelBuild(hashes, segLen, segCount, seedBase)
+		order, seed, ok := vsk1PeelBuildInto(hashes, segLen, segCount, seedBase, &b.peelSc)
 		if !ok {
 			// Rare peel exhaustion: bump geometry and retry once.
 			if segCount == 3 {
 				segLen += max(uint32(4), segLen/8)
-				order, seed, ok = vsk1PeelBuild(hashes, segLen, segCount, seedBase^0x27d4eb2d)
+				order, seed, ok = vsk1PeelBuildInto(hashes, segLen, segCount, seedBase^0x27d4eb2d, &b.peelSc)
 			} else if segCount < vsk1MaxSegCount {
 				segCount++
-				order, seed, ok = vsk1PeelBuild(hashes, segLen, segCount, seedBase^0x27d4eb2d)
+				order, seed, ok = vsk1PeelBuildInto(hashes, segLen, segCount, seedBase^0x27d4eb2d, &b.peelSc)
 			}
 			if !ok {
 				// Fail-safe exactness: omit filter, keep min/max so zero false negatives.
@@ -479,7 +484,11 @@ func (b *VSK1Builder) AddLeaf(leaf VSK1LeafInput) error {
 
 		if bitsWidth == 8 {
 			desc.kind = VSK1FilterFuse8
-			fp := make([]uint8, capacity)
+			if cap(b.fp8) < capacity {
+				b.fp8 = make([]uint8, capacity)
+			}
+			fp := b.fp8[:capacity]
+			clear(fp)
 			for i := len(order) - 1; i >= 0; i-- {
 				ent := order[i]
 				h0, h1, h2 := vsk1FuseSlots(ent.key, seed, segLen, segCount)
@@ -488,7 +497,11 @@ func (b *VSK1Builder) AddLeaf(leaf VSK1LeafInput) error {
 			b.filters = append(b.filters, fp...)
 		} else {
 			desc.kind = VSK1FilterFuse16
-			fp := make([]uint16, capacity)
+			if cap(b.fp16) < capacity {
+				b.fp16 = make([]uint16, capacity)
+			}
+			fp := b.fp16[:capacity]
+			clear(fp)
 			for i := len(order) - 1; i >= 0; i-- {
 				ent := order[i]
 				h0, h1, h2 := vsk1FuseSlots(ent.key, seed, segLen, segCount)
@@ -502,6 +515,7 @@ func (b *VSK1Builder) AddLeaf(leaf VSK1LeafInput) error {
 		}
 		b.descs = append(b.descs, desc)
 	}
+	b.hashes = hashes
 	return nil
 }
 
@@ -784,21 +798,23 @@ func (v *VSK1View) probeHash(off int, h uint64) bool {
 	case VSK1FilterSingle:
 		return h == uint64(binary.LittleEndian.Uint64(v.rawDescs[off:off+8]))
 	case VSK1FilterFuse8:
-		seed := binary.LittleEndian.Uint32(v.rawDescs[off+20 : off+24])
-		filterOff := int(binary.LittleEndian.Uint32(v.rawDescs[off+24 : off+28]))
-		segLen := binary.LittleEndian.Uint32(v.rawDescs[off+28 : off+32])
-		segCount := binary.LittleEndian.Uint16(v.rawDescs[off+32 : off+34])
+		d := v.rawDescs[off : off+vsk1DescSize]
+		seed := binary.LittleEndian.Uint32(d[20:24])
+		filterOff := int(binary.LittleEndian.Uint32(d[24:28]))
+		segLen := binary.LittleEndian.Uint32(d[28:32])
+		segCount := binary.LittleEndian.Uint16(d[32:34])
 		h0, h1, h2 := vsk1FuseSlots(h, seed, segLen, segCount)
-		fb := v.rawFilters[filterOff:]
+		fb := v.rawFilters[filterOff : filterOff+int(segCount)*int(segLen)]
 		got := fb[h0] ^ fb[h1] ^ fb[h2]
 		return got == vsk1Fingerprint8(h)
 	case VSK1FilterFuse16:
-		seed := binary.LittleEndian.Uint32(v.rawDescs[off+20 : off+24])
-		filterOff := int(binary.LittleEndian.Uint32(v.rawDescs[off+24 : off+28]))
-		segLen := binary.LittleEndian.Uint32(v.rawDescs[off+28 : off+32])
-		segCount := binary.LittleEndian.Uint16(v.rawDescs[off+32 : off+34])
+		d := v.rawDescs[off : off+vsk1DescSize]
+		seed := binary.LittleEndian.Uint32(d[20:24])
+		filterOff := int(binary.LittleEndian.Uint32(d[24:28]))
+		segLen := binary.LittleEndian.Uint32(d[28:32])
+		segCount := binary.LittleEndian.Uint16(d[32:34])
 		h0, h1, h2 := vsk1FuseSlots(h, seed, segLen, segCount)
-		fb := v.rawFilters[filterOff:]
+		fb := v.rawFilters[filterOff : filterOff+int(segCount)*int(segLen)*2]
 		f0 := binary.LittleEndian.Uint16(fb[h0*2 : h0*2+2])
 		f1 := binary.LittleEndian.Uint16(fb[h1*2 : h1*2+2])
 		f2 := binary.LittleEndian.Uint16(fb[h2*2 : h2*2+2])

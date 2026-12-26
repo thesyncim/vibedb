@@ -172,16 +172,31 @@ func efEncodeInto(dst []byte, vals []uint16) []byte {
 		if w > 0 {
 			acc |= uint64(lo) << accBits
 			accBits += w
-			for accBits >= 8 {
-				lowData[pos] = byte(acc)
-				pos++
-				acc >>= 8
-				accBits -= 8
+			if accBits >= 32 {
+				if pos+4 <= len(lowData) {
+					binary.LittleEndian.PutUint32(lowData[pos:], uint32(acc))
+					pos += 4
+					acc >>= 32
+					accBits -= 32
+				} else {
+					for accBits >= 8 {
+						lowData[pos] = byte(acc)
+						pos++
+						acc >>= 8
+						accBits -= 8
+					}
+				}
 			}
 		}
 		hi := int(uint32(v) >> lowBits)
 		bitPos := i + hi
 		highData[bitPos>>3] |= 1 << (uint(bitPos) & 7)
+	}
+	for accBits >= 8 {
+		lowData[pos] = byte(acc)
+		pos++
+		acc >>= 8
+		accBits -= 8
 	}
 	if accBits > 0 {
 		lowData[pos] = byte(acc)
@@ -340,46 +355,37 @@ func efDecodeInto(dst []uint16, data []byte, card int) []uint16 {
 	lowData := data[vrpEFHdrLen : vrpEFHdrLen+lowBytes]
 	highData := data[vrpEFHdrLen+lowBytes:]
 	loMask := uint64((uint32(1) << lowBits) - 1)
-	var acc uint64
-	var accBits uint
-	pos := 0
+	lowLen := len(lowData)
 	dst = dst[:card]
 	oneIdx := 0
+	bitOff := uint(0)
 	wi := 0
 	for wi*8+8 <= len(highData) && oneIdx < card {
 		w := binary.LittleEndian.Uint64(highData[wi*8:])
 		base := wi * 64
-		for w != 0 && oneIdx < card {
-			tz := bits.TrailingZeros64(w)
-			hi := uint16((base + tz - oneIdx) << lowBits)
-			var lo uint16
-			if lowBits > 0 {
-				if accBits < lowBits {
-					if pos+8 <= len(lowData) {
-						acc |= binary.LittleEndian.Uint64(lowData[pos:]) << accBits
-						consumed := (64 - accBits) >> 3
-						pos += int(consumed)
-						accBits += consumed << 3
-					} else {
-						for accBits < lowBits && pos < len(lowData) {
-							acc |= uint64(lowData[pos]) << accBits
-							accBits += 8
-							pos++
-						}
-					}
-				}
-				lo = uint16(acc & loMask)
-				if accBits >= lowBits {
-					acc >>= lowBits
-					accBits -= lowBits
-				} else {
-					acc = 0
-					accBits = 0
-				}
+		if lowBits == 0 {
+			for w != 0 && oneIdx < card {
+				tz := bits.TrailingZeros64(w)
+				dst[oneIdx] = uint16(base + tz - oneIdx)
+				oneIdx++
+				w &= w - 1
 			}
-			dst[oneIdx] = hi | lo
-			oneIdx++
-			w &= w - 1
+		} else {
+			for w != 0 && oneIdx < card {
+				tz := bits.TrailingZeros64(w)
+				hi := uint16((base + tz - oneIdx) << lowBits)
+				pos := int(bitOff >> 3)
+				var lo uint16
+				if pos+8 <= lowLen {
+					lo = uint16((binary.LittleEndian.Uint64(lowData[pos:]) >> (bitOff & 7)) & loMask)
+				} else {
+					lo = efUnpackLowAt(lowData, oneIdx, uint8(lowBits))
+				}
+				dst[oneIdx] = hi | lo
+				bitOff += lowBits
+				oneIdx++
+				w &= w - 1
+			}
 		}
 		wi++
 	}
@@ -388,28 +394,13 @@ func efDecodeInto(dst []uint16, data []byte, card int) []uint16 {
 			hi := uint16((bp - oneIdx) << lowBits)
 			var lo uint16
 			if lowBits > 0 {
-				if accBits < lowBits {
-					if pos+8 <= len(lowData) {
-						acc |= binary.LittleEndian.Uint64(lowData[pos:]) << accBits
-						consumed := (64 - accBits) >> 3
-						pos += int(consumed)
-						accBits += consumed << 3
-					} else {
-						for accBits < lowBits && pos < len(lowData) {
-							acc |= uint64(lowData[pos]) << accBits
-							accBits += 8
-							pos++
-						}
-					}
-				}
-				lo = uint16(acc & loMask)
-				if accBits >= lowBits {
-					acc >>= lowBits
-					accBits -= lowBits
+				pos := int(bitOff >> 3)
+				if pos+8 <= lowLen {
+					lo = uint16((binary.LittleEndian.Uint64(lowData[pos:]) >> (bitOff & 7)) & loMask)
 				} else {
-					acc = 0
-					accBits = 0
+					lo = efUnpackLowAt(lowData, oneIdx, uint8(lowBits))
 				}
+				bitOff += lowBits
 			}
 			dst[oneIdx] = hi | lo
 			oneIdx++
@@ -419,8 +410,8 @@ func efDecodeInto(dst []uint16, data []byte, card int) []uint16 {
 }
 
 // efScatterIntoBitmap decodes a verified Elias-Fano 16-bit container directly
-// into an 8 KiB bitmap in a single rolling 64-bit pass (0 heap allocs, zero
-// intermediate uint16 scratch round-trip).
+// into an 8 KiB bitmap using independent 64-bit low-bit loads (0 heap allocs,
+// zero intermediate uint16 scratch round-trip).
 func efScatterIntoBitmap(dst *[8192]byte, data []byte, card int) {
 	clear(dst[:])
 	if card <= 0 || card > vrpMaxArr || len(data) < vrpEFHdrLen {
@@ -437,48 +428,42 @@ func efScatterIntoBitmap(dst *[8192]byte, data []byte, card int) {
 	lowData := data[vrpEFHdrLen : vrpEFHdrLen+lowBytes]
 	highData := data[vrpEFHdrLen+lowBytes:]
 	loMask := uint64((uint32(1) << lowBits) - 1)
-	var acc uint64
-	var accBits uint
-	pos := 0
+	lowLen := len(lowData)
 	oneIdx := 0
+	bitOff := uint(0)
 	wi := 0
 	for wi*8+8 <= len(highData) && oneIdx < card {
 		w := binary.LittleEndian.Uint64(highData[wi*8:])
 		base := wi * 64
-		for w != 0 && oneIdx < card {
-			tz := bits.TrailingZeros64(w)
-			hi := uint32(base+tz-oneIdx) << lowBits
-			var lo uint32
-			if lowBits > 0 {
-				if accBits < lowBits {
-					if pos+8 <= len(lowData) {
-						acc |= binary.LittleEndian.Uint64(lowData[pos:]) << accBits
-						consumed := (64 - accBits) >> 3
-						pos += int(consumed)
-						accBits += consumed << 3
-					} else {
-						for accBits < lowBits && pos < len(lowData) {
-							acc |= uint64(lowData[pos]) << accBits
-							accBits += 8
-							pos++
-						}
-					}
+		if lowBits == 0 {
+			for w != 0 && oneIdx < card {
+				tz := bits.TrailingZeros64(w)
+				val := uint32(base + tz - oneIdx)
+				if val < 65536 {
+					dst[val>>3] |= 1 << (val & 7)
 				}
-				lo = uint32(acc & loMask)
-				if accBits >= lowBits {
-					acc >>= lowBits
-					accBits -= lowBits
+				oneIdx++
+				w &= w - 1
+			}
+		} else {
+			for w != 0 && oneIdx < card {
+				tz := bits.TrailingZeros64(w)
+				hi := uint32(base+tz-oneIdx) << lowBits
+				pos := int(bitOff >> 3)
+				var lo uint32
+				if pos+8 <= lowLen {
+					lo = uint32((binary.LittleEndian.Uint64(lowData[pos:]) >> (bitOff & 7)) & loMask)
 				} else {
-					acc = 0
-					accBits = 0
+					lo = uint32(efUnpackLowAt(lowData, oneIdx, uint8(lowBits)))
 				}
+				val := hi | lo
+				if val < 65536 {
+					dst[val>>3] |= 1 << (val & 7)
+				}
+				bitOff += lowBits
+				oneIdx++
+				w &= w - 1
 			}
-			val := hi | lo
-			if val < 65536 {
-				dst[val>>3] |= 1 << (val & 7)
-			}
-			oneIdx++
-			w &= w - 1
 		}
 		wi++
 	}
@@ -487,28 +472,13 @@ func efScatterIntoBitmap(dst *[8192]byte, data []byte, card int) {
 			hi := uint32(bp-oneIdx) << lowBits
 			var lo uint32
 			if lowBits > 0 {
-				if accBits < lowBits {
-					if pos+8 <= len(lowData) {
-						acc |= binary.LittleEndian.Uint64(lowData[pos:]) << accBits
-						consumed := (64 - accBits) >> 3
-						pos += int(consumed)
-						accBits += consumed << 3
-					} else {
-						for accBits < lowBits && pos < len(lowData) {
-							acc |= uint64(lowData[pos]) << accBits
-							accBits += 8
-							pos++
-						}
-					}
-				}
-				lo = uint32(acc & loMask)
-				if accBits >= lowBits {
-					acc >>= lowBits
-					accBits -= lowBits
+				pos := int(bitOff >> 3)
+				if pos+8 <= lowLen {
+					lo = uint32((binary.LittleEndian.Uint64(lowData[pos:]) >> (bitOff & 7)) & loMask)
 				} else {
-					acc = 0
-					accBits = 0
+					lo = uint32(efUnpackLowAt(lowData, oneIdx, uint8(lowBits)))
 				}
+				bitOff += lowBits
 			}
 			val := hi | lo
 			if val < 65536 {
@@ -1818,6 +1788,21 @@ func rpBitmapAndNotIntoScalar(dst, a, b []byte) int {
 		total += bits.OnesCount64(v)
 	}
 	return total
+}
+
+func rpBitmapAndAndNotIntoScalar(dstAnd, dstAndNot, a, b []byte) (int, int) {
+	totalAnd, totalNot := 0, 0
+	for i := 0; i < vrpBmpBytes; i += 8 {
+		va := binary.LittleEndian.Uint64(a[i:])
+		vb := binary.LittleEndian.Uint64(b[i:])
+		vAnd := va & vb
+		vNot := va &^ vb
+		binary.LittleEndian.PutUint64(dstAnd[i:], vAnd)
+		binary.LittleEndian.PutUint64(dstAndNot[i:], vNot)
+		totalAnd += bits.OnesCount64(vAnd)
+		totalNot += bits.OnesCount64(vNot)
+	}
+	return totalAnd, totalNot
 }
 
 func rpArrayContainsBinaryU16(data []byte, n int, x uint16) bool {

@@ -70,6 +70,12 @@ func pageChecksumPMULL4(data []byte) uint32 {
 	y0 = x0.CarrylessMultiplyEven(fold).Xor(x2)
 	x0 = x0.CarrylessMultiplyOdd(fold).Xor(y0)
 
+	fold16 := archsimd.LoadUint64x2Array(&crc32cFold16PMULL)
+	for ; i+16 <= len(data); i += 16 {
+		y0 = x0.CarrylessMultiplyEven(fold16).Xor(loadCRC32CBlock128(base, i))
+		x0 = x0.CarrylessMultiplyOdd(fold16).Xor(y0)
+	}
+
 	crc := reduceCRC32C128PMULL(x0)
 	if i == len(data) {
 		return ^crc
@@ -140,6 +146,12 @@ func pageChecksumPMULL9(data []byte) uint32 {
 	fold = archsimd.LoadUint64x2Array(&crc32cFold64PMULL)
 	y0 = x0.CarrylessMultiplyEven(fold)
 	x0 = x0.CarrylessMultiplyOdd(fold).Xor(y0).Xor(x4)
+
+	fold16 := archsimd.LoadUint64x2Array(&crc32cFold16PMULL)
+	for ; i+16 <= len(data); i += 16 {
+		y0 = x0.CarrylessMultiplyEven(fold16).Xor(loadCRC32CBlock128(base, i))
+		x0 = x0.CarrylessMultiplyOdd(fold16).Xor(y0)
+	}
 
 	crc := reduceCRC32C128PMULL(x0)
 	if i == len(data) {

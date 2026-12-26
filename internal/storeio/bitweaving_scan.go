@@ -1,6 +1,7 @@
 package storeio
 
 import (
+	"encoding/binary"
 	"math"
 	"math/bits"
 )
@@ -260,6 +261,371 @@ func (v *BitWeavingView) evalWord(
 	}
 }
 
+// evalGroup16 evaluates a full non-null 16-word (1,024-row) group slice-by-slice
+// so every bit-slice is read sequentially (128 B = 1 cache line on Apple Silicon)
+// with per-word early exit and exact BitsRead telemetry.
+func (v *BitWeavingView) evalGroup16(
+	groupBaseWord int,
+	op BitWeavingOp,
+	loOff, hiOff uint64,
+	out *[bwvGroupWords]uint64,
+) uint64 {
+	const gw = bwvGroupWords
+	const stride = gw * 8
+	const allOnes = ^uint64(0)
+	bw := int(v.bitWidth)
+	grp := v.slices[groupBaseWord*bw*8 : (groupBaseWord+gw)*bw*8]
+	var bitsRead uint64
+	active := uint16(0xffff)
+
+	switch op {
+	case BitWeavingEq:
+		var eq [gw]uint64
+		for i := range eq {
+			eq[i] = allOnes
+		}
+		for s := range bw {
+			if active == 0 {
+				break
+			}
+			row := grp[s*stride : s*stride+stride]
+			bitSet := (loOff>>uint(bw-1-s))&1 != 0
+			if active == 0xffff {
+				bitsRead += gw
+				if bitSet {
+					for lw := range gw {
+						e := eq[lw] & binary.LittleEndian.Uint64(row[lw*8:])
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+					}
+				} else {
+					for lw := range gw {
+						e := eq[lw] &^ binary.LittleEndian.Uint64(row[lw*8:])
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+					}
+				}
+			} else {
+				bitsRead += uint64(bits.OnesCount16(active))
+				m := active
+				if bitSet {
+					for m != 0 {
+						lw := bits.TrailingZeros16(m)
+						e := eq[lw] & binary.LittleEndian.Uint64(row[lw*8:])
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+						m &= m - 1
+					}
+				} else {
+					for m != 0 {
+						lw := bits.TrailingZeros16(m)
+						e := eq[lw] &^ binary.LittleEndian.Uint64(row[lw*8:])
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+						m &= m - 1
+					}
+				}
+			}
+		}
+		*out = eq
+		return bitsRead
+
+	case BitWeavingNe:
+		var eq [gw]uint64
+		for i := range eq {
+			eq[i] = allOnes
+		}
+		for s := range bw {
+			if active == 0 {
+				break
+			}
+			row := grp[s*stride : s*stride+stride]
+			bitSet := (loOff>>uint(bw-1-s))&1 != 0
+			if active == 0xffff {
+				bitsRead += gw
+				if bitSet {
+					for lw := range gw {
+						e := eq[lw] & binary.LittleEndian.Uint64(row[lw*8:])
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+					}
+				} else {
+					for lw := range gw {
+						e := eq[lw] &^ binary.LittleEndian.Uint64(row[lw*8:])
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+					}
+				}
+			} else {
+				bitsRead += uint64(bits.OnesCount16(active))
+				m := active
+				if bitSet {
+					for m != 0 {
+						lw := bits.TrailingZeros16(m)
+						e := eq[lw] & binary.LittleEndian.Uint64(row[lw*8:])
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+						m &= m - 1
+					}
+				} else {
+					for m != 0 {
+						lw := bits.TrailingZeros16(m)
+						e := eq[lw] &^ binary.LittleEndian.Uint64(row[lw*8:])
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+						m &= m - 1
+					}
+				}
+			}
+		}
+		for lw := range gw {
+			out[lw] = ^eq[lw]
+		}
+		return bitsRead
+
+	case BitWeavingLt, BitWeavingLe:
+		var eq, lt [gw]uint64
+		for i := range eq {
+			eq[i] = allOnes
+		}
+		for s := range bw {
+			if active == 0 {
+				break
+			}
+			row := grp[s*stride : s*stride+stride]
+			bitSet := (loOff>>uint(bw-1-s))&1 != 0
+			if active == 0xffff {
+				bitsRead += gw
+				if bitSet {
+					for lw := range gw {
+						col := binary.LittleEndian.Uint64(row[lw*8:])
+						e := eq[lw]
+						lt[lw] |= e &^ col
+						e &= col
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+					}
+				} else {
+					for lw := range gw {
+						e := eq[lw] &^ binary.LittleEndian.Uint64(row[lw*8:])
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+					}
+				}
+			} else {
+				bitsRead += uint64(bits.OnesCount16(active))
+				m := active
+				if bitSet {
+					for m != 0 {
+						lw := bits.TrailingZeros16(m)
+						col := binary.LittleEndian.Uint64(row[lw*8:])
+						e := eq[lw]
+						lt[lw] |= e &^ col
+						e &= col
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+						m &= m - 1
+					}
+				} else {
+					for m != 0 {
+						lw := bits.TrailingZeros16(m)
+						e := eq[lw] &^ binary.LittleEndian.Uint64(row[lw*8:])
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+						m &= m - 1
+					}
+				}
+			}
+		}
+		if op == BitWeavingLe {
+			for lw := range gw {
+				out[lw] = lt[lw] | eq[lw]
+			}
+		} else {
+			*out = lt
+		}
+		return bitsRead
+
+	case BitWeavingGt, BitWeavingGe:
+		var eq, gt [gw]uint64
+		for i := range eq {
+			eq[i] = allOnes
+		}
+		for s := range bw {
+			if active == 0 {
+				break
+			}
+			row := grp[s*stride : s*stride+stride]
+			bitSet := (loOff>>uint(bw-1-s))&1 != 0
+			if active == 0xffff {
+				bitsRead += gw
+				if bitSet {
+					for lw := range gw {
+						e := eq[lw] & binary.LittleEndian.Uint64(row[lw*8:])
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+					}
+				} else {
+					for lw := range gw {
+						col := binary.LittleEndian.Uint64(row[lw*8:])
+						e := eq[lw]
+						gt[lw] |= e & col
+						e &^= col
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+					}
+				}
+			} else {
+				bitsRead += uint64(bits.OnesCount16(active))
+				m := active
+				if bitSet {
+					for m != 0 {
+						lw := bits.TrailingZeros16(m)
+						e := eq[lw] & binary.LittleEndian.Uint64(row[lw*8:])
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+						m &= m - 1
+					}
+				} else {
+					for m != 0 {
+						lw := bits.TrailingZeros16(m)
+						col := binary.LittleEndian.Uint64(row[lw*8:])
+						e := eq[lw]
+						gt[lw] |= e & col
+						e &^= col
+						eq[lw] = e
+						if e == 0 {
+							active &^= uint16(1) << uint(lw)
+						}
+						m &= m - 1
+					}
+				}
+			}
+		}
+		if op == BitWeavingGe {
+			for lw := range gw {
+				out[lw] = gt[lw] | eq[lw]
+			}
+		} else {
+			*out = gt
+		}
+		return bitsRead
+
+	case BitWeavingBetween:
+		var alive, eqLo, eqHi [gw]uint64
+		for i := range alive {
+			alive[i] = allOnes
+			eqLo[i] = allOnes
+			eqHi[i] = allOnes
+		}
+		for s := range bw {
+			if active == 0 {
+				break
+			}
+			row := grp[s*stride : s*stride+stride]
+			shift := uint(bw - 1 - s)
+			loSet := (loOff>>shift)&1 != 0
+			hiSet := (hiOff>>shift)&1 != 0
+			if active == 0xffff {
+				bitsRead += gw
+				for lw := range gw {
+					col := binary.LittleEndian.Uint64(row[lw*8:])
+					al := alive[lw]
+					el := eqLo[lw]
+					eh := eqHi[lw]
+					if loSet {
+						al &^= el &^ col
+						el &= col
+					} else {
+						el &^= col
+					}
+					if hiSet {
+						eh &= col
+					} else {
+						al &^= eh & col
+						eh &^= col
+					}
+					el &= al
+					eh &= al
+					alive[lw] = al
+					eqLo[lw] = el
+					eqHi[lw] = eh
+					if al == 0 || (el|eh) == 0 {
+						active &^= uint16(1) << uint(lw)
+					}
+				}
+			} else {
+				bitsRead += uint64(bits.OnesCount16(active))
+				m := active
+				for m != 0 {
+					lw := bits.TrailingZeros16(m)
+					col := binary.LittleEndian.Uint64(row[lw*8:])
+					al := alive[lw]
+					el := eqLo[lw]
+					eh := eqHi[lw]
+					if loSet {
+						al &^= el &^ col
+						el &= col
+					} else {
+						el &^= col
+					}
+					if hiSet {
+						eh &= col
+					} else {
+						al &^= eh & col
+						eh &^= col
+					}
+					el &= al
+					eh &= al
+					alive[lw] = al
+					eqLo[lw] = el
+					eqHi[lw] = eh
+					if al == 0 || (el|eh) == 0 {
+						active &^= uint16(1) << uint(lw)
+					}
+					m &= m - 1
+				}
+			}
+		}
+		*out = alive
+		return bitsRead
+
+	default:
+		clear(out[:])
+		return 0
+	}
+}
+
 func (v *BitWeavingView) scanBitmap(dst []uint64, op BitWeavingOp, loU, hiU uint64, stats *BitWeavingStats) ([]uint64, error) {
 	if cap(dst) < v.numWords {
 		dst = make([]uint64, v.numWords)
@@ -284,9 +650,14 @@ func (v *BitWeavingView) scanBitmap(dst []uint64, op BitWeavingOp, loU, hiU uint
 		return dst, nil
 	}
 	var bitsRead uint64
+	hasTail := (v.rows & 63) != 0
 	for g := range v.numGroups {
 		gBase := g * bwvGroupWords
 		gw := bwvGroupWordCount(v.numWords, g)
+		if !v.hasNulls && gw == bwvGroupWords && (g < v.numGroups-1 || !hasTail) {
+			bitsRead += v.evalGroup16(gBase, normOp, loOff, hiOff, (*[bwvGroupWords]uint64)(dst[gBase:gBase+bwvGroupWords]))
+			continue
+		}
 		for lw := range gw {
 			w := gBase + lw
 			m, rb := v.evalWord(gBase, gw, lw, v.validWord(w), normOp, loOff, hiOff)
@@ -321,9 +692,18 @@ func (v *BitWeavingView) scanCount(op BitWeavingOp, loU, hiU uint64, stats *BitW
 	}
 	total := 0
 	var bitsRead uint64
+	hasTail := (v.rows & 63) != 0
+	var grpOut [bwvGroupWords]uint64
 	for g := range v.numGroups {
 		gBase := g * bwvGroupWords
 		gw := bwvGroupWordCount(v.numWords, g)
+		if !v.hasNulls && gw == bwvGroupWords && (g < v.numGroups-1 || !hasTail) {
+			bitsRead += v.evalGroup16(gBase, normOp, loOff, hiOff, &grpOut)
+			for _, m := range grpOut {
+				total += bits.OnesCount64(m)
+			}
+			continue
+		}
 		for lw := range gw {
 			w := gBase + lw
 			m, rb := v.evalWord(gBase, gw, lw, v.validWord(w), normOp, loOff, hiOff)
@@ -362,9 +742,23 @@ func (v *BitWeavingView) scanSel(dst []uint32, op BitWeavingOp, loU, hiU uint64,
 		return dst, nil
 	}
 	var bitsRead uint64
+	hasTail := (v.rows & 63) != 0
+	var grpOut [bwvGroupWords]uint64
 	for g := range v.numGroups {
 		gBase := g * bwvGroupWords
 		gw := bwvGroupWordCount(v.numWords, g)
+		if !v.hasNulls && gw == bwvGroupWords && (g < v.numGroups-1 || !hasTail) {
+			bitsRead += v.evalGroup16(gBase, normOp, loOff, hiOff, &grpOut)
+			for lw, m := range grpOut {
+				baseRow := uint32((gBase + lw) * 64)
+				for m != 0 {
+					tz := bits.TrailingZeros64(m)
+					dst = append(dst, baseRow+uint32(tz))
+					m &= m - 1
+				}
+			}
+			continue
+		}
 		for lw := range gw {
 			w := gBase + lw
 			m, rb := v.evalWord(gBase, gw, lw, v.validWord(w), normOp, loOff, hiOff)
