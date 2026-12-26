@@ -374,9 +374,16 @@ func OpenPageCatalogChain(
 	generation := first.header.Generation
 	var previousLogical uint64
 	var seenStack [16]uint64
-	var seenOffsets map[uint64]struct{}
+	var seenTable []uint64
+	var seenZero bool
+	var seenMask uint64
 	if len(pages) > len(seenStack) {
-		seenOffsets = make(map[uint64]struct{}, len(pages))
+		size := 64
+		for size < len(pages)*2 {
+			size <<= 1
+		}
+		seenTable = make([]uint64, size)
+		seenMask = uint64(size - 1)
 	}
 	for i, chainPage := range pages {
 		if err := validatePageCatalogRef(chainPage.Ref, bounds); err != nil {
@@ -384,22 +391,40 @@ func OpenPageCatalogChain(
 				"%w: chain reference %d", ErrPageCatalogCorrupt, i,
 			)
 		}
-		if seenOffsets != nil {
-			if _, exists := seenOffsets[chainPage.Ref.Offset]; exists {
-				return nil, fmt.Errorf(
-					"%w: duplicate chain extent", ErrPageCatalogCorrupt,
-				)
+		off := chainPage.Ref.Offset
+		if seenTable != nil {
+			if off == 0 {
+				if seenZero {
+					return nil, fmt.Errorf(
+						"%w: duplicate chain extent", ErrPageCatalogCorrupt,
+					)
+				}
+				seenZero = true
+			} else {
+				slot := cascadeMix64(off) & seenMask
+				for {
+					cur := seenTable[slot]
+					if cur == 0 {
+						seenTable[slot] = off
+						break
+					}
+					if cur == off {
+						return nil, fmt.Errorf(
+							"%w: duplicate chain extent", ErrPageCatalogCorrupt,
+						)
+					}
+					slot = (slot + 1) & seenMask
+				}
 			}
-			seenOffsets[chainPage.Ref.Offset] = struct{}{}
 		} else {
 			for j := range i {
-				if seenStack[j] == chainPage.Ref.Offset {
+				if seenStack[j] == off {
 					return nil, fmt.Errorf(
 						"%w: duplicate chain extent", ErrPageCatalogCorrupt,
 					)
 				}
 			}
-			seenStack[i] = chainPage.Ref.Offset
+			seenStack[i] = off
 		}
 		if len(chainPage.Page) != int(chainPage.Ref.Length) {
 			return nil, fmt.Errorf(
