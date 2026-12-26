@@ -197,7 +197,7 @@ func (p *Prepared) ExecDirectPGv3Int64(
 			tbl.collection.HoldAcks()
 			h, updated, derr = tbl.collection.UpdateJSONIntFieldDirect(pkKey, entry.fieldKey, op, operand)
 			drainNow := h && updated && derr == nil && !tbl.conflicts.recordWriteNoActiveAtomic() &&
-				enqueuePendingConflict(db, tbl, string(pkKey), nil, 0)
+				enqueuePendingConflict(db, tbl, pkKey, nil, 0)
 			ack := tbl.releaseTable()
 			db.mu.RUnlock()
 			if drainNow {
@@ -370,7 +370,7 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 		}
 		anyHandled = true
 		if ops[i].Updated && ops[i].Err == nil && !tbl.conflicts.recordWriteNoActiveAtomic() &&
-			enqueuePendingConflict(db, tbl, string(ops[i].Key), nil, 0) {
+			enqueuePendingConflict(db, tbl, ops[i].Key, nil, 0) {
 			drainNow = true
 		}
 	}

@@ -1416,7 +1416,7 @@ func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqld
 			_, err = col.Put(key, buf)
 			if (err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown)) &&
 				(len(t.conflicts.clock.Active) != 0 || t.conflicts.driverArmed) {
-				drainNow = enqueuePendingConflict(d, t, string(key), nil, 0)
+				drainNow = enqueuePendingConflict(d, t, key, nil, 0)
 			}
 		}
 		ack := t.releaseTable()

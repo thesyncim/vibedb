@@ -532,7 +532,7 @@ func (d *database) applySingleDirectWriteLocked(t *table, r *directWriteReq) boo
 		r.updated = updated
 		r.err = derr
 		return h && updated && derr == nil && !t.conflicts.recordWriteNoActiveAtomic() &&
-			enqueuePendingConflict(d, t, string(r.key), nil, 0)
+			enqueuePendingConflict(d, t, r.key, nil, 0)
 	}
 	col := t.collection
 	found, err := col.LatestContainsKey(r.key)
@@ -549,7 +549,7 @@ func (d *database) applySingleDirectWriteLocked(t *table, r *directWriteReq) boo
 		}
 		if err == nil || col.LatestGeneration() != before {
 			if !t.conflicts.recordWriteNoActiveAtomic() {
-				drainNow = enqueuePendingConflict(d, t, string(r.key), nil, 0)
+				drainNow = enqueuePendingConflict(d, t, r.key, nil, 0)
 			}
 			if r.hasGen {
 				d.pgftsOnPutNewTSVLocked(r.tableName, t, r.key, r.genColPath, r.tsv, r.doc)
@@ -585,7 +585,7 @@ func (d *database) applyDirectUpdateRunLocked(t *table, run []*directWriteReq, s
 			r.err = batchErr
 		}
 		if ops[i].Handled && ops[i].Updated && r.err == nil && !t.conflicts.recordWriteNoActiveAtomic() &&
-			enqueuePendingConflict(d, t, string(r.key), nil, 0) {
+			enqueuePendingConflict(d, t, r.key, nil, 0) {
 			drainNow = true
 		}
 	}
@@ -657,7 +657,7 @@ func (d *database) applyDirectInsertRunLocked(t *table, run []*directWriteReq, s
 		}
 		anyPub = true
 		if !t.conflicts.recordWriteNoActiveAtomic() &&
-			enqueuePendingConflict(d, t, string(r.key), nil, 0) {
+			enqueuePendingConflict(d, t, r.key, nil, 0) {
 			drainNow = true
 		}
 	}

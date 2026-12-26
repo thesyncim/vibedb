@@ -789,7 +789,7 @@ func (state *txTable) materializeCopyBulkSlab() error {
 	} else {
 		set := state.writes.spill
 		for r := range s.rows {
-			ks := string(keyArena[keyOffs[r]:keyOffs[r+1]])
+			ks := byteview.String(keyArena[keyOffs[r]:keyOffs[r+1]])
 			doc := docArena[docOffs[r]:docOffs[r+1]:docOffs[r+1]]
 			if _, existed, err := set.put(ks, doc, false, false, rev); err != nil {
 				return err

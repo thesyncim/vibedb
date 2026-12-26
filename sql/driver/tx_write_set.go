@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // txWriteSet is one table's pending writes in a transaction: at most one
@@ -152,6 +154,11 @@ func (w *txWriteSet) has(key string) bool {
 	}
 	_, ok := w.pending[key]
 	return ok
+}
+
+// hasBytes reports whether key has a pending entry without allocating a string.
+func (w *txWriteSet) hasBytes(key []byte) bool {
+	return w.has(byteview.String(key))
 }
 
 // at returns the i-th distinct key in first-write order and its entry.

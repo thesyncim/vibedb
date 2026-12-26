@@ -424,7 +424,7 @@ func (transaction *tx) rangeVisible(ctx context.Context, state *txTable, visit f
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if shadowed := state.writes.has(string(key)); shadowed {
+				if shadowed := state.writes.hasBytes(key); shadowed {
 					return nil
 				}
 				if !state.Keep(key) {
