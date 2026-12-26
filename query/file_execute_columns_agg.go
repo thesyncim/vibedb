@@ -536,27 +536,24 @@ func (g *fastIntGroupTable) consumeHyper(keys, vals []int64) bool {
 	}
 	g.hyperKeys = append(g.hyperKeys, keys...)
 	if vals != nil {
-		// Track saturating positive and negative magnitudes separately.
-		// If posSat <= MaxInt64 && negSat <= MaxInt64, no subset sum can ever overflow int64.
+		// Track saturating positive and negative magnitudes separately without
+		// branching on the sign of each element. If posSat <= MaxInt64 &&
+		// negSat <= MaxInt64, no subset sum can ever overflow int64.
+		if g.hyperOverflowRisk {
+			return false
+		}
 		posSat := g.hyperPosSat
 		negSat := g.hyperNegSat
 		for _, v := range vals {
-			if v >= 0 {
-				uv := uint64(v)
-				if posSat > uint64(math.MaxInt64)-uv {
-					posSat = math.MaxUint64
-					g.hyperOverflowRisk = true
-					break
-				}
-				posSat += uv
-			} else {
-				uv := uint64(-v)
-				if uv > uint64(math.MaxInt64) || negSat > uint64(math.MaxInt64)-uv {
-					negSat = math.MaxUint64
-					g.hyperOverflowRisk = true
-					break
-				}
-				negSat += uv
+			mask := uint64(v >> 63) // 0 for v >= 0, ^0 for v < 0
+			uv := uint64(v)
+			posSat += uv &^ mask
+			negSat += (0 - uv) & mask // for MinInt64: 1<<63, setting sign bit
+			if int64(posSat|negSat) < 0 {
+				posSat = math.MaxUint64
+				negSat = math.MaxUint64
+				g.hyperOverflowRisk = true
+				break
 			}
 		}
 		g.hyperPosSat = posSat
@@ -634,31 +631,72 @@ func (g *fastIntGroupTable) consumeKeysVals(keys, vals []int64) error {
 	groups := g.groups
 	gen := g.gen
 	base := g.rows
-	for i, key := range keys {
-		if len(groups)*10+10 > len(slots)*7 {
-			g.groups = groups
-			if !g.grow() {
-				g.declined = true
-				return tableaccess.ErrStop
+	if vals == nil {
+		for i, key := range keys {
+			at := int(integerGroupHash(key) & mask)
+			for {
+				s := &slots[at]
+				if s.gen != gen {
+					if len(groups)*10+10 > len(slots)*7 {
+						g.groups = groups
+						if !g.grow() {
+							g.declined = true
+							return tableaccess.ErrStop
+						}
+						slots = g.slots
+						mask = uint64(len(slots) - 1)
+						groups = g.groups
+						gen = g.gen
+						at = int(integerGroupHash(key) & mask)
+						for slots[at].gen == gen {
+							at = (at + 1) & int(mask)
+						}
+						s = &slots[at]
+					}
+					id := int32(len(groups))
+					groups = append(groups, fastIntGroupEntry{key: key, count: 1, first: base + uint64(i)})
+					s.key, s.group, s.gen = key, id, gen
+					break
+				}
+				if s.key == key {
+					groups[s.group].count++
+					break
+				}
+				at = (at + 1) & int(mask)
 			}
-			slots = g.slots
-			mask = uint64(len(slots) - 1)
-			groups = g.groups
-			gen = g.gen
 		}
-		at := int(integerGroupHash(key) & mask)
-		for {
-			s := &slots[at]
-			if s.gen != gen {
-				id := int32(len(groups))
-				groups = append(groups, fastIntGroupEntry{key: key, first: base + uint64(i)})
-				s.key, s.group, s.gen = key, id, gen
-			}
-			if s.key == key {
-				entry := &groups[s.group]
-				entry.count++
-				if vals != nil {
-					v := vals[i]
+	} else {
+		_ = vals[n-1]
+		for i, key := range keys {
+			v := vals[i]
+			at := int(integerGroupHash(key) & mask)
+			for {
+				s := &slots[at]
+				if s.gen != gen {
+					if len(groups)*10+10 > len(slots)*7 {
+						g.groups = groups
+						if !g.grow() {
+							g.declined = true
+							return tableaccess.ErrStop
+						}
+						slots = g.slots
+						mask = uint64(len(slots) - 1)
+						groups = g.groups
+						gen = g.gen
+						at = int(integerGroupHash(key) & mask)
+						for slots[at].gen == gen {
+							at = (at + 1) & int(mask)
+						}
+						s = &slots[at]
+					}
+					id := int32(len(groups))
+					groups = append(groups, fastIntGroupEntry{key: key, count: 1, sum: v, first: base + uint64(i)})
+					s.key, s.group, s.gen = key, id, gen
+					break
+				}
+				if s.key == key {
+					entry := &groups[s.group]
+					entry.count++
 					sum := entry.sum + v
 					if ((entry.sum ^ sum) & (v ^ sum)) < 0 {
 						g.groups = groups
@@ -666,10 +704,10 @@ func (g *fastIntGroupTable) consumeKeysVals(keys, vals []int64) error {
 						return tableaccess.ErrStop
 					}
 					entry.sum = sum
+					break
 				}
-				break
+				at = (at + 1) & int(mask)
 			}
-			at = (at + 1) & int(mask)
 		}
 	}
 	g.groups = groups

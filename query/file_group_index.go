@@ -19,17 +19,8 @@ type fileGroupIndexSlot struct {
 	groupID uint32
 }
 
-var fileGroupIndexEmptyCtrl = [swissGroupWidth]byte{
-	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
-	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
-	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
-	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
-}
-
 func fillFileGroupIndexCtrlEmpty(ctrl []byte) {
-	for i := 0; i < len(ctrl); i += swissGroupWidth {
-		copy(ctrl[i:i+swissGroupWidth], fileGroupIndexEmptyCtrl[:])
-	}
+	fillSwissCtrlEmpty(ctrl)
 }
 
 // fileGroupIndex is a 100% pointer-free (noscan), 16-way SIMD H2 SwissTable
@@ -103,15 +94,33 @@ func (t *fileGroupIndex) lookupBytesSlot(
 	for {
 		base := g * swissGroupWidth
 		grp := (*[16]byte)(ctrl[base:])
-		for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
-			cand := base + uint(bits.TrailingZeros16(matches))
-			s := slots[cand]
-			if s.hash == hash && string(key) == groups[s.groupID].key {
-				return int(s.groupID), cand, true
+		if swissUseSparseSWAR {
+			m0, m1 := swissMatchH2Sparse(grp, h2)
+			for ; m0 != 0; m0 &= m0 - 1 {
+				cand := base + uint(bits.TrailingZeros64(m0)>>3)
+				s := slots[cand]
+				if s.hash == hash && string(key) == groups[s.groupID].key {
+					return int(s.groupID), cand, true
+				}
+			}
+			for ; m1 != 0; m1 &= m1 - 1 {
+				cand := base + 8 + uint(bits.TrailingZeros64(m1)>>3)
+				s := slots[cand]
+				if s.hash == hash && string(key) == groups[s.groupID].key {
+					return int(s.groupID), cand, true
+				}
+			}
+		} else {
+			for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
+				cand := base + uint(bits.TrailingZeros16(matches))
+				s := slots[cand]
+				if s.hash == hash && string(key) == groups[s.groupID].key {
+					return int(s.groupID), cand, true
+				}
 			}
 		}
-		if empty := swissMatchEmpty(grp); empty != 0 {
-			return 0, base + uint(bits.TrailingZeros16(empty)), false
+		if lane, ok := swissFirstEmpty(grp); ok {
+			return 0, base + uint(lane), false
 		}
 		g = (g + step) & mask
 		step++
@@ -154,15 +163,33 @@ func (t *fileGroupIndex) lookupStringSlot(
 	for {
 		base := g * swissGroupWidth
 		grp := (*[16]byte)(ctrl[base:])
-		for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
-			cand := base + uint(bits.TrailingZeros16(matches))
-			s := slots[cand]
-			if s.hash == hash && key == groups[s.groupID].key {
-				return int(s.groupID), cand, true
+		if swissUseSparseSWAR {
+			m0, m1 := swissMatchH2Sparse(grp, h2)
+			for ; m0 != 0; m0 &= m0 - 1 {
+				cand := base + uint(bits.TrailingZeros64(m0)>>3)
+				s := slots[cand]
+				if s.hash == hash && key == groups[s.groupID].key {
+					return int(s.groupID), cand, true
+				}
+			}
+			for ; m1 != 0; m1 &= m1 - 1 {
+				cand := base + 8 + uint(bits.TrailingZeros64(m1)>>3)
+				s := slots[cand]
+				if s.hash == hash && key == groups[s.groupID].key {
+					return int(s.groupID), cand, true
+				}
+			}
+		} else {
+			for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
+				cand := base + uint(bits.TrailingZeros16(matches))
+				s := slots[cand]
+				if s.hash == hash && key == groups[s.groupID].key {
+					return int(s.groupID), cand, true
+				}
 			}
 		}
-		if empty := swissMatchEmpty(grp); empty != 0 {
-			return 0, base + uint(bits.TrailingZeros16(empty)), false
+		if lane, ok := swissFirstEmpty(grp); ok {
+			return 0, base + uint(lane), false
 		}
 		g = (g + step) & mask
 		step++
@@ -211,8 +238,8 @@ func (t *fileGroupIndex) insertHash(hash uint32, groupID int) {
 	for {
 		base := g * swissGroupWidth
 		grp := (*[16]byte)(ctrl[base:])
-		if empty := swissMatchEmpty(grp); empty != 0 {
-			idx := base + uint(bits.TrailingZeros16(empty))
+		if lane, ok := swissFirstEmpty(grp); ok {
+			idx := base + uint(lane)
 			ctrl[idx] = h2
 			if idx < swissGroupWidth {
 				ctrl[uint(len(slots))+idx] = h2
@@ -258,8 +285,8 @@ func (t *fileGroupIndex) grow() {
 			for {
 				base := g * swissGroupWidth
 				grp := (*[16]byte)(newCtrl[base:])
-				if empty := swissMatchEmpty(grp); empty != 0 {
-					idx := base + uint(bits.TrailingZeros16(empty))
+				if lane, ok := swissFirstEmpty(grp); ok {
+					idx := base + uint(lane)
 					newCtrl[idx] = h2
 					if idx < swissGroupWidth {
 						newCtrl[uint(newCap)+idx] = h2

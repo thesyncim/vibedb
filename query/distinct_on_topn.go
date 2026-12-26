@@ -221,11 +221,25 @@ func (g *GroupTopN) growTable() {
 // entryBetter reports whether a precedes b under the configured ORDER BY
 // (sort key, optional tie-breaker, and deterministic input RowID fallback).
 func (g *GroupTopN) entryBetter(a, b TopNEntry) bool {
-	if c := compareNullableInt64(a.SortKey, a.SortNull, b.SortKey, b.SortNull, g.cfg.Sort.Desc, g.sortNF); c != 0 {
+	if !a.SortNull && !b.SortNull {
+		if a.SortKey != b.SortKey {
+			if g.cfg.Sort.Desc {
+				return a.SortKey > b.SortKey
+			}
+			return a.SortKey < b.SortKey
+		}
+	} else if c := compareNullableInt64(a.SortKey, a.SortNull, b.SortKey, b.SortNull, g.cfg.Sort.Desc, g.sortNF); c != 0 {
 		return c < 0
 	}
 	if g.cfg.UseTieBreaker {
-		if c := compareNullableInt64(a.TieBreaker, a.TieNull, b.TieBreaker, b.TieNull, g.cfg.Tie.Desc, g.tieNF); c != 0 {
+		if !a.TieNull && !b.TieNull {
+			if a.TieBreaker != b.TieBreaker {
+				if g.cfg.Tie.Desc {
+					return a.TieBreaker > b.TieBreaker
+				}
+				return a.TieBreaker < b.TieBreaker
+			}
+		} else if c := compareNullableInt64(a.TieBreaker, a.TieNull, b.TieBreaker, b.TieNull, g.cfg.Tie.Desc, g.tieNF); c != 0 {
 			return c < 0
 		}
 	}
@@ -265,21 +279,33 @@ func compareNullableInt64(av int64, aNull bool, bv int64, bNull bool, desc, null
 
 // Observe processes one non-NULL group row in a single streaming pass.
 func (g *GroupTopN) Observe(groupKey uint64, entry TopNEntry) {
-	if len(g.slots) == 0 || (len(g.groups)+1)*2 > len(g.slots) {
+	if len(g.slots) == 0 {
 		g.growTable()
 	}
+	slots := g.slots
 	mask := g.slotMask
 	gen := g.gen
+	limit := g.cfg.LimitPerGroup
 	idx := hashTopNGroupKey(groupKey) & mask
 	for {
-		s := &g.slots[idx]
+		s := &slots[idx]
 		if s.gen != gen {
+			if (len(g.groups)+1)*2 > len(slots) {
+				g.growTable()
+				slots = g.slots
+				mask = g.slotMask
+				idx = hashTopNGroupKey(groupKey) & mask
+				for slots[idx].gen == gen {
+					idx = (idx + 1) & mask
+				}
+				s = &slots[idx]
+			}
 			gi := int32(len(g.groups))
 			s.groupKey = groupKey
 			s.gen = gen
 			s.flags = 1
 			s.groupIdx = gi
-			if g.cfg.LimitPerGroup == 1 {
+			if limit == 1 {
 				g.groups = append(g.groups, topNGroupMeta{
 					groupKey: groupKey,
 					count:    1,
@@ -291,7 +317,6 @@ func (g *GroupTopN) Observe(groupKey uint64, entry TopNEntry) {
 				groupKey: groupKey,
 				count:    1,
 			})
-			limit := g.cfg.LimitPerGroup
 			base := len(g.heaps)
 			need := base + limit
 			if cap(g.heaps) < need {
@@ -307,13 +332,12 @@ func (g *GroupTopN) Observe(groupKey uint64, entry TopNEntry) {
 		if s.groupKey == groupKey {
 			gi := s.groupIdx
 			meta := &g.groups[gi]
-			if g.cfg.LimitPerGroup == 1 {
+			if limit == 1 {
 				if g.entryBetter(entry, meta.winner) {
 					meta.winner = entry
 				}
 				return
 			}
-			limit := g.cfg.LimitPerGroup
 			base := int(gi) * limit
 			h := g.heaps[base : base+limit]
 			cnt := int(meta.count)
