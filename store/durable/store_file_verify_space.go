@@ -137,7 +137,10 @@ func (w *verifyWalker) checkSpaceAccounting() {
 // describePageAt names the page whose header starts at offset, when one
 // decodes there.
 func (w *verifyWalker) describePageAt(offset uint64) string {
-	page := make([]byte, w.pageSize)
+	if uint64(cap(w.describeScratch)) < uint64(w.pageSize) {
+		w.describeScratch = make([]byte, w.pageSize)
+	}
+	page := w.describeScratch[:w.pageSize]
 	if _, err := w.file.ReadAt(page, int64(offset)); err != nil {
 		return ""
 	}

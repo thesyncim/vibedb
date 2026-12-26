@@ -253,8 +253,9 @@ type verifyWalker struct {
 	idx *verifyIndexCheck
 	// skipIndexCount is the persisted skip-index path count loaded from the
 	// page catalog when skipCountKnown is true.
-	skipCountKnown bool
-	skipIndexCount int
+	skipCountKnown  bool
+	skipIndexCount  int
+	describeScratch []byte
 	// quiet suppresses findings, extent records, and page counts while the
 	// cross-check re-walks an already validated index to name postings.
 	quiet bool
@@ -672,6 +673,33 @@ func (w *verifyWalker) walkPageCatalog() {
 // them, and the walk then continues into anchors and leaves — which that opener
 // deliberately skips — so every durable primary page is checksum-, identity-,
 // and structure-validated, and every live key is ordering-checked.
+func (w *verifyWalker) openCatalogNode(
+	ref storeio.PageRef, kind string, level storeio.GlobalTabletCatalogNodeLevel,
+	pageID uint32,
+) (storeio.GlobalTabletCatalogNodeView, bool) {
+	w.record(ref, kind)
+	page, err := w.readExtent(ref.Offset, uint64(ref.Length))
+	if err != nil {
+		w.fail(kind, ref.Offset, ref.LogicalID, "read: %v", err)
+		return storeio.GlobalTabletCatalogNodeView{}, false
+	}
+	node, err := storeio.OpenGlobalTabletCatalogNode(page, ref, w.catBounds)
+	if err != nil {
+		w.fail(kind, ref.Offset, ref.LogicalID, "open: %v", err)
+		return storeio.GlobalTabletCatalogNodeView{}, false
+	}
+	if node.Level() != level || node.PageID() != pageID || node.Count() == 0 ||
+		(level == storeio.GlobalTabletCatalogBranch &&
+			node.ChildLevel() != storeio.GlobalTabletCatalogLeaf) {
+		w.fail(kind, ref.Offset, ref.LogicalID,
+			"catalog %s shape level=%d pageID=%d count=%d",
+			kind, node.Level(), node.PageID(), node.Count())
+		return storeio.GlobalTabletCatalogNodeView{}, false
+	}
+	w.count(kind)
+	return node, true
+}
+
 func (w *verifyWalker) walkPrimary() {
 	ref := w.root.PrimaryRoot
 	if ref.Kind == storeio.PagePrimaryLeaf {
@@ -686,25 +714,10 @@ func (w *verifyWalker) walkPrimary() {
 		})
 		return
 	}
-	w.record(ref, "primary-catalog")
-	page, err := w.readExtent(ref.Offset, uint64(ref.Length))
-	if err != nil {
-		w.fail("primary-catalog", ref.Offset, ref.LogicalID, "read: %v", err)
+	node, ok := w.openCatalogNode(ref, "primary-catalog", storeio.GlobalTabletCatalogRoot, 0)
+	if !ok {
 		return
 	}
-	node, err := storeio.OpenGlobalTabletCatalogNode(page, ref, w.catBounds)
-	if err != nil {
-		w.fail("primary-catalog", ref.Offset, ref.LogicalID, "open: %v", err)
-		return
-	}
-	if node.Level() != storeio.GlobalTabletCatalogRoot ||
-		node.PageID() != 0 || node.Count() == 0 {
-		w.fail("primary-catalog", ref.Offset, ref.LogicalID,
-			"catalog root shape level=%d pageID=%d count=%d",
-			node.Level(), node.PageID(), node.Count())
-		return
-	}
-	w.count("primary-catalog")
 	childLevel := node.ChildLevel()
 	cursor := node.LowerBound(nil)
 	for {
@@ -730,28 +743,12 @@ func (w *verifyWalker) walkPrimary() {
 }
 
 func (w *verifyWalker) walkCatalogBranch(route storeio.GlobalTabletCatalogNodeRoute) {
-	w.record(route.Ref, "primary-catalog-branch")
-	page, err := w.readExtent(route.Ref.Offset, uint64(route.Ref.Length))
-	if err != nil {
-		w.fail("primary-catalog-branch", route.Ref.Offset, route.Ref.LogicalID,
-			"read: %v", err)
+	branch, ok := w.openCatalogNode(
+		route.Ref, "primary-catalog-branch", storeio.GlobalTabletCatalogBranch, route.ID,
+	)
+	if !ok {
 		return
 	}
-	branch, err := storeio.OpenGlobalTabletCatalogNode(page, route.Ref, w.catBounds)
-	if err != nil {
-		w.fail("primary-catalog-branch", route.Ref.Offset, route.Ref.LogicalID,
-			"open: %v", err)
-		return
-	}
-	if branch.Level() != storeio.GlobalTabletCatalogBranch ||
-		branch.PageID() != route.ID ||
-		branch.ChildLevel() != storeio.GlobalTabletCatalogLeaf ||
-		branch.Count() == 0 {
-		w.fail("primary-catalog-branch", route.Ref.Offset, route.Ref.LogicalID,
-			"catalog branch shape")
-		return
-	}
-	w.count("primary-catalog-branch")
 	cursor := branch.LowerBound(nil)
 	for {
 		leafRoute, ok := cursor.Route()
@@ -768,26 +765,12 @@ func (w *verifyWalker) walkCatalogBranch(route storeio.GlobalTabletCatalogNodeRo
 }
 
 func (w *verifyWalker) walkCatalogLeaf(route storeio.GlobalTabletCatalogNodeRoute) {
-	w.record(route.Ref, "primary-catalog-leaf")
-	page, err := w.readExtent(route.Ref.Offset, uint64(route.Ref.Length))
-	if err != nil {
-		w.fail("primary-catalog-leaf", route.Ref.Offset, route.Ref.LogicalID,
-			"read: %v", err)
+	leaf, ok := w.openCatalogNode(
+		route.Ref, "primary-catalog-leaf", storeio.GlobalTabletCatalogLeaf, route.ID,
+	)
+	if !ok {
 		return
 	}
-	leaf, err := storeio.OpenGlobalTabletCatalogNode(page, route.Ref, w.catBounds)
-	if err != nil {
-		w.fail("primary-catalog-leaf", route.Ref.Offset, route.Ref.LogicalID,
-			"open: %v", err)
-		return
-	}
-	if leaf.Level() != storeio.GlobalTabletCatalogLeaf ||
-		leaf.PageID() != route.ID || leaf.Count() == 0 {
-		w.fail("primary-catalog-leaf", route.Ref.Offset, route.Ref.LogicalID,
-			"catalog leaf shape")
-		return
-	}
-	w.count("primary-catalog-leaf")
 	cursor := leaf.LowerBound(nil)
 	for {
 		tabletRoute, ok := cursor.Route()
@@ -1305,25 +1288,13 @@ func Salvage(src, out *os.File, options Options) (SalvageReport, error) {
 	type salvagedRecord struct{ key, value []byte }
 	var records []salvagedRecord
 	for _, hit := range compactHits {
-		logicalID := hit.logicalID
-		buf := make([]byte, hit.length)
-		if _, err := src.ReadAt(buf, int64(hit.offset)); err != nil {
-			return report, err
-		}
-		bucket := storeio.BucketID(logicalID - storeio.PrimaryLeafLogicalIDBase)
-		expected := storeio.PageRef{
-			Offset: hit.offset, LogicalID: logicalID,
-			Generation: hit.generation, Length: uint32(hit.length),
-			Kind: storeio.PagePrimaryLeaf,
-		}
-		stripe, err := storeio.OpenCompactPrimaryStripe(
-			buf, bootstrap.StoreID, bucket, expected,
-			salvageSelectingGeneration, leafBounds,
+		var stripe storeio.CompactPrimaryStripeView
+		var err error
+		stripe, scanBuf, err = salvageOpenCompactLeaf(
+			src, scanBuf, bootstrap.StoreID, leafBounds, hit,
 		)
 		if err != nil {
-			return report, fmt.Errorf(
-				"vibedb: salvage re-open compact leaf: %w", err,
-			)
+			return report, err
 		}
 		report.BucketsKept++
 		var keyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
@@ -1379,6 +1350,45 @@ func Salvage(src, out *os.File, options Options) (SalvageReport, error) {
 	return report, nil
 }
 
+func salvageReadLeaf(
+	src *os.File, buf []byte, hit salvageLeafHit,
+) ([]byte, storeio.BucketID, storeio.PageRef, error) {
+	if uint64(cap(buf)) < hit.length {
+		buf = make([]byte, hit.length)
+	} else {
+		buf = buf[:hit.length]
+	}
+	if _, err := src.ReadAt(buf, int64(hit.offset)); err != nil {
+		return buf, 0, storeio.PageRef{}, err
+	}
+	bucket := storeio.BucketID(hit.logicalID - storeio.PrimaryLeafLogicalIDBase)
+	expected := storeio.PageRef{
+		Offset: hit.offset, LogicalID: hit.logicalID,
+		Generation: hit.generation, Length: uint32(hit.length),
+		Kind: storeio.PagePrimaryLeaf,
+	}
+	return buf, bucket, expected, nil
+}
+
+func salvageOpenCompactLeaf(
+	src *os.File, buf []byte, storeID [16]byte,
+	leafBounds storeio.CommonPrimaryLeafBounds, hit salvageLeafHit,
+) (storeio.CompactPrimaryStripeView, []byte, error) {
+	buf, bucket, expected, err := salvageReadLeaf(src, buf, hit)
+	if err != nil {
+		return storeio.CompactPrimaryStripeView{}, buf, err
+	}
+	stripe, err := storeio.OpenCompactPrimaryStripe(
+		buf, storeID, bucket, expected, salvageSelectingGeneration, leafBounds,
+	)
+	if err != nil {
+		return storeio.CompactPrimaryStripeView{}, buf, fmt.Errorf(
+			"vibedb: salvage re-open compact leaf: %w", err,
+		)
+	}
+	return stripe, buf, nil
+}
+
 // salvageColumnarLeaves rebuilds a clean "VCSB" columnar store from surviving
 // validated columnar leaves in ascending (generation, offset) order so newer
 // generations supersede older duplicates across overlapping split history.
@@ -1391,25 +1401,15 @@ func salvageColumnarLeaves(
 	columnarHits []salvageLeafHit,
 	report SalvageReport,
 ) (SalvageReport, error) {
+	var buf []byte
 	// Reject mixed stores containing non-empty compact ("VCS1") leaves alongside
 	// columnar ("VCSB") leaves; empty compact leaves from initial Create are ignored.
 	for _, hit := range compactHits {
-		buf := make([]byte, hit.length)
-		if _, err := src.ReadAt(buf, int64(hit.offset)); err != nil {
-			return report, err
-		}
-		bucket := storeio.BucketID(hit.logicalID - storeio.PrimaryLeafLogicalIDBase)
-		expected := storeio.PageRef{
-			Offset: hit.offset, LogicalID: hit.logicalID,
-			Generation: hit.generation, Length: uint32(hit.length),
-			Kind: storeio.PagePrimaryLeaf,
-		}
-		stripe, err := storeio.OpenCompactPrimaryStripe(
-			buf, storeID, bucket, expected,
-			salvageSelectingGeneration, leafBounds,
-		)
+		var stripe storeio.CompactPrimaryStripeView
+		var err error
+		stripe, buf, err = salvageOpenCompactLeaf(src, buf, storeID, leafBounds, hit)
 		if err != nil {
-			return report, fmt.Errorf("vibedb: salvage re-open compact leaf: %w", err)
+			return report, err
 		}
 		if stripe.Len() != 0 {
 			return report, ErrColumnarLeafMismatch
@@ -1442,15 +1442,11 @@ func salvageColumnarLeaves(
 		keyArena []byte
 	)
 	for _, hit := range columnarHits {
-		buf := make([]byte, hit.length)
-		if _, err := src.ReadAt(buf, int64(hit.offset)); err != nil {
+		var bucket storeio.BucketID
+		var expected storeio.PageRef
+		buf, bucket, expected, err = salvageReadLeaf(src, buf, hit)
+		if err != nil {
 			return report, err
-		}
-		bucket := storeio.BucketID(hit.logicalID - storeio.PrimaryLeafLogicalIDBase)
-		expected := storeio.PageRef{
-			Offset: hit.offset, LogicalID: hit.logicalID,
-			Generation: hit.generation, Length: uint32(hit.length),
-			Kind: storeio.PagePrimaryLeaf,
 		}
 		view, err := storeio.OpenColumnarPrimaryLeaf(
 			buf, storeID, bucket, expected,

@@ -152,20 +152,28 @@ func (c *Table) planBufferedPrimaryOverflowChain(
 	return head, totalBytes, pages, err
 }
 
+func (c *Table) overflowChainPerPage(
+	value []byte, generation, baseOffset, baseLogicalID uint64,
+) (int, error) {
+	if len(value) == 0 || len(value) > c.options.MaxDocumentBytes ||
+		generation == 0 || baseLogicalID == 0 || c.options.PageSize <= 0 ||
+		baseOffset%uint64(c.options.PageSize) != 0 {
+		return 0, fmt.Errorf("%w: overflow value layout", storeio.ErrInvalidWrite)
+	}
+	perPage := c.options.MaxPageSize - primaryOverflowPageOverhead
+	if perPage <= 0 {
+		return 0, storeio.ErrInvalidWrite
+	}
+	return perPage, nil
+}
+
 func (c *Table) planBufferedPrimaryOverflowChainWithDirty(
 	value []byte, generation, baseOffset, baseLogicalID uint64,
 	accountDirty bool,
 ) (head storeio.PageRef, totalBytes, dirtyBytes uint64, pages int, err error) {
-	if len(value) == 0 || len(value) > c.options.MaxDocumentBytes ||
-		generation == 0 || baseLogicalID == 0 || c.options.PageSize <= 0 ||
-		baseOffset%uint64(c.options.PageSize) != 0 {
-		return storeio.PageRef{}, 0, 0, 0, fmt.Errorf(
-			"%w: overflow value layout", storeio.ErrInvalidWrite,
-		)
-	}
-	perPage := c.options.MaxPageSize - primaryOverflowPageOverhead
-	if perPage <= 0 {
-		return storeio.PageRef{}, 0, 0, 0, storeio.ErrInvalidWrite
+	perPage, err := c.overflowChainPerPage(value, generation, baseOffset, baseLogicalID)
+	if err != nil {
+		return storeio.PageRef{}, 0, 0, 0, err
 	}
 	offset := baseOffset
 	logicalID := baseLogicalID
@@ -256,16 +264,9 @@ func (c *Table) primaryOverflowCompressBound(n int) (int, bool) {
 func (c *Table) planPreparedPrimaryOverflowChain(
 	value []byte, generation, baseOffset, baseLogicalID uint64,
 ) (head storeio.PageRef, totalBytes, dirtyBytes uint64, pages int, err error) {
-	if len(value) == 0 || len(value) > c.options.MaxDocumentBytes ||
-		generation == 0 || baseLogicalID == 0 || c.options.PageSize <= 0 ||
-		baseOffset%uint64(c.options.PageSize) != 0 {
-		return storeio.PageRef{}, 0, 0, 0, fmt.Errorf(
-			"%w: overflow value layout", storeio.ErrInvalidWrite,
-		)
-	}
-	perPage := c.options.MaxPageSize - primaryOverflowPageOverhead
-	if perPage <= 0 {
-		return storeio.PageRef{}, 0, 0, 0, storeio.ErrInvalidWrite
+	perPage, err := c.overflowChainPerPage(value, generation, baseOffset, baseLogicalID)
+	if err != nil {
+		return storeio.PageRef{}, 0, 0, 0, err
 	}
 	quantum := uint32(c.options.PageSize)
 	maxExtent := uint32(c.options.MaxPageSize)
@@ -665,12 +666,8 @@ func (c *Table) mintBufferedPrimaryOverflowChain(
 	value []byte, generation uint64,
 	baseOffset, baseLogicalID uint64,
 ) (head storeio.PageRef, totalBytes uint64, pages int, err error) {
-	if len(value) == 0 || len(value) > c.options.MaxDocumentBytes ||
-		generation == 0 || baseLogicalID == 0 || c.options.PageSize <= 0 ||
-		baseOffset%uint64(c.options.PageSize) != 0 {
-		return storeio.PageRef{}, 0, 0, fmt.Errorf(
-			"%w: overflow value layout", storeio.ErrInvalidWrite,
-		)
+	if _, err := c.overflowChainPerPage(value, generation, baseOffset, baseLogicalID); err != nil {
+		return storeio.PageRef{}, 0, 0, err
 	}
 	totalBytes, err = c.preparePrimaryOverflowPieces(value)
 	if err != nil {
@@ -686,47 +683,12 @@ func (c *Table) mintBufferedPrimaryOverflowChain(
 		Generation: generation, Length: c.overflowPreparedScratch[0].ExtentSize(),
 		Kind: storeio.PageOverflow,
 	}
-	fileEnd := baseOffset + totalBytes
-	nextLogicalID := baseLogicalID + uint64(pages)
-	if cap(c.overflowPageScratch) < c.options.MaxPageSize {
-		c.overflowPageScratch = make([]byte, c.options.MaxPageSize)
-	}
-	offset := head.Offset
-	logicalID := head.LogicalID
-	quantum := uint32(c.options.PageSize)
-	for i := range c.overflowPreparedScratch {
-		prep := c.overflowPreparedScratch[i]
-		extent := prep.ExtentSize()
-		ref := storeio.PageRef{
-			Offset: offset, LogicalID: logicalID,
-			Generation: generation, Length: extent,
-			Kind: storeio.PageOverflow,
-		}
-		var next storeio.PageRef
-		if i+1 < pages {
-			next = storeio.PageRef{
-				Offset: offset + uint64(extent), LogicalID: logicalID + 1,
-				Generation: generation, Length: c.overflowPreparedScratch[i+1].ExtentSize(),
-				Kind: storeio.PageOverflow,
-			}
-		}
-		buf := c.overflowPageScratch[:int(extent)]
-		header := storeio.OverflowPageHeader{
-			StoreID: c.storeID, Generation: generation,
-			LogicalID: logicalID, PageSize: extent,
-			Total: uint64(len(value)), Offset: uint64(c.overflowOffsetScratch[i]), Next: next,
-		}
-		if _, err := storeio.EncodePreparedOverflowPage(
-			buf, header, prep, fileEnd, nextLogicalID, quantum,
-		); err != nil {
-			return storeio.PageRef{}, 0, 0, err
-		}
-		if err := c.cache.AdmitBufferedDirty(ref, buf, math.MaxUint64); err != nil {
-			return storeio.PageRef{}, 0, 0, err
-		}
-		c.primaryMutationAdmitted = append(c.primaryMutationAdmitted, ref)
-		offset += uint64(extent)
-		logicalID++
+	if err := c.admitPreparedPrimaryOverflowChain(
+		value, generation, head, baseOffset+totalBytes, baseLogicalID+uint64(pages),
+		&c.primaryMutationAdmitted, totalBytes,
+		c.overflowPreparedScratch, c.overflowOffsetScratch,
+	); err != nil {
+		return storeio.PageRef{}, 0, 0, err
 	}
 	return head, totalBytes, pages, nil
 }
