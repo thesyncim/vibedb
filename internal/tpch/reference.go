@@ -777,14 +777,9 @@ func refQ19(ds *DataSet) [][]any {
 	for _, p := range ds.Parts {
 		partByKey[p.PartKey] = p
 	}
-	inSet := func(v string, set ...string) bool {
-		for _, s := range set {
-			if v == s {
-				return true
-			}
-		}
-		return false
-	}
+	smContainers := []string{"SM CASE", "SM BOX", "SM PACK", "SM PKG"}
+	medContainers := []string{"MED BAG", "MED BOX", "MED PKG", "MED PACK"}
+	lgContainers := []string{"LG CASE", "LG BOX", "LG PACK", "LG PKG"}
 	sum := ratZero()
 	for _, l := range ds.LineItems {
 		if l.ShipInstruct != "DELIVER IN PERSON" {
@@ -798,15 +793,15 @@ func refQ19(ds *DataSet) [][]any {
 			continue
 		}
 		match1 := p.Brand == "Brand#12" &&
-			inSet(p.Container, "SM CASE", "SM BOX", "SM PACK", "SM PKG") &&
+			slices.Contains(smContainers, p.Container) &&
 			l.Quantity >= 1 && l.Quantity <= 11 &&
 			p.Size >= 1 && p.Size <= 5
 		match2 := p.Brand == "Brand#23" &&
-			inSet(p.Container, "MED BAG", "MED BOX", "MED PKG", "MED PACK") &&
+			slices.Contains(medContainers, p.Container) &&
 			l.Quantity >= 10 && l.Quantity <= 20 &&
 			p.Size >= 1 && p.Size <= 10
 		match3 := p.Brand == "Brand#34" &&
-			inSet(p.Container, "LG CASE", "LG BOX", "LG PACK", "LG PKG") &&
+			slices.Contains(lgContainers, p.Container) &&
 			l.Quantity >= 20 && l.Quantity <= 30 &&
 			p.Size >= 1 && p.Size <= 15
 		if match1 || match2 || match3 {
@@ -834,9 +829,9 @@ func ExecuteQuery(ctx context.Context, db *stdsql.DB, q QuerySpec) ([][]any, err
 	}
 
 	var out [][]any
+	ptrs := make([]any, len(cols))
 	for rows.Next() {
 		vals := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
 		for i := range vals {
 			ptrs[i] = &vals[i]
 		}

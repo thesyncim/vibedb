@@ -11,7 +11,6 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"go.etcd.io/raft/v3"
-	pb "go.etcd.io/raft/v3/raftpb"
 )
 
 var (
@@ -357,20 +356,14 @@ func ExecuteChaosScript(script ChaosScript, check func(*Cluster) error) (*ChaosR
 		}
 	}
 
-	var leaderID, leaderTerm, maxApplied uint64
-	committed := 0
+	var maxApplied uint64
 	for _, m := range cluster.members {
 		if a := m.machine.Applied(); a > maxApplied {
 			maxApplied = a
 		}
-		if m.node != nil {
-			st := m.node.Status()
-			if st.RaftState == raft.StateLeader && st.GetTerm() >= leaderTerm {
-				leaderID = m.id
-				leaderTerm = st.GetTerm()
-			}
-		}
 	}
+	leaderID, leaderTerm, _ := runner.currentLeaderInfo()
+	committed := 0
 	for _, p := range proposals {
 		for _, m := range cluster.members {
 			if _, ok := m.machine.Completed(p.Reference); ok {
@@ -706,7 +699,7 @@ func (r *chaosRunner) deliverableMessages() []MessageInfo {
 	return eligible
 }
 
-func (r *chaosRunner) currentLeader() (uint64, bool) {
+func (r *chaosRunner) currentLeaderInfo() (uint64, uint64, bool) {
 	var bestID, bestTerm uint64
 	for i := range r.cluster.members {
 		m := &r.cluster.members[i]
@@ -719,7 +712,12 @@ func (r *chaosRunner) currentLeader() (uint64, bool) {
 			bestTerm = st.GetTerm()
 		}
 	}
-	return bestID, bestID != 0
+	return bestID, bestTerm, bestID != 0
+}
+
+func (r *chaosRunner) currentLeader() (uint64, bool) {
+	id, _, ok := r.currentLeaderInfo()
+	return id, ok
 }
 
 func (r *chaosRunner) applyAction(action ChaosAction) error {
@@ -776,29 +774,22 @@ func (r *chaosRunner) applyAction(action ChaosAction) error {
 		_, err = r.driveMember(target)
 		return err
 
-	case ChaosActionPartitionLink:
+	case ChaosActionPartitionLink, ChaosActionHealLink:
 		left, right := action.Node, action.Peer
 		if left > right {
 			left, right = right, left
 		}
 		lo, errL := r.cluster.memberOrdinal(left)
 		ro, errR := r.cluster.memberOrdinal(right)
-		if errL != nil || errR != nil || lo == ro || r.cluster.partitioned[lo][ro] {
+		wantPartition := action.Kind == ChaosActionPartitionLink
+		if errL != nil || errR != nil || lo == ro || r.cluster.partitioned[lo][ro] == wantPartition {
 			return nil
 		}
-		return r.exec(Event{Kind: EventPartitionLink, Node: left, Peer: right})
-
-	case ChaosActionHealLink:
-		left, right := action.Node, action.Peer
-		if left > right {
-			left, right = right, left
+		evKind := EventHealLink
+		if wantPartition {
+			evKind = EventPartitionLink
 		}
-		lo, errL := r.cluster.memberOrdinal(left)
-		ro, errR := r.cluster.memberOrdinal(right)
-		if errL != nil || errR != nil || lo == ro || !r.cluster.partitioned[lo][ro] {
-			return nil
-		}
-		return r.exec(Event{Kind: EventHealLink, Node: left, Peer: right})
+		return r.exec(Event{Kind: evKind, Node: left, Peer: right})
 
 	case ChaosActionDropMessage:
 		active := r.cluster.ActiveMessages()
@@ -1051,6 +1042,3 @@ func (r *chaosRunner) verifyLiveness(probeRef uint64) error {
 	}
 	return nil
 }
-
-// Keep pb import used for explicit type clarity on Entry comparisons.
-var _ *pb.Entry

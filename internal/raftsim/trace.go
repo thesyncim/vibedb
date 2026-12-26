@@ -195,8 +195,6 @@ func OpenTrace(src []byte) (*Trace, error) {
 	return t, nil
 }
 
-// Digest returns the SHA-256 digest of the canonical bytes.
-
 // Executor applies one recorded decision in a serialized model.
 type Executor interface {
 	ReplayIdentity() ReplayIdentity

@@ -139,9 +139,7 @@ func (d *Disk) WriteAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	end := int(off) + len(p)
-	d.live = growZero(d.live, end)
-	copy(d.live[int(off):end], p)
+	d.live = applyFullWrite(d.live, off, p)
 
 	slabOff := uint32(len(d.pendingSlab))
 	d.pendingSlab = append(d.pendingSlab, p...)
@@ -194,8 +192,7 @@ func (d *Disk) PunchHole(off, length int64) error {
 	if length == 0 || off >= int64(len(d.live)) {
 		return nil
 	}
-	end := min(int(off+length), len(d.live))
-	clear(d.live[int(off):end])
+	d.live = applyPunchHole(d.live, off, length)
 	d.pending = append(d.pending, diskPendingOp{
 		kind:   DiskOpPunchHole,
 		offset: off,
@@ -289,11 +286,7 @@ func (d *Disk) CrashAtWrite(i int) []byte {
 	if i > len(d.pending) {
 		i = len(d.pending)
 	}
-	img := make([]byte, len(d.durable))
-	copy(img, d.durable)
-	for k := range i {
-		img = d.applyOpFull(img, d.pending[k])
-	}
+	img := d.buildPrefixInto(make([]byte, 0, len(d.durable)), i)
 	return img
 }
 
@@ -315,10 +308,7 @@ func (d *Disk) CrashAtWriteTorn(i, sectorCount int, mode TornMode) []byte {
 // calls and must not be retained.
 func (d *Disk) EnumerateCrashPoints(fn func(label string, idx int, image []byte) error) error {
 	for i := 0; i <= len(d.pending); i++ {
-		d.scratchImg = append(d.scratchImg[:0], d.durable...)
-		for k := range i {
-			d.scratchImg = d.applyOpFull(d.scratchImg, d.pending[k])
-		}
+		d.scratchImg = d.buildPrefixInto(d.scratchImg, i)
 		if err := fn("prefix", i, d.scratchImg); err != nil {
 			return err
 		}

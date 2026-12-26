@@ -256,29 +256,39 @@ func projectionList(tbl Table, qualified bool) string {
 // bag(WHERE (P)) + bag(WHERE NOT (P)) + bag(WHERE (P) IS NULL) == bag(unfiltered).
 func CheckTLP(db *stdsql.DB, schema Schema, tbl Table, pred Predicate) error {
 	proj := projectionList(tbl, false)
-	qAll := fmt.Sprintf("SELECT %s FROM %s", proj, tbl.Name)
-	qTrue := fmt.Sprintf("SELECT %s FROM %s WHERE (%s)", proj, tbl.Name, pred.SQL)
-	qFalse := fmt.Sprintf("SELECT %s FROM %s WHERE NOT (%s)", proj, tbl.Name, pred.SQL)
-	qNull := fmt.Sprintf("SELECT %s FROM %s WHERE (%s)", proj, tbl.Name, pred.NullSQL)
-	queries := []string{qAll, qTrue, qFalse, qNull}
+	queries := [4]string{
+		fmt.Sprintf("SELECT %s FROM %s", proj, tbl.Name),
+		fmt.Sprintf("SELECT %s FROM %s WHERE (%s)", proj, tbl.Name, pred.SQL),
+		fmt.Sprintf("SELECT %s FROM %s WHERE NOT (%s)", proj, tbl.Name, pred.SQL),
+		fmt.Sprintf("SELECT %s FROM %s WHERE (%s)", proj, tbl.Name, pred.NullSQL),
+	}
+	return runTLPQueries(db, "TLP", schema, queries, "query")
+}
 
-	_, rAll, err := queryRows(db, qAll)
-	if err != nil {
-		return &Discrepancy{Oracle: "TLP", Seed: schema.Seed, DDL: schema.DDL, Inserts: schema.Inserts, Queries: queries, Detail: fmt.Sprintf("unfiltered query error: %v", err)}
+func runTLPQueries(db *stdsql.DB, oracleName string, schema Schema, queries [4]string, kind string) error {
+	labels := [4]string{
+		"unfiltered " + kind,
+		"WHERE (P)",
+		"WHERE NOT (P)",
+		"WHERE (P) IS NULL",
 	}
-	_, rTrue, err := queryRows(db, qTrue)
-	if err != nil {
-		return &Discrepancy{Oracle: "TLP", Seed: schema.Seed, DDL: schema.DDL, Inserts: schema.Inserts, Queries: queries, Detail: fmt.Sprintf("WHERE (P) error: %v", err)}
-	}
-	_, rFalse, err := queryRows(db, qFalse)
-	if err != nil {
-		return &Discrepancy{Oracle: "TLP", Seed: schema.Seed, DDL: schema.DDL, Inserts: schema.Inserts, Queries: queries, Detail: fmt.Sprintf("WHERE NOT (P) error: %v", err)}
-	}
-	_, rNull, err := queryRows(db, qNull)
-	if err != nil {
-		return &Discrepancy{Oracle: "TLP", Seed: schema.Seed, DDL: schema.DDL, Inserts: schema.Inserts, Queries: queries, Detail: fmt.Sprintf("WHERE (P) IS NULL error: %v", err)}
+	var results [4][]canonicalRow
+	for i, q := range queries {
+		_, rows, err := queryRows(db, q)
+		if err != nil {
+			return &Discrepancy{
+				Oracle:  oracleName,
+				Seed:    schema.Seed,
+				DDL:     schema.DDL,
+				Inserts: schema.Inserts,
+				Queries: queries[:],
+				Detail:  fmt.Sprintf("%s error: %v", labels[i], err),
+			}
+		}
+		results[i] = rows
 	}
 
+	rAll, rTrue, rFalse, rNull := results[0], results[1], results[2], results[3]
 	combined := make([]canonicalRow, 0, len(rTrue)+len(rFalse)+len(rNull))
 	combined = append(combined, rTrue...)
 	combined = append(combined, rFalse...)
@@ -286,11 +296,11 @@ func CheckTLP(db *stdsql.DB, schema Schema, tbl Table, pred Predicate) error {
 
 	if ok, detail := multisetEqual(rAll, combined); !ok {
 		return &Discrepancy{
-			Oracle:  "TLP",
+			Oracle:  oracleName,
 			Seed:    schema.Seed,
 			DDL:     schema.DDL,
 			Inserts: schema.Inserts,
-			Queries: queries,
+			Queries: queries[:],
 			Detail:  fmt.Sprintf("%s (all=%d, true=%d, false=%d, null=%d)", detail, len(rAll), len(rTrue), len(rFalse), len(rNull)),
 		}
 	}
@@ -535,45 +545,13 @@ func CheckTLPJoin(db *stdsql.DB, schema Schema, left, right Table, joinType stri
 	from := fmt.Sprintf("%s %s %s ON %s.%s = %s.%s",
 		left.Name, joinType, right.Name, left.Name, leftCol.Name, right.Name, rightCol.Name)
 
-	qAll := fmt.Sprintf("SELECT %s FROM %s", proj, from)
-	qTrue := fmt.Sprintf("SELECT %s FROM %s WHERE (%s)", proj, from, pred.SQL)
-	qFalse := fmt.Sprintf("SELECT %s FROM %s WHERE NOT (%s)", proj, from, pred.SQL)
-	qNull := fmt.Sprintf("SELECT %s FROM %s WHERE (%s)", proj, from, pred.NullSQL)
-	queries := []string{qAll, qTrue, qFalse, qNull}
-
-	_, rAll, err := queryRows(db, qAll)
-	if err != nil {
-		return &Discrepancy{Oracle: "TLP-" + joinType, Seed: schema.Seed, DDL: schema.DDL, Inserts: schema.Inserts, Queries: queries, Detail: fmt.Sprintf("unfiltered join error: %v", err)}
+	queries := [4]string{
+		fmt.Sprintf("SELECT %s FROM %s", proj, from),
+		fmt.Sprintf("SELECT %s FROM %s WHERE (%s)", proj, from, pred.SQL),
+		fmt.Sprintf("SELECT %s FROM %s WHERE NOT (%s)", proj, from, pred.SQL),
+		fmt.Sprintf("SELECT %s FROM %s WHERE (%s)", proj, from, pred.NullSQL),
 	}
-	_, rTrue, err := queryRows(db, qTrue)
-	if err != nil {
-		return &Discrepancy{Oracle: "TLP-" + joinType, Seed: schema.Seed, DDL: schema.DDL, Inserts: schema.Inserts, Queries: queries, Detail: fmt.Sprintf("WHERE (P) join error: %v", err)}
-	}
-	_, rFalse, err := queryRows(db, qFalse)
-	if err != nil {
-		return &Discrepancy{Oracle: "TLP-" + joinType, Seed: schema.Seed, DDL: schema.DDL, Inserts: schema.Inserts, Queries: queries, Detail: fmt.Sprintf("WHERE NOT (P) join error: %v", err)}
-	}
-	_, rNull, err := queryRows(db, qNull)
-	if err != nil {
-		return &Discrepancy{Oracle: "TLP-" + joinType, Seed: schema.Seed, DDL: schema.DDL, Inserts: schema.Inserts, Queries: queries, Detail: fmt.Sprintf("WHERE (P) IS NULL join error: %v", err)}
-	}
-
-	combined := make([]canonicalRow, 0, len(rTrue)+len(rFalse)+len(rNull))
-	combined = append(combined, rTrue...)
-	combined = append(combined, rFalse...)
-	combined = append(combined, rNull...)
-
-	if ok, detail := multisetEqual(rAll, combined); !ok {
-		return &Discrepancy{
-			Oracle:  "TLP-" + joinType,
-			Seed:    schema.Seed,
-			DDL:     schema.DDL,
-			Inserts: schema.Inserts,
-			Queries: queries,
-			Detail:  fmt.Sprintf("%s (all=%d, true=%d, false=%d, null=%d)", detail, len(rAll), len(rTrue), len(rFalse), len(rNull)),
-		}
-	}
-	return nil
+	return runTLPQueries(db, "TLP-"+joinType, schema, queries, "join")
 }
 
 // CheckNoREC compares the optimized WHERE count against an unoptimized full-scan

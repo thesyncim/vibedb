@@ -22,7 +22,6 @@ type dmlSession struct {
 	plainDB   *stdsql.DB
 	indexedDB *stdsql.DB
 
-	plainDDL   []string
 	indexedDDL []string
 	history    []string
 
@@ -543,20 +542,34 @@ func (s *dmlSession) runTxBlock(commit bool) error {
 	return nil
 }
 
+func (s *dmlSession) queryParity(oracle, query string, ordered bool, detailPrefix string) error {
+	_, rP, err := queryRows(s.plainDB, query)
+	if err != nil {
+		return s.discrepancy(oracle, []string{query}, fmt.Sprintf("plain query error: %v", err))
+	}
+	_, rI, err := queryRows(s.indexedDB, query)
+	if err != nil {
+		return s.discrepancy(oracle, []string{query}, fmt.Sprintf("indexed query error: %v", err))
+	}
+	var ok bool
+	var detail string
+	if ordered {
+		ok, detail = orderedEqual(rP, rI)
+	} else {
+		ok, detail = multisetEqual(rP, rI)
+	}
+	if !ok {
+		return s.discrepancy(oracle, []string{query}, detailPrefix+detail)
+	}
+	return nil
+}
+
 // verifyTableParity asserts full row-for-row parity between plainDB and indexedDB.
 func (s *dmlSession) verifyTableParity() error {
 	for _, tbl := range []Table{s.parentsTbl, s.childrenTbl} {
 		q := fmt.Sprintf("SELECT %s FROM %s ORDER BY id ASC", projectionList(tbl, false), tbl.Name)
-		_, rP, err := queryRows(s.plainDB, q)
-		if err != nil {
-			return s.discrepancy("DML-TableParity", []string{q}, fmt.Sprintf("plain query error: %v", err))
-		}
-		_, rI, err := queryRows(s.indexedDB, q)
-		if err != nil {
-			return s.discrepancy("DML-TableParity", []string{q}, fmt.Sprintf("indexed query error: %v", err))
-		}
-		if ok, detail := orderedEqual(rP, rI); !ok {
-			return s.discrepancy("DML-TableParity", []string{q}, fmt.Sprintf("table %s mismatch: %s", tbl.Name, detail))
+		if err := s.queryParity("DML-TableParity", q, true, fmt.Sprintf("table %s mismatch: ", tbl.Name)); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -769,16 +782,8 @@ func (s *dmlSession) verifyPostMutationOracles() error {
 		for i, pred := range preds {
 			// 1. DQP: plainDB vs indexedDB with WHERE (P) on every generated/FK/composite index.
 			q := fmt.Sprintf("SELECT %s FROM %s WHERE (%s)", proj, tbl.Name, pred.SQL)
-			_, rP, err := queryRows(s.plainDB, q)
-			if err != nil {
-				return s.discrepancy("DML-DQP", []string{q}, fmt.Sprintf("plain query error: %v", err))
-			}
-			_, rI, err := queryRows(s.indexedDB, q)
-			if err != nil {
-				return s.discrepancy("DML-DQP", []string{q}, fmt.Sprintf("indexed query error: %v", err))
-			}
-			if ok, detail := multisetEqual(rP, rI); !ok {
-				return s.discrepancy("DML-DQP", []string{q}, detail)
+			if err := s.queryParity("DML-DQP", q, false, ""); err != nil {
+				return err
 			}
 
 			// 2. TLP and NoREC on indexedDB covering generated-column index + general/composite predicates.
@@ -837,16 +842,8 @@ func (s *dmlSession) verifyPostMutationOracles() error {
 		proj := projectionList(s.parentsTbl, true) + ", " + projectionList(s.childrenTbl, true)
 		qJoin := fmt.Sprintf("SELECT %s FROM parents %s children ON parents.id = children.parent_id WHERE (%s)",
 			proj, joinType, joinPred.SQL)
-		_, rP, err := queryRows(s.plainDB, qJoin)
-		if err != nil {
-			return s.discrepancy("DML-DQP-"+joinType, []string{qJoin}, fmt.Sprintf("plain join error: %v", err))
-		}
-		_, rI, err := queryRows(s.indexedDB, qJoin)
-		if err != nil {
-			return s.discrepancy("DML-DQP-"+joinType, []string{qJoin}, fmt.Sprintf("indexed join error: %v", err))
-		}
-		if ok, detail := multisetEqual(rP, rI); !ok {
-			return s.discrepancy("DML-DQP-"+joinType, []string{qJoin}, detail)
+		if err := s.queryParity("DML-DQP-"+joinType, qJoin, false, ""); err != nil {
+			return err
 		}
 
 		if err := CheckTLPJoin(s.indexedDB, schema, s.parentsTbl, s.childrenTbl, joinType, s.parentsTbl.Columns[0], s.childrenTbl.Columns[1], joinPred); err != nil {
@@ -982,7 +979,6 @@ func RunDMLMaintenanceSeed(plainDB, indexedDB *stdsql.DB, seed uint64, ops int) 
 		fkAction:       fkAction,
 		plainDB:        plainDB,
 		indexedDB:      indexedDB,
-		plainDDL:       plainDDL,
 		indexedDDL:     indexedDDL,
 		parentsTbl:     parentsTbl,
 		childrenTbl:    childrenTbl,
