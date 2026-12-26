@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/query"
 )
 
 // columnPlanQueries run over the tables columnPlanSession fills. Every one has
@@ -264,6 +266,14 @@ func TestColumnPlansBindPlaceholders(t *testing.T) {
 		}
 		if len(want) == 0 || !slices.Equal(got, want) {
 			t.Errorf("%s:\n got %d %q\nwant %d %q", tc.sql, len(got), got[:min(5, len(got))], len(want), want[:min(5, len(want))])
+		}
+		// The wire protocol binds a number like this.
+		for i, arg := range tc.args {
+			number := query.Number(fmt.Sprint(arg))
+			tc.args[i] = &number
+		}
+		if got := run(false); !session.conn.exec.Stats.ColumnPlan || !slices.Equal(got, want) {
+			t.Errorf("%s: columns %v with other numbers:\n got %d %q\nwant %d", tc.sql, session.conn.exec.Stats.ColumnPlan, len(got), got[:min(5, len(got))], len(want))
 		}
 	}
 }

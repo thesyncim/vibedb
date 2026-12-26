@@ -832,7 +832,7 @@ func (s *Statement) positiveWindowCount(
 	args []any,
 	clause string,
 ) (int, error) {
-	count, err := s.count(operand, args, clause)
+	count, err := rowCount(&operand, args, clause)
 	if err != nil {
 		return 0, &WindowArgumentError{Clause: clause, Cause: err}
 	}
@@ -992,7 +992,7 @@ func (s *Statement) windowCount(
 	args []any,
 	clause string,
 ) (int, error) {
-	count, err := s.count(operand, args, clause)
+	count, err := rowCount(&operand, args, clause)
 	if err != nil {
 		return 0, &WindowArgumentError{Clause: clause, Cause: err}
 	}

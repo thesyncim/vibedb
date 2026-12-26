@@ -1,9 +1,6 @@
 package query
 
 import (
-	"fmt"
-	"strconv"
-
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -224,14 +221,17 @@ func (s *Statement) runDistinctOnIntoFrame(
 		d.resetExecution(s.names)
 	}
 
-	offset, err := evalRowBoundOperand(d.offsetOperand, args)
-	if err != nil {
-		return Cursor{}, 0, err
-	}
 	hasLimit := d.limitOperand != nil
-	limit, err := evalRowBoundOperand(d.limitOperand, args)
-	if err != nil {
-		return Cursor{}, 0, err
+	offset, limit := 0, 0
+	if d.offsetOperand != nil {
+		if offset, err = rowCount(d.offsetOperand, args, "OFFSET"); err != nil {
+			return Cursor{}, 0, err
+		}
+	}
+	if hasLimit {
+		if limit, err = rowCount(d.limitOperand, args, "LIMIT"); err != nil {
+			return Cursor{}, 0, err
+		}
 	}
 
 	d.inExec.Options = e.Options
@@ -368,54 +368,6 @@ func (s *Statement) runDistinctOnIntoFrame(
 		retained = saturatedBytes(budget.used, out.resultBytesUsed)
 	}
 	return cur, retained, nil
-}
-
-func evalRowBoundOperand(op *sqlast.Operand, args []any) (int, error) {
-	if op == nil {
-		return 0, nil
-	}
-	switch op.Kind {
-	case sqlast.OperandNumber:
-		n, err := strconv.Atoi(op.Text)
-		if err != nil || n < 0 {
-			return 0, fmt.Errorf("query: invalid row count %q", op.Text)
-		}
-		return n, nil
-	case sqlast.OperandParam:
-		if op.Ordinal < 0 || op.Ordinal >= len(args) {
-			return 0, fmt.Errorf("query: missing parameter %d", op.Ordinal)
-		}
-		switch v := args[op.Ordinal].(type) {
-		case int:
-			if v < 0 {
-				return 0, fmt.Errorf("query: invalid row count %d", v)
-			}
-			return v, nil
-		case int64:
-			if v < 0 {
-				return 0, fmt.Errorf("query: invalid row count %d", v)
-			}
-			return int(v), nil
-		case *int64:
-			if v != nil {
-				if *v < 0 {
-					return 0, fmt.Errorf("query: invalid row count %d", *v)
-				}
-				return int(*v), nil
-			}
-			return 0, fmt.Errorf("query: invalid row count parameter type %T", v)
-		case Number:
-			n, err := strconv.Atoi(string(v))
-			if err != nil || n < 0 {
-				return 0, fmt.Errorf("query: invalid row count parameter %q", v)
-			}
-			return n, nil
-		default:
-			return 0, fmt.Errorf("query: invalid row count parameter type %T", v)
-		}
-	default:
-		return 0, fmt.Errorf("query: unsupported row count operand")
-	}
 }
 
 // selectNeedsOutputDistinct reports a SELECT DISTINCT that the parser did not

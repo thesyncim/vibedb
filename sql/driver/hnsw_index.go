@@ -2366,36 +2366,8 @@ func bindHNSWIntOperand(constVal, ordinal int, args []any) (int, bool) {
 	if ordinal >= len(args) {
 		return 0, false
 	}
-	switch v := args[ordinal].(type) {
-	case int64:
-		if v < 0 || v > math.MaxInt32 {
-			return 0, false
-		}
-		return int(v), true
-	case int:
-		if v < 0 || v > math.MaxInt32 {
-			return 0, false
-		}
-		return v, true
-	case int32:
-		if v < 0 {
-			return 0, false
-		}
-		return int(v), true
-	case uint64:
-		if v > math.MaxInt32 {
-			return 0, false
-		}
-		return int(v), true
-	case query.Number:
-		n, err := strconv.Atoi(string(v))
-		if err != nil || n < 0 {
-			return 0, false
-		}
-		return n, true
-	default:
-		return 0, false
-	}
+	n, ok := query.RowCountArgument(args[ordinal])
+	return n, ok && n <= math.MaxInt32
 }
 
 func parseHNSWQueryVectorParam(dst []float32, arg any) ([]float32, bool) {

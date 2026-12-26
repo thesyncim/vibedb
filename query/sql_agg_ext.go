@@ -1658,7 +1658,7 @@ func (s *Statement) runExtAggIntoFrame(
 
 	off := 0
 	if ext.offset != nil {
-		off, err = resolveExtAggIntOperand(ext.offset, args)
+		off, err = rowCount(ext.offset, args, "OFFSET")
 		if err != nil {
 			releaseAll()
 			return Cursor{}, 0, err
@@ -1667,7 +1667,7 @@ func (s *Statement) runExtAggIntoFrame(
 	hasLim := ext.limit != nil
 	lim := -1
 	if hasLim {
-		lim, err = resolveExtAggIntOperand(ext.limit, args)
+		lim, err = rowCount(ext.limit, args, "LIMIT")
 		if err != nil {
 			releaseAll()
 			return Cursor{}, 0, err
@@ -2259,33 +2259,6 @@ func paramToExtAggCell(v any) (Cell, bool) {
 		return c, err == nil
 	}
 	return Cell{}, false
-}
-
-func resolveExtAggIntOperand(op *sqlast.Operand, args []any) (int, error) {
-	if op == nil {
-		return 0, nil
-	}
-	if op.Kind == sqlast.OperandNumber {
-		v, err := strconv.Atoi(op.Text)
-		return v, err
-	}
-	if op.Kind == sqlast.OperandParam && op.Ordinal >= 0 && op.Ordinal < len(args) {
-		switch v := args[op.Ordinal].(type) {
-		case int:
-			return v, nil
-		case int64:
-			return int(v), nil
-		case *int64:
-			if v != nil {
-				return int(*v), nil
-			}
-		case float64:
-			return int(v), nil
-		case Number:
-			return strconv.Atoi(string(v))
-		}
-	}
-	return 0, nil
 }
 
 func compareExtAggCells(a, b Cell) int {

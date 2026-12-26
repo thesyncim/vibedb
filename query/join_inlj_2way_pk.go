@@ -301,7 +301,7 @@ func (s *Statement) tryRunFused2WayInnerPK(
 	if len(tree.OrderBy) < 1 || len(tree.OrderBy) > 2 || len(tree.Columns) == 0 || len(s.names) != len(tree.Columns) {
 		return Cursor{}, false, nil
 	}
-	limitVal, err := s.count(*tree.Limit, args, "LIMIT")
+	limitVal, err := rowCount(tree.Limit, args, "LIMIT")
 	if err != nil || limitVal <= 0 || limitVal > maxFused2WayInnerPKLimit {
 		return Cursor{}, false, nil
 	}

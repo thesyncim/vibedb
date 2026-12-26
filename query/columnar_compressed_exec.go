@@ -3941,6 +3941,18 @@ func matchTimeBucketExpr(expr *sqlast.ScalarExpr) (colName string, width int64, 
 	return "", 0, false, false
 }
 
+// compressedNumber reads a number as an integer if it is one.
+func compressedNumber(text string) (isInt bool, iv int64, fv float64, ok bool) {
+	if v, err := strconv.ParseInt(text, 10, 64); err == nil {
+		return true, v, float64(v), true
+	}
+	f, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsNaN(f) {
+		return false, 0, 0, false
+	}
+	return false, 0, f, true
+}
+
 // extractASTCompressedPreds extracts conjunctive (AND) filter predicates from a
 // SQL AST WHERE clause into CompressedPredicate descriptors.
 func extractASTCompressedPreds(
@@ -3959,14 +3971,7 @@ func extractASTCompressedPreds(
 	resolveNum := func(op sqlast.Operand) (isInt bool, iv int64, fv float64, ok bool) {
 		switch op.Kind {
 		case sqlast.OperandNumber:
-			if v, err := strconv.ParseInt(op.Text, 10, 64); err == nil {
-				return true, v, float64(v), true
-			}
-			f, err := strconv.ParseFloat(op.Text, 64)
-			if err != nil || math.IsNaN(f) {
-				return false, 0, 0, false
-			}
-			return false, 0, f, true
+			return compressedNumber(op.Text)
 		case sqlast.OperandParam:
 			if op.Ordinal < 0 || op.Ordinal >= len(args) {
 				return false, 0, 0, false
@@ -3984,11 +3989,14 @@ func extractASTCompressedPreds(
 				}
 				return false, 0, v, true
 			case Number:
-				if iv, err := strconv.ParseInt(string(v), 10, 64); err == nil {
-					return true, iv, float64(iv), true
+				return compressedNumber(string(v))
+			case *Number:
+				if v != nil {
+					return compressedNumber(string(*v))
 				}
-				if f, err := strconv.ParseFloat(string(v), 64); err == nil && !math.IsNaN(f) {
-					return false, 0, f, true
+			case *int64:
+				if v != nil {
+					return true, *v, float64(*v), true
 				}
 			}
 		}
@@ -4002,8 +4010,13 @@ func extractASTCompressedPreds(
 			if op.Ordinal < 0 || op.Ordinal >= len(args) {
 				return "", false
 			}
-			if s, ok := args[op.Ordinal].(string); ok {
-				return s, true
+			switch v := args[op.Ordinal].(type) {
+			case string:
+				return v, true
+			case *string:
+				if v != nil {
+					return *v, true
+				}
 			}
 		}
 		return "", false
@@ -4784,7 +4797,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 	off := 0
 	var err error
 	if ext.offset != nil {
-		off, err = resolveExtAggIntOperand(ext.offset, args)
+		off, err = rowCount(ext.offset, args, "OFFSET")
 		if err != nil {
 			return Cursor{}, true, 0, err
 		}
@@ -4792,7 +4805,7 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 	hasLim := ext.limit != nil
 	lim := -1
 	if hasLim {
-		lim, err = resolveExtAggIntOperand(ext.limit, args)
+		lim, err = rowCount(ext.limit, args, "LIMIT")
 		if err != nil {
 			return Cursor{}, true, 0, err
 		}

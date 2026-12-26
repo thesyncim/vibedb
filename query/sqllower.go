@@ -350,14 +350,14 @@ func (s *Statement) buildLimit(args []any) error {
 	s.offset, s.limit, s.hasLimit = 0, 0, false
 	s.driverLimit = (s.tree.Having != nil || s.scalarStatement() != nil) && s.window() == nil
 	if s.tree.Offset != nil {
-		n, err := s.count(*s.tree.Offset, args, "OFFSET")
+		n, err := rowCount(s.tree.Offset, args, "OFFSET")
 		if err != nil {
 			return err
 		}
 		s.offset = n
 	}
 	if s.tree.Limit != nil {
-		n, err := s.count(*s.tree.Limit, args, "LIMIT")
+		n, err := rowCount(s.tree.Limit, args, "LIMIT")
 		if err != nil {
 			return err
 		}
@@ -377,79 +377,90 @@ func (s *Statement) buildLimit(args []any) error {
 	return nil
 }
 
-// count resolves a LIMIT or OFFSET operand, which the grammar allows to be an
-// integer literal or a placeholder.
-func (s *Statement) count(o sqlast.Operand, args []any, clause string) (int, error) {
+// rowCount resolves a LIMIT or OFFSET operand, which the grammar allows to be
+// an integer literal or a placeholder.
+func rowCount(o *sqlast.Operand, args []any, clause string) (int, error) {
 	if o.Kind == sqlast.OperandNumber {
-		n, ok := int64Spelling(o.Text)
-		if !ok || n < 0 || int64(int(n)) != n {
+		n, ok := RowCountArgument(Number(o.Text))
+		if !ok {
 			return 0, fmt.Errorf("query: %s %s is not a non-negative count", clause, o.Text)
 		}
-		return int(n), nil
+		return n, nil
 	}
 	if o.Kind != sqlast.OperandParam {
 		return 0, fmt.Errorf("query: %s must be an integer or a placeholder", clause)
 	}
-	switch v := args[o.Ordinal].(type) {
-	case int64:
-		if v < 0 || int64(int(v)) != v {
-			return 0, fmt.Errorf("query: %s was bound to %d, which is not a non-negative count", clause, v)
+	if o.Ordinal < 0 || o.Ordinal >= len(args) {
+		return 0, fmt.Errorf("query: %s has no argument for its placeholder", clause)
+	}
+	arg := args[o.Ordinal]
+	if n, ok := RowCountArgument(arg); ok {
+		return n, nil
+	}
+	switch v := arg.(type) {
+	case *int64:
+		if v != nil {
+			arg = *v
 		}
-		return int(v), nil
+	case *Number:
+		if v != nil {
+			arg = *v
+		}
+	}
+	switch v := arg.(type) {
+	case nil, *int64, *Number:
+		return 0, fmt.Errorf("query: %s was bound to NULL; a row count cannot be NULL", clause)
+	case int, int32, int64, uint64:
+		return 0, fmt.Errorf("query: %s was bound to %d, which is not a non-negative count", clause, v)
+	case Number:
+		return 0, fmt.Errorf("query: %s was bound to %q, which is not a non-negative count", clause, v)
+	case vibejson.RawValue:
+		if raw, valid := v.NumberBytes(); valid {
+			return 0, fmt.Errorf("query: %s was bound to %q, which is not a non-negative count", clause, raw)
+		}
+		return 0, fmt.Errorf(
+			"query: %s was bound to a non-number vibejson.RawValue; a row count must be a non-negative integer", clause)
+	default:
+		return 0, fmt.Errorf("query: %s was bound to %T; a row count must be a non-negative integer", clause, arg)
+	}
+}
+
+// RowCountArgument returns the row count that arg was bound to a LIMIT or an
+// OFFSET as, and false when it is not one. It accepts every form in which the
+// drivers bind a number.
+func RowCountArgument(arg any) (int, bool) {
+	var n int64
+	ok := true
+	switch v := arg.(type) {
+	case int64:
+		n = v
 	case *int64:
 		if v == nil {
-			return 0, fmt.Errorf("query: %s was bound to NULL; a row count cannot be NULL", clause)
+			return 0, false
 		}
-		if *v < 0 || int64(int(*v)) != *v {
-			return 0, fmt.Errorf("query: %s was bound to %d, which is not a non-negative count", clause, *v)
-		}
-		return int(*v), nil
+		n = *v
 	case int:
-		if v < 0 {
-			return 0, fmt.Errorf("query: %s was bound to %d, which is not a non-negative count", clause, v)
-		}
-		return v, nil
+		n = int64(v)
+	case int32:
+		n = int64(v)
+	case uint64:
+		n, ok = int64(v), v <= math.MaxInt64
 	case Number:
-		n, ok := int64Spelling(string(v))
-		if !ok || n < 0 || int64(int(n)) != n {
-			return 0, fmt.Errorf(
-				"query: %s was bound to %q, which is not a non-negative count",
-				clause, v,
-			)
-		}
-		return int(n), nil
+		n, ok = int64Spelling(string(v))
 	case *Number:
 		if v == nil {
-			return 0, fmt.Errorf("query: %s was bound to NULL; a row count cannot be NULL", clause)
+			return 0, false
 		}
-		n, ok := int64Spelling(string(*v))
-		if !ok || n < 0 || int64(int(n)) != n {
-			return 0, fmt.Errorf(
-				"query: %s was bound to %q, which is not a non-negative count",
-				clause, *v,
-			)
-		}
-		return int(n), nil
+		n, ok = int64Spelling(string(*v))
 	case vibejson.RawValue:
-		raw, valid := v.NumberBytes()
-		if !valid {
-			return 0, fmt.Errorf(
-				"query: %s was bound to a non-number vibejson.RawValue; a row count must be a non-negative integer",
-				clause,
-			)
+		var raw []byte
+		if raw, ok = v.NumberBytes(); ok {
+			n, ok = int64Spelling(byteview.String(raw))
 		}
-		n, ok := int64Spelling(byteview.String(raw))
-		if !ok || n < 0 || int64(int(n)) != n {
-			return 0, fmt.Errorf(
-				"query: %s was bound to %q, which is not a non-negative count",
-				clause, raw,
-			)
-		}
-		return int(n), nil
 	default:
-		return 0, fmt.Errorf(
-			"query: %s was bound to %T; a row count must be a non-negative integer", clause, args[o.Ordinal])
+		return 0, false
 	}
+	return int(n), ok && n >= 0 && int64(int(n)) == n
 }
 
 // --- joins -----------------------------------------------------------------

@@ -1672,8 +1672,7 @@ func (r *statementSetSQL) tailCount(
 		}
 		operand.Ordinal = ordinal
 	}
-	var helper Statement
-	return helper.count(operand, args, clause)
+	return rowCount(&operand, args, clause)
 }
 
 func (r *statementSetSQL) consumePreparedSetResult(

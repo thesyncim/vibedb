@@ -433,6 +433,16 @@ func (e *colExpr) bindParam(args []any) bool {
 			return false
 		}
 		n = parsed
+	case *Number:
+		if v == nil {
+			e.setNull()
+			return true
+		}
+		parsed, err := strconv.ParseInt(string(*v), 10, 64)
+		if err != nil {
+			return false
+		}
+		n = parsed
 	case nil:
 		e.setNull()
 		return true

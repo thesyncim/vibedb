@@ -1,6 +1,7 @@
 package query
 
 import (
+	"github.com/thesyncim/vibejson/x/byteview"
 	"math"
 	"strings"
 
@@ -881,6 +882,20 @@ func resolveScalarLit(e *sqlast.ScalarExpr, args []any) (strVal string, isStr bo
 				return "", false, storeio.ALPDecimal{}, false, false
 			}
 			return v, true, storeio.ALPDecimal{}, false, true
+		case *string:
+			if v == nil || !isUnescapedJSONString(*v) {
+				return "", false, storeio.ALPDecimal{}, false, false
+			}
+			return *v, true, storeio.ALPDecimal{}, false, true
+		case Number:
+			dec, ok := parsePlainALPDecimal(scalar{kind: kindNumber, num: byteview.Bytes(string(v))})
+			return "", false, dec, ok, ok
+		case *Number:
+			if v == nil {
+				return "", false, storeio.ALPDecimal{}, false, false
+			}
+			dec, ok := parsePlainALPDecimal(scalar{kind: kindNumber, num: byteview.Bytes(string(*v))})
+			return "", false, dec, ok, ok
 		case int:
 			return "", false, storeio.ALPDecimal{Mant: int64(v), Scale: 0}, true, true
 		case int64:
