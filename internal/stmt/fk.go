@@ -315,6 +315,19 @@ func (f *ForeignKeys) Close() {
 	f.spare.release()
 	if cap(f.rows)+cap(f.next)+cap(f.docs)+cap(f.children) > maxKeptBytes/32 {
 		*f = ForeignKeys{}
+		return
+	}
+	if cap(f.tuple) > maxKeptBytes {
+		f.tuple = nil
+	}
+	if cap(f.parents) > maxKeptBytes/4 {
+		f.parents = nil
+	}
+	if cap(f.found) > maxKeptBytes {
+		f.found = nil
+	}
+	if cap(f.ran) > maxKeptBytes/16 {
+		f.ran = nil
 	}
 }
 
@@ -850,18 +863,23 @@ func (f *ForeignKeys) descend() {
 // most maxKeptBytes when released.
 type docArena struct{ data []byte }
 
+func growSlab(data, b []byte, pad uint64, minCap int, overflowMsg string) []byte {
+	if uint64(len(data))+uint64(len(b))+pad > math.MaxUint32 {
+		panic(overflowMsg)
+	}
+	if len(b) > cap(data)-len(data) {
+		next := make([]byte, len(data), max(len(data)+len(b), 2*cap(data), minCap))
+		copy(next, data)
+		return next
+	}
+	return data
+}
+
 func (a *docArena) add(b []byte) rowSpan {
 	if b == nil {
 		return rowSpan{}
 	}
-	if uint64(len(a.data))+uint64(len(b))+1 > math.MaxUint32 {
-		panic("stmt: foreign key arena exceeds 4 GiB")
-	}
-	if len(b) > cap(a.data)-len(a.data) {
-		next := make([]byte, len(a.data), max(len(a.data)+len(b), 2*cap(a.data), 1<<10))
-		copy(next, a.data)
-		a.data = next
-	}
+	a.data = growSlab(a.data, b, 1, 1<<10, "stmt: foreign key arena exceeds 4 GiB")
 	off := uint32(len(a.data)) + 1
 	a.data = append(a.data, b...)
 	return rowSpan{off: off, len: uint32(len(b))}
@@ -954,14 +972,7 @@ func (t *byteTable) insert(key []byte, val int32, replace bool) {
 		}
 		return
 	}
-	if uint64(len(t.data))+uint64(len(key)) > math.MaxUint32 {
-		panic("stmt: foreign key map exceeds 4 GiB")
-	}
-	if len(key) > cap(t.data)-len(t.data) {
-		next := make([]byte, len(t.data), max(len(t.data)+len(key), 2*cap(t.data), 256))
-		copy(next, t.data)
-		t.data = next
-	}
+	t.data = growSlab(t.data, key, 0, 256, "stmt: foreign key map exceeds 4 GiB")
 	off := uint32(len(t.data))
 	t.data = append(t.data, key...)
 	t.entries = append(t.entries, byteEntry{hash: h, off: off, len: uint32(len(key)), val: val})

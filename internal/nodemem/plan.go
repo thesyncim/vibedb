@@ -8,10 +8,8 @@
 // share is enforced above each table's dirty-transaction minimum: a
 // table always gets that minimum (a grant past the share is
 // recorded, never an open failure) and gets more only while the share has
-// room. The raft and connection shares are reported, not enforced: their
-// worst cases are products of per-object constants and live object counts,
-// so they are published as gauges against their share instead of refusing a
-// replica or a client. Headroom is never charged; it covers Go runtime
+// room. The raft and connection shares are enforced via their share limits as
+// well. Headroom is never charged; it covers Go runtime
 // overhead, goroutine stacks, and memory no share accounts.
 //
 // When the process memory sample crosses the watermark, Ledger.Observe sheds

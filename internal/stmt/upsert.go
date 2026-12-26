@@ -141,20 +141,20 @@ func (u *Upsert) decide(rows *tableaccess.Changes) error {
 	if n == 0 {
 		return nil
 	}
+	var keys, docs [][]byte
 	if n == 1 {
 		u.oneKey[0], u.oneDoc[0] = rows.New(0)
-		if err := u.look(&u.batch, u.oneKey[:], u.oneDoc[:]); err != nil {
-			return err
-		}
+		keys, docs = u.oneKey[:], u.oneDoc[:]
 	} else {
 		u.keys = slices.Grow(u.keys[:0], n)[:n]
 		u.docs = slices.Grow(u.docs[:0], n)[:n]
 		for i := range n {
 			u.keys[i], u.docs[i] = rows.New(i)
 		}
-		if err := u.look(&u.batch, u.keys, u.docs); err != nil {
-			return err
-		}
+		keys, docs = u.keys, u.docs
+	}
+	if err := u.look(&u.batch, keys, docs); err != nil {
+		return err
 	}
 	u.arena = u.arena[:0]
 	u.changed.reset()
@@ -283,7 +283,7 @@ func (u *Upsert) Release(maxBytes int) {
 	if !u.changed.isInline() {
 		slotBytes = 8 * cap(u.changed.slots)
 	}
-	if cap(u.arena)+24*(cap(u.keys)+cap(u.docs))+slotBytes+u.batch.bytes()+u.again.bytes() > maxBytes {
+	if cap(u.arena)+24*(cap(u.keys)+cap(u.docs))+8*cap(u.tuples)+slotBytes+u.batch.bytes()+u.again.bytes() > maxBytes {
 		*u = Upsert{}
 		return
 	}

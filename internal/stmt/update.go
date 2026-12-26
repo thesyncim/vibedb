@@ -151,5 +151,8 @@ func (u *Update) applySplit(ctx context.Context, in *tableaccess.Changes, from i
 // End drops what the statement lent and keeps the buffers.
 func (u *Update) End() {
 	u.Rows.end()
+	if cap(u.split) > maxRetainedBytes/16 {
+		u.split = nil
+	}
 	u.Table, u.row = nil, 0
 }

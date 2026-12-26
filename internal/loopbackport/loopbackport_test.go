@@ -1,6 +1,7 @@
 package loopbackport
 
 import (
+	"errors"
 	"net"
 	"strconv"
 	"testing"
@@ -31,5 +32,8 @@ func TestReserveNReturnsDistinctPersistentPorts(t *testing.T) {
 	}
 	if _, err := ReserveN(-1); err == nil {
 		t.Fatal("ReserveN(-1) = nil, want error")
+	}
+	if _, err := ReserveN(High - Low + 1); !errors.Is(err, ErrExhausted) {
+		t.Fatalf("ReserveN(High-Low+1) = %v, want ErrExhausted", err)
 	}
 }

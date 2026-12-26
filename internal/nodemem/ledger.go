@@ -287,32 +287,21 @@ func (s *Share) drainCredits() int64 {
 }
 
 // tryCharge charges n bytes if the result stays within the limit.
-func (s *Share) tryCharge(n int64) bool {
-	if s == nil || n <= 0 {
-		return true
-	}
-	if s.cacheBatch == 0 || n > s.cacheBatch {
-		return s.tryChargeDirect(n, true)
-	}
-	var idx uint8
-	if s.contended.Load() {
-		idx = pickShard() & creditShardMask
-	}
-	return s.tryChargeStripe(n, idx, true)
-}
+func (s *Share) tryCharge(n int64) bool        { return s.tryChargeMode(n, true) }
+func (s *Share) tryChargeNoCount(n int64) bool { return s.tryChargeMode(n, false) }
 
-func (s *Share) tryChargeNoCount(n int64) bool {
+func (s *Share) tryChargeMode(n int64, countRefused bool) bool {
 	if s == nil || n <= 0 {
 		return true
 	}
 	if s.cacheBatch == 0 || n > s.cacheBatch {
-		return s.tryChargeDirect(n, false)
+		return s.tryChargeDirect(n, countRefused)
 	}
 	var idx uint8
 	if s.contended.Load() {
 		idx = pickShard() & creditShardMask
 	}
-	return s.tryChargeStripe(n, idx, false)
+	return s.tryChargeStripe(n, idx, countRefused)
 }
 
 func (s *Share) tryChargeStripe(n int64, idx uint8, countRefused bool) bool {
@@ -904,15 +893,7 @@ func (l *Ledger) shed() int {
 }
 
 func (l *Ledger) register(r *Reservation) {
-	var idx uint8
-	if r.shardAssigned {
-		idx = r.shard
-	} else {
-		idx = pickShard()
-		r.shard = idx
-		r.shardAssigned = true
-	}
-	shard := &l.regShards[idx]
+	shard := &l.regShards[r.ensureShard()]
 	shard.mu.Lock()
 	// Transition registering -> registered under the shard lock so a concurrent
 	// Release either sees registering (preventing insert here) or registered

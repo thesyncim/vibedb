@@ -159,12 +159,72 @@ type PreparedAckCutReadRequest struct {
 	SourceCutDigest          [32]byte
 }
 
-func (request PreparedAckCutReadRequest) operation() CutOperation {
-	return request.Operation
+// cutReadHeader holds the shared 320-byte fixed prefix encoded by
+// PreparedAckCutReadRequest, PreparedAckCutReadMovedResponse, and
+// PreparedAckCutReadResponse.
+type cutReadHeader struct {
+	Operation                CutOperation
+	RequirePrepared          bool
+	Nonce                    [16]byte
+	DrainID                  [32]byte
+	GrantDigest              [32]byte
+	ReceiverNode             rafttransport.NodeID
+	ReceiverIncarnation      uint64
+	ReceiverServiceKeyDigest [32]byte
+	ReceiverNodeRevision     uint64
+	SourceFloor              PreparedAckCutReadFloor
+	SourceCutDigest          [32]byte
+}
+
+func (h cutReadHeader) encode(raw []byte, discriminator [8]byte) {
+	copy(raw[:8], discriminator[:])
+	binary.LittleEndian.PutUint64(raw[8:16], uint64(h.Operation))
+	if h.RequirePrepared {
+		binary.LittleEndian.PutUint64(raw[16:24], 1)
+	}
+	copy(raw[24:40], h.Nonce[:])
+	copy(raw[40:72], h.DrainID[:])
+	copy(raw[72:104], h.GrantDigest[:])
+	copy(raw[104:120], h.ReceiverNode[:])
+	binary.LittleEndian.PutUint64(raw[120:128], h.ReceiverIncarnation)
+	copy(raw[128:160], h.ReceiverServiceKeyDigest[:])
+	binary.LittleEndian.PutUint64(raw[160:168], h.ReceiverNodeRevision)
+	binary.LittleEndian.PutUint64(raw[168:176], h.SourceFloor.DirectoryRevision)
+	copy(raw[176:208], h.SourceFloor.DirectoryDigest[:])
+	binary.LittleEndian.PutUint64(raw[208:216], h.SourceFloor.CatalogGeneration)
+	copy(raw[216:248], h.SourceFloor.CatalogHeadDigest[:])
+	binary.LittleEndian.PutUint64(raw[248:256], h.SourceFloor.ServiceDirectoryRevision)
+	copy(raw[256:288], h.SourceFloor.ServiceDirectoryDigest[:])
+	copy(raw[288:320], h.SourceCutDigest[:])
+}
+
+func decodeCutReadHeader(raw []byte) (cutReadHeader, bool) {
+	flags := binary.LittleEndian.Uint64(raw[16:24])
+	if flags&^uint64(1) != 0 {
+		return cutReadHeader{}, false
+	}
+	var h cutReadHeader
+	h.Operation = CutOperation(binary.LittleEndian.Uint64(raw[8:16]))
+	h.RequirePrepared = flags&1 != 0
+	copy(h.Nonce[:], raw[24:40])
+	copy(h.DrainID[:], raw[40:72])
+	copy(h.GrantDigest[:], raw[72:104])
+	copy(h.ReceiverNode[:], raw[104:120])
+	h.ReceiverIncarnation = binary.LittleEndian.Uint64(raw[120:128])
+	copy(h.ReceiverServiceKeyDigest[:], raw[128:160])
+	h.ReceiverNodeRevision = binary.LittleEndian.Uint64(raw[160:168])
+	h.SourceFloor.DirectoryRevision = binary.LittleEndian.Uint64(raw[168:176])
+	copy(h.SourceFloor.DirectoryDigest[:], raw[176:208])
+	h.SourceFloor.CatalogGeneration = binary.LittleEndian.Uint64(raw[208:216])
+	copy(h.SourceFloor.CatalogHeadDigest[:], raw[216:248])
+	h.SourceFloor.ServiceDirectoryRevision = binary.LittleEndian.Uint64(raw[248:256])
+	copy(h.SourceFloor.ServiceDirectoryDigest[:], raw[256:288])
+	copy(h.SourceCutDigest[:], raw[288:320])
+	return h, true
 }
 
 func (request PreparedAckCutReadRequest) valid() bool {
-	operation := request.operation()
+	operation := request.Operation
 	if !operation.Valid() || request.Nonce == ([16]byte{}) || request.ReceiverNode == (rafttransport.NodeID{}) ||
 		request.ReceiverIncarnation == 0 || request.ReceiverServiceKeyDigest == ([32]byte{}) ||
 		!request.SourceFloor.valid() || request.GrantDigest != ([32]byte{}) && request.DrainID == ([32]byte{}) {
@@ -193,25 +253,7 @@ func (request PreparedAckCutReadRequest) AppendMarshal(dst []byte) ([]byte, bool
 	start := len(dst)
 	dst = growZero(dst, preparedAckCutReadRequestBytes)
 	raw := dst[start:]
-	copy(raw[:8], PreparedAckCutReadDiscriminator[:])
-	binary.LittleEndian.PutUint64(raw[8:16], uint64(request.operation()))
-	if request.RequirePrepared {
-		binary.LittleEndian.PutUint64(raw[16:24], 1)
-	}
-	copy(raw[24:40], request.Nonce[:])
-	copy(raw[40:72], request.DrainID[:])
-	copy(raw[72:104], request.GrantDigest[:])
-	copy(raw[104:120], request.ReceiverNode[:])
-	binary.LittleEndian.PutUint64(raw[120:128], request.ReceiverIncarnation)
-	copy(raw[128:160], request.ReceiverServiceKeyDigest[:])
-	binary.LittleEndian.PutUint64(raw[160:168], request.ReceiverNodeRevision)
-	binary.LittleEndian.PutUint64(raw[168:176], request.SourceFloor.DirectoryRevision)
-	copy(raw[176:208], request.SourceFloor.DirectoryDigest[:])
-	binary.LittleEndian.PutUint64(raw[208:216], request.SourceFloor.CatalogGeneration)
-	copy(raw[216:248], request.SourceFloor.CatalogHeadDigest[:])
-	binary.LittleEndian.PutUint64(raw[248:256], request.SourceFloor.ServiceDirectoryRevision)
-	copy(raw[256:288], request.SourceFloor.ServiceDirectoryDigest[:])
-	copy(raw[288:320], request.SourceCutDigest[:])
+	cutReadHeader(request).encode(raw[:preparedAckCutReadRequestPayloadBytes], PreparedAckCutReadDiscriminator)
 	digest := sha256.Sum256(raw[:preparedAckCutReadRequestPayloadBytes])
 	copy(raw[preparedAckCutReadRequestPayloadBytes:], digest[:])
 	return dst, true
@@ -236,27 +278,11 @@ func OpenPreparedAckCutReadRequest(raw []byte) (PreparedAckCutReadRequest, error
 	if !bytes.Equal(digest[:], raw[preparedAckCutReadRequestPayloadBytes:]) {
 		return PreparedAckCutReadRequest{}, ErrPreparedAckWire
 	}
-	var request PreparedAckCutReadRequest
-	request.Operation = CutOperation(binary.LittleEndian.Uint64(raw[8:16]))
-	flags := binary.LittleEndian.Uint64(raw[16:24])
-	if flags&^uint64(1) != 0 {
+	hdr, ok := decodeCutReadHeader(raw[:preparedAckCutReadRequestPayloadBytes])
+	if !ok {
 		return PreparedAckCutReadRequest{}, ErrPreparedAckWire
 	}
-	request.RequirePrepared = flags&1 != 0
-	copy(request.Nonce[:], raw[24:40])
-	copy(request.DrainID[:], raw[40:72])
-	copy(request.GrantDigest[:], raw[72:104])
-	copy(request.ReceiverNode[:], raw[104:120])
-	request.ReceiverIncarnation = binary.LittleEndian.Uint64(raw[120:128])
-	copy(request.ReceiverServiceKeyDigest[:], raw[128:160])
-	request.ReceiverNodeRevision = binary.LittleEndian.Uint64(raw[160:168])
-	request.SourceFloor.DirectoryRevision = binary.LittleEndian.Uint64(raw[168:176])
-	copy(request.SourceFloor.DirectoryDigest[:], raw[176:208])
-	request.SourceFloor.CatalogGeneration = binary.LittleEndian.Uint64(raw[208:216])
-	copy(request.SourceFloor.CatalogHeadDigest[:], raw[216:248])
-	request.SourceFloor.ServiceDirectoryRevision = binary.LittleEndian.Uint64(raw[248:256])
-	copy(request.SourceFloor.ServiceDirectoryDigest[:], raw[256:288])
-	copy(request.SourceCutDigest[:], raw[288:320])
+	request := PreparedAckCutReadRequest(hdr)
 	if !request.valid() {
 		return PreparedAckCutReadRequest{}, ErrPreparedAckWire
 	}
@@ -333,25 +359,7 @@ func (response PreparedAckCutReadMovedResponse) AppendMarshal(dst []byte) ([]byt
 	start := len(dst)
 	dst = growZero(dst, preparedAckCutReadMovedResponseBytes)
 	raw := dst[start:]
-	copy(raw[:8], PreparedAckCutReadMovedResponseDiscriminator[:])
-	binary.LittleEndian.PutUint64(raw[8:16], uint64(response.Operation))
-	if response.RequirePrepared {
-		binary.LittleEndian.PutUint64(raw[16:24], 1)
-	}
-	copy(raw[24:40], response.Nonce[:])
-	copy(raw[40:72], response.DrainID[:])
-	copy(raw[72:104], response.GrantDigest[:])
-	copy(raw[104:120], response.ReceiverNode[:])
-	binary.LittleEndian.PutUint64(raw[120:128], response.ReceiverIncarnation)
-	copy(raw[128:160], response.ReceiverServiceKeyDigest[:])
-	binary.LittleEndian.PutUint64(raw[160:168], response.ReceiverNodeRevision)
-	binary.LittleEndian.PutUint64(raw[168:176], response.SourceFloor.DirectoryRevision)
-	copy(raw[176:208], response.SourceFloor.DirectoryDigest[:])
-	binary.LittleEndian.PutUint64(raw[208:216], response.SourceFloor.CatalogGeneration)
-	copy(raw[216:248], response.SourceFloor.CatalogHeadDigest[:])
-	binary.LittleEndian.PutUint64(raw[248:256], response.SourceFloor.ServiceDirectoryRevision)
-	copy(raw[256:288], response.SourceFloor.ServiceDirectoryDigest[:])
-	copy(raw[288:320], response.SourceCutDigest[:])
+	cutReadHeader(response).encode(raw[:preparedAckCutReadMovedResponseBodyBytes], PreparedAckCutReadMovedResponseDiscriminator)
 	digest := sha256.Sum256(raw[:preparedAckCutReadMovedResponseBodyBytes])
 	copy(raw[preparedAckCutReadMovedResponseBodyBytes:], digest[:])
 	return dst, nil
@@ -373,27 +381,11 @@ func OpenPreparedAckCutReadMovedResponse(raw []byte, request PreparedAckCutReadR
 	if !bytes.Equal(digest[:], raw[preparedAckCutReadMovedResponseBodyBytes:]) {
 		return PreparedAckCutReadMovedResponse{}, ErrPreparedAckWire
 	}
-	flags := binary.LittleEndian.Uint64(raw[16:24])
-	if flags&^uint64(1) != 0 {
+	hdr, ok := decodeCutReadHeader(raw[:preparedAckCutReadMovedResponseBodyBytes])
+	if !ok {
 		return PreparedAckCutReadMovedResponse{}, ErrPreparedAckWire
 	}
-	var response PreparedAckCutReadMovedResponse
-	response.Operation = CutOperation(binary.LittleEndian.Uint64(raw[8:16]))
-	response.RequirePrepared = flags&1 != 0
-	copy(response.Nonce[:], raw[24:40])
-	copy(response.DrainID[:], raw[40:72])
-	copy(response.GrantDigest[:], raw[72:104])
-	copy(response.ReceiverNode[:], raw[104:120])
-	response.ReceiverIncarnation = binary.LittleEndian.Uint64(raw[120:128])
-	copy(response.ReceiverServiceKeyDigest[:], raw[128:160])
-	response.ReceiverNodeRevision = binary.LittleEndian.Uint64(raw[160:168])
-	response.SourceFloor.DirectoryRevision = binary.LittleEndian.Uint64(raw[168:176])
-	copy(response.SourceFloor.DirectoryDigest[:], raw[176:208])
-	response.SourceFloor.CatalogGeneration = binary.LittleEndian.Uint64(raw[208:216])
-	copy(response.SourceFloor.CatalogHeadDigest[:], raw[216:248])
-	response.SourceFloor.ServiceDirectoryRevision = binary.LittleEndian.Uint64(raw[248:256])
-	copy(response.SourceFloor.ServiceDirectoryDigest[:], raw[256:288])
-	copy(response.SourceCutDigest[:], raw[288:320])
+	response := PreparedAckCutReadMovedResponse(hdr)
 	if !response.valid(request) {
 		return PreparedAckCutReadMovedResponse{}, ErrPreparedAckWire
 	}
@@ -427,13 +419,13 @@ func preparedAckCutReadFloorStrictlyAdvanced(
 }
 
 func (response *PreparedAckCutReadResponse) validHeaderAgainstRequest(request *PreparedAckCutReadRequest) bool {
-	if !request.valid() || response.Operation != request.operation() || response.RequirePrepared != request.RequirePrepared ||
+	if !request.valid() || response.Operation != request.Operation || response.RequirePrepared != request.RequirePrepared ||
 		response.Nonce != request.Nonce || response.DrainID != request.DrainID || response.GrantDigest != request.GrantDigest ||
 		response.ReceiverNode != request.ReceiverNode || response.ReceiverIncarnation != request.ReceiverIncarnation ||
 		response.ReceiverServiceKeyDigest != request.ReceiverServiceKeyDigest {
 		return false
 	}
-	if request.operation() == CutOperationInstallExact {
+	if request.Operation == CutOperationInstallExact {
 		return response.ReceiverNodeRevision == request.ReceiverNodeRevision &&
 			response.SourceCutDigest == request.SourceCutDigest &&
 			response.DirectoryRevision == request.SourceFloor.DirectoryRevision &&
@@ -462,7 +454,7 @@ func (response *PreparedAckCutReadResponse) validWithDigests(
 		response.ServiceDirectoryDigest != sdDigest {
 		return false
 	}
-	if request.operation() == CutOperationInstallExact {
+	if request.Operation == CutOperationInstallExact {
 		return true
 	}
 	return response.Cut.atLeastFloorWithDigest(request.SourceFloor, sdDigest)
@@ -516,25 +508,20 @@ func (response PreparedAckCutReadResponse) marshalWithCheck(request *PreparedAck
 		return nil, ErrPreparedAckWire
 	}
 	raw := make([]byte, preparedAckCutReadResponseHeaderBytes+len(cut)+sha256.Size)
-	copy(raw[:8], PreparedAckCutReadResponseDiscriminator[:])
-	binary.LittleEndian.PutUint64(raw[8:16], uint64(response.Operation))
-	if response.RequirePrepared {
-		binary.LittleEndian.PutUint64(raw[16:24], 1)
-	}
-	copy(raw[24:40], response.Nonce[:])
-	copy(raw[40:72], response.DrainID[:])
-	copy(raw[72:104], response.GrantDigest[:])
-	copy(raw[104:120], response.ReceiverNode[:])
-	binary.LittleEndian.PutUint64(raw[120:128], response.ReceiverIncarnation)
-	copy(raw[128:160], response.ReceiverServiceKeyDigest[:])
-	binary.LittleEndian.PutUint64(raw[160:168], response.ReceiverNodeRevision)
-	binary.LittleEndian.PutUint64(raw[168:176], response.DirectoryRevision)
-	copy(raw[176:208], response.DirectoryDigest[:])
-	binary.LittleEndian.PutUint64(raw[208:216], response.CatalogGeneration)
-	copy(raw[216:248], response.CatalogHeadDigest[:])
-	binary.LittleEndian.PutUint64(raw[248:256], response.ServiceDirectoryRevision)
-	copy(raw[256:288], response.ServiceDirectoryDigest[:])
-	copy(raw[288:320], response.SourceCutDigest[:])
+	cutReadHeader{
+		Operation: response.Operation, RequirePrepared: response.RequirePrepared,
+		Nonce: response.Nonce, DrainID: response.DrainID, GrantDigest: response.GrantDigest,
+		ReceiverNode: response.ReceiverNode, ReceiverIncarnation: response.ReceiverIncarnation,
+		ReceiverServiceKeyDigest: response.ReceiverServiceKeyDigest,
+		ReceiverNodeRevision:     response.ReceiverNodeRevision,
+		SourceFloor: PreparedAckCutReadFloor{
+			DirectoryRevision: response.DirectoryRevision, DirectoryDigest: response.DirectoryDigest,
+			CatalogGeneration: response.CatalogGeneration, CatalogHeadDigest: response.CatalogHeadDigest,
+			ServiceDirectoryRevision: response.ServiceDirectoryRevision,
+			ServiceDirectoryDigest:   response.ServiceDirectoryDigest,
+		},
+		SourceCutDigest: response.SourceCutDigest,
+	}.encode(raw[:320], PreparedAckCutReadResponseDiscriminator)
 	binary.LittleEndian.PutUint32(raw[320:324], uint32(len(cut)))
 	copy(raw[324:324+len(cut)], cut)
 	digest := sha256.Sum256(raw[:len(raw)-sha256.Size])
@@ -558,27 +545,24 @@ func OpenPreparedAckCutReadResponse(raw []byte, request PreparedAckCutReadReques
 	if !bytes.Equal(digest[:], raw[len(raw)-sha256.Size:]) {
 		return PreparedAckCutReadResponse{}, ErrPreparedAckWire
 	}
-	flags := binary.LittleEndian.Uint64(raw[16:24])
-	if flags&^uint64(1) != 0 {
+	hdr, ok := decodeCutReadHeader(raw[:320])
+	if !ok {
 		return PreparedAckCutReadResponse{}, ErrPreparedAckWire
 	}
-	var response PreparedAckCutReadResponse
-	response.Operation = CutOperation(binary.LittleEndian.Uint64(raw[8:16]))
-	response.RequirePrepared = flags&1 != 0
-	copy(response.Nonce[:], raw[24:40])
-	copy(response.DrainID[:], raw[40:72])
-	copy(response.GrantDigest[:], raw[72:104])
-	copy(response.ReceiverNode[:], raw[104:120])
-	response.ReceiverIncarnation = binary.LittleEndian.Uint64(raw[120:128])
-	copy(response.ReceiverServiceKeyDigest[:], raw[128:160])
-	response.ReceiverNodeRevision = binary.LittleEndian.Uint64(raw[160:168])
-	response.DirectoryRevision = binary.LittleEndian.Uint64(raw[168:176])
-	copy(response.DirectoryDigest[:], raw[176:208])
-	response.CatalogGeneration = binary.LittleEndian.Uint64(raw[208:216])
-	copy(response.CatalogHeadDigest[:], raw[216:248])
-	response.ServiceDirectoryRevision = binary.LittleEndian.Uint64(raw[248:256])
-	copy(response.ServiceDirectoryDigest[:], raw[256:288])
-	copy(response.SourceCutDigest[:], raw[288:320])
+	response := PreparedAckCutReadResponse{
+		Operation: hdr.Operation, RequirePrepared: hdr.RequirePrepared,
+		Nonce: hdr.Nonce, DrainID: hdr.DrainID, GrantDigest: hdr.GrantDigest,
+		ReceiverNode: hdr.ReceiverNode, ReceiverIncarnation: hdr.ReceiverIncarnation,
+		ReceiverServiceKeyDigest: hdr.ReceiverServiceKeyDigest,
+		ReceiverNodeRevision:     hdr.ReceiverNodeRevision,
+		DirectoryRevision:        hdr.SourceFloor.DirectoryRevision,
+		DirectoryDigest:          hdr.SourceFloor.DirectoryDigest,
+		CatalogGeneration:        hdr.SourceFloor.CatalogGeneration,
+		CatalogHeadDigest:        hdr.SourceFloor.CatalogHeadDigest,
+		ServiceDirectoryRevision: hdr.SourceFloor.ServiceDirectoryRevision,
+		ServiceDirectoryDigest:   hdr.SourceFloor.ServiceDirectoryDigest,
+		SourceCutDigest:          hdr.SourceCutDigest,
+	}
 	if !response.validHeaderAgainstRequest(&request) {
 		return PreparedAckCutReadResponse{}, ErrPreparedAckWire
 	}
