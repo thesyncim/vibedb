@@ -55,7 +55,7 @@ func (c *fastIntUpdateCacheState) lookup(
 	for i := range c.entries {
 		e := &c.entries[i]
 		if e.table == tableName && e.meta == meta && e.epoch == epoch && e.tbl == tbl &&
-			strings.EqualFold(e.col, col) {
+			(e.col == col || strings.EqualFold(e.col, col)) {
 			out := *e
 			c.mu.RUnlock()
 			return out, true
@@ -69,7 +69,7 @@ func (c *fastIntUpdateCacheState) store(entry fastIntUpdateColEntry) {
 	c.mu.Lock()
 	for i := range c.entries {
 		e := &c.entries[i]
-		if e.table == entry.table && strings.EqualFold(e.col, entry.col) {
+		if e.table == entry.table && (e.col == entry.col || strings.EqualFold(e.col, entry.col)) {
 			*e = entry
 			c.mu.Unlock()
 			return
@@ -78,6 +78,44 @@ func (c *fastIntUpdateCacheState) store(entry fastIntUpdateColEntry) {
 	c.entries[c.next] = entry
 	c.next = (c.next + 1) % fastIntUpdateCacheCap
 	c.mu.Unlock()
+}
+
+func validateFastIntUpdateStmt(
+	p *Prepared,
+	ctx context.Context,
+	paramCount int,
+) (*sqlast.UpdateStmt, *sqlast.UpdateAssignment, *conn, *database, bool) {
+	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
+		p.closed || p.statement == nil {
+		return nil, nil, nil, nil, false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, nil, nil, false
+	}
+	s := p.statement
+	c := p.session.conn
+	if p.session.state != SessionIdle || p.session.current != nil ||
+		c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
+		c.pointRead != nil || s.mutationCTE || s.mutation == nil ||
+		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
+		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
+		c.exec.Options.Graph != nil || c.requireDirectWriteAllowed() != nil ||
+		(c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
+		return nil, nil, nil, nil, false
+	}
+	if s.tree == nil || s.tree.Kind != sqlast.KindUpdate || s.tree.Update == nil {
+		return nil, nil, nil, nil, false
+	}
+	upd := s.tree.Update
+	if upd.Returning != nil || len(upd.OrderBy) != 0 ||
+		upd.Limit != nil || len(upd.Assignments) != 1 ||
+		upd.Filter == nil || upd.Filter.Where == nil || len(upd.Filter.From) != 1 ||
+		upd.Filter.From[0].Kind != sqlast.RelationTable ||
+		paramCount < 1 || paramCount > 2 || c.db == nil ||
+		upd.Assignments[0].Column == "" {
+		return nil, nil, nil, nil, false
+	}
+	return upd, &upd.Assignments[0], c, c.db, true
 }
 
 // ExecDirectPGv3Int64 executes an eligible single-PK UPDATE of one unindexed
@@ -92,47 +130,12 @@ func (p *Prepared) ExecDirectPGv3Int64(
 	params [2]int64,
 	paramCount int,
 ) (affected int64, handled bool, err error) {
-	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
-		p.closed || p.statement == nil {
+	upd, assign, c, db, ok := validateFastIntUpdateStmt(p, ctx, paramCount)
+	if !ok {
 		return 0, false, nil
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return 0, false, nil
-	}
-	s := p.statement
-	c := p.session.conn
-	if p.session.state != SessionIdle || p.session.current != nil ||
-		c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
-		c.pointRead != nil || s.mutationCTE || s.mutation == nil ||
-		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
-		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
-		c.exec.Options.Graph != nil || c.requireDirectWriteAllowed() != nil ||
-		(c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
-		return 0, false, nil
-	}
-	if s.tree == nil || s.tree.Kind != sqlast.KindUpdate || s.tree.Update == nil {
-		return 0, false, nil
-	}
-	upd := s.tree.Update
-	if upd.Returning != nil || len(upd.OrderBy) != 0 ||
-		upd.Limit != nil || len(upd.Assignments) != 1 ||
-		upd.Filter == nil || upd.Filter.Where == nil || len(upd.Filter.From) != 1 ||
-		upd.Filter.From[0].Kind != sqlast.RelationTable ||
-		paramCount < 1 || paramCount > 2 {
-		return 0, false, nil
-	}
-	db := c.db
-	if db == nil {
-		return 0, false, nil
-	}
-
-	assign := &upd.Assignments[0]
-	targetCol := assign.Column
-	if targetCol == "" {
-		return 0, false, nil
-	}
-
 	tableName := upd.Table
+	targetCol := assign.Column
 	for {
 		db.mu.RLock()
 		if db.closed || db.catalogNeedsSettleLocked() {
@@ -250,45 +253,12 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 		outAffected[0], handled, outErrs[0] = p.ExecDirectPGv3Int64(ctx, params[0], paramCount)
 		return handled
 	}
-	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
-		p.closed || p.statement == nil {
-		return false
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return false
-	}
-	s := p.statement
-	c := p.session.conn
-	if p.session.state != SessionIdle || p.session.current != nil ||
-		c.tx != nil || c.inExplicitTransaction() || c.clock.depth != 0 ||
-		c.pointRead != nil || s.mutationCTE || s.mutation == nil ||
-		s.explain || s.referencesGraph || s.tempOp || s.hasTempDep ||
-		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
-		c.exec.Options.Graph != nil || c.requireDirectWriteAllowed() != nil ||
-		(c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
-		return false
-	}
-	if s.tree == nil || s.tree.Kind != sqlast.KindUpdate || s.tree.Update == nil {
-		return false
-	}
-	upd := s.tree.Update
-	if upd.Returning != nil || len(upd.OrderBy) != 0 ||
-		upd.Limit != nil || len(upd.Assignments) != 1 ||
-		upd.Filter == nil || upd.Filter.Where == nil || len(upd.Filter.From) != 1 ||
-		upd.Filter.From[0].Kind != sqlast.RelationTable ||
-		paramCount < 1 || paramCount > 2 {
-		return false
-	}
-	db := c.db
-	if db == nil {
-		return false
-	}
-	assign := &upd.Assignments[0]
-	targetCol := assign.Column
-	if targetCol == "" {
+	upd, assign, _, db, ok := validateFastIntUpdateStmt(p, ctx, paramCount)
+	if !ok {
 		return false
 	}
 	tableName := upd.Table
+	targetCol := assign.Column
 
 	const inlineCap = 16
 	var (
@@ -399,13 +369,8 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 				outAffected[i] = 1
 			}
 		default:
-			var valsBuf [8]any
-			var vals []any
-			if paramCount <= len(valsBuf) {
-				vals = valsBuf[:paramCount]
-			} else {
-				vals = make([]any, paramCount)
-			}
+			var valsBuf [2]any
+			vals := valsBuf[:paramCount]
 			for j := range vals {
 				vals[j] = params[i][j]
 			}

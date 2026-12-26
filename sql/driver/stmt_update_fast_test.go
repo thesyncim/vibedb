@@ -311,3 +311,71 @@ func TestExecDirectPGv3Int64Batch(t *testing.T) {
 		t.Fatalf("after reopen id=1 val=%d, want %d", got1, want1)
 	}
 }
+
+func BenchmarkExecDirectPGv3Int64(b *testing.B) {
+	prev := pageio.EffectiveWALSyncMethod()
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = pageio.SetDefaultWALSyncMethod(prev) }()
+
+	ctx := context.Background()
+	dbPath := filepath.Join(b.TempDir(), "upd_bench.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sess.Close()
+	for _, q := range []string{
+		`CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, body TEXT NOT NULL)`,
+		`CREATE INDEX items_grp_idx ON items (grp)`,
+	} {
+		if _, err := sess.Exec(ctx, q); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for i := 1; i <= 16; i++ {
+		if _, ok, err := sess.TryExecSimpleInsert(ctx, fmt.Sprintf(`INSERT INTO items (id, grp, val, body) VALUES (%d, %d, 0, 'seed')`, i, i&3)); !ok || err != nil {
+			b.Fatalf("seed %d: (%v, %v)", i, ok, err)
+		}
+	}
+	upd, err := sess.Prepare(ctx, `UPDATE items SET val = val + 1 WHERE id = $1`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer upd.Close()
+
+	b.Run("K=1", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			aff, ok, uerr := upd.ExecDirectPGv3Int64(ctx, [2]int64{1, 0}, 1)
+			if uerr != nil || !ok || aff != 1 {
+				b.Fatalf("update: (%d, %v, %v)", aff, ok, uerr)
+			}
+		}
+		b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "ops/s")
+	})
+
+	b.Run("K=16", func(b *testing.B) {
+		var params [16][2]int64
+		for i := range params {
+			params[i] = [2]int64{int64(i + 1), 0}
+		}
+		var out [16]int64
+		var errs [16]error
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if !upd.ExecDirectPGv3Int64Batch(ctx, params[:], 1, out[:], errs[:]) || errs[0] != nil {
+				b.Fatalf("batch update failed: %v", errs[0])
+			}
+		}
+		b.ReportMetric(float64(b.N*16)/b.Elapsed().Seconds(), "rows/s")
+	})
+}

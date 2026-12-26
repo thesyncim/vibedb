@@ -224,13 +224,7 @@ func (g *GroupCommitter) Close() error {
 		return nil
 	}
 	g.closed = true
-	for req := g.pendingHead; req != nil; {
-		next := req.next
-		req.next = nil
-		req.Err = ErrPipelineWriteBatchClosed
-		req.done <- struct{}{}
-		req = next
-	}
+	head := g.pendingHead
 	g.pendingHead = nil
 	g.pendingTail = nil
 	g.pendingLen = 0
@@ -238,6 +232,7 @@ func (g *GroupCommitter) Close() error {
 	g.batcher = nil
 	leading := g.leading
 	g.mu.Unlock()
+	signalGroupCommitList(head, ErrPipelineWriteBatchClosed)
 	if !leading && b != nil {
 		return b.Close()
 	}
@@ -320,21 +315,27 @@ func (g *GroupCommitter) drainLoop() {
 		g.mu.Unlock()
 
 		// Use context.Background so one leader's cancellation cannot abort peers.
-		g.commitActive(context.Background(), b)
+		g.commitActive(context.Background(), b, n)
 	}
 }
 
-func (g *GroupCommitter) commitActive(ctx context.Context, b *PipelineWriteBatcher) {
+func signalGroupCommitList(head *GroupCommitRequest, err error) {
+	for req := head; req != nil; {
+		next := req.next
+		req.next = nil
+		if err != nil {
+			req.Err = err
+		}
+		req.done <- struct{}{}
+		req = next
+	}
+}
+
+func (g *GroupCommitter) commitActive(ctx context.Context, b *PipelineWriteBatcher, remaining int) {
 	head := g.activeHead
 	g.activeHead = nil
 	if b == nil {
-		for req := head; req != nil; {
-			next := req.next
-			req.next = nil
-			req.Err = ErrPipelineWriteBatchClosed
-			req.done <- struct{}{}
-			req = next
-		}
+		signalGroupCommitList(head, ErrPipelineWriteBatchClosed)
 		return
 	}
 
@@ -343,16 +344,7 @@ func (g *GroupCommitter) commitActive(ctx context.Context, b *PipelineWriteBatch
 	// retry only the remaining valid requests so peers are never poisoned.
 	var committedOps int64
 	var didCommit bool
-	for {
-		validCount := 0
-		for req := head; req != nil; req = req.next {
-			if !req.failed {
-				validCount++
-			}
-		}
-		if validCount == 0 {
-			break
-		}
+	for remaining > 0 {
 		if err := b.session.Begin(ctx, TxOptions{}); err != nil {
 			for req := head; req != nil; req = req.next {
 				if !req.failed {
@@ -370,6 +362,7 @@ func (g *GroupCommitter) commitActive(ctx context.Context, b *PipelineWriteBatch
 			if req.StmtID < 0 || req.StmtID >= len(b.stmts) || b.stmts[req.StmtID] == nil {
 				req.Err = errors.New("vibedb: invalid prepared statement id")
 				req.failed = true
+				remaining--
 				failedAny = true
 				break
 			}
@@ -377,6 +370,7 @@ func (g *GroupCommitter) commitActive(ctx context.Context, b *PipelineWriteBatch
 			if err != nil {
 				req.Err = err
 				req.failed = true
+				remaining--
 				failedAny = true
 				break
 			}
@@ -395,7 +389,7 @@ func (g *GroupCommitter) commitActive(ctx context.Context, b *PipelineWriteBatch
 			}
 			break
 		}
-		committedOps = int64(validCount)
+		committedOps = int64(remaining)
 		didCommit = true
 		break
 	}
@@ -408,10 +402,5 @@ func (g *GroupCommitter) commitActive(ctx context.Context, b *PipelineWriteBatch
 		g.mu.Unlock()
 	}
 
-	for req := head; req != nil; {
-		next := req.next
-		req.next = nil
-		req.done <- struct{}{}
-		req = next
-	}
+	signalGroupCommitList(head, nil)
 }

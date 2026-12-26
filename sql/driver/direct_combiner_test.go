@@ -550,3 +550,278 @@ func TestDirectWriteCombinerSameKeyWaveAndCancellation(t *testing.T) {
 		t.Fatalf("post-cancel insert = (%d, %v, %v)", rows, ok, err)
 	}
 }
+
+func TestDirectCombinerAdaptiveEWMAAndInFlight(t *testing.T) {
+	prev := pageio.EffectiveWALSyncMethod()
+	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
+		t.Fatal(err)
+	}
+	var e directSyncEWMA
+	if got := e.load(); got != 0 {
+		t.Fatalf("initial ewma = %d, want 0", got)
+	}
+	// Cold defaults align with store/durable fast-sync window (no 150us/35us overshoot).
+	w, q := adaptiveDirectWriteWindow(0, false, false)
+	if w != directWriteWaitFastSyncDefault || q != directWriteQuietGapFastSyncDefault {
+		t.Fatalf("cold fast window = (%s, %s), want (%s, %s)", w, q, directWriteWaitFastSyncDefault, directWriteQuietGapFastSyncDefault)
+	}
+	if h := adaptiveDirectWriteHold(0, false); h != directWriteHoldFastSyncDefault {
+		t.Fatalf("cold fast hold = %s, want %s", h, directWriteHoldFastSyncDefault)
+	}
+
+	// Record 40us fsync samples and confirm smooth convergence and bounds.
+	e.record(40 * time.Microsecond)
+	if got := e.load(); got != int64(40*time.Microsecond) {
+		t.Fatalf("first ewma = %d, want %d", got, 40*time.Microsecond)
+	}
+	e.record(80 * time.Microsecond)
+	want := int64(40*time.Microsecond) - int64(40*time.Microsecond)>>3 + int64(80*time.Microsecond)>>3
+	if got := e.load(); got != want {
+		t.Fatalf("second ewma = %d, want %d", got, want)
+	}
+	w, q = adaptiveDirectWriteWindow(int64(40*time.Microsecond), false, false)
+	wo, qo := adaptiveDirectWriteWindow(int64(40*time.Microsecond), false, true)
+	if w != 40*time.Microsecond || q != 12*time.Microsecond {
+		t.Fatalf("fast 40us window = (%s, %s), want (40µs, 12µs)", w, q)
+	}
+	if wo >= w || qo >= q || qo < 5*time.Microsecond {
+		t.Fatalf("overlapped window (%s, %s) must tighten safely below (%s, %s)", wo, qo, w, q)
+	}
+	// Clamping bounds hold at extremes.
+	wLow, qLow := adaptiveDirectWriteWindow(int64(1*time.Microsecond), false, false)
+	if wLow != 15*time.Microsecond || qLow != 6*time.Microsecond {
+		t.Fatalf("fast low clamp = (%s, %s), want (15µs, 6µs)", wLow, qLow)
+	}
+	wHi, qHi := adaptiveDirectWriteWindow(int64(10*time.Millisecond), false, false)
+	if wHi != 90*time.Microsecond || qHi != 20*time.Microsecond {
+		t.Fatalf("fast high clamp = (%s, %s), want (90µs, 20µs)", wHi, qHi)
+	}
+
+	// Switching WAL sync mode resets EWMA cleanly so fast-sync samples never
+	// govern F_FULLFSYNC (and vice versa).
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsyncWritethrough); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.load(); got != 0 {
+		t.Fatalf("ewma after mode switch = %d, want 0", got)
+	}
+	e.record(3600 * time.Microsecond)
+	fw, fq := adaptiveDirectWriteWindow(e.load(), true, false)
+	if fw != 1200*time.Microsecond || fq != 360*time.Microsecond {
+		t.Fatalf("full 3.6ms window = (%s, %s), want (1.2ms, 360µs)", fw, fq)
+	}
+	if fh := adaptiveDirectWriteHold(e.load(), true); fh != 1200*time.Microsecond {
+		t.Fatalf("full 3.6ms hold = %s, want 1.2ms", fh)
+	}
+
+	// Small-streak decay drops peak hint after 2 consecutive smaller waves.
+	var dc directWriteCombiner
+	updateDirectWriteBatchStats(&dc, 16)
+	updateDirectWriteBatchStats(&dc, 4)
+	if got := dc.peakBatch.Load(); got != 16 {
+		t.Fatalf("peak after 1 small wave = %d, want 16", got)
+	}
+	updateDirectWriteBatchStats(&dc, 4)
+	if got := dc.peakBatch.Load(); got != 4 {
+		t.Fatalf("peak after 2 small waves = %d, want 4", got)
+	}
+	// Early return when target peers are already queued.
+	var ql atomic.Int32
+	ql.Store(5)
+	start := time.Now()
+	awaitDirectWriteWave(&ql, 5, int64(50*time.Millisecond), true, false)
+	if elapsed := time.Since(start); elapsed > 5*time.Millisecond {
+		t.Fatalf("awaitDirectWriteWave did not return immediately when target met: %s", elapsed)
+	}
+}
+
+func BenchmarkDirectCombiner(b *testing.B) {
+	modes := []struct {
+		name   string
+		method pageio.WALSyncMethod
+	}{
+		{"fsync", pageio.WALSyncFsync},
+		{"fullfsync", pageio.WALSyncFsyncWritethrough},
+	}
+	prev := pageio.EffectiveWALSyncMethod()
+	defer func() { _ = pageio.SetDefaultWALSyncMethod(prev) }()
+
+	for _, mode := range modes {
+		if err := pageio.SetDefaultWALSyncMethod(mode.method); err != nil {
+			b.Fatalf("SetDefaultWALSyncMethod(%s): %v", mode.name, err)
+		}
+		for _, pipe := range []int{1, 16} {
+			b.Run(mode.name+"/update/pipe="+benchItoa(pipe), func(b *testing.B) {
+				ctx := context.Background()
+				path := filepath.Join(b.TempDir(), "dc.db")
+				db, err := Open(path)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer db.Close()
+				sessions := make([]*Session, pipe)
+				preps := make([]*Prepared, pipe)
+				for i := range pipe {
+					sessions[i], err = db.NewSession(ctx)
+					if err != nil {
+						b.Fatal(err)
+					}
+					defer sessions[i].Close()
+				}
+				for _, q := range []string{
+					`CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, body TEXT NOT NULL)`,
+					`CREATE INDEX items_grp_idx ON items (grp)`,
+				} {
+					if _, err := sessions[0].Exec(ctx, q); err != nil {
+						b.Fatal(err)
+					}
+				}
+				for id := 1; id <= pipe; id++ {
+					q := fmt.Sprintf("INSERT INTO items (id, grp, val, body) VALUES (%d, %d, 0, 'seed')", id, id&7)
+					if _, ok, err := sessions[0].TryExecSimpleInsert(ctx, q); !ok || err != nil {
+						b.Fatalf("seed %d: (%v, %v)", id, ok, err)
+					}
+				}
+				for i := range pipe {
+					preps[i], err = sessions[i].Prepare(ctx, "UPDATE items SET val = val + 1 WHERE id = $1")
+					if err != nil {
+						b.Fatal(err)
+					}
+					defer preps[i].Close()
+				}
+				col := db.connector.db.tables["items"].collection
+				before := col.Stats()
+				b.ReportAllocs()
+				b.ResetTimer()
+				var totalOps atomic.Int64
+				if pipe == 1 {
+					for range b.N {
+						aff, ok, uerr := preps[0].ExecDirectPGv3Int64(ctx, [2]int64{1, 0}, 1)
+						if uerr != nil || !ok || aff != 1 {
+							b.Fatalf("update: (%d, %v, %v)", aff, ok, uerr)
+						}
+					}
+					totalOps.Store(int64(b.N))
+				} else {
+					per := max(b.N/pipe, 1)
+					var wg sync.WaitGroup
+					wg.Add(pipe)
+					for w := range pipe {
+						go func(w int) {
+							defer wg.Done()
+							id := int64(w + 1)
+							for range per {
+								aff, ok, uerr := preps[w].ExecDirectPGv3Int64(ctx, [2]int64{id, 0}, 1)
+								if uerr != nil {
+									b.Error(uerr)
+									return
+								}
+								if !ok {
+									if _, eerr := preps[w].Exec(ctx, []any{id}); eerr != nil {
+										b.Error(eerr)
+										return
+									}
+								} else if aff != 1 {
+									b.Errorf("aff=%d, want 1", aff)
+									return
+								}
+							}
+						}(w)
+					}
+					wg.Wait()
+					totalOps.Store(int64(pipe * per))
+				}
+				elapsed := b.Elapsed()
+				after := col.Stats()
+				ops := float64(totalOps.Load())
+				syncs := (after.JournalSyncs + after.JournalStrictSyncs) - (before.JournalSyncs + before.JournalStrictSyncs)
+				b.ReportMetric(ops/elapsed.Seconds(), "ops/s")
+				if syncs > 0 {
+					b.ReportMetric(ops/float64(syncs), "ops/sync")
+				}
+			})
+
+			b.Run(mode.name+"/insert/pipe="+benchItoa(pipe), func(b *testing.B) {
+				ctx := context.Background()
+				path := filepath.Join(b.TempDir(), "dc.db")
+				db, err := Open(path)
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer db.Close()
+				sessions := make([]*Session, pipe)
+				for i := range pipe {
+					sessions[i], err = db.NewSession(ctx)
+					if err != nil {
+						b.Fatal(err)
+					}
+					defer sessions[i].Close()
+				}
+				for _, q := range []string{
+					`CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, body TEXT NOT NULL)`,
+					`CREATE INDEX items_grp_idx ON items (grp)`,
+				} {
+					if _, err := sessions[0].Exec(ctx, q); err != nil {
+						b.Fatal(err)
+					}
+				}
+				col := db.connector.db.tables["items"].collection
+				before := col.Stats()
+				b.ReportAllocs()
+				b.ResetTimer()
+				var nextID atomic.Int64
+				var totalOps atomic.Int64
+				if pipe == 1 {
+					for range b.N {
+						id := nextID.Add(1)
+						q := fmt.Sprintf("INSERT INTO items (id, grp, val, body) VALUES (%d, %d, %d, 'bench')", id, id&7, id)
+						rows, ok, ierr := sessions[0].TryExecSimpleInsert(ctx, q)
+						if ierr != nil || !ok || rows != 1 {
+							b.Fatalf("insert: (%d, %v, %v)", rows, ok, ierr)
+						}
+					}
+					totalOps.Store(int64(b.N))
+				} else {
+					per := max(b.N/pipe, 1)
+					var wg sync.WaitGroup
+					wg.Add(pipe)
+					for w := range pipe {
+						go func(w int) {
+							defer wg.Done()
+							for range per {
+								id := nextID.Add(1)
+								q := fmt.Sprintf("INSERT INTO items (id, grp, val, body) VALUES (%d, %d, %d, 'bench')", id, id&7, id)
+								rows, ok, ierr := sessions[w].TryExecSimpleInsert(ctx, q)
+								if ierr != nil {
+									b.Error(ierr)
+									return
+								}
+								if !ok {
+									if _, eerr := sessions[w].Exec(ctx, q); eerr != nil {
+										b.Error(eerr)
+										return
+									}
+								} else if rows != 1 {
+									b.Errorf("rows=%d, want 1", rows)
+									return
+								}
+							}
+						}(w)
+					}
+					wg.Wait()
+					totalOps.Store(int64(pipe * per))
+				}
+				elapsed := b.Elapsed()
+				after := col.Stats()
+				ops := float64(totalOps.Load())
+				syncs := (after.JournalSyncs + after.JournalStrictSyncs) - (before.JournalSyncs + before.JournalStrictSyncs)
+				b.ReportMetric(ops/elapsed.Seconds(), "ops/s")
+				if syncs > 0 {
+					b.ReportMetric(ops/float64(syncs), "ops/sync")
+				}
+			})
+		}
+	}
+}
