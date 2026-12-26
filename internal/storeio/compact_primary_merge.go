@@ -30,16 +30,23 @@ type compactPrimaryMergeScratch struct {
 	rawDocs []byte
 	rawEnds []uint32
 
-	keep     bool                // see SetKeepCodecs
+	keep     bool // see SetKeepCodecs
+	replaces bool // the changes only replace rows
+	stored   []byte
 	columns  []compactStreamView // the stored columns, while a merge takes them over
 	from     *CompactPrimaryStripeView
 	integers []int64
 }
 
+// MergesColumns reports whether b can merge changes into stored columns.
+func (b *UnifiedPrimaryLeafBuilder) MergesColumns() bool {
+	return b != nil && len(b.compactSummaryPointers) == 0
+}
+
 // CanMergeCompactPrimaryStripe reports whether MergeCompactPrimaryStripe can
 // rewrite base. Stamped rows and min/max summaries need the whole document.
 func CanMergeCompactPrimaryStripe(base *CompactPrimaryStripeView, builder *UnifiedPrimaryLeafBuilder) bool {
-	return base != nil && builder != nil && !base.stamped && len(builder.compactSummaryPointers) == 0
+	return base != nil && !base.stamped && builder.MergesColumns()
 }
 
 // MergeCompactPrimaryStripe encodes base with changes applied: the page that
@@ -242,6 +249,7 @@ func (m *compactPrimaryMergeScratch) order(base *CompactPrimaryStripeView, chang
 	}
 	m.source = slices.Grow(m.source[:0], base.rows+len(changes))
 	m.records = slices.Grow(m.records[:0], base.rows+len(changes))
+	m.replaces = true
 	at := 0
 	for row := 0; row < base.rows || at < len(changes); {
 		order := 1
@@ -264,6 +272,9 @@ func (m *compactPrimaryMergeScratch) order(base *CompactPrimaryStripeView, chang
 		change := &changes[at]
 		if at != 0 && bytes.Compare(changes[at-1].Key, change.Key) >= 0 {
 			return fmt.Errorf("%w: compact merge order", ErrInvalidWrite)
+		}
+		if (order == 0) == change.Remove {
+			m.replaces = false
 		}
 		if !change.Remove {
 			m.source = append(m.source, ^int32(at))

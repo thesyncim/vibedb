@@ -73,6 +73,8 @@ type compactStreamEncoding struct {
 	count int
 	data  []byte
 	dict  [][]byte
+	// stored is the encoding of another leaf that this one repeats.
+	stored *compactStreamView
 }
 
 type compactAlphabetPlan struct {
@@ -116,6 +118,9 @@ type compactStreamScratch struct {
 }
 
 func (e compactStreamEncoding) encodedBytes() int {
+	if e.stored != nil {
+		return e.stored.encoded
+	}
 	n := compactStreamHeader + 2*len(e.dict) + len(e.data)
 	for _, value := range e.dict {
 		n += len(value)
@@ -131,6 +136,9 @@ func (e compactStreamEncoding) appendBinary(dst []byte) ([]byte, error) {
 	}
 	if len(e.data) > int(^uint16(0)) {
 		return dst, ErrCommonPrimaryLeafFull
+	}
+	if e.stored != nil {
+		return e.stored.appendBinary(dst), nil
 	}
 	start := len(dst)
 	headerLen := compactStreamHeader + 2*len(e.dict)
@@ -157,6 +165,26 @@ func (e compactStreamEncoding) appendBinary(dst []byte) ([]byte, error) {
 	}
 	dst = append(dst, e.data...)
 	return dst, nil
+}
+
+// encoding returns the encoding of the same stream in another leaf.
+func (v *compactStreamView) encoding() compactStreamEncoding {
+	return compactStreamEncoding{kind: v.kind, width: v.width, count: v.count, data: v.data, stored: v}
+}
+
+// appendBinary appends the stream as it is stored.
+func (v *compactStreamView) appendBinary(dst []byte) []byte {
+	var header [compactStreamHeader]byte
+	header[0], header[1] = v.kind, v.width
+	binary.LittleEndian.PutUint16(header[2:], uint16(v.dictCount))
+	binary.LittleEndian.PutUint32(header[4:], uint32(v.count))
+	binary.LittleEndian.PutUint16(header[8:], uint16(len(v.dictData)))
+	binary.LittleEndian.PutUint16(header[10:], uint16(len(v.data)))
+	dst = slices.Grow(dst, len(header)+len(v.dictDir)+len(v.dictData)+len(v.data))
+	dst = append(dst, header[:]...)
+	dst = append(dst, v.dictDir...)
+	dst = append(dst, v.dictData...)
+	return append(dst, v.data...)
 }
 
 func encodeCompactScalarStream(values [][]byte) compactStreamEncoding {

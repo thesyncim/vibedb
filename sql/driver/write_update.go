@@ -129,14 +129,14 @@ func (c *conn) changedKeysLocked(ctx context.Context, statement *query.DMLStatem
 		filter = tree.Delete.Filter
 	}
 	if join := statement.JoinFilter(); join != nil {
-		cursor, err := c.runJoinFilterLocked(ctx, filter, join, args, t)
+		cursor, err := c.runJoinFilterLocked(ctx, filter, join, statement.JoinKey(), args, t)
 		if err != nil {
 			return nil, err
 		}
 		if tree.Update != nil {
 			w.rows.joined = &w.joined
 		}
-		err = w.joined.read(ctx, &cursor, t, tree.Update, limits.MaxKeyBytes, limits.MaxDocumentBytes)
+		err = w.joined.read(ctx, &cursor, t, statement.JoinKey(), !join.RequiresCatalog(), tree.Update, limits.MaxKeyBytes, limits.MaxDocumentBytes)
 		return w.joined.keys, err
 	}
 	if u := tree.Update; u != nil && filter != nil && u.Limit == nil && len(u.OrderBy) == 0 &&

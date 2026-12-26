@@ -34,8 +34,8 @@ type primaryFoldedLeaf struct {
 	was      int // rows before the checkpoint
 }
 
-// primaryFoldCrew encodes the leaves of one checkpoint on several cores while
-// the writer waits. Encoding is most of a checkpoint's time and reads only
+// primaryFoldCrew encodes the leaves of one checkpoint or bulk write on several
+// cores while the writer waits. Encoding is most of a checkpoint's time and reads only
 // what the writer has already stopped changing. The writer places the images,
 // in the same order as it would without a crew.
 //
@@ -48,6 +48,8 @@ type primaryFoldCrew struct {
 	work    chan bool // true to encode a wave, false to leave
 	wave    sync.WaitGroup
 	next    atomic.Int32
+	count   int
+	task    func(lane *primaryFoldLane, leaf int)
 
 	table         *Table
 	base, visible *fileStoreState
@@ -72,6 +74,16 @@ func (c *Table) startPrimaryFoldCrew(base, visible *fileStoreState, generation u
 	if workers < 2 || c.isColumnar() {
 		return nil, nil
 	}
+	crew, err := c.startPrimaryCrew(workers)
+	if err != nil {
+		return nil, err
+	}
+	crew.table, crew.base, crew.visible, crew.generation = c, base, visible, generation
+	return crew, nil
+}
+
+// startPrimaryCrew returns a crew that encodes c's leaves.
+func (c *Table) startPrimaryCrew(workers int) (*primaryFoldCrew, error) {
 	crew, _ := primaryFoldCrews.Get().(*primaryFoldCrew)
 	if crew == nil || len(crew.lanes) < workers {
 		crew = &primaryFoldCrew{
@@ -102,7 +114,6 @@ func (c *Table) startPrimaryFoldCrew(base, visible *fileStoreState, generation u
 		}
 	}
 	crew.workers = workers
-	crew.table, crew.base, crew.visible, crew.generation = c, base, visible, generation
 	for i := 1; i < workers; i++ {
 		go crew.run(&crew.lanes[i])
 	}
@@ -114,15 +125,24 @@ func (c *Table) startPrimaryFoldCrew(base, visible *fileStoreState, generation u
 func (crew *primaryFoldCrew) encode(pending []filePrimaryPendingParent) []primaryFoldSlot {
 	leaves := crew.leaves[:min(len(pending), crew.workers*primaryFoldLeavesPerWorker)]
 	crew.pending = pending[:len(leaves)]
+	crew.each(len(leaves), func(lane *primaryFoldLane, i int) {
+		crew.leaves[i].ok = crew.encodeLeaf(lane, &crew.pending[i], &crew.leaves[i].primaryFoldedLeaf)
+	})
+	return leaves
+}
+
+// each runs task for count leaves and returns when all are done.
+func (crew *primaryFoldCrew) each(count int, task func(lane *primaryFoldLane, leaf int)) {
+	crew.count, crew.task = count, task
 	crew.next.Store(0)
-	helpers := min(crew.workers, len(leaves)) - 1
+	helpers := min(crew.workers, count) - 1
 	crew.wave.Add(helpers)
 	for range helpers {
 		crew.work <- true
 	}
 	crew.encodeWave(&crew.lanes[0])
 	crew.wave.Wait()
-	return leaves
+	crew.task = nil
 }
 
 func (crew *primaryFoldCrew) run(lane *primaryFoldLane) {
@@ -136,10 +156,10 @@ func (crew *primaryFoldCrew) run(lane *primaryFoldLane) {
 func (crew *primaryFoldCrew) encodeWave(lane *primaryFoldLane) {
 	for {
 		i := int(crew.next.Add(1)) - 1
-		if i >= len(crew.pending) {
+		if i >= crew.count {
 			return
 		}
-		crew.leaves[i].ok = crew.encodeLeaf(lane, &crew.pending[i], &crew.leaves[i].primaryFoldedLeaf)
+		crew.task(lane, i)
 	}
 }
 

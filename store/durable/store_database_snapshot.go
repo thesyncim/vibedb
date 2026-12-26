@@ -872,6 +872,18 @@ func (s DatabaseSnapshot) TableHandle(collection *Table) (*Snapshot, bool) {
 	return nil, false
 }
 
+// Borrow makes s the catalog of snapshots their owner keeps, such as those of a
+// transaction, whose tables were captured together. s is used by one reader and
+// is dropped, not closed: closing it would close the owner's snapshots.
+func (s *DatabaseSnapshot) Borrow(name string, snapshot *Snapshot) {
+	at, found := slices.BinarySearchFunc(s.entries, name, func(e databaseSnapshotEntry, name string) int {
+		return strings.Compare(e.name, name)
+	})
+	if !found {
+		s.entries = slices.Insert(s.entries, at, databaseSnapshotEntry{name: name, snapshot: snapshot})
+	}
+}
+
 // Len returns the number of tables the snapshot captured.
 func (s DatabaseSnapshot) Len() int { return len(s.entries) }
 

@@ -379,6 +379,23 @@ func (c *Table) encodeStructuralLeafExact(tx *storeio.WriteTransaction, generati
 	return c.stageFittedStructuralLeaf(tx, bucket, extent, capture)
 }
 
+// stageStructuralLeaf stages image as the new page of bucket.
+func (c *Table) stageStructuralLeaf(tx *storeio.WriteTransaction, bucket storeio.BucketID, image []byte) (storeio.PageRef, error) {
+	logicalID, ok := storeio.CommonPrimaryLeafLogicalID(bucket)
+	if !ok {
+		return storeio.PageRef{}, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	page, err := tx.Allocate(storeio.PagePrimaryLeaf, uint32(len(image)), logicalID)
+	if err != nil {
+		return storeio.PageRef{}, err
+	}
+	copy(page.Bytes(), image)
+	if err := page.Stage(); err != nil {
+		return storeio.PageRef{}, err
+	}
+	return page.Ref(), nil
+}
+
 func (c *Table) stageFittedStructuralLeaf(tx *storeio.WriteTransaction, bucket storeio.BucketID, extent int, capture bool) (storeio.PageRef, error) {
 	if capture {
 		// Capture this re-encoded leaf's exact-index contribution from the fitted
@@ -395,21 +412,7 @@ func (c *Table) stageFittedStructuralLeaf(tx *storeio.WriteTransaction, bucket s
 			return storeio.PageRef{}, err
 		}
 	}
-	logicalID, ok := storeio.CommonPrimaryLeafLogicalID(bucket)
-	if !ok {
-		return storeio.PageRef{}, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	page, err := tx.Allocate(
-		storeio.PagePrimaryLeaf, uint32(extent), logicalID,
-	)
-	if err != nil {
-		return storeio.PageRef{}, err
-	}
-	copy(page.Bytes(), c.primaryLeafScratch[:extent])
-	if err := page.Stage(); err != nil {
-		return storeio.PageRef{}, err
-	}
-	return page.Ref(), nil
+	return c.stageStructuralLeaf(tx, bucket, c.primaryLeafScratch[:extent])
 }
 
 // stageNewPrimaryTablet encodes one freshly allocated sibling tablet. Its leaf

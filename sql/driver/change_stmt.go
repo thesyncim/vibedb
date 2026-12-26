@@ -160,9 +160,14 @@ func (t *tx) readJoinTargets(ctx context.Context, m *txStatement, join *query.St
 		} else {
 			filter = tree.Delete.Filter
 		}
-		dependencies := selectExecutablePhysicalDependencies(filter)
 		var source query.Source
-		if source, err = c.materializeTransactionJoinSource(ctx, t, join.Table(), dependencies); err != nil {
+		if m.statement.JoinKey() != 0 && !join.RequiresCatalog() {
+			source, err = c.mutationTargetSource(t, m, filter.Where, args)
+		} else {
+			dependencies := selectExecutablePhysicalDependencies(filter)
+			source, err = c.materializeTransactionJoinSource(ctx, t, join.Table(), dependencies)
+		}
+		if err != nil {
 			return err
 		}
 		cursor, err = runMutationJoin(join, &c.exec, source, args, state.incarnation)
@@ -173,7 +178,47 @@ func (t *tx) readJoinTargets(ctx context.Context, m *txStatement, join *query.St
 	if tree.Update != nil {
 		w.rows.joined = &w.joined
 	}
-	return w.joined.read(ctx, &cursor, state.incarnation, tree.Update, m.limits.MaxKeyBytes, m.limits.MaxDocumentBytes)
+	return w.joined.read(ctx, &cursor, state.incarnation, m.statement.JoinKey(), !join.RequiresCatalog(), tree.Update, m.limits.MaxKeyBytes, m.limits.MaxDocumentBytes)
+}
+
+// mutationTargetSource reads the rows of m's table that where can match, when
+// the statement reads no other table: a span of its keys if where bounds them.
+func (c *conn) mutationTargetSource(t *tx, m *txStatement, where *sqlast.Expr, args []any) (query.Source, error) {
+	state := m.state
+	source, err := t.querySource(m.tableName)
+	if err != nil || state.snapshot == nil || state.truncated {
+		return source, err
+	}
+	bounds, bounded, empty, err := c.bindPrimaryRangeProgram(
+		keyRangeProgram(state.incarnation, where), args, state.limits.MaxKeyBytes)
+	switch {
+	case err != nil:
+		return query.Source{}, err
+	case empty:
+		return query.FromSnapshot(store.Snapshot{}), nil
+	case !bounded:
+		return source, nil
+	case state.writes.count() != 0:
+		err := materializeFilteredOverlayInto(&state.emptyDocs, state, bounds)
+		return query.FromSegment(&state.emptyDocs), err
+	}
+	c.fileRange.Bind(bounds.lower, bounds.upper, bounds.lowerExclusive)
+	if state.readCut != nil && !state.readCut.FullOwnership() {
+		// A replica that owns part of the table drops the keys of others.
+		c.fileRange.BindKeyFilter(state)
+	}
+	return query.FromFileRange(state.snapshot, &c.fileRange), nil
+}
+
+// keyRangeProgram returns the key range where allows, or nil for all keys.
+func keyRangeProgram(t *table, where *sqlast.Expr) *primaryRangeProgram {
+	if len(t.primaries) > 1 {
+		return compileCompositePrimaryRangeProgram(where, t.meta.PrimaryKeys)
+	}
+	if key := t.rowKeyPath(); key != "" {
+		return compilePrimaryRangeProgram(where, key)
+	}
+	return nil
 }
 
 // beginUpdateRows checks what an UPDATE says before it reads any row, and

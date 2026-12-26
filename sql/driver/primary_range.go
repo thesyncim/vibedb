@@ -465,13 +465,7 @@ func (c *conn) rangeMutationRows(
 	if t.isColumnar() {
 		return rangeTableSnapshotRaw(t, snapshot, maxKeyBytes, fn)
 	}
-	var program *primaryRangeProgram
-	if len(t.primaries) > 1 {
-		program = compileCompositePrimaryRangeProgram(where, t.meta.PrimaryKeys)
-	} else if key := t.rowKeyPath(); key != "" {
-		program = compilePrimaryRangeProgram(where, key)
-	}
-	bounds, bounded, empty, err := c.bindPrimaryRangeProgram(program, args, maxKeyBytes)
+	bounds, bounded, empty, err := c.bindPrimaryRangeProgram(keyRangeProgram(t, where), args, maxKeyBytes)
 	if err != nil || empty {
 		return err
 	}

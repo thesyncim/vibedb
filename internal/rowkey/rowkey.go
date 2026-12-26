@@ -150,6 +150,36 @@ func AppendColumn(dst, doc []byte, path string, pointer vibejson.CompiledPointer
 	return appendSized(dst, value, path, maxKeyBytes)
 }
 
+// AppendJSON appends the key column whose value is json, a scalar in its
+// canonical spelling. On error dst is returned unchanged.
+func AppendJSON(dst, json []byte, path string, maxKeyBytes int) ([]byte, error) {
+	start, ok := len(dst), len(json) != 0
+	if ok && len(json) <= maxKeyBytes-keyOverhead {
+		switch json[0] {
+		case '"':
+			dst, ok = orderedkey.AppendJSONString(dst, json, orderedkey.Ascending)
+		case 't', 'f':
+			dst, ok = orderedkey.AppendBool(dst, json[0] == 't', orderedkey.Ascending)
+		case 'n':
+			return dst, NotNull(path, true)
+		default:
+			dst, ok = orderedkey.AppendNumber(dst, json, orderedkey.Ascending)
+		}
+		if ok {
+			return dst, nil
+		}
+		dst = dst[:start]
+	}
+	value, found, err := vibejson.GetRaw(json, "")
+	if err != nil {
+		return dst, fmt.Errorf("vibedb: primary key path %q: %w", path, err)
+	}
+	if err := present(found, value, path); err != nil {
+		return dst, err
+	}
+	return appendSized(dst, value, path, maxKeyBytes)
+}
+
 // keyOverhead bounds what encoding adds to a value's JSON text: tag,
 // terminator, sign and exponent.
 const keyOverhead = 32

@@ -552,6 +552,10 @@ type UpdateStmt struct {
 	// ReturningSources lists the distinct FROM paths carried by the winning
 	// join row. When present, Returning reads [postimage, source1, ...].
 	ReturningSources []PathExpr
+	// Key lists the target's primary key columns, when the engine knows them.
+	// A mutation that selects its rows with a join then reads those instead
+	// of whole rows.
+	Key []PathExpr
 	// Params is the number of '?' placeholders.
 	Params int
 	// Pos is the byte offset of the table name.
@@ -582,6 +586,8 @@ type DeleteStmt struct {
 	// Filter is the equivalent SELECT whose surviving rows this statement
 	// deletes. See [UpdateStmt.Filter].
 	Filter *SelectStmt
+	// Key is [UpdateStmt.Key].
+	Key []PathExpr
 	// OrderBy and Limit have the same bounded-selection contract as
 	// [UpdateStmt.OrderBy] and [UpdateStmt.Limit].
 	OrderBy []OrderTerm

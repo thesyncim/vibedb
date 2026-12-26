@@ -6,13 +6,17 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
+// runJoinFilterLocked runs a mutation's join filter jf. width is the
+// statement's JoinKey.
 func (c *conn) runJoinFilterLocked(
 	ctx context.Context,
 	filterTree *sqlast.SelectStmt,
 	jf *query.Statement,
+	width int,
 	args []any,
 	t *table,
 ) (query.Cursor, error) {
@@ -42,7 +46,22 @@ func (c *conn) runJoinFilterLocked(
 		cursor query.Cursor
 		err    error
 	)
-	if jf.UsesDirectCatalogExecution() && !hasColumnarDep {
+	if snapshot, _ := c.joinSnapshot.Table(jf.Table()); snapshot != nil && width != 0 && !jf.RequiresCatalog() {
+		src := query.FromFile(snapshot)
+		var bounds primaryRangeBinding
+		var bounded, empty bool
+		bounds, bounded, empty, err = c.bindPrimaryRangeProgram(
+			keyRangeProgram(t, filterTree.Where), args, t.collection.MaxKeyBytes())
+		if empty {
+			src = query.FromSnapshot(store.Snapshot{})
+		} else if bounded {
+			c.fileRange.Bind(bounds.lower, bounds.upper, bounds.lowerExclusive)
+			src = query.FromFileRange(snapshot, &c.fileRange)
+		}
+		if err == nil {
+			cursor, err = runMutationJoin(jf, &c.exec, src, args, t)
+		}
+	} else if jf.UsesDirectCatalogExecution() && !hasColumnarDep {
 		cursor, err = runMutationJoin(jf, &c.exec, query.FromFileDatabase(c.joinSnapshot, jf.Table()), args, t)
 	} else {
 		var src query.Source
@@ -62,18 +81,19 @@ func (c *conn) matchingJoinKeysLocked(
 	ctx context.Context,
 	filterTree *sqlast.SelectStmt,
 	jf *query.Statement,
+	width int,
 	args []any,
 	t *table,
 	limits durable.Options,
 ) ([]string, error) {
-	cursor, err := c.runJoinFilterLocked(ctx, filterTree, jf, args, t)
+	cursor, err := c.runJoinFilterLocked(ctx, filterTree, jf, width, args, t)
 	if err != nil {
 		return nil, err
 	}
 	seen := make(map[string]struct{})
 	var keys []string
 	for cursor.Next() {
-		key, err := joinedTargetKey(t, &cursor, limits.MaxKeyBytes)
+		key, err := joinedTargetKey(t, &cursor, width, limits.MaxKeyBytes)
 		if err != nil {
 			return nil, err
 		}

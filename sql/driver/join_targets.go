@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // joinTargets are the rows a join-selected UPDATE or DELETE changes, in key
@@ -15,32 +16,42 @@ import (
 // more than once changes once, with the values of its first match.
 type joinTargets struct {
 	keys   []string
-	rows   []joinTarget // aligned with keys
-	values [][]byte     // the SET values, width of them for each match
+	order  []int32 // the match behind each key, or nil when they came in key order
+	arena  []byte  // the SET values, width of them for each match
+	ends   []int
 	width  int
-	arena  []byte
 	source joinedReturning
 	seen   map[string]struct{}
-}
-
-type joinTarget struct {
-	key string
-	at  int // its place among the matches kept
+	set    [][]byte // what row returned last
+	block  []byte   // holds keys
 }
 
 // end drops the statement's rows.
 func (j *joinTargets) end() { *j = joinTargets{} }
 
 // read keeps what the statement needs of cursor, which the first write may
-// overwrite. update is nil for DELETE.
-func (j *joinTargets) read(ctx context.Context, cursor *query.Cursor, table *table, update *sqlast.UpdateStmt, maxKeyBytes, maxDocumentBytes int) error {
-	return j.readWithKey(ctx, cursor, update, maxDocumentBytes, func(cur *query.Cursor) (string, error) {
-		return joinedTargetKey(table, cur, maxKeyBytes)
+// overwrite. width is the statement's JoinKey, and once says that no row
+// matches twice. update is nil for DELETE.
+func (j *joinTargets) read(ctx context.Context, cursor *query.Cursor, table *table, width int, once bool, update *sqlast.UpdateStmt, maxKeyBytes, maxDocumentBytes int) error {
+	return j.readWithKey(ctx, cursor, once, update, maxDocumentBytes, func(cur *query.Cursor) (string, error) {
+		if width == 0 {
+			return joinedTargetKey(table, cur, 0, maxKeyBytes)
+		}
+		start := len(j.block)
+		block, err := appendJoinedKey(j.block, table, cur, width, maxKeyBytes)
+		if err != nil {
+			return "", err
+		}
+		key := byteview.String(block[start:])
+		if j.block = block; cap(block)-len(block) < len(key) {
+			j.block = make([]byte, 0, max(1<<10, min(2*cap(block), 1<<20), 2*len(key)))
+		}
+		return key, nil
 	})
 }
 
 func (j *joinTargets) readTemp(ctx context.Context, cursor *query.Cursor, tbl *tempTable, update *sqlast.UpdateStmt, maxKeyBytes, maxDocumentBytes int) error {
-	return j.readWithKey(ctx, cursor, update, maxDocumentBytes, func(cur *query.Cursor) (string, error) {
+	return j.readWithKey(ctx, cursor, false, update, maxDocumentBytes, func(cur *query.Cursor) (string, error) {
 		if tbl.syntheticPK {
 			key, ok := extractTempRowID(cur.Cell(0).Payload())
 			if !ok {
@@ -55,59 +66,109 @@ func (j *joinTargets) readTemp(ctx context.Context, cursor *query.Cursor, tbl *t
 	})
 }
 
-func (j *joinTargets) readWithKey(ctx context.Context, cursor *query.Cursor, update *sqlast.UpdateStmt, maxDocumentBytes int, keyOf func(*query.Cursor) (string, error)) error {
-	j.seen = make(map[string]struct{})
+func (j *joinTargets) readWithKey(ctx context.Context, cursor *query.Cursor, once bool, update *sqlast.UpdateStmt, maxDocumentBytes int, keyOf func(*query.Cursor) (string, error)) error {
+	if !once {
+		j.seen = make(map[string]struct{})
+	}
 	if update != nil {
 		j.width = len(update.Assignments)
+		j.set = make([][]byte, j.width)
 	}
+	sorted := true
 	for cursor.Next() {
-		if err := contextCheckpoint(ctx); err != nil {
-			return err
+		if len(j.keys)&255 == 0 {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
 		}
 		key, err := keyOf(cursor)
 		if err != nil {
 			return err
 		}
-		if _, again := j.seen[key]; again {
-			continue
+		if !once {
+			if _, again := j.seen[key]; again {
+				continue
+			}
+			j.seen[key] = struct{}{}
 		}
-		j.seen[key] = struct{}{}
-		j.rows = append(j.rows, joinTarget{key: key, at: len(j.rows)})
+		if n := len(j.keys); n != 0 && key <= j.keys[n-1] {
+			sorted = false
+		}
+		j.keys = append(j.keys, key)
 		if update == nil {
 			continue
 		}
 		for i := range j.width {
+			start := len(j.arena)
 			cell := cursor.Cell(1 + i)
-			value := cell.JSON()
-			if cell.IsNull() || len(value) == 0 {
-				value = jsonNullBytes
-			} else if cell.Kind() == query.TypeNumber {
-				if integer, ok := canonicalComputedInteger(value, maxDocumentBytes); ok {
-					value = integer
+			if cell.IsNull() {
+				j.arena = append(j.arena, jsonNullBytes...)
+			} else if j.arena = cell.AppendJSON(j.arena); len(j.arena) == start {
+				j.arena = append(j.arena, jsonNullBytes...)
+			} else if cell.Kind() == query.TypeNumber && !plainInteger(j.arena[start:]) {
+				if integer, ok := canonicalComputedInteger(j.arena[start:], maxDocumentBytes); ok {
+					j.arena = append(j.arena[:start], integer...)
 				}
 			}
-			start := len(j.arena)
-			j.arena = append(j.arena, value...)
-			j.values = append(j.values, j.arena[start:len(j.arena):len(j.arena)])
+			j.ends = append(j.ends, len(j.arena))
 		}
 		j.source.capture(cursor, update)
 	}
-	slices.SortFunc(j.rows, func(a, b joinTarget) int { return cmp.Compare(a.key, b.key) })
-	j.keys = make([]string, len(j.rows))
-	for i := range j.rows {
-		j.keys[i] = j.rows[i].key
+	if sorted {
+		return nil
 	}
+	j.order = make([]int32, len(j.keys))
+	for i := range j.order {
+		j.order[i] = int32(i)
+	}
+	slices.SortFunc(j.order, func(a, b int32) int { return cmp.Compare(j.keys[a], j.keys[b]) })
+	keys := make([]string, len(j.keys))
+	for i, at := range j.order {
+		keys[i] = j.keys[at]
+	}
+	j.keys = keys
 	return nil
 }
 
-// row returns the SET values of the i-th row in key order.
+// plainInteger reports whether text is an integer in its only spelling.
+func plainInteger(text []byte) bool {
+	if len(text) > 1 && text[0] == '-' && text[1] != '0' {
+		text = text[1:]
+	}
+	for _, c := range text {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return len(text) != 0 && (len(text) == 1 || text[0] != '0')
+}
+
+// match returns the place of the i-th row in key order among the matches.
+func (j *joinTargets) match(i int) int {
+	if j.order == nil {
+		return i
+	}
+	return int(j.order[i])
+}
+
+// row returns the SET values of the i-th row in key order, until its next
+// call.
 func (j *joinTargets) row(i int) [][]byte {
-	at := j.rows[i].at * j.width
-	return j.values[at : at+j.width]
+	at := j.match(i) * j.width
+	start := 0
+	if at != 0 {
+		start = j.ends[at-1]
+	}
+	for k := range j.set {
+		end := j.ends[at+k]
+		j.set[k] = j.arena[start:end:end]
+		start = end
+	}
+	return j.set
 }
 
 // returned is the row RETURNING reads for the i-th row in key order: document
 // with the join's source columns beside it.
 func (j *joinTargets) returned(i int, document []byte) []byte {
-	return j.source.document(j.rows[i].at, document)
+	return j.source.document(j.match(i), document)
 }
