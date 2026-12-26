@@ -10,7 +10,6 @@ import (
 )
 
 type outputArena struct {
-	chunks  [][]byte
 	current []byte
 	// rational holds an integer sum printed at a display scale.
 	rational big.Rat
@@ -26,7 +25,6 @@ func (a *outputArena) reserve(need int) int {
 			size = need
 		}
 		a.current = make([]byte, 0, size)
-		a.chunks = append(a.chunks, a.current)
 	}
 	return len(a.current)
 }
@@ -218,6 +216,7 @@ func (m *Merger) Add(rows *colwire.Rows) (int, error) {
 				page.tags[0], page.nums[0] = tagNumber, v
 			} else if !m.groups.loadCell(page, 0, cell) {
 				n, err = 0, fmt.Errorf("%w: group key column %d is not valid JSON", ErrAggregate, column)
+				break
 			}
 			continue
 		}
@@ -225,8 +224,10 @@ func (m *Merger) Add(rows *colwire.Rows) (int, error) {
 			n, err = read, fmt.Errorf("%w: group key column %d is not valid JSON", ErrAggregate, column)
 		}
 	}
-	if found, failed := m.groups.find(n, m.addGroup); failed != nil {
-		n, err = found, failed
+	if n > 0 {
+		if found, failed := m.groups.find(n, m.addGroup); failed != nil {
+			n, err = found, failed
+		}
 	}
 	if skipHash {
 		for k := range m.groupKeys {

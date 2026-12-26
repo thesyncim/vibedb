@@ -1,7 +1,6 @@
 package spill
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
@@ -120,14 +120,18 @@ type UCT1RadixSpiller struct {
 	blocks    uint64
 	closed    bool
 
-	encBuf   []byte
-	readBuf  []byte
-	decKeys  []int64
-	decVals  []int64
-	decPay   [][]byte
-	decArena []byte
-	deltaTmp []byte
-	forTmp   []byte
+	encBuf    []byte
+	readBuf   []byte
+	decKeys   []int64
+	decVals   []int64
+	decPay    [][]byte
+	decDict   [][]byte
+	decArena  []byte
+	deltaTmp  []byte
+	forTmp    []byte
+	dictCodes []uint16
+	dictList  [][]byte
+	dictMap   bytemap.Table[uint16]
 }
 
 // NewUCT1RadixSpiller creates a new spiller and its temporary partition directory.
@@ -269,7 +273,7 @@ func (s *UCT1RadixSpiller) flushPart(idx int) error {
 		p.file = f
 	}
 	var pay [][]byte
-	rawBytes := uint64(len(p.keys) * 16)
+	rawBytes := uint64(len(p.keys)) * 16
 	flags := uint32(0)
 	if p.hasPay {
 		pay = p.payloads
@@ -280,6 +284,7 @@ func (s *UCT1RadixSpiller) flushPart(idx int) error {
 	}
 
 	var frame []byte
+	var frameLen int
 	var err error
 	if s.codec != nil {
 		flags |= uctSpillFlagCustom
@@ -287,41 +292,55 @@ func (s *UCT1RadixSpiller) flushPart(idx int) error {
 		if err != nil {
 			return err
 		}
+		s.encBuf = frame
+		frameLen = len(frame)
+		if frameLen == 0 || frameLen > uctSpillMaxFrame {
+			return ErrUCTSpillCorrupt
+		}
+		var hdr [uctSpillHeaderLen]byte
+		copy(hdr[0:4], uctSpillMagic)
+		binary.LittleEndian.PutUint32(hdr[4:8], uint32(frameLen))
+		binary.LittleEndian.PutUint32(hdr[8:12], flags)
+		binary.LittleEndian.PutUint32(hdr[12:16], crc32c.Checksum(hdr[0:12]))
+		var trl [uctSpillTrailerLen]byte
+		binary.LittleEndian.PutUint32(trl[0:4], crc32c.Checksum(frame))
+		if _, err := p.file.Write(hdr[:]); err != nil {
+			return err
+		}
+		if _, err := p.file.Write(frame); err != nil {
+			return err
+		}
+		if _, err := p.file.Write(trl[:]); err != nil {
+			return err
+		}
 	} else {
-		frame = s.encodeBuiltinBlock(s.encBuf[:0], p.keys, p.vals, pay)
-	}
-	s.encBuf = frame
-	if len(frame) == 0 || len(frame) > uctSpillMaxFrame {
-		return ErrUCTSpillCorrupt
-	}
-
-	var hdr [uctSpillHeaderLen]byte
-	copy(hdr[0:4], uctSpillMagic)
-	binary.LittleEndian.PutUint32(hdr[4:8], uint32(len(frame)))
-	binary.LittleEndian.PutUint32(hdr[8:12], flags)
-	binary.LittleEndian.PutUint32(hdr[12:16], crc32c.Checksum(hdr[0:12]))
-
-	var trl [uctSpillTrailerLen]byte
-	binary.LittleEndian.PutUint32(trl[0:4], crc32c.Checksum(frame))
-
-	if _, err := p.file.Write(hdr[:]); err != nil {
-		return err
-	}
-	if _, err := p.file.Write(frame); err != nil {
-		return err
-	}
-	if _, err := p.file.Write(trl[:]); err != nil {
-		return err
+		// Coalesce header + frame + trailer into one buffer and one Write syscall.
+		s.encBuf = slices.Grow(s.encBuf[:0], uctSpillHeaderLen)[:uctSpillHeaderLen]
+		s.encBuf = s.encodeBuiltinBlock(s.encBuf, p.keys, p.vals, pay)
+		frameLen = len(s.encBuf) - uctSpillHeaderLen
+		if frameLen == 0 || frameLen > uctSpillMaxFrame {
+			return ErrUCTSpillCorrupt
+		}
+		copy(s.encBuf[0:4], uctSpillMagic)
+		binary.LittleEndian.PutUint32(s.encBuf[4:8], uint32(frameLen))
+		binary.LittleEndian.PutUint32(s.encBuf[8:12], flags)
+		binary.LittleEndian.PutUint32(s.encBuf[12:16], crc32c.Checksum(s.encBuf[0:12]))
+		crc := crc32c.Checksum(s.encBuf[uctSpillHeaderLen:])
+		s.encBuf = binary.LittleEndian.AppendUint32(s.encBuf, crc)
+		if _, err := p.file.Write(s.encBuf); err != nil {
+			return err
+		}
 	}
 
 	s.rawBytes += rawBytes
-	s.spilled += uint64(uctSpillHeaderLen + len(frame) + uctSpillTrailerLen)
+	s.spilled += uint64(uctSpillHeaderLen + frameLen + uctSpillTrailerLen)
 	s.blocks++
 	p.blocks++
 
 	s.buffered -= p.bytes
 	p.keys = p.keys[:0]
 	p.vals = p.vals[:0]
+	clear(p.payloads)
 	p.payloads = p.payloads[:0]
 	p.arena = p.arena[:0]
 	p.hasPay = false
@@ -387,6 +406,10 @@ func (s *UCT1RadixSpiller) ReadPartition(p int, fn func(keys, vals []int64, payl
 	if _, err := part.file.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
+	// Restore append cursor even on mid-stream error so subsequent flushes do not overwrite blocks.
+	defer func() {
+		_, _ = part.file.Seek(0, io.SeekEnd)
+	}()
 
 	var hdr [uctSpillHeaderLen]byte
 	var trl [uctSpillTrailerLen]byte
@@ -431,6 +454,7 @@ func (s *UCT1RadixSpiller) ReadPartition(p int, fn func(keys, vals []int64, payl
 			if s.codec == nil {
 				return ErrUCTSpillCorrupt
 			}
+			clear(s.decPay)
 			keys, vals, pay, s.decArena, err = s.codec.DecodeBlock(s.readBuf, s.decKeys[:0], s.decVals[:0], s.decPay[:0], s.decArena[:0])
 			if err != nil {
 				return fmt.Errorf("%w: %v", ErrUCTSpillCorrupt, err)
@@ -468,7 +492,11 @@ func (s *UCT1RadixSpiller) Close() error {
 		if err := os.Remove(p.path); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
 			firstErr = err
 		}
+		p.keys, p.vals, p.payloads, p.arena = nil, nil, nil, nil
 	}
+	s.encBuf, s.readBuf, s.decKeys, s.decVals, s.decPay, s.decDict, s.decArena = nil, nil, nil, nil, nil, nil, nil
+	s.deltaTmp, s.forTmp, s.dictCodes, s.dictList = nil, nil, nil, nil
+	s.dictMap.Reset()
 	if s.ownsDir && s.dir != "" {
 		if err := os.RemoveAll(s.dir); err != nil && firstErr == nil {
 			firstErr = err
@@ -510,7 +538,9 @@ func (s *UCT1RadixSpiller) decodeBuiltinBlock(src []byte, wantPay bool) ([]int64
 	}
 	var pay [][]byte
 	if wantPay {
-		pay, s.decArena, pos, err = decodeBytesCol(s.decPay[:0], s.decArena[:0], src, pos, n)
+		clear(s.decPay)
+		clear(s.decDict)
+		pay, s.decDict, s.decArena, pos, err = decodeBytesCol(s.decPay[:0], s.decDict[:0], s.decArena[:0], src, pos, n)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -551,6 +581,9 @@ func (s *UCT1RadixSpiller) encodeInt64Col(dst []byte, vals []int64) []byte {
 			s.forTmp = binary.LittleEndian.AppendUint64(s.forTmp, uint64(minV))
 			s.forTmp = append(s.forTmp, uint8(bw))
 			s.forTmp = packBitsU64(s.forTmp, vals, minV, bw)
+			if bw == 0 && n >= 9 {
+				return append(dst, s.forTmp...)
+			}
 		}
 	}
 
@@ -701,29 +734,32 @@ func (s *UCT1RadixSpiller) encodeBytesCol(dst []byte, payloads [][]byte) []byte 
 	for _, b := range payloads {
 		rawSize += 4 + len(b)
 	}
-	// Attempt dictionary encoding (capped at 4096 entries).
-	var dict [][]byte
-	codes := make([]uint16, n)
+	// Attempt dictionary encoding (capped at 4096 entries) using reusable scratch buffers.
+	dict := s.dictList[:0]
+	defer func() {
+		clear(dict)
+		s.dictList = dict[:0]
+	}()
+	if cap(s.dictCodes) < n {
+		s.dictCodes = make([]uint16, n)
+	}
+	codes := s.dictCodes[:n]
+	s.dictMap.Reset()
 	dictBytes := 0
 	okDict := true
 	for i, b := range payloads {
-		found := -1
-		for j, d := range dict {
-			if bytes.Equal(d, b) {
-				found = j
-				break
-			}
-		}
-		if found < 0 {
+		code, exists := s.dictMap.Get(b)
+		if !exists {
 			if len(dict) >= 4096 || (len(dict) >= 64 && len(dict)*2 > n) {
 				okDict = false
 				break
 			}
-			found = len(dict)
+			code = uint16(len(dict))
 			dict = append(dict, b)
+			s.dictMap.Put(b, code)
 			dictBytes += 4 + len(b)
 		}
-		codes[i] = uint16(found)
+		codes[i] = code
 	}
 	if okDict {
 		codeW := 1
@@ -782,38 +818,39 @@ func decodeLenPrefixedBytes(dst [][]byte, arena, src []byte, pos, count int) ([]
 	return dst, arena, pos, nil
 }
 
-func decodeBytesCol(dst [][]byte, arena, src []byte, pos, n int) ([][]byte, []byte, int, error) {
+func decodeBytesCol(dst, dictScratch [][]byte, arena, src []byte, pos, n int) ([][]byte, [][]byte, []byte, int, error) {
 	if pos >= len(src) {
-		return dst, arena, pos, ErrUCTSpillCorrupt
+		return dst, dictScratch, arena, pos, ErrUCTSpillCorrupt
 	}
 	mode := src[pos]
 	pos++
 	switch mode {
 	case colModeRaw:
-		return decodeLenPrefixedBytes(dst, arena, src, pos, n)
+		var err error
+		dst, arena, pos, err = decodeLenPrefixedBytes(dst, arena, src, pos, n)
+		return dst, dictScratch, arena, pos, err
 
 	case colModeDict:
 		if len(src)-pos < 4 {
-			return dst, arena, pos, ErrUCTSpillCorrupt
+			return dst, dictScratch, arena, pos, ErrUCTSpillCorrupt
 		}
 		dc := int(binary.LittleEndian.Uint32(src[pos:]))
 		pos += 4
 		if dc < 0 || dc > 4096 {
-			return dst, arena, pos, ErrUCTSpillCorrupt
+			return dst, dictScratch, arena, pos, ErrUCTSpillCorrupt
 		}
-		var dict [][]byte
 		var err error
-		dict, arena, pos, err = decodeLenPrefixedBytes(nil, arena, src, pos, dc)
+		dictScratch, arena, pos, err = decodeLenPrefixedBytes(dictScratch[:0], arena, src, pos, dc)
 		if err != nil {
-			return dst, arena, pos, err
+			return dst, dictScratch, arena, pos, err
 		}
 		if pos >= len(src) {
-			return dst, arena, pos, ErrUCTSpillCorrupt
+			return dst, dictScratch, arena, pos, ErrUCTSpillCorrupt
 		}
 		codeW := int(src[pos])
 		pos++
 		if codeW != 1 && codeW != 2 || len(src)-pos < n*codeW {
-			return dst, arena, pos, ErrUCTSpillCorrupt
+			return dst, dictScratch, arena, pos, ErrUCTSpillCorrupt
 		}
 		if cap(dst) < n {
 			dst = make([][]byte, n)
@@ -828,13 +865,13 @@ func decodeBytesCol(dst [][]byte, arena, src []byte, pos, n int) ([][]byte, []by
 				c = int(binary.LittleEndian.Uint16(src[pos+i*2:]))
 			}
 			if c >= dc {
-				return dst, arena, pos, ErrUCTSpillCorrupt
+				return dst, dictScratch, arena, pos, ErrUCTSpillCorrupt
 			}
-			dst[i] = dict[c]
+			dst[i] = dictScratch[c]
 		}
-		return dst, arena, pos + n*codeW, nil
+		return dst, dictScratch, arena, pos + n*codeW, nil
 
 	default:
-		return dst, arena, pos, ErrUCTSpillCorrupt
+		return dst, dictScratch, arena, pos, ErrUCTSpillCorrupt
 	}
 }

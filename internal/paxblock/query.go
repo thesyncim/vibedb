@@ -7,15 +7,13 @@ import "github.com/thesyncim/vibedb/internal/codec"
 type QueryScratch struct {
 	uctScratch codec.UnifiedTableScratch
 	decoded    codec.UnifiedDecoded
-	cachedSrc  []byte // last decoded sealedRaw pointer/len guard
-	cachedLen  int
+	cachedGen  uint64
 	hasDecoded bool
 }
 
 // Reset invalidates any cached decoded view inside q while retaining capacities.
 func (q *QueryScratch) Reset() {
-	q.cachedSrc = nil
-	q.cachedLen = 0
+	q.cachedGen = 0
 	q.hasDecoded = false
 }
 
@@ -24,16 +22,15 @@ func (b *Block) ensureDecoded(q *QueryScratch) (*codec.UnifiedDecoded, error) {
 		var tmp QueryScratch
 		q = &tmp
 	}
-	if q.hasDecoded && q.cachedLen == len(b.uctSlice) && len(b.uctSlice) > 0 &&
-		len(q.cachedSrc) == len(b.uctSlice) && &q.cachedSrc[0] == &b.uctSlice[0] {
+	if q.hasDecoded && b.gen != 0 && q.cachedGen == b.gen {
 		return &q.decoded, nil
 	}
 	if err := codec.DecodeUnifiedTableInto(&q.decoded, b.uctSlice, &q.uctScratch); err != nil {
 		q.hasDecoded = false
+		q.cachedGen = 0
 		return nil, err
 	}
-	q.cachedSrc = b.uctSlice
-	q.cachedLen = len(b.uctSlice)
+	q.cachedGen = b.gen
 	q.hasDecoded = true
 	return &q.decoded, nil
 }

@@ -70,12 +70,13 @@ var writeHook func(file *fileHandle, b []byte, off int64) (int, error)
 // File owns one scratch descriptor. Always Close it before reuse or
 // disposal. Do not copy a File after first use.
 type File struct {
-	file    *fileHandle
-	handle  fileHandle
-	end     uint64
-	regions []mapping
-	touched atomic.Uint64
-	err     error
+	file     *fileHandle
+	handle   fileHandle
+	end      uint64
+	regions  []mapping
+	touched  atomic.Uint64
+	trimming atomic.Bool
+	err      atomic.Pointer[error]
 }
 
 const filePrefix = "vibedb-spill-"
@@ -111,9 +112,10 @@ func (f *File) Create(dir string) error {
 		return err
 	}
 	f.file = &f.handle
-	f.err = nil
+	f.err.Store(nil)
 	f.end = 0
 	f.touched.Store(0)
+	f.trimming.Store(false)
 	return nil
 }
 
@@ -122,7 +124,10 @@ func (f *File) Err() error {
 	if f == nil {
 		return nil
 	}
-	return f.err
+	if p := f.err.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // Size reports the file's length in bytes.
@@ -160,15 +165,19 @@ func resetRegions[T any](regions []T) []T {
 }
 
 func (f *File) fail(err error) error {
-	if f.err == nil {
-		f.err = fmt.Errorf("spill: %w", err)
+	if p := f.err.Load(); p != nil {
+		return *p
 	}
-	return f.err
+	wrapped := fmt.Errorf("spill: %w", err)
+	if f.err.CompareAndSwap(nil, &wrapped) {
+		return wrapped
+	}
+	return *f.err.Load()
 }
 
 func (f *File) writeAt(b []byte, off uint64) error {
-	if f.err != nil {
-		return f.err
+	if p := f.err.Load(); p != nil {
+		return *p
 	}
 	if f.file == nil {
 		return f.fail(os.ErrClosed)
@@ -196,8 +205,8 @@ func (f *File) writeAt(b []byte, off uint64) error {
 // at the end of the file. Ranges are never reused, so a new region always
 // reads zeros until written: the file is sparse.
 func (f *File) region(size uint64) (uint64, []byte, error) {
-	if f.err != nil {
-		return 0, nil, f.err
+	if p := f.err.Load(); p != nil {
+		return 0, nil, *p
 	}
 	if f.file == nil {
 		return 0, nil, f.fail(os.ErrClosed)
@@ -253,6 +262,10 @@ func (f *File) touch(n uint64) {
 	if f.touched.Add(n) < trimBytes {
 		return
 	}
+	if !f.trimming.CompareAndSwap(false, true) {
+		return
+	}
+	defer f.trimming.Store(false)
 	f.touched.Store(0)
 	// Only live regions of an open file are trimmed: a closed file's
 	// descriptor may already name another file, and a retired region's
@@ -512,15 +525,18 @@ func (x *Index) Find(hash uint64, match func(ord uint64) bool) (uint64, bool) {
 		return 0, false
 	}
 	mask := x.slots - 1
+	var probes uint64
 	for i := hash & mask; ; i = (i + 1) & mask {
-		x.file.touch(pageBytes)
+		probes++
 		h, stored := x.slotAt(i)
 		switch {
 		case stored == slotEmpty:
+			x.file.touch(probes * pageBytes)
 			return 0, false
 		case stored == slotDeleted || h != hash:
 			continue
 		case match(stored - 1):
+			x.file.touch(probes * pageBytes)
 			return stored - 1, true
 		}
 	}

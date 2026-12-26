@@ -278,7 +278,7 @@ func DictDomainEquiJoinInto(
 	next := sc.next
 	pairs := sc.pairs
 	for ri, rc := range rightCodes {
-		if int(rc) >= rightLen {
+		if uint64(rc) >= uint64(rightLen) {
 			continue
 		}
 		lc := remap[rc]
@@ -333,7 +333,7 @@ func DictDomainEquiJoinCountInto(
 	rightLen := len(rightDict)
 	var total uint64
 	for _, rc := range rightCodes {
-		if int(rc) >= rightLen {
+		if uint64(rc) >= uint64(rightLen) {
 			continue
 		}
 		lc := sc.remap[rc]

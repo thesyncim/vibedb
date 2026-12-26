@@ -237,6 +237,7 @@ func skipString(b []byte, i int) int {
 
 func skipStringLong(b []byte, i int) int {
 	n := len(b)
+	start := i
 	for i+8 <= n {
 		w := binary.LittleEndian.Uint64(b[i:])
 		xq := w ^ swarQuote
@@ -244,7 +245,7 @@ func skipStringLong(b []byte, i int) int {
 		m := ((xq - swarLo64) &^ xq & swarHi64) | ((xb - swarLo64) &^ xb & swarHi64)
 		if m == 0 {
 			i += 8
-			if i >= 64 {
+			if i-start >= 64 {
 				break
 			}
 			continue

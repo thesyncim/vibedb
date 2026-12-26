@@ -218,6 +218,7 @@ func CompileCoExec64Q(queries []CoExecQuery, codeCards []int, numIntCols int) (*
 			}
 		}
 		plan.queries[qi] = q
+		plan.queries[qi].Preds = nil
 		for _, pr := range q.Preds {
 			if pr.Op > CoExecPredInMask {
 				return nil, fmt.Errorf("%w: query %d unknown op %d", ErrCoExecInvalid, qi, pr.Op)
@@ -244,6 +245,9 @@ func CompileCoExec64Q(queries []CoExecQuery, codeCards []int, numIntCols int) (*
 				}
 				if pr.Op == CoExecPredInMask {
 					return nil, fmt.Errorf("%w: query %d InMask requires CoExecColCode", ErrCoExecInvalid, qi)
+				}
+				if plan.intPredQMask[pr.Col]&bit != 0 {
+					return nil, fmt.Errorf("%w: query %d duplicate predicate on int col %d", ErrCoExecInvalid, qi, pr.Col)
 				}
 				plan.intUsedMask |= uint64(1) << uint(pr.Col)
 				plan.intPredMask |= uint64(1) << uint(pr.Col)
@@ -307,9 +311,6 @@ func (p *CoExec64Q) Execute(batch *CoExecBatch, sc *CoExec64QScratch) (CoExecSta
 	if err := p.validateBatch(batch); err != nil {
 		return CoExecStats{}, err
 	}
-	for q := range p.numQueries {
-		sc.Scalars[q] = CoExecScalarResult{Min: math.MaxInt64, Max: math.MinInt64}
-	}
 	if p.groupQMask != 0 {
 		stride := p.maxGroupCard + 1 // extra slot for NULL group keys
 		need := p.numQueries * stride
@@ -324,7 +325,6 @@ func (p *CoExec64Q) Execute(batch *CoExecBatch, sc *CoExec64QScratch) (CoExecSta
 		}
 		sc.GroupStride = stride
 	}
-
 	var stats CoExecStats
 	n := batch.Rows
 	if n == 0 {
@@ -332,6 +332,9 @@ func (p *CoExec64Q) Execute(batch *CoExecBatch, sc *CoExec64QScratch) (CoExecSta
 			sc.Scalars[q] = CoExecScalarResult{}
 		}
 		return stats, nil
+	}
+	for q := range p.numQueries {
+		sc.Scalars[q] = CoExecScalarResult{Min: math.MaxInt64, Max: math.MinInt64}
 	}
 	// Collect active predicate column indices onto stack arrays for tight loops.
 	var predCodeCols [CoExecMaxPredCols]int

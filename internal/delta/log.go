@@ -2,6 +2,8 @@ package delta
 
 import (
 	"errors"
+	"io"
+	"math"
 	"os"
 )
 
@@ -72,7 +74,7 @@ func (c LogConfig) normalize() (LogConfig, error) {
 	if c.FoldPayloadBytes == 0 {
 		c.FoldPayloadBytes = c.LeafBytes
 	}
-	if c.LeafBytes <= 0 || c.MaxBloatRatio <= 0 || c.MaxLeaves <= 0 || c.MaxDeltas <= 0 {
+	if c.LeafBytes <= 0 || c.MaxBloatRatio <= 0 || math.IsNaN(c.MaxBloatRatio) || math.IsInf(c.MaxBloatRatio, 0) || c.MaxLeaves <= 0 || c.MaxDeltas <= 0 {
 		return LogConfig{}, errors.New("delta: invalid LogConfig")
 	}
 	if c.FoldPayloadBytes < 0 || c.FoldPayloadBytes > MaxPayloadBytes {
@@ -173,7 +175,9 @@ func (l *Log) Commit(r Record) (uint64, error) {
 	if r.Header.LSN == 0 {
 		r.Header.LSN = l.nextLSN
 	}
-	l.nextLSN = r.Header.LSN + 1
+	if r.Header.LSN >= l.nextLSN {
+		l.nextLSN = r.Header.LSN + 1
+	}
 
 	var err error
 	l.writeBuf, err = EncodeRecordInto(l.writeBuf[:0], r)
@@ -184,6 +188,9 @@ func (l *Log) Commit(r Record) (uint64, error) {
 	n, err := l.io.WriteAt(l.writeBuf, l.tailOff)
 	if err != nil {
 		return 0, err
+	}
+	if n != len(l.writeBuf) {
+		return 0, io.ErrShortWrite
 	}
 	encLen := uint64(len(l.writeBuf))
 	devLen := uint64(n)
@@ -241,6 +248,9 @@ func (l *Log) foldLeafLocked(leafID, commitTS uint32, foldedLeaf []byte) error {
 	n, err := l.io.WriteAt(l.writeBuf, l.tailOff)
 	if err != nil {
 		return err
+	}
+	if n != len(l.writeBuf) {
+		return io.ErrShortWrite
 	}
 	encLen := uint64(len(l.writeBuf))
 	l.tailOff += int64(n)

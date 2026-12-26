@@ -68,7 +68,7 @@ func DecodePushdown(src []byte) (*Pushdown, int, error) {
 	if ncols <= len(colBuf) {
 		columns = colBuf[:0]
 	} else {
-		columns = make([]Column, 0, min(ncols, len(src)))
+		columns = make([]Column, 0, min(ncols, len(src)/2))
 	}
 	for i := 0; i < ncols && d.err == nil; i++ {
 		// NewPushdownColumns copies every name into its own immutable slab.
@@ -84,7 +84,7 @@ func DecodePushdown(src []byte) (*Pushdown, int, error) {
 	if nterms <= len(termBuf) {
 		terms = termBuf[:0]
 	} else {
-		terms = make([]Term, 0, min(nterms, len(src)))
+		terms = make([]Term, 0, min(nterms, len(src)/2))
 	}
 	for i := 0; i < nterms && d.err == nil; i++ {
 		t := Term{Column: d.count(), Op: Op(d.byte())}

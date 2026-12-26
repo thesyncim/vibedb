@@ -168,7 +168,7 @@ func (t *KeyPage) load(k int, cells []queryengine.Cell) int {
 			return row
 		}
 		h = mix(h, uint64(nums[row])+uint64(tags[row]-tagNumber)<<56)
-		if hasText(tags[row]) {
+		if hasText(tags[row]) && nums[row] != 0 {
 			h = mix(h, t.hashText(page.texts[row]))
 		}
 		hashes[row] = h
@@ -595,7 +595,7 @@ func (t *groupTable) rehashKeys() {
 			kv := &t.keys[k]
 			tag := kv.tags[id]
 			h = mix(h, uint64(kv.nums[id])+uint64(tag-tagNumber)<<56)
-			if hasText(tag) {
+			if hasText(tag) && kv.nums[id] != 0 {
 				h = mix(h, t.hashText(kv.texts[id]))
 			}
 		}

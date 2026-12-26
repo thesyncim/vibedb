@@ -109,7 +109,7 @@ func unpackOffset(entry uint64) uint64 {
 // Put inserts or replaces the pending delta logOffset for (leafID, keyFP).
 // Allocates 0 B/op, 0 allocs/op.
 func (d *DeltaIndex) Put(leafID uint32, keyFP uint16, logOffset uint64) error {
-	if int(leafID) >= len(d.heads) {
+	if int(leafID) >= len(d.heads) || logOffset > offsetMask {
 		return ErrIndexFull
 	}
 	h := deltaHashKey(leafID, keyFP)

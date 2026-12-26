@@ -107,23 +107,6 @@ func (e *PushEval) selectChunk(p *Pushdown, b *RowBatch, lo, hi int) ([]uint16, 
 	return sel, nil
 }
 
-// cell extracts row's value of term t's column.
-func (e *PushEval) cell(p *Pushdown, t *pushTerm, b *RowBatch, row int) (vibejson.RawValue, error) {
-	col := &p.columns[t.col]
-	doc := b.Doc(row)
-	if val, _, ok := topField(doc, col.name); ok {
-		return vibejson.RawValue{Src: val}, nil // absent: an invalid RawValue
-	}
-	raw, ok, err := col.pointer.GetRaw(doc)
-	if err != nil {
-		return vibejson.RawValue{}, fmt.Errorf("tableaccess: row %q: %w", b.Key(row), err)
-	}
-	if !ok {
-		return vibejson.RawValue{}, nil
-	}
-	return raw, nil
-}
-
 // parseFastInt64 parses canonical JSON integers up to 18 digits without
 // invoking vibejson.RawValue.Int64. It rejects leading zeros (except "0"),
 // "-0", floats, exponents, and >=19-digit numbers so the caller falls back.

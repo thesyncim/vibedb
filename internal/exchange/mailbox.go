@@ -264,6 +264,10 @@ func (m *Mailbox) Push(ctx context.Context, batch Batch) error {
 	batchBytes := uint64(len(batch.Data))
 
 	m.mu.Lock()
+	if err := m.stateErrorLocked(); err != nil {
+		m.mu.Unlock()
+		return err
+	}
 	state := &m.producers[batch.Producer]
 	if state.active {
 		m.mu.Unlock()

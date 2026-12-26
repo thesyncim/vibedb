@@ -343,6 +343,10 @@ type WEL1Header struct {
 // CRC32C, exact length, valid column bits, non-zero masks, varint bounds) and
 // invokes apply(key, col, xorDelta) for every changed column in every entry.
 func ApplyWEL1(src []byte, apply func(key uint64, col int, xorDelta uint64)) (WEL1Header, error) {
+	return applyWEL1(src, true, apply)
+}
+
+func applyWEL1(src []byte, verifyCRC bool, apply func(key uint64, col int, xorDelta uint64)) (WEL1Header, error) {
 	if len(src) < welHeaderSize+welTrailerLen {
 		return WEL1Header{}, ErrCorruptWEL1
 	}
@@ -354,7 +358,7 @@ func ApplyWEL1(src []byte, apply func(key uint64, col int, xorDelta uint64)) (WE
 		return WEL1Header{}, ErrCorruptWEL1
 	}
 	crcOff := len(src) - welTrailerLen
-	if crc32.Checksum(src[:crcOff], castagnoliTable) != binary.LittleEndian.Uint32(src[crcOff:]) {
+	if verifyCRC && crc32.Checksum(src[:crcOff], castagnoliTable) != binary.LittleEndian.Uint32(src[crcOff:]) {
 		return WEL1Header{}, ErrCorruptWEL1
 	}
 	entryCount := binary.LittleEndian.Uint32(src[8:12])

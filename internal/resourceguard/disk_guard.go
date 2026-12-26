@@ -501,10 +501,10 @@ func (g *DiskSpaceGuard) refreshLocked(nowUS, nowNS int64) (transitioned bool, e
 			entry.stat.ProbeOK = false
 			if g.failClosed {
 				entry.stat.Tier = DiskTierHardReserve
-				if entry.stat.Tier > worstTier || worstIdx == -1 {
-					worstTier = entry.stat.Tier
-					worstIdx = i
-				}
+			}
+			if worstIdx == -1 || entry.stat.Tier > worstTier {
+				worstTier = entry.stat.Tier
+				worstIdx = i
 			}
 			continue
 		}

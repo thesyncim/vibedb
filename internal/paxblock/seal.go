@@ -91,7 +91,7 @@ func (b *Block) Seal(sc *SealScratch) ([]byte, SealStats, error) {
 	}
 
 	var hasPostings bool
-	sc.postBuf = sc.postBuf[:0]
+	sc.postBuf = append(sc.postBuf[:0], 0)
 	var postingColCount uint8
 	for c, cs := range b.schema {
 		var nullBytes []byte
@@ -168,9 +168,8 @@ func (b *Block) Seal(sc *SealScratch) ([]byte, SealStats, error) {
 
 	var postSection []byte
 	if hasPostings {
-		postSection = make([]byte, 1+len(sc.postBuf))
-		postSection[0] = postingColCount
-		copy(postSection[1:], sc.postBuf)
+		sc.postBuf[0] = postingColCount
+		postSection = sc.postBuf
 	}
 
 	uctFrame, uctSt, err := codec.EncodeUnifiedTableInto(sc.uctBuf[:0], sc.uctCols, &sc.uctScratch)
@@ -264,10 +263,9 @@ func (b *Block) Seal(sc *SealScratch) ([]byte, SealStats, error) {
 	binary.LittleEndian.PutUint32(buf[pos:pos+4], crc32c.Checksum(buf[paxHeaderLen:pos]))
 
 	b.uctSlice = buf[uctStart : uctStart+len(uctFrame)]
-	b.postSlice = buf[postStart : postStart+len(postSection)]
-	b.parsePostingsView(b.postSlice)
+	b.parsePostingsView(buf[postStart : postStart+len(postSection)])
+	b.gen = nextBlockGen.Add(1)
 	b.sealed = true
-	b.nullByteLens = (rows + 7) >> 3
 
 	return b.sealedRaw, SealStats{
 		RawBytes:      rawBytes,

@@ -351,29 +351,35 @@ func (r *overlayReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, f
 		return r.base.Get(ctx, keys, dst, found)
 	}
 	_, lending := r.base.(interface{ lends() bool })
-	for i, key := range keys {
-		if e, ok := ws.lookup(key); ok {
+	i := 0
+	for i < len(keys) {
+		if e, ok := ws.lookup(keys[i]); ok {
 			found[i] = !e.deleted
 			if !e.deleted {
 				// Match the base's batch mode: a lending base fills dst with
 				// views, so staged rows are lent too (valid until the next
 				// write through this transaction).
 				if lending {
-					dst.appendBorrowed(key, ws.doc(e))
+					dst.appendBorrowed(keys[i], ws.doc(e))
 				} else {
-					dst.Append(key, ws.doc(e))
+					dst.Append(keys[i], ws.doc(e))
 				}
 			}
+			i++
 			continue
 		}
-		r.one[0] = key
-		if err := r.base.Get(ctx, r.one[:], dst, r.found[:]); err != nil {
-			r.one[0] = nil
+		j := i + 1
+		for j < len(keys) {
+			if _, ok := ws.lookup(keys[j]); ok {
+				break
+			}
+			j++
+		}
+		if err := r.base.Get(ctx, keys[i:j], dst, found[i:j]); err != nil {
 			return err
 		}
-		found[i] = r.found[0]
+		i = j
 	}
-	r.one[0] = nil
 	return nil
 }
 
@@ -412,6 +418,9 @@ func (r *overlayReader) Scan(ctx context.Context, span Span, push *Pushdown, bat
 	slices.SortFunc(m.staged, func(a, b uint32) int {
 		return bytes.Compare(ws.order.Get(int(a)), ws.order.Get(int(b)))
 	})
+	if push != nil && push.blocks != nil {
+		push = nil
+	}
 	m.next, m.batchRows, m.sink, m.ordered, m.push = 0, batchRows, sink, r.base.Ordered(), push
 	m.out.Reset()
 	if m.merge == nil {
@@ -433,7 +442,7 @@ func (r *overlayReader) Scan(ctx context.Context, span Span, push *Pushdown, bat
 	}
 	m.sink, m.push = nil, nil
 	m.out.Reset()
-	m.staged = slices.Clip(m.staged[:0])
+	m.staged = m.staged[:0]
 	if err == ErrStop {
 		return nil
 	}

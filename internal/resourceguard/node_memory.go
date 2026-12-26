@@ -47,7 +47,7 @@ func CheckDiskWatermark() error {
 // point, after ConfigureProcessMemory.
 func StartNode(plan MemoryPlan, opts Options) *Guard {
 	opts.MaxMemoryBytes = plan.MaxMemoryBytes
-	if opts.MaxMemoryBytes == 0 && opts.MinFreeDiskBytes == 0 {
+	if opts.MaxMemoryBytes == 0 && opts.MinFreeDiskBytes == 0 && opts.DiskGuard == nil {
 		return nil
 	}
 	ledger := nodemem.NewLedger(plan.Node)

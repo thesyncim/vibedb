@@ -7,8 +7,10 @@ package delta
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
+	"slices"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 const (
@@ -94,13 +96,7 @@ func EncodeRecordInto(dst []byte, r Record) ([]byte, error) {
 	pLen := len(r.Payload)
 	start := len(dst)
 	need := HeaderSize + pLen + TrailerSize
-	if cap(dst)-start < need {
-		grown := make([]byte, start+need)
-		copy(grown, dst)
-		dst = grown
-	} else {
-		dst = dst[:start+need]
-	}
+	dst = slices.Grow(dst, need)[:start+need]
 	buf := dst[start:]
 	binary.LittleEndian.PutUint32(buf[0:4], MagicVDR1)
 	binary.LittleEndian.PutUint32(buf[4:8], r.Header.LeafID)
@@ -214,9 +210,9 @@ func DecompressXORInto(dst, comp []byte) ([]byte, error) {
 			}
 			run := int(comp[i])
 			i++
-			for range run {
-				dst = append(dst, 0)
-			}
+			start := len(dst)
+			dst = slices.Grow(dst, run)[:start+run]
+			clear(dst[start:])
 			continue
 		}
 		if tag >= 128 {

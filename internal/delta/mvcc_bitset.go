@@ -547,15 +547,22 @@ func OpenMVCCBitset(src []byte) (*MVCCBitset, error) {
 	if wantLeaves != uint64(numLeaves) || uint64(dirtyCount) > uint64(numLeaves) {
 		return nil, ErrCorruptMVB1
 	}
-	m := NewMVCCBitset(int(numRows))
+	visWords := int((wantLeaves + 63) >> 6)
 	pos := mvbHeaderSize
-	visBytes := len(m.allVisibleBits) * 8
+	visBytes := visWords * 8
 	if pos+visBytes > crcOff {
 		return nil, ErrCorruptMVB1
 	}
+	m := NewMVCCBitset(int(numRows))
 	for i := range m.allVisibleBits {
 		m.allVisibleBits[i] = binary.LittleEndian.Uint64(src[pos : pos+8])
 		pos += 8
+	}
+	if rem := numLeaves & 63; rem != 0 && len(m.allVisibleBits) > 0 {
+		mask := (uint64(1) << uint(rem)) - 1
+		if m.allVisibleBits[len(m.allVisibleBits)-1]&^mask != 0 {
+			return nil, ErrCorruptMVB1
+		}
 	}
 	for range dirtyCount {
 		if pos+24+mvbBlocks*8+4 > crcOff {
@@ -586,6 +593,7 @@ func OpenMVCCBitset(src []byte) (*MVCCBitset, error) {
 		if blockCount > mvbBlocks {
 			return nil, ErrCorruptMVB1
 		}
+		var seenBlocks uint64
 		for range blockCount {
 			if pos+5 > crcOff {
 				return nil, ErrCorruptMVB1
@@ -595,6 +603,9 @@ func OpenMVCCBitset(src []byte) (*MVCCBitset, error) {
 			pos += 5
 			if blk >= mvbBlocks || dl.blockHead[blk] >= 0 {
 				return nil, ErrCorruptMVB1
+			}
+			if chainLen > 0 {
+				seenBlocks |= uint64(1) << uint(blk)
 			}
 			if uint64(pos)+uint64(chainLen)*20 > uint64(crcOff) {
 				return nil, ErrCorruptMVB1
@@ -625,9 +636,20 @@ func OpenMVCCBitset(src []byte) (*MVCCBitset, error) {
 				prevTail = dIdx
 			}
 		}
+		if dl.blockMask != seenBlocks {
+			return nil, ErrCorruptMVB1
+		}
 	}
 	if pos != crcOff {
 		return nil, ErrCorruptMVB1
+	}
+	// Verify allVisibleBits matches the exact complement of dirty leaves.
+	for lid := range numLeaves {
+		isAllVis := (m.allVisibleBits[lid>>6] & (uint64(1) << uint(lid&63))) != 0
+		isDirty := m.leafSlot[lid] >= 0
+		if isAllVis == isDirty {
+			return nil, ErrCorruptMVB1
+		}
 	}
 	return m, nil
 }

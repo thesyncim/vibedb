@@ -384,3 +384,16 @@ func BenchmarkMailboxPushPullAck(b *testing.B) {
 		}
 	}
 }
+
+func TestPushRetryAfterCancelReturnsErr(t *testing.T) {
+	spec := testSpec()
+	box := newMailbox(spec)
+	batch := Batch{Producer: 0, Sequence: 0, Rows: 1, Data: []byte("abc")}
+	if err := box.Push(context.Background(), batch); err != nil {
+		t.Fatal(err)
+	}
+	box.Cancel(ErrClosed)
+	if err := box.Push(context.Background(), batch); !errors.Is(err, ErrClosed) {
+		t.Fatalf("retry Push after Cancel = %v, want ErrClosed", err)
+	}
+}

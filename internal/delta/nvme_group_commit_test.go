@@ -398,9 +398,7 @@ func TestNVMeGroupCommitZeroAllocsWarm(t *testing.T) {
 	}
 	// Reset tail to avoid faultBlockIO growing its test slice during alloc measurement.
 	_ = bio.Truncate(0)
-	wal.mu.Lock()
-	wal.tailOff = 0
-	wal.mu.Unlock()
+	wal.tailOff.Store(0)
 	allocs := testing.AllocsPerRun(50, func() {
 		after[0]++
 		if _, err := wal.CommitTx(0, 42, before[:], after[:]); err != nil {
