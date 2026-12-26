@@ -73,6 +73,7 @@ type directWriteReq struct {
 	promoted bool
 	err      error
 	done     chan struct{}
+	next     *directWriteReq
 }
 
 func (r *directWriteReq) signal() {
@@ -97,6 +98,7 @@ func (r *directWriteReq) reset() {
 	r.retry = false
 	r.promoted = false
 	r.err = nil
+	r.next = nil
 }
 
 var directWriteReqPool = sync.Pool{
@@ -135,7 +137,22 @@ type directWriteCombiner struct {
 	smallStreak   int32
 	mu            sync.Mutex
 	running       bool
-	queue         []*directWriteReq
+	head          *directWriteReq
+	tail          *directWriteReq
+	queued        int
+}
+
+func (dc *directWriteCombiner) enqueueLocked(req *directWriteReq) {
+	req.next = nil
+	if dc.tail == nil {
+		dc.head = req
+		dc.tail = req
+	} else {
+		dc.tail.next = req
+		dc.tail = req
+	}
+	dc.queued++
+	dc.queueLen.Store(int32(dc.queued))
 }
 
 func (dc *directWriteCombiner) shouldQueue(t *table) bool {
@@ -230,8 +247,7 @@ func (d *database) submitDirectWrite(t *table, req *directWriteReq) (handled, up
 		dc.mu.Unlock()
 		d.runDirectWriteLeader(t, dc, req)
 	} else {
-		dc.queue = append(dc.queue, req)
-		dc.queueLen.Store(int32(len(dc.queue)))
+		dc.enqueueLocked(req)
 		dc.mu.Unlock()
 		d.mu.RUnlock()
 		<-req.done
@@ -248,18 +264,11 @@ func (d *database) submitDirectWrite(t *table, req *directWriteReq) (handled, up
 }
 
 func (d *database) failDirectWriteQueueLocked(dc *directWriteCombiner, self *directWriteReq) {
-	var local [directWriteMaxBatch]*directWriteReq
-	var overflow []*directWriteReq
 	dc.mu.Lock()
-	n := len(dc.queue)
-	if n <= len(local) {
-		copy(local[:], dc.queue)
-	} else {
-		overflow = make([]*directWriteReq, n)
-		copy(overflow, dc.queue)
-	}
-	clear(dc.queue)
-	dc.queue = dc.queue[:0]
+	head := dc.head
+	dc.head = nil
+	dc.tail = nil
+	dc.queued = 0
 	dc.queueLen.Store(0)
 	dc.running = false
 	dc.leaderState.Store(0)
@@ -270,16 +279,12 @@ func (d *database) failDirectWriteQueueLocked(dc *directWriteCombiner, self *dir
 	d.mu.RUnlock()
 
 	self.retry = true
-	if overflow != nil {
-		for _, r := range overflow {
-			r.retry = true
-			r.signal()
-		}
-	} else {
-		for i := range n {
-			local[i].retry = true
-			local[i].signal()
-		}
+	for r := head; r != nil; {
+		next := r.next
+		r.next = nil
+		r.retry = true
+		r.signal()
+		r = next
 	}
 }
 
@@ -308,16 +313,21 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 	var local [directWriteMaxBatch]*directWriteReq
 	dc.mu.Lock()
 	local[0] = self
-	take := min(len(dc.queue), directWriteMaxBatch-1)
+	take := min(dc.queued, directWriteMaxBatch-1)
 	if take > 0 {
-		copy(local[1:], dc.queue[:take])
-		rem := len(dc.queue) - take
-		if rem > 0 {
-			copy(dc.queue, dc.queue[take:])
+		cur := dc.head
+		for i := range take {
+			next := cur.next
+			cur.next = nil
+			local[1+i] = cur
+			cur = next
 		}
-		clear(dc.queue[rem:])
-		dc.queue = dc.queue[:rem]
-		dc.queueLen.Store(int32(rem))
+		dc.head = cur
+		if cur == nil {
+			dc.tail = nil
+		}
+		dc.queued -= take
+		dc.queueLen.Store(int32(dc.queued))
 	}
 	dc.mu.Unlock()
 	n := 1 + take
@@ -354,17 +364,16 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 				for j < n && !local[j].retry && local[j].kind == r0.kind {
 					j++
 				}
-				run := local[i:j]
-				if len(run) == 1 {
-					if d.applySingleDirectWriteLocked(t, run[0]) {
+				if j-i == 1 {
+					if d.applySingleDirectWriteLocked(t, local[i]) {
 						drainNow = true
 					}
 				} else if r0.kind == directWriteUpdate {
-					if d.applyDirectUpdateRunLocked(t, run, scratch) {
+					if d.applyDirectUpdateRunLocked(t, &local, i, j, scratch) {
 						drainNow = true
 					}
 				} else {
-					if d.applyDirectInsertRunLocked(t, run, scratch) {
+					if d.applyDirectInsertRunLocked(t, &local, i, j, scratch) {
 						drainNow = true
 					}
 				}
@@ -398,7 +407,7 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 		dc.mu.Lock()
 		if n >= 2 {
 			updateDirectWriteBatchStats(dc, n)
-		} else if qn := int32(len(dc.queue)); qn > 0 {
+		} else if qn := int32(dc.queued); qn > 0 {
 			if dc.lastBatchSize.Load() < qn+1 {
 				dc.lastBatchSize.Store(qn + 1)
 			}
@@ -410,7 +419,7 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 			dc.peakBatch.Store(0)
 			dc.smallStreak = 0
 		}
-		if len(dc.queue) > 0 {
+		if dc.queued > 0 {
 			nextLeader = popDirectWriteLeaderLocked(dc)
 		} else {
 			dc.running = false
@@ -460,7 +469,7 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 	dc.mu.Lock()
 	if n >= 2 {
 		updateDirectWriteBatchStats(dc, n)
-	} else if qn := int32(len(dc.queue)); qn > 0 {
+	} else if qn := int32(dc.queued); qn > 0 {
 		// Do not collapse batch hints when queued peers already arrived while
 		// this wave's F_FULLFSYNC was in flight.
 		if dc.lastBatchSize.Load() < qn+1 {
@@ -474,7 +483,7 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 		dc.peakBatch.Store(0)
 		dc.smallStreak = 0
 	}
-	if len(dc.queue) > 0 {
+	if dc.queued > 0 {
 		nextLeader = popDirectWriteLeaderLocked(dc)
 	} else {
 		dc.running = false
@@ -513,14 +522,14 @@ func updateDirectWriteBatchStats(dc *directWriteCombiner, n int) {
 }
 
 func popDirectWriteLeaderLocked(dc *directWriteCombiner) *directWriteReq {
-	nextLeader := dc.queue[0]
-	rem := len(dc.queue) - 1
-	if rem > 0 {
-		copy(dc.queue, dc.queue[1:])
+	nextLeader := dc.head
+	dc.head = nextLeader.next
+	if dc.head == nil {
+		dc.tail = nil
 	}
-	dc.queue[rem] = nil
-	dc.queue = dc.queue[:rem]
-	dc.queueLen.Store(int32(rem))
+	nextLeader.next = nil
+	dc.queued--
+	dc.queueLen.Store(int32(dc.queued))
 	nextLeader.promoted = true
 	return nextLeader
 }
@@ -563,10 +572,11 @@ func (d *database) applySingleDirectWriteLocked(t *table, r *directWriteReq) boo
 	return drainNow
 }
 
-func (d *database) applyDirectUpdateRunLocked(t *table, run []*directWriteReq, scratch *directWriteWaveScratch) bool {
-	k := len(run)
+func (d *database) applyDirectUpdateRunLocked(t *table, local *[directWriteMaxBatch]*directWriteReq, start, end int, scratch *directWriteWaveScratch) bool {
+	k := end - start
 	ops := scratch.ops[:k]
-	for i, r := range run {
+	for i := range k {
+		r := local[start+i]
 		ops[i] = durable.FieldDeltaBatchOp{
 			Key:      r.key,
 			FieldKey: r.fieldKey,
@@ -576,7 +586,8 @@ func (d *database) applyDirectUpdateRunLocked(t *table, run []*directWriteReq, s
 	}
 	batchErr := t.collection.UpdateJSONIntFieldDirectBatch(ops)
 	drainNow := false
-	for i, r := range run {
+	for i := range k {
+		r := local[start+i]
 		r.handled = ops[i].Handled
 		r.updated = ops[i].Updated
 		if ops[i].Err != nil {
@@ -592,11 +603,12 @@ func (d *database) applyDirectUpdateRunLocked(t *table, run []*directWriteReq, s
 	return drainNow
 }
 
-func (d *database) applyDirectInsertRunLocked(t *table, run []*directWriteReq, scratch *directWriteWaveScratch) bool {
+func (d *database) applyDirectInsertRunLocked(t *table, local *[directWriteMaxBatch]*directWriteReq, start, end int, scratch *directWriteWaveScratch) bool {
 	col := t.collection
 	cand := scratch.reqs[:0]
 	candKeys := scratch.keys[:0]
-	for _, r := range run {
+	for idx := start; idx < end; idx++ {
+		r := local[idx]
 		r.handled = true
 		dup := false
 		for _, prev := range candKeys {

@@ -192,7 +192,7 @@ type stmtVRS1Cache struct {
 	// Keyed strictly on pointer equality with immutable *durable.TableVRS1Index.
 	factCacheOwner *durable.TableVRS1Index
 	factCache      *vrs1FactColCache
-	projCols       []*vrs1ColBuf
+	projCols       []vrs1ColBuf
 	densePKChecked bool
 	densePK        bool
 	densePKMin     int64
@@ -212,7 +212,7 @@ type stmtVRS1Cache struct {
 	// compiled exprjit programs keyed on immutable *durable.TableVRS1Index.
 	jitColsOwner  *durable.TableVRS1Index
 	jitFactCache  *vrs1FactColCache
-	jitWorkCols   []*vrs1ColBuf
+	jitWorkCols   []vrs1ColBuf
 	jitWorkMap    []int
 	jitNullWords  [][]uint64
 	jitSafeSum    []bool
@@ -233,7 +233,7 @@ func (vc *stmtVRS1Cache) ensureFactCache(idx *durable.TableVRS1Index) error {
 	fc := getOrBuildVRS1FactCache(idx)
 	n := len(vc.plan.projCols)
 	if cap(vc.projCols) < n {
-		vc.projCols = make([]*vrs1ColBuf, n)
+		vc.projCols = make([]vrs1ColBuf, n)
 	} else {
 		vc.projCols = vc.projCols[:n]
 	}
@@ -245,7 +245,7 @@ func (vc *stmtVRS1Cache) ensureFactCache(idx *durable.TableVRS1Index) error {
 			clear(vc.projCols)
 			return err
 		}
-		vc.projCols[i] = cb
+		vc.projCols[i] = *cb
 	}
 	vc.factCache = fc
 	vc.factCacheOwner = idx
@@ -376,7 +376,8 @@ func (vc *stmtVRS1Cache) ensureProjCells(idx *durable.TableVRS1Index) ([][]query
 	} else {
 		vc.cellCols = vc.cellCols[:nCols]
 	}
-	for i, cb := range vc.projCols {
+	for i := range vc.projCols {
+		cb := &vc.projCols[i]
 		var dst []query.Cell
 		if cap(vc.cellCols[i]) < nRows {
 			dst = make([]query.Cell, nRows)
@@ -528,72 +529,81 @@ func vrs1FindColumn(colNames []string, path *sqlast.PathExpr) (int, bool) {
 	return -1, false
 }
 
+func vrs1CompileOnePred(e *sqlast.Expr, meta *tableMeta, schema *durable.TypedTupleSchema, colNames []string) (vrs1Pred, bool) {
+	if e == nil || e.RightPath != nil || e.Subquery != nil || e.ScalarLeft != nil || e.ScalarRight != nil || e.Agg != sqlast.AggNone {
+		return vrs1Pred{}, false
+	}
+	col, ok := vrs1FindColumn(colNames, e.Path)
+	if !ok {
+		return vrs1Pred{}, false
+	}
+	kind, err := schema.ColumnKind(col)
+	if err != nil {
+		return vrs1Pred{}, false
+	}
+	isTemp := vrs1ColumnIsTemporal(meta, col)
+	switch e.Kind {
+	case sqlast.ExprIsNull:
+		return vrs1Pred{
+			col: col, kind: kind, exprKind: sqlast.ExprIsNull, negated: e.Negated, isTemporal: isTemp,
+		}, true
+	case sqlast.ExprCompare:
+		if e.Negated {
+			return vrs1Pred{}, false
+		}
+		if isTemp && e.Op != sqlast.OpEq && e.Op != sqlast.OpNe {
+			return vrs1Pred{}, false
+		}
+		if kind == durable.TypedColBool && e.Op != sqlast.OpEq && e.Op != sqlast.OpNe {
+			return vrs1Pred{}, false
+		}
+		return vrs1Pred{
+			col: col, kind: kind, exprKind: sqlast.ExprCompare, op: e.Op, val1: e.Value, isTemporal: isTemp,
+		}, true
+	case sqlast.ExprBetween:
+		if len(e.List) != 2 || isTemp || kind == durable.TypedColBool {
+			return vrs1Pred{}, false
+		}
+		return vrs1Pred{
+			col: col, kind: kind, exprKind: sqlast.ExprBetween, negated: e.Negated,
+			val1: e.List[0], val2: e.List[1], isTemporal: isTemp,
+		}, true
+	case sqlast.ExprIn:
+		if len(e.List) == 0 || len(e.List) > vrs1MaxInList {
+			return vrs1Pred{}, false
+		}
+		return vrs1Pred{
+			col: col, kind: kind, exprKind: sqlast.ExprIn, negated: e.Negated,
+			list: e.List, isTemporal: isTemp,
+		}, true
+	default:
+		return vrs1Pred{}, false
+	}
+}
+
 func vrs1CompilePredicates(where *sqlast.Expr, meta *tableMeta, schema *durable.TypedTupleSchema, colNames []string) ([]vrs1Pred, bool) {
 	if where == nil {
 		return nil, true
 	}
-	var kids []*sqlast.Expr
 	if where.Kind == sqlast.ExprAnd {
 		if len(where.Kids) == 0 || len(where.Kids) > 32 {
 			return nil, false
 		}
-		kids = where.Kids
-	} else {
-		kids = []*sqlast.Expr{where}
+		preds := make([]vrs1Pred, 0, len(where.Kids))
+		for _, e := range where.Kids {
+			p, ok := vrs1CompileOnePred(e, meta, schema, colNames)
+			if !ok {
+				return nil, false
+			}
+			preds = append(preds, p)
+		}
+		return preds, true
 	}
-	preds := make([]vrs1Pred, 0, len(kids))
-	for _, e := range kids {
-		if e == nil || e.RightPath != nil || e.Subquery != nil || e.ScalarLeft != nil || e.ScalarRight != nil || e.Agg != sqlast.AggNone {
-			return nil, false
-		}
-		col, ok := vrs1FindColumn(colNames, e.Path)
-		if !ok {
-			return nil, false
-		}
-		kind, err := schema.ColumnKind(col)
-		if err != nil {
-			return nil, false
-		}
-		isTemp := vrs1ColumnIsTemporal(meta, col)
-		switch e.Kind {
-		case sqlast.ExprIsNull:
-			preds = append(preds, vrs1Pred{
-				col: col, kind: kind, exprKind: sqlast.ExprIsNull, negated: e.Negated, isTemporal: isTemp,
-			})
-		case sqlast.ExprCompare:
-			if e.Negated {
-				return nil, false
-			}
-			if isTemp && e.Op != sqlast.OpEq && e.Op != sqlast.OpNe {
-				return nil, false
-			}
-			if kind == durable.TypedColBool && e.Op != sqlast.OpEq && e.Op != sqlast.OpNe {
-				return nil, false
-			}
-			preds = append(preds, vrs1Pred{
-				col: col, kind: kind, exprKind: sqlast.ExprCompare, op: e.Op, val1: e.Value, isTemporal: isTemp,
-			})
-		case sqlast.ExprBetween:
-			if len(e.List) != 2 || isTemp || kind == durable.TypedColBool {
-				return nil, false
-			}
-			preds = append(preds, vrs1Pred{
-				col: col, kind: kind, exprKind: sqlast.ExprBetween, negated: e.Negated,
-				val1: e.List[0], val2: e.List[1], isTemporal: isTemp,
-			})
-		case sqlast.ExprIn:
-			if len(e.List) == 0 || len(e.List) > vrs1MaxInList {
-				return nil, false
-			}
-			preds = append(preds, vrs1Pred{
-				col: col, kind: kind, exprKind: sqlast.ExprIn, negated: e.Negated,
-				list: e.List, isTemporal: isTemp,
-			})
-		default:
-			return nil, false
-		}
+	p, ok := vrs1CompileOnePred(where, meta, schema, colNames)
+	if !ok {
+		return nil, false
 	}
-	return preds, true
+	return []vrs1Pred{p}, true
 }
 
 func vrs1AddUniqueCol(cols *[]int, kinds *[]durable.TypedColumnKind, col int, kind durable.TypedColumnKind) int {
@@ -1911,7 +1921,7 @@ type vrs1Rows struct {
 	workBorrowedMask    uint64
 	colBorrowedMask     uint64
 	colOverflowBorrowed bool
-	cachedCols          []*vrs1ColBuf
+	cachedCols          []vrs1ColBuf
 	cachedCells         [][]query.Cell
 
 	// Reusable flat scratch for exprjit execution.
@@ -3559,7 +3569,8 @@ func (r *vrs1Rows) preparePoint(idx *durable.TableVRS1Index) error {
 	row := r.cur
 	if len(r.cachedCols) == n {
 		r.pointFromCache = true
-		for i, cb := range r.cachedCols {
+		for i := range r.cachedCols {
+			cb := &r.cachedCols[i]
 			if len(cb.nulls) != 0 && (cb.nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
 				r.pointNul[i] = true
 				continue
@@ -3817,7 +3828,7 @@ func (r *vrs1Rows) materializeIntoResult(fr *fastQueryResult) (query.Cursor, err
 		dst := cols[i].Cells
 		var cb *vrs1ColBuf
 		if i < len(r.cachedCols) {
-			cb = r.cachedCols[i]
+			cb = &r.cachedCols[i]
 		} else if i < len(r.cols) {
 			cb = &r.cols[i]
 		} else {
@@ -4188,7 +4199,7 @@ func (r *vrs1Rows) Next(dest []sqldriver.Value) error {
 	for i := range dest {
 		var cb *vrs1ColBuf
 		if i < len(r.cachedCols) {
-			cb = r.cachedCols[i]
+			cb = &r.cachedCols[i]
 		} else if i < len(r.cols) {
 			cb = &r.cols[i]
 		} else {

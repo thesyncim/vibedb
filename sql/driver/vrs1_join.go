@@ -104,7 +104,7 @@ type vrs1FactColCache struct {
 	cols    []vrs1CachedDimCol
 
 	liveMu sync.Mutex
-	live   []*vrs1LiveCol
+	live   []vrs1LiveCol
 }
 
 // vrs1LiveCol is a base column followed by the overlay's rows. Views of it
@@ -125,26 +125,27 @@ func (fc *vrs1FactColCache) liveCol(delta *durable.VRS1DeltaOverlay, col int, ki
 	}
 	fc.liveMu.Lock()
 	defer fc.liveMu.Unlock()
-	var lc *vrs1LiveCol
-	for i, have := range fc.live {
-		if have.col != col {
+	idx := -1
+	for i := range fc.live {
+		if fc.live[i].col != col {
 			continue
 		}
-		if have.epoch == delta.Epoch {
-			lc = have
+		if fc.live[i].epoch == delta.Epoch {
+			idx = i
 			break
 		}
-		if have.epoch < delta.Epoch {
+		if fc.live[i].epoch < delta.Epoch {
 			fc.live = slices.Delete(fc.live, i, i+1)
 			break
 		}
 		// This reader holds an overlay from before a renumbering.
 		return extendVRS1Col(base, delta, fc.owner.RowCount, 0, col), nil
 	}
-	if lc == nil {
-		lc = &vrs1LiveCol{col: col, epoch: delta.Epoch, view: base}
-		fc.live = append(fc.live, lc)
+	if idx < 0 {
+		idx = len(fc.live)
+		fc.live = append(fc.live, vrs1LiveCol{col: col, epoch: delta.Epoch, view: base})
 	}
+	lc := &fc.live[idx]
 	if delta.RowCount > lc.rows {
 		lc.view = extendVRS1Col(lc.view, delta, fc.owner.RowCount, lc.rows, col)
 		lc.rows = delta.RowCount
@@ -707,7 +708,7 @@ func buildVRS1CollapsedDims(plan *vrs1JoinPlan, dimTables [vrs1JoinMaxTables]*vr
 		fkCols[t] = cb
 	}
 	var dimPreds [vrs1JoinMaxTables][]vrs1BoundPred
-	var dimPredCols [vrs1JoinMaxTables][]*vrs1ColBuf
+	var dimPredCols [vrs1JoinMaxTables][]vrs1ColBuf
 	alwaysNone := false
 	for _, jp := range plan.preds {
 		if jp.tbl == 0 {
@@ -726,7 +727,7 @@ func buildVRS1CollapsedDims(plan *vrs1JoinPlan, dimTables [vrs1JoinMaxTables]*vr
 			return nil, false, err
 		}
 		dimPreds[jp.tbl] = append(dimPreds[jp.tbl], bp)
-		dimPredCols[jp.tbl] = append(dimPredCols[jp.tbl], cb)
+		dimPredCols[jp.tbl] = append(dimPredCols[jp.tbl], *cb)
 	}
 
 	grpCol, err := dimTables[plan.groupTbl].getCol(plan.groupCol, plan.groupKind)
@@ -813,9 +814,9 @@ func isColNull(cb *vrs1ColBuf, row int) bool {
 	return len(cb.nulls) != 0 && (cb.nulls[row>>3]&(1<<(uint(row)&7))) != 0
 }
 
-func matchColPreds(preds []vrs1BoundPred, cols []*vrs1ColBuf, row int) bool {
+func matchColPreds(preds []vrs1BoundPred, cols []vrs1ColBuf, row int) bool {
 	for i := range preds {
-		if !evalColPred(&preds[i], cols[i], row) {
+		if !evalColPred(&preds[i], &cols[i], row) {
 			return false
 		}
 	}
@@ -1205,29 +1206,36 @@ func (s *stmt) matchVRS1JoinQuery(
 
 	// WHERE predicates (conjunctive AND across any joined table).
 	if sel.Where != nil {
-		var kids []*sqlast.Expr
+		addJoinPred := func(e *sqlast.Expr) bool {
+			if e == nil || e.Path == nil || e.Path.Source < 0 || e.Path.Source >= numTables {
+				return false
+			}
+			tblIdx := e.Path.Source
+			compiled, ok := vrs1CompileOnePred(e, metas[tblIdx], schemas[tblIdx], colNames[tblIdx])
+			if !ok {
+				return false
+			}
+			if tblIdx > 0 && vrs1PredHasParam(compiled) {
+				plan.hasDimParam = true
+			}
+			plan.preds = append(plan.preds, vrs1JoinPred{tbl: tblIdx, pred: compiled})
+			return true
+		}
 		if sel.Where.Kind == sqlast.ExprAnd {
 			if len(sel.Where.Kids) == 0 || len(sel.Where.Kids) > 32 {
 				return vrs1JoinPlan{}, false
 			}
-			kids = sel.Where.Kids
+			plan.preds = make([]vrs1JoinPred, 0, len(sel.Where.Kids))
+			for _, e := range sel.Where.Kids {
+				if !addJoinPred(e) {
+					return vrs1JoinPlan{}, false
+				}
+			}
 		} else {
-			kids = []*sqlast.Expr{sel.Where}
-		}
-		plan.preds = make([]vrs1JoinPred, 0, len(kids))
-		for _, e := range kids {
-			if e == nil || e.Path == nil || e.Path.Source < 0 || e.Path.Source >= numTables {
+			plan.preds = make([]vrs1JoinPred, 0, 1)
+			if !addJoinPred(sel.Where) {
 				return vrs1JoinPlan{}, false
 			}
-			tblIdx := e.Path.Source
-			compiled, ok := vrs1CompilePredicates(e, metas[tblIdx], schemas[tblIdx], colNames[tblIdx])
-			if !ok || len(compiled) != 1 {
-				return vrs1JoinPlan{}, false
-			}
-			if tblIdx > 0 && vrs1PredHasParam(compiled[0]) {
-				plan.hasDimParam = true
-			}
-			plan.preds = append(plan.preds, vrs1JoinPred{tbl: tblIdx, pred: compiled[0]})
 		}
 	}
 
@@ -1860,7 +1868,7 @@ type vrs1JoinRows struct {
 
 	// Fact projected columns (borrowed from immutable vrs1FactColCache).
 	factCache *vrs1FactColCache
-	factCols  []*vrs1ColBuf
+	factCols  []vrs1ColBuf
 	factMap   []int // col ordinal -> index in factCols
 
 	// Changes to the fact table, and a bit per row that no longer counts.
@@ -1948,7 +1956,7 @@ func (r *vrs1JoinRows) loadFactCol(idx *durable.TableVRS1Index, col int, kind du
 		return -1, err
 	}
 	slot := len(r.factMap)
-	r.factCols = append(r.factCols, cb)
+	r.factCols = append(r.factCols, *cb)
 	r.factMap = append(r.factMap, col)
 	return slot, nil
 }
@@ -2132,7 +2140,7 @@ func (r *vrs1JoinRows) execCollapsed(factIdx *durable.TableVRS1Index, plan *vrs1
 	r.collapseRef = cd
 	r.numGroups = G
 
-	fkBuf := r.factCols[fkSlot]
+	fkBuf := &r.factCols[fkSlot]
 	fkInts := fkBuf.ints
 	fkNulls := fkBuf.nulls
 	hasFKNulls := len(fkNulls) != 0
@@ -2148,7 +2156,7 @@ func (r *vrs1JoinRows) execCollapsed(factIdx *durable.TableVRS1Index, plan *vrs1
 	if cd.d1IsDense && len(factPreds) == 0 && nOut == 2 && plan.aggOutputs[0].agg == sqlast.AggNone {
 		ao1 := plan.aggOutputs[1]
 		if (ao1.agg == sqlast.AggSum || ao1.agg == sqlast.AggAvg) && ao1.colKind == durable.TypedColInt64 {
-			vb := r.factCols[aggSlotSlice[1]]
+			vb := &r.factCols[aggSlotSlice[1]]
 			vals := vb.ints
 			vNulls := vb.nulls
 			hasVNulls := len(vNulls) != 0
@@ -2265,7 +2273,7 @@ func (r *vrs1JoinRows) execCollapsed(factIdx *durable.TableVRS1Index, plan *vrs1
 		if len(factPreds) != 0 {
 			matched := true
 			for pi := range factPreds {
-				if !evalColPred(&factPreds[pi], r.factCols[factPredSlots[pi]], row) {
+				if !evalColPred(&factPreds[pi], &r.factCols[factPredSlots[pi]], row) {
 					matched = false
 					break
 				}
@@ -2295,7 +2303,7 @@ func (r *vrs1JoinRows) execCollapsed(factIdx *durable.TableVRS1Index, plan *vrs1
 			}
 			var cb *vrs1ColBuf
 			if aggSlotSlice[a] >= 0 {
-				cb = r.factCols[aggSlotSlice[a]]
+				cb = &r.factCols[aggSlotSlice[a]]
 			}
 			if !r.updateAgg(&groupAggs[base+a], ao, cb, row) {
 				return false, nil
@@ -2356,8 +2364,8 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 	var predsArr [vrs1JoinMaxTables][4]vrs1BoundPred
 	var factPredSlots [vrs1JoinMaxTables][]int
 	var factPredSlotsArr [4]int
-	var dimPredCols [vrs1JoinMaxTables][]*vrs1ColBuf
-	var dimPredColsArr [vrs1JoinMaxTables][4]*vrs1ColBuf
+	var dimPredCols [vrs1JoinMaxTables][]vrs1ColBuf
+	var dimPredColsArr [vrs1JoinMaxTables][4]vrs1ColBuf
 	for t := range vrs1JoinMaxTables {
 		predsByTbl[t] = predsArr[t][:0]
 		dimPredCols[t] = dimPredColsArr[t][:0]
@@ -2377,7 +2385,7 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 			if err != nil {
 				return false, err
 			}
-			dimPredCols[bp.tbl] = append(dimPredCols[bp.tbl], cb)
+			dimPredCols[bp.tbl] = append(dimPredCols[bp.tbl], *cb)
 		}
 	}
 
@@ -2403,15 +2411,15 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 	// Preload aggregate columns (stack-backed for <= 8 outputs).
 	nOut := r.numAggOutputs
 	var aggFactSlotsArr [8]int
-	var aggDimColsArr [8]*vrs1ColBuf
+	var aggDimColsArr [8]vrs1ColBuf
 	var aggFactSlots []int
-	var aggDimCols []*vrs1ColBuf
+	var aggDimCols []vrs1ColBuf
 	if nOut <= len(aggFactSlotsArr) {
 		aggFactSlots = aggFactSlotsArr[:nOut]
 		aggDimCols = aggDimColsArr[:nOut]
 	} else {
 		aggFactSlots = make([]int, nOut)
-		aggDimCols = make([]*vrs1ColBuf, nOut)
+		aggDimCols = make([]vrs1ColBuf, nOut)
 	}
 	for i, ao := range plan.aggOutputs {
 		aggFactSlots[i] = -1
@@ -2429,7 +2437,7 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 			if err != nil {
 				return false, err
 			}
-			aggDimCols[i] = cb
+			aggDimCols[i] = *cb
 		}
 	}
 
@@ -2456,7 +2464,7 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 		}
 		hasSemi := len(semiBits) != 0
 		if hasSemi && !countPilot && len(predsByTbl[0]) == 0 && plan.tables[1].joinLeft == 0 {
-			fkBuf := r.factCols[factFKSlots[1]]
+			fkBuf := &r.factCols[factFKSlots[1]]
 			fkInts := fkBuf.ints
 			fkNulls := fkBuf.nulls
 			hasFKNulls := len(fkNulls) != 0
@@ -2502,7 +2510,7 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 					src := plan.tables[t].joinLeft
 					var buf *vrs1ColBuf
 					if src == 0 {
-						buf = r.factCols[factFKSlots[t]]
+						buf = &r.factCols[factFKSlots[t]]
 					} else {
 						buf = dimFKCols[t]
 					}
@@ -2529,7 +2537,7 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 				if plan.hasGroupBy {
 					var gcb *vrs1ColBuf
 					if plan.groupTbl == 0 {
-						gcb = r.factCols[grpFactSlot]
+						gcb = &r.factCols[grpFactSlot]
 					} else {
 						gcb = grpDimCol
 					}
@@ -2545,10 +2553,10 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 					var targetRow int
 					if ao.col >= 0 {
 						if ao.tbl == 0 {
-							cb = r.factCols[aggFactSlots[a]]
+							cb = &r.factCols[aggFactSlots[a]]
 							targetRow = frow
 						} else {
-							cb = aggDimCols[a]
+							cb = &aggDimCols[a]
 							targetRow = rows[ao.tbl]
 						}
 					}
@@ -2567,7 +2575,7 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 			if len(predsByTbl[0]) != 0 {
 				matched := true
 				for pi := range predsByTbl[0] {
-					if !evalColPred(&predsByTbl[0][pi], r.factCols[factPredSlots[0][pi]], frow) {
+					if !evalColPred(&predsByTbl[0][pi], &r.factCols[factPredSlots[0][pi]], frow) {
 						matched = false
 						break
 					}
@@ -2581,7 +2589,7 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 				src := plan.tables[t].joinLeft
 				var fkBuf *vrs1ColBuf
 				if src == 0 {
-					fkBuf = r.factCols[factFKSlots[t]]
+					fkBuf = &r.factCols[factFKSlots[t]]
 				} else {
 					fkBuf = dimFKCols[t]
 				}
@@ -2627,7 +2635,7 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 			if plan.hasGroupBy {
 				var gcb *vrs1ColBuf
 				if plan.groupTbl == 0 {
-					gcb = r.factCols[grpFactSlot]
+					gcb = &r.factCols[grpFactSlot]
 				} else {
 					gcb = grpDimCol
 				}
@@ -2643,10 +2651,10 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 				var targetRow int
 				if ao.col >= 0 {
 					if ao.tbl == 0 {
-						cb = r.factCols[aggFactSlots[a]]
+						cb = &r.factCols[aggFactSlots[a]]
 						targetRow = frow
 					} else {
-						cb = aggDimCols[a]
+						cb = &aggDimCols[a]
 						targetRow = rows[ao.tbl]
 					}
 				}

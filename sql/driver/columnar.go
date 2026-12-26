@@ -245,7 +245,11 @@ func putColumnarDocsToTable(t *table, collection *durable.Table, keys [][]byte, 
 	}
 
 	numBatches := (len(docs) + columnbatch.MaxBatchRows - 1) / columnbatch.MaxBatchRows
-	batches := make([]*columnbatch.Batch, 0, numBatches)
+	var batchesArr [1]*columnbatch.Batch
+	batches := batchesArr[:0]
+	if numBatches > len(batchesArr) {
+		batches = make([]*columnbatch.Batch, 0, numBatches)
+	}
 	defer func() {
 		for _, b := range batches {
 			columnbatch.PutBatch(b)
@@ -339,7 +343,13 @@ func (c *conn) tryInsertColumnarValuesDirect(
 	}
 
 	// Map each physical column to its index in tree.Columns (-1 if omitted).
-	physToInsert := make([]int, len(t.columnarCols))
+	var physArr [32]int
+	var physToInsert []int
+	if len(t.columnarCols) <= len(physArr) {
+		physToInsert = physArr[:len(t.columnarCols)]
+	} else {
+		physToInsert = make([]int, len(t.columnarCols))
+	}
 	for i := range physToInsert {
 		physToInsert[i] = -1
 	}
@@ -384,7 +394,11 @@ func (c *conn) tryInsertColumnarValuesDirect(
 
 	numRows := len(tree.Rows)
 	numBatches := (numRows + columnbatch.MaxBatchRows - 1) / columnbatch.MaxBatchRows
-	batches := make([]*columnbatch.Batch, 0, numBatches)
+	var batchesArr [1]*columnbatch.Batch
+	batches := batchesArr[:0]
+	if numBatches > len(batchesArr) {
+		batches = make([]*columnbatch.Batch, 0, numBatches)
+	}
 	defer func() {
 		for _, b := range batches {
 			columnbatch.PutBatch(b)
@@ -392,7 +406,13 @@ func (c *conn) tryInsertColumnarValuesDirect(
 	}()
 
 	type keySpan struct{ start, end int }
-	keySpans := make([]keySpan, numRows)
+	var keySpansArr [64]keySpan
+	var keySpans []keySpan
+	if numRows <= len(keySpansArr) {
+		keySpans = keySpansArr[:numRows]
+	} else {
+		keySpans = make([]keySpan, numRows)
+	}
 	keyArena := make([]byte, 0, numRows*12)
 	strictlyAscending := true
 	var seen *bytemap.Set
@@ -581,7 +601,13 @@ func (c *conn) tryInsertColumnarValuesDirect(
 		}
 	}
 
-	keys := make([][]byte, numRows)
+	var keysArr [64][]byte
+	var keys [][]byte
+	if numRows <= len(keysArr) {
+		keys = keysArr[:numRows]
+	} else {
+		keys = make([][]byte, numRows)
+	}
 	for i, sp := range keySpans {
 		keys[i] = keyArena[sp.start:sp.end:sp.end]
 	}
