@@ -273,6 +273,19 @@ func (g *AdmissionGate) WaitDrain(ctx context.Context, maxWait time.Duration) er
 
 	for {
 		g.drainMu.Lock()
+		if !g.draining.Load() {
+			g.drainMu.Unlock()
+			holds := g.ActiveHolds()
+			if holds == 0 {
+				g.drainsCompleted.Add(1)
+				return nil
+			}
+			g.drainsStalled.Add(1)
+			return &DrainStalledError{
+				ActiveHolds: holds,
+				Elapsed:     time.Since(start),
+			}
+		}
 		var ch chan struct{}
 		armed := false
 		for i := range g.shards {

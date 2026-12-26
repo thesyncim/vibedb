@@ -95,7 +95,7 @@ func (host *Host) enqueueOwnedMessage(
 		// Queue order: the marker belongs to the latest heartbeat queued.
 		group.agreement.offered = marker
 	}
-	group.messages.push(queuedMessage{message: message, size: int64(size), release: release})
+	group.messages.push(queuedMessage{message: message, size: int64(size), release: release, quiescence: marker})
 	host.chargeInput(group, int64(size))
 	host.wake(group)
 }

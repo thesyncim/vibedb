@@ -165,6 +165,40 @@ func TestAdmissionGateConcurrentDrainStress(t *testing.T) {
 	}
 }
 
+func TestAdmissionGateEndDrainUnblocksWaitDrainWithoutDeadlock(t *testing.T) {
+	gate := NewAdmissionGate()
+	hold, err := gate.TryAcquireHold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.BeginDrain(); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		// Unbounded wait: must still exit cleanly when EndDrain aborts the drain.
+		done <- gate.WaitDrain(context.Background(), 0)
+	}()
+
+	time.Sleep(5 * time.Millisecond)
+	gate.EndDrain()
+
+	select {
+	case err := <-done:
+		var stalled *DrainStalledError
+		if !errors.Is(err, ErrDrainStalled) || !errors.As(err, &stalled) || stalled.ActiveHolds != 1 {
+			t.Fatalf("WaitDrain after concurrent EndDrain = %#v, want DrainStalledError(ActiveHolds=1)", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WaitDrain deadlocked after concurrent EndDrain")
+	}
+	hold.Release()
+	if gate.ActiveHolds() != 0 {
+		t.Fatalf("leaked holds = %d", gate.ActiveHolds())
+	}
+}
+
 func BenchmarkAdmissionGateHoldRelease(b *testing.B) {
 	gate := NewAdmissionGate()
 	b.ReportAllocs()

@@ -1041,8 +1041,10 @@ func (l *Ledger) evictAcrossShardsAndReserve(startShard uint32, nowUnixNano int6
 	if est := int(needBytes/LedgerEntryOverheadBytes) + 1; est > stepsPerShard {
 		stepsPerShard = min(est, 256)
 	}
-	// First reclaim any unused reserved quota without evicting live entries.
-	for probe := uint32(1); probe < ledgerShardCount; probe++ {
+	// First reclaim any unused reserved quota without evicting live entries,
+	// starting with startShard itself so local slack is returned before touching
+	// any live idempotency entry.
+	for probe := uint32(0); probe < ledgerShardCount; probe++ {
 		idx := (startShard + probe) & (ledgerShardCount - 1)
 		shard := &l.shards[idx]
 		shard.mu.Lock()
