@@ -154,7 +154,7 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	if baseFound && !slotOK {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	current, disposition, overlaySlot, previousWide := overlay.lookupPendingWithWide(
+	current, disposition, overlaySlot, previousWide := overlay.lookupPendingDirectWithWide(
 		route.Bucket, route.Hash, key,
 	)
 	bInfo := overlay.pendingBucketInfo(route.Bucket)
@@ -333,6 +333,7 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	overlay.publish(prepared)
+	overlay.stampDirectSlot(prepared.index)
 	c.installPrimaryExactInRAMLocked(preparedExact)
 	router := c.primaryRouter.Load()
 	if !found && leafWasEmpty && router.ClearEmpty(route) {
@@ -376,7 +377,7 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	if baseFound && !slotOK {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	current, disposition, overlaySlot, previousWide := overlay.lookupPendingWithWide(
+	current, disposition, overlaySlot, previousWide := overlay.lookupPendingDirectWithWide(
 		route.Bucket, route.Hash, key,
 	)
 	bInfo := overlay.pendingBucketInfo(route.Bucket)
@@ -489,6 +490,7 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	overlay.publish(prepared)
+	overlay.stampDirectSlot(prepared.index)
 	c.installPrimaryExactInRAMLocked(preparedExact)
 	router := c.primaryRouter.Load()
 	if becomesEmpty && router.MarkEmpty(route) {

@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"bytes"
 	"math/bits"
 	"sync"
 	"sync/atomic"
@@ -33,8 +34,64 @@ const (
 	primaryUnifiedOverlayMax   = 28 << 20
 	primaryUnifiedOverlaySmall = 8 << 20
 
+	// Generation-stamped direct hash-slot and compact typed scalar delta caches.
+	// Both live in pointer-free slices initialized lazily with the overlay backing
+	// (zero bytes for read-only tables, zero GC scan cost).
+	primaryUnifiedOverlayDirectSlots     = 4096
+	primaryUnifiedOverlayDirectMask      = primaryUnifiedOverlayDirectSlots - 1
+	primaryUnifiedOverlayScalarSlots     = 1024
+	primaryUnifiedOverlayScalarMask      = primaryUnifiedOverlayScalarSlots - 1
+	primaryUnifiedOverlayScalarMaxProj   = 3
+	primaryUnifiedOverlayScalarNameBytes = 40
+
 	primaryUnifiedOverlayPut    = 1
 	primaryUnifiedOverlayDelete = 2
+)
+
+// primaryUnifiedOverlayDirectSlot is a lock-free, pointer-free,
+// generation-stamped direct hash-slot cache entry for the newest unfolded
+// record published at hash&primaryUnifiedOverlayDirectMask.
+//
+// Updates are serialized by a seqlock (seq odd while updating, even and
+// non-zero when stable). Every field is accessed atomically so concurrent
+// reads and updates are race-free. Readers verify o.heads[headSlot] == recIdx1,
+// o.folds == folds, generation <= readerGen, hash, bucket, keyLen, and exact
+// key bytes before returning without touching o.records or fold boundary tables.
+type primaryUnifiedOverlayDirectSlot struct {
+	seq           atomic.Uint64
+	hash          atomic.Uint64
+	generation    atomic.Uint64
+	folds         atomic.Uint64
+	bucketKeyMeta atomic.Uint64 // bucket(32) | keyLen(16) | kind(8) | slot(8)
+	keyOffValOff  atomic.Uint64 // keyOffset(32) | valueOff(32)
+	valLenRecIdx  atomic.Uint64 // valueLen(32) | recIdx1(32)
+	flags         atomic.Uint64 // bit 0: reservationWide
+}
+
+// primaryUnifiedOverlayScalarSlot caches up to one whereKey plus three
+// projected pure-value scalar fields (Missing, Null, Bool, Int64) for one
+// unfolded overlay record. Strictly pointer-free and seqlock-protected.
+//
+// Column names are packed little-endian into nameWords so lookups perform
+// exact byte-for-byte verification in registers without allocations or Go
+// string pointers.
+type primaryUnifiedOverlayScalarSlot struct {
+	seq           atomic.Uint64
+	hash          atomic.Uint64
+	generation    atomic.Uint64
+	folds         atomic.Uint64
+	bucketKeyMeta atomic.Uint64    // bucket(32) | keyLen(16) | projCount(8) | flags(8)
+	keyOffRecIdx  atomic.Uint64    // keyOffset(32) | recIdx1(32)
+	kindsLens     atomic.Uint64    // kind[0..3](32) | nameLen[0..3](32)
+	intVals       [4]atomic.Uint64 // where + proj[0..2]
+	nameWords     [5]atomic.Uint64 // 40 bytes packed inline column names
+}
+
+const (
+	overlayScalarFlagWherePresent = 1 << 0
+	overlayScalarFlagWhereFound   = 1 << 1
+	overlayScalarFlagBoolShift    = 2
+	overlayScalarFlagHasRaw       = 1 << 6
 )
 
 type primaryUnifiedOverlayDisposition uint8
@@ -217,6 +274,11 @@ type primaryUnifiedOverlay struct {
 	// last full recycle, so that a visit of the waiting leaves costs what they
 	// are and not what the directory could hold.
 	bucketsUsed []atomic.Uint64
+
+	// Pointer-free generation-stamped direct hash-slot and compact typed scalar
+	// delta caches populated lazily in ensureBacking.
+	directSlots []primaryUnifiedOverlayDirectSlot
+	scalarSlots []primaryUnifiedOverlayScalarSlot
 
 	// runs are the leaves whose waiting rows may need more than one leaf each.
 	// The next fold cuts them before it folds the rest.
@@ -462,6 +524,8 @@ func (o *primaryUnifiedOverlay) ensureBacking() {
 				o.buckets = unsafe.Slice((*primaryUnifiedOverlayBucket)(unsafe.Pointer(&data[bucketsAt])), primaryUnifiedOverlayBucketTable)
 				o.bucketsUsed = unsafe.Slice((*atomic.Uint64)(unsafe.Pointer(&data[usedAt])), primaryUnifiedOverlayBucketTable/64)
 				o.arena = data[arenaAt:]
+				o.directSlots = make([]primaryUnifiedOverlayDirectSlot, primaryUnifiedOverlayDirectSlots)
+				o.scalarSlots = make([]primaryUnifiedOverlayScalarSlot, primaryUnifiedOverlayScalarSlots)
 				o.directoryReady.Store(true)
 				return
 			}
@@ -471,6 +535,8 @@ func (o *primaryUnifiedOverlay) ensureBacking() {
 		o.buckets = make([]primaryUnifiedOverlayBucket, primaryUnifiedOverlayBucketTable)
 		o.bucketsUsed = make([]atomic.Uint64, primaryUnifiedOverlayBucketTable/64)
 		o.arena = make([]byte, o.backingBytes)
+		o.directSlots = make([]primaryUnifiedOverlayDirectSlot, primaryUnifiedOverlayDirectSlots)
+		o.scalarSlots = make([]primaryUnifiedOverlayScalarSlot, primaryUnifiedOverlayScalarSlots)
 		o.directoryReady.Store(true)
 	})
 }
@@ -501,6 +567,8 @@ func (o *primaryUnifiedOverlay) releaseBacking() error {
 	}
 	o.buckets, o.bucketsUsed = nil, nil
 	o.records, o.heads, o.arena = nil, nil, nil
+	o.directSlots = nil
+	o.scalarSlots = nil
 	o.prepareBatchRecords = nil
 	o.prepareBatchBuckets = nil
 	o.prepareBatchHashes = nil
@@ -942,4 +1010,698 @@ func (o *primaryUnifiedOverlay) chooseLargeUnindexedSlotWithAdditional(
 		}
 	}
 	return 0, false
+}
+
+// bucketFoldedGen returns the bucket's newest folded generation, or 0.
+func (o *primaryUnifiedOverlay) bucketFoldedGen(bucket storeio.BucketID) uint64 {
+	if o == nil || !o.hasBucketFold.Load() {
+		return 0
+	}
+	slot, found := o.bucketSlot(bucket)
+	if !found {
+		return 0
+	}
+	return o.buckets[slot].foldedGen.Load()
+}
+
+// stampDirectSlot publishes an already-published record index into the
+// generation-stamped direct hash-slot cache. Safe under the serialized writer
+// fence; uses CAS on the seqlock so concurrent lazy reader stamps never race.
+func (o *primaryUnifiedOverlay) stampDirectSlot(index uint32) {
+	if o == nil || len(o.directSlots) == 0 || !o.directoryReady.Load() || int(index) >= len(o.records) {
+		return
+	}
+	rec := &o.records[index]
+	if rec.generation == 0 {
+		return
+	}
+	folds := o.folds.Load()
+	o.tryStampDirectSlot(rec.hash, rec.bucket, rec.keyLen, rec, index+1, folds)
+}
+
+func (o *primaryUnifiedOverlay) tryStampDirectSlot(
+	hash uint64,
+	bucket32 uint32,
+	keyLen uint16,
+	rec *primaryUnifiedOverlayRecord,
+	recIdx1 uint32,
+	folds uint64,
+) {
+	if o == nil || len(o.directSlots) == 0 || rec == nil || recIdx1 == 0 {
+		return
+	}
+	ds := &o.directSlots[hash&primaryUnifiedOverlayDirectMask]
+	seq := ds.seq.Load()
+	if seq&1 != 0 {
+		return
+	}
+	if !ds.seq.CompareAndSwap(seq, seq+1) {
+		return
+	}
+	meta := uint64(bucket32) | uint64(keyLen)<<32 | uint64(rec.kind)<<48 | uint64(rec.slot)<<56
+	keyOffValOff := uint64(rec.keyOffset) | uint64(rec.valueOff)<<32
+	valLenRecIdx := uint64(rec.valueLen) | uint64(recIdx1)<<32
+	ds.hash.Store(hash)
+	ds.generation.Store(rec.generation)
+	ds.folds.Store(folds)
+	ds.bucketKeyMeta.Store(meta)
+	ds.keyOffValOff.Store(keyOffValOff)
+	ds.valLenRecIdx.Store(valLenRecIdx)
+	ds.flags.Store(uint64(rec.reservationWide & 1))
+	ds.seq.Store(seq + 2)
+}
+
+func (o *primaryUnifiedOverlay) probeDirectSlot(
+	head uint32,
+	bucket32 uint32,
+	hash uint64,
+	key []byte,
+	checkMaxGen bool,
+	maxGen uint64,
+) (
+	value []byte,
+	disp primaryUnifiedOverlayDisposition,
+	slot uint8,
+	wide bool,
+	recGen uint64,
+	keyOff uint32,
+	folds uint64,
+	ok bool,
+) {
+	if len(o.directSlots) == 0 || head == 0 {
+		return nil, primaryUnifiedOverlayMissing, 0, false, 0, 0, 0, false
+	}
+	ds := &o.directSlots[hash&primaryUnifiedOverlayDirectMask]
+	seq1 := ds.seq.Load()
+	if seq1 == 0 || seq1&1 != 0 {
+		return nil, primaryUnifiedOverlayMissing, 0, false, 0, 0, 0, false
+	}
+	dsHash := ds.hash.Load()
+	dsGen := ds.generation.Load()
+	dsFolds := ds.folds.Load()
+	meta := ds.bucketKeyMeta.Load()
+	keyOffValOff := ds.keyOffValOff.Load()
+	valLenRecIdx := ds.valLenRecIdx.Load()
+	flags := ds.flags.Load()
+	if ds.seq.Load() != seq1 {
+		return nil, primaryUnifiedOverlayMissing, 0, false, 0, 0, 0, false
+	}
+	if dsHash != hash ||
+		uint32(valLenRecIdx>>32) != head ||
+		uint32(meta) != bucket32 ||
+		uint16(meta>>32) != uint16(len(key)) ||
+		(checkMaxGen && dsGen > maxGen) ||
+		o.folds.Load() != dsFolds {
+		return nil, primaryUnifiedOverlayMissing, 0, false, 0, 0, 0, false
+	}
+	arena := o.arena
+	arenaLen := uint64(len(arena))
+	kOff := uint32(keyOffValOff)
+	kLen := uint16(meta >> 32)
+	kEnd := uint64(kOff) + uint64(kLen)
+	if kEnd > arenaLen || !bytes.Equal(arena[kOff:uint32(kEnd)], key) {
+		return nil, primaryUnifiedOverlayMissing, 0, false, 0, 0, 0, false
+	}
+	kind := uint8(meta >> 48)
+	slot = uint8(meta >> 56)
+	wide = flags&1 != 0
+	if kind == primaryUnifiedOverlayDelete {
+		return nil, primaryUnifiedOverlayDeleted, slot, wide, dsGen, kOff, dsFolds, true
+	}
+	if kind != primaryUnifiedOverlayPut {
+		return nil, primaryUnifiedOverlayMissing, 0, false, 0, 0, 0, false
+	}
+	vOff := uint32(keyOffValOff >> 32)
+	vLen := uint32(valLenRecIdx)
+	vEnd := uint64(vOff) + uint64(vLen)
+	if vEnd > arenaLen {
+		return nil, primaryUnifiedOverlayMissing, 0, false, 0, 0, 0, false
+	}
+	return arena[vOff:uint32(vEnd):uint32(vEnd)], primaryUnifiedOverlayValue, slot, wide, dsGen, kOff, dsFolds, true
+}
+
+// lookupDirectWithMetaHead resolves key starting from an already-loaded hash
+// head using the direct hash-slot cache first, falling back to the full chain
+// walk on miss and lazily stamping unfolded head hits.
+func (o *primaryUnifiedOverlay) lookupDirectWithMetaHead(
+	head uint32,
+	bucket storeio.BucketID,
+	hash uint64,
+	key []byte,
+	generation uint64,
+) (
+	value []byte,
+	disp primaryUnifiedOverlayDisposition,
+	slot uint8,
+	recGen uint64,
+	keyOff uint32,
+	valOff uint32,
+	folds uint64,
+	stampable bool,
+) {
+	if o == nil || head == 0 || !o.directoryReady.Load() {
+		return nil, primaryUnifiedOverlayMissing, 0, 0, 0, 0, 0, false
+	}
+	bucket32 := uint32(bucket)
+	if len(o.directSlots) != 0 {
+		ds := &o.directSlots[hash&primaryUnifiedOverlayDirectMask]
+		seq1 := ds.seq.Load()
+		if seq1 != 0 && seq1&1 == 0 {
+			dsHash := ds.hash.Load()
+			dsGen := ds.generation.Load()
+			dsFolds := ds.folds.Load()
+			meta := ds.bucketKeyMeta.Load()
+			keyOffValOff := ds.keyOffValOff.Load()
+			valLenRecIdx := ds.valLenRecIdx.Load()
+			if ds.seq.Load() == seq1 &&
+				dsHash == hash &&
+				uint32(valLenRecIdx>>32) == head &&
+				uint32(meta) == bucket32 &&
+				uint16(meta>>32) == uint16(len(key)) &&
+				dsGen <= generation &&
+				o.folds.Load() == dsFolds {
+				arena := o.arena
+				arenaLen := uint64(len(arena))
+				kOff := uint32(keyOffValOff)
+				kLen := uint16(meta >> 32)
+				kEnd := uint64(kOff) + uint64(kLen)
+				if kEnd <= arenaLen && bytes.Equal(arena[kOff:uint32(kEnd)], key) {
+					kind := uint8(meta >> 48)
+					s := uint8(meta >> 56)
+					if kind == primaryUnifiedOverlayDelete {
+						return nil, primaryUnifiedOverlayDeleted, s, dsGen, kOff, 0, dsFolds, true
+					}
+					if kind == primaryUnifiedOverlayPut {
+						vo := uint32(keyOffValOff >> 32)
+						vLen := uint32(valLenRecIdx)
+						vEnd := uint64(vo) + uint64(vLen)
+						if vEnd <= arenaLen {
+							return arena[vo:uint32(vEnd):uint32(vEnd)], primaryUnifiedOverlayValue, s, dsGen, kOff, vo, dsFolds, true
+						}
+					}
+				}
+			}
+		}
+	}
+	foldsBefore := o.folds.Load()
+	globalFolded := o.folded.Load()
+	globalStale := globalFolded
+	stale := globalStale
+	if generation <= stale {
+		globalStale = o.staleBoundaryBefore(generation)
+		stale = globalStale
+	}
+	var bucketFolded uint64
+	hasBF := o.hasBucketFold.Load()
+	if hasBF {
+		if bStale := o.bucketStaleBefore(bucket, generation); bStale > stale {
+			stale = bStale
+		}
+		bucketFolded = o.bucketFoldedGen(bucket)
+	}
+	records := o.records
+	arena := o.arena
+	arenaLen := uint64(len(arena))
+	keyLen := uint16(len(key))
+	cur := head
+	for cur != 0 {
+		if int(cur) > len(records) {
+			return nil, primaryUnifiedOverlayMissing, 0, 0, 0, 0, 0, false
+		}
+		record := &records[cur-1]
+		if record.generation <= globalStale {
+			break
+		}
+		if record.generation <= stale {
+			cur = record.previous
+			continue
+		}
+		if record.hash == hash &&
+			record.bucket == bucket32 &&
+			record.keyLen == keyLen &&
+			record.generation <= generation &&
+			uint64(record.keyOffset)+uint64(record.keyLen) <= arenaLen &&
+			bytes.Equal(
+				arena[record.keyOffset:record.keyOffset+uint32(record.keyLen)],
+				key,
+			) {
+			end := uint64(record.valueOff) + uint64(record.valueLen)
+			if end > arenaLen {
+				return nil, primaryUnifiedOverlayMissing, 0, 0, 0, 0, 0, false
+			}
+			// Stamp only unfolded head records while no fold ran concurrently.
+			canStamp := cur == head &&
+				record.generation > globalFolded &&
+				(!hasBF || record.generation > bucketFolded) &&
+				o.folds.Load() == foldsBefore &&
+				o.heads[hash&(primaryUnifiedOverlayTable-1)].Load() == head
+			if canStamp {
+				o.tryStampDirectSlot(hash, bucket32, keyLen, record, head, foldsBefore)
+			}
+			if record.kind == primaryUnifiedOverlayDelete {
+				return nil, primaryUnifiedOverlayDeleted, record.slot, record.generation, record.keyOffset, 0, foldsBefore, canStamp
+			}
+			if record.kind != primaryUnifiedOverlayPut {
+				return nil, primaryUnifiedOverlayMissing, 0, 0, 0, 0, 0, false
+			}
+			return arena[record.valueOff:uint32(end):uint32(end)],
+				primaryUnifiedOverlayValue, record.slot, record.generation, record.keyOffset, record.valueOff, foldsBefore, canStamp
+		}
+		cur = record.previous
+	}
+	return nil, primaryUnifiedOverlayMissing, 0, 0, 0, 0, 0, false
+}
+
+// lookupDirectWithWide is the generation-stamped direct hash-slot counterpart
+// to lookupWithWide.
+func (o *primaryUnifiedOverlay) lookupDirectWithWide(
+	bucket storeio.BucketID,
+	hash uint64,
+	key []byte,
+	generation uint64,
+) ([]byte, primaryUnifiedOverlayDisposition, uint8, bool) {
+	if o == nil || o.count.Load() == 0 || !o.directoryReady.Load() {
+		return nil, primaryUnifiedOverlayMissing, 0, false
+	}
+	head := o.heads[hash&(primaryUnifiedOverlayTable-1)].Load()
+	if head == 0 {
+		return nil, primaryUnifiedOverlayMissing, 0, false
+	}
+	bucket32 := uint32(bucket)
+	if len(o.directSlots) != 0 {
+		ds := &o.directSlots[hash&primaryUnifiedOverlayDirectMask]
+		seq1 := ds.seq.Load()
+		if seq1 != 0 && seq1&1 == 0 {
+			dsHash := ds.hash.Load()
+			dsGen := ds.generation.Load()
+			dsFolds := ds.folds.Load()
+			meta := ds.bucketKeyMeta.Load()
+			keyOffValOff := ds.keyOffValOff.Load()
+			valLenRecIdx := ds.valLenRecIdx.Load()
+			flags := ds.flags.Load()
+			if ds.seq.Load() == seq1 &&
+				dsHash == hash &&
+				uint32(valLenRecIdx>>32) == head &&
+				uint32(meta) == bucket32 &&
+				uint16(meta>>32) == uint16(len(key)) &&
+				dsGen <= generation &&
+				o.folds.Load() == dsFolds {
+				arena := o.arena
+				arenaLen := uint64(len(arena))
+				kOff := uint32(keyOffValOff)
+				kLen := uint16(meta >> 32)
+				kEnd := uint64(kOff) + uint64(kLen)
+				if kEnd <= arenaLen && bytes.Equal(arena[kOff:uint32(kEnd)], key) {
+					kind := uint8(meta >> 48)
+					s := uint8(meta >> 56)
+					w := flags&1 != 0
+					if kind == primaryUnifiedOverlayDelete {
+						return nil, primaryUnifiedOverlayDeleted, s, w
+					}
+					if kind == primaryUnifiedOverlayPut {
+						vo := uint32(keyOffValOff >> 32)
+						vLen := uint32(valLenRecIdx)
+						vEnd := uint64(vo) + uint64(vLen)
+						if vEnd <= arenaLen {
+							return arena[vo:uint32(vEnd):uint32(vEnd)], primaryUnifiedOverlayValue, s, w
+						}
+					}
+				}
+			}
+		}
+	}
+	foldsBefore := o.folds.Load()
+	globalFolded := o.folded.Load()
+	globalStale := globalFolded
+	stale := globalStale
+	if generation <= stale {
+		globalStale = o.staleBoundaryBefore(generation)
+		stale = globalStale
+	}
+	var bucketFolded uint64
+	hasBF := o.hasBucketFold.Load()
+	if hasBF {
+		if bStale := o.bucketStaleBefore(bucket, generation); bStale > stale {
+			stale = bStale
+		}
+		bucketFolded = o.bucketFoldedGen(bucket)
+	}
+	records := o.records
+	arena := o.arena
+	arenaLen := uint64(len(arena))
+	keyLen := uint16(len(key))
+	cur := head
+	for cur != 0 {
+		if int(cur) > len(records) {
+			return nil, primaryUnifiedOverlayMissing, 0, false
+		}
+		record := &records[cur-1]
+		if record.generation <= globalStale {
+			break
+		}
+		if record.generation <= stale {
+			cur = record.previous
+			continue
+		}
+		if record.hash == hash &&
+			record.bucket == bucket32 &&
+			record.keyLen == keyLen &&
+			record.generation <= generation &&
+			uint64(record.keyOffset)+uint64(record.keyLen) <= arenaLen &&
+			bytes.Equal(
+				arena[record.keyOffset:record.keyOffset+uint32(record.keyLen)],
+				key,
+			) {
+			end := uint64(record.valueOff) + uint64(record.valueLen)
+			if end > arenaLen {
+				return nil, primaryUnifiedOverlayMissing, 0, false
+			}
+			if cur == head &&
+				record.generation > globalFolded &&
+				(!hasBF || record.generation > bucketFolded) &&
+				o.folds.Load() == foldsBefore &&
+				o.heads[hash&(primaryUnifiedOverlayTable-1)].Load() == head {
+				o.tryStampDirectSlot(hash, bucket32, keyLen, record, head, foldsBefore)
+			}
+			wide := record.reservationWide != 0
+			if record.kind == primaryUnifiedOverlayDelete {
+				return nil, primaryUnifiedOverlayDeleted, record.slot, wide
+			}
+			if record.kind != primaryUnifiedOverlayPut {
+				return nil, primaryUnifiedOverlayMissing, 0, false
+			}
+			return arena[record.valueOff:uint32(end):uint32(end)],
+				primaryUnifiedOverlayValue, record.slot, wide
+		}
+		cur = record.previous
+	}
+	return nil, primaryUnifiedOverlayMissing, 0, false
+}
+
+// lookupPendingDirectWithWide is the writer-side direct hash-slot counterpart
+// to lookupPendingWithWide.
+func (o *primaryUnifiedOverlay) lookupPendingDirectWithWide(
+	bucket storeio.BucketID,
+	hash uint64,
+	key []byte,
+) ([]byte, primaryUnifiedOverlayDisposition, uint8, bool) {
+	if o == nil || o.count.Load() == 0 || !o.directoryReady.Load() {
+		return nil, primaryUnifiedOverlayMissing, 0, false
+	}
+	head := o.heads[hash&(primaryUnifiedOverlayTable-1)].Load()
+	if head == 0 {
+		return nil, primaryUnifiedOverlayMissing, 0, false
+	}
+	bucket32 := uint32(bucket)
+	if val, d, s, w, _, _, _, hit := o.probeDirectSlot(
+		head, bucket32, hash, key, false, 0,
+	); hit {
+		return val, d, s, w
+	}
+	return o.lookupPendingWithWide(bucket, hash, key)
+}
+
+func matchPackedScalarName(words [5]uint64, off int, want string) bool {
+	for j := 0; j < len(want); j++ {
+		p := off + j
+		if byte(words[p>>3]>>uint((p&7)*8)) != want[j] {
+			return false
+		}
+	}
+	return true
+}
+
+func decodePackedScalarVal(kind PointFieldKind, flags uint8, bit uint, raw uint64) PointFieldValue {
+	switch kind {
+	case PointFieldInt64:
+		return PointFieldValue{Kind: PointFieldInt64, IntVal: int64(raw)}
+	case PointFieldBool:
+		return PointFieldValue{Kind: PointFieldBool, BoolVal: flags&(1<<bit) != 0}
+	case PointFieldNull:
+		return PointFieldValue{Kind: PointFieldNull}
+	default:
+		return PointFieldValue{Kind: PointFieldMissing}
+	}
+}
+
+func (o *primaryUnifiedOverlay) lookupScalarDeltaFastWithHead(
+	head uint32,
+	bucket storeio.BucketID,
+	hash uint64,
+	key []byte,
+	generation uint64,
+	whereKey string,
+	projKeys []string,
+	dst []PointFieldValue,
+	sc *PointFieldScratch,
+) (whereVal PointFieldValue, found, ok bool) {
+	if o == nil || head == 0 || len(o.scalarSlots) == 0 ||
+		len(projKeys) > primaryUnifiedOverlayScalarMaxProj || len(projKeys) > len(dst) {
+		return PointFieldValue{}, false, false
+	}
+	ss := &o.scalarSlots[hash&primaryUnifiedOverlayScalarMask]
+	seq1 := ss.seq.Load()
+	if seq1 == 0 || seq1&1 != 0 {
+		return PointFieldValue{}, false, false
+	}
+	ssHash := ss.hash.Load()
+	ssGen := ss.generation.Load()
+	ssFolds := ss.folds.Load()
+	meta := ss.bucketKeyMeta.Load()
+	keyOffRecIdx := ss.keyOffRecIdx.Load()
+	kindsLens := ss.kindsLens.Load()
+	v0 := ss.intVals[0].Load()
+	v1 := ss.intVals[1].Load()
+	v2 := ss.intVals[2].Load()
+	v3 := ss.intVals[3].Load()
+	var nw [5]uint64
+	nw[0] = ss.nameWords[0].Load()
+	nw[1] = ss.nameWords[1].Load()
+	nw[2] = ss.nameWords[2].Load()
+	nw[3] = ss.nameWords[3].Load()
+	nw[4] = ss.nameWords[4].Load()
+	if ss.seq.Load() != seq1 {
+		return PointFieldValue{}, false, false
+	}
+	projCount := int(uint8(meta >> 48))
+	flags := uint8(meta >> 56)
+	wherePresent := flags&overlayScalarFlagWherePresent != 0
+	if ssHash != hash ||
+		uint32(keyOffRecIdx>>32) != head ||
+		uint32(meta) != uint32(bucket) ||
+		uint16(meta>>32) != uint16(len(key)) ||
+		ssGen > generation ||
+		projCount != len(projKeys) ||
+		wherePresent != (whereKey != "") ||
+		(flags&overlayScalarFlagHasRaw != 0 && (sc == nil || !sc.KeepRaw)) ||
+		o.folds.Load() != ssFolds {
+		return PointFieldValue{}, false, false
+	}
+	// Verify packed column names exactly (no hash collisions).
+	whereNameLen := int(uint8(kindsLens >> 32))
+	if whereNameLen != len(whereKey) || !matchPackedScalarName(nw, 0, whereKey) {
+		return PointFieldValue{}, false, false
+	}
+	off := whereNameLen
+	for i := 0; i < projCount; i++ {
+		nLen := int(uint8(kindsLens >> uint(32+(i+1)*8)))
+		if nLen != len(projKeys[i]) || !matchPackedScalarName(nw, off, projKeys[i]) {
+			return PointFieldValue{}, false, false
+		}
+		off += nLen
+	}
+	arena := o.arena
+	arenaLen := uint64(len(arena))
+	kOff := uint32(keyOffRecIdx)
+	kLen := uint16(meta >> 32)
+	kEnd := uint64(kOff) + uint64(kLen)
+	if kEnd > arenaLen || !bytes.Equal(arena[kOff:uint32(kEnd)], key) {
+		return PointFieldValue{}, false, false
+	}
+	whereFound := flags&overlayScalarFlagWhereFound != 0
+	if !whereFound {
+		return PointFieldValue{}, false, true
+	}
+	// Compute total bytes needed if any cached field is String/Raw.
+	rawVals := [4]uint64{v0, v1, v2, v3}
+	var kinds [4]PointFieldKind
+	totalCopy := 0
+	if wherePresent {
+		kinds[0] = PointFieldKind(uint8(kindsLens))
+		if kinds[0] == PointFieldString || kinds[0] == PointFieldRaw {
+			s, e := uint32(rawVals[0]), uint32(rawVals[0]>>32)
+			if e < s || uint64(e) > arenaLen || (kinds[0] == PointFieldString && e-s < 2) {
+				return PointFieldValue{}, false, false
+			}
+			totalCopy += int(e - s)
+		}
+	}
+	for i := 0; i < projCount; i++ {
+		k := PointFieldKind(uint8(kindsLens >> uint((i+1)*8)))
+		kinds[i+1] = k
+		if k == PointFieldString || k == PointFieldRaw {
+			s, e := uint32(rawVals[i+1]), uint32(rawVals[i+1]>>32)
+			if e < s || uint64(e) > arenaLen || (k == PointFieldString && e-s < 2) {
+				return PointFieldValue{}, false, false
+			}
+			totalCopy += int(e - s)
+		}
+	}
+	var buf []byte
+	bufOff := 0
+	if totalCopy > 0 {
+		if sc == nil {
+			return PointFieldValue{}, false, false
+		}
+		sb := overlayPointScratchBuffer(sc)
+		if cap(sb.buf) < totalCopy {
+			sb.buf = make([]byte, totalCopy)
+		} else {
+			sb.buf = sb.buf[:totalCopy]
+		}
+		buf = sb.buf
+	}
+	if wherePresent {
+		k := kinds[0]
+		if k == PointFieldString || k == PointFieldRaw {
+			s, e := uint32(rawVals[0]), uint32(rawVals[0]>>32)
+			n := int(e - s)
+			copied := buf[bufOff : bufOff+n]
+			copy(copied, arena[s:e])
+			bufOff += n
+			whereVal = PointFieldValue{Kind: k, Raw: copied}
+			if k == PointFieldString {
+				whereVal.Text = copied[1 : n-1]
+			}
+		} else {
+			whereVal = decodePackedScalarVal(k, flags, overlayScalarFlagBoolShift, rawVals[0])
+		}
+	}
+	for i := 0; i < projCount; i++ {
+		k := kinds[i+1]
+		if k == PointFieldString || k == PointFieldRaw {
+			s, e := uint32(rawVals[i+1]), uint32(rawVals[i+1]>>32)
+			n := int(e - s)
+			copied := buf[bufOff : bufOff+n]
+			copy(copied, arena[s:e])
+			bufOff += n
+			val := PointFieldValue{Kind: k, Raw: copied}
+			if k == PointFieldString {
+				val.Text = copied[1 : n-1]
+			}
+			dst[i] = val
+		} else {
+			dst[i] = decodePackedScalarVal(k, flags, overlayScalarFlagBoolShift+uint(i+1), rawVals[i+1])
+		}
+	}
+	return whereVal, true, true
+}
+
+func (o *primaryUnifiedOverlay) tryStampScalarDelta(
+	bucket storeio.BucketID,
+	hash uint64,
+	key []byte,
+	recGen uint64,
+	head uint32,
+	keyOff uint32,
+	folds uint64,
+	whereKey string,
+	whereVal PointFieldValue,
+	whereFound bool,
+	projKeys []string,
+	vals []PointFieldValue,
+	rawSpans [4]uint64,
+) {
+	if o == nil || head == 0 || recGen == 0 || len(o.scalarSlots) == 0 ||
+		len(projKeys) > primaryUnifiedOverlayScalarMaxProj || len(projKeys) > len(vals) {
+		return
+	}
+	totalNameBytes := len(whereKey)
+	for i := range projKeys {
+		totalNameBytes += len(projKeys[i])
+	}
+	if totalNameBytes > primaryUnifiedOverlayScalarNameBytes {
+		return
+	}
+	if o.folds.Load() != folds || o.heads[hash&(primaryUnifiedOverlayTable-1)].Load() != head {
+		return
+	}
+	var flags uint8
+	if whereKey != "" {
+		flags |= overlayScalarFlagWherePresent
+	}
+	if whereFound {
+		flags |= overlayScalarFlagWhereFound
+	}
+	var kindsLens uint64
+	var intVals [4]uint64
+	if whereFound && whereKey != "" {
+		kindsLens |= uint64(whereVal.Kind)
+		switch whereVal.Kind {
+		case PointFieldString, PointFieldRaw:
+			intVals[0] = rawSpans[0]
+			if whereVal.Kind == PointFieldRaw {
+				flags |= overlayScalarFlagHasRaw
+			}
+		case PointFieldBool:
+			if whereVal.BoolVal {
+				flags |= 1 << overlayScalarFlagBoolShift
+			}
+		default:
+			intVals[0] = uint64(whereVal.IntVal)
+		}
+	}
+	kindsLens |= uint64(len(whereKey)) << 32
+	var nw [5]uint64
+	pos := 0
+	for j := 0; j < len(whereKey); j++ {
+		nw[pos>>3] |= uint64(whereKey[j]) << uint((pos&7)*8)
+		pos++
+	}
+	for i := range projKeys {
+		if whereFound {
+			kindsLens |= uint64(vals[i].Kind) << uint((i+1)*8)
+			switch vals[i].Kind {
+			case PointFieldString, PointFieldRaw:
+				intVals[i+1] = rawSpans[i+1]
+				if vals[i].Kind == PointFieldRaw {
+					flags |= overlayScalarFlagHasRaw
+				}
+			case PointFieldBool:
+				if vals[i].BoolVal {
+					flags |= 1 << (overlayScalarFlagBoolShift + uint(i+1))
+				}
+			default:
+				intVals[i+1] = uint64(vals[i].IntVal)
+			}
+		}
+		kindsLens |= uint64(len(projKeys[i])) << uint(32+(i+1)*8)
+		pk := projKeys[i]
+		for j := 0; j < len(pk); j++ {
+			nw[pos>>3] |= uint64(pk[j]) << uint((pos&7)*8)
+			pos++
+		}
+	}
+	ss := &o.scalarSlots[hash&primaryUnifiedOverlayScalarMask]
+	seq := ss.seq.Load()
+	if seq&1 != 0 || !ss.seq.CompareAndSwap(seq, seq+1) {
+		return
+	}
+	meta := uint64(uint32(bucket)) | uint64(uint16(len(key)))<<32 | uint64(uint8(len(projKeys)))<<48 | uint64(flags)<<56
+	ss.hash.Store(hash)
+	ss.generation.Store(recGen)
+	ss.folds.Store(folds)
+	ss.bucketKeyMeta.Store(meta)
+	ss.keyOffRecIdx.Store(uint64(keyOff) | uint64(head)<<32)
+	ss.kindsLens.Store(kindsLens)
+	ss.intVals[0].Store(intVals[0])
+	ss.intVals[1].Store(intVals[1])
+	ss.intVals[2].Store(intVals[2])
+	ss.intVals[3].Store(intVals[3])
+	ss.nameWords[0].Store(nw[0])
+	ss.nameWords[1].Store(nw[1])
+	ss.nameWords[2].Store(nw[2])
+	ss.nameWords[3].Store(nw[3])
+	ss.nameWords[4].Store(nw[4])
+	ss.seq.Store(seq + 2)
 }
