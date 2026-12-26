@@ -23,6 +23,7 @@ type primaryFoldLane struct {
 	page         []byte
 	rows         *storeio.PrimaryLeafMutationScratch
 	builder      *storeio.UnifiedPrimaryLeafBuilder
+	stripe       storeio.CompactPrimaryStripeView
 	changes      []storeio.CompactPrimaryChange
 	replacements []storeio.CommonPrimaryUnifiedReplacement
 	index        []vibejson.IndexEntry
@@ -189,9 +190,7 @@ func (c *Table) startPrimaryCrew(workers int) (*primaryFoldCrew, error) {
 func (crew *primaryFoldCrew) encode(pending []filePrimaryPendingParent) []primaryFoldSlot {
 	leaves := crew.leaves[:min(len(pending), crew.workers*primaryFoldLeavesPerWorker)]
 	crew.pending = pending[:len(leaves)]
-	crew.each(len(leaves), func(lane *primaryFoldLane, i int) {
-		crew.leaves[i].ok = crew.encodeLeaf(lane, &crew.pending[i], &crew.leaves[i].primaryFoldedLeaf)
-	})
+	crew.each(len(leaves), nil)
 	return leaves
 }
 
@@ -223,7 +222,11 @@ func (crew *primaryFoldCrew) encodeWave(lane *primaryFoldLane) {
 		if i >= crew.count {
 			return
 		}
-		crew.task(lane, i)
+		if crew.task != nil {
+			crew.task(lane, i)
+		} else {
+			crew.leaves[i].ok = crew.encodeLeaf(lane, &crew.pending[i], &crew.leaves[i].primaryFoldedLeaf)
+		}
 	}
 }
 
@@ -239,19 +242,21 @@ func (crew *primaryFoldCrew) encodeLeaf(
 	if storeio.PrimaryLeafClassPayload(lease.Payload()) != storeio.CommonPrimaryLeafCompact {
 		return false
 	}
-	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripePage(
+	var ok bool
+	lane.stripe, ok = storeio.AdmittedCachedCompactPrimaryStripePage(
 		lease.Header(), lease.Page(), c.storeID, pending.leafRoute.Bucket,
 	)
 	if !ok {
 		return false
 	}
+	defer func() { lane.stripe = storeio.CompactPrimaryStripeView{} }()
 	if cap(dst.image) < storeio.CommonPrimaryLeafMaxExtentBytes {
 		dst.image = make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes)
 	}
 	origPage := lane.page
 	lane.page = dst.image[:storeio.CommonPrimaryLeafMaxExtentBytes]
 	leaf, err := c.encodeFoldedPrimaryLeaf(
-		lane, nil, crew.base, crew.visible, pending.volatileRef, lease.Page(), &stripe,
+		lane, nil, crew.base, crew.visible, pending.volatileRef, lease.Page(), &lane.stripe,
 		pending.leafRoute.Bucket, crew.generation,
 	)
 	lane.page = origPage
@@ -284,6 +289,7 @@ func (crew *primaryFoldCrew) finish() {
 	for i := range crew.lanes {
 		lane := &crew.lanes[i]
 		lane.builder.SetTypedDocument(nil)
+		lane.stripe = storeio.CompactPrimaryStripeView{}
 		clear(lane.changes[:cap(lane.changes)])
 		clear(lane.replacements[:cap(lane.replacements)])
 	}
