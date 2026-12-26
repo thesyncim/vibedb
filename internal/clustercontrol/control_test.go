@@ -148,6 +148,49 @@ func TestProfileIsCanonicalAndBounded(t *testing.T) {
 	if _, err := LoadProfile(filepath.Join("relative", "profile.vibejson")); !errors.Is(err, ErrInvalidProfile) {
 		t.Fatalf("relative profile accepted: %v", err)
 	}
+	nonCanonical := filepath.Join(t.TempDir(), "noncanonical.vibejson")
+	if err := os.WriteFile(nonCanonical, append([]byte(`{"address":"127.0.0.1:17400","format":1}`), '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadProfile(nonCanonical); !errors.Is(err, ErrInvalidProfile) {
+		t.Fatalf("non-canonical profile accepted: %v", err)
+	}
+	trailing := filepath.Join(t.TempDir(), "trailing.vibejson")
+	if err := os.WriteFile(trailing, append(append([]byte(nil), raw...), '\n', '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadProfile(trailing); !errors.Is(err, ErrInvalidProfile) {
+		t.Fatalf("trailing-newline profile accepted: %v", err)
+	}
+	if _, err := LoadProfile(filepath.Join(t.TempDir(), "missing.vibejson")); !errors.Is(err, ErrInvalidProfile) {
+		t.Fatalf("missing profile accepted: %v", err)
+	}
+}
+
+func TestNodeDescriptorRoleValidation(t *testing.T) {
+	for name, roles := range map[string][]string{
+		"empty":     {},
+		"blank":     {""},
+		"unsorted":  {"storage", "control"},
+		"duplicate": {"control", "control"},
+		"unknown":   {"control", "router"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := testDescriptor()
+			d.Roles = roles
+			if d.Valid() {
+				t.Fatalf("roles %v unexpectedly valid", roles)
+			}
+		})
+	}
+	d := testDescriptor()
+	if allocs := testing.AllocsPerRun(1000, func() {
+		if !d.Valid() {
+			t.Fatal("valid descriptor rejected")
+		}
+	}); allocs != 0 {
+		t.Fatalf("NodeDescriptor.Valid allocs = %.1f, want 0", allocs)
+	}
 }
 
 func TestNodesResponseRoundTrip(t *testing.T) {

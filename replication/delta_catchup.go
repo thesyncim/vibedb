@@ -133,6 +133,25 @@ func decodeDeltaPatch(payload []byte) (leafOff uint32, patch []byte, err error) 
 	return leafOff, payload[deltaPatchHdrSize:], nil
 }
 
+func (r *DeltaReplica) applyLeafPatch(leafID uint32, payload []byte) error {
+	lid := int(leafID)
+	if lid < 0 || lid >= len(r.leaves) {
+		return ErrCatchupCorrupt
+	}
+	leafOff, patch, err := decodeDeltaPatch(payload)
+	if err != nil {
+		return err
+	}
+	leaf := r.leaves[lid]
+	end := uint64(leafOff) + uint64(len(patch))
+	if end > uint64(len(leaf)) {
+		return ErrCatchupCorrupt
+	}
+	copy(leaf[int(leafOff):int(end)], patch)
+	r.tree.UpdateLeaf(lid, ComputeFingerprint(leaf))
+	return nil
+}
+
 // ApplyDeltaInto validates a raw VDR1 wire record, deduplicates replayed LSNs,
 // patches the target leaf in place, updates the Merkle tree in O(log L), and
 // appends the verbatim VDR1 bytes to disk (zero re-encoding, zero double-write).
@@ -150,21 +169,9 @@ func (r *DeltaReplica) ApplyDeltaInto(wire []byte, appendWAL bool) (applied bool
 		r.hasGap = true
 		return false, n, ErrCatchupOutOfOrder
 	}
-	lid := int(rv.Header.LeafID)
-	if lid < 0 || lid >= len(r.leaves) {
-		return false, n, ErrCatchupCorrupt
-	}
-	leafOff, patch, err := decodeDeltaPatch(rv.Payload)
-	if err != nil {
+	if err := r.applyLeafPatch(rv.Header.LeafID, rv.Payload); err != nil {
 		return false, n, err
 	}
-	leaf := r.leaves[lid]
-	end := uint64(leafOff) + uint64(len(patch))
-	if end > uint64(len(leaf)) {
-		return false, n, ErrCatchupCorrupt
-	}
-	copy(leaf[int(leafOff):int(end)], patch)
-	r.tree.UpdateLeaf(lid, ComputeFingerprint(leaf))
 	if appendWAL {
 		if _, err := r.disk.WriteAt(wire[:n], r.logTail); err != nil {
 			return false, n, err
@@ -344,20 +351,9 @@ func (c *RF3DeltaCluster) RecoverFollowerFromDisk(id uint16, baseline [][]byte) 
 	r.hasGap = false
 
 	res, err := delta.Replay(r.bio, 1, nil, func(rv delta.RecordView) error {
-		lid := int(rv.Header.LeafID)
-		if lid < 0 || lid >= len(r.leaves) {
-			return ErrCatchupCorrupt
+		if err := r.applyLeafPatch(rv.Header.LeafID, rv.Payload); err != nil {
+			return err
 		}
-		leafOff, patch, dErr := decodeDeltaPatch(rv.Payload)
-		if dErr != nil {
-			return dErr
-		}
-		end := uint64(leafOff) + uint64(len(patch))
-		if end > uint64(len(r.leaves[lid])) {
-			return ErrCatchupCorrupt
-		}
-		copy(r.leaves[lid][int(leafOff):int(end)], patch)
-		r.tree.UpdateLeaf(lid, ComputeFingerprint(r.leaves[lid]))
 		r.lastLSN = rv.Header.LSN
 		return nil
 	})

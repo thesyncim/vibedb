@@ -3,11 +3,12 @@ package backupimage
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
+	"math/bits"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 const (
@@ -64,11 +65,7 @@ func normalizeOptions(opts Options) (chunkSize int, chunkShift uint16, err error
 	if opts.ChunkBytes&(opts.ChunkBytes-1) != 0 {
 		return 0, 0, ErrInvalidConfig
 	}
-	shift := uint16(0)
-	for v := opts.ChunkBytes; v > 1; v >>= 1 {
-		shift++
-	}
-	return opts.ChunkBytes, shift, nil
+	return opts.ChunkBytes, uint16(bits.TrailingZeros(uint(opts.ChunkBytes))), nil
 }
 
 // StreamStats summarizes encoded or decoded BKI1 stream bytes and compression.
@@ -402,15 +399,12 @@ func NewStreamWriter(w io.Writer, opts Options) (*StreamWriter, error) {
 	if err != nil {
 		return nil, err
 	}
-	sw := &StreamWriter{
+	return &StreamWriter{
+		w:        w,
 		codec:    codec,
 		rawBuf:   make([]byte, codec.chunkSize),
 		frameBuf: make([]byte, 0, streamHeaderLen+chunkHeaderLen+codec.chunkSize+chunkCRCLen+eofTrailerLen),
-	}
-	if w != nil {
-		sw.w = w
-	}
-	return sw, nil
+	}, nil
 }
 
 // Reset rebinds sw to a new destination writer while retaining all internal buffers.
@@ -572,11 +566,18 @@ func (sr *StreamReader) Reset(r io.Reader) {
 	sr.stickyErr = nil
 }
 
-func (sr *StreamReader) readHeader() error {
-	if _, err := io.ReadFull(sr.r, sr.codec.streamHdrBuf[:]); err != nil {
+func readFullOrTruncated(r io.Reader, dst []byte) error {
+	if _, err := io.ReadFull(r, dst); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return ErrTruncated
 		}
+		return err
+	}
+	return nil
+}
+
+func (sr *StreamReader) readHeader() error {
+	if err := readFullOrTruncated(sr.r, sr.codec.streamHdrBuf[:]); err != nil {
 		return err
 	}
 	chunkSize, expectedRaw, err := sr.codec.parseStreamHeader(sr.codec.streamHdrBuf[:])
@@ -602,20 +603,14 @@ func (sr *StreamReader) nextChunk() error {
 			return err
 		}
 	}
-	if _, err := io.ReadFull(sr.r, sr.codec.trailerBuf[:chunkHeaderLen]); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return ErrTruncated
-		}
+	if err := readFullOrTruncated(sr.r, sr.codec.trailerBuf[:chunkHeaderLen]); err != nil {
 		return err
 	}
 	chdr := sr.codec.hdrBuf
 	copy(chdr[:], sr.codec.trailerBuf[:chunkHeaderLen])
 	rawLen := binary.LittleEndian.Uint32(chdr[0:4])
 	if rawLen == 0 {
-		if _, err := io.ReadFull(sr.r, sr.codec.trailerBuf[chunkHeaderLen:eofTrailerLen]); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				return ErrTruncated
-			}
+		if err := readFullOrTruncated(sr.r, sr.codec.trailerBuf[chunkHeaderLen:eofTrailerLen]); err != nil {
 			return err
 		}
 		if err := sr.codec.verifyEOFTrailer(sr.codec.trailerBuf[:], sr.stats, sr.totalRawCRC); err != nil {
@@ -639,10 +634,7 @@ func (sr *StreamReader) nextChunk() error {
 		return ErrCorrupt
 	}
 	need := int(storedLen) + chunkCRCLen
-	if _, err := io.ReadFull(sr.r, sr.payloadBuf[:need]); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return ErrTruncated
-		}
+	if err := readFullOrTruncated(sr.r, sr.payloadBuf[:need]); err != nil {
 		return err
 	}
 	payload := sr.payloadBuf[:storedLen]

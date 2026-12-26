@@ -547,7 +547,7 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 		}
 		move := makeReplicaMove(*candidate, nodes[candidate.sourceNode], nodes[selected], generation)
 		if sourceBefore, sourceAfter, ok := projectedSource(candidate, nodes[candidate.sourceNode], candidate.sourceNode, &state); ok {
-			if _, targetPressure, targetOK, _ := projectedTarget(*candidate, nodes[selected], selected, &state); targetOK {
+			if targetPressure, targetOK, _ := projectedTarget(*candidate, nodes[selected], selected, &state); targetOK {
 				move.SourcePressurePPM = sourceBefore
 				move.TargetPressurePPM = targetPressure
 				objective := max(sourceAfter, targetPressure)
@@ -1131,9 +1131,12 @@ func chooseTarget(
 	best := -1
 	var firstConstraint PlacementBlocker
 	sawOther := false
+	noteTargetBlocker := func(code, detail string, node *gateway.NodeRecord) PlacementBlocker {
+		return PlacementBlocker{Code: code, Detail: detail, Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
+	}
 	noteConstraint := func(code, detail string, node *gateway.NodeRecord) {
 		if firstConstraint.Code == "" {
-			firstConstraint = PlacementBlocker{Code: code, Detail: detail, Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
+			firstConstraint = noteTargetBlocker(code, detail, node)
 		}
 	}
 	// noteRefusal classifies a target refused before the constraint checks.
@@ -1159,6 +1162,20 @@ func chooseTarget(
 	var firstBlocker PlacementBlocker
 	var firstHardBlocker PlacementBlocker
 	var firstNoImprovement PlacementBlocker
+	noteHard := func(code, detail string, node *gateway.NodeRecord) {
+		b := noteTargetBlocker(code, detail, node)
+		if firstHardBlocker.Code == "" {
+			firstHardBlocker = b
+		}
+		if firstBlocker.Code == "" {
+			firstBlocker = b
+		}
+	}
+	noteFirst := func(b PlacementBlocker) {
+		if firstBlocker.Code == "" {
+			firstBlocker = b
+		}
+	}
 	sourceNode := candidate.sourceNode
 	sourceCurrent, sourceAfter, sourceOK := projectedSource(
 		candidate, nodes[sourceNode], sourceNode, state,
@@ -1181,38 +1198,28 @@ func chooseTarget(
 		if state.budgets[target].invalidTarget {
 			blocker := state.invalidTargets[target]
 			noteRefusal(target)
-			if firstBlocker.Code == "" {
-				firstBlocker = blocker
-				firstBlocker.TargetNode = node.NodeID
-			}
+			blocker.TargetNode = node.NodeID
+			noteFirst(blocker)
 			continue
 		}
 		if _, duplicate := state.groupTargets[groupNodeKey{group: candidate.route.Group, node: target}]; duplicate {
 			noteRefusal(target)
-			if firstBlocker.Code == "" {
-				firstBlocker = PlacementBlocker{Code: BlockerConcurrentGroup, Detail: "target already selected for this group"}
-			}
+			noteFirst(PlacementBlocker{Code: BlockerConcurrentGroup, Detail: "target already selected for this group"})
 			continue
 		}
 		if policy.MaxMovesPerTarget != 0 && state.budgets[target].targetMoves >= uint32(policy.MaxMovesPerTarget) {
 			noteRefusal(target)
-			if firstBlocker.Code == "" {
-				firstBlocker = PlacementBlocker{Code: BlockerConcurrency, Detail: "target move concurrency limit reached", Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
-			}
+			noteFirst(noteTargetBlocker(BlockerConcurrency, "target move concurrency limit reached", node))
 			continue
 		}
 		if node.ActiveReceives > node.MaxReceives || uint64(node.ActiveReceives)+uint64(state.budgets[target].targetMoves) >= uint64(node.MaxReceives) {
 			noteRefusal(target)
-			if firstBlocker.Code == "" {
-				firstBlocker = PlacementBlocker{Code: BlockerConcurrency, Detail: "target receive slots are exhausted", Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
-			}
+			noteFirst(noteTargetBlocker(BlockerConcurrency, "target receive slots are exhausted", node))
 			continue
 		}
 		if memberOnRoute(candidate.route, node.NodeID) {
 			noteConstraint(BlockerExistingMember, "target physical node already hosts this group", node)
-			if firstBlocker.Code == "" {
-				firstBlocker = PlacementBlocker{Code: BlockerExistingMember, Detail: "target physical node already hosts this group", Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
-			}
+			noteFirst(noteTargetBlocker(BlockerExistingMember, "target physical node already hosts this group", node))
 			continue
 		}
 		if policy.DistinctFailureDomains {
@@ -1223,26 +1230,19 @@ func chooseTarget(
 				} else {
 					noteConstraint(BlockerFailureDomain, "target failure domain is already used by another replica", node)
 				}
-				if firstBlocker.Code == "" {
-					code := BlockerFailureDomain
-					detail := "target failure domain is already used by another replica"
-					if stale {
-						code, detail = BlockerStaleIncarnation, "another route replica has no matching current node identity"
-					}
-					firstBlocker = PlacementBlocker{Code: code, Detail: detail, Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
+				code := BlockerFailureDomain
+				detail := "target failure domain is already used by another replica"
+				if stale {
+					code, detail = BlockerStaleIncarnation, "another route replica has no matching current node identity"
 				}
+				noteFirst(noteTargetBlocker(code, detail, node))
 				continue
 			}
 		}
-		projected, targetPressure, ok, reason := projectedTarget(*candidate, *node, target, state)
+		targetPressure, ok, reason := projectedTarget(*candidate, *node, target, state)
 		if !ok {
 			sawOther = true
-			if firstHardBlocker.Code == "" {
-				firstHardBlocker = PlacementBlocker{Code: reason, Detail: "target projected usage violates a hard capacity or migration bound", Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
-			}
-			if firstBlocker.Code == "" {
-				firstBlocker = PlacementBlocker{Code: reason, Detail: "target projected usage violates a hard capacity or migration bound", Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
-			}
+			noteHard(reason, "target projected usage violates a hard capacity or migration bound", node)
 			continue
 		}
 		objective := max(sourceAfter, targetPressure)
@@ -1252,7 +1252,7 @@ func chooseTarget(
 			threshold := max(request.HysteresisPPM, policy.MinImprovementPPM)
 			if !strictImprovement(before, objective, threshold) {
 				if firstNoImprovement.Code == "" {
-					firstNoImprovement = PlacementBlocker{Code: BlockerNoImprovement, Detail: "normalized capacity objective does not improve beyond hysteresis", Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
+					firstNoImprovement = noteTargetBlocker(BlockerNoImprovement, "normalized capacity objective does not improve beyond hysteresis", node)
 				}
 				continue
 			}
@@ -1261,12 +1261,7 @@ func chooseTarget(
 		// requirement, but every admission obeys the configured target bound.
 		if policy.MaxProjectedPressurePPM != 0 && targetPressure > policy.MaxProjectedPressurePPM {
 			sawOther = true
-			if firstHardBlocker.Code == "" {
-				firstHardBlocker = PlacementBlocker{Code: BlockerTargetPressure, Detail: "projected target pressure exceeds policy", Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
-			}
-			if firstBlocker.Code == "" {
-				firstBlocker = PlacementBlocker{Code: BlockerTargetPressure, Detail: "projected target pressure exceeds policy", Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
-			}
+			noteHard(BlockerTargetPressure, "projected target pressure exceeds policy", node)
 			continue
 		}
 		if best < 0 || objective < bestObjective || objective == bestObjective &&
@@ -1274,7 +1269,6 @@ func chooseTarget(
 				(state.budgets[target].targetMoves < bestReceives || state.budgets[target].targetMoves == bestReceives && bytes.Compare(node.NodeID[:], nodes[best].NodeID[:]) < 0)) {
 			best, bestObjective, bestPressure, bestReceives = target, objective, targetPressure, state.budgets[target].targetMoves
 		}
-		_ = projected
 	}
 	if best >= 0 {
 		return best, PlacementBlocker{}, PlacementBlocker{}
@@ -1307,39 +1301,39 @@ func projectedSource(candidate *placementCandidate, node gateway.NodeRecord, ind
 	return pressure(node.Capacity, base), pressure(node.Capacity, after), true
 }
 
-func projectedTarget(candidate placementCandidate, node gateway.NodeRecord, index int, state *placementState) (autosplit.CapacityVector, uint64, bool, string) {
+func projectedTarget(candidate placementCandidate, node gateway.NodeRecord, index int, state *placementState) (uint64, bool, string) {
 	// A target copy is admitted against transient physical usage. A source
 	// release is credited only after that move retires, so two simultaneous
 	// copies cannot use the same bytes twice.
 	base, ok := projectedBase(node, index, state, false)
 	if !ok {
-		return autosplit.CapacityVector{}, 0, false, BlockerOverflow
+		return 0, false, BlockerOverflow
 	}
 	projected := base
 	for resource := range autosplit.ResourceCount {
 		if candidate.demand[resource] > math.MaxUint64-projected[resource] {
-			return autosplit.CapacityVector{}, 0, false, BlockerOverflow
+			return 0, false, BlockerOverflow
 		}
 		projected[resource] += candidate.demand[resource]
 		if node.Capacity[resource] == 0 && projected[resource] != 0 ||
 			node.Capacity[resource] != 0 && projected[resource] > node.Capacity[resource] {
-			return autosplit.CapacityVector{}, 0, false, BlockerTargetCapacity
+			return 0, false, BlockerTargetCapacity
 		}
 	}
 	migration := node.MigrationUsed
 	reservation := state.budgets[index].migration
 	if migration > math.MaxUint64-reservation {
-		return autosplit.CapacityVector{}, 0, false, BlockerOverflow
+		return 0, false, BlockerOverflow
 	}
 	migration += reservation
 	if candidate.migrationBytes > math.MaxUint64-migration {
-		return autosplit.CapacityVector{}, 0, false, BlockerOverflow
+		return 0, false, BlockerOverflow
 	}
 	migration += candidate.migrationBytes
 	if node.MigrationCapacity == 0 && migration != 0 || node.MigrationCapacity != 0 && migration > node.MigrationCapacity {
-		return autosplit.CapacityVector{}, 0, false, BlockerMigrationCapacity
+		return 0, false, BlockerMigrationCapacity
 	}
-	return projected, pressure(node.Capacity, projected), true, ""
+	return pressure(node.Capacity, projected), true, ""
 }
 
 func projectedBase(node gateway.NodeRecord, index int, state *placementState, creditRelease bool) (autosplit.CapacityVector, bool) {
@@ -1415,11 +1409,12 @@ func targetDomainAvailable(route gateway.ReplicatedRoute, ordinal uint8, target 
 func reserveInFlight(state *placementState, target int, node gateway.NodeRecord, demand autosplit.CapacityVector, migrationBytes uint64) (bool, string) {
 	reserved := state.budgets[target].reserved
 	for resource := range autosplit.ResourceCount {
-		if demand[resource] > math.MaxUint64-reserved[resource] {
+		if demand[resource] > math.MaxUint64-reserved[resource] ||
+			reserved[resource] > math.MaxUint64-node.Used[resource] {
 			return false, BlockerOverflow
 		}
 		projected := node.Used[resource] + reserved[resource]
-		if projected < node.Used[resource] || demand[resource] > math.MaxUint64-projected {
+		if demand[resource] > math.MaxUint64-projected {
 			return false, BlockerOverflow
 		}
 		projected += demand[resource]
@@ -1608,26 +1603,19 @@ func addBlocker(plan *PlacementPlan, blocker PlacementBlocker) {
 }
 
 func compareGroups(left, right raftmember.GroupKey) int {
-	for _, pair := range [][2][]byte{
-		{left.ClusterID[:], right.ClusterID[:]},
-		{left.ClusterIncarnation[:], right.ClusterIncarnation[:]},
-	} {
-		if order := bytes.Compare(pair[0], pair[1]); order != 0 {
-			return order
-		}
+	if order := bytes.Compare(left.ClusterID[:], right.ClusterID[:]); order != 0 {
+		return order
+	}
+	if order := bytes.Compare(left.ClusterIncarnation[:], right.ClusterIncarnation[:]); order != 0 {
+		return order
 	}
 	if order := cmp.Compare(left.TopologyRecoveryEpoch, right.TopologyRecoveryEpoch); order != 0 {
 		return order
 	}
-	for _, pair := range [][2][]byte{
-		{left.ShardIncarnation[:], right.ShardIncarnation[:]},
-		{left.GroupID[:], right.GroupID[:]},
-	} {
-		if order := bytes.Compare(pair[0], pair[1]); order != 0 {
-			return order
-		}
+	if order := bytes.Compare(left.ShardIncarnation[:], right.ShardIncarnation[:]); order != 0 {
+		return order
 	}
-	return 0
+	return bytes.Compare(left.GroupID[:], right.GroupID[:])
 }
 
 func validGroup(group raftmember.GroupKey) bool {
@@ -1652,11 +1640,4 @@ func zeroCapacityVector(vector autosplit.CapacityVector) bool {
 		}
 	}
 	return true
-}
-
-func min(left, right int) int {
-	if left < right {
-		return left
-	}
-	return right
 }
