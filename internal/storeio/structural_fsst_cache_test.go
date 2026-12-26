@@ -173,3 +173,43 @@ func BenchmarkStructuralFSSTAppendAdmitted(b *testing.B) {
 		}
 	})
 }
+
+// A row whose table was not read lately costs what any other row does.
+func BenchmarkFSSTRowOfManyTables(b *testing.B) {
+	for _, tables := range []int{1, 16, 1000} {
+		b.Run(fmt.Sprint(tables), func(b *testing.B) {
+			var encoded [][]byte
+			for i := range tables {
+				enc, _ := buildTestFSSTEncoded(b, fmt.Sprintf("table-%d", i*7919), 128)
+				encoded = append(encoded, enc)
+			}
+			dst := make([]byte, 0, 256)
+			b.ReportAllocs()
+			at := 0
+			for b.Loop() {
+				at++
+				out, _, ok := appendStructuralFSSTQuotedAdmitted(dst[:0], encoded[at%tables], at%128)
+				if !ok || len(out) == 0 {
+					b.Fatal("row not decoded")
+				}
+			}
+		})
+	}
+}
+
+// A damaged table gives a wrong row or none, and never reads past its bytes.
+func TestFSSTRowOfCorruptTables(t *testing.T) {
+	enc, rows := buildTestFSSTEncoded(t, "alpha", 128)
+	corrupt := bytes.Clone(enc)
+	for at := structuralHdrLen; at < len(enc); at++ {
+		for _, value := range []byte{0, 1, 8, 9, 0x7f, 0x80, 0xff, enc[at]} {
+			corrupt[at] = value
+			for _, row := range []int{0, 64, len(rows) - 1} {
+				got, handled, ok := appendStructuralFSSTQuotedAdmitted(nil, corrupt[:len(corrupt):len(corrupt)], row)
+				if !handled || value == enc[at] && (!ok || string(got) != `"`+string(rows[row])+`"`) {
+					t.Fatalf("byte %d = %d, row %d: %q %v %v", at, value, row, got, handled, ok)
+				}
+			}
+		}
+	}
+}

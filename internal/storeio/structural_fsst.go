@@ -814,9 +814,9 @@ func lookupOrCacheFSSTDecoder(body []byte, rowCount int) (dec *fsstCachedDecoder
 }
 
 // appendStructuralFSSTQuotedAdmitted decodes one row of an admitted
-// StructuralFSST column directly into dst wrapped in double quotes using the
-// lock-free content-verified FSST symbol-table cache, avoiding per-row
-// StructuralColumn stack reset and symbol-table reparsing.
+// StructuralFSST column directly into dst wrapped in double quotes. It finds
+// each symbol in the serialized table by the sum of the lengths before it, which
+// takes less time than looking the parsed table up and keeps nothing.
 func appendStructuralFSSTQuotedAdmitted(dst, src []byte, row int) (out []byte, handled bool, ok bool) {
 	if len(src) < structuralHdrLen ||
 		src[0] != structuralMagic0 || src[1] != structuralMagic1 ||
@@ -825,24 +825,96 @@ func appendStructuralFSSTQuotedAdmitted(dst, src []byte, row int) (out []byte, h
 		return dst, false, false
 	}
 	rowCount := int(binary.LittleEndian.Uint32(src[4:8]))
-	if rowCount > structuralMaxRows || row < 0 || row >= rowCount {
+	if rowCount > structuralMaxRows || row < 0 || row >= rowCount || len(src) == structuralHdrLen {
 		return dst, true, false
 	}
-	var tmp fsstCachedDecoder
-	dec, offsets, data, cachedOK, err := lookupOrCacheFSSTDecoderInto(src[structuralHdrLen:], rowCount, &tmp)
-	if !cachedOK {
-		return dst, false, false
+	body := src[structuralHdrLen:]
+	var table fsstSpans
+	symbols := int(body[0])
+	if symbols > fsstMaxSymbols || len(body) < 1+symbols {
+		return dst, true, false
 	}
+	size, ok := table.sum(body[1 : 1+symbols])
+	header := 1 + symbols + size
+	if !ok || len(body) < header {
+		return dst, true, false
+	}
+	offsets, data, err := parseRawOffsets(body[header:], rowCount)
 	if err != nil {
 		return dst, true, false
 	}
-	s, e, err := offsets.rowSpan(row, len(data))
+	start, end, err := offsets.rowSpan(row, len(data))
 	if err != nil {
 		return dst, true, false
 	}
-	dst = append(dst, '"')
-	dst = fsstDecodeWithTables(dst, data[s:e], &dec.syms, &dec.lens)
-	return append(dst, '"'), true, true
+	out, ok = table.appendRow(append(dst, '"'), data[start:end], body[1+symbols:header], symbols)
+	if !ok {
+		return dst, true, false
+	}
+	return append(out, '"'), true, true
+}
+
+// fsstSpans finds the symbols of a serialized table: eight lengths to a word,
+// and the bytes of the symbols before each word.
+type fsstSpans struct {
+	lens   [(fsstMaxSymbols + 7) / 8]uint64
+	before [(fsstMaxSymbols + 7) / 8]uint16
+}
+
+const fsstEachByte = 0x0101010101010101
+
+// sum reads the lengths of a table. ok is false when one isn't from 1 to 8.
+func (t *fsstSpans) sum(lens []byte) (size int, ok bool) {
+	var bad uint64
+	for block := 0; len(lens) != 0; block++ {
+		var word, checked uint64
+		if len(lens) >= 8 {
+			word = binary.LittleEndian.Uint64(lens)
+			checked, lens = word, lens[8:]
+		} else {
+			word = loadUpTo8(lens)
+			checked, lens = word|uint64(fsstEachByte)<<(8*len(lens)), nil
+		}
+		bad |= checked | (checked - fsstEachByte) | (checked + 0x77*fsstEachByte)
+		t.lens[block], t.before[block] = word, uint16(size)
+		size += int(word * fsstEachByte >> 56)
+	}
+	return size, bad&(0x80*fsstEachByte) == 0
+}
+
+// appendRow appends the decoded codes of one row.
+func (t *fsstSpans) appendRow(dst, codes, symbols []byte, count int) ([]byte, bool) {
+	pos := len(dst)
+	buf := slices.Grow(dst, 3*len(codes)+8)
+	buf = buf[:cap(buf)]
+	for i := 0; i < len(codes); i++ {
+		if len(buf)-pos < 8 {
+			buf = slices.Grow(buf[:pos], 8*(len(codes)-i)+8)
+			buf = buf[:cap(buf)]
+		}
+		code := int(codes[i])
+		if code == fsstEscapeCode {
+			if i++; i == len(codes) {
+				return dst, false
+			}
+			buf[pos] = codes[i]
+			pos++
+			continue
+		}
+		if code >= count {
+			return dst, false
+		}
+		word, shift := t.lens[code>>3], uint(code&7)*8
+		at := int(t.before[code>>3]) + int((word&(1<<shift-1))*fsstEachByte>>56)
+		length := int(word >> shift & 0xff)
+		if at+8 <= len(symbols) {
+			binary.LittleEndian.PutUint64(buf[pos:], binary.LittleEndian.Uint64(symbols[at:]))
+		} else {
+			binary.LittleEndian.PutUint64(buf[pos:], loadUpTo8(symbols[at:at+length]))
+		}
+		pos += length
+	}
+	return buf[:pos], true
 }
 
 // --- FSST Encoder & Trainer (bounded 5-generation greedy optimizer) ---
