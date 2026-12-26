@@ -779,13 +779,14 @@ func EligibleForARM64F64NEON(vp *VerifiedProgram) bool {
 	if p.Sink != SinkSumF64 && p.Sink != SinkCount {
 		return false
 	}
-	if len(p.Nodes) > 5 {
+	if len(p.Nodes) > 6 {
 		return false
 	}
 	for _, n := range p.Nodes {
 		switch n.Op {
 		case OpF64ColRef, OpF64Const, OpF64Add, OpF64Sub, OpF64Mul, OpF64Div,
-			OpF64Neg, OpF64Abs, OpF64Eq, OpF64Gt, OpF64Ge, OpAnd, OpOr:
+			OpF64Neg, OpF64Abs, OpF64Eq, OpF64Ne, OpF64Lt, OpF64Le, OpF64Gt, OpF64Ge,
+			OpAnd, OpOr, OpNot:
 		default:
 			return false
 		}
@@ -859,14 +860,23 @@ func EmitARM64F64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.neonFabs2D(vd, uint32(n.A))
 		case OpF64Eq:
 			a.neonFcmeq2D(vd, uint32(n.A), uint32(n.B))
+		case OpF64Ne:
+			a.neonFcmeq2D(vd, uint32(n.A), uint32(n.B))
+			a.neonNot16B(vd, vd)
 		case OpF64Gt:
 			a.neonFcmgt2D(vd, uint32(n.A), uint32(n.B))
+		case OpF64Lt:
+			a.neonFcmgt2D(vd, uint32(n.B), uint32(n.A))
 		case OpF64Ge:
 			a.neonFcmge2D(vd, uint32(n.A), uint32(n.B))
+		case OpF64Le:
+			a.neonFcmge2D(vd, uint32(n.B), uint32(n.A))
 		case OpAnd:
 			a.neonAnd16B(vd, uint32(n.A), uint32(n.B))
 		case OpOr:
 			a.neonOrr16B(vd, uint32(n.A), uint32(n.B))
+		case OpNot:
+			a.neonNot16B(vd, uint32(n.A))
 		}
 	}
 
@@ -875,8 +885,13 @@ func EmitARM64F64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		a.neonSub2D(vCnt, vCnt, vf)
 		if p.Sink == SinkSumF64 {
 			// Masked accumulate: only add lanes passing filter (avoids Inf/NaN from filtered-out rows!).
-			a.neonAnd16B(vScr, vf, uint32(p.ValueNode))
-			a.neonFadd2D(vSum, vSum, vScr)
+			// vf is dead after vCnt -= vf; safe to reuse when len(nodes) == 6.
+			scr := vScr
+			if len(nodes) > 5 {
+				scr = vf
+			}
+			a.neonAnd16B(scr, vf, uint32(p.ValueNode))
+			a.neonFadd2D(vSum, vSum, scr)
 		}
 	} else {
 		a.addImm(regCnt, regCnt, 2)
@@ -938,14 +953,22 @@ func EmitARM64F64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
 				a.fdivD(0, 0, 1)
 			}
 			a.fmovDtoX(rd, 0)
-		case OpF64Eq, OpF64Gt, OpF64Ge:
+		case OpF64Eq, OpF64Ne, OpF64Lt, OpF64Le, OpF64Gt, OpF64Ge:
 			a.fmovXtoD(0, uint32(8+n.A))
 			a.fmovXtoD(1, uint32(8+n.B))
 			a.fcmpD(0, 1)
+			// Use MI for < and LS for <= so NaN comparisons evaluate to FALSE (matching IEEE-754).
 			cond := a64CondEQ
-			if n.Op == OpF64Gt {
+			switch n.Op {
+			case OpF64Ne:
+				cond = a64CondNE
+			case OpF64Lt:
+				cond = a64CondMI
+			case OpF64Le:
+				cond = a64CondLS
+			case OpF64Gt:
 				cond = a64CondGT
-			} else if n.Op == OpF64Ge {
+			case OpF64Ge:
 				cond = a64CondGE
 			}
 			a.cset(rd, cond)
@@ -954,6 +977,9 @@ func EmitARM64F64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.and(rd, uint32(8+n.A), uint32(8+n.B))
 		case OpOr:
 			a.orr(rd, uint32(8+n.A), uint32(8+n.B))
+		case OpNot:
+			a.movN(a64TmpA, 0, 0)
+			a.eor(rd, uint32(8+n.A), a64TmpA)
 		}
 	}
 	if p.FilterNode >= 0 {

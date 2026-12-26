@@ -118,7 +118,7 @@ func emitARM64HashFast(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		rVal    uint32 = 7
 		rGrpCol uint32 = 8
 		rCap    uint32 = 9
-		rMask   uint32 = 10
+		rOutCnt uint32 = 10
 		rKeys   uint32 = 11
 		rSums   uint32 = 12
 		rCnts   uint32 = 13
@@ -131,8 +131,7 @@ func emitARM64HashFast(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	earlyRet := a.pos()
 	a.cbz(a64Count, 0)
 	a.ldrOff(rCap, a64Args, offHashCap)
-	a.movZ(a64TmpA, 1, 0)
-	a.sub(rMask, rCap, a64TmpA)
+	a.ldrOff(rOutCnt, a64Args, offOutCount)
 	a.ldrOff(rKeys, a64Args, offHashKeysPtr)
 	a.ldrOff(rSums, a64Args, offHashSumsPtr)
 	a.ldrOff(rCnts, a64Args, offHashCountsPtr)
@@ -141,12 +140,16 @@ func emitARM64HashFast(vp *VerifiedProgram) ([]uint32, []byte, error) {
 
 	loopHead := a.pos()
 	a.ldrIdx8(rKey, rGrpCol, a64Row)
-	a.ldrOff(a64TmpC, a64Args, offCols+vc*8)
-	a.ldrIdx8(rVal, a64TmpC, a64Row)
-	a.ldrOff(a64TmpC, a64Args, offOutCount)
+	if vc == gc {
+		a.orr(rVal, a64XZR, rKey)
+	} else {
+		a.ldrOff(a64TmpC, a64Args, offCols+vc*8)
+		a.ldrIdx8(rVal, a64TmpC, a64Row)
+	}
 
 	emitARM64SplitMix64(&a, rSlot, rKey, a64TmpA, a64TmpB)
-	a.and(rSlot, rSlot, rMask)
+	a.subImm(a64TmpC, rCap, 1) // rMask = rCap - 1 in parallel; frees X10 for rOutCnt!
+	a.and(rSlot, rSlot, a64TmpC)
 	a.movZ(rStep, 0, 0)
 
 	probeHead := a.pos()
@@ -158,7 +161,7 @@ func emitARM64HashFast(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	matchBranch := a.pos()
 	a.bCond(a64CondEQ, 0)
 	a.addImm(rSlot, rSlot, 1)
-	a.and(rSlot, rSlot, rMask)
+	a.and(rSlot, rSlot, a64TmpC)
 	a.addImm(rStep, rStep, 1)
 	a.cmp(rStep, rCap)
 	a.bCond(a64CondCC, probeHead-a.pos())
@@ -173,8 +176,7 @@ func emitARM64HashFast(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	a.strIdx8(rVal, rSums, rSlot)
 	a.movZ(a64TmpA, 1, 0)
 	a.strIdx8(a64TmpA, rCnts, rSlot)
-	a.addImm(a64TmpC, a64TmpC, 1)
-	a.strOff(a64TmpC, a64Args, offOutCount)
+	a.addImm(rOutCnt, rOutCnt, 1)
 	jmpDone2 := a.pos()
 	a.b(0)
 
@@ -184,8 +186,7 @@ func emitARM64HashFast(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	a.strIdx8(a64TmpB, rSums, rSlot)
 	a.addImm(a64TmpA, a64TmpA, 1)
 	a.strIdx8(a64TmpA, rCnts, rSlot)
-	a.addImm(a64TmpC, a64TmpC, 1)
-	a.strOff(a64TmpC, a64Args, offOutCount)
+	a.addImm(rOutCnt, rOutCnt, 1)
 
 	done := a.pos()
 	a.patch(jmpDone1, 0x14000000|(uint32(done-jmpDone1)&0x03FFFFFF))
@@ -195,6 +196,7 @@ func emitARM64HashFast(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	a.cmp(a64Row, a64Count)
 	a.bCond(a64CondLT, loopHead-a.pos())
 
+	a.strOff(rOutCnt, a64Args, offOutCount)
 	a.patchCBZ(earlyRet, a64Count, a.pos())
 	a.emit(a64RET)
 	return finalizeARM64Hash(a.words)
@@ -682,6 +684,11 @@ func VerifyARM64HashCode(words []uint32) error {
 			} else {
 				e.clobMask = 1 << rd
 			}
+		case (w & 0xFFC00000) == 0xD1000000: // SUB Xd, Xn, #imm12
+			if err := checkDst(pc, rd, false); err != nil {
+				return err
+			}
+			e.clobMask = 1 << rd
 		case (w & 0xFFE0FC00) == 0x8B000000:
 			if err := checkDst(pc, rd, false); err != nil {
 				return err

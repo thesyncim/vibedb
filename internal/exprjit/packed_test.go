@@ -156,8 +156,9 @@ func runARM64PackedEmu(words []uint32, m *packedEmuMem) error {
 			if err := m.writeU32(getX(rn)+(getX(rm)<<2), uint32(getX(rd))); err != nil {
 				return err
 			}
-		case (w & 0xFFC00000) == 0x3DC00000: // LDR Qd
-			bs, err := m.readBytes(getX(rn), 16)
+		case (w & 0xFFC00000) == 0x3DC00000: // LDR Qd, [Xn, #uimm*16]
+			off := uint64(((w >> 10) & 0xFFF) << 4)
+			bs, err := m.readBytes(getX(rn)+off, 16)
 			if err != nil {
 				return err
 			}
@@ -175,6 +176,16 @@ func runARM64PackedEmu(words []uint32, m *packedEmuMem) error {
 		case (w & 0xFFE0FC00) == 0x6E201C00: // EOR.16B
 			for i := range 16 {
 				v[rd][i] = v[rn][i] ^ v[rm][i]
+			}
+		case (w & 0xFFE0FC00) == 0x4E208400: // ADD.16B
+			for i := range 16 {
+				v[rd][i] = v[rn][i] + v[rm][i]
+			}
+		case (w & 0xFFE0FC00) == 0x4E608400: // ADD.8H
+			for i := range 8 {
+				a := binary.LittleEndian.Uint16(v[rn][i*2:])
+				b := binary.LittleEndian.Uint16(v[rm][i*2:])
+				binary.LittleEndian.PutUint16(v[rd][i*2:], a+b)
 			}
 		case (w & 0xFFE0FC00) == 0x6E208400: // SUB.16B
 			for i := range 16 {

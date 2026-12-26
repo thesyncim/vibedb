@@ -526,6 +526,51 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 					v[rd][l] = 0
 				}
 			}
+		case (w & 0xFFE0FC00) == 0x4EE03C00: // CMGE.2D
+			if err := checkV(rd | rn | rm); err != nil {
+				return err
+			}
+			for l := range 2 {
+				if int64(v[rn][l]) >= int64(v[rm][l]) {
+					v[rd][l] = ^uint64(0)
+				} else {
+					v[rd][l] = 0
+				}
+			}
+		case (w & 0xFFE0FC00) == 0x6EE03C00: // CMHS.2D
+			if err := checkV(rd | rn | rm); err != nil {
+				return err
+			}
+			for l := range 2 {
+				if v[rn][l] >= v[rm][l] {
+					v[rd][l] = ^uint64(0)
+				} else {
+					v[rd][l] = 0
+				}
+			}
+		case (w & 0xFFFFFC00) == 0x6E205800: // NOT.16B
+			if err := checkV(rd | rn); err != nil {
+				return err
+			}
+			v[rd][0] = ^v[rn][0]
+			v[rd][1] = ^v[rn][1]
+		case (w & 0xFFFFFC00) == 0x6EE0B800: // NEG.2D
+			if err := checkV(rd | rn); err != nil {
+				return err
+			}
+			v[rd][0] = uint64(-int64(v[rn][0]))
+			v[rd][1] = uint64(-int64(v[rn][1]))
+		case (w & 0xFFFFFC00) == 0x4EE0B800: // ABS.2D
+			if err := checkV(rd | rn); err != nil {
+				return err
+			}
+			for l := range 2 {
+				sv := int64(v[rn][l])
+				if sv < 0 {
+					sv = -sv
+				}
+				v[rd][l] = uint64(sv)
+			}
 		case (w & 0xFFE0FC00) == 0x4E201C00: // AND.16B
 			if err := checkV(rd | rn | rm); err != nil {
 				return err

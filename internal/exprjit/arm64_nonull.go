@@ -149,10 +149,17 @@ type noNullPlan struct {
 
 	// Optional hoisted bitset slot (ptr, bits) registers for short-circuit probing.
 	cp             *conjunctPlan
+	fusedKind      []uint8 // 0=none, 1=cmp, 2=between, 3=inBitset64 (single-use conjunct leaf)
+	fusedSkip      []bool  // true for fused conjunct leaf nodes (no GPR allocated, skipped in emitNode)
 	slotPtrReg     [MaxBitsets]int8
 	slotBitsReg    [MaxBitsets]int8
 	singlePtrReg   int8
 	singleBitsReg  int8
+	mixC1Reg       int8 // hoisted splitMix64C1 when OpHashMix64 is present
+	mixC2Reg       int8 // hoisted splitMix64C2 when OpHashMix64 is present
+	divMagicReg    int8 // hoisted magic multiplier for single OpDivConst/OpModConst
+	divMagicVal    int64
+	divMagicActive bool
 	emitOrder      []int
 	lastUseEmitPos []int
 	valBase        uint32
@@ -183,7 +190,7 @@ func (pl *noNullPlan) tryAlloc(nextReg uint32) int {
 	if pl.cp != nil {
 		for pos, i := range pl.emitOrder {
 			pl.loc[i] = -1
-			if pl.isConst[i] {
+			if pl.isConst[i] || (len(pl.fusedSkip) > i && pl.fusedSkip[i]) {
 				continue
 			}
 			n := nodes[i]
@@ -263,6 +270,9 @@ func buildNoNullPlan(p *Program) (noNullPlan, int) {
 		lastUse:       make([]int, len(nodes)),
 		singlePtrReg:  -1,
 		singleBitsReg: -1,
+		mixC1Reg:      -1,
+		mixC2Reg:      -1,
+		divMagicReg:   -1,
 		cp:            buildConjunctPlan(p),
 	}
 	for s := range MaxBitsets {
@@ -301,7 +311,7 @@ func buildNoNullPlan(p *Program) (noNullPlan, int) {
 		if p.FilterNode >= 0 {
 			mark(p.FilterNode)
 		}
-		if p.ValueNode >= 0 && (p.Sink == SinkSumI64 || p.Sink == SinkMinMaxSumCount || p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) {
+		if p.ValueNode >= 0 && (p.Sink == SinkSumI64 || p.Sink == SinkMinMaxSumCount || p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount || p.Sink == SinkProjectI64) {
 			mark(p.ValueNode)
 		}
 		if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) && p.GroupCol >= 0 {
@@ -331,6 +341,12 @@ func buildNoNullPlan(p *Program) (noNullPlan, int) {
 		pl.regOutCount = take()
 		pl.regOutIdx = take()
 		pl.regRowBase = take()
+	case SinkProjectI64:
+		pl.regOutCount = take()
+		pl.regOutIdx = take()
+	case SinkFilterBitmask:
+		pl.regOutCount = take()
+		pl.regOutIdx = take()
 	case SinkGroupCodeSum, SinkGroupMinMaxSumCount:
 		pl.regGSum = take()
 		pl.regGCnt = take()
@@ -339,6 +355,29 @@ func buildNoNullPlan(p *Program) (noNullPlan, int) {
 	}
 
 	if pl.cp != nil {
+		// Identify single-use comparison, OpBetween, and OpInBitset64 conjunct leaves
+		// so we fuse them directly into CMP/SUB+B.invCond without allocating a GPR or
+		// emitting CSET/CBZ.
+		pl.fusedKind = make([]uint8, len(pl.cp.conjuncts))
+		pl.fusedSkip = make([]bool, len(nodes))
+		for k, ct := range pl.cp.conjuncts {
+			if ct.bitset || ct.node < 0 || ct.node >= len(nodes) || pl.cp.refCount[ct.node] != 1 {
+				continue
+			}
+			op := nodes[ct.node].Op
+			switch op {
+			case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
+				pl.fusedKind[k] = 1
+				pl.fusedSkip[ct.node] = true
+			case OpBetween:
+				pl.fusedKind[k] = 2
+				pl.fusedSkip[ct.node] = true
+			case OpInBitset64:
+				pl.fusedKind[k] = 3
+				pl.fusedSkip[ct.node] = true
+			}
+		}
+
 		// Build exact emission order and last-use positions in phase order so
 		// linear-scan recycling is strictly sound across short-circuit phases.
 		pl.lastUseEmitPos = make([]int, len(nodes))
@@ -348,7 +387,7 @@ func buildNoNullPlan(p *Program) (noNullPlan, int) {
 		phaseEnd := make([]int, len(pl.cp.sched))
 		for ph, list := range pl.cp.sched {
 			for _, i := range list {
-				if pl.isConst[i] {
+				if pl.isConst[i] || pl.fusedSkip[i] {
 					continue
 				}
 				pl.emitOrder = append(pl.emitOrder, i)
@@ -372,6 +411,13 @@ func buildNoNullPlan(p *Program) (noNullPlan, int) {
 				op := nodes[ct.node].A
 				if op >= 0 && !pl.isConst[op] && pl.lastUseEmitPos[op] < endPos {
 					pl.lastUseEmitPos[op] = endPos
+				}
+			} else if pl.fusedKind[k] != 0 {
+				n := nodes[ct.node]
+				for _, op := range []int32{n.A, n.B, n.C} {
+					if op >= 0 && !pl.isConst[op] && pl.lastUseEmitPos[op] < endPos {
+						pl.lastUseEmitPos[op] = endPos
+					}
 				}
 			} else if ct.node >= 0 && !pl.isConst[ct.node] && pl.lastUseEmitPos[ct.node] < endPos {
 				pl.lastUseEmitPos[ct.node] = endPos
@@ -455,42 +501,78 @@ func buildNoNullPlan(p *Program) (noNullPlan, int) {
 		nextReg++
 	}
 	spills := pl.tryAlloc(nextReg)
+	if spills == 0 {
+		pl.hoistBitsetRegs()
+	}
 	return pl, spills
 }
 
-// hoistBitsetRegs places frequently probed bitset (ptr, bits) pairs into any
-// caller-saved registers X..X15 left unused after sink, column, and value
-// allocation on the short-circuit fast path.
+// hoistBitsetRegs places frequently probed bitset (ptr, bits) pairs, SplitMix64
+// constants (for OpHashMix64), and magic-division multipliers (for OpDivConst/
+// OpModConst) into any caller-saved registers X..X15 left unused after sink,
+// column, and value allocation.
 func (pl *noNullPlan) hoistBitsetRegs() {
-	if pl.cp == nil {
-		return
-	}
 	nextFree := pl.valBase
-	for _, i := range pl.emitOrder {
-		if l := pl.loc[i]; l >= 0 {
-			if end := pl.valBase + uint32(l) + 1; end > nextFree {
-				nextFree = end
+	if pl.cp != nil {
+		for _, i := range pl.emitOrder {
+			if l := pl.loc[i]; l >= 0 {
+				if end := pl.valBase + uint32(l) + 1; end > nextFree {
+					nextFree = end
+				}
 			}
 		}
-	}
-	for _, ct := range pl.cp.conjuncts {
-		if !ct.bitset || nextFree+2 > 16 {
-			continue
-		}
-		n := pl.p.Nodes[ct.node]
-		if n.Op == OpBitsetLookup {
-			if pl.singlePtrReg < 0 {
-				pl.singlePtrReg = int8(nextFree)
-				pl.singleBitsReg = int8(nextFree + 1)
+		for _, ct := range pl.cp.conjuncts {
+			if !ct.bitset || nextFree+2 > 16 {
+				continue
+			}
+			n := pl.p.Nodes[ct.node]
+			if n.Op == OpBitsetLookup {
+				if pl.singlePtrReg < 0 {
+					pl.singlePtrReg = int8(nextFree)
+					pl.singleBitsReg = int8(nextFree + 1)
+					nextFree += 2
+				}
+				continue
+			}
+			slot := int(n.Imm) & (MaxBitsets - 1)
+			if pl.slotPtrReg[slot] < 0 {
+				pl.slotPtrReg[slot] = int8(nextFree)
+				pl.slotBitsReg[slot] = int8(nextFree + 1)
 				nextFree += 2
 			}
+		}
+	} else {
+		for i := range pl.p.Nodes {
+			if !pl.live[i] || pl.isConst[i] {
+				continue
+			}
+			if l := pl.loc[i]; l >= 0 {
+				if end := pl.valBase + uint32(l) + 1; end > nextFree {
+					nextFree = end
+				}
+			}
+		}
+	}
+
+	// Hoist SplitMix64 constants if OpHashMix64 is present and 2 regs are free.
+	for i, n := range pl.p.Nodes {
+		if !pl.live[i] {
 			continue
 		}
-		slot := int(n.Imm) & (MaxBitsets - 1)
-		if pl.slotPtrReg[slot] < 0 {
-			pl.slotPtrReg[slot] = int8(nextFree)
-			pl.slotBitsReg[slot] = int8(nextFree + 1)
+		if n.Op == OpHashMix64 && pl.mixC1Reg < 0 && nextFree+2 <= 16 {
+			pl.mixC1Reg = int8(nextFree)
+			pl.mixC2Reg = int8(nextFree + 1)
 			nextFree += 2
+		}
+		if (n.Op == OpDivConst || n.Op == OpModConst) && !pl.divMagicActive && nextFree+1 <= 16 {
+			d := n.Imm
+			if d != 1 && d != -1 && d != math.MinInt64 {
+				md := ComputeMagicDiv64(d)
+				pl.divMagicReg = int8(nextFree)
+				pl.divMagicVal = md.Magic
+				pl.divMagicActive = true
+				nextFree++
+			}
 		}
 	}
 }
@@ -504,7 +586,7 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		return nil, nil, ErrInvalidIR
 	}
 	p := &vp.Program
-	if p.Sink == SinkProjectI64 || p.Sink == SinkProjectF64 || p.Sink == SinkFilterBitmask || p.Sink == SinkHashGroupSum {
+	if p.Sink == SinkProjectF64 || p.Sink == SinkHashGroupSum {
 		return nil, nil, ErrUnsupported
 	}
 	for i := range p.Nodes {
@@ -540,10 +622,24 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.ldrOff(uint32(pl.slotBitsReg[s]), a64Args, uint32(offBitsetSlotsBits+s*8))
 		}
 	}
+	// Load hoisted SplitMix64 / magic-div constants once outside the loop.
+	if pl.mixC1Reg >= 0 {
+		a.loadImm64(uint32(pl.mixC1Reg), splitMix64C1)
+		a.loadImm64(uint32(pl.mixC2Reg), splitMix64C2)
+	}
+	if pl.divMagicReg >= 0 {
+		a.loadImm64(uint32(pl.divMagicReg), pl.divMagicVal)
+	}
 	// Load promoted sink registers.
 	switch p.Sink {
 	case SinkCount:
 		a.ldrOff(pl.regOutCount, a64Args, offOutCount)
+	case SinkProjectI64:
+		a.ldrOff(pl.regOutCount, a64Args, offOutCount)
+		a.ldrOff(pl.regOutIdx, a64Args, offOutI64Ptr)
+	case SinkFilterBitmask:
+		a.ldrOff(pl.regOutCount, a64Args, offOutCount)
+		a.ldrOff(pl.regOutIdx, a64Args, offOutBitmaskPtr)
 	case SinkSumI64:
 		a.ldrOff(pl.regOutSum, a64Args, offOutSum)
 		a.ldrOff(pl.regOutCount, a64Args, offOutCount)
@@ -716,28 +812,30 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			}
 		case OpBetween:
 			// Strength-reduce x BETWEEN lo AND hi to unsigned (x-lo) <= (hi-lo)
-			// when lo <= hi are constants and (hi-lo) fits in uint64 safely.
+			// for ANY constant lo <= hi (exact in two's complement even across 0).
 			if pl.isConst[n.B] && pl.isConst[n.C] {
 				lo, hi := pl.constVal[n.B], pl.constVal[n.C]
 				if lo <= hi {
 					span := uint64(hi) - uint64(lo)
+					ra := loadVal(int(n.A), a64TmpA)
+					a.subConst(a64TmpA, ra, lo, a64TmpB)
 					if span <= 0xFFF {
-						ra := loadVal(int(n.A), a64TmpA)
-						a.subConst(a64TmpA, ra, lo, a64TmpB)
 						a.cmpImm(a64TmpA, uint32(span))
-						a.cset(dst, a64CondLS)
-						if pl.loc[i] < 0 {
-							storeVal(i, dst)
-						}
-						break
+					} else {
+						a.loadImm64(a64TmpB, int64(span))
+						a.cmp(a64TmpA, a64TmpB)
 					}
-				} else {
-					a.movZ(dst, 0, 0)
+					a.cset(dst, a64CondLS)
 					if pl.loc[i] < 0 {
 						storeVal(i, dst)
 					}
 					break
 				}
+				a.movZ(dst, 0, 0)
+				if pl.loc[i] < 0 {
+					storeVal(i, dst)
+				}
+				break
 			}
 			ra := loadVal(int(n.A), a64TmpA)
 			rb := loadVal(int(n.B), a64TmpB)
@@ -821,18 +919,47 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			}
 		case OpDivConst, OpModConst:
 			ra := loadVal(int(n.A), a64TmpC)
+			if pl.divMagicReg >= 0 && n.Imm != 1 && n.Imm != -1 && n.Imm != math.MinInt64 {
+				md := ComputeMagicDiv64(n.Imm)
+				if md.Magic == pl.divMagicVal {
+					if ra != a64TmpC {
+						a.orr(a64TmpC, a64XZR, ra)
+					}
+					a.smulh(a64TmpA, a64TmpC, uint32(pl.divMagicReg))
+					if md.AddSub == 1 {
+						a.add(a64TmpA, a64TmpA, a64TmpC)
+					}
+					if md.Shift > 0 {
+						a.asrImm(a64TmpA, a64TmpA, uint32(md.Shift))
+					}
+					a.lsrImm(a64TmpB, a64TmpA, 63)
+					a.add(a64TmpA, a64TmpA, a64TmpB)
+					if md.Negate {
+						a.sub(a64TmpA, a64XZR, a64TmpA)
+					}
+					if n.Op == OpModConst {
+						a.loadImm64(a64TmpB, n.Imm)
+						a.mul(a64TmpA, a64TmpA, a64TmpB)
+						a.sub(dst, a64TmpC, a64TmpA)
+					} else if dst != a64TmpA {
+						a.orr(dst, a64XZR, a64TmpA)
+					}
+					if pl.loc[i] < 0 {
+						storeVal(i, dst)
+					}
+					break
+				}
+			}
 			a.emitMagicDivMod(dst, ra, n.Imm, n.Op == OpModConst)
 			if pl.loc[i] < 0 {
 				storeVal(i, dst)
 			}
 		case OpInBitset64:
 			ra := loadVal(int(n.A), a64TmpA)
-			a.loadImm64(a64TmpB, n.Imm)
-			a.sub(a64TmpA, ra, a64TmpB)
+			a.subConst(a64TmpA, ra, n.Imm, a64TmpB)
 			a.loadImm64(a64TmpB, int64(n.Mask))
 			a.lsrv(a64TmpB, a64TmpB, a64TmpA)
-			a.movZ(a64TmpC, 1, 0)
-			a.and(a64TmpB, a64TmpB, a64TmpC)
+			a.ubfx1(a64TmpB, a64TmpB, 0)
 			a.cmpImm(a64TmpA, 64)
 			a.csel(dst, a64TmpB, a64XZR, a64CondCC)
 			if pl.loc[i] < 0 {
@@ -882,12 +1009,20 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			ra := loadVal(int(n.A), a64TmpA)
 			a.lsrImm(a64TmpB, ra, 30)
 			a.eor(a64TmpA, ra, a64TmpB)
-			a.loadImm64(a64TmpB, -4658895280553007687) // 0xbf58476d1ce4e5b9
-			a.mul(a64TmpA, a64TmpA, a64TmpB)
+			if pl.mixC1Reg >= 0 {
+				a.mul(a64TmpA, a64TmpA, uint32(pl.mixC1Reg))
+			} else {
+				a.loadImm64(a64TmpB, -4658895280553007687) // 0xbf58476d1ce4e5b9
+				a.mul(a64TmpA, a64TmpA, a64TmpB)
+			}
 			a.lsrImm(a64TmpB, a64TmpA, 27)
 			a.eor(a64TmpA, a64TmpA, a64TmpB)
-			a.loadImm64(a64TmpB, -7723592293110705685) // 0x94d049bb133111eb
-			a.mul(a64TmpA, a64TmpA, a64TmpB)
+			if pl.mixC2Reg >= 0 {
+				a.mul(a64TmpA, a64TmpA, uint32(pl.mixC2Reg))
+			} else {
+				a.loadImm64(a64TmpB, -7723592293110705685) // 0x94d049bb133111eb
+				a.mul(a64TmpA, a64TmpA, a64TmpB)
+			}
 			a.lsrImm(a64TmpB, a64TmpA, 31)
 			a.eor(dst, a64TmpA, a64TmpB)
 			if pl.loc[i] < 0 {
@@ -906,15 +1041,16 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 
 	type a64SkipFixup struct {
 		idx  int
-		kind uint8 // 0=cbz, 1=cbnz, 2=b.hs
+		kind uint8 // 0=cbz, 1=cbnz, 2=b.cond
 		reg  uint32
+		cond uint32
 	}
 	emitRowBody := func(rowOff uint32) {
 		if pl.cp != nil {
 			var fixups []a64SkipFixup
 			for k, ct := range pl.cp.conjuncts {
 				for _, i := range pl.cp.sched[k] {
-					if !pl.isConst[i] {
+					if !pl.isConst[i] && !pl.fusedSkip[i] {
 						emitNode(i, rowOff)
 					}
 				}
@@ -957,7 +1093,99 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 						a.cbnz(a64TmpB, 0)
 						a.patchBCond(oob, a64CondHS, a.pos())
 					} else {
-						fixups = append(fixups, a64SkipFixup{idx: oob, kind: 2})
+						fixups = append(fixups, a64SkipFixup{idx: oob, kind: 2, cond: a64CondHS})
+						fixups = append(fixups, a64SkipFixup{idx: a.pos(), kind: 0, reg: a64TmpB})
+						a.cbz(a64TmpB, 0)
+					}
+					continue
+				}
+				switch pl.fusedKind[k] {
+				case 1: // Fused comparison: CMP + B.invCond (zero CSET, zero GPR!)
+					n := nodes[ct.node]
+					if pl.isConst[n.B] {
+						ra := loadVal(int(n.A), a64TmpA)
+						a.cmpConst(ra, pl.constVal[n.B], a64TmpB)
+					} else {
+						ra := loadVal(int(n.A), a64TmpA)
+						rb := loadVal(int(n.B), a64TmpB)
+						a.cmp(ra, rb)
+					}
+					cond := a.a64CondForCmp(n.Op)
+					if !ct.negate {
+						cond ^= 1 // skip when predicate is FALSE
+					}
+					fixups = append(fixups, a64SkipFixup{idx: a.pos(), kind: 2, cond: cond})
+					a.bCond(cond, 0)
+					continue
+				case 2: // Fused OpBetween: unsigned (x-lo) > span -> B.HI (3 insns, zero CSET!)
+					n := nodes[ct.node]
+					if pl.isConst[n.B] && pl.isConst[n.C] {
+						lo, hi := pl.constVal[n.B], pl.constVal[n.C]
+						if lo <= hi {
+							span := uint64(hi) - uint64(lo)
+							ra := loadVal(int(n.A), a64TmpA)
+							a.subConst(a64TmpA, ra, lo, a64TmpB)
+							if span <= 0xFFF {
+								a.cmpImm(a64TmpA, uint32(span))
+							} else {
+								a.loadImm64(a64TmpB, int64(span))
+								a.cmp(a64TmpA, a64TmpB)
+							}
+							cond := a64CondHI // skip when > span
+							if ct.negate {
+								cond = a64CondLS // skip when <= span
+							}
+							fixups = append(fixups, a64SkipFixup{idx: a.pos(), kind: 2, cond: cond})
+							a.bCond(cond, 0)
+							continue
+						}
+						if !ct.negate {
+							// lo > hi is always false -> unconditional skip
+							fixups = append(fixups, a64SkipFixup{idx: a.pos(), kind: 0, reg: a64XZR})
+							a.cbz(a64XZR, 0)
+						}
+						continue
+					}
+					ra := loadVal(int(n.A), a64TmpA)
+					rb := loadVal(int(n.B), a64TmpB)
+					if !ct.negate {
+						a.cmp(ra, rb)
+						fixups = append(fixups, a64SkipFixup{idx: a.pos(), kind: 2, cond: a64CondLT})
+						a.bCond(a64CondLT, 0)
+						ra2 := loadVal(int(n.A), a64TmpA)
+						rc := loadVal(int(n.C), a64TmpB)
+						a.cmp(ra2, rc)
+						fixups = append(fixups, a64SkipFixup{idx: a.pos(), kind: 2, cond: a64CondGT})
+						a.bCond(a64CondGT, 0)
+					} else {
+						// Negated general BETWEEN: skip if (ra >= rb && ra <= rc).
+						a.cmp(ra, rb)
+						pass1 := a.pos()
+						a.bCond(a64CondLT, 0)
+						ra2 := loadVal(int(n.A), a64TmpA)
+						rc := loadVal(int(n.C), a64TmpB)
+						a.cmp(ra2, rc)
+						fixups = append(fixups, a64SkipFixup{idx: a.pos(), kind: 2, cond: a64CondLE})
+						a.bCond(a64CondLE, 0)
+						a.patchBCond(pass1, a64CondLT, a.pos())
+					}
+					continue
+				case 3: // Fused OpInBitset64: shift+test+branch (zero CSEL, zero GPR!)
+					n := nodes[ct.node]
+					ra := loadVal(int(n.A), a64TmpA)
+					a.subConst(a64TmpA, ra, n.Imm, a64TmpB)
+					a.cmpImm(a64TmpA, 64)
+					oob := a.pos()
+					a.bCond(a64CondHS, 0)
+					a.loadImm64(a64TmpB, int64(n.Mask))
+					a.lsrv(a64TmpB, a64TmpB, a64TmpA)
+					a.ubfx1(a64TmpB, a64TmpB, 0)
+					if ct.negate {
+						fixups = append(fixups, a64SkipFixup{idx: a.pos(), kind: 1, reg: a64TmpB})
+						a.cbnz(a64TmpB, 0)
+						a.patchBCond(oob, a64CondHS, a.pos())
+					} else {
+						fixups = append(fixups, a64SkipFixup{idx: oob, kind: 2, cond: a64CondHS})
 						fixups = append(fixups, a64SkipFixup{idx: a.pos(), kind: 0, reg: a64TmpB})
 						a.cbz(a64TmpB, 0)
 					}
@@ -1061,7 +1289,7 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 				case 1:
 					a.patchCBNZ(fx.idx, fx.reg, skipTarget)
 				case 2:
-					a.patchBCond(fx.idx, a64CondHS, skipTarget)
+					a.patchBCond(fx.idx, fx.cond, skipTarget)
 				}
 			}
 			return
@@ -1116,6 +1344,35 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 				a.cmp(rv, pl.regOutMax)
 				a.csel(pl.regOutMax, rv, pl.regOutMax, a64CondGT)
 			}
+		case SinkProjectI64:
+			rv := loadVal(p.ValueNode, a64TmpA)
+			if rowOff == 0 {
+				a.strIdx8(rv, pl.regOutIdx, a64Row)
+			} else {
+				a.addImm(a64TmpC, a64Row, rowOff)
+				a.strIdx8(rv, pl.regOutIdx, a64TmpC)
+			}
+		case SinkFilterBitmask:
+			var rf uint32
+			if p.FilterNode >= 0 {
+				rf = loadVal(p.FilterNode, a64TmpA)
+				a.add(pl.regOutCount, pl.regOutCount, rf)
+			} else {
+				a.movZ(a64TmpA, 1, 0)
+				rf = a64TmpA
+				a.addImm(pl.regOutCount, pl.regOutCount, 1)
+			}
+			a.lsrImm(a64TmpB, a64Row, 6)
+			a.ldrIdx8(a64TmpC, pl.regOutIdx, a64TmpB)
+			if rowOff == 0 {
+				a.lslv(a64TmpB, rf, a64Row)
+			} else {
+				a.addImm(a64TmpB, a64Row, rowOff)
+				a.lslv(a64TmpB, rf, a64TmpB)
+			}
+			a.orr(a64TmpC, a64TmpC, a64TmpB)
+			a.lsrImm(a64TmpB, a64Row, 6)
+			a.strIdx8(a64TmpC, pl.regOutIdx, a64TmpB)
 		case SinkFilterIndices:
 			// Branchless write: outIndices[outCount] = uint32(rowBase + row + rowOff); outCount += pred.
 			// Caller guarantees res.Count + RowCount <= len(OutIndices) when dispatching noNullPtr.
@@ -1245,7 +1502,10 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 
 	// Epilogue: flush promoted sink registers back to batchArgs once per morsel.
 	switch p.Sink {
-	case SinkCount, SinkFilterIndices:
+	case SinkCount, SinkFilterIndices, SinkFilterBitmask:
+		a.strOff(pl.regOutCount, a64Args, offOutCount)
+	case SinkProjectI64:
+		a.add(pl.regOutCount, pl.regOutCount, a64Count)
 		a.strOff(pl.regOutCount, a64Args, offOutCount)
 	case SinkSumI64, SinkGroupCodeSum, SinkGroupMinMaxSumCount:
 		if p.Sink == SinkSumI64 {

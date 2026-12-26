@@ -340,6 +340,36 @@ func optimizeCore(p *Program, ranges []ColRange, useRanges bool, dstNodes []Node
 	}
 
 	// Helpers to inspect canonicalized node index in work[].
+	swapCmpOp := func(op Op) (Op, bool) {
+		switch op {
+		case OpEq, OpNe:
+			return op, true
+		case OpLt:
+			return OpGt, true
+		case OpLe:
+			return OpGe, true
+		case OpGt:
+			return OpLt, true
+		case OpGe:
+			return OpLe, true
+		}
+		return OpInvalid, false
+	}
+	matchCmpConst := func(idx int32) (target int32, op Op, c int64, ok bool) {
+		n := work[idx]
+		switch n.Op {
+		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
+			if isConst[n.B] && nState[n.B] == nsNever {
+				return n.A, n.Op, constVal[n.B], true
+			}
+			if isConst[n.A] && nState[n.A] == nsNever {
+				if sw, okS := swapCmpOp(n.Op); okS {
+					return n.B, sw, constVal[n.A], true
+				}
+			}
+		}
+		return -1, OpInvalid, 0, false
+	}
 	matchEqConst := func(idx int32) (target int32, c int64, ok bool) {
 		n := work[idx]
 		if n.Op == OpEq {
@@ -637,10 +667,26 @@ func optimizeCore(p *Program, ranges []ColRange, useRanges bool, dstNodes []Node
 					remap[i] = n.A
 					continue
 				}
+				if ivs[n.A].hi <= ivs[n.B].lo && nsB == nsNever {
+					remap[i] = n.A
+					continue
+				}
+				if ivs[n.B].hi <= ivs[n.A].lo && nsA == nsNever {
+					remap[i] = n.B
+					continue
+				}
 				iv = ivRange{lo: min(ivs[n.A].lo, ivs[n.B].lo), hi: min(ivs[n.A].hi, ivs[n.B].hi)}
 			case OpMax2:
 				if n.A == n.B {
 					remap[i] = n.A
+					continue
+				}
+				if ivs[n.A].lo >= ivs[n.B].hi && nsB == nsNever {
+					remap[i] = n.A
+					continue
+				}
+				if ivs[n.B].lo >= ivs[n.A].hi && nsA == nsNever {
+					remap[i] = n.B
 					continue
 				}
 				iv = ivRange{lo: max(ivs[n.A].lo, ivs[n.B].lo), hi: max(ivs[n.A].hi, ivs[n.B].hi)}
@@ -664,6 +710,12 @@ func optimizeCore(p *Program, ranges []ColRange, useRanges bool, dstNodes []Node
 			if n.Imm == -1 {
 				n = Unary(OpNeg, n.A)
 				iv = negRange(ivs[n.A])
+			} else if ivs[n.A].lo >= 0 && n.Imm > 0 && workLen+4 < MaxOps {
+				if sh, ok := isPow2I64(n.Imm); ok {
+					shC := emitConst(sh)
+					n = Binary(OpShr, n.A, shC)
+					iv = ivRange{lo: ivs[n.A].lo >> uint(sh), hi: ivs[n.A].hi >> uint(sh)}
+				}
 			}
 
 		case OpModConst:
@@ -680,6 +732,13 @@ func optimizeCore(p *Program, ranges []ColRange, useRanges bool, dstNodes []Node
 			if (n.Imm == 1 || n.Imm == -1) && ns == nsNever {
 				remap[i] = emitConst(0)
 				continue
+			}
+			if ivs[n.A].lo >= 0 && n.Imm > 0 && workLen+4 < MaxOps {
+				if _, ok := isPow2I64(n.Imm); ok {
+					maskC := emitConst(n.Imm - 1)
+					n = Binary(OpBitAnd, n.A, maskC)
+					iv = ivRange{lo: 0, hi: min(ivs[n.A].hi, n.Imm-1)}
+				}
 			}
 
 		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
@@ -836,10 +895,120 @@ func optimizeCore(p *Program, ranges []ColRange, useRanges bool, dstNodes []Node
 				remap[i] = n.A
 				continue
 			}
+			// 3VL-exact range-predicate folding on the same target node with non-NULL constants.
+			if tA, opA, kA, okA := matchCmpConst(n.A); okA {
+				if tB, opB, kB, okB := matchCmpConst(n.B); okB && tA == tB && workLen+5 < MaxOps {
+					// Normalize lower bound (>= lo) and upper bound (<= hi).
+					loOf := func(op Op, k int64) (int64, bool, bool) { // (lo, isLower, impossible)
+						switch op {
+						case OpGe:
+							return k, true, false
+						case OpGt:
+							if k == math.MaxInt64 {
+								return 0, true, true
+							}
+							return k + 1, true, false
+						}
+						return 0, false, false
+					}
+					hiOf := func(op Op, k int64) (int64, bool, bool) { // (hi, isUpper, impossible)
+						switch op {
+						case OpLe:
+							return k, true, false
+						case OpLt:
+							if k == math.MinInt64 {
+								return 0, true, true
+							}
+							return k - 1, true, false
+						}
+						return 0, false, false
+					}
+					if opA == OpEq {
+						if fv, okF := foldBinaryConst(opB, kA, kB); okF {
+							if fv != 0 {
+								remap[i] = n.A
+							} else if nState[tA] == nsNever {
+								remap[i] = emitBoolConst(0)
+							} else {
+								afn = true
+								remap[i] = insertWork(n, tp, ns, ivRange{lo: 0, hi: 1}, false, 0, true)
+							}
+							continue
+						}
+					}
+					if opB == OpEq {
+						if fv, okF := foldBinaryConst(opA, kB, kA); okF {
+							if fv != 0 {
+								remap[i] = n.B
+							} else if nState[tA] == nsNever {
+								remap[i] = emitBoolConst(0)
+							} else {
+								afn = true
+								remap[i] = insertWork(n, tp, ns, ivRange{lo: 0, hi: 1}, false, 0, true)
+							}
+							continue
+						}
+					}
+					loA, isLoA, impLoA := loOf(opA, kA)
+					loB, isLoB, impLoB := loOf(opB, kB)
+					hiA, isHiA, impHiA := hiOf(opA, kA)
+					hiB, isHiB, impHiB := hiOf(opB, kB)
+					if isLoA && isLoB {
+						if impLoA || impLoB {
+							if nState[tA] == nsNever {
+								remap[i] = emitBoolConst(0)
+								continue
+							}
+							afn = true
+						} else if loA >= loB {
+							remap[i] = n.A
+							continue
+						} else {
+							remap[i] = n.B
+							continue
+						}
+					} else if isHiA && isHiB {
+						if impHiA || impHiB {
+							if nState[tA] == nsNever {
+								remap[i] = emitBoolConst(0)
+								continue
+							}
+							afn = true
+						} else if hiA <= hiB {
+							remap[i] = n.A
+							continue
+						} else {
+							remap[i] = n.B
+							continue
+						}
+					} else if (isLoA && isHiB) || (isHiA && isLoB) {
+						lo, hi, imp := loA, hiB, impLoA || impHiB
+						if isHiA && isLoB {
+							lo, hi, imp = loB, hiA, impLoB || impHiA
+						}
+						if imp || lo > hi {
+							if nState[tA] == nsNever {
+								remap[i] = emitBoolConst(0)
+								continue
+							}
+							afn = true
+						} else if lo == hi {
+							cLo := emitConst(lo)
+							remap[i] = insertWork(Binary(OpEq, tA, cLo), TypeBool, nState[tA], ivRange{lo: 0, hi: 1}, false, 0, false)
+							continue
+						} else {
+							cLo := emitConst(lo)
+							cHi := emitConst(hi)
+							remap[i] = insertWork(Ternary(OpBetween, tA, cLo, cHi), TypeBool, nState[tA], ivRange{lo: 0, hi: 1}, false, 0, false)
+							continue
+						}
+					}
+				}
+			}
 			if nsA == nsNever && nsB == nsNever {
 				ns = nsNever
 			}
-			afn = alwaysFN[n.A] || alwaysFN[n.B]
+			afn = afn || alwaysFN[n.A] || alwaysFN[n.B]
 			iv = ivRange{lo: 0, hi: 1}
 
 		case OpOr:

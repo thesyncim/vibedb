@@ -12,6 +12,16 @@ func (a *a64Asm) dup16B(vd, rn uint32) {
 func (a *a64Asm) dup8H(vd, rn uint32) {
 	a.emit(0x4E020C00 | ((rn & 31) << 5) | (vd & 31))
 }
+func (a *a64Asm) ldrQOff(vd, rn, byteOff uint32) {
+	imm12 := (byteOff >> 4) & 0xFFF
+	a.emit(0x3DC00000 | (imm12 << 10) | ((rn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonAdd16B(vd, vn, vm uint32) {
+	a.emit(0x4E208400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonAdd8H(vd, vn, vm uint32) {
+	a.emit(0x4E608400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
 func (a *a64Asm) neonSub16B(vd, vn, vm uint32) {
 	a.emit(0x6E208400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
 }
@@ -73,12 +83,13 @@ func EmitARM64Packed(pl packedPlan) ([]uint32, []byte, error) {
 	//   V4 = byte/halfword lane count accumulator (flushed every <= 255 iters -> zero overflow!)
 	//   V5 = temp for horizontal reduction
 	const (
-		rCnt  uint32 = 6
-		rSum  uint32 = 7
-		rData uint32 = 8
-		rIdx  uint32 = 9
-		rBase uint32 = 10
-		rEnd  uint32 = 11
+		rCnt   uint32 = 6
+		rSum   uint32 = 7
+		rData  uint32 = 8
+		rIdx   uint32 = 9
+		rBase  uint32 = 10
+		rEnd   uint32 = 11
+		rStart uint32 = 12
 	)
 
 	a.ldrOff(a64Count, a64Args, offPRowCnt)
@@ -93,13 +104,15 @@ func EmitARM64Packed(pl packedPlan) ([]uint32, []byte, error) {
 	}
 	a.movZ(a64Row, 0, 0)
 
-	// Fast path: 16-wide uint8 / 8-wide uint16 NEON SinkCount for Eq/Range/AlwaysTrue.
-	useNEONCount := pl.sink == SinkCount && (pl.kind == packedEq || pl.kind == packedRange || pl.kind == packedAlwaysTrue)
+	// Fast path: 64-byte cache-line unrolled (4x16B) dual-accumulator NEON SinkCount
+	// for Eq/Ne/Range/AlwaysTrue. Strictly uses V0..V7.
+	useNEONCount := pl.sink == SinkCount && (pl.kind == packedEq || pl.kind == packedNe || pl.kind == packedRange || pl.kind == packedAlwaysTrue)
 	if useNEONCount {
 		laneW := uint32(16)
 		if pl.width == 16 {
 			laneW = 8
 		}
+		stepW := laneW * 4 // 64 bytes per cache-line iteration
 		if pl.kind == packedAlwaysTrue {
 			a.add(rCnt, rCnt, a64Count)
 			a.strOff(rCnt, a64Args, offPOutCnt)
@@ -125,64 +138,108 @@ func EmitARM64Packed(pl packedPlan) ([]uint32, []byte, error) {
 			}
 		}
 
-		a.cmpImm(a64Count, laneW)
+		a.cmpImm(a64Count, stepW)
 		skipVec := a.pos()
 		a.bCond(a64CondLT, 0)
 
-		// Outer chunk loop: flushes V4 every <= 240 vector steps so byte lanes never overflow 255!
+		// Outer chunk loop: flushes V4+V3 every <= 240 vector steps (60 cache-line iters)
+		// so byte lanes never overflow 255!
 		outerHead := a.pos()
+		if pl.kind == packedNe {
+			a.orr(rStart, a64XZR, a64Row)
+		}
 		a.addImm(rEnd, a64Row, 240*laneW)
 		a.cmp(rEnd, a64Count)
 		a.csel(rEnd, rEnd, a64Count, a64CondLT)
 		a.neonEor16B(4, 4, 4)
+		a.neonEor16B(3, 3, 3)
 
 		innerHead := a.pos()
 		if pl.width == 8 {
 			a.add(a64TmpA, rData, a64Row)
-			a.ldrQ(0, a64TmpA)
+			a.ldrQOff(0, a64TmpA, 0)
+			a.ldrQOff(5, a64TmpA, 16)
+			a.ldrQOff(6, a64TmpA, 32)
+			a.ldrQOff(7, a64TmpA, 48)
 			switch pl.kind {
-			case packedEq:
-				a.neonCmeq16B(3, 0, 1)
-				a.neonSub16B(4, 4, 3) // true lane is -1 -> subtracting adds +1!
+			case packedEq, packedNe:
+				a.neonCmeq16B(0, 0, 1)
+				a.neonCmeq16B(5, 5, 1)
+				a.neonCmeq16B(6, 6, 1)
+				a.neonCmeq16B(7, 7, 1)
 			case packedRange:
-				a.neonSub16B(0, 0, 1)
-				a.neonCmhs16B(3, 2, 0) // span >= (code - lo)
-				a.neonSub16B(4, 4, 3)
+				if pl.lo != 0 {
+					a.neonSub16B(0, 0, 1)
+					a.neonSub16B(5, 5, 1)
+					a.neonSub16B(6, 6, 1)
+					a.neonSub16B(7, 7, 1)
+				}
+				a.neonCmhs16B(0, 2, 0) // span >= (code - lo)
+				a.neonCmhs16B(5, 2, 5)
+				a.neonCmhs16B(6, 2, 6)
+				a.neonCmhs16B(7, 2, 7)
 			}
+			// True lane is -1 -> subtracting into dual accumulators V4/V3 adds +1.
+			a.neonSub16B(4, 4, 0)
+			a.neonSub16B(3, 3, 5)
+			a.neonSub16B(4, 4, 6)
+			a.neonSub16B(3, 3, 7)
 		} else {
 			a.addLSL(a64TmpA, rData, a64Row, 1)
-			a.ldrQ(0, a64TmpA)
+			a.ldrQOff(0, a64TmpA, 0)
+			a.ldrQOff(5, a64TmpA, 16)
+			a.ldrQOff(6, a64TmpA, 32)
+			a.ldrQOff(7, a64TmpA, 48)
 			switch pl.kind {
-			case packedEq:
-				a.neonCmeq8H(3, 0, 1)
-				a.neonSub8H(4, 4, 3)
+			case packedEq, packedNe:
+				a.neonCmeq8H(0, 0, 1)
+				a.neonCmeq8H(5, 5, 1)
+				a.neonCmeq8H(6, 6, 1)
+				a.neonCmeq8H(7, 7, 1)
 			case packedRange:
-				a.neonSub8H(0, 0, 1)
-				a.neonCmhs8H(3, 2, 0)
-				a.neonSub8H(4, 4, 3)
+				if pl.lo != 0 {
+					a.neonSub8H(0, 0, 1)
+					a.neonSub8H(5, 5, 1)
+					a.neonSub8H(6, 6, 1)
+					a.neonSub8H(7, 7, 1)
+				}
+				a.neonCmhs8H(0, 2, 0)
+				a.neonCmhs8H(5, 2, 5)
+				a.neonCmhs8H(6, 2, 6)
+				a.neonCmhs8H(7, 2, 7)
 			}
+			a.neonSub8H(4, 4, 0)
+			a.neonSub8H(3, 3, 5)
+			a.neonSub8H(4, 4, 6)
+			a.neonSub8H(3, 3, 7)
 		}
-		a.addImm(a64Row, a64Row, laneW)
-		a.addImm(a64TmpA, a64Row, laneW-1)
+		a.addImm(a64Row, a64Row, stepW)
+		a.addImm(a64TmpA, a64Row, stepW-1)
 		a.cmp(a64TmpA, rEnd)
 		a.bCond(a64CondLT, innerHead-a.pos())
 
-		// Horizontal widen+sum of V4 into X3.
+		// Merge dual accumulators and horizontally widen+sum into X3.
 		if pl.width == 8 {
+			a.neonAdd16B(4, 4, 3)
 			a.neonUaddlp8H(5, 4)
 			a.neonUaddlp4S(5, 5)
 			a.neonUaddlp2D(5, 5)
 		} else {
+			a.neonAdd8H(4, 4, 3)
 			a.neonUaddlp4S(5, 4)
 			a.neonUaddlp2D(5, 5)
 		}
 		a.umovD(a64TmpA, 5, 0)
 		a.umovD(a64TmpB, 5, 1)
 		a.add(a64TmpA, a64TmpA, a64TmpB)
+		if pl.kind == packedNe {
+			a.sub(a64TmpB, a64Row, rStart)
+			a.sub(a64TmpA, a64TmpB, a64TmpA)
+		}
 		a.add(rCnt, rCnt, a64TmpA)
 
-		// If enough rows remain for another vector step, continue outer chunk.
-		a.addImm(a64TmpA, a64Row, laneW-1)
+		// If enough rows remain for another cache-line step, continue outer chunk.
+		a.addImm(a64TmpA, a64Row, stepW-1)
 		a.cmp(a64TmpA, a64Count)
 		a.bCond(a64CondLT, outerHead-a.pos())
 		a.patchBCond(skipVec, a64CondLT, a.pos())
@@ -410,6 +467,7 @@ func VerifyARM64PackedCode(words []uint32) error {
 				return fmt.Errorf("%w: pc=%d packed DUP invalid V%d, X%d", ErrVerifyRejected, pc, rd, rn)
 			}
 		case (w&0xFFE0FC00) == 0x6E201C00 || // EOR.16B
+			(w&0xFFE0FC00) == 0x4E208400 || (w&0xFFE0FC00) == 0x4E608400 || // ADD.16B / ADD.8H
 			(w&0xFFE0FC00) == 0x6E208400 || (w&0xFFE0FC00) == 0x6E608400 || // SUB.16B / SUB.8H
 			(w&0xFFE0FC00) == 0x6E208C00 || (w&0xFFE0FC00) == 0x6E608C00 || // CMEQ.16B / CMEQ.8H
 			(w&0xFFE0FC00) == 0x6E203C00 || (w&0xFFE0FC00) == 0x6E603C00: // CMHS.16B / CMHS.8H

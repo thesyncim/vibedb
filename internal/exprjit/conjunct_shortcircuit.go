@@ -18,6 +18,7 @@ type conjunctPlan struct {
 	phaseOf   []int          // phase index [0..len(conjuncts)] for each live non-spine node
 	sched     [][]int        // nodes emitted in each phase, strictly increasing DAG index
 	live      []bool
+	refCount  []int
 	usedCols  [MaxCols]bool
 }
 
@@ -171,6 +172,7 @@ func buildConjunctPlan(p *Program) *conjunctPlan {
 		phaseOf:   phaseOf,
 		sched:     sched,
 		live:      live,
+		refCount:  refCount,
 		usedCols:  usedCols,
 	}
 }
