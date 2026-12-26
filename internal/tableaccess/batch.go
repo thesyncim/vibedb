@@ -87,7 +87,9 @@ func (b *RowBatch) moveRow(dst, src int) {
 		b.views[2*dst], b.views[2*dst+1] = b.views[2*src], b.views[2*src+1]
 		return
 	}
-	copy(b.off[3*dst:3*dst+3], b.off[3*src:3*src+3])
+	o := b.off
+	d, s := 3*dst, 3*src
+	o[d], o[d+1], o[d+2] = o[s], o[s+1], o[s+2]
 }
 
 // truncate keeps the first n rows. An owned batch keeps its bytes until
