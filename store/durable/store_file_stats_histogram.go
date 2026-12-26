@@ -45,7 +45,7 @@ func statsHistogramBucket(value uint64) int {
 	if value < 2 {
 		return int(value)
 	}
-	return 2 + (bits.Len64(value-1)-1)/4
+	return 2 + int((uint(bits.Len64(value-1))-1)>>2)
 }
 
 func (h *atomicStatsHistogram) snapshot() StatsHistogram {

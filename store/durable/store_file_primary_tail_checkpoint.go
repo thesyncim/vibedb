@@ -126,7 +126,9 @@ func (c *Table) stagePrimaryTailSplitCheckpointLocked(
 	// allocating any checkpoint pages. This preserves the physical anchor's
 	// local fence coordinate even though the resident router carries a global
 	// tablet floor for its first route.
-	rightFences := make([][]byte, len(lineage.leaves)-1)
+	var fenceStack [16][]byte
+	fenceCount := len(lineage.leaves) - 1
+	rightFences := slices.Grow(fenceStack[:0], fenceCount)[:fenceCount]
 	for index := 1; index < len(lineage.leaves); index++ {
 		rightFences[index-1] = lineage.leaves[index].localFloor
 	}

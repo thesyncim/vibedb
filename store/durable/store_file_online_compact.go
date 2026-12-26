@@ -1083,7 +1083,8 @@ func (c *Table) diffOnlineCompactionChangedLeavesLocked(
 		src storeio.ResidentPrimaryRoute
 		cur storeio.ResidentPrimaryRoute
 	}
-	var changed []leafPair
+	var changedStack [onlineCompactionCatchupMaxLeaves]leafPair
+	changed := changedStack[:0]
 	for rank, srcRoute := range sourceLeafRefs {
 		curRoute, exists := curRouter.RouteAtRank(rank)
 		if !exists || curRoute.Bucket != srcRoute.Bucket {
@@ -1099,6 +1100,9 @@ func (c *Table) diffOnlineCompactionChangedLeavesLocked(
 	if len(changed) == 0 {
 		return nil, true, nil
 	}
+	var keyArena []byte
+	var keySpans [onlineCompactionCatchupMaxKeys]struct{ off, end int }
+	dirtyCount := 0
 	srcScratch := storeio.NewPrimaryLeafMutationScratch(c.options.MaxPageSize)
 	for _, pair := range changed {
 		srcLease, acqErr := c.cache.Acquire(pair.src.Ref)
@@ -1166,15 +1170,25 @@ func (c *Table) diffOnlineCompactionChangedLeavesLocked(
 				}
 				changedKey = cr.Key
 			}
-			if len(dirtyKeys) >= onlineCompactionCatchupMaxKeys {
+			if dirtyCount >= onlineCompactionCatchupMaxKeys {
 				curLease.Release()
 				srcLease.Release()
 				return nil, false, nil
 			}
-			dirtyKeys = append(dirtyKeys, append([]byte(nil), changedKey...))
+			off := len(keyArena)
+			keyArena = append(keyArena, changedKey...)
+			keySpans[dirtyCount] = struct{ off, end int }{off: off, end: len(keyArena)}
+			dirtyCount++
 		}
 		curLease.Release()
 		srcLease.Release()
+	}
+	if dirtyCount > 0 {
+		dirtyKeys = make([][]byte, dirtyCount)
+		for i := range dirtyCount {
+			span := keySpans[i]
+			dirtyKeys[i] = keyArena[span.off:span.end:span.end]
+		}
 	}
 	return dirtyKeys, true, nil
 }
@@ -1195,12 +1209,16 @@ func (c *Table) catchupOnlineCompactionDirtyLeavesLocked(
 		return nil, false, nil
 	}
 	type dirtyMutation struct {
-		key   []byte
-		value []byte
-		found bool
+		bucket storeio.BucketID
+		key    []byte
+		value  []byte
+		found  bool
 	}
-	byBucket := make(map[storeio.BucketID][]dirtyMutation)
-	var bucketOrder []storeio.BucketID
+	var mutStack [onlineCompactionCatchupMaxKeys]dirtyMutation
+	mutsAll := mutStack[:0]
+	if len(dirtyKeys) > len(mutStack) {
+		mutsAll = make([]dirtyMutation, 0, len(dirtyKeys))
+	}
 	for _, key := range dirtyKeys {
 		val, found, lookupErr := c.resolvePrimaryGraphPageWalkAdmitted(nil, current, key, nil)
 		if lookupErr != nil {
@@ -1210,20 +1228,29 @@ func (c *Table) catchupOnlineCompactionDirtyLeavesLocked(
 		if !routed {
 			return nil, false, nil
 		}
-		if _, exists := byBucket[route.Bucket]; !exists {
-			bucketOrder = append(bucketOrder, route.Bucket)
-		}
-		byBucket[route.Bucket] = append(byBucket[route.Bucket], dirtyMutation{
-			key: key, value: val, found: found,
+		mutsAll = append(mutsAll, dirtyMutation{
+			bucket: route.Bucket, key: key, value: val, found: found,
 		})
 	}
-	slices.Sort(bucketOrder)
+	slices.SortFunc(mutsAll, func(a, b dirtyMutation) int {
+		if a.bucket < b.bucket {
+			return -1
+		}
+		if a.bucket > b.bucket {
+			return 1
+		}
+		return bytes.Compare(a.key, b.key)
+	})
+	var updated []storeio.CommonPrimaryLeafRecord
 	gen := manifest.TargetGeneration
-	for _, bucket := range bucketOrder {
-		muts := byBucket[bucket]
-		slices.SortFunc(muts, func(a, b dirtyMutation) int {
-			return bytes.Compare(a.key, b.key)
-		})
+	for start := 0; start < len(mutsAll); {
+		bucket := mutsAll[start].bucket
+		end := start + 1
+		for end < len(mutsAll) && mutsAll[end].bucket == bucket {
+			end++
+		}
+		muts := mutsAll[start:end]
+		start = end
 		_, targetFloor, foundFloor := build.router.ResolveBucketFloor(bucket)
 		if !foundFloor {
 			return nil, false, nil
@@ -1264,7 +1291,7 @@ func (c *Table) catchupOnlineCompactionDirtyLeavesLocked(
 			return nil, false, renderErr
 		}
 		leafBounds := c.primaryLeafBounds(stagedState)
-		updated := make([]storeio.CommonPrimaryLeafRecord, 0, len(records)+len(muts))
+		updated = slices.Grow(updated[:0], len(records)+len(muts))[:0]
 		ri, mi := 0, 0
 		for ri < len(records) || mi < len(muts) {
 			cmp := 0
@@ -1631,7 +1658,8 @@ func (c *Table) stageOnlineCompactionRetirementListForState(
 	if err != nil {
 		return head, err
 	}
-	retired, err = storeio.AppendGenerationMigrationChainLinks(retired, c.file, staged, make([]byte, pageSize))
+	pageScratch := make([]byte, pageSize)
+	retired, err = storeio.AppendGenerationMigrationChainLinks(retired, c.file, staged, pageScratch)
 	if err != nil {
 		return head, err
 	}
@@ -1641,7 +1669,7 @@ func (c *Table) stageOnlineCompactionRetirementListForState(
 	}
 	listSink, err := storeio.NewGenerationMigrationChainedSink(
 		c.file, c.storeID, manifest.TargetGeneration, pageSize, 4<<20, 1,
-		make([]byte, pageSize), growFn,
+		pageScratch, growFn,
 	)
 	if err != nil {
 		return head, err

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -103,13 +102,18 @@ func (c *Table) canAbsorbOverlayIntoBatchCOW(
 // fences before commitPrimaryStructural returns. Larger partitions use
 // transient storage instead of enlarging the retained workspace.
 type primaryBatchSplitScratch struct {
-	floors  [2][]byte
-	fence   [128]byte
-	refs    [2]storeio.PageRef
-	retired [1]storeio.PageRef
-	split   primaryLocalizedLeafSplit
-	leaves  []structuralLeaf
-	arena   []byte
+	floors          [2][]byte
+	fence           [128]byte
+	refs            [2]storeio.PageRef
+	retired         [1]storeio.PageRef
+	split           primaryLocalizedLeafSplit
+	leaves          []structuralLeaf
+	arena           []byte
+	multiFloors     [][]byte
+	multiFenceArena []byte
+	multiRefs       []storeio.PageRef
+	routerLeaves    []storeio.SegmentedTabletRouterLeaf
+	finalLeaves     []storeio.SegmentedTabletRouterLeaf
 
 	// payloads holds the encoded leaves of a run, which end at ends.
 	payloads []byte
@@ -219,7 +223,19 @@ func (c *Table) prepareTopology(batch *WriteBatch, offendingKey []byte, cut *run
 		c.batchSplitScratch = new(primaryBatchSplitScratch)
 	}
 	scratch := c.batchSplitScratch
-	defer func() { clear(scratch.floors[:]); scratch.split = primaryLocalizedLeafSplit{}; clear(scratch.leaves) }()
+	defer func() {
+		clear(scratch.floors[:])
+		clear(scratch.multiFloors)
+		scratch.multiFloors = scratch.multiFloors[:0]
+		scratch.multiFenceArena = scratch.multiFenceArena[:0]
+		scratch.multiRefs = scratch.multiRefs[:0]
+		clear(scratch.routerLeaves)
+		scratch.routerLeaves = scratch.routerLeaves[:0]
+		clear(scratch.finalLeaves)
+		scratch.finalLeaves = scratch.finalLeaves[:0]
+		scratch.split = primaryLocalizedLeafSplit{}
+		clear(scratch.leaves)
+	}()
 	currentLeaves, err := c.enumerateRewriteLeaves(&path, scratch)
 	if err != nil {
 		return err
@@ -368,24 +384,37 @@ func (c *Table) prepareTopology(batch *WriteBatch, offendingKey []byte, cut *run
 	if cut != nil {
 		floors = cut.floors
 	} else if len(cuts) != 1 {
-		floors = make([][]byte, len(cuts)+1)
+		floors = slices.Grow(scratch.multiFloors[:0], len(cuts)+1)[:len(cuts)+1]
+		scratch.multiFloors = floors
 		totalFenceBytes := 0
 		for _, c := range cuts {
 			totalFenceBytes += len(c)
 		}
 		if totalFenceBytes > 0 {
-			fenceArena = make([]byte, 0, totalFenceBytes)
+			if cap(scratch.multiFenceArena) < totalFenceBytes {
+				scratch.multiFenceArena = make([]byte, 0, totalFenceBytes)
+			}
+			fenceArena = scratch.multiFenceArena[:0]
 		}
 	}
 	floors[0] = currentLeaves[sourceIndex].fence
+	searchStart := 0
 	for at, cut := range cuts {
-		position := sort.Search(len(unionKeys), func(i int) bool {
-			return bytes.Compare(unionKeys[i], cut) >= 0
-		})
+		lo, hi := searchStart, len(unionKeys)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if bytes.Compare(unionKeys[mid], cut) < 0 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		position := lo
 		if position <= 0 || position >= len(unionKeys) ||
 			!bytes.Equal(unionKeys[position], cut) {
 			return storeio.ErrInvalidWrite
 		}
+		searchStart = position + 1
 		var floor []byte
 		if len(cuts) == 1 && len(cut) <= len(scratch.fence) {
 			floor = scratch.fence[:]
@@ -403,6 +432,9 @@ func (c *Table) prepareTopology(batch *WriteBatch, offendingKey []byte, cut *run
 			return err
 		}
 		floors[at+1] = floor
+	}
+	if len(cuts) != 1 && fenceArena != nil {
+		scratch.multiFenceArena = fenceArena
 	}
 
 	var pair [2]uint16
@@ -479,9 +511,7 @@ func (c *Table) prepareTopology(batch *WriteBatch, offendingKey []byte, cut *run
 		// anchor and root fence arena before commitPrimaryStructural allocates its
 		// first page. Physical refs for the K replacement leaves are filled by the
 		// transaction stager below.
-		geometry := make(
-			[]storeio.SegmentedTabletRouterLeaf, 0, finalLeafCount,
-		)
+		geometry := slices.Grow(scratch.routerLeaves[:0], finalLeafCount)[:0]
 		for at := range currentLeaves {
 			if at != sourceIndex {
 				geometry = append(geometry, storeio.SegmentedTabletRouterLeaf{
@@ -496,6 +526,7 @@ func (c *Table) prepareTopology(batch *WriteBatch, offendingKey []byte, cut *run
 				})
 			}
 		}
+		scratch.routerLeaves = geometry
 		_, anchorPages, err = storeio.PlanSegmentedTabletRouterAnchors(geometry)
 		if errors.Is(err, storeio.ErrSegmentedTabletRouterNoSpace) {
 			// Byte-packed fences can exhaust the anchor geometry before the simple
@@ -585,7 +616,8 @@ func (c *Table) prepareTopology(batch *WriteBatch, offendingKey []byte, cut *run
 			}
 			encoded := scratch.refs[:]
 			if len(floors) != 2 {
-				encoded = make([]storeio.PageRef, len(floors))
+				encoded = slices.Grow(scratch.multiRefs[:0], len(floors))[:len(floors)]
+				scratch.multiRefs = encoded
 			}
 			baseAt := 0
 			for rank := range floors {
@@ -638,9 +670,8 @@ func (c *Table) prepareTopology(batch *WriteBatch, offendingKey []byte, cut *run
 				return nil, nil, nil, storeio.ErrInvalidWrite
 			}
 			if isPartitionLocalized {
-				replacements := make(
-					[]storeio.SegmentedTabletRouterLeaf, len(floors),
-				)
+				replacements := slices.Grow(scratch.routerLeaves[:0], len(floors))[:len(floors)]
+				scratch.routerLeaves = replacements
 				for rank := range floors {
 					zone := storeio.BucketZone{}
 					if rank == 0 {
@@ -676,9 +707,7 @@ func (c *Table) prepareTopology(batch *WriteBatch, offendingKey []byte, cut *run
 				return nil, scratch.retired[:], &scratch.split, nil
 			}
 
-			final := make(
-				[]storeio.SegmentedTabletRouterLeaf, 0, finalLeafCount,
-			)
+			final := slices.Grow(scratch.finalLeaves[:0], finalLeafCount)[:0]
 			for at := range currentLeaves {
 				if at != sourceIndex {
 					final = append(final, storeio.SegmentedTabletRouterLeaf{
@@ -700,7 +729,9 @@ func (c *Table) prepareTopology(batch *WriteBatch, offendingKey []byte, cut *run
 					})
 				}
 			}
-			return final, []storeio.PageRef{currentLeaves[sourceIndex].ref}, nil, nil
+			scratch.finalLeaves = final
+			scratch.retired[0] = currentLeaves[sourceIndex].ref
+			return final, scratch.retired[:], nil, nil
 		},
 	)
 	if err != nil {
@@ -1131,9 +1162,16 @@ func (c *Table) fitsSinglePrimaryLeaf(
 func primaryBatchTopologyLowerBound(
 	rows []storeio.CommonPrimaryLeafRecord, first int, key []byte,
 ) int {
-	return first + sort.Search(len(rows)-first, func(offset int) bool {
-		return bytes.Compare(rows[first+offset].Key, key) >= 0
-	})
+	lo, hi := first, len(rows)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if bytes.Compare(rows[mid].Key, key) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
 }
 
 func primaryBatchTopologyLocalIDs(result []uint16,

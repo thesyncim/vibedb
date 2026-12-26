@@ -342,7 +342,7 @@ func (c *Table) abandonOnlineMigrationDirectly() (listWritten bool, owned []stor
 		return false, nil, false, err
 	}
 	if !onlineAbandonForceList || len(owned) == 0 {
-		direct := append(slices.Clone(owned), onlineMigrationManifestExtent(state))
+		direct := append(owned, onlineMigrationManifestExtent(state))
 		room, err := c.drainForOnlineRetirementLocked(func() bool {
 			return c.onlineRetirementFits(len(direct))
 		})
@@ -352,6 +352,7 @@ func (c *Table) abandonOnlineMigrationDirectly() (listWritten bool, owned []stor
 		if room {
 			return false, nil, true, c.publishOnlineMigrationRetirementLocked(c.state.Load(), direct, true, nil)
 		}
+		owned = direct[:len(direct)-1]
 		if len(owned) == 0 {
 			return false, nil, false, fmt.Errorf("%w: abandoning an online compaction needs one retired-extent slot",
 				storeio.ErrRetiredExtentCapacity)

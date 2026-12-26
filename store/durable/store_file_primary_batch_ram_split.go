@@ -81,7 +81,14 @@ func (c *Table) splitFullLeavesLocked(batch *WriteBatch) (retry bool, err error)
 		if err != nil || full == nil {
 			return retry, err
 		}
-		key := bytes.Clone(c.batchPrimaryMutations[full.mutationAt].key)
+		rawKey := c.batchPrimaryMutations[full.mutationAt].key
+		var keyStack [128]byte
+		var key []byte
+		if len(rawKey) <= len(keyStack) {
+			key = keyStack[:copy(keyStack[:], rawKey)]
+		} else {
+			key = bytes.Clone(rawKey)
+		}
 		split, err := c.splitLeafInMemoryLocked(full.resident, key)
 		if err != nil || !split {
 			return retry && err == nil, err
@@ -585,7 +592,7 @@ func (c *Table) flushRAMSplitTabletLocked(rs *overlayRAMSplitTablet, part *struc
 				return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
 			}
 			leaves := slices.Clone(borrowed)
-			part.leaves = make([]structuralPartLeaf, 0, rs.volatileLeaves)
+			part.leaves = slices.Grow(part.leaves[:0], rs.volatileLeaves)
 			for i := range leaves {
 				leaf := &leaves[i]
 				if leaf.Ref.Offset < volatileStart {

@@ -11,18 +11,19 @@ import (
 // runCut is a leaf with a run and the leaves that its rows turn into, encoded
 // from its columns.
 type runCut struct {
-	key     []byte // of a waiting row
-	route   storeio.ResidentPrimaryRoute
-	lease   storeio.PageLease
-	stripe  storeio.CompactPrimaryStripeView
-	header  storeio.CommonPrimaryLeafHeader
-	changes []storeio.CompactPrimaryChange
-	rows    int // after the changes
-	appends bool
-	perLeaf int // rows of each new leaf
-	planned bool
-	parts   []runPart
-	floors  [][]byte
+	key        []byte // of a waiting row
+	route      storeio.ResidentPrimaryRoute
+	lease      storeio.PageLease
+	stripe     storeio.CompactPrimaryStripeView
+	header     storeio.CommonPrimaryLeafHeader
+	changes    []storeio.CompactPrimaryChange
+	rows       int // after the changes
+	appends    bool
+	perLeaf    int // rows of each new leaf
+	planned    bool
+	parts      []runPart
+	floors     [][]byte
+	floorArena []byte
 }
 
 type runPart struct {
@@ -250,13 +251,18 @@ func (cut *runCut) release() {
 	clear(cut.changes)
 	cut.key, cut.stripe, cut.changes = nil, storeio.CompactPrimaryStripeView{}, cut.changes[:0]
 	clear(cut.floors)
+	cut.floorArena = cut.floorArena[:0]
 }
 
 // encodeRunCuts encodes the leaves of all cuts, on several cores when there are
 // enough of them.
 func (c *Table) encodeRunCuts(cuts []runCut, generation uint64) error {
 	type place struct{ cut, part int }
-	places := make([]place, 0, 3*len(cuts))
+	var placeStack [64]place
+	places := placeStack[:0]
+	if need := 3 * len(cuts); need > cap(places) {
+		places = make([]place, 0, need)
+	}
 	for attempt := range runCutAttempts {
 		places = places[:0]
 		for i := range cuts {
@@ -330,10 +336,23 @@ func (cut *runCut) encode(lane *primaryFoldLane, part *runPart, generation uint6
 // setFloors derives the fence of each leaf but the first, which keeps that of
 // the leaf it replaces.
 func (cut *runCut) setFloors() error {
+	total := 0
+	for i := 1; i < len(cut.parts); i++ {
+		total += len(cut.parts[i].first)
+	}
+	if cap(cut.floorArena) < total {
+		cut.floorArena = make([]byte, total)
+	} else {
+		cut.floorArena = cut.floorArena[:total]
+	}
+	arena := cut.floorArena[:0]
 	cut.floors = append(cut.floors[:0], nil)
 	for i := 1; i < len(cut.parts); i++ {
 		first := cut.parts[i].first
-		floor, err := storeio.ShortestPrimaryFence(make([]byte, len(first)), cut.parts[i-1].last, first)
+		start := len(arena)
+		arena = arena[:start+len(first)]
+		dst := arena[start : start+len(first) : start+len(first)]
+		floor, err := storeio.ShortestPrimaryFence(dst, cut.parts[i-1].last, first)
 		if err != nil {
 			return err
 		}
