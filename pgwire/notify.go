@@ -108,33 +108,41 @@ type pgNotifyCommand struct {
 const notifyLinearLimit = 16
 
 type notifyChannelEntry struct {
-	name string
-	subs []*session
+	nameOff uint32
+	nameLen uint32
+	subOff  uint32
+	subLen  uint32
 }
 
 type notifySnapshot struct {
-	entries []notifyChannelEntry
-	byName  *bytemap.Table[[]*session] // populated when len(entries) > notifyLinearLimit
+	entries   []notifyChannelEntry
+	nameArena []byte
+	allSubs   []*session
+	byName    bytemap.Table[uint32] // populated when len(entries) > notifyLinearLimit
 }
 
 func (s *notifySnapshot) lookup(channel string) []*session {
 	if s == nil {
 		return nil
 	}
-	if s.byName != nil {
-		subs, _ := s.byName.Get(byteview.Bytes(channel))
-		return subs
+	if s.byName.Len() > 0 {
+		idx, ok := s.byName.GetString(channel)
+		if !ok {
+			return nil
+		}
+		e := s.entries[idx]
+		return s.allSubs[e.subOff : e.subOff+e.subLen]
 	}
 	for i := range s.entries {
-		if s.entries[i].name == channel {
-			return s.entries[i].subs
+		e := s.entries[i]
+		if len(channel) == int(e.nameLen) && string(s.nameArena[e.nameOff:e.nameOff+e.nameLen]) == channel {
+			return s.allSubs[e.subOff : e.subOff+e.subLen]
 		}
 	}
 	return nil
 }
 
 type notifyChanSubs struct {
-	key  string
 	subs map[*session]struct{}
 }
 
@@ -143,64 +151,102 @@ type notifyHub struct {
 	snap atomic.Pointer[notifySnapshot]
 
 	mu       sync.RWMutex
-	channels map[string]*notifyChanSubs
-	bySess   map[*session]*bytemap.Set
+	channels bytemap.Table[uint32]
+	chanSlab []notifyChanSubs
+	chanFree []uint32
+
+	bySess   map[*session]uint32
+	sessSlab []bytemap.Set
+	sessFree []uint32
 }
 
 func newNotifyHub() *notifyHub {
-	return &notifyHub{
-		channels: make(map[string]*notifyChanSubs),
-		bySess:   make(map[*session]*bytemap.Set),
-	}
+	return &notifyHub{}
 }
 
 // rebuildSnapshotLocked publishes a fresh immutable snapshot for wait-free
 // publish() calls. Must be called with h.mu held for writing.
 func (h *notifyHub) rebuildSnapshotLocked() {
-	n := len(h.channels)
+	n := h.channels.Len()
 	if n == 0 {
 		h.snap.Store(nil)
 		return
 	}
-	entries := make([]notifyChannelEntry, 0, n)
-	var byName *bytemap.Table[[]*session]
-	if n > notifyLinearLimit {
-		byName = bytemap.NewTable[[]*session](n)
+	totalSubs := 0
+	totalNameBytes := 0
+	h.channels.Iterate(func(ch []byte, idx uint32) bool {
+		totalSubs += len(h.chanSlab[idx].subs)
+		totalNameBytes += len(ch)
+		return true
+	})
+	snap := &notifySnapshot{
+		entries:   make([]notifyChannelEntry, 0, n),
+		nameArena: make([]byte, 0, totalNameBytes),
+		allSubs:   make([]*session, 0, totalSubs),
 	}
-	for ch, cs := range h.channels {
-		list := make([]*session, 0, len(cs.subs))
-		for sub := range cs.subs {
-			list = append(list, sub)
-		}
-		entries = append(entries, notifyChannelEntry{name: ch, subs: list})
-		if byName != nil {
-			byName.Put(byteview.Bytes(ch), list)
-		}
+	useIndex := n > notifyLinearLimit
+	if useIndex {
+		snap.byName.Reserve(n)
 	}
-	h.snap.Store(&notifySnapshot{entries: entries, byName: byName})
+	h.channels.Iterate(func(ch []byte, idx uint32) bool {
+		nameOff := uint32(len(snap.nameArena))
+		snap.nameArena = append(snap.nameArena, ch...)
+		subOff := uint32(len(snap.allSubs))
+		for sub := range h.chanSlab[idx].subs {
+			snap.allSubs = append(snap.allSubs, sub)
+		}
+		entryIdx := uint32(len(snap.entries))
+		snap.entries = append(snap.entries, notifyChannelEntry{
+			nameOff: nameOff,
+			nameLen: uint32(len(ch)),
+			subOff:  subOff,
+			subLen:  uint32(len(snap.allSubs)) - subOff,
+		})
+		if useIndex {
+			snap.byName.Put(ch, entryIdx)
+		}
+		return true
+	})
+	h.snap.Store(snap)
 }
 
 // subscribe registers s on channel (idempotent) and returns s's active channel count.
 func (h *notifyHub) subscribe(s *session, channel string) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	cs := h.channels[channel]
-	if cs == nil {
-		ch := strings.Clone(channel)
-		cs = &notifyChanSubs{
-			key:  ch,
-			subs: make(map[*session]struct{}, 1),
+	chanIdx, ok := h.channels.GetString(channel)
+	if !ok {
+		if n := len(h.chanFree); n > 0 {
+			chanIdx = h.chanFree[n-1]
+			h.chanFree = h.chanFree[:n-1]
+			h.chanSlab[chanIdx].subs = make(map[*session]struct{}, 1)
+		} else {
+			chanIdx = uint32(len(h.chanSlab))
+			h.chanSlab = append(h.chanSlab, notifyChanSubs{
+				subs: make(map[*session]struct{}, 1),
+			})
 		}
-		h.channels[ch] = cs
+		h.channels.PutString(channel, chanIdx)
 	}
+	cs := &h.chanSlab[chanIdx]
 	_, existed := cs.subs[s]
 	cs.subs[s] = struct{}{}
-	chans := h.bySess[s]
-	if chans == nil {
-		chans = bytemap.NewSet(1)
-		h.bySess[s] = chans
+	if h.bySess == nil {
+		h.bySess = make(map[*session]uint32)
 	}
-	chans.Add(byteview.Bytes(cs.key))
+	sessIdx, hasSess := h.bySess[s]
+	if !hasSess {
+		if n := len(h.sessFree); n > 0 {
+			sessIdx = h.sessFree[n-1]
+			h.sessFree = h.sessFree[:n-1]
+		} else {
+			sessIdx = uint32(len(h.sessSlab))
+			h.sessSlab = append(h.sessSlab, bytemap.Set{})
+		}
+		h.bySess[s] = sessIdx
+	}
+	chans := &h.sessSlab[sessIdx]
+	chans.AddString(channel)
 	if !existed {
 		h.rebuildSnapshotLocked()
 	}
@@ -212,24 +258,30 @@ func (h *notifyHub) unsubscribe(s *session, channel string) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	changed := false
-	if cs := h.channels[channel]; cs != nil {
-		if _, ok := cs.subs[s]; ok {
+	if chanIdx, ok := h.channels.GetString(channel); ok {
+		cs := &h.chanSlab[chanIdx]
+		if _, exists := cs.subs[s]; exists {
 			delete(cs.subs, s)
 			changed = true
 			if len(cs.subs) == 0 {
-				delete(h.channels, channel)
+				h.channels.DeleteString(channel)
+				cs.subs = nil
+				h.chanFree = append(h.chanFree, chanIdx)
 			}
 		}
 	}
 	if changed {
 		h.rebuildSnapshotLocked()
 	}
-	chans := h.bySess[s]
-	if chans == nil {
+	sessIdx, hasSess := h.bySess[s]
+	if !hasSess {
 		return 0
 	}
-	chans.Delete(byteview.Bytes(channel))
+	chans := &h.sessSlab[sessIdx]
+	chans.DeleteString(channel)
 	if chans.Len() == 0 {
+		_ = chans.Close()
+		h.sessFree = append(h.sessFree, sessIdx)
 		delete(h.bySess, s)
 		return 0
 	}
@@ -240,20 +292,31 @@ func (h *notifyHub) unsubscribe(s *session, channel string) int {
 func (h *notifyHub) unsubscribeAll(s *session) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	chans := h.bySess[s]
-	if chans == nil || chans.Len() == 0 {
+	sessIdx, hasSess := h.bySess[s]
+	if !hasSess {
+		return
+	}
+	chans := &h.sessSlab[sessIdx]
+	if chans.Len() == 0 {
+		_ = chans.Close()
+		h.sessFree = append(h.sessFree, sessIdx)
+		delete(h.bySess, s)
 		return
 	}
 	chans.Iterate(func(ch []byte) bool {
-		k := byteview.String(ch)
-		if cs := h.channels[k]; cs != nil {
+		if chanIdx, ok := h.channels.Get(ch); ok {
+			cs := &h.chanSlab[chanIdx]
 			delete(cs.subs, s)
 			if len(cs.subs) == 0 {
-				delete(h.channels, k)
+				h.channels.Delete(ch)
+				cs.subs = nil
+				h.chanFree = append(h.chanFree, chanIdx)
 			}
 		}
 		return true
 	})
+	_ = chans.Close()
+	h.sessFree = append(h.sessFree, sessIdx)
 	delete(h.bySess, s)
 	h.rebuildSnapshotLocked()
 }

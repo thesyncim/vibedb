@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -22,10 +23,13 @@ type paramIndexEntry struct {
 	p         *parameter
 }
 
-// paramIndex maps lowercase parameter names to their canonical entry in
-// parameters. It is populated once in init after every settings.All entry has
-// been registered and is strictly read-only thereafter.
-var paramIndex map[string]paramIndexEntry
+// paramIndexTable maps lowercase parameter names to indices in
+// paramIndexEntries. It is populated once in init after every settings.All
+// entry has been registered and is strictly read-only thereafter.
+var (
+	paramIndexTable   bytemap.Table[uint32]
+	paramIndexEntries []paramIndexEntry
+)
 
 func init() {
 	for _, def := range settings.All() {
@@ -42,16 +46,20 @@ func init() {
 			why:     def.Short,
 		}
 	}
-	paramIndex = make(map[string]paramIndexEntry, len(parameters))
+	paramIndexEntries = make([]paramIndexEntry, 0, len(parameters))
+	paramIndexTable.Reserve(len(parameters))
 	for canonical, p := range parameters {
-		paramIndex[asciiLowerIfUpper(canonical)] = paramIndexEntry{canonical: canonical, p: p}
+		idx := uint32(len(paramIndexEntries))
+		paramIndexEntries = append(paramIndexEntries, paramIndexEntry{canonical: canonical, p: p})
+		paramIndexTable.PutString(asciiLowerIfUpper(canonical), idx)
 	}
 }
 
 // lookupParameterFast resolves name case-insensitively against parameters in
 // O(1) without allocating on common names (<= 64 bytes).
 func lookupParameterFast(name string) (string, *parameter, bool) {
-	if e, ok := paramIndex[name]; ok {
+	if idx, ok := paramIndexTable.GetString(name); ok {
+		e := paramIndexEntries[idx]
 		return e.canonical, e.p, true
 	}
 	if !hasASCIIUpper(name) {
@@ -66,12 +74,14 @@ func lookupParameterFast(name string) (string, *parameter, bool) {
 			}
 			stack[i] = c
 		}
-		if e, ok := paramIndex[string(stack[:len(name)])]; ok {
+		if idx, ok := paramIndexTable.Get(stack[:len(name)]); ok {
+			e := paramIndexEntries[idx]
 			return e.canonical, e.p, true
 		}
 		return name, nil, false
 	}
-	if e, ok := paramIndex[strings.ToLower(name)]; ok {
+	if idx, ok := paramIndexTable.GetString(strings.ToLower(name)); ok {
+		e := paramIndexEntries[idx]
 		return e.canonical, e.p, true
 	}
 	return name, nil, false

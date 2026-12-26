@@ -1099,19 +1099,18 @@ func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *c
 func (s *Server) discoveryOID(name string) uint32 {
 	s.catalogMu.Lock()
 	defer s.catalogMu.Unlock()
-	if oid := s.catalogIDs[name]; oid != 0 {
+	if oid, ok := s.catalogIDs.GetString(name); ok {
 		return oid
 	}
-	if len(s.catalogIDs) >= 65536 || len(name) > (4<<20)-s.catalogNameBytes {
+	if s.catalogIDs.Len() >= 65536 || len(name) > (4<<20)-s.catalogNameBytes {
 		return 0
 	}
-	if s.catalogIDs == nil {
-		s.catalogIDs = make(map[string]uint32)
+	if s.catalogNext == 0 {
 		s.catalogNext = firstCatalogTableOID
 	}
 	oid := s.catalogNext
 	s.catalogNext++
-	s.catalogIDs[strings.Clone(name)] = oid
+	s.catalogIDs.PutString(name, oid)
 	s.catalogNameBytes += len(name)
 	return oid
 }
