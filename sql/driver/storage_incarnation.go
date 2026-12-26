@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -114,10 +115,11 @@ func (d *database) recoverOrphanedTableStorage(protected map[string]string) erro
 	}
 	defer directory.Close()
 
-	protectedNames := make(map[string]struct{}, len(protected)*2)
+	var protectedNames bytemap.Set
+	protectedNames.Reserve(len(protected) * 2)
 	for path, name := range protected {
 		base := filepath.Base(path)
-		protectedNames[base] = struct{}{}
+		protectedNames.AddString(base)
 		meta := d.catalog.Tables[name]
 		protectJournal := meta != nil && meta.Materialized
 		if apply := d.catalog.ReplicatedApply; apply != nil &&
@@ -132,8 +134,8 @@ func (d *database) recoverOrphanedTableStorage(protected map[string]string) erro
 			}
 		}
 		if protectJournal {
-			protectedNames[base+".rjournal"] = struct{}{}
-			protectedNames[base+durable.SplitArchiveSuffix] = struct{}{}
+			protectedNames.AddString(base + ".rjournal")
+			protectedNames.AddString(base + durable.SplitArchiveSuffix)
 		}
 	}
 	removed := false
@@ -150,7 +152,7 @@ func (d *database) recoverOrphanedTableStorage(protected map[string]string) erro
 				)
 				break
 			}
-			if _, keep := protectedNames[name]; keep || !managedStorageName(name) {
+			if protectedNames.HasString(name) || !managedStorageName(name) {
 				continue
 			}
 			if removeErr := os.Remove(filepath.Join(d.dataDir, name)); removeErr != nil &&
@@ -441,14 +443,11 @@ func (d *database) checkRoleTablePrivilege(role, table string, priv sqlast.Table
 	if snap == nil {
 		return permissionDeniedError(role, table, p)
 	}
-	entry, ok := snap.roles[role]
+	entry, ok := snap.lookupRole(role)
 	if !ok {
 		return &PermissionDeniedError{Detail: fmt.Sprintf("active role %q no longer exists", role)}
 	}
-	if entry.superuser {
-		return nil
-	}
-	if entry.privs[table]&p != p {
+	if !entry.hasPrivilege(table, p) {
 		return permissionDeniedError(role, table, p)
 	}
 	return nil
@@ -1052,13 +1051,13 @@ func (d *database) discardUnpublishedStorageLocked(
 	}
 	removed := false
 	removeFailed := false
-	seen := make(map[string]struct{}, len(paths)*2)
+	var seen bytemap.Set
+	seen.Reserve(len(paths) * 2)
 	for _, path := range paths {
 		for _, candidate := range []string{path, durable.RecoveryJournalPath(path)} {
-			if _, duplicate := seen[candidate]; duplicate {
+			if !seen.AddString(candidate) {
 				continue
 			}
-			seen[candidate] = struct{}{}
 			if err := os.Remove(candidate); err != nil && !os.IsNotExist(err) {
 				result = errors.Join(result, err)
 				removeFailed = true

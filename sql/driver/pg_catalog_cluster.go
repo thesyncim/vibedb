@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	vibesql "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -80,6 +81,9 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 	slices.SortFunc(sortedTables, func(a, b TableInfo) int { return strings.Compare(a.Name, b.Name) })
 
 	snap.tables = make([]pgCatalogTableSnap, 0, len(sortedTables))
+	var serialSet bytemap.Set
+	var pkSet bytemap.Set
+	var seenPtr bytemap.Set
 	for _, tbl := range sortedTables {
 		tblOID := snap.oids.oidFor("rel:" + tbl.Name)
 		meta := &tableMeta{
@@ -106,7 +110,7 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 				Populated: tbl.MaterializedView.Populated,
 			}
 		}
-		var serialByPtr map[string]bool
+		serialSet.Reset()
 		if len(tbl.Columns) != 0 {
 			fields := make([]schemaFieldMeta, len(tbl.Columns))
 			for i, c := range tbl.Columns {
@@ -121,10 +125,7 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 					SQLType:          c.SQLType,
 				}
 				if c.Serial {
-					if serialByPtr == nil {
-						serialByPtr = make(map[string]bool, 2)
-					}
-					serialByPtr[c.Path] = true
+					serialSet.AddString(c.Path)
 				}
 			}
 			meta.Schema = &schemaMeta{Root: uint16(store.SchemaObject), Fields: fields}
@@ -141,25 +142,26 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 		if !meta.isMaterializedView() {
 			pkPtrs = tablePrimaryKeyPointers(meta)
 		}
-		pkSet := make(map[string]struct{}, len(pkPtrs))
+		pkSet.Reset()
+		pkSet.Reserve(len(pkPtrs))
 		for _, p := range pkPtrs {
-			pkSet[p] = struct{}{}
+			pkSet.AddString(p)
 		}
 		cols := make([]pgCatalogColSnap, 0, len(tbl.Columns)+len(pkPtrs))
 		colByPtr := make(map[string]int64, len(tbl.Columns)+len(pkPtrs))
-		seenPtr := make(map[string]struct{}, len(tbl.Columns)+len(pkPtrs))
+		seenPtr.Reset()
+		seenPtr.Reserve(len(tbl.Columns) + len(pkPtrs))
 		if meta.Schema != nil {
 			for _, f := range meta.Schema.Fields {
 				if meta.isMaterializedView() && f.Path == matViewPrimaryKey {
 					continue
 				}
-				if _, dup := seenPtr[f.Path]; dup {
+				if !seenPtr.AddString(f.Path) {
 					continue
 				}
-				seenPtr[f.Path] = struct{}{}
 				attnum := int64(len(cols) + 1)
-				_, isPK := pkSet[f.Path]
-				isSerial := serialByPtr[f.Path] || (f.Identity == "" && f.IdentitySequence != "")
+				isPK := pkSet.HasString(f.Path)
+				isSerial := serialSet.HasString(f.Path) || (f.Identity == "" && f.IdentitySequence != "")
 				defaultSQL := f.DefaultSQL
 				if defaultSQL == "" && isSerial && f.IdentitySequence != "" {
 					defaultSQL = "nextval('" + escapeSQLSingleQuote(f.IdentitySequence) + "')"
@@ -184,10 +186,9 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 			for _, outName := range meta.MaterializedView.Outputs {
 				escaped := strings.ReplaceAll(strings.ReplaceAll(outName, "~", "~0"), "/", "~1")
 				ptr := "/" + escaped
-				if _, dup := seenPtr[ptr]; dup {
+				if !seenPtr.AddString(ptr) {
 					continue
 				}
-				seenPtr[ptr] = struct{}{}
 				attnum := int64(len(cols) + 1)
 				cols = append(cols, pgCatalogColSnap{
 					attnum:  attnum,
@@ -199,10 +200,9 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 			}
 		}
 		for _, ptr := range pkPtrs {
-			if _, ok := seenPtr[ptr]; ok {
+			if !seenPtr.AddString(ptr) {
 				continue
 			}
-			seenPtr[ptr] = struct{}{}
 			attnum := int64(len(cols) + 1)
 			cols = append(cols, pgCatalogColSnap{
 				attnum:  attnum,
@@ -215,10 +215,9 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 		}
 		for _, idx := range meta.Indexes {
 			for _, ptr := range idx.Paths {
-				if _, ok := seenPtr[ptr]; ok {
+				if !seenPtr.AddString(ptr) {
 					continue
 				}
-				seenPtr[ptr] = struct{}{}
 				attnum := int64(len(cols) + 1)
 				cols = append(cols, pgCatalogColSnap{
 					attnum:  attnum,

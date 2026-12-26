@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -211,12 +212,19 @@ func BuildVirtualPGCatalogWithExtensionsAndGraphs(
 	snap.availableExtensions = ext.PGAvailableExtensionRows(extMgr)
 
 	var db store.Database
-	seen := make(map[string]struct{}, len(depNames))
-	for _, depName := range depNames {
-		if _, dup := seen[depName]; dup {
+	var seen bytemap.Set
+	useSet := len(depNames) > 16
+	if useSet {
+		seen.Reserve(len(depNames))
+	}
+	for i, depName := range depNames {
+		if useSet {
+			if !seen.AddString(depName) {
+				continue
+			}
+		} else if slices.Contains(depNames[:i], depName) {
 			continue
 		}
-		seen[depName] = struct{}{}
 		canonical := canonicalVirtualCatalogTable(depName)
 		if canonical == "" {
 			continue

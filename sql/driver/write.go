@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/rowkey"
 	"github.com/thesyncim/vibedb/query"
@@ -382,35 +383,46 @@ func (d *database) dropTableLockedContextJob(
 	retiredBefore := len(d.retired)
 	meta := d.catalog.Tables[name]
 	storagePath := d.tablePathForMeta(meta)
+	type savedOwnedSeq struct {
+		name string
+		meta *sequenceMeta
+	}
+	type savedTableFKs struct {
+		table string
+		fks   []foreignKeyMeta
+	}
+	type savedViewEntry struct {
+		name string
+		meta *viewMeta
+	}
+	var rb struct {
+		ownedSeqs           []savedOwnedSeq
+		savedFKs            []savedTableFKs
+		savedViews          []savedViewEntry
+		savedPropGraphMetas map[string]*propertyGraphMeta
+		savedPropGraphs     map[string]*propertyGraph
+	}
 	var ownedSeqNames []string
-	var ownedSeqMetas map[string]*sequenceMeta
 	for seqName, seqMeta := range d.catalog.Sequences {
 		if seqMeta != nil && seqMeta.OwnerTable == name {
-			if ownedSeqMetas == nil {
-				ownedSeqMetas = make(map[string]*sequenceMeta)
-			}
 			ownedSeqNames = append(ownedSeqNames, seqName)
-			ownedSeqMetas[seqName] = seqMeta
+			rb.ownedSeqs = append(rb.ownedSeqs, savedOwnedSeq{name: seqName, meta: seqMeta})
 		}
 	}
-	var savedFKs map[string][]foreignKeyMeta
-	var savedPropGraphMetas map[string]*propertyGraphMeta
-	var savedPropGraphs map[string]*propertyGraph
-	var savedViews map[string]*viewMeta
 	savedGrants := cloneCatalogGrants(d.catalog.Grants)
 	grantsChanged := false
 	if drop.Cascade {
 		if depViews := dependentViews(d.catalog.Views, name, false); len(depViews) != 0 {
-			savedViews = make(map[string]*viewMeta, len(depViews))
+			rb.savedViews = make([]savedViewEntry, 0, len(depViews))
 			for _, dep := range depViews {
-				savedViews[dep] = d.catalog.Views[dep]
+				rb.savedViews = append(rb.savedViews, savedViewEntry{name: dep, meta: d.catalog.Views[dep]})
 				delete(d.catalog.Views, dep)
 				if d.removeObjectGrantsLocked(dep) {
 					grantsChanged = true
 				}
 			}
 		}
-		_, savedPropGraphMetas, savedPropGraphs = d.dropDependentPropertyGraphsLocked(name)
+		_, rb.savedPropGraphMetas, rb.savedPropGraphs = d.dropDependentPropertyGraphsLocked(name)
 		for otherName, otherTable := range d.tables {
 			if otherName == name || otherTable == nil || otherTable.meta == nil || len(otherTable.meta.ForeignKeys) == 0 {
 				continue
@@ -425,10 +437,7 @@ func (d *database) dropTableLockedContextJob(
 				remaining = append(remaining, otherTable.meta.ForeignKeys[i])
 			}
 			if changed {
-				if savedFKs == nil {
-					savedFKs = make(map[string][]foreignKeyMeta)
-				}
-				savedFKs[otherName] = otherTable.meta.ForeignKeys
+				rb.savedFKs = append(rb.savedFKs, savedTableFKs{table: otherName, fks: otherTable.meta.ForeignKeys})
 				otherTable.meta.ForeignKeys = remaining
 			}
 		}
@@ -458,24 +467,24 @@ func (d *database) dropTableLockedContextJob(
 			if grantsChanged {
 				d.catalog.Grants = savedGrants
 			}
-			for otherName, prevFKs := range savedFKs {
-				if otherTable := d.tables[otherName]; otherTable != nil && otherTable.meta != nil {
-					otherTable.meta.ForeignKeys = prevFKs
+			for _, sf := range rb.savedFKs {
+				if otherTable := d.tables[sf.table]; otherTable != nil && otherTable.meta != nil {
+					otherTable.meta.ForeignKeys = sf.fks
 				}
 			}
-			for seqName, seqMeta := range ownedSeqMetas {
-				d.catalog.Sequences[seqName] = seqMeta
+			for _, os := range rb.ownedSeqs {
+				d.catalog.Sequences[os.name] = os.meta
 			}
-			for gName, gMeta := range savedPropGraphMetas {
+			for gName, gMeta := range rb.savedPropGraphMetas {
 				d.catalog.PropertyGraphs[gName] = gMeta
 			}
-			for gName, gVal := range savedPropGraphs {
+			for gName, gVal := range rb.savedPropGraphs {
 				if gVal != nil {
 					d.propertyGraphs[gName] = gVal
 				}
 			}
-			for vName, vMeta := range savedViews {
-				d.catalog.Views[vName] = vMeta
+			for _, sv := range rb.savedViews {
+				d.catalog.Views[sv.name] = sv.meta
 			}
 			d.catalog.Tables[name] = meta
 			d.tables[name] = t
@@ -669,52 +678,111 @@ func (d *database) createTableLockedContextJob(
 			return nil, err
 		}
 		if schemaMetaVal != nil {
-			defaultByPath := make(map[string]string)
-			identityByPath := make(map[string]string)
-			identitySeqByPath := make(map[string]string)
-			generatedByPath := make(map[string]string)
-			exactNumericByPath := make(map[string]bool)
-			sqlTypeByPath := make(map[string]string)
+			type createColumnMeta struct {
+				pathOff      uint32
+				pathLen      uint32
+				defaultSQL   string
+				identity     string
+				identitySeq  string
+				generatedSQL string
+				sqlType      string
+				exactNumeric bool
+			}
+			var colMetaIdx bytemap.Table[uint32]
+			var colMetas []createColumnMeta
+			var ptrArena []byte
+			var ptrBuf []byte
+			useIdx := len(ct.Columns) > 16
+			lookupColMeta := func(ptr []byte) (int, bool) {
+				if useIdx {
+					idx, ok := colMetaIdx.Get(ptr)
+					return int(idx), ok
+				}
+				for i := range colMetas {
+					cm := &colMetas[i]
+					if int(cm.pathLen) == len(ptr) && string(ptrArena[cm.pathOff:cm.pathOff+cm.pathLen]) == string(ptr) {
+						return i, true
+					}
+				}
+				return -1, false
+			}
+			lookupColMetaString := func(ptr string) (int, bool) {
+				if useIdx {
+					idx, ok := colMetaIdx.GetString(ptr)
+					return int(idx), ok
+				}
+				for i := range colMetas {
+					cm := &colMetas[i]
+					if int(cm.pathLen) == len(ptr) && string(ptrArena[cm.pathOff:cm.pathOff+cm.pathLen]) == ptr {
+						return i, true
+					}
+				}
+				return -1, false
+			}
+			ensureColMeta := func(ptr []byte) *createColumnMeta {
+				if idx, ok := lookupColMeta(ptr); ok {
+					return &colMetas[idx]
+				}
+				off := uint32(len(ptrArena))
+				ptrArena = append(ptrArena, ptr...)
+				idx := len(colMetas)
+				colMetas = append(colMetas, createColumnMeta{
+					pathOff: off,
+					pathLen: uint32(len(ptr)),
+				})
+				if useIdx {
+					colMetaIdx.Put(ptr, uint32(idx))
+				}
+				return &colMetas[idx]
+			}
 			for _, col := range ct.Columns {
 				if col.Path != nil {
-					colPath := string(col.Path.AppendPointer(nil))
-					colName := strings.TrimPrefix(colPath, "/")
-					if col.HasDefault && col.DefaultSQL != "" {
-						defaultByPath[colPath] = col.DefaultSQL
-					}
-					if col.HasGenerated && col.GeneratedSQL != "" {
-						generatedByPath[colPath] = col.GeneratedSQL
-					}
-					if col.ExactNumeric {
-						exactNumericByPath[colPath] = true
-					}
-					if col.SQLType != "" {
-						sqlTypeByPath[colPath] = col.SQLType
-					}
-					if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
-						if createdSequences == nil {
-							createdSequences = make(map[string]*sequenceMeta)
+					hasDef := col.HasDefault && col.DefaultSQL != ""
+					hasGen := col.HasGenerated && col.GeneratedSQL != ""
+					hasSeq := col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone
+					hasAttr := hasDef || hasGen || col.ExactNumeric || col.SQLType != "" || hasSeq
+					if hasAttr {
+						ptrBuf = col.Path.AppendPointer(ptrBuf[:0])
+						cm := ensureColMeta(ptrBuf)
+						if hasDef {
+							cm.defaultSQL = col.DefaultSQL
 						}
-						seqName := d.allocateOwnedSequenceNameLocked(definition.Name, colName, createdSequences)
-						state, seqErr := columnSequence(col.Serial, col.IdentityOptions, definition.Name, colName)
-						if seqErr != nil {
-							return nil, seqErr
+						if hasGen {
+							cm.generatedSQL = col.GeneratedSQL
 						}
-						createdSequences[seqName] = &state
-						identitySeqByPath[colPath] = seqName
-						if col.Serial != sqlast.SerialNone {
-							defaultByPath[colPath] = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
-						} else if col.Identity == sqlast.IdentityAlways {
-							identityByPath[colPath] = "always"
-						} else if col.Identity == sqlast.IdentityByDefault {
-							identityByPath[colPath] = "by_default"
+						if col.ExactNumeric {
+							cm.exactNumeric = true
+						}
+						if col.SQLType != "" {
+							cm.sqlType = col.SQLType
+						}
+						if hasSeq {
+							colName := strings.TrimPrefix(string(ptrBuf), "/")
+							if createdSequences == nil {
+								createdSequences = make(map[string]*sequenceMeta)
+							}
+							seqName := d.allocateOwnedSequenceNameLocked(definition.Name, colName, createdSequences)
+							state, seqErr := columnSequence(col.Serial, col.IdentityOptions, definition.Name, colName)
+							if seqErr != nil {
+								return nil, seqErr
+							}
+							createdSequences[seqName] = &state
+							cm.identitySeq = seqName
+							if col.Serial != sqlast.SerialNone {
+								cm.defaultSQL = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
+							} else if col.Identity == sqlast.IdentityAlways {
+								cm.identity = "always"
+							} else if col.Identity == sqlast.IdentityByDefault {
+								cm.identity = "by_default"
+							}
 						}
 					}
 				}
 				if col.CheckSQL != "" {
 					chkName := col.CheckName
 					if chkName == "" && col.Path != nil {
-						colName := columnNameFromPointer(string(col.Path.AppendPointer(nil)))
+						ptrBuf = col.Path.AppendPointer(ptrBuf[:0])
+						colName := columnNameFromPointer(string(ptrBuf))
 						base := definition.Name + "_" + colName + "_check"
 						chkName = base
 						for suffix := 1; slices.Contains(checkNames, chkName); suffix++ {
@@ -724,33 +792,41 @@ func (d *database) createTableLockedContextJob(
 					addCheck(chkName, col.CheckSQL)
 				}
 			}
-			for i := range schemaMetaVal.Fields {
-				p := schemaMetaVal.Fields[i].Path
-				if defSQL, ok := defaultByPath[p]; ok {
-					schemaMetaVal.Fields[i].DefaultSQL = defSQL
-				}
-				if idKind, ok := identityByPath[p]; ok {
-					schemaMetaVal.Fields[i].Identity = idKind
-				}
-				if idSeq, ok := identitySeqByPath[p]; ok {
-					schemaMetaVal.Fields[i].IdentitySequence = idSeq
-				}
-				if genSQL, ok := generatedByPath[p]; ok {
-					schemaMetaVal.Fields[i].GeneratedExpr = genSQL
-				}
-				if exactNumericByPath[p] {
-					schemaMetaVal.Fields[i].ExactNumeric = true
-				}
-				if st, ok := sqlTypeByPath[p]; ok {
-					schemaMetaVal.Fields[i].SQLType = st
+			if len(colMetas) > 0 {
+				for i := range schemaMetaVal.Fields {
+					idx, ok := lookupColMetaString(schemaMetaVal.Fields[i].Path)
+					if !ok {
+						continue
+					}
+					cm := &colMetas[idx]
+					if cm.defaultSQL != "" {
+						schemaMetaVal.Fields[i].DefaultSQL = cm.defaultSQL
+					}
+					if cm.identity != "" {
+						schemaMetaVal.Fields[i].Identity = cm.identity
+					}
+					if cm.identitySeq != "" {
+						schemaMetaVal.Fields[i].IdentitySequence = cm.identitySeq
+					}
+					if cm.generatedSQL != "" {
+						schemaMetaVal.Fields[i].GeneratedExpr = cm.generatedSQL
+					}
+					if cm.exactNumeric {
+						schemaMetaVal.Fields[i].ExactNumeric = true
+					}
+					if cm.sqlType != "" {
+						schemaMetaVal.Fields[i].SQLType = cm.sqlType
+					}
 				}
 			}
 		} else {
+			var ptrBuf []byte
 			for _, col := range ct.Columns {
 				if col.CheckSQL != "" {
 					chkName := col.CheckName
 					if chkName == "" && col.Path != nil {
-						colName := columnNameFromPointer(string(col.Path.AppendPointer(nil)))
+						ptrBuf = col.Path.AppendPointer(ptrBuf[:0])
+						colName := columnNameFromPointer(string(ptrBuf))
 						base := definition.Name + "_" + colName + "_check"
 						chkName = base
 						for suffix := 1; slices.Contains(checkNames, chkName); suffix++ {
