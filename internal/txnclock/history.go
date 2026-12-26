@@ -1,19 +1,22 @@
 package txnclock
 
-import "strings"
+import (
+	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
 
 // ExternalHistory is bounded first-committer-wins history whose revisions are
 // assigned by an external database-global sequencer. One history belongs to one
-// table, so its string keys need no table-name encoding.
+// table, so its keys need no table-name encoding.
 //
 // LastWrite supports coarse table dependencies. Floor marks exact point
 // dependencies begun before a bounded-history reset as conflicting. Writes owns
-// every retained key (via immutable per-batch byte slabs) and therefore never
-// pins a caller's transaction arena.
+// every retained key inside a pointer-free bytemap.Table arena and therefore
+// never pins a caller's transaction arena or exposes key pointers to the GC.
 type ExternalHistory struct {
 	LastWrite uint64
 	Floor     uint64
-	Writes    map[string]uint64
+	Writes    *bytemap.Table[uint64]
 }
 
 // ConflictPoint reports whether key changed after begin, or whether this
@@ -25,7 +28,11 @@ func (h *ExternalHistory) ConflictPoint(begin uint64, key string) bool {
 	if h.Floor != 0 && begin < h.Floor {
 		return true
 	}
-	return h.Writes[key] > begin
+	if h.Writes == nil {
+		return false
+	}
+	rev, ok := h.Writes.Get(byteview.Bytes(key))
+	return ok && rev > begin
 }
 
 // ConflictTable reports whether any key in the table changed after
@@ -62,32 +69,14 @@ func (h *ExternalHistory) recordAt(
 		h.Floor = 0
 	}
 
-	if h.Writes == nil && unique && len(keys) <= HistoryKeys {
-		var b strings.Builder
-		totalBytes := 0
+	if h.Writes == nil && len(keys) <= HistoryKeys {
+		// Duplicates overwrite in place without increasing Len, so the table
+		// always stays within HistoryKeys for both unique and non-unique inputs.
+		writes := bytemap.NewTable[uint64](len(keys))
 		for _, key := range keys {
-			totalBytes += len(key)
+			writes.Put(byteview.Bytes(key), revision)
 		}
-		if totalBytes > 0 {
-			b.Grow(totalBytes)
-		}
-		for _, key := range keys {
-			if len(key) > 0 {
-				b.WriteString(key)
-			}
-		}
-		slab := b.String()
-		h.Writes = make(map[string]uint64, len(keys))
-		off := 0
-		for _, key := range keys {
-			n := len(key)
-			if n == 0 {
-				h.Writes[""] = revision
-				continue
-			}
-			h.Writes[slab[off:off+n]] = revision
-			off += n
-		}
+		h.Writes = writes
 		return
 	}
 	var stackIdx [64]uint32
@@ -97,122 +86,91 @@ func (h *ExternalHistory) recordAt(
 	} else {
 		idxBuf = make([]uint32, 0, len(keys))
 	}
-	newIdx, newBytes := collectNewExternalKeys(h.Writes, keys, unique, idxBuf)
-	if len(h.Writes)+len(newIdx) > HistoryKeys {
+	newIdx := collectNewExternalKeys(h.Writes, keys, unique, idxBuf)
+	writesLen := 0
+	if h.Writes != nil {
+		writesLen = h.Writes.Len()
+	}
+	if writesLen+len(newIdx) > HistoryKeys {
 		h.prune(oldest)
-		newIdx, newBytes = collectNewExternalKeys(h.Writes, keys, unique, newIdx[:0])
-		if len(h.Writes)+len(newIdx) > HistoryKeys {
+		newIdx = collectNewExternalKeys(h.Writes, keys, unique, newIdx[:0])
+		writesLen = 0
+		if h.Writes != nil {
+			writesLen = h.Writes.Len()
+		}
+		if writesLen+len(newIdx) > HistoryKeys {
 			h.Floor = revision
 			h.Writes = nil
 			return
 		}
 	}
 	if h.Writes == nil {
-		h.Writes = make(map[string]uint64, len(newIdx))
-	}
-	if len(newIdx) != len(keys) {
+		h.Writes = bytemap.NewTable[uint64](len(newIdx))
+	} else if len(newIdx) != len(keys) {
 		for _, key := range keys {
-			if _, exists := h.Writes[key]; exists {
-				h.Writes[key] = revision
+			if ptr, exists := h.Writes.GetPtr(byteview.Bytes(key)); exists {
+				*ptr = revision
 			}
 		}
 	}
-	// Copy all new keys into one immutable string slab instead of calling
-	// strings.Clone per key (eliminates up to 4,096 heap allocations per batch).
-	var b strings.Builder
-	if newBytes > 0 {
-		b.Grow(newBytes)
-	}
+	// bytemap.Table.Put copies each key into its single pointer-free byte arena.
 	for _, i := range newIdx {
-		key := keys[i]
-		if len(key) > 0 {
-			b.WriteString(key)
-		}
-	}
-	slab := b.String()
-	off := 0
-	for _, i := range newIdx {
-		n := len(keys[i])
-		if n == 0 {
-			h.Writes[""] = revision
-			continue
-		}
-		h.Writes[slab[off:off+n]] = revision
-		off += n
+		h.Writes.Put(byteview.Bytes(keys[i]), revision)
 	}
 }
 
 func (h *ExternalHistory) prune(oldest uint64) {
+	if h.Writes == nil || h.Writes.Len() == 0 {
+		h.Writes = nil
+		return
+	}
 	remaining := 0
-	totalBytes := 0
-	for key, revision := range h.Writes {
+	h.Writes.Iterate(func(_ []byte, revision uint64) bool {
 		if revision > oldest {
 			remaining++
-			totalBytes += len(key)
 		}
-	}
-	if remaining == len(h.Writes) {
+		return true
+	})
+	if remaining == h.Writes.Len() {
 		return
 	}
 	if remaining == 0 {
 		h.Writes = nil
 		return
 	}
-	type prunedEntry struct {
-		length   uint32
-		revision uint64
-	}
-	writes := make(map[string]uint64, remaining)
-	var b strings.Builder
-	if totalBytes > 0 {
-		b.Grow(totalBytes)
-	}
-	entries := make([]prunedEntry, 0, remaining)
-	for key, revision := range h.Writes {
-		if revision <= oldest {
-			continue
+	writes := bytemap.NewTable[uint64](remaining)
+	h.Writes.Iterate(func(key []byte, revision uint64) bool {
+		if revision > oldest {
+			writes.Put(key, revision)
 		}
-		if len(key) == 0 {
-			writes[""] = revision
-			continue
-		}
-		b.WriteString(key)
-		entries = append(entries, prunedEntry{length: uint32(len(key)), revision: revision})
-	}
-	slab := b.String()
-	off := 0
-	for _, e := range entries {
-		n := int(e.length)
-		writes[slab[off:off+n]] = e.revision
-		off += n
-	}
+		return true
+	})
 	h.Writes = writes
 }
 
 func collectNewExternalKeys(
-	writes map[string]uint64,
+	writes *bytemap.Table[uint64],
 	keys []string,
 	unique bool,
 	dst []uint32,
-) (idx []uint32, totalBytes int) {
-	idx = dst[:0]
+) []uint32 {
+	idx := dst[:0]
 	if !unique && len(keys) > 16 {
-		seen := make(map[string]struct{}, len(keys))
+		seen := bytemap.NewSet(len(keys))
 		for i, key := range keys {
-			if _, exists := writes[key]; exists {
+			kb := byteview.Bytes(key)
+			if writes != nil && writes.Has(kb) {
 				continue
 			}
-			if _, dup := seen[key]; dup {
+			if !seen.Add(kb) {
 				continue
 			}
-			seen[key] = struct{}{}
 			idx = append(idx, uint32(i))
-			totalBytes += len(key)
 		}
-		return idx, totalBytes
+		return idx
 	}
 	for i, key := range keys {
-		if _, exists := writes[key]; exists {
+		if writes != nil && writes.Has(byteview.Bytes(key)) {
 			continue
 		}
 		if !unique {
@@ -228,7 +186,6 @@ func collectNewExternalKeys(
 			}
 		}
 		idx = append(idx, uint32(i))
-		totalBytes += len(key)
 	}
-	return idx, totalBytes
+	return idx
 }
