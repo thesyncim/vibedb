@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -38,7 +39,7 @@ const (
 	reactorMaxIdleTickMS    = 100
 	reactorMinIdleTimeout   = 200 * time.Millisecond
 	reactorQueueCap         = 512
-	reactorTimeoutWaitStep  = 100
+	reactorTimeoutWaitStep  = 100 * time.Millisecond
 	reactorMaxFlatFD        = 65536
 	reactorInitialFlatFD    = 128
 	reactorSoloMaxConns     = 2
@@ -494,18 +495,19 @@ func drainInlineFrames(sess *session, data, out []byte) ([]byte, int) {
 			break
 		}
 		bindEnd := pos + 1 + msgLen
-		if bindEnd+fusedExecuteSyncLen > len(data) {
+		if bindEnd > len(data) {
 			break
 		}
-		if !fusedTailMatches(data[bindEnd:]) {
+		tail, describe := fusedSelectTail(data[bindEnd:])
+		if tail == 0 {
 			break
 		}
-		nextOut, ok := sess.tryFusedBindExecuteSyncInline(data[pos+5:bindEnd], out)
+		nextOut, ok := sess.tryFusedBindExecuteSyncInline(data[pos+5:bindEnd], out, describe)
 		if !ok {
 			break
 		}
 		out = nextOut
-		pos = bindEnd + fusedExecuteSyncLen
+		pos = bindEnd + tail
 	}
 	return out, pos
 }
@@ -732,9 +734,13 @@ func (sh *reactorShard) processReadData(rc *reactorConn, data []byte) bool {
 }
 
 const (
-	reactorStickyProbeCap   = 4 << 10
-	reactorStickyPollStepMS = 5
-	reactorStickyRecheck    = 32
+	reactorStickyProbeCap = 4 << 10
+	reactorStickyRecheck  = 32
+
+	// A worker keeps an idle connection for at least reactorStickyWait. The
+	// deadline moves reactorStickySlack at a time, not for every request.
+	reactorStickyWait  = 5 * time.Millisecond
+	reactorStickySlack = 15 * time.Millisecond
 )
 
 func tryStickyReadInline(rc *reactorConn, sess *session, data []byte) (toReactor, alive, hit bool) {
@@ -815,27 +821,31 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 			}
 		}
 		if !gotRead {
-			waitMS := reactorStickyPollStepMS
+			w, err := rc.waiter()
+			if err != nil {
+				return true, true
+			}
+			now := time.Now()
+			until := w.readUntil
+			if until.Sub(now) < reactorStickyWait {
+				until = now.Add(reactorStickyWait + reactorStickySlack)
+			}
 			if rc.idleDeadlineNS != 0 {
-				rem := rc.idleDeadlineNS - time.Now().UnixNano()
-				if rem <= 0 {
+				idle := time.Unix(0, rc.idleDeadlineNS)
+				if !idle.After(now) {
 					return true, true
 				}
-				if ms := int((rem + 999999) / 1e6); ms < waitMS {
-					if ms < 1 {
-						ms = 1
-					}
-					waitMS = ms
+				if idle.Before(until) {
+					until = idle
 				}
 			}
-			n, err := reactorPollFD(rc.fd, reactorPollRead, waitMS)
-			if err != nil || n <= 0 {
+			rn, rerr = w.Read(rxBuf[:], until)
+			if rerr == os.ErrDeadlineExceeded || rc.closed.Load() || sh.pool.closed.Load() {
 				return true, true
 			}
-			if rc.closed.Load() || sh.pool.closed.Load() || sess.notifyPending.Load() {
-				return true, true
+			if rerr != nil {
+				return false, false
 			}
-			rn, rerr = unix.Read(rc.fd, rxBuf[:])
 		}
 		if rn == 0 {
 			return false, false
@@ -933,6 +943,7 @@ func (sh *reactorShard) runWorker(rc *reactorConn, initial []byte, expired bool)
 				missStreak++
 				continue
 			}
+			rc.endWait()
 			sh.requeue(rc)
 			return
 		}
@@ -957,6 +968,7 @@ type reactorConn struct {
 
 	rxRing *reactorRing
 	txRing *reactorRing
+	wait   *reactorWaiter
 
 	armed           reactorArmState
 	idleDeadlineNS  int64
@@ -981,6 +993,7 @@ func (rc *reactorConn) Shutdown() {
 func (rc *reactorConn) finalize() {
 	rc.closedOnce.Do(func() {
 		rc.closed.Store(true)
+		rc.endWait()
 		rc.closeMu.Lock()
 		if !rc.fdClosed {
 			_ = unix.Close(rc.fd)
@@ -1009,22 +1022,22 @@ func (rc *reactorConn) Close() error {
 	return nil
 }
 
-func (rc *reactorConn) waitTimeoutMS(dl int64) (int, bool) {
-	if dl == 0 {
-		return reactorTimeoutWaitStep, false
+// waitUntil is when a worker's wait ends for a look at whether the connection
+// was closed, and whether deadline passed.
+func (rc *reactorConn) waitUntil(deadline int64) (until time.Time, expired bool) {
+	now := time.Now()
+	until = now.Add(reactorTimeoutWaitStep)
+	if deadline == 0 {
+		return until, false
 	}
-	rem := dl - time.Now().UnixNano()
-	if rem <= 0 {
-		return 0, true
+	at := time.Unix(0, deadline)
+	if !at.After(now) {
+		return at, true
 	}
-	ms := int((rem + 999999) / 1e6)
-	if ms < 1 {
-		ms = 1
+	if at.Before(until) {
+		until = at
 	}
-	if ms > reactorTimeoutWaitStep {
-		ms = reactorTimeoutWaitStep
-	}
-	return ms, false
+	return until, false
 }
 
 func (rc *reactorConn) Read(b []byte) (int, error) {
@@ -1034,73 +1047,63 @@ func (rc *reactorConn) Read(b []byte) (int, error) {
 	if rc.rxRing != nil && !rc.rxRing.IsEmpty() {
 		return rc.rxRing.Read(b), nil
 	}
-	if rc.closed.Load() {
-		return 0, net.ErrClosed
-	}
 	for {
-		n, err := unix.Read(rc.fd, b)
+		if rc.closed.Load() {
+			return 0, net.ErrClosed
+		}
+		n, err := ignoringInterrupts(unix.Read, rc.fd, b)
+		if err == unix.EAGAIN {
+			until, expired := rc.waitUntil(rc.readDeadlineNS.Load())
+			if expired {
+				return 0, reactorTimeoutErr{}
+			}
+			w, waitErr := rc.waiter()
+			if waitErr != nil {
+				return 0, waitErr
+			}
+			if n, err = w.Read(b, until); err == os.ErrDeadlineExceeded {
+				continue
+			}
+		}
 		if err == nil {
 			if n == 0 {
 				return 0, io.EOF
 			}
 			return n, nil
 		}
-		if err == unix.EINTR {
-			continue
-		}
-		if err != unix.EAGAIN && err != unix.EWOULDBLOCK {
-			if rc.closed.Load() {
-				return 0, net.ErrClosed
-			}
-			return 0, err
-		}
 		if rc.closed.Load() {
 			return 0, net.ErrClosed
 		}
-		ms, expired := rc.waitTimeoutMS(rc.readDeadlineNS.Load())
-		if expired {
-			return 0, reactorTimeoutErr{}
-		}
-		if _, perr := reactorPollFD(rc.fd, reactorPollRead, ms); perr != nil {
-			return 0, perr
-		}
+		return 0, err
 	}
 }
 
 func (rc *reactorConn) Write(b []byte) (int, error) {
-	if len(b) == 0 {
-		return 0, nil
-	}
-	if rc.closed.Load() {
-		return 0, net.ErrClosed
-	}
 	written := 0
 	for written < len(b) {
-		n, err := unix.Write(rc.fd, b[written:])
-		if n > 0 {
-			written += n
+		if rc.closed.Load() {
+			return written, net.ErrClosed
 		}
-		if err == nil {
-			continue
+		n, err := ignoringInterrupts(unix.Write, rc.fd, b[written:])
+		if err == unix.EAGAIN {
+			until, expired := rc.waitUntil(rc.writeDeadlineNS.Load())
+			if expired {
+				return written, reactorTimeoutErr{}
+			}
+			w, waitErr := rc.waiter()
+			if waitErr != nil {
+				return written, waitErr
+			}
+			if n, err = w.Write(b[written:], until); err == os.ErrDeadlineExceeded {
+				continue
+			}
 		}
-		if err == unix.EINTR {
-			continue
-		}
-		if err != unix.EAGAIN && err != unix.EWOULDBLOCK {
+		written += n
+		if err != nil {
 			if rc.closed.Load() {
 				return written, net.ErrClosed
 			}
 			return written, err
-		}
-		if rc.closed.Load() {
-			return written, net.ErrClosed
-		}
-		ms, expired := rc.waitTimeoutMS(rc.writeDeadlineNS.Load())
-		if expired {
-			return written, reactorTimeoutErr{}
-		}
-		if _, perr := reactorPollFD(rc.fd, reactorPollWrite, ms); perr != nil {
-			return written, perr
 		}
 	}
 	return written, nil

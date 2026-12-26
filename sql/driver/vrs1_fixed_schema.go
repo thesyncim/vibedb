@@ -203,8 +203,6 @@ type stmtVRS1Cache struct {
 	cellTextArena  []byte
 
 	// Reusable stmt-local scratch for direct PointPK reads on mutated tables.
-	dirtyRawBuf  []byte
-	dirtyTextBuf []byte
 
 	// Stmt-local pointers to shared immutable wire-frame arena and live patch.
 	wfOwner *durable.TableVRS1Index

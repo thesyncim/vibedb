@@ -4,7 +4,6 @@ package pgwire
 
 import (
 	"encoding/binary"
-	"errors"
 
 	"golang.org/x/sys/unix"
 )
@@ -130,20 +129,3 @@ func (p *reactorPoller) close() error {
 	}
 	return err2
 }
-
-func reactorPollFD(fd int, events int16, timeoutMS int) (int, error) {
-	fds := [1]unix.PollFd{{Fd: int32(fd), Events: events}}
-	n, err := unix.Poll(fds[:], timeoutMS)
-	if err != nil {
-		if errors.Is(err, unix.EINTR) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	return n, nil
-}
-
-const (
-	reactorPollRead  int16 = unix.POLLIN
-	reactorPollWrite int16 = unix.POLLOUT
-)

@@ -1,7 +1,6 @@
 package driver
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"math"
@@ -9,7 +8,6 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/exprjit"
-	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -117,18 +115,12 @@ func (p *Prepared) WriteDirectPGv3Int64(
 		(c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
 		return dst, 0, false, nil
 	}
-	vc := s.vrs1Cache
-	if vc == nil || !vc.eligible || s.tree == nil || s.tree.Kind != sqlast.KindSelect ||
-		s.tree.Select == nil || len(s.tree.Select.From) != 1 ||
-		s.tree.Select.From[0].Kind != sqlast.RelationTable {
-		return dst, 0, false, nil
-	}
-	plan := vc.plan
-	if plan.shape != vrs1ShapePointPK && plan.shape != vrs1ShapeRangePK && plan.shape != vrs1ShapeCountAll {
+	if s.tree == nil || s.tree.Kind != sqlast.KindSelect || s.tree.Select == nil ||
+		len(s.tree.Select.From) != 1 || s.tree.Select.From[0].Kind != sqlast.RelationTable {
 		return dst, 0, false, nil
 	}
 	width := len(colOIDs)
-	if width == 0 || width > 1664 || width != len(plan.outHeaders) {
+	if width == 0 || width > 1664 {
 		return dst, 0, false, nil
 	}
 	if len(formats) != 0 && len(formats) != 1 && len(formats) != width {
@@ -168,8 +160,22 @@ func (p *Prepared) WriteDirectPGv3Int64(
 		return dst, 0, true, err
 	}
 
+	if d := s.directRead(); d != nil {
+		out, rows, ok := d.append(dst, colOIDs, formats, params, paramCount)
+		return out, rows, ok, nil
+	}
+
+	vc := s.vrs1Cache
+	if vc == nil || !vc.eligible {
+		return dst, 0, false, nil
+	}
+	plan := vc.plan
+	if plan.shape != vrs1ShapePointPK && plan.shape != vrs1ShapeRangePK && plan.shape != vrs1ShapeCountAll ||
+		width != len(plan.outHeaders) {
+		return dst, 0, false, nil
+	}
 	tableName := s.tree.Select.From[0].Name
-	col, meta, ok := vc.resolveTableColWaitFree(c.db, tableName)
+	col, _, ok := vc.resolveTableColWaitFree(c.db, tableName)
 	if !ok {
 		return dst, 0, false, nil
 	}
@@ -189,21 +195,12 @@ func (p *Prepared) WriteDirectPGv3Int64(
 		}
 		return pgv3enc.FinishDataRow(dst, start), 1, true, nil
 	}
-	// A read of one row does not wait for the columns to catch up with writes.
 	idx, delta, liveOK := col.AttachedVRS1Current()
-	if !liveOK || delta != nil && plan.shape != vrs1ShapePointPK {
-		if plan.shape == vrs1ShapePointPK {
-			return vc.writePointPKFromRawDirectPGv3(dst, col, meta, colOIDs, formats, params, paramCount)
-		}
+	if !liveOK || delta != nil {
 		return dst, 0, false, nil
 	}
 	if vc.factCacheOwner != idx || len(vc.projCols) != width {
-		if plan.shape == vrs1ShapePointPK {
-			fcOK, fcErr := vc.tryEnsureFactCache(idx)
-			if fcErr != nil || !fcOK {
-				return vc.writePointPKFromRawDirectPGv3(dst, col, meta, colOIDs, formats, params, paramCount)
-			}
-		} else if err := vc.ensureFactCache(idx); err != nil {
+		if err := vc.ensureFactCache(idx); err != nil {
 			return dst, 0, false, nil
 		}
 	}
@@ -226,13 +223,7 @@ func (p *Prepared) WriteDirectPGv3Int64(
 			}
 		}
 		if !found {
-			if delta != nil {
-				return vc.writePointPKFromRawDirectPGv3(dst, col, meta, colOIDs, formats, params, paramCount)
-			}
 			return dst, 0, true, nil
-		}
-		if delta.BaseDead(row) {
-			return vc.writePointPKFromRawDirectPGv3(dst, col, meta, colOIDs, formats, params, paramCount)
 		}
 		if wf := vc.ensureWireFrameEntry(idx, colOIDs, formats); wf != nil {
 			var wfOK bool
@@ -350,139 +341,6 @@ type dirtyJSONSpan struct {
 	set   bool
 }
 
-// writePointPKFromRawDirectPGv3 serves single-column integer PK point lookups
-// directly from durable.Table.AppendRaw when VRS1 is dirty, superseded, or
-// absent. It stays MVCC-exact across primaryUnifiedOverlay and VCC1 stripes,
-// encodes PGv3 DataRow frames straight into dst, and allocates zero bytes when
-// warm.
-func (vc *stmtVRS1Cache) writePointPKFromRawDirectPGv3(
-	dst []byte,
-	col *durable.Table,
-	meta *tableMeta,
-	colOIDs []int32,
-	formats []int16,
-	params [2]int64,
-	paramCount int,
-) ([]byte, int64, bool, error) {
-	width := len(colOIDs)
-	plan := vc.plan
-	if width == 0 || width > dirtyJSONMaxProjCols ||
-		vc.pkCol < 0 || meta == nil || meta.Columnar || meta.Schema == nil ||
-		meta.PrimaryKey == "" || len(meta.PrimaryKeys) != 0 ||
-		len(plan.projCols) != width || len(plan.colKinds) != width {
-		return dst, 0, false, nil
-	}
-	pkVal, ok1 := extractVRS1Int64OperandRaw(plan.pkOp1, params, paramCount)
-	if !ok1 {
-		return dst, 0, false, nil
-	}
-	for i := range width {
-		ord := plan.projCols[i]
-		if ord < 0 || ord >= len(vc.colNames) || vc.colNames[ord] == "" {
-			return dst, 0, false, nil
-		}
-	}
-
-	var numBuf [32]byte
-	var keyBuf [48]byte
-	numBytes := strconv.AppendInt(numBuf[:0], pkVal, 10)
-	keySize, sizeOK := orderedkey.NumberEncodedSize(numBytes)
-	if !sizeOK || keySize > len(keyBuf) {
-		return dst, 0, false, nil
-	}
-	key, keyOK := orderedkey.AppendNumber(keyBuf[:0], numBytes, orderedkey.Ascending)
-	if !keyOK {
-		return dst, 0, false, nil
-	}
-
-	raw, found, rawErr := col.AppendRaw(vc.dirtyRawBuf[:0], key)
-	vc.dirtyRawBuf = raw
-	if rawErr != nil {
-		return dst, 0, false, nil
-	}
-	if !found {
-		return dst, 0, true, nil
-	}
-
-	// Native O(1) VRT1 binary decode path (zero JSON scanning or unescaping).
-	if len(raw) >= 4 && raw[0] == 'V' && raw[1] == 'R' && raw[2] == 'T' && raw[3] == '1' {
-		return vc.encodeVRT1RowDirectPGv3(dst, raw, colOIDs, formats)
-	}
-
-	var spans [dirtyJSONMaxProjCols]dirtyJSONSpan
-	if !scanFlatJSONProjectedSpans(raw, vc.colNames, plan.projCols, spans[:width]) {
-		return dst, 0, false, nil
-	}
-
-	baseLen := len(dst)
-	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
-	for i := range width {
-		sp := spans[i]
-		if !sp.set {
-			dst = pgv3enc.AppendNull(dst)
-			continue
-		}
-		tok := raw[sp.start:sp.end]
-		if len(tok) == 4 && tok[0] == 'n' && tok[1] == 'u' && tok[2] == 'l' && tok[3] == 'l' {
-			dst = pgv3enc.AppendNull(dst)
-			continue
-		}
-		oid := colOIDs[i]
-		fmtCode := pgDirectFormatFor(formats, i)
-		var encOK bool
-		switch plan.colKinds[i] {
-		case durable.TypedColInt64, durable.TypedColTimestamp:
-			iv, iok := parseExactInt64JSON(tok)
-			if !iok {
-				return dst[:baseLen], 0, false, nil
-			}
-			dst, encOK = appendPGDirectInt64(dst, iv, oid, fmtCode)
-		case durable.TypedColFloat64:
-			if tok[0] == '"' {
-				return dst[:baseLen], 0, false, nil
-			}
-			fv, ferr := strconv.ParseFloat(string(tok), 64)
-			if ferr != nil {
-				return dst[:baseLen], 0, false, nil
-			}
-			dst, encOK = appendPGDirectFloat64(dst, fv, oid, fmtCode)
-		case durable.TypedColBool:
-			if len(tok) == 4 && tok[0] == 't' && tok[1] == 'r' && tok[2] == 'u' && tok[3] == 'e' {
-				dst, encOK = appendPGDirectBool(dst, true, oid, fmtCode)
-			} else if len(tok) == 5 && tok[0] == 'f' && tok[1] == 'a' && tok[2] == 'l' && tok[3] == 's' && tok[4] == 'e' {
-				dst, encOK = appendPGDirectBool(dst, false, oid, fmtCode)
-			} else {
-				return dst[:baseLen], 0, false, nil
-			}
-		case durable.TypedColText:
-			if len(tok) < 2 || tok[0] != '"' || tok[len(tok)-1] != '"' {
-				return dst[:baseLen], 0, false, nil
-			}
-			inner := tok[1 : len(tok)-1]
-			if bytes.IndexByte(inner, '\\') < 0 {
-				dst, encOK = appendPGDirectText(dst, inner, oid, fmtCode)
-			} else {
-				unescaped, uok := unescapeJSONStringBytes(vc.dirtyTextBuf[:0], tok)
-				vc.dirtyTextBuf = unescaped
-				if !uok {
-					return dst[:baseLen], 0, false, nil
-				}
-				dst, encOK = appendPGDirectText(dst, unescaped, oid, fmtCode)
-			}
-		default:
-			return dst[:baseLen], 0, false, nil
-		}
-		if !encOK {
-			return dst[:baseLen], 0, false, nil
-		}
-	}
-	rowLen := len(dst) - start - 1
-	if rowLen > pgDirectMaxDataRowBytes {
-		return dst[:baseLen], 0, false, nil
-	}
-	return pgv3enc.FinishDataRow(dst, start), 1, true, nil
-}
-
 func skipFlatJSONWS(b []byte, i int) int {
 	for i < len(b) {
 		switch b[i] {
@@ -521,10 +379,10 @@ func scanJSONStringEnd(b []byte, start int) (end int, hasEscape bool, ok bool) {
 	return 0, false, false
 }
 
-// scanFlatJSONProjectedSpans performs a single zero-alloc pass over a flat
-// JSON object and records token spans for the projected columns. Returns false
-// on nested values, escaped keys, or malformed JSON so callers fail closed.
-func scanFlatJSONProjectedSpans(raw []byte, colNames []string, projCols []int, out []dirtyJSONSpan) bool {
+// scanFlatJSONSpans performs a single zero-alloc pass over a flat JSON object
+// and records the token spans of the named members. Returns false
+// on escaped keys or malformed JSON so callers fail closed.
+func scanFlatJSONSpans(raw []byte, names []string, out []dirtyJSONSpan) bool {
 	i := skipFlatJSONWS(raw, 0)
 	if i >= len(raw) || raw[i] != '{' {
 		return false
@@ -558,7 +416,9 @@ func scanFlatJSONProjectedSpans(raw []byte, colNames []string, projCols []int, o
 			}
 			valEnd = end
 		case '{', '[':
-			return false
+			if valEnd = skipNestedJSON(raw, i); valEnd < 0 {
+				return false
+			}
 		default:
 			j := i
 			for j < len(raw) {
@@ -573,8 +433,8 @@ func scanFlatJSONProjectedSpans(raw []byte, colNames []string, projCols []int, o
 			}
 			valEnd = j
 		}
-		for p, ord := range projCols {
-			if string(key) == colNames[ord] {
+		for p, name := range names {
+			if string(key) == name {
 				out[p] = dirtyJSONSpan{start: valStart, end: valEnd, set: true}
 			}
 		}
@@ -592,6 +452,27 @@ func scanFlatJSONProjectedSpans(raw []byte, colNames []string, projCols []int, o
 		}
 		return false
 	}
+}
+
+// skipNestedJSON returns the end of the object or array at i, or -1.
+func skipNestedJSON(raw []byte, i int) int {
+	for depth := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case '"':
+			end, _, ok := scanJSONStringEnd(raw, i)
+			if !ok {
+				return -1
+			}
+			i = end - 1
+		case '{', '[':
+			depth++
+		case '}', ']':
+			if depth--; depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return -1
 }
 
 func parseExactInt64JSON(b []byte) (int64, bool) {

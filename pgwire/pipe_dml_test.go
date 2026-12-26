@@ -632,7 +632,7 @@ func TestReactorInlineRange64AndMutatedCountAll(t *testing.T) {
 	cntBody := cntWire[5 : 1+cntBodyLen]
 
 	txBuf := make([]byte, 0, reactorScratchSize)
-	out, ok := s.tryFusedBindExecuteSyncInline(rngBody, txBuf[:0])
+	out, ok := s.tryFusedBindExecuteSyncInline(rngBody, txBuf[:0], false)
 	if !ok {
 		// One standard execution warms VRS1 cache; then inline must hit.
 		var cur BackendRows
@@ -640,14 +640,14 @@ func TestReactorInlineRange64AndMutatedCountAll(t *testing.T) {
 			t.Fatal(qerr)
 		}
 		_ = cur.Close()
-		out, ok = s.tryFusedBindExecuteSyncInline(rngBody, txBuf[:0])
+		out, ok = s.tryFusedBindExecuteSyncInline(rngBody, txBuf[:0], false)
 	}
 	if !ok || out[0] != msgBindComplete || !bytes.Contains(out, []byte("SELECT 64")) {
 		t.Fatalf("inline range64 failed: ok=%v len=%d", ok, len(out))
 	}
 	if a := testing.AllocsPerRun(200, func() {
 		var hit bool
-		txBuf, hit = s.tryFusedBindExecuteSyncInline(rngBody, txBuf[:0])
+		txBuf, hit = s.tryFusedBindExecuteSyncInline(rngBody, txBuf[:0], false)
 		if !hit {
 			t.Fatal("inline range64 miss")
 		}
@@ -670,21 +670,21 @@ func TestReactorInlineRange64AndMutatedCountAll(t *testing.T) {
 	}
 	_ = wSess.Close()
 
-	out, ok = s.tryFusedBindExecuteSyncInline(cntBody, txBuf[:0])
+	out, ok = s.tryFusedBindExecuteSyncInline(cntBody, txBuf[:0], false)
 	if !ok {
 		var cur BackendRows
 		if qerr := cntStmt.runtime.QueryInto(context.Background(), nil, &cur); qerr != nil {
 			t.Fatal(qerr)
 		}
 		_ = cur.Close()
-		out, ok = s.tryFusedBindExecuteSyncInline(cntBody, txBuf[:0])
+		out, ok = s.tryFusedBindExecuteSyncInline(cntBody, txBuf[:0], false)
 	}
 	if !ok || out[0] != msgBindComplete || !bytes.Contains(out, []byte("202")) {
 		t.Fatalf("inline mutated COUNT(*) failed: ok=%v out=%q", ok, out)
 	}
 	if a := testing.AllocsPerRun(200, func() {
 		var hit bool
-		txBuf, hit = s.tryFusedBindExecuteSyncInline(cntBody, txBuf[:0])
+		txBuf, hit = s.tryFusedBindExecuteSyncInline(cntBody, txBuf[:0], false)
 		if !hit {
 			t.Fatal("inline mutated COUNT(*) miss")
 		}
