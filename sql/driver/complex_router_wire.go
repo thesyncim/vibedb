@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
@@ -83,15 +84,18 @@ type complexRouterPlan struct {
 	notHasJSONKeys  []string
 	containsJSON    []complexKV
 
-	scopeVal    string
-	memberVals  []string
-	parentTerm  string
-	acctTerm    string
-	limit       int
-	offset      int
-	outHeaders  []string
-	hasTieBreak bool
-	sj          *semiJoinFTSPlan
+	scopeVal     string
+	memberVals   []string
+	memberKeys   [][]byte // precomputed scopeVal+"\x00"+memberVal
+	parentTerm   string
+	parentTSVKey []byte // precomputed scopeVal+"\x00"+parentTerm
+	acctTerm     string
+	acctTSVKey   []byte // precomputed scopeVal+"\x00"+acctTerm
+	limit        int
+	offset       int
+	outHeaders   []string
+	hasTieBreak  bool
+	sj           *semiJoinFTSPlan
 }
 
 type semiJoinValKind uint8
@@ -293,10 +297,22 @@ type complexSnapIndex struct {
 	hasMinMem  []bool
 
 	// Strictly ascending rank-ordered posting lists ([]uint32).
-	memberLists   map[string][]uint32 // scope+"\x00"+memberVal -> []rank
-	publicLists   map[string][]uint32 // scope -> []rank
-	parentTSVList map[string][]uint32 // scope+"\x00"+term -> []rank
-	acctTSVList   map[string][]uint32 // scope+"\x00"+term -> []rank
+	memberLists   *bytemap.Table[[]uint32] // scope+"\x00"+memberVal -> []rank
+	publicLists   *bytemap.Table[[]uint32] // scope -> []rank
+	parentTSVList *bytemap.Table[[]uint32] // scope+"\x00"+term -> []rank
+	acctTSVList   *bytemap.Table[[]uint32] // scope+"\x00"+term -> []rank
+}
+
+func appendComplexPairKey(dst []byte, a, b string) []byte {
+	dst = append(dst[:0], a...)
+	dst = append(dst, 0)
+	return append(dst, b...)
+}
+
+func appendComplexPairKeyBytes(dst []byte, a string, b []byte) []byte {
+	dst = append(dst[:0], a...)
+	dst = append(dst, 0)
+	return append(dst, b...)
 }
 
 type complexDBCache struct {
@@ -665,7 +681,7 @@ func execComplexRouterOnIndex(cache *complexDBCache, idx *complexSnapIndex, plan
 
 	switch plan.kind {
 	case complexKindSemiJoin:
-		list := idx.memberLists[plan.scopeVal+"\x00"+plan.memberVals[0]]
+		list, _ := idx.memberLists.Get(plan.memberKeys[0])
 		for _, rk := range list {
 			if rowOK(rk) && !emit(rk) {
 				break
@@ -673,7 +689,7 @@ func execComplexRouterOnIndex(cache *complexDBCache, idx *complexSnapIndex, plan
 		}
 
 	case complexKindMaterializedCTELateral:
-		list := idx.memberLists[plan.scopeVal+"\x00"+plan.memberVals[0]]
+		list, _ := idx.memberLists.Get(plan.memberKeys[0])
 		for _, rk := range list {
 			if rowOK(rk) && idx.hasMinMem[rk] && !emit(rk) {
 				break
@@ -681,10 +697,10 @@ func execComplexRouterOnIndex(cache *complexDBCache, idx *complexSnapIndex, plan
 		}
 
 	case complexKindMultiMember:
-		if len(plan.memberVals) >= 2 {
-			lists := make([][]uint32, len(plan.memberVals))
-			for i, mv := range plan.memberVals {
-				lists[i] = idx.memberLists[plan.scopeVal+"\x00"+mv]
+		if len(plan.memberKeys) >= 2 {
+			lists := make([][]uint32, len(plan.memberKeys))
+			for i, mk := range plan.memberKeys {
+				lists[i], _ = idx.memberLists.Get(mk)
 			}
 			// Shortest list first for fast two-pointer sorted intersection.
 			slices.SortFunc(lists, func(a, b []uint32) int { return len(a) - len(b) })
@@ -711,13 +727,13 @@ func execComplexRouterOnIndex(cache *complexDBCache, idx *complexSnapIndex, plan
 		}
 
 	case complexKindDisjunctivePublic:
-		pub := idx.publicLists[plan.scopeVal]
-		mem := idx.memberLists[plan.scopeVal+"\x00"+plan.memberVals[0]]
+		pub, _ := idx.publicLists.Get(byteview.Bytes(plan.scopeVal))
+		mem, _ := idx.memberLists.Get(plan.memberKeys[0])
 		evalSortedUnion(pub, mem, rowOK, emit)
 
 	case complexKindCrossTableOR:
-		pList := idx.parentTSVList[plan.scopeVal+"\x00"+plan.parentTerm]
-		aList := idx.acctTSVList[plan.scopeVal+"\x00"+plan.acctTerm]
+		pList, _ := idx.parentTSVList.Get(plan.parentTSVKey)
+		aList, _ := idx.acctTSVList.Get(plan.acctTSVKey)
 		evalSortedUnion(pList, aList, rowOK, emit)
 	}
 	_ = need
@@ -773,6 +789,10 @@ func buildComplexSnapIndex(
 	pTok, mTok, aTok complexTableToken,
 	pSnap, mSnap, aSnap *durable.Snapshot,
 ) (*complexSnapIndex, error) {
+	type byteSpan struct {
+		off uint32
+		len uint32
+	}
 	type rawParent struct {
 		scope     string
 		pk        string
@@ -781,8 +801,11 @@ func buildComplexSnapIndex(
 		sortTS    int64
 		boolMask  uint64
 		kvs       []complexKV
-		tsvTerms  []string
+		tsvStart  int
+		tsvEnd    int
 	}
+	var tsvArena []byte
+	var tsvSpans []byteSpan
 	_ = mMeta
 	_ = aMeta
 
@@ -865,10 +888,15 @@ func buildComplexSnapIndex(
 		}
 		if plan.parentTSVCol != "" {
 			if ts, ok := obj[plan.parentTSVCol].(string); ok && ts != "" {
-				if perr := pgfts.ParseTSVectorInto(&tsv, ts); perr == nil {
+				if perr := pgfts.ParseTSVectorInto(&tsv, ts); perr == nil && len(tsv.Entries) > 0 {
+					rp.tsvStart = len(tsvSpans)
 					for i := range tsv.Entries {
-						rp.tsvTerms = append(rp.tsvTerms, string(tsv.LexemeBytes(i)))
+						lex := tsv.LexemeBytes(i)
+						off := uint32(len(tsvArena))
+						tsvArena = append(tsvArena, lex...)
+						tsvSpans = append(tsvSpans, byteSpan{off: off, len: uint32(len(lex))})
 					}
+					rp.tsvEnd = len(tsvSpans)
 				}
 			}
 		}
@@ -926,16 +954,28 @@ func buildComplexSnapIndex(
 		minMember:     make([]string, n),
 		minMemVals:    make([]sqldriver.Value, n),
 		hasMinMem:     make([]bool, n),
-		memberLists:   make(map[string][]uint32),
-		publicLists:   make(map[string][]uint32),
-		parentTSVList: make(map[string][]uint32),
-		acctTSVList:   make(map[string][]uint32),
+		memberLists:   bytemap.NewTable[[]uint32](0),
+		publicLists:   bytemap.NewTable[[]uint32](0),
+		parentTSVList: bytemap.NewTable[[]uint32](0),
+		acctTSVList:   bytemap.NewTable[[]uint32](0),
 	}
 	for bi := range boolNames {
 		idx.boolTrue[bi] = make([]uint64, words)
 	}
-	pkToRank := make(map[string]uint32, n)
+	pkToRank := bytemap.NewTable[uint32](n)
+	var keyBuf []byte
 	pubColIdx := idx.boolColIdx(plan.publicBoolCol)
+
+	appendPosting := func(tbl *bytemap.Table[[]uint32], key []byte, rk uint32, dedupTail bool) {
+		if ptr, ok := tbl.GetPtr(key); ok {
+			pl := *ptr
+			if !dedupTail || len(pl) == 0 || pl[len(pl)-1] != rk {
+				*ptr = append(pl, rk)
+			}
+			return
+		}
+		tbl.Put(key, []uint32{rk})
+	}
 
 	for r := range n {
 		rp := &rows[r]
@@ -944,33 +984,34 @@ func buildComplexSnapIndex(
 		idx.pks[r] = rp.pk
 		idx.pkVals[r] = rp.pk
 		idx.deleted[r] = rp.deleted
-		pkToRank[rp.scope+"\x00"+rp.pk] = rk
+		keyBuf = appendComplexPairKey(keyBuf, rp.scope, rp.pk)
+		pkToRank.Put(keyBuf, rk)
 		for bi := range boolNames {
 			if rp.boolMask&(uint64(1)<<uint(bi)) != 0 {
 				idx.boolTrue[bi][r>>6] |= uint64(1) << (uint(r) & 63)
 			}
 		}
 		if pubColIdx >= 0 && !rp.deleted && rp.boolMask&(uint64(1)<<uint(pubColIdx)) != 0 {
-			idx.publicLists[rp.scope] = append(idx.publicLists[rp.scope], rk)
+			appendPosting(idx.publicLists, byteview.Bytes(rp.scope), rk, false)
 		}
 		idx.attrOffs[r] = uint32(len(idx.attrKV))
 		idx.attrKV = append(idx.attrKV, rp.kvs...)
 		if !rp.deleted {
-			for _, term := range rp.tsvTerms {
-				k := rp.scope + "\x00" + term
-				pl := idx.parentTSVList[k]
-				if len(pl) == 0 || pl[len(pl)-1] != rk {
-					idx.parentTSVList[k] = append(pl, rk)
-				}
+			for ti := rp.tsvStart; ti < rp.tsvEnd; ti++ {
+				sp := tsvSpans[ti]
+				keyBuf = appendComplexPairKeyBytes(keyBuf, rp.scope, tsvArena[sp.off:sp.off+sp.len])
+				appendPosting(idx.parentTSVList, keyBuf, rk, true)
 			}
 		}
 	}
 	idx.attrOffs[n] = uint32(len(idx.attrKV))
 
 	// Load optional account table tsvector lexemes (acctKey -> terms).
-	var acctTerms map[string][]string
+	var acctTerms *bytemap.Table[byteSpan]
+	var acctTermArena []byte
+	var acctTermSpans []byteSpan
 	if aSnap != nil && plan.acctKeyCol != "" && plan.acctTSVCol != "" {
-		acctTerms = make(map[string][]string)
+		acctTerms = bytemap.NewTable[byteSpan](0)
 		scratch, err = aSnap.RangeRawBuffer(scratch[:0], func(_, val []byte) error {
 			var obj map[string]any
 			if err := json.Unmarshal(val, &obj); err != nil {
@@ -983,11 +1024,15 @@ func buildComplexSnapIndex(
 				return nil
 			}
 			if perr := pgfts.ParseTSVectorInto(&tsv, ts); perr == nil && len(tsv.Entries) > 0 {
-				terms := make([]string, len(tsv.Entries))
+				start := uint32(len(acctTermSpans))
 				for i := range tsv.Entries {
-					terms[i] = string(tsv.LexemeBytes(i))
+					lex := tsv.LexemeBytes(i)
+					off := uint32(len(acctTermArena))
+					acctTermArena = append(acctTermArena, lex...)
+					acctTermSpans = append(acctTermSpans, byteSpan{off: off, len: uint32(len(lex))})
 				}
-				acctTerms[sc+"\x00"+ak] = terms
+				keyBuf = appendComplexPairKey(keyBuf, sc, ak)
+				acctTerms.Put(keyBuf, byteSpan{off: start, len: uint32(len(tsv.Entries))})
 			}
 			return nil
 		})
@@ -1008,7 +1053,8 @@ func buildComplexSnapIndex(
 		sc := stringifyComplexScalar(obj[plan.scopeCol])
 		pk := stringifyComplexScalar(obj[plan.pkCol])
 		mk := stringifyComplexScalar(obj[plan.memberKeyCol])
-		rk, ok := pkToRank[sc+"\x00"+pk]
+		keyBuf = appendComplexPairKey(keyBuf, sc, pk)
+		rk, ok := pkToRank.Get(keyBuf)
 		if !ok || idx.deleted[rk] {
 			return nil
 		}
@@ -1017,12 +1063,15 @@ func buildComplexSnapIndex(
 			idx.minMemVals[rk] = mk
 			idx.hasMinMem[rk] = true
 		}
-		mlk := sc + "\x00" + mk
-		idx.memberLists[mlk] = append(idx.memberLists[mlk], rk)
+		keyBuf = appendComplexPairKey(keyBuf, sc, mk)
+		appendPosting(idx.memberLists, keyBuf, rk, false)
 		if acctTerms != nil {
-			for _, term := range acctTerms[mlk] {
-				tk := sc + "\x00" + term
-				idx.acctTSVList[tk] = append(idx.acctTSVList[tk], rk)
+			if rng, found := acctTerms.Get(keyBuf); found {
+				for ti := rng.off; ti < rng.off+rng.len; ti++ {
+					sp := acctTermSpans[ti]
+					keyBuf = appendComplexPairKeyBytes(keyBuf, sc, acctTermArena[sp.off:sp.off+sp.len])
+					appendPosting(idx.acctTSVList, keyBuf, rk, false)
+				}
 			}
 		}
 		return nil
@@ -1030,12 +1079,14 @@ func buildComplexSnapIndex(
 	if err != nil {
 		return nil, err
 	}
-	for k, pl := range idx.memberLists {
-		idx.memberLists[k] = sortUniqueUint32(pl)
-	}
-	for k, pl := range idx.acctTSVList {
-		idx.acctTSVList[k] = sortUniqueUint32(pl)
-	}
+	idx.memberLists.Iterate(func(k []byte, pl []uint32) bool {
+		idx.memberLists.Put(k, sortUniqueUint32(pl))
+		return true
+	})
+	idx.acctTSVList.Iterate(func(k []byte, pl []uint32) bool {
+		idx.acctTSVList.Put(k, sortUniqueUint32(pl))
+		return true
+	})
 	return idx, nil
 }
 
@@ -1226,6 +1277,18 @@ func matchComplexRouterPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
 		default:
 			return p, false
 		}
+	}
+	if len(p.memberVals) != 0 {
+		p.memberKeys = make([][]byte, len(p.memberVals))
+		for i, mv := range p.memberVals {
+			p.memberKeys[i] = appendComplexPairKey(nil, p.scopeVal, mv)
+		}
+	}
+	if p.parentTerm != "" {
+		p.parentTSVKey = appendComplexPairKey(nil, p.scopeVal, p.parentTerm)
+	}
+	if p.acctTerm != "" {
+		p.acctTSVKey = appendComplexPairKey(nil, p.scopeVal, p.acctTerm)
 	}
 	p.eligible = true
 	return p, true
@@ -1548,6 +1611,12 @@ func matchMaterializedCTELateralPlan(sel *sqlast.SelectStmt) (complexRouterPlan,
 		return p, false
 	}
 	p.kind = complexKindMaterializedCTELateral
+	if len(p.memberVals) != 0 {
+		p.memberKeys = make([][]byte, len(p.memberVals))
+		for i, mv := range p.memberVals {
+			p.memberKeys[i] = appendComplexPairKey(nil, p.scopeVal, mv)
+		}
+	}
 	p.eligible = true
 	return p, true
 }
@@ -1677,20 +1746,20 @@ const (
 )
 
 type semiJoinKeySet struct {
-	strSet map[string]struct{}
+	strSet *bytemap.Set
 	intSet map[int64]struct{}
 }
 
 func (s *semiJoinKeySet) len() int {
-	return len(s.strSet) + len(s.intSet)
+	n := len(s.intSet)
+	if s.strSet != nil {
+		n += s.strSet.Len()
+	}
+	return n
 }
 
 func (s *semiJoinKeySet) containsBytes(raw []byte) bool {
-	if len(s.strSet) == 0 {
-		return false
-	}
-	_, ok := s.strSet[byteview.String(raw)]
-	return ok
+	return s.strSet != nil && s.strSet.Has(raw)
 }
 
 func (s *semiJoinKeySet) containsInt(v int64) bool {
@@ -2472,12 +2541,10 @@ func collectSemiJoinKeys(
 				return jerr
 			}
 			if keySet.strSet == nil {
-				keySet.strSet = make(map[string]struct{}, 64)
+				keySet.strSet = bytemap.NewSet(64)
 			}
-			if _, exists := keySet.strSet[byteview.String(strBuf)]; !exists {
-				owned := string(strBuf)
-				keySet.strSet[owned] = struct{}{}
-				strKeys = append(strKeys, owned)
+			if keySet.strSet.Add(strBuf) {
+				strKeys = append(strKeys, string(strBuf))
 			}
 		case jsondoc.Number:
 			if iv, iok := parseJSONInt64Fast(val.Bytes()); iok {

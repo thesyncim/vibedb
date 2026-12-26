@@ -157,3 +157,130 @@ func TestComplexRouterLiveParityInvalidationAndZeroAllocs(t *testing.T) {
 }
 
 type driverValue = any
+
+func BenchmarkComplexRouter(b *testing.B) {
+	dsn := b.TempDir() + "/complex_bench.db"
+	db, err := sql.Open("vibedb", dsn)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	stmts := []string{
+		`CREATE TABLE items (
+			tenant_id integer NOT NULL,
+			item_id text NOT NULL,
+			attrs jsonb NOT NULL,
+			disabled boolean NOT NULL DEFAULT false,
+			hidden boolean NOT NULL DEFAULT false,
+			is_public boolean NOT NULL DEFAULT false,
+			deleted_at bigint,
+			last_event_at bigint,
+			created_at bigint NOT NULL,
+			PRIMARY KEY (tenant_id, item_id)
+		)`,
+		`CREATE TABLE links (
+			tenant_id integer NOT NULL,
+			item_id text NOT NULL,
+			owner_id text NOT NULL,
+			deleted_at bigint,
+			PRIMARY KEY (tenant_id, item_id, owner_id)
+		)`,
+	}
+	for _, q := range stmts {
+		if _, err := db.Exec(q); err != nil {
+			b.Fatalf("exec %q: %v", q, err)
+		}
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i := range 200 {
+		id := fmt.Sprintf("item-with-long-prefix-for-heap-escape-%04d", i)
+		if _, err := tx.Exec(`INSERT INTO items VALUES (1, ?, '{"tier":"gold","region":"eu"}', false, false, false, NULL, ?, 100)`, id, 1000+i); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := tx.Exec(`INSERT INTO links VALUES (1, ?, 'owner-with-long-tenant-identifier-0001', NULL)`, id); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		b.Fatal(err)
+	}
+
+	p2SQL := `SELECT i.item_id
+		FROM items i
+		WHERE i.tenant_id = 1
+		  AND i.deleted_at IS NULL
+		  AND i.disabled IS NOT true
+		  AND i.hidden IS NOT true
+		  AND i.attrs @> '{"tier":"gold"}'::jsonb
+		  AND EXISTS (
+		    SELECT 1 FROM links l
+		    WHERE l.tenant_id = i.tenant_id AND l.item_id = i.item_id AND l.owner_id = 'owner-with-long-tenant-identifier-0001' AND l.deleted_at IS NULL
+		  )
+		ORDER BY GREATEST(i.last_event_at, i.created_at) DESC NULLS LAST, i.item_id ASC
+		LIMIT 10`
+
+	ctx := context.Background()
+	rawConn, err := db.Conn(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer rawConn.Close()
+	if err := rawConn.Raw(func(driverConn any) error {
+		dc := driverConn.(*conn)
+		ps, err := dc.PrepareContext(ctx, p2SQL)
+		if err != nil {
+			return err
+		}
+		defer ps.Close()
+		s := ps.(*stmt)
+		// Prime once so s.complexPlan and cache are populated.
+		r, ok, err := s.tryExecComplexRouterQuery(ctx, nil)
+		if err != nil || !ok {
+			return fmt.Errorf("expected complex router hit: ok=%v err=%v", ok, err)
+		}
+		_ = r.Close()
+		cache := getComplexDBCache(dc.db)
+		idx := cache.snap.Load()
+		plan := s.complexPlan
+		dest := make([]sqldriver.Value, 1)
+
+		b.Run("ExecWarm", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				rr := execComplexRouterOnIndex(cache, idx, plan)
+				for rr.Next(dest) != io.EOF {
+				}
+				_ = rr.Close()
+			}
+		})
+
+		pt := dc.db.tables[plan.parentTable]
+		mt := dc.db.tables[plan.memberTable]
+		pSnap, err := pt.collection.Snapshot()
+		if err != nil {
+			return err
+		}
+		defer pSnap.Close()
+		mSnap, err := mt.collection.Snapshot()
+		if err != nil {
+			return err
+		}
+		defer mSnap.Close()
+		b.Run("BuildIndex", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := buildComplexSnapIndex(plan, pt.meta, mt.meta, nil, idx.parentTok, idx.memberTok, complexTableToken{}, pSnap, mSnap, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		return nil
+	}); err != nil {
+		b.Fatal(err)
+	}
+}
