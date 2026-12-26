@@ -1650,13 +1650,17 @@ func (s *Segment) VectorRawBytes(vecIdx uint32) ([]byte, bool) {
 // float32(float64(minVal) + float64(scale)*float64(codes[j])).
 // Valid only while s remains open. Zero allocations.
 func (s *Segment) VectorSQ8(vecIdx uint32) (codes []uint8, minVal, scale float32, ok bool) {
-	if s == nil || s.region == nil || s.vecInfo.QuantKind != QuantSQ8 || vecIdx >= s.vecInfo.VectorCount {
-		return nil, 0, 0, false
-	}
-	if !s.region.Pin() {
+	if s == nil || s.region == nil || !s.region.Pin() {
 		return nil, 0, 0, false
 	}
 	defer s.region.Unpin()
+	return s.vectorSQ8Pinned(vecIdx)
+}
+
+func (s *Segment) vectorSQ8Pinned(vecIdx uint32) (codes []uint8, minVal, scale float32, ok bool) {
+	if s.vecInfo.QuantKind != QuantSQ8 || vecIdx >= s.vecInfo.VectorCount {
+		return nil, 0, 0, false
+	}
 	mOff := int(vecIdx) * int(sq8MetaEntrySize)
 	minVal = math.Float32frombits(binary.LittleEndian.Uint32(s.vecSQ8MetaRaw[mOff : mOff+4]))
 	scale = math.Float32frombits(binary.LittleEndian.Uint32(s.vecSQ8MetaRaw[mOff+4 : mOff+8]))
@@ -1670,14 +1674,17 @@ func (s *Segment) VectorSQ8(vecIdx uint32) (codes []uint8, minVal, scale float32
 // vector vecIdx into dst, reusing dst's backing array with 0 allocs/op whenever
 // cap(dst) >= VectorDim.
 func (s *Segment) VectorFloat32Into(vecIdx uint32, dst []float32) ([]float32, bool) {
-	if s == nil || s.region == nil || vecIdx >= s.vecInfo.VectorCount {
-		return nil, false
-	}
-	if !s.region.Pin() {
+	if s == nil || s.region == nil || !s.region.Pin() {
 		return nil, false
 	}
 	defer s.region.Unpin()
+	return s.vectorFloat32IntoPinned(vecIdx, dst)
+}
 
+func (s *Segment) vectorFloat32IntoPinned(vecIdx uint32, dst []float32) ([]float32, bool) {
+	if vecIdx >= s.vecInfo.VectorCount {
+		return nil, false
+	}
 	dim := int(s.vecInfo.VectorDim)
 	var out []float32
 	if cap(dst) >= dim {

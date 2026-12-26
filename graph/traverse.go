@@ -589,17 +589,11 @@ func (r *VGraphReader) PPRInto(
 	if scratch == nil {
 		scratch = &PPRScratch{}
 	}
-	scratch.seedBuf = scratch.seedBuf[:0]
-	for _, s := range seeds {
-		scratch.seedBuf = append(scratch.seedBuf, uint32(s))
-	}
+	scratch.seedBuf = copyNodeIDsToUint32(scratch.seedBuf, seeds)
 	scratch.resBuf = r.inner.PPRInto(
 		scratch.seedBuf, toVGraphPPRConfig(cfg), &scratch.inner, scratch.resBuf[:0],
 	)
-	for _, sc := range scratch.resBuf {
-		dst = append(dst, PPRScore{Node: NodeID(sc.Node), Score: sc.Score})
-	}
-	return dst
+	return appendVGraphPPRScores(dst, scratch.resBuf)
 }
 
 // PushPPRInto runs O(1/(alpha*epsilon)) sparse FIFO Forward-Push PPR on r with
@@ -619,20 +613,14 @@ func (r *VGraphReader) PushPPRInto(
 	if scratch == nil {
 		scratch = &PushPPRScratch{}
 	}
-	scratch.seedBuf = scratch.seedBuf[:0]
-	for _, s := range seeds {
-		scratch.seedBuf = append(scratch.seedBuf, uint32(s))
-	}
+	scratch.seedBuf = copyNodeIDsToUint32(scratch.seedBuf, seeds)
 	if cfg.HubLookup != nil {
 		defer scratch.clearHubLookup()
 	}
 	scratch.resBuf = r.inner.PushPPRInto(
 		scratch.seedBuf, toVGraphPushPPRConfig(cfg, scratch), &scratch.inner, scratch.resBuf[:0],
 	)
-	for _, sc := range scratch.resBuf {
-		dst = append(dst, PPRScore{Node: NodeID(sc.Node), Score: sc.Score})
-	}
-	return dst
+	return appendVGraphPPRScores(dst, scratch.resBuf)
 }
 
 // TypedWalkInto executes a bounded multi-hop DFA traversal on r with zero
@@ -661,10 +649,7 @@ func (r *VGraphReader) TypedWalkInto(
 		scratch = &WalkScratch{}
 	}
 	populateVGraphWalkDFA(dfa, scratch)
-	scratch.seedBuf = scratch.seedBuf[:0]
-	for _, s := range seeds {
-		scratch.seedBuf = append(scratch.seedBuf, uint32(s))
-	}
+	scratch.seedBuf = copyNodeIDsToUint32(scratch.seedBuf, seeds)
 	var trunc uint32
 	var err error
 	scratch.hitBuf, trunc, err = r.inner.TypedWalkInto(
@@ -673,10 +658,7 @@ func (r *VGraphReader) TypedWalkInto(
 	if err != nil {
 		return out, trunc, err
 	}
-	for i := range scratch.hitBuf {
-		out = append(out, fromVGraphWalkHit(scratch.hitBuf[i]))
-	}
-	return out, trunc, nil
+	return appendVGraphWalkHits(out, scratch.hitBuf), trunc, nil
 }
 
 // SignedComponentsInto runs Davis clusterability decomposition over the induced
@@ -698,10 +680,7 @@ func (r *VGraphReader) SignedComponentsInto(
 	if scratch.FixedCapacity && (len(nodes) > scratch.Capacity() || cap(scratch.nodeBuf) < len(nodes)) {
 		return SignedResult{}, ErrScratchTooSmall
 	}
-	scratch.nodeBuf = scratch.nodeBuf[:0]
-	for _, id := range nodes {
-		scratch.nodeBuf = append(scratch.nodeBuf, uint32(id))
-	}
+	scratch.nodeBuf = copyNodeIDsToUint32(scratch.nodeBuf, nodes)
 	raw, err := r.inner.SignedComponentsInto(
 		scratch.nodeBuf, posEdgeMask, negEdgeMask, int32(asOf), &scratch.inner,
 	)
@@ -727,10 +706,7 @@ func (r *VGraphReader) TraverseTypedInto(
 	if scratch == nil {
 		scratch = &TraverseScratch{}
 	}
-	scratch.seedBuf = scratch.seedBuf[:0]
-	for _, s := range seeds {
-		scratch.seedBuf = append(scratch.seedBuf, uint32(s))
-	}
+	scratch.seedBuf = copyNodeIDsToUint32(scratch.seedBuf, seeds)
 	if !r.inner.Pin() {
 		return dst
 	}
@@ -828,6 +804,28 @@ func appendNodeIDs(dst []NodeID, ids []uint32) []NodeID {
 	out := dst[start:]
 	for i, id := range ids {
 		out[i] = NodeID(id)
+	}
+	return dst
+}
+
+func copyNodeIDsToUint32(dst []uint32, ids []NodeID) []uint32 {
+	dst = dst[:0]
+	for _, id := range ids {
+		dst = append(dst, uint32(id))
+	}
+	return dst
+}
+
+func appendVGraphPPRScores(dst []PPRScore, src []vgraph.PPRScore) []PPRScore {
+	for _, sc := range src {
+		dst = append(dst, PPRScore{Node: NodeID(sc.Node), Score: sc.Score})
+	}
+	return dst
+}
+
+func appendVGraphWalkHits(dst []WalkHit, src []vgraph.WalkHit) []WalkHit {
+	for i := range src {
+		dst = append(dst, fromVGraphWalkHit(src[i]))
 	}
 	return dst
 }

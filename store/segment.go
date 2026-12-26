@@ -249,15 +249,10 @@ func (s *Segment) Reserve(documents, sourceBytes, indexEntries int) {
 	}
 }
 
-// Append copies src into the segment, validates and indexes the copy, and returns
-// the new document's ordinal. src may be reused or discarded after the call.
-// Invalid input returns the same error BuildIndexOptions reports and leaves
-// the segment unchanged: no partial document is ever visible.
-func (s *Segment) Append(src []byte) (int, error) {
-	// The copy lands first: the index must alias arena bytes, not the
-	// caller's buffer. Appending within capacity never moves a chunk, so
-	// previously returned views survive; on failure the copied bytes are
-	// still uncommitted arena tail and restoring the length removes them.
+// appendSrcBytes ensures s.srcChunk has room for src, copies src into its
+// uncommitted tail, and returns the pre-append length so callers can roll back
+// with s.srcChunk = s.srcChunk[:mark] on validation failure.
+func (s *Segment) appendSrcBytes(src []byte) int {
 	if len(s.srcChunk)+len(src) > cap(s.srcChunk) {
 		s.retireSrcChunk(s.srcChunk)
 		s.srcChunk = s.takeSrcChunk(
@@ -267,6 +262,19 @@ func (s *Segment) Append(src []byte) (int, error) {
 	}
 	mark := len(s.srcChunk)
 	s.srcChunk = append(s.srcChunk, src...)
+	return mark
+}
+
+// Append copies src into the segment, validates and indexes the copy, and returns
+// the new document's ordinal. src may be reused or discarded after the call.
+// Invalid input returns the same error BuildIndexOptions reports and leaves
+// the segment unchanged: no partial document is ever visible.
+func (s *Segment) Append(src []byte) (int, error) {
+	// The copy lands first: the index must alias arena bytes, not the
+	// caller's buffer. Appending within capacity never moves a chunk, so
+	// previously returned views survive; on failure the copied bytes are
+	// still uncommitted arena tail and restoring the length removes them.
+	mark := s.appendSrcBytes(src)
 	index, ref, err := s.buildDoc(s.srcChunk[mark:len(s.srcChunk):len(s.srcChunk)])
 	if err != nil {
 		s.srcChunk = s.srcChunk[:mark]
@@ -282,15 +290,7 @@ func (s *Segment) appendStoreSchema(
 	src []byte,
 	schema *Schema,
 ) (int, error) {
-	if len(s.srcChunk)+len(src) > cap(s.srcChunk) {
-		s.retireSrcChunk(s.srcChunk)
-		s.srcChunk = s.takeSrcChunk(
-			len(src), cap(s.srcChunk),
-			s.sourceChunkMinimum(), segmentMaxSrcChunk,
-		)
-	}
-	mark := len(s.srcChunk)
-	s.srcChunk = append(s.srcChunk, src...)
+	mark := s.appendSrcBytes(src)
 	index, ref, err := s.buildDocSchema(
 		s.srcChunk[mark:len(s.srcChunk):len(s.srcChunk)],
 		schema,
@@ -317,15 +317,7 @@ func (s *Segment) appendStoreSchema(
 // caller owns scratch under the table mutex, so buildSingleDoc reuses it
 // with zero sync.Pool overhead and zero GC-flush re-allocations.
 func (s *Segment) appendSingleWithScratch(src []byte, schema *Schema, scratch *[]vibejson.IndexEntry) (int, error) {
-	if len(s.srcChunk)+len(src) > cap(s.srcChunk) {
-		s.retireSrcChunk(s.srcChunk)
-		s.srcChunk = s.takeSrcChunk(
-			len(src), cap(s.srcChunk),
-			s.sourceChunkMinimum(), segmentMaxSrcChunk,
-		)
-	}
-	mark := len(s.srcChunk)
-	s.srcChunk = append(s.srcChunk, src...)
+	mark := s.appendSrcBytes(src)
 	index, ref, err := s.buildSingleDocWithScratch(
 		s.srcChunk[mark:len(s.srcChunk):len(s.srcChunk)],
 		schema,

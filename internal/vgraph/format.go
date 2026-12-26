@@ -425,17 +425,6 @@ func hashSlotStart(seed, keyHash, mask uint64) uint64 {
 	return mix64(keyHash^seed) & mask
 }
 
-func alignUp(n, align uint64) uint64 {
-	if align <= 1 {
-		return n
-	}
-	rem := n % align
-	if rem == 0 {
-		return n
-	}
-	return n + (align - rem)
-}
-
 func alignUpChecked(n, align uint64) (uint64, bool) {
 	if align <= 1 {
 		return n, true

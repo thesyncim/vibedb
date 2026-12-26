@@ -410,6 +410,72 @@ func (r *VGraphReader) InEdgePayloadCopy(edgeIdx uint64, dst []byte) bool {
 	return r.inner.InEdgePayloadCopy(edgeIdx, dst)
 }
 
+func forEachVGraphEdgeWithPayload(
+	base *vgraph.Reader,
+	delta *vgraph.DeltaOverlay,
+	node NodeID,
+	mask EdgeTypeMask,
+	asOf Day,
+	incoming bool,
+	fn func(e Edge, payload []byte) bool,
+) {
+	uid := uint32(node)
+	allTypes := mask.IsAll()
+	filterDay := asOf != UnknownDay
+	asOfRaw := int32(asOf)
+	hasDelta := delta != nil && delta.NodeHasDelta(uid)
+	var start, end uint64
+	var ok bool
+	if incoming {
+		start, end, ok = base.InEdgeRangeUnpinned(uid)
+	} else {
+		start, end, ok = base.OutEdgeRangeUnpinned(uid)
+	}
+	if ok && start < end {
+		var raw []vgraph.CSREdge
+		if incoming {
+			raw = base.RawInEdges(uid)
+		} else {
+			raw = base.RawOutEdges(uid)
+		}
+		for i := range raw {
+			pos := start + uint64(i)
+			if hasDelta {
+				if incoming {
+					if delta.InTombstoned(pos) {
+						continue
+					}
+				} else if delta.OutTombstoned(pos) {
+					continue
+				}
+			}
+			e := raw[i]
+			if !allTypes && !mask.Has(EdgeType(e.Type)) {
+				continue
+			}
+			if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
+				continue
+			}
+			var payload []byte
+			if incoming {
+				payload, _ = base.RawInEdgePayload(pos)
+			} else {
+				payload, _ = base.RawOutEdgePayload(pos)
+			}
+			if !fn(fromVGraphEdge(e), payload) {
+				return
+			}
+		}
+	}
+	if hasDelta {
+		if incoming {
+			forEachGraphAddedWithPayload(delta.AddedInEdges(uid), delta.AddedInEdgePayloads(uid), mask, asOf, fn)
+		} else {
+			forEachGraphAddedWithPayload(delta.AddedOutEdges(uid), delta.AddedOutEdgePayloads(uid), mask, asOf, fn)
+		}
+	}
+}
+
 // ForEachOutWithPayload implements View with zero allocations under a single
 // lock-free mapping pin. Empty masks fail closed and visit zero edges.
 func (r *VGraphReader) ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asOf Day, fn func(e Edge, payload []byte) bool) {
@@ -417,28 +483,7 @@ func (r *VGraphReader) ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asO
 		return
 	}
 	defer r.inner.Unpin()
-	uid := uint32(node)
-	start, end, ok := r.inner.OutEdgeRangeUnpinned(uid)
-	if !ok || start == end {
-		return
-	}
-	raw := r.inner.RawOutEdges(uid)
-	allTypes := mask.IsAll()
-	filterDay := asOf != UnknownDay
-	asOfRaw := int32(asOf)
-	for i := range raw {
-		e := raw[i]
-		if !allTypes && !mask.Has(EdgeType(e.Type)) {
-			continue
-		}
-		if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
-			continue
-		}
-		payload, _ := r.inner.RawOutEdgePayload(start + uint64(i))
-		if !fn(fromVGraphEdge(e), payload) {
-			return
-		}
-	}
+	forEachVGraphEdgeWithPayload(r.inner, nil, node, mask, asOf, false, fn)
 }
 
 // ForEachInWithPayload implements View with zero allocations under a single
@@ -448,28 +493,7 @@ func (r *VGraphReader) ForEachInWithPayload(node NodeID, mask EdgeTypeMask, asOf
 		return
 	}
 	defer r.inner.Unpin()
-	uid := uint32(node)
-	start, end, ok := r.inner.InEdgeRangeUnpinned(uid)
-	if !ok || start == end {
-		return
-	}
-	raw := r.inner.RawInEdges(uid)
-	allTypes := mask.IsAll()
-	filterDay := asOf != UnknownDay
-	asOfRaw := int32(asOf)
-	for i := range raw {
-		e := raw[i]
-		if !allTypes && !mask.Has(EdgeType(e.Type)) {
-			continue
-		}
-		if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
-			continue
-		}
-		payload, _ := r.inner.RawInEdgePayload(start + uint64(i))
-		if !fn(fromVGraphEdge(e), payload) {
-			return
-		}
-	}
+	forEachVGraphEdgeWithPayload(r.inner, nil, node, mask, asOf, true, fn)
 }
 
 // Span implements View with zero allocations.

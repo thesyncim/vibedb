@@ -152,10 +152,6 @@ type storeMappedDocs struct {
 	shapes      []*ShapeRecord
 }
 
-func newStoreMappedDocs(count int) (*storeMappedDocs, error) {
-	return newStoreMappedDocsWithLayout(count, storeOwnedDocRefGeneral)
-}
-
 func newStoreMappedDocsWithLayout(count int, layout storeOwnedDocRefLayout) (*storeMappedDocs, error) {
 	var refSize int
 	switch layout {
