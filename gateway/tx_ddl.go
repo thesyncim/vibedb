@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,6 +49,73 @@ type deferredClusterWrite struct {
 	paramTypes []driver.ParamType
 }
 
+const ephemeralDocDeleted = ^uint32(0)
+
+// ephemeralByteSlab stores variable-length key/document bytes for a
+// session-local ephemeral table in flat, pointer-free arrays (0 GC pointers).
+type ephemeralByteSlab struct {
+	data []byte
+	offs []uint32
+	lens []uint32
+}
+
+func (s *ephemeralByteSlab) append(b []byte) uint32 {
+	idx := uint32(len(s.offs))
+	s.offs = append(s.offs, uint32(len(s.data)))
+	s.lens = append(s.lens, uint32(len(b)))
+	s.data = append(s.data, b...)
+	return idx
+}
+
+func (s *ephemeralByteSlab) get(idx uint32) []byte {
+	off := s.offs[idx]
+	end := off + s.lens[idx]
+	return s.data[off:end:end]
+}
+
+func (s *ephemeralByteSlab) reset() {
+	s.data = s.data[:0]
+	s.offs = s.offs[:0]
+	s.lens = s.lens[:0]
+}
+
+func (s ephemeralByteSlab) clone() ephemeralByteSlab {
+	return ephemeralByteSlab{
+		data: slices.Clone(s.data),
+		offs: slices.Clone(s.offs),
+		lens: slices.Clone(s.lens),
+	}
+}
+
+func cloneUint32Bytemap(src *bytemap.Table[uint32]) *bytemap.Table[uint32] {
+	if src == nil || src.Len() == 0 {
+		return nil
+	}
+	dst := bytemap.NewTable[uint32](src.Len())
+	src.Iterate(func(k []byte, v uint32) bool {
+		dst.Put(k, v)
+		return true
+	})
+	return dst
+}
+
+func cloneBytemapSet(src *bytemap.Set) *bytemap.Set {
+	if src == nil || src.Len() == 0 {
+		return nil
+	}
+	dst := bytemap.NewSet(src.Len())
+	src.Iterate(func(k []byte) bool {
+		dst.Add(k)
+		return true
+	})
+	return dst
+}
+
+func appendEphemeralPK(dst, doc []byte, pkPointers []string) ([]byte, error) {
+	dst = append(dst, 0)
+	return appendDistributedPrimaryKey(dst, doc, pkPointers)
+}
+
 type ephemeralClusterTable struct {
 	name              string
 	primaryKeys       []string
@@ -57,10 +123,67 @@ type ephemeralClusterTable struct {
 	info              driver.TableInfo
 	constraints       *driver.ClusterTableConstraints
 	uniqueConstraints [][]string
-	rows              map[string][]byte
-	order             []string
-	deleted           map[string]bool
+	rows              *bytemap.Table[uint32] // "\x00"+orderedKey -> entry index
+	keys              ephemeralByteSlab      // entry index -> "\x00"+orderedKey
+	docs              ephemeralByteSlab      // doc index -> JSON doc bytes
+	docOf             []uint32               // entry index -> doc index (ephemeralDocDeleted if removed)
+	order             []uint32               // live entry indices in insertion order
+	deleted           *bytemap.Set           // deleted "\x00"+orderedKey bytes
 	truncated         bool
+}
+
+func (e *ephemeralClusterTable) rowCount() int {
+	if e == nil || e.rows == nil {
+		return 0
+	}
+	return e.rows.Len()
+}
+
+func (e *ephemeralClusterTable) hasRow(pk []byte) bool {
+	if e == nil || e.rows == nil {
+		return false
+	}
+	return e.rows.Has(pk)
+}
+
+func (e *ephemeralClusterTable) getDoc(pk []byte) ([]byte, bool) {
+	if e == nil || e.rows == nil {
+		return nil, false
+	}
+	idx, ok := e.rows.Get(pk)
+	if !ok {
+		return nil, false
+	}
+	di := e.docOf[idx]
+	if di == ephemeralDocDeleted {
+		return nil, false
+	}
+	return e.docs.get(di), true
+}
+
+func (e *ephemeralClusterTable) docAtEntry(idx uint32) []byte {
+	return e.docs.get(e.docOf[idx])
+}
+
+func (e *ephemeralClusterTable) setDocAtEntry(idx uint32, doc []byte) {
+	e.docOf[idx] = e.docs.append(doc)
+}
+
+func (e *ephemeralClusterTable) isDeleted(pk []byte) bool {
+	return e != nil && e.deleted != nil && e.deleted.Has(pk)
+}
+
+func (e *ephemeralClusterTable) resetRows() {
+	if e.rows != nil {
+		e.rows.Reset()
+	}
+	e.keys.reset()
+	e.docs.reset()
+	e.docOf = e.docOf[:0]
+	e.order = e.order[:0]
+	if e.deleted != nil {
+		e.deleted.Reset()
+	}
 }
 
 func (e *ephemeralClusterTable) clone() *ephemeralClusterTable {
@@ -73,23 +196,18 @@ func (e *ephemeralClusterTable) clone() *ephemeralClusterTable {
 		createSQL:   e.createSQL,
 		info:        cloneTableInfo(e.info),
 		constraints: e.constraints,
-		rows:        make(map[string][]byte, len(e.rows)),
+		rows:        cloneUint32Bytemap(e.rows),
+		keys:        e.keys.clone(),
+		docs:        e.docs.clone(),
+		docOf:       slices.Clone(e.docOf),
 		order:       slices.Clone(e.order),
+		deleted:     cloneBytemapSet(e.deleted),
 		truncated:   e.truncated,
 	}
 	if len(e.uniqueConstraints) > 0 {
 		out.uniqueConstraints = make([][]string, len(e.uniqueConstraints))
 		for i := range e.uniqueConstraints {
 			out.uniqueConstraints[i] = slices.Clone(e.uniqueConstraints[i])
-		}
-	}
-	for k, doc := range e.rows {
-		out.rows[k] = bytes.Clone(doc)
-	}
-	if len(e.deleted) > 0 {
-		out.deleted = make(map[string]bool, len(e.deleted))
-		for k, v := range e.deleted {
-			out.deleted[k] = v
 		}
 	}
 	return out
@@ -137,36 +255,67 @@ func cloneTableInfo(in driver.TableInfo) driver.TableInfo {
 	return out
 }
 
+type ddlTableFlags uint16
+
+const (
+	ddlTblBaseRecorded ddlTableFlags = 1 << iota
+	ddlTblBaseExisted
+	ddlTblShadow
+	ddlTblCreated
+	ddlTblDropped
+	ddlTblAltered
+	ddlTblTruncated
+)
+
+type ddlTableEntry struct {
+	name           string
+	flags          ddlTableFlags
+	baseSchemaGen  uint64
+	baseDecl       string
+	shadowInfo     driver.TableInfo
+	shadowDecl     string
+	constraints    *driver.ClusterTableConstraints
+	indexes        []driver.IndexInfo
+	renamedFrom    string
+	newTable       *ephemeralClusterTable
+	alteredOverlay *ephemeralClusterTable
+}
+
+type ddlViewFlags uint8
+
+const (
+	ddlViewShadow ddlViewFlags = 1 << iota
+	ddlViewCreated
+	ddlViewDropped
+)
+
+type ddlViewEntry struct {
+	name  string
+	flags ddlViewFlags
+	info  driver.ViewInfo
+}
+
+type ddlSeqEntry struct {
+	name      string
+	staged    *stagedSequence
+	droppedID uint64 // committed sequence ID dropped in this tx
+}
+
 type sessionDDLState struct {
-	baseCatalogGen     uint64
-	baseTableExisted   map[string]bool
-	baseTableSchemaGen map[string]uint64
-	baseTableDecl      map[string]string
-	epoch              uint64
+	baseCatalogGen uint64
+	epoch          uint64
+	ops            []stagedClusterDDL
+	viewsTouched   bool
 
-	ops []stagedClusterDDL
+	tables       *bytemap.Table[uint32]
+	tableEntries []ddlTableEntry
 
-	shadowTables      map[string]driver.TableInfo
-	shadowTableDecls  map[string]string
-	shadowConstraints map[string]*driver.ClusterTableConstraints
-	shadowIndexes     map[string][]driver.IndexInfo
+	views       *bytemap.Table[uint32]
+	viewEntries []ddlViewEntry
 
-	shadowViews  map[string]driver.ViewInfo
-	viewsTouched bool
-	createdViews map[string]bool
-	droppedViews map[string]bool
+	sequences  *bytemap.Table[uint32]
+	seqEntries []ddlSeqEntry
 
-	stagedSequences  map[string]*stagedSequence
-	droppedSequences map[string]uint64 // by name, the committed sequence's ID
-
-	createdTables   map[string]bool
-	droppedTables   map[string]bool
-	alteredTables   map[string]bool
-	truncatedTables map[string]bool
-	renamedFrom     map[string]string
-
-	newTables             map[string]*ephemeralClusterTable
-	alteredOverlays       map[string]*ephemeralClusterTable
 	alteredDeferredWrites []deferredClusterWrite
 }
 
@@ -176,87 +325,260 @@ type sessionDDLSavepoint struct {
 	state      *sessionDDLState // nil means no DDL had occurred at this savepoint
 }
 
+func (st *sessionDDLState) tableEntry(name string) (*ddlTableEntry, bool) {
+	if st == nil || st.tables == nil {
+		return nil, false
+	}
+	idx, ok := st.tables.GetString(name)
+	if !ok {
+		return nil, false
+	}
+	return &st.tableEntries[idx], true
+}
+
+func (st *sessionDDLState) ensureTableEntry(name string) *ddlTableEntry {
+	if st.tables == nil {
+		st.tables = bytemap.NewTable[uint32](8)
+	}
+	if idx, ok := st.tables.GetString(name); ok {
+		return &st.tableEntries[idx]
+	}
+	idx := uint32(len(st.tableEntries))
+	st.tableEntries = append(st.tableEntries, ddlTableEntry{name: name})
+	st.tables.PutString(name, idx)
+	return &st.tableEntries[idx]
+}
+
+func (st *sessionDDLState) shadowTable(name string) (driver.TableInfo, bool) {
+	e, ok := st.tableEntry(name)
+	if !ok || e.flags&ddlTblShadow == 0 {
+		return driver.TableInfo{}, false
+	}
+	return e.shadowInfo, true
+}
+
+func (st *sessionDDLState) isDroppedTable(name string) bool {
+	e, ok := st.tableEntry(name)
+	return ok && e.flags&ddlTblDropped != 0
+}
+
+func (st *sessionDDLState) tableNeedsShadowWrite(name string) bool {
+	e, ok := st.tableEntry(name)
+	return ok && e.flags&(ddlTblCreated|ddlTblAltered|ddlTblTruncated) != 0
+}
+
+func (st *sessionDDLState) tableNeedsTxDDLWrite(name string) bool {
+	e, ok := st.tableEntry(name)
+	return ok && e.flags&(ddlTblCreated|ddlTblAltered|ddlTblTruncated|ddlTblDropped) != 0
+}
+
+func (st *sessionDDLState) viewEntry(name string) (*ddlViewEntry, bool) {
+	if st == nil || st.views == nil {
+		return nil, false
+	}
+	idx, ok := st.views.GetString(name)
+	if !ok {
+		return nil, false
+	}
+	return &st.viewEntries[idx], true
+}
+
+func (st *sessionDDLState) ensureViewEntry(name string) *ddlViewEntry {
+	if st.views == nil {
+		st.views = bytemap.NewTable[uint32](4)
+	}
+	if idx, ok := st.views.GetString(name); ok {
+		return &st.viewEntries[idx]
+	}
+	idx := uint32(len(st.viewEntries))
+	st.viewEntries = append(st.viewEntries, ddlViewEntry{name: name})
+	st.views.PutString(name, idx)
+	return &st.viewEntries[idx]
+}
+
+func (st *sessionDDLState) shadowView(name string) (driver.ViewInfo, bool) {
+	e, ok := st.viewEntry(name)
+	if !ok || e.flags&ddlViewShadow == 0 {
+		return driver.ViewInfo{}, false
+	}
+	return e.info, true
+}
+
+func (st *sessionDDLState) hasAnyShadowView() bool {
+	if st == nil {
+		return false
+	}
+	for i := range st.viewEntries {
+		if st.viewEntries[i].flags&ddlViewShadow != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (st *sessionDDLState) seqEntry(name string) (*ddlSeqEntry, bool) {
+	if st == nil || st.sequences == nil {
+		return nil, false
+	}
+	idx, ok := st.sequences.GetString(name)
+	if !ok {
+		return nil, false
+	}
+	return &st.seqEntries[idx], true
+}
+
+func (st *sessionDDLState) ensureSeqEntry(name string) *ddlSeqEntry {
+	if st.sequences == nil {
+		st.sequences = bytemap.NewTable[uint32](4)
+	}
+	if idx, ok := st.sequences.GetString(name); ok {
+		return &st.seqEntries[idx]
+	}
+	idx := uint32(len(st.seqEntries))
+	st.seqEntries = append(st.seqEntries, ddlSeqEntry{name: name})
+	st.sequences.PutString(name, idx)
+	return &st.seqEntries[idx]
+}
+
+func (st *sessionDDLState) firstDependentShadowView(target string) (string, bool) {
+	var best string
+	var bestMat bool
+	for i := range st.viewEntries {
+		e := &st.viewEntries[i]
+		if e.flags&ddlViewShadow == 0 || e.info.Name == target {
+			continue
+		}
+		read, err := sqlast.Parse(e.info.Query)
+		if err != nil || !slices.Contains(coordinatorPhysicalTables(read), target) {
+			continue
+		}
+		if best == "" || e.info.Name < best {
+			best, bestMat = e.info.Name, e.info.Materialized
+		}
+	}
+	return best, bestMat
+}
+
+func (st *sessionDDLState) dependentOrdinaryShadowViews(target string) ([]string, string) {
+	if len(st.viewEntries) == 0 {
+		return nil, ""
+	}
+	var out []string
+	var seen []bool
+	var matDep string
+	for i := range st.viewEntries {
+		e := &st.viewEntries[i]
+		if e.flags&ddlViewShadow == 0 || e.info.Name == target {
+			continue
+		}
+		read, err := sqlast.Parse(e.info.Query)
+		if err != nil || !slices.Contains(coordinatorPhysicalTables(read), target) {
+			continue
+		}
+		if e.info.Materialized {
+			if matDep == "" || e.info.Name < matDep {
+				matDep = e.info.Name
+			}
+			continue
+		}
+		if seen == nil {
+			seen = make([]bool, len(st.viewEntries))
+		}
+		seen[i] = true
+		out = append(out, e.info.Name)
+	}
+	for head := 0; head < len(out); head++ {
+		cur := out[head]
+		for i := range st.viewEntries {
+			e := &st.viewEntries[i]
+			if e.flags&ddlViewShadow == 0 || e.info.Name == target || seen[i] {
+				continue
+			}
+			read, err := sqlast.Parse(e.info.Query)
+			if err != nil || !slices.Contains(coordinatorPhysicalTables(read), cur) {
+				continue
+			}
+			if e.info.Materialized {
+				if matDep == "" || e.info.Name < matDep {
+					matDep = e.info.Name
+				}
+				continue
+			}
+			seen[i] = true
+			out = append(out, e.info.Name)
+		}
+	}
+	slices.Sort(out)
+	return out, matDep
+}
+
+func cloneIndexSlice(list []driver.IndexInfo) []driver.IndexInfo {
+	if len(list) == 0 {
+		return nil
+	}
+	copied := make([]driver.IndexInfo, len(list))
+	for i := range list {
+		copied[i] = driver.IndexInfo{
+			Name:   list[i].Name,
+			Unique: list[i].Unique,
+			Paths:  slices.Clone(list[i].Paths),
+		}
+	}
+	return copied
+}
+
 func (st *sessionDDLState) clone() *sessionDDLState {
 	if st == nil {
 		return nil
 	}
 	out := &sessionDDLState{
 		baseCatalogGen:        st.baseCatalogGen,
-		baseTableExisted:      cloneBoolMap(st.baseTableExisted),
-		baseTableSchemaGen:    cloneUint64Map(st.baseTableSchemaGen),
-		baseTableDecl:         cloneStringMap(st.baseTableDecl),
 		epoch:                 st.epoch,
 		ops:                   slices.Clone(st.ops),
-		shadowTables:          make(map[string]driver.TableInfo, len(st.shadowTables)),
-		shadowTableDecls:      cloneStringMap(st.shadowTableDecls),
-		shadowConstraints:     make(map[string]*driver.ClusterTableConstraints, len(st.shadowConstraints)),
-		shadowIndexes:         make(map[string][]driver.IndexInfo, len(st.shadowIndexes)),
-		shadowViews:           make(map[string]driver.ViewInfo, len(st.shadowViews)),
 		viewsTouched:          st.viewsTouched,
-		createdViews:          cloneBoolMap(st.createdViews),
-		droppedViews:          cloneBoolMap(st.droppedViews),
-		stagedSequences:       maps.Clone(st.stagedSequences),
-		droppedSequences:      maps.Clone(st.droppedSequences),
-		createdTables:         cloneBoolMap(st.createdTables),
-		droppedTables:         cloneBoolMap(st.droppedTables),
-		alteredTables:         cloneBoolMap(st.alteredTables),
-		truncatedTables:       cloneBoolMap(st.truncatedTables),
-		renamedFrom:           cloneStringMap(st.renamedFrom),
-		newTables:             make(map[string]*ephemeralClusterTable, len(st.newTables)),
-		alteredOverlays:       make(map[string]*ephemeralClusterTable, len(st.alteredOverlays)),
+		tables:                cloneUint32Bytemap(st.tables),
+		views:                 cloneUint32Bytemap(st.views),
+		sequences:             cloneUint32Bytemap(st.sequences),
+		seqEntries:            slices.Clone(st.seqEntries),
 		alteredDeferredWrites: slices.Clone(st.alteredDeferredWrites),
 	}
-	for k, v := range st.shadowTables {
-		out.shadowTables[k] = cloneTableInfo(v)
-	}
-	for k, v := range st.shadowConstraints {
-		out.shadowConstraints[k] = v
-	}
-	for k, list := range st.shadowIndexes {
-		copied := make([]driver.IndexInfo, len(list))
-		for i := range list {
-			copied[i] = driver.IndexInfo{
-				Name:   list[i].Name,
-				Unique: list[i].Unique,
-				Paths:  slices.Clone(list[i].Paths),
+	if len(st.tableEntries) > 0 {
+		out.tableEntries = make([]ddlTableEntry, len(st.tableEntries))
+		for i := range st.tableEntries {
+			src := &st.tableEntries[i]
+			dst := ddlTableEntry{
+				name:           src.name,
+				flags:          src.flags,
+				baseSchemaGen:  src.baseSchemaGen,
+				baseDecl:       src.baseDecl,
+				shadowDecl:     src.shadowDecl,
+				constraints:    src.constraints,
+				indexes:        cloneIndexSlice(src.indexes),
+				renamedFrom:    src.renamedFrom,
+				newTable:       src.newTable.clone(),
+				alteredOverlay: src.alteredOverlay.clone(),
 			}
+			if src.flags&ddlTblShadow != 0 {
+				dst.shadowInfo = cloneTableInfo(src.shadowInfo)
+			}
+			out.tableEntries[i] = dst
 		}
-		out.shadowIndexes[k] = copied
 	}
-	for k, v := range st.shadowViews {
-		out.shadowViews[k] = cloneViewInfo(v)
-	}
-	for k, v := range st.newTables {
-		out.newTables[k] = v.clone()
-	}
-	for k, v := range st.alteredOverlays {
-		out.alteredOverlays[k] = v.clone()
+	if len(st.viewEntries) > 0 {
+		out.viewEntries = make([]ddlViewEntry, len(st.viewEntries))
+		for i := range st.viewEntries {
+			src := &st.viewEntries[i]
+			dst := ddlViewEntry{
+				name:  src.name,
+				flags: src.flags,
+			}
+			if src.flags&ddlViewShadow != 0 {
+				dst.info = cloneViewInfo(src.info)
+			}
+			out.viewEntries[i] = dst
+		}
 	}
 	return out
-}
-
-func cloneBoolMap(src map[string]bool) map[string]bool {
-	dst := make(map[string]bool, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
-}
-
-func cloneStringMap(src map[string]string) map[string]string {
-	dst := make(map[string]string, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
-}
-
-func cloneUint64Map(src map[string]uint64) map[string]uint64 {
-	dst := make(map[string]uint64, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
 }
 
 // CoalesceClusterDDLBatch eliminates trivial in-transaction CREATE TABLE ...
@@ -372,28 +694,7 @@ func (s *postgresSession) ensureTxDDLState() *sessionDDLState {
 	if s.txDDL != nil {
 		return s.txDDL
 	}
-	st := &sessionDDLState{
-		baseTableExisted:   make(map[string]bool),
-		baseTableSchemaGen: make(map[string]uint64),
-		baseTableDecl:      make(map[string]string),
-		epoch:              1,
-		shadowTables:       make(map[string]driver.TableInfo),
-		shadowTableDecls:   make(map[string]string),
-		shadowConstraints:  make(map[string]*driver.ClusterTableConstraints),
-		shadowIndexes:      make(map[string][]driver.IndexInfo),
-		shadowViews:        make(map[string]driver.ViewInfo),
-		createdViews:       make(map[string]bool),
-		droppedViews:       make(map[string]bool),
-		stagedSequences:    make(map[string]*stagedSequence),
-		droppedSequences:   make(map[string]uint64),
-		createdTables:      make(map[string]bool),
-		droppedTables:      make(map[string]bool),
-		alteredTables:      make(map[string]bool),
-		truncatedTables:    make(map[string]bool),
-		renamedFrom:        make(map[string]string),
-		newTables:          make(map[string]*ephemeralClusterTable),
-		alteredOverlays:    make(map[string]*ephemeralClusterTable),
-	}
+	st := &sessionDDLState{epoch: 1}
 	if s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
 		if snap := s.backend.Executor.catalog.Current(); snap != nil {
 			st.baseCatalogGen = snap.Generation()
@@ -403,31 +704,35 @@ func (s *postgresSession) ensureTxDDLState() *sessionDDLState {
 				if strings.HasPrefix(info.Name, clusterMatViewBackingPrefix) {
 					continue
 				}
-				st.shadowTables[info.Name] = cloneTableInfo(info)
-				st.shadowIndexes[info.Name] = slices.Clone(info.Indexes)
+				e := st.ensureTableEntry(info.Name)
+				e.shadowInfo = cloneTableInfo(info)
+				e.indexes = slices.Clone(info.Indexes)
+				e.flags |= ddlTblShadow
 				if c := snap.declaredTableConstraints(info.Name); c != nil {
-					st.shadowConstraints[info.Name] = c
+					e.constraints = c
 				}
 			}
 			for _, p := range profiles {
 				if strings.HasPrefix(p.Table, clusterMatViewBackingPrefix) {
 					continue
 				}
-				st.baseTableExisted[p.Table] = true
-				st.baseTableSchemaGen[p.Table] = p.SchemaGeneration
+				e := st.ensureTableEntry(p.Table)
+				e.flags |= ddlTblBaseRecorded | ddlTblBaseExisted
+				e.baseSchemaGen = p.SchemaGeneration
 			}
 			for _, decl := range snap.ReplicatedTableDeclarations() {
 				if strings.HasPrefix(decl.Table, clusterMatViewBackingPrefix) {
 					continue
 				}
-				st.shadowTableDecls[decl.Table] = decl.CreateTable
-				st.baseTableDecl[decl.Table] = decl.CreateTable
+				e := st.ensureTableEntry(decl.Table)
+				e.shadowDecl = decl.CreateTable
+				e.baseDecl = decl.CreateTable
 			}
 			for _, pl := range snap.config.Placements {
 				if strings.HasPrefix(pl.Table, clusterMatViewBackingPrefix) || strings.HasPrefix(pl.Table, "__gidx_") {
 					continue
 				}
-				if _, exists := st.shadowTables[pl.Table]; !exists {
+				if _, exists := st.shadowTable(pl.Table); !exists {
 					info, ok := snap.declaredTableInfo(pl.Table)
 					if !ok {
 						pk := "/id"
@@ -440,8 +745,9 @@ func (s *postgresSession) ensureTxDDLState() *sessionDDLState {
 						}
 						info = driver.TableInfo{Name: pl.Table, PrimaryKey: pk, PrimaryKeys: pks}
 					}
-					st.shadowTables[pl.Table] = info
-					st.baseTableExisted[pl.Table] = true
+					e := st.ensureTableEntry(pl.Table)
+					e.shadowInfo = info
+					e.flags |= ddlTblShadow | ddlTblBaseRecorded | ddlTblBaseExisted
 				}
 			}
 		}
@@ -449,8 +755,11 @@ func (s *postgresSession) ensureTxDDLState() *sessionDDLState {
 	if s.backend != nil {
 		reg := s.backend.viewRegistry()
 		reg.mu.RLock()
-		for name, info := range reg.views {
-			st.shadowViews[name] = cloneViewInfo(info)
+		for i := range reg.views.entries {
+			info := reg.views.entries[i]
+			e := st.ensureViewEntry(info.Name)
+			e.info = cloneViewInfo(info)
+			e.flags |= ddlViewShadow
 		}
 		reg.mu.RUnlock()
 	}
@@ -459,10 +768,14 @@ func (s *postgresSession) ensureTxDDLState() *sessionDDLState {
 }
 
 func (st *sessionDDLState) tableInfos() []driver.TableInfo {
-	out := make([]driver.TableInfo, 0, len(st.shadowTables))
-	for _, info := range st.shadowTables {
-		cp := cloneTableInfo(info)
-		cp.Indexes = slices.Clone(st.shadowIndexes[info.Name])
+	out := make([]driver.TableInfo, 0, len(st.tableEntries))
+	for i := range st.tableEntries {
+		e := &st.tableEntries[i]
+		if e.flags&ddlTblShadow == 0 {
+			continue
+		}
+		cp := cloneTableInfo(e.shadowInfo)
+		cp.Indexes = slices.Clone(e.indexes)
 		out = append(out, cp)
 	}
 	slices.SortFunc(out, func(a, b driver.TableInfo) int {
@@ -472,12 +785,13 @@ func (st *sessionDDLState) tableInfos() []driver.TableInfo {
 }
 
 func (st *sessionDDLState) viewInfos() []driver.ViewInfo {
-	out := make([]driver.ViewInfo, 0, len(st.shadowViews))
-	for _, v := range st.shadowViews {
-		if v.Materialized {
+	out := make([]driver.ViewInfo, 0, len(st.viewEntries))
+	for i := range st.viewEntries {
+		e := &st.viewEntries[i]
+		if e.flags&ddlViewShadow == 0 || e.info.Materialized {
 			continue
 		}
-		out = append(out, cloneViewInfo(v))
+		out = append(out, cloneViewInfo(e.info))
 	}
 	slices.SortFunc(out, func(a, b driver.ViewInfo) int {
 		return strings.Compare(a.Name, b.Name)
@@ -489,10 +803,10 @@ func (st *sessionDDLState) hasRelation(name string) bool {
 	if st == nil {
 		return false
 	}
-	if _, ok := st.shadowTables[name]; ok {
+	if _, ok := st.shadowTable(name); ok {
 		return true
 	}
-	if _, ok := st.shadowViews[name]; ok {
+	if _, ok := st.shadowView(name); ok {
 		return true
 	}
 	return false
@@ -716,13 +1030,13 @@ func (s *postgresSession) stageClusterCreateTable(
 	if err := driver.ValidateReplicatedUserTableName(name); err != nil {
 		return driver.Result{}, err
 	}
-	if _, exists := work.shadowTables[name]; exists {
+	if _, exists := work.shadowTable(name); exists {
 		if ct.IfNotExists {
 			return driver.Result{}, nil
 		}
 		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableExists, name)
 	}
-	if _, exists := work.shadowViews[name]; exists {
+	if _, exists := work.shadowView(name); exists {
 		if ct.IfNotExists {
 			return driver.Result{}, nil
 		}
@@ -738,8 +1052,9 @@ func (s *postgresSession) stageClusterCreateTable(
 	if err := validateShadowCreateTableForeignKeys(work, ct); err != nil {
 		return driver.Result{}, err
 	}
-	if _, recorded := work.baseTableExisted[name]; !recorded {
-		work.baseTableExisted[name] = false
+	e := work.ensureTableEntry(name)
+	if e.flags&ddlTblBaseRecorded == 0 {
+		e.flags |= ddlTblBaseRecorded
 	}
 	canonicalCT := *ct
 	canonicalCT.IfNotExists = false
@@ -748,20 +1063,19 @@ func (s *postgresSession) stageClusterCreateTable(
 		return driver.Result{}, err
 	}
 	canonicalSQL := renderReplicatedCreateTable(&canonicalCT)
-	work.shadowTables[name] = info
-	work.shadowTableDecls[name] = canonicalSQL
-	work.shadowConstraints[name] = constraints
-	work.shadowIndexes[name] = nil
-	delete(work.droppedTables, name)
-	work.createdTables[name] = true
-	work.newTables[name] = &ephemeralClusterTable{
+	e.shadowInfo = info
+	e.shadowDecl = canonicalSQL
+	e.constraints = constraints
+	e.indexes = nil
+	e.flags &^= ddlTblDropped
+	e.flags |= ddlTblShadow | ddlTblCreated
+	e.newTable = &ephemeralClusterTable{
 		name:              name,
 		primaryKeys:       tableInfoPrimaryKeys(info),
 		createSQL:         canonicalSQL,
 		info:              cloneTableInfo(info),
 		constraints:       constraints,
 		uniqueConstraints: uniqueConstraints,
-		rows:              make(map[string][]byte),
 	}
 	work.ops = append(work.ops, stagedClusterDDL{
 		kind:         sqlast.KindCreateTable,
@@ -856,11 +1170,11 @@ func validateShadowCreateTableForeignKeys(work *sessionDDLState, create *sqlast.
 			return fmt.Errorf("%w: there is no unique constraint matching given keys for referenced table %q",
 				driver.ErrInvalidForeignKey, refTable)
 		}
-		parentInfo, hasParent := work.shadowTables[refTable]
-		if !hasParent {
+		parentEntry, hasParent := work.tableEntry(refTable)
+		if !hasParent || parentEntry.flags&ddlTblShadow == 0 {
 			return nil
 		}
-		parentPKs := tableInfoPrimaryKeys(parentInfo)
+		parentPKs := tableInfoPrimaryKeys(parentEntry.shadowInfo)
 		targetPtrs := refPtrs
 		if len(targetPtrs) == 0 {
 			if len(parentPKs) == 0 || len(childPtrs) != len(parentPKs) {
@@ -872,12 +1186,12 @@ func validateShadowCreateTableForeignKeys(work *sessionDDLState, create *sqlast.
 		if len(parentPKs) > 0 && matchPointerSets(parentPKs, targetPtrs) {
 			return nil
 		}
-		for _, idx := range work.shadowIndexes[refTable] {
+		for _, idx := range parentEntry.indexes {
 			if idx.Unique && matchPointerSets(idx.Paths, targetPtrs) {
 				return nil
 			}
 		}
-		if nt := work.newTables[refTable]; nt != nil {
+		if nt := parentEntry.newTable; nt != nil {
 			for _, uq := range nt.uniqueConstraints {
 				if matchPointerSets(uq, targetPtrs) {
 					return nil
@@ -923,13 +1237,14 @@ func validateShadowCreateTableForeignKeys(work *sessionDDLState, create *sqlast.
 
 // checkReferencedTable is checkReferencedTable over the transaction's tables.
 func (work *sessionDDLState) checkReferencedTable(table string, drop bool) error {
-	for child, info := range work.shadowTables {
-		if child == table {
+	for i := range work.tableEntries {
+		e := &work.tableEntries[i]
+		if e.flags&ddlTblShadow == 0 || e.name == table {
 			continue
 		}
-		for _, fk := range info.ForeignKeys {
+		for _, fk := range e.shadowInfo.ForeignKeys {
 			if fk.RefTable == table {
-				return &driver.ReferencedTableError{Table: table, Child: child, Constraint: fk.Name, Drop: drop}
+				return &driver.ReferencedTableError{Table: table, Child: e.name, Constraint: fk.Name, Drop: drop}
 			}
 		}
 	}
@@ -945,13 +1260,14 @@ func (s *postgresSession) stageClusterDropTable(
 		return driver.Result{}, ErrMalformedRequest
 	}
 	name := drop.Table
-	if info, isView := work.shadowViews[name]; isView {
+	if info, isView := work.shadowView(name); isView {
 		if info.Materialized {
 			return driver.Result{}, fmt.Errorf("%w: %q is a materialized view, not a table", driver.ErrWrongObjectType, name)
 		}
 		return driver.Result{}, fmt.Errorf("%w: %q is a view, not a table", driver.ErrWrongObjectType, name)
 	}
-	if _, exists := work.shadowTables[name]; !exists {
+	tblEntry, exists := work.tableEntry(name)
+	if !exists || tblEntry.flags&ddlTblShadow == 0 {
 		if drop.IfExists {
 			return driver.Result{}, nil
 		}
@@ -961,35 +1277,34 @@ func (s *postgresSession) stageClusterDropTable(
 		return driver.Result{}, err
 	}
 	if drop.Cascade {
-		deps, mat := dependentOrdinaryViewsInMap(work.shadowViews, name)
+		deps, mat := work.dependentOrdinaryShadowViews(name)
 		if mat != "" {
 			return driver.Result{}, fmt.Errorf("%w: table %q is required by materialized view %q; DROP dependent views first", driver.ErrDependentObjects, name, mat)
 		}
 		if len(deps) != 0 {
 			for _, dep := range deps {
-				delete(work.shadowViews, dep)
-				delete(work.createdViews, dep)
-				work.droppedViews[dep] = true
+				ve := work.ensureViewEntry(dep)
+				ve.flags &^= ddlViewShadow | ddlViewCreated
+				ve.flags |= ddlViewDropped
+				ve.info = driver.ViewInfo{}
 			}
 			work.viewsTouched = true
 		}
-	} else if dep, isMat := firstDependentViewInMap(work.shadowViews, name); dep != "" {
+	} else if dep, isMat := work.firstDependentShadowView(name); dep != "" {
 		kind := "view"
 		if isMat {
 			kind = "materialized view"
 		}
 		return driver.Result{}, fmt.Errorf("%w: table %q is required by %s %q; DROP dependent views first", driver.ErrDependentObjects, name, kind, dep)
 	}
-	delete(work.shadowTables, name)
-	delete(work.shadowTableDecls, name)
-	delete(work.shadowConstraints, name)
-	delete(work.shadowIndexes, name)
-	delete(work.createdTables, name)
-	delete(work.alteredTables, name)
-	delete(work.truncatedTables, name)
-	delete(work.newTables, name)
-	delete(work.alteredOverlays, name)
-	work.droppedTables[name] = true
+	tblEntry.flags &^= ddlTblShadow | ddlTblCreated | ddlTblAltered | ddlTblTruncated
+	tblEntry.flags |= ddlTblDropped
+	tblEntry.shadowInfo = driver.TableInfo{}
+	tblEntry.shadowDecl = ""
+	tblEntry.constraints = nil
+	tblEntry.indexes = nil
+	tblEntry.newTable = nil
+	tblEntry.alteredOverlay = nil
 	work.ops = append(work.ops, stagedClusterDDL{
 		kind:         sqlast.KindDropTable,
 		sql:          strings.Clone(text),
@@ -1008,26 +1323,27 @@ func (s *postgresSession) stageClusterAlterTable(
 		return driver.Result{}, ErrMalformedRequest
 	}
 	table := alt.Table
-	if info, isView := work.shadowViews[table]; isView {
+	if info, isView := work.shadowView(table); isView {
 		if info.Materialized {
 			return driver.Result{}, fmt.Errorf("%w: %q is a materialized view, not a table", driver.ErrWrongObjectType, table)
 		}
 		return driver.Result{}, fmt.Errorf("%w: %q is a view, not a table", driver.ErrWrongObjectType, table)
 	}
-	tblInfo, exists := work.shadowTables[table]
-	if len(tblInfo.Triggers) != 0 {
-		return driver.Result{}, errClusterTriggerDependency
-	}
-	if !exists {
+	tblEntry, exists := work.tableEntry(table)
+	if !exists || tblEntry.flags&ddlTblShadow == 0 {
 		if alt.IfExists {
 			return driver.Result{}, nil
 		}
 		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableNotFound, table)
 	}
+	tblInfo := tblEntry.shadowInfo
+	if len(tblInfo.Triggers) != 0 {
+		return driver.Result{}, errClusterTriggerDependency
+	}
 
-	// Build a parsed CREATE TABLE AST from shadowTableDecls (synthesizing one if
+	// Build a parsed CREATE TABLE AST from shadowDecl (synthesizing one if
 	// an existing test fixture table had no explicit CreateTable declaration).
-	declSQL := work.shadowTableDecls[table]
+	declSQL := tblEntry.shadowDecl
 	if declSQL == "" {
 		declSQL = synthesizeCreateTableSQLFromInfo(tblInfo)
 	}
@@ -1078,7 +1394,7 @@ func (s *postgresSession) stageClusterAlterTable(
 			}
 			return driver.Result{}, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
 		}
-		for _, index := range work.shadowIndexes[table] {
+		for _, index := range tblEntry.indexes {
 			if slices.Contains(index.Paths, ptr) {
 				return driver.Result{}, fmt.Errorf("%w: cannot drop indexed column %q of table %q", driver.ErrDependentObjects, colName, table)
 			}
@@ -1249,7 +1565,7 @@ func (s *postgresSession) stageClusterAlterTable(
 		if findCol(newPtr) >= 0 {
 			return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrColumnExists, newPtr)
 		}
-		for _, index := range work.shadowIndexes[table] {
+		for _, index := range tblEntry.indexes {
 			if slices.Contains(index.Paths, oldPtr) {
 				return driver.Result{}, fmt.Errorf("%w: cannot rename indexed column %q of table %q", driver.ErrDependentObjects, oldCol, table)
 			}
@@ -1272,41 +1588,49 @@ func (s *postgresSession) stageClusterAlterTable(
 		if err != nil {
 			return driver.Result{}, err
 		}
-		info.Indexes = slices.Clone(work.shadowIndexes[table])
-		delete(work.shadowTables, table)
-		delete(work.shadowTableDecls, table)
-		delete(work.shadowConstraints, table)
-		idxs := work.shadowIndexes[table]
-		delete(work.shadowIndexes, table)
-		work.shadowTables[newName] = info
-		work.shadowTableDecls[newName] = renderReplicatedCreateTable(ct)
-		work.shadowConstraints[newName] = constraints
-		work.shadowIndexes[newName] = idxs
-		work.droppedTables[table] = true
-		delete(work.droppedTables, newName)
-		if work.createdTables[table] {
-			delete(work.createdTables, table)
-			work.createdTables[newName] = true
-			if nt := work.newTables[table]; nt != nil {
-				delete(work.newTables, table)
-				nt.name = newName
-				nt.info = cloneTableInfo(info)
-				nt.constraints = constraints
-				nt.uniqueConstraints = uqs
-				work.newTables[newName] = nt
+		oldEntry := work.ensureTableEntry(table)
+		oldIdx := oldEntry.indexes
+		oldFlags := oldEntry.flags
+		oldRenamed := oldEntry.renamedFrom
+		oldNT := oldEntry.newTable
+		oldOV := oldEntry.alteredOverlay
+		info.Indexes = slices.Clone(oldIdx)
+		oldEntry.flags &^= ddlTblShadow | ddlTblCreated | ddlTblAltered | ddlTblTruncated
+		oldEntry.flags |= ddlTblDropped
+		oldEntry.shadowInfo = driver.TableInfo{}
+		oldEntry.shadowDecl = ""
+		oldEntry.constraints = nil
+		oldEntry.indexes = nil
+		oldEntry.renamedFrom = ""
+		oldEntry.newTable = nil
+		oldEntry.alteredOverlay = nil
+
+		newEntry := work.ensureTableEntry(newName)
+		newEntry.shadowInfo = info
+		newEntry.shadowDecl = renderReplicatedCreateTable(ct)
+		newEntry.constraints = constraints
+		newEntry.indexes = oldIdx
+		newEntry.flags &^= ddlTblDropped
+		newEntry.flags |= ddlTblShadow
+		if oldFlags&ddlTblCreated != 0 {
+			newEntry.flags |= ddlTblCreated
+			if oldNT != nil {
+				oldNT.name = newName
+				oldNT.info = cloneTableInfo(info)
+				oldNT.constraints = constraints
+				oldNT.uniqueConstraints = uqs
+				newEntry.newTable = oldNT
 			}
 		} else {
 			orig := table
-			if prev, ok := work.renamedFrom[table]; ok {
-				orig = prev
-				delete(work.renamedFrom, table)
+			if oldRenamed != "" {
+				orig = oldRenamed
 			}
-			work.renamedFrom[newName] = orig
-			work.alteredTables[newName] = true
-			if ov := work.alteredOverlays[table]; ov != nil {
-				delete(work.alteredOverlays, table)
-				ov.name = newName
-				work.alteredOverlays[newName] = ov
+			newEntry.renamedFrom = orig
+			newEntry.flags |= ddlTblAltered
+			if oldOV != nil {
+				oldOV.name = newName
+				newEntry.alteredOverlay = oldOV
 			}
 		}
 		work.ops = append(work.ops, stagedClusterDDL{
@@ -1325,20 +1649,20 @@ func (s *postgresSession) stageClusterAlterTable(
 	if err != nil {
 		return driver.Result{}, err
 	}
-	info.Indexes = slices.Clone(work.shadowIndexes[table])
+	info.Indexes = slices.Clone(tblEntry.indexes)
 
 	// If table was created inside this tx, validate existing ephemeral rows against new constraints.
-	if nt := work.newTables[table]; nt != nil {
+	if nt := tblEntry.newTable; nt != nil {
 		backfillDefault := alt.Action == sqlast.AlterAddColumn && alt.Column.HasDefault && constraints.HasDefaults()
-		for _, k := range nt.order {
-			doc := nt.rows[k]
+		for _, idx := range nt.order {
+			doc := nt.docAtEntry(idx)
 			if backfillDefault {
 				updated, err := constraints.ApplyDefaultsWithIdentity(doc, defaultClusterEphemeralDocBytes, sqlast.InsertOverridingNone, driver.ExprEnv{Clock: s.clock.current})
 				if err != nil {
 					return driver.Result{}, err
 				}
 				doc = updated
-				nt.rows[k] = doc
+				nt.setDocAtEntry(idx, doc)
 			}
 			if constraints.HasSchema() {
 				if err := constraints.ValidateSchema(doc, defaultClusterEphemeralDocBytes); err != nil {
@@ -1356,12 +1680,12 @@ func (s *postgresSession) stageClusterAlterTable(
 		nt.constraints = constraints
 		nt.uniqueConstraints = uqs
 	} else {
-		work.alteredTables[table] = true
+		tblEntry.flags |= ddlTblAltered
 	}
 
-	work.shadowTables[table] = info
-	work.shadowTableDecls[table] = renderReplicatedCreateTable(ct)
-	work.shadowConstraints[table] = constraints
+	tblEntry.shadowInfo = info
+	tblEntry.shadowDecl = renderReplicatedCreateTable(ct)
+	tblEntry.constraints = constraints
 	work.ops = append(work.ops, stagedClusterDDL{
 		kind:         sqlast.KindAlterTable,
 		sql:          strings.Clone(text),
@@ -1461,14 +1785,14 @@ func (s *postgresSession) stageClusterCreateIndex(
 		return driver.Result{}, ErrMalformedRequest
 	}
 	table := ci.Table
-	if info, isView := work.shadowViews[table]; isView && !info.Materialized {
+	if info, isView := work.shadowView(table); isView && !info.Materialized {
 		return driver.Result{}, fmt.Errorf("%w: cannot create index on view %q", driver.ErrWrongObjectType, table)
 	}
-	tblInfo, exists := work.shadowTables[table]
-	if !exists {
+	tblEntry, exists := work.tableEntry(table)
+	if !exists || tblEntry.flags&ddlTblShadow == 0 {
 		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableNotFound, table)
 	}
-	for _, existing := range work.shadowIndexes[table] {
+	for _, existing := range tblEntry.indexes {
 		if existing.Name == ci.Name {
 			if ci.IfNotExists {
 				return driver.Result{}, nil
@@ -1484,7 +1808,7 @@ func (s *postgresSession) stageClusterCreateIndex(
 	}
 	// If UNIQUE index on newly created ephemeral table, verify existing ephemeral rows don't violate it!
 	if ci.Unique {
-		if nt := work.newTables[table]; nt != nil {
+		if nt := tblEntry.newTable; nt != nil {
 			if err := nt.checkUniqueConstraint(ci.Name, paths); err != nil {
 				return driver.Result{}, err
 			}
@@ -1496,11 +1820,10 @@ func (s *postgresSession) stageClusterCreateIndex(
 		Unique: ci.Unique,
 		Paths:  paths,
 	}
-	work.shadowIndexes[table] = append(work.shadowIndexes[table], idxInfo)
-	tblInfo.Indexes = slices.Clone(work.shadowIndexes[table])
-	work.shadowTables[table] = tblInfo
-	if !work.createdTables[table] {
-		work.alteredTables[table] = true
+	tblEntry.indexes = append(tblEntry.indexes, idxInfo)
+	tblEntry.shadowInfo.Indexes = slices.Clone(tblEntry.indexes)
+	if tblEntry.flags&ddlTblCreated == 0 {
+		tblEntry.flags |= ddlTblAltered
 	}
 	work.ops = append(work.ops, stagedClusterDDL{
 		kind:         sqlast.KindCreateIndex,
@@ -1519,34 +1842,39 @@ func (s *postgresSession) stageClusterDropIndex(
 	if di == nil {
 		return driver.Result{}, ErrMalformedRequest
 	}
-	var targetTable string
+	var targetEntry *ddlTableEntry
 	found := false
 	if di.HasTable {
-		if info, isView := work.shadowViews[di.Table]; isView && !info.Materialized {
+		if info, isView := work.shadowView(di.Table); isView && !info.Materialized {
 			return driver.Result{}, fmt.Errorf("%w: %q is a view, not a table", driver.ErrWrongObjectType, di.Table)
 		}
-		if _, exists := work.shadowTables[di.Table]; !exists {
+		e, exists := work.tableEntry(di.Table)
+		if !exists || e.flags&ddlTblShadow == 0 {
 			if di.IfExists {
 				return driver.Result{}, nil
 			}
 			return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableNotFound, di.Table)
 		}
-		targetTable = di.Table
-		for _, idx := range work.shadowIndexes[targetTable] {
+		targetEntry = e
+		for _, idx := range e.indexes {
 			if idx.Name == di.Name {
 				found = true
 				break
 			}
 		}
 	} else {
-		for tblName, idxs := range work.shadowIndexes {
-			for _, idx := range idxs {
+		for i := range work.tableEntries {
+			e := &work.tableEntries[i]
+			if e.flags&ddlTblShadow == 0 {
+				continue
+			}
+			for _, idx := range e.indexes {
 				if idx.Name == di.Name {
 					if found {
 						return driver.Result{}, fmt.Errorf("%w: %q exists on multiple tables; specify ON table", driver.ErrIndexAmbiguous, di.Name)
 					}
 					found = true
-					targetTable = tblName
+					targetEntry = e
 				}
 			}
 		}
@@ -1557,23 +1885,21 @@ func (s *postgresSession) stageClusterDropIndex(
 		}
 		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrIndexNotFound, di.Name)
 	}
-	nextIdxs := make([]driver.IndexInfo, 0, len(work.shadowIndexes[targetTable])-1)
-	for _, idx := range work.shadowIndexes[targetTable] {
+	nextIdxs := make([]driver.IndexInfo, 0, len(targetEntry.indexes)-1)
+	for _, idx := range targetEntry.indexes {
 		if idx.Name != di.Name {
 			nextIdxs = append(nextIdxs, idx)
 		}
 	}
-	work.shadowIndexes[targetTable] = nextIdxs
-	tblInfo := work.shadowTables[targetTable]
-	tblInfo.Indexes = slices.Clone(nextIdxs)
-	work.shadowTables[targetTable] = tblInfo
-	if !work.createdTables[targetTable] {
-		work.alteredTables[targetTable] = true
+	targetEntry.indexes = nextIdxs
+	targetEntry.shadowInfo.Indexes = slices.Clone(nextIdxs)
+	if targetEntry.flags&ddlTblCreated == 0 {
+		targetEntry.flags |= ddlTblAltered
 	}
 	work.ops = append(work.ops, stagedClusterDDL{
 		kind:         sqlast.KindDropIndex,
 		sql:          strings.Clone(text),
-		table:        targetTable,
+		table:        targetEntry.name,
 		isCatalogDDL: true,
 	})
 	return driver.Result{}, nil
@@ -1595,13 +1921,13 @@ func (s *postgresSession) stageClusterTruncate(
 		return driver.Result{}, err
 	}
 	for _, tbl := range tables {
-		if info, isView := work.shadowViews[tbl]; isView {
+		if info, isView := work.shadowView(tbl); isView {
 			if info.Materialized {
 				return driver.Result{}, fmt.Errorf("%w: cannot TRUNCATE materialized view %q", driver.ErrWrongObjectType, tbl)
 			}
 			return driver.Result{}, fmt.Errorf("%w: cannot TRUNCATE view %q", driver.ErrWrongObjectType, tbl)
 		}
-		if _, exists := work.shadowTables[tbl]; !exists {
+		if _, exists := work.shadowTable(tbl); !exists {
 			return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableNotFound, tbl)
 		}
 		if err := work.checkReferencedTable(tbl, false); err != nil {
@@ -1609,19 +1935,16 @@ func (s *postgresSession) stageClusterTruncate(
 		}
 	}
 	for _, tbl := range tables {
-		if nt := work.newTables[tbl]; nt != nil {
-			nt.rows = make(map[string][]byte)
-			nt.order = nil
+		e := work.ensureTableEntry(tbl)
+		if nt := e.newTable; nt != nil {
+			nt.resetRows()
 		} else {
-			work.truncatedTables[tbl] = true
-			work.alteredTables[tbl] = true
-			info := work.shadowTables[tbl]
-			work.alteredOverlays[tbl] = &ephemeralClusterTable{
+			e.flags |= ddlTblTruncated | ddlTblAltered
+			e.alteredOverlay = &ephemeralClusterTable{
 				name:        tbl,
-				primaryKeys: tableInfoPrimaryKeys(info),
-				info:        cloneTableInfo(info),
-				constraints: work.shadowConstraints[tbl],
-				rows:        make(map[string][]byte),
+				primaryKeys: tableInfoPrimaryKeys(e.shadowInfo),
+				info:        cloneTableInfo(e.shadowInfo),
+				constraints: e.constraints,
 				truncated:   true,
 			}
 		}
@@ -1654,13 +1977,14 @@ func (s *postgresSession) stageClusterCreateView(
 	if strings.HasPrefix(name, clusterMatViewBackingPrefix) {
 		return driver.Result{}, fmt.Errorf("gateway: view name %q uses reserved internal prefix", name)
 	}
-	if _, isTbl := work.shadowTables[name]; isTbl {
+	if _, isTbl := work.shadowTable(name); isTbl {
 		if cv.OrReplace {
 			return driver.Result{}, fmt.Errorf("%w: %q is a table, not a view", driver.ErrWrongObjectType, name)
 		}
 		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableExists, name)
 	}
-	if prev, exists := work.shadowViews[name]; exists {
+	prev, exists := work.shadowView(name)
+	if exists {
 		if prev.Materialized {
 			if cv.OrReplace {
 				return driver.Result{}, fmt.Errorf("%w: %q is a materialized view, not a view", driver.ErrWrongObjectType, name)
@@ -1678,22 +2002,23 @@ func (s *postgresSession) stageClusterCreateView(
 		return driver.Result{}, ErrMalformedRequest
 	}
 	newOutputs := selectOutputNames(cv.QuerySQL, cv.Columns)
-	if prev, exists := work.shadowViews[name]; exists && cv.OrReplace && !prev.Materialized {
+	if exists && cv.OrReplace && !prev.Materialized {
 		if oldOutputs := viewOutputNames(prev); len(oldOutputs) != 0 && len(newOutputs) != 0 {
 			if err := driver.CheckViewReplaceColumns(name, oldOutputs, newOutputs); err != nil {
 				return driver.Result{}, err
 			}
 		}
 	}
-	work.shadowViews[name] = driver.ViewInfo{
+	ve := work.ensureViewEntry(name)
+	ve.info = driver.ViewInfo{
 		Name:    name,
 		Query:   cv.QuerySQL,
 		Columns: slices.Clone(cv.Columns),
 		Outputs: slices.Clone(newOutputs),
 	}
+	ve.flags &^= ddlViewDropped
+	ve.flags |= ddlViewShadow | ddlViewCreated
 	work.viewsTouched = true
-	work.createdViews[name] = true
-	delete(work.droppedViews, name)
 	work.ops = append(work.ops, stagedClusterDDL{
 		kind:      sqlast.KindCreateView,
 		sql:       strings.Clone(text),
@@ -1714,12 +2039,13 @@ func (s *postgresSession) stageClusterDropView(
 		return driver.Result{}, sqlast.NewFeatureNotSupportedError("", 0, "DROP MATERIALIZED VIEW inside a cluster transaction is not supported")
 	}
 	name := dv.Name
-	prev, exists := work.shadowViews[name]
-	if exists && prev.Materialized {
+	ve, veExists := work.viewEntry(name)
+	exists := veExists && ve.flags&ddlViewShadow != 0
+	if exists && ve.info.Materialized {
 		return driver.Result{}, fmt.Errorf("%w: %q is a materialized view, not a view", driver.ErrWrongObjectType, name)
 	}
 	if !exists {
-		if _, isTbl := work.shadowTables[name]; isTbl {
+		if _, isTbl := work.shadowTable(name); isTbl {
 			return driver.Result{}, fmt.Errorf("%w: %q is a table, not a view", driver.ErrWrongObjectType, name)
 		}
 		if dv.IfExists {
@@ -1727,17 +2053,17 @@ func (s *postgresSession) stageClusterDropView(
 		}
 		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrViewNotFound, name)
 	}
-	if dep, isMat := firstDependentViewInMap(work.shadowViews, name); dep != "" {
+	if dep, isMat := work.firstDependentShadowView(name); dep != "" {
 		kind := "view"
 		if isMat {
 			kind = "materialized view"
 		}
 		return driver.Result{}, fmt.Errorf("%w: view %q is required by %s %q; DROP dependent views first", driver.ErrDependentObjects, name, kind, dep)
 	}
-	delete(work.shadowViews, name)
+	ve.flags &^= ddlViewShadow | ddlViewCreated
+	ve.flags |= ddlViewDropped
+	ve.info = driver.ViewInfo{}
 	work.viewsTouched = true
-	delete(work.createdViews, name)
-	work.droppedViews[name] = true
 	work.ops = append(work.ops, stagedClusterDDL{
 		kind:      sqlast.KindDropView,
 		table:     name,
@@ -1760,10 +2086,10 @@ func (e *ephemeralClusterTable) checkUniqueConstraint(name string, paths []strin
 		}
 		ptrs[i] = cp
 	}
-	seen := bytemap.NewSet(len(e.rows))
+	seen := bytemap.NewSet(e.rowCount())
 	var tupleBuf []byte
-	for _, k := range e.order {
-		doc := e.rows[k]
+	for _, idx := range e.order {
+		doc := e.docAtEntry(idx)
 		var ok bool
 		var err error
 		tupleBuf, ok, err = appendEphemeralUniqueTuple(tupleBuf[:0], doc, ptrs)
@@ -1780,8 +2106,8 @@ func (e *ephemeralClusterTable) checkUniqueConstraint(name string, paths []strin
 	return nil
 }
 
-func (e *ephemeralClusterTable) checkAllUniqueConstraintsForRow(pk string, doc []byte) error {
-	var candBuf, otherBuf []byte
+func (e *ephemeralClusterTable) checkAllUniqueConstraintsForRow(pk, doc []byte) error {
+	var candBuf, otherBuf [128]byte
 	for idx, paths := range e.uniqueConstraints {
 		ptrs := make([]vibejson.CompiledPointer, len(paths))
 		for i, p := range paths {
@@ -1791,25 +2117,22 @@ func (e *ephemeralClusterTable) checkAllUniqueConstraintsForRow(pk string, doc [
 			}
 			ptrs[i] = cp
 		}
-		var ok bool
-		var err error
-		candBuf, ok, err = appendEphemeralUniqueTuple(candBuf[:0], doc, ptrs)
+		cand, ok, err := appendEphemeralUniqueTuple(candBuf[:0], doc, ptrs)
 		if err != nil {
 			return err
 		}
 		if !ok {
 			continue
 		}
-		for _, otherKey := range e.order {
-			if otherKey == pk {
+		for _, otherIdx := range e.order {
+			if bytes.Equal(e.keys.get(otherIdx), pk) {
 				continue
 			}
-			var otherOK bool
-			otherBuf, otherOK, err = appendEphemeralUniqueTuple(otherBuf[:0], e.rows[otherKey], ptrs)
-			if err != nil {
-				return err
+			other, otherOK, oerr := appendEphemeralUniqueTuple(otherBuf[:0], e.docAtEntry(otherIdx), ptrs)
+			if oerr != nil {
+				return oerr
 			}
-			if otherOK && bytes.Equal(otherBuf, candBuf) {
+			if otherOK && bytes.Equal(other, cand) {
 				return fmt.Errorf("%w: unique constraint %d on %q", driver.ErrUniqueConstraint, idx+1, e.name)
 			}
 		}
@@ -1847,35 +2170,51 @@ func appendEphemeralUniqueTuple(dst, doc []byte, ptrs []vibejson.CompiledPointer
 	return buf, true, nil
 }
 
-func (e *ephemeralClusterTable) putDoc(pk string, doc []byte) {
-	if _, exists := e.rows[pk]; !exists {
-		e.order = append(e.order, pk)
+func (e *ephemeralClusterTable) putDoc(pk, doc []byte) {
+	if e.rows == nil {
+		e.rows = bytemap.NewTable[uint32](16)
 	}
-	e.rows[pk] = bytes.Clone(doc)
+	docIdx := e.docs.append(doc)
+	if idx, exists := e.rows.Get(pk); exists {
+		e.docOf[idx] = docIdx
+	} else {
+		idx = e.keys.append(pk)
+		e.docOf = append(e.docOf, docIdx)
+		e.rows.Put(pk, idx)
+		e.order = append(e.order, idx)
+	}
 	if e.deleted != nil {
-		delete(e.deleted, pk)
+		e.deleted.Delete(pk)
 	}
 }
 
-func (e *ephemeralClusterTable) deleteDoc(pk string) bool {
-	if _, exists := e.rows[pk]; !exists {
+func (e *ephemeralClusterTable) deleteDoc(pk []byte) bool {
+	if e.rows == nil {
 		if e.deleted == nil {
-			e.deleted = make(map[string]bool)
+			e.deleted = bytemap.NewSet(8)
 		}
-		e.deleted[pk] = true
+		e.deleted.Add(pk)
 		return false
 	}
-	delete(e.rows, pk)
+	idx, exists := e.rows.Delete(pk)
+	if !exists {
+		if e.deleted == nil {
+			e.deleted = bytemap.NewSet(8)
+		}
+		e.deleted.Add(pk)
+		return false
+	}
+	e.docOf[idx] = ephemeralDocDeleted
 	for i, k := range e.order {
-		if k == pk {
+		if k == idx {
 			e.order = append(e.order[:i], e.order[i+1:]...)
 			break
 		}
 	}
 	if e.deleted == nil {
-		e.deleted = make(map[string]bool)
+		e.deleted = bytemap.NewSet(8)
 	}
-	e.deleted[pk] = true
+	e.deleted.Add(pk)
 	return true
 }
 
@@ -1884,8 +2223,8 @@ func (e *ephemeralClusterTable) populateStoreDB(db *store.Database) error {
 	if err != nil {
 		return err
 	}
-	for _, k := range e.order {
-		if _, err := col.Put(k, e.rows[k]); err != nil {
+	for _, idx := range e.order {
+		if _, err := col.Put(string(e.keys.get(idx)), e.docAtEntry(idx)); err != nil {
 			return err
 		}
 	}
@@ -1901,11 +2240,14 @@ func (s *postgresSession) txDDLQueryTables(tree *sqlast.SelectStmt) (tables []st
 	}
 	refs := collectSelectPhysicalTables(tree)
 	for _, name := range refs {
-		if s.txDDL.droppedTables[name] {
+		e, ok := s.txDDL.tableEntry(name)
+		if !ok {
+			continue
+		}
+		if e.flags&ddlTblDropped != 0 {
 			return nil, false, fmt.Errorf("%w: %q", driver.ErrTableNotFound, name)
 		}
-		if s.txDDL.createdTables[name] || s.txDDL.truncatedTables[name] ||
-			s.txDDL.alteredOverlays[name] != nil || s.txDDL.renamedFrom[name] != "" {
+		if e.flags&(ddlTblCreated|ddlTblTruncated) != 0 || e.alteredOverlay != nil || e.renamedFrom != "" {
 			localNeeded = true
 		}
 	}
@@ -1925,16 +2267,16 @@ func (s *postgresSession) queryTxDDLLocalInto(
 	var db store.Database
 	refs := collectSelectPhysicalTables(p.tree)
 	for _, name := range refs {
-		if nt := s.txDDL.newTables[name]; nt != nil {
-			if err := nt.populateStoreDB(&db); err != nil {
+		e, _ := s.txDDL.tableEntry(name)
+		if e != nil && e.newTable != nil {
+			if err := e.newTable.populateStoreDB(&db); err != nil {
 				return err
 			}
 			continue
 		}
-		if s.txDDL.truncatedTables[name] {
-			ov := s.txDDL.alteredOverlays[name]
-			if ov != nil {
-				if err := ov.populateStoreDB(&db); err != nil {
+		if e != nil && e.flags&ddlTblTruncated != 0 {
+			if e.alteredOverlay != nil {
+				if err := e.alteredOverlay.populateStoreDB(&db); err != nil {
 					return err
 				}
 			} else {
@@ -1945,10 +2287,10 @@ func (s *postgresSession) queryTxDDLLocalInto(
 			continue
 		}
 		// Pre-existing table (possibly altered or renamed): load committed docs
-		// and overlay any alteredOverlays[name] edits!
+		// and overlay any alteredOverlay edits!
 		sourceTable := name
-		if orig, ok := s.txDDL.renamedFrom[name]; ok && orig != "" {
-			sourceTable = orig
+		if e != nil && e.renamedFrom != "" {
+			sourceTable = e.renamedFrom
 		}
 		col, err := db.CreateTable(name, store.Options{})
 		if err != nil {
@@ -1958,30 +2300,40 @@ func (s *postgresSession) queryTxDDLLocalInto(
 		if err != nil {
 			return err
 		}
-		ov := s.txDDL.alteredOverlays[name]
-		pkPtrs := tableInfoPrimaryKeys(s.txDDL.shadowTables[name])
+		var ov *ephemeralClusterTable
+		var pkPtrs []string
+		if e != nil {
+			ov = e.alteredOverlay
+			if e.flags&ddlTblShadow != 0 {
+				pkPtrs = tableInfoPrimaryKeys(e.shadowInfo)
+			}
+		}
+		var pkBuf [128]byte
 		for i, doc := range committedDocs {
-			pk := strconv.Itoa(i)
+			var pk []byte
 			if len(pkPtrs) > 0 {
-				if _, extracted, pkErr := extractDistributedPrimaryKey(doc, pkPtrs); pkErr == nil {
+				if extracted, pkErr := appendEphemeralPK(pkBuf[:0], doc, pkPtrs); pkErr == nil {
 					pk = extracted
 				}
 			}
+			if pk == nil {
+				pk = strconv.AppendInt(pkBuf[:0], int64(i), 10)
+			}
 			if ov != nil {
-				if ov.deleted[pk] {
+				if ov.isDeleted(pk) {
 					continue
 				}
-				if repl, shadowed := ov.rows[pk]; shadowed {
+				if repl, shadowed := ov.getDoc(pk); shadowed {
 					doc = repl
 				}
 			}
-			if _, err := col.Put(pk, doc); err != nil {
+			if _, err := col.Put(string(pk), doc); err != nil {
 				return err
 			}
 		}
 		if ov != nil {
-			for _, pk := range ov.order {
-				if _, err := col.Put(pk, ov.rows[pk]); err != nil {
+			for _, idx := range ov.order {
+				if _, err := col.Put(string(ov.keys.get(idx)), ov.docAtEntry(idx)); err != nil {
 					return err
 				}
 			}
@@ -2079,7 +2431,8 @@ func (s *postgresSession) execTxDDLWrite(
 		return nil, driver.ErrTransactionFailed
 	}
 	table := p.table
-	if s.txDDL.droppedTables[table] {
+	tblEntry := s.txDDL.ensureTableEntry(table)
+	if tblEntry.flags&ddlTblDropped != 0 {
 		return nil, fmt.Errorf("%w: %q", driver.ErrTableNotFound, table)
 	}
 	if len(args) != p.params {
@@ -2099,28 +2452,26 @@ func (s *postgresSession) execTxDDLWrite(
 		return nil, err
 	}
 
-	isNew := s.txDDL.createdTables[table]
+	isNew := tblEntry.flags&ddlTblCreated != 0
 	var target *ephemeralClusterTable
 	if isNew {
-		target = s.txDDL.newTables[table]
+		target = tblEntry.newTable
 	} else {
 		// Pre-existing altered/truncated table: ensure an overlay exists for RYOW
-		// and validate against shadowConstraints; also record a deferred write to
+		// and validate against constraints; also record a deferred write to
 		// replay after DDLBatch at COMMIT!
-		target = s.txDDL.alteredOverlays[table]
+		target = tblEntry.alteredOverlay
 		if target == nil {
-			info := s.txDDL.shadowTables[table]
 			target = &ephemeralClusterTable{
 				name:        table,
-				primaryKeys: tableInfoPrimaryKeys(info),
-				info:        cloneTableInfo(info),
-				constraints: s.txDDL.shadowConstraints[table],
-				rows:        make(map[string][]byte),
-				truncated:   s.txDDL.truncatedTables[table],
+				primaryKeys: tableInfoPrimaryKeys(tblEntry.shadowInfo),
+				info:        cloneTableInfo(tblEntry.shadowInfo),
+				constraints: tblEntry.constraints,
+				truncated:   tblEntry.flags&ddlTblTruncated != 0,
 			}
-			s.txDDL.alteredOverlays[table] = target
+			tblEntry.alteredOverlay = target
 		} else {
-			target.constraints = s.txDDL.shadowConstraints[table]
+			target.constraints = tblEntry.constraints
 		}
 	}
 
@@ -2223,15 +2574,16 @@ func (s *postgresSession) execEphemeralInsert(
 	stage := target.clone()
 	var returningDocs [][]byte
 	var affected int64
+	var pkBuf [128]byte
 	for _, doc := range docs {
-		if len(stage.rows) >= maxClusterTxEphemeralRows {
+		if stage.rowCount() >= maxClusterTxEphemeralRows {
 			return nil, fmt.Errorf("%w: ephemeral table %q exceeds %d rows", driver.ErrTransactionTooLarge, target.name, maxClusterTxEphemeralRows)
 		}
-		_, pk, pkErr := extractDistributedPrimaryKey(doc, stage.primaryKeys)
+		pk, pkErr := appendEphemeralPK(pkBuf[:0], doc, stage.primaryKeys)
 		if pkErr != nil {
 			return nil, pkErr
 		}
-		if _, exists := stage.rows[pk]; exists {
+		if stage.hasRow(pk) {
 			if insert.OnConflictDoNothing {
 				continue
 			}
@@ -2287,29 +2639,30 @@ func (s *postgresSession) execEphemeralUpdate(
 	candidates := make([]distributedCandidateRow, 0, len(target.order))
 	if !isNew && !target.truncated {
 		sourceTable := target.name
-		if orig, ok := s.txDDL.renamedFrom[target.name]; ok && orig != "" {
-			sourceTable = orig
+		if e, ok := s.txDDL.tableEntry(target.name); ok && e.renamedFrom != "" {
+			sourceTable = e.renamedFrom
 		}
 		committedDocs, err := s.fetchTableDocsForShadowQuery(ctx, sourceTable)
 		if err != nil {
 			return nil, err
 		}
+		var pkBuf [128]byte
 		for _, doc := range committedDocs {
-			_, pk, pkErr := extractDistributedPrimaryKey(doc, target.primaryKeys)
+			pk, pkErr := appendEphemeralPK(pkBuf[:0], doc, target.primaryKeys)
 			if pkErr != nil {
 				continue
 			}
-			if target.deleted[pk] {
+			if target.isDeleted(pk) {
 				continue
 			}
-			if _, shadowed := target.rows[pk]; shadowed {
+			if target.hasRow(pk) {
 				continue
 			}
-			candidates = append(candidates, distributedCandidateRow{pk: pk, doc: doc})
+			candidates = append(candidates, distributedCandidateRow{pk: string(pk), doc: doc})
 		}
 	}
-	for _, pk := range target.order {
-		candidates = append(candidates, distributedCandidateRow{pk: pk, doc: target.rows[pk]})
+	for _, idx := range target.order {
+		candidates = append(candidates, distributedCandidateRow{pk: string(target.keys.get(idx)), doc: target.docAtEntry(idx)})
 	}
 	matched, err := filterDistributedCandidates(dml, candidates, args, s.clock.current)
 	if err != nil {
@@ -2327,6 +2680,7 @@ func (s *postgresSession) execEphemeralUpdate(
 	seqProv := driver.ExprEnv{Sequences: s.sequenceSession(), Clock: s.clock.current}
 	stage := target.clone()
 	var returningDocs [][]byte
+	var pkBuf [128]byte
 	for _, row := range matched {
 		var newDoc []byte
 		if len(update.Assignments) == 0 {
@@ -2360,11 +2714,11 @@ func (s *postgresSession) execEphemeralUpdate(
 		if cErr != nil {
 			return nil, cErr
 		}
-		_, newPK, pkErr := extractDistributedPrimaryKey(newDoc, stage.primaryKeys)
+		newPK, pkErr := appendEphemeralPK(pkBuf[:0], newDoc, stage.primaryKeys)
 		if pkErr != nil {
 			return nil, pkErr
 		}
-		if newPK != row.pk {
+		if string(newPK) != row.pk {
 			return nil, driver.ErrUpdatePrimaryKey
 		}
 		if constraints != nil && constraints.HasSchema() {
@@ -2415,29 +2769,30 @@ func (s *postgresSession) execEphemeralDelete(
 	candidates := make([]distributedCandidateRow, 0, len(target.order))
 	if !isNew && !target.truncated {
 		sourceTable := target.name
-		if orig, ok := s.txDDL.renamedFrom[target.name]; ok && orig != "" {
-			sourceTable = orig
+		if e, ok := s.txDDL.tableEntry(target.name); ok && e.renamedFrom != "" {
+			sourceTable = e.renamedFrom
 		}
 		committedDocs, err := s.fetchTableDocsForShadowQuery(ctx, sourceTable)
 		if err != nil {
 			return nil, err
 		}
+		var pkBuf [128]byte
 		for _, doc := range committedDocs {
-			_, pk, pkErr := extractDistributedPrimaryKey(doc, target.primaryKeys)
+			pk, pkErr := appendEphemeralPK(pkBuf[:0], doc, target.primaryKeys)
 			if pkErr != nil {
 				continue
 			}
-			if target.deleted[pk] {
+			if target.isDeleted(pk) {
 				continue
 			}
-			if _, shadowed := target.rows[pk]; shadowed {
+			if target.hasRow(pk) {
 				continue
 			}
-			candidates = append(candidates, distributedCandidateRow{pk: pk, doc: doc})
+			candidates = append(candidates, distributedCandidateRow{pk: string(pk), doc: doc})
 		}
 	}
-	for _, pk := range target.order {
-		candidates = append(candidates, distributedCandidateRow{pk: pk, doc: target.rows[pk]})
+	for _, idx := range target.order {
+		candidates = append(candidates, distributedCandidateRow{pk: string(target.keys.get(idx)), doc: target.docAtEntry(idx)})
 	}
 	matched, err := filterDistributedCandidates(dml, candidates, args, s.clock.current)
 	if err != nil {
@@ -2445,7 +2800,7 @@ func (s *postgresSession) execEphemeralDelete(
 	}
 	var returningDocs [][]byte
 	for _, row := range matched {
-		target.deleteDoc(row.pk)
+		target.deleteDoc([]byte(row.pk))
 		if parsed.ReturnsRows() {
 			returningDocs = append(returningDocs, row.doc)
 		}
@@ -2643,7 +2998,8 @@ func (s *postgresSession) checkTxDDLCatalogConflicts(st *sessionDDLState) error 
 		}
 	}
 	for tbl := range touched {
-		existed := st.baseTableExisted[tbl]
+		e, _ := st.tableEntry(tbl)
+		existed := e != nil && e.flags&ddlTblBaseExisted != 0
 		curProf, curExists := curProfiles[tbl]
 		if !existed {
 			if curExists {
@@ -2654,7 +3010,7 @@ func (s *postgresSession) checkTxDDLCatalogConflicts(st *sessionDDLState) error 
 		if !curExists {
 			return fmt.Errorf("%w: table %q was dropped concurrently", driver.ErrTransactionConflict, tbl)
 		}
-		if curProf.SchemaGeneration != st.baseTableSchemaGen[tbl] || curDecls[tbl] != st.baseTableDecl[tbl] {
+		if curProf.SchemaGeneration != e.baseSchemaGen || curDecls[tbl] != e.baseDecl {
 			return fmt.Errorf("%w: table %q schema was modified concurrently", driver.ErrTransactionConflict, tbl)
 		}
 	}
@@ -2664,21 +3020,22 @@ func (s *postgresSession) checkTxDDLCatalogConflicts(st *sessionDDLState) error 
 func buildReplayQueriesForTxDDL(st *sessionDDLState, survivingCreated []string) []Query {
 	var queries []Query
 	for _, tableName := range survivingCreated {
-		nt := st.newTables[tableName]
-		if nt == nil || len(nt.order) == 0 {
+		e, ok := st.tableEntry(tableName)
+		if !ok || e.newTable == nil || len(e.newTable.order) == 0 {
 			continue
 		}
+		nt := e.newTable
 		var insSQL strings.Builder
 		insSQL.WriteString("INSERT INTO ")
 		insSQL.WriteString(quoteSQLIdentifier(tableName))
 		insSQL.WriteString(" VALUES ")
 		params := make([]shardservice.Param, 0, len(nt.order))
-		for i, pk := range nt.order {
+		for i, idx := range nt.order {
 			if i > 0 {
 				insSQL.WriteString(", ")
 			}
 			insSQL.WriteString("(?)")
-			params = append(params, shardservice.DocumentBytesParam(bytes.Clone(nt.rows[pk])))
+			params = append(params, shardservice.DocumentBytesParam(bytes.Clone(nt.docAtEntry(idx))))
 		}
 		queries = append(queries, Query{
 			SQL:    insSQL.String(),
@@ -2785,22 +3142,18 @@ func (s *postgresSession) commitShadowViews(st *sessionDDLState) (replaced bool,
 	reg := s.backend.viewRegistry()
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	saved := make(map[string]driver.ViewInfo, len(reg.views))
-	for k, v := range reg.views {
-		saved[k] = v
-	}
-	for name := range st.droppedViews {
-		if _, created := st.createdViews[name]; !created {
-			delete(reg.views, name)
-			_, had := saved[name]
+	saved := reg.views.clone()
+	for i := range st.viewEntries {
+		e := &st.viewEntries[i]
+		if e.flags&ddlViewDropped != 0 && e.flags&ddlViewCreated == 0 {
+			_, had := saved.get(e.name)
+			reg.views.delete(e.name)
 			replaced = replaced || had
 		}
-	}
-	for name := range st.createdViews {
-		if info, ok := st.shadowViews[name]; ok {
-			_, had := saved[name]
+		if e.flags&ddlViewCreated != 0 && e.flags&ddlViewShadow != 0 {
+			_, had := saved.get(e.name)
 			replaced = replaced || had
-			reg.views[name] = cloneViewInfo(info)
+			reg.views.set(cloneViewInfo(e.info))
 		}
 	}
 	if err := reg.saveLocked(context.Background()); err != nil {

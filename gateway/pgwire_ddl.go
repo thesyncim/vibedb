@@ -55,7 +55,7 @@ func (s *postgresSession) rejectExistingColumn(statement *sqlast.Statement) erro
 	}
 	path := string(statement.AlterTable.Column.Path.AppendPointer(nil))
 	if s.txDDL != nil {
-		info, ok := s.txDDL.shadowTables[statement.AlterTable.Table]
+		info, ok := s.txDDL.shadowTable(statement.AlterTable.Table)
 		if !ok {
 			return nil
 		}
@@ -423,8 +423,7 @@ func (s *postgresSession) validateDDLViewObjectType(parsed *sqlast.Statement) er
 	}
 	lookupView := func(name string) (driver.ViewInfo, bool) {
 		if s.txDDL != nil {
-			info, ok := s.txDDL.shadowViews[name]
-			return info, ok
+			return s.txDDL.shadowView(name)
 		}
 		return s.backend.viewRegistry().lookupRelation(name)
 	}

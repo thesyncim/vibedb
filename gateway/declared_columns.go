@@ -29,7 +29,8 @@ func (r gatewayColumnResolver) columns(name string) []driver.ColumnInfo {
 			return nil
 		}
 		if ddl := r.session.txDDL; ddl != nil {
-			return ddl.shadowTables[name].Columns
+			info, _ := ddl.shadowTable(name)
+			return info.Columns
 		}
 	}
 	if r.snapshot == nil {

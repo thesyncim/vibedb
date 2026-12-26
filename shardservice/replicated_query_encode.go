@@ -633,32 +633,72 @@ func materializeSQLReadCursorDirect(
 	return directSQLRowsResponse, nil
 }
 
+const colByteSlabNull = ^uint32(0)
+
+// colByteSlab stores variable-length column byte values in flat, pointer-free
+// slices (0 GC pointers). Null entries are encoded with ln == colByteSlabNull.
+type colByteSlab struct {
+	data []byte
+	off  []uint32
+	ln   []uint32
+}
+
+func (s *colByteSlab) reset() {
+	s.data = s.data[:0]
+	s.off = s.off[:0]
+	s.ln = s.ln[:0]
+}
+
+func (s *colByteSlab) appendSpan(off, ln uint32) {
+	s.off = append(s.off, off)
+	s.ln = append(s.ln, ln)
+}
+
+func (s *colByteSlab) appendNull() {
+	s.off = append(s.off, 0)
+	s.ln = append(s.ln, colByteSlabNull)
+}
+
+func (s *colByteSlab) materializeInto(dst [][]byte, start, count int, nullVal []byte) [][]byte {
+	dst = dst[:count]
+	data := s.data
+	offs := s.off[start : start+count]
+	lns := s.ln[start : start+count]
+	for i := range count {
+		ln := lns[i]
+		if ln == colByteSlabNull {
+			dst[i] = nullVal
+			continue
+		}
+		off := offs[i]
+		dst[i] = data[off : off+ln : off+ln]
+	}
+	return dst
+}
+
 type csbaEncodeScratch struct {
 	enc         *colwire.StreamBatchEncoder
 	spec        []colwire.StreamColSpec
 	colTypes    []byte
 	cols        []colwire.StreamColData
 	views       []storeio.RawStreamView
-	ints        [][]int64
-	selInts     [][]int64
-	dictEntries [][][]byte
-	dictCodes   [][]int64
-	dictUnq     [][]byte
-	dictNull    []bool
-	strRows     [][][]byte
-	strBuf      [][]byte
+	intsTmp     []int64
+	selInts     []int64
+	intColOff   []int
+	dictEntries [][]byte
+	dictCodes   []int64
+	dictOff     []uint32
+	dictLn      []uint32
+	slab        colByteSlab
+	strColStart []int
+	strColDec   []bool
+	strRows     [][]byte
 	keepLeafRow []int
 	nullColMask []byte
-	nullRows    [][]byte
-	hasNull     []bool
+	nullRows    []byte
+	nullColOff  []int
 	anyNull     bool
 	csb2Buf     []byte
-	spans       []csbaSpan
-}
-
-type csbaSpan struct {
-	s, e int
-	null bool
 }
 
 func (c *csbaEncodeScratch) ensureEncoder(ncols int, colTypes []byte) *colwire.StreamBatchEncoder {
@@ -695,27 +735,28 @@ func (c *csbaEncodeScratch) prepareCols(ncols, keepRows int) {
 		c.colTypes = make([]byte, ncols)
 		c.cols = make([]colwire.StreamColData, ncols)
 		c.views = make([]storeio.RawStreamView, ncols)
-		c.ints = make([][]int64, ncols)
-		c.selInts = make([][]int64, ncols)
-		c.dictEntries = make([][][]byte, ncols)
-		c.dictCodes = make([][]int64, ncols)
-		c.strRows = make([][][]byte, ncols)
-		c.strBuf = make([][]byte, ncols)
-		c.nullRows = make([][]byte, ncols)
-		c.hasNull = make([]bool, ncols)
+		c.intColOff = make([]int, ncols)
+		c.strColStart = make([]int, ncols)
+		c.strColDec = make([]bool, ncols)
+		c.nullColOff = make([]int, ncols)
 	} else {
 		c.colTypes = c.colTypes[:ncols]
 		c.cols = c.cols[:ncols]
 		c.views = c.views[:ncols]
-		c.ints = c.ints[:ncols]
-		c.selInts = c.selInts[:ncols]
-		c.dictEntries = c.dictEntries[:ncols]
-		c.dictCodes = c.dictCodes[:ncols]
-		c.strRows = c.strRows[:ncols]
-		c.strBuf = c.strBuf[:ncols]
-		c.nullRows = c.nullRows[:ncols]
-		c.hasNull = c.hasNull[:ncols]
+		c.intColOff = c.intColOff[:ncols]
+		c.strColStart = c.strColStart[:ncols]
+		c.strColDec = c.strColDec[:ncols]
+		c.nullColOff = c.nullColOff[:ncols]
 	}
+	for i := range ncols {
+		c.strColStart[i] = -1
+		c.strColDec[i] = false
+		c.nullColOff[i] = -1
+	}
+	c.selInts = c.selInts[:0]
+	c.slab.reset()
+	c.nullRows = c.nullRows[:0]
+
 	colMaskBytes := (ncols + 7) / 8
 	if cap(c.nullColMask) < colMaskBytes {
 		c.nullColMask = make([]byte, colMaskBytes)
@@ -723,7 +764,6 @@ func (c *csbaEncodeScratch) prepareCols(ncols, keepRows int) {
 		c.nullColMask = c.nullColMask[:colMaskBytes]
 	}
 	clear(c.nullColMask)
-	clear(c.hasNull)
 	c.anyNull = false
 
 	if cap(c.keepLeafRow) < keepRows {
@@ -794,6 +834,7 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 	}
 
 	rowMaskBytes := (keepRows + 7) / 8
+	strTotal := 0
 	for col := range ncols {
 		var mode storeio.RawColMaskMode
 		var colMask []byte
@@ -818,49 +859,39 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 		}
 
 		markNull := func(r int) {
-			if !c.hasNull[col] {
-				if cap(c.nullRows[col]) < rowMaskBytes {
-					c.nullRows[col] = make([]byte, rowMaskBytes)
-				} else {
-					c.nullRows[col] = c.nullRows[col][:rowMaskBytes]
-				}
-				clear(c.nullRows[col])
-				c.hasNull[col] = true
+			if c.nullColOff[col] < 0 {
+				off := len(c.nullRows)
+				c.nullRows = slices.Grow(c.nullRows, rowMaskBytes)[:off+rowMaskBytes]
+				clear(c.nullRows[off : off+rowMaskBytes])
+				c.nullColOff[col] = off
 				c.nullColMask[col>>3] |= 1 << uint(col&7)
 				c.anyNull = true
 			}
-			c.nullRows[col][r>>3] |= 1 << uint(r&7)
+			c.nullRows[c.nullColOff[col]+(r>>3)] |= 1 << uint(r&7)
 		}
 
 		if mode == storeio.RawColAbsent {
 			c.colTypes[col] = byte(colwire.StreamColDict)
-			if cap(c.strRows[col]) < keepRows {
-				c.strRows[col] = make([][]byte, keepRows)
-			} else {
-				c.strRows[col] = c.strRows[col][:keepRows]
-			}
+			c.strColStart[col] = len(c.slab.off)
 			for r := range keepRows {
-				c.strRows[col][r] = nil
+				c.slab.appendNull()
 				markNull(r)
 			}
-			c.cols[col] = colwire.StreamColData{Strings: c.strRows[col]}
+			strTotal += keepRows
 			continue
 		}
 
 		switch stream.Kind() {
 		case storeio.RawStreamFOR, storeio.RawStreamDelta, storeio.RawStreamDeltaPack,
 			storeio.RawStreamPrefixInt, storeio.RawStreamRankAffine:
-			vals, err := stream.DecodeInts(c.ints[col])
+			vals, err := stream.DecodeInts(c.intsTmp)
 			if err != nil {
 				return dst, false
 			}
-			c.ints[col] = vals
-			if cap(c.selInts[col]) < keepRows {
-				c.selInts[col] = make([]int64, keepRows)
-			} else {
-				c.selInts[col] = c.selInts[col][:keepRows]
-			}
-			sel := c.selInts[col]
+			c.intsTmp = vals
+			intOff := len(c.selInts)
+			c.selInts = slices.Grow(c.selInts, keepRows)[:intOff+keepRows]
+			sel := c.selInts[intOff : intOff+keepRows]
 			if mode == storeio.RawColAllPresent {
 				for r, lr := range c.keepLeafRow {
 					sel[r] = vals[lr]
@@ -880,54 +911,58 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 					dense++
 				}
 			}
+			c.intColOff[col] = intOff
 			c.colTypes[col] = byte(colwire.StreamColInt64)
-			c.cols[col] = colwire.StreamColData{Ints: sel}
 
 		case storeio.RawStreamDictionary:
-			entries, err := stream.DecodeDictionaryEntries(c.dictEntries[col])
+			entries, err := stream.DecodeDictionaryEntries(c.dictEntries)
 			if err != nil {
 				return dst, false
 			}
-			codes, err := stream.DecodeDictionaryCodes(c.dictCodes[col])
+			c.dictEntries = entries
+			codes, err := stream.DecodeDictionaryCodes(c.dictCodes)
 			if err != nil {
+				clear(c.dictEntries)
+				c.dictEntries = c.dictEntries[:0]
 				return dst, false
 			}
-			c.dictEntries[col] = entries
-			c.dictCodes[col] = codes
-			if cap(c.dictUnq) < len(entries) {
-				c.dictUnq = make([][]byte, len(entries))
-				c.dictNull = make([]bool, len(entries))
+			c.dictCodes = codes
+			if cap(c.dictOff) < len(entries) {
+				c.dictOff = make([]uint32, len(entries))
+				c.dictLn = make([]uint32, len(entries))
 			} else {
-				c.dictUnq = c.dictUnq[:len(entries)]
-				c.dictNull = c.dictNull[:len(entries)]
+				c.dictOff = c.dictOff[:len(entries)]
+				c.dictLn = c.dictLn[:len(entries)]
 			}
 			for id, raw := range entries {
 				if string(raw) == "null" {
-					c.dictNull[id] = true
-					c.dictUnq[id] = nil
+					c.dictOff[id] = 0
+					c.dictLn[id] = colByteSlabNull
 					continue
 				}
 				inner, ok := unescapeSimpleJSONString(raw)
-				if !ok {
+				if !ok || uint64(len(c.slab.data))+uint64(len(inner)) >= uint64(colByteSlabNull) {
+					clear(c.dictEntries)
+					c.dictEntries = c.dictEntries[:0]
 					return dst, false
 				}
-				c.dictNull[id] = false
-				c.dictUnq[id] = inner
+				c.dictOff[id] = uint32(len(c.slab.data))
+				c.dictLn[id] = uint32(len(inner))
+				c.slab.data = append(c.slab.data, inner...)
 			}
-			if cap(c.strRows[col]) < keepRows {
-				c.strRows[col] = make([][]byte, keepRows)
-			} else {
-				c.strRows[col] = c.strRows[col][:keepRows]
-			}
-			rows := c.strRows[col]
+			clear(c.dictEntries)
+			c.dictEntries = c.dictEntries[:0]
+
+			c.strColStart[col] = len(c.slab.off)
 			if mode == storeio.RawColAllPresent {
 				for r, lr := range c.keepLeafRow {
 					id := int(codes[lr])
-					if c.dictNull[id] {
-						rows[r] = nil
+					ln := c.dictLn[id]
+					if ln == colByteSlabNull {
+						c.slab.appendNull()
 						markNull(r)
 					} else {
-						rows[r] = c.dictUnq[id]
+						c.slab.appendSpan(c.dictOff[id], ln)
 					}
 				}
 			} else {
@@ -937,22 +972,23 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 					dense += countMaskBitsRange(colMask, prev, lr)
 					prev = lr + 1
 					if (colMask[lr>>3]>>(lr&7))&1 == 0 {
-						rows[r] = nil
+						c.slab.appendNull()
 						markNull(r)
 						continue
 					}
 					id := int(codes[dense])
 					dense++
-					if c.dictNull[id] {
-						rows[r] = nil
+					ln := c.dictLn[id]
+					if ln == colByteSlabNull {
+						c.slab.appendNull()
 						markNull(r)
 					} else {
-						rows[r] = c.dictUnq[id]
+						c.slab.appendSpan(c.dictOff[id], ln)
 					}
 				}
 			}
 			c.colTypes[col] = byte(colwire.StreamColDict)
-			c.cols[col] = colwire.StreamColData{Strings: rows}
+			strTotal += keepRows
 
 		case storeio.RawStreamStructural, storeio.RawStreamAlphabet:
 			isDec := false
@@ -963,18 +999,8 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 				}
 				isDec = st.Kind() == storeio.StructuralALP
 			}
-			buf := c.strBuf[col][:0]
-			if cap(c.strRows[col]) < keepRows {
-				c.strRows[col] = make([][]byte, keepRows)
-			} else {
-				c.strRows[col] = c.strRows[col][:keepRows]
-			}
-			if cap(c.spans) < keepRows {
-				c.spans = make([]csbaSpan, keepRows)
-			} else {
-				c.spans = c.spans[:keepRows]
-			}
-			spans := c.spans
+			c.strColStart[col] = len(c.slab.off)
+			c.strColDec[col] = isDec
 			dense := 0
 			prev := 0
 			for r, lr := range c.keepLeafRow {
@@ -983,23 +1009,23 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 					dense += countMaskBitsRange(colMask, prev, lr)
 					prev = lr + 1
 					if (colMask[lr>>3]>>(lr&7))&1 == 0 {
-						spans[r] = csbaSpan{null: true}
+						c.slab.appendNull()
 						markNull(r)
 						continue
 					}
 					idx = dense
 					dense++
 				}
-				st := len(buf)
+				st := len(c.slab.data)
 				var ok bool
-				buf, ok = stream.AppendRow(buf, idx)
-				if !ok {
+				c.slab.data, ok = stream.AppendRow(c.slab.data, idx)
+				if !ok || uint64(len(c.slab.data)) >= uint64(colByteSlabNull) {
 					return dst, false
 				}
-				raw := buf[st:]
+				raw := c.slab.data[st:]
 				if string(raw) == "null" {
-					buf = buf[:st]
-					spans[r] = csbaSpan{null: true}
+					c.slab.data = c.slab.data[:st]
+					c.slab.appendNull()
 					markNull(r)
 					continue
 				}
@@ -1007,28 +1033,15 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 					if len(raw) == 0 || raw[0] == '"' {
 						return dst, false
 					}
-					spans[r] = csbaSpan{s: st, e: len(buf)}
+					c.slab.appendSpan(uint32(st), uint32(len(raw)))
 				} else {
 					inner, ok := unescapeSimpleJSONString(raw)
 					if !ok {
 						return dst, false
 					}
-					copy(buf[st:], inner)
-					buf = buf[:st+len(inner)]
-					spans[r] = csbaSpan{s: st, e: st + len(inner)}
-				}
-			}
-			c.strBuf[col] = buf
-			rows := c.strRows[col]
-			for r, sp := range spans {
-				if sp.null {
-					if isDec {
-						rows[r] = csbaZeroDecimal
-					} else {
-						rows[r] = nil
-					}
-				} else {
-					rows[r] = buf[sp.s:sp.e]
+					copy(c.slab.data[st:], inner)
+					c.slab.data = c.slab.data[:st+len(inner)]
+					c.slab.appendSpan(uint32(st), uint32(len(inner)))
 				}
 			}
 			if isDec {
@@ -1036,15 +1049,40 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 			} else {
 				c.colTypes[col] = byte(colwire.StreamColStructural)
 			}
-			c.cols[col] = colwire.StreamColData{Strings: rows}
+			strTotal += keepRows
 
 		default:
 			return dst, false
 		}
 	}
 
+	if cap(c.strRows) < strTotal {
+		c.strRows = make([][]byte, strTotal)
+	} else {
+		c.strRows = c.strRows[:strTotal]
+	}
+	strCursor := 0
+	for col := range ncols {
+		start := c.strColStart[col]
+		if start < 0 {
+			off := c.intColOff[col]
+			c.cols[col] = colwire.StreamColData{Ints: c.selInts[off : off+keepRows]}
+			continue
+		}
+		var nullVal []byte
+		if c.strColDec[col] {
+			nullVal = csbaZeroDecimal
+		}
+		rows := c.slab.materializeInto(c.strRows[strCursor:], start, keepRows, nullVal)
+		strCursor += keepRows
+		c.cols[col] = colwire.StreamColData{Strings: rows}
+	}
+
 	enc := c.ensureEncoder(ncols, c.colTypes)
 	csb2Frame, err := enc.EncodeBatchInto(c.csb2Buf[:0], c.cols)
+	clear(c.strRows)
+	c.strRows = c.strRows[:0]
+	clear(c.cols)
 	if err != nil {
 		return dst, false
 	}
@@ -1056,7 +1094,7 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 		flags = csbaFlagNulls
 		bodyLen += len(c.nullColMask)
 		for col := range ncols {
-			if c.hasNull[col] {
+			if c.nullColOff[col] >= 0 {
 				bodyLen += rowMaskBytes
 			}
 		}
@@ -1072,8 +1110,8 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 	if c.anyNull {
 		pos += copy(body[pos:], c.nullColMask)
 		for col := range ncols {
-			if c.hasNull[col] {
-				pos += copy(body[pos:], c.nullRows[col])
+			if off := c.nullColOff[col]; off >= 0 {
+				pos += copy(body[pos:], c.nullRows[off:off+rowMaskBytes])
 			}
 		}
 	}

@@ -41,15 +41,14 @@ func TestGatewaySentinelSQLStates(t *testing.T) {
 }
 
 func TestExpandViewSQLRespectsIdentifiersAndNesting(t *testing.T) {
-	reg := &distributedViewRegistry{
-		views: map[string]driver.ViewInfo{
-			// View "a" depends on view "z"; alphabetical order would emit "a" before "z".
-			"a": {Name: "a", Query: "SELECT * FROM z"},
-			"z": {Name: "z", Query: "SELECT * FROM items"},
-			// Short view name "v" must NOT match string literals or substring "events".
-			"v": {Name: "v", Query: "SELECT * FROM items"},
-		},
-	}
+	reg := &distributedViewRegistry{}
+	reg.views.replaceAll([]driver.ViewInfo{
+		// View "a" depends on view "z"; alphabetical order would emit "a" before "z".
+		{Name: "a", Query: "SELECT * FROM z"},
+		{Name: "z", Query: "SELECT * FROM items"},
+		// Short view name "v" must NOT match string literals or substring "events".
+		{Name: "v", Query: "SELECT * FROM items"},
+	})
 
 	// Literal and substring must not trigger view expansion.
 	if expanded, ok, err := expandViewText(`SELECT 'v', id FROM events`, reg.expandViews); err != nil || ok {
