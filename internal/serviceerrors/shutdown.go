@@ -29,9 +29,10 @@ func Without(err error, expected ...error) error {
 		}
 		return errors.Join(remaining...)
 	}
-	if wrapped, ok := err.(interface{ Unwrap() error }); ok && wrapped.Unwrap() != nil &&
-		Without(wrapped.Unwrap(), expected...) == nil {
-		return nil
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		if inner := wrapped.Unwrap(); inner != nil && Without(inner, expected...) == nil {
+			return nil
+		}
 	}
 	return err
 }

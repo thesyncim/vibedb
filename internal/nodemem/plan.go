@@ -31,6 +31,7 @@ package nodemem
 
 import (
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -188,7 +189,14 @@ func (p Plan) ReleaseBytes() uint64 { return p.Bytes(ShareQuery) / 2 }
 // pageCacheBytes: what an operator sets to remove a page-cache grant past the share.
 func BoundCovering(pageCacheBytes uint64) uint64 {
 	percent := shareSpecs[SharePageCache].Percent
-	return (pageCacheBytes + percent - 1) / percent * 100
+	if pageCacheBytes > math.MaxUint64-(percent-1) {
+		return math.MaxUint64
+	}
+	q := (pageCacheBytes + percent - 1) / percent
+	if q > math.MaxUint64/100 {
+		return math.MaxUint64
+	}
+	return q * 100
 }
 
 // Describe is the one-line startup record of the plan.

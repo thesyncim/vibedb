@@ -42,11 +42,13 @@ func StartFromEnv(label string) (stop func(), err error) {
 	recorder := trace.NewFlightRecorder(trace.FlightRecorderConfig{MinAge: duration, MaxBytes: 16 << 20})
 	if err = recorder.Start(); err != nil {
 		_ = cpu.Close()
+		_ = os.Remove(cpu.Name())
 		return nil, err
 	}
 	if err = pprof.StartCPUProfile(cpu); err != nil {
 		recorder.Stop()
 		_ = cpu.Close()
+		_ = os.Remove(cpu.Name())
 		return nil, err
 	}
 	var once sync.Once

@@ -2,6 +2,8 @@ package memlife
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -289,4 +291,61 @@ func TestAssertDeltaZeroAndLeakReporting(t *testing.T) {
 	id := RecordAlloc(TagSpill, 2048)
 	RecordFree(TagSpill, id, 2048)
 	AssertDeltaZero(t, snap, TagSpill)
+
+	// Verify violation reporting formats tag stats and leak stacks cleanly.
+	var fake fakeTB
+	leakID := RecordAlloc(TagSpill, 512)
+	defer RecordFree(TagSpill, leakID, 512)
+	AssertNoLeaks(&fake, TagSpill)
+	if !strings.Contains(fake.msg, "lifecycle violations detected") || !strings.Contains(fake.msg, "tag=spill") || !strings.Contains(fake.msg, "liveBytes=1536") {
+		t.Fatalf("unexpected AssertNoLeaks message: %s", fake.msg)
+	}
+	fake.msg = ""
+	AssertDeltaZero(&fake, snap, TagSpill)
+	if !strings.Contains(fake.msg, "lifecycle delta violations detected") || !strings.Contains(fake.msg, "liveBytes=1024->1536") {
+		t.Fatalf("unexpected AssertDeltaZero message: %s", fake.msg)
+	}
+}
+
+type fakeTB struct{ msg string }
+
+func (f *fakeTB) Helper() {}
+func (f *fakeTB) Fatalf(format string, args ...any) {
+	f.msg = fmt.Sprintf(format, args...)
+}
+
+func TestHeapArenaAllocOverflowAndBoundaries(t *testing.T) {
+	Reset()
+	defer Reset()
+	b := NewHeapBackend()
+	defer b.Close()
+
+	a, err := b.NewArena(TagStoreIOArena, 64)
+	if err != nil {
+		t.Fatalf("NewArena: %v", err)
+	}
+	defer a.Close()
+
+	r0, err := a.Alloc(8)
+	if err != nil {
+		t.Fatalf("Alloc(8): %v", err)
+	}
+	defer r0.Close()
+
+	// Size near MaxInt must not wrap a.used + aligned negative and panic.
+	if _, err := a.Alloc(math.MaxInt - 7); !errors.Is(err, ErrInvalidSize) {
+		t.Fatalf("Alloc(MaxInt-7) = %v, want ErrInvalidSize", err)
+	}
+	if _, err := a.Alloc(math.MaxInt); !errors.Is(err, ErrInvalidSize) {
+		t.Fatalf("Alloc(MaxInt) = %v, want ErrInvalidSize", err)
+	}
+	if _, err := a.Alloc(-1); !errors.Is(err, ErrInvalidSize) {
+		t.Fatalf("Alloc(-1) = %v, want ErrInvalidSize", err)
+	}
+	if _, err := b.Alloc(8, NumTags); !errors.Is(err, ErrInvalidSize) {
+		t.Fatalf("Alloc(invalid tag) = %v, want ErrInvalidSize", err)
+	}
+	if _, err := b.NewArena(NumTags, 64); !errors.Is(err, ErrInvalidSize) {
+		t.Fatalf("NewArena(invalid tag) = %v, want ErrInvalidSize", err)
+	}
 }
