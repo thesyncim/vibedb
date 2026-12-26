@@ -333,6 +333,13 @@ func (c *Table) decodeColumnarLeafLease(
 		lease.Release()
 		return false, nil
 	}
+	if view.HasStripeOverflow() || view.HasKeysOverflow() || view.Len() > columnbatch.MaxBatchRows {
+		state := c.state.Load()
+		if err := c.streamWideColumnarLeafChunks(lease, &view, cols, dst, keys, state, fn); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 	if keys != nil {
 		keys.Keys, keys.arena, ok = view.DecodeKeysInto(keys.Keys, keys.arena)
 		if !ok {
@@ -697,6 +704,60 @@ func (c *Table) getColumnarAtState(
 	)
 	if !ok {
 		return false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	if view.HasStripeOverflow() || view.HasKeysOverflow() || view.Len() > columnbatch.MaxBatchRows {
+		hasStripeOv := view.HasStripeOverflow()
+		sHead := view.StripeOverflowHead()
+		sTotal := view.StripeTotalBytes()
+		var inlineStripe []byte
+		if !hasStripeOv {
+			inlineStripe = bytes.Clone(view.InlineStripe())
+		}
+		hasKeysOv := view.HasKeysOverflow()
+		kHead := view.KeyOverflowHead()
+		kTotal := view.KeyBlockTotalBytes()
+		rows := view.Len()
+		var (
+			rowIdx int
+			found  bool
+		)
+		if !hasKeysOv {
+			rowIdx, found = view.FindKey(key)
+		} else {
+			if fk, ok := view.FirstKey(); ok && bytes.Compare(key, fk) < 0 {
+				return false, nil
+			}
+			if lk, ok := view.ExtLastKey(); ok && bytes.Compare(key, lk) > 0 {
+				return false, nil
+			}
+		}
+		lease.Release()
+		if hasKeysOv {
+			keyBuf, err := c.readColumnarOverflowChainInto(nil, kHead, kTotal, state)
+			if err != nil {
+				return false, err
+			}
+			keys, _, ok := storeio.DecodeKeyBlockInto(keyBuf, rows, nil, nil)
+			if !ok {
+				return false, storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			rowIdx, found = slices.BinarySearchFunc(keys, key, bytes.Compare)
+		}
+		if !found {
+			return false, nil
+		}
+		stripe := inlineStripe
+		if hasStripeOv {
+			var err error
+			stripe, err = c.readColumnarOverflowChainInto(nil, sHead, sTotal, state)
+			if err != nil {
+				return false, err
+			}
+		}
+		if err := columnbatch.DecodeWideStripeChunkInto(dst, stripe, rowIdx, 1, cols); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	rowIdx, found := view.FindKey(key)
 	if !found {
@@ -2644,7 +2705,7 @@ func (c *Table) buildColumnarOnlineCompactionPrimary(
 		if !ok {
 			return storeio.ErrCommonPrimaryLeafCorrupt
 		}
-		if err := colBuilder.StageRawLeaf(page, firstKey, lastKey, uint64(view.Len())); err != nil {
+		if err := c.stageWideCompactionLeaf(&view, page, firstKey, lastKey, colBuilder, sink, state); err != nil {
 			return err
 		}
 		docs += uint64(view.Len())
