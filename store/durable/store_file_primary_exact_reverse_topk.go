@@ -165,7 +165,7 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 	if sc == nil || orderCols <= 0 || len(prefix) == 0 || len(projKeys) == 0 || need <= 0 || onRow == nil {
 		return OrderedTopKResult{}, nil
 	}
-	indexID, ok := s.indexNameIDs[name]
+	indexID, ok := lookupIndexNameID(s.indexNameIDs, name)
 	if !ok {
 		return OrderedTopKResult{}, nil
 	}

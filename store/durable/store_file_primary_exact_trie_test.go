@@ -120,7 +120,7 @@ func verifyAllLiveIndexesAgainstOracle(
 ) {
 	t.Helper()
 	for _, def := range defs {
-		idxID, ok := c.options.indexNameIDs[def.Name]
+		idxID, ok := lookupIndexNameID(c.options.indexNameIDs, def.Name)
 		if !ok {
 			t.Fatalf("missing indexNameIDs entry for %s", def.Name)
 		}

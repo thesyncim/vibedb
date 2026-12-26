@@ -974,7 +974,7 @@ type normalizedFileStoreOptions struct {
 	tinIndexes          []store.IndexDefinition
 	snapshotDefinitions []store.IndexDefinition
 	skipIndexes         []vibejson.CompiledPointer
-	indexNameIDs        map[string]uint32
+	indexNameIDs        *bytemap.Table[uint32]
 	// uniqueIndexIDs is the normalized OR of alias-local Unique policy onto
 	// physical path-vector identities. Keeping it beside the compiled catalog
 	// makes the overwhelmingly common non-unique Put path a constant-time nil
@@ -990,6 +990,13 @@ type normalizedFileStoreOptions struct {
 	// the dirty-leaf allowance plus one catalog per index and the root. Zero
 	// for an unindexed table.
 	exactIndexPages int
+}
+
+func lookupIndexNameID(table *bytemap.Table[uint32], name string) (uint32, bool) {
+	if table == nil {
+		return 0, false
+	}
+	return table.GetString(name)
 }
 
 const (
@@ -1308,7 +1315,10 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	// cannot overwrite the adjacent definitions.
 	catalogDefs := make([]store.IndexDefinition, len(canonical.Indexes)+len(canonical.TinIndexes))
 	definitions := catalogDefs[:len(canonical.Indexes):len(canonical.Indexes)]
-	indexNameIDs := make(map[string]uint32, len(canonical.Indexes))
+	var indexNameIDs *bytemap.Table[uint32]
+	if len(canonical.Indexes) > 0 {
+		indexNameIDs = bytemap.NewTable[uint32](len(canonical.Indexes))
+	}
 	uniqueIndexIDs := make([]uint32, 0, len(compiled))
 	var uniqueIndexSeen [fileStoreMaxPhysicalIndexes]bool
 	catalogHash := uint64(14695981039346656037)
@@ -1318,7 +1328,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 			Unique: alias.Unique,
 		}
 		physicalID := aliasIDs[i]
-		indexNameIDs[alias.Name] = uint32(physicalID)
+		indexNameIDs.PutString(alias.Name, uint32(physicalID))
 		if alias.Unique && !uniqueIndexSeen[physicalID] {
 			uniqueIndexSeen[physicalID] = true
 			uniqueIndexIDs = append(uniqueIndexIDs, uint32(physicalID))

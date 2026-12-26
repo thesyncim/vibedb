@@ -333,7 +333,8 @@ func TestOnlineCreateIndexReusesImmutableLeavesAndAliases(t *testing.T) {
 		oldLease.Release()
 		t.Fatal(err)
 	}
-	oldEntry, ok := oldRoot.Entry(collection.options.indexNameIDs["by_z"])
+	byZID, _ := lookupIndexNameID(collection.options.indexNameIDs, "by_z")
+	oldEntry, ok := oldRoot.Entry(byZID)
 	oldLease.Release()
 	if !ok || oldEntry.Catalog == (storeio.PageRef{}) {
 		t.Fatalf("old by_z catalog = %+v ok=%v", oldEntry.Catalog, ok)
@@ -357,7 +358,8 @@ func TestOnlineCreateIndexReusesImmutableLeavesAndAliases(t *testing.T) {
 		newLease.Release()
 		t.Fatal(err)
 	}
-	reused, ok := newRoot.Entry(collection.options.indexNameIDs["by_z"])
+	byZID, _ = lookupIndexNameID(collection.options.indexNameIDs, "by_z")
+	reused, ok := newRoot.Entry(byZID)
 	newLease.Release()
 	if !ok || reused != oldEntry {
 		t.Fatalf("by_z catalog rewritten: got %+v want %+v", reused, oldEntry)

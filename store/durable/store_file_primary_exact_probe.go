@@ -33,7 +33,7 @@ func (s *Snapshot) appendPrimaryExactMasks(
 	if workspace != nil {
 		workspace.lastProbe = IndexProbeStats{}
 	}
-	indexID, ok := s.indexNameIDs[name]
+	indexID, ok := lookupIndexNameID(s.indexNameIDs, name)
 	if !ok {
 		return dst, store.ErrIndexNotFound
 	}
@@ -347,7 +347,8 @@ func (s *Snapshot) EstimateIndexRows(
 		return rows, nil
 	}
 	total := 0
-	leaves := s.epoch.exact[s.indexNameIDs[name]].leaves
+	indexID, _ := lookupIndexNameID(s.indexNameIDs, name)
+	leaves := s.epoch.exact[indexID].leaves
 	for i := range leaves {
 		total += leaves[i].view.Len()
 	}
@@ -489,7 +490,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 	if len(prefix) == 0 && !hasRange {
 		return dst, false, nil
 	}
-	indexID, ok := s.indexNameIDs[name]
+	indexID, ok := lookupIndexNameID(s.indexNameIDs, name)
 	if !ok {
 		return dst, false, store.ErrIndexNotFound
 	}

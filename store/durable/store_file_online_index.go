@@ -159,7 +159,7 @@ func (c *Table) createIndexOwned(
 			return store.IndexInfo{}, err
 		}
 	}
-	if _, exists := c.options.indexNameIDs[definition.Name]; exists {
+	if _, exists := lookupIndexNameID(c.options.indexNameIDs, definition.Name); exists {
 		owner.unlock(c)
 		return store.IndexInfo{}, store.ErrIndexExists
 	}
@@ -200,7 +200,7 @@ func (c *Table) createIndexOwned(
 	candidate.singleDocumentFreeFoldLimit =
 		c.options.singleDocumentFreeFoldLimit
 	candidate.freeFoldLimit = c.options.freeFoldLimit
-	targetID := candidate.indexNameIDs[definition.Name]
+	targetID, _ := lookupIndexNameID(candidate.indexNameIDs, definition.Name)
 	target := candidate.indexes[targetID]
 	oldTarget := exactIndexID(c.options.indexes, target)
 	router := c.primaryRouter.Load()
@@ -441,7 +441,7 @@ func (c *Table) createTinIndexContext(
 			ErrPrimaryCutoverUnsupported,
 		)
 	}
-	if _, exists := c.options.indexNameIDs[definition.Name]; exists {
+	if _, exists := lookupIndexNameID(c.options.indexNameIDs, definition.Name); exists {
 		owner.unlock(c)
 		return store.IndexInfo{}, store.ErrIndexExists
 	}
@@ -1063,8 +1063,16 @@ func (c *Table) publishOnlineIndexLocked(
 		}
 		goto catalogChanges
 	}
-	for name := range candidate.indexNameIDs {
-		if _, existed := c.options.indexNameIDs[name]; !existed {
+	if candidate.indexNameIDs != nil {
+		added := false
+		candidate.indexNameIDs.Iterate(func(name []byte, _ uint32) bool {
+			if c.options.indexNameIDs == nil || !c.options.indexNameIDs.Has(name) {
+				added = true
+				return false
+			}
+			return true
+		})
+		if added {
 			goto catalogAddsName
 		}
 	}

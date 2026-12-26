@@ -191,7 +191,7 @@ func onlineUniqueCollisionScanWitness(
 	if err != nil {
 		return 0, [4]uint64{}, err
 	}
-	targetID, ok := candidate.indexNameIDs[definition.Name]
+	targetID, ok := lookupIndexNameID(candidate.indexNameIDs, definition.Name)
 	if !ok || int(targetID) >= len(candidate.indexes) {
 		return 0, [4]uint64{}, fmt.Errorf("candidate index unavailable")
 	}

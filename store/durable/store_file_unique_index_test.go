@@ -290,11 +290,14 @@ func TestNonUniqueIndexCatalogHashRemainsLegacyCompatible(t *testing.T) {
 	if unique.indexCatalogHash == legacy {
 		t.Fatal("unique catalog retained nonunique legacy hash")
 	}
+	aID, aOK := lookupIndexNameID(unique.indexNameIDs, "a")
+	aliasID, aliasOK := lookupIndexNameID(unique.indexNameIDs, "a_unique")
 	if len(unique.uniqueIndexIDs) != 1 ||
-		unique.uniqueIndexIDs[0] != unique.indexNameIDs["a"] ||
-		unique.uniqueIndexIDs[0] != unique.indexNameIDs["a_unique"] {
-		t.Fatalf("alias-OR unique physical cache = %v, aliases = %v",
-			unique.uniqueIndexIDs, unique.indexNameIDs)
+		!aOK || !aliasOK ||
+		unique.uniqueIndexIDs[0] != aID ||
+		unique.uniqueIndexIDs[0] != aliasID {
+		t.Fatalf("alias-OR unique physical cache = %v, a=(%d,%v) a_unique=(%d,%v)",
+			unique.uniqueIndexIDs, aID, aOK, aliasID, aliasOK)
 	}
 }
 

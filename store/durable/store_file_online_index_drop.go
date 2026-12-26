@@ -20,7 +20,7 @@ type onlineIndexDrop struct {
 
 // removes reports whether candidate is old without d.name.
 func (d *onlineIndexDrop) removes(old, candidate normalizedFileStoreOptions) bool {
-	if _, kept := candidate.indexNameIDs[d.name]; kept {
+	if _, kept := lookupIndexNameID(candidate.indexNameIDs, d.name); kept {
 		return false
 	}
 	for _, tin := range candidate.tinIndexes {
@@ -28,7 +28,7 @@ func (d *onlineIndexDrop) removes(old, candidate normalizedFileStoreOptions) boo
 			return false
 		}
 	}
-	if _, existed := old.indexNameIDs[d.name]; existed {
+	if _, existed := lookupIndexNameID(old.indexNameIDs, d.name); existed {
 		return true
 	}
 	for _, tin := range old.tinIndexes {
@@ -103,7 +103,7 @@ func (c *Table) dropIndexOwned(
 	candidate.freeFoldLimit = c.options.freeFoldLimit
 
 	drop := &onlineIndexDrop{name: name, physical: -1}
-	if oldID, exact := c.options.indexNameIDs[name]; exact {
+	if oldID, exact := lookupIndexNameID(c.options.indexNameIDs, name); exact {
 		if exactIndexID(candidate.indexes, c.options.indexes[oldID]) < 0 {
 			drop.physical = int(oldID)
 		}
