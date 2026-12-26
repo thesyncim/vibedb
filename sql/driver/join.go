@@ -10,6 +10,7 @@ import (
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/planner"
@@ -241,7 +242,10 @@ func (s *stmt) extractJoinPrimaryPointKeys(
 	}
 	// Restrict to plain unique table references joined via INNER/CROSS
 	// so outer-join NULL-extension semantics and self-join aliases stay exact.
-	seen := make(map[string]struct{}, len(sel.From))
+	var seen bytemap.Set
+	if len(sel.From) > 16 {
+		seen.Reserve(len(sel.From))
+	}
 	for i := range sel.From {
 		ref := &sel.From[i]
 		if ref.Kind != sqlast.RelationTable || ref.Name == "" {
@@ -250,10 +254,15 @@ func (s *stmt) extractJoinPrimaryPointKeys(
 		if ref.Join != sqlast.JoinNone && ref.Join != sqlast.JoinInner && ref.Join != sqlast.JoinCross {
 			return nil
 		}
-		if _, dup := seen[ref.Name]; dup {
+		if len(sel.From) <= 16 {
+			for j := range i {
+				if sel.From[j].Name == ref.Name {
+					return nil
+				}
+			}
+		} else if !seen.AddString(ref.Name) {
 			return nil
 		}
-		seen[ref.Name] = struct{}{}
 	}
 	// Collect best primary-key point predicate per From index from top-level ANDs.
 	type candidate struct {
@@ -261,7 +270,13 @@ func (s *stmt) extractJoinPrimaryPointKeys(
 		rank int
 		keys int
 	}
-	best := make([]candidate, len(sel.From))
+	var bestBuf [8]candidate
+	var best []candidate
+	if len(sel.From) <= len(bestBuf) {
+		best = bestBuf[:len(sel.From)]
+	} else {
+		best = make([]candidate, len(sel.From))
+	}
 	for i := range best {
 		best[i].rank = 99
 	}
@@ -315,14 +330,27 @@ func (s *stmt) extractJoinPrimaryPointKeys(
 		}
 		// Deduplicate keys so repeated IN-list values never emit duplicate rows.
 		dedup := make([]string, 0, len(rawKeys))
-		if len(rawKeys) > 1 {
-			seenKey := make(map[string]struct{}, len(rawKeys))
+		if len(rawKeys) > 8 {
+			var seenKey bytemap.Set
+			seenKey.Reserve(len(rawKeys))
 			for _, k := range rawKeys {
-				if _, dup := seenKey[k]; dup {
+				if !seenKey.AddString(k) {
 					continue
 				}
-				seenKey[k] = struct{}{}
 				dedup = append(dedup, k)
+			}
+		} else if len(rawKeys) > 1 {
+			for _, k := range rawKeys {
+				dup := false
+				for _, prev := range dedup {
+					if prev == k {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					dedup = append(dedup, k)
+				}
 			}
 		} else {
 			dedup = append(dedup, rawKeys...)

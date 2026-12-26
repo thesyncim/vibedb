@@ -92,11 +92,16 @@ func (b *SOTASQLBridge) updateInt64Locked(tbl *sotaVPKTable, pk int64, col int, 
 	prevSnap := b.txCounter
 	// Snapshot per-view pre-images for subscribed IVM views before mutating.
 	hasViews := len(tbl.viewsAsA) > 0 || len(tbl.viewsAsB) > 0
+	var preABuf, preBBuf [4][2]int64
 	var preA [][2]int64
 	var preB [][2]int64
 	if hasViews {
 		if len(tbl.viewsAsA) > 0 {
-			preA = make([][2]int64, len(tbl.viewsAsA))
+			if len(tbl.viewsAsA) <= len(preABuf) {
+				preA = preABuf[:len(tbl.viewsAsA)]
+			} else {
+				preA = make([][2]int64, len(tbl.viewsAsA))
+			}
 			for i, v := range tbl.viewsAsA {
 				_, oj, _ := leaf.patch.GetInt64(&leaf.view, v.joinColA, row, prevSnap)
 				_, ov, _ := leaf.patch.GetInt64(&leaf.view, v.valColA, row, prevSnap)
@@ -104,7 +109,11 @@ func (b *SOTASQLBridge) updateInt64Locked(tbl *sotaVPKTable, pk int64, col int, 
 			}
 		}
 		if len(tbl.viewsAsB) > 0 {
-			preB = make([][2]int64, len(tbl.viewsAsB))
+			if len(tbl.viewsAsB) <= len(preBBuf) {
+				preB = preBBuf[:len(tbl.viewsAsB)]
+			} else {
+				preB = make([][2]int64, len(tbl.viewsAsB))
+			}
 			for i, v := range tbl.viewsAsB {
 				_, oj, _ := leaf.patch.GetInt64(&leaf.view, v.joinColB, row, prevSnap)
 				_, og, _ := leaf.patch.GetInt64(&leaf.view, v.grpColB, row, prevSnap)

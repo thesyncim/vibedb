@@ -206,13 +206,25 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 
 	fields := meta.Schema.Fields
 	colMeta := make([]copyBulkColMeta, 0, len(fields))
-	seenCols := make(map[string]int, len(cols))
-	for i, name := range cols {
-		if _, dup := seenCols[name]; dup {
-			db.mu.Unlock()
-			return nil, false, nil
+	var seenCols bytemap.Table[uint32]
+	if len(cols) > 16 {
+		seenCols.Reserve(len(cols))
+		for i, name := range cols {
+			if _, dup := seenCols.GetString(name); dup {
+				db.mu.Unlock()
+				return nil, false, nil
+			}
+			seenCols.PutString(name, uint32(i))
 		}
-		seenCols[name] = i
+	} else {
+		for i, name := range cols {
+			for j := range i {
+				if cols[j] == name {
+					db.mu.Unlock()
+					return nil, false, nil
+				}
+			}
+		}
 	}
 	pkName := layout.primaryKey
 	if k, ok := unescapeTopLevelPointerKey(pkName); ok {
@@ -245,7 +257,18 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 			db.mu.Unlock()
 			return nil, false, nil
 		}
-		inIdx, present := seenCols[fName]
+		inIdx := -1
+		if len(cols) <= 16 {
+			for ci, cn := range cols {
+				if cn == fName {
+					inIdx = ci
+					break
+				}
+			}
+		} else if idx, ok := seenCols.GetString(fName); ok {
+			inIdx = int(idx)
+		}
+		present := inIdx >= 0
 		if !present {
 			inIdx = -1
 			if fName == pkName || f.DefaultSQL != "" || f.Required || (st&store.SchemaNull) == 0 {
@@ -497,8 +520,8 @@ type wideColumnarCopyWriter struct {
 
 	firstBatch bool
 	rowsTotal  int64
-	buffers    map[string]*widePartitionBuf
-	bufOrder   []string
+	bufIndex   bytemap.Table[uint32]
+	bufs       []*widePartitionBuf
 	numBuf     [64]byte
 	discarded  bool
 	flushed    bool
@@ -552,12 +575,23 @@ func (s *Session) beginWideColumnarCopyLocked(
 		return nil, false, nil
 	}
 
-	seenCols := make(map[string]int, len(cols))
-	for i, name := range cols {
-		if _, dup := seenCols[name]; dup {
-			return nil, false, nil
+	var seenCols bytemap.Table[uint32]
+	if len(cols) > 16 {
+		seenCols.Reserve(len(cols))
+		for i, name := range cols {
+			if _, dup := seenCols.GetString(name); dup {
+				return nil, false, nil
+			}
+			seenCols.PutString(name, uint32(i))
 		}
-		seenCols[name] = i
+	} else {
+		for i, name := range cols {
+			for j := range i {
+				if cols[j] == name {
+					return nil, false, nil
+				}
+			}
+		}
 	}
 
 	pkName := layout.primaryKey
@@ -572,7 +606,18 @@ func (s *Session) beginWideColumnarCopyLocked(
 	matched := 0
 	for pi, spec := range tbl.columnarCols {
 		colTypes[pi] = spec.Type
-		inIdx, present := seenCols[spec.Name]
+		inIdx := -1
+		if len(cols) <= 16 {
+			for ci, cn := range cols {
+				if cn == spec.Name {
+					inIdx = ci
+					break
+				}
+			}
+		} else if idx, ok := seenCols.GetString(spec.Name); ok {
+			inIdx = int(idx)
+		}
+		present := inIdx >= 0
 		if !present {
 			inputForPhys[pi] = -1
 			if spec.Name == pkName || fields[pi].DefaultSQL != "" || fields[pi].Required ||
@@ -674,7 +719,6 @@ func (s *Session) beginWideColumnarCopyLocked(
 		clusterByCols:  clusterByCols,
 		skipTextCols:   skipTextCols,
 		firstBatch:     true,
-		buffers:        make(map[string]*widePartitionBuf),
 		poolWorkers:    min(max(cores.Count(), 1), maxWideCopyWorkers),
 	}
 	ww.resCond = sync.NewCond(&ww.resMu)
@@ -683,8 +727,8 @@ func (s *Session) beginWideColumnarCopyLocked(
 }
 
 func (w *wideColumnarCopyWriter) getOrCreateBufLocked(partName string) (*widePartitionBuf, error) {
-	if pb, ok := w.buffers[partName]; ok {
-		return pb, nil
+	if idx, ok := w.bufIndex.GetString(partName); ok {
+		return w.bufs[idx], nil
 	}
 	tbl := w.db.tables[partName]
 	if tbl == nil {
@@ -698,8 +742,8 @@ func (w *wideColumnarCopyWriter) getOrCreateBufLocked(partName string) (*widePar
 		hadExisting: hadExisting,
 	}
 	pb.wb.ResetSchema(w.specs...)
-	w.buffers[partName] = pb
-	w.bufOrder = append(w.bufOrder, partName)
+	w.bufIndex.PutString(partName, uint32(len(w.bufs)))
+	w.bufs = append(w.bufs, pb)
 	return pb, nil
 }
 
@@ -1047,8 +1091,7 @@ func (w *wideColumnarCopyWriter) waitAllPrep() error {
 	if err != nil {
 		return err
 	}
-	for _, name := range w.bufOrder {
-		pb := w.buffers[name]
+	for _, pb := range w.bufs {
 		if derr := w.drainPartitionReadyLocked(pb); derr != nil {
 			return derr
 		}
@@ -2011,8 +2054,7 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 	// 1. Wait for any in-flight async PrepareColumnarWideBlock jobs for
 	// partitions that need cross-block duplicate checking, then preflight
 	// duplicate checks across all buffered partitions before publishing anything.
-	for _, name := range w.bufOrder {
-		pb := w.buffers[name]
+	for _, pb := range w.bufs {
 		if pb.wb.Rows == 0 {
 			continue
 		}
@@ -2040,8 +2082,7 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 	// and dispatch all empty-partition tail buffers concurrently to the bounded
 	// worker pool for parallel clusterSort + EncodeWideStripe + VTT1 prep!
 	var legacyBufs []*widePartitionBuf
-	for _, name := range w.bufOrder {
-		pb := w.buffers[name]
+	for _, pb := range w.bufs {
 		tbl := db.tables[pb.tableName]
 		if tbl == nil {
 			return fmt.Errorf("%w: %q", ErrTableNotFound, pb.tableName)
@@ -2094,8 +2135,7 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 		err        error
 	}
 	var tasks []wideCommitTask
-	for _, name := range w.bufOrder {
-		pb := w.buffers[name]
+	for _, pb := range w.bufs {
 		if len(pb.pendingBlocks) == 0 {
 			continue
 		}
@@ -2180,7 +2220,7 @@ func (w *wideColumnarCopyWriter) discard() {
 	}
 	w.discarded = true
 	w.stopPool()
-	for _, pb := range w.buffers {
+	for _, pb := range w.bufs {
 		pb.resetBatch()
 		pb.seenKeys = nil
 		pb.pendingBlocks = nil
@@ -2190,6 +2230,6 @@ func (w *wideColumnarCopyWriter) discard() {
 		pb.readyPrep = nil
 		pb.wideBuilder.Reset()
 	}
-	w.buffers = nil
-	w.bufOrder = nil
+	w.bufIndex.Reset()
+	w.bufs = nil
 }

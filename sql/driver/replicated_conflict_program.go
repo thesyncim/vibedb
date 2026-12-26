@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -463,20 +464,20 @@ func encodeConflictTemplate(action *sqlast.InsertConflictUpdate, parameterTypes 
 	}
 	const inlineSeenLimit = 8
 	c := conflictProgramCodec{writing: true}
-	var seen map[string]bool
-	if len(action.Assignments) > inlineSeenLimit {
-		seen = make(map[string]bool, len(action.Assignments))
+	var seen bytemap.Set
+	useSeenSet := len(action.Assignments) > inlineSeenLimit
+	if useSeenSet {
+		seen.Reserve(len(action.Assignments))
 	}
 	c.number(len(action.Assignments), 2)
 	c.number(0, 2)
 	for i, assignment := range action.Assignments {
 		if assignment.Column == "" {
 			c.fail()
-		} else if seen != nil {
-			if seen[assignment.Column] {
+		} else if useSeenSet {
+			if !seen.AddString(assignment.Column) {
 				c.fail()
 			}
-			seen[assignment.Column] = true
 		} else {
 			for j := range i {
 				if action.Assignments[j].Column == assignment.Column {
@@ -527,19 +528,19 @@ func decodeConflictTemplate(template []byte) (*sqlast.InsertConflictUpdate, []qu
 	}
 	const inlineSeenLimit = 8
 	assignments := make([]sqlast.UpdateAssignment, count)
-	var seen map[string]bool
-	if count > inlineSeenLimit {
-		seen = make(map[string]bool, count)
+	var seen bytemap.Set
+	useSeenSet := count > inlineSeenLimit
+	if useSeenSet {
+		seen.Reserve(count)
 	}
 	for i := range assignments {
 		column := c.text("", 2)
 		if column == "" {
 			c.fail()
-		} else if seen != nil {
-			if seen[column] {
+		} else if useSeenSet {
+			if !seen.AddString(column) {
 				c.fail()
 			}
-			seen[column] = true
 		} else {
 			for j := range i {
 				if assignments[j].Column == column {

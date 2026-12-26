@@ -375,12 +375,25 @@ func (b *SOTASQLBridge) execSelectParquet(selectPart, filePath, wherePart string
 	}
 	// Apply exact row-level filter matching pushed predicates (Parquet pruning is zone-map coarse).
 	rows := make([][]any, 0, b.pqBatch.NumRows)
-	colPos := make(map[string]int, len(proj))
-	for i, name := range b.pqBatch.Names {
-		colPos[strings.ToLower(name)] = i
+	var predColIdxBuf [8]int
+	var predColIdx []int
+	if len(preds) <= len(predColIdxBuf) {
+		predColIdx = predColIdxBuf[:len(preds)]
+	} else {
+		predColIdx = make([]int, len(preds))
+	}
+	for pi, pr := range preds {
+		idx := -1
+		for i, name := range b.pqBatch.Names {
+			if strings.EqualFold(name, pr.ColName) {
+				idx = i
+				break
+			}
+		}
+		predColIdx[pi] = idx
 	}
 	for r := range b.pqBatch.NumRows {
-		if !batchRowMatchesPreds(&b.pqBatch, colPos, r, preds) {
+		if !batchRowMatchesPreds(&b.pqBatch, predColIdx, r, preds) {
 			continue
 		}
 		row := make([]any, len(proj))
@@ -500,10 +513,10 @@ func splitByKeyword(s, kw string) []string {
 	return out
 }
 
-func batchRowMatchesPreds(batch *parquet.ParquetBatch, colPos map[string]int, row int, preds []parquet.ParquetPredicate) bool {
-	for _, pr := range preds {
-		idx, ok := colPos[strings.ToLower(pr.ColName)]
-		if !ok {
+func batchRowMatchesPreds(batch *parquet.ParquetBatch, predColIdx []int, row int, preds []parquet.ParquetPredicate) bool {
+	for pi, pr := range preds {
+		idx := predColIdx[pi]
+		if idx < 0 {
 			continue
 		}
 		cb := &batch.Cols[idx]
