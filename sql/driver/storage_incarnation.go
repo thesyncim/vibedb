@@ -259,6 +259,9 @@ func cloneTableMeta(source *tableMeta) *tableMeta {
 	if source.Stats != nil {
 		clone.Stats = cloneTableStats(source.Stats)
 	}
+	if source.Partitioning != nil {
+		clone.Partitioning = clonePartitionMeta(source.Partitioning)
+	}
 	return &clone
 }
 

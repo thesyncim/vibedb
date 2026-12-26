@@ -93,6 +93,25 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 				return refuse(create.Pos, "CREATE TABLE ... USING "+create.AccessMethod+" is not supported on the cluster endpoint")
 			}
 		}
+		if len(create.StorageOptions) > 0 {
+			if _, _, _, _, err := parsePartitionOptions(create.StorageOptions); err != nil {
+				return refuse(create.Pos, err.Error())
+			}
+		}
+		if create.PartitionBy != nil {
+			if create.PartitionBy.Strategy != "RANGE" {
+				return refuse(create.PartitionBy.Pos, "only PARTITION BY RANGE is supported on the cluster endpoint")
+			}
+			if create.PartitionBy.Column == nil || len(create.PartitionBy.Column.Segments) == 0 {
+				return refuse(create.PartitionBy.Pos, "PARTITION BY RANGE requires a column name")
+			}
+		}
+		if create.PartitionOf != nil {
+			if create.PartitionOf.Parent == "" {
+				return refuse(create.PartitionOf.Pos, "PARTITION OF requires a parent table name")
+			}
+			return nil
+		}
 		const maxClusterPrimaryKeyColumns = 4
 		if len(create.PrimaryKey) < 1 || len(create.PrimaryKey) > maxClusterPrimaryKeyColumns {
 			return refuse(create.Pos, "a cluster table requires a PRIMARY KEY of 1 to 4 columns, which is its placement key")
@@ -169,6 +188,18 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 		case vibesql.AlterAddColumn:
 			return clusterColumnRefusal(text, &alter.Column, true)
 		case vibesql.AlterDropColumn, vibesql.AlterSetNotNull, vibesql.AlterDropNotNull, vibesql.AlterDropDefault, vibesql.AlterDropConstraint, vibesql.AlterRenameConstraint:
+			return nil
+		case vibesql.AlterAttachPartition:
+			if alter.PartitionChild == "" || alter.PartitionBound == nil {
+				return refuse(alter.Pos, "ALTER TABLE ATTACH PARTITION requires a child table and FOR VALUES bound")
+			}
+			return nil
+		case vibesql.AlterDetachPartition:
+			if alter.PartitionChild == "" {
+				return refuse(alter.Pos, "ALTER TABLE DETACH PARTITION requires a child table name")
+			}
+			return nil
+		case vibesql.AlterExpirePartitions, vibesql.AlterSeal:
 			return nil
 		case vibesql.AlterRenameTable:
 			if alter.NewName == "" {

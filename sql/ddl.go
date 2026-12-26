@@ -175,10 +175,57 @@ type CreateTableStmt struct {
 	// AccessMethod holds the optional PostgreSQL table access method from
 	// CREATE TABLE ... USING <method> (e.g. "columnar"), lowercased.
 	AccessMethod string
+	// PartitionBy holds optional PARTITION BY RANGE (<col>) declaration.
+	PartitionBy *PartitionSpec
+	// PartitionOf holds optional CREATE TABLE ... PARTITION OF <parent> FOR VALUES ...
+	PartitionOf *PartitionOfSpec
+	// StorageOptions holds optional WITH (<key> = <val>, ...) storage options.
+	StorageOptions []TableOption
 	// Pos is the byte offset of the table name, PrimaryKeyPos of the
 	// PRIMARY KEY clause.
 	Pos           int
 	PrimaryKeyPos int
+}
+
+// PartitionSpec describes declarative range partitioning on CREATE TABLE.
+type PartitionSpec struct {
+	Strategy string // "RANGE"
+	Column   *PathExpr
+	Pos      int
+}
+
+// PartitionBoundKind tags an endpoint of a range partition bound.
+type PartitionBoundKind uint8
+
+const (
+	PartitionBoundNone PartitionBoundKind = iota
+	PartitionBoundValue
+	PartitionBoundMinValue
+	PartitionBoundMaxValue
+)
+
+// PartitionBound describes one endpoint in FOR VALUES FROM (...) TO (...).
+type PartitionBound struct {
+	Kind  PartitionBoundKind
+	Value Operand
+	Pos   int
+}
+
+// PartitionOfSpec describes CREATE TABLE ... PARTITION OF <parent> FOR VALUES ...
+// and ALTER TABLE <parent> ATTACH PARTITION <child> FOR VALUES ...
+type PartitionOfSpec struct {
+	Parent  string
+	Default bool
+	From    PartitionBound
+	To      PartitionBound
+	Pos     int
+}
+
+// TableOption records one key = value option from CREATE TABLE ... WITH (...).
+type TableOption struct {
+	Name  string
+	Value string
+	Pos   int
 }
 
 // A ColumnDef is one declared constraint: a path into the document and the JSON
@@ -342,24 +389,31 @@ const (
 	AlterDropConstraint
 	AlterRenameConstraint
 	AlterOwnerTo
+	AlterAttachPartition
+	AlterDetachPartition
+	AlterExpirePartitions
+	AlterSeal
 )
 
 // AlterTableOp describes one sub-action in a single- or multi-action
 // ALTER TABLE statement (e.g. ALTER TABLE t ADD COLUMN a TEXT, DROP COLUMN b).
 type AlterTableOp struct {
-	Action        AlterTableAction
-	Column        ColumnDef
-	ForeignKey    *ForeignKeyDef
-	Exclude       *ExcludeConstraintDef
-	PrimaryKey    []*PathExpr
-	UniqueColumns []*PathExpr
-	OldName       string
-	NewName       string
-	UsingExpr     *ScalarExpr
-	UsingSQL      string
-	IfNotExists   bool
-	IfExists      bool
-	Pos           int
+	Action         AlterTableAction
+	Column         ColumnDef
+	ForeignKey     *ForeignKeyDef
+	Exclude        *ExcludeConstraintDef
+	PrimaryKey     []*PathExpr
+	UniqueColumns  []*PathExpr
+	OldName        string
+	NewName        string
+	UsingExpr      *ScalarExpr
+	UsingSQL       string
+	PartitionChild string
+	PartitionBound *PartitionOfSpec
+	ExpireBefore   *Operand
+	IfNotExists    bool
+	IfExists       bool
+	Pos            int
 }
 
 // An AlterTableStmt alters an existing table's schema or metadata.
@@ -367,22 +421,25 @@ type AlterTableOp struct {
 // continue to work unchanged; multi-action ALTER TABLE statements populate
 // every sub-action in Actions in source order.
 type AlterTableStmt struct {
-	Action        AlterTableAction
-	Table         string
-	Only          bool
-	Column        ColumnDef
-	ForeignKey    *ForeignKeyDef
-	Exclude       *ExcludeConstraintDef
-	PrimaryKey    []*PathExpr
-	UniqueColumns []*PathExpr
-	OldName       string
-	NewName       string
-	UsingExpr     *ScalarExpr
-	UsingSQL      string
-	IfNotExists   bool
-	IfExists      bool
-	TableIfExists bool
-	Pos           int
+	Action         AlterTableAction
+	Table          string
+	Only           bool
+	Column         ColumnDef
+	ForeignKey     *ForeignKeyDef
+	Exclude        *ExcludeConstraintDef
+	PrimaryKey     []*PathExpr
+	UniqueColumns  []*PathExpr
+	OldName        string
+	NewName        string
+	UsingExpr      *ScalarExpr
+	UsingSQL       string
+	PartitionChild string
+	PartitionBound *PartitionOfSpec
+	ExpireBefore   *Operand
+	IfNotExists    bool
+	IfExists       bool
+	TableIfExists  bool
+	Pos            int
 	// Actions holds all sub-actions in source order (len >= 1 for a parsed ALTER TABLE).
 	Actions []AlterTableOp
 	// inlineAction avoids heap allocation for the common single-action case.

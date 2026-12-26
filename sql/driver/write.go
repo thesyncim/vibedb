@@ -186,9 +186,40 @@ func (c *conn) execMutationCoreContext(
 	case query.DDLCreateTable:
 		return d.createTableLockedContextJob(ctx, statement, jobID)
 	case query.DDLAlterTable:
-		if alt := statement.Tree().AlterTable; alt != nil && alt.Action == sqlast.AlterOwnerTo {
-			if err := c.checkOwnerChangeAllowed(alt.NewName, "ALTER TABLE OWNER TO"); err != nil {
-				return nil, err
+		if alt := statement.Tree().AlterTable; alt != nil {
+			switch alt.Action {
+			case sqlast.AlterOwnerTo:
+				if err := c.checkOwnerChangeAllowed(alt.NewName, "ALTER TABLE OWNER TO"); err != nil {
+					return nil, err
+				}
+			case sqlast.AlterAttachPartition:
+				if err := d.attachPartitionLocked(ctx, alt); err != nil {
+					return nil, err
+				}
+				return result{}, nil
+			case sqlast.AlterDetachPartition:
+				if err := d.detachPartitionLocked(ctx, alt); err != nil {
+					return nil, err
+				}
+				return result{}, nil
+			case sqlast.AlterExpirePartitions:
+				dropped, err := d.expirePartitionsLocked(ctx, alt)
+				if err != nil {
+					return nil, err
+				}
+				return result{affected: dropped}, nil
+			case sqlast.AlterSeal:
+				t, ok := d.tables[alt.Table]
+				if !ok {
+					if alt.TableIfExists {
+						return result{}, nil
+					}
+					return nil, fmt.Errorf("%w: %q", ErrTableNotFound, alt.Table)
+				}
+				if err := d.sealTableStorage(ctx, alt.Table, t); err != nil {
+					return nil, err
+				}
+				return result{}, nil
 			}
 		}
 		if err := d.alterTableLockedContext(ctx, statement, c.exprEnv()); err != nil {
@@ -286,8 +317,47 @@ func (d *database) dropTableLockedContextJob(
 			)
 		}
 	}
+	if !drop.Cascade && t.meta != nil && t.meta.Partitioning.isParent() {
+		pm := t.meta.Partitioning
+		if len(pm.Children) > 0 || pm.DefaultChild != "" {
+			return nil, fmt.Errorf(
+				"%w: partitioned table %q has %d attached partition(s); DROP partitions or use DROP TABLE ... CASCADE",
+				ErrDependentObjects, name, len(pm.Children),
+			)
+		}
+	}
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
+	}
+	if drop.Cascade && t.meta != nil && t.meta.Partitioning.isParent() {
+		pm := t.meta.Partitioning
+		var childNames []string
+		for i := range pm.Children {
+			childNames = append(childNames, pm.Children[i].Name)
+		}
+		if pm.DefaultChild != "" {
+			childNames = append(childNames, pm.DefaultChild)
+		}
+		for len(childNames) > 0 {
+			avail := maxRetiredTables - len(d.retired)
+			if avail <= 0 {
+				if err := d.settleDroppedTablesLocked(); err != nil {
+					return nil, err
+				}
+				avail = maxRetiredTables - len(d.retired)
+				if avail <= 0 {
+					return nil, fmt.Errorf("%w: retirement queue full during CASCADE DROP", ErrTooManyRetiredTables)
+				}
+			}
+			n := len(childNames)
+			if n > avail {
+				n = avail
+			}
+			if _, err := d.dropPartitionBatchLocked(ctx, name, pm, childNames[:n]); err != nil {
+				return nil, err
+			}
+			childNames = childNames[n:]
+		}
 	}
 	retire := t.collection != nil || t.file != nil
 	if retire {
@@ -369,6 +439,7 @@ func (d *database) dropTableLockedContextJob(
 	if d.removeObjectGrantsLocked(name) {
 		grantsChanged = true
 	}
+	restoreParentPartition := d.detachDroppedChildFromParentLocked(name, meta)
 	delete(d.catalog.Tables, name)
 	delete(d.tables, name)
 	if retire {
@@ -381,6 +452,9 @@ func (d *database) dropTableLockedContextJob(
 	published, err := d.persistCatalogJobLocked(jobID)
 	if err != nil {
 		if !published {
+			if restoreParentPartition != nil {
+				restoreParentPartition()
+			}
 			if grantsChanged {
 				d.catalog.Grants = savedGrants
 			}
@@ -447,6 +521,9 @@ func (d *database) createTableLockedContextJob(
 	statement *query.DMLStatement,
 	jobID uint64,
 ) (sqldriver.Result, error) {
+	if ct := statement.Tree().CreateTable; ct != nil && ct.PartitionOf != nil {
+		return d.createPartitionChildLockedContextJob(ctx, statement, jobID)
+	}
 	definition, err := statement.LowerTable()
 	if err != nil {
 		return nil, err
@@ -712,15 +789,57 @@ func (d *database) createTableLockedContextJob(
 			return nil, fmt.Errorf("vibedb: unsupported table access method %q", ct.AccessMethod)
 		}
 	}
+	var partMeta *tablePartitionMeta
+	if ct := statement.Tree().CreateTable; ct != nil && (ct.PartitionBy != nil || len(ct.StorageOptions) > 0) {
+		retNS, intNS, clusterBy, skipCols, optErr := parsePartitionOptions(ct.StorageOptions)
+		if optErr != nil {
+			return nil, optErr
+		}
+		if ct.PartitionBy != nil {
+			keyPtr := string(ct.PartitionBy.Column.AppendPointer(nil))
+			keyType := ""
+			if schemaMetaVal != nil {
+				for i := range schemaMetaVal.Fields {
+					if schemaMetaVal.Fields[i].Path == keyPtr {
+						if schemaMetaVal.Fields[i].SQLType != "" {
+							keyType = schemaMetaVal.Fields[i].SQLType
+						} else {
+							nonNull := store.SchemaType(schemaMetaVal.Fields[i].Types) &^ store.SchemaNull
+							switch nonNull {
+							case store.SchemaInteger:
+								keyType = "BIGINT"
+							case store.SchemaNumber, store.SchemaNumber | store.SchemaInteger:
+								keyType = "NUMBER"
+							case store.SchemaString:
+								keyType = "TEXT"
+							}
+						}
+						break
+					}
+				}
+			}
+			partMeta = &tablePartitionMeta{
+				KeyColumn:   keyPtr,
+				KeyType:     keyType,
+				RetentionNS: retNS,
+				IntervalNS:  intNS,
+				ClusterBy:   clusterBy,
+				SkipColumns: skipCols,
+			}
+		} else if retNS != 0 || intNS != 0 || len(clusterBy) != 0 || len(skipCols) != 0 {
+			return nil, errors.New("vibedb: partition WITH options (retention, partition_interval, cluster_by, skip_columns) require PARTITION BY RANGE (...)")
+		}
+	}
 	meta := &tableMeta{
-		PrimaryKey:  pointer,
-		PrimaryKeys: primaryKeysMeta,
-		Schema:      schemaMetaVal,
-		Indexes:     uniqueIndexes,
-		Checks:      checkSQLs,
-		CheckNames:  checkNames,
-		Storage:     storage,
-		Columnar:    columnar,
+		PrimaryKey:   pointer,
+		PrimaryKeys:  primaryKeysMeta,
+		Schema:       schemaMetaVal,
+		Indexes:      uniqueIndexes,
+		Checks:       checkSQLs,
+		CheckNames:   checkNames,
+		Storage:      storage,
+		Columnar:     columnar,
+		Partitioning: partMeta,
 	}
 	if err := meta.validateRules(); err != nil {
 		return nil, err

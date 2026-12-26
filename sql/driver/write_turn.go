@@ -357,7 +357,7 @@ func (t *writeTurn) briefLocked() bool {
 		return len(tree.Insert.Rows) <= writeTurnRows
 	}
 	table := t.conn.db.tables[t.statement.Table()]
-	return table != nil && t.prepared.pointCandidate && t.prepared.pointPath == table.rowKeyPath()
+	return table != nil && table.meta.Partitioning == nil && t.prepared.pointCandidate && t.prepared.pointPath == table.rowKeyPath()
 }
 
 // changeTableLocked runs an INSERT, UPDATE or DELETE. It sets held to the table
@@ -384,6 +384,23 @@ func (c *conn) changeTableLocked(t *writeTurn, held **table) (sqldriver.Result, 
 	target, ok := d.tables[statement.Table()]
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, statement.Table())
+	}
+	if target.meta.Partitioning != nil {
+		if target.meta.Partitioning.isParent() {
+			if statement.Kind() != query.DMLInsert {
+				return c.changePartitionedRowsLocked(ctx, statement, t.args, target, t.returning, t.cursor)
+			}
+			var source *insertSelectPlan
+			if t.prepared != nil {
+				source = t.prepared.insertSource
+			}
+			return c.insertPartitionedLocked(ctx, statement, t.args, target, source, t.returning, t.cursor)
+		}
+		if statement.Kind() == query.DMLInsert && target.meta.Partitioning.isChild() {
+			if err := c.validateChildPartitionInsertLocked(statement.Tree().Insert, t.args, target); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if t.prepared != nil && t.prepared.rowKeys.table != target.collection {
 		t.prepared.learnRowKeysLocked(statement, target)

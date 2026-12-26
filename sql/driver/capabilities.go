@@ -145,10 +145,10 @@ func computeTableCaps(meta *tableMeta) TableCaps {
 		caps |= TableCapNoIdentity
 	}
 
-	if caps.Has(simpleInsertRequiredCaps) && meta.Schema != nil && len(meta.Schema.Fields) <= simpleInsertMaxCols {
+	if caps.Has(simpleInsertRequiredCaps) && meta.Partitioning == nil && meta.Schema != nil && len(meta.Schema.Fields) <= simpleInsertMaxCols {
 		caps |= TableCapSimpleInsertEligible
 	}
-	if caps.Has(copyBulkRequiredCaps) {
+	if caps.Has(copyBulkRequiredCaps) && meta.Partitioning == nil {
 		caps |= TableCapCopyBulkEligible
 	}
 	if caps.Has(vrs1RequiredCaps) && len(meta.PrimaryKeys) <= 1 && meta.Schema != nil && len(meta.Schema.Fields) <= durable.MaxTypedTupleColumns {

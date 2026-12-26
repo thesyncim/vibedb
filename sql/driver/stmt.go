@@ -502,7 +502,7 @@ func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, 
 	c := s.conn
 	c.db.mu.RLock()
 	t, ok := c.db.tables[s.query.Table()]
-	if !ok || t == nil || t.meta.isUnpopulatedMatView() || t.collection == nil || s.pointPath != t.rowKeyPath() {
+	if !ok || t == nil || t.meta.Partitioning != nil || t.meta.isUnpopulatedMatView() || t.collection == nil || s.pointPath != t.rowKeyPath() {
 		c.db.mu.RUnlock()
 		return nil, false, nil
 	}
@@ -1211,6 +1211,9 @@ func (s *stmt) queryRowsCandidates(
 			ErrMaterializedViewNotPopulated, s.query.Table(),
 		)
 	}
+	if t.meta.Partitioning.isParent() {
+		return s.queryPartitionedRows(ctx, t, args)
+	}
 	if candidateRead && !primaryPathsMatchTable(primaryPaths, t.meta.PrimaryKey, t.meta.PrimaryKeys) {
 		s.conn.db.mu.RUnlock()
 		return nil, errors.New("vibedb: candidate primary path does not match the live table")
@@ -1525,7 +1528,14 @@ func (s *stmt) explainPlan(ctx context.Context, args []any) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return s.query.ExplainBoundWith(args, options)
+	plan, err := s.query.ExplainBoundWith(args, options)
+	if err != nil {
+		return "", err
+	}
+	if pruneLine, perr := s.explainPartitionPruning(ctx, args); perr == nil && pruneLine != "" {
+		plan += pruneLine
+	}
+	return plan, nil
 }
 
 func (s *stmt) explainOptions(ctx context.Context) (query.ExplainOptions, error) {
