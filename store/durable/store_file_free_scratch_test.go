@@ -64,6 +64,15 @@ func TestFileFreeScratchCapacityArithmeticRejectsOverflow(t *testing.T) {
 	); ok {
 		t.Fatal("free scratch accepted overflowing extent sum")
 	}
+	if _, ok := freeExtentEnd(storeio.FreeExtent{Offset: math.MaxUint64 - 4, Length: 5}); ok {
+		t.Fatal("freeExtentEnd accepted uint64 overflow")
+	}
+	if end, ok := freeExtentEnd(storeio.FreeExtent{Offset: math.MaxUint64 - 4, Length: 4}); !ok || end != math.MaxUint64 {
+		t.Fatalf("freeExtentEnd max boundary = (%d, %v), want (%d, true)", end, ok, uint64(math.MaxUint64))
+	}
+	if got := freeLogPageCount(math.MaxInt, 100); got != (math.MaxInt-1)/100+1 {
+		t.Fatalf("freeLogPageCount(MaxInt, 100) = %d, want %d", got, (math.MaxInt-1)/100+1)
+	}
 }
 
 func TestFileStoreReportsExternalFreeScratchCapacity(t *testing.T) {

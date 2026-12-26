@@ -1864,6 +1864,63 @@ func TestColumnarRewriteLifetime(t *testing.T) {
 	}
 }
 
+func TestColumnarRewriteFenceArenaAndBounds(t *testing.T) {
+	w := new(columnarRewrite)
+	f1, err := w.fence([]byte("aaa"), []byte("aab"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2, err := w.fence([]byte("aab"), []byte("bbb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(f1) != "aab" || string(f2) != "b" || cap(f1) != len(f1) || cap(f2) != len(f2) {
+		t.Fatalf("unexpected fences: f1=%q(cap=%d) f2=%q(cap=%d)", f1, cap(f1), f2, cap(f2))
+	}
+	// Overflowing remaining arena space falls back without invalidating f1/f2.
+	w.fences = w.fences[:cap(w.fences)-1]
+	f3, err := w.fence([]byte("bbc"), []byte("bbd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(f1) != "aab" || string(f2) != "b" || string(f3) != "bbd" {
+		t.Fatalf("fence arena fallback corrupted earlier fences: f1=%q f2=%q f3=%q", f1, f2, f3)
+	}
+	// rangesFor clears prior entries and reset drops oversized slice.
+	r := w.rangesFor(3)
+	r[2] = columnarLeafRange{start: 5, end: 9}
+	r = w.rangesFor(3)
+	if r[2] != (columnarLeafRange{}) {
+		t.Fatalf("rangesFor failed to clear prior entry: %+v", r[2])
+	}
+	_ = w.rangesFor(columnarMaxRetainedRanges + 1)
+	w.reset()
+	if w.ranges != nil || len(w.fences) != 0 || cap(w.fences) > columnarFenceArenaBytes {
+		t.Fatalf("unexpected post-reset state: ranges=%d fences=%d/%d", len(w.ranges), len(w.fences), cap(w.fences))
+	}
+	// Overflow-safe fit estimation.
+	if got := (columnarFit{rows: 1 << 20, bytes: 1}).fill(10); got != 10 {
+		t.Fatalf("columnarFit.fill overflowed: got %d, want 10", got)
+	}
+	if got := (columnarFit{rows: 0, bytes: 100}).fill(10); got != 10 {
+		t.Fatalf("columnarFit.fill zero rows: got %d, want 10", got)
+	}
+	// Overflow-safe budget check.
+	tbl := &Table{
+		options: normalizedFileStoreOptions{
+			maxTransactionPages: 64,
+			Options:             Options{MaxRetiredExtents: 64},
+		},
+		freeFoldLimit: 4,
+	}
+	if !tbl.structuralTxExceedsBudget(int(^uint(0)>>1), 0, 1) {
+		t.Fatal("structuralTxExceedsBudget failed to reject overflowing stagedLeaves")
+	}
+	if !tbl.structuralTxExceedsBudget(0, int(^uint(0)>>1), 1) {
+		t.Fatal("structuralTxExceedsBudget failed to reject overflowing retiredLeaves")
+	}
+}
+
 func TestColumnarOrderNestedOffsets(t *testing.T) {
 	for _, tc := range []struct {
 		keys []string
