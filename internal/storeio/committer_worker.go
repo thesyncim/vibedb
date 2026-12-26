@@ -96,6 +96,9 @@ func (c *Committer) run(file *os.File, initialized chan<- committerInit, open de
 	}
 	for {
 		if !c.waitForCheckpointRequest() {
+			if c.currentFailure() != nil {
+				c.drainFailed()
+			}
 			return
 		}
 		checkpointTarget := c.checkpointThrough.Load()
@@ -391,7 +394,13 @@ func (c *Committer) lockFrameWrites(writes []Write) (int, error) {
 }
 
 func (c *Committer) unlockFrameWrites(writes []Write, through int) {
+	if through <= 0 {
+		return
+	}
 	cache := c.frameCache.Load()
+	if cache == nil {
+		return
+	}
 	for index := through - 1; index >= 0; index-- {
 		if writes[index].frameNative() {
 			cache.frameAt(int(writes[index].frameIndex)).lock.Unlock()

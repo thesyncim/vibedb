@@ -85,6 +85,9 @@ func recordArenaDebugFree(arena []byte) {
 // ArenaMappedBytes always counts every successful mmap not yet unmapped,
 // including idle pooled mappings.
 func allocateArena(size int) ([]byte, error) {
+	if size <= 0 {
+		return nil, syscall.EINVAL
+	}
 	if size >= arenaPoolMinSize && size <= arenaPoolMaxSingleBytes {
 		arenaPoolMu.Lock()
 		for i := len(arenaPoolIdle) - 1; i >= 0; i-- {
@@ -219,7 +222,8 @@ func releaseArenaWithPolicy(arena []byte, directUnmap bool) error {
 					arenaPoolIdle = append(arenaPoolIdle, pooledArena{ptr: ptr, arena: arena})
 					arenaPoolIdleBytes += int64(cap(arena))
 					arenaPoolMu.Unlock()
-					var failedEvicted []pooledArena
+					var failedEvictedBuf [arenaPoolMaxEntries]pooledArena
+					failedEvicted := failedEvictedBuf[:0]
 					for _, cold := range evicted {
 						if err := syscall.Munmap(cold.arena); err == nil {
 							memlife.SubLive(memlife.TagStoreIOArena, uint64(cap(cold.arena)))

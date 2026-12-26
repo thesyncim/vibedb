@@ -716,6 +716,9 @@ func (c *Committer) publishRetiring(
 	retirements []FreeExtent,
 	superseded []FreeExtent,
 ) ([]FreeExtent, error) {
+	if batch == nil || batch.state.Load() != batchOwned {
+		return superseded, ErrBatchState
+	}
 	if failure := c.currentFailure(); failure != nil {
 		return superseded, failure
 	}

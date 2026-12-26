@@ -706,7 +706,7 @@ func completionResult(completion Completion, expected uint32) error {
 	if err := completion.Err(); err != nil {
 		return err
 	}
-	if uint32(completion.Result) != expected {
+	if completion.Result < 0 || uint64(completion.Result) != uint64(expected) {
 		return io.ErrShortWrite
 	}
 	return nil

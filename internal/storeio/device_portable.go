@@ -121,6 +121,22 @@ func (d *portableDevice) Prewrite(pages []Write) error {
 	if d.closed {
 		return ErrClosed
 	}
+	if len(pages) == 0 {
+		return nil
+	}
+	if len(d.seen) != 0 {
+		clear(d.seen)
+	}
+	for _, write := range pages {
+		if _, err := validateWrite(d.buffers, d.bufferSize, write); err != nil {
+			return err
+		}
+		if !write.frameNative() && len(d.seen) != 0 {
+			if err := checkDuplicateBuffer(d.seen, write); err != nil {
+				return err
+			}
+		}
+	}
 	return writeDataPages(
 		d.file, d.arena, d.bufferSize,
 		d.frameArena, d.frameSize, pages,
@@ -239,8 +255,17 @@ func writeBytes(
 		start, end := int(start64), int(end64)
 		return frameArena[start:end:end], nil
 	}
-	start := int(write.Buffer) * bufferSize
-	return arena[start : start+int(write.Length)], nil
+	if bufferSize <= 0 {
+		return nil, ErrInvalidWrite
+	}
+	start64 := uint64(write.Buffer) * uint64(bufferSize)
+	end64 := start64 + uint64(write.Length)
+	if start64 > uint64(len(arena)) ||
+		end64 < start64 || end64 > uint64(len(arena)) {
+		return nil, ErrInvalidWrite
+	}
+	start, end := int(start64), int(end64)
+	return arena[start:end:end], nil
 }
 
 func (d *portableDevice) Close() error {

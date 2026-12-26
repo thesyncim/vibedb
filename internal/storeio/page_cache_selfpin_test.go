@@ -116,3 +116,83 @@ func TestPageCachePinSlotZeroAllocsAfterGC(t *testing.T) {
 		t.Fatalf("warm Acquire+Release allocated %v times after GC, want 0", allocs)
 	}
 }
+
+func TestPageCachePinSlotUncontendedAndContendedTransition(t *testing.T) {
+	file, storeID, refs := newPageCacheFixture(t, 6)
+	cache, err := NewPageCache(file, PageCacheOptions{
+		PageSize:      pageCacheTestPageSize,
+		ResidentBytes: 8 * pageCacheTestPageSize,
+		StoreID:       storeID,
+		PrefetchQueue: 4,
+		Backend:       BackendPortable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := cache.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	for _, ref := range refs {
+		l, err := cache.Acquire(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Release()
+	}
+	before := cache.Stats().CacheHits
+
+	// Depth-1 uncontended acquisitions stay on the unpooled fast path.
+	for range 16 {
+		l, err := cache.Acquire(refs[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.pinSlot&pageCachePinSlotUnpooledBit == 0 {
+			t.Fatalf("expected unpooled pin slot on uncontended hit, got %d", l.pinSlot)
+		}
+		l.Release()
+	}
+	if cache.pinContended.Load() {
+		t.Fatal("pinContended latched true on uncontended depth-1 hits")
+	}
+
+	// Overlapping acquisitions across 5 leases latch pinContended and remain exact.
+	held := make([]PageLease, 5)
+	for i := range held {
+		l, err := cache.Acquire(refs[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		held[i] = l
+	}
+	if !cache.pinContended.Load() {
+		t.Fatal("expected pinContended to latch true once unpooled probe slots filled")
+	}
+	for i := range held {
+		held[i].Release()
+	}
+
+	// Contended path stays zero-alloc immediately after GC.
+	runtime.GC()
+	allocs := testing.AllocsPerRun(50, func() {
+		l, err := cache.Acquire(refs[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Release()
+	})
+	if allocs != 0 {
+		t.Fatalf("contended Acquire+Release allocated %v times after GC, want 0", allocs)
+	}
+
+	stats := cache.Stats()
+	if stats.Pins != 0 || stats.PinnedFrames != 0 {
+		t.Fatalf("leaked pins: pins=%d frames=%d", stats.Pins, stats.PinnedFrames)
+	}
+	wantHits := uint64(16 + len(held) + 51) // AllocsPerRun runs 1 warmup + 50 measured
+	if got := stats.CacheHits - before; got != wantHits {
+		t.Fatalf("CacheHits delta = %d, want %d", got, wantHits)
+	}
+}
