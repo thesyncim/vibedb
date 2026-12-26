@@ -364,6 +364,7 @@ type table struct {
 	collection     *durable.Table
 	conflicts      txConflictClock
 	claim          sync.Mutex // see database.claimTable
+	directCombiner directWriteCombiner
 	columnarCols   []columnbatch.ColSpec
 	columnarSchema *query.ColumnarSchema
 	schemaRev      uint64

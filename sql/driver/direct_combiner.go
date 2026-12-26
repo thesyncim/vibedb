@@ -1,0 +1,581 @@
+package driver
+
+import (
+	"bytes"
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibedb/internal/pgfts"
+	"github.com/thesyncim/vibedb/store/durable"
+)
+
+const (
+	directWriteMaxBatch = 64
+
+	// On fsync/fdatasync (~22µs barriers), spin briefly with a zero-sleep
+	// adaptive quiet-gap so all active concurrent connections coalesce into one
+	// PrepareBatch + pwrite + fsync without stalling idle or sparse waves.
+	// Uncontended single-client callers never enter this wait (lastBatchSize==0).
+	directWriteHoldFastSync     = 60 * time.Microsecond
+	directWriteWaitFastSync     = 45 * time.Microsecond
+	directWriteQuietGapFastSync = 10 * time.Microsecond
+
+	// On F_FULLFSYNC (~3-5ms barriers), sleep in 20µs slices up to 450µs so
+	// every returning peer joins a single device barrier.
+	directWriteHoldFull = 500 * time.Microsecond
+	directWriteWaitFull = 450 * time.Microsecond
+)
+
+type directWriteKind uint8
+
+const (
+	directWriteUpdate directWriteKind = iota + 1
+	directWriteInsert
+)
+
+// directWriteReq carries one pre-validated, pre-encoded direct single-row
+// UPDATE or literal INSERT into a table's leader-follower flat-combiner.
+// Borrowed slices remain frozen because the submitting goroutine blocks on
+// done until the wave leader has finished apply + fsync.
+type directWriteReq struct {
+	kind      directWriteKind
+	tableName string
+	epoch     *catalogLayoutEpoch
+
+	// Common key (borrowed from caller's per-conn buffer while blocked).
+	key []byte
+
+	// UPDATE fields.
+	fieldKey []byte
+	op       durable.FieldDeltaOp
+	operand  int64
+
+	// INSERT fields.
+	doc        []byte
+	typedCols  []durable.ExactTypedColumn
+	hasGen     bool
+	genColPath string
+	tsv        *pgfts.TSVector
+
+	// Outcome populated by the leader before signaling done.
+	handled  bool
+	updated  bool
+	retry    bool
+	promoted bool
+	err      error
+	done     chan struct{}
+}
+
+func (r *directWriteReq) signal() {
+	r.done <- struct{}{}
+}
+
+func (r *directWriteReq) reset() {
+	r.kind = 0
+	r.tableName = ""
+	r.epoch = nil
+	r.key = nil
+	r.fieldKey = nil
+	r.op = 0
+	r.operand = 0
+	r.doc = nil
+	r.typedCols = nil
+	r.hasGen = false
+	r.genColPath = ""
+	r.tsv = nil
+	r.handled = false
+	r.updated = false
+	r.retry = false
+	r.promoted = false
+	r.err = nil
+}
+
+var directWriteReqPool = sync.Pool{
+	New: func() any {
+		return &directWriteReq{
+			done: make(chan struct{}, 1),
+		}
+	},
+}
+
+type directWriteWaveScratch struct {
+	ops     [directWriteMaxBatch]durable.FieldDeltaBatchOp
+	entries [directWriteMaxBatch]durable.TypedInsertEntry
+	pub     [directWriteMaxBatch]bool
+	errs    [directWriteMaxBatch]error
+	reqs    [directWriteMaxBatch]*directWriteReq
+	keys    [directWriteMaxBatch][]byte
+	found   [directWriteMaxBatch]bool
+}
+
+var directWriteWaveScratchPool = sync.Pool{
+	New: func() any { return new(directWriteWaveScratch) },
+}
+
+// directWriteCombiner coalesces concurrent single-row direct UPDATEs and
+// literal INSERTs on one table into one claimTable acquisition, one
+// PrepareBatch + pwrite, and one fsync barrier. Zero background goroutines.
+//
+// Uncontended single-client callers bypass this completely when
+// leaderState==0 && queueLen==0 && t.claim.TryLock().
+type directWriteCombiner struct {
+	leaderState   atomic.Int64 // 0=idle, -1=active leader, >0=post-wave hold deadline ns
+	queueLen      atomic.Int32
+	lastBatchSize atomic.Int32
+	peakBatch     atomic.Int32
+	smallStreak   int32
+	mu            sync.Mutex
+	running       bool
+	queue         []*directWriteReq
+}
+
+func directWriteHoldForSync() time.Duration {
+	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
+		return directWriteHoldFull
+	}
+	return directWriteHoldFastSync
+}
+
+func (dc *directWriteCombiner) shouldQueue(t *table) bool {
+	if st := dc.leaderState.Load(); st != 0 {
+		if st < 0 || time.Now().UnixNano() < st {
+			return true
+		}
+		dc.leaderState.CompareAndSwap(st, 0)
+		dc.lastBatchSize.Store(0)
+		dc.peakBatch.Store(0)
+	}
+	if dc.queueLen.Load() > 0 {
+		return true
+	}
+	if t.claim.TryLock() {
+		return false
+	}
+	return true
+}
+
+func awaitDirectWriteWave(queueLen *atomic.Int32, target int) {
+	if target <= 0 || int(queueLen.Load()) >= target {
+		return
+	}
+	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
+		deadline := time.Now().Add(directWriteWaitFull)
+		for spin := 0; ; spin++ {
+			if int(queueLen.Load()) >= target {
+				return
+			}
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return
+			}
+			if spin < 32 || remaining <= 20*time.Microsecond {
+				runtime.Gosched()
+			} else {
+				time.Sleep(20 * time.Microsecond)
+			}
+		}
+	}
+	// Exit immediately once peak peer count (target) has arrived (zero dead
+	// spin after the last peer), while resetting lastGrow on every arrival so
+	// late peers within quietGap still coalesce into the same fsync.
+	multiCore := runtime.GOMAXPROCS(0) > 1
+	now := time.Now()
+	deadline := now.Add(directWriteWaitFastSync)
+	lastGrow := now
+	lastLen := queueLen.Load()
+	for {
+		cur := queueLen.Load()
+		if int(cur) >= target {
+			return
+		}
+		now = time.Now()
+		if !now.Before(deadline) {
+			return
+		}
+		if cur > lastLen {
+			lastLen = cur
+			lastGrow = now
+		} else if now.Sub(lastGrow) >= directWriteQuietGapFastSync {
+			return
+		}
+		if !multiCore {
+			runtime.Gosched()
+		}
+	}
+}
+
+// submitDirectWrite enqueues req on t.directCombiner and waits for its durable
+// result. The caller MUST hold d.mu.RLock(); submitDirectWrite ALWAYS releases
+// d.mu.RLock() before returning.
+func (d *database) submitDirectWrite(t *table, req *directWriteReq) (handled, updated, retry bool, err error) {
+	dc := &t.directCombiner
+	dc.mu.Lock()
+	if !dc.running {
+		dc.running = true
+		dc.leaderState.Store(-1)
+		dc.mu.Unlock()
+		d.runDirectWriteLeader(t, dc, req)
+	} else {
+		dc.queue = append(dc.queue, req)
+		dc.queueLen.Store(int32(len(dc.queue)))
+		dc.mu.Unlock()
+		d.mu.RUnlock()
+		<-req.done
+		if req.promoted {
+			req.promoted = false
+			d.mu.RLock()
+			d.runDirectWriteLeader(t, dc, req)
+		}
+	}
+	handled, updated, retry, err = req.handled, req.updated, req.retry, req.err
+	req.reset()
+	directWriteReqPool.Put(req)
+	return handled, updated, retry, err
+}
+
+func (d *database) failDirectWriteQueueLocked(dc *directWriteCombiner, self *directWriteReq) {
+	var local [directWriteMaxBatch]*directWriteReq
+	var overflow []*directWriteReq
+	dc.mu.Lock()
+	n := len(dc.queue)
+	if n <= len(local) {
+		copy(local[:], dc.queue)
+	} else {
+		overflow = make([]*directWriteReq, n)
+		copy(overflow, dc.queue)
+	}
+	clear(dc.queue)
+	dc.queue = dc.queue[:0]
+	dc.queueLen.Store(0)
+	dc.running = false
+	dc.leaderState.Store(0)
+	dc.lastBatchSize.Store(0)
+	dc.peakBatch.Store(0)
+	dc.smallStreak = 0
+	dc.mu.Unlock()
+	d.mu.RUnlock()
+
+	self.retry = true
+	if overflow != nil {
+		for _, r := range overflow {
+			r.retry = true
+			r.signal()
+		}
+	} else {
+		for i := range n {
+			local[i].retry = true
+			local[i].signal()
+		}
+	}
+}
+
+// runDirectWriteLeader executes one coalesced wave while holding d.mu.RLock(),
+// always releases d.mu.RLock(), promotes the next queued leader (if any)
+// BEFORE waiting on fsync so wave N+1 overlaps with wave N's barrier, and
+// signals every follower strictly AFTER ack.Wait() completes.
+func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self *directWriteReq) {
+	if prev := int(dc.lastBatchSize.Load()); prev >= 2 {
+		peak := int(dc.peakBatch.Load())
+		if peak > prev {
+			prev = peak
+		}
+		target := min(prev-1, directWriteMaxBatch-1)
+		awaitDirectWriteWave(&dc.queueLen, target)
+	}
+
+	curEpoch := d.layoutEpoch.Load()
+	if d.closed || d.catalogNeedsSettleLocked() ||
+		curEpoch != self.epoch || d.tables[self.tableName] != t ||
+		t.collection == nil {
+		d.failDirectWriteQueueLocked(dc, self)
+		return
+	}
+
+	var local [directWriteMaxBatch]*directWriteReq
+	dc.mu.Lock()
+	local[0] = self
+	take := min(len(dc.queue), directWriteMaxBatch-1)
+	if take > 0 {
+		copy(local[1:], dc.queue[:take])
+		rem := len(dc.queue) - take
+		if rem > 0 {
+			copy(dc.queue, dc.queue[take:])
+		}
+		clear(dc.queue[rem:])
+		dc.queue = dc.queue[:rem]
+		dc.queueLen.Store(int32(rem))
+	}
+	dc.mu.Unlock()
+	n := 1 + take
+
+	// Validate epoch/table match per request before claiming the table.
+	eligible := 0
+	for i := range n {
+		r := local[i]
+		if r.epoch != curEpoch || r.tableName != self.tableName {
+			r.retry = true
+			continue
+		}
+		eligible++
+	}
+
+	var ack durable.WriteAck
+	drainNow := false
+	if eligible > 0 {
+		d.claimTable(t)
+		if eligible == 1 && !self.retry {
+			drainNow = d.applySingleDirectWriteLocked(t, self)
+		} else {
+			scratch := directWriteWaveScratchPool.Get().(*directWriteWaveScratch)
+			// Execute contiguous runs of identical kind to preserve strict FIFO
+			// ordering for mixed concurrent INSERT+UPDATE on the same row.
+			i := 0
+			for i < n {
+				r0 := local[i]
+				if r0.retry {
+					i++
+					continue
+				}
+				j := i + 1
+				for j < n && !local[j].retry && local[j].kind == r0.kind {
+					j++
+				}
+				run := local[i:j]
+				if len(run) == 1 {
+					if d.applySingleDirectWriteLocked(t, run[0]) {
+						drainNow = true
+					}
+				} else if r0.kind == directWriteUpdate {
+					if d.applyDirectUpdateRunLocked(t, run, scratch) {
+						drainNow = true
+					}
+				} else {
+					if d.applyDirectInsertRunLocked(t, run, scratch) {
+						drainNow = true
+					}
+				}
+				i = j
+			}
+			clear(scratch.reqs[:])
+			clear(scratch.keys[:])
+			clear(scratch.ops[:])
+			clear(scratch.entries[:])
+			clear(scratch.errs[:])
+			directWriteWaveScratchPool.Put(scratch)
+		}
+		ack = t.releaseTable()
+	}
+	d.mu.RUnlock()
+
+	if drainNow {
+		d.mu.Lock()
+		d.drainPendingConflictsLocked()
+		d.mu.Unlock()
+	}
+
+	// Hand off leadership to the next queued wave before waiting on fsync so
+	// wave N+1 can prepare + pwrite while wave N's barrier is in flight.
+	var nextLeader *directWriteReq
+	dc.mu.Lock()
+	if n >= 2 {
+		dc.lastBatchSize.Store(int32(n))
+		peak := int(dc.peakBatch.Load())
+		if n >= peak {
+			dc.peakBatch.Store(int32(n))
+			dc.smallStreak = 0
+		} else {
+			dc.smallStreak++
+			if dc.smallStreak >= 4 {
+				dc.peakBatch.Store(int32(n))
+				dc.smallStreak = 0
+			}
+		}
+	} else {
+		dc.lastBatchSize.Store(0)
+		dc.peakBatch.Store(0)
+		dc.smallStreak = 0
+	}
+	if len(dc.queue) > 0 {
+		nextLeader = dc.queue[0]
+		rem := len(dc.queue) - 1
+		if rem > 0 {
+			copy(dc.queue, dc.queue[1:])
+		}
+		dc.queue[rem] = nil
+		dc.queue = dc.queue[:rem]
+		dc.queueLen.Store(int32(rem))
+		nextLeader.promoted = true
+	} else {
+		dc.running = false
+		if n >= 2 {
+			dc.leaderState.Store(time.Now().Add(directWriteHoldForSync()).UnixNano())
+		} else {
+			dc.leaderState.Store(0)
+		}
+	}
+	dc.mu.Unlock()
+
+	if nextLeader != nil {
+		nextLeader.signal()
+	}
+
+	// ZERO durability compromise: wait for fsync/F_FULLFSYNC covering the
+	// entire wave BEFORE signaling any follower or returning self.
+	ackErr := ack.Wait()
+	for i := 1; i < n; i++ {
+		r := local[i]
+		if ackErr != nil && r.err == nil && !r.retry {
+			r.err = ackErr
+		}
+		r.signal()
+	}
+	if ackErr != nil && self.err == nil && !self.retry {
+		self.err = ackErr
+	}
+}
+
+func (d *database) applySingleDirectWriteLocked(t *table, r *directWriteReq) bool {
+	if r.kind == directWriteUpdate {
+		h, updated, derr := t.collection.UpdateJSONIntFieldDirect(r.key, r.fieldKey, r.op, r.operand)
+		r.handled = h
+		r.updated = updated
+		r.err = derr
+		return h && updated && derr == nil && !t.conflicts.recordWriteNoActiveAtomic() &&
+			enqueuePendingConflict(d, t, string(r.key), nil, 0)
+	}
+	col := t.collection
+	found, err := col.LatestContainsKey(r.key)
+	if err == nil && found {
+		err = fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, r.key)
+	}
+	drainNow := false
+	if err == nil {
+		before := col.LatestGeneration()
+		if len(r.typedCols) > 0 {
+			_, err = col.PutWithTypedColumns(r.key, r.doc, r.typedCols)
+		} else {
+			_, err = col.Put(r.key, r.doc)
+		}
+		if err == nil || col.LatestGeneration() != before {
+			if !t.conflicts.recordWriteNoActiveAtomic() {
+				drainNow = enqueuePendingConflict(d, t, string(r.key), nil, 0)
+			}
+			if r.hasGen {
+				d.pgftsOnPutNewTSVLocked(r.tableName, t, string(r.key), r.genColPath, r.tsv, r.doc)
+			} else {
+				d.pgftsOnPutNewTSVLocked(r.tableName, t, string(r.key), "", nil, r.doc)
+			}
+		}
+	}
+	r.handled = true
+	r.err = err
+	return drainNow
+}
+
+func (d *database) applyDirectUpdateRunLocked(t *table, run []*directWriteReq, scratch *directWriteWaveScratch) bool {
+	k := len(run)
+	ops := scratch.ops[:k]
+	for i, r := range run {
+		ops[i] = durable.FieldDeltaBatchOp{
+			Key:      r.key,
+			FieldKey: r.fieldKey,
+			Op:       r.op,
+			Operand:  r.operand,
+		}
+	}
+	batchErr := t.collection.UpdateJSONIntFieldDirectBatch(ops)
+	drainNow := false
+	for i, r := range run {
+		r.handled = ops[i].Handled
+		r.updated = ops[i].Updated
+		if ops[i].Err != nil {
+			r.err = ops[i].Err
+		} else if batchErr != nil && ops[i].Handled {
+			r.err = batchErr
+		}
+		if ops[i].Handled && ops[i].Updated && r.err == nil && !t.conflicts.recordWriteNoActiveAtomic() &&
+			enqueuePendingConflict(d, t, string(r.key), nil, 0) {
+			drainNow = true
+		}
+	}
+	return drainNow
+}
+
+func (d *database) applyDirectInsertRunLocked(t *table, run []*directWriteReq, scratch *directWriteWaveScratch) bool {
+	col := t.collection
+	cand := scratch.reqs[:0]
+	candKeys := scratch.keys[:0]
+	for _, r := range run {
+		r.handled = true
+		dup := false
+		for _, prev := range candKeys {
+			if bytes.Equal(prev, r.key) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			r.err = fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, r.key)
+			continue
+		}
+		candKeys = append(candKeys, r.key)
+		cand = append(cand, r)
+	}
+	if len(cand) == 0 {
+		return false
+	}
+	foundBuf := scratch.found[:len(cand)]
+	if err := col.LatestContainsKeys(candKeys, foundBuf); err != nil {
+		for _, r := range cand {
+			r.err = err
+		}
+		return false
+	}
+	entries := scratch.entries[:0]
+	mapped := scratch.reqs[:0]
+	for i, r := range cand {
+		if foundBuf[i] {
+			r.err = fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, r.key)
+			continue
+		}
+		mapped = append(mapped, r)
+		entries = append(entries, durable.TypedInsertEntry{
+			Key:       r.key,
+			Doc:       r.doc,
+			TypedCols: r.typedCols,
+		})
+	}
+	if len(entries) == 0 {
+		return false
+	}
+	before := col.LatestGeneration()
+	for i := range entries {
+		entries[i].Before = before
+	}
+	pub := scratch.pub[:len(entries)]
+	errs := scratch.errs[:len(entries)]
+	col.SubmitTypedInsertBatch(entries, pub, errs)
+	drainNow := false
+	anyPub := false
+	for i, r := range mapped {
+		if err := errs[i]; err != nil {
+			r.err = err
+		}
+		if !pub[i] {
+			continue
+		}
+		anyPub = true
+		if !t.conflicts.recordWriteNoActiveAtomic() &&
+			enqueuePendingConflict(d, t, string(r.key), nil, 0) {
+			drainNow = true
+		}
+	}
+	if anyPub {
+		d.pgftsOnPutNewTSVBatchLocked(mapped[0].tableName, t, mapped, pub)
+	}
+	return drainNow
+}

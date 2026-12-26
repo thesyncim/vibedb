@@ -7,6 +7,7 @@ import (
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // fusedNoData answers the Describe of a portal that returns no rows.
@@ -249,12 +250,88 @@ func (s *session) replyWrites(run *writeRun, hold bool) error {
 	return s.flush()
 }
 
+// trySimpleInsertInline executes a single literal autocommit INSERT from a
+// simple-protocol 'Q' frame directly inside stickyWaitOrInline, avoiding the
+// rxRing copy, bufio reader/writer round-trips, and runOneReactorTurn bounce.
+func (s *session) trySimpleInsertInline(data []byte) (consumed int, handled, alive bool) {
+	if s.rate != nil || len(s.directPending) != 0 || s.failed ||
+		s.notifyPending.Load() || s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
+		return 0, false, true
+	}
+	if len(data) < 12 {
+		return 0, false, true
+	}
+	size := int(binary.BigEndian.Uint32(data[1:5]))
+	end := 1 + size
+	if size < 5 || end > len(data) {
+		return 0, false, true
+	}
+	raw := data[5:end]
+	last := len(raw) - 1
+	if last <= 6 || (raw[0]|0x20) != 'i' || bytes.IndexByte(raw, 0) != last {
+		return 0, false, true
+	}
+	fast, ok := s.sql.(simpleInsertFastExecutor)
+	if !ok {
+		return 0, false, true
+	}
+	s.beginCancelable()
+	defer s.endCancelable()
+	if s.takeCancel() {
+		return 0, false, true
+	}
+	var execStart time.Time
+	hasStats := s.server != nil && s.server.stmtStats != nil
+	if hasStats {
+		execStart = time.Now()
+	}
+	text := byteview.String(raw[:last])
+	rows, ok, err := fast.TryExecSimpleInsert(s.operationContext(), text)
+	if !ok {
+		return 0, false, true
+	}
+	_ = s.takeCancel()
+	s.destroyUnnamed()
+	w := s.w
+	if err != nil {
+		pg := s.backendError(err, text)
+		w.errorResponse(pg)
+		if pg.severity == "FATAL" {
+			_ = s.flush()
+			return end, true, false
+		}
+		s.writeReadyForQuery()
+		return end, true, s.flush() == nil
+	}
+	if hasStats {
+		s.server.recordBorrowedStatementStat(s.database, s.user, text, time.Since(execStart), rows)
+	}
+	out := appendFusedCommandCompleteDML(w.buf[:0], sqlast.KindInsert, rows)
+	out = append(out, msgReadyForQuery, 0, 0, 0, 5, s.transactionStatus())
+	var werr error
+	if s.conn != nil {
+		werr = w.writeDirect(s.conn, out)
+	} else {
+		w.write(out)
+	}
+	w.buf = out[:0]
+	if werr != nil {
+		return end, true, false
+	}
+	return end, true, s.flush() == nil
+}
+
 // tryFusedWritesInline runs the writes at the start of data, which has come
 // from rc past the reader of the session. It must not run on the event loop,
 // since it waits for the disk.
 func (s *session) tryFusedWritesInline(data []byte) (consumed int, handled, alive bool) {
-	if s == nil || s.w == nil || s.w.bw.Buffered() != 0 || s.r == nil || s.r.buffered() != 0 ||
-		len(data) < 5+fusedExecuteSyncLen || data[0] != msgBind {
+	if s == nil || s.w == nil || s.w.bw.Buffered() != 0 || s.r == nil || s.r.buffered() != 0 {
+		return 0, false, true
+	}
+	if len(data) > 0 && data[0] == msgQuery {
+		return s.trySimpleInsertInline(data)
+	}
+	if len(data) < 5+fusedExecuteSyncLen || data[0] != msgBind {
 		return 0, false, true
 	}
 	end := 1 + int(binary.BigEndian.Uint32(data[1:5]))

@@ -220,12 +220,112 @@ func (c *Table) LatestGeneration() uint64 {
 }
 
 // LatestContainsKey is ContainsKey for a writer among held writes.
+// LatestContainsKey reports whether key exists at writerCut.
 func (c *Table) LatestContainsKey(key []byte) (bool, error) {
 	_, found, handled, err := c.latestRow(nil, key, false)
 	if !handled {
 		return c.ContainsKey(key)
 	}
 	return found, err
+}
+
+// LatestContainsKeys checks existence of every key in keys at a single
+// consistent writerCut, acquiring c.writer.RLock() once and reusing the pinned
+// leaf lease across consecutive keys landing in the same bucket.
+func (c *Table) LatestContainsKeys(keys [][]byte, found []bool) error {
+	n := len(keys)
+	if n == 0 {
+		return nil
+	}
+	if n == 1 {
+		f, err := c.LatestContainsKey(keys[0])
+		found[0] = f
+		return err
+	}
+	if c.writerCut.Load() == c.logicalCut.Load() {
+		for i, k := range keys {
+			f, err := c.ContainsKey(k)
+			if err != nil {
+				return err
+			}
+			found[i] = f
+		}
+		return nil
+	}
+	c.writer.RLock()
+	defer c.writer.RUnlock()
+	view, ok := c.writerLogicalView()
+	if !ok || view.state == nil || c.closed {
+		c.writer.RUnlock()
+		var firstErr error
+		for i, k := range keys {
+			f, err := c.ContainsKey(k)
+			if err != nil {
+				firstErr = err
+				break
+			}
+			found[i] = f
+		}
+		c.writer.RLock()
+		return firstErr
+	}
+	router := c.primaryRouter.Load()
+	overlay := c.overlay()
+	storeID, bounds := view.state.root.StoreID, c.primaryLeafBounds(view.state)
+	var (
+		hasLease    bool
+		leaseBucket storeio.BucketID
+		lease       storeio.PageLease
+	)
+	releaseLease := func() {
+		if hasLease {
+			lease.Release()
+			hasLease = false
+		}
+	}
+	defer releaseLease()
+	for i, key := range keys {
+		if len(key) == 0 || len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
+			releaseLease()
+			c.writer.RUnlock()
+			f, err := c.ContainsKey(key)
+			c.writer.RLock()
+			if err != nil {
+				return err
+			}
+			found[i] = f
+			continue
+		}
+		route, ok := router.Route(key)
+		if !ok {
+			return storeio.ErrSegmentedTabletRouterCorrupt
+		}
+		_, disposition, _ := overlay.lookup(route.Bucket, route.Hash, key, view.generation)
+		switch disposition {
+		case primaryUnifiedOverlayDeleted:
+			found[i] = false
+			continue
+		case primaryUnifiedOverlayValue:
+			found[i] = true
+			continue
+		}
+		if !hasLease || leaseBucket != route.Bucket {
+			releaseLease()
+			var err error
+			lease, err = router.AcquireLeaf(c.cache, route)
+			if err != nil {
+				return err
+			}
+			leaseBucket = route.Bucket
+			hasLease = true
+		}
+		f, err := primaryLeafContains(&lease, storeID, route.Bucket, route.Hash, key, bounds)
+		if err != nil {
+			return err
+		}
+		found[i] = f
+	}
+	return nil
 }
 
 // LatestAppendDocument is AppendDocument for a writer among held writes.
