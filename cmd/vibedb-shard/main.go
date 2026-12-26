@@ -254,7 +254,12 @@ func runServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "error open store=%q: %v\n", *store, err)
 		return 1
 	}
-	defer db.Close()
+	dbClosed := false
+	defer func() {
+		if !dbClosed {
+			_ = db.Close()
+		}
+	}()
 
 	cfg := shardservice.Ownership{
 		Distribution:         binding.Distribution,
@@ -273,7 +278,12 @@ func runServe(args []string) int {
 		fmt.Fprintf(os.Stderr, "error configure shard: %v\n", err)
 		return 1
 	}
-	defer srv.Close()
+	srvClosed := false
+	defer func() {
+		if !srvClosed {
+			_ = srv.Close()
+		}
+	}()
 
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
@@ -301,8 +311,20 @@ func runServe(args []string) int {
 	} else {
 		err = srv.Serve(listener)
 	}
+	srvClosed = true
+	srvCloseErr := srv.Close()
+	dbClosed = true
+	dbCloseErr := db.Close()
 	if err != nil && err != shardservice.ErrServerClosed && !errors.Is(err, context.Canceled) {
 		fmt.Fprintf(os.Stderr, "error serve: %v\n", err)
+		return 1
+	}
+	if srvCloseErr != nil {
+		fmt.Fprintf(os.Stderr, "error close shard server: %v\n", srvCloseErr)
+		return 1
+	}
+	if dbCloseErr != nil {
+		fmt.Fprintf(os.Stderr, "error close store=%q: %v\n", *store, dbCloseErr)
 		return 1
 	}
 	return 0

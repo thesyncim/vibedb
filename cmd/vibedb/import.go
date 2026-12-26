@@ -200,7 +200,10 @@ func runImportIO(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if jsonOutput {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(stats)
+		if err := enc.Encode(stats); err != nil {
+			fmt.Fprintf(stderr, "vibedb import: encode json: %v\n", err)
+			return 1
+		}
 		return status
 	}
 

@@ -687,7 +687,12 @@ func writeRF3DurableMarker(path string, raw []byte) error {
 		return err
 	}
 	temporaryName := temporary.Name()
-	defer os.Remove(temporaryName)
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(temporaryName)
+		}
+	}()
 	if err = temporary.Chmod(0o600); err == nil {
 		_, err = temporary.Write(raw)
 	}
@@ -703,11 +708,8 @@ func writeRF3DurableMarker(path string, raw []byte) error {
 	if err = os.Rename(temporaryName, path); err != nil {
 		return err
 	}
-	directory, err := os.Open(filepath.Dir(path))
-	if err == nil {
-		err = errors.Join(directory.Sync(), directory.Close())
-	}
-	return err
+	committed = true
+	return syncPrepareRF3Directory(filepath.Dir(path))
 }
 
 // provisionRF3SnapshotTargetInto creates only the SQL/schema reservation.

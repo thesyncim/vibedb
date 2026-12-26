@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -296,5 +297,35 @@ func TestVerifyDetectsTruncation(t *testing.T) {
 	}
 	if strings.Contains(stdout, "result ok") {
 		t.Fatalf("verify(truncated) reported result ok on a truncated store: %q", stdout)
+	}
+}
+
+func TestWriteFreshStoreCleansUpOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	failPath := filepath.Join(dir, "failed.vdb")
+	sentinel := errors.New("boom")
+	err := writeFreshStore(failPath, func(out *os.File) error {
+		if _, werr := out.WriteString("partial"); werr != nil {
+			return werr
+		}
+		return sentinel
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("writeFreshStore error = %v, want %v", err, sentinel)
+	}
+	if _, statErr := os.Stat(failPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("failed output file was left behind: %v", statErr)
+	}
+
+	okPath := filepath.Join(dir, "ok.vdb")
+	if err := writeFreshStore(okPath, func(out *os.File) error {
+		_, werr := out.WriteString("complete")
+		return werr
+	}); err != nil {
+		t.Fatalf("writeFreshStore success: %v", err)
+	}
+	data, err := os.ReadFile(okPath)
+	if err != nil || string(data) != "complete" {
+		t.Fatalf("read ok.vdb: data=%q err=%v", data, err)
 	}
 }

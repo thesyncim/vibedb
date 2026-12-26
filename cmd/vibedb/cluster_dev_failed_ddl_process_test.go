@@ -43,6 +43,7 @@ func TestClusterDevFailedCreateTableRollsBackAcrossRestart(t *testing.T) {
 		}
 	}
 	wrapper := "#!/bin/sh\ncase \"$3\" in *prepare-table-doomed-*) echo 'injected preparation failure' >&2; exit 79;; esac\n" +
+		"if [ \"$1\" = serve-node ]; then exec '" + filepath.Join(bin, "vibedb-shard-real") + "' \"$@\" -disk-hard-reserve-pct 0 -disk-min-free-bytes 0; fi\n" +
 		"exec '" + filepath.Join(bin, "vibedb-shard-real") + "' \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(bin, "vibedb-shard"), []byte(wrapper), 0o700); err != nil {
 		t.Fatal(err)
@@ -61,7 +62,8 @@ func TestClusterDevFailedCreateTableRollsBackAcrossRestart(t *testing.T) {
 
 	start := func() *devSupervisorProcess {
 		return startDevSupervisor(t, filepath.Join(bin, "vibedb"), "cluster", "dev", "--replicas", "3",
-			"--physical-nodes", "3", "--root", root, "--pg-listen", pgAddr)
+			"--physical-nodes", "3", "--root", root, "--pg-listen", pgAddr,
+			"--node-disk-soft-pressure-pct", "0", "--node-disk-hard-reserve-pct", "0", "--node-disk-min-free-bytes", "0")
 	}
 	supervisor := start()
 	conn := dialDevPG(t, pgAddr)
@@ -115,10 +117,11 @@ func TestClusterDevFailedCreateTableRollsBackAcrossRestart(t *testing.T) {
 }
 
 type devSupervisorProcess struct {
-	cmd  *exec.Cmd
-	done chan error
-	mu   sync.Mutex
-	out  bytes.Buffer
+	cmd     *exec.Cmd
+	done    chan struct{}
+	waitErr error
+	mu      sync.Mutex
+	out     bytes.Buffer
 }
 
 func (p *devSupervisorProcess) Write(b []byte) (int, error) {
@@ -135,39 +138,59 @@ func (p *devSupervisorProcess) output() string {
 
 func startDevSupervisor(t *testing.T, binary string, args ...string) *devSupervisorProcess {
 	t.Helper()
-	p := &devSupervisorProcess{cmd: exec.Command(binary, args...), done: make(chan error, 1)}
+	p := &devSupervisorProcess{cmd: exec.Command(binary, args...), done: make(chan struct{})}
 	p.cmd.Stdout, p.cmd.Stderr = p, p
 	if err := p.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	go func() { p.done <- p.cmd.Wait() }()
-	deadline := time.After(3 * time.Minute)
+	go func() {
+		p.waitErr = p.cmd.Wait()
+		close(p.done)
+	}()
+	timer := time.NewTimer(3 * time.Minute)
+	defer timer.Stop()
+	poll := time.NewTicker(100 * time.Millisecond)
+	defer poll.Stop()
 	for !strings.Contains(p.output(), "cluster ready") {
 		select {
-		case err := <-p.done:
-			t.Fatalf("supervisor exited before ready: %v\n%s", err, p.output())
-		case <-deadline:
-			_ = p.cmd.Process.Kill()
+		case <-p.done:
+			t.Fatalf("supervisor exited before ready: %v\n%s", p.waitErr, p.output())
+		case <-timer.C:
+			p.killAndWait()
 			t.Fatalf("supervisor not ready\n%s", p.output())
-		case <-time.After(100 * time.Millisecond):
+		case <-poll.C:
 		}
 	}
 	return p
 }
 
+func (p *devSupervisorProcess) killAndWait() {
+	_ = p.cmd.Process.Kill()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-p.done:
+	case <-timer.C:
+	}
+}
+
 func (p *devSupervisorProcess) stop(t *testing.T) {
 	t.Helper()
-	if p.cmd.ProcessState != nil {
+	select {
+	case <-p.done:
 		return
+	default:
 	}
 	_ = p.cmd.Process.Signal(syscall.SIGINT)
+	timer := time.NewTimer(time.Minute)
+	defer timer.Stop()
 	select {
-	case err := <-p.done:
-		if err != nil {
-			t.Fatalf("supervisor exit: %v\n%s", err, p.output())
+	case <-p.done:
+		if p.waitErr != nil {
+			t.Fatalf("supervisor exit: %v\n%s", p.waitErr, p.output())
 		}
-	case <-time.After(time.Minute):
-		_ = p.cmd.Process.Kill()
+	case <-timer.C:
+		p.killAndWait()
 		t.Fatalf("supervisor did not stop\n%s", p.output())
 	}
 }

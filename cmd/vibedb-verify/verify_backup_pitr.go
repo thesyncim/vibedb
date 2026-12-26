@@ -5,8 +5,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
@@ -59,7 +61,9 @@ func runVerifyBackup(args []string) int {
 	}
 	target := fs.Arg(0)
 
-	report, err := clusterbackup.ScrubRepository(context.Background(), target, clusterbackup.ScrubOptions{
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	report, err := clusterbackup.ScrubRepository(ctx, target, clusterbackup.ScrubOptions{
 		StrictSingleKeyspace: *strictSingle,
 		AllowForeignBuild:    *allowForeign,
 		FailOnOrphans:        *failOrphans,
@@ -160,7 +164,9 @@ func runVerifyPITR(args []string) int {
 		return 1
 	}
 
-	report, err := pitr.ScrubArchive(context.Background(), store, pitr.ScrubOptions{
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	report, err := pitr.ScrubArchive(ctx, store, pitr.ScrubOptions{
 		MaxHLCGap:                  *maxHLCGap,
 		RequireMonotonicTimestamps: *monotonicTS,
 		BytesPerSecond:             *rateLimit,
@@ -210,7 +216,10 @@ func writeVerifyReportJSON[T any](report *T, ok bool) int {
 		fmt.Fprintf(os.Stderr, "error encode json: %v\n", err)
 		return 1
 	}
-	_, _ = os.Stdout.Write(append(raw, '\n'))
+	if _, err := os.Stdout.Write(append(raw, '\n')); err != nil {
+		fmt.Fprintf(os.Stderr, "error write json: %v\n", err)
+		return 1
+	}
 	if ok {
 		return 0
 	}

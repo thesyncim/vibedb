@@ -34,6 +34,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tablename"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -209,29 +210,34 @@ type unknownEntry struct {
 // selected root proves the file lost acknowledged state (open fails with
 // "recovery journal is ahead of the store root").
 func journalPairingFindings(path string) []durable.VerifyFinding {
+	_, findings := journalPairingFindingsWithID(path)
+	return findings
+}
+
+func journalPairingFindingsWithID(path string) (primaryIdentity, []durable.VerifyFinding) {
 	finding := func(kind, detail string) []durable.VerifyFinding {
 		return []durable.VerifyFinding{{Kind: kind, Detail: fmt.Sprintf("%s: %s", filepath.Base(path), detail)}}
 	}
 	id, err := readPrimaryIdentity(path)
 	if err != nil {
-		return finding("primary_unreadable", err.Error())
+		return primaryIdentity{}, finding("primary_unreadable", err.Error())
 	}
 	if id.JournalID == ([16]byte{}) {
-		return nil
+		return id, nil
 	}
 	journalPath := durable.RecoveryJournalPath(path)
 	file, err := os.Open(journalPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return finding("journal_missing", fmt.Sprintf("root generation %d names journal %x but %s is absent",
+		return id, finding("journal_missing", fmt.Sprintf("root generation %d names journal %x but %s is absent",
 			id.Generation, id.JournalID, filepath.Base(journalPath)))
 	}
 	if err != nil {
-		return finding("journal_unreadable", err.Error())
+		return id, finding("journal_unreadable", err.Error())
 	}
 	defer file.Close()
 	journal, err := storeio.InspectRecoveryJournal(file)
 	if err != nil {
-		return finding("journal_unreadable", fmt.Sprintf("%s: %v", filepath.Base(journalPath), err))
+		return id, finding("journal_unreadable", fmt.Sprintf("%s: %v", filepath.Base(journalPath), err))
 	}
 	defer journal.Close()
 	err = journal.Pair(storeio.RecoveryJournalPairing{
@@ -239,15 +245,15 @@ func journalPairingFindings(path string) []durable.VerifyFinding {
 	})
 	switch {
 	case err == nil:
-		return nil
+		return id, nil
 	case errors.Is(err, storeio.ErrRecoveryJournalEpoch):
-		return finding("journal_ahead", fmt.Sprintf(
+		return id, finding("journal_ahead", fmt.Sprintf(
 			"recovery journal base generation %d is ahead of the store root (slot %d, generation %d): the file lost state the journal acknowledged",
 			journal.BaseGeneration(), id.RootSlot, id.Generation))
 	case errors.Is(err, storeio.ErrRecoveryJournalIdentity):
-		return finding("journal_identity", fmt.Sprintf("%s does not pair with the store root", filepath.Base(journalPath)))
+		return id, finding("journal_identity", fmt.Sprintf("%s does not pair with the store root", filepath.Base(journalPath)))
 	default:
-		return finding("journal_geometry", err.Error())
+		return id, finding("journal_geometry", err.Error())
 	}
 }
 
@@ -318,12 +324,13 @@ func printDatabaseReport(report txnVerifyReport) int {
 // stores beside the catalog file.
 const sqlTablesSuffix = ".tables"
 
-func appendMemberVerification(report *txnVerifyReport, name, path string) error {
+func appendMemberVerification(report *txnVerifyReport, name, path string) (primaryIdentity, error) {
 	member, err := verifyFile(path)
 	if err != nil {
-		return err
+		return primaryIdentity{}, err
 	}
-	member.Findings = append(member.Findings, journalPairingFindings(path)...)
+	id, pairingFindings := journalPairingFindingsWithID(path)
+	member.Findings = append(member.Findings, pairingFindings...)
 	report.Members = append(report.Members, memberVerifyReport{Table: name, File: filepath.Base(path), Report: member})
 	for _, finding := range member.Findings {
 		report.Findings = append(report.Findings, txnVerifyFinding{
@@ -331,7 +338,7 @@ func appendMemberVerification(report *txnVerifyReport, name, path string) error 
 			Logical: finding.LogicalID, Detail: finding.Detail,
 		})
 	}
-	return nil
+	return id, nil
 }
 
 func dirEntryType(entry os.DirEntry) string {
@@ -371,7 +378,7 @@ func runVerifySQLCatalog(catalog string) int {
 			})
 			continue
 		}
-		if err := appendMemberVerification(&report, name, path); err != nil {
+		if _, err := appendMemberVerification(&report, name, path); err != nil {
 			fmt.Fprintf(os.Stderr, "error verify=%q: %v\n", path, err)
 			return 1
 		}
@@ -412,18 +419,13 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 		}
 		path := filepath.Join(dir, base)
 		if name, ok := tablename.Decode(base); ok {
-			if err := appendMemberVerification(&report, name, path); err != nil {
+			id, err := appendMemberVerification(&report, name, path)
+			if err != nil {
 				return report, err
 			}
-			id, err := readPrimaryIdentity(path)
-			if err != nil {
-				report.Findings = append(report.Findings, txnVerifyFinding{
-					Kind:   "primary_unreadable",
-					Detail: fmt.Sprintf("%s: %v", base, err),
-				})
-				continue
+			if id.Path != "" {
+				primaries[id.StoreID] = id
 			}
-			primaries[id.StoreID] = id
 			continue
 		}
 		if _, ok := tablename.DecodeJournal(base); ok {
@@ -747,6 +749,35 @@ func txnMarkerTornTail(path string, marker *storeio.TxnMarkerInspection) (int64,
 	return 0, false
 }
 
+// writeFreshStore creates outPath exclusively, invokes build to populate it,
+// fsyncs the file and its parent directory, and removes outPath if any step fails.
+func writeFreshStore(outPath string, build func(out *os.File) error) error {
+	out, err := os.OpenFile(outPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(outPath)
+		}
+	}()
+	buildErr := build(out)
+	var syncErr error
+	if buildErr == nil {
+		syncErr = out.Sync()
+	}
+	closeErr := out.Close()
+	if err := errors.Join(buildErr, syncErr, closeErr); err != nil {
+		return err
+	}
+	if err := dbimage.SyncDir(filepath.Dir(outPath)); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
 func runSalvage(srcPath, outPath string) int {
 	src, err := os.Open(srcPath)
 	if err != nil {
@@ -755,17 +786,14 @@ func runSalvage(srcPath, outPath string) int {
 	}
 	defer src.Close()
 
-	out, err := os.OpenFile(outPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error create=%q: %v\n", outPath, err)
-		return 1
-	}
-	defer out.Close()
-
-	report, err := durable.Salvage(src, out, durable.Options{
-		Backend: durable.BackendPortable,
-	})
-	if err != nil {
+	var report durable.SalvageReport
+	if err := writeFreshStore(outPath, func(out *os.File) error {
+		var serr error
+		report, serr = durable.Salvage(src, out, durable.Options{
+			Backend: durable.BackendPortable,
+		})
+		return serr
+	}); err != nil {
 		fmt.Fprintf(os.Stderr, "error salvage=%q: %v\n", srcPath, err)
 		return 1
 	}
@@ -789,17 +817,14 @@ func runRepack(srcPath, outPath string) int {
 	}
 	defer src.Close()
 
-	out, err := os.OpenFile(outPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error create=%q: %v\n", outPath, err)
-		return 1
-	}
-	defer out.Close()
-
-	report, err := durable.Repack(src, out, durable.Options{
-		Backend: durable.BackendPortable,
-	})
-	if err != nil {
+	var report durable.RepackReport
+	if err := writeFreshStore(outPath, func(out *os.File) error {
+		var rerr error
+		report, rerr = durable.Repack(src, out, durable.Options{
+			Backend: durable.BackendPortable,
+		})
+		return rerr
+	}); err != nil {
 		fmt.Fprintf(os.Stderr, "error repack=%q: %v\n", srcPath, err)
 		return 1
 	}

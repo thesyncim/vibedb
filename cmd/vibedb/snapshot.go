@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/thesyncim/vibedb/snapshot"
@@ -68,7 +69,7 @@ func runSnapshot(args []string) int {
 		server := http.Server{Addr: *listen, Handler: snapshot.Handler(abs, token), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}
 		err = server.ListenAndServeTLS(*cert, *key)
 	default:
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		err = snapshot.Source{Path: *src, URL: *from, Token: token, OnError: func(e error) { fmt.Fprintln(os.Stderr, "snapshot retry", e) }}.Run(ctx, abs, *every, func(id string) { fmt.Println(id) })
 		if errors.Is(err, context.Canceled) {

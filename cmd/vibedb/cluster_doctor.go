@@ -184,7 +184,10 @@ func runClusterDoctorTo(args []string, stdout, stderr io.Writer) int {
 	if opts.asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(report)
+		if err := enc.Encode(report); err != nil {
+			fmt.Fprintf(stderr, "cluster doctor: encode json: %v\n", err)
+			return 1
+		}
 	} else {
 		writeDoctorReportText(stdout, report)
 	}

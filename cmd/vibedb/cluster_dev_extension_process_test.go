@@ -3,14 +3,9 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/thesyncim/vibedb/internal/loopbackport"
 )
 
 // CREATE EXTENSION is cluster catalog state: once one gateway runs it, a
@@ -21,43 +16,7 @@ func TestClusterDevExtensionStateIsSharedAndPersistent(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds the vibedb binaries and runs a three-node development cluster")
 	}
-	goTool, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("go tool not on PATH")
-	}
-	bin := t.TempDir()
-	for _, target := range []struct{ out, pkg string }{
-		{"vibedb", "."},
-		{"vibedb-shard-real", "../vibedb-shard"},
-	} {
-		build := exec.Command(goTool, "build", "-o", filepath.Join(bin, target.out), target.pkg)
-		if out, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("go build %s: %v\n%s", target.pkg, err, out)
-		}
-	}
-	// The test writes a few rows; keep the nodes' disk hard reserve from
-	// refusing them on a nearly full development volume.
-	wrapper := "#!/bin/sh\nif [ \"$1\" = serve-node ]; then exec '" + filepath.Join(bin, "vibedb-shard-real") +
-		"' \"$@\" -disk-hard-reserve-pct 0 -disk-min-free-bytes 0; fi\n" +
-		"exec '" + filepath.Join(bin, "vibedb-shard-real") + "' \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(bin, "vibedb-shard"), []byte(wrapper), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	root, err := os.MkdirTemp("/tmp", "vdbext")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	root = filepath.Join(root, "r")
-	addrs, err := loopbackport.ReserveN(3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := func() *devSupervisorProcess {
-		return startDevSupervisor(t, filepath.Join(bin, "vibedb"), "cluster", "dev", "--replicas", "3",
-			"--physical-nodes", "3", "--root", root, "--pg-listens", strings.Join(addrs, ","),
-			"--node-disk-hard-reserve-pct", "0", "--node-disk-min-free-bytes", "0")
-	}
+	start, addrs, _ := newDevCatalogCluster(t, "vdbext")
 	const distance = `SELECT id, vibe <-> '[1,0,0]' AS d FROM v2 ORDER BY d`
 	// Text arrives JSON-quoted: the endpoint's default JSON result type.
 	want := [][]string{{`"a"`, "0"}, {`"b"`, "1"}}
