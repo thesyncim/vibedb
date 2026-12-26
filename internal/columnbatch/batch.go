@@ -22,6 +22,10 @@ const (
 	// stay L1/L2 cache-resident.
 	MaxBatchRows = 4096
 
+	// MaxWideStripeRows is the maximum number of rows a wide columnar stripe
+	// (EncodeWideStripe / ValidateWideStripe / DecodeWideStripeChunkInto) can hold.
+	MaxWideStripeRows = 65536
+
 	// MaxBatchCols is the maximum number of columns accepted by the codec.
 	MaxBatchCols = 4096
 
@@ -623,6 +627,10 @@ type Batch struct {
 	// Reusable codec scratch buffers to achieve 0 B/op, 0 allocs/op on warm decode.
 	scratch     []byte
 	dictIndices []uint32
+	auxBytes    []byte
+	auxI64      []int64
+	auxU32      []uint32
+	auxRefs     []uint64
 }
 
 func (b *Batch) resizeDictIndices(rows int) []uint32 {
@@ -673,7 +681,7 @@ func (b *Batch) ResetWorkspace(maxBytes int, decoded bool) {
 		*b = Batch{}
 		return
 	}
-	remaining := maxBytes - cap(b.scratch) - 4*cap(b.dictIndices)
+	remaining := maxBytes - cap(b.scratch) - 4*cap(b.dictIndices) - cap(b.auxBytes) - 8*cap(b.auxI64) - 4*cap(b.auxU32) - 8*cap(b.auxRefs)
 	if remaining < 0 {
 		*b = Batch{}
 		return
@@ -954,4 +962,186 @@ func appendBitRange(dst, src []uint64, start, end int) []uint64 {
 		dst[len(dst)-1] &= (uint64(1) << tail) - 1
 	}
 	return dst
+}
+
+// WideBatch holds up to MaxWideStripeRows rows across multiple Columns for
+// cold columnar extent encoding via EncodeWideStripe. Standard Batch remains
+// capped at MaxBatchRows (4096) for L1/L2 cache residency and uint16 selection vectors.
+type WideBatch struct {
+	Cols []Column
+	Rows int
+}
+
+// Reset clears row counts on all columns while retaining backing capacities.
+func (w *WideBatch) Reset() {
+	w.Rows = 0
+	for i := range w.Cols {
+		w.Cols[i].Reset()
+	}
+}
+
+// ResetSchema configures w to match specs while reusing column buffers.
+func (w *WideBatch) ResetSchema(specs ...ColSpec) {
+	w.Rows = 0
+	n := len(specs)
+	if cap(w.Cols) >= n {
+		w.Cols = w.Cols[:n]
+	} else {
+		old := w.Cols
+		w.Cols = make([]Column, n)
+		copy(w.Cols, old)
+	}
+	for i, spec := range specs {
+		w.Cols[i].Init(spec)
+	}
+}
+
+// ViewInt64Wide configures c as a zero-copy TypeInt64 view of up to MaxWideStripeRows.
+func (c *Column) ViewInt64Wide(vals []int64, nulls []uint64, hasNulls bool) {
+	if len(vals) > MaxWideStripeRows {
+		panic("columnbatch: wide stripe row limit exceeded")
+	}
+	c.Type = TypeInt64
+	c.Scale = 0
+	c.Rows = len(vals)
+	c.I64 = vals
+	c.Nulls = nulls
+	c.hasNulls = hasNulls
+}
+
+// ViewFloat64Wide configures c as a zero-copy TypeFloat64 view of up to MaxWideStripeRows.
+func (c *Column) ViewFloat64Wide(vals []float64, nulls []uint64, hasNulls bool) {
+	if len(vals) > MaxWideStripeRows {
+		panic("columnbatch: wide stripe row limit exceeded")
+	}
+	c.Type = TypeFloat64
+	c.Scale = 0
+	c.Rows = len(vals)
+	c.F64 = vals
+	c.Nulls = nulls
+	c.hasNulls = hasNulls
+}
+
+// ViewBoolWide configures c as a zero-copy TypeBool view of up to MaxWideStripeRows.
+func (c *Column) ViewBoolWide(bools []uint64, rows int, nulls []uint64, hasNulls bool) {
+	if rows < 0 || rows > MaxWideStripeRows || len(bools) < NullWords(rows) {
+		panic("columnbatch: wide stripe bool view invalid")
+	}
+	c.Type = TypeBool
+	c.Scale = 0
+	c.Rows = rows
+	c.Bools = bools
+	c.Nulls = nulls
+	c.hasNulls = hasNulls
+}
+
+// ViewBytesWide configures c as a zero-copy TypeBytes view of up to MaxWideStripeRows.
+func (c *Column) ViewBytesWide(refs []uint64, arena []byte, nulls []uint64, hasNulls bool) {
+	if len(refs) > MaxWideStripeRows {
+		panic("columnbatch: wide stripe row limit exceeded")
+	}
+	c.Type = TypeBytes
+	c.Scale = 0
+	c.Rows = len(refs)
+	c.Refs = refs
+	c.Arena = arena
+	c.Nulls = nulls
+	c.hasNulls = hasNulls
+}
+
+// AppendWideNull appends a NULL entry up to MaxWideStripeRows.
+func (c *Column) AppendWideNull() {
+	row := c.Rows
+	if row >= MaxWideStripeRows {
+		panic("columnbatch: wide stripe row limit exceeded")
+	}
+	c.growNullBit(row)
+	c.Nulls[row>>6] |= uint64(1) << (uint(row) & 63)
+	c.hasNulls = true
+	switch c.Type {
+	case TypeInt64, TypeDecimal:
+		c.I64 = append(c.I64, 0)
+	case TypeFloat64:
+		c.F64 = append(c.F64, 0)
+	case TypeBool:
+		c.growBoolBit(row)
+		c.Bools[row>>6] &^= uint64(1) << (uint(row) & 63)
+	case TypeBytes:
+		c.Refs = append(c.Refs, 0)
+	case TypeDynamic:
+		c.Kinds = append(c.Kinds, uint8(DynNull))
+		c.Words = append(c.Words, 0)
+	}
+	c.Rows++
+}
+
+// AppendWideInt64 appends a non-null int64 value up to MaxWideStripeRows.
+func (c *Column) AppendWideInt64(v int64) {
+	row := c.Rows
+	if row >= MaxWideStripeRows {
+		panic("columnbatch: wide stripe row limit exceeded")
+	}
+	c.growNullBit(row)
+	c.I64 = append(c.I64, v)
+	c.Rows++
+}
+
+// AppendWideFloat64 appends a non-null float64 value up to MaxWideStripeRows.
+func (c *Column) AppendWideFloat64(v float64) {
+	row := c.Rows
+	if row >= MaxWideStripeRows {
+		panic("columnbatch: wide stripe row limit exceeded")
+	}
+	c.growNullBit(row)
+	c.F64 = append(c.F64, v)
+	c.Rows++
+}
+
+// AppendWideBool appends a non-null bool value up to MaxWideStripeRows.
+func (c *Column) AppendWideBool(v bool) {
+	row := c.Rows
+	if row >= MaxWideStripeRows {
+		panic("columnbatch: wide stripe row limit exceeded")
+	}
+	c.growNullBit(row)
+	c.growBoolBit(row)
+	bit := uint64(1) << (uint(row) & 63)
+	if v {
+		c.Bools[row>>6] |= bit
+	} else {
+		c.Bools[row>>6] &^= bit
+	}
+	c.Rows++
+}
+
+// AppendWideBytes appends a non-null byte slice up to MaxWideStripeRows.
+func (c *Column) AppendWideBytes(v []byte) {
+	row := c.Rows
+	if row >= MaxWideStripeRows {
+		panic("columnbatch: wide stripe row limit exceeded")
+	}
+	if len(v) > MaxCellLen {
+		panic("columnbatch: cell exceeds MaxCellLen")
+	}
+	c.growNullBit(row)
+	off := len(c.Arena)
+	c.Arena = append(c.Arena, v...)
+	c.Refs = append(c.Refs, PackRef(off, len(v)))
+	c.Rows++
+}
+
+// AppendWideString appends a non-null string up to MaxWideStripeRows.
+func (c *Column) AppendWideString(s string) {
+	row := c.Rows
+	if row >= MaxWideStripeRows {
+		panic("columnbatch: wide stripe row limit exceeded")
+	}
+	if len(s) > MaxCellLen {
+		panic("columnbatch: cell exceeds MaxCellLen")
+	}
+	c.growNullBit(row)
+	off := len(c.Arena)
+	c.Arena = append(c.Arena, s...)
+	c.Refs = append(c.Refs, PackRef(off, len(s)))
+	c.Rows++
 }

@@ -167,7 +167,7 @@ func decodeRowProjected(dst *Batch, src []byte, rowIdx int, cols []int, skipCRC 
 		if !colType.Valid() {
 			return ErrInvalidColumn
 		}
-		if enc < EncRaw || enc > EncLZ4 {
+		if enc < EncRaw || enc > EncTemplate {
 			return ErrInvalidEncoding
 		}
 		if colFlags&^colFlagKnown != 0 || colFlags == colFlagKnown {
@@ -230,13 +230,13 @@ func validEncodingForColType(colType ColType, enc Encoding) bool {
 	}
 	switch colType {
 	case TypeInt64, TypeDecimal:
-		return enc == EncRaw || enc == EncConst || enc == EncRLE || enc == EncDeltaFOR || enc == EncDict
+		return enc == EncRaw || enc == EncConst || enc == EncRLE || enc == EncDeltaFOR || enc == EncDict || enc == EncDoD || enc == EncDictHash
 	case TypeFloat64:
-		return enc == EncRaw || enc == EncConst || enc == EncRLE || enc == EncDeltaFOR || enc == EncDict
+		return enc == EncRaw || enc == EncConst || enc == EncRLE || enc == EncDeltaFOR || enc == EncDict || enc == EncALP
 	case TypeBool:
 		return enc == EncRaw || enc == EncConst || enc == EncRLE
 	case TypeBytes:
-		return enc == EncRaw || enc == EncConst || enc == EncDict || enc == EncRLE
+		return enc == EncRaw || enc == EncConst || enc == EncDict || enc == EncRLE || enc == EncDictHash || enc == EncFSST || enc == EncTemplate
 	case TypeDynamic:
 		return enc == EncRaw
 	default:
@@ -317,11 +317,11 @@ func decodeColumnRow(batch *Batch, col *Column, enc Encoding, colFlags uint8, ro
 	case TypeInt64, TypeDecimal:
 		return decodeInt64ColumnRow(col, enc, rows, rowIdx, data)
 	case TypeFloat64:
-		return decodeFloat64ColumnRow(col, enc, rows, rowIdx, data)
+		return decodeFloat64ColumnRow(batch, col, enc, rows, rowIdx, data)
 	case TypeBool:
 		return decodeBoolColumnRow(col, enc, rows, rowIdx, data)
 	case TypeBytes:
-		return decodeBytesColumnRow(col, enc, rows, rowIdx, data)
+		return decodeBytesColumnRow(batch, col, enc, colFlags, payload, rows, rowIdx, data)
 	case TypeDynamic:
 		if enc != EncRaw {
 			return ErrInvalidEncoding
@@ -337,7 +337,7 @@ func decodeRawColumnRow(col *Column, rows, rowIdx int, data []byte) error {
 	case TypeInt64, TypeDecimal:
 		return decodeInt64ColumnRow(col, EncRaw, rows, rowIdx, data)
 	case TypeFloat64:
-		return decodeFloat64ColumnRow(col, EncRaw, rows, rowIdx, data)
+		return decodeFloat64ColumnRow(nil, col, EncRaw, rows, rowIdx, data)
 	case TypeBool:
 		return decodeBoolColumnRow(col, EncRaw, rows, rowIdx, data)
 	case TypeBytes:
@@ -454,6 +454,12 @@ func decodeInt64ColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []by
 		default:
 			return ErrCorruptStream
 		}
+
+	case EncDoD:
+		return decodeDoDRow(col, rows, rowIdx, data)
+
+	case EncDictHash:
+		return decodeDictHashInt64Row(col, rows, rowIdx, data)
 
 	default:
 		return ErrInvalidEncoding
@@ -580,7 +586,7 @@ func unpackDeltaInt64At(packed []byte, first, minDelta int64, bw, rowIdx int) in
 	return int64(baseSum + deltaSum)
 }
 
-func decodeFloat64ColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []byte) error {
+func decodeFloat64ColumnRow(batch *Batch, col *Column, enc Encoding, rows, rowIdx int, data []byte) error {
 	switch enc {
 	case EncRaw:
 		if len(data) != rows*8 {
@@ -678,6 +684,9 @@ func decodeFloat64ColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []
 		col.AppendFloat64(math.Float64frombits(foundBits))
 		return nil
 
+	case EncALP:
+		return decodeALPRow(batch, col, rows, rowIdx, data)
+
 	default:
 		return ErrInvalidEncoding
 	}
@@ -749,7 +758,7 @@ func decodeBoolColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []byt
 	}
 }
 
-func decodeBytesColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []byte) error {
+func decodeBytesColumnRow(batch *Batch, col *Column, enc Encoding, colFlags uint8, fullPayload []byte, rows, rowIdx int, data []byte) error {
 	switch enc {
 	case EncRaw:
 		return decodeRawBytesColumnRow(col, rows, rowIdx, data)
@@ -877,6 +886,15 @@ func decodeBytesColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []by
 		start := arenaBase + int(entryOff)
 		col.AppendBytes(data[start : start+int(entryLen)])
 		return nil
+
+	case EncDictHash:
+		return decodeDictHashBytesRow(batch, col, rows, rowIdx, data)
+
+	case EncFSST:
+		return decodeFSSTRow(col, rows, rowIdx, data)
+
+	case EncTemplate:
+		return decodeTemplateRow(col, colFlags, fullPayload, rows, rowIdx, data)
 
 	default:
 		return ErrInvalidEncoding
