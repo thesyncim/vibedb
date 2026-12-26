@@ -5,10 +5,12 @@ package replication
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
+	"slices"
 	"sync"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 const (
@@ -143,13 +145,7 @@ func EncodeDetBatchInto(dst []byte, b *DetBatch) ([]byte, error) {
 
 	need := detHeaderSize + len(b.Txs)*detTxHdrSize + len(b.Ops)*detOpSize + detCRCSize
 	start := len(dst)
-	if cap(dst)-start < need {
-		grown := make([]byte, start+need)
-		copy(grown, dst)
-		dst = grown
-	} else {
-		dst = dst[:start+need]
-	}
+	dst = slices.Grow(dst, need)[:start+need]
 
 	buf := dst[start:]
 	copy(buf[0:4], detBatchMagic)
@@ -369,18 +365,8 @@ func (s *DetSequencer) SealBatchInto(dst *DetBatch) (epoch uint64, txCount int) 
 	defer s.mu.Unlock()
 	dst.Reset()
 	dst.Epoch = s.epoch
-	if cap(dst.Txs) < len(s.txs) {
-		dst.Txs = make([]DetTxHeader, len(s.txs))
-	} else {
-		dst.Txs = dst.Txs[:len(s.txs)]
-	}
-	copy(dst.Txs, s.txs)
-	if cap(dst.Ops) < len(s.ops) {
-		dst.Ops = make([]DetOp, len(s.ops))
-	} else {
-		dst.Ops = dst.Ops[:len(s.ops)]
-	}
-	copy(dst.Ops, s.ops)
+	dst.Txs = append(dst.Txs[:0], s.txs...)
+	dst.Ops = append(dst.Ops[:0], s.ops...)
 
 	epoch = s.epoch
 	txCount = len(s.txs)

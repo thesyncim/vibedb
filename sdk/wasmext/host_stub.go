@@ -20,6 +20,10 @@ func simdPairOffsets(aPtr, bPtr, count int32) (aOff, bOff, byteLen int, ok bool)
 	return aOff, bOff, byteLen, true
 }
 
+func f32At(off int) float32 {
+	return math.Float32frombits(binary.LittleEndian.Uint32(scratch[off : off+4]))
+}
+
 func hostSimdDotF32(aPtr, bPtr, count int32) float32 {
 	if count <= 0 {
 		return 0
@@ -30,9 +34,7 @@ func hostSimdDotF32(aPtr, bPtr, count int32) float32 {
 	}
 	var sum float32
 	for i := 0; i < byteLen; i += 4 {
-		af := math.Float32frombits(binary.LittleEndian.Uint32(scratch[aOff+i : aOff+i+4]))
-		bf := math.Float32frombits(binary.LittleEndian.Uint32(scratch[bOff+i : bOff+i+4]))
-		sum += af * bf
+		sum += f32At(aOff+i) * f32At(bOff+i)
 	}
 	return sum
 }
@@ -47,8 +49,8 @@ func hostSimdCosineF32(aPtr, bPtr, count int32) float32 {
 	}
 	var dot, na, nb float32
 	for i := 0; i < byteLen; i += 4 {
-		af := math.Float32frombits(binary.LittleEndian.Uint32(scratch[aOff+i : aOff+i+4]))
-		bf := math.Float32frombits(binary.LittleEndian.Uint32(scratch[bOff+i : bOff+i+4]))
+		af := f32At(aOff + i)
+		bf := f32At(bOff + i)
 		dot += af * bf
 		na += af * af
 		nb += bf * bf
@@ -70,8 +72,7 @@ func hostSimdL2F32(aPtr, bPtr, count int32) float32 {
 	}
 	var sum float32
 	for i := 0; i < byteLen; i += 4 {
-		d := math.Float32frombits(binary.LittleEndian.Uint32(scratch[aOff+i:aOff+i+4])) -
-			math.Float32frombits(binary.LittleEndian.Uint32(scratch[bOff+i:bOff+i+4]))
+		d := f32At(aOff+i) - f32At(bOff+i)
 		sum += d * d
 	}
 	return sum

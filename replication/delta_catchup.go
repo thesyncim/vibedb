@@ -11,8 +11,7 @@ import (
 )
 
 const (
-	tagDeltaVDR1   uint32 = 1
-	tagCatchupLeaf uint32 = 2
+	tagDeltaVDR1 uint32 = 1
 
 	// Delta patch payload header: [0:2] keyFP, [2:6] leafOff, [6:8] patchLen.
 	deltaPatchHdrSize = 8
@@ -285,10 +284,6 @@ func (c *RF3DeltaCluster) DeliverStep(advanceNS int64) int {
 			return
 		}
 		applied, _, err := c.replicas[to].ApplyDeltaInto(payload, true)
-		if errors.Is(err, ErrCatchupOutOfOrder) {
-			c.GapsObserved++
-			return
-		}
 		if err != nil {
 			c.replicas[to].hasGap = true
 			c.GapsObserved++
@@ -313,8 +308,7 @@ func (c *RF3DeltaCluster) MerkleCatchup(followerID uint16) (VDSDiffStats, uint64
 	var stats VDSDiffStats
 	c.opsBuf, stats = leader.MerkleDiffInto(follower, c.opsBuf[:0], &c.diffSC)
 
-	var wireBytes uint64
-	wireBytes += uint64(stats.SummaryBytes)
+	wireBytes := uint64(stats.SummaryBytes)
 	for _, op := range c.opsBuf {
 		if op.Kind != VDSOpReplace {
 			continue

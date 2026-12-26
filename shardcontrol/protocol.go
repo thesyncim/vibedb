@@ -208,7 +208,7 @@ func AppendRequest(dst []byte, request *Request) ([]byte, error) {
 
 func OpenRequest(frame []byte) (Request, error) {
 	body, err := openFrame(frame, requestMagic, requestFixedBodyBytes)
-	if err != nil || len(body) < requestFixedBodyBytes || body[0] != wireFormat || body[3] != 0 {
+	if err != nil || body[0] != wireFormat || body[3] != 0 {
 		return Request{}, ErrWire
 	}
 	payloadBytes := int(binary.LittleEndian.Uint32(body[164:168]))
@@ -247,7 +247,7 @@ func AppendResponse(dst []byte, response *Response) ([]byte, error) {
 
 func OpenResponse(frame []byte) (Response, error) {
 	body, err := openFrame(frame, responseMagic, responseFixedBodyBytes)
-	if err != nil || len(body) < responseFixedBodyBytes || body[0] != wireFormat || body[2] != 0 || body[3] != 0 {
+	if err != nil || body[0] != wireFormat || body[2] != 0 || body[3] != 0 {
 		return Response{}, ErrWire
 	}
 	payloadBytes := int(binary.LittleEndian.Uint32(body[100:104]))
@@ -265,9 +265,7 @@ func OpenResponse(frame []byte) (Response, error) {
 	return response, nil
 }
 
-func WriteRequest(writer io.Writer, request *Request) error {
-	bufPtr := frameScratchPool.Get().(*[]byte)
-	frame, err := AppendRequest((*bufPtr)[:0], request)
+func writeAndReleaseFrame(writer io.Writer, bufPtr *[]byte, frame []byte, err error) error {
 	if err == nil {
 		err = writeFull(writer, frame)
 	}
@@ -276,6 +274,12 @@ func WriteRequest(writer io.Writer, request *Request) error {
 		frameScratchPool.Put(bufPtr)
 	}
 	return err
+}
+
+func WriteRequest(writer io.Writer, request *Request) error {
+	bufPtr := frameScratchPool.Get().(*[]byte)
+	frame, err := AppendRequest((*bufPtr)[:0], request)
+	return writeAndReleaseFrame(writer, bufPtr, frame, err)
 }
 
 func ReadRequest(reader io.Reader) (Request, error) {
@@ -289,14 +293,7 @@ func ReadRequest(reader io.Reader) (Request, error) {
 func WriteResponse(writer io.Writer, response *Response) error {
 	bufPtr := frameScratchPool.Get().(*[]byte)
 	frame, err := AppendResponse((*bufPtr)[:0], response)
-	if err == nil {
-		err = writeFull(writer, frame)
-	}
-	if cap(frame) <= 64<<10 {
-		*bufPtr = frame[:0]
-		frameScratchPool.Put(bufPtr)
-	}
-	return err
+	return writeAndReleaseFrame(writer, bufPtr, frame, err)
 }
 
 func ReadResponse(reader io.Reader) (Response, error) {

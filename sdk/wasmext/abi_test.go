@@ -182,9 +182,15 @@ func TestSDKBytesBatchAndBounds(t *testing.T) {
 	if res := RunBytesBatch(base+int32(inDataOff), base+int32(inOffsetsOff), int32(len(rows)), base+int32(outDataOff), base+int32(outOffsetsOff), 4, upper); res != ErrOutputTooSmall {
 		t.Fatalf("small cap returned %d, want ErrOutputTooSmall (%d)", res, ErrOutputTooSmall)
 	}
-	// Verify invalid negative count.
+	// Verify invalid negative count and out-of-range bounds.
 	if res := RunI64Batch(base, -1, base, func(v int64) int64 { return v }); res != ErrInvalidArg {
 		t.Fatalf("negative count returned %d, want ErrInvalidArg", res)
+	}
+	if res := RunI64BinaryBatch(base, base, 1<<30, base, func(a, b int64) int64 { return a + b }); res != ErrInvalidArg {
+		t.Fatalf("oversized binary count returned %d, want ErrInvalidArg", res)
+	}
+	if res := RunBytesBatch(base+int32(inDataOff), base+int32(inOffsetsOff), int32(len(rows)), base+int32(outDataOff), base+int32(outOffsetsOff), 1<<30, upper); res != ErrInvalidArg {
+		t.Fatalf("oversized bytes outCap returned %d, want ErrInvalidArg", res)
 	}
 
 	allocs := testing.AllocsPerRun(100, func() {

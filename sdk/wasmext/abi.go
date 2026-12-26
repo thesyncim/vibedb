@@ -233,16 +233,17 @@ func RunI64BinaryBatch(aPtr, bPtr, count, outPtr int32, fn func(int64, int64) in
 	if !ok {
 		return ErrInvalidArg
 	}
+	if int(count) > len(scratch)/8 {
+		return ErrInvalidArg
+	}
 	byteLen := int(count) * 8
-	if byteLen < 0 || aOff+byteLen > len(scratch) || bOff+byteLen > len(scratch) || outOff+byteLen > len(scratch) {
+	if aOff+byteLen > len(scratch) || bOff+byteLen > len(scratch) || outOff+byteLen > len(scratch) {
 		return ErrInvalidArg
 	}
 	aBuf := scratch[aOff : aOff+byteLen]
 	bBuf := scratch[bOff : bOff+byteLen]
 	outBuf := scratch[outOff : outOff+byteLen]
-	n := int(count)
-	for i := 0; i < n; i++ {
-		o := i * 8
+	for o := 0; o < byteLen; o += 8 {
 		av := int64(binary.LittleEndian.Uint64(aBuf[o : o+8]))
 		bv := int64(binary.LittleEndian.Uint64(bBuf[o : o+8]))
 		binary.LittleEndian.PutUint64(outBuf[o:o+8], uint64(fn(av, bv)))
@@ -277,11 +278,14 @@ func RunBytesBatch(
 		return ErrInvalidArg
 	}
 
-	offBytes := (int(count) + 1) * 4
-	if offBytes < 4 || inOffsetsOff+offBytes > len(scratch) || outOffsetsOff+offBytes > len(scratch) {
+	if int(count) > len(scratch)/4-1 {
 		return ErrInvalidArg
 	}
-	if outDataOff+int(outCap) > len(scratch) {
+	offBytes := (int(count) + 1) * 4
+	if inOffsetsOff+offBytes > len(scratch) || outOffsetsOff+offBytes > len(scratch) {
+		return ErrInvalidArg
+	}
+	if int(outCap) > len(scratch)-outDataOff {
 		return ErrInvalidArg
 	}
 
@@ -289,22 +293,22 @@ func RunBytesBatch(
 	outOffs := scratch[outOffsetsOff : outOffsetsOff+offBytes]
 	outBuf := scratch[outDataOff : outDataOff+int(outCap)]
 
-	binary.LittleEndian.PutUint32(outOffs[0:4], 0)
+	WriteU32(outOffs, 0, 0)
 	if count == 0 {
 		return 0
 	}
 
-	totalIn := int(binary.LittleEndian.Uint32(inOffs[int(count)*4 : int(count)*4+4]))
-	if totalIn < 0 || inDataOff+totalIn > len(scratch) {
+	totalIn := ReadU32(inOffs, int(count))
+	if uint64(totalIn) > uint64(len(scratch)-inDataOff) {
 		return ErrInvalidArg
 	}
-	inBuf := scratch[inDataOff : inDataOff+totalIn]
+	inBuf := scratch[inDataOff : inDataOff+int(totalIn)]
 
 	outPos := 0
-	prevIn := 0
+	var prevIn uint32
 	n := int(count)
 	for i := 0; i < n; i++ {
-		nextIn := int(binary.LittleEndian.Uint32(inOffs[(i+1)*4 : (i+1)*4+4]))
+		nextIn := ReadU32(inOffs, i+1)
 		if nextIn < prevIn || nextIn > totalIn {
 			return ErrInvalidArg
 		}
@@ -313,7 +317,7 @@ func RunBytesBatch(
 			return ErrOutputTooSmall
 		}
 		outPos += written
-		binary.LittleEndian.PutUint32(outOffs[(i+1)*4:(i+1)*4+4], uint32(outPos))
+		WriteU32(outOffs, i+1, uint32(outPos))
 		prevIn = nextIn
 	}
 	return int32(outPos)
