@@ -169,8 +169,13 @@ type SOTAEngine struct {
 	maxLeaf    int
 	keepHot    bool
 
-	mu     sync.RWMutex
-	closed bool
+	// walMu coordinates concurrent Strict/PowerSafe groupWAL appends (RLock,
+	// fully parallel across 64+ writers) against Checkpoint/Close (Lock).
+	// Strict lock ordering: walMu -> mu.
+	walMu      sync.RWMutex
+	mu         sync.RWMutex
+	closed     bool
+	closedFlag atomic.Bool
 
 	// WAL state (only one of walBuf / groupWAL is active depending on syncMode).
 	walFile   *os.File
@@ -190,7 +195,7 @@ type SOTAEngine struct {
 	nextLeafSeq   uint64
 
 	// Hot immutable snapshot (wait-free fast path when !deltaDirty).
-	hot            *store.InMemColumnarTable
+	hot            atomic.Pointer[store.InMemColumnarTable]
 	hotFast        atomic.Pointer[sotaHotFast]
 	hotMergedDelta bool // true when hot already includes post-checkpoint delta rows
 	hasHotRows     atomic.Bool
@@ -256,12 +261,12 @@ func OpenSOTAEngine(opts SOTAEngineOptions) (*SOTAEngine, error) {
 		syncMode:    opts.SyncMode,
 		maxLeaf:     maxLeaf,
 		keepHot:     keepHot,
-		hot:         hot,
 		delta:       newSotaDelta(schema),
 		walBuf:      make([]byte, walBufBytes),
 		encVal:      make([]byte, 0, 256),
 		nextLeafSeq: 1,
 	}
+	e.hot.Store(hot)
 
 	// 1. Load & validate MANIFEST.sota if present.
 	manifestPath := filepath.Join(opts.Dir, sotaManifestName)
@@ -413,21 +418,27 @@ func (e *SOTAEngine) Put(row *SOTARow) (uint64, error) {
 		return e.putBuffered(pk, row)
 	}
 	// Strict/PowerSafe group commit: encode & fsync completely OUTSIDE e.mu.
+	// Holding walMu.RLock keeps concurrent writers fully parallel while
+	// preventing Checkpoint/Close from truncating or closing groupWAL before
+	// this durable write is applied to e.delta and e.maxAppliedLSN.
 	var keyBuf [8]byte
 	binary.LittleEndian.PutUint64(keyBuf[:], uint64(pk))
 	var valStack [256]byte
 	valBuf := encodeSOTARowPayloadInto(valStack[:0], e.schema, row)
+	e.walMu.RLock()
+	if e.closedFlag.Load() || e.groupWAL == nil {
+		e.walMu.RUnlock()
+		return 0, ErrSOTAClosed
+	}
 	lsn := e.nextLSN.Add(1)
 	if err := e.groupWAL.AppendWithLSN(storeio.VJWOpPut, lsn, keyBuf[:], valBuf); err != nil {
+		e.walMu.RUnlock()
 		return 0, err
 	}
 	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return 0, ErrSOTAClosed
-	}
 	e.applyPutLocked(pk, row, lsn)
 	e.mu.Unlock()
+	e.walMu.RUnlock()
 	return lsn, nil
 }
 
@@ -498,17 +509,20 @@ func (e *SOTAEngine) Delete(pk int64) (uint64, error) {
 	}
 	var keyBuf [8]byte
 	binary.LittleEndian.PutUint64(keyBuf[:], uint64(pk))
+	e.walMu.RLock()
+	if e.closedFlag.Load() || e.groupWAL == nil {
+		e.walMu.RUnlock()
+		return 0, ErrSOTAClosed
+	}
 	lsn := e.nextLSN.Add(1)
 	if err := e.groupWAL.AppendWithLSN(storeio.VJWOpDelete, lsn, keyBuf[:], nil); err != nil {
+		e.walMu.RUnlock()
 		return 0, err
 	}
 	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return 0, ErrSOTAClosed
-	}
 	e.applyDeleteLocked(pk, lsn)
 	e.mu.Unlock()
+	e.walMu.RUnlock()
 	return lsn, nil
 }
 

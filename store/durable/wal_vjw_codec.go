@@ -335,8 +335,10 @@ func (e *SOTAEngine) Stats() SOTAEngineStats {
 		walSyncs = gs.Syncs
 	}
 	var hotRows uint64
-	if snap := e.hot.Snapshot(); snap != nil {
-		hotRows = snap.Stats().LiveRows
+	if tbl := e.hot.Load(); tbl != nil {
+		if snap := tbl.Snapshot(); snap != nil {
+			hotRows = snap.Stats().LiveRows
+		}
 	}
 	return SOTAEngineStats{
 		HotRows:       hotRows,
@@ -356,12 +358,15 @@ func (e *SOTAEngine) Stats() SOTAEngineStats {
 // Close flushes pending buffered WAL frames, stops VJWGroupWAL if active, and
 // closes the WAL file handle. Close is idempotent.
 func (e *SOTAEngine) Close() error {
+	e.walMu.Lock()
+	defer e.walMu.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
 		return nil
 	}
 	e.closed = true
+	e.closedFlag.Store(true)
 	var firstErr error
 	if e.groupWAL != nil {
 		if err := e.groupWAL.Close(); err != nil && firstErr == nil {

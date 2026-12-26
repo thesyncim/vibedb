@@ -656,3 +656,75 @@ func TestGroupCommitEWMAFullSyncAdaptationAndCacheLineIsolation(t *testing.T) {
 	assertSeparated("walRing", ringType, "lastBatchSize", "queueLen")
 	assertSeparated("walRing", ringType, "syncEWMA", "mu")
 }
+
+func TestGroupCommitErrBatchTooLargePreservesSameKeyFIFO(t *testing.T) {
+	opts := syncPrimaryJournalTestOptions()
+	opts.MaxKeyBytes = 16
+	opts.InlineValueBytes = 128
+	opts.MaxDocumentBytes = 128
+	opts.MaxBatchDocuments = 2
+	opts.MaxBatchBytes = 160 // holds one max doc (128) + all batch keys (2*16)
+	tbl, path := openSyncGroupCommitTable(t, opts)
+
+	key := []byte("shared")
+	// req0 consumes 105 bytes of the 160-byte batch budget.
+	// req1 adds 86 bytes (191 > 160 -> ErrBatchTooLarge), while req2 adds only
+	// 17 bytes (122 <= 160). Before the fix, req2 bypassed req1 inside the
+	// batch and req1 overwrote it afterward, leaving oldVal instead of small.
+	filler := fmt.Appendf(nil, `{"f":"%s"}`, bytes.Repeat([]byte("a"), 92))
+	oldVal := fmt.Appendf(nil, `{"v":"old","p":"%s"}`, bytes.Repeat([]byte("x"), 62))
+	small := []byte(`{"v":"new"}`)
+
+	reqs := []*primaryMutationRequest{
+		acquirePrimaryMutationRequestBorrowed(primaryMutationPut, []byte("other"), filler),
+		acquirePrimaryMutationRequestBorrowed(primaryMutationPut, key, oldVal),
+		acquirePrimaryMutationRequestBorrowed(primaryMutationPut, key, small),
+	}
+	defer func() {
+		for _, r := range reqs {
+			releasePrimaryMutationRequest(r)
+		}
+	}()
+
+	tbl.writer.Lock()
+	needsDirect := tbl.applyPrimaryMutationGroupLocked(reqs)
+	tbl.writer.Unlock()
+	if !needsDirect {
+		t.Fatal("expected ErrBatchTooLarge to defer to direct path")
+	}
+	for _, r := range reqs {
+		if r.needsDirect {
+			r.needsDirect = false
+			tbl.applyPrimaryMutationDirect(r)
+		}
+		if r.err != nil {
+			t.Fatalf("req err=%v", r.err)
+		}
+	}
+	if !reqs[1].created || reqs[2].created {
+		t.Fatalf("created flags = (%v, %v), want (true, false)", reqs[1].created, reqs[2].created)
+	}
+
+	got, found, err := tbl.AppendRaw(nil, key)
+	if err != nil || !found || !bytes.Equal(got, small) {
+		t.Fatalf("live %q = %q (found=%v, err=%v), want %q", key, got, found, err, small)
+	}
+
+	if err := tbl.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	rfile, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rfile.Close() }()
+	reopened, err := Open(rfile, opts)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	got, found, err = reopened.AppendRaw(nil, key)
+	if err != nil || !found || !bytes.Equal(got, small) {
+		t.Fatalf("reopened %q = %q (found=%v, err=%v), want %q", key, got, found, err, small)
+	}
+}
