@@ -57,7 +57,7 @@ func (f *savepointFrame) tableMark(name string) *savepointTableMark {
 		return nil
 	}
 	if f.tableIdx != nil {
-		if idx, ok := f.tableIdx.GetString(name); ok {
+		if idx, ok := f.tableIdx.GetString(name); ok && uint64(idx) < uint64(len(f.tables)) {
 			return &f.tables[idx].mark
 		}
 		return nil

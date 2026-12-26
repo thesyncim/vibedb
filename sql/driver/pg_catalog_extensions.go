@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/ext"
-	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -98,7 +97,7 @@ func ExpandVirtualPGExtensionStar(text string, tree *sqlast.SelectStmt) (string,
 		return text, false
 	}
 	var cols []string
-	switch strings.ToLower(tree.From[0].Name) {
+	switch sota5ToLowerASCIIFast(tree.From[0].Name) {
 	case "pg_extension", "pg_catalog.pg_extension":
 		cols = pgExtensionColumns
 	case "pg_available_extensions", "pg_catalog.pg_available_extensions":
@@ -106,51 +105,7 @@ func ExpandVirtualPGExtensionStar(text string, tree *sqlast.SelectStmt) (string,
 	default:
 		return text, false
 	}
-	type textEdit struct {
-		start, end  int
-		replacement string
-	}
-	var edits []textEdit
-	for i := range tree.Columns {
-		col := &tree.Columns[i]
-		isWildcard := col.Agg == sqlast.AggNone && col.Window == nil &&
-			col.Scalar == nil && col.Path != nil && len(col.Path.Segments) == 0
-		if !isWildcard || col.Alias != "" {
-			continue
-		}
-		wStart, wEnd, ok := findRolesWildcardSpan(text, col.Pos)
-		if !ok {
-			return text, false
-		}
-		qualifier := ""
-		if dot := strings.LastIndexByte(text[wStart:wEnd], '.'); dot >= 0 {
-			qualifier = strings.TrimSpace(text[wStart:wStart+dot]) + "."
-		}
-		var proj strings.Builder
-		for ci, name := range cols {
-			if ci > 0 {
-				proj.WriteString(", ")
-			}
-			proj.WriteString(qualifier)
-			proj.WriteString(name)
-		}
-		edits = append(edits, textEdit{start: wStart, end: wEnd, replacement: proj.String()})
-	}
-	if len(edits) == 0 {
-		return text, false
-	}
-	var out strings.Builder
-	cursor := 0
-	for _, e := range edits {
-		if e.start < cursor || e.end > len(text) {
-			return text, false
-		}
-		out.WriteString(text[cursor:e.start])
-		out.WriteString(e.replacement)
-		cursor = e.end
-	}
-	out.WriteString(text[cursor:])
-	return out.String(), true
+	return expandVirtualPGStar(text, tree, cols)
 }
 
 // BuildVirtualPGCatalogWithExtensions constructs an ephemeral in-memory virtual
@@ -198,44 +153,13 @@ func BuildVirtualPGCatalogWithExtensionsAndGraphs(
 	if dbName != "" {
 		snap.dbName = dbName
 	}
-	if len(roles) != 0 {
-		sortedRoles := slices.Clone(roles)
-		slices.SortFunc(sortedRoles, func(a, b RoleInfo) int { return strings.Compare(a.Name, b.Name) })
-		for i := range sortedRoles {
-			if sortedRoles[i].OID == 0 {
-				sortedRoles[i].OID = snap.oids.oidFor("role:" + sortedRoles[i].Name)
-			}
-		}
-		snap.roles = sortedRoles
-	}
+	snap.roles = assignSortedRoleOIDs(roles, snap.oids)
 	snap.extensions = ext.PGExtensionRows(extMgr)
 	snap.availableExtensions = ext.PGAvailableExtensionRows(extMgr)
 
-	var db store.Database
-	var seen bytemap.Set
-	useSet := len(depNames) > 16
-	if useSet {
-		seen.Reserve(len(depNames))
+	db, err := populateVirtualCatalogDB(snap, depNames)
+	if err != nil {
+		return nil, nil, err
 	}
-	for i, depName := range depNames {
-		if useSet {
-			if !seen.AddString(depName) {
-				continue
-			}
-		} else if slices.Contains(depNames[:i], depName) {
-			continue
-		}
-		canonical := canonicalVirtualCatalogTable(depName)
-		if canonical == "" {
-			continue
-		}
-		col, err := db.CreateTable(depName, store.Options{})
-		if err != nil {
-			return nil, nil, err
-		}
-		if err := populateVirtualCatalogTable(col, canonical, snap); err != nil {
-			return nil, nil, err
-		}
-	}
-	return &db, newPGCatalogFuncProvider(snap, snap.catalogName(), user), nil
+	return db, newPGCatalogFuncProvider(snap, snap.catalogName(), user), nil
 }

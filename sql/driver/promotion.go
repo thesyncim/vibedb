@@ -103,7 +103,7 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 	if err == nil {
 		var functions *map[string]string
 		functions, _, err = (&conn{db: d}).triggerFunctionCatalog()
-		if err == nil {
+		if err == nil && functions != nil {
 			triggers = *functions
 			for _, t := range tables {
 				for _, tr := range t.meta.Triggers {
@@ -143,7 +143,10 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 			return e
 		}
 		if !report.OK() {
-			return fmt.Errorf("invalid table %q: %v", name, report.Findings[0])
+			if len(report.Findings) > 0 {
+				return fmt.Errorf("invalid table %q: %v", name, report.Findings[0])
+			}
+			return fmt.Errorf("invalid table %q", name)
 		}
 		t.Digest, e = dbimage.Digest(t.Path, buf)
 		if e != nil {
@@ -179,6 +182,9 @@ func (d *database) imageTables(op string) (map[string]ImageTable, error) {
 	}
 	out := make(map[string]ImageTable, len(c.Tables))
 	for name, t := range d.tables {
+		if t == nil || t.meta == nil {
+			return nil, fmt.Errorf("missing %s metadata for %q", op, name)
+		}
 		m := t.meta
 		// CHECK and FOREIGN KEY rules travel in the declaration and are
 		// compared with VerifyDeclaration before any member is prepared.

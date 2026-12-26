@@ -762,6 +762,10 @@ func (p *Procedure) runBlock(ctx context.Context, values *[8]any, executor sqlfu
 func bindProcedureSlots(order []int, locals []sqlfunc.Value, inputs, bound []any) ([]any, error) {
 	bound = bound[:len(order)]
 	for i, slot := range order {
+		if slot <= 0 || slot > len(locals) {
+			clear(bound)
+			return nil, &wasmFuncError{"42P02", "invalid procedure parameter slot"}
+		}
 		v := locals[slot-1]
 		// VM slots may be reassigned, and USING expressions can occupy
 		// synthetic slots. Only borrow a box if its scalar value still matches.
