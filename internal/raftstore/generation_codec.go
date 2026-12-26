@@ -75,6 +75,12 @@ type generationSeal struct {
 }
 
 func marshalGenerationSeal(seal generationSeal) ([]byte, error) {
+	return appendGenerationSeal(make([]byte, 0, generationSealPayloadBytes), seal)
+}
+
+// appendGenerationSeal appends the canonical fixed-width generationSeal
+// envelope to dst without allocating when cap(dst)-len(dst) >= generationSealPayloadBytes.
+func appendGenerationSeal(dst []byte, seal generationSeal) ([]byte, error) {
 	if err := validateGenerationSealStatic(seal); err != nil {
 		return nil, err
 	}
@@ -82,7 +88,13 @@ func marshalGenerationSeal(seal generationSeal) ([]byte, error) {
 	if seal.bindingDigest != wantBinding {
 		return nil, fmt.Errorf("%w: generation binding digest", ErrInvalid)
 	}
-	result := make([]byte, 0, generationSealPayloadBytes)
+	start := len(dst)
+	if cap(dst)-start < generationSealPayloadBytes {
+		grown := make([]byte, start, start+generationSealPayloadBytes)
+		copy(grown, dst)
+		dst = grown
+	}
+	result := dst
 	result = append(result, generationSealMagic[:]...)
 	result = appendUint16(result, codecVersion)
 	result = appendUint16(result, 0)
@@ -117,8 +129,8 @@ func marshalGenerationSeal(seal generationSeal) ([]byte, error) {
 	result = appendUint64(result, seal.sourceReadyID)
 	result = append(result, seal.bindingDigest[:]...)
 	result = appendUint32(result, 0)
-	if len(result) != generationSealPayloadBytes {
-		return nil, fmt.Errorf("%w: generation seal width %d", ErrInvalid, len(result))
+	if len(result)-start != generationSealPayloadBytes {
+		return nil, fmt.Errorf("%w: generation seal width %d", ErrInvalid, len(result)-start)
 	}
 	return result, nil
 }
@@ -436,18 +448,194 @@ func newRetainedSuffixHash(baseIndex, baseTerm uint64) *retainedSuffixHasher {
 }
 
 func (h *retainedSuffixHasher) add(entry *pb.Entry) {
-	binary.LittleEndian.PutUint32(h.frame[0:4], uint32(entry.GetType()))
-	binary.LittleEndian.PutUint64(h.frame[8:16], entry.GetTerm())
-	binary.LittleEndian.PutUint64(h.frame[16:24], entry.GetIndex())
-	binary.LittleEndian.PutUint64(h.frame[24:32], uint64(len(entry.GetData())))
+	h.addFields(entry.GetType(), entry.GetTerm(), entry.GetIndex(), entry.GetData())
+}
+
+func (h *retainedSuffixHasher) addRetained(entry retainedEntry, data []byte) {
+	h.addFields(entry.entryType, entry.term, entry.index, data)
+}
+
+func (h *retainedSuffixHasher) addFields(entryType pb.EntryType, term, index uint64, data []byte) {
+	binary.LittleEndian.PutUint32(h.frame[0:4], uint32(entryType))
+	binary.LittleEndian.PutUint64(h.frame[8:16], term)
+	binary.LittleEndian.PutUint64(h.frame[16:24], index)
+	binary.LittleEndian.PutUint64(h.frame[24:32], uint64(len(data)))
 	_, _ = h.hash.Write(h.frame[:])
-	_, _ = h.hash.Write(entry.GetData())
+	_, _ = h.hash.Write(data)
 }
 
 func (h *retainedSuffixHasher) finish() [sha256.Size]byte {
 	var result [sha256.Size]byte
 	_ = h.hash.Sum(result[:0])
 	return result
+}
+
+// retainedEntry is a pointer-free descriptor pointing into retainedEntryBatch.data.
+type retainedEntry struct {
+	entryType pb.EntryType
+	term      uint64
+	index     uint64
+	dataOff   uint32
+	dataLen   uint32
+}
+
+// retainedEntryBatch holds retained entries in a noscan descriptor slice and a
+// contiguous byte slab so offline replay and compaction avoid per-entry heap
+// allocations and GC pointer scanning.
+type retainedEntryBatch struct {
+	entries  []retainedEntry
+	data     []byte
+	borrowed bool
+}
+
+func (b *retainedEntryBatch) len() int {
+	if b == nil {
+		return 0
+	}
+	return len(b.entries)
+}
+
+func (b *retainedEntryBatch) reset() {
+	b.entries = b.entries[:0]
+	if b.borrowed {
+		b.data = nil
+		b.borrowed = false
+		return
+	}
+	b.data = b.data[:0]
+}
+
+func (b *retainedEntryBatch) clear() {
+	b.entries = b.entries[:0]
+	if b.borrowed {
+		b.data = nil
+		b.borrowed = false
+		return
+	}
+	clear(b.data[:cap(b.data)])
+	b.data = b.data[:0]
+}
+
+func (b *retainedEntryBatch) dataOf(i int) []byte {
+	entry := b.entries[i]
+	if entry.dataLen == 0 {
+		return nil
+	}
+	off := int(entry.dataOff)
+	end := off + int(entry.dataLen)
+	return b.data[off:end:end]
+}
+
+func (b *retainedEntryBatch) footprint() int64 {
+	return b.footprintFrom(0)
+}
+
+func (b *retainedEntryBatch) footprintFrom(start int) int64 {
+	var total int64
+	for i := start; i < len(b.entries); i++ {
+		total += 32 + int64(b.entries[i].dataLen)
+	}
+	return total
+}
+
+func (b *retainedEntryBatch) truncate(keep int) {
+	b.entries = b.entries[:keep]
+	if keep == 0 {
+		if b.borrowed {
+			b.data = nil
+			b.borrowed = false
+		} else {
+			b.data = b.data[:0]
+		}
+		return
+	}
+	if !b.borrowed {
+		last := b.entries[keep-1]
+		b.data = b.data[:int(last.dataOff)+int(last.dataLen)]
+	}
+}
+
+func (b *retainedEntryBatch) appendRaw(entryType pb.EntryType, term, index uint64, payload []byte) error {
+	if b.borrowed {
+		b.data = nil
+		b.borrowed = false
+	}
+	if len(payload) > math.MaxUint32 || uint64(len(b.data)) > math.MaxUint32-uint64(len(payload)) {
+		return ErrBounds
+	}
+	off := uint32(len(b.data))
+	if len(payload) > 0 {
+		b.data = append(b.data, payload...)
+	}
+	b.entries = append(b.entries, retainedEntry{
+		entryType: entryType,
+		term:      term,
+		index:     index,
+		dataOff:   off,
+		dataLen:   uint32(len(payload)),
+	})
+	return nil
+}
+
+func (b *retainedEntryBatch) entrySemanticallyEqual(i int, right retainedEntry, rightData []byte) bool {
+	left := b.entries[i]
+	return left.entryType == right.entryType &&
+		left.term == right.term &&
+		left.index == right.index &&
+		bytes.Equal(b.dataOf(i), rightData)
+}
+
+// appendRetainedEntryBatch encodes batch directly into dst without allocating
+// when cap(dst)-len(dst) fits the header and entry payloads.
+func appendRetainedEntryBatch(dst []byte, batch *retainedEntryBatch) ([]byte, error) {
+	count := batch.len()
+	if count == 0 || count > MaxReadyEntries {
+		return nil, fmt.Errorf("%w: retained entry count", ErrBounds)
+	}
+	capacity := retainedPayloadHeaderBytes
+	var dataBytes uint64
+	for i := range count {
+		entry := batch.entries[i]
+		if entry.entryType < pb.EntryNormal || entry.entryType > pb.EntryConfChangeV2 ||
+			entry.index == 0 || entry.index == math.MaxUint64 ||
+			entry.term == 0 || entry.term == math.MaxUint64 ||
+			uint64(entry.dataLen) > raftmodel.MaxProposalBytes ||
+			uint64(entry.dataOff) > uint64(len(batch.data)) ||
+			uint64(entry.dataLen) > uint64(len(batch.data))-uint64(entry.dataOff) ||
+			capacity > math.MaxInt-32-int(entry.dataLen) {
+			return nil, fmt.Errorf("%w: retained entry geometry", ErrBounds)
+		}
+		capacity += 32 + int(entry.dataLen)
+		dataBytes += uint64(entry.dataLen)
+	}
+	start := len(dst)
+	if cap(dst)-start < capacity {
+		grown := make([]byte, start+capacity)
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:start+capacity]
+	}
+	out := dst[start:]
+	copy(out[0:8], retainedMagic[:])
+	binary.LittleEndian.PutUint16(out[8:10], codecVersion)
+	binary.LittleEndian.PutUint16(out[10:12], 0)
+	binary.LittleEndian.PutUint32(out[12:16], uint32(count))
+	binary.LittleEndian.PutUint64(out[16:24], dataBytes)
+	off := retainedPayloadHeaderBytes
+	for i := range count {
+		entry := batch.entries[i]
+		data := batch.dataOf(i)
+		binary.LittleEndian.PutUint32(out[off:], uint32(entry.entryType))
+		binary.LittleEndian.PutUint32(out[off+4:], 0)
+		binary.LittleEndian.PutUint64(out[off+8:], entry.term)
+		binary.LittleEndian.PutUint64(out[off+16:], entry.index)
+		binary.LittleEndian.PutUint32(out[off+24:], entry.dataLen)
+		binary.LittleEndian.PutUint32(out[off+28:], 0)
+		off += 32
+		off += copy(out[off:], data)
+	}
+	return dst, nil
 }
 
 func marshalRetainedEntries(entries []*pb.Entry) ([]byte, error) {
@@ -486,6 +674,151 @@ func marshalRetainedEntries(entries []*pb.Entry) ([]byte, error) {
 	return result, nil
 }
 
+func parseRetainedHeader(data []byte, options normalizedOptions) (decoder, uint32, uint64, error) {
+	if len(data) < retainedPayloadHeaderBytes || !bytes.Equal(data[:8], retainedMagic[:]) {
+		return decoder{}, 0, 0, fmt.Errorf("%w: retained payload envelope", ErrCorrupt)
+	}
+	reader := decoder{data: data[8:]}
+	version, err := reader.u16()
+	if err != nil || version != codecVersion {
+		return decoder{}, 0, 0, fmt.Errorf("%w: retained payload version", ErrCorrupt)
+	}
+	flags, err := reader.u16()
+	if err != nil || flags != 0 {
+		return decoder{}, 0, 0, fmt.Errorf("%w: retained payload flags", ErrCorrupt)
+	}
+	count, err := reader.u32()
+	if err != nil || count == 0 || count > MaxReadyEntries || uint64(count) > options.maxEntries {
+		return decoder{}, 0, 0, fmt.Errorf("%w: retained entry count", ErrCorrupt)
+	}
+	wantDataBytes, err := reader.u64()
+	if err != nil || wantDataBytes > uint64(options.maxLiveBytes) ||
+		uint64(count) > uint64(len(data)-retainedPayloadHeaderBytes)/32 ||
+		wantDataBytes > uint64(len(data)-retainedPayloadHeaderBytes)-uint64(count)*32 {
+		return decoder{}, 0, 0, fmt.Errorf("%w: retained payload geometry", ErrCorrupt)
+	}
+	return reader, count, wantDataBytes, nil
+}
+
+func readRetainedEntry(
+	reader *decoder,
+	options normalizedOptions,
+	dataBytes uint64,
+) (pb.EntryType, uint64, uint64, []byte, error) {
+	entryType, decodeErr := reader.u32()
+	if decodeErr != nil {
+		return 0, 0, 0, nil, decodeErr
+	}
+	reservedType, decodeErr := reader.u32()
+	if decodeErr != nil || reservedType != 0 || entryType > uint32(pb.EntryConfChangeV2) {
+		return 0, 0, 0, nil, fmt.Errorf("%w: retained entry type", ErrCorrupt)
+	}
+	term, decodeErr := reader.u64()
+	if decodeErr != nil {
+		return 0, 0, 0, nil, decodeErr
+	}
+	index, decodeErr := reader.u64()
+	if decodeErr != nil {
+		return 0, 0, 0, nil, decodeErr
+	}
+	length, decodeErr := reader.u32()
+	if decodeErr != nil || length > raftmodel.MaxProposalBytes ||
+		dataBytes > uint64(options.maxLiveBytes)-uint64(length) {
+		return 0, 0, 0, nil, fmt.Errorf("%w: retained entry bytes", ErrCorrupt)
+	}
+	reservedEntry, decodeErr := reader.u32()
+	if decodeErr != nil || reservedEntry != 0 {
+		return 0, 0, 0, nil, fmt.Errorf("%w: retained entry reserved", ErrCorrupt)
+	}
+	payload, decodeErr := reader.take(int(length))
+	if decodeErr != nil {
+		return 0, 0, 0, nil, decodeErr
+	}
+	return pb.EntryType(entryType), term, index, payload, nil
+}
+
+// unmarshalRetainedEntryBatchInto decodes retained entries into dst without
+// allocating entry pointer or entrySlab slices. When detach is false, dst.data
+// aliases data and no payload bytes are copied.
+func unmarshalRetainedEntryBatchInto(
+	dst *retainedEntryBatch,
+	data []byte,
+	options normalizedOptions,
+	detach bool,
+) error {
+	dst.reset()
+	reader, count, wantDataBytes, err := parseRetainedHeader(data, options)
+	if err != nil {
+		return err
+	}
+	n := int(count)
+	if cap(dst.entries) < n {
+		dst.entries = make([]retainedEntry, n)
+	} else {
+		dst.entries = dst.entries[:n]
+	}
+	if detach {
+		dst.borrowed = false
+		if wantDataBytes > 0 {
+			if cap(dst.data) < int(wantDataBytes) {
+				dst.data = make([]byte, int(wantDataBytes))
+			} else {
+				dst.data = dst.data[:int(wantDataBytes)]
+			}
+		} else {
+			dst.data = dst.data[:0]
+		}
+	} else {
+		dst.data = data
+		dst.borrowed = true
+	}
+	var dataBytes uint64
+	arenaOff := 0
+	for position := range n {
+		payloadOff := 8 + reader.offset + 32
+		entryType, term, index, payload, decodeErr := readRetainedEntry(&reader, options, dataBytes)
+		if decodeErr != nil {
+			dst.reset()
+			return decodeErr
+		}
+		var dataOff uint32
+		if detach {
+			if len(payload) > 0 {
+				if arenaOff+len(payload) > len(dst.data) || arenaOff > math.MaxUint32 {
+					dst.reset()
+					return fmt.Errorf("%w: retained data length", ErrCorrupt)
+				}
+				dataOff = uint32(arenaOff)
+				copied := copy(dst.data[arenaOff:arenaOff+len(payload)], payload)
+				arenaOff += copied
+			}
+		} else if len(payload) > 0 {
+			if payloadOff < 0 || payloadOff > math.MaxUint32 {
+				dst.reset()
+				return fmt.Errorf("%w: retained payload offset", ErrCorrupt)
+			}
+			dataOff = uint32(payloadOff)
+		}
+		dst.entries[position] = retainedEntry{
+			entryType: entryType,
+			term:      term,
+			index:     index,
+			dataOff:   dataOff,
+			dataLen:   uint32(len(payload)),
+		}
+		dataBytes += uint64(len(payload))
+	}
+	if err := reader.done(); err != nil {
+		dst.reset()
+		return err
+	}
+	if dataBytes != wantDataBytes {
+		dst.reset()
+		return fmt.Errorf("%w: retained data length", ErrCorrupt)
+	}
+	return nil
+}
+
 func unmarshalRetainedEntries(data []byte, options normalizedOptions) ([]*pb.Entry, error) {
 	return unmarshalRetainedEntriesMode(data, options, true)
 }
@@ -502,27 +835,9 @@ func unmarshalRetainedEntriesMode(
 	options normalizedOptions,
 	detach bool,
 ) ([]*pb.Entry, error) {
-	if len(data) < retainedPayloadHeaderBytes || !bytes.Equal(data[:8], retainedMagic[:]) {
-		return nil, fmt.Errorf("%w: retained payload envelope", ErrCorrupt)
-	}
-	reader := decoder{data: data[8:]}
-	version, err := reader.u16()
-	if err != nil || version != codecVersion {
-		return nil, fmt.Errorf("%w: retained payload version", ErrCorrupt)
-	}
-	flags, err := reader.u16()
-	if err != nil || flags != 0 {
-		return nil, fmt.Errorf("%w: retained payload flags", ErrCorrupt)
-	}
-	count, err := reader.u32()
-	if err != nil || count == 0 || count > MaxReadyEntries || uint64(count) > options.maxEntries {
-		return nil, fmt.Errorf("%w: retained entry count", ErrCorrupt)
-	}
-	wantDataBytes, err := reader.u64()
-	if err != nil || wantDataBytes > uint64(options.maxLiveBytes) ||
-		uint64(count) > uint64(len(data)-retainedPayloadHeaderBytes)/32 ||
-		wantDataBytes > uint64(len(data)-retainedPayloadHeaderBytes)-uint64(count)*32 {
-		return nil, fmt.Errorf("%w: retained payload geometry", ErrCorrupt)
+	reader, count, wantDataBytes, err := parseRetainedHeader(data, options)
+	if err != nil {
+		return nil, err
 	}
 	slabs := make([]entrySlab, int(count))
 	var payloadArena []byte
@@ -533,37 +848,12 @@ func unmarshalRetainedEntriesMode(
 	var dataBytes uint64
 	arenaOff := 0
 	for position := range entries {
-		entryType, decodeErr := reader.u32()
-		if decodeErr != nil {
-			return nil, decodeErr
-		}
-		reservedType, decodeErr := reader.u32()
-		if decodeErr != nil || reservedType != 0 || entryType > uint32(pb.EntryConfChangeV2) {
-			return nil, fmt.Errorf("%w: retained entry type", ErrCorrupt)
-		}
-		term, decodeErr := reader.u64()
-		if decodeErr != nil {
-			return nil, decodeErr
-		}
-		index, decodeErr := reader.u64()
-		if decodeErr != nil {
-			return nil, decodeErr
-		}
-		length, decodeErr := reader.u32()
-		if decodeErr != nil || length > raftmodel.MaxProposalBytes ||
-			dataBytes > uint64(options.maxLiveBytes)-uint64(length) {
-			return nil, fmt.Errorf("%w: retained entry bytes", ErrCorrupt)
-		}
-		reservedEntry, decodeErr := reader.u32()
-		if decodeErr != nil || reservedEntry != 0 {
-			return nil, fmt.Errorf("%w: retained entry reserved", ErrCorrupt)
-		}
-		payload, decodeErr := reader.take(int(length))
+		entryType, term, index, payload, decodeErr := readRetainedEntry(&reader, options, dataBytes)
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
 		slab := &slabs[position]
-		slab.entryType = pb.EntryType(entryType)
+		slab.entryType = entryType
 		slab.term = term
 		slab.index = index
 		slab.entry.Type = &slab.entryType
@@ -582,7 +872,7 @@ func unmarshalRetainedEntriesMode(
 			slab.entry.Data = payload
 		}
 		entries[position] = &slab.entry
-		dataBytes += uint64(length)
+		dataBytes += uint64(len(payload))
 	}
 	if err := reader.done(); err != nil {
 		return nil, err
