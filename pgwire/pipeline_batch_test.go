@@ -587,6 +587,17 @@ func TestPipelineWriteBatchCoalesceAndMidBatchAbort(t *testing.T) {
 	if execMis.wbBegins != 0 {
 		t.Fatalf("portal mismatch should decline write batch, got begins=%d", execMis.wbBegins)
 	}
+
+	// Output-limit exit mid-batch must abort active write batch and report it.
+	sc.Reset()
+	execLim := &mockWriteBatchExecutor{}
+	_, resLim, err := ExecutePipelinedBatchInto(dst[:0], in, execLim, &sc, PipelineBatchLimits{MaxOutputBytes: 4})
+	if !errors.Is(err, ErrPipelineOutputLimit) {
+		t.Fatalf("limit err = %v, want ErrPipelineOutputLimit", err)
+	}
+	if execLim.wbBegins != 1 || execLim.wbCommits != 0 || execLim.wbAborts != 1 || resLim.WriteBatchesAborted != 1 {
+		t.Fatalf("limit abort stats/result: exec=(%d,%d,%d) res=%+v", execLim.wbBegins, execLim.wbCommits, execLim.wbAborts, resLim)
+	}
 }
 
 func BenchmarkPipelineBatchExecute(b *testing.B) {

@@ -595,6 +595,21 @@ func drainInlineFrames(sess *session, data, out []byte) ([]byte, int) {
 	return out, pos
 }
 
+func (sh *reactorShard) tryReadConnNonblock(rc *reactorConn, rxBuf []byte) (data []byte, ok bool, closed bool) {
+	if rc == nil || rc.armed != reactorArmRead || (rc.rxRing != nil && !rc.rxRing.IsEmpty()) {
+		return nil, false, false
+	}
+	rn, rerr := unix.Read(rc.fd, rxBuf)
+	if rn > 0 {
+		sh.growRxBufIfFull(rn)
+		return rxBuf[:rn], true, false
+	}
+	if rn == 0 || (rerr != unix.EAGAIN && rerr != unix.EWOULDBLOCK && rerr != unix.EINTR) {
+		return nil, false, true
+	}
+	return nil, false, false
+}
+
 func (sh *reactorShard) tryFastReadSpin() (rc *reactorConn, data []byte, ok bool, closed bool) {
 	n := sh.connCount
 	solo := n == 1 && sh.pool.activeConns.Load() <= reactorSoloMaxConns
@@ -619,24 +634,12 @@ func (sh *reactorShard) tryFastReadSpin() (rc *reactorConn, data []byte, ok bool
 				return rc1, nil, false, true
 			}
 		}
-		if rc0 != nil && rc0.armed == reactorArmRead && (rc0.rxRing == nil || rc0.rxRing.IsEmpty()) {
-			rn, rerr := unix.Read(rc0.fd, rxBuf)
-			if rn > 0 {
-				sh.growRxBufIfFull(rn)
-				return rc0, rxBuf[:rn], true, false
-			}
-			if rn == 0 || (rerr != unix.EAGAIN && rerr != unix.EWOULDBLOCK && rerr != unix.EINTR) {
-				return rc0, nil, false, true
-			}
+		if d, got, eof := sh.tryReadConnNonblock(rc0, rxBuf); got || eof {
+			return rc0, d, got, eof
 		}
-		if n == 2 && rc1 != nil && rc1.armed == reactorArmRead && (rc1.rxRing == nil || rc1.rxRing.IsEmpty()) {
-			rn, rerr := unix.Read(rc1.fd, rxBuf)
-			if rn > 0 {
-				sh.growRxBufIfFull(rn)
-				return rc1, rxBuf[:rn], true, false
-			}
-			if rn == 0 || (rerr != unix.EAGAIN && rerr != unix.EWOULDBLOCK && rerr != unix.EINTR) {
-				return rc1, nil, false, true
+		if n == 2 {
+			if d, got, eof := sh.tryReadConnNonblock(rc1, rxBuf); got || eof {
+				return rc1, d, got, eof
 			}
 		}
 	}
@@ -807,6 +810,50 @@ func (sh *reactorShard) handleRead(rc *reactorConn) bool {
 	return sh.processReadData(rc, data)
 }
 
+func (rc *reactorConn) bufferUnread(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	if rc.rxRing == nil {
+		rc.rxRing = new(reactorRing)
+	}
+	rc.rxRing.Write(data)
+}
+
+func (rc *reactorConn) bufferPendingWrite(data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	if rc.txRing == nil {
+		rc.txRing = new(reactorRing)
+	}
+	rc.txRing.Write(data)
+}
+
+func (rc *reactorConn) resetIdleDeadline() {
+	if rc.sess.idleSessionTimeout > 0 {
+		rc.idleDeadlineNS = time.Now().Add(rc.sess.idleSessionTimeout).UnixNano()
+	} else {
+		rc.idleDeadlineNS = 0
+	}
+}
+
+func (rc *reactorConn) isCleanIdle(sh *reactorShard) bool {
+	sess := rc.sess
+	return sess.transactionStatus() == statusIdle &&
+		!sess.failed &&
+		!sess.terminated &&
+		len(sess.directPending) == 0 &&
+		sess.w.buffered() == 0 &&
+		sess.r.buffered() == 0 &&
+		(rc.rxRing == nil || rc.rxRing.IsEmpty()) &&
+		(rc.txRing == nil || rc.txRing.IsEmpty()) &&
+		sess.notifyListenCount == 0 &&
+		!sess.notifyPending.Load() &&
+		!rc.closed.Load() &&
+		!sh.pool.closed.Load()
+}
+
 func (sh *reactorShard) processReadData(rc *reactorConn, data []byte) bool {
 	if rc.sess.idleSessionTimeout > 0 {
 		rc.idleDeadlineNS = time.Now().Add(rc.sess.idleSessionTimeout).UnixNano()
@@ -828,16 +875,8 @@ func (sh *reactorShard) processReadData(rc *reactorConn, data []byte) bool {
 			return false
 		}
 		if wn < len(out) {
-			if rc.txRing == nil {
-				rc.txRing = new(reactorRing)
-			}
-			rc.txRing.Write(out[wn:])
-			if pos < len(data) {
-				if rc.rxRing == nil {
-					rc.rxRing = new(reactorRing)
-				}
-				rc.rxRing.Write(data[pos:])
-			}
+			rc.bufferPendingWrite(out[wn:])
+			rc.bufferUnread(data[pos:])
 			sh.setConnWrite(rc)
 			return false
 		}
@@ -853,12 +892,7 @@ func (sh *reactorShard) processReadData(rc *reactorConn, data []byte) bool {
 	// from kqueue/epoll before spawning the unpinned Go worker so reactor and
 	// worker never touch the same fd concurrently.
 	sh.detachConn(rc)
-	if pos < len(data) {
-		if rc.rxRing == nil {
-			rc.rxRing = new(reactorRing)
-		}
-		rc.rxRing.Write(data[pos:])
-	}
+	rc.bufferUnread(data[pos:])
 	go sh.runWorker(rc, nil, false)
 	return false
 }
@@ -887,16 +921,10 @@ func tryStickyReadInline(rc *reactorConn, sess *session, data []byte) (toReactor
 		return false, false, true
 	}
 	if wn < len(out) {
-		if rc.txRing == nil {
-			rc.txRing = new(reactorRing)
-		}
-		rc.txRing.Write(out[wn:])
+		rc.bufferPendingWrite(out[wn:])
 	}
 	if pos < len(data) {
-		if rc.rxRing == nil {
-			rc.rxRing = new(reactorRing)
-		}
-		rc.rxRing.Write(data[pos:])
+		rc.bufferUnread(data[pos:])
 		if rc.txRing == nil || rc.txRing.IsEmpty() {
 			return false, true, true
 		}
@@ -922,17 +950,7 @@ func (s *session) tryInlineDML(data []byte, rc *reactorConn) (consumed int, hand
 //   - stayInline == true:  session remains clean and idle; loop in stickyWaitOrInline.
 //   - stayInline == false: continue on this worker via runOneReactorTurn.
 func (sh *reactorShard) trySimpleQueryDirect(rc *reactorConn, sess *session, data []byte) (stayInline, handled, alive bool) {
-	if sess.binaryMode ||
-		sess.transactionStatus() != statusIdle ||
-		sess.failed ||
-		sess.terminated ||
-		len(sess.directPending) != 0 ||
-		sess.w.buffered() != 0 ||
-		sess.r.buffered() != 0 ||
-		(rc.rxRing != nil && !rc.rxRing.IsEmpty()) ||
-		(rc.txRing != nil && !rc.txRing.IsEmpty()) ||
-		sess.notifyListenCount != 0 ||
-		sess.notifyPending.Load() {
+	if sess.binaryMode || !rc.isCleanIdle(sh) {
 		return false, false, true
 	}
 	if len(data) < 6 || data[0] != msgQuery {
@@ -973,23 +991,8 @@ func (sh *reactorShard) trySimpleQueryDirect(rc *reactorConn, sess *session, dat
 		sess.endErr = sess.endTimedOutTransaction()
 		return false, true, false
 	}
-	if sess.transactionStatus() == statusIdle &&
-		!sess.failed &&
-		!sess.terminated &&
-		len(sess.directPending) == 0 &&
-		sess.w.buffered() == 0 &&
-		sess.r.buffered() == 0 &&
-		(rc.rxRing == nil || rc.rxRing.IsEmpty()) &&
-		(rc.txRing == nil || rc.txRing.IsEmpty()) &&
-		sess.notifyListenCount == 0 &&
-		!sess.notifyPending.Load() &&
-		!rc.closed.Load() &&
-		!sh.pool.closed.Load() {
-		if sess.idleSessionTimeout > 0 {
-			rc.idleDeadlineNS = time.Now().Add(sess.idleSessionTimeout).UnixNano()
-		} else {
-			rc.idleDeadlineNS = 0
-		}
+	if rc.isCleanIdle(sh) {
+		rc.resetIdleDeadline()
 		return true, true, true
 	}
 	return false, true, true
@@ -1091,10 +1094,7 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 					didDML = true
 					continue
 				}
-				if rc.rxRing == nil {
-					rc.rxRing = new(reactorRing)
-				}
-				rc.rxRing.Write(data[consumed:])
+				rc.bufferUnread(data[consumed:])
 				return false, true, false
 			}
 			// If DML declined (e.g. a connection switched from writes back to
@@ -1121,10 +1121,7 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 			}
 		}
 		keep := !didDML && (data[0] == msgParse || data[0] == msgDescribe || data[0] == msgClose)
-		if rc.rxRing == nil {
-			rc.rxRing = new(reactorRing)
-		}
-		rc.rxRing.Write(data)
+		rc.bufferUnread(data)
 		return false, true, keep
 	}
 }
@@ -1136,12 +1133,7 @@ func (sh *reactorShard) runWorker(rc *reactorConn, initial []byte, expired bool)
 		rc.finalize()
 		return
 	}
-	if len(initial) > 0 {
-		if rc.rxRing == nil {
-			rc.rxRing = new(reactorRing)
-		}
-		rc.rxRing.Write(initial)
-	}
+	rc.bufferUnread(initial)
 	missStreak := 0
 	for {
 		if rc.closed.Load() || sh.pool.closed.Load() {
@@ -1153,24 +1145,8 @@ func (sh *reactorShard) runWorker(rc *reactorConn, initial []byte, expired bool)
 			return
 		}
 		// Return to the reactor pool once clean and idle with empty buffers.
-		txStatus := sess.transactionStatus()
-		if txStatus == statusIdle &&
-			!sess.failed &&
-			!sess.terminated &&
-			len(sess.directPending) == 0 &&
-			sess.w.buffered() == 0 &&
-			sess.r.buffered() == 0 &&
-			(rc.rxRing == nil || rc.rxRing.IsEmpty()) &&
-			(rc.txRing == nil || rc.txRing.IsEmpty()) &&
-			sess.notifyListenCount == 0 &&
-			!sess.notifyPending.Load() &&
-			!rc.closed.Load() &&
-			!sh.pool.closed.Load() {
-			if sess.idleSessionTimeout > 0 {
-				rc.idleDeadlineNS = time.Now().Add(sess.idleSessionTimeout).UnixNano()
-			} else {
-				rc.idleDeadlineNS = 0
-			}
+		if rc.isCleanIdle(sh) {
+			rc.resetIdleDeadline()
 			probeInline := missStreak == 0 || missStreak%reactorStickyRecheck == 0
 			toReactor, alive, keepProbe := sh.stickyWaitOrInline(rc, sess, probeInline)
 			if !alive {
@@ -1242,6 +1218,8 @@ func (rc *reactorConn) finalize() {
 			rc.fdClosed = true
 		}
 		rc.closeMu.Unlock()
+		rc.rxRing = nil
+		rc.txRing = nil
 		if rc.sess != nil {
 			if rc.shard != nil && rc.shard.pool != nil {
 				rc.shard.pool.activeConns.Add(-1)

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -64,10 +65,15 @@ type directExecWork struct {
 	userName string
 }
 
+type directCachedStmt struct {
+	key  string
+	stmt BackendStatement
+}
+
 type directPooledSession struct {
-	sess  BackendSession
-	cache map[string]BackendStatement
-	order []string
+	sess    BackendSession
+	cache   bytemap.Table[uint32]
+	entries []directCachedStmt
 
 	// Long-lived worker state for pipelined autocommit writes. At most one
 	// job is in flight per pooled session at any time (guarded by directPool).
@@ -173,13 +179,12 @@ func (p *directPooledSession) workerLoop() {
 }
 
 func (p *directPooledSession) getOrPrepare(ctx context.Context, text string) (st BackendStatement, cached bool, err error) {
-	if p.cache != nil {
-		if existing, ok := p.cache[text]; ok {
-			if reuser, ok := existing.(BackendStatementParseReuser); ok && reuser.ReusableForParse() {
-				return existing, true, nil
-			}
-			p.evict(text)
+	if idx, ok := p.cache.GetString(text); ok {
+		existing := p.entries[idx].stmt
+		if reuser, ok := existing.(BackendStatementParseReuser); ok && reuser.ReusableForParse() {
+			return existing, true, nil
 		}
+		p.evict(text)
 	}
 	st, err = p.sess.Prepare(ctx, text)
 	if err != nil {
@@ -192,42 +197,38 @@ func (p *directPooledSession) getOrPrepare(ctx context.Context, text string) (st
 	return st, false, nil
 }
 
+func (p *directPooledSession) reindexEntriesFrom(start int) {
+	for i := start; i < len(p.entries); i++ {
+		p.cache.PutString(p.entries[i].key, uint32(i))
+	}
+}
+
+func (p *directPooledSession) removeEntryAt(idx int) {
+	old := p.entries[idx]
+	if old.stmt != nil {
+		_ = old.stmt.Close()
+	}
+	p.cache.DeleteString(old.key)
+	copy(p.entries[idx:], p.entries[idx+1:])
+	p.entries[len(p.entries)-1] = directCachedStmt{}
+	p.entries = p.entries[:len(p.entries)-1]
+	p.reindexEntriesFrom(idx)
+}
+
 func (p *directPooledSession) store(text string, st BackendStatement) {
-	if p.cache == nil {
-		p.cache = make(map[string]BackendStatement, 8)
+	if idx, exists := p.cache.GetString(text); exists {
+		p.removeEntryAt(int(idx))
 	}
-	if _, exists := p.cache[text]; exists {
-		p.evict(text)
+	for len(p.entries) >= directPreparedCacheMaxEntries {
+		p.removeEntryAt(0)
 	}
-	for len(p.order) >= directPreparedCacheMaxEntries && len(p.order) > 0 {
-		victim := p.order[0]
-		copy(p.order, p.order[1:])
-		p.order[len(p.order)-1] = ""
-		p.order = p.order[:len(p.order)-1]
-		if old, ok := p.cache[victim]; ok {
-			_ = old.Close()
-			delete(p.cache, victim)
-		}
-	}
-	p.cache[text] = st
-	p.order = append(p.order, text)
+	p.cache.PutString(text, uint32(len(p.entries)))
+	p.entries = append(p.entries, directCachedStmt{key: text, stmt: st})
 }
 
 func (p *directPooledSession) evict(text string) {
-	if p.cache == nil {
-		return
-	}
-	if old, ok := p.cache[text]; ok {
-		_ = old.Close()
-		delete(p.cache, text)
-		for i, k := range p.order {
-			if k == text {
-				copy(p.order[i:], p.order[i+1:])
-				p.order[len(p.order)-1] = ""
-				p.order = p.order[:len(p.order)-1]
-				break
-			}
-		}
+	if idx, ok := p.cache.GetString(text); ok {
+		p.removeEntryAt(int(idx))
 	}
 }
 
@@ -235,12 +236,14 @@ func (p *directPooledSession) clearCache() {
 	if p == nil {
 		return
 	}
-	for k, st := range p.cache {
-		_ = st.Close()
-		delete(p.cache, k)
+	for i := range p.entries {
+		if p.entries[i].stmt != nil {
+			_ = p.entries[i].stmt.Close()
+		}
 	}
-	clear(p.order)
-	p.order = p.order[:0]
+	p.cache.Reset()
+	clear(p.entries)
+	p.entries = p.entries[:0]
 }
 
 func (p *directPooledSession) close() error {
@@ -255,8 +258,8 @@ func (p *directPooledSession) close() error {
 		p.workerDone = nil
 	}
 	p.clearCache()
-	p.cache = nil
-	p.order = nil
+	_ = p.cache.Close()
+	p.entries = nil
 	p.detachedArgs = nil
 	p.detachedSlots = nil
 	p.detachedBuf = nil
@@ -2478,6 +2481,7 @@ func (s *session) discardAll() {
 			delete(s.statements, name)
 		}
 	}
+	s.dropParked()
 	s.clearSimpleCache()
 	s.statementBytes = 0
 	s.statementBindBytes = 0
