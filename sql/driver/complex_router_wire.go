@@ -131,6 +131,49 @@ type resolvedComplexArgs struct {
 	offset     int
 }
 
+func appendComplexCanonicalIntNumber(dst []byte, s string) ([]byte, bool) {
+	if s == "" {
+		return dst, false
+	}
+	i := 0
+	if s[0] == '-' {
+		if len(s) == 1 || s[1] == '0' {
+			return dst, false
+		}
+		i = 1
+	} else if len(s) > 1 && s[0] == '0' {
+		return dst, false
+	}
+	for ; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return dst, false
+		}
+	}
+	if len(s) > cap(dst)-len(dst) {
+		return dst, false
+	}
+	return append(dst, s...), true
+}
+
+func parseComplexNonNegInt(s string) (int, bool) {
+	if s == "" || (len(s) > 1 && s[0] == '0') {
+		return 0, false
+	}
+	var v int
+	for i := range len(s) {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		d := int(c - '0')
+		if v > (math.MaxInt-d)/10 {
+			return 0, false
+		}
+		v = v*10 + d
+	}
+	return v, true
+}
+
 func appendComplexKeyPartArg(dst []byte, v any) ([]byte, bool) {
 	switch x := v.(type) {
 	case int:
@@ -168,6 +211,13 @@ func appendComplexKeyPartArg(dst []byte, v any) ([]byte, bool) {
 		return strconv.AppendUint(dst, uint64(x), 10), true
 	case uint64:
 		return strconv.AppendUint(dst, x, 10), true
+	case query.Number:
+		return appendComplexCanonicalIntNumber(dst, string(x))
+	case *query.Number:
+		if x == nil {
+			return dst, false
+		}
+		return appendComplexCanonicalIntNumber(dst, string(*x))
 	case string:
 		if len(x) > cap(dst)-len(dst) {
 			return dst, false
@@ -230,6 +280,13 @@ func asComplexNonNegInt(v any) (int, bool) {
 		return int(x), uint64(x) <= math.MaxInt
 	case uint64:
 		return int(x), x <= math.MaxInt
+	case query.Number:
+		return parseComplexNonNegInt(string(x))
+	case *query.Number:
+		if x == nil {
+			return 0, false
+		}
+		return parseComplexNonNegInt(string(*x))
 	default:
 		return 0, false
 	}
