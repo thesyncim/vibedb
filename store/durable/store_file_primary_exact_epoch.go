@@ -620,7 +620,7 @@ func (c *Table) resolvePrimaryExactState(
 	structural map[storeio.BucketID]*structuralBucketContribution,
 	pending *primaryExactPrepared,
 ) (
-	byIndex []map[string]map[uint32]uint64,
+	byIndex []primaryExactTermSet,
 	live map[uint32]uint64,
 	err error,
 ) {
@@ -696,10 +696,10 @@ func (c *Table) resolvePrimaryExactState(
 	// newest-wins set/delete semantics, then the fresh derivations. The base
 	// walks every spanned leaf in order; stripe pieces of one term merge in
 	// the map through the same |= a bulk derivation uses.
-	byIndex = make([]map[string]map[uint32]uint64, len(epoch.exact))
+	byIndex = make([]primaryExactTermSet, len(epoch.exact))
 	for indexID := range epoch.exact {
-		terms := make(map[string]map[uint32]uint64)
-		byIndex[indexID] = terms
+		terms := &byIndex[indexID]
+		*terms = newPrimaryExactTermSet()
 		for leafAt := range epoch.exact[indexID].leaves {
 			it := epoch.exact[indexID].leaves[leafAt].view.Ordered()
 			for {
@@ -707,9 +707,7 @@ func (c *Table) resolvePrimaryExactState(
 				if !ok {
 					break
 				}
-				tiles := terms[string(key)]
-				wasNil := tiles == nil
-				emitted := false
+				termID := -1
 				mi := match.MaskIterator()
 				for {
 					tileID, mask, more := mi.Next()
@@ -728,14 +726,10 @@ func (c *Table) resolvePrimaryExactState(
 						// term absolutely, so the base posting is void.
 						continue
 					}
-					if tiles == nil {
-						tiles = make(map[uint32]uint64)
+					if termID < 0 {
+						termID = terms.getOrAdd(key)
 					}
-					tiles[tileID] |= mask.Bits
-					emitted = true
-				}
-				if emitted && wasNil {
-					terms[string(key)] = tiles
+					terms.terms[termID].orTile(tileID, mask.Bits)
 				}
 			}
 		}
@@ -744,9 +738,9 @@ func (c *Table) resolvePrimaryExactState(
 		pending != nil && pending.termRecordsAdded != 0 {
 		for i := range epoch.termEntryN {
 			entry := epoch.termEntries.at(uint32(i + 1))
-			terms := byIndex[entry.indexID]
+			terms := &byIndex[entry.indexID]
 			termBytes := epoch.termBytesFor(entry)
-			var ownedTerm string
+			termID := -1
 			for id := entry.newest.Load(); id != primaryExactNilIdx; {
 				posting := epoch.postings.at(id)
 				record := epoch.recordAt(pendingPostingHead(epoch, pending, id), atGen)
@@ -758,42 +752,35 @@ func (c *Table) resolvePrimaryExactState(
 				if record.gen < rebaseFloorAt(posting.tileID) {
 					bits = 0 // pre-rebase record: superseded slot assignment
 				}
-				tiles := terms[string(termBytes)]
+				if termID < 0 {
+					if existing, ok := terms.get(termBytes); ok {
+						termID = existing
+					}
+				}
 				if bits == 0 {
-					if tiles != nil {
-						delete(tiles, posting.tileID)
-						if len(tiles) == 0 {
-							delete(terms, string(termBytes))
-						}
+					if termID >= 0 {
+						terms.terms[termID].delete(posting.tileID)
 					}
 					continue
 				}
-				if tiles == nil {
-					tiles = make(map[uint32]uint64)
-					if ownedTerm == "" && len(termBytes) != 0 {
-						ownedTerm = string(termBytes)
-					}
-					terms[ownedTerm] = tiles
+				if termID < 0 {
+					termID = terms.getOrAdd(termBytes)
 				}
-				tiles[posting.tileID] = bits
+				terms.terms[termID].set(posting.tileID, bits)
 			}
 		}
 	}
 	applyTermOverride := func(bucket storeio.BucketID, contribution []exactBucketIndexContribution) {
 		for indexID := range contribution {
-			terms := byIndex[indexID]
+			terms := &byIndex[indexID]
 			contrib := &contribution[indexID]
 			for termID := range contrib.masks {
 				masks := contrib.masks[termID]
 				termBytes := contrib.termBytes(uint16(termID))
-				tiles, ok := terms[string(termBytes)]
-				if !ok {
-					tiles = make(map[uint32]uint64, 1)
-					terms[string(termBytes)] = tiles
-				}
+				id := terms.getOrAdd(termBytes)
 				for quadrant := uint32(0); quadrant < 4; quadrant++ {
 					if masks[quadrant] != 0 {
-						tiles[uint32(bucket)<<2|quadrant] |= masks[quadrant]
+						terms.terms[id].orTile(uint32(bucket)<<2|quadrant, masks[quadrant])
 					}
 				}
 			}
@@ -804,13 +791,6 @@ func (c *Table) resolvePrimaryExactState(
 	}
 	for bucket, contribution := range structural {
 		applyTermOverride(bucket, contribution.byIndex)
-	}
-	for indexID := range byIndex {
-		for term, tiles := range byIndex[indexID] {
-			if len(tiles) == 0 {
-				delete(byIndex[indexID], term)
-			}
-		}
 	}
 	return byIndex, live, nil
 }
@@ -859,7 +839,7 @@ func (c *Table) prepareFoldedPrimaryExactOf(
 	fresh.baseGen = baseGen
 	for indexID := range byIndex {
 		leaves, encErr := c.encodePrimaryExactLeavesWords(
-			byIndex[indexID], live, fresh.live,
+			&byIndex[indexID], live, fresh.live,
 		)
 		if encErr != nil {
 			return primaryExactPrepared{}, encErr

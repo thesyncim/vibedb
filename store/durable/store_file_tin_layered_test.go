@@ -199,7 +199,7 @@ func assertLayeredDurableParity(t *testing.T, c *Table, snap *Snapshot, label st
 	var scratch tin.SealedReadScratch
 	var ts tin.TextScratch
 	for _, p := range paths {
-		freshIx := fresh.indexes[p.name]
+		freshIx := fresh.indexAt(p.name)
 		handle, err := snap.TinBuildForPath(p.path)
 		if err != nil {
 			t.Fatal(err)

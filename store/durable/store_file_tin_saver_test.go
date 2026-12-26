@@ -138,7 +138,7 @@ func freshTinSearchKeys(t *testing.T, c *Table, query string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ix := build.indexes["body_tin"]
+	ix := build.indexAt("body_tin")
 	q, err := ix.ParseTINQL(query)
 	if err != nil {
 		t.Fatal(err)
@@ -323,10 +323,10 @@ func TestDurableTinSidecarSkipsNoLeafChangeGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	build := c.tinBuilds[snap.Generation()]
-	if build == nil || !build.sharesBase || build.readers["body_tin"] == nil {
+	if build == nil || !build.sharesBase || build.readerAt("body_tin") == nil {
 		t.Fatalf("expected a no-leaf-change share of the sidecar build, got %+v", build)
 	}
-	if build.indexes["body_tin"] != nil {
+	if build.indexAt("body_tin") != nil {
 		t.Fatal("no-leaf-change generation hydrated postings")
 	}
 	noChangeGeneration := snap.Generation()

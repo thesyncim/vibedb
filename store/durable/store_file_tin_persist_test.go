@@ -290,11 +290,11 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 	if !ok || build == nil {
 		t.Fatal("expected cached tinSnapshotBuild for reopened generation")
 	}
-	if build.readers["body_tin"] == nil {
+	if build.readerAt("body_tin") == nil {
 		t.Fatal("expected streaming SealedReader to be populated")
 	}
-	if build.indexes["body_tin"] != nil {
-		t.Fatal("expected zero heap hydration (build.indexes[body_tin] == nil) after streaming queries")
+	if build.indexAt("body_tin") != nil {
+		t.Fatal("expected zero heap hydration (build.indexAt(body_tin) == nil) after streaming queries")
 	}
 	if open, _, _, _ := tinBaseFileStats(docs2); open != 1 {
 		t.Fatalf("%d open base files while the table is open, want the sidecar", open)
@@ -328,7 +328,7 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 		streamed = append(streamed, served{q: q, ids: ids, st: st})
 	}
 	build.materializeMu.Lock()
-	hydrated := build.indexes["body_tin"] != nil
+	hydrated := build.indexAt("body_tin") != nil
 	build.materializeMu.Unlock()
 	if hydrated {
 		t.Fatal("expected zero heap hydration after every operator family through TinSearch and TinBuild")
@@ -453,7 +453,7 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if baseBuild.indexes["body_tin"] != nil {
+	if baseBuild.indexAt("body_tin") != nil {
 		t.Fatal("expected unhydrated sidecar baseBuild")
 	}
 	derived, inc, err := buildTinSnapshotIncremental(snap2, baseBuild, baseBuild.paths)
@@ -727,9 +727,9 @@ func TestTinSaveReaderBuildRawCopyAndSlabPackedKeys(t *testing.T) {
 		t.Fatal("expected compacted reader build in cache")
 	}
 	defer compacted.release()
-	if len(compacted.layers) != 0 || len(compacted.readers) == 0 || len(compacted.readerSections) != len(compacted.paths) {
+	if compacted.layerCount != 0 || compacted.readerCount == 0 || compacted.sectionCount != len(compacted.paths) {
 		t.Fatalf("unexpected compacted build state: layers=%d readers=%d sections=%d",
-			len(compacted.layers), len(compacted.readers), len(compacted.readerSections))
+			compacted.layerCount, compacted.readerCount, compacted.sectionCount)
 	}
 
 	// Save the clean reader-only build to a fresh path via the raw-copy fast path.
@@ -742,9 +742,9 @@ func TestTinSaveReaderBuildRawCopyAndSlabPackedKeys(t *testing.T) {
 		t.Fatalf("openTinSnapshotBuild: %v", err)
 	}
 	defer openedFile.Close()
-	if opened.keys.len() != 120 || opened.liveRows != 120 || len(opened.readerSections) != len(compacted.paths) {
+	if opened.keys.len() != 120 || opened.liveRows != 120 || opened.sectionCount != len(compacted.paths) {
 		t.Fatalf("opened build mismatch: keys=%d live=%d sections=%d",
-			opened.keys.len(), opened.liveRows, len(opened.readerSections))
+			opened.keys.len(), opened.liveRows, opened.sectionCount)
 	}
 	// Verify keys are slab-packed (cap == len, non-empty, exact values).
 	for i := 0; i < opened.keys.len(); i++ {
@@ -756,7 +756,7 @@ func TestTinSaveReaderBuildRawCopyAndSlabPackedKeys(t *testing.T) {
 			t.Fatalf("ordinalOf(%q) = %d/%v want %d", k, ord, ok, i)
 		}
 	}
-	sr := opened.readers["body_tin"]
+	sr := opened.readerAt("body_tin")
 	if sr == nil {
 		t.Fatal("missing body_tin SealedReader after raw copy")
 	}

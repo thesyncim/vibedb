@@ -146,7 +146,7 @@ func assertDurableTinMatchesFresh(t *testing.T, docs *Table, snap *Snapshot, lab
 		if err != nil {
 			t.Fatalf("%s TinSearch(%q): %v", label, query, err)
 		}
-		freshIx := fresh.indexes["body_tin"]
+		freshIx := fresh.indexAt("body_tin")
 		qf, err := freshIx.ParseTINQL(query)
 		if err != nil {
 			t.Fatalf("%s fresh ParseTINQL(%q): %v", label, query, err)

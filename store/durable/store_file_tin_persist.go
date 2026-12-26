@@ -179,11 +179,11 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 		remap   []uint64
 		streams = make([]func(io.Writer) (int64, error), len(build.paths))
 	)
-	if len(build.layers) == 0 && len(build.readers) > 0 {
-		rawCopyOK := build.base != nil && build.base.f != nil && len(build.readerSections) == len(build.paths)
+	if build.layerCount == 0 && build.readerCount > 0 {
+		rawCopyOK := build.base != nil && build.base.f != nil && build.sectionCount == len(build.paths)
 		if rawCopyOK {
 			for _, p := range build.paths {
-				sec, ok := build.readerSections[p.name]
+				sec, ok := build.readerSectionAt(p.name)
 				if !ok || sec.off < 0 || sec.length < 0 {
 					rawCopyOK = false
 					break
@@ -193,7 +193,7 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 		if rawCopyOK {
 			baseFile := build.base.f
 			for i, p := range build.paths {
-				sec := build.readerSections[p.name]
+				sec, _ := build.readerSectionAt(p.name)
 				streams[i] = func(w io.Writer) (int64, error) {
 					n, err := io.Copy(w, io.NewSectionReader(baseFile, sec.off, sec.length))
 					if err != nil {
@@ -206,13 +206,19 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 				}
 			}
 		} else {
-			layers := make(map[string]*tin.Layered, len(build.readers))
-			for name, sr := range build.readers {
-				layers[name] = tin.NewLayered(sr)
+			pathSlots := make([]tinPathSlot, len(build.pathSlots))
+			layerCount := 0
+			for i := range build.pathSlots {
+				if sr := build.pathSlots[i].reader; sr != nil {
+					pathSlots[i].layer = tin.NewLayered(sr)
+					layerCount++
+				}
 			}
 			build = &tinSnapshotBuild{
 				generation:        build.generation,
-				layers:            layers,
+				pathIndex:         build.pathIndex,
+				pathSlots:         pathSlots,
+				layerCount:        layerCount,
 				baseEpoch:         build.baseEpoch,
 				keys:              build.keys,
 				keyOverrides:      build.keyOverrides,
@@ -230,7 +236,7 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 			}
 		}
 	}
-	if len(build.layers) > 0 {
+	if build.layerCount > 0 {
 		nOrds := build.numOrdinals()
 		if nOrds != build.liveRows {
 			remap = make([]uint64, nOrds)
@@ -243,7 +249,7 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 			}
 		}
 		for i, p := range build.paths {
-			l := build.layers[p.name]
+			l := build.layerAt(p.name)
 			if l == nil {
 				return fmt.Errorf("vibedb: tin sidecar index %q has no layered view", p.name)
 			}
@@ -264,10 +270,10 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 				return n, err
 			}
 		}
-	} else if len(build.readers) == 0 {
+	} else if build.readerCount == 0 {
 		build.materializeMu.Lock()
 		for i, p := range build.paths {
-			if ix := build.indexes[p.name]; ix != nil {
+			if ix := build.indexAt(p.name); ix != nil {
 				streams[i] = func(w io.Writer) (int64, error) { return tin.WriteSealedStream(ix, w) }
 			}
 		}
@@ -687,9 +693,8 @@ func openTinSnapshotBuildWithOptions(
 	}
 
 	minStreamOff := metaLen + tinSidecarCRCSize
-	readers := make(map[string]*tin.SealedReader, len(paths))
-	readerSections := make(map[string]tinStreamSection, len(paths))
-	for _, p := range paths {
+	pathSlots := make([]tinPathSlot, len(paths))
+	for i, p := range paths {
 		sOff := r.u64()
 		sLen := r.u64()
 		if r.err != nil {
@@ -703,8 +708,11 @@ func openTinSnapshotBuildWithOptions(
 		if err != nil {
 			return closeOnErr(fmt.Errorf("vibedb: tin sidecar open stream %q: %w", p.name, err))
 		}
-		readers[p.name] = sr
-		readerSections[p.name] = tinStreamSection{off: int64(sOff), length: int64(sLen)}
+		pathSlots[i] = tinPathSlot{
+			reader:  sr,
+			section: tinStreamSection{off: int64(sOff), length: int64(sLen)},
+			hasSec:  true,
+		}
 	}
 	if r.err != nil || len(r.b) != 0 {
 		return closeOnErr(fmt.Errorf("vibedb: tin sidecar trailing metadata bytes"))
@@ -712,9 +720,10 @@ func openTinSnapshotBuildWithOptions(
 
 	return &tinSnapshotBuild{
 		generation:       generation,
-		indexes:          make(map[string]*tin.Index, len(paths)),
-		readers:          readers,
-		readerSections:   readerSections,
+		pathIndex:        buildTinPathIndex(paths),
+		pathSlots:        pathSlots,
+		readerCount:      len(paths),
+		sectionCount:     len(paths),
 		keys:             keys,
 		slots:            &tinSlotMap{slots: slots, rows: liveRows},
 		paths:            paths,

@@ -99,9 +99,9 @@ func TestTinCOWSharedMapsAndOdeltaPerDerivation10k(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(base.readers) == 0 || tinTableLen(base.baseKeyToOrdinal) != initialRows {
+	if base.readerCount == 0 || tinTableLen(base.baseKeyToOrdinal) != initialRows {
 		t.Fatalf("setup: expected reopened base with %d rows, got readers=%d map=%d",
-			initialRows, len(base.readers), tinTableLen(base.baseKeyToOrdinal))
+			initialRows, base.readerCount, tinTableLen(base.baseKeyToOrdinal))
 	}
 	baseKeyMapPtr := base.baseKeyToOrdinal
 	baseBucketMapPtr := reflect.ValueOf(base.baseBucketKeys).UnsafePointer()
@@ -577,8 +577,8 @@ func TestTinSaveSnapshotBuildPureInsertsNilRemap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(build.layers) != 2 {
-		t.Fatalf("expected 2 layered views, got %d", len(build.layers))
+	if build.layerCount != 2 {
+		t.Fatalf("expected 2 layered views, got %d", build.layerCount)
 	}
 	if build.numOrdinals() != build.liveRows || build.liveRows != 1600 {
 		t.Fatalf("expected pure-insert nOrds==liveRows==1600, got %d/%d", build.numOrdinals(), build.liveRows)

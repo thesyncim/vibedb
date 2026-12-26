@@ -287,14 +287,16 @@ func (b *tinSnapshotBuild) handle(name string, pin *tinSnapshotPin) (*TinBuild, 
 }
 
 func (b *tinSnapshotBuild) handleInto(name string, pin *tinSnapshotPin, dst *TinBuild) (*TinBuild, error) {
-	// layers and readers are immutable after publication: no lock.
-	if l := b.layers[name]; l != nil {
-		*dst = TinBuild{layered: l, slots: b.slots, pin: pin}
-		return dst, nil
-	}
-	if sr := b.readers[name]; sr != nil {
-		*dst = TinBuild{reader: sr, slots: b.slots, pin: pin}
-		return dst, nil
+	// pathSlots layer and reader fields are immutable after publication: no lock.
+	if idx, ok := b.pathSlotIndex(name); ok {
+		if l := b.pathSlots[idx].layer; l != nil {
+			*dst = TinBuild{layered: l, slots: b.slots, pin: pin}
+			return dst, nil
+		}
+		if sr := b.pathSlots[idx].reader; sr != nil {
+			*dst = TinBuild{reader: sr, slots: b.slots, pin: pin}
+			return dst, nil
+		}
 	}
 	ix, err := b.ensureIndex(name)
 	if err != nil {

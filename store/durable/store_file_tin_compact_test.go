@@ -75,7 +75,7 @@ func TestTinBaseOrderFollowsGenerationNotInstallOrder(t *testing.T) {
 	c.tinMu.Lock()
 	newerBase := c.tinBuilds[newer.generation]
 	c.tinMu.Unlock()
-	if newerBase == nil || newerBase.readers["body_tin"] == nil {
+	if newerBase == nil || newerBase.readerAt("body_tin") == nil {
 		t.Fatal("setup: the compaction installed no base")
 	}
 	save := &tinSidecarSave{path: c.tinSidecarPath, storeID: storeID, build: older}
@@ -84,8 +84,8 @@ func TestTinBaseOrderFollowsGenerationNotInstallOrder(t *testing.T) {
 	}
 	c.installTinSidecar(save)
 	latest, _ := derive("doc-00211", 3)
-	l := latest.layers["body_tin"]
-	if l == nil || l.Base() != newerBase.readers["body_tin"] {
+	l := latest.layerAt("body_tin")
+	if l == nil || l.Base() != newerBase.readerAt("body_tin") {
 		t.Fatalf("generation %d derived from base epoch %d, want the generation %d base", latest.generation, latest.baseEpoch, newer.generation)
 	}
 }
@@ -189,7 +189,7 @@ func TestTinPendingSaveAdoptsCompactedBase(t *testing.T) {
 	}
 	storeID := snap.state.root.StoreID
 	_ = snap.Close()
-	if len(layered.layers) == 0 {
+	if layered.layerCount == 0 {
 		t.Fatal("setup: the build is not layered")
 	}
 	waitTinSidecarSaverIdle(c)
@@ -206,8 +206,8 @@ func TestTinPendingSaveAdoptsCompactedBase(t *testing.T) {
 	c.tinSaver.mu.Lock()
 	pending := c.tinSaver.pending.build
 	c.tinSaver.mu.Unlock()
-	if pending == layered || len(pending.layers) != 0 || len(pending.readers) == 0 {
-		t.Fatalf("pending save still holds the layered build (layers=%d readers=%d)", len(pending.layers), len(pending.readers))
+	if pending == layered || pending.layerCount != 0 || pending.readerCount == 0 {
+		t.Fatalf("pending save still holds the layered build (layers=%d readers=%d)", pending.layerCount, pending.readerCount)
 	}
 	layered.release()
 	savesBefore, _, _ := c.tinSidecarSaveStats()

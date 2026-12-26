@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -1243,12 +1244,11 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 	}
 	inputIndexes := make([]storeio.PageCatalogIndex, 0, len(o.Indexes))
 	inputTin := make([]storeio.PageCatalogTinIndex, 0, len(o.Indexes))
-	seenIndexes := make(map[string]struct{}, len(o.Indexes))
+	seenIndexes := bytemap.NewSet(len(o.Indexes))
 	for _, definition := range o.Indexes {
-		if _, exists := seenIndexes[definition.Name]; exists {
+		if !seenIndexes.AddString(definition.Name) {
 			return normalizedFileStoreOptions{}, store.ErrIndexExists
 		}
-		seenIndexes[definition.Name] = struct{}{}
 		if definition.Kind == store.IndexTin {
 			tin, tinErr := compileFileTinDefinition(definition)
 			if tinErr != nil {

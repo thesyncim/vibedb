@@ -11,8 +11,12 @@ import (
 
 func TestTinRCUZeroAllocs(t *testing.T) {
 	ix := tin.NewIndex()
+	paths := []tinDefSpec{{name: "body"}}
 	build := sealTinBuild(&tinSnapshotBuild{
-		indexes: map[string]*tin.Index{"body": ix},
+		paths:      paths,
+		pathIndex:  buildTinPathIndex(paths),
+		pathSlots:  []tinPathSlot{{index: ix}},
+		indexCount: 1,
 	}, nil)
 	if got, err := build.ensureIndex("body"); err != nil || got != ix {
 		t.Fatalf("warm ensureIndex: got=%v err=%v", got, err)
@@ -94,8 +98,12 @@ func TestTinSnapshotPin16GoroutineStress(t *testing.T) {
 
 func BenchmarkTinEnsureIndexParallel(b *testing.B) {
 	ix := tin.NewIndex()
+	paths := []tinDefSpec{{name: "body"}}
 	build := &tinSnapshotBuild{
-		indexes: map[string]*tin.Index{"body": ix},
+		paths:      paths,
+		pathIndex:  buildTinPathIndex(paths),
+		pathSlots:  []tinPathSlot{{index: ix}},
+		indexCount: 1,
 	}
 	// Warm RCU publication once.
 	if _, err := build.ensureIndex("body"); err != nil {
