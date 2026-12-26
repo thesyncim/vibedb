@@ -369,12 +369,22 @@ func VerifyARM64Code(words []uint32) error {
 			(w&0xFFE0FC00) == 0x6EE08400 ||
 			(w&0xFFE0FC00) == 0x6EE08C00 ||
 			(w&0xFFE0FC00) == 0x4EE03400 ||
+			(w&0xFFE0FC00) == 0x4EE03C00 || // CMGE.2D
+			(w&0xFFE0FC00) == 0x6EE03C00 || // CMHS.2D
 			(w&0xFFE0FC00) == 0x4E201C00 ||
 			(w&0xFFE0FC00) == 0x4EA01C00 ||
 			(w&0xFFE0FC00) == 0x6E201C00 ||
 			(w&0xFFE0FC00) == 0x6E601C00:
 			if rd > 7 || rn > 7 || rm > 7 {
 				return fmt.Errorf("%w: pc=%d NEON op touches forbidden reg V%d/V%d/V%d (only V0..V7 allowed)", ErrVerifyRejected, pc, rd, rn, rm)
+			}
+
+		// NEON 2D/16B unary vector ops strictly on caller-saved V0..V7: NOT.16B, NEG.2D, ABS.2D
+		case (w&0xFFFFFC00) == 0x6E205800 ||
+			(w&0xFFFFFC00) == 0x6EE0B800 ||
+			(w&0xFFFFFC00) == 0x4EE0B800:
+			if rd > 7 || rn > 7 {
+				return fmt.Errorf("%w: pc=%d NEON unary op touches forbidden reg V%d/V%d (only V0..V7 allowed)", ErrVerifyRejected, pc, rd, rn)
 			}
 
 		// NEON DUP Vd.2D, Xn (note Rn=31 is SP in DUP!)

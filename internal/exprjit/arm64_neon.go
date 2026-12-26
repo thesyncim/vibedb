@@ -39,6 +39,21 @@ func (a *a64Asm) neonCmeq2D(vd, vn, vm uint32) {
 func (a *a64Asm) neonCmgt2D(vd, vn, vm uint32) {
 	a.emit(0x4EE03400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
 }
+func (a *a64Asm) neonCmge2D(vd, vn, vm uint32) {
+	a.emit(0x4EE03C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonCmhs2D(vd, vn, vm uint32) {
+	a.emit(0x6EE03C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonNot16B(vd, vn uint32) {
+	a.emit(0x6E205800 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonNeg2D(vd, vn uint32) {
+	a.emit(0x6EE0B800 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonAbs2D(vd, vn uint32) {
+	a.emit(0x4EE0B800 | ((vn & 31) << 5) | (vd & 31))
+}
 func (a *a64Asm) neonAnd16B(vd, vn, vm uint32) {
 	a.emit(0x4E201C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
 }
@@ -65,12 +80,19 @@ func EligibleForARM64NEON(vp *VerifiedProgram) bool {
 	if len(p.Nodes) > 6 {
 		return false
 	}
+	hasBetween := false
 	for _, n := range p.Nodes {
 		switch n.Op {
-		case OpColRef, OpConstI64, OpAdd, OpSub, OpBitAnd, OpBitOr, OpBitXor, OpEq, OpGt, OpAnd, OpOr, OpSelect:
+		case OpColRef, OpConstI64, OpNeg, OpAbs, OpAdd, OpSub, OpBitAnd, OpBitOr, OpBitXor,
+			OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpNot, OpSelect:
+		case OpBetween:
+			hasBetween = true
 		default:
 			return false
 		}
+	}
+	if hasBetween && len(p.Nodes) > 5 && p.Sink != SinkCount {
+		return false
 	}
 	return true
 }
@@ -120,12 +142,12 @@ func EmitARM64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		a.neonEor16B(vSum, vSum, vSum)
 	}
 
-	// Skip 2-wide loop if RowCount < 2.
-	a.cmpImm(a64Count, 2)
-	skipVec := a.pos()
+	// Skip 4-row unrolled NEON loop if RowCount < 4 (scalar tail handles 0..3).
+	a.cmpImm(a64Count, 4)
+	skipVec4 := a.pos()
 	a.bCond(a64CondLT, 0)
 
-	// Hoist column base pointers into X8..X15 (strictly < 16, untouched inside vecHead)
+	// Hoist column base pointers into X8..X15 (strictly < 16, untouched inside vec4Head)
 	// and pre-broadcast OpConstI64 nodes into their permanent V0..V5 lanes.
 	for c := range p.NumCols {
 		a.ldrOff(uint32(8+c), a64Args, offCols+uint32(c)*8)
@@ -137,75 +159,97 @@ func EmitARM64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		}
 	}
 
-	vecHead := a.pos()
-	// Preload node values into V0..Vlen(nodes)-1.
-	// Note: Bool nodes in NEON use full-lane mask (0 or -1) for zero-overhead
-	// AND/OR/BSL/SUB accumulation.
-	for i, n := range nodes {
-		vd := uint32(i)
-		switch n.Op {
-		case OpColRef:
-			a.addLSL(a64TmpA, uint32(8+int(n.Col)), a64Row, 3)
-			a.ldrQ(vd, a64TmpA)
-		case OpConstI64:
-			// Already broadcast into vd before loop entry.
-		case OpAdd:
-			a.neonAdd2D(vd, uint32(n.A), uint32(n.B))
-		case OpSub:
-			a.neonSub2D(vd, uint32(n.A), uint32(n.B))
-		case OpBitAnd, OpAnd:
-			a.neonAnd16B(vd, uint32(n.A), uint32(n.B))
-		case OpBitOr, OpOr:
-			a.neonOrr16B(vd, uint32(n.A), uint32(n.B))
-		case OpBitXor:
-			a.neonEor16B(vd, uint32(n.A), uint32(n.B))
-		case OpEq:
-			a.neonCmeq2D(vd, uint32(n.A), uint32(n.B))
-		case OpGt:
-			a.neonCmgt2D(vd, uint32(n.A), uint32(n.B))
-		case OpSelect:
-			// BSL Vd, Vn, Vm replaces Vd with (Vd & Vn) | (~Vd & Vm).
-			// Copy condition mask into vd, then emit BSL.
-			a.neonOrr16B(vd, uint32(n.A), uint32(n.A))
-			a.neonBsl16B(vd, uint32(n.B), uint32(n.C))
+	emitNEONPair := func(rowOff uint32) {
+		// Preload node values into V0..Vlen(nodes)-1.
+		// Bool nodes in NEON use full-lane mask (0 or -1) for zero-overhead
+		// AND/OR/NOT/BSL/SUB accumulation.
+		vScr := uint32(5)
+		if p.Sink == SinkCount {
+			vScr = vSum
 		}
-	}
-
-	// Accumulate 2 lanes directly into vCnt / vSum (note: mask is -1 for true, 0 for false).
-	if p.FilterNode >= 0 {
-		vf := uint32(p.FilterNode)
-		// vCnt -= mask  (since true lane == -1, subtracting -1 adds +1!)
-		a.neonSub2D(vCnt, vCnt, vf)
-		if p.Sink == SinkSumI64 {
-			vv := uint32(p.ValueNode)
-			if len(nodes) <= 5 {
-				// Pure-NEON masked accumulate via free V5 (zero UMOV stalls!).
-				const vScratch uint32 = 5
-				a.neonAnd16B(vScratch, vf, vv)
-				a.neonAdd2D(vSum, vSum, vScratch)
-			} else {
-				a.umovD(a64TmpA, vf, 0)
-				a.umovD(a64TmpB, vv, 0)
-				a.and(a64TmpA, a64TmpA, a64TmpB)
-				a.add(regSum, regSum, a64TmpA)
-				a.umovD(a64TmpA, vf, 1)
-				a.umovD(a64TmpB, vv, 1)
-				a.and(a64TmpA, a64TmpA, a64TmpB)
-				a.add(regSum, regSum, a64TmpA)
+		for i, n := range nodes {
+			vd := uint32(i)
+			switch n.Op {
+			case OpColRef:
+				a.addLSL(a64TmpA, uint32(8+int(n.Col)), a64Row, 3)
+				a.ldrQOff(vd, a64TmpA, rowOff*8)
+			case OpConstI64:
+				// Already broadcast into vd before loop entry.
+			case OpNeg:
+				a.neonNeg2D(vd, uint32(n.A))
+			case OpAbs:
+				a.neonAbs2D(vd, uint32(n.A))
+			case OpAdd:
+				a.neonAdd2D(vd, uint32(n.A), uint32(n.B))
+			case OpSub:
+				a.neonSub2D(vd, uint32(n.A), uint32(n.B))
+			case OpBitAnd, OpAnd:
+				a.neonAnd16B(vd, uint32(n.A), uint32(n.B))
+			case OpBitOr, OpOr:
+				a.neonOrr16B(vd, uint32(n.A), uint32(n.B))
+			case OpBitXor:
+				a.neonEor16B(vd, uint32(n.A), uint32(n.B))
+			case OpNot:
+				a.neonNot16B(vd, uint32(n.A))
+			case OpEq:
+				a.neonCmeq2D(vd, uint32(n.A), uint32(n.B))
+			case OpNe:
+				a.neonCmeq2D(vd, uint32(n.A), uint32(n.B))
+				a.neonNot16B(vd, vd)
+			case OpGt:
+				a.neonCmgt2D(vd, uint32(n.A), uint32(n.B))
+			case OpLt:
+				a.neonCmgt2D(vd, uint32(n.B), uint32(n.A))
+			case OpGe:
+				a.neonCmge2D(vd, uint32(n.A), uint32(n.B))
+			case OpLe:
+				a.neonCmge2D(vd, uint32(n.B), uint32(n.A))
+			case OpBetween:
+				// Exact for all signed int64 values including lo > hi, MinInt64, MaxInt64.
+				// Use vd=vScr? No, write C>=A to vScr first so n.A==vd stays safe.
+				a.neonCmge2D(vScr, uint32(n.C), uint32(n.A))
+				a.neonCmge2D(vd, uint32(n.A), uint32(n.B))
+				a.neonAnd16B(vd, vd, vScr)
+			case OpSelect:
+				// BSL Vd, Vn, Vm replaces Vd with (Vd & Vn) | (~Vd & Vm).
+				// Copy condition mask into vd, then emit BSL.
+				a.neonOrr16B(vd, uint32(n.A), uint32(n.A))
+				a.neonBsl16B(vd, uint32(n.B), uint32(n.C))
 			}
 		}
-	} else {
-		a.addImm(regCnt, regCnt, 2)
-		if p.Sink == SinkSumI64 {
-			a.neonAdd2D(vSum, vSum, uint32(p.ValueNode))
+
+		// Accumulate 2 lanes directly into vCnt / vSum (note: mask is -1 for true, 0 for false).
+		if p.FilterNode >= 0 {
+			vf := uint32(p.FilterNode)
+			// vCnt -= mask  (since true lane == -1, subtracting -1 adds +1!)
+			a.neonSub2D(vCnt, vCnt, vf)
+			if p.Sink == SinkSumI64 {
+				vv := uint32(p.ValueNode)
+				// vf is dead after vCnt -= vf; even if vf == vv, vf & vf == vf is exact.
+				vScratch := uint32(5)
+				if len(nodes) > 5 {
+					vScratch = vf
+				}
+				a.neonAnd16B(vScratch, vf, vv)
+				a.neonAdd2D(vSum, vSum, vScratch)
+			}
+		} else {
+			a.addImm(regCnt, regCnt, 2)
+			if p.Sink == SinkSumI64 {
+				a.neonAdd2D(vSum, vSum, uint32(p.ValueNode))
+			}
 		}
 	}
 
-	// Verified 2-row advance tail: ADD X1, X1, #2; ADD X3, X1, #1; CMP X3, X2; B.LT
-	a.addImm(a64Row, a64Row, 2)
-	a.addImm(a64TmpA, a64Row, 1)
+	// 4-row unrolled NEON loop (2 x 2-wide pairs) cuts loop branch overhead in half.
+	vec4Head := a.pos()
+	emitNEONPair(0)
+	emitNEONPair(2)
+	// Verified 4-row advance tail: ADD X1, X1, #4; ADD X3, X1, #3; CMP X3, X2; B.LT
+	a.addImm(a64Row, a64Row, 4)
+	a.addImm(a64TmpA, a64Row, 3)
 	a.cmp(a64TmpA, a64Count)
-	a.bCond(a64CondLT, vecHead-a.pos())
+	a.bCond(a64CondLT, vec4Head-a.pos())
 
 	// Reduce vector accumulators into scalar X6/X7.
 	a.umovD(a64TmpA, vCnt, 0)
@@ -218,12 +262,13 @@ func EmitARM64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		a.umovD(a64TmpA, vSum, 1)
 		a.add(regSum, regSum, a64TmpA)
 	}
-	a.patchBCond(skipVec, a64CondLT, a.pos())
+	a.patchBCond(skipVec4, a64CondLT, a.pos())
 
-	// 1-row scalar tail if RowCount is odd.
+	// Scalar tail loop for remaining 0..3 rows.
 	a.cmp(a64Row, a64Count)
 	skipTail := a.pos()
 	a.bCond(a64CondGE, 0)
+	tailHead := a.pos()
 	// Evaluate remaining single row in scalar X8..X13 (zero spill since <= 6 nodes).
 	for i, n := range nodes {
 		rd := uint32(8 + i)
@@ -233,6 +278,11 @@ func EmitARM64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.ldrIdx8(rd, a64TmpA, a64Row)
 		case OpConstI64:
 			a.loadImm64(rd, n.Imm)
+		case OpNeg:
+			a.sub(rd, a64XZR, uint32(8+n.A))
+		case OpAbs:
+			a.cmpImm(uint32(8+n.A), 0)
+			a.cneg(rd, uint32(8+n.A), a64CondLT)
 		case OpAdd:
 			a.add(rd, uint32(8+n.A), uint32(8+n.B))
 		case OpSub:
@@ -243,13 +293,19 @@ func EmitARM64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.orr(rd, uint32(8+n.A), uint32(8+n.B))
 		case OpBitXor:
 			a.eor(rd, uint32(8+n.A), uint32(8+n.B))
-		case OpEq:
+		case OpNot:
+			a.movN(a64TmpA, 0, 0)
+			a.eor(rd, uint32(8+n.A), a64TmpA)
+		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
 			a.cmp(uint32(8+n.A), uint32(8+n.B))
-			a.cset(rd, a64CondEQ)
+			a.cset(rd, a.a64CondForCmp(n.Op))
 			a.sub(rd, a64XZR, rd) // match -1/0 mask convention
-		case OpGt:
+		case OpBetween:
 			a.cmp(uint32(8+n.A), uint32(8+n.B))
-			a.cset(rd, a64CondGT)
+			a.cset(a64TmpA, a64CondGE)
+			a.cmp(uint32(8+n.A), uint32(8+n.C))
+			a.cset(a64TmpB, a64CondLE)
+			a.and(rd, a64TmpA, a64TmpB)
 			a.sub(rd, a64XZR, rd)
 		case OpSelect:
 			a.cmpImm(uint32(8+n.A), 0)
@@ -269,6 +325,9 @@ func EmitARM64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.add(regSum, regSum, uint32(8+p.ValueNode))
 		}
 	}
+	a.addImm(a64Row, a64Row, 1)
+	a.cmp(a64Row, a64Count)
+	a.bCond(a64CondLT, tailHead-a.pos())
 	a.patchBCond(skipTail, a64CondGE, a.pos())
 
 	// Epilogue.
