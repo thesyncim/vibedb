@@ -1,6 +1,7 @@
 package statstatements
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -521,67 +522,25 @@ func sortAndLimitStatements(items []StatementStat, opts SnapshotOptions) []State
 		sortBy = SortByTotalTime
 	}
 	slices.SortFunc(items, func(a, b StatementStat) int {
-		var cmp int
+		var c int
 		switch sortBy {
 		case SortByMeanTime:
-			cmp = cmpFloatDesc(a.MeanExecTimeNs, b.MeanExecTimeNs)
+			c = cmp.Compare(b.MeanExecTimeNs, a.MeanExecTimeNs)
 		case SortByCalls:
-			cmp = cmpUint64Desc(a.Calls, b.Calls)
+			c = cmp.Compare(b.Calls, a.Calls)
 		case SortByRows:
-			cmp = cmpInt64Desc(a.Rows, b.Rows)
+			c = cmp.Compare(b.Rows, a.Rows)
 		case SortByErrors:
-			cmp = cmpUint64Desc(a.Errors, b.Errors)
+			c = cmp.Compare(b.Errors, a.Errors)
 		case SortByMaxTime:
-			cmp = cmpInt64Desc(a.MaxExecTimeNs, b.MaxExecTimeNs)
+			c = cmp.Compare(b.MaxExecTimeNs, a.MaxExecTimeNs)
 		default: // SortByTotalTime
-			cmp = cmpInt64Desc(a.TotalExecTimeNs, b.TotalExecTimeNs)
+			c = cmp.Compare(b.TotalExecTimeNs, a.TotalExecTimeNs)
 		}
-		if cmp != 0 {
-			return cmp
-		}
-		if a.QueryID < b.QueryID {
-			return -1
-		}
-		if a.QueryID > b.QueryID {
-			return 1
-		}
-		if c := strings.Compare(a.DBName, b.DBName); c != 0 {
-			return c
-		}
-		return strings.Compare(a.UserName, b.UserName)
+		return cmp.Or(c, cmp.Compare(a.QueryID, b.QueryID), strings.Compare(a.DBName, b.DBName), strings.Compare(a.UserName, b.UserName))
 	})
 	if opts.Limit > 0 && len(items) > opts.Limit {
 		items = items[:opts.Limit]
 	}
 	return items
-}
-
-func cmpInt64Desc(a, b int64) int {
-	if a > b {
-		return -1
-	}
-	if a < b {
-		return 1
-	}
-	return 0
-}
-
-func cmpUint64Desc(a, b uint64) int {
-	if a > b {
-		return -1
-	}
-	if a < b {
-		return 1
-	}
-	return 0
-}
-
-func cmpFloatDesc(a, b float64) int {
-	if a > b {
-		return -1
-	}
-	if a < b {
-		return 1
-	}
-	return 0
 }

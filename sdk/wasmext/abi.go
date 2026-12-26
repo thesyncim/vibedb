@@ -127,32 +127,39 @@ func WriteU32(buf []byte, idx int, v uint32) {
 	binary.LittleEndian.PutUint32(buf[off:off+4], v)
 }
 
-// RunI64Batch executes a unary int64 transform across count elements directly
-// inside the static scratch buffer with zero allocations.
-func RunI64Batch(inPtr, count, outPtr int32, fn func(int64) int64) int32 {
+func unaryBatchSlices(inPtr, count, outPtr int32, elemSize int) (inBuf, outBuf []byte, status int32) {
 	if count < 0 {
-		return ErrInvalidArg
+		return nil, nil, ErrInvalidArg
 	}
 	if count == 0 {
-		return 0
+		return nil, nil, 0
 	}
 	inOff, ok := Offset(inPtr)
 	if !ok {
-		return ErrInvalidArg
+		return nil, nil, ErrInvalidArg
 	}
 	outOff, ok := Offset(outPtr)
 	if !ok {
-		return ErrInvalidArg
+		return nil, nil, ErrInvalidArg
 	}
-	byteLen := int(count) * 8
-	if byteLen < 0 || inOff+byteLen > len(scratch) || outOff+byteLen > len(scratch) {
-		return ErrInvalidArg
+	if int(count) > len(scratch)/elemSize {
+		return nil, nil, ErrInvalidArg
 	}
-	inBuf := scratch[inOff : inOff+byteLen]
-	outBuf := scratch[outOff : outOff+byteLen]
-	n := int(count)
-	for i := 0; i < n; i++ {
-		o := i * 8
+	byteLen := int(count) * elemSize
+	if inOff+byteLen > len(scratch) || outOff+byteLen > len(scratch) {
+		return nil, nil, ErrInvalidArg
+	}
+	return scratch[inOff : inOff+byteLen], scratch[outOff : outOff+byteLen], count
+}
+
+// RunI64Batch executes a unary int64 transform across count elements directly
+// inside the static scratch buffer with zero allocations.
+func RunI64Batch(inPtr, count, outPtr int32, fn func(int64) int64) int32 {
+	inBuf, outBuf, status := unaryBatchSlices(inPtr, count, outPtr, 8)
+	if status <= 0 {
+		return status
+	}
+	for o := 0; o < len(inBuf); o += 8 {
 		v := int64(binary.LittleEndian.Uint64(inBuf[o : o+8]))
 		binary.LittleEndian.PutUint64(outBuf[o:o+8], uint64(fn(v)))
 	}
@@ -162,29 +169,11 @@ func RunI64Batch(inPtr, count, outPtr int32, fn func(int64) int64) int32 {
 // RunF64Batch executes a unary float64 transform across count elements directly
 // inside the static scratch buffer with zero allocations.
 func RunF64Batch(inPtr, count, outPtr int32, fn func(float64) float64) int32 {
-	if count < 0 {
-		return ErrInvalidArg
+	inBuf, outBuf, status := unaryBatchSlices(inPtr, count, outPtr, 8)
+	if status <= 0 {
+		return status
 	}
-	if count == 0 {
-		return 0
-	}
-	inOff, ok := Offset(inPtr)
-	if !ok {
-		return ErrInvalidArg
-	}
-	outOff, ok := Offset(outPtr)
-	if !ok {
-		return ErrInvalidArg
-	}
-	byteLen := int(count) * 8
-	if byteLen < 0 || inOff+byteLen > len(scratch) || outOff+byteLen > len(scratch) {
-		return ErrInvalidArg
-	}
-	inBuf := scratch[inOff : inOff+byteLen]
-	outBuf := scratch[outOff : outOff+byteLen]
-	n := int(count)
-	for i := 0; i < n; i++ {
-		o := i * 8
+	for o := 0; o < len(inBuf); o += 8 {
 		v := math.Float64frombits(binary.LittleEndian.Uint64(inBuf[o : o+8]))
 		binary.LittleEndian.PutUint64(outBuf[o:o+8], math.Float64bits(fn(v)))
 	}
@@ -194,29 +183,11 @@ func RunF64Batch(inPtr, count, outPtr int32, fn func(float64) float64) int32 {
 // RunF32Batch executes a unary float32 transform across count elements directly
 // inside the static scratch buffer with zero allocations.
 func RunF32Batch(inPtr, count, outPtr int32, fn func(float32) float32) int32 {
-	if count < 0 {
-		return ErrInvalidArg
+	inBuf, outBuf, status := unaryBatchSlices(inPtr, count, outPtr, 4)
+	if status <= 0 {
+		return status
 	}
-	if count == 0 {
-		return 0
-	}
-	inOff, ok := Offset(inPtr)
-	if !ok {
-		return ErrInvalidArg
-	}
-	outOff, ok := Offset(outPtr)
-	if !ok {
-		return ErrInvalidArg
-	}
-	byteLen := int(count) * 4
-	if byteLen < 0 || inOff+byteLen > len(scratch) || outOff+byteLen > len(scratch) {
-		return ErrInvalidArg
-	}
-	inBuf := scratch[inOff : inOff+byteLen]
-	outBuf := scratch[outOff : outOff+byteLen]
-	n := int(count)
-	for i := 0; i < n; i++ {
-		o := i * 4
+	for o := 0; o < len(inBuf); o += 4 {
 		v := math.Float32frombits(binary.LittleEndian.Uint32(inBuf[o : o+4]))
 		binary.LittleEndian.PutUint32(outBuf[o:o+4], math.Float32bits(fn(v)))
 	}

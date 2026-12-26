@@ -98,10 +98,6 @@ func WithFrontendContinuationCredential(ctx context.Context, credential Frontend
 	return context.WithValue(ctx, frontendContinuationContextKey{}, credential), nil
 }
 
-// FrontendConnectionFromContext returns the socket token and scope without
-// consulting the provider. It is useful to bind the envelope at a transport
-// boundary while keeping validation at the receiver.
-
 // FrontendContinuationFromContext resolves the current committed credential. A
 // missing grant is a normal Active/legacy state; callers must preserve legacy
 // request encoding until the receiver grant is acknowledged.

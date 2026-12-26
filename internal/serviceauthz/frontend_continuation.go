@@ -117,34 +117,7 @@ func (scope FrontendContinuationScopeRecord) Valid() bool {
 }
 
 func compareContinuationScopes(left, right FrontendContinuationScopeRecord) int {
-	if left.Protocol != right.Protocol {
-		if left.Protocol < right.Protocol {
-			return -1
-		}
-		return 1
-	}
-	if left.Action != right.Action {
-		if left.Action < right.Action {
-			return -1
-		}
-		return 1
-	}
-	if left.Capability != right.Capability {
-		if left.Capability < right.Capability {
-			return -1
-		}
-		return 1
-	}
-	if left.Operation != right.Operation {
-		if left.Operation < right.Operation {
-			return -1
-		}
-		return 1
-	}
-	if result := compareContinuationGroups(left.Group, right.Group); result != 0 {
-		return result
-	}
-	if result := bytes.Compare(left.Relation[:], right.Relation[:]); result != 0 {
+	if result := compareContinuationScopeCoordinates(left, right); result != 0 {
 		return result
 	}
 	if result := bytes.Compare(left.IntentID[:], right.IntentID[:]); result != 0 {
@@ -190,7 +163,7 @@ func compareContinuationScopeCoordinates(left, right FrontendContinuationScopeRe
 		}
 		return 1
 	}
-	if result := compareContinuationGroups(left.Group, right.Group); result != 0 {
+	if result := compareGroupKeys(left.Group, right.Group); result != 0 {
 		return result
 	}
 	return bytes.Compare(left.Relation[:], right.Relation[:])
@@ -202,25 +175,6 @@ func sameContinuationScopeCoordinates(left, right FrontendContinuationScopeRecor
 
 func sameContinuationScope(left, right FrontendContinuationScopeRecord) bool {
 	return compareContinuationScopes(left, right) == 0
-}
-
-func compareContinuationGroups(left, right raftmember.GroupKey) int {
-	if result := bytes.Compare(left.ClusterID[:], right.ClusterID[:]); result != 0 {
-		return result
-	}
-	if result := bytes.Compare(left.ClusterIncarnation[:], right.ClusterIncarnation[:]); result != 0 {
-		return result
-	}
-	if left.TopologyRecoveryEpoch != right.TopologyRecoveryEpoch {
-		if left.TopologyRecoveryEpoch < right.TopologyRecoveryEpoch {
-			return -1
-		}
-		return 1
-	}
-	if result := bytes.Compare(left.ShardIncarnation[:], right.ShardIncarnation[:]); result != 0 {
-		return result
-	}
-	return bytes.Compare(left.GroupID[:], right.GroupID[:])
 }
 
 // FrontendContinuationEnvelope is supplied by a connection owner and carries
@@ -305,6 +259,28 @@ var continuationDigestPool = sync.Pool{
 
 const continuationDigestDomain = "vibedb/serviceauthz/frontend-continuation/v1\x00"
 
+func encodeContinuationHeader(dst []byte, grant CommittedFrontendContinuationGrant) int {
+	pos := copy(dst, continuationDigestDomain)
+	pos += copy(dst[pos:], grant.TrustDomain.ClusterID[:])
+	pos += copy(dst[pos:], grant.TrustDomain.ClusterIncarnation[:])
+	pos += copy(dst[pos:], grant.PhysicalNode[:])
+	binary.BigEndian.PutUint64(dst[pos:pos+8], grant.PhysicalIncarnation)
+	pos += 8
+	pos += copy(dst[pos:], grant.PeerKeyDigest[:])
+	pos += copy(dst[pos:], grant.GatewayServiceID[:])
+	pos += copy(dst[pos:], grant.GatewaySessionID[:])
+	binary.BigEndian.PutUint64(dst[pos:pos+8], grant.GatewaySessionRevision)
+	pos += 8
+	pos += copy(dst[pos:], grant.DrainID[:])
+	binary.BigEndian.PutUint64(dst[pos:pos+8], grant.AdmissionEpoch)
+	pos += 8
+	pos += copy(dst[pos:], grant.AdmissionClosedProofDigest[:])
+	binary.BigEndian.PutUint64(dst[pos:pos+8], grant.Revision)
+	pos += 8
+	binary.BigEndian.PutUint64(dst[pos:pos+8], uint64(len(grant.AcceptedConnectionTokens)))
+	return pos + 8
+}
+
 // Digest computes the canonical committed grant identity. GrantDigest itself
 // is excluded so NewCommittedFrontendContinuationGrant can fill it once.
 func (grant CommittedFrontendContinuationGrant) Digest() [32]byte {
@@ -314,25 +290,7 @@ func (grant CommittedFrontendContinuationGrant) Digest() [32]byte {
 	// Fast stack path for typical grants (<= 8 tokens) avoids pool & heap entirely.
 	if nTokens <= 8 && nProtos <= 8 {
 		var stack [fixedHeaderBytes + 8*33]byte
-		pos := copy(stack[:], continuationDigestDomain)
-		pos += copy(stack[pos:], grant.TrustDomain.ClusterID[:])
-		pos += copy(stack[pos:], grant.TrustDomain.ClusterIncarnation[:])
-		pos += copy(stack[pos:], grant.PhysicalNode[:])
-		binary.BigEndian.PutUint64(stack[pos:pos+8], grant.PhysicalIncarnation)
-		pos += 8
-		pos += copy(stack[pos:], grant.PeerKeyDigest[:])
-		pos += copy(stack[pos:], grant.GatewayServiceID[:])
-		pos += copy(stack[pos:], grant.GatewaySessionID[:])
-		binary.BigEndian.PutUint64(stack[pos:pos+8], grant.GatewaySessionRevision)
-		pos += 8
-		pos += copy(stack[pos:], grant.DrainID[:])
-		binary.BigEndian.PutUint64(stack[pos:pos+8], grant.AdmissionEpoch)
-		pos += 8
-		pos += copy(stack[pos:], grant.AdmissionClosedProofDigest[:])
-		binary.BigEndian.PutUint64(stack[pos:pos+8], grant.Revision)
-		pos += 8
-		binary.BigEndian.PutUint64(stack[pos:pos+8], uint64(nTokens))
-		pos += 8
+		pos := encodeContinuationHeader(stack[:], grant)
 		for _, token := range grant.AcceptedConnectionTokens {
 			pos += copy(stack[pos:], token[:])
 		}
@@ -345,25 +303,7 @@ func (grant CommittedFrontendContinuationGrant) Digest() [32]byte {
 
 	ws := continuationDigestPool.Get().(*continuationDigestWorkspace)
 	ws.h.Reset()
-	pos := copy(ws.buf[:], continuationDigestDomain)
-	pos += copy(ws.buf[pos:], grant.TrustDomain.ClusterID[:])
-	pos += copy(ws.buf[pos:], grant.TrustDomain.ClusterIncarnation[:])
-	pos += copy(ws.buf[pos:], grant.PhysicalNode[:])
-	binary.BigEndian.PutUint64(ws.buf[pos:pos+8], grant.PhysicalIncarnation)
-	pos += 8
-	pos += copy(ws.buf[pos:], grant.PeerKeyDigest[:])
-	pos += copy(ws.buf[pos:], grant.GatewayServiceID[:])
-	pos += copy(ws.buf[pos:], grant.GatewaySessionID[:])
-	binary.BigEndian.PutUint64(ws.buf[pos:pos+8], grant.GatewaySessionRevision)
-	pos += 8
-	pos += copy(ws.buf[pos:], grant.DrainID[:])
-	binary.BigEndian.PutUint64(ws.buf[pos:pos+8], grant.AdmissionEpoch)
-	pos += 8
-	pos += copy(ws.buf[pos:], grant.AdmissionClosedProofDigest[:])
-	binary.BigEndian.PutUint64(ws.buf[pos:pos+8], grant.Revision)
-	pos += 8
-	binary.BigEndian.PutUint64(ws.buf[pos:pos+8], uint64(nTokens))
-	pos += 8
+	pos := encodeContinuationHeader(ws.buf[:], grant)
 	// Batch tokens and protocol bytes through the pooled heap buffer so zero
 	// slices escape across the hash.Hash interface.
 	for _, token := range grant.AcceptedConnectionTokens {
@@ -402,12 +342,6 @@ func NewCommittedFrontendContinuationGrant(grant CommittedFrontendContinuationGr
 	return grant, nil
 }
 
-func writeU64(hash interface{ Write([]byte) (int, error) }, value uint64) {
-	var raw [8]byte
-	binary.BigEndian.PutUint64(raw[:], value)
-	_, _ = hash.Write(raw[:])
-}
-
 func cloneContinuationGrant(grant CommittedFrontendContinuationGrant) CommittedFrontendContinuationGrant {
 	grant.AcceptedConnectionTokens = slices.Clone(grant.AcceptedConnectionTokens)
 	grant.AcceptedConnectionProtocols = slices.Clone(grant.AcceptedConnectionProtocols)
@@ -439,17 +373,10 @@ func containsContinuationScope(scopes []FrontendContinuationScopeRecord, want Fr
 	return found && index >= 0 && sameContinuationScope(scopes[index], want)
 }
 
-// grantMatchesBinding ties a continuation grant to the exact directory
+// grantMatchesBindingFields ties a continuation grant to the exact directory
 // binding that owns the accepted frontend connections.  The grant is never a
 // bearer token: every identity and lifecycle coordinate is checked against
 // the current committed binding before a request can use it.
-func grantMatchesBinding(grant CommittedFrontendContinuationGrant, binding ServiceBinding) bool {
-	if !grant.Valid() || !binding.Valid() {
-		return false
-	}
-	return grantMatchesBindingFields(grant, binding)
-}
-
 func grantMatchesBindingFields(grant CommittedFrontendContinuationGrant, binding ServiceBinding) bool {
 	if !binding.Valid() ||
 		grant.GatewayServiceID != binding.Principal ||
@@ -511,6 +438,25 @@ func (gate *ServiceDirectoryGate) CheckFrontendContinuation(
 // All parts of a request decision must use this same immutable publication.
 // Reloading the gate between checking a grant and its Active service fences
 // can combine two individually denying cuts into an allowed request.
+// validContinuationGrant checks the committed grant, socket token, origin
+// protocol, and live binding match without rehashing the roster. The owned
+// grant was validated before this cut was published.
+func (state *directoryState) validContinuationGrant(
+	binding *ServiceBinding, peer AuthenticatedPeer, envelope FrontendContinuationEnvelope,
+) bool {
+	grant, found := state.lookupContinuationPtr(envelope.GrantDigest)
+	if !found || grant.State == ContinuationGrantRetired ||
+		grant.TrustDomain != peer.Identity.TrustDomain ||
+		grant.GatewayServiceID != peer.Identity.Node || grant.PeerKeyDigest != peer.KeyDigest ||
+		grant.GatewaySessionID != binding.SessionID || grant.GatewaySessionRevision != binding.SessionRevision {
+		return false
+	}
+	tokenIndex, tokenFound := continuationTokenIndex(grant.AcceptedConnectionTokens, envelope.ConnToken)
+	return tokenFound && tokenIndex < len(grant.AcceptedConnectionProtocols) &&
+		grant.AcceptedConnectionProtocols[tokenIndex] == envelope.Scope.Protocol &&
+		grantMatchesBindingFields(*grant, *binding)
+}
+
 func (state *directoryState) checkFrontendContinuation(
 	binding *ServiceBinding, peer AuthenticatedPeer, policyGeneration uint64,
 	envelope FrontendContinuationEnvelope, actual FrontendContinuationScopeRecord,
@@ -522,23 +468,10 @@ func (state *directoryState) checkFrontendContinuation(
 		binding.Roles&ServiceRoleGateway == 0 {
 		return DecisionDenyNoPrincipal
 	}
-	grant, found := state.lookupContinuationPtr(envelope.GrantDigest)
-	if !found || grant.State == ContinuationGrantRetired ||
-		grant.TrustDomain != peer.Identity.TrustDomain ||
-		grant.GatewayServiceID != peer.Identity.Node || grant.PeerKeyDigest != peer.KeyDigest ||
-		grant.GatewaySessionID != binding.SessionID || grant.GatewaySessionRevision != binding.SessionRevision {
+	if !state.validContinuationGrant(binding, peer, envelope) {
 		return DecisionDenyCapability
 	}
-	tokenIndex, tokenFound := continuationTokenIndex(grant.AcceptedConnectionTokens, envelope.ConnToken)
-	// The owned grant was validated before this cut was published. Rehashing
-	// every token and scope per request would make admission linear in the
-	// entire drain roster rather than the two binary searches below.
-	if !tokenFound || tokenIndex >= len(grant.AcceptedConnectionProtocols) ||
-		grant.AcceptedConnectionProtocols[tokenIndex] != envelope.Scope.Protocol ||
-		(actual.Action == FrontendActionForwardedData && !containsContinuationScope(state.cut.ForwardedScopes, actual)) {
-		return DecisionDenyCapability
-	}
-	if !grantMatchesBindingFields(*grant, *binding) {
+	if actual.Action == FrontendActionForwardedData && !containsContinuationScope(state.cut.ForwardedScopes, actual) {
 		return DecisionDenyCapability
 	}
 	return DecisionAllow
@@ -619,31 +552,14 @@ func (gate *ServiceDirectoryGate) ServiceCutRefreshNeeded(
 		return false
 	}
 	if envelope != nil {
-		if !envelope.Valid() || !sameContinuationScope(envelope.Scope, actual) {
-			return false
-		}
-		grant, found := state.lookupContinuationPtr(envelope.GrantDigest)
-		if !found || grant.State == ContinuationGrantRetired ||
-			grant.TrustDomain != peer.Identity.TrustDomain ||
-			grant.GatewayServiceID != peer.Identity.Node || grant.PeerKeyDigest != peer.KeyDigest ||
-			grant.GatewaySessionID != binding.SessionID || grant.GatewaySessionRevision != binding.SessionRevision {
-			return false
-		}
-		tokenIndex, tokenFound := continuationTokenIndex(grant.AcceptedConnectionTokens, envelope.ConnToken)
-		if !tokenFound || tokenIndex >= len(grant.AcceptedConnectionProtocols) ||
-			grant.AcceptedConnectionProtocols[tokenIndex] != envelope.Scope.Protocol ||
-			!grantMatchesBindingFields(*grant, *binding) {
+		if !envelope.Valid() || !sameContinuationScope(envelope.Scope, actual) ||
+			!state.validContinuationGrant(binding, peer, *envelope) {
 			return false
 		}
 		if actual.Action == FrontendActionForwardedData {
 			return !containsContinuationScope(state.cut.ForwardedScopes, actual)
 		}
-		if authority.Node != peer.Identity.Node {
-			return false
-		}
-		return state.serviceCutRefreshNeededInternal(binding, peer, authority, actual)
-	}
-	if actual.Action == FrontendActionForwardedData {
+	} else if actual.Action == FrontendActionForwardedData {
 		return false
 	}
 	if authority.Node != peer.Identity.Node {

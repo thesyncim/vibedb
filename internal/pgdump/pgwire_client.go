@@ -380,21 +380,25 @@ func (c *pgWireConn) terminate() {
 	_ = c.w.Flush()
 }
 
-func (c *pgWireConn) simpleQuery(sqlText string) (string, error) {
-	c.readyStatus = 0
+func (c *pgWireConn) writeQuery(sqlText string) error {
 	var hdr [5]byte
 	hdr[0] = 'Q'
 	binary.BigEndian.PutUint32(hdr[1:5], uint32(4+len(sqlText)+1))
 	if _, err := c.w.Write(hdr[:]); err != nil {
-		return "", err
+		return err
 	}
 	if _, err := c.w.WriteString(sqlText); err != nil {
-		return "", err
+		return err
 	}
 	if err := c.w.WriteByte(0); err != nil {
-		return "", err
+		return err
 	}
-	if err := c.w.Flush(); err != nil {
+	return c.w.Flush()
+}
+
+func (c *pgWireConn) simpleQuery(sqlText string) (string, error) {
+	c.readyStatus = 0
+	if err := c.writeQuery(sqlText); err != nil {
 		return "", err
 	}
 	var tag string
@@ -427,19 +431,7 @@ func (c *pgWireConn) streamCopyIn(
 	frameBuf *[]byte,
 	onRows func(delta int64),
 ) (int64, error) {
-	var hdr [5]byte
-	hdr[0] = 'Q'
-	binary.BigEndian.PutUint32(hdr[1:5], uint32(4+len(copySQL)+1))
-	if _, err := c.w.Write(hdr[:]); err != nil {
-		return 0, err
-	}
-	if _, err := c.w.WriteString(copySQL); err != nil {
-		return 0, err
-	}
-	if err := c.w.WriteByte(0); err != nil {
-		return 0, err
-	}
-	if err := c.w.Flush(); err != nil {
+	if err := c.writeQuery(copySQL); err != nil {
 		return 0, err
 	}
 

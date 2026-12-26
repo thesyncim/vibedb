@@ -32,32 +32,7 @@ type routeState struct {
 	last          Route
 	cost          int64
 	cached, found bool
-	slotDirty     [dirtyCap]uint32
-	slotDirtyN    uint8
-}
-
-func (r *routeState) recordSlotDirty(idx uint32) {
-	if r.slotDirtyN < dirtyCap {
-		r.slotDirty[r.slotDirtyN] = idx
-		r.slotDirtyN++
-		return
-	}
-	r.slotDirtyN = dirtyOverflow
-}
-
-func (r *routeState) resetSlots() {
-	n := r.slotDirtyN
-	if n == 0 {
-		return
-	}
-	if n <= dirtyCap {
-		for _, idx := range r.slotDirty[:n] {
-			r.slots[idx] = 0
-		}
-	} else {
-		clear(r.slots)
-	}
-	r.slotDirtyN = 0
+	slotDirty     dirtyList
 }
 
 func (r *routeState) bytes() int64 { return 36*int64(cap(r.labels)) + 8*int64(cap(r.edges)) }
@@ -97,7 +72,7 @@ func (w *Frontier) growRoutes() error {
 	}
 	if w.Limit >= 0 && peak+w.bfsBytes() > w.Limit {
 		w.Queue, w.seen = nil, nil
-		w.seenDirtyN = 0
+		w.seenDirty.n = 0
 	}
 	if w.Charge != nil {
 		if err := w.Charge(peak + w.bfsBytes()); err != nil {
@@ -118,11 +93,11 @@ func (w *Frontier) growRoutes() error {
 	copy(block, r.heap)
 	r.heap = block[:len(r.heap):n]
 	r.slots = block[n:]
-	r.slotDirtyN = 0
+	r.slotDirty.n = 0
 	for i := range labels {
 		b := r.bucket(labels[i].id)
 		r.slots[b] = uint32(i + 1)
-		r.recordSlotDirty(b)
+		r.slotDirty.record(b)
 	}
 	return nil
 }
@@ -212,7 +187,7 @@ func (w *Frontier) RelaxEdge(id uint32, weight uint64, edge int64) error {
 		slot = uint32(len(r.labels))
 		b := r.bucket(id)
 		r.slots[b] = slot
-		r.recordSlotDirty(b)
+		r.slotDirty.record(b)
 	} else {
 		l := &r.labels[slot-1]
 		if cost > l.cost || cost == l.cost && hops > l.hops {
@@ -257,7 +232,7 @@ func (w *Frontier) relaxUnit(id uint32, cost uint64, hops, prevID uint32) error 
 		slot = uint32(len(r.labels))
 		b := r.bucket(id)
 		r.slots[b] = slot
-		r.recordSlotDirty(b)
+		r.slotDirty.record(b)
 	} else {
 		l := &r.labels[slot-1]
 		if cost > l.cost || cost == l.cost && hops > l.hops {
@@ -388,7 +363,7 @@ func (w *Frontier) Search(ctx context.Context, s Source, q Route) ([]uint32, int
 	r.cost = 0
 
 	r.labels, r.heap = r.labels[:0], r.heap[:0]
-	r.resetSlots()
+	r.slotDirty.reset(r.slots)
 	r.current = 0
 	ok, err := s.Endpoints(ctx, q.Src, q.Dst)
 	if err != nil {

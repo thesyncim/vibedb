@@ -250,18 +250,10 @@ func (e *OTLPExporter) Enqueue(span ReadOnlySpan) bool {
 		// DropOldest: overwrite oldest slot and advance head.
 		e.ring[e.head] = span
 		e.head = (e.head + 1) % capLen
-		e.enqueued.Add(1)
-		shouldWake := e.count >= e.batchSize
-		e.mu.Unlock()
-		if shouldWake {
-			e.signalWake()
-		}
-		return true
+	} else {
+		e.ring[(e.head+e.count)%capLen] = span
+		e.count++
 	}
-
-	tail := (e.head + e.count) % capLen
-	e.ring[tail] = span
-	e.count++
 	e.enqueued.Add(1)
 	shouldWake := e.count >= e.batchSize
 	e.mu.Unlock()

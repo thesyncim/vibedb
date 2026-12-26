@@ -194,19 +194,10 @@ func NewServiceBindingReplacement(
 }
 
 func (binding ServiceBinding) Valid() bool {
-	if binding.Principal == (rafttransport.NodeID{}) ||
-		binding.PhysicalNode == (rafttransport.NodeID{}) || binding.PhysicalIncarnation == 0 ||
-		binding.KeyDigest == ([32]byte{}) || !binding.Roles.Valid() || !binding.Lifecycle.Valid() {
+	if !binding.Identity().Valid() {
 		return false
 	}
-	if binding.Roles&ServiceRoleGateway != 0 {
-		if binding.GatewayIncarnation == 0 || binding.SessionID == ([16]byte{}) ||
-			binding.SessionRevision == 0 || binding.ParticipantDigest == ([32]byte{}) {
-			return false
-		}
-	} else if binding.GatewayIncarnation != 0 || binding.SessionID != ([16]byte{}) ||
-		binding.SessionRevision != 0 || binding.ParticipantDigest != ([32]byte{}) ||
-		binding.DrainFenceDigest != ([32]byte{}) {
+	if binding.Roles&ServiceRoleGateway == 0 && binding.DrainFenceDigest != ([32]byte{}) {
 		return false
 	}
 	if binding.Lifecycle == ServiceDraining {
@@ -691,11 +682,6 @@ func newDirectoryState(cut ServiceDirectoryCut) (*directoryState, error) {
 	if !cut.Valid() {
 		return nil, ErrInvalidServiceDirectory
 	}
-	for index := 1; index < len(owned); index++ {
-		if owned[index].Principal == owned[index-1].Principal {
-			return nil, ErrInvalidServiceDirectory
-		}
-	}
 	state := &directoryState{
 		cut:               cut,
 		bindingSlots:      buildBindingSlots(owned),
@@ -714,12 +700,9 @@ func newDirectoryState(cut ServiceDirectoryCut) (*directoryState, error) {
 			seenReplacementPrior[replacement.Prior] = struct{}{}
 		}
 	}
-	for index, grant := range cut.ContinuationGrants {
+	for _, grant := range cut.ContinuationGrants {
 		binding, found := state.lookupBindingPtr(grant.GatewayServiceID)
-		if !found || grant.TrustDomain != cut.TrustDomain || !grantMatchesBinding(grant, *binding) {
-			return nil, ErrInvalidServiceDirectory
-		}
-		if index > 0 && grant.GrantDigest == cut.ContinuationGrants[index-1].GrantDigest {
+		if !found || grant.TrustDomain != cut.TrustDomain || !grantMatchesBindingFields(grant, *binding) {
 			return nil, ErrInvalidServiceDirectory
 		}
 	}

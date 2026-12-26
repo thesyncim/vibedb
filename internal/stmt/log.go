@@ -53,20 +53,18 @@ func (l *Log) Changed(_ context.Context, c *tableaccess.Changes) error {
 
 func (l *Log) add(key, doc []byte) {
 	need := 2*binary.MaxVarintLen64 + len(key) + len(doc)
-	l.block = slices.Grow(l.block, need)
-	b := l.block
-	if len(key) < 0x80 {
-		b = append(b, byte(len(key)))
+	b := slices.Grow(l.block, need)
+	b = appendField(b, key)
+	l.block = appendField(b, doc)
+}
+
+func appendField(b, data []byte) []byte {
+	if len(data) < 0x80 {
+		b = append(b, byte(len(data)))
 	} else {
-		b = binary.AppendUvarint(b, uint64(len(key)))
+		b = binary.AppendUvarint(b, uint64(len(data)))
 	}
-	b = append(b, key...)
-	if len(doc) < 0x80 {
-		b = append(b, byte(len(doc)))
-	} else {
-		b = binary.AppendUvarint(b, uint64(len(doc)))
-	}
-	l.block = append(b, doc...)
+	return append(b, data...)
 }
 
 func (l *Log) flush() error {
