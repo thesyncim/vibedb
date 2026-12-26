@@ -408,13 +408,7 @@ func addNodeDemand(
 		if nodes[index].Endpoint != endpoint {
 			continue
 		}
-		for resource := range autosplit.ResourceCount {
-			if demand[resource] > ^uint64(0)-nodes[index].Used[resource] {
-				nodes[index].Used[resource] = ^uint64(0)
-			} else {
-				nodes[index].Used[resource] += demand[resource]
-			}
-		}
+		addDemandAt(&nodes[index], demand)
 		return true
 	}
 	return false

@@ -364,44 +364,7 @@ func retryDelay(policy FeedbackPolicy, failures uint8) uint64 {
 }
 
 func sourceKeyFor(source autosplit.SourceIdentity) sourceKey {
-	key := sourceKey{
-		low:  0xcbf29ce484222325,
-		high: 0x6eed0e9da4d94a4f,
-	}
-	mixString := func(value string) {
-		key.low = mixSourceUint64(key.low, uint64(len(value)), 0x100000001b3)
-		key.high = mixSourceUint64(key.high, uint64(len(value)), 0x9e3779b185ebca87)
-		for index := 0; index < len(value); index++ {
-			key.low = mixSourceUint64(key.low, uint64(value[index]), 0x100000001b3)
-			key.high = mixSourceUint64(key.high, uint64(value[index]), 0x9e3779b185ebca87)
-		}
-	}
-	mixUint64 := func(value uint64) {
-		key.low = mixSourceUint64(key.low, value, 0x100000001b3)
-		key.high = mixSourceUint64(key.high, value, 0x9e3779b185ebca87)
-	}
-	mixPoint := func(point [8]byte) {
-		for index := range point {
-			mixUint64(uint64(point[index]))
-		}
-	}
-	mixString(string(source.Distribution))
-	mixString(string(source.Shard))
-	mixUint64(uint64(source.AllocationGeneration))
-	mixPoint(source.Range.Start)
-	mixPoint(source.Range.End.Point)
-	if source.Range.End.Max {
-		mixUint64(1)
-	} else {
-		mixUint64(0)
-	}
-	mixUint64(uint64(source.BucketBits))
-	mixUint64(uint64(source.RoutingVersion))
-	mixUint64(uint64(source.OwnershipEpoch))
-	return key
-}
-
-func mixSourceUint64(hash, value, prime uint64) uint64 {
-	hash ^= value
-	return hash * prime
+	h := evidenceHasher{low: 0xcbf29ce484222325, high: 0x6eed0e9da4d94a4f}
+	h.mixSource(source)
+	return sourceKey{low: h.low, high: h.high}
 }

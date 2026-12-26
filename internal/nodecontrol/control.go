@@ -800,11 +800,7 @@ func readRequestHeader(reader io.Reader) (Request, int, error) {
 	if _, err := io.ReadFull(reader, header[:]); err != nil {
 		return Request{}, 0, err
 	}
-	return readRequestHeaderFromBytes(header[:])
-}
-
-func readRequestHeaderFromBytes(header []byte) (Request, int, error) {
-	return openRequestHeader(header)
+	return openRequestHeader(header[:])
 }
 
 func WriteRequest(writer io.Writer, request Request) error {

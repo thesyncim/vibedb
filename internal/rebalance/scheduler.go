@@ -36,19 +36,18 @@ const (
 	MoveReasonBalance
 )
 
+var moveReasonNames = [...]string{
+	MoveReasonDrainEvacuation:     "drain-evacuation",
+	MoveReasonOverloadEvacuation:  "overload-evacuation",
+	MoveReasonFailureDomainRepair: "failure-domain-repair",
+	MoveReasonBalance:             "balance",
+}
+
 func (reason MoveReason) String() string {
-	switch reason {
-	case MoveReasonDrainEvacuation:
-		return "drain-evacuation"
-	case MoveReasonOverloadEvacuation:
-		return "overload-evacuation"
-	case MoveReasonFailureDomainRepair:
-		return "failure-domain-repair"
-	case MoveReasonBalance:
-		return "balance"
-	default:
-		return "unknown"
+	if int(reason) < len(moveReasonNames) && moveReasonNames[reason] != "" {
+		return moveReasonNames[reason]
 	}
+	return "unknown"
 }
 
 // NodeState describes one physical node in a rebalance planning cut.
@@ -340,17 +339,7 @@ func (p *Planner) RecordMoveFailure(rangeID uint64, tick uint64) uint64 {
 	if ceiling < base {
 		ceiling = max(base*16, 64)
 	}
-	delay := base
-	for step := uint8(1); step < state.consecutiveFail && delay < ceiling; step++ {
-		if delay > ceiling-delay {
-			delay = ceiling
-			break
-		}
-		delay <<= 1
-	}
-	if delay > ceiling {
-		delay = ceiling
-	}
+	delay := cappedBackoff(base, ceiling, state.consecutiveFail)
 	if tick > math.MaxUint64-delay {
 		state.backoffUntil = math.MaxUint64
 	} else {
@@ -856,12 +845,7 @@ func applyProjectedMove(src, dst *projectedNode, r *RangeState, policy PlannerPo
 }
 
 func rangeHasNode(replicas []int, nodeIdx int) bool {
-	for _, rep := range replicas {
-		if rep == nodeIdx {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(replicas, nodeIdx)
 }
 
 func replicaSharesDomain(replicas []int, pos int, nodes []projectedNode) bool {
@@ -944,6 +928,17 @@ func comparePlannerCandidates(a, b plannerCandidate) int {
 		return order
 	}
 	return cmp.Compare(a.sourceNode, b.sourceNode)
+}
+
+func cappedBackoff(base, ceiling uint64, failures uint8) uint64 {
+	delay := base
+	for step := uint8(1); step < failures && delay < ceiling; step++ {
+		if delay > ceiling-delay {
+			return ceiling
+		}
+		delay <<= 1
+	}
+	return min(delay, ceiling)
 }
 
 func saturatingSub(a, b uint64) uint64 {

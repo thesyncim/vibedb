@@ -139,14 +139,13 @@ func (spec PreparationSpec) ValidateAgainst(intent gateway.GroupEnrollmentIntent
 		spec.Table == "" || spec.CreateTable == "" || len(spec.Apply.ShardKeys) == 0 {
 		return ErrStale
 	}
-	if len(spec.SourceBootstrap) > MaxSourceBootstrapBytes ||
-		(len(spec.SourceBootstrap) == 0) != (spec.SourceBootstrapDigest == (replication.Digest{})) ||
-		len(spec.SourceBootstrap) != 0 && sha256.Sum256(spec.SourceBootstrap) != spec.SourceBootstrapDigest {
+	if !spec.validSourceBootstrap() {
 		return ErrControl
 	}
 	seenIDs := [4]uint64{}
 	seenNodes := [4]rafttransport.NodeID{}
-	for index, member := range append(append([]PreparationMember(nil), spec.InitialVoters[:]...), spec.Target) {
+	members := [4]PreparationMember{spec.InitialVoters[0], spec.InitialVoters[1], spec.InitialVoters[2], spec.Target}
+	for index, member := range members {
 		if member.MemberID == 0 || member.Node == (rafttransport.NodeID{}) || member.PeerAddress == "" || member.PeerEndpoint == "" ||
 			!member.hasPhysicalIdentity() {
 			return ErrControl
@@ -185,10 +184,7 @@ func (spec PreparationSpec) ValidateAgainst(intent gateway.GroupEnrollmentIntent
 		spec.Target.NodeRevision != intent.TargetNodeRevision {
 		return ErrStale
 	}
-	if spec.Apply.MaxSessions == 0 || spec.Apply.RetryWindow == 0 || spec.Apply.MaxTables <= 0 ||
-		spec.Apply.MaxDocuments <= 0 || spec.Apply.MaxBytes <= 0 || len(spec.SchemaStatements) > 256 ||
-		len(spec.GlobalIndexes) > 255 || spec.Log.MaxFileBytes <= 0 || spec.Log.MaxRecordBytes <= 0 ||
-		spec.Log.MaxRecords == 0 || spec.Log.MaxEntries == 0 || spec.Log.MaxLiveBytes <= 0 {
+	if !spec.validResourceBounds() {
 		return ErrControl
 	}
 	return nil
@@ -239,19 +235,14 @@ func (spec PreparationSpec) ValidateShape() error {
 		spec.ReplicaOrdinal >= gateway.ServingReplicaCount || !spec.SourceCommand.Valid() ||
 		spec.LogicalSchemaDigest == (replication.Digest{}) || spec.TargetStoreID == ([16]byte{}) ||
 		spec.TargetNodeIncarnation == 0 || spec.Table == "" || spec.CreateTable == "" ||
-		spec.Apply.MaxSessions == 0 || spec.Apply.RetryWindow == 0 || spec.Apply.MaxTables <= 0 ||
-		spec.Apply.MaxDocuments <= 0 || spec.Apply.MaxBytes <= 0 || len(spec.Apply.ShardKeys) == 0 ||
-		len(spec.SchemaStatements) > 256 || len(spec.GlobalIndexes) > 255 || spec.Log.MaxFileBytes <= 0 ||
-		spec.Log.MaxRecordBytes <= 0 || spec.Log.MaxRecords == 0 || spec.Log.MaxEntries == 0 || spec.Log.MaxLiveBytes <= 0 {
+		len(spec.Apply.ShardKeys) == 0 || !spec.validResourceBounds() {
 		return ErrControl
 	}
 	if spec.Target.MemberID == 0 || spec.Target.Node == (rafttransport.NodeID{}) || spec.Target.PeerAddress == "" ||
 		spec.Target.NativeAddress == "" || spec.Target.ControlAddress == "" || spec.Target.PeerEndpoint == "" || spec.Target.NativeEndpoint == "" || spec.Target.ControlEndpoint == "" {
 		return ErrControl
 	}
-	if len(spec.SourceBootstrap) > MaxSourceBootstrapBytes ||
-		(len(spec.SourceBootstrap) == 0) != (spec.SourceBootstrapDigest == (replication.Digest{})) ||
-		len(spec.SourceBootstrap) != 0 && sha256.Sum256(spec.SourceBootstrap) != spec.SourceBootstrapDigest {
+	if !spec.validSourceBootstrap() {
 		return ErrControl
 	}
 	if spec.Target.NodeIncarnation != spec.TargetNodeIncarnation || !spec.Target.hasPhysicalIdentity() {
@@ -265,6 +256,19 @@ func (spec PreparationSpec) ValidateShape() error {
 		}
 	}
 	return nil
+}
+
+func (spec PreparationSpec) validSourceBootstrap() bool {
+	return len(spec.SourceBootstrap) <= MaxSourceBootstrapBytes &&
+		(len(spec.SourceBootstrap) == 0) == (spec.SourceBootstrapDigest == (replication.Digest{})) &&
+		(len(spec.SourceBootstrap) == 0 || sha256.Sum256(spec.SourceBootstrap) == spec.SourceBootstrapDigest)
+}
+
+func (spec PreparationSpec) validResourceBounds() bool {
+	return spec.Apply.MaxSessions != 0 && spec.Apply.RetryWindow != 0 && spec.Apply.MaxTables > 0 &&
+		spec.Apply.MaxDocuments > 0 && spec.Apply.MaxBytes > 0 && len(spec.SchemaStatements) <= 256 &&
+		len(spec.GlobalIndexes) <= 255 && spec.Log.MaxFileBytes > 0 && spec.Log.MaxRecordBytes > 0 &&
+		spec.Log.MaxRecords != 0 && spec.Log.MaxEntries != 0 && spec.Log.MaxLiveBytes > 0
 }
 
 func (member PreparationMember) hasPhysicalIdentity() bool {

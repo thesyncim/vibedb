@@ -34,39 +34,28 @@ const (
 	ActionComplete
 )
 
+var actionKindNames = [...]string{
+	ActionAwaitLeader:          "await-leader",
+	ActionAddLearner:           "add-learner",
+	ActionCreateSnapshotBase:   "create-snapshot-base",
+	ActionAwaitSnapshotInstall: "await-snapshot-install",
+	ActionAwaitCatchUp:         "await-catch-up",
+	ActionPromoteVoter:         "promote-voter",
+	ActionTransferLeader:       "transfer-leader",
+	ActionAdvanceOwnership:     "advance-ownership",
+	ActionPublishCatalog:       "publish-catalog",
+	ActionAwaitCatalogDrain:    "await-catalog-drain",
+	ActionRemoveSource:         "remove-source",
+	ActionRefreshCatalogFence:  "refresh-catalog-fence",
+	ActionRetireSource:         "retire-source",
+	ActionComplete:             "complete",
+}
+
 func (kind ActionKind) String() string {
-	switch kind {
-	case ActionAwaitLeader:
-		return "await-leader"
-	case ActionAddLearner:
-		return "add-learner"
-	case ActionCreateSnapshotBase:
-		return "create-snapshot-base"
-	case ActionAwaitSnapshotInstall:
-		return "await-snapshot-install"
-	case ActionAwaitCatchUp:
-		return "await-catch-up"
-	case ActionPromoteVoter:
-		return "promote-voter"
-	case ActionTransferLeader:
-		return "transfer-leader"
-	case ActionAdvanceOwnership:
-		return "advance-ownership"
-	case ActionPublishCatalog:
-		return "publish-catalog"
-	case ActionAwaitCatalogDrain:
-		return "await-catalog-drain"
-	case ActionRemoveSource:
-		return "remove-source"
-	case ActionRefreshCatalogFence:
-		return "refresh-catalog-fence"
-	case ActionRetireSource:
-		return "retire-source"
-	case ActionComplete:
-		return "complete"
-	default:
-		return fmt.Sprintf("action(%d)", uint8(kind))
+	if int(kind) < len(actionKindNames) && actionKindNames[kind] != "" {
+		return actionKindNames[kind]
 	}
+	return fmt.Sprintf("action(%d)", uint8(kind))
 }
 
 // Action is a constant-size next-step result. Member is populated for Raft

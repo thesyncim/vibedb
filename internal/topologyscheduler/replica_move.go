@@ -427,28 +427,7 @@ func compareReplicaMoveWork(
 	if order := cmp.Compare(left.MigrationBytes, right.MigrationBytes); order != 0 {
 		return order
 	}
-	if order := cmp.Compare(left.Source.Distribution, right.Source.Distribution); order != 0 {
-		return order
-	}
-	if order := distribution.ComparePoints(left.Source.Range.Start, right.Source.Range.Start); order != 0 {
-		return order
-	}
-	if order := compareRangeEnds(left.Source.Range.End, right.Source.Range.End); order != 0 {
-		return order
-	}
-	if order := cmp.Compare(left.Source.AllocationGeneration, right.Source.AllocationGeneration); order != 0 {
-		return order
-	}
-	if order := cmp.Compare(left.Source.Shard, right.Source.Shard); order != 0 {
-		return order
-	}
-	if order := cmp.Compare(left.Source.OwnershipEpoch, right.Source.OwnershipEpoch); order != 0 {
-		return order
-	}
-	if order := cmp.Compare(left.Source.RoutingVersion, right.Source.RoutingVersion); order != 0 {
-		return order
-	}
-	if order := cmp.Compare(left.Source.BucketBits, right.Source.BucketBits); order != 0 {
+	if order := compareSourceIdentity(left.Source, right.Source); order != 0 {
 		return order
 	}
 	for resource := range autosplit.ResourceCount {
@@ -715,24 +694,6 @@ func replicaNodeSteadyPressure(
 	return pressure, true
 }
 
-func remainingReplicaDomain(
-	manifest *distribution.Manifest,
-	shard int,
-	domain uint32,
-	nodes []NodeCapacity,
-	workspace *ReplicaMoveWorkspace,
-) bool {
-	metadata, _ := manifest.ShardMetadataAt(shard)
-	for leader := 1; leader < metadata.LeaderCount; leader++ {
-		endpoint, _ := manifest.ShardLeaderAt(shard, leader)
-		node, ok := placementNodeOrdinal(&workspace.placement, nodes, endpoint)
-		if !ok || nodes[node].FailureDomain == domain {
-			return true
-		}
-	}
-	return false
-}
-
 func reserveReplicaMove(
 	targetNode int,
 	candidate *ReplicaMoveCandidate,
@@ -754,65 +715,25 @@ func replicaMoveFingerprint(
 	nodes []NodeCapacity,
 	policy ReplicaMovePolicy,
 ) capacityPlacementEvidence {
-	fingerprint := capacityPlacementEvidence{
-		low: 0x84222325cbf29ce4, high: 0x94d049bb133111eb,
-	}
-	mix := func(value uint64) {
-		fingerprint.low = mixCapacityPlacement(fingerprint.low, value, 0x100000001b3)
-		fingerprint.high = mixCapacityPlacement(fingerprint.high, value, 0x9e3779b185ebca87)
-	}
-	mixString := func(value string) {
-		mix(uint64(len(value)))
-		for index := 0; index < len(value); index++ {
-			mix(uint64(value[index]))
-		}
-	}
-	mixPoint := func(point distribution.KeyspacePoint) {
-		for index := range point {
-			mix(uint64(point[index]))
-		}
-	}
-	mix(uint64(len(candidates)))
+	h := evidenceHasher{low: 0x84222325cbf29ce4, high: 0x94d049bb133111eb}
+	h.mixUint64(uint64(len(candidates)))
 	for index := range candidates {
 		candidate := &candidates[index]
-		mix(candidate.CatalogGeneration)
-		mixString(string(candidate.Source.Distribution))
-		mixString(string(candidate.Source.Shard))
-		mix(uint64(candidate.Source.AllocationGeneration))
-		mixPoint(candidate.Source.Range.Start)
-		mixPoint(candidate.Source.Range.End.Point)
-		mix(boolPlacementValue(candidate.Source.Range.End.Max))
-		mix(uint64(candidate.Source.BucketBits))
-		mix(uint64(candidate.Source.RoutingVersion))
-		mix(uint64(candidate.Source.OwnershipEpoch))
+		h.mixUint64(candidate.CatalogGeneration)
+		h.mixSource(candidate.Source)
 		for resource := range autosplit.ResourceCount {
-			mix(candidate.Demand[resource])
+			h.mixUint64(candidate.Demand[resource])
 		}
-		mix(candidate.MigrationBytes)
+		h.mixUint64(candidate.MigrationBytes)
 	}
-	mix(uint64(len(nodes)))
-	for index := range nodes {
-		node := &nodes[index]
-		mix(node.CatalogGeneration)
-		mixString(string(node.Endpoint))
-		mix(uint64(node.FailureDomain))
-		mix(uint64(node.Flags))
-		for resource := range autosplit.ResourceCount {
-			mix(node.Capacity[resource])
-			mix(node.Used[resource])
-		}
-		mix(node.MigrationCapacity)
-		mix(node.MigrationUsed)
-		mix(uint64(node.MaxReceives))
-		mix(uint64(node.ActiveReceives))
-	}
-	mix(uint64(policy.MaxMoves))
-	mix(uint64(policy.MaxMovesPerSourceNode))
-	mix(uint64(policy.MaxMovesPerTargetNode))
-	mix(policy.MinProjectedReliefPPM)
-	mix(policy.MaxProjectedPressurePPM)
-	mix(policy.MaxPhysicalMigrationBytes)
-	mix(boolPlacementValue(policy.DistinctFailureDomains))
-	mix(boolPlacementValue(policy.RequireEnrolledTarget))
-	return fingerprint
+	h.mixNodes(nodes)
+	h.mixUint64(uint64(policy.MaxMoves))
+	h.mixUint64(uint64(policy.MaxMovesPerSourceNode))
+	h.mixUint64(uint64(policy.MaxMovesPerTargetNode))
+	h.mixUint64(policy.MinProjectedReliefPPM)
+	h.mixUint64(policy.MaxProjectedPressurePPM)
+	h.mixUint64(policy.MaxPhysicalMigrationBytes)
+	h.mixUint64(boolPlacementValue(policy.DistinctFailureDomains))
+	h.mixUint64(boolPlacementValue(policy.RequireEnrolledTarget))
+	return h.finish()
 }

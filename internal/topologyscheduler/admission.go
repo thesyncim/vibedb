@@ -171,30 +171,7 @@ func compareCandidates(left, right SplitCandidate) int {
 	if order := cmp.Compare(left.CatalogGeneration, right.CatalogGeneration); order != 0 {
 		return order
 	}
-	if order := cmp.Compare(a.Source.Distribution, b.Source.Distribution); order != 0 {
-		return order
-	}
-	if order := distribution.ComparePoints(a.Source.Range.Start, b.Source.Range.Start); order != 0 {
-		return order
-	}
-	if order := compareRangeEnds(a.Source.Range.End, b.Source.Range.End); order != 0 {
-		return order
-	}
-	if order := cmp.Compare(
-		a.Source.AllocationGeneration, b.Source.AllocationGeneration,
-	); order != 0 {
-		return order
-	}
-	if order := cmp.Compare(a.Source.Shard, b.Source.Shard); order != 0 {
-		return order
-	}
-	if order := cmp.Compare(a.Source.OwnershipEpoch, b.Source.OwnershipEpoch); order != 0 {
-		return order
-	}
-	if order := cmp.Compare(a.Source.RoutingVersion, b.Source.RoutingVersion); order != 0 {
-		return order
-	}
-	if order := cmp.Compare(a.Source.BucketBits, b.Source.BucketBits); order != 0 {
+	if order := compareSourceIdentity(a.Source, b.Source); order != 0 {
 		return order
 	}
 	if order := cmp.Compare(a.Kind, b.Kind); order != 0 {
@@ -227,6 +204,31 @@ func compareCandidates(left, right SplitCandidate) int {
 		return order
 	}
 	return cmp.Compare(a.MigrationTaxPPM, b.MigrationTaxPPM)
+}
+
+func compareSourceIdentity(a, b autosplit.SourceIdentity) int {
+	if order := cmp.Compare(a.Distribution, b.Distribution); order != 0 {
+		return order
+	}
+	if order := distribution.ComparePoints(a.Range.Start, b.Range.Start); order != 0 {
+		return order
+	}
+	if order := compareRangeEnds(a.Range.End, b.Range.End); order != 0 {
+		return order
+	}
+	if order := cmp.Compare(a.AllocationGeneration, b.AllocationGeneration); order != 0 {
+		return order
+	}
+	if order := cmp.Compare(a.Shard, b.Shard); order != 0 {
+		return order
+	}
+	if order := cmp.Compare(a.OwnershipEpoch, b.OwnershipEpoch); order != 0 {
+		return order
+	}
+	if order := cmp.Compare(a.RoutingVersion, b.RoutingVersion); order != 0 {
+		return order
+	}
+	return cmp.Compare(a.BucketBits, b.BucketBits)
 }
 
 func compareRangeEnds(left, right distribution.KeyspaceEnd) int {

@@ -159,7 +159,7 @@ func (journal *FileJournal) PublishReplicaAction(ctx context.Context, expected u
 			_ = journal.root.Remove(temporary)
 		}
 	}()
-	if err = writeReplicaActionBytes(file, raw); err == nil {
+	if err = writeFull(file, raw); err == nil {
 		err = file.Sync()
 	}
 	if closeErr := file.Close(); err == nil {
@@ -381,22 +381,6 @@ func openReplicaActionRegular(root *os.Root, name string, flags int, mode os.Fil
 		return nil, errors.Join(ErrControl, afterErr, statErr)
 	}
 	return file, nil
-}
-
-func writeReplicaActionBytes(writer io.Writer, raw []byte) error {
-	for len(raw) != 0 {
-		n, err := writer.Write(raw)
-		if n > 0 {
-			raw = raw[n:]
-		}
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-	}
-	return nil
 }
 
 func syncReplicaActionRoot(root *os.Root) error {
