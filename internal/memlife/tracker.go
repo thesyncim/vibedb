@@ -10,6 +10,7 @@ package memlife
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -147,6 +148,13 @@ func LiveAllocs(tag Tag) uint64 {
 	return uint64(max(counters[tag].liveAllocs.Load(), 0))
 }
 
+func clampInt64(size uint64) int64 {
+	if size > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(size)
+}
+
 // AddLive increments the live byte and allocation counters for tag.
 // Fast path: atomics only, zero heap allocations.
 func AddLive(tag Tag, size uint64) {
@@ -154,7 +162,7 @@ func AddLive(tag Tag, size uint64) {
 		return
 	}
 	c := &counters[tag]
-	cur := c.liveBytes.Add(int64(size))
+	cur := c.liveBytes.Add(clampInt64(size))
 	c.liveAllocs.Add(1)
 	c.totalAllocs.Add(1)
 	updatePeak(&c.peakBytes, cur)
@@ -167,7 +175,7 @@ func SubLive(tag Tag, size uint64) {
 		return
 	}
 	c := &counters[tag]
-	subClamped(&c.liveBytes, int64(size))
+	subClamped(&c.liveBytes, clampInt64(size))
 	subClamped(&c.liveAllocs, 1)
 	c.totalFrees.Add(1)
 }

@@ -10,19 +10,32 @@ import (
 	"github.com/thesyncim/vibedb/internal/clustercontrol"
 )
 
-// commandUsages holds the commands whose usage is richer than their
-// one-line synopsis in usageLines.
-var commandUsages = map[string]func(io.Writer){
-	"cluster backup":  clusterBackupUsage,
-	"cluster doctor":  clusterDoctorUsage,
-	"cluster pitr":    clusterPITRUsage,
-	"cluster policy":  clusterPolicyUsage,
-	"cluster upgrade": clusterUpgradeUsage,
-}
-
-func init() {
-	for _, op := range []string{clustercontrol.OpNodes, clustercontrol.OpJoin, clustercontrol.OpRebalance, clustercontrol.OpDecommission, clustercontrol.OpStatus} {
-		commandUsages[clusterControlCommand(op)] = func(w io.Writer) { clusterControlUsage(w, op) }
+// lookupCommandUsage returns the detailed usage printer for commands whose
+// usage is richer than their one-line synopsis in usageLines.
+func lookupCommandUsage(command string) func(io.Writer) {
+	switch command {
+	case "cluster backup":
+		return clusterBackupUsage
+	case "cluster doctor":
+		return clusterDoctorUsage
+	case "cluster pitr":
+		return clusterPITRUsage
+	case "cluster policy":
+		return clusterPolicyUsage
+	case "cluster upgrade":
+		return clusterUpgradeUsage
+	case clusterControlCommand(clustercontrol.OpNodes):
+		return func(w io.Writer) { clusterControlUsage(w, clustercontrol.OpNodes) }
+	case clusterControlCommand(clustercontrol.OpJoin):
+		return func(w io.Writer) { clusterControlUsage(w, clustercontrol.OpJoin) }
+	case clusterControlCommand(clustercontrol.OpRebalance):
+		return func(w io.Writer) { clusterControlUsage(w, clustercontrol.OpRebalance) }
+	case clusterControlCommand(clustercontrol.OpDecommission):
+		return func(w io.Writer) { clusterControlUsage(w, clustercontrol.OpDecommission) }
+	case clusterControlCommand(clustercontrol.OpStatus):
+		return func(w io.Writer) { clusterControlUsage(w, clustercontrol.OpStatus) }
+	default:
+		return nil
 	}
 }
 
@@ -49,7 +62,7 @@ func usageError(w io.Writer, command, format string, args ...any) int {
 // synopsis matches it.
 func commandUsage(w io.Writer, command string) {
 	for prefix := command; prefix != ""; {
-		if print, ok := commandUsages[prefix]; ok {
+		if print := lookupCommandUsage(prefix); print != nil {
 			print(w)
 			return
 		}

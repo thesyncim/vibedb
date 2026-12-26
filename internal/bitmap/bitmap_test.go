@@ -70,6 +70,25 @@ func TestBitmapContainersAndOps(t *testing.T) {
 	if !slices.Equal(gotOr, []uint32{5, 10, 20, 70_000, 70_005}) {
 		t.Fatalf("Arena OrSpanBitmap got %v", gotOr)
 	}
+
+	// Verify AppendSorted and SetSorted deduplicate sorted duplicate inputs.
+	dupArr := []uint32{1, 1, 5, 5, 5, 9, 100, 100, 70_000, 70_000}
+	spDup, _ := arena.AppendSorted(dupArr, runBuf)
+	if spDup.Card != 5 {
+		t.Fatalf("AppendSorted dup card = %d, want 5", spDup.Card)
+	}
+	var dupBM Bitmap
+	dupBM.SetSorted(dupArr, nil)
+	if dupBM.Card != 5 {
+		t.Fatalf("SetSorted dup card = %d, want 5", dupBM.Card)
+	}
+	wireDup, err := dupBM.MarshalAppend(nil)
+	if err != nil {
+		t.Fatalf("MarshalAppend dupBM: %v", err)
+	}
+	if _, err := Unmarshal(wireDup); err != nil {
+		t.Fatalf("Unmarshal dupBM: %v", err)
+	}
 }
 
 func TestBitmapCodecFailClosed(t *testing.T) {

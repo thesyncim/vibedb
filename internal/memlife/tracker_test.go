@@ -349,3 +349,30 @@ func TestHeapArenaAllocOverflowAndBoundaries(t *testing.T) {
 		t.Fatalf("NewArena(invalid tag) = %v, want ErrInvalidSize", err)
 	}
 }
+
+func TestHeapArenaSubRegionDoesNotDoubleFree(t *testing.T) {
+	Reset()
+	defer Reset()
+	b := NewHeapBackend()
+	defer b.Close()
+
+	a, err := b.NewArena(TagStoreIOArena, 1024)
+	if err != nil {
+		t.Fatalf("NewArena: %v", err)
+	}
+	r, err := a.Alloc(100)
+	if err != nil {
+		t.Fatalf("Alloc(100): %v", err)
+	}
+	if err := r.Release(); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	ts := TagSnapshot(TagStoreIOArena)
+	if ts.LiveBytes != 1024 || ts.LiveAllocs != 1 || ts.TotalFrees != 0 {
+		t.Fatalf("sub-region Release corrupted parent arena counters: %+v", ts)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatalf("Arena.Close: %v", err)
+	}
+	AssertNoLeaks(t, TagStoreIOArena)
+}

@@ -818,16 +818,16 @@ func prepareRF3ApplyOptions(input prepareRF3Apply) (sqldriver.ReplicatedApplyOpt
 	return result, nil
 }
 
-func buildPreparedRF3Manifest(input prepareRF3Manifest, nodes [3]rafttransport.NodeID, p map[string]string) persistedRF3Manifest {
+func buildPreparedRF3Manifest(input prepareRF3Manifest, nodes [3]rafttransport.NodeID, p preparedRF3Paths) persistedRF3Manifest {
 	childRoot := filepath.Join(input.Root, "split-children")
 	wal := persistedRF3WAL{
-		Path: p["wal"], KeyID: input.WAL.KeyID, KeyMaterialPath: p["key"],
+		Path: p.wal, KeyID: input.WAL.KeyID, KeyMaterialPath: p.key,
 		MaxFileBytes: input.WAL.MaxFileBytes, MaxRecordBytes: input.WAL.MaxRecordBytes,
 		MaxRecords: input.WAL.MaxRecords, MaxEntries: input.WAL.MaxEntries,
 		MaxLiveBytes: input.WAL.MaxLiveBytes,
 	}
 	childWAL := persistedRF3SplitChildWAL{
-		KeyID: input.WAL.KeyID, KeyMaterialPath: p["key"],
+		KeyID: input.WAL.KeyID, KeyMaterialPath: p.key,
 		MaxFileBytes: input.WAL.MaxFileBytes, MaxRecordBytes: input.WAL.MaxRecordBytes,
 		MaxRecords: input.WAL.MaxRecords, MaxEntries: input.WAL.MaxEntries,
 		MaxLiveBytes: input.WAL.MaxLiveBytes,
@@ -861,7 +861,7 @@ func buildPreparedRF3Manifest(input prepareRF3Manifest, nodes [3]rafttransport.N
 	m := persistedRF3Manifest{
 		WAL: wal,
 		SQL: persistedRF3SQL{
-			Path: p["sql"], IdentityPath: p["identity"], ApplyIdentityPath: p["apply"],
+			Path: p.sql, IdentityPath: p.identity, ApplyIdentityPath: p.apply,
 		},
 		Route: persistedRF3GroupRoute{
 			ClusterID: input.ClusterID, ClusterIncarnation: input.ClusterIncarnation,
@@ -969,6 +969,20 @@ func syncPrepareRF3Directory(path string) error {
 	return errors.Join(directory.Sync(), directory.Close())
 }
 
-func preparedRF3MemberPaths(root string) map[string]string {
-	return map[string]string{"wal": filepath.Join(root, "member.wal"), "sql": filepath.Join(root, "member.vdb"), "identity": filepath.Join(root, "sql-identity.vibejson"), "apply": filepath.Join(root, "apply-identity.vibejson"), "key": filepath.Join(root, "wal-key")}
+type preparedRF3Paths struct {
+	wal      string
+	sql      string
+	identity string
+	apply    string
+	key      string
+}
+
+func preparedRF3MemberPaths(root string) preparedRF3Paths {
+	return preparedRF3Paths{
+		wal:      filepath.Join(root, "member.wal"),
+		sql:      filepath.Join(root, "member.vdb"),
+		identity: filepath.Join(root, "sql-identity.vibejson"),
+		apply:    filepath.Join(root, "apply-identity.vibejson"),
+		key:      filepath.Join(root, "wal-key"),
+	}
 }

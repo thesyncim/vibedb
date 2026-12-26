@@ -97,7 +97,7 @@ func (m *Module) resolveChecked(name string, params, results uint16) (FuncHandle
 }
 
 func (m *Module) resolveOptional(name string, params, results uint16) (FuncHandle, error) {
-	fn, ok := m.funcHandles[name]
+	fn, ok := m.funcHandles.GetString(name)
 	if !ok {
 		return FuncHandle{}, nil
 	}

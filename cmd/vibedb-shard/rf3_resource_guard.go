@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 )
 
@@ -92,16 +93,15 @@ func newRF3DiskSpaceGuard(cfg rf3DiskGuardConfig) (*resourceguard.DiskSpaceGuard
 // owned by manifest (plus any explicit override path and manifest parent dir).
 func rf3DiskGuardPaths(manifest *rf3Manifest, manifestPath, overridePath string) []string {
 	var paths []string
-	seen := make(map[string]struct{}, 8)
+	seen := bytemap.NewSet(8)
 	add := func(p string) {
 		if p == "" {
 			return
 		}
 		clean := filepath.Clean(p)
-		if _, dup := seen[clean]; dup {
+		if !seen.AddString(clean) {
 			return
 		}
-		seen[clean] = struct{}{}
 		paths = append(paths, clean)
 	}
 

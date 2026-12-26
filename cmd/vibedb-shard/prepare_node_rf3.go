@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -158,7 +159,7 @@ func provisionRF3Node(input prepareRF3NodeManifest) (resultErr error) {
 	var firstReplica persistedRF3ReplicaControl
 	var firstSplit persistedRF3NodeSplitControl
 	unionNodes := make(map[rafttransport.NodeID]string, rf3ManifestMembers*len(input.Groups))
-	unionAddresses := make(map[string]rafttransport.NodeID, rf3ManifestMembers*len(input.Groups))
+	unionAddresses := bytemap.NewTable[rafttransport.NodeID](rf3ManifestMembers * len(input.Groups))
 	for i, group := range input.Groups {
 		if group.Root != filepath.Join(input.Root, fmt.Sprintf("group-%d", i)) || group.DevelopmentOnly {
 			return errPrepareRF3
@@ -177,11 +178,11 @@ func provisionRF3Node(input prepareRF3NodeManifest) (resultErr error) {
 			if prior, found := unionNodes[nodes[ordinal]]; found && prior != peer.PeerAddress {
 				return errPrepareRF3
 			}
-			if prior, found := unionAddresses[peer.PeerAddress]; found && prior != nodes[ordinal] {
+			if prior, found := unionAddresses.GetString(peer.PeerAddress); found && prior != nodes[ordinal] {
 				return errPrepareRF3
 			}
 			unionNodes[nodes[ordinal]] = peer.PeerAddress
-			unionAddresses[peer.PeerAddress] = nodes[ordinal]
+			unionAddresses.PutString(peer.PeerAddress, nodes[ordinal])
 		}
 		prepared := buildPreparedRF3Manifest(group, nodes, preparedRF3MemberPaths(group.Root))
 		current := raftstore.NodeIdentity{ClusterID: member.ClusterID, ClusterIncarnation: member.ClusterIncarnation, NodeID: [16]byte(local)}

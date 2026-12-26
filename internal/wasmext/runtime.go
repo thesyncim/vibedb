@@ -16,6 +16,7 @@ import (
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/sys"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // Module is an immutable, JIT-compiled WebAssembly 2.0 (+128-bit SIMD) module
@@ -28,7 +29,7 @@ type Module struct {
 	compiled    wazero.CompiledModule
 	wasi        *wasiRegistry
 	exportNames []string
-	funcHandles map[string]FuncHandle
+	funcHandles *bytemap.Table[FuncHandle]
 	hasInit     bool
 	initSlot    uint32
 }
@@ -126,7 +127,7 @@ func Compile(ctx context.Context, wasmBytes []byte, cfg Config) (*Module, error)
 	}
 	sort.Strings(names)
 
-	handles := make(map[string]FuncHandle, len(names))
+	handles := bytemap.NewTable[FuncHandle](len(names))
 	hasInit := false
 	var initSlot uint32
 	for i, name := range names {
@@ -137,7 +138,7 @@ func Compile(ctx context.Context, wasmBytes []byte, cfg Config) (*Module, error)
 			numResult: uint16(len(def.ResultTypes())),
 			valid:     true,
 		}
-		handles[name] = h
+		handles.PutString(name, h)
 		if name == "_initialize" && h.numParams == 0 && h.numResult == 0 {
 			hasInit = true
 			initSlot = h.slot
@@ -162,7 +163,7 @@ func (m *Module) ResolveFunc(name string) (FuncHandle, error) {
 	if m.closed.Load() {
 		return FuncHandle{}, ErrModuleClosed
 	}
-	h, ok := m.funcHandles[name]
+	h, ok := m.funcHandles.GetString(name)
 	if !ok {
 		return FuncHandle{}, fmt.Errorf("%w: %s", ErrExportNotFound, name)
 	}
