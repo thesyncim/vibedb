@@ -803,16 +803,17 @@ func (d *StatefulDecoder) decodeBytesCol(col *Column, body []byte, pos, rows int
 			return 0, ErrStreamCorrupt
 		}
 		bw := int(body[pos])
-		packLen := int(binary.LittleEndian.Uint32(body[pos+1 : pos+5]))
+		packLenU := uint64(binary.LittleEndian.Uint32(body[pos+1 : pos+5]))
 		pos += 5
-		if bw > 32 || packLen != (rows*bw+7)>>3 || pos+packLen > len(body) {
+		if bw > 32 || packLenU != (uint64(rows)*uint64(bw)+7)>>3 || packLenU > uint64(len(body)-pos) {
 			return 0, ErrStreamCorrupt
 		}
+		packLen := int(packLenU)
 		pack := body[pos : pos+packLen]
 		pos += packLen
 		dc := uint32(d.dict.count())
 		var bitPos uint64
-		mask := uint64((1 << uint(bw)) - 1)
+		mask := (uint64(1) << uint(bw)) - 1
 		for r := range rows {
 			var code uint32
 			if bw > 0 {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -410,9 +411,9 @@ func (m *mockS3Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		sum := sha256.Sum256(data)
 		hdr := http.Header{
 			"Content-Length": {strconv.Itoa(len(data))},
-			"ETag":           {`"` + hex.EncodeToString(sum[:]) + `"`},
 			"Last-Modified":  {time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Format(http.TimeFormat)},
 		}
+		hdr.Set("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
 		return mockHTTPResp(http.StatusOK, hdr, ""), nil
 
 	case http.MethodDelete:
@@ -1415,4 +1416,80 @@ func BenchmarkS3SignV4Cached(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestParseRetryAfterOverflowClamped(t *testing.T) {
+	d, ok := parseRetryAfter("99999999999999", time.Unix(0, 0))
+	if !ok || d != time.Duration(math.MaxInt64) {
+		t.Fatalf("parseRetryAfter overflow = (%v, %v), want (%v, true)", d, ok, time.Duration(math.MaxInt64))
+	}
+}
+
+func TestSweepTempFilesPreservesActiveTemp(t *testing.T) {
+	fs, err := NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(fs.root, "wal")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	tmp, activePath, err := fs.createActiveTemp(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = tmp.Close()
+		fs.unregisterActiveTemp(activePath)
+	}()
+	stalePath := filepath.Join(dir, fileStoreTempPrefix+"stale")
+	if err := os.WriteFile(stalePath, []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deleted, _, err := fs.SweepTempFiles(context.Background())
+	if err != nil || deleted != 1 {
+		t.Fatalf("SweepTempFiles = (%d, %v), want (1, nil)", deleted, err)
+	}
+	if _, err := os.Stat(activePath); err != nil {
+		t.Fatalf("active temp file was deleted: %v", err)
+	}
+	if _, err := os.Stat(stalePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale temp file survived: %v", err)
+	}
+}
+
+func TestArchiveBaseBackupRepairsSameSizeCorruptETag(t *testing.T) {
+	ctx := context.Background()
+	mem := newMockS3Transport("repair-bkt", true, 0)
+	s, err := NewS3Store(S3Config{
+		Endpoint:        "http://127.0.0.1:9000",
+		Region:          "us-east-1",
+		Bucket:          "repair-bkt",
+		AccessKeyID:     "AKIA",
+		SecretAccessKey: "SECRET",
+		UsePathStyle:    true,
+		Transport:       mem,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := []byte("valid-backup-payload")
+	digest := sha256Hex(good)
+	// Seed same-size corrupted bytes so Head returns matching Size but mismatched SHA-256 ETag.
+	corrupt := bytes.Repeat([]byte("X"), len(good))
+	mem.mu.Lock()
+	mem.objects[blobObjectKey(digest)] = corrupt
+	mem.mu.Unlock()
+	arch := NewArchiver(s)
+	m, err := arch.ArchiveBaseBackup(ctx, "b1", 1, 100, []ArtifactInput{{Path: "data.vdb", Data: good}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.NewChunkCount != 1 || m.ReusedChunkCount != 0 {
+		t.Fatalf("expected corrupt same-size blob repair (new=1 reused=0), got new=%d reused=%d", m.NewChunkCount, m.ReusedChunkCount)
+	}
+	got, err := s.Get(ctx, blobObjectKey(digest))
+	if err != nil || !bytes.Equal(got, good) {
+		t.Fatalf("blob not repaired: err=%v got=%q", err, got)
+	}
 }

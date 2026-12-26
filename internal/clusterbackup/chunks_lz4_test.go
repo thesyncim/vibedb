@@ -246,3 +246,12 @@ func BenchmarkChunkPackUnpack64K(b *testing.B) {
 		releaseChunkCodecScratch(sc)
 	}
 }
+
+func TestParseChunkTempNameReturnsDigest(t *testing.T) {
+	want := sha256.Sum256([]byte("chunk-temp-digest"))
+	name := chunkTempName(want, 0x1a)
+	got, ok := parseChunkTempName(name)
+	if !ok || got != want {
+		t.Fatalf("parseChunkTempName(%q) = (%x, %v), want (%x, true)", name, got, ok, want)
+	}
+}

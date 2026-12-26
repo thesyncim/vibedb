@@ -817,10 +817,17 @@ func RestoreToPointInTime(
 
 	restoredDBPath := filepath.Join(absOut, "restored.vdb")
 	stageJournalPath := durable.RecoveryJournalPath(stageDBPath)
+	destJournalPath := durable.RecoveryJournalPath(restoredDBPath)
 	if _, jErr := os.Stat(stageJournalPath); jErr == nil {
-		if err := os.Rename(stageJournalPath, durable.RecoveryJournalPath(restoredDBPath)); err != nil {
+		if err := os.Rename(stageJournalPath, destJournalPath); err != nil {
 			return RestoreResult{}, fmt.Errorf("pitr: commit restored db journal: %w", err)
 		}
+	} else if errors.Is(jErr, os.ErrNotExist) {
+		if err := os.Remove(destJournalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return RestoreResult{}, fmt.Errorf("pitr: clear stale restored db journal: %w", err)
+		}
+	} else {
+		return RestoreResult{}, fmt.Errorf("pitr: stat staged db journal: %w", jErr)
 	}
 	if err := os.Rename(stageDBPath, restoredDBPath); err != nil {
 		return RestoreResult{}, fmt.Errorf("pitr: commit restored db: %w", err)
@@ -866,7 +873,9 @@ func RestoreToPointInTime(
 	if err := writeFileAtomic(manifestPath, manifestRaw); err != nil {
 		return RestoreResult{}, err
 	}
-	_ = syncDir(absOut)
+	if err := syncDir(absOut); err != nil {
+		return RestoreResult{}, fmt.Errorf("pitr: fsync output directory: %w", err)
+	}
 	committed = true
 
 	return RestoreResult{

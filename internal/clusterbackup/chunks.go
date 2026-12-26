@@ -594,8 +594,8 @@ func resumeTempName(operation [sha256.Size]byte) string {
 }
 
 func parseChunkTempName(name string) (digest [sha256.Size]byte, ok bool) {
-	if _, _, ok := parseArtifactName(name, "tk-"); ok {
-		return digest, true
+	if d, _, ok := parseArtifactName(name, "tk-"); ok {
+		return d, true
 	}
 	// Also tolerate non-hex-31bit uint64 nonce suffixes on tk-<64hex>-<hex>.
 	const prefix = "tk-"

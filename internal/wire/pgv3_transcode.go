@@ -568,6 +568,13 @@ func decodeBytesCol(col *Column, enc ColEncoding, payload []byte, rows, maxBytes
 			if err != nil {
 				return ErrFrameCorrupt
 			}
+			nextLen := uint64(len(col.byteArena)) + uint64(len(sc.trialBuf))
+			if maxBytes > 0 && nextLen > uint64(maxBytes) {
+				return ErrFrameMemLimit
+			}
+			if nextLen > math.MaxUint32 {
+				return ErrFrameCorrupt
+			}
 			col.byteArena = append(col.byteArena, sc.trialBuf...)
 		}
 		starts[rows] = uint32(len(col.byteArena))

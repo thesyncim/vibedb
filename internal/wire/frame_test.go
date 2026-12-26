@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/internal/codec"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -435,5 +436,13 @@ func TestVWF1DictAndPGv3BoundsFailClosed(t *testing.T) {
 	}
 	if _, err := TranscodeToPGv3DataRowsInto(nil, &Frame{Rows: -1}, nil, nil); !errors.Is(err, ErrFrameInvalid) {
 		t.Fatalf("negative rows: got %v want ErrFrameInvalid", err)
+	}
+	shredVals := make([][]byte, 16)
+	for i := range shredVals {
+		shredVals[i] = []byte("prefix-template-value-0123456789")
+	}
+	shredPayload := codec.MarshalShredInto(nil, shredVals)
+	if err := decodeBytesCol(col, EncShred, shredPayload, len(shredVals), 32, &sc); !errors.Is(err, ErrFrameMemLimit) {
+		t.Fatalf("EncShred over mem limit: got %v want ErrFrameMemLimit", err)
 	}
 }

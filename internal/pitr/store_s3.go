@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -424,6 +425,9 @@ func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 	if secs, err := strconv.Atoi(raw); err == nil {
 		if secs <= 0 {
 			return 0, true
+		}
+		if secs > math.MaxInt64/int(time.Second) {
+			return time.Duration(math.MaxInt64), true
 		}
 		return time.Duration(secs) * time.Second, true
 	}
