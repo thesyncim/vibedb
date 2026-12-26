@@ -48,7 +48,7 @@ func rabitqExactTopK(vecs []float32, n, dim int, q []float32, k int, metric Metr
 		case MetricL2:
 			d = L2SqF32(v, q)
 		case MetricCosine:
-			d = 1 - CosineF32(v, q)
+			d = CosineF32(v, q)
 		default:
 			d = -DotF32(v, q)
 		}

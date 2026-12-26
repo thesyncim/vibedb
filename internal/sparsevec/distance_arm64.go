@@ -328,22 +328,55 @@ func l2SqNEON(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) floa
 			}
 			continue
 		}
-		iEnd, jEnd := i+4, j+4
-		for i < iEnd && j < jEnd {
-			ai := aIdx[i]
-			bj := bIdx[j]
-			if ai == bj {
-				d := float64(aVal[i]) - float64(bVal[j])
-				sum += d * d
+		// Compute exact zero-cancellation L2Sq for all indices <= lim = min(aLast, bLast)
+		// using NEON masks: matched lanes accumulate (a - b)^2 directly, unmatched
+		// lanes accumulate a^2 or b^2. Elements > lim stay for the next block.
+		lim := aLast
+		if bLast < lim {
+			lim = bLast
+		}
+		_ = aVal[i+3]
+		vbf := archsimd.LoadFloat32x4Array((*[4]float32)(bVal[j : j+4]))
+		p0 := archsimd.BroadcastFloat32x4(aVal[i]).Masked(m0)
+		p1 := archsimd.BroadcastFloat32x4(aVal[i+1]).Masked(m1)
+		p2 := archsimd.BroadcastFloat32x4(aVal[i+2]).Masked(m2)
+		p3 := archsimd.BroadcastFloat32x4(aVal[i+3]).Masked(m3)
+		bMatch := m0.Or(m1).Or(m2.Or(m3))
+		diff := p0.Add(p1).Add(p2.Add(p3)).Sub(vbf).Masked(bMatch)
+		accA = diff.MulAdd(diff, accA)
+
+		bOnly := vb.LessEqual(archsimd.BroadcastUint32x4(lim)).And(bMatch.Not())
+		vbOnly := vbf.Masked(bOnly)
+		accB = vbOnly.MulAdd(vbOnly, accB)
+
+		if aFirst <= lim && m0.ToInt32x4().ReduceMin() == 0 {
+			v := float64(aVal[i])
+			sum += v * v
+		}
+		if aIdx[i+1] <= lim && m1.ToInt32x4().ReduceMin() == 0 {
+			v := float64(aVal[i+1])
+			sum += v * v
+		}
+		if aIdx[i+2] <= lim && m2.ToInt32x4().ReduceMin() == 0 {
+			v := float64(aVal[i+2])
+			sum += v * v
+		}
+		if aLast <= lim && m3.ToInt32x4().ReduceMin() == 0 {
+			v := float64(aVal[i+3])
+			sum += v * v
+		}
+
+		if aLast <= bLast {
+			i += 4
+		} else {
+			for i < na && aIdx[i] <= lim {
 				i++
-				j++
-			} else if ai < bj {
-				v := float64(aVal[i])
-				sum += v * v
-				i++
-			} else {
-				v := float64(bVal[j])
-				sum += v * v
+			}
+		}
+		if bLast <= aLast {
+			j += 4
+		} else {
+			for j < nb && bIdx[j] <= lim {
 				j++
 			}
 		}

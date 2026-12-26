@@ -233,7 +233,7 @@ func (idx *IVFRaBitQEx) MarkDeleted(docID uint64) bool {
 	return true
 }
 
-func (idx *IVFRaBitQEx) selectProbes(query []float32, qRawNorm float32, nprobe int, scratch *IVFRaBitQExScratch) ([]int, []float32) {
+func (idx *IVFRaBitQEx) selectProbes(query []float32, nprobe int, scratch *IVFRaBitQExScratch) ([]int, []float32) {
 	if cap(scratch.probeIDs) < nprobe {
 		scratch.probeIDs = make([]int, 0, nprobe)
 	} else {
@@ -259,25 +259,9 @@ func (idx *IVFRaBitQEx) selectProbes(query []float32, qRawNorm float32, nprobe i
 		case MetricL2:
 			d = L2SqF32(query, cent)
 		case MetricCosine:
-			var dot, cNormSq float64
-			for i := range dim {
-				qv := float64(query[i])
-				cv := float64(cent[i])
-				dot += qv * cv
-				cNormSq += cv * cv
-			}
-			denom := float64(qRawNorm) * math.Sqrt(cNormSq)
-			if denom <= 0 {
-				d = 1
-			} else {
-				d = float32(1.0 - dot/denom)
-			}
+			d = CosineF32(query, cent)
 		default:
-			var dot float64
-			for i := range dim {
-				dot += float64(query[i]) * float64(cent[i])
-			}
-			d = float32(-dot)
+			d = -DotF32(query, cent)
 		}
 		if len(probeD) == nprobe && d >= worst {
 			continue
@@ -335,17 +319,7 @@ func (idx *IVFRaBitQEx) SearchInto(
 		dst = dst[:0]
 	}
 
-	var qRawNorm float32
-	if idx.metric == MetricCosine {
-		var rawNormSq float64
-		for _, v := range query {
-			fv := float64(v)
-			rawNormSq += fv * fv
-		}
-		qRawNorm = float32(math.Sqrt(rawNormSq))
-	}
-
-	probeIDs, _ := idx.selectProbes(query, qRawNorm, nprobe, scratch)
+	probeIDs, _ := idx.selectProbes(query, nprobe, scratch)
 	q := &scratch.q
 	worst := float32(math.Inf(1))
 	deleted := idx.deleted

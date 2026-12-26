@@ -186,6 +186,94 @@ func u32ToInts(s []uint32) []int {
 	return out
 }
 
+func TestIVFRaBitQCosineRerankOrder(t *testing.T) {
+	const dim = 16
+	// Construct vectors spanning exact cosine distances 0, ~0.04, 1, ~1.4, and 2
+	// with varying norms so cosine ordering is distinct from L2 and inner product.
+	query := make([]float32, dim)
+	query[0] = 1.0
+
+	vecs := make([]float32, 8*dim)
+	set := func(id int, x, y, z float32) {
+		vecs[id*dim] = x
+		vecs[id*dim+1] = y
+		vecs[id*dim+2] = z
+	}
+	set(0, -10.0, 0.0, 0.0)   // antipodal, dist = 2.0
+	set(1, 0.0, 5.0, 0.0)     // orthogonal, dist = 1.0
+	set(2, 100.0, 0.0, 0.0)   // identical direction (huge norm), dist = 0.0
+	set(3, -1.0, 1.0, 0.0)    // obtuse, dist = 1 + sqrt(0.5)
+	set(4, 0.499, 0.02, 0.0)  // near-identical direction (small norm), dist ~= 0.0008
+	set(5, 0.9, 0.43589, 0.0) // close, dist ~= 0.1
+	set(6, 0.0, 0.0, 1.0)     // orthogonal, dist = 1.0
+	set(7, 0.98, 0.199, 0.0)  // very close, dist ~= 0.02
+
+	idx, err := BuildIVFRaBitQ(vecs, 8, dim, 2, 6, MetricCosine, 42)
+	if err != nil {
+		t.Fatalf("BuildIVFRaBitQ: %v", err)
+	}
+	var scratch IVFRaBitQScratch
+	ids, dists, err := idx.SearchInto(query, 2, 4, 8, vecs, nil, nil, &scratch)
+	if err != nil {
+		t.Fatalf("SearchInto rerank: %v", err)
+	}
+	if len(ids) != 4 {
+		t.Fatalf("got %d results, want 4", len(ids))
+	}
+	// Exact closest 4 vectors must be {2, 4, 7, 5} (with distances ~0, ~0, ~0.02, ~0.1).
+	for i := range dists {
+		wantD := CosineF32(vecs[int(ids[i])*dim:(int(ids[i])+1)*dim], query)
+		if math.Abs(float64(dists[i]-wantD)) > 1e-6 {
+			t.Fatalf("rank %d id=%d dist=%v, want exact CosineF32=%v", i, ids[i], dists[i], wantD)
+		}
+		if i > 0 && dists[i] < dists[i-1] {
+			t.Fatalf("distances not ascending: %v", dists)
+		}
+	}
+	if dists[0] > 1e-5 || dists[1] > 1e-2 {
+		t.Fatalf("top-2 cosine distances = %v (ids=%v), want [0, ~0.0008] for {2,4}", dists, ids)
+	}
+	wantTop4 := rabitqExactTopK(vecs, 8, dim, query, 4, MetricCosine)
+	for i, w := range wantTop4 {
+		if int(ids[i]) != w {
+			t.Fatalf("rank %d: got id=%d dist=%v, want exact top-4=%v (got ids=%v)", i, ids[i], dists[i], wantTop4, ids)
+		}
+	}
+
+	// Short rawVecs must fail closed.
+	if _, _, err := idx.SearchInto(query, 2, 4, 8, vecs[:dim], nil, nil, &scratch); err == nil {
+		t.Fatal("expected error for truncated rawVecs")
+	}
+
+	// Larger clustered test: MetricCosine rerank must match exact cosine top-10 closely
+	// and never invert toward the farthest vectors.
+	const n, d = 512, 64
+	cVecs, _, centers := makeClusteredGaussians(n, d, 9001, 8, nil)
+	cQueries, _, _ := makeClusteredGaussians(16, d, 9002, 8, centers)
+	cIdx, err := BuildIVFRaBitQ(cVecs, n, d, 8, 8, MetricCosine, 777)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sumRecall float64
+	for qi := range 16 {
+		qv := cQueries[qi*d : (qi+1)*d]
+		want := rabitqExactTopK(cVecs, n, d, qv, 10, MetricCosine)
+		ids, dists, err = cIdx.SearchInto(qv, 4, 10, 80, cVecs, ids, dists, &scratch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i < len(dists); i++ {
+			if dists[i] < dists[i-1] {
+				t.Fatalf("qi=%d distances not ascending: %v", qi, dists)
+			}
+		}
+		sumRecall += rabitqRecallAtK(u32ToInts(ids), want)
+	}
+	if avg := sumRecall / 16.0; avg < 0.85 {
+		t.Fatalf("MetricCosine rerank avg recall@10 = %.3f, want >= 0.85", avg)
+	}
+}
+
 func BenchmarkIVFRaBitQ(b *testing.B) {
 	const n = 10000
 	const clusters = 32
