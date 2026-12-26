@@ -26,6 +26,7 @@ import (
 	"time"
 
 	competitive "github.com/thesyncim/vibedb/bench/competitive"
+	"github.com/thesyncim/vibedb/bench/competitive/cmd/internal/cmdutil"
 	"github.com/thesyncim/vibedb/bench/competitive/cmd/internal/mixedtelemetry"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -364,7 +365,7 @@ func executeMixed(
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, cfg.mixedBin, args...)
-	cmd.Env = environmentWith(
+	cmd.Env = cmdutil.EnvironmentWith(
 		os.Environ(),
 		"LC_ALL=C", "LANG=C", "VIBEDB_MIXED_INTERNAL_STATS=1",
 	)
@@ -452,24 +453,6 @@ func validatePayloadAgreement(
 		}
 	}
 	return nil
-}
-
-// environmentWith applies deterministic overrides without leaving duplicate
-// keys whose first/last-wins behavior can vary between child runtimes.
-func environmentWith(base []string, overrides ...string) []string {
-	keys := make(map[string]struct{}, len(overrides))
-	for _, override := range overrides {
-		key, _, _ := strings.Cut(override, "=")
-		keys[key] = struct{}{}
-	}
-	environment := make([]string, 0, len(base)+len(overrides))
-	for _, entry := range base {
-		key, _, _ := strings.Cut(entry, "=")
-		if _, replaced := keys[key]; !replaced {
-			environment = append(environment, entry)
-		}
-	}
-	return append(environment, overrides...)
 }
 
 func parseMixedOutput(src []byte) ([]string, []rawRow, error) {

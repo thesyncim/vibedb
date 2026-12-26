@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/bench/competitive/cmd/internal/cmdutil"
 	"github.com/thesyncim/vibedb/bench/competitive/cmd/internal/mixedtelemetry"
 )
 
@@ -99,7 +100,7 @@ func TestMarshalArgvJSONIsExactAndCanonical(t *testing.T) {
 }
 
 func TestEnvironmentWithReplacesExistingValues(t *testing.T) {
-	got := environmentWith(
+	got := cmdutil.EnvironmentWith(
 		[]string{"KEEP=yes", "LANG=old", "VIBEDB_MIXED_INTERNAL_STATS="},
 		"LANG=C", "VIBEDB_MIXED_INTERNAL_STATS=1",
 	)

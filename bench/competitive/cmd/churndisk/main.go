@@ -9,12 +9,11 @@ import (
 	"io"
 	"math/rand"
 	"os"
-	"os/exec"
-	"runtime/debug"
 	"strings"
 	"time"
 
 	competitive "github.com/thesyncim/vibedb/bench/competitive"
+	"github.com/thesyncim/vibedb/bench/competitive/cmd/internal/cmdutil"
 	"github.com/thesyncim/vibedb/bench/competitive/cmd/internal/hostmetrics"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -56,7 +55,7 @@ func main() {
 	}
 }
 
-func run(args []string, out io.Writer) error {
+func run(args []string, out io.Writer) (retErr error) {
 	fs := flag.NewFlagSet("churndisk", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	cfg := config{}
@@ -159,7 +158,11 @@ func run(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer engine.Close()
+	defer func() {
+		if closeErr := engine.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
 	if err := engine.Load(docs); err != nil {
 		return err
 	}
@@ -171,7 +174,7 @@ func run(args []string, out io.Writer) error {
 		return fmt.Errorf("%s does not implement the maintenance-floor hook", cfg.engineName)
 	}
 
-	forcedStart := automaticCheckpointCount(engine)
+	forcedStart := cmdutil.AutomaticCheckpointCount(engine)
 	writeCounter, err := hostmetrics.StartPhysicalWriteCounter(cfg.requirePhysicalWrite)
 	if err != nil {
 		return err
@@ -297,7 +300,7 @@ func run(args []string, out io.Writer) error {
 		return err
 	}
 
-	forced := automaticCheckpointCount(engine) - forcedStart
+	forced := cmdutil.AutomaticCheckpointCount(engine) - forcedStart
 	if forced != 0 && !cfg.allowDiagnostic {
 		return fmt.Errorf(
 			"%s forced %d checkpoint(s); rerun with -allow-diagnostic "+
@@ -308,7 +311,7 @@ func run(args []string, out io.Writer) error {
 	publishable := publicationShape(cfg) && writeKnown &&
 		forced == 0 && !cfg.allowDiagnostic
 	printHeader(out)
-	commit, modified := vcsProvenance()
+	commit, modified := cmdutil.VCSProvenance()
 	for _, s := range samples {
 		fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%d\t%d\t%d\t%t\t%t\t%s\t%s\t%d\t%d\t%d\t%.6f\t%d\t%d\t%d\t%d\t%t\t%s\t%d\t%d\t%.6f\t%s\t%s\t%s\n",
 			commit, modified, cfg.engineName, cardinality, shape, cfg.exactIndexes, cfg.corpusSize,
@@ -457,18 +460,6 @@ func printHeader(w io.Writer) {
 	}, "\t"))
 }
 
-type automaticCheckpointReporter interface {
-	AutomaticCheckpoints() uint64
-}
-
-func automaticCheckpointCount(engine competitive.Engine) uint64 {
-	reporter, ok := engine.(automaticCheckpointReporter)
-	if !ok {
-		return 0
-	}
-	return reporter.AutomaticCheckpoints()
-}
-
 type checkpointSchedule struct {
 	every   int
 	pending int
@@ -481,34 +472,3 @@ func (s *checkpointSchedule) Add(mutations int) bool {
 
 func (s *checkpointSchedule) Mark()        { s.pending = 0 }
 func (s *checkpointSchedule) Pending() int { return s.pending }
-
-func vcsProvenance() (revision, modified string) {
-	revision, modified = "unknown", "unknown"
-	if info, ok := debug.ReadBuildInfo(); ok {
-		for _, setting := range info.Settings {
-			switch setting.Key {
-			case "vcs.revision":
-				if setting.Value != "" {
-					revision = setting.Value
-				}
-			case "vcs.modified":
-				if setting.Value != "" {
-					modified = setting.Value
-				}
-			}
-		}
-	}
-	if revision == "unknown" {
-		if out, err := exec.Command("git", "rev-parse", "HEAD").Output(); err == nil {
-			revision = strings.TrimSpace(string(out))
-		}
-	}
-	if modified == "unknown" {
-		if out, err := exec.Command(
-			"git", "status", "--porcelain", "--untracked-files=no",
-		).Output(); err == nil {
-			modified = fmt.Sprintf("%t", strings.TrimSpace(string(out)) != "")
-		}
-	}
-	return revision, modified
-}

@@ -13,11 +13,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
-	"runtime/debug"
-	"strings"
 
 	competitive "github.com/thesyncim/vibedb/bench/competitive"
+	"github.com/thesyncim/vibedb/bench/competitive/cmd/internal/cmdutil"
 )
 
 func main() {
@@ -180,7 +178,7 @@ func report(
 	fp competitive.Footprint,
 	profile competitive.StorageProfileResolution,
 ) {
-	commit, modified := vcsProvenance()
+	commit, modified := cmdutil.VCSProvenance()
 	diskRatio, allocatedRatio := 0.0, 0.0
 	if logicalBytes > 0 {
 		diskRatio = float64(fp.DiskBytes) / float64(logicalBytes)
@@ -213,37 +211,6 @@ func printCorpusStats(w io.Writer, cardinality competitive.Cardinality, shape co
 		100*float64(gz)/float64(jsonBytes),
 	)
 	return nil
-}
-
-func vcsProvenance() (revision, modified string) {
-	revision, modified = "unknown", "unknown"
-	if info, ok := debug.ReadBuildInfo(); ok {
-		for _, setting := range info.Settings {
-			switch setting.Key {
-			case "vcs.revision":
-				if setting.Value != "" {
-					revision = setting.Value
-				}
-			case "vcs.modified":
-				if setting.Value != "" {
-					modified = setting.Value
-				}
-			}
-		}
-	}
-	if revision == "unknown" {
-		if out, err := exec.Command("git", "rev-parse", "HEAD").Output(); err == nil {
-			revision = strings.TrimSpace(string(out))
-		}
-	}
-	if modified == "unknown" {
-		if out, err := exec.Command(
-			"git", "status", "--porcelain", "--untracked-files=no",
-		).Output(); err == nil {
-			modified = fmt.Sprintf("%t", strings.TrimSpace(string(out)) != "")
-		}
-	}
-	return revision, modified
 }
 
 func mib(n int64) string { return fmt.Sprintf("%.1f", float64(n)/(1<<20)) }

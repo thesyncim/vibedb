@@ -21,6 +21,7 @@ import (
 	"time"
 
 	_ "github.com/thesyncim/vibedb/bench/competitive"
+	"github.com/thesyncim/vibedb/bench/competitive/cmd/internal/cmdutil"
 	"github.com/thesyncim/vibedb/bench/competitive/cmd/internal/hostmetrics"
 	"github.com/thesyncim/vibedb/pgwire"
 	vibedriver "github.com/thesyncim/vibedb/sql/driver"
@@ -47,7 +48,7 @@ func main() {
 	}
 }
 
-func run(args []string, out io.Writer) error {
+func run(args []string, out io.Writer) (retErr error) {
 	cfg, err := parseFlags(args)
 	if err != nil {
 		return err
@@ -61,7 +62,11 @@ func run(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer stop()
+	defer func() {
+		if closeErr := stop(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	docs := make([][]byte, cfg.corpus)
@@ -131,7 +136,7 @@ func run(args []string, out io.Writer) error {
 		return fmt.Errorf("peak RSS %d exceeds %d", rss, cfg.maxRSS)
 	}
 	slices.Sort(latencies)
-	p999 := percentile(latencies, 999, 1000)
+	p999 := cmdutil.Percentile(latencies, 999, 1000)
 	maximum := latencies[len(latencies)-1]
 	throughput := float64(cfg.operations) / elapsed.Seconds()
 	fmt.Fprintln(out, "engine\tinterface\tdurability\texact-indexes\tdocument-shape\tdocs\toperations\treads\twrites\tp99.9-us\tmax-us\ttotal-ops/s\tlogical-write-bytes\tphysical-write-known\tphysical-write-source\tphysical-write-bytes\tmax-physical-write-bytes\tpeak-rss-bytes\tmax-rss-bytes")
@@ -205,7 +210,7 @@ func (client databaseSQLClient) query(ctx context.Context, statement string) ([]
 }
 func (client databaseSQLClient) close() error { return client.db.Close() }
 
-func openClient(cfg config, dir string) (sqlClient, func(), error) {
+func openClient(cfg config, dir string) (sqlClient, func() error, error) {
 	path := filepath.Join(dir, "catalog.db")
 	if cfg.surface == "database-sql" {
 		driverName, dsn := "vibedb", path
@@ -223,7 +228,7 @@ func openClient(cfg config, dir string) (sqlClient, func(), error) {
 			return nil, nil, err
 		}
 		client := databaseSQLClient{db: db}
-		return client, func() { _ = client.close() }, nil
+		return client, client.close, nil
 	}
 	database, err := vibedriver.Open(path)
 	if err != nil {
@@ -250,7 +255,17 @@ func openClient(cfg config, dir string) (sqlClient, func(), error) {
 		_ = database.Close()
 		return nil, nil, err
 	}
-	stop := func() { _ = wire.close(); _ = server.Close(); _ = listener.Close(); <-serveDone; _ = database.Close() }
+	stop := func() error {
+		wireErr := wire.close()
+		serverErr := server.Close()
+		listenerErr := listener.Close()
+		if errors.Is(listenerErr, net.ErrClosed) {
+			listenerErr = nil
+		}
+		<-serveDone
+		dbErr := database.Close()
+		return errors.Join(wireErr, serverErr, listenerErr, dbErr)
+	}
 	return wire, stop, nil
 }
 
@@ -296,13 +311,6 @@ func updateSQL(engine string, i int, document []byte) string {
 }
 func indexedSQL(_ string) string {
 	return "SELECT id FROM docs WHERE grp='g00' ORDER BY id LIMIT 1"
-}
-func percentile(sorted []int64, numerator, denominator int) int64 {
-	index := (len(sorted)*numerator+denominator-1)/denominator - 1
-	if index < 0 {
-		index = 0
-	}
-	return sorted[index]
 }
 
 func encodeSQLRow(values [][]byte) ([]byte, error) {

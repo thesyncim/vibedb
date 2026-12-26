@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -205,17 +206,8 @@ func percentile(d []time.Duration, num, den int) time.Duration {
 	if len(d) == 0 {
 		return 0
 	}
-	cp := make([]time.Duration, len(d))
-	copy(cp, d)
-	for i := 1; i < len(cp); i++ {
-		v := cp[i]
-		j := i - 1
-		for j >= 0 && cp[j] > v {
-			cp[j+1] = cp[j]
-			j--
-		}
-		cp[j+1] = v
-	}
+	cp := slices.Clone(d)
+	slices.Sort(cp)
 	idx := (len(cp) * num) / den
 	if idx >= len(cp) {
 		idx = len(cp) - 1

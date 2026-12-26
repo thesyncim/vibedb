@@ -111,26 +111,9 @@ func testTarget(label, pkg, symbol string) CoverageTarget {
 	return CoverageTarget{Label: label, Kind: CoverageTest, Package: pkg, Symbol: symbol}
 }
 
-func benchmarkTarget(label, pkg, symbol string) CoverageTarget {
-	return CoverageTarget{Label: label, Kind: CoverageBenchmark, Package: pkg, Symbol: symbol}
-}
-
 func withOutputTokens(target CoverageTarget, function string, tokens ...string) CoverageTarget {
 	target.OutputFunc = function
 	target.OutputTokens = tokens
-	return target
-}
-
-func massiveChurnTarget(label string) CoverageTarget {
-	target := testTarget(label, "bench/competitive", "TestMassiveChurnDiag")
-	target.Env = []string{
-		"MASSIVE_CHURN=1",
-		"MASSIVE_CORPUS=1000000",
-		"MASSIVE_OPERATIONS=250000",
-		"MASSIVE_CACHE_MIB=64",
-	}
-	target.OutputFunc = "TestMassiveChurnDiag"
-	target.OutputTokens = []string{"p50=", "p99=", "p99.9=", "misses=", "durabilityPayloadKnown=", "durabilityPayloadMiB="}
 	return target
 }
 
