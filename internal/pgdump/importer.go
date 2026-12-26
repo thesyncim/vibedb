@@ -10,7 +10,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
@@ -804,6 +806,48 @@ func truncateSnippet(s string, maxLen int) string {
 	return s[:maxLen] + "..."
 }
 
+func appendLowerKey(dst []byte, s string) []byte {
+	dst = dst[:0]
+	for i := range len(s) {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return append(dst[:0], strings.ToLower(s)...)
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst = append(dst, c)
+	}
+	return dst
+}
+
+type columnInfoIndex struct {
+	idx      bytemap.Table[uint32]
+	infos    []sqldriver.ColumnInfo
+	lowerBuf []byte
+}
+
+func (c *columnInfoIndex) put(name string, info sqldriver.ColumnInfo) {
+	key := appendLowerKey(c.lowerBuf, name)
+	c.lowerBuf = key
+	if pos, ok := c.idx.Get(key); ok {
+		c.infos[pos] = info
+		return
+	}
+	c.idx.Put(key, uint32(len(c.infos)))
+	c.infos = append(c.infos, info)
+}
+
+func (c *columnInfoIndex) get(name string) (sqldriver.ColumnInfo, bool) {
+	key := appendLowerKey(c.lowerBuf, name)
+	c.lowerBuf = key
+	pos, ok := c.idx.Get(key)
+	if !ok {
+		return sqldriver.ColumnInfo{}, false
+	}
+	return c.infos[pos], true
+}
+
 func resolveCopyTableColumns(
 	ctx context.Context,
 	conn *sql.Conn,
@@ -835,9 +879,13 @@ func resolveCopyTableColumns(
 		if tableInfo == nil {
 			return nil, nil, fmt.Errorf("relation %q does not exist", hdr.Table)
 		}
-		byName := make(map[string]sqldriver.ColumnInfo, len(tableInfo.Columns))
+		var byName columnInfoIndex
+		if len(tableInfo.Columns) > 0 {
+			byName.idx.Reserve(len(tableInfo.Columns))
+			byName.infos = make([]sqldriver.ColumnInfo, 0, len(tableInfo.Columns))
+		}
 		for _, c := range tableInfo.Columns {
-			byName[strings.ToLower(strings.TrimPrefix(c.Path, "/"))] = c
+			byName.put(strings.TrimPrefix(c.Path, "/"), c)
 		}
 		cols := hdr.Columns
 		if len(cols) == 0 {
@@ -851,7 +899,7 @@ func resolveCopyTableColumns(
 		}
 		infos := make([]sqldriver.ColumnInfo, len(cols))
 		for i, name := range cols {
-			if ci, ok := byName[strings.ToLower(name)]; ok {
+			if ci, ok := byName.get(name); ok {
 				infos[i] = ci
 			} else {
 				infos[i] = sqldriver.ColumnInfo{Path: "/" + name, Types: sqlast.TypeAny}
@@ -876,7 +924,7 @@ func resolveCopyTableColumns(
 		return hdr.Columns, infos, nil
 	}
 	defer rows.Close()
-	byName := make(map[string]sqldriver.ColumnInfo)
+	var byName columnInfoIndex
 	var declared []string
 	for rows.Next() {
 		var colName, dataType string
@@ -884,11 +932,11 @@ func resolveCopyTableColumns(
 			return nil, nil, err
 		}
 		declared = append(declared, colName)
-		byName[strings.ToLower(colName)] = sqldriver.ColumnInfo{
+		byName.put(colName, sqldriver.ColumnInfo{
 			Path:    "/" + colName,
 			Types:   inferJSONTypeFromInfoSchema(dataType),
 			SQLType: strings.ToUpper(dataType),
-		}
+		})
 	}
 	cols := hdr.Columns
 	if len(cols) == 0 {
@@ -896,7 +944,7 @@ func resolveCopyTableColumns(
 	}
 	infos := make([]sqldriver.ColumnInfo, len(cols))
 	for i, name := range cols {
-		if ci, ok := byName[strings.ToLower(name)]; ok {
+		if ci, ok := byName.get(name); ok {
 			infos[i] = ci
 		} else {
 			infos[i] = sqldriver.ColumnInfo{Path: "/" + name, Types: sqlast.TypeAny}

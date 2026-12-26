@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
 
@@ -155,35 +156,40 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 	})
 
 	// 2. Verify incremental parent-chain closure across all valid manifests.
-	byID := make(map[string]*BaseBackupManifest, len(manifests))
-	for _, m := range manifests {
-		if _, dup := byID[m.manifest.BackupID]; dup {
-			report.ParentChainsClosed = false
-			report.Findings = append(report.Findings, ScrubFinding{
-				Kind:     "duplicate_backup_id",
-				BackupID: m.manifest.BackupID,
-				Detail:   fmt.Sprintf("duplicate backup_id %q in archive", m.manifest.BackupID),
-			})
-			continue
+	idx := manifestIndex{manifests: manifests}
+	if len(manifests) > 0 {
+		idx.byID.Reserve(len(manifests))
+		for i, m := range manifests {
+			if idx.byID.HasString(m.manifest.BackupID) {
+				report.ParentChainsClosed = false
+				report.Findings = append(report.Findings, ScrubFinding{
+					Kind:     "duplicate_backup_id",
+					BackupID: m.manifest.BackupID,
+					Detail:   fmt.Sprintf("duplicate backup_id %q in archive", m.manifest.BackupID),
+				})
+				continue
+			}
+			idx.byID.PutString(m.manifest.BackupID, uint32(i))
 		}
-		byID[m.manifest.BackupID] = m.manifest
 	}
+	var visited bytemap.Set
 	for _, m := range manifests {
 		if m.manifest.ChainDepth == 0 {
 			continue
 		}
-		if err := checkManifestChainForScrub(m.manifest, byID, &report); err != nil {
+		if err := checkManifestChainForScrub(m.manifest, &idx, &visited, &report); err != nil {
 			report.ParentChainsClosed = false
 		}
 	}
 
 	// 3. Stream-verify every referenced artifact blob with bounded memory.
+	const verifiedBlobOK uint8 = 1 << 0
 	type verifiedBlobInfo struct {
-		size int64
-		ok   bool
+		size  int64
+		flags uint8
 	}
-	verifiedBlobs := make(map[string]verifiedBlobInfo)
-	referencedBlobs := make(map[string]struct{})
+	var verifiedBlobIdx bytemap.Table[uint32]
+	var verifiedBlobs []verifiedBlobInfo
 	readBuf := make([]byte, 64<<10)
 	var snapPayloadBuf []byte
 
@@ -193,9 +199,9 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 		}
 		var backupBytes int64
 		for _, art := range m.manifest.Artifacts {
-			referencedBlobs[art.SHA256] = struct{}{}
-			if cached, seen := verifiedBlobs[art.SHA256]; seen {
-				if cached.ok && cached.size != art.SizeBytes {
+			if pos, seen := verifiedBlobIdx.GetString(art.SHA256); seen {
+				cached := verifiedBlobs[pos]
+				if cached.flags&verifiedBlobOK != 0 && cached.size != art.SizeBytes {
 					report.Findings = append(report.Findings, ScrubFinding{
 						Kind:         "blob_size_mismatch",
 						BackupID:     m.manifest.BackupID,
@@ -213,15 +219,17 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 				return ScrubReport{}, streamErr
 			}
 			snapPayloadBuf = snapBuf
+			info := verifiedBlobInfo{size: size}
 			if len(blobFindings) > 0 {
 				report.Findings = append(report.Findings, blobFindings...)
-				verifiedBlobs[art.SHA256] = verifiedBlobInfo{size: size, ok: false}
 			} else {
-				verifiedBlobs[art.SHA256] = verifiedBlobInfo{size: size, ok: true}
+				info.flags = verifiedBlobOK
 				report.BlobsVerified++
 				report.BlobsBytes += size
 				report.TotalArchiveBytes += size
 			}
+			verifiedBlobIdx.PutString(art.SHA256, uint32(len(verifiedBlobs)))
+			verifiedBlobs = append(verifiedBlobs, info)
 			backupBytes += art.SizeBytes
 		}
 		report.Backups = append(report.Backups, BackupSummary{
@@ -492,7 +500,7 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 	if blobObjs, listErr := store.List(ctx, prefixBlobs); listErr == nil {
 		for _, obj := range blobObjs {
 			digest := strings.TrimPrefix(obj.Key, prefixBlobs)
-			if _, used := referencedBlobs[digest]; !used {
+			if !verifiedBlobIdx.HasString(digest) {
 				report.OrphanBlobs = append(report.OrphanBlobs, obj.Key)
 				if opts.FailOnOrphans {
 					report.Findings = append(report.Findings, ScrubFinding{
@@ -536,11 +544,11 @@ func unwrapFileStore(store ObjectStore) (*FileStore, bool) {
 	return nil, false
 }
 
-func checkManifestChainForScrub(m *BaseBackupManifest, byID map[string]*BaseBackupManifest, report *ScrubReport) error {
-	visited := make(map[string]struct{})
+func checkManifestChainForScrub(m *BaseBackupManifest, idx *manifestIndex, visited *bytemap.Set, report *ScrubReport) error {
+	visited.Reset()
 	cur := m
 	for {
-		if _, cycle := visited[cur.BackupID]; cycle {
+		if !visited.AddString(cur.BackupID) {
 			report.Findings = append(report.Findings, ScrubFinding{
 				Kind:     "chain_cycle",
 				BackupID: m.BackupID,
@@ -548,7 +556,6 @@ func checkManifestChainForScrub(m *BaseBackupManifest, byID map[string]*BaseBack
 			})
 			return ErrInvalidChain
 		}
-		visited[cur.BackupID] = struct{}{}
 		if cur.ChainDepth == 0 {
 			if cur.BackupID != m.BaseBackupID {
 				report.Findings = append(report.Findings, ScrubFinding{
@@ -560,7 +567,7 @@ func checkManifestChainForScrub(m *BaseBackupManifest, byID map[string]*BaseBack
 			}
 			return nil
 		}
-		parent, ok := byID[cur.ParentBackupID]
+		parent, ok := idx.get(cur.ParentBackupID)
 		if !ok {
 			report.Findings = append(report.Findings, ScrubFinding{
 				Kind:     "missing_parent",

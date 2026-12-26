@@ -9,6 +9,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // ArchiverOptions configures concurrency, bandwidth throttling, and transient
@@ -131,11 +133,8 @@ func (a *Archiver) archiveBackup(
 		if err != nil {
 			return nil, err
 		}
-		byID := make(map[string]*BaseBackupManifest, len(manifests))
-		for _, m := range manifests {
-			byID[m.manifest.BackupID] = m.manifest
-		}
-		parent, ok := byID[parentBackupID]
+		idx := buildManifestIndex(manifests)
+		parent, ok := idx.get(parentBackupID)
 		if !ok {
 			return nil, fmt.Errorf("%w: parent backup %q not found", ErrInvalidChain, parentBackupID)
 		}
@@ -143,7 +142,7 @@ func (a *Archiver) archiveBackup(
 			return nil, fmt.Errorf("%w: incremental backup %q base LSN %d precedes parent %q base LSN %d",
 				ErrInvalidChain, backupID, baseLSN, parentBackupID, parent.BaseLSN)
 		}
-		root, err := resolveManifestChainRoot(parent, byID)
+		root, err := resolveManifestChainRoot(parent, &idx)
 		if err != nil {
 			return nil, err
 		}
@@ -155,7 +154,10 @@ func (a *Archiver) archiveBackup(
 	}
 
 	// Validate inputs upfront and compute deterministic artifact list.
-	seenPaths := make(map[string]struct{}, len(artifacts))
+	var seenPaths bytemap.Set
+	if len(artifacts) > 0 {
+		seenPaths.Reserve(len(artifacts))
+	}
 	type preparedArtifact struct {
 		path   string
 		digest string
@@ -166,10 +168,9 @@ func (a *Archiver) archiveBackup(
 		if err := ValidateKey(art.Path); err != nil {
 			return nil, fmt.Errorf("pitr: invalid artifact path %q: %w", art.Path, err)
 		}
-		if _, dup := seenPaths[art.Path]; dup {
+		if !seenPaths.AddString(art.Path) {
 			return nil, fmt.Errorf("%w: duplicate artifact path %q", ErrConflict, art.Path)
 		}
-		seenPaths[art.Path] = struct{}{}
 		prepared = append(prepared, preparedArtifact{
 			path:   art.Path,
 			digest: sha256Hex(art.Data),
@@ -219,17 +220,17 @@ func (a *Archiver) archiveBackup(
 	outcomes := make([]uploadOutcome, len(prepared))
 	var (
 		uploadMu     sync.Mutex
-		seenInBackup = make(map[string]struct{}, len(prepared))
+		seenInBackup bytemap.Set
 	)
+	if len(prepared) > 0 {
+		seenInBackup.Reserve(len(prepared))
+	}
 	uploadOne := func(uctx context.Context, idx int) error {
 		item := prepared[idx]
 		bKey := blobObjectKey(item.digest)
 
 		uploadMu.Lock()
-		_, dupInBatch := seenInBackup[item.digest]
-		if !dupInBatch {
-			seenInBackup[item.digest] = struct{}{}
-		}
+		dupInBatch := !seenInBackup.AddString(item.digest)
 		uploadMu.Unlock()
 		if dupInBatch {
 			outcomes[idx] = uploadOutcome{reused: true, bytes: uint64(len(item.data))}
@@ -376,18 +377,49 @@ func manifestsLogicallyEqual(a, b *BaseBackupManifest) bool {
 	return true
 }
 
-func resolveManifestChainRoot(m *BaseBackupManifest, byID map[string]*BaseBackupManifest) (*BaseBackupManifest, error) {
-	visited := make(map[string]struct{})
+type manifestIndex struct {
+	byID      bytemap.Table[uint32]
+	manifests []loadedManifest
+}
+
+func buildManifestIndex(manifests []loadedManifest) manifestIndex {
+	idx := manifestIndex{manifests: manifests}
+	if len(manifests) > 0 {
+		idx.byID.Reserve(len(manifests))
+		for i, m := range manifests {
+			idx.byID.PutString(m.manifest.BackupID, uint32(i))
+		}
+	}
+	return idx
+}
+
+func (idx *manifestIndex) get(backupID string) (*BaseBackupManifest, bool) {
+	pos, ok := idx.byID.GetString(backupID)
+	if !ok {
+		return nil, false
+	}
+	return idx.manifests[pos].manifest, true
+}
+
+func (idx *manifestIndex) getPos(backupID string) (int, bool) {
+	pos, ok := idx.byID.GetString(backupID)
+	if !ok {
+		return 0, false
+	}
+	return int(pos), true
+}
+
+func resolveManifestChainRoot(m *BaseBackupManifest, idx *manifestIndex) (*BaseBackupManifest, error) {
+	var visited bytemap.Set
 	cur := m
 	for {
-		if _, cycle := visited[cur.BackupID]; cycle {
+		if !visited.AddString(cur.BackupID) {
 			return nil, fmt.Errorf("%w: cycle in incremental backup chain at %q", ErrInvalidChain, cur.BackupID)
 		}
-		visited[cur.BackupID] = struct{}{}
 		if cur.ChainDepth == 0 {
 			return cur, nil
 		}
-		parent, ok := byID[cur.ParentBackupID]
+		parent, ok := idx.get(cur.ParentBackupID)
 		if !ok {
 			return nil, fmt.Errorf("%w: backup %q references missing parent %q", ErrInvalidChain, cur.BackupID, cur.ParentBackupID)
 		}
@@ -1000,39 +1032,34 @@ func PruneBefore(ctx context.Context, store ObjectStore, cutoffLSN uint64) (Prun
 		}
 	}
 
-	byID := make(map[string]int, len(manifests))
-	for i, m := range manifests {
-		byID[m.manifest.BackupID] = i
-	}
+	idx := buildManifestIndex(manifests)
 
-	retainedSet := make(map[int]struct{}, len(manifests))
+	retainedFlags := make([]bool, len(manifests))
+	queue := make([]int, 0, len(manifests))
 	for i, m := range manifests {
 		if m.manifest.BaseLSN >= cutoffLSN || i == anchorIdx {
-			retainedSet[i] = struct{}{}
+			retainedFlags[i] = true
+			queue = append(queue, i)
 		}
 	}
 
 	// Compute transitive ancestor closure across incremental parent chains so
 	// no base/parent backup required by a retained incremental is ever deleted.
 	pinnedByDep := 0
-	queue := make([]int, 0, len(retainedSet))
-	for idx := range retainedSet {
-		queue = append(queue, idx)
-	}
 	for len(queue) > 0 {
-		idx := queue[0]
+		mIdx := queue[0]
 		queue = queue[1:]
-		cur := manifests[idx].manifest
-		for _, depID := range []string{cur.ParentBackupID, cur.BaseBackupID} {
-			if depID == "" {
-				continue
+		cur := manifests[mIdx].manifest
+		if cur.ParentBackupID != "" {
+			if depIdx, ok := idx.getPos(cur.ParentBackupID); ok && !retainedFlags[depIdx] {
+				retainedFlags[depIdx] = true
+				pinnedByDep++
+				queue = append(queue, depIdx)
 			}
-			depIdx, ok := byID[depID]
-			if !ok {
-				continue
-			}
-			if _, already := retainedSet[depIdx]; !already {
-				retainedSet[depIdx] = struct{}{}
+		}
+		if cur.BaseBackupID != "" && cur.BaseBackupID != cur.ParentBackupID {
+			if depIdx, ok := idx.getPos(cur.BaseBackupID); ok && !retainedFlags[depIdx] {
+				retainedFlags[depIdx] = true
 				pinnedByDep++
 				queue = append(queue, depIdx)
 			}
@@ -1042,7 +1069,7 @@ func PruneBefore(ctx context.Context, store ObjectStore, cutoffLSN uint64) (Prun
 	var retained []loadedManifest
 	var obsolete []loadedManifest
 	for i, m := range manifests {
-		if _, ok := retainedSet[i]; ok {
+		if retainedFlags[i] {
 			retained = append(retained, m)
 		} else {
 			obsolete = append(obsolete, m)
@@ -1061,24 +1088,27 @@ func PruneBefore(ctx context.Context, store ObjectStore, cutoffLSN uint64) (Prun
 		PinnedByDependency: pinnedByDep,
 	}
 
-	// Build reference counts for all blobs referenced by retained backups.
-	retainedBlobs := make(map[string]int)
+	// Build set of all blobs referenced by retained backups.
+	var retainedBlobs bytemap.Set
 	minRetainedBaseLSN := retained[0].manifest.BaseLSN
 	for _, m := range retained {
 		if m.manifest.BaseLSN < minRetainedBaseLSN {
 			minRetainedBaseLSN = m.manifest.BaseLSN
 		}
 		for _, art := range m.manifest.Artifacts {
-			retainedBlobs[art.SHA256]++
+			retainedBlobs.AddString(art.SHA256)
 		}
 	}
 
 	// Collect candidate blobs from obsolete manifests only, so in-flight blobs
 	// uploaded by a concurrent ArchiveBaseBackup are never swept.
-	candidateBlobs := make(map[string]struct{})
+	var candidateBlobs bytemap.Set
+	var candidateList []string
 	for _, m := range obsolete {
 		for _, art := range m.manifest.Artifacts {
-			candidateBlobs[art.SHA256] = struct{}{}
+			if candidateBlobs.AddString(art.SHA256) && !retainedBlobs.HasString(art.SHA256) {
+				candidateList = append(candidateList, art.SHA256)
+			}
 		}
 	}
 
@@ -1094,12 +1124,6 @@ func PruneBefore(ctx context.Context, store ObjectStore, cutoffLSN uint64) (Prun
 	}
 
 	// Delete only obsolete blobs not referenced by any retained backup.
-	candidateList := make([]string, 0, len(candidateBlobs))
-	for digest := range candidateBlobs {
-		if retainedBlobs[digest] == 0 {
-			candidateList = append(candidateList, digest)
-		}
-	}
 	sort.Strings(candidateList)
 	for _, digest := range candidateList {
 		if err := ctx.Err(); err != nil {

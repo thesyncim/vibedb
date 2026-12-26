@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 var (
@@ -116,23 +118,27 @@ func ValidatePrefix(prefix string) error {
 	return nil
 }
 
+const memObjAlive uint8 = 1 << 0
+
 type memoryObject struct {
+	key     string
 	data    []byte
 	etag    string
 	modTime time.Time
+	flags   uint8
 }
 
 // MemoryStore is a thread-safe, zero-dependency in-memory ObjectStore.
 type MemoryStore struct {
 	mu      sync.RWMutex
-	objects map[string]memoryObject
+	objIdx  bytemap.Table[uint32]
+	objs    []memoryObject
+	freeIdx []uint32
 }
 
 // NewMemoryStore creates an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{
-		objects: make(map[string]memoryObject),
-	}
+	return &MemoryStore{}
 }
 
 func (m *MemoryStore) Put(ctx context.Context, key string, data []byte) error {
@@ -162,12 +168,28 @@ func (m *MemoryStore) PutWithSHA256(ctx context.Context, key string, data []byte
 	}
 	copied := make([]byte, len(data))
 	copy(copied, data)
-
-	m.mu.Lock()
-	m.objects[key] = memoryObject{
+	obj := memoryObject{
+		key:     key,
 		data:    copied,
 		etag:    etag,
 		modTime: time.Now().UTC(),
+		flags:   memObjAlive,
+	}
+
+	m.mu.Lock()
+	if idx, ok := m.objIdx.GetString(key); ok {
+		m.objs[idx] = obj
+	} else {
+		var idx uint32
+		if n := len(m.freeIdx); n > 0 {
+			idx = m.freeIdx[n-1]
+			m.freeIdx = m.freeIdx[:n-1]
+			m.objs[idx] = obj
+		} else {
+			idx = uint32(len(m.objs))
+			m.objs = append(m.objs, obj)
+		}
+		m.objIdx.PutString(key, idx)
 	}
 	m.mu.Unlock()
 	return nil
@@ -181,11 +203,12 @@ func (m *MemoryStore) Get(ctx context.Context, key string) ([]byte, error) {
 		return nil, err
 	}
 	m.mu.RLock()
-	obj, ok := m.objects[key]
+	idx, ok := m.objIdx.GetString(key)
 	if !ok {
 		m.mu.RUnlock()
 		return nil, ErrNotFound
 	}
+	obj := &m.objs[idx]
 	out := make([]byte, len(obj.data))
 	copy(out, obj.data)
 	m.mu.RUnlock()
@@ -201,11 +224,12 @@ func (m *MemoryStore) Open(ctx context.Context, key string) (io.ReadCloser, Obje
 		return nil, ObjectInfo{}, err
 	}
 	m.mu.RLock()
-	obj, ok := m.objects[key]
+	idx, ok := m.objIdx.GetString(key)
 	if !ok {
 		m.mu.RUnlock()
 		return nil, ObjectInfo{}, ErrNotFound
 	}
+	obj := &m.objs[idx]
 	copied := make([]byte, len(obj.data))
 	copy(copied, obj.data)
 	info := ObjectInfo{
@@ -226,11 +250,12 @@ func (m *MemoryStore) Head(ctx context.Context, key string) (ObjectInfo, error) 
 		return ObjectInfo{}, err
 	}
 	m.mu.RLock()
-	obj, ok := m.objects[key]
+	idx, ok := m.objIdx.GetString(key)
 	if !ok {
 		m.mu.RUnlock()
 		return ObjectInfo{}, ErrNotFound
 	}
+	obj := &m.objs[idx]
 	info := ObjectInfo{
 		Key:     key,
 		Size:    int64(len(obj.data)),
@@ -249,9 +274,43 @@ func (m *MemoryStore) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	m.mu.Lock()
-	delete(m.objects, key)
+	if idx, ok := m.objIdx.DeleteString(key); ok {
+		m.objs[idx] = memoryObject{}
+		m.freeIdx = append(m.freeIdx, idx)
+	}
 	m.mu.Unlock()
 	return nil
+}
+
+// AppendList appends metadata for all stored objects matching prefix into dst
+// and returns the extended slice, sorted by Key.
+func (m *MemoryStore) AppendList(ctx context.Context, prefix string, dst []ObjectInfo) ([]ObjectInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return dst, err
+	}
+	if err := ValidatePrefix(prefix); err != nil {
+		return dst, err
+	}
+	start := len(dst)
+	m.mu.RLock()
+	for i := range m.objs {
+		obj := &m.objs[i]
+		if obj.flags&memObjAlive == 0 || !strings.HasPrefix(obj.key, prefix) {
+			continue
+		}
+		dst = append(dst, ObjectInfo{
+			Key:     obj.key,
+			Size:    int64(len(obj.data)),
+			ETag:    obj.etag,
+			ModTime: obj.modTime,
+		})
+	}
+	m.mu.RUnlock()
+	added := dst[start:]
+	slices.SortFunc(added, func(a, b ObjectInfo) int {
+		return strings.Compare(a.Key, b.Key)
+	})
+	return dst, nil
 }
 
 func (m *MemoryStore) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
@@ -262,20 +321,22 @@ func (m *MemoryStore) List(ctx context.Context, prefix string) ([]ObjectInfo, er
 		return nil, err
 	}
 	m.mu.RLock()
-	results := make([]ObjectInfo, 0, len(m.objects))
-	for k, obj := range m.objects {
-		if strings.HasPrefix(k, prefix) {
-			results = append(results, ObjectInfo{
-				Key:     k,
-				Size:    int64(len(obj.data)),
-				ETag:    obj.etag,
-				ModTime: obj.modTime,
-			})
+	results := make([]ObjectInfo, 0, m.objIdx.Len())
+	for i := range m.objs {
+		obj := &m.objs[i]
+		if obj.flags&memObjAlive == 0 || !strings.HasPrefix(obj.key, prefix) {
+			continue
 		}
+		results = append(results, ObjectInfo{
+			Key:     obj.key,
+			Size:    int64(len(obj.data)),
+			ETag:    obj.etag,
+			ModTime: obj.modTime,
+		})
 	}
 	m.mu.RUnlock()
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].Key < results[j].Key
+	slices.SortFunc(results, func(a, b ObjectInfo) int {
+		return strings.Compare(a.Key, b.Key)
 	})
 	return results, nil
 }

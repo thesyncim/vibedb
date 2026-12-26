@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 const (
@@ -36,7 +38,7 @@ type FileStore struct {
 	MaxGetBytes int64
 
 	activeMu    sync.Mutex
-	activeTemps map[string]struct{}
+	activeTemps bytemap.Set
 }
 
 // NewFileStore creates a FileStore rooted at rootDir, creating the directory if needed.
@@ -54,7 +56,6 @@ func NewFileStore(rootDir string) (*FileStore, error) {
 	return &FileStore{
 		root:        absRoot,
 		MaxGetBytes: DefaultFileMaxGetBytes,
-		activeTemps: make(map[string]struct{}),
 	}, nil
 }
 
@@ -73,22 +74,19 @@ func (f *FileStore) createActiveTemp(parent string) (*os.File, string, error) {
 		return nil, "", err
 	}
 	tmpPath := tmp.Name()
-	if f.activeTemps == nil {
-		f.activeTemps = make(map[string]struct{})
-	}
-	f.activeTemps[tmpPath] = struct{}{}
+	f.activeTemps.AddString(tmpPath)
 	return tmp, tmpPath, nil
 }
 
 func (f *FileStore) unregisterActiveTemp(path string) {
 	f.activeMu.Lock()
-	delete(f.activeTemps, path)
+	f.activeTemps.DeleteString(path)
 	f.activeMu.Unlock()
 }
 
 func (f *FileStore) isActiveTemp(path string) bool {
 	f.activeMu.Lock()
-	_, ok := f.activeTemps[path]
+	ok := f.activeTemps.HasString(path)
 	f.activeMu.Unlock()
 	return ok
 }
@@ -96,7 +94,7 @@ func (f *FileStore) isActiveTemp(path string) bool {
 func (f *FileStore) removeIfNotActive(path string) (bool, error) {
 	f.activeMu.Lock()
 	defer f.activeMu.Unlock()
-	if _, active := f.activeTemps[path]; active {
+	if f.activeTemps.HasString(path) {
 		return false, nil
 	}
 	if err := os.Remove(path); err != nil {
@@ -297,7 +295,8 @@ func (f *FileStore) SweepTempFiles(ctx context.Context) (int, int64, error) {
 	}
 	deleted := 0
 	var bytes int64
-	syncedDirs := make(map[string]struct{})
+	var syncedDirs bytemap.Set
+	var syncedDirList []string
 	for _, tmp := range temps {
 		if err := ctx.Err(); err != nil {
 			return deleted, bytes, err
@@ -311,9 +310,12 @@ func (f *FileStore) SweepTempFiles(ctx context.Context) (int, int64, error) {
 		}
 		deleted++
 		bytes += tmp.Size
-		syncedDirs[filepath.Dir(target)] = struct{}{}
+		dir := filepath.Dir(target)
+		if syncedDirs.AddString(dir) {
+			syncedDirList = append(syncedDirList, dir)
+		}
 	}
-	for dir := range syncedDirs {
+	for _, dir := range syncedDirList {
 		_ = syncDir(dir)
 	}
 	return deleted, bytes, nil
@@ -450,7 +452,8 @@ func (f *FileStore) CleanOrphanTempFiles(ctx context.Context, minAge time.Durati
 	}
 
 	removed := 0
-	touchedDirs := make(map[string]struct{})
+	var touchedDirs bytemap.Set
+	var touchedDirList []string
 	err := filepath.WalkDir(f.root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if errors.Is(walkErr, fs.ErrNotExist) {
@@ -488,14 +491,17 @@ func (f *FileStore) CleanOrphanTempFiles(ctx context.Context, minAge time.Durati
 		}
 		if deleted {
 			removed++
-			touchedDirs[filepath.Dir(path)] = struct{}{}
+			dir := filepath.Dir(path)
+			if touchedDirs.AddString(dir) {
+				touchedDirList = append(touchedDirList, dir)
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		return removed, fmt.Errorf("pitr: clean orphan temp files: %w", err)
 	}
-	for dir := range touchedDirs {
+	for _, dir := range touchedDirList {
 		_ = syncDir(dir)
 	}
 	return removed, nil
