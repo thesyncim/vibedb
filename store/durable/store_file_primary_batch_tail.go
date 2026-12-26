@@ -696,11 +696,15 @@ func (c *Table) preparePrimaryTailBatchSplitLocked(
 			old.source.leafRoute.Ref != source.leafRoute.Ref {
 			return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 		}
+		currentRouter := c.primaryRouter.Load()
+		if currentRouter == nil {
+			return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
+		}
 		for index := range old.leaves {
 			bucket, bucketOK := storeio.MakeTabletLocalIdentityBucket(
 				old.tabletID, uint32(old.leaves[index].localID),
 			)
-			route, routeOK := c.primaryRouter.Load().ResolveBucketID(
+			route, routeOK := currentRouter.ResolveBucketID(
 				storeio.BucketID(bucket),
 			)
 			if !bucketOK || !routeOK || route.Ref != old.leaves[index].volatile {
@@ -1363,7 +1367,7 @@ func (c *Table) nextIndexedTail() *primaryTailSplitLineage {
 	if c.primaryTailSplit == &s.lineage[0] {
 		i = 1
 	}
-	clear(s.leaves[i][:])
+	clear(s.lineage[i].leaves)
 	s.lineage[i] = primaryTailSplitLineage{leaves: s.leaves[i][:0]}
 	return &s.lineage[i]
 }

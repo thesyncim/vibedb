@@ -332,6 +332,7 @@ func (e *primaryExactEpoch) lookupTermEntry(
 	if table == nil {
 		return primaryExactNilIdx
 	}
+	termBuf := *e.termBytes.Load()
 	short := uint32(hash)
 	mask := uint32(len(table.slots) - 1)
 	for at := short & mask; ; at = (at + 1) & mask {
@@ -341,9 +342,14 @@ func (e *primaryExactEpoch) lookupTermEntry(
 		}
 		entry := e.termEntries.at(idx)
 		if entry.hash == short && entry.indexID == indexID &&
-			int(entry.termLen) == len(term) &&
-			bytes.Equal(e.termBytesFor(entry), term) {
-			return idx
+			int(entry.termLen) == len(term) {
+			end := entry.termOff + entry.termLen
+			if end > uint32(len(termBuf)) {
+				termBuf = *e.termBytes.Load()
+			}
+			if bytes.Equal(termBuf[entry.termOff:end], term) {
+				return idx
+			}
 		}
 	}
 }
@@ -374,6 +380,15 @@ func (e *primaryExactEpoch) reserveTermEntry(
 	if idx := e.lookupTermEntry(hash, indexID, term); idx != primaryExactNilIdx {
 		return idx, true
 	}
+	return e.reserveTermEntryMiss(hash, indexID, term)
+}
+
+// reserveTermEntryMiss inserts (indexID, term) when the writer has already
+// confirmed lookupTermEntry returned primaryExactNilIdx.
+func (e *primaryExactEpoch) reserveTermEntryMiss(
+	hash uint64, indexID uint32, term []byte,
+) (entryIdx uint32, ok bool) {
+	e.ensureOverlayLocked()
 	if len(term) > e.termBytesCap()-e.termBytesN ||
 		!e.termEntries.reserve(e.termEntryN) {
 		return primaryExactNilIdx, false
@@ -403,6 +418,15 @@ func (e *primaryExactEpoch) reserveTileEntry(
 	if idx := e.lookupTileEntry(tileID); idx != primaryExactNilIdx {
 		return idx, true
 	}
+	return e.reserveTileEntryMiss(tileID)
+}
+
+// reserveTileEntryMiss inserts tileID when the writer has already confirmed
+// lookupTileEntry returned primaryExactNilIdx.
+func (e *primaryExactEpoch) reserveTileEntryMiss(
+	tileID uint32,
+) (entryIdx uint32, ok bool) {
+	e.ensureOverlayLocked()
 	if !e.tileEntries.reserve(e.tileEntryN) {
 		return primaryExactNilIdx, false
 	}
@@ -460,6 +484,12 @@ func (e *primaryExactEpoch) reservePosting(entryIdx, tileID uint32) (uint32, boo
 	if id := e.lookupPosting(entryIdx, tileID); id != primaryExactNilIdx {
 		return id, true
 	}
+	return e.reservePostingMiss(entryIdx, tileID)
+}
+
+// reservePostingMiss inserts (entryIdx, tileID) when the writer has already
+// confirmed lookupPosting returned primaryExactNilIdx.
+func (e *primaryExactEpoch) reservePostingMiss(entryIdx, tileID uint32) (uint32, bool) {
 	if !e.postings.reserve(e.postingN) {
 		return primaryExactNilIdx, false
 	}
@@ -557,6 +587,12 @@ func (e *primaryExactEpoch) termBefore(id uint32, term []byte) bool {
 	return bytes.Compare(e.termBytesFor(e.termEntries.at(id)), term) < 0
 }
 
+func (e *primaryExactEpoch) termBeforeWith(termBuf []byte, id uint32, term []byte) bool {
+	entry := e.termEntries.at(id)
+	end := entry.termOff + entry.termLen
+	return bytes.Compare(termBuf[entry.termOff:end], term) < 0
+}
+
 func (e *primaryExactEpoch) orderTerm(entryIdx uint32, entry *primaryExactTermEntry, term []byte) {
 	order := &e.order[entry.indexID]
 	height := exactOrderHeight(entryIdx)
@@ -575,14 +611,17 @@ func (e *primaryExactEpoch) orderTerm(entryIdx uint32, entry *primaryExactTermEn
 			height = 1
 		}
 	}
+	// Writer-only: internTerm has already published this term and cannot run
+	// concurrently with orderTerm, so loading termBuf once is safe.
+	termBuf := *e.termBytes.Load()
 	// Climb from the last insertion while its level reaches the term, or start
 	// at the top when the term lies in front of it.
 	level := exactOrderLevels - 1
 	at := primaryExactNilIdx
-	if order.finger != primaryExactNilIdx && e.termBefore(order.finger, term) {
+	if order.finger != primaryExactNilIdx && e.termBeforeWith(termBuf, order.finger, term) {
 		for level = 0; level < exactOrderLevels-1; level++ {
 			next := e.after(order, order.before[level], level).Load()
-			if next == primaryExactNilIdx || !e.termBefore(next, term) {
+			if next == primaryExactNilIdx || !e.termBeforeWith(termBuf, next, term) {
 				break
 			}
 		}
@@ -591,7 +630,7 @@ func (e *primaryExactEpoch) orderTerm(entryIdx uint32, entry *primaryExactTermEn
 	for ; level >= 0; level-- {
 		for {
 			next := e.after(order, at, level).Load()
-			if next == primaryExactNilIdx || !e.termBefore(next, term) {
+			if next == primaryExactNilIdx || !e.termBeforeWith(termBuf, next, term) {
 				break
 			}
 			at = next

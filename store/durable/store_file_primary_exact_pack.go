@@ -358,6 +358,7 @@ func retainExactPacks(leaves []primaryExactLeaf, live map[storeio.PageRef]int) {
 	if budget == 0 {
 		return
 	}
+	rewroteAny := false
 	for i := range leaves {
 		ref := leaves[i].ref
 		if ref.Kind != storeio.PagePrimaryExactPack {
@@ -365,13 +366,18 @@ func retainExactPacks(leaves []primaryExactLeaf, live map[storeio.PageRef]int) {
 		}
 		n := live[ref]
 		if n > 0 && n <= budget && n*2 < int(ref.Length) {
-			live[ref] = -1
 			budget -= n
+			live[ref] = -1
+			n = -1
+			rewroteAny = true
 		}
-		if live[ref] < 0 {
+		if n < 0 {
 			leaves[i].ref = storeio.PageRef{}
 			leaves[i].member = 0
 		}
+	}
+	if !rewroteAny {
+		return
 	}
 	for ref, n := range live {
 		if n < 0 {
