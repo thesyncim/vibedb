@@ -895,8 +895,9 @@ func (s *session) enrichResultColumns(cols []column, sqlText string, applyTyped 
 	}
 	if len(cols) == len(sel.Columns) {
 		for i := range sel.Columns {
-			if name := outputName(&sel.Columns[i]); name != "" {
-				cols[i].name = name
+			// The parser goes back to its pool, and the columns outlive it.
+			if name := outputName(&sel.Columns[i]); name != "" && name != cols[i].name {
+				cols[i].name = strings.Clone(name)
 			}
 		}
 	}
