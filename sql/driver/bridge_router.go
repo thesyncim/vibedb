@@ -5,6 +5,7 @@ package driver
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -199,7 +200,7 @@ func (t *sotaVPKTable) colIdx(name string) (int, bool) {
 // TableLeafCount returns the number of VPK1 leaves backing table name.
 func (b *SOTASQLBridge) TableLeafCount(name string) int {
 	b.mu.RLock()
-	tbl := b.tableLocked(strings.ToLower(name))
+	tbl := b.tableLocked(sota5ToLowerASCIIFast(name))
 	if tbl == nil {
 		b.mu.RUnlock()
 		return 0
@@ -212,7 +213,7 @@ func (b *SOTASQLBridge) TableLeafCount(name string) int {
 // TableBaseRows returns the sum of base row counts across all VPK1 leaves in table name.
 func (b *SOTASQLBridge) TableBaseRows(name string) int {
 	b.mu.RLock()
-	tbl := b.tableLocked(strings.ToLower(name))
+	tbl := b.tableLocked(sota5ToLowerASCIIFast(name))
 	if tbl == nil {
 		b.mu.RUnlock()
 		return 0
@@ -228,7 +229,7 @@ func (b *SOTASQLBridge) CreateVPKTable(name string, schema storeio.VPK1Schema, h
 	if len(schema.Cols) == 0 {
 		return errors.New("sota-sql: schema must have at least one column")
 	}
-	key := strings.ToLower(strings.TrimSpace(name))
+	key := sota5ToLowerASCIIFast(strings.TrimSpace(name))
 	if key == "" {
 		return errors.New("sota-sql: empty table name")
 	}
@@ -252,7 +253,7 @@ func newSOTAVPKTable(key string, schema storeio.VPK1Schema, hasSortedIntPK bool)
 	colIdx.Reserve(len(colsCopy))
 	sketches := make([]sotaColSketchCache, len(colsCopy))
 	for i, c := range colsCopy {
-		colIdx.PutString(strings.ToLower(c.Name), uint32(i))
+		colIdx.PutString(sota5ToLowerASCIIFast(c.Name), uint32(i))
 		sketches[i].dirty = true
 	}
 	return &sotaVPKTable{
@@ -269,7 +270,7 @@ func newSOTAVPKTable(key string, schema storeio.VPK1Schema, hasSortedIntPK bool)
 // attaches an empty DML1PatchLog, builds HCS1 sketches for all int64 columns,
 // and appends the leaf to tableName.
 func (b *SOTASQLBridge) AppendVPKLeaf(tableName string, cols []storeio.VPK1ColumnInput) error {
-	key := strings.ToLower(strings.TrimSpace(tableName))
+	key := sota5ToLowerASCIIFast(strings.TrimSpace(tableName))
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
@@ -303,7 +304,11 @@ func buildSOTAVPKLeaf(tbl *sotaVPKTable, cols []storeio.VPK1ColumnInput) (*sotaV
 	if err := storeio.OpenVPK1Into(leaf.raw, tbl.schemaHash, &leaf.view); err != nil {
 		return nil, err
 	}
-	patch, err := storeio.NewDML1PatchLog(uint32(leaf.view.Rows()), uint16(leaf.view.ColCount()), tbl.schemaHash)
+	rows, colCount := leaf.view.Rows(), leaf.view.ColCount()
+	if rows < 0 || uint64(rows) > math.MaxUint32 || colCount < 0 || uint64(colCount) > math.MaxUint16 {
+		return nil, errors.New("sota-sql: VPK1 leaf dimensions out of range")
+	}
+	patch, err := storeio.NewDML1PatchLog(uint32(rows), uint16(colCount), tbl.schemaHash)
 	if err != nil {
 		return nil, err
 	}
@@ -323,6 +328,12 @@ func buildSOTAVPKLeaf(tbl *sotaVPKTable, cols []storeio.VPK1ColumnInput) (*sotaV
 
 // DML1 MVCC, or HCS1 sketch engines. Supports 1-based $1, $2, ... parameters.
 func (b *SOTASQLBridge) ExecSOTASQL(sqlText string, args ...any) (*SOTASQLResult, error) {
+	b.mu.RLock()
+	closed := b.closed
+	b.mu.RUnlock()
+	if closed {
+		return nil, ErrSOTABridgeClosed
+	}
 	stmt := strings.TrimSpace(sqlText)
 	stmt = strings.TrimSuffix(stmt, ";")
 	stmt = strings.TrimSpace(stmt)
@@ -460,10 +471,14 @@ func (b *SOTASQLBridge) execSelect(stmt string) (*SOTASQLResult, error) {
 		return b.execSelectParquet(selPart, inner, wherePart)
 	}
 
-	target := strings.ToLower(strings.TrimSpace(rest))
+	target := sota5ToLowerASCIIFast(strings.TrimSpace(rest))
 
 	// 2. DBSP IVM1 view
 	b.mu.RLock()
+	if b.closed {
+		b.mu.RUnlock()
+		return nil, ErrSOTABridgeClosed
+	}
 	isView := b.viewIdx.HasString(target)
 	b.mu.RUnlock()
 	if isView {
@@ -532,7 +547,7 @@ func resolveQualifiedCol(tbl *sotaVPKTable, raw string) (int, bool) {
 	if dot := strings.LastIndexByte(col, '.'); dot >= 0 {
 		col = col[dot+1:]
 	}
-	return tbl.colIdx(strings.ToLower(col))
+	return tbl.colIdx(sota5ToLowerASCIIFast(col))
 }
 
 // INSERT INTO <table> [(cols...)] VALUES (v1, v2, ...)

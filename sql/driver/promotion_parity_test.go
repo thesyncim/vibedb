@@ -65,3 +65,74 @@ func TestPromotionDeclarationParity(t *testing.T) {
 		t.Fatal(called, err)
 	}
 }
+
+func TestCompareDeclaredColumnsFlatSlice(t *testing.T) {
+	if err := compareDeclaredColumns(nil, nil); err != nil {
+		t.Fatalf("nil schemas: %v", err)
+	}
+	base := &schemaMeta{
+		Fields: []schemaFieldMeta{
+			{Path: "/z", DefaultSQL: " 'ok' "},
+			{Path: "/a", SQLType: "jsonb"},
+			{Path: "/dup", DefaultSQL: "1"},
+			{Path: "/dup", DefaultSQL: "2"},
+			{Path: "/plain", SQLType: "TEXT"},
+		},
+	}
+	same := &schemaMeta{
+		Fields: []schemaFieldMeta{
+			{Path: "/dup", DefaultSQL: "2"},
+			{Path: "/a", SQLType: "JSONB"},
+			{Path: "/z", DefaultSQL: "'ok'"},
+		},
+	}
+	if err := compareDeclaredColumns(base, same); err != nil {
+		t.Fatalf("matching rules rejected: %v", err)
+	}
+	mismatch := &schemaMeta{
+		Fields: []schemaFieldMeta{
+			{Path: "/a", SQLType: "JSONB"},
+			{Path: "/dup", DefaultSQL: "1"},
+			{Path: "/z", DefaultSQL: "'ok'"},
+		},
+	}
+	if err := compareDeclaredColumns(base, mismatch); err == nil {
+		t.Fatal("expected duplicate-path last-write-wins mismatch error")
+	}
+	extra := &schemaMeta{
+		Fields: append(append([]schemaFieldMeta(nil), same.Fields...), schemaFieldMeta{Path: "/b", Identity: "BY DEFAULT"}),
+	}
+	if err := compareDeclaredColumns(base, extra); err == nil {
+		t.Fatal("expected extra-rule error")
+	}
+}
+
+func BenchmarkPromotionCompareDeclaredColumns(b *testing.B) {
+	src := &schemaMeta{
+		Fields: []schemaFieldMeta{
+			{Path: "/id", Identity: "BY DEFAULT", IdentitySequence: "t_id_seq"},
+			{Path: "/created_at", SQLType: "TIMESTAMPTZ", DefaultSQL: "now()"},
+			{Path: "/payload", SQLType: "JSONB"},
+			{Path: "/name", SQLType: "TEXT"},
+			{Path: "/updated_at", SQLType: "TIMESTAMP"},
+			{Path: "/label", DefaultSQL: "'none'"},
+		},
+	}
+	dst := &schemaMeta{
+		Fields: []schemaFieldMeta{
+			{Path: "/label", DefaultSQL: "'none'"},
+			{Path: "/updated_at", SQLType: "TIMESTAMP"},
+			{Path: "/name", SQLType: "TEXT"},
+			{Path: "/payload", SQLType: "JSONB"},
+			{Path: "/created_at", SQLType: "TIMESTAMPTZ", DefaultSQL: "now()"},
+			{Path: "/id", Identity: "BY DEFAULT", IdentitySequence: "t_id_seq"},
+		},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if err := compareDeclaredColumns(src, dst); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

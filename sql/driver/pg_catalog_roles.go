@@ -234,16 +234,25 @@ func BuildVirtualPGCatalogDBWithCatalog(
 	depNames []string,
 ) (*store.Database, error) {
 	snap := snapshotPGCatalogFromInfoWithSequences(tables, views, sequences)
-	if len(roles) != 0 {
-		sortedRoles := slices.Clone(roles)
-		slices.SortFunc(sortedRoles, func(a, b RoleInfo) int { return strings.Compare(a.Name, b.Name) })
-		for i := range sortedRoles {
-			if sortedRoles[i].OID == 0 {
-				sortedRoles[i].OID = snap.oids.oidFor("role:" + sortedRoles[i].Name)
-			}
-		}
-		snap.roles = sortedRoles
+	snap.roles = assignSortedRoleOIDs(roles, snap.oids)
+	return populateVirtualCatalogDB(snap, depNames)
+}
+
+func assignSortedRoleOIDs(roles []RoleInfo, oids *pgCatalogOIDAllocator) []RoleInfo {
+	if len(roles) == 0 {
+		return nil
 	}
+	sorted := slices.Clone(roles)
+	slices.SortFunc(sorted, func(a, b RoleInfo) int { return strings.Compare(a.Name, b.Name) })
+	for i := range sorted {
+		if sorted[i].OID == 0 {
+			sorted[i].OID = oids.oidFor("role:" + sorted[i].Name)
+		}
+	}
+	return sorted
+}
+
+func populateVirtualCatalogDB(snap *pgCatalogSnapshot, depNames []string) (*store.Database, error) {
 	var db store.Database
 	var seen bytemap.Set
 	useSet := len(depNames) > 16
@@ -256,16 +265,6 @@ func BuildVirtualPGCatalogDBWithCatalog(
 				continue
 			}
 		} else if slices.Contains(depNames[:i], depName) {
-			continue
-		}
-		if isInfoSchemaSequencesTable(depName) {
-			col, err := db.CreateTable(depName, store.Options{})
-			if err != nil {
-				return nil, err
-			}
-			if err := populateInfoSchemaSequences(col, snap, sequences); err != nil {
-				return nil, err
-			}
 			continue
 		}
 		canonical := canonicalVirtualCatalogTable(depName)
@@ -293,7 +292,7 @@ func ExpandVirtualPGRolesStar(text string, tree *sqlast.SelectStmt) (string, boo
 		return text, false
 	}
 	var cols []string
-	switch strings.ToLower(tree.From[0].Name) {
+	switch sota5ToLowerASCIIFast(tree.From[0].Name) {
 	case "pg_roles", "pg_catalog.pg_roles":
 		cols = pgRolesColumns
 	case "pg_auth_members", "pg_catalog.pg_auth_members":
@@ -301,6 +300,10 @@ func ExpandVirtualPGRolesStar(text string, tree *sqlast.SelectStmt) (string, boo
 	default:
 		return text, false
 	}
+	return expandVirtualPGStar(text, tree, cols)
+}
+
+func expandVirtualPGStar(text string, tree *sqlast.SelectStmt, cols []string) (string, bool) {
 	type textEdit struct {
 		start, end  int
 		replacement string

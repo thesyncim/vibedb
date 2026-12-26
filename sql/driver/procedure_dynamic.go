@@ -51,6 +51,9 @@ func (d *dynamicStep[S]) bind(ctx context.Context, host ProcedureHost[S], p *Pro
 		return err
 	}
 	slots := p.sql[index].order
+	if len(slots) == 0 || slots[0] <= 0 || slots[0] > len(locals) {
+		return &wasmFuncError{"42P02", "missing EXECUTE command argument"}
+	}
 	command := locals[slots[0]-1]
 	switch command.Kind {
 	case sqlfunc.KindNull:
