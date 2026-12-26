@@ -734,7 +734,13 @@ func (cluster *processRF3Cluster) restart(t testing.TB, member uint64) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// While nothing listens there, an outgoing connection of this machine,
+		// such as a peer that dials the member, can hold the port for a moment.
 		ln, err := net.ListenTCP("tcp", addr)
+		for deadline := time.Now().Add(10 * time.Second); errors.Is(err, syscall.EADDRINUSE) && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond)
+			ln, err = net.ListenTCP("tcp", addr)
+		}
 		if err != nil {
 			t.Fatal(err)
 		}

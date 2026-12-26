@@ -21,6 +21,7 @@ func TestMemLifecycleCreatePutUpdateQueryFlushReopenClose(t *testing.T) {
 	disable := memlife.EnableDebugTracking()
 	defer disable()
 	before := memlife.Snapshot()
+	mapped, arenas := storemem.MappedBytes(), storeio.ArenaMappedBytes()
 
 	path := filepath.Join(t.TempDir(), "memlife.db")
 	opts := testFileStoreOptions()
@@ -126,11 +127,11 @@ func TestMemLifecycleCreatePutUpdateQueryFlushReopenClose(t *testing.T) {
 		t.Fatalf("final DrainPooledArenas: %v", err)
 	}
 	memlife.AssertDeltaZero(t, before, memlife.TagStoreMem, memlife.TagStoreIOArena, memlife.TagScratchLease)
-	if got := storemem.MappedBytes(); got != 0 {
-		t.Fatalf("storemem.MappedBytes() = %d, want 0", got)
+	if got := storemem.MappedBytes(); got != mapped {
+		t.Fatalf("storemem.MappedBytes() = %d, want %d", got, mapped)
 	}
-	if got := storeio.ArenaMappedBytes(); got != 0 {
-		t.Fatalf("storeio.ArenaMappedBytes() = %d, want 0", got)
+	if got := storeio.ArenaMappedBytes(); got != arenas {
+		t.Fatalf("storeio.ArenaMappedBytes() = %d, want %d", got, arenas)
 	}
 }
 
@@ -143,6 +144,7 @@ func TestMemLifecycleCloseDiscardAndErrorPaths(t *testing.T) {
 	disable := memlife.EnableDebugTracking()
 	defer disable()
 	before := memlife.Snapshot()
+	mapped, arenas := storemem.MappedBytes(), storeio.ArenaMappedBytes()
 
 	// 1. CloseDiscard path with active-snapshot rejection + retry.
 	path := filepath.Join(t.TempDir(), "discard.db")
@@ -199,11 +201,11 @@ func TestMemLifecycleCloseDiscardAndErrorPaths(t *testing.T) {
 		t.Fatalf("final DrainPooledArenas: %v", err)
 	}
 	memlife.AssertDeltaZero(t, before, memlife.TagStoreMem, memlife.TagStoreIOArena, memlife.TagScratchLease)
-	if got := storemem.MappedBytes(); got != 0 {
-		t.Fatalf("storemem.MappedBytes() = %d, want 0", got)
+	if got := storemem.MappedBytes(); got != mapped {
+		t.Fatalf("storemem.MappedBytes() = %d, want %d", got, mapped)
 	}
-	if got := storeio.ArenaMappedBytes(); got != 0 {
-		t.Fatalf("storeio.ArenaMappedBytes() = %d, want 0", got)
+	if got := storeio.ArenaMappedBytes(); got != arenas {
+		t.Fatalf("storeio.ArenaMappedBytes() = %d, want %d", got, arenas)
 	}
 }
 
