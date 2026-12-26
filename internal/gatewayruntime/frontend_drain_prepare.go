@@ -104,19 +104,11 @@ func (runtime *Runtime) PrepareFrontendDrain(ctx context.Context, node gateway.N
 		}
 	}
 
-	identity := FrontendDrainIdentity{
-		NodeID: node.NodeID, Incarnation: node.Incarnation,
-		GatewayNodeID: node.Gateway.NodeID, GatewayIncarnation: node.Gateway.Incarnation,
-		GatewayServiceKeyDigest: node.Gateway.ServiceKeyDigest,
-		SessionID:               node.Gateway.SessionID, SessionRevision: node.Gateway.SessionRevision,
-		NodeRevision: node.Revision, CatalogGeneration: node.CatalogGeneration,
-	}
 	cut, snapshot, catalogHeadDigest, preflightFence, source, err := runtime.preflightFrontendDrainProof(ctx, node)
 	if err != nil {
 		return err
 	}
-	identity.DirectoryRevision = cut.Revision
-	identity.CatalogGeneration = snapshot.Generation()
+	identity := frontendDrainIdentityOf(node, cut.Revision)
 	runtime.frontend.mu.Lock()
 	priorIdentity := runtime.frontend.identity
 	if priorIdentity.GatewayNodeID != (rafttransport.NodeID{}) &&
