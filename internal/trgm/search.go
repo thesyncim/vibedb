@@ -295,22 +295,10 @@ func (idx *TrigramIndex) SearchSimilarInto(
 		return scratch.hits
 	}
 
-	scratch.terms = scratch.terms[:0]
-	for _, t := range scratch.queryTrgms {
-		listIdx, ok := idx.dict.get(t)
-		if !ok {
-			continue
-		}
-		df := idx.postings[listIdx].totalDocs
-		if df > 0 {
-			scratch.terms = append(scratch.terms, termPosting{listIdx: listIdx, docFreq: df})
-		}
-	}
-	m := len(scratch.terms)
+	m := idx.resolveQueryTermsLocked(scratch)
 	if m < tMin {
 		return scratch.hits
 	}
-	sortTermsByFreq(scratch.terms)
 
 	numSlots := len(idx.slotToDoc)
 	useCounts32 := m > int(accCountMask)
@@ -374,28 +362,20 @@ func (idx *TrigramIndex) SearchSimilarInto(
 		if fastPath {
 			maxLenU32 := uint32(remMaxDLen)
 			minLenU32 := uint32(minLen)
-			for bi := range p.blocks {
-				blk := p.blocks[bi]
-				sz := uint32(blk.bitWidth) * 16
-				decodeBP128Impl(&scratch.blockBuf, p.packed[blk.offset:blk.offset+sz], blk.firstSlot, blk.bitWidth)
-				for _, s := range scratch.blockBuf {
-					v := acc[s]
-					if v>>accEpochShift != epoch {
-						dl := slotTrgmLen[s]
-						if dl < minLenU32 || dl > maxLenU32 {
-							acc[s] = epochPrefix | accRejected
-							continue
-						}
-						acc[s] = epochPrefix | 1
-						touched = append(touched, s)
-					} else if v&accRejected == 0 {
-						acc[s] = v + 1
-					}
+			nb := len(p.blocks)
+			for bi := 0; bi <= nb; bi++ {
+				var slots []uint32
+				if bi < nb {
+					blk := p.blocks[bi]
+					sz := uint32(blk.bitWidth) * 16
+					decodeBP128Impl(&scratch.blockBuf, p.packed[blk.offset:blk.offset+sz], blk.firstSlot, blk.bitWidth)
+					slots = scratch.blockBuf[:]
+				} else if p.tailCount > 0 {
+					slots = decodeTailSlots(p, &scratch.tailBuf)
+				} else {
+					break
 				}
-			}
-			if p.tailCount > 0 {
-				tail := decodeTailSlots(p, &scratch.tailBuf)
-				for _, s := range tail {
+				for _, s := range slots {
 					v := acc[s]
 					if v>>accEpochShift != epoch {
 						dl := slotTrgmLen[s]
@@ -434,11 +414,7 @@ func (idx *TrigramIndex) SearchSimilarInto(
 	for _, s := range touched {
 		c := readAccCount(acc, counts32, s, useCounts32)
 		dLen := int(idx.slotTrgmLen[s])
-		cMax := c + remAfterPrefix
-		if cMax > dLen {
-			cMax = dLen
-		}
-		if simFromCounts(cMax, qLen, dLen) < threshold {
+		if !canMeetThreshold(c, remAfterPrefix, qLen, dLen, threshold) {
 			acc[s] |= accRejected
 		} else {
 			cands = append(cands, s)
@@ -462,11 +438,7 @@ func (idx *TrigramIndex) SearchSimilarInto(
 				for _, s := range cands {
 					c := readAccCount(acc, counts32, s, useCounts32)
 					dLen := int(idx.slotTrgmLen[s])
-					cMax := c + remAfter
-					if cMax > dLen {
-						cMax = dLen
-					}
-					if simFromCounts(cMax, qLen, dLen) < threshold {
+					if !canMeetThreshold(c, remAfter, qLen, dLen, threshold) {
 						acc[s] |= accRejected
 					} else {
 						cands[w] = s
@@ -587,22 +559,10 @@ func (idx *TrigramIndex) SearchTopKInto(
 	scratch.queryTrgms = ExtractWithOptionsInto(scratch.queryTrgms, query, opts)
 	qLen := len(scratch.queryTrgms)
 
-	scratch.terms = scratch.terms[:0]
-	for _, t := range scratch.queryTrgms {
-		listIdx, ok := idx.dict.get(t)
-		if !ok {
-			continue
-		}
-		df := idx.postings[listIdx].totalDocs
-		if df > 0 {
-			scratch.terms = append(scratch.terms, termPosting{listIdx: listIdx, docFreq: df})
-		}
-	}
-	m := len(scratch.terms)
+	m := idx.resolveQueryTermsLocked(scratch)
 	if m == 0 {
 		return idx.padZeroSimilarityTopKLocked(k, 0, nil, filter, scratch)
 	}
-	sortTermsByFreq(scratch.terms)
 
 	numSlots := len(idx.slotToDoc)
 	useCounts32 := m > int(accCountMask)
@@ -747,48 +707,20 @@ func (idx *TrigramIndex) SearchTopKInto(
 		}
 		p := &idx.postings[scratch.terms[ti].listIdx]
 		if fastPath {
-			for bi := range p.blocks {
-				blk := p.blocks[bi]
-				sz := uint32(blk.bitWidth) * 16
-				decodeBP128Impl(&scratch.blockBuf, p.packed[blk.offset:blk.offset+sz], blk.firstSlot, blk.bitWidth)
-				for _, s := range scratch.blockBuf {
-					v := acc[s]
-					if v>>accEpochShift != epoch {
-						dLen := int(slotTrgmLen[s])
-						if tau > 0 && (dLen < minLen || dLen > remMaxDLen) {
-							acc[s] = epochPrefix | accRejected
-							continue
-						}
-						acc[s] = epochPrefix | 1
-						touched = append(touched, s)
-						if len(heap) < k || tMin <= 1 {
-							lowerSim := simFromCounts(1, qLen, dLen)
-							docID := slotToDoc[s]
-							if len(heap) < k || lowerSim > tau || (lowerSim == tau && docID < heap[0].docID) {
-								updateHeap(s, docID, lowerSim)
-							}
-						}
-						continue
-					}
-					if v&accRejected != 0 {
-						continue
-					}
-					v++
-					acc[s] = v
-					c := int(v & accCountMask)
-					if v&accInHeap != 0 || len(heap) < k || c >= tMin {
-						dLen := int(slotTrgmLen[s])
-						lowerSim := simFromCounts(c, qLen, dLen)
-						docID := slotToDoc[s]
-						if v&accInHeap != 0 || len(heap) < k || lowerSim > tau || (lowerSim == tau && docID < heap[0].docID) {
-							updateHeap(s, docID, lowerSim)
-						}
-					}
+			nb := len(p.blocks)
+			for bi := 0; bi <= nb; bi++ {
+				var slots []uint32
+				if bi < nb {
+					blk := p.blocks[bi]
+					sz := uint32(blk.bitWidth) * 16
+					decodeBP128Impl(&scratch.blockBuf, p.packed[blk.offset:blk.offset+sz], blk.firstSlot, blk.bitWidth)
+					slots = scratch.blockBuf[:]
+				} else if p.tailCount > 0 {
+					slots = decodeTailSlots(p, &scratch.tailBuf)
+				} else {
+					break
 				}
-			}
-			if p.tailCount > 0 {
-				tail := decodeTailSlots(p, &scratch.tailBuf)
-				for _, s := range tail {
+				for _, s := range slots {
 					v := acc[s]
 					if v>>accEpochShift != epoch {
 						dLen := int(slotTrgmLen[s])
@@ -924,11 +856,7 @@ func (idx *TrigramIndex) SearchTopKInto(
 		}
 		c := readAccCount(acc, counts32, s, useCounts32)
 		dLen := int(idx.slotTrgmLen[s])
-		cMax := c + remAfterPhase1
-		if cMax > dLen {
-			cMax = dLen
-		}
-		if tau > 0 && simFromCounts(cMax, qLen, dLen) < tau {
+		if tau > 0 && !canMeetThreshold(c, remAfterPhase1, qLen, dLen, tau) {
 			acc[s] |= accRejected
 			continue
 		}
@@ -957,11 +885,7 @@ func (idx *TrigramIndex) SearchTopKInto(
 				for _, s := range cands {
 					c := readAccCount(acc, counts32, s, useCounts32)
 					dLen := int(idx.slotTrgmLen[s])
-					cMax := c + remAfter
-					if cMax > dLen {
-						cMax = dLen
-					}
-					if simFromCounts(cMax, qLen, dLen) < tau {
+					if !canMeetThreshold(c, remAfter, qLen, dLen, tau) {
 						acc[s] |= accRejected
 					} else {
 						cands[w] = s
@@ -1083,6 +1007,29 @@ func (idx *TrigramIndex) padZeroSimilarityTopKLocked(
 }
 
 // --- Posting list decoding & block-skipping SIMD intersection helpers --------
+
+func (idx *TrigramIndex) resolveQueryTermsLocked(scratch *SearchScratch) int {
+	scratch.terms = scratch.terms[:0]
+	for _, t := range scratch.queryTrgms {
+		listIdx, ok := idx.dict.get(t)
+		if !ok {
+			continue
+		}
+		if df := idx.postings[listIdx].totalDocs; df > 0 {
+			scratch.terms = append(scratch.terms, termPosting{listIdx: listIdx, docFreq: df})
+		}
+	}
+	sortTermsByFreq(scratch.terms)
+	return len(scratch.terms)
+}
+
+func canMeetThreshold(c, remAfter, qLen, dLen int, threshold float32) bool {
+	cMax := c + remAfter
+	if cMax > dLen {
+		cMax = dLen
+	}
+	return simFromCounts(cMax, qLen, dLen) >= threshold
+}
 
 func decodeTailSlots(p *postingList, buf *[BP128BlockSize]uint32) []uint32 {
 	if p.tailCount == 0 {

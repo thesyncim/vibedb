@@ -3,10 +3,11 @@ package index
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 const (
@@ -30,15 +31,14 @@ const (
 var (
 	efCRC32CTable = crc32c.Table
 
-	errEFUnsorted   = errors.New("index: elias-fano input must be non-decreasing")
-	errEFTooLarge   = errors.New("index: elias-fano upper bitmap exceeds 31-bit directory limit")
-	errEFTruncated  = errors.New("index: elias-fano data truncated")
-	errEFMagic      = errors.New("index: elias-fano bad magic")
-	errEFVersion    = errors.New("index: elias-fano unsupported version")
-	errEFFlags      = errors.New("index: elias-fano invalid header flags")
-	errEFChecksum   = errors.New("index: elias-fano crc32c mismatch")
-	errEFCorrupt    = errors.New("index: elias-fano corrupt payload")
-	errEFBufferFull = errors.New("index: elias-fano buffer too small")
+	errEFUnsorted  = errors.New("index: elias-fano input must be non-decreasing")
+	errEFTooLarge  = errors.New("index: elias-fano upper bitmap exceeds 31-bit directory limit")
+	errEFTruncated = errors.New("index: elias-fano data truncated")
+	errEFMagic     = errors.New("index: elias-fano bad magic")
+	errEFVersion   = errors.New("index: elias-fano unsupported version")
+	errEFFlags     = errors.New("index: elias-fano invalid header flags")
+	errEFChecksum  = errors.New("index: elias-fano crc32c mismatch")
+	errEFCorrupt   = errors.New("index: elias-fano corrupt payload")
 )
 
 // EliasFano stores a non-decreasing sequence of uint64 values in near
@@ -118,8 +118,8 @@ func (ef *EliasFano) BuildInto(vals []uint64) error {
 		ef.lowMask = (uint64(1) << lowBits) - 1
 	}
 
-	ef.lower = reuseClearU64(ef.lower, int(lowWords))
-	ef.upper = reuseClearU64(ef.upper, int(upperWords))
+	ef.lower = reuseClearSlice(ef.lower, int(lowWords))
+	ef.upper = reuseClearSlice(ef.upper, int(upperWords))
 
 	mask := ef.lowMask
 	lb := uint64(lowBits)
@@ -206,18 +206,9 @@ func reuseSlice[T any](buf []T, n int) []T {
 	return buf[:n]
 }
 
-func reuseClearU64(buf []uint64, n int) []uint64 {
+func reuseClearSlice[T any](buf []T, n int) []T {
 	if cap(buf) < n {
-		return make([]uint64, n)
-	}
-	buf = buf[:n]
-	clear(buf)
-	return buf
-}
-
-func reuseClearU32(buf []uint32, n int) []uint32 {
-	if cap(buf) < n {
-		return make([]uint32, n)
+		return make([]T, n)
 	}
 	buf = buf[:n]
 	clear(buf)
@@ -229,9 +220,9 @@ func (ef *EliasFano) buildSelectDirectories() {
 	nSel1 := int((ef.n + efSelStep - 1) / efSelStep)
 	nSel0 := int((numZeros + efSelStep - 1) / efSelStep)
 
-	ef.sel1Super = reuseClearU32(ef.sel1Super, nSel1)
+	ef.sel1Super = reuseClearSlice(ef.sel1Super, nSel1)
 	ef.sel1Long = ef.sel1Long[:0]
-	ef.sel0Super = reuseClearU32(ef.sel0Super, nSel0)
+	ef.sel0Super = reuseClearSlice(ef.sel0Super, nSel0)
 	ef.sel0Long = ef.sel0Long[:0]
 
 	ef.sel1Super, ef.sel1Long = buildSelectDir(ef.upper, ef.upperBits, ef.n, false, ef.sel1Super, ef.sel1Long)

@@ -5,15 +5,6 @@ import (
 	"math/bits"
 )
 
-// Dispatch hooks overridden in simd_arm64.go (NEON) and simd_amd64.go (AVX2)
-// when GOEXPERIMENT=simd is enabled.
-var (
-	intersectCountImpl = intersectSortedUint32CountScalar
-	intersectIntoImpl  = intersectSortedUint32IntoScalar
-	encodeBP128Impl    = encodeBP128BlockScalar
-	decodeBP128Impl    = decodeBP128BlockScalar
-)
-
 // BP128BlockSize is the fixed number of sorted uint32 postings per SIMD-BP128 block.
 const BP128BlockSize = 128
 
@@ -55,8 +46,6 @@ func intersectAppendSortedUint32(dst, a, b []uint32) []uint32 {
 	}
 	return intersectIntoAppendImpl(dst, a, b)
 }
-
-var intersectIntoAppendImpl = intersectSortedUint32AppendScalar
 
 // EncodeBP128Block compresses 128 strictly ascending uint32 slots using 4-lane
 // vertical SIMD-BP128 delta-minus-1 bitpacking into dst[:0], returning the chosen

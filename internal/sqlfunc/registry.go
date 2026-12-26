@@ -1,12 +1,13 @@
 package sqlfunc
 
 import (
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -173,9 +174,7 @@ func (r *Registry) Register(spec FuncSpec) (*CompiledFunc, error) {
 			}
 		}
 		g.fns = append(g.fns, fn)
-		sort.Slice(g.fns, func(i, j int) bool {
-			return g.fns[i].maxArgs < g.fns[j].maxArgs
-		})
+		sortFuncsByArity(g.fns)
 		r.publishLocked()
 		return fn, nil
 	}
@@ -336,14 +335,14 @@ func (r *Registry) List() []FuncSpec {
 		specs = append(specs, fn.Spec())
 	}
 
-	sort.Slice(specs, func(i, j int) bool {
-		if specs[i].Schema != specs[j].Schema {
-			return specs[i].Schema < specs[j].Schema
+	slices.SortFunc(specs, func(a, b FuncSpec) int {
+		if c := cmp.Compare(a.Schema, b.Schema); c != 0 {
+			return c
 		}
-		if specs[i].Name != specs[j].Name {
-			return specs[i].Name < specs[j].Name
+		if c := cmp.Compare(a.Name, b.Name); c != 0 {
+			return c
 		}
-		return len(specs[i].Params) < len(specs[j].Params)
+		return cmp.Compare(len(a.Params), len(b.Params))
 	})
 	return specs
 }
@@ -460,9 +459,7 @@ func (r *Registry) Load(path string) error {
 	for i := range newGroups {
 		g := &newGroups[i]
 		if len(g.fns) > 1 {
-			sort.Slice(g.fns, func(a, b int) bool {
-				return g.fns[a].maxArgs < g.fns[b].maxArgs
-			})
+			sortFuncsByArity(g.fns)
 		}
 	}
 
@@ -472,6 +469,12 @@ func (r *Registry) Load(path string) error {
 	r.publishLocked()
 	r.mu.Unlock()
 	return nil
+}
+
+func sortFuncsByArity(fns []*CompiledFunc) {
+	slices.SortFunc(fns, func(a, b *CompiledFunc) int {
+		return cmp.Compare(a.maxArgs, b.maxArgs)
+	})
 }
 
 func attachRegistry(fn *CompiledFunc, r *Registry) {

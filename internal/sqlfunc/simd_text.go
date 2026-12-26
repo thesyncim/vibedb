@@ -88,7 +88,3 @@ func findNonASCIIScalar(b []byte) int {
 	}
 	return -1
 }
-
-func findJSONEscape(b []byte) int   { return findJSONEscapeImpl(b) }
-func findQuoteOrSlash(b []byte) int { return findQuoteOrSlashImpl(b) }
-func findNonASCII(b []byte) int     { return findNonASCIIImpl(b) }

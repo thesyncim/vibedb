@@ -3,10 +3,11 @@ package index
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 const (
@@ -46,31 +47,11 @@ type GraphScratch struct {
 func (sc *GraphScratch) Ensure(g *GraphCSR) {
 	v := int(g.numVertices)
 	words := (v + 63) / 64
-	if cap(sc.visited) < words {
-		sc.visited = make([]uint64, words)
-	} else {
-		sc.visited = sc.visited[:words]
-	}
-	if cap(sc.frontier) < words {
-		sc.frontier = make([]uint64, words)
-	} else {
-		sc.frontier = sc.frontier[:words]
-	}
-	if cap(sc.nextFrontier) < words {
-		sc.nextFrontier = make([]uint64, words)
-	} else {
-		sc.nextFrontier = sc.nextFrontier[:words]
-	}
-	if cap(sc.queue) < v {
-		sc.queue = make([]uint32, 0, v)
-	} else {
-		sc.queue = sc.queue[:0]
-	}
-	if cap(sc.nextQueue) < v {
-		sc.nextQueue = make([]uint32, 0, v)
-	} else {
-		sc.nextQueue = sc.nextQueue[:0]
-	}
+	sc.visited = reuseSlice(sc.visited, words)
+	sc.frontier = reuseSlice(sc.frontier, words)
+	sc.nextFrontier = reuseSlice(sc.nextFrontier, words)
+	sc.queue = reuseSlice(sc.queue, v)[:0]
+	sc.nextQueue = reuseSlice(sc.nextQueue, v)[:0]
 }
 
 // GraphCSR (GCR1) is a pointer-free Compressed Sparse Row graph supporting
@@ -165,14 +146,7 @@ func buildSortedCSR(numVertices uint32, rawEdges [][2]uint32, reverse, sym bool)
 		adj := edges[counts[u]:counts[u+1]]
 		if len(adj) > 1 {
 			slices.Sort(adj)
-			k := 1
-			for i := 1; i < len(adj); i++ {
-				if adj[i] != adj[k-1] {
-					adj[k] = adj[i]
-					k++
-				}
-			}
-			adj = adj[:k]
+			adj = slices.Compact(adj)
 		}
 		if write != counts[u] {
 			copy(edges[write:], adj)

@@ -531,21 +531,7 @@ func AndNotInto(dst, a, b *FilterSet) {
 		a.CopyInto(dst)
 		return
 	}
-	nWords := len(a.words)
-	if cap(dst.words) < nWords {
-		next := make([]uint64, nWords)
-		pop := andNotWords(next, a.words, b.words)
-		dst.words = next
-		dst.maxOrd = a.maxOrd
-		dst.popcount = pop
-		return
-	}
-	aw := a.words
-	bw := b.words
-	dst.words = dst.words[:nWords]
-	pop := andNotWords(dst.words, aw, bw)
-	dst.maxOrd = a.maxOrd
-	dst.popcount = pop
+	AndNotWordsInto(dst, a, b.words)
 }
 
 // AndNotWordsInto writes (a &^ exclude) into dst without allocating when dst
