@@ -9,9 +9,9 @@ import (
 
 // flushRaBitQVec4 widens and combines the 4 bit-plane uint8x16 accumulators
 // for one vector into uint16x8, applying weights (1, 2, 4, 8) before a single
-// horizontal ReduceSum. Safe after up to 15 loop steps:
-// max lane in a_k is 15*8=120 -> w_k <= 240 -> weighted <= 15*240=3600 ->
-// sum across 8 lanes <= 28,800 <= 65,535 (zero overflow).
+// horizontal ReduceSum. Safe after up to 31 loop steps:
+// max lane in a_k is 31*8=248 <= 255 -> w_k <= 496 -> weighted <= 15*496=7440 ->
+// sum across 8 lanes <= 59,520 <= 65,535 (zero overflow).
 func flushRaBitQVec4(a0, a1, a2, a3 archsimd.Uint8x16) uint32 {
 	w0 := a0.ExtendLo8ToUint16().Add(a0.HiToLo().ExtendLo8ToUint16())
 	w1 := a1.ExtendLo8ToUint16().Add(a1.HiToLo().ExtendLo8ToUint16())
@@ -23,7 +23,7 @@ func flushRaBitQVec4(a0, a1, a2, a3 archsimd.Uint8x16) uint32 {
 // rabitqFastScan4Impl scores 4 contiguous RaBitQ code vectors simultaneously,
 // loading each query bit-plane vector ONCE per 128 dimensions (4x fewer query
 // loads than single-vector scoring) and accumulating in Uint8x16 lanes for up
-// to 15 iterations (15 * 8 = 120 <= 255, zero overflow) before flushing via 4
+// to 31 iterations (31 * 8 = 248 <= 255, zero overflow) before flushing via 4
 // weighted Uint16x8 reductions (zero stack spills, 4x fewer reductions).
 func rabitqFastScan4Impl(codes4, planes []uint64, words int, out *[4]uint32) {
 	if words < 2 || len(planes) < 4*words || len(codes4) < 4*words {
@@ -85,7 +85,7 @@ func rabitqFastScan4Impl(codes4, planes []uint64, words int, out *[4]uint32) {
 		var a20, a21, a22, a23 archsimd.Uint8x16
 		var a30, a31, a32, a33 archsimd.Uint8x16
 		steps := 0
-		for ; steps < 15 && w+2 <= words; steps, w = steps+1, w+2 {
+		for ; steps < 31 && w+2 <= words; steps, w = steps+1, w+2 {
 			v0 := archsimd.LoadUint64x2Array((*[2]uint64)(p0[w : w+2])).ReshapeToUint8s()
 			v1 := archsimd.LoadUint64x2Array((*[2]uint64)(p1[w : w+2])).ReshapeToUint8s()
 			v2 := archsimd.LoadUint64x2Array((*[2]uint64)(p2[w : w+2])).ReshapeToUint8s()
@@ -132,21 +132,62 @@ func rabitqFastScan4Impl(codes4, planes []uint64, words int, out *[4]uint32) {
 }
 
 // rabitqLUTScan16Impl scores 16 RaBitQ-ex vectors simultaneously via NEON
-// TBL.16B (LookupOrZero), 2x unrolled, accumulating into Uint16x8 lanes with
-// periodic flush every 128 byteGroups (128 * 2 * 255 = 65,280 <= 65,535 — zero
-// overflow). Matches rabitqLUTScan16Scalar bit-for-bit.
+// TBL.16B (LookupOrZero), 2x unrolled, accumulating into dual Uint16x8 lanes
+// with periodic flush every 256 byteGroups (each accumulator sees <= 128 groups:
+// 128 * 2 * 255 = 65,280 <= 65,535 — zero overflow). Matches
+// rabitqLUTScan16Scalar bit-for-bit.
 func rabitqLUTScan16Impl(blk, lut []byte, byteGroups int, out *[16]uint32) {
-	*out = [16]uint32{}
 	if byteGroups <= 0 || len(blk) < byteGroups*16 || len(lut) < byteGroups*32 {
+		*out = [16]uint32{}
 		return
 	}
 	mask0F := archsimd.BroadcastUint8x16(0x0f)
 	blk = blk[: byteGroups*16 : byteGroups*16]
 	lut = lut[: byteGroups*32 : byteGroups*32]
+	if byteGroups <= 256 {
+		var accLo0, accHi0, accLo1, accHi1 archsimd.Uint16x8
+		g := 0
+		for ; g+2 <= byteGroups; g += 2 {
+			b0 := (*[32]uint8)(blk[g*16 : g*16+32])
+			l0 := (*[64]uint8)(lut[g*32 : g*32+64])
+
+			packed0 := archsimd.LoadUint8x16Array((*[16]uint8)(b0[0:16]))
+			rLo0 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[0:16])).LookupOrZero(packed0.And(mask0F))
+			rHi0 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[16:32])).LookupOrZero(packed0.ShiftAllRight(4))
+			accLo0 = accLo0.Add(rLo0.ExtendLo8ToUint16().Add(rHi0.ExtendLo8ToUint16()))
+			accHi0 = accHi0.Add(rLo0.HiToLo().ExtendLo8ToUint16().Add(rHi0.HiToLo().ExtendLo8ToUint16()))
+
+			packed1 := archsimd.LoadUint8x16Array((*[16]uint8)(b0[16:32]))
+			rLo1 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[32:48])).LookupOrZero(packed1.And(mask0F))
+			rHi1 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[48:64])).LookupOrZero(packed1.ShiftAllRight(4))
+			accLo1 = accLo1.Add(rLo1.ExtendLo8ToUint16().Add(rHi1.ExtendLo8ToUint16()))
+			accHi1 = accHi1.Add(rLo1.HiToLo().ExtendLo8ToUint16().Add(rHi1.HiToLo().ExtendLo8ToUint16()))
+		}
+		if g < byteGroups {
+			bOff := g * 16
+			lOff := g * 32
+			packed := archsimd.LoadUint8x16Array((*[16]uint8)(blk[bOff : bOff+16]))
+			rLo := archsimd.LoadUint8x16Array((*[16]uint8)(lut[lOff : lOff+16])).LookupOrZero(packed.And(mask0F))
+			rHi := archsimd.LoadUint8x16Array((*[16]uint8)(lut[lOff+16 : lOff+32])).LookupOrZero(packed.ShiftAllRight(4))
+			accLo0 = accLo0.Add(rLo.ExtendLo8ToUint16().Add(rHi.ExtendLo8ToUint16()))
+			accHi0 = accHi0.Add(rLo.HiToLo().ExtendLo8ToUint16().Add(rHi.HiToLo().ExtendLo8ToUint16()))
+		}
+		var lo0, hi0, lo1, hi1 [8]uint16
+		accLo0.StoreArray(&lo0)
+		accHi0.StoreArray(&hi0)
+		accLo1.StoreArray(&lo1)
+		accHi1.StoreArray(&hi1)
+		for i := range 8 {
+			out[i] = uint32(lo0[i]) + uint32(lo1[i])
+			out[8+i] = uint32(hi0[i]) + uint32(hi1[i])
+		}
+		return
+	}
+	*out = [16]uint32{}
 	g := 0
 	for g < byteGroups {
 		var accLo0, accHi0, accLo1, accHi1 archsimd.Uint16x8
-		end := min(g+128, byteGroups)
+		end := min(g+256, byteGroups)
 		for ; g+2 <= end; g += 2 {
 			b0 := (*[32]uint8)(blk[g*16 : g*16+32])
 			l0 := (*[64]uint8)(lut[g*32 : g*32+64])
@@ -154,14 +195,14 @@ func rabitqLUTScan16Impl(blk, lut []byte, byteGroups int, out *[16]uint32) {
 			packed0 := archsimd.LoadUint8x16Array((*[16]uint8)(b0[0:16]))
 			rLo0 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[0:16])).LookupOrZero(packed0.And(mask0F))
 			rHi0 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[16:32])).LookupOrZero(packed0.ShiftAllRight(4))
-			accLo0 = accLo0.Add(rLo0.ExtendLo8ToUint16()).Add(rHi0.ExtendLo8ToUint16())
-			accHi0 = accHi0.Add(rLo0.HiToLo().ExtendLo8ToUint16()).Add(rHi0.HiToLo().ExtendLo8ToUint16())
+			accLo0 = accLo0.Add(rLo0.ExtendLo8ToUint16().Add(rHi0.ExtendLo8ToUint16()))
+			accHi0 = accHi0.Add(rLo0.HiToLo().ExtendLo8ToUint16().Add(rHi0.HiToLo().ExtendLo8ToUint16()))
 
 			packed1 := archsimd.LoadUint8x16Array((*[16]uint8)(b0[16:32]))
 			rLo1 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[32:48])).LookupOrZero(packed1.And(mask0F))
 			rHi1 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[48:64])).LookupOrZero(packed1.ShiftAllRight(4))
-			accLo1 = accLo1.Add(rLo1.ExtendLo8ToUint16()).Add(rHi1.ExtendLo8ToUint16())
-			accHi1 = accHi1.Add(rLo1.HiToLo().ExtendLo8ToUint16()).Add(rHi1.HiToLo().ExtendLo8ToUint16())
+			accLo1 = accLo1.Add(rLo1.ExtendLo8ToUint16().Add(rHi1.ExtendLo8ToUint16()))
+			accHi1 = accHi1.Add(rLo1.HiToLo().ExtendLo8ToUint16().Add(rHi1.HiToLo().ExtendLo8ToUint16()))
 		}
 		for ; g < end; g++ {
 			bOff := g * 16
@@ -169,15 +210,17 @@ func rabitqLUTScan16Impl(blk, lut []byte, byteGroups int, out *[16]uint32) {
 			packed := archsimd.LoadUint8x16Array((*[16]uint8)(blk[bOff : bOff+16]))
 			rLo := archsimd.LoadUint8x16Array((*[16]uint8)(lut[lOff : lOff+16])).LookupOrZero(packed.And(mask0F))
 			rHi := archsimd.LoadUint8x16Array((*[16]uint8)(lut[lOff+16 : lOff+32])).LookupOrZero(packed.ShiftAllRight(4))
-			accLo0 = accLo0.Add(rLo.ExtendLo8ToUint16()).Add(rHi.ExtendLo8ToUint16())
-			accHi0 = accHi0.Add(rLo.HiToLo().ExtendLo8ToUint16()).Add(rHi.HiToLo().ExtendLo8ToUint16())
+			accLo0 = accLo0.Add(rLo.ExtendLo8ToUint16().Add(rHi.ExtendLo8ToUint16()))
+			accHi0 = accHi0.Add(rLo.HiToLo().ExtendLo8ToUint16().Add(rHi.HiToLo().ExtendLo8ToUint16()))
 		}
-		var lo, hi [8]uint16
-		accLo0.Add(accLo1).StoreArray(&lo)
-		accHi0.Add(accHi1).StoreArray(&hi)
+		var lo0, hi0, lo1, hi1 [8]uint16
+		accLo0.StoreArray(&lo0)
+		accHi0.StoreArray(&hi0)
+		accLo1.StoreArray(&lo1)
+		accHi1.StoreArray(&hi1)
 		for i := range 8 {
-			out[i] += uint32(lo[i])
-			out[8+i] += uint32(hi[i])
+			out[i] += uint32(lo0[i]) + uint32(lo1[i])
+			out[8+i] += uint32(hi0[i]) + uint32(hi1[i])
 		}
 	}
 }

@@ -58,8 +58,6 @@ type IVFRaBitQScratch struct {
 	dot4Buf  [4]uint32
 	candIDs  []uint32
 	candD    []float32
-	rerankID []int
-	rerankD  []float32
 }
 
 // Dim returns the vector dimensionality.
@@ -322,8 +320,11 @@ func (idx *IVFRaBitQ) SearchInto(
 	dstDists []float32,
 	scratch *IVFRaBitQScratch,
 ) ([]uint32, []float32, error) {
-	if len(query) != idx.dim || k <= 0 {
+	if len(query) != idx.dim || k <= 0 || (rawVecs != nil && len(rawVecs) != idx.count*idx.dim) {
 		return dstIDs[:0], dstDists[:0], ErrIVFRaBitQCorrupt
+	}
+	if idx.count == 0 {
+		return dstIDs[:0], dstDists[:0], nil
 	}
 	if nprobe <= 0 {
 		nprobe = 1
@@ -384,13 +385,16 @@ func (idx *IVFRaBitQ) SearchInto(
 	scratch.probeIDs = probeIDs
 	scratch.probeD = probeD
 
-	// Compute query raw norm once (used for cosine).
-	var qRawNormSq float64
-	for d := range idx.dim {
-		v := float64(query[d])
-		qRawNormSq += v * v
+	// Compute query raw norm once (only needed for cosine).
+	var qRawNorm float32
+	if idx.metric == MetricCosine {
+		var qRawNormSq float64
+		for d := range idx.dim {
+			v := float64(query[d])
+			qRawNormSq += v * v
+		}
+		qRawNorm = float32(math.Sqrt(qRawNormSq))
 	}
-	qRawNorm := float32(math.Sqrt(qRawNormSq))
 
 	if cap(scratch.candIDs) < candK {
 		scratch.candIDs = make([]uint32, 0, candK)
@@ -405,6 +409,9 @@ func (idx *IVFRaBitQ) SearchInto(
 	planes := scratch.planes[:4*words]
 
 	// 2. Scan each probed list with its rotated residual q - c_k using 4-vector FastScan.
+	codes := idx.codes
+	meta := idx.meta
+	vecIDs := idx.vecIDs
 	for _, cid := range probeIDs {
 		start := int(idx.listOffsets[cid])
 		end := int(idx.listOffsets[cid+1])
@@ -415,62 +422,93 @@ func (idx *IVFRaBitQ) SearchInto(
 		qNormSq, qDotC, twoLo, twoDelta, bias := idx.prepareListQuery(query, cent, rot, planes)
 
 		slot := start
-		// 4-vector unrolled FastScan batch loop (loads query planes once per 4 vectors).
-		for ; slot+4 <= end; slot += 4 {
-			rabitqFastScan4Impl(idx.codes[slot*words:(slot+4)*words], planes, words, &scratch.dot4Buf)
-			for j := range 4 {
-				s := slot + j
-				mOff := s * rabitqMetaFloats
-				estDot := idx.meta[mOff] * (twoLo*idx.meta[mOff+2] + twoDelta*float32(scratch.dot4Buf[j]) - bias)
-				var d float32
-				switch idx.metric {
-				case MetricL2:
-					d = idx.meta[mOff+1] + qNormSq - 2.0*estDot
+		switch idx.metric {
+		case MetricL2:
+			for ; slot+4 <= end; slot += 4 {
+				rabitqFastScan4Impl(codes[slot*words:(slot+4)*words], planes, words, &scratch.dot4Buf)
+				for j := range 4 {
+					s := slot + j
+					mOff := s * rabitqMetaFloats
+					estDot := meta[mOff] * (twoLo*meta[mOff+2] + twoDelta*float32(scratch.dot4Buf[j]) - bias)
+					d := meta[mOff+1] + qNormSq - 2.0*estDot
 					if d < 0 {
 						d = 0
 					}
-				case MetricCosine:
-					denom := idx.meta[mOff+3] * qRawNorm
-					if denom <= 0 {
-						d = 1
-					} else {
-						d = 1.0 - (estDot+qDotC)/denom
+					if len(candD) == candK && d >= worstC {
+						continue
 					}
-				default:
-					d = -(estDot + idx.meta[mOff+3] + qDotC)
+					candIDs, candD, worstC = insertTopK(candIDs, candD, candK, vecIDs[s], d)
+				}
+			}
+			for ; slot < end; slot++ {
+				dot4 := rabitqDot4Impl(codes[slot*words:(slot+1)*words], planes, words)
+				mOff := slot * rabitqMetaFloats
+				estDot := meta[mOff] * (twoLo*meta[mOff+2] + twoDelta*float32(dot4) - bias)
+				d := meta[mOff+1] + qNormSq - 2.0*estDot
+				if d < 0 {
+					d = 0
 				}
 				if len(candD) == candK && d >= worstC {
 					continue
 				}
-				candIDs, candD, worstC = insertTopK(candIDs, candD, candK, idx.vecIDs[s], d)
+				candIDs, candD, worstC = insertTopK(candIDs, candD, candK, vecIDs[slot], d)
 			}
-		}
-		// Tail (<4 vectors).
-		for ; slot < end; slot++ {
-			dot4 := rabitqDot4Impl(idx.codes[slot*words:(slot+1)*words], planes, words)
-			mOff := slot * rabitqMetaFloats
-			estDot := idx.meta[mOff] * (twoLo*idx.meta[mOff+2] + twoDelta*float32(dot4) - bias)
-			var d float32
-			switch idx.metric {
-			case MetricL2:
-				d = idx.meta[mOff+1] + qNormSq - 2.0*estDot
-				if d < 0 {
-					d = 0
+		case MetricCosine:
+			for ; slot+4 <= end; slot += 4 {
+				rabitqFastScan4Impl(codes[slot*words:(slot+4)*words], planes, words, &scratch.dot4Buf)
+				for j := range 4 {
+					s := slot + j
+					mOff := s * rabitqMetaFloats
+					estDot := meta[mOff] * (twoLo*meta[mOff+2] + twoDelta*float32(scratch.dot4Buf[j]) - bias)
+					denom := meta[mOff+3] * qRawNorm
+					d := float32(1)
+					if denom > 0 {
+						d = 1.0 - (estDot+qDotC)/denom
+					}
+					if len(candD) == candK && d >= worstC {
+						continue
+					}
+					candIDs, candD, worstC = insertTopK(candIDs, candD, candK, vecIDs[s], d)
 				}
-			case MetricCosine:
-				denom := idx.meta[mOff+3] * qRawNorm
-				if denom <= 0 {
-					d = 1
-				} else {
+			}
+			for ; slot < end; slot++ {
+				dot4 := rabitqDot4Impl(codes[slot*words:(slot+1)*words], planes, words)
+				mOff := slot * rabitqMetaFloats
+				estDot := meta[mOff] * (twoLo*meta[mOff+2] + twoDelta*float32(dot4) - bias)
+				denom := meta[mOff+3] * qRawNorm
+				d := float32(1)
+				if denom > 0 {
 					d = 1.0 - (estDot+qDotC)/denom
 				}
-			default:
-				d = -(estDot + idx.meta[mOff+3] + qDotC)
+				if len(candD) == candK && d >= worstC {
+					continue
+				}
+				candIDs, candD, worstC = insertTopK(candIDs, candD, candK, vecIDs[slot], d)
 			}
-			if len(candD) == candK && d >= worstC {
-				continue
+		default:
+			for ; slot+4 <= end; slot += 4 {
+				rabitqFastScan4Impl(codes[slot*words:(slot+4)*words], planes, words, &scratch.dot4Buf)
+				for j := range 4 {
+					s := slot + j
+					mOff := s * rabitqMetaFloats
+					estDot := meta[mOff] * (twoLo*meta[mOff+2] + twoDelta*float32(scratch.dot4Buf[j]) - bias)
+					d := -(estDot + meta[mOff+3] + qDotC)
+					if len(candD) == candK && d >= worstC {
+						continue
+					}
+					candIDs, candD, worstC = insertTopK(candIDs, candD, candK, vecIDs[s], d)
+				}
 			}
-			candIDs, candD, worstC = insertTopK(candIDs, candD, candK, idx.vecIDs[slot], d)
+			for ; slot < end; slot++ {
+				dot4 := rabitqDot4Impl(codes[slot*words:(slot+1)*words], planes, words)
+				mOff := slot * rabitqMetaFloats
+				estDot := meta[mOff] * (twoLo*meta[mOff+2] + twoDelta*float32(dot4) - bias)
+				d := -(estDot + meta[mOff+3] + qDotC)
+				if len(candD) == candK && d >= worstC {
+					continue
+				}
+				candIDs, candD, worstC = insertTopK(candIDs, candD, candK, vecIDs[slot], d)
+			}
 		}
 	}
 	scratch.candIDs = candIDs
@@ -494,21 +532,32 @@ func (idx *IVFRaBitQ) SearchInto(
 		return dstIDs, dstDists, nil
 	}
 	worstR := float32(math.Inf(1))
-	for _, id := range candIDs {
-		v := rawVecs[int(id)*idx.dim : (int(id)+1)*idx.dim]
-		var d float32
-		switch idx.metric {
-		case MetricL2:
-			d = L2SqF32(v, query)
-		case MetricCosine:
-			d = 1.0 - CosineF32(v, query)
-		default:
-			d = -DotF32(v, query)
+	dim := idx.dim
+	switch idx.metric {
+	case MetricL2:
+		for _, id := range candIDs {
+			d := L2SqF32(rawVecs[int(id)*dim:(int(id)+1)*dim], query)
+			if len(dstDists) == k && d >= worstR {
+				continue
+			}
+			dstIDs, dstDists, worstR = insertTopK(dstIDs, dstDists, k, id, d)
 		}
-		if len(dstDists) == k && d >= worstR {
-			continue
+	case MetricCosine:
+		for _, id := range candIDs {
+			d := CosineF32(rawVecs[int(id)*dim:(int(id)+1)*dim], query)
+			if len(dstDists) == k && d >= worstR {
+				continue
+			}
+			dstIDs, dstDists, worstR = insertTopK(dstIDs, dstDists, k, id, d)
 		}
-		dstIDs, dstDists, worstR = insertTopK(dstIDs, dstDists, k, id, d)
+	default:
+		for _, id := range candIDs {
+			d := -DotF32(rawVecs[int(id)*dim:(int(id)+1)*dim], query)
+			if len(dstDists) == k && d >= worstR {
+				continue
+			}
+			dstIDs, dstDists, worstR = insertTopK(dstIDs, dstDists, k, id, d)
+		}
 	}
 	return dstIDs, dstDists, nil
 }

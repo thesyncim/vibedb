@@ -204,14 +204,36 @@ func dotSQ8NEON(a, b []uint8) uint32 {
 	if n < 16 {
 		return dotSQ8Scalar(a, b)
 	}
+	a, b = a[:n], b[:n]
 	acc0 := archsimd.BroadcastUint32x4(0)
 	acc1 := archsimd.BroadcastUint32x4(0)
 	acc2 := archsimd.BroadcastUint32x4(0)
 	acc3 := archsimd.BroadcastUint32x4(0)
 	i := 0
+	for ; i+32 <= n; i += 32 {
+		pa := (*[32]uint8)(a[i : i+32])
+		pb := (*[32]uint8)(b[i : i+32])
+		va0 := archsimd.LoadUint8x16Array((*[16]uint8)(pa[0:16]))
+		vb0 := archsimd.LoadUint8x16Array((*[16]uint8)(pb[0:16]))
+		p0Lo := va0.MulWidenLo(vb0)
+		p0Hi := va0.HiToLo().MulWidenLo(vb0.HiToLo())
+		acc0 = acc0.Add(p0Lo.ExtendLo4ToUint32())
+		acc1 = acc1.Add(p0Lo.HiToLo().ExtendLo4ToUint32())
+		acc2 = acc2.Add(p0Hi.ExtendLo4ToUint32())
+		acc3 = acc3.Add(p0Hi.HiToLo().ExtendLo4ToUint32())
+
+		va1 := archsimd.LoadUint8x16Array((*[16]uint8)(pa[16:32]))
+		vb1 := archsimd.LoadUint8x16Array((*[16]uint8)(pb[16:32]))
+		p1Lo := va1.MulWidenLo(vb1)
+		p1Hi := va1.HiToLo().MulWidenLo(vb1.HiToLo())
+		acc0 = acc0.Add(p1Lo.ExtendLo4ToUint32())
+		acc1 = acc1.Add(p1Lo.HiToLo().ExtendLo4ToUint32())
+		acc2 = acc2.Add(p1Hi.ExtendLo4ToUint32())
+		acc3 = acc3.Add(p1Hi.HiToLo().ExtendLo4ToUint32())
+	}
 	for ; i+16 <= n; i += 16 {
-		va := archsimd.LoadUint8x16(a[i : i+16])
-		vb := archsimd.LoadUint8x16(b[i : i+16])
+		va := archsimd.LoadUint8x16Array((*[16]uint8)(a[i : i+16]))
+		vb := archsimd.LoadUint8x16Array((*[16]uint8)(b[i : i+16]))
 		pLo := va.MulWidenLo(vb)
 		pHi := va.HiToLo().MulWidenLo(vb.HiToLo())
 		acc0 = acc0.Add(pLo.ExtendLo4ToUint32())
@@ -234,14 +256,38 @@ func l2SqSQ8NEON(a, b []uint8) uint32 {
 	if n < 16 {
 		return l2SqSQ8Scalar(a, b)
 	}
+	a, b = a[:n], b[:n]
 	acc0 := archsimd.BroadcastUint32x4(0)
 	acc1 := archsimd.BroadcastUint32x4(0)
 	acc2 := archsimd.BroadcastUint32x4(0)
 	acc3 := archsimd.BroadcastUint32x4(0)
 	i := 0
+	for ; i+32 <= n; i += 32 {
+		pa := (*[32]uint8)(a[i : i+32])
+		pb := (*[32]uint8)(b[i : i+32])
+		va0 := archsimd.LoadUint8x16Array((*[16]uint8)(pa[0:16]))
+		vb0 := archsimd.LoadUint8x16Array((*[16]uint8)(pb[0:16]))
+		diff0 := va0.Max(vb0).Sub(va0.Min(vb0))
+		d0Lo := diff0.MulWidenLo(diff0)
+		d0Hi := diff0.HiToLo().MulWidenLo(diff0.HiToLo())
+		acc0 = acc0.Add(d0Lo.ExtendLo4ToUint32())
+		acc1 = acc1.Add(d0Lo.HiToLo().ExtendLo4ToUint32())
+		acc2 = acc2.Add(d0Hi.ExtendLo4ToUint32())
+		acc3 = acc3.Add(d0Hi.HiToLo().ExtendLo4ToUint32())
+
+		va1 := archsimd.LoadUint8x16Array((*[16]uint8)(pa[16:32]))
+		vb1 := archsimd.LoadUint8x16Array((*[16]uint8)(pb[16:32]))
+		diff1 := va1.Max(vb1).Sub(va1.Min(vb1))
+		d1Lo := diff1.MulWidenLo(diff1)
+		d1Hi := diff1.HiToLo().MulWidenLo(diff1.HiToLo())
+		acc0 = acc0.Add(d1Lo.ExtendLo4ToUint32())
+		acc1 = acc1.Add(d1Lo.HiToLo().ExtendLo4ToUint32())
+		acc2 = acc2.Add(d1Hi.ExtendLo4ToUint32())
+		acc3 = acc3.Add(d1Hi.HiToLo().ExtendLo4ToUint32())
+	}
 	for ; i+16 <= n; i += 16 {
-		va := archsimd.LoadUint8x16(a[i : i+16])
-		vb := archsimd.LoadUint8x16(b[i : i+16])
+		va := archsimd.LoadUint8x16Array((*[16]uint8)(a[i : i+16]))
+		vb := archsimd.LoadUint8x16Array((*[16]uint8)(b[i : i+16]))
 		diff := va.Max(vb).Sub(va.Min(vb))
 		dLo := diff.MulWidenLo(diff)
 		dHi := diff.HiToLo().MulWidenLo(diff.HiToLo())

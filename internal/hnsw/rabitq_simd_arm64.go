@@ -5,40 +5,51 @@ package hnsw
 import (
 	"math/bits"
 	"simd/archsimd"
-	"unsafe"
 )
 
 // rabitqDot4Impl computes sum_{k=0..3} (1<<k) * popcount(code & plane[k]) using
-// NEON hardware Uint8x16 AND + OnesCount (cnt.16b) + ReduceSum (addv.16b).
-// Max sum per 16-byte chunk is 16*8 = 128 <= 255, so ReduceSum never overflows
-// uint8. Matches rabitqDot4Scalar bit-for-bit.
+// NEON Uint8x16 AND + OnesCount (cnt.16b), batching up to 31 16-byte chunks
+// (31*8 = 248 <= 255, zero uint8 overflow) per flushRaBitQVec4 reduction.
+// Zero unsafe. Matches rabitqDot4Scalar bit-for-bit.
 func rabitqDot4Impl(code, planes []uint64, words int) uint32 {
-	if words < 2 {
+	if words < 2 || len(planes) < 4*words || len(code) < words {
 		return rabitqDot4Scalar(code, planes, words)
 	}
-	var t0, t1, t2, t3 uint32
-	p0Base := planes[0:words]
-	p1Base := planes[words : 2*words]
-	p2Base := planes[2*words : 3*words]
-	p3Base := planes[3*words : 4*words]
+	c := code[0:words:words]
+	p0 := planes[0:words:words]
+	p1 := planes[words : 2*words : 2*words]
+	p2 := planes[2*words : 3*words : 3*words]
+	p3 := planes[3*words : 4*words : 4*words]
+
+	if words == 2 {
+		cv := archsimd.LoadUint64x2Array((*[2]uint64)(c[0:2])).ReshapeToUint8s()
+		return flushRaBitQVec4(
+			cv.And(archsimd.LoadUint64x2Array((*[2]uint64)(p0[0:2])).ReshapeToUint8s()).OnesCount(),
+			cv.And(archsimd.LoadUint64x2Array((*[2]uint64)(p1[0:2])).ReshapeToUint8s()).OnesCount(),
+			cv.And(archsimd.LoadUint64x2Array((*[2]uint64)(p2[0:2])).ReshapeToUint8s()).OnesCount(),
+			cv.And(archsimd.LoadUint64x2Array((*[2]uint64)(p3[0:2])).ReshapeToUint8s()).OnesCount(),
+		)
+	}
+
+	var total uint32
 	w := 0
-	for ; w+2 <= words; w += 2 {
-		cv := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Pointer(&code[w])))
-		v0 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Pointer(&p0Base[w])))
-		v1 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Pointer(&p1Base[w])))
-		v2 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Pointer(&p2Base[w])))
-		v3 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Pointer(&p3Base[w])))
-		t0 += uint32(cv.And(v0).OnesCount().ReduceSum())
-		t1 += uint32(cv.And(v1).OnesCount().ReduceSum())
-		t2 += uint32(cv.And(v2).OnesCount().ReduceSum())
-		t3 += uint32(cv.And(v3).OnesCount().ReduceSum())
+	for w+2 <= words {
+		var a0, a1, a2, a3 archsimd.Uint8x16
+		for steps := 0; steps < 31 && w+2 <= words; steps, w = steps+1, w+2 {
+			cv := archsimd.LoadUint64x2Array((*[2]uint64)(c[w : w+2])).ReshapeToUint8s()
+			a0 = a0.Add(cv.And(archsimd.LoadUint64x2Array((*[2]uint64)(p0[w : w+2])).ReshapeToUint8s()).OnesCount())
+			a1 = a1.Add(cv.And(archsimd.LoadUint64x2Array((*[2]uint64)(p1[w : w+2])).ReshapeToUint8s()).OnesCount())
+			a2 = a2.Add(cv.And(archsimd.LoadUint64x2Array((*[2]uint64)(p2[w : w+2])).ReshapeToUint8s()).OnesCount())
+			a3 = a3.Add(cv.And(archsimd.LoadUint64x2Array((*[2]uint64)(p3[w : w+2])).ReshapeToUint8s()).OnesCount())
+		}
+		total += flushRaBitQVec4(a0, a1, a2, a3)
 	}
 	if w < words {
-		c := code[w]
-		t0 += uint32(bits.OnesCount64(c & p0Base[w]))
-		t1 += uint32(bits.OnesCount64(c & p1Base[w]))
-		t2 += uint32(bits.OnesCount64(c & p2Base[w]))
-		t3 += uint32(bits.OnesCount64(c & p3Base[w]))
+		cv := c[w]
+		total += uint32(bits.OnesCount64(cv&p0[w]) +
+			(bits.OnesCount64(cv&p1[w]) << 1) +
+			(bits.OnesCount64(cv&p2[w]) << 2) +
+			(bits.OnesCount64(cv&p3[w]) << 3))
 	}
-	return t0 + (t1 << 1) + (t2 << 2) + (t3 << 3)
+	return total
 }
