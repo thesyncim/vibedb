@@ -3223,13 +3223,13 @@ func (j *statementRelationJoin) stageEarlyStopLimit(
 	if owner.tree.Where != nil && !j.allWhereConjunctsCovered(owner.tree.Where) {
 		return -1
 	}
-	limitVal, err := owner.count(*owner.tree.Limit, args, "LIMIT")
+	limitVal, err := rowCount(owner.tree.Limit, args, "LIMIT")
 	if err != nil {
 		return -1
 	}
 	offsetVal := 0
 	if owner.tree.Offset != nil {
-		offsetVal, err = owner.count(*owner.tree.Offset, args, "OFFSET")
+		offsetVal, err = rowCount(owner.tree.Offset, args, "OFFSET")
 		if err != nil {
 			return -1
 		}

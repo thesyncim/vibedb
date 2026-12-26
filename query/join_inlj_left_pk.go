@@ -866,7 +866,7 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 	if len(tree.OrderBy) < 1 || len(tree.OrderBy) > 2 {
 		return Source{}, false, nil
 	}
-	limitVal, err := owner.count(*tree.Limit, args, "LIMIT")
+	limitVal, err := rowCount(tree.Limit, args, "LIMIT")
 	if err != nil || limitVal <= 0 || limitVal > maxFusedLeftPKLimit {
 		return Source{}, false, nil
 	}

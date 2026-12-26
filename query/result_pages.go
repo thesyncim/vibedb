@@ -44,14 +44,14 @@ func (s *Statement) BindPageWindow(args []any) (PageWindow, error) {
 	}
 	var err error
 	if s.tree.Offset != nil {
-		w.skip, err = s.count(*s.tree.Offset, args, "OFFSET")
+		w.skip, err = rowCount(s.tree.Offset, args, "OFFSET")
 		if err != nil {
 			return w, err
 		}
 	}
 	if s.tree.Limit != nil {
 		w.bounded = true
-		w.left, err = s.count(*s.tree.Limit, args, "LIMIT")
+		w.left, err = rowCount(s.tree.Limit, args, "LIMIT")
 	}
 	return w, err
 }

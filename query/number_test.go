@@ -64,16 +64,15 @@ func TestRawNumberBindsAsExactJoinOperand(t *testing.T) {
 }
 
 func TestRawNumberBindsAsRowCount(t *testing.T) {
-	var statement Statement
-	operand := sqlast.Operand{Kind: sqlast.OperandParam, Ordinal: 0}
-	got, err := statement.count(
+	operand := &sqlast.Operand{Kind: sqlast.OperandParam, Ordinal: 0}
+	got, err := rowCount(
 		operand, []any{vibejson.RawValue{Src: []byte("17")}}, "LIMIT",
 	)
 	if err != nil || got != 17 {
 		t.Fatalf("count = %d, %v; want 17", got, err)
 	}
 	for _, raw := range []string{"-1", "1.5", "null", `"1"`} {
-		if _, err := statement.count(
+		if _, err := rowCount(
 			operand, []any{vibejson.RawValue{Src: []byte(raw)}}, "LIMIT",
 		); err == nil {
 			t.Fatalf("count accepted %q", raw)
