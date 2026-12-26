@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/store"
@@ -875,7 +876,7 @@ type memoryAccess struct {
 	marked  bool
 	// touched holds the keys of the first n undo entries. Only Touched
 	// builds it.
-	touched   map[string]struct{}
+	touched   *bytemap.Set
 	n         int
 	doc       []byte // scratch for Holders when reading columnar rows
 	scanDepth int
@@ -962,7 +963,15 @@ func (a *memoryAccess) forget() {
 	if a.updated = a.updated[:0]; 48*cap(a.updated) > maxRetainedAccessBytes {
 		a.updated = nil
 	}
-	a.touched, a.n = nil, 0
+	if a.touched != nil {
+		if a.n*32 > maxRetainedAccessBytes {
+			_ = a.touched.Close()
+			a.touched = nil
+		} else {
+			a.touched.Reset()
+		}
+	}
+	a.n = 0
 	if cap(a.doc) > maxRetainedAccessBytes {
 		a.doc = nil
 	}
@@ -1232,9 +1241,15 @@ func (a *memoryAccess) apply(ctx context.Context, c *tableaccess.Changes, i int,
 			return ErrTransactionConflict
 		}
 		if kind == tableaccess.Delete || c.Moves(i) {
+			var oldKey string
+			if t.rows.columns == nil {
+				// Page bytes are immutable (remove passes private=false).
+				oldKey = t.rows.key(t.rows.order[row])
+			} else {
+				oldKey = string(oldRaw)
+			}
 			a.snapshotForWrite()
 			// The undo log keeps the key.
-			oldKey := string(oldRaw)
 			t.rows.remove(oldKey)
 			a.undo = append(a.undo, memoryUndo{key: oldKey, old: old})
 			if kind == tableaccess.Delete {
@@ -1298,13 +1313,13 @@ func (a *memoryAccess) Touched(_ context.Context, _ tableaccess.Mark, keys [][]b
 		return nil
 	}
 	if a.touched == nil {
-		a.touched = make(map[string]struct{}, len(a.undo))
+		a.touched = bytemap.NewSet(len(a.undo))
 	}
 	for ; a.n < len(a.undo); a.n++ {
-		a.touched[a.undo[a.n].key] = struct{}{}
+		a.touched.Add(byteview.Bytes(a.undo[a.n].key))
 	}
 	for i, key := range keys {
-		_, touched[i] = a.touched[byteview.String(key)]
+		touched[i] = a.touched.Has(key)
 	}
 	return nil
 }

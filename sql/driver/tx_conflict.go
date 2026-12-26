@@ -131,6 +131,15 @@ func (c *txConflictClock) recordKeys(keys []string) {
 	c.syncView()
 }
 
+func (c *txConflictClock) recordKeyBytes(key []byte) {
+	c.flushPendingAtomic()
+	c.armDriver()
+	var one [1]string
+	one[0] = byteview.String(key)
+	c.clock.RecordKeys(one[:])
+	c.syncView()
+}
+
 func (c *txConflictClock) recordBinary(keys txnclock.BinaryKeys) {
 	if keys == nil || keys.Len() == 0 {
 		return

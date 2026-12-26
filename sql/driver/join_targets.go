@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -21,14 +22,25 @@ type joinTargets struct {
 	ends   []int
 	width  int
 	source joinedReturning
-	seen   map[string]struct{}
+	seen   *bytemap.Set
 	set    [][]byte // what row returned last
 	block  []byte   // holds keys
 	cell   []byte   // a key column's JSON
 }
 
 // end drops the statement's rows.
-func (j *joinTargets) end() { *j = joinTargets{} }
+func (j *joinTargets) end() {
+	seen := j.seen
+	if seen != nil {
+		if len(j.keys)*32 > maxRetainedAccessBytes {
+			_ = seen.Close()
+			seen = nil
+		} else {
+			seen.Reset()
+		}
+	}
+	*j = joinTargets{seen: seen}
+}
 
 // read keeps what the statement needs of cursor, which the first write may
 // overwrite. width is the statement's JoinKey, and once says that no row
@@ -69,7 +81,11 @@ func (j *joinTargets) readTemp(ctx context.Context, cursor *query.Cursor, tbl *t
 
 func (j *joinTargets) readWithKey(ctx context.Context, cursor *query.Cursor, once bool, update *sqlast.UpdateStmt, maxDocumentBytes int, keyOf func(*query.Cursor) (string, error)) error {
 	if !once {
-		j.seen = make(map[string]struct{})
+		if j.seen == nil {
+			j.seen = bytemap.NewSet(0)
+		} else {
+			j.seen.Reset()
+		}
 	}
 	if update != nil {
 		j.width = len(update.Assignments)
@@ -87,10 +103,9 @@ func (j *joinTargets) readWithKey(ctx context.Context, cursor *query.Cursor, onc
 			return err
 		}
 		if !once {
-			if _, again := j.seen[key]; again {
+			if !j.seen.Add(byteview.Bytes(key)) {
 				continue
 			}
-			j.seen[key] = struct{}{}
 		}
 		if n := len(j.keys); n != 0 && key <= j.keys[n-1] {
 			sorted = false

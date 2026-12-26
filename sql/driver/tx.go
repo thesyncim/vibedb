@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
 	"errors"
@@ -3158,7 +3159,8 @@ func materializeFilteredOverlayInto(seg *store.Segment, state *txTable, span pri
 type pendingConflictEntry struct {
 	db        *database
 	tbl       *table
-	key       string
+	keyStart  uint32
+	keyEnd    uint32
 	finishClk *txConflictClock
 	finishRev uint64
 }
@@ -3166,17 +3168,26 @@ type pendingConflictEntry struct {
 var (
 	pendingConflictsMu       sync.Mutex
 	pendingConflictsBuf      []pendingConflictEntry
+	pendingConflictsArena    []byte
 	pendingConflictsNonEmpty atomic.Bool
 )
 
-const pendingConflictsDrainLimit = 256
+const (
+	pendingConflictsDrainLimit     = 256
+	maxRetainedPendingConflictBuf  = 1024
+	maxRetainedPendingConflictByte = 64 << 10
+)
 
-func enqueuePendingConflict(d *database, tbl *table, key string, finishClk *txConflictClock, finishRev uint64) bool {
+func enqueuePendingConflict(d *database, tbl *table, key []byte, finishClk *txConflictClock, finishRev uint64) bool {
 	pendingConflictsMu.Lock()
+	start := uint32(len(pendingConflictsArena))
+	pendingConflictsArena = append(pendingConflictsArena, key...)
+	end := uint32(len(pendingConflictsArena))
 	pendingConflictsBuf = append(pendingConflictsBuf, pendingConflictEntry{
 		db:        d,
 		tbl:       tbl,
-		key:       key,
+		keyStart:  start,
+		keyEnd:    end,
 		finishClk: finishClk,
 		finishRev: finishRev,
 	})
@@ -3190,11 +3201,12 @@ func hasPendingConflictKey(d *database, tbl *table, key string) bool {
 	if !pendingConflictsNonEmpty.Load() {
 		return false
 	}
+	target := byteview.Bytes(key)
 	pendingConflictsMu.Lock()
 	found := false
 	for i := range pendingConflictsBuf {
 		e := &pendingConflictsBuf[i]
-		if e.db == d && e.tbl == tbl && e.key == key {
+		if e.db == d && e.tbl == tbl && bytes.Equal(pendingConflictsArena[e.keyStart:e.keyEnd], target) {
 			found = true
 			break
 		}
@@ -3220,34 +3232,124 @@ func (d *database) drainPendingConflictsLocked() {
 		return
 	}
 	pendingConflictsMu.Lock()
-	if len(pendingConflictsBuf) == 0 {
+	n := len(pendingConflictsBuf)
+	if n == 0 {
 		pendingConflictsNonEmpty.Store(false)
 		pendingConflictsMu.Unlock()
 		return
 	}
-	var local [64]pendingConflictEntry
-	mine := local[:0]
-	keep := pendingConflictsBuf[:0]
-	for _, entry := range pendingConflictsBuf {
-		if entry.db == d {
-			mine = append(mine, entry)
+	if n == 1 && pendingConflictsBuf[0].db == d {
+		entry := pendingConflictsBuf[0]
+		keyBytes := pendingConflictsArena[entry.keyStart:entry.keyEnd]
+		var stackKey [64]byte
+		var key []byte
+		if len(keyBytes) <= len(stackKey) {
+			key = stackKey[:copy(stackKey[:], keyBytes)]
 		} else {
-			keep = append(keep, entry)
+			key = append([]byte(nil), keyBytes...)
 		}
-	}
-	clear(pendingConflictsBuf[len(keep):])
-	pendingConflictsBuf = keep
-	if len(pendingConflictsBuf) == 0 {
+		pendingConflictsBuf[0] = pendingConflictEntry{}
+		pendingConflictsBuf = pendingConflictsBuf[:0]
+		pendingConflictsArena = pendingConflictsArena[:0]
 		pendingConflictsNonEmpty.Store(false)
-	}
-	pendingConflictsMu.Unlock()
+		if cap(pendingConflictsArena) > maxRetainedPendingConflictByte {
+			pendingConflictsArena = nil
+		}
+		pendingConflictsMu.Unlock()
 
-	var one [1]string
-	for _, entry := range mine {
-		one[0] = entry.key
-		entry.tbl.conflicts.recordKeys(one[:])
+		entry.tbl.conflicts.recordKeyBytes(key)
 		if entry.finishClk != nil {
 			entry.finishClk.finish(entry.finishRev)
+		}
+		return
+	}
+	d.drainPendingConflictsBatchLocked()
+}
+
+// drainPendingConflictsBatchLocked must be called with pendingConflictsMu held.
+func (d *database) drainPendingConflictsBatchLocked() {
+	var local [64]pendingConflictEntry
+	var localArena [4096]byte
+	first := true
+	for {
+		if !first {
+			pendingConflictsMu.Lock()
+		}
+		first = false
+		if len(pendingConflictsBuf) == 0 {
+			pendingConflictsNonEmpty.Store(false)
+			pendingConflictsMu.Unlock()
+			return
+		}
+		mine := local[:0]
+		mineArena := localArena[:0]
+		keep := pendingConflictsBuf[:0]
+		arenaWrite := 0
+		more := false
+		for _, entry := range pendingConflictsBuf {
+			keyBytes := pendingConflictsArena[entry.keyStart:entry.keyEnd]
+			if entry.db == d && !more {
+				if len(mine) < len(local) && len(mineArena)+len(keyBytes) <= len(localArena) {
+					start := uint32(len(mineArena))
+					mineArena = append(mineArena, keyBytes...)
+					end := uint32(len(mineArena))
+					mine = append(mine, pendingConflictEntry{
+						tbl:       entry.tbl,
+						keyStart:  start,
+						keyEnd:    end,
+						finishClk: entry.finishClk,
+						finishRev: entry.finishRev,
+					})
+					continue
+				}
+				if len(mine) == 0 {
+					mine = append(mine, pendingConflictEntry{
+						tbl:       entry.tbl,
+						keyStart:  0,
+						keyEnd:    uint32(len(keyBytes)),
+						finishClk: entry.finishClk,
+						finishRev: entry.finishRev,
+					})
+					mineArena = append(mineArena[:0], keyBytes...)
+					more = true
+					continue
+				}
+				more = true
+			}
+			n := len(keyBytes)
+			if int(entry.keyStart) != arenaWrite {
+				copy(pendingConflictsArena[arenaWrite:], keyBytes)
+			}
+			entry.keyStart = uint32(arenaWrite)
+			entry.keyEnd = uint32(arenaWrite + n)
+			arenaWrite += n
+			keep = append(keep, entry)
+		}
+		clear(pendingConflictsBuf[len(keep):])
+		pendingConflictsBuf = keep
+		pendingConflictsArena = pendingConflictsArena[:arenaWrite]
+		if len(pendingConflictsBuf) == 0 {
+			pendingConflictsNonEmpty.Store(false)
+			if cap(pendingConflictsBuf) > maxRetainedPendingConflictBuf {
+				pendingConflictsBuf = nil
+			}
+			if cap(pendingConflictsArena) > maxRetainedPendingConflictByte {
+				pendingConflictsArena = nil
+			}
+		}
+		pendingConflictsMu.Unlock()
+
+		if len(mine) == 0 {
+			return
+		}
+		for _, entry := range mine {
+			entry.tbl.conflicts.recordKeyBytes(mineArena[entry.keyStart:entry.keyEnd])
+			if entry.finishClk != nil {
+				entry.finishClk.finish(entry.finishRev)
+			}
+		}
+		if !more {
+			return
 		}
 	}
 }
@@ -3340,7 +3442,7 @@ func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
 		if collectionMutationPublished(col, before, err) {
 			d.pgftsOnTxTableCommitLocked(name, tbl, state)
 			if state.conflicts != nil || len(tbl.conflicts.clock.Active) != 0 || tbl.conflicts.driverArmed {
-				drainNow = enqueuePendingConflict(d, tbl, key, state.conflicts, state.conflictRevision)
+				drainNow = enqueuePendingConflict(d, tbl, byteview.Bytes(key), state.conflicts, state.conflictRevision)
 				state.conflicts = nil
 			}
 		}

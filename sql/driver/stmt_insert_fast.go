@@ -721,7 +721,7 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 		_, err = col.PutWithTypedColumns(key, buf, c.simpleInserts.typedCols[:nTyped])
 		if err == nil || col.LatestGeneration() != before {
 			if !t.conflicts.recordWriteNoActiveAtomic() {
-				drainNow = enqueuePendingConflict(d, t, string(key), nil, 0)
+				drainNow = enqueuePendingConflict(d, t, key, nil, 0)
 			}
 			if plan.hasGen {
 				d.pgftsOnPutNewTSVLocked(spec.table, t, key, plan.genColPath, tsv, buf)
@@ -1165,7 +1165,7 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 			_, err = col.PutWithTypedColumns(entry.Key, entry.Doc, entry.TypedCols)
 			if err == nil || col.LatestGeneration() != before {
 				if !t.conflicts.recordWriteNoActiveAtomic() {
-					drainNow = enqueuePendingConflict(db, t, string(entry.Key), nil, 0)
+					drainNow = enqueuePendingConflict(db, t, entry.Key, nil, 0)
 				}
 				if plan.hasGen {
 					db.pgftsOnPutNewTSVLocked(ins.Table, t, entry.Key, plan.genColPath, &sc.tsv[0], entry.Doc)
@@ -1244,7 +1244,7 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 		}
 		anyPub = true
 		if !t.conflicts.recordWriteNoActiveAtomic() &&
-			enqueuePendingConflict(db, t, string(entries[i].Key), nil, 0) {
+			enqueuePendingConflict(db, t, entries[i].Key, nil, 0) {
 			drainNow = true
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -37,7 +38,7 @@ type mutationImages struct {
 	visit   func(key, before, after []byte) error
 	holders tableaccess.RowBatch
 	kept    []mutationImage
-	at      map[string]int // where kept has each key
+	at      *bytemap.Table[int] // where kept has each key
 }
 
 type mutationImage struct{ key, before, after []byte }
@@ -59,19 +60,21 @@ func (m *mutationImages) Holders(ctx context.Context, index string, keys, docs [
 		if dst != nil {
 			dst.Append(key, doc)
 		}
-		if _, seen := m.at[string(key)]; !seen && !m.writes.has(byteview.String(key)) {
-			row := bytes.Clone(doc)
-			m.add(string(key), mutationImage{key: bytes.Clone(key), before: row, after: row})
+		if m.at == nil || !m.at.Has(key) {
+			if !m.writes.hasBytes(key) {
+				row := bytes.Clone(doc)
+				m.add(key, mutationImage{key: bytes.Clone(key), before: row, after: row})
+			}
 		}
 	}
 	return nil
 }
 
-func (m *mutationImages) add(key string, image mutationImage) {
+func (m *mutationImages) add(key []byte, image mutationImage) {
 	if m.at == nil {
-		m.at = make(map[string]int)
+		m.at = bytemap.NewTable[int](0)
 	}
-	m.at[key] = len(m.kept)
+	m.at.Put(key, len(m.kept))
 	m.kept = append(m.kept, image)
 }
 
@@ -87,11 +90,14 @@ func (m *mutationImages) finish() error {
 		if err != nil {
 			return err
 		}
-		if at, seen := m.at[key]; seen {
-			m.kept[at].after = after
-		} else {
-			m.add(key, mutationImage{key: []byte(key), after: after})
+		keyBytes := byteview.Bytes(key)
+		if m.at != nil {
+			if at, seen := m.at.Get(keyBytes); seen {
+				m.kept[at].after = after
+				continue
+			}
 		}
+		m.add(keyBytes, mutationImage{key: []byte(key), after: after})
 	}
 	for _, row := range m.kept {
 		if err := m.visit(row.key, row.before, row.after); err != nil {

@@ -441,25 +441,26 @@ type widePrepResult struct {
 }
 
 type widePartitionBuf struct {
-	tableName           string
-	table               *table
-	wb                  columnbatch.WideBatch
-	keys                [][]byte
-	keySpans            []wideKeySpan
-	keyArena            []byte
-	prevKey             []byte
-	strictlyAsc         bool
-	seenKeys            *bytemap.Set
-	hadExisting         bool
-	flushCount          int
-	needsSeal           bool
-	pendingBlocks       []durable.PreparedWideBlock
-	pendingBytes        int
-	rowsFlushed         uint64
-	flushedToDisk       bool
-	wideNeedDupChk      bool
-	wideBuilder         storeio.ColumnarWideLeafBuilder
-	pendingConflictKeys [][]byte
+	tableName            string
+	table                *table
+	wb                   columnbatch.WideBatch
+	keys                 [][]byte
+	keySpans             []wideKeySpan
+	keyArena             []byte
+	prevKey              []byte
+	strictlyAsc          bool
+	seenKeys             *bytemap.Set
+	hadExisting          bool
+	flushCount           int
+	needsSeal            bool
+	pendingBlocks        []durable.PreparedWideBlock
+	pendingBytes         int
+	rowsFlushed          uint64
+	flushedToDisk        bool
+	wideNeedDupChk       bool
+	wideBuilder          storeio.ColumnarWideLeafBuilder
+	pendingConflictArena []byte
+	pendingConflictSpans []wideKeySpan
 
 	// Pipelined async PrepareColumnarWideBlock tracking (guarded by w.resMu).
 	nextBlkIdx int
@@ -1383,9 +1384,7 @@ func (w *wideColumnarCopyWriter) dispatchOrFlushPartitionLocked(pb *widePartitio
 	}
 	// Capture conflict keys in exact dispatch order before swapping pb's keyArena.
 	if !tbl.conflicts.recordWriteIfNoActive() {
-		for _, sp := range pb.keySpans {
-			pb.pendingConflictKeys = append(pb.pendingConflictKeys, bytes.Clone(pb.keyArena[sp.start:sp.end]))
-		}
+		pb.appendPendingConflictSpans()
 	}
 
 	// Swap populated WideBatch + keyArena into a pooled job and dispatch to the
@@ -1441,14 +1440,47 @@ func (w *wideColumnarCopyWriter) commitPartitionPendingLocked(pb *widePartitionB
 	if err != nil {
 		return err
 	}
-	if !tbl.conflicts.recordWriteIfNoActive() && len(pb.pendingConflictKeys) > 0 {
-		tbl.conflicts.recordBinary(rawBinaryKeys(pb.pendingConflictKeys))
+	if !tbl.conflicts.recordWriteIfNoActive() && len(pb.pendingConflictSpans) > 0 {
+		tbl.conflicts.recordBinary(pb)
 	}
-	pb.pendingConflictKeys = nil
+	pb.resetPendingConflictKeys()
 	pb.pendingBlocks = nil
 	pb.pendingBytes = 0
 	pb.flushedToDisk = true
 	return nil
+}
+
+func (pb *widePartitionBuf) Len() int { return len(pb.pendingConflictSpans) }
+
+func (pb *widePartitionBuf) Key(index int) []byte {
+	sp := pb.pendingConflictSpans[index]
+	return pb.pendingConflictArena[sp.start:sp.end]
+}
+
+func (pb *widePartitionBuf) appendPendingConflictKey(key []byte) {
+	start := uint32(len(pb.pendingConflictArena))
+	pb.pendingConflictArena = append(pb.pendingConflictArena, key...)
+	pb.pendingConflictSpans = append(pb.pendingConflictSpans, wideKeySpan{
+		start: start,
+		end:   uint32(len(pb.pendingConflictArena)),
+	})
+}
+
+func (pb *widePartitionBuf) appendPendingConflictSpans() {
+	base := uint32(len(pb.pendingConflictArena))
+	pb.pendingConflictArena = append(pb.pendingConflictArena, pb.keyArena...)
+	pb.pendingConflictSpans = slices.Grow(pb.pendingConflictSpans, len(pb.keySpans))
+	for _, sp := range pb.keySpans {
+		pb.pendingConflictSpans = append(pb.pendingConflictSpans, wideKeySpan{
+			start: base + sp.start,
+			end:   base + sp.end,
+		})
+	}
+}
+
+func (pb *widePartitionBuf) resetPendingConflictKeys() {
+	pb.pendingConflictArena = pb.pendingConflictArena[:0]
+	pb.pendingConflictSpans = pb.pendingConflictSpans[:0]
 }
 
 func (pb *widePartitionBuf) buildKeys() [][]byte {
@@ -1813,10 +1845,10 @@ func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, fina
 				if err != nil {
 					return err
 				}
-				if !tbl.conflicts.recordWriteIfNoActive() && len(pb.pendingConflictKeys) > 0 {
-					tbl.conflicts.recordBinary(rawBinaryKeys(pb.pendingConflictKeys))
+				if !tbl.conflicts.recordWriteIfNoActive() && len(pb.pendingConflictSpans) > 0 {
+					tbl.conflicts.recordBinary(pb)
 				}
-				pb.pendingConflictKeys = nil
+				pb.resetPendingConflictKeys()
 				pb.pendingBlocks = nil
 				pb.pendingBytes = 0
 				pb.flushedToDisk = true
@@ -1882,18 +1914,18 @@ func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, fina
 				return err
 			}
 			if !tbl.conflicts.recordWriteIfNoActive() {
-				if len(pb.pendingConflictKeys) > 0 {
-					tbl.conflicts.recordBinary(rawBinaryKeys(pb.pendingConflictKeys))
+				if len(pb.pendingConflictSpans) > 0 {
+					tbl.conflicts.recordBinary(pb)
 				}
 				tbl.conflicts.recordBinary(rawBinaryKeys(keys))
 			}
-			pb.pendingConflictKeys = nil
+			pb.resetPendingConflictKeys()
 			pb.pendingBlocks = nil
 			pb.pendingBytes = 0
 			pb.flushedToDisk = true
 		} else if !tbl.conflicts.recordWriteIfNoActive() {
 			for _, k := range keys {
-				pb.pendingConflictKeys = append(pb.pendingConflictKeys, bytes.Clone(k))
+				pb.appendPendingConflictKey(k)
 			}
 		}
 
@@ -2026,9 +2058,7 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 		}
 		if !pb.hadExisting && !pb.needsSeal {
 			if !tbl.conflicts.recordWriteIfNoActive() {
-				for _, sp := range pb.keySpans {
-					pb.pendingConflictKeys = append(pb.pendingConflictKeys, bytes.Clone(pb.keyArena[sp.start:sp.end]))
-				}
+				pb.appendPendingConflictSpans()
 			}
 			job := w.borrowJob(pb)
 			pb.flushCount++
@@ -2127,10 +2157,10 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 			continue
 		}
 		pb := tk.pb
-		if !tk.tbl.conflicts.recordWriteIfNoActive() && len(pb.pendingConflictKeys) > 0 {
-			tk.tbl.conflicts.recordBinary(rawBinaryKeys(pb.pendingConflictKeys))
+		if !tk.tbl.conflicts.recordWriteIfNoActive() && len(pb.pendingConflictSpans) > 0 {
+			tk.tbl.conflicts.recordBinary(pb)
 		}
-		pb.pendingConflictKeys = nil
+		pb.resetPendingConflictKeys()
 		pb.pendingBlocks = nil
 		pb.pendingBytes = 0
 		pb.flushedToDisk = true
@@ -2155,7 +2185,8 @@ func (w *wideColumnarCopyWriter) discard() {
 		pb.seenKeys = nil
 		pb.pendingBlocks = nil
 		pb.pendingBytes = 0
-		pb.pendingConflictKeys = nil
+		pb.pendingConflictArena = nil
+		pb.pendingConflictSpans = nil
 		pb.readyPrep = nil
 		pb.wideBuilder.Reset()
 	}
