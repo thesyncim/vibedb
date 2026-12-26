@@ -3,3 +3,7 @@
 package storeio
 
 var alpInt64ToFloat64Impl = alpInt64ToFloat64Scalar
+
+func alpCountRangeInt64SIMD(src []int64, loU, span uint64) int {
+	return alpCountRangeInt64Scalar(src, loU, span)
+}

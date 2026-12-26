@@ -325,6 +325,45 @@ func evalCrossFDPredicateOnChunk(
 			directRef := ref.kind == compactStreamDictionary
 			rw := int(ref.width)
 			rData := ref.data
+			if excCount == 0 && directRef {
+				switch rw {
+				case 4:
+					for wi := range aw {
+						w := mask.words[wi]
+						for w != 0 {
+							bit := bits.TrailingZeros64(w)
+							w &= w - 1
+							local := wi*64 + bit
+							row := base + local
+							b := rData[row>>1]
+							var aID uint32
+							if row&1 == 0 {
+								aID = uint32(b & 0x0f)
+							} else {
+								aID = uint32(b >> 4)
+							}
+							if int(aID) >= refDictCount || sc.vccDictMatch[aID>>6]&(uint64(1)<<uint(aID&63)) == 0 {
+								mask.clearBit(local)
+							}
+						}
+					}
+					return true
+				case 8:
+					for wi := range aw {
+						w := mask.words[wi]
+						for w != 0 {
+							bit := bits.TrailingZeros64(w)
+							w &= w - 1
+							local := wi*64 + bit
+							aID := uint32(rData[base+local])
+							if int(aID) >= refDictCount || sc.vccDictMatch[aID>>6]&(uint64(1)<<uint(aID&63)) == 0 {
+								mask.clearBit(local)
+							}
+						}
+					}
+					return true
+				}
+			}
 			for wi := range aw {
 				w := mask.words[wi]
 				for w != 0 {
@@ -551,4 +590,271 @@ func vcc1AggStreamRow(st *compactStreamView, sp *LeafAggSpec, row int, acc *Leaf
 	default:
 		return false
 	}
+}
+
+// aggCrossDeltaGroupOnChunk fuses COUNT/SUM/MIN/MAX over a CrossDelta integer
+// column in one pass with hoisted directFOR ref decode and a single advancing
+// exception cursor (zero per-row ref-chain walk or binary search).
+func aggCrossDeltaGroupOnChunk(
+	st *compactStreamView,
+	specs []LeafAggSpec,
+	acc []LeafAggAcc,
+	groupMask uint32,
+	base, chunkRows int,
+	mask *leafSelMask,
+	surv int,
+	sc *LateMatScratch,
+) bool {
+	if sc == nil || !sc.vccRefValid || len(st.data) < vccCrossDeltaHdrBytes {
+		return false
+	}
+	isDate := st.data[3]&vccStreamFlagDate != 0
+	if isDate {
+		return false
+	}
+	needSum := false
+	for gm := groupMask; gm != 0; {
+		idx := bits.TrailingZeros32(gm)
+		gm &= gm - 1
+		switch specs[idx].Op {
+		case LeafAggCount, LeafAggMinInt, LeafAggMaxInt:
+		case LeafAggSumInt:
+			needSum = true
+		default:
+			return false
+		}
+	}
+	refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
+	if refHole >= sc.vccRefCount {
+		return false
+	}
+	bw := st.data[2]
+	minDelta := int64(binary.LittleEndian.Uint64(st.data[4:]))
+	excCount := int(binary.LittleEndian.Uint32(st.data[12:]))
+	packedLen := vccCrossDeltaPackedBytes(st.count, bw)
+	packed := st.data[vccCrossDeltaHdrBytes : vccCrossDeltaHdrBytes+packedLen]
+	excData := st.data[vccCrossDeltaHdrBytes+packedLen:]
+	ref := &sc.vccRefs[refHole]
+	directFOR := ref.kind == compactStreamFOR && len(ref.data) >= 8
+	var refBase int64
+	var refW int
+	var refPacked []byte
+	if directFOR {
+		refBase = int64(binary.LittleEndian.Uint64(ref.data))
+		refW = int(ref.width)
+		refPacked = ref.data[8:]
+	}
+	wBits := int(bw)
+	excIdx := 0
+	// Advance excIdx to first exception >= base once per chunk.
+	if excCount != 0 {
+		lo, hi := 0, excCount
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if int(binary.LittleEndian.Uint16(excData[mid*vccCrossDeltaExcBytes:])) < base {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		excIdx = lo
+	}
+	var sumVal int64
+	var minVal, maxVal int64
+	hasVal := false
+	aw := mask.activeWords()
+	for wi := range aw {
+		w := mask.words[wi]
+		off := base + wi*64
+		for w != 0 {
+			bit := bits.TrailingZeros64(w)
+			w &= w - 1
+			row := off + bit
+			var iv int64
+			if excCount != 0 {
+				if ev, hit := vcc1CrossDeltaExcSeek(excData, excCount, row, &excIdx); hit {
+					iv = ev
+					goto accum
+				}
+			}
+			{
+				var refVal int64
+				if directFOR {
+					switch refW {
+					case 0:
+						refVal = refBase
+					case 8:
+						refVal = int64(uint64(refBase) + uint64(refPacked[row]))
+					case 16:
+						refVal = int64(uint64(refBase) + uint64(binary.LittleEndian.Uint16(refPacked[row*2:row*2+2])))
+					case 32:
+						refVal = int64(uint64(refBase) + uint64(binary.LittleEndian.Uint32(refPacked[row*4:row*4+4])))
+					default:
+						refVal = int64(uint64(refBase) + compactReadBits(refPacked, row*refW, refW))
+					}
+				} else {
+					var ok bool
+					refVal, _, ok = resolveVCC1IntAt(&sc.vccRefs, sc.vccRefCount, refHole, row)
+					if !ok {
+						return false
+					}
+				}
+				switch wBits {
+				case 0:
+					iv = refVal + minDelta
+				case 8:
+					iv = refVal + minDelta + int64(packed[row])
+				case 16:
+					iv = refVal + minDelta + int64(binary.LittleEndian.Uint16(packed[row*2:row*2+2]))
+				default:
+					iv = refVal + minDelta + int64(compactReadBits(packed, row*wBits, wBits))
+				}
+			}
+		accum:
+			if needSum {
+				if !hasVal {
+					sumVal = iv
+				} else {
+					var ok bool
+					sumVal, ok = checkedAddInt64(sumVal, iv)
+					if !ok {
+						return false
+					}
+				}
+			}
+			if !hasVal {
+				minVal, maxVal = iv, iv
+				hasVal = true
+			} else {
+				if iv < minVal {
+					minVal = iv
+				}
+				if iv > maxVal {
+					maxVal = iv
+				}
+			}
+		}
+	}
+	if !hasVal {
+		return true
+	}
+	return commitFORGroupAggs(specs, acc, groupMask, surv, minVal, maxVal, sumVal, needSum)
+}
+
+// aggCrossFDGroupOnChunk fuses COUNT over a CrossFD dictionary column by
+// mapping non-null colB dictIDs through fdMap onto refHole's packed IDs
+// with an advancing exception cursor (zero string decoding per row).
+func aggCrossFDGroupOnChunk(
+	st *compactStreamView,
+	specs []LeafAggSpec,
+	acc []LeafAggAcc,
+	groupMask uint32,
+	base, chunkRows int,
+	mask *leafSelMask,
+	surv int,
+	sc *LateMatScratch,
+) bool {
+	if sc == nil || !sc.vccRefValid || len(st.data) < vccCrossFDHdrBytes {
+		return false
+	}
+	// Only fast-path COUNT groups here; other ops fall through cleanly.
+	for gm := groupMask; gm != 0; {
+		idx := bits.TrailingZeros32(gm)
+		gm &= gm - 1
+		if specs[idx].Op != LeafAggCount {
+			return false
+		}
+	}
+	refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
+	refDictCount := int(binary.LittleEndian.Uint16(st.data[2:]))
+	excCount := int(binary.LittleEndian.Uint16(st.data[4:]))
+	mapWidth := int(st.data[6])
+	if refHole >= sc.vccRefCount || (mapWidth != 1 && mapWidth != 2) || st.dictCount > 256 || refDictCount > 256 {
+		return false
+	}
+	clear(sc.dictMatch[:])
+	for id := range st.dictCount {
+		entry, ok := st.dictionaryEntry(id)
+		if !ok {
+			return false
+		}
+		if len(entry) != 4 || entry[0] != 'n' || entry[1] != 'u' || entry[2] != 'l' || entry[3] != 'l' {
+			sc.dictMatch[id>>6] |= uint64(1) << uint(id&63)
+		}
+	}
+	mapLen := refDictCount * mapWidth
+	mapData := st.data[vccCrossFDHdrBytes : vccCrossFDHdrBytes+mapLen]
+	excData := st.data[vccCrossFDHdrBytes+mapLen:]
+	stride := 2 + mapWidth
+	clear(sc.vccDictMatch[:])
+	if mapWidth == 1 {
+		for a := range refDictCount {
+			bID := int(mapData[a])
+			if bID < st.dictCount && sc.dictMatch[bID>>6]&(uint64(1)<<uint(bID&63)) != 0 {
+				sc.vccDictMatch[a>>6] |= uint64(1) << uint(a&63)
+			}
+		}
+	} else {
+		for a := range refDictCount {
+			bID := int(binary.LittleEndian.Uint16(mapData[a*2:]))
+			if bID < st.dictCount && sc.dictMatch[bID>>6]&(uint64(1)<<uint(bID&63)) != 0 {
+				sc.vccDictMatch[a>>6] |= uint64(1) << uint(a&63)
+			}
+		}
+	}
+	ref := &sc.vccRefs[refHole]
+	directRef := ref.kind == compactStreamDictionary
+	rw := int(ref.width)
+	rData := ref.data
+	excIdx := 0
+	if excCount != 0 {
+		lo, hi := 0, excCount
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if int(binary.LittleEndian.Uint16(excData[mid*stride:])) < base {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		excIdx = lo
+	}
+	var nn int64
+	aw := mask.activeWords()
+	for wi := range aw {
+		w := mask.words[wi]
+		off := base + wi*64
+		for w != 0 {
+			bit := bits.TrailingZeros64(w)
+			w &= w - 1
+			row := off + bit
+			if excCount != 0 {
+				if bID, hit := vcc1CrossFDExcSeek(excData, excCount, stride, row, &excIdx); hit {
+					if bID < st.dictCount && sc.dictMatch[bID>>6]&(uint64(1)<<uint(bID&63)) != 0 {
+						nn++
+					}
+					continue
+				}
+			}
+			var aID uint32
+			if directRef {
+				aID = uint32(compactReadBits(rData, row*rw, rw))
+			} else {
+				var ok bool
+				aID, ok = resolveVCC1DictIDAt(&sc.vccRefs, sc.vccRefCount, refHole, row)
+				if !ok {
+					return false
+				}
+			}
+			if int(aID) < refDictCount && sc.vccDictMatch[aID>>6]&(uint64(1)<<uint(aID&63)) != 0 {
+				nn++
+			}
+		}
+	}
+	for gm := groupMask; gm != 0; {
+		idx := bits.TrailingZeros32(gm)
+		gm &= gm - 1
+		acc[idx].Count += nn
+	}
+	return true
 }

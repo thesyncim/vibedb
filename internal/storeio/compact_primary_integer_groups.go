@@ -331,6 +331,43 @@ func compactUnpackPacked10x32Scalar(dst *[32]uint16, src *[40]uint8) {
 	dst[31] = uint16((p >> 30) & 1023)
 }
 
+func compactUnpackFOR4x32Scalar(dst *[32]int64, src *[16]uint8, base int64) {
+	for i := range 16 {
+		b := src[i]
+		dst[2*i] = base + int64(b&0x0f)
+		dst[2*i+1] = base + int64(b>>4)
+	}
+}
+
+func compactUnpackFOR8x32Scalar(dst *[32]int64, src *[32]uint8, base int64) {
+	for i := 0; i < 32; i += 4 {
+		dst[i] = base + int64(src[i])
+		dst[i+1] = base + int64(src[i+1])
+		dst[i+2] = base + int64(src[i+2])
+		dst[i+3] = base + int64(src[i+3])
+	}
+}
+
+func compactUnpackFOR10x32Scalar(dst *[32]int64, src *[40]uint8, base int64) {
+	var u [32]uint16
+	compactUnpackPacked10x32Scalar(&u, src)
+	for i := 0; i < 32; i += 4 {
+		dst[i] = base + int64(u[i])
+		dst[i+1] = base + int64(u[i+1])
+		dst[i+2] = base + int64(u[i+2])
+		dst[i+3] = base + int64(u[i+3])
+	}
+}
+
+func compactUnpackFOR16x32Scalar(dst *[32]int64, src *[64]uint8, base int64) {
+	for i := 0; i < 32; i += 4 {
+		dst[i] = base + int64(binary.LittleEndian.Uint16(src[i*2:]))
+		dst[i+1] = base + int64(binary.LittleEndian.Uint16(src[i*2+2:]))
+		dst[i+2] = base + int64(binary.LittleEndian.Uint16(src[i*2+4:]))
+		dst[i+3] = base + int64(binary.LittleEndian.Uint16(src[i*2+6:]))
+	}
+}
+
 func compactPackedMaxBelow(data []byte, count, width, limit int) bool {
 	if count <= 0 {
 		return true
@@ -747,6 +784,45 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 				dst[i] = val
 			}
 			return true
+		case 1:
+			src := d.data[row>>3:]
+			full := n >> 3
+			d0, d1 := dict[0], dict[1]
+			for i := range full {
+				b := src[i]
+				o := i << 3
+				dst[o] = dict[b&1]
+				dst[o+1] = dict[(b>>1)&1]
+				dst[o+2] = dict[(b>>2)&1]
+				dst[o+3] = dict[(b>>3)&1]
+				dst[o+4] = dict[(b>>4)&1]
+				dst[o+5] = dict[(b>>5)&1]
+				dst[o+6] = dict[(b>>6)&1]
+				dst[o+7] = dict[(b>>7)&1]
+			}
+			for i := full << 3; i < n; i++ {
+				if (src[i>>3]>>uint(i&7))&1 == 0 {
+					dst[i] = d0
+				} else {
+					dst[i] = d1
+				}
+			}
+			return true
+		case 2:
+			src := d.data[row>>2:]
+			full := n >> 2
+			for i := range full {
+				b := src[i]
+				o := i << 2
+				dst[o] = dict[b&3]
+				dst[o+1] = dict[(b>>2)&3]
+				dst[o+2] = dict[(b>>4)&3]
+				dst[o+3] = dict[b>>6]
+			}
+			for i := full << 2; i < n; i++ {
+				dst[i] = dict[(src[i>>2]>>uint((i&3)*2))&3]
+			}
+			return true
 		case 4:
 			if n == 32 {
 				var codes [32]uint8
@@ -776,9 +852,15 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 				var u0, u1 [16]uint16
 				compactUnpackPacked7x16SIMD(&u0, (*[16]uint8)(d.data[byteOff:]))
 				compactUnpackPacked7x16SIMD(&u1, (*[16]uint8)(d.data[byteOff+14:]))
-				for i := range 16 {
+				for i := 0; i < 16; i += 4 {
 					dst[i] = dict[u0[i]]
+					dst[i+1] = dict[u0[i+1]]
+					dst[i+2] = dict[u0[i+2]]
+					dst[i+3] = dict[u0[i+3]]
 					dst[16+i] = dict[u1[i]]
+					dst[17+i] = dict[u1[i+1]]
+					dst[18+i] = dict[u1[i+2]]
+					dst[19+i] = dict[u1[i+3]]
 				}
 				return true
 			}
@@ -836,14 +918,7 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 			return true
 		case 4:
 			if n == 32 {
-				var codes [32]uint8
-				compactUnpackPacked4x32SIMD(&codes, (*[16]uint8)(d.data[row>>1:]))
-				for i := 0; i < 32; i += 4 {
-					dst[i] = base + int64(codes[i])
-					dst[i+1] = base + int64(codes[i+1])
-					dst[i+2] = base + int64(codes[i+2])
-					dst[i+3] = base + int64(codes[i+3])
-				}
+				compactUnpackFOR4x32SIMD(dst, (*[16]uint8)(d.data[row>>1:]), base)
 				return true
 			}
 			src := d.data[row>>1:]
@@ -863,9 +938,15 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 				var u0, u1 [16]uint16
 				compactUnpackPacked7x16SIMD(&u0, (*[16]uint8)(d.data[byteOff:]))
 				compactUnpackPacked7x16SIMD(&u1, (*[16]uint8)(d.data[byteOff+14:]))
-				for i := range 16 {
+				for i := 0; i < 16; i += 4 {
 					dst[i] = base + int64(u0[i])
+					dst[i+1] = base + int64(u0[i+1])
+					dst[i+2] = base + int64(u0[i+2])
+					dst[i+3] = base + int64(u0[i+3])
 					dst[16+i] = base + int64(u1[i])
+					dst[17+i] = base + int64(u1[i+1])
+					dst[18+i] = base + int64(u1[i+2])
+					dst[19+i] = base + int64(u1[i+3])
 				}
 				return true
 			}
@@ -883,6 +964,10 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 			}
 			return true
 		case 8:
+			if n == 32 {
+				compactUnpackFOR8x32SIMD(dst, (*[32]uint8)(d.data[row:row+32]), base)
+				return true
+			}
 			src := d.data[row : row+n]
 			i := 0
 			for ; i+4 <= n; i += 4 {
@@ -898,14 +983,7 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 		case 10:
 			byteOff := (row >> 2) * 5
 			if n == 32 {
-				var u [32]uint16
-				compactUnpackPacked10x32SIMD(&u, (*[40]uint8)(d.data[byteOff:]))
-				for i := 0; i < 32; i += 4 {
-					dst[i] = base + int64(u[i])
-					dst[i+1] = base + int64(u[i+1])
-					dst[i+2] = base + int64(u[i+2])
-					dst[i+3] = base + int64(u[i+3])
-				}
+				compactUnpackFOR10x32SIMD(dst, (*[40]uint8)(d.data[byteOff:]), base)
 				return true
 			}
 			var reservoir uint64
@@ -922,6 +1000,10 @@ func (d *integerStreamFastDecoder) decodeBatch(row, n int, dst *[32]int64) bool 
 			}
 			return true
 		case 16:
+			if n == 32 {
+				compactUnpackFOR16x32SIMD(dst, (*[64]uint8)(d.data[row*2:(row+32)*2]), base)
+				return true
+			}
 			src := d.data[row*2 : (row+n)*2]
 			i := 0
 			for ; i+4 <= n; i += 4 {
