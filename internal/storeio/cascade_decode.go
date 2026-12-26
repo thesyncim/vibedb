@@ -32,10 +32,62 @@ func decodeCascadeIntNodeInto(dst []int64, node []byte, rows int, sc *SotaCascad
 		base := int64(binary.LittleEndian.Uint64(body))
 		w := body[8]
 		packed := body[9:]
-		bitPos := 0
-		for i := range rows {
-			dst[i] = base + int64(cascadeReadBits(packed, bitPos, w))
-			bitPos += int(w)
+		switch w {
+		case 0:
+			for i := range rows {
+				dst[i] = base
+			}
+		case 8:
+			for i := range rows {
+				dst[i] = base + int64(packed[i])
+			}
+		case 16:
+			for i := range rows {
+				dst[i] = base + int64(binary.LittleEndian.Uint16(packed[i*2:]))
+			}
+		case 32:
+			for i := range rows {
+				dst[i] = base + int64(binary.LittleEndian.Uint32(packed[i*4:]))
+			}
+		case 64:
+			for i := range rows {
+				dst[i] = base + int64(binary.LittleEndian.Uint64(packed[i*8:]))
+			}
+		default:
+			bitPos := 0
+			i := 0
+			if w <= 57 && len(packed) >= 8 {
+				mask := cascadeBitMask(w)
+				safeBytes := len(packed) - 8
+				wi := int(w)
+				for ; i+4 <= rows && ((bitPos+3*wi)>>3) <= safeBytes; i += 4 {
+					b0 := bitPos >> 3
+					s0 := uint(bitPos & 7)
+					bitPos += wi
+					b1 := bitPos >> 3
+					s1 := uint(bitPos & 7)
+					bitPos += wi
+					b2 := bitPos >> 3
+					s2 := uint(bitPos & 7)
+					bitPos += wi
+					b3 := bitPos >> 3
+					s3 := uint(bitPos & 7)
+					bitPos += wi
+					out := dst[i : i+4]
+					out[0] = base + int64((binary.LittleEndian.Uint64(packed[b0:])>>s0)&mask)
+					out[1] = base + int64((binary.LittleEndian.Uint64(packed[b1:])>>s1)&mask)
+					out[2] = base + int64((binary.LittleEndian.Uint64(packed[b2:])>>s2)&mask)
+					out[3] = base + int64((binary.LittleEndian.Uint64(packed[b3:])>>s3)&mask)
+				}
+				for ; i < rows && (bitPos>>3) <= safeBytes; i++ {
+					dst[i] = base + int64((binary.LittleEndian.Uint64(packed[bitPos>>3:])>>uint(bitPos&7))&mask)
+					bitPos += wi
+				}
+			}
+			for ; i < rows; i++ {
+				dst[i] = base + int64(cascadeReadBits(packed, bitPos, w))
+				bitPos += int(w)
+			}
 		}
 		return dst, nil
 	case CascadeDeltaFOR:
@@ -44,11 +96,50 @@ func decodeCascadeIntNodeInto(dst []int64, node []byte, rows int, sc *SotaCascad
 		w := body[16]
 		packed := body[17:]
 		dst[0] = cur
-		bitPos := 0
-		for i := 1; i < rows; i++ {
-			cur += dMin + int64(cascadeReadBits(packed, bitPos, w))
-			bitPos += int(w)
-			dst[i] = cur
+		switch w {
+		case 0:
+			for i := 1; i < rows; i++ {
+				cur += dMin
+				dst[i] = cur
+			}
+		case 8:
+			for i := 1; i < rows; i++ {
+				cur += dMin + int64(packed[i-1])
+				dst[i] = cur
+			}
+		case 16:
+			for i := 1; i < rows; i++ {
+				cur += dMin + int64(binary.LittleEndian.Uint16(packed[(i-1)*2:]))
+				dst[i] = cur
+			}
+		case 32:
+			for i := 1; i < rows; i++ {
+				cur += dMin + int64(binary.LittleEndian.Uint32(packed[(i-1)*4:]))
+				dst[i] = cur
+			}
+		case 64:
+			for i := 1; i < rows; i++ {
+				cur += dMin + int64(binary.LittleEndian.Uint64(packed[(i-1)*8:]))
+				dst[i] = cur
+			}
+		default:
+			bitPos := 0
+			i := 1
+			if w <= 57 && len(packed) >= 8 {
+				mask := cascadeBitMask(w)
+				safeBytes := len(packed) - 8
+				wi := int(w)
+				for ; i < rows && (bitPos>>3) <= safeBytes; i++ {
+					cur += dMin + int64((binary.LittleEndian.Uint64(packed[bitPos>>3:])>>uint(bitPos&7))&mask)
+					bitPos += wi
+					dst[i] = cur
+				}
+			}
+			for ; i < rows; i++ {
+				cur += dMin + int64(cascadeReadBits(packed, bitPos, w))
+				bitPos += int(w)
+				dst[i] = cur
+			}
 		}
 		return dst, nil
 	case CascadeRLE:

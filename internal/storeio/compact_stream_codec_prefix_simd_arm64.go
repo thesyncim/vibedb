@@ -22,7 +22,8 @@ func compactCommonPrefixEqualHeadNEON(a, b []byte, n int) int {
 		d1 := archsimd.LoadUint8x16Array((*[16]uint8)(a[i+16:])).Xor(archsimd.LoadUint8x16Array((*[16]uint8)(b[i+16:])))
 		d2 := archsimd.LoadUint8x16Array((*[16]uint8)(a[i+32:])).Xor(archsimd.LoadUint8x16Array((*[16]uint8)(b[i+32:])))
 		d3 := archsimd.LoadUint8x16Array((*[16]uint8)(a[i+48:])).Xor(archsimd.LoadUint8x16Array((*[16]uint8)(b[i+48:])))
-		if d0.Or(d1).Or(d2.Or(d3)).ReduceMax() != 0 {
+		anyD := d0.Or(d1).Or(d2.Or(d3)).ReshapeToUint64s()
+		if anyD.GetElem(0)|anyD.GetElem(1) != 0 {
 			if off := firstDiffByte16NEON(d0); off >= 0 {
 				return i + off
 			}
@@ -39,7 +40,8 @@ func compactCommonPrefixEqualHeadNEON(a, b []byte, n int) int {
 	for n-i >= 32 {
 		d0 := archsimd.LoadUint8x16Array((*[16]uint8)(a[i:])).Xor(archsimd.LoadUint8x16Array((*[16]uint8)(b[i:])))
 		d1 := archsimd.LoadUint8x16Array((*[16]uint8)(a[i+16:])).Xor(archsimd.LoadUint8x16Array((*[16]uint8)(b[i+16:])))
-		if d0.Or(d1).ReduceMax() != 0 {
+		anyD := d0.Or(d1).ReshapeToUint64s()
+		if anyD.GetElem(0)|anyD.GetElem(1) != 0 {
 			if off := firstDiffByte16NEON(d0); off >= 0 {
 				return i + off
 			}

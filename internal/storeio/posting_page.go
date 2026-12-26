@@ -134,8 +134,6 @@ func EncodePostingPage(dst []byte, header PostingPageHeader, segments []PostingS
 		for _, entry := range segment.Entries {
 			rows += uint32(bits.OnesCount64(entry.Bits))
 		}
-		entriesLength, _ := PostingEntriesEncodedSize(segment.Entries)
-		encodedLength := len(segment.Certificate) + entriesLength
 		binary.LittleEndian.PutUint32(record[0:4], segment.StreamID)
 		binary.LittleEndian.PutUint32(record[4:8], segment.Entries[0].Chunk)
 		binary.LittleEndian.PutUint32(record[8:12], segment.Entries[len(segment.Entries)-1].Chunk)
@@ -143,7 +141,6 @@ func EncodePostingPage(dst []byte, header PostingPageHeader, segments []PostingS
 		binary.LittleEndian.PutUint64(record[16:24], segment.TupleHash)
 		binary.LittleEndian.PutUint64(record[24:32], segment.Next.LogicalID)
 		binary.LittleEndian.PutUint32(record[32:36], uint32(dataPosition))
-		binary.LittleEndian.PutUint32(record[36:40], uint32(encodedLength))
 		binary.LittleEndian.PutUint16(record[40:42], uint16(len(segment.Entries)))
 		binary.LittleEndian.PutUint16(record[42:44], segment.Next.Segment)
 		binary.LittleEndian.PutUint16(record[44:46], segment.Flags)
@@ -180,7 +177,9 @@ func EncodePostingPage(dst []byte, header PostingPageHeader, segments []PostingS
 			}
 			previous = entry.Chunk
 		}
-		dataPosition += encodedLength
+		encodedLength := position - dataPosition
+		binary.LittleEndian.PutUint32(record[36:40], uint32(encodedLength))
+		dataPosition = position
 	}
 	page := dst[:int(header.PageSize)]
 	if _, err := sealInitializedPage(page); err != nil {
@@ -225,10 +224,11 @@ func OpenPostingPage(src []byte, nextLogicalID uint64, indexHighWater uint32) (P
 	previousStream := uint32(0)
 	dataPosition := dataStart
 	for i := 0; i < int(count); i++ {
+		record := postingSegmentRecord(payload, i)
 		segment, _, entries, entryCount, decodeErr := decodePostingSegment(payload, i, dataStart)
 		if decodeErr != nil || segment.StreamID <= previousStream ||
 			segment.Flags&^postingSegmentKnownFlags != 0 || segment.Rows == 0 ||
-			dataPosition != int(binary.LittleEndian.Uint32(postingSegmentRecord(payload, i)[32:36])) ||
+			dataPosition != int(binary.LittleEndian.Uint32(record[32:36])) ||
 			!validPostingLink(segment.Next, header.LogicalID, nextLogicalID) {
 			return PostingPageView{}, fmt.Errorf("%w: segment directory", ErrPostingPageCorrupt)
 		}
@@ -248,7 +248,7 @@ func OpenPostingPage(src []byte, nextLogicalID uint64, indexHighWater uint32) (P
 			return PostingPageView{}, fmt.Errorf("%w: posting count, rows, or tail", ErrPostingPageCorrupt)
 		}
 		previousStream = segment.StreamID
-		dataPosition += int(binary.LittleEndian.Uint32(postingSegmentRecord(payload, i)[36:40]))
+		dataPosition += int(binary.LittleEndian.Uint32(record[36:40]))
 	}
 	if dataPosition != len(payload) {
 		return PostingPageView{}, fmt.Errorf("%w: non-canonical data packing", ErrPostingPageCorrupt)

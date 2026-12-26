@@ -431,13 +431,13 @@ func selectTermPostingCodec(
 	// intersection path. Strictly smaller candidates replace it in deterministic
 	// read-cost order.
 	codec, size := TermPostingDense, TermPostingDenseBytes
-	if candidate := termPostingRunsSize(posting); candidate < size {
+	if candidate := termPostingRunsSizeBounded(posting, size); candidate < size {
 		codec, size = TermPostingRuns, candidate
 	}
-	if candidate := termPostingSparseMasksSize(posting); candidate < size {
+	if candidate := termPostingSparseMasksSizeBounded(posting, size); candidate < size {
 		codec, size = TermPostingSparseMasks, candidate
 	}
-	if candidate := termPostingSparseRowsSize(posting); candidate < size {
+	if candidate := termPostingSparseRowsSizeBounded(posting, size); candidate < size {
 		codec, size = TermPostingSparseRows, candidate
 	}
 	return codec, size, uint16(rows)
@@ -645,12 +645,15 @@ func decodeTermPostingPayload(
 	return uint16(rows), rows != 0
 }
 
-func termPostingSparseRowsSize(posting *[TermPostingTileChunks]uint64) int {
+func termPostingSparseRowsSizeBounded(posting *[TermPostingTileChunks]uint64, limit int) int {
 	size, previous := 0, -1
 	for chunk, mask := range posting {
 		for mask != 0 {
 			row := chunk*64 + bits.TrailingZeros64(mask)
 			size += termPostingUvarintSize(uint64(row - previous))
+			if size >= limit {
+				return size
+			}
 			previous = row
 			mask &= mask - 1
 		}
@@ -658,7 +661,7 @@ func termPostingSparseRowsSize(posting *[TermPostingTileChunks]uint64) int {
 	return size
 }
 
-func termPostingSparseMasksSize(posting *[TermPostingTileChunks]uint64) int {
+func termPostingSparseMasksSizeBounded(posting *[TermPostingTileChunks]uint64, limit int) int {
 	size, previous, first := 0, 0, true
 	for chunk, mask := range posting {
 		if mask == 0 {
@@ -675,12 +678,15 @@ func termPostingSparseMasksSize(posting *[TermPostingTileChunks]uint64) int {
 		} else {
 			size += termPostingUvarintSize(uint64(delta)<<1|1) + 8
 		}
+		if size >= limit {
+			return size
+		}
 		previous = chunk
 	}
 	return size
 }
 
-func termPostingRunsSize(posting *[TermPostingTileChunks]uint64) int {
+func termPostingRunsSizeBounded(posting *[TermPostingTileChunks]uint64, limit int) int {
 	size, previousEnd := 0, 0
 	for row := 0; row < TermPostingTileRows; {
 		start, ok := nextTermPostingSetRow(posting, row)
@@ -693,6 +699,9 @@ func termPostingRunsSize(posting *[TermPostingTileChunks]uint64) int {
 		}
 		size += termPostingUvarintSize(uint64(start - previousEnd))
 		size += termPostingUvarintSize(uint64(end - start - 1))
+		if size >= limit {
+			return size
+		}
 		previousEnd = end
 		row = end
 	}

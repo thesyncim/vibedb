@@ -2509,11 +2509,62 @@ func unpackU16LE(dst []uint16, src []byte, bw uint8) {
 		clear(dst)
 		return
 	}
+	n := len(dst)
+	if bw == 8 {
+		for i := range n {
+			dst[i] = uint16(src[i])
+		}
+		return
+	}
+	if bw == 16 {
+		for i := range n {
+			dst[i] = binary.LittleEndian.Uint16(src[i*2:])
+		}
+		return
+	}
 	mask := (uint64(1) << uint(bw)) - 1
+	i := 0
+	var bitPos uint64
+	srcLen := len(src)
+	if bw <= 16 && srcLen >= 8 {
+		safeBytes := uint64(srcLen - 8)
+		bwU := uint64(bw)
+		for ; i+4 <= n && ((bitPos+3*bwU)>>3) <= safeBytes; i += 4 {
+			b0 := bitPos >> 3
+			s0 := uint(bitPos & 7)
+			bitPos += bwU
+			b1 := bitPos >> 3
+			s1 := uint(bitPos & 7)
+			bitPos += bwU
+			b2 := bitPos >> 3
+			s2 := uint(bitPos & 7)
+			bitPos += bwU
+			b3 := bitPos >> 3
+			s3 := uint(bitPos & 7)
+			bitPos += bwU
+			out := dst[i : i+4]
+			out[0] = uint16((binary.LittleEndian.Uint64(src[b0:]) >> s0) & mask)
+			out[1] = uint16((binary.LittleEndian.Uint64(src[b1:]) >> s1) & mask)
+			out[2] = uint16((binary.LittleEndian.Uint64(src[b2:]) >> s2) & mask)
+			out[3] = uint16((binary.LittleEndian.Uint64(src[b3:]) >> s3) & mask)
+		}
+		for ; i < n && (bitPos>>3) <= safeBytes; i++ {
+			dst[i] = uint16((binary.LittleEndian.Uint64(src[bitPos>>3:]) >> uint(bitPos&7)) & mask)
+			bitPos += bwU
+		}
+	}
+	if i == n {
+		return
+	}
+	pos := int(bitPos >> 3)
 	var acc uint64
 	var accBits uint
-	pos := 0
-	for i := range dst {
+	if shift := uint(bitPos & 7); shift != 0 {
+		acc = uint64(src[pos]) >> shift
+		pos++
+		accBits = 8 - shift
+	}
+	for ; i < n; i++ {
 		for accBits < uint(bw) {
 			acc |= uint64(src[pos]) << accBits
 			pos++

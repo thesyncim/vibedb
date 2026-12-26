@@ -69,12 +69,16 @@ func DecodeRANSInto(dst, frame []byte, maxOrigLen int, sc *RANSScratch) ([]byte,
 			return dst[:0], mode, err
 		}
 		if mode == RANSModeDeltaRANS {
+			acc := dst[0]
 			for i := 1; i < len(dst); i++ {
-				dst[i] += dst[i-1]
+				acc += dst[i]
+				dst[i] = acc
 			}
 		} else if mode == RANSModeXorRANS {
+			acc := dst[0]
 			for i := 1; i < len(dst); i++ {
-				dst[i] ^= dst[i-1]
+				acc ^= dst[i]
+				dst[i] = acc
 			}
 		}
 		return dst, mode, nil
@@ -109,9 +113,11 @@ func decodeRANSStream(dst, payload []byte, sc *RANSScratch) error {
 			return ErrRANSCorrupt
 		}
 		seen[sym] = true
-		symBits := uint32(sym) << 24
-		for bias := range freq {
-			decTab[slot+bias] = symBits | (bias << 12) | freq
+		entry := (uint32(sym) << 24) | freq
+		tab := decTab[slot : slot+freq]
+		for bias := range tab {
+			tab[bias] = entry
+			entry += 1 << 12
 		}
 		slot += freq
 	}
@@ -159,15 +165,15 @@ func decodeRANSStream(dst, payload []byte, sc *RANSScratch) error {
 		e6 := decTab[s6&ransMask]
 		e7 := decTab[s7&ransMask]
 
-		out := dst[i : i+8]
-		out[0] = byte(e0 >> 24)
-		out[1] = byte(e1 >> 24)
-		out[2] = byte(e2 >> 24)
-		out[3] = byte(e3 >> 24)
-		out[4] = byte(e4 >> 24)
-		out[5] = byte(e5 >> 24)
-		out[6] = byte(e6 >> 24)
-		out[7] = byte(e7 >> 24)
+		word := uint64(byte(e0>>24)) |
+			uint64(byte(e1>>24))<<8 |
+			uint64(byte(e2>>24))<<16 |
+			uint64(byte(e3>>24))<<24 |
+			uint64(byte(e4>>24))<<32 |
+			uint64(byte(e5>>24))<<40 |
+			uint64(byte(e6>>24))<<48 |
+			uint64(byte(e7>>24))<<56
+		binary.LittleEndian.PutUint64(dst[i:i+8], word)
 
 		s0 = (e0&0xfff)*(s0>>ransProbBits) + ((e0 >> 12) & 0xfff)
 		s1 = (e1&0xfff)*(s1>>ransProbBits) + ((e1 >> 12) & 0xfff)
@@ -178,6 +184,9 @@ func decodeRANSStream(dst, payload []byte, sc *RANSScratch) error {
 		s6 = (e6&0xfff)*(s6>>ransProbBits) + ((e6 >> 12) & 0xfff)
 		s7 = (e7&0xfff)*(s7>>ransProbBits) + ((e7 >> 12) & 0xfff)
 
+		// Conditional 8-lane renormalization: predicted not-taken on skewed streams
+		// where most states stay >= ransL, avoiding unnecessary loads and serial
+		// prefix-sum dependency chains.
 		win := stream[pos : pos+16]
 		k := 0
 		if s0 < ransL {

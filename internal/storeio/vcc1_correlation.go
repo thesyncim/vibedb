@@ -88,6 +88,8 @@ var (
 type VCC1Scratch struct {
 	deltas    []uint64
 	unpackTmp []int64
+	packedBuf []byte
+	excBuf    []byte
 	excRows   []uint32
 	excVals   []int64
 	rp        RoaringScratch
@@ -336,12 +338,19 @@ func BuildCrossDeltaInto(
 		return dst, ErrVCC1NoBenefit
 	}
 
-	// Bit-pack deltas little-endian.
-	packed := make([]byte, packedLen)
+	// Bit-pack deltas little-endian using caller-owned scratch (0 allocs warm).
+	if cap(sc.packedBuf) < packedLen {
+		sc.packedBuf = make([]byte, packedLen)
+	}
+	packed := sc.packedBuf[:packedLen]
+	clear(packed)
 	if bestBW > 0 {
 		packU64LE(packed, deltas, bestBW)
 	}
-	excBytes := make([]byte, excLen)
+	if cap(sc.excBuf) < excLen {
+		sc.excBuf = make([]byte, excLen)
+	}
+	excBytes := sc.excBuf[:excLen]
 	for i := range sc.excRows {
 		off := i * 12
 		binary.LittleEndian.PutUint32(excBytes[off:off+4], sc.excRows[i])
@@ -450,10 +459,47 @@ func unpackU64ToI64LE(dst []int64, src []byte, bw uint8) {
 		}
 		return
 	}
+	if bw == 32 {
+		for i := range n {
+			dst[i] = int64(binary.LittleEndian.Uint32(src[i*4 : i*4+4]))
+		}
+		return
+	}
 	mask := (uint64(1) << bw) - 1
 	var bitPos uint64
 	srcLen := len(src)
-	for i := range n {
+	i := 0
+	// Fast bulk loop: when bw <= 57, shift+bw <= 64 whenever shift <= 7,
+	// so every element sits completely inside one 8-byte little-endian load.
+	if bw <= 57 && srcLen >= 8 {
+		safeBytes := uint64(srcLen - 8)
+		bwU := uint64(bw)
+		for ; i+4 <= n && ((bitPos+3*bwU)>>3) <= safeBytes; i += 4 {
+			b0 := bitPos >> 3
+			s0 := uint(bitPos & 7)
+			bitPos += bwU
+			b1 := bitPos >> 3
+			s1 := uint(bitPos & 7)
+			bitPos += bwU
+			b2 := bitPos >> 3
+			s2 := uint(bitPos & 7)
+			bitPos += bwU
+			b3 := bitPos >> 3
+			s3 := uint(bitPos & 7)
+			bitPos += bwU
+			out := dst[i : i+4]
+			out[0] = int64((binary.LittleEndian.Uint64(src[b0:]) >> s0) & mask)
+			out[1] = int64((binary.LittleEndian.Uint64(src[b1:]) >> s1) & mask)
+			out[2] = int64((binary.LittleEndian.Uint64(src[b2:]) >> s2) & mask)
+			out[3] = int64((binary.LittleEndian.Uint64(src[b3:]) >> s3) & mask)
+		}
+		for ; i < n && (bitPos>>3) <= safeBytes; i++ {
+			word := binary.LittleEndian.Uint64(src[bitPos>>3:])
+			dst[i] = int64((word >> uint(bitPos&7)) & mask)
+			bitPos += bwU
+		}
+	}
+	for ; i < n; i++ {
 		byteIdx := int(bitPos >> 3)
 		shift := uint(bitPos & 7)
 		var word uint64
@@ -472,6 +518,131 @@ func unpackU64ToI64LE(dst []int64, src []byte, bw uint8) {
 			}
 		}
 		dst[i] = int64(val)
+		bitPos += uint64(bw)
+	}
+}
+
+// vccUnpackAddDelta fuses bit-unpacking and colA+delta+minDelta in one pass
+// (eliminates writing and re-reading the full unpacked slice in DRAM/L2).
+func vccUnpackAddDelta(dst, colA []int64, src []byte, bw uint8, minDelta int64) {
+	n := len(colA)
+	dst = dst[:n]
+	colA = colA[:n]
+	switch bw {
+	case 0:
+		vccAddConstImpl(dst, colA, minDelta)
+		return
+	case 8:
+		src = src[:n]
+		i := 0
+		for ; i+4 <= n; i += 4 {
+			a := colA[i : i+4]
+			s := src[i : i+4]
+			out := dst[i : i+4]
+			out[0] = a[0] + int64(s[0]) + minDelta
+			out[1] = a[1] + int64(s[1]) + minDelta
+			out[2] = a[2] + int64(s[2]) + minDelta
+			out[3] = a[3] + int64(s[3]) + minDelta
+		}
+		for ; i < n; i++ {
+			dst[i] = colA[i] + int64(src[i]) + minDelta
+		}
+		return
+	case 16:
+		i := 0
+		for ; i+4 <= n; i += 4 {
+			a := colA[i : i+4]
+			s := src[i*2 : i*2+8]
+			out := dst[i : i+4]
+			out[0] = a[0] + int64(binary.LittleEndian.Uint16(s[0:2])) + minDelta
+			out[1] = a[1] + int64(binary.LittleEndian.Uint16(s[2:4])) + minDelta
+			out[2] = a[2] + int64(binary.LittleEndian.Uint16(s[4:6])) + minDelta
+			out[3] = a[3] + int64(binary.LittleEndian.Uint16(s[6:8])) + minDelta
+		}
+		for ; i < n; i++ {
+			dst[i] = colA[i] + int64(binary.LittleEndian.Uint16(src[i*2:])) + minDelta
+		}
+		return
+	case 32:
+		i := 0
+		for ; i+4 <= n; i += 4 {
+			a := colA[i : i+4]
+			s := src[i*4 : i*4+16]
+			out := dst[i : i+4]
+			out[0] = a[0] + int64(binary.LittleEndian.Uint32(s[0:4])) + minDelta
+			out[1] = a[1] + int64(binary.LittleEndian.Uint32(s[4:8])) + minDelta
+			out[2] = a[2] + int64(binary.LittleEndian.Uint32(s[8:12])) + minDelta
+			out[3] = a[3] + int64(binary.LittleEndian.Uint32(s[12:16])) + minDelta
+		}
+		for ; i < n; i++ {
+			dst[i] = colA[i] + int64(binary.LittleEndian.Uint32(src[i*4:])) + minDelta
+		}
+		return
+	case 64:
+		i := 0
+		for ; i+4 <= n; i += 4 {
+			a := colA[i : i+4]
+			s := src[i*8 : i*8+32]
+			out := dst[i : i+4]
+			out[0] = a[0] + int64(binary.LittleEndian.Uint64(s[0:8])) + minDelta
+			out[1] = a[1] + int64(binary.LittleEndian.Uint64(s[8:16])) + minDelta
+			out[2] = a[2] + int64(binary.LittleEndian.Uint64(s[16:24])) + minDelta
+			out[3] = a[3] + int64(binary.LittleEndian.Uint64(s[24:32])) + minDelta
+		}
+		for ; i < n; i++ {
+			dst[i] = colA[i] + int64(binary.LittleEndian.Uint64(src[i*8:])) + minDelta
+		}
+		return
+	}
+	mask := (uint64(1) << bw) - 1
+	var bitPos uint64
+	srcLen := len(src)
+	i := 0
+	if bw <= 57 && srcLen >= 8 {
+		safeBytes := uint64(srcLen - 8)
+		bwU := uint64(bw)
+		bw2 := bwU * 2
+		bw3 := bwU * 3
+		bw4 := bwU * 4
+		for ; i+4 <= n && ((bitPos+bw3)>>3) <= safeBytes; i += 4 {
+			p0, p1, p2, p3 := bitPos, bitPos+bwU, bitPos+bw2, bitPos+bw3
+			bitPos += bw4
+			d0 := int64((binary.LittleEndian.Uint64(src[p0>>3:]) >> uint(p0&7)) & mask)
+			d1 := int64((binary.LittleEndian.Uint64(src[p1>>3:]) >> uint(p1&7)) & mask)
+			d2 := int64((binary.LittleEndian.Uint64(src[p2>>3:]) >> uint(p2&7)) & mask)
+			d3 := int64((binary.LittleEndian.Uint64(src[p3>>3:]) >> uint(p3&7)) & mask)
+			a := colA[i : i+4]
+			out := dst[i : i+4]
+			out[0] = a[0] + d0 + minDelta
+			out[1] = a[1] + d1 + minDelta
+			out[2] = a[2] + d2 + minDelta
+			out[3] = a[3] + d3 + minDelta
+		}
+		for ; i < n && (bitPos>>3) <= safeBytes; i++ {
+			word := binary.LittleEndian.Uint64(src[bitPos>>3:])
+			dst[i] = colA[i] + int64((word>>uint(bitPos&7))&mask) + minDelta
+			bitPos += bwU
+		}
+	}
+	for ; i < n; i++ {
+		byteIdx := int(bitPos >> 3)
+		shift := uint(bitPos & 7)
+		var word uint64
+		if byteIdx+8 <= srcLen {
+			word = binary.LittleEndian.Uint64(src[byteIdx : byteIdx+8])
+		} else {
+			for k := 0; byteIdx+k < srcLen && k < 8; k++ {
+				word |= uint64(src[byteIdx+k]) << uint(k*8)
+			}
+		}
+		val := (word >> shift) & mask
+		if shift+uint(bw) > 64 {
+			nextIdx := byteIdx + 8
+			if nextIdx < srcLen {
+				val |= (uint64(src[nextIdx]) << (64 - shift)) & mask
+			}
+		}
+		dst[i] = colA[i] + int64(val) + minDelta
 		bitPos += uint64(bw)
 	}
 }
@@ -561,12 +732,7 @@ func (v *CrossDeltaView) DecodeInto(dst, colA []int64, sc *VCC1Scratch) ([]int64
 	if v.bitWidth == 0 {
 		vccAddConstImpl(dst, colA, v.minDelta)
 	} else {
-		if cap(sc.unpackTmp) < n {
-			sc.unpackTmp = make([]int64, n)
-		}
-		tmp := sc.unpackTmp[:n]
-		unpackU64ToI64LE(tmp, v.packed, v.bitWidth)
-		vccAddDeltaImpl(dst, colA, tmp, v.minDelta)
+		vccUnpackAddDelta(dst, colA, v.packed, v.bitWidth, v.minDelta)
 	}
 
 	for i := uint32(0); i < v.excCount; i++ {
