@@ -254,7 +254,7 @@ func sq8AccumPair(va, vaHi, vb, vbHi archsimd.Int8x16, acc archsimd.Int32x4) arc
 
 // maxSimSQ8StridedNEON computes 4x2 register-blocked int8xint8 MaxSim on ARM64 NEON.
 // 8 Int32x4 accumulators + 8 query registers + 2 doc registers = 18/32 NEON registers,
-// eliminating stack spills while hoisting HiToLo across the 4x2 tile.
+// eliminating stack spills while hoisting HiToLo and qMeta constants across the 4x2 tile.
 func maxSimSQ8StridedNEON(qCodes []byte, qMeta []SQ8Meta, dCodes []byte, dMeta []SQ8Meta, nQ, nD, dim, stride int) float32 {
 	if nQ == 0 || nD == 0 {
 		return 0
@@ -272,6 +272,7 @@ func maxSimSQ8StridedNEON(qCodes []byte, qMeta []SQ8Meta, dCodes []byte, dMeta [
 		q2 := qCodes[(qi+2)*stride : (qi+2)*stride+dim][:dim]
 		q3 := qCodes[(qi+3)*stride : (qi+3)*stride+dim][:dim]
 		qm0, qm1, qm2, qm3 := qMeta[qi], qMeta[qi+1], qMeta[qi+2], qMeta[qi+3]
+		qo0, qo1, qo2, qo3 := dimF*qm0.Offset, dimF*qm1.Offset, dimF*qm2.Offset, dimF*qm3.Offset
 
 		m0 := float32(-math.MaxFloat32)
 		m1 := float32(-math.MaxFloat32)
@@ -337,28 +338,28 @@ func maxSimSQ8StridedNEON(qCodes []byte, qMeta []SQ8Meta, dCodes []byte, dMeta [
 				r31 += a3 * b1
 			}
 
-			if s := reconstructSQ8Dot(dimF, qm0, dm0, r00); s > m0 {
+			if s := qo0*dm0.Offset + qm0.Offset*dm0.SumR + dm0.Offset*qm0.SumR + qm0.Scale*dm0.Scale*float32(r00); s > m0 {
 				m0 = s
 			}
-			if s := reconstructSQ8Dot(dimF, qm0, dm1, r01); s > m0 {
+			if s := qo0*dm1.Offset + qm0.Offset*dm1.SumR + dm1.Offset*qm0.SumR + qm0.Scale*dm1.Scale*float32(r01); s > m0 {
 				m0 = s
 			}
-			if s := reconstructSQ8Dot(dimF, qm1, dm0, r10); s > m1 {
+			if s := qo1*dm0.Offset + qm1.Offset*dm0.SumR + dm0.Offset*qm1.SumR + qm1.Scale*dm0.Scale*float32(r10); s > m1 {
 				m1 = s
 			}
-			if s := reconstructSQ8Dot(dimF, qm1, dm1, r11); s > m1 {
+			if s := qo1*dm1.Offset + qm1.Offset*dm1.SumR + dm1.Offset*qm1.SumR + qm1.Scale*dm1.Scale*float32(r11); s > m1 {
 				m1 = s
 			}
-			if s := reconstructSQ8Dot(dimF, qm2, dm0, r20); s > m2 {
+			if s := qo2*dm0.Offset + qm2.Offset*dm0.SumR + dm0.Offset*qm2.SumR + qm2.Scale*dm0.Scale*float32(r20); s > m2 {
 				m2 = s
 			}
-			if s := reconstructSQ8Dot(dimF, qm2, dm1, r21); s > m2 {
+			if s := qo2*dm1.Offset + qm2.Offset*dm1.SumR + dm1.Offset*qm2.SumR + qm2.Scale*dm1.Scale*float32(r21); s > m2 {
 				m2 = s
 			}
-			if s := reconstructSQ8Dot(dimF, qm3, dm0, r30); s > m3 {
+			if s := qo3*dm0.Offset + qm3.Offset*dm0.SumR + dm0.Offset*qm3.SumR + qm3.Scale*dm0.Scale*float32(r30); s > m3 {
 				m3 = s
 			}
-			if s := reconstructSQ8Dot(dimF, qm3, dm1, r31); s > m3 {
+			if s := qo3*dm1.Offset + qm3.Offset*dm1.SumR + dm1.Offset*qm3.SumR + qm3.Scale*dm1.Scale*float32(r31); s > m3 {
 				m3 = s
 			}
 		}
@@ -633,8 +634,19 @@ func dot2Bit16NEON(qH, qL, dH, dL archsimd.Uint8x16) int {
 	return sumUint8x16Pop(w)
 }
 
+// dot2BitCombineU16 combines hh, mid (=hl+lh), ll uint8x16 accumulators into
+// a single weighted uint16x8 reduction (1 VADDV instead of 3). Overflow-free
+// for up to 15 16-byte chunks (planeBytes <= 240):
+// max w16 lane = 4*240 + 2*480 + 240 = 2160; sum of 8 lanes <= 17,280 <= 65,535.
+func dot2BitCombineU16(hh, mid, ll archsimd.Uint8x16) int {
+	hh16 := hh.ExtendLo8ToUint16().Add(hh.HiToLo().ExtendLo8ToUint16())
+	mid16 := mid.ExtendLo8ToUint16().Add(mid.HiToLo().ExtendLo8ToUint16())
+	ll16 := ll.ExtendLo8ToUint16().Add(ll.HiToLo().ExtendLo8ToUint16())
+	return int(hh16.ShiftAllLeft(2).Add(mid16.ShiftAllLeft(1)).Add(ll16).ReduceSum())
+}
+
 // maxSim2BitStridedNEON computes 4x1 register-blocked 2-bit bitplane MaxSim via
-// fused NEON AND + CNT with single-reduction byte weighting.
+// fused NEON AND + CNT with single-reduction byte/u16 weighting.
 func maxSim2BitStridedNEON(qPlanes []byte, qMeta []Q2Meta, dPlanes []byte, dMeta []Q2Meta, nQ, nD, dim, planeBytes int) float32 {
 	if nQ == 0 || nD == 0 {
 		return 0
@@ -779,10 +791,10 @@ func maxSim2BitStridedNEON(qPlanes []byte, qMeta []Q2Meta, dPlanes []byte, dMeta
 					ll3 = ll3.Add(vql.And(vdl).OnesCount())
 				}
 
-				d0 := (sumUint8x16Pop(hh0) << 2) + (sumUint8x16Pop(mid0) << 1) + sumUint8x16Pop(ll0)
-				d1 := (sumUint8x16Pop(hh1) << 2) + (sumUint8x16Pop(mid1) << 1) + sumUint8x16Pop(ll1)
-				d2 := (sumUint8x16Pop(hh2) << 2) + (sumUint8x16Pop(mid2) << 1) + sumUint8x16Pop(ll2)
-				d3 := (sumUint8x16Pop(hh3) << 2) + (sumUint8x16Pop(mid3) << 1) + sumUint8x16Pop(ll3)
+				d0 := dot2BitCombineU16(hh0, mid0, ll0)
+				d1 := dot2BitCombineU16(hh1, mid1, ll1)
+				d2 := dot2BitCombineU16(hh2, mid2, ll2)
+				d3 := dot2BitCombineU16(hh3, mid3, ll3)
 
 				if s := qo0*dmOff + qm0.Offset*dmSum + dmOff*qs0 + qm0.Scale*dmScale*float32(d0); s > m0 {
 					m0 = s

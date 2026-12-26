@@ -502,7 +502,10 @@ func (r *raft) sendAppend(to uint64) {
 // struct contains all the state necessary for deciding whether to send a
 // message.
 func (r *raft) maybeSendAppend(to uint64, sendIfEmpty bool) bool {
-	pr := r.lookupProgress(to)
+	return r.maybeSendAppendWithProgress(to, r.lookupProgress(to), sendIfEmpty)
+}
+
+func (r *raft) maybeSendAppendWithProgress(to uint64, pr *tracker.Progress, sendIfEmpty bool) bool {
 	if pr.IsPaused() {
 		return false
 	}
@@ -592,7 +595,10 @@ func (r *raft) maybeSendSnapshot(to uint64, pr *tracker.Progress) bool {
 
 // sendHeartbeat sends a heartbeat RPC to the given peer.
 func (r *raft) sendHeartbeat(to uint64, ctx []byte) {
-	pr := r.lookupProgress(to)
+	r.sendHeartbeatWithProgress(to, r.lookupProgress(to), ctx)
+}
+
+func (r *raft) sendHeartbeatWithProgress(to uint64, pr *tracker.Progress, ctx []byte) {
 	// Attach the commit as min(to.matched, r.committed).
 	// When the leader sends out heartbeat message,
 	// the receiver(follower) might not be matched with the leader
@@ -609,17 +615,17 @@ func (r *raft) sendHeartbeat(to uint64, ctx []byte) {
 func (r *raft) bcastAppend() {
 	if r.fastPeerCount != 0 {
 		for i := range r.fastPeerCount {
-			if id := r.fastPeers[i].id; id != r.id {
-				r.sendAppend(id)
+			if s := r.fastPeers[i]; s.id != r.id {
+				r.maybeSendAppendWithProgress(s.id, s.pr, true)
 			}
 		}
 		return
 	}
-	r.trk.Visit(func(id uint64, _ *tracker.Progress) {
+	r.trk.Visit(func(id uint64, pr *tracker.Progress) {
 		if id == r.id {
 			return
 		}
-		r.sendAppend(id)
+		r.maybeSendAppendWithProgress(id, pr, true)
 	})
 }
 
@@ -631,17 +637,17 @@ func (r *raft) bcastHeartbeat() {
 func (r *raft) bcastHeartbeatWithCtx(ctx []byte) {
 	if r.fastPeerCount != 0 {
 		for i := range r.fastPeerCount {
-			if id := r.fastPeers[i].id; id != r.id {
-				r.sendHeartbeat(id, ctx)
+			if s := r.fastPeers[i]; s.id != r.id {
+				r.sendHeartbeatWithProgress(s.id, s.pr, ctx)
 			}
 		}
 		return
 	}
-	r.trk.Visit(func(id uint64, _ *tracker.Progress) {
+	r.trk.Visit(func(id uint64, pr *tracker.Progress) {
 		if id == r.id {
 			return
 		}
-		r.sendHeartbeat(id, ctx)
+		r.sendHeartbeatWithProgress(id, pr, ctx)
 	})
 }
 
@@ -740,7 +746,7 @@ func (r *raft) reset(term uint64) {
 
 	r.pendingConfIndex = 0
 	r.uncommittedSize = 0
-	r.readOnly = newReadOnly(r.readOnly.option)
+	r.readOnly.reset()
 }
 
 func (r *raft) appendSelfAck(li uint64) {
@@ -860,11 +866,15 @@ func (r *raft) tickHeartbeat() {
 
 	if r.heartbeatElapsed >= r.heartbeatTimeout {
 		r.heartbeatElapsed = 0
-		if r.beatTick == nil {
-			r.beatTick = &pb.Message{From: new(r.id), Type: pb.MsgBeat.Enum()}
-		}
-		if err := r.Step(r.beatTick); err != nil {
-			r.logger.Debugf("error occurred during checking sending heartbeat: %v", err)
+		if !StateTraceDeployed {
+			r.bcastHeartbeat()
+		} else {
+			if r.beatTick == nil {
+				r.beatTick = &pb.Message{From: new(r.id), Type: pb.MsgBeat.Enum()}
+			}
+			if err := r.Step(r.beatTick); err != nil {
+				r.logger.Debugf("error occurred during checking sending heartbeat: %v", err)
+			}
 		}
 	}
 }
