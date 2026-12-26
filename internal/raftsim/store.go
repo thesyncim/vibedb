@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"slices"
 
@@ -415,11 +416,7 @@ func persistBatchDigest(batch raftmodel.PersistBatch) ([32]byte, error) {
 	return digest, nil
 }
 
-type digestWriter interface {
-	Write([]byte) (int, error)
-}
-
-func writeProtoDigest(dst digestWriter, message proto.Message) error {
+func writeProtoDigest(dst io.Writer, message proto.Message) error {
 	if message == nil || !message.ProtoReflect().IsValid() {
 		var size [8]byte
 		binary.LittleEndian.PutUint64(size[:], math.MaxUint64)
@@ -437,36 +434,28 @@ func writeProtoDigest(dst digestWriter, message proto.Message) error {
 	return nil
 }
 
+func cloneProto[T interface {
+	proto.Message
+	comparable
+}](msg T) T {
+	var zero T
+	if msg == zero {
+		return zero
+	}
+	return proto.Clone(msg).(T)
+}
+
 func cloneEntries(entries []*pb.Entry) []*pb.Entry {
 	if len(entries) == 0 {
 		return nil
 	}
 	cloned := make([]*pb.Entry, len(entries))
 	for i, entry := range entries {
-		if entry != nil {
-			cloned[i] = proto.Clone(entry).(*pb.Entry)
-		}
+		cloned[i] = cloneProto(entry)
 	}
 	return cloned
 }
 
-func cloneHardState(state *pb.HardState) *pb.HardState {
-	if state == nil {
-		return nil
-	}
-	return proto.Clone(state).(*pb.HardState)
-}
-
-func cloneConfState(state *pb.ConfState) *pb.ConfState {
-	if state == nil {
-		return nil
-	}
-	return proto.Clone(state).(*pb.ConfState)
-}
-
-func cloneSnapshot(snapshot *pb.Snapshot) *pb.Snapshot {
-	if snapshot == nil {
-		return nil
-	}
-	return proto.Clone(snapshot).(*pb.Snapshot)
-}
+func cloneHardState(state *pb.HardState) *pb.HardState { return cloneProto(state) }
+func cloneConfState(state *pb.ConfState) *pb.ConfState { return cloneProto(state) }
+func cloneSnapshot(snapshot *pb.Snapshot) *pb.Snapshot { return cloneProto(snapshot) }

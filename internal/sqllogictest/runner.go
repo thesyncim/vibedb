@@ -212,22 +212,29 @@ func (r *Runner) RunDir(ctx context.Context, dir string) ([]*Report, error) {
 	reports := make([]*Report, 0, len(files))
 	var errs []error
 	for _, f := range files {
-		if err := ctx.Err(); err != nil {
-			errs = append(errs, err)
+		if r.recordRun(ctx, &reports, &errs, func() (*Report, error) {
+			return r.RunFile(ctx, f)
+		}) {
 			break
-		}
-		rep, runErr := r.RunFile(ctx, f)
-		if rep != nil {
-			reports = append(reports, rep)
-		}
-		if runErr != nil {
-			errs = append(errs, runErr)
-			if r.failFast {
-				break
-			}
 		}
 	}
 	return reports, errors.Join(errs...)
+}
+
+func (r *Runner) recordRun(ctx context.Context, reports *[]*Report, errs *[]error, run func() (*Report, error)) bool {
+	if err := ctx.Err(); err != nil {
+		*errs = append(*errs, err)
+		return true
+	}
+	rep, runErr := run()
+	if rep != nil {
+		*reports = append(*reports, rep)
+	}
+	if runErr != nil {
+		*errs = append(*errs, runErr)
+		return r.failFast
+	}
+	return false
 }
 
 // RunFS executes every file matching pattern (via fs.Glob) in fsys in sorted order.
@@ -259,35 +266,18 @@ func (r *Runner) RunFS(ctx context.Context, fsys fs.FS, pattern string) ([]*Repo
 	reports := make([]*Report, 0, len(matches))
 	var errs []error
 	for _, name := range matches {
-		if err := ctx.Err(); err != nil {
-			errs = append(errs, err)
+		if r.recordRun(ctx, &reports, &errs, func() (*Report, error) {
+			data, err := fs.ReadFile(fsys, name)
+			if err != nil {
+				return nil, fmt.Errorf("%s: read: %w", name, err)
+			}
+			script, err := ParseBytes(name, data)
+			if err != nil {
+				return nil, err
+			}
+			return r.RunScript(ctx, script)
+		}) {
 			break
-		}
-		data, err := fs.ReadFile(fsys, name)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s: read: %w", name, err))
-			if r.failFast {
-				break
-			}
-			continue
-		}
-		script, err := ParseBytes(name, data)
-		if err != nil {
-			errs = append(errs, err)
-			if r.failFast {
-				break
-			}
-			continue
-		}
-		rep, runErr := r.RunScript(ctx, script)
-		if rep != nil {
-			reports = append(reports, rep)
-		}
-		if runErr != nil {
-			errs = append(errs, runErr)
-			if r.failFast {
-				break
-			}
 		}
 	}
 	return reports, errors.Join(errs...)
@@ -569,38 +559,9 @@ func (r *Runner) execQuery(
 	// Fast streaming O(1)-memory path when nosort and only hash/label verification is needed.
 	if rec.Sort == SortNone && (rec.ExpectedHash != "" || !rec.HasResults) {
 		h := md5.New()
-		count := 0
-		for rows.Next() {
-			if err := rows.Scan(scanPtrs...); err != nil {
-				return &Failure{
-					File:    file,
-					Line:    rec.Line,
-					SQL:     rec.SQL,
-					Message: fmt.Sprintf("scan row: %v", err),
-				}
-			}
-			for i := 0; i < nCols; i++ {
-				formatted, ferr := formatValue(rec.ColTypes[i], scanVals[i])
-				if ferr != nil {
-					return &Failure{
-						File:    file,
-						Line:    rec.Line,
-						SQL:     rec.SQL,
-						Message: fmt.Sprintf("format column %d (%c): %v", i, rec.ColTypes[i], ferr),
-					}
-				}
-				_, _ = io.WriteString(h, formatted)
-				_, _ = io.WriteString(h, "\n")
-				count++
-			}
-		}
-		if err := rows.Err(); err != nil {
-			return &Failure{
-				File:    file,
-				Line:    rec.Line,
-				SQL:     rec.SQL,
-				Message: fmt.Sprintf("rows iteration error: %v", err),
-			}
+		count, _, fail := scanFormattedCells(rows, file, rec, scanVals, scanPtrs, h, nil)
+		if fail != nil {
+			return fail
 		}
 		var sumBuf [md5.Size]byte
 		h.Sum(sumBuf[:0])
@@ -613,36 +574,9 @@ func (r *Runner) execQuery(
 	}
 
 	// Materialize formatted values for sorting or literal comparison.
-	var actualValues []string
-	for rows.Next() {
-		if err := rows.Scan(scanPtrs...); err != nil {
-			return &Failure{
-				File:    file,
-				Line:    rec.Line,
-				SQL:     rec.SQL,
-				Message: fmt.Sprintf("scan row: %v", err),
-			}
-		}
-		for i := 0; i < nCols; i++ {
-			formatted, ferr := formatValue(rec.ColTypes[i], scanVals[i])
-			if ferr != nil {
-				return &Failure{
-					File:    file,
-					Line:    rec.Line,
-					SQL:     rec.SQL,
-					Message: fmt.Sprintf("format column %d (%c): %v", i, rec.ColTypes[i], ferr),
-				}
-			}
-			actualValues = append(actualValues, formatted)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return &Failure{
-			File:    file,
-			Line:    rec.Line,
-			SQL:     rec.SQL,
-			Message: fmt.Sprintf("rows iteration error: %v", err),
-		}
+	_, actualValues, fail := scanFormattedCells(rows, file, rec, scanVals, scanPtrs, nil, nil)
+	if fail != nil {
+		return fail
 	}
 
 	applySort(actualValues, nCols, rec.Sort)
@@ -678,6 +612,54 @@ func (r *Runner) execQuery(
 		return verifyLabel(file, rec, len(actualValues), digest, labels)
 	}
 	return nil
+}
+
+func scanFormattedCells(
+	rows *stdsql.Rows,
+	file string,
+	rec *Record,
+	scanVals, scanPtrs []any,
+	h io.Writer,
+	values []string,
+) (int, []string, *Failure) {
+	count := 0
+	for rows.Next() {
+		if err := rows.Scan(scanPtrs...); err != nil {
+			return 0, nil, &Failure{
+				File:    file,
+				Line:    rec.Line,
+				SQL:     rec.SQL,
+				Message: fmt.Sprintf("scan row: %v", err),
+			}
+		}
+		for i := range len(rec.ColTypes) {
+			formatted, ferr := formatValue(rec.ColTypes[i], scanVals[i])
+			if ferr != nil {
+				return 0, nil, &Failure{
+					File:    file,
+					Line:    rec.Line,
+					SQL:     rec.SQL,
+					Message: fmt.Sprintf("format column %d (%c): %v", i, rec.ColTypes[i], ferr),
+				}
+			}
+			if h != nil {
+				_, _ = io.WriteString(h, formatted)
+				_, _ = io.WriteString(h, "\n")
+				count++
+			} else {
+				values = append(values, formatted)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, nil, &Failure{
+			File:    file,
+			Line:    rec.Line,
+			SQL:     rec.SQL,
+			Message: fmt.Sprintf("rows iteration error: %v", err),
+		}
+	}
+	return count, values, nil
 }
 
 func checkQueryHash(file string, rec *Record, count int, digest [md5.Size]byte) *Failure {
@@ -892,41 +874,41 @@ func formatRealValue(val any) (string, error) {
 	case uint64:
 		f = float64(v)
 	case []byte:
-		parsed, err := strconv.ParseFloat(strings.TrimSpace(string(v)), 64)
-		if err != nil {
-			return "", fmt.Errorf("cannot format %q as real (R): %w", string(v), err)
-		}
-		f = parsed
+		return parseAndFormatReal(string(v))
 	case string:
-		parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-		if err != nil {
-			return "", fmt.Errorf("cannot format %q as real (R): %w", v, err)
-		}
-		f = parsed
+		return parseAndFormatReal(v)
 	default:
-		parsed, err := strconv.ParseFloat(strings.TrimSpace(fmt.Sprint(v)), 64)
-		if err != nil {
-			return "", fmt.Errorf("cannot format %v as real (R): %w", v, err)
-		}
-		f = parsed
+		return parseAndFormatReal(fmt.Sprint(v))
 	}
+	return formatFloatReal(f), nil
+}
+
+func parseAndFormatReal(raw string) (string, error) {
+	f, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil {
+		return "", fmt.Errorf("cannot format %q as real (R): %w", raw, err)
+	}
+	return formatFloatReal(f), nil
+}
+
+func formatFloatReal(f float64) string {
 	if math.IsNaN(f) {
-		return "NaN", nil
+		return "NaN"
 	}
 	if math.IsInf(f, 1) {
-		return "Inf", nil
+		return "Inf"
 	}
 	if math.IsInf(f, -1) {
-		return "-Inf", nil
+		return "-Inf"
 	}
 	if f == 0 {
 		f = 0 // normalize -0.0
 	}
 	out := fmt.Sprintf("%.3f", f)
 	if out == "-0.000" {
-		return "0.000", nil
+		return "0.000"
 	}
-	return out, nil
+	return out
 }
 
 func formatTextValue(val any) string {

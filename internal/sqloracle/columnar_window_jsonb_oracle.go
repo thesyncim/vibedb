@@ -394,7 +394,6 @@ func (g *colOracleGen) genQuery(idx int) (query string, ordered bool) {
 // Window functions, JOINs, ORDER BY, and LIMIT/OFFSET.
 func RunColumnarVCSBVsDocumentVCS1Seed(docDB, colDB, idxDB *stdsql.DB, seed uint64, numQueries int) error {
 	g := newColOracleGen(seed)
-	var history []string
 
 	targets := [3]struct {
 		name string
@@ -406,7 +405,6 @@ func RunColumnarVCSBVsDocumentVCS1Seed(docDB, colDB, idxDB *stdsql.DB, seed uint
 	}
 
 	execAll := func(stmt string) error {
-		history = append(history, stmt)
 		for _, target := range targets {
 			if _, err := target.db.Exec(stmt); err != nil {
 				return fmt.Errorf("seed=0x%016x [%s] exec failed: %s: %w", seed, target.name, stmt, err)
@@ -520,7 +518,6 @@ func RunColumnarVCSBVsDocumentVCS1Seed(docDB, colDB, idxDB *stdsql.DB, seed uint
 		spDelete := fmt.Sprintf("DELETE FROM items WHERE id = %d", baseID+6)
 		spUpdate := fmt.Sprintf("UPDATE items SET val = -9007199254740993 WHERE id = %d", baseID+7)
 		spInsert2 := fmt.Sprintf("INSERT INTO items (id, dim_id, grp, status, val, score, active, region, amt, meta, tags) VALUES %s", g.genItemValues(baseID+101))
-		history = append(history, "-- SAVEPOINT tx", spInsert1, "SAVEPOINT sp1", spDelete, spUpdate, "ROLLBACK TO SAVEPOINT sp1", spInsert2, "COMMIT")
 		for _, target := range targets {
 			tx, err := target.db.Begin()
 			if err != nil {

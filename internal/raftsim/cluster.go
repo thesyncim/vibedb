@@ -1,6 +1,7 @@
 package raftsim
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -223,29 +224,21 @@ func (c *Cluster) eventError(event Event, err error) error {
 }
 
 func (c *Cluster) member(id uint64) (*clusterMember, error) {
-	i, found := slices.BinarySearchFunc(c.members, id, func(member clusterMember, target uint64) int {
-		switch {
-		case member.id < target:
-			return -1
-		case member.id > target:
-			return 1
-		default:
-			return 0
-		}
-	})
-	if !found {
-		return nil, fmt.Errorf("%w: unknown member %d", ErrInvalidEvent, id)
+	i, err := c.memberOrdinal(id)
+	if err != nil {
+		return nil, err
 	}
 	return &c.members[i], nil
 }
 
 func (c *Cluster) memberOrdinal(id uint64) (int, error) {
-	for i := range c.members {
-		if c.members[i].id == id {
-			return i, nil
-		}
+	i, found := slices.BinarySearchFunc(c.members, id, func(member clusterMember, target uint64) int {
+		return cmp.Compare(member.id, target)
+	})
+	if !found {
+		return 0, fmt.Errorf("%w: unknown member %d", ErrInvalidEvent, id)
 	}
-	return 0, fmt.Errorf("%w: unknown member %d", ErrInvalidEvent, id)
+	return i, nil
 }
 
 func (c *Cluster) withNode(member *clusterMember, operation func(*raftmodel.Node) error) error {
@@ -506,10 +499,25 @@ func (c *Cluster) message(reference uint64) (*networkMessage, error) {
 	return nil, ErrInvalidEvent
 }
 
-func (c *Cluster) deliverMessage(member *clusterMember, peer, reference uint64) error {
+func (c *Cluster) activeEnvelope(member *clusterMember, peer, reference uint64) (*networkMessage, error) {
 	envelope, err := c.message(reference)
 	if err != nil || !envelope.active || envelope.message.GetFrom() != peer || envelope.message.GetTo() != member.id {
-		return ErrInvalidEvent
+		return nil, ErrInvalidEvent
+	}
+	return envelope, nil
+}
+
+func (c *Cluster) clearEnvelope(envelope *networkMessage) {
+	envelope.active = false
+	c.networkBytes -= envelope.bytes
+	envelope.message = nil
+	envelope.bytes = 0
+}
+
+func (c *Cluster) deliverMessage(member *clusterMember, peer, reference uint64) error {
+	envelope, err := c.activeEnvelope(member, peer, reference)
+	if err != nil {
+		return err
 	}
 	fromOrdinal, err := c.memberOrdinal(peer)
 	if err != nil {
@@ -525,22 +533,16 @@ func (c *Cluster) deliverMessage(member *clusterMember, peer, reference uint64) 
 	if err := member.node.Step(envelope.message); err != nil {
 		return err
 	}
-	envelope.active = false
-	c.networkBytes -= envelope.bytes
-	envelope.message = nil
-	envelope.bytes = 0
+	c.clearEnvelope(envelope)
 	return nil
 }
 
 func (c *Cluster) dropMessage(member *clusterMember, peer, reference uint64) error {
-	envelope, err := c.message(reference)
-	if err != nil || !envelope.active || envelope.message.GetFrom() != peer || envelope.message.GetTo() != member.id {
-		return ErrInvalidEvent
+	envelope, err := c.activeEnvelope(member, peer, reference)
+	if err != nil {
+		return err
 	}
-	envelope.active = false
-	c.networkBytes -= envelope.bytes
-	envelope.message = nil
-	envelope.bytes = 0
+	c.clearEnvelope(envelope)
 	return nil
 }
 
@@ -767,14 +769,7 @@ func (c *Cluster) checkInvariants() error {
 
 func (c *Cluster) observeLeader(term, id uint64) error {
 	index, found := slices.BinarySearchFunc(c.leaders, term, func(item termLeader, target uint64) int {
-		switch {
-		case item.term < target:
-			return -1
-		case item.term > target:
-			return 1
-		default:
-			return 0
-		}
+		return cmp.Compare(item.term, target)
 	})
 	if found {
 		if c.leaders[index].id != id {

@@ -39,8 +39,6 @@ func NewQueue(limit int) (*Queue, error) {
 	return &Queue{limit: limit}, nil
 }
 
-// Len reports the number of retained events.
-
 // Now reports the logical time of the last popped event.
 func (q *Queue) Now() uint64 {
 	if q == nil {
