@@ -201,6 +201,53 @@ func validValue(value []byte) bool {
 	return true
 }
 
+type tsvWriter struct {
+	dst io.Writer
+	buf []byte
+}
+
+func newTSVWriter(dst io.Writer, capacity int) tsvWriter {
+	return tsvWriter{dst: dst, buf: make([]byte, 0, capacity)}
+}
+
+func (w *tsvWriter) write(fields ...[]byte) error {
+	w.buf = w.buf[:0]
+	for index, field := range fields {
+		if index != 0 {
+			w.buf = append(w.buf, '\t')
+		}
+		w.buf = append(w.buf, field...)
+	}
+	w.buf = append(w.buf, '\n')
+	out := w.buf
+	for len(out) != 0 {
+		written, err := w.dst.Write(out)
+		if written > 0 {
+			out = out[written:]
+		}
+		if err != nil {
+			return err
+		}
+		if written == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
+func (w *tsvWriter) writeMeta(entries []Metadata) error {
+	for _, entry := range entries {
+		if err := w.write([]byte("meta"), entry.Key, entry.Value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func tsvU64(value uint64) []byte { return strconv.AppendUint(nil, value, 10) }
+func tsvI64(value int64) []byte  { return strconv.AppendInt(nil, value, 10) }
+func tsvBool(value bool) []byte  { return strconv.AppendBool(nil, value) }
+
 func WriteTSV(destination io.Writer, report Report) error {
 	if destination == nil {
 		return ErrInvalidReport
@@ -208,80 +255,51 @@ func WriteTSV(destination io.Writer, report Report) error {
 	if err := report.Validate(); err != nil {
 		return err
 	}
-	buffer := make([]byte, 0, 1024)
-	write := func(fields ...[]byte) error {
-		buffer = buffer[:0]
-		for index, field := range fields {
-			if index != 0 {
-				buffer = append(buffer, '\t')
-			}
-			buffer = append(buffer, field...)
-		}
-		buffer = append(buffer, '\n')
-		for len(buffer) != 0 {
-			written, err := destination.Write(buffer)
-			if written > 0 {
-				buffer = buffer[written:]
-			}
-			if err != nil {
-				return err
-			}
-			if written == 0 {
-				return io.ErrShortWrite
-			}
-		}
-		return nil
-	}
-	u64 := func(value uint64) []byte { return strconv.AppendUint(nil, value, 10) }
-	boolean := func(value bool) []byte { return strconv.AppendBool(nil, value) }
-	if err := write([]byte("schema"), []byte("vibedb.rf3.evidence"), u64(uint64(SchemaVersion))); err != nil {
+	w := newTSVWriter(destination, 1024)
+	if err := w.write([]byte("schema"), []byte("vibedb.rf3.evidence"), tsvU64(uint64(SchemaVersion))); err != nil {
 		return err
 	}
 	fixed := []Metadata{
 		{Key: []byte("durability"), Value: []byte("power-safe")},
 		{Key: []byte("format"), Value: []byte("canonical-tsv")},
-		{Key: []byte("gomaxprocs"), Value: u64(uint64(runtime.GOMAXPROCS(0)))},
+		{Key: []byte("gomaxprocs"), Value: tsvU64(uint64(runtime.GOMAXPROCS(0)))},
 		{Key: []byte("replicas"), Value: []byte("3")},
 		{Key: []byte("topology"), Value: []byte("rf3")},
 	}
-	for _, entry := range fixed {
-		if err := write([]byte("meta"), entry.Key, entry.Value); err != nil {
-			return err
-		}
+	if err := w.writeMeta(fixed); err != nil {
+		return err
 	}
-	for _, entry := range report.Metadata {
-		if err := write([]byte("meta"), entry.Key, entry.Value); err != nil {
-			return err
-		}
+	if err := w.writeMeta(report.Metadata); err != nil {
+		return err
 	}
 	config := report.Config
 	for _, entry := range []Metadata{
-		{Key: []byte("clients"), Value: u64(uint64(config.Clients))},
-		{Key: []byte("elapsed_ns"), Value: u64(config.ElapsedNS)},
-		{Key: []byte("operations"), Value: u64(config.Operations)},
-		{Key: []byte("seed"), Value: u64(config.Seed)},
-		{Key: []byte("warmup"), Value: u64(config.Warmup)},
+		{Key: []byte("clients"), Value: tsvU64(uint64(config.Clients))},
+		{Key: []byte("elapsed_ns"), Value: tsvU64(config.ElapsedNS)},
+		{Key: []byte("operations"), Value: tsvU64(config.Operations)},
+		{Key: []byte("seed"), Value: tsvU64(config.Seed)},
+		{Key: []byte("warmup"), Value: tsvU64(config.Warmup)},
 		{Key: []byte("workload"), Value: config.Workload.bytes()},
 	} {
-		if err := write([]byte("config"), entry.Key, entry.Value); err != nil {
+		if err := w.write([]byte("config"), entry.Key, entry.Value); err != nil {
 			return err
 		}
 	}
-	if err := write([]byte("raw_header"), []byte("ordinal"), []byte("client"),
+	if err := w.write([]byte("raw_header"), []byte("ordinal"), []byte("client"),
 		[]byte("client_sequence"), []byte("operation"), []byte("latency_ns"),
 		[]byte("retries"), []byte("applied"), []byte("commit"),
 		[]byte("checkpoint"), []byte("found"), []byte("payload_bytes")); err != nil {
 		return err
 	}
 	for _, sample := range report.Samples {
-		if err := write([]byte("raw"), u64(sample.Ordinal), u64(uint64(sample.Client)),
-			u64(sample.ClientSequence), sample.Operation.bytes(), u64(sample.LatencyNS),
-			u64(uint64(sample.Retries)), u64(sample.Applied), u64(sample.Commit),
-			u64(sample.Checkpoint), boolean(sample.Found), u64(uint64(sample.PayloadBytes))); err != nil {
+		if err := w.write([]byte("raw"), tsvU64(sample.Ordinal), tsvU64(uint64(sample.Client)),
+			tsvU64(sample.ClientSequence), sample.Operation.bytes(), tsvU64(sample.LatencyNS),
+			tsvU64(uint64(sample.Retries)), tsvU64(sample.Applied), tsvU64(sample.Commit),
+			tsvU64(sample.Checkpoint), tsvBool(sample.Found), tsvU64(uint64(sample.PayloadBytes))); err != nil {
 			return err
 		}
 	}
-	if err := write([]byte("summary_header"), []byte("operation"), []byte("samples"),
+	if err := w.write([]byte("summary_header"), []byte("operation"), []byte("samples"),
 		[]byte("p50_ns"), []byte("p95_ns"), []byte("p99_ns"),
 		[]byte("p99.9_ns"), []byte("max_ns")); err != nil {
 		return err
@@ -297,16 +315,16 @@ func WriteTSV(destination io.Writer, report Report) error {
 			continue
 		}
 		slices.Sort(latencies)
-		if err := write([]byte("summary"), operation.bytes(), u64(uint64(len(latencies))),
-			u64(nearestRank(latencies, 500)), u64(nearestRank(latencies, 950)),
-			u64(nearestRank(latencies, 990)), u64(nearestRank(latencies, 999)),
-			u64(latencies[len(latencies)-1])); err != nil {
+		if err := w.write([]byte("summary"), operation.bytes(), tsvU64(uint64(len(latencies))),
+			tsvU64(nearestRank(latencies, 500)), tsvU64(nearestRank(latencies, 950)),
+			tsvU64(nearestRank(latencies, 990)), tsvU64(nearestRank(latencies, 999)),
+			tsvU64(latencies[len(latencies)-1])); err != nil {
 			return err
 		}
 	}
 	for _, counter := range report.Counters {
-		if err := write([]byte("counter"), counter.Scope, counter.Name,
-			u64(counter.Before), u64(counter.After), u64(counter.After-counter.Before)); err != nil {
+		if err := w.write([]byte("counter"), counter.Scope, counter.Name,
+			tsvU64(counter.Before), tsvU64(counter.After), tsvU64(counter.After-counter.Before)); err != nil {
 			return err
 		}
 	}

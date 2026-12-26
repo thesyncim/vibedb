@@ -174,6 +174,23 @@ func TestTPCHCompareResults(t *testing.T) {
 	}
 }
 
+func verifyTPCHParity(t *testing.T, ctx context.Context, db *stdsql.DB, queries []QuerySpec, expected [][][]any) {
+	t.Helper()
+	for i, q := range queries {
+		q := q
+		exp := expected[i]
+		t.Run(q.ID, func(t *testing.T) {
+			got, err := ExecuteQuery(ctx, db, q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := CompareResults(q, exp, got); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestTPCHGroundTruthParity(t *testing.T) {
 	ctx := context.Background()
 	cfg := DefaultTestConfig()
@@ -197,19 +214,7 @@ func TestTPCHGroundTruthParity(t *testing.T) {
 		if err := Load(ctx, dbUnindexed, ds); err != nil {
 			t.Fatalf("Load (unindexed): %v", err)
 		}
-		for i, q := range queries {
-			q := q
-			exp := expected[i]
-			t.Run(q.ID, func(t *testing.T) {
-				got, err := ExecuteQuery(ctx, dbUnindexed, q)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := CompareResults(q, exp, got); err != nil {
-					t.Fatal(err)
-				}
-			})
-		}
+		verifyTPCHParity(t, ctx, dbUnindexed, queries, expected)
 	})
 
 	t.Run("indexed", func(t *testing.T) {
@@ -224,19 +229,7 @@ func TestTPCHGroundTruthParity(t *testing.T) {
 		if err := Load(ctx, dbIndexed, ds); err != nil {
 			t.Fatalf("Load (indexed): %v", err)
 		}
-		for i, q := range queries {
-			q := q
-			exp := expected[i]
-			t.Run(q.ID, func(t *testing.T) {
-				got, err := ExecuteQuery(ctx, dbIndexed, q)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := CompareResults(q, exp, got); err != nil {
-					t.Fatal(err)
-				}
-			})
-		}
+		verifyTPCHParity(t, ctx, dbIndexed, queries, expected)
 	})
 }
 
@@ -251,19 +244,12 @@ func TestTPCHEmptyTablesParity(t *testing.T) {
 	if err := CreateIndexes(ctx, db); err != nil {
 		t.Fatalf("CreateIndexes: %v", err)
 	}
-	for _, q := range Queries() {
-		q := q
-		t.Run(q.ID, func(t *testing.T) {
-			exp := q.Reference(empty)
-			got, err := ExecuteQuery(ctx, db, q)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := CompareResults(q, exp, got); err != nil {
-				t.Fatal(err)
-			}
-		})
+	queries := Queries()
+	expected := make([][][]any, len(queries))
+	for i, q := range queries {
+		expected[i] = q.Reference(empty)
 	}
+	verifyTPCHParity(t, ctx, db, queries, expected)
 }
 
 func BenchmarkTPCHQueries(b *testing.B) {

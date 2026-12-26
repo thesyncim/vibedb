@@ -51,48 +51,8 @@ func encodeRowStrict(vals []any) canonicalRow {
 }
 
 func queryRowsStrict(db *stdsql.DB, query string) ([]canonicalRow, error) {
-	rows, err := db.Query(query)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	cols, err := rows.Columns()
-	if err != nil {
-		return nil, err
-	}
-	n := len(cols)
-	var keys []canonicalRow
-
-	scanVals := make([]any, n)
-	scanPtrs := make([]any, n)
-	for i := range scanVals {
-		scanPtrs[i] = &scanVals[i]
-	}
-
-	for rows.Next() {
-		for i := range scanVals {
-			scanVals[i] = nil
-		}
-		if err := rows.Scan(scanPtrs...); err != nil {
-			return nil, err
-		}
-		copied := make([]any, n)
-		for i, v := range scanVals {
-			if bs, ok := v.([]byte); ok {
-				cp := make([]byte, len(bs))
-				copy(cp, bs)
-				copied[i] = cp
-			} else {
-				copied[i] = v
-			}
-		}
-		keys = append(keys, encodeRowStrict(copied))
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return keys, nil
+	_, keys, err := scanQueryRows(db, query, false, encodeRowStrict)
+	return keys, err
 }
 
 type colOracleGen struct {

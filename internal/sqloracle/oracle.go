@@ -116,10 +116,6 @@ func encodeCellInto(dst []byte, v any) []byte {
 	}
 }
 
-func encodeCell(v any) string {
-	return string(encodeCellInto(nil, v))
-}
-
 func encodeRow(vals []any) canonicalRow {
 	var buf []byte
 	for i, v := range vals {
@@ -131,9 +127,9 @@ func encodeRow(vals []any) canonicalRow {
 	return canonicalRow(buf)
 }
 
-// queryRows executes query and returns rows both as raw cell slices and
-// canonical encoded keys. All []byte values are copied immediately.
-func queryRows(db *stdsql.DB, query string) ([][]any, []canonicalRow, error) {
+// scanQueryRows executes query, copies all scanned []byte values immediately,
+// encodes each row with encode, and retains raw cell slices when keepRaw is true.
+func scanQueryRows(db *stdsql.DB, query string, keepRaw bool, encode func([]any) canonicalRow) ([][]any, []canonicalRow, error) {
 	rows, err := db.Query(query)
 	if err != nil {
 		return nil, nil, err
@@ -171,8 +167,10 @@ func queryRows(db *stdsql.DB, query string) ([][]any, []canonicalRow, error) {
 				copied[i] = v
 			}
 		}
-		rawRows = append(rawRows, copied)
-		keys = append(keys, encodeRow(copied))
+		if keepRaw {
+			rawRows = append(rawRows, copied)
+		}
+		keys = append(keys, encode(copied))
 	}
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
@@ -180,27 +178,30 @@ func queryRows(db *stdsql.DB, query string) ([][]any, []canonicalRow, error) {
 	return rawRows, keys, nil
 }
 
+// queryRows executes query and returns rows both as raw cell slices and
+// canonical encoded keys. All []byte values are copied immediately.
+func queryRows(db *stdsql.DB, query string) ([][]any, []canonicalRow, error) {
+	return scanQueryRows(db, query, true, encodeRow)
+}
+
+func fillRowCounts(counts *bytemap.Table[int], rows []canonicalRow) {
+	counts.Reserve(len(rows))
+	for _, r := range rows {
+		if p, ok := counts.GetPtrString(string(r)); ok {
+			*p++
+		} else {
+			counts.PutString(string(r), 1)
+		}
+	}
+}
+
 func multisetEqual(a, b []canonicalRow) (bool, string) {
 	if len(a) != len(b) {
 		return false, fmt.Sprintf("row count mismatch: got %d vs %d", len(a), len(b))
 	}
 	var ca, cb bytemap.Table[int]
-	ca.Reserve(len(a))
-	for _, r := range a {
-		if p, ok := ca.GetPtrString(string(r)); ok {
-			*p++
-		} else {
-			ca.PutString(string(r), 1)
-		}
-	}
-	cb.Reserve(len(b))
-	for _, r := range b {
-		if p, ok := cb.GetPtrString(string(r)); ok {
-			*p++
-		} else {
-			cb.PutString(string(r), 1)
-		}
-	}
+	fillRowCounts(&ca, a)
+	fillRowCounts(&cb, b)
 	var mismatch string
 	ca.Iterate(func(k []byte, va int) bool {
 		vb, _ := cb.Get(k)
@@ -727,6 +728,13 @@ func RunDQPSeed(db *stdsql.DB, seed uint64, queriesPerSeed int) error {
 		return err
 	}
 
+	pickPred := func(bt Table) Predicate {
+		if gen.rng.IntN(5) < 3 {
+			return gen.GenerateIndexTargetedPredicate(bt, false)
+		}
+		return gen.GeneratePredicate([]Table{bt}, false, 2)
+	}
+
 	for q := 0; q < queriesPerSeed; q++ {
 		idx := q % len(base.Tables)
 		bt := base.Tables[idx]
@@ -741,23 +749,13 @@ func RunDQPSeed(db *stdsql.DB, seed uint64, queriesPerSeed int) error {
 		switch q % 5 {
 		case 0:
 			// SELECT ... WHERE (P), biasing heavily toward index-targeted predicates.
-			var pred Predicate
-			if gen.rng.IntN(5) < 3 {
-				pred = gen.GenerateIndexTargetedPredicate(bt, false)
-			} else {
-				pred = gen.GeneratePredicate([]Table{bt}, false, 2)
-			}
+			pred := pickPred(bt)
 			proj := projectionList(bt, false)
 			qPlain = fmt.Sprintf("SELECT %s FROM %s WHERE (%s)", proj, tp.Name, pred.SQL)
 			qIdx = fmt.Sprintf("SELECT %s FROM %s WHERE (%s)", proj, ti.Name, pred.SQL)
 		case 1:
 			// SELECT ... WHERE (P) ORDER BY col, id
-			var pred Predicate
-			if gen.rng.IntN(5) < 3 {
-				pred = gen.GenerateIndexTargetedPredicate(bt, false)
-			} else {
-				pred = gen.GeneratePredicate([]Table{bt}, false, 2)
-			}
+			pred := pickPred(bt)
 			orderCol := gen.PickAnyColumn(bt)
 			dir := "ASC"
 			if q%2 == 1 {
@@ -770,12 +768,7 @@ func RunDQPSeed(db *stdsql.DB, seed uint64, queriesPerSeed int) error {
 			ordered = true
 		case 2:
 			// GROUP BY with aggregates (both INTEGER and NUMERIC).
-			var pred Predicate
-			if gen.rng.IntN(5) < 3 {
-				pred = gen.GenerateIndexTargetedPredicate(bt, false)
-			} else {
-				pred = gen.GeneratePredicate([]Table{bt}, false, 2)
-			}
+			pred := pickPred(bt)
 			groupCol := gen.PickAnyColumn(bt)
 			aggCol, ok := gen.PickColumn(bt, ColNumeric)
 			if !ok || gen.rng.IntN(2) == 0 {
@@ -790,29 +783,20 @@ func RunDQPSeed(db *stdsql.DB, seed uint64, queriesPerSeed int) error {
 				groupCol.Name, aggCol.Name, aggCol.Name, aggCol.Name, ti.Name, pred.SQL, groupCol.Name)
 			isGroupBy = true
 			groupColType = groupCol.Type
-		case 3:
-			// INNER JOIN
+		case 3, 4:
+			joinType := "INNER JOIN"
+			if q%5 == 4 {
+				joinType = "LEFT JOIN"
+			}
 			lBase, rBase := base.Tables[0], base.Tables[1]
 			lc, rc := gen.PickJoinColumns(lBase, rBase)
 			pred := gen.GeneratePredicate([]Table{lBase, rBase}, true, 2)
 			proj := projectionList(lBase, true) + ", " + projectionList(rBase, true)
-			qPlain = fmt.Sprintf("SELECT %s FROM %s AS %s INNER JOIN %s AS %s ON %s.%s = %s.%s WHERE (%s)",
-				proj, plainTables[0].Name, lBase.Name, plainTables[1].Name, rBase.Name,
+			qPlain = fmt.Sprintf("SELECT %s FROM %s AS %s %s %s AS %s ON %s.%s = %s.%s WHERE (%s)",
+				proj, plainTables[0].Name, lBase.Name, joinType, plainTables[1].Name, rBase.Name,
 				lBase.Name, lc.Name, rBase.Name, rc.Name, pred.SQL)
-			qIdx = fmt.Sprintf("SELECT %s FROM %s AS %s INNER JOIN %s AS %s ON %s.%s = %s.%s WHERE (%s)",
-				proj, idxTables[0].Name, lBase.Name, idxTables[1].Name, rBase.Name,
-				lBase.Name, lc.Name, rBase.Name, rc.Name, pred.SQL)
-		case 4:
-			// LEFT JOIN
-			lBase, rBase := base.Tables[0], base.Tables[1]
-			lc, rc := gen.PickJoinColumns(lBase, rBase)
-			pred := gen.GeneratePredicate([]Table{lBase, rBase}, true, 2)
-			proj := projectionList(lBase, true) + ", " + projectionList(rBase, true)
-			qPlain = fmt.Sprintf("SELECT %s FROM %s AS %s LEFT JOIN %s AS %s ON %s.%s = %s.%s WHERE (%s)",
-				proj, plainTables[0].Name, lBase.Name, plainTables[1].Name, rBase.Name,
-				lBase.Name, lc.Name, rBase.Name, rc.Name, pred.SQL)
-			qIdx = fmt.Sprintf("SELECT %s FROM %s AS %s LEFT JOIN %s AS %s ON %s.%s = %s.%s WHERE (%s)",
-				proj, idxTables[0].Name, lBase.Name, idxTables[1].Name, rBase.Name,
+			qIdx = fmt.Sprintf("SELECT %s FROM %s AS %s %s %s AS %s ON %s.%s = %s.%s WHERE (%s)",
+				proj, idxTables[0].Name, lBase.Name, joinType, idxTables[1].Name, rBase.Name,
 				lBase.Name, lc.Name, rBase.Name, rc.Name, pred.SQL)
 		}
 

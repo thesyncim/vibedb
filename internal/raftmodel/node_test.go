@@ -384,13 +384,12 @@ func TestRecoveryRejectsMalformedDurableRangesWithoutPanic(t *testing.T) {
 	}
 }
 
-func TestRecoveryReconcilesDurableSnapshotBeforeRawNode(t *testing.T) {
-	_, stable, machine := newTestNode(t, 1, []uint64{1})
-	index, term := uint64(5), uint64(3)
+func applyTestSnapshot(t *testing.T, stable *fakeStable, index, term uint64, voters []uint64, data []byte) *pb.Snapshot {
+	t.Helper()
 	snapshot := &pb.Snapshot{
-		Data: []byte("durable-snapshot"),
+		Data: data,
 		Metadata: &pb.SnapshotMetadata{
-			ConfState: &pb.ConfState{Voters: []uint64{1}},
+			ConfState: &pb.ConfState{Voters: voters},
 			Index:     &index,
 			Term:      &term,
 		},
@@ -403,6 +402,13 @@ func TestRecoveryReconcilesDurableSnapshotBeforeRawNode(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SetHardState() error = %v", err)
 	}
+	return snapshot
+}
+
+func TestRecoveryReconcilesDurableSnapshotBeforeRawNode(t *testing.T) {
+	_, stable, machine := newTestNode(t, 1, []uint64{1})
+	index, term := uint64(5), uint64(3)
+	snapshot := applyTestSnapshot(t, stable, index, term, []uint64{1}, []byte("durable-snapshot"))
 
 	restarted, err := NewNode(1, 2, stable, machine)
 	if err != nil {
@@ -459,22 +465,7 @@ func TestRecoveryBootstrapsEmptyMachineFromDurableSnapshot(t *testing.T) {
 func TestRecoveryDurableSnapshotInstallFailureCanRetry(t *testing.T) {
 	_, stable, machine := newTestNode(t, 1, []uint64{1})
 	index, term := uint64(4), uint64(2)
-	snapshot := &pb.Snapshot{
-		Data: []byte("retryable-snapshot"),
-		Metadata: &pb.SnapshotMetadata{
-			ConfState: &pb.ConfState{Voters: []uint64{1}},
-			Index:     &index,
-			Term:      &term,
-		},
-	}
-	if err := stable.MemoryStorage.ApplySnapshot(snapshot); err != nil {
-		t.Fatal(err)
-	}
-	if err := stable.MemoryStorage.SetHardState(&pb.HardState{
-		Term: &term, Commit: &index,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	applyTestSnapshot(t, stable, index, term, []uint64{1}, []byte("retryable-snapshot"))
 	wantErr := errors.New("injected snapshot install failure")
 	machine.fail = wantErr
 	if _, err := NewNode(1, 2, stable, machine); !errors.Is(err, wantErr) {
@@ -495,22 +486,7 @@ func TestRecoveryDurableSnapshotInstallFailureCanRetry(t *testing.T) {
 func TestRecoveryRevalidatesAlreadyPublishedDurableSnapshot(t *testing.T) {
 	_, stable, machine := newTestNode(t, 1, []uint64{1})
 	index, term := uint64(6), uint64(4)
-	snapshot := &pb.Snapshot{
-		Data: []byte("already-published"),
-		Metadata: &pb.SnapshotMetadata{
-			ConfState: &pb.ConfState{Voters: []uint64{1}},
-			Index:     &index,
-			Term:      &term,
-		},
-	}
-	if err := stable.MemoryStorage.ApplySnapshot(snapshot); err != nil {
-		t.Fatal(err)
-	}
-	if err := stable.MemoryStorage.SetHardState(&pb.HardState{
-		Term: &term, Commit: &index,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	snapshot := applyTestSnapshot(t, stable, index, term, []uint64{1}, []byte("already-published"))
 	if _, err := machine.InstallSnapshot(snapshot); err != nil {
 		t.Fatal(err)
 	}
@@ -528,22 +504,7 @@ func TestRecoveryRevalidatesAlreadyPublishedDurableSnapshot(t *testing.T) {
 func TestRecoverySettlesSnapshotPublishedBeforeInstallError(t *testing.T) {
 	_, stable, machine := newTestNode(t, 1, []uint64{1})
 	index, term := uint64(7), uint64(5)
-	snapshot := &pb.Snapshot{
-		Data: []byte("published-before-error"),
-		Metadata: &pb.SnapshotMetadata{
-			ConfState: &pb.ConfState{Voters: []uint64{1}},
-			Index:     &index,
-			Term:      &term,
-		},
-	}
-	if err := stable.MemoryStorage.ApplySnapshot(snapshot); err != nil {
-		t.Fatal(err)
-	}
-	if err := stable.MemoryStorage.SetHardState(&pb.HardState{
-		Term: &term, Commit: &index,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	applyTestSnapshot(t, stable, index, term, []uint64{1}, []byte("published-before-error"))
 	wantErr := errors.New("snapshot publication outcome unknown")
 	machine.snapshotFailAfterPublish = wantErr
 	if _, err := NewNode(1, 2, stable, machine); !errors.Is(err, wantErr) {
@@ -592,22 +553,7 @@ func TestRecoveryRejectsDifferentSnapshotBytesAtPublishedCut(t *testing.T) {
 func TestRecoveryRejectsAmbiguousSnapshotVersionRegression(t *testing.T) {
 	_, stable, machine := newTestNode(t, 1, []uint64{1})
 	index, term := uint64(8), uint64(6)
-	snapshot := &pb.Snapshot{
-		Data: []byte("version-bound-snapshot"),
-		Metadata: &pb.SnapshotMetadata{
-			ConfState: &pb.ConfState{Voters: []uint64{1}},
-			Index:     &index,
-			Term:      &term,
-		},
-	}
-	if err := stable.MemoryStorage.ApplySnapshot(snapshot); err != nil {
-		t.Fatal(err)
-	}
-	if err := stable.MemoryStorage.SetHardState(&pb.HardState{
-		Term: &term, Commit: &index,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	applyTestSnapshot(t, stable, index, term, []uint64{1}, []byte("version-bound-snapshot"))
 	badVersion := uint64(0)
 	wantErr := errors.New("ambiguous invalid snapshot publication")
 	machine.snapshotBadVersionAfterPublish = &badVersion
@@ -625,19 +571,7 @@ func TestRecoveryRejectsAmbiguousSnapshotVersionRegression(t *testing.T) {
 func TestRecoveryRejectsPublicationMismatchAtDurableSnapshotCut(t *testing.T) {
 	_, stable, machine := newTestNode(t, 1, []uint64{1})
 	index, term := uint64(3), uint64(2)
-	snapshot := &pb.Snapshot{Metadata: &pb.SnapshotMetadata{
-		ConfState: &pb.ConfState{Voters: []uint64{1, 2}},
-		Index:     &index,
-		Term:      &term,
-	}}
-	if err := stable.MemoryStorage.ApplySnapshot(snapshot); err != nil {
-		t.Fatal(err)
-	}
-	if err := stable.MemoryStorage.SetHardState(&pb.HardState{
-		Term: &term, Commit: &index,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	applyTestSnapshot(t, stable, index, term, []uint64{1, 2}, nil)
 	machine.pub.Applied = index
 	if _, err := NewNode(1, 2, stable, machine); err == nil {
 		t.Fatal("NewNode accepted a publication whose ConfState differs at the snapshot cut")
@@ -2145,35 +2079,42 @@ func voteResponse(request *pb.Message, messageType pb.MessageType) *pb.Message {
 	}
 }
 
+func discardMessage(*pb.Message) error { return nil }
+
+func driveCapturedReady(tb testing.TB, node *Node, send func(*pb.Message) error) []ReadOutcome {
+	tb.Helper()
+	if send == nil {
+		send = discardMessage
+	}
+	if err := node.PersistReady(); err != nil {
+		tb.Fatalf("PersistReady() error = %v", err)
+	}
+	if err := node.DrainMessages(send); err != nil {
+		tb.Fatalf("DrainMessages() error = %v", err)
+	}
+	if err := node.InstallSnapshot(); err != nil {
+		tb.Fatalf("InstallSnapshot() error = %v", err)
+	}
+	if err := applyCommittedForTest(node); err != nil {
+		tb.Fatalf("ApplyCommitted() error = %v", err)
+	}
+	outcomes, err := node.RecordReadStates()
+	if err != nil {
+		tb.Fatalf("RecordReadStates() error = %v", err)
+	}
+	if err := node.AdvanceReady(); err != nil {
+		tb.Fatalf("AdvanceReady() error = %v", err)
+	}
+	return outcomes
+}
+
 func driveOneReady(t *testing.T, node *Node, send func(*pb.Message) error) []ReadOutcome {
 	t.Helper()
-	if send == nil {
-		send = func(*pb.Message) error { return nil }
-	}
 	captured, err := node.CaptureReady()
 	if err != nil || !captured {
 		t.Fatalf("CaptureReady() = %v, %v", captured, err)
 	}
-	if err := node.PersistReady(); err != nil {
-		t.Fatalf("PersistReady() error = %v", err)
-	}
-	if err := node.DrainMessages(send); err != nil {
-		t.Fatalf("DrainMessages() error = %v", err)
-	}
-	if err := node.InstallSnapshot(); err != nil {
-		t.Fatalf("InstallSnapshot() error = %v", err)
-	}
-	if err := applyCommittedForTest(node); err != nil {
-		t.Fatalf("ApplyCommitted() error = %v", err)
-	}
-	outcomes, err := node.RecordReadStates()
-	if err != nil {
-		t.Fatalf("RecordReadStates() error = %v", err)
-	}
-	if err := node.AdvanceReady(); err != nil {
-		t.Fatalf("AdvanceReady() error = %v", err)
-	}
-	return outcomes
+	return driveCapturedReady(t, node, send)
 }
 
 func driveAllReady(t *testing.T, node *Node) []ReadOutcome {
@@ -2187,30 +2128,7 @@ func driveAllReady(t *testing.T, node *Node) []ReadOutcome {
 		if !hasReady {
 			return outcomes
 		}
-		captured, err := node.CaptureReady()
-		if err != nil || !captured {
-			t.Fatalf("CaptureReady() = %v, %v", captured, err)
-		}
-		if err := node.PersistReady(); err != nil {
-			t.Fatalf("PersistReady() error = %v", err)
-		}
-		if err := node.DrainMessages(func(*pb.Message) error { return nil }); err != nil {
-			t.Fatalf("DrainMessages() error = %v", err)
-		}
-		if err := node.InstallSnapshot(); err != nil {
-			t.Fatalf("InstallSnapshot() error = %v", err)
-		}
-		if err := applyCommittedForTest(node); err != nil {
-			t.Fatalf("ApplyCommitted() error = %v", err)
-		}
-		readyOutcomes, err := node.RecordReadStates()
-		if err != nil {
-			t.Fatalf("RecordReadStates() error = %v", err)
-		}
-		outcomes = append(outcomes, readyOutcomes...)
-		if err := node.AdvanceReady(); err != nil {
-			t.Fatalf("AdvanceReady() error = %v", err)
-		}
+		outcomes = append(outcomes, driveOneReady(t, node, nil)...)
 	}
 	t.Fatal("Ready processing did not quiesce")
 	return nil
@@ -2235,24 +2153,7 @@ func captureCommittedReady(t *testing.T, node *Node, data []byte) {
 				return
 			}
 		}
-		if err := node.PersistReady(); err != nil {
-			t.Fatalf("PersistReady() error = %v", err)
-		}
-		if err := node.DrainMessages(func(*pb.Message) error { return nil }); err != nil {
-			t.Fatalf("DrainMessages() error = %v", err)
-		}
-		if err := node.InstallSnapshot(); err != nil {
-			t.Fatalf("InstallSnapshot() error = %v", err)
-		}
-		if err := applyCommittedForTest(node); err != nil {
-			t.Fatalf("ApplyCommitted() error = %v", err)
-		}
-		if _, err := node.RecordReadStates(); err != nil {
-			t.Fatalf("RecordReadStates() error = %v", err)
-		}
-		if err := node.AdvanceReady(); err != nil {
-			t.Fatalf("AdvanceReady() error = %v", err)
-		}
+		driveCapturedReady(t, node, nil)
 	}
 	t.Fatalf("committed data %q did not appear", data)
 }
