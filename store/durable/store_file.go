@@ -196,6 +196,8 @@ type tableHotRead struct {
 	// the allocation-free overlay before reserving structural COW capacity.
 	primaryUnifiedSeen bool
 	rcuEpochs          primaryRCUEpochs
+	// warming is shared by WarmKey calls, for Close to wait for them.
+	warming sync.RWMutex
 }
 
 // tableWriteLane groups the table write mutex, overlay publisher, journal,

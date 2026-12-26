@@ -159,6 +159,9 @@ func TestSQLOracleDMLExactIndexes(t *testing.T) {
 		"CREATE INDEX idx_children_parent_flag ON children (parent_id, flag)",
 		"INSERT INTO parents (grp, val, label, active) VALUES (1, 5, 'Alpha', TRUE)",
 		"INSERT INTO children (parent_id, qty, price, note, flag) VALUES (1, 3, 4, 'NoteA', TRUE)",
+		// Reading a few rows is cheaper than an index.
+		"INSERT INTO parents (grp, val, label, active) SELECT g + 1, g + 5, 'Beta' || g::text, FALSE FROM generate_series(1, 20000) g",
+		"INSERT INTO children (parent_id, qty, price, note, flag) SELECT g + 1, g + 3, 4, 'NoteB' || g::text, FALSE FROM generate_series(1, 20000) g",
 	}
 	for _, stmt := range ddl {
 		if _, err := db.Exec(stmt); err != nil {

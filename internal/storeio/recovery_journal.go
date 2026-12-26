@@ -3283,7 +3283,8 @@ func (rj *RecoveryJournal) recycleHeader(
 		// This window left most of the space unused. One that used it keeps it
 		// for the next: growing again takes several syncs, and the first write
 		// to new space makes the sync commit file system metadata as well.
-		shrinkTarget = max(rj.header.Capacity/2, rj.header.InitialCapacity)
+		half := rj.header.Capacity / 2
+		shrinkTarget = max(half-half%uint64(rj.header.SectorSize), rj.header.InitialCapacity)
 	}
 	if closing && rj.header.AdaptiveCapacity && !rj.header.SealedCapacity {
 		target := max(uint64(rj.header.SectorSize), uint64(4096))
