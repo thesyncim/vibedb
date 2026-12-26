@@ -74,7 +74,7 @@ func validateForeignKeyRun(
 			continue
 		}
 		if mark != nil && i < mark.orderLen {
-			if _, rewritten := mark.undo[key]; !rewritten {
+			if mark.undo == nil || !mark.undo.HasString(key) {
 				continue
 			}
 		}

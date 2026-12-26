@@ -3,7 +3,6 @@ package driver
 import (
 	"context"
 	"fmt"
-	"hash/fnv"
 	"slices"
 	"strconv"
 	"strings"
@@ -297,28 +296,101 @@ func pgTypeForSchemaMask(mask uint16) pgTypeRow {
 	}
 }
 
+type pgCatalogOIDEntry struct {
+	oid int64
+	key string
+}
+
 type pgCatalogOIDAllocator struct {
-	used map[int64]string
+	slots []pgCatalogOIDEntry
+	used  int
 }
 
 func newPGCatalogOIDAllocator() *pgCatalogOIDAllocator {
-	return &pgCatalogOIDAllocator{used: make(map[int64]string)}
+	return &pgCatalogOIDAllocator{}
+}
+
+func (a *pgCatalogOIDAllocator) grow() {
+	newCap := len(a.slots) * 2
+	if newCap < 64 {
+		newCap = 64
+	}
+	next := make([]pgCatalogOIDEntry, newCap)
+	mask := uint64(newCap - 1)
+	for _, e := range a.slots {
+		if e.oid == 0 {
+			continue
+		}
+		idx := uint64(e.oid) & mask
+		for next[idx].oid != 0 {
+			idx = (idx + 1) & mask
+		}
+		next[idx] = e
+	}
+	a.slots = next
+}
+
+func (a *pgCatalogOIDAllocator) lookup(oid int64) (string, bool) {
+	if len(a.slots) == 0 {
+		return "", false
+	}
+	mask := uint64(len(a.slots) - 1)
+	idx := uint64(oid) & mask
+	for {
+		e := a.slots[idx]
+		if e.oid == 0 {
+			return "", false
+		}
+		if e.oid == oid {
+			return e.key, true
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func (a *pgCatalogOIDAllocator) insert(oid int64, key string) {
+	if (a.used+1)*10 >= len(a.slots)*7 {
+		a.grow()
+	}
+	mask := uint64(len(a.slots) - 1)
+	idx := uint64(oid) & mask
+	for {
+		e := a.slots[idx]
+		if e.oid == 0 {
+			a.slots[idx] = pgCatalogOIDEntry{oid: oid, key: key}
+			a.used++
+			return
+		}
+		if e.oid == oid {
+			a.slots[idx].key = key
+			return
+		}
+		idx = (idx + 1) & mask
+	}
 }
 
 // oidFor returns a deterministic, collision-free PostgreSQL-style OID in
 // [16384, 2147483647] for key.
 func (a *pgCatalogOIDAllocator) oidFor(key string) int64 {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
 	const (
-		minOID = 16384
-		span   = 2147483647 - minOID
+		fnvOffset32 = 2166136261
+		fnvPrime32  = 16777619
+		minOID      = 16384
+		span        = 2147483647 - minOID
 	)
-	oid := int64(minOID) + int64(h.Sum32())%int64(span)
+	h := uint32(fnvOffset32)
+	for i := range len(key) {
+		h ^= uint32(key[i])
+		h *= fnvPrime32
+	}
+	oid := int64(minOID) + int64(h)%int64(span)
 	for {
-		existing, taken := a.used[oid]
-		if !taken || existing == key {
-			a.used[oid] = key
+		existing, taken := a.lookup(oid)
+		if !taken {
+			a.insert(oid, key)
+			return oid
+		}
+		if existing == key {
 			return oid
 		}
 		oid++
@@ -334,7 +406,7 @@ type pgCatalogTableSnap struct {
 	meta     *tableMeta
 	rowCount uint64
 	cols     []pgCatalogColSnap
-	colByPtr map[string]int64 // JSON pointer (e.g. "/id") -> 1-based attnum
+	colByPtr *bytemap.Table[int64] // JSON pointer (e.g. "/id") -> 1-based attnum
 	pkIdxOID int64
 	idxOIDs  []int64
 }
@@ -378,7 +450,7 @@ type pgCatalogSnapshot struct {
 	dbName              string
 	oids                *pgCatalogOIDAllocator
 	tables              []pgCatalogTableSnap
-	tableByNam          map[string]*pgCatalogTableSnap
+	tableIdx            *bytemap.Table[uint32]
 	views               []pgCatalogViewSnap
 	propertyGraphs      []pgPropertyGraphRow
 	sequences           []pgCatalogSeqSnap
@@ -392,6 +464,17 @@ type pgCatalogSnapshot struct {
 	pgftsIndexes        []pgftsIndexMeta
 }
 
+func (s *pgCatalogSnapshot) tableByName(name string) *pgCatalogTableSnap {
+	if s == nil || s.tableIdx == nil {
+		return nil
+	}
+	idx, ok := s.tableIdx.GetString(name)
+	if !ok {
+		return nil
+	}
+	return &s.tables[idx]
+}
+
 func (s *pgCatalogSnapshot) catalogName() string {
 	if s != nil && s.dbName != "" {
 		return s.dbName
@@ -401,8 +484,8 @@ func (s *pgCatalogSnapshot) catalogName() string {
 
 func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 	snap := &pgCatalogSnapshot{
-		oids:       newPGCatalogOIDAllocator(),
-		tableByNam: make(map[string]*pgCatalogTableSnap, len(d.tables)),
+		oids:     newPGCatalogOIDAllocator(),
+		tableIdx: bytemap.NewTable[uint32](len(d.tables)),
 	}
 
 	tableNames := make([]string, 0, len(d.tables))
@@ -423,21 +506,24 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 		pkPtrs := tablePrimaryKeyPointers(t.meta)
 		pkSet.Reset()
 		for _, p := range pkPtrs {
-			pkSet.Add(byteview.Bytes(p))
+			pkSet.AddString(p)
 		}
 
-		cols := make([]pgCatalogColSnap, 0)
-		colByPtr := make(map[string]int64)
+		colHint := len(pkPtrs)
+		if t.meta.Schema != nil {
+			colHint += len(t.meta.Schema.Fields)
+		}
+		cols := make([]pgCatalogColSnap, 0, colHint)
+		colByPtr := bytemap.NewTable[int64](colHint)
 		seenPtr.Reset()
 
 		if t.meta.Schema != nil && len(t.meta.Schema.Fields) > 0 {
 			for _, f := range t.meta.Schema.Fields {
-				fp := byteview.Bytes(f.Path)
-				if !seenPtr.Add(fp) {
+				if !seenPtr.AddString(f.Path) {
 					continue
 				}
 				attnum := int64(len(cols) + 1)
-				isPK := pkSet.Has(fp)
+				isPK := pkSet.HasString(f.Path)
 				cols = append(cols, pgCatalogColSnap{
 					attnum:           attnum,
 					name:             columnNameFromPointer(f.Path),
@@ -451,12 +537,12 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 					serial:           f.Identity == "" && f.IdentitySequence != "",
 					generatedExpr:    f.GeneratedExpr,
 				})
-				colByPtr[f.Path] = attnum
+				colByPtr.PutString(f.Path, attnum)
 			}
 		}
 		// Ensure every primary key path appears even for schema-free tables.
 		for _, ptr := range pkPtrs {
-			if !seenPtr.Add(byteview.Bytes(ptr)) {
+			if !seenPtr.AddString(ptr) {
 				continue
 			}
 			attnum := int64(len(cols) + 1)
@@ -467,12 +553,12 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 				pgType:  pgBuiltinTypes[18], // jsonb
 				notNull: true,
 			})
-			colByPtr[ptr] = attnum
+			colByPtr.PutString(ptr, attnum)
 		}
 		// Ensure every indexed path appears so pg_index.indkey resolves cleanly.
 		for _, idx := range t.meta.Indexes {
 			for _, ptr := range idx.Paths {
-				if !seenPtr.Add(byteview.Bytes(ptr)) {
+				if !seenPtr.AddString(ptr) {
 					continue
 				}
 				attnum := int64(len(cols) + 1)
@@ -483,7 +569,7 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 					pgType:  pgBuiltinTypes[18], // jsonb
 					notNull: false,
 				})
-				colByPtr[ptr] = attnum
+				colByPtr.PutString(ptr, attnum)
 			}
 		}
 
@@ -513,7 +599,7 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 		})
 	}
 	for i := range snap.tables {
-		snap.tableByNam[snap.tables[i].name] = &snap.tables[i]
+		snap.tableIdx.PutString(snap.tables[i].name, uint32(i))
 	}
 
 	viewNames := make([]string, 0, len(d.catalog.Views))
@@ -1180,22 +1266,24 @@ func populatePGAttribute(col *store.Table, snap *pgCatalogSnapshot) error {
 	return nil
 }
 
-func formatAttnumVector(colByPtr map[string]int64, ptrs []string) string {
-	var b strings.Builder
+func appendAttnumVector(dst []byte, colByPtr *bytemap.Table[int64], ptrs []string) []byte {
 	for i, ptr := range ptrs {
 		if i > 0 {
-			b.WriteByte(' ')
+			dst = append(dst, ' ')
 		}
-		attnum := colByPtr[ptr]
-		b.WriteString(strconv.FormatInt(attnum, 10))
+		var attnum int64
+		if colByPtr != nil {
+			attnum, _ = colByPtr.GetString(ptr)
+		}
+		dst = strconv.AppendInt(dst, attnum, 10)
 	}
-	return b.String()
+	return dst
 }
 
 func populatePGIndex(col *store.Table, snap *pgCatalogSnapshot) error {
-	var buf []byte
+	var buf, vecBuf []byte
 	seq := 0
-	emit := func(idxOID, relOID int64, natts int, unique, primary bool, indkey string) error {
+	emit := func(idxOID, relOID int64, natts int, unique, primary bool, indkey []byte) error {
 		seq++
 		w := newPGJSONBuilder(buf[:0])
 		w = w.RawUnchecked(`{"indexrelid":`).Int(idxOID).
@@ -1204,7 +1292,7 @@ func populatePGIndex(col *store.Table, snap *pgCatalogSnapshot) error {
 			RawUnchecked(`,"indnkeyatts":`).Int(int64(natts)).
 			RawUnchecked(`,"indisunique":`).Bool(unique).
 			RawUnchecked(`,"indnullsnotdistinct":false,"indisprimary":`).Bool(primary).
-			RawUnchecked(`,"indisexclusion":false,"indimmediate":true,"indisclustered":false,"indisvalid":true,"indcheckxmin":false,"indisready":true,"indislive":true,"indisreplident":false,"indkey":`).String(indkey).
+			RawUnchecked(`,"indisexclusion":false,"indimmediate":true,"indisclustered":false,"indisvalid":true,"indcheckxmin":false,"indisready":true,"indislive":true,"indisreplident":false,"indkey":`).String(byteview.String(indkey)).
 			RawByteUnchecked('}')
 		buf = w.Bytes()
 		return putCatalogRow(col, seq, buf)
@@ -1213,12 +1301,14 @@ func populatePGIndex(col *store.Table, snap *pgCatalogSnapshot) error {
 		t := &snap.tables[i]
 		if t.pkIdxOID != 0 {
 			pkPtrs := tablePrimaryKeyPointers(t.meta)
-			if err := emit(t.pkIdxOID, t.oid, len(pkPtrs), true, true, formatAttnumVector(t.colByPtr, pkPtrs)); err != nil {
+			vecBuf = appendAttnumVector(vecBuf[:0], t.colByPtr, pkPtrs)
+			if err := emit(t.pkIdxOID, t.oid, len(pkPtrs), true, true, vecBuf); err != nil {
 				return err
 			}
 		}
 		for j, idx := range t.meta.Indexes {
-			if err := emit(t.idxOIDs[j], t.oid, len(idx.Paths), idx.Unique, false, formatAttnumVector(t.colByPtr, idx.Paths)); err != nil {
+			vecBuf = appendAttnumVector(vecBuf[:0], t.colByPtr, idx.Paths)
+			if err := emit(t.idxOIDs[j], t.oid, len(idx.Paths), idx.Unique, false, vecBuf); err != nil {
 				return err
 			}
 		}
@@ -1256,16 +1346,25 @@ func appendInt64ArrayJSON(w pgJSONBuilder, nums []int64) pgJSONBuilder {
 	return w.RawByteUnchecked(']')
 }
 
-func attnumsForPointers(colByPtr map[string]int64, ptrs []string) []int64 {
-	out := make([]int64, len(ptrs))
-	for i, ptr := range ptrs {
-		out[i] = colByPtr[ptr]
+func attnumsForPointersInto(dst []int64, colByPtr *bytemap.Table[int64], ptrs []string) []int64 {
+	if cap(dst) < len(ptrs) {
+		dst = make([]int64, len(ptrs))
+	} else {
+		dst = dst[:len(ptrs)]
 	}
-	return out
+	for i, ptr := range ptrs {
+		var attnum int64
+		if colByPtr != nil {
+			attnum, _ = colByPtr.GetString(ptr)
+		}
+		dst[i] = attnum
+	}
+	return dst
 }
 
 func populatePGConstraint(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
+	var conkeyBuf, confkeyBuf []int64
 	seq := 0
 	emit := func(oid int64, conname, contype string, conrelid, conindid, confrelid int64, updType, delType, matchType string, conkey, confkey []int64) error {
 		seq++
@@ -1295,7 +1394,8 @@ func populatePGConstraint(col *store.Table, snap *pgCatalogSnapshot) error {
 			pkPtrs := tablePrimaryKeyPointers(t.meta)
 			conName := t.name + "_pkey"
 			conOID := snap.oids.oidFor("con:" + t.name + ":" + conName)
-			if err := emit(conOID, conName, "p", t.oid, t.pkIdxOID, 0, " ", " ", " ", attnumsForPointers(t.colByPtr, pkPtrs), nil); err != nil {
+			conkeyBuf = attnumsForPointersInto(conkeyBuf[:0], t.colByPtr, pkPtrs)
+			if err := emit(conOID, conName, "p", t.oid, t.pkIdxOID, 0, " ", " ", " ", conkeyBuf, nil); err != nil {
 				return err
 			}
 		}
@@ -1304,26 +1404,29 @@ func populatePGConstraint(col *store.Table, snap *pgCatalogSnapshot) error {
 				continue
 			}
 			conOID := snap.oids.oidFor("con:" + t.name + ":u:" + idx.Name)
-			if err := emit(conOID, idx.Name, "u", t.oid, t.idxOIDs[j], 0, " ", " ", " ", attnumsForPointers(t.colByPtr, idx.Paths), nil); err != nil {
+			conkeyBuf = attnumsForPointersInto(conkeyBuf[:0], t.colByPtr, idx.Paths)
+			if err := emit(conOID, idx.Name, "u", t.oid, t.idxOIDs[j], 0, " ", " ", " ", conkeyBuf, nil); err != nil {
 				return err
 			}
 		}
 		for _, fk := range t.meta.ForeignKeys {
 			var refOID int64
 			var confkey []int64
-			if refTbl := snap.tableByNam[fk.RefTable]; refTbl != nil {
+			if refTbl := snap.tableByName(fk.RefTable); refTbl != nil {
 				refOID = refTbl.oid
 				refPtrs := fk.RefColumns
 				if len(refPtrs) == 0 {
 					refPtrs = tablePrimaryKeyPointers(refTbl.meta)
 				}
-				confkey = attnumsForPointers(refTbl.colByPtr, refPtrs)
+				confkeyBuf = attnumsForPointersInto(confkeyBuf[:0], refTbl.colByPtr, refPtrs)
+				confkey = confkeyBuf
 			}
 			conOID := snap.oids.oidFor("con:" + t.name + ":f:" + fk.Name)
+			conkeyBuf = attnumsForPointersInto(conkeyBuf[:0], t.colByPtr, fk.Columns)
 			if err := emit(
 				conOID, fk.Name, "f", t.oid, 0, refOID,
 				pgFKActionCode(fk.OnUpdate), pgFKActionCode(fk.OnDelete), "s",
-				attnumsForPointers(t.colByPtr, fk.Columns), confkey,
+				conkeyBuf, confkey,
 			); err != nil {
 				return err
 			}
@@ -1675,7 +1778,7 @@ func samePointerSet(a, b []string) bool {
 }
 
 func resolveReferencedUniqueConstraintSnap(refTable string, refPtrs []string, snap *pgCatalogSnapshot) (string, []string) {
-	refTbl := snap.tableByNam[refTable]
+	refTbl := snap.tableByName(refTable)
 	if refTbl == nil {
 		return refTable + "_pkey", refPtrs
 	}
@@ -2063,7 +2166,7 @@ func populateInfoSchemaConstraintColumnUsage(col *store.Table, snap *pgCatalogSn
 		for _, fk := range t.meta.ForeignKeys {
 			refPtrs := fk.RefColumns
 			if len(refPtrs) == 0 {
-				if refTbl := snap.tableByNam[fk.RefTable]; refTbl != nil {
+				if refTbl := snap.tableByName(fk.RefTable); refTbl != nil {
 					refPtrs = tablePrimaryKeyPointers(refTbl.meta)
 				}
 			}
@@ -2172,7 +2275,7 @@ func (p *pgCatalogFuncProvider) SerialSequence(table, column string) (string, bo
 	if p == nil || p.snap == nil {
 		return "", false
 	}
-	t := p.snap.tableByNam[table]
+	t := p.snap.tableByName(table)
 	if t == nil {
 		for i := range p.snap.tables {
 			if strings.EqualFold(p.snap.tables[i].name, table) {
@@ -2277,7 +2380,7 @@ func (p *pgCatalogFuncProvider) ConstraintDef(conOID int64) (string, bool) {
 				}
 				refPtrs := fk.RefColumns
 				if len(refPtrs) == 0 {
-					if refTbl := p.snap.tableByNam[fk.RefTable]; refTbl != nil {
+					if refTbl := p.snap.tableByName(fk.RefTable); refTbl != nil {
 						refPtrs = tablePrimaryKeyPointers(refTbl.meta)
 					}
 				}

@@ -173,7 +173,7 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 		}
 		kind := byte(uniqueRunCandidate)
 		if mark != nil && i < mark.orderLen {
-			if _, rewritten := mark.undo[key]; !rewritten {
+			if mark.undo == nil || !mark.undo.HasString(key) {
 				kind = uniqueRunLive
 			}
 		}

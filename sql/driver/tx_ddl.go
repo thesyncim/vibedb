@@ -194,6 +194,11 @@ type txTableDDLSnapshot struct {
 	truncated         bool
 }
 
+type txTableDDLSnapshotEntry struct {
+	name string
+	snap txTableDDLSnapshot
+}
+
 type txSavepointDDLBackup struct {
 	opCount int
 
@@ -207,7 +212,7 @@ type txSavepointDDLBackup struct {
 	propertyGraphsCloned bool
 	propertyGraphs       map[string]*propertyGraphMeta
 
-	tables map[string]*txTableDDLSnapshot
+	tables []txTableDDLSnapshotEntry
 }
 
 func newTxDDLState() *txDDLState {
@@ -554,31 +559,34 @@ func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointD
 		opCount:        0,
 		views:          cloneViewMetaMap(t.views),
 		propertyGraphs: cloneMap(t.propertyGraphs),
-		tables:         make(map[string]*txTableDDLSnapshot, len(t.tables)),
+		tables:         make([]txTableDDLSnapshotEntry, 0, len(t.tables)),
 	}
 	for name, state := range t.tables {
 		if state == nil {
 			continue
 		}
 		snap := cloneTxTableForDDLSavepoint(state)
-		if mark := frame.tables[name]; mark != nil {
+		if mark := frame.tableMark(name); mark != nil {
 			// Rewind cloned pending/order back to the exact state at frame.
 			snap.writes.truncate(mark.orderLen)
-			for key, prev := range mark.undo {
-				if entry, ok := snap.writes.entry(key); ok {
-					entry.existed = prev.existed
-					entry.remove = prev.remove
-					entry.conflictRevision = prev.conflictRevision
-					if prev.remove {
-						entry.bytes = nil
-					} else {
-						entry.bytes = append([]byte(nil), prev.document()...)
+			if mark.undo != nil {
+				mark.undo.Iterate(func(keyBytes []byte, prev txMutation) bool {
+					if entry, ok := snap.writes.entry(byteview.String(keyBytes)); ok {
+						entry.existed = prev.existed
+						entry.remove = prev.remove
+						entry.conflictRevision = prev.conflictRevision
+						if prev.remove {
+							entry.bytes = nil
+						} else {
+							entry.bytes = append([]byte(nil), prev.document()...)
+						}
 					}
-				}
+					return true
+				})
 			}
 			snap.stagedBytes = mark.stagedBytes
 		}
-		backup.tables[name] = snap
+		backup.tables = append(backup.tables, txTableDDLSnapshotEntry{name: name, snap: snap})
 	}
 	return backup
 }
@@ -588,7 +596,7 @@ func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
 	backup := &txSavepointDDLBackup{
 		views:          cloneViewMetaMap(t.views),
 		propertyGraphs: cloneMap(t.propertyGraphs),
-		tables:         make(map[string]*txTableDDLSnapshot, len(t.tables)),
+		tables:         make([]txTableDDLSnapshotEntry, 0, len(t.tables)),
 	}
 	if ddl != nil {
 		backup.opCount = ddl.opCount
@@ -603,7 +611,7 @@ func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
 		if state == nil {
 			continue
 		}
-		backup.tables[name] = cloneTxTableForDDLSavepoint(state)
+		backup.tables = append(backup.tables, txTableDDLSnapshotEntry{name: name, snap: cloneTxTableForDDLSavepoint(state)})
 	}
 	return backup
 }
@@ -639,7 +647,9 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 	t.propertyGraphs = cloneMap(backup.propertyGraphs)
 
 	restoredTables := make(map[string]*txTable, len(backup.tables))
-	for name, snap := range backup.tables {
+	for i := range backup.tables {
+		name := backup.tables[i].name
+		snap := &backup.tables[i].snap
 		st := &txTable{
 			name:              name,
 			incarnation:       cloneShadowTable(snap.incarnation),
@@ -664,8 +674,8 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 	t.tables = restoredTables
 }
 
-func cloneTxTableForDDLSavepoint(state *txTable) *txTableDDLSnapshot {
-	snap := &txTableDDLSnapshot{
+func cloneTxTableForDDLSavepoint(state *txTable) txTableDDLSnapshot {
+	return txTableDDLSnapshot{
 		incarnation:       cloneShadowTable(state.incarnation),
 		snapshot:          state.snapshot,
 		writes:            state.writes.cloneHeap(),
@@ -682,7 +692,6 @@ func cloneTxTableForDDLSavepoint(state *txTable) *txTableDDLSnapshot {
 		highWaterBytes:    state.highWaterBytes,
 		truncated:         state.truncated,
 	}
-	return snap
 }
 
 func cloneShadowTable(src *table) *table {
@@ -892,7 +901,7 @@ func (t *tx) stageCreateTable(
 		checkSQLs = append(checkSQLs, sqlText)
 		checkNames = append(checkNames, name)
 	}
-	var createdSeqs map[string]*sequenceMeta
+	var createdSeqs []shadowPendingSeq
 	if ct := statement.Tree().CreateTable; ct != nil {
 		var funcResolver func(string) bool
 		if d.wasmFuncs != nil && d.wasmFuncs.Count() > 0 {
@@ -902,45 +911,45 @@ func (t *tx) stageCreateTable(
 			return nil, err
 		}
 		if schemaMetaVal != nil {
-			defaultByPath := make(map[string]string)
-			identityByPath := make(map[string]string)
-			identitySeqByPath := make(map[string]string)
-			generatedByPath := make(map[string]string)
-			exactNumericByPath := make(map[string]bool)
-			sqlTypeByPath := make(map[string]string)
+			var colAttrs ddlRecordMap[createTableColAttr]
 			for _, col := range ct.Columns {
 				if col.Path != nil {
 					colPath := string(col.Path.AppendPointer(nil))
 					colName := strings.TrimPrefix(colPath, "/")
+					var attr *createTableColAttr
+					ensureAttr := func() *createTableColAttr {
+						if attr == nil {
+							attr = colAttrs.getOrAdd(colPath)
+						}
+						return attr
+					}
 					if col.HasDefault && col.DefaultSQL != "" {
-						defaultByPath[colPath] = col.DefaultSQL
+						ensureAttr().defaultSQL = col.DefaultSQL
 					}
 					if col.HasGenerated && col.GeneratedSQL != "" {
-						generatedByPath[colPath] = col.GeneratedSQL
+						ensureAttr().generatedSQL = col.GeneratedSQL
 					}
 					if col.ExactNumeric {
-						exactNumericByPath[colPath] = true
+						ensureAttr().exactNumeric = true
 					}
 					if col.SQLType != "" {
-						sqlTypeByPath[colPath] = col.SQLType
+						ensureAttr().sqlType = col.SQLType
 					}
 					if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
-						if createdSeqs == nil {
-							createdSeqs = make(map[string]*sequenceMeta)
-						}
 						seqName := t.allocateShadowSequenceNameLocked(definition.Name, colName, createdSeqs, effTables)
 						state, seqErr := columnSequence(col.Serial, col.IdentityOptions, definition.Name, colName)
 						if seqErr != nil {
 							return nil, seqErr
 						}
-						createdSeqs[seqName] = &state
-						identitySeqByPath[colPath] = seqName
+						createdSeqs = append(createdSeqs, shadowPendingSeq{name: seqName, state: state})
+						a := ensureAttr()
+						a.identitySeq = seqName
 						if col.Serial != sqlast.SerialNone {
-							defaultByPath[colPath] = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
+							a.defaultSQL = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
 						} else if col.Identity == sqlast.IdentityAlways {
-							identityByPath[colPath] = "always"
+							a.identity = "always"
 						} else if col.Identity == sqlast.IdentityByDefault {
-							identityByPath[colPath] = "by_default"
+							a.identity = "by_default"
 						}
 					}
 				}
@@ -949,24 +958,27 @@ func (t *tx) stageCreateTable(
 				}
 			}
 			for i := range schemaMetaVal.Fields {
-				p := schemaMetaVal.Fields[i].Path
-				if defSQL, ok := defaultByPath[p]; ok {
-					schemaMetaVal.Fields[i].DefaultSQL = defSQL
+				a, ok := colAttrs.get(schemaMetaVal.Fields[i].Path)
+				if !ok {
+					continue
 				}
-				if idKind, ok := identityByPath[p]; ok {
-					schemaMetaVal.Fields[i].Identity = idKind
+				if a.defaultSQL != "" {
+					schemaMetaVal.Fields[i].DefaultSQL = a.defaultSQL
 				}
-				if idSeq, ok := identitySeqByPath[p]; ok {
-					schemaMetaVal.Fields[i].IdentitySequence = idSeq
+				if a.identity != "" {
+					schemaMetaVal.Fields[i].Identity = a.identity
 				}
-				if genSQL, ok := generatedByPath[p]; ok {
-					schemaMetaVal.Fields[i].GeneratedExpr = genSQL
+				if a.identitySeq != "" {
+					schemaMetaVal.Fields[i].IdentitySequence = a.identitySeq
 				}
-				if exactNumericByPath[p] {
+				if a.generatedSQL != "" {
+					schemaMetaVal.Fields[i].GeneratedExpr = a.generatedSQL
+				}
+				if a.exactNumeric {
 					schemaMetaVal.Fields[i].ExactNumeric = true
 				}
-				if st, ok := sqlTypeByPath[p]; ok {
-					schemaMetaVal.Fields[i].SQLType = st
+				if a.sqlType != "" {
+					schemaMetaVal.Fields[i].SQLType = a.sqlType
 				}
 			}
 		} else {
@@ -1060,16 +1072,35 @@ func (t *tx) stageCreateTable(
 
 	ddl.unmarkTableDropped(definition.Name)
 	ddl.setTableInfo(definition.Name, txShadowTableMeta{originName: ""})
-	for seqName, seqMeta := range createdSeqs {
-		t.createSequenceLocked(seqName, *seqMeta)
+	for i := range createdSeqs {
+		t.createSequenceLocked(createdSeqs[i].name, createdSeqs[i].state)
 	}
 	ddl.opCount++
 	return result{}, nil
 }
 
-func (t *tx) allocateShadowSequenceNameLocked(owner, column string, pending map[string]*sequenceMeta, tables map[string]*table) string {
+type shadowPendingSeq struct {
+	name  string
+	state sequenceMeta
+}
+
+type createTableColAttr struct {
+	defaultSQL   string
+	identity     string
+	identitySeq  string
+	generatedSQL string
+	sqlType      string
+	exactNumeric bool
+}
+
+func (t *tx) allocateShadowSequenceNameLocked(owner, column string, pending []shadowPendingSeq, tables map[string]*table) string {
 	return columnSequenceName(owner, column, func(name string) bool {
-		return pending[name] != nil || tables[name] != nil || t.views[name] != nil || t.effectiveSequenceExistsLocked(name)
+		for i := range pending {
+			if pending[i].name == name {
+				return true
+			}
+		}
+		return tables[name] != nil || t.views[name] != nil || t.effectiveSequenceExistsLocked(name)
 	})
 }
 
@@ -1362,7 +1393,7 @@ func validateVisibleRowsUnique(state *txTable, idx indexMeta) error {
 	if err != nil {
 		return err
 	}
-	seenTuples := make(map[string]struct{})
+	var seenTuples bytemap.Set
 	var tupleBuf []byte
 	return visitVisibleTxRows(state, func(_ string, doc []byte) error {
 		var found bool
@@ -1371,11 +1402,9 @@ func validateVisibleRowsUnique(state *txTable, idx indexMeta) error {
 		if kErr != nil || !found {
 			return kErr
 		}
-		ts := string(tupleBuf)
-		if _, dup := seenTuples[ts]; dup {
+		if !seenTuples.Add(tupleBuf) {
 			return fmt.Errorf("%w: index %q found duplicate existing values", ErrUniqueConstraint, idx.Name)
 		}
-		seenTuples[ts] = struct{}{}
 		return nil
 	})
 }
@@ -2366,9 +2395,12 @@ func (t *tx) stageTruncate(
 	effTables := t.effectiveTablesLocked()
 
 	targets := make([]string, 0, len(rawTargets))
-	targetSet := make(map[string]struct{}, len(rawTargets))
+	var targetSet bytemap.Set
+	if len(rawTargets) > 0 {
+		targetSet.Reserve(len(rawTargets))
+	}
 	for i, name := range rawTargets {
-		if _, dup := targetSet[name]; dup {
+		if targetSet.HasString(name) {
 			continue
 		}
 		pos := trunc.Pos
@@ -2391,7 +2423,7 @@ func (t *tx) stageTruncate(
 				hint: "materialized views are read-only; use REFRESH MATERIALIZED VIEW to update their contents", pos: pos,
 			}
 		}
-		targetSet[name] = struct{}{}
+		targetSet.AddString(name)
 		targets = append(targets, name)
 	}
 
@@ -2405,8 +2437,7 @@ func (t *tx) stageTruncate(
 				}
 				for _, fk := range childTbl.meta.ForeignKeys {
 					if fk.RefTable == parent {
-						if _, already := targetSet[childName]; !already {
-							targetSet[childName] = struct{}{}
+						if targetSet.AddString(childName) {
 							targets = append(targets, childName)
 						}
 					}
@@ -2421,7 +2452,7 @@ func (t *tx) stageTruncate(
 				}
 				for _, fk := range childTbl.meta.ForeignKeys {
 					if fk.RefTable == name {
-						if _, included := targetSet[childName]; !included {
+						if !targetSet.HasString(childName) {
 							return nil, fmt.Errorf(
 								"%w: cannot truncate table %q referenced by foreign key constraint %q on table %q",
 								ErrDependentObjects, name, fk.Name, childName,
@@ -2615,16 +2646,17 @@ func revalidateShadowDependentViews[T *table | *tempTable](
 	views map[string]*viewMeta,
 	tables map[string]T,
 ) (map[string]*viewMeta, error) {
-	affected := map[string]bool{replacedName: true}
+	var affected bytemap.Set
+	affected.AddString(replacedName)
 	for {
 		added := false
 		for candidate, meta := range views {
-			if affected[candidate] || meta == nil {
+			if meta == nil || affected.HasString(candidate) {
 				continue
 			}
 			for _, dep := range meta.ViewDependencies {
-				if affected[dep] {
-					affected[candidate] = true
+				if affected.HasString(dep) {
+					affected.AddString(candidate)
 					added = true
 					break
 				}
@@ -2634,16 +2666,17 @@ func revalidateShadowDependentViews[T *table | *tempTable](
 			break
 		}
 	}
-	delete(affected, replacedName)
-	if len(affected) == 0 {
+	affected.DeleteString(replacedName)
+	if affected.Len() == 0 {
 		return nil, nil
 	}
 	candidateViews := cloneViewMetaMap(views)
 	candidateViews[replacedName] = candidateMeta
-	depNames := make([]string, 0, len(affected))
-	for depName := range affected {
-		depNames = append(depNames, depName)
-	}
+	depNames := make([]string, 0, affected.Len())
+	affected.Iterate(func(dep []byte) bool {
+		depNames = append(depNames, string(dep))
+		return true
+	})
 	sort.Strings(depNames)
 	updated := make(map[string]*viewMeta, len(depNames))
 	for _, depName := range depNames {
@@ -3236,7 +3269,7 @@ func (t *tx) commitWithDDL() error {
 		return casErr
 	}
 	// Draws from an altered sequence wait until the commit is through.
-	merged := make(map[string]sequence.State)
+	var merged ddlRecordMap[sequence.State]
 	var seqErr error
 	ddl.seqs.each(func(key []byte, rec *ddlSeqRecord) bool {
 		shadow := rec.shadow
@@ -3260,7 +3293,7 @@ func (t *tx) commitWithDDL() error {
 			seqErr = fmt.Errorf("%w: sequence %q was used or altered concurrently", ErrTransactionConflict, name)
 			return false
 		}
-		merged[string(key)] = state
+		*merged.getOrAdd(name) = state
 		return true
 	})
 	if seqErr != nil {
@@ -3324,7 +3357,6 @@ func (t *tx) commitWithDDL() error {
 
 	var ddlPlans []ddlTablePlan
 	var dmlOnlyDirty []commitDirtyTable
-	replacedOrigNames := make(map[string]bool)
 
 	sortedTableNames := make([]string, 0, len(t.tables))
 	for name := range t.tables {
@@ -3378,7 +3410,6 @@ func (t *tx) commitWithDDL() error {
 					}
 				}
 			}
-			replacedOrigNames[info.originName] = true
 		}
 
 		hasRows := txTableHasLivePendingRows(state)
@@ -3740,8 +3771,10 @@ func (t *tx) commitWithDDL() error {
 			return true
 		}
 		seqName := string(key)
-		state, ok := merged[seqName]
-		if !ok {
+		var state sequence.State
+		if mergedState, ok := merged.get(seqName); ok {
+			state = *mergedState
+		} else {
 			state = shadow.Position()
 		}
 		if shadow.Sequence == d.sequence(seqName) {

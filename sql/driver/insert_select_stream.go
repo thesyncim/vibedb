@@ -252,7 +252,7 @@ func (t *tx) streamInsertSelect(
 	*s = insertSelectStream{
 		t: t, ctx: ctx, state: state, plan: plan,
 		meta: state.incarnation.meta, insert: statement.Tree().Insert,
-		mark: frame.tables[state.name], rowDoc: s.rowDoc[:0],
+		mark: frame.tableMark(state.name), rowDoc: s.rowDoc[:0],
 		budget:      insertSelectIntermediateBudget{limit: -1},
 		cancellable: ctx.Done() != nil,
 		placement:   c.clusterBinding(statement.Tree().Insert.Table),
@@ -713,7 +713,7 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 // writtenByStatementLive reports whether a key that is live in the write set
 // was written after the statement mark: an upsert may touch each key once.
 func (s *insertSelectStream) writtenByStatementLive(key string) bool {
-	if _, ok := s.mark.undo[key]; ok {
+	if s.mark.undo != nil && s.mark.undo.HasString(key) {
 		return true
 	}
 	w := &s.state.writes
@@ -749,7 +749,7 @@ func (s *insertSelectStream) duplicateKey(key string) error {
 // writtenByStatement reports whether key was first written, or overwritten,
 // after the statement mark. It runs only on the error path.
 func (s *insertSelectStream) writtenByStatement(key string) bool {
-	if _, ok := s.mark.undo[key]; ok {
+	if s.mark.undo != nil && s.mark.undo.HasString(key) {
 		return true
 	}
 	w := &s.state.writes

@@ -115,8 +115,10 @@ func (s *txTableMarkView) Lookup(key []byte) ([]byte, bool, bool) {
 	if !ok || at >= s.mark.orderLen {
 		return nil, false, false
 	}
-	if prev, overwritten := s.mark.undo[k]; overwritten {
-		m = prev
+	if s.mark.undo != nil {
+		if prev, overwritten := s.mark.undo.GetString(k); overwritten {
+			m = prev
+		}
 	}
 	if m.remove {
 		return nil, false, true
@@ -130,8 +132,10 @@ func (s *txTableMarkView) RangePresent(visit func(key, doc []byte) error) error 
 	}
 	for i := range s.mark.orderLen {
 		key, m := s.state.writes.at(i)
-		if prev, overwritten := s.mark.undo[key]; overwritten {
-			m = prev
+		if s.mark.undo != nil {
+			if prev, overwritten := s.mark.undo.GetString(key); overwritten {
+				m = prev
+			}
 		}
 		if m.remove {
 			continue
@@ -354,7 +358,7 @@ func (w *txTableAccess) Scan(ctx context.Context, span tableaccess.Span, push *t
 	if hasWrites {
 		depth := len(w.t.savepoints)
 		w.t.pushMark("")
-		mark = w.t.savepoints[depth].tables[state.name]
+		mark = w.t.savepoints[depth].tableMark(state.name)
 		defer func() {
 			if len(w.t.savepoints) > depth {
 				clear(w.t.savepoints[depth:])
@@ -573,13 +577,13 @@ func (w *txTableAccess) Touched(_ context.Context, since tableaccess.Mark, keys 
 		if since.At > uint64(len(w.t.savepoints)) {
 			return tableaccess.ErrMarkGone
 		}
-		mark = w.t.savepoints[since.At-1].tables[w.state.name]
+		mark = w.t.savepoints[since.At-1].tableMark(w.state.name)
 	}
 	for i, key := range keys {
 		at, written := w.state.writes.position(byteview.String(key))
 		touched[i] = written
 		if written && mark != nil && at < mark.orderLen {
-			_, touched[i] = mark.undo[byteview.String(key)]
+			touched[i] = mark.undo != nil && mark.undo.HasString(byteview.String(key))
 		}
 	}
 	return nil

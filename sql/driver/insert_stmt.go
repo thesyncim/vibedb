@@ -195,7 +195,7 @@ type insertedForeignKeys struct {
 func (*insertedForeignKeys) Changed(context.Context, *tableaccess.Changes) error { return nil }
 
 func (k *insertedForeignKeys) Done(ctx context.Context) error {
-	return k.t.checkParents(ctx, k.state, k.t.savepoints[k.mark].tables[k.state.name])
+	return k.t.checkParents(ctx, k.state, k.t.savepoints[k.mark].tableMark(k.state.name))
 }
 
 // insertedTriggers fires the AFTER triggers of an INSERT, and of the updates
