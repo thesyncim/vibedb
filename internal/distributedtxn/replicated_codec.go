@@ -458,31 +458,33 @@ func ManifestSegmentSequenceFollows(previous []byte, next ManifestSegmentSequenc
 	return nil
 }
 
-// OpenReplicatedManifestStart splits and validates the atomic VTCM plus its
-// maximally packed initial VTM1 sequence. Both views borrow the payload.
-func OpenReplicatedManifestStart(payload []byte) (
+// openReplicatedManifestStartRecord splits and validates VTCM plus its
+// initial VTM1 sequence while returning the already-decoded coordinator record
+// so callers do not decode and re-checksum the header twice.
+func openReplicatedManifestStartRecord(payload []byte) (
 	coordinator []byte,
+	record ManifestCoordinatorRecord,
 	segments ManifestSegmentSequence,
 	err error,
 ) {
 	if len(payload) <= ReplicatedManifestCoordinatorRecordBytes {
-		return nil, ManifestSegmentSequence{}, ErrCorrupt
+		return nil, ManifestCoordinatorRecord{}, ManifestSegmentSequence{}, ErrCorrupt
 	}
 	coordinatorEnd := ReplicatedManifestCoordinatorRecordBytes
 	coordinator = payload[:coordinatorEnd:coordinatorEnd]
 	segmentBytes := payload[coordinatorEnd:len(payload):len(payload)]
 	record, openErr := OpenManifestCoordinator(coordinator)
 	if openErr != nil {
-		return nil, ManifestSegmentSequence{}, ErrCorrupt
+		return nil, ManifestCoordinatorRecord{}, ManifestSegmentSequence{}, ErrCorrupt
 	}
 	segments, openErr = OpenManifestSegmentSequence(segmentBytes)
 	if openErr != nil || segments.FirstIndex() != 0 || segments.FirstTarget() != 0 {
-		return nil, ManifestSegmentSequence{}, ErrCorrupt
+		return nil, ManifestCoordinatorRecord{}, ManifestSegmentSequence{}, ErrCorrupt
 	}
 	descriptor := record.Manifest
 	if segments.TargetCount() > descriptor.TargetCount ||
 		segments.EncodedBytes() > descriptor.EncodedBytes {
-		return nil, ManifestSegmentSequence{}, ErrCorrupt
+		return nil, ManifestCoordinatorRecord{}, ManifestSegmentSequence{}, ErrCorrupt
 	}
 	if uint32(segments.Count()) == descriptor.SegmentCount {
 		got := ManifestDescriptor{
@@ -491,13 +493,24 @@ func OpenReplicatedManifestStart(payload []byte) (
 		}
 		got.Root = finishManifestRoot(segments.chain, got)
 		if got != descriptor {
-			return nil, ManifestSegmentSequence{}, ErrCorrupt
+			return nil, ManifestCoordinatorRecord{}, ManifestSegmentSequence{}, ErrCorrupt
 		}
 	} else if segments.TargetCount() >= descriptor.TargetCount ||
 		segments.EncodedBytes() >= descriptor.EncodedBytes {
-		return nil, ManifestSegmentSequence{}, ErrCorrupt
+		return nil, ManifestCoordinatorRecord{}, ManifestSegmentSequence{}, ErrCorrupt
 	}
-	return coordinator, segments, nil
+	return coordinator, record, segments, nil
+}
+
+// OpenReplicatedManifestStart splits and validates the atomic VTCM plus its
+// maximally packed initial VTM1 sequence. Both views borrow the payload.
+func OpenReplicatedManifestStart(payload []byte) (
+	coordinator []byte,
+	segments ManifestSegmentSequence,
+	err error,
+) {
+	coordinator, _, segments, err = openReplicatedManifestStartRecord(payload)
+	return coordinator, segments, err
 }
 
 // ReplicatedCoordinatorBindsTarget validates an inline or segmented
@@ -526,12 +539,11 @@ func ReplicatedCoordinatorBindsTarget(
 	if !equal4(payload[:4], manifestCoordinatorMagic) {
 		return false, false, ErrCorrupt
 	}
-	coordinator, segments, openErr := OpenReplicatedManifestStart(payload)
+	_, record, segments, openErr := openReplicatedManifestStartRecord(payload)
 	if openErr != nil {
 		return false, false, openErr
 	}
-	record, openErr := OpenManifestCoordinator(coordinator)
-	if openErr != nil || ordinal >= record.Manifest.TargetCount {
+	if ordinal >= record.Manifest.TargetCount {
 		return false, false, ErrCorrupt
 	}
 	iterator := segments.Iterator()
@@ -922,11 +934,7 @@ func validateReplicatedPayload(
 		}
 		return ValidateReplicatedCoordinatorAuthorityWitnesses(payload)
 	case ReplicatedPayloadManifestCoordinator:
-		coordinator, segments, err := OpenReplicatedManifestStart(payload)
-		if err != nil {
-			return ErrCorrupt
-		}
-		record, err := OpenManifestCoordinator(coordinator)
+		_, record, segments, err := openReplicatedManifestStartRecord(payload)
 		if err != nil || record.ID != id || record.State != CoordinatorStaging || record.Revision != 1 {
 			return ErrCorrupt
 		}
@@ -1380,9 +1388,9 @@ func inspectCanonicalManifestSegment(
 		return manifestSegmentSummary{}, false
 	}
 	cursor, end := manifestSegmentHeaderBytes, len(raw)-4
-	var distBufs, shardBufs [2][MaxShardIdentityBytes]byte
-	prevDistIdx, prevShardIdx := 0, 0
+	var distBuf, shardBuf [MaxShardIdentityBytes]byte
 	priorDistributionLength, priorShardLength := 0, 0
+	distASCII, shardASCII := false, false
 	for i := 0; i < count; i++ {
 		if end-cursor < manifestEntryFixedBytes {
 			return manifestSegmentSummary{}, false
@@ -1411,45 +1419,56 @@ func inspectCanonicalManifestSegment(
 			return manifestSegmentSummary{}, false
 		}
 		cursor += manifestEntryFixedBytes
-		sameDist := i != 0 && distributionSuffix == 0 && distributionPrefix == priorDistributionLength
-		curDistIdx := prevDistIdx
-		if !sameDist {
-			curDistIdx = prevDistIdx ^ 1
-			copy(distBufs[curDistIdx][:distributionPrefix], distBufs[prevDistIdx][:distributionPrefix])
-			copy(distBufs[curDistIdx][distributionPrefix:distributionLength], raw[cursor:cursor+distributionSuffix])
-		}
+		distSuffixBytes := raw[cursor : cursor+distributionSuffix]
 		cursor += distributionSuffix
-		curShardIdx := prevShardIdx ^ 1
-		copy(shardBufs[curShardIdx][:shardPrefix], shardBufs[prevShardIdx][:shardPrefix])
-		copy(shardBufs[curShardIdx][shardPrefix:shardLength], raw[cursor:cursor+shardSuffix])
+		shardSuffixBytes := raw[cursor : cursor+shardSuffix]
 		cursor += shardSuffix
-		currentDistribution := distBufs[curDistIdx][:distributionLength]
-		currentShard := shardBufs[curShardIdx][:shardLength]
-		priorDistributionView := distBufs[prevDistIdx][:priorDistributionLength]
-		priorShardView := shardBufs[prevShardIdx][:priorShardLength]
-		if (!sameDist && !utf8.Valid(currentDistribution)) || !utf8.Valid(currentShard) {
-			return manifestSegmentSummary{}, false
-		}
+		sameDist := i != 0 && distributionSuffix == 0 && distributionPrefix == priorDistributionLength
 		if i != 0 {
+			// Because the new identity shares buf[:prefix] verbatim with the
+			// prior identity, both lexicographic order and prefix maximality
+			// depend only on the boundary lengths and the first suffix byte.
 			if sameDist {
-				order, sp := compareAndCommonPrefix(priorShardView, currentShard)
-				if order >= 0 || shardPrefix != sp {
+				order, maximal := comparePrefixShared(shardBuf[:priorShardLength], shardPrefix, shardSuffixBytes)
+				if order >= 0 || !maximal {
 					return manifestSegmentSummary{}, false
 				}
 			} else {
-				order, dp := compareAndCommonPrefix(priorDistributionView, currentDistribution)
-				if order > 0 || distributionPrefix != dp {
+				order, maximal := comparePrefixShared(distBuf[:priorDistributionLength], distributionPrefix, distSuffixBytes)
+				if order > 0 || !maximal {
 					return manifestSegmentSummary{}, false
 				}
 				if order == 0 {
-					shardOrder, sp := compareAndCommonPrefix(priorShardView, currentShard)
-					if shardOrder >= 0 || shardPrefix != sp {
+					shardOrder, shardMax := comparePrefixShared(shardBuf[:priorShardLength], shardPrefix, shardSuffixBytes)
+					if shardOrder >= 0 || !shardMax {
 						return manifestSegmentSummary{}, false
 					}
-				} else if shardPrefix != commonPrefix(priorShardView, currentShard) {
+				} else if shardPrefix < priorShardLength && shardSuffix > 0 && shardBuf[shardPrefix] == shardSuffixBytes[0] {
 					return manifestSegmentSummary{}, false
 				}
 			}
+		}
+		if !sameDist {
+			copy(distBuf[distributionPrefix:distributionLength], distSuffixBytes)
+		}
+		copy(shardBuf[shardPrefix:shardLength], shardSuffixBytes)
+		currentDistribution := distBuf[:distributionLength]
+		currentShard := shardBuf[:shardLength]
+		if !sameDist {
+			if (distributionPrefix == 0 || distASCII) && isASCIIBytes(distSuffixBytes) {
+				distASCII = true
+			} else if !utf8.Valid(currentDistribution) {
+				return manifestSegmentSummary{}, false
+			} else {
+				distASCII = false
+			}
+		}
+		if (shardPrefix == 0 || shardASCII) && isASCIIBytes(shardSuffixBytes) {
+			shardASCII = true
+		} else if !utf8.Valid(currentShard) {
+			return manifestSegmentSummary{}, false
+		} else {
+			shardASCII = false
 		}
 		if i == 0 {
 			copy(summary.firstDistribution[:], currentDistribution)
@@ -1479,18 +1498,56 @@ func inspectCanonicalManifestSegment(
 				match.matched = current.MutationDigest == match.want.MutationDigest
 			}
 		}
-		prevDistIdx, prevShardIdx = curDistIdx, curShardIdx
 		priorDistributionLength, priorShardLength = distributionLength, shardLength
 	}
 	if cursor != end {
 		return manifestSegmentSummary{}, false
 	}
-	copy(summary.lastDistribution[:], distBufs[prevDistIdx][:priorDistributionLength])
-	copy(summary.lastShard[:], shardBufs[prevShardIdx][:priorShardLength])
+	copy(summary.lastDistribution[:], distBuf[:priorDistributionLength])
+	copy(summary.lastShard[:], shardBuf[:priorShardLength])
 	summary.lastDistributionLength = priorDistributionLength
 	summary.lastShardLength = priorShardLength
 	if computeDigest {
 		summary.digest = sha256.Sum256(raw)
 	}
 	return summary, true
+}
+
+// comparePrefixShared compares prior against (prior[:prefix] + suffix) in O(1)
+// and reports whether prefix is the maximal common prefix length.
+func comparePrefixShared(prior []byte, prefix int, suffix []byte) (order int, maximal bool) {
+	if prefix == len(prior) {
+		if len(suffix) == 0 {
+			return 0, true
+		}
+		return -1, true
+	}
+	if len(suffix) == 0 {
+		return 1, true
+	}
+	pb, sb := prior[prefix], suffix[0]
+	if pb < sb {
+		return -1, true
+	}
+	if pb > sb {
+		return 1, true
+	}
+	return 0, false
+}
+
+// isASCIIBytes reports whether every byte in b is < 0x80 using word-wide checks.
+func isASCIIBytes(b []byte) bool {
+	i := 0
+	for i+8 <= len(b) {
+		if binary.LittleEndian.Uint64(b[i:i+8])&0x8080808080808080 != 0 {
+			return false
+		}
+		i += 8
+	}
+	for ; i < len(b); i++ {
+		if b[i]&0x80 != 0 {
+			return false
+		}
+	}
+	return true
 }

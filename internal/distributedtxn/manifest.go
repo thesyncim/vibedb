@@ -526,6 +526,7 @@ func openManifestSegment(
 	cursor, end := manifestSegmentHeaderBytes, len(raw)-4
 	identityCursor := 0
 	var prior TransactionTargetRef
+	distASCII, shardASCII := false, false
 	for i := range targets {
 		if end-cursor < manifestEntryFixedBytes {
 			return ManifestPage{}, ErrCorrupt
@@ -554,43 +555,58 @@ func openManifestSegment(
 		if len(identities)-identityCursor < distLen+shardLen {
 			return ManifestPage{}, ErrTooLarge
 		}
+		distSuffixBytes := raw[cursor : cursor+distSuffix]
+		shardSuffixBytes := raw[cursor+distSuffix : cursor+distSuffix+shardSuffix]
+		cursor += distSuffix + shardSuffix
+		sameDist := i != 0 && distSuffix == 0 && distPrefix == len(prior.Distribution)
+		if i != 0 {
+			if sameDist {
+				order, maximal := comparePrefixShared(prior.Shard, shardPrefix, shardSuffixBytes)
+				if order >= 0 || !maximal {
+					return ManifestPage{}, ErrCorrupt
+				}
+			} else {
+				order, maximal := comparePrefixShared(prior.Distribution, distPrefix, distSuffixBytes)
+				if order > 0 || !maximal {
+					return ManifestPage{}, ErrCorrupt
+				}
+				if order == 0 {
+					shardOrder, shardMax := comparePrefixShared(prior.Shard, shardPrefix, shardSuffixBytes)
+					if shardOrder >= 0 || !shardMax {
+						return ManifestPage{}, ErrCorrupt
+					}
+				} else if shardPrefix < len(prior.Shard) && shardSuffix > 0 && prior.Shard[shardPrefix] == shardSuffixBytes[0] {
+					return ManifestPage{}, ErrCorrupt
+				}
+			}
+		}
 		distStart := identityCursor
 		shardStart := distStart + distLen
 		p.Distribution = identities[distStart:shardStart]
 		p.Shard = identities[shardStart : shardStart+shardLen]
 		copy(p.Distribution, prior.Distribution[:distPrefix])
-		copy(p.Distribution[distPrefix:], raw[cursor:cursor+distSuffix])
+		copy(p.Distribution[distPrefix:], distSuffixBytes)
 		copy(p.Shard, prior.Shard[:shardPrefix])
-		copy(p.Shard[shardPrefix:], raw[cursor+distSuffix:cursor+distSuffix+shardSuffix])
+		copy(p.Shard[shardPrefix:], shardSuffixBytes)
 		identityCursor += distLen + shardLen
-		cursor += distSuffix + shardSuffix
-		sameDist := i != 0 && distSuffix == 0 && distPrefix == len(prior.Distribution)
-		if !sameDist && !utf8.Valid(p.Distribution) {
-			return ManifestPage{}, ErrCorrupt
-		}
-		if !utf8.Valid(p.Shard) || validateManifestTargetFields(*p) != nil {
-			return ManifestPage{}, ErrCorrupt
-		}
-		if i != 0 {
-			if sameDist {
-				order, sp := compareAndCommonPrefix(prior.Shard, p.Shard)
-				if order >= 0 || shardPrefix != sp {
-					return ManifestPage{}, ErrCorrupt
-				}
+		if !sameDist {
+			if (distPrefix == 0 || distASCII) && isASCIIBytes(distSuffixBytes) {
+				distASCII = true
+			} else if !utf8.Valid(p.Distribution) {
+				return ManifestPage{}, ErrCorrupt
 			} else {
-				order, dp := compareAndCommonPrefix(prior.Distribution, p.Distribution)
-				if order > 0 || distPrefix != dp {
-					return ManifestPage{}, ErrCorrupt
-				}
-				if order == 0 {
-					shardOrder, sp := compareAndCommonPrefix(prior.Shard, p.Shard)
-					if shardOrder >= 0 || shardPrefix != sp {
-						return ManifestPage{}, ErrCorrupt
-					}
-				} else if shardPrefix != commonPrefix(prior.Shard, p.Shard) {
-					return ManifestPage{}, ErrCorrupt
-				}
+				distASCII = false
 			}
+		}
+		if (shardPrefix == 0 || shardASCII) && isASCIIBytes(shardSuffixBytes) {
+			shardASCII = true
+		} else if !utf8.Valid(p.Shard) {
+			return ManifestPage{}, ErrCorrupt
+		} else {
+			shardASCII = false
+		}
+		if validateManifestTargetFields(*p) != nil {
+			return ManifestPage{}, ErrCorrupt
 		}
 		prior = *p
 	}

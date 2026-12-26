@@ -583,13 +583,42 @@ type decisionShard struct {
 	_             cpu.CacheLinePad
 }
 
-// checksumCastagnoliNoEscape computes Castagnoli CRC32C without calling
-// hash/crc32.update (whose slice parameter escapes in Go's escape analysis).
+var castagnoliSlicing8 = makeCastagnoliSlicing8(castagnoli)
+
+func makeCastagnoliSlicing8(base *crc32.Table) [8][256]uint32 {
+	var t [8][256]uint32
+	t[0] = *base
+	for i := range 256 {
+		crc := t[0][i]
+		for k := 1; k < 8; k++ {
+			crc = t[0][byte(crc)] ^ (crc >> 8)
+			t[k][i] = crc
+		}
+	}
+	return t
+}
+
+// checksumCastagnoliNoEscape computes Castagnoli CRC32C using slicing-by-8
+// without calling hash/crc32.update (whose slice parameter escapes in Go's
+// escape analysis, breaking PutDecision's zero-alloc inline fast path).
 func checksumCastagnoliNoEscape(p []byte) uint32 {
-	tab := castagnoli
 	crc := ^uint32(0)
+	t := &castagnoliSlicing8
+	for len(p) >= 8 {
+		crc ^= binary.LittleEndian.Uint32(p[0:4])
+		hi := binary.LittleEndian.Uint32(p[4:8])
+		crc = t[7][byte(crc)] ^
+			t[6][byte(crc>>8)] ^
+			t[5][byte(crc>>16)] ^
+			t[4][byte(crc>>24)] ^
+			t[3][byte(hi)] ^
+			t[2][byte(hi>>8)] ^
+			t[1][byte(hi>>16)] ^
+			t[0][byte(hi>>24)]
+		p = p[8:]
+	}
 	for _, b := range p {
-		crc = tab[byte(crc)^b] ^ (crc >> 8)
+		crc = t[0][byte(crc)^b] ^ (crc >> 8)
 	}
 	return ^crc
 }

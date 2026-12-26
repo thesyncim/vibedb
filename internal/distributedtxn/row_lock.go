@@ -149,8 +149,8 @@ type lockLogEntry struct {
 }
 
 func (ws *txnWorkspace) findLock(g *txnGroupState, key []byte) int {
-	if g.lockMap != nil {
-		if idx, ok := g.lockMap[string(key)]; ok {
+	if g.lockMap.active() {
+		if idx, ok := g.lockMap.find(key, func(i int) []byte { return ws.slice(g.locks[i].key) }); ok && g.locks[idx].active {
 			return idx
 		}
 		return -1
@@ -161,6 +161,23 @@ func (ws *txnWorkspace) findLock(g *txnGroupState, key []byte) int {
 		}
 	}
 	return -1
+}
+
+func (ws *txnWorkspace) indexLock(g *txnGroupState, key []byte, lidx int) error {
+	if g.lockMap.active() {
+		return g.lockMap.insert(ws, key, lidx)
+	}
+	if len(g.locks) <= txnGroupLinearThreshold {
+		return nil
+	}
+	for j := range g.locks {
+		if g.locks[j].active {
+			if err := g.lockMap.insert(ws, ws.slice(g.locks[j].key), j); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // HasRowLocks reports whether this transaction currently holds any active row locks.
@@ -386,15 +403,9 @@ func (t *InteractiveTxn) AcquireRowLocks(
 		})
 		g.activeLocks++
 		t.lockKeys++
-		if g.lockMap != nil {
-			g.lockMap[string(key)] = lidx
-		} else if len(g.locks) > txnGroupLinearThreshold {
-			g.lockMap = make(map[string]int, len(g.locks)*2)
-			for j := range g.locks {
-				if g.locks[j].active {
-					g.lockMap[string(ws.slice(g.locks[j].key))] = j
-				}
-			}
+		if idxErr := ws.indexLock(g, key, lidx); idxErr != nil {
+			t.mu.Unlock()
+			return res, idxErr
 		}
 		ws.lockLog = append(ws.lockLog, lockLogEntry{
 			groupIdx: gidx,
@@ -456,8 +467,8 @@ func (t *InteractiveTxn) ReleaseRowLocksSince(ctx context.Context, sinceLockLogL
 			continue
 		}
 		toRelease = append(toRelease, bytes.Clone(kBytes))
-		if g.lockMap != nil {
-			delete(g.lockMap, string(kBytes))
+		if g.lockMap.active() {
+			_ = g.lockMap.remove(kBytes, entry.lockIdx)
 		}
 		g.locks[entry.lockIdx].active = false
 		g.activeLocks--
@@ -730,8 +741,8 @@ func (t *InteractiveTxn) undoLocksToLocked(targetLen int) []groupReleaseBatch {
 			batches = append(batches, groupReleaseBatch{groupID: g.groupID})
 		}
 		batches[bidx].keys = append(batches[bidx].keys, bytes.Clone(kBytes))
-		if g.lockMap != nil {
-			delete(g.lockMap, string(kBytes))
+		if g.lockMap.active() {
+			_ = g.lockMap.remove(kBytes, entry.lockIdx)
 		}
 		g.locks[entry.lockIdx].active = false
 		if entry.lockIdx == len(g.locks)-1 {

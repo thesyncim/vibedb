@@ -318,6 +318,10 @@ func OpenCoordinatorInto(src []byte, targets []TransactionTargetRef) (Coordinato
 		Targets:           targets,
 	}
 	copy(record.ID[:], src[32:48])
+	if record.ID.IsZero() || !record.State.valid() || record.Revision == 0 ||
+		record.CatalogGeneration == 0 {
+		return CoordinatorRecord{}, ErrCorrupt
+	}
 	cursor, end := coordinatorHeaderBytes, len(src)-4
 	for i := 0; i < count; i++ {
 		if end-cursor < coordinatorEntryBytes {
@@ -341,11 +345,21 @@ func OpenCoordinatorInto(src []byte, targets []TransactionTargetRef) (Coordinato
 		cursor += distributionLength
 		p.Shard = src[cursor : cursor+shardLength]
 		cursor += shardLength
+		if !p.State.valid() || p.RoutingVersion == 0 || p.AllocationGeneration == 0 ||
+			p.OwnershipEpoch == 0 || p.MutationDigest == (Digest{}) ||
+			(!isASCIIBytes(p.Distribution) && !utf8.Valid(p.Distribution)) ||
+			(!isASCIIBytes(p.Shard) && !utf8.Valid(p.Shard)) {
+			return CoordinatorRecord{}, ErrCorrupt
+		}
+		if i != 0 {
+			prior := &record.Targets[i-1]
+			order := compareBytes(prior.Distribution, p.Distribution)
+			if order > 0 || (order == 0 && compareBytes(prior.Shard, p.Shard) >= 0) {
+				return CoordinatorRecord{}, ErrCorrupt
+			}
+		}
 	}
 	if cursor != end {
-		return CoordinatorRecord{}, ErrCorrupt
-	}
-	if err := validateCoordinator(record); err != nil {
 		return CoordinatorRecord{}, ErrCorrupt
 	}
 	return record, nil
@@ -464,20 +478,36 @@ func OpenTargetInto(src []byte, scopes []IntentScope) (TargetRecord, error) {
 	cursor += distributionLen
 	record.CoordinatorShard = src[cursor : cursor+shardLen]
 	cursor += shardLen
-	if scopeCount != 0 {
-		record.IntentScopes = scopes[:scopeCount]
-		for i := range record.IntentScopes {
-			record.IntentScopes[i] = IntentScope{
-				Start: binary.LittleEndian.Uint32(src[cursor : cursor+4]),
-				End:   binary.LittleEndian.Uint32(src[cursor+4 : cursor+8]),
-			}
-			cursor += 8
-		}
-	}
-	record.Mutation = src[cursor : cursor+mutationLen]
-	if err := validateTarget(record); err != nil {
+	if record.ID.IsZero() || !record.State.valid() || record.Revision == 0 ||
+		record.RoutingVersion == 0 || record.AllocationGeneration == 0 ||
+		record.OwnershipEpoch == 0 || record.CoordinatorAllocation == 0 ||
+		record.CoordinatorRoutingVersion == 0 || record.CoordinatorOwnershipEpoch == 0 ||
+		record.MutationDigest == (Digest{}) || mutationLen == 0 ||
+		(!isASCIIBytes(record.CoordinatorDistribution) && !utf8.Valid(record.CoordinatorDistribution)) ||
+		(!isASCIIBytes(record.CoordinatorShard) && !utf8.Valid(record.CoordinatorShard)) {
 		return TargetRecord{}, ErrCorrupt
 	}
+	if scopeCount != 0 {
+		if record.BucketBits < 8 || record.BucketBits > 24 {
+			return TargetRecord{}, ErrCorrupt
+		}
+		limit := uint32(1) << record.BucketBits
+		record.IntentScopes = scopes[:scopeCount]
+		var prevEnd uint32
+		for i := range record.IntentScopes {
+			s := binary.LittleEndian.Uint32(src[cursor : cursor+4])
+			e := binary.LittleEndian.Uint32(src[cursor+4 : cursor+8])
+			if s >= e || e > limit || (i != 0 && prevEnd >= s) {
+				return TargetRecord{}, ErrCorrupt
+			}
+			record.IntentScopes[i] = IntentScope{Start: s, End: e}
+			prevEnd = e
+			cursor += 8
+		}
+	} else if record.BucketBits != 0 {
+		return TargetRecord{}, ErrCorrupt
+	}
+	record.Mutation = src[cursor : cursor+mutationLen]
 	return record, nil
 }
 
