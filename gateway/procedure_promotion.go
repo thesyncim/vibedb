@@ -5,14 +5,19 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"maps"
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
+
+type promotionRow struct {
+	name string
+	raw  []byte
+}
 
 // EncodePromotionRoutines freezes the exact RF3 payloads before fencing the
 // source. All participants and crash retries must propose identical bytes.
@@ -23,7 +28,7 @@ func EncodePromotionRoutines(jobID string, definitions driver.ImageProcedures, t
 	if len(jobID) != 64 {
 		return nil, ErrReplicatedCatalog
 	}
-	rows := make(map[string][]byte, len(definitions)+len(triggers))
+	rows := make([]promotionRow, 0, len(definitions)+len(triggers))
 	for name, spec := range definitions {
 		if name == "" || strings.ContainsRune(name, 0) || spec.Name != name || spec.Schema != "" || spec.ReturnType != "void" || strings.ToLower(name) != name {
 			return nil, ErrReplicatedCatalog
@@ -36,7 +41,7 @@ func EncodePromotionRoutines(jobID string, definitions driver.ImageProcedures, t
 		if len(raw) > maxReplicatedCatalogBytes-len(procedureID(name))-controlPlaneEnvelopeBaseBytes {
 			return nil, sqlStateError{"54000", "procedure exceeds replicated catalog row limit"}
 		}
-		rows[name] = raw
+		rows = append(rows, promotionRow{name: name, raw: raw})
 	}
 	for name, body := range triggers {
 		if name == "" || strings.ContainsRune(name, 0) || strings.ToLower(name) != name {
@@ -54,21 +59,24 @@ func EncodePromotionRoutines(jobID string, definitions driver.ImageProcedures, t
 		if len(raw) > maxReplicatedCatalogBytes-len(procedureID(key))-controlPlaneEnvelopeBaseBytes {
 			return nil, sqlStateError{"54000", "trigger function exceeds replicated catalog row limit"}
 		}
-		rows[key] = raw
+		rows = append(rows, promotionRow{name: key, raw: raw})
 	}
 	// Promotion witnesses hash the exact object bytes, including key order.
+	slices.SortFunc(rows, func(a, b promotionRow) int {
+		return strings.Compare(a.name, b.name)
+	})
 	out := []byte{'{'}
-	for i, name := range slices.Sorted(maps.Keys(rows)) {
+	for i := range rows {
 		if i != 0 {
 			out = append(out, ',')
 		}
-		key, err := vibejson.Marshal(&name)
+		key, err := vibejson.Marshal(&rows[i].name)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, key...)
 		out = append(out, ':')
-		out = append(out, rows[name]...)
+		out = append(out, rows[i].raw...)
 	}
 	return append(out, '}'), nil
 }
@@ -99,21 +107,25 @@ func (a *ReplicatedCatalogAuthority) RegisterPromotionRoutines(ctx context.Conte
 	if done, err := complete(); err != nil || done {
 		return err
 	}
-	rows := make(map[string][]byte)
+	var seen bytemap.Table[uint32]
+	var rows []promotionRow
 	if err := vibejson.EachObject(raw, func(name string, value vibejson.RawValue) error {
-		if _, exists := rows[name]; exists {
+		if _, exists := seen.PutString(name, uint32(len(rows))); exists {
 			return ErrReplicatedCatalog
 		}
-		rows[name] = value.Src
+		rows = append(rows, promotionRow{name: name, raw: value.Src})
 		return nil
 	}); err != nil || len(rows) == 0 {
 		return ErrReplicatedCatalog
 	}
-	names := slices.Sorted(maps.Keys(rows))
-	for _, name := range names {
+	slices.SortFunc(rows, func(a, b promotionRow) int {
+		return strings.Compare(a.name, b.name)
+	})
+	for i := range rows {
+		name, payload := rows[i].name, rows[i].raw
 		if fn, ok := strings.CutPrefix(name, triggerStorePrefix); ok {
 			var rec triggerFunctionRecord
-			if fn == "" || vibejson.Unmarshal(rows[name], &rec) != nil || rec.Version != 1 || rec.Mutation == [16]byte{} || rec.Name != fn {
+			if fn == "" || vibejson.Unmarshal(payload, &rec) != nil || rec.Version != 1 || rec.Mutation == [16]byte{} || rec.Name != fn {
 				return ErrReplicatedCatalog
 			}
 			if _, err := sqlfunc.CompileTrigger(rec.Body); err != nil {
@@ -121,7 +133,7 @@ func (a *ReplicatedCatalogAuthority) RegisterPromotionRoutines(ctx context.Conte
 			}
 			continue
 		}
-		spec, err := decodeProcedure(name, rows[name])
+		spec, err := decodeProcedure(name, payload)
 		if err != nil || spec == nil {
 			return ErrReplicatedCatalog
 		}
@@ -129,8 +141,8 @@ func (a *ReplicatedCatalogAuthority) RegisterPromotionRoutines(ctx context.Conte
 			return err
 		}
 	}
-	for _, name := range names {
-		ok, err := a.SwapProcedure(ctx, name, nil, rows[name])
+	for i := range rows {
+		ok, err := a.SwapProcedure(ctx, rows[i].name, nil, rows[i].raw)
 		if err != nil {
 			return err
 		}

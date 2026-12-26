@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
@@ -22,7 +23,7 @@ const maxClusterCatalogPropertyGraphs = 256
 type catalogPropertyGraphs struct {
 	installed []persistedCatalogPropertyGraph // sorted by Name
 	defs      []driver.SessionGraphDefinition // aligned with installed
-	byName    map[string]int                  // populated only when len > 8
+	byName    *bytemap.Table[uint32]          // populated only when len > 8
 }
 
 // cachedPropertyGraphPlans holds immutable pre-planned liveGraphPlans for one
@@ -75,9 +76,9 @@ func newCatalogPropertyGraphs(installed []persistedCatalogPropertyGraph) (*catal
 	}
 	copied := make([]persistedCatalogPropertyGraph, len(installed))
 	defs := make([]driver.SessionGraphDefinition, len(installed))
-	var byName map[string]int
+	var byName *bytemap.Table[uint32]
 	if len(installed) > 8 {
-		byName = make(map[string]int, len(installed))
+		byName = bytemap.NewTable[uint32](len(installed))
 	}
 	for i, rec := range installed {
 		if rec.Name == "" || (i > 0 && installed[i-1].Name >= rec.Name) {
@@ -96,7 +97,7 @@ func newCatalogPropertyGraphs(installed []persistedCatalogPropertyGraph) (*catal
 		copied[i] = rec
 		defs[i] = def
 		if byName != nil {
-			byName[rec.Name] = i
+			byName.PutString(rec.Name, uint32(i))
 		}
 	}
 	return &catalogPropertyGraphs{installed: copied, defs: defs, byName: byName}, nil
@@ -109,8 +110,8 @@ func (g *catalogPropertyGraphs) lookupIndex(name string) (int, bool) {
 		return -1, false
 	}
 	if g.byName != nil {
-		idx, ok := g.byName[name]
-		return idx, ok
+		idx, ok := g.byName.GetString(name)
+		return int(idx), ok
 	}
 	for i := range g.installed {
 		if g.installed[i].Name == name {
