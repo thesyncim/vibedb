@@ -25,10 +25,14 @@ const (
 	directWriteWaitFastSync     = 45 * time.Microsecond
 	directWriteQuietGapFastSync = 10 * time.Microsecond
 
-	// On F_FULLFSYNC (~3-5ms barriers), sleep in 20µs slices up to 450µs so
-	// every returning peer joins a single device barrier.
-	directWriteHoldFull = 500 * time.Microsecond
-	directWriteWaitFull = 450 * time.Microsecond
+	// On F_FULLFSYNC (~3-5ms barriers), sleep in 20µs slices with an adaptive
+	// quiet gap so every returning peer joins a single device barrier even
+	// under scheduler jitter without stalling smaller steady-state waves or
+	// idle tails. When peak peers arrive early, awaitDirectWriteWave returns
+	// immediately.
+	directWriteHoldFull     = 2000 * time.Microsecond
+	directWriteWaitFull     = 2000 * time.Microsecond
+	directWriteQuietGapFull = 750 * time.Microsecond
 )
 
 type directWriteKind uint8
@@ -134,21 +138,15 @@ type directWriteCombiner struct {
 	queue         []*directWriteReq
 }
 
-func directWriteHoldForSync() time.Duration {
-	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
-		return directWriteHoldFull
-	}
-	return directWriteHoldFastSync
-}
-
 func (dc *directWriteCombiner) shouldQueue(t *table) bool {
 	if st := dc.leaderState.Load(); st != 0 {
 		if st < 0 || time.Now().UnixNano() < st {
 			return true
 		}
-		dc.leaderState.CompareAndSwap(st, 0)
-		dc.lastBatchSize.Store(0)
-		dc.peakBatch.Store(0)
+		if dc.leaderState.CompareAndSwap(st, 0) {
+			dc.lastBatchSize.Store(0)
+			dc.peakBatch.Store(0)
+		}
 	}
 	if dc.queueLen.Load() > 0 {
 		return true
@@ -164,13 +162,24 @@ func awaitDirectWriteWave(queueLen *atomic.Int32, target int) {
 		return
 	}
 	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
-		deadline := time.Now().Add(directWriteWaitFull)
+		now := time.Now()
+		deadline := now.Add(directWriteWaitFull)
+		lastGrow := now
+		lastLen := queueLen.Load()
 		for spin := 0; ; spin++ {
-			if int(queueLen.Load()) >= target {
+			cur := queueLen.Load()
+			if int(cur) >= target {
 				return
 			}
-			remaining := time.Until(deadline)
+			now = time.Now()
+			remaining := deadline.Sub(now)
 			if remaining <= 0 {
+				return
+			}
+			if cur > lastLen {
+				lastLen = cur
+				lastGrow = now
+			} else if now.Sub(lastGrow) >= directWriteQuietGapFull {
 				return
 			}
 			if spin < 32 || remaining <= 20*time.Microsecond {
@@ -378,10 +387,98 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 		d.mu.Unlock()
 	}
 
-	// Hand off leadership to the next queued wave before waiting on fsync so
-	// wave N+1 can prepare + pwrite while wave N's barrier is in flight.
+	// On fast sync (~22µs), hand off leadership before waiting on fsync so
+	// wave N+1 overlaps prepare + pwrite with wave N's barrier.
+	// On F_FULLFSYNC (~3-5ms), wait for ack.Wait() and wake followers BEFORE
+	// releasing leadership or starting the hold timer so 16 concurrent writers
+	// never split into two out-of-phase 8-writer barriers.
+	fullSync := pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough
+	if !fullSync {
+		var nextLeader *directWriteReq
+		dc.mu.Lock()
+		updateDirectWriteBatchStats(dc, n)
+		if len(dc.queue) > 0 {
+			nextLeader = popDirectWriteLeaderLocked(dc)
+		} else {
+			dc.running = false
+			if n >= 2 {
+				dc.leaderState.Store(time.Now().Add(directWriteHoldFastSync).UnixNano())
+			} else {
+				dc.leaderState.Store(0)
+			}
+		}
+		dc.mu.Unlock()
+
+		if nextLeader != nil {
+			nextLeader.signal()
+		}
+
+		// ZERO durability compromise: wait for fsync covering the entire wave
+		// BEFORE signaling any follower or returning self.
+		ackErr := ack.Wait()
+		for i := 1; i < n; i++ {
+			r := local[i]
+			if ackErr != nil && r.err == nil && !r.retry {
+				r.err = ackErr
+			}
+			r.signal()
+		}
+		if ackErr != nil && self.err == nil && !self.retry {
+			self.err = ackErr
+		}
+		return
+	}
+
+	// ZERO durability compromise: wait for F_FULLFSYNC covering the entire wave
+	// BEFORE signaling any follower, returning self, or promoting wave N+1.
+	ackErr := ack.Wait()
+	for i := 1; i < n; i++ {
+		r := local[i]
+		if ackErr != nil && r.err == nil && !r.retry {
+			r.err = ackErr
+		}
+		r.signal()
+	}
+	if ackErr != nil && self.err == nil && !self.retry {
+		self.err = ackErr
+	}
+
 	var nextLeader *directWriteReq
 	dc.mu.Lock()
+	if n >= 2 {
+		updateDirectWriteBatchStats(dc, n)
+	} else if qn := int32(len(dc.queue)); qn > 0 {
+		// Do not collapse batch hints when queued peers already arrived while
+		// this wave's F_FULLFSYNC was in flight.
+		if dc.lastBatchSize.Load() < qn+1 {
+			dc.lastBatchSize.Store(qn + 1)
+		}
+		if dc.peakBatch.Load() < qn+1 {
+			dc.peakBatch.Store(qn + 1)
+		}
+	} else {
+		dc.lastBatchSize.Store(0)
+		dc.peakBatch.Store(0)
+		dc.smallStreak = 0
+	}
+	if len(dc.queue) > 0 {
+		nextLeader = popDirectWriteLeaderLocked(dc)
+	} else {
+		dc.running = false
+		if n >= 2 {
+			dc.leaderState.Store(time.Now().Add(directWriteHoldFull).UnixNano())
+		} else {
+			dc.leaderState.Store(0)
+		}
+	}
+	dc.mu.Unlock()
+
+	if nextLeader != nil {
+		nextLeader.signal()
+	}
+}
+
+func updateDirectWriteBatchStats(dc *directWriteCombiner, n int) {
 	if n >= 2 {
 		dc.lastBatchSize.Store(int32(n))
 		peak := int(dc.peakBatch.Load())
@@ -400,43 +497,19 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 		dc.peakBatch.Store(0)
 		dc.smallStreak = 0
 	}
-	if len(dc.queue) > 0 {
-		nextLeader = dc.queue[0]
-		rem := len(dc.queue) - 1
-		if rem > 0 {
-			copy(dc.queue, dc.queue[1:])
-		}
-		dc.queue[rem] = nil
-		dc.queue = dc.queue[:rem]
-		dc.queueLen.Store(int32(rem))
-		nextLeader.promoted = true
-	} else {
-		dc.running = false
-		if n >= 2 {
-			dc.leaderState.Store(time.Now().Add(directWriteHoldForSync()).UnixNano())
-		} else {
-			dc.leaderState.Store(0)
-		}
-	}
-	dc.mu.Unlock()
+}
 
-	if nextLeader != nil {
-		nextLeader.signal()
+func popDirectWriteLeaderLocked(dc *directWriteCombiner) *directWriteReq {
+	nextLeader := dc.queue[0]
+	rem := len(dc.queue) - 1
+	if rem > 0 {
+		copy(dc.queue, dc.queue[1:])
 	}
-
-	// ZERO durability compromise: wait for fsync/F_FULLFSYNC covering the
-	// entire wave BEFORE signaling any follower or returning self.
-	ackErr := ack.Wait()
-	for i := 1; i < n; i++ {
-		r := local[i]
-		if ackErr != nil && r.err == nil && !r.retry {
-			r.err = ackErr
-		}
-		r.signal()
-	}
-	if ackErr != nil && self.err == nil && !self.retry {
-		self.err = ackErr
-	}
+	dc.queue[rem] = nil
+	dc.queue = dc.queue[:rem]
+	dc.queueLen.Store(int32(rem))
+	nextLeader.promoted = true
+	return nextLeader
 }
 
 func (d *database) applySingleDirectWriteLocked(t *table, r *directWriteReq) bool {

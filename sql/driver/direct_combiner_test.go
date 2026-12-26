@@ -8,8 +8,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pageio"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 func TestDirectWriteCombinerConcurrentInsertUpdateAndReopen(t *testing.T) {
@@ -233,5 +236,315 @@ func TestDirectWriteCombinerConcurrentInsertUpdateAndReopen(t *testing.T) {
 				t.Fatalf("reopened FTS COUNT(*) = (%d, %v), want %d", gotFTS, ok, wantCount)
 			}
 		})
+	}
+}
+
+func TestDirectWriteCombinerBatchStats(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping sync batch stats in short mode")
+	}
+	for _, tc := range []struct {
+		name   string
+		method pageio.WALSyncMethod
+		per    int
+		rtt    time.Duration
+	}{
+		{"fsync_rtt0", pageio.WALSyncFsync, 40, 0},
+		{"fsync_rtt100us", pageio.WALSyncFsync, 40, 100 * time.Microsecond},
+		{"full_rtt0", pageio.WALSyncFsyncWritethrough, 15, 0},
+		{"full_rtt200us", pageio.WALSyncFsyncWritethrough, 15, 200 * time.Microsecond},
+		{"full_rtt500us", pageio.WALSyncFsyncWritethrough, 15, 500 * time.Microsecond},
+		{"full_rtt800us", pageio.WALSyncFsyncWritethrough, 15, 800 * time.Microsecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := pageio.EffectiveWALSyncMethod()
+			if err := pageio.SetDefaultWALSyncMethod(tc.method); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+			path := filepath.Join(t.TempDir(), "catalog.db")
+			db, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			ctx := context.Background()
+			const conns = 16
+			sessions := make([]*Session, conns)
+			preps := make([]*Prepared, conns)
+			for i := range conns {
+				sessions[i], err = db.NewSession(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer sessions[i].Close()
+			}
+			for _, q := range []string{
+				`CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, body TEXT NOT NULL, tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', body)) STORED)`,
+				`CREATE INDEX items_grp_idx ON items (grp)`,
+				`CREATE INDEX items_tsv_gin ON items USING gin (tsv)`,
+			} {
+				if _, err := sessions[0].Exec(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for id := 1; id <= conns; id++ {
+				q := fmt.Sprintf("INSERT INTO items (id, grp, val, body) VALUES (%d, %d, 0, 'consensus raft leader')", id, (id%8)+1)
+				if _, ok, err := sessions[0].TryExecSimpleInsert(ctx, q); !ok || err != nil {
+					t.Fatalf("seed id=%d: (%v, %v)", id, ok, err)
+				}
+			}
+			for i := range conns {
+				preps[i], err = sessions[i].Prepare(ctx, "UPDATE items SET val = val + 1 WHERE id = $1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer preps[i].Close()
+			}
+
+			col := db.connector.db.tables["items"].collection
+			measure := func(label string, fn func(w, i int) (bool, error)) {
+				before := col.Stats()
+				var fallbacks atomic.Int64
+				var wg sync.WaitGroup
+				start := make(chan struct{})
+				t0 := time.Now()
+				for w := range conns {
+					wg.Add(1)
+					go func(w int) {
+						defer wg.Done()
+						<-start
+						for i := range tc.per {
+							if tc.rtt > 0 {
+								time.Sleep(tc.rtt + time.Duration(w%4)*50*time.Microsecond)
+							}
+							fb, err := fn(w, i)
+							if err != nil {
+								t.Errorf("%s w=%d i=%d: %v", label, w, i, err)
+								return
+							}
+							if fb {
+								fallbacks.Add(1)
+							}
+						}
+					}(w)
+				}
+				close(start)
+				wg.Wait()
+				elapsed := time.Since(t0)
+				after := col.Stats()
+				ops := conns * tc.per
+				syncs := (after.JournalSyncs + after.JournalStrictSyncs) - (before.JournalSyncs + before.JournalStrictSyncs)
+				opsPerSync := float64(ops)
+				if syncs > 0 {
+					opsPerSync = float64(ops) / float64(syncs)
+				}
+				t.Logf("%s: ops=%d syncs=%d ops/sync=%.2f fallbacks=%d largest=%d rate=%.1f ops/s elapsed=%s",
+					label, ops, syncs, opsPerSync, fallbacks.Load(), after.JournalLargestGroup, float64(ops)/elapsed.Seconds(), elapsed.Round(time.Millisecond))
+			}
+
+			measure("UPDATE", func(w, i int) (bool, error) {
+				aff, ok, err := preps[w].ExecDirectPGv3Int64(ctx, [2]int64{int64(w + 1), 0}, 1)
+				if err != nil {
+					return false, err
+				}
+				if !ok {
+					// Fast path declined (e.g. leaf/overlay maintenance); fall back as pgwire does.
+					if _, eerr := preps[w].Exec(ctx, []any{int64(w + 1)}); eerr != nil {
+						return true, eerr
+					}
+					return true, nil
+				}
+				if aff != 1 {
+					return false, fmt.Errorf("aff=%d, want 1", aff)
+				}
+				return false, nil
+			})
+			measure("INSERT", func(w, i int) (bool, error) {
+				id := 1000 + w*tc.per + i
+				q := fmt.Sprintf("INSERT INTO items (id, grp, val, body) VALUES (%d, %d, %d, 'consensus raft leader')", id, (id%8)+1, i)
+				rows, ok, err := sessions[w].TryExecSimpleInsert(ctx, q)
+				if err != nil {
+					return false, err
+				}
+				if !ok {
+					if _, eerr := sessions[w].Exec(ctx, q); eerr != nil {
+						return true, eerr
+					}
+					return true, nil
+				}
+				if rows != 1 {
+					return false, fmt.Errorf("rows=%d, want 1", rows)
+				}
+				return false, nil
+			})
+		})
+	}
+}
+
+func TestDirectWriteCombinerSameKeyWaveAndCancellation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "catalog.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	s0, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s0.Close()
+	for _, q := range []string{
+		`CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, body TEXT NOT NULL)`,
+		`INSERT INTO items (id, grp, val, body) VALUES (1, 1, 0, 'seed')`,
+	} {
+		if _, err := s0.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Ensure catalog metadata fence is settled before invoking runDirectWriteLeader directly.
+	d := db.connector.db
+	d.mu.Lock()
+	_ = d.settleCatalogLocked()
+	d.mu.Unlock()
+
+	// Same-key INSERT + UPDATE wave submitted directly to the combiner queue in
+	// strict FIFO order: INSERT(id=42, val=10) -> UPDATE(+5) -> UPDATE(+7) -> dup INSERT(id=42) -> UPDATE(+3).
+	tbl := d.tables["items"]
+	epoch := d.layoutEpoch.Load()
+	var keyBuf [16]byte
+	key := orderedkey.AppendInt64Ascending(keyBuf[:0], 42)
+	doc := []byte(`{"id":42,"grp":1,"val":10,"body":"ok"}`)
+	typed := []durable.ExactTypedColumn{
+		{Name: "id", Kind: durable.ExactTypedInt64, I64: 42},
+		{Name: "grp", Kind: durable.ExactTypedInt64, I64: 1},
+		{Name: "val", Kind: durable.ExactTypedInt64, I64: 10},
+		{Name: "body", Kind: durable.ExactTypedText, Text: "ok"},
+	}
+
+	mkInsert := func(val int64) *directWriteReq {
+		r := directWriteReqPool.Get().(*directWriteReq)
+		r.kind = directWriteInsert
+		r.tableName = "items"
+		r.epoch = epoch
+		r.key = key
+		r.doc = doc
+		r.typedCols = typed
+		return r
+	}
+	mkUpdate := func(delta int64) *directWriteReq {
+		r := directWriteReqPool.Get().(*directWriteReq)
+		r.kind = directWriteUpdate
+		r.tableName = "items"
+		r.epoch = epoch
+		r.key = key
+		r.fieldKey = []byte(`"val":`)
+		r.op = durable.FieldDeltaAddInt64
+		r.operand = delta
+		return r
+	}
+
+	dc := &tbl.directCombiner
+	dc.mu.Lock()
+	dc.running = true
+	dc.leaderState.Store(-1)
+	r0 := mkInsert(10)
+	r1 := mkUpdate(5)
+	r2 := mkUpdate(7)
+	r3 := mkInsert(99) // duplicate PK mid-wave; must fail without aborting siblings
+	r4 := mkUpdate(3)
+	dc.queue = append(dc.queue, r1, r2, r3, r4)
+	dc.queueLen.Store(int32(len(dc.queue)))
+	dc.mu.Unlock()
+
+	d.mu.RLock()
+	d.runDirectWriteLeader(tbl, dc, r0)
+
+	for _, tc := range []struct {
+		name    string
+		r       *directWriteReq
+		wantErr error
+		wantUpd bool
+	}{
+		{"insert", r0, nil, false},
+		{"upd5", r1, nil, true},
+		{"upd7", r2, nil, true},
+		{"dup_insert", r3, ErrDuplicatePrimaryKey, false},
+		{"upd3", r4, nil, true},
+	} {
+		if tc.r != r0 {
+			<-tc.r.done
+		}
+		if !tc.r.handled {
+			t.Fatalf("%s: handled=false", tc.name)
+		}
+		if tc.wantErr != nil {
+			if !errors.Is(tc.r.err, tc.wantErr) {
+				t.Fatalf("%s: err=%v, want %v", tc.name, tc.r.err, tc.wantErr)
+			}
+		} else if tc.r.err != nil {
+			t.Fatalf("%s: unexpected err=%v", tc.name, tc.r.err)
+		}
+		if tc.wantUpd && !tc.r.updated {
+			t.Fatalf("%s: updated=false", tc.name)
+		}
+		tc.r.reset()
+		directWriteReqPool.Put(tc.r)
+	}
+
+	// Verify final row value is strictly 10 + 5 + 7 + 3 = 25.
+	rows, err := s0.Query(ctx, "SELECT val FROM items WHERE id = 42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() {
+		_ = rows.Close()
+		t.Fatal("missing id=42")
+	}
+	gotVal, ok := rows.Cell(0).Int64()
+	_ = rows.Close()
+	if !ok || gotVal != 25 {
+		t.Fatalf("id=42 val = (%d, %v), want 25", gotVal, ok)
+	}
+
+	// Verify concurrent writers with mixed context cancellations never deadlock
+	// or corrupt state.
+	const conns = 8
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for w := range conns {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			s, err := db.NewSession(ctx)
+			if err != nil {
+				t.Errorf("new session %d: %v", w, err)
+				return
+			}
+			defer s.Close()
+			prep, err := s.Prepare(ctx, "UPDATE items SET val = val + 1 WHERE id = $1")
+			if err != nil {
+				t.Errorf("prepare %d: %v", w, err)
+				return
+			}
+			defer prep.Close()
+			<-start
+			for i := range 25 {
+				cctx, cancel := context.WithCancel(ctx)
+				if i%3 == 0 {
+					cancel()
+				}
+				_, _, _ = prep.ExecDirectPGv3Int64(cctx, [2]int64{42, 0}, 1)
+				cancel()
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+	// Ensure table remains writable after cancellation storm.
+	if rows, ok, err := s0.TryExecSimpleInsert(ctx, "INSERT INTO items (id, grp, val, body) VALUES (999, 1, 1, 'after')"); !ok || err != nil || rows != 1 {
+		t.Fatalf("post-cancel insert = (%d, %v, %v)", rows, ok, err)
 	}
 }
