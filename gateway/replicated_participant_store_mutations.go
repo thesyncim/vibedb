@@ -82,7 +82,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	intents []distributedtxn.WriteIntent,
 	readKeys [][]byte,
 	txnReads *txnReadLog,
-	preImages map[string]replicatedPreImage,
+	preImages *replicatedPreImages,
 ) ([]replication.RelationMutationBatch, []distributedtxn.IntentScope, uint8, targetMutationBuildMeta, error) {
 	if err := txnReads.err(); err != nil {
 		return nil, nil, 0, targetMutationBuildMeta{}, err

@@ -3,6 +3,7 @@ package gateway
 import (
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/sql/driver"
 )
@@ -14,12 +15,29 @@ func virtualPGCatalogDeps(tree *sqlast.SelectStmt) ([]string, bool) {
 	if tree == nil {
 		return nil, false
 	}
-	var cteNames map[string]struct{}
+	var cteNames bytemap.Set
+	var lowerBuf [128]byte
+	inlineCTEs := false
 	if tree.With != nil && len(tree.With.CTEs) != 0 {
-		cteNames = make(map[string]struct{}, len(tree.With.CTEs))
-		for _, cte := range tree.With.CTEs {
-			cteNames[strings.ToLower(cte.Name)] = struct{}{}
+		if len(tree.With.CTEs) <= 16 {
+			inlineCTEs = true
+		} else {
+			cteNames.Reserve(len(tree.With.CTEs))
+			for _, cte := range tree.With.CTEs {
+				cteNames.Add(appendLowerIdent(lowerBuf[:0], cte.Name))
+			}
 		}
+	}
+	isCTE := func(name string) bool {
+		if inlineCTEs {
+			for i := range tree.With.CTEs {
+				if tree.With.CTEs[i].Name == name || strings.EqualFold(tree.With.CTEs[i].Name, name) {
+					return true
+				}
+			}
+			return false
+		}
+		return cteNames.Len() > 0 && cteNames.Has(appendLowerIdent(lowerBuf[:0], name))
 	}
 	var deps []string
 	allVirtual := true
@@ -80,7 +98,7 @@ func virtualPGCatalogDeps(tree *sqlast.SelectStmt) ([]string, bool) {
 			rel := &s.From[i]
 			switch rel.Kind {
 			case sqlast.RelationTable:
-				if _, isCTE := cteNames[strings.ToLower(rel.Name)]; isCTE {
+				if isCTE(rel.Name) {
 					continue
 				}
 				if !driver.IsVirtualPGCatalogTable(rel.Name) {
@@ -116,25 +134,22 @@ func filterGlobalIndexShadowProfiles(snapshot *Snapshot, profiles []ReplicatedTa
 	if snapshot == nil || len(profiles) == 0 {
 		return profiles
 	}
-	var shadow map[string]struct{}
+	var shadow bytemap.Set
 	for _, p := range profiles {
 		indexes := snapshot.Indexes(p.Table)
 		for ordinal := 0; ordinal < indexes.Len(); ordinal++ {
 			idx, ok := indexes.At(ordinal)
 			if ok && idx.Global() && idx.Relation != "" {
-				if shadow == nil {
-					shadow = make(map[string]struct{}, 4)
-				}
-				shadow[idx.Relation] = struct{}{}
+				shadow.AddString(idx.Relation)
 			}
 		}
 	}
-	if len(shadow) == 0 {
+	if shadow.Len() == 0 {
 		return profiles
 	}
-	filtered := make([]ReplicatedTableProfile, 0, len(profiles)-len(shadow))
+	filtered := make([]ReplicatedTableProfile, 0, max(len(profiles)-shadow.Len(), 0))
 	for _, p := range profiles {
-		if _, isShadow := shadow[p.Table]; isShadow {
+		if shadow.HasString(p.Table) {
 			continue
 		}
 		filtered = append(filtered, p)

@@ -754,7 +754,7 @@ func (s *ReplicatedShardParticipantStore) buildGlobalIndexTargetMutation(
 	intent distributedtxn.WriteIntent,
 	obs observedKeySnapshot,
 	hasObs bool,
-	preImages map[string]replicatedPreImage,
+	preImages *replicatedPreImages,
 ) (replication.RelationID, replication.Mutation, uint32, uint8, bool, error) {
 	idxMeta, profile, spec, entryKey, err := s.resolveGlobalIndexRelation(snap, intent.Key)
 	if err != nil {
@@ -770,7 +770,7 @@ func (s *ReplicatedShardParticipantStore) buildGlobalIndexTargetMutation(
 		return 0, replication.Mutation{}, 0, 0, false, ErrReplicatedTransaction
 	}
 
-	pre, hasPre := preImages[byteview.String(intent.Key)]
+	pre, hasPre := preImages.get(intent.Key)
 
 	var (
 		mut           replication.Mutation

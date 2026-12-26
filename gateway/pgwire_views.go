@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"slices"
 	"strings"
@@ -552,13 +551,13 @@ func (r *distributedViewRegistry) dropDependentOrdinaryViews(ctx context.Context
 
 // applyCatalog installs the views a newer catalog head lists: set replaces
 // or adds, dropped removes.
-func (r *distributedViewRegistry) applyCatalog(set map[string]driver.ViewInfo, dropped map[string][sha256.Size]byte) {
+func (r *distributedViewRegistry) applyCatalog(set []driver.ViewInfo, dropped []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, info := range set {
-		r.views.set(cloneViewInfo(info))
+	for i := range set {
+		r.views.set(cloneViewInfo(set[i]))
 	}
-	for name := range dropped {
+	for _, name := range dropped {
 		r.views.delete(name)
 	}
 	r.generation++

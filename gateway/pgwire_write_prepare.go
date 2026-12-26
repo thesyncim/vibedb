@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -591,16 +593,28 @@ func collectDistributedWritePhysicalTables(parsed *sqlast.Statement) []string {
 	if parsed == nil {
 		return nil
 	}
-	seen := make(map[string]struct{}, 4)
+	var seen *bytemap.Set
 	var tables []string
 	add := func(name string) {
 		if name == "" {
 			return
 		}
-		if _, ok := seen[name]; ok {
+		if seen == nil {
+			if slices.Contains(tables, name) {
+				return
+			}
+			if len(tables) < 16 {
+				tables = append(tables, name)
+				return
+			}
+			seen = bytemap.NewSet(len(tables) + 4)
+			for _, t := range tables {
+				seen.AddString(t)
+			}
+		}
+		if !seen.AddString(name) {
 			return
 		}
-		seen[name] = struct{}{}
 		tables = append(tables, name)
 	}
 	add(parsed.Table())

@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/rowkey"
 	"github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
@@ -27,6 +28,32 @@ type clusterForeignKeys struct {
 	keys    []*clusterForeignKey
 	batch   tableaccess.RowBatch
 	parents requiredParentsScratch
+	asked   fkHasParentScratch
+}
+
+type fkHasParentScratch struct {
+	askedIdx  bytemap.Table[uint32]
+	askedHead []int32
+	askedNext []int32
+	keyBuf    []byte
+	rowKeyBuf []byte
+	keyEnds   []int
+	tuples    [][]distribution.Scalar
+	exist     []bool
+	missing   bytemap.Table[uint32]
+}
+
+func (sc *fkHasParentScratch) reset() {
+	sc.askedIdx.Reset()
+	sc.askedHead = sc.askedHead[:0]
+	sc.askedNext = sc.askedNext[:0]
+	sc.keyBuf = sc.keyBuf[:0]
+	sc.rowKeyBuf = sc.rowKeyBuf[:0]
+	sc.keyEnds = sc.keyEnds[:0]
+	clear(sc.tuples)
+	sc.tuples = sc.tuples[:0]
+	sc.exist = sc.exist[:0]
+	sc.missing.Reset()
 }
 
 var _ stmt.ForeignKeyEngine = (*clusterForeignKeys)(nil)
@@ -37,7 +64,7 @@ type clusterForeignKey struct {
 	child []vibejson.CompiledPointer
 	// parents are the referenced rows that exist. The commit looks again.
 	parents requiredParents
-	known   map[string]struct{}
+	known   bytemap.Set
 }
 
 var clusterForeignKeysPool = sync.Pool{New: func() any { return new(clusterForeignKeys) }}
@@ -89,6 +116,7 @@ func (k *clusterForeignKeys) release() {
 	k.session, k.snap, k.keys = nil, nil, k.keys[:0]
 	k.batch.Reset()
 	k.parents.reset()
+	k.asked.reset()
 	clusterForeignKeysPool.Put(k)
 }
 
@@ -179,14 +207,9 @@ func (k *clusterForeignKeys) StillReferenced(fk *stmt.ForeignKey, _ []byte) erro
 // HasParent looks each distinct parent up once in a statement.
 func (k *clusterForeignKeys) HasParent(ctx context.Context, ref *tableaccess.Reference, children [][]byte, found []bool) error {
 	key := k.find(ref)
-	if key.known == nil {
-		key.known = make(map[string]struct{})
-	}
-	asked := make(map[string][]int)
-	var (
-		names  []string
-		tuples [][]distribution.Scalar
-	)
+	sc := &k.asked
+	sc.reset()
+	sc.askedNext = slices.Grow(sc.askedNext[:0], len(children))[:len(children)]
 	for i, doc := range children {
 		tuple, complete, err := extractScalarTuple(doc, key.child)
 		if err != nil {
@@ -196,32 +219,47 @@ func (k *clusterForeignKeys) HasParent(ctx context.Context, ref *tableaccess.Ref
 			found[i] = true
 			continue
 		}
-		name, err := canonicalScalarTupleKey(tuple)
+		start := len(sc.keyBuf)
+		sc.keyBuf, err = distribution.CurrentTupleCodec.AppendTuple(sc.keyBuf, tuple)
 		if err != nil {
 			return err
 		}
-		if _, ok := key.known[name]; ok {
+		encoded := sc.keyBuf[start:]
+		if key.known.Has(encoded) {
+			sc.keyBuf = sc.keyBuf[:start]
 			found[i] = true
 			continue
 		}
-		if _, ok := asked[name]; !ok {
-			names, tuples = append(names, name), append(tuples, tuple)
+		if idx, ok := sc.askedIdx.Get(encoded); ok {
+			sc.keyBuf = sc.keyBuf[:start]
+			sc.askedNext[i] = sc.askedHead[idx]
+			sc.askedHead[idx] = int32(i)
+			continue
 		}
-		asked[name] = append(asked[name], i)
+		idx := uint32(len(sc.tuples))
+		sc.askedIdx.Put(encoded, idx)
+		sc.keyEnds = append(sc.keyEnds, len(sc.keyBuf))
+		sc.tuples = append(sc.tuples, tuple)
+		sc.askedHead = append(sc.askedHead, int32(i))
+		sc.askedNext[i] = -1
 	}
-	if len(names) == 0 {
+	if len(sc.tuples) == 0 {
 		return nil
 	}
-	exist, err := k.parentsExist(ctx, key, names, tuples)
+	exist, err := k.parentsExist(ctx, key, sc, sc.tuples)
 	if err != nil {
 		return err
 	}
-	for i, name := range names {
-		if exist[i] {
-			key.known[name] = struct{}{}
-			for _, at := range asked[name] {
-				found[at] = true
-			}
+	start := 0
+	for i, end := range sc.keyEnds {
+		encoded := sc.keyBuf[start:end]
+		start = end
+		if !exist[i] {
+			continue
+		}
+		key.known.Add(encoded)
+		for at := sc.askedHead[i]; at >= 0; at = sc.askedNext[at] {
+			found[at] = true
 		}
 	}
 	return nil
@@ -229,8 +267,10 @@ func (k *clusterForeignKeys) HasParent(ctx context.Context, ref *tableaccess.Ref
 
 // parentsExist looks up distinct referenced keys. It may stop at the first
 // that is missing.
-func (k *clusterForeignKeys) parentsExist(ctx context.Context, key *clusterForeignKey, names []string, tuples [][]distribution.Scalar) ([]bool, error) {
-	exist := make([]bool, len(tuples))
+func (k *clusterForeignKeys) parentsExist(ctx context.Context, key *clusterForeignKey, sc *fkHasParentScratch, tuples [][]distribution.Scalar) ([]bool, error) {
+	exist := slices.Grow(sc.exist[:0], len(tuples))[:len(tuples)]
+	clear(exist)
+	sc.exist = exist
 	s := k.session
 	pkColumns := resolveParentPrimaryKeyColumns(k.snap, key.Parent)
 	pkPaths := make([]string, len(pkColumns))
@@ -345,12 +385,15 @@ func (k *clusterForeignKeys) parentsExist(ctx context.Context, key *clusterForei
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid referenced columns on table %q: %v", driver.ErrForeignKeyViolation, key.Parent, err)
 	}
-	var missing map[string]int
-	remaining := len(names)
-	if len(names) > 16 {
-		missing = make(map[string]int, len(names))
-		for i, name := range names {
-			missing[name] = i
+	sc.missing.Reset()
+	useMissing := len(sc.keyEnds) > 16
+	remaining := len(sc.keyEnds)
+	if useMissing {
+		sc.missing.Reserve(len(sc.keyEnds))
+		start := 0
+		for i, end := range sc.keyEnds {
+			sc.missing.Put(sc.keyBuf[start:end], uint32(i))
+			start = end
 		}
 	}
 	err = s.forEachTableRow(ctx, k.snap, key.Parent, func(row distributedCandidateRow) error {
@@ -358,21 +401,22 @@ func (k *clusterForeignKeys) parentsExist(ctx context.Context, key *clusterForei
 		if err != nil || !ok {
 			return nil
 		}
-		name, err := canonicalScalarTupleKey(tuple)
+		sc.rowKeyBuf, err = distribution.CurrentTupleCodec.AppendTuple(sc.rowKeyBuf[:0], tuple)
 		if err != nil {
 			return nil
 		}
-		if missing != nil {
-			if at, ok := missing[name]; ok {
+		if useMissing {
+			if at, ok := sc.missing.Delete(sc.rowKeyBuf); ok {
 				exist[at] = true
-				if delete(missing, name); len(missing) == 0 {
+				if sc.missing.Len() == 0 {
 					return errStopTableScan
 				}
 			}
 			return nil
 		}
-		for i, want := range names {
-			if !exist[i] && want == name {
+		start := 0
+		for i, end := range sc.keyEnds {
+			if !exist[i] && string(sc.keyBuf[start:end]) == string(sc.rowKeyBuf) {
 				exist[i] = true
 				remaining--
 				if remaining == 0 {
@@ -380,6 +424,7 @@ func (k *clusterForeignKeys) parentsExist(ctx context.Context, key *clusterForei
 				}
 				break
 			}
+			start = end
 		}
 		return nil
 	})

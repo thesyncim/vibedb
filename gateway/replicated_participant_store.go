@@ -236,6 +236,50 @@ type replicatedPreImage struct {
 	value []byte
 }
 
+type replicatedPreImages struct {
+	index  bytemap.Table[uint32]
+	values []replicatedPreImage
+}
+
+func (p *replicatedPreImages) reserve(n int) {
+	if n <= 0 {
+		return
+	}
+	p.index.Reserve(n)
+	p.values = slices.Grow(p.values, n)
+}
+
+func (p *replicatedPreImages) put(key []byte, img replicatedPreImage) {
+	if idx, replaced := p.index.Put(key, uint32(len(p.values))); replaced {
+		p.values[idx] = img
+		p.index.Put(key, idx)
+		return
+	}
+	p.values = append(p.values, img)
+}
+
+func (p *replicatedPreImages) get(key []byte) (replicatedPreImage, bool) {
+	if p == nil || p.index.Len() == 0 {
+		return replicatedPreImage{}, false
+	}
+	idx, ok := p.index.Get(key)
+	if !ok {
+		return replicatedPreImage{}, false
+	}
+	return p.values[idx], true
+}
+
+func (p *replicatedPreImages) getString(key string) (replicatedPreImage, bool) {
+	if p == nil || p.index.Len() == 0 {
+		return replicatedPreImage{}, false
+	}
+	idx, ok := p.index.GetString(key)
+	if !ok {
+		return replicatedPreImage{}, false
+	}
+	return p.values[idx], true
+}
+
 type replicatedStagedTxn struct {
 	prepareTS hlc.Timestamp
 	txnID     uint64
@@ -250,7 +294,7 @@ type replicatedStagedTxn struct {
 	// the group's commit floor instead of publishing keys.
 	streamed  bool
 	intents   []distributedtxn.WriteIntent
-	preImages map[string]replicatedPreImage
+	preImages *replicatedPreImages
 }
 
 type replicatedParticipantGroup struct {

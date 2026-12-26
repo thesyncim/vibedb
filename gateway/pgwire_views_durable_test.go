@@ -25,11 +25,7 @@ func (m *memoryViews) Save(_ context.Context, views []driver.ViewInfo) error {
 
 // follow gives a gateway the views that others published.
 func (m *memoryViews) follow(b *PostgreSQLBackend) {
-	set := make(map[string]driver.ViewInfo, len(m.views))
-	for _, info := range m.views {
-		set[info.Name] = info
-	}
-	b.viewRegistry().applyCatalog(set, nil)
+	b.viewRegistry().applyCatalog(m.views, nil)
 }
 
 func TestViewsNeedACatalogThatTakesThem(t *testing.T) {
