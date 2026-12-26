@@ -353,6 +353,150 @@ func (c *PrimaryGraphCursor) VisitColumnBlocks(
 	return scanned, native, nil
 }
 
+// StepTo moves to the leaf that begins with key if it is one of the next steps
+// leaves. When it reports false the cursor is of no more use.
+func (c *PrimaryGraphCursor) StepTo(key []byte, steps int) (bool, error) {
+	for range steps {
+		if c.done {
+			return false, nil
+		}
+		if err := c.advanceLeaf(); err != nil {
+			return false, err
+		}
+		if c.done || c.leaf.Len() == 0 {
+			return false, nil
+		}
+		var ok bool
+		if c.spliceScratch, ok = c.leaf.AppendKey(c.spliceScratch[:0], 0); !ok {
+			return false, ErrCommonPrimaryLeafCorrupt
+		}
+		if order := bytes.Compare(c.spliceScratch, key); order >= 0 {
+			return order == 0 && c.row == 0, nil
+		}
+	}
+	return false, nil
+}
+
+// VisitLeafRows passes on the documents of rows of the current leaf, which
+// offsets count from the current row on.
+func (c *PrimaryGraphCursor) VisitLeafRows(offsets []int, row func(raw []byte, overflow PageRef) error) error {
+	for _, offset := range offsets {
+		at := c.row + offset
+		if c.done || offset < 0 || at >= c.leaf.Len() {
+			return ErrCommonPrimaryLeafCorrupt
+		}
+		ref, overflow := c.leaf.OverflowRef(at)
+		if !overflow {
+			var ok bool
+			if c.spliceScratch, ok = c.leaf.AppendValue(c.spliceScratch[:0], at); !ok {
+				return ErrCommonPrimaryLeafCorrupt
+			}
+		}
+		if err := row(c.spliceScratch, ref); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// VisitLeafColumns reads f's paths from rows of the current leaf, which offsets
+// count, in ascending order, from the current row on. It calls visit once: with
+// columns of those rows alone if picked, otherwise of all rows from the first to
+// the last of them. When the leaf cannot answer in columns it passes each
+// row on to row instead, as a document.
+func (c *PrimaryGraphCursor) VisitLeafColumns(
+	f *UnifiedProjectionFilter, w *ColumnBlockWorkspace, offsets []int,
+	visit func(picked bool, columns []ColumnBlock) error, row func(raw []byte, overflow PageRef) error,
+) error {
+	defer w.Release()
+	if w.filter != f {
+		w.filter = f
+		w.resolved = w.resolved[:0]
+	}
+	if len(offsets) == 0 {
+		return nil
+	}
+	first, end := c.row+offsets[0], c.row+offsets[len(offsets)-1]+1
+	if c.done || offsets[0] < 0 || end <= first || end > c.leaf.Len() {
+		return ErrCommonPrimaryLeafCorrupt
+	}
+	if len(c.leaf.overflow) == 0 {
+		if end-first <= columnPickShare*len(offsets) && w.load(&c.leaf, f.resolvers, first, end) {
+			return visit(false, w.blocks)
+		}
+		if w.pick(&c.leaf, f.resolvers, c.row, offsets) {
+			return visit(true, w.blocks)
+		}
+	}
+	return c.VisitLeafRows(offsets, row)
+}
+
+// columnPickShare is how many values a block decodes in the time that a single
+// value takes.
+const columnPickShare = 8
+
+// pick fills w.blocks with single rows of leaf, or reports false if they have
+// more than one shape or a column is more than a scalar.
+func (w *ColumnBlockWorkspace) pick(
+	leaf *CompactPrimaryStripeView, resolvers []UnifiedHoleResolver, first int, offsets []int,
+) bool {
+	if leaf.hasUnion || leaf.shapeCount != 1 {
+		return false
+	}
+	fields := len(resolvers)
+	w.counts = append(w.counts[:0], columnShapeRange{count: 1})
+	w.sources = columnGrow(w.sources, fields)
+	w.views = w.views[:0]
+	if !w.openShape(leaf, &w.counts[0], resolvers, w.sources) {
+		return false
+	}
+	w.growColumns(fields)
+	for col := range w.blocks {
+		source, scratch, b := &w.sources[col], &w.columns[col], &w.blocks[col]
+		*b = ColumnBlock{}
+		switch source.kind {
+		case columnPathAbsent:
+			continue
+		case columnPathContainer:
+			return false
+		}
+		view := &w.views[source.view]
+		linked := view.kind == compactStreamCrossDelta || view.kind == compactStreamCrossFD
+		scratch.spans = columnGrow(scratch.spans, len(offsets))
+		scratch.data = scratch.data[:0]
+		for i, offset := range offsets {
+			at := first + offset
+			if linked {
+				w.counts[0].first = at
+				if !w.loadSpans(scratch, view, w.views[source.view-source.hole:], source.hole, 0, at, scratch.spans[i:i+1]) {
+					return false
+				}
+				continue
+			}
+			begin := len(scratch.data)
+			var ok bool
+			if scratch.data, ok = view.appendValue(scratch.data, at); !ok {
+				return false
+			}
+			scratch.spans[i] = ColumnSpan{uint32(begin), uint32(len(scratch.data))}
+		}
+		b.Kind, b.Count = ColumnBlockJSON, len(offsets)
+		b.lend(scratch)
+	}
+	return true
+}
+
+func (w *ColumnBlockWorkspace) growColumns(fields int) {
+	w.blocks = columnGrow(w.blocks, fields)
+	if cap(w.columns) < fields {
+		next := make([]columnBlockScratch, fields)
+		copy(next, w.columns[:cap(w.columns)])
+		w.columns = next
+	}
+	w.columns = w.columns[:fields]
+	w.holes, w.holeCols, w.holesUsed = w.holes[:0], w.holeCols[:0], 0
+}
+
 // load fills w.blocks with the inline rows [start, end) of leaf and reports whether
 // every projected path of every shape in the range is a typed column.
 func (w *ColumnBlockWorkspace) load(
@@ -380,14 +524,7 @@ func (w *ColumnBlockWorkspace) load(
 			return false
 		}
 	}
-	w.blocks = columnGrow(w.blocks, fields)
-	if cap(w.columns) < fields {
-		next := make([]columnBlockScratch, fields)
-		copy(next, w.columns[:cap(w.columns)])
-		w.columns = next
-	}
-	w.columns = w.columns[:fields]
-	w.holes, w.holeCols, w.holesUsed = w.holes[:0], w.holeCols[:0], 0
+	w.growColumns(fields)
 	for i := range w.blocks {
 		if !w.loadColumn(i, start, rows) {
 			return false

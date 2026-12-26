@@ -598,6 +598,9 @@ type colScan struct {
 	scratch  durable.ColumnBlockScratch
 	readers  []colReader
 	slots    []int
+	place    int     // the slot of the rows' places, or negative
+	places   []int64 // of a block
+	placed   int64   // bytes kept for places
 	batch    colBatch
 	single   []storeio.ColumnBlock // of a row stored without columns
 	visit    func(rows int, blocks []storeio.ColumnBlock) error
@@ -637,7 +640,19 @@ func (s *colScan) visitBlocks(rows int, blocks []storeio.ColumnBlock) error {
 		}
 		s.batch.cols[s.slots[i]] = v
 	}
-	size := s.scratch.Bytes()
+	if s.place >= 0 {
+		block, ok := s.run.places().add(&s.scratch)
+		if !ok || rows > 1<<colPlaceBits {
+			return errColumnPlan
+		}
+		s.places = colGrow(s.places, rows)
+		for r := range s.places {
+			s.places[r] = int64(block)<<colPlaceBits | int64(r)
+		}
+		s.batch.cols[s.place] = colVec{ints: s.places}
+		s.placed += 64
+	}
+	size := s.scratch.Bytes() + s.placed + int64(8*cap(s.places))
 	for i := range s.readers {
 		size += s.readers[i].bytes()
 	}
@@ -648,17 +663,28 @@ func (s *colScan) visitBlocks(rows int, blocks []storeio.ColumnBlock) error {
 }
 
 func (s *colScan) visitRow(raw []byte) error {
-	document, err := s.run.tape.containsTapeFrom(raw, 16)
-	if err != nil {
+	var err error
+	if s.single, err = colBlocksOf(&s.run.tape, raw, s.pointers, s.single); err != nil {
 		return err
 	}
-	s.single = colGrow(s.single, len(s.readers))
-	for i, pointer := range s.pointers {
-		b := &s.single[i]
+	return s.visitBlocks(1, s.single)
+}
+
+// colBlocksOf returns one document's values at pointers as blocks of one row.
+func colBlocksOf(
+	tape *evalScratch, raw []byte, pointers []vibejson.CompiledPointer, blocks []storeio.ColumnBlock,
+) ([]storeio.ColumnBlock, error) {
+	document, err := tape.containsTapeFrom(raw, 16)
+	if err != nil {
+		return blocks, err
+	}
+	blocks = colGrow(blocks, len(pointers))
+	for i, pointer := range pointers {
+		b := &blocks[i]
 		*b = storeio.ColumnBlock{Spans: b.Spans[:0]}
 		node, found, err := document.PointerCompiled(pointer)
 		if err != nil {
-			return err
+			return blocks, err
 		}
 		if !found {
 			b.Kind = storeio.ColumnBlockMissing
@@ -668,5 +694,5 @@ func (s *colScan) visitRow(raw []byte) error {
 		b.Kind, b.Count, b.Data = storeio.ColumnBlockJSON, 1, value.Bytes()
 		b.Spans = append(b.Spans, storeio.ColumnSpan{End: uint32(len(b.Data))})
 	}
-	return s.visitBlocks(1, s.single)
+	return blocks, nil
 }

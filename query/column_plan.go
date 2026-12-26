@@ -84,6 +84,8 @@ type colBlock struct {
 	group   *colGrouping // nil without grouping or aggregates
 	having  colFilter
 	output  colOutput
+	late    []colLate   // columns of the result read once its rows are known
+	shown   []int       // unless nil, per result column its output, or -1 if late
 	windows *colWindows // of a block that adds them to the rows of its source
 	width   int         // the select list's length
 	names   []string
@@ -116,6 +118,8 @@ type colCompiler struct {
 
 	windows *colWindows // once a window function is met
 	starred bool        // the select list has a star, so its positions differ
+
+	outermost bool // its rows are the statement's result
 }
 
 // compileColumnPlan returns a plan for tree, or nil when tree needs something
@@ -124,7 +128,7 @@ func compileColumnPlan(tree *sqlast.SelectStmt) *colBlock {
 	if tree.Set == nil && len(tree.From) == 0 {
 		return nil
 	}
-	c := colCompiler{tree: tree, base: tree.ParamBase}
+	c := colCompiler{tree: tree, base: tree.ParamBase, outermost: true}
 	if !c.compile() {
 		return nil
 	}
@@ -163,7 +167,7 @@ func (c *colCompiler) compile() bool {
 		}
 		c.block = c.windows.block
 	}
-	return c.count(t.Limit, &c.block.limit) && c.count(t.Offset, &c.block.offset) && c.block.finish()
+	return c.count(t.Limit, &c.block.limit) && c.count(t.Offset, &c.block.offset) && c.postpone() && c.block.finish()
 }
 
 func (c *colCompiler) from() bool {
@@ -317,10 +321,20 @@ func (c *colCompiler) column(source int, key string, typ sqlast.SQLType) *colExp
 			return nil
 		}
 		slot.typ = colTypeOf(typ)
-		slot.path = "/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(key)
+		slot.path = colPointer(key)
 	}
+	return c.slot(slot)
+}
+
+func colPointer(key string) string {
+	return "/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(key)
+}
+
+// slot returns a reference to slot, which it adds to the block unless there.
+func (c *colCompiler) slot(slot colSlot) *colExpr {
+	b := c.block
 	for i := range b.slots {
-		if b.slots[i].source == source && b.slots[i].path == slot.path {
+		if b.slots[i].source == slot.source && b.slots[i].path == slot.path {
 			return &colExpr{op: colOpSlot, slot: i, typ: b.slots[i].typ}
 		}
 	}
@@ -1078,7 +1092,13 @@ func (c *colCompiler) selectList() bool {
 			}
 			continue
 		}
-		e := c.item(column)
+		e := c.document(column)
+		if e == nil {
+			e = c.item(column)
+		}
+		if e == nil {
+			e = c.untyped(column)
+		}
 		if e == nil {
 			return false
 		}
@@ -1172,7 +1192,7 @@ func (c *colCompiler) orderBy() bool {
 				o.exprs = append(o.exprs, e)
 			}
 		}
-		if key.col >= len(o.exprs) || o.exprs[key.col].typ.kind == colSpell {
+		if key.col >= len(o.exprs) || o.exprs[key.col].typ.kind >= colSpell {
 			return false
 		}
 		o.order = append(o.order, key)
@@ -1205,6 +1225,28 @@ func (b *colBlock) finish() bool {
 			e.lists(func(slot int) { b.slots[slot].listed = true })
 		}
 	}
+	b.conditions(use)
+	b.rowExprs(use)
+	if b.group != nil {
+		for i := range len(b.group.keys.exprs) + len(b.group.aggs) {
+			b.having.carry = append(b.having.carry, i)
+		}
+	}
+	for i := range b.slots {
+		if s := &b.slots[i]; s.used {
+			b.sources[s.source].slots = append(b.sources[s.source].slots, i)
+		}
+	}
+	for i, s := range b.sources {
+		if s.outer && !slices.ContainsFunc(b.edges, func(e colEdge) bool { return e.on == i }) {
+			return false
+		}
+	}
+	return true
+}
+
+// conditions visits the expressions that decide which rows b joins and keeps.
+func (b *colBlock) conditions(use func(*colExpr)) {
 	filters := func(f *colFilter) {
 		for _, e := range f.preds {
 			use(e)
@@ -1230,23 +1272,6 @@ func (b *colBlock) finish() bool {
 			use(p.expr)
 		}
 	}
-	b.rowExprs(use)
-	if b.group != nil {
-		for i := range len(b.group.keys.exprs) + len(b.group.aggs) {
-			b.having.carry = append(b.having.carry, i)
-		}
-	}
-	for i := range b.slots {
-		if s := &b.slots[i]; s.used {
-			b.sources[s.source].slots = append(b.sources[s.source].slots, i)
-		}
-	}
-	for i, s := range b.sources {
-		if s.outer && !slices.ContainsFunc(b.edges, func(e colEdge) bool { return e.on == i }) {
-			return false
-		}
-	}
-	return true
 }
 
 // rowExprs visits the expressions over joined rows that end the pipeline.
