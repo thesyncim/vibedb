@@ -46,7 +46,7 @@ func TestShapeScan(t *testing.T) {
 		if test.shape == "" && !strings.Contains(test.text, "922337") || test.shape != "" && (string(p.text) != test.shape || !slices.Equal(values, test.values)) {
 			t.Errorf("%s has shape %q of %q", test.text, p.text, values)
 		}
-		with := p.parameterized(false)
+		with := p.parameterized()
 		for at := range test.text {
 			// Every byte outside the values is where position says.
 			if at >= p.values[0].at {

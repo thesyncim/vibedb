@@ -844,41 +844,32 @@ type BackendDirectPGv3Int64Writer interface {
 	) (written []byte, rows int64, handled bool, err error)
 }
 
-// BackendDirectPGv3ExecInt64 is implemented by BackendStatement values that
-// support zero-argument-slice fused Bind+Execute(0)+Sync execution of
-// non-returning DML statements (such as single-PK UPDATE or DELETE) directly
-// from stack-parsed int64 parameters.
-type BackendDirectPGv3ExecInt64 interface {
-	ExecDirectPGv3Int64(
-		ctx context.Context,
-		params [2]int64,
-		paramCount int,
-	) (affected int64, handled bool, err error)
-}
-
 // BackendDirectPGv3ExecInt64Batch is implemented by BackendStatement values
 // that execute K eligible non-returning DML statements of the same prepared
-// statement in one durable write wave and one DataSync, storing exact per-op
-// affected row counts into outAffected[:len(params)].
+// statement in one durable write wave and one DataSync. The outcome of
+// params[i] is stored in outAffected[i] and outErrs[i]. It returns false, with
+// nothing done, if the statement or a parameter needs the executor.
 type BackendDirectPGv3ExecInt64Batch interface {
 	ExecDirectPGv3Int64Batch(
 		ctx context.Context,
 		params [][2]int64,
 		paramCount int,
 		outAffected []int64,
-	) (handled bool, err error)
+		outErrs []error,
+	) (handled bool)
 }
 
 // BackendDirectPGv3InsertBatch is implemented by BackendStatement values that
 // execute K eligible single-row prepared INSERTs in one durable write wave and
-// one DataSync, storing 1 into outAffected[i] for each inserted row.
+// one DataSync, with the same results.
 type BackendDirectPGv3InsertBatch interface {
 	ExecDirectPGv3InsertBatch(
 		ctx context.Context,
 		rows []sqldriver.DirectInsertRow,
 		paramCount int,
 		outAffected []int64,
-	) (handled bool, err error)
+		outErrs []error,
+	) (handled bool)
 }
 
 type embeddedStatement struct{ *sqldriver.Prepared }

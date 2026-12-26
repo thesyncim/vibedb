@@ -42,6 +42,9 @@ func (s *session) simpleQuery(sql string) error {
 	// built from it, including named portals; the remaining unnamed portal may
 	// have been built from a named statement and is closed separately.
 	s.destroyUnnamed()
+	if handled, err := s.tryShapedWrite(sql); handled {
+		return err
+	}
 	if s.sql.State() == sqldriver.SessionIdle {
 		if fast, ok := s.sql.(simpleInsertFastExecutor); ok {
 			if s.takeCancel() {

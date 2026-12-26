@@ -31,6 +31,7 @@ type fastIntUpdateColEntry struct {
 	pkPath   string
 	colPath  string
 	fieldKey []byte // canonical JSON key token: `"col":`
+	bits     int    // width of the column's type
 	meta     *tableMeta
 	epoch    *catalogLayoutEpoch
 	tbl      *table
@@ -163,6 +164,7 @@ func (p *Prepared) ExecDirectPGv3Int64(
 		db.mu.RUnlock()
 		return 0, false, nil
 	}
+	op = op.Within(entry.bits)
 	pkKey := orderedkey.AppendInt64Ascending(c.pointKeyRaw[:0], params[pkParamIdx])
 	c.pointKeyRaw = pkKey
 	if len(pkKey) == 0 {
@@ -183,8 +185,11 @@ func (p *Prepared) ExecDirectPGv3Int64(
 	if ackErr := ack.Wait(); derr == nil {
 		derr = ackErr
 	}
-	if !h || derr != nil {
-		return 0, false, derr
+	if derr != nil {
+		return 0, true, derr
+	}
+	if !h {
+		return 0, false, nil
 	}
 	if updated {
 		return 1, true, nil
@@ -195,38 +200,37 @@ func (p *Prepared) ExecDirectPGv3Int64(
 // ExecDirectPGv3Int64Batch executes K eligible single-PK integer-field UPDATEs
 // of the same prepared statement in one durable field-delta wave (one overlay
 // prepareBatch, one sorted compact binary field-delta WAL batch record, one
-// DataSync, and one snapshotGate fence), storing exact per-op affected row
-// counts into outAffected[:len(params)].
+// DataSync, and one snapshotGate fence). The outcome of params[i] is stored in
+// outAffected[i] and outErrs[i].
 //
 // Runs with 0 allocs/op warm for batches up to 16 ops. If all ops are
-// ineligible before execution, returns handled=false with zero side effects.
-// If only a subset falls back (e.g. int64 overflow on one row), each remaining
-// op is executed individually via p.Exec so callers observe exact per-op
-// semantics and errors without double-applying committed siblings.
+// ineligible before execution, returns false with zero side effects. An op
+// that only the executor can answer, such as one that overflows, runs there
+// after the others, which leave its row alone.
 func (p *Prepared) ExecDirectPGv3Int64Batch(
 	ctx context.Context,
 	params [][2]int64,
 	paramCount int,
 	outAffected []int64,
-) (handled bool, err error) {
+	outErrs []error,
+) (handled bool) {
 	k := len(params)
 	if k == 0 {
-		return true, nil
+		return true
 	}
-	if len(outAffected) < k {
-		return false, nil
+	if len(outAffected) < k || len(outErrs) < k {
+		return false
 	}
 	if k == 1 {
-		aff, h, execErr := p.ExecDirectPGv3Int64(ctx, params[0], paramCount)
-		outAffected[0] = aff
-		return h, execErr
+		outAffected[0], handled, outErrs[0] = p.ExecDirectPGv3Int64(ctx, params[0], paramCount)
+		return handled
 	}
 	if p == nil || p.backend != nil || p.session == nil || p.session.conn == nil ||
 		p.closed || p.statement == nil {
-		return false, nil
+		return false
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return false, nil
+		return false
 	}
 	s := p.statement
 	c := p.session.conn
@@ -237,10 +241,10 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 		s.portal != nil || s.outputProcedure() != nil || s.views != nil ||
 		c.exec.Options.Graph != nil || c.requireDirectWriteAllowed() != nil ||
 		(c.db != nil && c.db.wasmFuncs != nil && c.db.wasmFuncs.Count() != 0) {
-		return false, nil
+		return false
 	}
 	if s.tree == nil || s.tree.Kind != sqlast.KindUpdate || s.tree.Update == nil {
-		return false, nil
+		return false
 	}
 	upd := s.tree.Update
 	if upd.Returning != nil || len(upd.OrderBy) != 0 ||
@@ -248,16 +252,16 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 		upd.Filter == nil || upd.Filter.Where == nil || len(upd.Filter.From) != 1 ||
 		upd.Filter.From[0].Kind != sqlast.RelationTable ||
 		paramCount < 1 || paramCount > 2 {
-		return false, nil
+		return false
 	}
 	db := c.db
 	if db == nil {
-		return false, nil
+		return false
 	}
 	assign := &upd.Assignments[0]
 	targetCol := assign.Column
 	if targetCol == "" {
-		return false, nil
+		return false
 	}
 	tableName := upd.Table
 
@@ -281,17 +285,17 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 	db.mu.RLock()
 	if db.closed || db.catalogNeedsSettleLocked() {
 		db.mu.RUnlock()
-		return false, nil
+		return false
 	}
 	tbl := db.tables[tableName]
 	if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
 		db.mu.RUnlock()
-		return false, nil
+		return false
 	}
 	if db.hasReferencingForeignKeysLocked(tableName) ||
 		(db.rangeIdx != nil && db.rangeIdx.hasExcludes(tableName)) {
 		db.mu.RUnlock()
-		return false, nil
+		return false
 	}
 	epoch := db.layoutEpoch.Load()
 	entry, cached := fastIntUpdateCache.lookup(tableName, targetCol, tbl.meta, epoch, tbl)
@@ -300,15 +304,15 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 		entry, ok = validateFastIntUpdateCol(tableName, targetCol, tbl, epoch)
 		if !ok {
 			db.mu.RUnlock()
-			return false, nil
+			return false
 		}
 		fastIntUpdateCache.store(entry)
 	}
 	for i := range k {
 		op, pkParamIdx, operand, ok := matchFastIntUpdateOperands(upd, assign, entry, params[i], paramCount)
-		if !ok {
+		if spare := 64 - entry.bits; !ok || op == durable.FieldDeltaSetInt64 && operand<<spare>>spare != operand {
 			db.mu.RUnlock()
-			return false, nil
+			return false
 		}
 		var pkKey []byte
 		if i < inlineCap {
@@ -322,12 +326,12 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 		}
 		if len(pkKey) == 0 {
 			db.mu.RUnlock()
-			return false, nil
+			return false
 		}
 		ops[i] = durable.FieldDeltaBatchOp{
 			Key:      pkKey,
 			FieldKey: entry.fieldKey,
-			Op:       op,
+			Op:       op.Within(entry.bits),
 			Operand:  operand,
 		}
 	}
@@ -335,10 +339,8 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 	batchErr := tbl.collection.UpdateJSONIntFieldDirectBatch(ops)
 	drainNow := false
 	anyHandled := false
-	anyUnhandled := false
 	for i := range k {
 		if !ops[i].Handled {
-			anyUnhandled = true
 			continue
 		}
 		anyHandled = true
@@ -355,43 +357,33 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 		db.mu.Unlock()
 	}
 	if err := ack.Wait(); err != nil {
-		return false, errors.Join(batchErr, err)
+		for i := range k {
+			outErrs[i] = errors.Join(batchErr, err)
+		}
+		return true
 	}
-
-	if !anyHandled {
-		return false, batchErr
+	if !anyHandled && batchErr == nil {
+		return false
 	}
 	for i := range k {
-		if ops[i].Err != nil {
-			return false, ops[i].Err
-		}
-		if ops[i].Handled {
+		outAffected[i], outErrs[i] = 0, ops[i].Err
+		switch {
+		case ops[i].Err != nil:
+		case ops[i].Handled:
 			if ops[i].Updated {
 				outAffected[i] = 1
-			} else {
-				outAffected[i] = 0
 			}
-		}
-	}
-	if anyUnhandled {
-		for i := range k {
-			if ops[i].Handled {
-				continue
+		default:
+			vals := make([]any, paramCount)
+			for j := range vals {
+				vals[j] = params[i][j]
 			}
-			var vals []any
-			if paramCount == 1 {
-				vals = []any{params[i][0]}
-			} else {
-				vals = []any{params[i][0], params[i][1]}
-			}
-			res, execErr := p.Exec(ctx, vals)
-			if execErr != nil {
-				return true, execErr
-			}
+			var res Result
+			res, outErrs[i] = p.Exec(ctx, vals)
 			outAffected[i] = res.RowsAffected
 		}
 	}
-	return true, nil
+	return true
 }
 
 type fastIntUpdateBatchScratch struct {
@@ -426,23 +418,24 @@ func validateFastIntUpdateCol(
 		return fastIntUpdateColEntry{}, false
 	}
 
-	var pkOK, colOK bool
+	var pkOK bool
+	bits := 0
 	canonicalCol := col
 	colLower := strings.ToLower(col)
 	for fi := range meta.Schema.Fields {
 		f := &meta.Schema.Fields[fi]
 		if f.Path == pkPath {
-			if !isFastIntSQLType(f.SQLType) {
+			if fastIntBits(f.SQLType) == 0 {
 				return fastIntUpdateColEntry{}, false
 			}
 			pkOK = true
 			continue
 		}
 		if len(f.Path) >= 2 && f.Path[0] == '/' && strings.EqualFold(f.Path[1:], col) {
-			if f.GeneratedExpr != "" || !f.Required || !isFastIntSQLType(f.SQLType) {
+			if f.GeneratedExpr != "" || !f.Required {
 				return fastIntUpdateColEntry{}, false
 			}
-			colOK = true
+			bits = fastIntBits(f.SQLType)
 			canonicalCol = f.Path[1:]
 			colLower = strings.ToLower(canonicalCol)
 			continue
@@ -451,7 +444,7 @@ func validateFastIntUpdateCol(
 			return fastIntUpdateColEntry{}, false
 		}
 	}
-	if !pkOK || !colOK {
+	if !pkOK || bits == 0 {
 		return fastIntUpdateColEntry{}, false
 	}
 
@@ -470,6 +463,7 @@ func validateFastIntUpdateCol(
 		pkPath:   pkPath,
 		colPath:  colPath,
 		fieldKey: []byte(`"` + canonicalCol + `":`),
+		bits:     bits,
 		meta:     meta,
 		epoch:    epoch,
 		tbl:      tbl,
@@ -564,13 +558,17 @@ func matchFastIntUpdateOperands(
 	}
 }
 
-func isFastIntSQLType(sqlType string) bool {
+// fastIntBits is the width of an integer type, or 0 for any other type.
+func fastIntBits(sqlType string) int {
 	switch strings.ToLower(strings.TrimSpace(sqlType)) {
-	case "int", "integer", "int4", "bigint", "int8", "smallint", "int2":
-		return true
-	default:
-		return false
+	case "bigint", "int8":
+		return 64
+	case "int", "integer", "int4":
+		return 32
+	case "smallint", "int2":
+		return 16
 	}
+	return 0
 }
 
 func exprMentionsIdentFold(expr, targetLower string) bool {

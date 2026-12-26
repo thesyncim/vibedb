@@ -48,36 +48,37 @@ func (s *spyBatchDMLStmt) Exec(context.Context, []any) (sqldriver.Result, error)
 }
 func (s *spyBatchDMLStmt) Close() error { return nil }
 
-func (s *spyBatchDMLStmt) ExecDirectPGv3Int64(context.Context, [2]int64, int) (int64, bool, error) {
-	s.singleCall.Add(1)
-	if s.err != nil {
-		return 0, true, s.err
-	}
-	return 1, true, nil
-}
-
 func (s *spyBatchDMLStmt) ExecDirectPGv3Int64Batch(
 	_ context.Context,
 	params [][2]int64,
 	_ int,
 	outAffected []int64,
-) (bool, error) {
-	s.batchCalls.Add(1)
-	s.lastBatch = append(s.lastBatch[:0], params...)
-	if !s.handled && s.err == nil {
-		return false, nil
-	}
-	if s.err != nil {
-		return false, s.err
-	}
-	for i := range params {
-		if s.affectedFn != nil {
-			outAffected[i] = s.affectedFn(i, params[i])
-		} else {
-			outAffected[i] = 1
+	outErrs []error,
+) bool {
+	if len(params) == 1 {
+		s.singleCall.Add(1)
+	} else {
+		s.batchCalls.Add(1)
+		s.lastBatch = append(s.lastBatch[:0], params...)
+		if !s.handled && s.err == nil {
+			return false
 		}
 	}
-	return true, nil
+	for i := range params {
+		outAffected[i], outErrs[i] = 1, s.err
+		if s.affectedFn != nil {
+			outAffected[i] = s.affectedFn(i, params[i])
+		}
+	}
+	return true
+}
+
+// repeatReply is the answer to n equal writes.
+func repeatReply(tag string, n int) []byte {
+	one := append([]byte(nil), fusedBindCompleteBytes[:]...)
+	one = append(one, msgCommandComplete, 0, 0, 0, byte(5+len(tag)))
+	one = append(append(one, tag...), 0)
+	return bytes.Repeat(append(one, fusedReadyIdle[:]...), n)
 }
 
 type spyIdleSession struct{}
@@ -142,33 +143,7 @@ func buildVDB1PipeUpdates(stmtID uint32, ids []int64) []byte {
 	return out
 }
 
-func TestPipeDMLPrebakedReplyTablesExact(t *testing.T) {
-	cases := []struct {
-		kind sqlast.Kind
-		aff  int64
-		want []byte
-	}{
-		{sqlast.KindUpdate, 1, append(append(append([]byte(nil), fusedBindCompleteBytes[:]...), fusedUpdate1Bytes[:]...), fusedReadyIdleBytes[:]...)},
-		{sqlast.KindUpdate, 0, append(append(append([]byte(nil), fusedBindCompleteBytes[:]...), fusedUpdate0Bytes[:]...), fusedReadyIdleBytes[:]...)},
-		{sqlast.KindDelete, 1, append(append(append([]byte(nil), fusedBindCompleteBytes[:]...), fusedDelete1Bytes[:]...), fusedReadyIdleBytes[:]...)},
-		{sqlast.KindDelete, 0, append(append(append([]byte(nil), fusedBindCompleteBytes[:]...), fusedDelete0Bytes[:]...), fusedReadyIdleBytes[:]...)},
-	}
-	for _, tc := range cases {
-		var affs [pipeDMLMaxBatch]int64
-		for i := range affs {
-			affs[i] = tc.aff
-		}
-		pre := prebakedPipeDMLReplies(tc.kind, affs[:])
-		if len(pre) != pipeDMLMaxBatch*pipeDMLReplyLen {
-			t.Fatalf("len=%d want %d", len(pre), pipeDMLMaxBatch*pipeDMLReplyLen)
-		}
-		for i := range pipeDMLMaxBatch {
-			got := pre[i*pipeDMLReplyLen : (i+1)*pipeDMLReplyLen]
-			if !bytes.Equal(got, tc.want) {
-				t.Fatalf("kind=%v aff=%d slot %d got %x want %x", tc.kind, tc.aff, i, got, tc.want)
-			}
-		}
-	}
+func TestPipeBinaryReplyTablesExact(t *testing.T) {
 	var binAffs [pipeDMLMaxBatch]int64
 	for i := range binAffs {
 		binAffs[i] = 1
@@ -204,8 +179,8 @@ func TestPipeDMLBatchPGv3ExactAndFailClosed(t *testing.T) {
 				t.Fatalf("param[%d]=%d want %d", i, p[0], i+1)
 			}
 		}
-		if !bytes.Equal(got, pipeUpdate1Replies[:16*pipeDMLReplyLen]) {
-			t.Fatalf("reply mismatch: len=%d want %d", len(got), 16*pipeDMLReplyLen)
+		if !bytes.Equal(got, repeatReply("UPDATE 1", 16)) {
+			t.Fatalf("reply mismatch: %q", got)
 		}
 		if w := conn.writes.Load(); w != 1 {
 			t.Fatalf("conn.Write calls=%d want 1", w)
@@ -226,29 +201,19 @@ func TestPipeDMLBatchPGv3ExactAndFailClosed(t *testing.T) {
 		for i := range 16 {
 			want = append(want, fusedBindCompleteBytes[:]...)
 			want = appendFusedCommandCompleteDML(want, sqlast.KindUpdate, int64(i%4))
-			want = append(want, fusedReadyIdleBytes[:]...)
+			want = append(want, fusedReadyIdle[:]...)
 		}
 		if !bytes.Equal(got, want) {
 			t.Fatalf("mixed reply mismatch:\ngot:  %q\nwant: %q", got, want)
 		}
 	})
 
-	t.Run("error_emits_zero_reply_bytes", func(t *testing.T) {
+	t.Run("each_write_reports_its_error", func(t *testing.T) {
 		spy := &spyBatchDMLStmt{kind: sqlast.KindUpdate, err: errors.New("disk full")}
 		s, conn := newSpyPipeSession(t, spy)
-		var sink bytes.Buffer
-		conn.out = &sink
-		conn.writes.Store(0)
-		conn.in.Reset(req)
-		tag, body, err := s.nextMessage(maxMessageBody, 0, waitIdleSession)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if derr := s.dispatch(tag, body); derr == nil {
-			t.Fatal("expected dispatch error on DataSync failure")
-		}
-		if sink.Len() != 0 || conn.writes.Load() != 0 {
-			t.Fatalf("emitted %d bytes (%d writes) before DataSync success", sink.Len(), conn.writes.Load())
+		got := runSessionBytes(t, s, conn, req)
+		if n := bytes.Count(got, []byte("disk full")); n != 16 || bytes.Count(got, fusedReadyIdle[:]) != 16 || bytes.Contains(got, []byte("UPDATE")) {
+			t.Fatalf("16 failed writes were answered with %d errors: %q", n, got)
 		}
 	})
 
@@ -259,7 +224,7 @@ func TestPipeDMLBatchPGv3ExactAndFailClosed(t *testing.T) {
 		if spy.singleCall.Load() != 16 {
 			t.Fatalf("fallback single calls=%d want 16", spy.singleCall.Load())
 		}
-		if !bytes.Equal(got, pipeUpdate1Replies[:16*pipeDMLReplyLen]) {
+		if !bytes.Equal(got, repeatReply("UPDATE 1", 16)) {
 			t.Fatalf("fallback reply mismatch: len=%d", len(got))
 		}
 	})
@@ -283,7 +248,7 @@ func TestPipeDMLBatchPGv3ExactAndFailClosed(t *testing.T) {
 		if spy2.batchCalls.Load() != 1 || len(spy2.lastBatch) != 3 {
 			t.Fatalf("del batch=%d len=%d, want 1/3", spy2.batchCalls.Load(), len(spy2.lastBatch))
 		}
-		want := append(append([]byte(nil), pipeUpdate1Replies[:4*pipeDMLReplyLen]...), pipeDelete1Replies[:3*pipeDMLReplyLen]...)
+		want := append(repeatReply("UPDATE 1", 4), repeatReply("DELETE 1", 3)...)
 		if !bytes.Equal(got, want) {
 			t.Fatalf("combined reply mismatch")
 		}
@@ -355,23 +320,8 @@ func TestPipeDMLBatchVDB1ExactAndFailClosed(t *testing.T) {
 
 func TestPipeDMLReplyStampAndServerZeroAllocsWarm(t *testing.T) {
 	var affs1 [pipeDMLMaxBatch]int64
-	var affsMix [pipeDMLMaxBatch]int64
 	for i := range affs1 {
 		affs1[i] = 1
-		affsMix[i] = int64(i % 3)
-	}
-	dst := make([]byte, pipeDMLMaxBatch*pipeDMLReplyLen)
-	dst = stampPipeDMLReplies(dst[:0], sqlast.KindUpdate, affs1[:], statusIdle)
-	if a := testing.AllocsPerRun(200, func() {
-		dst = stampPipeDMLReplies(dst[:0], sqlast.KindUpdate, affs1[:], statusIdle)
-	}); a != 0 {
-		t.Fatalf("stampPipeDMLReplies prebaked allocs=%.2f want 0", a)
-	}
-	dst = stampPipeDMLReplies(dst[:0], sqlast.KindUpdate, affsMix[:], statusIdle)
-	if a := testing.AllocsPerRun(200, func() {
-		dst = stampPipeDMLReplies(dst[:0], sqlast.KindUpdate, affsMix[:], statusIdle)
-	}); a != 0 {
-		t.Fatalf("stampPipeDMLReplies mixed allocs=%.2f want 0", a)
 	}
 	if a := testing.AllocsPerRun(200, func() {
 		_ = prebakedPipeBinDMLReplies(affs1[:])
@@ -490,7 +440,7 @@ func TestPipeDMLDurableEndToEndAndReopen(t *testing.T) {
 	var rb [1024]byte
 	for i := range 32 {
 		n := readPGUntilReady(t, pgc, rb[:])
-		if n != pipeDMLReplyLen || rb[0] != msgBindComplete || !bytes.Contains(rb[:n], []byte("UPDATE 1")) {
+		if n != len(repeatReply("UPDATE 1", 1)) || rb[0] != msgBindComplete || !bytes.Contains(rb[:n], []byte("UPDATE 1")) {
 			t.Fatalf("pgv3 reply %d mismatch: %q", i, rb[:n])
 		}
 	}
@@ -718,21 +668,7 @@ func TestReactorInlineRange64AndMutatedCountAll(t *testing.T) {
 }
 
 func TestPipeInsertPGv3AndVDB1BatchExactAndFailClosed(t *testing.T) {
-	// 1. Pre-baked INSERT 0 1 table matches BindComplete + CommandComplete("INSERT 0 1") + ReadyForQuery('I').
-	wantOne := append([]byte(nil), fusedBindCompleteBytes[:]...)
-	wantOne = append(wantOne, fusedInsert1Bytes[:]...)
-	wantOne = append(wantOne, fusedReadyIdleBytes[:]...)
-	if len(wantOne) != pipeInsertReplyLen {
-		t.Fatalf("pipeInsertReplyLen=%d, want %d", pipeInsertReplyLen, len(wantOne))
-	}
-	for i := range pipeDMLMaxBatch {
-		got := pipeInsert1Replies[i*pipeInsertReplyLen : (i+1)*pipeInsertReplyLen]
-		if !bytes.Equal(got, wantOne) {
-			t.Fatalf("pipeInsert1Replies[%d] mismatch: got=%x want=%x", i, got, wantOne)
-		}
-	}
-
-	// 2. End-to-end PGv3 pipelined INSERT batch + VDB1 binOpExecTypedInsert batch.
+	// End-to-end PGv3 pipelined INSERT batch + VDB1 binOpExecTypedInsert batch.
 	db, srv := setupReactorTestDB(t)
 	defer db.Close()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -940,25 +876,5 @@ func TestStickyWorkerInlineDMLLoopPGv3AndVDB1(t *testing.T) {
 	// Binary int8 DataRow: 'D'(1)+len(4)+cols(2)+flen(4)+val(8)
 	if len(payload) < 19 || int64(binary.BigEndian.Uint64(payload[len(payload)-8:])) != 103 {
 		t.Fatalf("VDB1 final val mismatch: payload=%x", payload)
-	}
-
-	// Verify prebakedPipeDMLReply1 returns exact 25-byte stamps with 0 allocs.
-	for _, tc := range []struct {
-		kind sqlast.Kind
-		aff  int64
-		want string
-	}{
-		{sqlast.KindUpdate, 1, "UPDATE 1"},
-		{sqlast.KindUpdate, 0, "UPDATE 0"},
-		{sqlast.KindDelete, 1, "DELETE 1"},
-		{sqlast.KindDelete, 0, "DELETE 0"},
-	} {
-		got := prebakedPipeDMLReply1(tc.kind, tc.aff)
-		if len(got) != pipeDMLReplyLen || got[0] != msgBindComplete || !bytes.Contains(got, []byte(tc.want)) {
-			t.Fatalf("prebakedPipeDMLReply1(%v,%d) = %q, want %s", tc.kind, tc.aff, got, tc.want)
-		}
-	}
-	if prebakedPipeDMLReply1(sqlast.KindUpdate, 2) != nil {
-		t.Fatal("expected nil prebaked reply for affected=2")
 	}
 }

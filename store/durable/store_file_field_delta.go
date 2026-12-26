@@ -25,6 +25,17 @@ const (
 	FieldDeltaSetInt64
 )
 
+// Within limits what op may store to integers of the given width in bits. An
+// op whose result does not fit is not handled.
+func (op FieldDeltaOp) Within(bits int) FieldDeltaOp {
+	if bits >= 64 {
+		return op
+	}
+	return op | FieldDeltaOp(bits)<<fieldDeltaBitsShift
+}
+
+const fieldDeltaBitsShift = 1
+
 // FieldDeltaBatchOp describes one integer field mutation executed inside
 // Table.UpdateJSONIntFieldDirectBatch.
 type FieldDeltaBatchOp struct {
@@ -498,6 +509,7 @@ type fieldDeltaCombiner struct {
 	deltaArena    []byte
 	spliceScratch []byte
 	staged        []fieldDeltaStaged
+	refused       [][]byte
 	buckets       []fieldDeltaBucketState
 	seenTable     [groupCommitSeenBuckets]int16
 	seenKeys      [groupCommitMaxBatch]uint16
@@ -567,6 +579,8 @@ func (fc *fieldDeltaCombiner) initScratch() {
 	fc.arena = fc.arena[:0]
 	fc.deltaArena = fc.deltaArena[:0]
 	fc.staged = fc.staged[:0]
+	clear(fc.refused)
+	fc.refused = fc.refused[:0]
 	fc.buckets = fc.buckets[:0]
 	fc.seenUsed = 0
 	fc.bUsed = 0
@@ -865,9 +879,17 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 	if ops != nil {
 		total = len(ops)
 	}
+	var reqKey []byte
+	handled := true
 	for ri := range total {
+		// The caller runs an update that is not handled here after this wave, so
+		// later ones of the same row have to wait for it.
+		if !handled {
+			fc.refused = append(fc.refused, reqKey)
+		}
+		handled = false
 		var req *fieldDeltaReq
-		var reqKey, reqFieldKey []byte
+		var reqFieldKey []byte
 		var reqOp FieldDeltaOp
 		var reqOperand int64
 		if ops != nil {
@@ -891,13 +913,17 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 			reqOp = req.op
 			reqOperand = req.operand
 		}
-		mark := func(handled, updated bool, err error) {
+		if len(fc.refused) != 0 && slices.ContainsFunc(fc.refused, func(key []byte) bool { return bytes.Equal(key, reqKey) }) {
+			continue
+		}
+		mark := func(ok, updated bool, err error) {
+			handled = ok
 			if ops != nil {
-				ops[ri].Handled = handled
+				ops[ri].Handled = ok
 				ops[ri].Updated = updated
 				ops[ri].Err = err
 			} else {
-				req.handled = handled
+				req.handled = ok
 				req.updated = updated
 				req.err = err
 			}
@@ -1357,18 +1383,19 @@ func fieldNameFromKeyToken(fieldKey []byte) []byte {
 }
 
 func applyFieldDeltaInt64(oldVal int64, op FieldDeltaOp, operand int64) (int64, bool) {
-	switch op {
-	case FieldDeltaAddInt64:
-		if (operand > 0 && oldVal > math.MaxInt64-operand) ||
-			(operand < 0 && oldVal < math.MinInt64-operand) {
+	newVal := operand
+	if op&FieldDeltaSetInt64 == 0 {
+		newVal += oldVal
+		if (oldVal^newVal)&(operand^newVal) < 0 {
 			return 0, false
 		}
-		return oldVal + operand, true
-	case FieldDeltaSetInt64:
-		return operand, true
-	default:
-		return 0, false
 	}
+	if bits := op >> fieldDeltaBitsShift; bits != 0 {
+		if spare := 64 - bits; newVal<<spare>>spare != newVal {
+			return 0, false
+		}
+	}
+	return newVal, true
 }
 
 // mutateIntFieldRow applies op to fieldKey on either a pure native VRT1 binary
@@ -1535,16 +1562,7 @@ func spliceCanonicalJSONIntField(
 			if !ok {
 				return dst, 0, false, false
 			}
-			switch op {
-			case FieldDeltaAddInt64:
-				if (operand > 0 && oldVal > math.MaxInt64-operand) ||
-					(operand < 0 && oldVal < math.MinInt64-operand) {
-					return dst, 0, false, false
-				}
-				newVal = oldVal + operand
-			case FieldDeltaSetInt64:
-				newVal = operand
-			default:
+			if newVal, ok = applyFieldDeltaInt64(oldVal, op, operand); !ok {
 				return dst, 0, false, false
 			}
 			if newVal == oldVal {

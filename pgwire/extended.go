@@ -89,9 +89,6 @@ func (s *session) extended(tag byte) error {
 	case msgParse:
 		err = s.handleCancelableParse()
 	case msgBind:
-		if handled, ferr := s.tryFusedBindExecuteSync(); handled {
-			return ferr
-		}
 		err = s.handleCancelableBind()
 	case msgDescribe:
 		err = s.handleDescribe()
