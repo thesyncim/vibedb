@@ -10,6 +10,7 @@ import (
 	"math/bits"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -247,13 +248,13 @@ type ParquetScratch struct {
 	dictI64   []int64
 	dictF32   []float32
 	dictF64   []float64
-	dictBytes [][]byte
 	dictArena []byte
 	encBuf    []byte
 	compBuf   []byte
 	lz4HT     [lz4HashSize]int
-	dictMap   map[string]uint32
+	dictMap   bytemap.Table[uint32]
 	dictOff   []uint32
+	dictLen   []uint32
 	dictRaw   []byte
 	deltaBuf  []int64
 	// Pre-resolved projection and predicate indices (reused across scans).
@@ -2051,10 +2052,10 @@ func writeColumnChunk(
 
 	switch enc {
 	case EncodingRLEDictionary:
-		if sc.dictMap == nil {
-			sc.dictMap = make(map[string]uint32, 64)
+		if sc.dictMap.SlotCount() == 0 {
+			sc.dictMap.Reserve(64)
 		} else {
-			clear(sc.dictMap)
+			sc.dictMap.Reset()
 		}
 		sc.dictRaw = sc.dictRaw[:0]
 		sc.idxBuf = sc.idxBuf[:0]
@@ -2063,11 +2064,11 @@ func writeColumnChunk(
 				continue
 			}
 			v := in.Bytes[i]
-			code, ok := sc.dictMap[string(v)]
+			code, ok := sc.dictMap.Get(v)
 			if !ok {
 				code = uint32(dictCount)
 				dictCount++
-				sc.dictMap[string(v)] = code
+				sc.dictMap.Put(v, code)
 				var lb [4]byte
 				binary.LittleEndian.PutUint32(lb[:], uint32(len(v)))
 				sc.dictRaw = append(sc.dictRaw, lb[:]...)
@@ -2573,7 +2574,8 @@ func decodeColumnChunkInto(
 	hasDict := false
 	dictCount := 0
 	sc.dictArena = sc.dictArena[:0]
-	sc.dictBytes = sc.dictBytes[:0]
+	sc.dictOff = sc.dictOff[:0]
+	sc.dictLen = sc.dictLen[:0]
 	sc.dictI32 = sc.dictI32[:0]
 	sc.dictI64 = sc.dictI64[:0]
 	sc.dictF32 = sc.dictF32[:0]
@@ -2684,7 +2686,8 @@ func decodeDictionaryPage(colType int32, page []byte, count int, sc *ParquetScra
 			if ln < 0 || len(sc.dictArena)-pos < ln {
 				return ErrCorrupt
 			}
-			sc.dictBytes = append(sc.dictBytes, sc.dictArena[pos:pos+ln])
+			sc.dictOff = append(sc.dictOff, uint32(pos))
+			sc.dictLen = append(sc.dictLen, uint32(ln))
 			pos += ln
 		}
 		if pos != len(sc.dictArena) {
@@ -2821,7 +2824,9 @@ func applyDictCodes(
 			if c >= dictCount {
 				return ErrCorrupt
 			}
-			b := sc.dictBytes[c]
+			dOff := sc.dictOff[c]
+			dLen := sc.dictLen[c]
+			b := sc.dictArena[dOff : dOff+dLen]
 			off := len(dst.Arena)
 			dst.Arena = append(dst.Arena, b...)
 			dst.Bytes = append(dst.Bytes, dst.Arena[off:off+len(b)])

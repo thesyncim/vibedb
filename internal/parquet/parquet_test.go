@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -432,6 +433,218 @@ func BenchmarkParquetScanScale(b *testing.B) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func BenchmarkParquetDictEncode(b *testing.B) {
+	const rows = 16384
+	const distinct = 512
+	vals := make([][]byte, rows)
+	for i := range rows {
+		vals[i] = fmt.Appendf(nil, "https://example.invalid/item/%04d/profile", i%distinct)
+	}
+	cs := ColumnSchema{Name: "url", Type: TypeByteArr, Codec: CodecUncompressed, DictEncode: true}
+	in := ColumnInput{Bytes: vals}
+	var sc ParquetScratch
+	var tw thriftWriter
+	var out []byte
+	if _, out, _ = writeColumnChunk(out[:0], &cs, &in, 0, rows, false, &sc, &tw); len(out) == 0 {
+		b.Fatal("empty encoded chunk")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		var err error
+		_, out, err = writeColumnChunk(out[:0], &cs, &in, 0, rows, false, &sc, &tw)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkParquetDictMapAB(b *testing.B) {
+	const rows = 16384
+	const distinct = 512
+	vals := make([][]byte, rows)
+	for i := range rows {
+		vals[i] = fmt.Appendf(nil, "https://example.invalid/item/%04d/profile", i%distinct)
+	}
+	b.Run("gomap_fresh", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			m := make(map[string]uint32, 64)
+			var count uint32
+			var sink uint32
+			for _, v := range vals {
+				code, ok := m[string(v)]
+				if !ok {
+					code = count
+					count++
+					m[string(v)] = code
+				}
+				sink += code
+			}
+			if sink == 0 {
+				b.Fatal("bad sink")
+			}
+		}
+	})
+	b.Run("gomap_reused", func(b *testing.B) {
+		m := make(map[string]uint32, 64)
+		for _, v := range vals {
+			if _, ok := m[string(v)]; !ok {
+				m[string(v)] = uint32(len(m))
+			}
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			clear(m)
+			var count uint32
+			var sink uint32
+			for _, v := range vals {
+				code, ok := m[string(v)]
+				if !ok {
+					code = count
+					count++
+					m[string(v)] = code
+				}
+				sink += code
+			}
+			if sink == 0 {
+				b.Fatal("bad sink")
+			}
+		}
+	})
+	b.Run("bytemap_fresh", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			var m bytemap.Table[uint32]
+			m.Reserve(64)
+			var count uint32
+			var sink uint32
+			for _, v := range vals {
+				code, ok := m.Get(v)
+				if !ok {
+					code = count
+					count++
+					m.Put(v, code)
+				}
+				sink += code
+			}
+			if sink == 0 {
+				b.Fatal("bad sink")
+			}
+		}
+	})
+	b.Run("bytemap_reused", func(b *testing.B) {
+		var m bytemap.Table[uint32]
+		m.Reserve(64)
+		for _, v := range vals {
+			if _, ok := m.Get(v); !ok {
+				m.Put(v, uint32(m.Len()))
+			}
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			m.Reset()
+			var count uint32
+			var sink uint32
+			for _, v := range vals {
+				code, ok := m.Get(v)
+				if !ok {
+					code = count
+					count++
+					m.Put(v, code)
+				}
+				sink += code
+			}
+			if sink == 0 {
+				b.Fatal("bad sink")
+			}
+		}
+	})
+}
+
+func TestParquetDictEncodeAliasing(t *testing.T) {
+	// Populate dictionary with keys originating from a single mutable byte
+	// buffer that is overwritten immediately after each writeColumnChunk call.
+	// Also verifies decodeDictionaryPage/dictOff/dictLen never alias caller
+	// buffers after re-encoding or overwriting scratch inputs.
+	const rows = 256
+	const distinct = 32
+	mutKey := make([]byte, 32)
+	want := make([][]byte, rows)
+	inputs := make([][]byte, rows)
+	for i := range rows {
+		n := copy(mutKey, fmt.Sprintf("key-%03d-payload", i%distinct))
+		want[i] = append([]byte(nil), mutKey[:n]...)
+		inputs[i] = append([]byte(nil), mutKey[:n]...)
+	}
+
+	schema := Schema{
+		Columns: []ColumnSchema{{Name: "k", Type: TypeByteArr, Codec: CodecLZ4Raw, DictEncode: true}},
+	}
+	var sc ParquetScratch
+	var tw thriftWriter
+	var chunkBuf []byte
+	cs := schema.Columns[0]
+	in := ColumnInput{Bytes: inputs}
+	if _, chunkBuf, _ = writeColumnChunk(chunkBuf[:0], &cs, &in, 0, rows, false, &sc, &tw); len(chunkBuf) == 0 {
+		t.Fatal("empty chunk")
+	}
+
+	// Overwrite every caller input slice in place after dictionary insertion.
+	for i := range inputs {
+		for j := range inputs[i] {
+			inputs[i][j] = 'Z'
+		}
+	}
+
+	// Every original key must still resolve to its distinct dictionary code.
+	seenCodes := make(map[uint32]string, distinct)
+	for i := range distinct {
+		n := copy(mutKey, fmt.Sprintf("key-%03d-payload", i))
+		code, ok := sc.dictMap.Get(mutKey[:n])
+		if !ok {
+			t.Fatalf("missing dictionary key %q after input buffer overwrite", mutKey[:n])
+		}
+		if prev, dup := seenCodes[code]; dup {
+			t.Fatalf("dictionary code %d collided between %q and %q", code, prev, mutKey[:n])
+		}
+		seenCodes[code] = string(mutKey[:n])
+	}
+
+	// Write a full file, overwrite the input buffer, then decode and verify.
+	for i := range rows {
+		copy(inputs[i], want[i])
+	}
+	fileBytes, err := WriteParquet(nil, schema, []ColumnInput{{Bytes: inputs}}, WriteOptions{RowGroupRows: rows, WriteCRC: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range inputs {
+		clear(inputs[i])
+	}
+	pr, err := OpenParquetReader(bytes.NewReader(fileBytes), int64(len(fileBytes)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batch ParquetBatch
+	if _, err := pr.ScanParquetColumnsInto([]string{"k"}, nil, &batch, &sc); err != nil {
+		t.Fatal(err)
+	}
+	got := batch.Cols[0].Bytes
+	if len(got) != rows {
+		t.Fatalf("got %d rows, want %d", len(got), rows)
+	}
+	// Overwrite sc.dictArena to prove decoded batch bytes do not alias it.
+	clear(sc.dictArena)
+	for i := range rows {
+		if !bytes.Equal(got[i], want[i]) {
+			t.Fatalf("row %d: got %q, want %q", i, got[i], want[i])
 		}
 	}
 }

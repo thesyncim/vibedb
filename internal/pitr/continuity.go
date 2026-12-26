@@ -1,14 +1,16 @@
 package pitr
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // ErrArchiveGap is returned when an export or recovery target lies after a
@@ -33,18 +35,39 @@ func EntryKey(group string, index uint64) []byte {
 
 // ParseEntryKey parses a key produced by EntryKey.
 func ParseEntryKey(key []byte) (group string, index uint64, ok bool) {
-	s := string(key)
-	if !strings.HasPrefix(s, entryKeyPrefix) {
+	g, idx, ok := parseEntryKeyBytes(key)
+	if !ok {
 		return "", 0, false
 	}
-	rest := s[len(entryKeyPrefix):]
-	slash := strings.LastIndexByte(rest, '/')
+	return string(g), idx, true
+}
+
+func parseEntryKeyBytes(key []byte) (group []byte, index uint64, ok bool) {
+	if !bytes.HasPrefix(key, []byte(entryKeyPrefix)) {
+		return nil, 0, false
+	}
+	rest := key[len(entryKeyPrefix):]
+	slash := bytes.LastIndexByte(rest, '/')
 	if slash <= 0 || slash == len(rest)-1 {
-		return "", 0, false
+		return nil, 0, false
 	}
-	idx, err := strconv.ParseUint(rest[slash+1:], 10, 64)
-	if err != nil || idx == 0 {
-		return "", 0, false
+	digits := rest[slash+1:]
+	if len(digits) > 20 {
+		return nil, 0, false
+	}
+	var idx uint64
+	for _, ch := range digits {
+		if ch < '0' || ch > '9' {
+			return nil, 0, false
+		}
+		d := uint64(ch - '0')
+		if idx > (^uint64(0)-d)/10 {
+			return nil, 0, false
+		}
+		idx = idx*10 + d
+	}
+	if idx == 0 {
+		return nil, 0, false
 	}
 	return rest[:slash], idx, true
 }
@@ -60,19 +83,26 @@ func EncodeGap(from, to uint64) []byte {
 
 // DecodeGapRecord validates a RecordGap and returns its group and range.
 func DecodeGapRecord(rec WALRecord) (group string, from, to uint64, err error) {
-	s := string(rec.Key)
-	if rec.Kind != RecordGap || !strings.HasPrefix(s, gapKeyPrefix) || len(s) == len(gapKeyPrefix) {
-		return "", 0, 0, fmt.Errorf("%w: malformed gap record at LSN %d", ErrCorrupted, rec.LSN)
+	g, from, to, err := decodeGapRecordBytes(rec)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	return string(g), from, to, nil
+}
+
+func decodeGapRecordBytes(rec WALRecord) (group []byte, from, to uint64, err error) {
+	if rec.Kind != RecordGap || !bytes.HasPrefix(rec.Key, []byte(gapKeyPrefix)) || len(rec.Key) == len(gapKeyPrefix) {
+		return nil, 0, 0, fmt.Errorf("%w: malformed gap record at LSN %d", ErrCorrupted, rec.LSN)
 	}
 	from, n := binary.Uvarint(rec.Value)
 	if n <= 0 {
-		return "", 0, 0, fmt.Errorf("%w: malformed gap range at LSN %d", ErrCorrupted, rec.LSN)
+		return nil, 0, 0, fmt.Errorf("%w: malformed gap range at LSN %d", ErrCorrupted, rec.LSN)
 	}
 	to, m := binary.Uvarint(rec.Value[n:])
 	if m <= 0 || n+m != len(rec.Value) || from == 0 || to < from {
-		return "", 0, 0, fmt.Errorf("%w: malformed gap range at LSN %d", ErrCorrupted, rec.LSN)
+		return nil, 0, 0, fmt.Errorf("%w: malformed gap range at LSN %d", ErrCorrupted, rec.LSN)
 	}
-	return s[len(gapKeyPrefix):], from, to, nil
+	return rec.Key[len(gapKeyPrefix):], from, to, nil
 }
 
 // GroupRange is the Raft index range of one group observed in an archive.
@@ -97,64 +127,84 @@ type ArchiveGap struct {
 	Recorded          bool   `json:"recorded"`
 }
 
+type groupRangeEntry struct {
+	firstIndex uint64
+	lastIndex  uint64
+	entries    uint64
+}
+
 // continuityTracker checks per-group Raft index continuity over records in
 // LSN order. Records whose keys are not entry or gap keys are ignored.
+// Backed by a strictly pointer-free bytemap.Table so warm observation incurs
+// zero heap allocations and zero GC pointer scanning.
 type continuityTracker struct {
-	groups map[string]*GroupRange
+	groups bytemap.Table[groupRangeEntry]
 }
 
 func newContinuityTracker() *continuityTracker {
-	return &continuityTracker{groups: make(map[string]*GroupRange)}
+	return &continuityTracker{}
+}
+
+func (t *continuityTracker) lastIndex(group []byte) (uint64, bool) {
+	r, ok := t.groups.Get(group)
+	if !ok {
+		return 0, false
+	}
+	return r.lastIndex, true
 }
 
 // observe returns a non-nil gap when rec reveals missing indexes.
 func (t *continuityTracker) observe(rec WALRecord) (*ArchiveGap, error) {
 	switch rec.Kind {
 	case RecordGap:
-		group, from, to, err := DecodeGapRecord(rec)
+		group, from, to, err := decodeGapRecordBytes(rec)
 		if err != nil {
 			return nil, err
 		}
-		r := t.groups[group]
-		if r == nil {
-			r = &GroupRange{Group: group, FirstIndex: to + 1, LastIndex: to}
-			t.groups[group] = r
+		if r, ok := t.groups.GetPtr(group); !ok {
+			t.groups.Put(group, groupRangeEntry{firstIndex: to + 1, lastIndex: to})
 		} else {
-			if from != r.LastIndex+1 {
-				return nil, fmt.Errorf("%w: gap record for %q at LSN %d starts at index %d, expected %d", ErrCorrupted, group, rec.LSN, from, r.LastIndex+1)
+			if from != r.lastIndex+1 {
+				return nil, fmt.Errorf("%w: gap record for %q at LSN %d starts at index %d, expected %d", ErrCorrupted, string(group), rec.LSN, from, r.lastIndex+1)
 			}
-			r.LastIndex = to
+			r.lastIndex = to
 		}
-		return &ArchiveGap{Group: group, FromIndex: from, ToIndex: to, LSN: rec.LSN, TimestampUnixNano: rec.TimestampUnixNano, Recorded: true}, nil
+		return &ArchiveGap{Group: string(group), FromIndex: from, ToIndex: to, LSN: rec.LSN, TimestampUnixNano: rec.TimestampUnixNano, Recorded: true}, nil
 	case RecordPut:
-		group, index, ok := ParseEntryKey(rec.Key)
+		group, index, ok := parseEntryKeyBytes(rec.Key)
 		if !ok {
 			return nil, nil
 		}
-		r := t.groups[group]
-		if r == nil {
-			t.groups[group] = &GroupRange{Group: group, FirstIndex: index, LastIndex: index, Entries: 1}
+		r, found := t.groups.GetPtr(group)
+		if !found {
+			t.groups.Put(group, groupRangeEntry{firstIndex: index, lastIndex: index, entries: 1})
 			return nil, nil
 		}
-		if index <= r.LastIndex {
-			return nil, fmt.Errorf("%w: group %q index %d archived again at LSN %d (last %d)", ErrCorrupted, group, index, rec.LSN, r.LastIndex)
+		if index <= r.lastIndex {
+			return nil, fmt.Errorf("%w: group %q index %d archived again at LSN %d (last %d)", ErrCorrupted, string(group), index, rec.LSN, r.lastIndex)
 		}
 		var gap *ArchiveGap
-		if index != r.LastIndex+1 {
-			gap = &ArchiveGap{Group: group, FromIndex: r.LastIndex + 1, ToIndex: index - 1, LSN: rec.LSN, TimestampUnixNano: rec.TimestampUnixNano}
+		if index != r.lastIndex+1 {
+			gap = &ArchiveGap{Group: string(group), FromIndex: r.lastIndex + 1, ToIndex: index - 1, LSN: rec.LSN, TimestampUnixNano: rec.TimestampUnixNano}
 		}
-		r.LastIndex = index
-		r.Entries++
+		r.lastIndex = index
+		r.entries++
 		return gap, nil
 	}
 	return nil, nil
 }
 
 func (t *continuityTracker) ranges() []GroupRange {
-	out := make([]GroupRange, 0, len(t.groups))
-	for _, r := range t.groups {
-		out = append(out, *r)
-	}
+	out := make([]GroupRange, 0, t.groups.Len())
+	t.groups.Iterate(func(key []byte, r groupRangeEntry) bool {
+		out = append(out, GroupRange{
+			Group:      string(key),
+			FirstIndex: r.firstIndex,
+			LastIndex:  r.lastIndex,
+			Entries:    r.entries,
+		})
+		return true
+	})
 	sort.Slice(out, func(i, j int) bool { return out[i].Group < out[j].Group })
 	return out
 }
