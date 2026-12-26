@@ -117,7 +117,7 @@ func executeSharedScanChunk(
 	var qActive [MaxSharedScanQueries]bool
 	var qTopK [MaxSharedScanQueries]int
 	var hasAnyActive bool
-	var hasAnyTopK bool
+	var topKMask uint64
 
 	for q := range qCount {
 		dstTopK := results[q].TopK[:0]
@@ -132,7 +132,7 @@ func executeSharedScanChunk(
 		qSpan[q] = uint64(hi) - uint64(lo)
 		if k := queries[q].TopK; k > 0 {
 			qTopK[q] = k
-			hasAnyTopK = true
+			topKMask |= uint64(1) << uint(q)
 			if cap(sc.heaps[q]) < k {
 				sc.heaps[q] = make([]SharedScanTopKItem, 0, k)
 			} else {
@@ -159,7 +159,7 @@ func executeSharedScanChunk(
 	// CPU registers — zero hit-mask zeroing, zero TZCNT loop, zero random RMW
 	// into results[q], and initialized min/max sentinels eliminate the count==0
 	// branch inside the inner loop.
-	if !hasAnyTopK {
+	if topKMask == 0 {
 		var rMin [MaxSharedScanQueries]int64
 		var rMax [MaxSharedScanQueries]int64
 		var rSum [MaxSharedScanQueries]int64
@@ -182,7 +182,6 @@ func executeSharedScanChunk(
 				}
 				lo := uint64(qLo[q])
 				span := qSpan[q]
-				cAll := rCntAll[q]
 				cVal := rCntVal[q]
 				sum := rSum[q]
 				mn := rMin[q]
@@ -191,7 +190,6 @@ func executeSharedScanChunk(
 					for r := range blkLen {
 						if uint64(keys[r])-lo <= span {
 							v := vals[r]
-							cAll++
 							cVal++
 							sum += v
 							if v < mn {
@@ -202,7 +200,10 @@ func executeSharedScanChunk(
 							}
 						}
 					}
+					rCntVal[q] = cVal
+					rCntAll[q] = cVal
 				} else {
+					cAll := rCntAll[q]
 					for r := range blkLen {
 						if uint64(keys[r])-lo <= span {
 							cAll++
@@ -220,9 +221,9 @@ func executeSharedScanChunk(
 							}
 						}
 					}
+					rCntAll[q] = cAll
+					rCntVal[q] = cVal
 				}
-				rCntAll[q] = cAll
-				rCntVal[q] = cVal
 				rSum[q] = sum
 				rMin[q] = mn
 				rMax[q] = mx
@@ -246,6 +247,12 @@ func executeSharedScanChunk(
 
 	// Mixed aggregate + Top-K path: evaluate all Q predicates into a uint64
 	// per-row hit mask and update matching accumulators/heaps in one pass.
+	var rMin [MaxSharedScanQueries]int64
+	var rMax [MaxSharedScanQueries]int64
+	for q := range qCount {
+		rMin[q] = math.MaxInt64
+		rMax[q] = math.MinInt64
+	}
 	for start := 0; start < nRows; start += sharedScanBlock {
 		end := min(start+sharedScanBlock, nRows)
 		blkLen := end - start
@@ -277,18 +284,21 @@ func executeSharedScanChunk(
 			row := start + r
 			v := vals[r]
 			vOk := valValid == nil || (valValid[row>>6]&(uint64(1)<<uint(row&63))) != 0
-			sk := sortKeys[row]
-			skOk := sortValid == nil || (sortValid[row>>6]&(uint64(1)<<uint(row&63))) != 0
-			rid := uint64(row)
-			if rowIDs != nil {
-				rid = rowIDs[row]
-			}
-			cand := SharedScanTopKItem{
-				RowID:     rid,
-				SortKey:   sk,
-				SortValid: skOk,
-				Val:       v,
-				ValValid:  vOk,
+			var cand SharedScanTopKItem
+			if m&topKMask != 0 {
+				sk := sortKeys[row]
+				skOk := sortValid == nil || (sortValid[row>>6]&(uint64(1)<<uint(row&63))) != 0
+				rid := uint64(row)
+				if rowIDs != nil {
+					rid = rowIDs[row]
+				}
+				cand = SharedScanTopKItem{
+					RowID:     rid,
+					SortKey:   sk,
+					SortValid: skOk,
+					Val:       v,
+					ValValid:  vOk,
+				}
 			}
 			for m != 0 {
 				q := bits.TrailingZeros64(m)
@@ -296,20 +306,13 @@ func executeSharedScanChunk(
 				res := &results[q]
 				res.CountAll++
 				if vOk {
-					if res.CountVal == 0 {
-						res.CountVal = 1
-						res.Sum = v
-						res.Min = v
-						res.Max = v
-					} else {
-						res.CountVal++
-						res.Sum += v
-						if v < res.Min {
-							res.Min = v
-						}
-						if v > res.Max {
-							res.Max = v
-						}
+					res.CountVal++
+					res.Sum += v
+					if v < rMin[q] {
+						rMin[q] = v
+					}
+					if v > rMax[q] {
+						rMax[q] = v
 					}
 				}
 				if k := qTopK[q]; k > 0 {
@@ -319,11 +322,13 @@ func executeSharedScanChunk(
 		}
 	}
 
-	if hasAnyTopK {
-		for q := range qCount {
-			if qTopK[q] > 0 && len(sc.heaps[q]) > 0 {
-				results[q].TopK = TopKDrainInto(results[q].TopK, sc.heaps[q], sharedScanTopKBetter)
-			}
+	for q := range qCount {
+		if results[q].CountVal > 0 {
+			results[q].Min = rMin[q]
+			results[q].Max = rMax[q]
+		}
+		if qTopK[q] > 0 && len(sc.heaps[q]) > 0 {
+			results[q].TopK = TopKDrainInto(results[q].TopK, sc.heaps[q], sharedScanTopKBetter)
 		}
 	}
 }

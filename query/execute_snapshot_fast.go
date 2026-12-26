@@ -385,11 +385,44 @@ func (w *Workspace) growStringGroups() {
 }
 
 func stringGroupHash(text string) uint32 {
-	hash := uint32(2166136261)
-	for i := 0; i < len(text); i++ {
-		hash = (hash ^ uint32(text[i])) * 16777619
+	n := len(text)
+	h := uint64(0x9e3779b97f4a7c15) ^ uint64(n)*0xbf58476d1ce4e5b9
+	i := 0
+	for i+8 <= n {
+		k := uint64(text[i]) |
+			uint64(text[i+1])<<8 |
+			uint64(text[i+2])<<16 |
+			uint64(text[i+3])<<24 |
+			uint64(text[i+4])<<32 |
+			uint64(text[i+5])<<40 |
+			uint64(text[i+6])<<48 |
+			uint64(text[i+7])<<56
+		h = (h ^ k) * 0x94d049bb133111eb
+		h ^= h >> 27
+		i += 8
 	}
-	hash ^= hash >> 16
-	hash *= 0x7feb352d
-	return hash ^ hash>>15
+	if i+4 <= n {
+		k := uint64(text[i]) |
+			uint64(text[i+1])<<8 |
+			uint64(text[i+2])<<16 |
+			uint64(text[i+3])<<24
+		h = (h ^ k) * 0x94d049bb133111eb
+		i += 4
+	}
+	var tail uint64
+	switch n - i {
+	case 3:
+		tail = uint64(text[i]) | uint64(text[i+1])<<8 | uint64(text[i+2])<<16
+	case 2:
+		tail = uint64(text[i]) | uint64(text[i+1])<<8
+	case 1:
+		tail = uint64(text[i])
+	}
+	if tail != 0 {
+		h = (h ^ tail) * 0xbf58476d1ce4e5b9
+	}
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	return uint32(h ^ (h >> 32))
 }
