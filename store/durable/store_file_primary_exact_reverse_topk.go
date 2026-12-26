@@ -113,6 +113,12 @@ type OrderedTopKOptions struct {
 	// Subfields optionally requests extracting a single top-level JSON object
 	// member for specified projKeys indices via MaskProjectScratch.SetSubfields.
 	Subfields []storeio.MaskSubfieldSpec
+	// JoinFilter optionally pushes a DenseDomainFilter / L1 SplitBlockBloom64
+	// directly into index-term collection for FilterOrderCol (0-based within
+	// [0, orderCols)). Non-matching terms are dropped before pinning any primary
+	// leaf bucket or decoding payload columns.
+	JoinFilter     *storeio.JoinKeyFilter
+	FilterOrderCol int
 }
 
 func (s *Snapshot) VisitIndexPrefixOrderedTopK(
@@ -311,6 +317,41 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 	}
 	numLeafCols := len(leafProjKeys)
 
+	useJoinFilter := opts.JoinFilter != nil && opts.JoinFilter.Active() &&
+		opts.FilterOrderCol >= 0 && opts.FilterOrderCol < orderCols
+	var filterTextBuf [256]byte
+	var filterDecBuf [storeio.IndexTermMaxKeyBytes + 32]byte
+	termPassesJoinFilter := func(key []byte, prefixEnd int) bool {
+		if !useJoinFilter || prefixEnd <= 0 || 1+prefixEnd >= len(key)-1 {
+			return true
+		}
+		suf := key[1+prefixEnd : len(key)-1]
+		ft := filterTextBuf[:0]
+		if cv, fOK := decodeOrderSuffixString(suf, opts.FilterOrderCol, &ft); fOK {
+			return opts.JoinFilter.MayContainBytes(cv.Raw)
+		}
+		// Fallback for numeric / general ascending components (single decode).
+		off := 0
+		for col := 0; col <= opts.FilterOrderCol; col++ {
+			if off >= len(suf) {
+				return true
+			}
+			comp, raw, next, err := orderedkey.DecodeComponent(filterDecBuf[:0], suf, off)
+			if err != nil || next <= off {
+				return true
+			}
+			if col == opts.FilterOrderCol {
+				if comp.Kind == orderedkey.KindNumber {
+					if iv, iOK := storeio.CanonicalIntValue(raw); iOK {
+						return opts.JoinFilter.MayContainInt64(iv)
+					}
+				}
+				return true
+			}
+			off = next
+		}
+		return true
+	}
 	var termSeq uint32
 	var termSeqBase uint32
 	allKeysChecked := false
@@ -369,7 +410,7 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 				}
 				var prefixEnd int
 				if allKeysChecked {
-					if useCovered {
+					if useCovered || useJoinFilter {
 						if uniformPrefix {
 							prefixEnd = uniformPrefixLen
 						} else if len(validPrefix) > 0 && bytes.HasPrefix(key, validPrefix) {
@@ -417,10 +458,15 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 						if !wOK || (useCovered && wPrefixEnd == 0) {
 							return false, nil
 						}
-						if err := resolve(waiting[0], wPrefixEnd); err != nil {
-							return false, err
+						if !useJoinFilter || termPassesJoinFilter(waiting[0], wPrefixEnd) {
+							if err := resolve(waiting[0], wPrefixEnd); err != nil {
+								return false, err
+							}
 						}
 						waiting = waiting[1:]
+					}
+					if useJoinFilter && !termPassesJoinFilter(key, prefixEnd) {
+						continue
 					}
 					// The postings of one term can fill several leaves. The
 					// lookup returns all of them, so only one leaf asks.
@@ -436,6 +482,8 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 						continue
 					}
 					// No row with this term changed, so its leaf is the answer.
+				} else if useJoinFilter && !termPassesJoinFilter(key, prefixEnd) {
+					continue
 				}
 				lastLen := len(sc.lastKey)
 				keyLen := len(key)
@@ -469,6 +517,9 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 			wOK, wPrefixEnd := checkOrderedTermKeyPrefix(key, prefixLen, minArity, &orderKinds, &orderKindsSet)
 			if !wOK || (useCovered && wPrefixEnd == 0) {
 				return false, nil
+			}
+			if useJoinFilter && !termPassesJoinFilter(key, wPrefixEnd) {
+				continue
 			}
 			if err := resolve(key, wPrefixEnd); err != nil {
 				return false, err
@@ -673,10 +724,20 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 		var nextLocal [256]int16
 		var lastBucket storeio.BucketID
 		lastBI := -1
+		var lastTileID uint32
+		var lastLiveWord uint64
+		hasLastTile := false
 		for i := range n {
 			p := chunk[i]
-			if !merged && p.bits&^epoch.live.word(p.tileID) != 0 {
-				return false, false, storeio.ErrPrimaryExactIndexCorrupt
+			if !merged {
+				if !hasLastTile || p.tileID != lastTileID {
+					lastTileID = p.tileID
+					lastLiveWord = epoch.live.word(p.tileID)
+					hasLastTile = true
+				}
+				if p.bits&^lastLiveWord != 0 {
+					return false, false, storeio.ErrPrimaryExactIndexCorrupt
+				}
 			}
 			if bits.OnesCount64(p.bits) != 1 {
 				return false, false, nil

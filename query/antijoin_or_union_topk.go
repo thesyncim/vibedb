@@ -3,6 +3,8 @@ package query
 import (
 	"errors"
 	"math/bits"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 // AntiJoinOp selects the SQL exclusion semantics executed by EvalAntiJoinInto.
@@ -80,6 +82,7 @@ type antiJoinTenantSlot struct {
 type AntiJoinScratch struct {
 	epoch      uint32
 	bits       []uint64
+	bloom      storeio.SplitBlockBloom64
 	keySlots   []antiJoinKeySlot
 	slots      []antiJoinSlot
 	nullTid    []antiJoinTenantSlot
@@ -137,8 +140,8 @@ func (sc *AntiJoinScratch) ensureKeySlots(need int) uint64 {
 	return uint64(len(sc.keySlots) - 1)
 }
 
-func (sc *AntiJoinScratch) insertUnscopedKey(mask uint64, epoch uint32, key int64) {
-	idx := antiJoinHash64(uint64(key)) & mask
+func (sc *AntiJoinScratch) insertUnscopedKeyHash(mask uint64, epoch uint32, h uint64, key int64) {
+	idx := h & mask
 	for {
 		s := &sc.keySlots[idx]
 		if s.epoch != epoch {
@@ -153,8 +156,8 @@ func (sc *AntiJoinScratch) insertUnscopedKey(mask uint64, epoch uint32, key int6
 	}
 }
 
-func (sc *AntiJoinScratch) containsUnscopedKey(mask uint64, epoch uint32, key int64) bool {
-	idx := antiJoinHash64(uint64(key)) & mask
+func (sc *AntiJoinScratch) containsUnscopedKeyHash(mask uint64, epoch uint32, h uint64, key int64) bool {
+	idx := h & mask
 	for {
 		s := &sc.keySlots[idx]
 		if s.epoch != epoch {
@@ -165,6 +168,14 @@ func (sc *AntiJoinScratch) containsUnscopedKey(mask uint64, epoch uint32, key in
 		}
 		idx = (idx + 1) & mask
 	}
+}
+
+func (sc *AntiJoinScratch) insertUnscopedKey(mask uint64, epoch uint32, key int64) {
+	sc.insertUnscopedKeyHash(mask, epoch, antiJoinHash64(uint64(key)), key)
+}
+
+func (sc *AntiJoinScratch) containsUnscopedKey(mask uint64, epoch uint32, key int64) bool {
+	return sc.containsUnscopedKeyHash(mask, epoch, antiJoinHash64(uint64(key)), key)
 }
 
 func (sc *AntiJoinScratch) ensureSlots(need int) uint64 {
@@ -362,7 +373,31 @@ func EvalAntiJoinInto(
 			}
 
 			excludeNullProbe := op == AntiJoinNotIn
-			if lhsAllValid {
+			if lhsAllValid && cap(dst) >= lhsN {
+				out := dst[:lhsN]
+				_ = out[lhsN-1]
+				w := 0
+				keys := lhs.Keys
+				i := 0
+				for ; i+antiJoinBatchSize <= lhsN; i += antiJoinBatchSize {
+					for j := range antiJoinBatchSize {
+						r := i + j
+						off := uint64(keys[r]) - minU
+						out[w] = uint32(r)
+						if off >= span || (bm[off>>6]>>(off&63))&1 == 0 {
+							w++
+						}
+					}
+				}
+				for ; i < lhsN; i++ {
+					off := uint64(keys[i]) - minU
+					out[w] = uint32(i)
+					if off >= span || (bm[off>>6]>>(off&63))&1 == 0 {
+						w++
+					}
+				}
+				dst = out[:w]
+			} else if lhsAllValid {
 				i := 0
 				for ; i+antiJoinBatchSize <= lhsN; i += antiJoinBatchSize {
 					for j := range antiJoinBatchSize {
@@ -397,32 +432,84 @@ func EvalAntiJoinInto(
 			return dst, stats, nil
 		}
 
-		// Wide-range epoch-stamped hash table path (16 B cache-compact slots, single hash).
+		// Wide-range L1 split-block bloom filter + epoch-stamped hash table path.
+		// Every non-matching probe row is rejected in 1 L1 cache-line touch before
+		// touching the larger L2/L3 keySlots table (single hash reused for both).
 		epoch := sc.nextEpoch()
 		mask := sc.ensureKeySlots(rhsN)
-		for i := range rhsN {
-			if !rhsAllValid && !rhs.Valid[i] {
-				continue
+		useBloom := rhsN >= 64
+		if useBloom {
+			sc.bloom.Reset(rhsN)
+			for i := range rhsN {
+				if !rhsAllValid && !rhs.Valid[i] {
+					continue
+				}
+				k := rhs.Keys[i]
+				h := antiJoinHash64(uint64(k))
+				sc.bloom.InsertHash(h)
+				sc.insertUnscopedKeyHash(mask, epoch, h, k)
 			}
-			sc.insertUnscopedKey(mask, epoch, rhs.Keys[i])
+		} else {
+			sc.bloom.Disable()
+			for i := range rhsN {
+				if !rhsAllValid && !rhs.Valid[i] {
+					continue
+				}
+				sc.insertUnscopedKey(mask, epoch, rhs.Keys[i])
+			}
 		}
 		excludeNullProbe := op == AntiJoinNotIn
-		if lhsAllValid {
+		if lhsAllValid && cap(dst) >= lhsN && useBloom {
+			out := dst[:lhsN]
+			_ = out[lhsN-1]
+			w := 0
+			keys := lhs.Keys
+			bloom := &sc.bloom
+			var hBuf [64]uint64
+			for base := 0; base < lhsN; base += 64 {
+				n := min(64, lhsN-base)
+				chunk := keys[base : base+n]
+				for j, k := range chunk {
+					hBuf[j] = antiJoinHash64(uint64(k))
+				}
+				hitMask := bloom.MayContainHashesMask(hBuf[:n])
+				if hitMask == 0 {
+					for j := range n {
+						out[w] = uint32(base + j)
+						w++
+					}
+					continue
+				}
+				for j, k := range chunk {
+					out[w] = uint32(base + j)
+					if (hitMask>>uint(j))&1 == 0 || !sc.containsUnscopedKeyHash(mask, epoch, hBuf[j], k) {
+						w++
+					}
+				}
+			}
+			dst = out[:w]
+		} else if lhsAllValid {
+			bloom := &sc.bloom
 			i := 0
 			for ; i+antiJoinBatchSize <= lhsN; i += antiJoinBatchSize {
 				for j := range antiJoinBatchSize {
 					r := i + j
-					if !sc.containsUnscopedKey(mask, epoch, lhs.Keys[r]) {
+					k := lhs.Keys[r]
+					h := antiJoinHash64(uint64(k))
+					if (useBloom && !bloom.MayContainHash(h)) || !sc.containsUnscopedKeyHash(mask, epoch, h, k) {
 						dst = append(dst, uint32(r))
 					}
 				}
 			}
 			for ; i < lhsN; i++ {
-				if !sc.containsUnscopedKey(mask, epoch, lhs.Keys[i]) {
+				k := lhs.Keys[i]
+				h := antiJoinHash64(uint64(k))
+				if (useBloom && !bloom.MayContainHash(h)) || !sc.containsUnscopedKeyHash(mask, epoch, h, k) {
 					dst = append(dst, uint32(i))
 				}
 			}
 		} else {
+			bloom := &sc.bloom
 			for i := range lhsN {
 				if !lhs.Valid[i] {
 					if !excludeNullProbe {
@@ -430,7 +517,9 @@ func EvalAntiJoinInto(
 					}
 					continue
 				}
-				if !sc.containsUnscopedKey(mask, epoch, lhs.Keys[i]) {
+				k := lhs.Keys[i]
+				h := antiJoinHash64(uint64(k))
+				if (useBloom && !bloom.MayContainHash(h)) || !sc.containsUnscopedKeyHash(mask, epoch, h, k) {
 					dst = append(dst, uint32(i))
 				}
 			}
@@ -610,6 +699,8 @@ type OrUnionTopKScratch struct {
 	epoch       uint32
 	seenEpoch   []uint32
 	memberSlots []memberEntitySlot
+	memberBuf   []int64
+	memberBloom storeio.SplitBlockBloom64
 	heap        []OrUnionTopKRow
 	pkSlots     []entityPKSlot
 	pkMask      uint64
@@ -821,8 +912,8 @@ func (sc *OrUnionTopKScratch) ensureMemberSlots(need int) uint64 {
 	return uint64(len(sc.memberSlots) - 1)
 }
 
-func (sc *OrUnionTopKScratch) insertMember(mask uint64, epoch uint32, eid int64) {
-	idx := antiJoinHash64(uint64(eid)) & mask
+func (sc *OrUnionTopKScratch) insertMemberHash(mask uint64, epoch uint32, h uint64, eid int64) {
+	idx := h & mask
 	for {
 		s := &sc.memberSlots[idx]
 		if s.epoch != epoch {
@@ -837,8 +928,8 @@ func (sc *OrUnionTopKScratch) insertMember(mask uint64, epoch uint32, eid int64)
 	}
 }
 
-func (sc *OrUnionTopKScratch) hasMember(mask uint64, epoch uint32, eid int64) bool {
-	idx := antiJoinHash64(uint64(eid)) & mask
+func (sc *OrUnionTopKScratch) hasMemberHash(mask uint64, epoch uint32, h uint64, eid int64) bool {
+	idx := h & mask
 	for {
 		s := &sc.memberSlots[idx]
 		if s.epoch != epoch {
@@ -849,6 +940,14 @@ func (sc *OrUnionTopKScratch) hasMember(mask uint64, epoch uint32, eid int64) bo
 		}
 		idx = (idx + 1) & mask
 	}
+}
+
+func (sc *OrUnionTopKScratch) insertMember(mask uint64, epoch uint32, eid int64) {
+	sc.insertMemberHash(mask, epoch, antiJoinHash64(uint64(eid)), eid)
+}
+
+func (sc *OrUnionTopKScratch) hasMember(mask uint64, epoch uint32, eid int64) bool {
+	return sc.hasMemberHash(mask, epoch, antiJoinHash64(uint64(eid)), eid)
 }
 
 // greatestTS computes SQL GREATEST(last_event_at, created_at):
@@ -1015,22 +1114,66 @@ func EvalOrUnionTopKInto(
 		return orUnionDrainDesc(dst, heap), stats, nil
 	}
 
-	// Single-pass fallback with epoch-stamped membership set and dynamic cutoff.
+	// Single-pass fallback: collect ONLY matching (tenant, account) member IDs
+	// first so memberSlots and L1 SplitBlockBloom64 are sized to |account_members|
+	// instead of total |memberships| (avoiding multi-MB L3 table probes).
 	var memberMask uint64
 	hasMembers := false
-	if len(memberships.EntityID) > 0 {
-		memberMask = sc.ensureMemberSlots(len(memberships.EntityID))
-		for i := range len(memberships.EntityID) {
-			if memberships.TenantID[i] != req.TenantID || memberships.AccountID[i] != req.AccountID {
+	useMemberBloom := false
+	if sc.acctBuiltFor == len(memberships.EntityID) && sc.acctMask != 0 {
+		mids := sc.lookupMemberEntities(req.TenantID, req.AccountID)
+		if len(mids) > 0 {
+			stats.MembersScanned = uint64(len(mids))
+			memberMask = sc.ensureMemberSlots(len(mids))
+			useMemberBloom = len(mids) >= 32
+			if useMemberBloom {
+				sc.memberBloom.Reset(len(mids))
+			} else {
+				sc.memberBloom.Disable()
+			}
+			for _, eid := range mids {
+				h := antiJoinHash64(uint64(eid))
+				if useMemberBloom {
+					sc.memberBloom.InsertHash(h)
+				}
+				sc.insertMemberHash(memberMask, epoch, h, eid)
+			}
+			hasMembers = true
+		}
+	} else if len(memberships.EntityID) > 0 {
+		sc.memberBuf = sc.memberBuf[:0]
+		mTen := memberships.TenantID
+		mAcc := memberships.AccountID
+		mEnt := memberships.EntityID
+		reqT, reqA := req.TenantID, req.AccountID
+		for i := range mEnt {
+			if mAcc[i] != reqA || mTen[i] != reqT {
 				continue
 			}
-			stats.MembersScanned++
-			sc.insertMember(memberMask, epoch, memberships.EntityID[i])
+			sc.memberBuf = append(sc.memberBuf, mEnt[i])
+		}
+		if len(sc.memberBuf) > 0 {
+			stats.MembersScanned = uint64(len(sc.memberBuf))
+			memberMask = sc.ensureMemberSlots(len(sc.memberBuf))
+			useMemberBloom = len(sc.memberBuf) >= 32
+			if useMemberBloom {
+				sc.memberBloom.Reset(len(sc.memberBuf))
+			} else {
+				sc.memberBloom.Disable()
+			}
+			for _, eid := range sc.memberBuf {
+				h := antiJoinHash64(uint64(eid))
+				if useMemberBloom {
+					sc.memberBloom.InsertHash(h)
+				}
+				sc.insertMemberHash(memberMask, epoch, h, eid)
+			}
 			hasMembers = true
 		}
 	}
 
 	entN := len(entities.EntityID)
+	mBloom := &sc.memberBloom
 	for r := range entN {
 		if entities.TenantID[r] != req.TenantID {
 			continue
@@ -1042,7 +1185,13 @@ func EvalOrUnionTopKInto(
 			continue
 		}
 		isPub := entities.PublicFlag[r]
-		isMem := hasMembers && sc.hasMember(memberMask, epoch, eid)
+		isMem := false
+		if hasMembers {
+			h := antiJoinHash64(uint64(eid))
+			if (!useMemberBloom || mBloom.MayContainHash(h)) && sc.hasMemberHash(memberMask, epoch, h, eid) {
+				isMem = true
+			}
+		}
 		if !isPub && !isMem {
 			continue
 		}
