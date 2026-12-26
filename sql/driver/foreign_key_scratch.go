@@ -271,14 +271,32 @@ func (p *fkMutationPlan) closeSnapshots() {
 
 func (p *fkMutationPlan) getSnapshot(name string) (*durable.Snapshot, error) {
 	if p.tx != nil {
-		if _, err := p.getTable(name); err != nil {
-			return nil, err
+		if st := p.tx.tables[name]; st != nil {
+			if st.truncated {
+				return nil, nil
+			}
+			return st.snapshot, nil
 		}
-		st := p.tx.tables[name]
-		if st == nil || st.truncated {
-			return nil, nil
+		if p.tx.isolation == IsolationReadCommitted {
+			// Lease a plan-local snapshot closed by p.close() without mutating
+			// p.tx.tables or calling conflicts.begin() under db.mu.RLock().
+			layout, ok := p.tx.tableLayoutAtBegin(name)
+			if !ok {
+				return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
+			}
+			if cur := p.db.tables[name]; cur == nil || cur != layout.incarnation {
+				return nil, fmt.Errorf("%w: table %q was dropped or replaced during a READ COMMITTED transaction", ErrTransactionConflict, name)
+			}
+		} else {
+			if _, err := p.getTable(name); err != nil {
+				return nil, err
+			}
+			st := p.tx.tables[name]
+			if st == nil || st.truncated {
+				return nil, nil
+			}
+			return st.snapshot, nil
 		}
-		return st.snapshot, nil
 	}
 	if p.memory != nil {
 		return nil, nil

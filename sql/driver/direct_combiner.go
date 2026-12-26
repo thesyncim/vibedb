@@ -641,12 +641,13 @@ func popDirectWriteLeaderLocked(dc *directWriteCombiner) *directWriteReq {
 
 func (d *database) applySingleDirectWriteLocked(t *table, r *directWriteReq) bool {
 	if r.kind == directWriteUpdate {
+		before := t.collection.LatestGeneration()
 		h, updated, derr := t.collection.UpdateJSONIntFieldDirect(r.key, r.fieldKey, r.op, r.operand)
 		r.handled = h
 		r.updated = updated
 		r.err = derr
-		return h && updated && derr == nil && !t.conflicts.recordWriteNoActiveAtomic() &&
-			enqueuePendingConflict(d, t, r.key, nil, 0)
+		return h && ((updated && derr == nil) || (derr != nil && collectionMutationPublished(t.collection, before, derr))) &&
+			!t.conflicts.recordWriteNoActiveAtomic() && enqueuePendingConflict(d, t, r.key, nil, 0)
 	}
 	col := t.collection
 	found, err := col.LatestContainsKey(r.key)
@@ -661,7 +662,7 @@ func (d *database) applySingleDirectWriteLocked(t *table, r *directWriteReq) boo
 		} else {
 			_, err = col.Put(r.key, r.doc)
 		}
-		if err == nil || col.LatestGeneration() != before {
+		if collectionMutationPublished(col, before, err) {
 			if !t.conflicts.recordWriteNoActiveAtomic() {
 				drainNow = enqueuePendingConflict(d, t, r.key, nil, 0)
 			}
@@ -689,6 +690,7 @@ func (d *database) applyDirectUpdateRunLocked(t *table, local *[directWriteMaxBa
 			Operand:  r.operand,
 		}
 	}
+	before := t.collection.LatestGeneration()
 	batchErr := t.collection.UpdateJSONIntFieldDirectBatch(ops)
 	drainNow := false
 	for i := range k {
@@ -700,8 +702,8 @@ func (d *database) applyDirectUpdateRunLocked(t *table, local *[directWriteMaxBa
 		} else if batchErr != nil && ops[i].Handled {
 			r.err = batchErr
 		}
-		if ops[i].Handled && ops[i].Updated && r.err == nil && !t.conflicts.recordWriteNoActiveAtomic() &&
-			enqueuePendingConflict(d, t, r.key, nil, 0) {
+		if ops[i].Handled && ((ops[i].Updated && r.err == nil) || (r.err != nil && collectionMutationPublished(t.collection, before, r.err))) &&
+			!t.conflicts.recordWriteNoActiveAtomic() && enqueuePendingConflict(d, t, r.key, nil, 0) {
 			drainNow = true
 		}
 	}
@@ -770,6 +772,11 @@ func (d *database) applyDirectInsertRunLocked(t *table, local *[directWriteMaxBa
 			r.err = err
 		}
 		if !pub[i] {
+			if errs[i] != nil && col.PersistenceError() != nil &&
+				!t.conflicts.recordWriteNoActiveAtomic() &&
+				enqueuePendingConflict(d, t, r.key, nil, 0) {
+				drainNow = true
+			}
 			continue
 		}
 		anyPub = true

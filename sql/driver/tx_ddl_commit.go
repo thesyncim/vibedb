@@ -24,6 +24,7 @@ func (t *tx) commitWithDDL() error {
 	d := t.conn.db
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.drainPendingConflictsLocked()
 	if d.closed {
 		return sqldriver.ErrBadConn
 	}
@@ -369,6 +370,37 @@ func (t *tx) commitWithDDL() error {
 		plan.candidate = cand
 	}
 
+	// Pre-compile any created/replaced property graphs before committing
+	// dmlOnlyDirty tables so a compilation error never leaves DML committed.
+	type compiledPGEntry struct {
+		name     string
+		meta     *propertyGraphMeta
+		compiled *propertyGraph
+	}
+	var compiledPGs []compiledPGEntry
+	if hasPropertyGraphChanges {
+		var pgCompileErr error
+		ddl.graphs.each(func(key []byte, rec *ddlPropGraphRecord) bool {
+			if rec.flags&ddlGraphCreated == 0 {
+				return true
+			}
+			name := string(key)
+			if gm, ok := t.propertyGraphs[name]; ok && gm != nil {
+				compiled, cErr := compilePropertyGraphFromMeta(name, gm)
+				if cErr != nil {
+					pgCompileErr = cErr
+					return false
+				}
+				compiledPGs = append(compiledPGs, compiledPGEntry{name: name, meta: gm, compiled: compiled})
+			}
+			return true
+		})
+		if pgCompileErr != nil {
+			discardBuilt()
+			return pgCompileErr
+		}
+	}
+
 	// 5. Commit dmlOnlyDirty tables (tables untouched by DDL in this tx).
 	if len(dmlOnlyDirty) > 0 {
 		for i := range dmlOnlyDirty {
@@ -389,6 +421,10 @@ func (t *tx) commitWithDDL() error {
 		}
 		for i := range dmlOnlyDirty {
 			if err := validateTransactionUniqueCommit(dmlOnlyDirty[i].table, dmlOnlyDirty[i].state); err != nil {
+				discardBuilt()
+				return err
+			}
+			if err := d.validateTxExcludeLocked(dmlOnlyDirty[i].name, dmlOnlyDirty[i].state, nil); err != nil {
 				discardBuilt()
 				return err
 			}
@@ -559,36 +595,10 @@ func (t *tx) commitWithDDL() error {
 			delete(d.propertyGraphs, gName)
 			return true
 		})
-		var pgCompileErr error
-		ddl.graphs.each(func(key []byte, rec *ddlPropGraphRecord) bool {
-			if rec.flags&ddlGraphCreated == 0 {
-				return true
-			}
-			name := string(key)
-			if gm, ok := t.propertyGraphs[name]; ok && gm != nil {
-				compiled, cErr := compilePropertyGraphFromMeta(name, gm)
-				if cErr != nil {
-					pgCompileErr = cErr
-					return false
-				}
-				d.catalog.PropertyGraphs[name] = gm
-				d.propertyGraphs[name] = compiled
-			}
-			return true
-		})
-		if pgCompileErr != nil {
-			d.tables = savedTables
-			d.catalog.Tables = savedCatalogTables
-			d.catalog.Views = savedCatalogViews
-			d.catalog.PropertyGraphs = savedCatalogPropertyGraphs
-			d.propertyGraphs = savedPropertyGraphs
-			d.catalog.Sequences = savedCatalogSeqs
-			d.catalog.Grants = savedGrants
-			d.retired = d.retired[:retiredBefore]
-			d.catalogWritePending = previousPending
-			rErr := rollbackTxnLog()
-			discardBuilt()
-			return errors.Join(pgCompileErr, rErr)
+		for i := range compiledPGs {
+			pg := compiledPGs[i]
+			d.catalog.PropertyGraphs[pg.name] = pg.meta
+			d.propertyGraphs[pg.name] = pg.compiled
 		}
 	}
 

@@ -338,11 +338,11 @@ func restoreSavepointTable(state *txTable, mark *savepointTableMark) error {
 				if !exists {
 					return true
 				}
-				state.writes.delta += rowDelta(previous) - rowDelta(current)
 				if err := spill.restore(key, previous); err != nil {
 					restoreErr = err
 					return false
 				}
+				state.writes.delta += rowDelta(previous) - rowDelta(current)
 				return true
 			}
 			entry, exists := state.writes.entry(key)

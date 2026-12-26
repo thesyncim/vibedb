@@ -194,16 +194,24 @@ type txDDLState struct {
 
 type txTableDDLSnapshot struct {
 	incarnation       *table
+	origIncarnation   *table
 	snapshot          *durable.Snapshot
 	writes            txWriteSet
 	primaryKey        string
+	primaryKeys       []string
 	primary           vibejson.CompiledPointer
 	schema            *store.Schema
 	uniqueIndexes     []indexMeta
 	limits            durable.Options
+	batchDocuments    int
+	batchBytes        int
 	conflicts         *txConflictClock
 	conflictRevision  uint64
 	statementRevision uint64
+	serialReadCoarse  bool
+	serialReadSet     *bytemap.Set
+	serialReadOrder   []string
+	serialReadBytes   int
 	stagedBytes       int
 	highWaterKeys     int
 	highWaterBytes    int
@@ -551,7 +559,7 @@ func (t *tx) recordBaseSequenceLocked(name string) {
 
 // ensureShadowTableMaterializedLocked ensures an existing table is loaded into
 // t.tables[name] with its committed snapshot so DDL + DML operate on one
-// coherent transaction state. Caller holds d.mu.RLock().
+// coherent transaction state. Caller holds d.mu.Lock().
 func (t *tx) ensureShadowTableMaterializedLocked(ctx context.Context, name string) (*txTable, error) {
 	if t.isDroppedTable(name) {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
@@ -634,7 +642,7 @@ func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointD
 		if state == nil {
 			continue
 		}
-		snap := cloneTxTableForDDLSavepoint(state)
+		snap := cloneTxTableForDDLSavepoint(state, t.isShadowManagedTable(name))
 		if mark := frame.tableMark(name); mark != nil {
 			// Rewind cloned pending/order back to the exact state at frame.
 			snap.writes.truncate(mark.orderLen)
@@ -680,7 +688,7 @@ func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
 		if state == nil {
 			continue
 		}
-		backup.tables = append(backup.tables, txTableDDLSnapshotEntry{name: name, snap: cloneTxTableForDDLSavepoint(state)})
+		backup.tables = append(backup.tables, txTableDDLSnapshotEntry{name: name, snap: cloneTxTableForDDLSavepoint(state, t.isShadowManagedTable(name))})
 	}
 	return backup
 }
@@ -720,19 +728,32 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 	for i := range backup.tables {
 		name := backup.tables[i].name
 		snap := &backup.tables[i].snap
+		inc := cloneShadowTable(snap.incarnation)
+		if snap.origIncarnation != nil {
+			if _, managed := ddl.tableInfo(name); !managed {
+				inc = snap.origIncarnation
+			}
+		}
 		st := &txTable{
 			name:              name,
-			incarnation:       cloneShadowTable(snap.incarnation),
+			incarnation:       inc,
 			snapshot:          snap.snapshot,
 			writes:            snap.writes.cloneHeap(),
 			primaryKey:        snap.primaryKey,
+			primaryKeys:       slices.Clone(snap.primaryKeys),
 			primary:           snap.primary,
 			schema:            snap.schema,
 			uniqueIndexes:     cloneIndexMeta(snap.uniqueIndexes),
 			limits:            snap.limits,
+			batchDocuments:    snap.batchDocuments,
+			batchBytes:        snap.batchBytes,
 			conflicts:         snap.conflicts,
 			conflictRevision:  snap.conflictRevision,
 			statementRevision: snap.statementRevision,
+			serialReadCoarse:  snap.serialReadCoarse,
+			serialReadSet:     cloneBytemapSet(snap.serialReadSet),
+			serialReadOrder:   slices.Clone(snap.serialReadOrder),
+			serialReadBytes:   snap.serialReadBytes,
 			stagedBytes:       snap.stagedBytes,
 			highWaterKeys:     snap.highWaterKeys,
 			highWaterBytes:    snap.highWaterBytes,
@@ -744,19 +765,43 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 	t.tables = restoredTables
 }
 
-func cloneTxTableForDDLSavepoint(state *txTable) txTableDDLSnapshot {
+func cloneBytemapSet(src *bytemap.Set) *bytemap.Set {
+	if src == nil || src.Len() == 0 {
+		return nil
+	}
+	dst := bytemap.NewSet(src.Len())
+	src.Iterate(func(key []byte) bool {
+		dst.Add(key)
+		return true
+	})
+	return dst
+}
+
+func cloneTxTableForDDLSavepoint(state *txTable, managed bool) txTableDDLSnapshot {
+	var orig *table
+	if !managed {
+		orig = state.incarnation
+	}
 	return txTableDDLSnapshot{
 		incarnation:       cloneShadowTable(state.incarnation),
+		origIncarnation:   orig,
 		snapshot:          state.snapshot,
 		writes:            state.writes.cloneHeap(),
 		primaryKey:        state.primaryKey,
+		primaryKeys:       slices.Clone(state.primaryKeys),
 		primary:           state.primary,
 		schema:            state.schema,
 		uniqueIndexes:     cloneIndexMeta(state.uniqueIndexes),
 		limits:            state.limits,
+		batchDocuments:    state.batchDocuments,
+		batchBytes:        state.batchBytes,
 		conflicts:         state.conflicts,
 		conflictRevision:  state.conflictRevision,
 		statementRevision: state.statementRevision,
+		serialReadCoarse:  state.serialReadCoarse,
+		serialReadSet:     cloneBytemapSet(state.serialReadSet),
+		serialReadOrder:   slices.Clone(state.serialReadOrder),
+		serialReadBytes:   state.serialReadBytes,
 		stagedBytes:       state.stagedBytes,
 		highWaterKeys:     state.highWaterKeys,
 		highWaterBytes:    state.highWaterBytes,

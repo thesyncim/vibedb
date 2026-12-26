@@ -839,6 +839,9 @@ func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
 		}
 		d.claimTable(tbl)
 		defer func() { ack = tbl.releaseTable() }()
+		if state.conflicts != nil && state.conflicts.pendingAtomic.Load() != 0 {
+			return ack, false, nil // the exclusive path flushes pending atomics safely
+		}
 		if state.conflicts != nil && hasPendingConflictKey(d, tbl, key) {
 			return ack, false, nil // the exclusive path settles the queue
 		}
@@ -870,7 +873,7 @@ func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
 		}
 		if collectionMutationPublished(col, before, err) {
 			d.pgftsOnTxTableCommitLocked(name, tbl, state)
-			if state.conflicts != nil || len(tbl.conflicts.clock.Active) != 0 || tbl.conflicts.driverArmed {
+			if state.conflicts != nil || tbl.conflicts.hasActive.Load() || tbl.conflicts.driverArmed {
 				drainNow = enqueuePendingConflict(d, tbl, byteview.Bytes(key), state.conflicts, state.conflictRevision)
 				state.conflicts = nil
 			}

@@ -1010,6 +1010,14 @@ func (p *fkMutationPlan) getTable(name string) (*table, error) {
 		if !ok {
 			return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 		}
+		if p.tx.isolation == IsolationReadCommitted {
+			// Read-only FK lookup (e.g. checkParents under db.mu.RLock):
+			// never mutate p.tx.tables or call conflicts.begin() without db.mu.Lock().
+			if cur := p.db.tables[name]; cur != nil && cur == layout.incarnation {
+				return cur, nil
+			}
+			return nil, fmt.Errorf("%w: table %q was dropped or replaced during a READ COMMITTED transaction", ErrTransactionConflict, name)
+		}
 		if err := p.tx.materializeTable(context.Background(), name, layout, true); err != nil {
 			return nil, err
 		}
@@ -1380,7 +1388,10 @@ func (p *fkMutationPlan) scanReferencingChildren(
 	if err != nil {
 		return nil, err
 	}
-	vrt := childTable.collection.TypedTupleSchema()
+	var vrt *durable.TypedTupleSchema
+	if childTable.collection != nil {
+		vrt = childTable.collection.TypedTupleSchema()
+	}
 	var vrtBuf []byte
 	visitRow := func(key, doc []byte) error {
 		if err := contextCheckpoint(ctx); err != nil {
@@ -2014,6 +2025,51 @@ func (p *fkMutationPlan) applyToTx(ctx context.Context) error {
 	if p.tx == nil || !p.hasDirtyTables() {
 		return nil
 	}
+	// Ensure every dirty target table is materialized in p.tx.tables under
+	// db.mu.Lock() before validation or staging (callers hold db.mu.RLock()).
+	needsMat := false
+	for ti := range p.tables {
+		if len(p.tables[ti].edits) > 0 && p.tx.tables[p.tables[ti].name] == nil {
+			needsMat = true
+			break
+		}
+	}
+	if needsMat {
+		p.db.mu.RUnlock()
+		p.db.mu.Lock()
+		p.db.drainPendingConflictsLocked()
+		var matErr error
+		for ti := range p.tables {
+			if len(p.tables[ti].edits) == 0 {
+				continue
+			}
+			name := p.tables[ti].name
+			if p.tx.tables[name] != nil {
+				continue
+			}
+			layout, ok := p.tx.tableLayoutAtBegin(name)
+			if !ok {
+				matErr = fmt.Errorf("%w: %q", ErrTableNotFound, name)
+				break
+			}
+			if err := p.tx.materializeTable(ctx, name, layout, true); err != nil {
+				matErr = err
+				break
+			}
+			if st := p.tx.tables[name]; st != nil {
+				if st.conflicts != nil {
+					st.conflictRevision = st.conflicts.begin()
+					st.statementRevision = st.conflictRevision
+				}
+				p.tx.attachTableToSavepoints(st)
+			}
+		}
+		p.db.mu.Unlock()
+		p.db.mu.RLock()
+		if matErr != nil {
+			return matErr
+		}
+	}
 	if err := p.validateAllFinalOutgoingFKs(ctx); err != nil {
 		return err
 	}
@@ -2134,19 +2190,31 @@ func (t *tx) commitTxStagedWithFK(
 		return false, nil
 	}
 	hasOutgoing := state.incarnation != nil && state.incarnation.meta != nil && len(state.incarnation.meta.ForeignKeys) > 0
-	t.conn.db.mu.RLock()
 	var hasIncoming bool
-	if t.ddl != nil {
-		hasIncoming = t.hasReferencingShadowForeignKeysLocked(tableName)
-	} else {
-		hasIncoming = t.conn.db.hasReferencingForeignKeysLocked(tableName)
-	}
-	t.conn.db.mu.RUnlock()
-	if !hasOutgoing && !hasIncoming {
-		return false, nil
-	}
-
 	t.conn.db.mu.RLock()
+	for {
+		if t.ddl != nil {
+			hasIncoming = t.hasReferencingShadowForeignKeysLocked(tableName)
+		} else {
+			hasIncoming = t.conn.db.hasReferencingForeignKeysLocked(tableName)
+		}
+		if !hasOutgoing && !hasIncoming {
+			t.conn.db.mu.RUnlock()
+			return false, nil
+		}
+		if !t.fkClosureNeedsMaterializeLocked(tableName) {
+			break
+		}
+		t.conn.db.mu.RUnlock()
+		t.conn.db.mu.Lock()
+		t.conn.db.drainPendingConflictsLocked()
+		err := t.materializeFKClosureLocked(ctx, tableName)
+		t.conn.db.mu.Unlock()
+		if err != nil {
+			return true, err
+		}
+		t.conn.db.mu.RLock()
+	}
 	defer t.conn.db.mu.RUnlock()
 
 	plan := newFKMutationPlan(t.conn.db, t, t.conn.exprEnv())
@@ -2197,6 +2265,118 @@ func (t *tx) commitTxStagedWithFK(
 		return true, plan.applyTriggeredTx(ctx)
 	}
 	return true, plan.applyToTx(ctx)
+}
+
+// fkClosureNeedsMaterializeLocked reports whether any table reachable from
+// rootTable via outgoing or incoming foreign keys is missing from t.tables.
+// Caller must hold t.conn.db.mu.RLock().
+func (t *tx) fkClosureNeedsMaterializeLocked(rootTable string) bool {
+	if t == nil || t.conn == nil || t.conn.db == nil {
+		return false
+	}
+	var queueBuf [8]string
+	queue := append(queueBuf[:0], rootTable)
+	var seen bytemap.Set
+	seen.AddString(rootTable)
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		if t.isDroppedTable(name) {
+			continue
+		}
+		var tbl *table
+		if st := t.tables[name]; st != nil {
+			tbl = st.incarnation
+		} else {
+			layout, ok := t.tableLayoutAtBegin(name)
+			if !ok {
+				continue
+			}
+			_ = layout
+			return true
+		}
+		if tbl != nil && tbl.meta != nil {
+			for i := range tbl.meta.ForeignKeys {
+				parent := tbl.meta.ForeignKeys[i].RefTable
+				if seen.AddString(parent) {
+					queue = append(queue, parent)
+				}
+			}
+		}
+		if t.ddl != nil {
+			for _, ref := range t.referencingShadowForeignKeysLocked(name) {
+				if seen.AddString(ref.childTable) {
+					queue = append(queue, ref.childTable)
+				}
+			}
+		} else {
+			for _, ref := range t.conn.db.referencingForeignKeysLocked(name) {
+				if seen.AddString(ref.childTable) {
+					queue = append(queue, ref.childTable)
+				}
+			}
+		}
+	}
+	return false
+}
+
+// materializeFKClosureLocked loads every table reachable from rootTable via
+// outgoing or incoming foreign keys into t.tables under t.conn.db.mu.Lock()
+// so subsequent RLock FK planning never mutates conflict clocks.
+func (t *tx) materializeFKClosureLocked(ctx context.Context, rootTable string) error {
+	var queueBuf [8]string
+	queue := append(queueBuf[:0], rootTable)
+	var seen bytemap.Set
+	seen.AddString(rootTable)
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		if t.isDroppedTable(name) {
+			continue
+		}
+		var tbl *table
+		if st := t.tables[name]; st != nil {
+			tbl = st.incarnation
+		} else {
+			layout, ok := t.tableLayoutAtBegin(name)
+			if !ok {
+				continue
+			}
+			if err := t.materializeTable(ctx, name, layout, true); err != nil {
+				return err
+			}
+			if st := t.tables[name]; st != nil {
+				if st.conflicts != nil {
+					st.conflictRevision = st.conflicts.begin()
+					st.statementRevision = st.conflictRevision
+				}
+				t.attachTableToSavepoints(st)
+				tbl = st.incarnation
+			}
+		}
+		if tbl != nil && tbl.meta != nil {
+			for i := range tbl.meta.ForeignKeys {
+				parent := tbl.meta.ForeignKeys[i].RefTable
+				if seen.AddString(parent) {
+					queue = append(queue, parent)
+				}
+			}
+		}
+		if t.ddl != nil {
+			for _, ref := range t.referencingShadowForeignKeysLocked(name) {
+				if seen.AddString(ref.childTable) {
+					queue = append(queue, ref.childTable)
+				}
+			}
+		} else {
+			for _, ref := range t.conn.db.referencingForeignKeysLocked(name) {
+				if seen.AddString(ref.childTable) {
+					queue = append(queue, ref.childTable)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // validateForeignKeysAtCommitLocked re-validates all outgoing and incoming FK

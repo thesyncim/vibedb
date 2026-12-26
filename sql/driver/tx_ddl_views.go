@@ -332,6 +332,7 @@ func (t *tx) stageCreateMaterializedView(
 		return nil, err
 	}
 	if err := t.prepareSavepointsForDDL(); err != nil {
+		d.mu.RUnlock()
 		return nil, err
 	}
 	ddl := t.ensureDDLState()
@@ -459,10 +460,11 @@ func (t *tx) stageRefreshMaterializedView(
 		}
 	}
 
-	if err := rlockContext(ctx, &d.mu); err != nil {
+	if err := lockContext(ctx, &d.mu); err != nil {
 		return nil, err
 	}
-	defer d.mu.RUnlock()
+	defer d.mu.Unlock()
+	d.drainPendingConflictsLocked()
 	if err := dbjob.Publish(ctx, uint64(len(docs))); err != nil {
 		return nil, err
 	}

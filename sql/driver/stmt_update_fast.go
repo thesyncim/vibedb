@@ -198,9 +198,10 @@ func (p *Prepared) ExecDirectPGv3Int64(
 			// shouldQueue succeeded in tbl.claim.TryLock(); hold table directly.
 			db.mu.list(tbl.collection)
 			tbl.collection.HoldAcks()
+			before := tbl.collection.LatestGeneration()
 			h, updated, derr = tbl.collection.UpdateJSONIntFieldDirect(pkKey, entry.fieldKey, op, operand)
-			drainNow := h && updated && derr == nil && !tbl.conflicts.recordWriteNoActiveAtomic() &&
-				enqueuePendingConflict(db, tbl, pkKey, nil, 0)
+			drainNow := h && ((updated && derr == nil) || (derr != nil && collectionMutationPublished(tbl.collection, before, derr))) &&
+				!tbl.conflicts.recordWriteNoActiveAtomic() && enqueuePendingConflict(db, tbl, pkKey, nil, 0)
 			ack := tbl.releaseTable()
 			db.mu.RUnlock()
 			if drainNow {

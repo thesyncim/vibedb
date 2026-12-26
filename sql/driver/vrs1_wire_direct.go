@@ -1793,14 +1793,12 @@ func (p *Prepared) tryWriteDirectPGv3Pipeline(
 	flushedAny := false
 	curDst := dst
 	for off := 0; off < idx.RowCount; off += streamChunk {
-		if flushedAny || len(curDst) >= pgDirectFlushAt {
-			if len(curDst) >= pgDirectFlushAt {
-				if ferr := flush(curDst); ferr != nil {
-					return curDst[:0], totalRows, true, ferr
-				}
-				curDst = curDst[:0]
-				flushedAny = true
+		if len(curDst) >= pgDirectFlushAt {
+			if ferr := flush(curDst); ferr != nil {
+				return curDst[:0], totalRows, true, ferr
 			}
+			curDst = curDst[:0]
+			flushedAny = true
 		}
 		end := min(off+streamChunk, idx.RowCount)
 		wOff := off >> 6
