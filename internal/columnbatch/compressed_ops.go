@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // CompressedOpScratch owns reusable, pointer-free scratch buffers for
@@ -3837,7 +3838,6 @@ func MatchEncodedTextLikeRange(
 }
 
 func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, rows int, pattern string, caseInsensitive bool, rowLo, rowHi int, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
-	var litBuf [128]byte
 	if rowLo < 0 {
 		rowLo = 0
 	}
@@ -3938,10 +3938,7 @@ func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, ro
 		subLit, isPureSub := asPureSubstringPattern(pattern)
 		var subLitBytes []byte
 		if isPureSub {
-			subLitBytes = litBuf[:copy(litBuf[:], subLit)]
-			if len(subLit) > len(litBuf) {
-				subLitBytes = []byte(subLit)
-			}
+			subLitBytes = byteview.Bytes(subLit)
 			if len(subLitBytes) == 0 {
 				if ci != nil {
 					return emitNonNullRange(ci, rowLo, rowHi, dst), true, nil
@@ -4042,10 +4039,7 @@ func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, ro
 
 		// Fast path 1: pure prefix pattern "lit%" (no '_', inner '%', or '\').
 		if lit, ok := asPurePrefixPattern(pattern); ok {
-			litBytes := litBuf[:copy(litBuf[:], lit)]
-			if len(lit) > len(litBuf) {
-				litBytes = []byte(lit)
-			}
+			litBytes := byteview.Bytes(lit)
 			for b := blkLo; b <= blkHi; b++ {
 				hasFold := caseInsensitive && v.blockHasFoldToASCII(b)
 				if !hasFold && hasQBloom && !v.blockMatchesBloom(b, &qBloom) {
@@ -4088,10 +4082,7 @@ func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, ro
 				}
 				return dst, true, nil
 			}
-			litBytes := litBuf[:copy(litBuf[:], lit)]
-			if len(lit) > len(litBuf) {
-				litBytes = []byte(lit)
-			}
+			litBytes := byteview.Bytes(lit)
 			lps := buildKMPLPS(sc, litBytes, caseInsensitive)
 			var symHasFirst [fsstMaxSymbols]bool
 			firstByte := litBytes[0]
@@ -4229,10 +4220,7 @@ func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, ro
 		for t := 0; t < v.numTemplates; t++ {
 			td := &v.tpls[t]
 			if lit, ok := asPureSubstringPattern(pattern); ok {
-				litBytes := litBuf[:copy(litBuf[:], lit)]
-				if len(lit) > len(litBuf) {
-					litBytes = []byte(lit)
-				}
+				litBytes := byteview.Bytes(lit)
 				foundStatic := len(litBytes) == 0
 				if !foundStatic {
 					for p := 0; p <= td.numSlots; p++ {
@@ -4270,10 +4258,7 @@ func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, ro
 			} else if longLit, hasLongLit := longestUnescapedLiteralRun(pattern); hasLongLit {
 				// Necessary-condition pruning for general LIKE patterns containing '_'
 				// (e.g. "%upstream_timeout%" -> longest literal run "upstream").
-				litBytes := litBuf[:copy(litBuf[:], longLit)]
-				if len(longLit) > len(litBuf) {
-					litBytes = []byte(longLit)
-				}
+				litBytes := byteview.Bytes(longLit)
 				foundStatic := false
 				for p := 0; p <= td.numSlots; p++ {
 					if bytesContainsFold(td.parts[p], litBytes, caseInsensitive) {
@@ -4304,10 +4289,7 @@ func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, ro
 				}
 			}
 			if lit, ok := asPurePrefixPattern(pattern); ok {
-				litBytes := litBuf[:copy(litBuf[:], lit)]
-				if len(lit) > len(litBuf) {
-					litBytes = []byte(lit)
-				}
+				litBytes := byteview.Bytes(lit)
 				p0 := td.parts[0]
 				if len(litBytes) <= len(p0) {
 					if bytesHasPrefixFold(p0, litBytes, caseInsensitive) {

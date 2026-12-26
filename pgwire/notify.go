@@ -11,6 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Asynchronous LISTEN / UNLISTEN / NOTIFY / pg_notify() support.
@@ -111,7 +114,7 @@ type notifyChannelEntry struct {
 
 type notifySnapshot struct {
 	entries []notifyChannelEntry
-	byName  map[string][]*session // populated when len(entries) > notifyLinearLimit
+	byName  *bytemap.Table[[]*session] // populated when len(entries) > notifyLinearLimit
 }
 
 func (s *notifySnapshot) lookup(channel string) []*session {
@@ -119,7 +122,8 @@ func (s *notifySnapshot) lookup(channel string) []*session {
 		return nil
 	}
 	if s.byName != nil {
-		return s.byName[channel]
+		subs, _ := s.byName.Get(byteview.Bytes(channel))
+		return subs
 	}
 	for i := range s.entries {
 		if s.entries[i].name == channel {
@@ -129,19 +133,24 @@ func (s *notifySnapshot) lookup(channel string) []*session {
 	return nil
 }
 
+type notifyChanSubs struct {
+	key  string
+	subs map[*session]struct{}
+}
+
 // notifyHub routes notifications between sessions on one Server.
 type notifyHub struct {
 	snap atomic.Pointer[notifySnapshot]
 
 	mu       sync.RWMutex
-	channels map[string]map[*session]struct{}
-	bySess   map[*session]map[string]struct{}
+	channels map[string]*notifyChanSubs
+	bySess   map[*session]*bytemap.Set
 }
 
 func newNotifyHub() *notifyHub {
 	return &notifyHub{
-		channels: make(map[string]map[*session]struct{}),
-		bySess:   make(map[*session]map[string]struct{}),
+		channels: make(map[string]*notifyChanSubs),
+		bySess:   make(map[*session]*bytemap.Set),
 	}
 }
 
@@ -154,18 +163,18 @@ func (h *notifyHub) rebuildSnapshotLocked() {
 		return
 	}
 	entries := make([]notifyChannelEntry, 0, n)
-	var byName map[string][]*session
+	var byName *bytemap.Table[[]*session]
 	if n > notifyLinearLimit {
-		byName = make(map[string][]*session, n)
+		byName = bytemap.NewTable[[]*session](n)
 	}
-	for ch, subs := range h.channels {
-		list := make([]*session, 0, len(subs))
-		for sub := range subs {
+	for ch, cs := range h.channels {
+		list := make([]*session, 0, len(cs.subs))
+		for sub := range cs.subs {
 			list = append(list, sub)
 		}
 		entries = append(entries, notifyChannelEntry{name: ch, subs: list})
 		if byName != nil {
-			byName[ch] = list
+			byName.Put(byteview.Bytes(ch), list)
 		}
 	}
 	h.snap.Store(&notifySnapshot{entries: entries, byName: byName})
@@ -175,23 +184,27 @@ func (h *notifyHub) rebuildSnapshotLocked() {
 func (h *notifyHub) subscribe(s *session, channel string) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	subs := h.channels[channel]
-	if subs == nil {
-		subs = make(map[*session]struct{}, 1)
-		h.channels[channel] = subs
+	cs := h.channels[channel]
+	if cs == nil {
+		ch := strings.Clone(channel)
+		cs = &notifyChanSubs{
+			key:  ch,
+			subs: make(map[*session]struct{}, 1),
+		}
+		h.channels[ch] = cs
 	}
-	_, existed := subs[s]
-	subs[s] = struct{}{}
+	_, existed := cs.subs[s]
+	cs.subs[s] = struct{}{}
 	chans := h.bySess[s]
 	if chans == nil {
-		chans = make(map[string]struct{}, 1)
+		chans = bytemap.NewSet(1)
 		h.bySess[s] = chans
 	}
-	chans[channel] = struct{}{}
+	chans.Add(byteview.Bytes(cs.key))
 	if !existed {
 		h.rebuildSnapshotLocked()
 	}
-	return len(chans)
+	return chans.Len()
 }
 
 // unsubscribe removes s from channel (idempotent) and returns s's remaining channel count.
@@ -199,11 +212,11 @@ func (h *notifyHub) unsubscribe(s *session, channel string) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	changed := false
-	if subs := h.channels[channel]; subs != nil {
-		if _, ok := subs[s]; ok {
-			delete(subs, s)
+	if cs := h.channels[channel]; cs != nil {
+		if _, ok := cs.subs[s]; ok {
+			delete(cs.subs, s)
 			changed = true
-			if len(subs) == 0 {
+			if len(cs.subs) == 0 {
 				delete(h.channels, channel)
 			}
 		}
@@ -215,12 +228,12 @@ func (h *notifyHub) unsubscribe(s *session, channel string) int {
 	if chans == nil {
 		return 0
 	}
-	delete(chans, channel)
-	if len(chans) == 0 {
+	chans.Delete(byteview.Bytes(channel))
+	if chans.Len() == 0 {
 		delete(h.bySess, s)
 		return 0
 	}
-	return len(chans)
+	return chans.Len()
 }
 
 // unsubscribeAll removes s from every channel it is listening on.
@@ -228,17 +241,19 @@ func (h *notifyHub) unsubscribeAll(s *session) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	chans := h.bySess[s]
-	if len(chans) == 0 {
+	if chans == nil || chans.Len() == 0 {
 		return
 	}
-	for ch := range chans {
-		if subs := h.channels[ch]; subs != nil {
-			delete(subs, s)
-			if len(subs) == 0 {
-				delete(h.channels, ch)
+	chans.Iterate(func(ch []byte) bool {
+		k := byteview.String(ch)
+		if cs := h.channels[k]; cs != nil {
+			delete(cs.subs, s)
+			if len(cs.subs) == 0 {
+				delete(h.channels, k)
 			}
 		}
-	}
+		return true
+	})
 	delete(h.bySess, s)
 	h.rebuildSnapshotLocked()
 }
@@ -347,7 +362,7 @@ func (s *session) emitNotification(channel, payload string) error {
 		return nil
 	}
 	if s.server != nil {
-		s.server.publishNotification(s.operationContext(), s.pid, strings.Clone(channel), strings.Clone(payload))
+		s.server.publishNotificationCloneIfNeeded(s.operationContext(), s.pid, channel, payload)
 	}
 	return nil
 }
@@ -385,6 +400,39 @@ func (s *Server) publishNotification(ctx context.Context, pid int32, channel, pa
 	})
 }
 
+// publishNotificationCloneIfNeeded avoids cloning channel and payload when
+// neither local subscribers nor a cluster broker exist.
+func (s *Server) publishNotificationCloneIfNeeded(ctx context.Context, pid int32, channel, payload string) {
+	if s == nil || s.notifyHub == nil {
+		return
+	}
+	subs := s.notifyHub.snap.Load().lookup(channel)
+	hasBroker := s.notifyBroker != nil && !s.notifyClosed.Load()
+	if len(subs) == 0 && !hasBroker {
+		return
+	}
+	ch := strings.Clone(channel)
+	pl := strings.Clone(payload)
+	if len(subs) > 0 {
+		n := notification{pid: pid, channel: ch, payload: pl}
+		for _, sub := range subs {
+			sub.enqueueNotification(n)
+		}
+	}
+	if !hasBroker {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_ = s.notifyBroker.Publish(ctx, NotificationEvent{
+		Origin:  s.notifyOrigin,
+		PID:     pid,
+		Channel: ch,
+		Payload: pl,
+	})
+}
+
 // deliverExternalNotification handles one notification received from the
 // cluster NotificationBroker, filtering out events originated by this Server
 // so local listeners never observe duplicates.
@@ -398,7 +446,14 @@ func (s *Server) deliverExternalNotification(ev NotificationEvent) {
 	if validateNotifyChannel(ev.Channel) != nil || validateNotifyPayload(ev.Payload) != nil {
 		return
 	}
-	s.notifyHub.publish(ev.PID, strings.Clone(ev.Channel), strings.Clone(ev.Payload))
+	subs := s.notifyHub.snap.Load().lookup(ev.Channel)
+	if len(subs) == 0 {
+		return
+	}
+	n := notification{pid: ev.PID, channel: strings.Clone(ev.Channel), payload: strings.Clone(ev.Payload)}
+	for _, sub := range subs {
+		sub.enqueueNotification(n)
+	}
 }
 
 func (s *Server) unsubscribeNotifications() {
@@ -571,7 +626,7 @@ func (s *session) executeListen(cmd *notifyCommand) error {
 			channel: strings.Clone(cmd.channel),
 		})
 	} else if s.server != nil && s.server.notifyHub != nil {
-		s.notifyListenCount = s.server.notifyHub.subscribe(s, strings.Clone(cmd.channel))
+		s.notifyListenCount = s.server.notifyHub.subscribe(s, cmd.channel)
 	}
 	_ = s.takeCancel()
 	s.w.commandComplete("LISTEN")
@@ -676,12 +731,12 @@ func resolvePGNotifyArg(arg pgNotifyArg, wireArgs []any) (string, bool, error) {
 	case string:
 		return x, false, nil
 	case []byte:
-		return string(x), false, nil
+		return byteview.String(x), false, nil
 	case *[]byte:
 		if x == nil {
 			return "", true, nil
 		}
-		return string(*x), false, nil
+		return byteview.String(*x), false, nil
 	default:
 		return fmt.Sprint(x), false, nil
 	}

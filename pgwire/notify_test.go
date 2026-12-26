@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func decodeNotification(t *testing.T, msg backendMessage) (pid int32, channel, payload string) {
@@ -811,5 +813,180 @@ func BenchmarkNotifyHubPublish(b *testing.B) {
 				s.notifyMu.Unlock()
 			}
 		}
+	}
+}
+
+func BenchmarkEmitNotificationNoListener(b *testing.B) {
+	srv := &Server{notifyHub: newNotifyHub()}
+	s := &session{server: srv, pid: 1}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := s.emitNotification("events", "payload-data"); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkResolvePGNotifyArgBytesNoListener(b *testing.B) {
+	srv := &Server{notifyHub: newNotifyHub()}
+	s := &session{server: srv, pid: 1}
+	chBuf := []byte("events")
+	plBuf := []byte("payload-data")
+	args := []any{chBuf, plBuf}
+	chArg := pgNotifyArg{isParam: true, param: 1}
+	plArg := pgNotifyArg{isParam: true, param: 2}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		ch, _, err := resolvePGNotifyArg(chArg, args)
+		if err != nil {
+			b.Fatal(err)
+		}
+		pl, _, err := resolvePGNotifyArg(plArg, args)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := s.emitNotification(ch, pl); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkSubscribeRepeatChannel(b *testing.B) {
+	hub := newNotifyHub()
+	s := &session{pid: 1, w: &writer{flushAt: defaultWriteBufSize, out: make([]byte, 0, 256)}}
+	cmd := &notifyCommand{channel: "events"}
+	srv := &Server{notifyHub: hub}
+	s.server = srv
+	if err := s.executeListen(cmd); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		s.w.out = s.w.out[:0]
+		if err := s.executeListen(cmd); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkNotifyHubPublishManyChannels(b *testing.B) {
+	hub := newNotifyHub()
+	const numChannels = 64
+	channels := make([]string, numChannels)
+	s := &session{
+		pid:         1,
+		notifyQueue: make([]notification, 0, maxSessionNotifyQueue),
+	}
+	for i := range numChannels {
+		ch := fmt.Sprintf("channel_%03d", i)
+		channels[i] = ch
+		hub.subscribe(s, ch)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		hub.publish(42, channels[i%numChannels], "payload")
+		if (i+1)%512 == 0 {
+			s.notifyMu.Lock()
+			s.notifyQueue = s.notifyQueue[:0]
+			s.notifyPending.Store(false)
+			s.notifyMu.Unlock()
+		}
+	}
+}
+
+func BenchmarkDeliverExternalNotificationMiss(b *testing.B) {
+	srv := &Server{notifyHub: newNotifyHub(), notifyOrigin: "local"}
+	ev := NotificationEvent{Origin: "remote", PID: 9, Channel: "nobody", Payload: "hello-world"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		srv.deliverExternalNotification(ev)
+	}
+}
+
+func TestNotifyBytesBufferOverwriteNoAliasing(t *testing.T) {
+	hub := newNotifyHub()
+	srv := &Server{notifyHub: hub}
+	listener := &session{
+		server:      srv,
+		pid:         2,
+		notifyQueue: make([]notification, 0, 8),
+	}
+	hub.subscribe(listener, "chan_a")
+
+	sender := &session{server: srv, pid: 1}
+	chBuf := []byte("chan_a")
+	plBuf := []byte("hello-payload")
+	args := []any{chBuf, plBuf}
+
+	// Out-of-tx delivery to subscriber.
+	ch, _, err := resolvePGNotifyArg(pgNotifyArg{isParam: true, param: 1}, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl, _, err := resolvePGNotifyArg(pgNotifyArg{isParam: true, param: 2}, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.emitNotification(ch, pl); err != nil {
+		t.Fatal(err)
+	}
+	// Overwrite caller byte slices immediately after emit.
+	copy(chBuf, "XXXXXX")
+	copy(plBuf, "YYYYYYYYYYYYY")
+
+	listener.notifyMu.Lock()
+	if len(listener.notifyQueue) != 1 {
+		listener.notifyMu.Unlock()
+		t.Fatalf("expected 1 queued notification, got %d", len(listener.notifyQueue))
+	}
+	got := listener.notifyQueue[0]
+	listener.notifyMu.Unlock()
+	if got.channel != "chan_a" || got.payload != "hello-payload" {
+		t.Fatalf("queued notification aliased mutated buffer: %+v", got)
+	}
+
+	// In-tx staging must also clone before retaining.
+	fullSrv := newTestServer(t, Options{})
+	runtime, err := fullSrv.backend.NewSession(t.Context(), SessionIdentity{User: "tester", Database: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = runtime.Close() }()
+	if err := runtime.Begin(t.Context(), sqldriver.TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	sender.sql = runtime
+	txCh := []byte("chan_a")
+	txPl := []byte("tx-payload-99")
+	txArgs := []any{txCh, txPl}
+	ch2, _, err := resolvePGNotifyArg(pgNotifyArg{isParam: true, param: 1}, txArgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl2, _, err := resolvePGNotifyArg(pgNotifyArg{isParam: true, param: 2}, txArgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.emitNotification(ch2, pl2); err != nil {
+		t.Fatal(err)
+	}
+	copy(txCh, "ZZZZZZ")
+	copy(txPl, "WWWWWWWWWWWWW")
+	sender.commitTxNotifications()
+
+	listener.notifyMu.Lock()
+	if len(listener.notifyQueue) != 2 {
+		listener.notifyMu.Unlock()
+		t.Fatalf("expected 2 queued notifications, got %d", len(listener.notifyQueue))
+	}
+	got2 := listener.notifyQueue[1]
+	listener.notifyMu.Unlock()
+	if got2.channel != "chan_a" || got2.payload != "tx-payload-99" {
+		t.Fatalf("tx notification aliased mutated buffer: %+v", got2)
 	}
 }
