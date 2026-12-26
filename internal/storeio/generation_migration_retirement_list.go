@@ -45,8 +45,12 @@ const (
 // GenerationMigrationRetirementListCapacity is the number of entries one list
 // page of pageSize bytes holds.
 func GenerationMigrationRetirementListCapacity(pageSize uint32) int {
-	return (int(pageSize) - PageHeaderSize - PageTrailerSize -
-		generationMigrationRetirementListHeaderBytes) / generationMigrationRetirementEntryBytes
+	const overhead = PageHeaderSize + PageTrailerSize +
+		generationMigrationRetirementListHeaderBytes
+	if uint64(pageSize) <= uint64(overhead) || uint64(pageSize) > uint64(^uint(0)>>1) {
+		return 0
+	}
+	return (int(pageSize) - overhead) / generationMigrationRetirementEntryBytes
 }
 
 // GenerationMigrationRetirementCursor names the next list entry to retire:
@@ -72,6 +76,9 @@ type GenerationMigrationRetirementListHead struct {
 // adjacent ones. An overlap means the same space was collected twice and is
 // reported as corruption rather than merged.
 func NormalizeGenerationMigrationRetirements(extents []FreeExtent, quantum uint32) ([]FreeExtent, error) {
+	if quantum == 0 {
+		return nil, fmt.Errorf("%w: retirement quantum", ErrInvalidWrite)
+	}
 	slices.SortFunc(extents, func(a, b FreeExtent) int {
 		switch {
 		case a.Offset < b.Offset:
@@ -146,6 +153,9 @@ func WriteGenerationMigrationRetirementList(
 		copy(payload[16:32], migrationID[:])
 		encodePageRef(payload[32:64], head.Tail)
 		for index, extent := range chunk {
+			if cumulativeBytes > ^uint64(0)-extent.Length {
+				return head, fmt.Errorf("%w: retirement byte count overflow", ErrInvalidWrite)
+			}
 			entry := payload[generationMigrationRetirementListHeaderBytes+index*generationMigrationRetirementEntryBytes:]
 			binary.LittleEndian.PutUint64(entry[0:8], extent.Offset)
 			binary.LittleEndian.PutUint64(entry[8:16], extent.Length)
@@ -181,9 +191,12 @@ type GenerationMigrationRetirementListPage struct {
 // sequence earlier, cumulative counts short by exactly newer's own entries,
 // and every entry below newer's first.
 func (older GenerationMigrationRetirementListPage) follows(newer GenerationMigrationRetirementListPage) bool {
-	return older.Sequence+1 == newer.Sequence &&
-		older.CumulativeEntries+uint64(newer.Len()) == newer.CumulativeEntries &&
-		older.CumulativeBytes+newer.Bytes == newer.CumulativeBytes &&
+	return older.Sequence < newer.Sequence &&
+		newer.Sequence-older.Sequence == 1 &&
+		older.CumulativeEntries <= newer.CumulativeEntries &&
+		newer.CumulativeEntries-older.CumulativeEntries == uint64(newer.Len()) &&
+		older.CumulativeBytes <= newer.CumulativeBytes &&
+		newer.CumulativeBytes-older.CumulativeBytes == newer.Bytes &&
 		older.End < newer.First
 }
 
@@ -231,7 +244,8 @@ func OpenGenerationMigrationRetirementListPage(
 ) (GenerationMigrationRetirementListPage, error) {
 	var view GenerationMigrationRetirementListPage
 	if ref.Kind != PageMigrationRetirementList || ref.Length != pageSize ||
-		uint32(len(src)) != pageSize || ref.Generation != manifest.TargetGeneration ||
+		!validPhysicalPageSize(pageSize) || len(src) != int(pageSize) ||
+		ref.Generation != manifest.TargetGeneration ||
 		ref.Offset < manifest.RetirementList.Start {
 		return view, ErrGenerationMigrationManifestCorrupt
 	}
@@ -284,7 +298,7 @@ func readGenerationMigrationRetirementListPage(
 	file *os.File, manifest GenerationMigrationManifest, ref PageRef, scratch []byte,
 ) (GenerationMigrationRetirementListPage, error) {
 	pageSize := manifest.RetirementList.Tail.Length
-	if file == nil || len(scratch) < int(pageSize) {
+	if file == nil || !validPhysicalPageSize(pageSize) || len(scratch) < int(pageSize) {
 		return GenerationMigrationRetirementListPage{}, fmt.Errorf("%w: retirement list read", ErrInvalidWrite)
 	}
 	image := scratch[:pageSize]

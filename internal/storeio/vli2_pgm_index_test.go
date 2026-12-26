@@ -306,6 +306,22 @@ func TestVLI2CorruptionFailClosed(t *testing.T) {
 	}
 }
 
+func TestVLI2ClampHelpersNoOverflow(t *testing.T) {
+	const eps = int64(VLI2MaxEpsilon)
+	for _, pred := range []int64{math.MinInt64, math.MinInt64 + 1, -eps, 0, 50, math.MaxInt64 - 1, math.MaxInt64} {
+		lo := vli2SubClamp(pred, eps+1, 0, 100)
+		hi := vli2AddClamp(pred, eps+2, lo, 100)
+		if lo < 0 || lo > hi || hi > 100 {
+			t.Fatalf("pred=%d got invalid clamped range [%d, %d)", pred, lo, hi)
+		}
+	}
+	// Verify extreme segment prediction saturates cleanly without wrapping.
+	seg := vli2Segment{key: 0, slope: 1e18, intercept: math.MaxInt64 - 10}
+	if got := seg.predict(math.MaxUint64); got < 0 {
+		t.Fatalf("predict wrapped negative: %d", got)
+	}
+}
+
 func TestVLI2ZeroAllocs(t *testing.T) {
 	rng := rand.New(rand.NewPCG(99, 1))
 	const n = 100_000

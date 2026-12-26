@@ -78,7 +78,7 @@ type GenerationMigrationExactRunPageView struct {
 }
 
 func OpenGenerationMigrationExactRunPage(src []byte, expected PageRef, storeID [16]byte, generation uint64) (GenerationMigrationExactRunPageView, error) {
-	if expected.Kind != PageMigrationExactRun || expected.Length != uint32(len(src)) || expected.Generation == 0 || expected.Generation > generation {
+	if expected.Kind != PageMigrationExactRun || !validPhysicalPageSize(expected.Length) || len(src) != int(expected.Length) || expected.Generation == 0 || expected.Generation > generation {
 		return GenerationMigrationExactRunPageView{}, ErrGenerationMigrationManifestCorrupt
 	}
 	header, payload, err := OpenPage(src)
