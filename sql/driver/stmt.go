@@ -1223,6 +1223,10 @@ func (s *stmt) queryRowsCandidates(
 		needVectorExt      bool
 		hnswUsed           bool
 	)
+	primaryPath := ""
+	if len(t.meta.PrimaryKeys) <= 1 {
+		primaryPath = t.meta.PrimaryKey
+	}
 	pointPredicate := s.pointPredicate
 	if candidateRead || s.pointCandidate && s.pointPath == t.rowKeyPath() {
 		limits, limitErr := tableMutationLimits(t)
@@ -1348,7 +1352,9 @@ func (s *stmt) queryRowsCandidates(
 		s.conn.exec.Options.Extensions = s.conn.db.hnsw.vectorFallbackExt(prevExt)
 		defer func() { s.conn.exec.Options.Extensions = prevExt }()
 	}
+	s.conn.exec.Options.PrimaryPath = primaryPath
 	cursor, err := execution.RunInto(&s.conn.exec, source, args)
+	s.conn.exec.Options.PrimaryPath = ""
 	if inlineColumnarSnap {
 		closeErr := s.conn.columnarSnap.Close()
 		if err == nil {

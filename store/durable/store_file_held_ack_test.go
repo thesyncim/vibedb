@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -245,5 +246,61 @@ func TestHeldWritesReachImage(t *testing.T) {
 	}
 	if err := third.Wait(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A sync shows held rows in two steps. A reader that runs out of attempts in
+// between waits for the second one.
+func TestReadsWaitForHeldWritesToShow(t *testing.T) {
+	table := liveSnapshotTable(t, DurabilitySync, map[string]string{"a": `{"v":1}`})
+	previous := liveReadLeasedPinnedHook
+	t.Cleanup(func() { liveReadLeasedPinnedHook = previous })
+	for _, contains := range []bool{false, true} {
+		table.HoldAcks()
+		if _, err := table.Put([]byte("a"), []byte(`{"v":2}`)); err != nil {
+			t.Fatal(err)
+		}
+		ack := table.TakeAck()
+		if !ack.Pending() {
+			t.Fatal("the write was not held")
+		}
+		last := make(chan struct{})
+		liveReadLeasedPinnedHook = func(attempt int) {
+			if attempt == liveReadSupersededRetries {
+				close(last)
+			}
+		}
+		read := make(chan error, 1)
+		table.journalGroup.mu.Lock()
+		cut := table.writerCut.Load()
+		table.primaryRouter.Load().AdvanceGeneration(fileLogicalCutGeneration(cut))
+		go func() {
+			var found bool
+			var err error
+			if contains {
+				found, err = table.ContainsKey([]byte("a"))
+			} else {
+				_, found, err = table.AppendRaw(nil, []byte("a"))
+			}
+			if err == nil && !found {
+				err = fmt.Errorf("the row is missing")
+			}
+			read <- err
+		}()
+		<-last
+		select {
+		case err := <-read:
+			t.Errorf("read between the steps: %v", err)
+			read <- nil
+		case <-time.After(20 * time.Millisecond):
+		}
+		table.logicalCut.Store(cut)
+		table.journalGroup.mu.Unlock()
+		if err := <-read; err != nil {
+			t.Error(err)
+		}
+		if err := ack.Wait(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

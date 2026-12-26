@@ -410,10 +410,14 @@ func (b *typeBinder) statement(s *SelectStmt) {
 			if w.Argument != nil {
 				arg = w.Argument.Type
 			}
+			for _, p := range w.Spec.PartitionBy {
+				b.path(s, p)
+			}
 			for _, e := range w.Spec.PartitionScalars {
 				b.scalar(s, e)
 			}
 			for j := range w.Spec.OrderBy {
+				b.path(s, w.Spec.OrderBy[j].Path)
 				b.scalar(s, w.Spec.OrderBy[j].Scalar)
 			}
 			switch w.Kind {

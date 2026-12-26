@@ -190,6 +190,9 @@ type ExecOptions struct {
 	// full inner-table materialization. Nil falls back to built-in snapshot
 	// exact-index probing when available.
 	JoinIndexSource IndexedJoinSource
+	// PrimaryPath, if not empty, is the pointer of the column that the rows of
+	// a single-table source are stored in the order of.
+	PrimaryPath string
 
 	// EngineStats optionally records execution-engine observability counters
 	// for EXPLAIN (ANALYZE, BUFFERS). Nil imposes zero overhead and zero allocs.

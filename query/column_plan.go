@@ -23,8 +23,13 @@ type colSlot struct {
 // colSource is one FROM item.
 type colSource struct {
 	table string
-	name  string    // its alias
-	query *colBlock // of a derived table or CTE
+	name  string      // its alias
+	query *colBlock   // of a derived table or CTE
+	more  []*colBlock // the other operands of a set operation
+	// operand holds the number of the one whose rows are being read.
+	operand colVec
+	reading *colBlock
+	pass    func(*colBatch) error
 	// nullable is set for the right side of a LEFT JOIN, whose rows WHERE
 	// must not filter before the join.
 	nullable bool
@@ -78,14 +83,17 @@ type colBlock struct {
 	group   *colGrouping // nil without grouping or aggregates
 	having  colFilter
 	output  colOutput
-	width   int // the select list's length
-	names   []string
-	limit   colCount
-	offset  colCount
-	scalars []*colBlock // single-value subqueries
-	semis   []*colSemi
-	params  []*colExpr // constants to bind
-	reads   []*colExpr // constants read from scalars
+	windows *colWindows // of a block that adds them to the rows of its source
+	// windowed marks the source of a block with windows.
+	windowed bool
+	width    int // the select list's length
+	names    []string
+	limit    colCount
+	offset   colCount
+	scalars  []*colBlock // single-value subqueries
+	semis    []*colSemi
+	params   []*colExpr // constants to bind
+	reads    []*colExpr // constants read from scalars
 
 	plan   *colPlan // of the outermost block
 	run    *colRun
@@ -102,28 +110,38 @@ type colCompiler struct {
 	block *colBlock
 	tree  *sqlast.SelectStmt
 	depth int
+	base  int                                             // the number of the first placeholder of tree
 	outer map[*sqlast.PathExpr]*sqlast.CorrelationBinding // paths of the enclosing query
 	keys  []*colExpr                                      // the grouping keys, once compiled
 	post  bool                                            // over groups rather than rows
+
+	windows *colWindows // once a window function is met
+	starred bool        // the select list has a star, so its positions differ
 }
 
 // compileColumnPlan returns a plan for tree, or nil when tree needs something
 // column plans do not do.
 func compileColumnPlan(tree *sqlast.SelectStmt) *colBlock {
-	if tree.Set != nil || len(tree.From) == 0 {
+	if tree.Set == nil && len(tree.From) == 0 {
 		return nil
 	}
-	c := colCompiler{tree: tree}
+	c := colCompiler{tree: tree, base: tree.ParamBase}
 	if !c.compile() {
 		return nil
 	}
 	return c.block
 }
 
+// colNesting is how deep the SELECTs of a plan may nest.
+const colNesting = 8
+
 func (c *colCompiler) compile() bool {
 	t := c.tree
-	if t.Set != nil || len(t.From) == 0 || len(t.From) > 32 || t.LockMode != 0 || len(t.Windows) != 0 ||
-		t.Distinct && !t.DistinctGrouped || c.depth > 1 {
+	if t.Set != nil {
+		return c.depth <= colNesting && c.set()
+	}
+	if len(t.From) == 0 || len(t.From) > 32 || t.LockMode != 0 ||
+		t.Distinct && !t.DistinctGrouped || c.depth > colNesting {
 		return false
 	}
 	if x := t.Extensions; x != nil && (len(x.DistinctOn) != 0 || x.AsOf != nil || len(x.LockTables) != 0) {
@@ -136,10 +154,17 @@ func (c *colCompiler) compile() bool {
 			}
 		}
 	}
-	c.block = &colBlock{width: len(t.Columns)}
-	return c.from() && c.where(t.Where, -1) && c.grouping() && c.selectList() &&
-		c.having() && c.orderBy() &&
-		c.count(t.Limit, &c.block.limit) && c.count(t.Offset, &c.block.offset) && c.finish()
+	c.block = &colBlock{}
+	if !c.from() || !c.where(t.Where, -1) || !c.grouping() || !c.selectList() || !c.having() || !c.orderBy() {
+		return false
+	}
+	if c.windows != nil {
+		if !c.block.finish() {
+			return false
+		}
+		c.block = c.windows.block
+	}
+	return c.count(t.Limit, &c.block.limit) && c.count(t.Offset, &c.block.offset) && c.block.finish()
 }
 
 func (c *colCompiler) from() bool {
@@ -204,7 +229,7 @@ func (c *colCompiler) query(tree *sqlast.SelectStmt) *colBlock {
 	if tree.Correlation != nil {
 		return nil
 	}
-	nested := colCompiler{tree: tree, depth: c.depth + 1}
+	nested := colCompiler{tree: tree, depth: c.depth + 1, base: c.base + tree.ParamBase}
 	if !nested.compile() {
 		return nil
 	}
@@ -214,6 +239,19 @@ func (c *colCompiler) query(tree *sqlast.SelectStmt) *colBlock {
 func (c *colCompiler) outputNames(ref *sqlast.TableRef, b *colBlock) bool {
 	for i := range ref.Query.Columns {
 		column := &ref.Query.Columns[i]
+		if p := column.Path; p != nil && len(p.Segments) == 0 && column.Agg == sqlast.AggNone && column.Alias == "" {
+			from := b
+			if b.windows != nil {
+				from = b.windows.inner
+			}
+			for _, name := range from.sources[p.Source].query.names {
+				if slices.Contains(b.names, name) {
+					return false
+				}
+				b.names = append(b.names, name)
+			}
+			continue
+		}
 		name := column.Alias
 		if name == "" {
 			if column.Path != nil && column.Agg == sqlast.AggNone && len(column.Path.Segments) == 1 {
@@ -350,7 +388,7 @@ func (c *colCompiler) operand(o *sqlast.Operand, meets colType) *colExpr {
 			return nil
 		}
 		e := colConst(meets, 0)
-		e.param = 1 + c.tree.ParamBase + o.Ordinal
+		e.param = 1 + c.base + o.Ordinal
 		e.out.dict, e.out.nulls = make([]colString, 1), nil
 		c.block.params = append(c.block.params, e)
 		return e
@@ -871,7 +909,7 @@ func (c *colCompiler) semi(tree *sqlast.SelectStmt, in *sqlast.PathExpr, anti bo
 				return false
 			}
 		}
-		nested := colCompiler{tree: tree, depth: c.depth + 1, block: &colBlock{}}
+		nested := colCompiler{tree: tree, depth: c.depth + 1, base: c.base + tree.ParamBase, block: &colBlock{}}
 		nested.outer = make(map[*sqlast.PathExpr]*sqlast.CorrelationBinding)
 		for _, ref := range tree.Correlation.References {
 			binding := &tree.Correlation.Bindings[ref.Binding]
@@ -914,7 +952,7 @@ func (c *colCompiler) semi(tree *sqlast.SelectStmt, in *sqlast.PathExpr, anti bo
 			return false
 		}
 		nested.block.output.exprs = s.inner.exprs
-		if !nested.finish() {
+		if !nested.block.finish() {
 			return false
 		}
 		s.query = nested.block
@@ -1028,25 +1066,66 @@ func (c *colCompiler) aggregate(kind sqlast.AggKind, distinct bool, path *sqlast
 
 func (c *colCompiler) selectList() bool {
 	for i := range c.tree.Columns {
-		column := &c.tree.Columns[i]
-		var e *colExpr
-		switch {
-		case column.Window != nil:
-		case column.Scalar != nil:
-			e = c.scalar(column.Scalar, colType{})
-		case column.Agg != sqlast.AggNone:
-			e = c.aggregate(column.Agg, column.AggDistinct, column.Path, nil, column.AggFilter, len(column.AggOrder) != 0)
-		case c.post:
-			e = c.key(func(p *colCompiler) *colExpr { return p.path(column.Path) })
-		default:
-			e = c.path(column.Path)
+		if c.tree.Columns[i].Window != nil {
+			return c.windowed()
 		}
-		if e == nil || e.typ.kind == colNull {
+	}
+	o := &c.block.output
+	for i := range c.tree.Columns {
+		column := &c.tree.Columns[i]
+		if q := c.star(column); q != nil {
+			for _, name := range q.names {
+				o.exprs = append(o.exprs, c.column(column.Path.Source, name, sqlast.SQLTypeUnknown))
+			}
+			continue
+		}
+		e := c.item(column)
+		if e == nil {
 			return false
 		}
-		c.block.output.exprs = append(c.block.output.exprs, e)
+		o.exprs = append(o.exprs, e)
 	}
+	c.block.width = len(o.exprs)
 	return true
+}
+
+// star returns the derived table whose columns an entry of the select list
+// stands for. A stored table's star is one document instead.
+func (c *colCompiler) star(column *sqlast.ResultColumn) *colBlock {
+	p := column.Path
+	if p == nil || c.post || column.Scalar != nil || column.Window != nil || column.Agg != sqlast.AggNone || column.Alias != "" ||
+		len(p.Segments) != 0 || p.JSONStep || c.outer[p] != nil || p.Source < 0 || p.Source >= len(c.block.sources) {
+		return nil
+	}
+	c.starred = true
+	return c.block.sources[p.Source].query
+}
+
+// item compiles an entry of the select list that is not a window function.
+func (c *colCompiler) item(column *sqlast.ResultColumn) (e *colExpr) {
+	switch {
+	case column.Scalar != nil:
+		e = c.scalar(column.Scalar, colType{})
+	case column.Agg != sqlast.AggNone:
+		e = c.aggregate(column.Agg, column.AggDistinct, column.Path, nil, column.AggFilter, len(column.AggOrder) != 0)
+	default:
+		e = c.value(column.Path, nil)
+	}
+	if e != nil && e.typ.kind == colNull {
+		return nil
+	}
+	return e
+}
+
+// value compiles a column or an expression that rows or groups have.
+func (c *colCompiler) value(path *sqlast.PathExpr, scalar *sqlast.ScalarExpr) *colExpr {
+	switch {
+	case scalar != nil:
+		return c.scalar(scalar, colType{})
+	case c.post:
+		return c.key(func(p *colCompiler) *colExpr { return p.path(path) })
+	}
+	return c.path(path)
 }
 
 func (c *colCompiler) having() bool {
@@ -1063,6 +1142,9 @@ func (c *colCompiler) having() bool {
 
 func (c *colCompiler) orderBy() bool {
 	o := &c.block.output
+	if c.windows != nil {
+		o = &c.windows.block.output
+	}
 	for i := range c.tree.OrderBy {
 		term := &c.tree.OrderBy[i]
 		key := colOrder{desc: term.Desc, nullsFirst: term.Desc}
@@ -1070,19 +1152,17 @@ func (c *colCompiler) orderBy() bool {
 			key.nullsFirst = term.Nulls == sqlast.WindowNullsFirst
 		}
 		if term.Output > 0 {
+			if c.starred {
+				return false
+			}
 			key.col = term.Output - 1
 		} else {
-			var e *colExpr
-			switch {
-			case term.Scalar != nil:
-				e = c.scalar(term.Scalar, colType{})
-			case c.post:
-				e = c.key(func(p *colCompiler) *colExpr { return p.path(term.Path) })
-			default:
-				e = c.path(term.Path)
-			}
+			e := c.value(term.Path, term.Scalar)
 			if e == nil {
 				return false
+			}
+			if c.windows != nil {
+				e = c.windows.input(e)
 			}
 			key.col = slices.IndexFunc(o.exprs, e.equal)
 			if key.col < 0 {
@@ -1109,15 +1189,14 @@ func (c *colCompiler) count(o *sqlast.Operand, n *colCount) bool {
 		n.n = v
 		return err == nil && v >= 0 && v < 1<<30
 	case sqlast.OperandParam:
-		n.param = 1 + c.tree.ParamBase + o.Ordinal
+		n.param = 1 + c.base + o.Ordinal
 		return true
 	}
 	return false
 }
 
 // finish records which columns the block reads.
-func (c *colCompiler) finish() bool {
-	b := c.block
+func (b *colBlock) finish() bool {
 	use := func(e *colExpr) {
 		if e != nil {
 			e.uses(func(slot int) { b.slots[slot].used = true })

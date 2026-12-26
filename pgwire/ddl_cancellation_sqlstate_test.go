@@ -145,12 +145,11 @@ func TestDDLInstalledCancelFlagStopsPrePublicationBuilds(t *testing.T) {
 			},
 		},
 		{
-			name:      "drop index copy",
+			name:      "drop index",
 			statement: `DROP INDEX target_idx ON docs`,
 			setup:     []string{`CREATE INDEX target_idx ON docs(extra)`},
-			frame: "sql/driver.(*database)." +
-				"buildReplacementStorageWithGeneratedLocked",
-			match: 1,
+			frame:     "store/durable.(*Table).dropIndexOwned",
+			match:     1,
 			verify: func(t *testing.T, c *testClient) {
 				t.Helper()
 				if got := commandTagOf(t, c.query(
@@ -443,7 +442,6 @@ func ddlSetUpCancellationTable(
 		// queue before reaching the catalog mutex.
 		`CREATE TABLE lock_holder (id STRING PRIMARY KEY, kind STRING)`,
 		`INSERT INTO lock_holder VALUES ('{"id":"one","kind":"hold"}')`,
-		`CREATE INDEX hold_idx ON lock_holder(kind)`,
 	}
 	statements = append(statements, extra...)
 	for _, statement := range statements {
@@ -483,7 +481,7 @@ func ddlStartReplacementBlocker(
 		t.Fatalf("open DDL blocker session: %v", err)
 	}
 	prepared, err := session.Prepare(
-		context.Background(), `DROP INDEX hold_idx ON lock_holder`,
+		context.Background(), `ALTER TABLE lock_holder DROP COLUMN kind`,
 	)
 	if err != nil {
 		_ = session.Close()

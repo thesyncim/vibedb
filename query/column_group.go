@@ -2,8 +2,6 @@ package query
 
 import (
 	"bytes"
-	"cmp"
-	"slices"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -441,20 +439,16 @@ type colOutput struct {
 	cut     []colVec
 	views   []colVec
 	idx     []int32
-	keyed   []colKeyed
+	sorter  colSort
 	sel     []int32
 	keep    int // OFFSET plus LIMIT, or negative
 	skip    int
-	dropped int  // rows of OFFSET left out on arrival
+	passed  int  // rows of OFFSET that the scan does not read
+	dropped int  // rows of OFFSET left out so far
 	sorted  bool // rows arrive in order
 	charged int64
 	bounded bool // no row whose first key sorts after bound is in the result
 	bound   int64
-}
-
-type colKeyed struct {
-	key int64
-	row int32
 }
 
 func (o *colOutput) reset(run *colRun) {
@@ -463,7 +457,7 @@ func (o *colOutput) reset(run *colRun) {
 		o.types = append(o.types, e.typ)
 	}
 	o.rows.reset(o.types, &run.texts)
-	o.charged, o.bounded, o.dropped = 0, false, 0
+	o.charged, o.bounded, o.dropped = 0, false, o.passed
 }
 
 func (o *colOutput) add(run *colRun, b *colBatch) error {
@@ -535,7 +529,7 @@ func (o *colOutput) append(run *colRun, n int, sel []int32) error {
 		n = len(sel)
 	}
 	o.rows.add(func(i int) *colVec { return o.vecs[i] }, n)
-	if err := run.charge(&o.charged, o.rows.bytes()+o.swap.bytes()); err != nil {
+	if err := run.charge(&o.charged, o.rows.bytes()+o.swap.bytes()+o.sorter.bytes()); err != nil {
 		return err
 	}
 	if o.keep > 0 {
@@ -571,99 +565,25 @@ func (o *colOutput) prune(run *colRun) {
 // sort leaves the kept rows' numbers in o.idx, in order.
 func (o *colOutput) sort() {
 	n := o.rows.n
-	o.idx = colGrow(o.idx, n)
-	for i := range o.idx {
-		o.idx[i] = int32(i)
-	}
-	if !o.unsorted() {
-		o.views = colGrow(o.views, len(o.types))
-		for i := range o.views {
-			o.views[i] = o.rows.vec(i)
-		}
-		first := o.order[0]
-		if v := &o.views[first.col]; (o.types[first.col].integral() || o.types[first.col].kind == colBool) && v.nulls == nil {
-			o.sortKeyed(v.ints, first.desc)
-		} else {
-			slices.SortFunc(o.idx, func(a, b int32) int {
-				if c := o.compare(a, b, 0); c != 0 {
-					return c
-				}
-				return cmp.Compare(a, b)
-			})
-		}
-	}
+	keep := n
 	if o.keep >= 0 {
-		o.idx = o.idx[:min(n, o.keep-o.dropped)]
+		keep = min(n, o.keep-o.dropped)
 	}
-}
-
-// sortKeyed sorts by an integer first key held beside each row's number.
-func (o *colOutput) sortKeyed(keys []int64, desc bool) {
-	flip := int64(0)
-	if desc {
-		flip = -1
-	}
-	o.keyed = colGrow(o.keyed, len(o.idx))
-	sorted := true
-	for i := range o.keyed {
-		o.keyed[i] = colKeyed{key: keys[i] ^ flip, row: int32(i)}
-		sorted = sorted && (i == 0 || o.keyed[i-1].key < o.keyed[i].key)
-	}
-	if sorted {
+	o.idx = colGrow(o.idx, keep)
+	if o.unsorted() {
+		for i := range o.idx {
+			o.idx[i] = int32(i)
+		}
 		return
 	}
-	slices.SortFunc(o.keyed, func(a, b colKeyed) int {
-		if a.key != b.key {
-			if a.key < b.key {
-				return -1
-			}
-			return 1
-		}
-		if len(o.order) > 1 {
-			if c := o.compare(a.row, b.row, 1); c != 0 {
-				return c
-			}
-		}
-		return cmp.Compare(a.row, b.row)
-	})
-	for i := range o.keyed {
-		o.idx[i] = o.keyed[i].row
+	keys := o.sorter.begin(len(o.order))
+	for i, t := range o.order {
+		keys[i] = colSortKey{vec: o.rows.vec(t.col), typ: o.types[t.col], desc: t.desc, nullsFirst: t.nullsFirst}
 	}
-}
-
-// compare orders rows a and b by the sort keys from the from-th on.
-func (o *colOutput) compare(a, b int32, from int) int {
-	for _, key := range o.order[from:] {
-		v := &o.views[key.col]
-		if v.nulls != nil {
-			x, y := v.nulls[a], v.nulls[b]
-			if x != y {
-				if x == key.nullsFirst {
-					return -1
-				}
-				return 1
-			}
-			if x {
-				continue
-			}
-		}
-		c := 0
-		switch o.types[key.col].kind {
-		case colText:
-			c = bytes.Compare(v.dict[v.ints[a]].text, v.dict[v.ints[b]].text)
-		case colAvg:
-			c = colCompareAvg(v.ints[a], v.aux[a], v.ints[b], v.aux[b])
-		default:
-			c = cmp.Compare(v.ints[a], v.ints[b])
-		}
-		if c != 0 {
-			if key.desc {
-				return -c
-			}
-			return c
-		}
+	o.sorter.sort(n)
+	for i := range o.idx {
+		o.idx[i] = o.sorter.items[i].row
 	}
-	return 0
 }
 
 // result returns the numbers of the block's rows in o.rows.

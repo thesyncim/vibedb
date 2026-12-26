@@ -541,6 +541,7 @@ func (f *colFilter) gather(b *colBatch, sel []int32) *colBatch {
 
 // colScan reads the needed columns of a table a leaf at a time.
 type colScan struct {
+	offset   int // rows to pass over
 	limit    int // rows to read, or negative
 	chunk    int // rows to read at a time, or zero for whole leaves
 	filter   *durable.ProjectionFilter
@@ -564,6 +565,7 @@ func (s *colScan) each(run *colRun, snap *durable.Snapshot, lower, upper []byte,
 	if s.visit == nil {
 		s.visit, s.row = s.visitBlocks, s.visitRow
 	}
+	s.scratch.Offset = s.offset
 	_, err := snap.VisitColumnBlocks(s.filter, lower, upper, false, s.limit, s.chunk, nil, &s.scratch, s.visit, s.row)
 	clear(s.batch.cols)
 	s.run, s.emit = nil, nil

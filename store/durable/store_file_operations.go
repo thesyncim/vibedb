@@ -849,6 +849,9 @@ func (c *Table) appendRawLeased(
 	}
 	c.writer.Lock()
 	defer c.writer.Unlock()
+	// The sync of held writes shows them without writer.
+	c.journalGroup.mu.Lock()
+	defer c.journalGroup.mu.Unlock()
 	c.snapshotGate.RLock()
 	view, stateErr := c.visibleLogicalView()
 	if stateErr != nil {
@@ -906,6 +909,9 @@ func (c *Table) containsKeyLeased(key []byte) (bool, error) {
 	}
 	c.writer.Lock()
 	defer c.writer.Unlock()
+	// The sync of held writes shows them without writer.
+	c.journalGroup.mu.Lock()
+	defer c.journalGroup.mu.Unlock()
 	c.snapshotGate.RLock()
 	view, stateErr := c.visibleLogicalView()
 	if stateErr != nil {

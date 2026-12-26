@@ -48,6 +48,38 @@ var columnPlanQueries = []string{
 	`WITH t AS (SELECT grp, sum(val) s, avg(val) a FROM items GROUP BY grp) SELECT c.name, t.s, t.a FROM t JOIN cats c ON c.id = t.grp ORDER BY t.a DESC, 1 LIMIT 5`,
 	`SELECT x.n, count(*) FROM (SELECT item_id, count(*) n FROM orders GROUP BY item_id) x JOIN items i ON i.id = x.item_id GROUP BY x.n ORDER BY 1`,
 	`SELECT i.id, i.note FROM items i JOIN orders o ON o.item_id = i.id WHERE NOT (i.ok OR i.val < 30)`,
+	`SELECT id, row_number() OVER (ORDER BY val DESC, id), rank() OVER (PARTITION BY grp ORDER BY val DESC), dense_rank() OVER (PARTITION BY grp ORDER BY val DESC NULLS LAST) FROM items ORDER BY id`,
+	`SELECT id, val, lag(val) OVER (ORDER BY id), lead(name, 3) OVER (ORDER BY id), lag(id, 2, -5) OVER (ORDER BY id) FROM items ORDER BY id LIMIT 20 OFFSET 3`,
+	`SELECT id, sum(val) OVER (ORDER BY id), avg(big) OVER (ORDER BY id), count(name) OVER (ORDER BY id), count(*) OVER () FROM items ORDER BY id`,
+	`SELECT id, sum(val) OVER (ORDER BY val), count(*) OVER (ORDER BY val), max(id) OVER (ORDER BY val) FROM items ORDER BY val, id LIMIT 10`,
+	`SELECT val, sum(val) OVER (ORDER BY val), count(*) OVER (ORDER BY val) FROM items ORDER BY val LIMIT 10`,
+	`SELECT id, min(name) OVER w, max(val) OVER w, sum(big) OVER w, avg(val) OVER w FROM items WINDOW w AS (PARTITION BY ok, grp ORDER BY id ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING) ORDER BY id`,
+	`SELECT id, first_value(name) OVER w, last_value(val) OVER w, nth_value(id, 2) OVER w, max(name) OVER w FROM items WINDOW w AS (PARTITION BY name ORDER BY id DESC ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) ORDER BY id`,
+	`SELECT id, ntile(7) OVER (PARTITION BY ok ORDER BY id), sum(val) OVER (PARTITION BY grp, ok) FROM items ORDER BY 1`,
+	`SELECT id, count(val) OVER (ORDER BY val GROUPS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) c FROM items ORDER BY c DESC, id LIMIT 33`,
+	`SELECT * FROM (SELECT id, grp, val, row_number() OVER (PARTITION BY grp ORDER BY val DESC, id) rn FROM items) t WHERE rn <= 3 ORDER BY grp, rn`,
+	`SELECT t.*, c.name FROM (SELECT * FROM (SELECT id, grp g FROM items) x) t JOIN cats c ON c.id = t.g ORDER BY t.id LIMIT 50`,
+	`SELECT *, lag(s) OVER (ORDER BY s, grp) FROM (SELECT grp, sum(val) s FROM items GROUP BY grp) t ORDER BY s, grp`,
+	`SELECT grp, sum(val) s, rank() OVER (ORDER BY grp DESC), count(*) OVER () FROM items GROUP BY grp ORDER BY 3`,
+	`SELECT i.id, o.id, row_number() OVER (PARTITION BY i.id ORDER BY o.id), i.val * 2 FROM items i JOIN orders o ON o.item_id = i.id WHERE i.val > 10 ORDER BY 1, 2`,
+	`SELECT upper(name), id, lead(id, 1, 0) OVER (PARTITION BY upper(name) ORDER BY id) FROM items ORDER BY id DESC LIMIT 50`,
+	`SELECT id, name FROM items ORDER BY id LIMIT 90 OFFSET 700`,
+	`SELECT id, name FROM items ORDER BY id LIMIT 90 OFFSET 30000`,
+	`SELECT id, name FROM items LIMIT 5 OFFSET 39998`,
+	`SELECT id, name FROM items WHERE val > 7 ORDER BY id LIMIT 90 OFFSET 700`,
+	`SELECT * FROM (SELECT grp AS x, count(*) AS y FROM items GROUP BY grp) t ORDER BY x, y DESC`,
+	`SELECT id FROM items UNION SELECT item_id FROM orders ORDER BY 1 LIMIT 100`,
+	`SELECT grp, name FROM items UNION SELECT id, name FROM cats UNION SELECT qty, status FROM orders`,
+	`SELECT grp, name FROM items UNION ALL SELECT id, name FROM cats UNION ALL (SELECT qty, status FROM orders ORDER BY 1 DESC, 2 LIMIT 7)`,
+	`SELECT val, 'items' FROM items WHERE val < 20 UNION ALL SELECT big, name FROM items WHERE ok ORDER BY 1 DESC NULLS LAST, 2 LIMIT 30 OFFSET 2`,
+	`SELECT grp FROM items INTERSECT SELECT qty FROM orders ORDER BY 1`,
+	`SELECT id FROM items EXCEPT SELECT item_id FROM orders ORDER BY 1`,
+	`SELECT id, grp FROM items EXCEPT (SELECT id, qty FROM orders UNION SELECT id, id FROM items)`,
+	`(SELECT grp, count(*) FROM items GROUP BY grp UNION SELECT qty, count(*) FROM orders GROUP BY qty) INTERSECT SELECT id, id * 3 FROM cats`,
+	`SELECT u.x, count(*) FROM (SELECT grp x FROM items UNION ALL SELECT qty FROM orders) u GROUP BY u.x ORDER BY 1`,
+	`SELECT t.g, t.s FROM (SELECT x.g, sum(x.v) s FROM (SELECT grp g, val v FROM items WHERE val > 3) x GROUP BY x.g) t WHERE t.s > 5 ORDER BY 1`,
+	`SELECT id, val, name FROM items ORDER BY name DESC NULLS LAST, val, id LIMIT 60`,
+	`SELECT id, ok, big, grp FROM items ORDER BY ok, grp DESC, big DESC NULLS LAST, id`,
 }
 
 func columnPlanSession(t *testing.T, rows int) *Session {
@@ -112,7 +144,7 @@ func TestColumnPlansMatchTheRowExecutor(t *testing.T) {
 					if !byRow {
 						workers = max(workers, session.conn.exec.Stats.Workers)
 					}
-					if !strings.Contains(sql, "ORDER BY") {
+					if !strings.Contains(sql[strings.LastIndex(sql, "FROM"):], "ORDER BY") {
 						slices.Sort(got)
 					}
 					return got
@@ -129,5 +161,39 @@ func TestColumnPlansMatchTheRowExecutor(t *testing.T) {
 				t.Error("no query ran on several cores")
 			}
 		})
+	}
+}
+
+// Placeholders of nested queries, windows and set operations count from the
+// start of the statement.
+func TestColumnPlansBindPlaceholders(t *testing.T) {
+	session := columnPlanSession(t, 1500)
+	for _, tc := range []struct {
+		sql  string
+		args []any
+	}{
+		{`SELECT id, lag(val, $1, $2) OVER (ORDER BY id), sum(val) OVER (ORDER BY id ROWS BETWEEN $3 PRECEDING AND CURRENT ROW), nth_value(id, $4) OVER (ORDER BY id) FROM items WHERE val > $5 ORDER BY id LIMIT $6 OFFSET $7`,
+			[]any{int64(2), int64(-9), int64(3), int64(4), int64(20), int64(30), int64(5)}},
+		{`SELECT grp FROM items WHERE val < $1 UNION SELECT qty FROM orders WHERE id > $2 AND qty <> $3 ORDER BY 1 LIMIT $4 OFFSET $5`,
+			[]any{int64(9), int64(2000), int64(2), int64(4), int64(1)}},
+		{`SELECT y.id FROM (SELECT x.id, x.val FROM (SELECT id, val FROM items WHERE val > $2) x WHERE x.id > $3) y WHERE y.val < $4 AND y.id <> $1 ORDER BY y.id`,
+			[]any{int64(177), int64(30), int64(100), int64(90)}},
+		{`(SELECT id FROM items WHERE id < $1 UNION SELECT qty FROM orders WHERE qty < $2 ORDER BY 1 DESC LIMIT $3) EXCEPT (SELECT id FROM cats WHERE id > $4) ORDER BY 1`,
+			[]any{int64(40), int64(4), int64(35), int64(8)}},
+		{`WITH t AS (SELECT id, grp FROM items WHERE val > $1) SELECT t.id FROM t WHERE t.grp = $2 AND EXISTS (SELECT 1 FROM orders o WHERE o.item_id = t.id AND o.qty > $3) ORDER BY t.id`,
+			[]any{int64(10), int64(3), int64(2)}},
+	} {
+		prepared := prepareBenchSQL(t, session, tc.sql)
+		run := func(byRow bool) []string {
+			session.conn.exec.Options.RowExecutor = byRow
+			return queryAllSessionRows(t, context.Background(), prepared, tc.args...)
+		}
+		want, got := run(true), run(false)
+		if !session.conn.exec.Stats.ColumnPlan {
+			t.Errorf("%s: no column plan ran", tc.sql)
+		}
+		if len(want) == 0 || !slices.Equal(got, want) {
+			t.Errorf("%s:\n got %d %q\nwant %d %q", tc.sql, len(got), got[:min(5, len(got))], len(want), want[:min(5, len(want))])
+		}
 	}
 }
