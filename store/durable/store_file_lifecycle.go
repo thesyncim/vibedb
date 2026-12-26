@@ -272,17 +272,46 @@ func (c *Table) flushImpl() error {
 // Close fences every publication and releases bounded I/O resources. It does
 // not close the caller-owned file. Active snapshots must be closed first.
 func (c *Table) Close() error {
+	return c.closeWithPolicy(false)
+}
+
+// CloseDiscard releases every reader fence, engine-owned resource, and the
+// writer lock without flushing dirty pages, checkpointing, recycling the
+// recovery journal, or releasing excess file reservation. Callers may use it
+// only for tables whose backing files are already durably detached from their
+// catalog and are about to be removed. Active snapshots and direct-read epochs
+// still fail close with storeio.ErrLeasesActive until released.
+//
+// Tables actively owned by a CheckpointGroup fail with ErrCheckpointGroupOwned;
+// tables from a retired CheckpointGroup fall back to normal Close.
+func (c *Table) CloseDiscard() error {
 	if c == nil {
 		return nil
 	}
 	if err := c.rejectActiveCheckpointGroupOwner(); err != nil {
 		return err
 	}
-	c.drainAutoSidecarWorker(true)
+	if c.checkpointGroupRetired.Load() {
+		return c.Close()
+	}
+	return c.closeWithPolicy(true)
+}
+
+func (c *Table) closeWithPolicy(discard bool) error {
+	if c == nil {
+		return nil
+	}
+	if err := c.rejectActiveCheckpointGroupOwner(); err != nil {
+		return err
+	}
+	c.drainAutoSidecarWorker(!discard)
 	c.writer.Lock()
 	if err := c.rejectActiveCheckpointGroupOwner(); err != nil {
 		c.writer.Unlock()
 		return err
+	}
+	if discard && c.checkpointGroupRetired.Load() {
+		discard = false
 	}
 	if c.closeDone {
 		result := c.closeErr
@@ -332,29 +361,49 @@ func (c *Table) Close() error {
 		return c.closeErr
 	}
 	if c.closePhase < closePhasePersistence {
-		// Fold the final deferred window into a durable root and recycle the
-		// journal so a reopen replays nothing. This boundary is recorded before
-		// reader/resource teardown: a retry after a pinned reader or failed unlock
-		// must never rerun persistence against resources already being detached.
-		var persistErr error
-		if c.buffered() || c.syncJournalLane() {
-			persistErr = c.checkpointBufferedLocked()
-		} else {
-			// Async-visible and chain-fence synchronous Close have drained every
-			// publisher, so this physical boundary is a stable final cut.
-			persistErr = c.flushPublishedPhysicalLocked()
-		}
-		if persistErr != nil {
-			// A sticky persistence failure is terminal for this live handle; finish
-			// releasing resources and let recovery repair/select the image on reopen.
-			// A non-persistence failure has not consumed the boundary and remains
-			// retryable from this phase.
-			if c.PersistenceError() == nil {
-				return persistErr
+		if discard {
+			// Verify direct readers and snapshot leases are released before
+			// skipping persistence and tearing down resources. Do not flush
+			// dirty pages, checkpoint, or recycle the journal for a doomed file.
+			if c.leases.AnyActive() {
+				return errors.Join(c.closeErr, storeio.ErrLeasesActive)
 			}
-			c.rememberCloseError(persistErr)
+			if err := c.readEpochs.Close(); err != nil {
+				return errors.Join(c.closeErr, err)
+			}
+			if err := c.rcuEpochs.Close(); err != nil {
+				return errors.Join(c.closeErr, err)
+			}
+			c.closePhase = closePhaseReadEpochs
+			if err := c.leases.Close(); err != nil {
+				return errors.Join(c.closeErr, err)
+			}
+			c.closePhase = closePhaseLeases
+		} else {
+			// Fold the final deferred window into a durable root and recycle the
+			// journal so a reopen replays nothing. This boundary is recorded before
+			// reader/resource teardown: a retry after a pinned reader or failed unlock
+			// must never rerun persistence against resources already being detached.
+			var persistErr error
+			if c.buffered() || c.syncJournalLane() {
+				persistErr = c.checkpointBufferedLocked()
+			} else {
+				// Async-visible and chain-fence synchronous Close have drained every
+				// publisher, so this physical boundary is a stable final cut.
+				persistErr = c.flushPublishedPhysicalLocked()
+			}
+			if persistErr != nil {
+				// A sticky persistence failure is terminal for this live handle; finish
+				// releasing resources and let recovery repair/select the image on reopen.
+				// A non-persistence failure has not consumed the boundary and remains
+				// retryable from this phase.
+				if c.PersistenceError() == nil {
+					return persistErr
+				}
+				c.rememberCloseError(persistErr)
+			}
+			c.closePhase = closePhasePersistence
 		}
-		c.closePhase = closePhasePersistence
 	}
 	// The epoch table closes before the lease table for the same reason the
 	// lease table closes before resources: a still-in-flight direct read must
@@ -375,7 +424,7 @@ func (c *Table) Close() error {
 		}
 		c.closePhase = closePhaseLeases
 	}
-	completed, closeErr := c.closeResourcesLocked()
+	completed, closeErr := c.closeResourcesLocked(discard)
 	if !completed {
 		return closeErr
 	}
@@ -407,7 +456,7 @@ func (c *Table) closeResources() error {
 	if c.closePhase < closePhaseLeases {
 		c.closePhase = closePhaseLeases
 	}
-	_, err := c.closeResourcesLocked()
+	_, err := c.closeResourcesLocked(false)
 	return err
 }
 
@@ -415,7 +464,7 @@ func (c *Table) closeResources() error {
 // releasing that block. Stats uses the same writer lock, so it can observe
 // either a complete live resource set or the detached state, never a slice or
 // reclaimer whose backing mmap has already been unmapped.
-func (c *Table) closeResourcesLocked() (bool, error) {
+func (c *Table) closeResourcesLocked(discard bool) (bool, error) {
 	c.closeAutoSidecar()
 	if c.closePhase < closePhaseJournal {
 		c.rememberCloseError(c.closeRecoveryJournalLocked())
@@ -470,7 +519,8 @@ func (c *Table) closeResourcesLocked() (bool, error) {
 		c.rememberCloseError(c.closeTinSidecars())
 		// All publishers, readers and cache I/O have drained. Keep the writer
 		// lease through any filesystem-specific cleanup of excess reservation.
-		if c.closed && c.closeErr == nil && c.writerLocked {
+		// Discarded tables are about to be unlinked, so skip truncation/sync.
+		if !discard && c.closed && c.closeErr == nil && c.writerLocked {
 			c.rememberCloseError(c.releaseExcessReservation())
 		}
 		c.closePhase = closePhaseFiles
