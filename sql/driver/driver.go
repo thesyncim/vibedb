@@ -592,20 +592,7 @@ func queryParameterTypes(
 		if paramKinds[index] == ParamDocument {
 			continue
 		}
-		switch parameterType {
-		case ParamTypeBool:
-			resolved[index] = query.ParameterTypeBool
-		case ParamTypeText:
-			resolved[index] = query.ParameterTypeText
-		case ParamTypeVarchar:
-			resolved[index] = query.ParameterTypeVarchar
-		case ParamTypeName:
-			resolved[index] = query.ParameterTypeName
-		case ParamTypeBPChar:
-			resolved[index] = query.ParameterTypeBPChar
-		case ParamTypeOther:
-			resolved[index] = query.ParameterTypeOther
-		}
+		resolved[index] = query.ParameterType(parameterType)
 	}
 	return resolved, nil
 }

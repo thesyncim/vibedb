@@ -1022,6 +1022,9 @@ func configureRuntimeParamType(
 		sqldriver.ParamTypeVarchar,
 		sqldriver.ParamTypeName,
 		sqldriver.ParamTypeBPChar,
+		sqldriver.ParamTypeInt2,
+		sqldriver.ParamTypeInt4,
+		sqldriver.ParamTypeInt8,
 		sqldriver.ParamTypeOther:
 		// Exact analyzed domains supported by the shared runtime.
 	default:
@@ -1109,6 +1112,12 @@ func declaredParamType(oid int32) sqldriver.ParamType {
 		return sqldriver.ParamTypeName
 	case oidBPChar:
 		return sqldriver.ParamTypeBPChar
+	case oidInt2:
+		return sqldriver.ParamTypeInt2
+	case oidInt4:
+		return sqldriver.ParamTypeInt4
+	case oidInt8:
+		return sqldriver.ParamTypeInt8
 	case 0, oidUnknown:
 		return sqldriver.ParamTypeUnspecified
 	default:

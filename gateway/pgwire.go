@@ -1521,43 +1521,13 @@ func postgresQueryParameterTypes(
 	}
 	resolved := make([]query.ParameterType, len(parameterTypes))
 	for index, parameterType := range parameterTypes {
-		switch parameterType {
-		case driver.ParamTypeBool:
-			resolved[index] = query.ParameterTypeBool
-		case driver.ParamTypeText:
-			resolved[index] = query.ParameterTypeText
-		case driver.ParamTypeVarchar:
-			resolved[index] = query.ParameterTypeVarchar
-		case driver.ParamTypeName:
-			resolved[index] = query.ParameterTypeName
-		case driver.ParamTypeBPChar:
-			resolved[index] = query.ParameterTypeBPChar
-		case driver.ParamTypeOther:
-			resolved[index] = query.ParameterTypeOther
-		}
+		resolved[index] = query.ParameterType(parameterType)
 	}
 	return resolved, nil
 }
 
 func postgresParameterType(parameterType query.ParameterType) driver.ParamType {
-	switch parameterType {
-	case query.ParameterTypeUnspecified:
-		return driver.ParamTypeUnspecified
-	case query.ParameterTypeBool:
-		return driver.ParamTypeBool
-	case query.ParameterTypeText:
-		return driver.ParamTypeText
-	case query.ParameterTypeVarchar:
-		return driver.ParamTypeVarchar
-	case query.ParameterTypeName:
-		return driver.ParamTypeName
-	case query.ParameterTypeBPChar:
-		return driver.ParamTypeBPChar
-	case query.ParameterTypeOther:
-		return driver.ParamTypeOther
-	default:
-		return driver.ParamTypeInvalid
-	}
+	return min(driver.ParamType(parameterType), driver.ParamTypeInvalid)
 }
 
 func postgresSelectParameterTypes(statement *query.Statement) []driver.ParamType {

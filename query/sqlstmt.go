@@ -206,6 +206,9 @@ const (
 	ParameterTypeVarchar
 	ParameterTypeName
 	ParameterTypeBPChar
+	ParameterTypeInt2
+	ParameterTypeInt4
+	ParameterTypeInt8
 	// ParameterTypeOther is a concrete client-declared PostgreSQL domain which
 	// this bounded analyzer cannot otherwise model. It is not unknown: operator
 	// resolution must reject it when a BOOL/TEXT context requires a different
@@ -214,14 +217,20 @@ const (
 	ParameterTypeInvalid
 )
 
-// sqlType is the static SQL type a declared placeholder contributes to
+// SQLType is the static SQL type a declared placeholder contributes to
 // operator resolution.
-func (t ParameterType) sqlType() sqlast.SQLType {
+func (t ParameterType) SQLType() sqlast.SQLType {
 	switch t {
 	case ParameterTypeBool:
 		return sqlast.SQLTypeBool
 	case ParameterTypeText, ParameterTypeVarchar, ParameterTypeName, ParameterTypeBPChar:
 		return sqlast.SQLTypeText
+	case ParameterTypeInt2:
+		return sqlast.SQLTypeInt2
+	case ParameterTypeInt4:
+		return sqlast.SQLTypeInt4
+	case ParameterTypeInt8:
+		return sqlast.SQLTypeInt8
 	default:
 		return sqlast.SQLTypeUnknown
 	}
@@ -241,6 +250,12 @@ func (t ParameterType) String() string {
 		return "name"
 	case ParameterTypeBPChar:
 		return "character"
+	case ParameterTypeInt2:
+		return "smallint"
+	case ParameterTypeInt4:
+		return "integer"
+	case ParameterTypeInt8:
+		return "bigint"
 	case ParameterTypeOther:
 		return "other"
 	default:
@@ -1127,13 +1142,18 @@ func (s *Statement) applyDirectRelationSchema(outputs []OutputColumn) {
 			return
 		}
 		projected := &s.tree.Columns[column]
-		if projected.Scalar != nil || projected.Window != nil ||
-			projected.Agg != sqlast.AggNone || projected.Path == nil {
+		path := projected.Path
+		if projected.Scalar != nil && projected.Scalar.Kind == sqlast.ScalarPath {
+			path = projected.Scalar.Path
+		} else if projected.Scalar != nil {
+			path = nil
+		}
+		if projected.Window != nil || projected.Agg != sqlast.AggNone || path == nil {
 			output++
 			continue
 		}
-		binding := s.relationBindingForSource(projected.Path.Source)
-		if len(projected.Path.Segments) == 0 {
+		binding := s.relationBindingForSource(path.Source)
+		if len(path.Segments) == 0 {
 			for ordinal := range binding.names {
 				if output >= len(outputs) {
 					return
@@ -1143,9 +1163,9 @@ func (s *Statement) applyDirectRelationSchema(outputs []OutputColumn) {
 			}
 			continue
 		}
-		if len(projected.Path.Segments) == 1 {
+		if len(path.Segments) == 1 {
 			ordinal, err := s.resolveRelationColumnAt(
-				projected.Path.Source, projected.Path.Segments[0].Key,
+				path.Source, path.Segments[0].Key,
 			)
 			if err == nil {
 				applyDirectRelationColumnSchema(

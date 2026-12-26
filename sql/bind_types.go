@@ -72,6 +72,9 @@ func BindStatementTypes(tree *Statement, column ColumnTypeResolver, params []SQL
 	if tree == nil || column == nil {
 		return nil
 	}
+	if err := declareParams(tree, params); err != nil {
+		return err
+	}
 	b := typeBinder{resolver: column}
 	switch tree.Kind {
 	case KindSelect:
@@ -973,7 +976,7 @@ func OperandType(v Operand) SQLType {
 		return NumberLiteralType(v.Text)
 	case OperandBool:
 		return SQLTypeBool
-	case OperandString:
+	case OperandString, OperandParam:
 		return v.Type
 	}
 	return SQLTypeUnknown

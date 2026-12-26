@@ -424,16 +424,10 @@ func insertHasExpressions(insert *sqlast.InsertStmt) bool {
 }
 
 // DeclaredParameterSQLType is the static type of a parameter the client
-// declared. Only the character types matter to operator resolution here; the
-// protocol already decoded every other declared type.
+// declared. Only the character and integer types matter to operator resolution
+// here; the protocol already decoded every other declared type.
 func DeclaredParameterSQLType(t query.ParameterType) sqlast.SQLType {
-	switch t {
-	case query.ParameterTypeBool:
-		return sqlast.SQLTypeBool
-	case query.ParameterTypeText, query.ParameterTypeVarchar, query.ParameterTypeBPChar:
-		return sqlast.SQLTypeText
-	}
-	return sqlast.SQLTypeUnknown
+	return t.SQLType()
 }
 
 // declaredSchemaField is the catalog field declaring pointer in collection,

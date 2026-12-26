@@ -496,14 +496,18 @@ func scalarASTCaseDomain(s *Statement, expr *sqlast.ScalarExpr) scalarCaseDomain
 			case ParameterTypeText, ParameterTypeVarchar,
 				ParameterTypeName, ParameterTypeBPChar:
 				return caseDomainText
+			case ParameterTypeInt2, ParameterTypeInt4, ParameterTypeInt8:
+				return caseDomainNumeric
 			default:
 				return caseDomainDynamic
 			}
 		default:
 			return caseDomainDynamic
 		}
-	case sqlast.ScalarUnary, sqlast.ScalarAggregate:
+	case sqlast.ScalarUnary:
 		return caseDomainNumeric
+	case sqlast.ScalarAggregate:
+		return aggregateDomain(expr.Agg, expr.Path)
 	case sqlast.ScalarBinary:
 		if expr.Op.NullSafeComparison() {
 			return caseDomainBoolean
@@ -1619,6 +1623,26 @@ func validateScalarCaseResult(
 	}
 }
 
+// aggregateDomain is the domain of agg over path, or of path itself.
+func aggregateDomain(agg sqlast.AggKind, path *sqlast.PathExpr) scalarCaseDomain {
+	switch agg {
+	case sqlast.AggNone, sqlast.AggArrayAgg, sqlast.AggJsonAgg:
+		return caseDomainDynamic
+	case sqlast.AggStringAgg:
+		return caseDomainText
+	case sqlast.AggBoolAnd, sqlast.AggBoolOr:
+		return caseDomainBoolean
+	case sqlast.AggMin, sqlast.AggMax:
+		switch extremeValueType(pathSQLType(path)) {
+		case TypeString:
+			return caseDomainText
+		case TypeBool:
+			return caseDomainBoolean
+		}
+	}
+	return caseDomainNumeric
+}
+
 func (r *statementScalar) nodeDomain(root int32) scalarCaseDomain {
 	if root < 0 || int(root) >= len(r.nodes) {
 		return caseDomainDynamic
@@ -1626,10 +1650,8 @@ func (r *statementScalar) nodeDomain(root int32) scalarCaseDomain {
 	node := &r.nodes[root]
 	switch node.kind {
 	case statementScalarDependency:
-		if r.deps[node.dependency].agg != sqlast.AggNone {
-			return caseDomainNumeric
-		}
-		return caseDomainDynamic
+		dep := &r.deps[node.dependency]
+		return aggregateDomain(dep.agg, dep.path)
 	case statementScalarLiteral:
 		switch node.operand.Kind {
 		case sqlast.OperandBool:

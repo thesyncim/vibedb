@@ -23,6 +23,10 @@ func TestShapeScan(t *testing.T) {
 		{`UPDATE t SET a = a -5, b = b - 6 WHERE c IN (-1,2)`, "UPDATE t SET a = a -\x01, b = b - \x01 WHERE c IN (\x01,\x01)", []string{"5", "6", "-1", "2"}},
 		{`INSERT INTO "t 1" (a) VALUES ('it''s', '', '''', 1.5, 2e3, 99999999999999999999)`,
 			"INSERT INTO \"t 1\" (a) VALUES (\x03, \x03, \x03, 1.5, 2e3, 99999999999999999999)", []string{"it's", "", "'"}},
+		{`SELECT a, count(*) FROM t WHERE b=7 GROUP BY 1, (b + 2), 3 ORDER  by 2 DESC,1 LIMIT 5`,
+			"SELECT a, count(*) FROM t WHERE b=\x01 GROUP BY 1, (b + \x01), 3 ORDER  by 2 DESC,1 LIMIT \x01", []string{"7", "2", "5"}},
+		{`SELECT j->'a'->>1, j #> '{b}' FROM t WHERE j -> 'c'>'d' AND x>'e' AND y>7`,
+			"SELECT j->'a'->>1, j #> '{b}' FROM t WHERE j -> 'c'>\x03 AND x>\x03 AND y>\x01", []string{"d", "e", "7"}},
 		{`DELETE FROM t WHERE a = -9223372036854775808`, "", nil},
 		{`SELECT 1; SELECT 2`, "", nil},
 		{`SELECT a FROM t`, "", nil},
@@ -122,15 +126,49 @@ func TestSimpleQueriesOfOneShape(t *testing.T) {
 		{`SELECT id FROM %%T WHERE NOT (id > %v OR i = 6) ORDER BY id`, true, []any{3, 4, 5}},
 		{`SELECT id FROM %%T ORDER BY id LIMIT 2 OFFSET %v`, true, []any{1, 2, 3, "'1'", "'2'", "'3'"}},
 		{`SELECT s, array_agg(id ORDER BY id), count(DISTINCT i) FROM %%T GROUP BY s ORDER BY s LIMIT %v`, true, []any{2, 3, 4}},
-		{`SELECT s, array_agg(id ORDER BY id), count(DISTINCT i) FROM %%T GROUP BY s HAVING count(*) > 1 ORDER BY s LIMIT 5 OFFSET %v`, false, []any{2, 3, 4}},
+		{`SELECT s, array_agg(id ORDER BY id), count(DISTINCT i) FROM %%T GROUP BY s HAVING count(*) > 1 ORDER BY s LIMIT 5 OFFSET %v`, true, []any{2, 3, 4}},
 		{`SELECT DISTINCT ON (s) s, id FROM %%T ORDER BY s, id DESC LIMIT %v`, true, []any{2, 3, 4}},
 		{`SELECT id, lag(i) OVER (ORDER BY id) FROM %%T ORDER BY id LIMIT %v`, true, []any{2, 3, 4}},
-		{`SELECT id, i FROM %%T WHERE id < 5 ORDER BY %v`, false, []any{1, 2, 1, 2}},
-		{`SELECT i + %v FROM %%T WHERE id = 1`, false, []any{1, 2, 3}},
-		{`SELECT %v`, false, []any{1, 2, 3, "'a'", "'b'", "'c'"}},
-		{`SELECT t || %v FROM %%T WHERE id = 1`, false, []any{"'a'", "'b'", "'c'"}},
-		{`SELECT id FROM %%T WHERE t LIKE %v ORDER BY id LIMIT 2`, false, []any{"'text 1%%'", "'text 2%%'", "'%%3'"}},
-		{`SELECT i %% %v, count(*) FROM %%T GROUP BY 1 ORDER BY 1`, false, []any{2, 3, 4}},
+		{`SELECT id, i FROM %%T WHERE id < 5 ORDER BY %v`, true, []any{1, 2, 1, 2}},
+		{`SELECT i + %v FROM %%T WHERE id = 1`, true, []any{1, 2, 3}},
+		{`SELECT %v`, true, []any{1, 2, 3, "'a'", "'b'", "'c'"}},
+		{`SELECT t || %v FROM %%T WHERE id = 1`, true, []any{"'a'", "'b'", "'c'"}},
+		{`SELECT id FROM %%T WHERE t LIKE %v ORDER BY id LIMIT 2`, true, []any{"'text 1%%'", "'text 2%%'", "'%%3'"}},
+		{`SELECT i %% %v, count(*) FROM %%T GROUP BY 1 ORDER BY 1`, true, []any{2, 3, 4}},
+		{`SELECT %v + 1, %[1]v * 2.5`, true, []any{1, 2, 2147483647, 2147483646, int64(2147483648), int64(3000000000), int64(3000000001)}},
+		{`SELECT %v AS a, id, i / 7, i %% 5, -i FROM %%T WHERE id = 40`, true, []any{1, 2, 3, "'a'", "'b'", "'c'", "NULL"}},
+		{`SELECT i / %v FROM %%T WHERE id = 40`, true, []any{1, 2, 7, 0}},
+		{`SELECT sum(i), avg(n), max(t) FROM %%T WHERE id BETWEEN %v AND %[1]v + 50`, true, []any{1, 2, 3, "'4'", "'5'", "'6'"}},
+		{`SELECT sum(i + %v), count(*) FILTER (WHERE i > %[1]v) FROM %%T WHERE id < 100`, true, []any{1, 2, 33}},
+		{`SELECT sum(CASE WHEN i > %v THEN 1 ELSE 0 END) FROM %%T`, true, []any{1, 200, 300}},
+		{`SELECT id, CASE WHEN t = %v THEN 'yes' ELSE 'no' END FROM %%T WHERE id < 5 ORDER BY id`, true, []any{"'text 1'", "'text 2'", "'text 3'"}},
+		{`SELECT id, coalesce(t, %v), round(n, 1) FROM %%T WHERE id < 5 ORDER BY id`, true, []any{"'a'", "'b'", "'c'"}},
+		{`SELECT substr(t, %v, 3), left(t, %[1]v) FROM %%T WHERE id < 5 ORDER BY id`, true, []any{1, 2, 3}},
+		{`SELECT upper(t || %v) FROM %%T WHERE id < 5 ORDER BY id`, true, []any{"'a'", "'b'", "'c'"}},
+		{`SELECT date_trunc(%v, ts) FROM %%T WHERE id < 3 ORDER BY id`, true, []any{"'day'", "'month'", "'year'", "'bad'"}},
+		{`SELECT id FROM %%T WHERE i * 2 > %v ORDER BY id LIMIT 3`, true, []any{100, 200, 300, "'400'"}},
+		{`SELECT id FROM %%T WHERE lower(t) = %v`, true, []any{"'text 3'", "'text 4'", "'text 5'"}},
+		{`SELECT id FROM %%T WHERE length(t) > %v ORDER BY id LIMIT 3`, true, []any{5, 6, 7}},
+		{`SELECT id FROM %%T WHERE ts > %v::timestamp ORDER BY id LIMIT 3`, true, []any{"'2023-01-01'", "'2024-01-01'", "'2022-01-01'"}},
+		{`SELECT %v::text, %[1]v::bigint`, true, []any{"'1'", "'2'", "'3'", 4, 5, 6}},
+		{`SELECT id FROM %%T WHERE j->>'a' = %v ORDER BY id LIMIT 2`, true, []any{"'1'", "'2'", "'3'"}},
+		{`SELECT s, count(*) FROM %%T GROUP BY s HAVING count(*) > %v ORDER BY s LIMIT 5`, true, []any{1, 2, 4}},
+		{`SELECT s, sum(i) FROM %%T WHERE i > %v GROUP BY s HAVING sum(i) > 1200 ORDER BY 2 DESC, 1 LIMIT 5`, true, []any{1, 2, 3}},
+		{`SELECT a.id, b.t FROM %%T a JOIN %%T b ON b.id = a.id AND b.i > %v WHERE a.id < 20 ORDER BY a.id`, true, []any{10, 20, 30}},
+		{`SELECT id FROM %%T WHERE i IN (SELECT i FROM %%T WHERE id < %v) ORDER BY id`, true, []any{3, 4, 5}},
+		{`SELECT id, (SELECT count(*) FROM %%T b WHERE b.i < a.i + %v) FROM %%T a WHERE id < 6 ORDER BY id`, true, []any{3, 4, 5}},
+		{`WITH x AS (SELECT id, i FROM %%T WHERE id < %v) SELECT count(*), sum(i) FROM x WHERE i > 6`, true, []any{30, 40, 50}},
+		{`SELECT id FROM %%T WHERE id < %v UNION ALL SELECT i FROM %%T WHERE id = 7 ORDER BY 1`, true, []any{3, 4, 5}},
+		{`SELECT x.id FROM (SELECT id FROM %%T ORDER BY id LIMIT %v) x WHERE x.id > 1 ORDER BY x.id`, true, []any{3, 4, 5}},
+		{`SELECT id FROM %%T WHERE id = 5 AND t <> 'x' ORDER BY id LIMIT %v`, true, []any{0, 1, 2}},
+		{`SELECT id FROM %%T WHERE t NOT LIKE %v AND t ILIKE 'TEXT 1%%' ORDER BY id LIMIT 3`, true, []any{"'text 1'", "'text 2%%'", "'text 1_'"}},
+		{`SELECT id, row_number() OVER (ORDER BY id) + %v FROM %%T WHERE id < 5 ORDER BY id`, false, []any{1, 2, 3}},
+		{`UPDATE %%T SET t = 'n' || i || %v WHERE id = 14`, true, []any{1, 2, 300}},
+		{`INSERT INTO %%T (id, i, t) VALUES (2001, 5, 'a') ON CONFLICT (id) DO UPDATE SET i = excluded.i + %v, t = 'b' WHERE excluded.i < 900`, true, []any{1, 2, 3}},
+		{`INSERT INTO %%T (id, i, t) VALUES (2001, 5, 'a') ON CONFLICT (id) DO UPDATE SET i = excluded.i + %v, t = 'b'`, true, []any{1, 2, 3}},
+		{`SELECT s, j->'a', count(*) FROM %%T WHERE i > %v GROUP BY s, 2 ORDER BY 1 LIMIT 3`, true, []any{1, 2, 3}},
+		{`SELECT s, max(id) OVER (PARTITION BY s ORDER BY id) FROM %%T WHERE id < %v ORDER BY s, 2 LIMIT 4`, true, []any{300, 200, 100}},
+		{`UPDATE %%T SET i = CASE WHEN i > 5 THEN %v ELSE i END WHERE id = 15`, true, []any{1, 6, 7, 8}},
 		{`UPDATE %%T SET i = i + %v WHERE id = 5`, true, []any{1, 2, 3, -4, 5000000, 6000000, 7000000, int64(3000000000), int64(4000000000), int64(5000000000)}},
 		{`UPDATE %%T SET i = %v, t = 'it''s' WHERE id = 6`, true, []any{1, 2, 3, "'4'", "'5'", "'bad'"}},
 		{`UPDATE %%T SET s = %v WHERE id = 7`, true, []any{1, 2, 3, 40000, 50000}},
@@ -143,7 +181,7 @@ func TestSimpleQueriesOfOneShape(t *testing.T) {
 		{`DELETE FROM %%T WHERE id = %v`, true, []any{20, 21, 22, 22}},
 		{`INSERT INTO %%T (id, i, s, f, n, t, v) VALUES (%v, 4, 5, 6, 7, 'it''s', 'v')`, true, []any{1001, 1002, 1003, 1003, int64(5000000000), int64(5000000001), int64(5000000002)}},
 		{`INSERT INTO %%T (id, i) VALUES (2001, %v), (2002, 5) ON CONFLICT (id) DO NOTHING`, true, []any{1, 2, 3}},
-		{`INSERT INTO %%T (id, i) VALUES (2001, %v) ON CONFLICT (id) DO UPDATE SET i = 77`, false, []any{1, 2, 3}},
+		{`INSERT INTO %%T (id, i) VALUES (2001, %v) ON CONFLICT (id) DO UPDATE SET i = 77`, true, []any{1, 2, 3}},
 		{`INSERT INTO %%T (id, i, t) VALUES (3000, 1, %v) RETURNING id, t`, true, []any{"'a'", "'b'", "'c'"}},
 	} {
 		shaped := false
@@ -245,5 +283,69 @@ func TestPlanShapeReusesCachedShape(t *testing.T) {
 		if got := s.cachedSimple(shapeKey, true); got != first {
 			t.Fatalf("planShape replaced cached shape pointer: got %p, want %p", got, first)
 		}
+	}
+}
+
+// An expression has the type that PostgreSQL gives it, whether its values are
+// constants or parameters whose type the client declared.
+func TestResultTypesOfExpressions(t *testing.T) {
+	_, srv := setupReactorTestDB(t)
+	s, conn := newFusedTestSession(t, srv, true)
+	runSessionBytes(t, s, conn, appendPGMsg(nil, msgQuery, []byte("CREATE TABLE ty (id BIGINT PRIMARY KEY, i INT, t TEXT)\x00")))
+	ints, texts := []int32{oidInt4, oidInt4}, []int32{oidText, oidText}
+	for _, test := range []struct {
+		query    string
+		declared []int32
+		want     []int32
+	}{
+		{`SELECT sum(i), max(t), min(i) FROM ty WHERE id + 1 > 5`, nil, []int32{oidInt8, oidText, oidInt4}},
+		{`SELECT sum(i), max(t), min(i) FROM ty WHERE id + $1 > $2`, ints, []int32{oidInt8, oidText, oidInt4}},
+		{`SELECT id, (SELECT max(t) FROM ty b WHERE b.i = a.i), coalesce(t, 'x') FROM ty a`, nil, []int32{oidInt8, oidText, oidText}},
+		{`SELECT i, coalesce(max(t), 'none'), max(t) || 'x' FROM ty GROUP BY i`, nil, []int32{oidInt4, oidText, oidText}},
+		{`SELECT i + $1, i % $2, $1, -$1 FROM ty`, ints, []int32{oidInt4, oidInt4, oidInt4, oidInt4}},
+		{`SELECT sum(i + $1), sum(CASE WHEN i > $1 THEN $2 ELSE 0 END) FROM ty`, ints, []int32{oidInt8, oidInt8}},
+		{`SELECT id + $1, $1 + $2 FROM ty`, []int32{oidInt4, oidInt8}, []int32{oidInt8, oidInt8}},
+		{`SELECT coalesce(t, $1), CASE WHEN i > 1 THEN $1 ELSE $2 END, t || $1 FROM ty`, texts, []int32{oidText, oidText, oidText}},
+	} {
+		stmt, err := s.prepare("", test.query, test.declared)
+		if err != nil {
+			t.Errorf("%s: %v", test.query, err)
+			continue
+		}
+		var got []int32
+		for _, c := range stmt.cols {
+			got = append(got, c.typ.oid)
+		}
+		if !slices.Equal(got, test.want) {
+			t.Errorf("%s of %v has types %v, want %v", test.query, test.declared, got, test.want)
+		}
+		stmt.release()
+	}
+}
+
+// Aggregates below which the planner stages rows answer as over the table.
+func TestAggregatesOverStagedRows(t *testing.T) {
+	_, srv := setupReactorTestDB(t)
+	s, conn := newFusedTestSession(t, srv, true)
+	run := func(query string) string {
+		return string(runSessionBytes(t, s, conn, appendPGMsg(nil, msgQuery, append([]byte(query), 0))))
+	}
+	run(`CREATE TABLE st (id BIGINT PRIMARY KEY, g INT, ts TIMESTAMPTZ, f DOUBLE PRECISION, t TEXT, d DATE)`)
+	run(`INSERT INTO st VALUES (1, 1, '2024-01-01 10:00:00+00', 0.1, 'b', '2024-01-05'), (2, 1, '2024-01-01 11:00:00+05', 0.2, 'B', '2023-01-05'), (3, 2, '2023-12-31 23:00:00-08', 0.3, 'a', '2024-03-05'), (4, 2, NULL, NULL, NULL, NULL)`)
+	for _, query := range []string{
+		`SELECT max(ts), min(ts), sum(f), avg(f), max(f), max(t), min(t), max(d) FROM st`,
+		`SELECT max(ts), min(t), sum(f) FROM st GROUP BY g ORDER BY g`,
+		`SELECT coalesce(max(t), 'none'), max(ts) FROM st GROUP BY g ORDER BY g`,
+	} {
+		want := run(query)
+		if strings.Contains(want, "SERROR") {
+			t.Fatalf("%s: %q", query, want)
+		}
+		if got := run(strings.Replace(query, "FROM st", "FROM st WHERE id + 1 > 1", 1)); got != want {
+			t.Errorf("%s\n got %q\nwant %q", query, got, want)
+		}
+	}
+	if got := run(`SELECT (SELECT max(t) FROM st b WHERE b.g = a.g) FROM st a WHERE id = 1`); !strings.Contains(got, "\x00\x01\x00\x00\x00\x01b") {
+		t.Errorf("text of a subquery: %q", got)
 	}
 }

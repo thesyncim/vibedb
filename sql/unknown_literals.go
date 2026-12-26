@@ -706,6 +706,17 @@ func (b *literalBinder) compareScalars(l *ScalarExpr, op string, r *ScalarExpr, 
 		b.comparablePaths(left, op, right)
 	default:
 		b.comparable(left, op, right)
+		var missing *UndefinedOperatorError
+		if !errors.As(b.err, &missing) || !missing.Unpositioned {
+			return
+		}
+		for _, side := range [...]*ScalarExpr{r, l} {
+			if side.Kind == ScalarLiteral && side.Value.Kind == OperandParam {
+				missing.Pos = side.Value.Pos
+				missing.Unpositioned = false
+				return
+			}
+		}
 	}
 }
 

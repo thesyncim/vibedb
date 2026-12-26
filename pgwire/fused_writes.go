@@ -49,7 +49,7 @@ func (p *prepared) writesDirectly(n int) bool {
 		if p.paramKind(i) != sqldriver.ParamScalar {
 			return false
 		}
-		if t := p.paramType(i); !insert && t != sqldriver.ParamTypeUnspecified && t != sqldriver.ParamTypeOther {
+		if t := p.paramType(i); !insert && t != sqldriver.ParamTypeUnspecified && !t.Unlike() {
 			return false
 		}
 	}

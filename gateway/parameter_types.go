@@ -268,22 +268,7 @@ func resolveQueryParameterTypesInto(
 		dst = dst[:len(parameterTypes)]
 	}
 	for index, parameterType := range parameterTypes {
-		switch parameterType {
-		case sqldriver.ParamTypeBool:
-			dst[index] = query.ParameterTypeBool
-		case sqldriver.ParamTypeText:
-			dst[index] = query.ParameterTypeText
-		case sqldriver.ParamTypeVarchar:
-			dst[index] = query.ParameterTypeVarchar
-		case sqldriver.ParamTypeName:
-			dst[index] = query.ParameterTypeName
-		case sqldriver.ParamTypeBPChar:
-			dst[index] = query.ParameterTypeBPChar
-		case sqldriver.ParamTypeOther:
-			dst[index] = query.ParameterTypeOther
-		default:
-			dst[index] = query.ParameterTypeUnspecified
-		}
+		dst[index] = query.ParameterType(parameterType)
 	}
 	return dst, nil
 }

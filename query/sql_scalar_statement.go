@@ -609,6 +609,8 @@ func parameterTypeOutputRepresentation(paramType ParameterType) OutputRepresenta
 		return OutputSQLName
 	case ParameterTypeBPChar:
 		return OutputSQLBPChar
+	case ParameterTypeInt2, ParameterTypeInt4, ParameterTypeInt8:
+		return numericRepresentation(paramType.SQLType())
 	default:
 		return OutputJSON
 	}
@@ -1589,6 +1591,15 @@ func (r *statementScalar) appendSchema(dst []OutputColumn, names []string) []Out
 	return dst
 }
 
+// typedRepresentation is the representation that the values of an expression
+// give it, or that of its static type if they give none.
+func typedRepresentation(values OutputRepresentation, t sqlast.SQLType) OutputRepresentation {
+	if values == OutputJSON && (t == sqlast.SQLTypeText || t == sqlast.SQLTypeBool || t.IsNumeric()) {
+		return extremeRepresentation(t)
+	}
+	return values
+}
+
 func (r *statementScalar) nodeRepresentation(root int32) OutputRepresentation {
 	if root < 0 || int(root) >= len(r.nodes) {
 		return OutputJSON
@@ -1597,6 +1608,11 @@ func (r *statementScalar) nodeRepresentation(root int32) OutputRepresentation {
 	switch node.kind {
 	case statementScalarLiteral:
 		return node.representation
+	case statementScalarDependency:
+		if r.deps[node.dependency].agg == sqlast.AggNone {
+			return OutputJSON
+		}
+		return extremeRepresentation(node.sqlType)
 	case statementScalarUnary:
 		return OutputSQLNumber
 	case statementScalarBinary:
@@ -1615,6 +1631,9 @@ func (r *statementScalar) nodeRepresentation(root int32) OutputRepresentation {
 			return OutputSQLBool
 		}
 		if node.op == sqlast.ScalarModulo {
+			if node.sqlType.IsNumeric() {
+				return OutputSQLNumber
+			}
 			ld, rd := r.nodeDomain(node.left), r.nodeDomain(node.right)
 			if ld == caseDomainText || rd == caseDomainText {
 				return OutputSQLBool
@@ -1659,12 +1678,12 @@ func (r *statementScalar) nodeRepresentation(root int32) OutputRepresentation {
 			return OutputJSON
 		}
 	case statementScalarCaseNode:
-		return r.cases[node.caseIndex].domain.representation()
+		return typedRepresentation(r.cases[node.caseIndex].domain.representation(), node.sqlType)
 	case statementScalarConditionalNode:
 		if node.op.NullSafeComparison() {
 			return OutputSQLBool
 		}
-		return r.conditionals[node.conditionalIndex].domain.representation()
+		return typedRepresentation(r.conditionals[node.conditionalIndex].domain.representation(), node.sqlType)
 	case statementScalarScore:
 		return OutputSQLNumber
 	case statementScalarFunc:

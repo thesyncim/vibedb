@@ -201,7 +201,7 @@ func (p *preparedLimitOffsetPlan) resolveShardRequest(
 	if len(q.ParamTypes) > 0 && p.keptParams <= len(q.ParamTypes) {
 		pt := make([]sqldriver.ParamType, p.keptParams+1)
 		copy(pt, q.ParamTypes[:p.keptParams])
-		pt[p.keptParams] = sqldriver.ParamTypeOther
+		pt[p.keptParams] = sqldriver.ParamTypeInt8
 		paramTypes = normalizeShardParamTypes(pt)
 	}
 	return p.shardSQL, params, paramTypes, true

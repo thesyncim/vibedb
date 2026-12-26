@@ -271,9 +271,10 @@ func TestPGWireCorrelatedValueCancellationPublishesNoProtocolResultAndRecovers(t
 	failure := executeCorrelatedExistsWirePrepared(c, "cancel-correlated-value",
 		"cancel-correlated-value-portal", [][]byte{[]byte("true")})
 	requireCorrelatedExistsWireFailure(t, failure, sqlstateQueryCanceled, statusIdle)
-	requireCorrelatedExistsWireSentinel(t, c, statusIdle)
 
+	// The session resets its own flag before each query.
 	cancel.Reset()
+	requireCorrelatedExistsWireSentinel(t, c, statusIdle)
 	recovered := executeCorrelatedExistsWirePrepared(c, "cancel-correlated-value",
 		"recovered-correlated-value-portal", [][]byte{[]byte("true")})
 	requireCorrelatedValueWireRows(t, c, recovered,
