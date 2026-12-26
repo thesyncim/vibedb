@@ -802,6 +802,29 @@ func (s WideBlockSkipView) colSlice(col int) ([]byte, bool) {
 	return s.raw[start:end], true
 }
 
+// Int64Bounds returns the inline WSK1 min/max bounds and null flags for an
+// int64/decimal column without allocating or touching overflow extents.
+// When ok is false, callers must not drop or skip based on bounds.
+func (s WideBlockSkipView) Int64Bounds(col int) (minV, maxV int64, hasNull, allNull, ok bool) {
+	e, valid := s.colSlice(col)
+	if !valid {
+		return 0, 0, false, false, false
+	}
+	flags := e[1]
+	allNull = flags&wideSkipAllNull != 0
+	hasNull = allNull || flags&wideSkipHasNull != 0
+	if allNull {
+		return 0, 0, true, true, true
+	}
+	ct := columnbatch.ColType(e[0])
+	if (ct != columnbatch.TypeInt64 && ct != columnbatch.TypeDecimal) || flags&wideSkipHasMinMax == 0 || len(e) < 18 {
+		return 0, 0, hasNull, false, false
+	}
+	minV = int64(binary.LittleEndian.Uint64(e[2:10]))
+	maxV = int64(binary.LittleEndian.Uint64(e[10:18]))
+	return minV, maxV, hasNull, false, true
+}
+
 // CanSkipInt64Range reports whether lo <= col <= hi is provably disjoint from
 // every non-null value in col. Guaranteed zero false positives and 0 allocs.
 func (s WideBlockSkipView) CanSkipInt64Range(col int, lo, hi int64, hasLo, hasHi bool) bool {

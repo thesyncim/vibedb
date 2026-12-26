@@ -181,6 +181,14 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 					}
 				}
 			}
+		case sqlast.AlterExpirePartitions:
+			srcMeta := sourceCatalog.Tables[sourceCatalog.ReplicatedShardStore.UserTable]
+			if srcMeta == nil || srcMeta.Partitioning == nil || !srcMeta.Partitioning.isParent() {
+				return result, ErrReplicatedSchemaDDLConflict
+			}
+			if expErr := prepareExpireTransform(&rowTransform, srcMeta.Partitioning, alt.ExpireBefore); expErr != nil {
+				return result, expErr
+			}
 		}
 	}
 	var workspace schemachange.CaptureWorkspace
@@ -349,10 +357,32 @@ func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Table, m
 	dropping := transform != nil && transform.dropKey != ""
 	addingDefault := transform != nil && transform.addDefaultKey != ""
 	converting := transform != nil && transform.typeConv != nil
-	nonInvertible := dropping || addingDefault || converting
+	expiring := transform != nil && transform.expirePartitions
+	nonInvertible := dropping || addingDefault || converting || expiring
 	for _, mutation := range mutations {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if expiring && mutation.AfterPresent {
+			expired, expErr := transform.shouldExpireDocument(mutation.After)
+			if expErr != nil {
+				return expErr
+			}
+			if expired {
+				var found bool
+				value, found, err = snapshot.AppendDocument(value[:0], mutation.Key)
+				if err != nil {
+					return err
+				}
+				if !found {
+					continue
+				}
+				staged := mutation
+				staged.AfterPresent = false
+				staged.After = nil
+				pending = append(pending, staged)
+				continue
+			}
 		}
 		after := mutation.After
 		if mutation.AfterPresent {
@@ -378,7 +408,14 @@ func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Table, m
 		if found == mutation.AfterPresent && (!found || bytes.Equal(value, after)) {
 			continue // durable effect from a partially completed prior attempt
 		}
-		if nonInvertible {
+		if expiring {
+			// A row whose prior version had ts < cutoff is intentionally absent
+			// from the target shadow; replay deletes idempotently and admits
+			// updates that move a row into the surviving [cutoff, +inf) range.
+			if !mutation.AfterPresent && !found {
+				continue
+			}
+		} else if nonInvertible {
 			if found != mutation.BeforePresent {
 				return ErrReplicatedSchemaDDLConflict
 			}

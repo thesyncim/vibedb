@@ -10,6 +10,7 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
+	jsondoc "github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -64,14 +65,88 @@ func primaryPathsMatchTable(paths [][]byte, primaryKey string, primaryKeys []str
 }
 
 type schemaDDLTransform struct {
-	truncate      bool
-	renameOldKey  string
-	renameNewKey  string
-	dropKey       string
-	addDefaultKey string
-	addDefaultVal []byte
-	typeConv      *AlterTypeConverter
-	added         *addedColumn // local rewrites only
+	truncate          bool
+	seal              bool
+	expirePartitions  bool
+	expirePartPtr     vibejson.CompiledPointer
+	expirePartType    string
+	expireCutoffNum   int64
+	expireCutoffStr   string
+	expireCutoffIsNum bool
+	renameOldKey      string
+	renameNewKey      string
+	dropKey           string
+	addDefaultKey     string
+	addDefaultVal     []byte
+	typeConv          *AlterTypeConverter
+	added             *addedColumn // local rewrites only
+}
+
+func prepareExpireTransform(transform *schemaDDLTransform, pm *tablePartitionMeta, expireBefore *sqlast.Operand) error {
+	if pm == nil || pm.KeyColumn == "" {
+		return errors.New("vibedb: EXPIRE PARTITIONS requires a partitioned table")
+	}
+	cutoffNum, cutoffStr, cutoffIsNum, err := parsePartitionCutoff(expireBefore, pm)
+	if err != nil {
+		return err
+	}
+	ptr, err := vibejson.CompilePointer(pm.KeyColumn)
+	if err != nil {
+		return err
+	}
+	transform.expirePartitions = true
+	transform.expirePartPtr = ptr
+	transform.expirePartType = pm.KeyType
+	transform.expireCutoffNum = cutoffNum
+	transform.expireCutoffStr = cutoffStr
+	transform.expireCutoffIsNum = cutoffIsNum
+	return nil
+}
+
+// shouldExpireDocument reports whether doc's partition key is strictly less
+// than the configured EXPIRE PARTITIONS cutoff. Missing or NULL partition keys
+// are preserved (matching SQL semantics and ExpireWideColumnarBefore).
+func (t *schemaDDLTransform) shouldExpireDocument(doc []byte) (bool, error) {
+	if t == nil || !t.expirePartitions {
+		return false, nil
+	}
+	val, found, err := t.expirePartPtr.GetRaw(doc)
+	if err != nil {
+		return false, err
+	}
+	if !found || val.IsNull() {
+		return false, nil
+	}
+	if t.expireCutoffIsNum {
+		switch val.Kind() {
+		case jsondoc.Number:
+			if iv, ok := parseJSONInt64Fast(val.Bytes()); ok {
+				return iv < t.expireCutoffNum, nil
+			}
+			return false, nil
+		case jsondoc.String:
+			if isTemporalPartitionType(t.expirePartType) {
+				unq, ok, uerr := unquoteJSONStringBytes(val.Bytes(), nil)
+				if uerr != nil || !ok {
+					return false, uerr
+				}
+				if ns, _, tok := parseTimestampToNano(string(unq)); tok {
+					return ns < t.expireCutoffNum, nil
+				}
+			}
+			return false, nil
+		default:
+			return false, nil
+		}
+	}
+	if val.Kind() == jsondoc.String {
+		unq, ok, uerr := unquoteJSONStringBytes(val.Bytes(), nil)
+		if uerr != nil || !ok {
+			return false, uerr
+		}
+		return string(unq) < t.expireCutoffStr, nil
+	}
+	return false, nil
 }
 
 // copyDocument always returns owned bytes. The local replacement and shard
