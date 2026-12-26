@@ -8,6 +8,25 @@ import (
 	"testing"
 )
 
+func TestTableGetOrPut(t *testing.T) {
+	tbl := NewTable[uint32](0)
+	defer tbl.Close()
+	for i := range 200 {
+		k := []byte(fmt.Sprintf("k-%04d", i))
+		got, ins := tbl.GetOrPut(k, uint32(i))
+		if !ins || got != uint32(i) {
+			t.Fatalf("insert %d: got (%d,%v) want (%d,true)", i, got, ins, i)
+		}
+		got2, ins2 := tbl.GetOrPut(k, uint32(i+9999))
+		if ins2 || got2 != uint32(i) {
+			t.Fatalf("existing %d: got (%d,%v) want (%d,false)", i, got2, ins2, i)
+		}
+	}
+	if tbl.Len() != 200 {
+		t.Fatalf("Len=%d want 200", tbl.Len())
+	}
+}
+
 func TestSWARMatchExactAllBytes(t *testing.T) {
 	var buf [8]byte
 	for tag := range 128 {

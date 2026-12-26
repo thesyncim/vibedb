@@ -50,10 +50,11 @@ func foldsToASCII(r rune) bool {
 // Unicode SimpleFold (e.g. U+017F 'ſ', U+212A 'K').
 func addRowToTrigramBloom(row []byte, bloom *[4]uint64) bool {
 	hasFold := false
-	n := len(row)
-	for i := 0; i < n; i++ {
-		b0 := row[i]
-		if b0 >= 0x80 {
+	var l0, l1 byte
+	runLen := 0
+	for i, b := range row {
+		if b >= 0x80 {
+			runLen = 0
 			if !hasFold {
 				r, _ := utf8.DecodeRune(row[i:])
 				if foldsToASCII(r) {
@@ -62,14 +63,16 @@ func addRowToTrigramBloom(row []byte, bloom *[4]uint64) bool {
 			}
 			continue
 		}
-		if i+2 < n {
-			b1 := row[i+1]
-			b2 := row[i+2]
-			if b1 < 0x80 && b2 < 0x80 {
-				bit := foldTrigramBit(b0, b1, b2)
-				bloom[bit>>6] |= uint64(1) << (bit & 63)
-			}
+		lb := toLowerASCII(b)
+		if runLen >= 2 {
+			k := (uint32(l0) | (uint32(l1) << 8) | (uint32(lb) << 16)) * 0x9e3779b1
+			bit := uint8(k >> 24)
+			bloom[bit>>6] |= uint64(1) << (bit & 63)
+		} else {
+			runLen++
 		}
+		l0 = l1
+		l1 = lb
 	}
 	return hasFold
 }
@@ -407,24 +410,34 @@ func (s *fsstEncoderScratch) train(col *Column, rows, limit int) bool {
 			cands = append(cands, cand)
 		}
 
-		// Deduplicate and select top fsstMaxSymbols.
+		// Deduplicate and select top fsstMaxSymbols using a stack hash table.
 		s.cands = cands
 		heapCandidatesByGain(cands)
 		s.table.count = 0
+		var seen [512]uint16 // 1-based symbol index; 0 = empty
 		for left := cands; len(left) != 0 && s.table.count < fsstMaxSymbols; {
 			var cand fsstCandidate
 			cand, left = popCandidate(left)
+			key := binary.LittleEndian.Uint64(cand.data[:])
+			slot := int(((key ^ (uint64(cand.len) * 0x9e3779b185ebca87)) * 0xbf58476d1ce4e5b9) >> 55)
 			dup := false
-			for j := 0; j < s.table.count; j++ {
+			for {
+				v := seen[slot]
+				if v == 0 {
+					break
+				}
+				j := int(v - 1)
 				if s.table.lens[j] == cand.len && s.table.syms[j] == cand.data {
 					dup = true
 					break
 				}
+				slot = (slot + 1) & 511
 			}
 			if dup {
 				continue
 			}
 			idx := s.table.count
+			seen[slot] = uint16(idx + 1)
 			s.table.syms[idx] = cand.data
 			s.table.lens[idx] = cand.len
 			s.table.count++

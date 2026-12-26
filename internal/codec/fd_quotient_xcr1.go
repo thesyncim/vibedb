@@ -697,19 +697,22 @@ func buildBytesDict(ci, rows int, vals [][]byte, nulls []byte, sc *XCR1Scratch) 
 			continue
 		}
 		b := vals[i]
+		nextID := uint32(sc.dictSlab.Len())
+		if nextID < xcrMaxDictCard {
+			id, inserted := sc.byteDict.GetOrPut(b, nextID)
+			if inserted {
+				sc.dictSlab.Append(b)
+			}
+			codes[i] = id
+			continue
+		}
 		if id, ok := sc.byteDict.Get(b); ok {
 			codes[i] = id
 			continue
 		}
-		nextID := uint32(sc.dictSlab.Len())
-		if nextID >= xcrMaxDictCard {
-			sc.colCodes[ci] = codes[:0]
-			sc.colDictOK[ci] = false
-			return false
-		}
-		sc.byteDict.Put(b, nextID)
-		sc.dictSlab.Append(b)
-		codes[i] = nextID
+		sc.colCodes[ci] = codes[:0]
+		sc.colDictOK[ci] = false
+		return false
 	}
 	if sc.dictSlab.Len() == 0 {
 		sc.dictSlab.Append(nil)
@@ -737,6 +740,7 @@ func encodeBestXCR1Int64(ci, rows int, vals []int64, nulls []byte, sc *XCR1Scrat
 	}
 
 	// 3. FOR (min-base + 0/1/2/4/8 byte width, raw vs VRA1).
+	var forMinV, forMaxV int64
 	if rows > 0 {
 		minV, maxV := vals[0], vals[0]
 		for _, v := range vals[1:] {
@@ -747,6 +751,7 @@ func encodeBestXCR1Int64(ci, rows int, vals []int64, nulls []byte, sc *XCR1Scrat
 				maxV = v
 			}
 		}
+		forMinV, forMaxV = minV, maxV
 		span := uint64(maxV) - uint64(minV)
 		wb := uintWidthBytes(span)
 		sc.resBuf = sc.resBuf[:0]
@@ -755,11 +760,17 @@ func encodeBestXCR1Int64(ci, rows int, vals []int64, nulls []byte, sc *XCR1Scrat
 		if wb > 0 {
 			sc.codeBuf = ensureByteSlice(sc.codeBuf[:0], rows*wb)
 			putUintDeltas(sc.codeBuf, vals, minV, wb)
-			if cc, _, err := storeio.EncodeRANSInto(sc.trialBuf[:0], sc.codeBuf, &sc.rans); err == nil && len(cc) < len(sc.codeBuf) {
-				sc.trialBuf = cc
-				sc.resBuf = append(sc.resBuf, xcrStreamRANS)
-				sc.resBuf = binary.LittleEndian.AppendUint32(sc.resBuf, uint32(len(cc)))
-				sc.resBuf = append(sc.resBuf, cc...)
+			if len(sc.codeBuf) > 32 {
+				if cc, _, err := storeio.EncodeRANSInto(sc.trialBuf[:0], sc.codeBuf, &sc.rans); err == nil && len(cc) < len(sc.codeBuf) {
+					sc.trialBuf = cc
+					sc.resBuf = append(sc.resBuf, xcrStreamRANS)
+					sc.resBuf = binary.LittleEndian.AppendUint32(sc.resBuf, uint32(len(cc)))
+					sc.resBuf = append(sc.resBuf, cc...)
+				} else {
+					sc.resBuf = append(sc.resBuf, 0)
+					sc.resBuf = binary.LittleEndian.AppendUint32(sc.resBuf, uint32(len(sc.codeBuf)))
+					sc.resBuf = append(sc.resBuf, sc.codeBuf...)
+				}
 			} else {
 				sc.resBuf = append(sc.resBuf, 0)
 				sc.resBuf = binary.LittleEndian.AppendUint32(sc.resBuf, uint32(len(sc.codeBuf)))
@@ -824,19 +835,10 @@ func encodeBestXCR1Int64(ci, rows int, vals []int64, nulls []byte, sc *XCR1Scrat
 		// colCodes/colCards already populated by buildInt64Dict.
 	case XCR1ModeFOR:
 		if rows > 0 {
-			minV, maxV := vals[0], vals[0]
-			for _, v := range vals[1:] {
-				if v < minV {
-					minV = v
-				}
-				if v > maxV {
-					maxV = v
-				}
-			}
-			if span := uint64(maxV) - uint64(minV); span < xcrMaxDictCard {
+			if span := uint64(forMaxV) - uint64(forMinV); span < xcrMaxDictCard {
 				codes := ensureU32Slice(sc.colCodes[ci], rows)
 				for i, v := range vals {
-					codes[i] = uint32(uint64(v) - uint64(minV))
+					codes[i] = uint32(uint64(v) - uint64(forMinV))
 				}
 				sc.colCodes[ci] = codes
 				sc.colCards[ci] = uint32(span + 1)
@@ -928,6 +930,7 @@ func tryBestFDCat(ci, rows int, cardY uint32, yCodes []uint32, yNulls []byte, be
 	tried := 0
 	wb := codeWidthBytes(cardY)
 	bmBytes := (rows + 7) >> 3
+	hasYN := len(yNulls) > 0
 	for p := ci - 1; p >= 0 && tried < xcrMaxFDParents; p-- {
 		if !sc.colDictOK[p] {
 			continue
@@ -939,26 +942,66 @@ func tryBestFDCat(ci, rows int, cardY uint32, yCodes []uint32, yNulls []byte, be
 		tried++
 		xCodes := sc.colCodes[p]
 		xNulls := sc.colNulls[p]
+		hasXN := len(xNulls) > 0
 
-		// Find modal Y code for each X code using flat openPairMap (zero Go maps).
+		// Fast strided Boyer-Moore sample pre-screen (no hash table) to reject
+		// uncorrelated parents before allocating/probing openPairMap.
 		sc.modalCodes = ensureU32Slice(sc.modalCodes, int(cardX))
 		sc.modalCounts = ensureU32Slice(sc.modalCounts, int(cardX))
+		if cardY > 1 && rows >= 1024 {
+			step := (rows / 512) | 1
+			clear(sc.modalCodes)
+			clear(sc.modalCounts)
+			sampN := 0
+			for i := 0; i < rows; i += step {
+				if (hasYN && isNullAt(yNulls, i)) || (hasXN && isNullAt(xNulls, i)) {
+					continue
+				}
+				x := xCodes[i]
+				y := yCodes[i]
+				if sc.modalCounts[x] == 0 {
+					sc.modalCodes[x] = y
+					sc.modalCounts[x] = 1
+				} else if sc.modalCodes[x] == y {
+					sc.modalCounts[x]++
+				} else {
+					sc.modalCounts[x]--
+				}
+				sampN++
+			}
+			if sampN >= 64 {
+				hits := 0
+				for i := 0; i < rows; i += step {
+					if hasYN && isNullAt(yNulls, i) {
+						continue
+					}
+					if yCodes[i] == sc.modalCodes[xCodes[i]] {
+						hits++
+					}
+				}
+				// Require >=20% sample hit rate (full gate requires >=60%).
+				if hits*5 < sampN {
+					continue
+				}
+			}
+		}
+
+		// Find modal Y code for each X code using flat openPairMap (zero Go maps).
 		clear(sc.modalCodes)
 		clear(sc.modalCounts)
-		sc.pairMap.reset(int(cardX) * 2)
-
-		hasYN := len(yNulls) > 0
-		hasXN := len(xNulls) > 0
-		for i := range rows {
-			if (hasYN && isNullAt(yNulls, i)) || (hasXN && isNullAt(xNulls, i)) {
-				continue
-			}
-			x := xCodes[i]
-			y := yCodes[i]
-			cnt := sc.pairMap.inc(x, y)
-			if cnt > sc.modalCounts[x] {
-				sc.modalCounts[x] = cnt
-				sc.modalCodes[x] = y
+		if cardY > 1 {
+			sc.pairMap.reset(int(cardX) * 2)
+			for i := range rows {
+				if (hasYN && isNullAt(yNulls, i)) || (hasXN && isNullAt(xNulls, i)) {
+					continue
+				}
+				x := xCodes[i]
+				y := yCodes[i]
+				cnt := sc.pairMap.inc(x, y)
+				if cnt > sc.modalCounts[x] {
+					sc.modalCounts[x] = cnt
+					sc.modalCodes[x] = y
+				}
 			}
 		}
 
@@ -1055,7 +1098,19 @@ func tryBestFDCat(ci, rows int, cardY uint32, yCodes []uint32, yNulls []byte, be
 // varint residuals compressed via VRA1 (ideal for numeric near-FDs like
 // sku -> modal_price +/- jitter). Uses O(cardX) Boyer-Moore majority voting so
 // it works for arbitrary child cardinality without hash tables.
+// Ranks candidate parents by total raw ZigZag-varint byte length and runs rANS
+// only on the top 2 parents to avoid redundant entropy passes.
 func tryBestFDIntResidual(ci, rows int, vals []int64, yNulls []byte, bestMode *XCR1Mode, bestParent *uint16, sc *XCR1Scratch) {
+	type cand struct {
+		parent   int
+		estBytes uint64
+	}
+	var top [2]cand
+	top[0].parent = -1
+	top[1].parent = -1
+	top[0].estBytes = math.MaxUint64
+	top[1].estBytes = math.MaxUint64
+
 	tried := 0
 	hasYN := len(yNulls) > 0
 	for p := ci - 1; p >= 0 && tried < xcrMaxFDParents; p-- {
@@ -1071,7 +1126,59 @@ func tryBestFDIntResidual(ci, rows int, vals []int64, yNulls []byte, bestMode *X
 		xNulls := sc.colNulls[p]
 		hasXN := len(xNulls) > 0
 
-		// O(cardX) Boyer-Moore majority vote per parent code x.
+		sc.modalInts = ensureI64Slice(sc.modalInts, int(cardX))
+		sc.modalCounts = ensureU32Slice(sc.modalCounts, int(cardX))
+		clear(sc.modalInts)
+		clear(sc.modalCounts)
+		for i := range rows {
+			if (hasYN && isNullAt(yNulls, i)) || (hasXN && isNullAt(xNulls, i)) {
+				continue
+			}
+			x := xCodes[i]
+			v := vals[i]
+			if sc.modalCounts[x] == 0 {
+				sc.modalInts[x] = v
+				sc.modalCounts[x] = 1
+			} else if sc.modalInts[x] == v {
+				sc.modalCounts[x]++
+			} else {
+				sc.modalCounts[x]--
+			}
+		}
+
+		// Score by exact ZigZag-varint byte length + modal table size.
+		var est uint64 = uint64(cardX) * 8
+		for i := range rows {
+			if hasYN && isNullAt(yNulls, i) {
+				est++
+				continue
+			}
+			zz := zigzagEncode64(vals[i] - sc.modalInts[xCodes[i]])
+			if zz < 0x80 {
+				est++
+			} else {
+				est += uint64((bits.Len64(zz) + 6) / 7)
+			}
+		}
+		if est < top[0].estBytes {
+			top[1] = top[0]
+			top[0] = cand{parent: p, estBytes: est}
+		} else if est < top[1].estBytes {
+			top[1] = cand{parent: p, estBytes: est}
+		}
+	}
+
+	for _, c := range top {
+		if c.parent < 0 {
+			continue
+		}
+		p := c.parent
+		cardX := sc.colCards[p]
+		xCodes := sc.colCodes[p]
+		xNulls := sc.colNulls[p]
+		hasXN := len(xNulls) > 0
+
+		// Recompute O(cardX) Boyer-Moore majority vote for winning candidate.
 		sc.modalInts = ensureI64Slice(sc.modalInts, int(cardX))
 		sc.modalCounts = ensureU32Slice(sc.modalCounts, int(cardX))
 		clear(sc.modalInts)
@@ -1115,10 +1222,14 @@ func tryBestFDIntResidual(ci, rows int, vals []int64, yNulls []byte, bestMode *X
 		}
 		mFlag := uint8(0)
 		sc.modalBuf = sc.modalBuf[:0]
-		if mc, _, merr := storeio.EncodeRANSInto(sc.codeBuf[:0], sc.modalRawBuf, &sc.rans); merr == nil && len(mc) < len(sc.modalRawBuf) {
-			sc.codeBuf = mc
-			mFlag = xcrStreamRANS
-			sc.modalBuf = append(sc.modalBuf, mc...)
+		if len(sc.modalRawBuf) > 32 {
+			if mc, _, merr := storeio.EncodeRANSInto(sc.codeBuf[:0], sc.modalRawBuf, &sc.rans); merr == nil && len(mc) < len(sc.modalRawBuf) {
+				sc.codeBuf = mc
+				mFlag = xcrStreamRANS
+				sc.modalBuf = append(sc.modalBuf, mc...)
+			} else {
+				sc.modalBuf = append(sc.modalBuf, sc.modalRawBuf...)
+			}
 		} else {
 			sc.modalBuf = append(sc.modalBuf, sc.modalRawBuf...)
 		}

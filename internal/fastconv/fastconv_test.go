@@ -38,6 +38,7 @@ func TestParseFloat64Fast(t *testing.T) {
 		"0", "-0", "+0", "0.0", "-0.0", "1", "-1", "+3.14159",
 		"12345.678901", "-0.000125", "1e10", "2.5E-4", "1e22", "1e-22",
 		"999999999999999", "-999999999999999", "0.0000000000000001",
+		"12345678", "12345678.8765432", "0.12345678", "0.000012345678",
 	}
 	for _, s := range exactCases {
 		got, ok := ParseFloat64Fast([]byte(s))
@@ -104,6 +105,41 @@ func TestSWARMatchByte(t *testing.T) {
 			if got != want {
 				t.Fatalf("pos=%d target=%#x: got=%#016x want=%#016x", pos, target, got, want)
 			}
+		}
+	}
+}
+
+func TestSWARIs8DigitsAndParseUint64Fast(t *testing.T) {
+	if !SWARIs8Digits(binary.LittleEndian.Uint64([]byte("01234567"))) {
+		t.Fatal("expected digits")
+	}
+	if !SWARIs8Digits(binary.LittleEndian.Uint64([]byte("99999999"))) {
+		t.Fatal("expected digits")
+	}
+	for pos := range 8 {
+		for _, bad := range []byte{'/', ':', '.', '-', 'a', 0x00, 0x7F, 0x80, 0xFF} {
+			b := []byte("12345678")
+			b[pos] = bad
+			if SWARIs8Digits(binary.LittleEndian.Uint64(b)) {
+				t.Fatalf("pos=%d bad=%#x unexpectedly accepted", pos, bad)
+			}
+		}
+	}
+	uintCases := []string{
+		"0", "7", "42", "9999", "10000", "12345678", "87654321",
+		"1234567890123456", "18446744073709551614", "18446744073709551615",
+		"00000000000000000042",
+	}
+	for _, s := range uintCases {
+		got, ok := ParseUint64Fast([]byte(s))
+		want, err := strconv.ParseUint(s, 10, 64)
+		if !ok || err != nil || got != want {
+			t.Fatalf("ParseUint64Fast(%q)=(%d,%v) want (%d,%v)", s, got, ok, want, err == nil)
+		}
+	}
+	for _, bad := range []string{"", "a", "123a", "18446744073709551616", "99999999999999999999", "123456789012345678901"} {
+		if _, ok := ParseUint64Fast([]byte(bad)); ok {
+			t.Fatalf("ParseUint64Fast(%q) unexpectedly accepted", bad)
 		}
 	}
 }
