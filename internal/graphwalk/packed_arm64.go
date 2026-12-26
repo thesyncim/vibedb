@@ -27,10 +27,6 @@ func containsWide(ids []byte, target uint32) bool {
 	return containsScalar(ids[i:], target)
 }
 
-func weightPair(b []byte) archsimd.Int64x2 {
-	return archsimd.LoadUint8x16Array((*[16]uint8)(b[:16])).ReshapeToUint64s().BitsToInt64()
-}
-
 func weightMatches(b []byte, v archsimd.Int64x2) archsimd.Mask64x2 {
 	w := (*[64]byte)(b[:64])
 	a := archsimd.LoadUint8x16Array((*[16]uint8)(w[0:16])).ReshapeToUint64s().BitsToInt64().LessEqual(v)

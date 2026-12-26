@@ -10,6 +10,7 @@ package serviceauthz
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"slices"
@@ -385,56 +386,26 @@ func validInternalFenceShape(fence ServiceFence) bool {
 }
 
 func compareServiceFences(left, right ServiceFence) int {
-	if left.Action != right.Action {
-		if left.Action < right.Action {
-			return -1
-		}
-		return 1
-	}
-	if left.Operation != right.Operation {
-		if left.Operation < right.Operation {
-			return -1
-		}
-		return 1
-	}
-	if result := compareGroupKeys(left.Group, right.Group); result != 0 {
-		return result
-	}
-	if result := bytes.Compare(left.Relation[:], right.Relation[:]); result != 0 {
-		return result
-	}
-	if result := bytes.Compare(left.SessionID[:], right.SessionID[:]); result != 0 {
-		return result
-	}
-	if left.SessionRevision != right.SessionRevision {
-		if left.SessionRevision < right.SessionRevision {
-			return -1
-		}
-		return 1
-	}
-	if result := bytes.Compare(left.IntentID[:], right.IntentID[:]); result != 0 {
-		return result
-	}
-	return bytes.Compare(left.FenceDigest[:], right.FenceDigest[:])
+	return cmp.Or(
+		cmp.Compare(left.Action, right.Action),
+		cmp.Compare(left.Operation, right.Operation),
+		compareGroupKeys(left.Group, right.Group),
+		bytes.Compare(left.Relation[:], right.Relation[:]),
+		bytes.Compare(left.SessionID[:], right.SessionID[:]),
+		cmp.Compare(left.SessionRevision, right.SessionRevision),
+		bytes.Compare(left.IntentID[:], right.IntentID[:]),
+		bytes.Compare(left.FenceDigest[:], right.FenceDigest[:]),
+	)
 }
 
 func compareGroupKeys(left, right raftmember.GroupKey) int {
-	if result := bytes.Compare(left.ClusterID[:], right.ClusterID[:]); result != 0 {
-		return result
-	}
-	if result := bytes.Compare(left.ClusterIncarnation[:], right.ClusterIncarnation[:]); result != 0 {
-		return result
-	}
-	if left.TopologyRecoveryEpoch != right.TopologyRecoveryEpoch {
-		if left.TopologyRecoveryEpoch < right.TopologyRecoveryEpoch {
-			return -1
-		}
-		return 1
-	}
-	if result := bytes.Compare(left.ShardIncarnation[:], right.ShardIncarnation[:]); result != 0 {
-		return result
-	}
-	return bytes.Compare(left.GroupID[:], right.GroupID[:])
+	return cmp.Or(
+		bytes.Compare(left.ClusterID[:], right.ClusterID[:]),
+		bytes.Compare(left.ClusterIncarnation[:], right.ClusterIncarnation[:]),
+		cmp.Compare(left.TopologyRecoveryEpoch, right.TopologyRecoveryEpoch),
+		bytes.Compare(left.ShardIncarnation[:], right.ShardIncarnation[:]),
+		bytes.Compare(left.GroupID[:], right.GroupID[:]),
+	)
 }
 
 func sameServiceFence(left, right ServiceFence) bool {
@@ -455,22 +426,13 @@ func sameServiceBinding(left, right ServiceBinding) bool {
 }
 
 func compareServiceBindingReplacements(left, right ServiceBindingReplacement) int {
-	if result := bytes.Compare(left.Next.Principal[:], right.Next.Principal[:]); result != 0 {
-		return result
-	}
-	if result := bytes.Compare(left.Next.PhysicalNode[:], right.Next.PhysicalNode[:]); result != 0 {
-		return result
-	}
-	if left.Next.PhysicalIncarnation != right.Next.PhysicalIncarnation {
-		if left.Next.PhysicalIncarnation < right.Next.PhysicalIncarnation {
-			return -1
-		}
-		return 1
-	}
-	if result := bytes.Compare(left.Prior.Principal[:], right.Prior.Principal[:]); result != 0 {
-		return result
-	}
-	return bytes.Compare(left.ProofDigest[:], right.ProofDigest[:])
+	return cmp.Or(
+		bytes.Compare(left.Next.Principal[:], right.Next.Principal[:]),
+		bytes.Compare(left.Next.PhysicalNode[:], right.Next.PhysicalNode[:]),
+		cmp.Compare(left.Next.PhysicalIncarnation, right.Next.PhysicalIncarnation),
+		bytes.Compare(left.Prior.Principal[:], right.Prior.Principal[:]),
+		bytes.Compare(left.ProofDigest[:], right.ProofDigest[:]),
+	)
 }
 
 func sameServiceBindingReplacement(left, right ServiceBindingReplacement) bool {
@@ -550,18 +512,18 @@ func hashNodeID(node rafttransport.NodeID) uint64 {
 	return h
 }
 
-func buildBindingSlots(bindings []ServiceBinding) []int32 {
-	if len(bindings) <= 4 {
+func buildSlots[T any](items []T, hash func(*T) uint64) []int32 {
+	if len(items) <= 4 {
 		return nil
 	}
 	size := 16
-	for size < len(bindings)*2 {
+	for size < len(items)*2 {
 		size <<= 1
 	}
 	slots := make([]int32, size)
 	mask := uint64(size - 1)
-	for i := range bindings {
-		pos := hashNodeID(bindings[i].Principal) & mask
+	for i := range items {
+		pos := hash(&items[i]) & mask
 		for slots[pos] != 0 {
 			pos = (pos + 1) & mask
 		}
@@ -570,25 +532,11 @@ func buildBindingSlots(bindings []ServiceBinding) []int32 {
 	return slots
 }
 
-func buildContinuationSlots(grants []CommittedFrontendContinuationGrant) []int32 {
-	if len(grants) <= 4 {
-		return nil
-	}
-	size := 16
-	for size < len(grants)*2 {
-		size <<= 1
-	}
-	slots := make([]int32, size)
-	mask := uint64(size - 1)
-	for i := range grants {
-		// GrantDigest is SHA-256, so the low word is already uniformly distributed.
-		pos := binary.LittleEndian.Uint64(grants[i].GrantDigest[:8]) & mask
-		for slots[pos] != 0 {
-			pos = (pos + 1) & mask
-		}
-		slots[pos] = int32(i + 1)
-	}
-	return slots
+func hashBindingPrincipal(b *ServiceBinding) uint64 { return hashNodeID(b.Principal) }
+
+// GrantDigest is SHA-256, so the low word is already uniformly distributed.
+func hashGrantDigest(g *CommittedFrontendContinuationGrant) uint64 {
+	return binary.LittleEndian.Uint64(g.GrantDigest[:8])
 }
 
 func (state *directoryState) lookupBindingPtr(node rafttransport.NodeID) (*ServiceBinding, bool) {
@@ -684,8 +632,8 @@ func newDirectoryState(cut ServiceDirectoryCut) (*directoryState, error) {
 	}
 	state := &directoryState{
 		cut:               cut,
-		bindingSlots:      buildBindingSlots(owned),
-		continuationSlots: buildContinuationSlots(grants),
+		bindingSlots:      buildSlots(owned, hashBindingPrincipal),
+		continuationSlots: buildSlots(grants, hashGrantDigest),
 	}
 	if len(cut.Replacements) > 0 {
 		seenReplacementPrior := make(map[ServiceBindingIdentity]struct{}, len(cut.Replacements))
@@ -806,12 +754,12 @@ func (gate *ServiceDirectoryGate) ApplyCommittedCut(cut ServiceDirectoryCut) err
 			// existing forwarded resource coordinate remains bound to its original
 			// catalog proof; only exact resources may be added or retired.
 			priorDirectory, nextDirectory := prior.cut, next.cut
+			if len(priorDirectory.Bindings) != len(nextDirectory.Bindings) {
+				return ErrInvalidServiceDirectory
+			}
 			priorDirectory.CatalogGeneration = nextDirectory.CatalogGeneration
 			priorDirectory.Bindings = slices.Clone(prior.cut.Bindings)
 			for index := range priorDirectory.Bindings {
-				if index >= len(nextDirectory.Bindings) {
-					return ErrInvalidServiceDirectory
-				}
 				priorDirectory.Bindings[index].InternalFences = nextDirectory.Bindings[index].InternalFences
 			}
 			priorDirectory.Replacements = slices.Clone(prior.cut.Replacements)
@@ -876,31 +824,22 @@ func (gate *ServiceDirectoryGate) ApplyCommittedCut(cut ServiceDirectoryCut) err
 // forwardedScopeProofsStable validates the catalog-only advance rule. The
 // resource inventory may add or remove exact coordinates, but a coordinate
 // already present in the prior cut cannot be relabeled with a new intent or
-// fence digest under the same service revision.
+// fence digest under the same service revision. Both slices are strictly
+// sorted by coordinate (enforced by newDirectoryState / cut.Valid).
 func forwardedScopeProofsStable(prior, next []FrontendContinuationScopeRecord) bool {
-	type key struct {
-		Protocol   FrontendContinuationScope
-		Action     FrontendContinuationAction
-		Capability Capability
-		Operation  ServiceOperation
-		Group      raftmember.GroupKey
-		Relation   [16]byte
-	}
-	priorByCoordinate := make(map[key]FrontendContinuationScopeRecord, len(prior))
-	for _, scope := range prior {
-		coordinateKey := key{Protocol: scope.Protocol, Action: scope.Action, Capability: scope.Capability,
-			Operation: scope.Operation, Group: scope.Group, Relation: scope.Relation}
-		if _, duplicate := priorByCoordinate[coordinateKey]; duplicate {
-			return false
-		}
-		priorByCoordinate[coordinateKey] = scope
-	}
-	for _, scope := range next {
-		coordinateKey := key{Protocol: scope.Protocol, Action: scope.Action, Capability: scope.Capability,
-			Operation: scope.Operation, Group: scope.Group, Relation: scope.Relation}
-		if previous, found := priorByCoordinate[coordinateKey]; found &&
-			(previous.IntentID != scope.IntentID || previous.FenceDigest != scope.FenceDigest) {
-			return false
+	i, j := 0, 0
+	for i < len(prior) && j < len(next) {
+		switch c := compareContinuationScopeCoordinates(prior[i], next[j]); {
+		case c < 0:
+			i++
+		case c > 0:
+			j++
+		default:
+			if prior[i].IntentID != next[j].IntentID || prior[i].FenceDigest != next[j].FenceDigest {
+				return false
+			}
+			i++
+			j++
 		}
 	}
 	return true
@@ -1070,20 +1009,19 @@ func (state *directoryState) checkInternal(
 	if !binding.allowsInternalFence(request.fence()) {
 		return DecisionDenyCapability
 	}
-	if request.Action == ServiceActionStorageBootstrapRead {
+	switch request.Action {
+	case ServiceActionStorageBootstrapRead:
 		if binding.PhysicalNode != peer.Identity.Node ||
-			(binding.Lifecycle != ServiceJoining && binding.Lifecycle != ServiceActive) {
+			binding.Lifecycle != ServiceJoining && binding.Lifecycle != ServiceActive {
 			return DecisionDenyCapability
 		}
-	} else if request.Action == ServiceActionControllerMembership {
-		if binding.Roles&ServiceRoleController == 0 || binding.Lifecycle != ServiceActive {
+	case ServiceActionControllerMembership:
+		if binding.Lifecycle != ServiceActive {
 			return DecisionDenyCapability
 		}
-	} else {
-		if binding.Roles&ServiceRoleGateway == 0 || binding.Lifecycle != ServiceActive && binding.Lifecycle != ServiceDraining {
-			return DecisionDenyCapability
-		}
-		if request.SessionID != binding.SessionID || request.SessionRevision != binding.SessionRevision {
+	default:
+		if binding.Lifecycle != ServiceActive && binding.Lifecycle != ServiceDraining ||
+			request.SessionID != binding.SessionID || request.SessionRevision != binding.SessionRevision {
 			return DecisionDenyCapability
 		}
 		// Draining keeps the service's exact committed internal resource fences

@@ -550,14 +550,8 @@ func attributeFromAny(k string, v any) Attribute {
 	case time.Duration:
 		return AttrInt64(k, val.Nanoseconds())
 	case fmt.Stringer:
-		if val == nil {
-			return AttrString(k, "<nil>")
-		}
 		return AttrString(k, val.String())
 	case error:
-		if val == nil {
-			return AttrString(k, "")
-		}
 		return AttrString(k, val.Error())
 	default:
 		return AttrString(k, fmt.Sprint(v))

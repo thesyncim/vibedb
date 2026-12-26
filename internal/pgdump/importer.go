@@ -913,6 +913,9 @@ func resolveCopyTableColumns(
 			SQLType: strings.ToUpper(dataType),
 		})
 	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
 	cols := hdr.Columns
 	if len(cols) == 0 {
 		cols = declared
@@ -1193,18 +1196,9 @@ func importCopyBlock(
 			}
 		}
 
-		for i := 0; i < numCols; i++ {
-			f := scratch.Fields[i]
-			if f.IsNull {
-				staged = append(staged, stagedCopyVal{kind: copyValNull})
-				continue
-			}
-			var sv stagedCopyVal
-			arena, sv, err = stageCopyField(arena, f.Data, colInfos[i])
-			if err != nil {
-				return committed, fmt.Errorf("line %d column %q: %w", lineNum, cols[i], err)
-			}
-			staged = append(staged, sv)
+		staged, arena, err = stageCopyRow(staged, arena, scratch.Fields, cols, colInfos, lineNum)
+		if err != nil {
+			return committed, err
 		}
 		batchRows++
 		txBytes += rowApproxBytes
@@ -1352,18 +1346,9 @@ func importCopyBlockDirect(
 			}
 		}
 
-		for i := 0; i < numCols; i++ {
-			f := scratch.Fields[i]
-			if f.IsNull {
-				staged = append(staged, stagedCopyVal{kind: copyValNull})
-				continue
-			}
-			var sv stagedCopyVal
-			arena, sv, err = stageCopyField(arena, f.Data, colInfos[i])
-			if err != nil {
-				return totalRows, fmt.Errorf("line %d column %q: %w", lineNum, cols[i], err)
-			}
-			staged = append(staged, sv)
+		staged, arena, err = stageCopyRow(staged, arena, scratch.Fields, cols, colInfos, lineNum)
+		if err != nil {
+			return totalRows, err
 		}
 		batchRows++
 		batchBytes += rowApproxBytes
@@ -1379,6 +1364,31 @@ func importCopyBlockDirect(
 		return totalRows, &copyTailError{err: fmt.Errorf("final flush: %w", err)}
 	}
 	return totalRows, nil
+}
+
+func stageCopyRow(
+	staged []stagedCopyVal,
+	arena []byte,
+	fields []CopyField,
+	cols []string,
+	colInfos []sqldriver.ColumnInfo,
+	lineNum int64,
+) ([]stagedCopyVal, []byte, error) {
+	for i := range cols {
+		f := fields[i]
+		if f.IsNull {
+			staged = append(staged, stagedCopyVal{kind: copyValNull})
+			continue
+		}
+		var sv stagedCopyVal
+		var err error
+		arena, sv, err = stageCopyField(arena, f.Data, colInfos[i])
+		if err != nil {
+			return staged, arena, fmt.Errorf("line %d column %q: %w", lineNum, cols[i], err)
+		}
+		staged = append(staged, sv)
+	}
+	return staged, arena, nil
 }
 
 func stageCopyField(arena, raw []byte, col sqldriver.ColumnInfo) ([]byte, stagedCopyVal, error) {

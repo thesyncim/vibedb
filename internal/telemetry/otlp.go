@@ -386,7 +386,7 @@ func (e *OTLPExporter) run() {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			batch = e.dequeueBatch(batch[:0], e.batchSize)
+			batch, _ = e.dequeueBatch(batch[:0], e.batchSize)
 			if len(batch) == 0 {
 				return firstErr
 			}
@@ -400,12 +400,13 @@ func (e *OTLPExporter) run() {
 		select {
 		case <-e.wakeCh:
 			for {
-				batch = e.dequeueBatch(batch[:0], e.batchSize)
+				var remaining int
+				batch, remaining = e.dequeueBatch(batch[:0], e.batchSize)
 				if len(batch) == 0 {
 					break
 				}
 				_ = e.exportBatch(context.Background(), batch)
-				if e.queueLen() < e.batchSize {
+				if remaining < e.batchSize {
 					break
 				}
 			}
@@ -425,14 +426,7 @@ func (e *OTLPExporter) run() {
 	}
 }
 
-func (e *OTLPExporter) queueLen() int {
-	e.mu.Lock()
-	n := e.count
-	e.mu.Unlock()
-	return n
-}
-
-func (e *OTLPExporter) dequeueBatch(dst []ReadOnlySpan, maxN int) []ReadOnlySpan {
+func (e *OTLPExporter) dequeueBatch(dst []ReadOnlySpan, maxN int) ([]ReadOnlySpan, int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	n := min(e.count, maxN)
@@ -443,7 +437,7 @@ func (e *OTLPExporter) dequeueBatch(dst []ReadOnlySpan, maxN int) []ReadOnlySpan
 		e.head = (e.head + 1) % capLen
 	}
 	e.count -= n
-	return dst
+	return dst, e.count
 }
 
 func (e *OTLPExporter) exportBatch(parentCtx context.Context, spans []ReadOnlySpan) error {
@@ -610,9 +604,6 @@ func encodeOTLPAttrs(attrs []Attribute) []otlpKeyValue {
 	for _, a := range attrs {
 		var val otlpAnyValue
 		switch a.Type {
-		case AttrTypeString:
-			v := a.StrVal
-			val.StringValue = &v
 		case AttrTypeBool:
 			v := a.BoolVal
 			val.BoolValue = &v

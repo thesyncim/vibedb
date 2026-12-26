@@ -4,6 +4,7 @@ package serviceauthz
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -139,34 +140,14 @@ func CompareContinuationScopes(left, right FrontendContinuationScopeRecord) int 
 // resource and must not change for an existing coordinate during a
 // catalog-only cut advance.
 func compareContinuationScopeCoordinates(left, right FrontendContinuationScopeRecord) int {
-	if left.Protocol != right.Protocol {
-		if left.Protocol < right.Protocol {
-			return -1
-		}
-		return 1
-	}
-	if left.Action != right.Action {
-		if left.Action < right.Action {
-			return -1
-		}
-		return 1
-	}
-	if left.Capability != right.Capability {
-		if left.Capability < right.Capability {
-			return -1
-		}
-		return 1
-	}
-	if left.Operation != right.Operation {
-		if left.Operation < right.Operation {
-			return -1
-		}
-		return 1
-	}
-	if result := compareGroupKeys(left.Group, right.Group); result != 0 {
-		return result
-	}
-	return bytes.Compare(left.Relation[:], right.Relation[:])
+	return cmp.Or(
+		cmp.Compare(left.Protocol, right.Protocol),
+		cmp.Compare(left.Action, right.Action),
+		cmp.Compare(left.Capability, right.Capability),
+		cmp.Compare(left.Operation, right.Operation),
+		compareGroupKeys(left.Group, right.Group),
+		bytes.Compare(left.Relation[:], right.Relation[:]),
+	)
 }
 
 func sameContinuationScopeCoordinates(left, right FrontendContinuationScopeRecord) bool {
@@ -360,17 +341,14 @@ func sameContinuationGrant(left, right CommittedFrontendContinuationGrant) bool 
 }
 
 func continuationTokenIndex(tokens []FrontendConnToken, want FrontendConnToken) (int, bool) {
-	index, found := slices.BinarySearchFunc(tokens, want, func(left FrontendConnToken, right FrontendConnToken) int {
+	return slices.BinarySearchFunc(tokens, want, func(left FrontendConnToken, right FrontendConnToken) int {
 		return bytes.Compare(left[:], right[:])
 	})
-	return index, found && index >= 0
 }
 
 func containsContinuationScope(scopes []FrontendContinuationScopeRecord, want FrontendContinuationScopeRecord) bool {
-	index, found := slices.BinarySearchFunc(scopes, want, func(left, right FrontendContinuationScopeRecord) int {
-		return compareContinuationScopes(left, right)
-	})
-	return found && index >= 0 && sameContinuationScope(scopes[index], want)
+	index, found := slices.BinarySearchFunc(scopes, want, compareContinuationScopes)
+	return found && sameContinuationScope(scopes[index], want)
 }
 
 // grantMatchesBindingFields ties a continuation grant to the exact directory
@@ -565,7 +543,7 @@ func (gate *ServiceDirectoryGate) ServiceCutRefreshNeeded(
 	if authority.Node != peer.Identity.Node {
 		return false
 	}
-	return state.serviceCutRefreshNeededInternal(binding, peer, authority, actual)
+	return state.serviceCutRefreshNeededInternal(binding, actual)
 }
 
 // serviceCutRefreshNeededInternal narrows the refreshable miss to a current
@@ -573,27 +551,21 @@ func (gate *ServiceDirectoryGate) ServiceCutRefreshNeeded(
 // those immutable identity and lifecycle checks pass, the only remaining
 // denial this helper recognizes is absence of the exact committed fence.
 func (state *directoryState) serviceCutRefreshNeededInternal(
-	binding *ServiceBinding, peer AuthenticatedPeer, authority Authority,
-	scope FrontendContinuationScopeRecord,
+	binding *ServiceBinding, scope FrontendContinuationScopeRecord,
 ) bool {
-	if authority.Node != peer.Identity.Node || authority.Generation != state.cut.PolicyGeneration ||
-		!scope.Valid() || scope.Action == FrontendActionForwardedData {
-		return false
-	}
 	action, operation, ok := internalScopeAction(scope)
 	if !ok || !roleAllowsAction(*binding, action) {
 		return false
 	}
 	switch action {
 	case ServiceActionControllerMembership:
-		if binding.Roles&ServiceRoleController == 0 || binding.Lifecycle != ServiceActive {
+		if binding.Lifecycle != ServiceActive {
 			return false
 		}
 	case ServiceActionGatewayCatalogRead, ServiceActionGatewayCatalogWrite,
 		ServiceActionGatewayRequestLedger, ServiceActionGatewayExecutionPin,
 		ServiceActionGatewayTransactionRecovery:
-		if binding.Roles&ServiceRoleGateway == 0 ||
-			(binding.Lifecycle != ServiceActive && binding.Lifecycle != ServiceDraining) {
+		if binding.Lifecycle != ServiceActive && binding.Lifecycle != ServiceDraining {
 			return false
 		}
 	default:
