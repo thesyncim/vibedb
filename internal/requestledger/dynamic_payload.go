@@ -31,37 +31,14 @@ const (
 )
 
 type PayloadRootAccumulator struct {
-	key                           Digest
-	total, count, offset, ordinal uint64
-	chain                         Digest
-	failed                        bool
+	rootAccumulator
 }
 
 func NewPayloadRootAccumulator(key Digest, total uint64) (PayloadRootAccumulator, error) {
 	if !nonzeroDigest(key) || total == 0 || total > MaxDynamicWavePayloadBytes {
 		return PayloadRootAccumulator{}, ErrCorrupt
 	}
-	return PayloadRootAccumulator{key: key, total: total, count: (total + MaxPlanPageBytes - 1) / MaxPlanPageBytes}, nil
-}
-func (a *PayloadRootAccumulator) Append(data []byte) error {
-	if a.failed || a.offset >= a.total {
-		return ErrInvalidState
-	}
-	want := min(uint64(MaxPlanPageBytes), a.total-a.offset)
-	if uint64(len(data)) != want {
-		a.failed = true
-		return ErrCorrupt
-	}
-	a.chain = PlanPageChain(a.key, a.ordinal, a.count, a.offset, a.total, a.chain, data)
-	a.ordinal++
-	a.offset += uint64(len(data))
-	return nil
-}
-func (a *PayloadRootAccumulator) Root() (Digest, error) {
-	if a.failed || a.offset != a.total || a.ordinal != a.count {
-		return Digest{}, ErrIncomplete
-	}
-	return a.chain, nil
+	return PayloadRootAccumulator{rootAccumulator: newRootAccumulator(key, total)}, nil
 }
 
 // PayloadBuildRecord is the sole per-current-wave CAS winner. Dynamic target
@@ -154,7 +131,7 @@ func NewPayloadChunk(build PayloadBuildRecord, data []byte) (PayloadChunkRecord,
 }
 
 func AdvancePayloadBuild(build PayloadBuildRecord, chunk PayloadChunkRecord, revision uint64) (PayloadBuildRecord, error) {
-	if err := validatePayloadBuild(build); err != nil || errOrNil(validatePayloadChunk(chunk)) != nil || build.Phase != PayloadBuildStaging || !nextRevision(build.Revision, revision) || chunk.KeyDigest != build.KeyDigest || chunk.PlanRoot != build.PlanRoot || chunk.BuildDigest != build.BuildDigest || chunk.ContentRoot != build.ContentRoot || chunk.Ordinal != build.NextChunkOrdinal || chunk.Offset != build.StagedBytes || chunk.Count != build.ChunkCount || chunk.TotalBytes != build.TotalBytes || chunk.PreviousChain != build.Chain {
+	if err := validatePayloadBuild(build); err != nil || validatePayloadChunk(chunk) != nil || build.Phase != PayloadBuildStaging || !nextRevision(build.Revision, revision) || chunk.KeyDigest != build.KeyDigest || chunk.PlanRoot != build.PlanRoot || chunk.BuildDigest != build.BuildDigest || chunk.ContentRoot != build.ContentRoot || chunk.Ordinal != build.NextChunkOrdinal || chunk.Offset != build.StagedBytes || chunk.Count != build.ChunkCount || chunk.TotalBytes != build.TotalBytes || chunk.PreviousChain != build.Chain {
 		return PayloadBuildRecord{}, ErrInvalidState
 	}
 	build.Revision = revision

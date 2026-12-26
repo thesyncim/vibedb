@@ -57,7 +57,7 @@ func validatePayloadCleanupRequest(r PayloadCleanupRequest) error {
 // PlanPayloadCleanup derives the only legal next delete chunk. The caller may
 // choose budgets, never cursor or reclaimed accounting.
 func PlanPayloadCleanup(head HeadRecord, request PayloadCleanupRequest) (PayloadCleanupChunk, error) {
-	if err := validateHead(head); err != nil || errOrNil(validatePayloadCleanupRequest(request)) != nil ||
+	if err := validateHead(head); err != nil || validatePayloadCleanupRequest(request) != nil ||
 		request.BuildDigest != head.CleanupBuildDigest {
 		return PayloadCleanupChunk{}, ErrInvalidState
 	}

@@ -180,8 +180,16 @@ func (machine *Machine) SetHeldTransactions(held uint64) {
 // Draining reports whether a drain is pending or active, during which the
 // owner refuses every command that would add a held transaction.
 func (machine *Machine) Draining() bool {
-	return machine != nil &&
-		(machine.drain.State == DrainPending || machine.drain.State == DrainActive)
+	return machine != nil && machine.drainPendingOrActive()
+}
+
+func (machine *Machine) drainPendingOrActive() bool {
+	return machine.drain.State == DrainPending || machine.drain.State == DrainActive
+}
+
+func drainMatches(drain DrainRecord, command *Command) bool {
+	return drain.Identity == command.Identity &&
+		drain.Binding == command.Binding && drain.Epoch == command.Epoch
 }
 
 // Apply performs one deterministic replicated transition.
@@ -224,9 +232,8 @@ func (machine *Machine) beginDrain(command *Command) (Reason, bool) {
 	if command.Epoch != machine.epoch {
 		return ReasonStaleEpoch, false
 	}
-	if machine.drain.State == DrainPending || machine.drain.State == DrainActive {
-		if machine.drain.Identity == command.Identity &&
-			machine.drain.Binding == command.Binding && machine.drain.Epoch == command.Epoch {
+	if machine.drainPendingOrActive() {
+		if drainMatches(machine.drain, command) {
 			return ReasonIdempotent, false
 		}
 		return ReasonIdentityConflict, false
@@ -249,9 +256,7 @@ func (machine *Machine) beginDrain(command *Command) (Reason, bool) {
 }
 
 func (machine *Machine) releaseDrain(command *Command) (Reason, bool) {
-	if machine.drain.Identity == command.Identity &&
-		machine.drain.Binding == command.Binding && machine.drain.Epoch == command.Epoch &&
-		machine.drain.State == DrainReleased {
+	if drainMatches(machine.drain, command) && machine.drain.State == DrainReleased {
 		return ReasonIdempotent, false
 	}
 	if command.Epoch != machine.epoch {
@@ -260,8 +265,7 @@ func (machine *Machine) releaseDrain(command *Command) (Reason, bool) {
 	if machine.drain.State == DrainNone {
 		return ReasonNotFound, false
 	}
-	if machine.drain.Identity != command.Identity || machine.drain.Binding != command.Binding ||
-		machine.drain.Epoch != command.Epoch {
+	if !drainMatches(machine.drain, command) {
 		return ReasonIdentityConflict, false
 	}
 	// A drain held only by the owner's active transactions is still released:
@@ -284,7 +288,7 @@ func (machine *Machine) compact(command *Command, writePin bool) (Reason, bool) 
 	if command.Epoch != machine.epoch {
 		return ReasonStaleEpoch, false
 	}
-	if machine.drain.State == DrainPending || machine.drain.State == DrainActive {
+	if machine.drainPendingOrActive() {
 		return ReasonDrainBusy, false
 	}
 	if !machine.canAdvanceEpoch() {

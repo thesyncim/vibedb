@@ -160,11 +160,7 @@ func (g *AdmissionGate) TryAcquireHold() (HoldToken, error) {
 	state := &g.shards[shard].state
 	for {
 		cur := state.Load()
-		if cur&gateDrainingBit != 0 {
-			g.rejectedDraining.Add(1)
-			return HoldToken{}, ErrDrainActive
-		}
-		if cur&gateHoldMask == gateHoldMask {
+		if cur&gateDrainingBit != 0 || cur&gateHoldMask == gateHoldMask {
 			g.rejectedDraining.Add(1)
 			return HoldToken{}, ErrDrainActive
 		}

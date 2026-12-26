@@ -47,7 +47,7 @@ type AckRecord struct {
 }
 
 func NewAck(head HeadRecord, terminal TerminalRecord, revision, priorEncodedBytes uint64) (AckRecord, error) {
-	if err := validateHead(head); err != nil || errOrNil(validateTerminal(terminal)) != nil ||
+	if err := validateHead(head); err != nil || validateTerminal(terminal) != nil ||
 		head.Phase != PhaseTerminal || head.Revision != terminal.Revision ||
 		terminal.KeyDigest != head.KeyDigest || terminal.RequestDigest != head.RequestDigest ||
 		terminal.PlanRoot != head.PlanRoot || terminal.TerminalContractDigest != head.TerminalContractDigest ||
@@ -79,7 +79,7 @@ func AdvanceAckGC(
 	final bool,
 ) (AckRecord, error) {
 	if err := validateAck(record); err != nil || record.GCPhase != AckGCCollecting ||
-		errOrNil(validateGCRequest(request)) != nil ||
+		validateGCRequest(request) != nil ||
 		request.ExpectedAckDigest != record.AckDigest ||
 		!nextRevision(record.Revision, revision) || nextCursor < record.GCCursor || reclaimed == 0 ||
 		reclaimed > record.PriorEncodedBytes-record.ReclaimedBytes {

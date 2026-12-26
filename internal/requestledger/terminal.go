@@ -50,8 +50,8 @@ func NewTerminal(
 	release SchemaPinReleaseRecord,
 	revision uint64,
 ) (TerminalRecord, error) {
-	if err := validateHead(head); err != nil || errOrNil(validatePreparedTerminal(prepared)) != nil ||
-		errOrNil(validateSchemaPinRelease(release)) != nil || head.Phase != PhasePrepared ||
+	if err := validateHead(head); err != nil || validatePreparedTerminal(prepared) != nil ||
+		validateSchemaPinRelease(release) != nil || head.Phase != PhasePrepared ||
 		release.Phase != SchemaPinReleased || prepared.PreparedDigest != head.PreparedTerminalDigest ||
 		release.CertificateDigest != head.SchemaPinReleaseCertificateDigest ||
 		release.PreparedTerminalDigest != prepared.PreparedDigest ||
@@ -93,7 +93,7 @@ func ValidateTerminalContinuation(
 	retirementWitnessDigest Digest,
 ) error {
 	transitionTag, finalWaveCount, stateDigest := terminalTuple(head, outcome)
-	if err := validateHead(head); err != nil || errOrNil(validateContinuation(continuation)) != nil ||
+	if err := validateHead(head); err != nil || validateContinuation(continuation) != nil ||
 		!outcome.Valid() || head.Phase != PhaseSealed || head.NextStepOrdinal != finalWaveCount ||
 		nonzeroDigest(head.CleanupBuildDigest) ||
 		continuation.SettledOrdinal == ^uint64(0) || continuation.SettledOrdinal+1 != finalWaveCount ||
@@ -226,8 +226,8 @@ func AckTokenDigest(token AckToken) Digest {
 }
 
 func MarkTerminal(head HeadRecord, prepared PreparedTerminalRecord, release SchemaPinReleaseRecord, terminal TerminalRecord) (HeadRecord, error) {
-	if err := validateHead(head); err != nil || errOrNil(validatePreparedTerminal(prepared)) != nil ||
-		errOrNil(validateSchemaPinRelease(release)) != nil || errOrNil(validateTerminal(terminal)) != nil ||
+	if err := validateHead(head); err != nil || validatePreparedTerminal(prepared) != nil ||
+		validateSchemaPinRelease(release) != nil || validateTerminal(terminal) != nil ||
 		head.Phase != PhasePrepared || release.Phase != SchemaPinReleased ||
 		terminal.KeyDigest != head.KeyDigest ||
 		terminal.RequestDigest != head.RequestDigest || terminal.PlanRoot != head.PlanRoot ||

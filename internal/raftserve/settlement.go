@@ -105,6 +105,12 @@ func (registry *Registry) SettleAppliedBatch(batch raftmember.AppliedBatch) erro
 	return settleAppliedBatch(registry.shardForGroup(batch.Group()), batch)
 }
 
+func isControlEntry(data []byte) bool {
+	return len(data) == 0 ||
+		replicatedstate.IsOwnershipTransition(data) ||
+		replicatedstate.IsSchemaTransition(data)
+}
+
 func settleAppliedBatchPositionSharded[Batch appliedBatchView](
 	parent *Registry,
 	batch Batch,
@@ -116,9 +122,7 @@ func settleAppliedBatchPositionSharded[Batch appliedBatchView](
 		if !ok {
 			return ErrSettlementRange
 		}
-		if len(entry.Data) == 0 ||
-			replicatedstate.IsOwnershipTransition(entry.Data) ||
-			replicatedstate.IsSchemaTransition(entry.Data) {
+		if isControlEntry(entry.Data) {
 			return settleAppliedBatchWithFilter(
 				&parent.shards[0].registry, batch, token, owned,
 				false, parent.shardSeed, parent.shardMask, 0,
@@ -141,9 +145,7 @@ func settleAppliedBatchPositionSharded[Batch appliedBatchView](
 		if !ok {
 			return ErrSettlementRange
 		}
-		if len(entry.Data) == 0 ||
-			replicatedstate.IsOwnershipTransition(entry.Data) ||
-			replicatedstate.IsSchemaTransition(entry.Data) {
+		if isControlEntry(entry.Data) {
 			continue
 		}
 		identity, err := openCommandIdentity(batch.Group(), entry.Data)
@@ -635,6 +637,28 @@ func lookupSettlementBatch[Batch appliedBatchView](
 	return errors.Join(lookupErr, endErr)
 }
 
+func stagedAttemptFence(
+	registry *Registry,
+	item settlementAttemptItem,
+) (*attemptRecord, *entryRecord, bool) {
+	if int(item.attempt) >= len(registry.attempts) || int(item.entry) >= len(registry.entries) {
+		return nil, nil, false
+	}
+	attempt := &registry.attempts[item.attempt]
+	entry := &registry.entries[item.entry]
+	wantState := item.originalState
+	if wantState == attemptPending {
+		wantState = attemptSettling
+	}
+	if !attempt.hasFlag(attemptActive) || attempt.generation != item.attemptGeneration ||
+		attempt.entry != item.entry || attempt.entryGeneration != item.entryGeneration ||
+		!entry.active || entry.generation != item.entryGeneration ||
+		!attempt.hasFlag(attemptSettlementPinned) || attempt.state != wantState {
+		return nil, nil, false
+	}
+	return attempt, entry, true
+}
+
 func rollbackSettlementLocked(
 	registry *Registry,
 	attempts *[raftmodel.MaxNormalApplyBatchEntries]settlementAttemptItem,
@@ -653,20 +677,8 @@ func rollbackSettlementLocked(
 	}
 	for index := 0; index < attemptCount; index++ {
 		item := attempts[index]
-		if int(item.attempt) >= len(registry.attempts) ||
-			int(item.entry) >= len(registry.entries) {
-			return registry.corruptLocked(errors.New("settlement rollback index is out of range"))
-		}
-		attempt := &registry.attempts[item.attempt]
-		entry := &registry.entries[item.entry]
-		wantState := item.originalState
-		if wantState == attemptPending {
-			wantState = attemptSettling
-		}
-		if !attempt.hasFlag(attemptActive) || attempt.generation != item.attemptGeneration ||
-			attempt.entry != item.entry || attempt.entryGeneration != item.entryGeneration ||
-			!entry.active || entry.generation != item.entryGeneration ||
-			!attempt.hasFlag(attemptSettlementPinned) || attempt.state != wantState {
+		attempt, _, ok := stagedAttemptFence(registry, item)
+		if !ok {
 			return registry.corruptLocked(errors.New("settlement rollback lost its generation fence"))
 		}
 		attempt.clearFlag(attemptSettlementPinned)
@@ -710,20 +722,11 @@ func commitSettlementLocked(
 	completionToRetain := 0
 	for index := 0; index < attemptCount; index++ {
 		item := attempts[index]
-		if !item.observed || int(item.attempt) >= len(registry.attempts) ||
-			int(item.entry) >= len(registry.entries) {
+		if !item.observed {
 			return errors.Join(ErrRegistryCorrupt, errors.New("settlement staged an invalid attempt"))
 		}
-		attempt := &registry.attempts[item.attempt]
-		entry := &registry.entries[item.entry]
-		wantState := item.originalState
-		if wantState == attemptPending {
-			wantState = attemptSettling
-		}
-		if !attempt.hasFlag(attemptActive) || attempt.generation != item.attemptGeneration ||
-			attempt.entry != item.entry || attempt.entryGeneration != item.entryGeneration ||
-			!entry.active || entry.generation != item.entryGeneration ||
-			!attempt.hasFlag(attemptSettlementPinned) || attempt.state != wantState {
+		attempt, _, ok := stagedAttemptFence(registry, item)
+		if !ok {
 			return errors.Join(ErrRegistryCorrupt, errors.New("settlement staged attempt changed ownership"))
 		}
 		if item.originalState == attemptComplete &&
@@ -916,11 +919,10 @@ func transitionMatchesGroup(
 	transition replicatedstate.OwnershipTransitionView,
 	group raftmember.GroupKey,
 ) bool {
-	return transition.ClusterID == group.ClusterID &&
-		transition.ClusterIncarnation == group.ClusterIncarnation &&
-		transition.TopologyRecoveryEpoch == group.TopologyRecoveryEpoch &&
-		transition.ShardIncarnation == group.ShardIncarnation &&
-		transition.GroupID == group.GroupID
+	return sameGroup(
+		transition.ClusterID, transition.ClusterIncarnation, transition.TopologyRecoveryEpoch,
+		transition.ShardIncarnation, transition.GroupID, group,
+	)
 }
 
 func schemaTransitionMatchesGroup(
@@ -928,11 +930,10 @@ func schemaTransitionMatchesGroup(
 	group raftmember.GroupKey,
 ) bool {
 	from := transition.From
-	return from.ClusterID == group.ClusterID &&
-		from.ClusterIncarnation == group.ClusterIncarnation &&
-		from.TopologyRecoveryEpoch == group.TopologyRecoveryEpoch &&
-		from.ShardIncarnation == group.ShardIncarnation &&
-		from.GroupID == group.GroupID
+	return sameGroup(
+		from.ClusterID, from.ClusterIncarnation, from.TopologyRecoveryEpoch,
+		from.ShardIncarnation, from.GroupID, group,
+	)
 }
 
 func validateCompletionLookup(
@@ -948,11 +949,10 @@ func validateCompletionLookup(
 		return fmt.Errorf("%w: completion: %v", ErrSettlementResult, err)
 	}
 	position := identity.position
-	if completion.ClusterID != position.group.ClusterID ||
-		completion.ClusterIncarnation != position.group.ClusterIncarnation ||
-		completion.TopologyRecoveryEpoch != position.group.TopologyRecoveryEpoch ||
-		completion.ShardIncarnation != position.group.ShardIncarnation ||
-		completion.GroupID != position.group.GroupID ||
+	if !sameGroup(
+		completion.ClusterID, completion.ClusterIncarnation, completion.TopologyRecoveryEpoch,
+		completion.ShardIncarnation, completion.GroupID, position.group,
+	) ||
 		!bytes.Equal(completion.Tenant, identity.tenant) ||
 		completion.ClientID != position.clientID ||
 		completion.ClientSequence != position.sequence ||

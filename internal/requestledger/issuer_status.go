@@ -169,11 +169,8 @@ func validateIssuerLaneStatus(status IssuerLaneStatus) error {
 		}
 		return nil
 	}
-	if sequence.Phase != IssuerSequenceGCComplete || validateAck(status.Ack) != nil ||
-		status.Ack.GCPhase != AckGCComplete || status.Ack.KeyDigest != sequence.KeyDigest ||
-		status.Ack.RequestDigest != sequence.RequestDigest || status.Ack.AckDigest != sequence.AckDigest ||
-		status.Ack.Key.IssuerSequence != sequence.Sequence || status.Ack.Key.Request != sequence.Request {
-		return ErrInvalidState
+	if err := validateIssuerSequenceAck(status.Highwater, sequence, status.Ack); err != nil {
+		return err
 	}
 	identity, err := IssuerIdentityFor(status.Ack.Key)
 	if err != nil || identity != status.Highwater.Identity {

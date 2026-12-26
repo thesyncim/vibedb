@@ -464,25 +464,27 @@ func validateCommandShape(command Command) error {
 		!nonzeroDigest(command.ExpectedRangeIdentity) || command.Home == (LedgerHome{}) {
 		return ErrCorrupt
 	}
-	if command.Operation == OperationCreate || command.Operation == OperationBeginPayloadBuild ||
-		command.Operation == OperationOpenIssuerLane || command.Operation == OperationCreateAcquireExecutionPin {
+	switch command.Operation {
+	case OperationCreate, OperationBeginPayloadBuild, OperationOpenIssuerLane, OperationCreateAcquireExecutionPin:
 		if command.ExpectedRevision != 0 || command.Revision != 1 {
 			return ErrRevision
 		}
-	} else if command.Operation == OperationStageSinglePayload {
+	case OperationStageSinglePayload:
 		if command.ExpectedRevision != 0 || command.Revision != 3 {
 			return ErrRevision
 		}
-	} else if command.Operation == OperationPrepareReleaseComplete {
+	case OperationPrepareReleaseComplete:
 		if command.ExpectedRevision >= ^uint64(0)-2 || command.Revision != command.ExpectedRevision+3 {
 			return ErrRevision
 		}
-	} else if command.Operation == OperationRetireExpiredPlanning {
+	case OperationRetireExpiredPlanning:
 		if command.ExpectedRevision >= ^uint64(0)-1 || command.Revision != command.ExpectedRevision+2 {
 			return ErrRevision
 		}
-	} else if !nextRevision(command.ExpectedRevision, command.Revision) {
-		return ErrRevision
+	default:
+		if !nextRevision(command.ExpectedRevision, command.Revision) {
+			return ErrRevision
+		}
 	}
 	if command.Seal && command.Operation != OperationAppendPages {
 		return ErrCorrupt

@@ -334,7 +334,7 @@ func validPayloadRef(source PayloadSource, offset, length, planBytes uint64) boo
 
 func InstallPendingWave(head HeadRecord, pending PendingWaveRecord, build PayloadBuildRecord) (HeadRecord, error) {
 	if err := validateHead(head); err != nil ||
-		errOrNil(validatePendingWave(pending, head.TotalPlanBytes)) != nil ||
+		validatePendingWave(pending, head.TotalPlanBytes) != nil ||
 		head.Phase != PhaseSealed || pending.KeyDigest != head.KeyDigest ||
 		pending.RequestDigest != head.RequestDigest || pending.PlanRoot != head.PlanRoot ||
 		pending.PriorContinuationDigest != head.ContinuationDigest ||

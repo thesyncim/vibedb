@@ -309,25 +309,17 @@ func (t *LeaseTracker) Acquire(pin PinID, controller ID, epoch, expiry uint64) (
 			s.compactLocked()
 		}
 		_, found, insertIdx := s.findSlotLocked(pin, h)
+		if !found && insertIdx == ^uint32(0) {
+			s.compactLocked()
+			_, found, insertIdx = s.findSlotLocked(pin, h)
+		}
+		if !found && insertIdx == ^uint32(0) {
+			s.growLocked()
+			_, found, insertIdx = s.findSlotLocked(pin, h)
+		}
 		if found {
 			s.mu.Unlock()
 			return LeaseHandle{}, ErrLeaseAlreadyHeld
-		}
-		if insertIdx == ^uint32(0) {
-			s.compactLocked()
-			_, found, insertIdx = s.findSlotLocked(pin, h)
-			if found {
-				s.mu.Unlock()
-				return LeaseHandle{}, ErrLeaseAlreadyHeld
-			}
-			if insertIdx == ^uint32(0) {
-				s.growLocked()
-				_, found, insertIdx = s.findSlotLocked(pin, h)
-				if found {
-					s.mu.Unlock()
-					return LeaseHandle{}, ErrLeaseAlreadyHeld
-				}
-			}
 		}
 		s.nextGen++
 		if s.nextGen == 0 {

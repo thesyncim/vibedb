@@ -726,7 +726,7 @@ func PlanPageChain(
 // AdvanceHeadPages validates one exact continuation and updates the compact
 // seal witness without rereading any prior page.
 func AdvanceHeadPage(head HeadRecord, page PlanPageRecord, revision uint64) (HeadRecord, error) {
-	if err := validateHead(head); err != nil || errOrNil(validatePlanPage(page)) != nil ||
+	if err := validateHead(head); err != nil || validatePlanPage(page) != nil ||
 		head.Phase != PhasePlanning || !nextRevision(head.Revision, revision) ||
 		page.KeyDigest != head.KeyDigest || page.PlanRoot != head.PlanRoot ||
 		page.PlanBuildID != head.PlanBuildID ||
@@ -858,5 +858,3 @@ func zeroBytes(raw []byte) bool {
 	}
 	return true
 }
-
-func errOrNil(err error) error { return err }
