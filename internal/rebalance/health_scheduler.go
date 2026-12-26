@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"math/bits"
+	"slices"
 
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
@@ -246,6 +247,18 @@ func validFailureLeader(
 	return true
 }
 
+func confirmationMatchesCertificate(
+	confirmation FailureConfirmation,
+	certificate FailureQuorumCertificate,
+) bool {
+	return confirmation.Member != certificate.SuspectMember &&
+		confirmation.FirstFailureEpoch == certificate.FirstFailureEpoch &&
+		confirmation.ConfirmedEpoch == certificate.ConfirmedEpoch &&
+		confirmation.LeaderTerm == certificate.LeaderTerm &&
+		confirmation.ReplicaSetVersion == certificate.ReplicaSetVersion &&
+		confirmation.CommitIndex == certificate.CommitIndex
+}
+
 func validFailureQuorum(
 	replicas []gateway.ReplicatedEndpoint,
 	leader uint64,
@@ -258,12 +271,7 @@ func validFailureQuorum(
 	previous := uint64(0)
 	leaderConfirmed := false
 	for _, confirmation := range certificate.Confirmations {
-		if confirmation.Member <= previous || confirmation.Member == certificate.SuspectMember ||
-			confirmation.FirstFailureEpoch != certificate.FirstFailureEpoch ||
-			confirmation.ConfirmedEpoch != certificate.ConfirmedEpoch ||
-			confirmation.LeaderTerm != certificate.LeaderTerm ||
-			confirmation.ReplicaSetVersion != certificate.ReplicaSetVersion ||
-			confirmation.CommitIndex != certificate.CommitIndex {
+		if confirmation.Member <= previous || !confirmationMatchesCertificate(confirmation, certificate) {
 			return false
 		}
 		if _, ok := replicaByMember(replicas, confirmation.Member); !ok {
@@ -280,14 +288,7 @@ func exactServingVoters(replicas []gateway.ReplicatedEndpoint, voters []uint64) 
 		return false
 	}
 	for _, replica := range replicas {
-		found := false
-		for _, voter := range voters {
-			if voter == replica.Member {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.Contains(voters, replica.Member) {
 			return false
 		}
 	}

@@ -129,25 +129,12 @@ func (provider *CapacityProvider) ObserveReplicaCapacity(ctx context.Context, re
 	if source == nil {
 		return CapacityObservation{}, ErrCapacityUnavailable
 	}
-	if sourceIndex < 0 {
-		return CapacityObservation{}, ErrCapacityStale
-	}
 	if request.Round != ([32]byte{}) {
 		// Round cache state is protected only while detached from the provider.
 		// Sources and node aggregation below may perform bounded storage I/O and
 		// must not hold this process-wide lock.
-		var cached capacityRoundCut
-		found := false
 		provider.mu.Lock()
-		for _, cut := range provider.rounds {
-			if cut.round != request.Round || cut.operation != request.Operation || cut.catalog != request.ExpectedCatalogGeneration {
-				continue
-			}
-			cached = cut
-			cached.samples = append([]CapacitySourceSample(nil), cut.samples...)
-			found = true
-			break
-		}
+		cached, found := provider.lookupCapacityRoundLocked(request.Round, request.Operation, request.ExpectedCatalogGeneration)
 		provider.mu.Unlock()
 		if found {
 			return capacityRoundObservation(request, cached, sources, sourceIndex)
@@ -223,14 +210,9 @@ func (provider *CapacityProvider) ObserveReplicaCapacity(ctx context.Context, re
 		// A concurrent fresh request may have populated this exact round while
 		// this one was reading storage. Keep the first complete cut so every
 		// caller of a round observes one coherent node/source snapshot.
-		for index := range provider.rounds {
-			if provider.rounds[index].round == cut.round && provider.rounds[index].operation == cut.operation &&
-				provider.rounds[index].catalog == cut.catalog {
-				cached := provider.rounds[index]
-				cached.samples = append([]CapacitySourceSample(nil), cached.samples...)
-				provider.mu.Unlock()
-				return capacityRoundObservation(request, cached, sources, sourceIndex)
-			}
+		if cached, found := provider.lookupCapacityRoundLocked(cut.round, cut.operation, cut.catalog); found {
+			provider.mu.Unlock()
+			return capacityRoundObservation(request, cached, sources, sourceIndex)
 		}
 		if len(provider.rounds) == maxCapacityRounds {
 			copy(provider.rounds, provider.rounds[1:])
@@ -241,6 +223,20 @@ func (provider *CapacityProvider) ObserveReplicaCapacity(ctx context.Context, re
 		provider.mu.Unlock()
 	}
 	return validated, nil
+}
+
+func (provider *CapacityProvider) lookupCapacityRoundLocked(
+	round, operation [32]byte, catalog uint64,
+) (capacityRoundCut, bool) {
+	for index := range provider.rounds {
+		cut := provider.rounds[index]
+		if cut.round != round || cut.operation != operation || cut.catalog != catalog {
+			continue
+		}
+		cut.samples = append([]CapacitySourceSample(nil), cut.samples...)
+		return cut, true
+	}
+	return capacityRoundCut{}, false
 }
 
 func capacityRoundObservation(request CapacityRequest, cut capacityRoundCut,

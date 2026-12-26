@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"slices"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
@@ -134,13 +135,8 @@ func validAuthorizationQuorum(
 	previous := uint64(0)
 	leaderConfirmed := false
 	for _, confirmation := range certificate.Confirmations {
-		if confirmation.Member <= previous || confirmation.Member == certificate.SuspectMember ||
-			!memberInSorted(voters, confirmation.Member) ||
-			confirmation.FirstFailureEpoch != certificate.FirstFailureEpoch ||
-			confirmation.ConfirmedEpoch != certificate.ConfirmedEpoch ||
-			confirmation.LeaderTerm != certificate.LeaderTerm ||
-			confirmation.ReplicaSetVersion != certificate.ReplicaSetVersion ||
-			confirmation.CommitIndex != certificate.CommitIndex {
+		if confirmation.Member <= previous || !memberInSorted(voters, confirmation.Member) ||
+			!confirmationMatchesCertificate(confirmation, certificate) {
 			return false
 		}
 		leaderConfirmed = leaderConfirmed || confirmation.Member == leader
@@ -151,27 +147,15 @@ func validAuthorizationQuorum(
 
 func equalSimpleConfState(left, right *pb.ConfState) bool {
 	return left != nil && right != nil &&
-		equalMembers(left.GetVoters(), right.GetVoters()) &&
+		slices.Equal(left.GetVoters(), right.GetVoters()) &&
 		len(left.GetLearners()) == 0 && len(right.GetLearners()) == 0 &&
 		len(left.GetVotersOutgoing()) == 0 && len(right.GetVotersOutgoing()) == 0 &&
 		len(left.GetLearnersNext()) == 0 && len(right.GetLearnersNext()) == 0 &&
 		!left.GetAutoLeave() && !right.GetAutoLeave()
 }
 
-func equalMembers(left, right []uint64) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for index := range left {
-		if left[index] != right[index] {
-			return false
-		}
-	}
-	return true
-}
-
 func cloneFailureCertificate(value FailureQuorumCertificate) FailureQuorumCertificate {
-	value.Confirmations = append([]FailureConfirmation(nil), value.Confirmations...)
+	value.Confirmations = slices.Clone(value.Confirmations)
 	return value
 }
 
@@ -179,7 +163,7 @@ func cloneConfState(value *pb.ConfState) *pb.ConfState {
 	if value == nil {
 		return nil
 	}
-	return &pb.ConfState{Voters: append([]uint64(nil), value.GetVoters()...)}
+	return &pb.ConfState{Voters: slices.Clone(value.GetVoters())}
 }
 
 func appendFailureAuthorization(dst []byte, auth failedReplicaAuthorization) ([]byte, error) {

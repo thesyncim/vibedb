@@ -690,10 +690,7 @@ func (executor *Executor) releaseReceiptOwner(ctx context.Context, plan *rebalan
 	if err != nil || !lease.Valid() {
 		return errors.Join(err, ErrExecutionFence)
 	}
-	if err = owner.ReleaseDistributionTransition(ctx, lease, receipt); err != nil {
-		return err
-	}
-	return nil
+	return owner.ReleaseDistributionTransition(ctx, lease, receipt)
 }
 
 func (executor *Executor) resolve(

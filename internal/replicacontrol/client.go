@@ -79,31 +79,11 @@ func (client *Client) Observe(
 		}
 		_ = connection.Close()
 	}()
-	peer := connection.PeerIdentity()
-	wantDomain := rafttransport.TrustDomain{ClusterID: request.Group.ClusterID,
-		ClusterIncarnation: request.Group.ClusterIncarnation}
-	if connection.TrafficClass() != rafttransport.TrafficShardControl ||
-		peer.Node != node || peer.TrustDomain != wantDomain {
-		return Observation{}, ErrUnauthorized
+	stop, err := client.sendAuthorizedRequest(ctx, node, request, connection)
+	if err != nil {
+		return Observation{}, err
 	}
-	stop := context.AfterFunc(ctx, func() {
-		taintConnection(connection)
-		_ = connection.Close()
-	})
 	defer stop()
-	if deadline := boundedDeadline(ctx, client.writeDeadline()); deadline.IsZero() {
-		return Observation{}, ErrControl
-	} else if err = connection.SetWriteDeadline(deadline); err != nil {
-		return Observation{}, err
-	}
-	if err = WriteRequest(connection, request); err != nil {
-		return Observation{}, err
-	}
-	if deadline := boundedDeadline(ctx, client.readDeadline()); deadline.IsZero() {
-		return Observation{}, ErrControl
-	} else if err = connection.SetReadDeadline(deadline); err != nil {
-		return Observation{}, err
-	}
 	observation, err := ReadResponse(connection)
 	if err != nil {
 		return Observation{}, err
@@ -153,38 +133,17 @@ func (client *Client) ObserveHealth(
 
 func (client *Client) observeHealthConnection(ctx context.Context, node rafttransport.NodeID,
 	request Request, connection rafttransport.PeerConnection) (HealthObservation, error) {
-	var err error
 	clean := false
 	defer func() {
 		if !clean {
 			taintConnection(connection)
 		}
 	}()
-	peer := connection.PeerIdentity()
-	wantDomain := rafttransport.TrustDomain{ClusterID: request.Group.ClusterID,
-		ClusterIncarnation: request.Group.ClusterIncarnation}
-	if connection.TrafficClass() != rafttransport.TrafficShardControl ||
-		peer.Node != node || peer.TrustDomain != wantDomain {
-		return HealthObservation{}, ErrUnauthorized
+	stop, err := client.sendAuthorizedRequest(ctx, node, request, connection)
+	if err != nil {
+		return HealthObservation{}, err
 	}
-	stop := context.AfterFunc(ctx, func() {
-		taintConnection(connection)
-		_ = connection.Close()
-	})
 	defer stop()
-	if deadline := boundedDeadline(ctx, client.writeDeadline()); deadline.IsZero() {
-		return HealthObservation{}, ErrControl
-	} else if err = connection.SetWriteDeadline(deadline); err != nil {
-		return HealthObservation{}, err
-	}
-	if err = WriteRequest(connection, request); err != nil {
-		return HealthObservation{}, err
-	}
-	if deadline := boundedDeadline(ctx, client.readDeadline()); deadline.IsZero() {
-		return HealthObservation{}, ErrControl
-	} else if err = connection.SetReadDeadline(deadline); err != nil {
-		return HealthObservation{}, err
-	}
 	observation, err := ReadHealthObservation(connection)
 	if err != nil {
 		return HealthObservation{}, err
@@ -194,4 +153,39 @@ func (client *Client) observeHealthConnection(ctx context.Context, node rafttran
 	}
 	clean = true
 	return observation, nil
+}
+
+func (client *Client) sendAuthorizedRequest(
+	ctx context.Context, node rafttransport.NodeID, request Request, connection rafttransport.PeerConnection,
+) (func() bool, error) {
+	peer := connection.PeerIdentity()
+	wantDomain := rafttransport.TrustDomain{ClusterID: request.Group.ClusterID,
+		ClusterIncarnation: request.Group.ClusterIncarnation}
+	if connection.TrafficClass() != rafttransport.TrafficShardControl ||
+		peer.Node != node || peer.TrustDomain != wantDomain {
+		return nil, ErrUnauthorized
+	}
+	stop := context.AfterFunc(ctx, func() {
+		taintConnection(connection)
+		_ = connection.Close()
+	})
+	if deadline := boundedDeadline(ctx, client.writeDeadline()); deadline.IsZero() {
+		stop()
+		return nil, ErrControl
+	} else if err := connection.SetWriteDeadline(deadline); err != nil {
+		stop()
+		return nil, err
+	}
+	if err := WriteRequest(connection, request); err != nil {
+		stop()
+		return nil, err
+	}
+	if deadline := boundedDeadline(ctx, client.readDeadline()); deadline.IsZero() {
+		stop()
+		return nil, ErrControl
+	} else if err := connection.SetReadDeadline(deadline); err != nil {
+		stop()
+		return nil, err
+	}
+	return stop, nil
 }

@@ -1,6 +1,7 @@
 package rebalance
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -114,7 +115,7 @@ func membershipGrantFanoutNodes(
 		[16]byte(route.EnrolledTarget.Node) != grant.TargetNode {
 		return nil, ErrMembershipGrantInstall
 	}
-	roster := make([]membershipgrant.RosterMember, gateway.ServingReplicaCount)
+	var roster [gateway.ServingReplicaCount]membershipgrant.RosterMember
 	for index, replica := range route.Serving.Replicas {
 		if replica.Member == 0 || replica.Node == (rafttransport.NodeID{}) ||
 			replica.Member == grant.TargetMember {
@@ -123,19 +124,12 @@ func membershipGrantFanoutNodes(
 		roster[index] = membershipgrant.RosterMember{Member: replica.Member, Node: [16]byte(replica.Node)}
 		result[index] = replica.Node
 	}
-	slices.SortFunc(roster, func(left, right membershipgrant.RosterMember) int {
-		if left.Member < right.Member {
-			return -1
-		}
-		if left.Member > right.Member {
-			return 1
-		}
-		return 0
+	slices.SortFunc(roster[:], func(left, right membershipgrant.RosterMember) int {
+		return cmp.Compare(left.Member, right.Member)
 	})
 	if [3]uint64{roster[0].Member, roster[1].Member, roster[2].Member} != grant.InitialVoters ||
 		membershipgrant.CertifiedRosterDigest(
-			grant.Group, grant.InitialReplicaSetVersion,
-			[3]membershipgrant.RosterMember{roster[0], roster[1], roster[2]},
+			grant.Group, grant.InitialReplicaSetVersion, roster,
 		) != grant.InitialRosterDigest {
 		return nil, ErrMembershipGrantInstall
 	}

@@ -680,13 +680,15 @@ func zero(raw []byte) bool {
 func writeFull(writer io.Writer, raw []byte) error {
 	for len(raw) != 0 {
 		n, err := writer.Write(raw)
+		if n > 0 {
+			raw = raw[n:]
+		}
 		if err != nil {
 			return err
 		}
-		if n <= 0 || n > len(raw) {
+		if n == 0 {
 			return io.ErrShortWrite
 		}
-		raw = raw[n:]
 	}
 	return nil
 }

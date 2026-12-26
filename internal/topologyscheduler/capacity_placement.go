@@ -310,6 +310,64 @@ type capacityPlacementEvidence struct {
 	high uint64
 }
 
+type evidenceHasher struct {
+	low  uint64
+	high uint64
+}
+
+func (h *evidenceHasher) mixUint64(value uint64) {
+	h.low = (h.low ^ value) * 0x100000001b3
+	h.high = (h.high ^ value) * 0x9e3779b185ebca87
+}
+
+func (h *evidenceHasher) mixString(value string) {
+	h.mixUint64(uint64(len(value)))
+	for index := 0; index < len(value); index++ {
+		h.mixUint64(uint64(value[index]))
+	}
+}
+
+func (h *evidenceHasher) mixPoint(point distribution.KeyspacePoint) {
+	for index := range point {
+		h.mixUint64(uint64(point[index]))
+	}
+}
+
+func (h *evidenceHasher) mixSource(source autosplit.SourceIdentity) {
+	h.mixString(string(source.Distribution))
+	h.mixString(string(source.Shard))
+	h.mixUint64(uint64(source.AllocationGeneration))
+	h.mixPoint(source.Range.Start)
+	h.mixPoint(source.Range.End.Point)
+	h.mixUint64(boolPlacementValue(source.Range.End.Max))
+	h.mixUint64(uint64(source.BucketBits))
+	h.mixUint64(uint64(source.RoutingVersion))
+	h.mixUint64(uint64(source.OwnershipEpoch))
+}
+
+func (h *evidenceHasher) mixNodes(nodes []NodeCapacity) {
+	h.mixUint64(uint64(len(nodes)))
+	for index := range nodes {
+		node := &nodes[index]
+		h.mixUint64(node.CatalogGeneration)
+		h.mixString(string(node.Endpoint))
+		h.mixUint64(uint64(node.FailureDomain))
+		h.mixUint64(uint64(node.Flags))
+		for resource := range autosplit.ResourceCount {
+			h.mixUint64(node.Capacity[resource])
+			h.mixUint64(node.Used[resource])
+		}
+		h.mixUint64(node.MigrationCapacity)
+		h.mixUint64(node.MigrationUsed)
+		h.mixUint64(uint64(node.MaxReceives))
+		h.mixUint64(uint64(node.ActiveReceives))
+	}
+}
+
+func (h *evidenceHasher) finish() capacityPlacementEvidence {
+	return capacityPlacementEvidence{low: h.low, high: h.high}
+}
+
 func capacityPlacementFingerprint(
 	candidates []SplitCandidate,
 	decision Decision,
@@ -317,113 +375,60 @@ func capacityPlacementFingerprint(
 	nodes []NodeCapacity,
 	policy CapacityPlacementPolicy,
 ) capacityPlacementEvidence {
-	fingerprint := capacityPlacementEvidence{
-		low: 0xcbf29ce484222325, high: 0x6eed0e9da4d94a4f,
-	}
-	mixUint64 := func(value uint64) {
-		fingerprint.low = mixCapacityPlacement(
-			fingerprint.low, value, 0x100000001b3,
-		)
-		fingerprint.high = mixCapacityPlacement(
-			fingerprint.high, value, 0x9e3779b185ebca87,
-		)
-	}
-	mixString := func(value string) {
-		mixUint64(uint64(len(value)))
-		for index := 0; index < len(value); index++ {
-			mixUint64(uint64(value[index]))
-		}
-	}
-	mixPoint := func(point distribution.KeyspacePoint) {
-		for index := range point {
-			mixUint64(uint64(point[index]))
-		}
-	}
-	mixSource := func(source autosplit.SourceIdentity) {
-		mixString(string(source.Distribution))
-		mixString(string(source.Shard))
-		mixUint64(uint64(source.AllocationGeneration))
-		mixPoint(source.Range.Start)
-		mixPoint(source.Range.End.Point)
-		mixUint64(boolPlacementValue(source.Range.End.Max))
-		mixUint64(uint64(source.BucketBits))
-		mixUint64(uint64(source.RoutingVersion))
-		mixUint64(uint64(source.OwnershipEpoch))
-	}
-
-	mixUint64(decision.CatalogGeneration)
-	mixUint64(uint64(decision.Count))
+	h := evidenceHasher{low: 0xcbf29ce484222325, high: 0x6eed0e9da4d94a4f}
+	h.mixUint64(decision.CatalogGeneration)
+	h.mixUint64(uint64(decision.Count))
 	for index := 0; index < int(decision.Count); index++ {
 		ordinal := decision.Ordinals[index]
-		mixUint64(uint64(ordinal))
+		h.mixUint64(uint64(ordinal))
 		if int(ordinal) >= len(candidates) {
 			continue
 		}
 		candidate := &candidates[ordinal]
 		recommendation := candidate.Recommendation
-		mixUint64(candidate.CatalogGeneration)
-		mixUint64(candidate.MigrationBytes)
-		mixSource(recommendation.Source)
-		mixUint64(recommendation.WindowSequence)
-		mixUint64(uint64(recommendation.Kind))
-		mixUint64(uint64(recommendation.Reason))
-		mixUint64(uint64(recommendation.BoundaryCount))
+		h.mixUint64(candidate.CatalogGeneration)
+		h.mixUint64(candidate.MigrationBytes)
+		h.mixSource(recommendation.Source)
+		h.mixUint64(recommendation.WindowSequence)
+		h.mixUint64(uint64(recommendation.Kind))
+		h.mixUint64(uint64(recommendation.Reason))
+		h.mixUint64(uint64(recommendation.BoundaryCount))
 		for boundary := range recommendation.Boundaries {
-			mixPoint(recommendation.Boundaries[boundary])
+			h.mixPoint(recommendation.Boundaries[boundary])
 		}
-		mixUint64(uint64(recommendation.CandidateBin))
-		mixPoint(recommendation.HotBucketStart)
-		mixUint64(recommendation.CurrentPressurePPM)
-		mixUint64(recommendation.PredictedPressurePPM)
-		mixUint64(recommendation.BenefitPPM)
-		mixUint64(recommendation.FanoutTaxPPM)
-		mixUint64(recommendation.MigrationTaxPPM)
+		h.mixUint64(uint64(recommendation.CandidateBin))
+		h.mixPoint(recommendation.HotBucketStart)
+		h.mixUint64(recommendation.CurrentPressurePPM)
+		h.mixUint64(recommendation.PredictedPressurePPM)
+		h.mixUint64(recommendation.BenefitPPM)
+		h.mixUint64(recommendation.FanoutTaxPPM)
+		h.mixUint64(recommendation.MigrationTaxPPM)
 	}
-	mixUint64(uint64(len(reservations)))
+	h.mixUint64(uint64(len(reservations)))
 	for index := range reservations {
 		reservation := &reservations[index]
-		mixUint64(uint64(reservation.RetainChild))
-		mixUint64(uint64(reservation.DestinationCount))
+		h.mixUint64(uint64(reservation.RetainChild))
+		h.mixUint64(uint64(reservation.DestinationCount))
 		for destination := range reservation.Destinations {
 			child := &reservation.Destinations[destination]
-			mixString(string(child.Shard))
-			mixUint64(uint64(child.AllocationGeneration))
-			mixUint64(uint64(child.OwnershipEpoch))
+			h.mixString(string(child.Shard))
+			h.mixUint64(uint64(child.AllocationGeneration))
+			h.mixUint64(uint64(child.OwnershipEpoch))
 			for resource := range autosplit.ResourceCount {
-				mixUint64(child.Demand[resource])
+				h.mixUint64(child.Demand[resource])
 			}
-			mixUint64(child.MigrationBytes)
+			h.mixUint64(child.MigrationBytes)
 		}
 	}
-	mixUint64(uint64(len(nodes)))
-	for index := range nodes {
-		node := &nodes[index]
-		mixUint64(node.CatalogGeneration)
-		mixString(string(node.Endpoint))
-		mixUint64(uint64(node.FailureDomain))
-		mixUint64(uint64(node.Flags))
-		for resource := range autosplit.ResourceCount {
-			mixUint64(node.Capacity[resource])
-			mixUint64(node.Used[resource])
-		}
-		mixUint64(node.MigrationCapacity)
-		mixUint64(node.MigrationUsed)
-		mixUint64(uint64(node.MaxReceives))
-		mixUint64(uint64(node.ActiveReceives))
-	}
-	mixUint64(uint64(policy.ReplicaCount))
-	mixUint64(policy.MaxProjectedPressurePPM)
-	mixUint64(policy.MaxPhysicalMigrationBytes)
-	mixUint64(uint64(policy.MaxNewReplicasPerNode))
-	mixUint64(uint64(policy.MaxNewPrimariesPerNode))
-	mixUint64(boolPlacementValue(policy.ExcludeSourceLeaders))
-	mixUint64(boolPlacementValue(policy.DistinctFailureDomains))
-	return fingerprint
-}
-
-func mixCapacityPlacement(hash, value, prime uint64) uint64 {
-	hash ^= value
-	return hash * prime
+	h.mixNodes(nodes)
+	h.mixUint64(uint64(policy.ReplicaCount))
+	h.mixUint64(policy.MaxProjectedPressurePPM)
+	h.mixUint64(policy.MaxPhysicalMigrationBytes)
+	h.mixUint64(uint64(policy.MaxNewReplicasPerNode))
+	h.mixUint64(uint64(policy.MaxNewPrimariesPerNode))
+	h.mixUint64(boolPlacementValue(policy.ExcludeSourceLeaders))
+	h.mixUint64(boolPlacementValue(policy.DistinctFailureDomains))
+	return h.finish()
 }
 
 func boolPlacementValue(value bool) uint64 {
@@ -600,13 +605,6 @@ func preparePlacementWork(
 	return workCount, true
 }
 
-type placementScore struct {
-	pressure uint64
-	primary  uint16
-	replicas uint16
-	endpoint distribution.EndpointID
-}
-
 func choosePlacementNode(
 	manifest *distribution.Manifest,
 	sourceOrdinal int,
@@ -778,19 +776,6 @@ func reservePlacementNode(
 	return true
 }
 
-func comparePlacementScore(left, right placementScore) int {
-	if order := cmp.Compare(left.pressure, right.pressure); order != 0 {
-		return order
-	}
-	if order := cmp.Compare(left.primary, right.primary); order != 0 {
-		return order
-	}
-	if order := cmp.Compare(left.replicas, right.replicas); order != 0 {
-		return order
-	}
-	return cmp.Compare(left.endpoint, right.endpoint)
-}
-
 func manifestHasLeader(
 	manifest *distribution.Manifest,
 	shard int,
@@ -803,34 +788,6 @@ func manifestHasLeader(
 	for leader := 0; leader < metadata.LeaderCount; leader++ {
 		candidate, _ := manifest.ShardLeaderAt(shard, leader)
 		if candidate == endpoint {
-			return true
-		}
-	}
-	return false
-}
-
-func placedContainsEndpoint(
-	placed *placedDestination,
-	count int,
-	nodes []NodeCapacity,
-	endpoint distribution.EndpointID,
-) bool {
-	for index := 0; index < count; index++ {
-		if nodes[placed.nodes[index]].Endpoint == endpoint {
-			return true
-		}
-	}
-	return false
-}
-
-func placedContainsDomain(
-	placed *placedDestination,
-	count int,
-	nodes []NodeCapacity,
-	domain uint32,
-) bool {
-	for index := 0; index < count; index++ {
-		if nodes[placed.nodes[index]].FailureDomain == domain {
 			return true
 		}
 	}
