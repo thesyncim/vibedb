@@ -128,12 +128,11 @@ func (p *Parser) parseDropExtension() error {
 	p.dropExt = DropExtensionStmt{}
 	p.advance() // EXTENSION
 
-	if p.acceptKeyword(kwIf) {
-		if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
-			return err
-		}
-		p.dropExt.IfExists = true
+	exists, err := p.parseIfExists()
+	if err != nil {
+		return err
 	}
+	p.dropExt.IfExists = exists
 
 	name, pos, err := p.parseExtensionName("an extension name")
 	if err != nil {

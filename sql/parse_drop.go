@@ -63,12 +63,11 @@ func (p *Parser) parseDrop(dst *Statement) error {
 func (p *Parser) parseDropTable() error {
 	p.drop = DropTableStmt{}
 	p.advance() // TABLE
-	if p.acceptKeyword(kwIf) {
-		if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
-			return err
-		}
-		p.drop.IfExists = true
+	exists, err := p.parseIfExists()
+	if err != nil {
+		return err
 	}
+	p.drop.IfExists = exists
 	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
@@ -103,12 +102,11 @@ func (p *Parser) parseDropTable() error {
 func (p *Parser) parseDropIndex() error {
 	p.dropIndex = DropIndexStmt{}
 	p.advance() // INDEX
-	if p.acceptKeyword(kwIf) {
-		if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
-			return err
-		}
-		p.dropIndex.IfExists = true
+	exists, err := p.parseIfExists()
+	if err != nil {
+		return err
 	}
+	p.dropIndex.IfExists = exists
 	p.dropIndex.Pos = p.tok.pos
 	name, err := p.parseIndexName("an index name")
 	if err != nil {
@@ -246,10 +244,8 @@ func (p *Parser) parseUnsupportedDrop() error {
 		p.advance()
 		kind = "MATERIALIZED VIEW"
 	}
-	if p.acceptKeyword(kwIf) {
-		if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
-			return err
-		}
+	if _, err := p.parseIfExists(); err != nil {
+		return err
 	}
 
 	switch kind {

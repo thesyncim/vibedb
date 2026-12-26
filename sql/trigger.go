@@ -162,11 +162,9 @@ func (p *Parser) parseCreateTrigger(dst *Statement, replace bool) error {
 
 func (p *Parser) parseDropTrigger(dst *Statement) error {
 	p.advance() // TRIGGER
-	ifExists := p.acceptKeyword(kwIf)
-	if ifExists {
-		if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
-			return err
-		}
+	ifExists, err := p.parseIfExists()
+	if err != nil {
+		return err
 	}
 	name, _, err := p.parseExtensionName("a trigger name")
 	if err != nil {

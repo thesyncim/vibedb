@@ -65,50 +65,101 @@ func unknownKindError(what string, kind uint8) error {
 	return fmt.Errorf("vibedb/sql: unknown %s kind %d", what, kind)
 }
 
-type selectWalk struct {
-	visit       func(*SelectStmt) error
-	scalars     func(*ScalarExpr) error
-	shallow     bool      // stop at each query
-	strict      bool      // fail on an unknown kind
-	params      []SQLType // gives parameters their type
-	base        int       // the first parameter of the query
-	first       *SelectStmt
-	inlineSeen  [8]*SelectStmt
-	inlineSeenN uint8
-	seen        map[*SelectStmt]bool
+type seenSelects struct {
+	first  *SelectStmt
+	inline [8]*SelectStmt
+	n      uint8
+	m      map[*SelectStmt]bool
 }
 
-func (w *selectWalk) markSeen(s *SelectStmt) bool {
-	if s == w.first {
+func (v *seenSelects) mark(s *SelectStmt) bool {
+	if s == v.first {
 		return false
 	}
-	if w.first == nil {
-		w.first = s
+	if v.first == nil {
+		v.first = s
 		return true
 	}
-	if w.seen != nil {
-		if w.seen[s] {
+	if v.m != nil {
+		if v.m[s] {
 			return false
 		}
-		w.seen[s] = true
+		v.m[s] = true
 		return true
 	}
-	for i := uint8(0); i < w.inlineSeenN; i++ {
-		if w.inlineSeen[i] == s {
+	for i := uint8(0); i < v.n; i++ {
+		if v.inline[i] == s {
 			return false
 		}
 	}
-	if int(w.inlineSeenN) < len(w.inlineSeen) {
-		w.inlineSeen[w.inlineSeenN] = s
-		w.inlineSeenN++
+	if int(v.n) < len(v.inline) {
+		v.inline[v.n] = s
+		v.n++
 		return true
 	}
-	w.seen = make(map[*SelectStmt]bool, len(w.inlineSeen)*2)
-	for i := uint8(0); i < w.inlineSeenN; i++ {
-		w.seen[w.inlineSeen[i]] = true
+	v.m = make(map[*SelectStmt]bool, len(v.inline)*2)
+	for i := uint8(0); i < v.n; i++ {
+		v.m[v.inline[i]] = true
 	}
-	w.seen[s] = true
+	v.m[s] = true
 	return true
+}
+
+type inlineMap[K comparable, V any] struct {
+	inline [8]struct {
+		key K
+		val V
+	}
+	n uint8
+	m map[K]V
+}
+
+func (im *inlineMap[K, V]) get(key K) (V, bool) {
+	if im.m != nil {
+		v, ok := im.m[key]
+		return v, ok
+	}
+	for i := uint8(0); i < im.n; i++ {
+		if im.inline[i].key == key {
+			return im.inline[i].val, true
+		}
+	}
+	var zero V
+	return zero, false
+}
+
+func (im *inlineMap[K, V]) set(key K, val V) {
+	if im.m != nil {
+		im.m[key] = val
+		return
+	}
+	for i := uint8(0); i < im.n; i++ {
+		if im.inline[i].key == key {
+			im.inline[i].val = val
+			return
+		}
+	}
+	if int(im.n) < len(im.inline) {
+		im.inline[im.n].key = key
+		im.inline[im.n].val = val
+		im.n++
+		return
+	}
+	im.m = make(map[K]V, len(im.inline)*2)
+	for i := uint8(0); i < im.n; i++ {
+		im.m[im.inline[i].key] = im.inline[i].val
+	}
+	im.m[key] = val
+}
+
+type selectWalk struct {
+	visit   func(*SelectStmt) error
+	scalars func(*ScalarExpr) error
+	shallow bool      // stop at each query
+	strict  bool      // fail on an unknown kind
+	params  []SQLType // gives parameters their type
+	base    int       // the first parameter of the query
+	seen    seenSelects
 }
 
 func (w *selectWalk) statement(tree *Statement) error {
@@ -266,7 +317,7 @@ func (w *selectWalk) columnDef(c *ColumnDef) error {
 }
 
 func (w *selectWalk) query(s *SelectStmt) error {
-	if s == nil || !w.markSeen(s) {
+	if s == nil || !w.seen.mark(s) {
 		return nil
 	}
 	w.base += s.ParamBase

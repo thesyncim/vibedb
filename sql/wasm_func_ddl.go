@@ -358,6 +358,22 @@ func (p *Parser) parseRoutineTypeName(procedure bool) (string, error) {
 	return norm, nil
 }
 
+func (p *Parser) parseQualifiedRoutineName(what string) (schema, name string, pos int, err error) {
+	name, pos, err = p.parseExtensionName(what)
+	if err != nil {
+		return "", "", pos, err
+	}
+	if p.tok.kind == tokDot {
+		schema = name
+		p.advance()
+		name, pos, err = p.parseExtensionName(what + " after '.'")
+		if err != nil {
+			return "", "", pos, err
+		}
+	}
+	return schema, name, pos, nil
+}
+
 func (p *Parser) parseCreateFunction(orReplace bool) error {
 	procedure := tokenTextEqual(p.tok, "PROCEDURE")
 	p.createFunc = CreateFunctionStmt{
@@ -367,19 +383,11 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 	}
 	p.advance() // FUNCTION
 
-	name, pos, err := p.parseExtensionName("a function name")
+	schema, name, pos, err := p.parseQualifiedRoutineName("a function name")
 	if err != nil {
 		return err
 	}
-	if p.tok.kind == tokDot {
-		p.createFunc.Schema = name
-		p.advance()
-		name, pos, err = p.parseExtensionName("a function name after '.'")
-		if err != nil {
-			return err
-		}
-	}
-	p.createFunc.Name, p.createFunc.Pos = name, pos
+	p.createFunc.Schema, p.createFunc.Name, p.createFunc.Pos = schema, name, pos
 
 	if err := p.expect(tokLParen, "'(' after function name"); err != nil {
 		return err
@@ -663,26 +671,17 @@ func (p *Parser) parseDropFunction() error {
 	p.dropFunc = DropFunctionStmt{}
 	p.advance() // FUNCTION
 
-	if p.acceptKeyword(kwIf) {
-		if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
-			return err
-		}
-		p.dropFunc.IfExists = true
-	}
-
-	name, pos, err := p.parseExtensionName("a function name")
+	exists, err := p.parseIfExists()
 	if err != nil {
 		return err
 	}
-	if p.tok.kind == tokDot {
-		p.dropFunc.Schema = name
-		p.advance() // optional schema qualifier (e.g. public.f)
-		name, pos, err = p.parseExtensionName("a function name after '.'")
-		if err != nil {
-			return err
-		}
+	p.dropFunc.IfExists = exists
+
+	schema, name, pos, err := p.parseQualifiedRoutineName("a function name")
+	if err != nil {
+		return err
 	}
-	p.dropFunc.Name, p.dropFunc.Pos = name, pos
+	p.dropFunc.Schema, p.dropFunc.Name, p.dropFunc.Pos = schema, name, pos
 
 	// Optional PostgreSQL argument-type signature: DROP FUNCTION [public.]my_scale(BIGINT, TEXT)
 	if p.tok.kind == tokLParen {
@@ -841,17 +840,24 @@ func (p *Parser) parseSetConfigValue() error {
 	return p.expectEnd()
 }
 
-func (p *Parser) parseSetHNSWConfig(setPos int, local bool) error {
-	p.setConfig = SetConfigStmt{Local: local, Pos: setPos}
+func (p *Parser) parseConfigNamespaceParam() (string, error) {
 	ns := strings.ToLower(p.internToken(p.tok))
 	p.advance() // ns
 	p.advance() // '.'
 	if p.tok.kind != tokIdent {
-		return p.errfHere("expected parameter name after '%s.'", ns)
+		return "", p.errfHere("expected parameter name after '%s.'", ns)
 	}
 	param := strings.ToLower(p.internToken(p.tok))
 	p.advance()
-	p.setConfig.Name = ns + "." + param
+	return ns + "." + param, nil
+}
+
+func (p *Parser) parseSetHNSWConfig(setPos int, local bool) error {
+	name, err := p.parseConfigNamespaceParam()
+	if err != nil {
+		return err
+	}
+	p.setConfig = SetConfigStmt{Name: name, Local: local, Pos: setPos}
 	if p.tok.kind == tokEq || p.atKeyword(kwTo) {
 		p.advance()
 	} else {
@@ -882,16 +888,12 @@ func (p *Parser) parseReset(dst *Statement) error {
 	if p.tok.kind == tokIdent && isSupportedConfigNamespace(p.tok.text) {
 		peek := p.lx
 		if peek.next().kind == tokDot {
-			ns := strings.ToLower(p.internToken(p.tok))
-			p.advance() // ns
-			p.advance() // '.'
-			if p.tok.kind != tokIdent {
-				return p.errfHere("expected parameter name after '%s.'", ns)
+			name, err := p.parseConfigNamespaceParam()
+			if err != nil {
+				return err
 			}
-			param := strings.ToLower(p.internToken(p.tok))
-			p.advance()
 			p.setConfig = SetConfigStmt{
-				Name:  ns + "." + param,
+				Name:  name,
 				Reset: true,
 				Pos:   resetPos,
 			}

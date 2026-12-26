@@ -95,20 +95,11 @@ func (p *Parser) parseMerge() error {
 	p.merge.TargetTable = targetName
 
 	// Optional target alias: [[AS] alias]
-	if p.atKeyword(kwAs) {
-		p.advance()
-		alias, err := p.parseAliasName("a MERGE target alias")
-		if err != nil {
-			return err
-		}
-		p.merge.TargetAlias = alias
-	} else if !p.atKeyword(kwUsing) && (p.tok.kind == tokIdent || p.tok.kind == tokQuotedIdent) {
-		alias, err := p.parseAliasName("a MERGE target alias")
-		if err != nil {
-			return err
-		}
-		p.merge.TargetAlias = alias
+	targetAlias, err := p.parseOptionalMergeAlias(kwUsing, "a MERGE target alias")
+	if err != nil {
+		return err
 	}
+	p.merge.TargetAlias = targetAlias
 
 	if err := p.expectKeyword(kwUsing, "USING after MERGE INTO target"); err != nil {
 		return err
@@ -142,20 +133,11 @@ func (p *Parser) parseMerge() error {
 	}
 
 	// Optional source alias: [[AS] src_alias [(col1, col2, ...)]]
-	if p.atKeyword(kwAs) {
-		p.advance()
-		alias, err := p.parseAliasName("a MERGE source alias")
-		if err != nil {
-			return err
-		}
-		p.merge.SourceAlias = alias
-	} else if !p.atKeyword(kwOn) && (p.tok.kind == tokIdent || p.tok.kind == tokQuotedIdent) {
-		alias, err := p.parseAliasName("a MERGE source alias")
-		if err != nil {
-			return err
-		}
-		p.merge.SourceAlias = alias
+	sourceAlias, err := p.parseOptionalMergeAlias(kwOn, "a MERGE source alias")
+	if err != nil {
+		return err
 	}
+	p.merge.SourceAlias = sourceAlias
 	if p.merge.SourceAlias != "" && p.tok.kind == tokLParen {
 		p.advance()
 		for {
@@ -187,13 +169,10 @@ func (p *Parser) parseMerge() error {
 	if err != nil {
 		return err
 	}
-	onEnd := p.tok.pos
 	p.merge.OnCond = onCond
 	p.merge.OnParamBase = onParamBase
 	p.merge.OnParamCount = p.params - onParamBase
-	if onStart >= 0 && onEnd >= onStart && onEnd <= len(p.lx.src) {
-		p.merge.OnCondSQL = strings.TrimSpace(p.lx.src[onStart:onEnd])
-	}
+	p.merge.OnCondSQL = p.trimmedSlice(onStart, p.tok.pos)
 
 	// One or more WHEN clauses.
 	for p.atKeyword(kwWhen) {
@@ -217,13 +196,10 @@ func (p *Parser) parseMerge() error {
 		if err != nil {
 			return err
 		}
-		retEnd := p.tok.pos
 		p.merge.Returning = retStmt
 		p.merge.ReturningParamBase = retParamBase
 		p.merge.ReturningParamCount = p.params - retParamBase
-		if retStart >= 0 && retEnd >= retStart && retEnd <= len(p.lx.src) {
-			p.merge.ReturningSQL = strings.TrimSpace(p.lx.src[retStart:retEnd])
-		}
+		p.merge.ReturningSQL = p.trimmedSlice(retStart, p.tok.pos)
 	}
 
 	if err := p.expectEnd(); err != nil {
@@ -349,6 +325,13 @@ func (p *Parser) checkMergeTargets() error {
 	return nil
 }
 
+func (p *Parser) parseOptionalMergeAlias(stopKw keyword, what string) (string, error) {
+	if p.acceptKeyword(kwAs) || (!p.atKeyword(stopKw) && (p.tok.kind == tokIdent || p.tok.kind == tokQuotedIdent)) {
+		return p.parseAliasName(what)
+	}
+	return "", nil
+}
+
 func (p *Parser) parseMergeWhenClause() (MergeWhenClause, error) {
 	clause := MergeWhenClause{Pos: p.tok.pos}
 	p.advance() // WHEN
@@ -376,13 +359,10 @@ func (p *Parser) parseMergeWhenClause() (MergeWhenClause, error) {
 		if err != nil {
 			return clause, err
 		}
-		condEnd := p.tok.pos
 		clause.Condition = cond
 		clause.CondParamBase = condParamBase
 		clause.CondParamCount = p.params - condParamBase
-		if condStart >= 0 && condEnd >= condStart && condEnd <= len(p.lx.src) {
-			clause.ConditionSQL = strings.TrimSpace(p.lx.src[condStart:condEnd])
-		}
+		clause.ConditionSQL = p.trimmedSlice(condStart, p.tok.pos)
 	}
 
 	if err := p.expectKeyword(kwThen, "THEN after MERGE WHEN condition"); err != nil {
@@ -479,13 +459,8 @@ func (p *Parser) parseMergeWhenClause() (MergeWhenClause, error) {
 				if err != nil {
 					return clause, err
 				}
-				valEnd := p.tok.pos
-				valSQL := ""
-				if valStart >= 0 && valEnd >= valStart && valEnd <= len(p.lx.src) {
-					valSQL = strings.TrimSpace(p.lx.src[valStart:valEnd])
-				}
 				clause.ValueExprs = append(clause.ValueExprs, expr)
-				clause.ValueSQLs = append(clause.ValueSQLs, valSQL)
+				clause.ValueSQLs = append(clause.ValueSQLs, p.trimmedSlice(valStart, p.tok.pos))
 				clause.ValueIsDefault = append(clause.ValueIsDefault, false)
 			}
 			if p.tok.kind != tokComma {
@@ -537,15 +512,10 @@ func (p *Parser) parseMergeAssignment() (MergeAssignment, error) {
 	if err != nil {
 		return MergeAssignment{}, err
 	}
-	exprEnd := p.tok.pos
-	exprSQL := ""
-	if exprStart >= 0 && exprEnd >= exprStart && exprEnd <= len(p.lx.src) {
-		exprSQL = strings.TrimSpace(p.lx.src[exprStart:exprEnd])
-	}
 	return MergeAssignment{
 		Column:  col,
 		Expr:    expr,
-		ExprSQL: exprSQL,
+		ExprSQL: p.trimmedSlice(exprStart, p.tok.pos),
 		Pos:     pos,
 	}, nil
 }
@@ -603,27 +573,13 @@ func trimTrailingCommentsAndRParen(raw string) string {
 	lastRParen := -1
 	for i := 0; i < len(raw); {
 		c := raw[i]
-		if c == '\'' {
+		if c == '\'' || c == '"' {
+			quote := c
 			i++
 			for i < len(raw) {
-				if raw[i] == '\'' {
+				if raw[i] == quote {
 					i++
-					if i < len(raw) && raw[i] == '\'' {
-						i++
-						continue
-					}
-					break
-				}
-				i++
-			}
-			continue
-		}
-		if c == '"' {
-			i++
-			for i < len(raw) {
-				if raw[i] == '"' {
-					i++
-					if i < len(raw) && raw[i] == '"' {
+					if i < len(raw) && raw[i] == quote {
 						i++
 						continue
 					}

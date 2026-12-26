@@ -193,22 +193,6 @@ func containsFoldASCIILower(s, lowerSub string) bool {
 	return false
 }
 
-func eqFoldASCIILowerSQL(s, lower string) bool {
-	if len(s) != len(lower) {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != lower[i] {
-			return false
-		}
-	}
-	return true
-}
-
 // namesRelativeTime reports date or time input that depends on the clock.
 func namesRelativeTime(t SQLType, text string) bool {
 	if !t.IsDateTime() {
@@ -225,7 +209,7 @@ func namesRelativeTime(t SQLType, text string) bool {
 // as PostgreSQL sorts them, and -Infinity has no spelling below all numbers.
 func nonFinite(text string, t SQLType) (Operand, error) {
 	switch s := strings.TrimSpace(text); {
-	case eqFoldASCIILowerSQL(s, "nan"):
+	case equalFoldASCII(s, "nan"):
 		return Operand{Kind: OperandString, Text: "NaN"}, nil
 	case s[0] == '-':
 		return Operand{}, NewFeatureNotSupportedError("", 0, "comparing "+t.String()+" with -Infinity is not supported")
@@ -347,51 +331,15 @@ func CoerceUnknownLiterals(tree *Statement, params []SQLType, now time.Time) err
 }
 
 type literalBinder struct {
-	params      []SQLType
-	now         time.Time
-	err         error
-	clockBound  bool
-	first       *SelectStmt
-	inlineSeen  [8]*SelectStmt
-	inlineSeenN uint8
-	seen        map[*SelectStmt]bool
-}
-
-func (b *literalBinder) markSeen(s *SelectStmt) bool {
-	if s == b.first {
-		return false
-	}
-	if b.first == nil {
-		b.first = s
-		return true
-	}
-	if b.seen != nil {
-		if b.seen[s] {
-			return false
-		}
-		b.seen[s] = true
-		return true
-	}
-	for i := uint8(0); i < b.inlineSeenN; i++ {
-		if b.inlineSeen[i] == s {
-			return false
-		}
-	}
-	if int(b.inlineSeenN) < len(b.inlineSeen) {
-		b.inlineSeen[b.inlineSeenN] = s
-		b.inlineSeenN++
-		return true
-	}
-	b.seen = make(map[*SelectStmt]bool, len(b.inlineSeen)*2)
-	for i := uint8(0); i < b.inlineSeenN; i++ {
-		b.seen[b.inlineSeen[i]] = true
-	}
-	b.seen[s] = true
-	return true
+	params     []SQLType
+	now        time.Time
+	err        error
+	clockBound bool
+	seen       seenSelects
 }
 
 func (b *literalBinder) selectStmt(s *SelectStmt, base int) {
-	if s == nil || b.err != nil || !b.markSeen(s) {
+	if s == nil || b.err != nil || !b.seen.mark(s) {
 		return
 	}
 	base += s.ParamBase

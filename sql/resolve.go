@@ -781,41 +781,23 @@ func (p *Parser) validateLocking(grouped, hasAggregate bool) error {
 	if p.out.LockMode == RowLockNone {
 		return nil
 	}
-	if p.out.Distinct || len(p.out.DistinctOnExprs()) > 0 {
-		return newFeatureNotSupportedError(
-			p.lx.src, p.lockPos,
-			"FOR UPDATE/SHARE is not allowed with DISTINCT clause",
-		)
+	var reason string
+	switch {
+	case p.out.Distinct || len(p.out.DistinctOnExprs()) > 0:
+		reason = "FOR UPDATE/SHARE is not allowed with DISTINCT clause"
+	case grouped:
+		reason = "FOR UPDATE/SHARE is not allowed with GROUP BY clause"
+	case hasAggregate:
+		reason = "FOR UPDATE/SHARE is not allowed with aggregate functions"
+	case p.out.Having != nil:
+		reason = "FOR UPDATE/SHARE is not allowed with HAVING clause"
+	case p.hasWindowColumns():
+		reason = "FOR UPDATE/SHARE is not allowed with window functions"
+	case len(p.out.From) == 0:
+		reason = "FOR UPDATE/SHARE requires a FROM clause"
 	}
-	if grouped {
-		return newFeatureNotSupportedError(
-			p.lx.src, p.lockPos,
-			"FOR UPDATE/SHARE is not allowed with GROUP BY clause",
-		)
-	}
-	if hasAggregate {
-		return newFeatureNotSupportedError(
-			p.lx.src, p.lockPos,
-			"FOR UPDATE/SHARE is not allowed with aggregate functions",
-		)
-	}
-	if p.out.Having != nil {
-		return newFeatureNotSupportedError(
-			p.lx.src, p.lockPos,
-			"FOR UPDATE/SHARE is not allowed with HAVING clause",
-		)
-	}
-	if p.hasWindowColumns() {
-		return newFeatureNotSupportedError(
-			p.lx.src, p.lockPos,
-			"FOR UPDATE/SHARE is not allowed with window functions",
-		)
-	}
-	if len(p.out.From) == 0 {
-		return newFeatureNotSupportedError(
-			p.lx.src, p.lockPos,
-			"FOR UPDATE/SHARE requires a FROM clause",
-		)
+	if reason != "" {
+		return newFeatureNotSupportedError(p.lx.src, p.lockPos, reason)
 	}
 	for _, target := range p.out.LockTables() {
 		matched := false
@@ -1286,37 +1268,15 @@ func (p *Parser) bindHaving(e *Expr) error {
 		}
 		return nil
 	case ExprScalarCompare, ExprScalarIsNull, ExprScalarTruth:
-		if path := firstUngroupedScalarPath(p, e.ScalarLeft); path != nil {
-			return p.errfAt(path.Pos,
-				"HAVING scalar expression reads path %q, which is not a GROUP BY key",
-				path.Spec())
-		}
-		if path := firstUngroupedScalarPath(p, e.ScalarRight); path != nil {
-			return p.errfAt(path.Pos,
-				"HAVING scalar expression reads path %q, which is not a GROUP BY key",
-				path.Spec())
-		}
-		return nil
+		return p.checkHavingScalars(e)
 	case ExprLike:
 		if e.ScalarLeft != nil || e.ScalarRight != nil {
-			if path := firstUngroupedScalarPath(p, e.ScalarLeft); path != nil {
-				return p.errfAt(path.Pos,
-					"HAVING scalar expression reads path %q, which is not a GROUP BY key",
-					path.Spec())
-			}
-			if path := firstUngroupedScalarPath(p, e.ScalarRight); path != nil {
-				return p.errfAt(path.Pos,
-					"HAVING scalar expression reads path %q, which is not a GROUP BY key",
-					path.Spec())
-			}
-			return nil
+			return p.checkHavingScalars(e)
 		}
 	case ExprArrayQuant:
 		if e.ScalarLeft != nil {
-			if path := firstUngroupedScalarPath(p, e.ScalarLeft); path != nil {
-				return p.errfAt(path.Pos,
-					"HAVING scalar expression reads path %q, which is not a GROUP BY key",
-					path.Spec())
+			if err := p.checkHavingScalars(e); err != nil {
+				return err
 			}
 			if e.Path != nil && !p.isGroupKey(e.Path) {
 				return p.errfAt(e.Pos,
@@ -1336,6 +1296,17 @@ func (p *Parser) bindHaving(e *Expr) error {
 			e.Path.Spec())
 	}
 	e.Column = p.projectionColumn(e.Path)
+	return nil
+}
+
+func (p *Parser) checkHavingScalars(e *Expr) error {
+	for _, sc := range [2]*ScalarExpr{e.ScalarLeft, e.ScalarRight} {
+		if path := firstUngroupedScalarPath(p, sc); path != nil {
+			return p.errfAt(path.Pos,
+				"HAVING scalar expression reads path %q, which is not a GROUP BY key",
+				path.Spec())
+		}
+	}
 	return nil
 }
 
@@ -1373,14 +1344,7 @@ func SameScalarExpr(a, b *ScalarExpr) bool {
 		a.TypedConstant != b.TypedConstant {
 		return false
 	}
-	if a.Value.Kind != b.Value.Kind || a.Value.Text != b.Value.Text ||
-		a.Value.Bool != b.Value.Bool || a.Value.Ordinal != b.Value.Ordinal {
-		return false
-	}
-	if (a.Path == nil) != (b.Path == nil) {
-		return false
-	}
-	if a.Path != nil && !sameSpec(a.Path, b.Path) {
+	if !sameOperand(a.Value, b.Value) || !sameOptionalSpec(a.Path, b.Path) {
 		return false
 	}
 	if !SameScalarExpr(a.Left, b.Left) || !SameScalarExpr(a.Right, b.Right) || !SameScalarExpr(a.Else, b.Else) {

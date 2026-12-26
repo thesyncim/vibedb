@@ -89,49 +89,35 @@ func (p *Parser) parseComment(dst *Statement) error {
 
 	var objKind string
 	switch {
-	case tokenTextEqual(p.tok, "EXTENSION"):
-		objKind = "EXTENSION"
-		p.advance()
 	case p.atKeyword(kwTable):
 		objKind = "TABLE"
-		p.advance()
-	case tokenTextEqual(p.tok, "COLUMN"):
-		objKind = "COLUMN"
-		p.advance()
 	case p.atKeyword(kwIndex):
 		objKind = "INDEX"
-		p.advance()
-	case tokenTextEqual(p.tok, "FUNCTION"):
-		objKind = "FUNCTION"
-		p.advance()
-	case tokenTextEqual(p.tok, "SEQUENCE"):
-		objKind = "SEQUENCE"
-		p.advance()
 	case p.atKeyword(kwView):
 		objKind = "VIEW"
-		p.advance()
 	case p.atKeyword(kwMaterialized):
 		p.advance()
 		if err := p.expectKeyword(kwView, "VIEW after MATERIALIZED"); err != nil {
 			return err
 		}
-		objKind = "MATERIALIZED VIEW"
-	case tokenTextEqual(p.tok, "CONSTRAINT"):
-		objKind = "CONSTRAINT"
-		p.advance()
-	case tokenTextEqual(p.tok, "SCHEMA"):
-		objKind = "SCHEMA"
-		p.advance()
-	case tokenTextEqual(p.tok, "DATABASE"):
-		objKind = "DATABASE"
-		p.advance()
-	case tokenTextEqual(p.tok, "TYPE"):
-		objKind = "TYPE"
-		p.advance()
+		p.comment.ObjectKind = "MATERIALIZED VIEW"
 	default:
-		return p.errHere("expected object kind (EXTENSION, TABLE, COLUMN, INDEX, FUNCTION, SEQUENCE, VIEW, CONSTRAINT, SCHEMA, DATABASE, or TYPE) after COMMENT ON")
+		for _, kind := range [...]string{"EXTENSION", "COLUMN", "FUNCTION", "SEQUENCE", "CONSTRAINT", "SCHEMA", "DATABASE", "TYPE"} {
+			if tokenTextEqual(p.tok, kind) {
+				objKind = kind
+				break
+			}
+		}
+		if objKind == "" {
+			return p.errHere("expected object kind (EXTENSION, TABLE, COLUMN, INDEX, FUNCTION, SEQUENCE, VIEW, CONSTRAINT, SCHEMA, DATABASE, or TYPE) after COMMENT ON")
+		}
 	}
-	p.comment.ObjectKind = objKind
+	if objKind != "" {
+		p.comment.ObjectKind = objKind
+		p.advance()
+	} else {
+		objKind = p.comment.ObjectKind
+	}
 
 	switch objKind {
 	case "COLUMN":
@@ -281,11 +267,12 @@ func (p *Parser) parseAlterOwner(dst *Statement, objectKind string) error {
 	}
 	dst.Kind, dst.AlterOwner = KindAlterOwner, &p.alterOwner
 
-	if objectKind != "FUNCTION" && p.acceptKeyword(kwIf) {
-		if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
+	if objectKind != "FUNCTION" {
+		exists, err := p.parseIfExists()
+		if err != nil {
 			return err
 		}
-		p.alterOwner.IfExists = true
+		p.alterOwner.IfExists = exists
 	}
 
 	parts, err := p.parseDottedObjectName(1, 2, "an object name")

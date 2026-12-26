@@ -101,27 +101,43 @@ func (s *setExpressionParser) parseTrailingWithData() error {
 }
 
 func (p *Parser) parseViewColumnNames() error {
+	names, positions, err := p.parseScratchNameList(
+		"a view output column name",
+		"a view column list may not be empty",
+		"a view may declare at most %d output columns",
+		true,
+	)
+	if err != nil {
+		return err
+	}
+	p.view.Columns, p.view.ColumnPos = names, positions
+	return nil
+}
+
+func (p *Parser) parseScratchNameList(what, emptyMsg, maxFmt string, rejectDup bool) ([]string, []int, error) {
 	p.advance() // '('
 	if p.tok.kind == tokRParen {
-		return p.errHere("a view column list may not be empty")
+		return nil, nil, p.errHere(emptyMsg)
 	}
 	names := p.cteNameScratch[:0]
 	positions := p.cteAliasPosScratch[:0]
 	for {
 		position := p.tok.pos
-		name, err := p.parseAliasName("a view output column name")
+		name, err := p.parseAliasName(what)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		for i := range names {
-			if names[i] == name {
-				return p.errfAt(position, "view output column %q is declared twice", name)
+		if rejectDup {
+			for i := range names {
+				if names[i] == name {
+					return nil, nil, p.errfAt(position, "view output column %q is declared twice", name)
+				}
 			}
 		}
 		names = append(names, name)
 		positions = append(positions, position)
 		if len(names) > maxClauseItems {
-			return p.errfAt(position, "a view may declare at most %d output columns", maxClauseItems)
+			return nil, nil, p.errfAt(position, maxFmt, maxClauseItems)
 		}
 		if p.tok.kind != tokComma {
 			break
@@ -129,25 +145,23 @@ func (p *Parser) parseViewColumnNames() error {
 		p.advance()
 	}
 	if err := p.expect(tokRParen, "')'"); err != nil {
-		return err
+		return nil, nil, err
 	}
 	ownedNames := p.names.allocDirty(len(names))
 	copy(ownedNames, names)
 	ownedPositions := p.ints.allocDirty(len(positions))
 	copy(ownedPositions, positions)
 	p.cteNameScratch, p.cteAliasPosScratch = names, positions
-	p.view.Columns, p.view.ColumnPos = ownedNames, ownedPositions
-	return nil
+	return ownedNames, ownedPositions, nil
 }
 
 func (p *Parser) parseDropView(materialized bool) error {
 	p.dropView = DropViewStmt{Materialized: materialized}
-	if p.acceptKeyword(kwIf) {
-		if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
-			return err
-		}
-		p.dropView.IfExists = true
+	exists, err := p.parseIfExists()
+	if err != nil {
+		return err
 	}
+	p.dropView.IfExists = exists
 	name, pos, err := p.parseViewName()
 	if err != nil {
 		return err
@@ -164,15 +178,13 @@ func (p *Parser) parseDropView(materialized bool) error {
 		if err := p.expectEnd(); err != nil {
 			return err
 		}
+		kind := "VIEW"
 		if materialized {
-			return newFeatureNotSupportedError(
-				p.lx.src, position,
-				"DROP MATERIALIZED VIEW CASCADE is not supported; drop dependent views explicitly in dependency order",
-			)
+			kind = "MATERIALIZED VIEW"
 		}
 		return newFeatureNotSupportedError(
 			p.lx.src, position,
-			"DROP VIEW CASCADE is not supported; drop dependent views explicitly in dependency order",
+			"DROP "+kind+" CASCADE is not supported; drop dependent views explicitly in dependency order",
 		)
 	}
 	return p.expectEnd()
@@ -230,60 +242,28 @@ func (p *Parser) parseAnalyze() error {
 }
 
 func (p *Parser) parseAnalyzeColumnNames() error {
-	p.advance() // '('
-	if p.tok.kind == tokRParen {
-		return p.errHere("an ANALYZE column list may not be empty")
-	}
-	names := p.cteNameScratch[:0]
-	positions := p.cteAliasPosScratch[:0]
-	for {
-		position := p.tok.pos
-		name, err := p.parseAliasName("a column name")
-		if err != nil {
-			return err
-		}
-		names = append(names, name)
-		positions = append(positions, position)
-		if len(names) > maxClauseItems {
-			return p.errfAt(position, "ANALYZE may list at most %d columns", maxClauseItems)
-		}
-		if p.tok.kind != tokComma {
-			break
-		}
-		p.advance()
-	}
-	if err := p.expect(tokRParen, "')'"); err != nil {
+	names, positions, err := p.parseScratchNameList(
+		"a column name",
+		"an ANALYZE column list may not be empty",
+		"ANALYZE may list at most %d columns",
+		false,
+	)
+	if err != nil {
 		return err
 	}
-	ownedNames := p.names.allocDirty(len(names))
-	copy(ownedNames, names)
-	ownedPositions := p.ints.allocDirty(len(positions))
-	copy(ownedPositions, positions)
-	p.cteNameScratch, p.cteAliasPosScratch = names, positions
-	p.analyze.Columns, p.analyze.ColumnPos = ownedNames, ownedPositions
+	p.analyze.Columns, p.analyze.ColumnPos = names, positions
 	return nil
 }
 
 func (p *Parser) parseViewName() (string, int, error) {
-	position := p.tok.pos
-	switch p.tok.kind {
-	case tokIdent:
-		if err := p.checkNameable("a view name"); err != nil {
-			return "", position, err
-		}
-	case tokQuotedIdent:
-	default:
-		return "", position, p.errHere("expected a view name")
+	name, pos, err := p.parseExtensionName("a view name")
+	if err != nil {
+		return "", pos, err
 	}
-	if p.tok.text == "" {
-		return "", position, p.errHere("a view name may not be empty")
-	}
-	name := p.internToken(p.tok)
-	p.advance()
 	if p.tok.kind == tokDot {
-		return "", position, p.errHere("qualified view names (schema.view) are not supported")
+		return "", pos, p.errHere("qualified view names (schema.view) are not supported")
 	}
-	return name, position, nil
+	return name, pos, nil
 }
 
 func normalizedViewQuery(source string) string {
