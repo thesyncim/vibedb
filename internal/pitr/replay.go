@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -256,7 +257,8 @@ func replayArchive(
 	// stop LSN are retained (bounded memory — entry payloads are never buffered
 	// across the whole archive).
 	selectedGroup := strings.TrimSpace(opts.Group)
-	discoveredGroups := make(map[string]struct{})
+	selectedGroupBytes := []byte(selectedGroup)
+	var discoveredGroups bytemap.Set
 	tracker := newContinuityTracker()
 	type validatedSegment struct {
 		key        string
@@ -345,12 +347,12 @@ func replayArchive(
 				return nil
 			}
 			if rec.Kind == RecordGap {
-				gapGroup, fromIdx, _, gapDecErr := DecodeGapRecord(rec)
+				gapGroup, fromIdx, _, gapDecErr := decodeGapRecordBytes(rec)
 				if gapDecErr != nil {
 					return gapDecErr
 				}
-				discoveredGroups[gapGroup] = struct{}{}
-				if selectedGroup != "" && gapGroup != selectedGroup {
+				discoveredGroups.Add(gapGroup)
+				if len(selectedGroupBytes) != 0 && !bytes.Equal(gapGroup, selectedGroupBytes) {
 					return nil
 				}
 				if stopped {
@@ -380,17 +382,18 @@ func replayArchive(
 			if rec.Kind != RecordPut {
 				return nil
 			}
-			group, index, ok := ParseEntryKey(rec.Key)
+			group, index, ok := parseEntryKeyBytes(rec.Key)
 			if !ok {
 				return nil
 			}
-			discoveredGroups[group] = struct{}{}
-			if selectedGroup == "" {
-				selectedGroup = group
-			} else if group != selectedGroup {
+			discoveredGroups.Add(group)
+			if len(selectedGroupBytes) == 0 {
+				selectedGroup = string(group)
+				selectedGroupBytes = []byte(selectedGroup)
+			} else if !bytes.Equal(group, selectedGroupBytes) {
 				if strings.TrimSpace(opts.Group) == "" {
 					return fmt.Errorf("%w: archive contains multiple groups (%q, %q); specify --group-id",
-						ErrInvalidTarget, selectedGroup, group)
+						ErrInvalidTarget, selectedGroup, string(group))
 				}
 				return nil
 			}
@@ -403,24 +406,24 @@ func replayArchive(
 			if opts.UntilIndex > 0 && index > opts.UntilIndex {
 				// If there was a gap between the previous entry and opts.UntilIndex,
 				// that gap lies BEFORE or AT our bound and MUST be rejected!
-				if r := tracker.groups[group]; r != nil && r.LastIndex < opts.UntilIndex {
+				if lastIdx, has := tracker.lastIndex(group); has && lastIdx < opts.UntilIndex {
 					return gapError(&ArchiveGap{
-						Group:             group,
-						FromIndex:         r.LastIndex + 1,
+						Group:             selectedGroup,
+						FromIndex:         lastIdx + 1,
 						ToIndex:           index - 1,
 						LSN:               rec.LSN,
 						TimestampUnixNano: rec.TimestampUnixNano,
 					}, baseLSN)
 				}
 				stopped = true
-				if r := tracker.groups[group]; r != nil && index > r.LastIndex+1 {
+				if lastIdx, has := tracker.lastIndex(group); has && index > lastIdx+1 {
 					res.StoppedBeforeGap = true
 				}
 				return nil
 			}
 			if opts.UntilTimeUnixNano > 0 && rec.TimestampUnixNano > opts.UntilTimeUnixNano {
 				stopped = true
-				if r := tracker.groups[group]; r != nil && index > r.LastIndex+1 {
+				if lastIdx, has := tracker.lastIndex(group); has && index > lastIdx+1 {
 					res.StoppedBeforeGap = true
 				}
 				return nil
@@ -441,7 +444,7 @@ func replayArchive(
 					return err
 				}
 				entry := ArchivedEntry{
-					Group:             group,
+					Group:             selectedGroup,
 					Index:             index,
 					LSN:               rec.LSN,
 					TimestampUnixNano: rec.TimestampUnixNano,
@@ -488,7 +491,7 @@ func replayArchive(
 	res.Group = selectedGroup
 
 	if strings.TrimSpace(opts.Group) != "" {
-		if _, exists := discoveredGroups[selectedGroup]; !exists && len(walObjs) > 0 {
+		if !discoveredGroups.Has(selectedGroupBytes) && len(walObjs) > 0 {
 			return ReplayResult{}, fmt.Errorf("%w: group %q not found in archive", ErrTargetOutOfRange, selectedGroup)
 		}
 	}
@@ -544,12 +547,12 @@ func replayArchive(
 			if rec.Kind != RecordPut {
 				return nil
 			}
-			group, index, ok := ParseEntryKey(rec.Key)
-			if !ok || group != selectedGroup {
+			group, index, ok := parseEntryKeyBytes(rec.Key)
+			if !ok || !bytes.Equal(group, selectedGroupBytes) {
 				return nil
 			}
 			entry := ArchivedEntry{
-				Group:             group,
+				Group:             selectedGroup,
 				Index:             index,
 				LSN:               rec.LSN,
 				TimestampUnixNano: rec.TimestampUnixNano,

@@ -3,6 +3,7 @@ package pitr
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -133,5 +134,90 @@ func TestClaimArchiveOwnerRefusesSecondIdentity(t *testing.T) {
 	owners, err := ArchiveOwners(ctx, store)
 	if err != nil || len(owners) != 1 || owners[0] != "node-a" {
 		t.Fatalf("owners = %v err=%v", owners, err)
+	}
+}
+
+func BenchmarkContinuityObserve(b *testing.B) {
+	const groups = 16
+	const recs = 1024
+	records := make([]WALRecord, recs)
+	for i := range recs {
+		g := fmt.Sprintf("group-%02d", i%groups)
+		idx := uint64(i/groups + 1)
+		records[i] = WALRecord{
+			LSN:               uint64(i + 1),
+			TimestampUnixNano: int64(i + 1),
+			Kind:              RecordPut,
+			Key:               EntryKey(g, idx),
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		tr := newContinuityTracker()
+		for i := range records {
+			gap, err := tr.observe(records[i])
+			if err != nil || gap != nil {
+				b.Fatalf("unexpected gap=%v err=%v", gap, err)
+			}
+		}
+	}
+}
+
+func TestContinuityObserveAliasing(t *testing.T) {
+	tr := newContinuityTracker()
+	keyBuf := make([]byte, 0, 128)
+	var lsn uint64
+	const groups = 8
+	for idx := uint64(1); idx <= 4; idx++ {
+		for g := range groups {
+			lsn++
+			name := fmt.Sprintf("grp-%02d", g)
+			keyBuf = fmt.Appendf(keyBuf[:0], "%s%s/%020d", entryKeyPrefix, name, idx)
+			gap, err := tr.observe(WALRecord{
+				LSN:               lsn,
+				TimestampUnixNano: int64(lsn),
+				Kind:              RecordPut,
+				Key:               keyBuf,
+			})
+			if err != nil || gap != nil {
+				t.Fatalf("observe(%s,%d): gap=%v err=%v", name, idx, gap, err)
+			}
+			// Immediately overwrite the caller's mutable key buffer.
+			for j := range keyBuf {
+				keyBuf[j] = 'X'
+			}
+		}
+	}
+	// Also observe a recorded gap via the same overwritten scratch buffer.
+	lsn++
+	keyBuf = fmt.Appendf(keyBuf[:0], "%sgrp-03", gapKeyPrefix)
+	gap, err := tr.observe(WALRecord{
+		LSN:               lsn,
+		TimestampUnixNano: int64(lsn),
+		Kind:              RecordGap,
+		Key:               keyBuf,
+		Value:             EncodeGap(5, 6),
+	})
+	if err != nil || gap == nil || gap.Group != "grp-03" || gap.FromIndex != 5 || gap.ToIndex != 6 {
+		t.Fatalf("gap observe: gap=%+v err=%v", gap, err)
+	}
+	for j := range keyBuf {
+		keyBuf[j] = 'Y'
+	}
+
+	got := tr.ranges()
+	if len(got) != groups {
+		t.Fatalf("ranges len = %d, want %d", len(got), groups)
+	}
+	for g := range groups {
+		wantName := fmt.Sprintf("grp-%02d", g)
+		wantLast := uint64(4)
+		if g == 3 {
+			wantLast = 6
+		}
+		if got[g].Group != wantName || got[g].FirstIndex != 1 || got[g].LastIndex != wantLast || got[g].Entries != 4 {
+			t.Fatalf("range[%d] = %+v, want group=%s first=1 last=%d entries=4", g, got[g], wantName, wantLast)
+		}
 	}
 }
