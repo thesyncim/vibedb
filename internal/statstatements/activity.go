@@ -1,6 +1,7 @@
 package statstatements
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"strings"
@@ -111,21 +112,11 @@ func (t *ActivityTracker) ActivitySnapshot(ctx context.Context) ([]ActivityEntry
 
 func sortActivity(entries []ActivityEntry) {
 	slices.SortFunc(entries, func(a, b ActivityEntry) int {
-		if c := cmpInt64Desc(a.TxAgeMs, b.TxAgeMs); c != 0 {
-			return c
-		}
-		if c := cmpInt64Desc(a.QueryAgeMs, b.QueryAgeMs); c != 0 {
-			return c
-		}
-		if c := strings.Compare(a.Node, b.Node); c != 0 {
-			return c
-		}
-		if a.PID < b.PID {
-			return -1
-		}
-		if a.PID > b.PID {
-			return 1
-		}
-		return 0
+		return cmp.Or(
+			cmp.Compare(b.TxAgeMs, a.TxAgeMs),
+			cmp.Compare(b.QueryAgeMs, a.QueryAgeMs),
+			strings.Compare(a.Node, b.Node),
+			cmp.Compare(a.PID, b.PID),
+		)
 	})
 }

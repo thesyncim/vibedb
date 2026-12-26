@@ -7,14 +7,25 @@ import (
 	"math"
 )
 
+func simdPairOffsets(aPtr, bPtr, count int32) (aOff, bOff, byteLen int, ok bool) {
+	aOff, okA := Offset(aPtr)
+	bOff, okB := Offset(bPtr)
+	if !okA || !okB || int(count) > len(scratch)/4 {
+		return 0, 0, 0, false
+	}
+	byteLen = int(count) * 4
+	if aOff+byteLen > len(scratch) || bOff+byteLen > len(scratch) {
+		return 0, 0, 0, false
+	}
+	return aOff, bOff, byteLen, true
+}
+
 func hostSimdDotF32(aPtr, bPtr, count int32) float32 {
 	if count <= 0 {
 		return 0
 	}
-	aOff, okA := Offset(aPtr)
-	bOff, okB := Offset(bPtr)
-	byteLen := int(count) * 4
-	if !okA || !okB || aOff+byteLen > len(scratch) || bOff+byteLen > len(scratch) {
+	aOff, bOff, byteLen, ok := simdPairOffsets(aPtr, bPtr, count)
+	if !ok {
 		return float32(math.NaN())
 	}
 	var sum float32
@@ -30,10 +41,8 @@ func hostSimdCosineF32(aPtr, bPtr, count int32) float32 {
 	if count <= 0 {
 		return 0
 	}
-	aOff, okA := Offset(aPtr)
-	bOff, okB := Offset(bPtr)
-	byteLen := int(count) * 4
-	if !okA || !okB || aOff+byteLen > len(scratch) || bOff+byteLen > len(scratch) {
+	aOff, bOff, byteLen, ok := simdPairOffsets(aPtr, bPtr, count)
+	if !ok {
 		return float32(math.NaN())
 	}
 	var dot, na, nb float32
@@ -55,10 +64,8 @@ func hostSimdL2F32(aPtr, bPtr, count int32) float32 {
 	if count <= 0 {
 		return 0
 	}
-	aOff, okA := Offset(aPtr)
-	bOff, okB := Offset(bPtr)
-	byteLen := int(count) * 4
-	if !okA || !okB || aOff+byteLen > len(scratch) || bOff+byteLen > len(scratch) {
+	aOff, bOff, byteLen, ok := simdPairOffsets(aPtr, bPtr, count)
+	if !ok {
 		return float32(math.NaN())
 	}
 	var sum float32

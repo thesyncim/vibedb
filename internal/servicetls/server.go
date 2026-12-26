@@ -39,8 +39,8 @@ type NodeAuthorizer struct {
 	mu    sync.Mutex
 }
 
-func NewNodeAuthorizer(nodes []rafttransport.NodeID) (*NodeAuthorizer, error) {
-	if len(nodes) == 0 || len(nodes) > AbsoluteMaxIdentities {
+func canonicalNodes(nodes []rafttransport.NodeID, allowEmpty bool) ([]rafttransport.NodeID, error) {
+	if (!allowEmpty && len(nodes) == 0) || len(nodes) > AbsoluteMaxIdentities {
 		return nil, ErrInvalidProfile
 	}
 	owned := slices.Clone(nodes)
@@ -54,6 +54,14 @@ func NewNodeAuthorizer(nodes []rafttransport.NodeID) (*NodeAuthorizer, error) {
 		if owned[index] == owned[index-1] {
 			return nil, ErrInvalidProfile
 		}
+	}
+	return owned, nil
+}
+
+func NewNodeAuthorizer(nodes []rafttransport.NodeID) (*NodeAuthorizer, error) {
+	owned, err := canonicalNodes(nodes, false)
+	if err != nil {
+		return nil, err
 	}
 	a := &NodeAuthorizer{}
 	a.nodes.Store(&owned)
@@ -95,26 +103,22 @@ func (authorizer *NodeAuthorizer) Nodes() []rafttransport.NodeID {
 // deliberately revision agnostic so it can also serve tests and local
 // certificate rotation. Existing streams continue until their handler
 // returns.
-func (authorizer *NodeAuthorizer) Update(nodes []rafttransport.NodeID) error {
-	if authorizer == nil || len(nodes) == 0 || len(nodes) > AbsoluteMaxIdentities {
+func (authorizer *NodeAuthorizer) replace(nodes []rafttransport.NodeID, allowEmpty bool) error {
+	if authorizer == nil {
 		return ErrInvalidProfile
 	}
-	owned := slices.Clone(nodes)
-	for _, node := range owned {
-		if node == (rafttransport.NodeID{}) {
-			return ErrInvalidProfile
-		}
-	}
-	slices.SortFunc(owned, compareNode)
-	for index := 1; index < len(owned); index++ {
-		if owned[index] == owned[index-1] {
-			return ErrInvalidProfile
-		}
+	owned, err := canonicalNodes(nodes, allowEmpty)
+	if err != nil {
+		return err
 	}
 	authorizer.mu.Lock()
 	authorizer.nodes.Store(&owned)
 	authorizer.mu.Unlock()
 	return nil
+}
+
+func (authorizer *NodeAuthorizer) Update(nodes []rafttransport.NodeID) error {
+	return authorizer.replace(nodes, false)
 }
 
 // Replace publishes the current directory allowlist and permits an empty
@@ -122,25 +126,7 @@ func (authorizer *NodeAuthorizer) Update(nodes []rafttransport.NodeID) error {
 // streams continue under their captured generation; this is required when the
 // last current gateway leaves but an older drain fence is still settling.
 func (authorizer *NodeAuthorizer) Replace(nodes []rafttransport.NodeID) error {
-	if authorizer == nil || len(nodes) > AbsoluteMaxIdentities {
-		return ErrInvalidProfile
-	}
-	owned := slices.Clone(nodes)
-	for _, node := range owned {
-		if node == (rafttransport.NodeID{}) {
-			return ErrInvalidProfile
-		}
-	}
-	slices.SortFunc(owned, compareNode)
-	for index := 1; index < len(owned); index++ {
-		if owned[index] == owned[index-1] {
-			return ErrInvalidProfile
-		}
-	}
-	authorizer.mu.Lock()
-	authorizer.nodes.Store(&owned)
-	authorizer.mu.Unlock()
-	return nil
+	return authorizer.replace(nodes, true)
 }
 
 // Merge adds identities from a newer authenticated directory while retaining
@@ -148,20 +134,12 @@ func (authorizer *NodeAuthorizer) Replace(nodes []rafttransport.NodeID) error {
 // immutable fence still names a departing participant; callers may use Update
 // after all such fences have settled.
 func (authorizer *NodeAuthorizer) Merge(nodes []rafttransport.NodeID) error {
-	if authorizer == nil || len(nodes) == 0 || len(nodes) > AbsoluteMaxIdentities {
+	if authorizer == nil {
 		return ErrInvalidProfile
 	}
-	owned := slices.Clone(nodes)
-	for _, node := range owned {
-		if node == (rafttransport.NodeID{}) {
-			return ErrInvalidProfile
-		}
-	}
-	slices.SortFunc(owned, compareNode)
-	for index := 1; index < len(owned); index++ {
-		if owned[index] == owned[index-1] {
-			return ErrInvalidProfile
-		}
+	owned, err := canonicalNodes(nodes, false)
+	if err != nil {
+		return err
 	}
 	authorizer.mu.Lock()
 	defer authorizer.mu.Unlock()

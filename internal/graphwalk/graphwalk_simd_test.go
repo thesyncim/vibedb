@@ -54,8 +54,8 @@ func TestGraphWalkDirtyResetExact(t *testing.T) {
 			}
 		}
 		w.Reset()
-		if len(w.Queue) != 0 || w.seenDirtyN != 0 {
-			t.Fatalf("count=%d len=%d dirtyN=%d", count, len(w.Queue), w.seenDirtyN)
+		if len(w.Queue) != 0 || w.seenDirty.n != 0 {
+			t.Fatalf("count=%d len=%d dirtyN=%d", count, len(w.Queue), w.seenDirty.n)
 		}
 		for idx, v := range w.seen {
 			if v != 0 {
@@ -90,7 +90,7 @@ func TestGraphWalkDirtyResetExact(t *testing.T) {
 			}
 		}
 		s.work.Finish()
-		s.work.routes.resetSlots()
+		s.work.routes.slotDirty.reset(s.work.routes.slots)
 		for idx, v := range s.work.routes.slots {
 			if v != 0 {
 				t.Fatalf("count=%d stale slots[%d]=%d", count, idx, v)
@@ -277,7 +277,7 @@ func TestGraphWalkZeroAllocs(t *testing.T) {
 	if a := testing.AllocsPerRun(50, func() {
 		rw.routes.labels = rw.routes.labels[:0]
 		rw.routes.heap = rw.routes.heap[:0]
-		rw.routes.resetSlots()
+		rw.routes.slotDirty.reset(rw.routes.slots)
 		rw.routes.current = 0
 		rw.routes.target = 0
 		_ = rw.Relax(0, 0)
@@ -339,7 +339,7 @@ func BenchmarkGraphResetSparse(b *testing.B) {
 				if tc.legacy {
 					w.Queue = w.Queue[:0]
 					clear(w.seen)
-					w.seenDirtyN = 0
+					w.seenDirty.n = 0
 				} else {
 					w.Reset()
 				}
@@ -368,7 +368,7 @@ func BenchmarkRouteUnitPageMiss(b *testing.B) {
 	for b.Loop() {
 		w.routes.labels = w.routes.labels[:0]
 		w.routes.heap = w.routes.heap[:0]
-		w.routes.resetSlots()
+		w.routes.slotDirty.reset(w.routes.slots)
 		w.routes.current = 0
 		w.routes.target = 0
 		if err := w.Relax(0, 0); err != nil {

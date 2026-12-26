@@ -12,16 +12,44 @@ const (
 
 var ErrLimit = errors.New("vibedb: graph workspace exceeds the statement memory budget")
 
+type dirtyList struct {
+	idx [dirtyCap]uint32
+	n   uint8
+}
+
+func (d *dirtyList) record(i uint32) {
+	if d.n < dirtyCap {
+		d.idx[d.n] = i
+		d.n++
+		return
+	}
+	d.n = dirtyOverflow
+}
+
+func (d *dirtyList) reset(s []uint32) {
+	n := d.n
+	if n == 0 {
+		return
+	}
+	if n <= dirtyCap {
+		for _, idx := range d.idx[:n] {
+			s[idx] = 0
+		}
+	} else {
+		clear(s)
+	}
+	d.n = 0
+}
+
 type Frontier struct {
 	routes routeState
 	Queue  []uint32
 	seen   []uint32
 	// Limit covers the queue and offset table including growth. A negative
 	// value opts out. Charge is optional admission by the owning session.
-	Limit      int64
-	Charge     func(int64) error
-	seenDirty  [dirtyCap]uint32
-	seenDirtyN uint8
+	Limit     int64
+	Charge    func(int64) error
+	seenDirty dirtyList
 }
 
 func (w *Frontier) Bytes() int64    { return w.bfsBytes() + w.routes.bytes() }
@@ -38,25 +66,14 @@ func (w *Frontier) Trim() {
 	}
 	if w.Bytes() > w.Limit {
 		w.Queue, w.seen = nil, nil
-		w.seenDirtyN = 0
+		w.seenDirty.n = 0
 	}
 }
 
 func (w *Frontier) Reset() {
 	w.Trim()
 	w.Queue = w.Queue[:0]
-	n := w.seenDirtyN
-	if n == 0 {
-		return
-	}
-	if n <= dirtyCap {
-		for _, idx := range w.seenDirty[:n] {
-			w.seen[idx] = 0
-		}
-	} else {
-		clear(w.seen)
-	}
-	w.seenDirtyN = 0
+	w.seenDirty.reset(w.seen)
 }
 
 // The open-addressed table holds one-based offsets into the queue. Space
@@ -107,22 +124,13 @@ func (w *Frontier) grow() error {
 	copy(block, w.Queue)
 	w.Queue = block[:old:n]
 	w.seen = block[n:]
-	w.seenDirtyN = 0
+	w.seenDirty.n = 0
 	for i, id := range w.Queue {
 		b := w.bucket(id)
 		w.seen[b] = uint32(i + 1)
-		w.recordSeenDirty(b)
+		w.seenDirty.record(b)
 	}
 	return nil
-}
-
-func (w *Frontier) recordSeenDirty(idx uint32) {
-	if w.seenDirtyN < dirtyCap {
-		w.seenDirty[w.seenDirtyN] = idx
-		w.seenDirtyN++
-		return
-	}
-	w.seenDirtyN = dirtyOverflow
 }
 
 func (w *Frontier) Enqueue(id uint32) error {
@@ -141,6 +149,6 @@ func (w *Frontier) Enqueue(id uint32) error {
 	}
 	w.Queue = append(w.Queue, id)
 	w.seen[i] = uint32(len(w.Queue))
-	w.recordSeenDirty(i)
+	w.seenDirty.record(i)
 	return nil
 }

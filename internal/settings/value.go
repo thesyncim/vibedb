@@ -52,10 +52,7 @@ func (v Value) Bool() bool { return v.Int != 0 }
 // Parse validates raw against s and returns its typed value. Quotes around raw
 // are stripped, as SET accepts both quoted and bare values.
 func (s *Setting) Parse(raw string) (Value, error) {
-	text := strings.TrimSpace(raw)
-	if n := len(text); n >= 2 && (text[0] == '\'' && text[n-1] == '\'' || text[0] == '"' && text[n-1] == '"') {
-		text = text[1 : n-1]
-	}
+	text := trimQuotes(raw)
 	var v Value
 	switch s.Kind {
 	case KindBool:
@@ -160,18 +157,27 @@ func unitSuffix(u Unit) string {
 
 // timeUnits and memoryUnits give each accepted unit's size in the smallest
 // base (milliseconds, bytes).
-var timeUnits = []struct {
-	name string
-	ms   float64
-}{
+type unitSpec struct {
+	name  string
+	scale float64
+}
+
+var timeUnits = []unitSpec{
 	{"us", 0.001}, {"ms", 1}, {"s", 1000}, {"min", 60000}, {"h", 3600000}, {"d", 86400000},
 }
 
-var memoryUnits = []struct {
-	name  string
-	bytes float64
-}{
+var memoryUnits = []unitSpec{
 	{"B", 1}, {"kB", 1 << 10}, {"MB", 1 << 20}, {"GB", 1 << 30}, {"TB", 1 << 40},
+}
+
+func (u Unit) specs() (list []unitSpec, fold bool) {
+	if u.isTime() {
+		return timeUnits, false
+	}
+	if u.isMemory() {
+		return memoryUnits, true
+	}
+	return nil, false
 }
 
 func (u Unit) baseScale() float64 {
@@ -200,21 +206,12 @@ func (s *Setting) parseInt(raw, text string) (int64, error) {
 		return 0, invalidValue(s, raw, unitHint(s.Unit))
 	}
 	if unit != "" {
+		specs, fold := s.Unit.specs()
 		scale, ok := 0.0, false
-		switch {
-		case s.Unit.isTime():
-			for _, tu := range timeUnits {
-				if unit == tu.name {
-					scale, ok = tu.ms/s.Unit.baseScale(), true
-					break
-				}
-			}
-		case s.Unit.isMemory():
-			for _, mu := range memoryUnits {
-				if strings.EqualFold(unit, mu.name) {
-					scale, ok = mu.bytes/s.Unit.baseScale(), true
-					break
-				}
+		for _, spec := range specs {
+			if unit == spec.name || fold && strings.EqualFold(unit, spec.name) {
+				scale, ok = spec.scale/s.Unit.baseScale(), true
+				break
 			}
 		}
 		if !ok {
@@ -248,22 +245,12 @@ func (s *Setting) FormatInt(n int64) string {
 		return strconv.FormatInt(n, 10)
 	}
 	base := s.Unit.baseScale()
-	switch {
-	case s.Unit.isTime():
-		ms := float64(n) * base
-		for i := len(timeUnits) - 1; i >= 1; i-- {
-			tu := timeUnits[i]
-			if tu.ms >= base && math.Mod(ms, tu.ms) == 0 {
-				return strconv.FormatFloat(ms/tu.ms, 'f', -1, 64) + tu.name
-			}
-		}
-	case s.Unit.isMemory():
-		b := float64(n) * base
-		for i := len(memoryUnits) - 1; i >= 0; i-- {
-			mu := memoryUnits[i]
-			if mu.bytes >= base && math.Mod(b, mu.bytes) == 0 {
-				return strconv.FormatFloat(b/mu.bytes, 'f', -1, 64) + mu.name
-			}
+	val := float64(n) * base
+	specs, _ := s.Unit.specs()
+	for i := len(specs) - 1; i >= 0; i-- {
+		spec := specs[i]
+		if spec.scale >= base && math.Mod(val, spec.scale) == 0 {
+			return strconv.FormatFloat(val/spec.scale, 'f', -1, 64) + spec.name
 		}
 	}
 	return strconv.FormatInt(n, 10) + s.Unit.String()

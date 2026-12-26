@@ -31,15 +31,20 @@ func (s *CopyRowScratch) Reset() {
 	s.Arena = s.Arena[:0]
 }
 
-// IsCopyTerminator reports whether line is the PostgreSQL COPY FROM stdin
-// end-of-data marker `\.` (with optional trailing `\n` or `\r\n`).
-func IsCopyTerminator(line []byte) bool {
+func trimCRLF(line []byte) []byte {
 	if len(line) > 0 && line[len(line)-1] == '\n' {
 		line = line[:len(line)-1]
 	}
 	if len(line) > 0 && line[len(line)-1] == '\r' {
 		line = line[:len(line)-1]
 	}
+	return line
+}
+
+// IsCopyTerminator reports whether line is the PostgreSQL COPY FROM stdin
+// end-of-data marker `\.` (with optional trailing `\n` or `\r\n`).
+func IsCopyTerminator(line []byte) bool {
+	line = trimCRLF(line)
 	return len(line) == 2 && line[0] == '\\' && line[1] == '.'
 }
 
@@ -55,12 +60,7 @@ func DecodeCopyRow(line []byte, dst *CopyRowScratch) error {
 	if dst == nil {
 		return errors.New("pgdump: nil CopyRowScratch")
 	}
-	if len(line) > 0 && line[len(line)-1] == '\n' {
-		line = line[:len(line)-1]
-	}
-	if len(line) > 0 && line[len(line)-1] == '\r' {
-		line = line[:len(line)-1]
-	}
+	line = trimCRLF(line)
 
 	// Unescaping never expands a field beyond its raw byte length. Pre-sizing
 	// Arena to len(line) once prevents any mid-row reallocation that would
@@ -208,9 +208,7 @@ func AppendPGArrayToJSON(dst, src []byte) ([]byte, error) {
 			dst = append(dst, ',')
 		}
 		first = false
-		for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == '\r' || inner[i] == '\n') {
-			i++
-		}
+		i = skipArrayWS(inner, i)
 		if i >= len(inner) {
 			return dst[:start], fmt.Errorf("pgdump: trailing comma in PostgreSQL array literal")
 		}
@@ -252,17 +250,9 @@ func AppendPGArrayToJSON(dst, src []byte) ([]byte, error) {
 			if err != nil {
 				return dst[:start], err
 			}
-			for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == '\r' || inner[i] == '\n') {
-				i++
-			}
-			if i < len(inner) {
-				if inner[i] != ',' {
-					return dst[:start], fmt.Errorf("pgdump: expected ',' after nested array element")
-				}
-				i++
-				if i == len(inner) {
-					return dst[:start], fmt.Errorf("pgdump: trailing comma in PostgreSQL array literal")
-				}
+			i, err = consumeArrayComma(inner, i, "nested")
+			if err != nil {
+				return dst[:start], err
 			}
 			continue
 		}
@@ -301,17 +291,10 @@ func AppendPGArrayToJSON(dst, src []byte) ([]byte, error) {
 				return dst[:start], fmt.Errorf("pgdump: unterminated quoted element in PostgreSQL array literal")
 			}
 			dst = append(dst, '"')
-			for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t' || inner[i] == '\r' || inner[i] == '\n') {
-				i++
-			}
-			if i < len(inner) {
-				if inner[i] != ',' {
-					return dst[:start], fmt.Errorf("pgdump: expected ',' after quoted array element")
-				}
-				i++
-				if i == len(inner) {
-					return dst[:start], fmt.Errorf("pgdump: trailing comma in PostgreSQL array literal")
-				}
+			var err error
+			i, err = consumeArrayComma(inner, i, "quoted")
+			if err != nil {
+				return dst[:start], err
 			}
 			continue
 		}
@@ -364,6 +347,28 @@ func AppendPGArrayToJSON(dst, src []byte) ([]byte, error) {
 		dst = append(dst, '"')
 	}
 	return append(dst, ']'), nil
+}
+
+func skipArrayWS(b []byte, i int) int {
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+		i++
+	}
+	return i
+}
+
+func consumeArrayComma(b []byte, i int, kind string) (int, error) {
+	i = skipArrayWS(b, i)
+	if i >= len(b) {
+		return i, nil
+	}
+	if b[i] != ',' {
+		return i, fmt.Errorf("pgdump: expected ',' after %s array element", kind)
+	}
+	i++
+	if i == len(b) {
+		return i, fmt.Errorf("pgdump: trailing comma in PostgreSQL array literal")
+	}
+	return i, nil
 }
 
 func appendJSONEscapedByte(dst []byte, c byte) []byte {

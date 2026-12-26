@@ -118,7 +118,7 @@ func normalizeSQLInto(dst []byte, sql string) ([]byte, uint64) {
 		needSpace = true
 	}
 	emitPlaceholder := func() {
-		if len(b) > 0 && needSpace {
+		if len(b) > 0 && needSpace && prevKind != tokLParen {
 			b = append(b, ' ')
 		}
 		paramIdx++
@@ -165,9 +165,6 @@ func normalizeSQLInto(dst []byte, sql string) ([]byte, uint64) {
 
 		// 5. Prefixed string literals: E'...', B'...', X'...', N'...', U&'...'
 		if end, ok := scanPrefixedString(sql, i); ok {
-			if prevKind == tokLParen {
-				needSpace = false
-			}
 			emitPlaceholder()
 			i = end
 			continue
@@ -176,9 +173,6 @@ func normalizeSQLInto(dst []byte, sql string) ([]byte, uint64) {
 		// 6. Standard single-quoted string literal: 'foo''bar'
 		if c == '\'' {
 			end := scanSingleQuoted(sql, i, false)
-			if prevKind == tokLParen {
-				needSpace = false
-			}
 			emitPlaceholder()
 			i = end
 			continue
@@ -187,17 +181,11 @@ func normalizeSQLInto(dst []byte, sql string) ([]byte, uint64) {
 		// 7. Dollar-quoted string ($$...$$, $tag$...$tag$) or positional param ($1).
 		if c == '$' {
 			if end, ok := scanDollarQuoted(sql, i); ok {
-				if prevKind == tokLParen {
-					needSpace = false
-				}
 				emitPlaceholder()
 				i = end
 				continue
 			}
 			if end, ok := scanPositionalParam(sql, i); ok {
-				if prevKind == tokLParen {
-					needSpace = false
-				}
 				emitPlaceholder()
 				i = end
 				continue
@@ -206,9 +194,6 @@ func normalizeSQLInto(dst []byte, sql string) ([]byte, uint64) {
 
 		// 8. Question-mark placeholder.
 		if c == '?' {
-			if prevKind == tokLParen {
-				needSpace = false
-			}
 			emitPlaceholder()
 			i++
 			continue
@@ -217,9 +202,6 @@ func normalizeSQLInto(dst []byte, sql string) ([]byte, uint64) {
 		// 9. Signed numeric literal in value position (e.g. = -42, (-1), , +3.5).
 		if (c == '-' || c == '+') && canStartSignedNumber(prevKind, prevWord) && i+1 < n && (isASCIIDigit(sql[i+1]) || (sql[i+1] == '.' && i+2 < n && isASCIIDigit(sql[i+2]))) {
 			end := scanNumber(sql, i+1)
-			if prevKind == tokLParen {
-				needSpace = false
-			}
 			emitPlaceholder()
 			i = end
 			continue
@@ -228,9 +210,6 @@ func normalizeSQLInto(dst []byte, sql string) ([]byte, uint64) {
 		// 10. Unsigned numeric or hex literal: 0x1a, 123, 3.14, .5, 1e-5
 		if isASCIIDigit(c) || (c == '.' && i+1 < n && isASCIIDigit(sql[i+1]) && prevKind != tokIdent && prevKind != tokRParen) {
 			end := scanNumber(sql, i)
-			if prevKind == tokLParen {
-				needSpace = false
-			}
 			emitPlaceholder()
 			i = end
 			continue
@@ -244,9 +223,6 @@ func normalizeSQLInto(dst []byte, sql string) ([]byte, uint64) {
 			}
 			raw := sql[i:end]
 			if prevKind != tokDot && (equalFoldASCII(raw, "TRUE") || equalFoldASCII(raw, "FALSE")) {
-				if prevKind == tokLParen {
-					needSpace = false
-				}
 				emitPlaceholder()
 			} else {
 				if prevKind == tokDot || prevKind == tokLParen {
@@ -721,14 +697,4 @@ func isTwoCharOp(a, b byte) bool {
 		return b == '*'
 	}
 	return false
-}
-
-func truncateUTF8(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
-		maxBytes--
-	}
-	return s[:maxBytes]
 }

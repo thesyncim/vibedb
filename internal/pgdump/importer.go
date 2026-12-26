@@ -338,7 +338,7 @@ func probeDriverCopyLimits(conn *sql.Conn) (maxRows, maxBytes int) {
 // Import streams a PostgreSQL 16/17 pg_dump script (both `--schema-only`,
 // `COPY ... FROM stdin; ... \.`, and `--inserts`) directly into db in O(1)
 // streaming memory.
-func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats, error) {
+func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (stats Stats, err error) {
 	if db == nil {
 		return Stats{}, errors.New("pgdump: nil *sql.DB")
 	}
@@ -379,7 +379,10 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 	rewritesBefore, countsRewrites := probePrimaryKeyRewrites(conn)
 
 	sr := NewStreamReader(r)
-	var stats Stats
+	defer func() {
+		stats.BytesRead = sr.BytesRead()
+		stats.Duration = time.Since(start)
+	}()
 	// deferred holds bulk mode's post-data statements, in stream order, until
 	// replayDeferred runs them.
 	var deferred []string
@@ -513,8 +516,6 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 
 	for {
 		if err := ctx.Err(); err != nil {
-			stats.BytesRead = sr.BytesRead()
-			stats.Duration = time.Since(start)
 			return stats, err
 		}
 		kind, sqlBytes, copyHdr, err := sr.NextStatement()
@@ -522,8 +523,6 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			stats.BytesRead = sr.BytesRead()
-			stats.Duration = time.Since(start)
 			return stats, err
 		}
 
@@ -534,8 +533,6 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 				switch classifyDumpStatement(sqlBytes) {
 				case stmtDeferred:
 					if deferredBytes+len(sqlText) > cfg.MaxDeferredBytes {
-						stats.BytesRead = sr.BytesRead()
-						stats.Duration = time.Since(start)
 						return stats, fmt.Errorf(
 							"pgdump: bulk import: deferred post-data statements exceed %d bytes at statement %q; "+
 								"import the dump in pg_dump's own order (pre-data, data, post-data) instead",
@@ -546,8 +543,6 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 					continue
 				case stmtBarrier:
 					if err := replayDeferred(sqlText); err != nil {
-						stats.BytesRead = sr.BytesRead()
-						stats.Duration = time.Since(start)
 						return stats, err
 					}
 				}
@@ -558,23 +553,17 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 			if isInsert && !inUserTx && !cfg.ContinueOnError {
 				if insertTx != nil && (insertTxCount >= cfg.BatchSize || insertTxBytes+len(sqlBytes) > cfg.MaxBatchBytes) {
 					if err := flushInsertTx(); err != nil {
-						stats.BytesRead = sr.BytesRead()
-						stats.Duration = time.Since(start)
 						return stats, fmt.Errorf("pgdump: commit INSERT batch: %w", err)
 					}
 				}
 				if insertTx == nil {
 					insertTx, err = conn.BeginTx(ctx, nil)
 					if err != nil {
-						stats.BytesRead = sr.BytesRead()
-						stats.Duration = time.Since(start)
 						return stats, fmt.Errorf("pgdump: begin INSERT batch tx: %w", err)
 					}
 				}
 				res, execErr := insertTx.ExecContext(ctx, sqlText)
 				if execErr != nil {
-					stats.BytesRead = sr.BytesRead()
-					stats.Duration = time.Since(start)
 					return stats, fmt.Errorf("pgdump: statement #%d (%s): %w", stats.Statements+1, truncateSnippet(sqlText, 120), execErr)
 				}
 				if n, rErr := res.RowsAffected(); rErr == nil && n > 0 {
@@ -590,8 +579,6 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 			}
 
 			if err := flushInsertTx(); err != nil {
-				stats.BytesRead = sr.BytesRead()
-				stats.Duration = time.Since(start)
 				return stats, fmt.Errorf("pgdump: commit INSERT batch: %w", err)
 			}
 			if hasLeadingKeywordFold(sqlBytes, "BEGIN") || hasLeadingKeywordFold(sqlBytes, "START") {
@@ -613,8 +600,6 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 				if !inUserTx && passOver(Failure{Statement: truncateSnippet(sqlText, 120)}, execErr) {
 					continue
 				}
-				stats.BytesRead = sr.BytesRead()
-				stats.Duration = time.Since(start)
 				return stats, fmt.Errorf("pgdump: statement #%d (%s): %w", stats.Statements+1, truncateSnippet(sqlText, 120), execErr)
 			}
 			if hasLeadingKeywordFold(sqlBytes, "INSERT") && affected > 0 {
@@ -625,8 +610,6 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 
 		case ChunkCopy:
 			if err := flushInsertTx(); err != nil {
-				stats.BytesRead = sr.BytesRead()
-				stats.Duration = time.Since(start)
 				return stats, fmt.Errorf("pgdump: commit INSERT batch: %w", err)
 			}
 			var blockRows int64
@@ -649,16 +632,12 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 					var tail *copyTailError
 					if !errors.As(err, &tail) {
 						if skipErr := skipCopyBlock(sr); skipErr != nil {
-							stats.BytesRead = sr.BytesRead()
-							stats.Duration = time.Since(start)
 							return stats, fmt.Errorf("pgdump: COPY %s: skip the rest of the failed block: %w", copyHdr.Table, skipErr)
 						}
 					}
 					reportProgress(copyHdr.Table, false)
 					continue
 				}
-				stats.BytesRead = sr.BytesRead()
-				stats.Duration = time.Since(start)
 				return stats, fmt.Errorf("pgdump: COPY %s: %w", copyHdr.Table, err)
 			}
 			stats.CopyTables++
@@ -668,13 +647,9 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 	}
 
 	if err := flushInsertTx(); err != nil {
-		stats.BytesRead = sr.BytesRead()
-		stats.Duration = time.Since(start)
 		return stats, fmt.Errorf("pgdump: final INSERT batch commit: %w", err)
 	}
 	if err := replayDeferred(""); err != nil {
-		stats.BytesRead = sr.BytesRead()
-		stats.Duration = time.Since(start)
 		return stats, err
 	}
 	if countsRewrites {
@@ -686,14 +661,10 @@ func Import(ctx context.Context, db *sql.DB, r io.Reader, opts ...Option) (Stats
 		// The final durable fence: success is reported only after every table
 		// is fenced and the in-progress marker is gone.
 		if err := withBulkLoader(conn, func(l bulkLoader) error { return l.EndBulkLoad(ctx) }); err != nil {
-			stats.BytesRead = sr.BytesRead()
-			stats.Duration = time.Since(start)
 			return stats, fmt.Errorf("pgdump: finish bulk import: %w", err)
 		}
 	}
 
-	stats.BytesRead = sr.BytesRead()
-	stats.Duration = time.Since(start)
 	reportProgress("", true)
 	return stats, nil
 }
@@ -848,6 +819,18 @@ func (c *columnInfoIndex) get(name string) (sqldriver.ColumnInfo, bool) {
 	return c.infos[pos], true
 }
 
+func lookupColumnInfos(cols []string, byName *columnInfoIndex) []sqldriver.ColumnInfo {
+	infos := make([]sqldriver.ColumnInfo, len(cols))
+	for i, name := range cols {
+		if ci, ok := byName.get(name); ok {
+			infos[i] = ci
+		} else {
+			infos[i] = sqldriver.ColumnInfo{Path: "/" + name, Types: sqlast.TypeAny}
+		}
+	}
+	return infos
+}
+
 func resolveCopyTableColumns(
 	ctx context.Context,
 	conn *sql.Conn,
@@ -897,15 +880,7 @@ func resolveCopyTableColumns(
 				cols = append(cols, strings.TrimPrefix(c.Path, "/"))
 			}
 		}
-		infos := make([]sqldriver.ColumnInfo, len(cols))
-		for i, name := range cols {
-			if ci, ok := byName.get(name); ok {
-				infos[i] = ci
-			} else {
-				infos[i] = sqldriver.ColumnInfo{Path: "/" + name, Types: sqlast.TypeAny}
-			}
-		}
-		return cols, infos, nil
+		return cols, lookupColumnInfos(cols, &byName), nil
 	}
 
 	// Fallback for generic database/sql drivers via information_schema.columns.
@@ -942,15 +917,7 @@ func resolveCopyTableColumns(
 	if len(cols) == 0 {
 		cols = declared
 	}
-	infos := make([]sqldriver.ColumnInfo, len(cols))
-	for i, name := range cols {
-		if ci, ok := byName.get(name); ok {
-			infos[i] = ci
-		} else {
-			infos[i] = sqldriver.ColumnInfo{Path: "/" + name, Types: sqlast.TypeAny}
-		}
-	}
-	return cols, infos, nil
+	return cols, lookupColumnInfos(cols, &byName), nil
 }
 
 func inferJSONTypeFromInfoSchema(dataType string) sqlast.JSONType {

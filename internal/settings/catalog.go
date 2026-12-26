@@ -90,6 +90,8 @@ func (t Target) source() Source {
 	return SourceGlobal
 }
 
+func compareEntry(a, b Entry) int { return strings.Compare(a.Name, b.Name) }
+
 func setEntry(list []Entry, name, value string) ([]Entry, bool) {
 	for i := range list {
 		if list[i].Name == name {
@@ -101,7 +103,7 @@ func setEntry(list []Entry, name, value string) ([]Entry, bool) {
 		}
 	}
 	list = append(list, Entry{Name: name, Value: value})
-	slices.SortFunc(list, func(a, b Entry) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(list, compareEntry)
 	return list, true
 }
 
@@ -217,9 +219,9 @@ func (c *Catalog) Normalize() {
 	if len(c.System) == 0 {
 		c.System = nil
 	}
-	slices.SortFunc(c.System, func(a, b Entry) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(c.System, compareEntry)
 	for i := range c.DBRole {
-		slices.SortFunc(c.DBRole[i].Config, func(a, b Entry) int { return strings.Compare(a.Name, b.Name) })
+		slices.SortFunc(c.DBRole[i].Config, compareEntry)
 	}
 	c.normalizeRows()
 }
@@ -343,7 +345,7 @@ func CheckAlter(t Target, name, raw string, reset, superuser bool) (string, stri
 		if reset {
 			return canonical, "", nil
 		}
-		return canonical, strings.TrimSpace(trimQuotes(raw)), nil
+		return canonical, trimQuotes(raw), nil
 	}
 	switch {
 	case s.Context == ContextInternal || s.Context == ContextPostmaster && t.Kind != TargetSystem:
