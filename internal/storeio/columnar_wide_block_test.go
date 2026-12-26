@@ -318,3 +318,89 @@ func TestColumnarWideSkipSoundnessEdgeCases(t *testing.T) {
 		t.Fatal("expected value > truncated max prefix to skip")
 	}
 }
+
+func TestColumnarWideSkipMetaOmitsOversizedVTT1PreservesMinMax(t *testing.T) {
+	const rows = 20_000
+	var wb columnbatch.WideBatch
+	wb.ResetSchema(
+		columnbatch.ColSpec{Name: "service", Type: columnbatch.TypeBytes},
+		columnbatch.ColSpec{Name: "trace_id", Type: columnbatch.TypeBytes},
+		columnbatch.ColSpec{Name: "body", Type: columnbatch.TypeBytes},
+	)
+	wb.Rows = rows
+	nw := columnbatch.NullWords(rows)
+	for i := range wb.Cols {
+		wb.Cols[i].Rows = rows
+		wb.Cols[i].Nulls = make([]uint64, nw)
+		wb.Cols[i].Refs = make([]uint64, rows)
+	}
+	services := []string{"auth", "billing", "catalog", "gateway"}
+	for r := 0; r < rows; r++ {
+		sv := services[r%len(services)]
+		off0 := len(wb.Cols[0].Arena)
+		wb.Cols[0].Arena = append(wb.Cols[0].Arena, sv...)
+		wb.Cols[0].Refs[r] = columnbatch.PackRef(off0, len(sv))
+
+		tr := fmt.Sprintf("tr-%012x", r+1)
+		off1 := len(wb.Cols[1].Arena)
+		wb.Cols[1].Arena = append(wb.Cols[1].Arena, tr...)
+		wb.Cols[1].Refs[r] = columnbatch.PackRef(off1, len(tr))
+
+		var body string
+		if r == 12345 {
+			body = "fatal upstream_timeout shard-07"
+		} else {
+			body = fmt.Sprintf("request completed ok status=%d path=/api/v1/items/%d", 200+(r%3)*100, r%16)
+		}
+		off2 := len(wb.Cols[2].Arena)
+		wb.Cols[2].Arena = append(wb.Cols[2].Arena, body...)
+		wb.Cols[2].Refs[r] = columnbatch.PackRef(off2, len(body))
+	}
+
+	var builder ColumnarWideLeafBuilder
+	skipRaw, err := BuildColumnarWideSkipMetaInto(nil, &wb, []int{0, 1, 2}, &builder)
+	if err != nil {
+		t.Fatalf("BuildColumnarWideSkipMetaInto: %v", err)
+	}
+	if len(skipRaw) > ColumnarWideSkipMaxTotalBytes {
+		t.Fatalf("skipMeta len=%d exceeds budget %d", len(skipRaw), ColumnarWideSkipMaxTotalBytes)
+	}
+	sm, err := OpenWideBlockSkipView(skipRaw, 3)
+	if err != nil {
+		t.Fatalf("OpenWideBlockSkipView: %v", err)
+	}
+	if !sm.HasVTT1(0) {
+		t.Fatal("expected low-cardinality service column to keep VTT1")
+	}
+	if sm.HasVTT1(1) {
+		t.Fatal("expected high-cardinality trace_id column to omit oversized VTT1")
+	}
+	if !sm.HasVTT1(2) {
+		t.Fatal("expected templated body column to keep VTT1")
+	}
+	// Min/max bounds on trace_id must still be intact and skip disjoint values.
+	if !sm.CanSkipBytesEq(1, []byte("tr-000000000000")) {
+		t.Fatal("expected trace_id min/max to skip value below min")
+	}
+	if !sm.CanSkipBytesEq(1, []byte("tr-ffffffffffff")) {
+		t.Fatal("expected trace_id min/max to skip value above max")
+	}
+	if sm.CanSkipBytesEq(1, []byte("tr-000000000100")) {
+		t.Fatal("must not skip trace_id inside [min, max]")
+	}
+	// Stripping VTT1 removes all filters while preserving min/max bounds.
+	stripped, err := StripColumnarWideSkipVTT1Into(nil, skipRaw, 3)
+	if err != nil {
+		t.Fatalf("StripColumnarWideSkipVTT1Into: %v", err)
+	}
+	sm2, err := OpenWideBlockSkipView(stripped, 3)
+	if err != nil {
+		t.Fatalf("OpenWideBlockSkipView(stripped): %v", err)
+	}
+	if sm2.HasVTT1(0) || sm2.HasVTT1(1) || sm2.HasVTT1(2) {
+		t.Fatal("expected stripped skip trailer to contain zero VTT1 filters")
+	}
+	if !sm2.CanSkipBytesEq(1, []byte("tr-ffffffffffff")) || !sm2.CanSkipBytesEq(0, []byte("zzz")) {
+		t.Fatal("expected stripped skip trailer to preserve min/max bounds")
+	}
+}

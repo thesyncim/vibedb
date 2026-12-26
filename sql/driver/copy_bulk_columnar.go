@@ -411,19 +411,31 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 
 // --- Direct-to-Wide-Columnar Streaming COPY FROM -----------------------------
 
+// widePendingFlushBytes caps buffered pre-encoded wide blocks per partition
+// before flushing directly to disk via AppendColumnarWideBlocks so huge
+// streaming COPY loads stay bounded in RAM.
+const widePendingFlushBytes = 64 << 20
+
 type widePartitionBuf struct {
-	tableName   string
-	table       *table
-	wb          columnbatch.WideBatch
-	keys        [][]byte
-	keySpans    []wideKeySpan
-	keyArena    []byte
-	prevKey     []byte
-	strictlyAsc bool
-	seenKeys    map[string]struct{}
-	hadExisting bool
-	flushCount  int
-	needsSeal   bool
+	tableName           string
+	table               *table
+	wb                  columnbatch.WideBatch
+	keys                [][]byte
+	keySpans            []wideKeySpan
+	keyArena            []byte
+	prevKey             []byte
+	strictlyAsc         bool
+	seenKeys            map[string]struct{}
+	hadExisting         bool
+	flushCount          int
+	needsSeal           bool
+	pendingBlocks       []durable.PreparedWideBlock
+	pendingBytes        int
+	rowsFlushed         uint64
+	flushedToDisk       bool
+	wideNeedDupChk      bool
+	wideBuilder         storeio.ColumnarWideLeafBuilder
+	pendingConflictKeys [][]byte
 }
 
 type wideKeySpan struct {
@@ -768,7 +780,7 @@ func (w *wideColumnarCopyWriter) encodePK(pb *widePartitionBuf, cols []CopyColum
 
 func (pb *widePartitionBuf) checkAndRecordKey(kStart, kEnd uint32) error {
 	curKey := pb.keyArena[kStart:kEnd]
-	if pb.flushCount == 0 && pb.strictlyAsc && pb.wb.Rows > 0 {
+	if pb.strictlyAsc && len(pb.prevKey) > 0 {
 		cmp := bytes.Compare(pb.prevKey, curKey)
 		if cmp == 0 {
 			return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(curKey))
@@ -781,12 +793,15 @@ func (pb *widePartitionBuf) checkAndRecordKey(kStart, kEnd uint32) error {
 			for _, sp := range pb.keySpans {
 				pb.seenKeys[string(pb.keyArena[sp.start:sp.end])] = struct{}{}
 			}
+			if pb.flushCount > 0 {
+				pb.wideNeedDupChk = true
+			}
 			if _, dup := pb.seenKeys[string(curKey)]; dup {
 				return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(curKey))
 			}
 			pb.seenKeys[string(curKey)] = struct{}{}
 		}
-	} else if pb.flushCount > 0 || !pb.strictlyAsc {
+	} else if !pb.strictlyAsc {
 		if pb.seenKeys == nil {
 			pb.seenKeys = make(map[string]struct{}, max(pb.wb.Rows*2, 1024))
 		}
@@ -949,6 +964,13 @@ func (pb *widePartitionBuf) resetBatch() {
 	pb.prevKey = pb.prevKey[:0]
 }
 
+func (pb *widePartitionBuf) resetBatchKeepPrev() {
+	pb.wb.Reset()
+	pb.keySpans = pb.keySpans[:0]
+	pb.keys = pb.keys[:0]
+	pb.keyArena = pb.keyArena[:0]
+}
+
 // checkExistingPKDup verifies that no PK value in pb.wb.Cols[w.pkPhysIdx]
 // already exists in tbl.collection (works for both legacy VCSB leaves AND wide
 // VCSB blocks whose physical keyBlock was cluster-rekeyed).
@@ -1087,15 +1109,111 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 	return scanErr
 }
 
+// checkPendingBlocksPKDup verifies that no PK value in pb.wb.Cols[w.pkPhysIdx]
+// already exists in any in-memory pre-encoded block in pb.pendingBlocks.
+func (w *wideColumnarCopyWriter) checkPendingBlocksPKDup(pb *widePartitionBuf) error {
+	if len(pb.pendingBlocks) == 0 || pb.wb.Rows == 0 {
+		return nil
+	}
+	pkCol := &pb.wb.Cols[w.pkPhysIdx]
+	var (
+		i64Set  map[int64]struct{}
+		strSet  map[string]struct{}
+		decodeB = columnbatch.GetBatch()
+		pkCols  = []int{w.pkPhysIdx}
+	)
+	defer columnbatch.PutBatch(decodeB)
+
+	switch w.pkType {
+	case columnbatch.TypeInt64:
+		i64Set = make(map[int64]struct{}, pb.wb.Rows)
+		for r := 0; r < pb.wb.Rows; r++ {
+			if !pkCol.IsNull(r) {
+				i64Set[pkCol.I64[r]] = struct{}{}
+			}
+		}
+	case columnbatch.TypeBytes:
+		strSet = make(map[string]struct{}, pb.wb.Rows)
+		for r := 0; r < pb.wb.Rows; r++ {
+			if !pkCol.IsNull(r) {
+				strSet[string(pkCol.Bytes(r))] = struct{}{}
+			}
+		}
+	default:
+		// Non-int/bytes PKs fall back to seenKeys map which tracks every key.
+		return nil
+	}
+	for bi := range pb.pendingBlocks {
+		blk := &pb.pendingBlocks[bi]
+		stripe := blk.Stripe()
+		rows := blk.Rows()
+		for start := 0; start < rows; start += columnbatch.MaxBatchRows {
+			cr := min(columnbatch.MaxBatchRows, rows-start)
+			if err := columnbatch.DecodeWideStripeChunkInto(decodeB, stripe, start, cr, pkCols); err != nil {
+				return err
+			}
+			col := &decodeB.Cols[0]
+			for r := 0; r < cr; r++ {
+				if col.IsNull(r) {
+					continue
+				}
+				if w.pkType == columnbatch.TypeInt64 {
+					val := col.I64[r]
+					if _, dup := i64Set[val]; dup {
+						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, strconv.FormatInt(val, 10))
+					}
+				} else {
+					val := string(col.Bytes(r))
+					if _, dup := strSet[val]; dup {
+						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, val)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // flushPartitionLocked writes pb's accumulated WideBatch to pb.table.
 // Caller holds w.db.mu.Lock().
 func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, finalSeal bool) error {
 	if pb.wb.Rows == 0 {
-		if finalSeal && pb.needsSeal && pb.table != nil && pb.table.collection != nil {
-			if _, err := pb.table.collection.SealWideColumnar(w.clusterByCols, w.skipTextCols); err != nil {
-				return err
+		if finalSeal {
+			if len(pb.pendingBlocks) > 0 {
+				tbl := w.db.tables[pb.tableName]
+				if tbl == nil {
+					return fmt.Errorf("%w: %q", ErrTableNotFound, pb.tableName)
+				}
+				if tbl.collection == nil {
+					if _, err := w.db.materializeLocked(pb.tableName, nil); err != nil {
+						return err
+					}
+					tbl = w.db.tables[pb.tableName]
+					pb.table = tbl
+				}
+				var err error
+				if pb.flushedToDisk {
+					err = tbl.collection.AppendColumnarWideBlocks(pb.pendingBlocks)
+				} else {
+					err = tbl.collection.PutColumnarWideBlocks(pb.pendingBlocks)
+				}
+				if err != nil {
+					return err
+				}
+				if !tbl.conflicts.recordWriteIfNoActive() && len(pb.pendingConflictKeys) > 0 {
+					tbl.conflicts.recordBinary(rawBinaryKeys(pb.pendingConflictKeys))
+				}
+				pb.pendingConflictKeys = nil
+				pb.pendingBlocks = nil
+				pb.pendingBytes = 0
+				pb.flushedToDisk = true
 			}
-			pb.needsSeal = false
+			if pb.needsSeal && pb.table != nil && pb.table.collection != nil {
+				if _, err := pb.table.collection.SealWideColumnar(w.clusterByCols, w.skipTextCols); err != nil {
+					return err
+				}
+				pb.needsSeal = false
+			}
 		}
 		return nil
 	}
@@ -1111,31 +1229,72 @@ func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, fina
 		tbl = w.db.tables[pb.tableName]
 		pb.table = tbl
 	}
-	if pb.hadExisting || pb.flushCount > 0 {
+	if pb.hadExisting || pb.flushedToDisk {
 		if err := w.checkExistingPKDup(tbl, pb); err != nil {
 			return err
 		}
 	}
-
-	// Single-block fast path into an empty partition on EOF: encode ONCE into a
-	// sealed wide "VCSB" block with inline WSK1 + VTT1 skip metadata!
-	// When flushing mid-stream (finalSeal == false, i.e., >65,536 rows arriving
-	// for one partition), use PutColumnarBatches so subsequent flushes merge
-	// cleanly without hitting wide-leaf rewrite mismatch, then SealWideColumnar
-	// once at EOF.
-	if finalSeal && !pb.hadExisting && pb.flushCount == 0 {
-		if err := tbl.collection.PutColumnarWideBatch(keys, &pb.wb, w.clusterByCols, w.skipTextCols); err != nil {
+	if pb.wideNeedDupChk && len(pb.pendingBlocks) > 0 {
+		if err := w.checkPendingBlocksPKDup(pb); err != nil {
 			return err
 		}
-		if !tbl.conflicts.recordWriteIfNoActive() {
-			tbl.conflicts.recordBinary(rawBinaryKeys(keys))
+	}
+
+	// Direct-to-wide fast path for empty partitions (both single-block AND
+	// multi-block >65,536 rows!): encode each <=65,536-row buffer ONCE into a
+	// sealed wide "VCSB" block with monotonically increasing physical keys —
+	// zero tiny 4,096-row leaves, zero re-read, zero re-encode, and ONE COW
+	// root swap + fsync per partition on commit (or per 64 MiB RAM cap).
+	if !pb.hadExisting && !pb.needsSeal {
+		blockBase := uint64(1) + pb.rowsFlushed
+		prepared, err := durable.PrepareColumnarWideBlock(
+			keys, &pb.wb, w.clusterByCols, w.skipTextCols, blockBase, &pb.wideBuilder,
+		)
+		if err != nil {
+			return err
 		}
+		pb.rowsFlushed += uint64(prepared.Rows())
+		pb.pendingBlocks = append(pb.pendingBlocks, prepared)
+		pb.pendingBytes += prepared.ApproxBytes()
 		pb.flushCount++
-		pb.resetBatch()
+
+		commitNow := finalSeal || pb.pendingBytes >= widePendingFlushBytes
+		if commitNow {
+			if pb.flushedToDisk {
+				err = tbl.collection.AppendColumnarWideBlocks(pb.pendingBlocks)
+			} else {
+				err = tbl.collection.PutColumnarWideBlocks(pb.pendingBlocks)
+			}
+			if err != nil {
+				return err
+			}
+			if !tbl.conflicts.recordWriteIfNoActive() {
+				if len(pb.pendingConflictKeys) > 0 {
+					tbl.conflicts.recordBinary(rawBinaryKeys(pb.pendingConflictKeys))
+				}
+				tbl.conflicts.recordBinary(rawBinaryKeys(keys))
+			}
+			pb.pendingConflictKeys = nil
+			pb.pendingBlocks = nil
+			pb.pendingBytes = 0
+			pb.flushedToDisk = true
+		} else if !tbl.conflicts.recordWriteIfNoActive() {
+			for _, k := range keys {
+				pb.pendingConflictKeys = append(pb.pendingConflictKeys, bytes.Clone(k))
+			}
+		}
+
+		// Preserve prevKey across mid-stream flushes while strictly ascending so
+		// monotonic PK streams never allocate a seenKeys hash map.
+		if !finalSeal && pb.strictlyAsc {
+			pb.resetBatchKeepPrev()
+		} else {
+			pb.resetBatch()
+		}
 		return nil
 	}
 
-	// Multi-block or non-empty partition: append via PutColumnarBatches (preserves
+	// Non-empty existing partition: append via PutColumnarBatches (preserves
 	// all existing rows) and seal into clustered wide "VCSB" blocks on final EOF.
 	numBatches := (pb.wb.Rows + columnbatch.MaxBatchRows - 1) / columnbatch.MaxBatchRows
 	batches := make([]*columnbatch.Batch, 0, numBatches)
@@ -1204,18 +1363,24 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 	}
 	w.db = db
 	// Preflight duplicate checks across all buffered partitions against disk
-	// before publishing any final buffer so errors fail closed cleanly.
+	// and pending in-memory blocks before publishing any final buffer so errors
+	// fail closed cleanly.
 	for _, name := range w.bufOrder {
 		pb := w.buffers[name]
 		if pb.wb.Rows == 0 {
 			continue
 		}
-		if pb.hadExisting || pb.flushCount > 0 {
+		if pb.hadExisting || pb.flushedToDisk {
 			tbl := db.tables[pb.tableName]
 			if tbl != nil && tbl.collection != nil {
 				if err := w.checkExistingPKDup(tbl, pb); err != nil {
 					return err
 				}
+			}
+		}
+		if pb.wideNeedDupChk && len(pb.pendingBlocks) > 0 {
+			if err := w.checkPendingBlocksPKDup(pb); err != nil {
+				return err
 			}
 		}
 	}
@@ -1238,6 +1403,10 @@ func (w *wideColumnarCopyWriter) discard() {
 	for _, pb := range w.buffers {
 		pb.resetBatch()
 		pb.seenKeys = nil
+		pb.pendingBlocks = nil
+		pb.pendingBytes = 0
+		pb.pendingConflictKeys = nil
+		pb.wideBuilder.Reset()
 	}
 	w.buffers = nil
 	w.bufOrder = nil
