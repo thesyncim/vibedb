@@ -102,9 +102,7 @@ func BenchmarkSota6FKPlanUniqueCheck1Row(b *testing.B) {
 			Indexes: []indexMeta{{Name: "u_code", Paths: []string{"/code"}, Unique: true}},
 		},
 	}
-	p.edits["u"] = map[string]*fkPlannedEdit{
-		"1": {newDoc: []byte(`{"id":1,"code":"abc"}`)},
-	}
+	p.recordEdit("u", "1", nil, []byte(`{"id":1,"code":"abc"}`), false, false)
 	b.ReportAllocs()
 	for b.Loop() {
 		if err := p.validateUniqueOverlay(tbl); err != nil {
@@ -122,12 +120,10 @@ func BenchmarkSota6FKPlanUniqueCheck4Rows(b *testing.B) {
 			Indexes: []indexMeta{{Name: "u_code", Paths: []string{"/code"}, Unique: true}},
 		},
 	}
-	p.edits["u"] = map[string]*fkPlannedEdit{
-		"1": {newDoc: []byte(`{"id":1,"code":"a"}`)},
-		"2": {newDoc: []byte(`{"id":2,"code":"b"}`)},
-		"3": {newDoc: []byte(`{"id":3,"code":"c"}`)},
-		"4": {newDoc: []byte(`{"id":4,"code":"d"}`)},
-	}
+	p.recordEdit("u", "1", nil, []byte(`{"id":1,"code":"a"}`), false, false)
+	p.recordEdit("u", "2", nil, []byte(`{"id":2,"code":"b"}`), false, false)
+	p.recordEdit("u", "3", nil, []byte(`{"id":3,"code":"c"}`), false, false)
+	p.recordEdit("u", "4", nil, []byte(`{"id":4,"code":"d"}`), false, false)
 	b.ReportAllocs()
 	for b.Loop() {
 		if err := p.validateUniqueOverlay(tbl); err != nil {

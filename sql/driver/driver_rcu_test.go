@@ -135,7 +135,7 @@ func BenchmarkDriverRCURegistriesParallel(b *testing.B) {
 			for pb.Next() {
 				iters++
 				rr.mu.RLock()
-				sink += len(rr.byTable["orders"])
+				sink += len(rr.tableEntriesLocked("orders"))
 				rr.mu.RUnlock()
 			}
 			if iters > 0 && sink == 0 {
@@ -167,7 +167,7 @@ func BenchmarkDriverRCURegistriesParallel(b *testing.B) {
 			for pb.Next() {
 				iters++
 				hr.mu.RLock()
-				sink += len(hr.byTable["docs"])
+				sink += len(hr.tableEntriesLocked("docs"))
 				hr.mu.RUnlock()
 			}
 			if iters > 0 && sink == 0 {
@@ -199,7 +199,7 @@ func BenchmarkDriverRCURegistriesParallel(b *testing.B) {
 			for pb.Next() {
 				iters++
 				pr.mu.RLock()
-				sink += len(pr.byTable["posts"])
+				sink += len(pr.tableEntriesLocked("posts"))
 				pr.mu.RUnlock()
 			}
 			if iters > 0 && sink == 0 {

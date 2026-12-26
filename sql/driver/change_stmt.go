@@ -323,9 +323,10 @@ func (k *changedForeignKeys) keep(b []byte) []byte {
 
 // record tells plan about a change, which a transaction already holds.
 func (k *changedForeignKeys) record(plan *fkMutationPlan, key string, old, doc []byte) {
-	plan.recordEdit(k.table, key, old, doc, doc == nil, old != nil)
 	if k.t != nil {
-		plan.edits[k.table][key].stored = true
+		plan.recordStoredEdit(k.table, key, old, doc, doc == nil, old != nil)
+	} else {
+		plan.recordEdit(k.table, key, old, doc, doc == nil, old != nil)
 	}
 }
 

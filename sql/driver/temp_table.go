@@ -1166,27 +1166,35 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 
 	var createdSeqs map[string]*localSequence
 	if schemaMetaVal != nil {
-		defaultByPath := make(map[string]string)
-		identityByPath := make(map[string]string)
-		identitySeqByPath := make(map[string]string)
-		generatedByPath := make(map[string]string)
-		exactNumericByPath := make(map[string]bool)
-		sqlTypeByPath := make(map[string]string)
+		type tempColAttr struct {
+			path         string
+			defaultSQL   string
+			identity     string
+			identitySeq  string
+			generatedSQL string
+			sqlType      string
+			exactNumeric bool
+		}
+		var attrBuf [16]tempColAttr
+		attrs := attrBuf[:0]
+		if len(ct.Columns) > len(attrBuf) {
+			attrs = make([]tempColAttr, 0, len(ct.Columns))
+		}
+		var pathBuf [64]byte
 		for _, col := range ct.Columns {
 			if col.Path != nil {
-				colPath := string(col.Path.AppendPointer(nil))
+				colPath := string(col.Path.AppendPointer(pathBuf[:0]))
 				colName := strings.TrimPrefix(colPath, "/")
+				attr := tempColAttr{
+					path:         colPath,
+					exactNumeric: col.ExactNumeric,
+					sqlType:      col.SQLType,
+				}
 				if col.HasDefault && col.DefaultSQL != "" {
-					defaultByPath[colPath] = col.DefaultSQL
+					attr.defaultSQL = col.DefaultSQL
 				}
 				if col.HasGenerated && col.GeneratedSQL != "" {
-					generatedByPath[colPath] = col.GeneratedSQL
-				}
-				if col.ExactNumeric {
-					exactNumericByPath[colPath] = true
-				}
-				if col.SQLType != "" {
-					sqlTypeByPath[colPath] = col.SQLType
+					attr.generatedSQL = col.GeneratedSQL
 				}
 				if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
 					if createdSeqs == nil {
@@ -1198,39 +1206,64 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 						return nil, err
 					}
 					createdSeqs[seqName] = newLocalSequence(seqName, state)
-					identitySeqByPath[colPath] = seqName
+					attr.identitySeq = seqName
 					if col.Serial != sqlast.SerialNone {
-						defaultByPath[colPath] = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
+						attr.defaultSQL = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
 					} else if col.Identity == sqlast.IdentityAlways {
-						identityByPath[colPath] = "always"
+						attr.identity = "always"
 					} else if col.Identity == sqlast.IdentityByDefault {
-						identityByPath[colPath] = "by_default"
+						attr.identity = "by_default"
 					}
 				}
+				attrs = append(attrs, attr)
 			}
 			if col.CheckSQL != "" {
 				addCheck(col.CheckName, col.CheckSQL)
 			}
 		}
+		var attrIdx bytemap.Table[uint32]
+		if len(attrs) > 16 {
+			attrIdx.Reserve(len(attrs))
+			for i := range attrs {
+				attrIdx.PutString(attrs[i].path, uint32(i))
+			}
+		}
 		for i := range schemaMetaVal.Fields {
-			p := schemaMetaVal.Fields[i].Path
-			if defSQL, ok := defaultByPath[p]; ok {
-				schemaMetaVal.Fields[i].DefaultSQL = defSQL
+			f := &schemaMetaVal.Fields[i]
+			pos := -1
+			if attrIdx.Len() > 0 {
+				if v, ok := attrIdx.GetString(f.Path); ok {
+					pos = int(v)
+				}
+			} else {
+				for j := range attrs {
+					if attrs[j].path == f.Path {
+						pos = j
+						break
+					}
+				}
 			}
-			if idKind, ok := identityByPath[p]; ok {
-				schemaMetaVal.Fields[i].Identity = idKind
+			if pos < 0 {
+				continue
 			}
-			if idSeq, ok := identitySeqByPath[p]; ok {
-				schemaMetaVal.Fields[i].IdentitySequence = idSeq
+			a := &attrs[pos]
+			if a.defaultSQL != "" {
+				f.DefaultSQL = a.defaultSQL
 			}
-			if genSQL, ok := generatedByPath[p]; ok {
-				schemaMetaVal.Fields[i].GeneratedExpr = genSQL
+			if a.identity != "" {
+				f.Identity = a.identity
 			}
-			if exactNumericByPath[p] {
-				schemaMetaVal.Fields[i].ExactNumeric = true
+			if a.identitySeq != "" {
+				f.IdentitySequence = a.identitySeq
 			}
-			if st, ok := sqlTypeByPath[p]; ok {
-				schemaMetaVal.Fields[i].SQLType = st
+			if a.generatedSQL != "" {
+				f.GeneratedExpr = a.generatedSQL
+			}
+			if a.exactNumeric {
+				f.ExactNumeric = true
+			}
+			if a.sqlType != "" {
+				f.SQLType = a.sqlType
 			}
 		}
 	} else {

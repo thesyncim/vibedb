@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -255,7 +254,11 @@ func (p *fkMutationPlan) validateMemoryRows(ctx context.Context) error {
 	if err := p.validateAllFinalOutgoingFKs(ctx); err != nil {
 		return err
 	}
-	for _, name := range p.dirtyTables {
+	for i := range p.tables {
+		if len(p.tables[i].edits) == 0 {
+			continue
+		}
+		name := p.tables[i].name
 		t := p.memory.tables[name]
 		if !tableHasUniqueIndexes(p.db.tables[name]) {
 			continue
@@ -270,10 +273,15 @@ func (p *fkMutationPlan) publishMemoryRows() {
 	// The fallback for dependent effects starts a transaction between
 	// planning and publication. Recheck here before touching page bytes.
 	private := p.privatePoint && !p.memory.inTx
-	for _, name := range p.dirtyTables {
-		t := p.memory.tables[name]
-		for _, key := range p.editOrder[name] {
-			ed := p.edits[name][key]
+	for ti := range p.tables {
+		tp := &p.tables[ti]
+		if len(tp.edits) == 0 {
+			continue
+		}
+		t := p.memory.tables[tp.name]
+		for ei := range tp.edits {
+			key := tp.KeyString(ei)
+			ed := &tp.edits[ei]
 			if ed.remove {
 				for i := range t.fks {
 					t.fks[i].unlink(key)
@@ -308,13 +316,13 @@ func (p *fkMutationPlan) memoryChildren(ctx context.Context, name string, fk for
 				if existsOnly {
 					return nil, errFKMatch
 				}
-				p.scratch.children = append(p.scratch.children, fkMatchedRow{key: key, doc: t.rows.get(key)})
+				p.scratch.children = p.appendMatchRow(p.scratch.children, byteview.Bytes(key), t.rows.get(key))
 			}
 		}
 		matched := p.scratch.children[start:len(p.scratch.children):len(p.scratch.children)]
 		if len(matched) > 1 {
 			slices.SortFunc(matched, func(a, b fkMatchedRow) int {
-				return strings.Compare(a.key, b.key)
+				return bytes.Compare(p.matchKeyBytes(a), p.matchKeyBytes(b))
 			})
 		}
 		return matched, nil

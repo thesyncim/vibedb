@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"math/bits"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
@@ -93,17 +94,16 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 		}
 	}
 
-	var stagedKeys map[string]int
+	var stagedKeys bytemap.Table[int]
 	if len(scope.staged) > 8 {
-		stagedKeys = make(map[string]int, len(scope.staged))
+		stagedKeys.Reserve(len(scope.staged))
 		for i := range scope.staged {
-			stagedKeys[scope.staged[i].key] = i
+			stagedKeys.PutString(scope.staged[i].key, i)
 		}
 	}
 	lookupStaged := func(key string) (int, bool) {
-		if stagedKeys != nil {
-			i, ok := stagedKeys[key]
-			return i, ok
+		if stagedKeys.Len() > 0 {
+			return stagedKeys.GetString(key)
 		}
 		for i := len(scope.staged) - 1; i >= 0; i-- {
 			if scope.staged[i].key == key {

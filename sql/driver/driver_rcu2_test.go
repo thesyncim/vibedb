@@ -215,7 +215,7 @@ func BenchmarkDriverRCU2RegistriesParallel(b *testing.B) {
 			for pb.Next() {
 				iters++
 				tr.mu.RLock()
-				sink += len(tr.byTable["docs"])
+				sink += len(tr.tableEntriesLocked("docs"))
 				tr.mu.RUnlock()
 			}
 			if iters > 0 && sink == 0 {
@@ -247,7 +247,7 @@ func BenchmarkDriverRCU2RegistriesParallel(b *testing.B) {
 			for pb.Next() {
 				iters++
 				sr.mu.RLock()
-				sink += len(sr.byTable["docs"])
+				sink += len(sr.tableEntriesLocked("docs"))
 				sr.mu.RUnlock()
 			}
 			if iters > 0 && sink == 0 {

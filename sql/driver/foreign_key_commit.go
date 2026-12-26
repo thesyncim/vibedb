@@ -7,13 +7,12 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // commitAutocommitLocked atomically commits all dirty tables in the plan.
 // Must be called with p.db.mu held for writing and p.tx == nil.
 func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
-	if len(p.dirtyTables) == 0 {
+	if !p.hasDirtyTables() {
 		return nil
 	}
 	if err := p.validateAllFinalOutgoingFKs(ctx); err != nil {
@@ -27,11 +26,13 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 
 	// Ensure all dirty tables with non-empty edits are materialized.
 	var names [8]string
-	dirty := slices.Grow(names[:0], len(p.dirtyTables))
-	for _, name := range p.dirtyTables {
-		if len(p.editOrder[name]) == 0 {
+	dirty := slices.Grow(names[:0], len(p.tables))
+	for i := range p.tables {
+		tp := &p.tables[i]
+		if len(tp.edits) == 0 {
 			continue
 		}
+		name := tp.name
 		t := p.db.tables[name]
 		if t == nil {
 			return fmt.Errorf("%w: %q", ErrTableNotFound, name)
@@ -39,8 +40,8 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 		if t.collection == nil {
 			// Check if there are any PUTs; DELETEs on an unmaterialized table are no-ops.
 			hasPut := false
-			for _, k := range p.editOrder[name] {
-				if !p.edits[name][k].remove {
+			for ei := range tp.edits {
+				if !tp.edits[ei].remove {
 					hasPut = true
 					break
 				}
@@ -75,9 +76,10 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 	for i, name := range dirty {
 		t := p.db.tables[name]
 		if collectionMutationPublished(t.collection, before[i], err) {
-			t.conflicts.recordKeys(p.editOrder[name])
-			p.db.hnswOnFKEditsLocked(name, t, p.editOrder[name], p.edits[name])
-			p.db.sidecarsOnFKEditsLocked(name, t, p.editOrder[name], p.edits[name])
+			tp := p.tablePlan(name)
+			t.conflicts.recordBinary(tp)
+			p.db.hnswOnFKEditsLocked(name, t, tp)
+			p.db.sidecarsOnFKEditsLocked(name, t, tp)
 		}
 	}
 	return mapDurableUniqueConstraintError(err)
@@ -91,15 +93,19 @@ type fkWrites struct {
 }
 
 func (w *fkWrites) next(name string) ([]byte, []byte, bool, bool) {
-	keys := w.plan.editOrder[name]
-	for w.index < len(keys) {
-		k := keys[w.index]
+	tp := w.plan.tablePlan(name)
+	if tp == nil {
+		w.index = 0
+		return nil, nil, false, false
+	}
+	for w.index < len(tp.edits) {
+		i := w.index
 		w.index++
-		ed := w.plan.edits[name][k]
+		ed := &tp.edits[i]
 		if ed.remove && !ed.existed {
 			continue
 		}
-		return byteview.Bytes(k), ed.newDoc, ed.remove, true
+		return tp.Key(i), ed.newDoc, ed.remove, true
 	}
 	w.index = 0
 	return nil, nil, false, false
@@ -139,7 +145,7 @@ func (p *fkMutationPlan) commitTogether(dirty []string) error {
 	members := slices.Grow(local[:0], len(dirty))
 	for _, name := range dirty {
 		c := p.db.tables[name].collection
-		members = append(members, durable.NamedTable{Name: name, Table: c, BatchDocumentsHint: min(len(p.editOrder[name]), c.MaxBatchDocuments())})
+		members = append(members, durable.NamedTable{Name: name, Table: c, BatchDocumentsHint: min(p.tableEditsLen(name), c.MaxBatchDocuments())})
 	}
 	w := fkWrites{plan: p}
 	return durable.ApplyTableWrites(p.db.txnLog, members, p.db.txnLimits, w.next)

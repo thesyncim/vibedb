@@ -933,20 +933,15 @@ func (k *mergeTXForeignKeys) Done(ctx context.Context) error {
 		oldKey, key := byteview.String(ch.oldKey), byteview.String(ch.key)
 		switch {
 		case ch.doc == nil:
-			plan.recordEdit(k.table, oldKey, ch.old, nil, true, true)
-			plan.edits[k.table][oldKey].stored = true
+			plan.recordStoredEdit(k.table, oldKey, ch.old, nil, true, true)
 		case ch.old == nil:
-			plan.recordEdit(k.table, key, nil, ch.doc, false, false)
-			plan.edits[k.table][key].stored = true
+			plan.recordStoredEdit(k.table, key, nil, ch.doc, false, false)
 		case oldKey != key:
-			plan.recordEdit(k.table, oldKey, ch.old, nil, true, true)
-			plan.edits[k.table][oldKey].stored = true
-			plan.recordEdit(k.table, key, nil, ch.doc, false, false)
-			plan.edits[k.table][key].stored = true
+			plan.recordStoredEdit(k.table, oldKey, ch.old, nil, true, true)
+			plan.recordStoredEdit(k.table, key, nil, ch.doc, false, false)
 			updated = append(updated, fkRowUpdate{oldDoc: ch.old, newDoc: ch.doc})
 		default:
-			plan.recordEdit(k.table, key, ch.old, ch.doc, false, true)
-			plan.edits[k.table][key].stored = true
+			plan.recordStoredEdit(k.table, key, ch.old, ch.doc, false, true)
 			updated = append(updated, fkRowUpdate{oldDoc: ch.old, newDoc: ch.doc})
 		}
 	}

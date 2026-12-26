@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/trgm"
@@ -64,89 +63,40 @@ type trgmIndexEntry struct {
 	dirtyOps   int
 }
 
-type trgmRegistrySnap struct {
-	byName  map[string]*trgmIndexEntry
-	byTable map[string][]*trgmIndexEntry
-}
-
 type trgmRegistry struct {
-	mu      sync.RWMutex
-	snap    atomic.Pointer[trgmRegistrySnap]
-	byName  map[string]*trgmIndexEntry
-	byTable map[string][]*trgmIndexEntry
-}
-
-func (r *trgmRegistry) publishLocked() {
-	if len(r.byName) == 0 {
-		r.snap.Store(nil)
-		return
-	}
-	byName := make(map[string]*trgmIndexEntry, len(r.byName))
-	for k, v := range r.byName {
-		byName[k] = v
-	}
-	var byTable map[string][]*trgmIndexEntry
-	if len(r.byTable) != 0 {
-		byTable = make(map[string][]*trgmIndexEntry, len(r.byTable))
-		for k, v := range r.byTable {
-			cp := make([]*trgmIndexEntry, len(v))
-			copy(cp, v)
-			byTable[k] = cp[:len(cp):len(cp)]
-		}
-	}
-	r.snap.Store(&trgmRegistrySnap{byName: byName, byTable: byTable})
+	sidecarRegistry[trgmIndexEntry]
 }
 
 func newTrgmRegistry() *trgmRegistry {
-	return &trgmRegistry{
-		byName:  make(map[string]*trgmIndexEntry),
-		byTable: make(map[string][]*trgmIndexEntry),
-	}
+	return &trgmRegistry{}
 }
 
 func (r *trgmRegistry) hasIndexName(name string) bool {
 	if r == nil {
 		return false
 	}
-	snap := r.snap.Load()
-	if snap == nil {
-		return false
-	}
-	_, ok := snap.byName[name]
-	return ok
+	return r.snap.Load().findName(name) != nil
 }
 
 func (r *trgmRegistry) hasTableIndexes(tableName string) bool {
 	if r == nil {
 		return false
 	}
-	snap := r.snap.Load()
-	if snap == nil {
-		return false
-	}
-	return len(snap.byTable[tableName]) > 0
+	return r.snap.Load().findTable(tableName) != nil
 }
 
 func (r *trgmRegistry) tableEntries(tableName string) []*trgmIndexEntry {
 	if r == nil {
 		return nil
 	}
-	snap := r.snap.Load()
-	if snap == nil {
-		return nil
-	}
-	return snap.byTable[tableName]
+	return r.snap.Load().tableEntries(tableName)
 }
 
 func (r *trgmRegistry) lookup(tableName, colPath string) *trgmIndexEntry {
 	if r == nil {
 		return nil
 	}
-	snap := r.snap.Load()
-	if snap == nil {
-		return nil
-	}
-	for _, e := range snap.byTable[tableName] {
+	for _, e := range r.snap.Load().tableEntries(tableName) {
 		if e.meta.ColumnPath == colPath {
 			return e
 		}
@@ -156,34 +106,14 @@ func (r *trgmRegistry) lookup(tableName, colPath string) *trgmIndexEntry {
 
 func (r *trgmRegistry) addEntry(e *trgmIndexEntry) {
 	r.mu.Lock()
-	r.byName[e.meta.Name] = e
-	r.byTable[e.meta.Table] = append(r.byTable[e.meta.Table], e)
-	r.publishLocked()
+	r.addLocked(e.meta.Name, e.meta.Table, 0, e)
 	r.mu.Unlock()
 }
 
 func (r *trgmRegistry) removeEntry(name string) *trgmIndexEntry {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	e, ok := r.byName[name]
-	if !ok {
-		return nil
-	}
-	delete(r.byName, name)
-	list := r.byTable[e.meta.Table]
-	for i := range list {
-		if list[i] == e {
-			list = append(list[:i], list[i+1:]...)
-			break
-		}
-	}
-	if len(list) == 0 {
-		delete(r.byTable, e.meta.Table)
-	} else {
-		r.byTable[e.meta.Table] = list
-	}
-	r.publishLocked()
-	return e
+	return r.removeLocked(name)
 }
 
 func (r *trgmRegistry) snapshotMetas() []trgmIndexMeta {
@@ -192,11 +122,12 @@ func (r *trgmRegistry) snapshotMetas() []trgmIndexMeta {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if len(r.byName) == 0 {
+	if len(r.entries) == 0 {
 		return nil
 	}
-	out := make([]trgmIndexMeta, 0, len(r.byName))
-	for _, e := range r.byName {
+	out := make([]trgmIndexMeta, 0, len(r.entries))
+	for i := range r.entries {
+		e := r.entries[i].entry
 		e.mu.RLock()
 		out = append(out, e.meta)
 		e.mu.RUnlock()
@@ -384,7 +315,7 @@ func (c *conn) execTrgmIndexDDL(ctx context.Context, ddl *preparedSidecarIndexDD
 		return nil, err
 	}
 	if reg.hasIndexName(ddl.indexName) || c.db.sidecarIndexNameExistsLocked(ddl.indexName) ||
-		(c.db.hnsw != nil && c.db.hnsw.byName[ddl.indexName] != nil) {
+		(c.db.hnsw != nil && c.db.hnsw.hasIndexName(ddl.indexName)) {
 		if ddl.ifNotExists {
 			return result{}, nil
 		}
@@ -562,17 +493,18 @@ func (d *database) trgmOnTxTableCommitLocked(tableName string, t *table, state *
 	}
 }
 
-func (d *database) trgmOnFKEditsLocked(tableName string, t *table, keys []string, edits map[string]*fkPlannedEdit) {
-	if d.trgmIdx == nil || len(keys) == 0 || !d.trgmIdx.hasTableIndexes(tableName) {
+func (d *database) trgmOnFKEditsLocked(tableName string, t *table, tp *fkTablePlan) {
+	if d.trgmIdx == nil || tp == nil || len(tp.edits) == 0 || !d.trgmIdx.hasTableIndexes(tableName) {
 		return
 	}
 	for _, e := range d.trgmIdx.tableEntries(tableName) {
 		e.mu.Lock()
-		for _, k := range keys {
-			ed := edits[k]
-			if ed == nil || (!ed.existed && ed.remove) {
+		for i := range tp.edits {
+			ed := &tp.edits[i]
+			if !ed.existed && ed.remove {
 				continue
 			}
+			k := tp.KeyString(i)
 			if ed.remove || len(ed.newDoc) == 0 {
 				e.deleteKeyLocked(k)
 			} else {
@@ -621,12 +553,7 @@ func (d *database) flushTrgmIndexesLocked() error {
 	if d.trgmIdx == nil {
 		return nil
 	}
-	d.trgmIdx.mu.RLock()
-	entries := make([]*trgmIndexEntry, 0, len(d.trgmIdx.byName))
-	for _, e := range d.trgmIdx.byName {
-		entries = append(entries, e)
-	}
-	d.trgmIdx.mu.RUnlock()
+	entries := d.trgmIdx.snapshotEntries()
 	var firstErr error
 	for _, e := range entries {
 		t := d.tables[e.meta.Table]

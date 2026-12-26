@@ -68,12 +68,10 @@ func TestSota6ZeroAllocs(t *testing.T) {
 			Indexes: []indexMeta{{Name: "u_code", Paths: []string{"/code"}, Unique: true}},
 		},
 	}
-	p.edits["u"] = map[string]*fkPlannedEdit{
-		"1": {newDoc: []byte(`{"id":1,"code":"a"}`)},
-		"2": {newDoc: []byte(`{"id":2,"code":"b"}`)},
-		"3": {newDoc: []byte(`{"id":3,"code":"c"}`)},
-		"4": {newDoc: []byte(`{"id":4,"code":"d"}`)},
-	}
+	p.recordEdit("u", "1", nil, []byte(`{"id":1,"code":"a"}`), false, false)
+	p.recordEdit("u", "2", nil, []byte(`{"id":2,"code":"b"}`), false, false)
+	p.recordEdit("u", "3", nil, []byte(`{"id":3,"code":"c"}`), false, false)
+	p.recordEdit("u", "4", nil, []byte(`{"id":4,"code":"d"}`), false, false)
 	allocs = testing.AllocsPerRun(100, func() {
 		if err := p.validateUniqueOverlay(tbl); err != nil {
 			t.Fatal(err)
@@ -101,5 +99,44 @@ func TestSota6MutationPrefixParity(t *testing.T) {
 		if got := mutationPrefix(tc.in); got != tc.want {
 			t.Fatalf("mutationPrefix(%q) = %v, want %v", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestFKTablePlanThresholdsAndReuse(t *testing.T) {
+	p := newFKMutationPlan(nil, nil, ExprEnv{})
+	// Cross the 4-table index threshold (6 tables) and the 8-edit bytemap threshold (12 edits on t0).
+	tables := []string{"t0", "t1", "t2", "t3", "t4", "t5"}
+	for _, name := range tables {
+		p.recordEdit(name, "k0", nil, []byte(`{"v":0}`), false, false)
+	}
+	if p.tableIdx == nil || len(p.tableIdx) != len(tables) {
+		t.Fatalf("expected tableIdx with %d entries, got %v", len(tables), p.tableIdx)
+	}
+	for i := 1; i < 12; i++ {
+		key := "k" + string(rune('a'+i))
+		p.recordEdit("t0", key, nil, []byte(`{"v":1}`), false, false)
+	}
+	// Update an existing edit after indexing is active.
+	p.recordEdit("t0", "k0", nil, []byte(`{"v":99}`), false, false)
+	tp0 := p.tablePlan("t0")
+	if tp0 == nil || tp0.Len() != 12 {
+		t.Fatalf("t0 Len = %v, want 12", tp0)
+	}
+	if tp0.editIdx == nil || tp0.editIdx.Len() != 12 {
+		t.Fatalf("expected t0 editIdx with 12 entries")
+	}
+	if got := string(tp0.Key(0)); got != "k0" {
+		t.Fatalf("t0 Key(0) = %q, want k0", got)
+	}
+	if idx := tp0.findEditString("k0"); idx != 0 || string(tp0.edits[idx].newDoc) != `{"v":99}` {
+		t.Fatalf("updated k0 mismatch: idx=%d doc=%q", idx, tp0.edits[idx].newDoc)
+	}
+	// Ensure reset clears all state cleanly for pool reuse.
+	p.close()
+
+	p2 := newFKMutationPlan(nil, nil, ExprEnv{})
+	defer p2.close()
+	if p2.hasDirtyTables() || len(p2.tables) != 0 || len(p2.tableIdx) != 0 {
+		t.Fatalf("reused plan not clean: tables=%d tableIdx=%d", len(p2.tables), len(p2.tableIdx))
 	}
 }

@@ -53,7 +53,7 @@ func (c *conn) trgmQuerySource(
 func (d *database) trgmOnPutSeedsLocked(_ string, _ *table, _ []seedDocument) {}
 func (d *database) trgmOnDeleteKeysLocked(_ string, _ *table, _ []string)     {}
 func (d *database) trgmOnTxTableCommitLocked(_ string, _ *table, _ *txTable)  {}
-func (d *database) trgmOnFKEditsLocked(_ string, _ *table, _ []string, _ map[string]*fkPlannedEdit) {
+func (d *database) trgmOnFKEditsLocked(_ string, _ *table, _ *fkTablePlan) {
 }
 func (d *database) trgmOnTruncateTableLocked(_ string, _ *table) {}
 func (d *database) trgmOnDropTableLocked(_ string)               {}

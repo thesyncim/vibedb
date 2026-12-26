@@ -63,7 +63,7 @@ func (c *conn) rangeQuerySource(
 func (d *database) rangeOnPutSeedsLocked(_ string, _ *table, _ []seedDocument) {}
 func (d *database) rangeOnDeleteKeysLocked(_ string, _ *table, _ []string)     {}
 func (d *database) rangeOnTxTableCommitLocked(_ string, _ *table, _ *txTable)  {}
-func (d *database) rangeOnFKEditsLocked(_ string, _ *table, _ []string, _ map[string]*fkPlannedEdit) {
+func (d *database) rangeOnFKEditsLocked(_ string, _ *table, _ *fkTablePlan) {
 }
 func (d *database) rangeOnTruncateTableLocked(_ string, _ *table) {}
 func (d *database) rangeOnDropTableLocked(_ string)               {}

@@ -11,7 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/query"
@@ -437,11 +440,262 @@ func (d *database) sidecarsOnTxTableCommitLocked(tableName string, t *table, sta
 	d.pgftsOnTxTableCommitLocked(tableName, t, state)
 }
 
-func (d *database) sidecarsOnFKEditsLocked(tableName string, t *table, keys []string, edits map[string]*fkPlannedEdit) {
-	d.rangeOnFKEditsLocked(tableName, t, keys, edits)
-	d.trgmOnFKEditsLocked(tableName, t, keys, edits)
-	d.sparseOnFKEditsLocked(tableName, t, keys, edits)
-	d.pgftsOnFKEditsLocked(tableName, t, keys, edits)
+const sidecarIndexThreshold = 4
+
+type sidecarEntryRec[E any] struct {
+	key   string
+	table string
+	flags uint8
+	entry *E
+}
+
+type sidecarTableSpan struct {
+	table string
+	start uint32
+	len   uint32
+	split uint32 // entries [start:start+split] have flags&1 != 0; [start+split:start+len] have flags&1 == 0
+	flags uint8
+}
+
+// sidecarRegistrySnap is an immutable RCU snapshot backed by flat slices and
+// lazy pointer-free bytemap tables (created only past sidecarIndexThreshold).
+type sidecarRegistrySnap[E any] struct {
+	nameIdx  *bytemap.Table[uint32]
+	tableIdx *bytemap.Table[uint32]
+	all      []sidecarEntryRec[E]
+	tables   []sidecarTableSpan
+	byTable  []*E
+}
+
+func (s *sidecarRegistrySnap[E]) findName(key string) *E {
+	if s == nil {
+		return nil
+	}
+	if s.nameIdx != nil {
+		if idx, ok := s.nameIdx.GetString(key); ok {
+			return s.all[idx].entry
+		}
+		return nil
+	}
+	for i := range s.all {
+		if s.all[i].key == key {
+			return s.all[i].entry
+		}
+	}
+	return nil
+}
+
+func (s *sidecarRegistrySnap[E]) findTable(table string) *sidecarTableSpan {
+	if s == nil {
+		return nil
+	}
+	if s.tableIdx != nil {
+		if idx, ok := s.tableIdx.GetString(table); ok {
+			return &s.tables[idx]
+		}
+		return nil
+	}
+	for i := range s.tables {
+		if s.tables[i].table == table {
+			return &s.tables[i]
+		}
+	}
+	return nil
+}
+
+func (s *sidecarRegistrySnap[E]) tableEntries(table string) []*E {
+	sp := s.findTable(table)
+	if sp == nil {
+		return nil
+	}
+	return s.byTable[sp.start : sp.start+sp.len : sp.start+sp.len]
+}
+
+func (s *sidecarRegistrySnap[E]) flaggedTableEntries(table string) []*E {
+	sp := s.findTable(table)
+	if sp == nil || sp.split == 0 {
+		return nil
+	}
+	return s.byTable[sp.start : sp.start+sp.split : sp.start+sp.split]
+}
+
+func (s *sidecarRegistrySnap[E]) unflaggedTableEntries(table string) []*E {
+	sp := s.findTable(table)
+	if sp == nil || sp.split == sp.len {
+		return nil
+	}
+	return s.byTable[sp.start+sp.split : sp.start+sp.len : sp.start+sp.len]
+}
+
+// sidecarRegistry stores sidecar index entries in one flat slice with an atomic
+// RCU snapshot. Callers hold mu for writes and unlocked reads use snap.Load().
+type sidecarRegistry[E any] struct {
+	mu      sync.RWMutex
+	snap    atomic.Pointer[sidecarRegistrySnap[E]]
+	entries []sidecarEntryRec[E]
+}
+
+func (r *sidecarRegistry[E]) publishLocked() {
+	if len(r.entries) == 0 {
+		r.snap.Store(nil)
+		return
+	}
+	all := make([]sidecarEntryRec[E], len(r.entries))
+	copy(all, r.entries)
+
+	var nameIdx *bytemap.Table[uint32]
+	if len(all) > sidecarIndexThreshold {
+		nameIdx = bytemap.NewTable[uint32](len(all))
+		for i := range all {
+			nameIdx.PutString(all[i].key, uint32(i))
+		}
+	}
+
+	// Group entries by table with flagged (flags&1 != 0) entries first per span
+	// so callers slice flagged/unflagged subsets with zero extra maps or allocs.
+	var tables []sidecarTableSpan
+	var tablePos bytemap.Table[uint32]
+	if len(all) > sidecarIndexThreshold {
+		tablePos.Reserve(len(all))
+	}
+	findSpan := func(table string) int {
+		if tablePos.Len() > 0 {
+			if idx, ok := tablePos.GetString(table); ok {
+				return int(idx)
+			}
+			return -1
+		}
+		for i := range tables {
+			if tables[i].table == table {
+				return i
+			}
+		}
+		return -1
+	}
+	for i := range all {
+		rec := &all[i]
+		ti := findSpan(rec.table)
+		if ti < 0 {
+			ti = len(tables)
+			tables = append(tables, sidecarTableSpan{table: rec.table})
+			if len(all) > sidecarIndexThreshold {
+				tablePos.PutString(rec.table, uint32(ti))
+			}
+		}
+		sp := &tables[ti]
+		sp.len++
+		sp.flags |= rec.flags
+		if rec.flags&1 != 0 {
+			sp.split++
+		}
+	}
+	byTable := make([]*E, len(all))
+	var cursor uint32
+	for i := range tables {
+		sp := &tables[i]
+		sp.start = cursor
+		cursor += sp.len
+	}
+	flaggedCursor := make([]uint32, len(tables))
+	unflaggedCursor := make([]uint32, len(tables))
+	for i := range tables {
+		sp := &tables[i]
+		flaggedCursor[i] = sp.start
+		unflaggedCursor[i] = sp.start + sp.split
+	}
+	for i := range all {
+		rec := &all[i]
+		ti := findSpan(rec.table)
+		if rec.flags&1 != 0 {
+			byTable[flaggedCursor[ti]] = rec.entry
+			flaggedCursor[ti]++
+		} else {
+			byTable[unflaggedCursor[ti]] = rec.entry
+			unflaggedCursor[ti]++
+		}
+	}
+
+	var tableIdx *bytemap.Table[uint32]
+	if len(tables) > sidecarIndexThreshold {
+		tableIdx = bytemap.NewTable[uint32](len(tables))
+		for i := range tables {
+			tableIdx.PutString(tables[i].table, uint32(i))
+		}
+	}
+	r.snap.Store(&sidecarRegistrySnap[E]{
+		nameIdx:  nameIdx,
+		tableIdx: tableIdx,
+		all:      all,
+		tables:   tables,
+		byTable:  byTable,
+	})
+}
+
+func (r *sidecarRegistry[E]) findLocked(key string) (*E, bool) {
+	if snap := r.snap.Load(); snap != nil {
+		e := snap.findName(key)
+		return e, e != nil
+	}
+	for i := range r.entries {
+		if r.entries[i].key == key {
+			return r.entries[i].entry, true
+		}
+	}
+	return nil, false
+}
+
+func (r *sidecarRegistry[E]) tableEntriesLocked(table string) []*E {
+	if snap := r.snap.Load(); snap != nil {
+		return snap.tableEntries(table)
+	}
+	return nil
+}
+
+func (r *sidecarRegistry[E]) addLocked(key, table string, flags uint8, e *E) {
+	for i := range r.entries {
+		if r.entries[i].key == key {
+			r.entries[i] = sidecarEntryRec[E]{key: key, table: table, flags: flags, entry: e}
+			r.publishLocked()
+			return
+		}
+	}
+	r.entries = append(r.entries, sidecarEntryRec[E]{key: key, table: table, flags: flags, entry: e})
+	r.publishLocked()
+}
+
+func (r *sidecarRegistry[E]) removeLocked(key string) *E {
+	for i := range r.entries {
+		if r.entries[i].key == key {
+			e := r.entries[i].entry
+			last := len(r.entries) - 1
+			r.entries[i] = r.entries[last]
+			r.entries[last] = sidecarEntryRec[E]{}
+			r.entries = r.entries[:last]
+			r.publishLocked()
+			return e
+		}
+	}
+	return nil
+}
+
+func (r *sidecarRegistry[E]) snapshotEntries() []*E {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if len(r.entries) == 0 {
+		return nil
+	}
+	out := make([]*E, len(r.entries))
+	for i := range r.entries {
+		out[i] = r.entries[i].entry
+	}
+	return out
+}
+
+func (d *database) sidecarsOnFKEditsLocked(tableName string, t *table, tp *fkTablePlan) {
+	d.rangeOnFKEditsLocked(tableName, t, tp)
+	d.trgmOnFKEditsLocked(tableName, t, tp)
+	d.sparseOnFKEditsLocked(tableName, t, tp)
+	d.pgftsOnFKEditsLocked(tableName, t, tp)
 }
 
 // classifySidecarCreateIndex determines whether a CREATE INDEX statement should
