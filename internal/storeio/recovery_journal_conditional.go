@@ -107,13 +107,7 @@ func encodeRecoveryConditionalBatchRecordPrepared(
 		)
 	}
 	buf := dst[:plan.padded]
-	binary.LittleEndian.PutUint32(buf[0:4], recoveryRecordMagic)
-	binary.LittleEndian.PutUint16(buf[4:6], recoveryRecordKindConditionalBatch)
-	buf[6], buf[7] = 0, 0
-	binary.LittleEndian.PutUint64(buf[8:16], rec.Sequence)
-	binary.LittleEndian.PutUint64(buf[16:24], rec.Generation)
-	binary.LittleEndian.PutUint32(buf[24:28], uint32(len(rec.Entries)))
-	binary.LittleEndian.PutUint32(buf[28:32], uint32(plan.bodyLen))
+	writeRecoveryRecordPrefix(buf, recoveryRecordKindConditionalBatch, rec.Sequence, rec.Generation, uint32(len(rec.Entries)), uint32(plan.bodyLen))
 	cursor := uint64(RecoveryJournalRecordPrefixSize)
 	bodyEnd := cursor + plan.bodyLen
 	headerEnd := cursor + RecoveryConditionalHeaderSize
@@ -157,14 +151,12 @@ func encodeRecoveryConditionalBatchRecordPrepared(
 				ErrInvalidWrite,
 			)
 		}
-		binary.LittleEndian.PutUint16(buf[cursor:cursor+2], entry.Kind)
-		buf[cursor+2], buf[cursor+3] = 0, 0
-		binary.LittleEndian.PutUint32(
-			buf[cursor+4:cursor+8], uint32(len(entry.Key)),
-		)
-		binary.LittleEndian.PutUint32(
-			buf[cursor+8:cursor+12], uint32(len(entry.Value)),
-		)
+		eh := buf[cursor : cursor+RecoveryBatchEntryHeaderSize]
+		_ = eh[11]
+		binary.LittleEndian.PutUint16(eh[0:2], entry.Kind)
+		eh[2], eh[3] = 0, 0
+		binary.LittleEndian.PutUint32(eh[4:8], uint32(len(entry.Key)))
+		binary.LittleEndian.PutUint32(eh[8:12], uint32(len(entry.Value)))
 		cursor += RecoveryBatchEntryHeaderSize
 		cursor += uint64(copy(buf[cursor:], entry.Key))
 		cursor += uint64(copy(buf[cursor:], entry.Value))
@@ -176,9 +168,7 @@ func encodeRecoveryConditionalBatchRecordPrepared(
 		)
 	}
 	checksum := PageChecksum(buf[:cursor])
-	binary.LittleEndian.PutUint32(buf[cursor:cursor+4], checksum)
-	binary.LittleEndian.PutUint32(buf[cursor+4:cursor+8], ^checksum)
-	sealRecoveryRecordTail(buf, int(cursor), rec.Generation, checksum)
+	writeRecoveryRecordTrailer(buf, int(cursor), rec.Generation, checksum)
 	return plan.padded, nil
 }
 

@@ -48,6 +48,9 @@ func PreallocateFileFromSize(f *os.File, currentSize, minBytes int64) error {
 		err = unix.FcntlFstore(fd, unix.F_PREALLOCATE, &store)
 	}
 	runtime.KeepAlive(f)
+	if err == nil {
+		return nil
+	}
 	if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOTTY) {
 		return nil
 	}

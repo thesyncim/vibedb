@@ -207,19 +207,11 @@ func encodeRecoveryCompressedBatchRecord(
 		return 0, ErrInvalidWrite
 	}
 	buf := dst[:padded]
-	binary.LittleEndian.PutUint32(buf[0:4], recoveryRecordMagic)
-	binary.LittleEndian.PutUint16(buf[4:6], wireKind)
-	buf[6], buf[7] = 0, 0
-	binary.LittleEndian.PutUint64(buf[8:16], sequence)
-	binary.LittleEndian.PutUint64(buf[16:24], generation)
-	binary.LittleEndian.PutUint32(buf[24:28], entryCount)
-	binary.LittleEndian.PutUint32(buf[28:32], uint32(len(vjwBody)))
+	writeRecoveryRecordPrefix(buf, wireKind, sequence, generation, entryCount, uint32(len(vjwBody)))
 	bodyEnd := RecoveryJournalRecordPrefixSize + len(vjwBody)
 	copy(buf[RecoveryJournalRecordPrefixSize:bodyEnd], vjwBody)
 	checksum := vjwChecksum(buf[:bodyEnd])
-	binary.LittleEndian.PutUint32(buf[bodyEnd:bodyEnd+4], checksum)
-	binary.LittleEndian.PutUint32(buf[bodyEnd+4:bodyEnd+8], ^checksum)
-	sealRecoveryRecordTail(buf, bodyEnd, generation, checksum)
+	writeRecoveryRecordTrailer(buf, bodyEnd, generation, checksum)
 	return padded, nil
 }
 
@@ -315,21 +307,15 @@ func encodeVJWBatchRecordInto(
 		return raw, compressor, 0, false
 	}
 	buf := dst[:padded]
-	binary.LittleEndian.PutUint32(buf[0:4], recoveryRecordMagic)
-	binary.LittleEndian.PutUint16(buf[4:6], wireKind)
-	buf[6], buf[7] = 0, 0
-	binary.LittleEndian.PutUint64(buf[8:16], sequence)
-	binary.LittleEndian.PutUint64(buf[16:24], generation)
-	binary.LittleEndian.PutUint32(buf[24:28], uint32(len(entries)))
-	binary.LittleEndian.PutUint32(buf[28:32], uint32(bodyLen))
-	binary.LittleEndian.PutUint32(buf[RecoveryJournalRecordPrefixSize:RecoveryJournalRecordPrefixSize+4], vjwBatchMagic)
-	binary.LittleEndian.PutUint32(buf[RecoveryJournalRecordPrefixSize+4:RecoveryJournalRecordPrefixSize+8], uint32(rawLen))
-	binary.LittleEndian.PutUint32(buf[RecoveryJournalRecordPrefixSize+8:RecoveryJournalRecordPrefixSize+12], uint32(arenaLen))
-	binary.LittleEndian.PutUint32(buf[RecoveryJournalRecordPrefixSize+12:RecoveryJournalRecordPrefixSize+16], 0)
+	writeRecoveryRecordPrefix(buf, wireKind, sequence, generation, uint32(len(entries)), uint32(bodyLen))
+	vh := buf[RecoveryJournalRecordPrefixSize : RecoveryJournalRecordPrefixSize+vjwBatchHeaderSize]
+	_ = vh[15]
+	binary.LittleEndian.PutUint32(vh[0:4], vjwBatchMagic)
+	binary.LittleEndian.PutUint32(vh[4:8], uint32(rawLen))
+	binary.LittleEndian.PutUint32(vh[8:12], uint32(arenaLen))
+	binary.LittleEndian.PutUint32(vh[12:16], 0)
 	checksum := vjwChecksum(buf[:bodyEnd])
-	binary.LittleEndian.PutUint32(buf[bodyEnd:bodyEnd+4], checksum)
-	binary.LittleEndian.PutUint32(buf[bodyEnd+4:bodyEnd+8], ^checksum)
-	sealRecoveryRecordTail(buf, bodyEnd, generation, checksum)
+	writeRecoveryRecordTrailer(buf, bodyEnd, generation, checksum)
 	return raw, compressor, padded, true
 }
 
