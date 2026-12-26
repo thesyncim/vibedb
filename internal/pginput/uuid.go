@@ -1,5 +1,7 @@
 package pginput
 
+import "encoding/binary"
+
 // UUID accepts PostgreSQL's 32 hex digits, optional surrounding braces and
 // optional hyphens between any two groups of four digits.
 func UUID(text string, out *[16]byte) bool {
@@ -105,30 +107,25 @@ var hexValue = [256]byte{
 func AppendUUID(dst []byte, u *[16]byte) []byte {
 	_ = u[15]
 	var buf [36]byte
-	p0, p1, p2, p3 := int(u[0])*2, int(u[1])*2, int(u[2])*2, int(u[3])*2
-	buf[0], buf[1] = hexPairTable[p0], hexPairTable[p0+1]
-	buf[2], buf[3] = hexPairTable[p1], hexPairTable[p1+1]
-	buf[4], buf[5] = hexPairTable[p2], hexPairTable[p2+1]
-	buf[6], buf[7] = hexPairTable[p3], hexPairTable[p3+1]
+	binary.LittleEndian.PutUint16(buf[0:2], hexPairU16[u[0]])
+	binary.LittleEndian.PutUint16(buf[2:4], hexPairU16[u[1]])
+	binary.LittleEndian.PutUint16(buf[4:6], hexPairU16[u[2]])
+	binary.LittleEndian.PutUint16(buf[6:8], hexPairU16[u[3]])
 	buf[8] = '-'
-	p4, p5 := int(u[4])*2, int(u[5])*2
-	buf[9], buf[10] = hexPairTable[p4], hexPairTable[p4+1]
-	buf[11], buf[12] = hexPairTable[p5], hexPairTable[p5+1]
+	binary.LittleEndian.PutUint16(buf[9:11], hexPairU16[u[4]])
+	binary.LittleEndian.PutUint16(buf[11:13], hexPairU16[u[5]])
 	buf[13] = '-'
-	p6, p7 := int(u[6])*2, int(u[7])*2
-	buf[14], buf[15] = hexPairTable[p6], hexPairTable[p6+1]
-	buf[16], buf[17] = hexPairTable[p7], hexPairTable[p7+1]
+	binary.LittleEndian.PutUint16(buf[14:16], hexPairU16[u[6]])
+	binary.LittleEndian.PutUint16(buf[16:18], hexPairU16[u[7]])
 	buf[18] = '-'
-	p8, p9 := int(u[8])*2, int(u[9])*2
-	buf[19], buf[20] = hexPairTable[p8], hexPairTable[p8+1]
-	buf[21], buf[22] = hexPairTable[p9], hexPairTable[p9+1]
+	binary.LittleEndian.PutUint16(buf[19:21], hexPairU16[u[8]])
+	binary.LittleEndian.PutUint16(buf[21:23], hexPairU16[u[9]])
 	buf[23] = '-'
-	p10, p11, p12, p13, p14, p15 := int(u[10])*2, int(u[11])*2, int(u[12])*2, int(u[13])*2, int(u[14])*2, int(u[15])*2
-	buf[24], buf[25] = hexPairTable[p10], hexPairTable[p10+1]
-	buf[26], buf[27] = hexPairTable[p11], hexPairTable[p11+1]
-	buf[28], buf[29] = hexPairTable[p12], hexPairTable[p12+1]
-	buf[30], buf[31] = hexPairTable[p13], hexPairTable[p13+1]
-	buf[32], buf[33] = hexPairTable[p14], hexPairTable[p14+1]
-	buf[34], buf[35] = hexPairTable[p15], hexPairTable[p15+1]
+	binary.LittleEndian.PutUint16(buf[24:26], hexPairU16[u[10]])
+	binary.LittleEndian.PutUint16(buf[26:28], hexPairU16[u[11]])
+	binary.LittleEndian.PutUint16(buf[28:30], hexPairU16[u[12]])
+	binary.LittleEndian.PutUint16(buf[30:32], hexPairU16[u[13]])
+	binary.LittleEndian.PutUint16(buf[32:34], hexPairU16[u[14]])
+	binary.LittleEndian.PutUint16(buf[34:36], hexPairU16[u[15]])
 	return append(dst, buf[:]...)
 }

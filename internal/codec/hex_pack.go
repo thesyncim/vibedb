@@ -301,17 +301,36 @@ func (h *HexPackFrame) DecodeAtInto(dst []byte, row int) ([]byte, error) {
 	if h.flags&hxpFlagFixedLen != 0 {
 		start := uint64(row) * uint64(h.hexLen)
 		hasDash := h.flags&hxpFlagHasDash != 0
+		need := int(h.fixedLen)
+		if cap(out) < need {
+			out = make([]byte, need)
+		} else {
+			out = out[:need]
+		}
+		if !hasDash && start&1 == 0 {
+			byteStart := int(start >> 1)
+			pairs := need >> 1
+			for p := range pairs {
+				b := data[byteStart+p]
+				out[p*2] = digits[b>>4]
+				out[p*2+1] = digits[b&0x0f]
+			}
+			if need&1 != 0 {
+				out[need-1] = digits[data[byteStart+pairs]>>4]
+			}
+			return out, nil
+		}
 		nib := start
-		for i := range int(h.fixedLen) {
+		for i := range need {
 			if hasDash && i < 64 && (h.dashMask&(uint64(1)<<uint(i))) != 0 {
-				out = append(out, '-')
+				out[i] = '-'
 				continue
 			}
 			b := data[int(nib>>1)]
 			if nib&1 == 0 {
-				out = append(out, digits[b>>4])
+				out[i] = digits[b>>4]
 			} else {
-				out = append(out, digits[b&0x0f])
+				out[i] = digits[b&0x0f]
 			}
 			nib++
 		}
@@ -322,12 +341,19 @@ func (h *HexPackFrame) DecodeAtInto(dst []byte, row int) ([]byte, error) {
 	if hi < lo || (uint64(hi)+1)/2 > uint64(h.dataLen) {
 		return out, ErrHexPackCorrupt
 	}
-	for nib := lo; nib < hi; nib++ {
+	need := int(hi - lo)
+	if cap(out) < need {
+		out = make([]byte, need)
+	} else {
+		out = out[:need]
+	}
+	for i := range need {
+		nib := lo + uint32(i)
 		b := data[int(nib>>1)]
 		if nib&1 == 0 {
-			out = append(out, digits[b>>4])
+			out[i] = digits[b>>4]
 		} else {
-			out = append(out, digits[b&0x0f])
+			out[i] = digits[b&0x0f]
 		}
 	}
 	return out, nil

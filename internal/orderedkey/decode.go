@@ -120,9 +120,19 @@ func numberSpan(
 	if sign == tagNumberNegative {
 		valMask ^= 0xff
 	}
-	adjusted, i, err = decodeExponent(key, i, valMask)
-	if err != nil {
-		return decodedExponent{}, 0, 0, 0, err
+	// Fast path for the overwhelmingly common 1-byte compact positive exponent.
+	if i+2 <= len(key) && key[i]^valMask == expHeaderZero+1 {
+		v := key[i+1] ^ valMask
+		if v == 0 {
+			return decodedExponent{}, 0, 0, 0, ErrMalformedKey
+		}
+		adjusted = decodedExponent{compact: int64(v)}
+		i += 2
+	} else {
+		adjusted, i, err = decodeExponent(key, i, valMask)
+		if err != nil {
+			return decodedExponent{}, 0, 0, 0, err
+		}
 	}
 	digitsStart = i
 	for i < len(key) {

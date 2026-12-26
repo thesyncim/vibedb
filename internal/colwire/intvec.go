@@ -153,7 +153,7 @@ func (e *Encoder) appendPlainVec(dst []byte, vals []int64, s *vecStats) []byte {
 	if s.forDeltaUsable {
 		dst = append(dst, vecFORDelta)
 		var ok bool
-		dst, e.forDeltaScratch, _, ok = FORDeltaEncodeI64Into(dst, vals, e.forDeltaScratch)
+		dst, e.forDeltaScratch, ok = forDeltaEncodeWithBWInto(dst, vals, e.forDeltaScratch, s.forDeltaBits)
 		if ok {
 			return dst
 		}

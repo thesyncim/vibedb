@@ -183,17 +183,69 @@ func (t *BytesTable) Put(key, val []byte) (replaced bool) {
 	}
 	h := hashBytes(key)
 	tag := h2Tag(h)
-	gIdx := h & t.groupMask
-	step := uint64(0)
-	insertGroup := -1
-	insertShift := uint(0)
-	insertFromEmpty := false
+	groups := t.groups
+	mask := t.groupMask
+	gIdx := h & mask
 	kArena := t.keyArena
 	kLen := len(key)
 
+	// Home-group fast path: avoids probe-state tracking on hits and direct inserts.
+	grp := &groups[gIdx]
+	g := grp.ctrl
+	for m := matchH2(g, tag); m != 0; m &= m - 1 {
+		e := &grp.entries[bits.TrailingZeros64(m)>>3]
+		if int(e.keyLen) == kLen && eqArenaBytes(kArena, e.keyOff, e.keyLen, key) {
+			if len(val) <= int(e.valLen) {
+				copy(t.valArena[e.valOff:], val)
+				t.valDeadBytes += int(e.valLen) - len(val)
+				e.valLen = uint32(len(val))
+			} else {
+				t.valDeadBytes += int(e.valLen)
+				vOff, vLen := t.appendVal(val)
+				e.valOff = vOff
+				e.valLen = vLen
+			}
+			return true
+		}
+	}
+	if matchEmpty(g) != 0 {
+		avail := matchEmptyOrDeleted(g)
+		shift := uint(bits.TrailingZeros64(avail)) &^ 7
+		fromEmpty := uint8(g>>shift) == ctrlEmpty
+		if fromEmpty && t.growthLeft == 0 {
+			t.growOrCompact()
+			t.insertUnique(h, tag, key, val)
+			return false
+		}
+		kOff, kL := t.appendKey(key)
+		vOff, vL := t.appendVal(val)
+		setCtrlShift(&grp.ctrl, shift, tag)
+		grp.entries[shift>>3] = bytesEntry{
+			keyOff: kOff,
+			keyLen: kL,
+			valOff: vOff,
+			valLen: vL,
+		}
+		t.len++
+		if fromEmpty {
+			t.growthLeft--
+		}
+		return false
+	}
+
+	insertGroup := -1
+	insertShift := uint(0)
+	insertFromEmpty := false
+	if avail := matchEmptyOrDeleted(g); avail != 0 {
+		insertGroup = int(gIdx)
+		insertShift = uint(bits.TrailingZeros64(avail)) &^ 7
+		insertFromEmpty = false
+	}
+	step := uint64(1)
 	for {
-		grp := &t.groups[gIdx]
-		g := grp.ctrl
+		gIdx = (gIdx + step) & mask
+		grp = &groups[gIdx]
+		g = grp.ctrl
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
@@ -224,7 +276,6 @@ func (t *BytesTable) Put(key, val []byte) (replaced bool) {
 			break
 		}
 		step++
-		gIdx = (gIdx + step) & t.groupMask
 	}
 
 	if (insertFromEmpty && t.growthLeft == 0) || insertGroup < 0 {
@@ -235,7 +286,7 @@ func (t *BytesTable) Put(key, val []byte) (replaced bool) {
 
 	kOff, kL := t.appendKey(key)
 	vOff, vL := t.appendVal(val)
-	grp := &t.groups[insertGroup]
+	grp = &groups[insertGroup]
 	setCtrlShift(&grp.ctrl, insertShift, tag)
 	grp.entries[insertShift>>3] = bytesEntry{
 		keyOff: kOff,
@@ -291,17 +342,69 @@ func (t *BytesTable) PutString(key, val string) (replaced bool) {
 	}
 	h := hashString(key)
 	tag := h2Tag(h)
-	gIdx := h & t.groupMask
-	step := uint64(0)
-	insertGroup := -1
-	insertShift := uint(0)
-	insertFromEmpty := false
+	groups := t.groups
+	mask := t.groupMask
+	gIdx := h & mask
 	kArena := t.keyArena
 	kLen := len(key)
 
+	// Home-group fast path: avoids probe-state tracking on hits and direct inserts.
+	grp := &groups[gIdx]
+	g := grp.ctrl
+	for m := matchH2(g, tag); m != 0; m &= m - 1 {
+		e := &grp.entries[bits.TrailingZeros64(m)>>3]
+		if int(e.keyLen) == kLen && eqArenaString(kArena, e.keyOff, e.keyLen, key) {
+			if len(val) <= int(e.valLen) {
+				copy(t.valArena[e.valOff:], val)
+				t.valDeadBytes += int(e.valLen) - len(val)
+				e.valLen = uint32(len(val))
+			} else {
+				t.valDeadBytes += int(e.valLen)
+				vOff, vLen := t.appendValString(val)
+				e.valOff = vOff
+				e.valLen = vLen
+			}
+			return true
+		}
+	}
+	if matchEmpty(g) != 0 {
+		avail := matchEmptyOrDeleted(g)
+		shift := uint(bits.TrailingZeros64(avail)) &^ 7
+		fromEmpty := uint8(g>>shift) == ctrlEmpty
+		if fromEmpty && t.growthLeft == 0 {
+			t.growOrCompact()
+			t.insertUniqueString(h, tag, key, val)
+			return false
+		}
+		kOff, kL := t.appendKeyString(key)
+		vOff, vL := t.appendValString(val)
+		setCtrlShift(&grp.ctrl, shift, tag)
+		grp.entries[shift>>3] = bytesEntry{
+			keyOff: kOff,
+			keyLen: kL,
+			valOff: vOff,
+			valLen: vL,
+		}
+		t.len++
+		if fromEmpty {
+			t.growthLeft--
+		}
+		return false
+	}
+
+	insertGroup := -1
+	insertShift := uint(0)
+	insertFromEmpty := false
+	if avail := matchEmptyOrDeleted(g); avail != 0 {
+		insertGroup = int(gIdx)
+		insertShift = uint(bits.TrailingZeros64(avail)) &^ 7
+		insertFromEmpty = false
+	}
+	step := uint64(1)
 	for {
-		grp := &t.groups[gIdx]
-		g := grp.ctrl
+		gIdx = (gIdx + step) & mask
+		grp = &groups[gIdx]
+		g = grp.ctrl
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
@@ -332,7 +435,6 @@ func (t *BytesTable) PutString(key, val string) (replaced bool) {
 			break
 		}
 		step++
-		gIdx = (gIdx + step) & t.groupMask
 	}
 
 	if (insertFromEmpty && t.growthLeft == 0) || insertGroup < 0 {
@@ -343,7 +445,7 @@ func (t *BytesTable) PutString(key, val string) (replaced bool) {
 
 	kOff, kL := t.appendKeyString(key)
 	vOff, vL := t.appendValString(val)
-	grp := &t.groups[insertGroup]
+	grp = &groups[insertGroup]
 	setCtrlShift(&grp.ctrl, insertShift, tag)
 	grp.entries[insertShift>>3] = bytesEntry{
 		keyOff: kOff,
@@ -563,13 +665,14 @@ func (t *BytesTable) Get(key []byte) ([]byte, bool) {
 	}
 	h := hashBytes(key)
 	tag := h2Tag(h)
+	groups := t.groups
 	mask := t.groupMask
 	gIdx := h & mask
 	kArena := t.keyArena
 	kLen := len(key)
 	step := uint64(0)
 	for {
-		grp := &t.groups[gIdx]
+		grp := &groups[gIdx]
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
@@ -669,13 +772,14 @@ func (t *BytesTable) GetString(key string) ([]byte, bool) {
 	}
 	h := hashString(key)
 	tag := h2Tag(h)
+	groups := t.groups
 	mask := t.groupMask
 	gIdx := h & mask
 	kArena := t.keyArena
 	kLen := len(key)
 	step := uint64(0)
 	for {
-		grp := &t.groups[gIdx]
+		grp := &groups[gIdx]
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]

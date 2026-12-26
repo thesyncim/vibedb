@@ -631,18 +631,59 @@ func (f *ALPFrame) DecodeALPBatchInto(dst []float64, sc *ALPDecodeScratch) ([]fl
 				}
 			}
 		} else if f.bitPacked {
-			if f.forWidth > 64 || uint64(len(data)) < packedByteLen(uint64(n), f.forWidth) {
+			bw := f.forWidth
+			if bw > 64 || uint64(len(data)) < packedByteLen(uint64(n), bw) {
 				return out[:0], ErrALPCorrupt
 			}
-			if f.subMode == afmSubFOR {
-				base := f.forBase
-				bw := f.forWidth
+			base := f.forBase
+			if bw <= 57 {
+				// Streaming LE64 bit-reader: single load+shift+mask per element
+				// with zero per-row bounds checks while 8 bytes remain in data.
+				mask := (uint64(1) << bw) - 1
+				srcLen := len(data)
+				var bitPos uint64
+				if f.subMode == afmSubFOR {
+					i := 0
+					for i < n {
+						bytePos := int(bitPos >> 3)
+						if bytePos+8 > srcLen {
+							break
+						}
+						d := (binary.LittleEndian.Uint64(data[bytePos:]) >> uint(bitPos&7)) & mask
+						out[i] = float64(int64(base+d)) / scale
+						bitPos += uint64(bw)
+						i++
+					}
+					for ; i < n; i++ {
+						out[i] = float64(int64(base+readPackedU64(data, uint64(i), bw))) / scale
+					}
+				} else {
+					d0 := readPackedU64(data, 0, bw)
+					acc := int64(base + d0)
+					out[0] = float64(acc) / scale
+					bitPos = uint64(bw)
+					i := 1
+					for i < n {
+						bytePos := int(bitPos >> 3)
+						if bytePos+8 > srcLen {
+							break
+						}
+						d := (binary.LittleEndian.Uint64(data[bytePos:]) >> uint(bitPos&7)) & mask
+						acc += int64(base + d)
+						out[i] = float64(acc) / scale
+						bitPos += uint64(bw)
+						i++
+					}
+					for ; i < n; i++ {
+						acc += int64(base + readPackedU64(data, uint64(i), bw))
+						out[i] = float64(acc) / scale
+					}
+				}
+			} else if f.subMode == afmSubFOR {
 				for i := range n {
 					out[i] = float64(int64(base+readPackedU64(data, uint64(i), bw))) / scale
 				}
 			} else {
-				base := f.forBase
-				bw := f.forWidth
 				acc := int64(base + readPackedU64(data, 0, bw))
 				out[0] = float64(acc) / scale
 				for i := 1; i < n; i++ {

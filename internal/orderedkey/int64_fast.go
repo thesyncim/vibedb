@@ -61,12 +61,16 @@ func AppendInt64Ascending(dst []byte, v int64) []byte {
 	// two at a time first and align base-100 pairs from the most significant digit.
 	adjExp := byte(digits)
 	sig := digits
-	for u%100 == 0 {
-		u /= 100
+	for {
+		q := u / 100
+		if u-q*100 != 0 {
+			break
+		}
+		u = q
 		sig -= 2
 	}
-	if u%10 == 0 {
-		u /= 10
+	if q := u / 10; u-q*10 == 0 {
+		u = q
 		sig--
 	}
 	pairCount := (sig + 1) >> 1

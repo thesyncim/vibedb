@@ -249,16 +249,22 @@ func AppendFraction(dst []byte, us int64) []byte {
 	if us == 0 {
 		return dst
 	}
-	var frac [6]byte
-	for i := 5; i >= 0; i-- {
-		frac[i] = byte('0' + us%10)
-		us /= 10
+	u := uint32(us)
+	hi := u / 10000
+	rem := u - hi*10000
+	mid := (rem * 5243) >> 19 // exact for rem in [0, 9999]
+	lo := rem - mid*100
+	p0, p1, p2 := hi*2, mid*2, lo*2
+	frac := [7]byte{
+		'.',
+		fastconv.DigitPairs[p0], fastconv.DigitPairs[p0+1],
+		fastconv.DigitPairs[p1], fastconv.DigitPairs[p1+1],
+		fastconv.DigitPairs[p2], fastconv.DigitPairs[p2+1],
 	}
-	n := 6
+	n := 7
 	for frac[n-1] == '0' {
 		n--
 	}
-	dst = append(dst, '.')
 	return append(dst, frac[:n]...)
 }
 
@@ -305,30 +311,40 @@ func parse4Digits(s string) int {
 func finishISOClock(dt *dateTime, hh, mm, ss int, rest string) bool {
 	var frac int64
 	if len(rest) > 0 && rest[0] == '.' {
-		i := 1
-		fracDigits := 0
-		roundUp := false
-		for i < len(rest) && isDigit(rest[i]) {
-			if fracDigits < 6 {
-				frac = frac*10 + int64(rest[i]-'0')
-				fracDigits++
-			} else if fracDigits == 6 {
-				roundUp = rest[i] >= '5'
+		if len(rest) >= 7 && (len(rest) == 7 || !isDigit(rest[7])) {
+			hi := parse4Digits(rest[1:5])
+			lo := parse2Digits(rest[5:7])
+			if hi < 0 || lo < 0 {
+				return false
+			}
+			frac = int64(hi*100 + lo)
+			rest = rest[7:]
+		} else {
+			i := 1
+			fracDigits := 0
+			roundUp := false
+			for i < len(rest) && isDigit(rest[i]) {
+				if fracDigits < 6 {
+					frac = frac*10 + int64(rest[i]-'0')
+					fracDigits++
+				} else if fracDigits == 6 {
+					roundUp = rest[i] >= '5'
+					fracDigits++
+				}
+				i++
+			}
+			if i == 1 {
+				return false
+			}
+			for fracDigits < 6 {
+				frac *= 10
 				fracDigits++
 			}
-			i++
+			if roundUp {
+				frac++
+			}
+			rest = rest[i:]
 		}
-		if i == 1 {
-			return false
-		}
-		for fracDigits < 6 {
-			frac *= 10
-			fracDigits++
-		}
-		if roundUp {
-			frac++
-		}
-		rest = rest[i:]
 	}
 	if err := dt.setClock(hh, mm, ss, frac, true); err != nil {
 		return false
