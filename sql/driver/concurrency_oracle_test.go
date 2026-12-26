@@ -36,7 +36,7 @@ func isExpectedConcurrencyRetryErr(err error) bool {
 func assertZeroLeakedRowLocks(t *testing.T, connector *dbConnector) {
 	t.Helper()
 	connector.db.rowLocks.mu.Lock()
-	leaked := len(connector.db.rowLocks.entries)
+	leaked := connector.db.rowLocks.lenLocked()
 	connector.db.rowLocks.mu.Unlock()
 	if leaked != 0 {
 		t.Fatalf("leaked %d row lock entries after all transactions completed", leaked)

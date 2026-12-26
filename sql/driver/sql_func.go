@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -272,39 +273,40 @@ func (d *database) sqlFuncsFilePath() string {
 	return filepath.Join(d.dataDir, sqlFunctionsSidecarFilename)
 }
 
-func rebuildSQLFuncMap(sqlReg *sqlfunc.Registry) map[string]*compiledSQLFunc {
+func rebuildSQLFuncSlice(sqlReg *sqlfunc.Registry) []*compiledSQLFunc {
 	if sqlReg == nil || sqlReg.Count() == 0 {
 		return nil
 	}
 	specs := sqlReg.List()
-	counts := make(map[string]int, len(specs))
-	for _, sp := range specs {
-		counts[sp.Name]++
-	}
-	out := make(map[string]*compiledSQLFunc, len(counts))
-	for _, sp := range specs {
-		name := sp.Name
-		if _, exists := out[name]; exists {
-			continue
+	slices.SortFunc(specs, func(a, b sqlfunc.FuncSpec) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	out := make([]*compiledSQLFunc, 0, len(specs))
+	for i := 0; i < len(specs); {
+		sp := specs[i]
+		j := i + 1
+		for j < len(specs) && specs[j].Name == sp.Name {
+			j++
 		}
 		entry := &compiledSQLFunc{
 			reg:     sqlReg,
-			name:    name,
+			name:    sp.Name,
 			retKind: sqlFuncReturnExtKind(sp.ReturnType),
 		}
-		if counts[name] == 1 {
+		if j-i == 1 {
 			if fn, ok := sqlReg.Lookup(sp.QualifiedName(), len(sp.Params)); ok {
 				entry.single = fn
 				entry.singleMin = sp.MinArgs()
 				entry.singleMax = len(sp.Params)
-				for i, p := range sp.Params {
-					if i < len(entry.singleIsArr) && strings.HasSuffix(strings.ToUpper(strings.TrimSpace(p.Type)), "[]") {
-						entry.singleIsArr[i] = true
+				for k, p := range sp.Params {
+					if k < len(entry.singleIsArr) && strings.HasSuffix(strings.ToUpper(strings.TrimSpace(p.Type)), "[]") {
+						entry.singleIsArr[k] = true
 					}
 				}
 			}
 		}
-		out[name] = entry
+		out = append(out, entry)
+		i = j
 	}
 	return out
 }
@@ -332,10 +334,7 @@ func (d *database) execCreateSQLFuncLocked(reg *wasmFuncRegistry, cur *wasmFuncS
 			return fmt.Errorf("vibedb: persist SQL functions catalog: %w", err)
 		}
 	}
-	reg.snap.Store(&wasmFuncSnapshot{
-		byName:    cur.byName,
-		sqlByName: rebuildSQLFuncMap(reg.sqlReg),
-	})
+	reg.snap.Store(buildWASMFuncSnapshot(cur.wasm, rebuildSQLFuncSlice(reg.sqlReg)))
 	return nil
 }
 
@@ -360,10 +359,7 @@ func (d *database) tryDropSQLFuncLocked(reg *wasmFuncRegistry, cur *wasmFuncSnap
 			return true, fmt.Errorf("vibedb: persist SQL functions catalog: %w", err)
 		}
 	}
-	reg.snap.Store(&wasmFuncSnapshot{
-		byName:    cur.byName,
-		sqlByName: rebuildSQLFuncMap(reg.sqlReg),
-	})
+	reg.snap.Store(buildWASMFuncSnapshot(cur.wasm, rebuildSQLFuncSlice(reg.sqlReg)))
 	return true, nil
 }
 

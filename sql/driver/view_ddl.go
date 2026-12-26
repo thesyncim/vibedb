@@ -296,7 +296,7 @@ func (d *database) createViewLocked(
 		if err != nil {
 			return nil, err
 		}
-		var updatedDependents map[string]*viewMeta
+		var updatedDependents []namedViewMeta
 		if replacing {
 			updatedDependents, err = d.revalidateDependentViewsLocked(ctx, cancel, name, meta)
 			if err = validateReplaceViewColumns(name, oldMeta.Outputs, meta.Outputs, err); err != nil {
@@ -307,23 +307,23 @@ func (d *database) createViewLocked(
 			return nil, err
 		}
 		previousPending := d.catalogWritePending
-		saved := make(map[string]*viewMeta, 1+len(updatedDependents))
+		saved := make([]namedViewMeta, 0, 1+len(updatedDependents))
 		if oldMeta, existed := d.catalog.Views[name]; existed {
-			saved[name] = oldMeta
+			saved = append(saved, namedViewMeta{name: name, meta: oldMeta})
 		}
 		d.catalog.Views[name] = meta
-		for depName, depMeta := range updatedDependents {
-			saved[depName] = d.catalog.Views[depName]
-			d.catalog.Views[depName] = depMeta
+		for _, dep := range updatedDependents {
+			saved = append(saved, namedViewMeta{name: dep.name, meta: d.catalog.Views[dep.name]})
+			d.catalog.Views[dep.name] = dep.meta
 		}
 		published, err := d.persistCatalogLocked()
 		if err != nil {
 			if !published {
-				if _, existed := saved[name]; !existed {
+				if !replacing {
 					delete(d.catalog.Views, name)
 				}
-				for savedName, savedMeta := range saved {
-					d.catalog.Views[savedName] = savedMeta
+				for _, sv := range saved {
+					d.catalog.Views[sv.name] = sv.meta
 				}
 				d.catalogWritePending = previousPending
 			} else {
@@ -376,6 +376,17 @@ func (d *database) createViewLocked(
 	return result{}, nil
 }
 
+type namedViewMeta struct {
+	name string
+	meta *viewMeta
+}
+
+type viewDepSortNode struct {
+	name       string
+	inDegree   int
+	dependents []uint32
+}
+
 // revalidateDependentViewsLocked rebuilds every view that transitively depends
 // on replacedName against candidateMeta so persisted ViewDependencies,
 // TableDependencies, and Outputs stay consistent on reopen and any broken
@@ -385,7 +396,7 @@ func (d *database) revalidateDependentViewsLocked(
 	cancel *query.CancelFlag,
 	replacedName string,
 	candidateMeta *viewMeta,
-) (map[string]*viewMeta, error) {
+) ([]namedViewMeta, error) {
 	// Collect transitive dependents via fixed-point expansion.
 	affected := bytemap.NewSet(1)
 	affected.Add(byteview.Bytes(replacedName))
@@ -411,72 +422,77 @@ func (d *database) revalidateDependentViewsLocked(
 	if affected.Len() == 0 {
 		return nil, nil
 	}
-	candidateViews := make(map[string]*viewMeta, len(d.catalog.Views))
-	for k, v := range d.catalog.Views {
-		candidateViews[k] = v
-	}
-	candidateViews[replacedName] = candidateMeta
+	candidateViews := &viewOverlayResolver{base: d.catalog.Views}
+	candidateViews.set(replacedName, candidateMeta)
 
 	// Topological sort of affected views (dependency before dependent) with
 	// deterministic lexicographical tie-breaking.
-	inDegree := make(map[string]int, affected.Len())
-	dependentsOf := make(map[string][]string, affected.Len())
-	affected.Iterate(func(raw []byte) bool {
-		inDegree[string(raw)] = 0
-		return true
-	})
+	nAffected := affected.Len()
+	var affIdx bytemap.Table[uint32]
+	affIdx.Reserve(nAffected)
+	nodes := make([]viewDepSortNode, 0, nAffected)
 	affected.Iterate(func(raw []byte) bool {
 		depName := string(raw)
-		meta := d.catalog.Views[depName]
-		if meta == nil {
-			return true
-		}
-		for _, dep := range meta.ViewDependencies {
-			if affected.Has(byteview.Bytes(dep)) {
-				inDegree[depName]++
-				dependentsOf[dep] = append(dependentsOf[dep], depName)
-			}
-		}
+		affIdx.PutString(depName, uint32(len(nodes)))
+		nodes = append(nodes, viewDepSortNode{name: depName})
 		return true
 	})
-	ready := make([]string, 0, affected.Len())
-	for depName, deg := range inDegree {
-		if deg == 0 {
-			ready = append(ready, depName)
+	for i := range nodes {
+		meta := d.catalog.Views[nodes[i].name]
+		if meta == nil {
+			continue
+		}
+		for _, dep := range meta.ViewDependencies {
+			if depIdx, ok := affIdx.GetString(dep); ok {
+				nodes[i].inDegree++
+				nodes[depIdx].dependents = append(nodes[depIdx].dependents, uint32(i))
+			}
 		}
 	}
-	sort.Strings(ready)
-	depNames := make([]string, 0, affected.Len())
+	sortReady := func(ready []uint32) {
+		sort.Slice(ready, func(i, j int) bool {
+			return nodes[ready[i]].name < nodes[ready[j]].name
+		})
+	}
+	ready := make([]uint32, 0, nAffected)
+	for i := range nodes {
+		if nodes[i].inDegree == 0 {
+			ready = append(ready, uint32(i))
+		}
+	}
+	sortReady(ready)
+	order := make([]uint32, 0, nAffected)
 	for len(ready) > 0 {
 		curr := ready[0]
 		ready = ready[1:]
-		depNames = append(depNames, curr)
-		for _, next := range dependentsOf[curr] {
-			inDegree[next]--
-			if inDegree[next] == 0 {
+		order = append(order, curr)
+		for _, next := range nodes[curr].dependents {
+			nodes[next].inDegree--
+			if nodes[next].inDegree == 0 {
 				ready = append(ready, next)
 			}
 		}
-		sort.Strings(ready)
+		sortReady(ready)
 	}
 	// Append any remaining nodes (defensive, cannot happen in a valid DAG).
-	if len(depNames) < affected.Len() {
-		var rem []string
-		for depName, deg := range inDegree {
-			if deg > 0 {
-				rem = append(rem, depName)
+	if len(order) < nAffected {
+		rem := make([]uint32, 0, nAffected-len(order))
+		for i := range nodes {
+			if nodes[i].inDegree > 0 {
+				rem = append(rem, uint32(i))
 			}
 		}
-		sort.Strings(rem)
-		depNames = append(depNames, rem...)
+		sortReady(rem)
+		order = append(order, rem...)
 	}
 
-	updated := make(map[string]*viewMeta, len(depNames))
-	for _, depName := range depNames {
+	updated := make([]namedViewMeta, 0, len(order))
+	for _, nodeIdx := range order {
+		depName := nodes[nodeIdx].name
 		old := d.catalog.Views[depName]
-		rebuilt, err := buildViewMeta(
+		rebuilt, err := buildViewMetaWithResolver(
 			ctx, cancel, depName, old.Query, old.Columns,
-			candidateViews, d.tables, 0,
+			candidateViews, candidateViews.lookup, d.tables, 0,
 		)
 		if err != nil {
 			return nil, fmt.Errorf(
@@ -484,8 +500,8 @@ func (d *database) revalidateDependentViewsLocked(
 				replacedName, depName, err,
 			)
 		}
-		candidateViews[depName] = rebuilt
-		updated[depName] = rebuilt
+		candidateViews.set(depName, rebuilt)
+		updated = append(updated, namedViewMeta{name: depName, meta: rebuilt})
 	}
 	return updated, nil
 }

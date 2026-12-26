@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -643,19 +644,20 @@ func compileMutatedColumnSchema(
 // The storage schema sorts paths for stable hashing. The SQL catalog keeps
 // declaration order so SELECT * and positional INSERT agree across reopen.
 // Only DDL builds this temporary lookup. No ordinal is stored per field.
-func (m *schemaMeta) fieldPositions() map[string]int {
-	positions := make(map[string]int, len(m.Fields))
+func (m *schemaMeta) fieldPositions() bytemap.Table[int] {
+	var positions bytemap.Table[int]
+	positions.Reserve(len(m.Fields))
 	for i := range m.Fields {
-		positions[m.Fields[i].Path] = i
+		positions.PutString(m.Fields[i].Path, i)
 	}
 	return positions
 }
 
-func (m *schemaMeta) moveField(positions map[string]int, from, to int) {
+func (m *schemaMeta) moveField(positions *bytemap.Table[int], from, to int) {
 	if from != to {
 		m.Fields[to], m.Fields[from] = m.Fields[from], m.Fields[to]
-		positions[m.Fields[from].Path] = from
-		positions[m.Fields[to].Path] = to
+		positions.PutString(m.Fields[from].Path, from)
+		positions.PutString(m.Fields[to].Path, to)
 	}
 }
 
@@ -669,8 +671,8 @@ func schemaMetaForCreate(schema *store.Schema, ct *sqlast.CreateTableStmt) *sche
 	n := 0
 	for i := range ct.Columns {
 		if path := ct.Columns[i].Path; path != nil {
-			if at, ok := positions[string(path.AppendPointer(buf[:0]))]; ok && at >= n {
-				m.moveField(positions, at, n)
+			if at, ok := positions.Get(path.AppendPointer(buf[:0])); ok && at >= n {
+				m.moveField(&positions, at, n)
 				n++
 			}
 		}
@@ -687,12 +689,12 @@ func preserveSchemaFieldMetadata(dst, src *schemaMeta) {
 	positions := dst.fieldPositions()
 	n, missing := 0, -1
 	for i, old := range src.Fields {
-		at, ok := positions[old.Path]
+		at, ok := positions.GetString(old.Path)
 		if !ok {
 			missing = i
 			continue
 		}
-		dst.moveField(positions, at, n)
+		dst.moveField(&positions, at, n)
 		old.Types, old.Required = dst.Fields[n].Types, dst.Fields[n].Required
 		dst.Fields[n] = old
 		n++
@@ -707,14 +709,15 @@ func preserveSchemaFieldMetadata(dst, src *schemaMeta) {
 }
 
 func (d *database) dropOwnedColumnSequencesLocked(tableName, colName string) error {
+	type savedSequence struct {
+		name string
+		meta *sequenceMeta
+	}
 	var dropped []string
-	var saved map[string]*sequenceMeta
+	var saved []savedSequence
 	for name, meta := range d.catalog.Sequences {
 		if meta != nil && meta.OwnerTable == tableName && meta.OwnerColumn == colName {
-			if saved == nil {
-				saved = make(map[string]*sequenceMeta)
-			}
-			saved[name] = meta
+			saved = append(saved, savedSequence{name: name, meta: meta})
 			dropped = append(dropped, name)
 		}
 	}
@@ -726,8 +729,8 @@ func (d *database) dropOwnedColumnSequencesLocked(tableName, colName string) err
 	}
 	if published, err := d.persistCatalogLocked(); err != nil {
 		if !published {
-			for name, meta := range saved {
-				d.catalog.Sequences[name] = meta
+			for _, sv := range saved {
+				d.catalog.Sequences[sv.name] = sv.meta
 			}
 		} else {
 			_ = d.retireSequences(dropped)

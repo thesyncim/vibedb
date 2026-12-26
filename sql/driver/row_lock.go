@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -97,8 +98,51 @@ func (e *rowLockEntry) removeHolder(owner *tx) bool {
 // never held while waiting on a conflicting lock, and every transaction
 // releases its held locks in tx.finish() (both COMMIT and ROLLBACK).
 type rowLockTable struct {
-	mu      sync.Mutex
-	entries map[rowLockKey]*rowLockEntry
+	mu    sync.Mutex
+	index *bytemap.Table[uint32]
+	slots []rowLockEntry
+	free  []uint32
+}
+
+func appendRowLockKey(dst []byte, table, pk string) []byte {
+	dst = append(dst[:0], table...)
+	dst = append(dst, 0)
+	return append(dst, pk...)
+}
+
+func (rl *rowLockTable) getOrCreateSlotLocked(keyBytes []byte) (uint32, *rowLockEntry) {
+	if rl.index == nil {
+		rl.index = bytemap.NewTable[uint32](0)
+	}
+	if slot, ok := rl.index.Get(keyBytes); ok {
+		return slot, &rl.slots[slot]
+	}
+	var slot uint32
+	if n := len(rl.free); n > 0 {
+		slot = rl.free[n-1]
+		rl.free = rl.free[:n-1]
+	} else {
+		slot = uint32(len(rl.slots))
+		rl.slots = append(rl.slots, rowLockEntry{})
+	}
+	rl.index.Put(keyBytes, slot)
+	return slot, &rl.slots[slot]
+}
+
+func (rl *rowLockTable) lenLocked() int {
+	if rl.index == nil {
+		return 0
+	}
+	return rl.index.Len()
+}
+
+func (rl *rowLockTable) reclaimSlotLocked(keyBytes []byte, slot uint32) {
+	rl.index.Delete(keyBytes)
+	e := &rl.slots[slot]
+	clear(e.holders)
+	e.holders = e.holders[:0]
+	e.waitCh = nil
+	rl.free = append(rl.free, slot)
 }
 
 // acquire takes mode on (table, pk) for owner. transitioned reports that the
@@ -113,19 +157,14 @@ func (rl *rowLockTable) acquire(
 	skipLocked bool,
 ) (acquired bool, waited bool, transitioned bool, err error) {
 	key := rowLockKey{table: table, pk: pk}
+	var keyBuf [128]byte
+	keyBytes := appendRowLockKey(keyBuf[:0], table, pk)
 	for {
 		if err := ctx.Err(); err != nil {
 			return false, waited, false, err
 		}
 		rl.mu.Lock()
-		if rl.entries == nil {
-			rl.entries = make(map[rowLockKey]*rowLockEntry)
-		}
-		entry := rl.entries[key]
-		if entry == nil {
-			entry = &rowLockEntry{}
-			rl.entries[key] = entry
-		}
+		slot, entry := rl.getOrCreateSlotLocked(keyBytes)
 		own := entry.holderIndex(owner)
 		if own >= 0 && entry.holders[own].mode >= mode {
 			rl.mu.Unlock()
@@ -149,7 +188,7 @@ func (rl *rowLockTable) acquire(
 			return true, waited, true, nil
 		}
 		if own < 0 && len(entry.holders) == 0 {
-			delete(rl.entries, key)
+			rl.reclaimSlotLocked(keyBytes, slot)
 		}
 
 		// Lock conflict with another active transaction.
@@ -187,23 +226,29 @@ func (rl *rowLockTable) releaseFrom(owner *tx, startIdx int) {
 	if owner == nil || startIdx >= len(owner.rowLocks) {
 		return
 	}
+	var keyBuf [128]byte
 	rl.mu.Lock()
-	for i := startIdx; i < len(owner.rowLocks); i++ {
-		key := owner.rowLocks[i]
-		entry := rl.entries[key]
-		if entry == nil {
-			continue
-		}
-		if entry.removeHolder(owner) {
-			if entry.waitCh != nil {
-				close(entry.waitCh)
-				entry.waitCh = nil
+	if rl.index != nil {
+		for i := startIdx; i < len(owner.rowLocks); i++ {
+			key := owner.rowLocks[i]
+			keyBytes := appendRowLockKey(keyBuf[:0], key.table, key.pk)
+			slot, ok := rl.index.Get(keyBytes)
+			if !ok {
+				continue
 			}
-			if len(entry.holders) == 0 {
-				delete(rl.entries, key)
+			entry := &rl.slots[slot]
+			if entry.removeHolder(owner) {
+				if entry.waitCh != nil {
+					close(entry.waitCh)
+					entry.waitCh = nil
+				}
+				if len(entry.holders) == 0 {
+					rl.reclaimSlotLocked(keyBytes, slot)
+				}
 			}
 		}
 	}
+	clear(owner.rowLocks[startIdx:])
 	owner.rowLocks = owner.rowLocks[:startIdx]
 	rl.mu.Unlock()
 }
@@ -215,31 +260,33 @@ func (rl *rowLockTable) releaseExcept(
 	owner *tx,
 	startIdx int,
 	table string,
-	keep map[string]struct{},
+	keep *bytemap.Set,
 ) {
 	if owner == nil || startIdx >= len(owner.rowLocks) {
 		return
 	}
+	var keyBuf [128]byte
 	rl.mu.Lock()
 	writeIdx := startIdx
 	for i := startIdx; i < len(owner.rowLocks); i++ {
 		key := owner.rowLocks[i]
-		if key.table == table {
-			if _, ok := keep[key.pk]; ok {
-				owner.rowLocks[writeIdx] = key
-				writeIdx++
-				continue
-			}
+		if key.table == table && keep != nil && keep.HasString(key.pk) {
+			owner.rowLocks[writeIdx] = key
+			writeIdx++
+			continue
 		}
-		entry := rl.entries[key]
-		if entry != nil {
-			if entry.removeHolder(owner) {
-				if entry.waitCh != nil {
-					close(entry.waitCh)
-					entry.waitCh = nil
-				}
-				if len(entry.holders) == 0 {
-					delete(rl.entries, key)
+		if rl.index != nil {
+			keyBytes := appendRowLockKey(keyBuf[:0], key.table, key.pk)
+			if slot, ok := rl.index.Get(keyBytes); ok {
+				entry := &rl.slots[slot]
+				if entry.removeHolder(owner) {
+					if entry.waitCh != nil {
+						close(entry.waitCh)
+						entry.waitCh = nil
+					}
+					if len(entry.holders) == 0 {
+						rl.reclaimSlotLocked(keyBytes, slot)
+					}
 				}
 			}
 		}
@@ -532,11 +579,12 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 			// Reconcile any locks acquired on a prior Read Committed retry
 			// iteration: drop locks for rows that no longer match WHERE.
 			if len(owner.rowLocks) > lockMark {
-				keep := make(map[string]struct{}, len(candidatePKs))
+				var keep bytemap.Set
+				keep.Reserve(len(candidatePKs))
 				for _, pk := range candidatePKs {
-					keep[pk] = struct{}{}
+					keep.AddString(pk)
 				}
-				s.conn.db.rowLocks.releaseExcept(owner, lockMark, tableName, keep)
+				s.conn.db.rowLocks.releaseExcept(owner, lockMark, tableName, &keep)
 			}
 
 			// Blocking or NOWAIT lock acquisition.
@@ -754,18 +802,18 @@ func (s *stmt) emptyRowLockSource() (query.Source, error) {
 		return query.FromSnapshot(store.Snapshot{}), nil
 	}
 	var db store.Database
-	seen := make(map[string]struct{}, len(s.dependencies)+1)
+	var seen bytemap.Set
+	seen.Reserve(len(s.dependencies) + 1)
 	if col := s.query.Table(); col != "" {
-		seen[col] = struct{}{}
+		seen.AddString(col)
 		if _, err := db.CreateTable(col, store.Options{}); err != nil {
 			return query.Source{}, err
 		}
 	}
 	for _, dep := range s.dependencies {
-		if _, dup := seen[dep.name]; dup {
+		if !seen.AddString(dep.name) {
 			continue
 		}
-		seen[dep.name] = struct{}{}
 		if _, err := db.CreateTable(dep.name, store.Options{}); err != nil {
 			return query.Source{}, err
 		}
@@ -781,9 +829,10 @@ func (c *conn) materializeTransactionLockedJoinSource(
 	lockedPKs []string,
 	dependencies []physicalDependency,
 ) (query.Source, error) {
-	allowed := make(map[string]struct{}, len(lockedPKs))
+	var allowed bytemap.Set
+	allowed.Reserve(len(lockedPKs))
 	for _, pk := range lockedPKs {
-		allowed[pk] = struct{}{}
+		allowed.AddString(pk)
 	}
 	rows := func(visit joinRowVisitor) error {
 		if transaction.done {
@@ -800,10 +849,8 @@ func (c *conn) materializeTransactionLockedJoinSource(
 					if err := ctx.Err(); err != nil {
 						return err
 					}
-					if restrict {
-						if _, ok := allowed[string(key)]; !ok {
-							return nil
-						}
+					if restrict && !allowed.Has(key) {
+						return nil
 					}
 					if shadowed := state.writes.has(string(key)); shadowed {
 						return nil
@@ -821,10 +868,8 @@ func (c *conn) materializeTransactionLockedJoinSource(
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if restrict {
-					if _, ok := allowed[key]; !ok {
-						continue
-					}
+				if restrict && !allowed.HasString(key) {
+					continue
 				}
 				if mutation.remove {
 					continue
@@ -846,11 +891,11 @@ func (c *conn) materializeAutocommitLockedJoinSource(
 	lockedPKs []string,
 	dependencies []physicalDependency,
 ) (query.Source, error) {
-	var allowed map[string]struct{}
+	var allowed *bytemap.Set
 	if lockedPKs != nil {
-		allowed = make(map[string]struct{}, len(lockedPKs))
+		allowed = bytemap.NewSet(len(lockedPKs))
 		for _, pk := range lockedPKs {
-			allowed[pk] = struct{}{}
+			allowed.AddString(pk)
 		}
 	}
 	rows := func(visit joinRowVisitor) error {
@@ -898,10 +943,8 @@ func (c *conn) materializeAutocommitLockedJoinSource(
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				if restrict {
-					if _, ok := allowed[string(key)]; !ok {
-						return nil
-					}
+				if restrict && !allowed.Has(key) {
+					return nil
 				}
 				return visit(name, key, document)
 			}); err != nil {

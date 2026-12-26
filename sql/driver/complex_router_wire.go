@@ -5,7 +5,9 @@ import (
 	"cmp"
 	"context"
 	sqldriver "database/sql/driver"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"slices"
 	"strconv"
@@ -252,7 +254,53 @@ type semiJoinFTSResult struct {
 type semiJoinFTSCache struct {
 	parentTok complexTableToken
 	memberTok complexTableToken
-	entries   map[string]*semiJoinFTSResult
+	index     *bytemap.Table[uint32]
+	results   []*semiJoinFTSResult
+}
+
+func (c *semiJoinFTSCache) lookup(key string) (*semiJoinFTSResult, bool) {
+	if c == nil || c.index == nil {
+		return nil, false
+	}
+	idx, ok := c.index.GetString(key)
+	if !ok {
+		return nil, false
+	}
+	return c.results[idx], true
+}
+
+func buildSemiJoinFTSCache(
+	pTok, mTok complexTableToken,
+	prev *semiJoinFTSCache,
+	key string,
+	res *semiJoinFTSResult,
+) *semiJoinFTSCache {
+	var results []*semiJoinFTSResult
+	var idx *bytemap.Table[uint32]
+	if prev != nil && prev.parentTok == pTok && prev.memberTok == mTok && len(prev.results) < semiJoinFTSMaxCacheEntries {
+		idx = bytemap.NewTable[uint32](len(prev.results) + 1)
+		results = make([]*semiJoinFTSResult, len(prev.results), len(prev.results)+1)
+		copy(results, prev.results)
+		prev.index.Iterate(func(k []byte, v uint32) bool {
+			idx.Put(k, v)
+			return true
+		})
+	} else {
+		idx = bytemap.NewTable[uint32](1)
+		results = make([]*semiJoinFTSResult, 0, 1)
+	}
+	if existing, dup := idx.GetString(key); dup {
+		results[existing] = res
+	} else {
+		idx.PutString(key, uint32(len(results)))
+		results = append(results, res)
+	}
+	return &semiJoinFTSCache{
+		parentTok: pTok,
+		memberTok: mTok,
+		index:     idx,
+		results:   results,
+	}
 }
 
 type complexTableToken struct {
@@ -284,14 +332,14 @@ type complexSnapIndex struct {
 	// Rank-ordered dense arrays: index r in [0, numRows) is exact
 	// (GREATEST(ts1, ts2) DESC NULLS LAST, pk ASC) position.
 	numRows    int
-	scopes     []string
 	pks        []string
 	pkVals     []sqldriver.Value
 	deleted    []bool
 	boolNames  []string
 	boolTrue   [][]uint64 // per bool col: bit r set iff value is strictly true
 	attrOffs   []uint32
-	attrKV     []complexKV
+	attrKV     []complexKVSpan
+	attrArena  []byte
 	minMember  []string
 	minMemVals []sqldriver.Value
 	hasMinMem  []bool
@@ -387,16 +435,27 @@ func (idx *complexSnapIndex) rowIsTrue(colIdx int, rank uint32) bool {
 	return (bm[w] & (uint64(1) << (rank & 63))) != 0
 }
 
+type complexKVSpan struct {
+	kOff uint32
+	kLen uint32
+	vOff uint32
+	vLen uint32
+}
+
 func (idx *complexSnapIndex) rowAttrsMatch(rank uint32, contains []complexKV, notKeys []string) bool {
 	if len(contains) == 0 && len(notKeys) == 0 {
 		return true
 	}
 	lo, hi := idx.attrOffs[rank], idx.attrOffs[rank+1]
 	kvs := idx.attrKV[lo:hi]
+	arena := idx.attrArena
 	for _, req := range contains {
 		ok := false
 		for i := range kvs {
-			if kvs[i].key == req.key && kvs[i].val == req.val {
+			sp := kvs[i]
+			if int(sp.kLen) == len(req.key) && int(sp.vLen) == len(req.val) &&
+				string(arena[sp.kOff:sp.kOff+sp.kLen]) == req.key &&
+				string(arena[sp.vOff:sp.vOff+sp.vLen]) == req.val {
 				ok = true
 				break
 			}
@@ -407,7 +466,8 @@ func (idx *complexSnapIndex) rowAttrsMatch(rank uint32, contains []complexKV, no
 	}
 	for _, nk := range notKeys {
 		for i := range kvs {
-			if kvs[i].key == nk {
+			sp := kvs[i]
+			if int(sp.kLen) == len(nk) && string(arena[sp.kOff:sp.kOff+sp.kLen]) == nk {
 				return false
 			}
 		}
@@ -783,6 +843,362 @@ func evalSortedUnion(a, b []uint32, rowOK func(uint32) bool, emit func(uint32) b
 	}
 }
 
+type complexParentRowDecoder struct {
+	plan         *complexRouterPlan
+	boolNames    []string
+	boolIdx      *bytemap.Table[int]
+	tmp          []byte
+	scope        string
+	pk           string
+	deleted      bool
+	t1           int64
+	ok1          bool
+	t2           int64
+	ok2          bool
+	boolMask     uint64
+	kvs          []complexKV
+	hasComplexJS bool
+	tsv          string
+}
+
+func (d *complexParentRowDecoder) reset() {
+	d.scope = ""
+	d.pk = ""
+	d.deleted = false
+	d.t1 = 0
+	d.ok1 = false
+	d.t2 = 0
+	d.ok2 = false
+	d.boolMask = 0
+	d.kvs = d.kvs[:0]
+	d.hasComplexJS = false
+	d.tsv = ""
+}
+
+func (d *complexParentRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
+	if err := c.BeginObject("parent"); err != nil {
+		return c, err
+	}
+	p := d.plan
+	for first := true; ; first = false {
+		k, ok, err := c.NextField(first)
+		if err != nil {
+			return c, err
+		}
+		if !ok {
+			break
+		}
+		if k == p.scopeCol {
+			rv, rerr := c.Raw()
+			if rerr != nil {
+				return c, rerr
+			}
+			d.scope, d.tmp = stringifyComplexRawValue(rv, d.tmp)
+			continue
+		}
+		if k == p.pkCol {
+			rv, rerr := c.Raw()
+			if rerr != nil {
+				return c, rerr
+			}
+			d.pk, d.tmp = stringifyComplexRawValue(rv, d.tmp)
+			continue
+		}
+		if p.delCol != "" && k == p.delCol {
+			rv, rerr := c.Raw()
+			if rerr != nil {
+				return c, rerr
+			}
+			if !rv.IsNull() {
+				d.deleted = true
+			}
+			continue
+		}
+		if k == p.ts1Col {
+			rv, rerr := c.Raw()
+			if rerr != nil {
+				return c, rerr
+			}
+			d.t1, d.ok1 = asComplexRawInt64(rv)
+			continue
+		}
+		if k == p.ts2Col {
+			rv, rerr := c.Raw()
+			if rerr != nil {
+				return c, rerr
+			}
+			d.t2, d.ok2 = asComplexRawInt64(rv)
+			continue
+		}
+		if p.jsonCol != "" && k == p.jsonCol {
+			rv, rerr := c.Raw()
+			if rerr != nil {
+				return c, rerr
+			}
+			if rv.Kind() == jsondoc.Object {
+				var fd complexFlatKVDecoder
+				fd.out = d.kvs
+				fd.tmp = d.tmp
+				fd.allowNull = true
+				if uerr := vibejson.Unmarshal(rv.Src, &fd); uerr != nil {
+					d.hasComplexJS = true
+				} else {
+					d.kvs = fd.out
+					d.tmp = fd.tmp
+				}
+			}
+			continue
+		}
+		if p.parentTSVCol != "" && k == p.parentTSVCol {
+			rv, rerr := c.Raw()
+			if rerr != nil {
+				return c, rerr
+			}
+			if rv.Kind() == jsondoc.String {
+				var okText bool
+				d.tmp, okText, _ = rv.AppendText(d.tmp[:0])
+				if okText && len(d.tmp) > 0 {
+					d.tsv = string(d.tmp)
+				}
+			}
+			continue
+		}
+		if bi, isBool := d.boolIdx.GetString(k); isBool {
+			rv, rerr := c.Raw()
+			if rerr != nil {
+				return c, rerr
+			}
+			if bv, bok := rv.Bool(); bok && bv {
+				d.boolMask |= uint64(1) << uint(bi)
+			}
+			continue
+		}
+		if err := c.Skip(); err != nil {
+			return c, err
+		}
+	}
+	return c, nil
+}
+
+type complexAcctRowDecoder struct {
+	plan    *complexRouterPlan
+	tmp     []byte
+	scope   string
+	acctKey string
+	tsv     string
+}
+
+func (d *complexAcctRowDecoder) reset() {
+	d.scope = ""
+	d.acctKey = ""
+	d.tsv = ""
+}
+
+func (d *complexAcctRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
+	if err := c.BeginObject("acct"); err != nil {
+		return c, err
+	}
+	p := d.plan
+	for first := true; ; first = false {
+		k, ok, err := c.NextField(first)
+		if err != nil {
+			return c, err
+		}
+		if !ok {
+			break
+		}
+		switch k {
+		case p.scopeCol:
+			rv, rerr := c.Raw()
+			if rerr != nil {
+				return c, rerr
+			}
+			d.scope, d.tmp = stringifyComplexRawValue(rv, d.tmp)
+		case p.acctKeyCol:
+			rv, rerr := c.Raw()
+			if rerr != nil {
+				return c, rerr
+			}
+			d.acctKey, d.tmp = stringifyComplexRawValue(rv, d.tmp)
+		case p.acctTSVCol:
+			rv, rerr := c.Raw()
+			if rerr != nil {
+				return c, rerr
+			}
+			if rv.Kind() == jsondoc.String {
+				var okText bool
+				d.tmp, okText, _ = rv.AppendText(d.tmp[:0])
+				if okText && len(d.tmp) > 0 {
+					d.tsv = string(d.tmp)
+				}
+			}
+		default:
+			if err := c.Skip(); err != nil {
+				return c, err
+			}
+		}
+	}
+	return c, nil
+}
+
+type complexMemberRowDecoder struct {
+	plan      *complexRouterPlan
+	tmp       []byte
+	scope     string
+	pk        string
+	memberKey string
+	deleted   bool
+}
+
+func (d *complexMemberRowDecoder) reset() {
+	d.scope = ""
+	d.pk = ""
+	d.memberKey = ""
+	d.deleted = false
+}
+
+func (d *complexMemberRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
+	if err := c.BeginObject("member"); err != nil {
+		return c, err
+	}
+	p := d.plan
+	for first := true; ; first = false {
+		k, ok, err := c.NextField(first)
+		if err != nil {
+			return c, err
+		}
+		if !ok {
+			break
+		}
+		if p.memberDelCol != "" && k == p.memberDelCol {
+			rv, rerr := c.Raw()
+			if rerr != nil {
+				return c, rerr
+			}
+			if !rv.IsNull() {
+				d.deleted = true
+			}
+			continue
+		}
+		switch k {
+		case p.scopeCol:
+			rv, rerr := c.Raw()
+			if rerr != nil {
+				return c, rerr
+			}
+			d.scope, d.tmp = stringifyComplexRawValue(rv, d.tmp)
+		case p.pkCol:
+			rv, rerr := c.Raw()
+			if rerr != nil {
+				return c, rerr
+			}
+			d.pk, d.tmp = stringifyComplexRawValue(rv, d.tmp)
+		case p.memberKeyCol:
+			rv, rerr := c.Raw()
+			if rerr != nil {
+				return c, rerr
+			}
+			d.memberKey, d.tmp = stringifyComplexRawValue(rv, d.tmp)
+		default:
+			if err := c.Skip(); err != nil {
+				return c, err
+			}
+		}
+	}
+	return c, nil
+}
+
+type complexFlatKVDecoder struct {
+	out       []complexKV
+	tmp       []byte
+	allowNull bool
+}
+
+func (d *complexFlatKVDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
+	if err := c.BeginObject("flat"); err != nil {
+		return c, err
+	}
+	for first := true; ; first = false {
+		k, ok, err := c.NextField(first)
+		if err != nil {
+			return c, err
+		}
+		if !ok {
+			break
+		}
+		rv, rerr := c.Raw()
+		if rerr != nil {
+			return c, rerr
+		}
+		key := strings.Clone(k)
+		switch rv.Kind() {
+		case jsondoc.String:
+			var okText bool
+			var terr error
+			d.tmp, okText, terr = rv.AppendText(d.tmp[:0])
+			if terr != nil || !okText {
+				return c, errors.New("invalid string")
+			}
+			d.out = append(d.out, complexKV{key: key, val: string(d.tmp)})
+		case jsondoc.Bool:
+			b, _ := rv.Bool()
+			d.out = append(d.out, complexKV{key: key, val: strconv.FormatBool(b)})
+		case jsondoc.Number:
+			f, okF := rv.Float64()
+			if !okF {
+				return c, errors.New("invalid number")
+			}
+			d.out = append(d.out, complexKV{key: key, val: strconv.FormatFloat(f, 'g', -1, 64)})
+		case jsondoc.Null:
+			if !d.allowNull {
+				return c, errors.New("null not allowed")
+			}
+			d.out = append(d.out, complexKV{key: key, val: ""})
+		default:
+			return c, errors.New("unsupported nested value")
+		}
+	}
+	return c, nil
+}
+
+func stringifyComplexRawValue(rv vibejson.RawValue, tmp []byte) (string, []byte) {
+	switch rv.Kind() {
+	case jsondoc.String:
+		var ok bool
+		tmp, ok, _ = rv.AppendText(tmp[:0])
+		if ok {
+			return string(tmp), tmp
+		}
+		return "", tmp
+	case jsondoc.Number:
+		if i, ok := rv.Int64(); ok {
+			return strconv.FormatInt(i, 10), tmp
+		}
+		if f, ok := rv.Float64(); ok {
+			return strconv.FormatInt(int64(f), 10), tmp
+		}
+		return "", tmp
+	case jsondoc.Bool:
+		b, _ := rv.Bool()
+		return strconv.FormatBool(b), tmp
+	default:
+		return "", tmp
+	}
+}
+
+func asComplexRawInt64(rv vibejson.RawValue) (int64, bool) {
+	if rv.Kind() != jsondoc.Number {
+		return 0, false
+	}
+	if i, ok := rv.Int64(); ok {
+		return i, true
+	}
+	if f, ok := rv.Float64(); ok {
+		return int64(f), true
+	}
+	return 0, false
+}
+
 func buildComplexSnapIndex(
 	plan *complexRouterPlan,
 	pMeta, mMeta, aMeta *tableMeta,
@@ -838,66 +1254,55 @@ func buildComplexSnapIndex(
 	var tsv pgfts.TSVector
 	var scratch []byte
 	var err error
+	var boolIdx bytemap.Table[int]
+	boolIdx.Reserve(len(boolNames))
+	for bi, bn := range boolNames {
+		boolIdx.PutString(bn, bi)
+	}
+	pDec := complexParentRowDecoder{
+		plan:      plan,
+		boolNames: boolNames,
+		boolIdx:   &boolIdx,
+	}
 	scratch, err = pSnap.RangeRawBuffer(scratch, func(_, val []byte) error {
-		var obj map[string]any
-		if err := json.Unmarshal(val, &obj); err != nil {
+		pDec.reset()
+		if err := vibejson.Unmarshal(val, &pDec); err != nil {
 			return err
 		}
+		if pDec.hasComplexJS {
+			hasComplexJS = true
+		}
 		rp := rawParent{
-			scope: stringifyComplexScalar(obj[plan.scopeCol]),
-			pk:    stringifyComplexScalar(obj[plan.pkCol]),
+			scope:   pDec.scope,
+			pk:      pDec.pk,
+			deleted: pDec.deleted,
 		}
-		if plan.delCol != "" && obj[plan.delCol] != nil {
-			rp.deleted = true
-		}
-		t1, ok1 := asComplexInt64(obj[plan.ts1Col])
-		t2, ok2 := asComplexInt64(obj[plan.ts2Col])
 		switch {
-		case ok1 && ok2:
+		case pDec.ok1 && pDec.ok2:
 			rp.sortValid = true
-			rp.sortTS = max(t1, t2)
-		case ok1:
+			rp.sortTS = max(pDec.t1, pDec.t2)
+		case pDec.ok1:
 			rp.sortValid = true
-			rp.sortTS = t1
-		case ok2:
+			rp.sortTS = pDec.t1
+		case pDec.ok2:
 			rp.sortValid = true
-			rp.sortTS = t2
+			rp.sortTS = pDec.t2
 		}
-		for bi, bn := range boolNames {
-			if bv, ok := obj[bn].(bool); ok && bv {
-				rp.boolMask |= uint64(1) << uint(bi)
-			}
+		rp.boolMask = pDec.boolMask
+		if len(pDec.kvs) > 0 {
+			rp.kvs = make([]complexKV, len(pDec.kvs))
+			copy(rp.kvs, pDec.kvs)
 		}
-		if plan.jsonCol != "" {
-			if m, ok := obj[plan.jsonCol].(map[string]any); ok {
-				for k, v := range m {
-					switch tv := v.(type) {
-					case string:
-						rp.kvs = append(rp.kvs, complexKV{key: k, val: tv})
-					case bool:
-						rp.kvs = append(rp.kvs, complexKV{key: k, val: strconv.FormatBool(tv)})
-					case float64:
-						rp.kvs = append(rp.kvs, complexKV{key: k, val: strconv.FormatFloat(tv, 'g', -1, 64)})
-					case nil:
-						rp.kvs = append(rp.kvs, complexKV{key: k, val: ""})
-					default:
-						hasComplexJS = true
-					}
+		if pDec.tsv != "" {
+			if perr := pgfts.ParseTSVectorInto(&tsv, pDec.tsv); perr == nil && len(tsv.Entries) > 0 {
+				rp.tsvStart = len(tsvSpans)
+				for i := range tsv.Entries {
+					lex := tsv.LexemeBytes(i)
+					off := uint32(len(tsvArena))
+					tsvArena = append(tsvArena, lex...)
+					tsvSpans = append(tsvSpans, byteSpan{off: off, len: uint32(len(lex))})
 				}
-			}
-		}
-		if plan.parentTSVCol != "" {
-			if ts, ok := obj[plan.parentTSVCol].(string); ok && ts != "" {
-				if perr := pgfts.ParseTSVectorInto(&tsv, ts); perr == nil && len(tsv.Entries) > 0 {
-					rp.tsvStart = len(tsvSpans)
-					for i := range tsv.Entries {
-						lex := tsv.LexemeBytes(i)
-						off := uint32(len(tsvArena))
-						tsvArena = append(tsvArena, lex...)
-						tsvSpans = append(tsvSpans, byteSpan{off: off, len: uint32(len(lex))})
-					}
-					rp.tsvEnd = len(tsvSpans)
-				}
+				rp.tsvEnd = len(tsvSpans)
 			}
 		}
 		rows = append(rows, rp)
@@ -944,7 +1349,6 @@ func buildComplexSnapIndex(
 		jsonCol:       plan.jsonCol,
 		hasComplexJS:  hasComplexJS,
 		numRows:       n,
-		scopes:        make([]string, n),
 		pks:           make([]string, n),
 		pkVals:        make([]sqldriver.Value, n),
 		deleted:       make([]bool, n),
@@ -980,7 +1384,6 @@ func buildComplexSnapIndex(
 	for r := range n {
 		rp := &rows[r]
 		rk := uint32(r)
-		idx.scopes[r] = rp.scope
 		idx.pks[r] = rp.pk
 		idx.pkVals[r] = rp.pk
 		idx.deleted[r] = rp.deleted
@@ -995,7 +1398,18 @@ func buildComplexSnapIndex(
 			appendPosting(idx.publicLists, byteview.Bytes(rp.scope), rk, false)
 		}
 		idx.attrOffs[r] = uint32(len(idx.attrKV))
-		idx.attrKV = append(idx.attrKV, rp.kvs...)
+		for _, kv := range rp.kvs {
+			kOff := uint32(len(idx.attrArena))
+			idx.attrArena = append(idx.attrArena, kv.key...)
+			vOff := uint32(len(idx.attrArena))
+			idx.attrArena = append(idx.attrArena, kv.val...)
+			idx.attrKV = append(idx.attrKV, complexKVSpan{
+				kOff: kOff,
+				kLen: uint32(len(kv.key)),
+				vOff: vOff,
+				vLen: uint32(len(kv.val)),
+			})
+		}
 		if !rp.deleted {
 			for ti := rp.tsvStart; ti < rp.tsvEnd; ti++ {
 				sp := tsvSpans[ti]
@@ -1012,18 +1426,16 @@ func buildComplexSnapIndex(
 	var acctTermSpans []byteSpan
 	if aSnap != nil && plan.acctKeyCol != "" && plan.acctTSVCol != "" {
 		acctTerms = bytemap.NewTable[byteSpan](0)
+		aDec := complexAcctRowDecoder{plan: plan}
 		scratch, err = aSnap.RangeRawBuffer(scratch[:0], func(_, val []byte) error {
-			var obj map[string]any
-			if err := json.Unmarshal(val, &obj); err != nil {
+			aDec.reset()
+			if err := vibejson.Unmarshal(val, &aDec); err != nil {
 				return err
 			}
-			sc := stringifyComplexScalar(obj[plan.scopeCol])
-			ak := stringifyComplexScalar(obj[plan.acctKeyCol])
-			ts, ok := obj[plan.acctTSVCol].(string)
-			if !ok || ts == "" {
+			if aDec.tsv == "" {
 				return nil
 			}
-			if perr := pgfts.ParseTSVectorInto(&tsv, ts); perr == nil && len(tsv.Entries) > 0 {
+			if perr := pgfts.ParseTSVectorInto(&tsv, aDec.tsv); perr == nil && len(tsv.Entries) > 0 {
 				start := uint32(len(acctTermSpans))
 				for i := range tsv.Entries {
 					lex := tsv.LexemeBytes(i)
@@ -1031,7 +1443,7 @@ func buildComplexSnapIndex(
 					acctTermArena = append(acctTermArena, lex...)
 					acctTermSpans = append(acctTermSpans, byteSpan{off: off, len: uint32(len(lex))})
 				}
-				keyBuf = appendComplexPairKey(keyBuf, sc, ak)
+				keyBuf = appendComplexPairKey(keyBuf, aDec.scope, aDec.acctKey)
 				acctTerms.Put(keyBuf, byteSpan{off: start, len: uint32(len(tsv.Entries))})
 			}
 			return nil
@@ -1042,17 +1454,16 @@ func buildComplexSnapIndex(
 	}
 
 	// Scan child membership rows and populate rank-sorted lists + minMember.
+	mDec := complexMemberRowDecoder{plan: plan}
 	scratch, err = mSnap.RangeRawBuffer(scratch[:0], func(_, val []byte) error {
-		var obj map[string]any
-		if err := json.Unmarshal(val, &obj); err != nil {
+		mDec.reset()
+		if err := vibejson.Unmarshal(val, &mDec); err != nil {
 			return err
 		}
-		if plan.memberDelCol != "" && obj[plan.memberDelCol] != nil {
+		if mDec.deleted {
 			return nil
 		}
-		sc := stringifyComplexScalar(obj[plan.scopeCol])
-		pk := stringifyComplexScalar(obj[plan.pkCol])
-		mk := stringifyComplexScalar(obj[plan.memberKeyCol])
+		sc, pk, mk := mDec.scope, mDec.pk, mDec.memberKey
 		keyBuf = appendComplexPairKey(keyBuf, sc, pk)
 		rk, ok := pkToRank.Get(keyBuf)
 		if !ok || idx.deleted[rk] {
@@ -1106,35 +1517,6 @@ func sortUniqueUint32(s []uint32) []uint32 {
 }
 
 const sqlFieldBool = 1 << 4 // matches store.SchemaBool bit without importing extra helpers
-
-func stringifyComplexScalar(v any) string {
-	switch tv := v.(type) {
-	case string:
-		return tv
-	case float64:
-		return strconv.FormatInt(int64(tv), 10)
-	case int64:
-		return strconv.FormatInt(tv, 10)
-	case bool:
-		return strconv.FormatBool(tv)
-	default:
-		return ""
-	}
-}
-
-func asComplexInt64(v any) (int64, bool) {
-	switch tv := v.(type) {
-	case float64:
-		return int64(tv), true
-	case int64:
-		return tv, true
-	case json.Number:
-		i, err := tv.Int64()
-		return i, err == nil
-	default:
-		return 0, false
-	}
-}
 
 // ============================================================================
 // Purely Structural AST Matcher (ZERO hardcoded table or column names)
@@ -1680,24 +2062,11 @@ func matchDriverIsNotTrue(term *sqlast.Expr) (string, bool) {
 }
 
 func parseFlatJSONObject(raw string) ([]complexKV, bool) {
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+	var dec complexFlatKVDecoder
+	if err := vibejson.Unmarshal(byteview.Bytes(raw), &dec); err != nil {
 		return nil, false
 	}
-	out := make([]complexKV, 0, len(obj))
-	for k, v := range obj {
-		switch tv := v.(type) {
-		case string:
-			out = append(out, complexKV{key: k, val: tv})
-		case bool:
-			out = append(out, complexKV{key: k, val: strconv.FormatBool(tv)})
-		case float64:
-			out = append(out, complexKV{key: k, val: strconv.FormatFloat(tv, 'g', -1, 64)})
-		default:
-			return nil, false
-		}
-	}
-	return out, true
+	return dec.out, true
 }
 
 func flattenAndExprs(e *sqlast.Expr, dst []*sqlast.Expr) []*sqlast.Expr {
@@ -1747,11 +2116,14 @@ const (
 
 type semiJoinKeySet struct {
 	strSet *bytemap.Set
-	intSet map[int64]struct{}
+	intSet *bytemap.Set
 }
 
 func (s *semiJoinKeySet) len() int {
-	n := len(s.intSet)
+	n := 0
+	if s.intSet != nil {
+		n += s.intSet.Len()
+	}
 	if s.strSet != nil {
 		n += s.strSet.Len()
 	}
@@ -1763,11 +2135,12 @@ func (s *semiJoinKeySet) containsBytes(raw []byte) bool {
 }
 
 func (s *semiJoinKeySet) containsInt(v int64) bool {
-	if len(s.intSet) == 0 {
+	if s.intSet == nil {
 		return false
 	}
-	_, ok := s.intSet[v]
-	return ok
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(v))
+	return s.intSet.Has(buf[:])
 }
 
 type semiJoinCand struct {
@@ -2254,7 +2627,7 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 	mTok := complexTableToken{name: sj.memberTable, schemaRev: mt.schemaRev, pos: mt.collection.ImagePosition(), rowCount: mt.collection.Len()}
 
 	if sc := cache.sjFTS.Load(); sc != nil && sc.parentTok == pTok && sc.memberTok == mTok {
-		if res, ok := sc.entries[sj.queryKey]; ok {
+		if res, ok := sc.lookup(sj.queryKey); ok {
 			db.mu.RUnlock()
 			return returnSemiJoinFTSResult(cache, res, sj), true, nil
 		}
@@ -2407,21 +2780,7 @@ func storeSemiJoinFTSCache(
 ) {
 	cache.mu.Lock()
 	cur := cache.sjFTS.Load()
-	var nextEntries map[string]*semiJoinFTSResult
-	if cur != nil && cur.parentTok == pTok && cur.memberTok == mTok && len(cur.entries) < semiJoinFTSMaxCacheEntries {
-		nextEntries = make(map[string]*semiJoinFTSResult, len(cur.entries)+1)
-		for k, v := range cur.entries {
-			nextEntries[k] = v
-		}
-	} else {
-		nextEntries = make(map[string]*semiJoinFTSResult, 1)
-	}
-	nextEntries[key] = res
-	cache.sjFTS.Store(&semiJoinFTSCache{
-		parentTok: pTok,
-		memberTok: mTok,
-		entries:   nextEntries,
-	})
+	cache.sjFTS.Store(buildSemiJoinFTSCache(pTok, mTok, cur, key, res))
 	cache.mu.Unlock()
 }
 
@@ -2549,10 +2908,11 @@ func collectSemiJoinKeys(
 		case jsondoc.Number:
 			if iv, iok := parseJSONInt64Fast(val.Bytes()); iok {
 				if keySet.intSet == nil {
-					keySet.intSet = make(map[int64]struct{}, 64)
+					keySet.intSet = bytemap.NewSet(64)
 				}
-				if _, exists := keySet.intSet[iv]; !exists {
-					keySet.intSet[iv] = struct{}{}
+				var ibuf [8]byte
+				binary.LittleEndian.PutUint64(ibuf[:], uint64(iv))
+				if keySet.intSet.Add(ibuf[:]) {
 					intKeys = append(intKeys, iv)
 				}
 			}

@@ -20,7 +20,7 @@ func TestDriverRCU2ZeroAllocs(t *testing.T) {
 	var pc procedureCatalog
 	proc := &Procedure{}
 	pc.entries = map[string]*Procedure{"do_work": proc}
-	pc.snap.Store(&procedureSnap{entries: pc.entries, generation: 1})
+	pc.snap.Store(buildProcedureSnap(pc.entries, 1))
 	pc.generation.Store(1)
 
 	tr := newTrgmRegistry()
@@ -68,7 +68,7 @@ func TestDriverRCU2ConcurrentStress(t *testing.T) {
 	})
 	var pc procedureCatalog
 	pc.entries = map[string]*Procedure{"p": {}}
-	pc.snap.Store(&procedureSnap{entries: pc.entries, generation: 1})
+	pc.snap.Store(buildProcedureSnap(pc.entries, 1))
 	pc.generation.Store(1)
 
 	tr := newTrgmRegistry()
@@ -102,7 +102,7 @@ func TestDriverRCU2ConcurrentStress(t *testing.T) {
 		pc.mu.Lock()
 		pc.entries = next
 		nextGen := pc.generation.Load() + 1
-		pc.snap.Store(&procedureSnap{entries: next, generation: nextGen})
+		pc.snap.Store(buildProcedureSnap(next, nextGen))
 		pc.generation.Store(nextGen)
 		pc.mu.Unlock()
 
@@ -125,7 +125,7 @@ func BenchmarkDriverRCU2RegistriesParallel(b *testing.B) {
 	})
 	var pc procedureCatalog
 	pc.entries = map[string]*Procedure{"do_work": {}}
-	pc.snap.Store(&procedureSnap{entries: pc.entries, generation: 1})
+	pc.snap.Store(buildProcedureSnap(pc.entries, 1))
 	pc.generation.Store(1)
 
 	tr := newTrgmRegistry()
