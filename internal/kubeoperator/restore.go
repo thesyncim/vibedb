@@ -553,12 +553,15 @@ func restoreApplyOptions(in bootstrapApply) (sqldriver.ReplicatedApplyOptions, e
 		RequestLedgerCapacityBytes:       in.RequestLedgerCapacityBytes,
 		RequestLedgerCleanupReserveBytes: in.RequestLedgerCleanupReserveBytes,
 	}
-	for raw, destination := range map[string]*[sha256.Size]byte{
-		in.RequestLedgerRangeStart:    &options.RequestLedgerRangeStart,
-		in.RequestLedgerRangeEnd:      &options.RequestLedgerRangeEnd,
-		in.RequestLedgerRangeIdentity: &options.RequestLedgerRangeIdentity,
+	for _, field := range [...]struct {
+		raw string
+		dst *[sha256.Size]byte
+	}{
+		{in.RequestLedgerRangeStart, &options.RequestLedgerRangeStart},
+		{in.RequestLedgerRangeEnd, &options.RequestLedgerRangeEnd},
+		{in.RequestLedgerRangeIdentity, &options.RequestLedgerRangeIdentity},
 	} {
-		if raw != "" && decodeRestoreHex(destination[:], raw) != nil {
+		if field.raw != "" && decodeRestoreHex(field.dst[:], field.raw) != nil {
 			return sqldriver.ReplicatedApplyOptions{}, ErrBootstrap
 		}
 	}

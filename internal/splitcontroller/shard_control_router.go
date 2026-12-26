@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/servicetls"
@@ -283,7 +284,7 @@ type AuthenticatedShardControlClient struct {
 	mu      sync.Mutex
 	secure  *servicetls.Client
 	timeout time.Duration
-	nodes   atomic.Pointer[map[string]rafttransport.NodeID]
+	nodes   atomic.Pointer[bytemap.Table[rafttransport.NodeID]]
 }
 
 func NewAuthenticatedShardControlClient(
@@ -305,8 +306,7 @@ func NewAuthenticatedShardControlClient(
 	client := &AuthenticatedShardControlClient{
 		secure: secure, timeout: options.ProtocolTimeout,
 	}
-	nodes := controlEndpointNodes(endpoints)
-	client.nodes.Store(&nodes)
+	client.nodes.Store(controlEndpointNodes(endpoints))
 	return client, nil
 }
 
@@ -321,7 +321,7 @@ func (client *AuthenticatedShardControlClient) DoShardControl(
 	var expected rafttransport.NodeID
 	var configured bool
 	if nodesPtr != nil {
-		expected, configured = (*nodesPtr)[endpoint.ControlAddress]
+		expected, configured = nodesPtr.GetString(endpoint.ControlAddress)
 	}
 	if !configured || expected != endpoint.Node {
 		return shardcontrol.Response{}, fmt.Errorf("%w: control address %s is not configured for the route's node", ErrShardControlRoute, endpoint.ControlAddress)
@@ -345,15 +345,14 @@ func (client *AuthenticatedShardControlClient) Rotate(
 	if err = client.secure.Rotate(profile, resolved); err != nil {
 		return err
 	}
-	nodes := controlEndpointNodes(resolved)
-	client.nodes.Store(&nodes)
+	client.nodes.Store(controlEndpointNodes(resolved))
 	return nil
 }
 
-func controlEndpointNodes(endpoints []servicetls.Endpoint) map[string]rafttransport.NodeID {
-	result := make(map[string]rafttransport.NodeID, len(endpoints))
+func controlEndpointNodes(endpoints []servicetls.Endpoint) *bytemap.Table[rafttransport.NodeID] {
+	result := bytemap.NewTable[rafttransport.NodeID](len(endpoints))
 	for _, endpoint := range endpoints {
-		result[endpoint.Address] = endpoint.Node
+		result.PutString(endpoint.Address, endpoint.Node)
 	}
 	return result
 }
