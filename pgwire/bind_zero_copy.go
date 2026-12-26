@@ -49,7 +49,8 @@ type pgBindView struct {
 // invalid format code (not 0 or 1), mismatched format count, trailing bytes,
 // oversize body, or parameter count above pgMaxBindParamSpans.
 func parseBindZeroCopy(body []byte, dst *pgBindView) bool {
-	if dst == nil || len(body) > maxMessageBody {
+	n := len(body)
+	if dst == nil || n > maxMessageBody {
 		return false
 	}
 	pos := 0
@@ -69,25 +70,24 @@ func parseBindZeroCopy(body []byte, dst *pgBindView) bool {
 	dst.stmtLen = uint32(stmtLen)
 	pos += stmtLen + 1
 
-	if len(body)-pos < 2 {
+	if n-pos < 2 {
 		return false
 	}
 	paramFmtCount := int(binary.BigEndian.Uint16(body[pos : pos+2]))
 	pos += 2
-	if len(body)-pos < paramFmtCount*2 {
+	if n-pos < paramFmtCount*2 {
 		return false
 	}
 	dst.paramFmtCount = uint16(paramFmtCount)
 	dst.paramFmtOff = uint32(pos)
 	for range paramFmtCount {
-		code := int16(binary.BigEndian.Uint16(body[pos : pos+2]))
-		if code != formatText && code != formatBinary {
+		if binary.BigEndian.Uint16(body[pos:pos+2]) > formatBinary {
 			return false
 		}
 		pos += 2
 	}
 
-	if len(body)-pos < 2 {
+	if n-pos < 2 {
 		return false
 	}
 	paramCount := int(binary.BigEndian.Uint16(body[pos : pos+2]))
@@ -100,7 +100,7 @@ func parseBindZeroCopy(body []byte, dst *pgBindView) bool {
 	}
 	dst.paramCount = uint16(paramCount)
 	for i := range paramCount {
-		if len(body)-pos < 4 {
+		if n-pos < 4 {
 			return false
 		}
 		plen := int32(binary.BigEndian.Uint32(body[pos : pos+4]))
@@ -109,26 +109,25 @@ func parseBindZeroCopy(body []byte, dst *pgBindView) bool {
 			dst.params[i] = pgParamSpan{isNull: true}
 			continue
 		}
-		if plen < -1 || int(plen) > len(body)-pos {
+		if plen < -1 || int(plen) > n-pos {
 			return false
 		}
 		dst.params[i] = pgParamSpan{off: uint32(pos), len: uint32(plen)}
 		pos += int(plen)
 	}
 
-	if len(body)-pos < 2 {
+	if n-pos < 2 {
 		return false
 	}
 	resultFmtCount := int(binary.BigEndian.Uint16(body[pos : pos+2]))
 	pos += 2
-	if len(body)-pos != resultFmtCount*2 {
+	if n-pos != resultFmtCount*2 {
 		return false
 	}
 	dst.resultFmtCount = uint16(resultFmtCount)
 	dst.resultFmtOff = uint32(pos)
 	for range resultFmtCount {
-		code := int16(binary.BigEndian.Uint16(body[pos : pos+2]))
-		if code != formatText && code != formatBinary {
+		if binary.BigEndian.Uint16(body[pos:pos+2]) > formatBinary {
 			return false
 		}
 		pos += 2

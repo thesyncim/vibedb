@@ -274,16 +274,18 @@ func (s *VBPSession) ensureAnchors(colCount int) {
 }
 
 type vbpPendingAnchor struct {
-	col      int
-	kind     VBPColKind
-	missEnd  int
-	hasInt   bool
-	hasStep  bool
-	intVal   uint64
-	intStep  uint64
-	hasBytes bool
-	bytesVal []byte
-	bytesID  int32
+	col          int
+	kind         VBPColKind
+	missEnd      int
+	hasInt       bool
+	hasStep      bool
+	intVal       uint64
+	intStep      uint64
+	hasBytes     bool
+	hasBytesHash bool
+	bytesHash    uint64
+	bytesVal     []byte
+	bytesID      int32
 }
 
 type vbpPendingMiss struct {
@@ -931,7 +933,11 @@ func commitVBPAnchor(s *VBPSession, pa vbpPendingAnchor) {
 			a.bytesStart = 0
 			a.bytesLen = 0
 		}
-		s.epoch = vbpMixAnchorEpoch(s.epoch, pa.col, vbpFastHashBytes(pa.bytesVal), uint64(len(pa.bytesVal)), true)
+		h := pa.bytesHash
+		if !pa.hasBytesHash {
+			h = vbpFastHashBytes(pa.bytesVal)
+		}
+		s.epoch = vbpMixAnchorEpoch(s.epoch, pa.col, h, uint64(len(pa.bytesVal)), true)
 	}
 }
 
@@ -1245,7 +1251,20 @@ func vbpUnpackU64(dst []uint64, src []byte, bw uint8) {
 	mask := (uint64(1) << bw) - 1
 	var bitPos uint64
 	srcLen := len(src)
-	for i := range n {
+	start := 0
+	if srcLen >= 8 && bw <= 57 {
+		safe := int((uint64(srcLen-8)<<3)/uint64(bw)) + 1
+		if safe > n {
+			safe = n
+		}
+		for i := range safe {
+			v := binary.LittleEndian.Uint64(src[bitPos>>3:]) >> (bitPos & 7)
+			dst[i] = v & mask
+			bitPos += uint64(bw)
+		}
+		start = safe
+	}
+	for i := start; i < n; i++ {
 		bytePos := int(bitPos >> 3)
 		shift := uint(bitPos & 7)
 		var v uint64
@@ -1595,14 +1614,17 @@ func encodeVBPBytes(dst []byte, s *VBPSession, colIdx int, vals [][]byte, sc *VB
 	for i, v := range vals {
 		rawSize += vbpUvarintSize(uint64(len(v))) + len(v)
 		if i > 0 {
-			if allSame && !bytes.Equal(v, first) {
-				allSame = false
-			}
-			if !bytes.Equal(v, prev) {
+			if allSame {
+				if !bytes.Equal(v, first) {
+					allSame = false
+					runs++
+					rleSize += vbpUvarintSize(uint64(len(v))) + len(v)
+				}
+			} else if !bytes.Equal(v, prev) {
 				runs++
 				rleSize += vbpUvarintSize(uint64(len(v))) + len(v)
-				prev = v
 			}
+			prev = v
 		} else {
 			rleSize += vbpUvarintSize(uint64(len(v))) + len(v)
 		}
@@ -1611,7 +1633,7 @@ func encodeVBPBytes(dst []byte, s *VBPSession, colIdx int, vals [][]byte, sc *VB
 
 	if s != nil {
 		anc := &s.anchors[colIdx]
-		commitBytesAnchor := func(val []byte, ringID int32) {
+		commitBytesAnchor := func(val []byte, ringID int32, knownHash uint64, hasHash bool) {
 			if ringID >= 0 {
 				sl := s.slots[ringID]
 				anc.hasBytes = sl.live
@@ -1631,19 +1653,29 @@ func encodeVBPBytes(dst []byte, s *VBPSession, colIdx int, vals [][]byte, sc *VB
 				anc.bytesStart = 0
 				anc.bytesLen = 0
 			}
-			s.epoch = vbpMixAnchorEpoch(s.epoch, colIdx, vbpFastHashBytes(val), uint64(len(val)), true)
+			h := knownHash
+			if !hasHash {
+				h = vbpFastHashBytes(val)
+			}
+			s.epoch = vbpMixAnchorEpoch(s.epoch, colIdx, h, uint64(len(val)), true)
 		}
 
 		if allSame && anc.hasBytes {
 			if pv, ok := s.anchorBytes(colIdx); ok && bytes.Equal(pv, first) {
-				commitBytesAnchor(first, anc.bytesID)
+				var h uint64
+				hasHash := false
+				if anc.bytesID >= 0 {
+					h = s.slots[anc.bytesID].hash
+					hasHash = true
+				}
+				commitBytesAnchor(first, anc.bytesID, h, hasHash)
 				return append(dst, vbpEncBytesSameAnchor)
 			}
 		}
 		if allSame && len(first) > 0 && len(first) <= vbpMaxDictVal {
 			h := vbpFastHashBytes(first)
 			if rid := s.hashLookup(first, h); rid >= 0 {
-				commitBytesAnchor(first, rid)
+				commitBytesAnchor(first, rid, h, true)
 				dst = append(dst, vbpEncBytesRingConst)
 				return binary.AppendUvarint(dst, uint64(rid))
 			}
@@ -1661,6 +1693,7 @@ func encodeVBPBytes(dst []byte, s *VBPSession, colIdx int, vals [][]byte, sc *VB
 			}
 			allHit := true
 			palHeaderBytes := 0
+			var lastHash uint64
 			const pMask = len(sc.palMap) - 1
 			for i, v := range vals {
 				if len(v) == 0 || len(v) > vbpMaxDictVal {
@@ -1673,6 +1706,7 @@ func encodeVBPBytes(dst []byte, s *VBPSession, colIdx int, vals [][]byte, sc *VB
 					allHit = false
 					break
 				}
+				lastHash = h
 				pslot := int((uint32(rid) * 2654435761) & uint32(pMask))
 				pidx := int32(-1)
 				for {
@@ -1710,7 +1744,7 @@ func encodeVBPBytes(dst []byte, s *VBPSession, colIdx int, vals [][]byte, sc *VB
 				est := 1 + vbpUvarintSize(uint64(palCount)) + palHeaderBytes + 1 + packed
 				if est < rawSize {
 					lastRID := int32(sc.palRingIDs[codes[n-1]])
-					commitBytesAnchor(vals[n-1], lastRID)
+					commitBytesAnchor(vals[n-1], lastRID, lastHash, true)
 					dst = append(dst, vbpEncBytesRingPalette)
 					dst = binary.AppendUvarint(dst, uint64(palCount))
 					for i := range palCount {
@@ -1773,7 +1807,7 @@ func encodeVBPBytes(dst []byte, s *VBPSession, colIdx int, vals [][]byte, sc *VB
 				mixSize += vbpUvarintSize(uint64(len(m))) + len(m)
 			}
 			if mixSize <= rawSize+len(bm)+16 || len(misses) < n {
-				commitBytesAnchor(vals[n-1], -1)
+				commitBytesAnchor(vals[n-1], -1, 0, false)
 				dst = append(dst, vbpEncBytesRingMix)
 				dst = append(dst, bm...)
 				for _, m := range misses {
@@ -1798,7 +1832,7 @@ func encodeVBPBytes(dst []byte, s *VBPSession, colIdx int, vals [][]byte, sc *VB
 			}
 		}
 
-		commitBytesAnchor(vals[n-1], -1)
+		commitBytesAnchor(vals[n-1], -1, 0, false)
 		dst = append(dst, vbpEncBytesRaw)
 		for _, v := range vals {
 			dst = binary.AppendUvarint(dst, uint64(len(v)))
@@ -2246,6 +2280,8 @@ func decodeVBPColumn(
 		sc.bytePool = slices.Grow(sc.bytePool, nonNull)[:start+nonNull]
 		vals := sc.bytePool[start : start+nonNull]
 		lastRID := int32(-1)
+		var lastHash uint64
+		hasLastHash := false
 
 		switch mode {
 		case vbpEncBytesSameAnchor:
@@ -2260,6 +2296,10 @@ func decodeVBPColumn(
 				vals[i] = pv
 			}
 			lastRID = s.anchors[colIdx].bytesID
+			if lastRID >= 0 {
+				lastHash = s.slots[lastRID].hash
+				hasLastHash = true
+			}
 
 		case vbpEncBytesRingConst:
 			if s == nil {
@@ -2278,6 +2318,10 @@ func decodeVBPColumn(
 				vals[i] = val
 			}
 			lastRID = int32(rid)
+			if (!*simLoaded || !sc.simSlots[rid].fromNew) && !resetPending && s.slots[rid].live {
+				lastHash = s.slots[rid].hash
+				hasLastHash = true
+			}
 
 		case vbpEncBytesRingPalette:
 			if s == nil {
@@ -2325,6 +2369,10 @@ func decodeVBPColumn(
 				vals[i] = v
 			}
 			lastRID = int32(sc.palRingIDs[codes[nonNull-1]])
+			if (!*simLoaded || !sc.simSlots[lastRID].fromNew) && !resetPending && s.slots[lastRID].live {
+				lastHash = s.slots[lastRID].hash
+				hasLastHash = true
+			}
 
 		case vbpEncBytesRingMix:
 			if s == nil {
@@ -2504,12 +2552,14 @@ func decodeVBPColumn(
 
 		if s != nil {
 			sc.pendingAnch = append(sc.pendingAnch, vbpPendingAnchor{
-				col:      colIdx,
-				kind:     VBPColBytes,
-				missEnd:  len(sc.pendingMiss),
-				hasBytes: true,
-				bytesVal: vals[nonNull-1],
-				bytesID:  lastRID,
+				col:          colIdx,
+				kind:         VBPColBytes,
+				missEnd:      len(sc.pendingMiss),
+				hasBytes:     true,
+				hasBytesHash: hasLastHash,
+				bytesHash:    lastHash,
+				bytesVal:     vals[nonNull-1],
+				bytesID:      lastRID,
 			})
 		}
 		if nulls == nil {

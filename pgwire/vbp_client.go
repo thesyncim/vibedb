@@ -40,7 +40,9 @@ type VBPClient struct {
 	reqSess      *VBPSession
 	respSess     *VBPSession
 
-	lenHdr   [4]byte
+	rxBuf    []byte
+	rxOff    int
+	rxEnd    int
 	reqBuf   []byte
 	respBuf  []byte
 	lastReq  int
@@ -91,9 +93,57 @@ func NewVBPClient(conn net.Conn, cfg VBPClientConfig) (*VBPClient, error) {
 		writeTimeout: cfg.WriteTimeout,
 		reqSess:      reqSess,
 		respSess:     respSess,
+		rxBuf:        make([]byte, 4096),
 		reqBuf:       make([]byte, 4, initCap),
 		respBuf:      make([]byte, 0, initCap),
 	}, nil
+}
+
+// readResponseFrame reads one 4-byte length-prefixed VBP response frame using
+// a small read-ahead buffer so typical header+payload responses arrive in a
+// single Read syscall with zero allocations warm.
+func (c *VBPClient) readResponseFrame() ([]byte, error) {
+	// Ensure 4-byte length prefix is available.
+	for c.rxEnd-c.rxOff < 4 {
+		if c.rxOff > 0 {
+			c.rxEnd = copy(c.rxBuf, c.rxBuf[c.rxOff:c.rxEnd])
+			c.rxOff = 0
+		}
+		n, err := c.conn.Read(c.rxBuf[c.rxEnd:])
+		c.rxEnd += n
+		if err != nil {
+			if c.rxEnd-c.rxOff >= 4 {
+				break
+			}
+			return nil, err
+		}
+	}
+	respLen := int(binary.LittleEndian.Uint32(c.rxBuf[c.rxOff : c.rxOff+4]))
+	c.rxOff += 4
+	if respLen < vbpBaseHdrBytes || respLen > c.maxFrame {
+		return nil, ErrSOTAWireFrameLimit
+	}
+	avail := c.rxEnd - c.rxOff
+	if avail >= respLen {
+		frame := c.rxBuf[c.rxOff : c.rxOff+respLen]
+		c.rxOff += respLen
+		if c.rxOff == c.rxEnd {
+			c.rxOff = 0
+			c.rxEnd = 0
+		}
+		return frame, nil
+	}
+	if cap(c.respBuf) < respLen {
+		c.respBuf = make([]byte, respLen)
+	}
+	frame := c.respBuf[:respLen]
+	copied := copy(frame, c.rxBuf[c.rxOff:c.rxEnd])
+	c.rxOff = 0
+	c.rxEnd = 0
+	if _, err := io.ReadFull(c.conn, frame[copied:]); err != nil {
+		return nil, err
+	}
+	return frame, nil
 }
 
 // DoBatchInto encodes req into a single length-prefixed VBP frame, emits it in
@@ -121,21 +171,11 @@ func (c *VBPClient) DoBatchInto(req *VBPRequest, encSc, decSc *VBPScratch) (*VBP
 	}
 
 	setSOTADeadline(c.conn, c.conn.SetReadDeadline, c.readTimeout)
-	if _, err := io.ReadFull(c.conn, c.lenHdr[:]); err != nil {
+	frame, err := c.readResponseFrame()
+	if err != nil {
 		return nil, err
 	}
-	respLen := int(binary.LittleEndian.Uint32(c.lenHdr[:]))
-	if respLen < vbpBaseHdrBytes || respLen > c.maxFrame {
-		return nil, ErrSOTAWireFrameLimit
-	}
-	if cap(c.respBuf) < respLen {
-		c.respBuf = make([]byte, respLen)
-	}
-	frame := c.respBuf[:respLen]
-	if _, err := io.ReadFull(c.conn, frame); err != nil {
-		return nil, err
-	}
-	c.lastResp = 4 + respLen
+	c.lastResp = 4 + len(frame)
 	return DecodeVBPResponseViewInto(frame, c.respSess, decSc)
 }
 
