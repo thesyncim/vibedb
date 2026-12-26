@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"math/bits"
@@ -14,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"github.com/thesyncim/vibedb/internal/indexio"
 )
 

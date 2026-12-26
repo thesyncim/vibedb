@@ -3,13 +3,13 @@ package index
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/bitmap"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 const (
@@ -37,10 +37,7 @@ func packTrigram(b0, b1, b2 byte) uint32 {
 }
 
 func trgMixHash(x uint32) uint64 {
-	h := uint64(x) + 0x9e3779b97f4a7c15
-	h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9
-	h = (h ^ (h >> 27)) * 0x94d049bb133111eb
-	return h ^ (h >> 31)
+	return bffMix64(uint64(x) + 0x9e3779b97f4a7c15)
 }
 
 type trgEntry struct {
@@ -238,11 +235,7 @@ func (idx *TrigramIndex) QueryLikeCandidatesInto(needle []byte, dst []uint32, sc
 		return idx.materializeSpan(driver, out)
 	}
 	others := sc.spans[1:]
-	if cap(sc.otherChunks) < len(others) {
-		sc.otherChunks = make([]int, len(others))
-	} else {
-		sc.otherChunks = sc.otherChunks[:len(others)]
-	}
+	sc.otherChunks = reuseSlice(sc.otherChunks, len(others))
 	otherChunks := sc.otherChunks
 	end := driver.Off + driver.Len
 	for ci := driver.Off; ci < end; ci++ {
@@ -514,12 +507,7 @@ func (idx *TrigramIndex) andChunkInto(dst *[bitmap.ChunkWords]uint64, ch bitmap.
 
 // MarshalInto encodes idx into canonical TRG1 wire format with Castagnoli CRC32C.
 func (idx *TrigramIndex) MarshalInto(dst []byte) ([]byte, error) {
-	need := idx.SerializedSize()
-	if cap(dst) < need {
-		dst = make([]byte, need)
-	} else {
-		dst = dst[:need]
-	}
+	dst = reuseSlice(dst, idx.SerializedSize())
 	clear(dst[:trgHdrLen])
 	dst[0], dst[1], dst[2], dst[3] = trgMagic0, trgMagic1, trgMagic2, trgMagic3
 	dst[4] = trgVersion

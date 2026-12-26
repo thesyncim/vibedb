@@ -2,8 +2,6 @@
 
 package sqlfunc
 
-var (
-	findJSONEscapeImpl   = findJSONEscapeScalar
-	findQuoteOrSlashImpl = findQuoteOrSlashScalar
-	findNonASCIIImpl     = findNonASCIIScalar
-)
+func findJSONEscape(b []byte) int   { return findJSONEscapeScalar(b) }
+func findQuoteOrSlash(b []byte) int { return findQuoteOrSlashScalar(b) }
+func findNonASCII(b []byte) int     { return findNonASCIIScalar(b) }

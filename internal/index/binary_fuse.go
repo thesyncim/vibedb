@@ -3,11 +3,12 @@ package index
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 const (
@@ -119,12 +120,7 @@ func (f *BinaryFuse8) BuildInto(keys []uint64, sc *BinaryFuseScratch) error {
 	if err != nil {
 		return err
 	}
-	if cap(f.fp) < int(p.arrayLen) {
-		f.fp = make([]uint8, p.arrayLen)
-	} else {
-		f.fp = f.fp[:p.arrayLen]
-		clear(f.fp)
-	}
+	f.fp = reuseClearSlice(f.fp, int(p.arrayLen))
 	assignBinaryFuseFP(f.fp, p)
 	f.seed = p.seed
 	f.segLen = p.segLen
@@ -203,11 +199,7 @@ func (f *BinaryFuse8) UnmarshalInto(src []byte) error {
 		*f = BinaryFuse8{}
 		return nil
 	}
-	if cap(f.fp) < int(arrayLen) {
-		f.fp = make([]uint8, arrayLen)
-	} else {
-		f.fp = f.fp[:arrayLen]
-	}
+	f.fp = reuseSlice(f.fp, int(arrayLen))
 	copy(f.fp, src[bffHdrLen:bffHdrLen+int(arrayLen)])
 	segLen := uint32(1) << segLenLog2
 	f.seed = seed
@@ -245,12 +237,7 @@ func (f *BinaryFuse16) BuildInto(keys []uint64, sc *BinaryFuseScratch) error {
 	if err != nil {
 		return err
 	}
-	if cap(f.fp) < int(p.arrayLen) {
-		f.fp = make([]uint16, p.arrayLen)
-	} else {
-		f.fp = f.fp[:p.arrayLen]
-		clear(f.fp)
-	}
+	f.fp = reuseClearSlice(f.fp, int(p.arrayLen))
 	assignBinaryFuseFP(f.fp, p)
 	f.seed = p.seed
 	f.segLen = p.segLen
@@ -333,11 +320,7 @@ func (f *BinaryFuse16) UnmarshalInto(src []byte) error {
 		*f = BinaryFuse16{}
 		return nil
 	}
-	if cap(f.fp) < int(arrayLen) {
-		f.fp = make([]uint16, arrayLen)
-	} else {
-		f.fp = f.fp[:arrayLen]
-	}
+	f.fp = reuseSlice(f.fp, int(arrayLen))
 	off := bffHdrLen
 	for i := range f.fp {
 		f.fp[i] = binary.LittleEndian.Uint16(src[off : off+2])
@@ -367,13 +350,13 @@ func buildBinaryFuseSkeleton(keys []uint64, sc *BinaryFuseScratch) (bffParams, e
 		segLenMask := segLen - 1
 		segCountLen := segCount * segLen
 
-		sc.t2count = bffReuseSlice(sc.t2count, int(arrayLen))
-		sc.t2hash = bffReuseSlice(sc.t2hash, int(arrayLen))
-		sc.reverseOrder = bffReuseSlice(sc.reverseOrder, int(size))
-		sc.reverseH = bffReuseSlice(sc.reverseH, int(size))
-		sc.alone = bffReuseSlice(sc.alone, int(arrayLen))
-		sc.startPos = bffReuseSlice(sc.startPos, int(segCount))
-		sc.sortedHashes = bffReuseSlice(sc.sortedHashes, int(size))
+		sc.t2count = reuseSlice(sc.t2count, int(arrayLen))
+		sc.t2hash = reuseSlice(sc.t2hash, int(arrayLen))
+		sc.reverseOrder = reuseSlice(sc.reverseOrder, int(size))
+		sc.reverseH = reuseSlice(sc.reverseH, int(size))
+		sc.alone = reuseSlice(sc.alone, int(arrayLen))
+		sc.startPos = reuseSlice(sc.startPos, int(segCount))
+		sc.sortedHashes = reuseSlice(sc.sortedHashes, int(size))
 
 		t2count := sc.t2count
 		t2hash := sc.t2hash
@@ -504,21 +487,10 @@ func buildBinaryFuseSkeleton(keys []uint64, sc *BinaryFuseScratch) (bffParams, e
 			return bffParams{}, errBFFBuildFailed
 		}
 		deduped = true
-		if cap(sc.uniqueKeys) < len(workKeys) {
-			sc.uniqueKeys = make([]uint64, len(workKeys))
-		} else {
-			sc.uniqueKeys = sc.uniqueKeys[:len(workKeys)]
-		}
+		sc.uniqueKeys = reuseSlice(sc.uniqueKeys, len(workKeys))
 		copy(sc.uniqueKeys, workKeys)
 		slices.Sort(sc.uniqueKeys)
-		w := 1
-		for i := 1; i < len(sc.uniqueKeys); i++ {
-			if sc.uniqueKeys[i] != sc.uniqueKeys[w-1] {
-				sc.uniqueKeys[w] = sc.uniqueKeys[i]
-				w++
-			}
-		}
-		workKeys = sc.uniqueKeys[:w]
+		workKeys = slices.Compact(sc.uniqueKeys)
 	}
 }
 
@@ -646,11 +618,4 @@ func assignBinaryFuseFP[T ~uint8 | ~uint16](fp []T, p bffParams) {
 			fp[h2] = v ^ fp[h0] ^ fp[h1]
 		}
 	}
-}
-
-func bffReuseSlice[T any](buf []T, n int) []T {
-	if cap(buf) < n {
-		return make([]T, n)
-	}
-	return buf[:n]
 }

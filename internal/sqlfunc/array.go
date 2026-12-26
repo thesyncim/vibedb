@@ -83,6 +83,22 @@ func countArrayElements(raw []byte, topLevelOnly bool) (int64, error) {
 
 const maxArrayNestDepth = 16
 
+func appendJoinedToken(dst, tok, sep []byte, startLen int, wrote *bool) ([]byte, error) {
+	add := len(tok)
+	if *wrote {
+		add += len(sep)
+	}
+	if len(dst)-startLen+add > MaxOutputBytes {
+		return dst, ErrOutputLimit
+	}
+	if *wrote {
+		dst = append(dst, sep...)
+	}
+	dst = append(dst, tok...)
+	*wrote = true
+	return dst, nil
+}
+
 func walkJSONArrayToString(dst, s, sep, nullStr []byte, hasNullStr bool, startLen int, wrote *bool, depth int) ([]byte, int, error) {
 	if depth > maxArrayNestDepth {
 		return dst, 0, fmt.Errorf("%w: array nesting depth exceeded", ErrTypeMismatch)
@@ -130,33 +146,16 @@ func walkJSONArrayToString(dst, s, sep, nullStr []byte, hasNullStr bool, startLe
 			}
 			if isNull {
 				if hasNullStr {
-					add := len(nullStr)
-					if *wrote {
-						add += len(sep)
+					dst, err = appendJoinedToken(dst, nullStr, sep, startLen, wrote)
+					if err != nil {
+						return dst, 0, err
 					}
-					if len(dst)-startLen+add > MaxOutputBytes {
-						return dst, 0, ErrOutputLimit
-					}
-					if *wrote {
-						dst = append(dst, sep...)
-					}
-					dst = append(dst, nullStr...)
-					*wrote = true
 				}
 			} else {
-				elem := s[i:end]
-				add := len(elem)
-				if *wrote {
-					add += len(sep)
+				dst, err = appendJoinedToken(dst, s[i:end], sep, startLen, wrote)
+				if err != nil {
+					return dst, 0, err
 				}
-				if len(dst)-startLen+add > MaxOutputBytes {
-					return dst, 0, ErrOutputLimit
-				}
-				if *wrote {
-					dst = append(dst, sep...)
-				}
-				dst = append(dst, elem...)
-				*wrote = true
 			}
 			i = end
 		}
@@ -498,34 +497,19 @@ func walkPGArrayToString(dst, s, sep, nullStr []byte, hasNullStr bool, startLen 
 			if len(elem) == 0 {
 				return dst, 0, fmt.Errorf("%w: empty unquoted element in PostgreSQL array", ErrTypeMismatch)
 			}
+			var err error
 			if equalASCIIFoldBytes(elem, "NULL") {
 				if hasNullStr {
-					add := len(nullStr)
-					if *wrote {
-						add += len(sep)
+					dst, err = appendJoinedToken(dst, nullStr, sep, startLen, wrote)
+					if err != nil {
+						return dst, 0, err
 					}
-					if len(dst)-startLen+add > MaxOutputBytes {
-						return dst, 0, ErrOutputLimit
-					}
-					if *wrote {
-						dst = append(dst, sep...)
-					}
-					dst = append(dst, nullStr...)
-					*wrote = true
 				}
 			} else {
-				add := len(elem)
-				if *wrote {
-					add += len(sep)
+				dst, err = appendJoinedToken(dst, elem, sep, startLen, wrote)
+				if err != nil {
+					return dst, 0, err
 				}
-				if len(dst)-startLen+add > MaxOutputBytes {
-					return dst, 0, ErrOutputLimit
-				}
-				if *wrote {
-					dst = append(dst, sep...)
-				}
-				dst = append(dst, elem...)
-				*wrote = true
 			}
 		}
 

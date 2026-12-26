@@ -5,10 +5,11 @@ package index
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 const (
@@ -228,12 +229,7 @@ func (idx *LearnedCDF) buildRadix() {
 		shift++
 		buckets = int(span>>shift) + 1
 	}
-	need := buckets + 1
-	if cap(idx.radix) < need {
-		idx.radix = make([]uint32, need)
-	} else {
-		idx.radix = idx.radix[:need]
-	}
+	idx.radix = reuseSlice(idx.radix, buckets+1)
 	idx.radixShift = uint8(shift)
 
 	segIdx := 0
@@ -455,12 +451,7 @@ func (idx *LearnedCDF) FindWithDelta(key uint64, baseFences []uint64) (leafID ui
 // MarshalInto encodes the LCI1 index into dst (reusing capacity when large
 // enough) with a trailing Castagnoli CRC32C checksum.
 func (idx *LearnedCDF) MarshalInto(dst []byte) []byte {
-	need := idx.IndexBytes()
-	if cap(dst) < need {
-		dst = make([]byte, need)
-	} else {
-		dst = dst[:need]
-	}
+	dst = reuseSlice(dst, idx.IndexBytes())
 	clear(dst[:lciHdrLen])
 	dst[0], dst[1], dst[2], dst[3] = lciMagic0, lciMagic1, lciMagic2, lciMagic3
 	dst[4] = lciVersion
