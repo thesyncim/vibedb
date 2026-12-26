@@ -3,6 +3,7 @@ package pgwire
 import (
 	"encoding/binary"
 	"io"
+	"slices"
 	"strconv"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -199,8 +200,10 @@ func (w *writer) str(s string) {
 	if w.err != nil {
 		return
 	}
-	w.out = append(w.out, s...)
-	w.out = append(w.out, 0)
+	n := len(w.out)
+	w.out = slices.Grow(w.out, len(s)+1)[:n+len(s)+1]
+	copy(w.out[n:], s)
+	w.out[n+len(s)] = 0
 }
 
 func (w *writer) raw(b []byte) {
@@ -319,8 +322,10 @@ func (w *writer) commandComplete(tag string) {
 func (w *writer) commandCompleteBytes(tag []byte) {
 	w.begin(msgCommandComplete)
 	if w.err == nil {
-		w.out = append(w.out, tag...)
-		w.out = append(w.out, 0)
+		n := len(w.out)
+		w.out = slices.Grow(w.out, len(tag)+1)[:n+len(tag)+1]
+		copy(w.out[n:], tag)
+		w.out[n+len(tag)] = 0
 	}
 	w.end()
 }
@@ -328,6 +333,7 @@ func (w *writer) commandCompleteBytes(tag []byte) {
 func (w *writer) commandCompleteCount(prefix string, count int64) {
 	w.begin(msgCommandComplete)
 	if w.err == nil {
+		w.out = slices.Grow(w.out, len(prefix)+21)
 		w.out = append(w.out, prefix...)
 		w.out = strconv.AppendInt(w.out, count, 10)
 		w.out = append(w.out, 0)

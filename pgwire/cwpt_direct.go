@@ -82,6 +82,8 @@ type cwptColPlan struct {
 	denseIdx   int
 	lastRow    int
 	lastRank   int
+	tsLastSec  int64
+	tsSecBuf   [19]byte
 	structSlow bool
 }
 
@@ -95,6 +97,7 @@ func (p *cwptColPlan) reset() {
 	p.denseIdx = 0
 	p.lastRow = -1
 	p.lastRank = 0
+	p.tsLastSec = math.MinInt64
 	p.structSlow = false
 }
 
@@ -987,13 +990,13 @@ func (w *CWPTDataRowWriter) emitRow(dst []byte, plans []cwptColPlan, row int, ra
 	for c := range plans {
 		p := &plans[c]
 		if p.maskMode == storeio.RawColAbsent {
-			dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+			dst = binary.BigEndian.AppendUint32(dst, 0xffffffff)
 			continue
 		}
 		dense := row
 		if p.maskMode == storeio.RawColMasked {
 			if p.mask[row>>3]&(byte(1)<<uint(row&7)) == 0 {
-				dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+				dst = binary.BigEndian.AppendUint32(dst, 0xffffffff)
 				continue
 			}
 			if !random {
@@ -1027,7 +1030,7 @@ func (w *CWPTDataRowWriter) emitRow(dst []byte, plans []cwptColPlan, row int, ra
 func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
 	switch p.emit {
 	case cwptOpAbsent:
-		return append(dst, 0xff, 0xff, 0xff, 0xff), nil
+		return binary.BigEndian.AppendUint32(dst, 0xffffffff), nil
 
 	case cwptOpDictWire:
 		code := int(p.ints[row])
@@ -1035,7 +1038,7 @@ func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
 			return dst, colwire.ErrCorrupt
 		}
 		if p.dictNull[code] {
-			return append(dst, 0xff, 0xff, 0xff, 0xff), nil
+			return binary.BigEndian.AppendUint32(dst, 0xffffffff), nil
 		}
 		sp := p.dictSpans[code]
 		return append(dst, p.dictWire[sp.start:sp.end]...), nil
@@ -1051,14 +1054,18 @@ func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
 		if v != int64(int32(v)) {
 			return dst, cellNotBinary()
 		}
-		return appendUint32(append(dst, 0, 0, 0, 4), uint32(v)), nil
+		return binary.BigEndian.AppendUint64(dst, (uint64(4)<<32)|uint64(uint32(v))), nil
 
 	case cwptOpInt2Bin:
 		v := p.ints[row]
 		if v != int64(int16(v)) {
 			return dst, cellNotBinary()
 		}
-		return binary.BigEndian.AppendUint16(append(dst, 0, 0, 0, 2), uint16(v)), nil
+		at := len(dst)
+		dst = slices.Grow(dst, 6)[:at+6]
+		binary.BigEndian.PutUint32(dst[at:at+4], 2)
+		binary.BigEndian.PutUint16(dst[at+4:at+6], uint16(v))
+		return dst, nil
 
 	case cwptOpIntJSONBBin:
 		at := len(dst)
@@ -1084,17 +1091,22 @@ func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
 		return appendFixed8(dst, uint64(p.ints[row])), nil
 
 	case cwptOpTSMicrosText:
-		return appendPGMicrosText(dst, p.ints[row], false), nil
+		return appendPGMicrosTextCached(dst, p, p.ints[row], false), nil
 
 	case cwptOpTSMicrosTZText:
-		return appendPGMicrosText(dst, p.ints[row], true), nil
+		return appendPGMicrosTextCached(dst, p, p.ints[row], true), nil
 
 	case cwptOpUUIDBin:
 		u, ok := p.raw.UUIDBytes(row)
 		if !ok {
 			return dst, colwire.ErrCorrupt
 		}
-		return append(append(dst, 0, 0, 0, 16), u[:]...), nil
+		at := len(dst)
+		dst = slices.Grow(dst, 20)[:at+20]
+		binary.BigEndian.PutUint32(dst[at:at+4], 16)
+		binary.LittleEndian.PutUint64(dst[at+4:at+12], binary.LittleEndian.Uint64(u[0:8]))
+		binary.LittleEndian.PutUint64(dst[at+12:at+20], binary.LittleEndian.Uint64(u[8:16]))
+		return dst, nil
 
 	case cwptOpUUIDText:
 		return appendStructuralDirect(dst, p.st, row, false, false)
@@ -1460,66 +1472,153 @@ func appendScaledIntNumericText(dst []byte, mant int64, scale int, stripNegZero,
 	return dst
 }
 
-// appendPGMicrosText formats PostgreSQL epoch microseconds directly using
-// civilFromDays and fastconv.DigitPairs without going through string re-parsing.
-func appendPGMicrosText(dst []byte, pgMicros int64, withTZ bool) []byte {
+// appendPGMicrosTextCached formats PostgreSQL epoch microseconds directly using
+// a 1-second formatted prefix cache and fastconv.DigitPairs without going
+// through string re-parsing.
+func appendPGMicrosTextCached(dst []byte, p *cwptColPlan, pgMicros int64, withTZ bool) []byte {
 	unixMicros := pgMicros + pgEpochUnix*1_000_000
 	sec := unixMicros / 1_000_000
-	rem := unixMicros % 1_000_000
+	rem := int(unixMicros - sec*1_000_000)
 	if rem < 0 {
 		rem += 1_000_000
 		sec--
 	}
-	days := sec / 86400
-	daySec := sec % 86400
-	if daySec < 0 {
-		daySec += 86400
-		days--
-	}
-	y, m, d := civilFromDays(days)
-	h := int(daySec / 3600)
-	mi := int((daySec % 3600) / 60)
-	se := int(daySec % 60)
 	at := len(dst)
-	dst = append(dst, 0, 0, 0, 0)
-	dst = append(appendISODate(dst, y, m, d), ' ')
-	dst = appendISOTime(dst, h, mi, se, int(rem))
+	dst = slices.Grow(dst, 36)
+	if sec == p.tsLastSec {
+		dst = dst[:at+23]
+		binary.BigEndian.PutUint32(dst[at:at+4], 0)
+		out := dst[at+4 : at+23]
+		buf := &p.tsSecBuf
+		binary.LittleEndian.PutUint64(out[0:8], binary.LittleEndian.Uint64(buf[0:8]))
+		binary.LittleEndian.PutUint64(out[8:16], binary.LittleEndian.Uint64(buf[8:16]))
+		binary.LittleEndian.PutUint32(out[15:19], binary.LittleEndian.Uint32(buf[15:19]))
+	} else {
+		days := sec / 86400
+		daySec := int(sec - days*86400)
+		if daySec < 0 {
+			daySec += 86400
+			days--
+		}
+		y, m, d := civilFromDays(days)
+		if y >= 0 && y <= 9999 {
+			hi := (y / 100) * 2
+			lo := (y % 100) * 2
+			mm := m * 2
+			dd := d * 2
+			hh := (daySec / 3600) * 2
+			mi := ((daySec % 3600) / 60) * 2
+			se := (daySec % 60) * 2
+			p.tsSecBuf = [19]byte{
+				fastconv.DigitPairs[hi], fastconv.DigitPairs[hi+1],
+				fastconv.DigitPairs[lo], fastconv.DigitPairs[lo+1],
+				'-',
+				fastconv.DigitPairs[mm], fastconv.DigitPairs[mm+1],
+				'-',
+				fastconv.DigitPairs[dd], fastconv.DigitPairs[dd+1],
+				' ',
+				fastconv.DigitPairs[hh], fastconv.DigitPairs[hh+1],
+				':',
+				fastconv.DigitPairs[mi], fastconv.DigitPairs[mi+1],
+				':',
+				fastconv.DigitPairs[se], fastconv.DigitPairs[se+1],
+			}
+			p.tsLastSec = sec
+			dst = dst[:at+23]
+			binary.BigEndian.PutUint32(dst[at:at+4], 0)
+			copy(dst[at+4:at+23], p.tsSecBuf[:])
+		} else {
+			dst = append(dst, 0, 0, 0, 0)
+			dst = append(appendISODate(dst, y, m, d), ' ')
+			h := daySec / 3600
+			mi := (daySec % 3600) / 60
+			se := daySec % 60
+			dst = appendISOTime(dst, h, mi, se, 0)
+		}
+	}
+	if rem > 0 {
+		dst = appendISOTimeFrac(dst, rem)
+	}
 	if withTZ {
 		dst = append(dst, "+00"...)
 	}
-	binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
+	binary.BigEndian.PutUint32(dst[at:at+4], uint32(len(dst)-at-4))
 	return dst
+}
+
+func appendISOTimeFrac(dst []byte, micros int) []byte {
+	pos := len(dst)
+	if micros%1000 == 0 {
+		ms := micros / 1000
+		d0 := ms / 100
+		d12 := (ms - d0*100) * 2
+		dst = dst[:pos+4]
+		dst[pos] = '.'
+		dst[pos+1] = byte('0' + d0)
+		dst[pos+2], dst[pos+3] = fastconv.DigitPairs[d12], fastconv.DigitPairs[d12+1]
+		end := pos + 4
+		if dst[end-1] == '0' {
+			end--
+			if dst[end-1] == '0' {
+				end--
+			}
+		}
+		return dst[:end]
+	}
+	d01 := (micros / 10000) * 2
+	d23 := ((micros / 100) % 100) * 2
+	d45 := (micros % 100) * 2
+	dst = dst[:pos+7]
+	dst[pos] = '.'
+	dst[pos+1], dst[pos+2] = fastconv.DigitPairs[d01], fastconv.DigitPairs[d01+1]
+	dst[pos+3], dst[pos+4] = fastconv.DigitPairs[d23], fastconv.DigitPairs[d23+1]
+	dst[pos+5], dst[pos+6] = fastconv.DigitPairs[d45], fastconv.DigitPairs[d45+1]
+	end := pos + 7
+	for end > pos+1 && dst[end-1] == '0' {
+		end--
+	}
+	return dst[:end]
 }
 
 func appendIPv4Field(dst []byte, ip [4]byte, quoted, jsonb bool) []byte {
 	at := len(dst)
-	dst = append(dst, 0, 0, 0, 0)
+	dst = slices.Grow(dst, 22)[:at+22]
+	out := dst[at : at+22]
+	_ = out[21]
+	pos := 4
 	if jsonb {
-		dst = append(dst, 1)
+		out[pos] = 1
+		pos++
 	}
 	if quoted {
-		dst = append(dst, '"')
+		out[pos] = '"'
+		pos++
 	}
-	for i, b := range ip {
-		if i > 0 {
-			dst = append(dst, '.')
-		}
-		if b >= 100 {
-			h := b / 100
-			r := (b - h*100) * 2
-			dst = append(dst, '0'+h, fastconv.DigitPairs[r], fastconv.DigitPairs[r+1])
-		} else if b >= 10 {
-			r := int(b) * 2
-			dst = append(dst, fastconv.DigitPairs[r], fastconv.DigitPairs[r+1])
-		} else {
-			dst = append(dst, '0'+b)
-		}
-	}
+	lut := &csb2IPv4Octets
+	e0 := lut[ip[0]]
+	out[pos], out[pos+1], out[pos+2] = e0[1], e0[2], e0[3]
+	pos += int(e0[0])
+	out[pos] = '.'
+	pos++
+	e1 := lut[ip[1]]
+	out[pos], out[pos+1], out[pos+2] = e1[1], e1[2], e1[3]
+	pos += int(e1[0])
+	out[pos] = '.'
+	pos++
+	e2 := lut[ip[2]]
+	out[pos], out[pos+1], out[pos+2] = e2[1], e2[2], e2[3]
+	pos += int(e2[0])
+	out[pos] = '.'
+	pos++
+	e3 := lut[ip[3]]
+	out[pos], out[pos+1], out[pos+2] = e3[1], e3[2], e3[3]
+	pos += int(e3[0])
 	if quoted {
-		dst = append(dst, '"')
+		out[pos] = '"'
+		pos++
 	}
-	binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
-	return dst
+	binary.BigEndian.PutUint32(out[0:4], uint32(pos-4))
+	return dst[:at+pos]
 }
 
 // appendStructuralDirect decodes directly into dst and backpatches the 4-byte

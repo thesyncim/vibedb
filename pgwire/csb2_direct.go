@@ -446,13 +446,30 @@ func (w *CSB2DataRowWriter) emitRowsBoundedNoNulls(dst []byte, rowCount, width i
 			case csb2EmitInt8Bin:
 				at := len(dst)
 				dst = dst[:at+12]
-				binary.BigEndian.PutUint32(dst[at:], 8)
-				binary.BigEndian.PutUint64(dst[at+4:], st.ints[row])
+				binary.BigEndian.PutUint32(dst[at:at+4], 8)
+				binary.BigEndian.PutUint64(dst[at+4:at+12], st.ints[row])
+			case csb2EmitInt4Bin:
+				v := int64(st.ints[row])
+				if v != int64(int32(v)) {
+					return dst, cellTypeMismatch()
+				}
+				at := len(dst)
+				dst = dst[:at+8]
+				binary.BigEndian.PutUint64(dst[at:at+8], (uint64(4)<<32)|uint64(uint32(v)))
+			case csb2EmitInt2Bin:
+				v := int64(st.ints[row])
+				if v != int64(int16(v)) {
+					return dst, cellTypeMismatch()
+				}
+				at := len(dst)
+				dst = dst[:at+6]
+				binary.BigEndian.PutUint32(dst[at:at+4], 2)
+				binary.BigEndian.PutUint16(dst[at+4:at+6], uint16(v))
 			case csb2EmitFloat8Bin:
 				at := len(dst)
 				dst = dst[:at+12]
-				binary.BigEndian.PutUint32(dst[at:], 8)
-				binary.BigEndian.PutUint64(dst[at+4:], math.Float64bits(st.floats[row]))
+				binary.BigEndian.PutUint32(dst[at:at+4], 8)
+				binary.BigEndian.PutUint64(dst[at+4:at+12], math.Float64bits(st.floats[row]))
 			case csb2EmitFloat8Text:
 				dst = appendCSB2Float8TextBounded(dst, st.floats[row])
 			case csb2EmitDecimalFORBin:
@@ -469,8 +486,10 @@ func (w *CSB2DataRowWriter) emitRowsBoundedNoNulls(dst []byte, rowCount, width i
 				off := row * 16
 				at := len(dst)
 				dst = dst[:at+20]
-				dst[at], dst[at+1], dst[at+2], dst[at+3] = 0, 0, 0, 16
-				copy(dst[at+4:], st.uuidData[off:off+16])
+				s := st.uuidData[off : off+16]
+				binary.BigEndian.PutUint32(dst[at:at+4], 16)
+				binary.LittleEndian.PutUint64(dst[at+4:at+12], binary.LittleEndian.Uint64(s[0:8]))
+				binary.LittleEndian.PutUint64(dst[at+12:at+20], binary.LittleEndian.Uint64(s[8:16]))
 			case csb2EmitUUIDText:
 				dst = appendCSB2UUIDTextBounded(dst, st, row)
 			case csb2EmitIPv4Text:
@@ -537,7 +556,7 @@ func (w *CSB2DataRowWriter) emitRowsBoundedNulls(dst []byte, rowCount, width int
 		dst = append(dst, msgDataRow, 0, 0, 0, 0, wHi, wLo)
 		for ci := range width {
 			if csb2IsNull(nulls[ci], row) {
-				dst = append(dst, 0xff, 0xff, 0xff, 0xff)
+				dst = binary.BigEndian.AppendUint32(dst, 0xffffffff)
 				continue
 			}
 			var err error
@@ -903,7 +922,7 @@ func appendCSB2UUIDTextBounded(dst []byte, st *csb2ColState, row int) []byte {
 	dst = dst[:at+40]
 	out := dst[at : at+40]
 	_ = out[39]
-	out[0], out[1], out[2], out[3] = 0, 0, 0, 36
+	binary.BigEndian.PutUint32(out[0:4], 36)
 	out[12], out[17], out[22], out[27] = '-', '-', '-', '-'
 	if upper {
 		lut := &csb2HexUpperPairs
@@ -990,7 +1009,7 @@ func appendCSB2IPv4TextBounded(dst, ip []byte) []byte {
 	out[pos], out[pos+1], out[pos+2] = e3[1], e3[2], e3[3]
 	pos += int(e3[0])
 
-	out[0], out[1], out[2], out[3] = 0, 0, 0, byte(pos-4)
+	binary.BigEndian.PutUint32(out[0:4], uint32(pos-4))
 	return dst[:at+pos]
 }
 

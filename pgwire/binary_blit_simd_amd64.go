@@ -2,7 +2,10 @@
 
 package pgwire
 
-import "simd/archsimd"
+import (
+	"encoding/binary"
+	"simd/archsimd"
+)
 
 var (
 	avx2SwapInt32Idx = [32]int8{
@@ -38,9 +41,9 @@ func blitSwapInt32LEToBE(dst, src []byte, count int) {
 		archsimd.ClearAVXUpperBits()
 	}
 	for ; i < count; i++ {
-		s := src[i*4:]
-		d := dst[i*4:]
-		d[0], d[1], d[2], d[3] = s[3], s[2], s[1], s[0]
+		s := src[i*4 : i*4+4]
+		d := dst[i*4 : i*4+4]
+		binary.BigEndian.PutUint32(d, binary.LittleEndian.Uint32(s))
 	}
 }
 
@@ -55,10 +58,9 @@ func blitSwapInt64LEToBE(dst, src []byte, count int) {
 		archsimd.ClearAVXUpperBits()
 	}
 	for ; i < count; i++ {
-		s := src[i*8:]
-		d := dst[i*8:]
-		d[0], d[1], d[2], d[3] = s[7], s[6], s[5], s[4]
-		d[4], d[5], d[6], d[7] = s[3], s[2], s[1], s[0]
+		s := src[i*8 : i*8+8]
+		d := dst[i*8 : i*8+8]
+		binary.BigEndian.PutUint64(d, binary.LittleEndian.Uint64(s))
 	}
 }
 
@@ -74,18 +76,22 @@ func blitFrameInt32LEToFields(dst, src []byte, count int) {
 			v.PermuteOrZeroGrouped(loIdx).Or(lenTag).StoreArray(&loBuf)
 			v.PermuteOrZeroGrouped(hiIdx).Or(lenTag).StoreArray(&hiBuf)
 			d := dst[i*8 : i*8+64]
-			copy(d[0:16], loBuf[0:16])
-			copy(d[16:32], hiBuf[0:16])
-			copy(d[32:48], loBuf[16:32])
-			copy(d[48:64], hiBuf[16:32])
+			binary.LittleEndian.PutUint64(d[0:8], binary.LittleEndian.Uint64(loBuf[0:8]))
+			binary.LittleEndian.PutUint64(d[8:16], binary.LittleEndian.Uint64(loBuf[8:16]))
+			binary.LittleEndian.PutUint64(d[16:24], binary.LittleEndian.Uint64(hiBuf[0:8]))
+			binary.LittleEndian.PutUint64(d[24:32], binary.LittleEndian.Uint64(hiBuf[8:16]))
+			binary.LittleEndian.PutUint64(d[32:40], binary.LittleEndian.Uint64(loBuf[16:24]))
+			binary.LittleEndian.PutUint64(d[40:48], binary.LittleEndian.Uint64(loBuf[24:32]))
+			binary.LittleEndian.PutUint64(d[48:56], binary.LittleEndian.Uint64(hiBuf[16:24]))
+			binary.LittleEndian.PutUint64(d[56:64], binary.LittleEndian.Uint64(hiBuf[24:32]))
 		}
 		archsimd.ClearAVXUpperBits()
 	}
+	const scalarLenTag = uint64(4) << 32
 	for ; i < count; i++ {
-		s := src[i*4:]
-		d := dst[i*8:]
-		d[0], d[1], d[2], d[3] = 0, 0, 0, 4
-		d[4], d[5], d[6], d[7] = s[3], s[2], s[1], s[0]
+		s := src[i*4 : i*4+4]
+		d := dst[i*8 : i*8+8]
+		binary.BigEndian.PutUint64(d, scalarLenTag|uint64(binary.LittleEndian.Uint32(s)))
 	}
 }
 
@@ -98,22 +104,21 @@ func blitFrameInt64LEToFields(dst, src []byte, count int) {
 			v := archsimd.LoadUint8x32(src[i*8:])
 			v.PermuteOrZeroGrouped(swapIdx).StoreArray(&tmp)
 			d := dst[i*12 : i*12+48]
-			d[0], d[1], d[2], d[3] = 0, 0, 0, 8
-			copy(d[4:12], tmp[0:8])
-			d[12], d[13], d[14], d[15] = 0, 0, 0, 8
-			copy(d[16:24], tmp[8:16])
-			d[24], d[25], d[26], d[27] = 0, 0, 0, 8
-			copy(d[28:36], tmp[16:24])
-			d[36], d[37], d[38], d[39] = 0, 0, 0, 8
-			copy(d[40:48], tmp[24:32])
+			binary.BigEndian.PutUint32(d[0:4], 8)
+			binary.LittleEndian.PutUint64(d[4:12], binary.LittleEndian.Uint64(tmp[0:8]))
+			binary.BigEndian.PutUint32(d[12:16], 8)
+			binary.LittleEndian.PutUint64(d[16:24], binary.LittleEndian.Uint64(tmp[8:16]))
+			binary.BigEndian.PutUint32(d[24:28], 8)
+			binary.LittleEndian.PutUint64(d[28:36], binary.LittleEndian.Uint64(tmp[16:24]))
+			binary.BigEndian.PutUint32(d[36:40], 8)
+			binary.LittleEndian.PutUint64(d[40:48], binary.LittleEndian.Uint64(tmp[24:32]))
 		}
 		archsimd.ClearAVXUpperBits()
 	}
 	for ; i < count; i++ {
-		s := src[i*8:]
-		d := dst[i*12:]
-		d[0], d[1], d[2], d[3] = 0, 0, 0, 8
-		d[4], d[5], d[6], d[7] = s[7], s[6], s[5], s[4]
-		d[8], d[9], d[10], d[11] = s[3], s[2], s[1], s[0]
+		s := src[i*8 : i*8+8]
+		d := dst[i*12 : i*12+12]
+		binary.BigEndian.PutUint32(d[0:4], 8)
+		binary.BigEndian.PutUint64(d[4:12], binary.LittleEndian.Uint64(s))
 	}
 }

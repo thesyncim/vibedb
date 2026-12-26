@@ -343,6 +343,16 @@ func (s *session) writeBinaryWrites(n int) bool {
 			_, err := s.conn.Write(pre)
 			return err == nil
 		}
+		if n > 0 && n <= pipeDMLMaxBatch {
+			var batch [pipeDMLMaxBatch * binReplyHdrLen]byte
+			for i := range n {
+				off := i * binReplyHdrLen
+				batch[off] = binStatusOK
+				binary.BigEndian.PutUint32(batch[off+1:off+5], uint32(f.dmlAffected[i]))
+			}
+			_, err := s.conn.Write(batch[:n*binReplyHdrLen])
+			return err == nil
+		}
 	}
 	for i := range n {
 		var err error
