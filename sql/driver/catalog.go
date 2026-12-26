@@ -1434,6 +1434,11 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 				))
 			}
 		}
+		replicatedCheckpointOpts := durable.CheckpointGroupOptions{
+			CheckpointEvery:       replicatedCheckpointEvery,
+			BufferedJournalWrites: true,
+			OverlaySlotGeometry:   true,
+		}
 		if len(d.schemaTransition) != 0 && !d.schemaMembershipSelected {
 			collections, txnLog, checkpointGroup, err =
 				durable.OpenTablesWithCheckpointMembershipTransition(
@@ -1446,11 +1451,7 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 				durable.OpenTablesWithSnapshotCheckpointGroup(
 					d.dataDir, txnOptions, requests, groupNames,
 					driverSystemTableName,
-					durable.CheckpointGroupOptions{
-						CheckpointEvery:       replicatedCheckpointEvery,
-						BufferedJournalWrites: true,
-						OverlaySlotGeometry:   true,
-					},
+					replicatedCheckpointOpts,
 				)
 			if errors.Is(err, durable.ErrCheckpointGroupSeedChanged) {
 				err = errors.Join(ErrReplicatedSnapshotStageProof, err)
@@ -1460,21 +1461,13 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 				durable.OpenTablesWithSeededCheckpointGroup(
 					d.dataDir, txnOptions, requests, groupNames,
 					driverSystemTableName,
-					durable.CheckpointGroupOptions{
-						CheckpointEvery:       replicatedCheckpointEvery,
-						BufferedJournalWrites: true,
-						OverlaySlotGeometry:   true,
-					},
+					replicatedCheckpointOpts,
 				)
 		} else {
 			collections, txnLog, checkpointGroup, err =
 				durable.OpenTablesWithCheckpointGroup(
 					d.dataDir, txnOptions, requests, groupNames,
-					durable.CheckpointGroupOptions{
-						CheckpointEvery:       replicatedCheckpointEvery,
-						BufferedJournalWrites: true,
-						OverlaySlotGeometry:   true,
-					},
+					replicatedCheckpointOpts,
 				)
 		}
 		if errors.Is(err, durable.ErrCheckpointGroupMissing) {

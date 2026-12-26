@@ -112,28 +112,7 @@ func (a *ReplicatedApply) BuildReplicatedSchemaDDLShadow(ctx context.Context, op
 		Capture: d.Config, Truncate: truncate, Shadow: ReplicatedSchemaDDLShadow{Operation: operation}}
 	reserve := func(target *catalogFile) error {
 		if found {
-			retained, image, err := openReplicatedSchemaCatalogImage(previous.Shadow.Catalog)
-			if err != nil || len(retained.ReplicatedShardStore.Relations) != len(target.ReplicatedShardStore.Relations) {
-				return errors.Join(err, ErrReplicatedSchemaDDLConflict)
-			}
-			for i := range target.ReplicatedShardStore.Relations {
-				relation := &target.ReplicatedShardStore.Relations[i]
-				old := retained.ReplicatedShardStore.Relations[i]
-				if old.Table != relation.Table || validateStorageIdentity(old.Storage) != nil {
-					return ErrReplicatedSchemaDDLConflict
-				}
-				relation.Storage, target.Tables[relation.Table].Storage = old.Storage, old.Storage
-			}
-			refreshSchemaDDLTargetIdentity(target)
-			raw, err := appendCatalogJSON(nil, *target)
-			if err != nil || !bytes.Equal(raw, previous.Shadow.Catalog) {
-				return errors.Join(err, ErrReplicatedSchemaDDLConflict)
-			}
-			marker, staged, err := readReplicatedSchemaStageMarker(a.database.dataDir)
-			if err != nil || staged && marker.schemaGeneration >= image.SchemaGeneration {
-				return errors.Join(err, ErrReplicatedSchemaDDLConflict)
-			}
-			if err := removeReservedSchemaDDLImages(a.database.dataDir, retained); err != nil {
+			if err := reuseReservedSchemaDDLTarget(a.database.dataDir, target, previous.Shadow.Catalog); err != nil {
 				return err
 			}
 		}

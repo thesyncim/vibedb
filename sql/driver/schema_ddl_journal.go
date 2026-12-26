@@ -303,31 +303,7 @@ func (a *ReplicatedApply) BuildJournaledReplicatedSchemaDDLTarget(
 		SourceGeneration: generation, SourceDigest: sourceDigest, SQL: text}
 	reserve := func(target *catalogFile) error {
 		if found && previous.Operation == operation {
-			retained, image, err := openReplicatedSchemaCatalogImage(previous.Target.Catalog)
-			if err != nil || len(retained.ReplicatedShardStore.Relations) != len(target.ReplicatedShardStore.Relations) {
-				return fmt.Errorf("%w: retained target shape differs: %v", ErrReplicatedSchemaDDLConflict, err)
-			}
-			for i := range target.ReplicatedShardStore.Relations {
-				relation := &target.ReplicatedShardStore.Relations[i]
-				old := retained.ReplicatedShardStore.Relations[i]
-				if old.Table != relation.Table || validateStorageIdentity(old.Storage) != nil {
-					return fmt.Errorf("%w: retained relation %d identity differs", ErrReplicatedSchemaDDLConflict, i)
-				}
-				relation.Storage, target.Tables[relation.Table].Storage = old.Storage, old.Storage
-			}
-			refreshSchemaDDLTargetIdentity(target)
-			raw, err := appendCatalogJSON(nil, *target)
-			if err != nil || !bytes.Equal(raw, previous.Target.Catalog) {
-				return fmt.Errorf("%w: rebuilt target catalog identity differs: %v", ErrReplicatedSchemaDDLConflict, err)
-			}
-			// A pending build has never returned a receipt. Nevertheless refuse
-			// deletion if any installer has already certified these exact files.
-			marker, staged, err := readReplicatedSchemaStageMarker(directory)
-			if err != nil || staged && marker.schemaGeneration >= image.SchemaGeneration {
-				return fmt.Errorf("%w: installer certification exists=%t: %v",
-					ErrReplicatedSchemaDDLConflict, staged && marker.schemaGeneration >= image.SchemaGeneration, err)
-			}
-			if err := removeReservedSchemaDDLImages(directory, retained); err != nil {
+			if err := reuseReservedSchemaDDLTarget(directory, target, previous.Target.Catalog); err != nil {
 				return err
 			}
 		}
@@ -413,9 +389,42 @@ func validateSchemaDDLBuildRecord(record schemaDDLBuildRecord) error {
 	return ValidateReplicatedSchemaDDLTarget(record.Target, record.Applied, record.SourceGeneration)
 }
 
-func readSchemaDDLBuildRecord(root *os.Root) (schemaDDLBuildRecord, bool, error) {
-	var record schemaDDLBuildRecord
-	file, err := openSchemaDDLRegular(root, schemaDDLJournalName, os.O_RDONLY)
+func reuseReservedSchemaDDLTarget(directory string, target *catalogFile, previousCatalog []byte) error {
+	retained, image, err := openReplicatedSchemaCatalogImage(previousCatalog)
+	if err != nil || len(retained.ReplicatedShardStore.Relations) != len(target.ReplicatedShardStore.Relations) {
+		return fmt.Errorf("%w: retained target shape differs: %v", ErrReplicatedSchemaDDLConflict, err)
+	}
+	for i := range target.ReplicatedShardStore.Relations {
+		relation := &target.ReplicatedShardStore.Relations[i]
+		old := retained.ReplicatedShardStore.Relations[i]
+		if old.Table != relation.Table || validateStorageIdentity(old.Storage) != nil {
+			return fmt.Errorf("%w: retained relation %d identity differs", ErrReplicatedSchemaDDLConflict, i)
+		}
+		relation.Storage, target.Tables[relation.Table].Storage = old.Storage, old.Storage
+	}
+	refreshSchemaDDLTargetIdentity(target)
+	raw, err := appendCatalogJSON(nil, *target)
+	if err != nil || !bytes.Equal(raw, previousCatalog) {
+		return fmt.Errorf("%w: rebuilt target catalog identity differs: %v", ErrReplicatedSchemaDDLConflict, err)
+	}
+	// A pending build has never returned a receipt. Nevertheless refuse
+	// deletion if any installer has already certified these exact files.
+	marker, staged, err := readReplicatedSchemaStageMarker(directory)
+	if err != nil || staged && marker.schemaGeneration >= image.SchemaGeneration {
+		return fmt.Errorf("%w: installer certification exists=%t: %v",
+			ErrReplicatedSchemaDDLConflict, staged && marker.schemaGeneration >= image.SchemaGeneration, err)
+	}
+	return removeReservedSchemaDDLImages(directory, retained)
+}
+
+func readSchemaDDLRecord[T any](
+	root *os.Root,
+	name string,
+	domain []byte,
+	validate func(T) error,
+) (T, bool, error) {
+	var record T
+	file, err := openSchemaDDLRegular(root, name, os.O_RDONLY)
 	if os.IsNotExist(err) {
 		return record, false, nil
 	}
@@ -434,7 +443,7 @@ func readSchemaDDLBuildRecord(root *os.Root) (schemaDDLBuildRecord, bool, error)
 		return record, false, ErrReplicatedSchemaDDLConflict
 	}
 	h := sha256.New()
-	_, _ = h.Write(schemaDDLJournalDomain)
+	_, _ = h.Write(domain)
 	_, _ = h.Write(raw[sha256.Size:])
 	if !bytes.Equal(raw[:sha256.Size], h.Sum(nil)) {
 		return record, false, ErrReplicatedSchemaDDLConflict
@@ -442,7 +451,7 @@ func readSchemaDDLBuildRecord(root *os.Root) (schemaDDLBuildRecord, bool, error)
 	if err := vibejson.Unmarshal(raw[sha256.Size:], &record); err != nil {
 		return record, false, err
 	}
-	if err := validateSchemaDDLBuildRecord(record); err != nil {
+	if err := validate(record); err != nil {
 		return record, false, err
 	}
 	canonical, err := vibejson.Marshal(&record)
@@ -455,8 +464,14 @@ func readSchemaDDLBuildRecord(root *os.Root) (schemaDDLBuildRecord, bool, error)
 	return record, true, nil
 }
 
-func writeSchemaDDLBuildRecord(root *os.Root, record schemaDDLBuildRecord) error {
-	if err := validateSchemaDDLBuildRecord(record); err != nil {
+func writeSchemaDDLRecord[T any](
+	root *os.Root,
+	name string,
+	domain []byte,
+	record T,
+	validate func(T) error,
+) error {
+	if err := validate(record); err != nil {
 		return err
 	}
 	body, err := vibejson.Marshal(&record)
@@ -467,10 +482,10 @@ func writeSchemaDDLBuildRecord(root *os.Root, record schemaDDLBuildRecord) error
 		return ErrReplicatedSchemaDDLConflict
 	}
 	h := sha256.New()
-	_, _ = h.Write(schemaDDLJournalDomain)
+	_, _ = h.Write(domain)
 	_, _ = h.Write(body)
 	raw := append(h.Sum(nil), body...)
-	const pending = schemaDDLJournalName + ".tmp"
+	pending := name + ".tmp"
 	if err := root.Remove(pending); err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -489,7 +504,7 @@ func writeSchemaDDLBuildRecord(root *os.Root, record schemaDDLBuildRecord) error
 		err = errors.Join(err, file.Close())
 	}
 	if err == nil {
-		err = root.Rename(pending, schemaDDLJournalName)
+		err = root.Rename(pending, name)
 	}
 	if err == nil {
 		err = syncSchemaNamespaceDirectory(root, ".")
@@ -498,4 +513,12 @@ func writeSchemaDDLBuildRecord(root *os.Root, record schemaDDLBuildRecord) error
 		return errors.Join(durable.ErrCommitOutcomeUnknown, err)
 	}
 	return nil
+}
+
+func readSchemaDDLBuildRecord(root *os.Root) (schemaDDLBuildRecord, bool, error) {
+	return readSchemaDDLRecord(root, schemaDDLJournalName, schemaDDLJournalDomain, validateSchemaDDLBuildRecord)
+}
+
+func writeSchemaDDLBuildRecord(root *os.Root, record schemaDDLBuildRecord) error {
+	return writeSchemaDDLRecord(root, schemaDDLJournalName, schemaDDLJournalDomain, record, validateSchemaDDLBuildRecord)
 }

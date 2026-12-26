@@ -338,17 +338,7 @@ func OpenReplicatedShardStoreWithApply(
 	expectedApply ReplicatedApplyIdentity,
 	opening ...ReplicatedOpenOptions,
 ) (*Database, error) {
-	openOptions, err := replicatedOpeningOptions(opening)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
-		return nil, err
-	}
-	if err := validateReplicatedApplyIdentity(expectedApply, expected); err != nil {
-		return nil, err
-	}
-	absolute, err := canonicalCatalogPath(path)
+	absolute, openOptions, err := validateReplicatedOpenRequest(path, expected, expectedApply, opening)
 	if err != nil {
 		return nil, err
 	}
@@ -376,15 +366,11 @@ func OpenReplicatedShardStoreWithApply(
 		if err != nil {
 			return nil, err
 		}
-		machineCommand := lineage.activation.command
-		machineTransition := transition
-		if openOptions.SchemaCommittedTransition != "" {
-			committed, committedErr := replicatedstate.OpenSchemaTransition([]byte(openOptions.SchemaCommittedTransition))
-			if committedErr != nil || !transition.SameChange(committed) {
-				return nil, errors.Join(committedErr, ErrReplicatedSchemaCatalogImage)
-			}
-			machineCommand = []byte(openOptions.SchemaCommittedTransition)
-			machineTransition = committed
+		machineCommand, machineTransition, err := resolveCommittedSchemaTransition(
+			transition, lineage.activation.command, openOptions.SchemaCommittedTransition,
+		)
+		if err != nil {
+			return nil, err
 		}
 		policy.schemaMembershipSelected = true
 		policy.schemaTransition = machineCommand
@@ -1871,6 +1857,13 @@ func (a *ReplicatedApply) checkActivationBaseLocked() error {
 	return nil
 }
 
+func (a *ReplicatedApply) checkActiveLocked() error {
+	if err := a.checkLocked(); err != nil {
+		return err
+	}
+	return a.checkActivationBaseLocked()
+}
+
 // Identity returns the detached identity that must be retained for exact open.
 func (a *ReplicatedApply) Identity() (ReplicatedApplyIdentity, error) {
 	if a == nil || a.database == nil {
@@ -2305,10 +2298,7 @@ func (a *ReplicatedApply) DataReadCutInto(
 	}
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
+	if err := a.checkActiveLocked(); err != nil {
 		return err
 	}
 	return a.machine.DataReadCutInto(relations, minimumApplied, dst)
@@ -2324,10 +2314,7 @@ func (a *ReplicatedApply) CommittedReadCutInto(
 	}
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
+	if err := a.checkActiveLocked(); err != nil {
 		return err
 	}
 	return a.machine.CommittedReadCutInto(read, minimumApplied, dst)
@@ -2341,10 +2328,7 @@ func (a *ReplicatedApply) ArmAsOf() (hlc.Timestamp, error) {
 	}
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return hlc.Timestamp{}, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
+	if err := a.checkActiveLocked(); err != nil {
 		return hlc.Timestamp{}, err
 	}
 	return a.machine.ArmAsOf()
@@ -2358,10 +2342,7 @@ func (a *ReplicatedApply) AsOfFloor() (hlc.Timestamp, bool) {
 	}
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return hlc.Timestamp{}, false
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
+	if err := a.checkActiveLocked(); err != nil {
 		return hlc.Timestamp{}, false
 	}
 	return a.machine.AsOfFloor()
@@ -2377,10 +2358,7 @@ func (a *ReplicatedApply) DataReadCutAsOfInto(
 	}
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
+	if err := a.checkActiveLocked(); err != nil {
 		return err
 	}
 	return a.machine.DataReadCutAsOfInto(relations, at, minimumApplied, dst)
@@ -2395,10 +2373,7 @@ func (a *ReplicatedApply) SnapshotArtifactCut() (*replicatedstate.ReadSnapshot, 
 	}
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return nil, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
+	if err := a.checkActiveLocked(); err != nil {
 		return nil, err
 	}
 	base := a.database.catalog.ReplicatedShardStore
@@ -2809,10 +2784,7 @@ func (a *ReplicatedApply) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp)
 	}
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
+	if err := a.checkActiveLocked(); err != nil {
 		return err
 	}
 	err := a.machine.AdmitCommandAt(data, leaderClock)

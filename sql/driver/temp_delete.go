@@ -38,6 +38,59 @@ func (c *conn) execDeleteTemp(
 	return c.changeRowsMemory(ctx, s, tbl, args, returning, returned)
 }
 
+func (c *conn) runReturningFromPointDocs(returning *query.Statement, returned *query.Cursor) error {
+	rc, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
+	if err != nil {
+		return err
+	}
+	*returned = rc
+	return nil
+}
+
+func (c *conn) execOptionalTxMutation(ctx context.Context, s *stmt, args []any) (sqldriver.Result, error) {
+	if c.tx != nil {
+		return c.tx.execPreparedMutationContext(ctx, s, args)
+	}
+	return c.execPreparedMutationContext(ctx, s, args)
+}
+
+func (c *conn) prepareTempDepMutation(
+	ctx context.Context,
+	tableName string,
+	stmtKind string,
+	jf *query.Statement,
+	deleteOnly bool,
+) (*table, string, bool, error) {
+	if c.db == nil {
+		return nil, "", false, fmt.Errorf("%w: %q", ErrTableNotFound, tableName)
+	}
+	if err := c.requireDirectWriteAllowed(); err != nil {
+		return nil, "", false, err
+	}
+	if jf == nil {
+		return nil, "", false, fmt.Errorf("vibedb: expected join/subquery filter for permanent %s referencing temp table", stmtKind)
+	}
+	if err := rlockContext(ctx, &c.db.mu); err != nil {
+		return nil, "", false, err
+	}
+	permTbl, ok := c.db.tables[tableName]
+	var pkPath string
+	triggered := false
+	if ok && permTbl != nil && permTbl.meta != nil {
+		pkPath = permTbl.meta.PrimaryKey
+		if deleteOnly {
+			triggered = hasDeleteTriggers(permTbl.meta)
+		} else {
+			triggered = hasTriggerActions(permTbl.meta)
+		}
+	}
+	c.db.mu.RUnlock()
+	if !ok || pkPath == "" {
+		return nil, "", false, fmt.Errorf("%w: %q", ErrTableNotFound, tableName)
+	}
+	return permTbl, pkPath, triggered, nil
+}
+
 func (c *conn) execPermDeleteWithTempDep(
 	ctx context.Context,
 	s *stmt,
@@ -45,30 +98,11 @@ func (c *conn) execPermDeleteWithTempDep(
 	returning *query.Statement,
 	returned *query.Cursor,
 ) (sqldriver.Result, error) {
-	if c.db == nil {
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, s.tree.Delete.Table)
-	}
-	if err := c.requireDirectWriteAllowed(); err != nil {
-		return nil, err
-	}
 	tree := s.tree.Delete
 	jf := s.mutation.JoinFilter()
-	if jf == nil {
-		return nil, errors.New("vibedb: expected join/subquery filter for permanent DELETE referencing temp table")
-	}
-	if err := rlockContext(ctx, &c.db.mu); err != nil {
+	permTbl, pkPath, triggered, err := c.prepareTempDepMutation(ctx, tree.Table, "DELETE", jf, true)
+	if err != nil {
 		return nil, err
-	}
-	permTbl, ok := c.db.tables[tree.Table]
-	var pkPath string
-	triggered := false
-	if ok && permTbl != nil && permTbl.meta != nil {
-		pkPath = permTbl.meta.PrimaryKey
-		triggered = hasDeleteTriggers(permTbl.meta)
-	}
-	c.db.mu.RUnlock()
-	if !ok || pkPath == "" {
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
 	}
 	if triggered {
 		return c.execTriggeredTempDependentMutation(ctx, s, args, returning, returned, tree.Filter)
@@ -120,11 +154,9 @@ func (c *conn) execPermDeleteWithTempDep(
 	if len(pkVals) == 0 {
 		if returning != nil && returned != nil {
 			c.pointDocs.Reset()
-			rc, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
-			if err != nil {
+			if err := c.runReturningFromPointDocs(returning, returned); err != nil {
 				return nil, err
 			}
-			*returned = rc
 		}
 		return result{affected: 0}, nil
 	}
@@ -149,12 +181,7 @@ func (c *conn) execPermDeleteWithTempDep(
 		return nil, err
 	}
 	defer delStmt.Close()
-	var res sqldriver.Result
-	if c.tx != nil {
-		res, err = c.tx.execPreparedMutationContext(ctx, delStmt, pkVals)
-	} else {
-		res, err = c.execPreparedMutationContext(ctx, delStmt, pkVals)
-	}
+	res, err := c.execOptionalTxMutation(ctx, delStmt, pkVals)
 	if err != nil {
 		return nil, err
 	}
@@ -165,11 +192,9 @@ func (c *conn) execPermDeleteWithTempDep(
 				return nil, err
 			}
 		}
-		rc, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
-		if err != nil {
+		if err := c.runReturningFromPointDocs(returning, returned); err != nil {
 			return nil, err
 		}
-		*returned = rc
 	}
 	return res, nil
 }
