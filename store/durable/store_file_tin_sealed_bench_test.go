@@ -196,8 +196,8 @@ func BenchmarkTinSearchStreamingOnDiskVsFullHeap(b *testing.B) {
 		b.Fatal(err)
 	}
 	build := docs2.tinBuilds[snap2.Generation()]
-	sr := build.readers["body_tin"]
-	if sr == nil || build.indexes["body_tin"] != nil {
+	sr := build.readerAt("body_tin")
+	if sr == nil || build.indexAt("body_tin") != nil {
 		b.Fatalf("expected streaming SealedReader with nil in-memory index")
 	}
 

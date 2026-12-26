@@ -167,7 +167,7 @@ func setupTinReopenBenchFixture(b *testing.B, corpus int) (*Database, *Table, *t
 	}
 	_ = snap1.Close()
 	b.Cleanup(func() { layered.release() })
-	if len(layered.layers) == 0 {
+	if layered.layerCount == 0 {
 		_ = db.Close()
 		b.Fatal("expected layered build after small update")
 	}
@@ -191,7 +191,7 @@ func BenchmarkTinSidecarReopenAndCompact(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			sec := save.build.readerSections["body_tin"]
+			sec, _ := save.build.readerSectionAt("body_tin")
 			if sec.length <= 0 {
 				b.Fatalf("expected non-empty body_tin section, got %+v", sec)
 			}

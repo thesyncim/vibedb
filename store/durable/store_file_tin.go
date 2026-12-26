@@ -186,14 +186,35 @@ func (s *tinKeySlab) seal() {
 	}
 }
 
+type tinPathSlot struct {
+	index   *tin.Index
+	reader  *tin.SealedReader
+	section tinStreamSection
+	hasSec  bool
+	layer   *tin.Layered
+}
+
+func buildTinPathIndex(paths []tinDefSpec) *bytemap.Table[uint32] {
+	if len(paths) == 0 {
+		return nil
+	}
+	idx := bytemap.NewTable[uint32](len(paths))
+	for i, p := range paths {
+		idx.PutString(p.name, uint32(i))
+	}
+	return idx
+}
+
 type tinSnapshotBuild struct {
-	generation     uint64
-	indexes        map[string]*tin.Index
-	indexesRCU     atomic.Pointer[[]tinIndexEntry]
-	readers        map[string]*tin.SealedReader
-	readerSections map[string]tinStreamSection
-	layers         map[string]*tin.Layered
-	dead           *tin.Tombstones
+	generation   uint64
+	pathIndex    *bytemap.Table[uint32]
+	pathSlots    []tinPathSlot
+	indexCount   int
+	readerCount  int
+	sectionCount int
+	layerCount   int
+	indexesRCU   atomic.Pointer[[]tinIndexEntry]
+	dead         *tin.Tombstones
 	// baseEpoch orders the on-disk base the build reads by the generation
 	// that base represents (tinBaseEpoch; 0 for heap builds), whatever
 	// order sidecar loads, save installs, and compaction installs finish
@@ -368,10 +389,49 @@ func (b *tinSnapshotBuild) flattenKeys() tinKeySlab {
 	return out
 }
 
+func (b *tinSnapshotBuild) pathSlotIndex(name string) (int, bool) {
+	if b == nil || b.pathIndex == nil {
+		return 0, false
+	}
+	idx, ok := b.pathIndex.GetString(name)
+	if !ok || int(idx) >= len(b.pathSlots) {
+		return 0, false
+	}
+	return int(idx), true
+}
+
+func (b *tinSnapshotBuild) indexAt(name string) *tin.Index {
+	if idx, ok := b.pathSlotIndex(name); ok {
+		return b.pathSlots[idx].index
+	}
+	return nil
+}
+
+func (b *tinSnapshotBuild) readerAt(name string) *tin.SealedReader {
+	if idx, ok := b.pathSlotIndex(name); ok {
+		return b.pathSlots[idx].reader
+	}
+	return nil
+}
+
+func (b *tinSnapshotBuild) readerSectionAt(name string) (tinStreamSection, bool) {
+	if idx, ok := b.pathSlotIndex(name); ok && b.pathSlots[idx].hasSec {
+		return b.pathSlots[idx].section, true
+	}
+	return tinStreamSection{}, false
+}
+
+func (b *tinSnapshotBuild) layerAt(name string) *tin.Layered {
+	if idx, ok := b.pathSlotIndex(name); ok {
+		return b.pathSlots[idx].layer
+	}
+	return nil
+}
+
 // diskBacked reports a build whose postings live on disk: derivations from
 // it stay layered and never hydrate.
 func (b *tinSnapshotBuild) diskBacked() bool {
-	return len(b.readers) > 0 || len(b.layers) > 0
+	return b.readerCount > 0 || b.layerCount > 0
 }
 
 // ensureIndex returns the in-memory *tin.Index for name, lazily materializing
@@ -380,13 +440,13 @@ func (b *tinSnapshotBuild) diskBacked() bool {
 // (TinIndex, TinIndexForPath) asks for it; queries and derivations read the
 // disk-backed views directly.
 func (b *tinSnapshotBuild) publishIndexesRCULocked() {
-	if len(b.indexes) == 0 {
+	if b.indexCount == 0 {
 		return
 	}
-	entries := make([]tinIndexEntry, 0, len(b.indexes))
-	for name, ix := range b.indexes {
-		if ix != nil {
-			entries = append(entries, tinIndexEntry{name: name, index: ix})
+	entries := make([]tinIndexEntry, 0, b.indexCount)
+	for i := range b.pathSlots {
+		if ix := b.pathSlots[i].index; ix != nil && i < len(b.paths) {
+			entries = append(entries, tinIndexEntry{name: b.paths[i].name, index: ix})
 		}
 	}
 	b.indexesRCU.Store(&entries)
@@ -403,14 +463,19 @@ func (b *tinSnapshotBuild) ensureIndex(name string) (*tin.Index, error) {
 			}
 		}
 	}
+	idx, ok := b.pathSlotIndex(name)
+	if !ok {
+		return nil, store.ErrIndexNotFound
+	}
 	b.materializeMu.Lock()
 	defer b.materializeMu.Unlock()
-	if ix, ok := b.indexes[name]; ok && ix != nil {
+	slot := &b.pathSlots[idx]
+	if slot.index != nil {
 		b.publishIndexesRCULocked()
-		return ix, nil
+		return slot.index, nil
 	}
-	sr, ok := b.readers[name]
-	if l := b.layers[name]; l != nil {
+	sr := slot.reader
+	if l := slot.layer; l != nil {
 		// A layered view hydrates through its merged stream: the same
 		// documents under the same ordinals, materialized once. Skip the
 		// full-buffer CRC scan since WriteLayeredStream just produced buf
@@ -427,19 +492,17 @@ func (b *tinSnapshotBuild) ensureIndex(name string) (*tin.Index, error) {
 		if err != nil {
 			return nil, err
 		}
-		sr, ok = merged, true
+		sr = merged
 	}
-	if !ok || sr == nil {
+	if sr == nil {
 		return nil, store.ErrIndexNotFound
 	}
 	ix, err := sr.MaterializeIndex()
 	if err != nil {
 		return nil, err
 	}
-	if b.indexes == nil {
-		b.indexes = make(map[string]*tin.Index, len(b.readers))
-	}
-	b.indexes[name] = ix
+	slot.index = ix
+	b.indexCount++
 	b.publishIndexesRCULocked()
 	return ix, nil
 }
@@ -903,15 +966,18 @@ func (p *tinRowParser) nodeText(node vibejson.Node) (string, bool) {
 // are skipped: tin indexes text. Keys are packed into contiguous slabs so
 // range buffers can be reused while the build outlives the scan.
 func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, error) {
+	pathSlots := make([]tinPathSlot, len(paths))
 	build := sealTinBuild(&tinSnapshotBuild{
 		generation: snap.Generation(),
-		indexes:    make(map[string]*tin.Index, len(paths)),
+		pathIndex:  buildTinPathIndex(paths),
+		pathSlots:  pathSlots,
+		indexCount: len(paths),
 		paths:      paths,
 	}, nil)
 	idxSlice := make([]*tin.Index, len(paths))
-	for i, path := range paths {
+	for i := range paths {
 		ix := tin.NewIndex()
-		build.indexes[path.name] = ix
+		pathSlots[i].index = ix
 		idxSlice[i] = ix
 	}
 	if len(paths) > 0 {
@@ -958,7 +1024,7 @@ func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, er
 	// Builds are immutable after publication, so seal every index now: the
 	// scan above is the list's only mutation, and all generation-pinned
 	// queries read packed postings from here on.
-	for _, ix := range build.indexes {
+	for _, ix := range idxSlice {
 		ix.Seal()
 	}
 	// The slot map joins the leaf walk against the indexed keys and only
@@ -1008,13 +1074,12 @@ func buildTinSnapshotIncremental(
 	if len(diff.changedRoutes) == 0 && len(diff.removedBuckets) == 0 {
 		// No leaf changed across this generation boundary: share the immutable
 		// base data under the new generation stamp, but give the new build its
-		// own indexes map so concurrent lazy ensureIndex calls on base and the
-		// derived build never race on a shared map under separate mutexes.
+		// own pathSlots slice so concurrent lazy ensureIndex calls on base and the
+		// derived build never race on a shared slice under separate mutexes.
 		base.materializeMu.Lock()
-		indexesCopy := make(map[string]*tin.Index, len(base.indexes))
-		for k, v := range base.indexes {
-			indexesCopy[k] = v
-		}
+		slotsCopy := make([]tinPathSlot, len(base.pathSlots))
+		copy(slotsCopy, base.pathSlots)
+		idxCount := base.indexCount
 		base.materializeMu.Unlock()
 		file, ok := shareTinBase(base)
 		if !ok {
@@ -1022,10 +1087,12 @@ func buildTinSnapshotIncremental(
 		}
 		return sealTinBuild(&tinSnapshotBuild{
 			generation:        generation,
-			indexes:           indexesCopy,
-			readers:           base.readers,
-			readerSections:    base.readerSections,
-			layers:            base.layers,
+			pathIndex:         base.pathIndex,
+			pathSlots:         slotsCopy,
+			indexCount:        idxCount,
+			readerCount:       base.readerCount,
+			sectionCount:      base.sectionCount,
+			layerCount:        base.layerCount,
 			dead:              base.dead,
 			baseEpoch:         base.baseEpoch,
 			keys:              base.keys,
@@ -1652,14 +1719,15 @@ func applyTinDiffHeap(
 	diff *tinLeafDiff,
 ) (*tinSnapshotBuild, bool, error) {
 	idxSlice := make([]*tin.Index, len(paths))
-	indexes := make(map[string]*tin.Index, len(paths))
+	pathSlots := make([]tinPathSlot, len(paths))
 	for i, p := range paths {
 		prevIx, err := base.ensureIndex(p.name)
 		if err != nil || prevIx == nil {
 			return nil, false, nil
 		}
-		idxSlice[i] = prevIx.Clone()
-		indexes[p.name] = idxSlice[i]
+		ix := prevIx.Clone()
+		idxSlice[i] = ix
+		pathSlots[i].index = ix
 	}
 	t := copyTinOrdinals(base)
 	parser := tinRowParser{typed: typed}
@@ -1688,7 +1756,9 @@ func applyTinDiffHeap(
 	}
 	return sealTinBuild(&tinSnapshotBuild{
 		generation:        generation,
-		indexes:           indexes,
+		pathIndex:         base.pathIndex,
+		pathSlots:         pathSlots,
+		indexCount:        len(paths),
 		keys:              t.baseKeys,
 		keyOverrides:      t.keyOverrides,
 		keyAppended:       t.keyAppended,
@@ -1762,10 +1832,10 @@ func (b *tinSnapshotBuild) needsCompaction() bool {
 		return false
 	}
 	if !b.diskBacked() {
-		return len(b.indexes) > 0 && b.liveRows > tinLayeredCompactRows(0)
+		return b.indexCount > 0 && b.liveRows > tinLayeredCompactRows(0)
 	}
-	for _, l := range b.layers {
-		if l.DeltaDocs()+l.DeadDocs() > tinLayeredCompactRows(int(l.Base().Docs())) {
+	for i := range b.pathSlots {
+		if l := b.pathSlots[i].layer; l != nil && l.DeltaDocs()+l.DeadDocs() > tinLayeredCompactRows(int(l.Base().Docs())) {
 			return true
 		}
 	}
@@ -1780,8 +1850,10 @@ func (b *tinSnapshotBuild) compactionRows() int {
 		return b.liveRows
 	}
 	rows := 0
-	for _, l := range b.layers {
-		rows = max(rows, l.DeltaDocs()+l.DeadDocs())
+	for i := range b.pathSlots {
+		if l := b.pathSlots[i].layer; l != nil {
+			rows = max(rows, l.DeltaDocs()+l.DeadDocs())
+		}
 	}
 	return rows
 }
@@ -1803,18 +1875,24 @@ func applyTinDiffLayered(
 ) (*tinSnapshotBuild, bool, error) {
 	dead := base.dead.Derive()
 	lays := make([]*tin.Layered, len(paths))
-	layers := make(map[string]*tin.Layered, len(paths))
+	pathSlots := make([]tinPathSlot, len(paths))
 	for i, p := range paths {
-		parent := base.layers[p.name]
-		if parent == nil {
-			sr := base.readers[p.name]
-			if sr == nil {
-				return nil, false, nil
+		var parent *tin.Layered
+		if idx, ok := base.pathSlotIndex(p.name); ok {
+			parent = base.pathSlots[idx].layer
+			if parent == nil {
+				sr := base.pathSlots[idx].reader
+				if sr == nil {
+					return nil, false, nil
+				}
+				parent = tin.NewLayered(sr)
 			}
-			parent = tin.NewLayered(sr)
+		} else {
+			return nil, false, nil
 		}
-		lays[i] = parent.Derive(dead)
-		layers[p.name] = lays[i]
+		l := parent.Derive(dead)
+		lays[i] = l
+		pathSlots[i].layer = l
 	}
 	kill := func(ord uint64) {
 		for _, l := range lays {
@@ -1854,7 +1932,9 @@ func applyTinDiffLayered(
 	}
 	return sealTinBuild(&tinSnapshotBuild{
 		generation:        generation,
-		layers:            layers,
+		pathIndex:         base.pathIndex,
+		pathSlots:         pathSlots,
+		layerCount:        len(paths),
 		dead:              dead,
 		baseEpoch:         base.baseEpoch,
 		keys:              t.baseKeys,

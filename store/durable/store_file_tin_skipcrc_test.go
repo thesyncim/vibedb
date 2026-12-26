@@ -116,7 +116,7 @@ func TestDurableTinColdReopenDetectsCorruptPostingByteFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("openTinSnapshotBuildWithOptions(SkipFileCRC) failed on block-only bitflip: %v", err)
 	}
-	sr := skipped.readers["body_tin"]
+	sr := skipped.readerAt("body_tin")
 	if sr == nil {
 		_ = sf.Close()
 		t.Fatal("missing body_tin reader")
@@ -245,7 +245,7 @@ func TestDurableTinCompactionAndInstallSidecarPassColdReopenAndVerify(t *testing
 		t.Fatalf("setup: retain layered build: %v", err)
 	}
 	storeID := snap.state.root.StoreID
-	if len(layered.layers) == 0 {
+	if layered.layerCount == 0 {
 		layered.release()
 		_ = snap.Close()
 		t.Fatal("setup: expected layered build after updates and deletes")
@@ -280,7 +280,7 @@ func TestDurableTinCompactionAndInstallSidecarPassColdReopenAndVerify(t *testing
 		compacted.acquire()
 	}
 	c2.tinMu.Unlock()
-	if compacted == nil || len(compacted.layers) != 0 || len(compacted.readers) == 0 {
+	if compacted == nil || compacted.layerCount != 0 || compacted.readerCount == 0 {
 		t.Fatalf("expected compacted reader build installed, got %+v", compacted)
 	}
 	assertTinMatchesFresh(t, c2, "after compactTinBuild", "obsidian", "emerald", "archive")

@@ -50,7 +50,7 @@ func TestTinDerivationCopiesOrdinalTables(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(derived.layers) == 0 || derived.sharesBase {
+	if derived.layerCount == 0 || derived.sharesBase {
 		t.Fatal("setup: the derived build is not a layered derivation")
 	}
 	if &derived.keys.spans[0] != &base.keys.spans[0] || &derived.keys.arena[0] != &base.keys.arena[0] || &derived.slots.slots[0] != &base.slots.slots[0] {
@@ -89,7 +89,7 @@ func TestTinLayeredDeclineNotRetriedOverSameBase(t *testing.T) {
 	var file *tinBaseFile
 	c.tinMu.Lock()
 	for _, b := range c.tinBuilds {
-		if len(b.readers) > 0 {
+		if b.readerCount > 0 {
 			file = b.base
 		}
 	}
@@ -108,7 +108,7 @@ func TestTinLayeredDeclineNotRetriedOverSameBase(t *testing.T) {
 	c.tinMu.Lock()
 	rows := 0
 	for _, b := range c.tinBuilds {
-		if b.base == file && len(b.layers) > 0 {
+		if b.base == file && b.layerCount > 0 {
 			rows = max(rows, b.compactionRows())
 		}
 	}
@@ -130,7 +130,7 @@ func TestTinLayeredDeclineNotRetriedOverSameBase(t *testing.T) {
 	c.tinMu.Lock()
 	siblings := 0
 	for _, b := range c.tinBuilds {
-		if b.base == file && len(b.layers) > 0 {
+		if b.base == file && b.layerCount > 0 {
 			siblings++
 		}
 	}

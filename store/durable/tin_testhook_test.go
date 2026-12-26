@@ -15,7 +15,7 @@ func TinBuildStateForTest(c *Table, snap *Snapshot, name string) (streaming, hyd
 	}
 	build.materializeMu.Lock()
 	defer build.materializeMu.Unlock()
-	return build.readers[name] != nil || build.layers[name] != nil, build.indexes[name] != nil, true
+	return build.readerAt(name) != nil || build.layerAt(name) != nil, build.indexAt(name) != nil, true
 }
 
 // retainTinBuild returns snap's build with a reference the test owns until

@@ -481,8 +481,6 @@ type fieldDeltaStaged struct {
 	baseRawLen int
 	docOff     uint32
 	docLen     uint32
-	req0       *fieldDeltaReq
-	requests   []*fieldDeltaReq
 	batchIdx0  int
 	batchIdxs  []int
 	bucketIdx  int
@@ -600,8 +598,6 @@ func (fc *fieldDeltaCombiner) resetScratch() {
 		fc.staged[i].fieldKey = nil
 		fc.staged[i].finalVal = 0
 		fc.staged[i].deltaOK = false
-		fc.staged[i].req0 = nil
-		fc.staged[i].requests = nil
 		fc.staged[i].batchIdx0 = -1
 		fc.staged[i].batchIdxs = nil
 	}
@@ -1005,11 +1001,7 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 					} else {
 						st.deltaOK = false
 					}
-					if ops != nil {
-						st.batchIdxs = append(st.batchIdxs, ri)
-					} else {
-						st.requests = append(st.requests, req)
-					}
+					st.batchIdxs = append(st.batchIdxs, ri)
 					mark(true, true, nil)
 					continue
 				}
@@ -1043,11 +1035,7 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 				} else {
 					st.deltaOK = false
 				}
-				if ops != nil {
-					st.batchIdxs = append(st.batchIdxs, ri)
-				} else {
-					st.requests = append(st.requests, req)
-				}
+				st.batchIdxs = append(st.batchIdxs, ri)
 				mark(true, true, nil)
 				continue
 			}
@@ -1191,12 +1179,8 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 				baseRawLen: encodedBase,
 				docOff:     off,
 				docLen:     uint32(len(newDoc)),
-				req0:       req,
-				batchIdx0:  -1,
+				batchIdx0:  ri,
 				bucketIdx:  bIdx,
-			}
-			if ops != nil {
-				st.batchIdx0 = ri
 			}
 			fc.staged = append(fc.staged, st)
 			fc.recordStaged(slot, idx)
@@ -1222,12 +1206,14 @@ func (c *Table) applyFieldDeltaUnifiedLocked(
 					}
 					continue
 				}
-				if st.req0 != nil {
-					st.req0.handled = false
-					st.req0.updated = false
-					st.req0.err = err
+				if st.batchIdx0 >= 0 {
+					r := group[st.batchIdx0]
+					r.handled = false
+					r.updated = false
+					r.err = err
 				}
-				for _, r := range st.requests {
+				for _, bi := range st.batchIdxs {
+					r := group[bi]
 					r.handled = false
 					r.updated = false
 					r.err = err

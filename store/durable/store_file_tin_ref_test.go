@@ -104,7 +104,7 @@ func TestTinReplacedBaseClosesAtLastRelease(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if build.base == nil || len(build.layers) == 0 {
+		if build.base == nil || build.layerCount == 0 {
 			t.Fatalf("replacement %d: the snapshot's build is not layered over a base", i)
 		}
 		if i == 0 {

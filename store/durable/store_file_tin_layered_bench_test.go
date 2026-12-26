@@ -129,7 +129,7 @@ func benchTinCompactionPeakHeap(b *testing.B, corpus, writes int) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	l := build.layers["body_tin"]
+	l := build.layerAt("body_tin")
 	if l == nil {
 		b.Fatal("the build is not layered")
 	}

@@ -203,7 +203,7 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 	nOrds := build.numOrdinals()
 	if mem.Active() {
 		est := int64(tinSidecarWriteBuffer)
-		if len(build.layers) > 0 && nOrds != build.liveRows {
+		if build.layerCount > 0 && nOrds != build.liveRows {
 			est += int64(nOrds)*8 + int64(build.liveRows)*32
 		} else {
 			if len(build.keyOverrides) > 0 || build.keyAppended.len() > 0 {
@@ -257,7 +257,7 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 		_ = os.Remove(name)
 		return err
 	}
-	if len(build.layers) > 0 && nOrds != build.liveRows {
+	if build.layerCount > 0 && nOrds != build.liveRows {
 		remap = make([]uint64, nOrds)
 		ordKeys = makeTinKeySlab(build.liveRows, len(build.keys.arena)+len(build.keyAppended.arena))
 		ordSlots = make([]TinSlotHit, 0, build.liveRows)
@@ -309,7 +309,7 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 	var off int64
 	for i, p := range build.paths {
 		var n int64
-		if l := build.layers[p.name]; l != nil {
+		if l := build.layerAt(p.name); l != nil {
 			var (
 				remapID  func(tin.DocID) tin.DocID
 				remapErr func() error
@@ -325,7 +325,7 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 			}
 		} else {
 			build.materializeMu.Lock()
-			ix := build.indexes[p.name]
+			ix := build.indexAt(p.name)
 			build.materializeMu.Unlock()
 			if ix == nil {
 				return fail(fmt.Errorf("vibedb: tin compaction index %q has no postings", p.name))
@@ -344,8 +344,7 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 	c.tinCompactor.mu.Lock()
 	c.tinCompactor.written += uint64(off)
 	c.tinCompactor.mu.Unlock()
-	readers := make(map[string]*tin.SealedReader, len(build.paths))
-	readerSections := make(map[string]tinStreamSection, len(build.paths))
+	pathSlots := make([]tinPathSlot, len(build.paths))
 	// Reopen each freshly written section on the private scratch fd. Skipping
 	// the full-file CRC scan avoids a redundant pass over bytes just streamed
 	// and flushed in-process; structural footer/directory/doclen/dict checks
@@ -359,8 +358,11 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 		if err != nil {
 			return fail(fmt.Errorf("vibedb: tin compaction open stream %q: %w", p.name, err))
 		}
-		readers[p.name] = sr
-		readerSections[p.name] = tinStreamSection{off: sections[i].off, length: sections[i].n}
+		pathSlots[i] = tinPathSlot{
+			reader:  sr,
+			section: tinStreamSection{off: sections[i].off, length: sections[i].n},
+			hasSec:  true,
+		}
 	}
 	if tinCompactHook != nil {
 		tinCompactHook(tinCompactWritten, build.generation)
@@ -371,8 +373,10 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 	}
 	compacted := sealTinBuild(&tinSnapshotBuild{
 		generation:       build.generation,
-		readers:          readers,
-		readerSections:   readerSections,
+		pathIndex:        build.pathIndex,
+		pathSlots:        pathSlots,
+		readerCount:      len(build.paths),
+		sectionCount:     len(build.paths),
 		keys:             ordKeys,
 		slots:            &tinSlotMap{slots: ordSlots, rows: build.liveRows},
 		paths:            build.paths,

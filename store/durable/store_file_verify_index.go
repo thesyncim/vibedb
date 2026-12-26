@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -545,8 +546,9 @@ type verifyIndexNamingPass struct {
 	// probe records, for a unique index, every live posting position of a
 	// term some selected row carries, to find the duplicate a missing posting
 	// let through.
-	probe map[string][]uint64
-	named int
+	probe      *bytemap.Table[uint32]
+	probeLists [][]uint64
+	named      int
 }
 
 func (p *verifyIndexNamingPass) observePosting(
@@ -558,8 +560,8 @@ func (p *verifyIndexNamingPass) observePosting(
 	}
 	position := uint64(tile)<<6 | uint64(bit)
 	if p.probe != nil {
-		if positions, ok := p.probe[string(term)]; ok {
-			p.probe[string(term)] = append(positions, position)
+		if slot, ok := p.probe.Get(term); ok {
+			p.probeLists[slot] = append(p.probeLists[slot], position)
 		}
 	}
 	if _, ok := p.selected[storeio.BucketID(tile>>2)]; !ok {
@@ -631,7 +633,7 @@ func (x *verifyIndexCheck) nameDivergent(
 		expected: make(map[uint64]*verifyIndexExpectedRow),
 	}
 	if state.unique {
-		pass.probe = make(map[string][]uint64)
+		pass.probe = bytemap.NewTable[uint32](0)
 	}
 	exact := x.indexes[id]
 	for _, bucket := range divergent {
@@ -656,7 +658,10 @@ func (x *verifyIndexCheck) nameDivergent(
 				if termErr == nil && present {
 					row.term, row.present = string(term), true
 					if pass.probe != nil {
-						pass.probe[row.term] = nil
+						if !pass.probe.Has(term) {
+							pass.probe.Put(term, uint32(len(pass.probeLists)))
+							pass.probeLists = append(pass.probeLists, nil)
+						}
 					}
 				}
 			}
@@ -692,7 +697,11 @@ func (x *verifyIndexCheck) nameDivergent(
 		if arity, null, valid := primaryExactTermArityAndNull([]byte(row.term)); !valid || null || arity != int(exact.N) {
 			continue
 		}
-		for _, other := range pass.probe[row.term] {
+		probeIdx, ok := pass.probe.GetString(row.term)
+		if !ok {
+			continue
+		}
+		for _, other := range pass.probeLists[probeIdx] {
 			if other == position {
 				continue
 			}
@@ -708,21 +717,24 @@ func (x *verifyIndexCheck) nameDivergent(
 	}
 	if pass.probe != nil {
 		// Two selected rows sharing a unique term while both lack postings.
-		seen := make(map[string]string)
+		seen := bytemap.NewTable[uint64](0)
 		for _, position := range positions {
 			row := pass.expected[position]
-			if !row.present || row.matched || len(pass.probe[row.term]) != 0 {
+			if !row.present || row.matched {
+				continue
+			}
+			if probeIdx, ok := pass.probe.GetString(row.term); ok && len(pass.probeLists[probeIdx]) != 0 {
 				continue
 			}
 			if arity, null, valid := primaryExactTermArityAndNull([]byte(row.term)); !valid || null || arity != int(exact.N) {
 				continue
 			}
-			if first, ok := seen[row.term]; ok {
+			if firstPos, ok := seen.GetString(row.term); ok {
 				x.postingFinding(w, id, "index-unique-duplicate",
-					"term %q is carried by rows %q and %q", row.term, first, row.key)
+					"term %q is carried by rows %q and %q", row.term, pass.expected[firstPos].key, row.key)
 				continue
 			}
-			seen[row.term] = row.key
+			seen.PutString(row.term, position)
 		}
 	}
 	if pass.named == 0 {

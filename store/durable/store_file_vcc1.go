@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -350,7 +351,8 @@ func readVCCStringCol(s *Snapshot, path string, maxCard int, sc *ColumnBlockScra
 	if err != nil {
 		return nil, nil, false, err
 	}
-	seen := make(map[string][]byte)
+	seen := bytemap.NewTable[uint32](0)
+	var seenVals [][]byte
 	supported = true
 	record := func(raw []byte, isNull bool) {
 		if isNull {
@@ -358,18 +360,20 @@ func readVCCStringCol(s *Snapshot, path string, maxCard int, sc *ColumnBlockScra
 			valid = append(valid, false)
 			return
 		}
-		if ex, ok := seen[string(raw)]; ok {
-			vals = append(vals, ex)
+		if id, ok := seen.Get(raw); ok {
+			vals = append(vals, seenVals[id])
 			valid = append(valid, true)
 			return
 		}
-		if len(seen) >= maxCard {
+		if len(seenVals) >= maxCard {
 			supported = false
 			return
 		}
 		cp := make([]byte, len(raw))
 		copy(cp, raw)
-		seen[string(cp)] = cp
+		id := uint32(len(seenVals))
+		seenVals = append(seenVals, cp)
+		seen.Put(cp, id)
 		vals = append(vals, cp)
 		valid = append(valid, true)
 	}
