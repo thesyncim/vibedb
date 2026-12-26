@@ -68,7 +68,51 @@ type primaryFoldSlot struct {
 	ok bool
 }
 
-var primaryFoldCrews sync.Pool
+const maxCachedPrimaryFoldCrews = 2
+
+type primaryFoldCrewCache struct {
+	mu    sync.Mutex
+	crews []*primaryFoldCrew
+}
+
+func (c *primaryFoldCrewCache) get(workers int) *primaryFoldCrew {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.crews) == 0 {
+		return nil
+	}
+	best := 0
+	bestLen := len(c.crews[0].lanes)
+	for i := 1; i < len(c.crews); i++ {
+		n := len(c.crews[i].lanes)
+		if bestLen >= workers {
+			if n >= workers && n < bestLen {
+				best, bestLen = i, n
+			}
+		} else if n > bestLen {
+			best, bestLen = i, n
+		}
+	}
+	crew := c.crews[best]
+	last := len(c.crews) - 1
+	c.crews[best] = c.crews[last]
+	c.crews[last] = nil
+	c.crews = c.crews[:last]
+	return crew
+}
+
+func (c *primaryFoldCrewCache) put(crew *primaryFoldCrew) {
+	if crew == nil {
+		return
+	}
+	c.mu.Lock()
+	if len(c.crews) < maxCachedPrimaryFoldCrews {
+		c.crews = append(c.crews, crew)
+	}
+	c.mu.Unlock()
+}
+
+var primaryFoldCrews primaryFoldCrewCache
 
 // startPrimaryFoldCrew returns a crew for a checkpoint of the pending leaves,
 // or nil when the writer should encode them alone.
@@ -87,14 +131,13 @@ func (c *Table) startPrimaryFoldCrew(base, visible *fileStoreState, generation u
 
 // startPrimaryCrew returns a crew that encodes c's leaves.
 func (c *Table) startPrimaryCrew(workers int) (*primaryFoldCrew, error) {
-	crew, _ := primaryFoldCrews.Get().(*primaryFoldCrew)
-	if crew == nil || len(crew.lanes) < workers {
-		crew = &primaryFoldCrew{
-			lanes:  make([]primaryFoldLane, workers),
-			leaves: make([]primaryFoldSlot, workers*primaryFoldLeavesPerWorker),
-			work:   make(chan bool, workers),
-		}
-		for i := range crew.lanes {
+	crew := primaryFoldCrews.get(workers)
+	if crew == nil {
+		crew = &primaryFoldCrew{}
+	}
+	if old := len(crew.lanes); old < workers {
+		crew.lanes = slices.Grow(crew.lanes, workers-old)[:workers]
+		for i := old; i < workers; i++ {
 			crew.lanes[i] = primaryFoldLane{
 				page:    make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes),
 				rows:    storeio.NewPrimaryLeafMutationScratch(storeio.CommonPrimaryLeafMaxExtentBytes),
@@ -102,17 +145,35 @@ func (c *Table) startPrimaryCrew(workers int) (*primaryFoldCrew, error) {
 			}
 		}
 	}
+	if needLeaves := workers * primaryFoldLeavesPerWorker; len(crew.leaves) < needLeaves {
+		crew.leaves = slices.Grow(crew.leaves, needLeaves-len(crew.leaves))[:needLeaves]
+	}
+	if cap(crew.work) < workers {
+		crew.work = make(chan bool, workers)
+	}
 	for i := range crew.lanes[:workers] {
 		builder := crew.lanes[i].builder
 		builder.SetTypedDocument(c.appendTypedDocument)
 		builder.SetKeepCodecs(true)
 		if err := builder.SetCompactPrimarySummaries(nil); err != nil {
+			for j := range i + 1 {
+				crew.lanes[j].builder.SetTypedDocument(nil)
+			}
+			primaryFoldCrews.put(crew)
 			return nil, err
 		}
 		if err := builder.SetOpaqueValues(c.options.OpaqueValues); err != nil {
+			for j := range i + 1 {
+				crew.lanes[j].builder.SetTypedDocument(nil)
+			}
+			primaryFoldCrews.put(crew)
 			return nil, err
 		}
 		if err := builder.SetCompactPrimarySummaries(c.options.skipIndexes); err != nil {
+			for j := range i + 1 {
+				crew.lanes[j].builder.SetTypedDocument(nil)
+			}
+			primaryFoldCrews.put(crew)
 			return nil, err
 		}
 	}
@@ -212,7 +273,7 @@ func (crew *primaryFoldCrew) finish() {
 		clear(lane.replacements[:cap(lane.replacements)])
 	}
 	crew.table, crew.base, crew.visible, crew.pending = nil, nil, nil, nil
-	primaryFoldCrews.Put(crew)
+	primaryFoldCrews.put(crew)
 }
 
 // errPrimaryFoldNeedsWriter reports a leaf that needs new overflow pages.

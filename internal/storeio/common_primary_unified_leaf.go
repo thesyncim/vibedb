@@ -701,7 +701,7 @@ func (b *UnifiedPrimaryLeafBuilder) extractRow(i, count int) error {
 	// Use a small first-row estimate for uniform schemas. Bound the
 	// estimate for mixed shapes and let append handle wider documents.
 	if len(b.spans) == 0 && cap(b.spans) < count {
-		width := min(8, (len(index.Entries)+1)/2)
+		width := min(32, (len(index.Entries)+1)/2)
 		b.spans = slices.Grow(b.spans, count*width)
 	}
 	row.spanStart = int32(len(b.spans))

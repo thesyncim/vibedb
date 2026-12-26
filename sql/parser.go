@@ -710,27 +710,29 @@ func (p *Parser) reset(src string) {
 		p.exprs.first = 4
 		p.conds.first = 4
 		p.ctes.first = 4
-		if len(src) >= 1024 && looksLikeInsertPrefix(src) {
-			estOps := len(src) / 14
-			if estOps < 64 {
-				estOps = 64
-			} else if estOps > 4096 {
-				estOps = 4096
-			}
-			p.ops.first = estOps
-			estText := len(src) / 2
-			if estText < 256 {
-				estText = 256
-			} else if estText > 32768 {
-				estText = 32768
-			}
-			p.text.first = estText
-			estRows := len(src) / 60
-			if estRows < 16 {
-				estRows = 16
-			} else if estRows > 512 {
-				estRows = 512
-			}
+	}
+	if p.ops.head == nil && len(src) >= 1024 && looksLikeInsertPrefix(src) {
+		estOps := len(src) / 14
+		if estOps < 64 {
+			estOps = 64
+		} else if estOps > 4096 {
+			estOps = 4096
+		}
+		p.ops.first = estOps
+		estText := len(src) / 2
+		if estText < 256 {
+			estText = 256
+		} else if estText > 32768 {
+			estText = 32768
+		}
+		p.text.first = estText
+		estRows := len(src) / 60
+		if estRows < 16 {
+			estRows = 16
+		} else if estRows > 512 {
+			estRows = 512
+		}
+		if cap(p.rows) < estRows {
 			p.rows = make([]InsertRow, 0, estRows)
 		}
 	}
