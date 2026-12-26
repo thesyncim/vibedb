@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/internal/fastconv"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -470,9 +471,13 @@ func (d *directRead) appendValue(dst []byte, v *durable.PointFieldValue, oid int
 		if oid != pgDirectOIDFloat8 || len(v.Raw) == 0 || v.Raw[0] != '-' && (v.Raw[0] < '0' || v.Raw[0] > '9') {
 			return dst, false
 		}
-		f, err := strconv.ParseFloat(string(v.Raw), 64)
-		if err != nil {
-			return dst, false
+		f, ok := fastconv.ParseFloat64Fast(v.Raw)
+		if !ok {
+			var err error
+			f, err = strconv.ParseFloat(string(v.Raw), 64)
+			if err != nil {
+				return dst, false
+			}
 		}
 		return appendPGDirectFloat64(dst, f, oid, format)
 	}

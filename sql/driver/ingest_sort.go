@@ -2,7 +2,6 @@ package driver
 
 import (
 	"bytes"
-	"container/heap"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -12,6 +11,23 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/spill"
 )
+
+// ingestSortEntry caches the big-endian 8-byte key prefix beside the arena
+// offset so sorting avoids chasing into the arena on most comparisons.
+type ingestSortEntry struct {
+	prefix uint64
+	off    uint32
+	klen   uint32
+}
+
+func ingestKeyPrefix(key []byte) uint64 {
+	if len(key) >= 8 {
+		return binary.BigEndian.Uint64(key[:8])
+	}
+	var b [8]byte
+	copy(b[:], key)
+	return binary.BigEndian.Uint64(b[:])
+}
 
 // ingestSorter sorts variable-length records by key in bounded memory.
 //
@@ -25,7 +41,7 @@ import (
 // with equal keys come out adjacent, in no particular order.
 type ingestSorter struct {
 	arena    []byte
-	offs     []uint32
+	entries  []ingestSortEntry
 	runBytes int
 	// spillLimit bounds the scratch file in bytes; zero or less is
 	// unlimited.
@@ -58,7 +74,7 @@ var ingestSortRunLimit = ingestSortRunBytes
 func (s *ingestSorter) reset(spillLimit int64) {
 	s.close()
 	s.arena = s.arena[:0]
-	s.offs = s.offs[:0]
+	s.entries = s.entries[:0]
 	s.runBytes = ingestSortRunLimit
 	s.spillLimit = spillLimit
 	s.end = 0
@@ -77,13 +93,13 @@ func (s *ingestSorter) close() {
 	if cap(s.arena) > 2*ingestSortRunBytes {
 		s.arena = nil
 	}
-	if cap(s.offs) > ingestSortRunBytes/16 {
-		s.offs = nil
+	if cap(s.entries) > ingestSortRunBytes/16 {
+		s.entries = nil
 	}
 }
 
-// len reports whether any record was added.
-func (s *ingestSorter) empty() bool { return len(s.offs) == 0 && len(s.runs) == 0 }
+// empty reports whether no record was added.
+func (s *ingestSorter) empty() bool { return len(s.entries) == 0 && len(s.runs) == 0 }
 
 // add appends one record. key and payload are copied.
 func (s *ingestSorter) add(key, payload []byte) error {
@@ -91,7 +107,7 @@ func (s *ingestSorter) add(key, payload []byte) error {
 		return s.err
 	}
 	n := ingestSortHeader + len(key) + len(payload)
-	if len(s.arena)+n > s.runBytes && len(s.offs) > 0 {
+	if len(s.arena)+n > s.runBytes && len(s.entries) > 0 {
 		if err := s.spillRun(); err != nil {
 			return err
 		}
@@ -99,7 +115,11 @@ func (s *ingestSorter) add(key, payload []byte) error {
 	if uint64(len(s.arena))+uint64(n) > math.MaxUint32 {
 		return s.fail(errors.New("vibedb: ingest sort record is too large"))
 	}
-	s.offs = append(s.offs, uint32(len(s.arena)))
+	s.entries = append(s.entries, ingestSortEntry{
+		prefix: ingestKeyPrefix(key),
+		off:    uint32(len(s.arena)),
+		klen:   uint32(len(key)),
+	})
 	s.arena = binary.LittleEndian.AppendUint32(s.arena, uint32(len(key)))
 	s.arena = binary.LittleEndian.AppendUint32(s.arena, uint32(len(payload)))
 	s.arena = append(s.arena, key...)
@@ -123,9 +143,29 @@ func ingestSortRecord(arena []byte, off uint32) (key, payload []byte) {
 
 func (s *ingestSorter) sortArena() {
 	arena := s.arena
-	slices.SortFunc(s.offs, func(a, b uint32) int {
-		ka, _ := ingestSortRecord(arena, a)
-		kb, _ := ingestSortRecord(arena, b)
+	slices.SortFunc(s.entries, func(a, b ingestSortEntry) int {
+		if a.prefix < b.prefix {
+			return -1
+		}
+		if a.prefix > b.prefix {
+			return 1
+		}
+		if a.klen <= 8 && b.klen <= 8 {
+			if a.klen < b.klen {
+				return -1
+			}
+			if a.klen > b.klen {
+				return 1
+			}
+			return 0
+		}
+		ak := a.off + ingestSortHeader
+		bk := b.off + ingestSortHeader
+		ka := arena[ak : ak+a.klen]
+		kb := arena[bk : bk+b.klen]
+		if a.klen >= 8 && b.klen >= 8 {
+			return bytes.Compare(ka[8:], kb[8:])
+		}
 		return bytes.Compare(ka, kb)
 	})
 }
@@ -142,9 +182,10 @@ func (s *ingestSorter) spillRun() error {
 	s.sortArena()
 	start := s.end
 	w := s.wbuf[:0]
-	for _, off := range s.offs {
-		key, payload := ingestSortRecord(s.arena, off)
-		n := ingestSortHeader + len(key) + len(payload)
+	for _, ent := range s.entries {
+		off := ent.off
+		pl := binary.LittleEndian.Uint32(s.arena[off+4:])
+		n := ingestSortHeader + int(ent.klen) + int(pl)
 		if len(w)+n > ingestSortReadBytes*4 && len(w) > 0 {
 			if err := s.write(w); err != nil {
 				return err
@@ -161,7 +202,7 @@ func (s *ingestSorter) spillRun() error {
 	s.wbuf = w[:0]
 	s.runs = append(s.runs, ingestSortRun{off: start, len: s.end - start})
 	s.arena = s.arena[:0]
-	s.offs = s.offs[:0]
+	s.entries = s.entries[:0]
 	return nil
 }
 
@@ -187,7 +228,7 @@ func (s *ingestSorter) finish() error {
 		s.sortArena()
 		return nil
 	}
-	if len(s.offs) > 0 {
+	if len(s.entries) > 0 {
 		if err := s.spillRun(); err != nil {
 			return err
 		}
@@ -202,10 +243,10 @@ func (s *ingestSorter) next() (key, payload []byte, ok bool, err error) {
 		return nil, nil, false, s.err
 	}
 	if len(s.runs) == 0 {
-		if s.pos >= len(s.offs) {
+		if s.pos >= len(s.entries) {
 			return nil, nil, false, nil
 		}
-		key, payload = ingestSortRecord(s.arena, s.offs[s.pos])
+		key, payload = ingestSortRecord(s.arena, s.entries[s.pos].off)
 		s.pos++
 		return key, payload, true, nil
 	}
@@ -223,6 +264,7 @@ type ingestSortReader struct {
 	buf       []byte
 	lo, hi    int
 	key, pay  []byte
+	prefix    uint64
 	exhausted bool
 }
 
@@ -274,27 +316,55 @@ func (r *ingestSortReader) advance() error {
 	k := r.lo + ingestSortHeader
 	r.key = r.buf[k : k+kl]
 	r.pay = r.buf[k+kl : k+kl+pl]
+	r.prefix = ingestKeyPrefix(r.key)
 	r.lo += n
 	return nil
 }
 
-type ingestSortMerge struct {
-	readers []ingestSortReader
-	heap    ingestSortHeap
-	last    *ingestSortReader
+type ingestSortHeapItem struct {
+	prefix uint64
+	reader uint32
 }
 
-type ingestSortHeap []*ingestSortReader
+type ingestSortMerge struct {
+	readers []ingestSortReader
+	heap    []ingestSortHeapItem
+	lastIdx int
+}
 
-func (h ingestSortHeap) Len() int           { return len(h) }
-func (h ingestSortHeap) Less(i, j int) bool { return bytes.Compare(h[i].key, h[j].key) < 0 }
-func (h ingestSortHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *ingestSortHeap) Push(x any)        { *h = append(*h, x.(*ingestSortReader)) }
-func (h *ingestSortHeap) Pop() any {
-	old := *h
-	x := old[len(old)-1]
-	*h = old[:len(old)-1]
-	return x
+func (m *ingestSortMerge) less(i, j int) bool {
+	hi, hj := m.heap[i], m.heap[j]
+	if hi.prefix != hj.prefix {
+		return hi.prefix < hj.prefix
+	}
+	ka := m.readers[hi.reader].key
+	kb := m.readers[hj.reader].key
+	if len(ka) <= 8 && len(kb) <= 8 {
+		return len(ka) < len(kb)
+	}
+	if len(ka) >= 8 && len(kb) >= 8 {
+		return bytes.Compare(ka[8:], kb[8:]) < 0
+	}
+	return bytes.Compare(ka, kb) < 0
+}
+
+func (m *ingestSortMerge) siftDown(i int) {
+	n := len(m.heap)
+	for {
+		left := 2*i + 1
+		if left >= n {
+			return
+		}
+		smallest := left
+		if right := left + 1; right < n && m.less(right, left) {
+			smallest = right
+		}
+		if !m.less(smallest, i) {
+			return
+		}
+		m.heap[i], m.heap[smallest] = m.heap[smallest], m.heap[i]
+		i = smallest
+	}
 }
 
 func (m *ingestSortMerge) start(s *ingestSorter) error {
@@ -303,7 +373,7 @@ func (m *ingestSortMerge) start(s *ingestSorter) error {
 	}
 	m.readers = m.readers[:len(s.runs)]
 	m.heap = m.heap[:0]
-	m.last = nil
+	m.lastIdx = -1
 	for i, run := range s.runs {
 		r := &m.readers[i]
 		buf := r.buf
@@ -315,31 +385,41 @@ func (m *ingestSortMerge) start(s *ingestSorter) error {
 			return err
 		}
 		if !r.exhausted {
-			m.heap = append(m.heap, r)
+			m.heap = append(m.heap, ingestSortHeapItem{prefix: r.prefix, reader: uint32(i)})
 		}
 	}
-	heap.Init(&m.heap)
+	for i := len(m.heap)/2 - 1; i >= 0; i-- {
+		m.siftDown(i)
+	}
 	return nil
 }
 
 func (m *ingestSortMerge) next() ([]byte, []byte, bool, error) {
-	if m.last != nil {
+	if m.lastIdx >= 0 {
 		// The previous record's slices are released only now.
-		if err := m.last.advance(); err != nil {
+		r := &m.readers[m.lastIdx]
+		if err := r.advance(); err != nil {
 			return nil, nil, false, err
 		}
-		if m.last.exhausted {
-			heap.Pop(&m.heap)
+		if r.exhausted {
+			last := len(m.heap) - 1
+			m.heap[0] = m.heap[last]
+			m.heap = m.heap[:last]
+			if len(m.heap) > 0 {
+				m.siftDown(0)
+			}
 		} else {
-			heap.Fix(&m.heap, 0)
+			m.heap[0].prefix = r.prefix
+			m.siftDown(0)
 		}
-		m.last = nil
+		m.lastIdx = -1
 	}
 	if len(m.heap) == 0 {
 		return nil, nil, false, nil
 	}
-	r := m.heap[0]
-	m.last = r
+	idx := int(m.heap[0].reader)
+	m.lastIdx = idx
+	r := &m.readers[idx]
 	return r.key, r.pay, true, nil
 }
 
@@ -351,5 +431,5 @@ func (m *ingestSortMerge) release() {
 		m.readers = nil
 	}
 	m.heap = m.heap[:0]
-	m.last = nil
+	m.lastIdx = -1
 }

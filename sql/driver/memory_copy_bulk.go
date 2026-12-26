@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -71,12 +72,24 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 		return nil, false, nil
 	}
 
-	seen := make(map[string]int, len(cols))
-	for i, name := range cols {
-		if _, dup := seen[name]; dup {
-			return nil, false, nil
+	var seen bytemap.Table[int]
+	useSeenMap := len(cols) > 16
+	if useSeenMap {
+		seen.Reserve(len(cols))
+		for i, name := range cols {
+			if _, dup := seen.GetString(name); dup {
+				return nil, false, nil
+			}
+			seen.PutString(name, i)
 		}
-		seen[name] = i
+	} else {
+		for i := range cols {
+			for j := range i {
+				if cols[j] == cols[i] {
+					return nil, false, nil
+				}
+			}
+		}
 	}
 
 	meta := make([]memoryBulkCol, 0, len(schema.Fields))
@@ -95,9 +108,23 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 		if f.SQLType != "" && width < typedInt2 && width != typedVarchar {
 			return nil, false, nil
 		}
-		inIdx, present := seen[fName]
-		if !present {
-			return nil, false, nil
+		inIdx := -1
+		if useSeenMap {
+			var ok bool
+			inIdx, ok = seen.GetString(fName)
+			if !ok {
+				return nil, false, nil
+			}
+		} else {
+			for j, name := range cols {
+				if name == fName {
+					inIdx = j
+					break
+				}
+			}
+			if inIdx < 0 {
+				return nil, false, nil
+			}
 		}
 		st := store.SchemaType(f.Types) &^ store.SchemaNull
 		lo, hi := int64(math.MinInt64), int64(math.MaxInt64)

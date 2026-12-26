@@ -843,11 +843,113 @@ func evalSortedUnion(a, b []uint32, rowOK func(uint32) bool, emit func(uint32) b
 	}
 }
 
+type complexInternedStr struct {
+	s string
+	v sqldriver.Value
+}
+
+type complexSpanKVDecoder struct {
+	arena     []byte
+	spans     []complexKVSpan
+	tmp       []byte
+	allowNull bool
+}
+
+func (d *complexSpanKVDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.DecodeCursor, error) {
+	if err := c.BeginObject("flat"); err != nil {
+		return c, err
+	}
+	for first := true; ; first = false {
+		k, ok, err := c.NextField(first)
+		if err != nil {
+			return c, err
+		}
+		if !ok {
+			break
+		}
+		rv, rerr := c.Raw()
+		if rerr != nil {
+			return c, rerr
+		}
+		kOff := uint32(len(d.arena))
+		d.arena = append(d.arena, k...)
+		kLen := uint32(len(k))
+		vOff := uint32(len(d.arena))
+		switch rv.Kind() {
+		case jsondoc.String:
+			var okText bool
+			var terr error
+			d.tmp, okText, terr = rv.AppendText(d.tmp[:0])
+			if terr != nil || !okText {
+				return c, errors.New("invalid string")
+			}
+			d.arena = append(d.arena, d.tmp...)
+		case jsondoc.Bool:
+			b, _ := rv.Bool()
+			if b {
+				d.arena = append(d.arena, "true"...)
+			} else {
+				d.arena = append(d.arena, "false"...)
+			}
+		case jsondoc.Number:
+			f, okF := rv.Float64()
+			if !okF {
+				return c, errors.New("invalid number")
+			}
+			d.arena = strconv.AppendFloat(d.arena, f, 'g', -1, 64)
+		case jsondoc.Null:
+			if !d.allowNull {
+				return c, errors.New("null not allowed")
+			}
+		default:
+			return c, errors.New("unsupported nested value")
+		}
+		d.spans = append(d.spans, complexKVSpan{
+			kOff: kOff,
+			kLen: kLen,
+			vOff: vOff,
+			vLen: uint32(len(d.arena)) - vOff,
+		})
+	}
+	return c, nil
+}
+
+func appendComplexRawBytes(dst []byte, rv vibejson.RawValue) []byte {
+	dst = dst[:0]
+	switch rv.Kind() {
+	case jsondoc.String:
+		var ok bool
+		dst, ok, _ = rv.AppendText(dst)
+		if !ok {
+			return dst[:0]
+		}
+		return dst
+	case jsondoc.Number:
+		if i, ok := rv.Int64(); ok {
+			return strconv.AppendInt(dst, i, 10)
+		}
+		if f, ok := rv.Float64(); ok {
+			return strconv.AppendInt(dst, int64(f), 10)
+		}
+		return dst[:0]
+	case jsondoc.Bool:
+		b, _ := rv.Bool()
+		if b {
+			return append(dst, "true"...)
+		}
+		return append(dst, "false"...)
+	default:
+		return dst[:0]
+	}
+}
+
 type complexParentRowDecoder struct {
 	plan         *complexRouterPlan
 	boolNames    []string
 	boolIdx      *bytemap.Table[int]
+	scopeIntern  *bytemap.Table[string]
 	tmp          []byte
+	scopeBuf     []byte
 	scope        string
 	pk           string
 	deleted      bool
@@ -856,7 +958,9 @@ type complexParentRowDecoder struct {
 	t2           int64
 	ok2          bool
 	boolMask     uint64
-	kvs          []complexKV
+	flatDec      complexSpanKVDecoder
+	kvStart      uint32
+	kvEnd        uint32
 	hasComplexJS bool
 	tsv          string
 }
@@ -870,7 +974,8 @@ func (d *complexParentRowDecoder) reset() {
 	d.t2 = 0
 	d.ok2 = false
 	d.boolMask = 0
-	d.kvs = d.kvs[:0]
+	d.kvStart = 0
+	d.kvEnd = 0
 	d.hasComplexJS = false
 	d.tsv = ""
 }
@@ -893,7 +998,14 @@ func (d *complexParentRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vi
 			if rerr != nil {
 				return c, rerr
 			}
-			d.scope, d.tmp = stringifyComplexRawValue(rv, d.tmp)
+			d.scopeBuf = appendComplexRawBytes(d.scopeBuf, rv)
+			if s, found := d.scopeIntern.Get(d.scopeBuf); found {
+				d.scope = s
+			} else {
+				s := string(d.scopeBuf)
+				d.scopeIntern.Put(d.scopeBuf, s)
+				d.scope = s
+			}
 			continue
 		}
 		if k == p.pkCol {
@@ -936,16 +1048,19 @@ func (d *complexParentRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vi
 				return c, rerr
 			}
 			if rv.Kind() == jsondoc.Object {
-				var fd complexFlatKVDecoder
-				fd.out = d.kvs
-				fd.tmp = d.tmp
-				fd.allowNull = true
-				if uerr := vibejson.Unmarshal(rv.Src, &fd); uerr != nil {
+				saveArena := len(d.flatDec.arena)
+				saveSpans := len(d.flatDec.spans)
+				d.flatDec.tmp = d.tmp
+				d.flatDec.allowNull = true
+				if uerr := vibejson.Unmarshal(rv.Src, &d.flatDec); uerr != nil {
+					d.flatDec.arena = d.flatDec.arena[:saveArena]
+					d.flatDec.spans = d.flatDec.spans[:saveSpans]
 					d.hasComplexJS = true
 				} else {
-					d.kvs = fd.out
-					d.tmp = fd.tmp
+					d.kvStart = uint32(saveSpans)
+					d.kvEnd = uint32(len(d.flatDec.spans))
 				}
+				d.tmp = d.flatDec.tmp
 			}
 			continue
 		}
@@ -1042,18 +1157,17 @@ func (d *complexAcctRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibe
 }
 
 type complexMemberRowDecoder struct {
-	plan      *complexRouterPlan
-	tmp       []byte
-	scope     string
-	pk        string
-	memberKey string
-	deleted   bool
+	plan     *complexRouterPlan
+	scopeBuf []byte
+	pkBuf    []byte
+	memBuf   []byte
+	deleted  bool
 }
 
 func (d *complexMemberRowDecoder) reset() {
-	d.scope = ""
-	d.pk = ""
-	d.memberKey = ""
+	d.scopeBuf = d.scopeBuf[:0]
+	d.pkBuf = d.pkBuf[:0]
+	d.memBuf = d.memBuf[:0]
 	d.deleted = false
 }
 
@@ -1086,19 +1200,19 @@ func (d *complexMemberRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vi
 			if rerr != nil {
 				return c, rerr
 			}
-			d.scope, d.tmp = stringifyComplexRawValue(rv, d.tmp)
+			d.scopeBuf = appendComplexRawBytes(d.scopeBuf, rv)
 		case p.pkCol:
 			rv, rerr := c.Raw()
 			if rerr != nil {
 				return c, rerr
 			}
-			d.pk, d.tmp = stringifyComplexRawValue(rv, d.tmp)
+			d.pkBuf = appendComplexRawBytes(d.pkBuf, rv)
 		case p.memberKeyCol:
 			rv, rerr := c.Raw()
 			if rerr != nil {
 				return c, rerr
 			}
-			d.memberKey, d.tmp = stringifyComplexRawValue(rv, d.tmp)
+			d.memBuf = appendComplexRawBytes(d.memBuf, rv)
 		default:
 			if err := c.Skip(); err != nil {
 				return c, err
@@ -1216,7 +1330,8 @@ func buildComplexSnapIndex(
 		sortValid bool
 		sortTS    int64
 		boolMask  uint64
-		kvs       []complexKV
+		kvStart   uint32
+		kvEnd     uint32
 		tsvStart  int
 		tsvEnd    int
 	}
@@ -1259,10 +1374,12 @@ func buildComplexSnapIndex(
 	for bi, bn := range boolNames {
 		boolIdx.PutString(bn, bi)
 	}
+	var scopeIntern bytemap.Table[string]
 	pDec := complexParentRowDecoder{
-		plan:      plan,
-		boolNames: boolNames,
-		boolIdx:   &boolIdx,
+		plan:        plan,
+		boolNames:   boolNames,
+		boolIdx:     &boolIdx,
+		scopeIntern: &scopeIntern,
 	}
 	scratch, err = pSnap.RangeRawBuffer(scratch, func(_, val []byte) error {
 		pDec.reset()
@@ -1273,9 +1390,12 @@ func buildComplexSnapIndex(
 			hasComplexJS = true
 		}
 		rp := rawParent{
-			scope:   pDec.scope,
-			pk:      pDec.pk,
-			deleted: pDec.deleted,
+			scope:    pDec.scope,
+			pk:       pDec.pk,
+			deleted:  pDec.deleted,
+			kvStart:  pDec.kvStart,
+			kvEnd:    pDec.kvEnd,
+			boolMask: pDec.boolMask,
 		}
 		switch {
 		case pDec.ok1 && pDec.ok2:
@@ -1287,11 +1407,6 @@ func buildComplexSnapIndex(
 		case pDec.ok2:
 			rp.sortValid = true
 			rp.sortTS = pDec.t2
-		}
-		rp.boolMask = pDec.boolMask
-		if len(pDec.kvs) > 0 {
-			rp.kvs = make([]complexKV, len(pDec.kvs))
-			copy(rp.kvs, pDec.kvs)
 		}
 		if pDec.tsv != "" {
 			if perr := pgfts.ParseTSVectorInto(&tsv, pDec.tsv); perr == nil && len(tsv.Entries) > 0 {
@@ -1355,6 +1470,8 @@ func buildComplexSnapIndex(
 		boolNames:     boolNames,
 		boolTrue:      make([][]uint64, len(boolNames)),
 		attrOffs:      make([]uint32, n+1),
+		attrArena:     pDec.flatDec.arena,
+		attrKV:        make([]complexKVSpan, 0, len(pDec.flatDec.spans)),
 		minMember:     make([]string, n),
 		minMemVals:    make([]sqldriver.Value, n),
 		hasMinMem:     make([]bool, n),
@@ -1363,6 +1480,7 @@ func buildComplexSnapIndex(
 		parentTSVList: bytemap.NewTable[[]uint32](0),
 		acctTSVList:   bytemap.NewTable[[]uint32](0),
 	}
+	rawSpans := pDec.flatDec.spans
 	for bi := range boolNames {
 		idx.boolTrue[bi] = make([]uint64, words)
 	}
@@ -1398,17 +1516,8 @@ func buildComplexSnapIndex(
 			appendPosting(idx.publicLists, byteview.Bytes(rp.scope), rk, false)
 		}
 		idx.attrOffs[r] = uint32(len(idx.attrKV))
-		for _, kv := range rp.kvs {
-			kOff := uint32(len(idx.attrArena))
-			idx.attrArena = append(idx.attrArena, kv.key...)
-			vOff := uint32(len(idx.attrArena))
-			idx.attrArena = append(idx.attrArena, kv.val...)
-			idx.attrKV = append(idx.attrKV, complexKVSpan{
-				kOff: kOff,
-				kLen: uint32(len(kv.key)),
-				vOff: vOff,
-				vLen: uint32(len(kv.val)),
-			})
+		if rp.kvEnd > rp.kvStart {
+			idx.attrKV = append(idx.attrKV, rawSpans[rp.kvStart:rp.kvEnd]...)
 		}
 		if !rp.deleted {
 			for ti := rp.tsvStart; ti < rp.tsvEnd; ti++ {
@@ -1454,6 +1563,7 @@ func buildComplexSnapIndex(
 	}
 
 	// Scan child membership rows and populate rank-sorted lists + minMember.
+	var memIntern bytemap.Table[complexInternedStr]
 	mDec := complexMemberRowDecoder{plan: plan}
 	scratch, err = mSnap.RangeRawBuffer(scratch[:0], func(_, val []byte) error {
 		mDec.reset()
@@ -1463,24 +1573,30 @@ func buildComplexSnapIndex(
 		if mDec.deleted {
 			return nil
 		}
-		sc, pk, mk := mDec.scope, mDec.pk, mDec.memberKey
-		keyBuf = appendComplexPairKey(keyBuf, sc, pk)
+		sc, pk, mk := mDec.scopeBuf, mDec.pkBuf, mDec.memBuf
+		keyBuf = appendComplexPairKeyBytes(keyBuf, byteview.String(sc), pk)
 		rk, ok := pkToRank.Get(keyBuf)
 		if !ok || idx.deleted[rk] {
 			return nil
 		}
-		if !idx.hasMinMem[rk] || mk < idx.minMember[rk] {
-			idx.minMember[rk] = mk
-			idx.minMemVals[rk] = mk
+		if !idx.hasMinMem[rk] || string(mk) < idx.minMember[rk] {
+			interned, found := memIntern.Get(mk)
+			if !found {
+				s := string(mk)
+				interned = complexInternedStr{s: s, v: s}
+				memIntern.Put(mk, interned)
+			}
+			idx.minMember[rk] = interned.s
+			idx.minMemVals[rk] = interned.v
 			idx.hasMinMem[rk] = true
 		}
-		keyBuf = appendComplexPairKey(keyBuf, sc, mk)
+		keyBuf = appendComplexPairKeyBytes(keyBuf, byteview.String(sc), mk)
 		appendPosting(idx.memberLists, keyBuf, rk, false)
 		if acctTerms != nil {
 			if rng, found := acctTerms.Get(keyBuf); found {
 				for ti := rng.off; ti < rng.off+rng.len; ti++ {
 					sp := acctTermSpans[ti]
-					keyBuf = appendComplexPairKeyBytes(keyBuf, sc, acctTermArena[sp.off:sp.off+sp.len])
+					keyBuf = appendComplexPairKeyBytes(keyBuf, byteview.String(sc), acctTermArena[sp.off:sp.off+sp.len])
 					appendPosting(idx.acctTSVList, keyBuf, rk, false)
 				}
 			}

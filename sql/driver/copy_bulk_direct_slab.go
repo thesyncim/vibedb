@@ -47,17 +47,18 @@ type txCopyBulkSlab struct {
 	limits     durable.Options
 	now        time.Time
 
-	rows      int
-	chunks    []copySlabChunk
-	pkInts    []int64
-	prevPK    int64
-	minPK     int64
-	maxPK     int64
-	hasMinMax bool
-	allAsc    bool
-	sorted    bool
-	order     []uint32
-	radixTmp  []uint32
+	rows       int
+	chunks     []copySlabChunk
+	pkInts     []int64
+	prevPK     int64
+	minPK      int64
+	maxPK      int64
+	hasMinMax  bool
+	allAsc     bool
+	sorted     bool
+	order      []uint32
+	radixTmp   []uint32
+	batchOrder []uint32
 
 	valBuf     []byte
 	docBuf     []byte
@@ -132,7 +133,10 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 	}
 	// Fast intra-batch duplicate detection for out-of-order batches via radix sort.
 	if !batchAsc {
-		idx := make([]uint32, rows)
+		if cap(s.batchOrder) < rows {
+			s.batchOrder = make([]uint32, rows)
+		}
+		idx := s.batchOrder[:rows]
 		for i := range rows {
 			idx[i] = uint32(i)
 		}
@@ -441,29 +445,53 @@ func (s *txCopyBulkSlab) ensureSorted() error {
 	return nil
 }
 
-// radixSortInt64Slice sorts idx by keys[idx[i]] ascending using 8-bit LSD radix
-// passes with sign-bit inversion (O(N), zero Go map, skips uniform bytes).
+// radixSortInt64Slice sorts idx by keys[idx[i]] ascending using a fused-histogram
+// 8-bit LSD radix sort with sign-bit inversion (O(N), zero Go map, skips uniform bytes).
 func (s *txCopyBulkSlab) radixSortInt64Slice(idx []uint32, keys []int64) {
 	n := len(idx)
 	if n <= 1 {
 		return
+	}
+	if n <= 32 {
+		for i := 1; i < n; i++ {
+			cur := idx[i]
+			ck := keys[cur]
+			j := i - 1
+			for j >= 0 && keys[idx[j]] > ck {
+				idx[j+1] = idx[j]
+				j--
+			}
+			idx[j+1] = cur
+		}
+		return
+	}
+	const signBit = uint64(1) << 63
+	var counts [8][256]int
+	for _, id := range idx {
+		u := uint64(keys[id]) ^ signBit
+		counts[0][byte(u)]++
+		counts[1][byte(u>>8)]++
+		counts[2][byte(u>>16)]++
+		counts[3][byte(u>>24)]++
+		counts[4][byte(u>>32)]++
+		counts[5][byte(u>>40)]++
+		counts[6][byte(u>>48)]++
+		counts[7][byte(u>>56)]++
 	}
 	if cap(s.radixTmp) < n {
 		s.radixTmp = make([]uint32, n)
 	}
 	tmp := s.radixTmp[:n]
 	src, dst := idx, tmp
-	for shift := uint(0); shift < 64; shift += 8 {
-		var counts [256]int
-		for _, id := range src {
-			b := byte((uint64(keys[id]) ^ (uint64(1) << 63)) >> shift)
-			counts[b]++
-		}
-		// Skip pass if every element shares the same byte value.
+	for pass := range 8 {
+		c := &counts[pass]
 		uniform := false
-		for _, c := range counts {
-			if c == n {
+		for _, v := range c {
+			if v == n {
 				uniform = true
+				break
+			}
+			if v != 0 {
 				break
 			}
 		}
@@ -472,14 +500,15 @@ func (s *txCopyBulkSlab) radixSortInt64Slice(idx []uint32, keys []int64) {
 		}
 		sum := 0
 		for i := range 256 {
-			c := counts[i]
-			counts[i] = sum
-			sum += c
+			v := c[i]
+			c[i] = sum
+			sum += v
 		}
+		shift := uint(pass * 8)
 		for _, id := range src {
-			b := byte((uint64(keys[id]) ^ (uint64(1) << 63)) >> shift)
-			dst[counts[b]] = id
-			counts[b]++
+			b := byte((uint64(keys[id]) ^ signBit) >> shift)
+			dst[c[b]] = id
+			c[b]++
 		}
 		src, dst = dst, src
 	}

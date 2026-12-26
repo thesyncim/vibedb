@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -213,12 +214,30 @@ func resolveCopyExportColKind(f *schemaFieldMeta) (copyExportColKind, bool) {
 	}
 }
 
+func appendLowerASCII(dst []byte, s string) []byte {
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst = append(dst, c)
+	}
+	return dst
+}
+
 func resolveCopyExportCols(meta *tableMeta, requested []string) ([]copyExportCol, []string, bool) {
 	if meta == nil || meta.Schema == nil || len(meta.Schema.Fields) == 0 {
 		return nil, nil, false
 	}
-	byName := make(map[string]int, len(meta.Schema.Fields))
-	for i := range meta.Schema.Fields {
+	nFields := len(meta.Schema.Fields)
+	const linearLimit = 32
+	var byName bytemap.Table[int]
+	var lowerBuf [128]byte
+	useMap := nFields > linearLimit
+	if useMap {
+		byName.Reserve(nFields)
+	}
+	for i := range nFields {
 		f := &meta.Schema.Fields[i]
 		name := strings.TrimPrefix(f.Path, "/")
 		if name == "" || strings.ContainsRune(name, '/') {
@@ -227,22 +246,50 @@ func resolveCopyExportCols(meta *tableMeta, requested []string) ([]copyExportCol
 		if f.GeneratedExpr != "" {
 			return nil, nil, false
 		}
-		byName[strings.ToLower(name)] = i
+		if useMap {
+			key := appendLowerASCII(lowerBuf[:0], name)
+			byName.Put(key, i)
+		}
 	}
+	var idxBuf [32]int
 	var idxs []int
 	if len(requested) == 0 {
-		idxs = make([]int, len(meta.Schema.Fields))
+		if nFields <= len(idxBuf) {
+			idxs = idxBuf[:nFields]
+		} else {
+			idxs = make([]int, nFields)
+		}
 		for i := range idxs {
 			idxs[i] = i
 		}
 	} else {
-		idxs = make([]int, len(requested))
+		if len(requested) <= len(idxBuf) {
+			idxs = idxBuf[:len(requested)]
+		} else {
+			idxs = make([]int, len(requested))
+		}
 		for i, name := range requested {
-			idx, ok := byName[strings.ToLower(name)]
-			if !ok {
-				return nil, nil, false
+			if useMap {
+				key := appendLowerASCII(lowerBuf[:0], name)
+				idx, ok := byName.Get(key)
+				if !ok {
+					return nil, nil, false
+				}
+				idxs[i] = idx
+			} else {
+				found := -1
+				for j := range nFields {
+					fname := strings.TrimPrefix(meta.Schema.Fields[j].Path, "/")
+					if strings.EqualFold(fname, name) {
+						found = j
+						break
+					}
+				}
+				if found < 0 {
+					return nil, nil, false
+				}
+				idxs[i] = found
 			}
-			idxs[i] = idx
 		}
 	}
 	cols := make([]copyExportCol, len(idxs))
@@ -393,7 +440,13 @@ func exportMemoryCopyDirect(
 		return 0, false, nil
 	}
 	mc := tt.rows.columns
-	colOrdinals := make([]int, len(cols))
+	var ordBuf [32]int
+	var colOrdinals []int
+	if len(cols) <= len(ordBuf) {
+		colOrdinals = ordBuf[:len(cols)]
+	} else {
+		colOrdinals = make([]int, len(cols))
+	}
 	for i, col := range cols {
 		ord := mc.index(col.name)
 		if ord < 0 {
