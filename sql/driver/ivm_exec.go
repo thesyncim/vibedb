@@ -14,7 +14,7 @@ import (
 func (b *SOTASQLBridge) ApplyIVMDelta(viewName string, deltaA, deltaB *query.ZSetBatch) error {
 	key := strings.ToLower(strings.TrimSpace(viewName))
 	b.mu.Lock()
-	v := b.views[key]
+	v := b.viewLocked(key)
 	if v == nil {
 		b.mu.Unlock()
 		return ErrSOTABridgeTableNotFound
@@ -28,7 +28,7 @@ func (b *SOTASQLBridge) ApplyIVMDelta(viewName string, deltaA, deltaB *query.ZSe
 func (b *SOTASQLBridge) ReadIVMTopK(viewName string) ([]query.IVMGroupResult, bool) {
 	key := strings.ToLower(strings.TrimSpace(viewName))
 	b.mu.RLock()
-	v := b.views[key]
+	v := b.viewLocked(key)
 	if v == nil {
 		b.mu.RUnlock()
 		return nil, false
@@ -42,7 +42,7 @@ func (b *SOTASQLBridge) ReadIVMTopK(viewName string) ([]query.IVMGroupResult, bo
 func (b *SOTASQLBridge) LookupIVMGroup(viewName string, groupKey int64) (query.IVMGroupResult, bool) {
 	key := strings.ToLower(strings.TrimSpace(viewName))
 	b.mu.RLock()
-	v := b.views[key]
+	v := b.viewLocked(key)
 	if v == nil {
 		b.mu.RUnlock()
 		return query.IVMGroupResult{}, false
@@ -73,8 +73,8 @@ func (b *SOTASQLBridge) execCreateIncrementalView(stmt string) (*SOTASQLResult, 
 	if b.closed {
 		return nil, ErrSOTABridgeClosed
 	}
-	tblA := b.tables[nameA]
-	tblB := b.tables[nameB]
+	tblA := b.tableLocked(nameA)
+	tblB := b.tableLocked(nameB)
 	if tblA == nil || tblB == nil {
 		return nil, ErrSOTABridgeTableNotFound
 	}
@@ -185,7 +185,7 @@ func (b *SOTASQLBridge) execCreateIncrementalView(stmt string) (*SOTASQLResult, 
 	v.deltaA.Reset()
 	v.deltaB.Reset()
 
-	b.views[viewName] = v
+	b.setViewLocked(viewName, v)
 	tblA.viewsAsA = append(tblA.viewsAsA, v)
 	tblB.viewsAsB = append(tblB.viewsAsB, v)
 	return &SOTASQLResult{

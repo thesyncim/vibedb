@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -317,12 +318,13 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 		a.database.mu.RUnlock()
 		return proof, ErrReplicatedSchemaCatalogImage
 	}
-	currentStorages := make(map[string]struct{}, len(current.Relations)+2)
+	var currentStorages bytemap.Set
+	currentStorages.Reserve(len(current.Relations) + 2)
 	for ordinal := range current.Relations {
-		currentStorages[current.Relations[ordinal].Storage] = struct{}{}
+		currentStorages.AddString(current.Relations[ordinal].Storage)
 	}
-	currentStorages[a.database.catalog.ReplicatedApply.Storage] = struct{}{}
-	currentStorages[a.database.catalog.ReplicatedApply.CaptureStorage] = struct{}{}
+	currentStorages.AddString(a.database.catalog.ReplicatedApply.Storage)
+	currentStorages.AddString(a.database.catalog.ReplicatedApply.CaptureStorage)
 	dataDir := filepath.Join(a.database.dataDir, replicatedSchemaTargetsDirectory)
 	a.database.mu.RUnlock()
 	directory, err := os.Lstat(dataDir)
@@ -342,7 +344,7 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 	}()
 	for ordinal := range targetIdentity.Relations {
 		relation := targetIdentity.Relations[ordinal]
-		if _, aliasesServing := currentStorages[relation.Storage]; aliasesServing {
+		if currentStorages.HasString(relation.Storage) {
 			return proof, fmt.Errorf(
 				"%w: target relation %q reuses serving storage",
 				ErrReplicatedSchemaCatalogImage, relation.Table,

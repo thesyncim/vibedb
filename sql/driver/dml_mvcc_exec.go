@@ -25,7 +25,7 @@ func (b *SOTASQLBridge) FilterSumMVCC(
 ) (count int64, sum int64, ok bool) {
 	key := strings.ToLower(tableName)
 	b.mu.RLock()
-	tbl := b.tables[key]
+	tbl := b.tableLocked(key)
 	if tbl == nil || filterCol < 0 || filterCol >= len(tbl.schema.Cols) || sumCol < 0 || sumCol >= len(tbl.schema.Cols) {
 		b.mu.RUnlock()
 		return 0, 0, false
@@ -49,7 +49,7 @@ func (b *SOTASQLBridge) GetInt64MVCC(
 ) (alive bool, val int64, valid bool, found bool) {
 	key := strings.ToLower(tableName)
 	b.mu.RLock()
-	tbl := b.tables[key]
+	tbl := b.tableLocked(key)
 	if tbl == nil || col < 0 || col >= len(tbl.schema.Cols) {
 		b.mu.RUnlock()
 		return false, 0, false, false
@@ -73,7 +73,7 @@ func (b *SOTASQLBridge) UpdateInt64MVCC(tableName string, pk int64, col int, val
 	if b.closed {
 		return 0, ErrSOTABridgeClosed
 	}
-	tbl := b.tables[key]
+	tbl := b.tableLocked(key)
 	if tbl == nil {
 		return 0, ErrSOTABridgeTableNotFound
 	}
@@ -169,7 +169,7 @@ func (b *SOTASQLBridge) DeleteMVCC(tableName string, pk int64) (uint64, error) {
 	if b.closed {
 		return 0, ErrSOTABridgeClosed
 	}
-	tbl := b.tables[key]
+	tbl := b.tableLocked(key)
 	if tbl == nil {
 		return 0, ErrSOTABridgeTableNotFound
 	}
@@ -217,7 +217,7 @@ func (b *SOTASQLBridge) CompactTable(tableName string) (compactedLeaves int, liv
 	if b.closed {
 		return 0, 0, ErrSOTABridgeClosed
 	}
-	tbl := b.tables[key]
+	tbl := b.tableLocked(key)
 	if tbl == nil {
 		return 0, 0, ErrSOTABridgeTableNotFound
 	}
@@ -331,7 +331,7 @@ func (b *SOTASQLBridge) execInsert(stmt string) (*SOTASQLResult, error) {
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	tbl := b.tables[tableName]
+	tbl := b.tableLocked(tableName)
 	if tbl == nil {
 		return nil, ErrSOTABridgeTableNotFound
 	}
@@ -356,7 +356,7 @@ func (b *SOTASQLBridge) execInsert(stmt string) (*SOTASQLResult, error) {
 				break
 			}
 			var ok bool
-			cIdx, ok = tbl.colIndex[colNames[i]]
+			cIdx, ok = tbl.colIdx(colNames[i])
 			if !ok {
 				return nil, fmt.Errorf("%w: %s", ErrSOTABridgeColNotFound, colNames[i])
 			}
@@ -461,11 +461,11 @@ func (b *SOTASQLBridge) execUpdate(stmt string) (*SOTASQLResult, error) {
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	tbl := b.tables[tableName]
+	tbl := b.tableLocked(tableName)
 	if tbl == nil {
 		return nil, ErrSOTABridgeTableNotFound
 	}
-	colIdx, ok := tbl.colIndex[colName]
+	colIdx, ok := tbl.colIdx(colName)
 	if !ok {
 		return nil, ErrSOTABridgeColNotFound
 	}
@@ -505,7 +505,7 @@ func (b *SOTASQLBridge) execDelete(stmt string) (*SOTASQLResult, error) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	tbl := b.tables[tableName]
+	tbl := b.tableLocked(tableName)
 	if tbl == nil {
 		return nil, ErrSOTABridgeTableNotFound
 	}
@@ -522,7 +522,7 @@ func (b *SOTASQLBridge) execDelete(stmt string) (*SOTASQLResult, error) {
 
 func (b *SOTASQLBridge) execSelectFilterSum(tableName, selPart, wherePart string, snapTx uint64) (*SOTASQLResult, error) {
 	b.mu.RLock()
-	tbl := b.tables[tableName]
+	tbl := b.tableLocked(tableName)
 	if tbl == nil {
 		b.mu.RUnlock()
 		return nil, ErrSOTABridgeTableNotFound
@@ -535,7 +535,7 @@ func (b *SOTASQLBridge) execSelectFilterSum(tableName, selPart, wherePart string
 		uc := strings.ToUpper(tc)
 		if strings.HasPrefix(uc, "SUM(") && strings.HasSuffix(uc, ")") {
 			cn := strings.ToLower(strings.TrimSpace(tc[strings.IndexByte(tc, '(')+1 : len(tc)-1]))
-			idx, ok := tbl.colIndex[cn]
+			idx, ok := tbl.colIdx(cn)
 			if !ok {
 				b.mu.RUnlock()
 				return nil, ErrSOTABridgeColNotFound
@@ -558,7 +558,7 @@ func (b *SOTASQLBridge) execSelectFilterSum(tableName, selPart, wherePart string
 		}
 		fn := strings.ToLower(strings.TrimSpace(wherePart[:idx]))
 		var ok bool
-		filterColIdx, ok = tbl.colIndex[fn]
+		filterColIdx, ok = tbl.colIdx(fn)
 		if !ok {
 			b.mu.RUnlock()
 			return nil, ErrSOTABridgeColNotFound
@@ -614,12 +614,12 @@ func (b *SOTASQLBridge) execSelectPoint(tableName, selPart, wherePart string, sn
 	}
 	colName := strings.ToLower(strings.TrimSpace(selPart))
 	b.mu.RLock()
-	tbl := b.tables[tableName]
+	tbl := b.tableLocked(tableName)
 	if tbl == nil {
 		b.mu.RUnlock()
 		return nil, ErrSOTABridgeTableNotFound
 	}
-	colIdx, ok := tbl.colIndex[colName]
+	colIdx, ok := tbl.colIdx(colName)
 	if !ok {
 		b.mu.RUnlock()
 		return nil, ErrSOTABridgeColNotFound

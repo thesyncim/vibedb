@@ -335,9 +335,10 @@ func (d *database) truncateTablesLockedContext(
 	// Deduplicate explicit targets while preserving source order, and validate
 	// each target exists and is a base table (not a view or materialized view).
 	targets := make([]string, 0, len(rawTargets))
-	targetSet := make(map[string]struct{}, len(rawTargets))
+	var targetSet bytemap.Set
+	targetSet.Reserve(len(rawTargets))
 	for i, name := range rawTargets {
-		if _, dup := targetSet[name]; dup {
+		if targetSet.HasString(name) {
 			continue
 		}
 		pos := stmt.Pos
@@ -371,7 +372,7 @@ func (d *database) truncateTablesLockedContext(
 				pos:       pos,
 			}
 		}
-		targetSet[name] = struct{}{}
+		targetSet.AddString(name)
 		targets = append(targets, name)
 	}
 
@@ -382,7 +383,7 @@ func (d *database) truncateTablesLockedContext(
 		for i := 0; i < len(targets); i++ {
 			parent := targets[i]
 			for _, ref := range d.referencingForeignKeysLocked(parent) {
-				if _, already := targetSet[ref.childTable]; already {
+				if targetSet.HasString(ref.childTable) {
 					continue
 				}
 				if c != nil && c.activeRole != "" {
@@ -390,7 +391,7 @@ func (d *database) truncateTablesLockedContext(
 						return err
 					}
 				}
-				targetSet[ref.childTable] = struct{}{}
+				targetSet.AddString(ref.childTable)
 				targets = append(targets, ref.childTable)
 			}
 		}
@@ -400,7 +401,7 @@ func (d *database) truncateTablesLockedContext(
 				if ref.childTable == name {
 					continue
 				}
-				if _, included := targetSet[ref.childTable]; !included {
+				if !targetSet.HasString(ref.childTable) {
 					return fmt.Errorf(
 						"%w: cannot truncate table %q referenced by foreign key constraint %q on table %q",
 						ErrDependentObjects, name, ref.fk.Name, ref.childTable,
@@ -430,7 +431,7 @@ func (d *database) truncateTablesLockedContext(
 	}
 
 	if stmt.RestartIdentity {
-		if err := d.restartOwnedSequencesLockedContext(ctx, targetSet); err != nil {
+		if err := d.restartOwnedSequencesLockedContext(ctx, &targetSet); err != nil {
 			return err
 		}
 	}

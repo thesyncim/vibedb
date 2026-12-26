@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/schemachange"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -110,9 +111,10 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 	}
 	sourceCatalog := catalogFile(sourceDecoded)
 	sourceToTarget := make(map[replication.RelationID]replication.RelationID, len(sourceCatalog.ReplicatedShardStore.Relations))
-	targetByTable := make(map[string]replication.RelationID, len(catalog.ReplicatedShardStore.Relations))
+	var targetByTable bytemap.Table[replication.RelationID]
+	targetByTable.Reserve(len(catalog.ReplicatedShardStore.Relations))
 	for _, rel := range catalog.ReplicatedShardStore.Relations {
-		targetByTable[rel.Table] = replication.RelationID(rel.Relation)
+		targetByTable.PutString(rel.Table, replication.RelationID(rel.Relation))
 	}
 	for ordinal, rel := range sourceCatalog.ReplicatedShardStore.Relations {
 		if ordinal == 0 && len(catalog.ReplicatedShardStore.Relations) > 0 {
@@ -120,7 +122,7 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 			sourceToTarget[replication.RelationID(rel.Relation)] = replication.RelationID(catalog.ReplicatedShardStore.Relations[0].Relation)
 			continue
 		}
-		if targetID, ok := targetByTable[rel.Table]; ok {
+		if targetID, ok := targetByTable.GetString(rel.Table); ok {
 			sourceToTarget[replication.RelationID(rel.Relation)] = targetID
 		}
 	}

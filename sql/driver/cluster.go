@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -15,8 +16,9 @@ import (
 // placement binding per placed table. It is shared read-only across every
 // connection the database serves; each connection owns its own Router.
 type clusterRouting struct {
-	config   distribution.ClusterConfig
-	bindings map[string]*placementBinding
+	config     distribution.ClusterConfig
+	bindingIdx bytemap.Table[uint32]
+	bindings   []*placementBinding
 }
 
 // newClusterRouting compiles one placement binding per placed table from an
@@ -25,8 +27,9 @@ type clusterRouting struct {
 func newClusterRouting(cfg distribution.ClusterConfig) (*clusterRouting, error) {
 	routing := &clusterRouting{
 		config:   cfg,
-		bindings: make(map[string]*placementBinding, len(cfg.Placements)),
+		bindings: make([]*placementBinding, 0, len(cfg.Placements)),
 	}
+	routing.bindingIdx.Reserve(len(cfg.Placements))
 	for i := range cfg.Placements {
 		table := cfg.Placements[i].Table
 		binding, ok, err := newPlacementBinding(cfg, table)
@@ -36,7 +39,8 @@ func newClusterRouting(cfg distribution.ClusterConfig) (*clusterRouting, error) 
 		if !ok {
 			continue
 		}
-		routing.bindings[table] = binding
+		routing.bindingIdx.PutString(table, uint32(len(routing.bindings)))
+		routing.bindings = append(routing.bindings, binding)
 	}
 	return routing, nil
 }
@@ -47,7 +51,11 @@ func (cr *clusterRouting) binding(table string) *placementBinding {
 	if cr == nil {
 		return nil
 	}
-	return cr.bindings[table]
+	idx, ok := cr.bindingIdx.GetString(table)
+	if !ok {
+		return nil
+	}
+	return cr.bindings[idx]
 }
 
 // validateOpenedSchema enforces the uniqueness-locality invariant for every
@@ -60,7 +68,7 @@ func (cr *clusterRouting) validateOpenedSchema(d *database) error {
 	defer d.mu.RUnlock()
 	for i := range cr.config.Placements {
 		table := cr.config.Placements[i].Table
-		binding := cr.bindings[table]
+		binding := cr.binding(table)
 		if binding == nil {
 			continue
 		}
@@ -97,7 +105,7 @@ func (cr *clusterRouting) validatePlacementLocality(table string, primaryKeys []
 	if cr == nil {
 		return nil
 	}
-	binding := cr.bindings[table]
+	binding := cr.binding(table)
 	if binding == nil {
 		return nil
 	}
@@ -114,7 +122,7 @@ func (cr *clusterRouting) validateUniqueIndexLocality(
 	if cr == nil {
 		return nil
 	}
-	binding := cr.bindings[table]
+	binding := cr.binding(table)
 	if binding == nil ||
 		keyContainsShardColumns(paths, binding.placement.Columns) {
 		return nil

@@ -675,7 +675,7 @@ func BenchmarkSOTADML1MVCCUpdateAndScan(b *testing.B) {
 
 	b.Run("FullLeafRewrite_65k", func(b *testing.B) {
 		br.mu.Lock()
-		tbl := br.tables["orders"]
+		tbl := br.tableLocked("orders")
 		leaf := tbl.leaves[0]
 		var out []byte
 		b.ReportAllocs()

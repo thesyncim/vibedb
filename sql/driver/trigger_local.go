@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"errors"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqlstmt "github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
@@ -90,7 +91,8 @@ type localTriggerPlan struct {
 	// each of the statement's events apart, and warm across executions.
 	aggregates  *TransitionAggregates
 	eventFrames [3]*TransitionAggregates
-	steps       map[string]*stmt
+	stepIdx     bytemap.Table[uint32]
+	steps       []*stmt
 	ctx         context.Context
 	owner       *stmt
 	callback    triggerEmitter
@@ -107,7 +109,10 @@ func (p *localTriggerPlan) emit(insert *ast.Statement, text string, args []any) 
 		return err
 	}
 	c := p.owner.conn
-	child := p.steps[text]
+	var child *stmt
+	if idx, ok := p.stepIdx.GetString(text); ok {
+		child = p.steps[idx]
+	}
 	if child == nil {
 		var err error
 		child, err = c.prepareContext(p.ctx, text)
@@ -125,8 +130,11 @@ func (p *localTriggerPlan) emit(insert *ast.Statement, text string, args []any) 
 				old.Close()
 			}
 			clear(p.steps)
+			p.steps = p.steps[:0]
+			p.stepIdx.Reset()
 		}
-		p.steps[text] = child
+		p.stepIdx.PutString(text, uint32(len(p.steps)))
+		p.steps = append(p.steps, child)
 	}
 	_, err := child.exec(p.ctx, args)
 	return err
@@ -134,7 +142,7 @@ func (p *localTriggerPlan) emit(insert *ast.Statement, text string, args []any) 
 
 func (s *stmt) localTriggers() *localTriggerPlan {
 	if s.triggerPlan == nil {
-		s.triggerPlan = &localTriggerPlan{owner: s, steps: make(map[string]*stmt)}
+		s.triggerPlan = &localTriggerPlan{owner: s}
 		s.triggerPlan.callback = s.triggerPlan.emit
 	}
 	return s.triggerPlan
