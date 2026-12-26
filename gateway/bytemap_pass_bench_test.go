@@ -43,13 +43,14 @@ func BenchmarkAnalyzeMergeColumnAcrossShards(b *testing.B) {
 		for r := range 1024 {
 			scratch = ca.observeRawValue(vals[(r+s*37)&255], '"', scratch)
 		}
-		shards[s] = &shardTableAnalysis{
+		sh := &shardTableAnalysis{
 			partition:   fmt.Sprintf("shard-%d", s),
 			exactRows:   1024,
 			scannedRows: 1024,
 			census:      true,
-			columns:     map[string]*shardColumnAnalysis{"status": ca},
 		}
+		sh.setColumn(ca)
+		shards[s] = sh
 	}
 	b.ReportAllocs()
 	b.ResetTimer()

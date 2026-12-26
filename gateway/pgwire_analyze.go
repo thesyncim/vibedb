@@ -214,6 +214,14 @@ func (h *CatalogHolder) UpdateTableStatistics(
 	updates []TableStatistics,
 	partialColumns map[string]bool,
 ) error {
+	return h.updateTableStatisticsPartial(updates, "", partialColumns)
+}
+
+func (h *CatalogHolder) updateTableStatisticsPartial(
+	updates []TableStatistics,
+	partialTable string,
+	partialColumns map[string]bool,
+) error {
 	if h == nil {
 		return ErrNoCatalog
 	}
@@ -249,7 +257,7 @@ func (h *CatalogHolder) UpdateTableStatistics(
 		if _, _, _, placed := cur.plannerTableFor(upd.Table); !placed {
 			continue
 		}
-		if partialColumns != nil && partialColumns[upd.Table] {
+		if (partialTable != "" && upd.Table == partialTable) || (partialColumns != nil && partialColumns[upd.Table]) {
 			if idx, exists := byTableIdx.GetString(upd.Table); exists {
 				upd = mergePartialTableStatistics(byTable[idx], upd)
 			}
@@ -615,13 +623,13 @@ func (e *Executor) Analyze(ctx context.Context, table string, columns []string) 
 		if err != nil {
 			return nil, err
 		}
-		results, partialCols, analyzeErr := e.analyzePinned(ctx, snap, profile, table, columns)
+		results, partialTable, analyzeErr := e.analyzePinned(ctx, snap, profile, table, columns)
 		gen := snap.Generation()
 		lease.release()
 
 		if analyzeErr == nil {
 			if len(results) > 0 {
-				if pubErr := e.catalog.UpdateTableStatistics(results, partialCols); pubErr != nil {
+				if pubErr := e.catalog.updateTableStatisticsPartial(results, partialTable, nil); pubErr != nil {
 					return nil, pubErr
 				}
 				e.InvalidatePlanCache()
@@ -653,33 +661,33 @@ func (e *Executor) analyzePinned(
 	profile Profile,
 	table string,
 	columns []string,
-) ([]TableStatistics, map[string]bool, error) {
+) ([]TableStatistics, string, error) {
 	var targetTables []string
 	if table != "" {
 		if _, _, _, placed := snap.plannerTableFor(table); !placed {
-			return nil, nil, fmt.Errorf("%w: %q", driver.ErrTableNotFound, table)
+			return nil, "", fmt.Errorf("%w: %q", driver.ErrTableNotFound, table)
 		}
 		if err := validateClusterAnalyzeColumns(snap, table, columns); err != nil {
-			return nil, nil, err
+			return nil, "", err
 		}
 		targetTables = []string{table}
 	} else {
 		targetTables = analyzeUserTables(snap)
 	}
 	if len(targetTables) == 0 {
-		return nil, nil, nil
+		return nil, "", nil
 	}
 
 	dedupCols := dedupeStrings(columns)
 	results := make([]TableStatistics, 0, len(targetTables))
-	var partialCols map[string]bool
+	var partialTable string
 	if table != "" && len(dedupCols) > 0 {
-		partialCols = map[string]bool{table: true}
+		partialTable = table
 	}
 
 	for _, tbl := range targetTables {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, "", err
 		}
 		var reqCols []string
 		if table != "" {
@@ -687,11 +695,11 @@ func (e *Executor) analyzePinned(
 		}
 		stat, err := e.analyzeSingleTable(ctx, snap, profile, tbl, reqCols)
 		if err != nil {
-			return nil, nil, err
+			return nil, "", err
 		}
 		results = append(results, stat)
 	}
-	return results, partialCols, nil
+	return results, partialTable, nil
 }
 
 func analyzeUserTables(snap *Snapshot) []string {
@@ -983,7 +991,28 @@ type shardTableAnalysis struct {
 	scannedRows     uint64
 	scannedDocBytes uint64
 	census          bool
-	columns         map[string]*shardColumnAnalysis
+	colIdx          bytemap.Table[uint32]
+	columns         []*shardColumnAnalysis
+}
+
+func (a *shardTableAnalysis) column(name string) *shardColumnAnalysis {
+	if a == nil {
+		return nil
+	}
+	idx, ok := a.colIdx.GetString(name)
+	if !ok {
+		return nil
+	}
+	return a.columns[idx]
+}
+
+func (a *shardTableAnalysis) setColumn(ca *shardColumnAnalysis) {
+	if idx, ok := a.colIdx.GetString(ca.name); ok {
+		a.columns[idx] = ca
+		return
+	}
+	a.colIdx.PutString(ca.name, uint32(len(a.columns)))
+	a.columns = append(a.columns, ca)
 }
 
 func (e *Executor) analyzeSingleTable(
@@ -1170,10 +1199,11 @@ func (e *Executor) analyzeShard(
 	}
 	result := &shardTableAnalysis{
 		partition: string(shardMeta.ID),
-		columns:   make(map[string]*shardColumnAnalysis, len(targetCols)),
+		columns:   make([]*shardColumnAnalysis, 0, len(targetCols)),
 	}
+	result.colIdx.Reserve(len(targetCols))
 	for _, col := range targetCols {
-		result.columns[col] = newShardColumnAnalysis(col)
+		result.setColumn(newShardColumnAnalysis(col))
 	}
 
 	quotedTable := quoteSQLIdentifier(table)
@@ -1237,8 +1267,8 @@ func (e *Executor) analyzeShard(
 				cellIdx = 1
 			}
 			if resp.Rows.Len() > 0 {
-				for _, col := range chunk {
-					ca := result.columns[col]
+				for i := range chunk {
+					ca := result.columns[start+i]
 					ca.hasExactAgg = true
 					if cellIdx < resp.Rows.Columns() {
 						if nn, err := parseAnalyzeUint64Cell(resp, 0, cellIdx); err == nil {
@@ -1330,7 +1360,7 @@ func (e *Executor) analyzeShard(
 			result.scannedRows++
 			rowBytes := uint64(2)
 			for i, col := range targetCols {
-				ca := result.columns[col]
+				ca := result.columns[i]
 				raw, ok := documentAt(&scanResp.Rows, row, i)
 				if !ok {
 					ca.scannedNulls++
@@ -1346,13 +1376,6 @@ func (e *Executor) analyzeShard(
 	}
 
 	// Full JSON document scan: exact physical RowBytes and automatic column discovery.
-	colList := make([]*shardColumnAnalysis, 0, len(result.columns))
-	colIdx := bytemap.NewTable[int](len(result.columns))
-	var colKeyBuf [128]byte
-	for _, col := range targetCols {
-		colIdx.Put(appendStringKey(colKeyBuf[:0], col), len(colList))
-		colList = append(colList, result.columns[col])
-	}
 	seen := make([]uint64, (analyzeMaxDiscoveredColumns+63)/64)
 
 	for row := range scanResp.Rows.Len() {
@@ -1368,27 +1391,26 @@ func (e *Executor) analyzeShard(
 		clear(seen)
 
 		scanAnalyzeTopLevelJSONObject(doc, func(key, rawVal []byte, kind byte) {
-			idx, ok := colIdx.Get(key)
+			idx, ok := result.colIdx.Get(key)
 			if !ok {
-				if !allowDiscovery || len(colList) >= analyzeMaxDiscoveredColumns {
+				if !allowDiscovery || len(result.columns) >= analyzeMaxDiscoveredColumns {
 					return
 				}
 				name := string(key)
 				ca := newShardColumnAnalysis(name)
 				ca.scannedNulls = result.scannedRows - 1
-				result.columns[ca.name] = ca
-				idx = len(colList)
-				colIdx.Put(key, idx)
-				colList = append(colList, ca)
-				if idx/64 >= len(seen) {
+				idx = uint32(len(result.columns))
+				result.colIdx.Put(key, idx)
+				result.columns = append(result.columns, ca)
+				if int(idx)/64 >= len(seen) {
 					seen = append(seen, 0)
 				}
 			}
 			seen[idx>>6] |= 1 << (uint(idx) & 63)
-			scratch = colList[idx].observeRawValue(rawVal, kind, scratch)
+			scratch = result.columns[idx].observeRawValue(rawVal, kind, scratch)
 		})
 
-		for i, ca := range colList {
+		for i, ca := range result.columns {
 			if seen[i>>6]&(1<<(uint(i)&63)) == 0 {
 				ca.scannedNulls++
 			}
@@ -1434,8 +1456,8 @@ func mergeShardTableAnalyses(
 			avg := float64(sh.scannedDocBytes) / float64(sh.scannedRows)
 			weightedDocBytes += avg * float64(sh.exactRows)
 		}
-		for name := range sh.columns {
-			addCol(name)
+		for _, ca := range sh.columns {
+			addCol(ca.name)
 		}
 	}
 	slices.SortFunc(allCols, func(a, b string) int {
@@ -1462,7 +1484,7 @@ func mergeShardTableAnalyses(
 		}
 		if sh.exactRows > 0 {
 			for _, col := range allCols {
-				ca := sh.columns[col]
+				ca := sh.column(col)
 				if ca == nil {
 					continue
 				}
@@ -1534,7 +1556,7 @@ func mergeColumnAcrossShards(
 		if sh == nil || sh.exactRows == 0 {
 			continue
 		}
-		ca := sh.columns[colName]
+		ca := sh.column(colName)
 		if ca == nil {
 			// Column absent on this shard -> all rows NULL on this shard.
 			continue
@@ -2139,16 +2161,25 @@ func dedupeStrings(in []string) []string {
 	if len(in) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(in))
+	var seen bytemap.Set
 	out := make([]string, 0, len(in))
 	for _, s := range in {
 		if s == "" {
 			continue
 		}
-		if _, ok := seen[s]; ok {
+		if seen.Len() > 0 {
+			if !seen.AddString(s) {
+				continue
+			}
+		} else if slices.Contains(out, s) {
 			continue
+		} else if len(out) >= 16 {
+			seen.Reserve(len(in))
+			for _, existing := range out {
+				seen.AddString(existing)
+			}
+			seen.AddString(s)
 		}
-		seen[s] = struct{}{}
 		out = append(out, s)
 	}
 	return out

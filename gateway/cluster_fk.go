@@ -675,7 +675,7 @@ func (e *Executor) validateClusterForeignKeysOnDeleteAutocommit(
 		} else {
 			var seenBuf [16]string
 			seenKeys := seenBuf[:0]
-			var seen map[string]struct{}
+			var seen bytemap.Set
 			batchSize := fkCompositeBatchLimit(len(parentPKCols))
 			if batchSize == 0 || batchSize > len(pkTuples) {
 				batchSize = len(pkTuples)
@@ -711,21 +711,20 @@ func (e *Executor) validateClusterForeignKeysOnDeleteAutocommit(
 					if !ok {
 						continue
 					}
-					if seen != nil {
-						if _, dup := seen[key]; dup {
+					if seen.Len() > 0 {
+						if !seen.AddString(key) {
 							continue
 						}
-						seen[key] = struct{}{}
 					} else if slices.Contains(seenKeys, key) {
 						continue
 					} else if len(seenKeys) < len(seenBuf) {
 						seenKeys = append(seenKeys, key)
 					} else {
-						seen = make(map[string]struct{}, max(len(pkTuples), len(seenKeys)*2))
+						seen.Reserve(max(len(pkTuples), len(seenKeys)*2))
 						for _, k := range seenKeys {
-							seen[k] = struct{}{}
+							seen.AddString(k)
 						}
-						seen[key] = struct{}{}
+						seen.AddString(key)
 					}
 					tuples = append(tuples, tup)
 				}

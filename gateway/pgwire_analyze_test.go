@@ -826,7 +826,6 @@ func TestClusterAnalyzeSampledMergeWeightingAndConcurrency(t *testing.T) {
 		scannedRows:     2_000,
 		scannedDocBytes: 2_000 * 200,
 		census:          false,
-		columns:         map[string]*shardColumnAnalysis{},
 	}
 	largeStatus := newShardColumnAnalysis("status")
 	largeStatus.hasExactAgg = true
@@ -839,8 +838,8 @@ func TestClusterAnalyzeSampledMergeWeightingAndConcurrency(t *testing.T) {
 		scratch = largeStatus.observeRawValue([]byte(`"hot"`), '"', scratch)
 		scratch = largeID.observeRawValue([]byte(fmt.Sprintf(`"L-%06d"`, i)), '"', scratch)
 	}
-	large.columns["status"] = largeStatus
-	large.columns["id"] = largeID
+	large.setColumn(largeStatus)
+	large.setColumn(largeID)
 
 	small := &shardTableAnalysis{
 		partition:       "s-small",
@@ -848,7 +847,6 @@ func TestClusterAnalyzeSampledMergeWeightingAndConcurrency(t *testing.T) {
 		scannedRows:     50,
 		scannedDocBytes: 50 * 40,
 		census:          true,
-		columns:         map[string]*shardColumnAnalysis{},
 	}
 	smallStatus := newShardColumnAnalysis("status")
 	smallStatus.hasExactAgg = true
@@ -860,8 +858,8 @@ func TestClusterAnalyzeSampledMergeWeightingAndConcurrency(t *testing.T) {
 		scratch = smallStatus.observeRawValue([]byte(`"cold"`), '"', scratch)
 		scratch = smallID.observeRawValue([]byte(fmt.Sprintf(`"S-%06d"`, i)), '"', scratch)
 	}
-	small.columns["status"] = smallStatus
-	small.columns["id"] = smallID
+	small.setColumn(smallStatus)
+	small.setColumn(smallID)
 
 	merged := mergeShardTableAnalyses("skewed", []string{"id", "status"}, []*shardTableAnalysis{large, small})
 	cat, err := queryplanner.NewStatisticsCatalog(1, []TableStatistics{merged})

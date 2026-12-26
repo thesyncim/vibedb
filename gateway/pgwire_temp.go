@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
@@ -201,12 +202,12 @@ func mergeTempTableInfosList(perm, tempInfos []driver.TableInfo) []driver.TableI
 			}
 		}
 	} else {
-		shadowed := make(map[string]struct{}, len(tempInfos))
+		shadowed := bytemap.NewSet(len(tempInfos))
 		for i := range tempInfos {
-			shadowed[tempInfos[i].Name] = struct{}{}
+			shadowed.AddString(tempInfos[i].Name)
 		}
 		for i := range perm {
-			if _, ok := shadowed[perm[i].Name]; ok {
+			if shadowed.HasString(perm[i].Name) {
 				continue
 			}
 			merged = append(merged, perm[i])
