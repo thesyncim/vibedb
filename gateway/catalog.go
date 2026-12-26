@@ -5,6 +5,7 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/manifestwire"
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -211,16 +213,24 @@ func NewSnapshotWithPlannerMetadata(
 	}
 	cloned := cloneConfig(config)
 	planner := buildPlannerTables(cloned)
-	var activePartitions map[distribution.DistributionName]map[string]struct{}
+	var distManifestIdx bytemap.Table[uint32]
+	var activePartitions bytemap.Set
+	var partKeyBuf [128]byte
 	if len(statistics) != 0 {
-		activePartitions = make(map[distribution.DistributionName]map[string]struct{}, len(cloned.Manifests))
+		distManifestIdx.Reserve(len(cloned.Manifests))
+		totalShards := 0
 		for _, manifest := range cloned.Manifests {
-			partitions := make(map[string]struct{}, manifest.ShardCount())
+			totalShards += manifest.ShardCount()
+		}
+		activePartitions.Reserve(totalShards)
+		for mIdx, manifest := range cloned.Manifests {
+			distManifestIdx.PutString(string(manifest.Distribution()), uint32(mIdx))
 			for shardIndex := 0; shardIndex < manifest.ShardCount(); shardIndex++ {
 				metadata, _ := manifest.ShardMetadataAt(shardIndex)
-				partitions[string(metadata.ID)] = struct{}{}
+				kb := binary.LittleEndian.AppendUint32(partKeyBuf[:0], uint32(mIdx))
+				kb = append(kb, metadata.ID...)
+				activePartitions.Add(kb)
 			}
-			activePartitions[manifest.Distribution()] = partitions
 		}
 	}
 	for i := range statistics {
@@ -229,13 +239,15 @@ func NewSnapshotWithPlannerMetadata(
 			return nil, &CatalogError{Reason: fmt.Sprintf(
 				"statistics table %q has no placement", statistics[i].Table)}
 		}
-		partitions, ok := activePartitions[placement.Distribution]
+		mIdx, ok := distManifestIdx.GetString(string(placement.Distribution))
 		if !ok {
 			return nil, &CatalogError{Reason: fmt.Sprintf(
 				"statistics table %q has no routing manifest", statistics[i].Table)}
 		}
 		for _, partition := range statistics[i].Partitions {
-			if _, found := partitions[partition.Partition]; !found {
+			kb := binary.LittleEndian.AppendUint32(partKeyBuf[:0], mIdx)
+			kb = append(kb, partition.Partition...)
+			if !activePartitions.Has(kb) {
 				return nil, &CatalogError{Reason: fmt.Sprintf(
 					"statistics table %q partition %q is not active in distribution %q",
 					statistics[i].Table, partition.Partition, placement.Distribution)}
@@ -431,21 +443,51 @@ func buildPlannerTables(config distribution.ClusterConfig) []plannerTable {
 	if len(config.Placements) == 0 {
 		return nil
 	}
-	specs := make(map[distribution.DistributionName]uint32, len(config.Distributions))
-	for i := range config.Distributions {
-		specs[config.Distributions[i].Name] = uint32(i)
+	var specIdx bytemap.Table[uint32]
+	if len(config.Distributions) > 8 {
+		specIdx.Reserve(len(config.Distributions))
+		for i := range config.Distributions {
+			specIdx.PutString(string(config.Distributions[i].Name), uint32(i))
+		}
 	}
-	manifests := make(map[distribution.DistributionName]uint32, len(config.Manifests))
-	for i := range config.Manifests {
-		manifests[config.Manifests[i].Distribution()] = uint32(i)
+	var manifestIdx bytemap.Table[uint32]
+	if len(config.Manifests) > 8 {
+		manifestIdx.Reserve(len(config.Manifests))
+		for i := range config.Manifests {
+			manifestIdx.PutString(string(config.Manifests[i].Distribution()), uint32(i))
+		}
+	}
+	lookupSpec := func(name distribution.DistributionName) uint32 {
+		if len(config.Distributions) > 8 {
+			idx, _ := specIdx.GetString(string(name))
+			return idx
+		}
+		for i := len(config.Distributions) - 1; i >= 0; i-- {
+			if config.Distributions[i].Name == name {
+				return uint32(i)
+			}
+		}
+		return 0
+	}
+	lookupManifest := func(name distribution.DistributionName) uint32 {
+		if len(config.Manifests) > 8 {
+			idx, _ := manifestIdx.GetString(string(name))
+			return idx
+		}
+		for i := len(config.Manifests) - 1; i >= 0; i-- {
+			if config.Manifests[i].Distribution() == name {
+				return uint32(i)
+			}
+		}
+		return 0
 	}
 	entries := make([]plannerTable, len(config.Placements))
 	for i := range config.Placements {
 		placement := &config.Placements[i]
 		entries[i] = plannerTable{
 			placement: uint32(i),
-			spec:      specs[placement.Distribution],
-			manifest:  manifests[placement.Distribution],
+			spec:      lookupSpec(placement.Distribution),
+			manifest:  lookupManifest(placement.Distribution),
 		}
 	}
 	slices.SortFunc(entries, func(a, b plannerTable) int {
@@ -567,48 +609,104 @@ func (s *Snapshot) NextIndexID() (next uint64, ok bool) {
 // cloned.
 func cloneConfig(c distribution.ClusterConfig) distribution.ClusterConfig {
 	// Placement columns are numerous and tiny. Store every placement's slice in
-	// one flat backing array and intern repeated distribution/column spellings,
-	// replacing O(tables) small allocations with two compact arrays.
+	// one flat backing array and intern repeated distribution/column spellings
+	// into a single contiguous string pool indexed by a pointer-free bytemap,
+	// avoiding both a retained hash map and O(unique) small string allocations.
 	columnCount := 0
 	for i := range c.Placements {
 		columnCount += len(c.Placements[i].Columns)
 	}
-	columnArena := make([]string, columnCount)
-	interned := make(map[string]string, len(c.Distributions)+len(c.Placements)+columnCount)
-	intern := func(value string) string {
-		if canonical, ok := interned[value]; ok {
-			return canonical
-		}
-		canonical := strings.Clone(value)
-		interned[canonical] = canonical
-		return canonical
+	type internSpan struct {
+		off uint32
+		len uint32
 	}
+	const emptyInternID = ^uint32(0)
+	internHint := len(c.Distributions) + len(c.Placements) + columnCount
+	var internIdx bytemap.Table[uint32]
+	var internSpans []internSpan
+	var internBuf strings.Builder
+	if internHint > 0 {
+		internIdx.Reserve(internHint)
+		internSpans = make([]internSpan, 0, internHint)
+		internBuf.Grow(internHint * 12)
+	}
+	internID := func(value string) uint32 {
+		if value == "" {
+			return emptyInternID
+		}
+		if id, ok := internIdx.GetString(value); ok {
+			return id
+		}
+		off := uint32(internBuf.Len())
+		internBuf.WriteString(value)
+		id := uint32(len(internSpans))
+		internSpans = append(internSpans, internSpan{off: off, len: uint32(len(value))})
+		internIdx.PutString(value, id)
+		return id
+	}
+
 	out := distribution.ClusterConfig{
 		Distributions: slices.Clone(c.Distributions),
 		Manifests:     slices.Clone(c.Manifests),
 	}
-	for i := range out.Distributions {
-		out.Distributions[i].Name = distribution.DistributionName(
-			intern(string(out.Distributions[i].Name)),
-		)
+	var distIDs []uint32
+	if len(out.Distributions) > 0 {
+		distIDs = make([]uint32, len(out.Distributions))
+		for i := range out.Distributions {
+			distIDs[i] = internID(string(out.Distributions[i].Name))
+		}
 	}
+	type placementIDs struct {
+		table    uint32
+		dist     uint32
+		tenant   uint32
+		affinity uint32
+	}
+	var pIDs []placementIDs
+	var colIDs []uint32
 	if c.Placements != nil {
 		out.Placements = make([]distribution.TablePlacement, len(c.Placements))
+		pIDs = make([]placementIDs, len(c.Placements))
+		colIDs = make([]uint32, columnCount)
 		columnOffset := 0
 		for i, p := range c.Placements {
-			p.Table = intern(p.Table)
-			p.Distribution = distribution.DistributionName(intern(string(p.Distribution)))
-			if p.TenantPath != "" {
-				p.TenantPath = intern(p.TenantPath)
+			pIDs[i] = placementIDs{
+				table:    internID(p.Table),
+				dist:     internID(string(p.Distribution)),
+				tenant:   internID(p.TenantPath),
+				affinity: internID(p.AffinityGroup),
 			}
-			if p.AffinityGroup != "" {
-				p.AffinityGroup = intern(p.AffinityGroup)
-			}
-			start := columnOffset
 			for _, column := range p.Columns {
-				columnArena[columnOffset] = intern(column)
+				colIDs[columnOffset] = internID(column)
 				columnOffset++
 			}
+		}
+	}
+	pool := internBuf.String()
+	resolve := func(id uint32) string {
+		if id == emptyInternID {
+			return ""
+		}
+		s := internSpans[id]
+		return pool[s.off : s.off+s.len]
+	}
+	for i, id := range distIDs {
+		out.Distributions[i].Name = distribution.DistributionName(resolve(id))
+	}
+	if c.Placements != nil {
+		columnArena := make([]string, columnCount)
+		for i, id := range colIDs {
+			columnArena[i] = resolve(id)
+		}
+		columnOffset := 0
+		for i, p := range c.Placements {
+			ids := pIDs[i]
+			p.Table = resolve(ids.table)
+			p.Distribution = distribution.DistributionName(resolve(ids.dist))
+			p.TenantPath = resolve(ids.tenant)
+			p.AffinityGroup = resolve(ids.affinity)
+			start := columnOffset
+			columnOffset += len(p.Columns)
 			p.Columns = columnArena[start:columnOffset:columnOffset]
 			out.Placements[i] = p
 		}

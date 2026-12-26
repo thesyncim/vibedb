@@ -53,17 +53,45 @@ func (e *Executor) coordinatorSources(stmt *sqlast.SelectStmt) coordinatorSource
 
 func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q Query, prepared *PreparedPlan, profile Profile, args []any, sources coordinatorSources) (*coordinatorSourcePlan, error) {
 	tables := sources.tables
-	groups := make(map[distribution.DistributionName][]int)
-	var distributions []distribution.DistributionName
+	type distGroup struct {
+		name    distribution.DistributionName
+		indices []int
+	}
+	var groupFast [4]distGroup
+	groups := groupFast[:0]
+	var groupIdx bytemap.Table[uint32]
+	findOrAddGroup := func(name distribution.DistributionName) *distGroup {
+		if groupIdx.Len() > 0 {
+			if idx, ok := groupIdx.GetString(string(name)); ok {
+				return &groups[idx]
+			}
+			idx := uint32(len(groups))
+			groups = append(groups, distGroup{name: name})
+			groupIdx.PutString(string(name), idx)
+			return &groups[idx]
+		}
+		for i := range groups {
+			if groups[i].name == name {
+				return &groups[i]
+			}
+		}
+		idx := uint32(len(groups))
+		groups = append(groups, distGroup{name: name})
+		if len(groups) >= 8 {
+			groupIdx.Reserve(len(groups) * 2)
+			for i := range groups {
+				groupIdx.PutString(string(groups[i].name), uint32(i))
+			}
+		}
+		return &groups[idx]
+	}
 	for i, table := range tables {
 		placement, _, _, ok := snap.plannerTableFor(table)
 		if !ok {
 			return nil, &PlanError{Table: table, Reason: "no placement in pinned catalog generation", cause: ErrTableNotPlaced}
 		}
-		if _, ok := groups[placement.Distribution]; !ok {
-			distributions = append(distributions, placement.Distribution)
-		}
-		groups[placement.Distribution] = append(groups[placement.Distribution], i)
+		g := findOrAddGroup(placement.Distribution)
+		g.indices = append(g.indices, i)
 	}
 	constraints, err := coordinatorConstraints(snap, prepared.statement.Select, args)
 	if err != nil {
@@ -139,12 +167,47 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 		}
 		scanReadCutPinned = true
 	}
+	type shardSlot struct {
+		id  distribution.ShardID
+		idx int
+	}
 	var explanation Explanation
 	available := 0
-	for _, name := range distributions {
-		byShard := make(map[distribution.ShardID]int)
+	for gi := range groups {
+		name := groups[gi].name
+		var shardFast [8]shardSlot
+		shardN := 0
+		var byShard bytemap.Table[uint32]
+		lookupShard := func(id distribution.ShardID) (int, bool) {
+			if byShard.Len() > 0 {
+				idx, ok := byShard.GetString(string(id))
+				return int(idx), ok
+			}
+			for i := range shardN {
+				if shardFast[i].id == id {
+					return shardFast[i].idx, true
+				}
+			}
+			return 0, false
+		}
+		putShard := func(id distribution.ShardID, idx int) {
+			if byShard.Len() > 0 {
+				byShard.PutString(string(id), uint32(idx))
+				return
+			}
+			if shardN < len(shardFast) {
+				shardFast[shardN] = shardSlot{id: id, idx: idx}
+				shardN++
+				return
+			}
+			byShard.Reserve(len(shardFast) * 2)
+			for i := range shardN {
+				byShard.PutString(string(shardFast[i].id), uint32(shardFast[i].idx))
+			}
+			byShard.PutString(string(id), uint32(idx))
+		}
 		countedManifest := false
-		for _, index := range groups[name] {
+		for _, index := range groups[gi].indices {
 			scan := Query{
 				SQL:           `SELECT "$doc" FROM ` + quoteSQLIdentifier(tables[index]),
 				Class:         q.Class,
@@ -193,7 +256,7 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 			fragment += filter
 			for _, call := range routed.calls {
 				fmt.Fprintf(&description, "\n    Shard %q allocation=%d epoch=%d", call.target.Shard, call.target.AllocationGeneration, call.target.OwnershipEpoch)
-				if prior, exists := byShard[call.target.Shard]; exists {
+				if prior, exists := lookupShard(call.target.Shard); exists {
 					all.calls[prior].req.SQL += " UNION ALL " + fragment
 					all.calls[prior].req.Params = append(all.calls[prior].req.Params, params...)
 					// Each relation can route via a different subset of keys.
@@ -207,7 +270,7 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 				// Full shard scopes remain a conservative fence for the combined
 				// relation scan, including unbound placement ordinals.
 				call.req.BucketBits, call.req.AccessScopes = wholeShardAccessScope(bound.manifest, call.target, bound.spec.EffectiveBucketBits())
-				byShard[call.target.Shard] = len(all.calls)
+				putShard(call.target.Shard, len(all.calls))
 				all.calls = append(all.calls, call)
 			}
 		}

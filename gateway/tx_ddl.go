@@ -599,9 +599,15 @@ func CoalesceClusterDDLBatch(statements []string) (effective []string, createdTa
 	for i, text := range statements {
 		ops[i] = opMeta{sql: text, alive: true}
 	}
-	// ephemeralOps maps the current name of a table created in this batch to
-	// the indices of all statements in ops that belong exclusively to it.
-	ephemeralOps := make(map[string][]int)
+	// ephemeralIdx maps the current name of a table created in this batch to
+	// its entry index in ephemeralEntries, holding all statement indices in ops
+	// that belong exclusively to it.
+	type ephemeralOpEntry struct {
+		table   string
+		indices []int
+	}
+	var ephemeralIdx bytemap.Table[uint32]
+	var ephemeralEntries []ephemeralOpEntry
 
 	for i, text := range statements {
 		var parser sqlast.Parser
@@ -613,48 +619,49 @@ func CoalesceClusterDDLBatch(statements []string) (effective []string, createdTa
 		case sqlast.KindCreateTable:
 			if parsed.CreateTable != nil {
 				tbl := parsed.CreateTable.Table
-				if _, exists := ephemeralOps[tbl]; !exists {
-					ephemeralOps[tbl] = []int{i}
+				if idx, exists := ephemeralIdx.GetString(tbl); !exists {
+					idx = uint32(len(ephemeralEntries))
+					ephemeralEntries = append(ephemeralEntries, ephemeralOpEntry{table: tbl, indices: []int{i}})
+					ephemeralIdx.PutString(tbl, idx)
 				} else {
-					ephemeralOps[tbl] = append(ephemeralOps[tbl], i)
+					ephemeralEntries[idx].indices = append(ephemeralEntries[idx].indices, i)
 				}
 			}
 		case sqlast.KindDropTable:
 			if parsed.DropTable != nil {
 				tbl := parsed.DropTable.Table
-				if indices, isEphemeral := ephemeralOps[tbl]; isEphemeral {
-					for _, idx := range indices {
-						ops[idx].alive = false
+				if idx, isEphemeral := ephemeralIdx.DeleteString(tbl); isEphemeral {
+					for _, opIdx := range ephemeralEntries[idx].indices {
+						ops[opIdx].alive = false
 					}
 					ops[i].alive = false
-					delete(ephemeralOps, tbl)
+					ephemeralEntries[idx].indices = nil
 				}
 			}
 		case sqlast.KindAlterTable:
 			if parsed.AlterTable != nil {
 				tbl := parsed.AlterTable.Table
-				if indices, isEphemeral := ephemeralOps[tbl]; isEphemeral {
-					indices = append(indices, i)
+				if idx, isEphemeral := ephemeralIdx.GetString(tbl); isEphemeral {
+					ephemeralEntries[idx].indices = append(ephemeralEntries[idx].indices, i)
 					if parsed.AlterTable.Action == sqlast.AlterRenameTable {
-						delete(ephemeralOps, tbl)
-						ephemeralOps[parsed.AlterTable.NewName] = indices
-					} else {
-						ephemeralOps[tbl] = indices
+						ephemeralIdx.DeleteString(tbl)
+						ephemeralEntries[idx].table = parsed.AlterTable.NewName
+						ephemeralIdx.PutString(parsed.AlterTable.NewName, idx)
 					}
 				}
 			}
 		case sqlast.KindCreateIndex:
 			if parsed.CreateIndex != nil {
 				tbl := parsed.CreateIndex.Table
-				if indices, isEphemeral := ephemeralOps[tbl]; isEphemeral {
-					ephemeralOps[tbl] = append(indices, i)
+				if idx, isEphemeral := ephemeralIdx.GetString(tbl); isEphemeral {
+					ephemeralEntries[idx].indices = append(ephemeralEntries[idx].indices, i)
 				}
 			}
 		case sqlast.KindDropIndex:
 			if parsed.DropIndex != nil && parsed.DropIndex.HasTable {
 				tbl := parsed.DropIndex.Table
-				if indices, isEphemeral := ephemeralOps[tbl]; isEphemeral {
-					ephemeralOps[tbl] = append(indices, i)
+				if idx, isEphemeral := ephemeralIdx.GetString(tbl); isEphemeral {
+					ephemeralEntries[idx].indices = append(ephemeralEntries[idx].indices, i)
 				}
 			}
 		case sqlast.KindTruncate:
@@ -664,8 +671,8 @@ func CoalesceClusterDDLBatch(statements []string) (effective []string, createdTa
 					tables = []string{parsed.Truncate.Table}
 				}
 				if len(tables) == 1 {
-					if indices, isEphemeral := ephemeralOps[tables[0]]; isEphemeral {
-						ephemeralOps[tables[0]] = append(indices, i)
+					if idx, isEphemeral := ephemeralIdx.GetString(tables[0]); isEphemeral {
+						ephemeralEntries[idx].indices = append(ephemeralEntries[idx].indices, i)
 					}
 				}
 			}
@@ -678,11 +685,12 @@ func CoalesceClusterDDLBatch(statements []string) (effective []string, createdTa
 			effective = append(effective, op.sql)
 		}
 	}
-	if len(ephemeralOps) > 0 {
-		createdTables = make([]string, 0, len(ephemeralOps))
-		for name := range ephemeralOps {
-			createdTables = append(createdTables, name)
-		}
+	if ephemeralIdx.Len() > 0 {
+		createdTables = make([]string, 0, ephemeralIdx.Len())
+		ephemeralIdx.Iterate(func(k []byte, _ uint32) bool {
+			createdTables = append(createdTables, string(k))
+			return true
+		})
 		slices.Sort(createdTables)
 	}
 	return effective, createdTables, nil
@@ -1100,10 +1108,14 @@ func validateShadowCreateTableForeignKeys(work *sessionDDLState, create *sqlast.
 	if create == nil {
 		return nil
 	}
-	colSet := make(map[string]struct{}, len(create.Columns))
-	for i := range create.Columns {
-		if create.Columns[i].Path != nil {
-			colSet[string(create.Columns[i].Path.AppendPointer(nil))] = struct{}{}
+	var colSet bytemap.Set
+	var ptrBuf [128]byte
+	if len(create.Columns) > 0 {
+		colSet.Reserve(len(create.Columns))
+		for i := range create.Columns {
+			if create.Columns[i].Path != nil {
+				colSet.Add(create.Columns[i].Path.AppendPointer(ptrBuf[:0]))
+			}
 		}
 	}
 	selfUniqueSets := make([][]string, 0, 1+len(create.UniqueConstraints))
@@ -1142,9 +1154,9 @@ func validateShadowCreateTableForeignKeys(work *sessionDDLState, create *sqlast.
 		if len(childPtrs) < 1 || len(childPtrs) > 4 {
 			return fmt.Errorf("%w: foreign key must specify between 1 and 4 columns", driver.ErrInvalidForeignKey)
 		}
-		if len(colSet) > 0 {
+		if colSet.Len() > 0 {
 			for _, cp := range childPtrs {
-				if _, exists := colSet[cp]; !exists {
+				if !colSet.Has(appendStringKey(ptrBuf[:0], cp)) {
 					return fmt.Errorf("%w: column %q referenced in foreign key constraint does not exist",
 						query.ErrUndefinedColumn, unescapePointerColumn(cp))
 				}
@@ -2983,24 +2995,34 @@ func (s *postgresSession) checkTxDDLCatalogConflicts(st *sessionDDLState) error 
 	}
 	// Catalog generation advanced concurrently: verify no table touched by this
 	// transaction changed existence, schema generation, or declaration!
-	curProfiles := make(map[string]ReplicatedTableProfile)
-	for _, p := range cur.ReplicatedTableProfiles() {
-		curProfiles[p.Table] = p
-	}
-	curDecls := make(map[string]string)
-	for _, d := range cur.ReplicatedTableDeclarations() {
-		curDecls[d.Table] = d.CreateTable
-	}
-	touched := make(map[string]struct{})
-	for _, op := range st.ops {
-		if op.isCatalogDDL && op.table != "" {
-			touched[op.table] = struct{}{}
+	profiles := cur.ReplicatedTableProfiles()
+	var profileIdx bytemap.Table[uint32]
+	if len(profiles) > 0 {
+		profileIdx.Reserve(len(profiles))
+		for i := range profiles {
+			profileIdx.PutString(profiles[i].Table, uint32(i))
 		}
 	}
-	for tbl := range touched {
+	decls := cur.ReplicatedTableDeclarations()
+	var declIdx bytemap.Table[uint32]
+	if len(decls) > 0 {
+		declIdx.Reserve(len(decls))
+		for i := range decls {
+			declIdx.PutString(decls[i].Table, uint32(i))
+		}
+	}
+	var touched bytemap.Set
+	for _, op := range st.ops {
+		if !op.isCatalogDDL || op.table == "" {
+			continue
+		}
+		if !touched.AddString(op.table) {
+			continue
+		}
+		tbl := op.table
 		e, _ := st.tableEntry(tbl)
 		existed := e != nil && e.flags&ddlTblBaseExisted != 0
-		curProf, curExists := curProfiles[tbl]
+		pIdx, curExists := profileIdx.GetString(tbl)
 		if !existed {
 			if curExists {
 				return fmt.Errorf("%w: table %q was created concurrently", driver.ErrTransactionConflict, tbl)
@@ -3010,7 +3032,11 @@ func (s *postgresSession) checkTxDDLCatalogConflicts(st *sessionDDLState) error 
 		if !curExists {
 			return fmt.Errorf("%w: table %q was dropped concurrently", driver.ErrTransactionConflict, tbl)
 		}
-		if curProf.SchemaGeneration != e.baseSchemaGen || curDecls[tbl] != e.baseDecl {
+		var curDecl string
+		if dIdx, ok := declIdx.GetString(tbl); ok {
+			curDecl = decls[dIdx].CreateTable
+		}
+		if profiles[pIdx].SchemaGeneration != e.baseSchemaGen || curDecl != e.baseDecl {
 			return fmt.Errorf("%w: table %q schema was modified concurrently", driver.ErrTransactionConflict, tbl)
 		}
 	}
