@@ -487,8 +487,11 @@ func (e *Engine) foldDerivedLeaf(leafID uint32) {
 	if len(rawIDs) == 0 {
 		return
 	}
-	var liveIDs []uint64
+	liveIDs := make([]uint64, 0, len(rawIDs))
 	colCodes := make([][]uint64, NumSecondaryCols)
+	for c := range NumSecondaryCols {
+		colCodes[c] = make([]uint64, 0, len(rawIDs))
+	}
 	for _, rid := range rawIDs {
 		r := e.rows[rid]
 		if !r.Present || r.Deleted || r.LeafID != leafID {

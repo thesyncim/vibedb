@@ -299,6 +299,21 @@ func OpenLocatorInto(src []byte, dst *LeafLocator) error {
 func writeBitsLE(buf []byte, bitPos, val uint64, width uint8) {
 	byteIdx := int(bitPos >> 3)
 	bitOff := uint(bitPos & 7)
+	if byteIdx+8 <= len(buf) {
+		w := binary.LittleEndian.Uint64(buf[byteIdx : byteIdx+8])
+		w |= val << bitOff
+		binary.LittleEndian.PutUint64(buf[byteIdx:byteIdx+8], w)
+		if bitOff+uint(width) > 64 {
+			buf[byteIdx+8] |= byte(val >> (64 - bitOff))
+		}
+		return
+	}
+	if byteIdx+4 <= len(buf) && bitOff+uint(width) <= 32 {
+		w := binary.LittleEndian.Uint32(buf[byteIdx : byteIdx+4])
+		w |= uint32(val) << bitOff
+		binary.LittleEndian.PutUint32(buf[byteIdx:byteIdx+4], w)
+		return
+	}
 	v := val << bitOff
 	rem := int(width) + int(bitOff)
 	for rem > 0 {
@@ -312,6 +327,22 @@ func writeBitsLE(buf []byte, bitPos, val uint64, width uint8) {
 func readBitsLE(buf []byte, bitPos uint64, width uint8) uint64 {
 	byteIdx := int(bitPos >> 3)
 	bitOff := uint(bitPos & 7)
+	mask := (uint64(1) << uint(width)) - 1
+	if width == 64 {
+		mask = ^uint64(0)
+	}
+	if byteIdx+4 <= len(buf) && bitOff+uint(width) <= 32 {
+		return (uint64(binary.LittleEndian.Uint32(buf[byteIdx:byteIdx+4])) >> bitOff) & mask
+	}
+	if byteIdx+8 <= len(buf) {
+		w := binary.LittleEndian.Uint64(buf[byteIdx:byteIdx+8]) >> bitOff
+		if bitOff+uint(width) <= 64 {
+			return w & mask
+		}
+		if byteIdx+9 <= len(buf) {
+			return (w | (uint64(buf[byteIdx+8]) << (64 - bitOff))) & mask
+		}
+	}
 	total := int(width) + int(bitOff)
 	var v uint64
 	var shift uint
@@ -321,6 +352,5 @@ func readBitsLE(buf []byte, bitPos uint64, width uint8) uint64 {
 		total -= 8
 		byteIdx++
 	}
-	mask := (uint64(1) << uint(width)) - 1
 	return (v >> bitOff) & mask
 }

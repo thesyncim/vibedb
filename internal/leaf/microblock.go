@@ -172,7 +172,7 @@ func encodeMicroBlock(payload *[]byte, vals []int64, validMask uint64, reuseOff 
 	} else {
 		off = len(*payload)
 		if dataLen > 0 {
-			for cap(*payload)-off < dataLen {
+			if cap(*payload)-off < dataLen {
 				grown := make([]byte, off+max(dataLen, cap(*payload)))
 				copy(grown, *payload)
 				*payload = grown[:off]
@@ -185,11 +185,11 @@ func encodeMicroBlock(payload *[]byte, vals []int64, validMask uint64, reuseOff 
 		dst := (*payload)[off : off+dataLen]
 		clear(dst)
 		uMin := uint64(minV)
-		for j := range rc {
-			if validMask&(uint64(1)<<uint(j)) == 0 {
-				continue
-			}
+		w := validMask
+		for w != 0 {
+			j := bits.TrailingZeros64(w)
 			packBits(dst, j, bw, uint64(vals[j])-uMin)
+			w &= w - 1
 		}
 	}
 
@@ -211,6 +211,15 @@ func packBits(dst []byte, lane int, bw uint8, val uint64) {
 	bitPos := lane * int(bw)
 	bytePos := bitPos >> 3
 	bitOff := uint(bitPos & 7)
+	if bytePos+8 <= len(dst) {
+		w := binary.LittleEndian.Uint64(dst[bytePos : bytePos+8])
+		w |= val << bitOff
+		binary.LittleEndian.PutUint64(dst[bytePos:bytePos+8], w)
+		if bitOff+uint(bw) > 64 {
+			dst[bytePos+8] |= byte(val >> (64 - bitOff))
+		}
+		return
+	}
 	rem := int(bw)
 	v := val
 	for rem > 0 {
@@ -232,14 +241,24 @@ func unpackBits(src []byte, lane int, bw uint8) uint64 {
 	bitPos := lane * int(bw)
 	bytePos := bitPos >> 3
 	bitOff := uint(bitPos & 7)
+	mask := widthMask(bw)
+	if bytePos+8 <= len(src) {
+		w := binary.LittleEndian.Uint64(src[bytePos:bytePos+8]) >> bitOff
+		if bitOff+uint(bw) <= 64 {
+			return w & mask
+		}
+		if bytePos+9 <= len(src) {
+			return (w | (uint64(src[bytePos+8]) << (64 - bitOff))) & mask
+		}
+	}
 	rem := int(bw)
 	var out uint64
 	var outShift uint
 	for rem > 0 {
 		avail := 8 - int(bitOff)
 		take := min(rem, avail)
-		mask := uint64((1 << uint(take)) - 1)
-		out |= ((uint64(src[bytePos]) >> bitOff) & mask) << outShift
+		m := uint64((1 << uint(take)) - 1)
+		out |= ((uint64(src[bytePos]) >> bitOff) & m) << outShift
 		outShift += uint(take)
 		rem -= take
 		bytePos++
@@ -393,6 +412,10 @@ type MicroBlockStore struct {
 // NewMicroBlockStore partitions vals across 4,096-row MBS1 leaves.
 func NewMicroBlockStore(vals []int64, validMask []uint64) (*MicroBlockStore, error) {
 	n := len(vals)
+	totalMB := (n + MicroBlockRows - 1) / MicroBlockRows
+	if validMask != nil && len(validMask) < totalMB {
+		return nil, ErrCorrupt
+	}
 	numLeaves := (n + LeafMaxRows - 1) / LeafMaxRows
 	leaves := make([]*MicroBlockLeaf, numLeaves)
 	for i := range numLeaves {
@@ -503,6 +526,9 @@ func EncodeMBS1Into(dst []byte, l *MicroBlockLeaf) ([]byte, error) {
 
 // DecodeMBS1Into validates and decodes an MBS1 leaf frame into dst (fail-closed).
 func DecodeMBS1Into(dst *MicroBlockLeaf, src []byte) error {
+	if dst == nil {
+		return ErrCorrupt
+	}
 	if len(src) < mbsHeaderSize+mbsCRCSize {
 		return ErrTruncated
 	}
@@ -516,6 +542,9 @@ func DecodeMBS1Into(dst *MicroBlockLeaf, src []byte) error {
 	mbCount := binary.LittleEndian.Uint32(src[8:12])
 	pLen := binary.LittleEndian.Uint32(src[12:16])
 	if rows > LeafMaxRows || mbCount > LeafMicroBlocks || pLen > mbsMaxPayload {
+		return ErrCorrupt
+	}
+	if int(mbCount) != (int(rows)+MicroBlockRows-1)/MicroBlockRows {
 		return ErrCorrupt
 	}
 	expected := uint64(mbsHeaderSize) + uint64(mbCount)*mbsMetaSize + uint64(pLen) + mbsCRCSize

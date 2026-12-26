@@ -301,9 +301,21 @@ func (d *DerivedIndex) deriveLeafArtifacts(leaf *FoldedLeaf) {
 		} else {
 			leaf.Locators[col].BuildInto(leaf.ID, uint16(col), codes)
 		}
-		d.metrics.TotalLocatorBytes += leaf.Locators[col].ByteLen()
-		for i, c := range codes {
-			if leaf.Live != nil && !leaf.Live[i] {
+		loc := leaf.Locators[col]
+		d.metrics.TotalLocatorBytes += loc.ByteLen()
+		live := leaf.Live
+		hasLive := live != nil && len(live) >= len(codes)
+		// orderBuf is already sorted by (codes[rowIdx], rowIdx) ascending, so a
+		// single linear pass produces strictly sorted, deduplicated RunEntries.
+		order := loc.orderBuf
+		var prevCode uint64
+		hasPrev := false
+		for _, rowIdx := range order {
+			if hasLive && !live[rowIdx] {
+				continue
+			}
+			c := codes[rowIdx]
+			if hasPrev && c == prevCode {
 				continue
 			}
 			d.buildBuf = append(d.buildBuf, RunEntry{
@@ -311,14 +323,15 @@ func (d *DerivedIndex) deriveLeafArtifacts(leaf *FoldedLeaf) {
 				Code:   c,
 				LeafID: leaf.ID,
 			})
+			prevCode = c
+			hasPrev = true
 		}
 	}
-	dedup := sortDedupEntries(d.buildBuf)
 	run := &Run{
 		Generation: d.nextGen,
-		Entries:    make([]RunEntry, len(dedup)),
+		Entries:    make([]RunEntry, len(d.buildBuf)),
 	}
-	copy(run.Entries, dedup)
+	copy(run.Entries, d.buildBuf)
 	d.nextGen++
 	d.runs = append(d.runs, run)
 	d.metrics.TotalRunBytes += run.ByteSize()
@@ -344,18 +357,24 @@ func (d *DerivedIndex) MergeRuns(entryBudget int) (mergedRuns, bytesWritten int)
 	if take <= 1 {
 		return 0, 0
 	}
-	buf := make([]RunEntry, 0, sumEntries)
 	removedBytes := 0
 	for i := range take {
-		buf = append(buf, d.runs[i].Entries...)
 		removedBytes += d.runs[i].ByteSize()
 	}
-	dedup := sortDedupEntries(buf)
+	var entries []RunEntry
+	if take <= 8 {
+		entries = mergeSortedRuns(d.runs[:take], make([]RunEntry, 0, sumEntries))
+	} else {
+		buf := make([]RunEntry, 0, sumEntries)
+		for i := range take {
+			buf = append(buf, d.runs[i].Entries...)
+		}
+		entries = slices.Clone(sortDedupEntries(buf))
+	}
 	merged := &Run{
 		Generation: d.nextGen,
-		Entries:    make([]RunEntry, len(dedup)),
+		Entries:    entries,
 	}
-	copy(merged.Entries, dedup)
 	d.nextGen++
 	newRuns := make([]*Run, 0, len(d.runs)-take+1)
 	newRuns = append(newRuns, merged)
@@ -450,6 +469,34 @@ func (d *DerivedIndex) RebuildFromLeaves(leaves []*FoldedLeaf) {
 	}
 	if len(d.runs) > 1 {
 		d.MergeRuns(totalEntries + 1)
+	}
+}
+
+func mergeSortedRuns(runs []*Run, dst []RunEntry) []RunEntry {
+	var pos [8]int
+	active := len(runs)
+	for {
+		best := -1
+		var bestE RunEntry
+		for i := range active {
+			es := runs[i].Entries
+			p := pos[i]
+			if p >= len(es) {
+				continue
+			}
+			e := es[p]
+			if best < 0 || compareRunEntry(e, bestE) < 0 {
+				best = i
+				bestE = e
+			}
+		}
+		if best < 0 {
+			return dst
+		}
+		pos[best]++
+		if len(dst) == 0 || compareRunEntry(dst[len(dst)-1], bestE) != 0 {
+			dst = append(dst, bestE)
+		}
 	}
 }
 

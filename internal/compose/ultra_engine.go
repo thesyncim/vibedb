@@ -818,7 +818,7 @@ func RecoverUltraEngine(cfg Config, disk *sim.Disk) (*UltraEngine, error) {
 		// Replay any intact trailing CWL1 WAL frames atomically.
 		walAreaStart := int64(e.walOff)
 		if disk.Size() > walAreaStart {
-			rem := min(int(e.walCap), int(disk.Size()-walAreaStart))
+			rem := int(min(uint64(e.walCap), uint64(disk.Size()-walAreaStart)))
 			if rem > 0 {
 				walRaw := make([]byte, rem)
 				n, _ := disk.ReadAt(walRaw, walAreaStart)
@@ -881,8 +881,8 @@ func loadBankFromDisk(cfg Config, disk *sim.Disk, sb ultraSuperblock) (*UltraEng
 		return nil, ErrNoValidSuperblock
 	}
 	ipm, err := leaf.OpenInPlaceLeaf(ipmRaw)
-	if err != nil {
-		return nil, err
+	if err != nil || ipm.ColCount() != len(cfg.ColWidths) || ipm.RowCount() != cfg.Rows {
+		return nil, ErrNoValidSuperblock
 	}
 	cur += int64(ipmA)
 
@@ -965,7 +965,8 @@ func loadBankFromDisk(cfg Config, disk *sim.Disk, sb ultraSuperblock) (*UltraEng
 		pageBuf:      make([]byte, ultraPageSize),
 		walPayloads:  make([]byte, 0, cfg.Rows*8),
 	}
-	_ = e.populateCacheFromIPM()
+	// Leave CPC1 empty on recovery so RTO stays bounded; ReadPageInto warms
+	// accessed pages lazily on demand from the recovered bank.
 	return e, nil
 }
 

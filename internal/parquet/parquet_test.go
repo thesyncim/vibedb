@@ -707,4 +707,69 @@ func TestParquetBoundsAndDuplicateDictFailClosed(t *testing.T) {
 	if _, err := readFileMetaData(tw.buf); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("row-group sumRows overflow err=%v, want ErrCorrupt", err)
 	}
+
+	// 5. Forged huge RowGroups list header must fail closed without OOM.
+	tw.reset(nil)
+	tw.writeI32(1, 2)
+	tw.writeListBegin(2, ctStruct, 2)
+	tw.writeNestedStructBegin()
+	tw.writeString(4, "schema")
+	tw.writeI32(5, 1)
+	tw.writeNestedStructEnd()
+	tw.writeNestedStructBegin()
+	tw.writeI32(1, TypeInt64)
+	tw.writeI32(3, RepRequired)
+	tw.writeString(4, "a")
+	tw.writeNestedStructEnd()
+	tw.writeI64(3, 1)
+	tw.writeListBegin(4, ctStruct, 100000)
+	tw.writeByte(ctStop)
+	if _, err := readFileMetaData(tw.buf); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("forged RowGroups list err=%v, want ErrCorrupt", err)
+	}
+
+	// 6. Forged huge list/map in skipValue must fail closed without spinning.
+	tw.reset(nil)
+	tw.writeListBegin(1, ctByte, 100000)
+	r := thriftReader{src: tw.buf}
+	if err := r.skipValue(ctStruct, 0); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("skipValue huge list err=%v, want ErrCorrupt", err)
+	}
+
+	// 7. Column chunk physical type mismatch vs schema must fail closed.
+	singleSchema := Schema{Columns: []ColumnSchema{{Name: "a", Type: TypeInt64}}}
+	singleFile, err := WriteParquet(nil, singleSchema, []ColumnInput{{Int64s: []int64{1, 2, 3}}}, WriteOptions{RowGroupRows: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prSingle, err := OpenParquetReader(bytes.NewReader(singleFile), int64(len(singleFile)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prSingle.meta.RowGroups[0].Columns[0].Type = TypeInt32
+	var cbBatch ParquetBatch
+	if _, err := prSingle.ScanParquetColumnsInto([]string{"a"}, nil, &cbBatch, &sc); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("chunk/schema type mismatch err=%v, want ErrCorrupt", err)
+	}
+
+	// 8. Overlapping copy-back round-trip (off == 1 and off == 3) in Snappy and LZ4_RAW.
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{"rle_1byte", bytes.Repeat([]byte{'A'}, 1024)},
+		{"rle_3byte", bytes.Repeat([]byte("abc"), 400)},
+	} {
+		compS := snappyCompressInto(nil, tc.data)
+		gotS, err := snappyDecompressInto(nil, compS, len(tc.data))
+		if err != nil || !bytes.Equal(gotS, tc.data) {
+			t.Fatalf("snappy %s mismatch: err=%v len=%d/%d", tc.name, err, len(gotS), len(tc.data))
+		}
+		var ht [lz4HashSize]int
+		compL := lz4RawCompressInto(nil, tc.data, &ht)
+		gotL, err := lz4RawDecompressInto(nil, compL, len(tc.data))
+		if err != nil || !bytes.Equal(gotL, tc.data) {
+			t.Fatalf("lz4 %s mismatch: err=%v len=%d/%d", tc.name, err, len(gotL), len(tc.data))
+		}
+	}
 }
