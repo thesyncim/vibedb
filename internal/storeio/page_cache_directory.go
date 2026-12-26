@@ -95,19 +95,21 @@ func (c *PageCache) residentFrame(i int) *pageCacheFrame {
 	if i < len(c.firstFrames) {
 		return &c.firstFrames[i]
 	}
-	block := c.frameBlocks[i/frameBlockSize-1].Load()
+	u := uint(i)
+	block := c.frameBlocks[(u>>8)-1].Load()
 	if block == nil {
 		return nil
 	}
-	return &block[i%frameBlockSize]
+	return &block[u&255]
 }
 
 func (c *PageCache) frameAt(i int) *pageCacheFrame {
 	if frame := c.residentFrame(i); frame != nil {
 		return frame
 	}
-	block := installFrameBlock(&c.frameBlocks[i/frameBlockSize-1])
-	return &block[i%frameBlockSize]
+	u := uint(i)
+	block := installFrameBlock(&c.frameBlocks[(u>>8)-1])
+	return &block[u&255]
 }
 
 // Publish once even when a reservation races a committer lookup.
@@ -124,8 +126,9 @@ type pageCacheStripeBlock [frameBlockSize]atomic.Pointer[compactStripeHeaderCach
 // stripeAt returns the parsed leaf header kept for frame i, or nil. The entry
 // names the epoch it was parsed in, so a reader checks it before use.
 func (c *PageCache) stripeAt(i int) *compactStripeHeaderCacheEntry {
-	if block := c.stripeBlocks[i/frameBlockSize].Load(); block != nil {
-		return block[i%frameBlockSize].Load()
+	u := uint(i)
+	if block := c.stripeBlocks[u>>8].Load(); block != nil {
+		return block[u&255].Load()
 	}
 	return nil
 }
@@ -154,7 +157,8 @@ func (c *PageCache) returnStripe(e *compactStripeHeaderCacheEntry) {
 // reader to publish wins. An entry of an earlier epoch, left by a reset that
 // failed, may still have readers, so it is replaced and not reused.
 func (c *PageCache) keepStripe(i int, e *compactStripeHeaderCacheEntry) {
-	slot := &c.stripeBlocks[i/frameBlockSize]
+	u := uint(i)
+	slot := &c.stripeBlocks[u>>8]
 	block := slot.Load()
 	if block == nil {
 		block = new(pageCacheStripeBlock)
@@ -162,7 +166,7 @@ func (c *PageCache) keepStripe(i int, e *compactStripeHeaderCacheEntry) {
 			block = slot.Load()
 		}
 	}
-	entry := &block[i%frameBlockSize]
+	entry := &block[u&255]
 	old := entry.Load()
 	if old != nil && old.epoch == e.epoch || !entry.CompareAndSwap(old, e) {
 		c.returnStripe(e)
@@ -175,8 +179,9 @@ func (c *PageCache) dropStripe(i int) {
 	if c.stripeAt(i) == nil {
 		return
 	}
-	block := c.stripeBlocks[i/frameBlockSize].Load()
-	if e := block[i%frameBlockSize].Swap(nil); e != nil {
+	u := uint(i)
+	block := c.stripeBlocks[u>>8].Load()
+	if e := block[u&255].Swap(nil); e != nil {
 		c.returnStripe(e)
 	}
 }

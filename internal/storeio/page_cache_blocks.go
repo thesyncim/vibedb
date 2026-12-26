@@ -1,5 +1,7 @@
 package storeio
 
+import "math/bits"
+
 const pageCacheNoBlock = ^uint32(0)
 
 const smallLargeBoundary = 4
@@ -57,6 +59,7 @@ type pageCacheBlocks struct {
 	zoneSlots        uint32
 	fullZones        uint32
 	nextFreeZone     uint32
+	zoneShift        uint8
 	tailSize         uint8
 	isWide           bool
 	crossClassTakes  uint64
@@ -65,8 +68,9 @@ type pageCacheBlocks struct {
 func (b *pageCacheBlocks) init(slots, maxSpan int) {
 	b.totalSlots = uint32(slots)
 	b.zoneSlots = uint32(maxSpan)
-	b.fullZones = uint32(slots / maxSpan)
-	b.tailSize = uint8(slots % maxSpan)
+	b.zoneShift = uint8(bits.TrailingZeros32(uint32(maxSpan)))
+	b.fullZones = uint32(slots) >> b.zoneShift
+	b.tailSize = uint8(slots & (maxSpan - 1))
 	b.nextFreeZone = 0
 	b.isWide = slots > 1<<16-1
 	b.crossClassTakes = 0
@@ -198,7 +202,7 @@ func (b *pageCacheBlocks) take(span int) (int, bool) {
 			}
 		}
 		if ok {
-			b.setZoneClass(index/b.zoneSlots, class)
+			b.setZoneClass(index>>b.zoneShift, class)
 		}
 	}
 	if !ok {
@@ -223,12 +227,12 @@ func (b *pageCacheBlocks) take(span int) (int, bool) {
 // small-class zone, as take assigns it.
 func (b *pageCacheBlocks) takeAt(index int) {
 	at := uint32(index)
-	zone := at / b.zoneSlots
+	zone := at >> b.zoneShift
 	if !b.isZoneSeeded(zone) {
 		b.seedZone(zone)
 	}
 	head, span := pageCacheNoBlock, uint8(0)
-	for candidate := zone * b.zoneSlots; candidate <= at; candidate++ {
+	for candidate := zone << b.zoneShift; candidate <= at; candidate++ {
 		if runSpan := b.spanAt(candidate); runSpan != 0 &&
 			candidate+uint32(runSpan) > at {
 			head, span = candidate, runSpan
@@ -259,8 +263,8 @@ func (b *pageCacheBlocks) takeAt(index int) {
 func (b *pageCacheBlocks) put(index, span int) {
 	current := uint32(index)
 	mergedSpan := uint8(span)
-	zone := current / b.zoneSlots
-	zoneStart := zone * b.zoneSlots
+	zone := current >> b.zoneShift
+	zoneStart := zone << b.zoneShift
 	zoneEnd := min(zoneStart+b.zoneSlots, b.totalSlots)
 
 	var previous uint32
@@ -317,7 +321,7 @@ func (b *pageCacheBlocks) takeClass(
 }
 
 func (b *pageCacheBlocks) zoneClass(index uint32) pageCacheBlockClass {
-	return b.zoneClasses[index/b.zoneSlots]
+	return b.zoneClasses[index>>b.zoneShift]
 }
 
 // setZoneClass relinks every free run in one bounded zone before publishing
