@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -1276,4 +1278,80 @@ func TestPrimaryUnifiedOverlayFirstWriteUsesHashedBucketSlot(t *testing.T) {
 	if after.insertSlots[slotA>>6]&(uint64(1)<<uint(slotA&63)) == 0 {
 		t.Fatalf("slot %d not marked occupied in insertSlots=%#x", slotA, after.insertSlots)
 	}
+}
+
+func TestPrimaryUnifiedOverlayLifecycleNoLeaks(t *testing.T) {
+	disable := memlife.EnableDebugTracking()
+	defer disable()
+	before := memlife.Snapshot()
+
+	// 1. tableOwned overlay: ensureBacking -> Close -> double Close -> ensureBacking after Close.
+	o := newLazyPrimaryUnifiedOverlay(
+		64<<10, 8, 4*uint64(64<<10+4*4096), 64<<10, 4*4096,
+	)
+	o.tableOwned = true
+	o.ensureBacking()
+	if err := o.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := o.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	o.ensureBacking()
+	if o.block != nil || o.directoryReady.Load() {
+		t.Fatalf("ensureBacking after Close resurrected overlay: block=%v ready=%v", o.block, o.directoryReady.Load())
+	}
+
+	// 2. Lazy unallocated overlay: Close before ensureBacking must never allocate later.
+	lazy := newLazyPrimaryUnifiedOverlay(
+		64<<10, 8, 4*uint64(64<<10+4*4096), 64<<10, 4*4096,
+	)
+	lazy.tableOwned = true
+	if err := lazy.Close(); err != nil {
+		t.Fatalf("lazy Close: %v", err)
+	}
+	lazy.ensureBacking()
+	if lazy.block != nil || lazy.records != nil || lazy.directoryReady.Load() {
+		t.Fatalf("lazy ensureBacking after Close allocated backing")
+	}
+
+	// 3. Concurrent ensureBacking and Close race check.
+	for range 16 {
+		co := newLazyPrimaryUnifiedOverlay(
+			64<<10, 8, 4*uint64(64<<10+4*4096), 64<<10, 4*4096,
+		)
+		co.tableOwned = true
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			co.ensureBacking()
+		}()
+		go func() {
+			defer wg.Done()
+			if err := co.Close(); err != nil {
+				t.Errorf("concurrent Close: %v", err)
+			}
+		}()
+		wg.Wait()
+		if err := co.Close(); err != nil {
+			t.Fatalf("final Close: %v", err)
+		}
+		if co.block != nil || co.directoryReady.Load() {
+			t.Fatalf("concurrent overlay still holds backing after final Close")
+		}
+	}
+
+	// 4. Heap-backed overlay detaches all slices on Close.
+	heap := newPrimaryUnifiedOverlay(
+		64<<10, 8, 4*uint64(64<<10+4*4096), 64<<10, 4*4096,
+	)
+	if err := heap.Close(); err != nil {
+		t.Fatalf("heap Close: %v", err)
+	}
+	if heap.records != nil || heap.heads != nil || heap.buckets != nil || heap.arena != nil || heap.directoryReady.Load() {
+		t.Fatalf("heap Close left backing slices attached")
+	}
+
+	memlife.AssertDeltaZero(t, before, memlife.TagStoreMem)
 }

@@ -116,3 +116,49 @@ func TestIndexPoolBulkReleaseWakesEveryExactWaiter(t *testing.T) {
 		pool.finishWait()
 	}
 }
+
+func TestIndexPoolDrainAndCloseWakeWaiters(t *testing.T) {
+	pool := newIndexPool(4)
+	if got := pool.drain(); got != 4 {
+		t.Fatalf("drain() = %d, want 4", got)
+	}
+	if got := pool.availableCount(); got != 0 {
+		t.Fatalf("available after drain = %d, want 0", got)
+	}
+	if _, ok := pool.pop(); ok {
+		t.Fatal("pop succeeded after drain")
+	}
+
+	w1 := pool.prepareWait()
+	w2 := pool.prepareWait()
+	done := make(chan struct{}, 2)
+	for _, ch := range []<-chan struct{}{w1, w2} {
+		go func(notify <-chan struct{}) {
+			<-notify
+			pool.finishWait()
+			done <- struct{}{}
+		}(ch)
+	}
+	pool.close()
+	// Idempotent second close.
+	pool.close()
+	for range 2 {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("waiter remained parked after close")
+		}
+	}
+	pool.push(1)
+	pool.pushN([]uint32{2, 3})
+	if got := pool.availableCount(); got != 0 {
+		t.Fatalf("available after post-close push = %d, want 0", got)
+	}
+	if _, ok := pool.pop(); ok {
+		t.Fatal("pop succeeded after close")
+	}
+	dst := make([]uint32, 1)
+	if pool.popN(dst) {
+		t.Fatal("popN succeeded after close")
+	}
+}
