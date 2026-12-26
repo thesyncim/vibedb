@@ -70,6 +70,7 @@ type CompiledFSSTLike struct {
 	hasFoldReqTri    bool
 	symCount         uint16
 	symInstantMatch  [4]uint64
+	symHasPatByte    [4]uint64
 	symStartState    [cdeFSSTMaxSymbols]uint16
 	symHasNonASCII   [4]uint64
 	kmpNext          []int
@@ -321,6 +322,10 @@ func (c *CompiledFSSTLike) buildKMPAndSymbolTables(col *CDEFSSTColumn) {
 	}
 	c.kmpNext = lps
 
+	var patByteMask [4]uint64
+	for _, b := range needle {
+		patByteMask[b>>6] |= uint64(1) << (uint(b) & 63)
+	}
 	var symFold [cdeFSSTMaxSymLen]byte
 	for s := range int(col.SymCount) {
 		sl := int(col.SymLen[s])
@@ -331,9 +336,12 @@ func (c *CompiledFSSTLike) buildKMPAndSymbolTables(col *CDEFSSTColumn) {
 			}
 			sb = symFold[:sl]
 		}
-		state, matched := 0, false
+		state, matched, hasPatByte := 0, false, false
 		for i := range sl {
 			b := sb[i]
+			if (patByteMask[b>>6] & (uint64(1) << (uint(b) & 63))) != 0 {
+				hasPatByte = true
+			}
 			for state > 0 && b != needle[state] {
 				state = lps[state-1]
 			}
@@ -348,6 +356,9 @@ func (c *CompiledFSSTLike) buildKMPAndSymbolTables(col *CDEFSSTColumn) {
 			c.symInstantMatch[s>>6] |= uint64(1) << (uint(s) & 63)
 		} else {
 			c.symStartState[s] = uint16(state)
+		}
+		if hasPatByte {
+			c.symHasPatByte[s>>6] |= uint64(1) << (uint(s) & 63)
 		}
 	}
 }

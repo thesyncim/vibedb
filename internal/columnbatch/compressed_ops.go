@@ -2957,17 +2957,42 @@ func FilterEncodedDictLike(
 		if err != nil {
 			return dst, false, err
 		}
+		subLit, isPureSub := asPureSubstringPattern(pattern)
+		var subLitBytes []byte
+		if isPureSub {
+			subLitBytes = byteview.Bytes(subLit)
+			if len(subLitBytes) == 0 {
+				return emitAllNonNull(&ci, dst), true, nil
+			}
+		}
 		words := NullWords(v.dictCount)
 		clear(sc.matchBits[:words])
 		matchCount := 0
+		minMatch, maxMatch := v.dictCount, -1
+		longLit, hasLongLit := "", false
+		if !isPureSub {
+			longLit, hasLongLit = longestUnescapedLiteralRun(pattern)
+		}
 		for d := 0; d < v.dictCount; d++ {
 			entry := v.entryAt(d)
 			if caseInsensitive && !isASCIIBytes(entry) {
 				return dst, false, nil
 			}
-			if matchLikeBytes(entry, pattern, caseInsensitive) {
+			var matched bool
+			if isPureSub {
+				matched = bytesContainsFold(entry, subLitBytes, caseInsensitive)
+			} else if hasLongLit && !bytesContainsFoldString(entry, longLit, caseInsensitive) {
+				matched = false
+			} else {
+				matched = matchLikeBytes(entry, pattern, caseInsensitive)
+			}
+			if matched {
 				sc.matchBits[d>>6] |= uint64(1) << (uint(d) & 63)
 				matchCount++
+				if d < minMatch {
+					minMatch = d
+				}
+				maxMatch = d
 			}
 		}
 		if matchCount == 0 {
@@ -2976,21 +3001,19 @@ func FilterEncodedDictLike(
 		if matchCount == v.dictCount {
 			return emitAllNonNull(&ci, dst), true, nil
 		}
-		codes := sc.ensureU32(ci.rows)
-		unpackUint32(codes, v.packed, v.bw)
-		for i := 0; i < ci.rows; i++ {
-			if ci.isNull(i) {
-				continue
-			}
-			c := codes[i]
-			if c >= uint32(v.dictCount) {
-				return dst, false, ErrCorruptStream
-			}
-			if (sc.matchBits[c>>6]>>(c&63))&1 != 0 {
-				dst = append(dst, uint32(i))
+		maxValid := uint32(v.dictCount - 1)
+		if matchCount == maxMatch-minMatch+1 {
+			if swarDst, handled, err := swarFilterPacked(&ci, v.packed, ci.rows, v.bw, uint32(minMatch), uint32(maxMatch), maxValid, dst); handled {
+				return swarDst, true, err
 			}
 		}
-		return dst, true, nil
+		if swarDst, handled, err := swarFilterPackedBitset(&ci, v.packed, ci.rows, v.bw, sc.matchBits[:words], maxValid, dst); handled {
+			return swarDst, true, err
+		}
+		codes := sc.ensureU32(ci.rows)
+		unpackUint32(codes, v.packed, v.bw)
+		dst, err = filterCodesBitsetU32(&ci, codes, 0, ci.rows, v.dictCount, sc.matchBits[:words], dst)
+		return dst, true, err
 
 	default:
 		return dst, false, nil
@@ -3952,6 +3975,7 @@ func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, ro
 		words := NullWords(v.dictCount)
 		clear(sc.matchBits[:words])
 		matchCount := 0
+		minMatch, maxMatch := v.dictCount, -1
 		longLit, hasLongLit := "", false
 		if !isPureSub {
 			longLit, hasLongLit = longestUnescapedLiteralRun(pattern)
@@ -3972,6 +3996,10 @@ func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, ro
 			if matched {
 				sc.matchBits[d>>6] |= uint64(1) << (uint(d) & 63)
 				matchCount++
+				if d < minMatch {
+					minMatch = d
+				}
+				maxMatch = d
 			}
 		}
 		if matchCount == 0 {
@@ -3985,6 +4013,17 @@ func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, ro
 				dst = append(dst, uint32(i))
 			}
 			return dst, true, nil
+		}
+		if rowLo == 0 && rowHi == rows {
+			maxValid := uint32(v.dictCount - 1)
+			if matchCount == maxMatch-minMatch+1 {
+				if swarDst, handled, err := swarFilterPacked(ci, v.packed, rows, v.bw, uint32(minMatch), uint32(maxMatch), maxValid, dst); handled {
+					return swarDst, true, err
+				}
+			}
+			if swarDst, handled, err := swarFilterPackedBitset(ci, v.packed, rows, v.bw, sc.matchBits[:words], maxValid, dst); handled {
+				return swarDst, true, err
+			}
 		}
 		if (rowHi-rowLo)*4 <= rows {
 			for i := rowLo; i < rowHi; i++ {
@@ -4003,19 +4042,8 @@ func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, ro
 		}
 		codes := sc.ensureU32(rows)
 		unpackUint32(codes, v.packed, v.bw)
-		for i := rowLo; i < rowHi; i++ {
-			if ci != nil && ci.isNull(i) {
-				continue
-			}
-			c := codes[i]
-			if c >= uint32(v.dictCount) {
-				return dst, false, ErrCorruptStream
-			}
-			if (sc.matchBits[c>>6]>>(c&63))&1 != 0 {
-				dst = append(dst, uint32(i))
-			}
-		}
-		return dst, true, nil
+		dst, err = filterCodesBitsetU32(ci, codes, rowLo, rowHi, v.dictCount, sc.matchBits[:words], dst)
+		return dst, true, err
 
 	case EncFSST:
 		v, err := parseFSSTMeta(data, rows)
@@ -4084,21 +4112,47 @@ func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, ro
 			}
 			litBytes := byteview.Bytes(lit)
 			lps := buildKMPLPS(sc, litBytes, caseInsensitive)
-			var symHasFirst [fsstMaxSymbols]bool
-			firstByte := litBytes[0]
-			if caseInsensitive {
-				firstByte = toLowerASCII(firstByte)
+			var patByteMask [4]uint64
+			for _, pb := range litBytes {
+				if caseInsensitive {
+					pb = toLowerASCII(pb)
+				}
+				patByteMask[pb>>6] |= uint64(1) << (uint(pb) & 63)
 			}
+			var symInstantMatch [4]uint64
+			var symHasPatByte [4]uint64
+			var symStartState [fsstMaxSymbols]uint16
+			m := len(litBytes)
 			for c := 0; c < v.symCount; c++ {
 				sb := v.symBytes(uint8(c))
+				state := 0
+				matched := false
+				hasPatByte := false
 				for _, by := range sb {
 					if caseInsensitive {
 						by = toLowerASCII(by)
 					}
-					if by == firstByte {
-						symHasFirst[c] = true
-						break
+					if (patByteMask[by>>6]>>(uint(by)&63))&1 != 0 {
+						hasPatByte = true
 					}
+					for state > 0 && by != litBytes[state] && (!caseInsensitive || by != toLowerASCII(litBytes[state])) {
+						state = lps[state-1]
+					}
+					if byteEqFold(by, litBytes[state], caseInsensitive) {
+						state++
+						if state == m {
+							matched = true
+							break
+						}
+					}
+				}
+				if matched {
+					symInstantMatch[c>>6] |= uint64(1) << (uint(c) & 63)
+				} else {
+					symStartState[c] = uint16(state)
+				}
+				if hasPatByte {
+					symHasPatByte[c>>6] |= uint64(1) << (uint(c) & 63)
 				}
 			}
 			for b := blkLo; b <= blkHi; b++ {
@@ -4140,7 +4194,7 @@ func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, ro
 							return dst, false, nil
 						}
 					}
-					if fsstRowContainsKMP(&v, i, litBytes, lps, &symHasFirst, caseInsensitive) {
+					if fsstRowContainsKMPBitset(&v, i, litBytes, lps, &symInstantMatch, &symHasPatByte, &symStartState, caseInsensitive) {
 						dst = append(dst, uint32(i))
 					}
 				}
@@ -4565,26 +4619,10 @@ func bytesContainsFoldString(s []byte, sub string, caseInsensitive bool) bool {
 	if len(sub) == 0 {
 		return true
 	}
-	limit := len(s) - len(sub)
 	if !caseInsensitive {
-		first := sub[0]
-		for i := 0; i <= limit; i++ {
-			if s[i] != first {
-				continue
-			}
-			ok := true
-			for j := 1; j < len(sub); j++ {
-				if s[i+j] != sub[j] {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				return true
-			}
-		}
-		return false
+		return bytes.Index(s, byteview.Bytes(sub)) >= 0
 	}
+	limit := len(s) - len(sub)
 	first := toLowerASCII(sub[0])
 	for i := 0; i <= limit; i++ {
 		if toLowerASCII(s[i]) != first {
@@ -4692,7 +4730,16 @@ func fsstRowHasPrefix(v *fsstView, row int, prefix []byte, caseInsensitive bool)
 	return m == len(prefix)
 }
 
-func fsstRowContainsKMP(v *fsstView, row int, pat []byte, lps []int, symHasFirst *[fsstMaxSymbols]bool, caseInsensitive bool) bool {
+func fsstRowContainsKMPBitset(
+	v *fsstView,
+	row int,
+	pat []byte,
+	lps []int,
+	symInstantMatch *[4]uint64,
+	symHasPatByte *[4]uint64,
+	symStartState *[fsstMaxSymbols]uint16,
+	caseInsensitive bool,
+) bool {
 	codes := v.rowCodes(row)
 	q := 0
 	m := len(pat)
@@ -4718,9 +4765,17 @@ func fsstRowContainsKMP(v *fsstView, row int, pat []byte, lps []int, symHasFirst
 		if int(c) >= v.symCount {
 			return false
 		}
-		// Zero-decompress symbol-level skip: when q == 0 and symbol doesn't contain pat[0],
-		// skip the entire multi-byte symbol in a single branch!
-		if q == 0 && !symHasFirst[c] {
+		word := c >> 6
+		bit := uint64(1) << (uint(c) & 63)
+		if (symInstantMatch[word] & bit) != 0 {
+			return true
+		}
+		if q == 0 {
+			q = int(symStartState[c])
+			continue
+		}
+		if (symHasPatByte[word] & bit) == 0 {
+			q = 0
 			continue
 		}
 		sb := v.symBytes(c)

@@ -42,6 +42,18 @@ func filterDictCodeDualDense(col *Column, c0, c1 uint32, selOut []uint16) []uint
 	return filterDictCodeDualDenseScalar(col, c0, c1, selOut)
 }
 
+func filterDictCodeRangeDense(col *Column, lo, hi uint32, selOut []uint16) []uint16 {
+	return filterDictCodeRangeDenseScalar(col, lo, hi, selOut)
+}
+
+func filterDictCodeIn4Dense(col *Column, c0, c1, c2, c3 uint32, selOut []uint16) []uint16 {
+	return filterDictCodeIn4DenseScalar(col, c0, c1, c2, c3, selOut)
+}
+
+func sumInt64ByDictBitsetDense(codes []uint32, vals []int64, mask []uint64) (sum int64, count int64, overflow bool) {
+	return sumInt64ByDictBitsetDenseScalar(codes, vals, mask)
+}
+
 func analyzeInt64StatsDense(vals []int64) (minV, maxV, deltaMin, deltaMax int64, runs int) {
 	return analyzeInt64StatsDenseScalar(vals)
 }

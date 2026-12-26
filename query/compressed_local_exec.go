@@ -383,33 +383,121 @@ func EvalLocalColumnBlockDictFilterSum(
 		}
 		if len(mask) == 1 {
 			m0 := mask[0]
+			cardU := uint64(card)
 			if vb == nil {
+				var c0, c1, c2, c3, c4, c5, c6, c7 uint64
+				var orCodes uint64
+				i := 0
+				for ; i+8 <= rows; i += 8 {
+					cw := codes[i : i+8 : i+8]
+					u0, u1, u2, u3 := uint64(cw[0]), uint64(cw[1]), uint64(cw[2]), uint64(cw[3])
+					u4, u5, u6, u7 := uint64(cw[4]), uint64(cw[5]), uint64(cw[6]), uint64(cw[7])
+					orCodes |= u0 | u1 | u2 | u3 | u4 | u5 | u6 | u7
+					c0 += (m0 >> (u0 & 63)) & 1
+					c1 += (m0 >> (u1 & 63)) & 1
+					c2 += (m0 >> (u2 & 63)) & 1
+					c3 += (m0 >> (u3 & 63)) & 1
+					c4 += (m0 >> (u4 & 63)) & 1
+					c5 += (m0 >> (u5 & 63)) & 1
+					c6 += (m0 >> (u6 & 63)) & 1
+					c7 += (m0 >> (u7 & 63)) & 1
+				}
+				if orCodes < cardU {
+					count = int64(c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7)
+					for ; i < rows; i++ {
+						c := codes[i]
+						if uint64(c) >= cardU {
+							return 0, false
+						}
+						count += int64((m0 >> uint(c)) & 1)
+					}
+					return count, true
+				}
+				// Exact fallback if orCodes could mask an out-of-range code (e.g. non-pow2 card).
 				for _, c := range codes {
-					if uint64(c) >= uint64(card) {
+					if uint64(c) >= cardU {
 						return 0, false
 					}
-					if (m0 & (uint64(1) << uint(c))) != 0 {
-						count++
-					}
+					count += int64((m0 >> uint(c)) & 1)
 				}
 				return count, true
 			}
-			var s int64
 			vals := vb.Ints[:rows]
-			for r, c := range codes {
-				if uint64(c) >= uint64(card) {
-					return 0, false
+			// Chunk into <=16384-row segments so |sum| <= 16384 * (2^48 - 1) < 2^62
+			// when (mag >> 48) == 0, enabling branchless accumulation at any row count.
+			const chunk = 16384
+			var s int64
+			for start := 0; start < rows; start += chunk {
+				end := start + chunk
+				if end > rows {
+					end = rows
 				}
-				if (m0 & (uint64(1) << uint(c))) == 0 {
+				var s0, s1, s2, s3 int64
+				var c0, c1, c2, c3 uint64
+				var orCodes, mag uint64
+				i := start
+				for ; i+4 <= end; i += 4 {
+					cw := codes[i : i+4 : i+4]
+					vw := vals[i : i+4 : i+4]
+					u0, u1, u2, u3 := uint64(cw[0]), uint64(cw[1]), uint64(cw[2]), uint64(cw[3])
+					v0, v1, v2, v3 := vw[0], vw[1], vw[2], vw[3]
+					orCodes |= u0 | u1 | u2 | u3
+					mag |= uint64(v0^(v0>>63)) | uint64(v1^(v1>>63)) | uint64(v2^(v2>>63)) | uint64(v3^(v3>>63))
+					h0 := (m0 >> (u0 & 63)) & 1
+					h1 := (m0 >> (u1 & 63)) & 1
+					h2 := (m0 >> (u2 & 63)) & 1
+					h3 := (m0 >> (u3 & 63)) & 1
+					s0 += v0 & -int64(h0)
+					s1 += v1 & -int64(h1)
+					s2 += v2 & -int64(h2)
+					s3 += v3 & -int64(h3)
+					c0 += h0
+					c1 += h1
+					c2 += h2
+					c3 += h3
+				}
+				if orCodes < cardU && (mag>>48) == 0 && (uint64(s^(s>>63))>>62) == 0 {
+					chunkSum := s0 + s1 + s2 + s3
+					next := s + chunkSum
+					if ((s ^ next) & (chunkSum ^ next)) < 0 {
+						return 0, false
+					}
+					s = next
+					count += int64(c0 + c1 + c2 + c3)
+					for ; i < end; i++ {
+						c := codes[i]
+						if uint64(c) >= cardU {
+							return 0, false
+						}
+						if (m0 & (uint64(1) << uint(c))) == 0 {
+							continue
+						}
+						v := vals[i]
+						next := s + v
+						if ((s ^ next) & (v ^ next)) < 0 {
+							return 0, false
+						}
+						s = next
+						count++
+					}
 					continue
 				}
-				v := vals[r]
-				next := s + v
-				if ((s ^ next) & (v ^ next)) < 0 {
-					return 0, false
+				for r := start; r < end; r++ {
+					c := codes[r]
+					if uint64(c) >= cardU {
+						return 0, false
+					}
+					if (m0 & (uint64(1) << uint(c))) == 0 {
+						continue
+					}
+					v := vals[r]
+					next := s + v
+					if ((s ^ next) & (v ^ next)) < 0 {
+						return 0, false
+					}
+					s = next
+					count++
 				}
-				s = next
-				count++
 			}
 			sums[0] = s
 			return count, true

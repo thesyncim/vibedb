@@ -264,11 +264,18 @@ func (c *CompiledFSSTLike) matchRowContains(col *CDEFSSTColumn, enc []byte) (boo
 		if uint16(code) >= sc {
 			return false, ErrCDEInvalidInput
 		}
-		if (c.symInstantMatch[code>>6] & (uint64(1) << (uint(code) & 63))) != 0 {
+		word := code >> 6
+		bit := uint64(1) << (uint(code) & 63)
+		if (c.symInstantMatch[word] & bit) != 0 {
 			return true, nil
 		}
 		if state == 0 {
 			state = int(c.symStartState[code])
+			p++
+			continue
+		}
+		if (c.symHasPatByte[word] & bit) == 0 {
+			state = 0
 			p++
 			continue
 		}
