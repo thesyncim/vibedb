@@ -485,15 +485,7 @@ func (w *chunkStreamWriter) flushChunk() error {
 		}
 		w.repo.stagingChunks[chunkHash]++
 		w.repo.mu.Unlock()
-		w.stagedHashes = append(w.stagedHashes, chunkHash)
-		w.entries = append(w.entries, ChunkRecipeEntry{
-			ChunkHash:   chunkHash,
-			RawBytes:    rawLen,
-			StoredBytes: uint32(meta.storedBytes),
-		})
-		w.reusedChunks++
-		w.savedBytes += uint64(rawLen)
-		w.buf = w.buf[:0]
+		w.recordReusedChunk(chunkHash, rawLen, uint32(meta.storedBytes))
 		return nil
 	}
 	w.repo.mu.Unlock()
@@ -509,15 +501,7 @@ func (w *chunkStreamWriter) flushChunk() error {
 			}
 			w.repo.stagingChunks[chunkHash]++
 			w.repo.mu.Unlock()
-			w.stagedHashes = append(w.stagedHashes, chunkHash)
-			w.entries = append(w.entries, ChunkRecipeEntry{
-				ChunkHash:   chunkHash,
-				RawBytes:    rawLen,
-				StoredBytes: uint32(meta.storedBytes),
-			})
-			w.reusedChunks++
-			w.savedBytes += uint64(rawLen)
-			w.buf = w.buf[:0]
+			w.recordReusedChunk(chunkHash, rawLen, uint32(meta.storedBytes))
 			return nil
 		}
 		w.createdByOpMu.Unlock()
@@ -562,6 +546,18 @@ func (w *chunkStreamWriter) flushChunk() error {
 	}
 	w.buf = w.buf[:0]
 	return nil
+}
+
+func (w *chunkStreamWriter) recordReusedChunk(chunkHash [sha256.Size]byte, rawLen, storedBytes uint32) {
+	w.stagedHashes = append(w.stagedHashes, chunkHash)
+	w.entries = append(w.entries, ChunkRecipeEntry{
+		ChunkHash:   chunkHash,
+		RawBytes:    rawLen,
+		StoredBytes: storedBytes,
+	})
+	w.reusedChunks++
+	w.savedBytes += uint64(rawLen)
+	w.buf = w.buf[:0]
 }
 
 func (r *BackupRepository) writeContentAddressedChunk(

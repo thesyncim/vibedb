@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
@@ -59,7 +58,7 @@ func OpenSourceFileJournal(path string, maxRecords int) (*SourceFileJournal, err
 	if err != nil {
 		return nil, err
 	}
-	lock, err := openSourceJournalRegular(root, "journal.lock", os.O_RDWR|os.O_CREATE, 0o600)
+	lock, err := openRegularWithErr(root, "journal.lock", os.O_RDWR|os.O_CREATE, 0o600, true, ErrSourceControl)
 	if err != nil {
 		_ = root.Close()
 		return nil, err
@@ -138,33 +137,11 @@ func (journal *SourceFileJournal) PublishSourceExport(
 		return err
 	}
 	name := sourceJournalName(operation)
-	temporary := "." + name + ".tmp"
-	file, err := journal.createTemporary(temporary)
-	if err != nil {
+	if err = writeJournalRecordAtomic(journal.root, name, raw, ErrSourceControl, ErrSourceOutcomeUnknown); err != nil {
 		return err
 	}
-	renamed := false
-	defer func() {
-		_ = file.Close()
-		if !renamed {
-			_ = journal.root.Remove(temporary)
-		}
-	}()
-	if err = writeSourceJournalBytes(file, raw); err == nil {
-		err = file.Sync()
-	}
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	if err = journal.root.Rename(temporary, name); err != nil {
-		return err
-	}
-	renamed = true
 	journal.records[operation] = record
-	if err = syncSourceJournalRoot(journal.root); err != nil {
+	if err = syncRoot(journal.root); err != nil {
 		return errors.Join(ErrSourceOutcomeUnknown, err)
 	}
 	return nil
@@ -176,21 +153,6 @@ func validSourceJournalTransition(current, next SourceControlState) bool {
 		// exact replicated abandonment witness and deleting through Repository.
 		current == SourceControlRunning && next == SourceControlReleased ||
 		current == SourceControlComplete && next == SourceControlReleased
-}
-
-func (journal *SourceFileJournal) createTemporary(name string) (*os.File, error) {
-	file, err := journal.root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-	if !errors.Is(err, os.ErrExist) {
-		return file, err
-	}
-	info, statErr := journal.root.Lstat(name)
-	if statErr != nil || !info.Mode().IsRegular() {
-		return nil, errors.Join(ErrSourceControl, statErr)
-	}
-	if removeErr := journal.root.Remove(name); removeErr != nil {
-		return nil, errors.Join(ErrSourceOutcomeUnknown, err, removeErr)
-	}
-	return journal.root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 }
 
 func (journal *SourceFileJournal) Close() error {
@@ -233,7 +195,7 @@ func (journal *SourceFileJournal) recover() error {
 		if !ok || entry.Type()&fs.ModeType != 0 || len(journal.records) == journal.maxRecords {
 			return ErrSourceControl
 		}
-		file, openErr := openSourceJournalRegular(journal.root, name, os.O_RDONLY, 0)
+		file, openErr := openRegularWithErr(journal.root, name, os.O_RDONLY, 0, true, ErrSourceControl)
 		if openErr != nil {
 			return openErr
 		}
@@ -260,7 +222,7 @@ func (journal *SourceFileJournal) recover() error {
 		journal.records[operation] = record
 	}
 	if removedTemporary {
-		return syncSourceJournalRoot(journal.root)
+		return syncRoot(journal.root)
 	}
 	return nil
 }
@@ -332,19 +294,11 @@ func openSourceJournalRecord(raw []byte) (SourceControlRecord, error) {
 }
 
 func sourceJournalName(operation [32]byte) string {
-	var encoded [64]byte
-	hex.Encode(encoded[:], operation[:])
-	return "s-" + string(encoded[:])
+	return journalRecordName('s', operation)
 }
 
 func openSourceJournalName(name string) ([32]byte, bool) {
-	var operation [32]byte
-	if len(name) != 66 || name[:2] != "s-" {
-		return operation, false
-	}
-	n, err := hex.Decode(operation[:], []byte(name[2:]))
-	return operation, err == nil && n == len(operation) && operation != ([32]byte{}) &&
-		sourceJournalName(operation) == name
+	return openJournalRecordName('s', name)
 }
 
 func openSourceJournalTemporaryName(name string) ([32]byte, bool) {
@@ -352,52 +306,6 @@ func openSourceJournalTemporaryName(name string) ([32]byte, bool) {
 		return [32]byte{}, false
 	}
 	return openSourceJournalName(name[1:67])
-}
-
-func openSourceJournalRegular(root *os.Root, name string, flags int, mode os.FileMode) (*os.File, error) {
-	before, beforeErr := root.Lstat(name)
-	if beforeErr != nil && !errors.Is(beforeErr, os.ErrNotExist) {
-		return nil, beforeErr
-	}
-	if beforeErr == nil && !before.Mode().IsRegular() {
-		return nil, ErrSourceControl
-	}
-	file, err := root.OpenFile(name, flags, mode)
-	if err != nil {
-		return nil, err
-	}
-	after, afterErr := root.Lstat(name)
-	opened, statErr := file.Stat()
-	if afterErr != nil || statErr != nil || !after.Mode().IsRegular() || !opened.Mode().IsRegular() ||
-		!os.SameFile(after, opened) || beforeErr == nil && !os.SameFile(before, after) {
-		_ = file.Close()
-		return nil, errors.Join(ErrSourceControl, afterErr, statErr)
-	}
-	return file, nil
-}
-
-func writeSourceJournalBytes(writer io.Writer, raw []byte) error {
-	for len(raw) != 0 {
-		n, err := writer.Write(raw)
-		if n > 0 {
-			raw = raw[n:]
-		}
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-	}
-	return nil
-}
-
-func syncSourceJournalRoot(root *os.Root) error {
-	directory, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	return errors.Join(directory.Sync(), directory.Close())
 }
 
 var _ SourceControlJournal = (*SourceFileJournal)(nil)

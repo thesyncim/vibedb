@@ -241,14 +241,8 @@ func (f *FileStore) Open(ctx context.Context, key string) (io.ReadCloser, Object
 	}, nil
 }
 
-// ListTempFiles returns any orphaned partial upload temporary files (.pitr-tmp-*)
-// under the FileStore root.
-func (f *FileStore) ListTempFiles(ctx context.Context) ([]ObjectInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	var results []ObjectInfo
-	err := filepath.WalkDir(f.root, func(path string, d fs.DirEntry, walkErr error) error {
+func (f *FileStore) walkFiles(ctx context.Context, fn func(path string, d fs.DirEntry) error) error {
+	return filepath.WalkDir(f.root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if errors.Is(walkErr, fs.ErrNotExist) {
 				return nil
@@ -258,7 +252,22 @@ func (f *FileStore) ListTempFiles(ctx context.Context) ([]ObjectInfo, error) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if d.IsDir() || !strings.HasPrefix(d.Name(), fileStoreTempPrefix) {
+		if d.IsDir() {
+			return nil
+		}
+		return fn(path, d)
+	})
+}
+
+// ListTempFiles returns any orphaned partial upload temporary files (.pitr-tmp-*)
+// under the FileStore root.
+func (f *FileStore) ListTempFiles(ctx context.Context) ([]ObjectInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var results []ObjectInfo
+	err := f.walkFiles(ctx, func(path string, d fs.DirEntry) error {
+		if !strings.HasPrefix(d.Name(), fileStoreTempPrefix) {
 			return nil
 		}
 		rel, err := filepath.Rel(f.root, path)
@@ -385,19 +394,7 @@ func (f *FileStore) List(ctx context.Context, prefix string) ([]ObjectInfo, erro
 	}
 
 	var results []ObjectInfo
-	err := filepath.WalkDir(f.root, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if errors.Is(walkErr, fs.ErrNotExist) {
-				return nil
-			}
-			return walkErr
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
+	err := f.walkFiles(ctx, func(path string, d fs.DirEntry) error {
 		if strings.HasPrefix(d.Name(), fileStoreTempPrefix) {
 			return nil
 		}
@@ -454,17 +451,8 @@ func (f *FileStore) CleanOrphanTempFiles(ctx context.Context, minAge time.Durati
 	removed := 0
 	var touchedDirs bytemap.Set
 	var touchedDirList []string
-	err := filepath.WalkDir(f.root, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if errors.Is(walkErr, fs.ErrNotExist) {
-				return nil
-			}
-			return walkErr
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if d.IsDir() || !strings.HasPrefix(d.Name(), fileStoreTempPrefix) {
+	err := f.walkFiles(ctx, func(path string, d fs.DirEntry) error {
+		if !strings.HasPrefix(d.Name(), fileStoreTempPrefix) {
 			return nil
 		}
 		if f.isActiveTemp(path) {

@@ -297,35 +297,35 @@ func consistentSidecarName(certDigest [sha256.Size]byte) string {
 // budget is reserved upfront and consistent-<hex>.cert is written and fsynced
 // BEFORE c-<hex> is renamed into place, so quota exhaustion or a crash before
 // the certificate commit point never leaves an un-sidecared consistent backup.
-func (r *BackupRepository) CollectConsistentLive(
+func (r *BackupRepository) prepareConsistentLiveSources(
 	ctx context.Context,
 	operation [sha256.Size]byte,
 	authority CatalogCut,
 	snapshotTimestamp hlc.Timestamp,
 	sources []ConsistentArtifactSource,
 	certify CertifyCuts,
-) (ConsistentCertificate, error) {
+) (hlc.Timestamp, []hlc.Timestamp, []LiveArtifactSource, ConsistentCertificate, bool, error) {
 	if r == nil || ctx == nil || certify == nil || operation == ([sha256.Size]byte{}) ||
 		len(sources) == 0 || len(sources) != len(authority.Groups) || len(sources) > AbsoluteMaxGroupCuts {
-		return ConsistentCertificate{}, ErrCatalogCut
+		return hlc.Timestamp{}, nil, nil, ConsistentCertificate{}, false, ErrCatalogCut
 	}
 	if !validHLC(snapshotTimestamp, true) {
-		return ConsistentCertificate{}, ErrConsistentTimestamp
+		return hlc.Timestamp{}, nil, nil, ConsistentCertificate{}, false, ErrConsistentTimestamp
 	}
 	explicitTimestamp := !snapshotTimestamp.IsEmpty()
 	if existing, found, err := r.findPublishedConsistent(operation, authority, snapshotTimestamp, explicitTimestamp); err != nil {
-		return ConsistentCertificate{}, err
+		return hlc.Timestamp{}, nil, nil, ConsistentCertificate{}, false, err
 	} else if found {
-		return existing, nil
+		return hlc.Timestamp{}, nil, nil, existing, true, nil
 	}
 	for i, src := range sources {
 		if src.Exporter == nil || src.SourceMember == 0 || src.Group != authority.Groups[i] {
-			return ConsistentCertificate{}, ErrCatalogCut
+			return hlc.Timestamp{}, nil, nil, ConsistentCertificate{}, false, ErrCatalogCut
 		}
 	}
 	snapshotTimestamp, err := resolveConsistentTimestamp(ctx, sources, snapshotTimestamp)
 	if err != nil {
-		return ConsistentCertificate{}, err
+		return hlc.Timestamp{}, nil, nil, ConsistentCertificate{}, false, err
 	}
 	groupTimestamps := make([]hlc.Timestamp, len(sources))
 	liveSources := make([]LiveArtifactSource, len(sources))
@@ -348,12 +348,29 @@ func (r *BackupRepository) CollectConsistentLive(
 					return GroupCut{}, fmt.Errorf("%w: group %d cut=%v snap=%v want=%v",
 						ErrConsistentTimestamp, idx, ccut.CutTimestamp, ccut.SnapshotTimestamp, snapshotTimestamp)
 				}
-				// Disjoint index per worker; collectLiveInternal synchronizes
-				// all workers via wg.Wait() before reading groupTimestamps.
+				// Disjoint index per worker; caller synchronizes all workers via
+				// wg.Wait() before reading groupTimestamps.
 				groupTimestamps[idx] = ccut.CutTimestamp
 				return ccut.Cut, nil
 			}},
 		}
+	}
+	return snapshotTimestamp, groupTimestamps, liveSources, ConsistentCertificate{}, false, nil
+}
+
+func (r *BackupRepository) CollectConsistentLive(
+	ctx context.Context,
+	operation [sha256.Size]byte,
+	authority CatalogCut,
+	snapshotTimestamp hlc.Timestamp,
+	sources []ConsistentArtifactSource,
+	certify CertifyCuts,
+) (ConsistentCertificate, error) {
+	explicitTimestamp := !snapshotTimestamp.IsEmpty()
+	snapshotTimestamp, groupTimestamps, liveSources, existing, found, err :=
+		r.prepareConsistentLiveSources(ctx, operation, authority, snapshotTimestamp, sources, certify)
+	if err != nil || found {
+		return existing, err
 	}
 	var committedCC ConsistentCertificate
 	opts := liveCollectCommitOptions{
@@ -554,55 +571,11 @@ func (r *BackupRepository) CollectConsistentIncrementalLive(
 	certify CertifyCuts,
 	opts BackupPublishOptions,
 ) (ConsistentCertificate, error) {
-	if r == nil || ctx == nil || certify == nil || operation == ([sha256.Size]byte{}) ||
-		len(sources) == 0 || len(sources) != len(authority.Groups) || len(sources) > AbsoluteMaxGroupCuts {
-		return ConsistentCertificate{}, ErrCatalogCut
-	}
-	if !validHLC(snapshotTimestamp, true) {
-		return ConsistentCertificate{}, ErrConsistentTimestamp
-	}
 	explicitTimestamp := !snapshotTimestamp.IsEmpty()
-	if existing, found, err := r.findPublishedConsistent(operation, authority, snapshotTimestamp, explicitTimestamp); err != nil {
-		return ConsistentCertificate{}, err
-	} else if found {
-		return existing, nil
-	}
-	for i, src := range sources {
-		if src.Exporter == nil || src.SourceMember == 0 || src.Group != authority.Groups[i] {
-			return ConsistentCertificate{}, ErrCatalogCut
-		}
-	}
-	snapshotTimestamp, err := resolveConsistentTimestamp(ctx, sources, snapshotTimestamp)
-	if err != nil {
-		return ConsistentCertificate{}, err
-	}
-	groupTimestamps := make([]hlc.Timestamp, len(sources))
-	liveSources := make([]LiveArtifactSource, len(sources))
-	for i, src := range sources {
-		idx := i
-		exporter := src.Exporter
-		liveSources[i] = LiveArtifactSource{
-			Group:        src.Group,
-			SourceMember: src.SourceMember,
-			Exporter: liveConsistentAdapter{fn: func(ctx context.Context, req LiveRequest, dst io.Writer) (GroupCut, error) {
-				ccut, err := exporter.ExportAt(ctx, ConsistentLiveRequest{
-					LiveRequest:       req,
-					SnapshotTimestamp: snapshotTimestamp,
-				}, dst)
-				if err != nil {
-					return GroupCut{}, err
-				}
-				if ccut.SnapshotTimestamp != snapshotTimestamp ||
-					ccut.CutTimestamp == (hlc.Timestamp{}) || ccut.CutTimestamp.Less(snapshotTimestamp) {
-					return GroupCut{}, fmt.Errorf("%w: group %d cut=%v snap=%v want=%v",
-						ErrConsistentTimestamp, idx, ccut.CutTimestamp, ccut.SnapshotTimestamp, snapshotTimestamp)
-				}
-				// Disjoint index per group; CollectIncrementalLive joins all
-				// workers via wg.Wait() before reading groupTimestamps.
-				groupTimestamps[idx] = ccut.CutTimestamp
-				return ccut.Cut, nil
-			}},
-		}
+	snapshotTimestamp, groupTimestamps, liveSources, existing, found, err :=
+		r.prepareConsistentLiveSources(ctx, operation, authority, snapshotTimestamp, sources, certify)
+	if err != nil || found {
+		return existing, err
 	}
 	cert, err := r.CollectIncrementalLive(ctx, operation, authority, liveSources, certify, opts)
 	if err != nil {

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"hash"
 	"io"
-	"sort"
 	"strings"
 	"time"
 
@@ -145,15 +144,7 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 		}
 		manifests = append(manifests, loadedManifest{key: obj.Key, manifest: m})
 	}
-	sort.Slice(manifests, func(i, j int) bool {
-		if manifests[i].manifest.BaseLSN != manifests[j].manifest.BaseLSN {
-			return manifests[i].manifest.BaseLSN < manifests[j].manifest.BaseLSN
-		}
-		if manifests[i].manifest.TimestampUnixNano != manifests[j].manifest.TimestampUnixNano {
-			return manifests[i].manifest.TimestampUnixNano < manifests[j].manifest.TimestampUnixNano
-		}
-		return manifests[i].manifest.BackupID < manifests[j].manifest.BackupID
-	})
+	sortManifests(manifests)
 
 	// 2. Verify incremental parent-chain closure across all valid manifests.
 	idx := manifestIndex{manifests: manifests}
@@ -232,19 +223,7 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 			verifiedBlobs = append(verifiedBlobs, info)
 			backupBytes += art.SizeBytes
 		}
-		report.Backups = append(report.Backups, BackupSummary{
-			BackupID:          m.manifest.BackupID,
-			BaseLSN:           m.manifest.BaseLSN,
-			TimestampUnixNano: m.manifest.TimestampUnixNano,
-			BaseBackupID:      m.manifest.BaseBackupID,
-			ParentBackupID:    m.manifest.ParentBackupID,
-			ChainDepth:        m.manifest.ChainDepth,
-			ReusedChunkCount:  m.manifest.ReusedChunkCount,
-			NewChunkCount:     m.manifest.NewChunkCount,
-			SavedBytes:        m.manifest.SavedBytes,
-			ArtifactCount:     len(m.manifest.Artifacts),
-			TotalBytes:        backupBytes,
-		})
+		report.Backups = append(report.Backups, newBackupSummary(m.manifest, backupBytes))
 		if m.manifest.BaseLSN > report.LatestLSN {
 			report.LatestLSN = m.manifest.BaseLSN
 		}
@@ -460,19 +439,7 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 			continue
 		}
 
-		report.Segments = append(report.Segments, SegmentSummary{
-			Key:               obj.Key,
-			SegmentID:         hdr.SegmentID,
-			FirstLSN:          hdr.FirstLSN,
-			LastLSN:           hdr.LastLSN,
-			MinTimestamp:      hdr.MinTimestamp,
-			MaxTimestamp:      hdr.MaxTimestamp,
-			RecordCount:       hdr.RecordCount,
-			SizeBytes:         int64(len(raw)),
-			UncompressedBytes: hdr.UncompressedLen,
-			Compression:       compressionName(hdr.Compression),
-			SHA256:            hex.EncodeToString(sum[:]),
-		})
+		report.Segments = append(report.Segments, newSegmentSummary(obj.Key, hdr, sum, int64(len(raw))))
 		report.TotalRecords += uint64(hdr.RecordCount)
 		report.TotalArchiveBytes += int64(len(raw))
 		if report.EarliestLSN == 0 || hdr.FirstLSN < report.EarliestLSN {

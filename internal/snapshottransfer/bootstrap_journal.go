@@ -51,7 +51,7 @@ func OpenBootstrapFileJournal(path string, maxRecords int) (*BootstrapFileJourna
 	if err != nil {
 		return nil, err
 	}
-	lock, err := openBootstrapJournalRegular(root, "journal.lock", os.O_RDWR|os.O_CREATE, 0o600)
+	lock, err := openRegularWithErr(root, "journal.lock", os.O_RDWR|os.O_CREATE, 0o600, true, ErrBootstrapControl)
 	if err != nil {
 		_ = root.Close()
 		return nil, err
@@ -129,39 +129,11 @@ func (journal *BootstrapFileJournal) PublishBootstrap(
 		return err
 	}
 	name := bootstrapJournalRecordName(operation)
-	temporary := "." + name + ".tmp"
-	file, err := journal.root.OpenFile(temporary, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-	if errors.Is(err, os.ErrExist) {
-		if removeErr := journal.root.Remove(temporary); removeErr != nil {
-			return errors.Join(ErrBootstrapOutcomeUnknown, err, removeErr)
-		}
-		file, err = journal.root.OpenFile(temporary, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-	}
-	if err != nil {
+	if err = writeJournalRecordAtomic(journal.root, name, encoded, ErrBootstrapControl, ErrBootstrapOutcomeUnknown); err != nil {
 		return err
 	}
-	renamed := false
-	defer func() {
-		_ = file.Close()
-		if !renamed {
-			_ = journal.root.Remove(temporary)
-		}
-	}()
-	if err = writeBootstrapJournalBytes(file, encoded); err == nil {
-		err = file.Sync()
-	}
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	if err = journal.root.Rename(temporary, name); err != nil {
-		return err
-	}
-	renamed = true
 	journal.records[operation] = record
-	if err = syncBootstrapJournalRoot(journal.root); err != nil {
+	if err = syncRoot(journal.root); err != nil {
 		return errors.Join(ErrBootstrapOutcomeUnknown, err)
 	}
 	return nil
@@ -206,7 +178,7 @@ func (journal *BootstrapFileJournal) recover() error {
 		if !ok || entry.Type()&fs.ModeType != 0 || len(journal.records) == journal.maxRecords {
 			return ErrBootstrapControl
 		}
-		file, err := openBootstrapJournalRegular(journal.root, name, os.O_RDONLY, 0)
+		file, err := openRegularWithErr(journal.root, name, os.O_RDONLY, 0, true, ErrBootstrapControl)
 		if err != nil {
 			return err
 		}
@@ -235,18 +207,68 @@ func (journal *BootstrapFileJournal) recover() error {
 }
 
 func bootstrapJournalRecordName(operation [32]byte) string {
-	var encoded [64]byte
-	hex.Encode(encoded[:], operation[:])
-	return "b-" + string(encoded[:])
+	return journalRecordName('b', operation)
 }
 
 func openBootstrapJournalRecordName(name string) ([32]byte, bool) {
+	return openJournalRecordName('b', name)
+}
+
+func journalRecordName(prefix byte, operation [32]byte) string {
+	var encoded [66]byte
+	encoded[0] = prefix
+	encoded[1] = '-'
+	hex.Encode(encoded[2:], operation[:])
+	return string(encoded[:])
+}
+
+func openJournalRecordName(prefix byte, name string) ([32]byte, bool) {
 	var operation [32]byte
-	if len(name) != 66 || name[0] != 'b' || name[1] != '-' {
+	if len(name) != 66 || name[0] != prefix || name[1] != '-' {
 		return operation, false
 	}
 	decoded, err := hex.Decode(operation[:], []byte(name[2:]))
-	return operation, err == nil && decoded == len(operation) && operation != ([32]byte{})
+	return operation, err == nil && decoded == len(operation) && operation != ([32]byte{}) &&
+		journalRecordName(prefix, operation) == name
+}
+
+func writeJournalRecordAtomic(root *os.Root, name string, raw []byte, invalidErr, outcomeErr error) error {
+	temporary := "." + name + ".tmp"
+	file, err := root.OpenFile(temporary, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		info, statErr := root.Lstat(temporary)
+		if statErr != nil || !info.Mode().IsRegular() {
+			return errors.Join(invalidErr, statErr)
+		}
+		if removeErr := root.Remove(temporary); removeErr != nil {
+			return errors.Join(outcomeErr, err, removeErr)
+		}
+		file, err = root.OpenFile(temporary, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	}
+	if err != nil {
+		return err
+	}
+	renamed := false
+	defer func() {
+		_ = file.Close()
+		if !renamed {
+			_ = root.Remove(temporary)
+		}
+	}()
+	if err = writeFull(file, raw); err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err = root.Rename(temporary, name); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
 
 func appendBootstrapJournalRecord(dst []byte, record BootstrapRecord) ([]byte, error) {
@@ -320,58 +342,6 @@ func openBootstrapJournalRecord(raw []byte) (BootstrapRecord, error) {
 		return BootstrapRecord{}, ErrBootstrapControl
 	}
 	return record, nil
-}
-
-func writeBootstrapJournalBytes(writer io.Writer, raw []byte) error {
-	for len(raw) != 0 {
-		written, err := writer.Write(raw)
-		if written > 0 {
-			raw = raw[written:]
-		}
-		if err != nil {
-			return err
-		}
-		if written == 0 {
-			return io.ErrShortWrite
-		}
-	}
-	return nil
-}
-
-func openBootstrapJournalRegular(
-	root *os.Root,
-	name string,
-	flags int,
-	mode os.FileMode,
-) (*os.File, error) {
-	before, beforeErr := root.Lstat(name)
-	if beforeErr != nil && !errors.Is(beforeErr, os.ErrNotExist) {
-		return nil, beforeErr
-	}
-	if beforeErr == nil && !before.Mode().IsRegular() {
-		return nil, ErrBootstrapControl
-	}
-	file, err := root.OpenFile(name, flags, mode)
-	if err != nil {
-		return nil, err
-	}
-	after, afterErr := root.Lstat(name)
-	opened, statErr := file.Stat()
-	if afterErr != nil || statErr != nil || !after.Mode().IsRegular() ||
-		!opened.Mode().IsRegular() || !os.SameFile(after, opened) ||
-		beforeErr == nil && !os.SameFile(before, after) {
-		_ = file.Close()
-		return nil, errors.Join(ErrBootstrapControl, afterErr, statErr)
-	}
-	return file, nil
-}
-
-func syncBootstrapJournalRoot(root *os.Root) error {
-	directory, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	return errors.Join(directory.Sync(), directory.Close())
 }
 
 var _ BootstrapJournal = (*BootstrapFileJournal)(nil)
