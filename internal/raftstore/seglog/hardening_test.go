@@ -440,3 +440,119 @@ func TestConcurrentReclaimMaintenancePersistAndRotateRace(t *testing.T) {
 		t.Fatalf("expected live prefix reclamation to advance AnchorID, got 0")
 	}
 }
+
+func TestReclaimQueueClearPublishFailurePoisonsEngine(t *testing.T) {
+	oldHook, oldMin, oldMax := reclaimPublishHook, reclaimMinSegments, reclaimMaxSegments
+	reclaimMinSegments, reclaimMaxSegments = 2, 4
+	t.Cleanup(func() { reclaimPublishHook, reclaimMinSegments, reclaimMaxSegments = oldHook, oldMin, oldMax })
+
+	dir := t.TempDir()
+	e, _, _ := newReclaimableEngine(t, dir)
+	defer e.Close()
+
+	var once sync.Once
+	reclaimPublishHook = func(phase reclaimPublishPhase) error {
+		if phase == reclaimQueueClearFirst {
+			once.Do(func() {
+				e.metaMu.Lock()
+				_ = e.log.metadata.file.Close()
+				e.metaMu.Unlock()
+			})
+		}
+		return nil
+	}
+
+	err := e.ReclaimDeadPrefix()
+	if err == nil {
+		t.Fatal("expected ReclaimDeadPrefix to fail when metadata clearB write fails")
+	}
+	if !errors.Is(e.FatalError(), ErrPoisoned) {
+		t.Fatalf("FatalError()=%v, want ErrPoisoned after ambiguous clearB publish failure", e.FatalError())
+	}
+	if perr := e.PersistWave(Wave{ID: waveID(99), Batches: []ReadyBatch{{GroupID: 1, Entries: []Entry{{Index: 3, Term: 1}}}}}); !errors.Is(perr, ErrPoisoned) {
+		t.Fatalf("PersistWave after poisoned clearB=%v, want ErrPoisoned", perr)
+	}
+}
+
+func TestResumeReclaimRuntimePublishFailurePoisonsEngine(t *testing.T) {
+	oldHook, oldMin, oldMax := reclaimPublishHook, reclaimMinSegments, reclaimMaxSegments
+	reclaimMinSegments, reclaimMaxSegments = 2, 4
+	t.Cleanup(func() { reclaimPublishHook, reclaimMinSegments, reclaimMaxSegments = oldHook, oldMin, oldMax })
+
+	dir := t.TempDir()
+	e, _, _ := newReclaimableEngine(t, dir)
+	defer e.Close()
+
+	stopAtPrepared := errors.New("stop at prepared")
+	reclaimPublishHook = func(phase reclaimPublishPhase) error {
+		if phase == reclaimPreparedPublished {
+			return stopAtPrepared
+		}
+		if phase == reclaimCheckpointBPublished {
+			e.metaMu.Lock()
+			_ = e.log.metadata.file.Close()
+			e.metaMu.Unlock()
+		}
+		return nil
+	}
+
+	if err := e.ReclaimDeadPrefix(); !errors.Is(err, stopAtPrepared) {
+		t.Fatalf("first ReclaimDeadPrefix=%v, want %v", err, stopAtPrepared)
+	}
+	if e.FatalError() != nil {
+		t.Fatalf("unexpected poison after hook stop: %v", e.FatalError())
+	}
+
+	err := e.ReclaimDeadPrefix()
+	if err == nil {
+		t.Fatal("expected runtime resumeReclaim to fail when metadata publish fails")
+	}
+	if !errors.Is(e.FatalError(), ErrPoisoned) {
+		t.Fatalf("FatalError()=%v, want ErrPoisoned after ambiguous resumeReclaim publish failure", e.FatalError())
+	}
+}
+
+func TestCheckpointRetirementPublishFailurePoisonsEngine(t *testing.T) {
+	t.Run("removeTicket", func(t *testing.T) {
+		dir := t.TempDir()
+		e, _, _ := newReclaimableEngine(t, dir)
+		defer e.Close()
+
+		ticket := []retiredCheckpointDescriptor{{ID: fileID{0xde, 0xad, 0xbe, 0xef}, Hash: [32]byte{0x01}}}
+		e.metaMu.Lock()
+		e.log.metadata.slot.RetiredCheckpointCount = 1
+		e.log.metadata.slot.RetiredCheckpoints[0] = ticket[0]
+		_ = e.log.metadata.file.Close()
+		e.metaMu.Unlock()
+
+		if err := e.removeCheckpointRetirementTicket(ticket); err == nil {
+			t.Fatal("expected removeCheckpointRetirementTicket to fail on closed metadata file")
+		}
+		if !errors.Is(e.FatalError(), ErrPoisoned) {
+			t.Fatalf("FatalError()=%v, want ErrPoisoned after ambiguous removeCheckpointRetirementTicket clearA publish failure", e.FatalError())
+		}
+	})
+
+	t.Run("finishHealingClone", func(t *testing.T) {
+		dir := t.TempDir()
+		e, _, _ := newReclaimableEngine(t, dir)
+		defer e.Close()
+
+		ticket := retiredCheckpointDescriptor{ID: fileID{0xde, 0xad, 0xbe, 0xf0}, Hash: [32]byte{0x02}}
+		e.metaMu.Lock()
+		other := e.log.metadata.slotIndex ^ 1
+		e.log.metadata.slot.RetiredCheckpointCount = 1
+		e.log.metadata.slot.RetiredCheckpoints[0] = ticket
+		e.log.metadata.bankHealthy[other] = false
+		e.log.metadata.bankUsable[other] = false
+		_ = e.log.metadata.file.Close()
+		e.metaMu.Unlock()
+
+		if err := e.finishCheckpointRetirements(); err == nil {
+			t.Fatal("expected finishCheckpointRetirements to fail on closed metadata file")
+		}
+		if !errors.Is(e.FatalError(), ErrPoisoned) {
+			t.Fatalf("FatalError()=%v, want ErrPoisoned after ambiguous finishCheckpointRetirements publish failure", e.FatalError())
+		}
+	})
+}

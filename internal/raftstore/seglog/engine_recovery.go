@@ -954,7 +954,9 @@ func (e *Engine) DeepVerify() error {
 
 func verifyWaveFrames(file *os.File, end, segmentID uint64, verifier *Engine) ([]segmentEvent, uint64, error) {
 	off := uint64(segmentHeaderBytes)
-	header := make([]byte, recordHeaderBytes)
+	var headerBuf [recordHeaderBytes]byte
+	header := headerBuf[:]
+	var frameBuf []byte
 	var events []segmentEvent
 	var records uint64
 	for off < end {
@@ -968,7 +970,10 @@ func verifyWaveFrames(file *os.File, end, segmentID uint64, verifier *Engine) ([
 		if err != nil || total > end-off {
 			return nil, 0, ErrCorrupt
 		}
-		frame := make([]byte, total)
+		if uint64(cap(frameBuf)) < total {
+			frameBuf = make([]byte, total)
+		}
+		frame := frameBuf[:total]
 		copy(frame, header)
 		if _, err = file.ReadAt(frame[recordHeaderBytes:], int64(off+recordHeaderBytes)); err != nil {
 			return nil, 0, err

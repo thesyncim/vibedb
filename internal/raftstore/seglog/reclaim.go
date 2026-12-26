@@ -318,6 +318,7 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 		nextSegments = compacted
 	}
 	if err = e.installDurableReclaimState(nextSegments, cut, compactedFences); err != nil {
+		e.poisonEngine(err)
 		return nil, fmt.Errorf("install durable reclaim: %w", err)
 	}
 	e.metaMu.Lock()
@@ -338,6 +339,14 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 	return ticket, nil
 }
 
+func (e *Engine) poisonEngine(err error) {
+	e.metaMu.Lock()
+	if e.log != nil {
+		_ = e.log.poison(err)
+	}
+	e.metaMu.Unlock()
+}
+
 // resumeReclaim completes an authenticated interrupted reclaim before the
 // Engine starts its maintenance worker or can accept a Rotate. PREPARED has
 // only one recovery bank and may not delete; it first creates an independent
@@ -347,7 +356,10 @@ func (e *Engine) resumeReclaim() error {
 	if e == nil || e.log == nil || e.log.metadata == nil {
 		return ErrCorrupt
 	}
+	e.metaMu.RLock()
 	slot := e.log.metadata.slot
+	retained := e.log.state.Segments
+	e.metaMu.RUnlock()
 	if slot.ReclaimPhase == reclaimNone {
 		if slot.RetiredCheckpointCount != 0 {
 			return e.finishCheckpointRetirements()
@@ -355,7 +367,6 @@ func (e *Engine) resumeReclaim() error {
 		return nil
 	}
 	if slot.ReclaimPhase == reclaimPrepared {
-		retained := e.log.state.Segments
 		for len(retained) != 0 && retained[0].ID <= slot.AnchorID {
 			retained = retained[1:]
 		}
@@ -373,15 +384,20 @@ func (e *Engine) resumeReclaim() error {
 		next.ReclaimPhase = reclaimDurable
 		next.PreviousCheckpointID, next.PreviousCheckpointTail, next.PreviousCheckpointHash = next.CheckpointID, next.CheckpointTail, next.CheckpointHash
 		next.CheckpointID, next.CheckpointTail, next.CheckpointHash = [16]byte(checkpointID), next.CatalogTail, checkpointHash
-		if err = e.log.metadata.publish(next, nil); err != nil {
+		e.metadataMu.Lock()
+		published, pubErr := e.publishMetadataLocked(next, nil, func(s metadataSlot) {
+			e.log.state.Generation = s.Generation
+		})
+		e.metadataMu.Unlock()
+		if pubErr != nil {
+			e.poisonEngine(pubErr)
 			cleanupUnpublishedCheckpoint(e.log.dir, checkpoint, checkpointHash, e.authKey)
-			return err
+			return pubErr
 		}
 		if err = runReclaimHook(reclaimDurablePublished); err != nil {
 			return err
 		}
-		e.log.state.Generation = next.Generation
-		slot = e.log.metadata.slot
+		slot = published
 	}
 	if slot.ReclaimPhase != reclaimDurable {
 		return ErrCorrupt
@@ -640,6 +656,7 @@ func (e *Engine) finishRetiredFiles(ticket *reclaimTicket) error {
 	clear(clearA.Retired[:])
 	publishedA, err := e.publishMetadataLocked(clearA, nil, nil)
 	if err != nil {
+		e.poisonEngine(err)
 		e.metadataMu.Unlock()
 		return err
 	}
@@ -652,6 +669,7 @@ func (e *Engine) finishRetiredFiles(ticket *reclaimTicket) error {
 	if _, err := e.publishMetadataLocked(clearB, nil, func(s metadataSlot) {
 		e.log.state.Generation = s.Generation
 	}); err != nil {
+		e.poisonEngine(err)
 		e.metadataMu.Unlock()
 		return err
 	}
@@ -747,6 +765,7 @@ func (e *Engine) finishCheckpointRetirements() error {
 		if _, err := e.publishMetadataLocked(next, nil, func(s metadataSlot) {
 			e.log.state.Generation = s.Generation
 		}); err != nil {
+			e.poisonEngine(err)
 			e.metadataMu.Unlock()
 			return err
 		}
@@ -833,6 +852,7 @@ func (e *Engine) removeCheckpointRetirementTicket(ticket []retiredCheckpointDesc
 	copy(clearA.RetiredCheckpoints[:], remaining[:remainingCount])
 	publishedA, err := e.publishMetadataLocked(clearA, nil, nil)
 	if err != nil {
+		e.poisonEngine(err)
 		return err
 	}
 	clearB := publishedA
@@ -840,6 +860,7 @@ func (e *Engine) removeCheckpointRetirementTicket(ticket []retiredCheckpointDesc
 	if _, err := e.publishMetadataLocked(clearB, nil, func(s metadataSlot) {
 		e.log.state.Generation = s.Generation
 	}); err != nil {
+		e.poisonEngine(err)
 		return err
 	}
 	return nil
