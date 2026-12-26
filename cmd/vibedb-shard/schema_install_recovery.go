@@ -17,12 +17,6 @@ type rf3SchemaWALReader interface {
 	Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error)
 }
 
-func rf3SchemaTransitionGroup(binding replicatedstate.Binding) raftmember.GroupKey {
-	return raftmember.GroupKey{ClusterID: binding.ClusterID, ClusterIncarnation: binding.ClusterIncarnation,
-		TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch, ShardIncarnation: binding.ShardIncarnation,
-		GroupID: binding.GroupID}
-}
-
 // rf3SchemaCommittedTransition finds this operation's schema transition among
 // the applied entries after the staged source cut. It returns the first
 // schema transition's index and exact bytes when that transition belongs to

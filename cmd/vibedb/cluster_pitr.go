@@ -101,44 +101,35 @@ func runClusterPITRStatus(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	if *asJSON {
-		raw, err := vibejson.Marshal(&status)
-		if err != nil {
-			fmt.Fprintf(stderr, "cluster pitr status: encode json: %v\n", err)
-			return 1
+	return writePITRCLIOutput(stdout, stderr, "cluster pitr status", *asJSON, &status, func() {
+		fmt.Fprintf(stdout, "chain_verified=%t continuous=%t gaps=%d backups=%d segments=%d total_records=%d total_bytes=%d lsn_range=%d..%d\n",
+			status.ChainVerified, status.Continuous, len(status.Gaps), status.BackupCount, status.SegmentCount, status.TotalRecords,
+			status.TotalArchiveBytes, status.EarliestLSN, status.LatestLSN)
+		for _, owner := range status.Owners {
+			fmt.Fprintf(stdout, "owner identity=%s\n", owner)
 		}
-		_, _ = stdout.Write(append(raw, '\n'))
-		return 0
-	}
-
-	fmt.Fprintf(stdout, "chain_verified=%t continuous=%t gaps=%d backups=%d segments=%d total_records=%d total_bytes=%d lsn_range=%d..%d\n",
-		status.ChainVerified, status.Continuous, len(status.Gaps), status.BackupCount, status.SegmentCount, status.TotalRecords,
-		status.TotalArchiveBytes, status.EarliestLSN, status.LatestLSN)
-	for _, owner := range status.Owners {
-		fmt.Fprintf(stdout, "owner identity=%s\n", owner)
-	}
-	for _, g := range status.Groups {
-		fmt.Fprintf(stdout, "group name=%s raft_index_range=%d..%d entries=%d\n", g.Group, g.FirstIndex, g.LastIndex, g.Entries)
-	}
-	for _, g := range status.Gaps {
-		fmt.Fprintf(stdout, "gap group=%s missing_raft_indexes=%d..%d lsn=%d recorded=%t timestamp=%s\n",
-			g.Group, g.FromIndex, g.ToIndex, g.LSN, g.Recorded, formatUnixNanoRFC3339(g.TimestampUnixNano))
-	}
-	if status.EarliestTimestamp > 0 || status.LatestTimestamp > 0 {
-		fmt.Fprintf(stdout, "timestamp_range=%s..%s\n",
-			formatUnixNanoRFC3339(status.EarliestTimestamp),
-			formatUnixNanoRFC3339(status.LatestTimestamp))
-	}
-	for _, b := range status.Backups {
-		fmt.Fprintf(stdout, "backup id=%s base_lsn=%d timestamp=%s artifacts=%d bytes=%d\n",
-			b.BackupID, b.BaseLSN, formatUnixNanoRFC3339(b.TimestampUnixNano), b.ArtifactCount, b.TotalBytes)
-	}
-	for _, s := range status.Segments {
-		fmt.Fprintf(stdout, "segment id=%d lsn=%d..%d records=%d compression=%s bytes=%d uncompressed=%d min_ts=%s max_ts=%s sha256=%s\n",
-			s.SegmentID, s.FirstLSN, s.LastLSN, s.RecordCount, s.Compression, s.SizeBytes,
-			s.UncompressedBytes, formatUnixNanoRFC3339(s.MinTimestamp), formatUnixNanoRFC3339(s.MaxTimestamp), s.SHA256)
-	}
-	return 0
+		for _, g := range status.Groups {
+			fmt.Fprintf(stdout, "group name=%s raft_index_range=%d..%d entries=%d\n", g.Group, g.FirstIndex, g.LastIndex, g.Entries)
+		}
+		for _, g := range status.Gaps {
+			fmt.Fprintf(stdout, "gap group=%s missing_raft_indexes=%d..%d lsn=%d recorded=%t timestamp=%s\n",
+				g.Group, g.FromIndex, g.ToIndex, g.LSN, g.Recorded, formatUnixNanoRFC3339(g.TimestampUnixNano))
+		}
+		if status.EarliestTimestamp > 0 || status.LatestTimestamp > 0 {
+			fmt.Fprintf(stdout, "timestamp_range=%s..%s\n",
+				formatUnixNanoRFC3339(status.EarliestTimestamp),
+				formatUnixNanoRFC3339(status.LatestTimestamp))
+		}
+		for _, b := range status.Backups {
+			fmt.Fprintf(stdout, "backup id=%s base_lsn=%d timestamp=%s artifacts=%d bytes=%d\n",
+				b.BackupID, b.BaseLSN, formatUnixNanoRFC3339(b.TimestampUnixNano), b.ArtifactCount, b.TotalBytes)
+		}
+		for _, s := range status.Segments {
+			fmt.Fprintf(stdout, "segment id=%d lsn=%d..%d records=%d compression=%s bytes=%d uncompressed=%d min_ts=%s max_ts=%s sha256=%s\n",
+				s.SegmentID, s.FirstLSN, s.LastLSN, s.RecordCount, s.Compression, s.SizeBytes,
+				s.UncompressedBytes, formatUnixNanoRFC3339(s.MinTimestamp), formatUnixNanoRFC3339(s.MaxTimestamp), s.SHA256)
+		}
+	})
 }
 
 type pitrPruneCLIOutput struct {
@@ -194,19 +185,10 @@ func runClusterPITRPrune(args []string, stdout, stderr io.Writer) int {
 		DeletedSegments: res.DeletedSegments,
 		RetainedBackups: res.RetainedBackups,
 	}
-	if *asJSON {
-		raw, err := vibejson.Marshal(&out)
-		if err != nil {
-			fmt.Fprintf(stderr, "cluster pitr prune: encode json: %v\n", err)
-			return 1
-		}
-		_, _ = stdout.Write(append(raw, '\n'))
-		return 0
-	}
-
-	fmt.Fprintf(stdout, "cutoff_lsn=%d deleted_backups=%d deleted_blobs=%d deleted_segments=%d retained_backups=%d\n",
-		out.CutoffLSN, out.DeletedBackups, out.DeletedBlobs, out.DeletedSegments, out.RetainedBackups)
-	return 0
+	return writePITRCLIOutput(stdout, stderr, "cluster pitr prune", *asJSON, &out, func() {
+		fmt.Fprintf(stdout, "cutoff_lsn=%d deleted_backups=%d deleted_blobs=%d deleted_segments=%d retained_backups=%d\n",
+			out.CutoffLSN, out.DeletedBackups, out.DeletedBlobs, out.DeletedSegments, out.RetainedBackups)
+	})
 }
 
 type pitrExportCLIOutput struct {
@@ -289,21 +271,12 @@ func runClusterPITRExport(args []string, stdout, stderr io.Writer) int {
 		ManifestPath:                     res.ManifestPath,
 		RecordsPath:                      res.RecordsPath,
 	}
-	if *asJSON {
-		raw, err := vibejson.Marshal(&out)
-		if err != nil {
-			fmt.Fprintf(stderr, "cluster pitr export: encode json: %v\n", err)
-			return 1
-		}
-		_, _ = stdout.Write(append(raw, '\n'))
-		return 0
-	}
-
-	fmt.Fprintf(stdout, "exported_through_lsn=%d exported_through_time=%s records=%d base_id=%s base_lsn=%d manifest=%s\n",
-		out.ExportedThroughLSN, formatUnixNanoRFC3339(out.ExportedThroughTimestampUnixNano), out.Records,
-		out.BackupID, out.BaseLSN, out.ManifestPath)
-	fmt.Fprintln(stdout, "note: this is an export of archived Raft log entries; it is not a database and cannot be restored into one")
-	return 0
+	return writePITRCLIOutput(stdout, stderr, "cluster pitr export", *asJSON, &out, func() {
+		fmt.Fprintf(stdout, "exported_through_lsn=%d exported_through_time=%s records=%d base_id=%s base_lsn=%d manifest=%s\n",
+			out.ExportedThroughLSN, formatUnixNanoRFC3339(out.ExportedThroughTimestampUnixNano), out.Records,
+			out.BackupID, out.BaseLSN, out.ManifestPath)
+		fmt.Fprintln(stdout, "note: this is an export of archived Raft log entries; it is not a database and cannot be restored into one")
+	})
 }
 
 type pitrRestoreCLIOutput struct {
@@ -406,19 +379,24 @@ func runClusterPITRRestore(args []string, stdout, stderr io.Writer) int {
 		RestoredDBPath:         res.RestoredDBPath,
 		ReplayedSegmentPath:    res.ReplayedSegmentPath,
 	}
-	if *asJSON {
-		raw, err := vibejson.Marshal(&out)
-		if err != nil {
-			fmt.Fprintf(stderr, "cluster pitr restore: encode json: %v\n", err)
-			return 1
-		}
-		_, _ = stdout.Write(append(raw, '\n'))
+	return writePITRCLIOutput(stdout, stderr, "cluster pitr restore", *asJSON, &out, func() {
+		fmt.Fprintf(stdout, "group=%s applied_count=%d final_index=%d final_lsn=%d final_time=%s restored_keys=%d db=%s manifest=%s\n",
+			out.Group, out.AppliedCount, out.FinalIndex, out.FinalLSN,
+			formatUnixNanoRFC3339(out.FinalTimestampUnixNano), out.RestoredKeys, out.RestoredDBPath, out.ManifestPath)
+	})
+}
+
+func writePITRCLIOutput[T any](stdout, stderr io.Writer, cmd string, asJSON bool, payload *T, printText func()) int {
+	if !asJSON {
+		printText()
 		return 0
 	}
-
-	fmt.Fprintf(stdout, "group=%s applied_count=%d final_index=%d final_lsn=%d final_time=%s restored_keys=%d db=%s manifest=%s\n",
-		out.Group, out.AppliedCount, out.FinalIndex, out.FinalLSN,
-		formatUnixNanoRFC3339(out.FinalTimestampUnixNano), out.RestoredKeys, out.RestoredDBPath, out.ManifestPath)
+	raw, err := vibejson.Marshal(payload)
+	if err != nil {
+		fmt.Fprintf(stderr, "%s: encode json: %v\n", cmd, err)
+		return 1
+	}
+	_, _ = stdout.Write(append(raw, '\n'))
 	return 0
 }
 

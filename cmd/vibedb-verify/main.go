@@ -173,12 +173,7 @@ func runVerifyStore(path string) int {
 		report.RootSlot, report.Generation, report.FileEnd,
 		report.Documents, report.FreeExtents, len(report.Findings), report.UnlistedFindings,
 	)
-	if report.OK() {
-		fmt.Println("result ok")
-		return 0
-	}
-	fmt.Printf("result fail findings=%d\n", len(report.Findings))
-	return 1
+	return printVerifyResult(report.OK(), len(report.Findings))
 }
 
 // txnVerifyFinding is one machine-parseable violation for a database
@@ -316,17 +311,38 @@ func printDatabaseReport(report txnVerifyReport) int {
 		report.TxnLog, report.Decisions, report.Journals, len(report.Members),
 		len(report.Unknown), len(report.Findings),
 	)
-	if report.OK() {
-		fmt.Println("result ok")
-		return 0
-	}
-	fmt.Printf("result fail findings=%d\n", len(report.Findings))
-	return 1
+	return printVerifyResult(report.OK(), len(report.Findings))
 }
 
 // sqlTablesSuffix names the directory that holds a SQL catalog's table
 // stores beside the catalog file.
 const sqlTablesSuffix = ".tables"
+
+func appendMemberVerification(report *txnVerifyReport, name, path string) error {
+	member, err := verifyFile(path)
+	if err != nil {
+		return err
+	}
+	member.Findings = append(member.Findings, journalPairingFindings(path)...)
+	report.Members = append(report.Members, memberVerifyReport{Table: name, File: filepath.Base(path), Report: member})
+	for _, finding := range member.Findings {
+		report.Findings = append(report.Findings, txnVerifyFinding{
+			Member: name, Kind: finding.Kind, Offset: int64(finding.Offset),
+			Logical: finding.LogicalID, Detail: finding.Detail,
+		})
+	}
+	return nil
+}
+
+func dirEntryType(entry os.DirEntry) string {
+	if entry.IsDir() {
+		return "directory"
+	}
+	if !entry.Type().IsRegular() {
+		return "other"
+	}
+	return "file"
+}
 
 // runVerifySQLCatalog verifies every table store a SQL catalog names, each
 // with its recovery journal, reports a cataloged table whose store is
@@ -355,18 +371,9 @@ func runVerifySQLCatalog(catalog string) int {
 			})
 			continue
 		}
-		member, err := verifyFile(path)
-		if err != nil {
+		if err := appendMemberVerification(&report, name, path); err != nil {
 			fmt.Fprintf(os.Stderr, "error verify=%q: %v\n", path, err)
 			return 1
-		}
-		member.Findings = append(member.Findings, journalPairingFindings(path)...)
-		report.Members = append(report.Members, memberVerifyReport{Table: name, File: base, Report: member})
-		for _, finding := range member.Findings {
-			report.Findings = append(report.Findings, txnVerifyFinding{
-				Member: name, Kind: finding.Kind, Offset: int64(finding.Offset),
-				Logical: finding.LogicalID, Detail: finding.Detail,
-			})
 		}
 	}
 	entries, err := os.ReadDir(catalog + sqlTablesSuffix)
@@ -381,13 +388,7 @@ func runVerifySQLCatalog(catalog string) int {
 			}
 			continue
 		}
-		kind := "file"
-		if entry.IsDir() {
-			kind = "directory"
-		} else if !entry.Type().IsRegular() {
-			kind = "other"
-		}
-		report.Unknown = append(report.Unknown, unknownEntry{Name: entry.Name(), Type: kind})
+		report.Unknown = append(report.Unknown, unknownEntry{Name: entry.Name(), Type: dirEntryType(entry)})
 	}
 	return printDatabaseReport(report)
 }
@@ -411,17 +412,8 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 		}
 		path := filepath.Join(dir, base)
 		if name, ok := tablename.Decode(base); ok {
-			member, err := verifyFile(path)
-			if err != nil {
+			if err := appendMemberVerification(&report, name, path); err != nil {
 				return report, err
-			}
-			member.Findings = append(member.Findings, journalPairingFindings(path)...)
-			report.Members = append(report.Members, memberVerifyReport{Table: name, File: base, Report: member})
-			for _, finding := range member.Findings {
-				report.Findings = append(report.Findings, txnVerifyFinding{
-					Member: name, Kind: finding.Kind, Offset: int64(finding.Offset),
-					Logical: finding.LogicalID, Detail: finding.Detail,
-				})
 			}
 			id, err := readPrimaryIdentity(path)
 			if err != nil {
@@ -449,11 +441,7 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 			continue
 		}
 		if base != txnMarkerFilename {
-			kind := "file"
-			if !entry.Type().IsRegular() {
-				kind = "other"
-			}
-			report.Unknown = append(report.Unknown, unknownEntry{Name: base, Type: kind})
+			report.Unknown = append(report.Unknown, unknownEntry{Name: base, Type: dirEntryType(entry)})
 		}
 	}
 	// A clean close leaves no orphan journal: database open removes them. A

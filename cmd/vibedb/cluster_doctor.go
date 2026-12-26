@@ -1666,12 +1666,6 @@ func findClosingLabelBrace(line string, start int) int {
 	return -1
 }
 
-func parsePrometheusLabels(raw string) promLabels {
-	var labels promLabels
-	appendPrometheusLabels(&labels, raw)
-	return labels
-}
-
 func appendPrometheusLabels(labels *promLabels, raw string) {
 	var valStack [64]byte
 	valBuf := valStack[:0]

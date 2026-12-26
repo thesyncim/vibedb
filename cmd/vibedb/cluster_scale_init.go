@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	cryptorand "crypto/rand"
@@ -14,7 +13,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -293,9 +291,11 @@ func runClusterInitNode(arguments []string) int {
 	if rootsPath == "" {
 		rootsPath = caCert
 	}
-	for label, p := range map[string]string{"--root": nodeRoot, "--out-dir": outDir, "--policy": policyPath, "--roots": rootsPath} {
-		if err := validateScaleAbsPath(p); err != nil {
-			return usageError(os.Stderr, "cluster init-node", "%s: %v", label, err)
+	for _, check := range []struct{ label, path string }{
+		{"--root", nodeRoot}, {"--out-dir", outDir}, {"--policy", policyPath}, {"--roots", rootsPath},
+	} {
+		if err := validateScaleAbsPath(check.path); err != nil {
+			return usageError(os.Stderr, "cluster init-node", "%s: %v", check.label, err)
 		}
 	}
 	if filepath.Clean(nodeRoot) == filepath.Clean(outDir) {
@@ -560,90 +560,30 @@ func mintScaleLeafCertificate(
 	oid asn1.ObjectIdentifier,
 	validity time.Duration,
 ) (replication.Digest, error) {
-	caCertPEM, err := os.ReadFile(caCertPath)
-	if err != nil || len(caCertPEM) == 0 || len(caCertPEM) > 1<<20 {
-		return replication.Digest{}, fmt.Errorf("read ca-cert: %w", err)
-	}
-	caBlock, rest := pem.Decode(caCertPEM)
-	if caBlock == nil || caBlock.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
-		return replication.Digest{}, errors.New("ca-cert must contain exactly one PEM CERTIFICATE block")
-	}
-	caCert, err := x509.ParseCertificate(caBlock.Bytes)
-	if err != nil || !caCert.IsCA || !caCert.BasicConstraintsValid {
-		return replication.Digest{}, errors.New("ca-cert is not a valid CA certificate")
-	}
-	caKeyPEM, err := os.ReadFile(caKeyPath)
-	if err != nil || len(caKeyPEM) == 0 || len(caKeyPEM) > 1<<20 {
-		return replication.Digest{}, fmt.Errorf("read ca-key: %w", err)
-	}
-	keyBlock, keyRest := pem.Decode(caKeyPEM)
-	if keyBlock == nil || len(bytes.TrimSpace(keyRest)) != 0 {
-		return replication.Digest{}, errors.New("ca-key must contain exactly one PEM key block")
-	}
-	caKey, err := x509.ParseECPrivateKey(keyBlock.Bytes)
+	caCert, caBlockDER, caKey, err := loadClusterCA(caCertPath, caKeyPath)
 	if err != nil {
-		parsed, parseErr := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
-		if parseErr != nil {
-			return replication.Digest{}, fmt.Errorf("parse ca-key: %w", parseErr)
-		}
-		var ok bool
-		caKey, ok = parsed.(*ecdsa.PrivateKey)
-		if !ok {
-			return replication.Digest{}, errors.New("ca-key must be an ECDSA private key")
-		}
+		return replication.Digest{}, err
 	}
-	caPub, ok := caCert.PublicKey.(*ecdsa.PublicKey)
-	if !ok || !caKey.PublicKey.Equal(caPub) {
-		return replication.Digest{}, errors.New("ca-key does not match ca-cert public key")
-	}
-
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
 	if err != nil {
 		return replication.Digest{}, err
 	}
-	serialLimit := new(big.Int).Lsh(big.NewInt(1), 120)
-	serial, err := cryptorand.Int(cryptorand.Reader, serialLimit)
-	if err != nil {
-		return replication.Digest{}, err
-	}
-	serial.Add(serial, big.NewInt(2))
-	ext, err := rafttransport.PeerIdentityExtension(oid, rafttransport.PeerIdentity{TrustDomain: domain, Node: node})
-	if err != nil {
-		return replication.Digest{}, err
-	}
-	now := time.Now().UTC()
-	tmpl := &x509.Certificate{
-		SerialNumber:    serial,
-		Subject:         pkix.Name{CommonName: commonName},
-		NotBefore:       now.Add(-time.Minute),
-		NotAfter:        now.Add(validity),
-		KeyUsage:        x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
-		ExtraExtensions: []pkix.Extension{ext},
-	}
-	leafDER, err := x509.CreateCertificate(cryptorand.Reader, tmpl, caCert, &leafKey.PublicKey, caKey)
-	if err != nil {
-		return replication.Digest{}, err
-	}
-	leafPEM := append(
-		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
-		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caBlock.Bytes})...,
-	)
-	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
+	leafPEM, keyPEM, spki, err := signClusterLeafCert(caCert, caBlockDER, caKey, leafKey, leafCertSpec{
+		subject:  pkix.Name{CommonName: commonName},
+		oid:      oid,
+		identity: rafttransport.PeerIdentity{TrustDomain: domain, Node: node},
+		validity: validity,
+	})
 	if err != nil {
 		return replication.Digest{}, err
 	}
 	if err := writeDevExclusive(certOutPath, leafPEM); err != nil {
 		return replication.Digest{}, err
 	}
-	if err := writeDevExclusive(keyOutPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER})); err != nil {
+	if err := writeDevExclusive(keyOutPath, keyPEM); err != nil {
 		return replication.Digest{}, err
 	}
-	pubDER, err := x509.MarshalPKIXPublicKey(&leafKey.PublicKey)
-	if err != nil {
-		return replication.Digest{}, err
-	}
-	return replication.Digest(sha256.Sum256(pubDER)), nil
+	return spki, nil
 }
 
 func parseScaleGatewaySeeds(items []string) ([]nodecontrol.BootstrapGatewaySeed, error) {
@@ -707,13 +647,5 @@ func addScalePolicyPrincipal(policyPath string, node rafttransport.NodeID, capab
 	if _, err := serviceauthz.Load(updated); err != nil {
 		return err
 	}
-	tmp := policyPath + ".tmp"
-	if err := os.WriteFile(tmp, updated, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, policyPath); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return writeAtomicSynced(policyPath, updated, 0o600)
 }

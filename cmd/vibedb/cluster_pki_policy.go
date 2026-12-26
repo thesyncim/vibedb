@@ -109,41 +109,9 @@ func rotateLeafCertificate(
 		return replication.Digest{}, rafttransport.PeerIdentity{}, fmt.Errorf("extract VibeDB identity from existing cert: %w", err)
 	}
 
-	caCertPEM, err := os.ReadFile(caCertPath)
-	if err != nil || len(caCertPEM) == 0 || len(caCertPEM) > 1<<20 {
-		return replication.Digest{}, rafttransport.PeerIdentity{}, fmt.Errorf("read ca-cert: %w", err)
-	}
-	caBlock, rest := pem.Decode(caCertPEM)
-	if caBlock == nil || caBlock.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
-		return replication.Digest{}, rafttransport.PeerIdentity{}, errors.New("ca-cert must contain exactly one PEM CERTIFICATE block")
-	}
-	caCert, err := x509.ParseCertificate(caBlock.Bytes)
-	if err != nil || !caCert.IsCA || !caCert.BasicConstraintsValid {
-		return replication.Digest{}, rafttransport.PeerIdentity{}, errors.New("ca-cert is not a valid CA certificate")
-	}
-	caKeyPEM, err := os.ReadFile(caKeyPath)
-	if err != nil || len(caKeyPEM) == 0 || len(caKeyPEM) > 1<<20 {
-		return replication.Digest{}, rafttransport.PeerIdentity{}, fmt.Errorf("read ca-key: %w", err)
-	}
-	keyBlock, keyRest := pem.Decode(caKeyPEM)
-	if keyBlock == nil || len(bytes.TrimSpace(keyRest)) != 0 {
-		return replication.Digest{}, rafttransport.PeerIdentity{}, errors.New("ca-key must contain exactly one PEM key block")
-	}
-	caKey, err := x509.ParseECPrivateKey(keyBlock.Bytes)
+	caCert, caBlockDER, caKey, err := loadClusterCA(caCertPath, caKeyPath)
 	if err != nil {
-		parsed, parseErr := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
-		if parseErr != nil {
-			return replication.Digest{}, rafttransport.PeerIdentity{}, fmt.Errorf("parse ca-key: %w", parseErr)
-		}
-		var ok bool
-		caKey, ok = parsed.(*ecdsa.PrivateKey)
-		if !ok {
-			return replication.Digest{}, rafttransport.PeerIdentity{}, errors.New("ca-key must be an ECDSA private key")
-		}
-	}
-	caPub, ok := caCert.PublicKey.(*ecdsa.PublicKey)
-	if !ok || !caKey.PublicKey.Equal(caPub) {
-		return replication.Digest{}, rafttransport.PeerIdentity{}, errors.New("ca-key does not match ca-cert public key")
+		return replication.Digest{}, rafttransport.PeerIdentity{}, err
 	}
 
 	var leafKey *ecdsa.PrivateKey
@@ -155,55 +123,18 @@ func rotateLeafCertificate(
 	if err != nil {
 		return replication.Digest{}, rafttransport.PeerIdentity{}, err
 	}
-	serialLimit := new(big.Int).Lsh(big.NewInt(1), 120)
-	serial, err := cryptorand.Int(cryptorand.Reader, serialLimit)
+	leafPEM, keyPEM, spki, err := signClusterLeafCert(caCert, caBlockDER, caKey, leafKey, leafCertSpec{
+		subject:    oldCert.Subject,
+		dnsNames:   append([]string(nil), oldCert.DNSNames...),
+		ipAddrs:    append([]net.IP(nil), oldCert.IPAddresses...),
+		oid:        oid,
+		identity:   identity,
+		validity:   validity,
+		verifyCAID: true,
+	})
 	if err != nil {
 		return replication.Digest{}, rafttransport.PeerIdentity{}, err
 	}
-	serial.Add(serial, big.NewInt(2))
-	ext, err := rafttransport.PeerIdentityExtension(oid, identity)
-	if err != nil {
-		return replication.Digest{}, rafttransport.PeerIdentity{}, err
-	}
-	now := time.Now().UTC()
-	tmpl := &x509.Certificate{
-		SerialNumber:    serial,
-		Subject:         oldCert.Subject,
-		DNSNames:        append([]string(nil), oldCert.DNSNames...),
-		IPAddresses:     append([]net.IP(nil), oldCert.IPAddresses...),
-		NotBefore:       now.Add(-time.Minute),
-		NotAfter:        now.Add(validity),
-		KeyUsage:        x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
-		ExtraExtensions: []pkix.Extension{ext},
-	}
-	leafDER, err := x509.CreateCertificate(cryptorand.Reader, tmpl, caCert, &leafKey.PublicKey, caKey)
-	if err != nil {
-		return replication.Digest{}, rafttransport.PeerIdentity{}, err
-	}
-	// Verify the rotated certificate chains to the CA and preserves exact identity
-	// before touching any file on disk.
-	newCert, err := x509.ParseCertificate(leafDER)
-	if err != nil {
-		return replication.Digest{}, rafttransport.PeerIdentity{}, err
-	}
-	if err := newCert.CheckSignatureFrom(caCert); err != nil {
-		return replication.Digest{}, rafttransport.PeerIdentity{}, fmt.Errorf("verify rotated cert signature: %w", err)
-	}
-	gotID, err := rafttransport.ParsePeerIdentity(oid, newCert)
-	if err != nil || gotID != identity {
-		return replication.Digest{}, rafttransport.PeerIdentity{}, errors.New("rotated cert identity verification failed")
-	}
-
-	leafPEM := append(
-		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
-		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caBlock.Bytes})...,
-	)
-	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
-	if err != nil {
-		return replication.Digest{}, rafttransport.PeerIdentity{}, err
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER})
 
 	// A reused key is never rewritten: the certificate file is the only
 	// mutation, so a concurrent reload cannot observe a key/leaf mismatch.
@@ -215,11 +146,115 @@ func rotateLeafCertificate(
 	if err := writeAtomicSynced(certPath, leafPEM, 0o600); err != nil {
 		return replication.Digest{}, rafttransport.PeerIdentity{}, fmt.Errorf("write rotated cert: %w", err)
 	}
+	return spki, identity, nil
+}
+
+type leafCertSpec struct {
+	subject    pkix.Name
+	dnsNames   []string
+	ipAddrs    []net.IP
+	oid        []int
+	identity   rafttransport.PeerIdentity
+	validity   time.Duration
+	verifyCAID bool
+}
+
+func loadClusterCA(caCertPath, caKeyPath string) (*x509.Certificate, []byte, *ecdsa.PrivateKey, error) {
+	caCertPEM, err := os.ReadFile(caCertPath)
+	if err != nil || len(caCertPEM) == 0 || len(caCertPEM) > 1<<20 {
+		return nil, nil, nil, fmt.Errorf("read ca-cert: %w", err)
+	}
+	caBlock, rest := pem.Decode(caCertPEM)
+	if caBlock == nil || caBlock.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
+		return nil, nil, nil, errors.New("ca-cert must contain exactly one PEM CERTIFICATE block")
+	}
+	caCert, err := x509.ParseCertificate(caBlock.Bytes)
+	if err != nil || !caCert.IsCA || !caCert.BasicConstraintsValid {
+		return nil, nil, nil, errors.New("ca-cert is not a valid CA certificate")
+	}
+	caKeyPEM, err := os.ReadFile(caKeyPath)
+	if err != nil || len(caKeyPEM) == 0 || len(caKeyPEM) > 1<<20 {
+		return nil, nil, nil, fmt.Errorf("read ca-key: %w", err)
+	}
+	keyBlock, keyRest := pem.Decode(caKeyPEM)
+	if keyBlock == nil || len(bytes.TrimSpace(keyRest)) != 0 {
+		return nil, nil, nil, errors.New("ca-key must contain exactly one PEM key block")
+	}
+	caKey, err := x509.ParseECPrivateKey(keyBlock.Bytes)
+	if err != nil {
+		parsed, parseErr := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
+		if parseErr != nil {
+			return nil, nil, nil, fmt.Errorf("parse ca-key: %w", parseErr)
+		}
+		var ok bool
+		caKey, ok = parsed.(*ecdsa.PrivateKey)
+		if !ok {
+			return nil, nil, nil, errors.New("ca-key must be an ECDSA private key")
+		}
+	}
+	caPub, ok := caCert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || !caKey.PublicKey.Equal(caPub) {
+		return nil, nil, nil, errors.New("ca-key does not match ca-cert public key")
+	}
+	return caCert, caBlock.Bytes, caKey, nil
+}
+
+func signClusterLeafCert(
+	caCert *x509.Certificate, caBlockDER []byte, caKey, leafKey *ecdsa.PrivateKey, spec leafCertSpec,
+) (leafPEM, keyPEM []byte, spki replication.Digest, err error) {
+	serialLimit := new(big.Int).Lsh(big.NewInt(1), 120)
+	serial, err := cryptorand.Int(cryptorand.Reader, serialLimit)
+	if err != nil {
+		return nil, nil, spki, err
+	}
+	serial.Add(serial, big.NewInt(2))
+	ext, err := rafttransport.PeerIdentityExtension(spec.oid, spec.identity)
+	if err != nil {
+		return nil, nil, spki, err
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber:    serial,
+		Subject:         spec.subject,
+		DNSNames:        spec.dnsNames,
+		IPAddresses:     spec.ipAddrs,
+		NotBefore:       now.Add(-time.Minute),
+		NotAfter:        now.Add(spec.validity),
+		KeyUsage:        x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+		ExtraExtensions: []pkix.Extension{ext},
+	}
+	leafDER, err := x509.CreateCertificate(cryptorand.Reader, tmpl, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		return nil, nil, spki, err
+	}
+	if spec.verifyCAID {
+		newCert, parseErr := x509.ParseCertificate(leafDER)
+		if parseErr != nil {
+			return nil, nil, spki, parseErr
+		}
+		if err = newCert.CheckSignatureFrom(caCert); err != nil {
+			return nil, nil, spki, fmt.Errorf("verify rotated cert signature: %w", err)
+		}
+		gotID, idErr := rafttransport.ParsePeerIdentity(spec.oid, newCert)
+		if idErr != nil || gotID != spec.identity {
+			return nil, nil, spki, errors.New("rotated cert identity verification failed")
+		}
+	}
+	leafPEM = append(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caBlockDER})...,
+	)
+	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		return nil, nil, spki, err
+	}
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER})
 	pubDER, err := x509.MarshalPKIXPublicKey(&leafKey.PublicKey)
 	if err != nil {
-		return replication.Digest{}, rafttransport.PeerIdentity{}, err
+		return nil, nil, spki, err
 	}
-	return replication.Digest(sha256.Sum256(pubDER)), identity, nil
+	return leafPEM, keyPEM, replication.Digest(sha256.Sum256(pubDER)), nil
 }
 
 // loadReusableLeafKey accepts only the key form this tool issues: one SEC1
@@ -269,36 +304,36 @@ func updateNodeDescriptorSPKI(descriptorPath string, spki replication.Digest) er
 }
 
 func writeAtomicSynced(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".vibedb-atomic-*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".vibedb-atomic-*.tmp")
 	if err != nil {
 		return err
 	}
 	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpName)
+		}
+	}()
 	if err := tmp.Chmod(perm); err != nil {
-		cleanup()
+		_ = tmp.Close()
 		return err
 	}
 	if _, err := tmp.Write(data); err != nil {
-		cleanup()
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
-		cleanup()
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
 		return err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
 		return err
 	}
+	committed = true
 	return nil
 }
 
