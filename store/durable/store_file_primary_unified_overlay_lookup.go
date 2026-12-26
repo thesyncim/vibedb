@@ -19,8 +19,15 @@ func (o *primaryUnifiedOverlay) lookup(
 func (o *primaryUnifiedOverlay) lookupWithWide(
 	bucket storeio.BucketID, hash uint64, key []byte, generation uint64,
 ) ([]byte, primaryUnifiedOverlayDisposition, uint8, bool) {
-	if o == nil || o.count.Load() == 0 {
+	if o == nil || o.count.Load() == 0 || !o.directoryReady.Load() {
 		return nil, primaryUnifiedOverlayMissing, 0, false
+	}
+	// Writer-stamped direct slot is authoritative without touching the 2 MiB
+	// o.heads table whenever its hash, bucket, key, generation, and folds match.
+	if val, disp, slot, wide, _, _, _, _, _, hit := o.probeDirectSlot(
+		uint32(bucket), hash, key, true, generation,
+	); hit {
+		return val, disp, slot, wide
 	}
 	// Check the hash head before loading folded or probing the bucket fold
 	// directory: an empty head proves no record has been published for this
@@ -102,8 +109,13 @@ func (o *primaryUnifiedOverlay) lookupPending(
 func (o *primaryUnifiedOverlay) lookupPendingWithWide(
 	bucket storeio.BucketID, hash uint64, key []byte,
 ) ([]byte, primaryUnifiedOverlayDisposition, uint8, bool) {
-	if o == nil || o.count.Load() == 0 {
+	if o == nil || o.count.Load() == 0 || !o.directoryReady.Load() {
 		return nil, primaryUnifiedOverlayMissing, 0, false
+	}
+	if val, disp, slot, wide, _, _, _, _, _, hit := o.probeDirectSlot(
+		uint32(bucket), hash, key, false, 0,
+	); hit {
+		return val, disp, slot, wide
 	}
 	head := o.heads[hash&(primaryUnifiedOverlayTable-1)].Load()
 	if head == 0 {
@@ -1053,8 +1065,10 @@ func (o *primaryUnifiedOverlay) publishBatch(
 		state := &prepared.buckets[index]
 		o.setBucketHead(state.slot, state.head)
 	}
+	folds := o.folds.Load()
 	for index := range prepared.hashes {
 		hash := &prepared.hashes[index]
+		o.stampDirectSlotWriter(hash.head-1, folds)
 		o.heads[hash.slot].Store(hash.head)
 	}
 	prepared.live = false
@@ -1115,5 +1129,6 @@ func (o *primaryUnifiedOverlay) publish(prepared primaryUnifiedOverlayPrepared) 
 	o.setBucketHead(prepared.bucketSlot, prepared.index+1)
 	o.used.Store(prepared.usedAfter)
 	o.count.Store(prepared.index + 1)
+	o.stampDirectSlotWriter(prepared.index, o.folds.Load())
 	o.heads[prepared.headSlot].Store(prepared.index + 1)
 }
