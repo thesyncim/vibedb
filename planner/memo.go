@@ -122,9 +122,12 @@ func (e *memoExpression) markRuleApplied(ruleIdx int) {
 }
 
 type memoIndexSlot struct {
-	hash uint64
+	hash uint32
 	id   ExprID
-	_    uint32
+}
+
+func foldIndexHash(h uint64) uint32 {
+	return uint32(h ^ (h >> 32))
 }
 
 // Memo compactly stores equivalent relational expressions. It is mutable only
@@ -223,14 +226,15 @@ func (m *Memo) Intern(expr Expression, logical LogicalProperties) (GroupID, Expr
 		return NoGroup, NoExpr, ErrMemoSealed
 	}
 	hash := internExpressionHash(m.indexSalt, expr, logical)
+	h32 := foldIndexHash(hash)
 	if len(m.index) != 0 {
 		mask := uint64(len(m.index) - 1)
-		for pos := hash & mask; ; pos = (pos + 1) & mask {
+		for pos := uint64(h32) & mask; ; pos = (pos + 1) & mask {
 			slot := m.index[pos]
 			if slot.id == NoExpr {
 				break
 			}
-			if slot.hash == hash {
+			if slot.hash == h32 {
 				record := &m.expressions[slot.id]
 				if expressionEqual(record.expr, expr) && logicalEqual(m.groups[record.group].logical, logical) {
 					return record.group, slot.id, nil
@@ -278,14 +282,15 @@ func (m *Memo) Add(group GroupID, expr Expression) (id ExprID, added bool, err e
 		}
 	}
 	groupHash := groupExpressionHash(m.indexSalt, group, expr)
+	gh32 := foldIndexHash(groupHash)
 	if len(m.index) != 0 {
 		mask := uint64(len(m.index) - 1)
-		for pos := groupHash & mask; ; pos = (pos + 1) & mask {
+		for pos := uint64(gh32) & mask; ; pos = (pos + 1) & mask {
 			slot := m.index[pos]
 			if slot.id == NoExpr {
 				break
 			}
-			if slot.hash == groupHash {
+			if slot.hash == gh32 {
 				record := &m.expressions[slot.id]
 				if record.group == group && expressionEqual(record.expr, expr) {
 					return slot.id, false, nil
@@ -311,8 +316,8 @@ func (m *Memo) Add(group GroupID, expr Expression) (id ExprID, added bool, err e
 	}
 	owner.lastExpression = id
 	owner.expressionCount++
-	m.addIndexEntry(groupHash, id)
-	internHash := internExpressionHash(m.indexSalt, expr, owner.logical)
+	m.addIndexEntry(gh32, id)
+	internHash := foldIndexHash(internExpressionHash(m.indexSalt, expr, owner.logical))
 	m.addIndexEntry(internHash, id)
 	m.payloadBytes += payload
 	return id, true, nil
@@ -363,21 +368,21 @@ func (m *Memo) rollbackExploration(groups, expressions int, payload uint64, rule
 		}
 		owner.lastExpression = id
 		owner.expressionCount++
-		groupHash := groupExpressionHash(m.indexSalt, record.group, record.expr)
+		groupHash := foldIndexHash(groupExpressionHash(m.indexSalt, record.group, record.expr))
 		m.addIndexEntry(groupHash, id)
-		internHash := internExpressionHash(m.indexSalt, record.expr, owner.logical)
+		internHash := foldIndexHash(internExpressionHash(m.indexSalt, record.expr, owner.logical))
 		m.addIndexEntry(internHash, id)
 	}
 }
 
-func (m *Memo) addIndexEntry(hash uint64, id ExprID) {
+func (m *Memo) addIndexEntry(hash uint32, id ExprID) {
 	if len(m.index) == 0 {
 		m.growIndex(64)
 	} else if (m.indexCount+1)*10 > len(m.index)*7 {
 		m.growIndex(len(m.index) * 2)
 	}
 	mask := uint64(len(m.index) - 1)
-	pos := hash & mask
+	pos := uint64(hash) & mask
 	for m.index[pos].id != NoExpr {
 		pos = (pos + 1) & mask
 	}
@@ -406,7 +411,7 @@ func (m *Memo) growIndex(size int) {
 		if slot.id == NoExpr {
 			continue
 		}
-		pos := slot.hash & mask
+		pos := uint64(slot.hash) & mask
 		for next[pos].id != NoExpr {
 			pos = (pos + 1) & mask
 		}
@@ -605,11 +610,9 @@ func comparableFloatBits(value float64) uint64 {
 }
 
 func indexHashAdd(hash, salt, value uint64) uint64 {
-	value += salt + 0x9e3779b97f4a7c15
-	value = (value ^ value>>30) * 0xbf58476d1ce4e5b9
-	value = (value ^ value>>27) * 0x94d049bb133111eb
-	value ^= value >> 31
-	hash ^= value
+	z := (value ^ salt) + 0x9e3779b97f4a7c15
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	hash ^= z
 	return bits.RotateLeft64(hash, 27)*0x3c79ac492ba7b653 + 0x1c69b3f74ac4ae35
 }
 
@@ -617,8 +620,7 @@ func indexHashFinish(hash uint64) uint64 {
 	hash ^= hash >> 33
 	hash *= 0xff51afd7ed558ccd
 	hash ^= hash >> 33
-	hash *= 0xc4ceb9fe1a85ec53
-	return hash ^ hash>>33
+	return hash
 }
 
 func logicalEqual(a, b LogicalProperties) bool {

@@ -105,7 +105,9 @@ func (e *EquivClasses) AddEquality(colA, colB ColumnID) {
 		}
 		e.classes = slices.Delete(e.classes, ib, ib+1)
 	}
-	e.canonicalize()
+	if len(e.classes) > 1 {
+		e.canonicalize()
+	}
 }
 
 // AddConstant records col = canonicalJSON. If col's equivalence class already
@@ -126,7 +128,9 @@ func (e *EquivClasses) AddConstant(col ColumnID, canonicalJSON string) {
 			HasConstant:  true,
 			ConstantJSON: canonicalJSON,
 		})
-		e.canonicalize()
+		if len(e.classes) > 1 {
+			e.canonicalize()
+		}
 		return
 	}
 	c := &e.classes[idx]
@@ -260,7 +264,9 @@ func (e *EquivClasses) Project(keep ColSet) *EquivClasses {
 			ConstantJSON: c.ConstantJSON,
 		})
 	}
-	out.canonicalize()
+	if len(out.classes) > 1 {
+		out.canonicalize()
+	}
 	return out
 }
 

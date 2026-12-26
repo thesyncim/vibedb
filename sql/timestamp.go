@@ -97,6 +97,128 @@ func ClassifyTimestampSQLType(sqlType string) TimestampTypeKind {
 	return TimestampTypeNone
 }
 
+func parseDigits2(s string, i int) (int, bool) {
+	c0, c1 := s[i]-'0', s[i+1]-'0'
+	if c0 > 9 || c1 > 9 {
+		return 0, false
+	}
+	return int(c0)*10 + int(c1), true
+}
+
+func parseDigits4(s string, i int) (int, bool) {
+	c0, c1, c2, c3 := s[i]-'0', s[i+1]-'0', s[i+2]-'0', s[i+3]-'0'
+	if c0 > 9 || c1 > 9 || c2 > 9 || c3 > 9 {
+		return 0, false
+	}
+	return int(c0)*1000 + int(c1)*100 + int(c2)*10 + int(c3), true
+}
+
+// parseTimestampFast parses standard ISO-8601 and PostgreSQL timestamp strings
+// without allocating or calling time.Parse. Returns (zero, false) for unusual
+// spellings so callers fall back to unifiedTimestampLayouts.
+func parseTimestampFast(s string, allowDateOnly bool) (time.Time, bool) {
+	n := len(s)
+	if n < 10 || s[4] != '-' || s[7] != '-' {
+		return time.Time{}, false
+	}
+	year, ok := parseDigits4(s, 0)
+	if !ok {
+		return time.Time{}, false
+	}
+	month, ok := parseDigits2(s, 5)
+	if !ok {
+		return time.Time{}, false
+	}
+	day, ok := parseDigits2(s, 8)
+	if !ok {
+		return time.Time{}, false
+	}
+	if n == 10 {
+		if !allowDateOnly || !isValidCivilDateTime(year, month, day, 0, 0, 0) {
+			return time.Time{}, false
+		}
+		return time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC), true
+	}
+	if n < 19 || (s[10] != 'T' && s[10] != ' ') || s[13] != ':' || s[16] != ':' {
+		return time.Time{}, false
+	}
+	hour, ok := parseDigits2(s, 11)
+	if !ok {
+		return time.Time{}, false
+	}
+	minute, ok := parseDigits2(s, 14)
+	if !ok {
+		return time.Time{}, false
+	}
+	second, ok := parseDigits2(s, 17)
+	if !ok || !isValidCivilDateTime(year, month, day, hour, minute, second) {
+		return time.Time{}, false
+	}
+	pos := 19
+	nsec := 0
+	if pos < n && s[pos] == '.' {
+		pos++
+		fracStart := pos
+		mult := 100_000_000
+		for pos < n {
+			d := s[pos] - '0'
+			if d > 9 {
+				break
+			}
+			if pos-fracStart >= 9 {
+				return time.Time{}, false
+			}
+			nsec += int(d) * mult
+			mult /= 10
+			pos++
+		}
+		if pos == fracStart {
+			return time.Time{}, false
+		}
+	}
+	if pos == n {
+		return time.Date(year, time.Month(month), day, hour, minute, second, nsec, time.UTC), true
+	}
+	switch s[pos] {
+	case 'Z':
+		if pos+1 != n {
+			return time.Time{}, false
+		}
+		return time.Date(year, time.Month(month), day, hour, minute, second, nsec, time.UTC), true
+	case '+', '-':
+		sign := 1
+		if s[pos] == '-' {
+			sign = -1
+		}
+		pos++
+		rem := n - pos
+		if rem != 2 && rem != 5 {
+			return time.Time{}, false
+		}
+		offH, ok := parseDigits2(s, pos)
+		if !ok || offH > 23 {
+			return time.Time{}, false
+		}
+		offM := 0
+		if rem == 5 {
+			if s[pos+2] != ':' {
+				return time.Time{}, false
+			}
+			offM, ok = parseDigits2(s, pos+3)
+			if !ok || offM > 59 {
+				return time.Time{}, false
+			}
+		}
+		offSec := sign * (offH*3600 + offM*60)
+		if offSec == 0 {
+			return time.Date(year, time.Month(month), day, hour, minute, second, nsec, time.UTC), true
+		}
+		return time.Date(year, time.Month(month), day, hour, minute, second, nsec, time.FixedZone("", offSec)), true
+	default:
+		return time.Time{}, false
+	}
+}
+
 // ParseTimestamp parses s using the unified SQL timestamp layout table
 // (RFC3339, ISO-8601 with/without timezone and short offsets, PostgreSQL
 // space-separated timestamps, and ISO dates). Any timezone offset is preserved
@@ -106,6 +228,9 @@ func ParseTimestamp(s string) (time.Time, bool) {
 	trimmed := strings.TrimSpace(s)
 	if len(trimmed) < 10 {
 		return time.Time{}, false
+	}
+	if t, ok := parseTimestampFast(trimmed, true); ok {
+		return t, true
 	}
 	for i := range unifiedTimestampLayouts {
 		if t, err := time.Parse(unifiedTimestampLayouts[i], trimmed); err == nil {
@@ -136,6 +261,9 @@ func ParseTimestampWithTime(s string) (time.Time, bool) {
 	trimmed := strings.TrimSpace(s)
 	if len(trimmed) < 19 {
 		return time.Time{}, false
+	}
+	if t, ok := parseTimestampFast(trimmed, false); ok {
+		return t, true
 	}
 	for i := 0; i < len(unifiedTimestampLayouts)-1; i++ {
 		if t, err := time.Parse(unifiedTimestampLayouts[i], trimmed); err == nil {
@@ -234,12 +362,48 @@ func IsCanonicalTimestamptzASCII(raw []byte) bool {
 
 // FormatCanonicalTimestamptzUTC formats t in fixed-width UTC microseconds.
 func FormatCanonicalTimestamptzUTC(t time.Time) string {
-	return t.UTC().Truncate(time.Microsecond).Format(CanonicalTimestamptzLayout)
+	var buf [len(CanonicalTimestamptzLayout)]byte
+	return string(AppendCanonicalTimestamptzUTC(buf[:0], t))
 }
 
 // AppendCanonicalTimestamptzUTC appends t formatted in fixed-width UTC microseconds to dst.
 func AppendCanonicalTimestamptzUTC(dst []byte, t time.Time) []byte {
-	return t.UTC().Truncate(time.Microsecond).AppendFormat(dst, CanonicalTimestamptzLayout)
+	utc := t.UTC()
+	y, mo, d := utc.Date()
+	if y < 0 || y > 9999 {
+		return utc.Truncate(time.Microsecond).AppendFormat(dst, CanonicalTimestamptzLayout)
+	}
+	h, mi, se := utc.Clock()
+	usec := utc.Nanosecond() / 1000
+	var b [len(CanonicalTimestamptzLayout)]byte
+	b[0] = byte('0' + y/1000)
+	b[1] = byte('0' + (y/100)%10)
+	b[2] = byte('0' + (y/10)%10)
+	b[3] = byte('0' + y%10)
+	b[4] = '-'
+	b[5] = byte('0' + int(mo)/10)
+	b[6] = byte('0' + int(mo)%10)
+	b[7] = '-'
+	b[8] = byte('0' + d/10)
+	b[9] = byte('0' + d%10)
+	b[10] = 'T'
+	b[11] = byte('0' + h/10)
+	b[12] = byte('0' + h%10)
+	b[13] = ':'
+	b[14] = byte('0' + mi/10)
+	b[15] = byte('0' + mi%10)
+	b[16] = ':'
+	b[17] = byte('0' + se/10)
+	b[18] = byte('0' + se%10)
+	b[19] = '.'
+	b[20] = byte('0' + usec/100000)
+	b[21] = byte('0' + (usec/10000)%10)
+	b[22] = byte('0' + (usec/1000)%10)
+	b[23] = byte('0' + (usec/100)%10)
+	b[24] = byte('0' + (usec/10)%10)
+	b[25] = byte('0' + usec%10)
+	b[26] = 'Z'
+	return append(dst, b[:]...)
 }
 
 // InfiniteTimestamp returns the stored form of PostgreSQL's infinite
@@ -269,11 +433,12 @@ func CanonicalizeTimestamptzUTC(s string) (string, bool) {
 	if !ok {
 		return InfiniteTimestamp(s)
 	}
-	utc := t.UTC().Truncate(time.Microsecond)
+	utc := t.UTC()
 	if y := utc.Year(); y < 0 || y > 9999 {
 		return "", false
 	}
-	return utc.Format(CanonicalTimestamptzLayout), true
+	var buf [len(CanonicalTimestamptzLayout)]byte
+	return string(AppendCanonicalTimestamptzUTC(buf[:0], utc)), true
 }
 
 // CanonicalizeTimestampNoTZ parses s using PostgreSQL TIMESTAMP WITHOUT TIME
@@ -289,11 +454,12 @@ func CanonicalizeTimestampNoTZ(s string) (string, bool) {
 	if !ok {
 		return InfiniteTimestamp(s)
 	}
-	utc := t.UTC().Truncate(time.Microsecond)
+	utc := t.UTC()
 	if y := utc.Year(); y < 0 || y > 9999 {
 		return "", false
 	}
-	return utc.Format(CanonicalTimestamptzLayout), true
+	var buf [len(CanonicalTimestamptzLayout)]byte
+	return string(AppendCanonicalTimestamptzUTC(buf[:0], utc)), true
 }
 
 // CanonicalizeTimestampForKind canonicalizes s according to kind

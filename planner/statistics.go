@@ -282,17 +282,57 @@ func NewStatisticsCatalog(generation uint64, descriptors []TableStatistics) (*St
 	catalog.common = make([]compactValueFrequency, 0, int(commonCount))
 	catalog.histogram = make([]compactHistogramBucket, 0, int(histogramCount))
 	catalog.partitions = make([]compactPartitionStatistic, 0, int(partitionCount))
-	var arena strings.Builder
-	arena.Grow(int(stringBytes))
-	interned := make(map[string]statisticStringRef)
-	intern := func(value string) statisticStringRef {
-		if ref, ok := interned[value]; ok {
-			return ref
+	arena := make([]byte, 0, int(stringBytes))
+	type internSlot struct {
+		hash uint64
+		ref  statisticStringRef
+		used bool
+	}
+	internEst := max(64, nextIndexPow2((len(ordered)+int(columnCount)+int(commonCount)+int(histogramCount)+int(partitionCount))*2+1))
+	internSlots := make([]internSlot, internEst)
+	internCount := 0
+	hashString := func(s string) uint64 {
+		var h uint64 = 14695981039346656037
+		for i := range len(s) {
+			h ^= uint64(s[i])
+			h *= 1099511628211
 		}
-		ref := statisticStringRef{offset: uint32(arena.Len()), length: uint32(len(value))}
-		arena.WriteString(value)
-		interned[value] = ref
-		return ref
+		return h ^ (h >> 32)
+	}
+	intern := func(value string) statisticStringRef {
+		h := hashString(value)
+		m := uint64(len(internSlots) - 1)
+		for pos := h & m; ; pos = (pos + 1) & m {
+			sl := &internSlots[pos]
+			if !sl.used {
+				ref := statisticStringRef{offset: uint32(len(arena)), length: uint32(len(value))}
+				arena = append(arena, value...)
+				sl.hash = h
+				sl.ref = ref
+				sl.used = true
+				internCount++
+				if (internCount+1)*10 > len(internSlots)*7 {
+					old := internSlots
+					next := make([]internSlot, len(old)*2)
+					nm := uint64(len(next) - 1)
+					for _, os := range old {
+						if !os.used {
+							continue
+						}
+						np := os.hash & nm
+						for next[np].used {
+							np = (np + 1) & nm
+						}
+						next[np] = os
+					}
+					internSlots = next
+				}
+				return ref
+			}
+			if sl.hash == h && int(sl.ref.length) == len(value) && string(arena[sl.ref.offset:sl.ref.offset+sl.ref.length]) == value {
+				return sl.ref
+			}
+		}
 	}
 	for i := range ordered {
 		table := &ordered[i]
@@ -332,7 +372,7 @@ func NewStatisticsCatalog(generation uint64, descriptors []TableStatistics) (*St
 		}
 		catalog.tables = append(catalog.tables, tableEntry)
 	}
-	catalog.arena = arena.String()
+	catalog.arena = string(arena)
 	if err := catalog.buildGroups(ordered); err != nil {
 		return nil, err
 	}
@@ -422,8 +462,15 @@ func finiteFraction(value float64) bool {
 // [AppendCanonicalScalarJSON]. New request paths should retain byte ownership
 // and call the append form directly.
 func CanonicalScalarJSON(value string) (string, error) {
-	encoded, err := AppendCanonicalScalarJSON(nil, byteview.Bytes(value))
-	return string(encoded), err
+	var buf [64]byte
+	encoded, err := AppendCanonicalScalarJSON(buf[:0], byteview.Bytes(value))
+	if err != nil {
+		return "", err
+	}
+	if len(encoded) == len(value) && string(encoded) == value {
+		return value, nil
+	}
+	return string(encoded), nil
 }
 
 // AppendCanonicalScalarJSON validates one JSON scalar and appends its stable
@@ -461,8 +508,12 @@ func AppendCanonicalScalarJSON(dst, value []byte) ([]byte, error) {
 // CanonicalStatisticString returns the canonical JSON spelling of one raw
 // UTF-8 string without reparsing an intermediate quoted representation.
 func CanonicalStatisticString(value string) (string, error) {
-	encoded, err := AppendCanonicalStatisticStringBytes(nil, byteview.Bytes(value))
-	return string(encoded), err
+	var buf [64]byte
+	encoded, err := AppendCanonicalStatisticStringBytes(buf[:0], byteview.Bytes(value))
+	if err != nil {
+		return "", err
+	}
+	return string(encoded), nil
 }
 
 // AppendCanonicalStatisticString appends the canonical JSON spelling of raw to
@@ -551,8 +602,15 @@ func appendCanonicalStatisticLineSeparator(dst []byte, tail byte) []byte {
 // the direct path for already typed routing numbers and avoids interface-based
 // generic JSON decoding.
 func CanonicalStatisticNumber(value string) (string, error) {
-	encoded, err := AppendCanonicalStatisticNumber(nil, byteview.Bytes(value))
-	return string(encoded), err
+	var buf [64]byte
+	encoded, err := AppendCanonicalStatisticNumber(buf[:0], byteview.Bytes(value))
+	if err != nil {
+		return "", err
+	}
+	if len(encoded) == len(value) && string(encoded) == value {
+		return value, nil
+	}
+	return string(encoded), nil
 }
 
 // AppendCanonicalStatisticNumber validates one unpadded JSON number and
