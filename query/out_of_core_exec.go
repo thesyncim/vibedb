@@ -228,7 +228,7 @@ type OOCSpillFile struct {
 
 	mu      sync.Mutex
 	removed bool
-	comp    lz4.Compressor
+	comp    *lz4.Compressor
 	compBuf []byte
 	hdrBuf  [vsp1HdrLen]byte
 	crcBuf  [vsp1CRCLen]byte
@@ -267,6 +267,11 @@ func (f *OOCSpillFile) Blocks() uint64 { return f.blocks }
 // SizeBytes returns the serialized byte size written to f.
 func (f *OOCSpillFile) SizeBytes() int64 { return f.bytes }
 
+type oocSpillWriteScratch struct {
+	comp    lz4.Compressor
+	compBuf []byte
+}
+
 // WriteBlock encodes raw as a VSP1 block (LZ4 if smaller, else raw) protected
 // by header and body Castagnoli CRC32C checksums, and appends it to f.
 func (f *OOCSpillFile) WriteBlock(kind uint8, rows uint32, raw []byte) error {
@@ -288,13 +293,50 @@ func (f *OOCSpillFile) WriteBlock(kind uint8, rows uint32, raw []byte) error {
 		} else {
 			f.compBuf = f.compBuf[:bound]
 		}
+		if f.comp == nil {
+			f.comp = new(lz4.Compressor)
+		}
 		n, err := f.comp.CompressBlock(raw, f.compBuf)
 		if err == nil && n > 0 && n < len(raw) {
 			codec = vsp1CodecLZ4
 			payload = f.compBuf[:n]
 		}
 	}
+	return f.writeBlockPayloadLocked(kind, codec, rows, uint32(len(raw)), payload)
+}
 
+func (f *OOCSpillFile) writeBlockScratch(kind uint8, rows uint32, raw []byte, ws *oocSpillWriteScratch) error {
+	if ws == nil {
+		return f.WriteBlock(kind, rows, raw)
+	}
+	if uint64(len(raw)) > oocMaxSpillBlockBytes {
+		return ErrOOCSpillCorrupt
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.removed || f.file == nil {
+		return ErrOOCClosed
+	}
+
+	codec := vsp1CodecRaw
+	payload := raw
+	if len(raw) >= 64 {
+		bound := lz4.CompressBlockBound(len(raw))
+		if cap(ws.compBuf) < bound {
+			ws.compBuf = make([]byte, bound)
+		} else {
+			ws.compBuf = ws.compBuf[:bound]
+		}
+		n, err := ws.comp.CompressBlock(raw, ws.compBuf)
+		if err == nil && n > 0 && n < len(raw) {
+			codec = vsp1CodecLZ4
+			payload = ws.compBuf[:n]
+		}
+	}
+	return f.writeBlockPayloadLocked(kind, codec, rows, uint32(len(raw)), payload)
+}
+
+func (f *OOCSpillFile) writeBlockPayloadLocked(kind, codec uint8, rows, rawLen uint32, payload []byte) error {
 	hdr := &f.hdrBuf
 	clear(hdr[:])
 	hdr[0], hdr[1], hdr[2], hdr[3] = vsp1Magic0, vsp1Magic1, vsp1Magic2, vsp1Magic3
@@ -303,7 +345,7 @@ func (f *OOCSpillFile) WriteBlock(kind uint8, rows uint32, raw []byte) error {
 	hdr[6] = codec
 	hdr[7] = 0
 	binary.LittleEndian.PutUint32(hdr[8:12], rows)
-	binary.LittleEndian.PutUint32(hdr[12:16], uint32(len(raw)))
+	binary.LittleEndian.PutUint32(hdr[12:16], rawLen)
 	binary.LittleEndian.PutUint32(hdr[16:20], uint32(len(payload)))
 	hdrCRC := crc32.Checksum(hdr[:vsp1HdrCRC], oocCRCTable)
 	binary.LittleEndian.PutUint32(hdr[20:24], hdrCRC)
@@ -326,7 +368,7 @@ func (f *OOCSpillFile) WriteBlock(kind uint8, rows uint32, raw []byte) error {
 	f.rows += uint64(rows)
 	f.blocks++
 	f.bytes += written
-	f.store.rawBytes.Add(uint64(len(raw)))
+	f.store.rawBytes.Add(uint64(rawLen))
 	f.store.storedBytes.Add(uint64(written))
 	f.store.blocksWritten.Add(1)
 	return nil
@@ -334,15 +376,25 @@ func (f *OOCSpillFile) WriteBlock(kind uint8, rows uint32, raw []byte) error {
 
 // OpenReader rewinds f and returns a sequential fail-closed VSP1 block reader.
 func (f *OOCSpillFile) OpenReader() (*oocBlockReader, error) {
+	var rd oocBlockReader
+	if err := f.resetReader(&rd); err != nil {
+		return nil, err
+	}
+	return &rd, nil
+}
+
+func (f *OOCSpillFile) resetReader(rd *oocBlockReader) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.removed || f.file == nil {
-		return nil, ErrOOCClosed
+		return ErrOOCClosed
 	}
 	if _, err := f.file.Seek(0, io.SeekStart); err != nil {
-		return nil, err
+		return err
 	}
-	return &oocBlockReader{file: f.file, store: f.store}, nil
+	rd.file = f.file
+	rd.store = f.store
+	return nil
 }
 
 // Remove closes and unlinks f immediately, releasing its tracking entry.
@@ -355,6 +407,7 @@ func (f *OOCSpillFile) Remove() error {
 	f.removed = true
 	osFile := f.file
 	f.file = nil
+	f.comp = nil
 	f.compBuf = nil
 	f.mu.Unlock()
 
@@ -645,19 +698,18 @@ type oocKVPartBuf struct {
 	file *OOCSpillFile
 	keys []int64
 	vals []int64
-	raw  []byte
 }
 
-func (p *oocKVPartBuf) add(store *OOCSpillStore, k, v int64, limit int, kind uint8) error {
+func (p *oocKVPartBuf) add(store *OOCSpillStore, k, v int64, limit int, kind uint8, raw *[]byte, ws *oocSpillWriteScratch) error {
 	p.keys = append(p.keys, k)
 	p.vals = append(p.vals, v)
 	if len(p.keys) >= limit {
-		return p.flush(store, kind)
+		return p.flush(store, kind, raw, ws)
 	}
 	return nil
 }
 
-func (p *oocKVPartBuf) flush(store *OOCSpillStore, kind uint8) error {
+func (p *oocKVPartBuf) flush(store *OOCSpillStore, kind uint8, raw *[]byte, ws *oocSpillWriteScratch) error {
 	if len(p.keys) == 0 {
 		return nil
 	}
@@ -668,13 +720,26 @@ func (p *oocKVPartBuf) flush(store *OOCSpillStore, kind uint8) error {
 		}
 		p.file = f
 	}
-	p.raw = oocEncodeKVColumnar(p.raw[:0], p.keys, p.vals)
-	if err := p.file.WriteBlock(kind, uint32(len(p.keys)), p.raw); err != nil {
+	*raw = oocEncodeKVColumnar((*raw)[:0], p.keys, p.vals)
+	if err := p.file.writeBlockScratch(kind, uint32(len(p.keys)), *raw, ws); err != nil {
 		return err
 	}
 	p.keys = p.keys[:0]
 	p.vals = p.vals[:0]
 	return nil
+}
+
+type oocJoinScratch struct {
+	bKeys []int64
+	bVals []int64
+	tk    []int64
+	tv    []int64
+	pk    []int64
+	pv    []int64
+	ht    oocJoinHT
+	rd    oocBlockReader
+	raw   []byte
+	ws    oocSpillWriteScratch
 }
 
 // oocJoinHT is a pointer-free chained hash table supporting duplicate keys
@@ -796,6 +861,7 @@ func OOCHashJoin(
 	}
 	defer cleanupParts()
 
+	var jsc oocJoinScratch
 	var bBufs []oocKVPartBuf
 	var pBufs []oocKVPartBuf
 	var partReserve int64
@@ -815,15 +881,18 @@ func OOCHashJoin(
 		}
 		bBufs = make([]oocKVPartBuf, fanout)
 		pBufs = make([]oocKVPartBuf, fanout)
+		keySlab := make([]int64, fanout*partRows)
+		valSlab := make([]int64, fanout*partRows)
 		for i := range fanout {
-			bBufs[i].keys = make([]int64, 0, partRows)
-			bBufs[i].vals = make([]int64, 0, partRows)
+			off := i * partRows
+			bBufs[i].keys = keySlab[off : off : off+partRows]
+			bBufs[i].vals = valSlab[off : off : off+partRows]
 		}
 		// Spill already-buffered build rows!
 		mask := uint64(fanout - 1)
 		for i := range bKeys {
 			p := oocRadixHash(bKeys[i], 0) & mask
-			if err := bBufs[p].add(store, bKeys[i], bVals[i], partRows, vsp1KindKV64); err != nil {
+			if err := bBufs[p].add(store, bKeys[i], bVals[i], partRows, vsp1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 				return err
 			}
 		}
@@ -837,7 +906,7 @@ func OOCHashJoin(
 		st.RowsIn++
 		if spilled {
 			p := oocRadixHash(row.Key, 0) & uint64(fanout-1)
-			if e := bBufs[p].add(store, row.Key, row.Val, partRows, vsp1KindKV64); e != nil {
+			if e := bBufs[p].add(store, row.Key, row.Val, partRows, vsp1KindKV64, &jsc.raw, &jsc.ws); e != nil {
 				spillErr = e
 				return false
 			}
@@ -849,7 +918,7 @@ func OOCHashJoin(
 				return false
 			}
 			p := oocRadixHash(row.Key, 0) & uint64(fanout-1)
-			if e := bBufs[p].add(store, row.Key, row.Val, partRows, vsp1KindKV64); e != nil {
+			if e := bBufs[p].add(store, row.Key, row.Val, partRows, vsp1KindKV64, &jsc.raw, &jsc.ws); e != nil {
 				spillErr = e
 				return false
 			}
@@ -863,7 +932,7 @@ func OOCHashJoin(
 					return false
 				}
 				p := oocRadixHash(row.Key, 0) & uint64(fanout-1)
-				if e := bBufs[p].add(store, row.Key, row.Val, partRows, vsp1KindKV64); e != nil {
+				if e := bBufs[p].add(store, row.Key, row.Val, partRows, vsp1KindKV64, &jsc.raw, &jsc.ws); e != nil {
 					spillErr = e
 					return false
 				}
@@ -918,15 +987,17 @@ func OOCHashJoin(
 	}
 
 spilledProbe:
-	// Flush remaining build partition buffers.
+	// Flush remaining build partition buffers and reuse their slab for probe buffers.
 	buildParts = make([]*OOCSpillFile, fanout)
 	for i := range fanout {
-		if err := bBufs[i].flush(store, vsp1KindKV64); err != nil {
+		if err := bBufs[i].flush(store, vsp1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 			budget.Release(partReserve)
 			return st, err
 		}
 		buildParts[i] = bBufs[i].file
-		bBufs[i].keys, bBufs[i].vals, bBufs[i].raw = nil, nil, nil
+		pBufs[i].keys = bBufs[i].keys[:0]
+		pBufs[i].vals = bBufs[i].vals[:0]
+		bBufs[i].keys, bBufs[i].vals = nil, nil
 	}
 	bBufs = nil
 
@@ -939,7 +1010,7 @@ spilledProbe:
 		if buildParts[p] == nil {
 			return true // free prune: empty build partition!
 		}
-		if e := pBufs[p].add(store, row.Key, row.Val, partRows, vsp1KindKV64); e != nil {
+		if e := pBufs[p].add(store, row.Key, row.Val, partRows, vsp1KindKV64, &jsc.raw, &jsc.ws); e != nil {
 			pErr = e
 			return false
 		}
@@ -955,12 +1026,12 @@ spilledProbe:
 	}
 	probeParts = make([]*OOCSpillFile, fanout)
 	for i := range fanout {
-		if err := pBufs[i].flush(store, vsp1KindKV64); err != nil {
+		if err := pBufs[i].flush(store, vsp1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 			budget.Release(partReserve)
 			return st, err
 		}
 		probeParts[i] = pBufs[i].file
-		pBufs[i].keys, pBufs[i].vals, pBufs[i].raw = nil, nil, nil
+		pBufs[i].keys, pBufs[i].vals = nil, nil
 	}
 	pBufs = nil
 	budget.Release(partReserve)
@@ -981,7 +1052,7 @@ spilledProbe:
 			}
 			continue
 		}
-		if err := oocJoinPartition(store, bf, pf, 1, emit, &st); err != nil {
+		if err := oocJoinPartition(store, bf, pf, 1, emit, &st, &jsc); err != nil {
 			return st, err
 		}
 	}
@@ -994,6 +1065,7 @@ func oocJoinPartition(
 	level int,
 	emit func(key, buildVal, probeVal int64),
 	st *OOCExecStats,
+	jsc *oocJoinScratch,
 ) error {
 	defer func() {
 		if bf != nil {
@@ -1013,55 +1085,57 @@ func oocJoinPartition(
 	// Fast case: build partition fits inside budget -> load & probe in RAM.
 	if bRows > 0 && need <= budget.Limit()-budget.Used() && budget.Reserve(need) {
 		defer budget.Release(need)
-		bKeys := make([]int64, 0, bRows)
-		bVals := make([]int64, 0, bRows)
-		var tk, tv []int64
-		br, err := bf.OpenReader()
-		if err != nil {
+		bKeys := jsc.bKeys[:0]
+		bVals := jsc.bVals[:0]
+		if cap(bKeys) < bRows {
+			bKeys = make([]int64, 0, bRows)
+			bVals = make([]int64, 0, bRows)
+		}
+		if err := bf.resetReader(&jsc.rd); err != nil {
 			return err
 		}
 		for {
-			cnt, data, rerr := br.ReadNext(vsp1KindKV64)
+			cnt, data, rerr := jsc.rd.ReadNext(vsp1KindKV64)
 			if errors.Is(rerr, io.EOF) {
 				break
 			}
 			if rerr != nil {
 				return rerr
 			}
-			if err := oocDecodeKVColumnar(data, cnt, &tk, &tv); err != nil {
+			if err := oocDecodeKVColumnar(data, cnt, &jsc.tk, &jsc.tv); err != nil {
 				return err
 			}
-			bKeys = append(bKeys, tk...)
-			bVals = append(bVals, tv...)
+			bKeys = append(bKeys, jsc.tk...)
+			bVals = append(bVals, jsc.tv...)
 		}
-		var ht oocJoinHT
-		ht.build(bKeys, bVals)
+		jsc.bKeys = bKeys
+		jsc.bVals = bVals
+		jsc.ht.build(bKeys, bVals)
 
-		pr, err := pf.OpenReader()
-		if err != nil {
+		if err := pf.resetReader(&jsc.rd); err != nil {
 			return err
 		}
 		for {
-			cnt, data, rerr := pr.ReadNext(vsp1KindKV64)
+			cnt, data, rerr := jsc.rd.ReadNext(vsp1KindKV64)
 			if errors.Is(rerr, io.EOF) {
 				break
 			}
 			if rerr != nil {
 				return rerr
 			}
-			if err := oocDecodeKVColumnar(data, cnt, &tk, &tv); err != nil {
+			if err := oocDecodeKVColumnar(data, cnt, &jsc.tk, &jsc.tv); err != nil {
 				return err
 			}
-			for i := range tk {
-				st.RowsOut += ht.probe(tk[i], tv[i], emit)
+			for i := range jsc.tk {
+				st.RowsOut += jsc.ht.probe(jsc.tk[i], jsc.tv[i], emit)
 			}
 		}
 		return nil
 	}
 
 	// Detect extreme single-key skew or max radix depth -> bounded-RAM BNL join!
-	if level >= oocMaxRadixDepth || oocIsSingleKeyFile(bf) {
-		return oocBlockNestedLoopJoin(store, bf, pf, emit, st)
+	if level >= oocMaxRadixDepth || oocIsSingleKeyFile(bf, jsc) {
+		return oocBlockNestedLoopJoin(store, bf, pf, emit, st, jsc)
 	}
 
 	// Recursive radix sub-partitioning with independent hash seed at `level`.
@@ -1072,10 +1146,17 @@ func oocJoinPartition(
 		partReserve = budget.Limit() / 2
 	}
 	if !budget.Reserve(partReserve) {
-		return oocBlockNestedLoopJoin(store, bf, pf, emit, st)
+		return oocBlockNestedLoopJoin(store, bf, pf, emit, st, jsc)
 	}
 	subB := make([]oocKVPartBuf, fanout)
 	subP := make([]oocKVPartBuf, fanout)
+	keySlab := make([]int64, fanout*partRows)
+	valSlab := make([]int64, fanout*partRows)
+	for i := range fanout {
+		off := i * partRows
+		subB[i].keys = keySlab[off : off : off+partRows]
+		subB[i].vals = valSlab[off : off : off+partRows]
+	}
 	cleanupSub := func() {
 		for i := range subB {
 			if subB[i].file != nil {
@@ -1091,15 +1172,13 @@ func oocJoinPartition(
 	defer cleanupSub()
 
 	mask := uint64(fanout - 1)
-	var tk, tv []int64
 
-	br, err := bf.OpenReader()
-	if err != nil {
+	if err := bf.resetReader(&jsc.rd); err != nil {
 		budget.Release(partReserve)
 		return err
 	}
 	for {
-		cnt, data, rerr := br.ReadNext(vsp1KindKV64)
+		cnt, data, rerr := jsc.rd.ReadNext(vsp1KindKV64)
 		if errors.Is(rerr, io.EOF) {
 			break
 		}
@@ -1107,35 +1186,37 @@ func oocJoinPartition(
 			budget.Release(partReserve)
 			return rerr
 		}
-		if err := oocDecodeKVColumnar(data, cnt, &tk, &tv); err != nil {
+		if err := oocDecodeKVColumnar(data, cnt, &jsc.tk, &jsc.tv); err != nil {
 			budget.Release(partReserve)
 			return err
 		}
-		for i := range tk {
-			p := oocRadixHash(tk[i], level) & mask
-			if err := subB[p].add(store, tk[i], tv[i], partRows, vsp1KindKV64); err != nil {
+		for i := range jsc.tk {
+			p := oocRadixHash(jsc.tk[i], level) & mask
+			if err := subB[p].add(store, jsc.tk[i], jsc.tv[i], partRows, vsp1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 				budget.Release(partReserve)
 				return err
 			}
 		}
 	}
 	for i := range fanout {
-		if err := subB[i].flush(store, vsp1KindKV64); err != nil {
+		if err := subB[i].flush(store, vsp1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 			budget.Release(partReserve)
 			return err
 		}
+		subP[i].keys = subB[i].keys[:0]
+		subP[i].vals = subB[i].vals[:0]
+		subB[i].keys, subB[i].vals = nil, nil
 	}
 	// Release original build file early before reading probe!
 	_ = bf.Remove()
 	bf = nil
 
-	pr, err := pf.OpenReader()
-	if err != nil {
+	if err := pf.resetReader(&jsc.rd); err != nil {
 		budget.Release(partReserve)
 		return err
 	}
 	for {
-		cnt, data, rerr := pr.ReadNext(vsp1KindKV64)
+		cnt, data, rerr := jsc.rd.ReadNext(vsp1KindKV64)
 		if errors.Is(rerr, io.EOF) {
 			break
 		}
@@ -1143,26 +1224,27 @@ func oocJoinPartition(
 			budget.Release(partReserve)
 			return rerr
 		}
-		if err := oocDecodeKVColumnar(data, cnt, &tk, &tv); err != nil {
+		if err := oocDecodeKVColumnar(data, cnt, &jsc.tk, &jsc.tv); err != nil {
 			budget.Release(partReserve)
 			return err
 		}
-		for i := range tk {
-			p := oocRadixHash(tk[i], level) & mask
+		for i := range jsc.tk {
+			p := oocRadixHash(jsc.tk[i], level) & mask
 			if subB[p].file == nil {
 				continue
 			}
-			if err := subP[p].add(store, tk[i], tv[i], partRows, vsp1KindKV64); err != nil {
+			if err := subP[p].add(store, jsc.tk[i], jsc.tv[i], partRows, vsp1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 				budget.Release(partReserve)
 				return err
 			}
 		}
 	}
 	for i := range fanout {
-		if err := subP[i].flush(store, vsp1KindKV64); err != nil {
+		if err := subP[i].flush(store, vsp1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 			budget.Release(partReserve)
 			return err
 		}
+		subP[i].keys, subP[i].vals = nil, nil
 	}
 	_ = pf.Remove()
 	pf = nil
@@ -1182,33 +1264,31 @@ func oocJoinPartition(
 			}
 			continue
 		}
-		if err := oocJoinPartition(store, sbf, spf, level+1, emit, st); err != nil {
+		if err := oocJoinPartition(store, sbf, spf, level+1, emit, st, jsc); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func oocIsSingleKeyFile(bf *OOCSpillFile) bool {
-	br, err := bf.OpenReader()
-	if err != nil {
+func oocIsSingleKeyFile(bf *OOCSpillFile, jsc *oocJoinScratch) bool {
+	if err := bf.resetReader(&jsc.rd); err != nil {
 		return false
 	}
-	var tk, tv []int64
 	first := true
 	var key0 int64
 	for {
-		cnt, data, rerr := br.ReadNext(vsp1KindKV64)
+		cnt, data, rerr := jsc.rd.ReadNext(vsp1KindKV64)
 		if errors.Is(rerr, io.EOF) {
 			return true
 		}
 		if rerr != nil {
 			return false
 		}
-		if err := oocDecodeKVColumnar(data, cnt, &tk, &tv); err != nil {
+		if err := oocDecodeKVColumnar(data, cnt, &jsc.tk, &jsc.tv); err != nil {
 			return false
 		}
-		for _, k := range tk {
+		for _, k := range jsc.tk {
 			if first {
 				key0 = k
 				first = false
@@ -1224,6 +1304,7 @@ func oocBlockNestedLoopJoin(
 	bf, pf *OOCSpillFile,
 	emit func(key, buildVal, probeVal int64),
 	st *OOCExecStats,
+	jsc *oocJoinScratch,
 ) error {
 	budget := store.budget
 	chunkRows := max(64, int((budget.Limit()/2)/36))
@@ -1233,38 +1314,38 @@ func oocBlockNestedLoopJoin(
 	}
 	defer budget.Release(chunkBytes)
 
-	br, err := bf.OpenReader()
-	if err != nil {
+	if err := bf.resetReader(&jsc.rd); err != nil {
 		return err
 	}
-	cKeys := make([]int64, 0, chunkRows)
-	cVals := make([]int64, 0, chunkRows)
-	var tk, tv []int64
-	var ht oocJoinHT
+	cKeys := jsc.bKeys[:0]
+	cVals := jsc.bVals[:0]
+	if cap(cKeys) < chunkRows {
+		cKeys = make([]int64, 0, chunkRows)
+		cVals = make([]int64, 0, chunkRows)
+	}
+	var pRD oocBlockReader
 
 	flushChunk := func() error {
 		if len(cKeys) == 0 {
 			return nil
 		}
-		ht.build(cKeys, cVals)
-		pr, perr := pf.OpenReader()
-		if perr != nil {
+		jsc.ht.build(cKeys, cVals)
+		if perr := pf.resetReader(&pRD); perr != nil {
 			return perr
 		}
-		var pk, pv []int64
 		for {
-			pc, pdata, prerr := pr.ReadNext(vsp1KindKV64)
+			pc, pdata, prerr := pRD.ReadNext(vsp1KindKV64)
 			if errors.Is(prerr, io.EOF) {
 				break
 			}
 			if prerr != nil {
 				return prerr
 			}
-			if err := oocDecodeKVColumnar(pdata, pc, &pk, &pv); err != nil {
+			if err := oocDecodeKVColumnar(pdata, pc, &jsc.pk, &jsc.pv); err != nil {
 				return err
 			}
-			for i := range pk {
-				st.RowsOut += ht.probe(pk[i], pv[i], emit)
+			for i := range jsc.pk {
+				st.RowsOut += jsc.ht.probe(jsc.pk[i], jsc.pv[i], emit)
 			}
 		}
 		cKeys = cKeys[:0]
@@ -1273,19 +1354,19 @@ func oocBlockNestedLoopJoin(
 	}
 
 	for {
-		cnt, data, rerr := br.ReadNext(vsp1KindKV64)
+		cnt, data, rerr := jsc.rd.ReadNext(vsp1KindKV64)
 		if errors.Is(rerr, io.EOF) {
 			break
 		}
 		if rerr != nil {
 			return rerr
 		}
-		if err := oocDecodeKVColumnar(data, cnt, &tk, &tv); err != nil {
+		if err := oocDecodeKVColumnar(data, cnt, &jsc.tk, &jsc.tv); err != nil {
 			return err
 		}
-		for i := range tk {
-			cKeys = append(cKeys, tk[i])
-			cVals = append(cVals, tv[i])
+		for i := range jsc.tk {
+			cKeys = append(cKeys, jsc.tk[i])
+			cVals = append(cVals, jsc.tv[i])
 			if len(cKeys) >= chunkRows {
 				if err := flushChunk(); err != nil {
 					return err
@@ -1293,6 +1374,8 @@ func oocBlockNestedLoopJoin(
 			}
 		}
 	}
+	jsc.bKeys = cKeys[:0]
+	jsc.bVals = cVals[:0]
 	return flushChunk()
 }
 
@@ -1413,18 +1496,17 @@ func oocDecodeAggColumnar(src []byte, rows uint32, dst *[]OOCAggRow) error {
 type oocAggPartBuf struct {
 	file *OOCSpillFile
 	rows []OOCAggRow
-	raw  []byte
 }
 
-func (p *oocAggPartBuf) add(store *OOCSpillStore, row OOCAggRow, limit int) error {
+func (p *oocAggPartBuf) add(store *OOCSpillStore, row OOCAggRow, limit int, raw *[]byte, ws *oocSpillWriteScratch) error {
 	p.rows = append(p.rows, row)
 	if len(p.rows) >= limit {
-		return p.flush(store)
+		return p.flush(store, raw, ws)
 	}
 	return nil
 }
 
-func (p *oocAggPartBuf) flush(store *OOCSpillStore) error {
+func (p *oocAggPartBuf) flush(store *OOCSpillStore, raw *[]byte, ws *oocSpillWriteScratch) error {
 	if len(p.rows) == 0 {
 		return nil
 	}
@@ -1435,12 +1517,30 @@ func (p *oocAggPartBuf) flush(store *OOCSpillStore) error {
 		}
 		p.file = f
 	}
-	p.raw = oocEncodeAggColumnar(p.raw[:0], p.rows)
-	if err := p.file.WriteBlock(vsp1KindAgg64, uint32(len(p.rows)), p.raw); err != nil {
+	*raw = oocEncodeAggColumnar((*raw)[:0], p.rows)
+	if err := p.file.writeBlockScratch(vsp1KindAgg64, uint32(len(p.rows)), *raw, ws); err != nil {
 		return err
 	}
 	p.rows = p.rows[:0]
 	return nil
+}
+
+type oocGroupByScratch struct {
+	slots []oocAggSlot
+	batch []OOCAggRow
+	rd    oocBlockReader
+	raw   []byte
+	ws    oocSpillWriteScratch
+}
+
+func (g *oocGroupByScratch) takeSlots(sz int) []oocAggSlot {
+	if cap(g.slots) < sz {
+		g.slots = make([]oocAggSlot, sz)
+	} else {
+		g.slots = g.slots[:sz]
+		clear(g.slots)
+	}
+	return g.slots
 }
 
 // OOCGroupBy computes exact COUNT/SUM/MIN/MAX grouped by Key strictly within
@@ -1476,8 +1576,9 @@ func OOCGroupBy(
 	if !budget.Reserve(htBytes) {
 		return st, ErrOOCBudgetExceeded
 	}
+	var gsc oocGroupByScratch
 	ht := oocAggHT{
-		slots: make([]oocAggSlot, sz),
+		slots: gsc.takeSlots(sz),
 		mask:  uint64(sz - 1),
 	}
 	htHeld := true
@@ -1519,6 +1620,11 @@ func OOCGroupBy(
 				partReserve = budget.Limit() / 2
 			}
 			parts = make([]oocAggPartBuf, fanout)
+			rowSlab := make([]OOCAggRow, fanout*partLimit)
+			for i := range fanout {
+				off := i * partLimit
+				parts[i].rows = rowSlab[off : off : off+partLimit]
+			}
 		}
 		for i := range ht.slots {
 			s := &ht.slots[i]
@@ -1526,7 +1632,7 @@ func OOCGroupBy(
 				continue
 			}
 			p := oocRadixHash(s.key, 0) & mask
-			if err := parts[p].add(store, OOCAggRow{Key: s.key, Count: s.cnt, Sum: s.sum, Min: s.min, Max: s.max}, partLimit); err != nil {
+			if err := parts[p].add(store, OOCAggRow{Key: s.key, Count: s.cnt, Sum: s.sum, Min: s.min, Max: s.max}, partLimit, &gsc.raw, &gsc.ws); err != nil {
 				return err
 			}
 			*s = oocAggSlot{}
@@ -1573,9 +1679,10 @@ func OOCGroupBy(
 	}
 	releaseHT()
 	for i := range fanout {
-		if err := parts[i].flush(store); err != nil {
+		if err := parts[i].flush(store, &gsc.raw, &gsc.ws); err != nil {
 			return st, err
 		}
+		parts[i].rows = nil
 	}
 
 	for i := range fanout {
@@ -1584,7 +1691,7 @@ func OOCGroupBy(
 		if f == nil {
 			continue
 		}
-		if err := oocGroupByPartition(store, f, 1, emit, &st); err != nil {
+		if err := oocGroupByPartition(store, f, 1, emit, &st, &gsc); err != nil {
 			return st, err
 		}
 	}
@@ -1597,6 +1704,7 @@ func oocGroupByPartition(
 	level int,
 	emit func(OOCAggRow),
 	st *OOCExecStats,
+	gsc *oocGroupByScratch,
 ) error {
 	defer func() {
 		if f != nil {
@@ -1620,7 +1728,7 @@ func oocGroupByPartition(
 		return ErrOOCBudgetExceeded
 	}
 	ht := oocAggHT{
-		slots: make([]oocAggSlot, sz),
+		slots: gsc.takeSlots(sz),
 		mask:  uint64(sz - 1),
 	}
 	htHeld := true
@@ -1651,6 +1759,11 @@ func oocGroupByPartition(
 		if !spilled {
 			spilled = true
 			subParts = make([]oocAggPartBuf, fanout)
+			rowSlab := make([]OOCAggRow, fanout*partLimit)
+			for i := range fanout {
+				off := i * partLimit
+				subParts[i].rows = rowSlab[off : off : off+partLimit]
+			}
 		}
 		for i := range ht.slots {
 			s := &ht.slots[i]
@@ -1658,7 +1771,7 @@ func oocGroupByPartition(
 				continue
 			}
 			p := oocRadixHash(s.key, level) & mask
-			if err := subParts[p].add(store, OOCAggRow{Key: s.key, Count: s.cnt, Sum: s.sum, Min: s.min, Max: s.max}, partLimit); err != nil {
+			if err := subParts[p].add(store, OOCAggRow{Key: s.key, Count: s.cnt, Sum: s.sum, Min: s.min, Max: s.max}, partLimit, &gsc.raw, &gsc.ws); err != nil {
 				return err
 			}
 			*s = oocAggSlot{}
@@ -1667,23 +1780,21 @@ func oocGroupByPartition(
 		return nil
 	}
 
-	r, err := f.OpenReader()
-	if err != nil {
+	if err := f.resetReader(&gsc.rd); err != nil {
 		return err
 	}
-	var batch []OOCAggRow
 	for {
-		cnt, data, rerr := r.ReadNext(vsp1KindAgg64)
+		cnt, data, rerr := gsc.rd.ReadNext(vsp1KindAgg64)
 		if errors.Is(rerr, io.EOF) {
 			break
 		}
 		if rerr != nil {
 			return rerr
 		}
-		if err := oocDecodeAggColumnar(data, cnt, &batch); err != nil {
+		if err := oocDecodeAggColumnar(data, cnt, &gsc.batch); err != nil {
 			return err
 		}
-		for _, ar := range batch {
+		for _, ar := range gsc.batch {
 			if !ht.merge(ar.Key, ar.Count, ar.Sum, ar.Min, ar.Max, level) {
 				if err := flushSub(); err != nil {
 					return err
@@ -1710,9 +1821,10 @@ func oocGroupByPartition(
 	}
 	releaseHT()
 	for i := range fanout {
-		if err := subParts[i].flush(store); err != nil {
+		if err := subParts[i].flush(store, &gsc.raw, &gsc.ws); err != nil {
 			return err
 		}
+		subParts[i].rows = nil
 	}
 	for i := range fanout {
 		sf := subParts[i].file
@@ -1720,7 +1832,7 @@ func oocGroupByPartition(
 		if sf == nil {
 			continue
 		}
-		if err := oocGroupByPartition(store, sf, level+1, emit, st); err != nil {
+		if err := oocGroupByPartition(store, sf, level+1, emit, st, gsc); err != nil {
 			return err
 		}
 	}
@@ -1977,6 +2089,9 @@ func OOCExternalSortInt64(
 			return 0
 		})
 	}
+	var ws oocSpillWriteScratch
+	var runKS, runVS []int64
+	var runRaw []byte
 	flushRun := func() error {
 		if len(buf) == 0 {
 			return nil
@@ -1989,19 +2104,17 @@ func OOCExternalSortInt64(
 			return err
 		}
 		const blockRows = 4096
-		var ks, vs []int64
-		var raw []byte
 		for s := 0; s < len(buf); s += blockRows {
 			e := min(s+blockRows, len(buf))
 			n := e - s
-			ks = ks[:0]
-			vs = vs[:0]
+			runKS = runKS[:0]
+			runVS = runVS[:0]
 			for i := s; i < e; i++ {
-				ks = append(ks, buf[i].Key)
-				vs = append(vs, buf[i].Val)
+				runKS = append(runKS, buf[i].Key)
+				runVS = append(runVS, buf[i].Val)
 			}
-			raw = oocEncodeKVColumnar(raw[:0], ks, vs)
-			if err := f.WriteBlock(vsp1KindSortI64, uint32(n), raw); err != nil {
+			runRaw = oocEncodeKVColumnar(runRaw[:0], runKS, runVS)
+			if err := f.writeBlockScratch(vsp1KindSortI64, uint32(n), runRaw, &ws); err != nil {
 				_ = f.Remove()
 				return err
 			}
@@ -2060,20 +2173,20 @@ func OOCExternalSortInt64(
 			return st, err
 		}
 		const blockRows = 4096
-		var ks, vs []int64
-		var raw []byte
+		runKS = runKS[:0]
+		runVS = runVS[:0]
 		var wErr error
 		mErr := oocMergeKVRuns(store, group, func(r OOCRowKV) {
 			if wErr != nil {
 				return
 			}
-			ks = append(ks, r.Key)
-			vs = append(vs, r.Val)
-			if len(ks) >= blockRows {
-				raw = oocEncodeKVColumnar(raw[:0], ks, vs)
-				wErr = outFile.WriteBlock(vsp1KindSortI64, uint32(len(ks)), raw)
-				ks = ks[:0]
-				vs = vs[:0]
+			runKS = append(runKS, r.Key)
+			runVS = append(runVS, r.Val)
+			if len(runKS) >= blockRows {
+				runRaw = oocEncodeKVColumnar(runRaw[:0], runKS, runVS)
+				wErr = outFile.writeBlockScratch(vsp1KindSortI64, uint32(len(runKS)), runRaw, &ws)
+				runKS = runKS[:0]
+				runVS = runVS[:0]
 			}
 		})
 		for _, f := range group {
@@ -2086,9 +2199,9 @@ func OOCExternalSortInt64(
 			}
 			return st, wErr
 		}
-		if len(ks) > 0 {
-			raw = oocEncodeKVColumnar(raw[:0], ks, vs)
-			if err := outFile.WriteBlock(vsp1KindSortI64, uint32(len(ks)), raw); err != nil {
+		if len(runKS) > 0 {
+			runRaw = oocEncodeKVColumnar(runRaw[:0], runKS, runVS)
+			if err := outFile.writeBlockScratch(vsp1KindSortI64, uint32(len(runKS)), runRaw, &ws); err != nil {
 				_ = outFile.Remove()
 				return st, err
 			}
@@ -2116,7 +2229,7 @@ func oocMergeKVRuns(store *OOCSpillStore, runs []*OOCSpillFile, emit func(OOCRow
 		return nil
 	}
 	type runCursor struct {
-		rd   *oocBlockReader
+		rd   oocBlockReader
 		keys []int64
 		vals []int64
 		pos  int
@@ -2153,11 +2266,9 @@ func oocMergeKVRuns(store *OOCSpillStore, runs []*OOCSpillFile, emit func(OOCRow
 		return nil
 	}
 	for i, f := range runs {
-		rd, err := f.OpenReader()
-		if err != nil {
+		if err := f.resetReader(&cursors[i].rd); err != nil {
 			return err
 		}
-		cursors[i].rd = rd
 		if err := refill(i); err != nil {
 			return err
 		}
@@ -2238,6 +2349,8 @@ func OOCExternalSortGermanStrings(
 		}
 	}()
 
+	var ws oocSpillWriteScratch
+	var runRaw []byte
 	flushRun := func() error {
 		if len(buf) == 0 {
 			return nil
@@ -2250,11 +2363,10 @@ func OOCExternalSortGermanStrings(
 			return err
 		}
 		const blockRows = 2048
-		var raw []byte
 		for s := 0; s < len(buf); s += blockRows {
 			e := min(s+blockRows, len(buf))
-			raw = oocEncodeGStrColumnar(raw[:0], buf[s:e])
-			if err := f.WriteBlock(vsp1KindSortGStr, uint32(e-s), raw); err != nil {
+			runRaw = oocEncodeGStrColumnar(runRaw[:0], buf[s:e])
+			if err := f.writeBlockScratch(vsp1KindSortGStr, uint32(e-s), runRaw, &ws); err != nil {
 				_ = f.Remove()
 				return err
 			}
@@ -2314,7 +2426,6 @@ func OOCExternalSortGermanStrings(
 			return st, err
 		}
 		var chunk []OOCGermanRow
-		var raw []byte
 		var wErr error
 		mErr := oocMergeGStrRuns(store, group, func(r OOCGermanRow) {
 			if wErr != nil {
@@ -2322,8 +2433,8 @@ func OOCExternalSortGermanStrings(
 			}
 			chunk = append(chunk, r)
 			if len(chunk) >= 2048 {
-				raw = oocEncodeGStrColumnar(raw[:0], chunk)
-				wErr = outFile.WriteBlock(vsp1KindSortGStr, uint32(len(chunk)), raw)
+				runRaw = oocEncodeGStrColumnar(runRaw[:0], chunk)
+				wErr = outFile.writeBlockScratch(vsp1KindSortGStr, uint32(len(chunk)), runRaw, &ws)
 				chunk = chunk[:0]
 			}
 		})
@@ -2338,8 +2449,8 @@ func OOCExternalSortGermanStrings(
 			return st, wErr
 		}
 		if len(chunk) > 0 {
-			raw = oocEncodeGStrColumnar(raw[:0], chunk)
-			if err := outFile.WriteBlock(vsp1KindSortGStr, uint32(len(chunk)), raw); err != nil {
+			runRaw = oocEncodeGStrColumnar(runRaw[:0], chunk)
+			if err := outFile.writeBlockScratch(vsp1KindSortGStr, uint32(len(chunk)), runRaw, &ws); err != nil {
 				_ = outFile.Remove()
 				return st, err
 			}
@@ -2367,7 +2478,7 @@ func oocMergeGStrRuns(store *OOCSpillStore, runs []*OOCSpillFile, emit func(OOCG
 		return nil
 	}
 	type gCursor struct {
-		rd   *oocBlockReader
+		rd   oocBlockReader
 		rows []OOCGermanRow
 		pos  int
 		done bool
@@ -2403,11 +2514,9 @@ func oocMergeGStrRuns(store *OOCSpillStore, runs []*OOCSpillFile, emit func(OOCG
 		return nil
 	}
 	for i, f := range runs {
-		rd, err := f.OpenReader()
-		if err != nil {
+		if err := f.resetReader(&cursors[i].rd); err != nil {
 			return err
 		}
-		cursors[i].rd = rd
 		if err := refill(i); err != nil {
 			return err
 		}

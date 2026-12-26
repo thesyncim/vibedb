@@ -114,7 +114,8 @@ type CompressedExecScratch struct {
 	tbResult    columnbatch.TimeBucketDictResult
 	tbDeclined  bool
 	tbScratch   tbMergeScratch
-	parBlocks   [][]byte
+	parArena    []byte
+	parOffs     []uint64
 	parRows     []int
 }
 
@@ -141,14 +142,16 @@ type tbMergeScratch struct {
 }
 
 type joinDimBlock struct {
-	stripeOff int
-	stripeLen int
-	rows      int
-	hasSel    bool
-	selOff    int
-	selLen    int
-	decoded   []*columnbatch.Batch
-	joinCols  []*columnbatch.Batch // lazily populated only for small non-dict dim blocks
+	stripeOff  int
+	stripeLen  int
+	rows       int
+	hasSel     bool
+	selOff     int
+	selLen     int
+	decodedOff uint32
+	decodedLen uint32
+	joinOff    uint32
+	joinLen    uint32
 }
 
 type joinGroupEntry struct {
@@ -166,6 +169,8 @@ type joinExecScratch struct {
 	dimCols      []int
 	factCols     []int
 	dimBlocks    []joinDimBlock
+	dimDecoded   []*columnbatch.Batch
+	dimJoinCols  []*columnbatch.Batch // lazily populated only for small non-dict dim blocks
 	singleColIdx [1]int
 	mergedGroups []joinGroupEntry
 	mergedAggs   []columnarAggState
@@ -604,11 +609,63 @@ func evalCompressedPreds(
 	return sc.sel, hasSel, residual, nil
 }
 
-func evalResidualRow(b *columnbatch.Batch, row int, colPos map[int]int, preds []CompressedPredicate) bool {
+func containsFoldASCII(haystack, needle []byte) bool {
+	if len(needle) == 0 {
+		return true
+	}
+	if len(needle) > len(haystack) {
+		return false
+	}
+	for i := range haystack {
+		if haystack[i] >= 0x80 {
+			return bytes.Contains(bytes.ToLower(haystack), bytes.ToLower(needle))
+		}
+	}
+	for i := range needle {
+		if needle[i] >= 0x80 {
+			return bytes.Contains(bytes.ToLower(haystack), bytes.ToLower(needle))
+		}
+	}
+	first := needle[0]
+	if first >= 'A' && first <= 'Z' {
+		first += 'a' - 'A'
+	}
+	limit := len(haystack) - len(needle)
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < len(needle); j++ {
+			a := haystack[i+j]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			b := needle[j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func evalResidualRow(b *columnbatch.Batch, row int, cols []int, preds []CompressedPredicate) bool {
 	for i := range preds {
 		p := &preds[i]
-		ci, ok := colPos[p.Col]
-		if !ok {
+		ci := joinColPos(cols, p.Col)
+		if ci < 0 {
 			return false
 		}
 		col := &b.Cols[ci]
@@ -655,7 +712,7 @@ func evalResidualRow(b *columnbatch.Batch, row int, colPos map[int]int, preds []
 		case PredBytesTokens:
 			v := col.Bytes(row)
 			for _, tok := range p.Tokens {
-				if !bytes.Contains(bytes.ToLower(v), bytes.ToLower(tok)) {
+				if !containsFoldASCII(v, tok) {
 					return false
 				}
 			}
@@ -779,24 +836,14 @@ func ScanCompressedFiltered(
 
 		// Build deduplicated decode column list covering projCols + any residual preds.
 		needCols := sc.projCols[:0]
-		var colPos map[int]int
-		if len(residual) > 0 {
-			colPos = make(map[int]int, len(projCols)+len(residual))
-		}
 		for _, ci := range projCols {
 			if !slices.Contains(needCols, ci) {
-				if colPos != nil {
-					colPos[ci] = len(needCols)
-				}
 				needCols = append(needCols, ci)
 			}
 		}
 		for i := range residual {
 			ci := residual[i].Col
 			if !slices.Contains(needCols, ci) {
-				if colPos != nil {
-					colPos[ci] = len(needCols)
-				}
 				needCols = append(needCols, ci)
 			}
 		}
@@ -817,7 +864,7 @@ func ScanCompressedFiltered(
 					}
 				} else {
 					for r := 0; r < chunkRows; r++ {
-						if evalResidualRow(dst, r, colPos, residual) {
+						if evalResidualRow(dst, r, needCols, residual) {
 							sc.chunkSel = append(sc.chunkSel, uint32(r))
 						}
 					}
@@ -847,7 +894,7 @@ func ScanCompressedFiltered(
 			sc.chunkSel = sc.chunkSel[:0]
 			for si < len(sel) && int(sel[si]) < chunkEnd {
 				localRow := int(sel[si]) - chunkStart
-				if len(residual) == 0 || evalResidualRow(dst, localRow, colPos, residual) {
+				if len(residual) == 0 || evalResidualRow(dst, localRow, needCols, residual) {
 					sc.chunkSel = append(sc.chunkSel, uint32(localRow))
 				}
 				si++
@@ -1518,7 +1565,8 @@ func scanWideBlocksParallel(
 		return totalStats, nil
 	}
 	coord := workerScratches[0]
-	blocks := coord.parBlocks[:0]
+	parArena := coord.parArena[:0]
+	parOffs := append(coord.parOffs[:0], 0)
 	bRows := coord.parRows[:0]
 	err := snap.ScanColumnarRawStripesInto(&coord.rawScan, func(v *durable.ColumnarRawBlockView) error {
 		totalStats.BlocksTotal++
@@ -1540,34 +1588,30 @@ func scanWideBlocksParallel(
 		} else {
 			totalStats.InlineBlocksRead++
 		}
-		idx := len(blocks)
-		var buf []byte
-		if idx < cap(blocks) {
-			buf = blocks[:cap(blocks)][idx][:0]
-		}
-		stripe, merr := v.MaterializeStripeInto(buf)
+		stripe, merr := v.MaterializeStripeInto(coord.stripeBuf)
 		if merr != nil {
 			return merr
 		}
-		if !v.HasStripeOverflow() {
-			buf = append(buf[:0], stripe...)
-			stripe = buf
+		if v.HasStripeOverflow() {
+			coord.stripeBuf = stripe
 		}
-		blocks = append(blocks, stripe)
+		parArena = append(parArena, stripe...)
+		parOffs = append(parOffs, uint64(len(parArena)))
 		bRows = append(bRows, v.Rows())
 		return nil
 	})
-	coord.parBlocks = blocks
+	coord.parArena = parArena
+	coord.parOffs = parOffs
 	coord.parRows = bRows
 	if err != nil {
 		return totalStats, err
 	}
-	nBlocks := len(blocks)
+	nBlocks := len(bRows)
 	if nBlocks == 0 {
 		return totalStats, nil
 	}
 	processBlock := func(wIdx int, sc *CompressedExecScratch, bi int) (uint64, error) {
-		stripe := blocks[bi]
+		stripe := parArena[parOffs[bi]:parOffs[bi+1]]
 		rows := bRows[bi]
 		var (
 			sel      []uint32
@@ -3035,28 +3079,20 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	jcs.dimArena = jcs.dimArena[:0]
 	jcs.dimSelMap = jcs.dimSelMap[:0]
 	dimDeclined := false
+	jcs.dimDecoded = jcs.dimDecoded[:0]
+	jcs.dimJoinCols = jcs.dimJoinCols[:0]
 	releaseDimBlocks := func() {
-		for i := range dimBlocks {
-			for _, b := range dimBlocks[i].decoded {
-				columnbatch.PutBatch(b)
-			}
-			clear(dimBlocks[i].decoded)
-			dimBlocks[i].decoded = dimBlocks[i].decoded[:0]
-			for _, b := range dimBlocks[i].joinCols {
-				columnbatch.PutBatch(b)
-			}
-			clear(dimBlocks[i].joinCols)
-			dimBlocks[i].joinCols = dimBlocks[i].joinCols[:0]
+		for _, b := range jcs.dimDecoded {
+			columnbatch.PutBatch(b)
 		}
+		clear(jcs.dimDecoded)
+		jcs.dimDecoded = jcs.dimDecoded[:0]
+		for _, b := range jcs.dimJoinCols {
+			columnbatch.PutBatch(b)
+		}
+		clear(jcs.dimJoinCols)
+		jcs.dimJoinCols = jcs.dimJoinCols[:0]
 		jcs.dimBlocks = dimBlocks[:0]
-	}
-
-	dimColMap := func(cols []int) map[int]int {
-		m := make(map[int]int, len(cols))
-		for i, c := range cols {
-			m[c] = i
-		}
-		return m
 	}
 
 	for _, ds := range spec.DimSnaps {
@@ -3117,6 +3153,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 				db.selOff = selOff
 				db.selLen = v.Rows()
 			}
+			db.decodedOff = uint32(len(jcs.dimDecoded))
 			if len(dimCols) > 0 {
 				for start := 0; start < v.Rows(); start += columnbatch.MaxBatchRows {
 					cr := min(columnbatch.MaxBatchRows, v.Rows()-start)
@@ -3125,11 +3162,11 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 						columnbatch.PutBatch(b)
 						return derr
 					}
-					db.decoded = append(db.decoded, b)
+					jcs.dimDecoded = append(jcs.dimDecoded, b)
 				}
 			}
+			db.decodedLen = uint32(len(jcs.dimDecoded)) - db.decodedOff
 			if len(residual) > 0 {
-				dimPosMap := dimColMap(dimCols)
 				if db.selLen == 0 {
 					db.hasSel = true
 					selOff := len(jcs.dimSelMap)
@@ -3154,20 +3191,21 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 					if !sm[r] {
 						continue
 					}
-					b := db.decoded[r/columnbatch.MaxBatchRows]
+					b := jcs.dimDecoded[int(db.decodedOff)+r/columnbatch.MaxBatchRows]
 					lr := r % columnbatch.MaxBatchRows
-					if evalResidualRow(b, lr, dimPosMap, residual) {
+					if evalResidualRow(b, lr, dimCols, residual) {
 						anyDim = true
 					} else {
 						sm[r] = false
 					}
 				}
 				if !anyDim {
-					for _, b := range db.decoded {
+					tail := jcs.dimDecoded[db.decodedOff:]
+					for _, b := range tail {
 						columnbatch.PutBatch(b)
 					}
-					clear(db.decoded)
-					db.decoded = db.decoded[:0]
+					clear(tail)
+					jcs.dimDecoded = jcs.dimDecoded[:db.decodedOff]
 					return nil
 				}
 			}
@@ -3175,6 +3213,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 			// decode join col once so unique-PK/name dimensions (encoded as EncPlain/EncFSST)
 			// can still probe compressed fact EncDict/EncRLE/EncConst stripes with zero
 			// fact string decompression.
+			db.joinOff = uint32(len(jcs.dimJoinCols))
 			if joinColPos(dimCols, spec.DimCol) < 0 && v.Rows() <= 256 {
 				jcs.singleColIdx[0] = spec.DimCol
 				for start := 0; start < v.Rows(); start += columnbatch.MaxBatchRows {
@@ -3184,9 +3223,10 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 						columnbatch.PutBatch(b)
 						return derr
 					}
-					db.joinCols = append(db.joinCols, b)
+					jcs.dimJoinCols = append(jcs.dimJoinCols, b)
 				}
 			}
+			db.joinLen = uint32(len(jcs.dimJoinCols)) - db.joinOff
 			dimBlocks = append(dimBlocks, db)
 			return nil
 		})
@@ -3210,7 +3250,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		slot := joinColPos(dimCols, colIdx)
 		chunk := row / columnbatch.MaxBatchRows
 		local := row % columnbatch.MaxBatchRows
-		return &db.decoded[chunk].Cols[slot], local
+		return &jcs.dimDecoded[int(db.decodedOff)+chunk].Cols[slot], local
 	}
 	dimRowAllowed := func(db *joinDimBlock, br uint32) bool {
 		if !db.hasSel {
@@ -3266,16 +3306,6 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 				break
 			}
 		}
-	}
-	var factPosMap map[int]int
-	getFactPosMap := func() map[int]int {
-		if factPosMap == nil {
-			factPosMap = make(map[int]int, len(factCols))
-			for i, c := range factCols {
-				factPosMap[c] = i
-			}
-		}
-		return factPosMap
 	}
 	dimJoinSlot := joinColPos(dimCols, spec.DimCol)
 
@@ -3375,7 +3405,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 					jw.declined = true
 					return errColumnarNeedFallback
 				}
-				if dimJoinSlot < 0 && len(db.joinCols) == 0 {
+				if dimJoinSlot < 0 && db.joinLen == 0 {
 					jw.declined = true
 					return errColumnarNeedFallback
 				}
@@ -3390,10 +3420,10 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 					var dc *columnbatch.Column
 					var dl int
 					if dimJoinSlot >= 0 {
-						dc = &db.decoded[br/columnbatch.MaxBatchRows].Cols[dimJoinSlot]
+						dc = &jcs.dimDecoded[int(db.decodedOff)+br/columnbatch.MaxBatchRows].Cols[dimJoinSlot]
 						dl = br % columnbatch.MaxBatchRows
 					} else {
-						dc = &db.joinCols[br/columnbatch.MaxBatchRows].Cols[0]
+						dc = &jcs.dimJoinCols[int(db.joinOff)+br/columnbatch.MaxBatchRows].Cols[0]
 						dl = br % columnbatch.MaxBatchRows
 					}
 					if dc.IsNull(dl) {
@@ -3556,10 +3586,6 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 				return &factBatch.Cols[joinColPos(decodeFactCols, colIdx)], local, nil
 			}
 
-			var resMap map[int]int
-			if hasResidual {
-				resMap = getFactPosMap()
-			}
 			for i := range matched {
 				pair := matched[i]
 				db := &dimBlocks[matchedDim[i]]
@@ -3571,7 +3597,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 					if derr != nil {
 						return derr
 					}
-					if !evalResidualRow(factBatch, local, resMap, residual) {
+					if !evalResidualRow(factBatch, local, factCols, residual) {
 						continue
 					}
 					jw.pairs++
