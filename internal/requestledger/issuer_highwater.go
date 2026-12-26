@@ -24,7 +24,6 @@ const (
 )
 
 var (
-	issuerDigestDomain          = []byte("vibedb/request-ledger/issuer\x00")
 	issuerHighwaterMagic        = [4]byte{'V', 'R', 'L', 'K'}
 	issuerHighwaterDigestDomain = []byte("vibedb/request-ledger/issuer-highwater\x00")
 	issuerSequenceMagic         = [4]byte{'V', 'R', 'L', 'V'}
@@ -55,36 +54,33 @@ func (identity IssuerIdentity) Valid() bool {
 		identity.IssuerEpoch != 0 && identity.IssuerLane != (IssuerLane{})
 }
 
+func issuerDomainDigest(domain string, scope ScopeKind, tenant Digest, principal PrincipalID, epoch uint64, lane IssuerLane) Digest {
+	var framed [64 + 8 + 32 + 16 + 8 + 8]byte
+	n := copy(framed[:], domain)
+	framed[n] = byte(scope)
+	n += 8
+	n += copy(framed[n:], tenant[:])
+	n += copy(framed[n:], principal[:])
+	binary.LittleEndian.PutUint64(framed[n:n+8], epoch)
+	n += 8
+	n += copy(framed[n:], lane[:])
+	return Digest(sha256.Sum256(framed[:n]))
+}
+
 func IssuerDigest(identity IssuerIdentity) (Digest, error) {
 	if !identity.Valid() {
 		return Digest{}, ErrInvalidKey
 	}
-	const domain = "vibedb/request-ledger/issuer\x00"
-	var framed [len(domain) + 8 + 32 + 16 + 8 + 8]byte
-	at := copy(framed[:], issuerDigestDomain)
-	framed[at] = byte(identity.Scope)
-	at += 8
-	at += copy(framed[at:], identity.TenantDigest[:])
-	at += copy(framed[at:], identity.Principal[:])
-	binary.LittleEndian.PutUint64(framed[at:at+8], identity.IssuerEpoch)
-	copy(framed[at+8:], identity.IssuerLane[:])
-	return Digest(sha256.Sum256(framed[:])), nil
+	return issuerDomainDigest("vibedb/request-ledger/issuer\x00",
+		identity.Scope, identity.TenantDigest, identity.Principal, identity.IssuerEpoch, identity.IssuerLane), nil
 }
 
 func issuerHome(identity IssuerIdentity) (LedgerHome, error) {
 	if !identity.Valid() {
 		return LedgerHome{}, ErrInvalidKey
 	}
-	const domain = "vibedb/request-ledger/issuer-home\x00"
-	var framed [len(domain) + 8 + 32 + 16 + 8 + 8]byte
-	at := copy(framed[:], domain)
-	framed[at] = byte(identity.Scope)
-	at += 8
-	at += copy(framed[at:], identity.TenantDigest[:])
-	at += copy(framed[at:], identity.Principal[:])
-	binary.LittleEndian.PutUint64(framed[at:at+8], identity.IssuerEpoch)
-	copy(framed[at+8:], identity.IssuerLane[:])
-	return LedgerHome(sha256.Sum256(framed[:])), nil
+	return LedgerHome(issuerDomainDigest("vibedb/request-ledger/issuer-home\x00",
+		identity.Scope, identity.TenantDigest, identity.Principal, identity.IssuerEpoch, identity.IssuerLane)), nil
 }
 
 type IssuerHighwaterRecord struct {
@@ -204,23 +200,30 @@ func validateIssuerHighwater(record IssuerHighwaterRecord) error {
 	issuer, issuerErr := IssuerDigest(record.Identity)
 	home, homeErr := issuerHome(record.Identity)
 	if issuerErr != nil || homeErr != nil || issuer != record.IssuerDigest || home != record.Home ||
-		record.Revision == 0 || record.HighwaterSequence > record.AdmittedSequence ||
-		(record.HighwaterSequence == 0) !=
-			(!nonzeroDigest(record.LastKeyDigest) && !nonzeroDigest(record.LastAckDigest) &&
-				!nonzeroDigest(record.PriorHighwaterDigest) && !nonzeroDigest(record.LastAdvanceRequestDigest)) ||
-		record.HighwaterSequence != 0 &&
-			(!nonzeroDigest(record.LastKeyDigest) || !nonzeroDigest(record.LastAckDigest) ||
-				!nonzeroDigest(record.PriorHighwaterDigest) || !nonzeroDigest(record.LastAdvanceRequestDigest)) ||
-		(record.AdmittedSequence == 0) !=
-			(!nonzeroDigest(record.LastAdmissionKeyDigest) &&
-				!nonzeroDigest(record.LastAdmissionRequestDigest) &&
-				!nonzeroDigest(record.LastAdmissionDigest)) ||
-		record.AdmittedSequence != 0 &&
-			(!nonzeroDigest(record.LastAdmissionKeyDigest) ||
-				!nonzeroDigest(record.LastAdmissionRequestDigest) ||
-				!nonzeroDigest(record.LastAdmissionDigest) ||
-				record.LastAdmissionDigest != issuerAdmissionDigest(record)) ||
-		record.HighwaterDigest != issuerHighwaterDigest(record) {
+		record.Revision == 0 || record.HighwaterSequence > record.AdmittedSequence {
+		return ErrCorrupt
+	}
+	if record.HighwaterSequence == 0 {
+		if nonzeroDigest(record.LastKeyDigest) || nonzeroDigest(record.LastAckDigest) ||
+			nonzeroDigest(record.PriorHighwaterDigest) || nonzeroDigest(record.LastAdvanceRequestDigest) {
+			return ErrCorrupt
+		}
+	} else if !nonzeroDigest(record.LastKeyDigest) || !nonzeroDigest(record.LastAckDigest) ||
+		!nonzeroDigest(record.PriorHighwaterDigest) || !nonzeroDigest(record.LastAdvanceRequestDigest) {
+		return ErrCorrupt
+	}
+	if record.AdmittedSequence == 0 {
+		if nonzeroDigest(record.LastAdmissionKeyDigest) ||
+			nonzeroDigest(record.LastAdmissionRequestDigest) ||
+			nonzeroDigest(record.LastAdmissionDigest) {
+			return ErrCorrupt
+		}
+	} else if !nonzeroDigest(record.LastAdmissionKeyDigest) ||
+		!nonzeroDigest(record.LastAdmissionRequestDigest) ||
+		record.LastAdmissionDigest != issuerAdmissionDigest(record) {
+		return ErrCorrupt
+	}
+	if record.HighwaterDigest != issuerHighwaterDigest(record) {
 		return ErrCorrupt
 	}
 	return nil
@@ -337,7 +340,7 @@ func MarkIssuerSequenceGCComplete(
 	ack AckRecord,
 	revision uint64,
 ) (IssuerSequenceRecord, error) {
-	if err := validateIssuerSequence(record); err != nil || errOrNil(validateAck(ack)) != nil ||
+	if err := validateIssuerSequence(record); err != nil || validateAck(ack) != nil ||
 		record.Phase != IssuerSequenceActive || ack.GCPhase != AckGCComplete ||
 		ack.KeyDigest != record.KeyDigest || ack.RequestDigest != record.RequestDigest ||
 		ack.Key.IssuerSequence != record.Sequence || ack.Key.Request != record.Request ||
@@ -469,17 +472,25 @@ type IssuerAdvanceRequest struct {
 	AckDigest               Digest
 }
 
+func validateIssuerSequenceAck(highwater IssuerHighwaterRecord, sequence IssuerSequenceRecord, ack AckRecord) error {
+	if sequence.Phase != IssuerSequenceGCComplete || validateAck(ack) != nil ||
+		ack.GCPhase != AckGCComplete || sequence.IssuerDigest != highwater.IssuerDigest ||
+		sequence.AckDigest != ack.AckDigest || sequence.KeyDigest != ack.KeyDigest ||
+		sequence.RequestDigest != ack.RequestDigest || sequence.Request != ack.Key.Request ||
+		sequence.Sequence != ack.Key.IssuerSequence {
+		return ErrInvalidState
+	}
+	return nil
+}
+
 func NewIssuerAdvanceRequest(
 	highwater IssuerHighwaterRecord,
 	sequence IssuerSequenceRecord,
 	ack AckRecord,
 ) (IssuerAdvanceRequest, error) {
 	if err := validateIssuerHighwater(highwater); err != nil ||
-		errOrNil(validateIssuerSequence(sequence)) != nil || errOrNil(validateAck(ack)) != nil ||
-		sequence.Phase != IssuerSequenceGCComplete || ack.GCPhase != AckGCComplete ||
-		sequence.IssuerDigest != highwater.IssuerDigest || sequence.AckDigest != ack.AckDigest ||
-		sequence.KeyDigest != ack.KeyDigest || sequence.RequestDigest != ack.RequestDigest ||
-		sequence.Request != ack.Key.Request || sequence.Sequence != ack.Key.IssuerSequence {
+		validateIssuerSequence(sequence) != nil ||
+		validateIssuerSequenceAck(highwater, sequence, ack) != nil {
 		return IssuerAdvanceRequest{}, ErrInvalidState
 	}
 	request := IssuerAdvanceRequest{Sequence: sequence.Sequence, IssuerDigest: highwater.IssuerDigest,
@@ -551,16 +562,13 @@ func AdvanceIssuerHighwater(
 	request IssuerAdvanceRequest,
 	revision uint64,
 ) (IssuerHighwaterRecord, error) {
-	if err := validateIssuerHighwater(highwater); err != nil || errOrNil(validateIssuerSequence(sequence)) != nil ||
-		errOrNil(validateAck(ack)) != nil || errOrNil(validateIssuerAdvanceRequest(request)) != nil ||
-		sequence.Phase != IssuerSequenceGCComplete || ack.GCPhase != AckGCComplete ||
+	if err := validateIssuerHighwater(highwater); err != nil || validateIssuerSequence(sequence) != nil ||
+		validateIssuerAdvanceRequest(request) != nil ||
+		validateIssuerSequenceAck(highwater, sequence, ack) != nil ||
 		highwater.HighwaterSequence == ^uint64(0) || sequence.Sequence != highwater.HighwaterSequence+1 ||
 		request.Sequence != sequence.Sequence || request.IssuerDigest != highwater.IssuerDigest ||
 		request.ExpectedHighwaterDigest != highwater.HighwaterDigest ||
 		request.SequenceRecordDigest != sequence.RecordDigest || request.AckDigest != ack.AckDigest ||
-		sequence.IssuerDigest != highwater.IssuerDigest || sequence.AckDigest != ack.AckDigest ||
-		ack.KeyDigest != sequence.KeyDigest || ack.RequestDigest != sequence.RequestDigest ||
-		ack.Key.IssuerSequence != sequence.Sequence || ack.Key.Request != sequence.Request ||
 		!nextRevision(highwater.Revision, revision) {
 		return IssuerHighwaterRecord{}, ErrInvalidState
 	}
@@ -602,13 +610,6 @@ func IssuerHighwaterCoversKey(highwater IssuerHighwaterRecord, key RequestKey) b
 }
 
 func IssuerHighwaterCoversAck(highwater IssuerHighwaterRecord, ack AckRecord) bool {
-	if ack.GCPhase != AckGCComplete || ack.Key.IssuerEpoch == 0 ||
-		ack.Key.IssuerSequence == 0 || ack.Key.IssuerSequence > highwater.HighwaterSequence {
-		return false
-	}
-	identity, err := IssuerIdentityFor(ack.Key)
-	if err != nil || identity != highwater.Identity {
-		return false
-	}
-	return validateIssuerHighwater(highwater) == nil && validateAck(ack) == nil
+	return ack.GCPhase == AckGCComplete && IssuerHighwaterCoversKey(highwater, ack.Key) &&
+		validateAck(ack) == nil
 }

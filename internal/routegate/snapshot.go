@@ -131,21 +131,11 @@ func OpenSnapshot(raw []byte, maxRecords uint64) (*Machine, error) {
 		record := PinRecord{Epoch: binary.LittleEndian.Uint64(encoded[64:72]), State: PinState(encoded[72])}
 		copy(record.Identity[:], encoded[:32])
 		copy(record.Binding[:], encoded[32:64])
-		if record.Identity == (Identity{}) || record.Binding == (Binding{}) ||
-			record.Epoch == 0 || record.Epoch > machine.epoch ||
-			(index != 0 && compareIdentity(&prior, &record.Identity) >= 0) {
+		if index != 0 && compareIdentity(&prior, &record.Identity) >= 0 {
 			return nil, ErrCorrupt
 		}
-		switch record.State {
-		case PinHeld:
-			active++
-		case PinReleased:
-			released++
-		default:
-			return nil, ErrCorrupt
-		}
-		machine.pins[record.Identity] = storedPin{
-			Binding: record.Binding, Epoch: record.Epoch, State: record.State,
+		if err := machine.insertRestoredPin(record, &active, &released); err != nil {
+			return nil, err
 		}
 		prior = record.Identity
 	}

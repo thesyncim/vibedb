@@ -300,21 +300,29 @@ func (record Record) AcquireCertificate() (AcquireCertificate, bool) {
 	return record.acquireCertificateUnchecked()
 }
 
-func (record Record) LeaseCertificate() (LeaseCertificate, bool) {
-	if record.AcquireApplied == 0 || record.LeaseRevision == 0 || record.LeaseApplied == 0 || !record.Valid() {
+func (record Record) leaseCertificate(acquireDigest Digest) (LeaseCertificate, bool) {
+	if record.LeaseRevision == 0 || record.LeaseApplied == 0 {
 		return LeaseCertificate{}, false
 	}
-	acquire, _ := record.acquireCertificateUnchecked()
-	return LeaseCertificate{
+	lease := LeaseCertificate{
 		PinID:                    record.PinID,
-		AcquireCertificateDigest: acquireCertificateDigestUnchecked(acquire),
+		AcquireCertificateDigest: acquireDigest,
 		AuthorityDigest:          record.CurrentAuthorityDigest,
 		Controller:               record.Controller,
 		ControllerEpoch:          record.ControllerEpoch,
 		LeaseExpiry:              record.LeaseExpiry,
 		Revision:                 record.LeaseRevision,
 		Applied:                  record.LeaseApplied,
-	}, true
+	}
+	return lease, lease.Valid()
+}
+
+func (record Record) LeaseCertificate() (LeaseCertificate, bool) {
+	if record.AcquireApplied == 0 || !record.Valid() {
+		return LeaseCertificate{}, false
+	}
+	acquire, _ := record.acquireCertificateUnchecked()
+	return record.leaseCertificate(acquireCertificateDigestUnchecked(acquire))
 }
 
 func (record Record) TerminalCertificate() (TerminalCertificate, bool) {
@@ -331,21 +339,9 @@ func (record Record) TerminalCertificate() (TerminalCertificate, bool) {
 	}
 	var acquireDigest, leaseDigest Digest
 	if acquire, ok := record.acquireCertificateUnchecked(); ok {
-		if record.LeaseRevision == 0 || record.LeaseApplied == 0 {
-			return TerminalCertificate{}, false
-		}
 		acquireDigest = acquireCertificateDigestUnchecked(acquire)
-		lease := LeaseCertificate{
-			PinID:                    record.PinID,
-			AcquireCertificateDigest: acquireDigest,
-			AuthorityDigest:          record.CurrentAuthorityDigest,
-			Controller:               record.Controller,
-			ControllerEpoch:          record.ControllerEpoch,
-			LeaseExpiry:              record.LeaseExpiry,
-			Revision:                 record.LeaseRevision,
-			Applied:                  record.LeaseApplied,
-		}
-		if !lease.Valid() {
+		lease, ok := record.leaseCertificate(acquireDigest)
+		if !ok {
 			return TerminalCertificate{}, false
 		}
 		leaseDigest = leaseCertificateDigestUnchecked(lease)

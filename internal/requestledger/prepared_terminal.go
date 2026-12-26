@@ -199,7 +199,7 @@ func preparedTerminalDigest(record PreparedTerminalRecord) Digest {
 
 func MarkTerminalPrepared(head HeadRecord, continuation ContinuationRecord, prepared PreparedTerminalRecord) (HeadRecord, error) {
 	if err := ValidateTerminalContinuation(head, continuation, prepared.Outcome, prepared.RetirementWitnessDigest); err != nil ||
-		errOrNil(validatePreparedTerminal(prepared)) != nil || prepared.KeyDigest != head.KeyDigest ||
+		validatePreparedTerminal(prepared) != nil || prepared.KeyDigest != head.KeyDigest ||
 		prepared.RequestDigest != head.RequestDigest || prepared.PlanRoot != head.PlanRoot ||
 		prepared.TerminalContractDigest != head.TerminalContractDigest ||
 		prepared.FinalContinuationDigest != continuation.ContinuationDigest ||

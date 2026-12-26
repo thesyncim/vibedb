@@ -56,7 +56,7 @@ func NewSchemaPinRelease(
 	revision uint64,
 	command []byte,
 ) (SchemaPinReleaseRecord, error) {
-	if err := validateHead(head); err != nil || errOrNil(validatePreparedTerminal(prepared)) != nil ||
+	if err := validateHead(head); err != nil || validatePreparedTerminal(prepared) != nil ||
 		head.Phase != PhasePrepared || nonzeroDigest(head.SchemaPinReleaseCertificateDigest) ||
 		prepared.PreparedDigest != head.PreparedTerminalDigest || prepared.KeyDigest != head.KeyDigest ||
 		!nextRevision(head.Revision, revision) || len(command) == 0 || len(command) > MaxExecutionPinCommandBytes {
@@ -216,8 +216,8 @@ func schemaPinReleaseDigest(record SchemaPinReleaseRecord) Digest {
 }
 
 func validateSchemaPinReleaseProposal(head HeadRecord, prepared PreparedTerminalRecord, record SchemaPinReleaseRecord) (HeadRecord, error) {
-	if err := validateHead(head); err != nil || errOrNil(validatePreparedTerminal(prepared)) != nil ||
-		errOrNil(validateSchemaPinRelease(record)) != nil || record.Phase != SchemaPinReleaseProposal ||
+	if err := validateHead(head); err != nil || validatePreparedTerminal(prepared) != nil ||
+		validateSchemaPinRelease(record) != nil || record.Phase != SchemaPinReleaseProposal ||
 		head.Phase != PhasePrepared || nonzeroDigest(head.SchemaPinReleaseCertificateDigest) ||
 		prepared.PreparedDigest != head.PreparedTerminalDigest || record.PreparedTerminalDigest != prepared.PreparedDigest ||
 		record.KeyDigest != head.KeyDigest || record.RequestDigest != head.RequestDigest ||

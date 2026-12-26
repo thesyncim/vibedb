@@ -3,6 +3,7 @@ package routegate
 import (
 	"encoding/binary"
 	"hash/crc32"
+	"maps"
 )
 
 const (
@@ -128,12 +129,7 @@ func (machine *Machine) Clone() *Machine {
 		retainedPins: machine.retainedPins,
 		maxRecords:   machine.maxRecords, drain: machine.drain,
 	}
-	if len(machine.pins) > 0 {
-		clone.pins = make(map[Identity]storedPin, len(machine.pins))
-		for identity, record := range machine.pins {
-			clone.pins[identity] = record
-		}
-	}
+	clone.pins = maps.Clone(machine.pins)
 	return clone
 }
 
@@ -156,29 +152,36 @@ func RestoreMachine(status Status, maxRecords uint64, records []PinRecord) (*Mac
 	}
 	var active, released uint64
 	for _, record := range records {
-		if record.Identity == (Identity{}) || record.Binding == (Binding{}) ||
-			record.Epoch == 0 || record.Epoch > status.Epoch {
-			return nil, ErrCorrupt
-		}
 		if _, duplicate := machine.pins[record.Identity]; duplicate {
 			return nil, ErrCorrupt
 		}
-		switch record.State {
-		case PinHeld:
-			active++
-		case PinReleased:
-			released++
-		default:
-			return nil, ErrCorrupt
-		}
-		machine.pins[record.Identity] = storedPin{
-			Binding: record.Binding, Epoch: record.Epoch, State: record.State,
+		if err := machine.insertRestoredPin(record, &active, &released); err != nil {
+			return nil, err
 		}
 	}
 	if active != status.ActivePins || released != status.ReleasedPins {
 		return nil, ErrCorrupt
 	}
 	return machine, nil
+}
+
+func (machine *Machine) insertRestoredPin(record PinRecord, active, released *uint64) error {
+	if record.Identity == (Identity{}) || record.Binding == (Binding{}) ||
+		record.Epoch == 0 || record.Epoch > machine.epoch {
+		return ErrCorrupt
+	}
+	switch record.State {
+	case PinHeld:
+		*active++
+	case PinReleased:
+		*released++
+	default:
+		return ErrCorrupt
+	}
+	machine.pins[record.Identity] = storedPin{
+		Binding: record.Binding, Epoch: record.Epoch, State: record.State,
+	}
+	return nil
 }
 
 func validStatus(status Status) bool {

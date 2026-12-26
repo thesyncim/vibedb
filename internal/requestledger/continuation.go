@@ -47,7 +47,7 @@ func NewContinuation(
 	transitionTag uint32,
 	cursor, observation []byte,
 ) (ContinuationRecord, error) {
-	if err := validateHead(head); err != nil || errOrNil(validatePendingWave(pending, head.TotalPlanBytes)) != nil ||
+	if err := validateHead(head); err != nil || validatePendingWave(pending, head.TotalPlanBytes) != nil ||
 		head.Phase != PhaseSealed || pending.KeyDigest != head.KeyDigest ||
 		pending.RequestDigest != head.RequestDigest || pending.PlanRoot != head.PlanRoot ||
 		pending.PriorContinuationDigest != head.ContinuationDigest ||
@@ -203,8 +203,8 @@ func AdvancePendingWithBuild(
 	continuation ContinuationRecord,
 	build PayloadBuildRecord,
 ) (HeadRecord, error) {
-	if err := validateHead(head); err != nil || errOrNil(validatePendingWave(pending, head.TotalPlanBytes)) != nil ||
-		errOrNil(validateContinuation(continuation)) != nil || head.Phase != PhaseSealed ||
+	if err := validateHead(head); err != nil || validatePendingWave(pending, head.TotalPlanBytes) != nil ||
+		validateContinuation(continuation) != nil || head.Phase != PhaseSealed ||
 		pending.KeyDigest != head.KeyDigest || pending.RequestDigest != head.RequestDigest ||
 		pending.PlanRoot != head.PlanRoot || pending.PriorContinuationDigest != head.ContinuationDigest ||
 		pending.Revision != head.Revision || pending.WaveOrdinal != head.NextStepOrdinal ||

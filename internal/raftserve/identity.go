@@ -138,15 +138,27 @@ func namespaceForCommand(kind replication.CommandKind) requestNamespace {
 	}
 }
 
+func sameGroup(
+	clusterID, clusterIncarnation [16]byte,
+	topologyRecoveryEpoch uint64,
+	shardIncarnation, groupID [16]byte,
+	group raftmember.GroupKey,
+) bool {
+	return clusterID == group.ClusterID &&
+		clusterIncarnation == group.ClusterIncarnation &&
+		topologyRecoveryEpoch == group.TopologyRecoveryEpoch &&
+		shardIncarnation == group.ShardIncarnation &&
+		groupID == group.GroupID
+}
+
 func commandMatchesGroup(
 	command replication.CommandView,
 	group raftmember.GroupKey,
 ) bool {
-	return command.ClusterID == group.ClusterID &&
-		command.ClusterIncarnation == group.ClusterIncarnation &&
-		command.TopologyRecoveryEpoch == group.TopologyRecoveryEpoch &&
-		command.ShardIncarnation == group.ShardIncarnation &&
-		command.GroupID == group.GroupID
+	return sameGroup(
+		command.ClusterID, command.ClusterIncarnation, command.TopologyRecoveryEpoch,
+		command.ShardIncarnation, command.GroupID, group,
+	)
 }
 
 func attemptDigest(

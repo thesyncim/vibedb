@@ -217,21 +217,9 @@ func CompletionFromRecord(operation Operation, record Record) (Completion, error
 	completion := Completion{Operation: operation, Status: record.Status, Found: true}
 	var acquireDigest, leaseDigest Digest
 	if acquire, ok := record.acquireCertificateUnchecked(); ok {
-		if record.LeaseRevision == 0 || record.LeaseApplied == 0 {
-			return Completion{}, ErrCorrupt
-		}
 		acquireDigest = acquireCertificateDigestUnchecked(acquire)
-		lease := LeaseCertificate{
-			PinID:                    record.PinID,
-			AcquireCertificateDigest: acquireDigest,
-			AuthorityDigest:          record.CurrentAuthorityDigest,
-			Controller:               record.Controller,
-			ControllerEpoch:          record.ControllerEpoch,
-			LeaseExpiry:              record.LeaseExpiry,
-			Revision:                 record.LeaseRevision,
-			Applied:                  record.LeaseApplied,
-		}
-		if !lease.Valid() {
+		lease, ok := record.leaseCertificate(acquireDigest)
+		if !ok {
 			return Completion{}, ErrCorrupt
 		}
 		completion.Acquire = acquire
@@ -287,6 +275,7 @@ func CompletionFromApplied(
 		return Completion{}, ErrCorrupt
 	}
 	acquire, acquired := record.acquireCertificateUnchecked()
+	var revision uint64
 	switch command.Operation {
 	case OperationAcquire:
 		if !acquired || record.AcquireApplied != applied ||
@@ -296,55 +285,42 @@ func CompletionFromApplied(
 			record.AcquireLeaseExpiry != command.NextLeaseExpiry {
 			return Completion{}, ErrCorrupt
 		}
-		digest := acquireCertificateDigestUnchecked(acquire)
-		completion := Completion{
-			Operation: OperationAcquire, Status: StatusActive, Found: true,
-			Acquire: acquire,
-			Lease: LeaseCertificate{
-				PinID: command.PinID, AcquireCertificateDigest: digest,
-				AuthorityDigest: authority, Controller: command.NextController,
-				ControllerEpoch: command.NextControllerEpoch,
-				LeaseExpiry:     record.AcquireLeaseExpiry, Revision: 1, Applied: applied,
-			},
-		}
-		if ok, _, _, _ := completion.validStructure(); !ok {
-			return Completion{}, ErrCorrupt
-		}
-		return completion, nil
+		revision = 1
 	case OperationRenew, OperationRecover:
 		if !acquired || command.ExpectedLeaseRevision == ^uint64(0) ||
 			record.LeaseRevision < command.ExpectedLeaseRevision+1 {
 			return Completion{}, ErrCorrupt
 		}
-		if record.LeaseRevision == command.ExpectedLeaseRevision+1 &&
+		revision = command.ExpectedLeaseRevision + 1
+		if record.LeaseRevision == revision &&
 			(record.LeaseApplied != applied || record.CurrentAuthorityDigest != authority ||
 				record.Controller != command.NextController ||
 				record.ControllerEpoch != command.NextControllerEpoch ||
 				record.LeaseExpiry != command.NextLeaseExpiry) {
 			return Completion{}, ErrCorrupt
 		}
-		digest := acquireCertificateDigestUnchecked(acquire)
-		if digest != command.AcquireCertificateDigest {
-			return Completion{}, ErrCorrupt
-		}
-		completion := Completion{
-			Operation: command.Operation, Status: StatusActive, Found: true,
-			Acquire: acquire,
-			Lease: LeaseCertificate{
-				PinID: command.PinID, AcquireCertificateDigest: digest,
-				AuthorityDigest: authority, Controller: command.NextController,
-				ControllerEpoch: command.NextControllerEpoch,
-				LeaseExpiry:     command.NextLeaseExpiry,
-				Revision:        command.ExpectedLeaseRevision + 1, Applied: applied,
-			},
-		}
-		if ok, _, _, _ := completion.validStructure(); !ok {
-			return Completion{}, ErrCorrupt
-		}
-		return completion, nil
 	default:
 		return Completion{}, ErrCorrupt
 	}
+	digest := acquireCertificateDigestUnchecked(acquire)
+	if command.Operation != OperationAcquire && digest != command.AcquireCertificateDigest {
+		return Completion{}, ErrCorrupt
+	}
+	completion := Completion{
+		Operation: command.Operation, Status: StatusActive, Found: true,
+		Acquire: acquire,
+		Lease: LeaseCertificate{
+			PinID: command.PinID, AcquireCertificateDigest: digest,
+			AuthorityDigest: authority, Controller: command.NextController,
+			ControllerEpoch: command.NextControllerEpoch,
+			LeaseExpiry:     command.NextLeaseExpiry,
+			Revision:        revision, Applied: applied,
+		},
+	}
+	if ok, _, _, _ := completion.validStructure(); !ok {
+		return Completion{}, ErrCorrupt
+	}
+	return completion, nil
 }
 
 // RefusalCompletion is the sole fixed-width negative result body. ResultCode

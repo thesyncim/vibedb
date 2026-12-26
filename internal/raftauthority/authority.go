@@ -526,11 +526,9 @@ func (dst *AuthorityRound) Start(
 	if clock == nil {
 		return nil, AuthorityRequest{}, ErrClockUnavailable
 	}
-	if err := policy.Validate(); err != nil {
+	usable, err := policy.UsableDuration()
+	if err != nil {
 		return nil, AuthorityRequest{}, err
-	}
-	if !policy.Enabled {
-		return nil, AuthorityRequest{}, ErrPolicyDisabled
 	}
 	if !policy.containsVoter(localMember) {
 		return nil, AuthorityRequest{}, ErrNotVoter
@@ -538,12 +536,8 @@ func (dst *AuthorityRound) Start(
 	if localMember != observation.Leader || !observation.validFor(group, localMember, holderIncarnation, term, config) {
 		return nil, AuthorityRequest{}, ErrObservationStale
 	}
-	if nonce == 0 {
+	if nonce == 0 || term == 0 || localMember == 0 || holderIncarnation == 0 {
 		return nil, AuthorityRequest{}, ErrInvalidRequest
-	}
-	usable, err := policy.UsableDuration()
-	if err != nil {
-		return nil, AuthorityRequest{}, err
 	}
 	start, err := clock.Now()
 	if err != nil {
@@ -554,9 +548,6 @@ func (dst *AuthorityRound) Start(
 		HolderIncarnation: holderIncarnation, Config: config,
 		PolicyVersion: policy.PolicyVersion, PolicyDigest: policy.PolicyDigest(),
 		Nonce: nonce, StartAt: start,
-	}
-	if err := request.valid(policy); err != nil {
-		return nil, AuthorityRequest{}, err
 	}
 	usableUntil, ok := checkedAdd(start, usable)
 	if !ok {
@@ -594,10 +585,7 @@ func (round *AuthorityRound) Evidence() AuthorityRoundEvidence {
 		Invalidated: round.invalidated,
 	}
 	if len(round.grants) != 0 {
-		result.AcceptedVoters = make([]uint64, 0, len(round.grants))
-		for _, grant := range round.grants {
-			result.AcceptedVoters = append(result.AcceptedVoters, grant)
-		}
+		result.AcceptedVoters = slices.Clone(round.grants)
 		slices.Sort(result.AcceptedVoters)
 	}
 	return result
@@ -618,10 +606,7 @@ func (evidence AuthorityRoundEvidence) ValidAt(now time.Duration, observation Au
 // AddGrant accepts one exact, non-duplicate grant. Late, stale, or replayed
 // grants cannot complete a different round.
 func (round *AuthorityRound) AddGrant(grant AuthorityGrant) error {
-	if round == nil {
-		return ErrRoundInvalidated
-	}
-	if round.invalidated {
+	if round == nil || round.invalidated {
 		return ErrRoundInvalidated
 	}
 	if round.complete {
@@ -711,12 +696,7 @@ func (round *AuthorityRound) TokenAt(now time.Duration, observation AuthorityObs
 	if !observation.validFor(request.Group, request.Holder, request.HolderIncarnation, request.Term, request.Config) {
 		return AuthorityToken{}, ErrObservationStale
 	}
-	return AuthorityToken{
-		Group: request.Group, Config: request.Config, Term: request.Term,
-		Holder: request.Holder, HolderIncarnation: request.HolderIncarnation,
-		PolicyVersion: request.PolicyVersion, PolicyDigest: request.PolicyDigest,
-		Nonce: request.Nonce, StartedAt: request.StartAt, ExpiresAt: round.usableUntil,
-	}, nil
+	return round.buildToken(), nil
 }
 
 // ValidateToken performs the final serialized owner check. A caller may keep a
@@ -726,7 +706,7 @@ func (round *AuthorityRound) ValidateToken(token AuthorityToken, observation Aut
 	if round == nil || round.invalidated {
 		return ErrRoundInvalidated
 	}
-	if !round.complete || token != mustToken(round) {
+	if !round.complete || token != round.buildToken() {
 		return ErrObservationStale
 	}
 	now, err := round.clock.Now()
@@ -753,7 +733,7 @@ func (round *AuthorityRound) Invalidate() {
 	}
 }
 
-func mustToken(round *AuthorityRound) AuthorityToken {
+func (round *AuthorityRound) buildToken() AuthorityToken {
 	request := round.request
 	return AuthorityToken{
 		Group: request.Group, Config: request.Config, Term: request.Term,
@@ -896,29 +876,30 @@ func (book *PromiseBook) Grant(request AuthorityRequest, observation AuthorityOb
 		if book.record.request == request {
 			return book.record.grant, nil
 		}
-		if sameAuthorityIdentity(book.record.request, request) &&
-			request.Nonce > book.record.request.Nonce && request.StartAt > book.record.request.StartAt {
-			if !observation.validFor(request.Group, request.Holder, request.HolderIncarnation, request.Term, request.Config) {
-				return AuthorityGrant{}, ErrObservationStale
-			}
-			promiseUntil, ok := checkedAdd(now, book.policy.MaxGrant)
-			if !ok || promiseUntil < book.record.promiseUntil {
-				return AuthorityGrant{}, ErrDeadlineOverflow
-			}
-			grant := AuthorityGrant{Request: request, Voter: book.localMember,
-				GrantedAt: now, PromiseUntil: promiseUntil}
-			*book.record = promiseRecord{request: request, promiseUntil: promiseUntil, grant: grant}
-			return grant, nil
+		if !sameAuthorityIdentity(book.record.request, request) {
+			return AuthorityGrant{}, ErrPromiseHeld
 		}
-		if sameAuthorityIdentity(book.record.request, request) && request.Nonce <= book.record.request.Nonce {
+		if request.Nonce <= book.record.request.Nonce {
 			return AuthorityGrant{}, ErrStaleRequest
 		}
-		return AuthorityGrant{}, ErrPromiseHeld
+		if request.StartAt <= book.record.request.StartAt {
+			return AuthorityGrant{}, ErrPromiseHeld
+		}
+		return book.recordGrant(request, observation, now, book.record.promiseUntil)
 	}
 	if book.record != nil && sameAuthorityIdentity(book.record.request, request) &&
 		request.Nonce <= book.record.request.Nonce {
 		return AuthorityGrant{}, ErrStaleRequest
 	}
+	return book.recordGrant(request, observation, now, 0)
+}
+
+func (book *PromiseBook) recordGrant(
+	request AuthorityRequest,
+	observation AuthorityObservation,
+	now time.Duration,
+	floor time.Duration,
+) (AuthorityGrant, error) {
 	if !observation.validFor(request.Group, request.Holder, request.HolderIncarnation, request.Term, request.Config) {
 		return AuthorityGrant{}, ErrObservationStale
 	}
@@ -926,7 +907,7 @@ func (book *PromiseBook) Grant(request AuthorityRequest, observation AuthorityOb
 	// conservative deadline is shorter under drift, so a valid holder expires
 	// before this record may support another election request.
 	promiseUntil, ok := checkedAdd(now, book.policy.MaxGrant)
-	if !ok {
+	if !ok || promiseUntil < floor {
 		return AuthorityGrant{}, ErrDeadlineOverflow
 	}
 	grant := AuthorityGrant{

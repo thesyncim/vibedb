@@ -140,7 +140,7 @@ type PlanningCleanupChunk struct {
 func NewPlanningCleanupRequest(head HeadRecord, maxRows uint16, maxBytes uint32) (PlanningCleanupRequest, error) {
 	request := PlanningCleanupRequest{BuildGeneration: head.PlanBuildGeneration,
 		PlanBuildID: head.PlanBuildID, MaxRows: maxRows, MaxBytes: maxBytes}
-	if err := validateHead(head); err != nil || errOrNil(validatePlanningCleanupRequest(request)) != nil ||
+	if err := validateHead(head); err != nil || validatePlanningCleanupRequest(request) != nil ||
 		head.Phase != PhaseExpired {
 		return PlanningCleanupRequest{}, ErrInvalidState
 	}
@@ -186,7 +186,7 @@ func validatePlanningCleanupRequest(request PlanningCleanupRequest) error {
 }
 
 func PlanPlanningCleanup(head HeadRecord, request PlanningCleanupRequest) (PlanningCleanupChunk, error) {
-	if err := validateHead(head); err != nil || errOrNil(validatePlanningCleanupRequest(request)) != nil ||
+	if err := validateHead(head); err != nil || validatePlanningCleanupRequest(request) != nil ||
 		head.Phase != PhaseExpired || request.BuildGeneration != head.PlanBuildGeneration ||
 		request.PlanBuildID != head.PlanBuildID || head.ExpiredCleanupNextPage >= head.AppendedPageCount {
 		return PlanningCleanupChunk{}, ErrInvalidState

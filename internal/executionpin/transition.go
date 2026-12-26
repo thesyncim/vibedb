@@ -82,38 +82,26 @@ func Apply(
 		if !admitLeaseExpiry(clock, command.NextLeaseExpiry) {
 			return Transition{Reason: ReasonLeaseBound}
 		}
-		leaseThrough := command.NextLeaseExpiry
 		record := Record{
 			Status: StatusActive, LastOperation: OperationAcquire,
 			PinID: command.PinID, Binding: command.Binding,
 			AcquireAuthorityDigest: authority, CurrentAuthorityDigest: authority,
 			AcquireApplied: applied, AcquireController: command.NextController,
 			AcquireControllerEpoch: command.NextControllerEpoch,
-			AcquireLeaseExpiry:     leaseThrough,
+			AcquireLeaseExpiry:     command.NextLeaseExpiry,
 			Controller:             command.NextController, ControllerEpoch: command.NextControllerEpoch,
-			LeaseExpiry: leaseThrough, LeaseRevision: 1, LeaseApplied: applied,
+			LeaseExpiry: command.NextLeaseExpiry, LeaseRevision: 1, LeaseApplied: applied,
 			LastCommandDigest: commandDigest, LastApplied: applied,
 		}
 		return Transition{Reason: ReasonApplied, Mutated: true, Record: record, Found: true}
 
-	case OperationRenew:
-		if !found {
-			return Transition{Reason: ReasonConflict}
+	case OperationRenew, OperationRecover:
+		if refusal, ok := checkActiveLeaseGuard(current, found, command, true); !ok {
+			return refusal
 		}
-		if current.Status != StatusActive {
-			return Transition{Reason: ReasonTerminal, Record: current, Found: true}
-		}
-		if !matchesAcquireCertificateValidated(current, command.AcquireCertificateDigest) {
-			return Transition{Reason: ReasonConflict, Record: current, Found: true}
-		}
-		if !matchesExpectedLease(current, command) {
-			return Transition{Reason: ReasonLeaseMismatch, Record: current, Found: true}
-		}
-		// Renewal is itself an ordered side effect and must land while the
-		// current certificate is still live on the replicated commit clock. A
-		// delayed controller cannot resurrect its authority after expiry; it
-		// must Recover, which bumps the epoch.
-		if !LeaseLive(clock, current.LeaseExpiry) {
+		// Renewal must land while the lease is live; recovery must wait until
+		// it has expired so the epoch bump fences every command of the old holder.
+		if LeaseLive(clock, current.LeaseExpiry) != (command.Operation == OperationRenew) {
 			return Transition{Reason: ReasonTooEarly, Record: current, Found: true}
 		}
 		if current.LeaseRevision == math.MaxUint64 {
@@ -122,50 +110,18 @@ func Apply(
 		if !admitLeaseExpiry(clock, command.NextLeaseExpiry) {
 			return Transition{Reason: ReasonLeaseBound, Record: current, Found: true}
 		}
-		leaseThrough := command.NextLeaseExpiry
 		current.CurrentAuthorityDigest = authority
-		current.LeaseExpiry = leaseThrough
+		current.LeaseExpiry = command.NextLeaseExpiry
 		current.LeaseRevision++
 		current.LeaseApplied = applied
-		current.LastOperation = OperationRenew
-		current.LastCommandDigest, current.LastApplied = commandDigest, applied
-		return Transition{Reason: ReasonApplied, Mutated: true, Record: current, Found: true}
-
-	case OperationRecover:
-		if !found {
-			return Transition{Reason: ReasonConflict}
+		current.LastOperation = command.Operation
+		if command.Operation == OperationRecover {
+			current.Controller = command.NextController
+			current.ControllerEpoch = command.NextControllerEpoch
+			// The new holder's session is named by the replicated state machine
+			// that applies the command; the kernel knows no sessions.
+			current.HolderSession, current.HolderEpoch = Digest{}, 0
 		}
-		if current.Status != StatusActive {
-			return Transition{Reason: ReasonTerminal, Record: current, Found: true}
-		}
-		if !matchesAcquireCertificateValidated(current, command.AcquireCertificateDigest) {
-			return Transition{Reason: ReasonConflict, Record: current, Found: true}
-		}
-		if !matchesExpectedLease(current, command) {
-			return Transition{Reason: ReasonLeaseMismatch, Record: current, Found: true}
-		}
-		// A new holder waits out the certified expiry on the same replicated
-		// clock; the epoch bump then fences every command of the old holder.
-		if LeaseLive(clock, current.LeaseExpiry) {
-			return Transition{Reason: ReasonTooEarly, Record: current, Found: true}
-		}
-		if current.LeaseRevision == math.MaxUint64 {
-			return Transition{Reason: ReasonConflict, Record: current, Found: true}
-		}
-		if !admitLeaseExpiry(clock, command.NextLeaseExpiry) {
-			return Transition{Reason: ReasonLeaseBound, Record: current, Found: true}
-		}
-		leaseThrough := command.NextLeaseExpiry
-		current.CurrentAuthorityDigest = authority
-		current.Controller = command.NextController
-		current.ControllerEpoch = command.NextControllerEpoch
-		current.LeaseExpiry = leaseThrough
-		current.LeaseRevision++
-		current.LeaseApplied = applied
-		current.LastOperation = OperationRecover
-		// The new holder's session is named by the replicated state machine
-		// that applies the command; the kernel knows no sessions.
-		current.HolderSession, current.HolderEpoch = Digest{}, 0
 		current.LastCommandDigest, current.LastApplied = commandDigest, applied
 		return Transition{Reason: ReasonApplied, Mutated: true, Record: current, Found: true}
 
@@ -180,14 +136,8 @@ func Apply(
 			}
 			return Transition{Reason: ReasonConflict, Record: current, Found: true}
 		}
-		if current.Status != StatusActive {
-			return Transition{Reason: ReasonTerminal, Record: current, Found: true}
-		}
-		if !matchesAcquireCertificateValidated(current, command.AcquireCertificateDigest) {
-			return Transition{Reason: ReasonConflict, Record: current, Found: true}
-		}
-		if !matchesExpectedLease(current, command) {
-			return Transition{Reason: ReasonLeaseMismatch, Record: current, Found: true}
+		if refusal, ok := checkActiveLeaseGuard(current, true, command, true); !ok {
+			return refusal
 		}
 		current.Status = StatusReleased
 		current.TerminalAuthorityDigest = authority
@@ -222,11 +172,8 @@ func Apply(
 			}
 			return Transition{Reason: ReasonConflict, Record: current, Found: true}
 		}
-		if current.Status != StatusActive {
-			return Transition{Reason: ReasonTerminal, Record: current, Found: true}
-		}
-		if !matchesExpectedLease(current, command) {
-			return Transition{Reason: ReasonLeaseMismatch, Record: current, Found: true}
+		if refusal, ok := checkActiveLeaseGuard(current, true, command, false); !ok {
+			return refusal
 		}
 		if LeaseLive(clock, current.LeaseExpiry) {
 			return Transition{Reason: ReasonTooEarly, Record: current, Found: true}
@@ -241,6 +188,22 @@ func Apply(
 	default:
 		return Transition{Reason: ReasonInvalid}
 	}
+}
+
+func checkActiveLeaseGuard(current Record, found bool, command Command, checkAcquire bool) (Transition, bool) {
+	if !found {
+		return Transition{Reason: ReasonConflict}, false
+	}
+	if current.Status != StatusActive {
+		return Transition{Reason: ReasonTerminal, Record: current, Found: true}, false
+	}
+	if checkAcquire && !matchesAcquireCertificateValidated(current, command.AcquireCertificateDigest) {
+		return Transition{Reason: ReasonConflict, Record: current, Found: true}, false
+	}
+	if !matchesExpectedLease(current, command) {
+		return Transition{Reason: ReasonLeaseMismatch, Record: current, Found: true}, false
+	}
+	return Transition{}, true
 }
 
 func matchesExpectedLease(record Record, command Command) bool {

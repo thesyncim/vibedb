@@ -127,10 +127,7 @@ func planRootValidated(key Digest, raw []byte) Digest {
 	return chain
 }
 
-// PlanRootAccumulator computes the identical root from exact 512 KiB chunks.
-// It is the first pass for a large recipe; Resetting the caller's source and
-// feeding the same chunks to NewPlanPageData is the allocation-free second pass.
-type PlanRootAccumulator struct {
+type rootAccumulator struct {
 	key     Digest
 	total   uint64
 	count   uint64
@@ -140,38 +137,45 @@ type PlanRootAccumulator struct {
 	failed  bool
 }
 
+func newRootAccumulator(key Digest, total uint64) rootAccumulator {
+	return rootAccumulator{
+		key: key, total: total,
+		count: (total + MaxPlanPageBytes - 1) / MaxPlanPageBytes,
+	}
+}
+
+func (a *rootAccumulator) Append(data []byte) error {
+	if a.failed || a.offset >= a.total {
+		return ErrInvalidState
+	}
+	want := min(uint64(MaxPlanPageBytes), a.total-a.offset)
+	if uint64(len(data)) != want {
+		a.failed = true
+		return ErrCorrupt
+	}
+	a.chain = PlanPageChain(a.key, a.ordinal, a.count, a.offset, a.total, a.chain, data)
+	a.ordinal++
+	a.offset += uint64(len(data))
+	return nil
+}
+
+func (a *rootAccumulator) Root() (Digest, error) {
+	if a.failed || a.offset != a.total || a.ordinal != a.count || !nonzeroDigest(a.chain) {
+		return Digest{}, ErrIncomplete
+	}
+	return a.chain, nil
+}
+
+// PlanRootAccumulator computes the identical root from exact 512 KiB chunks.
+// It is the first pass for a large recipe; Resetting the caller's source and
+// feeding the same chunks to NewPlanPageData is the allocation-free second pass.
+type PlanRootAccumulator struct {
+	rootAccumulator
+}
+
 func NewPlanRootAccumulator(key Digest, total uint64) (PlanRootAccumulator, error) {
 	if !nonzeroDigest(key) || total <= MaxInlinePlanBytes || total > MaxPlanBytes {
 		return PlanRootAccumulator{}, ErrCorrupt
 	}
-	return PlanRootAccumulator{
-		key: key, total: total,
-		count: (total + MaxPlanPageBytes - 1) / MaxPlanPageBytes,
-	}, nil
-}
-
-func (accumulator *PlanRootAccumulator) Append(data []byte) error {
-	if accumulator.failed || accumulator.offset >= accumulator.total {
-		return ErrInvalidState
-	}
-	want := min(uint64(MaxPlanPageBytes), accumulator.total-accumulator.offset)
-	if uint64(len(data)) != want {
-		accumulator.failed = true
-		return ErrCorrupt
-	}
-	accumulator.chain = PlanPageChain(
-		accumulator.key, accumulator.ordinal, accumulator.count,
-		accumulator.offset, accumulator.total, accumulator.chain, data,
-	)
-	accumulator.ordinal++
-	accumulator.offset += uint64(len(data))
-	return nil
-}
-
-func (accumulator *PlanRootAccumulator) Root() (Digest, error) {
-	if accumulator.failed || accumulator.offset != accumulator.total ||
-		accumulator.ordinal != accumulator.count || !nonzeroDigest(accumulator.chain) {
-		return Digest{}, ErrIncomplete
-	}
-	return accumulator.chain, nil
+	return PlanRootAccumulator{rootAccumulator: newRootAccumulator(key, total)}, nil
 }

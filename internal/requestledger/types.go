@@ -192,17 +192,8 @@ func Home(key RequestKey) (LedgerHome, error) {
 	if err != nil || key.IssuerEpoch == 0 {
 		return LedgerHome(digest), err
 	}
-	const domain = "vibedb/request-ledger/issuer-home\x00"
-	var framed [len(domain) + 8 + 32 + 16 + 8 + 8]byte
-	at := copy(framed[:], domain)
-	framed[at] = byte(key.Scope)
-	at += 8
-	at += copy(framed[at:], key.TenantDigest[:])
-	at += copy(framed[at:], key.Principal[:])
-	binary.LittleEndian.PutUint64(framed[at:at+8], key.IssuerEpoch)
-	at += 8
-	copy(framed[at:], key.IssuerLane[:])
-	return LedgerHome(sha256.Sum256(framed[:])), nil
+	return LedgerHome(issuerDomainDigest("vibedb/request-ledger/issuer-home\x00",
+		key.Scope, key.TenantDigest, key.Principal, key.IssuerEpoch, key.IssuerLane)), nil
 }
 
 // Bucket extracts the high bucketBits from the uniformly distributed home.
@@ -288,19 +279,12 @@ type Usage struct {
 }
 
 func (usage Usage) DurableBytes() (uint64, error) {
-	total := uint64(0)
-	for _, value := range [...]uint64{
+	return checkedSum(
 		usage.HeadBytes, usage.PlanPageBytes, usage.PendingBytes,
 		usage.ContinuationBytes, usage.PayloadBytes,
 		usage.PreparedBytes, usage.SchemaPinBytes, usage.ReadyBytes, usage.ExpiryBytes,
 		usage.TerminalBytes, usage.AckBytes, usage.IssuerBytes,
-	} {
-		if total > ^uint64(0)-value {
-			return 0, ErrTooLarge
-		}
-		total += value
-	}
-	return total, nil
+	)
 }
 
 func nonzeroDigest(digest Digest) bool { return digest != (Digest{}) }

@@ -14,16 +14,15 @@ const (
 
 var statusMagic = [4]byte{'V', 'R', 'G', 'S'}
 
-// AppendStatus appends one canonical fixed-size route-gate status.
-// The status is an observation, never a mutation outcome.
-func AppendStatus(dst []byte, status Status) ([]byte, error) {
-	if !validStatus(status) {
-		return dst, ErrCorrupt
-	}
+func appendStatusFrame(dst []byte, magic [4]byte, reason Reason, mutated bool, status Status) []byte {
 	start := len(dst)
 	dst = growZero(dst, StatusBytes)
 	encoded := dst[start : start+StatusBytes]
-	copy(encoded[:4], statusMagic[:])
+	copy(encoded[:4], magic[:])
+	encoded[4] = byte(reason)
+	if mutated {
+		encoded[5] = 1
+	}
 	encoded[6] = byte(status.Drain.State)
 	binary.LittleEndian.PutUint64(encoded[8:16], status.Revision)
 	binary.LittleEndian.PutUint64(encoded[16:24], status.Epoch)
@@ -37,17 +36,16 @@ func AppendStatus(dst []byte, status Status) ([]byte, error) {
 	binary.LittleEndian.PutUint32(
 		encoded[statusBodyBytes:], crc32.Checksum(encoded[:statusBodyBytes], castagnoli),
 	)
-	return dst, nil
+	return dst
 }
 
-// OpenStatus authenticates and opens exactly one canonical route-gate status.
-func OpenStatus(raw []byte) (Status, error) {
-	if len(raw) != StatusBytes || raw[0] != statusMagic[0] ||
-		raw[1] != statusMagic[1] || raw[2] != statusMagic[2] ||
-		raw[3] != statusMagic[3] || raw[4] != 0 || raw[5] != 0 || raw[7] != 0 ||
+func openStatusFrame(raw []byte, magic [4]byte) (Reason, bool, Status, bool) {
+	if len(raw) != StatusBytes || raw[0] != magic[0] ||
+		raw[1] != magic[1] || raw[2] != magic[2] ||
+		raw[3] != magic[3] || raw[5] > 1 || raw[7] != 0 ||
 		binary.LittleEndian.Uint32(raw[statusBodyBytes:]) !=
 			crc32.Checksum(raw[:statusBodyBytes], castagnoli) {
-		return Status{}, ErrCorrupt
+		return 0, false, Status{}, false
 	}
 	status := Status{
 		Revision:         binary.LittleEndian.Uint64(raw[8:16]),
@@ -61,7 +59,22 @@ func OpenStatus(raw []byte) (Status, error) {
 	status.Drain.Epoch = binary.LittleEndian.Uint64(raw[48:56])
 	copy(status.Drain.Identity[:], raw[56:88])
 	copy(status.Drain.Binding[:], raw[88:120])
+	return Reason(raw[4]), raw[5] == 1, status, true
+}
+
+// AppendStatus appends one canonical fixed-size route-gate status.
+// The status is an observation, never a mutation outcome.
+func AppendStatus(dst []byte, status Status) ([]byte, error) {
 	if !validStatus(status) {
+		return dst, ErrCorrupt
+	}
+	return appendStatusFrame(dst, statusMagic, 0, false, status), nil
+}
+
+// OpenStatus authenticates and opens exactly one canonical route-gate status.
+func OpenStatus(raw []byte) (Status, error) {
+	reason, mutated, status, ok := openStatusFrame(raw, statusMagic)
+	if !ok || reason != 0 || mutated || !validStatus(status) {
 		return Status{}, ErrCorrupt
 	}
 	return status, nil
