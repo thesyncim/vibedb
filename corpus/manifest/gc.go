@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // GCReport summarizes the generations and artifacts removed or retained by a
@@ -76,7 +78,7 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 		reaped        []*genSlot
 		skippedPinned []uint64
 		retained      []uint64
-		livePaths     map[string]struct{}
+		livePaths     bytemap.Set
 		liveInfos     []os.FileInfo
 		pendingRetry  []string
 	)
@@ -135,33 +137,32 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 		}
 	}
 
-	livePaths = make(map[string]struct{})
 	for _, slot := range m.gens {
-		for _, p := range slot.paths {
-			if _, seen := livePaths[p]; !seen {
-				livePaths[p] = struct{}{}
-				if fi, ok := slot.pathInfos[p]; ok && fi != nil {
-					liveInfos = append(liveInfos, fi)
+		for i, p := range slot.paths {
+			if livePaths.AddString(p) {
+				if i < len(slot.pathInfos) && slot.pathInfos[i] != nil {
+					liveInfos = append(liveInfos, slot.pathInfos[i])
 				}
 			}
 		}
 	}
-	if len(m.pendingGCPaths) > 0 {
-		pendingRetry = make([]string, 0, len(m.pendingGCPaths))
-		for p := range m.pendingGCPaths {
-			pendingRetry = append(pendingRetry, p)
-		}
-		clear(m.pendingGCPaths)
+	if m.pendingGCPaths.Len() > 0 {
+		pendingRetry = make([]string, 0, m.pendingGCPaths.Len())
+		m.pendingGCPaths.Iterate(func(p []byte) bool {
+			pendingRetry = append(pendingRetry, string(p))
+			return true
+		})
+		m.pendingGCPaths.Reset()
 	}
 	m.mu.Unlock()
 
 	stagedRootArtifacts := 0
-	for p := range staged.rootPaths {
-		if _, seen := livePaths[p]; !seen {
-			livePaths[p] = struct{}{}
+	staged.rootPaths.Iterate(func(p []byte) bool {
+		if livePaths.Add(p) {
 			stagedRootArtifacts++
 		}
-	}
+		return true
+	})
 	liveInfos = append(liveInfos, staged.rootInfos...)
 
 	if len(reaped) == 0 && len(pendingRetry) == 0 && len(staged.expiredIDs) == 0 {
@@ -179,10 +180,13 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 		reclaimedBytes   int64
 		failedSlots      []*genSlot
 		errs             []error
+		candidatePaths   bytemap.Set
 	)
-	candidatePaths := make(map[string]struct{}, len(pendingRetry))
-	for _, p := range pendingRetry {
-		candidatePaths[p] = struct{}{}
+	if len(pendingRetry) > 0 {
+		candidatePaths.Reserve(len(pendingRetry))
+		for _, p := range pendingRetry {
+			candidatePaths.AddString(p)
+		}
 	}
 	var expiredStaged []string
 
@@ -207,11 +211,10 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 		if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("manifest: remove %s: %w", name, rmErr))
 			failedSlots = append(failedSlots, slot)
-			for _, p := range slot.paths {
-				if _, seen := livePaths[p]; !seen {
-					livePaths[p] = struct{}{}
-					if fi, ok := slot.pathInfos[p]; ok && fi != nil {
-						liveInfos = append(liveInfos, fi)
+			for i, p := range slot.paths {
+				if livePaths.AddString(p) {
+					if i < len(slot.pathInfos) && slot.pathInfos[i] != nil {
+						liveInfos = append(liveInfos, slot.pathInfos[i])
 					}
 				}
 			}
@@ -219,7 +222,7 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 		}
 		removedGens = append(removedGens, gen)
 		for _, p := range slot.paths {
-			candidatePaths[p] = struct{}{}
+			candidatePaths.AddString(p)
 		}
 	}
 
@@ -227,7 +230,7 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 		m.mu.Lock()
 		for _, slot := range failedSlots {
 			gen := slot.manifest.Gen
-			m.gens[gen] = newGenSlot(slot.manifest, slot.pathInfos)
+			m.gens[gen] = newGenSlotFrom(slot)
 			retained = append(retained, gen)
 		}
 		m.mu.Unlock()
@@ -253,30 +256,30 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 
 	// Remove candidates past the grace period. The artifacts they referenced
 	// become reclaimable only once the candidate itself is durably gone.
-	expiredRemoved := make(map[string]struct{}, len(staged.expiredIDs))
+	removedExpiredCount := 0
 	for _, id := range staged.expiredIDs {
 		if err := m.removeStagedDir(id); err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		expiredStaged = append(expiredStaged, id)
-		expiredRemoved[id] = struct{}{}
+		removedExpiredCount++
 	}
-	if len(expiredRemoved) == len(staged.expiredIDs) {
+	if removedExpiredCount == len(staged.expiredIDs) {
 		for _, p := range staged.expiredPaths {
-			candidatePaths[p] = struct{}{}
+			candidatePaths.AddString(p)
 		}
 	}
 
 	// Phase 2: Delete only artifact paths absent from the live + pinned union
 	// and not aliasing any live artifact via os.SameFile.
-	toDelete := make([]string, 0, len(candidatePaths))
-	for p := range candidatePaths {
-		if _, inUse := livePaths[p]; inUse {
-			continue
+	toDelete := make([]string, 0, candidatePaths.Len())
+	candidatePaths.Iterate(func(p []byte) bool {
+		if !livePaths.Has(p) {
+			toDelete = append(toDelete, string(p))
 		}
-		toDelete = append(toDelete, p)
-	}
+		return true
+	})
 	slices.Sort(toDelete)
 
 	var failedUnlinks []string
@@ -305,7 +308,7 @@ func (m *Manager) CollectGarbage(keepLastN int) (GCReport, error) {
 	if len(failedUnlinks) > 0 {
 		m.mu.Lock()
 		for _, p := range failedUnlinks {
-			m.pendingGCPaths[p] = struct{}{}
+			m.pendingGCPaths.AddString(p)
 		}
 		m.mu.Unlock()
 	}

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -73,10 +74,84 @@ type verifiedArtifactKey struct {
 }
 
 type liveArtifactMeta struct {
+	path      string
 	gen       uint64
 	sizeBytes int64
 	sha256    string
 	info      os.FileInfo
+}
+
+type liveArtifactIndex struct {
+	byPath bytemap.Table[uint32]
+	byFold bytemap.Table[uint32]
+	metas  []liveArtifactMeta
+}
+
+func (idx *liveArtifactIndex) lookupPath(relPath string) (liveArtifactMeta, bool) {
+	i, ok := idx.byPath.GetString(relPath)
+	if !ok {
+		return liveArtifactMeta{}, false
+	}
+	return idx.metas[i], true
+}
+
+func (idx *liveArtifactIndex) lookupFold(relPath string) (liveArtifactMeta, bool) {
+	var buf [128]byte
+	foldedBytes, foldedStr := foldPathKey(buf[:], relPath)
+	var i uint32
+	var ok bool
+	if foldedStr != "" {
+		i, ok = idx.byFold.GetString(foldedStr)
+	} else {
+		i, ok = idx.byFold.Get(foldedBytes)
+	}
+	if !ok {
+		return liveArtifactMeta{}, false
+	}
+	return idx.metas[i], true
+}
+
+type verifiedArtifactCache struct {
+	byPath  bytemap.Table[uint32]
+	entries []verifiedArtifactEntry
+}
+
+type verifiedArtifactEntry struct {
+	sizeBytes int64
+	sha256    string
+	info      os.FileInfo
+}
+
+func (c *verifiedArtifactCache) lookup(ref fileRef) (os.FileInfo, bool) {
+	if c == nil {
+		return nil, false
+	}
+	i, ok := c.byPath.GetString(ref.path)
+	if !ok {
+		return nil, false
+	}
+	e := c.entries[i]
+	if e.sizeBytes != ref.sizeBytes || e.sha256 != ref.sha256 {
+		return nil, false
+	}
+	return e.info, true
+}
+
+func (c *verifiedArtifactCache) store(ref fileRef, info os.FileInfo) {
+	if c == nil {
+		return
+	}
+	entry := verifiedArtifactEntry{
+		sizeBytes: ref.sizeBytes,
+		sha256:    ref.sha256,
+		info:      info,
+	}
+	if i, ok := c.byPath.GetString(ref.path); ok {
+		c.entries[i] = entry
+		return
+	}
+	c.byPath.PutString(ref.path, uint32(len(c.entries)))
+	c.entries = append(c.entries, entry)
 }
 
 type testHooks struct {
@@ -126,7 +201,7 @@ type Manager struct {
 	ioMu           sync.RWMutex
 	currentGen     uint64
 	gens           map[uint64]*genSlot
-	pendingGCPaths map[string]struct{}
+	pendingGCPaths bytemap.Set
 
 	hooks *testHooks
 }
@@ -231,7 +306,6 @@ func Open(dir string, opts ...OpenOption) (*Manager, error) {
 		maxManifestBytes:   cfg.maxManifestBytes,
 		stagingGracePeriod: cfg.stagingGracePeriod,
 		gens:               make(map[uint64]*genSlot),
-		pendingGCPaths:     make(map[string]struct{}),
 	}
 	if err := m.recover(); err != nil {
 		_ = m.Close()
@@ -341,20 +415,25 @@ func (m *Manager) recover() error {
 		m.recoveredUncommitted = 1
 	}
 
-	verified := make(map[verifiedArtifactKey]os.FileInfo)
-	liveByPath := make(map[string]verifiedArtifactKey)
+	var verified verifiedArtifactCache
+	var liveByPath bytemap.Table[uint32]
+	var liveKeys []verifiedArtifactKey
 	for _, gen := range committedGens {
-		parsed, pathInfos, err := m.loadAndVerifyManifest(gen, verified)
+		parsed, pathInfos, err := m.loadAndVerifyManifest(gen, &verified, true)
 		if err != nil {
 			return err
 		}
 		for _, ref := range parsed.allFileRefs() {
 			k := verifiedArtifactKey{path: ref.path, sizeBytes: ref.sizeBytes, sha256: ref.sha256}
-			if prev, exists := liveByPath[ref.path]; exists && prev != k {
-				return fmt.Errorf("%w: conflicting artifact metadata for %q across generations",
-					ErrImmutableArtifactConflict, ref.path)
+			if prevIdx, exists := liveByPath.GetString(ref.path); exists {
+				if liveKeys[prevIdx] != k {
+					return fmt.Errorf("%w: conflicting artifact metadata for %q across generations",
+						ErrImmutableArtifactConflict, ref.path)
+				}
+			} else {
+				liveByPath.PutString(ref.path, uint32(len(liveKeys)))
+				liveKeys = append(liveKeys, k)
 			}
-			liveByPath[ref.path] = k
 		}
 		m.gens[gen] = newGenSlot(parsed, pathInfos)
 	}
@@ -393,8 +472,9 @@ func (m *Manager) removeUncommittedManifest(gen uint64) error {
 
 func (m *Manager) loadAndVerifyManifest(
 	gen uint64,
-	verified map[verifiedArtifactKey]os.FileInfo,
-) (*GenerationManifest, map[string]os.FileInfo, error) {
+	verified *verifiedArtifactCache,
+	wantInfos bool,
+) (*GenerationManifest, *pathInfoSet, error) {
 	name := ManifestFilename(gen)
 	raw, err := readBoundedRegularFile(m.root, m.dirFile, name, m.maxManifestBytes)
 	if err != nil {
@@ -411,23 +491,22 @@ func (m *Manager) loadAndVerifyManifest(
 		return nil, nil, fmt.Errorf("%w: %s declares gen %d (want %d)", ErrCorruptManifest, name, parsed.Gen, gen)
 	}
 	refs := parsed.allFileRefs()
-	pathInfos := make(map[string]os.FileInfo, len(refs))
+	var pathInfos *pathInfoSet
+	if wantInfos {
+		pathInfos = &pathInfoSet{}
+		pathInfos.reserve(len(refs))
+	}
 	for _, ref := range refs {
-		key := verifiedArtifactKey{path: ref.path, sizeBytes: ref.sizeBytes, sha256: ref.sha256}
-		if verified != nil {
-			if cached, ok := verified[key]; ok {
-				pathInfos[ref.path] = cached
-				continue
-			}
+		if cached, ok := verified.lookup(ref); ok {
+			pathInfos.set(ref.path, cached)
+			continue
 		}
 		info, err := verifyFileRefInRoot(m.root, m.dirFile, ref, false)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%s: %w", name, err)
 		}
-		pathInfos[ref.path] = info
-		if verified != nil {
-			verified[key] = info
-		}
+		pathInfos.set(ref.path, info)
+		verified.store(ref, info)
 	}
 	return parsed, pathInfos, nil
 }
@@ -601,20 +680,19 @@ func (m *Manager) Publish(in GenerationManifest) (*GenerationManifest, error) {
 	}
 
 	// Snapshot live artifact immutability and case-folding index.
-	liveByPath, liveByFold := m.snapshotLiveArtifacts()
+	liveIdx := m.snapshotLiveArtifacts()
 
 	refs := cand.allFileRefs()
 	for _, ref := range refs {
-		if existing, ok := liveByPath[ref.path]; ok {
+		if existing, ok := liveIdx.lookupPath(ref.path); ok {
 			if existing.sizeBytes != ref.sizeBytes || existing.sha256 != ref.sha256 {
 				return nil, fmt.Errorf("%w: path %q already pinned by generation %d with different size or sha256",
 					ErrImmutableArtifactConflict, ref.path, existing.gen)
 			}
 		}
-		folded := strings.ToLower(ref.path)
-		if existingExact, ok := liveByFold[folded]; ok && existingExact != ref.path {
+		if existing, ok := liveIdx.lookupFold(ref.path); ok && existing.path != ref.path {
 			return nil, fmt.Errorf("%w: path %q collides case-insensitively with live path %q",
-				ErrInvalidManifest, ref.path, existingExact)
+				ErrInvalidManifest, ref.path, existing.path)
 		}
 	}
 
@@ -625,14 +703,19 @@ func (m *Manager) Publish(in GenerationManifest) (*GenerationManifest, error) {
 
 	// Verify every referenced artifact on disk and fsync any artifact not
 	// already durable in a live generation.
-	pathInfos := make(map[string]os.FileInfo, len(refs))
+	var pathInfos pathInfoSet
+	pathInfos.reserve(len(refs))
+	seenPaths := make([]string, 0, len(refs))
 	var newlyDurablePaths []string
-	verifiedThisPublish := make(map[string]struct{}, len(refs))
+	var verifiedThisPublish bytemap.Set
+	if len(refs) > 0 {
+		verifiedThisPublish.Reserve(len(refs))
+	}
 	for _, ref := range refs {
-		if _, alreadyDone := verifiedThisPublish[ref.path]; alreadyDone {
+		if !verifiedThisPublish.AddString(ref.path) {
 			continue
 		}
-		existing, alreadyDurable := liveByPath[ref.path]
+		existing, alreadyDurable := liveIdx.lookupPath(ref.path)
 		needSync := !alreadyDurable
 		info, err := verifyFileRefInRoot(m.root, m.dirFile, ref, needSync)
 		if err != nil {
@@ -640,13 +723,14 @@ func (m *Manager) Publish(in GenerationManifest) (*GenerationManifest, error) {
 		}
 		// Guard against NFC/NFD or filesystem-level aliases to a differently
 		// spelled live artifact path (for example on macOS APFS).
-		for livePath, meta := range liveByPath {
-			if livePath != ref.path && meta.info != nil && os.SameFile(info, meta.info) {
+		for _, meta := range liveIdx.metas {
+			if meta.path != ref.path && meta.info != nil && os.SameFile(info, meta.info) {
 				return nil, fmt.Errorf("%w: path %q aliases live artifact %q",
-					ErrInvalidManifest, ref.path, livePath)
+					ErrInvalidManifest, ref.path, meta.path)
 			}
 		}
-		for seenPath, seenInfo := range pathInfos {
+		for i, seenPath := range seenPaths {
+			seenInfo := pathInfos.infos[i]
 			if seenPath != ref.path && seenInfo != nil && os.SameFile(info, seenInfo) {
 				return nil, fmt.Errorf("%w: path %q aliases artifact %q within generation %d",
 					ErrInvalidManifest, ref.path, seenPath, cand.Gen)
@@ -662,8 +746,8 @@ func (m *Manager) Publish(in GenerationManifest) (*GenerationManifest, error) {
 		} else if needSync {
 			newlyDurablePaths = append(newlyDurablePaths, ref.path)
 		}
-		pathInfos[ref.path] = info
-		verifiedThisPublish[ref.path] = struct{}{}
+		pathInfos.set(ref.path, info)
+		seenPaths = append(seenPaths, ref.path)
 	}
 	if len(newlyDurablePaths) > 0 {
 		if err := syncSubdirChain(m.root, m.dirFile, newlyDurablePaths, syncHook); err != nil {
@@ -754,7 +838,7 @@ func (m *Manager) Publish(in GenerationManifest) (*GenerationManifest, error) {
 	}
 	m.genHWM.Store(cand.Gen)
 
-	m.installPublished(cand, pathInfos)
+	m.installPublished(cand, &pathInfos)
 	return cand.Clone(), nil
 }
 
@@ -763,38 +847,49 @@ func verifyAndSyncExisting(root *os.Root, dirFile *os.File, ref fileRef) error {
 	return err
 }
 
-func (m *Manager) snapshotLiveArtifacts() (map[string]liveArtifactMeta, map[string]string) {
+func (m *Manager) snapshotLiveArtifacts() liveArtifactIndex {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	byPath := make(map[string]liveArtifactMeta)
-	byFold := make(map[string]string)
+	var idx liveArtifactIndex
+	var foldBuf [128]byte
 	for gen, slot := range m.gens {
 		for _, ref := range slot.manifest.allFileRefs() {
-			if _, exists := byPath[ref.path]; !exists {
-				byPath[ref.path] = liveArtifactMeta{
+			var metaIdx uint32
+			if existingIdx, exists := idx.byPath.GetString(ref.path); !exists {
+				fi, _ := slot.pathInfo(ref.path)
+				metaIdx = uint32(len(idx.metas))
+				idx.metas = append(idx.metas, liveArtifactMeta{
+					path:      ref.path,
 					gen:       gen,
 					sizeBytes: ref.sizeBytes,
 					sha256:    ref.sha256,
-					info:      slot.pathInfos[ref.path],
-				}
+					info:      fi,
+				})
+				idx.byPath.PutString(ref.path, metaIdx)
+			} else {
+				metaIdx = existingIdx
 			}
-			folded := strings.ToLower(ref.path)
-			if _, exists := byFold[folded]; !exists {
-				byFold[folded] = ref.path
+			foldedBytes, foldedStr := foldPathKey(foldBuf[:], ref.path)
+			if foldedStr != "" {
+				if !idx.byFold.HasString(foldedStr) {
+					idx.byFold.PutString(foldedStr, metaIdx)
+				}
+			} else if !idx.byFold.Has(foldedBytes) {
+				idx.byFold.Put(foldedBytes, metaIdx)
 			}
 		}
 	}
-	return byPath, byFold
+	return idx
 }
 
-func (m *Manager) installPublished(cand *GenerationManifest, pathInfos map[string]os.FileInfo) {
+func (m *Manager) installPublished(cand *GenerationManifest, pathInfos *pathInfoSet) {
 	slot := newGenSlot(cand, pathInfos)
 	m.mu.Lock()
 	m.gens[cand.Gen] = slot
 	m.currentGen = cand.Gen
 	m.latestGen.Store(cand.Gen)
 	for _, p := range slot.paths {
-		delete(m.pendingGCPaths, p)
+		m.pendingGCPaths.DeleteString(p)
 	}
 	m.mu.Unlock()
 }
@@ -910,6 +1005,6 @@ func (m *Manager) Verify(gen uint64) error {
 	if m.closed.Load() {
 		return ErrClosed
 	}
-	_, _, err = m.loadAndVerifyManifest(gen, nil)
+	_, _, err = m.loadAndVerifyManifest(gen, nil, false)
 	return err
 }

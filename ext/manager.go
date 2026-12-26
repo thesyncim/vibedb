@@ -9,20 +9,90 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/statstatements"
 )
 
 const snapshotFormatVersion = 1
 
+const (
+	depStateVisiting uint8 = 1 << iota
+	depStatePlanned
+)
+
+// managerSlot packs four 1-based indices (installed, scalar, batch, table)
+// into a single pointer-free uint64 so each bytemap entry is 16 bytes instead
+// of 24 bytes (136 B/group vs 200 B/group).
+type managerSlot uint64
+
+const (
+	slotShiftInstalled = 0
+	slotShiftScalar    = 16
+	slotShiftBatch     = 32
+	slotShiftTable     = 48
+	slotMask16         = 0xFFFF
+)
+
+func (s managerSlot) installedIdx() int { return int((s >> slotShiftInstalled) & slotMask16) }
+func (s managerSlot) scalarIdx() int    { return int((s >> slotShiftScalar) & slotMask16) }
+func (s managerSlot) batchIdx() int     { return int((s >> slotShiftBatch) & slotMask16) }
+func (s managerSlot) tableIdx() int     { return int((s >> slotShiftTable) & slotMask16) }
+
+func withSlotField(s managerSlot, shift uint, idx1 int) managerSlot {
+	if idx1 > slotMask16 {
+		panic("ext: manager snapshot index exceeds uint16 limit")
+	}
+	return (s &^ (managerSlot(slotMask16) << shift)) | (managerSlot(idx1) << shift)
+}
+
 type managerSnapshot struct {
-	installed   map[string]InstalledExtension
-	scalarFuncs map[string]*ScalarFuncDef
-	batchFuncs  map[string]*BatchFuncDef
-	tableFuncs  map[string]*TableFuncDef
+	index       bytemap.Table[managerSlot]
+	installed   []InstalledExtension // sorted ascending by Name
+	scalarFuncs []ScalarFuncDef
+	batchFuncs  []BatchFuncDef
+	tableFuncs  []TableFuncDef
 	generation  uint64
 }
 
 var emptyManagerSnapshot = &managerSnapshot{}
+
+func lookupManagerSlot(idx *bytemap.Table[managerSlot], name string) (managerSlot, bool) {
+	if idx.Len() == 0 || len(name) == 0 {
+		return 0, false
+	}
+	if isLowerASCII(name) {
+		return idx.GetString(name)
+	}
+	if len(name) <= 64 {
+		var buf [64]byte
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		return idx.Get(buf[:len(name)])
+	}
+	return idx.GetString(strings.ToLower(name))
+}
+
+func (s *managerSnapshot) installedIndex(name string) (int, bool) {
+	slot, ok := s.index.GetString(name)
+	if !ok {
+		return 0, false
+	}
+	idx := slot.installedIdx()
+	if idx == 0 {
+		return 0, false
+	}
+	return idx - 1, true
+}
+
+func (s *managerSnapshot) isInstalled(name string) bool {
+	_, ok := s.installedIndex(name)
+	return ok
+}
 
 // Manager maintains per-database / per-cluster enabled extensions and publishes
 // immutable copy-on-write lookup tables so hot-path LookupScalar, LookupBatch,
@@ -94,8 +164,8 @@ func (m *Manager) IsEnabled(name string) bool {
 		return false
 	}
 	snap := m.snap.Load()
-	_, ok := lookupNormalizedMap(snap.installed, name)
-	return ok
+	slot, ok := lookupManagerSlot(&snap.index, name)
+	return ok && slot.installedIdx() != 0
 }
 
 // LookupScalar resolves an enabled scalar function by name (case-insensitive).
@@ -105,7 +175,15 @@ func (m *Manager) LookupScalar(name string) (*ScalarFuncDef, bool) {
 		return nil, false
 	}
 	snap := m.snap.Load()
-	return lookupNormalizedMap(snap.scalarFuncs, name)
+	slot, ok := lookupManagerSlot(&snap.index, name)
+	if !ok {
+		return nil, false
+	}
+	idx := slot.scalarIdx()
+	if idx == 0 {
+		return nil, false
+	}
+	return &snap.scalarFuncs[idx-1], true
 }
 
 // LookupBatch resolves an enabled vectorized batch function by name.
@@ -115,7 +193,15 @@ func (m *Manager) LookupBatch(name string) (*BatchFuncDef, bool) {
 		return nil, false
 	}
 	snap := m.snap.Load()
-	return lookupNormalizedMap(snap.batchFuncs, name)
+	slot, ok := lookupManagerSlot(&snap.index, name)
+	if !ok {
+		return nil, false
+	}
+	idx := slot.batchIdx()
+	if idx == 0 {
+		return nil, false
+	}
+	return &snap.batchFuncs[idx-1], true
 }
 
 // LookupTable resolves an enabled table-valued function by name.
@@ -125,7 +211,15 @@ func (m *Manager) LookupTable(name string) (*TableFuncDef, bool) {
 		return nil, false
 	}
 	snap := m.snap.Load()
-	return lookupNormalizedMap(snap.tableFuncs, name)
+	slot, ok := lookupManagerSlot(&snap.index, name)
+	if !ok {
+		return nil, false
+	}
+	idx := slot.tableIdx()
+	if idx == 0 {
+		return nil, false
+	}
+	return &snap.tableFuncs[idx-1], true
 }
 
 // EvalScalar looks up and invokes an enabled scalar extension function,
@@ -206,7 +300,7 @@ func (m *Manager) createExtensionLocked(canon string, opts CreateOptions) error 
 	}
 
 	cur := m.snap.Load()
-	if _, exists := cur.installed[canon]; exists {
+	if cur.isInstalled(canon) {
 		if opts.IfNotExists {
 			return nil
 		}
@@ -215,27 +309,25 @@ func (m *Manager) createExtensionLocked(canon string, opts CreateOptions) error 
 
 	// Build topological install plan.
 	var toInstall []*Extension
-	visiting := make(map[string]bool)
-	planned := make(map[string]bool)
+	var state bytemap.Table[uint8]
 
 	var resolve func(ext *Extension, isRoot bool) error
 	resolve = func(ext *Extension, isRoot bool) error {
-		if _, already := cur.installed[ext.Name]; already {
+		if cur.isInstalled(ext.Name) {
 			return nil
 		}
-		if planned[ext.Name] {
+		if st, _ := state.GetString(ext.Name); st&depStatePlanned != 0 {
 			return nil
-		}
-		if visiting[ext.Name] {
+		} else if st&depStateVisiting != 0 {
 			return &Error{
 				Code:    SQLStateDataException,
 				Message: fmt.Sprintf("extension dependency cycle involving %q", ext.Name),
 				Err:     ErrDependencyCycle,
 			}
 		}
-		visiting[ext.Name] = true
+		state.PutString(ext.Name, depStateVisiting)
 		for _, reqName := range ext.Requires {
-			if _, already := cur.installed[reqName]; already {
+			if cur.isInstalled(reqName) {
 				continue
 			}
 			if !opts.Cascade {
@@ -249,8 +341,7 @@ func (m *Manager) createExtensionLocked(canon string, opts CreateOptions) error 
 				return err
 			}
 		}
-		delete(visiting, ext.Name)
-		planned[ext.Name] = true
+		state.PutString(ext.Name, depStatePlanned)
 		toInstall = append(toInstall, ext)
 		return nil
 	}
@@ -285,12 +376,10 @@ func (m *Manager) createExtensionLocked(canon string, opts CreateOptions) error 
 		enabledCount++
 	}
 
-	nextInstalled := make(map[string]InstalledExtension, len(cur.installed)+len(toInstall))
-	for k, v := range cur.installed {
-		nextInstalled[k] = v
-	}
+	nextInstalled := make([]InstalledExtension, len(cur.installed), len(cur.installed)+len(toInstall))
+	copy(nextInstalled, cur.installed)
 	for i, ext := range toInstall {
-		nextInstalled[ext.Name] = InstalledExtension{
+		nextInstalled = append(nextInstalled, InstalledExtension{
 			OID:         extensionOID(ext.Name),
 			Name:        ext.Name,
 			Version:     ext.Version,
@@ -298,7 +387,7 @@ func (m *Manager) createExtensionLocked(canon string, opts CreateOptions) error 
 			Relocatable: ext.Relocatable,
 			Comment:     ext.Comment,
 			Requires:    slices.Clone(ext.Requires),
-		}
+		})
 	}
 
 	m.publishSnapshotLocked(nextInstalled, cur.generation+1)
@@ -336,47 +425,54 @@ func (m *Manager) dropExtension(name string, ifExists bool, cascade bool) error 
 	defer m.mu.Unlock()
 
 	cur := m.snap.Load()
-	if _, exists := cur.installed[canon]; !exists {
+	canonIdx, exists := cur.installedIndex(canon)
+	if !exists {
 		if ifExists {
 			return nil
 		}
 		return errNotFound(canon)
 	}
 
-	// Build reverse dependency map among currently installed extensions.
-	revDeps := make(map[string][]string)
-	for extName, inst := range cur.installed {
-		for _, req := range inst.Requires {
-			revDeps[req] = append(revDeps[req], extName)
+	// Build reverse dependency adjacency over dense installed indices.
+	// cur.installed is sorted ascending by Name, so index order matches name order.
+	n := len(cur.installed)
+	revDeps := make([][]int, n)
+	for i := range cur.installed {
+		for _, req := range cur.installed[i].Requires {
+			if reqIdx, ok := cur.installedIndex(req); ok {
+				revDeps[reqIdx] = append(revDeps[reqIdx], i)
+			}
 		}
 	}
-	for k := range revDeps {
-		slices.Sort(revDeps[k])
-	}
 
-	directDependents := revDeps[canon]
-	if len(directDependents) > 0 && !cascade {
+	directDepIndices := revDeps[canonIdx]
+	if len(directDepIndices) > 0 && !cascade {
+		directDependents := make([]string, len(directDepIndices))
+		for i, idx := range directDepIndices {
+			directDependents[i] = cur.installed[idx].Name
+		}
 		return errDependentObjects(canon, directDependents)
 	}
 
 	// Compute transitive drop order: dependents first, target last.
-	toDrop := make([]string, 0, 1+len(directDependents))
-	visited := make(map[string]bool)
-	var collect func(n string)
-	collect = func(n string) {
-		if visited[n] {
+	toDrop := make([]int, 0, 1+len(directDepIndices))
+	visited := make([]bool, n)
+	var collect func(idx int)
+	collect = func(idx int) {
+		if visited[idx] {
 			return
 		}
-		visited[n] = true
-		for _, dep := range revDeps[n] {
-			collect(dep)
+		visited[idx] = true
+		for _, depIdx := range revDeps[idx] {
+			collect(depIdx)
 		}
-		toDrop = append(toDrop, n)
+		toDrop = append(toDrop, idx)
 	}
-	collect(canon)
+	collect(canonIdx)
 
 	// Invoke OnDisable in reverse dependency order.
-	for _, dropName := range toDrop {
+	for _, idx := range toDrop {
+		dropName := cur.installed[idx].Name
 		if ext, ok := m.registry.Get(dropName); ok && ext.OnDisable != nil {
 			if err := ext.OnDisable(m); err != nil {
 				return err
@@ -384,10 +480,10 @@ func (m *Manager) dropExtension(name string, ifExists bool, cascade bool) error 
 		}
 	}
 
-	nextInstalled := make(map[string]InstalledExtension, len(cur.installed)-len(toDrop))
-	for k, v := range cur.installed {
-		if !visited[k] {
-			nextInstalled[k] = v
+	nextInstalled := make([]InstalledExtension, 0, n-len(toDrop))
+	for i := range cur.installed {
+		if !visited[i] {
+			nextInstalled = append(nextInstalled, cur.installed[i])
 		}
 	}
 	m.publishSnapshotLocked(nextInstalled, cur.generation+1)
@@ -410,9 +506,9 @@ func (m *Manager) Available() []AvailableExtension {
 			Comment:        ext.Comment,
 			Requires:       slices.Clone(ext.Requires),
 		}
-		if inst, ok := snap.installed[ext.Name]; ok {
+		if idx, ok := snap.installedIndex(ext.Name); ok {
 			row.Installed = true
-			row.InstalledVersion = inst.Version
+			row.InstalledVersion = snap.installed[idx].Version
 		}
 		out[i] = row
 	}
@@ -425,15 +521,12 @@ func (m *Manager) Installed() []InstalledExtension {
 		return nil
 	}
 	snap := m.snap.Load()
-	out := make([]InstalledExtension, 0, len(snap.installed))
-	for _, inst := range snap.installed {
-		cp := inst
-		cp.Requires = slices.Clone(inst.Requires)
-		out = append(out, cp)
+	out := make([]InstalledExtension, len(snap.installed))
+	for i := range snap.installed {
+		cp := snap.installed[i]
+		cp.Requires = slices.Clone(cp.Requires)
+		out[i] = cp
 	}
-	slices.SortFunc(out, func(a, b InstalledExtension) int {
-		return strings.Compare(a.Name, b.Name)
-	})
 	return out
 }
 
@@ -487,7 +580,11 @@ func (m *Manager) Restore(data []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	desired := make(map[string]persistedExtension, len(doc.Extensions))
+	desired := make([]persistedExtension, 0, len(doc.Extensions))
+	var desiredIdx bytemap.Table[uint32]
+	if len(doc.Extensions) > 0 {
+		desiredIdx.Reserve(len(doc.Extensions))
+	}
 	for _, rec := range doc.Extensions {
 		canon := normalizeName(rec.Name)
 		if canon == "" {
@@ -500,23 +597,40 @@ func (m *Manager) Restore(data []byte) error {
 		if rec.Version != "" && rec.Version != ext.Version {
 			return errInvalidVersion(canon, rec.Version, ext.Version)
 		}
-		desired[canon] = persistedExtension{
+		entry := persistedExtension{
 			Name:    canon,
 			Version: ext.Version,
 			Schema:  normalizeName(rec.Schema),
+		}
+		if idx, exists := desiredIdx.GetString(canon); exists {
+			desired[idx] = entry
+		} else {
+			desiredIdx.PutString(canon, uint32(len(desired)))
+			desired = append(desired, entry)
+		}
+	}
+
+	slices.SortFunc(desired, func(a, b persistedExtension) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	if len(desired) > 0 {
+		desiredIdx.Reset()
+		for i := range desired {
+			desiredIdx.PutString(desired[i].Name, uint32(i))
 		}
 	}
 
 	// Validate dependency closure and compute topological order.
 	var ordered []*Extension
-	visiting := make(map[string]bool)
-	visited := make(map[string]bool)
-	var visit func(name string) error
-	visit = func(name string) error {
-		if visited[name] {
+	var orderedSchema []string
+	state := make([]uint8, len(desired))
+	var visit func(idx int) error
+	visit = func(idx int) error {
+		if state[idx]&depStatePlanned != 0 {
 			return nil
 		}
-		if visiting[name] {
+		name := desired[idx].Name
+		if state[idx]&depStateVisiting != 0 {
 			return &Error{
 				Code:    SQLStateDataException,
 				Message: fmt.Sprintf("extension dependency cycle involving %q", name),
@@ -527,28 +641,28 @@ func (m *Manager) Restore(data []byte) error {
 		if !ok {
 			return errNotAvailable(name)
 		}
-		visiting[name] = true
+		state[idx] = depStateVisiting
 		for _, req := range ext.Requires {
-			if _, present := desired[req]; !present {
+			reqIdx, present := desiredIdx.GetString(req)
+			if !present {
 				return errMissingRequired(name, req)
 			}
-			if err := visit(req); err != nil {
+			if err := visit(int(reqIdx)); err != nil {
 				return err
 			}
 		}
-		delete(visiting, name)
-		visited[name] = true
+		state[idx] = depStatePlanned
 		ordered = append(ordered, ext)
+		schema := desired[idx].Schema
+		if schema == "" {
+			schema = ext.Schema
+		}
+		orderedSchema = append(orderedSchema, schema)
 		return nil
 	}
 
-	names := make([]string, 0, len(desired))
-	for name := range desired {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	for _, name := range names {
-		if err := visit(name); err != nil {
+	for i := range desired {
+		if err := visit(i); err != nil {
 			return err
 		}
 	}
@@ -557,19 +671,15 @@ func (m *Manager) Restore(data []byte) error {
 
 	// Run OnEnable for newly enabled extensions (if any fails, roll back).
 	var newlyEnabled []*Extension
-	for _, ext := range ordered {
-		if _, wasInstalled := cur.installed[ext.Name]; wasInstalled {
+	for i, ext := range ordered {
+		if cur.isInstalled(ext.Name) {
 			continue
 		}
-		schema := desired[ext.Name].Schema
-		if schema == "" {
-			schema = ext.Schema
-		}
 		if ext.OnEnable != nil {
-			if err := ext.OnEnable(m, schema); err != nil {
-				for i := len(newlyEnabled) - 1; i >= 0; i-- {
-					if newlyEnabled[i].OnDisable != nil {
-						_ = newlyEnabled[i].OnDisable(m)
+			if err := ext.OnEnable(m, orderedSchema[i]); err != nil {
+				for j := len(newlyEnabled) - 1; j >= 0; j-- {
+					if newlyEnabled[j].OnDisable != nil {
+						_ = newlyEnabled[j].OnDisable(m)
 					}
 				}
 				return err
@@ -579,8 +689,9 @@ func (m *Manager) Restore(data []byte) error {
 	}
 
 	// Run OnDisable for extensions no longer present in the restored snapshot.
-	for oldName := range cur.installed {
-		if _, keep := desired[oldName]; keep {
+	for i := range cur.installed {
+		oldName := cur.installed[i].Name
+		if desiredIdx.HasString(oldName) {
 			continue
 		}
 		if ext, ok := m.registry.Get(oldName); ok && ext.OnDisable != nil {
@@ -588,17 +699,13 @@ func (m *Manager) Restore(data []byte) error {
 		}
 	}
 
-	nextInstalled := make(map[string]InstalledExtension, len(ordered))
-	for _, ext := range ordered {
-		schema := desired[ext.Name].Schema
-		if schema == "" {
-			schema = ext.Schema
-		}
-		nextInstalled[ext.Name] = InstalledExtension{
+	nextInstalled := make([]InstalledExtension, len(ordered))
+	for i, ext := range ordered {
+		nextInstalled[i] = InstalledExtension{
 			OID:         extensionOID(ext.Name),
 			Name:        ext.Name,
 			Version:     ext.Version,
-			Schema:      schema,
+			Schema:      orderedSchema[i],
 			Relocatable: ext.Relocatable,
 			Comment:     ext.Comment,
 			Requires:    slices.Clone(ext.Requires),
@@ -608,25 +715,54 @@ func (m *Manager) Restore(data []byte) error {
 	return nil
 }
 
-func (m *Manager) publishSnapshotLocked(installed map[string]InstalledExtension, generation uint64) {
+func (m *Manager) publishSnapshotLocked(installed []InstalledExtension, generation uint64) {
 	if len(installed) == 0 {
 		m.snap.Store(&managerSnapshot{generation: generation})
 		return
 	}
-	// Deterministic sorted iteration ensures consistent function registration order.
-	names := make([]string, 0, len(installed))
-	for name := range installed {
-		names = append(names, name)
+	// Deterministic sorted iteration ensures consistent function registration
+	// order and guarantees dense installed indices match Name sort order.
+	if !slices.IsSortedFunc(installed, func(a, b InstalledExtension) int {
+		return strings.Compare(a.Name, b.Name)
+	}) {
+		slices.SortFunc(installed, func(a, b InstalledExtension) int {
+			return strings.Compare(a.Name, b.Name)
+		})
 	}
-	slices.Sort(names)
 
-	scalarFuncs := make(map[string]*ScalarFuncDef)
-	batchFuncs := make(map[string]*BatchFuncDef)
-	tableFuncs := make(map[string]*TableFuncDef)
-
-	for _, name := range names {
-		ext, ok := m.registry.Get(name)
+	var nScalar, nBatch, nTable int
+	exts := make([]*Extension, len(installed))
+	for i := range installed {
+		ext, ok := m.registry.Get(installed[i].Name)
 		if !ok {
+			continue
+		}
+		exts[i] = ext
+		nScalar += len(ext.ScalarFuncs)
+		nBatch += len(ext.BatchFuncs)
+		nTable += len(ext.TableFuncs)
+	}
+
+	snap := &managerSnapshot{
+		installed:   installed,
+		scalarFuncs: make([]ScalarFuncDef, 0, nScalar),
+		batchFuncs:  make([]BatchFuncDef, 0, nBatch),
+		tableFuncs:  make([]TableFuncDef, 0, nTable),
+		generation:  generation,
+	}
+	snap.index.Reserve(len(installed) + nScalar + nBatch + nTable)
+
+	for i := range installed {
+		name := installed[i].Name
+		if sp, ok := snap.index.GetPtrString(name); ok {
+			*sp = withSlotField(*sp, slotShiftInstalled, i+1)
+		} else {
+			snap.index.PutString(name, withSlotField(0, slotShiftInstalled, i+1))
+		}
+	}
+
+	for _, ext := range exts {
+		if ext == nil {
 			continue
 		}
 		for i := range ext.ScalarFuncs {
@@ -634,30 +770,52 @@ func (m *Manager) publishSnapshotLocked(installed map[string]InstalledExtension,
 			if ext.BindScalar != nil {
 				def = ext.BindScalar(m, def)
 			}
-			cp := def
-			scalarFuncs[cp.Name] = &cp
+			if sp, ok := snap.index.GetPtrString(def.Name); ok {
+				if idx := sp.scalarIdx(); idx != 0 {
+					snap.scalarFuncs[idx-1] = def
+				} else {
+					snap.scalarFuncs = append(snap.scalarFuncs, def)
+					*sp = withSlotField(*sp, slotShiftScalar, len(snap.scalarFuncs))
+				}
+			} else {
+				snap.scalarFuncs = append(snap.scalarFuncs, def)
+				snap.index.PutString(def.Name, withSlotField(0, slotShiftScalar, len(snap.scalarFuncs)))
+			}
 		}
 		for i := range ext.BatchFuncs {
-			cp := ext.BatchFuncs[i]
-			batchFuncs[cp.Name] = &cp
+			def := ext.BatchFuncs[i]
+			if sp, ok := snap.index.GetPtrString(def.Name); ok {
+				if idx := sp.batchIdx(); idx != 0 {
+					snap.batchFuncs[idx-1] = def
+				} else {
+					snap.batchFuncs = append(snap.batchFuncs, def)
+					*sp = withSlotField(*sp, slotShiftBatch, len(snap.batchFuncs))
+				}
+			} else {
+				snap.batchFuncs = append(snap.batchFuncs, def)
+				snap.index.PutString(def.Name, withSlotField(0, slotShiftBatch, len(snap.batchFuncs)))
+			}
 		}
 		for i := range ext.TableFuncs {
 			def := ext.TableFuncs[i]
 			if ext.BindTable != nil {
 				def = ext.BindTable(m, def)
 			}
-			cp := def
-			tableFuncs[cp.Name] = &cp
+			if sp, ok := snap.index.GetPtrString(def.Name); ok {
+				if idx := sp.tableIdx(); idx != 0 {
+					snap.tableFuncs[idx-1] = def
+				} else {
+					snap.tableFuncs = append(snap.tableFuncs, def)
+					*sp = withSlotField(*sp, slotShiftTable, len(snap.tableFuncs))
+				}
+			} else {
+				snap.tableFuncs = append(snap.tableFuncs, def)
+				snap.index.PutString(def.Name, withSlotField(0, slotShiftTable, len(snap.tableFuncs)))
+			}
 		}
 	}
 
-	m.snap.Store(&managerSnapshot{
-		installed:   installed,
-		scalarFuncs: scalarFuncs,
-		batchFuncs:  batchFuncs,
-		tableFuncs:  tableFuncs,
-		generation:  generation,
-	})
+	m.snap.Store(snap)
 }
 
 // extensionOID computes a deterministic PostgreSQL-style OID in

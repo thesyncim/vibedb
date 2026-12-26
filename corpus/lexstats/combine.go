@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/corpus/delta"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 const overlayClosedBit int64 = 1 << 62
@@ -112,6 +113,17 @@ type OverlayOptions struct {
 	BaseDocTermsFn func(baseOrd uint32, fn func(term string) bool)
 }
 
+const (
+	reconcileTermDelta uint8 = 1 << iota
+	reconcileTermSec5
+)
+
+type reconcileTermStat struct {
+	shadowedBaseDF uint64
+	deltaLiveDF    uint64
+	flags          uint8
+}
+
 type deltaReconcileResult struct {
 	deltaSeq             uint64
 	shadowedBaseDocCount uint64
@@ -120,9 +132,43 @@ type deltaReconcileResult struct {
 	liveDeltaDocLen      uint64
 	liveDocCount         uint64
 	liveTotalDocLen      uint64
-	shadowedBaseDF       map[string]uint64
-	deltaLiveDF          map[string]uint64
+	termTable            bytemap.Table[uint32]
+	termStats            []reconcileTermStat
 	touchedTerms         []string
+}
+
+func (r *deltaReconcileResult) shadowedDF(term string) uint64 {
+	if idx, ok := r.termTable.GetString(term); ok {
+		return r.termStats[idx].shadowedBaseDF
+	}
+	return 0
+}
+
+func (r *deltaReconcileResult) deltaDF(term string) uint64 {
+	if idx, ok := r.termTable.GetString(term); ok {
+		return r.termStats[idx].deltaLiveDF
+	}
+	return 0
+}
+
+func internReconcileTerm(tbl *bytemap.Table[uint32], stats *[]reconcileTermStat, term []byte) *reconcileTermStat {
+	if idx, ok := tbl.Get(term); ok {
+		return &(*stats)[idx]
+	}
+	idx := uint32(len(*stats))
+	*stats = append(*stats, reconcileTermStat{})
+	tbl.Put(term, idx)
+	return &(*stats)[idx]
+}
+
+func internReconcileTermString(tbl *bytemap.Table[uint32], stats *[]reconcileTermStat, term string) *reconcileTermStat {
+	if idx, ok := tbl.GetString(term); ok {
+		return &(*stats)[idx]
+	}
+	idx := uint32(len(*stats))
+	*stats = append(*stats, reconcileTermStat{})
+	tbl.PutString(term, idx)
+	return &(*stats)[idx]
 }
 
 type segExtract struct {
@@ -178,8 +224,8 @@ func computeDeltaReconciliation(
 		liveDeltaDL        uint64
 		totalExtTombstones uint64
 		extracts           []segExtract
-		deltaLiveDF        = make(map[string]uint64)
-		sec5ShadowedDF     = make(map[string]uint64)
+		termTable          bytemap.Table[uint32]
+		termStats          []reconcileTermStat
 	)
 
 	// Extract all delta segment facts inside stack.WithFaultGuard without
@@ -192,8 +238,6 @@ func computeDeltaReconciliation(
 			return nil
 		}
 		extracts = make([]segExtract, nSegs)
-		deltaTermSet := make(map[string]struct{})
-		sec5TermSet := make(map[string]struct{})
 
 		if sv, ok := stack.Segment(nSegs - 1); ok {
 			maxDeltaSeq = sv.DeltaSeq()
@@ -240,13 +284,13 @@ func computeDeltaReconciliation(
 				}
 			}
 			sv.ForEachTerm(func(term []byte, _ uint32) bool {
-				deltaTermSet[string(term)] = struct{}{}
+				internReconcileTerm(&termTable, &termStats, term).flags |= reconcileTermDelta
 				return true
 			})
 			if baseDocTermsFn == nil && ex.sec5Count > 0 {
 				sv.ForEachShadowedTermDF(func(term []byte, df uint32) bool {
 					if df > 0 {
-						sec5TermSet[string(term)] = struct{}{}
+						internReconcileTerm(&termTable, &termStats, term).flags |= reconcileTermSec5
 					}
 					return true
 				})
@@ -257,26 +301,17 @@ func computeDeltaReconciliation(
 		// Query DeltaStack.TermDFDelta for exact live delta DF (subtracting
 		// shadowed earlier-delta docs) and Section 5 shadowed DF across all
 		// touched terms.
-		for term := range deltaTermSet {
-			added, shadowed := stack.TermDFDelta(term)
-			if added > 0 {
-				deltaLiveDF[term] = uint64(added)
+		termTable.Iterate(func(term []byte, idx uint32) bool {
+			st := &termStats[idx]
+			added, shadowed := stack.TermDFDelta(string(term))
+			if st.flags&reconcileTermDelta != 0 && added > 0 {
+				st.deltaLiveDF = uint64(added)
 			}
 			if baseDocTermsFn == nil && shadowed > 0 {
-				sec5ShadowedDF[term] = uint64(shadowed)
+				st.shadowedBaseDF = uint64(shadowed)
 			}
-		}
-		if baseDocTermsFn == nil {
-			for term := range sec5TermSet {
-				if _, already := deltaTermSet[term]; already {
-					continue
-				}
-				_, shadowed := stack.TermDFDelta(term)
-				if shadowed > 0 {
-					sec5ShadowedDF[term] = uint64(shadowed)
-				}
-			}
-		}
+			return true
+		})
 
 		if stack.Closed() {
 			return ErrClosed
@@ -294,47 +329,45 @@ func computeDeltaReconciliation(
 			ErrInvalidStats, totalExtTombstones)
 	}
 
-	// Build exact deduplicated set of shadowed base ordinals and per-segment
-	// base-shadowing flags outside stack.WithFaultGuard.
-	shadowedBaseSet := make(map[uint32]struct{})
+	// Build exact deduplicated sorted slice of shadowed base ordinals and
+	// per-segment base-shadowing flags outside stack.WithFaultGuard.
+	var sortedShadowOrds []uint32
 	segShadowsBase := make([]bool, len(extracts))
 	segHasSec5 := make([]bool, len(extracts))
 	shadowingSegCount := 0
 
 	for di, ex := range extracts {
-		var segExplicitOrds map[uint32]struct{}
-		if baseDocTermsFn == nil && baseHasVocab && resolveExtID != nil && (len(ex.extTombIDs) > 0 || len(ex.docExtIDs) > 0) {
-			segExplicitOrds = make(map[uint32]struct{}, len(ex.shadowBaseOrds))
+		checkExplicit := baseDocTermsFn == nil && baseHasVocab && resolveExtID != nil && (len(ex.extTombIDs) > 0 || len(ex.docExtIDs) > 0)
+		if checkExplicit {
+			slices.Sort(ex.shadowBaseOrds)
+			ex.shadowBaseOrds = slices.Compact(ex.shadowBaseOrds)
 		}
-		for _, ord := range ex.shadowBaseOrds {
-			shadowedBaseSet[ord] = struct{}{}
+		if len(ex.shadowBaseOrds) > 0 {
+			sortedShadowOrds = append(sortedShadowOrds, ex.shadowBaseOrds...)
 			segShadowsBase[di] = true
-			if segExplicitOrds != nil {
-				segExplicitOrds[ord] = struct{}{}
-			}
 		}
 		if resolveExtID != nil {
 			for _, extID := range ex.extTombIDs {
 				if ord, ok := resolveExtID(extID); ok {
-					if segExplicitOrds != nil {
-						if _, listed := segExplicitOrds[ord]; !listed {
+					if checkExplicit {
+						if _, listed := slices.BinarySearch(ex.shadowBaseOrds, ord); !listed {
 							return deltaReconcileResult{}, fmt.Errorf("%w: delta segment[%d] external ID tombstone %d resolves to base ordinal %d absent from ShadowBaseOrdinal without BaseDocTermsFn; supply BaseDocTermsFn or list ordinal in ShadowBaseOrdinal",
 								ErrInvalidStats, di, extID, ord)
 						}
 					}
-					shadowedBaseSet[ord] = struct{}{}
+					sortedShadowOrds = append(sortedShadowOrds, ord)
 					segShadowsBase[di] = true
 				}
 			}
 			for _, extID := range ex.docExtIDs {
 				if ord, ok := resolveExtID(extID); ok {
-					if segExplicitOrds != nil {
-						if _, listed := segExplicitOrds[ord]; !listed {
+					if checkExplicit {
+						if _, listed := slices.BinarySearch(ex.shadowBaseOrds, ord); !listed {
 							return deltaReconcileResult{}, fmt.Errorf("%w: delta segment[%d] doc external ID %d resolves to base ordinal %d absent from ShadowBaseOrdinal without BaseDocTermsFn; supply BaseDocTermsFn or list ordinal in ShadowBaseOrdinal",
 								ErrInvalidStats, di, extID, ord)
 						}
 					}
-					shadowedBaseSet[ord] = struct{}{}
+					sortedShadowOrds = append(sortedShadowOrds, ord)
 					segShadowsBase[di] = true
 				}
 			}
@@ -345,10 +378,12 @@ func computeDeltaReconciliation(
 		}
 	}
 
+	slices.Sort(sortedShadowOrds)
+	sortedShadowOrds = slices.Compact(sortedShadowOrds)
+
 	// B1 & B2: When BaseDocTermsFn is nil, Section 5 is only provably exact and
 	// overlap-free when at most one delta segment shadows base documents AND
 	// every shadowing segment populated Section 5 (when base has vocabulary).
-	shadowedBaseDF := make(map[string]uint64)
 	if baseDocTermsFn == nil {
 		if shadowingSegCount >= 2 {
 			return deltaReconcileResult{}, fmt.Errorf("%w: %d delta segments shadow base documents without BaseDocTermsFn (cross-segment Section 5 counts may overlap); supply BaseDocTermsFn",
@@ -364,10 +399,9 @@ func computeDeltaReconciliation(
 					ErrInvalidStats, ErrCorruptStats, di)
 			}
 		}
-		shadowedBaseDF = sec5ShadowedDF
 	}
 
-	shadowedBaseCount := uint64(len(shadowedBaseSet))
+	shadowedBaseCount := uint64(len(sortedShadowOrds))
 	if shadowedBaseCount > baseDocCount {
 		return deltaReconcileResult{}, fmt.Errorf("%w: %w: shadowed base doc count %d exceeds base_doc_count %d",
 			ErrInvalidStats, ErrCorruptStats, shadowedBaseCount, baseDocCount)
@@ -377,16 +411,7 @@ func computeDeltaReconciliation(
 	// provided) exact shadowed base term DFs over the deduplicated shadowed set.
 	var shadowedBaseDocLen uint64
 	if shadowedBaseCount > 0 {
-		sortedShadowOrds := make([]uint32, 0, len(shadowedBaseSet))
-		for ord := range shadowedBaseSet {
-			sortedShadowOrds = append(sortedShadowOrds, ord)
-		}
-		slices.Sort(sortedShadowOrds)
-
-		var docTermSeen map[string]struct{}
-		if baseDocTermsFn != nil {
-			docTermSeen = make(map[string]struct{})
-		}
+		var docTermSeen bytemap.Set
 
 		for _, ord := range sortedShadowOrds {
 			dl, ok, lookupErr := lookupBaseDocLen(ord, baseDocCount, baseTotalDocLen, docLens, docLenFn)
@@ -404,16 +429,15 @@ func computeDeltaReconciliation(
 			shadowedBaseDocLen = nextLen
 
 			if baseDocTermsFn != nil {
-				clear(docTermSeen)
+				docTermSeen.Reset()
 				var termErr error
 				baseDocTermsFn(ord, func(term string) bool {
 					if term == "" || !utf8.ValidString(term) {
 						termErr = fmt.Errorf("%w: base doc %d yielded empty or invalid UTF-8 term", ErrInvalidStats, ord)
 						return false
 					}
-					if _, dup := docTermSeen[term]; !dup {
-						docTermSeen[term] = struct{}{}
-						shadowedBaseDF[term]++
+					if docTermSeen.AddString(term) {
+						internReconcileTermString(&termTable, &termStats, term).shadowedBaseDF++
 					}
 					return true
 				})
@@ -429,11 +453,22 @@ func computeDeltaReconciliation(
 			ErrInvalidStats, ErrCorruptStats, shadowedBaseDocLen, baseTotalDocLen)
 	}
 
-	for term, sDF := range shadowedBaseDF {
-		if sDF > shadowedBaseCount {
-			return deltaReconcileResult{}, fmt.Errorf("%w: %w: shadowed df %d for term %q exceeds shadowed base doc count %d",
-				ErrInvalidStats, ErrCorruptStats, sDF, term, shadowedBaseCount)
+	var dfErr error
+	var touched []string
+	termTable.Iterate(func(term []byte, idx uint32) bool {
+		st := termStats[idx]
+		if st.shadowedBaseDF > shadowedBaseCount {
+			dfErr = fmt.Errorf("%w: %w: shadowed df %d for term %q exceeds shadowed base doc count %d",
+				ErrInvalidStats, ErrCorruptStats, st.shadowedBaseDF, string(term), shadowedBaseCount)
+			return false
 		}
+		if st.shadowedBaseDF > 0 || st.deltaLiveDF > 0 {
+			touched = append(touched, string(term))
+		}
+		return true
+	})
+	if dfErr != nil {
+		return deltaReconcileResult{}, dfErr
 	}
 
 	survivingBaseDocs := baseDocCount - shadowedBaseCount
@@ -452,17 +487,6 @@ func computeDeltaReconciliation(
 			ErrInvalidStats, ErrCorruptStats, liveTotalDocLen)
 	}
 
-	touchedSet := make(map[string]struct{}, len(shadowedBaseDF)+len(deltaLiveDF))
-	for term := range shadowedBaseDF {
-		touchedSet[term] = struct{}{}
-	}
-	for term := range deltaLiveDF {
-		touchedSet[term] = struct{}{}
-	}
-	touched := make([]string, 0, len(touchedSet))
-	for term := range touchedSet {
-		touched = append(touched, term)
-	}
 	slices.Sort(touched)
 
 	return deltaReconcileResult{
@@ -473,8 +497,8 @@ func computeDeltaReconciliation(
 		liveDeltaDocLen:      liveDeltaDL,
 		liveDocCount:         liveDocCount,
 		liveTotalDocLen:      liveTotalDocLen,
-		shadowedBaseDF:       shadowedBaseDF,
-		deltaLiveDF:          deltaLiveDF,
+		termTable:            termTable,
+		termStats:            termStats,
 		touchedTerms:         touched,
 	}, nil
 }
@@ -548,18 +572,24 @@ func Reconcile(base BaseCorpusStats, stack *delta.DeltaStack) (*Builder, error) 
 
 	// Validate ALL base terms up front (including DF == 0 entries so duplicate
 	// terms are always caught and PreserveBaseTermIDs reserves retired IDs).
-	seenBaseTerms := make(map[string]struct{}, len(base.Terms))
-	baseDF := make(map[string]uint64, len(base.Terms))
-	var (
-		baseTermID  map[string]uint32
-		seenBaseIDs map[uint32]struct{}
-		maxBaseID   uint32
-		hasBaseID   bool
-	)
-	if base.PreserveBaseTermIDs {
-		baseTermID = make(map[string]uint32, len(base.Terms))
-		seenBaseIDs = make(map[uint32]struct{}, len(base.Terms))
+	type baseTermEntry struct {
+		df     uint64
+		termID uint32
 	}
+	var baseTerms bytemap.Table[uint32]
+	var baseEntries []baseTermEntry
+	var seenBaseIDs []uint32
+	if len(base.Terms) > 0 {
+		baseTerms.Reserve(len(base.Terms))
+		baseEntries = make([]baseTermEntry, 0, len(base.Terms))
+		if base.PreserveBaseTermIDs {
+			seenBaseIDs = make([]uint32, len(base.Terms))
+		}
+	}
+	var (
+		maxBaseID uint32
+		hasBaseID bool
+	)
 	for i, bt := range base.Terms {
 		if bt.Term == "" || !utf8.ValidString(bt.Term) {
 			return nil, fmt.Errorf("%w: base term[%d] must be non-empty valid UTF-8", ErrInvalidStats, i)
@@ -568,23 +598,25 @@ func Reconcile(base BaseCorpusStats, stack *delta.DeltaStack) (*Builder, error) 
 			return nil, fmt.Errorf("%w: base term %q df %d exceeds base_doc_count %d",
 				ErrInvalidStats, bt.Term, bt.DF, base.DocCount)
 		}
-		if _, dup := seenBaseTerms[bt.Term]; dup {
+		if baseTerms.HasString(bt.Term) {
 			return nil, fmt.Errorf("%w: duplicate base term %q", ErrInvalidStats, bt.Term)
 		}
-		seenBaseTerms[bt.Term] = struct{}{}
 		if base.PreserveBaseTermIDs {
-			if _, dupID := seenBaseIDs[bt.TermID]; dupID {
-				return nil, fmt.Errorf("%w: duplicate base term_id %d", ErrInvalidStats, bt.TermID)
-			}
-			seenBaseIDs[bt.TermID] = struct{}{}
-			baseTermID[bt.Term] = bt.TermID
+			seenBaseIDs[i] = bt.TermID
 			if !hasBaseID || bt.TermID > maxBaseID {
 				maxBaseID = bt.TermID
 				hasBaseID = true
 			}
 		}
-		if bt.DF > 0 {
-			baseDF[bt.Term] = bt.DF
+		baseTerms.PutString(bt.Term, uint32(len(baseEntries)))
+		baseEntries = append(baseEntries, baseTermEntry{df: bt.DF, termID: bt.TermID})
+	}
+	if base.PreserveBaseTermIDs && len(seenBaseIDs) > 1 {
+		slices.Sort(seenBaseIDs)
+		for i := 1; i < len(seenBaseIDs); i++ {
+			if seenBaseIDs[i] == seenBaseIDs[i-1] {
+				return nil, fmt.Errorf("%w: duplicate base term_id %d", ErrInvalidStats, seenBaseIDs[i])
+			}
 		}
 	}
 
@@ -592,7 +624,14 @@ func Reconcile(base BaseCorpusStats, stack *delta.DeltaStack) (*Builder, error) 
 		base.BaseGen,
 		base.DocCount,
 		base.TotalDocLen,
-		len(baseDF) > 0,
+		func() bool {
+			for i := range baseEntries {
+				if baseEntries[i].df > 0 {
+					return true
+				}
+			}
+			return false
+		}(),
 		base.DocLens,
 		base.DocLenFn,
 		base.ResolveExternalID,
@@ -616,16 +655,17 @@ func Reconcile(base BaseCorpusStats, stack *delta.DeltaStack) (*Builder, error) 
 		return nil, err
 	}
 
-	// Build exact union of base terms and delta-touched terms.
-	allTerms := make(map[string]struct{}, len(baseDF)+len(rec.touchedTerms))
-	for t := range baseDF {
-		allTerms[t] = struct{}{}
+	// Build exact disjoint union of live base terms and delta-touched terms.
+	sortedTerms := make([]string, 0, len(baseEntries)+len(rec.touchedTerms))
+	for i := range base.Terms {
+		if base.Terms[i].DF > 0 {
+			sortedTerms = append(sortedTerms, base.Terms[i].Term)
+		}
 	}
 	for _, t := range rec.touchedTerms {
-		allTerms[t] = struct{}{}
-	}
-	sortedTerms := make([]string, 0, len(allTerms))
-	for t := range allTerms {
+		if idx, ok := baseTerms.GetString(t); ok && baseEntries[idx].df > 0 {
+			continue
+		}
 		sortedTerms = append(sortedTerms, t)
 	}
 	slices.Sort(sortedTerms)
@@ -636,13 +676,17 @@ func Reconcile(base BaseCorpusStats, stack *delta.DeltaStack) (*Builder, error) 
 	}
 
 	for _, t := range sortedTerms {
-		bDF := baseDF[t]
-		sDF := rec.shadowedBaseDF[t]
+		var bDF uint64
+		baseIdx, existed := baseTerms.GetString(t)
+		if existed {
+			bDF = baseEntries[baseIdx].df
+		}
+		sDF := rec.shadowedDF(t)
 		if sDF > bDF {
 			return nil, fmt.Errorf("%w: %w: shadowed df %d for term %q exceeds base df %d",
 				ErrInvalidStats, ErrCorruptStats, sDF, t, bDF)
 		}
-		dDF := rec.deltaLiveDF[t]
+		dDF := rec.deltaDF(t)
 		liveDF, carry := bits.Add64(bDF-sDF, dDF, 0)
 		if carry != 0 {
 			return nil, fmt.Errorf("%w: live df for term %q overflows uint64", ErrTooLarge, t)
@@ -655,8 +699,10 @@ func Reconcile(base BaseCorpusStats, stack *delta.DeltaStack) (*Builder, error) 
 			continue
 		}
 		if base.PreserveBaseTermIDs {
-			id, existed := baseTermID[t]
-			if !existed {
+			var id uint32
+			if existed {
+				id = baseEntries[baseIdx].termID
+			} else {
 				if nextNewID > math.MaxUint32 {
 					return nil, fmt.Errorf("%w: assigned term_id overflows uint32", ErrTooLarge)
 				}
@@ -808,12 +854,12 @@ func NewOverlay(base *StatsFile, stack *delta.DeltaStack, opts OverlayOptions) (
 			if inBase {
 				baseDF = base.dfPinned(baseID)
 			}
-			sDF := rec.shadowedBaseDF[term]
+			sDF := rec.shadowedDF(term)
 			if sDF > baseDF {
 				return fmt.Errorf("%w: %w: shadowed df %d for term %q exceeds base df %d",
 					ErrInvalidStats, ErrCorruptStats, sDF, term, baseDF)
 			}
-			dDF := rec.deltaLiveDF[term]
+			dDF := rec.deltaDF(term)
 			liveDF, carry := bits.Add64(baseDF-sDF, dDF, 0)
 			if carry != 0 {
 				return fmt.Errorf("%w: live df for term %q overflows uint64", ErrTooLarge, term)
