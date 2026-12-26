@@ -7,6 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
+	"math/bits"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -95,6 +96,17 @@ func schemaHash32(kinds []ColKind) uint32 {
 	h *= 16777619
 	for _, k := range kinds {
 		h ^= uint32(k)
+		h *= 16777619
+	}
+	return h
+}
+
+func colsSchemaHash32(cols []Column) uint32 {
+	var h uint32 = 2166136261
+	h ^= uint32(len(cols))
+	h *= 16777619
+	for i := range cols {
+		h ^= uint32(cols[i].Kind)
 		h *= 16777619
 	}
 	return h
@@ -203,44 +215,8 @@ func (e *StatefulEncoder) EncodeInto(dst []byte, f *Frame) ([]byte, error) {
 	var flags uint8
 	e.lastDeltaB = 0
 
-	// Check schema match; auto-reset epoch cleanly on schema change.
-	if cap(e.kinds) < nCols {
-		e.kinds = make([]ColKind, nCols)
-	}
-	var curHash uint32 = 2166136261
-	curHash ^= uint32(nCols)
-	curHash *= 16777619
-	for i := range nCols {
-		curHash ^= uint32(f.Cols[i].Kind)
-		curHash *= 16777619
-	}
-	schemaChanged := !e.schemaSent || curHash != e.schemaHash || len(e.kinds) != nCols
-	if !schemaChanged {
-		for i := range nCols {
-			if e.kinds[i] != f.Cols[i].Kind {
-				schemaChanged = true
-				break
-			}
-		}
-	}
-	if schemaChanged {
-		if e.schemaSent {
-			e.ResetEpoch()
-			flags |= vwsFlagResetEpoch
-		} else if e.pendingReset {
-			flags |= vwsFlagResetEpoch
-		}
-		e.pendingReset = false
-		e.kinds = e.kinds[:nCols]
-		for i := range nCols {
-			e.kinds[i] = f.Cols[i].Kind
-		}
-		e.schemaHash = curHash
-		e.schemaSent = true
-		flags |= vwsFlagHasSchema
-	}
-
-	// Pre-check MemLimitBytes and validate column lengths.
+	// Validate column lengths and MemLimitBytes before mutating epoch,
+	// schema, or dictionary state so a rejected frame leaves sync intact.
 	var estBytes uint64
 	hasAnyNull := false
 	for i := range nCols {
@@ -248,7 +224,7 @@ func (e *StatefulEncoder) EncodeInto(dst []byte, f *Frame) ([]byte, error) {
 		if len(c.Valid) > 0 && len(c.Valid) != rows {
 			return dst[:0], ErrStreamInvalid
 		}
-		if len(c.Valid) > 0 {
+		if !hasAnyNull && len(c.Valid) > 0 {
 			for r := range rows {
 				if !c.Valid[r] {
 					hasAnyNull = true
@@ -288,6 +264,37 @@ func (e *StatefulEncoder) EncodeInto(dst []byte, f *Frame) ([]byte, error) {
 	}
 	if hasAnyNull {
 		flags |= vwsFlagHasNulls
+	}
+
+	// Check schema match; auto-reset epoch cleanly on schema change.
+	if cap(e.kinds) < nCols {
+		e.kinds = make([]ColKind, nCols)
+	}
+	curHash := colsSchemaHash32(f.Cols)
+	schemaChanged := !e.schemaSent || curHash != e.schemaHash || len(e.kinds) != nCols
+	if !schemaChanged {
+		for i := range nCols {
+			if e.kinds[i] != f.Cols[i].Kind {
+				schemaChanged = true
+				break
+			}
+		}
+	}
+	if schemaChanged {
+		if e.schemaSent {
+			e.ResetEpoch()
+			flags |= vwsFlagResetEpoch
+		} else if e.pendingReset {
+			flags |= vwsFlagResetEpoch
+		}
+		e.pendingReset = false
+		e.kinds = e.kinds[:nCols]
+		for i := range nCols {
+			e.kinds[i] = f.Cols[i].Kind
+		}
+		e.schemaHash = curHash
+		e.schemaSent = true
+		flags |= vwsFlagHasSchema
 	}
 
 	body := e.bodyBuf[:0]
@@ -556,6 +563,9 @@ func (d *StatefulDecoder) DecodeInto(dst *Frame, src []byte) error {
 	if nCols == 0 || nCols > frameMaxCols || rows > frameMaxRows || vwsHdrLen+bodyLen+vwsCRCLen != len(src) {
 		return ErrStreamCorrupt
 	}
+	if d.opts.MemLimitBytes > 0 && uint64(rows)*uint64(nCols)*8 > d.opts.MemLimitBytes {
+		return ErrStreamMemLimit
+	}
 	body := src[vwsHdrLen : vwsHdrLen+bodyLen]
 	pos := 0
 
@@ -594,9 +604,6 @@ func (d *StatefulDecoder) DecodeInto(dst *Frame, src []byte) error {
 		}
 	}
 
-	if d.opts.MemLimitBytes > 0 && uint64(rows)*uint64(nCols)*8 > d.opts.MemLimitBytes {
-		return ErrStreamMemLimit
-	}
 	dst.Reset(nCols)
 	dst.Rows = rows
 
@@ -659,6 +666,31 @@ func (d *StatefulDecoder) DecodeInto(dst *Frame, src []byte) error {
 	return nil
 }
 
+func (d *StatefulDecoder) decodeColPayload(mode uint8, body []byte, pos, maxBytes int) ([]byte, int, error) {
+	if pos+4 > len(body) {
+		return nil, 0, ErrStreamCorrupt
+	}
+	pLenU := binary.LittleEndian.Uint32(body[pos : pos+4])
+	pos += 4
+	if uint64(pLenU) > uint64(len(body)-pos) {
+		return nil, 0, ErrStreamCorrupt
+	}
+	pLen := int(pLenU)
+	switch mode {
+	case vwsColModeDeltaRANS:
+		raw, _, err := storeio.DecodeRANSInto(d.rawBuf[:0], body[pos:pos+pLen], maxBytes, &d.rans)
+		if err != nil {
+			return nil, 0, ErrStreamCorrupt
+		}
+		d.rawBuf = raw
+		return raw, pos + pLen, nil
+	case vwsColModeRaw:
+		return body[pos : pos+pLen], pos + pLen, nil
+	default:
+		return nil, 0, ErrStreamCorrupt
+	}
+}
+
 func (d *StatefulDecoder) decodeInt64Col(col *Column, body []byte, pos, rows int) (int, error) {
 	if pos >= len(body) {
 		return 0, ErrStreamCorrupt
@@ -681,29 +713,8 @@ func (d *StatefulDecoder) decodeInt64Col(col *Column, body []byte, pos, rows int
 		}
 		return pos + 8, nil
 	}
-	if pos+4 > len(body) {
-		return 0, ErrStreamCorrupt
-	}
-	pLen := int(binary.LittleEndian.Uint32(body[pos : pos+4]))
-	pos += 4
-	if pos+pLen > len(body) {
-		return 0, ErrStreamCorrupt
-	}
-	var raw []byte
-	if mode == vwsColModeDeltaRANS {
-		maxBytes := rows * 8
-		var err error
-		raw, _, err = storeio.DecodeRANSInto(d.rawBuf[:0], body[pos:pos+pLen], maxBytes, &d.rans)
-		if err != nil {
-			return 0, ErrStreamCorrupt
-		}
-		d.rawBuf = raw
-	} else if mode == vwsColModeRaw {
-		raw = body[pos : pos+pLen]
-	} else {
-		return 0, ErrStreamCorrupt
-	}
-	if len(raw) != rows*8 {
+	raw, nextPos, err := d.decodeColPayload(mode, body, pos, rows*8)
+	if err != nil || len(raw) != rows*8 {
 		return 0, ErrStreamCorrupt
 	}
 	var prev int64
@@ -714,7 +725,7 @@ func (d *StatefulDecoder) decodeInt64Col(col *Column, body []byte, pos, rows int
 		prev = v
 		col.Ints[r] = v
 	}
-	return pos + pLen, nil
+	return nextPos, nil
 }
 
 func (d *StatefulDecoder) decodeFloat64Col(col *Column, body []byte, pos, rows int) (int, error) {
@@ -739,29 +750,8 @@ func (d *StatefulDecoder) decodeFloat64Col(col *Column, body []byte, pos, rows i
 		}
 		return pos + 8, nil
 	}
-	if pos+4 > len(body) {
-		return 0, ErrStreamCorrupt
-	}
-	pLen := int(binary.LittleEndian.Uint32(body[pos : pos+4]))
-	pos += 4
-	if pos+pLen > len(body) {
-		return 0, ErrStreamCorrupt
-	}
-	var raw []byte
-	if mode == vwsColModeDeltaRANS {
-		maxBytes := rows * 8
-		var err error
-		raw, _, err = storeio.DecodeRANSInto(d.rawBuf[:0], body[pos:pos+pLen], maxBytes, &d.rans)
-		if err != nil {
-			return 0, ErrStreamCorrupt
-		}
-		d.rawBuf = raw
-	} else if mode == vwsColModeRaw {
-		raw = body[pos : pos+pLen]
-	} else {
-		return 0, ErrStreamCorrupt
-	}
-	if len(raw) != rows*8 {
+	raw, nextPos, err := d.decodeColPayload(mode, body, pos, rows*8)
+	if err != nil || len(raw) != rows*8 {
 		return 0, ErrStreamCorrupt
 	}
 	var prev uint64
@@ -770,7 +760,7 @@ func (d *StatefulDecoder) decodeFloat64Col(col *Column, body []byte, pos, rows i
 		prev = b
 		col.Floats[r] = math.Float64frombits(b)
 	}
-	return pos + pLen, nil
+	return nextPos, nil
 }
 
 func (d *StatefulDecoder) decodeBytesCol(col *Column, body []byte, pos, rows int) (int, error) {
@@ -787,17 +777,21 @@ func (d *StatefulDecoder) decodeBytesCol(col *Column, body []byte, pos, rows int
 		if pos+4 > len(body) {
 			return 0, ErrStreamCorrupt
 		}
-		newCnt := int(binary.LittleEndian.Uint32(body[pos : pos+4]))
+		newCntU := binary.LittleEndian.Uint32(body[pos : pos+4])
 		pos += 4
-		for range newCnt {
+		if newCntU > statefulMaxDictEntries {
+			return 0, ErrStreamCorrupt
+		}
+		for range int(newCntU) {
 			if pos+4 > len(body) {
 				return 0, ErrStreamCorrupt
 			}
-			sl := int(binary.LittleEndian.Uint32(body[pos : pos+4]))
+			slU := binary.LittleEndian.Uint32(body[pos : pos+4])
 			pos += 4
-			if pos+sl > len(body) {
+			if uint64(slU) > uint64(len(body)-pos) {
 				return 0, ErrStreamCorrupt
 			}
+			sl := int(slU)
 			if _, err := d.dict.appendRemote(body[pos : pos+sl]); err != nil {
 				return 0, err
 			}
@@ -839,30 +833,13 @@ func (d *StatefulDecoder) decodeBytesCol(col *Column, body []byte, pos, rows int
 		}
 		return pos, nil
 	}
-	if pos+4 > len(body) {
-		return 0, ErrStreamCorrupt
+	maxBytes := 16 << 20
+	if d.opts.MemLimitBytes > 0 && d.opts.MemLimitBytes < uint64(maxBytes) {
+		maxBytes = int(d.opts.MemLimitBytes)
 	}
-	pLen := int(binary.LittleEndian.Uint32(body[pos : pos+4]))
-	pos += 4
-	if pos+pLen > len(body) {
-		return 0, ErrStreamCorrupt
-	}
-	var raw []byte
-	if mode == vwsColModeDeltaRANS {
-		maxBytes := 16 << 20
-		if d.opts.MemLimitBytes > 0 && d.opts.MemLimitBytes < uint64(maxBytes) {
-			maxBytes = int(d.opts.MemLimitBytes)
-		}
-		var err error
-		raw, _, err = storeio.DecodeRANSInto(d.rawBuf[:0], body[pos:pos+pLen], maxBytes, &d.rans)
-		if err != nil {
-			return 0, ErrStreamCorrupt
-		}
-		d.rawBuf = raw
-	} else if mode == vwsColModeRaw {
-		raw = body[pos : pos+pLen]
-	} else {
-		return 0, ErrStreamCorrupt
+	raw, nextPos, err := d.decodeColPayload(mode, body, pos, maxBytes)
+	if err != nil {
+		return 0, err
 	}
 	col.byteArena = append(col.byteArena[:0], raw...)
 	rp := 0
@@ -870,11 +847,12 @@ func (d *StatefulDecoder) decodeBytesCol(col *Column, body []byte, pos, rows int
 		if rp+4 > len(col.byteArena) {
 			return 0, ErrStreamCorrupt
 		}
-		sl := int(binary.LittleEndian.Uint32(col.byteArena[rp : rp+4]))
+		slU := binary.LittleEndian.Uint32(col.byteArena[rp : rp+4])
 		rp += 4
-		if rp+sl > len(col.byteArena) {
+		if uint64(slU) > uint64(len(col.byteArena)-rp) {
 			return 0, ErrStreamCorrupt
 		}
+		sl := int(slU)
 		if len(col.Valid) > 0 && !col.Valid[r] {
 			col.Bytes[r] = nil
 		} else {
@@ -885,20 +863,14 @@ func (d *StatefulDecoder) decodeBytesCol(col *Column, body []byte, pos, rows int
 	if rp != len(col.byteArena) {
 		return 0, ErrStreamCorrupt
 	}
-	return pos + pLen, nil
+	return nextPos, nil
 }
 
 func codeBitWidth(card int) int {
 	if card <= 1 {
 		return 0
 	}
-	bw := 0
-	c := card - 1
-	for c > 0 {
-		bw++
-		c >>= 1
-	}
-	return bw
+	return bits.Len(uint(card - 1))
 }
 
 func packCodesInto(dst []byte, codes []uint32, bw int) {

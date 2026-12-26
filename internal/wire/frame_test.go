@@ -411,3 +411,29 @@ func BenchmarkVWF1VsPGv3_64k(b *testing.B) {
 		}
 	})
 }
+
+func TestVWF1DictAndPGv3BoundsFailClosed(t *testing.T) {
+	var sc FrameScratch
+	col := &Column{Kind: ColBytes}
+	for _, payload := range [][]byte{
+		{0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0},
+		{1, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0},
+	} {
+		if err := decodeBytesCol(col, EncDict, payload, 1, 0, &sc); !errors.Is(err, ErrFrameCorrupt) {
+			t.Fatalf("EncDict %x: got %v want ErrFrameCorrupt", payload, err)
+		}
+	}
+	if _, err := ParsePGv3DataRows(nil, -1, nil); !errors.Is(err, ErrFrameInvalid) {
+		t.Fatalf("negative wantCols: got %v want ErrFrameInvalid", err)
+	}
+	if _, err := ParsePGv3DataRows([]byte{'D', 0xff, 0xff, 0xff, 0xff, 0, 1}, 1, nil); !errors.Is(err, ErrFrameCorrupt) {
+		t.Fatalf("overflow msgLen: got %v want ErrFrameCorrupt", err)
+	}
+	badFrame := &Frame{Rows: 2, Cols: []Column{{Kind: ColInt64, Ints: []int64{1}}}}
+	if _, err := TranscodeToPGv3DataRowsInto(nil, badFrame, nil, nil); !errors.Is(err, ErrFrameInvalid) {
+		t.Fatalf("short col: got %v want ErrFrameInvalid", err)
+	}
+	if _, err := TranscodeToPGv3DataRowsInto(nil, &Frame{Rows: -1}, nil, nil); !errors.Is(err, ErrFrameInvalid) {
+		t.Fatalf("negative rows: got %v want ErrFrameInvalid", err)
+	}
+}
