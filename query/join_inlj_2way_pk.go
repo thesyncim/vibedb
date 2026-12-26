@@ -211,7 +211,7 @@ func (s *inljFused2WayInnerPKState) OnIndexProjectedBatch(sc *storeio.MaskProjec
 					return errFused2WayInnerPKDeclined
 				}
 				start := len(s.aText)
-				if len(v.Text) >= 1<<24 || start >= 1<<40 {
+				if len(v.Text) >= 1<<24 || uint64(start) >= 1<<40 {
 					s.declined = true
 					return errFused2WayInnerPKDeclined
 				}

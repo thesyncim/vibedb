@@ -734,7 +734,7 @@ func TestVSK1TokenTrigramFailClosedCorruption(t *testing.T) {
 func BenchmarkVSK1TokenTrigram(b *testing.B) {
 	vals := make([][]byte, 256)
 	for i := range vals {
-		vals[i] = []byte(fmt.Sprintf("ts=170000%04d level=INFO svc=gateway code=200 msg=request_completed latency_ms=%d trace=%08x", i, i%90, i*2654435761))
+		vals[i] = []byte(fmt.Sprintf("ts=170000%04d level=INFO svc=gateway code=200 msg=request_completed latency_ms=%d trace=%08x", i, i%90, uint32(i)*2654435761))
 	}
 	var sc VSK1TokenScratch
 	ttBuf, err := EncodeTokenTrigramFilterInto(nil, vals, true, true, &sc)
