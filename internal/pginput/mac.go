@@ -10,6 +10,16 @@ func MAC(s string, extended bool, check func() error) (bool, error) {
 	if extended {
 		return mac8(s, check)
 	}
+	if check == nil && len(s) == 17 {
+		sep := s[2]
+		if (sep == ':' || sep == '-') && s[5] == sep && s[8] == sep && s[11] == sep && s[14] == sep {
+			if ((hexValue[s[0]] - 1) | (hexValue[s[1]] - 1) | (hexValue[s[3]] - 1) | (hexValue[s[4]] - 1) |
+				(hexValue[s[6]] - 1) | (hexValue[s[7]] - 1) | (hexValue[s[9]] - 1) | (hexValue[s[10]] - 1) |
+				(hexValue[s[12]] - 1) | (hexValue[s[13]] - 1) | (hexValue[s[15]] - 1) | (hexValue[s[16]] - 1)) <= 15 {
+				return true, nil
+			}
+		}
+	}
 	// The colon and dash formats accept unpadded hexadecimal fields.
 	// In grouped and unseparated forms, each field consumes at most
 	// two characters. All six conversions skip leading whitespace.

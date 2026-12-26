@@ -39,18 +39,19 @@ func allBits01NEON(s string) bool {
 	vZero := archsimd.BroadcastUint8x16('0')
 	i := 0
 	for n-i >= 64 {
-		m0 := archsimd.LoadUint8x16Array(strPtr16(s, i)).And(vMask).Equal(vZero)
-		m1 := archsimd.LoadUint8x16Array(strPtr16(s, i+16)).And(vMask).Equal(vZero)
-		m2 := archsimd.LoadUint8x16Array(strPtr16(s, i+32)).And(vMask).Equal(vZero)
-		m3 := archsimd.LoadUint8x16Array(strPtr16(s, i+48)).And(vMask).Equal(vZero)
-		if m0.And(m1).And(m2).And(m3).ToInt8x16().ToBits().ReduceMin() != 0xff {
+		d0 := archsimd.LoadUint8x16Array(strPtr16(s, i)).And(vMask).Xor(vZero)
+		d1 := archsimd.LoadUint8x16Array(strPtr16(s, i+16)).And(vMask).Xor(vZero)
+		d2 := archsimd.LoadUint8x16Array(strPtr16(s, i+32)).And(vMask).Xor(vZero)
+		d3 := archsimd.LoadUint8x16Array(strPtr16(s, i+48)).And(vMask).Xor(vZero)
+		w := d0.Or(d1).Or(d2).Or(d3).ReshapeToUint64s()
+		if w.GetElem(0)|w.GetElem(1) != 0 {
 			return false
 		}
 		i += 64
 	}
 	for n-i >= 16 {
-		m := archsimd.LoadUint8x16Array(strPtr16(s, i)).And(vMask).Equal(vZero)
-		if m.ToInt8x16().ToBits().ReduceMin() != 0xff {
+		d := archsimd.LoadUint8x16Array(strPtr16(s, i)).And(vMask).Xor(vZero).ReshapeToUint64s()
+		if d.GetElem(0)|d.GetElem(1) != 0 {
 			return false
 		}
 		i += 16
@@ -111,7 +112,8 @@ func findQuoteOrSlashNEON(s string) int {
 		m1 := v1.Equal(vQuote).Or(v1.Equal(vSlash))
 		m2 := v2.Equal(vQuote).Or(v2.Equal(vSlash))
 		m3 := v3.Equal(vQuote).Or(v3.Equal(vSlash))
-		if m0.Or(m1).Or(m2).Or(m3).ToInt8x16().ToBits().ReduceMax() != 0 {
+		w := m0.Or(m1).Or(m2).Or(m3).ToInt8x16().ToBits().ReshapeToUint64s()
+		if w.GetElem(0)|w.GetElem(1) != 0 {
 			if p := maskFirstByte(m0); p >= 0 {
 				return i + p
 			}
@@ -158,7 +160,8 @@ func findJSONBOutsideSpecialNEON(s string) int {
 		m1 := v1.Equal(vQuote).Or(v1.Equal(vDash)).Or(v1.Sub(vZero).Less(vTen))
 		m2 := v2.Equal(vQuote).Or(v2.Equal(vDash)).Or(v2.Sub(vZero).Less(vTen))
 		m3 := v3.Equal(vQuote).Or(v3.Equal(vDash)).Or(v3.Sub(vZero).Less(vTen))
-		if m0.Or(m1).Or(m2).Or(m3).ToInt8x16().ToBits().ReduceMax() != 0 {
+		w := m0.Or(m1).Or(m2).Or(m3).ToInt8x16().ToBits().ReshapeToUint64s()
+		if w.GetElem(0)|w.GetElem(1) != 0 {
 			if p := maskFirstByte(m0); p >= 0 {
 				return i + p
 			}

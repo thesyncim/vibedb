@@ -13,12 +13,17 @@ import (
 // validated the declared precision and scale, including negative scales.
 func Numeric(text string, precision, scale int, check func() error) (bool, error) {
 	s := trimSpace(text)
-	if equalFoldASCII(s, "nan") {
-		return true, nil
+	if len(s) == 0 {
+		return false, nil
 	}
-	s = unsigned(s)
-	if equalFoldASCII(s, "inf") || equalFoldASCII(s, "infinity") {
-		return precision == 0, nil
+	if s[0]-'0' > 9 {
+		if equalFoldASCII(s, "nan") {
+			return true, nil
+		}
+		s = unsigned(s)
+		if equalFoldASCII(s, "inf") || equalFoldASCII(s, "infinity") {
+			return precision == 0, nil
+		}
 	}
 	if len(s) > 2 && s[0] == '0' {
 		switch s[1] {
@@ -55,6 +60,35 @@ func Numeric(text string, precision, scale int, check func() error) (bool, error
 	// retained digits is possible only for a prefix of p nines followed by >=5.
 	maxDigits := precision - scale
 	return d.zero || d.weight < maxDigits || d.weight == maxDigits && !d.carry, nil
+}
+
+// numericJSON validates an already-sliced JSON number token (leading '-' or
+// '0'..'9', no whitespace, no NaN/Inf/radix prefixes) as unconstrained numeric.
+func numericJSON(s string, check func() error) (bool, error) {
+	if len(s) == 0 {
+		return false, nil
+	}
+	if s[0] == '-' {
+		s = s[1:]
+		if len(s) == 0 {
+			return false, nil
+		}
+	}
+	if len(s) < 4096 {
+		if check != nil {
+			if err := check(); err != nil {
+				return false, err
+			}
+		}
+		if d, ok := scanDecimalFast(s, 0); ok {
+			return d.scale <= 16383 && (d.zero || d.weight <= 131072), nil
+		}
+	}
+	d, ok, err := scanDecimal(s, 0, true, check)
+	if !ok || err != nil {
+		return false, err
+	}
+	return d.scale <= 16383 && (d.zero || d.weight <= 131072), nil
 }
 
 func unsigned(s string) string {
@@ -156,40 +190,89 @@ func scanDecimal(s string, p int, separators bool, check func() error) (decimalS
 
 func scanDecimalFast(s string, p int) (decimalShape, bool) {
 	var d decimalShape
-	var digits, leading, fraction int
-	dot, allNines := false, true
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c-'0' <= 9 {
-			if dot {
-				fraction++
-			}
-			if digits == leading && c == '0' {
-				leading++
-			}
-			digits++
-			n := digits - leading
-			if n > 0 && n <= p && c != '9' {
-				allNines = false
-			}
-			if n == p+1 {
-				d.carry = allNines && c >= '5'
-			}
-			continue
+	n := len(s)
+	i := 0
+	for i < n && s[i] == '0' {
+		i++
+	}
+	firstNZ := -1
+	dotIdx := -1
+	hasDigit := i > 0
+	if i < n && s[i]-'0' <= 9 {
+		firstNZ = i
+		hasDigit = true
+		i++
+		for n-i >= 8 && swarAllDigits8(loadU64LE(s, i)) {
+			i += 8
 		}
-		if c == '.' && !dot {
-			dot = true
-			continue
+		for i < n && s[i]-'0' <= 9 {
+			i++
 		}
+	}
+	if i < n && s[i] == '.' {
+		dotIdx = i
+		i++
+		if firstNZ < 0 {
+			fracStart := i
+			for i < n && s[i] == '0' {
+				i++
+			}
+			if i > fracStart {
+				hasDigit = true
+			}
+			if i < n && s[i]-'0' <= 9 {
+				firstNZ = i
+				hasDigit = true
+				i++
+			}
+		}
+		for n-i >= 8 && swarAllDigits8(loadU64LE(s, i)) {
+			i += 8
+		}
+		for i < n && s[i]-'0' <= 9 {
+			i++
+		}
+	}
+	if i != n || !hasDigit {
 		return d, false
 	}
-	if digits == 0 {
-		return d, false
+	fraction := 0
+	if dotIdx >= 0 {
+		fraction = n - 1 - dotIdx
 	}
-	d.weight = digits - leading - fraction
 	d.scale = fraction
-	d.zero = digits == leading
+	if firstNZ < 0 {
+		d.zero = true
+		return d, true
+	}
+	sigDigits := n - firstNZ
+	if dotIdx > firstNZ {
+		sigDigits--
+	}
+	d.weight = sigDigits - fraction
+	if p > 0 && sigDigits > p {
+		d.carry = decimalRoundsUp(s, firstNZ, p)
+	}
 	return d, true
+}
+
+func decimalRoundsUp(s string, firstNZ, p int) bool {
+	seen := 0
+	for i := firstNZ; i < len(s); i++ {
+		c := s[i]
+		if c == '.' {
+			continue
+		}
+		seen++
+		if seen <= p {
+			if c != '9' {
+				return false
+			}
+			continue
+		}
+		return c >= '5'
+	}
+	return false
 }
 
 func digitSeparator(s string, i int) bool {

@@ -5,6 +5,11 @@ import "strings"
 // Network checks PostgreSQL inet and cidr input. Short addresses are
 // zero-filled. Only cidr requires every bit outside the prefix to be zero.
 func Network(text string, cidr bool, check func() error) (bool, error) {
+	if check == nil && len(text) >= 7 && len(text) <= 18 && text[0]-'0' <= 9 {
+		if ok, handled := networkIPv4Fast(text, cidr); handled {
+			return ok, nil
+		}
+	}
 	// Decimal IPv4 permits arbitrarily long leading zeroes. Keep the
 	// initial delimiter scan interruptible even for oversized inputs.
 	slash, v6 := len(text), false
@@ -119,59 +124,130 @@ func Network(text string, cidr bool, check func() error) (bool, error) {
 	return true, nil
 }
 
+// networkIPv4Fast handles common 4-octet dotted IPv4 addresses with optional
+// /prefix. Returns handled=false for anything unusual (IPv6, hex, short forms,
+// invalid chars) so the full parser handles exact PostgreSQL semantics.
+func networkIPv4Fast(s string, cidr bool) (bool, bool) {
+	var raw [4]byte
+	i := 0
+	for octet := range 4 {
+		if i >= len(s) || s[i]-'0' > 9 {
+			return false, false
+		}
+		v := int(s[i] - '0')
+		i++
+		if i < len(s) && s[i]-'0' <= 9 {
+			v = v*10 + int(s[i]-'0')
+			i++
+			if i < len(s) && s[i]-'0' <= 9 {
+				v = v*10 + int(s[i]-'0')
+				i++
+			}
+		}
+		if v > 255 {
+			return false, false
+		}
+		raw[octet] = byte(v)
+		if octet < 3 {
+			if i >= len(s) || s[i] != '.' {
+				return false, false
+			}
+			i++
+		}
+	}
+	bits := 32
+	if i < len(s) {
+		if s[i] != '/' {
+			return false, false
+		}
+		i++
+		if i >= len(s) || s[i]-'0' > 9 {
+			return false, false
+		}
+		bits = int(s[i] - '0')
+		i++
+		if i < len(s) && s[i]-'0' <= 9 {
+			bits = bits*10 + int(s[i]-'0')
+			i++
+		}
+		if i != len(s) || bits > 32 {
+			return false, false
+		}
+	}
+	if cidr && bits < 32 {
+		mask := uint32(0xffffffff) << (32 - bits)
+		ip := uint32(raw[0])<<24 | uint32(raw[1])<<16 | uint32(raw[2])<<8 | uint32(raw[3])
+		return ip&^mask == 0, true
+	}
+	return true, true
+}
+
 // ipv6 expands a single :: gap in place. A dotted suffix always occupies
 // the last two words, including when PostgreSQL accepts a shortened suffix.
 func ipv6(s string, dst []byte, hasPrefix bool) bool {
 	n, gap := 0, -1
-	if strings.HasPrefix(s, "::") {
+	i := 0
+	if len(s) >= 2 && s[0] == ':' && s[1] == ':' {
 		gap = 0
-		s = s[2:]
+		i = 2
 	}
-	for len(s) > 0 {
+	for i < len(s) {
 		if n >= 16 {
 			return false
 		}
-		part, rest, sep := strings.Cut(s, ":")
-		if part == "" {
+		start := i
+		hasDot := false
+		var word uint16
+		validHex := true
+		for i < len(s) && s[i] != ':' {
+			c := s[i]
+			if c == '.' {
+				hasDot = true
+				validHex = false
+			} else if validHex {
+				d := hexValue[c]
+				if d == 0 {
+					validHex = false
+				} else {
+					word = word<<4 | uint16(d-1)
+				}
+			}
+			i++
+		}
+		partLen := i - start
+		if partLen == 0 {
 			return false
 		}
-		if !sep && strings.IndexByte(part, '.') >= 0 {
-			if n > 12 || !ipv6Dotted(part, dst[n:n+4], hasPrefix) {
+		sep := i < len(s)
+		if !sep && hasDot {
+			if n > 12 || !ipv6Dotted(s[start:i], dst[n:n+4], hasPrefix) {
 				return false
 			}
 			n += 4
 			break
 		}
-		if len(part) > 4 {
+		if partLen > 4 || !validHex {
 			return false
-		}
-		var word uint16
-		for i := range part {
-			digit := hexValue[part[i]]
-			if digit == 0 {
-				return false
-			}
-			word = word<<4 | uint16(digit-1)
 		}
 		dst[n], dst[n+1] = byte(word>>8), byte(word)
 		n += 2
 		if !sep {
 			break
 		}
-		if rest == "" {
+		i++ // skip ':'
+		if i == len(s) {
 			if hasPrefix {
 				break
 			}
 			return false
 		}
-		if rest[0] == ':' {
+		if s[i] == ':' {
 			if gap >= 0 {
 				return false
 			}
 			gap = n
-			rest = rest[1:]
+			i++
 		}
-		s = rest
 	}
 	if gap < 0 {
 		return n == 16
