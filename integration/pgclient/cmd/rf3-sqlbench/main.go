@@ -841,6 +841,17 @@ func verify(ctx context.Context, conn *pgconn.PgConn, c config, tables []string,
 	return nil
 }
 
+func checkPointRow(c config, rows [][][]byte, group, id int, scores [][]int, label string) error {
+	if len(rows) != 1 || len(rows[0]) != 4 {
+		return fmt.Errorf("%s result shape", label)
+	}
+	row := rows[0]
+	if textCell(c, row[0]) != key(id) || string(row[1]) != strconv.Itoa(id%16) || string(row[2]) != strconv.Itoa(scores[group][id]) || textCell(c, row[3]) != payloadFor(c, id) {
+		return fmt.Errorf("%s mismatch", label)
+	}
+	return nil
+}
+
 func readHotScores(ctx context.Context, conn *pgconn.PgConn, c config, tables []string) ([]int, error) {
 	observed := make([]int, len(tables))
 	for group, table := range tables {
@@ -969,12 +980,8 @@ func trial(ctx context.Context, c config, workload string, clients, rep, count i
 		}
 		switch workload {
 		case "point_hit":
-			if len(res.Rows) != 1 || len(res.Rows[0]) != 4 {
-				return fmt.Errorf("point result shape")
-			}
-			row := res.Rows[0]
-			if textCell(c, row[0]) != key(id) || string(row[1]) != strconv.Itoa(id%16) || string(row[2]) != strconv.Itoa(scores[group][id]) || textCell(c, row[3]) != payloadFor(c, id) {
-				return fmt.Errorf("point mismatch")
+			if err := checkPointRow(c, res.Rows, group, id, scores, "point"); err != nil {
+				return err
 			}
 		case "point_miss":
 			if len(res.Rows) != 0 {
@@ -1030,12 +1037,8 @@ func trial(ctx context.Context, c config, workload string, clients, rep, count i
 			scores[group][id]++
 		case "mixed_read_update":
 			if mixedRead(ordinal) {
-				if len(res.Rows) != 1 || len(res.Rows[0]) != 4 {
-					return fmt.Errorf("mixed read result shape")
-				}
-				row := res.Rows[0]
-				if textCell(c, row[0]) != key(id) || string(row[1]) != strconv.Itoa(id%16) || string(row[2]) != strconv.Itoa(scores[group][id]) || textCell(c, row[3]) != payloadFor(c, id) {
-					return fmt.Errorf("mixed read mismatch")
+				if err := checkPointRow(c, res.Rows, group, id, scores, "mixed read"); err != nil {
+					return err
 				}
 			} else {
 				if res.CommandTag.RowsAffected() != 1 {
@@ -1045,12 +1048,8 @@ func trial(ctx context.Context, c config, workload string, clients, rep, count i
 			}
 		case "mixed_uniform":
 			if mixedRead(ordinal) {
-				if len(res.Rows) != 1 || len(res.Rows[0]) != 4 {
-					return fmt.Errorf("uniform mixed read result shape")
-				}
-				row := res.Rows[0]
-				if textCell(c, row[0]) != key(id) || string(row[1]) != strconv.Itoa(id%16) || string(row[2]) != strconv.Itoa(scores[group][id]) || textCell(c, row[3]) != payloadFor(c, id) {
-					return fmt.Errorf("uniform mixed read mismatch")
+				if err := checkPointRow(c, res.Rows, group, id, scores, "uniform mixed read"); err != nil {
+					return err
 				}
 			} else {
 				if res.CommandTag.RowsAffected() != 1 {

@@ -1,14 +1,10 @@
 package pgclient_test
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -412,78 +408,20 @@ func (l *processLog) String() string {
 // `vibedb cluster dev` with a PostgreSQL listener, returning a pgx DSN.
 func startDevCluster(t *testing.T) (string, *processLog) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	// The cluster keeps Unix sockets under its root; keep the path short.
-	root, err := os.MkdirTemp("/tmp", "vdb-pgx-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	bin := filepath.Join(root, "bin")
-	repository, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, command := range []string{"vibedb", "vibedb-shard", "vibedb-gateway"} {
-		build := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", filepath.Join(bin, command), "./cmd/"+command)
-		build.Dir = repository
-		if out, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("build %s: %v\n%s", command, err, out)
-		}
-	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := listener.Addr().String()
-	_ = listener.Close()
-
-	clusterArgs := []string{"cluster", "dev", "--root", filepath.Join(root, "state"), "--pg-listen", address}
 	// VIBEDB_TEST_CLUSTER_ARGS appends flags, for example the node disk
 	// reserve flags on a nearly full development disk.
-	clusterArgs = append(clusterArgs, strings.Fields(os.Getenv("VIBEDB_TEST_CLUSTER_ARGS"))...)
-	cluster := exec.Command(filepath.Join(bin, "vibedb"), clusterArgs...)
-	output, err := cluster.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
+	m := &sharedORMClusterManager{
+		prefix:    "vdb-pgx-",
+		extraArgs: strings.Fields(os.Getenv("VIBEDB_TEST_CLUSTER_ARGS")),
 	}
-	cluster.Stderr = cluster.Stdout
-	if err := cluster.Start(); err != nil {
-		t.Fatal(err)
-	}
-	log := &processLog{}
-	ready := make(chan struct{})
-	go func() {
-		scanner := bufio.NewScanner(output)
-		signalled := false
-		for scanner.Scan() {
-			line := scanner.Text()
-			log.add(line)
-			if !signalled && strings.Contains(line, "VibeDB development RF3 physical cluster ready:") {
-				signalled = true
-				close(ready)
-			}
-		}
-	}()
 	t.Cleanup(func() {
-		_ = cluster.Process.Signal(os.Interrupt)
-		done := make(chan struct{})
-		go func() { _ = cluster.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(20 * time.Second):
-			_ = cluster.Process.Kill()
-			<-done
-		}
-		if t.Failed() {
-			t.Log(log.String())
+		m.stop()
+		if t.Failed() && m.log != nil {
+			t.Log(m.log.String())
 		}
 	})
-	select {
-	case <-ready:
-	case <-ctx.Done():
-		t.Fatalf("cluster did not become ready:\n%s", log.String())
+	if err := m.startLocked(); err != nil {
+		t.Fatal(err)
 	}
-	return fmt.Sprintf("postgres://local@%s/vibedb?sslmode=disable", address), log
+	return m.dsn, m.log
 }

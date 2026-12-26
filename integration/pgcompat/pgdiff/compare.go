@@ -161,7 +161,13 @@ func CanonicalizeRows(res QueryResult) [][]CanonicalValue {
 
 const repeatingDecimalScale = 12
 
-var repeatingTolerance = new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Exp(big.NewInt(10), big.NewInt(repeatingDecimalScale), nil))
+var (
+	bigZero            = big.NewInt(0)
+	bigOne             = big.NewInt(1)
+	bigTwo             = big.NewInt(2)
+	bigFive            = big.NewInt(5)
+	repeatingTolerance = new(big.Rat).SetFrac(bigOne, new(big.Int).Exp(big.NewInt(10), big.NewInt(repeatingDecimalScale), nil))
+)
 
 // normalizeDecimal canonicalizes numeric strings (integers, decimals, scientific
 // notation) by stripping leading/trailing zeros and normalizing -0 to 0.
@@ -206,34 +212,26 @@ func normalizeDecimal(raw string) (canonical string, sortKey string, ok bool) {
 
 func ratToExactDecimal(r *big.Rat) (string, bool) {
 	denom := new(big.Int).Set(r.Denom())
-	two := big.NewInt(2)
-	five := big.NewInt(5)
-	zero := big.NewInt(0)
-	rem := new(big.Int)
-
-	pow2, pow5 := 0, 0
-	for {
-		q, m := new(big.Int).QuoRem(denom, two, rem)
-		if m.Cmp(zero) != 0 {
-			break
-		}
-		denom = q
-		pow2++
-	}
-	for {
-		q, m := new(big.Int).QuoRem(denom, five, rem)
-		if m.Cmp(zero) != 0 {
-			break
-		}
-		denom = q
-		pow5++
-	}
-	if denom.Cmp(big.NewInt(1)) != 0 {
+	denom, pow2 := stripFactor(denom, bigTwo)
+	denom, pow5 := stripFactor(denom, bigFive)
+	if denom.Cmp(bigOne) != 0 {
 		return "", false
 	}
 	scale := max(pow2, pow5)
-	s := r.FloatString(scale)
-	return trimTrailingZeros(s), true
+	return trimTrailingZeros(r.FloatString(scale)), true
+}
+
+func stripFactor(n, factor *big.Int) (*big.Int, int) {
+	rem := new(big.Int)
+	count := 0
+	for {
+		q, m := new(big.Int).QuoRem(n, factor, rem)
+		if m.Cmp(bigZero) != 0 {
+			return n, count
+		}
+		n = q
+		count++
+	}
 }
 
 func trimTrailingZeros(s string) string {

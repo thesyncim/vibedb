@@ -103,8 +103,14 @@ func mdEscape(s string) string {
 	return s
 }
 
-func writeMarkdown(w io.Writer, r *report) {
-	p := func(format string, args ...any) { fmt.Fprintf(w, format, args...) }
+func writeMarkdown(w io.Writer, r *report) error {
+	var writeErr error
+	p := func(format string, args ...any) {
+		if writeErr != nil {
+			return
+		}
+		_, writeErr = fmt.Fprintf(w, format, args...)
+	}
 	p("# LexSimplex live showdown: PostgreSQL vs VibeDB\n\n")
 	p("Generated %s in %s mode; %.0fs elapsed. Seed %d, %d parameter sets per query, %d iterations (%d for heavy queries), warmup %d, concurrency %d, phase budget %.0fs.\n\n",
 		r.GeneratedAt, r.Config.Mode, r.ElapsedSec, r.Config.Seed, r.Config.ParamSets, r.Config.Iterations,
@@ -234,6 +240,7 @@ func writeMarkdown(w io.Writer, r *report) {
 		}
 		p("| %s | %s | %s | %s | %s |\n", q.Name, mdEscape(q.Pattern), strings.Join(q.Tables, ", "), strings.Join(q.Indexes, ", "), hit)
 	}
+	return writeErr
 }
 
 func latencyCols(l *engineLatency) (latencyStats, *latencyStats) {

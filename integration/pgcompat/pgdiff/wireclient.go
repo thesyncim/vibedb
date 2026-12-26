@@ -428,17 +428,10 @@ func (c *Client) Exec(ctx context.Context, sql string) (QueryResult, error) {
 	}
 	defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
 
-	msgLen := int32(4 + len(sql) + 1)
-	if err := c.bw.WriteByte('Q'); err != nil {
+	if err := c.writeMsgHeader('Q', len(sql)+1); err != nil {
 		return QueryResult{}, err
 	}
-	if err := binary.Write(c.bw, binary.BigEndian, msgLen); err != nil {
-		return QueryResult{}, err
-	}
-	if _, err := c.bw.WriteString(sql); err != nil {
-		return QueryResult{}, err
-	}
-	if err := c.bw.WriteByte(0); err != nil {
+	if err := c.writeCStr(sql); err != nil {
 		return QueryResult{}, err
 	}
 	if err := c.bw.Flush(); err != nil {
@@ -513,35 +506,35 @@ func (c *Client) readMessage() (byte, []byte, error) {
 	return tag, payload, nil
 }
 
+func (c *Client) writeMsgHeader(tag byte, bodyLen int) error {
+	if err := c.bw.WriteByte(tag); err != nil {
+		return err
+	}
+	return binary.Write(c.bw, binary.BigEndian, int32(4+bodyLen))
+}
+
+func (c *Client) writeCStr(s string) error {
+	if _, err := c.bw.WriteString(s); err != nil {
+		return err
+	}
+	return c.bw.WriteByte(0)
+}
+
 func (c *Client) writePasswordMessage(password string) error {
-	msgLen := int32(4 + len(password) + 1)
-	if err := c.bw.WriteByte('p'); err != nil {
+	if err := c.writeMsgHeader('p', len(password)+1); err != nil {
 		return err
 	}
-	if err := binary.Write(c.bw, binary.BigEndian, msgLen); err != nil {
-		return err
-	}
-	if _, err := c.bw.WriteString(password); err != nil {
-		return err
-	}
-	if err := c.bw.WriteByte(0); err != nil {
+	if err := c.writeCStr(password); err != nil {
 		return err
 	}
 	return c.bw.Flush()
 }
 
 func (c *Client) writeSASLInitial(mech, initial string) error {
-	bodyLen := len(mech) + 1 + 4 + len(initial)
-	if err := c.bw.WriteByte('p'); err != nil {
+	if err := c.writeMsgHeader('p', len(mech)+1+4+len(initial)); err != nil {
 		return err
 	}
-	if err := binary.Write(c.bw, binary.BigEndian, int32(4+bodyLen)); err != nil {
-		return err
-	}
-	if _, err := c.bw.WriteString(mech); err != nil {
-		return err
-	}
-	if err := c.bw.WriteByte(0); err != nil {
+	if err := c.writeCStr(mech); err != nil {
 		return err
 	}
 	if err := binary.Write(c.bw, binary.BigEndian, int32(len(initial))); err != nil {
@@ -554,10 +547,7 @@ func (c *Client) writeSASLInitial(mech, initial string) error {
 }
 
 func (c *Client) writeSASLResponse(resp string) error {
-	if err := c.bw.WriteByte('p'); err != nil {
-		return err
-	}
-	if err := binary.Write(c.bw, binary.BigEndian, int32(4+len(resp))); err != nil {
+	if err := c.writeMsgHeader('p', len(resp)); err != nil {
 		return err
 	}
 	if _, err := c.bw.WriteString(resp); err != nil {

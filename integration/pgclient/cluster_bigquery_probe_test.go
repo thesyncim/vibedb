@@ -27,7 +27,11 @@ func TestClusterLargeQueryProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close(context.Background())
+	defer func() {
+		if conn != nil {
+			_ = conn.Close(context.Background())
+		}
+	}()
 	mustExec(t, ctx, conn, `CREATE TABLE big (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, v TEXT NOT NULL)`)
 	mustExec(t, ctx, conn, `CREATE TABLE dim (id INTEGER PRIMARY KEY, name TEXT NOT NULL)`)
 	const rows = 120000
@@ -106,32 +110,31 @@ func TestClusterLargeQueryProbe(t *testing.T) {
 }
 
 func countRows(ctx context.Context, conn *pgx.Conn, sql string, inTx bool) (int, error) {
+	var (
+		r   pgx.Rows
+		err error
+	)
 	if inTx {
 		tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 		if err != nil {
 			return 0, err
 		}
 		defer tx.Rollback(context.Background())
-		r, err := tx.Query(ctx, sql)
+		r, err = tx.Query(ctx, sql)
 		if err != nil {
 			return 0, err
 		}
-		n := 0
-		for r.Next() {
-			n++
+	} else {
+		r, err = conn.Query(ctx, sql)
+		if err != nil {
+			return 0, err
 		}
-		r.Close()
-		return n, r.Err()
 	}
-	r, err := conn.Query(ctx, sql)
-	if err != nil {
-		return 0, err
-	}
+	defer r.Close()
 	n := 0
 	for r.Next() {
 		n++
 	}
-	r.Close()
 	return n, r.Err()
 }
 
