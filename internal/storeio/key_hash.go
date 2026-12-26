@@ -20,16 +20,35 @@ func KeyHashBytes(storeID [16]byte, key []byte) uint64 {
 	v2 := k0 ^ 0x6c7967656e657261
 	v3 := k1 ^ 0x7465646279746573
 
+	n := len(key)
 	i := 0
-	for ; i+8 <= len(key); i += 8 {
-		m := binary.LittleEndian.Uint64(key[i : i+8])
+	for ; i+8 <= n; i += 8 {
+		m := binary.LittleEndian.Uint64(key[i:])
 		v3 ^= m
 		v0, v1, v2, v3 = sipRound(v0, v1, v2, v3)
 		v0 ^= m
 	}
-	b := uint64(len(key)) << 56
-	for j := i; j < len(key); j++ {
-		b |= uint64(key[j]) << uint(8*(j-i))
+	b := uint64(n) << 56
+	tail := key[i:]
+	switch len(tail) {
+	case 7:
+		b |= uint64(tail[6]) << 48
+		fallthrough
+	case 6:
+		b |= uint64(tail[5]) << 40
+		fallthrough
+	case 5:
+		b |= uint64(tail[4]) << 32
+		fallthrough
+	case 4:
+		b |= uint64(binary.LittleEndian.Uint32(tail))
+	case 3:
+		b |= uint64(tail[2]) << 16
+		fallthrough
+	case 2:
+		b |= uint64(binary.LittleEndian.Uint16(tail))
+	case 1:
+		b |= uint64(tail[0])
 	}
 	v3 ^= b
 	v0, v1, v2, v3 = sipRound(v0, v1, v2, v3)

@@ -3,6 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"fmt"
+	"math/bits"
 	"slices"
 )
 
@@ -29,7 +30,7 @@ func BuildGlobalTabletCatalogLocatorEntriesInto(dst []GlobalTabletCatalogLocator
 
 	entries := slices.Grow(dst[:0], len(leaves))[:len(leaves)]
 	var used [TabletLocalIdentityLocalCount / 64]uint64
-	for rank, leaf := range leaves {
+	for _, leaf := range leaves {
 		if leaf.LocalID >= TabletLocalIdentityLocalCount {
 			return nil, fmt.Errorf(
 				"%w: segmented global locator LocalID", ErrInvalidWrite,
@@ -42,25 +43,31 @@ func BuildGlobalTabletCatalogLocatorEntriesInto(dst []GlobalTabletCatalogLocator
 			)
 		}
 		used[word] |= bit
-
-		code := binary.LittleEndian.Uint16(locator[int(leaf.LocalID)*2:])
-		pageID := uint8(code >> 8)
-		if code == segmentedTabletRouterEmpty ||
-			pageID >= SegmentedTabletRouterMaxPages {
-			return nil, fmt.Errorf(
-				"%w: segmented global locator position", ErrInvalidWrite,
-			)
-		}
-		entries[rank] = GlobalTabletCatalogLocatorEntry{
-			LocalID: leaf.LocalID,
-			PageID:  pageID,
-			RowSlot: uint8(code),
-			State:   GlobalTabletCatalogLocatorLive,
+	}
+	rank := 0
+	for w, mask := range used {
+		base := uint16(w << 6)
+		for mask != 0 {
+			tz := bits.TrailingZeros64(mask)
+			mask &= mask - 1
+			localID := base | uint16(tz)
+			code := binary.LittleEndian.Uint16(locator[int(localID)*2:])
+			pageID := uint8(code >> 8)
+			if code == segmentedTabletRouterEmpty ||
+				pageID >= SegmentedTabletRouterMaxPages {
+				return nil, fmt.Errorf(
+					"%w: segmented global locator position", ErrInvalidWrite,
+				)
+			}
+			entries[rank] = GlobalTabletCatalogLocatorEntry{
+				LocalID: localID,
+				PageID:  pageID,
+				RowSlot: uint8(code),
+				State:   GlobalTabletCatalogLocatorLive,
+			}
+			rank++
 		}
 	}
-	slices.SortFunc(entries, func(a, b GlobalTabletCatalogLocatorEntry) int {
-		return int(a.LocalID) - int(b.LocalID)
-	})
 	return entries, nil
 }
 

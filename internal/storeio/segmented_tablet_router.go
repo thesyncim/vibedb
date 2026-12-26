@@ -1035,11 +1035,13 @@ func (p *segmentedTabletRouterAnchorView) upperBound(key []byte) int {
 	case 4:
 		if len(key) >= 4 {
 			want := binary.BigEndian.Uint32(key)
+			heads := p.heads
+			headValid := p.headValid
 			low, high := 1, int(p.count)
 			for low < high {
 				mid := int(uint(low+high) >> 1)
-				if p.headValid[mid>>3]&(byte(1)<<uint(mid&7)) != 0 {
-					got := binary.BigEndian.Uint32(p.heads[mid*4:])
+				if headValid[mid>>3]&(byte(1)<<uint(mid&7)) != 0 {
+					got := binary.BigEndian.Uint32(heads[mid*4:])
 					if got < want {
 						low = mid + 1
 						continue
@@ -1063,11 +1065,13 @@ func (p *segmentedTabletRouterAnchorView) upperBound(key []byte) int {
 	case 2:
 		if len(key) >= 2 {
 			want := binary.BigEndian.Uint16(key)
+			heads := p.heads
+			headValid := p.headValid
 			low, high := 1, int(p.count)
 			for low < high {
 				mid := int(uint(low+high) >> 1)
-				if p.headValid[mid>>3]&(byte(1)<<uint(mid&7)) != 0 {
-					got := binary.BigEndian.Uint16(p.heads[mid*2:])
+				if headValid[mid>>3]&(byte(1)<<uint(mid&7)) != 0 {
+					got := binary.BigEndian.Uint16(heads[mid*2:])
 					if got < want {
 						low = mid + 1
 						continue
@@ -1091,11 +1095,13 @@ func (p *segmentedTabletRouterAnchorView) upperBound(key []byte) int {
 	case 1:
 		if len(key) >= 1 {
 			want := key[0]
+			heads := p.heads
+			headValid := p.headValid
 			low, high := 1, int(p.count)
 			for low < high {
 				mid := int(uint(low+high) >> 1)
-				if p.headValid[mid>>3]&(byte(1)<<uint(mid&7)) != 0 {
-					got := p.heads[mid]
+				if headValid[mid>>3]&(byte(1)<<uint(mid&7)) != 0 {
+					got := heads[mid]
 					if got < want {
 						low = mid + 1
 						continue

@@ -147,11 +147,20 @@ func bp128UnpackSlice(src []byte, dst []uint32, start, n int, bw uint8) {
 		return
 	}
 	switch bw {
+	case 3:
+		bp128Unpack3(src, dst[:n], start, n)
+		return
 	case 4:
-		if start&1 == 0 {
-			bp128Unpack4Aligned(src[start>>1:], dst[:n])
+		if start&1 != 0 {
+			bitOff := start * 4
+			dst[0] = uint32(src[bitOff>>3] >> 4)
+			if n > 1 {
+				bp128Unpack4Aligned(src[(bitOff>>3)+1:], dst[1:n])
+			}
 			return
 		}
+		bp128Unpack4Aligned(src[start>>1:], dst[:n])
+		return
 	case 8:
 		bp128Unpack8Impl(src[start:start+n], dst[:n])
 		return
@@ -163,6 +172,50 @@ func bp128UnpackSlice(src []byte, dst []uint32, start, n int, bw uint8) {
 		return
 	}
 	bp128UnpackGeneral(src, dst[:n], start, n, bw)
+}
+
+func bp128Unpack3(src []byte, dst []uint32, start, n int) {
+	bitOff := start * 3
+	bytePos := bitOff >> 3
+	bitPos := uint(bitOff & 7)
+	srcLen := len(src)
+	i := 0
+	// Fast path: 8 3-bit values fit in exactly 3 bytes when aligned.
+	if bitPos != 0 {
+		for ; i < n && bitPos != 0; i++ {
+			var acc uint32
+			if bytePos < srcLen {
+				acc = uint32(src[bytePos]) >> bitPos
+			}
+			if bitPos > 5 && bytePos+1 < srcLen {
+				acc |= uint32(src[bytePos+1]) << (8 - bitPos)
+			}
+			dst[i] = acc & 7
+			bitPos += 3
+			if bitPos >= 8 {
+				bitPos -= 8
+				bytePos++
+			}
+		}
+	}
+	for ; i+8 <= n && bytePos+3 <= srcLen; i += 8 {
+		s3 := src[bytePos : bytePos+3]
+		w := uint32(s3[0]) | uint32(s3[1])<<8 | uint32(s3[2])<<16
+		bytePos += 3
+		d := dst[i : i+8]
+		_ = d[7]
+		d[0] = w & 7
+		d[1] = (w >> 3) & 7
+		d[2] = (w >> 6) & 7
+		d[3] = (w >> 9) & 7
+		d[4] = (w >> 12) & 7
+		d[5] = (w >> 15) & 7
+		d[6] = (w >> 18) & 7
+		d[7] = (w >> 21) & 7
+	}
+	if i < n {
+		bp128UnpackGeneral(src, dst[i:n], start+i, n-i, 3)
+	}
 }
 
 func bp128Unpack4Aligned(src []byte, dst []uint32) {
@@ -196,7 +249,8 @@ func bp128UnpackGeneral(src []byte, dst []uint32, start, n int, bw uint8) {
 	bitOff := start * int(bw)
 	bytePos := bitOff >> 3
 	bitPos := uint(bitOff & 7)
-	mask := uint64((uint64(1) << uint(bw)) - 1)
+	ubw := uint(bw)
+	mask := uint64((uint64(1) << ubw) - 1)
 	srcLen := len(src)
 
 	var acc uint64
@@ -207,32 +261,94 @@ func bp128UnpackGeneral(src []byte, dst []uint32, start, n int, bw uint8) {
 		bytePos++
 	}
 	for i := range n {
-		for accBits < uint(bw) && bytePos < srcLen {
-			acc |= uint64(src[bytePos]) << accBits
-			bytePos++
-			accBits += 8
+		if accBits < ubw {
+			if bytePos+8 <= srcLen {
+				word := binary.LittleEndian.Uint64(src[bytePos:])
+				acc |= word << accBits
+				consumed := (64 - accBits) >> 3
+				bytePos += int(consumed)
+				accBits += consumed << 3
+			} else {
+				for accBits < ubw && bytePos < srcLen {
+					acc |= uint64(src[bytePos]) << accBits
+					bytePos++
+					accBits += 8
+				}
+			}
 		}
 		dst[i] = uint32(acc & mask)
-		acc >>= uint(bw)
-		accBits -= uint(bw)
+		acc >>= ubw
+		accBits -= ubw
 	}
 }
 
 func bp128Unpack8Scalar(src []byte, dst []uint32) {
-	for i := range dst {
-		dst[i] = uint32(src[i])
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	s := src[:n:n]
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		s8 := s[i : i+8]
+		d8 := dst[i : i+8]
+		_ = s8[7]
+		_ = d8[7]
+		d8[0] = uint32(s8[0])
+		d8[1] = uint32(s8[1])
+		d8[2] = uint32(s8[2])
+		d8[3] = uint32(s8[3])
+		d8[4] = uint32(s8[4])
+		d8[5] = uint32(s8[5])
+		d8[6] = uint32(s8[6])
+		d8[7] = uint32(s8[7])
+	}
+	for ; i < n; i++ {
+		dst[i] = uint32(s[i])
 	}
 }
 
 func bp128Unpack16Scalar(src []byte, dst []uint32) {
-	for i := range dst {
-		dst[i] = uint32(binary.LittleEndian.Uint16(src[i*2 : i*2+2]))
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	s := src[: n*2 : n*2]
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		s8 := s[i*2 : i*2+8]
+		d4 := dst[i : i+4]
+		_ = s8[7]
+		_ = d4[3]
+		d4[0] = uint32(binary.LittleEndian.Uint16(s8[0:2]))
+		d4[1] = uint32(binary.LittleEndian.Uint16(s8[2:4]))
+		d4[2] = uint32(binary.LittleEndian.Uint16(s8[4:6]))
+		d4[3] = uint32(binary.LittleEndian.Uint16(s8[6:8]))
+	}
+	for ; i < n; i++ {
+		dst[i] = uint32(binary.LittleEndian.Uint16(s[i*2 : i*2+2]))
 	}
 }
 
 func bp128Unpack32Scalar(src []byte, dst []uint32) {
-	for i := range dst {
-		dst[i] = binary.LittleEndian.Uint32(src[i*4 : i*4+4])
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	s := src[: n*4 : n*4]
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		s16 := s[i*4 : i*4+16]
+		d4 := dst[i : i+4]
+		_ = s16[15]
+		_ = d4[3]
+		d4[0] = binary.LittleEndian.Uint32(s16[0:4])
+		d4[1] = binary.LittleEndian.Uint32(s16[4:8])
+		d4[2] = binary.LittleEndian.Uint32(s16[8:12])
+		d4[3] = binary.LittleEndian.Uint32(s16[12:16])
+	}
+	for ; i < n; i++ {
+		dst[i] = binary.LittleEndian.Uint32(s[i*4 : i*4+4])
 	}
 }
 
@@ -779,16 +895,24 @@ func (b IndexTermLeafDirectBlockView) ForEachBP128(
 			}
 			if h.rowBW > 0 {
 				bp128UnpackSlice(h.rowSrc, rowScratch[:chunk], off, chunk, h.rowBW)
-			} else {
-				clear(rowScratch[:chunk])
-			}
-			for i := range chunk {
-				if off+i > 0 {
-					tile += 1 + tileScratch[i]
+				for i := range chunk {
+					if off+i > 0 {
+						tile += 1 + tileScratch[i]
+					}
+					row := int(h.minRow) + int(rowScratch[i])
+					if !fn(tile, TermPostingMask{Chunk: uint8(row >> 6), Bits: uint64(1) << uint(row&63)}) {
+						return true
+					}
 				}
-				row := int(h.minRow) + int(rowScratch[i])
-				if !fn(tile, TermPostingMask{Chunk: uint8(row >> 6), Bits: uint64(1) << uint(row&63)}) {
-					return true
+			} else {
+				sameMask := TermPostingMask{Chunk: uint8(h.minRow >> 6), Bits: uint64(1) << uint(h.minRow&63)}
+				for i := range chunk {
+					if off+i > 0 {
+						tile += 1 + tileScratch[i]
+					}
+					if !fn(tile, sameMask) {
+						return true
+					}
 				}
 			}
 		}
@@ -812,21 +936,36 @@ func (b IndexTermLeafDirectBlockView) ForEachBP128(
 		} else {
 			bp128UnpackSlice(h.deltaSrc, tileScratch[:chunk], off-1, chunk, h.tileBW)
 		}
-		for i := range chunk {
-			idx := off + i
-			if idx > 0 {
-				tile += 1 + tileScratch[i]
+		switch {
+		case sameMask:
+			pm := TermPostingMask{Chunk: sharedChunk, Bits: sharedMask}
+			for i := range chunk {
+				if off+i > 0 {
+					tile += 1 + tileScratch[i]
+				}
+				if !fn(tile, pm) {
+					return true
+				}
 			}
-			ch := sharedChunk
-			if !sameChunk {
-				ch = h.chunks[idx]
+		case sameChunk:
+			for i := range chunk {
+				idx := off + i
+				if idx > 0 {
+					tile += 1 + tileScratch[i]
+				}
+				if !fn(tile, TermPostingMask{Chunk: sharedChunk, Bits: binary.LittleEndian.Uint64(h.masks[idx*8 : idx*8+8])}) {
+					return true
+				}
 			}
-			m := sharedMask
-			if !sameMask {
-				m = binary.LittleEndian.Uint64(h.masks[idx*8 : idx*8+8])
-			}
-			if !fn(tile, TermPostingMask{Chunk: ch, Bits: m}) {
-				return true
+		default:
+			for i := range chunk {
+				idx := off + i
+				if idx > 0 {
+					tile += 1 + tileScratch[i]
+				}
+				if !fn(tile, TermPostingMask{Chunk: h.chunks[idx], Bits: binary.LittleEndian.Uint64(h.masks[idx*8 : idx*8+8])}) {
+					return true
+				}
 			}
 		}
 	}

@@ -218,21 +218,38 @@ func (index *residentBucketIndex) lookup(bucket BucketID) (residentRouteEntry, b
 	if index == nil || index.root == nil {
 		return residentRouteEntry{}, false
 	}
+	id := uint32(bucket)
 	node := index.root
-	for depth := uint8(0); depth < 7; depth++ {
-		node = node.child[residentBucketNibble(bucket, depth)]
-		if node == nil {
-			return residentRouteEntry{}, false
-		}
-	}
-	if node.leaf == nil {
+	if node = node.child[(id>>28)&15]; node == nil {
 		return residentRouteEntry{}, false
 	}
-	slot := residentBucketNibble(bucket, 7)
-	if node.leaf.present&(uint16(1)<<slot) == 0 {
+	if node = node.child[(id>>24)&15]; node == nil {
 		return residentRouteEntry{}, false
 	}
-	return node.leaf.entry[slot], true
+	if node = node.child[(id>>20)&15]; node == nil {
+		return residentRouteEntry{}, false
+	}
+	if node = node.child[(id>>16)&15]; node == nil {
+		return residentRouteEntry{}, false
+	}
+	if node = node.child[(id>>12)&15]; node == nil {
+		return residentRouteEntry{}, false
+	}
+	if node = node.child[(id>>8)&15]; node == nil {
+		return residentRouteEntry{}, false
+	}
+	if node = node.child[(id>>4)&15]; node == nil {
+		return residentRouteEntry{}, false
+	}
+	leaf := node.leaf
+	if leaf == nil {
+		return residentRouteEntry{}, false
+	}
+	slot := id & 15
+	if leaf.present&(uint16(1)<<slot) == 0 {
+		return residentRouteEntry{}, false
+	}
+	return leaf.entry[slot], true
 }
 
 func (index *residentBucketIndex) tabletLocals(tabletID uint32) (*residentTabletLocalSet, bool) {

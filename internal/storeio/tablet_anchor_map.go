@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 )
 
 // The tablet anchor map is the lexical half of the proposed primary router.
@@ -1274,24 +1275,34 @@ func (v TabletAnchorMapView) compareStrippedFence(
 ) int {
 	_, prefix, suffix := v.fenceParts(rank)
 	at := 0
-	for _, part := range [2][]byte{prefix, suffix} {
-		limit := min(len(part), len(target)-at)
+	if len(prefix) > 0 {
+		limit := min(len(prefix), len(target))
 		if limit > 0 {
-			if comparison := bytes.Compare(
-				part[:limit], target[at:at+limit],
-			); comparison != 0 {
-				return comparison
+			if prefix[0] != target[0] {
+				if prefix[0] < target[0] {
+					return -1
+				}
+				return 1
 			}
-			at += limit
+			if limit > 1 {
+				if c := bytes.Compare(prefix[1:limit], target[1:limit]); c != 0 {
+					return c
+				}
+			}
+			at = limit
 		}
-		if limit != len(part) {
+		if limit != len(prefix) {
 			return 1
 		}
 	}
-	if at < len(target) {
-		return -1
+	rem := target[at:]
+	if len(suffix) > 0 && len(rem) > 0 && suffix[0] != rem[0] {
+		if suffix[0] < rem[0] {
+			return -1
+		}
+		return 1
 	}
-	return 0
+	return bytes.Compare(suffix, rem)
 }
 
 func (v TabletAnchorMapView) fenceParts(
@@ -1374,6 +1385,14 @@ func tabletAnchorMapCompareParts(left, right [3][]byte) int {
 func tabletAnchorMapPrefix(left, right []byte) int {
 	limit := min(len(left), len(right))
 	at := 0
+	for at+8 <= limit {
+		wa := binary.LittleEndian.Uint64(left[at:])
+		wb := binary.LittleEndian.Uint64(right[at:])
+		if wa != wb {
+			return at + bits.TrailingZeros64(wa^wb)>>3
+		}
+		at += 8
+	}
 	for at < limit && left[at] == right[at] {
 		at++
 	}
