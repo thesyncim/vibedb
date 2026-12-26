@@ -552,9 +552,9 @@ func (d *database) applySingleDirectWriteLocked(t *table, r *directWriteReq) boo
 				drainNow = enqueuePendingConflict(d, t, string(r.key), nil, 0)
 			}
 			if r.hasGen {
-				d.pgftsOnPutNewTSVLocked(r.tableName, t, string(r.key), r.genColPath, r.tsv, r.doc)
+				d.pgftsOnPutNewTSVLocked(r.tableName, t, r.key, r.genColPath, r.tsv, r.doc)
 			} else {
-				d.pgftsOnPutNewTSVLocked(r.tableName, t, string(r.key), "", nil, r.doc)
+				d.pgftsOnPutNewTSVLocked(r.tableName, t, r.key, "", nil, r.doc)
 			}
 		}
 	}

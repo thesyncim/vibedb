@@ -12,6 +12,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pginput"
@@ -394,7 +395,7 @@ func (c *conn) tryInsertColumnarValuesDirect(
 	keySpans := make([]keySpan, numRows)
 	keyArena := make([]byte, 0, numRows*12)
 	strictlyAscending := true
-	var seen map[string]struct{}
+	var seen *bytemap.Set
 	var numBuf [64]byte
 	cancellable := contextCanCancel(ctx)
 	maxInsertBytes := limits.MaxBatchBytes
@@ -557,27 +558,25 @@ func (c *conn) tryInsertColumnarValuesDirect(
 				}
 				if cmp > 0 {
 					strictlyAscending = false
-					seen = make(map[string]struct{}, numRows)
+					seen = bytemap.NewSet(numRows)
 					for prev := 0; prev < rowIdx; prev++ {
 						ps := keySpans[prev]
-						seen[string(keyArena[ps.start:ps.end])] = struct{}{}
+						seen.Add(keyArena[ps.start:ps.end])
 					}
-					if _, dup := seen[byteview.String(curKey)]; dup {
+					if !seen.Add(curKey) {
 						return nil, true, fmt.Errorf(
 							"%w: %q appears twice in one VALUES batch",
 							ErrDuplicatePrimaryKey, string(curKey),
 						)
 					}
-					seen[string(curKey)] = struct{}{}
 				}
 			} else {
-				if _, dup := seen[byteview.String(curKey)]; dup {
+				if !seen.Add(curKey) {
 					return nil, true, fmt.Errorf(
 						"%w: %q appears twice in one VALUES batch",
 						ErrDuplicatePrimaryKey, string(curKey),
 					)
 				}
-				seen[string(curKey)] = struct{}{}
 			}
 		}
 	}

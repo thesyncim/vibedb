@@ -527,14 +527,13 @@ func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database
 	if !collectionMutationPublished(t.collection, before, putErr) {
 		return nil, true, mapDurableUniqueConstraintError(putErr)
 	}
-	keyStr := string(key)
 	var conflictKey [1]string
-	conflictKey[0] = keyStr
+	conflictKey[0] = byteview.String(key)
 	t.conflicts.recordKeys(conflictKey[:])
 	if plan.hasGen {
-		d.pgftsOnPutNewTSVLocked(spec.table, t, keyStr, plan.genColPath, tsv, buf)
+		d.pgftsOnPutNewTSVLocked(spec.table, t, key, plan.genColPath, tsv, buf)
 	} else {
-		d.pgftsOnPutNewTSVLocked(spec.table, t, keyStr, "", nil, buf)
+		d.pgftsOnPutNewTSVLocked(spec.table, t, key, "", nil, buf)
 	}
 	return affectedResult(1), true, mapDurableUniqueConstraintError(putErr)
 }
@@ -725,9 +724,9 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 				drainNow = enqueuePendingConflict(d, t, string(key), nil, 0)
 			}
 			if plan.hasGen {
-				d.pgftsOnPutNewTSVLocked(spec.table, t, string(key), plan.genColPath, tsv, buf)
+				d.pgftsOnPutNewTSVLocked(spec.table, t, key, plan.genColPath, tsv, buf)
 			} else {
-				d.pgftsOnPutNewTSVLocked(spec.table, t, string(key), "", nil, buf)
+				d.pgftsOnPutNewTSVLocked(spec.table, t, key, "", nil, buf)
 			}
 		}
 	}
@@ -1169,9 +1168,9 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 					drainNow = enqueuePendingConflict(db, t, string(entry.Key), nil, 0)
 				}
 				if plan.hasGen {
-					db.pgftsOnPutNewTSVLocked(ins.Table, t, string(entry.Key), plan.genColPath, &sc.tsv[0], entry.Doc)
+					db.pgftsOnPutNewTSVLocked(ins.Table, t, entry.Key, plan.genColPath, &sc.tsv[0], entry.Doc)
 				} else {
-					db.pgftsOnPutNewTSVLocked(ins.Table, t, string(entry.Key), "", nil, entry.Doc)
+					db.pgftsOnPutNewTSVLocked(ins.Table, t, entry.Key, "", nil, entry.Doc)
 				}
 			}
 		}

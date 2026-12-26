@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/store"
@@ -399,15 +400,15 @@ func validateUniquePostimages(
 	}
 
 	var tupleBuf [128]byte
-	var tupleArena []byte
+	var byTuple bytemap.Table[int]
 	var reps []uniquePostimageRep
 	for _, index := range compiled {
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
 		}
-		tupleArena = tupleArena[:0]
 		reps = reps[:0]
-		byTuple := make(map[string]int, len(finalByKey))
+		byTuple.Reset()
+		byTuple.Reserve(len(finalByKey))
 		for key, document := range finalByKey {
 			tuple, present, err := appendUniqueTupleKey(tupleBuf[:0], document, index)
 			if err != nil {
@@ -416,17 +417,14 @@ func validateUniquePostimages(
 			if !present {
 				continue
 			}
-			if idx, duplicate := byTuple[string(tuple)]; duplicate {
+			if idx, duplicate := byTuple.Get(tuple); duplicate {
 				if reps[idx].key != key {
 					return uniqueConstraintError(index.name, key)
 				}
 				reps[idx].document = document
 				continue
 			}
-			start := len(tupleArena)
-			tupleArena = append(tupleArena, tuple...)
-			identity := byteview.String(tupleArena[start:len(tupleArena):len(tupleArena)])
-			byTuple[identity] = len(reps)
+			byTuple.Put(tuple, len(reps))
 			reps = append(reps, uniquePostimageRep{key: key, document: document})
 		}
 		if snapshot == nil || len(reps) == 0 {
@@ -450,7 +448,7 @@ func validateUniquePostimages(
 				return tupleErr
 			}
 			if present {
-				if idx, needed := byTuple[string(tuple)]; needed {
+				if idx, needed := byTuple.Get(tuple); needed {
 					reps[idx].oldCount++
 				}
 			}
@@ -932,19 +930,22 @@ func validateStagedUniqueIndexesAgainstSnapshot(
 	}
 	isAffected := func(key []byte) bool {
 		if affected != nil {
-			_, ok := affected[string(key)]
+			_, ok := affected[byteview.String(key)]
 			return ok
 		}
+		ks := byteview.String(key)
 		for _, k := range affectedKeys {
-			if len(k) == len(key) && k == string(key) {
+			if len(k) == len(ks) && k == ks {
 				return true
 			}
 		}
 		return false
 	}
 	var tupleBuf [128]byte
+	var seen bytemap.Table[int]
 	for _, idx := range compiled {
-		seen := make(map[string]string, len(postimages))
+		seen.Reset()
+		seen.Reserve(len(postimages))
 		for i := range postimages {
 			tuple, present, err := appendUniqueTupleKey(tupleBuf[:0], postimages[i].document, idx)
 			if err != nil {
@@ -953,13 +954,11 @@ func validateStagedUniqueIndexesAgainstSnapshot(
 			if !present {
 				continue
 			}
-			ts := string(tuple)
-			if prevKey, dup := seen[ts]; dup && prevKey != postimages[i].key {
+			if prevIdx, dup := seen.Put(tuple, i); dup && postimages[prevIdx].key != postimages[i].key {
 				return uniqueConstraintError(idx.name, postimages[i].key)
 			}
-			seen[ts] = postimages[i].key
 		}
-		if snap == nil || len(seen) == 0 {
+		if snap == nil || seen.Len() == 0 {
 			continue
 		}
 		if err := rangeTableSnapshotRaw(state.incarnation, snap, state.limits.MaxKeyBytes, func(key, doc []byte) error {
@@ -976,8 +975,8 @@ func validateStagedUniqueIndexesAgainstSnapshot(
 			if !present {
 				return nil
 			}
-			if conflictKey, dup := seen[string(tuple)]; dup {
-				return uniqueConstraintError(idx.name, conflictKey)
+			if conflictIdx, dup := seen.Get(tuple); dup {
+				return uniqueConstraintError(idx.name, postimages[conflictIdx].key)
 			}
 			return nil
 		}); err != nil {

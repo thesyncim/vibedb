@@ -1263,25 +1263,25 @@ func (r *vrs1Rows) evalPredAt(bp *vrs1BoundPred, row int) bool {
 			return found
 		}
 	case durable.TypedColText:
-		raw := cb.tSpans[row]
+		raw := byteview.String(cb.tSpans[row])
 		switch bp.exprKind {
 		case sqlast.ExprCompare:
 			switch bp.op {
 			case sqlast.OpEq:
-				return string(raw) == bp.s1
+				return raw == bp.s1
 			case sqlast.OpNe:
-				return string(raw) != bp.s1
+				return raw != bp.s1
 			case sqlast.OpLt:
-				return string(raw) < bp.s1
+				return raw < bp.s1
 			case sqlast.OpLe:
-				return string(raw) <= bp.s1
+				return raw <= bp.s1
 			case sqlast.OpGt:
-				return string(raw) > bp.s1
+				return raw > bp.s1
 			case sqlast.OpGe:
-				return string(raw) >= bp.s1
+				return raw >= bp.s1
 			}
 		case sqlast.ExprBetween:
-			in := string(raw) >= bp.s1 && string(raw) <= bp.s2
+			in := raw >= bp.s1 && raw <= bp.s2
 			if bp.negated {
 				return !in
 			}
@@ -1289,7 +1289,7 @@ func (r *vrs1Rows) evalPredAt(bp *vrs1BoundPred, row int) bool {
 		case sqlast.ExprIn:
 			found := false
 			for _, x := range bp.sList {
-				if string(raw) == x {
+				if raw == x {
 					found = true
 					break
 				}
