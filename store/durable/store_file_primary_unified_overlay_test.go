@@ -274,7 +274,7 @@ func TestPrimaryUnifiedOverlayDenseRecycleClearsPublishedIndexes(t *testing.T) {
 // production must use the slot-indexed implementation.
 func legacyLatestBucketRecordsKeyOracle(
 	o *primaryUnifiedOverlay,
-	dst *[storeio.CommonPrimaryLeafWideSlots]uint16,
+	dst *[storeio.CommonPrimaryLeafWideSlots]uint32,
 	bucket storeio.BucketID,
 	generation uint64,
 ) (int, error) {
@@ -358,7 +358,7 @@ func legacyLatestBucketRecordsKeyOracle(
 		if n == len(dst) {
 			return 0, storeio.ErrCommonPrimaryLeafCorrupt
 		}
-		dst[n] = uint16(index)
+		dst[n] = uint32(index)
 		n++
 	}
 	for i := 1; i < n; i++ {
@@ -501,7 +501,7 @@ func TestPrimaryUnifiedOverlayLatestBucketRecordsDifferential(t *testing.T) {
 		generations = primaryUnifiedOverlayRecords
 	)
 	overlay := newTestPrimaryUnifiedOverlay(
-		1<<20, primaryUnifiedOverlayBuckets,
+		8<<20, primaryUnifiedOverlayBuckets,
 	)
 	var keys [storeio.CommonPrimaryLeafWideSlots][]byte
 	for index := range keys {
@@ -611,7 +611,7 @@ func TestPrimaryUnifiedOverlayLatestBucketRecordsDifferential(t *testing.T) {
 			}
 		}
 
-		var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+		var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 		count, err := overlay.latestBucketRecords(&indexes, bucket, target)
 		if err != nil {
 			t.Fatalf("latest target %d: %v", target, err)
@@ -634,7 +634,7 @@ func TestPrimaryUnifiedOverlayLatestBucketRecordsDifferential(t *testing.T) {
 			seen[keyIndex] = true
 			previousKey = key
 		}
-		var oracleIndexes [storeio.CommonPrimaryLeafWideSlots]uint16
+		var oracleIndexes [storeio.CommonPrimaryLeafWideSlots]uint32
 		oracleCount, oracleErr := legacyLatestBucketRecordsKeyOracle(
 			overlay, &oracleIndexes, bucket, target,
 		)
@@ -664,7 +664,7 @@ func TestPrimaryUnifiedOverlayLatestBucketRecordsFullHotSlotHistory(
 		slot   = uint8(173)
 	)
 	overlay := newTestPrimaryUnifiedOverlay(
-		1<<20, primaryUnifiedOverlayBuckets,
+		8<<20, primaryUnifiedOverlayBuckets,
 	)
 	key := []byte("one-hot-key")
 	value := []byte("v")
@@ -681,9 +681,9 @@ func TestPrimaryUnifiedOverlayLatestBucketRecordsFullHotSlotHistory(
 	for _, target := range [...]uint64{
 		1, primaryUnifiedOverlayRecords / 2, primaryUnifiedOverlayRecords,
 	} {
-		var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+		var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 		count, err := overlay.latestBucketRecords(&indexes, bucket, target)
-		if err != nil || count != 1 || indexes[0] != uint16(target-1) {
+		if err != nil || count != 1 || indexes[0] != uint32(target-1) {
 			t.Fatalf(
 				"target %d latest = %v,%d,%v, want record %d",
 				target, indexes[:count], count, err, target-1,
@@ -720,7 +720,7 @@ func BenchmarkPrimaryUnifiedOverlayLatestBucketRecordsFullHistory(
 	target := uint64(primaryUnifiedOverlayRecords)
 	b.Run("slot-indexed", func(b *testing.B) {
 		b.ReportAllocs()
-		var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+		var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 		for range b.N {
 			count, err := overlay.latestBucketRecords(&indexes, bucket, target)
 			if err != nil || count != len(indexes) {
@@ -730,7 +730,7 @@ func BenchmarkPrimaryUnifiedOverlayLatestBucketRecordsFullHistory(
 	})
 	b.Run("legacy-key-oracle", func(b *testing.B) {
 		b.ReportAllocs()
-		var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+		var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 		for range b.N {
 			count, err := legacyLatestBucketRecordsKeyOracle(
 				overlay, &indexes, bucket, target,
@@ -759,7 +759,7 @@ func TestPrimaryUnifiedOverlayLatestBucketRecordsFailsClosed(t *testing.T) {
 			}
 			overlay.publish(prepared)
 		}
-		var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+		var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 		count, err := overlay.latestBucketRecords(&indexes, bucket, 2)
 		// A leaf may have more waiting rows than slots, so its rows share them.
 		if count != 2 || err != nil {
@@ -782,7 +782,7 @@ func TestPrimaryUnifiedOverlayLatestBucketRecordsFailsClosed(t *testing.T) {
 			}
 			overlay.publish(prepared)
 		}
-		var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+		var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 		count, err := overlay.latestBucketRecords(&indexes, bucket, 2)
 		if count != 0 || !errors.Is(err, storeio.ErrCommonPrimaryLeafCorrupt) {
 			t.Fatalf("duplicate key slots = %d,%v, want 0,corrupt", count, err)
@@ -804,7 +804,7 @@ func TestPrimaryUnifiedOverlayLatestBucketRecordsFailsClosed(t *testing.T) {
 			}
 			overlay.publish(prepared)
 		}
-		var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+		var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 		count, err := overlay.latestBucketRecords(
 			&indexes, bucket, storeio.CommonPrimaryLeafWideSlots+1,
 		)
@@ -826,7 +826,7 @@ func TestPrimaryUnifiedOverlayLatestBucketRecordsFailsClosed(t *testing.T) {
 		}
 		overlay.publish(prepared)
 		overlay.records[0].bucketPrevious = 1
-		var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+		var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 		count, err := overlay.latestBucketRecords(&indexes, bucket, 1)
 		if count != 0 || !errors.Is(err, storeio.ErrCommonPrimaryLeafCorrupt) {
 			t.Fatalf("latest corrupt chain = %d,%v, want 0,corrupt", count, err)
@@ -848,7 +848,7 @@ func TestPrimaryUnifiedOverlayLatestBucketRecordsFailsClosed(t *testing.T) {
 			overlay.publish(prepared)
 		}
 		overlay.records[0].generation = 2
-		var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+		var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 		count, err := overlay.latestBucketRecords(&indexes, bucket, 2)
 		if count != 0 || !errors.Is(err, storeio.ErrCommonPrimaryLeafCorrupt) {
 			t.Fatalf("latest nonmonotonic chain = %d,%v, want 0,corrupt", count, err)
@@ -877,7 +877,7 @@ func TestPrimaryUnifiedOverlayLatestBucketRecordsFailsClosed(t *testing.T) {
 		// Match publish's first visibility word while count and used still name
 		// generation 1. An old snapshot must skip the initialized future record.
 		overlay.setBucketHead(future.bucketSlot, future.index+1)
-		var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+		var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 		count, err := overlay.latestBucketRecords(&indexes, bucket, 1)
 		if err != nil || count != 1 || indexes[0] != 0 {
 			t.Fatalf("latest across future head = %v,%d,%v, want [0]",

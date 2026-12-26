@@ -6,9 +6,15 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
+// conditionalBatchExtra is how much longer a conditional batch is than an
+// ordinary one that ends at a sector boundary.
+func conditionalBatchExtra(sectorSize uint32) int {
+	return max(int(sectorSize), storeio.RecoveryConditionalHeaderSize)
+}
+
 // journalBatchAtCapacity builds an admitted 64-entry batch whose ordinary
 // kind-3 envelope ends exactly at capacity. The conditional kind-4 envelope for
-// the same entries is therefore one sector larger solely because of its fixed
+// the same entries is therefore larger solely because of its fixed
 // conditional header.
 func journalBatchAtCapacity(
 	t testing.TB, sectorSize uint32, capacity uint64,
@@ -59,8 +65,8 @@ func journalBatchAtCapacity(
 	}
 	if got, want := storeio.RecoveryConditionalBatchRecordPaddedSize(
 		sectorSize, entries,
-	), int(capacity)+int(sectorSize); got != want {
-		t.Fatalf("conditional batch bytes=%d, want one sector beyond capacity %d", got, want)
+	), int(capacity)+conditionalBatchExtra(sectorSize); got != want {
+		t.Fatalf("conditional batch bytes=%d, want the conditional header beyond capacity %d", got, want)
 	}
 	return entries
 }
@@ -194,7 +200,7 @@ func TestOrdinaryBufferedAckBatchKeepsPhysicalFallback(t *testing.T) {
 	header := coll.journal.Header()
 	maxCap := coll.journal.MaxCapacity()
 	entries := journalBatchAtCapacity(
-		t, header.SectorSize, maxCap+uint64(header.SectorSize),
+		t, header.SectorSize, maxCap+uint64(conditionalBatchExtra(header.SectorSize)),
 	)
 	if coll.journal.FitsBatch(entries) {
 		t.Fatal("oversized ordinary kind-3 batch unexpectedly fits")
@@ -346,7 +352,7 @@ func TestAdaptiveConditionalJournalPrepareNeverGrowsAfterStaging(t *testing.T) {
 	}
 	// Construct a conditional batch larger than the 64 KiB initial capacity
 	// but well within MaxCapacity (2+ MiB).
-	entries := journalBatchAtCapacity(t, header.SectorSize, header.Capacity+uint64(header.SectorSize))
+	entries := journalBatchAtCapacity(t, header.SectorSize, header.Capacity+uint64(conditionalBatchExtra(header.SectorSize)))
 	plan, err := coll.journal.PrepareConditionalBatch(entries)
 	if err != nil {
 		t.Fatalf("PrepareConditionalBatch: %v", err)

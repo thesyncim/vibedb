@@ -284,7 +284,6 @@ func TestSyncJournalDefersOverflowCapacityUntilFirstLargeRecord(t *testing.T) {
 
 	header := collection.journal.Header()
 	wantMax := recoveryJournalCapacityBytesFor(
-		header.SectorSize,
 		options.MaxKeyBytes,
 		options.InlineValueBytes,
 		options.InlineValueBytes,
@@ -292,7 +291,6 @@ func TestSyncJournalDefersOverflowCapacityUntilFirstLargeRecord(t *testing.T) {
 	)
 	wantInitial := min(wantMax, storeio.RecoveryJournalAdaptiveInitialCapacityBytes)
 	eagerOverflow := recoveryJournalCapacityBytesFor(
-		header.SectorSize,
 		options.MaxKeyBytes,
 		options.InlineValueBytes,
 		options.MaxDocumentBytes,
@@ -845,9 +843,7 @@ func TestSyncJournalShrinksBackToNominalAfterCheckpoint(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	header := collection.journal.Header()
 	nominalMaxCapacity := recoveryJournalCapacityBytesFor(
-		header.SectorSize,
 		options.MaxKeyBytes,
 		options.InlineValueBytes,
 		options.InlineValueBytes,

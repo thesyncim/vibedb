@@ -63,11 +63,15 @@ func (s *recoveryRecordStream) countImageEntries(base int64, dst *RecoveryPositi
 		if b.decisions.raw != nil {
 			prefix := s.buffer[at-s.start:]
 			if binary.LittleEndian.Uint16(prefix[4:]) == RecoveryRecordKindConditionalBatch {
-				// Both headers fit in the first sector. Read windows and
-				// record offsets are sector aligned.
 				const need = RecoveryJournalRecordPrefixSize + RecoveryConditionalHeaderSize
-				if len(prefix) < need {
+				if n < need {
 					return 0, ErrJournalGap
+				}
+				if len(prefix) < need {
+					if err := s.fillFrom(at, need, base); err != nil {
+						return 0, err
+					}
+					prefix = s.buffer
 				}
 				conditional, ok := decodeRecoveryConditionalHeader(prefix[RecoveryJournalRecordPrefixSize:need])
 				rec := RecoveryRecord{Kind: RecoveryRecordKindConditionalBatch, Sequence: dst.Sequence + index, Generation: source + index + 1, Conditional: conditional}

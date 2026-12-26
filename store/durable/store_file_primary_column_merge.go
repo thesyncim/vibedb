@@ -260,7 +260,7 @@ func (o *primaryUnifiedOverlay) appendBucketSlotPreservingChanges(
 	if stripe == nil || stripe.Len() > storeio.CommonPrimaryLeafWideSlots || o.bucketMultiSlot(bucket) {
 		return dstChanges, dstReps, false, nil
 	}
-	var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+	var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 	n, err := o.latestBucketRecords(&indexes, bucket, generation)
 	if err != nil || n == 0 {
 		return dstChanges, dstReps, n == 0, err
@@ -306,7 +306,7 @@ func (o *primaryUnifiedOverlay) appendBucketSlotPreservingChanges(
 func (o *primaryUnifiedOverlay) appendBucketChanges(
 	dst []storeio.CompactPrimaryChange, bucket storeio.BucketID, generation uint64,
 ) ([]storeio.CompactPrimaryChange, error) {
-	var indexStack [storeio.CommonPrimaryLeafWideSlots]uint16
+	var indexStack [storeio.CommonPrimaryLeafWideSlots]uint32
 	indexes, err := o.appendLatestBucketRecords(indexStack[:0], bucket, generation)
 	if err != nil {
 		return dst, err

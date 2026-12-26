@@ -77,7 +77,7 @@ func (pin *SplitPin) Release() {
 	} else {
 		s.pin = nil
 		if v.reclaim {
-			closeFile = s.reclaim(s.ack.Load())
+			closeFile = s.reclaim(splitAck(s.ack.Load()))
 		}
 	}
 	s.mu.Unlock()

@@ -151,7 +151,7 @@ func TestLargeRowHeaderParity(t *testing.T) {
 			t.Fatal("scanner accepted", at)
 		}
 		var entries splitEntries
-		if entries.begin(raw, n, p.Generation+1, p.Sequence+1) && entries.consume(nil, make([]byte, imageBlock), raw[entries.start:entries.body], 0) == nil && entries.complete() {
+		if entries.begin(raw, n, p.Header.SectorSize, p.Generation+1, p.Sequence+1) && entries.consume(nil, make([]byte, imageBlock), raw[entries.start:entries.body], 0) == nil && entries.complete() {
 			t.Fatal("stream accepted", at)
 		}
 		raw[at] ^= 1

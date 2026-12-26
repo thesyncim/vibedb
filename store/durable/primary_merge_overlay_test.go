@@ -51,7 +51,7 @@ func TestPrimaryOverlayHotPathsZeroAllocs(t *testing.T) {
 		}
 		overlay.publish(p)
 	}
-	var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+	var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 	changes := make([]storeio.CompactPrimaryChange, 0, 16)
 	var used [4]uint64
 	used[0] = ^uint64(0)
@@ -97,7 +97,7 @@ func BenchmarkPrimaryOverlayLatestBucketSparse(b *testing.B) {
 		}
 		overlay.publish(p)
 	}
-	var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+	var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {

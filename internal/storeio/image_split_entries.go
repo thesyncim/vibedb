@@ -20,7 +20,7 @@ type splitEntries struct {
 	ordered          bool
 }
 
-func (e *splitEntries) begin(block []byte, n int, source, seq uint64) bool {
+func (e *splitEntries) begin(block []byte, n int, sector uint32, source, seq uint64) bool {
 	le := binary.LittleEndian
 	e.rec = RecoveryRecord{Kind: le.Uint16(block[4:]), Sequence: seq, Generation: source + 1}
 	e.left = le.Uint32(block[24:])
@@ -29,7 +29,7 @@ func (e *splitEntries) begin(block []byte, n int, source, seq uint64) bool {
 		return false
 	}
 	body := RecoveryJournalRecordPrefixSize + uint64(le.Uint32(block[28:]))
-	padded, ok := checkedRecoveryPadRaw(RecoveryJournalMinSectorSize, body+RecoveryJournalRecordTrailerSize)
+	padded, ok := checkedRecoveryPadRaw(sector, body+RecoveryJournalRecordTrailerSize)
 	if !ok || padded != n {
 		return false
 	}

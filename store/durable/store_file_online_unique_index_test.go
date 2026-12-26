@@ -257,7 +257,7 @@ func forceOnlineUniqueOverlayBaseSlotCollision(t *testing.T, c *Table) {
 		t.Fatalf("collision witness base key = (found=%v slotOK=%v)",
 			found, slotOK)
 	}
-	var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+	var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 	count, err := c.overlay().latestBucketRecords(
 		&indexes, route.Bucket, view.generation,
 	)

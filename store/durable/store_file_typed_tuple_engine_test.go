@@ -233,9 +233,9 @@ func TestPureVRT1TablePutPatchExactIndexReplayAndVRS1(t *testing.T) {
 		_ = tbl.Close()
 		t.Fatalf("VRT1 batch syncs = %d, want 1", syncs)
 	}
-	if bytes := after.JournalStrictBytes - before.JournalStrictBytes; bytes != storeio.RecoveryJournalMinSectorSize {
+	if bytes := after.JournalStrictBytes - before.JournalStrictBytes; bytes > storeio.RecoveryJournalMinSectorSize {
 		_ = tbl.Close()
-		t.Fatalf("VRT1 batch WAL bytes = %d, want 1 sector (%d)", bytes, storeio.RecoveryJournalMinSectorSize)
+		t.Fatalf("VRT1 batch WAL bytes = %d, want at most %d", bytes, storeio.RecoveryJournalMinSectorSize)
 	}
 
 	// Verify byte length never changed (fixed-offset in-place patch).

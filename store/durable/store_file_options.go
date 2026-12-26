@@ -1606,6 +1606,11 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 			primaryOverlayTargetBytes = 0
 		} else {
 			spare := resident - reservedWithoutArena
+			// The rows that wait may take a quarter of the memory. The pages
+			// that they go to need the rest.
+			primaryOverlayTargetBytes = min(
+				primaryOverlayTargetBytes, max(primaryUnifiedOverlaySmall, resident/4/uint64(o.PageSize)*uint64(o.PageSize)),
+			)
 			// Indexed stores share the cache between the exact-index fold and
 			// the buffered primary window. Giving the overlay every spare byte
 			// can leave fewer zones than even the fixed fold reservation and

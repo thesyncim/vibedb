@@ -881,7 +881,7 @@ func (b *onlineIndexBuild) scanBucket(
 		return onlineIndexBucket{}, errOnlineIndexWideBucket
 	}
 	overlay := c.overlay()
-	var overlayIndexes [storeio.CommonPrimaryLeafWideSlots]uint16
+	var overlayIndexes [storeio.CommonPrimaryLeafWideSlots]uint32
 	overlayCount, overlayErr := overlay.latestBucketRecords(
 		&overlayIndexes, route.Bucket, state.root.Generation,
 	)
