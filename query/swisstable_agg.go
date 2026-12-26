@@ -454,6 +454,18 @@ func (t *SwissInt64Agg) AddInt64(key, val int64) {
 		return
 	}
 	t.counts[idx]++
+	if len(t.valCounts) == t.cap {
+		if t.valCounts[idx] == 0 {
+			t.sums[idx] = val
+			if t.trackMM {
+				t.mins[idx] = val
+				t.maxs[idx] = val
+			}
+			t.valCounts[idx] = 1
+			return
+		}
+		t.valCounts[idx]++
+	}
 	t.sums[idx] += val
 	if t.trackMM {
 		if val < t.mins[idx] {
@@ -462,9 +474,6 @@ func (t *SwissInt64Agg) AddInt64(key, val int64) {
 		if val > t.maxs[idx] {
 			t.maxs[idx] = val
 		}
-	}
-	if len(t.valCounts) == t.cap {
-		t.valCounts[idx]++
 	}
 }
 
@@ -1064,6 +1073,18 @@ func (t *SwissBytesAgg) AddBytes(key []byte, val int64) error {
 		return err
 	}
 	t.counts[gid]++
+	if len(t.valCounts) == t.groups {
+		if t.valCounts[gid] == 0 {
+			t.sums[gid] = val
+			if t.trackMM {
+				t.mins[gid] = val
+				t.maxs[gid] = val
+			}
+			t.valCounts[gid] = 1
+			return nil
+		}
+		t.valCounts[gid]++
+	}
 	t.sums[gid] += val
 	if t.trackMM {
 		if val < t.mins[gid] {
@@ -1072,9 +1093,6 @@ func (t *SwissBytesAgg) AddBytes(key []byte, val int64) error {
 		if val > t.maxs[gid] {
 			t.maxs[gid] = val
 		}
-	}
-	if len(t.valCounts) == t.groups {
-		t.valCounts[gid]++
 	}
 	return nil
 }

@@ -83,16 +83,17 @@ type yannakakisHashSlot struct {
 // open-addressed hash set for sparse/wide key ranges. All backing slices are
 // pointer-free (noscan).
 type yannakakisKeySet struct {
-	dense     bool
-	minKey    int64
-	span      uint64
-	words     []uint64
-	touched   []uint32
-	fullDense bool
-	slots     []yannakakisHashSlot
-	curGen    uint32
-	mask      uint64
-	distinct  int
+	dense      bool
+	minKey     int64
+	span       uint64
+	words      []uint64
+	touched    []uint32
+	dirtyWords int
+	fullDense  bool
+	slots      []yannakakisHashSlot
+	curGen     uint32
+	mask       uint64
+	distinct   int
 }
 
 func (s *yannakakisKeySet) resetDense(minKey int64, span uint64) {
@@ -106,7 +107,11 @@ func (s *yannakakisKeySet) resetDense(minKey int64, span uint64) {
 	} else {
 		// Clear only words touched by the previous dense build when sparse.
 		if s.fullDense || len(s.touched) > nWords/2 {
-			clear(s.words[:nWords])
+			clearLen := max(nWords, s.dirtyWords)
+			if clearLen > len(s.words) {
+				clearLen = len(s.words)
+			}
+			clear(s.words[:clearLen])
 		} else {
 			for _, idx := range s.touched {
 				if int(idx) < len(s.words) {
@@ -116,6 +121,7 @@ func (s *yannakakisKeySet) resetDense(minKey int64, span uint64) {
 		}
 	}
 	s.touched = s.touched[:0]
+	s.dirtyWords = nWords
 	s.fullDense = false
 	s.dense = true
 	s.minKey = minKey
@@ -125,7 +131,11 @@ func (s *yannakakisKeySet) resetDense(minKey int64, span uint64) {
 
 func (s *yannakakisKeySet) clearDense() {
 	if s.fullDense {
-		clear(s.words)
+		clearLen := s.dirtyWords
+		if clearLen > len(s.words) {
+			clearLen = len(s.words)
+		}
+		clear(s.words[:clearLen])
 		s.fullDense = false
 	} else {
 		for _, idx := range s.touched {
@@ -135,6 +145,7 @@ func (s *yannakakisKeySet) clearDense() {
 		}
 	}
 	s.touched = s.touched[:0]
+	s.dirtyWords = 0
 }
 
 func (s *yannakakisKeySet) resetHash(expected int) {

@@ -385,7 +385,11 @@ func accumulateJoinRowAgg(st *columnarAggState, kind CompressedJoinAggKind, col 
 		v := col.F64[row]
 		switch kind {
 		case JoinOutputSum, JoinOutputAvg:
-			st.sumF64 += v
+			sum := st.sumF64 + v
+			if math.IsInf(sum, 0) && !math.IsInf(st.sumF64, 0) && !math.IsInf(v, 0) {
+				return false
+			}
+			st.sumF64 = sum
 			st.count++
 			return true
 		case JoinOutputMin, JoinOutputMax:
@@ -394,12 +398,8 @@ func accumulateJoinRowAgg(st *columnarAggState, kind CompressedJoinAggKind, col 
 				st.maxF64 = v
 				st.hasExtreme = true
 			} else {
-				if v < st.minF64 {
-					st.minF64 = v
-				}
-				if v > st.maxF64 {
-					st.maxF64 = v
-				}
+				st.minF64 = float64MinPG(st.minF64, v)
+				st.maxF64 = float64MaxPG(st.maxF64, v)
 			}
 			st.count++
 			return true
@@ -455,11 +455,7 @@ func hashJoinKeyVal(kv columnarGroupKeyVal, arena []byte) uint64 {
 	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
 		return columnbatch.CanonicalHash64Int64(kv.i64)
 	case columnbatch.TypeFloat64:
-		f := kv.f64
-		if f == 0 {
-			f = 0
-		}
-		return columnbatch.CanonicalHash64Int64(int64(math.Float64bits(f)))
+		return columnbatch.CanonicalHash64Int64(int64(uvecCanonicalFloat64Bits(kv.f64)))
 	case columnbatch.TypeBool:
 		if kv.bval {
 			return columnbatch.CanonicalHash64Int64(2)
@@ -513,10 +509,15 @@ func compareResultCells(a, b Cell, desc bool) int {
 				if bInt {
 					bf = float64(int64(b.word))
 				}
-				if af < bf {
+				switch {
+				case af < bf:
 					c = -1
-				} else if af > bf {
+				case af > bf:
 					c = 1
+				case math.IsNaN(af) && !math.IsNaN(bf):
+					c = 1
+				case !math.IsNaN(af) && math.IsNaN(bf):
+					c = -1
 				}
 			}
 		}
