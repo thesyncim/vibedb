@@ -18,12 +18,13 @@ import (
 //     for cache-aligned 4-vector register-unrolled FastScan NEON/POPCNT scoring.
 //   - Query SearchInto allocates zero heap bytes warm.
 const (
-	ivrMagic0  = 'I'
-	ivrMagic1  = 'V'
-	ivrMagic2  = 'R'
-	ivrMagic3  = '1'
-	ivrVersion = 1
-	ivrHdrLen  = 36 // magic(4)+ver(1)+metric(1)+rsv(2)+dim(4)+words(4)+kLists(4)+count(4)+seed(8)+crc(4)
+	ivrMagic0       = 'I'
+	ivrMagic1       = 'V'
+	ivrMagic2       = 'R'
+	ivrMagic3       = '1'
+	ivrVersion      = 1
+	ivrFlagHasDotXC = 1 << 0
+	ivrHdrLen       = 36 // magic(4)+ver(1)+metric(1)+flags(1)+rsv(1)+dim(4)+words(4)+kLists(4)+count(4)+seed(8)+crc(4)
 )
 
 // ErrIVFRaBitQCorrupt reports a truncated, invalid, or corrupt IVR1 buffer.
@@ -43,6 +44,7 @@ type IVFRaBitQ struct {
 	vecIDs      []uint32  // count (original vector IDs grouped by list)
 	codes       []uint64  // count * words (grouped sequentially by list)
 	meta        []float32 // count * 4: [factor, resNormSq, popcntF, rawNormOrDotXC]
+	dotXC       []float32 // count (populated for MetricCosine: <r_x, c_k>)
 
 	signs1 []float32
 	signs2 []float32
@@ -120,6 +122,10 @@ func BuildIVFRaBitQ(vecs []float32, n, dim, kLists, iters int, metric Metric, se
 	vecIDs := make([]uint32, n)
 	codes := make([]uint64, n*words)
 	meta := make([]float32, n*rabitqMetaFloats)
+	var dotXCArr []float32
+	if metric == MetricCosine {
+		dotXCArr = make([]float32, n)
+	}
 	cursor := make([]uint32, kLists)
 	copy(cursor, listOffsets[:kLists])
 	rot := make([]float32, dim)
@@ -151,6 +157,9 @@ func BuildIVFRaBitQ(vecs []float32, n, dim, kLists, iters int, metric Metric, se
 				m[3] = float32(dotXC)
 			} else {
 				m[3] = float32(math.Sqrt(rawNormSq))
+				if dotXCArr != nil {
+					dotXCArr[slot] = float32(dotXC)
+				}
 			}
 			continue
 		}
@@ -184,6 +193,9 @@ func BuildIVFRaBitQ(vecs []float32, n, dim, kLists, iters int, metric Metric, se
 			m[3] = float32(dotXC)
 		} else {
 			m[3] = float32(math.Sqrt(rawNormSq))
+			if dotXCArr != nil {
+				dotXCArr[slot] = float32(dotXC)
+			}
 		}
 	}
 
@@ -199,6 +211,7 @@ func BuildIVFRaBitQ(vecs []float32, n, dim, kLists, iters int, metric Metric, se
 		vecIDs:      vecIDs,
 		codes:       codes,
 		meta:        meta,
+		dotXC:       dotXCArr,
 		signs1:      signs1,
 		signs2:      signs2,
 	}, nil
@@ -359,10 +372,25 @@ func (idx *IVFRaBitQ) SearchInto(
 	probeIDs := scratch.probeIDs[:0]
 	probeD := scratch.probeD[:0]
 
-	// 1. Find top-nprobe closest coarse centroids.
+	// 1. Find top-nprobe closest non-empty coarse centroids.
 	worstP := float32(math.Inf(1))
 	for c := range idx.kLists {
-		d := L2SqF32(query, idx.centroids[c*idx.dim:(c+1)*idx.dim])
+		if idx.listOffsets[c+1] <= idx.listOffsets[c] {
+			continue
+		}
+		cent := idx.centroids[c*idx.dim : (c+1)*idx.dim]
+		var d float32
+		switch idx.metric {
+		case MetricCosine:
+			d = CosineF32(query, cent)
+		case MetricInnerProduct:
+			d = -DotF32(query, cent)
+		default:
+			d = L2SqF32(query, cent)
+		}
+		if d != d {
+			continue
+		}
 		if len(probeD) == nprobe && d >= worstP {
 			continue
 		}
@@ -454,16 +482,21 @@ func (idx *IVFRaBitQ) SearchInto(
 				candIDs, candD, worstC = insertTopK(candIDs, candD, candK, vecIDs[slot], d)
 			}
 		case MetricCosine:
+			dotXC := idx.dotXC
 			for ; slot+4 <= end; slot += 4 {
 				rabitqFastScan4Impl(codes[slot*words:(slot+4)*words], planes, words, &scratch.dot4Buf)
 				for j := range 4 {
 					s := slot + j
 					mOff := s * rabitqMetaFloats
 					estDot := meta[mOff] * (twoLo*meta[mOff+2] + twoDelta*float32(scratch.dot4Buf[j]) - bias)
+					var xc float32
+					if dotXC != nil {
+						xc = dotXC[s]
+					}
 					denom := meta[mOff+3] * qRawNorm
 					d := float32(1)
 					if denom > 0 {
-						d = 1.0 - (estDot+qDotC)/denom
+						d = 1.0 - (estDot+xc+qDotC)/denom
 					}
 					if len(candD) == candK && d >= worstC {
 						continue
@@ -475,10 +508,14 @@ func (idx *IVFRaBitQ) SearchInto(
 				dot4 := rabitqDot4Impl(codes[slot*words:(slot+1)*words], planes, words)
 				mOff := slot * rabitqMetaFloats
 				estDot := meta[mOff] * (twoLo*meta[mOff+2] + twoDelta*float32(dot4) - bias)
+				var xc float32
+				if dotXC != nil {
+					xc = dotXC[slot]
+				}
 				denom := meta[mOff+3] * qRawNorm
 				d := float32(1)
 				if denom > 0 {
-					d = 1.0 - (estDot+qDotC)/denom
+					d = 1.0 - (estDot+xc+qDotC)/denom
 				}
 				if len(candD) == candK && d >= worstC {
 					continue
@@ -664,6 +701,12 @@ func rabitqFastScan4Scalar(codes4, planes []uint64, words int, out *[4]uint32) {
 }
 
 func insertTopK(ids []uint32, dists []float32, k int, id uint32, d float32) ([]uint32, []float32, float32) {
+	if d != d || (len(dists) == k && d >= dists[k-1]) {
+		if len(dists) == k {
+			return ids, dists, dists[k-1]
+		}
+		return ids, dists, float32(math.Inf(1))
+	}
 	pos := len(dists)
 	for pos > 0 && d < dists[pos-1] {
 		pos--
@@ -684,7 +727,11 @@ func insertTopK(ids []uint32, dists []float32, k int, id uint32, d float32) ([]u
 
 // MarshalAppend serializes idx as a fail-closed, Castagnoli CRC32C-checked IVR1 frame.
 func (idx *IVFRaBitQ) MarshalAppend(dst []byte) []byte {
-	payloadLen := idx.kLists*idx.dim*4 + (idx.kLists+1)*4 + idx.count*4 + idx.count*idx.words*8 + idx.count*rabitqMetaFloats*4
+	var flags uint8
+	if len(idx.dotXC) > 0 {
+		flags = ivrFlagHasDotXC
+	}
+	payloadLen := idx.kLists*idx.dim*4 + (idx.kLists+1)*4 + idx.count*4 + idx.count*idx.words*8 + idx.count*rabitqMetaFloats*4 + len(idx.dotXC)*4
 	start := len(dst)
 	if cap(dst)-start < ivrHdrLen+payloadLen {
 		grown := make([]byte, start+ivrHdrLen+payloadLen)
@@ -700,7 +747,7 @@ func (idx *IVFRaBitQ) MarshalAppend(dst []byte) []byte {
 	hdr[3] = ivrMagic3
 	hdr[4] = ivrVersion
 	hdr[5] = byte(idx.metric)
-	hdr[6] = 0
+	hdr[6] = flags
 	hdr[7] = 0
 	binary.LittleEndian.PutUint32(hdr[8:12], uint32(idx.dim))
 	binary.LittleEndian.PutUint32(hdr[12:16], uint32(idx.words))
@@ -728,6 +775,10 @@ func (idx *IVFRaBitQ) MarshalAppend(dst []byte) []byte {
 		binary.LittleEndian.PutUint32(dst[pos:], math.Float32bits(m))
 		pos += 4
 	}
+	for _, v := range idx.dotXC {
+		binary.LittleEndian.PutUint32(dst[pos:], math.Float32bits(v))
+		pos += 4
+	}
 	binary.LittleEndian.PutUint32(hdr[32:36], crc32.Checksum(dst[start+ivrHdrLen:pos], rabitqCastagnoli))
 	return dst
 }
@@ -736,10 +787,11 @@ func (idx *IVFRaBitQ) MarshalAppend(dst []byte) []byte {
 func UnmarshalIVFRaBitQ(src []byte) (*IVFRaBitQ, error) {
 	if len(src) < ivrHdrLen ||
 		src[0] != ivrMagic0 || src[1] != ivrMagic1 || src[2] != ivrMagic2 || src[3] != ivrMagic3 ||
-		src[4] != ivrVersion || src[6] != 0 || src[7] != 0 {
+		src[4] != ivrVersion || (src[6]&^ivrFlagHasDotXC) != 0 || src[7] != 0 {
 		return nil, ErrIVFRaBitQCorrupt
 	}
 	metric := Metric(src[5])
+	hasDotXC := (src[6] & ivrFlagHasDotXC) != 0
 	dim := int(binary.LittleEndian.Uint32(src[8:12]))
 	words := int(binary.LittleEndian.Uint32(src[12:16]))
 	kLists := int(binary.LittleEndian.Uint32(src[16:20]))
@@ -749,7 +801,14 @@ func UnmarshalIVFRaBitQ(src []byte) (*IVFRaBitQ, error) {
 	if !metric.Valid() || dim <= 0 || dim > maxAllowedDim || words != (dim+63)/64 || kLists <= 0 || count < 0 || seed == 0 {
 		return nil, ErrIVFRaBitQCorrupt
 	}
-	payloadLen := uint64(kLists)*uint64(dim)*4 + uint64(kLists+1)*4 + uint64(count)*4 + uint64(count)*uint64(words)*8 + uint64(count)*rabitqMetaFloats*4
+	var dotXCLen uint64
+	if hasDotXC {
+		if metric != MetricCosine {
+			return nil, ErrIVFRaBitQCorrupt
+		}
+		dotXCLen = uint64(count) * 4
+	}
+	payloadLen := uint64(kLists)*uint64(dim)*4 + uint64(kLists+1)*4 + uint64(count)*4 + uint64(count)*uint64(words)*8 + uint64(count)*rabitqMetaFloats*4 + dotXCLen
 	if uint64(len(src)-ivrHdrLen) != payloadLen {
 		return nil, ErrIVFRaBitQCorrupt
 	}
@@ -759,7 +818,11 @@ func UnmarshalIVFRaBitQ(src []byte) (*IVFRaBitQ, error) {
 	pos := ivrHdrLen
 	centroids := make([]float32, kLists*dim)
 	for i := range centroids {
-		centroids[i] = math.Float32frombits(binary.LittleEndian.Uint32(src[pos:]))
+		v := math.Float32frombits(binary.LittleEndian.Uint32(src[pos:]))
+		if !isFiniteF32(v) {
+			return nil, ErrIVFRaBitQCorrupt
+		}
+		centroids[i] = v
 		pos += 4
 	}
 	listOffsets := make([]uint32, kLists+1)
@@ -773,13 +836,20 @@ func UnmarshalIVFRaBitQ(src []byte) (*IVFRaBitQ, error) {
 	if listOffsets[0] != 0 || int(listOffsets[kLists]) != count {
 		return nil, ErrIVFRaBitQCorrupt
 	}
+	seenIDs := make([]uint64, (uint64(count)+63)/64)
 	vecIDs := make([]uint32, count)
 	for i := range vecIDs {
-		vecIDs[i] = binary.LittleEndian.Uint32(src[pos:])
+		id := binary.LittleEndian.Uint32(src[pos:])
 		pos += 4
-		if int(vecIDs[i]) >= count {
+		if int(id) >= count {
 			return nil, ErrIVFRaBitQCorrupt
 		}
+		mask := uint64(1) << (id & 63)
+		if seenIDs[id>>6]&mask != 0 {
+			return nil, ErrIVFRaBitQCorrupt
+		}
+		seenIDs[id>>6] |= mask
+		vecIDs[i] = id
 	}
 	codes := make([]uint64, count*words)
 	for i := range codes {
@@ -788,8 +858,33 @@ func UnmarshalIVFRaBitQ(src []byte) (*IVFRaBitQ, error) {
 	}
 	meta := make([]float32, count*rabitqMetaFloats)
 	for i := range meta {
-		meta[i] = math.Float32frombits(binary.LittleEndian.Uint32(src[pos:]))
+		v := math.Float32frombits(binary.LittleEndian.Uint32(src[pos:]))
+		if !isFiniteF32(v) {
+			return nil, ErrIVFRaBitQCorrupt
+		}
+		meta[i] = v
 		pos += 4
+	}
+	for i := range count {
+		mOff := i * rabitqMetaFloats
+		if meta[mOff+1] < 0 || meta[mOff+2] < 0 {
+			return nil, ErrIVFRaBitQCorrupt
+		}
+		if metric == MetricCosine && meta[mOff+3] < 0 {
+			return nil, ErrIVFRaBitQCorrupt
+		}
+	}
+	var dotXC []float32
+	if hasDotXC {
+		dotXC = make([]float32, count)
+		for i := range dotXC {
+			v := math.Float32frombits(binary.LittleEndian.Uint32(src[pos:]))
+			if !isFiniteF32(v) {
+				return nil, ErrIVFRaBitQCorrupt
+			}
+			dotXC[i] = v
+			pos += 4
+		}
 	}
 	return &IVFRaBitQ{
 		dim:         dim,
@@ -803,6 +898,7 @@ func UnmarshalIVFRaBitQ(src []byte) (*IVFRaBitQ, error) {
 		vecIDs:      vecIDs,
 		codes:       codes,
 		meta:        meta,
+		dotXC:       dotXC,
 		signs1:      buildRaBitQSigns(dim, seed^0x517cc1b727220a95),
 		signs2:      buildRaBitQSigns(dim, seed^0x6c62272e07bb0142),
 	}, nil

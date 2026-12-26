@@ -303,7 +303,7 @@ func SealV2(path string, idx *Index, opts ...SealV2Option) error {
 
 		// 2. Tombstone bitmap (omitted when DeletedCount == 0).
 		if idx.deletedCount > 0 {
-			words := (nodeCount + 63) / 64
+			words := int((uint64(nodeCount) + 63) / 64)
 			sections = append(sections, storeio.SealedSectionInput{
 				ID:       vhnswSecDeleted,
 				ElemSize: 8,
@@ -764,7 +764,7 @@ func parseSealedHNSWContainer(container *storeio.SealedContainerV2, oc openV2Con
 			return nil, fmt.Errorf("%w: unexpected tombstone section when deletedCount=0", ErrCorruptFile)
 		}
 	} else {
-		words := uint64(nodeCount+63) / 64
+		words := (uint64(nodeCount) + 63) / 64
 		if !hasDelSec || delDesc.ElemSize != 8 || !storeio.SectionLenMatches(delRaw, words, 8) {
 			return nil, fmt.Errorf("%w: invalid tombstone section", ErrCorruptFile)
 		}
@@ -1375,15 +1375,20 @@ func (idx *SealedIndexV2) runSearchCore(
 
 	rerankK := k
 	if rerankF32 {
-		rerankK = k * idx.cfg.RerankFactor
-		if rerankK < k {
-			rerankK = k
+		if k > math.MaxInt/idx.cfg.RerankFactor {
+			rerankK = math.MaxInt
+		} else {
+			rerankK = k * idx.cfg.RerankFactor
 		}
 		if ef < rerankK {
 			ef = rerankK
 		}
 	} else if rerankAsymSQ8 {
-		rerankK = k * 3
+		if k > math.MaxInt/3 {
+			rerankK = math.MaxInt
+		} else {
+			rerankK = k * 3
+		}
 		if rerankK < 24 {
 			rerankK = 24
 		}
@@ -1391,7 +1396,11 @@ func (idx *SealedIndexV2) runSearchCore(
 			ef = rerankK
 		}
 	} else if rerankAsymSQ4Cand {
-		rerankK = k * 4
+		if k > math.MaxInt/4 {
+			rerankK = math.MaxInt
+		} else {
+			rerankK = k * 4
+		}
 		if rerankK < 32 {
 			rerankK = 32
 		}
@@ -1701,7 +1710,17 @@ func (idx *SealedIndexV2) ScoreExactOrdinalsBatchWithScratch(
 		}
 		sumQ = float32(s64)
 	}
+	idx.scoreExactOrdinalsBatchPinned(qf, sumQ, ordinals, outDists, outFound)
+	return nil
+}
 
+func (idx *SealedIndexV2) scoreExactOrdinalsBatchPinned(
+	qf []float32,
+	sumQ float32,
+	ordinals []uint32,
+	outDists []float32,
+	outFound []bool,
+) {
 	count := uint32(idx.store.count)
 	hasDeleted := idx.deletedCount > 0
 	deleted := idx.deleted
@@ -1722,7 +1741,6 @@ func (idx *SealedIndexV2) ScoreExactOrdinalsBatchWithScratch(
 		}
 		outDists[i] = idx.store.finalizeDistance(raw)
 	}
-	return nil
 }
 
 // ScoreExactBatchWithScratch provides external-ID batch scoring parity with

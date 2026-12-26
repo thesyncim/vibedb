@@ -263,6 +263,9 @@ func (idx *IVFRaBitQEx) selectProbes(query []float32, nprobe int, scratch *IVFRa
 		default:
 			d = -DotF32(query, cent)
 		}
+		if d != d {
+			continue
+		}
 		if len(probeD) == nprobe && d >= worst {
 			continue
 		}
@@ -388,6 +391,9 @@ func (idx *IVFRaBitQEx) SearchInto(
 					}
 				default:
 					d = -(estDot + dotRC[slot] + dotCQ)
+				}
+				if d != d {
+					continue
 				}
 				if len(dst) == k && d >= worst {
 					continue

@@ -13,13 +13,14 @@ import (
 // falling back to hardware POPCNT scalar when AVX2 is unavailable or words < 4.
 // Matches rabitqDot4Scalar bit-for-bit.
 func rabitqDot4Impl(code, planes []uint64, words int) uint32 {
-	if !hasAVX2RaBitQ || words < 4 {
+	if !hasAVX2RaBitQ || words < 4 || len(code) < words || len(planes) < 4*words {
 		return rabitqDot4Scalar(code, planes, words)
 	}
-	p0 := planes[0:words]
-	p1 := planes[words : 2*words]
-	p2 := planes[2*words : 3*words]
-	p3 := planes[3*words : 4*words]
+	code = code[:words:words]
+	p0 := planes[0:words:words]
+	p1 := planes[words : 2*words : 2*words]
+	p2 := planes[2*words : 3*words : 3*words]
+	p3 := planes[3*words : 4*words : 4*words]
 
 	var zero archsimd.Uint8x32
 	lut := archsimd.LoadUint8x32Array(&rabitqPopLUT16Bytes)

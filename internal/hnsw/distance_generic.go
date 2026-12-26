@@ -123,6 +123,10 @@ func l2SqSQ4Nodes(a, b []byte, dim int, minA, scaleA, minB, scaleB float32) floa
 	return l2SqSQ4NodesImpl(a, b, dim, minA, scaleA, minB, scaleB)
 }
 
+func isFiniteF64(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
 func finalizeCosineF32(dot, na, nb float64) float32 {
 	denom := math.Sqrt(na * nb)
 	if denom == 0 {

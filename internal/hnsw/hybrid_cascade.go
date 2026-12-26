@@ -115,23 +115,28 @@ func (h *HybridCascade) TotalBytes() int {
 // BuildHybridCascade constructs an immutable HVQ1 index from row-major float32
 // vectors (len(vectors) == count*dim) and corresponding IDs (len(ids) == count).
 func BuildHybridCascade(ids []uint32, vectors []float32, dim int) (*HybridCascade, error) {
-	if dim <= 0 || len(ids) == 0 || len(vectors) != len(ids)*dim {
+	if dim <= 0 || dim > maxAllowedDim || len(ids) == 0 || len(vectors) != len(ids)*dim {
 		return nil, ErrInvalidHybridInput
 	}
 	count := len(ids)
 	binWords := (dim + 63) / 64
 	q4Bytes := (dim + 1) / 2
 
-	centroid := make([]float32, dim)
-	invCount := 1.0 / float32(count)
+	centroid64 := make([]float64, dim)
+	invCount := 1.0 / float64(count)
 	for i := range count {
 		v := vectors[i*dim : (i+1)*dim]
 		for d := range dim {
-			centroid[d] += v[d]
+			centroid64[d] += float64(v[d])
 		}
 	}
+	centroid := make([]float32, dim)
 	for d := range dim {
-		centroid[d] *= invCount
+		c := float32(centroid64[d] * invCount)
+		if !isFiniteF32(c) {
+			return nil, ErrInvalidHybridInput
+		}
+		centroid[d] = c
 	}
 
 	outIDs := make([]uint32, count)
@@ -147,10 +152,13 @@ func BuildHybridCascade(ids []uint32, vectors []float32, dim int) (*HybridCascad
 		bDst := codes1[i*binWords : (i+1)*binWords]
 		qDst := codes4[i*q4Bytes : (i+1)*q4Bytes]
 
-		lo := float32(math.MaxFloat32)
-		hi := float32(-math.MaxFloat32)
+		lo := math.Inf(1)
+		hi := math.Inf(-1)
 		for d := range dim {
-			r := v[d] - centroid[d]
+			r := float64(v[d]) - float64(centroid[d])
+			if math.IsNaN(r) || math.IsInf(r, 0) {
+				return nil, ErrInvalidHybridInput
+			}
 			if r >= 0 {
 				bDst[d>>6] |= uint64(1) << uint(d&63)
 			}
@@ -161,32 +169,58 @@ func BuildHybridCascade(ids []uint32, vectors []float32, dim int) (*HybridCascad
 				hi = r
 			}
 		}
-		minArr[i] = lo
+		loF := float32(lo)
+		if !isFiniteF32(loF) {
+			return nil, ErrInvalidHybridInput
+		}
+		minArr[i] = loF
 		rng := hi - lo
 		if rng <= 0 {
 			scaleArr[i] = 0
+			var normSq float64
+			for d := range dim {
+				xh := float64(centroid[d]) + lo
+				normSq += xh * xh
+			}
+			if normSq > 0 {
+				in := float32(1.0 / math.Sqrt(normSq))
+				if !isFiniteF32(in) || in <= 0 {
+					in = 1.0
+				}
+				invNormArr[i] = in
+			} else {
+				invNormArr[i] = 1.0
+			}
 			continue
 		}
-		sc := rng / 15.0
-		invSc := 15.0 / rng
+		sc64 := rng / 15.0
+		sc := float32(sc64)
+		invSc := float32(15.0 / rng)
+		if !isFiniteF32(sc) || sc < 0 || !isFiniteF32(invSc) {
+			return nil, ErrInvalidHybridInput
+		}
 		scaleArr[i] = sc
 		var normSq float64
 		for d := 0; d < dim; d += 2 {
 			r0 := v[d] - centroid[d]
-			q0 := quantize4(r0, lo, invSc)
-			xh0 := float64(centroid[d] + lo + sc*float32(q0))
+			q0 := quantize4(r0, loF, invSc)
+			xh0 := float64(centroid[d]) + lo + sc64*float64(q0)
 			normSq += xh0 * xh0
 			var q1 uint8
 			if d+1 < dim {
 				r1 := v[d+1] - centroid[d+1]
-				q1 = quantize4(r1, lo, invSc)
-				xh1 := float64(centroid[d+1] + lo + sc*float32(q1))
+				q1 = quantize4(r1, loF, invSc)
+				xh1 := float64(centroid[d+1]) + lo + sc64*float64(q1)
 				normSq += xh1 * xh1
 			}
 			qDst[d>>1] = q0 | (q1 << 4)
 		}
 		if normSq > 0 {
-			invNormArr[i] = float32(1.0 / math.Sqrt(normSq))
+			in := float32(1.0 / math.Sqrt(normSq))
+			if !isFiniteF32(in) || in <= 0 {
+				in = 1.0
+			}
+			invNormArr[i] = in
 		} else {
 			invNormArr[i] = 1.0
 		}
@@ -308,9 +342,9 @@ func (h *HybridCascade) runStage1(
 	if oversample <= 0 {
 		oversample = 16
 	}
-	capR := k * oversample
-	if capR > h.count || capR < k {
-		capR = h.count
+	capR := h.count
+	if oversample <= h.count/k {
+		capR = k * oversample
 	}
 	sc.Ensure(h.dim, capR, k)
 
@@ -511,6 +545,9 @@ func pushTopRCandidate(h []coarseCandidate, capR int, idx, dist uint32) []coarse
 }
 
 func insertHybridTopK(top []HybridResult, k int, cand HybridResult) []HybridResult {
+	if cand.Score != cand.Score {
+		return top
+	}
 	if len(top) == k && cand.Score <= top[k-1].Score {
 		return top
 	}
@@ -597,7 +634,7 @@ func OpenHybridCascade(src []byte) (*HybridCascade, error) {
 	if binary.LittleEndian.Uint32(src[24:28]) != 0 || binary.LittleEndian.Uint32(src[28:32]) != 0 {
 		return nil, ErrCorruptHybridCascade
 	}
-	if dim == 0 || count == 0 || binWords != (dim+63)/64 || q4Bytes != (dim+1)/2 {
+	if dim == 0 || dim > uint64(maxAllowedDim) || count == 0 || binWords != (dim+63)/64 || q4Bytes != (dim+1)/2 {
 		return nil, ErrCorruptHybridCascade
 	}
 	need := uint64(hvqHeaderLen) + dim*4 + count*4 + count*binWords*8 + count*q4Bytes + count*hvqScaleBytes + hvqTrailerLen

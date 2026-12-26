@@ -165,6 +165,9 @@ func cosineF32AVX2(a, b []float32) float32 {
 		nb += bv * bv
 	}
 	archsimd.ClearAVXUpperBits()
+	if na == 0 || nb == 0 || !isFiniteF64(dot) || !isFiniteF64(na) || !isFiniteF64(nb) {
+		return cosineF32Scalar(a, b)
+	}
 	return finalizeCosineF32(dot, na, nb)
 }
 

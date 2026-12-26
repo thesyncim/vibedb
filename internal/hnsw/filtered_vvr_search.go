@@ -78,6 +78,9 @@ func (v *VamanaRaBitQ) exactBitsetScanInto(
 		stats.CandidatesScored += len(batchIDs)
 		for i, id := range batchIDs {
 			d := batchDists[i]
+			if d != d {
+				continue
+			}
 			if len(beam) == k && d >= beam[k-1].dist {
 				continue
 			}

@@ -59,11 +59,11 @@ func collectWindowCandsNEON(scores []float32, cutoff float32, dst []windowCand) 
 		v1 := archsimd.LoadFloat32x4Array((*[4]float32)(ps[4:8]))
 		v2 := archsimd.LoadFloat32x4Array((*[4]float32)(ps[8:12]))
 		v3 := archsimd.LoadFloat32x4Array((*[4]float32)(ps[12:16]))
-		m01 := v0.Max(v1)
-		m23 := v2.Max(v3)
-		m := m01.Max(m23).ReduceMax()
-		if m > 0 {
-			if m > cutoff {
+		allZero := v0.Equal(zero).And(v1.Equal(zero)).And(v2.Equal(zero).And(v3.Equal(zero))).ToInt32x4().ReduceMax() != 0
+		if !allZero {
+			m01 := v0.Max(v1)
+			m23 := v2.Max(v3)
+			if m01.Max(m23).ReduceMax() > cutoff {
 				if m01.ReduceMax() > cutoff {
 					if v0.ReduceMax() > cutoff {
 						for k := 0; k < 4; k++ {

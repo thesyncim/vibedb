@@ -834,6 +834,21 @@ func (idx *SealedIndexV2) exactScanFilterSet(
 	distsBuf := s.exactDists[:batchCap]
 	foundBuf := s.exactFound[:batchCap]
 
+	qf := query
+	if idx.cfg.Metric == MetricCosine {
+		s.ensureQueryBuffers(idx.dim, idx.cfg.Quantization)
+		normalizeL2Into(query, s.queryF32[:idx.dim])
+		qf = s.queryF32[:idx.dim]
+	}
+	var sumQ float32
+	if !idx.store.keepF32 && idx.cfg.Metric != MetricL2 {
+		var s64 float64
+		for _, v := range qf {
+			s64 += float64(v)
+		}
+		sumQ = float32(s64)
+	}
+
 	cur := uint32(0)
 	for cur < count {
 		n := 0
@@ -856,9 +871,7 @@ func (idx *SealedIndexV2) exactScanFilterSet(
 		if n == 0 {
 			break
 		}
-		if err := idx.ScoreExactOrdinalsBatchWithScratch(query, ordsBuf[:n], s, distsBuf[:n], foundBuf[:n]); err != nil {
-			return 0, err
-		}
+		idx.scoreExactOrdinalsBatchPinned(qf, sumQ, ordsBuf[:n], distsBuf[:n], foundBuf[:n])
 		for i := 0; i < n; i++ {
 			if !foundBuf[i] {
 				continue

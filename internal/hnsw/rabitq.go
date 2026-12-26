@@ -459,6 +459,9 @@ func (s *RaBitQStore) TopKInto(q *RaBitQQuery, k int, dstIDs []int, dstDists []f
 	worst := float32(math.Inf(1))
 	for id := range s.count {
 		d := s.Distance(q, id)
+		if d != d {
+			continue
+		}
 		if len(dstDists) == k && d >= worst {
 			continue
 		}

@@ -64,8 +64,7 @@ func collectWindowCandsAVX2(scores []float32, cutoff float32, dst []windowCand) 
 		ps := (*[16]float32)(scores[i : i+16])
 		v0 := archsimd.LoadFloat32x8Array((*[8]float32)(ps[0:8]))
 		v1 := archsimd.LoadFloat32x8Array((*[8]float32)(ps[8:16]))
-		nz := v0.Greater(zero).ToBits() | v1.Greater(zero).ToBits()
-		if nz != 0 {
+		if (v0.Equal(zero).ToBits() & v1.Equal(zero).ToBits()) != 0xff {
 			hit := v0.Greater(vCut).ToBits() | v1.Greater(vCut).ToBits()
 			if hit != 0 {
 				for k := i; k < i+16; k++ {

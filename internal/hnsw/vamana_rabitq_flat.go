@@ -429,6 +429,9 @@ func BuildVamanaRaBitQ(cfg VamanaRaBitQConfig, vecs []float32) (*VamanaRaBitQ, e
 				if vID != pID {
 					candPool = append(candPool, vvr1Cand{id: vID, dist: d})
 				}
+				if d != d {
+					continue
+				}
 				if len(beam) == ef && d >= beam[ef-1].dist {
 					continue
 				}
@@ -951,6 +954,9 @@ func (v *VamanaRaBitQ) beamSearchFastScan(query []float32, ef int, sc *VamanaRaB
 
 		for i, nid := range nbrIDs {
 			d := nbrDists[i]
+			if d != d {
+				continue
+			}
 			if len(beam) == ef && d >= beam[ef-1].dist {
 				continue
 			}

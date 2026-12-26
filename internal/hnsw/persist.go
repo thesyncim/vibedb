@@ -218,7 +218,7 @@ func (idx *Index) writeBodyLocked(w io.Writer) error {
 	}
 
 	// Section 2: tombstones (DeletedCount uint32 + ceil(NodeCount/64) uint64 words).
-	words := (nodeCount + 63) / 64
+	words := int((uint64(nodeCount) + 63) / 64)
 	if err := ensureRoom(4); err != nil {
 		return err
 	}
@@ -467,8 +467,8 @@ func ReadFrom(r io.Reader) (*Index, error) {
 	efC := binary.LittleEndian.Uint32(hdr[32:36])
 	efS := binary.LittleEndian.Uint32(hdr[36:40])
 	rerankFactor := binary.LittleEndian.Uint32(hdr[40:44])
-	if efC < mVal || efS < 1 {
-		return nil, fmt.Errorf("%w: invalid efConstruction=%d efSearch=%d", ErrCorruptFile, efC, efS)
+	if efC < mVal || efC > maxAllowedEf || efS < 1 || efS > maxAllowedEf || rerankFactor > maxAllowedRerankFactor {
+		return nil, fmt.Errorf("%w: invalid efConstruction=%d efSearch=%d rerankFactor=%d", ErrCorruptFile, efC, efS, rerankFactor)
 	}
 
 	nodeCountU32 := binary.LittleEndian.Uint32(hdr[44:48])
@@ -599,7 +599,7 @@ func readBody(r bodyReader, cfg Config, nodeCount int, entryPoint, maxLevel int3
 	if deletedCount < 0 || deletedCount > nodeCount {
 		return nil, fmt.Errorf("%w: deletedCount %d out of range [0, %d]", ErrCorruptFile, deletedCount, nodeCount)
 	}
-	words := (nodeCount + 63) / 64
+	words := int((uint64(nodeCount) + 63) / 64)
 	deleted := make([]uint64, words)
 	actualDeleted := 0
 	for i := 0; i < words; {
@@ -819,6 +819,11 @@ func readBody(r bodyReader, cfg Config, nodeCount int, entryPoint, maxLevel int3
 		if len(sq8) > 0 {
 			if _, err := io.ReadFull(r, sq8); err != nil {
 				return nil, fmt.Errorf("%w: truncated SQ8 vector payload: %v", ErrCorruptFile, err)
+			}
+			for i, b := range sq8 {
+				if int8(b) == -128 {
+					return nil, fmt.Errorf("%w: out-of-range SQ8 code -128 at byte %d", ErrCorruptFile, i)
+				}
 			}
 		}
 	}
@@ -1097,7 +1102,7 @@ func (l *lz4ChunkReader) fill() error {
 		return nil
 	}
 	maxComp := lz4.CompressBlockBound(int(rawLen))
-	if int(compLen) > maxComp {
+	if uint64(compLen) > uint64(maxComp) {
 		return fmt.Errorf("%w: LZ4 chunk compLen %d exceeds bound %d", ErrCorruptFile, compLen, maxComp)
 	}
 	if cap(l.comp) < int(compLen) {

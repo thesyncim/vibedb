@@ -27,6 +27,9 @@ func rabitqExDistFromScore(metric Metric, meta []float32, id int, rawScore uint3
 }
 
 func rabitqExTopKInsert(k int, id int, d float32, worst *float32, dstIDs []int, dstDists []float32) ([]int, []float32) {
+	if d != d {
+		return dstIDs, dstDists
+	}
 	if len(dstDists) == k && d >= *worst {
 		return dstIDs, dstDists
 	}

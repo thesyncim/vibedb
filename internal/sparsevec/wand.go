@@ -895,7 +895,7 @@ func searchCursorsInto(
 	}
 
 	alpha := opts.PruningFactor
-	if alpha <= 0 || alpha > 1.0 {
+	if !(alpha > 0 && alpha <= 1.0) {
 		alpha = 1.0
 	}
 
@@ -1075,6 +1075,9 @@ func searchCursorsInto(
 						}
 					}
 					*(*[16]float32)(chunk) = [16]float32{}
+				} else if m != 0 || m != m {
+					base := cIdx << 4
+					*(*[16]float32)(scores[base : base+16 : base+16]) = [16]float32{}
 				}
 			}
 			for i := numChunks << 4; i < winLen; i++ {
@@ -1126,6 +1129,9 @@ func searchCursorsInto(
 			}
 
 			essCutoff := pruneThresh - winNonEssMax
+			if essCutoff != essCutoff {
+				essCutoff = 0
+			}
 			cands := collectCandsImpl(scores, essCutoff, scratch.cands[:0])
 			scratch.cands = cands
 
@@ -1260,7 +1266,7 @@ func searchExactSignedCursors(docIDs []uint64, deleted []uint64, hasDeleted bool
 }
 
 func computePruneThresh(heapRoot float32, alpha float32) float32 {
-	if heapRoot <= 0 {
+	if heapRoot <= 0 || heapRoot != heapRoot {
 		return 0
 	}
 	if alpha >= 1.0 {
@@ -1268,11 +1274,23 @@ func computePruneThresh(heapRoot float32, alpha float32) float32 {
 		// skipping any true top-K hit or boundary tie.
 		return heapRoot * (1.0 - 1e-5)
 	}
-	return heapRoot / alpha
+	res := heapRoot / alpha
+	if math.IsInf(float64(res), 1) {
+		return math.MaxFloat32
+	}
+	return res
 }
 
 // betterHit orders hits best-first: higher Score wins, ties broken by smaller DocID.
 func betterHit(a, b Hit) bool {
+	aNaN := a.Score != a.Score
+	bNaN := b.Score != b.Score
+	if aNaN || bNaN {
+		if aNaN != bNaN {
+			return !aNaN
+		}
+		return a.DocID < b.DocID
+	}
 	if a.Score != b.Score {
 		return a.Score > b.Score
 	}
@@ -1281,6 +1299,14 @@ func betterHit(a, b Hit) bool {
 
 // worseHit orders hits worst-first for the bounded min-heap root.
 func worseHit(a, b Hit) bool {
+	aNaN := a.Score != a.Score
+	bNaN := b.Score != b.Score
+	if aNaN || bNaN {
+		if aNaN != bNaN {
+			return aNaN
+		}
+		return a.DocID > b.DocID
+	}
 	if a.Score != b.Score {
 		return a.Score < b.Score
 	}
