@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/exchange"
 	"github.com/thesyncim/vibedb/internal/netpoll"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -275,6 +276,11 @@ type idleShardConn struct {
 // Client is a thin shard client: one synchronous request/response round-trip
 // per call over a bounded pool of persistent shard connections. It retains no
 // authoritative or transactional state and is safe for concurrent use.
+type idleAddrPool struct {
+	addr  string
+	conns []idleShardConn
+}
+
 type Client struct {
 	dial        DialFunc
 	idleTimeout time.Duration
@@ -283,7 +289,8 @@ type Client struct {
 	now         func() time.Time
 
 	mu        sync.Mutex
-	idle      map[string][]idleShardConn
+	idleIdx   bytemap.Table[uint32]
+	idle      []idleAddrPool
 	freeLists [][]idleShardConn
 	nidle     int
 	closed    bool
@@ -332,7 +339,6 @@ func NewClientWithOptions(dial DialFunc, opts ClientOptions) *Client {
 		maxIdle:     opts.MaxIdleConnections,
 		maxPerAddr:  opts.MaxIdleConnectionsPerEndpoint,
 		now:         time.Now,
-		idle:        make(map[string][]idleShardConn),
 	}
 }
 
@@ -463,6 +469,18 @@ func roundTripKeepsStream(err error) bool {
 	return errors.As(err, &shardErr)
 }
 
+func (c *Client) removeIdlePoolLocked(idx uint32, address string) {
+	c.idleIdx.DeleteString(address)
+	last := len(c.idle) - 1
+	if int(idx) != last {
+		moved := c.idle[last]
+		c.idle[idx] = moved
+		c.idleIdx.PutString(moved.addr, idx)
+	}
+	c.idle[last] = idleAddrPool{}
+	c.idle = c.idle[:last]
+}
+
 // take removes one connection from address's idle stack. Expired connections
 // are closed outside the mutex and the search continues. A zero bundle with
 // a nil error tells Do to dial.
@@ -473,11 +491,12 @@ func (c *Client) take(address string) (idleShardConn, error) {
 			c.mu.Unlock()
 			return idleShardConn{}, ErrClientClosed
 		}
-		list := c.idle[address]
-		if len(list) == 0 {
+		idx, ok := c.idleIdx.GetString(address)
+		if !ok || len(c.idle[idx].conns) == 0 {
 			c.mu.Unlock()
 			return idleShardConn{}, nil
 		}
+		list := c.idle[idx].conns
 		last := len(list) - 1
 		idle := list[last]
 		list[last] = idleShardConn{}
@@ -487,9 +506,9 @@ func (c *Client) take(address string) (idleShardConn, error) {
 			if cap(list) > 0 && len(c.freeLists) < min(c.maxIdle, maxClientFreeLists) {
 				c.freeLists = append(c.freeLists, list[:0])
 			}
-			delete(c.idle, address)
+			c.removeIdlePoolLocked(idx, address)
 		} else {
-			c.idle[address] = list
+			c.idle[idx].conns = list
 		}
 		timeout := c.idleTimeout
 		now := c.now
@@ -516,19 +535,25 @@ func (c *Client) put(address string, conn net.Conn, enc shardservice.FrameEncode
 		return
 	}
 	var evicted net.Conn
-	if len(c.idle[address]) >= c.maxPerAddr {
-		evicted = c.removeOldestAtLocked(address)
+	if idx, ok := c.idleIdx.GetString(address); ok && len(c.idle[idx].conns) >= c.maxPerAddr {
+		evicted = c.removeOldestAtLocked(idx, address)
 	} else if c.nidle >= c.maxIdle {
 		evicted = c.removeOldestLocked()
 	}
-	list := c.idle[address]
-	if list == nil && len(c.freeLists) > 0 {
-		n := len(c.freeLists) - 1
-		list = c.freeLists[n][:0]
-		c.freeLists[n] = nil
-		c.freeLists = c.freeLists[:n]
+	idx, ok := c.idleIdx.GetString(address)
+	if !ok {
+		idx = uint32(len(c.idle))
+		c.idleIdx.PutString(address, idx)
+		var list []idleShardConn
+		if len(c.freeLists) > 0 {
+			n := len(c.freeLists) - 1
+			list = c.freeLists[n][:0]
+			c.freeLists[n] = nil
+			c.freeLists = c.freeLists[:n]
+		}
+		c.idle = append(c.idle, idleAddrPool{addr: address, conns: list})
 	}
-	c.idle[address] = append(list, idleShardConn{
+	c.idle[idx].conns = append(c.idle[idx].conns, idleShardConn{
 		conn:       conn,
 		returnedAt: c.now(),
 		enc:        enc,
@@ -542,8 +567,8 @@ func (c *Client) put(address string, conn net.Conn, enc shardservice.FrameEncode
 
 // removeOldestAtLocked removes address's oldest idle connection. Each address
 // list is append-ordered by return time and borrowed newest-first.
-func (c *Client) removeOldestAtLocked(address string) net.Conn {
-	list := c.idle[address]
+func (c *Client) removeOldestAtLocked(idx uint32, address string) net.Conn {
+	list := c.idle[idx].conns
 	if len(list) == 0 {
 		return nil
 	}
@@ -553,11 +578,11 @@ func (c *Client) removeOldestAtLocked(address string) net.Conn {
 		if cap(list) > 0 && len(c.freeLists) < min(c.maxIdle, maxClientFreeLists) {
 			c.freeLists = append(c.freeLists, list[:0])
 		}
-		delete(c.idle, address)
+		c.removeIdlePoolLocked(idx, address)
 	} else {
 		copy(list, list[1:])
 		list[len(list)-1] = idleShardConn{}
-		c.idle[address] = list[:len(list)-1]
+		c.idle[idx].conns = list[:len(list)-1]
 	}
 	c.nidle--
 	return oldest
@@ -567,16 +592,19 @@ func (c *Client) removeOldestAtLocked(address string) net.Conn {
 // bounded by maxIdle and runs only when the total pool is already full.
 func (c *Client) removeOldestLocked() net.Conn {
 	var (
+		oldestIdx     uint32
 		oldestAddress string
 		oldestTime    time.Time
 		found         bool
 	)
-	for address, list := range c.idle {
+	for i := range c.idle {
+		list := c.idle[i].conns
 		if len(list) == 0 {
 			continue
 		}
 		if !found || list[0].returnedAt.Before(oldestTime) {
-			oldestAddress = address
+			oldestIdx = uint32(i)
+			oldestAddress = c.idle[i].addr
 			oldestTime = list[0].returnedAt
 			found = true
 		}
@@ -584,7 +612,7 @@ func (c *Client) removeOldestLocked() net.Conn {
 	if !found {
 		return nil
 	}
-	return c.removeOldestAtLocked(oldestAddress)
+	return c.removeOldestAtLocked(oldestIdx, oldestAddress)
 }
 
 // Close permanently closes the client and every idle connection. Connections
@@ -599,12 +627,14 @@ func (c *Client) Close() error {
 	}
 	c.closed = true
 	conns := make([]net.Conn, 0, c.nidle)
-	for address, list := range c.idle {
-		for _, idle := range list {
+	for i := range c.idle {
+		for _, idle := range c.idle[i].conns {
 			conns = append(conns, idle.conn)
 		}
-		delete(c.idle, address)
 	}
+	clear(c.idle)
+	c.idle = nil
+	_ = c.idleIdx.Close()
 	c.nidle = 0
 	clear(c.freeLists)
 	c.freeLists = nil

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -308,26 +309,36 @@ func (b *bucketSet) scopes() []distributedtxn.IntentScope {
 // refusalSample keeps one write per table and per global index, enough to
 // name the relation a data refusal came from.
 type refusalSample struct {
-	seen    map[string]struct{}
+	seen    bytemap.Set
 	intents []distributedtxn.WriteIntent
 }
 
 func (r *refusalSample) add(w distributedtxn.WriteIntent) {
-	var name string
 	if base, index, _, ok := DecodeDistributedGlobalIndexKey(w.Key); ok {
-		name = base + "\x00" + index
+		var stack [128]byte
+		need := len(base) + 1 + len(index)
+		var key []byte
+		if need <= len(stack) {
+			n := copy(stack[:], base)
+			stack[n] = 0
+			copy(stack[n+1:], index)
+			key = stack[:need]
+		} else {
+			key = make([]byte, need)
+			n := copy(key, base)
+			key[n] = 0
+			copy(key[n+1:], index)
+		}
+		if !r.seen.Add(key) {
+			return
+		}
 	} else if table, _, ok := DecodeDistributedKey(w.Key); ok {
-		name = table
+		if !r.seen.AddString(table) {
+			return
+		}
 	} else {
 		return
 	}
-	if _, ok := r.seen[name]; ok {
-		return
-	}
-	if r.seen == nil {
-		r.seen = make(map[string]struct{})
-	}
-	r.seen[name] = struct{}{}
 	r.intents = append(r.intents, distributedtxn.WriteIntent{Op: w.Op, Key: bytes.Clone(w.Key)})
 }
 

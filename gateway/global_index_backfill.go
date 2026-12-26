@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -251,9 +252,9 @@ func buildBackfillGroups(
 	groups := make([]backfillIndexGroup, 0, min(len(rows), 8))
 	byTarget := make(map[distribution.Target]int, cap(groups))
 	unique := program.metadata.Flags&IndexUnique != 0
-	var seenUnique map[string][]byte
+	var seenUnique bytemap.Table[uint32]
 	if unique {
-		seenUnique = make(map[string][]byte, len(rows))
+		seenUnique.Reserve(len(rows))
 	}
 	var workspace GlobalIndexWorkspace
 	for i := range rows {
@@ -273,14 +274,13 @@ func buildBackfillGroups(
 			return nil, ErrIndexBackfillTask
 		}
 		if unique {
-			entryKeyStr := string(route.EntryKey)
-			if prevPK, dup := seenUnique[entryKeyStr]; dup {
-				if !bytes.Equal(prevPK, row[0].Bytes) {
+			if prevRow, dup := seenUnique.Get(route.EntryKey); dup {
+				if !bytes.Equal(rows[prevRow][0].Bytes, row[0].Bytes) {
 					return nil, newUniqueIndexBackfillViolation(program.metadata)
 				}
 				continue
 			}
-			seenUnique[entryKeyStr] = row[0].Bytes
+			seenUnique.Put(route.EntryKey, uint32(i))
 		}
 		groupOrdinal, ok := byTarget[route.IndexTarget]
 		if !ok {

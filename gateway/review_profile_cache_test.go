@@ -90,7 +90,11 @@ func TestReviewSharedPlanSameTargetParameterAdmission(t *testing.T) {
 		t.Fatalf("first rows = %v, want [1]", got)
 	}
 	executor.planMu.Lock()
-	entry, ok := executor.planCache[q.SQL]
+	idx, ok := executor.planCacheIdx.GetString(q.SQL)
+	var entry executorPlanEntry
+	if ok {
+		entry = executor.planCache[idx]
+	}
 	executor.planMu.Unlock()
 	if !ok || entry.physical == nil {
 		t.Fatal("first query did not publish a physical plan")
@@ -111,7 +115,11 @@ func TestReviewSharedPlanSameTargetParameterAdmission(t *testing.T) {
 		t.Fatalf("second rows = %v, want no rows", got)
 	}
 	executor.planMu.Lock()
-	again, ok := executor.planCache[q.SQL]
+	idx, ok = executor.planCacheIdx.GetString(q.SQL)
+	var again executorPlanEntry
+	if ok {
+		again = executor.planCache[idx]
+	}
 	executor.planMu.Unlock()
 	if !ok || again.physical != physical {
 		t.Fatal("same-target predicate/LIMIT query re-optimized instead of reusing the physical plan")

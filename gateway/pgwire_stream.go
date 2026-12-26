@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -328,7 +329,7 @@ func streamLiveColumnsInto(dst []string, tree *sqlast.SelectStmt, input int) ([]
 		return dst[:0], false
 	}
 	cols := dst[:0]
-	var seen map[string]struct{}
+	var seen bytemap.Set
 	addPath := func(p *sqlast.PathExpr) bool {
 		if p == nil {
 			return true
@@ -340,20 +341,19 @@ func streamLiveColumnsInto(dst []string, tree *sqlast.SelectStmt, input int) ([]
 		if name == "" {
 			return false
 		}
-		if seen != nil {
-			if _, ok := seen[name]; !ok {
-				seen[name] = struct{}{}
+		if seen.Len() != 0 {
+			if seen.AddString(name) {
 				cols = append(cols, name)
 			}
 			return true
 		}
 		if !slices.Contains(cols, name) {
 			if len(cols) >= 32 {
-				seen = make(map[string]struct{}, len(cols)+8)
+				seen.Reserve(len(cols) + 8)
 				for _, existing := range cols {
-					seen[existing] = struct{}{}
+					seen.AddString(existing)
 				}
-				seen[name] = struct{}{}
+				seen.AddString(name)
 			}
 			cols = append(cols, name)
 		}

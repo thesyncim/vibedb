@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -313,28 +314,33 @@ func (s *ReplicatedShardParticipantStore) streamRangeChecks(
 		return err
 	}
 	type tableSpans struct {
+		table    string
 		relation replication.RelationID
 		// lo and hi delimit the table's spans in bounds once sorted.
 		lo, hi int
 	}
-	tables := make(map[string]*tableSpans, 1)
+	var tableIdx bytemap.Table[uint32]
+	tableSlots := make([]tableSpans, 0, 1)
 	var bounds []readSpanBounds
 	err := spans.Range(func(span distributedtxn.ReadSpan) error {
-		table := string(bytes.TrimSuffix(span.Prefix, []byte{0}))
-		if table == "" || len(span.Prefix) != len(table)+1 {
+		rawTable := bytes.TrimSuffix(span.Prefix, []byte{0})
+		if len(rawTable) == 0 || len(span.Prefix) != len(rawTable)+1 {
 			return ErrReplicatedTransaction
 		}
-		ts := tables[table]
-		if ts == nil {
+		slotIdx, ok := tableIdx.Get(rawTable)
+		if !ok {
+			table := string(rawTable)
 			profile, _, _, err := s.resolveTableProfile(snap, table)
 			if err != nil {
 				return err
 			}
-			ts = &tableSpans{relation: profile.Relation}
-			tables[table] = ts
+			slotIdx = uint32(len(tableSlots))
+			tableSlots = append(tableSlots, tableSpans{table: table, relation: profile.Relation})
+			tableIdx.Put(rawTable, slotIdx)
 		}
+		ts := &tableSlots[slotIdx]
 		bounds = append(bounds, readSpanBounds{
-			table:    table,
+			table:    ts.table,
 			relation: ts.relation,
 			after:    bytes.Clone(span.After),
 			through:  bytes.Clone(span.Through),
@@ -357,7 +363,8 @@ func (s *ReplicatedShardParticipantStore) streamRangeChecks(
 		return bytes.Compare(a.after, b.after)
 	})
 	for i := range bounds {
-		ts := tables[bounds[i].table]
+		slotIdx, _ := tableIdx.GetString(bounds[i].table)
+		ts := &tableSlots[slotIdx]
 		if i == 0 || bounds[i-1].table != bounds[i].table {
 			ts.lo = i
 		}
@@ -373,10 +380,11 @@ func (s *ReplicatedShardParticipantStore) streamRangeChecks(
 		if !ok {
 			return fmt.Errorf("gateway: invalid distributed read key %q", key)
 		}
-		ts := tables[table]
-		if ts == nil {
+		slotIdx, ok := tableIdx.GetString(table)
+		if !ok {
 			return nil
 		}
+		ts := &tableSlots[slotIdx]
 		// The last span whose lower bound is below order is the only one
 		// that can hold it.
 		tableBounds := bounds[ts.lo:ts.hi]

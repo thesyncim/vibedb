@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -174,7 +175,7 @@ type restoreIndexAuditor struct {
 
 func newRestoreIndexAuditor(catalog *Snapshot, groups []raftmember.GroupKey) (*restoreIndexAuditor, error) {
 	audit := &restoreIndexAuditor{groups: make([]map[replication.RelationID]*restoreRelationSlot, len(groups))}
-	indexByRelation := make(map[string]int)
+	var indexByRelation bytemap.Table[uint32]
 	for _, placement := range catalog.config.Placements {
 		set := catalog.Indexes(placement.Table)
 		for ordinal := 0; ordinal < set.Len(); ordinal++ {
@@ -190,12 +191,12 @@ func newRestoreIndexAuditor(catalog *Snapshot, groups []raftmember.GroupKey) (*r
 			if err != nil {
 				return nil, fmt.Errorf("%w: index %q: %v", ErrRestoreGlobalIndex, name, err)
 			}
-			if _, duplicate := indexByRelation[metadata.Relation]; duplicate {
+			if indexByRelation.HasString(metadata.Relation) {
 				return nil, fmt.Errorf("%w: relation %q stores more than one index", ErrRestoreGlobalIndex, metadata.Relation)
 			}
 			state := &restoreIndexState{program: program, name: name,
 				expectedMarker: appendRestoreIndexMarker(nil, metadata.IndexID, metadata.Incarnation)}
-			indexByRelation[metadata.Relation] = len(audit.indexes)
+			indexByRelation.PutString(metadata.Relation, uint32(len(audit.indexes)))
 			audit.indexes = append(audit.indexes, state)
 		}
 	}
@@ -212,8 +213,8 @@ func newRestoreIndexAuditor(catalog *Snapshot, groups []raftmember.GroupKey) (*r
 				continue
 			}
 			slot := &restoreRelationSlot{table: placement.Table, index: -1}
-			if index, ok := indexByRelation[placement.Table]; ok {
-				slot.index = index
+			if index, ok := indexByRelation.GetString(placement.Table); ok {
+				slot.index = int(index)
 			}
 			for i, state := range audit.indexes {
 				if state.program.metadata.Table == placement.Table {

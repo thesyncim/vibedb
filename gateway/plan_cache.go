@@ -182,9 +182,35 @@ func (e *Executor) InvalidatePlanCache() {
 	}
 	e.planMu.Lock()
 	e.planSnap.Store(nil)
+	e.planCacheIdx.Reset()
 	clear(e.planCache)
-	e.planOrder = e.planOrder[:0]
+	e.planCache = e.planCache[:0]
+	e.planFree = e.planFree[:0]
 	e.planMu.Unlock()
+}
+
+func (e *Executor) deletePlanCacheKeyLocked(key string) {
+	if idx, ok := e.planCacheIdx.DeleteString(key); ok {
+		e.planCache[idx] = executorPlanEntry{}
+		e.planFree = append(e.planFree, idx)
+	}
+}
+
+func (e *Executor) putPlanCacheEntryLocked(key string, entry executorPlanEntry) {
+	if idx, exists := e.planCacheIdx.GetString(key); exists {
+		e.planCache[idx] = entry
+		return
+	}
+	var idx uint32
+	if n := len(e.planFree); n > 0 {
+		idx = e.planFree[n-1]
+		e.planFree = e.planFree[:n-1]
+		e.planCache[idx] = entry
+	} else {
+		idx = uint32(len(e.planCache))
+		e.planCache = append(e.planCache, entry)
+	}
+	e.planCacheIdx.PutString(key, idx)
 }
 
 // cachedPhysical returns the physical plan cached for sqlText at generation,
@@ -245,7 +271,8 @@ func (e *Executor) publishPhysical(
 	e.planMu.Lock()
 	defer e.planMu.Unlock()
 	if e.planCache == nil {
-		e.planCache = make(map[string]executorPlanEntry, 64)
+		e.planCacheIdx.Reserve(64)
+		e.planCache = make([]executorPlanEntry, 0, 64)
 	}
 	snap := e.planSnap.Load()
 	if snap == nil {
@@ -254,11 +281,11 @@ func (e *Executor) publishPhysical(
 	}
 
 	// Re-check under lock to avoid duplicate allocations on concurrent cold misses.
-	if existing, exists := e.planCache[sqlText]; exists &&
-		existing.matchesPublished(generation, statsEpoch, cache) &&
-		existing.hasAggregates == hasAggs &&
-		existing.groupLocal == bound.groupLocal &&
-		(!hasAggs || existing.statDigest == statDigest) {
+	if idx, exists := e.planCacheIdx.GetString(sqlText); exists &&
+		e.planCache[idx].matchesPublished(generation, statsEpoch, cache) &&
+		e.planCache[idx].hasAggregates == hasAggs &&
+		e.planCache[idx].groupLocal == bound.groupLocal &&
+		(!hasAggs || e.planCache[idx].statDigest == statDigest) {
 		return
 	}
 
@@ -299,7 +326,7 @@ func (e *Executor) publishPhysical(
 		}
 		if cur.hash == hash && cur.key == sqlText {
 			targetWay = i
-			delete(e.planCache, cur.key)
+			e.deletePlanCacheKeyLocked(cur.key)
 			break
 		}
 	}
@@ -316,20 +343,20 @@ func (e *Executor) publishPhysical(
 			}
 			if cur.used.Swap(0) == 0 {
 				targetWay = way
-				delete(e.planCache, cur.key)
+				e.deletePlanCacheKeyLocked(cur.key)
 				break
 			}
 		}
 		if targetWay < 0 {
 			targetWay = hand
 			if cur := bucket.ways[targetWay].Load(); cur != nil {
-				delete(e.planCache, cur.key)
+				e.deletePlanCacheKeyLocked(cur.key)
 			}
 		}
 		snap.hands[bucketIdx] = uint8((targetWay + 1) & (executorPlanCacheWays - 1))
 	}
 
-	e.planCache[key] = entry
+	e.putPlanCacheEntryLocked(key, entry)
 	bucket.ways[targetWay].Store(newSlot)
 }
 

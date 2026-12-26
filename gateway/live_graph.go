@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/graphwalk"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -49,7 +50,8 @@ type liveGraphCatalog struct {
 	answer         graphAnswer
 	s              *postgresSession
 	data           *ReplicatedExecutor
-	names          map[string]driver.SessionGraphDefinition
+	nameIdx        bytemap.Table[uint32]
+	names          []driver.SessionGraphDefinition
 	plan           liveGraphPlan
 	lease          catalogLease
 	active         string
@@ -195,6 +197,46 @@ func planLiveGraph(snap *Snapshot, d driver.SessionGraphDefinition, budget int64
 	return p, nil
 }
 
+func (g *liveGraphCatalog) lookupName(name string) (driver.SessionGraphDefinition, bool) {
+	if g == nil {
+		return driver.SessionGraphDefinition{}, false
+	}
+	idx, ok := g.nameIdx.GetString(name)
+	if !ok {
+		return driver.SessionGraphDefinition{}, false
+	}
+	return g.names[idx], true
+}
+
+func (g *liveGraphCatalog) hasName(name string) bool {
+	return g != nil && g.nameIdx.HasString(name)
+}
+
+func (g *liveGraphCatalog) putName(d driver.SessionGraphDefinition) {
+	if idx, ok := g.nameIdx.GetString(d.Name); ok {
+		g.names[idx] = d
+		return
+	}
+	g.nameIdx.PutString(d.Name, uint32(len(g.names)))
+	g.names = append(g.names, d)
+}
+
+func (g *liveGraphCatalog) deleteName(name string) bool {
+	idx, ok := g.nameIdx.DeleteString(name)
+	if !ok {
+		return false
+	}
+	last := len(g.names) - 1
+	if int(idx) != last {
+		moved := g.names[last]
+		g.names[idx] = moved
+		g.nameIdx.PutString(moved.Name, idx)
+	}
+	g.names[last] = driver.SessionGraphDefinition{}
+	g.names = g.names[:last]
+	return true
+}
+
 func (g *liveGraphCatalog) LookupGraph(ctx context.Context, name string) (query.GraphReader, error) {
 	if g.active != "" {
 		if name != g.active {
@@ -202,7 +244,7 @@ func (g *liveGraphCatalog) LookupGraph(ctx context.Context, name string) (query.
 		}
 		return g, nil
 	}
-	d, isTemp := g.names[name]
+	d, isTemp := g.lookupName(name)
 	if g.s.state != driver.SessionIdle || g.s.distTx != nil || g.s.readPolicy != shardservice.ReadStrong {
 		if !isTemp {
 			if g.s.backend != nil && g.s.backend.Executor != nil && g.s.backend.Executor.catalog != nil {

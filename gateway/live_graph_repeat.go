@@ -207,4 +207,7 @@ func (g *liveGraphCatalog) close() {
 			c.close()
 		}
 	}
+	_ = g.nameIdx.Close()
+	clear(g.names)
+	g.names = nil
 }
