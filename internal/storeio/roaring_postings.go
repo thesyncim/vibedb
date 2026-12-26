@@ -490,159 +490,104 @@ func efScatterIntoBitmap(dst *[8192]byte, data []byte, card int) {
 }
 
 func efAndCount(dA []byte, cardA int, dB []byte, cardB int) int {
-	loBitsA := dA[0]
-	loBytesA := (cardA*int(loBitsA) + 7) >> 3
-	lowA := dA[vrpEFHdrLen : vrpEFHdrLen+loBytesA]
-	highA := dA[vrpEFHdrLen+loBytesA:]
-	loBitsB := dB[0]
-	loBytesB := (cardB*int(loBitsB) + 7) >> 3
-	lowB := dB[vrpEFHdrLen : vrpEFHdrLen+loBytesB]
-	highB := dB[vrpEFHdrLen+loBytesB:]
-
-	// If lowBits match (common for equal-density chunks), compare directly in
-	// (hi, lo) space without unpacking low bits unless hi buckets match!
-	if loBitsA == loBitsB {
-		loBits := uint(loBitsA)
-		loMask := uint16((uint64(1) << loBits) - 1)
-		nWA := len(highA) >> 3
-		nWB := len(highB) >> 3
-		var wA, wB uint64
-		var wiA, wiB int
-		if nWA > 0 {
-			wA = binary.LittleEndian.Uint64(highA[0:8])
-		} else {
-			for k := range len(highA) {
-				wA |= uint64(highA[k]) << (uint(k) * 8)
-			}
-			nWA = 1
-		}
-		if nWB > 0 {
-			wB = binary.LittleEndian.Uint64(highB[0:8])
-		} else {
-			for k := range len(highB) {
-				wB |= uint64(highB[k]) << (uint(k) * 8)
-			}
-			nWB = 1
-		}
-		var ia, ib, cnt int
-		var hiA, hiB int
-		advanceA := true
-		advanceB := true
-		for ia < cardA && ib < cardB {
-			if advanceA {
-				for wA == 0 {
-					wiA++
-					if wiA < nWA {
-						wA = binary.LittleEndian.Uint64(highA[wiA*8:])
-					} else if wiA*8 < len(highA) {
-						off := wiA * 8
-						for k := 0; off+k < len(highA); k++ {
-							wA |= uint64(highA[off+k]) << (uint(k) * 8)
-						}
-						if wA == 0 {
-							return cnt
-						}
-						break
-					} else {
-						return cnt
-					}
-				}
-				tz := bits.TrailingZeros64(wA)
-				wA &= wA - 1
-				hiA = wiA*64 + tz - ia
-				advanceA = false
-			}
-			if advanceB {
-				for wB == 0 {
-					wiB++
-					if wiB < nWB {
-						wB = binary.LittleEndian.Uint64(highB[wiB*8:])
-					} else if wiB*8 < len(highB) {
-						off := wiB * 8
-						for k := 0; off+k < len(highB); k++ {
-							wB |= uint64(highB[off+k]) << (uint(k) * 8)
-						}
-						if wB == 0 {
-							return cnt
-						}
-						break
-					} else {
-						return cnt
-					}
-				}
-				tz := bits.TrailingZeros64(wB)
-				wB &= wB - 1
-				hiB = wiB*64 + tz - ib
-				advanceB = false
-			}
-			if hiA < hiB {
-				ia++
-				advanceA = true
-				continue
-			}
-			if hiB < hiA {
-				ib++
-				advanceB = true
-				continue
-			}
-			// Bucket match: inline lowBits unpack (fast 8B load when in bounds).
-			var loA, loB uint16
-			if loBits > 0 {
-				bitA := uint(ia) * loBits
-				offA := int(bitA >> 3)
-				shA := bitA & 7
-				if offA+8 <= len(lowA) {
-					loA = uint16(binary.LittleEndian.Uint64(lowA[offA:])>>shA) & loMask
-				} else {
-					loA = efUnpackLowAt(lowA, ia, loBitsA)
-				}
-				bitB := uint(ib) * loBits
-				offB := int(bitB >> 3)
-				shB := bitB & 7
-				if offB+8 <= len(lowB) {
-					loB = uint16(binary.LittleEndian.Uint64(lowB[offB:])>>shB) & loMask
-				} else {
-					loB = efUnpackLowAt(lowB, ib, loBitsB)
-				}
-			}
-			if loA < loB {
-				ia++
-				advanceA = true
-			} else if loB < loA {
-				ib++
-				advanceB = true
-			} else {
-				cnt++
-				ia++
-				ib++
-				advanceA = true
-				advanceB = true
-			}
-		}
-		return cnt
-	}
-
-	// Differing lowBits: decode directly to uint16 slices & intersect without copying to []byte.
 	var bufA, bufB [vrpMaxArr]uint16
 	a := efDecodeInto(bufA[:], dA, cardA)
 	b := efDecodeInto(bufB[:], dB, cardB)
 	return intersectU16SlicesCount(a, b)
 }
 
+func gallopU16Slice(data []uint16, pos, n int, target uint16) int {
+	if pos >= n || data[pos] >= target {
+		return pos
+	}
+	step := 1
+	hi := pos + step
+	for hi < n && data[hi] < target {
+		pos = hi
+		step <<= 1
+		hi = pos + step
+	}
+	if hi > n {
+		hi = n
+	}
+	lo := pos + 1
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if data[mid] < target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
 func intersectU16SlicesCount(a, b []uint16) int {
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	if len(a)*8 < len(b) {
+		cnt, pos := 0, 0
+		for _, va := range a {
+			pos = gallopU16Slice(b, pos, len(b), va)
+			if pos >= len(b) {
+				break
+			}
+			if b[pos] == va {
+				cnt++
+				pos++
+			}
+		}
+		return cnt
+	}
 	cnt, ia, ib := 0, 0, 0
 	for ia < len(a) && ib < len(b) {
-		if a[ia] < b[ib] {
-			ia++
-		} else if b[ib] < a[ia] {
-			ib++
-		} else {
+		va, vb := a[ia], b[ib]
+		if va == vb {
 			cnt++
+		}
+		if va <= vb {
 			ia++
+		}
+		if vb <= va {
 			ib++
 		}
 	}
 	return cnt
+}
+
+func intersectU16SlicesInto(dst, a, b []uint16) []uint16 {
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	if len(a)*8 < len(b) {
+		pos := 0
+		for _, va := range a {
+			pos = gallopU16Slice(b, pos, len(b), va)
+			if pos >= len(b) {
+				break
+			}
+			if b[pos] == va {
+				dst = append(dst, va)
+				pos++
+			}
+		}
+		return dst
+	}
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		va, vb := a[ia], b[ib]
+		if va < vb {
+			ia++
+		} else if vb < va {
+			ib++
+		} else {
+			dst = append(dst, va)
+			ia++
+			ib++
+		}
+	}
+	return dst
 }
 
 func efToBytes(dst []byte, vals []uint16) []byte {
@@ -1222,6 +1167,20 @@ func AndInto(dst []byte, a, b *RoaringView, sc *RoaringScratch) ([]byte, error) 
 		}
 		_, kA, cA, nA, dA := a.chunkMeta(ia)
 		_, kB, cB, nB, dB := b.chunkMeta(ib)
+		if kA == RoaringEliasFano && kB == RoaringEliasFano {
+			valsA := efDecodeInto(sc.arrBuf[:], dA, int(cA))
+			valsB := efDecodeInto(sc.arrBufB[:], dB, int(cB))
+			out := intersectU16SlicesInto(sc.arrOut[:0], valsA, valsB)
+			sc.arrOut = out
+			if len(out) > 0 {
+				sc.emitOptimalFromArray(ka, out)
+				chunks++
+				total += uint64(len(out))
+			}
+			ia++
+			ib++
+			continue
+		}
 		iNA, iNB := int(nA), int(nB)
 		if kA == RoaringEliasFano {
 			vals := efDecodeInto(sc.arrBuf[:], dA, int(cA))

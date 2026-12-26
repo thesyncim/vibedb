@@ -11,9 +11,11 @@ var (
 
 func filterLeafZonesIntRangeNEON(mins, maxs []int64, lo, hi int64, out []uint32) []uint32 {
 	n := len(mins)
-	if n < 2 {
+	if n < 2 || len(maxs) < n {
 		return filterLeafZonesIntRangeScalar(mins, maxs, lo, hi, out)
 	}
+	mins = mins[:n]
+	maxs = maxs[:n]
 	vLo := archsimd.BroadcastInt64x2(lo)
 	vHi := archsimd.BroadcastInt64x2(hi)
 	i := 0
@@ -73,9 +75,12 @@ func filterLeafZonesIntRangeNEON(mins, maxs []int64, lo, hi int64, out []uint32)
 
 func filterLeafZonesIntEqNEON(mins, maxs []int64, blooms []uint64, target int64, mask uint64, out []uint32) []uint32 {
 	n := len(mins)
-	if n < 2 {
+	if n < 2 || len(maxs) < n || len(blooms) < n {
 		return filterLeafZonesIntEqScalar(mins, maxs, blooms, target, mask, out)
 	}
+	mins = mins[:n]
+	maxs = maxs[:n]
+	blooms = blooms[:n]
 	vTarget := archsimd.BroadcastInt64x2(target)
 	vMask := archsimd.BroadcastUint64x2(mask)
 	i := 0

@@ -36,8 +36,7 @@ func bwv1CountDispatch(banks *[8][]byte, firstDiff, count int, op BWV1Op, loB, h
 	flushes := 0
 	matches := 0
 	drain16 := func() {
-		matches += int(acc16.GetElem(0)) + int(acc16.GetElem(1)) + int(acc16.GetElem(2)) + int(acc16.GetElem(3)) +
-			int(acc16.GetElem(4)) + int(acc16.GetElem(5)) + int(acc16.GetElem(6)) + int(acc16.GetElem(7))
+		matches += int(acc16.ReduceSum())
 		acc16 = archsimd.Uint16x8{}
 		flushes = 0
 	}
@@ -603,6 +602,47 @@ func bwv1FilterDispatch(dst []uint32, banks *[8][]byte, firstDiff, count int, op
 			}
 		}
 	case BWV1OpBetween:
+		if loB[firstDiff] <= hiB[firstDiff] {
+			span0 := archsimd.BroadcastUint8x16(hiB[firstDiff] - loB[firstDiff])
+			for ; i+64 <= count; i += 64 {
+				c0 := archsimd.LoadUint8x16Array((*[16]uint8)(b0[i : i+16]))
+				c1 := archsimd.LoadUint8x16Array((*[16]uint8)(b0[i+16 : i+32]))
+				c2 := archsimd.LoadUint8x16Array((*[16]uint8)(b0[i+32 : i+48]))
+				c3 := archsimd.LoadUint8x16Array((*[16]uint8)(b0[i+48 : i+64]))
+				bytesRead += 64
+				a0 := c0.Sub(lo0).LessEqual(span0).ToInt8x16().ConvertToUint8()
+				a1 := c1.Sub(lo0).LessEqual(span0).ToInt8x16().ConvertToUint8()
+				a2 := c2.Sub(lo0).LessEqual(span0).ToInt8x16().ConvertToUint8()
+				a3 := c3.Sub(lo0).LessEqual(span0).ToInt8x16().ConvertToUint8()
+				if a0.Or(a1).Or(a2.Or(a3)).ReduceMax() == 0 {
+					continue
+				}
+				el0, eh0 := c0.Equal(lo0).ToInt8x16().ConvertToUint8(), c0.Equal(hi0).ToInt8x16().ConvertToUint8()
+				el1, eh1 := c1.Equal(lo0).ToInt8x16().ConvertToUint8(), c1.Equal(hi0).ToInt8x16().ConvertToUint8()
+				el2, eh2 := c2.Equal(lo0).ToInt8x16().ConvertToUint8(), c2.Equal(hi0).ToInt8x16().ConvertToUint8()
+				el3, eh3 := c3.Equal(lo0).ToInt8x16().ConvertToUint8(), c3.Equal(hi0).ToInt8x16().ConvertToUint8()
+				if el0.Or(eh0).ReduceMax() != 0 {
+					resolveBetween(i, a0, el0, eh0)
+				} else if a0.ReduceMax() != 0 {
+					emit(i, a0)
+				}
+				if el1.Or(eh1).ReduceMax() != 0 {
+					resolveBetween(i+16, a1, el1, eh1)
+				} else if a1.ReduceMax() != 0 {
+					emit(i+16, a1)
+				}
+				if el2.Or(eh2).ReduceMax() != 0 {
+					resolveBetween(i+32, a2, el2, eh2)
+				} else if a2.ReduceMax() != 0 {
+					emit(i+32, a2)
+				}
+				if el3.Or(eh3).ReduceMax() != 0 {
+					resolveBetween(i+48, a3, el3, eh3)
+				} else if a3.ReduceMax() != 0 {
+					emit(i+48, a3)
+				}
+			}
+		}
 		for ; i+16 <= count; i += 16 {
 			col := archsimd.LoadUint8x16Array((*[16]uint8)(b0[i : i+16]))
 			bytesRead += 16

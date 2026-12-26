@@ -13,10 +13,12 @@ type FSSTFilterScratch struct {
 	inEnds    []uint32
 	inLens    []int
 	inFirst   []byte
+	inLast    []byte
 	inMinLen  int
 	inMaxLen  int
 	inLenMask [4]uint64
 	inFirstBM [4]uint64
+	inLastBM  [4]uint64
 	firstOK   [4]uint64
 }
 
@@ -215,17 +217,22 @@ func (c *TableDictFSSTColumn) FilterEqualInto(
 				continue
 			}
 			pos := binary.LittleEndian.Uint32(c.idx.bases[b*4:])
-			for i := range cnt {
+			i := 0
+			for mask != 0 {
+				tz := bits.TrailingZeros32(mask)
+				for ; i < tz; i++ {
+					pos += uint32(lens[i])
+				}
 				l := uint32(lens[i])
-				if mask&(uint32(1)<<uint(i)) != 0 {
-					src := c.data[pos : pos+l]
-					code := src[0]
-					if (code == fsstEscapeCode || firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) != 0) &&
-						matchDecodedEqual(c.dec, src, needle) {
-						dst = append(dst, uint32(baseRow+i))
-					}
+				src := c.data[pos : pos+l]
+				code := src[0]
+				if (code == fsstEscapeCode || firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) != 0) &&
+					matchDecodedEqual(c.dec, src, needle) {
+					dst = append(dst, uint32(baseRow+i))
 				}
 				pos += l
+				i++
+				mask &= mask - 1
 			}
 		}
 		return dst, nil
@@ -453,8 +460,10 @@ func (c *TableDictFSSTColumn) FilterInInto(
 		sc.inEnds = sc.inEnds[:0]
 		sc.inLens = sc.inLens[:0]
 		sc.inFirst = sc.inFirst[:0]
+		sc.inLast = sc.inLast[:0]
 		clear(sc.inLenMask[:])
 		clear(sc.inFirstBM[:])
+		clear(sc.inLastBM[:])
 		hasEmpty := false
 		minL, maxL := 1<<30, 0
 		for _, nd := range needles {
@@ -467,9 +476,12 @@ func (c *TableDictFSSTColumn) FilterInInto(
 			start := len(sc.encoded)
 			sc.encoded = enc.encodeRow(sc.encoded, nd)
 			l := len(sc.encoded) - start
+			fb := sc.encoded[start]
+			lb := sc.encoded[len(sc.encoded)-1]
 			sc.inEnds = append(sc.inEnds, uint32(len(sc.encoded)))
 			sc.inLens = append(sc.inLens, l)
-			sc.inFirst = append(sc.inFirst, sc.encoded[start])
+			sc.inFirst = append(sc.inFirst, fb)
+			sc.inLast = append(sc.inLast, lb)
 			if l < minL {
 				minL = l
 			}
@@ -479,8 +491,8 @@ func (c *TableDictFSSTColumn) FilterInInto(
 			if l < 256 {
 				sc.inLenMask[l>>6] |= uint64(1) << (uint(l) & 63)
 			}
-			fb := sc.encoded[start]
 			sc.inFirstBM[fb>>6] |= uint64(1) << (uint(fb) & 63)
+			sc.inLastBM[lb>>6] |= uint64(1) << (uint(lb) & 63)
 		}
 		if c.idx.lenWidth == 1 && minL <= 0xFF && maxL <= 0xFF {
 			lo, hi := uint8(minL), uint8(maxL)
@@ -508,9 +520,11 @@ func (c *TableDictFSSTColumn) FilterInInto(
 					} else if sc.inLenMask[l>>6]&(uint64(1)<<(uint(l)&63)) != 0 {
 						src := c.data[pos : pos+l]
 						fb := src[0]
-						if sc.inFirstBM[fb>>6]&(uint64(1)<<(uint(fb)&63)) != 0 {
+						lb := src[l-1]
+						if sc.inFirstBM[fb>>6]&(uint64(1)<<(uint(fb)&63)) != 0 &&
+							sc.inLastBM[lb>>6]&(uint64(1)<<(uint(lb)&63)) != 0 {
 							for k, nl := range sc.inLens {
-								if nl == int(l) && sc.inFirst[k] == fb {
+								if nl == int(l) && sc.inFirst[k] == fb && sc.inLast[k] == lb {
 									end := sc.inEnds[k]
 									if bytes.Equal(src, sc.encoded[int(end)-nl:end]) {
 										dst = append(dst, uint32(baseRow+i))
@@ -547,11 +561,13 @@ func (c *TableDictFSSTColumn) FilterInInto(
 			}
 			src := c.data[s:e]
 			fb := src[0]
-			if sc.inFirstBM[fb>>6]&(uint64(1)<<(uint(fb)&63)) == 0 {
+			lb := src[l-1]
+			if sc.inFirstBM[fb>>6]&(uint64(1)<<(uint(fb)&63)) == 0 ||
+				sc.inLastBM[lb>>6]&(uint64(1)<<(uint(lb)&63)) == 0 {
 				continue
 			}
 			for k, nl := range sc.inLens {
-				if nl == l && sc.inFirst[k] == fb {
+				if nl == l && sc.inFirst[k] == fb && sc.inLast[k] == lb {
 					end := sc.inEnds[k]
 					if bytes.Equal(src, sc.encoded[int(end)-nl:end]) {
 						dst = append(dst, uint32(r))

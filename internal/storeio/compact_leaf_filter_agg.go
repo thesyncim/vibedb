@@ -1076,7 +1076,7 @@ func aggRawValue(sp *LeafAggSpec, raw []byte, acc *LeafAggAcc) bool {
 }
 
 func sumMinMaxPacked32Scalar(data []byte, count int) (sum uint64, mn, mx uint64) {
-	if count <= 0 {
+	if count <= 0 || len(data) < count*4 {
 		return 0, 0, 0
 	}
 	mn = math.MaxUint32
