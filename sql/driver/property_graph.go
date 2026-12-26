@@ -178,7 +178,8 @@ func DescribePropertyGraph(d *sqlast.CreatePropertyGraphStmt, src string) (Sessi
 		return def, err
 	}
 	vertexKey := v.Key
-	for _, ep := range []*sqlast.PropertyGraphEndpoint{&e.Source, &e.Destination} {
+	endpoints := [2]*sqlast.PropertyGraphEndpoint{&e.Source, &e.Destination}
+	for _, ep := range endpoints {
 		if len(ep.Columns) == 0 {
 			continue
 		}

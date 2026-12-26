@@ -1,15 +1,16 @@
 package driver
 
 import (
+	"cmp"
 	"context"
 	sqldriver "database/sql/driver"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 type preparedViewDDL struct {
@@ -307,7 +308,11 @@ func (d *database) createViewLocked(
 			return nil, err
 		}
 		previousPending := d.catalogWritePending
-		saved := make([]namedViewMeta, 0, 1+len(updatedDependents))
+		var savedStack [8]namedViewMeta
+		saved := savedStack[:0]
+		if 1+len(updatedDependents) > len(savedStack) {
+			saved = make([]namedViewMeta, 0, 1+len(updatedDependents))
+		}
 		if oldMeta, existed := d.catalog.Views[name]; existed {
 			saved = append(saved, namedViewMeta{name: name, meta: oldMeta})
 		}
@@ -398,17 +403,31 @@ func (d *database) revalidateDependentViewsLocked(
 	candidateMeta *viewMeta,
 ) ([]namedViewMeta, error) {
 	// Collect transitive dependents via fixed-point expansion.
-	affected := bytemap.NewSet(1)
-	affected.Add(byteview.Bytes(replacedName))
+	// First pass finds direct dependents without allocating anything when none exist.
+	var affIdx bytemap.Table[uint32]
+	var nodes []viewDepSortNode
+	for candidate, meta := range d.catalog.Views {
+		if candidate == replacedName || meta == nil {
+			continue
+		}
+		if slices.Contains(meta.ViewDependencies, replacedName) {
+			affIdx.PutString(candidate, uint32(len(nodes)))
+			nodes = append(nodes, viewDepSortNode{name: candidate})
+		}
+	}
+	if len(nodes) == 0 {
+		return nil, nil
+	}
 	for {
 		added := false
 		for candidate, meta := range d.catalog.Views {
-			if meta == nil || affected.Has(byteview.Bytes(candidate)) {
+			if candidate == replacedName || meta == nil || affIdx.HasString(candidate) {
 				continue
 			}
 			for _, dep := range meta.ViewDependencies {
-				if affected.Has(byteview.Bytes(dep)) {
-					affected.Add(byteview.Bytes(candidate))
+				if affIdx.HasString(dep) {
+					affIdx.PutString(candidate, uint32(len(nodes)))
+					nodes = append(nodes, viewDepSortNode{name: candidate})
 					added = true
 					break
 				}
@@ -418,25 +437,12 @@ func (d *database) revalidateDependentViewsLocked(
 			break
 		}
 	}
-	affected.Delete(byteview.Bytes(replacedName))
-	if affected.Len() == 0 {
-		return nil, nil
-	}
 	candidateViews := &viewOverlayResolver{base: d.catalog.Views}
 	candidateViews.set(replacedName, candidateMeta)
 
 	// Topological sort of affected views (dependency before dependent) with
 	// deterministic lexicographical tie-breaking.
-	nAffected := affected.Len()
-	var affIdx bytemap.Table[uint32]
-	affIdx.Reserve(nAffected)
-	nodes := make([]viewDepSortNode, 0, nAffected)
-	affected.Iterate(func(raw []byte) bool {
-		depName := string(raw)
-		affIdx.PutString(depName, uint32(len(nodes)))
-		nodes = append(nodes, viewDepSortNode{name: depName})
-		return true
-	})
+	nAffected := len(nodes)
 	for i := range nodes {
 		meta := d.catalog.Views[nodes[i].name]
 		if meta == nil {
@@ -450,8 +456,8 @@ func (d *database) revalidateDependentViewsLocked(
 		}
 	}
 	sortReady := func(ready []uint32) {
-		sort.Slice(ready, func(i, j int) bool {
-			return nodes[ready[i]].name < nodes[ready[j]].name
+		slices.SortFunc(ready, func(a, b uint32) int {
+			return cmp.Compare(nodes[a].name, nodes[b].name)
 		})
 	}
 	ready := make([]uint32, 0, nAffected)
@@ -588,10 +594,15 @@ func validateReplaceViewColumns(viewName string, oldOutputs, newOutputs []string
 	return depErr
 }
 
-// dependentViews returns all ordinary views that transitively depend on root.
-func dependentViews(views map[string]*viewMeta, root string, rootIsView bool) []string {
-	var out []string
-	var seen *bytemap.Set
+// appendDependentViews appends all ordinary views that transitively depend on
+// root to dst in sorted order and returns the extended slice.
+func appendDependentViews(dst []string, views map[string]*viewMeta, root string, rootIsView bool) []string {
+	if len(views) == 0 {
+		return dst
+	}
+	start := len(dst)
+	var seen bytemap.Set
+	const setThreshold = 8
 	for candidate, meta := range views {
 		if candidate == root || meta == nil {
 			continue
@@ -600,41 +611,58 @@ func dependentViews(views map[string]*viewMeta, root string, rootIsView bool) []
 		if rootIsView {
 			deps = meta.ViewDependencies
 		}
-		for _, dep := range deps {
-			if dep == root {
-				if seen == nil {
-					seen = bytemap.NewSet(4)
+		if slices.Contains(deps, root) {
+			dst = append(dst, candidate)
+			if seen.Len() != 0 {
+				seen.AddString(candidate)
+			} else if len(dst)-start > setThreshold {
+				seen.Reserve(len(dst) - start)
+				for _, s := range dst[start:] {
+					seen.AddString(s)
 				}
-				seen.Add(byteview.Bytes(candidate))
-				out = append(out, candidate)
-				break
 			}
 		}
 	}
-	for head := 0; head < len(out); head++ {
-		cur := out[head]
+	if len(dst) == start {
+		return dst
+	}
+	for head := start; head < len(dst); head++ {
+		cur := dst[head]
 		for candidate, meta := range views {
-			if candidate == root || meta == nil || (seen != nil && seen.Has(byteview.Bytes(candidate))) {
+			if candidate == root || meta == nil {
 				continue
 			}
-			for _, dep := range meta.ViewDependencies {
-				if dep == cur {
-					if seen == nil {
-						seen = bytemap.NewSet(4)
+			if seen.Len() != 0 {
+				if seen.HasString(candidate) {
+					continue
+				}
+			} else if slices.Contains(dst[start:], candidate) {
+				continue
+			}
+			if slices.Contains(meta.ViewDependencies, cur) {
+				dst = append(dst, candidate)
+				if seen.Len() != 0 {
+					seen.AddString(candidate)
+				} else if len(dst)-start > setThreshold {
+					seen.Reserve(len(dst) - start)
+					for _, s := range dst[start:] {
+						seen.AddString(s)
 					}
-					seen.Add(byteview.Bytes(candidate))
-					out = append(out, candidate)
-					break
 				}
 			}
 		}
 	}
-	sort.Strings(out)
-	return out
+	sort.Strings(dst[start:])
+	return dst
+}
+
+// dependentViews returns all ordinary views that transitively depend on root.
+func dependentViews(views map[string]*viewMeta, root string, rootIsView bool) []string {
+	return appendDependentViews(nil, views, root, rootIsView)
 }
 
 func (d *database) firstDependentViewLocked(name string, view bool) string {
-	dependents := make([]string, 0, 1)
+	var first string
 	for candidate, meta := range d.catalog.Views {
 		if candidate == name || meta == nil {
 			continue
@@ -643,16 +671,11 @@ func (d *database) firstDependentViewLocked(name string, view bool) string {
 		if view {
 			dependencies = meta.ViewDependencies
 		}
-		for _, dependency := range dependencies {
-			if dependency == name {
-				dependents = append(dependents, candidate)
-				break
+		if slices.Contains(dependencies, name) {
+			if first == "" || candidate < first {
+				first = candidate
 			}
 		}
 	}
-	if len(dependents) == 0 {
-		return ""
-	}
-	sort.Strings(dependents)
-	return dependents[0]
+	return first
 }

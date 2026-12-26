@@ -189,7 +189,7 @@ func (w *graphWalk) visitEdge(key, doc []byte) error {
 	if err := w.step(); err != nil {
 		return err
 	}
-	if w.etx != nil && w.etx.writes.has(string(key)) {
+	if w.etx != nil && w.etx.writes.hasBytes(key) {
 		return nil
 	}
 	if durable.IsTypedTuple(doc) {
