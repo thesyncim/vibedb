@@ -31,11 +31,7 @@ type Grant struct {
 }
 
 func (grant Grant) Valid() bool {
-	return grant.Group.ClusterID != ([16]byte{}) &&
-		grant.Group.ClusterIncarnation != ([16]byte{}) &&
-		grant.Group.TopologyRecoveryEpoch != 0 &&
-		grant.Group.ShardIncarnation != ([16]byte{}) &&
-		grant.Group.GroupID != ([16]byte{}) &&
+	return validRosterGroup(grant.Group) &&
 		grant.TransitionID != ([16]byte{}) && grant.MetadataEpoch != 0 &&
 		grant.CatalogGeneration != 0 && grant.InitialReplicaSetVersion != 0 &&
 		grant.InitialRosterDigest != ([sha256.Size]byte{}) &&

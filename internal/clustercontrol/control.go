@@ -21,7 +21,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -326,13 +325,11 @@ func (descriptor NodeDescriptor) Valid() bool {
 		descriptor.MigrationCapacity == 0 || descriptor.MaxReceives == 0 {
 		return false
 	}
-	roles := append([]string(nil), descriptor.Roles...)
-	sort.Strings(roles)
-	for index, role := range roles {
-		if role == "" || !validText(role, 64, true) || role != descriptor.Roles[index] {
+	for index, role := range descriptor.Roles {
+		if !validText(role, 64, true) {
 			return false
 		}
-		if index > 0 && roles[index-1] == role {
+		if index > 0 && role <= descriptor.Roles[index-1] {
 			return false
 		}
 		switch role {
@@ -572,76 +569,53 @@ func (profile Profile) Valid() bool {
 		validText(profile.IdentityOID, 128, true)
 }
 
-// LoadProfile reads one canonical bounded auth-client profile.  The file is
-// never sent over the operator connection; only the loaded TLS identity and
-// public request descriptor are used on the wire.
-func LoadProfile(path string) (Profile, error) {
-	var profile Profile
+// loadCanonicalFile reads one bounded canonical vibejson document from an
+// absolute, clean path without trailing bytes or unknown fields.
+func loadCanonicalFile[T any](path string, decoder vibejson.Decoder[T], sentinel error, valid func(T) bool) (T, error) {
+	var zero, value T
 	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return profile, ErrInvalidProfile
+		return zero, sentinel
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return profile, errors.Join(ErrInvalidProfile, err)
+		return zero, errors.Join(sentinel, err)
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || info.Size() <= 0 || info.Size() > MaxNodeFileBytes {
-		return profile, errors.Join(ErrInvalidProfile, err)
+		return zero, errors.Join(sentinel, err)
 	}
 	raw := make([]byte, int(info.Size()))
 	if _, err := io.ReadFull(file, raw); err != nil {
-		return profile, errors.Join(ErrInvalidProfile, err)
+		return zero, errors.Join(sentinel, err)
 	}
 	var trailing [1]byte
 	if count, readErr := file.Read(trailing[:]); count != 0 || !errors.Is(readErr, io.EOF) {
-		return profile, ErrInvalidProfile
+		return zero, sentinel
 	}
 	canonical, err := canonicalLine(raw, MaxNodeFileBytes)
-	if err != nil || profileDecoder.Decode(canonical, &profile) != nil {
-		return profile, errors.Join(ErrInvalidProfile, err)
+	if err != nil || decoder.Decode(canonical, &value) != nil {
+		return zero, errors.Join(sentinel, err)
 	}
-	encoded, err := vibejson.Marshal(&profile)
-	if err != nil || !bytes.Equal(encoded, canonical) || !profile.Valid() {
-		return Profile{}, errors.Join(ErrInvalidProfile, err)
+	encoded, err := vibejson.Marshal(&value)
+	if err != nil || !bytes.Equal(encoded, canonical) || !valid(value) {
+		return zero, errors.Join(sentinel, err)
 	}
-	return profile, nil
+	return value, nil
+}
+
+// LoadProfile reads one canonical bounded auth-client profile.  The file is
+// never sent over the operator connection; only the loaded TLS identity and
+// public request descriptor are used on the wire.
+func LoadProfile(path string) (Profile, error) {
+	return loadCanonicalFile(path, profileDecoder, ErrInvalidProfile, Profile.Valid)
 }
 
 // LoadNodeDescriptor reads a canonical public descriptor.  Since the decoder
 // rejects unknown fields and this type has no secret-bearing fields, a key or
 // private process path is rejected before any connection is opened.
 func LoadNodeDescriptor(path string) (NodeDescriptor, error) {
-	var descriptor NodeDescriptor
-	if path == "" || !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return descriptor, ErrInvalidNodeDescriptor
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return descriptor, errors.Join(ErrInvalidNodeDescriptor, err)
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || info.Size() <= 0 || info.Size() > MaxNodeFileBytes {
-		return descriptor, errors.Join(ErrInvalidNodeDescriptor, err)
-	}
-	raw := make([]byte, int(info.Size()))
-	if _, err := io.ReadFull(file, raw); err != nil {
-		return descriptor, errors.Join(ErrInvalidNodeDescriptor, err)
-	}
-	var trailing [1]byte
-	if count, readErr := file.Read(trailing[:]); count != 0 || !errors.Is(readErr, io.EOF) {
-		return descriptor, ErrInvalidNodeDescriptor
-	}
-	canonical, err := canonicalLine(raw, MaxNodeFileBytes)
-	if err != nil || descriptorDecoder.Decode(canonical, &descriptor) != nil {
-		return descriptor, errors.Join(ErrInvalidNodeDescriptor, err)
-	}
-	encoded, err := vibejson.Marshal(&descriptor)
-	if err != nil || !bytes.Equal(encoded, canonical) || !descriptor.Valid() {
-		return NodeDescriptor{}, errors.Join(ErrInvalidNodeDescriptor, err)
-	}
-	return descriptor, nil
+	return loadCanonicalFile(path, descriptorDecoder, ErrInvalidNodeDescriptor, NodeDescriptor.Valid)
 }
 
 // NewClient constructs an authenticated operator client using the existing

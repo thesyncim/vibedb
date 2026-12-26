@@ -224,6 +224,16 @@ func (c *DrainCoordinator) StartDrain(drainID [32]byte) error {
 	return nil
 }
 
+func (c *DrainCoordinator) tryMarkDrainedLocked(drainID [32]byte) bool {
+	if c.activeDrainID != drainID || c.state.Load()&coordDrainingBit == 0 || c.state.Load()&coordActiveMask != 0 {
+		return false
+	}
+	c.drained = true
+	c.coordState.Store(uint32(CoordinatorDrained))
+	c.drainsCompleted.Add(1)
+	return true
+}
+
 // WaitDrain waits until all sessions admitted before StartDrain release,
 // bounded by both ctx and maxWait (when maxWait > 0). Zero active sessions
 // complete immediately with zero allocations.
@@ -236,10 +246,7 @@ func (c *DrainCoordinator) WaitDrain(ctx context.Context, drainID [32]byte, maxW
 		c.mu.Unlock()
 		return ErrDrainIDMismatch
 	}
-	if c.state.Load()&coordActiveMask == 0 {
-		c.drained = true
-		c.coordState.Store(uint32(CoordinatorDrained))
-		c.drainsCompleted.Add(1)
+	if c.tryMarkDrainedLocked(drainID) {
 		c.mu.Unlock()
 		return nil
 	}
@@ -248,9 +255,7 @@ func (c *DrainCoordinator) WaitDrain(ctx context.Context, drainID [32]byte, maxW
 	for {
 		cur := c.state.Load()
 		if cur&coordActiveMask == 0 {
-			c.drained = true
-			c.coordState.Store(uint32(CoordinatorDrained))
-			c.drainsCompleted.Add(1)
+			c.tryMarkDrainedLocked(drainID)
 			c.mu.Unlock()
 			return nil
 		}
@@ -289,27 +294,21 @@ func (c *DrainCoordinator) WaitDrain(ctx context.Context, drainID [32]byte, maxW
 	case <-ch:
 		cleanupWaiter()
 		c.mu.Lock()
-		if c.activeDrainID == drainID && c.state.Load()&coordDrainingBit != 0 && c.state.Load()&coordActiveMask == 0 {
-			c.drained = true
-			c.coordState.Store(uint32(CoordinatorDrained))
-			c.drainsCompleted.Add(1)
-			c.mu.Unlock()
+		ok := c.tryMarkDrainedLocked(drainID)
+		c.mu.Unlock()
+		if ok {
 			return nil
 		}
-		c.mu.Unlock()
 		return ErrDrainIDMismatch
 	case <-timerCh:
 		cleanupWaiter()
 		if c.state.Load()&coordActiveMask == 0 {
 			c.mu.Lock()
-			if c.activeDrainID == drainID && c.state.Load()&coordDrainingBit != 0 {
-				c.drained = true
-				c.coordState.Store(uint32(CoordinatorDrained))
-				c.drainsCompleted.Add(1)
-				c.mu.Unlock()
+			ok := c.tryMarkDrainedLocked(drainID)
+			c.mu.Unlock()
+			if ok {
 				return nil
 			}
-			c.mu.Unlock()
 		}
 		c.drainsStalled.Add(1)
 		return &DrainTimeoutError{
@@ -321,14 +320,11 @@ func (c *DrainCoordinator) WaitDrain(ctx context.Context, drainID [32]byte, maxW
 		cleanupWaiter()
 		if c.state.Load()&coordActiveMask == 0 {
 			c.mu.Lock()
-			if c.activeDrainID == drainID && c.state.Load()&coordDrainingBit != 0 {
-				c.drained = true
-				c.coordState.Store(uint32(CoordinatorDrained))
-				c.drainsCompleted.Add(1)
-				c.mu.Unlock()
+			ok := c.tryMarkDrainedLocked(drainID)
+			c.mu.Unlock()
+			if ok {
 				return nil
 			}
-			c.mu.Unlock()
 		}
 		c.drainsCanceled.Add(1)
 		return ctx.Err()

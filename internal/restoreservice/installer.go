@@ -73,9 +73,6 @@ func (installer GroupInstaller) Install(
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return clusterrestore.RootWitness{}, err
 	}
-	if !privateRoot(directory) {
-		return clusterrestore.RootWitness{}, ErrInstaller
-	}
 	if !privateRoot(directory) || !privateRoot(filepath.Dir(directory)) {
 		return clusterrestore.RootWitness{}, ErrInstaller
 	}

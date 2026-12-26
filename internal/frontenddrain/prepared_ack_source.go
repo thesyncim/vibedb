@@ -107,29 +107,14 @@ func (floor PreparedAckCutReadFloor) Valid() bool { return floor.valid() }
 // directory epoch may legitimately carry a new service projection digest at
 // the same service revision.
 func (cut PreparedAckCut) AtLeastFloor(floor PreparedAckCutReadFloor) bool {
-	if floor.zero() {
-		return true
-	}
-	if !floor.valid() || cut.DirectoryRevision < floor.DirectoryRevision ||
-		cut.CatalogGeneration < floor.CatalogGeneration ||
-		cut.ServiceDirectoryRevision < floor.ServiceDirectoryRevision {
-		return false
-	}
-	if cut.DirectoryRevision == floor.DirectoryRevision && cut.DirectoryDigest != floor.DirectoryDigest {
-		return false
-	}
-	if cut.CatalogGeneration == floor.CatalogGeneration && cut.CatalogHeadDigest != floor.CatalogHeadDigest {
-		return false
-	}
-	if cut.DirectoryRevision == floor.DirectoryRevision && cut.CatalogGeneration == floor.CatalogGeneration &&
-		cut.ServiceDirectoryRevision == floor.ServiceDirectoryRevision &&
-		cut.ServiceDirectoryDigestValue() != floor.ServiceDirectoryDigest {
-		return false
-	}
-	return true
+	return cut.atLeastFloor(floor, replication.Digest{}, true)
 }
 
 func (cut *PreparedAckCut) atLeastFloorWithDigest(floor PreparedAckCutReadFloor, sdDigest replication.Digest) bool {
+	return cut.atLeastFloor(floor, sdDigest, false)
+}
+
+func (cut *PreparedAckCut) atLeastFloor(floor PreparedAckCutReadFloor, sdDigest replication.Digest, computeDigest bool) bool {
 	if floor.zero() {
 		return true
 	}
@@ -145,9 +130,13 @@ func (cut *PreparedAckCut) atLeastFloorWithDigest(floor PreparedAckCutReadFloor,
 		return false
 	}
 	if cut.DirectoryRevision == floor.DirectoryRevision && cut.CatalogGeneration == floor.CatalogGeneration &&
-		cut.ServiceDirectoryRevision == floor.ServiceDirectoryRevision &&
-		sdDigest != floor.ServiceDirectoryDigest {
-		return false
+		cut.ServiceDirectoryRevision == floor.ServiceDirectoryRevision {
+		if computeDigest {
+			sdDigest = cut.ServiceDirectoryDigestValue()
+		}
+		if sdDigest != floor.ServiceDirectoryDigest {
+			return false
+		}
 	}
 	return true
 }
@@ -455,7 +444,7 @@ func (response *PreparedAckCutReadResponse) validHeaderAgainstRequest(request *P
 			response.ServiceDirectoryDigest == request.SourceFloor.ServiceDirectoryDigest
 	}
 	return response.ReceiverNodeRevision != 0 &&
-		(response.ReceiverNodeRevision >= request.ReceiverNodeRevision || request.ReceiverNodeRevision == 0)
+		response.ReceiverNodeRevision >= request.ReceiverNodeRevision
 }
 
 func (response *PreparedAckCutReadResponse) validWithDigests(

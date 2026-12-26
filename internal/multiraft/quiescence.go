@@ -474,6 +474,15 @@ func (host *Host) QuiescenceEntries() uint64 {
 	return host.quiesceEntries.Load()
 }
 
+func clearStaleReadIndexPending(group *groupState, status raftmember.RuntimeStatus) {
+	if group.idleReadIndexPending != 0 &&
+		(status.Term != group.idleReadIndexTerm || status.LeaderID != group.idleReadIndexLeader) {
+		group.idleReadIndexPending = 0
+		group.idleReadIndexTerm = 0
+		group.idleReadIndexLeader = 0
+	}
+}
+
 func (host *Host) noteIdleTick(group *groupState) {
 	if host == nil || group == nil {
 		return
@@ -481,12 +490,7 @@ func (host *Host) noteIdleTick(group *groupState) {
 	group.idleTicks++
 	if group.idleTicks == 1 && group.runtime != nil {
 		if status, err := group.runtime.Status(); err == nil {
-			if group.idleReadIndexPending != 0 &&
-				(status.Term != group.idleReadIndexTerm || status.LeaderID != group.idleReadIndexLeader) {
-				group.idleReadIndexPending = 0
-				group.idleReadIndexTerm = 0
-				group.idleReadIndexLeader = 0
-			}
+			clearStaleReadIndexPending(group, status)
 			group.idleLastTerm = status.Term
 			group.idleLastLeader = status.LeaderID
 			group.idleLastCommit = status.Commit
@@ -510,19 +514,15 @@ func (host *Host) maybeEnterIdleQuiescence(group *groupState) {
 	if group.idleTicks < host.quiescenceTicks {
 		return
 	}
-	if group.idleReadIndexPending != 0 && group.runtime != nil {
-		if status, err := group.runtime.Status(); err == nil &&
-			(status.Term != group.idleReadIndexTerm || status.LeaderID != group.idleReadIndexLeader) {
-			group.idleReadIndexPending = 0
-			group.idleReadIndexTerm = 0
-			group.idleReadIndexLeader = 0
-		}
-	}
-	if host.quiescenceBlocked(group) {
+	if group.runtime == nil || group.failure != nil || group.retiring {
 		return
 	}
 	status, err := group.runtime.Status()
 	if err != nil {
+		return
+	}
+	clearStaleReadIndexPending(group, status)
+	if host.quiescenceBlocked(group) {
 		return
 	}
 	if status.Term == 0 || status.LeaderID == 0 || status.LeadTransferee != 0 ||

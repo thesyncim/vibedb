@@ -316,47 +316,34 @@ func (s *debtSlab) freeSlot(slot uint64) {
 	s.freeList = append(s.freeList, slot)
 }
 
-func (s *debtSlab) addDebtCounter(class Class, bytes uint64, pinned bool) {
-	if pinned {
-		s.pinnedBytes += bytes
-		s.classPinned[class] += bytes
-		s.pinnedEntries++
-	} else {
-		s.activeBytes += bytes
-		s.classActive[class] += bytes
-		s.activeEntries++
+func subClamped(dst *uint64, delta uint64) {
+	if delta >= *dst {
+		*dst = 0
+		return
 	}
+	*dst -= delta
+}
+
+func (s *debtSlab) debtCounters(class Class, pinned bool) (total, perClass, entries *uint64) {
+	if pinned {
+		return &s.pinnedBytes, &s.classPinned[class], &s.pinnedEntries
+	}
+	return &s.activeBytes, &s.classActive[class], &s.activeEntries
+}
+
+func (s *debtSlab) addDebtCounter(class Class, bytes uint64, pinned bool) {
+	total, perClass, entries := s.debtCounters(class, pinned)
+	*total += bytes
+	*perClass += bytes
+	*entries++
 }
 
 func (s *debtSlab) subDebtCounter(class Class, bytes uint64, pinned bool) {
-	if pinned {
-		if bytes >= s.pinnedBytes {
-			s.pinnedBytes = 0
-		} else {
-			s.pinnedBytes -= bytes
-		}
-		if bytes >= s.classPinned[class] {
-			s.classPinned[class] = 0
-		} else {
-			s.classPinned[class] -= bytes
-		}
-		if s.pinnedEntries > 0 {
-			s.pinnedEntries--
-		}
-	} else {
-		if bytes >= s.activeBytes {
-			s.activeBytes = 0
-		} else {
-			s.activeBytes -= bytes
-		}
-		if bytes >= s.classActive[class] {
-			s.classActive[class] = 0
-		} else {
-			s.classActive[class] -= bytes
-		}
-		if s.activeEntries > 0 {
-			s.activeEntries--
-		}
+	total, perClass, entries := s.debtCounters(class, pinned)
+	subClamped(total, bytes)
+	subClamped(perClass, bytes)
+	if *entries > 0 {
+		*entries--
 	}
 }
 
@@ -364,25 +351,14 @@ func (s *debtSlab) adjustDebtBytes(class Class, oldBytes, newBytes uint64, pinne
 	if newBytes == oldBytes {
 		return
 	}
-	if pinned {
-		if newBytes > oldBytes {
-			delta := newBytes - oldBytes
-			s.pinnedBytes += delta
-			s.classPinned[class] += delta
-		} else {
-			delta := oldBytes - newBytes
-			s.pinnedBytes -= delta
-			s.classPinned[class] -= delta
-		}
-		return
-	}
+	total, perClass, _ := s.debtCounters(class, pinned)
 	if newBytes > oldBytes {
 		delta := newBytes - oldBytes
-		s.activeBytes += delta
-		s.classActive[class] += delta
-	} else {
-		delta := oldBytes - newBytes
-		s.activeBytes -= delta
-		s.classActive[class] -= delta
+		*total += delta
+		*perClass += delta
+		return
 	}
+	delta := oldBytes - newBytes
+	*total -= delta
+	*perClass -= delta
 }
