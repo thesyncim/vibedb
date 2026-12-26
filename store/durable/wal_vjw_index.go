@@ -13,16 +13,16 @@ type sotaPKEntry struct {
 }
 
 // sotaPKMap is a 100% pointer-free 16-byte/slot open-addressed hash table
-// mapping int64 PKs to dense delta slot indices. LSNs live in a parallel slice
-// indexed by slot (tombstone LSNs tracked separately) so hot buffered lookups
-// and inserts hit 2x better cache density.
+// mapping int64 PKs to dense delta slot indices. LSNs live in parallel
+// pointer-free slices (slotLSN for live entries, tombLSN for tombstones) so
+// hot buffered lookups and inserts hit high cache density with zero Go maps.
 type sotaPKMap struct {
-	entries  []sotaPKEntry
-	mask     uint64
-	live     int
-	used     int // live + tombstones
-	slotLSN  []uint64
-	tombLSNs map[int64]uint64 // only allocated if out-of-order strict delete occurs
+	entries []sotaPKEntry
+	mask    uint64
+	live    int
+	used    int // live + tombstones
+	slotLSN []uint64
+	tombLSN []uint64
 }
 
 func sotaHashPK(k int64) uint64 {
@@ -48,9 +48,7 @@ func (m *sotaPKMap) init(capHint int) {
 	m.live = 0
 	m.used = 0
 	m.slotLSN = m.slotLSN[:0]
-	if m.tombLSNs != nil {
-		clear(m.tombLSNs)
-	}
+	m.tombLSN = m.tombLSN[:0]
 }
 
 func (m *sotaPKMap) reset() {
@@ -58,9 +56,7 @@ func (m *sotaPKMap) reset() {
 	m.live = 0
 	m.used = 0
 	m.slotLSN = m.slotLSN[:0]
-	if m.tombLSNs != nil {
-		clear(m.tombLSNs)
-	}
+	m.tombLSN = m.tombLSN[:0]
 }
 
 func (m *sotaPKMap) grow() {
@@ -76,6 +72,7 @@ func (m *sotaPKMap) grow() {
 	m.mask = uint64(newSz - 1)
 	m.live = 0
 	m.used = 0
+	m.tombLSN = m.tombLSN[:0]
 	for i := range old {
 		if old[i].tag == 1 {
 			m.putNoLSNCheck(old[i].pk, old[i].slot)
@@ -104,7 +101,6 @@ func (m *sotaPKMap) recordSlotLSN(slot uint32, lsn uint64) {
 		return
 	}
 	if idx > len(m.slotLSN) {
-		need := idx + 1 - len(m.slotLSN)
 		if cap(m.slotLSN) < idx+1 {
 			ns := make([]uint64, idx+1, max(cap(m.slotLSN)*2, idx+1))
 			copy(ns, m.slotLSN)
@@ -112,17 +108,26 @@ func (m *sotaPKMap) recordSlotLSN(slot uint32, lsn uint64) {
 		} else {
 			m.slotLSN = m.slotLSN[:idx+1]
 		}
-		_ = need
 	}
 	m.slotLSN[idx] = lsn
+}
+
+func (m *sotaPKMap) recordTombLSN(slot uint32, lsn uint64) uint32 {
+	if slot != sotaDeltaEmpty && int(slot) < len(m.tombLSN) {
+		m.tombLSN[slot] = lsn
+		return slot
+	}
+	idx := uint32(len(m.tombLSN))
+	m.tombLSN = append(m.tombLSN, lsn)
+	return idx
 }
 
 func (m *sotaPKMap) entryLSN(e *sotaPKEntry) uint64 {
 	if e.tag == 1 && int(e.slot) < len(m.slotLSN) {
 		return m.slotLSN[e.slot]
 	}
-	if e.tag == 2 && m.tombLSNs != nil {
-		return m.tombLSNs[e.pk]
+	if e.tag == 2 && e.slot != sotaDeltaEmpty && int(e.slot) < len(m.tombLSN) {
+		return m.tombLSN[e.slot]
 	}
 	return 0
 }
@@ -161,8 +166,10 @@ func (m *sotaPKMap) getAny(pk int64) (slot uint32, lsn uint64, tag uint8) {
 	}
 }
 
-// put inserts or updates pk (only if lsn >= existing.lsn). Returns (updated, wasNewLive).
-func (m *sotaPKMap) put(pk int64, slot uint32, lsn uint64) (updated bool, added bool) {
+// probeForWrite ensures load-factor headroom and performs a single hash probe.
+// Returned target is the live/tombstone entry matching pk, or the insertion
+// index when tag == 0. No other mutation to m may occur before writing target.
+func (m *sotaPKMap) probeForWrite(pk int64) (target int, slot uint32, lsn uint64, tag uint8) {
 	if len(m.entries) == 0 {
 		m.init(64)
 	}
@@ -174,35 +181,13 @@ func (m *sotaPKMap) put(pk int64, slot uint32, lsn uint64) (updated bool, added 
 	for {
 		e := &m.entries[idx]
 		if e.tag == 0 {
-			target := int(idx)
 			if firstTomb >= 0 {
-				target = firstTomb
-				m.entries[target] = sotaPKEntry{pk: pk, slot: slot, tag: 1}
-				m.live++
-			} else {
-				m.entries[target] = sotaPKEntry{pk: pk, slot: slot, tag: 1}
-				m.live++
-				m.used++
+				return firstTomb, 0, 0, 0
 			}
-			m.recordSlotLSN(slot, lsn)
-			return true, true
+			return int(idx), 0, 0, 0
 		}
 		if e.pk == pk {
-			if lsn < m.entryLSN(e) {
-				return false, false
-			}
-			wasLive := e.tag == 1
-			e.slot = slot
-			e.tag = 1
-			m.recordSlotLSN(slot, lsn)
-			if !wasLive {
-				m.live++
-				if m.tombLSNs != nil {
-					delete(m.tombLSNs, pk)
-				}
-				return true, true
-			}
-			return true, false
+			return int(idx), e.slot, m.entryLSN(e), e.tag
 		}
 		if e.tag == 2 && firstTomb < 0 {
 			firstTomb = int(idx)
@@ -211,54 +196,59 @@ func (m *sotaPKMap) put(pk int64, slot uint32, lsn uint64) (updated bool, added 
 	}
 }
 
+// put inserts or updates pk (only if lsn >= existing.lsn). Returns (updated, wasNewLive).
+func (m *sotaPKMap) put(pk int64, slot uint32, lsn uint64) (updated bool, added bool) {
+	target, _, existingLSN, tag := m.probeForWrite(pk)
+	if tag == 0 {
+		if m.entries[target].tag == 0 {
+			m.used++
+		}
+		m.entries[target] = sotaPKEntry{pk: pk, slot: slot, tag: 1}
+		m.live++
+		m.recordSlotLSN(slot, lsn)
+		return true, true
+	}
+	if lsn < existingLSN {
+		return false, false
+	}
+	wasLive := tag == 1
+	m.entries[target].slot = slot
+	m.entries[target].tag = 1
+	m.recordSlotLSN(slot, lsn)
+	if !wasLive {
+		m.live++
+		return true, true
+	}
+	return true, false
+}
+
 // delete marks pk as tombstoned in delta (only if lsn >= existing.lsn).
 // Returns (applied, wasLiveInDelta).
 func (m *sotaPKMap) delete(pk int64, lsn uint64) (applied bool, wasLive bool) {
-	if len(m.entries) == 0 {
-		m.init(64)
-	}
-	if (m.used+1)*10 >= len(m.entries)*7 {
-		m.grow()
-	}
-	idx := sotaHashPK(pk) & m.mask
-	firstTomb := -1
-	for {
-		e := &m.entries[idx]
-		if e.tag == 0 {
-			target := int(idx)
-			if firstTomb >= 0 {
-				target = firstTomb
-			} else {
-				m.used++
-			}
-			m.entries[target] = sotaPKEntry{pk: pk, slot: sotaDeltaEmpty, tag: 2}
-			if m.tombLSNs == nil {
-				m.tombLSNs = make(map[int64]uint64, 16)
-			}
-			m.tombLSNs[pk] = lsn
-			return true, false
+	target, existingSlot, existingLSN, tag := m.probeForWrite(pk)
+	if tag == 0 {
+		if m.entries[target].tag == 0 {
+			m.used++
 		}
-		if e.pk == pk {
-			if lsn < m.entryLSN(e) {
-				return false, false
-			}
-			wasLive = e.tag == 1
-			e.slot = sotaDeltaEmpty
-			e.tag = 2
-			if m.tombLSNs == nil {
-				m.tombLSNs = make(map[int64]uint64, 16)
-			}
-			m.tombLSNs[pk] = lsn
-			if wasLive {
-				m.live--
-			}
-			return true, wasLive
-		}
-		if e.tag == 2 && firstTomb < 0 {
-			firstTomb = int(idx)
-		}
-		idx = (idx + 1) & m.mask
+		tSlot := m.recordTombLSN(sotaDeltaEmpty, lsn)
+		m.entries[target] = sotaPKEntry{pk: pk, slot: tSlot, tag: 2}
+		return true, false
 	}
+	if lsn < existingLSN {
+		return false, false
+	}
+	wasLive = tag == 1
+	prevTomb := sotaDeltaEmpty
+	if tag == 2 {
+		prevTomb = existingSlot
+	}
+	tSlot := m.recordTombLSN(prevTomb, lsn)
+	m.entries[target].slot = tSlot
+	m.entries[target].tag = 2
+	if wasLive {
+		m.live--
+	}
+	return true, wasLive
 }
 
 // --- Flat pointer-free delta columnar tier -----------------------------------

@@ -1,10 +1,184 @@
 package durable
 
 import (
+	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
+
+// swizzlePageTombstone marks a deleted slot in swizzlePageTable. Live
+// SwizzleHandles always have Gen != 0, so Slot=1, Gen=0 can never collide with
+// any live handle while preserving the full uint64 pageID domain (including 0
+// and math.MaxUint64).
+const swizzlePageTombstone = uint64(1) << 32
+
+func packSwizzleHandle(h storeio.SwizzleHandle) uint64 {
+	return (uint64(h.Slot) << 32) | uint64(h.Gen)
+}
+
+func unpackSwizzleHandle(v uint64) storeio.SwizzleHandle {
+	return storeio.SwizzleHandle{
+		Slot: uint32(v >> 32),
+		Gen:  uint32(v),
+	}
+}
+
+func swizzleHashPageID(k uint64) uint64 {
+	k ^= k >> 30
+	k *= 0xbf58476d1ce4e5b9
+	k ^= k >> 27
+	k *= 0x94d049bb133111eb
+	k ^= k >> 31
+	return k
+}
+
+type swizzlePageSlot struct {
+	key    atomic.Uint64
+	handle atomic.Uint64 // 0=empty, swizzlePageTombstone=deleted, low32!=0=live
+}
+
+// swizzlePageTable is an open-addressed, pointer-free (noscan) uint64 ->
+// SwizzleHandle directory. Writers hold SwizzleLeafCache.mu and bracket
+// mutations with seq odd/even transitions; readers issue pure atomic loads with
+// zero locks, zero atomic RMWs, and zero allocations.
+type swizzlePageTable struct {
+	slots []swizzlePageSlot
+	mask  uint64
+	live  int
+	used  int
+}
+
+func newSwizzlePageTable(capHint int) *swizzlePageTable {
+	sz := 16
+	need := capHint * 2
+	for sz < need {
+		sz <<= 1
+	}
+	return &swizzlePageTable{
+		slots: make([]swizzlePageSlot, sz),
+		mask:  uint64(sz - 1),
+	}
+}
+
+func (t *swizzlePageTable) get(pageID uint64) (storeio.SwizzleHandle, bool) {
+	if t == nil || len(t.slots) == 0 {
+		return storeio.SwizzleHandle{}, false
+	}
+	slots := t.slots
+	mask := t.mask
+	idx := swizzleHashPageID(pageID) & mask
+	for range len(slots) {
+		s := &slots[idx]
+		h := s.handle.Load()
+		if h == 0 {
+			return storeio.SwizzleHandle{}, false
+		}
+		if uint32(h) != 0 && s.key.Load() == pageID {
+			return unpackSwizzleHandle(h), true
+		}
+		idx = (idx + 1) & mask
+	}
+	return storeio.SwizzleHandle{}, false
+}
+
+func (t *swizzlePageTable) put(pageID uint64, h storeio.SwizzleHandle) *swizzlePageTable {
+	packed := packSwizzleHandle(h)
+	if (t.used+1)*10 >= len(t.slots)*7 {
+		newCap := len(t.slots) * 2
+		if t.live*4 < len(t.slots) {
+			newCap = len(t.slots)
+		}
+		nt := &swizzlePageTable{
+			slots: make([]swizzlePageSlot, newCap),
+			mask:  uint64(newCap - 1),
+		}
+		for i := range t.slots {
+			hv := t.slots[i].handle.Load()
+			if uint32(hv) == 0 {
+				continue
+			}
+			nt.insertFresh(t.slots[i].key.Load(), hv)
+		}
+		nt.insertFresh(pageID, packed)
+		return nt
+	}
+	idx := swizzleHashPageID(pageID) & t.mask
+	firstTomb := -1
+	for range len(t.slots) {
+		s := &t.slots[idx]
+		hv := s.handle.Load()
+		if hv == 0 {
+			target := int(idx)
+			if firstTomb >= 0 {
+				target = firstTomb
+			} else {
+				t.used++
+			}
+			t.slots[target].key.Store(pageID)
+			t.slots[target].handle.Store(packed)
+			t.live++
+			return t
+		}
+		if hv == swizzlePageTombstone {
+			if firstTomb < 0 {
+				firstTomb = int(idx)
+			}
+		} else if s.key.Load() == pageID {
+			s.handle.Store(packed)
+			return t
+		}
+		idx = (idx + 1) & t.mask
+	}
+	// Fallback (unreachable given load factor <= 0.7): grow and insert.
+	nt := newSwizzlePageTable(len(t.slots))
+	for i := range t.slots {
+		hv := t.slots[i].handle.Load()
+		if uint32(hv) == 0 {
+			continue
+		}
+		nt.insertFresh(t.slots[i].key.Load(), hv)
+	}
+	nt.insertFresh(pageID, packed)
+	return nt
+}
+
+func (t *swizzlePageTable) insertFresh(pageID, packed uint64) {
+	idx := swizzleHashPageID(pageID) & t.mask
+	for {
+		s := &t.slots[idx]
+		if s.handle.Load() == 0 {
+			s.key.Store(pageID)
+			s.handle.Store(packed)
+			t.live++
+			t.used++
+			return
+		}
+		idx = (idx + 1) & t.mask
+	}
+}
+
+func (t *swizzlePageTable) delete(pageID uint64) bool {
+	if t == nil || t.live == 0 {
+		return false
+	}
+	idx := swizzleHashPageID(pageID) & t.mask
+	for range len(t.slots) {
+		s := &t.slots[idx]
+		hv := s.handle.Load()
+		if hv == 0 {
+			return false
+		}
+		if uint32(hv) != 0 && s.key.Load() == pageID {
+			s.handle.Store(swizzlePageTombstone)
+			t.live--
+			return true
+		}
+		idx = (idx + 1) & t.mask
+	}
+	return false
+}
 
 // SwizzleLeafCache wraps storeio.SwizzleDir[T] to cache hot decoded VRS1 or
 // primary-leaf blocks behind compact 8-byte (slot, generation) handles with
@@ -12,15 +186,22 @@ import (
 //
 // Hot-path lookups (LookupHandle, PinHandle, UnpinHandle) bypass Go maps and
 // locks entirely via direct slice indexing + atomic generation validation at
-// 0 B/op, 0 allocs/op warm. pageToHandle is touched only on cold miss, Install,
-// or explicit EvictHandle.
+// 0 B/op, 0 allocs/op warm. LookupByPageID uses a lock-free, cache-line-padded
+// atomic open-addressed table so 16+ concurrent readers perform zero atomic
+// RMWs and zero cache-line bouncing.
 //
 // Zero background goroutines, zero unsafe, zero mutable string keys.
 type SwizzleLeafCache[T any] struct {
-	dir          *storeio.SwizzleDir[T]
-	mu           sync.RWMutex
-	pageToHandle map[uint64]storeio.SwizzleHandle
-	onEvict      func(pageID uint64, val *T)
+	dir *storeio.SwizzleDir[T]
+
+	_         [128]byte
+	seq       atomic.Uint64
+	pageIndex atomic.Pointer[swizzlePageTable]
+	_         [112]byte
+
+	mu         sync.Mutex // serializes Install / EvictHandle writers only
+	slotToPage []uint64   // reverse map for O(1) EvictHandle, guarded by mu
+	onEvict    func(pageID uint64, val *T)
 }
 
 // NewSwizzleLeafCache constructs a typed swizzle cache holding up to capacity
@@ -31,13 +212,16 @@ func NewSwizzleLeafCache[T any](capacity int, maxBytes uint64, onEvict func(page
 		capacity = 1
 	}
 	c := &SwizzleLeafCache[T]{
-		pageToHandle: make(map[uint64]storeio.SwizzleHandle, capacity),
-		onEvict:      onEvict,
+		slotToPage: make([]uint64, capacity),
+		onEvict:    onEvict,
 	}
-	// Note: dir.Install is called while c.mu is held, so removing pageID here
-	// never acquires c.mu recursively or inverts lock ordering.
+	c.pageIndex.Store(newSwizzlePageTable(capacity))
+	// Note: dir.Install/dir.Evict are called while c.mu is held, so mutating
+	// pageIndex here never acquires c.mu recursively or inverts lock ordering.
 	c.dir = storeio.NewSwizzleDir[T](capacity, maxBytes, func(pageID uint64, node *T) {
-		delete(c.pageToHandle, pageID)
+		c.seq.Add(1)
+		c.pageIndex.Load().delete(pageID)
+		c.seq.Add(1)
 		if c.onEvict != nil {
 			c.onEvict(pageID, node)
 		}
@@ -74,13 +258,25 @@ func (c *SwizzleLeafCache[T]) UnpinHandle(h storeio.SwizzleHandle) {
 
 // LookupByPageID performs a cold-path lookup by pageID and returns the swizzled
 // handle so callers can cache it for future lock-free LookupHandle hits.
+// Readers issue pure atomic loads with zero RMWs and 0 B/op, 0 allocs/op warm.
 func (c *SwizzleLeafCache[T]) LookupByPageID(pageID uint64) (*T, storeio.SwizzleHandle, bool) {
 	if c == nil {
 		return nil, storeio.SwizzleHandle{}, false
 	}
-	c.mu.RLock()
-	h, ok := c.pageToHandle[pageID]
-	c.mu.RUnlock()
+	var h storeio.SwizzleHandle
+	var ok bool
+	for {
+		s1 := c.seq.Load()
+		if s1&1 != 0 {
+			runtime.Gosched()
+			continue
+		}
+		tbl := c.pageIndex.Load()
+		h, ok = tbl.get(pageID)
+		if c.seq.Load() == s1 {
+			break
+		}
+	}
 	if !ok {
 		return nil, storeio.SwizzleHandle{}, false
 	}
@@ -98,19 +294,27 @@ func (c *SwizzleLeafCache[T]) Install(pageID uint64, node *T, nodeBytes uint64) 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if prev, exists := c.pageToHandle[pageID]; exists {
+	if prev, exists := c.pageIndex.Load().get(pageID); exists {
 		c.dir.Evict(prev)
-		delete(c.pageToHandle, pageID)
+		c.seq.Add(1)
+		c.pageIndex.Load().delete(pageID)
+		c.seq.Add(1)
 	}
 	h, err := c.dir.Install(pageID, node, nodeBytes)
 	if err != nil {
 		return storeio.SwizzleHandle{}, err
 	}
-	c.pageToHandle[pageID] = h
+	c.slotToPage[h.Slot] = pageID
+	c.seq.Add(1)
+	tbl := c.pageIndex.Load()
+	if next := tbl.put(pageID, h); next != tbl {
+		c.pageIndex.Store(next)
+	}
+	c.seq.Add(1)
 	return h, nil
 }
 
-// EvictHandle explicitly evicts h and clears its pageID mapping if still current.
+// EvictHandle explicitly evicts h and clears its pageID mapping in O(1).
 func (c *SwizzleLeafCache[T]) EvictHandle(h storeio.SwizzleHandle) (*T, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -118,11 +322,12 @@ func (c *SwizzleLeafCache[T]) EvictHandle(h storeio.SwizzleHandle) (*T, bool) {
 	if !ok {
 		return nil, false
 	}
-	for pid, cur := range c.pageToHandle {
-		if cur == h {
-			delete(c.pageToHandle, pid)
-			break
-		}
+	if int(h.Slot) < len(c.slotToPage) {
+		pid := c.slotToPage[h.Slot]
+		c.slotToPage[h.Slot] = 0
+		c.seq.Add(1)
+		c.pageIndex.Load().delete(pid)
+		c.seq.Add(1)
 	}
 	return node, true
 }

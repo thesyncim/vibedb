@@ -97,13 +97,13 @@ func (e *SOTAEngine) applyPutLocked(pk int64, row *SOTARow, lsn uint64) {
 	if lsn > e.maxAppliedLSN {
 		e.maxAppliedLSN = lsn
 	}
-	existingSlot, existingLSN, tag := e.delta.pkIndex.getAny(pk)
+	target, existingSlot, existingLSN, tag := e.delta.pkIndex.probeForWrite(pk)
 	if tag != 0 && lsn < existingLSN {
 		return
 	}
 	if tag == 1 {
 		e.delta.overwriteRow(existingSlot, row)
-		_, _ = e.delta.pkIndex.put(pk, existingSlot, lsn)
+		e.delta.pkIndex.recordSlotLSN(existingSlot, lsn)
 		e.deltaDirty.Store(true)
 		return
 	}
@@ -111,10 +111,17 @@ func (e *SOTAEngine) applyPutLocked(pk int64, row *SOTARow, lsn uint64) {
 	if tag == 2 {
 		// Replacing a tombstone in delta.
 		e.delta.tombCount--
-	} else if e.existsInHotOrColdLocked(pk) {
-		e.delta.hasOverrides = true
+	} else {
+		if e.delta.pkIndex.entries[target].tag == 0 {
+			e.delta.pkIndex.used++
+		}
+		if e.existsInHotOrColdLocked(pk) {
+			e.delta.hasOverrides = true
+		}
 	}
-	_, _ = e.delta.pkIndex.put(pk, slot, lsn)
+	e.delta.pkIndex.entries[target] = sotaPKEntry{pk: pk, slot: slot, tag: 1}
+	e.delta.pkIndex.live++
+	e.delta.pkIndex.recordSlotLSN(slot, lsn)
 	e.deltaDirty.Store(true)
 }
 
@@ -122,17 +129,23 @@ func (e *SOTAEngine) applyDeleteLocked(pk int64, lsn uint64) {
 	if lsn > e.maxAppliedLSN {
 		e.maxAppliedLSN = lsn
 	}
-	existingSlot, existingLSN, tag := e.delta.pkIndex.getAny(pk)
+	target, existingSlot, existingLSN, tag := e.delta.pkIndex.probeForWrite(pk)
 	if tag != 0 && lsn < existingLSN {
 		return
 	}
-	applied, wasLive := e.delta.pkIndex.delete(pk, lsn)
-	if !applied {
-		return
-	}
+	wasLive := tag == 1
 	if wasLive {
 		e.delta.live[existingSlot] = false
+		e.delta.pkIndex.live--
 	}
+	prevTomb := sotaDeltaEmpty
+	if tag == 2 {
+		prevTomb = existingSlot
+	} else if tag == 0 && e.delta.pkIndex.entries[target].tag == 0 {
+		e.delta.pkIndex.used++
+	}
+	tSlot := e.delta.pkIndex.recordTombLSN(prevTomb, lsn)
+	e.delta.pkIndex.entries[target] = sotaPKEntry{pk: pk, slot: tSlot, tag: 2}
 	if tag != 2 && (wasLive || e.existsInHotOrColdLocked(pk)) {
 		e.delta.tombCount++
 		e.delta.hasOverrides = true
@@ -318,8 +331,35 @@ func (e *SOTAEngine) Checkpoint() error {
 	return nil
 }
 
+type sotaPKOrder struct {
+	pk  int64
+	idx uint32
+}
+
 func (e *SOTAEngine) collectAllLiveRowsLocked() []SOTARow {
-	byPK := make(map[int64]SOTARow, int(e.coldCount)+e.delta.rows)
+	totalHint := int(e.coldCount) + e.delta.rows
+	// Fast path: when delta is empty, cold VPK1 leaves are already strictly
+	// sorted ascending by [minPK, maxPK] with zero duplicates.
+	if e.delta.rows == 0 && e.delta.tombCount == 0 {
+		out := make([]SOTARow, 0, totalHint)
+		for li := range e.leaves {
+			lv := &e.leaves[li].view
+			for r := range lv.Rows() {
+				var row SOTARow
+				for c, cs := range e.schema.Cols {
+					e.readColdColInto(li, r, c, cs.Kind, &row)
+				}
+				out = append(out, row)
+			}
+		}
+		return out
+	}
+
+	// Pointer-free dedup + 16-byte index sort (avoids Go map[int64]SOTARow and
+	// avoids swapping ~1.7 KB SOTARow structs during sorting).
+	var pkIdx sotaPKMap
+	pkIdx.init(max(64, totalHint))
+	pool := make([]SOTARow, 0, totalHint)
 
 	// 1. Seed from cold VPK1 leaves.
 	for li := range e.leaves {
@@ -329,7 +369,9 @@ func (e *SOTAEngine) collectAllLiveRowsLocked() []SOTARow {
 			for c, cs := range e.schema.Cols {
 				e.readColdColInto(li, r, c, cs.Kind, &row)
 			}
-			byPK[row.Ints[0]] = row
+			slot := uint32(len(pool))
+			pool = append(pool, row)
+			pkIdx.putNoLSNCheck(row.Ints[0], slot)
 		}
 	}
 
@@ -339,28 +381,48 @@ func (e *SOTAEngine) collectAllLiveRowsLocked() []SOTARow {
 		if ent.tag == 0 {
 			continue
 		}
+		target, existingSlot, _, tag := pkIdx.probeForWrite(ent.pk)
 		if ent.tag == 2 {
-			delete(byPK, ent.pk)
+			if tag == 1 {
+				pkIdx.entries[target].tag = 2
+				pkIdx.live--
+			}
 			continue
 		}
-		var row SOTARow
-		e.delta.readRowInto(ent.slot, &row)
-		byPK[ent.pk] = row
+		if tag == 1 {
+			e.delta.readRowInto(ent.slot, &pool[existingSlot])
+			continue
+		}
+		slot := uint32(len(pool))
+		pool = append(pool, SOTARow{})
+		e.delta.readRowInto(ent.slot, &pool[slot])
+		if pkIdx.entries[target].tag == 0 {
+			pkIdx.used++
+		}
+		pkIdx.entries[target] = sotaPKEntry{pk: ent.pk, slot: slot, tag: 1}
+		pkIdx.live++
 	}
 
-	out := make([]SOTARow, 0, len(byPK))
-	for _, r := range byPK {
-		out = append(out, r)
+	order := make([]sotaPKOrder, 0, pkIdx.live)
+	for i := range pkIdx.entries {
+		ent := &pkIdx.entries[i]
+		if ent.tag == 1 {
+			order = append(order, sotaPKOrder{pk: ent.pk, idx: ent.slot})
+		}
 	}
-	slices.SortFunc(out, func(a, b SOTARow) int {
-		if a.Ints[0] < b.Ints[0] {
+	slices.SortFunc(order, func(a, b sotaPKOrder) int {
+		if a.pk < b.pk {
 			return -1
 		}
-		if a.Ints[0] > b.Ints[0] {
+		if a.pk > b.pk {
 			return 1
 		}
 		return 0
 	})
+	out := make([]SOTARow, len(order))
+	for i, o := range order {
+		out[i] = pool[o.idx]
+	}
 	return out
 }
 

@@ -1,6 +1,9 @@
 package durable
 
 import (
+	"encoding/binary"
+	"math/bits"
+
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -452,6 +455,82 @@ func (hf *sotaHotFast) getInt64(col, row int) (int64, bool) {
 	return hf.intCol[slot].get(row)
 }
 
+func swarByteRangeMask(x, lo7, notLo8, span7 uint64, spanHigh bool) uint64 {
+	const swarMSB = uint64(0x8080808080808080)
+	d := ((x | swarMSB) - lo7) ^ ((x ^ notLo8) & swarMSB)
+	if spanHigh {
+		return (^d | ((span7 | swarMSB) - (d &^ swarMSB))) & swarMSB
+	}
+	return ^d & ((span7 | swarMSB) - (d &^ swarMSB)) & swarMSB
+}
+
+func (c *sotaHotIntCol) sumAll(n int) int64 {
+	switch c.bitWidth {
+	case 0:
+		return int64(n) * c.base
+	case 8:
+		var s0, s1, s2, s3 int64
+		v := c.vals8[:n]
+		i := 0
+		for ; i+3 < n; i += 4 {
+			s0 += int64(v[i])
+			s1 += int64(v[i+1])
+			s2 += int64(v[i+2])
+			s3 += int64(v[i+3])
+		}
+		dsum := s0 + s1 + s2 + s3
+		for ; i < n; i++ {
+			dsum += int64(v[i])
+		}
+		return dsum + int64(n)*c.base
+	case 16:
+		var s0, s1, s2, s3 int64
+		v := c.vals16[:n]
+		i := 0
+		for ; i+3 < n; i += 4 {
+			s0 += int64(v[i])
+			s1 += int64(v[i+1])
+			s2 += int64(v[i+2])
+			s3 += int64(v[i+3])
+		}
+		dsum := s0 + s1 + s2 + s3
+		for ; i < n; i++ {
+			dsum += int64(v[i])
+		}
+		return dsum + int64(n)*c.base
+	case 32:
+		var s0, s1, s2, s3 int64
+		v := c.vals32[:n]
+		i := 0
+		for ; i+3 < n; i += 4 {
+			s0 += int64(v[i])
+			s1 += int64(v[i+1])
+			s2 += int64(v[i+2])
+			s3 += int64(v[i+3])
+		}
+		dsum := s0 + s1 + s2 + s3
+		for ; i < n; i++ {
+			dsum += int64(v[i])
+		}
+		return dsum + int64(n)*c.base
+	default:
+		var s0, s1, s2, s3 int64
+		v := c.vals64[:n]
+		i := 0
+		for ; i+3 < n; i += 4 {
+			s0 += v[i]
+			s1 += v[i+1]
+			s2 += v[i+2]
+			s3 += v[i+3]
+		}
+		sum := s0 + s1 + s2 + s3
+		for ; i < n; i++ {
+			sum += v[i]
+		}
+		return sum
+	}
+}
+
 func (hf *sotaHotFast) filterSumInt64(filterCol int, lo, hi int64, sumCol int) (int64, int64) {
 	fSlot := hf.colMap[filterCol]
 	sSlot := hf.colMap[sumCol]
@@ -465,23 +544,155 @@ func (hf *sotaHotFast) filterSumInt64(filterCol int, lo, hi int64, sumCol int) (
 		return 0, 0
 	}
 	if fc.allValid && sc.allValid {
-		// 8-way unrolled branchless unsigned-range loops (>2-5B rows/s/core, 0 B/0).
-		if fc.bitWidth == 8 && sc.bitWidth == 16 {
-			loRel := lo - fc.base
-			hiRel := hi - fc.base
-			if loRel < 0 {
-				loRel = 0
-			}
-			if loRel > 255 || hiRel < 0 {
+		// All rows match when predicate covers the entire [minVal, maxVal] domain.
+		if lo <= fc.minVal && hi >= fc.maxVal {
+			return int64(n), sc.sumAll(n)
+		}
+		const (
+			swarMSB = uint64(0x8080808080808080)
+			swarLSB = uint64(0x0101010101010101)
+		)
+		if fc.bitWidth == 8 {
+			loRel := max(int64(0), lo-fc.base)
+			hiRel := min(int64(255), hi-fc.base)
+			if loRel > hiRel {
 				return 0, 0
-			}
-			if hiRel > 255 {
-				hiRel = 255
 			}
 			loU := uint8(loRel)
 			spanU := uint8(hiRel - loRel)
+			lo7 := uint64(loU&0x7f) * swarLSB
+			notLo8 := ^(uint64(loU) * swarLSB)
+			span7 := uint64(spanU&0x7f) * swarLSB
+			spanHigh := spanU >= 128
 			fv := fc.vals8[:n]
-			sv := sc.vals16[:n]
+			_ = fv[n-1]
+			switch sc.bitWidth {
+			case 0:
+				var c int64
+				i := 0
+				for ; i+7 < n; i += 8 {
+					x := binary.LittleEndian.Uint64(fv[i:])
+					m := swarByteRangeMask(x, lo7, notLo8, span7, spanHigh)
+					c += int64(bits.OnesCount64(m))
+				}
+				for ; i < n; i++ {
+					if fv[i]-loU <= spanU {
+						c++
+					}
+				}
+				return c, c * sc.base
+			case 8:
+				sv := sc.vals8[:n]
+				_ = sv[n-1]
+				var c, dsum int64
+				i := 0
+				for ; i+7 < n; i += 8 {
+					x := binary.LittleEndian.Uint64(fv[i:])
+					m := swarByteRangeMask(x, lo7, notLo8, span7, spanHigh)
+					if m == 0 {
+						continue
+					}
+					if m == swarMSB {
+						c += 8
+						dsum += int64(sv[i]) + int64(sv[i+1]) + int64(sv[i+2]) + int64(sv[i+3]) +
+							int64(sv[i+4]) + int64(sv[i+5]) + int64(sv[i+6]) + int64(sv[i+7])
+						continue
+					}
+					c += int64(bits.OnesCount64(m))
+					dsum += (int64(sv[i]) & -int64((m>>7)&1)) +
+						(int64(sv[i+1]) & -int64((m>>15)&1)) +
+						(int64(sv[i+2]) & -int64((m>>23)&1)) +
+						(int64(sv[i+3]) & -int64((m>>31)&1)) +
+						(int64(sv[i+4]) & -int64((m>>39)&1)) +
+						(int64(sv[i+5]) & -int64((m>>47)&1)) +
+						(int64(sv[i+6]) & -int64((m>>55)&1)) +
+						(int64(sv[i+7]) & -int64(m>>63))
+				}
+				for ; i < n; i++ {
+					if fv[i]-loU <= spanU {
+						c++
+						dsum += int64(sv[i])
+					}
+				}
+				return c, dsum + c*sc.base
+			case 16:
+				sv := sc.vals16[:n]
+				_ = sv[n-1]
+				var c, dsum int64
+				i := 0
+				for ; i+7 < n; i += 8 {
+					x := binary.LittleEndian.Uint64(fv[i:])
+					m := swarByteRangeMask(x, lo7, notLo8, span7, spanHigh)
+					if m == 0 {
+						continue
+					}
+					if m == swarMSB {
+						c += 8
+						dsum += int64(sv[i]) + int64(sv[i+1]) + int64(sv[i+2]) + int64(sv[i+3]) +
+							int64(sv[i+4]) + int64(sv[i+5]) + int64(sv[i+6]) + int64(sv[i+7])
+						continue
+					}
+					c += int64(bits.OnesCount64(m))
+					dsum += (int64(sv[i]) & -int64((m>>7)&1)) +
+						(int64(sv[i+1]) & -int64((m>>15)&1)) +
+						(int64(sv[i+2]) & -int64((m>>23)&1)) +
+						(int64(sv[i+3]) & -int64((m>>31)&1)) +
+						(int64(sv[i+4]) & -int64((m>>39)&1)) +
+						(int64(sv[i+5]) & -int64((m>>47)&1)) +
+						(int64(sv[i+6]) & -int64((m>>55)&1)) +
+						(int64(sv[i+7]) & -int64(m>>63))
+				}
+				for ; i < n; i++ {
+					if fv[i]-loU <= spanU {
+						c++
+						dsum += int64(sv[i])
+					}
+				}
+				return c, dsum + c*sc.base
+			case 32:
+				sv := sc.vals32[:n]
+				_ = sv[n-1]
+				var c, dsum int64
+				i := 0
+				for ; i+7 < n; i += 8 {
+					x := binary.LittleEndian.Uint64(fv[i:])
+					m := swarByteRangeMask(x, lo7, notLo8, span7, spanHigh)
+					if m == 0 {
+						continue
+					}
+					if m == swarMSB {
+						c += 8
+						dsum += int64(sv[i]) + int64(sv[i+1]) + int64(sv[i+2]) + int64(sv[i+3]) +
+							int64(sv[i+4]) + int64(sv[i+5]) + int64(sv[i+6]) + int64(sv[i+7])
+						continue
+					}
+					c += int64(bits.OnesCount64(m))
+					dsum += (int64(sv[i]) & -int64((m>>7)&1)) +
+						(int64(sv[i+1]) & -int64((m>>15)&1)) +
+						(int64(sv[i+2]) & -int64((m>>23)&1)) +
+						(int64(sv[i+3]) & -int64((m>>31)&1)) +
+						(int64(sv[i+4]) & -int64((m>>39)&1)) +
+						(int64(sv[i+5]) & -int64((m>>47)&1)) +
+						(int64(sv[i+6]) & -int64((m>>55)&1)) +
+						(int64(sv[i+7]) & -int64(m>>63))
+				}
+				for ; i < n; i++ {
+					if fv[i]-loU <= spanU {
+						c++
+						dsum += int64(sv[i])
+					}
+				}
+				return c, dsum + c*sc.base
+			}
+		}
+		if fc.bitWidth == 16 && sc.bitWidth == 16 {
+			loRel := max(int64(0), lo-fc.base)
+			hiRel := min(int64(65535), hi-fc.base)
+			if loRel > hiRel {
+				return 0, 0
+			}
+			loU, spanU := uint16(loRel), uint16(hiRel-loRel)
+			fv, sv := fc.vals16[:n], sc.vals16[:n]
 			_ = fv[n-1]
 			_ = sv[n-1]
 			var c0, c1, c2, c3 int64
@@ -532,45 +743,61 @@ func (hf *sotaHotFast) filterSumInt64(filterCol int, lo, hi int64, sumCol int) (
 			}
 			return c, dsum + c*sc.base
 		}
-		if fc.bitWidth == 8 && sc.bitWidth == 32 {
-			loRel := max(int64(0), lo-fc.base)
-			hiRel := min(int64(255), hi-fc.base)
-			if loRel > hiRel {
-				return 0, 0
-			}
-			loU, spanU := uint8(loRel), uint8(hiRel-loRel)
-			fv, sv := fc.vals8[:n], sc.vals32[:n]
-			_ = fv[n-1]
-			_ = sv[n-1]
-			var c, dsum int64
-			for i := range n {
-				var m int64
-				if fv[i]-loU <= spanU {
-					m = 1
-				}
-				c += m
-				dsum += int64(sv[i]) & -m
-			}
-			return c, dsum + c*sc.base
-		}
-		if fc.bitWidth == 16 && sc.bitWidth == 16 {
+		if fc.bitWidth == 16 && sc.bitWidth == 32 {
 			loRel := max(int64(0), lo-fc.base)
 			hiRel := min(int64(65535), hi-fc.base)
 			if loRel > hiRel {
 				return 0, 0
 			}
 			loU, spanU := uint16(loRel), uint16(hiRel-loRel)
-			fv, sv := fc.vals16[:n], sc.vals16[:n]
+			fv, sv := fc.vals16[:n], sc.vals32[:n]
 			_ = fv[n-1]
 			_ = sv[n-1]
-			var c, dsum int64
-			for i := range n {
-				var m int64
+			var c0, c1, c2, c3 int64
+			var s0, s1, s2, s3 int64
+			i := 0
+			for ; i+7 < n; i += 8 {
+				var m0, m1, m2, m3, m4, m5, m6, m7 int64
 				if fv[i]-loU <= spanU {
-					m = 1
+					m0 = 1
 				}
-				c += m
-				dsum += int64(sv[i]) & -m
+				if fv[i+1]-loU <= spanU {
+					m1 = 1
+				}
+				if fv[i+2]-loU <= spanU {
+					m2 = 1
+				}
+				if fv[i+3]-loU <= spanU {
+					m3 = 1
+				}
+				if fv[i+4]-loU <= spanU {
+					m4 = 1
+				}
+				if fv[i+5]-loU <= spanU {
+					m5 = 1
+				}
+				if fv[i+6]-loU <= spanU {
+					m6 = 1
+				}
+				if fv[i+7]-loU <= spanU {
+					m7 = 1
+				}
+				c0 += m0 + m4
+				c1 += m1 + m5
+				c2 += m2 + m6
+				c3 += m3 + m7
+				s0 += (int64(sv[i]) & -m0) + (int64(sv[i+4]) & -m4)
+				s1 += (int64(sv[i+1]) & -m1) + (int64(sv[i+5]) & -m5)
+				s2 += (int64(sv[i+2]) & -m2) + (int64(sv[i+6]) & -m6)
+				s3 += (int64(sv[i+3]) & -m3) + (int64(sv[i+7]) & -m7)
+			}
+			c := c0 + c1 + c2 + c3
+			dsum := s0 + s1 + s2 + s3
+			for ; i < n; i++ {
+				if fv[i]-loU <= spanU {
+					c++
+					dsum += int64(sv[i])
+				}
 			}
 			return c, dsum + c*sc.base
 		}
