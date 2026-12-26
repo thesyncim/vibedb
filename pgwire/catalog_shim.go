@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -269,13 +270,12 @@ type catalogAnswer struct {
 	views    []sqldriver.ViewInfo
 	roles    []sqldriver.RoleInfo
 	oids     []catalogOIDEntry
-	oidMap   map[string]uint32
+	oidMap   *bytemap.Table[uint32]
 }
 
 func (a *catalogAnswer) oidByName(name string) (uint32, bool) {
 	if a.oidMap != nil {
-		oid, ok := a.oidMap[name]
-		return oid, ok
+		return a.oidMap.GetString(name)
 	}
 	for i := range a.oids {
 		if a.oids[i].name == name {
@@ -438,45 +438,50 @@ func respondListDatabases(a *catalogAnswer, _ string) *fixedResult {
 	// under the name the session connected to. Encoding is genuinely UTF8 —
 	// the server refuses every other client_encoding — and the locale and ACL
 	// columns are NULL because no locale and no privilege catalog exist here.
-	return catalogResult(
-		textCols("Name", "Owner", "Encoding", "Locale Provider", "Collate",
-			"Ctype", "Locale", "ICU Rules", "Access privileges"),
-		[][]*string{{
-			strPtr(a.database), strPtr(a.user), strPtr("UTF8"),
-			nil, nil, nil, nil, nil, nil,
-		}},
-	)
+	cols := textCols("Name", "Owner", "Encoding", "Locale Provider", "Collate",
+		"Ctype", "Locale", "ICU Rules", "Access privileges")
+	b := newCatalogRowBuilder(len(cols), 1)
+	b.add(a.database)
+	b.add(a.user)
+	b.add("UTF8")
+	for range 6 {
+		b.addNull()
+	}
+	return catalogResult(cols, b.materialize())
 }
 
 func respondListSchemas(a *catalogAnswer, _ string) *fixedResult {
-	return catalogResult(
-		textCols("Name", "Owner"),
-		[][]*string{{strPtr("public"), strPtr(a.user)}},
-	)
+	cols := textCols("Name", "Owner")
+	b := newCatalogRowBuilder(len(cols), 1)
+	b.add("public")
+	b.add(a.user)
+	return catalogResult(cols, b.materialize())
 }
 
 // respondListRelations serves both \dt and \d with no pattern: this catalog
 // holds tables and nothing else, so the two relation lists are the same list.
 func respondListRelations(a *catalogAnswer, _ string) *fixedResult {
-	rows := make([][]*string, 0, len(a.tables))
+	cols := textCols("Schema", "Name", "Type", "Owner")
+	b := newCatalogRowBuilder(len(cols), len(a.tables))
 	for i := range a.tables {
-		rows = append(rows, []*string{
-			strPtr("public"), strPtr(a.tables[i].Name),
-			strPtr("table"), strPtr(a.user),
-		})
+		b.add("public")
+		b.add(a.tables[i].Name)
+		b.add("table")
+		b.add(a.user)
 	}
-	return catalogResult(textCols("Schema", "Name", "Type", "Owner"), rows)
+	return catalogResult(cols, b.materialize())
 }
 
 func respondListViews(a *catalogAnswer, _ string) *fixedResult {
-	rows := make([][]*string, 0, len(a.views))
+	cols := textCols("Schema", "Name", "Type", "Owner")
+	b := newCatalogRowBuilder(len(cols), len(a.views))
 	for i := range a.views {
-		rows = append(rows, []*string{
-			strPtr("public"), strPtr(a.views[i].Name),
-			strPtr("view"), strPtr(a.user),
-		})
+		b.add("public")
+		b.add(a.views[i].Name)
+		b.add("view")
+		b.add(a.user)
 	}
-	return catalogResult(textCols("Schema", "Name", "Type", "Owner"), rows)
+	return catalogResult(cols, b.materialize())
 }
 
 func respondListFunctions(*catalogAnswer, string) *fixedResult {
@@ -504,41 +509,30 @@ func respondListRoles(a *catalogAnswer, _ string) *fixedResult {
 	if a == nil || len(a.roles) == 0 {
 		return catalogResult(cols, nil)
 	}
-	pgBool := func(b bool) *string {
-		if b {
-			return strPtr("t")
-		}
-		return strPtr("f")
-	}
-	rows := make([][]*string, 0, len(a.roles))
+	b := newCatalogRowBuilder(len(cols), len(a.roles))
 	for _, r := range a.roles {
 		if strings.HasPrefix(r.Name, "pg_") {
 			continue
 		}
-		var validUntil *string
-		if r.ValidUntil != "" {
-			validUntil = strPtr(r.ValidUntil)
-		}
-		rows = append(rows, []*string{
-			strPtr(r.Name),
-			pgBool(r.Superuser),
-			pgBool(r.Inherit),
-			pgBool(r.CreateRole),
-			pgBool(r.CreateDB),
-			pgBool(r.CanLogin),
-			strPtr(strconv.FormatInt(int64(r.ConnLimit), 10)),
-			validUntil,
-			pgBool(r.Replication),
-			pgBool(r.BypassRLS),
-		})
+		b.add(r.Name)
+		b.addBool(r.Superuser)
+		b.addBool(r.Inherit)
+		b.addBool(r.CreateRole)
+		b.addBool(r.CreateDB)
+		b.addBool(r.CanLogin)
+		b.addInt64(int64(r.ConnLimit))
+		b.addOpt(r.ValidUntil, r.ValidUntil != "")
+		b.addBool(r.Replication)
+		b.addBool(r.BypassRLS)
 	}
-	return catalogResult(cols, rows)
+	return catalogResult(cols, b.materialize())
 }
 
 func respondListIndexes(a *catalogAnswer, _ string) *fixedResult {
 	// Each table contributes its synthetic primary-key index plus its declared
 	// exact indexes. psql's query orders by (schema, name); the single schema
 	// makes that an order by index name.
+	cols := textCols("Schema", "Name", "Type", "Owner", "Table")
 	type indexRow struct{ name, table string }
 	entries := make([]indexRow, 0, 2*len(a.tables))
 	for i := range a.tables {
@@ -555,14 +549,15 @@ func respondListIndexes(a *catalogAnswer, _ string) *fixedResult {
 			entries[j], entries[j-1] = entries[j-1], entries[j]
 		}
 	}
-	rows := make([][]*string, 0, len(entries))
+	b := newCatalogRowBuilder(len(cols), len(entries))
 	for _, entry := range entries {
-		rows = append(rows, []*string{
-			strPtr("public"), strPtr(entry.name), strPtr("index"),
-			strPtr(a.user), strPtr(entry.table),
-		})
+		b.add("public")
+		b.add(entry.name)
+		b.add("index")
+		b.add(a.user)
+		b.add(entry.table)
 	}
-	return catalogResult(textCols("Schema", "Name", "Type", "Owner", "Table"), rows)
+	return catalogResult(cols, b.materialize())
 }
 
 func respondResolveOid(a *catalogAnswer, name string) *fixedResult {
@@ -582,8 +577,11 @@ func respondResolveOid(a *catalogAnswer, name string) *fixedResult {
 	if !ok {
 		return catalogResult(cols, nil)
 	}
-	oid := strconv.FormatUint(uint64(tableOID), 10)
-	return catalogResult(cols, [][]*string{{strPtr(oid), strPtr("public"), strPtr(t.Name)}})
+	b := newCatalogRowBuilder(len(cols), 1)
+	b.addUint64(uint64(tableOID))
+	b.add("public")
+	b.add(t.Name)
+	return catalogResult(cols, b.materialize())
 }
 
 func respondTableDetail(a *catalogAnswer, capture string) *fixedResult {
@@ -619,11 +617,23 @@ func respondTableDetail(a *catalogAnswer, capture string) *fixedResult {
 			relhasindex = "f"
 		}
 	}
-	return catalogResult(cols, [][]*string{{
-		strPtr("0"), strPtr(relkind), strPtr(relhasindex), strPtr("f"), strPtr("f"),
-		strPtr("f"), strPtr("f"), strPtr("f"), strPtr("f"), strPtr(""),
-		strPtr("0"), strPtr(""), strPtr("p"), strPtr("d"), nil,
-	}})
+	b := newCatalogRowBuilder(len(cols), 1)
+	b.add("0")
+	b.add(relkind)
+	b.add(relhasindex)
+	b.add("f")
+	b.add("f")
+	b.add("f")
+	b.add("f")
+	b.add("f")
+	b.add("f")
+	b.add("")
+	b.add("0")
+	b.add("")
+	b.add("p")
+	b.add("d")
+	b.addNull()
+	return catalogResult(cols, b.materialize())
 }
 
 func respondTableColumns(a *catalogAnswer, capture string) *fixedResult {
@@ -640,25 +650,18 @@ func respondTableColumns(a *catalogAnswer, capture string) *fixedResult {
 	if t == nil {
 		return catalogResult(cols, nil)
 	}
-	rows := make([][]*string, 0, len(t.Columns))
+	b := newCatalogRowBuilder(len(cols), len(t.Columns))
 	for _, col := range t.Columns {
-		notNull := "f"
-		// NOT NULL in this dialect is "must be present and may not be null",
-		// which is exactly the pair the catalog stores separately.
-		if col.Required && col.Types&sqlast.TypeNull == 0 {
-			notNull = "t"
-		}
-		rows = append(rows, []*string{
-			strPtr(pointerDisplayName(col.Path)),
-			strPtr(catalogColumnTypeName(col.Types)),
-			nil,             // no column defaults exist
-			strPtr(notNull), //
-			nil,             // no collations exist
-			strPtr(""),      // attidentity: never an identity column
-			strPtr(""),      // attgenerated: never generated
-		})
+		notNull := col.Required && col.Types&sqlast.TypeNull == 0
+		b.add(pointerDisplayName(col.Path))
+		b.add(catalogColumnTypeName(col.Types))
+		b.addNull() // no column defaults exist
+		b.addBool(notNull)
+		b.addNull() // no collations exist
+		b.add("")   // attidentity: never an identity column
+		b.add("")   // attgenerated: never generated
 	}
-	return catalogResult(cols, rows)
+	return catalogResult(cols, b.materialize())
 }
 
 func respondTableIndexes(a *catalogAnswer, capture string) *fixedResult {
@@ -684,14 +687,22 @@ func respondTableIndexes(a *catalogAnswer, capture string) *fixedResult {
 	// psql orders primary first, then by index name; it prints the text after
 	// " USING " in the definition, so "USING exact (id)" renders as
 	// "exact (id)" — the honest spelling of what these indexes are.
+	b := newCatalogRowBuilder(len(cols), 1+len(t.Indexes))
 	primaryColumn := pointerDisplayName(t.PrimaryKey)
-	rows := [][]*string{{
-		strPtr(t.Name + "_pkey"), strPtr("t"), strPtr("t"), strPtr("f"), strPtr("t"),
-		strPtr("CREATE UNIQUE INDEX " + t.Name + "_pkey ON public." + t.Name +
-			" USING exact (" + primaryColumn + ")"),
-		strPtr("PRIMARY KEY (" + primaryColumn + ")"),
-		strPtr("p"), strPtr("f"), strPtr("f"), strPtr("f"), strPtr("0"), strPtr("f"),
-	}}
+	b.add(t.Name + "_pkey")
+	b.add("t")
+	b.add("t")
+	b.add("f")
+	b.add("t")
+	b.add("CREATE UNIQUE INDEX " + t.Name + "_pkey ON public." + t.Name +
+		" USING exact (" + primaryColumn + ")")
+	b.add("PRIMARY KEY (" + primaryColumn + ")")
+	b.add("p")
+	b.add("f")
+	b.add("f")
+	b.add("f")
+	b.add("0")
+	b.add("f")
 	sorted := make([]sqldriver.IndexInfo, len(t.Indexes))
 	copy(sorted, t.Indexes)
 	for i := 1; i < len(sorted); i++ {
@@ -710,14 +721,22 @@ func respondTableIndexes(a *catalogAnswer, capture string) *fixedResult {
 			unique = "t"
 			definition = "CREATE UNIQUE INDEX "
 		}
-		rows = append(rows, []*string{
-			strPtr(index.Name), strPtr("f"), strPtr(unique), strPtr("f"), strPtr("t"),
-			strPtr(definition + index.Name + " ON public." + t.Name +
-				" USING exact (" + strings.Join(display, ", ") + ")"),
-			nil, nil, nil, nil, strPtr("f"), strPtr("0"), nil,
-		})
+		b.add(index.Name)
+		b.add("f")
+		b.add(unique)
+		b.add("f")
+		b.add("t")
+		b.add(definition + index.Name + " ON public." + t.Name +
+			" USING exact (" + strings.Join(display, ", ") + ")")
+		b.addNull()
+		b.addNull()
+		b.addNull()
+		b.addNull()
+		b.add("f")
+		b.add("0")
+		b.addNull()
 	}
-	return catalogResult(cols, rows)
+	return catalogResult(cols, b.materialize())
 }
 
 // The remaining \d follow-up queries ask about catalogs that have no

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
@@ -320,18 +321,19 @@ func parseCopyIdent(s *scanner) (string, error) {
 	}
 	if s.src[s.pos] == '"' {
 		s.pos++
-		var b strings.Builder
+		var stack [128]byte
+		buf := stack[:0]
 		for s.pos < len(s.src) {
 			if s.src[s.pos] == '"' {
 				if s.pos+1 < len(s.src) && s.src[s.pos+1] == '"' {
-					b.WriteByte('"')
+					buf = append(buf, '"')
 					s.pos += 2
 					continue
 				}
 				s.pos++
-				return b.String(), nil
+				return string(buf), nil
 			}
-			b.WriteByte(s.src[s.pos])
+			buf = append(buf, s.src[s.pos])
 			s.pos++
 		}
 		return "", newError(sqlstateSyntaxError, "unterminated quoted identifier in COPY")
@@ -357,38 +359,39 @@ func parseCopyStringLit(s *scanner) (string, error) {
 		return "", newError(sqlstateSyntaxError, "expected single-quoted string in COPY option")
 	}
 	s.pos++
-	var b strings.Builder
+	var stack [128]byte
+	buf := stack[:0]
 	for s.pos < len(s.src) {
 		c := s.src[s.pos]
 		if escape && c == '\\' && s.pos+1 < len(s.src) {
 			s.pos++
 			switch s.src[s.pos] {
 			case 't':
-				b.WriteByte('\t')
+				buf = append(buf, '\t')
 			case 'n':
-				b.WriteByte('\n')
+				buf = append(buf, '\n')
 			case 'r':
-				b.WriteByte('\r')
+				buf = append(buf, '\r')
 			case '\\':
-				b.WriteByte('\\')
+				buf = append(buf, '\\')
 			case '\'':
-				b.WriteByte('\'')
+				buf = append(buf, '\'')
 			default:
-				b.WriteByte(s.src[s.pos])
+				buf = append(buf, s.src[s.pos])
 			}
 			s.pos++
 			continue
 		}
 		if c == '\'' {
 			if s.pos+1 < len(s.src) && s.src[s.pos+1] == '\'' {
-				b.WriteByte('\'')
+				buf = append(buf, '\'')
 				s.pos += 2
 				continue
 			}
 			s.pos++
-			return b.String(), nil
+			return string(buf), nil
 		}
-		b.WriteByte(c)
+		buf = append(buf, c)
 		s.pos++
 	}
 	return "", newError(sqlstateSyntaxError, "unterminated string literal in COPY option")
@@ -587,11 +590,59 @@ func (s *session) executeCopy(cmd *copyCommand) error {
 	return s.executeCopyToStdout(cmd)
 }
 
-func (s *session) resolveCopyColumns(cmd *copyCommand) ([]string, map[string]sqldriver.ColumnInfo, error) {
+type copyColIndex struct {
+	cols    []sqldriver.ColumnInfo
+	byLower *bytemap.Table[uint32]
+}
+
+func appendASCIILower(dst []byte, s string) []byte {
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst = append(dst, c)
+	}
+	return dst
+}
+
+func newCopyColIndex(cols []sqldriver.ColumnInfo) copyColIndex {
+	ci := copyColIndex{cols: cols}
+	if len(cols) > 8 {
+		tbl := bytemap.NewTable[uint32](len(cols))
+		var buf [128]byte
+		for i := range cols {
+			name := strings.TrimPrefix(cols[i].Path, "/")
+			tbl.Put(appendASCIILower(buf[:0], name), uint32(i))
+		}
+		ci.byLower = tbl
+	}
+	return ci
+}
+
+func (ci *copyColIndex) lookup(name string) (sqldriver.ColumnInfo, bool) {
+	if ci.byLower != nil {
+		var buf [128]byte
+		idx, ok := ci.byLower.Get(appendASCIILower(buf[:0], name))
+		if !ok {
+			return sqldriver.ColumnInfo{}, false
+		}
+		return ci.cols[idx], true
+	}
+	for i := range ci.cols {
+		colName := strings.TrimPrefix(ci.cols[i].Path, "/")
+		if strings.EqualFold(colName, name) {
+			return ci.cols[i], true
+		}
+	}
+	return sqldriver.ColumnInfo{}, false
+}
+
+func (s *session) resolveCopyColumns(cmd *copyCommand) ([]string, copyColIndex, error) {
 	ctx := s.operationContext()
 	tables, err := s.sql.Tables(ctx)
 	if err != nil {
-		return nil, nil, asPGError(err)
+		return nil, copyColIndex{}, asPGError(err)
 	}
 	var tableInfo *sqldriver.TableInfo
 	for i := range tables {
@@ -601,19 +652,15 @@ func (s *session) resolveCopyColumns(cmd *copyCommand) ([]string, map[string]sql
 		}
 	}
 	if tableInfo == nil {
-		return nil, nil, newError(sqlstateUndefinedTable,
+		return nil, copyColIndex{}, newError(sqlstateUndefinedTable,
 			fmt.Sprintf("relation %q does not exist", cmd.table))
 	}
-	colMap := make(map[string]sqldriver.ColumnInfo, len(tableInfo.Columns))
-	for _, c := range tableInfo.Columns {
-		name := strings.TrimPrefix(c.Path, "/")
-		colMap[strings.ToLower(name)] = c
-	}
+	colIdx := newCopyColIndex(tableInfo.Columns)
 	if len(cmd.columns) > 0 {
-		return cmd.columns, colMap, nil
+		return cmd.columns, colIdx, nil
 	}
 	if len(tableInfo.Columns) == 0 {
-		return nil, nil, newError(sqlstateSyntaxError,
+		return nil, copyColIndex{}, newError(sqlstateSyntaxError,
 			fmt.Sprintf("COPY on schemaless table %q requires an explicit column list", cmd.table))
 	}
 	cols := make([]string, 0, len(tableInfo.Columns))
@@ -623,7 +670,7 @@ func (s *session) resolveCopyColumns(cmd *copyCommand) ([]string, map[string]sql
 		}
 		cols = append(cols, strings.TrimPrefix(c.Path, "/"))
 	}
-	return cols, colMap, nil
+	return cols, colIdx, nil
 }
 
 var (
@@ -655,47 +702,67 @@ const (
 	copyBatchMaxRetainedArena = 2 << 20
 )
 
-func formatCopyTableRef(schema, table string) string {
+func appendCopyTableRef(dst []byte, schema, table string) []byte {
 	if schema == "pg_temp" {
-		return "pg_temp." + quoteCopyIdent(table)
+		dst = append(dst, "pg_temp."...)
 	}
-	return quoteCopyIdent(table)
+	return appendCopyIdentQuoted(dst, table)
 }
 
-func buildCopyInsertSQL(schema, table string, cols []string, rows int) string {
-	var sb strings.Builder
-	sb.WriteString("INSERT INTO ")
-	sb.WriteString(formatCopyTableRef(schema, table))
+func appendCopyInsertSQL(dst []byte, schema, table string, cols []string, rows int) []byte {
+	dst = append(dst, "INSERT INTO "...)
+	dst = appendCopyTableRef(dst, schema, table)
 	wholeDoc := len(cols) == 1 && cols[0] == "$doc"
 	if !wholeDoc {
-		sb.WriteString(" (")
+		dst = append(dst, " ("...)
 		for i, c := range cols {
 			if i > 0 {
-				sb.WriteString(", ")
+				dst = append(dst, ", "...)
 			}
-			sb.WriteString(quoteCopyIdent(c))
+			dst = appendCopyIdentQuoted(dst, c)
 		}
-		sb.WriteByte(')')
+		dst = append(dst, ')')
 	}
-	sb.WriteString(" VALUES ")
-	for r := 0; r < rows; r++ {
+	dst = append(dst, " VALUES "...)
+	for r := range rows {
 		if r > 0 {
-			sb.WriteString(", ")
+			dst = append(dst, ", "...)
 		}
-		sb.WriteByte('(')
+		dst = append(dst, '(')
 		if wholeDoc {
-			sb.WriteByte('?')
+			dst = append(dst, '?')
 		} else {
 			for i := range cols {
 				if i > 0 {
-					sb.WriteString(", ")
+					dst = append(dst, ", "...)
 				}
-				sb.WriteByte('?')
+				dst = append(dst, '?')
 			}
 		}
-		sb.WriteByte(')')
+		dst = append(dst, ')')
 	}
-	return sb.String()
+	return dst
+}
+
+func buildCopyInsertSQL(schema, table string, cols []string, rows int) string {
+	var stack [256]byte
+	return string(appendCopyInsertSQL(stack[:0], schema, table, cols, rows))
+}
+
+func appendCopySelectSQL(dst []byte, schema, table string, cols []string) []byte {
+	dst = append(dst, "SELECT "...)
+	if len(cols) == 0 {
+		dst = append(dst, '*')
+	} else {
+		for i, c := range cols {
+			if i > 0 {
+				dst = append(dst, ", "...)
+			}
+			dst = appendCopyIdentQuoted(dst, c)
+		}
+	}
+	dst = append(dst, " FROM "...)
+	return appendCopyTableRef(dst, schema, table)
 }
 
 func copyLineError(err error, table string, lineNum int64) *pgError {
@@ -757,7 +824,7 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 	colKinds := make([]copyBinaryKind, numCols)
 	colRetains := make([]bool, numCols)
 	for i, colName := range cols {
-		colInfos[i] = colMap[strings.ToLower(colName)]
+		colInfos[i], _ = colMap.lookup(colName)
 		colKinds[i] = resolveCopyBinaryKind(colInfos[i])
 		colRetains[i] = copyColumnRetainsBytes(colInfos[i])
 	}
@@ -1657,21 +1724,8 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 	if cmd.query != "" {
 		selectSQL = cmd.query
 	} else {
-		var sb strings.Builder
-		sb.WriteString("SELECT ")
-		if len(cmd.columns) == 0 {
-			sb.WriteByte('*')
-		} else {
-			for i, c := range cmd.columns {
-				if i > 0 {
-					sb.WriteString(", ")
-				}
-				sb.WriteString(quoteCopyIdent(c))
-			}
-		}
-		sb.WriteString(" FROM ")
-		sb.WriteString(formatCopyTableRef(cmd.schema, cmd.table))
-		selectSQL = sb.String()
+		var sqlBuf [256]byte
+		selectSQL = string(appendCopySelectSQL(sqlBuf[:0], cmd.schema, cmd.table, cmd.columns))
 	}
 
 	stmt, err := s.sql.Prepare(ctx, selectSQL)
@@ -1705,7 +1759,7 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 		tmpCmd := &copyCommand{schema: srcSchema, table: srcTable}
 		if _, colMap, rErr := s.resolveCopyColumns(tmpCmd); rErr == nil {
 			for i, name := range colNames {
-				if info, ok := colMap[strings.ToLower(name)]; ok {
+				if info, ok := colMap.lookup(name); ok {
 					colKinds[i] = resolveCopyBinaryKind(info)
 				}
 			}
@@ -1826,8 +1880,20 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 	return nil
 }
 
-func quoteCopyIdent(name string) string {
-	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+func appendCopyIdentQuoted(dst []byte, name string) []byte {
+	dst = append(dst, '"')
+	if strings.IndexByte(name, '"') < 0 {
+		dst = append(dst, name...)
+		return append(dst, '"')
+	}
+	for i := range len(name) {
+		c := name[i]
+		dst = append(dst, c)
+		if c == '"' {
+			dst = append(dst, '"')
+		}
+	}
+	return append(dst, '"')
 }
 
 const (

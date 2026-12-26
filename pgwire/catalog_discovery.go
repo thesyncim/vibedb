@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -40,7 +41,7 @@ type discoveryShape struct {
 	Columns    []string
 	tokens     []string
 	resultCols []column
-	colIndex   map[string]int
+	colIndex   *bytemap.Table[uint32]
 	uniqueOnly bool
 }
 
@@ -116,8 +117,10 @@ func dBoolPtr(b bool) *string {
 }
 
 func (s *discoveryShape) slot(name string) int {
-	if idx, ok := s.colIndex[name]; ok {
-		return idx
+	if s.colIndex != nil {
+		if idx, ok := s.colIndex.GetString(name); ok {
+			return int(idx)
+		}
 	}
 	return -1
 }
@@ -157,13 +160,13 @@ func loadDiscoveryShapes() []discoveryShape {
 		for i := range shapes {
 			shapes[i].tokens, _ = discoveryTokens(shapes[i].SQL, nil)
 			shapes[i].resultCols = buildDiscoveryResultColumns(&shapes[i])
-			idx := make(map[string]int, len(shapes[i].resultCols))
+			idx := bytemap.NewTable[uint32](len(shapes[i].resultCols))
 			for ci, c := range shapes[i].resultCols {
-				idx[c.name] = ci
+				idx.PutString(c.name, uint32(ci))
 			}
 			shapes[i].colIndex = idx
 			if strings.HasPrefix(shapes[i].Name, "JDBC ") {
-				shapes[i].uniqueOnly = strings.Contains(strings.Join(shapes[i].tokens, " "), "and i . indisunique")
+				shapes[i].uniqueOnly = hasTokenSequence(shapes[i].tokens, "and", "i", ".", "indisunique")
 			}
 		}
 		discoveryShapes = shapes
@@ -213,13 +216,40 @@ func mayMatchDiscovery(sql string) bool {
 		containsFoldASCII(sql, "datestyle")
 }
 
+func hasTokenSequence(tokens []string, seq ...string) bool {
+	if len(seq) == 0 || len(tokens) < len(seq) {
+		return false
+	}
+	limit := len(tokens) - len(seq)
+	for i := 0; i <= limit; i++ {
+		if tokens[i] != seq[0] {
+			continue
+		}
+		match := true
+		for j := 1; j < len(seq); j++ {
+			if tokens[i+j] != seq[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 // A finite scanner, deliberately incapable of accepting unrecognized SQL.
 // Quoted tokens keep their case and escapes; comments cannot join tokens.
 func discoveryTokens(sql string, check func() error) ([]string, error) {
+	return discoveryTokensInto(nil, sql, check)
+}
+
+func discoveryTokensInto(dst []string, sql string, check func() error) ([]string, error) {
 	if len(sql) > 128<<10 {
 		return nil, nil
 	}
-	var out []string
+	out := dst[:0]
 	for i := 0; i < len(sql); {
 		if check != nil {
 			if err := check(); err != nil {
@@ -467,7 +497,8 @@ func (s *session) discoveryShim(text string, check func() error) (*fixedResult, 
 	if !mayMatchDiscovery(text) {
 		return nil, false, nil
 	}
-	tokens, err := discoveryTokens(text, check)
+	var tokBuf [64]string
+	tokens, err := discoveryTokensInto(tokBuf[:0], text, check)
 	if err != nil {
 		return nil, false, err
 	}
@@ -486,7 +517,9 @@ func (s *session) discoveryShim(text string, check func() error) (*fixedResult, 
 		if !ok {
 			continue
 		}
-		return &fixedResult{cols: discoveryResultColumns(shape), discovery: &discoveryQuery{shape: shape, filter: filter, tokens: tokens}}, true, nil
+		owned := make([]string, len(tokens))
+		copy(owned, tokens)
+		return &fixedResult{cols: discoveryResultColumns(shape), discovery: &discoveryQuery{shape: shape, filter: filter, tokens: owned}}, true, nil
 	}
 	return nil, false, nil
 }
@@ -532,13 +565,13 @@ func (s *session) executeDiscovery(q *discoveryQuery, args []any) (*fixedResult,
 			return nil, newError(sqlstateProgramLimitExceeded, "catalog discovery exceeds its object bound")
 		}
 	}
-	oids := make(map[string]uint32, len(tables))
+	oids := bytemap.NewTable[uint32](len(tables))
 	for _, t := range tables {
 		oid := s.server.discoveryOID(t.Name)
 		if oid == 0 {
 			return nil, newError(sqlstateProgramLimitExceeded, "catalog identity budget exhausted")
 		}
-		oids[t.Name] = oid
+		oids.PutString(t.Name, oid)
 		if s.server.discoveryOID("index\x00"+t.Name+"\x00"+t.Name+"_pkey") == 0 {
 			return nil, newError(sqlstateProgramLimitExceeded, "catalog identity budget exhausted")
 		}
@@ -586,7 +619,13 @@ func discoveryLike(value, pattern string) bool {
 	if len(v) > 4096 || len(p) > 4096 {
 		return false
 	}
-	row := make([]bool, len(v)+1)
+	var rowBuf [64]bool
+	var row []bool
+	if len(v)+1 <= len(rowBuf) {
+		row = rowBuf[:len(v)+1]
+	} else {
+		row = make([]bool, len(v)+1)
+	}
 	row[0] = true
 	for i := 0; i < len(p); i++ {
 		c := p[i]
@@ -739,7 +778,19 @@ func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *c
 			row[slot] = val
 		}
 	}
-	newRow := func() []*string { return make([]*string, ncols) }
+	var rowSlab []*string
+	newRow := func() []*string {
+		if ncols == 0 {
+			return nil
+		}
+		if len(rowSlab) < ncols {
+			batch := max(len(a.tables), 16)
+			rowSlab = make([]*string, ncols*batch)
+		}
+		r := rowSlab[:ncols:ncols]
+		rowSlab = rowSlab[ncols:]
+		return r
+	}
 	ownerPtr := strPtr(a.user)
 	dbPtr := strPtr(a.database)
 

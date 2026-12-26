@@ -9,12 +9,16 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
+
+const catalogMetaIndexThreshold = 8
 
 // catalogColumnMeta holds column-level metadata derived from DDL statements
 // that is not carried by sqldriver.ColumnInfo (defaults, identity, generated).
 type catalogColumnMeta struct {
+	Name               string
 	DefaultSQL         string
 	IsIdentity         bool
 	IdentityGeneration string // "ALWAYS" or "BY DEFAULT"
@@ -48,11 +52,93 @@ type catalogForeignKeyMeta struct {
 // catalogTableMeta holds table-level constraint and column metadata tracked
 // across DDL statements executed on a Server.
 type catalogTableMeta struct {
+	Name        string
 	PrimaryKey  []string
-	Columns     map[string]catalogColumnMeta
+	Columns     []catalogColumnMeta
+	colIdx      *bytemap.Table[uint32]
 	Uniques     []catalogUniqueMeta
 	Checks      []catalogCheckMeta
 	ForeignKeys []catalogForeignKeyMeta
+}
+
+func (tm *catalogTableMeta) findColumn(name string) (int, bool) {
+	if tm.colIdx != nil {
+		idx, ok := tm.colIdx.GetString(name)
+		return int(idx), ok
+	}
+	for i := range tm.Columns {
+		if tm.Columns[i].Name == name {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func (tm *catalogTableMeta) columnByName(name string) (catalogColumnMeta, bool) {
+	idx, ok := tm.findColumn(name)
+	if !ok {
+		return catalogColumnMeta{}, false
+	}
+	return tm.Columns[idx], true
+}
+
+func (tm *catalogTableMeta) ensureColIndex() {
+	if tm.colIdx != nil || len(tm.Columns) <= catalogMetaIndexThreshold {
+		return
+	}
+	idx := bytemap.NewTable[uint32](len(tm.Columns))
+	for i := range tm.Columns {
+		idx.PutString(tm.Columns[i].Name, uint32(i))
+	}
+	tm.colIdx = idx
+}
+
+func (tm *catalogTableMeta) setColumn(cm catalogColumnMeta) {
+	if i, ok := tm.findColumn(cm.Name); ok {
+		tm.Columns[i] = cm
+		return
+	}
+	i := uint32(len(tm.Columns))
+	tm.Columns = append(tm.Columns, cm)
+	if tm.colIdx != nil {
+		tm.colIdx.PutString(cm.Name, i)
+	} else {
+		tm.ensureColIndex()
+	}
+}
+
+func (tm *catalogTableMeta) deleteColumn(name string) {
+	i, ok := tm.findColumn(name)
+	if !ok {
+		return
+	}
+	last := len(tm.Columns) - 1
+	if tm.colIdx != nil {
+		tm.colIdx.DeleteString(name)
+	}
+	if i < last {
+		moved := tm.Columns[last]
+		tm.Columns[i] = moved
+		if tm.colIdx != nil {
+			tm.colIdx.PutString(moved.Name, uint32(i))
+		}
+	}
+	tm.Columns[last] = catalogColumnMeta{}
+	tm.Columns = tm.Columns[:last]
+}
+
+func (tm *catalogTableMeta) renameColumn(oldName, newName string) {
+	i, ok := tm.findColumn(oldName)
+	if !ok {
+		return
+	}
+	if tm.colIdx != nil {
+		tm.colIdx.DeleteString(oldName)
+	}
+	tm.Columns[i].Name = newName
+	if tm.colIdx != nil {
+		tm.colIdx.PutString(newName, uint32(i))
+	}
 }
 
 // catalogSequenceMeta holds sequence metadata for pg_catalog.pg_sequences and
@@ -78,25 +164,153 @@ type catalogSequenceMeta struct {
 // tracked DDL metadata for one virtual catalog query.
 type catalogMetadataSnapshot struct {
 	version   uint64
-	tables    map[string]catalogTableMeta
+	tables    []catalogTableMeta
+	tableIdx  *bytemap.Table[uint32]
 	sequences []catalogSequenceMeta
+}
+
+func (s *catalogMetadataSnapshot) tableByName(name string) (catalogTableMeta, bool) {
+	if s == nil || len(s.tables) == 0 {
+		return catalogTableMeta{}, false
+	}
+	if s.tableIdx != nil {
+		idx, ok := s.tableIdx.GetString(name)
+		if !ok {
+			return catalogTableMeta{}, false
+		}
+		return s.tables[idx], true
+	}
+	for i := range s.tables {
+		if s.tables[i].Name == name {
+			return s.tables[i], true
+		}
+	}
+	return catalogTableMeta{}, false
 }
 
 // catalogMetadataRegistry tracks DDL metadata (sequences, constraints,
 // generated/identity columns) on a Server for live virtual catalog views.
 type catalogMetadataRegistry struct {
-	mu        sync.RWMutex
-	version   atomic.Uint64
-	snap      atomic.Pointer[catalogMetadataSnapshot]
-	tables    map[string]*catalogTableMeta
-	sequences map[string]*catalogSequenceMeta
+	mu       sync.RWMutex
+	version  atomic.Uint64
+	snap     atomic.Pointer[catalogMetadataSnapshot]
+	tables   []catalogTableMeta
+	tableIdx *bytemap.Table[uint32]
+	seqs     []catalogSequenceMeta
+	seqIdx   *bytemap.Table[uint32]
 }
 
 func newCatalogMetadataRegistry() *catalogMetadataRegistry {
-	return &catalogMetadataRegistry{
-		tables:    make(map[string]*catalogTableMeta),
-		sequences: make(map[string]*catalogSequenceMeta),
+	return &catalogMetadataRegistry{}
+}
+
+func (r *catalogMetadataRegistry) findTableLocked(name string) (int, bool) {
+	if r.tableIdx != nil {
+		idx, ok := r.tableIdx.GetString(name)
+		return int(idx), ok
 	}
+	for i := range r.tables {
+		if r.tables[i].Name == name {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func (r *catalogMetadataRegistry) ensureTableIdxLocked() {
+	if r.tableIdx != nil || len(r.tables) <= catalogMetaIndexThreshold {
+		return
+	}
+	idx := bytemap.NewTable[uint32](len(r.tables))
+	for i := range r.tables {
+		idx.PutString(r.tables[i].Name, uint32(i))
+	}
+	r.tableIdx = idx
+}
+
+func (r *catalogMetadataRegistry) putTableLocked(tm catalogTableMeta) int {
+	if i, ok := r.findTableLocked(tm.Name); ok {
+		r.tables[i] = tm
+		return i
+	}
+	i := len(r.tables)
+	r.tables = append(r.tables, tm)
+	if r.tableIdx != nil {
+		r.tableIdx.PutString(tm.Name, uint32(i))
+	} else {
+		r.ensureTableIdxLocked()
+	}
+	return i
+}
+
+func (r *catalogMetadataRegistry) deleteTableAtLocked(i int) {
+	last := len(r.tables) - 1
+	if r.tableIdx != nil {
+		r.tableIdx.DeleteString(r.tables[i].Name)
+	}
+	if i < last {
+		moved := r.tables[last]
+		r.tables[i] = moved
+		if r.tableIdx != nil {
+			r.tableIdx.PutString(moved.Name, uint32(i))
+		}
+	}
+	r.tables[last] = catalogTableMeta{}
+	r.tables = r.tables[:last]
+}
+
+func (r *catalogMetadataRegistry) findSequenceLocked(name string) (int, bool) {
+	if r.seqIdx != nil {
+		idx, ok := r.seqIdx.GetString(name)
+		return int(idx), ok
+	}
+	for i := range r.seqs {
+		if r.seqs[i].Name == name {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func (r *catalogMetadataRegistry) ensureSeqIdxLocked() {
+	if r.seqIdx != nil || len(r.seqs) <= catalogMetaIndexThreshold {
+		return
+	}
+	idx := bytemap.NewTable[uint32](len(r.seqs))
+	for i := range r.seqs {
+		idx.PutString(r.seqs[i].Name, uint32(i))
+	}
+	r.seqIdx = idx
+}
+
+func (r *catalogMetadataRegistry) putSequenceLocked(seq catalogSequenceMeta) {
+	if i, ok := r.findSequenceLocked(seq.Name); ok {
+		r.seqs[i] = seq
+		return
+	}
+	i := len(r.seqs)
+	r.seqs = append(r.seqs, seq)
+	if r.seqIdx != nil {
+		r.seqIdx.PutString(seq.Name, uint32(i))
+	} else {
+		r.ensureSeqIdxLocked()
+	}
+}
+
+func (r *catalogMetadataRegistry) deleteSequenceAtLocked(i int) {
+	last := len(r.seqs) - 1
+	if r.seqIdx != nil {
+		r.seqIdx.DeleteString(r.seqs[i].Name)
+	}
+	if i < last {
+		moved := r.seqs[last]
+		r.seqs[i] = moved
+		if r.seqIdx != nil {
+			r.seqIdx.PutString(moved.Name, uint32(i))
+		}
+	}
+	r.seqs[last] = catalogSequenceMeta{}
+	r.seqs = r.seqs[:last]
 }
 
 func (srv *Server) recordCatalogDDL(src string) {
@@ -134,7 +348,8 @@ func (srv *Server) deleteCatalogSequence(name string) {
 func (r *catalogMetadataRegistry) setSequenceLastValue(name string, val int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if seq, ok := r.sequences[name]; ok {
+	if idx, ok := r.findSequenceLocked(name); ok {
+		seq := &r.seqs[idx]
 		seq.HasLast = true
 		seq.LastValue = val
 		seq.restarted = false
@@ -145,8 +360,8 @@ func (r *catalogMetadataRegistry) setSequenceLastValue(name string, val int64) {
 func (r *catalogMetadataRegistry) deleteSequence(name string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.sequences[name]; ok {
-		delete(r.sequences, name)
+	if idx, ok := r.findSequenceLocked(name); ok {
+		r.deleteSequenceAtLocked(idx)
 		r.version.Add(1)
 	}
 }
@@ -164,28 +379,37 @@ func (r *catalogMetadataRegistry) snapshot() *catalogMetadataSnapshot {
 	}
 	snap := &catalogMetadataSnapshot{
 		version:   ver,
-		tables:    make(map[string]catalogTableMeta, len(r.tables)),
-		sequences: make([]catalogSequenceMeta, 0, len(r.sequences)),
+		tables:    make([]catalogTableMeta, len(r.tables)),
+		sequences: slices.Clone(r.seqs),
 	}
-	for name, tm := range r.tables {
+	if len(r.tables) > catalogMetaIndexThreshold {
+		snap.tableIdx = bytemap.NewTable[uint32](len(r.tables))
+	}
+	for i := range r.tables {
+		tm := &r.tables[i]
 		cp := catalogTableMeta{
+			Name:        tm.Name,
 			PrimaryKey:  slices.Clone(tm.PrimaryKey),
-			Columns:     make(map[string]catalogColumnMeta, len(tm.Columns)),
+			Columns:     slices.Clone(tm.Columns),
 			Uniques:     make([]catalogUniqueMeta, len(tm.Uniques)),
 			Checks:      slices.Clone(tm.Checks),
 			ForeignKeys: make([]catalogForeignKeyMeta, len(tm.ForeignKeys)),
 		}
-		for col, cm := range tm.Columns {
-			cp.Columns[col] = cm
+		if len(cp.Columns) > catalogMetaIndexThreshold {
+			cidx := bytemap.NewTable[uint32](len(cp.Columns))
+			for ci := range cp.Columns {
+				cidx.PutString(cp.Columns[ci].Name, uint32(ci))
+			}
+			cp.colIdx = cidx
 		}
-		for i, u := range tm.Uniques {
-			cp.Uniques[i] = catalogUniqueMeta{
+		for ui, u := range tm.Uniques {
+			cp.Uniques[ui] = catalogUniqueMeta{
 				Name:    u.Name,
 				Columns: slices.Clone(u.Columns),
 			}
 		}
-		for i, fk := range tm.ForeignKeys {
-			cp.ForeignKeys[i] = catalogForeignKeyMeta{
+		for fi, fk := range tm.ForeignKeys {
+			cp.ForeignKeys[fi] = catalogForeignKeyMeta{
 				Name:       fk.Name,
 				Columns:    slices.Clone(fk.Columns),
 				RefTable:   fk.RefTable,
@@ -194,10 +418,10 @@ func (r *catalogMetadataRegistry) snapshot() *catalogMetadataSnapshot {
 				OnDelete:   fk.OnDelete,
 			}
 		}
-		snap.tables[name] = cp
-	}
-	for _, seq := range r.sequences {
-		snap.sequences = append(snap.sequences, *seq)
+		snap.tables[i] = cp
+		if snap.tableIdx != nil {
+			snap.tableIdx.PutString(cp.Name, uint32(i))
+		}
 	}
 	sort.Slice(snap.sequences, func(i, j int) bool {
 		return snap.sequences[i].Name < snap.sequences[j].Name
@@ -262,7 +486,9 @@ func (r *catalogMetadataRegistry) recordDDL(src string, probeCurrval func(string
 		}
 	case sqlast.KindDropSequence:
 		if stmt.DropSequence != nil {
-			delete(r.sequences, stmt.DropSequence.Name)
+			if idx, ok := r.findSequenceLocked(stmt.DropSequence.Name); ok {
+				r.deleteSequenceAtLocked(idx)
+			}
 		}
 	}
 }
@@ -271,7 +497,12 @@ func pathToColumnName(p *sqlast.PathExpr) string {
 	if p == nil {
 		return ""
 	}
-	return strings.TrimPrefix(string(p.AppendPointer(nil)), "/")
+	var buf [128]byte
+	raw := p.AppendPointer(buf[:0])
+	if len(raw) > 0 && raw[0] == '/' {
+		raw = raw[1:]
+	}
+	return string(raw)
 }
 
 func pathsToColumnNames(paths []*sqlast.PathExpr) []string {
@@ -286,12 +517,12 @@ func pathsToColumnNames(paths []*sqlast.PathExpr) []string {
 
 func (r *catalogMetadataRegistry) allocateOwnedSequenceNameLocked(tableName, colName string) string {
 	base := tableName + "_" + colName + "_seq"
-	if _, exists := r.sequences[base]; !exists {
+	if _, exists := r.findSequenceLocked(base); !exists {
 		return base
 	}
 	for suffix := 1; ; suffix++ {
 		candidate := fmt.Sprintf("%s%d", base, suffix)
-		if _, exists := r.sequences[candidate]; !exists {
+		if _, exists := r.findSequenceLocked(candidate); !exists {
 			return candidate
 		}
 	}
@@ -365,34 +596,35 @@ func (r *catalogMetadataRegistry) allocateForeignKeyNameLocked(tm *catalogTableM
 
 func (r *catalogMetadataRegistry) applyCreateTableLocked(ct *sqlast.CreateTableStmt) {
 	if ct.IfNotExists {
-		if _, exists := r.tables[ct.Table]; exists {
+		if _, exists := r.findTableLocked(ct.Table); exists {
 			return
 		}
 	}
-	tm := &catalogTableMeta{
+	tm := catalogTableMeta{
+		Name:       ct.Table,
 		PrimaryKey: pathsToColumnNames(ct.PrimaryKey),
-		Columns:    make(map[string]catalogColumnMeta, len(ct.Columns)),
+		Columns:    make([]catalogColumnMeta, 0, len(ct.Columns)),
 	}
 	for _, col := range ct.Columns {
-		r.addColumnToTableLocked(ct.Table, tm, col)
+		r.addColumnToTableLocked(ct.Table, &tm, col)
 	}
 	for _, uq := range ct.UniqueConstraints {
 		cols := pathsToColumnNames(uq)
 		if len(cols) > 0 {
-			name := r.allocateUniqueNameLocked(tm, ct.Table, cols)
+			name := r.allocateUniqueNameLocked(&tm, ct.Table, cols)
 			tm.Uniques = append(tm.Uniques, catalogUniqueMeta{Name: name, Columns: cols})
 		}
 	}
 	for _, chkSQL := range ct.CheckSQLs {
 		if chkSQL != "" {
-			name := r.allocateCheckNameLocked(tm, ct.Table, "")
+			name := r.allocateCheckNameLocked(&tm, ct.Table, "")
 			tm.Checks = append(tm.Checks, catalogCheckMeta{Name: name, Expr: chkSQL})
 		}
 	}
 	for _, fk := range ct.ForeignKeys {
-		r.addForeignKeyToTableLocked(ct.Table, tm, fk)
+		r.addForeignKeyToTableLocked(ct.Table, &tm, fk)
 	}
-	r.tables[ct.Table] = tm
+	r.putTableLocked(tm)
 }
 
 func (r *catalogMetadataRegistry) addColumnToTableLocked(tableName string, tm *catalogTableMeta, col sqlast.ColumnDef) {
@@ -400,7 +632,7 @@ func (r *catalogMetadataRegistry) addColumnToTableLocked(tableName string, tm *c
 	if colName == "" {
 		return
 	}
-	cm := catalogColumnMeta{}
+	cm := catalogColumnMeta{Name: colName}
 	if col.HasDefault {
 		cm.DefaultSQL = col.DefaultSQL
 	}
@@ -413,8 +645,7 @@ func (r *catalogMetadataRegistry) addColumnToTableLocked(tableName string, tm *c
 		case sqlast.SerialBig:
 			dt = "BIGINT"
 		}
-		seq := buildCatalogSequenceMeta(seqName, sqlast.SequenceOptions{}, dt, tableName, colName)
-		r.sequences[seqName] = seq
+		r.putSequenceLocked(buildCatalogSequenceMeta(seqName, sqlast.SequenceOptions{}, dt, tableName, colName))
 		cm.DefaultSQL = fmt.Sprintf("nextval('%s'::regclass)", seqName)
 	}
 	if col.Identity != sqlast.IdentityNone {
@@ -423,8 +654,7 @@ func (r *catalogMetadataRegistry) addColumnToTableLocked(tableName string, tm *c
 		if col.IdentityOptions != nil {
 			opts = *col.IdentityOptions
 		}
-		seq := buildCatalogSequenceMeta(seqName, opts, "BIGINT", tableName, colName)
-		r.sequences[seqName] = seq
+		r.putSequenceLocked(buildCatalogSequenceMeta(seqName, opts, "BIGINT", tableName, colName))
 		cm.IsIdentity = true
 		cm.IdentitySequence = seqName
 		if col.Identity == sqlast.IdentityAlways {
@@ -437,7 +667,7 @@ func (r *catalogMetadataRegistry) addColumnToTableLocked(tableName string, tm *c
 		cm.IsGenerated = true
 		cm.GenerationExpr = col.GeneratedSQL
 	}
-	tm.Columns[colName] = cm
+	tm.setColumn(cm)
 
 	if col.Unique {
 		name := r.allocateUniqueNameLocked(tm, tableName, []string{colName})
@@ -453,8 +683,8 @@ func (r *catalogMetadataRegistry) addForeignKeyToTableLocked(tableName string, t
 	cols := pathsToColumnNames(fk.Columns)
 	refCols := pathsToColumnNames(fk.RefColumns)
 	if len(refCols) == 0 {
-		if refTable, ok := r.tables[fk.RefTable]; ok && len(refTable.PrimaryKey) > 0 {
-			refCols = slices.Clone(refTable.PrimaryKey)
+		if refIdx, ok := r.findTableLocked(fk.RefTable); ok && len(r.tables[refIdx].PrimaryKey) > 0 {
+			refCols = slices.Clone(r.tables[refIdx].PrimaryKey)
 		} else if fk.RefTable == tableName && len(tm.PrimaryKey) > 0 {
 			refCols = slices.Clone(tm.PrimaryKey)
 		}
@@ -474,16 +704,16 @@ func (r *catalogMetadataRegistry) addForeignKeyToTableLocked(tableName string, t
 }
 
 func (r *catalogMetadataRegistry) applyAlterTableLocked(at *sqlast.AlterTableStmt) {
-	tm, ok := r.tables[at.Table]
+	ti, ok := r.findTableLocked(at.Table)
 	if !ok {
-		tm = &catalogTableMeta{Columns: make(map[string]catalogColumnMeta)}
-		r.tables[at.Table] = tm
+		ti = r.putTableLocked(catalogTableMeta{Name: at.Table})
 	}
+	tm := &r.tables[ti]
 	switch at.Action {
 	case sqlast.AlterAddColumn:
 		if at.IfNotExists {
 			if colName := pathToColumnName(at.Column.Path); colName != "" {
-				if _, exists := tm.Columns[colName]; exists {
+				if _, exists := tm.findColumn(colName); exists {
 					return
 				}
 			}
@@ -498,10 +728,10 @@ func (r *catalogMetadataRegistry) applyAlterTableLocked(at *sqlast.AlterTableStm
 		}
 	case sqlast.AlterDropColumn:
 		colName := pathToColumnName(at.Column.Path)
-		delete(tm.Columns, colName)
-		for seqName, seq := range r.sequences {
-			if seq.OwnerTable == at.Table && seq.OwnerColumn == colName {
-				delete(r.sequences, seqName)
+		tm.deleteColumn(colName)
+		for i := len(r.seqs) - 1; i >= 0; i-- {
+			if r.seqs[i].OwnerTable == at.Table && r.seqs[i].OwnerColumn == colName {
+				r.deleteSequenceAtLocked(i)
 			}
 		}
 		tm.ForeignKeys = slices.DeleteFunc(tm.ForeignKeys, func(fk catalogForeignKeyMeta) bool {
@@ -512,21 +742,20 @@ func (r *catalogMetadataRegistry) applyAlterTableLocked(at *sqlast.AlterTableStm
 		})
 	case sqlast.AlterSetDefault:
 		colName := pathToColumnName(at.Column.Path)
-		cm := tm.Columns[colName]
+		cm, _ := tm.columnByName(colName)
+		cm.Name = colName
 		cm.DefaultSQL = at.Column.DefaultSQL
-		tm.Columns[colName] = cm
+		tm.setColumn(cm)
 	case sqlast.AlterDropDefault:
 		colName := pathToColumnName(at.Column.Path)
-		cm := tm.Columns[colName]
+		cm, _ := tm.columnByName(colName)
+		cm.Name = colName
 		cm.DefaultSQL = ""
-		tm.Columns[colName] = cm
+		tm.setColumn(cm)
 	case sqlast.AlterRenameColumn:
 		oldName := pathToColumnName(at.Column.Path)
 		newName := at.NewName
-		if cm, exists := tm.Columns[oldName]; exists {
-			delete(tm.Columns, oldName)
-			tm.Columns[newName] = cm
-		}
+		tm.renameColumn(oldName, newName)
 		for i, pk := range tm.PrimaryKey {
 			if pk == oldName {
 				tm.PrimaryKey[i] = newName
@@ -546,7 +775,8 @@ func (r *catalogMetadataRegistry) applyAlterTableLocked(at *sqlast.AlterTableStm
 				}
 			}
 		}
-		for _, other := range r.tables {
+		for oi := range r.tables {
+			other := &r.tables[oi]
 			for i := range other.ForeignKeys {
 				if other.ForeignKeys[i].RefTable == at.Table {
 					for j, c := range other.ForeignKeys[i].RefColumns {
@@ -557,20 +787,26 @@ func (r *catalogMetadataRegistry) applyAlterTableLocked(at *sqlast.AlterTableStm
 				}
 			}
 		}
-		for _, seq := range r.sequences {
-			if seq.OwnerTable == at.Table && seq.OwnerColumn == oldName {
-				seq.OwnerColumn = newName
+		for i := range r.seqs {
+			if r.seqs[i].OwnerTable == at.Table && r.seqs[i].OwnerColumn == oldName {
+				r.seqs[i].OwnerColumn = newName
 			}
 		}
 	case sqlast.AlterRenameTable:
-		delete(r.tables, at.Table)
-		r.tables[at.NewName] = tm
-		for _, seq := range r.sequences {
-			if seq.OwnerTable == at.Table {
-				seq.OwnerTable = at.NewName
+		if r.tableIdx != nil {
+			r.tableIdx.DeleteString(at.Table)
+		}
+		tm.Name = at.NewName
+		if r.tableIdx != nil {
+			r.tableIdx.PutString(at.NewName, uint32(ti))
+		}
+		for i := range r.seqs {
+			if r.seqs[i].OwnerTable == at.Table {
+				r.seqs[i].OwnerTable = at.NewName
 			}
 		}
-		for _, other := range r.tables {
+		for oi := range r.tables {
+			other := &r.tables[oi]
 			for i := range other.ForeignKeys {
 				if other.ForeignKeys[i].RefTable == at.Table {
 					other.ForeignKeys[i].RefTable = at.NewName
@@ -611,13 +847,16 @@ func (r *catalogMetadataRegistry) applyAlterTableLocked(at *sqlast.AlterTableStm
 }
 
 func (r *catalogMetadataRegistry) applyDropTableLocked(dt *sqlast.DropTableStmt) {
-	delete(r.tables, dt.Table)
-	for seqName, seq := range r.sequences {
-		if seq.OwnerTable == dt.Table {
-			delete(r.sequences, seqName)
+	if ti, ok := r.findTableLocked(dt.Table); ok {
+		r.deleteTableAtLocked(ti)
+	}
+	for i := len(r.seqs) - 1; i >= 0; i-- {
+		if r.seqs[i].OwnerTable == dt.Table {
+			r.deleteSequenceAtLocked(i)
 		}
 	}
-	for _, other := range r.tables {
+	for oi := range r.tables {
+		other := &r.tables[oi]
 		other.ForeignKeys = slices.DeleteFunc(other.ForeignKeys, func(fk catalogForeignKeyMeta) bool {
 			return fk.RefTable == dt.Table
 		})
@@ -626,18 +865,19 @@ func (r *catalogMetadataRegistry) applyDropTableLocked(dt *sqlast.DropTableStmt)
 
 func (r *catalogMetadataRegistry) applyCreateSequenceLocked(cs *sqlast.CreateSequenceStmt) {
 	if cs.IfNotExists {
-		if _, exists := r.sequences[cs.Name]; exists {
+		if _, exists := r.findSequenceLocked(cs.Name); exists {
 			return
 		}
 	}
-	r.sequences[cs.Name] = buildCatalogSequenceMeta(cs.Name, cs.Options, "BIGINT", "", "")
+	r.putSequenceLocked(buildCatalogSequenceMeta(cs.Name, cs.Options, "BIGINT", "", ""))
 }
 
 func (r *catalogMetadataRegistry) applyAlterSequenceLocked(as *sqlast.AlterSequenceStmt, probedLast int64, hasProbedLast bool) {
-	seq, exists := r.sequences[as.Name]
+	idx, exists := r.findSequenceLocked(as.Name)
 	if !exists {
 		return
 	}
+	seq := &r.seqs[idx]
 	opts := as.Options
 	if opts.HasDataType {
 		seq.DataType = strings.ToLower(opts.DataType)
@@ -730,7 +970,7 @@ func buildCatalogSequenceMeta(
 	defaultDataType string,
 	ownerTable string,
 	ownerColumn string,
-) *catalogSequenceMeta {
+) catalogSequenceMeta {
 	dt := strings.ToLower(defaultDataType)
 	if opts.HasDataType {
 		dt = strings.ToLower(opts.DataType)
@@ -771,7 +1011,7 @@ func buildCatalogSequenceMeta(
 	if opts.HasCycle {
 		cycle = opts.Cycle
 	}
-	return &catalogSequenceMeta{
+	return catalogSequenceMeta{
 		Name:        name,
 		DataType:    dt,
 		StartValue:  startVal,

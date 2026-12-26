@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -167,7 +168,10 @@ func TestDiscoveryPreparedSnapshotAndRebind(t *testing.T) {
 
 func TestDiscoveryResultAndIdentityBounds(t *testing.T) {
 	s := session{server: &Server{opts: Options{MaxResultRows: 1, MaxResultBytes: 4096}}}
-	a := catalogAnswer{tables: []sqldriver.TableInfo{{Name: "a", PrimaryKey: "/id"}, {Name: "b", PrimaryKey: "/id"}}, oidMap: map[string]uint32{"a": 16384, "b": 16385}}
+	oidMap := bytemap.NewTable[uint32](2)
+	oidMap.PutString("a", 16384)
+	oidMap.PutString("b", 16385)
+	a := catalogAnswer{tables: []sqldriver.TableInfo{{Name: "a", PrimaryKey: "/id"}, {Name: "b", PrimaryKey: "/id"}}, oidMap: oidMap}
 	for _, name := range []string{"RetrieveTables", "JDBC all tables"} {
 		shape := discoveryTestShape(t, name)
 		var err error
@@ -320,11 +324,11 @@ func TestGoLandPreparedSchemaDiscovery(t *testing.T) {
 func BenchmarkDiscoveryCatalog(b *testing.B) {
 	const tableCount = 32
 	tables := make([]sqldriver.TableInfo, tableCount)
-	oids := make(map[string]uint32, tableCount)
+	oids := bytemap.NewTable[uint32](tableCount)
 	srv := &Server{opts: Options{MaxResultRows: -1, MaxResultBytes: -1}}
 	for i := range tables {
 		name := fmt.Sprintf("tbl_%02d", i)
-		oids[name] = uint32(16384 + i)
+		oids.PutString(name, uint32(16384+i))
 		srv.discoveryOID(name)
 		srv.discoveryOID("index\x00" + name + "\x00" + name + "_pkey")
 		idxName := fmt.Sprintf("idx_%02d_email", i)
