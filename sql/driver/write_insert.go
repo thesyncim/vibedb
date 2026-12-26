@@ -432,6 +432,18 @@ func appendFlatInsertOperandDirect(dst []byte, op *sqlast.Operand, args []any, i
 			return strconv.AppendUint(dst, uint64(v), 10), true
 		case uint64:
 			return strconv.AppendUint(dst, v, 10), true
+		case float32:
+			out, ok := vibejsonsimd.AppendFloat32(dst, v)
+			if !ok {
+				return dst, false
+			}
+			return out, true
+		case float64:
+			out, ok := vibejsonsimd.AppendFloat64(dst, v)
+			if !ok {
+				return dst, false
+			}
+			return out, true
 		case string:
 			return appendJSONString(dst, v), true
 		case []byte:
@@ -603,7 +615,13 @@ func encodeFlatInsertDocumentWithExprsPlanInto(
 			if tsvBufPtr != nil {
 				*tsvBufPtr = tsvBuf
 			}
-			dst = appendJSONString(dst, byteview.String(tsvBuf))
+			if plainInsertText(tsvBuf) {
+				dst = append(dst, '"')
+				dst = append(dst, tsvBuf...)
+				dst = append(dst, '"')
+			} else {
+				dst = appendJSONString(dst, byteview.String(tsvBuf))
+			}
 			continue
 		}
 		if exprMap[i] == -3 {
