@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -166,7 +167,7 @@ func (c *conn) checkOwnerChangeAllowed(owner, action string) error {
 	}
 	snap := c.db.rbac.Load()
 	if snap != nil {
-		if entry, ok := snap.roles[role]; ok && entry.superuser {
+		if entry, ok := snap.lookupRole(role); ok && entry.superuser {
 			return nil
 		}
 	}
@@ -243,16 +244,18 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 	}
 	pointers := make([]string, len(pkPaths))
 	primaries := make([]vibejson.CompiledPointer, len(pkPaths))
-	seenPtr := make(map[string]struct{}, len(pkPaths))
+	var seenPtr bytemap.Set
+	seenPtr.Reserve(len(pkPaths))
+	var ptrBuf []byte
 	for i, path := range pkPaths {
 		if path == nil {
 			return fmt.Errorf("%w: invalid PRIMARY KEY column", ErrInvalidTableDefinition)
 		}
-		ptr := string(path.AppendPointer(nil))
-		if _, dup := seenPtr[ptr]; dup {
-			return fmt.Errorf("%w: duplicate PRIMARY KEY column %q", ErrInvalidTableDefinition, ptr)
+		ptrBuf = path.AppendPointer(ptrBuf[:0])
+		if !seenPtr.Add(ptrBuf) {
+			return fmt.Errorf("%w: duplicate PRIMARY KEY column %q", ErrInvalidTableDefinition, string(ptrBuf))
 		}
-		seenPtr[ptr] = struct{}{}
+		ptr := string(ptrBuf)
 		compiled, err := vibejson.CompilePointer(ptr)
 		if err != nil {
 			return fmt.Errorf("vibedb: compile primary-key path %q: %w", ptr, err)

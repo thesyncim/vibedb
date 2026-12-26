@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/settings"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
@@ -48,19 +49,43 @@ type rbacRoleEntry struct {
 	superuser bool
 	// privs maps relation name -> transitive uint8 privilege bitmask
 	// (direct grants | all inherited role grants | PUBLIC grants).
-	privs map[string]uint8
+	privs bytemap.Table[uint8]
 	// memberOf holds all transitively inherited parent role names for O(1)
 	// SET ROLE authorization checks.
-	memberOf map[string]struct{}
+	memberOf bytemap.Set
+}
+
+func (e *rbacRoleEntry) hasPrivilege(table string, need uint8) bool {
+	if e.superuser {
+		return true
+	}
+	mask, ok := e.privs.GetString(table)
+	return ok && mask&need == need
+}
+
+func (e *rbacRoleEntry) isMemberOf(role string) bool {
+	return e.memberOf.HasString(role)
 }
 
 // rbacSnapshot is an immutable copy-on-write snapshot of the entire RBAC
 // catalog, published atomically via database.rbac (atomic.Pointer[rbacSnapshot]).
 type rbacSnapshot struct {
-	roles       map[string]rbacRoleEntry
-	publicPrivs map[string]uint8
+	roleIndex   bytemap.Table[uint32]
+	roles       []rbacRoleEntry
+	publicPrivs bytemap.Table[uint8]
 	// settingDefaults are the catalog defaults a new connection applies.
 	settingDefaults []settings.Applied
+}
+
+func (s *rbacSnapshot) lookupRole(name string) (*rbacRoleEntry, bool) {
+	if s == nil {
+		return nil, false
+	}
+	idx, ok := s.roleIndex.GetString(name)
+	if !ok || int(idx) >= len(s.roles) {
+		return nil, false
+	}
+	return &s.roles[idx], true
 }
 
 // rbacRequirement is one coalesced (relation, privilege bitmask) check
@@ -405,8 +430,11 @@ func validateRBACCatalog(roles map[string]*roleMeta, grants map[string]map[strin
 // (following InRoles edges). Used both for cycle detection on GRANT roleA TO roleB
 // (check if roleA already has ancestor roleB) and for catalog validation.
 func roleHasAncestor(roles map[string]*roleMeta, start, target string) bool {
-	visited := make(map[string]struct{})
-	stack := []string{start}
+	var visitedBuf [8]string
+	visited := visitedBuf[:0]
+	var overflow bytemap.Set
+	var stackBuf [8]string
+	stack := append(stackBuf[:0], start)
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -418,8 +446,21 @@ func roleHasAncestor(roles map[string]*roleMeta, start, target string) bool {
 			if parent == target {
 				return true
 			}
-			if _, seen := visited[parent]; !seen {
-				visited[parent] = struct{}{}
+			if len(visited) < len(visitedBuf) {
+				if slices.Contains(visited, parent) {
+					continue
+				}
+				visited = append(visited, parent)
+				stack = append(stack, parent)
+				continue
+			}
+			if overflow.Len() == 0 {
+				overflow.Reserve(len(visited) * 2)
+				for _, v := range visited {
+					overflow.AddString(v)
+				}
+			}
+			if overflow.AddString(parent) {
 				stack = append(stack, parent)
 			}
 		}
@@ -433,30 +474,34 @@ func roleHasAncestor(roles map[string]*roleMeta, start, target string) bool {
 // grants, and PUBLIC grants, enabling O(1), 0-alloc, lock-free checks.
 func buildRBACSnapshot(roles map[string]*roleMeta, grants map[string]map[string]uint8) *rbacSnapshot {
 	snap := &rbacSnapshot{}
-	if pub := grants[sqlast.PublicRole]; len(pub) != 0 {
-		snap.publicPrivs = make(map[string]uint8, len(pub))
+	pub := grants[sqlast.PublicRole]
+	if len(pub) != 0 {
+		snap.publicPrivs.Reserve(len(pub))
 		for tbl, mask := range pub {
 			if mask != 0 {
-				snap.publicPrivs[tbl] = mask
+				snap.publicPrivs.PutString(tbl, mask)
 			}
 		}
 	}
 	if len(roles) == 0 {
 		return snap
 	}
-	snap.roles = make(map[string]rbacRoleEntry, len(roles))
+	snap.roleIndex.Reserve(len(roles))
+	snap.roles = make([]rbacRoleEntry, 0, len(roles))
+
+	var inherited bytemap.Set
+	var stack []string
+	var inheritedNames []string
 	for name, meta := range roles {
 		entry := rbacRoleEntry{
 			superuser: meta.Superuser,
 		}
-		// Compute transitive parent closure (BFS/DFS).
-		var memberOf map[string]struct{}
+		// Compute transitive parent closure (DFS) for SET ROLE authorization.
 		if len(meta.InRoles) != 0 {
-			memberOf = make(map[string]struct{}, len(meta.InRoles))
-			stack := make([]string, 0, len(meta.InRoles))
+			entry.memberOf.Reserve(len(meta.InRoles))
+			stack = stack[:0]
 			for _, p := range meta.InRoles {
-				if _, seen := memberOf[p]; !seen {
-					memberOf[p] = struct{}{}
+				if entry.memberOf.AddString(p) {
 					stack = append(stack, p)
 				}
 			}
@@ -465,26 +510,24 @@ func buildRBACSnapshot(roles map[string]*roleMeta, grants map[string]map[string]
 				stack = stack[:len(stack)-1]
 				if pMeta := roles[cur]; pMeta != nil {
 					for _, gp := range pMeta.InRoles {
-						if _, seen := memberOf[gp]; !seen {
-							memberOf[gp] = struct{}{}
+						if entry.memberOf.AddString(gp) {
 							stack = append(stack, gp)
 						}
 					}
 				}
 			}
-			entry.memberOf = memberOf
 		}
 
 		// Pre-flatten all effective table privileges for this role:
 		// PUBLIC | direct(name) | union(direct(parent) for inherited parents).
 		if !meta.Superuser {
-			var inherited map[string]struct{}
+			inherited.Reset()
+			inheritedNames = inheritedNames[:0]
 			if !meta.NoInherit && len(meta.InRoles) != 0 {
-				inherited = make(map[string]struct{}, len(meta.InRoles))
-				stack := make([]string, 0, len(meta.InRoles))
+				stack = stack[:0]
 				for _, p := range meta.InRoles {
-					if _, seen := inherited[p]; !seen {
-						inherited[p] = struct{}{}
+					if inherited.AddString(p) {
+						inheritedNames = append(inheritedNames, p)
 						stack = append(stack, p)
 					}
 				}
@@ -493,36 +536,48 @@ func buildRBACSnapshot(roles map[string]*roleMeta, grants map[string]map[string]
 					stack = stack[:len(stack)-1]
 					if pMeta := roles[cur]; pMeta != nil && !pMeta.NoInherit {
 						for _, gp := range pMeta.InRoles {
-							if _, seen := inherited[gp]; !seen {
-								inherited[gp] = struct{}{}
+							if inherited.AddString(gp) {
+								inheritedNames = append(inheritedNames, gp)
 								stack = append(stack, gp)
 							}
 						}
 					}
 				}
 			}
-			var merged map[string]uint8
-			mergeFrom := func(src map[string]uint8) {
-				if len(src) == 0 {
-					return
+			own := grants[name]
+			privCap := len(pub) + len(own)
+			for _, parent := range inheritedNames {
+				privCap += len(grants[parent])
+			}
+			if privCap > 0 {
+				entry.privs.Reserve(privCap)
+				mergeInto := func(src map[string]uint8) {
+					for tbl, mask := range src {
+						if mask == 0 {
+							continue
+						}
+						if ptr, ok := entry.privs.GetPtrString(tbl); ok {
+							*ptr |= mask
+						} else {
+							entry.privs.PutString(tbl, mask)
+						}
+					}
 				}
-				if merged == nil {
-					merged = make(map[string]uint8, len(src))
+				if len(pub) != 0 {
+					mergeInto(pub)
 				}
-				for tbl, mask := range src {
-					if mask != 0 {
-						merged[tbl] |= mask
+				if len(own) != 0 {
+					mergeInto(own)
+				}
+				for _, parent := range inheritedNames {
+					if pg := grants[parent]; len(pg) != 0 {
+						mergeInto(pg)
 					}
 				}
 			}
-			mergeFrom(snap.publicPrivs)
-			mergeFrom(grants[name])
-			for parent := range inherited {
-				mergeFrom(grants[parent])
-			}
-			entry.privs = merged
 		}
-		snap.roles[name] = entry
+		snap.roleIndex.PutString(name, uint32(len(snap.roles)))
+		snap.roles = append(snap.roles, entry)
 	}
 	return snap
 }
@@ -591,14 +646,11 @@ func (d *database) checkRolePrivilege(role, table string, need uint8) error {
 	if snap == nil {
 		return permissionDeniedError(role, table, need)
 	}
-	entry, ok := snap.roles[role]
+	entry, ok := snap.lookupRole(role)
 	if !ok {
 		return permissionDeniedError(role, table, need)
 	}
-	if entry.superuser {
-		return nil
-	}
-	if entry.privs[table]&need == need {
+	if entry.hasPrivilege(table, need) {
 		return nil
 	}
 	return permissionDeniedError(role, table, need)
@@ -626,7 +678,7 @@ func (s *stmt) checkRBACSlow(role string) error {
 		}
 		return nil
 	}
-	entry, ok := snap.roles[role]
+	entry, ok := snap.lookupRole(role)
 	if !ok {
 		if s.rbacSuperuser {
 			return superuserDeniedError(role, s.rbacAction)
@@ -644,7 +696,7 @@ func (s *stmt) checkRBACSlow(role string) error {
 	}
 	for i := range s.rbacChecks {
 		req := s.rbacChecks[i]
-		if entry.privs[req.table]&req.priv != req.priv {
+		if !entry.hasPrivilege(req.table, req.priv) {
 			return permissionDeniedError(role, req.table, req.priv)
 		}
 	}
@@ -863,24 +915,22 @@ func (c *conn) execSetRole(s *sqlast.SetRoleStmt) error {
 	if snap == nil {
 		return fmt.Errorf("%w: %q", ErrRoleNotFound, target)
 	}
-	if _, exists := snap.roles[target]; !exists {
+	if _, exists := snap.lookupRole(target); !exists {
 		return fmt.Errorf("%w: %q", ErrRoleNotFound, target)
 	}
 	// Default embedded superuser (activeRole == "") or any SUPERUSER role can
 	// SET ROLE to any existing role. Non-superuser roles can only SET ROLE to
 	// themselves or a role they are (transitively) a member of.
 	if c.activeRole != "" && c.activeRole != target {
-		curEntry, ok := snap.roles[c.activeRole]
+		curEntry, ok := snap.lookupRole(c.activeRole)
 		if !ok {
 			return &PermissionDeniedError{
 				Detail: fmt.Sprintf("active role %q no longer exists", c.activeRole),
 			}
 		}
-		if !curEntry.superuser {
-			if _, isMember := curEntry.memberOf[target]; !isMember {
-				return &PermissionDeniedError{
-					Detail: fmt.Sprintf("role %q is not a member of role %q", c.activeRole, target),
-				}
+		if !curEntry.superuser && !curEntry.isMemberOf(target) {
+			return &PermissionDeniedError{
+				Detail: fmt.Sprintf("role %q is not a member of role %q", c.activeRole, target),
 			}
 		}
 	}
@@ -914,7 +964,8 @@ func (c *conn) execCreateRole(ctx context.Context, s *sqlast.CreateRoleStmt) err
 	}
 	var inRoles []string
 	if len(s.InRoles) != 0 {
-		seen := make(map[string]struct{}, len(s.InRoles))
+		var seen bytemap.Set
+		seen.Reserve(len(s.InRoles))
 		inRoles = make([]string, 0, len(s.InRoles))
 		for _, parent := range s.InRoles {
 			if parent == s.Name {
@@ -923,8 +974,7 @@ func (c *conn) execCreateRole(ctx context.Context, s *sqlast.CreateRoleStmt) err
 			if _, ok := c.db.catalog.Roles[parent]; !ok {
 				return fmt.Errorf("%w: %q", ErrRoleNotFound, parent)
 			}
-			if _, dup := seen[parent]; !dup {
-				seen[parent] = struct{}{}
+			if seen.AddString(parent) {
 				inRoles = append(inRoles, strings.Clone(parent))
 			}
 		}
@@ -1186,12 +1236,18 @@ func (c *conn) execGrantRolesLocked(s *sqlast.GrantStmt) error {
 		}
 	}
 	// Snapshot previous InRoles for rollback on persist failure.
-	saved := make(map[string][]string, len(s.Grantees))
+	type savedInRoles struct {
+		role string
+		prev []string
+	}
+	saved := make([]savedInRoles, 0, len(s.Grantees))
+	var savedSeen bytemap.Set
+	savedSeen.Reserve(len(s.Grantees))
 	changed := false
 	for _, grantee := range s.Grantees {
 		meta := c.db.catalog.Roles[grantee]
-		if _, alreadySaved := saved[grantee]; !alreadySaved {
-			saved[grantee] = slices.Clone(meta.InRoles)
+		if savedSeen.AddString(grantee) {
+			saved = append(saved, savedInRoles{role: grantee, prev: slices.Clone(meta.InRoles)})
 		}
 		for _, parent := range s.Roles {
 			if !slices.Contains(meta.InRoles, parent) {
@@ -1207,8 +1263,8 @@ func (c *conn) execGrantRolesLocked(s *sqlast.GrantStmt) error {
 	// Verify no multi-edge cycle was introduced within a single multi-role GRANT statement.
 	for _, grantee := range s.Grantees {
 		if roleHasAncestor(c.db.catalog.Roles, grantee, grantee) {
-			for g, orig := range saved {
-				c.db.catalog.Roles[g].InRoles = orig
+			for _, orig := range saved {
+				c.db.catalog.Roles[orig.role].InRoles = orig.prev
 			}
 			return fmt.Errorf("%w: role membership cycle detected for %q", ErrRoleCycle, grantee)
 		}
@@ -1216,8 +1272,8 @@ func (c *conn) execGrantRolesLocked(s *sqlast.GrantStmt) error {
 	published, err := c.db.persistCatalogLocked()
 	if err != nil {
 		if !published {
-			for g, orig := range saved {
-				c.db.catalog.Roles[g].InRoles = orig
+			for _, orig := range saved {
+				c.db.catalog.Roles[orig.role].InRoles = orig.prev
 			}
 		} else {
 			c.db.publishRBACSnapshotLocked()
@@ -1309,12 +1365,18 @@ func (c *conn) execRevokeRolesLocked(s *sqlast.RevokeStmt) error {
 			return fmt.Errorf("%w: %q", ErrRoleNotFound, grantee)
 		}
 	}
-	saved := make(map[string][]string, len(s.Grantees))
+	type savedInRoles struct {
+		role string
+		prev []string
+	}
+	saved := make([]savedInRoles, 0, len(s.Grantees))
+	var savedSeen bytemap.Set
+	savedSeen.Reserve(len(s.Grantees))
 	changed := false
 	for _, grantee := range s.Grantees {
 		meta := c.db.catalog.Roles[grantee]
-		if _, alreadySaved := saved[grantee]; !alreadySaved {
-			saved[grantee] = slices.Clone(meta.InRoles)
+		if savedSeen.AddString(grantee) {
+			saved = append(saved, savedInRoles{role: grantee, prev: slices.Clone(meta.InRoles)})
 		}
 		for _, parent := range s.Roles {
 			if idx := slices.Index(meta.InRoles, parent); idx >= 0 {
@@ -1329,8 +1391,8 @@ func (c *conn) execRevokeRolesLocked(s *sqlast.RevokeStmt) error {
 	published, err := c.db.persistCatalogLocked()
 	if err != nil {
 		if !published {
-			for g, orig := range saved {
-				c.db.catalog.Roles[g].InRoles = orig
+			for _, orig := range saved {
+				c.db.catalog.Roles[orig.role].InRoles = orig.prev
 			}
 		} else {
 			c.db.publishRBACSnapshotLocked()

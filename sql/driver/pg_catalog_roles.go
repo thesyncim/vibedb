@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -165,22 +166,41 @@ func populatePGAuthMembers(col *store.Table, snap *pgCatalogSnapshot) error {
 	if len(snap.roles) == 0 {
 		return nil
 	}
-	oidByName := make(map[string]int64, len(snap.roles))
-	for _, r := range snap.roles {
-		oid := r.OID
-		if oid == 0 {
-			oid = snap.oids.oidFor("role:" + r.Name)
+	roleOID := func(r RoleInfo) int64 {
+		if r.OID != 0 {
+			return r.OID
 		}
-		oidByName[r.Name] = oid
+		return snap.oids.oidFor("role:" + r.Name)
+	}
+	sorted := slices.IsSortedFunc(snap.roles, func(a, b RoleInfo) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	var oidByName bytemap.Table[int64]
+	if !sorted {
+		oidByName.Reserve(len(snap.roles))
+		for _, r := range snap.roles {
+			oidByName.PutString(r.Name, roleOID(r))
+		}
 	}
 	var buf []byte
 	seq := 0
 	for _, member := range snap.roles {
-		memberOID := oidByName[member.Name]
+		memberOID := roleOID(member)
 		parents := slices.Clone(member.MemberOf)
 		slices.Sort(parents)
 		for _, parent := range parents {
-			parentOID, ok := oidByName[parent]
+			var parentOID int64
+			var ok bool
+			if sorted {
+				if idx, found := slices.BinarySearchFunc(snap.roles, parent, func(r RoleInfo, target string) int {
+					return strings.Compare(r.Name, target)
+				}); found {
+					parentOID = roleOID(snap.roles[idx])
+					ok = true
+				}
+			} else {
+				parentOID, ok = oidByName.GetString(parent)
+			}
 			if !ok {
 				continue
 			}
@@ -225,12 +245,19 @@ func BuildVirtualPGCatalogDBWithCatalog(
 		snap.roles = sortedRoles
 	}
 	var db store.Database
-	seen := make(map[string]struct{}, len(depNames))
-	for _, depName := range depNames {
-		if _, dup := seen[depName]; dup {
+	var seen bytemap.Set
+	useSet := len(depNames) > 16
+	if useSet {
+		seen.Reserve(len(depNames))
+	}
+	for i, depName := range depNames {
+		if useSet {
+			if !seen.AddString(depName) {
+				continue
+			}
+		} else if slices.Contains(depNames[:i], depName) {
 			continue
 		}
-		seen[depName] = struct{}{}
 		if isInfoSchemaSequencesTable(depName) {
 			col, err := db.CreateTable(depName, store.Options{})
 			if err != nil {
