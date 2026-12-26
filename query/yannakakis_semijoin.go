@@ -70,6 +70,14 @@ type YannakakisStats struct {
 	TopDownPasses  int
 }
 
+// yannakakisHashSlot packs one open-addressed key slot with its generation
+// stamp into 16 pointer-free bytes so every probe touches one cache line
+// instead of separate key and generation arrays.
+type yannakakisHashSlot struct {
+	key int64
+	gen uint32
+}
+
 // yannakakisKeySet is a reusable exact set of int64 keys that automatically
 // selects a dense L1 bitset for compact key ranges or a generation-stamped
 // open-addressed hash set for sparse/wide key ranges. All backing slices are
@@ -81,8 +89,7 @@ type yannakakisKeySet struct {
 	words     []uint64
 	touched   []uint32
 	fullDense bool
-	slots     []int64
-	gen       []uint32
+	slots     []yannakakisHashSlot
 	curGen    uint32
 	mask      uint64
 	distinct  int
@@ -142,13 +149,14 @@ func (s *yannakakisKeySet) resetHash(expected int) {
 	}
 	capPow2 := 1 << bits.Len(uint(target-1))
 	if len(s.slots) < capPow2 {
-		s.slots = make([]int64, capPow2)
-		s.gen = make([]uint32, capPow2)
+		s.slots = make([]yannakakisHashSlot, capPow2)
 		s.curGen = 1
 	} else {
 		s.curGen++
 		if s.curGen == 0 {
-			clear(s.gen)
+			for i := range s.slots {
+				s.slots[i].gen = 0
+			}
 			s.curGen = 1
 		}
 	}
@@ -174,14 +182,16 @@ func (s *yannakakisKeySet) insertDense(k int64) {
 func (s *yannakakisKeySet) insertHash(k int64) {
 	idx := yannakakisMix64(uint64(k)) & s.mask
 	g := s.curGen
+	slots := s.slots
 	for {
-		if s.gen[idx] != g {
-			s.gen[idx] = g
-			s.slots[idx] = k
+		sl := &slots[idx]
+		if sl.gen != g {
+			sl.gen = g
+			sl.key = k
 			s.distinct++
 			return
 		}
-		if s.slots[idx] == k {
+		if sl.key == k {
 			return
 		}
 		idx = (idx + 1) & s.mask
@@ -199,11 +209,13 @@ func (s *yannakakisKeySet) containsDense(k int64) bool {
 func (s *yannakakisKeySet) containsHash(k int64) bool {
 	idx := yannakakisMix64(uint64(k)) & s.mask
 	g := s.curGen
+	slots := s.slots
 	for {
-		if s.gen[idx] != g {
+		sl := &slots[idx]
+		if sl.gen != g {
 			return false
 		}
-		if s.slots[idx] == k {
+		if sl.key == k {
 			return true
 		}
 		idx = (idx + 1) & s.mask
@@ -373,7 +385,6 @@ func (s *yannakakisKeySet) filterActive(active []uint64, rowCount int, keys []in
 		return surviving
 	}
 	slots := s.slots
-	gen := s.gen
 	g := s.curGen
 	mask := s.mask
 	for wi := 0; wi < nWords; wi++ {
@@ -396,10 +407,11 @@ func (s *yannakakisKeySet) filterActive(active []uint64, rowCount int, keys []in
 				k := ks[j]
 				idx := yannakakisMix64(uint64(k)) & mask
 				for {
-					if gen[idx] != g {
+					sl := &slots[idx]
+					if sl.gen != g {
 						break
 					}
-					if slots[idx] == k {
+					if sl.key == k {
 						out |= uint64(1) << j
 						break
 					}
@@ -413,10 +425,11 @@ func (s *yannakakisKeySet) filterActive(active []uint64, rowCount int, keys []in
 				k := keys[base+tz]
 				idx := yannakakisMix64(uint64(k)) & mask
 				for {
-					if gen[idx] != g {
+					sl := &slots[idx]
+					if sl.gen != g {
 						break
 					}
-					if slots[idx] == k {
+					if sl.key == k {
 						out |= uint64(1) << tz
 						break
 					}
@@ -430,13 +443,19 @@ func (s *yannakakisKeySet) filterActive(active []uint64, rowCount int, keys []in
 	return surviving
 }
 
+// yannakakisEdgeSlot packs one CSR hash directory entry into 24 pointer-free
+// bytes so lookup touches a single cache line instead of four parallel slices.
+type yannakakisEdgeSlot struct {
+	key    int64
+	off    uint32
+	length uint32
+	gen    uint32
+}
+
 // yannakakisEdgeIndex is a reusable flat CSR hash index mapping join key ->
 // active child row indices for zero-alloc tree enumeration.
 type yannakakisEdgeIndex struct {
-	keys   []int64
-	offs   []uint32
-	lens   []uint32
-	gen    []uint32
+	slots  []yannakakisEdgeSlot
 	curGen uint32
 	mask   uint64
 	rows   []uint32
@@ -460,7 +479,9 @@ func (idx *yannakakisEdgeIndex) build(active []uint64, rowCount int, keys []int6
 	if activeCount == 0 {
 		idx.curGen++
 		if idx.curGen == 0 {
-			clear(idx.gen)
+			for i := range idx.slots {
+				idx.slots[i].gen = 0
+			}
 			idx.curGen = 1
 		}
 		return
@@ -470,20 +491,19 @@ func (idx *yannakakisEdgeIndex) build(active []uint64, rowCount int, keys []int6
 		need = 16
 	}
 	capPow2 := 1 << bits.Len(uint(need-1))
-	if len(idx.keys) < capPow2 {
-		idx.keys = make([]int64, capPow2)
-		idx.offs = make([]uint32, capPow2)
-		idx.lens = make([]uint32, capPow2)
-		idx.gen = make([]uint32, capPow2)
+	if len(idx.slots) < capPow2 {
+		idx.slots = make([]yannakakisEdgeSlot, capPow2)
 		idx.curGen = 1
 	} else {
 		idx.curGen++
 		if idx.curGen == 0 {
-			clear(idx.gen)
+			for i := range idx.slots {
+				idx.slots[i].gen = 0
+			}
 			idx.curGen = 1
 		}
 	}
-	idx.mask = uint64(len(idx.keys) - 1)
+	idx.mask = uint64(len(idx.slots) - 1)
 	if cap(idx.tmpIdx) < activeCount {
 		idx.tmpIdx = make([]uint32, activeCount)
 	}
@@ -495,6 +515,7 @@ func (idx *yannakakisEdgeIndex) build(active []uint64, rowCount int, keys []int6
 
 	g := idx.curGen
 	mask := idx.mask
+	slots := idx.slots
 	for wi := 0; wi < nWords; wi++ {
 		w := active[wi]
 		if hasNulls {
@@ -507,15 +528,16 @@ func (idx *yannakakisEdgeIndex) build(active []uint64, rowCount int, keys []int6
 			k := keys[base+tz]
 			slot := yannakakisMix64(uint64(k)) & mask
 			for {
-				if idx.gen[slot] != g {
-					idx.gen[slot] = g
-					idx.keys[slot] = k
-					idx.lens[slot] = 1
+				sl := &slots[slot]
+				if sl.gen != g {
+					sl.gen = g
+					sl.key = k
+					sl.length = 1
 					idx.used = append(idx.used, uint32(slot))
 					break
 				}
-				if idx.keys[slot] == k {
-					idx.lens[slot]++
+				if sl.key == k {
+					sl.length++
 					break
 				}
 				slot = (slot + 1) & mask
@@ -525,9 +547,10 @@ func (idx *yannakakisEdgeIndex) build(active []uint64, rowCount int, keys []int6
 	}
 	var off uint32
 	for _, slot := range idx.used {
-		idx.offs[slot] = off
-		n := idx.lens[slot]
-		idx.lens[slot] = 0
+		sl := &slots[slot]
+		sl.off = off
+		n := sl.length
+		sl.length = 0
 		off += n
 	}
 	pos := 0
@@ -542,8 +565,9 @@ func (idx *yannakakisEdgeIndex) build(active []uint64, rowCount int, keys []int6
 			w &= w - 1
 			slot := idx.tmpIdx[pos]
 			pos++
-			writeAt := idx.offs[slot] + idx.lens[slot]
-			idx.lens[slot]++
+			sl := &slots[slot]
+			writeAt := sl.off + sl.length
+			sl.length++
 			idx.rows[writeAt] = uint32(base + tz)
 		}
 	}
@@ -555,12 +579,14 @@ func (idx *yannakakisEdgeIndex) lookup(key int64) (off, length uint32, ok bool) 
 	}
 	slot := yannakakisMix64(uint64(key)) & idx.mask
 	g := idx.curGen
+	slots := idx.slots
 	for {
-		if idx.gen[slot] != g {
+		sl := &slots[slot]
+		if sl.gen != g {
 			return 0, 0, false
 		}
-		if idx.keys[slot] == key {
-			return idx.offs[slot], idx.lens[slot], true
+		if sl.key == key {
+			return sl.off, sl.length, true
 		}
 		slot = (slot + 1) & idx.mask
 	}
