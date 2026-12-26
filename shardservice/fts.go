@@ -7,7 +7,6 @@ import (
 	"errors"
 	"math"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1024,8 +1023,14 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 									}
 									c.fts.order = order
 									if len(order) >= wantK {
-										sort.SliceStable(order, func(a, b int) bool {
-											return scores[order[a]] > scores[order[b]]
+										slices.SortStableFunc(order, func(a, b int) int {
+											if scores[a] > scores[b] {
+												return -1
+											}
+											if scores[a] < scores[b] {
+												return 1
+											}
+											return 0
 										})
 										return c.finishFTSOrdered(resp, cfg, scores, order[:wantK])
 									}
@@ -1107,12 +1112,24 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 			order[i] = i
 		}
 		if cfg.ScoreAsc {
-			sort.SliceStable(order, func(a, b int) bool {
-				return scores[order[a]] < scores[order[b]]
+			slices.SortStableFunc(order, func(a, b int) int {
+				if scores[a] < scores[b] {
+					return -1
+				}
+				if scores[a] > scores[b] {
+					return 1
+				}
+				return 0
 			})
 		} else {
-			sort.SliceStable(order, func(a, b int) bool {
-				return scores[order[a]] > scores[order[b]]
+			slices.SortStableFunc(order, func(a, b int) int {
+				if scores[a] > scores[b] {
+					return -1
+				}
+				if scores[a] < scores[b] {
+					return 1
+				}
+				return 0
 			})
 		}
 		keep := n
@@ -1252,12 +1269,7 @@ func (s *ftsConnScratch) populateScoresFromHits(scored []tin.Scored, rowDocIDs [
 }
 
 func ftsHashDocID(doc tin.DocID) uint64 {
-	x := uint64(doc)
-	x ^= x >> 30
-	x *= 0xbf58476d1ce4e5b9
-	x ^= x >> 27
-	x *= 0x94d049bb133111eb
-	return x ^ (x >> 31)
+	return uint64(doc) * 0x9e3779b97f4a7c15
 }
 
 // ftsSkipSQLIgnored advances past a single-quoted string literal, double-quoted

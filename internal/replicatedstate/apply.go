@@ -1818,17 +1818,19 @@ func (m *Machine) planBundleCommandUnaccounted(
 				blocked  bool
 				blockErr error
 			)
-			if batch.IsCompact() {
-				blocked, blockErr = m.transactionBatchBlockedCompact(systemSnapshot, batch)
-			} else {
-				blocked, blockErr = transactionBatchBlocked(systemSnapshot, batch)
-			}
-			if blockErr != nil {
-				return commandPlan{}, blockErr
-			}
-			if blocked {
-				plan.resultCode = ResultIntentBusy
-				break
+			if m.checkpointGroup == nil || state.TransactionIntentRows != 0 {
+				if batch.IsCompact() {
+					blocked, blockErr = m.transactionBatchBlockedCompact(systemSnapshot, batch)
+				} else {
+					blocked, blockErr = transactionBatchBlocked(systemSnapshot, batch)
+				}
+				if blockErr != nil {
+					return commandPlan{}, blockErr
+				}
+				if blocked {
+					plan.resultCode = ResultIntentBusy
+					break
+				}
 			}
 			ordinal := int(batch.Relation) - 1
 			if ordinal < 0 || ordinal >= len(m.relations) {
@@ -2396,17 +2398,33 @@ func (m *Machine) planMutations(
 	for {
 		var mutation replication.MutationView
 		if isCompact {
-			mv, ok, decErr := compactCur.NextMutationInto(m.rmbRowKey[:0], m.rmbRowVal[:0], &m.rmbRowTimes)
+			kStart := len(m.rmbKeyArena)
+			vStart := len(m.rmbValArena)
+			keyDst := m.rmbKeyArena[kStart:kStart]
+			valDst := m.rmbValArena[vStart:vStart]
+			keyCap := cap(keyDst)
+			valCap := cap(valDst)
+			mv, ok, decErr := compactCur.NextMutationInto(keyDst, valDst, &m.rmbRowTimes)
 			if decErr != nil {
 				return nil, 0, 0, decErr
 			}
 			if !ok {
 				break
 			}
-			m.rmbRowVal = mv.Value
-			kStart := len(m.rmbKeyArena)
-			m.rmbKeyArena = append(m.rmbKeyArena, mv.Key...)
+			if len(mv.Key) <= keyCap {
+				m.rmbKeyArena = m.rmbKeyArena[:kStart+len(mv.Key)]
+			} else {
+				m.rmbKeyArena = append(m.rmbKeyArena, mv.Key...)
+			}
 			mv.Key = m.rmbKeyArena[kStart:len(m.rmbKeyArena):len(m.rmbKeyArena)]
+			if mv.Kind.StoresRow() && len(mv.Value) > 0 {
+				if len(mv.Value) <= valCap {
+					m.rmbValArena = m.rmbValArena[:vStart+len(mv.Value)]
+				} else {
+					m.rmbValArena = append(m.rmbValArena, mv.Value...)
+				}
+				mv.Value = m.rmbValArena[vStart:len(m.rmbValArena):len(m.rmbValArena)]
+			}
 			if mv.Kind == replication.MutationDeleteDigestEqual ||
 				mv.Kind == replication.MutationPutDigestEqual ||
 				mv.Kind == replication.MutationCheckDigestEqual {
@@ -2415,11 +2433,6 @@ func (m *Machine) planMutations(
 				m.rmbValArena = append(m.rmbValArena, mv.ExpectedValueDigest[:]...)
 				cEnd := len(m.rmbValArena)
 				mv.Compare = m.rmbValArena[cStart:cEnd:cEnd]
-			}
-			if mv.Kind.StoresRow() && len(mv.Value) > 0 {
-				vStart := len(m.rmbValArena)
-				m.rmbValArena = append(m.rmbValArena, mv.Value...)
-				mv.Value = m.rmbValArena[vStart:len(m.rmbValArena):len(m.rmbValArena)]
 			}
 			if mv.Times != nil {
 				tIdx := len(m.rmbTimesArena)

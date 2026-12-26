@@ -1,7 +1,6 @@
 package shardservice
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -463,11 +462,22 @@ func encodeSQLReadError(response *ShardResponse, limit int) ([]byte, error) {
 	if !replicatedSQLResponseFits(response, limit) {
 		return nil, errSQLReadFrameBound
 	}
-	var encoded bytes.Buffer
-	if err := EncodeResponse(&encoded, response); err != nil {
+	bufPtr := sqlReadEncodePool.Get().(*[]byte)
+	base := (*bufPtr)[:0]
+	e := encbuf{b: append(base, tagResponse, 0, 0, 0, 0)}
+	if err := appendShardResponse(&e, response); err != nil {
+		releaseSQLReadEncodeBuf(bufPtr, e.b)
 		return nil, err
 	}
-	return encoded.Bytes(), nil
+	if len(e.b)-5 > maxFrameBody {
+		releaseSQLReadEncodeBuf(bufPtr, e.b)
+		return nil, errFrameTooLarge
+	}
+	binary.BigEndian.PutUint32(e.b[1:5], uint32(len(e.b)-1))
+	out := make([]byte, len(e.b))
+	copy(out, e.b)
+	releaseSQLReadEncodeBuf(bufPtr, e.b)
+	return out, nil
 }
 
 func stampEncodedSQLObservedTimestamp(encoded []byte, ts hlc.Timestamp, limit int) ([]byte, error) {
@@ -520,9 +530,21 @@ func materializeSQLReadCursor(cursor query.Cursor, names []string, limit int, ca
 	if err != nil {
 		return nil, err
 	}
+	nameBytes := 0
+	for _, name := range names {
+		nameBytes += len(name)
+	}
+	var nameBuf strings.Builder
+	nameBuf.Grow(nameBytes)
+	for _, name := range names {
+		nameBuf.WriteString(name)
+	}
+	packedNames := nameBuf.String()
 	columns := make([]Column, len(names))
+	nameOff := 0
 	for i, name := range names {
-		columns[i] = Column{Name: strings.Clone(name), TypeOID: pgOIDJSON}
+		columns[i] = Column{Name: packedNames[nameOff : nameOff+len(name)], TypeOID: pgOIDJSON}
+		nameOff += len(name)
 	}
 	resp := &ShardResponse{Kind: ResponseRows, Columns: columns}
 	var run, rows colwire.Rows
@@ -698,7 +720,6 @@ type csbaEncodeScratch struct {
 	nullRows    []byte
 	nullColOff  []int
 	anyNull     bool
-	csb2Buf     []byte
 }
 
 func (c *csbaEncodeScratch) ensureEncoder(ncols int, colTypes []byte) *colwire.StreamBatchEncoder {
@@ -1078,44 +1099,44 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 		c.cols[col] = colwire.StreamColData{Strings: rows}
 	}
 
+	hdrBytes := 20 + ncols
+	var flags byte
+	if c.anyNull {
+		flags = csbaFlagNulls
+		hdrBytes += len(c.nullColMask)
+		for col := range ncols {
+			if c.nullColOff[col] >= 0 {
+				hdrBytes += rowMaskBytes
+			}
+		}
+	}
+	start := len(dst)
+	dst = slices.Grow(dst, hdrBytes)[:start+hdrBytes]
+	bodyHdr := dst[start+20 : start+hdrBytes]
+	pos := copy(bodyHdr, c.colTypes)
+	if c.anyNull {
+		pos += copy(bodyHdr[pos:], c.nullColMask)
+		for col := range ncols {
+			if off := c.nullColOff[col]; off >= 0 {
+				pos += copy(bodyHdr[pos:], c.nullRows[off:off+rowMaskBytes])
+			}
+		}
+	}
+
 	enc := c.ensureEncoder(ncols, c.colTypes)
-	csb2Frame, err := enc.EncodeBatchInto(c.csb2Buf[:0], c.cols)
+	var err error
+	dst, err = enc.EncodeBatchInto(dst, c.cols)
 	clear(c.strRows)
 	c.strRows = c.strRows[:0]
 	clear(c.cols)
 	if err != nil {
-		return dst, false
+		return dst[:start], false
 	}
-	c.csb2Buf = csb2Frame
 
-	bodyLen := ncols + len(csb2Frame)
-	var flags byte
-	if c.anyNull {
-		flags = csbaFlagNulls
-		bodyLen += len(c.nullColMask)
-		for col := range ncols {
-			if c.nullColOff[col] >= 0 {
-				bodyLen += rowMaskBytes
-			}
-		}
-	}
+	bodyLen := len(dst) - start - 20
 	if 20+bodyLen >= cwptBytes {
-		return dst, false
+		return dst[:start], false
 	}
-
-	start := len(dst)
-	dst = slices.Grow(dst, 20+bodyLen)[:start+20+bodyLen]
-	body := dst[start+20 : start+20+bodyLen]
-	pos := copy(body, c.colTypes)
-	if c.anyNull {
-		pos += copy(body[pos:], c.nullColMask)
-		for col := range ncols {
-			if off := c.nullColOff[col]; off >= 0 {
-				pos += copy(body[pos:], c.nullRows[off:off+rowMaskBytes])
-			}
-		}
-	}
-	copy(body[pos:], csb2Frame)
 
 	hdr := dst[start : start+20]
 	hdr[0], hdr[1], hdr[2], hdr[3] = 'C', 'S', 'B', 'A'
@@ -1124,7 +1145,7 @@ func (s *sqlReadSink) tryAppendCSBA(dst []byte, frame *durable.RawStreamFrame, m
 	binary.LittleEndian.PutUint16(hdr[6:8], uint16(ncols))
 	binary.LittleEndian.PutUint32(hdr[8:12], uint32(keepRows))
 	binary.LittleEndian.PutUint32(hdr[12:16], uint32(bodyLen))
-	binary.LittleEndian.PutUint32(hdr[16:20], storeio.PageChecksum(body))
+	binary.LittleEndian.PutUint32(hdr[16:20], storeio.PageChecksum(dst[start+20:]))
 	return dst, true
 }
 
