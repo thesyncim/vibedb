@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"testing"
+
+	"github.com/thesyncim/vibedb/query"
 )
 
 func TestComplexRouterLiveParityInvalidationAndZeroAllocs(t *testing.T) {
@@ -513,6 +515,12 @@ func TestComplexRouterParameterizedParityAndZeroAllocs(t *testing.T) {
 		ORDER BY GREATEST(e.last_event_at, e.created_at) DESC NULLS LAST, e.entity_id ASC
 		LIMIT ?`
 		check("p1_shaped_7param", p1Shaped7SQL, []any{1, "simple", "alpha", 1, "simple", "person", 30}, []string{"ent-1", "ent-4"}, true, true)
+		numTenant := query.Number("1")
+		numLim := query.Number("30")
+		check("p1_shaped_7param_qnum_ptr", p1Shaped7SQL, []any{&numTenant, &cfg, &t1, &numTenant, &cfg, &t2, &numLim}, []string{"ent-1", "ent-4"}, true, true)
+		check("p1_shaped_7param_qnum_val", p1Shaped7SQL, []any{query.Number("1"), "simple", "alpha", query.Number("1"), "simple", "person", query.Number("30")}, []string{"ent-1", "ent-4"}, true, true)
+		check("p1_qnum_frac_fallback", p1Shaped7SQL, []any{query.Number("1.5"), "simple", "alpha", query.Number("1"), "simple", "person", query.Number("30")}, nil, false, false)
+		check("p1_qnum_neg_lim_fallback", p1Shaped7SQL, []any{query.Number("1"), "simple", "alpha", query.Number("1"), "simple", "person", query.Number("-1")}, nil, false, false)
 		check("p1_compound_fallback", p1SQL, []any{1, "simple", "alpha & beta", "simple", "person", 30}, nil, false, false)
 		check("p1_non_simple_fallback", p1SQL, []any{1, "english", "alpha", "simple", "person", 30}, nil, false, false)
 		check("p1_null_fallback", p1SQL, []any{1, "simple", nil, "simple", "person", 30}, nil, false, false)
