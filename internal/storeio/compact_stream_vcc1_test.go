@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -766,5 +767,41 @@ func TestVCC1IntFormattingAndLengthParity(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("VCC1 ValueLength/AppendValue allocs = %.2f, want 0", allocs)
+	}
+}
+
+func TestScalarColumnReadsColumnsCodedAgainstOthers(t *testing.T) {
+	records := buildVCC1TestLeafRecords(200, 7)
+	_, _, view := buildVCC1LeafView(t, records, 1)
+	var refs CompactColumnRefs
+	kinds := map[uint8]int{}
+	for _, name := range []string{
+		"country", "created_at", "currency", "order_date", "region", "ship_date", "tz", "updated_at",
+	} {
+		var resolver UnifiedHoleResolver
+		if err := resolver.SetPath([]byte("/" + name)); err != nil {
+			t.Fatal(err)
+		}
+		column, ok := view.OpenScalarColumn(&resolver, &refs)
+		if !ok {
+			t.Fatalf("%s did not open", name)
+		}
+		kinds[column.stream.kind]++
+		var got []byte
+		for row := range view.Len() {
+			if got, ok = column.AppendValue(got[:0], row); !ok {
+				t.Fatalf("%s of row %d did not read", name, row)
+			}
+			var doc map[string]json.RawMessage
+			if err := json.Unmarshal(records[row].Value.Inline, &doc); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, doc[name]) {
+				t.Fatalf("%s of row %d = %s, want %s", name, row, got, doc[name])
+			}
+		}
+	}
+	if kinds[compactStreamCrossDelta] < 2 || kinds[compactStreamCrossFD] == 0 {
+		t.Fatalf("the leaf has too few linked columns: %v", kinds)
 	}
 }

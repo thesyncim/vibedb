@@ -902,13 +902,10 @@ func (b *colBlock) write(run *colRun, r *Result, names []string, rows []int32) e
 // Rough costs in nanoseconds that weigh a scan against index probes.
 const (
 	colProbeCost  = 4500 // finding and joining one row through an index
+	colFetchCost  = 3000 // reading one row that an index of the only table lists
 	colNumberCost = 8    // reading one number or boolean of a column
 	colTextCost   = 60   // reading and numbering one string of a column
 )
-
-// colIndexShare is the part of a single table, as a divisor, that an index
-// still reads faster than a scan does.
-const colIndexShare = 3
 
 // cost estimates the time that scanning the columns of s takes.
 func (b *colBlock) cost(s *colSource) uint64 {
@@ -977,9 +974,8 @@ func (b *colBlock) prefersRows(run *colRun) bool {
 		scan += q.cost(q.sources[0])
 	}
 	limit := scan / (colProbeCost * uint64(len(b.sources)+len(b.semis)))
-	if len(b.sources)+len(b.semis) == 1 && !b.windowed {
-		// Without a join the rows of an index are read leaf by leaf too.
-		limit = uint64(b.sources[0].rows) / colIndexShare
+	if len(b.sources)+len(b.semis) == 1 {
+		limit = scan / colFetchCost
 	}
 	for _, s := range b.sources {
 		if matches <= limit {

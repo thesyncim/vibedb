@@ -110,6 +110,7 @@ type onlineIndexScratch struct {
 	value    []byte
 	splitKey []byte
 	paths    []storeio.UnifiedHoleResolver // of the index's columns
+	refs     storeio.CompactColumnRefs
 }
 
 func (s *onlineIndexScratch) reset() { s.rows, s.keys = s.rows[:0], s.keys[:0] }
@@ -182,7 +183,7 @@ func (b *onlineIndexBuild) scanColumns(
 	var columns [store.MaxIndexColumns]storeio.CompactScalarColumn
 	count := len(work.paths)
 	for i := range work.paths {
-		column, ok := stripe.OpenScalarColumn(&work.paths[i])
+		column, ok := stripe.OpenScalarColumn(&work.paths[i], &work.refs)
 		if !ok {
 			return false, nil
 		}

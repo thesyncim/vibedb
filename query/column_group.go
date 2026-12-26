@@ -109,6 +109,7 @@ type colAgg struct {
 	arg      *colExpr // nil for count(*)
 	filter   *colExpr
 	typ      colType
+	kept     *colCollect // of an aggregate that keeps its inputs
 
 	acc   []int64
 	count []int64 // non-NULL inputs
@@ -152,6 +153,9 @@ func (g *colGrouping) reset(run *colRun) {
 		clear(a.best)
 		a.acc, a.count, a.best = a.acc[:0], a.count[:0], a.best[:0]
 		a.seen.reset()
+		if a.kept != nil {
+			a.kept.reset(run)
+		}
 	}
 	if len(g.levels) == 0 {
 		g.grow(1)
@@ -164,7 +168,7 @@ func (g *colGrouping) grow(n int) {
 		a := &g.aggs[i]
 		for len(a.count) < n {
 			a.acc, a.count = append(a.acc, 0), append(a.count, 0)
-			if a.typ.kind == colText {
+			if a.typ.dictionary() {
 				a.best = append(a.best, colString{})
 			}
 		}
@@ -187,6 +191,9 @@ func (g *colGrouping) add(run *colRun, b *colBatch) error {
 	for i := range g.aggs {
 		a := &g.aggs[i]
 		size += a.seen.bytes() + int64(8*(cap(a.acc)+cap(a.count))+48*cap(a.best))
+		if a.kept != nil {
+			size += a.kept.bytes()
+		}
 	}
 	return run.charge(&g.charged, size)
 }
@@ -254,6 +261,9 @@ func (a *colAgg) add(run *colRun, g *colGrouping, b *colBatch) error {
 		if keep, err = a.filter.eval(b); err != nil {
 			return err
 		}
+	}
+	if a.kept != nil {
+		return a.collect(run, g, b, keep)
 	}
 	if a.arg == nil {
 		switch {
@@ -407,7 +417,10 @@ func (g *colGrouping) batch() *colBatch {
 					}
 				}
 			}
-			if a.typ.kind == colText {
+			if a.typ.dictionary() {
+				if a.kept != nil {
+					a.kept.finish(a.kind, a.best[:g.n])
+				}
 				v.dict, v.lines = a.best, nil
 				for gid := range a.acc {
 					a.acc[gid] = int64(gid)

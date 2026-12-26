@@ -142,6 +142,11 @@ func (b *colBlock) workers() int {
 	if b.group == nil && b.output.unsorted() && b.output.keep >= 0 {
 		return 0 // stops after a few rows
 	}
+	if b.group != nil && slices.ContainsFunc(b.group.aggs, func(a colAgg) bool {
+		return a.kept != nil && (len(a.kept.order) == 0 || a.distinct)
+	}) {
+		return 0 // its values keep the order of the scan
+	}
 	// The codes of strings are a run's own, so a worker cannot probe with them.
 	text := func(k *colKeys) bool {
 		for _, e := range k.exprs {
@@ -258,6 +263,13 @@ func (g *colGrouping) merge(run *colRun, from *colGrouping) error {
 }
 
 func (a *colAgg) merge(run *colRun, g *colGrouping, from *colAgg, texts *colInterner) error {
+	if a.kept != nil {
+		for r, count := range from.count {
+			a.count[g.gids[r]] += count
+		}
+		a.kept.merge(from.kept, g.gids)
+		return nil
+	}
 	if a.distinct {
 		return from.seen.each(func(prev int32, key int64) error {
 			if a.arg.typ.kind == colText {

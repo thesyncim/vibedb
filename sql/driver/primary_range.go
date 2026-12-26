@@ -27,6 +27,7 @@ type primaryRangeProgram struct {
 
 type primaryRangeTerm struct {
 	operand   sqlast.Operand
+	list      []sqlast.Operand // of IN; its least or greatest value is the bound
 	lower     bool
 	inclusive bool
 }
@@ -171,6 +172,14 @@ func compileCompositePrimaryRangeProgram(
 			colTerms[colIdx] = append(colTerms[colIdx],
 				primaryRangeTerm{operand: expr.List[0], lower: true, inclusive: true},
 				primaryRangeTerm{operand: expr.List[1], inclusive: true},
+			)
+		case sqlast.ExprIn:
+			if expr.Negated || expr.Subquery != nil || len(expr.List) == 0 {
+				return
+			}
+			colTerms[colIdx] = append(colTerms[colIdx],
+				primaryRangeTerm{list: expr.List, lower: true, inclusive: true},
+				primaryRangeTerm{list: expr.List, inclusive: true},
 			)
 		}
 	}
@@ -351,9 +360,7 @@ func (c *conn) bindCompositePrimaryRangeProgram(
 		term := program.terms[i]
 		start := len(c.pointKeyRaw)
 		var matchable, null bool
-		c.pointKeyRaw, matchable, null, err = appendPrimaryRangeOperand(
-			c.pointKeyRaw, term.operand, args, remaining,
-		)
+		c.pointKeyRaw, matchable, null, err = term.appendKey(c.pointKeyRaw, args, remaining)
 		if err != nil {
 			return primaryRangeBinding{}, false, false,
 				fmt.Errorf("vibedb: primary key range: %w", err)
@@ -525,4 +532,36 @@ func appendPrimaryRangeOperand(
 	}
 	out, matchable, err = appendBoundedPrimaryScalarKey(dst, value, maxKeyBytes)
 	return out, matchable, false, err
+}
+
+// appendKey appends the bound of t. A list is NULL when all its values are.
+func (t *primaryRangeTerm) appendKey(
+	dst []byte, args []any, maxKeyBytes int,
+) (key []byte, matchable, null bool, err error) {
+	if t.list == nil {
+		return appendPrimaryRangeOperand(dst, t.operand, args, maxKeyBytes)
+	}
+	start, best := len(dst), len(dst)
+	for i := range t.list {
+		dst, matchable, null, err = appendPrimaryRangeOperand(dst, t.list[i], args, maxKeyBytes)
+		if err != nil {
+			return dst, false, false, err
+		}
+		if null {
+			dst = dst[:best]
+			continue
+		}
+		if !matchable {
+			return dst, false, false, nil
+		}
+		if best != start {
+			if order := bytes.Compare(dst[best:], dst[start:best]); order == 0 || order < 0 != t.lower {
+				dst = dst[:best]
+				continue
+			}
+		}
+		dst = dst[:start+copy(dst[start:], dst[best:])]
+		best = len(dst)
+	}
+	return dst, true, best == start, nil
 }

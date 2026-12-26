@@ -403,6 +403,10 @@ func (b *typeBinder) statement(s *SelectStmt) {
 		b.checkAggregate(col.Agg, col.Path)
 		b.scalar(s, col.Scalar)
 		b.predicate(s, col.AggFilter)
+		for j := range col.AggOrder {
+			b.path(s, col.AggOrder[j].Path)
+			b.scalar(s, col.AggOrder[j].Scalar)
+		}
 		if w := col.Window; w != nil {
 			b.path(s, w.Argument)
 			b.scalar(s, w.ArgumentScalar)

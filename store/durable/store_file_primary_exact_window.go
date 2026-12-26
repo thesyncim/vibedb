@@ -614,19 +614,22 @@ func (e *primaryExactEpoch) firstTerm(indexID uint32, lower []byte) uint32 {
 		return primaryExactNilIdx
 	}
 	order := &e.order[indexID]
-	at := primaryExactNilIdx
-	if len(lower) != 0 {
-		for level := exactOrderLevels - 1; level >= 0; level-- {
-			for {
-				next := e.after(order, at, level).Load()
-				if next == primaryExactNilIdx || !e.termBefore(next, lower) {
-					break
-				}
-				at = next
+	if len(lower) == 0 {
+		return e.after(order, primaryExactNilIdx, 0).Load()
+	}
+	// The answer is the link that was compared. Read again, it could lead to a
+	// smaller term that came in meanwhile.
+	at, next := primaryExactNilIdx, primaryExactNilIdx
+	for level := exactOrderLevels - 1; level >= 0; level-- {
+		for {
+			next = e.after(order, at, level).Load()
+			if next == primaryExactNilIdx || !e.termBefore(next, lower) {
+				break
 			}
+			at = next
 		}
 	}
-	return e.after(order, at, 0).Load()
+	return next
 }
 
 func (e *primaryExactEpoch) nextTerm(id uint32) uint32 {

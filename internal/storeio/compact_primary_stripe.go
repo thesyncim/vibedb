@@ -4137,13 +4137,23 @@ func (v *CompactPrimaryStripeView) AppendResolvedHole(
 // CompactScalarColumn reads the scalar at one path from every row of a leaf.
 type CompactScalarColumn struct {
 	stream compactStreamView
+	refs   *CompactColumnRefs // of a stream coded against another column
 	absent bool
+}
+
+// CompactColumnRefs holds the columns of a leaf that others are coded against.
+type CompactColumnRefs struct {
+	streams [vccMaxRefHoles]compactStreamView
+	count   int
 }
 
 // OpenScalarColumn prepares the column at the resolver's path. It reports false
 // when the rows differ in shape, keep values elsewhere or have more than a
-// scalar at the path; their documents must then be read.
-func (v *CompactPrimaryStripeView) OpenScalarColumn(resolver *UnifiedHoleResolver) (column CompactScalarColumn, ok bool) {
+// scalar at the path; their documents must then be read. The column uses refs,
+// which only columns of the same leaf may share.
+func (v *CompactPrimaryStripeView) OpenScalarColumn(
+	resolver *UnifiedHoleResolver, refs *CompactColumnRefs,
+) (column CompactScalarColumn, ok bool) {
 	if v == nil || v.hasUnion || v.shapeCount != 1 || len(v.overflow) != 0 {
 		return column, false
 	}
@@ -4165,7 +4175,12 @@ func (v *CompactPrimaryStripeView) OpenScalarColumn(resolver *UnifiedHoleResolve
 			return column, false
 		}
 		if at == hole {
-			return CompactScalarColumn{stream: stream}, true
+			column.stream = stream
+			if stream.kind == compactStreamCrossDelta || stream.kind == compactStreamCrossFD {
+				column.refs = refs
+				return column, loadVCC1RefStreams(entry, v.rows, &refs.streams, &refs.count)
+			}
+			return column, true
 		}
 		streamRaw = streamRaw[stream.encoded:]
 	}
@@ -4176,7 +4191,25 @@ func (c *CompactScalarColumn) Absent() bool { return c.absent }
 
 // AppendValue appends the JSON of a row's value to dst.
 func (c *CompactScalarColumn) AppendValue(dst []byte, row int) ([]byte, bool) {
-	return c.stream.appendValue(dst, row)
+	if c.refs == nil {
+		return c.stream.appendValue(dst, row)
+	}
+	if c.stream.kind == compactStreamCrossFD {
+		id, ok := decodeCrossFDValueIDAt(&c.stream, &c.refs.streams, c.refs.count, row)
+		if !ok {
+			return dst, false
+		}
+		value, ok := c.stream.dictionaryEntry(id)
+		return append(dst, value...), ok
+	}
+	value, isDate, ok := decodeCrossDeltaValueAt(&c.stream, &c.refs.streams, c.refs.count, row)
+	if !ok {
+		return dst, false
+	}
+	if isDate {
+		return appendCompactDate(dst, int32(value)), true
+	}
+	return AppendCanonicalInt(dst, value), true
 }
 
 func (v *CompactPrimaryStripeView) ResolveHoles(

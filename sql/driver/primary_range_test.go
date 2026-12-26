@@ -260,3 +260,51 @@ func TestSQLPrimaryOrderedLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestPrimaryRangeOfList(t *testing.T) {
+	db := openTestDB(t)
+	if _, err := db.Exec(`CREATE TABLE pairs (a integer, b integer, v integer, PRIMARY KEY (a, b))`); err != nil {
+		t.Fatal(err)
+	}
+	for a := range 3 {
+		for b := range 300 {
+			if _, err := db.Exec(`INSERT INTO pairs VALUES ($1, $2, $3)`, a, b, a*1000+b); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, test := range []struct {
+		list string
+		args []any
+		want string
+	}{
+		{"(7, 3, 5)", nil, "1003,1005,1007"},
+		{"(3, NULL, 3, 9)", nil, "1003,1009"},
+		{"(NULL)", nil, ""},
+		{"(NULL, NULL)", nil, ""},
+		{"(-5, 299, 100000)", nil, "1299"},
+		{"($1, $2, 12)", []any{250, 10}, "1010,1012,1250"},
+		{"(3, 5) AND b > 3", nil, "1005"},
+		{"(3, 5) AND b IN (5, 8)", nil, "1005"},
+		{"(3, 5) AND b IN (6, 8)", nil, ""},
+	} {
+		rows, err := db.Query(`SELECT v FROM pairs WHERE a = 1 AND b IN `+test.list+` ORDER BY v`, test.args...)
+		if err != nil {
+			t.Fatalf("%s: %v", test.list, err)
+		}
+		var got []string
+		for rows.Next() {
+			var v string
+			if err := rows.Scan(&v); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, v)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(got, ",") != test.want {
+			t.Errorf("%s: got %v, want %s", test.list, got, test.want)
+		}
+	}
+}
