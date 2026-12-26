@@ -31,7 +31,7 @@ func classifySQLDiagnostic(err error) (SQLDiagnostic, bool) {
 	case errors.Is(err, query.ErrParameterType), errors.Is(err, query.ErrScalarType):
 		code = "42804"
 	case errors.Is(err, query.ErrScalarDivisionByZero):
-		code = "22012"
+		code, message = "22012", "division by zero"
 	case errors.Is(err, query.ErrScalarNumericRange):
 		code = "22003"
 	case errors.Is(err, query.ErrScalarInvalidText):
@@ -89,6 +89,11 @@ func classifySQLDiagnostic(err error) (SQLDiagnostic, bool) {
 		code = "23502"
 	case errors.Is(err, store.ErrSchemaViolation):
 		code = "23514"
+		// A value without an assignment cast to its column's type.
+		var typed interface{ SQLState() string }
+		if errors.As(err, &typed) && typed.SQLState() == "42804" {
+			code = "42804"
+		}
 	case errors.Is(err, store.ErrSchemaDefinition), errors.Is(err, store.ErrIndexDefinition):
 		code = "42P17"
 	case errors.Is(err, sqldriver.ErrTransactionConflict):

@@ -225,3 +225,38 @@ func TestProjectPointFieldsParityAndFallbacks(t *testing.T) {
 		t.Fatalf("expected -0 to fall back")
 	}
 }
+
+// TestProjectPointFieldsWithoutWhere projects rows without a WHERE column, for
+// leaves of one shape with and without literal members and for two shapes.
+func TestProjectPointFieldsWithoutWhere(t *testing.T) {
+	for name, format := range map[string][2]string{
+		"holes":   {`{"id":%d,"s":"v%d","n":%d}`, `{"id":%d,"s":"v%d","n":%d}`},
+		"literal": {`{"id":%d,"s":"v%d","z":null,"n":%d}`, `{"id":%d,"s":"v%d","z":null,"n":%d}`},
+		"shapes":  {`{"id":%d,"s":"v%d","n":%d}`, `{"id":%d,"s":"v%d","n":%d,"x":true}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const n = 100
+			records := make([]CommonPrimaryLeafRecord, n)
+			for i := range records {
+				records[i] = CommonPrimaryLeafRecord{
+					Key:   fmt.Appendf(nil, "k%04d", i),
+					Value: CommonPrimaryLeafValue{Inline: fmt.Appendf(nil, format[i%2], i, i*7%31, i*i%53)},
+				}
+			}
+			v := compactProjectionTestView(t, records)
+			var sc CompactPointScratch
+			dst := make([]CompactPointValue, 3)
+			// Two passes: the second one finds the template resolved.
+			for range 2 {
+				for i := range n {
+					clear(dst)
+					_, found, ok := v.ProjectPointFields(i, "", []string{"n", "absent", "s"}, dst, &sc)
+					if !found || !ok || dst[0].IntVal != int64(i*i%53) || dst[0].Kind != CompactPointInt64 ||
+						dst[1].Kind != CompactPointMissing || string(dst[2].Text) != fmt.Sprintf("v%d", i*7%31) {
+						t.Fatalf("row %d = %+v found %v supported %v", i, dst, found, ok)
+					}
+				}
+			}
+		})
+	}
+}

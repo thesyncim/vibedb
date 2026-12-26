@@ -655,7 +655,7 @@ func TestPreparedIndexedInsertReuse(t *testing.T) {
 			if err := p.BindWriteInto(args, &dst); err != nil {
 				t.Fatal(err)
 			}
-		}); got != 0 {
+		}); got != 0 && !raceDetectorEnabled { // the race detector drops pooled buffers
 			t.Fatalf("%d rows: %g allocations", count, got)
 		}
 		args[2] = []byte("different@example.org")

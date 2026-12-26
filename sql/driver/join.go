@@ -1442,7 +1442,7 @@ func (p *driverDurableJoinProber) ProbePrimaryProjectedBatch(
 			return true, true, nil
 		}
 	}
-	_, found, projected, err = p.batchSession.ProbeProjected(p.keyBuf, projKeys[0], projKeys, p.projVals[:n])
+	found, projected, err = p.batchSession.ProbeProjected(p.keyBuf, projKeys, p.projVals[:n])
 	if err != nil || !projected || !found {
 		return found, projected, err
 	}

@@ -188,6 +188,16 @@ func TestLegacyResponsesKeepExactWireAndLayout(t *testing.T) {
 	}
 }
 
+// assignmentError is what the driver reports for a value without an assignment
+// cast to its column's type.
+type assignmentError struct{}
+
+func (assignmentError) Error() string {
+	return `column "b" is of type boolean but expression is of type integer`
+}
+func (assignmentError) SQLState() string { return "42804" }
+func (assignmentError) Unwrap() error    { return store.ErrSchemaViolation }
+
 func TestClassifyErrorCarriesKnownSQLDiagnosticsOnly(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -196,6 +206,7 @@ func TestClassifyErrorCarriesKnownSQLDiagnosticsOnly(t *testing.T) {
 		position int
 	}{
 		{"division", &query.ScalarDivisionByZeroError{Pos: 9}, "22012", 9},
+		{"assignment", assignmentError{}, "42804", 0},
 		{"range", &query.ScalarNumericRangeError{Pos: 8, Operation: "power", Requested: 2, Limit: 1}, "22003", 8},
 		{"invalid_text", &query.ScalarInvalidTextError{Pos: 7, Target: "BOOLEAN"}, "22P02", 7},
 		{"schema", &store.SchemaViolationError{Path: "/n", Expected: store.SchemaNumber}, "23514", 0},
@@ -203,12 +214,16 @@ func TestClassifyErrorCarriesKnownSQLDiagnosticsOnly(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			message := test.err.Error()
+			if test.name == "division" {
+				message = "division by zero" // PostgreSQL's text
+			}
 			response := classifyError(test.err)
 			diagnostic, ok := response.SQLDiagnostic()
-			if !ok || diagnostic.Code != test.code || diagnostic.Message != test.err.Error() {
-				t.Fatalf("classifyError = %+v / %+v, want %s / %q", response, diagnostic, test.code, test.err)
+			if !ok || diagnostic.Code != test.code || diagnostic.Message != message {
+				t.Fatalf("classifyError = %+v / %+v, want %s / %q", response, diagnostic, test.code, message)
 			}
-			if test.name != "schema" && test.name != "not_null" && (!diagnostic.HasPosition || diagnostic.Position != test.position) {
+			if test.position != 0 && (!diagnostic.HasPosition || diagnostic.Position != test.position) {
 				t.Fatalf("position = (%d, %v), want (%d, true)", diagnostic.Position, diagnostic.HasPosition, test.position)
 			}
 		})
