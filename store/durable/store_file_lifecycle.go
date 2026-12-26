@@ -123,7 +123,7 @@ func (c *Table) retryRetirementAfterPressure() error {
 	}
 	c.retirementPressureCheckpoints.Add(1)
 	var err error
-	if c.buffered() {
+	if c.deferredCanonicalLane() {
 		err = c.checkpointBufferedLocked()
 	} else {
 		err = c.committer.Flush()

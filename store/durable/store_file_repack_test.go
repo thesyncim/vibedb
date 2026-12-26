@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -349,4 +350,76 @@ func repackTestAdjacency(t *testing.T, collection *Table) (float64, uint64) {
 		ratio = adjSum / adjExtentSum
 	}
 	return ratio, collection.state.Load().fileEnd
+}
+
+func TestRepackColumnarUsesStreamingPath(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Backend:       BackendPortable,
+		ResidentBytes: 32 << 20,
+		Durability:    DurabilityBufferedVisible,
+		ColumnarCols: []columnbatch.ColSpec{
+			{Name: "id", Type: columnbatch.TypeInt64},
+			{Name: "name", Type: columnbatch.TypeBytes},
+		},
+	}
+	srcPath := filepath.Join(dir, "col-src.vibe")
+	srcFile, err := os.OpenFile(srcPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := Create(srcFile, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 32 {
+		key := fmt.Appendf(nil, "k-%04d", i)
+		val := fmt.Appendf(nil, `{"id":%d,"name":"row-%d"}`, i, i)
+		if _, err := src.Put(key, val); err != nil {
+			t.Fatalf("Put(%q): %v", key, err)
+		}
+	}
+	if err := src.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := srcFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	srcReopen, err := os.OpenFile(srcPath, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srcReopen.Close()
+	outFile, err := os.OpenFile(filepath.Join(dir, "col-repacked.vibe"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outFile.Close()
+
+	report, err := Repack(srcReopen, outFile, opts)
+	if err != nil {
+		t.Fatalf("Repack columnar: %v", err)
+	}
+	if report.Documents != 32 {
+		t.Fatalf("Repack documents = %d, want 32", report.Documents)
+	}
+	vr, err := Verify(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !vr.OK() {
+		t.Fatalf("repacked columnar store failed verify: %+v", vr.Findings)
+	}
+	reopened, err := Open(outFile, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if !reopened.isColumnar() || reopened.Len() != 32 {
+		t.Fatalf("reopened columnar=%t len=%d, want true/32", reopened.isColumnar(), reopened.Len())
+	}
 }

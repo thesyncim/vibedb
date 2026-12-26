@@ -65,7 +65,11 @@ func (w *verifyWalker) checkSpaceAccounting() {
 			w.fail("bounds", offset, 0, "%s extent [%d,+%d) overflows uint64", owner, offset, length)
 			return
 		}
-		extents = append(extents, ownedExtent{offset: offset, end: offset + length, owner: owner})
+		end := offset + length
+		if owner != spaceLayout && end > w.fileEnd {
+			w.fail("bounds", offset, 0, "%s extent [%d,%d) extends past file end %d", owner, offset, end, w.fileEnd)
+		}
+		extents = append(extents, ownedExtent{offset: offset, end: end, owner: owner})
 	}
 	add(0, layout.DataStart, spaceLayout)
 	for _, extent := range w.reachable {
@@ -116,7 +120,8 @@ func (w *verifyWalker) checkSpaceAccounting() {
 		if extent.offset > covered {
 			leak(covered, extent.offset)
 		}
-		if extent.offset < covered && extent.owner != holder {
+		if extent.offset < covered &&
+			(extent.owner != holder || extent.owner == spaceFree) {
 			overlap(extent.offset, min(covered, extent.end), holder, extent.owner)
 		}
 		if extent.end > covered {
