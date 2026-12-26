@@ -10,6 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
 )
 
 func TestFileSmallIndexedPages(t *testing.T) {
@@ -428,5 +429,61 @@ func TestFindRangeBoundsNoAllocParityAndZeroAllocs(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("findRangeBoundsNoAlloc warm allocs = %.2f, want 0.00", allocs)
+	}
+}
+
+func TestTopKFlatSinglePairContains(t *testing.T) {
+	build := func(raw string) vibejson.Index {
+		t.Helper()
+		idx, err := vibejson.BuildIndex([]byte(raw), make([]vibejson.IndexEntry, 8))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return idx
+	}
+	k, v, isStr, ok := extractTopKFlatSinglePair(build(`{"priority":"high"}`))
+	if !ok || !isStr || k != "priority" || v != "high" {
+		t.Fatalf("unexpected parse: k=%q v=%q isStr=%t ok=%t", k, v, isStr, ok)
+	}
+	if _, _, _, ok := extractTopKFlatSinglePair(build(`{"a":1}`)); ok {
+		t.Fatal("expected int value to decline flat single-pair fast path")
+	}
+	if _, _, _, ok := extractTopKFlatSinglePair(build(`{"a":"x","b":"y"}`)); ok {
+		t.Fatal("expected multi-key object to decline flat single-pair fast path")
+	}
+
+	cases := []struct {
+		raw   string
+		key   string
+		val   string
+		isStr bool
+		wantM bool
+		wantO bool
+	}{
+		{`{"priority":"high","x":1}`, "priority", "high", true, true, true},
+		{`{"priority" : "normal","nested":{"priority":"high"}}`, "priority", "high", true, false, true},
+		{`{"nested":{"priority":"high"},"other":[1,2]}`, "priority", "high", true, false, true},
+		{`{"priority":"high","priority":"normal"}`, "priority", "high", true, false, false},
+		{`{"priority":"hi\u0067h"}`, "priority", "high", true, false, false},
+		{`{"active": true, "n": 2}`, "active", "true", false, true, true},
+		{`{"active": false}`, "active", "true", false, false, true},
+		{`{"note": null}`, "note", "null", false, true, true},
+		{`[1,2,3]`, "priority", "high", true, false, false},
+	}
+	for _, tc := range cases {
+		m, ok := matchTopKFlatSinglePair([]byte(tc.raw), tc.key, tc.val, tc.isStr)
+		if ok != tc.wantO || (ok && m != tc.wantM) {
+			t.Errorf("matchTopKFlatSinglePair(%q, %q, %q, %t) = (%t, %t), want (%t, %t)",
+				tc.raw, tc.key, tc.val, tc.isStr, m, ok, tc.wantM, tc.wantO)
+		}
+	}
+	needleIdx := build(`{"priority":"high"}`)
+	if allocs := testing.AllocsPerRun(500, func() {
+		_, _, _, ok := extractTopKFlatSinglePair(needleIdx)
+		if !ok {
+			t.Fatal("expected ok")
+		}
+	}); allocs != 0 {
+		t.Fatalf("extractTopKFlatSinglePair allocs = %.2f, want 0.00", allocs)
 	}
 }

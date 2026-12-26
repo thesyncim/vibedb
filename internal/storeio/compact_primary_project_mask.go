@@ -12,7 +12,25 @@ const (
 	maxMaskProjectMembers = 128
 	maxMaskCachedShapes   = 16
 	maxMaskSelectedRows   = CommonPrimaryLeafWideSlots
+	maxMaskSubfields      = 4
+
+	maskSubNone       uint8 = 0
+	maskSubMissing    uint8 = 1
+	maskSubConst      uint8 = 2
+	maskSubDirectHole uint8 = 3
 )
+
+// MaskSubfieldSpec requests extracting one top-level JSON object member from a
+// projected column without materializing the rest of the object. When the
+// cached shape template holds that member as a static literal (or omits it),
+// extraction resolves it in O(1) with zero hole decoding; when the member is a
+// direct hole, only that hole is decoded. For any non-object, escaped or
+// duplicate key, or nested dynamic value, extraction falls back cleanly to the
+// full column as CompactPointRaw.
+type MaskSubfieldSpec struct {
+	ColIdx int
+	SubKey string
+}
 
 type maskProjectMember struct {
 	keyStart  uint32
@@ -41,6 +59,12 @@ type maskShapeTemplate struct {
 	projMembers [maxCompactPointCols]int
 	maxHole     int
 	needed      [maxCompactPointCols]uint8
+	subValid    bool
+	subCount    int
+	subSpecs    [maxMaskSubfields]MaskSubfieldSpec
+	subKind     [maxCompactPointCols]uint8
+	subConst    [maxCompactPointCols]CompactPointValue
+	subHole     [maxCompactPointCols]uint16
 	valid       bool
 }
 
@@ -93,6 +117,21 @@ type MaskProjectScratch struct {
 	shapeCursor [64]int
 	// The number of the leaf's rows before each waiting row.
 	waitingAt []int
+	// Reusable dictionary-entry decode cache for compactStreamDictionary columns.
+	// Only tracks entries where dictSeen&(1<<id) != 0 for the current column/shape.
+	dictVals [64]CompactPointValue
+	// Optional single-level JSON object subfield extraction specs.
+	subfields []MaskSubfieldSpec
+}
+
+// SetSubfields configures optional top-level JSON object member extraction for
+// subsequent calls reusing sc. Pass nil to clear.
+func (sc *MaskProjectScratch) SetSubfields(specs []MaskSubfieldSpec) {
+	if len(specs) == 0 || len(specs) > maxMaskSubfields {
+		sc.subfields = nil
+		return
+	}
+	sc.subfields = specs
 }
 
 // RowCount reports the number of selected rows extracted by the last call to
@@ -127,6 +166,7 @@ func (sc *MaskProjectScratch) Scrub() {
 	clear(sc.keyBuf[:cap(sc.keyBuf)])
 	clear(sc.valueBuf[:cap(sc.valueBuf)])
 	clear(sc.cols[:cap(sc.cols)])
+	clear(sc.dictVals[:])
 	sc.rowCount = 0
 	sc.colCount = 0
 }
@@ -543,6 +583,39 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 				continue
 			}
 			m := &tpl.members[mi]
+			if subK := tpl.subKind[ci]; subK != maskSubNone {
+				if subK == maskSubMissing {
+					for ri := range nRows {
+						sc.cols[colBase+ri] = CompactPointValue{Kind: CompactPointMissing}
+					}
+					continue
+				}
+				if subK == maskSubConst {
+					val := tpl.subConst[ci]
+					if val.Kind == CompactPointString || val.Kind == CompactPointRaw {
+						start := len(sc.valueBuf)
+						sc.valueBuf = append(sc.valueBuf, val.Raw...)
+						copied := sc.valueBuf[start:]
+						val.Raw = copied
+						if val.Kind == CompactPointString {
+							val.Text = copied[1 : len(copied)-1]
+						}
+					}
+					for ri := range nRows {
+						sc.cols[colBase+ri] = val
+					}
+					continue
+				}
+				if subK == maskSubDirectHole {
+					h := int(tpl.subHole[ci])
+					st := &sc.shapeStreams[commonShape][h]
+					if ok := sc.decodeSingleShapeDirectColumn(commonShape, st, h, hasVCC1, colBase, nRows); !ok {
+						sc.rowCount = 0
+						return 0, false, nil
+					}
+					continue
+				}
+			}
 			if m.isDirect {
 				h := int(m.holeStart)
 				st := &sc.shapeStreams[commonShape][h]
@@ -560,6 +633,7 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 		var dpSteps [maxMaskCachedShapes]int
 		var dpVal [maxMaskCachedShapes]int64
 		var dpBitPos [maxMaskCachedShapes]int
+		var dictSeen uint64
 		prevShape := -1
 		var (
 			tpl      *maskShapeTemplate
@@ -577,6 +651,7 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 			s := sc.shapes[ri]
 			if s != prevShape {
 				prevShape = s
+				dictSeen = 0
 				ti = sc.shapeTplIdx[s]
 				tpl = &sc.cache[ti]
 				mi = tpl.projMembers[ci]
@@ -609,6 +684,71 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 			}
 			rank := sc.ranks[ri]
 			ord := sc.ordinals[ri]
+			if subK := tpl.subKind[ci]; subK != maskSubNone {
+				if subK == maskSubMissing {
+					sc.cols[colBase+ri] = CompactPointValue{Kind: CompactPointMissing}
+					continue
+				}
+				if subK == maskSubConst {
+					val := tpl.subConst[ci]
+					if val.Kind == CompactPointString || val.Kind == CompactPointRaw {
+						start := len(sc.valueBuf)
+						sc.valueBuf = append(sc.valueBuf, val.Raw...)
+						copied := sc.valueBuf[start:]
+						val.Raw = copied
+						if val.Kind == CompactPointString {
+							val.Text = copied[1 : len(copied)-1]
+						}
+					}
+					sc.cols[colBase+ri] = val
+					continue
+				}
+				if subK == maskSubDirectHole {
+					sh := int(tpl.subHole[ci])
+					sst := &sc.shapeStreams[s][sh]
+					coord := sst.shapeCoordinate(rank, ord)
+					var val CompactPointValue
+					var ok bool
+					if hasVCC1 && (sst.kind == compactStreamCrossDelta || sst.kind == compactStreamCrossFD) {
+						val, ok = decodeMaskDirectHoleVCC1(*sst, sh, rank, ord, &sc.shapeVCCRefs[s], &sc.valueBuf, sc.KeepRaw)
+					} else if sst.kind == compactStreamDictionary {
+						id := int(compactReadBits(sst.data, coord*int(sst.width), int(sst.width)))
+						if id >= 0 && id < 64 && dictSeen&(uint64(1)<<uint(id)) != 0 {
+							val = sc.dictVals[id]
+							ok = true
+						} else {
+							var raw []byte
+							raw, ok = sst.dictionaryEntry(id)
+							if ok {
+								val, ok = parseCompactPointScalar(raw, sc.KeepRaw)
+								if ok && (val.Kind == CompactPointString || val.Kind == CompactPointRaw) {
+									start := len(sc.valueBuf)
+									sc.valueBuf = append(sc.valueBuf, raw...)
+									copied := sc.valueBuf[start:]
+									val.Raw = copied
+									if val.Kind == CompactPointString {
+										val.Text = copied[1 : len(copied)-1]
+									}
+								} else if ok {
+									val.Raw = nil
+								}
+								if ok && id >= 0 && id < 64 {
+									sc.dictVals[id] = val
+									dictSeen |= uint64(1) << uint(id)
+								}
+							}
+						}
+					} else {
+						val, ok = decodeMaskDirectHole(*sst, coord, &sc.valueBuf, sc.KeepRaw)
+					}
+					if !ok {
+						sc.rowCount = 0
+						return 0, false, nil
+					}
+					sc.cols[colBase+ri] = val
+					continue
+				}
+			}
 			if m.isDirect {
 				coord := st.shapeCoordinate(rank, ord)
 				var val CompactPointValue
@@ -683,12 +823,30 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 					}
 				} else if st.kind == compactStreamDictionary {
 					id := int(compactReadBits(st.data, coord*int(st.width), int(st.width)))
-					var raw []byte
-					raw, ok = st.dictionaryEntry(id)
-					if ok {
-						start := len(sc.valueBuf)
-						sc.valueBuf = append(sc.valueBuf, raw...)
-						val, ok = parseCompactPointScalar(sc.valueBuf[start:], sc.KeepRaw)
+					if id >= 0 && id < 64 && dictSeen&(uint64(1)<<uint(id)) != 0 {
+						val = sc.dictVals[id]
+						ok = true
+					} else {
+						var raw []byte
+						raw, ok = st.dictionaryEntry(id)
+						if ok {
+							val, ok = parseCompactPointScalar(raw, sc.KeepRaw)
+							if ok && (val.Kind == CompactPointString || val.Kind == CompactPointRaw) {
+								start := len(sc.valueBuf)
+								sc.valueBuf = append(sc.valueBuf, raw...)
+								copied := sc.valueBuf[start:]
+								val.Raw = copied
+								if val.Kind == CompactPointString {
+									val.Text = copied[1 : len(copied)-1]
+								}
+							} else if ok {
+								val.Raw = nil
+							}
+							if ok && id >= 0 && id < 64 {
+								sc.dictVals[id] = val
+								dictSeen |= uint64(1) << uint(id)
+							}
+						}
 					}
 				} else if st.kind == compactStreamFOR {
 					if len(st.data) >= 8 {
@@ -864,7 +1022,16 @@ func (sc *MaskProjectScratch) resolveShapeTemplate(entry *compactPrimaryShapeVie
 		}
 	}
 	c := &sc.cache[idx]
-	if c.projValid && c.projCount == len(projKeys) {
+	subMatch := c.subValid && c.subCount == len(sc.subfields)
+	if subMatch {
+		for i, sf := range sc.subfields {
+			if c.subSpecs[i] != sf {
+				subMatch = false
+				break
+			}
+		}
+	}
+	if subMatch && c.projValid && c.projCount == len(projKeys) {
 		match := true
 		for i, k := range projKeys {
 			if c.projKeys[i] != k {
@@ -878,13 +1045,39 @@ func (sc *MaskProjectScratch) resolveShapeTemplate(entry *compactPrimaryShapeVie
 	}
 	maxHole := -1
 	clear(c.needed[:min(c.holes, len(c.needed))])
+	clear(c.subKind[:min(len(projKeys), len(c.subKind))])
 	for i, pk := range projKeys {
 		mi := -1
+		subKey := ""
+		for _, sf := range sc.subfields {
+			if sf.ColIdx == i {
+				subKey = sf.SubKey
+				break
+			}
+		}
 		for m := 0; m < c.memberCount; m++ {
 			k := byteview.String(c.keyArena[c.members[m].keyStart:c.members[m].keyEnd])
 			if k == pk {
 				mi = m
 				mem := &c.members[m]
+				if subKey != "" && !mem.isDirect {
+					sk, cv, sh := resolveTemplateSubfield(c.static, c.ends, mem, subKey)
+					if sk != maskSubNone {
+						c.subKind[i] = sk
+						c.subConst[i] = cv
+						c.subHole[i] = sh
+						if sk == maskSubDirectHole {
+							hi := int(sh)
+							if hi < len(c.needed) {
+								c.needed[hi] = 1
+							}
+							if hi > maxHole {
+								maxHole = hi
+							}
+						}
+						break
+					}
+				}
 				for h := int(mem.holeStart); h < int(mem.holeEnd); h++ {
 					if h < len(c.needed) {
 						c.needed[h] = 1
@@ -900,9 +1093,190 @@ func (sc *MaskProjectScratch) resolveShapeTemplate(entry *compactPrimaryShapeVie
 		c.projKeys[i] = pk
 	}
 	c.projCount = len(projKeys)
+	c.subCount = len(sc.subfields)
+	copy(c.subSpecs[:], sc.subfields)
+	c.subValid = true
 	c.maxHole = maxHole
 	c.projValid = true
 	return idx
+}
+
+// resolveTemplateSubfield looks up top-level member subKey inside a nested
+// JSON object template span static[m.valStart:m.valEnd) over holes
+// [m.holeStart, m.holeEnd). Returns maskSubNone on any non-object, escape,
+// duplicate key, or dynamic/nested value so callers fall back to raw JSON.
+func resolveTemplateSubfield(static, ends []byte, m *maskProjectMember, subKey string) (uint8, CompactPointValue, uint16) {
+	pos := skipMaskWS(static, int(m.valStart))
+	end := int(m.valEnd)
+	if pos >= end || static[pos] != '{' {
+		return maskSubNone, CompactPointValue{}, 0
+	}
+	pos++
+	h := int(m.holeStart)
+	hEnd := int(m.holeEnd)
+	found := false
+	foundKind := maskSubNone
+	var foundConst CompactPointValue
+	var foundHole uint16
+	for {
+		pos = skipMaskWS(static, pos)
+		if pos >= end {
+			return maskSubNone, CompactPointValue{}, 0
+		}
+		if static[pos] == '}' {
+			if h != hEnd {
+				return maskSubNone, CompactPointValue{}, 0
+			}
+			after := skipMaskWS(static, pos+1)
+			if after != end {
+				return maskSubNone, CompactPointValue{}, 0
+			}
+			if !found {
+				return maskSubMissing, CompactPointValue{}, 0
+			}
+			return foundKind, foundConst, foundHole
+		}
+		if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
+			return maskSubNone, CompactPointValue{}, 0
+		}
+		if static[pos] != '"' {
+			return maskSubNone, CompactPointValue{}, 0
+		}
+		kStart := pos + 1
+		pos++
+		for pos < end {
+			if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
+				return maskSubNone, CompactPointValue{}, 0
+			}
+			ch := static[pos]
+			if ch == '\\' || ch < 0x20 {
+				return maskSubNone, CompactPointValue{}, 0
+			}
+			if ch == '"' {
+				break
+			}
+			pos++
+		}
+		if pos >= end || static[pos] != '"' {
+			return maskSubNone, CompactPointValue{}, 0
+		}
+		keyMatch := byteview.String(static[kStart:pos]) == subKey
+		pos++
+		pos = skipMaskWS(static, pos)
+		if pos >= end || static[pos] != ':' {
+			return maskSubNone, CompactPointValue{}, 0
+		}
+		pos++
+		vStart := pos
+		vHoleStart := h
+		if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) == pos {
+			afterWS := skipMaskWS(static, pos)
+			if afterWS >= end || (static[afterWS] != ',' && static[afterWS] != '}') {
+				return maskSubNone, CompactPointValue{}, 0
+			}
+			h++
+			pos = afterWS
+			if keyMatch {
+				if found {
+					return maskSubNone, CompactPointValue{}, 0
+				}
+				found = true
+				foundKind = maskSubDirectHole
+				foundHole = uint16(vHoleStart)
+			}
+		} else {
+			depth := 0
+			for pos < end {
+				for h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) == pos {
+					if depth == 0 {
+						return maskSubNone, CompactPointValue{}, 0
+					}
+					h++
+				}
+				if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) < pos {
+					return maskSubNone, CompactPointValue{}, 0
+				}
+				ch := static[pos]
+				switch ch {
+				case '"':
+					pos++
+					for pos < end {
+						if h < hEnd && int(binary.LittleEndian.Uint32(ends[h*4:])) <= pos {
+							return maskSubNone, CompactPointValue{}, 0
+						}
+						sc := static[pos]
+						if sc == '\\' {
+							pos += 2
+							continue
+						}
+						if sc == '"' {
+							pos++
+							break
+						}
+						pos++
+					}
+					continue
+				case '{', '[':
+					depth++
+					pos++
+					continue
+				case '}', ']':
+					if depth == 0 {
+						goto subValDone
+					}
+					depth--
+					pos++
+					continue
+				case ',':
+					if depth == 0 {
+						goto subValDone
+					}
+					pos++
+					continue
+				default:
+					pos++
+				}
+			}
+		subValDone:
+			if depth != 0 || pos >= end {
+				return maskSubNone, CompactPointValue{}, 0
+			}
+			if keyMatch {
+				if found || h != vHoleStart {
+					return maskSubNone, CompactPointValue{}, 0
+				}
+				valRaw := static[skipMaskWS(static, vStart):pos]
+				for len(valRaw) > 0 && isMaskWS(valRaw[len(valRaw)-1]) {
+					valRaw = valRaw[:len(valRaw)-1]
+				}
+				parsed, ok := parseCompactPointRaw(valRaw)
+				if !ok {
+					return maskSubNone, CompactPointValue{}, 0
+				}
+				found = true
+				foundKind = maskSubConst
+				foundConst = parsed
+			}
+		}
+		if static[pos] == ',' {
+			pos++
+			continue
+		}
+		if static[pos] == '}' {
+			if h != hEnd {
+				return maskSubNone, CompactPointValue{}, 0
+			}
+			after := skipMaskWS(static, pos+1)
+			if after != end {
+				return maskSubNone, CompactPointValue{}, 0
+			}
+			if !found {
+				return maskSubMissing, CompactPointValue{}, 0
+			}
+			return foundKind, foundConst, foundHole
+		}
+		return maskSubNone, CompactPointValue{}, 0
+	}
 }
 
 func compactStreamEncodedLen(src []byte) (int, bool) {
@@ -1286,18 +1660,36 @@ func (sc *MaskProjectScratch) decodeSingleShapeDirectColumn(
 		return true
 	case compactStreamDictionary:
 		width := int(st.width)
+		var seen uint64
 		for ri, rank := range ranks {
 			coord := st.shapeCoordinate(rank, ords[ri])
 			id := int(compactReadBits(st.data, coord*width, width))
+			if id >= 0 && id < 64 && seen&(uint64(1)<<uint(id)) != 0 {
+				cols[ri] = sc.dictVals[id]
+				continue
+			}
 			raw, ok := st.dictionaryEntry(id)
 			if !ok {
 				return false
 			}
-			start := len(sc.valueBuf)
-			sc.valueBuf = append(sc.valueBuf, raw...)
-			val, ok := parseCompactPointScalar(sc.valueBuf[start:], sc.KeepRaw)
+			val, ok := parseCompactPointScalar(raw, sc.KeepRaw)
 			if !ok {
 				return false
+			}
+			if val.Kind == CompactPointString || val.Kind == CompactPointRaw {
+				start := len(sc.valueBuf)
+				sc.valueBuf = append(sc.valueBuf, raw...)
+				copied := sc.valueBuf[start:]
+				val.Raw = copied
+				if val.Kind == CompactPointString {
+					val.Text = copied[1 : len(copied)-1]
+				}
+			} else {
+				val.Raw = nil
+			}
+			if id >= 0 && id < 64 {
+				sc.dictVals[id] = val
+				seen |= uint64(1) << uint(id)
 			}
 			cols[ri] = val
 		}

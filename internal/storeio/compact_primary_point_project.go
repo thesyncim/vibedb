@@ -1281,15 +1281,16 @@ func parseCompactPointRaw(raw []byte) (CompactPointValue, bool) {
 	switch raw[0] {
 	case '"':
 		// Reject escaped strings cleanly so full JSON decoder handles unescaping.
-		for j := 1; j < len(raw)-1; j++ {
-			if raw[j] == '\\' || raw[j] < 0x20 || raw[j] == '"' {
-				return CompactPointValue{}, false
-			}
-		}
 		if len(raw) < 2 || raw[len(raw)-1] != '"' {
 			return CompactPointValue{}, false
 		}
-		return CompactPointValue{Kind: CompactPointString, Text: raw[1 : len(raw)-1], Raw: raw}, true
+		inner := raw[1 : len(raw)-1]
+		for _, c := range inner {
+			if c == '\\' || c < 0x20 || c == '"' {
+				return CompactPointValue{}, false
+			}
+		}
+		return CompactPointValue{Kind: CompactPointString, Text: inner, Raw: raw}, true
 	case 't':
 		if len(raw) == 4 && raw[1] == 'r' && raw[2] == 'u' && raw[3] == 'e' {
 			return CompactPointValue{Kind: CompactPointBool, BoolVal: true, Raw: raw}, true
@@ -1316,14 +1317,18 @@ func parseCompactPointRaw(raw []byte) (CompactPointValue, bool) {
 			return CompactPointValue{}, false
 		}
 		var mag uint64
-		const maxNeg = uint64(1) << 63
+		const (
+			maxNeg      = uint64(1) << 63
+			maxNegDiv10 = maxNeg / 10
+			maxNegMod10 = maxNeg % 10
+		)
 		for ; j < len(raw); j++ {
 			c := raw[j]
 			if c < '0' || c > '9' {
 				return CompactPointValue{}, false
 			}
 			d := uint64(c - '0')
-			if mag > (maxNeg-d)/10 {
+			if mag > maxNegDiv10 || (mag == maxNegDiv10 && d > maxNegMod10) {
 				return CompactPointValue{}, false
 			}
 			mag = mag*10 + d
