@@ -84,3 +84,33 @@ func compactUnpackPacked10x32SIMD(dst *[32]uint16, src *[40]uint8) {
 	l2.PermuteOrZero(indices).ReshapeToUint16s().Mul(factors).ShiftAllRight(6).StoreArray((*[8]uint16)(dst[16:24]))
 	l3.PermuteOrZero(indicesOffset6).ReshapeToUint16s().Mul(factors).ShiftAllRight(6).StoreArray((*[8]uint16)(dst[24:32]))
 }
+
+func compactUnpackFOR4x32SIMD(dst *[32]int64, src *[16]uint8, base int64) {
+	var codes [32]uint8
+	compactUnpackPacked4x32SIMD(&codes, src)
+	for i := 0; i < 32; i += 4 {
+		dst[i] = base + int64(codes[i])
+		dst[i+1] = base + int64(codes[i+1])
+		dst[i+2] = base + int64(codes[i+2])
+		dst[i+3] = base + int64(codes[i+3])
+	}
+}
+
+func compactUnpackFOR8x32SIMD(dst *[32]int64, src *[32]uint8, base int64) {
+	compactUnpackFOR8x32Scalar(dst, src, base)
+}
+
+func compactUnpackFOR10x32SIMD(dst *[32]int64, src *[40]uint8, base int64) {
+	var u [32]uint16
+	compactUnpackPacked10x32SIMD(&u, src)
+	for i := 0; i < 32; i += 4 {
+		dst[i] = base + int64(u[i])
+		dst[i+1] = base + int64(u[i+1])
+		dst[i+2] = base + int64(u[i+2])
+		dst[i+3] = base + int64(u[i+3])
+	}
+}
+
+func compactUnpackFOR16x32SIMD(dst *[32]int64, src *[64]uint8, base int64) {
+	compactUnpackFOR16x32Scalar(dst, src, base)
+}

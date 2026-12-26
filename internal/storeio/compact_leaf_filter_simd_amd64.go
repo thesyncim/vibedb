@@ -95,6 +95,46 @@ func sumMinMaxPacked16SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
 	return sum, mn, mx
 }
 
+func sumMinMaxPacked32SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
+	if count < 4 || len(data) < 16 {
+		return sumMinMaxPacked32Scalar(data, count)
+	}
+	mnV := archsimd.BroadcastUint32x4(0xffffffff)
+	mxV := archsimd.Uint32x4{}
+	i := 0
+	for ; i+4 <= count; i += 4 {
+		off := i * 4
+		v := archsimd.LoadUint8x16Array((*[16]uint8)(data[off : off+16])).ReshapeToUint32s()
+		mnV = mnV.Min(v)
+		mxV = mxV.Max(v)
+		sum += uint64(binary.LittleEndian.Uint32(data[off:off+4])) +
+			uint64(binary.LittleEndian.Uint32(data[off+4:off+8])) +
+			uint64(binary.LittleEndian.Uint32(data[off+8:off+12])) +
+			uint64(binary.LittleEndian.Uint32(data[off+12:off+16]))
+	}
+	mn = uint64(mnV.GetElem(0))
+	mx = uint64(mxV.GetElem(0))
+	for lane := uint8(1); lane < 4; lane++ {
+		if a := uint64(mnV.GetElem(lane)); a < mn {
+			mn = a
+		}
+		if b := uint64(mxV.GetElem(lane)); b > mx {
+			mx = b
+		}
+	}
+	for ; i < count; i++ {
+		v := uint64(binary.LittleEndian.Uint32(data[i*4 : i*4+4]))
+		sum += v
+		if v < mn {
+			mn = v
+		}
+		if v > mx {
+			mx = v
+		}
+	}
+	return sum, mn, mx
+}
+
 func popcountBytesSIMD(data []byte) uint64 {
 	var total uint64
 	i := 0

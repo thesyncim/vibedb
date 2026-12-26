@@ -796,6 +796,69 @@ func (v *ALPView) floatRangeIntBounds(lo, hi float64, loIncl, hiIncl bool) (qLo,
 	return qLo, qHi, false, false
 }
 
+func alpCountRangeInt64Scalar(src []int64, loU, span uint64) int {
+	matched := 0
+	i := 0
+	for ; i+4 <= len(src); i += 4 {
+		if uint64(src[i])-loU <= span {
+			matched++
+		}
+		if uint64(src[i+1])-loU <= span {
+			matched++
+		}
+		if uint64(src[i+2])-loU <= span {
+			matched++
+		}
+		if uint64(src[i+3])-loU <= span {
+			matched++
+		}
+	}
+	for ; i < len(src); i++ {
+		if uint64(src[i])-loU <= span {
+			matched++
+		}
+	}
+	return matched
+}
+
+// alpFilterRangeInt64Into appends matching row indices (start+i) where
+// uint64(src[i])-loU <= span into dst using a branchless stack staging buffer
+// (zero heap allocations when cap(dst) >= matches, zero per-match cap check).
+func alpFilterRangeInt64Into(dst []uint32, src []int64, start uint32, loU, span uint64) []uint32 {
+	var hits [256]uint32
+	h := 0
+	i := 0
+	n := len(src)
+	for ; i+4 <= n; i += 4 {
+		hits[h] = start + uint32(i)
+		if uint64(src[i])-loU <= span {
+			h++
+		}
+		hits[h] = start + uint32(i+1)
+		if uint64(src[i+1])-loU <= span {
+			h++
+		}
+		hits[h] = start + uint32(i+2)
+		if uint64(src[i+2])-loU <= span {
+			h++
+		}
+		hits[h] = start + uint32(i+3)
+		if uint64(src[i+3])-loU <= span {
+			h++
+		}
+	}
+	for ; i < n; i++ {
+		hits[h] = start + uint32(i)
+		if uint64(src[i])-loU <= span {
+			h++
+		}
+	}
+	if h == 0 {
+		return dst
+	}
+	return append(dst, hits[:h]...)
+}
+
 // CountALPFloat64Range counts rows in [lo, hi] directly over compressed integer
 // payloads (plus the tiny exception list) with zero float multiplies and zero
 // heap allocations warm.
@@ -845,7 +908,7 @@ func (v *ALPView) CountALPFloat64Range(lo, hi float64, loIncl, hiIncl bool) (int
 	if v.excCount > 0 {
 		nextExc = v.excPosAt(0)
 	}
-	var buf [64]int64
+	var buf [256]int64
 	if v.mode == ALPModeFloat64FOR {
 		w := int(v.width)
 		for start := 0; start < v.rows; start += len(buf) {
@@ -853,6 +916,10 @@ func (v *ALPView) CountALPFloat64Range(lo, hi float64, loIncl, hiIncl bool) (int
 			at := (start / 8) * w
 			bn := columnbatch.PackedByteLen(n, w)
 			columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+bn], v.base, w)
+			if nextExc >= uint32(start+n) {
+				matched += alpCountRangeInt64SIMD(buf[:n], loU, span)
+				continue
+			}
 			for i := range n {
 				row := uint32(start + i)
 				if row == nextExc {
@@ -897,6 +964,15 @@ func (v *ALPView) CountALPFloat64Range(lo, hi float64, loIncl, hiIncl bool) (int
 		at := (start / 8) * w
 		bn := columnbatch.PackedByteLen(n, w)
 		columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+bn], v.dBase, w)
+		if nextExc >= uint32(start+1+n) {
+			for i := range n {
+				val += buf[i]
+				if uint64(val)-loU <= span {
+					matched++
+				}
+			}
+			continue
+		}
 		for i := range n {
 			val += buf[i]
 			row := uint32(start + i + 1)
@@ -933,11 +1009,21 @@ func (v *ALPView) FilterALPFloat64RangeInto(dst []uint32, lo, hi float64, loIncl
 		return dst, nil
 	}
 	if v.mode == ALPModeFloat64Raw {
+		var hits [256]uint32
+		h := 0
 		for i := range v.rows {
 			x := math.Float64frombits(binary.LittleEndian.Uint64(v.raw[i*8:]))
+			hits[h] = uint32(i)
 			if alpInFloatRange(x, lo, hi, loIncl, hiIncl) {
-				dst = append(dst, uint32(i))
+				h++
+				if h == len(hits) {
+					dst = append(dst, hits[:]...)
+					h = 0
+				}
 			}
+		}
+		if h > 0 {
+			dst = append(dst, hits[:h]...)
 		}
 		return dst, nil
 	}
@@ -982,7 +1068,8 @@ func (v *ALPView) FilterALPFloat64RangeInto(dst []uint32, lo, hi float64, loIncl
 	if v.excCount > 0 {
 		nextExc = v.excPosAt(0)
 	}
-	var buf [64]int64
+	var buf [256]int64
+	var hits [256]uint32
 	if v.mode == ALPModeFloat64FOR {
 		w := int(v.width)
 		for start := 0; start < v.rows; start += len(buf) {
@@ -990,12 +1077,18 @@ func (v *ALPView) FilterALPFloat64RangeInto(dst []uint32, lo, hi float64, loIncl
 			at := (start / 8) * w
 			bn := columnbatch.PackedByteLen(n, w)
 			columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+bn], v.base, w)
+			if nextExc >= uint32(start+n) {
+				dst = alpFilterRangeInt64Into(dst, buf[:n], uint32(start), loU, span)
+				continue
+			}
+			h := 0
 			for i := range n {
 				row := uint32(start + i)
 				if row == nextExc {
 					x := math.Float64frombits(binary.LittleEndian.Uint64(v.excBits[excAt*8:]))
 					if alpInFloatRange(x, lo, hi, loIncl, hiIncl) {
-						dst = append(dst, row)
+						hits[h] = row
+						h++
 					}
 					excAt++
 					if excAt < v.excCount {
@@ -1005,9 +1098,13 @@ func (v *ALPView) FilterALPFloat64RangeInto(dst []uint32, lo, hi float64, loIncl
 					}
 					continue
 				}
+				hits[h] = row
 				if uint64(buf[i])-loU <= span {
-					dst = append(dst, row)
+					h++
 				}
+			}
+			if h > 0 {
+				dst = append(dst, hits[:h]...)
 			}
 		}
 		return dst, nil
@@ -1033,13 +1130,28 @@ func (v *ALPView) FilterALPFloat64RangeInto(dst []uint32, lo, hi float64, loIncl
 		at := (start / 8) * w
 		bn := columnbatch.PackedByteLen(n, w)
 		columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+bn], v.dBase, w)
+		h := 0
+		if nextExc >= uint32(start+1+n) {
+			for i := range n {
+				val += buf[i]
+				hits[h] = uint32(start + i + 1)
+				if uint64(val)-loU <= span {
+					h++
+				}
+			}
+			if h > 0 {
+				dst = append(dst, hits[:h]...)
+			}
+			continue
+		}
 		for i := range n {
 			val += buf[i]
 			row := uint32(start + i + 1)
 			if row == nextExc {
 				x := math.Float64frombits(binary.LittleEndian.Uint64(v.excBits[excAt*8:]))
 				if alpInFloatRange(x, lo, hi, loIncl, hiIncl) {
-					dst = append(dst, row)
+					hits[h] = row
+					h++
 				}
 				excAt++
 				if excAt < v.excCount {
@@ -1049,9 +1161,13 @@ func (v *ALPView) FilterALPFloat64RangeInto(dst []uint32, lo, hi float64, loIncl
 				}
 				continue
 			}
+			hits[h] = row
 			if uint64(val)-loU <= span {
-				dst = append(dst, row)
+				h++
 			}
+		}
+		if h > 0 {
+			dst = append(dst, hits[:h]...)
 		}
 	}
 	return dst, nil
@@ -1737,7 +1853,8 @@ func (v *ALPView) FilterALPDecimalRangeInto(dst []uint32, lo, hi ALPDecimal, loI
 	if v.excCount > 0 {
 		nextExc = v.excPosAt(0)
 	}
-	var buf [64]int64
+	var buf [256]int64
+	var hits [256]uint32
 	if v.mode == ALPModeDecimalFOR {
 		w := int(v.width)
 		for start := 0; start < v.rows; start += len(buf) {
@@ -1745,12 +1862,18 @@ func (v *ALPView) FilterALPDecimalRangeInto(dst []uint32, lo, hi ALPDecimal, loI
 			at := (start / 8) * w
 			bn := columnbatch.PackedByteLen(n, w)
 			columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+bn], v.base, w)
+			if nextExc >= uint32(start+n) {
+				dst = alpFilterRangeInt64Into(dst, buf[:n], uint32(start), loU, span)
+				continue
+			}
+			h := 0
 			for i := range n {
 				row := uint32(start + i)
 				if row == nextExc {
 					l := int(binary.LittleEndian.Uint16(v.excLens[excAt*2:]))
 					if decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl) {
-						dst = append(dst, row)
+						hits[h] = row
+						h++
 					}
 					excOff += l
 					excAt++
@@ -1761,9 +1884,13 @@ func (v *ALPView) FilterALPDecimalRangeInto(dst []uint32, lo, hi ALPDecimal, loI
 					}
 					continue
 				}
+				hits[h] = row
 				if uint64(buf[i])-loU <= span {
-					dst = append(dst, row)
+					h++
 				}
+			}
+			if h > 0 {
+				dst = append(dst, hits[:h]...)
 			}
 		}
 		return dst, nil
@@ -1790,13 +1917,28 @@ func (v *ALPView) FilterALPDecimalRangeInto(dst []uint32, lo, hi ALPDecimal, loI
 		at := (start / 8) * w
 		bn := columnbatch.PackedByteLen(n, w)
 		columnbatch.UnpackFORInt64(buf[:n], v.packed[at:at+bn], v.dBase, w)
+		h := 0
+		if nextExc >= uint32(start+1+n) {
+			for i := range n {
+				val += buf[i]
+				hits[h] = uint32(start + i + 1)
+				if uint64(val)-loU <= span {
+					h++
+				}
+			}
+			if h > 0 {
+				dst = append(dst, hits[:h]...)
+			}
+			continue
+		}
 		for i := range n {
 			val += buf[i]
 			row := uint32(start + i + 1)
 			if row == nextExc {
 				l := int(binary.LittleEndian.Uint16(v.excLens[excAt*2:]))
 				if decimalSpellingInRange(v.excData[excOff:excOff+l], lo, hi, loIncl, hiIncl) {
-					dst = append(dst, row)
+					hits[h] = row
+					h++
 				}
 				excOff += l
 				excAt++
@@ -1807,9 +1949,13 @@ func (v *ALPView) FilterALPDecimalRangeInto(dst []uint32, lo, hi ALPDecimal, loI
 				}
 				continue
 			}
+			hits[h] = row
 			if uint64(val)-loU <= span {
-				dst = append(dst, row)
+				h++
 			}
+		}
+		if h > 0 {
+			dst = append(dst, hits[:h]...)
 		}
 	}
 	return dst, nil

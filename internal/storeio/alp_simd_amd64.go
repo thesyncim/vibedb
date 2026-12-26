@@ -51,3 +51,7 @@ func alpInt64ToFloat64AVX512(dst []float64, src []int64, exp, fac uint8) {
 	}
 	archsimd.ClearAVXUpperBits()
 }
+
+func alpCountRangeInt64SIMD(src []int64, loU, span uint64) int {
+	return alpCountRangeInt64Scalar(src, loU, span)
+}

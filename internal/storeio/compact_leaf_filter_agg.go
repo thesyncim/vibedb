@@ -359,6 +359,107 @@ func (v *CompactPrimaryStripeView) execLateMatAggStandard(
 	var aggOpened uint32
 	var aggStreams [maxLeafAggs]compactStreamView
 
+	// Fast full-leaf path when there are no predicates: skip chunking & bitmasks
+	// and fuse aggregates sharing the same hole into one SIMD/vectorized pass.
+	if len(preds) == 0 && len(orPreds) == 0 {
+		var doneAgg uint32
+		for a := range specs {
+			bit := uint32(1) << uint(a)
+			if doneAgg&bit != 0 {
+				continue
+			}
+			sp := &specs[a]
+			if sp.Op == LeafAggCountStar {
+				acc[a].Count += int64(v.rows)
+				doneAgg |= bit
+				continue
+			}
+			hole := sc.tplAggHoles[a]
+			if hole == -1 {
+				doneAgg |= bit
+				continue
+			}
+			if hole == -2 {
+				off, ln := sc.tplConstOff[a], sc.tplConstLen[a]
+				if !aggConstantValue(sp, sc.tplConstBuf[off:off+ln], v.rows, &acc[a]) {
+					return 0, false
+				}
+				doneAgg |= bit
+				continue
+			}
+			if aggOpened&bit == 0 {
+				s, ok := compactProjectionStreamAt(entry, hole, entry.rows)
+				if !ok {
+					return 0, false
+				}
+				aggStreams[a] = s
+				aggOpened |= bit
+			}
+			groupMask := bit
+			for b := a + 1; b < len(specs); b++ {
+				if specs[b].Op != LeafAggCountStar && sc.tplAggHoles[b] == hole {
+					groupMask |= uint32(1) << uint(b)
+				}
+			}
+			if !aggStreamGroupOnRange(&aggStreams[a], specs, acc, a, groupMask, 0, v.rows, v.rows, true, sc) {
+				return 0, false
+			}
+			doneAgg |= groupMask
+		}
+		return v.rows, true
+	}
+
+	// Fused single-pass predicate + aggregate on a single bare FOR column
+	// (eliminates mask materialization and second column scan).
+	if len(preds) == 1 && len(orPreds) == 0 {
+		p := &preds[0]
+		pHole := sc.tplPredHoles[0]
+		if !p.Negate && (p.Op == LeafPredEqInt || p.Op == LeafPredRangeInt) && pHole >= 0 {
+			allSameOrTrivial := true
+			var groupMask uint32
+			for a := range specs {
+				if specs[a].Op == LeafAggCountStar {
+					continue
+				}
+				ah := sc.tplAggHoles[a]
+				if ah == -1 || ah == -2 {
+					continue
+				}
+				if ah == pHole && (specs[a].Op == LeafAggCount || specs[a].Op == LeafAggSumInt || specs[a].Op == LeafAggMinInt || specs[a].Op == LeafAggMaxInt) {
+					groupMask |= uint32(1) << uint(a)
+					continue
+				}
+				allSameOrTrivial = false
+				break
+			}
+			if allSameOrTrivial && groupMask != 0 {
+				s, ok := compactProjectionStreamAt(entry, pHole, entry.rows)
+				if !ok {
+					return 0, false
+				}
+				if s.kind == compactStreamFOR && s.dictCount == 0 && len(s.dictDir) == 0 && len(s.dictData) == 0 && s.validIntegerFORData() {
+					surv, handled, ok := fusedFORPredAgg(&s, p, specs, acc, groupMask)
+					if handled {
+						if !ok {
+							return 0, false
+						}
+						for a := range specs {
+							if specs[a].Op == LeafAggCountStar {
+								acc[a].Count += int64(surv)
+							} else if sc.tplAggHoles[a] == -2 {
+								off, ln := sc.tplConstOff[a], sc.tplConstLen[a]
+								if !aggConstantValue(&specs[a], sc.tplConstBuf[off:off+ln], surv, &acc[a]) {
+									return 0, false
+								}
+							}
+						}
+						return surv, true
+					}
+				}
+			}
+		}
+	}
+
 	matched := 0
 	for base := 0; base < v.rows; base += 256 {
 		chunkRows := min(256, v.rows-base)
@@ -443,16 +544,24 @@ func (v *CompactPrimaryStripeView) execLateMatAggStandard(
 
 		surv := mask.count()
 		matched += surv
-		fullLeaf := base == 0 && chunkRows == v.rows && surv == v.rows
+		fullChunk := surv == chunkRows
+		fullLeaf := base == 0 && chunkRows == v.rows && fullChunk
 
+		var doneAgg uint32
 		for a := range specs {
+			bit := uint32(1) << uint(a)
+			if doneAgg&bit != 0 {
+				continue
+			}
 			sp := &specs[a]
 			if sp.Op == LeafAggCountStar {
 				acc[a].Count += int64(surv)
+				doneAgg |= bit
 				continue
 			}
 			hole := sc.tplAggHoles[a]
 			if hole == -1 {
+				doneAgg |= bit
 				continue
 			}
 			if hole == -2 {
@@ -460,9 +569,9 @@ func (v *CompactPrimaryStripeView) execLateMatAggStandard(
 				if !aggConstantValue(sp, sc.tplConstBuf[off:off+ln], surv, &acc[a]) {
 					return 0, false
 				}
+				doneAgg |= bit
 				continue
 			}
-			bit := uint32(1) << uint(a)
 			if aggOpened&bit == 0 {
 				s, ok := compactProjectionStreamAt(entry, hole, entry.rows)
 				if !ok {
@@ -471,9 +580,20 @@ func (v *CompactPrimaryStripeView) execLateMatAggStandard(
 				aggStreams[a] = s
 				aggOpened |= bit
 			}
-			if !aggStreamOnChunk(&aggStreams[a], sp, base, chunkRows, &mask, surv, fullLeaf, &acc[a], sc) {
+			groupMask := bit
+			for b := a + 1; b < len(specs); b++ {
+				if specs[b].Op != LeafAggCountStar && sc.tplAggHoles[b] == hole {
+					groupMask |= uint32(1) << uint(b)
+				}
+			}
+			if fullChunk {
+				if !aggStreamGroupOnRange(&aggStreams[a], specs, acc, a, groupMask, base, chunkRows, surv, fullLeaf, sc) {
+					return 0, false
+				}
+			} else if !aggStreamGroupOnChunk(&aggStreams[a], specs, acc, a, groupMask, base, chunkRows, &mask, surv, sc) {
 				return 0, false
 			}
+			doneAgg |= groupMask
 		}
 	}
 	return matched, true
@@ -955,6 +1075,1040 @@ func aggRawValue(sp *LeafAggSpec, raw []byte, acc *LeafAggAcc) bool {
 	return aggConstantValue(sp, raw, 1, acc)
 }
 
+func sumMinMaxPacked32Scalar(data []byte, count int) (sum uint64, mn, mx uint64) {
+	if count <= 0 {
+		return 0, 0, 0
+	}
+	mn = math.MaxUint32
+	for i := range count {
+		v := uint64(binary.LittleEndian.Uint32(data[i*4 : i*4+4]))
+		sum += v
+		if v < mn {
+			mn = v
+		}
+		if v > mx {
+			mx = v
+		}
+	}
+	return sum, mn, mx
+}
+
+// fusedFORPredAgg evaluates a single non-negated int equality/range predicate
+// and accumulates all int aggs in groupMask on the exact same bare FOR column
+// in one branch-lean pass with zero intermediate bitmasks.
+func fusedFORPredAgg(
+	st *compactStreamView,
+	p *LeafPredicate,
+	specs []LeafAggSpec,
+	acc []LeafAggAcc,
+	groupMask uint32,
+) (matched int, handled bool, ok bool) {
+	fBase := int64(binary.LittleEndian.Uint64(st.data))
+	width := int(st.width)
+	packed := st.data[8:]
+	n := st.count
+	if width >= 64 {
+		return 0, false, false
+	}
+	var lo, hi int64
+	if p.Op == LeafPredEqInt {
+		lo, hi = p.IntLo, p.IntLo
+	} else {
+		lo, hi = p.IntLo, p.IntHi
+		if !p.LoIncl {
+			if lo == math.MaxInt64 {
+				return 0, true, true
+			}
+			lo++
+		}
+		if !p.HiIncl {
+			if hi == math.MinInt64 {
+				return 0, true, true
+			}
+			hi--
+		}
+		if lo > hi {
+			return 0, true, true
+		}
+	}
+	var maxD uint64
+	if width > 0 {
+		maxD = (uint64(1) << uint(width)) - 1
+	}
+	// Translate [lo, hi] into unsigned delta range [loD, hiD] relative to fBase.
+	var loD, hiD uint64
+	if lo <= fBase {
+		loD = 0
+	} else {
+		d := uint64(lo) - uint64(fBase)
+		if d > maxD {
+			return 0, true, true
+		}
+		loD = d
+	}
+	if hi < fBase {
+		return 0, true, true
+	}
+	dHi := uint64(hi) - uint64(fBase)
+	if dHi >= maxD {
+		hiD = maxD
+	} else {
+		hiD = dHi
+	}
+	if loD > hiD {
+		return 0, true, true
+	}
+	span := hiD - loD
+
+	var needSum, needMin, needMax bool
+	for gm := groupMask; gm != 0; {
+		idx := bits.TrailingZeros32(gm)
+		gm &= gm - 1
+		switch specs[idx].Op {
+		case LeafAggSumInt:
+			needSum = true
+		case LeafAggMinInt:
+			needMin = true
+		case LeafAggMaxInt:
+			needMax = true
+		}
+	}
+	// Only accumulate delta sums without per-row overflow checks when max sum fits in uint64 safely.
+	safeBatchSum := width <= 32 && uint64(n) <= (1<<24)
+	var sumD uint64
+	minD := uint64(math.MaxUint64)
+	var maxHit uint64
+	var checkedSum int64
+	hasVal := false
+
+	switch width {
+	case 0:
+		matched = n
+		sumD = 0
+		minD = 0
+		maxHit = 0
+		hasVal = n > 0
+	case 8:
+		src := packed[:n]
+		for i := range n {
+			d := uint64(src[i])
+			if d-loD <= span {
+				matched++
+				sumD += d
+				if d < minD {
+					minD = d
+				}
+				if d > maxHit {
+					maxHit = d
+				}
+			}
+		}
+		hasVal = matched > 0
+	case 16:
+		for i := range n {
+			d := uint64(binary.LittleEndian.Uint16(packed[i*2 : i*2+2]))
+			if d-loD <= span {
+				matched++
+				sumD += d
+				if d < minD {
+					minD = d
+				}
+				if d > maxHit {
+					maxHit = d
+				}
+			}
+		}
+		hasVal = matched > 0
+	case 32:
+		for i := range n {
+			d := uint64(binary.LittleEndian.Uint32(packed[i*4 : i*4+4]))
+			if d-loD <= span {
+				matched++
+				sumD += d
+				if d < minD {
+					minD = d
+				}
+				if d > maxHit {
+					maxHit = d
+				}
+			}
+		}
+		hasVal = matched > 0
+	default:
+		for i := range n {
+			d := compactReadBits(packed, i*width, width)
+			if d-loD <= span {
+				matched++
+				if needSum {
+					if safeBatchSum {
+						sumD += d
+					} else {
+						iv := int64(uint64(fBase) + d)
+						if !hasVal {
+							checkedSum = iv
+						} else {
+							var good bool
+							checkedSum, good = checkedAddInt64(checkedSum, iv)
+							if !good {
+								return 0, true, false
+							}
+						}
+					}
+				}
+				if needMin && d < minD {
+					minD = d
+				}
+				if needMax && d > maxHit {
+					maxHit = d
+				}
+				hasVal = true
+			}
+		}
+	}
+
+	if !hasVal {
+		return 0, true, true
+	}
+	var finalSum int64
+	if needSum {
+		if safeBatchSum || width == 0 {
+			if sumD > math.MaxInt64 {
+				return 0, true, false
+			}
+			var good bool
+			finalSum, good = checkedMulAddInt64(0, fBase, matched)
+			if !good {
+				return 0, true, false
+			}
+			finalSum, good = checkedAddInt64(finalSum, int64(sumD))
+			if !good {
+				return 0, true, false
+			}
+		} else {
+			finalSum = checkedSum
+		}
+	}
+	minVal := int64(uint64(fBase) + minD)
+	maxVal := int64(uint64(fBase) + maxHit)
+	for gm := groupMask; gm != 0; {
+		idx := bits.TrailingZeros32(gm)
+		gm &= gm - 1
+		switch specs[idx].Op {
+		case LeafAggCount:
+			acc[idx].Count += int64(matched)
+		case LeafAggSumInt:
+			if !acc[idx].HasValue {
+				acc[idx].HasValue = true
+				acc[idx].IntVal = finalSum
+			} else {
+				s, good := checkedAddInt64(acc[idx].IntVal, finalSum)
+				if !good {
+					return 0, true, false
+				}
+				acc[idx].IntVal = s
+			}
+		case LeafAggMinInt:
+			if !acc[idx].HasValue || minVal < acc[idx].IntVal {
+				acc[idx].HasValue = true
+				acc[idx].IntVal = minVal
+			}
+		case LeafAggMaxInt:
+			if !acc[idx].HasValue || maxVal > acc[idx].IntVal {
+				acc[idx].HasValue = true
+				acc[idx].IntVal = maxVal
+			}
+		}
+	}
+	return matched, true, true
+}
+
+func aggStreamGroupOnRange(
+	st *compactStreamView,
+	specs []LeafAggSpec,
+	acc []LeafAggAcc,
+	firstIdx int,
+	groupMask uint32,
+	base, count, surv int,
+	fullLeaf bool,
+	sc *LateMatScratch,
+) bool {
+	// Single-spec shortcut when only one aggregate targets this column.
+	if groupMask&(groupMask-1) == 0 {
+		var mask leafSelMask
+		if count <= 256 {
+			mask.setAll(count)
+			return aggStreamOnChunk(st, &specs[firstIdx], base, count, &mask, surv, fullLeaf, &acc[firstIdx], sc)
+		}
+	}
+
+	// Fast fused FOR SIMD path for any contiguous range (128, 256, 512, ... rows).
+	if st.kind == compactStreamFOR && st.dictCount == 0 && len(st.dictDir) == 0 && len(st.dictData) == 0 && st.validIntegerFORData() {
+		allInt := true
+		needSum := false
+		for gm := groupMask; gm != 0; {
+			idx := bits.TrailingZeros32(gm)
+			gm &= gm - 1
+			switch specs[idx].Op {
+			case LeafAggCount:
+			case LeafAggSumInt:
+				needSum = true
+			case LeafAggMinInt, LeafAggMaxInt:
+			default:
+				allInt = false
+			}
+		}
+		if allInt && (st.width == 0 || st.width == 8 || st.width == 16 || st.width == 32) {
+			fBase := int64(binary.LittleEndian.Uint64(st.data))
+			var sumD, mnD, mxD uint64
+			switch st.width {
+			case 0:
+			case 8:
+				sumD, mnD, mxD = sumMinMaxPacked8SIMD(st.data[8+base:8+base+count], count)
+			case 16:
+				sumD, mnD, mxD = sumMinMaxPacked16SIMD(st.data[8+base*2:8+(base+count)*2], count)
+			case 32:
+				sumD, mnD, mxD = sumMinMaxPacked32SIMD(st.data[8+base*4:8+(base+count)*4], count)
+			}
+			var finalSum int64
+			if needSum {
+				if sumD > math.MaxInt64 {
+					return false
+				}
+				var good bool
+				finalSum, good = checkedMulAddInt64(0, fBase, count)
+				if !good {
+					return false
+				}
+				finalSum, good = checkedAddInt64(finalSum, int64(sumD))
+				if !good {
+					return false
+				}
+			}
+			minVal := int64(uint64(fBase) + mnD)
+			maxVal := int64(uint64(fBase) + mxD)
+			for gm := groupMask; gm != 0; {
+				idx := bits.TrailingZeros32(gm)
+				gm &= gm - 1
+				switch specs[idx].Op {
+				case LeafAggCount:
+					acc[idx].Count += int64(count)
+				case LeafAggSumInt:
+					if !acc[idx].HasValue {
+						acc[idx].HasValue = true
+						acc[idx].IntVal = finalSum
+					} else {
+						s, good := checkedAddInt64(acc[idx].IntVal, finalSum)
+						if !good {
+							return false
+						}
+						acc[idx].IntVal = s
+					}
+				case LeafAggMinInt:
+					if !acc[idx].HasValue || minVal < acc[idx].IntVal {
+						acc[idx].HasValue = true
+						acc[idx].IntVal = minVal
+					}
+				case LeafAggMaxInt:
+					if !acc[idx].HasValue || maxVal > acc[idx].IntVal {
+						acc[idx].HasValue = true
+						acc[idx].IntVal = maxVal
+					}
+				}
+			}
+			return true
+		}
+	}
+
+	// Full-range ALP DecimalFOR / DecimalDelta fused single-pass path.
+	if st.kind == compactStreamStructural && openStructuralColumnInto(&sc.colCache, st.data, false) == nil &&
+		sc.colCache.kind == StructuralALP {
+		var mask leafSelMask
+		if count <= 256 {
+			mask.setAll(count)
+			if aggALPDecimalGroupOnChunk(&sc.colCache.alp, specs, acc, groupMask, base, count, &mask, count, true, sc) {
+				return true
+			}
+		} else {
+			for b := base; b < base+count; b += 256 {
+				n := min(256, base+count-b)
+				mask.setAll(n)
+				if !aggALPDecimalGroupOnChunk(&sc.colCache.alp, specs, acc, groupMask, b, n, &mask, n, true, sc) {
+					goto fallbackChunks
+				}
+			}
+			return true
+		}
+	}
+
+fallbackChunks:
+	// Process in 256-row chunks with fused per-column aggregation.
+	for b := base; b < base+count; b += 256 {
+		n := min(256, base+count-b)
+		var mask leafSelMask
+		mask.setAll(n)
+		if !aggStreamGroupOnChunk(st, specs, acc, firstIdx, groupMask, b, n, &mask, n, sc) {
+			return false
+		}
+	}
+	return true
+}
+
+func aggStreamGroupOnChunk(
+	st *compactStreamView,
+	specs []LeafAggSpec,
+	acc []LeafAggAcc,
+	firstIdx int,
+	groupMask uint32,
+	base, chunkRows int,
+	mask *leafSelMask,
+	surv int,
+	sc *LateMatScratch,
+) bool {
+	// Fused FOR masked integer group (single pass over surviving rows, zero per-row overflow checks for width<=32).
+	if st.kind == compactStreamFOR && st.dictCount == 0 && len(st.dictDir) == 0 && len(st.dictData) == 0 && st.validIntegerFORData() {
+		allInt := true
+		needSum := false
+		for gm := groupMask; gm != 0; {
+			idx := bits.TrailingZeros32(gm)
+			gm &= gm - 1
+			switch specs[idx].Op {
+			case LeafAggCount, LeafAggMinInt, LeafAggMaxInt:
+			case LeafAggSumInt:
+				needSum = true
+			default:
+				allInt = false
+			}
+		}
+		if allInt && st.width < 64 {
+			fBase := int64(binary.LittleEndian.Uint64(st.data))
+			width := int(st.width)
+			packed := st.data[8:]
+			if width == 0 {
+				var finalSum int64
+				if needSum {
+					var good bool
+					finalSum, good = checkedMulAddInt64(0, fBase, surv)
+					if !good {
+						return false
+					}
+				}
+				return commitFORGroupAggs(specs, acc, groupMask, surv, fBase, fBase, finalSum, needSum)
+			}
+			safeSum := width <= 32
+			var sumD uint64
+			minD := uint64(math.MaxUint64)
+			var maxD uint64
+			var checkedSum int64
+			hasVal := false
+			aw := mask.activeWords()
+			switch width {
+			case 8:
+				for wi := range aw {
+					w := mask.words[wi]
+					off := base + wi*64
+					for w != 0 {
+						bit := bits.TrailingZeros64(w)
+						w &= w - 1
+						d := uint64(packed[off+bit])
+						sumD += d
+						if d < minD {
+							minD = d
+						}
+						if d > maxD {
+							maxD = d
+						}
+					}
+				}
+				hasVal = surv > 0
+			case 16:
+				for wi := range aw {
+					w := mask.words[wi]
+					off := base + wi*64
+					for w != 0 {
+						bit := bits.TrailingZeros64(w)
+						w &= w - 1
+						p := (off + bit) * 2
+						d := uint64(binary.LittleEndian.Uint16(packed[p : p+2]))
+						sumD += d
+						if d < minD {
+							minD = d
+						}
+						if d > maxD {
+							maxD = d
+						}
+					}
+				}
+				hasVal = surv > 0
+			case 32:
+				for wi := range aw {
+					w := mask.words[wi]
+					off := base + wi*64
+					for w != 0 {
+						bit := bits.TrailingZeros64(w)
+						w &= w - 1
+						p := (off + bit) * 4
+						d := uint64(binary.LittleEndian.Uint32(packed[p : p+4]))
+						sumD += d
+						if d < minD {
+							minD = d
+						}
+						if d > maxD {
+							maxD = d
+						}
+					}
+				}
+				hasVal = surv > 0
+			default:
+				for wi := range aw {
+					w := mask.words[wi]
+					off := base + wi*64
+					for w != 0 {
+						bit := bits.TrailingZeros64(w)
+						w &= w - 1
+						d := compactReadBits(packed, (off+bit)*width, width)
+						if needSum {
+							if safeSum {
+								sumD += d
+							} else {
+								iv := int64(uint64(fBase) + d)
+								if !hasVal {
+									checkedSum = iv
+								} else {
+									var good bool
+									checkedSum, good = checkedAddInt64(checkedSum, iv)
+									if !good {
+										return false
+									}
+								}
+							}
+						}
+						if d < minD {
+							minD = d
+						}
+						if d > maxD {
+							maxD = d
+						}
+						hasVal = true
+					}
+				}
+			}
+			if !hasVal {
+				return true
+			}
+			var finalSum int64
+			if needSum {
+				if safeSum {
+					if sumD > math.MaxInt64 {
+						return false
+					}
+					var good bool
+					finalSum, good = checkedMulAddInt64(0, fBase, surv)
+					if !good {
+						return false
+					}
+					finalSum, good = checkedAddInt64(finalSum, int64(sumD))
+					if !good {
+						return false
+					}
+				} else {
+					finalSum = checkedSum
+				}
+			}
+			return commitFORGroupAggs(specs, acc, groupMask, surv, int64(uint64(fBase)+minD), int64(uint64(fBase)+maxD), finalSum, needSum)
+		}
+	}
+
+	// Fused ALP1 DecimalFOR / DecimalDelta masked group (O(N) sequential delta walk, block unpack, advancing exc cursor).
+	if st.kind == compactStreamStructural && openStructuralColumnInto(&sc.colCache, st.data, false) == nil &&
+		sc.colCache.kind == StructuralALP {
+		if aggALPDecimalGroupOnChunk(&sc.colCache.alp, specs, acc, groupMask, base, chunkRows, mask, surv, surv == chunkRows, sc) {
+			return true
+		}
+	}
+
+	// Fused VCC1 CrossDelta / CrossFD group.
+	if st.kind == compactStreamCrossDelta {
+		if aggCrossDeltaGroupOnChunk(st, specs, acc, groupMask, base, chunkRows, mask, surv, sc) {
+			return true
+		}
+	}
+	if st.kind == compactStreamCrossFD {
+		if aggCrossFDGroupOnChunk(st, specs, acc, groupMask, base, chunkRows, mask, surv, sc) {
+			return true
+		}
+	}
+
+	// Fallback: invoke single-agg path for each spec in groupMask.
+	fullLeaf := base == 0 && chunkRows == st.count && surv == chunkRows
+	for gm := groupMask; gm != 0; {
+		idx := bits.TrailingZeros32(gm)
+		gm &= gm - 1
+		if !aggStreamOnChunk(st, &specs[idx], base, chunkRows, mask, surv, fullLeaf, &acc[idx], sc) {
+			return false
+		}
+	}
+	return true
+}
+
+func commitFORGroupAggs(
+	specs []LeafAggSpec,
+	acc []LeafAggAcc,
+	groupMask uint32,
+	surv int,
+	minVal, maxVal, finalSum int64,
+	needSum bool,
+) bool {
+	for gm := groupMask; gm != 0; {
+		idx := bits.TrailingZeros32(gm)
+		gm &= gm - 1
+		switch specs[idx].Op {
+		case LeafAggCount:
+			acc[idx].Count += int64(surv)
+		case LeafAggSumInt:
+			if needSum {
+				if !acc[idx].HasValue {
+					acc[idx].HasValue = true
+					acc[idx].IntVal = finalSum
+				} else {
+					s, good := checkedAddInt64(acc[idx].IntVal, finalSum)
+					if !good {
+						return false
+					}
+					acc[idx].IntVal = s
+				}
+			}
+		case LeafAggMinInt:
+			if !acc[idx].HasValue || minVal < acc[idx].IntVal {
+				acc[idx].HasValue = true
+				acc[idx].IntVal = minVal
+			}
+		case LeafAggMaxInt:
+			if !acc[idx].HasValue || maxVal > acc[idx].IntVal {
+				acc[idx].HasValue = true
+				acc[idx].IntVal = maxVal
+			}
+		}
+	}
+	return true
+}
+
+// aggALPDecimalGroupOnChunk evaluates one or more decimal aggregates over an
+// ALP DecimalFOR or DecimalDelta stream in a single O(chunk) pass using block
+// unpacking, an advancing exception cursor, and zero ASCII formatting for
+// non-exception rows. Returns false only to signal fallback (e.g., raw mode or
+// scale mismatch / overflow).
+func aggALPDecimalGroupOnChunk(
+	alp *ALPView,
+	specs []LeafAggSpec,
+	acc []LeafAggAcc,
+	groupMask uint32,
+	base, chunkRows int,
+	mask *leafSelMask,
+	surv int,
+	fullChunk bool,
+	sc *LateMatScratch,
+) bool {
+	if alp.mode != ALPModeDecimalFOR && alp.mode != ALPModeDecimalDelta {
+		return false
+	}
+	if surv == 0 {
+		return true
+	}
+	var targetScale uint8
+	scaleSet := false
+	needSum, needMin, needMax := false, false, false
+	for gm := groupMask; gm != 0; {
+		idx := bits.TrailingZeros32(gm)
+		gm &= gm - 1
+		sp := &specs[idx]
+		switch sp.Op {
+		case LeafAggCount:
+		case LeafAggSumDecimal:
+			needSum = true
+			if !scaleSet {
+				targetScale = sp.Scale
+				scaleSet = true
+			} else if sp.Scale != targetScale {
+				return false
+			}
+		case LeafAggMinDecimal:
+			needMin = true
+			if !scaleSet {
+				targetScale = sp.Scale
+				scaleSet = true
+			} else if sp.Scale != targetScale {
+				return false
+			}
+		case LeafAggMaxDecimal:
+			needMax = true
+			if !scaleSet {
+				targetScale = sp.Scale
+				scaleSet = true
+			} else if sp.Scale != targetScale {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	if !scaleSet {
+		// Count-only group.
+		for gm := groupMask; gm != 0; {
+			idx := bits.TrailingZeros32(gm)
+			gm &= gm - 1
+			acc[idx].Count += int64(surv)
+		}
+		return true
+	}
+	if alp.scale > targetScale {
+		return false
+	}
+	factor, ok := pow10Int64(int(targetScale - alp.scale))
+	if !ok {
+		return false
+	}
+	// Seek exception cursor to first exception >= base once per chunk.
+	excAt := 0
+	nextExc := uint32(math.MaxUint32)
+	if alp.excCount > 0 {
+		lo, hi := 0, alp.excCount
+		target := uint32(base)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if alp.excPosAt(mid) < target {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		excAt = lo
+		if excAt < alp.excCount {
+			nextExc = alp.excPosAt(excAt)
+		}
+	}
+
+	var rawSum int64
+	var rawMin, rawMax int64
+	rawHas := false
+	var excSum int64
+	var excMin, excMax int64
+	excHas := false
+
+	processRowVal := func(m int64) bool {
+		if needSum {
+			if !rawHas {
+				rawSum = m
+			} else {
+				s, good := checkedAddInt64(rawSum, m)
+				if !good {
+					return false
+				}
+				rawSum = s
+			}
+		}
+		if needMin && (!rawHas || m < rawMin) {
+			rawMin = m
+		}
+		if needMax && (!rawHas || m > rawMax) {
+			rawMax = m
+		}
+		rawHas = true
+		return true
+	}
+	processExcRow := func(row int) bool {
+		raw, err := alp.DecodeALPDecimalStringInto(sc.rawBuf[:0], row)
+		if err != nil {
+			return false
+		}
+		sc.rawBuf = raw
+		m, good := parseDecimalAtScale(raw, targetScale)
+		if !good {
+			return false
+		}
+		if needSum {
+			if !excHas {
+				excSum = m
+			} else {
+				s, g := checkedAddInt64(excSum, m)
+				if !g {
+					return false
+				}
+				excSum = s
+			}
+		}
+		if needMin && (!excHas || m < excMin) {
+			excMin = m
+		}
+		if needMax && (!excHas || m > excMax) {
+			excMax = m
+		}
+		excHas = true
+		return true
+	}
+
+	var buf [264]int64
+	w := int(alp.width)
+	if alp.mode == ALPModeDecimalFOR {
+		// Chunk rows are <= 256; unpack 8-aligned start covering [base, base+chunkRows).
+		alignedStart := (base / 8) * 8
+		skip := base - alignedStart
+		total := skip + chunkRows
+		if total <= len(buf) {
+			at := (alignedStart / 8) * w
+			bn := columnbatch.PackedByteLen(total, w)
+			columnbatch.UnpackFORInt64(buf[:total], alp.packed[at:at+bn], alp.base, w)
+			vals := buf[skip:total]
+			noExc := nextExc >= uint32(base+chunkRows)
+			if fullChunk && noExc {
+				for i := range chunkRows {
+					if !processRowVal(vals[i]) {
+						return false
+					}
+				}
+			} else if noExc {
+				aw := mask.activeWords()
+				for wi := range aw {
+					mw := mask.words[wi]
+					off := wi * 64
+					for mw != 0 {
+						bit := bits.TrailingZeros64(mw)
+						mw &= mw - 1
+						if !processRowVal(vals[off+bit]) {
+							return false
+						}
+					}
+				}
+			} else {
+				aw := mask.activeWords()
+				for wi := range aw {
+					mw := mask.words[wi]
+					off := wi * 64
+					for mw != 0 {
+						bit := bits.TrailingZeros64(mw)
+						mw &= mw - 1
+						local := off + bit
+						row := uint32(base + local)
+						for nextExc < row {
+							excAt++
+							if excAt < alp.excCount {
+								nextExc = alp.excPosAt(excAt)
+							} else {
+								nextExc = math.MaxUint32
+							}
+						}
+						if row == nextExc {
+							if !processExcRow(int(row)) {
+								return false
+							}
+							excAt++
+							if excAt < alp.excCount {
+								nextExc = alp.excPosAt(excAt)
+							} else {
+								nextExc = math.MaxUint32
+							}
+							continue
+						}
+						if !processRowVal(vals[local]) {
+							return false
+						}
+					}
+				}
+			}
+		} else {
+			return false
+		}
+	} else {
+		// ALPModeDecimalDelta: single forward pass over [0..base+chunkRows) in 256-row blocks.
+		endRow := base + chunkRows
+		running := alp.base
+		if base == 0 {
+			if nextExc == 0 {
+				if mask.hasBit(0) {
+					if !processExcRow(0) {
+						return false
+					}
+				}
+				excAt++
+				if excAt < alp.excCount {
+					nextExc = alp.excPosAt(excAt)
+				} else {
+					nextExc = math.MaxUint32
+				}
+			} else if mask.hasBit(0) {
+				if !processRowVal(running) {
+					return false
+				}
+			}
+		}
+		// Advance running state up to base-1 if base > 0 (using block unpack, zero per-row calls).
+		for dStart := 0; dStart < base-1; dStart += len(buf) {
+			n := min(len(buf), base-1-dStart)
+			at := (dStart / 8) * w
+			bn := columnbatch.PackedByteLen(n, w)
+			columnbatch.UnpackFORInt64(buf[:n], alp.packed[at:at+bn], alp.dBase, w)
+			for i := range n {
+				running += buf[i]
+			}
+		}
+		// Decode chunk [max(base,1)..endRow) sequentially.
+		startDelta := base - 1
+		if startDelta < 0 {
+			startDelta = 0
+		}
+		deltaCount := (endRow - 1) - startDelta
+		if deltaCount > 0 {
+			alignedStart := (startDelta / 8) * 8
+			skip := startDelta - alignedStart
+			total := skip + deltaCount
+			if total <= len(buf) {
+				at := (alignedStart / 8) * w
+				bn := columnbatch.PackedByteLen(total, w)
+				columnbatch.UnpackFORInt64(buf[:total], alp.packed[at:at+bn], alp.dBase, w)
+				deltas := buf[skip:total]
+				noExc := nextExc >= uint32(endRow)
+				if fullChunk && noExc {
+					for i := range deltaCount {
+						running += deltas[i]
+						if !processRowVal(running) {
+							return false
+						}
+					}
+				} else if noExc {
+					for i := range deltaCount {
+						running += deltas[i]
+						row := startDelta + i + 1
+						local := row - base
+						if mask.hasBit(local) {
+							if !processRowVal(running) {
+								return false
+							}
+						}
+					}
+				} else {
+					for i := range deltaCount {
+						running += deltas[i]
+						row := uint32(startDelta + i + 1)
+						local := int(row) - base
+						if !mask.hasBit(local) {
+							continue
+						}
+						for nextExc < row {
+							excAt++
+							if excAt < alp.excCount {
+								nextExc = alp.excPosAt(excAt)
+							} else {
+								nextExc = math.MaxUint32
+							}
+						}
+						if row == nextExc {
+							if !processExcRow(int(row)) {
+								return false
+							}
+							excAt++
+							if excAt < alp.excCount {
+								nextExc = alp.excPosAt(excAt)
+							} else {
+								nextExc = math.MaxUint32
+							}
+							continue
+						}
+						if !processRowVal(running) {
+							return false
+						}
+					}
+				}
+			} else {
+				return false
+			}
+		}
+	}
+
+	// Merge scaled raw values + already-scaled exception values into acc.
+	var chunkSum, chunkMin, chunkMax int64
+	chunkHas := false
+	if rawHas {
+		if needSum {
+			s, good := checkedScaleInt64(rawSum, factor)
+			if !good {
+				return false
+			}
+			chunkSum = s
+		}
+		if needMin {
+			m, good := checkedScaleInt64(rawMin, factor)
+			if !good {
+				return false
+			}
+			chunkMin = m
+		}
+		if needMax {
+			m, good := checkedScaleInt64(rawMax, factor)
+			if !good {
+				return false
+			}
+			chunkMax = m
+		}
+		chunkHas = true
+	}
+	if excHas {
+		if !chunkHas {
+			chunkSum, chunkMin, chunkMax = excSum, excMin, excMax
+			chunkHas = true
+		} else {
+			if needSum {
+				s, good := checkedAddInt64(chunkSum, excSum)
+				if !good {
+					return false
+				}
+				chunkSum = s
+			}
+			if needMin && excMin < chunkMin {
+				chunkMin = excMin
+			}
+			if needMax && excMax > chunkMax {
+				chunkMax = excMax
+			}
+		}
+	}
+	for gm := groupMask; gm != 0; {
+		idx := bits.TrailingZeros32(gm)
+		gm &= gm - 1
+		sp := &specs[idx]
+		if sp.Op == LeafAggCount {
+			acc[idx].Count += int64(surv)
+			continue
+		}
+		acc[idx].Scale = targetScale
+		if !chunkHas {
+			continue
+		}
+		switch sp.Op {
+		case LeafAggSumDecimal:
+			if !acc[idx].HasValue {
+				acc[idx].HasValue = true
+				acc[idx].IntVal = chunkSum
+			} else {
+				s, good := checkedAddInt64(acc[idx].IntVal, chunkSum)
+				if !good {
+					return false
+				}
+				acc[idx].IntVal = s
+			}
+		case LeafAggMinDecimal:
+			if !acc[idx].HasValue || chunkMin < acc[idx].IntVal {
+				acc[idx].HasValue = true
+				acc[idx].IntVal = chunkMin
+			}
+		case LeafAggMaxDecimal:
+			if !acc[idx].HasValue || chunkMax > acc[idx].IntVal {
+				acc[idx].HasValue = true
+				acc[idx].IntVal = chunkMax
+			}
+		}
+	}
+	return true
+}
+
 func aggStreamOnChunk(
 	st *compactStreamView,
 	sp *LeafAggSpec,
@@ -1003,13 +2157,16 @@ func aggStreamOnChunk(
 						return aggAddInt(acc, mx, sp.Op)
 					}
 				case LeafAggSumInt:
-					if st.width == 8 || st.width == 16 {
+					if st.width == 8 || st.width == 16 || st.width == 32 {
 						fBase := int64(binary.LittleEndian.Uint64(st.data))
 						var sumD uint64
-						if st.width == 8 {
+						switch st.width {
+						case 8:
 							sumD, _, _ = sumMinMaxPacked8SIMD(st.data[8:], st.count)
-						} else {
+						case 16:
 							sumD, _, _ = sumMinMaxPacked16SIMD(st.data[8:], st.count)
+						case 32:
+							sumD, _, _ = sumMinMaxPacked32SIMD(st.data[8:], st.count)
 						}
 						if sumD > math.MaxInt64 {
 							return false
@@ -1140,7 +2297,7 @@ func aggStreamOnChunk(
 		}
 	}
 
-	// Fast ALP1 exact decimal stream (zero ASCII formatting when excCount == 0).
+	// Fast ALP1 exact decimal stream (FOR & Delta, block unpack, advancing exc cursor).
 	if (sp.Op == LeafAggCount || sp.Op == LeafAggSumDecimal || sp.Op == LeafAggMinDecimal || sp.Op == LeafAggMaxDecimal) &&
 		st.kind == compactStreamStructural && openStructuralColumnInto(&sc.colCache, st.data, false) == nil &&
 		sc.colCache.kind == StructuralALP {
@@ -1149,46 +2306,12 @@ func aggStreamOnChunk(
 			acc.Count += int64(surv)
 			return true
 		}
-		if (alp.mode == ALPModeDecimalFOR || alp.mode == ALPModeDecimalDelta) && alp.scale <= sp.Scale {
-			factor, ok := pow10Int64(int(sp.Scale - alp.scale))
-			if !ok {
-				return false
-			}
-			acc.Scale = sp.Scale
-			if alp.mode == ALPModeDecimalFOR {
-				aw := mask.activeWords()
-				wBits := int(alp.width)
-				var tmp [8]int64
-				for wi := range aw {
-					w := mask.words[wi]
-					for w != 0 {
-						bit := bits.TrailingZeros64(w)
-						w &= w - 1
-						row := base + wi*64 + bit
-						if alp.excCount > 0 && alp.findExcIndex(uint32(row)) >= 0 {
-							raw, err := alp.DecodeALPDecimalStringInto(sc.rawBuf[:0], row)
-							if err != nil {
-								return false
-							}
-							sc.rawBuf = raw
-							m, ok := parseDecimalAtScale(raw, sp.Scale)
-							if !ok || !aggAddInt(acc, m, sp.Op) {
-								return false
-							}
-							continue
-						}
-						at := (row / 8) * wBits
-						skip := row & 7
-						bn := columnbatch.PackedByteLen(skip+1, wBits)
-						columnbatch.UnpackFORInt64(tmp[:skip+1], alp.packed[at:at+bn], alp.base, wBits)
-						scaled, ok := checkedScaleInt64(tmp[skip], factor)
-						if !ok || !aggAddInt(acc, scaled, sp.Op) {
-							return false
-						}
-					}
-				}
-				return true
-			}
+		// Find slot index inside specs? Use single-element local slice wrapper.
+		oneSpec := [1]LeafAggSpec{*sp}
+		oneAcc := [1]LeafAggAcc{*acc}
+		if aggALPDecimalGroupOnChunk(alp, oneSpec[:], oneAcc[:], 1, base, chunkRows, mask, surv, surv == chunkRows, sc) {
+			*acc = oneAcc[0]
+			return true
 		}
 	}
 
