@@ -178,7 +178,7 @@ func (s *sim) singleWrite(sess *session) {
 			reply(false, hlc.Timestamp{})
 			return
 		}
-		if _, held := g.leaderReplica().intents[m.key]; held {
+		if g.leaderReplica().hasIntent(m.key) {
 			reply(false, hlc.Timestamp{})
 			return
 		}
@@ -526,9 +526,9 @@ func (s *sim) leaderRead(sess *session) {
 			return
 		}
 		r := g.replicas[target]
-		_, held := r.intents[k]
+		held := r.hasIntent(k)
 		refused := held || (g.leader != target && !s.has(MutLeaderReadFromFollower))
-		v, present := r.values[k]
+		v, present := r.getValue(k)
 		s.send(func() {
 			if o.done {
 				return
@@ -640,13 +640,15 @@ func (s *sim) staleRead(sess *session, groups []int) {
 // cannot close within StallBound is a closure stall.
 func (s *sim) readAsOf(o *op, groups []int, T hlc.Timestamp) {
 	o.rec.TS, o.rec.HasTS = T, true
-	keys := map[int]string{}
-	for _, g := range groups {
+	keys := make([]string, len(groups))
+	results := make([]kvReadResult, len(groups))
+	slotByGroup := make(map[int]int, len(groups))
+	for i, g := range groups {
 		k := s.key(g, s.rng.Intn(s.cfg.Keys))
-		keys[g] = k
+		keys[i] = k
+		slotByGroup[g] = i
 		o.rec.Reads = append(o.rec.Reads, histcheck.Observation{Key: k, Absent: true})
 	}
-	values := map[string]string{}
 	pending := map[int]bool{}
 	notClosed := map[int]hlc.Timestamp{}
 	for _, g := range groups {
@@ -654,9 +656,9 @@ func (s *sim) readAsOf(o *op, groups []int, T hlc.Timestamp) {
 	}
 	ignoreClosure := o.rec.Kind == histcheck.KindStrongRead && s.has(MutStrongReadNoClose)
 	complete := func() {
-		for i, obs := range o.rec.Reads {
-			if v, ok := values[obs.Key]; ok {
-				o.rec.Reads[i] = histcheck.Observation{Key: obs.Key, Value: v}
+		for i, res := range results {
+			if res.present {
+				o.rec.Reads[i] = histcheck.Observation{Key: o.rec.Reads[i].Key, Value: res.value}
 			}
 		}
 		o.finish(histcheck.OK)
@@ -673,6 +675,8 @@ func (s *sim) readAsOf(o *op, groups []int, T hlc.Timestamp) {
 			o.finish(histcheck.Unknown)
 			return
 		}
+		slot := slotByGroup[g]
+		k := keys[slot]
 		grp := s.groups[g]
 		r := grp.replicas[s.rng.Intn(len(grp.replicas))]
 		attempt := new(bool)
@@ -680,7 +684,7 @@ func (s *sim) readAsOf(o *op, groups []int, T hlc.Timestamp) {
 			if !s.nodes[r.node].up {
 				return
 			}
-			status, got := s.readAt(r, T, []string{keys[g]}, ignoreClosure)
+			status, val, present := s.readAtKey(r, T, k, ignoreClosure)
 			closed := s.closed(r)
 			s.send(func() {
 				if o.done || *attempt {
@@ -691,8 +695,8 @@ func (s *sim) readAsOf(o *op, groups []int, T hlc.Timestamp) {
 				case readOK:
 					delete(notClosed, g)
 					delete(pending, g)
-					for k, v := range got {
-						values[k] = v
+					if present {
+						results[slot] = kvReadResult{key: k, value: val, present: true}
 					}
 					if len(pending) == 0 {
 						complete()

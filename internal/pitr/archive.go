@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -105,15 +106,17 @@ func validateManifest(m *BaseBackupManifest) error {
 				ErrCorrupted, m.BackupID, m.BaseBackupID, m.ParentBackupID)
 		}
 	}
-	seen := make(map[string]struct{}, len(m.Artifacts))
+	var seen bytemap.Set
+	if len(m.Artifacts) > 0 {
+		seen.Reserve(len(m.Artifacts))
+	}
 	for _, art := range m.Artifacts {
 		if err := ValidateKey(art.Path); err != nil {
 			return fmt.Errorf("%w: invalid artifact path %q", ErrCorrupted, art.Path)
 		}
-		if _, dup := seen[art.Path]; dup {
+		if !seen.AddString(art.Path) {
 			return fmt.Errorf("%w: duplicate artifact path %q", ErrCorrupted, art.Path)
 		}
-		seen[art.Path] = struct{}{}
 		if !isValidSHA256Hex(art.SHA256) {
 			return fmt.Errorf("%w: invalid artifact sha256 %q", ErrCorrupted, art.SHA256)
 		}

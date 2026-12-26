@@ -1,6 +1,7 @@
 package snapshotmodel
 
 import (
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
@@ -59,6 +60,77 @@ type decision struct {
 	s      hlc.Timestamp
 }
 
+const slotEntryAlive uint8 = 1 << 0
+
+type slotEntry[V any] struct {
+	val   V
+	flags uint8
+}
+
+// strTable is a lazy pointer-free-index string map backed by bytemap.Table[uint32]
+// and a contiguous value slice with bitflags and free-slot recycling.
+type strTable[V any] struct {
+	idx     bytemap.Table[uint32]
+	entries []slotEntry[V]
+	free    []uint32
+}
+
+func (t *strTable[V]) get(key string) (V, bool) {
+	pos, ok := t.idx.GetString(key)
+	if !ok {
+		var zero V
+		return zero, false
+	}
+	e := &t.entries[pos]
+	return e.val, e.flags&slotEntryAlive != 0
+}
+
+func (t *strTable[V]) has(key string) bool {
+	return t.idx.HasString(key)
+}
+
+func (t *strTable[V]) set(key string, val V) {
+	if pos, ok := t.idx.GetString(key); ok {
+		t.entries[pos] = slotEntry[V]{val: val, flags: slotEntryAlive}
+		return
+	}
+	var pos uint32
+	e := slotEntry[V]{val: val, flags: slotEntryAlive}
+	if n := len(t.free); n > 0 {
+		pos = t.free[n-1]
+		t.free = t.free[:n-1]
+		t.entries[pos] = e
+	} else {
+		pos = uint32(len(t.entries))
+		t.entries = append(t.entries, e)
+	}
+	t.idx.PutString(key, pos)
+}
+
+func (t *strTable[V]) del(key string) {
+	if pos, ok := t.idx.DeleteString(key); ok {
+		t.entries[pos] = slotEntry[V]{}
+		t.free = append(t.free, pos)
+	}
+}
+
+func (t *strTable[V]) clone() strTable[V] {
+	var out strTable[V]
+	n := t.idx.Len()
+	if n == 0 {
+		return out
+	}
+	out.idx.Reserve(n)
+	out.entries = make([]slotEntry[V], 0, n)
+	t.idx.Iterate(func(key []byte, pos uint32) bool {
+		newPos := uint32(len(out.entries))
+		out.entries = append(out.entries, t.entries[pos])
+		out.idx.Put(key, newPos)
+		return true
+	})
+	return out
+}
+
 // replica is one member's replicated state machine plus its in-memory
 // before-image window.
 type replica struct {
@@ -67,16 +139,24 @@ type replica struct {
 	applyAt     int64
 	cut         bool
 
-	values      map[string]string
+	values      strTable[string]
 	commitClock hlc.Timestamp
 	prepared    map[uint64]prepared
-	intents     map[string]uint64
+	intents     strTable[uint64]
 	aborted     map[uint64]bool
 	committed   map[uint64]bool
 	decisions   map[uint64]decision
 
 	undo  []undoRecord
 	floor hlc.Timestamp
+}
+
+func (r *replica) getValue(key string) (string, bool) {
+	return r.values.get(key)
+}
+
+func (r *replica) hasIntent(key string) bool {
+	return r.intents.has(key)
 }
 
 type group struct {
@@ -103,8 +183,8 @@ func (s *sim) newGroup(id int) *group {
 	g := &group{id: id, leader: id % max(1, len(s.nodes)-1)}
 	for n := range s.nodes {
 		g.replicas = append(g.replicas, &replica{group: id, node: n,
-			values: map[string]string{}, prepared: map[uint64]prepared{}, intents: map[string]uint64{},
-			aborted: map[uint64]bool{}, committed: map[uint64]bool{}, decisions: map[uint64]decision{}})
+			prepared: map[uint64]prepared{},
+			aborted:  map[uint64]bool{}, committed: map[uint64]bool{}, decisions: map[uint64]decision{}})
 	}
 	return g
 }
@@ -240,12 +320,12 @@ func (s *sim) applyThrough(g *group, r *replica, target int) applyResult {
 }
 
 func (s *sim) version(r *replica, m mutation, ts hlc.Timestamp) {
-	prev, present := r.values[m.key]
+	prev, present := r.values.get(m.key)
 	r.undo = append(r.undo, undoRecord{key: m.key, ts: ts, prev: prev, present: present})
 	if m.delete {
-		delete(r.values, m.key)
+		r.values.del(m.key)
 	} else {
-		r.values[m.key] = m.value
+		r.values.set(m.key, m.value)
 	}
 	for len(r.undo) > s.cfg.Window {
 		if r.floor.Less(r.undo[0].ts) {
@@ -264,7 +344,7 @@ func (s *sim) apply(g *group, r *replica, e entry) applyResult {
 	switch e.kind {
 	case entryPut:
 		for _, m := range e.muts {
-			if _, held := r.intents[m.key]; held {
+			if r.intents.has(m.key) {
 				return applyResult{}
 			}
 		}
@@ -280,12 +360,12 @@ func (s *sim) apply(g *group, r *replica, e entry) applyResult {
 			return applyResult{}
 		}
 		for _, m := range e.muts {
-			if _, held := r.intents[m.key]; held {
+			if r.intents.has(m.key) {
 				return applyResult{}
 			}
 		}
 		for _, m := range e.muts {
-			r.intents[m.key] = e.txn
+			r.intents.set(m.key, e.txn)
 		}
 		r.prepared[e.txn] = prepared{ts: e.stamp, muts: e.muts}
 		return applyResult{ok: true, ts: e.stamp}
@@ -317,7 +397,7 @@ func (s *sim) apply(g *group, r *replica, e entry) applyResult {
 			vts = e.stamp
 		}
 		for _, m := range p.muts {
-			delete(r.intents, m.key)
+			r.intents.del(m.key)
 			s.version(r, m, vts)
 		}
 		delete(r.prepared, e.txn)
@@ -326,7 +406,7 @@ func (s *sim) apply(g *group, r *replica, e entry) applyResult {
 	case entryAbort:
 		if p, ok := r.prepared[e.txn]; ok {
 			for _, m := range p.muts {
-				delete(r.intents, m.key)
+				r.intents.del(m.key)
 				if s.has(MutAbortAppliesWrites) {
 					s.version(r, m, e.stamp)
 				}
@@ -355,28 +435,51 @@ const (
 	readNotClosed
 )
 
-// readAt answers keys as of T from the replica's current state and its
-// before-images, or refuses.
-func (s *sim) readAt(r *replica, T hlc.Timestamp, keys []string, ignoreClosure bool) (readStatus, map[string]string) {
+type kvReadResult struct {
+	key     string
+	value   string
+	present bool
+}
+
+// readAtKey answers a single key as of T from the replica's current state and
+// its before-images, or refuses, without allocating.
+func (s *sim) readAtKey(r *replica, T hlc.Timestamp, key string, ignoreClosure bool) (readStatus, string, bool) {
 	if T.Less(r.floor) && !s.has(MutReadFresherBelowFloor) {
-		return readHistoryUnavailable, nil
+		return readHistoryUnavailable, "", false
 	}
 	if s.closed(r).Less(T) && !ignoreClosure {
-		return readNotClosed, nil
+		return readNotClosed, "", false
 	}
-	out := make(map[string]string, len(keys))
+	v, present := r.values.get(key)
+	for i := len(r.undo) - 1; i >= 0; i-- {
+		if u := r.undo[i]; u.key == key && T.Less(u.ts) {
+			v, present = u.prev, u.present
+		}
+	}
+	return readOK, v, present
+}
+
+// readAtInto answers keys as of T from the replica's current state and its
+// before-images, appending present values into dst, or refuses.
+func (s *sim) readAtInto(r *replica, T hlc.Timestamp, keys []string, ignoreClosure bool, dst []kvReadResult) (readStatus, []kvReadResult) {
+	if T.Less(r.floor) && !s.has(MutReadFresherBelowFloor) {
+		return readHistoryUnavailable, dst
+	}
+	if s.closed(r).Less(T) && !ignoreClosure {
+		return readNotClosed, dst
+	}
 	for _, k := range keys {
-		v, present := r.values[k]
+		v, present := r.values.get(k)
 		for i := len(r.undo) - 1; i >= 0; i-- {
 			if u := r.undo[i]; u.key == k && T.Less(u.ts) {
 				v, present = u.prev, u.present
 			}
 		}
 		if present {
-			out[k] = v
+			dst = append(dst, kvReadResult{key: k, value: v, present: true})
 		}
 	}
-	return readOK, out
+	return readOK, dst
 }
 
 // tick asks the leader to close T: the request carries T, the leader's HLC
@@ -424,8 +527,8 @@ func (s *sim) installSnapshot(r, from *replica) {
 	s.stats.SnapshotInstalls++
 	r.applied = from.applied
 	r.commitClock = from.commitClock
-	r.values = cloneMap(from.values)
-	r.intents = cloneMap(from.intents)
+	r.values = from.values.clone()
+	r.intents = from.intents.clone()
 	r.prepared = cloneMap(from.prepared)
 	r.aborted = cloneMap(from.aborted)
 	r.committed = cloneMap(from.committed)

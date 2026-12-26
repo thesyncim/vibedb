@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibejson"
 )
 
@@ -241,26 +242,25 @@ func InspectArchive(ctx context.Context, store ObjectStore) (ArchiveStatus, erro
 	}
 	tracker := newContinuityTracker()
 
-	byID := make(map[string]*BaseBackupManifest, len(manifests))
-	for _, m := range manifests {
-		byID[m.manifest.BackupID] = m.manifest
-	}
+	idx := buildManifestIndex(manifests)
 	for _, m := range manifests {
 		if m.manifest.ChainDepth > 0 {
-			if _, err := resolveManifestChainRoot(m.manifest, byID); err != nil {
+			if _, err := resolveManifestChainRoot(m.manifest, &idx); err != nil {
 				return ArchiveStatus{}, err
 			}
 		}
 	}
 
-	verifiedBlobs := make(map[string]int64)
+	var verifiedBlobIdx bytemap.Table[uint32]
+	var verifiedBlobSizes []int64
 	for _, m := range manifests {
 		if err := ctx.Err(); err != nil {
 			return ArchiveStatus{}, err
 		}
 		var backupBytes int64
 		for _, art := range m.manifest.Artifacts {
-			if cachedSize, ok := verifiedBlobs[art.SHA256]; ok {
+			if pos, ok := verifiedBlobIdx.GetString(art.SHA256); ok {
+				cachedSize := verifiedBlobSizes[pos]
 				if cachedSize != art.SizeBytes {
 					return ArchiveStatus{}, fmt.Errorf("%w: artifact %q size mismatch: manifest=%d actual=%d",
 						ErrCorrupted, art.Path, art.SizeBytes, cachedSize)
@@ -285,7 +285,8 @@ func InspectArchive(ctx context.Context, store ObjectStore) (ArchiveStatus, erro
 				return ArchiveStatus{}, fmt.Errorf("%w: artifact %q sha256 mismatch: manifest=%s actual=%s",
 					ErrCorrupted, art.Path, art.SHA256, actualSHA)
 			}
-			verifiedBlobs[art.SHA256] = int64(len(data))
+			verifiedBlobIdx.PutString(art.SHA256, uint32(len(verifiedBlobSizes)))
+			verifiedBlobSizes = append(verifiedBlobSizes, int64(len(data)))
 			status.TotalArchiveBytes += int64(len(data))
 			backupBytes += art.SizeBytes
 		}
