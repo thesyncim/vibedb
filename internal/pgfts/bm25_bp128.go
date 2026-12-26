@@ -602,21 +602,21 @@ func (idx *BP128Index) loadBlock(c *bp128Cursor, blockIdx int) {
 	rawDocs := idx.postings[blk.dataOff : blk.dataOff+uint32(docBytes)]
 	rawTFs := idx.postings[blk.dataOff+uint32(docBytes) : blk.dataOff+uint32(docBytes+tfBytes)]
 	if cnt == bp128BlockDocs {
-		bp128Unpack128Impl(rawDocs, blk.docBits, &c.docs)
-		bp128Unpack128Impl(rawTFs, blk.tfBits, &c.tfs)
+		bp128Unpack128Delta1(rawDocs, blk.docBits, hasPrev, prev, &c.docs)
+		bp128Unpack128Add1(rawTFs, blk.tfBits, &c.tfs)
 	} else {
 		bp128UnpackBlockScalar(rawDocs, cnt, blk.docBits, c.docs[:cnt])
 		bp128UnpackBlockScalar(rawTFs, cnt, blk.tfBits, c.tfs[:cnt])
-	}
-	for i := range cnt {
-		if hasPrev {
-			prev = prev + c.docs[i] + 1
-		} else {
-			prev = c.docs[i]
-			hasPrev = true
+		for i := range cnt {
+			if hasPrev {
+				prev = prev + c.docs[i] + 1
+			} else {
+				prev = c.docs[i]
+				hasPrev = true
+			}
+			c.docs[i] = prev
+			c.tfs[i]++
 		}
-		c.docs[i] = prev
-		c.tfs[i]++
 	}
 	c.blockIdx = blockIdx
 	c.docIdx = 0
@@ -1035,18 +1035,18 @@ func (idx *BP128Index) loadBlockDocs(c *bp128Cursor, blockIdx int) {
 	docBytes := bp128PackedBytes(cnt, blk.docBits)
 	rawDocs := idx.postings[blk.dataOff : blk.dataOff+uint32(docBytes)]
 	if cnt == bp128BlockDocs {
-		bp128Unpack128Impl(rawDocs, blk.docBits, &c.docs)
+		bp128Unpack128Delta1(rawDocs, blk.docBits, hasPrev, prev, &c.docs)
 	} else {
 		bp128UnpackBlockScalar(rawDocs, cnt, blk.docBits, c.docs[:cnt])
-	}
-	for i := range cnt {
-		if hasPrev {
-			prev = prev + c.docs[i] + 1
-		} else {
-			prev = c.docs[i]
-			hasPrev = true
+		for i := range cnt {
+			if hasPrev {
+				prev = prev + c.docs[i] + 1
+			} else {
+				prev = c.docs[i]
+				hasPrev = true
+			}
+			c.docs[i] = prev
 		}
-		c.docs[i] = prev
 	}
 	c.blockIdx = blockIdx
 	c.docIdx = 0
@@ -1532,7 +1532,7 @@ func bp128UnpackBlockScalar(src []byte, count int, bw uint8, dst []uint32) {
 }
 
 func bp128Unpack128Scalar(src []byte, bw uint8, dst *[bp128BlockDocs]uint32) {
-	bp128UnpackBlockScalar(src, bp128BlockDocs, bw, dst[:])
+	bp128Unpack128Fast(src, bw, dst)
 }
 
 // --- Fail-Closed CRC32C Serialization ("PGB1") -------------------------------
