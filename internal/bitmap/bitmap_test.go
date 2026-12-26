@@ -124,6 +124,62 @@ func TestBitmapCodecFailClosed(t *testing.T) {
 	if _, err := Unmarshal(forged); err == nil {
 		t.Fatalf("expected error on forged CRC card mismatch")
 	}
+
+	reseedCRC := func(frame []byte) []byte {
+		off := len(frame) - vbmTrailerLen
+		binary.LittleEndian.PutUint32(frame[off:], crc32.Checksum(frame[:off], vbmCRCTable))
+		return frame
+	}
+	buildSingleChunk := func(kind ChunkKind, cCard uint32, arr []uint16, runs []uint32) []byte {
+		total := vbmHdrLen + vbmChunkLen + len(arr)*2 + len(runs)*4 + vbmTrailerLen
+		buf := make([]byte, total)
+		buf[0], buf[1], buf[2], buf[3], buf[4] = vbmMagic0, vbmMagic1, vbmMagic2, vbmMagic3, vbmVersion
+		binary.LittleEndian.PutUint32(buf[8:12], cCard)
+		binary.LittleEndian.PutUint32(buf[12:16], 1)
+		binary.LittleEndian.PutUint32(buf[16:20], uint32(len(arr)))
+		binary.LittleEndian.PutUint32(buf[24:28], uint32(len(runs)))
+		pos := vbmHdrLen
+		buf[pos+2] = byte(kind)
+		binary.LittleEndian.PutUint32(buf[pos+4:pos+8], cCard)
+		if kind == ChunkArray {
+			binary.LittleEndian.PutUint32(buf[pos+12:pos+16], uint32(len(arr)))
+		} else {
+			binary.LittleEndian.PutUint32(buf[pos+12:pos+16], uint32(len(runs)))
+		}
+		pos += vbmChunkLen
+		for _, v := range arr {
+			binary.LittleEndian.PutUint16(buf[pos:pos+2], v)
+			pos += 2
+		}
+		for _, v := range runs {
+			binary.LittleEndian.PutUint32(buf[pos:pos+4], v)
+			pos += 4
+		}
+		return reseedCRC(buf)
+	}
+
+	// Crafted valid-CRC frames that would previously panic or corrupt lookups.
+	crafted := []struct {
+		name  string
+		frame []byte
+	}{
+		{"run_out_of_range", buildSingleChunk(ChunkRun, 1, nil, []uint32{0xFFFFFFFF})},
+		{"run_overlapping", buildSingleChunk(ChunkRun, 12, nil, []uint32{10 | (5 << 16), 12 | (5 << 16)})},
+		{"run_unsorted", buildSingleChunk(ChunkRun, 6, nil, []uint32{20 | (2 << 16), 5 | (2 << 16)})},
+		{"run_card_mismatch", buildSingleChunk(ChunkRun, 99, nil, []uint32{10 | (5 << 16)})},
+		{"array_card_mismatch", buildSingleChunk(ChunkArray, 5, []uint16{1, 2, 3}, nil)},
+		{"array_unsorted", buildSingleChunk(ChunkArray, 3, []uint16{1, 5, 3}, nil)},
+		{"array_duplicate", buildSingleChunk(ChunkArray, 3, []uint16{1, 5, 5}, nil)},
+	}
+	for _, tc := range crafted {
+		dst := Build([]uint32{1, 2, 3})
+		if err := UnmarshalInto(tc.frame, dst); err == nil {
+			t.Fatalf("%s: expected ErrCorrupt, got nil", tc.name)
+		}
+		if dst.Card != 0 || len(dst.Chunks) != 0 {
+			t.Fatalf("%s: failed UnmarshalInto left partial state card=%d chunks=%d", tc.name, dst.Card, len(dst.Chunks))
+		}
+	}
 }
 
 func TestBitmapZeroAllocsWarm(t *testing.T) {

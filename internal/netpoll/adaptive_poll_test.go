@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"path/filepath"
 	"runtime"
@@ -291,5 +292,21 @@ func TestAdaptivePollEOFAndSpinnerCapAndZeroAllocs(t *testing.T) {
 	<-done
 	if allocs != 0 {
 		t.Fatalf("warm adaptivePollConn Write+Read allocs = %.2f, want 0", allocs)
+	}
+}
+
+func TestDeadlineToUnixNanoEdgeCases(t *testing.T) {
+	if got := deadlineToUnixNano(time.Time{}); got != 0 {
+		t.Fatalf("zero time = %d, want 0", got)
+	}
+	if got := deadlineToUnixNano(time.Unix(0, 0)); got != 1 {
+		t.Fatalf("epoch time = %d, want 1", got)
+	}
+	if got := deadlineToUnixNano(time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC)); got != math.MaxInt64 {
+		t.Fatalf("far future time = %d, want MaxInt64", got)
+	}
+	ts := time.Unix(1_700_000_000, 123)
+	if got := deadlineToUnixNano(ts); got != ts.UnixNano() {
+		t.Fatalf("normal time = %d, want %d", got, ts.UnixNano())
 	}
 }

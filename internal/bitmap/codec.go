@@ -100,8 +100,17 @@ func Unmarshal(src []byte) (*Bitmap, error) {
 	return &b, nil
 }
 
+func (b *Bitmap) reset() {
+	b.Card = 0
+	b.Chunks = b.Chunks[:0]
+	b.Arrays = b.Arrays[:0]
+	b.Bitmaps = b.Bitmaps[:0]
+	b.Runs = b.Runs[:0]
+}
+
 // UnmarshalInto decodes and verifies a VBM1 frame into dst, reusing dst slab
-// capacity (0 B/op, 0 allocs/op on warm calls).
+// capacity (0 B/op, 0 allocs/op on warm calls). On error, dst is reset to an
+// empty Bitmap so callers never observe a partially decoded frame.
 func UnmarshalInto(src []byte, dst *Bitmap) error {
 	if dst == nil || len(src) < vbmHdrLen+vbmTrailerLen {
 		return ErrCorrupt
@@ -147,9 +156,11 @@ func UnmarshalInto(src []byte, dst *Bitmap) error {
 		cnt := binary.LittleEndian.Uint32(src[pos+12 : pos+16])
 		pos += vbmChunkLen
 		if rsv != 0 || cCard == 0 || cCard > ChunkSize {
+			dst.reset()
 			return ErrCorrupt
 		}
 		if i > 0 && key <= prevKey {
+			dst.reset()
 			return ErrCorrupt
 		}
 		prevKey = key
@@ -157,28 +168,33 @@ func UnmarshalInto(src []byte, dst *Bitmap) error {
 		ch := ChunkMeta{Key: key, Kind: kind, Card: cCard}
 		switch kind {
 		case ChunkArray:
-			if cnt == 0 || cnt > MaxArrayCard || uint64(off)+uint64(cnt) > arrLen {
+			if cnt == 0 || cnt > MaxArrayCard || cnt != cCard || uint64(off)+uint64(cnt) > arrLen {
+				dst.reset()
 				return ErrCorrupt
 			}
 			ch.ArrOff = off
 			ch.ArrLen = uint16(cnt)
 		case ChunkBitmap:
 			if cnt != ChunkWords || uint64(off)+ChunkWords > bmpLen {
+				dst.reset()
 				return ErrCorrupt
 			}
 			ch.BmpOff = off
 		case ChunkRun:
 			if cnt == 0 || cnt > math.MaxUint16 || uint64(off)+uint64(cnt) > runLen {
+				dst.reset()
 				return ErrCorrupt
 			}
 			ch.RunOff = off
 			ch.RunLen = uint16(cnt)
 		default:
+			dst.reset()
 			return ErrCorrupt
 		}
 		dst.Chunks[i] = ch
 	}
 	if sumCard != uint64(card) {
+		dst.reset()
 		return ErrCorrupt
 	}
 	if cap(dst.Arrays) < int(arrLen) {
@@ -207,6 +223,39 @@ func UnmarshalInto(src []byte, dst *Bitmap) error {
 	for i := range int(runLen) {
 		dst.Runs[i] = binary.LittleEndian.Uint32(src[pos : pos+4])
 		pos += 4
+	}
+	// Validate decoded array ordering and run bounds/disjointness/cardinality so
+	// downstream chunk ops can never panic or miscompute on crafted frames.
+	for _, ch := range dst.Chunks {
+		switch ch.Kind {
+		case ChunkArray:
+			arr := dst.Arrays[ch.ArrOff : ch.ArrOff+uint32(ch.ArrLen)]
+			for i := 1; i < len(arr); i++ {
+				if arr[i] <= arr[i-1] {
+					dst.reset()
+					return ErrCorrupt
+				}
+			}
+		case ChunkRun:
+			rs := dst.Runs[ch.RunOff : ch.RunOff+uint32(ch.RunLen)]
+			var runCard uint32
+			var prevEnd uint32
+			for i, packed := range rs {
+				s := uint32(uint16(packed))
+				d := uint32(uint16(packed >> 16))
+				e := s + d
+				if e > math.MaxUint16 || (i > 0 && s <= prevEnd) {
+					dst.reset()
+					return ErrCorrupt
+				}
+				prevEnd = e
+				runCard += d + 1
+			}
+			if runCard != ch.Card {
+				dst.reset()
+				return ErrCorrupt
+			}
+		}
 	}
 	dst.Card = card
 	return nil

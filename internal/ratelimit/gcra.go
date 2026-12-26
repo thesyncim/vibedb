@@ -8,6 +8,7 @@
 package ratelimit
 
 import (
+	"math"
 	"math/bits"
 	"sync/atomic"
 	"time"
@@ -45,13 +46,16 @@ func cost(n, rate int64) int64 {
 // nothing.
 func (l *Limiter) Take(now, n, rate int64) bool {
 	c := cost(n, rate)
+	if c > int64(Burst) {
+		return false
+	}
 	for {
 		tat := l.tat.Load()
 		base := max(tat, now)
-		next := base + c
-		if next-now > int64(Burst) {
+		if base-now > int64(Burst)-c {
 			return false
 		}
+		next := base + c
 		if l.tat.CompareAndSwap(tat, next) {
 			return true
 		}
@@ -69,7 +73,14 @@ func (l *Limiter) Charge(now, n, rate int64) {
 	}
 	for {
 		tat := l.tat.Load()
-		if l.tat.CompareAndSwap(tat, max(tat, now)+c) {
+		base := max(tat, now)
+		var next int64
+		if base > math.MaxInt64-c {
+			next = math.MaxInt64
+		} else {
+			next = base + c
+		}
+		if l.tat.CompareAndSwap(tat, next) {
 			return
 		}
 	}

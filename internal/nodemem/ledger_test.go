@@ -3,6 +3,7 @@ package nodemem
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -246,6 +247,9 @@ func TestPageCacheReserveAtLeastExceedsShareOnlyByTheMinimum(t *testing.T) {
 	}
 	if got, want := BoundCovering(uint64(share.Used())), uint64(share.Used())*100/30; got < want || got > want+100 {
 		t.Fatalf("covering bound %d, want about %d", got, want)
+	}
+	if got := BoundCovering(math.MaxUint64); got != math.MaxUint64 {
+		t.Fatalf("BoundCovering(MaxUint64) = %d, want MaxUint64", got)
 	}
 	if _, err := share.ReserveAtLeast(1, 2); err == nil {
 		t.Fatal("inverted range accepted")

@@ -209,6 +209,11 @@ func (c *adaptivePollConn) spinRead(p []byte, startNS, lastWriteNS int64) (int, 
 		}
 		rerr := c.readErr
 		if rerr == unix.EINTR {
+			now = time.Now().UnixNano()
+			if now >= spinUntil {
+				c.readBuf = nil
+				return 0, nil, false
+			}
 			continue
 		}
 		if rerr == nil {

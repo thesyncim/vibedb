@@ -303,7 +303,7 @@ func (a *heapArena) Alloc(size int) (*Region, error) {
 	}
 	// Align sub-allocations to 8 bytes to match native allocator alignment.
 	aligned := (size + 7) &^ 7
-	if aligned < 0 || a.used+aligned > len(a.buf) {
+	if aligned < 0 || aligned > len(a.buf)-a.used {
 		return nil, ErrInvalidSize
 	}
 	start := a.used

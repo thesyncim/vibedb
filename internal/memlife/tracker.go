@@ -442,17 +442,7 @@ func AssertNoLeaks(t testingTB, tags ...Tag) {
 	if len(problems) == 0 {
 		return
 	}
-	leaks := Leaks(0, checkTags...)
-	var b strings.Builder
-	b.WriteString("memlife: lifecycle violations detected:")
-	for _, p := range problems {
-		b.WriteString("\n  ")
-		b.WriteString(p)
-	}
-	for _, l := range leaks {
-		fmt.Fprintf(&b, "\n  leak id=%d tag=%s size=%d%s", l.ID, l.Tag, l.Size, l.Stack)
-	}
-	t.Fatalf("%s", b.String())
+	reportViolations(t, "memlife: lifecycle violations detected:", problems, Leaks(0, checkTags...))
 }
 
 // AssertDeltaZero fails t if any selected tag (or any tag when none are given)
@@ -482,9 +472,13 @@ func AssertDeltaZero(t testingTB, before Stats, tags ...Tag) {
 	if len(problems) == 0 {
 		return
 	}
-	leaks := Leaks(before.Epoch, checkTags...)
+	reportViolations(t, "memlife: lifecycle delta violations detected:", problems, Leaks(before.Epoch, checkTags...))
+}
+
+func reportViolations(t testingTB, header string, problems []string, leaks []LeakRecord) {
+	t.Helper()
 	var b strings.Builder
-	b.WriteString("memlife: lifecycle delta violations detected:")
+	b.WriteString(header)
 	for _, p := range problems {
 		b.WriteString("\n  ")
 		b.WriteString(p)

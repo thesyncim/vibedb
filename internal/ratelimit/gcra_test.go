@@ -54,6 +54,30 @@ func TestCostSaturates(t *testing.T) {
 	}
 }
 
+func TestHugeTakeAndChargeNeverWrapNegative(t *testing.T) {
+	var l Limiter
+	now := int64(10 * time.Second)
+	// Seed tat ahead of now so base + maxCost would wrap int64 if unchecked.
+	if !l.Take(now, 5, 10) {
+		t.Fatal("initial Take failed")
+	}
+	before := l.tat.Load()
+	if l.Take(now, 1<<62, 1) {
+		t.Fatal("huge Take overflowed and was admitted")
+	}
+	if got := l.tat.Load(); got != before {
+		t.Fatalf("refused huge Take mutated tat: got %d, want %d", got, before)
+	}
+	l.Charge(now, 1<<62, 1)
+	if got := l.tat.Load(); got <= 0 {
+		t.Fatalf("huge Charge wrapped tat negative: %d", got)
+	}
+	l.Charge(now, 1<<62, 1)
+	if got := l.tat.Load(); got <= 0 || l.Ready(now) {
+		t.Fatalf("repeated huge Charge corrupted tat: %d", got)
+	}
+}
+
 func TestTakeConcurrentNeverOverAdmits(t *testing.T) {
 	var l Limiter
 	now := Now()

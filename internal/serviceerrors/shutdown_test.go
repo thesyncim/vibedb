@@ -18,6 +18,36 @@ func TestWithoutPreservesUncomparableErrors(t *testing.T) {
 	}
 }
 
+type countingWrapError struct {
+	inner error
+	calls int
+}
+
+func (e *countingWrapError) Error() string { return "wrapped" }
+func (e *countingWrapError) Unwrap() error {
+	e.calls++
+	return e.inner
+}
+
+func TestWithoutUnwrapsSingleErrorOnce(t *testing.T) {
+	w := &countingWrapError{inner: context.Canceled}
+	if err := Without(w, context.Canceled); err != nil {
+		t.Fatalf("expected nil, got %v", err)
+	}
+	if w.calls != 1 {
+		t.Fatalf("Unwrap called %d times, want 1", w.calls)
+	}
+	failure := errors.New("boom")
+	w2 := &countingWrapError{inner: errors.Join(context.Canceled, failure)}
+	got := Without(w2, context.Canceled)
+	if w2.calls != 1 {
+		t.Fatalf("Unwrap called %d times, want 1", w2.calls)
+	}
+	if !errors.Is(got, failure) {
+		t.Fatalf("expected failure preserved, got %v", got)
+	}
+}
+
 func TestWithoutPreservesIndependentFailures(t *testing.T) {
 	signal := errors.New("terminated signal received")
 	failure := errors.New("failed durable shutdown")

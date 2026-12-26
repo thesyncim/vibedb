@@ -29,6 +29,9 @@ func Count() int { return max(1, runtime.GOMAXPROCS(0)-int(aside.Load())) }
 // someone limited what the process may use. Further calls share what the first
 // one set aside. release undoes the call.
 func Reserve(loops int) (release func()) {
+	if loops <= 0 {
+		return func() {}
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if users++; users == 1 {
