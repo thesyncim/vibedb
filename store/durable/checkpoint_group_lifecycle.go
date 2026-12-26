@@ -792,16 +792,16 @@ func pinCheckpointGroupAdaptiveJournalLocked(c *Table) {
 }
 
 func (g *CheckpointGroup) enableBufferedJournalWritesLocked() {
-	if g == nil || !g.opts.BufferedJournalWrites {
+	if g == nil {
 		return
 	}
 	for _, member := range g.members {
 		if member.collection != nil && member.collection.journal != nil {
-			_ = member.collection.journal.SetBufferedWrites(true)
+			_ = member.collection.journal.SetBufferedWrites(g.opts.BufferedJournalWrites)
 		}
 	}
 	if g.log != nil && g.log.marker != nil {
-		_ = g.log.marker.SetBufferedWrites(true)
+		_ = g.log.marker.SetBufferedWrites(g.opts.BufferedJournalWrites)
 	}
 }
 

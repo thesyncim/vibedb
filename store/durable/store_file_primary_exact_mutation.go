@@ -134,7 +134,11 @@ func (c *exactBucketIndexContribution) reserveTerm(rows, seen, width int) {
 			c.ends = make([]uint32, 0, size)
 			c.masks = make([][4]uint64, 0, size)
 		}
-		c.keyArena = make([]byte, 0, size*min(64, width))
+		if want := size * min(64, width); cap(c.keyArena) < want {
+			c.keyArena = make([]byte, 0, want)
+		} else {
+			c.keyArena = c.keyArena[:0]
+		}
 		return
 	}
 	if n != sample || seen > 24 || rows <= 2*sample {
@@ -232,7 +236,11 @@ func (c *exactBucketIndexContribution) reset() {
 	clear(c.slots)
 	c.ends = c.ends[:0]
 	c.masks = c.masks[:0]
-	c.keyArena = nil
+	if cap(c.keyArena) <= 64<<10 {
+		c.keyArena = c.keyArena[:0]
+	} else {
+		c.keyArena = nil
+	}
 }
 
 // deriveBucketExactContribution visits the live rows of the rewritten leaf image

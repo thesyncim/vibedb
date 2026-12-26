@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/pierrec/lz4/v4"
 	"github.com/thesyncim/vibedb/internal/imageblock"
 )
 
@@ -1618,6 +1619,7 @@ type RecoveryJournal struct {
 	scratch       []byte
 	vjwRaw        []byte
 	vjwComp       []byte
+	vjwCompressor *lz4.Compressor
 	replayScratch recoveryReplayScratch
 	// journalSync and journalDataSync are injected so a fault seam can wrap the
 	// real barriers; production wires the platform sync helpers.
@@ -2980,8 +2982,8 @@ func (rj *RecoveryJournal) appendPreparedBatch(
 		var vjwBody []byte
 		var compPadded int
 		var compressed bool
-		vjwBody, rj.vjwRaw, rj.vjwComp, compPadded, compressed = encodeVJWBatchBody(
-			entries, rj.header.SectorSize, plan.padded, rj.vjwRaw, rj.vjwComp,
+		vjwBody, rj.vjwRaw, rj.vjwComp, rj.vjwCompressor, compPadded, compressed = encodeVJWBatchBodyWith(
+			entries, rj.header.SectorSize, plan.padded, rj.vjwRaw, rj.vjwComp, rj.vjwCompressor,
 		)
 		if compressed {
 			if cap(rj.scratch) < compPadded {
@@ -3456,7 +3458,92 @@ func (rj *RecoveryJournal) Close() error {
 	rj.imageEpoch.Add(1)
 	flushErr := rj.Flush()
 	rj.replayScratch.close()
+	rj.vjwCompressor = nil
 	return errors.Join(flushErr, rj.file.Close())
+}
+
+// encodeVJWBatchBodyWith mirrors encodeVJWBatchBody using a caller-owned lazy
+// *lz4.Compressor so single-writer RecoveryJournal instances never lose their
+// compressor state to sync.Pool eviction under aggressive GOGC settings.
+func encodeVJWBatchBodyWith(
+	entries []RecoveryBatchEntry,
+	sectorSize uint32,
+	uncompressedPadded int,
+	rawScratch []byte,
+	compScratch []byte,
+	compressor *lz4.Compressor,
+) (payload []byte, outRaw []byte, outComp []byte, outCompressor *lz4.Compressor, compressedPadded int, ok bool) {
+	if len(entries) < vjwBatchMinCompressEntries || uncompressedPadded <= int(sectorSize) {
+		return nil, rawScratch, compScratch, compressor, 0, false
+	}
+	if cap(rawScratch) < uncompressedPadded {
+		rawScratch = make([]byte, 0, uncompressedPadded)
+	}
+	raw := rawScratch[:0]
+	var prevKey []byte
+	var arenaLen uint64
+
+	for i := range entries {
+		e := entries[i]
+		if len(e.Key) == 0 || e.Kind > 255 {
+			return nil, raw, compScratch, compressor, 0, false
+		}
+		shared := 0
+		if i > 0 {
+			shared = vjwCommonPrefix(prevKey, e.Key)
+		}
+		suffix := e.Key[shared:]
+		if shared > 0 {
+			nextArena, addOK := checkedSizeAdd(arenaLen, uint64(len(e.Key)), RecoveryJournalMaxCapacityBytes)
+			if !addOK {
+				return nil, raw, compScratch, compressor, 0, false
+			}
+			arenaLen = nextArena
+		}
+		raw = append(raw, byte(e.Kind))
+		raw = appendVJWVarint(raw, uint64(shared))
+		raw = appendVJWVarint(raw, uint64(len(suffix)))
+		raw = appendVJWVarint(raw, uint64(len(e.Value)))
+		raw = append(raw, suffix...)
+		raw = append(raw, e.Value...)
+		if uint64(len(raw)) > RecoveryJournalMaxCapacityBytes {
+			return nil, raw, compScratch, compressor, 0, false
+		}
+		prevKey = e.Key
+	}
+	rawLen := len(raw)
+	if rawLen == 0 || rawLen <= vjwBatchHeaderSize {
+		return nil, raw, compScratch, compressor, 0, false
+	}
+	bound := lz4.CompressBlockBound(rawLen)
+	if bound <= 0 {
+		return nil, raw, compScratch, compressor, 0, false
+	}
+	needComp := vjwBatchHeaderSize + bound
+	if cap(compScratch) < needComp {
+		compScratch = make([]byte, needComp)
+	}
+	comp := compScratch[:needComp]
+	if compressor == nil {
+		compressor = new(lz4.Compressor)
+	}
+	n, err := compressor.CompressBlock(raw, comp[vjwBatchHeaderSize:])
+	if err != nil || n <= 0 || n >= rawLen {
+		return nil, raw, compScratch, compressor, 0, false
+	}
+	bodyLen := vjwBatchHeaderSize + n
+	padded, padOK := checkedRecoveryPadRaw(
+		sectorSize,
+		uint64(RecoveryJournalRecordPrefixSize)+uint64(bodyLen)+uint64(RecoveryJournalRecordTrailerSize),
+	)
+	if !padOK || padded >= uncompressedPadded {
+		return nil, raw, compScratch, compressor, 0, false
+	}
+	binary.LittleEndian.PutUint32(comp[0:4], vjwBatchMagic)
+	binary.LittleEndian.PutUint32(comp[4:8], uint32(rawLen))
+	binary.LittleEndian.PutUint32(comp[8:12], uint32(arenaLen))
+	binary.LittleEndian.PutUint32(comp[12:16], 0)
+	return comp[:bodyLen], raw, compScratch, compressor, padded, true
 }
 
 // readFullAt reads exactly len(buf) bytes at off, treating a short read as a
