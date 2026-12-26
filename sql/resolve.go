@@ -1523,10 +1523,6 @@ func (s *SelectStmt) distinctOnKeyOf(term *OrderTerm, keys []*ScalarExpr) int {
 				(scalar != nil && scalar.Kind == ScalarPath && sameSpec(scalar.Path, key.Path)) {
 				return k
 			}
-			continue
-		}
-		if path != nil && key.Kind != ScalarPath {
-			continue
 		}
 	}
 	// A key naming an output column by its alias resolves like ORDER BY does.

@@ -309,17 +309,12 @@ func (lx *lexer) lexDollarString() token {
 	}
 	tag := lx.src[start : i+1]
 	bodyStart := i + 1
-	closeIdx := -1
-	for j := bodyStart; j+len(tag) <= len(lx.src); j++ {
-		if lx.src[j] == '$' && lx.src[j:j+len(tag)] == tag {
-			closeIdx = j
-			break
-		}
-	}
-	if closeIdx < 0 {
+	rel := strings.Index(lx.src[bodyStart:], tag)
+	if rel < 0 {
 		lx.pos = len(lx.src)
 		return errorToken(start, "unterminated dollar-quoted string literal")
 	}
+	closeIdx := bodyStart + rel
 	lx.pos = closeIdx + len(tag)
 	return token{kind: tokString, text: lx.src[bodyStart:closeIdx], pos: start}
 }
@@ -327,19 +322,29 @@ func (lx *lexer) lexDollarString() token {
 func (lx *lexer) lexEscapeString() token {
 	start := lx.pos
 	lx.pos += 2 // skip E'
+	bodyStart := lx.pos
 	var buf []byte
 	for lx.pos < len(lx.src) {
 		ch := lx.src[lx.pos]
 		lx.pos++
 		if ch == '\'' {
 			if lx.pos < len(lx.src) && lx.src[lx.pos] == '\'' {
+				if buf == nil {
+					buf = append(buf, lx.src[bodyStart:lx.pos-1]...)
+				}
 				buf = append(buf, '\'')
 				lx.pos++
 				continue
 			}
+			if buf == nil {
+				return token{kind: tokString, text: lx.src[bodyStart : lx.pos-1], pos: start}
+			}
 			return token{kind: tokString, text: string(buf), pos: start}
 		}
 		if ch == '\\' && lx.pos < len(lx.src) {
+			if buf == nil {
+				buf = append(buf, lx.src[bodyStart:lx.pos-1]...)
+			}
 			esc := lx.src[lx.pos]
 			lx.pos++
 			switch esc {
@@ -360,7 +365,9 @@ func (lx *lexer) lexEscapeString() token {
 			}
 			continue
 		}
-		buf = append(buf, ch)
+		if buf != nil {
+			buf = append(buf, ch)
+		}
 	}
 	return errorToken(start, "unterminated escape string literal")
 }
@@ -368,6 +375,14 @@ func (lx *lexer) lexEscapeString() token {
 func (lx *lexer) skipBlockComment() (token, bool) {
 	start := lx.pos
 	lx.pos += 2
+	if lx.cancel == nil {
+		if j := strings.Index(lx.src[lx.pos:], "*/"); j >= 0 {
+			lx.pos += j + 2
+			return token{}, true
+		}
+		lx.pos = len(lx.src)
+		return errorToken(start, "unterminated block comment"), false
+	}
 	for lx.pos+1 < len(lx.src) {
 		if lx.cancelAtByte() {
 			return lx.canceledToken(), false

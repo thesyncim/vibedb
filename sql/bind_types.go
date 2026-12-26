@@ -131,6 +131,12 @@ func BindColumnTypesWithResolver(root *SelectStmt, resolver ColumnTypeResolver) 
 	return b.err
 }
 
+type cachedTypeSpan struct {
+	start    uint32
+	n        uint32
+	overflow bool
+}
+
 type typeBinder struct {
 	resolver      ColumnTypeResolver
 	column        ColumnTypeFunc
@@ -139,9 +145,12 @@ type typeBinder struct {
 	outer         []*SelectStmt
 	seen          seenSelects
 	ctes          inlineMap[*SelectStmt, *CommonTableExpr]
-	outputs       inlineMap[*SelectStmt, []SQLType]
+	outputs       inlineMap[*SelectStmt, cachedTypeSpan]
 	stars         inlineMap[starColumn, SQLType]
 	captured      inlineMap[*PathExpr, SQLType]
+	typeInline    [32]SQLType
+	typeUsed      int
+	typeExtra     []SQLType
 	ptr           []byte
 }
 
@@ -436,23 +445,42 @@ func (b *typeBinder) columnType(table string, segments []Segment) SQLType {
 func OutputColumnType(q *SelectStmt, columns []string, name string) SQLType {
 	// Marking q visited reads its bound types without binding it again.
 	b := typeBinder{seen: seenSelects{first: q}}
-	types, names := b.outputTypes(q)
-	copy(names, columns)
-	for i := range names {
-		if names[i] == name {
-			return types[i]
+	idx := outputColumnIndex(q, columns, name)
+	if idx < 0 {
+		return SQLTypeUnknown
+	}
+	return b.outputTypeAt(q, idx)
+}
+
+func outputColumnIndex(q *SelectStmt, rename []string, name string) int {
+	leaf := q
+	if q.Set != nil {
+		leaf = q.Set.First
+	}
+	if leaf == nil {
+		return -1
+	}
+	for i := range leaf.Columns {
+		colName := OutputColumnName(&leaf.Columns[i])
+		if i < len(rename) {
+			colName = rename[i]
+		}
+		if colName == name {
+			return i
 		}
 	}
-	return SQLTypeUnknown
+	return -1
 }
 
 // outputType is the static type of the output column called name in q.
 func (b *typeBinder) outputType(q *SelectStmt, name string) SQLType {
-	types, names := b.outputTypes(q)
-	for i := range names {
-		if names[i] == name {
-			return types[i]
-		}
+	b.statement(q)
+	var rename []string
+	if cte, ok := b.ctes.get(q); ok {
+		rename = cte.Columns
+	}
+	if idx := outputColumnIndex(q, rename, name); idx >= 0 {
+		return b.outputTypeAt(q, idx)
 	}
 	return b.starType(q, name)
 }
@@ -468,7 +496,9 @@ func (b *typeBinder) starType(q *SelectStmt, name string) SQLType {
 	if q.Set != nil {
 		t = b.setStarType(q.Set.Root, name)
 	} else if hasStar(q) {
-		segments := []Segment{{Key: name}}
+		var segBuf [1]Segment
+		segBuf[0].Key = name
+		segments := segBuf[:]
 		for i := 0; i < len(q.From) && t == SQLTypeUnknown; i++ {
 			t = b.relationPath(q, i, segments)
 		}
@@ -506,44 +536,52 @@ func hasStar(q *SelectStmt) bool {
 	return false
 }
 
-func (b *typeBinder) outputTypes(q *SelectStmt) ([]SQLType, []string) {
+func (b *typeBinder) outputTypeAt(q *SelectStmt, idx int) SQLType {
 	b.statement(q)
-	leaf := q
-	if q.Set != nil {
-		leaf = q.Set.First
-	}
-	if leaf == nil {
-		return nil, nil
-	}
-	names := make([]string, len(leaf.Columns))
-	for i := range leaf.Columns {
-		names[i] = OutputColumnName(&leaf.Columns[i])
-	}
-	if cte, ok := b.ctes.get(q); ok {
-		for i := range cte.Columns {
-			if i < len(names) {
-				names[i] = cte.Columns[i]
+	span, ok := b.outputs.get(q)
+	if !ok {
+		leaf := q
+		if q.Set != nil {
+			leaf = q.Set.First
+		}
+		if leaf == nil {
+			return SQLTypeUnknown
+		}
+		n := len(leaf.Columns)
+		var types []SQLType
+		if n <= len(b.typeInline)-b.typeUsed {
+			start := b.typeUsed
+			b.typeUsed += n
+			types = b.typeInline[start:b.typeUsed:b.typeUsed]
+			clear(types)
+			span = cachedTypeSpan{start: uint32(start), n: uint32(n)}
+		} else {
+			start := len(b.typeExtra)
+			b.typeExtra = append(b.typeExtra, make([]SQLType, n)...)
+			types = b.typeExtra[start : start+n]
+			span = cachedTypeSpan{start: uint32(start), n: uint32(n), overflow: true}
+		}
+		for i := range leaf.Columns {
+			types[i] = ResultColumnType(&leaf.Columns[i])
+		}
+		if q.Set != nil {
+			mergeSetTypes(q.Set.Root, types)
+		} else {
+			for i := range types {
+				if types[i] == SQLTypeUnknown && isUnknownLiteral(leaf.Columns[i].Scalar) {
+					types[i] = SQLTypeText
+				}
 			}
 		}
+		b.outputs.set(q, span)
 	}
-	if cached, ok := b.outputs.get(q); ok {
-		return cached, names
+	if idx < 0 || uint32(idx) >= span.n {
+		return SQLTypeUnknown
 	}
-	types := make([]SQLType, len(leaf.Columns))
-	for i := range leaf.Columns {
-		types[i] = ResultColumnType(&leaf.Columns[i])
+	if span.overflow {
+		return b.typeExtra[span.start+uint32(idx)]
 	}
-	if q.Set != nil {
-		mergeSetTypes(q.Set.Root, types)
-	} else {
-		for i := range types {
-			if types[i] == SQLTypeUnknown && isUnknownLiteral(leaf.Columns[i].Scalar) {
-				types[i] = SQLTypeText
-			}
-		}
-	}
-	b.outputs.set(q, types)
-	return types, names
+	return b.typeInline[span.start+uint32(idx)]
 }
 
 // isUnknownLiteral reports a bare quoted literal or a parameter. As a query's
