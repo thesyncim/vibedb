@@ -38,8 +38,10 @@ func (s *Statement) RunWithRelationKeysInto(e *Exec, src Source, args []any, ali
 }
 
 func (s *Statement) runWithOperandKeys(e *Exec, src Source, args []any, target *relationJoinOperand) (Cursor, error) {
-	target.captureKey = true
-	defer func() { target.captureKey = false }()
+	// Columns hold no physical keys.
+	columns := s.columns
+	target.captureKey, s.columns = true, nil
+	defer func() { target.captureKey, s.columns = false, columns }()
 	return s.RunInto(e, src, args)
 }
 
