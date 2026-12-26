@@ -371,3 +371,105 @@ func TestThreeRealHostsLeaderScopedWakeSelectsOnlyItsGroups(t *testing.T) {
 	}
 	h.awaitSurvivorLeader(status.Term, false, 1, 2)
 }
+
+// TestFollowerDoesNotQuiesceOnQueuedReadIndexOrWithdrawnHeartbeat verifies
+// that a quiescence marker is bound strictly to the queued heartbeat it arrived
+// with and is invalidated when a later heartbeat withdraws the offer.
+func TestFollowerDoesNotQuiesceOnQueuedReadIndexOrWithdrawnHeartbeat(t *testing.T) {
+	h := newRealQuiescenceHarness(t, DefaultIdleQuiescenceTicks)
+	status, err := h.hosts[0].Status(h.group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	followerHost := h.hosts[1]
+	follower, err := followerHost.lookup(h.group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	term := status.Term
+	from, to := h.voters[0], h.voters[1]
+	marker := raftmember.QuiescenceMarker{
+		Term: term, Commit: status.Commit, Leader: from,
+		Incarnation: h.hosts[0].BootIncarnation(), Epoch: 99,
+	}
+
+	// Case 1: ReadIndex heartbeat queued ahead of a marked heartbeat. Popping
+	// the ReadIndex heartbeat must not enter quiescence on the later marker.
+	readHB := &pb.Message{
+		Type: pb.MsgHeartbeat.Enum(), From: &from, To: &to, Term: &term,
+		Commit: &status.Commit, Context: []byte("12345678"),
+	}
+	markedHB := &pb.Message{
+		Type: pb.MsgHeartbeat.Enum(), From: &from, To: &to, Term: &term,
+		Commit: &status.Commit,
+	}
+	if err := followerHost.AdoptMessage(h.group, readHB); err != nil {
+		t.Fatal(err)
+	}
+	if err := followerHost.AdoptMarkedMessage(h.group, markedHB, marker); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := followerHost.RunOne(); err != nil {
+		t.Fatal(err)
+	}
+	if q, _ := followerHost.IsIdleQuiescent(h.group); q {
+		t.Fatal("follower quiesced after stepping a ReadIndex heartbeat queued before a marked heartbeat")
+	}
+	// Drain the ReadIndex heartbeat's Ready and step the marked heartbeat itself.
+	for range 32 {
+		for {
+			if _, ok := followerHost.PopOutbound(); !ok {
+				break
+			}
+		}
+		if q, _ := followerHost.IsIdleQuiescent(h.group); q {
+			break
+		}
+		_, done, err := followerHost.RunOne()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !done && follower.messages.len() == 0 {
+			break
+		}
+	}
+	if q, _ := followerHost.IsIdleQuiescent(h.group); !q {
+		fst, _ := followerHost.Status(h.group)
+		t.Fatalf("follower did not agree when stepping the marked heartbeat itself: msgs=%d items=%d offered=%+v leaderStatus=%+v followerStatus=%+v",
+			follower.messages.len(), follower.items, follower.agreement.offered, status, fst)
+	}
+
+	// Case 2: Marked heartbeat followed by a plain empty-context heartbeat
+	// (offer withdrawn). Stepping both must leave the follower awake.
+	if err := followerHost.WakeGroup(h.group); err != nil {
+		t.Fatal(err)
+	}
+	marker2 := marker
+	marker2.Epoch = 100
+	markedHB2 := &pb.Message{
+		Type: pb.MsgHeartbeat.Enum(), From: &from, To: &to, Term: &term,
+		Commit: &status.Commit,
+	}
+	plainHB := &pb.Message{
+		Type: pb.MsgHeartbeat.Enum(), From: &from, To: &to, Term: &term,
+		Commit: &status.Commit,
+	}
+	// Drain any pending probe/Ready work before queueing the pair.
+	follower.idleLastTerm = term
+	follower.idleLastLeader = from
+	follower.idleLastCommit = status.Commit
+	if err := followerHost.AdoptMarkedMessage(h.group, markedHB2, marker2); err != nil {
+		t.Fatal(err)
+	}
+	if err := followerHost.AdoptMessage(h.group, plainHB); err != nil {
+		t.Fatal(err)
+	}
+	for follower.messages.len() > 0 {
+		if _, _, err := followerHost.RunOne(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if q, _ := followerHost.IsIdleQuiescent(h.group); q {
+		t.Fatal("follower quiesced on a marked heartbeat whose offer was withdrawn by a queued plain heartbeat")
+	}
+}

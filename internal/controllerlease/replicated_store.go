@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -156,6 +157,8 @@ func (s *ReplicatedStore) CompareAndSwap(
 	return false, current, nil
 }
 
+const maxLeaseHTTPBodyBytes = 4096
+
 // HTTPHandler serves a Store over HTTP so multi-host HA frontends can share
 // a linearizable lease service (e.g., hosted on the control/catalog leader).
 //
@@ -208,7 +211,7 @@ func HTTPHandler(store Store) http.Handler {
 			return
 		}
 		var body bytes.Buffer
-		if _, err := body.ReadFrom(http.MaxBytesReader(w, r.Body, 4096)); err != nil {
+		if _, err := body.ReadFrom(http.MaxBytesReader(w, r.Body, maxLeaseHTTPBodyBytes)); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -217,22 +220,26 @@ func HTTPHandler(store Store) http.Handler {
 			http.Error(w, "short cas body", http.StatusBadRequest)
 			return
 		}
+		if raw[0] > 1 {
+			http.Error(w, "invalid expected presence flag", http.StatusBadRequest)
+			return
+		}
 		expectedPresent := raw[0] == 1
-		expLen := int(binary.BigEndian.Uint32(raw[1:5]))
-		if expLen < 0 || 5+expLen > len(raw) {
+		expLen := binary.BigEndian.Uint32(raw[1:5])
+		if (!expectedPresent && expLen != 0) || uint64(expLen) > uint64(len(raw)-5) {
 			http.Error(w, "invalid expected length", http.StatusBadRequest)
 			return
 		}
 		var expected *LeaseRecord
 		if expectedPresent {
-			rec, err := decodeCheckedLease(raw[5 : 5+expLen])
+			rec, err := decodeCheckedLease(raw[5 : 5+int(expLen)])
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
 			expected = &rec
 		}
-		nextRec, err := decodeCheckedLease(raw[5+expLen:])
+		nextRec, err := decodeCheckedLease(raw[5+int(expLen):])
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -314,7 +321,12 @@ func (s *HTTPStore) Read(ctx context.Context, key string) (LeaseRecord, bool, er
 		return LeaseRecord{}, false, nil
 	}
 	var body bytes.Buffer
-	_, _ = body.ReadFrom(resp.Body)
+	if _, err := body.ReadFrom(io.LimitReader(resp.Body, maxLeaseHTTPBodyBytes+1)); err != nil {
+		return LeaseRecord{}, false, err
+	}
+	if body.Len() > maxLeaseHTTPBodyBytes {
+		return LeaseRecord{}, false, fmt.Errorf("%w: remote read body exceeds limit", ErrInvalidRecord)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return LeaseRecord{}, false, fmt.Errorf("controllerlease: remote read HTTP %d: %s", resp.StatusCode, strings.TrimSpace(body.String()))
 	}
@@ -366,7 +378,12 @@ func (s *HTTPStore) CompareAndSwap(
 	}
 	defer resp.Body.Close()
 	var body bytes.Buffer
-	_, _ = body.ReadFrom(resp.Body)
+	if _, err := body.ReadFrom(io.LimitReader(resp.Body, maxLeaseHTTPBodyBytes+1)); err != nil {
+		return false, LeaseRecord{}, err
+	}
+	if body.Len() > maxLeaseHTTPBodyBytes {
+		return false, LeaseRecord{}, fmt.Errorf("%w: remote cas body exceeds limit", ErrInvalidRecord)
+	}
 	switch resp.StatusCode {
 	case http.StatusOK:
 		rec, err := decodeCheckedLease(body.Bytes())

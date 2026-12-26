@@ -168,3 +168,75 @@ func TestLedgerQuotaExactBoundStress(t *testing.T) {
 		t.Fatalf("entry count mismatch: entries=%d committed=%d acked=%d", st.Entries, st.Committed, st.Acked)
 	}
 }
+
+func TestLedgerReclaimsLocalSlackBeforeEvictingCompleted(t *testing.T) {
+	const overhead = LedgerEntryOverheadBytes
+	const payloadSize = int64(256)
+	const maxBytes = 2*overhead + 2*payloadSize // room for 1 completed + 1 in-flight w/ payload
+	ledger := NewLedger(LedgerConfig{
+		MaxEntries:    8,
+		MaxBytes:      maxBytes,
+		InFlightTTL:   time.Minute,
+		CompletedTTL:  time.Minute,
+		MaxEvictSteps: 4,
+	})
+	now := int64(time.Second)
+	var dst [512]byte
+
+	makeShard0 := func(id uint64) Digest {
+		d := makeLedgerDigest('Z', id)
+		d[0] = 0
+		return d
+	}
+
+	// Admit and commit one live completed entry on shard 0.
+	kdLive := makeShard0(1)
+	rdLive := makeLedgerDigest('R', 1)
+	if _, _, err := ledger.BeginInto(dst[:0], kdLive, rdLive, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.Commit(kdLive, rdLive, OutcomeCommitted, 1, bytes.Repeat([]byte("a"), int(payloadSize)), now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Admit a second entry on shard 0 and pin global reservedBytes at maxBytes
+	// with local unused quota slack sitting on shard 0 itself.
+	kdWork := makeShard0(2)
+	rdWork := makeLedgerDigest('R', 2)
+	if _, _, err := ledger.BeginInto(dst[:0], kdWork, rdWork, now); err != nil {
+		t.Fatal(err)
+	}
+	// Verify evictAcrossShardsAndReserve reclaims startShard's own unused quota
+	// slack in pass 1 before evicting any live completed entry on startShard.
+	s0 := &ledger.shards[0]
+	s1 := &ledger.shards[1]
+	s0.mu.Lock()
+	liveUsed := s0.bytes.Load()
+	s0.quotaB = liveUsed + 128
+	s1.mu.Lock()
+	s1.quotaB = maxBytes - s0.quotaB
+	ledger.reservedBytes.Store(maxBytes)
+	s1.mu.Unlock()
+	s0.mu.Unlock()
+
+	if !ledger.evictAcrossShardsAndReserve(0, now, 0, payloadSize) {
+		t.Fatal("evictAcrossShardsAndReserve failed despite sufficient slack across shards 0 and 1")
+	}
+	if re := ledger.reservedBytes.Load(); re > maxBytes {
+		t.Fatalf("reservedBytes = %d exceeds maxBytes = %d", re, maxBytes)
+	}
+	st := ledger.Stats()
+	if st.Evictions != 0 {
+		t.Fatalf("evicted %d live entries despite sufficient local+remote slack", st.Evictions)
+	}
+	if _, _, ok := ledger.LookupInto(dst[:0], kdLive, now); !ok {
+		t.Fatal("live completed entry on shard 0 was unexpectedly evicted")
+	}
+	// Release our synthetic reservation back to shard 0 and commit cleanly.
+	s0.mu.Lock()
+	s0.quotaB += payloadSize
+	s0.mu.Unlock()
+	if err := ledger.Commit(kdWork, rdWork, OutcomeCommitted, 1, bytes.Repeat([]byte("b"), int(payloadSize)), now); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+}

@@ -14,6 +14,7 @@ type queuedMessage struct {
 	authority       *raftauthority.Message
 	authoritySource uint64
 	size            int64
+	quiescence      raftmember.QuiescenceMarker
 }
 
 type messageQueue struct {

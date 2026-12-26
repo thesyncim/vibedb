@@ -167,3 +167,49 @@ func TestHTTPStoreMultiFrontendElection(t *testing.T) {
 		t.Fatalf("e2 lease after release = (%d, %v), want (2, true)", epoch, ok)
 	}
 }
+
+func TestHTTPStoreRejectsMalformedCASAndOversizedResponses(t *testing.T) {
+	backing := NewMemoryStore()
+	handler := HTTPHandler(backing)
+
+	nextFrame, err := encodeCheckedLease(LeaseRecord{
+		Holder: "gw-a", Epoch: 1, ExpiresAtUnixNano: time.Now().Add(time.Minute).UnixNano(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Invalid presence flag (raw[0] == 2) must be rejected.
+	badFlag := append([]byte{2, 0, 0, 0, 0}, nextFrame...)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/lease/cas?key=k", bytes.NewReader(badFlag)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad flag status = %d, want 400", rec.Code)
+	}
+
+	// expectedPresent == false with non-zero expLen must be rejected.
+	badLen := append([]byte{0, 0, 0, 0, 1, 0xff}, nextFrame...)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/lease/cas?key=k", bytes.NewReader(badLen)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("non-zero expLen with absent flag status = %d, want 400", rec.Code)
+	}
+
+	// Oversized HTTP responses must fail closed with ErrInvalidRecord.
+	oversized := roundTripHandler{handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(bytes.Repeat([]byte{'A'}, maxLeaseHTTPBodyBytes+64))
+	})}
+	store, err := NewHTTPStore("http://controller-lease.internal", &http.Client{Transport: oversized})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Read(context.Background(), "k"); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("oversized Read err = %v, want ErrInvalidRecord", err)
+	}
+	if _, _, err := store.CompareAndSwap(context.Background(), "k", nil, LeaseRecord{
+		Holder: "gw-a", Epoch: 1, ExpiresAtUnixNano: time.Now().Add(time.Minute).UnixNano(),
+	}); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("oversized CAS err = %v, want ErrInvalidRecord", err)
+	}
+}

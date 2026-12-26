@@ -452,8 +452,10 @@ func (host *Host) runInputBoundedStep(
 			markedFrom := uint64(0)
 			var marker raftmember.QuiescenceMarker
 			if item.message != nil && item.message.GetType() == pb.MsgHeartbeat &&
-				group.agreement.offered.Present() {
-				marker, markedFrom = group.agreement.offered, item.message.GetFrom()
+				item.quiescence.Present() &&
+				item.quiescence == group.agreement.offered &&
+				raftmember.CarriesQuiescence(item.message) {
+				marker, markedFrom = item.quiescence, item.message.GetFrom()
 			}
 			if ownedStepper, ok := group.runtime.(interface{ StepOwnedMessage(*pb.Message) error }); ok {
 				stepErr = ownedStepper.StepOwnedMessage(item.message)
