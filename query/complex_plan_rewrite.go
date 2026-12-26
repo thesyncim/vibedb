@@ -430,7 +430,9 @@ func rewritePredExpr(e *sqlast.Expr, strictFilter bool, sc *ComplexRewriteScratc
 			return child.Kids[0]
 		}
 		if child != e.Kids[0] {
-			kids := sc.allocExprPtrSlice([]*sqlast.Expr{child})
+			var kidBuf [1]*sqlast.Expr
+			kidBuf[0] = child
+			kids := sc.allocExprPtrSlice(kidBuf[:])
 			cp := *e
 			cp.Kids = kids
 			return sc.allocExpr(cp)
