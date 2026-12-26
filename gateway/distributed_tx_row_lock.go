@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/query"
@@ -90,32 +91,49 @@ func sqlLockModeToStrength(mode sqlast.RowLockMode) distributedtxn.RowLockStreng
 	}
 }
 
+func appendLowerIdent(dst []byte, s string) []byte {
+	for i := range len(s) {
+		c := s[i]
+		if c >= 0x80 {
+			return append(dst[:0], strings.ToLower(s)...)
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst = append(dst, c)
+	}
+	return dst
+}
+
 func resolveLockedTableRefs(snap *Snapshot, s *DistributedTxSession, tree *sqlast.SelectStmt) ([]lockedTableRef, error) {
 	if tree == nil || len(tree.From) == 0 {
 		return nil, sqlast.NewFeatureNotSupportedError("", 0, "FOR UPDATE/SHARE is not allowed without a FROM table")
 	}
 	ofTables := tree.LockTables()
-	var ofSet map[string]struct{}
+	var ofSet *bytemap.Set
+	var buf [128]byte
 	if len(ofTables) > 0 {
-		ofSet = make(map[string]struct{}, len(ofTables))
+		ofSet = bytemap.NewSet(len(ofTables))
 		for _, name := range ofTables {
-			ofSet[strings.ToLower(name)] = struct{}{}
+			ofSet.Add(appendLowerIdent(buf[:0], name))
 		}
 	}
 	var refs []lockedTableRef
-	matchedOF := make(map[string]struct{}, len(ofSet))
+	var matchedOF bytemap.Set
+	var nameBuf [128]byte
+	var aliasBuf [128]byte
 	for i := range tree.From {
 		ref := &tree.From[i]
-		nameLower := strings.ToLower(ref.Name)
-		aliasLower := strings.ToLower(ref.Alias)
+		nameLower := appendLowerIdent(nameBuf[:0], ref.Name)
+		aliasLower := appendLowerIdent(aliasBuf[:0], ref.Alias)
 		inOF := false
-		if len(ofSet) > 0 {
-			if _, ok := ofSet[aliasLower]; ok && aliasLower != "" {
+		if ofSet != nil && ofSet.Len() > 0 {
+			if len(aliasLower) != 0 && ofSet.Has(aliasLower) {
 				inOF = true
-				matchedOF[aliasLower] = struct{}{}
-			} else if _, ok := ofSet[nameLower]; ok && nameLower != "" {
+				matchedOF.Add(aliasLower)
+			} else if len(nameLower) != 0 && ofSet.Has(nameLower) {
 				inOF = true
-				matchedOF[nameLower] = struct{}{}
+				matchedOF.Add(nameLower)
 			}
 			if !inOF {
 				continue
@@ -141,7 +159,7 @@ func resolveLockedTableRefs(snap *Snapshot, s *DistributedTxSession, tree *sqlas
 			pos:        ref.Pos,
 		})
 	}
-	if len(ofSet) > 0 && len(matchedOF) < len(ofSet) {
+	if ofSet != nil && ofSet.Len() > 0 && matchedOF.Len() < ofSet.Len() {
 		return nil, sqlast.NewFeatureNotSupportedError("", 0, "FOR UPDATE/SHARE OF target table not found in FROM clause")
 	}
 	if len(refs) == 0 {
@@ -458,7 +476,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 	}
 
 	// Re-evaluate a single candidate tuple whose fresh post-lock document(s) changed under READ COMMITTED.
-	reevalCandidate := func(tuple []lockedKeyRef, freshByKey map[string][]byte) (bool, error) {
+	reevalCandidate := func(tuple []lockedKeyRef, freshByKey *bytemap.Table[[]byte]) (bool, error) {
 		var evalDB store.Database
 		for _, table := range tables {
 			col, colErr := evalDB.CreateTable(table, store.Options{})
@@ -477,7 +495,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				if ref.table != table {
 					continue
 				}
-				doc, ok := freshByKey[string(ref.key)]
+				doc, ok := freshByKey.Get(ref.key)
 				if !ok || len(doc) == 0 {
 					return false, nil
 				}
@@ -494,25 +512,24 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 	}
 
 	// Verify post-lock linearizable freshness for a set of locked keys.
-	// Returns freshDocs[string(key)] (nil/absent if deleted), changed flag, and max fresh version TS.
-	refreshLockedKeys := func(refs []lockedKeyRef) (map[string][]byte, map[string]bool, bool, hlc.Timestamp, error) {
-		freshDocs := make(map[string][]byte, len(refs))
-		freshFound := make(map[string]bool, len(refs))
+	// Returns freshDocs[key] (nil/absent if deleted), changed flag, and max fresh version TS.
+	refreshLockedKeys := func(refs []lockedKeyRef) (*bytemap.Table[[]byte], *bytemap.Table[bool], bool, hlc.Timestamp, error) {
+		freshDocs := bytemap.NewTable[[]byte](len(refs))
+		freshFound := bytemap.NewTable[bool](len(refs))
 		changed := false
 		var maxTS hlc.Timestamp
 		readTS := s.txn.ReadCut().ReadTS
 		for _, ref := range refs {
-			ks := string(ref.key)
-			if _, done := freshFound[ks]; done {
+			if freshFound.Has(ref.key) {
 				continue
 			}
 			val, found, verTS, readErr := s.txn.ReadLatest(ctx, ref.groupID, ref.key)
 			if readErr != nil {
 				return nil, nil, false, hlc.Timestamp{}, wrapDistributedTxError(readErr)
 			}
-			freshFound[ks] = found
+			freshFound.Put(ref.key, found)
 			if found {
-				freshDocs[ks] = val
+				freshDocs.Put(ref.key, val)
 			}
 			if maxTS.Less(verTS) {
 				maxTS = verTS
@@ -528,7 +545,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 		switch waitMode {
 		case distributedtxn.RowLockWaitSkipLocked:
 			survivingCount := 0
-			keptKeySet := make(map[string]struct{})
+			var keptKeySet bytemap.Set
 			chunkSize := len(candidates)
 			if needRows > 0 {
 				chunkSize = min(max(needRows*2, 16), 256)
@@ -544,7 +561,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				type grpBatch struct {
 					groupID uint64
 					keys    [][]byte
-					keyIdx  map[string]int
+					seen    bytemap.Set
 				}
 				grpMap := make(map[uint64]*grpBatch)
 				var groupIDs []uint64
@@ -552,20 +569,18 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 					for _, ref := range tuple {
 						gb := grpMap[ref.groupID]
 						if gb == nil {
-							gb = &grpBatch{groupID: ref.groupID, keyIdx: make(map[string]int)}
+							gb = &grpBatch{groupID: ref.groupID}
 							grpMap[ref.groupID] = gb
 							groupIDs = append(groupIDs, ref.groupID)
 						}
-						ks := string(ref.key)
-						if _, seen := gb.keyIdx[ks]; !seen {
-							gb.keyIdx[ks] = len(gb.keys)
+						if gb.seen.Add(ref.key) {
 							gb.keys = append(gb.keys, ref.key)
 						}
 					}
 				}
 				slices.Sort(groupIDs)
 
-				acquiredSet := make(map[string]bool)
+				var acquiredSet bytemap.Set
 				for _, gid := range groupIDs {
 					gb := grpMap[gid]
 					res, acqErr := s.txn.AcquireRowLocks(ctx, gid, gb.keys, strength, distributedtxn.RowLockWaitSkipLocked, 0)
@@ -575,7 +590,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 					}
 					for idx, k := range gb.keys {
 						if res.Acquired(idx) {
-							acquiredSet[string(k)] = true
+							acquiredSet.Add(k)
 							stmtAcquiredByGroup[gid] = append(stmtAcquiredByGroup[gid], k)
 						}
 					}
@@ -594,7 +609,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				for _, tuple := range chunk {
 					if needRows > 0 && survivingCount >= needRows {
 						for _, ref := range tuple {
-							if acquiredSet[string(ref.key)] {
+							if acquiredSet.Has(ref.key) {
 								addSurplus(ref.groupID, ref.key)
 							}
 						}
@@ -602,14 +617,14 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 					}
 					allAcquired := true
 					for _, ref := range tuple {
-						if !acquiredSet[string(ref.key)] {
+						if !acquiredSet.Has(ref.key) {
 							allAcquired = false
 							break
 						}
 					}
 					if !allAcquired {
 						for _, ref := range tuple {
-							if acquiredSet[string(ref.key)] {
+							if acquiredSet.Has(ref.key) {
 								addSurplus(ref.groupID, ref.key)
 							}
 						}
@@ -643,10 +658,9 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 
 					survivingCount++
 					for _, ref := range tuple {
-						ks := string(ref.key)
-						keptKeySet[ks] = struct{}{}
-						doc := freshDocs[ks]
-						found := freshFound[ks]
+						keptKeySet.Add(ref.key)
+						doc, _ := freshDocs.Get(ref.key)
+						found, _ := freshFound.Get(ref.key)
 						if found {
 							finalLockedDocs[ref.table][ref.pk] = doc
 						}
@@ -658,7 +672,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				for gid, keys := range surplusByGroup {
 					var toRelease [][]byte
 					for _, k := range keys {
-						if _, keep := keptKeySet[string(k)]; !keep {
+						if !keptKeySet.Has(k) {
 							toRelease = append(toRelease, k)
 						}
 					}
@@ -687,16 +701,14 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 
 				// Group unique keys by shard groupID in canonical ascending order to avoid deadlocks.
 				grpKeysMap := make(map[uint64][][]byte)
-				seenKey := make(map[string]struct{})
+				var seenKey bytemap.Set
 				var groupIDs []uint64
 				var batchRefs []lockedKeyRef
 				for _, tuple := range batch {
 					for _, ref := range tuple {
-						ks := string(ref.key)
-						if _, dup := seenKey[ks]; dup {
+						if !seenKey.Add(ref.key) {
 							continue
 						}
-						seenKey[ks] = struct{}{}
 						batchRefs = append(batchRefs, ref)
 						if _, exists := grpKeysMap[ref.groupID]; !exists {
 							groupIDs = append(groupIDs, ref.groupID)
@@ -730,7 +742,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 					s.txn.AdvanceReadCut(maxTS)
 				}
 
-				keptInRound := make(map[string]struct{})
+				var keptInRound bytemap.Set
 				var rejectedByGroup map[uint64][][]byte
 				for _, tuple := range batch {
 					if changed {
@@ -751,10 +763,9 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 					}
 					survivingCount++
 					for _, ref := range tuple {
-						ks := string(ref.key)
-						keptInRound[ks] = struct{}{}
-						doc := freshDocs[ks]
-						found := freshFound[ks]
+						keptInRound.Add(ref.key)
+						doc, _ := freshDocs.Get(ref.key)
+						found, _ := freshFound.Get(ref.key)
 						if found {
 							finalLockedDocs[ref.table][ref.pk] = doc
 						}
@@ -764,7 +775,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				for gid, keys := range rejectedByGroup {
 					var toRelease [][]byte
 					for _, k := range keys {
-						if _, keep := keptInRound[string(k)]; !keep {
+						if !keptInRound.Has(k) {
 							toRelease = append(toRelease, k)
 						}
 					}
