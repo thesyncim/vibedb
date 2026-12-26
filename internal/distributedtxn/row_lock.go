@@ -699,7 +699,7 @@ func (t *InteractiveTxn) undoLocksToLocked(targetLen int) []groupReleaseBatch {
 		return nil
 	}
 	ws := t.ws
-	var byGroup map[uint64][][]byte
+	var batches []groupReleaseBatch
 	for i := len(ws.lockLog) - 1; i >= targetLen; i-- {
 		entry := ws.lockLog[i]
 		g := &ws.groups[entry.groupIdx]
@@ -718,10 +718,18 @@ func (t *InteractiveTxn) undoLocksToLocked(targetLen int) []groupReleaseBatch {
 			continue
 		}
 		kBytes := ws.slice(g.locks[entry.lockIdx].key)
-		if byGroup == nil {
-			byGroup = make(map[uint64][][]byte, 2)
+		bidx := -1
+		for j := range batches {
+			if batches[j].groupID == g.groupID {
+				bidx = j
+				break
+			}
 		}
-		byGroup[g.groupID] = append(byGroup[g.groupID], bytes.Clone(kBytes))
+		if bidx < 0 {
+			bidx = len(batches)
+			batches = append(batches, groupReleaseBatch{groupID: g.groupID})
+		}
+		batches[bidx].keys = append(batches[bidx].keys, bytes.Clone(kBytes))
 		if g.lockMap != nil {
 			delete(g.lockMap, string(kBytes))
 		}
@@ -733,12 +741,8 @@ func (t *InteractiveTxn) undoLocksToLocked(targetLen int) []groupReleaseBatch {
 		t.lockKeys--
 	}
 	ws.lockLog = ws.lockLog[:targetLen]
-	if len(byGroup) == 0 {
+	if len(batches) == 0 {
 		return nil
-	}
-	batches := make([]groupReleaseBatch, 0, len(byGroup))
-	for gid, keys := range byGroup {
-		batches = append(batches, groupReleaseBatch{groupID: gid, keys: keys})
 	}
 	if len(batches) > 1 {
 		slices.SortFunc(batches, func(a, b groupReleaseBatch) int {
@@ -910,12 +914,12 @@ type memRowLockTable struct {
 	// waitMu guards wait-for edges for deadlock detection (rare contended path).
 	// Lock order: ascending shard.mu, then waitMu.
 	waitMu    sync.Mutex
-	waitingOn map[uint64]map[uint64]struct{}
+	waitingOn map[uint64][]uint64
 }
 
 func newMemRowLockTable() *memRowLockTable {
 	t := &memRowLockTable{
-		waitingOn: make(map[uint64]map[uint64]struct{}),
+		waitingOn: make(map[uint64][]uint64),
 	}
 	for i := range t.shards {
 		t.shards[i].slots = bytemap.NewTable[*memRowLockSlot](0)
@@ -1077,7 +1081,7 @@ func (t *memRowLockTable) wouldCycleWaitLocked(waiter uint64, blocker uint64) bo
 				visitedMap[cur] = struct{}{}
 			}
 		}
-		for next := range t.waitingOn[cur] {
+		for _, next := range t.waitingOn[cur] {
 			stack = append(stack, next)
 		}
 	}
@@ -1381,14 +1385,13 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 		curSlot.waiters = append(curSlot.waiters, w)
 		lt.waitMu.Lock()
 		edges := lt.waitingOn[txnID]
-		if edges == nil {
-			edges = make(map[uint64]struct{}, len(conflictHolders))
-			lt.waitingOn[txnID] = edges
-		}
 		for _, h := range curSlot.holders {
-			if h.txnID != txnID && h.strength.ConflictsWith(req.Strength) {
-				edges[h.txnID] = struct{}{}
+			if h.txnID != txnID && h.strength.ConflictsWith(req.Strength) && !slices.Contains(edges, h.txnID) {
+				edges = append(edges, h.txnID)
 			}
+		}
+		if len(edges) > 0 {
+			lt.waitingOn[txnID] = edges
 		}
 		lt.waitMu.Unlock()
 		cSh.mu.Unlock()
@@ -1970,14 +1973,13 @@ func (s *MemoryParticipantStore) gateMemoryRowLocks(ctx context.Context, groupID
 		if txnID != 0 {
 			lt.waitMu.Lock()
 			edges := lt.waitingOn[txnID]
-			if edges == nil {
-				edges = make(map[uint64]struct{}, len(conflictHolders))
-				lt.waitingOn[txnID] = edges
-			}
 			for _, h := range curSlot.holders {
-				if h.txnID != txnID {
-					edges[h.txnID] = struct{}{}
+				if h.txnID != txnID && !slices.Contains(edges, h.txnID) {
+					edges = append(edges, h.txnID)
 				}
+			}
+			if len(edges) > 0 {
+				lt.waitingOn[txnID] = edges
 			}
 			lt.waitMu.Unlock()
 		}

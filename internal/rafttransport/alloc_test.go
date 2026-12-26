@@ -65,7 +65,7 @@ func TestOrdinaryTransportWarmSendQueueRoundTripAllocatesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	transport.state.Store(transportRunning)
-	peer := transport.byNode[fixture.remote[0].Node]
+	peer := transport.lookupPeer(fixture.remote[0].Node)
 	outbound := fixture.outbound(0, 1)
 	if err := transport.Send(outbound); err != nil {
 		t.Fatal(err)
@@ -100,7 +100,7 @@ func BenchmarkOrdinaryTransportWarmSendQueueRoundTrip(b *testing.B) {
 		b.Fatal(err)
 	}
 	transport.state.Store(transportRunning)
-	peer := transport.byNode[fixture.remote[0].Node]
+	peer := transport.lookupPeer(fixture.remote[0].Node)
 	outbound := fixture.outbound(0, 1)
 	if err := transport.Send(outbound); err != nil {
 		b.Fatal(err)
@@ -133,7 +133,7 @@ func BenchmarkOrdinaryTransportFullWritePathSingleton(b *testing.B) {
 		b.Fatal(err)
 	}
 	transport.state.Store(transportRunning)
-	peer := transport.byNode[fixture.remote[0].Node]
+	peer := transport.lookupPeer(fixture.remote[0].Node)
 	outbound := fixture.outbound(0, 1)
 	planned, err := fixture.registry.preflightOutbound(outbound)
 	if err != nil {
@@ -166,7 +166,7 @@ func BenchmarkOrdinaryTransportFullWritePathSingleton32KiB(b *testing.B) {
 		b.Fatal(err)
 	}
 	transport.state.Store(transportRunning)
-	peer := transport.byNode[fixture.remote[0].Node]
+	peer := transport.lookupPeer(fixture.remote[0].Node)
 	outbound := fixture.outbound(0, 1)
 	outbound.Message.Type = pb.MsgApp.Enum()
 	outbound.Message.Context = nil
@@ -207,7 +207,7 @@ func BenchmarkOrdinaryTransportFullWritePathCoalesced4(b *testing.B) {
 		b.Fatal(err)
 	}
 	transport.state.Store(transportRunning)
-	peer := transport.byNode[fixture.remote[0].Node]
+	peer := transport.lookupPeer(fixture.remote[0].Node)
 	outbound := fixture.outbound(0, 1)
 	planned, err := fixture.registry.preflightOutbound(outbound)
 	if err != nil {
@@ -241,7 +241,7 @@ func BenchmarkOrdinaryTransportFrameReturnWithConcurrentStats(b *testing.B) {
 		b.Fatal(err)
 	}
 	transport.state.Store(transportRunning)
-	peer := transport.byNode[fixture.remote[0].Node]
+	peer := transport.lookupPeer(fixture.remote[0].Node)
 	outbound := fixture.outbound(0, 1)
 	if err := transport.Send(outbound); err != nil {
 		b.Fatal(err)

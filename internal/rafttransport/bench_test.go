@@ -54,21 +54,20 @@ func TestRaftTransportSOTAZeroAllocsAnd16GroupStress(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Verify wait-free peersSnap lookup allocates nothing.
+	// Verify wait-free dirSnap lookup allocates nothing.
 	var tr OrdinaryTransport
 	peer := &ordinaryPeer{node: NodeID{1}, cacheShard: peerShard}
-	tr.peers = []*ordinaryPeer{peer}
-	tr.byNode = map[NodeID]*ordinaryPeer{peer.node: peer}
+	tr.addPeerLocked(peer)
 	tr.publishByNodeLocked()
 	tr.state.Store(transportRunning)
 	tr.epoch = time.Now().Add(-time.Second)
 	if allocs := testing.AllocsPerRun(200, func() {
-		snap := tr.peersSnap.Load()
-		if snap == nil || len(*snap) != 1 {
+		snap := tr.dirSnap.Load()
+		if snap == nil || len(snap.peers) != 1 {
 			t.Fatal("missing peer snapshot")
 		}
 	}); allocs != 0 {
-		t.Fatalf("peersSnap load allocs = %v, want 0", allocs)
+		t.Fatalf("dirSnap load allocs = %v, want 0", allocs)
 	}
 }
 

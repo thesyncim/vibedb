@@ -480,7 +480,7 @@ func TestOrdinaryTransportReturnsBuffersOutsideGlobalQueueLock(t *testing.T) {
 	if err := transport.Send(fixture.outbound(0, 1)); err != nil {
 		t.Fatal(err)
 	}
-	peer := transport.byNode[fixture.remote[0].Node]
+	peer := transport.lookupPeer(fixture.remote[0].Node)
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	transport.beforeFrameReturn = func() {
@@ -698,7 +698,7 @@ func TestOrdinaryTransportSingletonBatchUsesReservedRecord(t *testing.T) {
 	if err := transport.Send(fixture.outbound(0, 1)); err != nil {
 		t.Fatal(err)
 	}
-	peer := transport.byNode[fixture.remote[0].Node]
+	peer := transport.lookupPeer(fixture.remote[0].Node)
 	transport.mu.Lock()
 	storage := peer.queue[peer.head].buffer
 	transport.mu.Unlock()
