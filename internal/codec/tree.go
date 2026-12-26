@@ -191,6 +191,9 @@ type TreeEncodeScratch struct {
 	condComp       []byte
 	condModelBuf   []byte
 	condColBuf     []byte
+	condModel      CondModel
+	condCols       [2][]uint32
+	condCards      [2]uint32
 }
 
 // EncodeTreeInto encodes cols into a CRC32C-protected CTR1 frame appended to
@@ -764,10 +767,12 @@ func encodeBestBytes(rows [][]byte, ci, nRows int, prevCards []uint32, sc *TreeE
 				continue
 			}
 			prevColCodes := sc.prevStrCodesFlat[pi*nRows : (pi+1)*nRows]
-			m, err := LearnCondModel([][]uint32{prevColCodes, codes}, []uint32{prevCards[pi], card}, CondLearnOptions{})
-			if err != nil || len(m.Edges) < 2 {
+			sc.condCols[0], sc.condCols[1] = prevColCodes, codes
+			sc.condCards[0], sc.condCards[1] = prevCards[pi], card
+			if err := LearnCondModelInto(&sc.condModel, sc.condCols[:], sc.condCards[:], CondLearnOptions{}); err != nil || len(sc.condModel.Edges) < 2 {
 				continue
 			}
+			m := &sc.condModel
 			edge := m.Edges[1]
 			if edge.ParentCount != 1 {
 				continue

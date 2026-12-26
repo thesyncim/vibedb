@@ -179,12 +179,42 @@ func forDeltaEncodeInto[T ~int64 | ~uint64](dst []byte, vals []T, scratch []uint
 		orAll |= z
 		prev = cur
 	}
-	return finishFORDeltaEncode(dst, base, scratch, orAll)
+	return finishFORDeltaEncode(dst, base, scratch, uint8(bits.Len64(orAll)))
 }
 
-func finishFORDeltaEncode(dst []byte, base uint64, scratch []uint64, orAll uint64) ([]byte, []uint64, uint8, bool) {
+// forDeltaEncodeWithBWInto skips the orAll/bits.Len64 reduction when the caller
+// already computed the exact maximum zigzag delta bit width (e.g. statVec).
+func forDeltaEncodeWithBWInto[T ~int64 | ~uint64](dst []byte, vals []T, scratch []uint64, bw uint8) ([]byte, []uint64, bool) {
+	n := len(vals)
+	if n == 0 {
+		return dst, scratch[:0], true
+	}
+	base := uint64(vals[0])
+	if n == 1 {
+		var hdr [9]byte
+		binary.LittleEndian.PutUint64(hdr[0:8], base)
+		hdr[8] = 0
+		return append(dst, hdr[:]...), scratch[:0], true
+	}
+	deltas := n - 1
+	if cap(scratch) < deltas {
+		scratch = make([]uint64, deltas)
+	} else {
+		scratch = scratch[:deltas]
+	}
+	prev := base
+	for i := range deltas {
+		cur := uint64(vals[i+1])
+		d := int64(cur - prev)
+		scratch[i] = uint64((d << 1) ^ (d >> 63))
+		prev = cur
+	}
+	dst, scratch, _, ok := finishFORDeltaEncode(dst, base, scratch, bw)
+	return dst, scratch, ok
+}
+
+func finishFORDeltaEncode(dst []byte, base uint64, scratch []uint64, bw uint8) ([]byte, []uint64, uint8, bool) {
 	deltas := len(scratch)
-	bw := uint8(bits.Len64(orAll))
 	need, ok := BitpackByteLen(deltas, bw)
 	if !ok {
 		return dst, scratch, 0, false
@@ -770,6 +800,63 @@ func bitpackEncodeU32Scalar(out []byte, vals []uint32, bw uint8) bool {
 
 func bitpackDecodeU32Scalar(dst []uint32, src []byte, bw uint8) {
 	switch bw {
+	case 1:
+		n := len(dst)
+		full := n >> 3
+		for bi := range full {
+			b := src[bi]
+			j := bi << 3
+			d := dst[j : j+8 : j+8]
+			d[0] = uint32(b & 1)
+			d[1] = uint32((b >> 1) & 1)
+			d[2] = uint32((b >> 2) & 1)
+			d[3] = uint32((b >> 3) & 1)
+			d[4] = uint32((b >> 4) & 1)
+			d[5] = uint32((b >> 5) & 1)
+			d[6] = uint32((b >> 6) & 1)
+			d[7] = uint32((b >> 7) & 1)
+		}
+		if rem := n & 7; rem != 0 {
+			b := src[full]
+			j := full << 3
+			for k := range rem {
+				dst[j+k] = uint32((b >> uint(k)) & 1)
+			}
+		}
+		return
+	case 2:
+		n := len(dst)
+		full := n >> 2
+		for bi := range full {
+			b := src[bi]
+			j := bi << 2
+			d := dst[j : j+4 : j+4]
+			d[0] = uint32(b & 3)
+			d[1] = uint32((b >> 2) & 3)
+			d[2] = uint32((b >> 4) & 3)
+			d[3] = uint32((b >> 6) & 3)
+		}
+		if rem := n & 3; rem != 0 {
+			b := src[full]
+			j := full << 2
+			for k := range rem {
+				dst[j+k] = uint32((b >> uint(k*2)) & 3)
+			}
+		}
+		return
+	case 4:
+		n := len(dst)
+		full := n >> 1
+		for bi := range full {
+			b := src[bi]
+			j := bi << 1
+			dst[j] = uint32(b & 0x0f)
+			dst[j+1] = uint32(b >> 4)
+		}
+		if n&1 != 0 {
+			dst[n-1] = uint32(src[full] & 0x0f)
+		}
+		return
 	case 8:
 		for i := range dst {
 			dst[i] = uint32(src[i])

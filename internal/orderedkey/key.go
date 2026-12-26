@@ -286,10 +286,7 @@ func AppendNull(dst []byte, direction Direction) ([]byte, bool) {
 	if direction > Descending {
 		return dst, false
 	}
-	if direction == Descending {
-		return append(dst, ^tagNull), true
-	}
-	return append(dst, tagNull), true
+	return append(dst, tagNull^-byte(direction)), true
 }
 
 // AppendBool appends one prefix-free Boolean component.
@@ -301,10 +298,7 @@ func AppendBool(dst []byte, value bool, direction Direction) ([]byte, bool) {
 	if value {
 		tag = tagTrue
 	}
-	if direction == Descending {
-		tag = ^tag
-	}
-	return append(dst, tag), true
+	return append(dst, tag^-byte(direction)), true
 }
 
 // AppendNumber canonicalizes one validated JSON number into order-preserving
@@ -1002,6 +996,12 @@ slow:
 	return dst, true
 }
 
+func leUint64Str(s string, off int) uint64 {
+	w := s[off : off+8]
+	return uint64(w[0]) | uint64(w[1])<<8 | uint64(w[2])<<16 | uint64(w[3])<<24 |
+		uint64(w[4])<<32 | uint64(w[5])<<40 | uint64(w[6])<<48 | uint64(w[7])<<56
+}
+
 // AppendStringString is identical to AppendString but reads decoded UTF-8 bytes
 // directly from a string without allocating a temporary byte slice.
 func AppendStringString(dst []byte, decoded string, direction Direction) ([]byte, bool) {
@@ -1015,25 +1015,18 @@ func AppendStringString(dst []byte, decoded string, direction Direction) ([]byte
 	}
 	out := dst[start : start+n+3]
 
-	mask := byte(0)
-	mask64 := uint64(0)
-	if direction == Descending {
-		mask = 0xff
-		mask64 = ^uint64(0)
-	}
+	mask := -byte(direction)
+	mask64 := -uint64(direction)
 	out[0] = tagString ^ mask
 	payload := out[1 : 1+n]
 
 	i := 0
 	for ; i+32 <= n; i += 32 {
-		w0 := uint64(decoded[i]) | uint64(decoded[i+1])<<8 | uint64(decoded[i+2])<<16 | uint64(decoded[i+3])<<24 |
-			uint64(decoded[i+4])<<32 | uint64(decoded[i+5])<<40 | uint64(decoded[i+6])<<48 | uint64(decoded[i+7])<<56
-		w1 := uint64(decoded[i+8]) | uint64(decoded[i+9])<<8 | uint64(decoded[i+10])<<16 | uint64(decoded[i+11])<<24 |
-			uint64(decoded[i+12])<<32 | uint64(decoded[i+13])<<40 | uint64(decoded[i+14])<<48 | uint64(decoded[i+15])<<56
-		w2 := uint64(decoded[i+16]) | uint64(decoded[i+17])<<8 | uint64(decoded[i+18])<<16 | uint64(decoded[i+19])<<24 |
-			uint64(decoded[i+20])<<32 | uint64(decoded[i+21])<<40 | uint64(decoded[i+22])<<48 | uint64(decoded[i+23])<<56
-		w3 := uint64(decoded[i+24]) | uint64(decoded[i+25])<<8 | uint64(decoded[i+26])<<16 | uint64(decoded[i+27])<<24 |
-			uint64(decoded[i+28])<<32 | uint64(decoded[i+29])<<40 | uint64(decoded[i+30])<<48 | uint64(decoded[i+31])<<56
+		sw := decoded[i : i+32]
+		w0 := leUint64Str(sw, 0)
+		w1 := leUint64Str(sw, 8)
+		w2 := leUint64Str(sw, 16)
+		w3 := leUint64Str(sw, 24)
 		bad := (w0 | (w0 - 0x0101010101010101)) |
 			(w1 | (w1 - 0x0101010101010101)) |
 			(w2 | (w2 - 0x0101010101010101)) |
@@ -1048,14 +1041,7 @@ func AppendStringString(dst []byte, decoded string, direction Direction) ([]byte
 		binary.LittleEndian.PutUint64(ow[24:32], w3^mask64)
 	}
 	for ; i+8 <= n; i += 8 {
-		w := uint64(decoded[i]) |
-			uint64(decoded[i+1])<<8 |
-			uint64(decoded[i+2])<<16 |
-			uint64(decoded[i+3])<<24 |
-			uint64(decoded[i+4])<<32 |
-			uint64(decoded[i+5])<<40 |
-			uint64(decoded[i+6])<<48 |
-			uint64(decoded[i+7])<<56
+		w := leUint64Str(decoded, i)
 		if (w|(w-0x0101010101010101))&0x8080808080808080 != 0 {
 			goto slow
 		}

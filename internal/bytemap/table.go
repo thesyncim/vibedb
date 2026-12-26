@@ -198,7 +198,7 @@ func arenaCapForHint(hint int) int {
 }
 
 func maxLoad(capacity int) int {
-	return (capacity * loadNum) / loadDen
+	return (capacity >> 3) * loadNum
 }
 
 func (t *Table[V]) init(numGroups, arenaCap int) {
@@ -314,14 +314,14 @@ func hashBytes(b []byte) uint64 {
 }
 
 func leUint64StringAt(s string, off int) uint64 {
-	_ = s[off+7]
-	return uint64(s[off]) | uint64(s[off+1])<<8 | uint64(s[off+2])<<16 | uint64(s[off+3])<<24 |
-		uint64(s[off+4])<<32 | uint64(s[off+5])<<40 | uint64(s[off+6])<<48 | uint64(s[off+7])<<56
+	w := s[off : off+8]
+	return uint64(w[0]) | uint64(w[1])<<8 | uint64(w[2])<<16 | uint64(w[3])<<24 |
+		uint64(w[4])<<32 | uint64(w[5])<<40 | uint64(w[6])<<48 | uint64(w[7])<<56
 }
 
 func leUint32StringAt(s string, off int) uint32 {
-	_ = s[off+3]
-	return uint32(s[off]) | uint32(s[off+1])<<8 | uint32(s[off+2])<<16 | uint32(s[off+3])<<24
+	w := s[off : off+4]
+	return uint32(w[0]) | uint32(w[1])<<8 | uint32(w[2])<<16 | uint32(w[3])<<24
 }
 
 // hashString computes the exact same hash as hashBytes([]byte(s)) with zero
@@ -360,28 +360,28 @@ func hashString(s string) uint64 {
 		s3 := hashSeed3 ^ uint64(n)
 		i := 0
 		for i+64 <= n {
-			_ = s[i+63]
-			s0 = wymix(leUint64StringAt(s, i)^hashSeed0, leUint64StringAt(s, i+8)^s0)
-			s1 = wymix(leUint64StringAt(s, i+16)^hashSeed1, leUint64StringAt(s, i+24)^s1)
-			s2 = wymix(leUint64StringAt(s, i+32)^hashSeed2, leUint64StringAt(s, i+40)^s2)
-			s3 = wymix(leUint64StringAt(s, i+48)^hashSeed3, leUint64StringAt(s, i+56)^s3)
+			p := s[i : i+64]
+			s0 = wymix(leUint64StringAt(p, 0)^hashSeed0, leUint64StringAt(p, 8)^s0)
+			s1 = wymix(leUint64StringAt(p, 16)^hashSeed1, leUint64StringAt(p, 24)^s1)
+			s2 = wymix(leUint64StringAt(p, 32)^hashSeed2, leUint64StringAt(p, 40)^s2)
+			s3 = wymix(leUint64StringAt(p, 48)^hashSeed3, leUint64StringAt(p, 56)^s3)
 			i += 64
 		}
 		rem := n - i
 		if rem > 48 {
-			_ = s[i+47]
-			s0 = wymix(leUint64StringAt(s, i)^hashSeed0, leUint64StringAt(s, i+8)^s0)
-			s1 = wymix(leUint64StringAt(s, i+16)^hashSeed1, leUint64StringAt(s, i+24)^s1)
-			s2 = wymix(leUint64StringAt(s, i+32)^hashSeed2, leUint64StringAt(s, i+40)^s2)
+			p := s[i : i+48]
+			s0 = wymix(leUint64StringAt(p, 0)^hashSeed0, leUint64StringAt(p, 8)^s0)
+			s1 = wymix(leUint64StringAt(p, 16)^hashSeed1, leUint64StringAt(p, 24)^s1)
+			s2 = wymix(leUint64StringAt(p, 32)^hashSeed2, leUint64StringAt(p, 40)^s2)
 			s3 = wymix(leUint64StringAt(s, n-16)^hashSeed3, leUint64StringAt(s, n-8)^s3)
 		} else if rem > 32 {
-			_ = s[i+31]
-			s0 = wymix(leUint64StringAt(s, i)^hashSeed0, leUint64StringAt(s, i+8)^s0)
-			s1 = wymix(leUint64StringAt(s, i+16)^hashSeed1, leUint64StringAt(s, i+24)^s1)
+			p := s[i : i+32]
+			s0 = wymix(leUint64StringAt(p, 0)^hashSeed0, leUint64StringAt(p, 8)^s0)
+			s1 = wymix(leUint64StringAt(p, 16)^hashSeed1, leUint64StringAt(p, 24)^s1)
 			s2 = wymix(leUint64StringAt(s, n-16)^hashSeed2, leUint64StringAt(s, n-8)^s2)
 		} else if rem > 16 {
-			_ = s[i+15]
-			s0 = wymix(leUint64StringAt(s, i)^hashSeed0, leUint64StringAt(s, i+8)^s0)
+			p := s[i : i+16]
+			s0 = wymix(leUint64StringAt(p, 0)^hashSeed0, leUint64StringAt(p, 8)^s0)
 			s1 = wymix(leUint64StringAt(s, n-16)^hashSeed1, leUint64StringAt(s, n-8)^s1)
 		} else if rem > 0 {
 			s0 = wymix(leUint64StringAt(s, n-16)^hashSeed0, leUint64StringAt(s, n-8)^s0)
@@ -544,17 +544,55 @@ func (t *Table[V]) Put(key []byte, val V) (prev V, replaced bool) {
 	}
 	h := hashBytes(key)
 	tag := h2Tag(h)
-	gIdx := h & t.groupMask
-	step := uint64(0)
-	insertGroup := -1
-	insertShift := uint(0)
-	insertFromEmpty := false
+	groups := t.groups
+	mask := t.groupMask
+	gIdx := h & mask
 	arena := t.arena
 	klen := len(key)
 
+	// Home-group fast path: handles updates and single-group inserts without
+	// probe-state tracking.
+	grp := &groups[gIdx]
+	g := grp.ctrl
+	for m := matchH2(g, tag); m != 0; m &= m - 1 {
+		e := &grp.entries[bits.TrailingZeros64(m)>>3]
+		if int(e.len) == klen && eqArenaBytes(arena, e.off, e.len, key) {
+			prev = e.val
+			e.val = val
+			return prev, true
+		}
+	}
+	if matchEmpty(g) != 0 {
+		avail := matchEmptyOrDeleted(g)
+		shift := uint(bits.TrailingZeros64(avail)) &^ 7
+		fromEmpty := uint8(g>>shift) == ctrlEmpty
+		if fromEmpty && t.growthLeft == 0 {
+			t.growOrCompact()
+			return t.insertUnique(h, tag, key, val), false
+		}
+		off, kLen := t.appendKey(key)
+		setCtrlShift(&grp.ctrl, shift, tag)
+		grp.entries[shift>>3] = entry[V]{off: off, len: kLen, val: val}
+		t.len++
+		if fromEmpty {
+			t.growthLeft--
+		}
+		return prev, false
+	}
+
+	insertGroup := -1
+	insertShift := uint(0)
+	insertFromEmpty := false
+	if avail := matchEmptyOrDeleted(g); avail != 0 {
+		insertGroup = int(gIdx)
+		insertShift = uint(bits.TrailingZeros64(avail)) &^ 7
+		insertFromEmpty = false
+	}
+	step := uint64(1)
 	for {
-		grp := &t.groups[gIdx]
-		g := grp.ctrl
+		gIdx = (gIdx + step) & mask
+		grp = &groups[gIdx]
+		g = grp.ctrl
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
@@ -577,7 +615,6 @@ func (t *Table[V]) Put(key []byte, val V) (prev V, replaced bool) {
 			break
 		}
 		step++
-		gIdx = (gIdx + step) & t.groupMask
 	}
 
 	if (insertFromEmpty && t.growthLeft == 0) || insertGroup < 0 {
@@ -586,7 +623,7 @@ func (t *Table[V]) Put(key []byte, val V) (prev V, replaced bool) {
 	}
 
 	off, kLen := t.appendKey(key)
-	grp := &t.groups[insertGroup]
+	grp = &groups[insertGroup]
 	setCtrlShift(&grp.ctrl, insertShift, tag)
 	grp.entries[insertShift>>3] = entry[V]{
 		off: off,
@@ -698,17 +735,55 @@ func (t *Table[V]) PutString(key string, val V) (prev V, replaced bool) {
 	}
 	h := hashString(key)
 	tag := h2Tag(h)
-	gIdx := h & t.groupMask
-	step := uint64(0)
-	insertGroup := -1
-	insertShift := uint(0)
-	insertFromEmpty := false
+	groups := t.groups
+	mask := t.groupMask
+	gIdx := h & mask
 	arena := t.arena
 	klen := len(key)
 
+	// Home-group fast path: handles updates and single-group inserts without
+	// probe-state tracking.
+	grp := &groups[gIdx]
+	g := grp.ctrl
+	for m := matchH2(g, tag); m != 0; m &= m - 1 {
+		e := &grp.entries[bits.TrailingZeros64(m)>>3]
+		if int(e.len) == klen && eqArenaString(arena, e.off, e.len, key) {
+			prev = e.val
+			e.val = val
+			return prev, true
+		}
+	}
+	if matchEmpty(g) != 0 {
+		avail := matchEmptyOrDeleted(g)
+		shift := uint(bits.TrailingZeros64(avail)) &^ 7
+		fromEmpty := uint8(g>>shift) == ctrlEmpty
+		if fromEmpty && t.growthLeft == 0 {
+			t.growOrCompact()
+			return t.insertUniqueString(h, tag, key, val), false
+		}
+		off, kLen := t.appendKeyString(key)
+		setCtrlShift(&grp.ctrl, shift, tag)
+		grp.entries[shift>>3] = entry[V]{off: off, len: kLen, val: val}
+		t.len++
+		if fromEmpty {
+			t.growthLeft--
+		}
+		return prev, false
+	}
+
+	insertGroup := -1
+	insertShift := uint(0)
+	insertFromEmpty := false
+	if avail := matchEmptyOrDeleted(g); avail != 0 {
+		insertGroup = int(gIdx)
+		insertShift = uint(bits.TrailingZeros64(avail)) &^ 7
+		insertFromEmpty = false
+	}
+	step := uint64(1)
 	for {
-		grp := &t.groups[gIdx]
-		g := grp.ctrl
+		gIdx = (gIdx + step) & mask
+		grp = &groups[gIdx]
+		g = grp.ctrl
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
@@ -731,7 +806,6 @@ func (t *Table[V]) PutString(key string, val V) (prev V, replaced bool) {
 			break
 		}
 		step++
-		gIdx = (gIdx + step) & t.groupMask
 	}
 
 	if (insertFromEmpty && t.growthLeft == 0) || insertGroup < 0 {
@@ -740,7 +814,7 @@ func (t *Table[V]) PutString(key string, val V) (prev V, replaced bool) {
 	}
 
 	off, kLen := t.appendKeyString(key)
-	grp := &t.groups[insertGroup]
+	grp = &groups[insertGroup]
 	setCtrlShift(&grp.ctrl, insertShift, tag)
 	grp.entries[insertShift>>3] = entry[V]{
 		off: off,
@@ -904,13 +978,14 @@ func (t *Table[V]) Get(key []byte) (val V, ok bool) {
 	}
 	h := hashBytes(key)
 	tag := h2Tag(h)
+	groups := t.groups
 	mask := t.groupMask
 	gIdx := h & mask
 	arena := t.arena
 	klen := len(key)
 	step := uint64(0)
 	for {
-		grp := &t.groups[gIdx]
+		grp := &groups[gIdx]
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
@@ -963,13 +1038,14 @@ func (t *Table[V]) Has(key []byte) bool {
 	}
 	h := hashBytes(key)
 	tag := h2Tag(h)
+	groups := t.groups
 	mask := t.groupMask
 	gIdx := h & mask
 	arena := t.arena
 	klen := len(key)
 	step := uint64(0)
 	for {
-		grp := &t.groups[gIdx]
+		grp := &groups[gIdx]
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
@@ -1043,13 +1119,14 @@ func (t *Table[V]) GetString(key string) (val V, ok bool) {
 	}
 	h := hashString(key)
 	tag := h2Tag(h)
+	groups := t.groups
 	mask := t.groupMask
 	gIdx := h & mask
 	arena := t.arena
 	klen := len(key)
 	step := uint64(0)
 	for {
-		grp := &t.groups[gIdx]
+		grp := &groups[gIdx]
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
@@ -1104,13 +1181,14 @@ func (t *Table[V]) HasString(key string) bool {
 	}
 	h := hashString(key)
 	tag := h2Tag(h)
+	groups := t.groups
 	mask := t.groupMask
 	gIdx := h & mask
 	arena := t.arena
 	klen := len(key)
 	step := uint64(0)
 	for {
-		grp := &t.groups[gIdx]
+		grp := &groups[gIdx]
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]

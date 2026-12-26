@@ -22,6 +22,15 @@ var DigitPairs = [200]byte{
 	'9', '0', '9', '1', '9', '2', '9', '3', '9', '4', '9', '5', '9', '6', '9', '7', '9', '8', '9', '9',
 }
 
+// digitPairsU16 packs ASCII digit pairs "00".."99" as little-endian uint16s
+// for single-store two-digit formatting.
+var digitPairsU16 = func() (out [100]uint16) {
+	for i := range 100 {
+		out[i] = uint16('0'+i/10) | uint16('0'+i%10)<<8
+	}
+	return out
+}()
+
 var pow10 = [23]float64{
 	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
 	1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
@@ -34,14 +43,14 @@ const (
 )
 
 // AppendUint64 appends the base-10 ASCII representation of v to dst with zero
-// heap allocations, processing 4 digits per division via DigitPairs.
+// heap allocations, processing 4 digits per division via digitPairsU16.
 func AppendUint64(dst []byte, v uint64) []byte {
 	if v < 10 {
 		return append(dst, byte('0'+v))
 	}
 	if v < 100 {
-		p := v * 2
-		return append(dst, DigitPairs[p], DigitPairs[p+1])
+		d := digitPairsU16[v]
+		return append(dst, byte(d), byte(d>>8))
 	}
 	var buf [20]byte
 	i := len(buf)
@@ -52,30 +61,22 @@ func AppendUint64(dst []byte, v uint64) []byte {
 		hi := (r * 5243) >> 19
 		lo := r - hi*100
 		i -= 4
-		pHi := hi * 2
-		pLo := lo * 2
-		buf[i] = DigitPairs[pHi]
-		buf[i+1] = DigitPairs[pHi+1]
-		buf[i+2] = DigitPairs[pLo]
-		buf[i+3] = DigitPairs[pLo+1]
+		binary.LittleEndian.PutUint16(buf[i:], digitPairsU16[hi])
+		binary.LittleEndian.PutUint16(buf[i+2:], digitPairsU16[lo])
 		v = q
 	}
 	if v >= 100 {
 		q := (v * 5243) >> 19
-		p := (v - q*100) * 2
 		i -= 2
-		buf[i] = DigitPairs[p]
-		buf[i+1] = DigitPairs[p+1]
+		binary.LittleEndian.PutUint16(buf[i:], digitPairsU16[v-q*100])
 		v = q
 	}
 	if v < 10 {
 		i--
 		buf[i] = byte('0' + v)
 	} else {
-		p := v * 2
 		i -= 2
-		buf[i] = DigitPairs[p]
-		buf[i+1] = DigitPairs[p+1]
+		binary.LittleEndian.PutUint16(buf[i:], digitPairsU16[v])
 	}
 	return append(dst, buf[i:]...)
 }
@@ -287,24 +288,13 @@ func ParseFloat64Fast(raw []byte) (float64, bool) {
 }
 
 // FastDaysFromCivil returns the number of days since 1970-01-01 using Howard
-// Hinnant's civil-to-days algorithm.
+// Hinnant's civil-to-days algorithm in branchless form.
 func FastDaysFromCivil(y, m, d int) int32 {
-	yy := int64(y)
-	if m <= 2 {
-		yy--
-	}
-	era := yy
-	if era < 0 {
-		era -= 399
-	}
-	era /= 400
+	b := int64(m-3) >> 63 // -1 for Jan/Feb, 0 otherwise
+	yy := int64(y) + b
+	era := (yy - ((yy >> 63) & 399)) / 400
 	yoe := yy - era*400
-	mm := int64(m)
-	if mm > 2 {
-		mm -= 3
-	} else {
-		mm += 9
-	}
+	mm := int64(m) - 3 - (b & -12) // +9 for Jan/Feb, -3 otherwise
 	doy := (153*mm+2)/5 + int64(d) - 1
 	doe := yoe*365 + yoe/4 - yoe/100 + doy
 	return int32(era*146097 + doe - 719468)

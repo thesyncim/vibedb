@@ -138,17 +138,19 @@ func SelectOptimalBitWidth(rankHist []uint32, n int, cardY uint32) (bestB uint8,
 }
 
 type condLearnScratch struct {
-	margEnt   []float64
-	margOrder [][]uint32
-	counts    []uint32
-	used      []bool
-	ctxCounts []uint32
-	tbl       []uint32
-	arena     []uint32
-	rankOff   []uint32
-	inv       []uint32
-	rankHist  []uint32
-	sortTmp   []uint32
+	margEnt     []float64
+	margOrder   [][]uint32
+	counts      []uint32
+	used        []bool
+	ctxCounts   []uint32
+	tbl         []uint32
+	arena       []uint32
+	rankOff     []uint32
+	bestArena   []uint32
+	bestRankOff []uint32
+	inv         []uint32
+	rankHist    []uint32
+	sortTmp     []uint32
 }
 
 var condLearnPool = sync.Pool{
@@ -164,11 +166,15 @@ func growU32Zero(s []uint32, n int) []uint32 {
 	return out
 }
 
-func cloneU32Slice(src []uint32) []uint32 {
+func copyU32Into(dst, src []uint32) []uint32 {
 	if len(src) == 0 {
-		return nil
+		return dst[:0]
 	}
-	dst := make([]uint32, len(src))
+	if cap(dst) < len(src) {
+		dst = make([]uint32, len(src))
+	} else {
+		dst = dst[:len(src)]
+	}
 	copy(dst, src)
 	return dst
 }
@@ -176,14 +182,28 @@ func cloneU32Slice(src []uint32) []uint32 {
 // LearnCondModel learns a table-level MDL Bayes-net DAG over dictionary-coded
 // columns. All columns must have identical row length n.
 func LearnCondModel(cols [][]uint32, cards []uint32, opts CondLearnOptions) (*CondModel, error) {
+	model := &CondModel{}
+	if err := LearnCondModelInto(model, cols, cards, opts); err != nil {
+		return nil, err
+	}
+	return model, nil
+}
+
+// LearnCondModelInto learns a table-level MDL Bayes-net DAG into dst, reusing
+// dst.Edges, dst.Depth, and edge RankOff/Arena backing arrays so warm calls
+// allocate zero heap bytes. All columns must have identical row length n.
+func LearnCondModelInto(dst *CondModel, cols [][]uint32, cards []uint32, opts CondLearnOptions) error {
+	if dst == nil {
+		return ErrCondInvalid
+	}
 	mCols := len(cols)
 	if mCols == 0 || mCols > cmdlMaxCols || len(cards) != mCols {
-		return nil, ErrCondInvalid
+		return ErrCondInvalid
 	}
 	n := len(cols[0])
 	for c := range mCols {
 		if len(cols[c]) != n {
-			return nil, ErrCondInvalid
+			return ErrCondInvalid
 		}
 		if cards[c] == 0 {
 			var mx uint32
@@ -198,19 +218,30 @@ func LearnCondModel(cols [][]uint32, cards []uint32, opts CondLearnOptions) (*Co
 		}
 	}
 	opts = opts.normalized(mCols)
-	model := &CondModel{
-		Epoch: opts.Epoch,
-		Cols:  uint32(mCols),
-		Edges: make([]CondEdge, mCols),
-		Depth: make([]uint8, mCols),
+	if cap(dst.Edges) < mCols {
+		dst.Edges = make([]CondEdge, mCols)
+	} else {
+		dst.Edges = dst.Edges[:mCols]
 	}
-	// Initialize every column as marginal.
+	if cap(dst.Depth) < mCols {
+		dst.Depth = make([]uint8, mCols)
+	} else {
+		dst.Depth = dst.Depth[:mCols]
+		clear(dst.Depth)
+	}
+	dst.Epoch = opts.Epoch
+	dst.Cols = uint32(mCols)
+	model := dst
+
+	// Initialize every column as marginal while retaining nested slice capacity.
 	for c := range mCols {
 		cardY := cards[c]
 		var bw uint8
 		if cardY > 1 {
 			bw = uint8(bits.Len32(cardY - 1))
 		}
+		rankOff := model.Edges[c].RankOff[:0]
+		arena := model.Edges[c].Arena[:0]
 		model.Edges[c] = CondEdge{
 			Child:      uint32(c),
 			Parent0:    cmdlNoParent,
@@ -218,10 +249,12 @@ func LearnCondModel(cols [][]uint32, cards []uint32, opts CondLearnOptions) (*Co
 			ChildCard:  cardY,
 			BitWidth:   bw,
 			MinSupport: uint32(opts.MinSupport),
+			RankOff:    rankOff,
+			Arena:      arena,
 		}
 	}
 	if n == 0 {
-		return model, nil
+		return nil
 	}
 
 	sc := condLearnPool.Get().(*condLearnScratch)
@@ -290,8 +323,10 @@ func LearnCondModel(cols [][]uint32, cards []uint32, opts CondLearnOptions) (*Co
 					(!(bestEdge.BitWidth == 0 && cand.BitWidth > 0 && bestGain >= gain*0.98) && gain > bestGain)) {
 					bestGain = gain
 					bestChild = child
-					cand.RankOff = cloneU32Slice(cand.RankOff)
-					cand.Arena = cloneU32Slice(cand.Arena)
+					sc.bestRankOff = copyU32Into(sc.bestRankOff, cand.RankOff)
+					sc.bestArena = copyU32Into(sc.bestArena, cand.Arena)
+					cand.RankOff = nil
+					cand.Arena = nil
 					bestEdge = cand
 				}
 			}
@@ -316,8 +351,10 @@ func LearnCondModel(cols [][]uint32, cards []uint32, opts CondLearnOptions) (*Co
 						if gain > bestGain {
 							bestGain = gain
 							bestChild = child
-							cand.RankOff = cloneU32Slice(cand.RankOff)
-							cand.Arena = cloneU32Slice(cand.Arena)
+							sc.bestRankOff = copyU32Into(sc.bestRankOff, cand.RankOff)
+							sc.bestArena = copyU32Into(sc.bestArena, cand.Arena)
+							cand.RankOff = nil
+							cand.Arena = nil
 							bestEdge = cand
 						}
 					}
@@ -328,10 +365,12 @@ func LearnCondModel(cols [][]uint32, cards []uint32, opts CondLearnOptions) (*Co
 			break
 		}
 		used[bestChild] = true
+		bestEdge.RankOff = copyU32Into(model.Edges[bestChild].RankOff, sc.bestRankOff)
+		bestEdge.Arena = copyU32Into(model.Edges[bestChild].Arena, sc.bestArena)
 		model.Edges[bestChild] = bestEdge
 		recomputeDepths(model)
 	}
-	return model, nil
+	return nil
 }
 
 func evalCandidateEdge(
