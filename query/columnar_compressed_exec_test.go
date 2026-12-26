@@ -387,7 +387,7 @@ func TestCompressedExecEndToEndBenchmarkReport(t *testing.T) {
 		totalDiskBytes uint64
 		partTables     []*durable.Table
 		partFiles      []*os.File
-		partSnaps      []durable.Snapshot
+		partSnaps      []*durable.Snapshot
 	)
 	for bi := 0; bi < numBlocks; bi++ {
 		p := filepath.Join(dir, fmt.Sprintf("part_%d.vjc", bi))
@@ -404,8 +404,8 @@ func TestCompressedExecEndToEndBenchmarkReport(t *testing.T) {
 		if err := tbl.PutColumnarWideBatch(ks, wb, nil, []int{3, 4}); err != nil {
 			t.Fatalf("part %d PutColumnarWideBatch: %v", bi, err)
 		}
-		var snap durable.Snapshot
-		if err := tbl.SnapshotInto(&snap); err != nil {
+		snap := new(durable.Snapshot)
+		if err := tbl.SnapshotInto(snap); err != nil {
 			t.Fatalf("part %d SnapshotInto: %v", bi, err)
 		}
 		defer snap.Close()
@@ -469,14 +469,14 @@ func TestCompressedExecEndToEndBenchmarkReport(t *testing.T) {
 	var likeMatches uint64
 	// Warm once.
 	for i := range partSnaps {
-		_, _ = ScanCompressedFiltered(&partSnaps[i], likePreds, []int{4}, &sc, nil)
+		_, _ = ScanCompressedFiltered(partSnaps[i], likePreds, []int{4}, &sc, nil)
 	}
 	const iters = 20
 	t0 := time.Now()
 	for it := 0; it < iters; it++ {
 		totalSkipped, totalBlocks, likeMatches = 0, 0, 0
 		for i := range partSnaps {
-			st, err := ScanCompressedFiltered(&partSnaps[i], likePreds, []int{4}, &sc, func(b *columnbatch.Batch, sel []uint32) error {
+			st, err := ScanCompressedFiltered(partSnaps[i], likePreds, []int{4}, &sc, func(b *columnbatch.Batch, sel []uint32) error {
 				likeMatches += uint64(len(sel))
 				return nil
 			})
@@ -495,7 +495,7 @@ func TestCompressedExecEndToEndBenchmarkReport(t *testing.T) {
 	for it := 0; it < iters; it++ {
 		joinMatches = 0
 		for i := range partSnaps {
-			m, _, err := CompressedDictHashJoin(&dimSnap, 0, &partSnaps[i], 3, columnbatch.JoinInner, nil, &sc)
+			m, _, err := CompressedDictHashJoin(&dimSnap, 0, partSnaps[i], 3, columnbatch.JoinInner, nil, &sc)
 			if err != nil {
 				t.Fatalf("join bench: %v", err)
 			}
@@ -510,7 +510,7 @@ func TestCompressedExecEndToEndBenchmarkReport(t *testing.T) {
 	for it := 0; it < iters; it++ {
 		for i := range partSnaps {
 			var err error
-			bktBuf, _, err = CompressedTimeBucketAgg(&partSnaps[i], 0, 60_000, nil, &sc, bktBuf)
+			bktBuf, _, err = CompressedTimeBucketAgg(partSnaps[i], 0, 60_000, nil, &sc, bktBuf)
 			if err != nil {
 				t.Fatalf("agg bench: %v", err)
 			}
