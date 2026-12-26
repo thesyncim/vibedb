@@ -48,23 +48,41 @@ func (s *session) parkStatement(stmt *prepared) {
 	s.statementBytes += stmt.retainedBytes
 }
 
-// unparkStatement makes the parked statement for a Parse the unnamed one.
-func (s *session) unparkStatement(query string, same func(*prepared) bool) bool {
-	for i, stmt := range s.parked {
-		if stmt.sql != query || !same(stmt) {
-			continue
-		}
-		s.parked = append(s.parked[:i], s.parked[i+1:]...)
-		s.statementBytes -= stmt.retainedBytes
-		if !stmt.reusableFor(s, query) {
-			stmt.release()
-			_ = s.syncConnMem()
+func wireParamTypesEqual(oids []int32, types []byte) bool {
+	if len(types) != 2+4*len(oids) {
+		return false
+	}
+	for i, oid := range oids {
+		if int32(binary.BigEndian.Uint32(types[2+4*i:])) != oid {
 			return false
 		}
-		s.replaceUnnamed(stmt)
-		s.statementBytes += stmt.retainedBytes
+	}
+	return true
+}
+
+// unparkStatementAt promotes s.parked[i] to the unnamed statement if still reusable.
+func (s *session) unparkStatementAt(i int, query string) bool {
+	stmt := s.parked[i]
+	s.parked = append(s.parked[:i], s.parked[i+1:]...)
+	s.statementBytes -= stmt.retainedBytes
+	if !stmt.reusableFor(s, query) {
+		stmt.release()
 		_ = s.syncConnMem()
-		return true
+		return false
+	}
+	s.replaceUnnamed(stmt)
+	s.statementBytes += stmt.retainedBytes
+	_ = s.syncConnMem()
+	return true
+}
+
+// unparkStatementWire makes the parked statement matching query and encoded wire
+// parameter types the unnamed one without allocating a predicate closure.
+func (s *session) unparkStatementWire(query string, types []byte) bool {
+	for i, stmt := range s.parked {
+		if stmt.sql == query && wireParamTypesEqual(stmt.paramOIDs, types) {
+			return s.unparkStatementAt(i, query)
+		}
 	}
 	return false
 }
@@ -125,30 +143,25 @@ func (s *session) parseAgain(data []byte) int {
 	if len(types) < 2 || len(types) != 2+4*int(binary.BigEndian.Uint16(types)) {
 		return 0
 	}
-	same := func(stmt *prepared) bool {
-		if len(types) != 2+4*len(stmt.paramOIDs) {
-			return false
-		}
-		for i, oid := range stmt.paramOIDs {
-			if int32(binary.BigEndian.Uint32(types[2+4*i:])) != oid {
-				return false
-			}
-		}
-		return true
-	}
-	if old := s.unnamedStmt; old != nil && same(old) && old.reusableFor(s, query) {
+	if old := s.unnamedStmt; old != nil && wireParamTypesEqual(old.paramOIDs, types) && old.reusableFor(s, query) {
 		s.closePortalsOf(old)
 		return 1 + size
 	}
-	if !s.unparkStatement(query, same) {
+	if !s.unparkStatementWire(query, types) {
 		return 0
 	}
 	return 1 + size
 }
 
-// unparkFor is unparkStatement for a decoded Parse message.
+// unparkFor promotes a parked statement matching a decoded Parse message.
 func (s *session) unparkFor(m *frontendMessage) bool {
-	return len(s.parked) != 0 && s.unparkStatement(m.query, func(stmt *prepared) bool {
-		return slices.Equal(stmt.paramOIDs, m.paramOIDs)
-	})
+	if len(s.parked) == 0 {
+		return false
+	}
+	for i, stmt := range s.parked {
+		if stmt.sql == m.query && slices.Equal(stmt.paramOIDs, m.paramOIDs) {
+			return s.unparkStatementAt(i, m.query)
+		}
+	}
+	return false
 }

@@ -128,6 +128,22 @@ func (r *reactorRing) PeekContiguous() []byte {
 	return r.buf[first : first+contig]
 }
 
+// PeekPair returns one or two contiguous unread slices covering all buffered
+// bytes without copying. When the ring wraps across the end of buf, second is
+// non-empty so callers can flush both segments in a single unix.Writev syscall.
+func (r *reactorRing) PeekPair() (first, second []byte) {
+	n := r.Len()
+	if n == 0 {
+		return nil, nil
+	}
+	start := r.head & r.mask
+	contig := len(r.buf) - start
+	if contig >= n {
+		return r.buf[start : start+n], nil
+	}
+	return r.buf[start:], r.buf[:n-contig]
+}
+
 // Discard advances head by n bytes (clamped to Len()).
 func (r *reactorRing) Discard(n int) {
 	if n <= 0 {

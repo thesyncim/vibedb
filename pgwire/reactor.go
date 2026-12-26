@@ -265,6 +265,7 @@ type reactorShard struct {
 	timedConns int
 	rxBuf      []byte
 	txBuf      []byte
+	waiting    atomic.Bool
 }
 
 func (sh *reactorShard) ensureRxBuf() []byte {
@@ -429,7 +430,9 @@ func (sh *reactorShard) closeAllConns() {
 
 func (sh *reactorShard) enqueue(rc *reactorConn) {
 	sh.addCh <- rc
-	sh.poller.wake()
+	if sh.waiting.Load() {
+		sh.poller.wake()
+	}
 }
 
 // requeue hands a worker's connection back to the shard. Holding p.mu across
@@ -673,7 +676,13 @@ func (sh *reactorShard) run() {
 		var n int
 		var err error
 		timeoutMS := sh.nextTimeoutMS()
+		sh.waiting.Store(true)
+		if len(sh.addCh) > 0 || sh.pool.closed.Load() {
+			sh.waiting.Store(false)
+			continue
+		}
 		n, err = sh.poller.wait(timeoutMS)
+		sh.waiting.Store(false)
 		if err != nil {
 			sh.closeAllConns()
 			return
@@ -718,13 +727,23 @@ func (sh *reactorShard) handleWrite(rc *reactorConn) {
 		return
 	}
 	for !rc.txRing.IsEmpty() {
-		chunk := rc.txRing.PeekContiguous()
-		wn, werr := unix.Write(rc.fd, chunk)
+		first, second := rc.txRing.PeekPair()
+		var wn int
+		var werr error
+		var total int
+		if len(second) == 0 {
+			total = len(first)
+			wn, werr = unix.Write(rc.fd, first)
+		} else {
+			total = len(first) + len(second)
+			iovs := [2][]byte{first, second}
+			wn, werr = unix.Writev(rc.fd, iovs[:])
+		}
 		if wn > 0 {
 			rc.txRing.Discard(wn)
 		}
 		if werr == nil {
-			if wn < len(chunk) {
+			if wn < total {
 				// Already persistently armed for write.
 				return
 			}

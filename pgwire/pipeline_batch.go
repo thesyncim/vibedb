@@ -521,6 +521,9 @@ func readPipelineCString(in []byte, pos, end, maxBytes int) (off, length uint32,
 	if pos >= end {
 		return 0, 0, 0, ErrPipelineProtocol
 	}
+	if in[pos] == 0 {
+		return uint32(pos), 0, pos + 1, nil
+	}
 	nul := bytes.IndexByte(in[pos:end], 0)
 	if nul < 0 {
 		return 0, 0, 0, ErrPipelineProtocol
@@ -541,13 +544,18 @@ func parsePipelineFormats(in []byte, pos, end, maxCount int, dst []int16) ([]int
 		return dst, 0, 0, 0, ErrPipelineProtocol
 	}
 	start := uint32(len(dst))
-	for range count {
-		code := int16(binary.BigEndian.Uint16(in[pos : pos+2]))
-		pos += 2
-		if code != formatText && code != formatBinary {
-			return dst, 0, 0, 0, ErrPipelineProtocol
+	if count > 0 {
+		if cap(dst)-len(dst) < count {
+			dst = slices.Grow(dst, count)
 		}
-		dst = append(dst, code)
+		for range count {
+			code := int16(binary.BigEndian.Uint16(in[pos : pos+2]))
+			pos += 2
+			if code != formatText && code != formatBinary {
+				return dst, 0, 0, 0, ErrPipelineProtocol
+			}
+			dst = append(dst, code)
+		}
 	}
 	return dst, start, uint32(count), pos, nil
 }
@@ -576,6 +584,9 @@ func parsePipelineBind(in []byte, pos, end int, op *pipelineOp, sc *PipelineBatc
 	}
 	op.pStart = uint32(len(sc.paramSpans))
 	op.pLen = uint32(nParams)
+	if nParams > 0 && cap(sc.paramSpans)-len(sc.paramSpans) < nParams {
+		sc.paramSpans = slices.Grow(sc.paramSpans, nParams)
+	}
 	for range nParams {
 		if end-pos < 4 {
 			return ErrPipelineProtocol
@@ -698,7 +709,11 @@ func AppendPipelineTextDataRow(dst []byte, values [][]byte) []byte {
 		bodyLen += 4 + len(values[i])
 	}
 	start := len(dst)
-	dst = slices.Grow(dst, 1+bodyLen)[:start+1+bodyLen]
+	need := 1 + bodyLen
+	if cap(dst)-start < need {
+		dst = slices.Grow(dst, need)
+	}
+	dst = dst[:start+need]
 	dst[start] = msgDataRow
 	binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(bodyLen))
 	binary.BigEndian.PutUint16(dst[start+5:start+7], uint16(ncols))
@@ -725,7 +740,11 @@ func AppendPipelineBinaryDataRows(dst []byte, cols []BlitColumn, nRows int) ([]b
 func appendPipelineCommandComplete(dst []byte, tag string) []byte {
 	bodyLen := 4 + len(tag) + 1
 	start := len(dst)
-	dst = slices.Grow(dst, 1+bodyLen)[:start+1+bodyLen]
+	need := 1 + bodyLen
+	if cap(dst)-start < need {
+		dst = slices.Grow(dst, need)
+	}
+	dst = dst[:start+need]
 	dst[start] = msgCommandComplete
 	binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(bodyLen))
 	n := copy(dst[start+5:], tag)

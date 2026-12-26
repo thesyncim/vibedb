@@ -152,7 +152,9 @@ func (e *VectoredRowBatchEncoder) EncodeBatchFormats(
 	// Pre-format every VectoredDict column ONCE per batch and compute the
 	// worst-case fixed/dict row byte budget for single-check reservation.
 	maxFixedRow := 7 + numCols*4 // 'D' + len32 + colCount16 + null headers
-	hasVarBytes := false
+	var varBytesStack [8]int
+	varBytesCols := varBytesStack[:0]
+	varBytesOverflow := false
 	var isBinStack [32]bool
 	var isBin []bool
 	if numCols <= len(isBinStack) {
@@ -190,7 +192,11 @@ func (e *VectoredRowBatchEncoder) EncodeBatchFormats(
 		case VectoredBool:
 			maxFixedRow += 1
 		case VectoredBytes:
-			hasVarBytes = true
+			if len(varBytesCols) < len(varBytesStack) {
+				varBytesCols = append(varBytesCols, c)
+			} else {
+				varBytesOverflow = true
+			}
 		case VectoredDict:
 			pd := &e.preDict[c]
 			pd.reset()
@@ -211,120 +217,149 @@ func (e *VectoredRowBatchEncoder) EncodeBatchFormats(
 		}
 	}
 
+	hasVarBytes := len(varBytesCols) > 0 || varBytesOverflow
 	frame := e.frame
-	var colCountBuf [2]byte
-	binary.BigEndian.PutUint16(colCountBuf[:], uint16(numCols))
+	pos := len(frame)
+	buf := frame[:cap(frame)]
+	colCountHi, colCountLo := byte(numCols>>8), byte(numCols)
 
 	for r := range rows {
-		if len(frame) >= VectoredRowFrameTarget {
-			if err := flush(frame); err != nil {
-				e.frame = frame[:0]
+		if pos >= VectoredRowFrameTarget {
+			if err := flush(buf[:pos]); err != nil {
+				e.frame = buf[:0]
 				return err
 			}
 			e.framesFlushed++
-			frame = frame[:0]
+			pos = 0
 		}
 		need := maxFixedRow
 		if hasVarBytes {
-			for c := range numCols {
-				col := &cols[c]
-				if col.Kind == VectoredBytes && !vectoredIsNull(col.Nulls, r) {
-					need += int(col.Offsets[r+1] - col.Offsets[r])
+			wBit := uint64(1) << (uint(r) & 63)
+			wIdx := r >> 6
+			if !varBytesOverflow {
+				for _, c := range varBytesCols {
+					col := &cols[c]
+					if col.Nulls == nil || (col.Nulls[wIdx]&wBit) == 0 {
+						s0, s1 := col.Offsets[r], col.Offsets[r+1]
+						if s1 < s0 || int(s1) > len(col.Data) {
+							e.frame = buf[:0]
+							return ErrVectoredBatchInvalid
+						}
+						need += int(s1 - s0)
+					}
+				}
+			} else {
+				for c := range numCols {
+					col := &cols[c]
+					if col.Kind == VectoredBytes && (col.Nulls == nil || (col.Nulls[wIdx]&wBit) == 0) {
+						s0, s1 := col.Offsets[r], col.Offsets[r+1]
+						if s1 < s0 || int(s1) > len(col.Data) {
+							e.frame = buf[:0]
+							return ErrVectoredBatchInvalid
+						}
+						need += int(s1 - s0)
+					}
 				}
 			}
 		}
-		if cap(frame)-len(frame) < need {
+		if len(buf)-pos < need {
 			grow := max(need, VectoredRowFrameTarget)
-			grown := make([]byte, len(frame), len(frame)+grow)
-			copy(grown, frame)
-			frame = grown
+			grown := make([]byte, pos, pos+grow)
+			copy(grown, buf[:pos])
+			buf = grown[:cap(grown)]
 		}
 
-		msgStart := len(frame)
-		frame = append(frame, msgDataRow, 0, 0, 0, 0, colCountBuf[0], colCountBuf[1])
+		msgStart := pos
+		buf[pos] = msgDataRow
+		buf[pos+5] = colCountHi
+		buf[pos+6] = colCountLo
+		pos += 7
 		wBit := uint64(1) << (uint(r) & 63)
 		wIdx := r >> 6
 
 		for c := range numCols {
 			col := &cols[c]
 			if col.Nulls != nil && (col.Nulls[wIdx]&wBit) != 0 {
-				frame = append(frame, 0xff, 0xff, 0xff, 0xff)
+				binary.BigEndian.PutUint32(buf[pos:pos+4], 0xffffffff)
+				pos += 4
 				continue
 			}
 			switch col.Kind {
 			case VectoredInt64:
 				v := col.Ints[r]
 				if isBin[c] {
-					at := len(frame)
-					frame = frame[:at+12]
-					binary.BigEndian.PutUint32(frame[at:at+4], 8)
-					binary.BigEndian.PutUint64(frame[at+4:at+12], uint64(v))
+					binary.BigEndian.PutUint32(buf[pos:pos+4], 8)
+					binary.BigEndian.PutUint64(buf[pos+4:pos+12], uint64(v))
+					pos += 12
 				} else {
-					frame = appendIntField(frame, v)
+					pos = writeInt64TextAt(buf, pos, v)
 				}
 			case VectoredFloat64:
 				v := col.Floats[r]
 				if isBin[c] {
-					at := len(frame)
-					frame = frame[:at+12]
-					binary.BigEndian.PutUint32(frame[at:at+4], 8)
-					binary.BigEndian.PutUint64(frame[at+4:at+12], math.Float64bits(v))
+					binary.BigEndian.PutUint32(buf[pos:pos+4], 8)
+					binary.BigEndian.PutUint64(buf[pos+4:pos+12], math.Float64bits(v))
+					pos += 12
 				} else {
-					lenPos := len(frame)
-					frame = append(frame, 0, 0, 0, 0)
-					valStart := len(frame)
-					frame = pginput.AppendFloat8(frame, v)
-					binary.BigEndian.PutUint32(frame[lenPos:lenPos+4], uint32(len(frame)-valStart))
+					lenPos := pos
+					valStart := pos + 4
+					out := pginput.AppendFloat8(buf[:valStart], v)
+					if cap(out) != cap(buf) {
+						buf = out[:cap(out)]
+					}
+					pos = len(out)
+					binary.BigEndian.PutUint32(buf[lenPos:lenPos+4], uint32(pos-valStart))
 				}
 			case VectoredBool:
+				binary.BigEndian.PutUint32(buf[pos:pos+4], 1)
 				if isBin[c] {
 					if col.Bools[r] {
-						frame = append(frame, 0, 0, 0, 1, 1)
+						buf[pos+4] = 1
 					} else {
-						frame = append(frame, 0, 0, 0, 1, 0)
+						buf[pos+4] = 0
 					}
 				} else {
 					if col.Bools[r] {
-						frame = append(frame, 0, 0, 0, 1, 't')
+						buf[pos+4] = 't'
 					} else {
-						frame = append(frame, 0, 0, 0, 1, 'f')
+						buf[pos+4] = 'f'
 					}
 				}
+				pos += 5
 			case VectoredBytes:
 				s0 := col.Offsets[r]
 				s1 := col.Offsets[r+1]
 				if s1 < s0 || int(s1) > len(col.Data) {
-					e.frame = frame[:0]
+					e.frame = buf[:0]
 					return ErrVectoredBatchInvalid
 				}
 				raw := col.Data[s0:s1]
-				at := len(frame)
-				frame = frame[:at+4]
-				binary.BigEndian.PutUint32(frame[at:at+4], uint32(len(raw)))
-				frame = append(frame, raw...)
+				binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(raw)))
+				pos += 4
+				pos += copy(buf[pos:], raw)
 			case VectoredDict:
 				code := col.Codes[r]
 				pd := &e.preDict[c]
 				if len(pd.offsets) == 0 || code >= uint32(len(pd.offsets)-1) {
-					e.frame = frame[:0]
+					e.frame = buf[:0]
 					return ErrVectoredBatchInvalid
 				}
-				frame = append(frame, pd.data[pd.offsets[code]:pd.offsets[code+1]]...)
+				pos += copy(buf[pos:], pd.data[pd.offsets[code]:pd.offsets[code+1]])
 			}
 		}
-		binary.BigEndian.PutUint32(frame[msgStart+1:msgStart+5], uint32(len(frame)-msgStart-1))
+		binary.BigEndian.PutUint32(buf[msgStart+1:msgStart+5], uint32(pos-msgStart-1))
 		e.rowsEmitted++
 	}
 
-	if len(frame) > 0 {
-		if err := flush(frame); err != nil {
-			e.frame = frame[:0]
+	if pos > 0 {
+		if err := flush(buf[:pos]); err != nil {
+			e.frame = buf[:0]
 			return err
 		}
 		e.framesFlushed++
-		frame = frame[:0]
+		pos = 0
 	}
-	e.frame = frame
+	e.frame = buf[:pos]
 	return nil
 }
 
