@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/pgdump"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -97,15 +98,17 @@ func validatePGEndpointOptions(opts PGEndpointOptions) error {
 	if opts.StatementTimeout < 0 {
 		return fmt.Errorf("PostgreSQL StatementTimeout %v must be >= 0", opts.StatementTimeout)
 	}
-	seen := make(map[string]struct{}, len(opts.Users))
+	var seen bytemap.Set
+	if len(opts.Users) > 0 {
+		seen.Reserve(len(opts.Users))
+	}
 	for i, u := range opts.Users {
 		if u.User == "" {
 			return fmt.Errorf("PostgreSQL user %d has empty username", i)
 		}
-		if _, dup := seen[u.User]; dup {
+		if !seen.AddString(u.User) {
 			return fmt.Errorf("duplicate PostgreSQL user %q", u.User)
 		}
-		seen[u.User] = struct{}{}
 		if !u.Verifier.Valid() {
 			return fmt.Errorf("PostgreSQL user %q has invalid SCRAM verifier", u.User)
 		}
@@ -184,24 +187,27 @@ func preparePGServer(
 	}
 
 	if len(opts.Users) > 0 {
-		userMap := make(map[string]PGUserCredential, len(opts.Users))
-		for _, u := range opts.Users {
-			userMap[u.User] = u
+		var userIndex bytemap.Table[uint32]
+		userIndex.Reserve(len(opts.Users))
+		users := make([]PGUserCredential, len(opts.Users))
+		for i, u := range opts.Users {
+			users[i] = u
+			userIndex.PutString(u.User, uint32(i))
 		}
 		staticLookup := func(user string) (pgwire.Verifier, bool) {
-			cred, ok := userMap[user]
+			idx, ok := userIndex.GetString(user)
 			if !ok {
 				return pgwire.Verifier{}, false
 			}
-			return cred.Verifier, true
+			return users[idx].Verifier, true
 		}
 		pgOpts.Auth = pgwire.SCRAM(backend.SCRAMVerifierLookupWithFallback(staticLookup))
 		backend.AuthorizeCapabilities = func(identity pgwire.SessionIdentity) (serviceauthz.Authority, serviceauthz.Capability, error) {
 			if identity.Database != database {
 				return serviceauthz.Authority{}, 0, gateway.ErrReplicatedUnauthorized
 			}
-			if cred, ok := userMap[identity.User]; ok {
-				return authority, cred.Capabilities, nil
+			if idx, ok := userIndex.GetString(identity.User); ok {
+				return authority, users[idx].Capabilities, nil
 			}
 			if backend.HasLoginRole(ctx, identity.User) {
 				return authority, AllowedPGCapabilities, nil

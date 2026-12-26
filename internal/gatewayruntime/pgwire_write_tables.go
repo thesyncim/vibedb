@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -41,7 +42,8 @@ type postgresTablePair struct {
 }
 
 type postgresTableDir struct {
-	tables map[string]postgresTablePair
+	index  bytemap.Table[uint32]
+	pairs  []postgresTablePair
 	closed bool
 }
 
@@ -56,7 +58,8 @@ type postgresTableWriters struct {
 	path         string
 	authority    serviceauthz.Authority
 	service      postgresDurableService
-	writers      map[string]*postgresDurableWriter
+	tableIndex   bytemap.Table[uint32]
+	tablePairs   []postgresTablePair
 	dir          atomic.Pointer[postgresTableDir]
 	activeShards [postgresTableActiveShards]postgresTableActiveShard
 	ctx          context.Context
@@ -65,7 +68,6 @@ type postgresTableWriters struct {
 	childCancels [postgresDirectLanes]context.CancelFunc
 	ctxPick      atomic.Uint64
 	workers      sync.WaitGroup
-	gates        map[string]*postgresTableGate
 	direct       *postgresDirectPool
 	closeDone    chan struct{}
 	closeErr     error
@@ -73,18 +75,43 @@ type postgresTableWriters struct {
 	tableCache   [postgresTableCacheSlots]atomic.Pointer[postgresTableCacheEntry]
 }
 
+func (w *postgresTableWriters) lookupTableLocked(table string) (int, bool) {
+	idx, ok := w.tableIndex.GetString(table)
+	if !ok {
+		return -1, false
+	}
+	return int(idx), true
+}
+
+func (w *postgresTableWriters) setWriterLocked(table string, lane *postgresDurableWriter) int {
+	if idx, ok := w.tableIndex.GetString(table); ok {
+		w.tablePairs[idx].lane = lane
+		return int(idx)
+	}
+	idx := len(w.tablePairs)
+	w.tablePairs = append(w.tablePairs, postgresTablePair{lane: lane})
+	w.tableIndex.PutString(table, uint32(idx))
+	return idx
+}
+
 func (w *postgresTableWriters) publishDirLocked() {
 	if w.closed {
 		w.dir.Store(&postgresTableDir{closed: true})
 		return
 	}
-	tables := make(map[string]postgresTablePair, len(w.writers))
-	for name, lane := range w.writers {
-		if gate := w.gates[name]; gate != nil {
-			tables[name] = postgresTablePair{lane: lane, gate: gate}
-		}
+	dir := &postgresTableDir{
+		pairs: make([]postgresTablePair, 0, len(w.tablePairs)),
 	}
-	w.dir.Store(&postgresTableDir{tables: tables})
+	dir.index.Reserve(len(w.tablePairs))
+	w.tableIndex.Iterate(func(key []byte, idx uint32) bool {
+		pair := w.tablePairs[idx]
+		if pair.gate != nil {
+			dir.index.Put(key, uint32(len(dir.pairs)))
+			dir.pairs = append(dir.pairs, pair)
+		}
+		return true
+	})
+	w.dir.Store(dir)
 }
 
 func (w *postgresTableWriters) acquireActive(shard *postgresTableActiveShard) bool {
@@ -152,7 +179,7 @@ func openPostgresTableWriters(path string, authority serviceauthz.Authority, ser
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &postgresTableWriters{path: path + ".tables", authority: authority, service: service,
-		writers: make(map[string]*postgresDurableWriter), gates: make(map[string]*postgresTableGate), closeDone: make(chan struct{}), ctx: ctx, cancel: cancel}
+		closeDone: make(chan struct{}), ctx: ctx, cancel: cancel}
 	w.drained.L = &w.mu
 	for i := range w.childCtxs {
 		w.childCtxs[i], w.childCancels[i] = context.WithCancel(ctx)
@@ -172,7 +199,7 @@ func openPostgresTableWriters(path string, authority serviceauthz.Authority, ser
 		}
 		table = pending
 	}
-	w.writers[table] = legacy
+	w.setWriterLocked(table, legacy)
 	if legacy.record.Table == "" {
 		legacy.record.Table = table
 		if err = legacy.save(); err != nil {
@@ -210,7 +237,7 @@ func openPostgresTableWriters(path string, authority serviceauthz.Authority, ser
 		if strings.HasSuffix(name, ".lock") || strings.HasSuffix(name, ".pending") {
 			continue
 		}
-		if entry.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(name, ".journal") || len(w.writers) >= maxPostgresTableWriters {
+		if entry.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(name, ".journal") || len(w.tablePairs) >= maxPostgresTableWriters {
 			return fail(errInvalidDurableRequestAdapter)
 		}
 		lane, openErr := openPostgresDurableWriter(filepath.Join(w.path, name), authority, service)
@@ -218,7 +245,7 @@ func openPostgresTableWriters(path string, authority serviceauthz.Authority, ser
 			return fail(openErr)
 		}
 		table = lane.record.Table
-		if table == "" || name != postgresTableJournalName(table) || w.writers[table] != nil {
+		if _, exists := w.lookupTableLocked(table); table == "" || name != postgresTableJournalName(table) || exists {
 			_ = lane.Close()
 			return fail(errInvalidDurableRequestAdapter)
 		}
@@ -229,7 +256,7 @@ func openPostgresTableWriters(path string, authority serviceauthz.Authority, ser
 				return fail(errors.Join(parseErr, errInvalidDurableRequestAdapter))
 			}
 		}
-		w.writers[table] = lane
+		w.setWriterLocked(table, lane)
 	}
 	if _, ok := service.(postgresPreparedDirectService); ok {
 		w.direct, err = openPostgresDirectPool(path+".direct", authority, service)
@@ -237,8 +264,8 @@ func openPostgresTableWriters(path string, authority serviceauthz.Authority, ser
 			return fail(err)
 		}
 	}
-	for _, lane := range w.writers {
-		w.start(lane)
+	for i := range w.tablePairs {
+		w.start(w.tablePairs[i].lane)
 	}
 	w.publishDirLocked()
 	return w, nil
@@ -259,18 +286,20 @@ func (w *postgresTableWriters) Write(ctx context.Context, authority serviceauthz
 	if err != nil {
 		return nil, err
 	}
-	shard := &w.activeShards[postgresTableSQLHash(table)&(postgresTableActiveShards-1)]
 	var lane *postgresDurableWriter
 	var gate *postgresTableGate
+	var shard *postgresTableActiveShard
 	dir := w.dir.Load()
 	if dir != nil && dir.closed {
 		return nil, errInvalidDurableRequestAdapter
 	}
 	if dir != nil {
-		if pair, ok := dir.tables[table]; ok {
+		if idx, ok := dir.index.GetString(table); ok {
+			shard = &w.activeShards[idx&(postgresTableActiveShards-1)]
 			if !w.acquireActive(shard) {
 				return nil, errInvalidDurableRequestAdapter
 			}
+			pair := dir.pairs[idx]
 			lane, gate = pair.lane, pair.gate
 		}
 	}
@@ -280,28 +309,31 @@ func (w *postgresTableWriters) Write(ctx context.Context, authority serviceauthz
 			w.mu.Unlock()
 			return nil, errInvalidDurableRequestAdapter
 		}
-		lane = w.writers[table]
-		if lane == nil {
-			if len(w.writers) >= maxPostgresTableWriters {
+		idx, exists := w.lookupTableLocked(table)
+		if !exists {
+			if len(w.tablePairs) >= maxPostgresTableWriters {
 				w.mu.Unlock()
 				return nil, gateway.ErrTransactionByteLimit
 			}
 			lane, err = openPostgresDurableWriter(filepath.Join(w.path, postgresTableJournalName(table)), authority, w.service, table)
 			if err == nil {
-				w.writers[table] = lane
+				idx = w.setWriterLocked(table, lane)
 				w.start(lane)
 			}
+		} else {
+			lane = w.tablePairs[idx].lane
 		}
 		if err != nil {
 			w.mu.Unlock()
 			return nil, err
 		}
-		gate = w.gates[table]
+		gate = w.tablePairs[idx].gate
 		if gate == nil {
 			gate = &postgresTableGate{}
-			w.gates[table] = gate
+			w.tablePairs[idx].gate = gate
 		}
 		w.publishDirLocked()
+		shard = &w.activeShards[idx&(postgresTableActiveShards-1)]
 		if !w.acquireActive(shard) {
 			w.mu.Unlock()
 			return nil, errInvalidDurableRequestAdapter
@@ -381,8 +413,8 @@ func (w *postgresTableWriters) Close() error {
 	if w.direct != nil {
 		err = w.direct.Close()
 	}
-	for _, lane := range w.writers {
-		err = errors.Join(err, lane.Close())
+	for i := range w.tablePairs {
+		err = errors.Join(err, w.tablePairs[i].lane.Close())
 	}
 	w.closeErr = err
 	close(w.closeDone)

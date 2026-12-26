@@ -365,9 +365,13 @@ func writeObservabilityJSON(w http.ResponseWriter, r *http.Request, code int, pa
 	}
 }
 
+type observabilityJSONError struct {
+	Error string `json:"error"`
+}
+
 func writeObservabilityJSONError(w http.ResponseWriter, code int, msg string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	_ = json.NewEncoder(w).Encode(observabilityJSONError{Error: msg})
 }

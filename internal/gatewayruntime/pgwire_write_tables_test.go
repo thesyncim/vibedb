@@ -113,8 +113,8 @@ func TestPostgreSQLTableWritersAreBounded(t *testing.T) {
 	if _, err := w.Write(t.Context(), authority, gateway.Query{SQL: "INSERT INTO overflow (id) VALUES ('1')"}); !errors.Is(err, gateway.ErrTransactionByteLimit) {
 		t.Fatalf("unbounded lanes: %v", err)
 	}
-	if len(w.writers) != maxPostgresTableWriters {
-		t.Fatal(len(w.writers))
+	if len(w.tablePairs) != maxPostgresTableWriters {
+		t.Fatal(len(w.tablePairs))
 	}
 }
 
@@ -194,7 +194,8 @@ func TestPostgreSQLTableWritesIsolateAndRecoverLegacyUnknown(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lane := w.writers["documents"]
+		idx, _ := w.tableIndex.GetString("documents")
+		lane := w.tablePairs[idx].lane
 		<-lane.gate
 		retained := lane.record.Identity == identity && reflect.DeepEqual(*lane.record.Query, q)
 		lane.gate <- struct{}{}

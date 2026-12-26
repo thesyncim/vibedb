@@ -247,7 +247,10 @@ func TestPostgreSQLTableWritersCacheAndZeroFsyncSteadyState(t *testing.T) {
 	}
 	// Verify legacy lane remained clean (needsDrain == false).
 	w.mu.Lock()
-	lane := w.writers["bench"]
+	var lane *postgresDurableWriter
+	if idx, ok := w.lookupTableLocked("bench"); ok {
+		lane = w.tablePairs[idx].lane
+	}
 	w.mu.Unlock()
 	if lane == nil || lane.needsDrain.Load() {
 		t.Fatalf("expected clean bench lane with needsDrain=false, got lane=%v needsDrain=%v", lane != nil, lane != nil && lane.needsDrain.Load())
@@ -278,7 +281,8 @@ func TestPostgreSQLTableWritersDrainPreviousFlagTransitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = w.Close() }()
-	if !w.writers["documents"].needsDrain.Load() {
+	docIdx, docOK := w.lookupTableLocked("documents")
+	if !docOK || !w.tablePairs[docIdx].lane.needsDrain.Load() {
 		t.Fatal("reopened writer with pending query must set needsDrain=true")
 	}
 	if _, err := w.Write(t.Context(), directPoolAuthority, gateway.Query{SQL: "UPDATE documents SET n=n+1 WHERE id='2'"}); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
@@ -290,7 +294,7 @@ func TestPostgreSQLTableWritersDrainPreviousFlagTransitions(t *testing.T) {
 	if _, err := w.Write(t.Context(), directPoolAuthority, gateway.Query{SQL: "UPDATE documents SET n=n+1 WHERE id='2'"}); err != nil {
 		t.Fatalf("expected recovery + direct write success, got %v", err)
 	}
-	if w.writers["documents"].needsDrain.Load() {
+	if w.tablePairs[docIdx].lane.needsDrain.Load() {
 		t.Fatal("needsDrain must be cleared after legacy pending write resolves")
 	}
 }

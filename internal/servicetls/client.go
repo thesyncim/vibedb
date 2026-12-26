@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 )
 
@@ -43,9 +43,22 @@ func (connection *clientConnection) Close() error {
 	return err
 }
 
+type endpointTable struct {
+	index bytemap.Table[uint32]
+	nodes []rafttransport.NodeID
+}
+
+func (t *endpointTable) lookup(address string) (rafttransport.NodeID, bool) {
+	idx, ok := t.index.GetString(address)
+	if !ok {
+		return rafttransport.NodeID{}, false
+	}
+	return t.nodes[idx], true
+}
+
 type clientSnap struct {
 	tls        *rafttransport.PeerTLS
-	endpoints  map[string]rafttransport.NodeID
+	endpoints  endpointTable
 	generation uint64
 	closed     bool
 }
@@ -74,26 +87,29 @@ type ClientStats struct {
 	Active                  int
 }
 
-func endpointMap(endpoints []Endpoint) (map[string]rafttransport.NodeID, error) {
+func buildEndpointTable(endpoints []Endpoint) (endpointTable, error) {
 	if len(endpoints) == 0 || len(endpoints) > AbsoluteMaxIdentities {
-		return nil, ErrInvalidProfile
+		return endpointTable{}, ErrInvalidProfile
 	}
-	result := make(map[string]rafttransport.NodeID, len(endpoints))
+	result := endpointTable{
+		nodes: make([]rafttransport.NodeID, 0, len(endpoints)),
+	}
+	result.index.Reserve(len(endpoints))
 	for _, endpoint := range endpoints {
 		if endpoint.Address == "" || endpoint.Node == (rafttransport.NodeID{}) {
-			return nil, ErrInvalidProfile
+			return endpointTable{}, ErrInvalidProfile
 		}
-		address := strings.Clone(endpoint.Address)
-		if _, exists := result[address]; exists {
-			return nil, ErrInvalidProfile
+		if result.index.HasString(endpoint.Address) {
+			return endpointTable{}, ErrInvalidProfile
 		}
-		result[address] = endpoint.Node
+		result.index.PutString(endpoint.Address, uint32(len(result.nodes)))
+		result.nodes = append(result.nodes, endpoint.Node)
 	}
 	return result, nil
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
-	endpoints, err := endpointMap(options.Endpoints)
+	endpoints, err := buildEndpointTable(options.Endpoints)
 	if options.TLS == nil || options.TLS.LocalIdentity().Node == (rafttransport.NodeID{}) ||
 		options.Dial == nil || options.HandshakeDeadline == nil ||
 		options.MaxConnections <= 0 || options.MaxConnections > AbsoluteMaxConnections ||
@@ -137,7 +153,7 @@ func (client *Client) Dial(ctx context.Context, address string) (net.Conn, error
 		return nil, ErrInvalidProfile
 	}
 	s := client.snap.Load()
-	expected, found := s.endpoints[address]
+	expected, found := s.endpoints.lookup(address)
 	if s.closed || !found {
 		return nil, ErrUnauthorized
 	}
@@ -176,7 +192,8 @@ func (client *Client) Dial(ctx context.Context, address string) (net.Conn, error
 	tracked := &clientConnection{PeerConnection: connection, owner: client}
 	client.mu.Lock()
 	cur := client.snap.Load()
-	if cur.closed || cur.generation != generation || cur.endpoints[address] != expected {
+	curExpected, curFound := cur.endpoints.lookup(address)
+	if cur.closed || cur.generation != generation || !curFound || curExpected != expected {
 		client.mu.Unlock()
 		_ = connection.Close()
 		return nil, ErrUnauthorized
@@ -191,7 +208,7 @@ func (client *Client) Dial(ctx context.Context, address string) (net.Conn, error
 // Rotate publishes credentials and endpoint identities as one generation and
 // revokes every pooled or checked-out old-generation stream.
 func (client *Client) Rotate(profile *rafttransport.PeerTLS, endpoints []Endpoint) error {
-	next, err := endpointMap(endpoints)
+	next, err := buildEndpointTable(endpoints)
 	if client == nil || profile == nil || err != nil {
 		return ErrInvalidProfile
 	}

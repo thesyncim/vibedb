@@ -5,6 +5,8 @@ import (
 	"math"
 	"slices"
 	"sync"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // FieldSpec configures one named text field inside a MultiFieldIndex.
@@ -19,7 +21,7 @@ type FieldSpec struct {
 type MultiFieldIndex struct {
 	mu      sync.RWMutex
 	specs   []FieldSpec
-	byName  map[string]int
+	byName  bytemap.Table[uint32]
 	indexes []*Index
 }
 
@@ -31,21 +33,21 @@ func NewMultiFieldIndex(fields ...FieldSpec) (*MultiFieldIndex, error) {
 	}
 	m := &MultiFieldIndex{
 		specs:   make([]FieldSpec, len(fields)),
-		byName:  make(map[string]int, len(fields)),
 		indexes: make([]*Index, len(fields)),
 	}
+	m.byName.Reserve(len(fields))
 	for i, f := range fields {
 		if f.Name == "" {
 			return nil, fmt.Errorf("tin: MultiFieldIndex field %d has empty name", i)
 		}
-		if _, dup := m.byName[f.Name]; dup {
+		if m.byName.HasString(f.Name) {
 			return nil, fmt.Errorf("tin: duplicate field %q", f.Name)
 		}
 		if f.Weight <= 0 || math.IsNaN(f.Weight) || math.IsInf(f.Weight, 0) {
 			f.Weight = 1.0
 		}
 		m.specs[i] = f
-		m.byName[f.Name] = i
+		m.byName.PutString(f.Name, uint32(i))
 		m.indexes[i] = NewIndex()
 	}
 	return m, nil
@@ -77,7 +79,7 @@ func (m *MultiFieldIndex) Remove(docID DocID) {
 func (m *MultiFieldIndex) FieldIndex(name string) *Index {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	idx, ok := m.byName[name]
+	idx, ok := m.byName.GetString(name)
 	if !ok {
 		return nil
 	}
