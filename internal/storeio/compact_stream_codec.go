@@ -441,19 +441,15 @@ func (s *compactStreamScratch) tryEncodeStructuralOrDictFSST(values [][]byte, li
 	if len(s.fsstHintBody) > 0 {
 		s.structural.fsst.hintBody = s.fsstHintBody
 	}
-	enc, ok := tryEncodeFSSTBounded(s.structural.candBuf[:0], rows, maxPayload, &s.structural.fsst)
+	enc, ok := tryEncodeFSSTBounded(s.structuralBuf[:0], rows, maxPayload, &s.structural.fsst)
 	s.structural.fsst.hintBody = nil
-	if ok {
-		s.structural.candBuf = enc
-		if len(enc) < maxPayload && len(enc) <= int(^uint16(0)) {
-			dst = append(s.structuralBuf[:0], enc...)
-			s.structuralBuf = dst
-			return compactStreamEncoding{
-				kind:  compactStreamStructural,
-				count: len(values),
-				data:  dst,
-			}, true
-		}
+	s.structuralBuf = enc
+	if ok && len(enc) < maxPayload && len(enc) <= int(^uint16(0)) {
+		return compactStreamEncoding{
+			kind:  compactStreamStructural,
+			count: len(values),
+			data:  enc,
+		}, true
 	}
 	return compactStreamEncoding{}, false
 }
@@ -509,14 +505,13 @@ func (s *compactStreamScratch) tryEncodeStructural(values [][]byte, limit int) (
 		if len(s.fsstHintBody) > 0 {
 			s.structural.fsst.hintBody = s.fsstHintBody
 		}
-		enc, ok := tryEncodeFSSTBounded(s.structural.candBuf[:0], rows, bestLen, &s.structural.fsst)
+		// dst is empty when no earlier structural codec matched, so encode
+		// directly into structuralBuf without a second buffer or copy.
+		enc, ok := tryEncodeFSSTBounded(dst[:0], rows, bestLen, &s.structural.fsst)
 		s.structural.fsst.hintBody = nil
-		if ok {
-			s.structural.candBuf = enc
-			if len(enc) < bestLen {
-				dst = append(dst[:0], enc...)
-				bestKind = StructuralFSST
-			}
+		dst = enc
+		if ok && len(enc) < bestLen {
+			bestKind = StructuralFSST
 		}
 	}
 	s.structuralBuf = dst
