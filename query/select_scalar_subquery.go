@@ -421,31 +421,47 @@ func (r *statementScalar) discardSubqueryRelations() {
 
 // --- Correlated Scalar Subquery Cloner ---------------------------------------
 
+type scalarCorrRef struct {
+	path    *sqlast.PathExpr
+	binding int
+	used    bool
+}
+
 type scalarSubqueryCloner struct {
 	text      string
 	paramBase int
-	refs      map[*sqlast.PathExpr]int
-	// used records each outer reference the clone rewrote to a parameter.
-	used map[*sqlast.PathExpr]struct{}
+	refsBuf   [8]scalarCorrRef
+	refs      []scalarCorrRef
+}
+
+func (c *scalarSubqueryCloner) findRef(path *sqlast.PathExpr) int {
+	for i := range c.refs {
+		if c.refs[i].path == path {
+			return i
+		}
+	}
+	return -1
 }
 
 // use returns the parameter binding of an outer reference and records that
 // the clone rewrote it.
 func (c *scalarSubqueryCloner) use(path *sqlast.PathExpr) int {
-	c.used[path] = struct{}{}
-	return c.refs[path]
+	if idx := c.findRef(path); idx >= 0 {
+		c.refs[idx].used = true
+		return c.refs[idx].binding
+	}
+	return 0
 }
 
 // checkAllRewritten refuses a clone that left an outer reference in a part
 // of the subquery it does not rewrite (a set operand, a nested WITH body,
 // GROUP BY, ...): running it would read the outer column as unbound.
 func (c *scalarSubqueryCloner) checkAllRewritten(sub *sqlast.SelectStmt) error {
-	for i := range sub.Correlation.References {
-		path := sub.Correlation.References[i].Path
-		if _, ok := c.used[path]; ok {
+	for i := range c.refs {
+		if c.refs[i].used {
 			continue
 		}
-		return sqlast.NewFeatureNotSupportedError(c.text, path.Pos,
+		return sqlast.NewFeatureNotSupportedError(c.text, c.refs[i].path.Pos,
 			"an outer reference in this part of a correlated scalar or EXISTS subquery is not supported")
 	}
 	return nil
@@ -460,15 +476,21 @@ func cloneCorrelatedScalarSubquery(src string, sub *sqlast.SelectStmt) (sqlast.S
 		return sqlast.SelectStmt{}, sqlast.NewFeatureNotSupportedError(src, pos,
 			"a correlated scalar or EXISTS subquery over UNION/INTERSECT/EXCEPT is not supported")
 	}
-	c := &scalarSubqueryCloner{
-		text:      src,
-		paramBase: sub.Params,
-		refs:      make(map[*sqlast.PathExpr]int, len(sub.Correlation.References)),
-		used:      make(map[*sqlast.PathExpr]struct{}, len(sub.Correlation.References)),
+	var c scalarSubqueryCloner
+	c.text = src
+	c.paramBase = sub.Params
+	if len(sub.Correlation.References) <= len(c.refsBuf) {
+		c.refs = c.refsBuf[:0]
+	} else {
+		c.refs = make([]scalarCorrRef, 0, len(sub.Correlation.References))
 	}
 	for i := range sub.Correlation.References {
 		ref := &sub.Correlation.References[i]
-		c.refs[ref.Path] = ref.Binding
+		if idx := c.findRef(ref.Path); idx >= 0 {
+			c.refs[idx].binding = ref.Binding
+			continue
+		}
+		c.refs = append(c.refs, scalarCorrRef{path: ref.Path, binding: ref.Binding})
 	}
 
 	out := *sub
@@ -584,7 +606,7 @@ func (c *scalarSubqueryCloner) cloneResultColumn(col *sqlast.ResultColumn) (sqla
 		return out, nil
 	}
 	if col.Agg == sqlast.AggNone && col.Path != nil {
-		if _, ok := c.refs[col.Path]; ok {
+		if c.findRef(col.Path) >= 0 {
 			out.Path = nil
 			out.Scalar = c.paramScalar(c.use(col.Path), col.Path.Pos)
 		}
@@ -597,7 +619,7 @@ func (c *scalarSubqueryCloner) cloneScalar(sc *sqlast.ScalarExpr) (*sqlast.Scala
 		return nil, nil
 	}
 	if sc.Kind == sqlast.ScalarPath && sc.Path != nil {
-		if _, ok := c.refs[sc.Path]; ok {
+		if c.findRef(sc.Path) >= 0 {
 			return c.paramScalar(c.use(sc.Path), sc.Pos), nil
 		}
 	}
@@ -668,8 +690,8 @@ func (c *scalarSubqueryCloner) cloneExpr(e *sqlast.Expr) (*sqlast.Expr, error) {
 		}
 	}
 
-	_, leftCorr := c.refs[e.Path]
-	_, rightCorr := c.refs[e.RightPath]
+	leftCorr := c.findRef(e.Path) >= 0
+	rightCorr := c.findRef(e.RightPath) >= 0
 
 	switch e.Kind {
 	case sqlast.ExprCompare:
@@ -810,7 +832,8 @@ func correlationContainerBindings(sub *sqlast.SelectStmt) []bool {
 	if sub == nil || sub.Correlation == nil {
 		return nil
 	}
-	var inArgs []*sqlast.PathExpr
+	var inArgsBuf [8]*sqlast.PathExpr
+	inArgs := inArgsBuf[:0]
 	for i := range sub.From {
 		if fn := sub.From[i].Function; fn != nil {
 			for _, arg := range fn.Args {
@@ -827,7 +850,13 @@ func correlationContainerBindings(sub *sqlast.SelectStmt) []bool {
 		return nil
 	}
 	ok := make([]bool, len(sub.Correlation.Bindings))
-	seen := make([]bool, len(ok))
+	var seenBuf [8]bool
+	var seen []bool
+	if len(ok) <= len(seenBuf) {
+		seen = seenBuf[:len(ok)]
+	} else {
+		seen = make([]bool, len(ok))
+	}
 	for _, ref := range sub.Correlation.References {
 		if ref.Binding < 0 || ref.Binding >= len(ok) {
 			continue

@@ -68,6 +68,48 @@ type Plan struct {
 	Cost            Cost
 	fingerprint     planDigest
 	fingerprintText string
+
+	inlineChildren     [2]*Plan
+	inlineExprChildren [2]GroupID
+	inlineDistKeys     [2]ColumnID
+}
+
+func newPlan(group GroupID, exprID ExprID, expr Expression, children []*Plan, provided PhysicalProperties, cost Cost) *Plan {
+	p := &Plan{
+		Group: group,
+		Expr:  exprID,
+		Cost:  cost,
+	}
+	if len(children) <= len(p.inlineChildren) {
+		copy(p.inlineChildren[:], children)
+		p.Children = p.inlineChildren[:len(children)]
+	} else {
+		p.Children = slices.Clone(children)
+	}
+	p.Expression = Expression{Op: expr.Op, Private: expr.Private}
+	if len(expr.Children) <= len(p.inlineExprChildren) {
+		copy(p.inlineExprChildren[:], expr.Children)
+		if len(expr.Children) > 0 {
+			p.Expression.Children = p.inlineExprChildren[:len(expr.Children)]
+		}
+	} else {
+		p.Expression.Children = slices.Clone(expr.Children)
+	}
+	p.Provided.Distribution.Kind = provided.Distribution.Kind
+	p.Provided.Distribution.Partitions = provided.Distribution.Partitions
+	if len(provided.Distribution.Keys) <= len(p.inlineDistKeys) {
+		copy(p.inlineDistKeys[:], provided.Distribution.Keys)
+		if len(provided.Distribution.Keys) > 0 {
+			p.Provided.Distribution.Keys = p.inlineDistKeys[:len(provided.Distribution.Keys)]
+		}
+	} else {
+		p.Provided.Distribution.Keys = slices.Clone(provided.Distribution.Keys)
+	}
+	if len(provided.Ordering) > 0 {
+		p.Provided.Ordering = slices.Clone(provided.Ordering)
+	}
+	p.fingerprint = planFingerprint(p)
+	return p
 }
 
 type planDigest struct {
@@ -708,11 +750,7 @@ func (o *Optimizer) buildCandidate(
 		if err := o.reservePlanNode(planPayloadBytes(len(expr.Children), len(children), provided)); err != nil {
 			return nil, false, err
 		}
-		base := &Plan{
-			Group: group, Expr: id, Expression: cloneExpression(expr),
-			Children: slices.Clone(children), Provided: clonePhysicalProperties(provided), Cost: cost,
-		}
-		base.fingerprint = planFingerprint(base)
+		base := newPlan(group, id, expr, children, provided, cost)
 		return base, false, nil
 	}
 
@@ -795,11 +833,7 @@ func (o *Optimizer) buildCandidate(
 			if err := o.reservePlanNode(planPayloadBytes(len(expr.Children), len(children), provided)); err != nil {
 				return nil, false, err
 			}
-			base = &Plan{
-				Group: group, Expr: id, Expression: cloneExpression(expr),
-				Children: slices.Clone(children), Provided: clonePhysicalProperties(provided), Cost: cost,
-			}
-			base.fingerprint = planFingerprint(base)
+			base = newPlan(group, id, expr, children, provided, cost)
 		}
 		candidate := base
 		stepCost := cost
@@ -808,14 +842,12 @@ func (o *Optimizer) buildCandidate(
 				return nil, false, err
 			}
 			stepCost = stepCost.Plus(step.Cost)
-			enforcerExpr := Expression{Op: step.Op, Private: step.Private, Children: []GroupID{group}}
-			candidate = &Plan{
-				Group: group, Expr: NoExpr,
-				Expression: enforcerExpr,
-				Children:   []*Plan{candidate}, Provided: clonePhysicalProperties(step.Provided),
-				Cost: stepCost,
-			}
-			candidate.fingerprint = planFingerprint(candidate)
+			var childOne [1]*Plan
+			childOne[0] = candidate
+			var groupOne [1]GroupID
+			groupOne[0] = group
+			enforcerExpr := Expression{Op: step.Op, Private: step.Private, Children: groupOne[:]}
+			candidate = newPlan(group, NoExpr, enforcerExpr, childOne[:], step.Provided, stepCost)
 		}
 		if betterPlan(candidate, chainBest, o.Objective) {
 			chainBest = candidate

@@ -569,7 +569,8 @@ func (c *colCompiler) cast(e *sqlast.ScalarExpr) *colExpr {
 
 func (c *colCompiler) caseOf(e *sqlast.ScalarExpr, meets colType) *colExpr {
 	out := &colExpr{op: colOpCase}
-	var values []*colExpr
+	var valuesBuf [8]*colExpr
+	values := valuesBuf[:0]
 	for i := range e.Whens {
 		arm := &e.Whens[i]
 		var cond *colExpr
@@ -937,7 +938,9 @@ func (c *colCompiler) semi(tree *sqlast.SelectStmt, in *sqlast.PathExpr, anti bo
 		if tree.LockMode != 0 || len(tree.From) == 0 || !nested.from() {
 			return false
 		}
-		conjuncts := []*sqlast.Expr{tree.Where}
+		var conjunctsBuf [1]*sqlast.Expr
+		conjunctsBuf[0] = tree.Where
+		conjuncts := conjunctsBuf[:]
 		if tree.Where != nil && tree.Where.Kind == sqlast.ExprAnd {
 			conjuncts = tree.Where.Kids
 		}

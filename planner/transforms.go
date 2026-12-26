@@ -2,7 +2,59 @@ package planner
 
 import (
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
+
+type colNameEntry struct {
+	name string
+	col  ColumnID
+}
+
+// colNameIndex maps column names to ColumnIDs without allocating a Go map.
+// Small scans (<= 32 columns) stay on the stack; wider scans spill to a
+// pointer-free bytemap.Table[ColumnID].
+type colNameIndex struct {
+	inline [32]colNameEntry
+	n      int
+	tbl    *bytemap.Table[ColumnID]
+}
+
+func (idx *colNameIndex) set(name string, col ColumnID) {
+	if idx.tbl != nil {
+		idx.tbl.PutString(name, col)
+		return
+	}
+	for i := 0; i < idx.n; i++ {
+		if idx.inline[i].name == name {
+			idx.inline[i].col = col
+			return
+		}
+	}
+	if idx.n < len(idx.inline) {
+		idx.inline[idx.n] = colNameEntry{name: name, col: col}
+		idx.n++
+		return
+	}
+	tbl := bytemap.NewTable[ColumnID](len(idx.inline) * 2)
+	for i := 0; i < idx.n; i++ {
+		tbl.PutString(idx.inline[i].name, idx.inline[i].col)
+	}
+	tbl.PutString(name, col)
+	idx.tbl = tbl
+}
+
+func (idx *colNameIndex) get(name string) (ColumnID, bool) {
+	if idx.tbl != nil {
+		return idx.tbl.GetString(name)
+	}
+	for i := 0; i < idx.n; i++ {
+		if idx.inline[i].name == name {
+			return idx.inline[i].col, true
+		}
+	}
+	return 0, false
+}
 
 // OptimizeLogical runs the complete SOTA logical transformation pipeline on
 // root until fixed point (bounded by maxPasses):
@@ -71,7 +123,8 @@ func DecorrelateSubqueries(n *RelNode) *RelNode {
 	if n.Op == OpLogicalFilter && len(n.Children) == 1 && n.Predicate.HasSubquery() {
 		child := n.Children[0]
 		child.DeriveProperties()
-		conjuncts := SplitConjuncts(n.Predicate)
+		var conjBuf [16]*Pred
+		conjuncts := AppendConjuncts(conjBuf[:0], n.Predicate)
 		var remaining []*Pred
 		cur := child
 		for _, c := range conjuncts {
@@ -289,7 +342,7 @@ func DecorrelateSubqueries(n *RelNode) *RelNode {
 		strippedInner, corrPreds := extractCorrelatedFilter(inner, outerCols)
 		corrPreds = append(corrPreds, n.CorrelatedPreds...)
 		if n.Predicate != nil && n.Predicate.Kind != PredTrue {
-			corrPreds = append(corrPreds, SplitConjuncts(n.Predicate)...)
+			corrPreds = AppendConjuncts(corrPreds, n.Predicate)
 		}
 		if strippedInner != nil {
 			strippedInner.DeriveProperties()
@@ -323,7 +376,8 @@ func extractCorrelatedFilter(sub *RelNode, outerCols ColSet) (*RelNode, []*Pred)
 			return sub, nil
 		}
 		innerChild, childCorr := extractCorrelatedFilter(sub.Children[0], outerCols)
-		conjuncts := SplitConjuncts(sub.Predicate)
+		var conjBuf [16]*Pred
+		conjuncts := AppendConjuncts(conjBuf[:0], sub.Predicate)
 		var local, corr []*Pred
 		corr = append(corr, childCorr...)
 		for _, c := range conjuncts {
@@ -423,7 +477,8 @@ func DeriveEquivalencePredicates(n *RelNode) *RelNode {
 			return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
 		}
 		eqs, consts := eq.DeriveImpliedPredicates()
-		conjuncts := SplitConjuncts(n.Predicate)
+		var conjBuf [16]*Pred
+		conjuncts := AppendConjuncts(conjBuf[:0], n.Predicate)
 		childCols := n.Children[0].Props.EffectiveOutputCols()
 		childEquiv := n.Children[0].Props.Equiv
 		for _, ic := range consts {
@@ -439,8 +494,12 @@ func DeriveEquivalencePredicates(n *RelNode) *RelNode {
 			}
 		}
 		// Propagate single-column range / IN / NEQ / LIKE predicates across equivalence classes.
-		proven := collectProvenSingleColPreds(n.Children[0], nil)
-		allSingle := append(proven, conjuncts...)
+		var provenBuf [8]*Pred
+		proven := collectProvenSingleColPreds(n.Children[0], provenBuf[:0])
+		var allBuf [16]*Pred
+		allSingle := allBuf[:0]
+		allSingle = append(allSingle, proven...)
+		allSingle = append(allSingle, conjuncts...)
 		conjuncts = propagateSingleColPredsAcrossEquiv(conjuncts, allSingle, eq, childCols, nil)
 		n.Predicate = FoldPredicateForFilter(CombineConjuncts(conjuncts))
 		if n.Predicate != nil && n.Predicate.Kind == PredFalse {
@@ -479,7 +538,8 @@ func DeriveEquivalencePredicates(n *RelNode) *RelNode {
 				return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
 			}
 			eqs, consts := eq.DeriveImpliedPredicates()
-			conjuncts := SplitConjuncts(n.Predicate)
+			var conjBuf [16]*Pred
+			conjuncts := AppendConjuncts(conjBuf[:0], n.Predicate)
 			for _, ic := range consts {
 				if lCols.Contains(ic.Column) {
 					if existing, ok := lChild.Props.Equiv.ConstantOf(ic.Column); !ok || !equalCanonicalScalars(existing, ic.ConstantJSON) {
@@ -498,13 +558,17 @@ func DeriveEquivalencePredicates(n *RelNode) *RelNode {
 				}
 			}
 			// Propagate proven single-column range / IN / NEQ / LIKE predicates across the inner join.
-			lProven := collectProvenSingleColPreds(lChild, nil)
-			rProven := collectProvenSingleColPreds(rChild, nil)
-			allSingle := make([]*Pred, 0, len(lProven)+len(rProven)+len(conjuncts))
-			allSingle = append(allSingle, lProven...)
-			allSingle = append(allSingle, rProven...)
+			var lProvBuf, rProvBuf [8]*Pred
+			lProven := collectProvenSingleColPreds(lChild, lProvBuf[:0])
+			rProven := collectProvenSingleColPreds(rChild, rProvBuf[:0])
+			var existingBuf [16]*Pred
+			existingBySide := existingBuf[:0]
+			existingBySide = append(existingBySide, lProven...)
+			existingBySide = append(existingBySide, rProven...)
+			var allBuf [24]*Pred
+			allSingle := allBuf[:0]
+			allSingle = append(allSingle, existingBySide...)
 			allSingle = append(allSingle, conjuncts...)
-			existingBySide := append(slices.Clone(lProven), rProven...)
 			conjuncts = propagateSingleColPredsAcrossEquiv(conjuncts, allSingle, eq, lCols.Union(rCols), existingBySide)
 			n.Predicate = FoldPredicateForFilter(CombineConjuncts(conjuncts))
 			if n.Predicate != nil && n.Predicate.Kind == PredFalse {
@@ -561,7 +625,8 @@ func collectProvenSingleColPreds(n *RelNode, dst []*Pred) []*Pred {
 			}
 		}
 	case OpLogicalFilter:
-		for _, c := range SplitConjuncts(n.Predicate) {
+		var conjBuf [16]*Pred
+		for _, c := range AppendConjuncts(conjBuf[:0], n.Predicate) {
 			if isPropagatableSingleColPred(c) {
 				dst = append(dst, c)
 			}
@@ -579,7 +644,8 @@ func collectProvenSingleColPreds(n *RelNode, dst []*Pred) []*Pred {
 			case JoinInner, JoinCross:
 				dst = collectProvenSingleColPreds(n.Children[0], dst)
 				dst = collectProvenSingleColPreds(n.Children[1], dst)
-				for _, c := range SplitConjuncts(n.Predicate) {
+				var conjBuf [16]*Pred
+				for _, c := range AppendConjuncts(conjBuf[:0], n.Predicate) {
 					if isPropagatableSingleColPred(c) {
 						dst = append(dst, c)
 					}
@@ -639,13 +705,15 @@ func propagatePreservedSideToOn(onPred *Pred, preserved, inner *RelNode, preserv
 		return nil
 	}
 	onPred = FoldPredicateForFilter(onPred)
-	conjuncts := SplitConjuncts(onPred)
+	var conjBuf [16]*Pred
+	conjuncts := AppendConjuncts(conjBuf[:0], onPred)
 	if len(conjuncts) == 0 {
 		return onPred
 	}
 	// Collect equijoin pairs (preservedCol, innerCol) from top-level ON conjuncts.
 	type colPair struct{ pCol, iCol ColumnID }
-	var pairs []colPair
+	var pairsBuf [8]colPair
+	pairs := pairsBuf[:0]
 	for _, c := range conjuncts {
 		if c.Kind != PredColEq {
 			continue
@@ -659,8 +727,9 @@ func propagatePreservedSideToOn(onPred *Pred, preserved, inner *RelNode, preserv
 	if len(pairs) == 0 {
 		return onPred
 	}
-	innerProven := collectProvenSingleColPreds(inner, nil)
-	preservedProven := collectProvenSingleColPreds(preserved, nil)
+	var innerBuf, presBuf [8]*Pred
+	innerProven := collectProvenSingleColPreds(inner, innerBuf[:0])
+	preservedProven := collectProvenSingleColPreds(preserved, presBuf[:0])
 	added := false
 	for _, pair := range pairs {
 		if preserved.Props.Equiv != nil {
@@ -714,12 +783,16 @@ func pushPredicatesDown(n *RelNode, incoming []*Pred) *RelNode {
 		if len(n.Children) != 1 {
 			return n
 		}
-		all := append(slices.Clone(incoming), SplitConjuncts(n.Predicate)...)
+		var allBuf [16]*Pred
+		all := allBuf[:0]
+		all = append(all, incoming...)
+		all = AppendConjuncts(all, n.Predicate)
 		folded := FoldPredicateForFilter(CombineConjuncts(all))
 		if folded != nil && folded.Kind == PredFalse {
 			return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
 		}
-		return pushPredicatesDown(n.Children[0], SplitConjuncts(folded))
+		var foldedBuf [16]*Pred
+		return pushPredicatesDown(n.Children[0], AppendConjuncts(foldedBuf[:0], folded))
 
 	case OpLogicalScan:
 		if len(incoming) == 0 {
@@ -760,15 +833,16 @@ func pushPredicatesDown(n *RelNode, incoming []*Pred) *RelNode {
 			return wrapFilter(n, incoming)
 		}
 		// Build output->input map for pass-through projections.
-		outToIn := make(map[ColumnID]ColumnID, len(n.Projections))
+		var pairBuf [16]colMapPair
+		outToIn := pairBuf[:0]
 		for _, item := range n.Projections {
 			if item.IsPassThrough {
-				outToIn[item.OutputCol] = item.InputCol
+				outToIn = append(outToIn, colMapPair{src: item.OutputCol, dst: item.InputCol})
 			}
 		}
 		var pushed, residual []*Pred
 		for _, p := range incoming {
-			if remapped := p.RemapCols(outToIn); remapped != nil {
+			if remapped := p.remapColsPairs(outToIn); remapped != nil {
 				pushed = append(pushed, remapped)
 			} else {
 				residual = append(residual, p)
@@ -828,19 +902,26 @@ func pushPredicatesDown(n *RelNode, incoming []*Pred) *RelNode {
 				continue
 			}
 			allMapped := true
-			mapped := make([]*Pred, len(n.Children))
+			var mappedBuf [8]*Pred
+			var mapped []*Pred
+			if len(n.Children) <= len(mappedBuf) {
+				mapped = mappedBuf[:len(n.Children)]
+			} else {
+				mapped = make([]*Pred, len(n.Children))
+			}
+			var cmapBuf [16]colMapPair
 			for bi := range n.Children {
 				if len(n.BranchColMaps) == 0 {
 					mapped[bi] = p.Clone()
 					continue
 				}
-				cmap := make(map[ColumnID]ColumnID, len(outCols))
+				cmap := cmapBuf[:0]
 				for ci, oc := range outCols {
 					if ci < len(n.BranchColMaps[bi]) {
-						cmap[oc] = n.BranchColMaps[bi][ci]
+						cmap = append(cmap, colMapPair{src: oc, dst: n.BranchColMaps[bi][ci]})
 					}
 				}
-				mp := p.RemapCols(cmap)
+				mp := p.remapColsPairs(cmap)
 				if mp == nil {
 					allMapped = false
 					break
@@ -921,7 +1002,9 @@ func pushPredicatesDown(n *RelNode, incoming []*Pred) *RelNode {
 		var leftPush, rightPush, joinCond, residual []*Pred
 		switch jt {
 		case JoinInner, JoinCross:
-			all := append(SplitConjuncts(n.Predicate), incoming...)
+			var allBuf [16]*Pred
+			all := AppendConjuncts(allBuf[:0], n.Predicate)
+			all = append(all, incoming...)
 			for _, p := range all {
 				if p.Kind == PredFalse {
 					return &RelNode{Op: OpLogicalEmpty, Columns: slices.Clone(n.Props.Columns)}
@@ -955,7 +1038,8 @@ func pushPredicatesDown(n *RelNode, incoming []*Pred) *RelNode {
 				}
 			}
 			// ON-clause predicates: right-only push to right child; others stay in ON.
-			for _, p := range SplitConjuncts(n.Predicate) {
+			var onBuf [16]*Pred
+			for _, p := range AppendConjuncts(onBuf[:0], n.Predicate) {
 				used := p.UsedCols()
 				if !p.HasSubquery() && used.SubsetOf(rCols) {
 					rightPush = append(rightPush, p)
@@ -974,7 +1058,8 @@ func pushPredicatesDown(n *RelNode, incoming []*Pred) *RelNode {
 					residual = append(residual, p)
 				}
 			}
-			for _, p := range SplitConjuncts(n.Predicate) {
+			var onBuf [16]*Pred
+			for _, p := range AppendConjuncts(onBuf[:0], n.Predicate) {
 				used := p.UsedCols()
 				if !p.HasSubquery() && used.SubsetOf(lCols) {
 					leftPush = append(leftPush, p)
@@ -995,7 +1080,8 @@ func pushPredicatesDown(n *RelNode, incoming []*Pred) *RelNode {
 			}
 			// ON-clause right-only predicates push safely to right child; for
 			// SEMI join (never ANTI join!) left-only ON predicates also push to left.
-			for _, p := range SplitConjuncts(FoldPredicateForFilter(n.Predicate)) {
+			var onBuf [16]*Pred
+			for _, p := range AppendConjuncts(onBuf[:0], FoldPredicateForFilter(n.Predicate)) {
 				used := p.UsedCols()
 				if !p.HasSubquery() && used.SubsetOf(rCols) {
 					rightPush = append(rightPush, p)
@@ -1603,18 +1689,25 @@ func effectiveOrdering(n *RelNode) []OrderingColumn {
 		if len(childOrd) == 0 {
 			return nil
 		}
-		inToOut := make(map[ColumnID]ColumnID, len(n.Projections))
+		var pairBuf [16]colMapPair
+		inToOut := pairBuf[:0]
 		for _, item := range n.Projections {
 			if item.IsPassThrough {
-				inToOut[item.InputCol] = item.OutputCol
+				inToOut = append(inToOut, colMapPair{src: item.InputCol, dst: item.OutputCol})
 			}
 		}
 		out := make([]OrderingColumn, 0, len(childOrd))
 		for _, term := range childOrd {
-			if outC, ok := inToOut[term.Column]; ok {
-				term.Column = outC
-				out = append(out, term)
-			} else {
+			found := false
+			for i := range inToOut {
+				if inToOut[i].src == term.Column {
+					term.Column = inToOut[i].dst
+					out = append(out, term)
+					found = true
+					break
+				}
+			}
+			if !found {
 				break
 			}
 		}
@@ -1826,18 +1919,19 @@ func sameScanFilters(l, r *RelNode) bool {
 		return true
 	}
 	// Map r column names to l column IDs and compare normalized filters.
-	lNameToCol := make(map[string]ColumnID, len(l.ColNames))
+	var lNameToCol colNameIndex
 	for c, name := range l.ColNames {
-		lNameToCol[name] = c
+		lNameToCol.set(name, c)
 	}
-	rToL := make(map[ColumnID]ColumnID, len(r.ColNames))
+	var pairBuf [32]colMapPair
+	rToL := pairBuf[:0]
 	for c, name := range r.ColNames {
-		if lc, ok := lNameToCol[name]; ok {
-			rToL[c] = lc
+		if lc, ok := lNameToCol.get(name); ok {
+			rToL = append(rToL, colMapPair{src: c, dst: lc})
 		}
 	}
 	for _, rf := range r.PushedFilters {
-		mapped := rf.RemapCols(rToL)
+		mapped := rf.remapColsPairs(rToL)
 		if mapped == nil {
 			return false
 		}
@@ -1863,15 +1957,16 @@ func tryEliminatePKSelfJoin(l, r *RelNode, cond *Pred) *RelNode {
 	if l.HasPushedLim != r.HasPushedLim || (l.HasPushedLim && l.PushedLimit != r.PushedLimit) {
 		return nil
 	}
-	conjuncts := SplitConjuncts(cond)
+	var conjBuf [16]*Pred
+	conjuncts := AppendConjuncts(conjBuf[:0], cond)
 	if len(conjuncts) == 0 {
 		return nil
 	}
 	lColSet := NewColSet(l.Columns...)
-	lNameToCol := make(map[string]ColumnID, len(l.Columns))
+	var lNameToCol colNameIndex
 	for _, c := range l.Columns {
 		if name, ok := l.ColNames[c]; ok {
-			lNameToCol[name] = c
+			lNameToCol.set(name, c)
 		}
 	}
 	// Verify every conjunct is l.<col> = r.<same_col> and covers a NOT NULL unique key.
@@ -1918,7 +2013,7 @@ func tryEliminatePKSelfJoin(l, r *RelNode, cond *Pred) *RelNode {
 		if !ok {
 			return nil
 		}
-		lc, ok := lNameToCol[name]
+		lc, ok := lNameToCol.get(name)
 		if !ok || !lColSet.Contains(lc) {
 			return nil
 		}
@@ -1970,10 +2065,13 @@ func (r joinCommutativityRule) Apply(call *RuleCall) error {
 	if expr.Children[0] == expr.Children[1] {
 		return nil
 	}
+	var children [2]GroupID
+	children[0] = expr.Children[1]
+	children[1] = expr.Children[0]
 	swapped := Expression{
 		Op:       expr.Op,
 		Private:  expr.Private,
-		Children: []GroupID{expr.Children[1], expr.Children[0]},
+		Children: children[:],
 	}
 	_, _, err := call.Yield(swapped)
 	return err
@@ -2090,18 +2188,24 @@ func (r joinAssociativityRule) Apply(call *RuleCall) error {
 			Equiv:       bcEquiv,
 		}
 		bcLogical.FDs = bcLogical.EffectiveFDs()
+		var bcChildren [2]GroupID
+		bcChildren[0] = bGroup
+		bcChildren[1] = cGroup
 		bcGroup, _, err := call.Intern(bcLogical, Expression{
 			Op:       OpLogicalJoin,
 			Private:  top.Private,
-			Children: []GroupID{bGroup, cGroup},
+			Children: bcChildren[:],
 		})
 		if err != nil {
 			return err
 		}
+		var topChildren [2]GroupID
+		topChildren[0] = aGroup
+		topChildren[1] = bcGroup
 		if _, _, err := call.Yield(Expression{
 			Op:       OpLogicalJoin,
 			Private:  childExpr.Private,
-			Children: []GroupID{aGroup, bcGroup},
+			Children: topChildren[:],
 		}); err != nil {
 			return err
 		}
@@ -2168,6 +2272,8 @@ func (implProjectRule) Apply(call *RuleCall) error {
 	return err
 }
 
+var implJoinOps = [...]Operator{OpColocatedJoin, OpBroadcastJoin, OpShuffleJoin, OpHashJoin, OpMergeJoin, OpIndexNestedLoopJoin}
+
 type implJoinRule struct{ catalog *RelMemoCatalog }
 
 func (implJoinRule) Name() string     { return "impl-join" }
@@ -2178,7 +2284,7 @@ func (implJoinRule) Match(_ *Memo, _ GroupID, _ ExprID, expr Expression) bool {
 }
 func (r implJoinRule) Apply(call *RuleCall) error {
 	expr := call.Expr()
-	for _, op := range []Operator{OpColocatedJoin, OpBroadcastJoin, OpShuffleJoin, OpHashJoin, OpMergeJoin, OpIndexNestedLoopJoin} {
+	for _, op := range implJoinOps {
 		if _, _, err := call.Yield(Expression{Op: op, Private: expr.Private, Children: expr.Children}); err != nil {
 			return err
 		}

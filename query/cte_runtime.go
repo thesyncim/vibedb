@@ -182,20 +182,66 @@ func (c *statementCTE) markInsertDocumentOutput(
 	}
 }
 
-func collectReachableCTEs(root *sqlast.SelectStmt) map[*sqlast.SelectStmt]struct{} {
-	if root == nil || root.With == nil {
-		return nil
+type reachableCTESet struct {
+	inline [16]*sqlast.SelectStmt
+	n      int
+	extra  map[*sqlast.SelectStmt]struct{}
+}
+
+func (r *reachableCTESet) add(q *sqlast.SelectStmt) bool {
+	if r.extra != nil {
+		if _, ok := r.extra[q]; ok {
+			return false
+		}
+		r.extra[q] = struct{}{}
+		return true
 	}
-	seen := make(map[*sqlast.SelectStmt]struct{}, len(root.With.CTEs))
-	queue := []*sqlast.SelectStmt{root}
+	for i := 0; i < r.n; i++ {
+		if r.inline[i] == q {
+			return false
+		}
+	}
+	if r.n < len(r.inline) {
+		r.inline[r.n] = q
+		r.n++
+		return true
+	}
+	r.extra = make(map[*sqlast.SelectStmt]struct{}, len(r.inline)*2)
+	for i := 0; i < r.n; i++ {
+		r.extra[r.inline[i]] = struct{}{}
+	}
+	r.extra[q] = struct{}{}
+	return true
+}
+
+func (r *reachableCTESet) has(q *sqlast.SelectStmt) bool {
+	if r.extra != nil {
+		_, ok := r.extra[q]
+		return ok
+	}
+	for i := 0; i < r.n; i++ {
+		if r.inline[i] == q {
+			return true
+		}
+	}
+	return false
+}
+
+func collectReachableCTEs(root *sqlast.SelectStmt) reachableCTESet {
+	var seen reachableCTESet
+	if root == nil || root.With == nil {
+		return seen
+	}
+	var queueBuf [16]*sqlast.SelectStmt
+	queue := queueBuf[:1]
+	queue[0] = root
 	enqueue := func(q *sqlast.SelectStmt) {
 		if q == nil || q == root {
 			return
 		}
-		if _, ok := seen[q]; ok {
+		if !seen.add(q) {
 			return
 		}
-		seen[q] = struct{}{}
 		queue = append(queue, q)
 	}
 	var walkSet func(e *sqlast.SetExpr)
@@ -217,9 +263,8 @@ func collectReachableCTEs(root *sqlast.SelectStmt) map[*sqlast.SelectStmt]struct
 			walkSet(e.Child)
 		}
 	}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
 		if cur.Set != nil {
 			walkSet(cur.Set.Root)
 		}
@@ -242,8 +287,9 @@ func (s *Statement) prepareCTEDefinitions(argBase int) error {
 	if catalog == nil || s.tree.With == nil {
 		return nil
 	}
-	var reachable map[*sqlast.SelectStmt]struct{}
-	if s.tableColumns != nil {
+	var reachable reachableCTESet
+	checkReachable := s.tableColumns != nil
+	if checkReachable {
 		reachable = collectReachableCTEs(s.tree)
 	}
 	for i := range s.tree.With.CTEs {
@@ -261,8 +307,8 @@ func (s *Statement) prepareCTEDefinitions(argBase int) error {
 		// clauses may legitimately resolve earlier definitions in this catalog.
 		catalog.defs = append(catalog.defs, def)
 		mode := s.childPrepareMode(s.preserveDocumentUnknown, false)
-		if reachable != nil {
-			if _, ok := reachable[definition.Query]; !ok {
+		if checkReachable {
+			if !reachable.has(definition.Query) {
 				mode.tableColumns = nil
 				mode.relationJoin = false
 			}
@@ -863,7 +909,8 @@ func selectRequiresCatalog(tree *sqlast.SelectStmt) bool {
 	// from one table snapshot: the root has no table identity to
 	// match. It therefore needs a database source even when that subquery is the
 	// only reachable physical relation.
-	return scan.first != "" && scan.first != selectDrivingTable(tree, nil)
+	var driveBuf [8]*sqlast.SelectStmt
+	return scan.first != "" && scan.first != selectDrivingTable(tree, driveBuf[:0])
 }
 
 func selectDrivingTable(
@@ -933,8 +980,9 @@ func (s *selectCatalogScan) selectStmt(tree *sqlast.SelectStmt) bool {
 	// to a deeper physical descendant because its own table identity is
 	// empty. Require a database source even when the descendant reads the same
 	// table as an outer statement.
-	if selectDrivingTable(tree, nil) == "" &&
-		selectHasReachablePhysical(tree, nil) {
+	var driveBuf, physBuf [8]*sqlast.SelectStmt
+	if selectDrivingTable(tree, driveBuf[:0]) == "" &&
+		selectHasReachablePhysical(tree, physBuf[:0]) {
 		return true
 	}
 	if s.root == nil {

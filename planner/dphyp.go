@@ -252,11 +252,13 @@ func BuildHypergraphFromTree(relations []JoinRelationSpec, root *JoinInputTree) 
 		return hg
 	}
 	type subInfo struct {
-		rels   RelMask
-		relSet ColSet
-		ops    []*JoinInputTree
+		rels     RelMask
+		relSet   ColSet
+		opsStart uint32
+		opsLen   uint32
 	}
 	infoMap := make(map[*JoinInputTree]subInfo)
+	var opsSlab []*JoinInputTree
 	var collect func(*JoinInputTree) subInfo
 	collect = func(node *JoinInputTree) subInfo {
 		if node == nil {
@@ -277,10 +279,15 @@ func BuildHypergraphFromTree(relations []JoinRelationSpec, root *JoinInputTree) 
 		}
 		li := collect(node.Left)
 		ri := collect(node.Right)
+		start := uint32(len(opsSlab))
+		opsSlab = append(opsSlab, opsSlab[li.opsStart:li.opsStart+li.opsLen]...)
+		opsSlab = append(opsSlab, opsSlab[ri.opsStart:ri.opsStart+ri.opsLen]...)
+		opsSlab = append(opsSlab, node)
 		si := subInfo{
-			rels:   li.rels.Union(ri.rels),
-			relSet: li.relSet.Union(ri.relSet),
-			ops:    append(append(slices.Clone(li.ops), ri.ops...), node),
+			rels:     li.rels.Union(ri.rels),
+			relSet:   li.relSet.Union(ri.relSet),
+			opsStart: start,
+			opsLen:   uint32(len(opsSlab)) - start,
 		}
 		infoMap[node] = si
 		return si
@@ -330,7 +337,7 @@ func BuildHypergraphFromTree(relations []JoinRelationSpec, root *JoinInputTree) 
 		var rules []ConflictRule
 
 		// CD-C left child conflicts: check every operator o_a inside Left subtree.
-		for _, opA := range lInfo.ops {
+		for _, opA := range opsSlab[lInfo.opsStart : lInfo.opsStart+lInfo.opsLen] {
 			la := infoMap[opA.Left].rels
 			ra := infoMap[opA.Right].rels
 			// Check associativity: (R1 opA R2) opB R3 == R1 opA (R2 opB R3)
@@ -344,7 +351,7 @@ func BuildHypergraphFromTree(relations []JoinRelationSpec, root *JoinInputTree) 
 		}
 
 		// CD-C right child conflicts: check every operator o_a inside Right subtree.
-		for _, opA := range rInfo.ops {
+		for _, opA := range opsSlab[rInfo.opsStart : rInfo.opsStart+rInfo.opsLen] {
 			la := infoMap[opA.Left].rels
 			ra := infoMap[opA.Right].rels
 			// Check reverse associativity: R1 opB (R2 opA R3) == (R1 opB R2) opA R3.
@@ -1441,7 +1448,9 @@ type joinStepEval struct {
 	outDistColsInline [4]string
 	outDistColsLen    int
 	outDistColsExtra  []string
-	outOrdering       []string
+	outOrderingInline [4]string
+	outOrderingLen    int
+	outOrderingExtra  []string
 	outRows           float64
 	outWidth          float64
 	cost              Cost
@@ -1468,22 +1477,43 @@ func (e *joinStepEval) outDistColsSlice() []string {
 	return e.outDistColsInline[:e.outDistColsLen]
 }
 
+func (e *joinStepEval) setOutOrdering(cols []string) {
+	e.outOrderingLen = len(cols)
+	if len(cols) <= len(e.outOrderingInline) {
+		copy(e.outOrderingInline[:], cols)
+		e.outOrderingExtra = nil
+		return
+	}
+	e.outOrderingExtra = slices.Clone(cols)
+}
+
+func (e *joinStepEval) outOrderingSlice() []string {
+	if e.outOrderingLen == 0 {
+		return nil
+	}
+	if e.outOrderingExtra != nil {
+		return e.outOrderingExtra
+	}
+	return e.outOrderingInline[:e.outOrderingLen]
+}
+
 func (e *joinStepEval) materialize(arena *joinNodeArena, preds []JoinEdgeInput) *JoinTreeNode {
 	var node *JoinTreeNode
 	var edges []JoinEdgeInput
 	var distCols []string
 	var ordering []string
 	rawDistCols := e.outDistColsSlice()
+	rawOrdering := e.outOrderingSlice()
 	if arena != nil {
 		node = arena.allocNode()
 		edges = arena.copyEdges(preds)
 		distCols = arena.copyStrings(rawDistCols)
-		ordering = arena.copyStrings(e.outOrdering)
+		ordering = arena.copyStrings(rawOrdering)
 	} else {
 		node = &JoinTreeNode{}
 		edges = slices.Clone(preds)
 		distCols = slices.Clone(rawDistCols)
-		ordering = slices.Clone(e.outOrdering)
+		ordering = slices.Clone(rawOrdering)
 	}
 	*node = JoinTreeNode{
 		IsLeaf:         false,
@@ -1630,7 +1660,7 @@ func evalDistributedJoinStepWithIncumbent(
 		best.score = score
 		best.outDist = outDist
 		best.setOutDistCols(outDistCols)
-		best.outOrdering = outOrdering
+		best.setOutOrdering(outOrdering)
 		best.buildRight = br
 	}
 	consider := func(
