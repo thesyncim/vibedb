@@ -605,17 +605,8 @@ func (r *Runner) execQuery(
 		var sumBuf [md5.Size]byte
 		h.Sum(sumBuf[:0])
 		if rec.ExpectedHash != "" {
-			var hexBuf [md5.Size * 2]byte
-			hex.Encode(hexBuf[:], sumBuf[:])
-			if count != rec.ExpectedHashCount || string(hexBuf[:]) != rec.ExpectedHash {
-				return &Failure{
-					File:     file,
-					Line:     rec.Line,
-					SQL:      rec.SQL,
-					Expected: fmt.Sprintf("%d values hashing to %s", rec.ExpectedHashCount, rec.ExpectedHash),
-					Actual:   fmt.Sprintf("%d values hashing to %s", count, string(hexBuf[:])),
-					Message:  "query result hash mismatch",
-				}
+			if fail := checkQueryHash(file, rec, count, sumBuf); fail != nil {
+				return fail
 			}
 		}
 		return verifyLabel(file, rec, count, sumBuf, labels)
@@ -658,17 +649,8 @@ func (r *Runner) execQuery(
 
 	if rec.ExpectedHash != "" {
 		digest := hashValuesRaw(actualValues)
-		var hexBuf [md5.Size * 2]byte
-		hex.Encode(hexBuf[:], digest[:])
-		if len(actualValues) != rec.ExpectedHashCount || string(hexBuf[:]) != rec.ExpectedHash {
-			return &Failure{
-				File:     file,
-				Line:     rec.Line,
-				SQL:      rec.SQL,
-				Expected: fmt.Sprintf("%d values hashing to %s", rec.ExpectedHashCount, rec.ExpectedHash),
-				Actual:   fmt.Sprintf("%d values hashing to %s", len(actualValues), string(hexBuf[:])),
-				Message:  "query result hash mismatch",
-			}
+		if fail := checkQueryHash(file, rec, len(actualValues), digest); fail != nil {
+			return fail
 		}
 		return verifyLabel(file, rec, len(actualValues), digest, labels)
 	}
@@ -694,6 +676,22 @@ func (r *Runner) execQuery(
 	if rec.Label != "" {
 		digest := hashValuesRaw(actualValues)
 		return verifyLabel(file, rec, len(actualValues), digest, labels)
+	}
+	return nil
+}
+
+func checkQueryHash(file string, rec *Record, count int, digest [md5.Size]byte) *Failure {
+	var hexBuf [md5.Size * 2]byte
+	hex.Encode(hexBuf[:], digest[:])
+	if count != rec.ExpectedHashCount || string(hexBuf[:]) != rec.ExpectedHash {
+		return &Failure{
+			File:     file,
+			Line:     rec.Line,
+			SQL:      rec.SQL,
+			Expected: fmt.Sprintf("%d values hashing to %s", rec.ExpectedHashCount, rec.ExpectedHash),
+			Actual:   fmt.Sprintf("%d values hashing to %s", count, string(hexBuf[:])),
+			Message:  "query result hash mismatch",
+		}
 	}
 	return nil
 }

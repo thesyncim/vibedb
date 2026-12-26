@@ -92,8 +92,12 @@ func (l *MicroBlockLeaf) ResetBuild(vals []int64, validMask []uint64) error {
 	if n > LeafMaxRows {
 		return ErrTooManyRows
 	}
+	mbCount := (n + MicroBlockRows - 1) / MicroBlockRows
+	if validMask != nil && len(validMask) < mbCount {
+		return ErrCorrupt
+	}
 	l.rows = n
-	l.mbCount = (n + MicroBlockRows - 1) / MicroBlockRows
+	l.mbCount = mbCount
 	l.payload = l.payload[:0]
 
 	var scratch [MicroBlockRows]int64
@@ -122,9 +126,7 @@ func (l *MicroBlockLeaf) ResetBuild(vals []int64, validMask []uint64) error {
 	return nil
 }
 
-func encodeMicroBlock(payload *[]byte, vals []int64, validMask uint64, reuseOff int) MicroBlockHeader {
-	rc := len(vals)
-	var minV, maxV int64
+func minMaxMasked(vals []int64, validMask uint64) (minV, maxV int64, empty bool) {
 	first := true
 	w := validMask
 	for w != 0 {
@@ -143,7 +145,13 @@ func encodeMicroBlock(payload *[]byte, vals []int64, validMask uint64, reuseOff 
 		}
 		w &= w - 1
 	}
-	if first {
+	return minV, maxV, first
+}
+
+func encodeMicroBlock(payload *[]byte, vals []int64, validMask uint64, reuseOff int) MicroBlockHeader {
+	rc := len(vals)
+	minV, maxV, empty := minMaxMasked(vals, validMask)
+	if empty {
 		return MicroBlockHeader{
 			ValidMask: 0,
 			RowCount:  uint8(rc),
@@ -286,19 +294,8 @@ func (l *MicroBlockLeaf) ScanBetweenInto(lo, hi int64, dst []uint32, rowBase uin
 		}
 		st.BlocksScanned++
 		base := rowBase + uint32(mb<<6)
-		// Constant micro-block fast path: zero unpacking.
-		if h.BitWidth == 0 {
-			if h.Min >= lo && h.Min <= hi {
-				w := h.ValidMask
-				for w != 0 {
-					j := bits.TrailingZeros64(w)
-					dst = append(dst, base+uint32(j))
-					w &= w - 1
-				}
-			}
-			continue
-		}
-		// Full-contained zone-map fast path: every valid row matches.
+		// Fully contained zone-map fast path (also covers constant BitWidth == 0 blocks):
+		// every valid row matches without unpacking.
 		if h.Min >= lo && h.Max <= hi {
 			w := h.ValidMask
 			for w != 0 {
@@ -367,27 +364,9 @@ func (l *MicroBlockLeaf) PatchRow(row int, val int64, valid bool) (int, error) {
 	}
 
 	// Determine whether new encoded width fits in place inside oldH.DataLen.
-	var minV, maxV int64
-	first := true
-	w := vm
-	for w != 0 {
-		j := bits.TrailingZeros64(w)
-		v := vals[j]
-		if first {
-			minV, maxV = v, v
-			first = false
-		} else {
-			if v < minV {
-				minV = v
-			}
-			if v > maxV {
-				maxV = v
-			}
-		}
-		w &= w - 1
-	}
+	minV, maxV, empty := minMaxMasked(vals[:rc], vm)
 	newLen := 0
-	if !first {
+	if !empty {
 		bw := uint8(bits.Len64(uint64(maxV) - uint64(minV)))
 		if bw > 0 {
 			newLen = (MicroBlockRows*int(bw) + 7) / 8
@@ -567,8 +546,29 @@ func DecodeMBS1Into(dst *MicroBlockLeaf, src []byte) error {
 		if h.BitWidth > 64 || h.RowCount > MicroBlockRows {
 			return ErrCorrupt
 		}
-		if h.ValidMask != 0 && h.Min > h.Max {
+		if i < int(mbCount)-1 && h.RowCount != MicroBlockRows {
 			return ErrCorrupt
+		}
+		if h.RowCount < MicroBlockRows {
+			allowedMask := (uint64(1) << uint(h.RowCount)) - 1
+			if h.ValidMask&^allowedMask != 0 {
+				return ErrCorrupt
+			}
+		}
+		if h.ValidMask != 0 {
+			if h.Min > h.Max {
+				return ErrCorrupt
+			}
+			if h.BitWidth == 0 {
+				if h.Min != h.Max {
+					return ErrCorrupt
+				}
+			} else {
+				needLen := (MicroBlockRows*int(h.BitWidth) + 7) / 8
+				if int(h.DataLen) < needLen {
+					return ErrCorrupt
+				}
+			}
 		}
 		if uint64(h.DataOff)+uint64(h.DataLen) > uint64(pLen) {
 			return ErrCorrupt

@@ -997,7 +997,7 @@ func readFileMetaData(src []byte) (FileMetaData, error) {
 	var sumRows int64
 	for i := range m.RowGroups {
 		rg := &m.RowGroups[i]
-		if rg.NumRows < 0 || len(rg.Columns) != len(m.Schema.Columns) {
+		if rg.NumRows < 0 || rg.NumRows > m.NumRows-sumRows || len(rg.Columns) != len(m.Schema.Columns) {
 			return FileMetaData{}, ErrCorrupt
 		}
 		sumRows += rg.NumRows
@@ -1357,7 +1357,7 @@ func lz4RawCompressInto(dst, src []byte, ht *[lz4HashSize]int) []byte {
 		return dst
 	}
 	if n < 13 {
-		dst = lz4WriteLen(dst, n, true)
+		dst = lz4WriteLen(dst, n)
 		return append(dst, src...)
 	}
 	for i := range ht {
@@ -1396,17 +1396,11 @@ func lz4RawCompressInto(dst, src []byte, ht *[lz4HashSize]int) []byte {
 		i += ml
 		anchor = i
 	}
-	litLen := n - anchor
-	tokLit := min(litLen, 15)
-	dst = append(dst, byte(tokLit<<4))
-	if litLen >= 15 {
-		dst = lz4WriteExtLen(dst, litLen-15)
-	}
+	dst = lz4WriteLen(dst, n-anchor)
 	return append(dst, src[anchor:]...)
 }
 
-func lz4WriteLen(dst []byte, litLen int, final bool) []byte {
-	_ = final
+func lz4WriteLen(dst []byte, litLen int) []byte {
 	tokLit := min(litLen, 15)
 	dst = append(dst, byte(tokLit<<4))
 	if litLen >= 15 {
@@ -1569,21 +1563,21 @@ func rleDecodeHybridInto(dst []uint32, src []byte, bitWidth int, count int) ([]u
 			}
 		} else {
 			groups := h >> 1
-			if groups == 0 {
+			if groups == 0 || groups > uint64(len(src)-pos)/uint64(bitWidth) {
 				return dst[:0], ErrCorrupt
 			}
-			totalVals := groups * 8
 			byteLen := groups * uint64(bitWidth)
-			if byteLen > uint64(len(src)-pos) {
-				return dst[:0], ErrCorrupt
-			}
 			mask := uint64(1)<<bitWidth - 1
 			if bitWidth == 32 {
 				mask = 0xFFFFFFFF
 			}
 			var bitPos uint
 			base := pos
-			need := min(int(totalVals), count-len(dst))
+			rem := count - len(dst)
+			need := rem
+			if groups <= uint64(rem/8) {
+				need = int(groups * 8)
+			}
 			for range need {
 				var val uint64
 				bitsRead := uint(0)
@@ -2008,11 +2002,9 @@ func writeColumnChunk(
 	}
 	var nullCount int64
 	sc.idxBuf = sc.idxBuf[:0]
-	hasNull := false
 	for i := start; i < end; i++ {
 		if in.Valid != nil && !in.Valid[i] {
 			nullCount++
-			hasNull = true
 			sc.idxBuf = append(sc.idxBuf, 0)
 		} else {
 			sc.idxBuf = append(sc.idxBuf, 1)
@@ -2113,7 +2105,6 @@ func writeColumnChunk(
 		encodings = []int32{EncodingPlain, EncodingRLE}
 	}
 
-	_ = hasNull
 	cc := ColumnChunkMeta{
 		Type:      cs.Type,
 		Encodings: encodings,
@@ -2425,7 +2416,7 @@ func OpenParquetReader(r io.ReaderAt, size int64) (*ParquetReader, error) {
 }
 
 func (p *ParquetReader) readExactRange(dst []byte, off int64, length int64) ([]byte, error) {
-	if off < 4 || length < 0 || off > p.size-8 || length > p.size-8-off {
+	if off < 4 || length < 0 || length > math.MaxInt || off > p.size-8 || length > p.size-8-off {
 		return dst[:0], ErrCorrupt
 	}
 	n := int(length)
@@ -2604,6 +2595,9 @@ func decodeColumnChunkInto(
 
 		switch ph.Type {
 		case pageTypeDictionary:
+			if hasDict {
+				return ErrCorrupt
+			}
 			hasDict = true
 			dictCount = int(ph.NumValues)
 			if err := decodeDictionaryPage(cs.Type, page, dictCount, sc); err != nil {
@@ -2673,6 +2667,9 @@ func decodeColumnChunkInto(
 }
 
 func decodeDictionaryPage(colType int32, page []byte, count int, sc *ParquetScratch) error {
+	if count < 0 {
+		return ErrCorrupt
+	}
 	switch colType {
 	case TypeByteArr:
 		sc.dictArena = append(sc.dictArena[:0], page...)
@@ -2681,11 +2678,12 @@ func decodeDictionaryPage(colType int32, page []byte, count int, sc *ParquetScra
 			if len(sc.dictArena)-pos < 4 {
 				return ErrCorrupt
 			}
-			ln := int(binary.LittleEndian.Uint32(sc.dictArena[pos : pos+4]))
+			lnU := binary.LittleEndian.Uint32(sc.dictArena[pos : pos+4])
 			pos += 4
-			if ln < 0 || len(sc.dictArena)-pos < ln {
+			if uint64(lnU) > uint64(len(sc.dictArena)-pos) {
 				return ErrCorrupt
 			}
+			ln := int(lnU)
 			sc.dictOff = append(sc.dictOff, uint32(pos))
 			sc.dictLen = append(sc.dictLen, uint32(ln))
 			pos += ln
@@ -2694,28 +2692,28 @@ func decodeDictionaryPage(colType int32, page []byte, count int, sc *ParquetScra
 			return ErrCorrupt
 		}
 	case TypeInt32:
-		if len(page) != count*4 {
+		if int64(count)*4 != int64(len(page)) {
 			return ErrCorrupt
 		}
 		for i := range count {
 			sc.dictI32 = append(sc.dictI32, int32(binary.LittleEndian.Uint32(page[i*4:])))
 		}
 	case TypeInt64:
-		if len(page) != count*8 {
+		if int64(count)*8 != int64(len(page)) {
 			return ErrCorrupt
 		}
 		for i := range count {
 			sc.dictI64 = append(sc.dictI64, int64(binary.LittleEndian.Uint64(page[i*8:])))
 		}
 	case TypeFloat:
-		if len(page) != count*4 {
+		if int64(count)*4 != int64(len(page)) {
 			return ErrCorrupt
 		}
 		for i := range count {
 			sc.dictF32 = append(sc.dictF32, math.Float32frombits(binary.LittleEndian.Uint32(page[i*4:])))
 		}
 	case TypeDouble:
-		if len(page) != count*8 {
+		if int64(count)*8 != int64(len(page)) {
 			return ErrCorrupt
 		}
 		for i := range count {
@@ -2819,11 +2817,12 @@ func applyDictCodes(
 				dst.Bytes = append(dst.Bytes, nil)
 				continue
 			}
-			c := int(codes[k])
+			raw := codes[k]
 			k++
-			if c >= dictCount {
+			if uint64(raw) >= uint64(dictCount) {
 				return ErrCorrupt
 			}
+			c := int(raw)
 			dOff := sc.dictOff[c]
 			dLen := sc.dictLen[c]
 			b := sc.dictArena[dOff : dOff+dLen]
@@ -2837,12 +2836,12 @@ func applyDictCodes(
 				dst.Int32s = append(dst.Int32s, 0)
 				continue
 			}
-			c := int(codes[k])
+			raw := codes[k]
 			k++
-			if c >= dictCount {
+			if uint64(raw) >= uint64(dictCount) {
 				return ErrCorrupt
 			}
-			dst.Int32s = append(dst.Int32s, sc.dictI32[c])
+			dst.Int32s = append(dst.Int32s, sc.dictI32[raw])
 		}
 	case TypeInt64:
 		for r := range nVals {
@@ -2850,12 +2849,12 @@ func applyDictCodes(
 				dst.Int64s = append(dst.Int64s, 0)
 				continue
 			}
-			c := int(codes[k])
+			raw := codes[k]
 			k++
-			if c >= dictCount {
+			if uint64(raw) >= uint64(dictCount) {
 				return ErrCorrupt
 			}
-			dst.Int64s = append(dst.Int64s, sc.dictI64[c])
+			dst.Int64s = append(dst.Int64s, sc.dictI64[raw])
 		}
 	case TypeFloat:
 		for r := range nVals {
@@ -2863,12 +2862,12 @@ func applyDictCodes(
 				dst.Floats = append(dst.Floats, 0)
 				continue
 			}
-			c := int(codes[k])
+			raw := codes[k]
 			k++
-			if c >= dictCount {
+			if uint64(raw) >= uint64(dictCount) {
 				return ErrCorrupt
 			}
-			dst.Floats = append(dst.Floats, sc.dictF32[c])
+			dst.Floats = append(dst.Floats, sc.dictF32[raw])
 		}
 	case TypeDouble:
 		for r := range nVals {
@@ -2876,12 +2875,12 @@ func applyDictCodes(
 				dst.Doubles = append(dst.Doubles, 0)
 				continue
 			}
-			c := int(codes[k])
+			raw := codes[k]
 			k++
-			if c >= dictCount {
+			if uint64(raw) >= uint64(dictCount) {
 				return ErrCorrupt
 			}
-			dst.Doubles = append(dst.Doubles, sc.dictF64[c])
+			dst.Doubles = append(dst.Doubles, sc.dictF64[raw])
 		}
 	default:
 		return ErrUnsupportedEncoding
@@ -2907,7 +2906,7 @@ func decodePlainInto(dst *ColumnBatch, colType int32, body []byte, nVals, nonNul
 			k++
 		}
 	case TypeInt32:
-		if len(body) != nonNull*4 {
+		if int64(nonNull)*4 != int64(len(body)) {
 			return ErrCorrupt
 		}
 		for r := range nVals {
@@ -2919,7 +2918,7 @@ func decodePlainInto(dst *ColumnBatch, colType int32, body []byte, nVals, nonNul
 			pos += 4
 		}
 	case TypeInt64:
-		if len(body) != nonNull*8 {
+		if int64(nonNull)*8 != int64(len(body)) {
 			return ErrCorrupt
 		}
 		for r := range nVals {
@@ -2931,7 +2930,7 @@ func decodePlainInto(dst *ColumnBatch, colType int32, body []byte, nVals, nonNul
 			pos += 8
 		}
 	case TypeFloat:
-		if len(body) != nonNull*4 {
+		if int64(nonNull)*4 != int64(len(body)) {
 			return ErrCorrupt
 		}
 		for r := range nVals {
@@ -2943,7 +2942,7 @@ func decodePlainInto(dst *ColumnBatch, colType int32, body []byte, nVals, nonNul
 			pos += 4
 		}
 	case TypeDouble:
-		if len(body) != nonNull*8 {
+		if int64(nonNull)*8 != int64(len(body)) {
 			return ErrCorrupt
 		}
 		for r := range nVals {
@@ -2963,11 +2962,12 @@ func decodePlainInto(dst *ColumnBatch, colType int32, body []byte, nVals, nonNul
 			if len(body)-pos < 4 {
 				return ErrCorrupt
 			}
-			ln := int(binary.LittleEndian.Uint32(body[pos : pos+4]))
+			lnU := binary.LittleEndian.Uint32(body[pos : pos+4])
 			pos += 4
-			if ln < 0 || len(body)-pos < ln {
+			if uint64(lnU) > uint64(len(body)-pos) {
 				return ErrCorrupt
 			}
+			ln := int(lnU)
 			off := len(dst.Arena)
 			dst.Arena = append(dst.Arena, body[pos:pos+ln]...)
 			dst.Bytes = append(dst.Bytes, dst.Arena[off:off+ln])

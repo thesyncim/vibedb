@@ -232,10 +232,11 @@ type CompressedCache struct {
 	hotUsed int
 
 	// Ghost ring remembers recently scan-evicted small-queue page IDs.
-	ghostRing []uint64
-	ghostMask uint64
-	ghostHead int
-	ghostUsed int
+	ghostRing  []uint64
+	ghostValid []uint64
+	ghostMask  uint64
+	ghostHead  int
+	ghostUsed  int
 
 	// Warm compressed circular log ring (LZ4 / VRA1 rANS).
 	warmRing      []byte
@@ -268,7 +269,13 @@ func NewCompressedCache(cfg Config) (*CompressedCache, error) {
 	if cfg.PageSize < minPageSize || cfg.PageSize > maxPageSize || cfg.ResidentBytes <= 0 {
 		return nil, ErrInvalidConfig
 	}
+	if cfg.Codec != CodecAuto && cfg.Codec != CodecLZ4 && cfg.Codec != CodecRANS {
+		return nil, ErrInvalidConfig
+	}
 	hotFrac := cfg.HotFraction
+	if math.IsNaN(hotFrac) || math.IsInf(hotFrac, 0) {
+		return nil, ErrInvalidConfig
+	}
 	if hotFrac == 0 {
 		hotFrac = defaultHotFraction
 	}
@@ -303,6 +310,7 @@ func NewCompressedCache(cfg Config) (*CompressedCache, error) {
 		estWarmEntries = max(warmBudget/64, 64)
 	}
 	ghostCap := nextPow2(max(mainCap, 16))
+	ghostValidWords := (ghostCap + 63) / 64
 	indexCap := nextPow2((hotCap + estWarmEntries) * 2)
 	sketch := newCountMinSketch(hotCap + estWarmEntries)
 
@@ -311,6 +319,7 @@ func NewCompressedCache(cfg Config) (*CompressedCache, error) {
 		smallCap*4 +
 		mainCap*4 +
 		ghostCap*8 +
+		ghostValidWords*8 +
 		estWarmEntries*24 +
 		indexCap*16 +
 		len(sketch.data)
@@ -322,8 +331,9 @@ func NewCompressedCache(cfg Config) (*CompressedCache, error) {
 		estWarmEntries = max(warmBudget/256, 16)
 		indexCap = nextPow2((hotCap + estWarmEntries) * 2)
 		ghostCap = nextPow2(max(mainCap, 8))
+		ghostValidWords = (ghostCap + 63) / 64
 		sketch = newCountMinSketch(hotCap + estWarmEntries)
-		metaBytes = hotCap*16 + hotCap*4 + smallCap*4 + mainCap*4 + ghostCap*8 + estWarmEntries*24 + indexCap*16 + len(sketch.data)
+		metaBytes = hotCap*16 + hotCap*4 + smallCap*4 + mainCap*4 + ghostCap*8 + ghostValidWords*8 + estWarmEntries*24 + indexCap*16 + len(sketch.data)
 		dataBudget = cfg.ResidentBytes - metaBytes
 	}
 	if dataBudget < cfg.PageSize*2 {
@@ -362,6 +372,7 @@ func NewCompressedCache(cfg Config) (*CompressedCache, error) {
 		mainQ:        make([]uint32, mainCap),
 		freeHot:      freeHot,
 		ghostRing:    make([]uint64, ghostCap),
+		ghostValid:   make([]uint64, ghostValidWords),
 		ghostMask:    uint64(ghostCap - 1),
 		warmRing:     make([]byte, warmBytes),
 		warmEntries:  make([]warmEntry, estWarmEntries),
@@ -445,12 +456,7 @@ func (c *CompressedCache) Put(pageID uint64, page []byte) error {
 			return nil
 		}
 		// Invalidate stale warm entry before re-inserting updated bytes.
-		c.removeIndex(pageID)
-		c.warmEntries[slot.index].valid = 0
-		c.warmUsed -= int(c.warmEntries[slot.index].compLen)
-		c.warmOrigUsed -= int(c.warmEntries[slot.index].origLen)
-		c.warmCount--
-		c.advanceWarmTailToLive()
+		c.invalidateWarmEntryLocked(slot.index, pageID)
 	}
 
 	inGhost := c.consumeGhost(pageID)
@@ -516,18 +522,20 @@ func (c *CompressedCache) peekHotVictim() (uint32, bool) {
 	return 0, false
 }
 
+func (c *CompressedCache) invalidateWarmEntryLocked(warmIdx uint32, pageID uint64) {
+	we := &c.warmEntries[warmIdx]
+	we.valid = 0
+	c.warmUsed -= int(we.compLen)
+	c.warmOrigUsed -= int(we.origLen)
+	c.warmCount--
+	c.removeIndex(pageID)
+	c.advanceWarmTailToLive()
+}
+
 func (c *CompressedCache) promoteWarmLocked(warmIdx uint32, pageID uint64, plain []byte) {
 	// Copy plain into internal promoteBuf only if needed; plain already holds uncompressed bytes.
 	copy(c.promoteBuf[:len(plain)], plain)
-	we := &c.warmEntries[warmIdx]
-	compLen := int(we.compLen)
-	origLen := int(we.origLen)
-	c.warmEntries[warmIdx].valid = 0
-	c.warmUsed -= compLen
-	c.warmOrigUsed -= origLen
-	c.warmCount--
-	c.advanceWarmTailToLive()
-	c.removeIndex(pageID)
+	c.invalidateWarmEntryLocked(warmIdx, pageID)
 	c.consumeGhost(pageID)
 	c.stats.HotPromotions++
 	_ = c.insertHotLocked(pageID, c.promoteBuf[:len(plain)], queueMain)
@@ -852,9 +860,10 @@ func (c *CompressedCache) removeIndex(pageID uint64) {
 }
 
 func (c *CompressedCache) pushGhost(pageID uint64) {
-	// Store 1-based sentinel via pageID+1 so zero stays distinguishable? Use scan over ghostUsed.
-	c.ghostRing[c.ghostHead] = pageID
-	c.ghostHead = (c.ghostHead + 1) & int(c.ghostMask)
+	idx := c.ghostHead
+	c.ghostRing[idx] = pageID
+	c.ghostValid[idx>>6] |= uint64(1) << uint(idx&63)
+	c.ghostHead = (idx + 1) & int(c.ghostMask)
 	if c.ghostUsed < len(c.ghostRing) {
 		c.ghostUsed++
 	}
@@ -865,8 +874,10 @@ func (c *CompressedCache) consumeGhost(pageID uint64) bool {
 		return false
 	}
 	for i := range c.ghostUsed {
-		if c.ghostRing[i] == pageID {
-			c.ghostRing[i] = math.MaxUint64
+		w := i >> 6
+		m := uint64(1) << uint(i&63)
+		if c.ghostValid[w]&m != 0 && c.ghostRing[i] == pageID {
+			c.ghostValid[w] &^= m
 			return true
 		}
 	}

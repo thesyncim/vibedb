@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"math"
 	"slices"
 )
 
@@ -99,7 +100,7 @@ func (r *Run) FindLeavesInto(col uint16, code uint64, dst []uint64) []uint64 {
 
 // MarshalRunInto encodes r into canonical DRUN binary format with Castagnoli CRC32C.
 func (r *Run) MarshalRunInto(dst []byte) ([]byte, error) {
-	if r == nil {
+	if r == nil || uint64(len(r.Entries)) > math.MaxUint32 {
 		return dst, ErrCorruptRun
 	}
 	start := len(dst)
