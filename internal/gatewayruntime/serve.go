@@ -424,6 +424,16 @@ func newReplicatedCatalogGateway(
 		return nil, nil, nil, nil, nil, err
 	}
 	var resumedSession *gateway.NativeSession
+	openAndSettle := func(targetRoute gateway.ReplicatedRoute, path string, snapshot *gateway.Snapshot) (*gateway.NativeSession, error) {
+		nextSession, openErr := newSession(targetRoute, path, snapshot)
+		if openErr != nil {
+			return nil, openErr
+		}
+		if openErr = settleReplicatedCatalogSessionStartup(authorizedContext, nextSession, attempts, lease); openErr != nil {
+			return nil, openErr
+		}
+		return nextSession, nil
+	}
 	resumeCatalogHandoff := func() error {
 		// A crash can occur after the route-seed rename and before the handoff
 		// record reaches Complete. Reconcile that durable active cut first; the
@@ -451,13 +461,8 @@ func newReplicatedCatalogGateway(
 				if activeOK && bindingErr == nil && binding == handoff.NextBinding &&
 					handoff.CurrentJournalPath == expectedPath && handoff.NextJournalPath == expectedPath &&
 					catalogSessionHandoffPathsValid(handoff, journalPath) {
-					nextSession, openErr := newSession(activeRoute, expectedPath, active)
+					nextSession, openErr := openAndSettle(activeRoute, expectedPath, active)
 					if openErr != nil {
-						return openErr
-					}
-					if openErr = settleReplicatedCatalogSessionStartup(
-						authorizedContext, nextSession, attempts, lease,
-					); openErr != nil {
 						return openErr
 					}
 					resumedSession = nextSession
@@ -491,13 +496,8 @@ func newReplicatedCatalogGateway(
 					!catalogSessionHandoffPathsValid(handoff, journalPath) {
 					return errors.Join(digestErr, bindingErr, gateway.ErrReplicatedCatalogConflict)
 				}
-				nextSession, openErr := newSession(activeRoute, expectedPath, active)
+				nextSession, openErr := openAndSettle(activeRoute, expectedPath, active)
 				if openErr != nil {
-					return openErr
-				}
-				if openErr = settleReplicatedCatalogSessionStartup(
-					authorizedContext, nextSession, attempts, lease,
-				); openErr != nil {
 					return openErr
 				}
 				resumedSession = nextSession
@@ -667,13 +667,8 @@ func newReplicatedCatalogGateway(
 			}
 		}
 		if handoff.Phase <= catalogSessionHandoffOldSettled {
-			nextSession, err = newSession(pendingRoute, handoff.NextJournalPath, pending)
+			nextSession, err = openAndSettle(pendingRoute, handoff.NextJournalPath, pending)
 			if err != nil {
-				return err
-			}
-			if err = settleReplicatedCatalogSessionStartup(
-				authorizedContext, nextSession, attempts, lease,
-			); err != nil {
 				return err
 			}
 			handoff, err = catalogSessionHandoffPhaseAdvance(
@@ -687,13 +682,8 @@ func newReplicatedCatalogGateway(
 			}
 		}
 		if nextSession == nil {
-			nextSession, err = newSession(pendingRoute, handoff.NextJournalPath, pending)
+			nextSession, err = openAndSettle(pendingRoute, handoff.NextJournalPath, pending)
 			if err != nil {
-				return err
-			}
-			if err = settleReplicatedCatalogSessionStartup(
-				authorizedContext, nextSession, attempts, lease,
-			); err != nil {
 				return err
 			}
 		}

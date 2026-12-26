@@ -1016,38 +1016,33 @@ func (server *clusterControlServer) ServeLine(ctx context.Context, connection ne
 	if len(line) > clustercontrol.MaxRequestBytes {
 		return clustercontrol.ErrFrameBound
 	}
-	request, decodeErr := clustercontrol.DecodeRequest(line)
-	if decodeErr != nil {
-		requestID, _ := clustercontrol.NewRequestID()
-		response := clustercontrol.Response{Format: clustercontrol.Format, Op: clustercontrol.OpNodes, OK: false, RequestID: requestID, Error: boundedClusterControlError(decodeErr)}
+	writeResponse := func(response clustercontrol.Response) error {
 		encoded, encodeErr := clustercontrol.EncodeResponse(response)
 		if encodeErr != nil {
 			return encodeErr
 		}
 		_, writeErr := connection.Write(encoded)
 		return writeErr
+	}
+	request, decodeErr := clustercontrol.DecodeRequest(line)
+	if decodeErr != nil {
+		requestID, _ := clustercontrol.NewRequestID()
+		return writeResponse(clustercontrol.Response{
+			Format: clustercontrol.Format, Op: clustercontrol.OpNodes, OK: false,
+			RequestID: requestID, Error: boundedClusterControlError(decodeErr),
+		})
 	}
 	required := serviceauthz.CapabilityTopology
 	if request.Op == clustercontrol.OpJoin || request.Op == clustercontrol.OpRebalance || request.Op == clustercontrol.OpDecommission {
 		required |= serviceauthz.CapabilityMembership
 	}
 	if server.authorize != nil && !server.authorize(ctx, required) {
-		response := clustercontrol.Response{Format: clustercontrol.Format, Op: request.Op, RequestID: request.RequestID,
-			OK: false, Error: errClusterControlAuth.Error()}
-		encoded, encodeErr := clustercontrol.EncodeResponse(response)
-		if encodeErr != nil {
-			return encodeErr
-		}
-		_, writeErr := connection.Write(encoded)
-		return writeErr
+		return writeResponse(clustercontrol.Response{
+			Format: clustercontrol.Format, Op: request.Op, RequestID: request.RequestID,
+			OK: false, Error: errClusterControlAuth.Error(),
+		})
 	}
-	response := server.backend.ExecuteClusterControl(ctx, request)
-	encoded, err := clustercontrol.EncodeResponse(response)
-	if err != nil {
-		return err
-	}
-	_, err = connection.Write(encoded)
-	return err
+	return writeResponse(server.backend.ExecuteClusterControl(ctx, request))
 }
 
 type clusterControlContextKey struct{}

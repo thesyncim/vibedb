@@ -15,7 +15,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	"github.com/thesyncim/vibedb/internal/replicacontrol"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
@@ -47,28 +46,40 @@ func (adapter gatewayBackupCatalogAuthority) AdvanceOperation(ctx context.Contex
 	return adapter.authority.PublishOperation(ctx, expected, record)
 }
 
-func (runtime *gatewayBackupOperatorRuntime) Run(ctx context.Context, operation [sha256.Size]byte) (
-	record gateway.ReplicatedOperationRecord, certificate clusterbackup.Certificate, resultErr error,
-) {
+func (runtime *gatewayBackupOperatorRuntime) prepareRun(
+	ctx context.Context, operation [sha256.Size]byte, opName string,
+) (context.Context, *dbjob.Job, *gateway.BackupOperationController, *gateway.BackupRepositoryCoordinator, error) {
 	if runtime == nil || ctx == nil || operation == ([sha256.Size]byte{}) || runtime.authority == nil ||
 		runtime.gate == nil || runtime.repository == nil || runtime.opener == nil || runtime.observer == nil {
-		return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{}, errGatewayBackupOperator
+		return nil, nil, nil, nil, errGatewayBackupOperator
 	}
 	if !runtime.authorized() {
-		return record, certificate, gateway.ErrBackupOperation
+		return nil, nil, nil, nil, gateway.ErrBackupOperation
 	}
 	registry := dbjob.Registry{Store: runtime.authority, Coordinator: hex.EncodeToString(runtime.principal.Node[:])}
-	ctx, j, err := registry.Admit(ctx, "", dbjob.Spec{Kind: dbjob.Backup, Operation: "BACKUP"})
+	jobCtx, j, err := registry.Admit(ctx, "", dbjob.Spec{Kind: dbjob.Backup, Operation: opName})
 	if err != nil {
-		return record, certificate, err
+		return nil, nil, nil, nil, err
 	}
-	defer func() { resultErr = j.Complete(ctx, resultErr) }()
 	adapter := gatewayBackupCatalogAuthority{authority: runtime.authority}
 	lifecycle, err := gateway.NewBackupOperationController(adapter, runtime.gate, runtime.principal)
 	if err != nil {
-		return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{}, err
+		return jobCtx, j, nil, nil, err
 	}
 	coordinator, err := gateway.NewBackupRepositoryCoordinator(lifecycle, runtime.repository)
+	if err != nil {
+		return jobCtx, j, nil, nil, err
+	}
+	return jobCtx, j, lifecycle, coordinator, nil
+}
+
+func (runtime *gatewayBackupOperatorRuntime) Run(ctx context.Context, operation [sha256.Size]byte) (
+	record gateway.ReplicatedOperationRecord, certificate clusterbackup.Certificate, resultErr error,
+) {
+	ctx, j, lifecycle, coordinator, err := runtime.prepareRun(ctx, operation, "BACKUP")
+	if j != nil {
+		defer func() { resultErr = j.Complete(ctx, resultErr) }()
+	}
 	if err != nil {
 		return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{}, err
 	}
@@ -87,25 +98,10 @@ func (runtime *gatewayBackupOperatorRuntime) RunConsistent(
 	operation [sha256.Size]byte,
 	snapshotTimestamp hlc.Timestamp,
 ) (record gateway.ReplicatedOperationRecord, certificate clusterbackup.ConsistentCertificate, resultErr error) {
-	if runtime == nil || ctx == nil || operation == ([sha256.Size]byte{}) || runtime.authority == nil ||
-		runtime.gate == nil || runtime.repository == nil || runtime.opener == nil || runtime.observer == nil {
-		return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, errGatewayBackupOperator
+	ctx, j, lifecycle, coordinator, err := runtime.prepareRun(ctx, operation, "CONSISTENT BACKUP")
+	if j != nil {
+		defer func() { resultErr = j.Complete(ctx, resultErr) }()
 	}
-	if !runtime.authorized() {
-		return record, certificate, gateway.ErrBackupOperation
-	}
-	registry := dbjob.Registry{Store: runtime.authority, Coordinator: hex.EncodeToString(runtime.principal.Node[:])}
-	ctx, j, err := registry.Admit(ctx, "", dbjob.Spec{Kind: dbjob.Backup, Operation: "CONSISTENT BACKUP"})
-	if err != nil {
-		return record, certificate, err
-	}
-	defer func() { resultErr = j.Complete(ctx, resultErr) }()
-	adapter := gatewayBackupCatalogAuthority{authority: runtime.authority}
-	lifecycle, err := gateway.NewBackupOperationController(adapter, runtime.gate, runtime.principal)
-	if err != nil {
-		return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
-	}
-	coordinator, err := gateway.NewBackupRepositoryCoordinator(lifecycle, runtime.repository)
 	if err != nil {
 		return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
 	}
@@ -123,41 +119,19 @@ func (resolver *gatewayBackupLeaderResolver) ResolveConsistentBackupLeader(
 	ctx context.Context,
 	group raftmember.GroupKey,
 ) (uint64, clusterbackup.ConsistentArtifactExporter, func(context.Context) (clusterbackup.ClockProbeResult, error), error) {
-	if resolver == nil || ctx == nil {
-		return 0, nil, nil, errGatewayBackupRemote
+	member, client, err := resolver.resolveLeaderClient(ctx, group)
+	if err != nil {
+		return 0, nil, nil, err
 	}
-	route, found := resolver.routes[group]
-	if !found {
-		return 0, nil, nil, errGatewayBackupRemote
+	operation := resolver.operation
+	probeClock := func(probeCtx context.Context) (clusterbackup.ClockProbeResult, error) {
+		return client.ProbeClock(probeCtx, clusterbackup.LiveRequest{
+			Operation:    operation,
+			Group:        group,
+			SourceMember: member,
+		})
 	}
-	step := gatewayBackupObservationStep(resolver.operation, group)
-	var observed error
-	for _, endpoint := range route.replicas {
-		request := replicacontrol.Request{Operation: resolver.operation, Step: step, Group: group,
-			TargetMember: endpoint.Member, ExpectedReplicaSetVersion: route.replicaSetVersion}
-		observation, err := resolver.observer.Observe(ctx, endpoint.Node, request)
-		if err == nil && observation.Status.MemberID == endpoint.Member &&
-			observation.Status.LeaderID == endpoint.Member && observation.Status.Term != 0 {
-			node := endpoint.Node
-			member := endpoint.Member
-			operation := resolver.operation
-			client := clusterbackup.LiveClient{Open: func(openCtx context.Context) (rafttransport.PeerConnection, error) {
-				return resolver.opener.OpenShardControl(openCtx, node)
-			}, ReadDeadline: resolver.read, WriteDeadline: resolver.write}
-			probeClock := func(probeCtx context.Context) (clusterbackup.ClockProbeResult, error) {
-				return client.ProbeClock(probeCtx, clusterbackup.LiveRequest{
-					Operation:    operation,
-					Group:        group,
-					SourceMember: member,
-				})
-			}
-			return member, client, probeClock, nil
-		}
-		if err != nil {
-			observed = err
-		}
-	}
-	return 0, nil, nil, backupLeaderUnavailable(group, observed)
+	return member, client, probeClock, nil
 }
 
 var _ gateway.ConsistentBackupLeaderResolver = (*gatewayBackupLeaderResolver)(nil)
@@ -169,6 +143,88 @@ const gatewayBackupCatalogAttempts = 3
 type gatewayBackupCatalogReader interface {
 	Read(context.Context) (*gateway.Snapshot, error)
 	ReadOperation(context.Context, [32]byte) (gateway.ReplicatedOperationRecord, error)
+}
+
+type gatewayBackupAttempt struct {
+	snapshot  *gateway.Snapshot
+	cut       clusterbackup.CatalogCut
+	routes    []gateway.ReplicatedRoute
+	record    gateway.ReplicatedOperationRecord
+	submitted bool
+}
+
+func prepareGatewayBackupAttempt(
+	ctx context.Context,
+	operation [sha256.Size]byte,
+	catalog gatewayBackupCatalogReader,
+) (gatewayBackupAttempt, gateway.ReplicatedOperationRecord, bool, error) {
+	snapshot, err := catalog.Read(ctx)
+	if err != nil {
+		return gatewayBackupAttempt{}, gateway.ReplicatedOperationRecord{}, false, err
+	}
+	cut, routes, err := gateway.BackupCatalogCut(snapshot)
+	if err != nil {
+		return gatewayBackupAttempt{}, gateway.ReplicatedOperationRecord{}, false, err
+	}
+	record, err := gateway.NewBackupOperation(operation, cut)
+	if err != nil {
+		return gatewayBackupAttempt{}, gateway.ReplicatedOperationRecord{}, false, err
+	}
+	attempt := gatewayBackupAttempt{snapshot: snapshot, cut: cut, routes: routes, record: record}
+	stored, readErr := catalog.ReadOperation(ctx, operation)
+	if errors.Is(readErr, gateway.ErrReplicatedOperationMissing) {
+		return attempt, gateway.ReplicatedOperationRecord{}, false, nil
+	}
+	if readErr != nil {
+		return gatewayBackupAttempt{}, gateway.ReplicatedOperationRecord{}, false, readErr
+	}
+	// Existing operations may already have published a certificate.
+	if err := dbjob.Seal(ctx); err != nil {
+		return gatewayBackupAttempt{}, gateway.ReplicatedOperationRecord{}, false, err
+	}
+	if stored.ID != record.ID || stored.Kind != record.Kind {
+		return gatewayBackupAttempt{}, gateway.ReplicatedOperationRecord{}, false, gateway.ErrBackupOperation
+	}
+	attempt.submitted = true
+	return attempt, stored, true, nil
+}
+
+func (a gatewayBackupAttempt) certify(
+	ctx context.Context,
+	catalog gatewayBackupCatalogReader,
+	lifecycle *gateway.BackupOperationController,
+	cuts []clusterbackup.GroupCut,
+) error {
+	if err := gateway.CheckBackupCutFences(a.snapshot, a.routes, cuts); err != nil {
+		return err
+	}
+	again, err := catalog.Read(ctx)
+	if err != nil {
+		return err
+	}
+	digest, err := gateway.CatalogSnapshotDigest(again)
+	if err != nil {
+		return err
+	}
+	if again.Generation() != a.cut.Generation || digest != a.cut.Digest {
+		return fmt.Errorf("%w: catalog generation %d became %d during collection",
+			gateway.ErrBackupCatalogDrift, a.cut.Generation, again.Generation())
+	}
+	if a.submitted {
+		return nil
+	}
+	if err := dbjob.Report(ctx, uint64(len(cuts))); err != nil {
+		return err
+	}
+	if err := dbjob.Seal(ctx); err != nil {
+		return err
+	}
+	return lifecycle.Submit(ctx, a.record)
+}
+
+func gatewayBackupOperationDrifted(stored, record gateway.ReplicatedOperationRecord) bool {
+	return stored.CatalogGeneration != record.CatalogGeneration ||
+		stored.IntentDigest != record.IntentDigest || !bytes.Equal(stored.Intent, record.Intent)
 }
 
 // runGatewayBackupAttempts collects one backup from a catalog inventory and
@@ -184,86 +240,37 @@ func runGatewayBackupAttempts(ctx context.Context, operation [sha256.Size]byte,
 ) (gateway.ReplicatedOperationRecord, clusterbackup.Certificate, error) {
 	var drift error
 	for attempt := 0; attempt < gatewayBackupCatalogAttempts; attempt++ {
-		snapshot, err := catalog.Read(ctx)
+		state, stored, exists, err := prepareGatewayBackupAttempt(ctx, operation, catalog)
 		if err != nil {
 			return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{}, err
 		}
-		cut, routes, err := gateway.BackupCatalogCut(snapshot)
-		if err != nil {
-			return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{}, err
-		}
-		record, err := gateway.NewBackupOperation(operation, cut)
-		if err != nil {
-			return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{}, err
-		}
-		submitted := false
-		stored, readErr := catalog.ReadOperation(ctx, operation)
-		switch {
-		case readErr == nil:
-			// Existing operations may already have published a certificate.
-			if err := dbjob.Seal(ctx); err != nil {
-				return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{}, err
-			}
-			if stored.ID != record.ID || stored.Kind != record.Kind {
-				return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{}, gateway.ErrBackupOperation
-			}
-			if stored.Cursor[0] == record.Cursor[0] {
+		if exists {
+			if stored.Cursor[0] == state.record.Cursor[0] {
 				if next, published, found, err := coordinator.ResumePublishedCollection(ctx, stored, true, hlc.Timestamp{}); err != nil || found {
 					return next, published.Certificate, err
 				}
 			}
-			if !stored.Equal(record) && (stored.CatalogGeneration != record.CatalogGeneration ||
-				stored.IntentDigest != record.IntentDigest || !bytes.Equal(stored.Intent, record.Intent)) {
-				if stored.Cursor[0] != record.Cursor[0] {
-					return coordinator.ResumePartialExport(ctx, stored)
+			if !stored.Equal(state.record) {
+				if gatewayBackupOperationDrifted(stored, state.record) && stored.Cursor[0] == state.record.Cursor[0] {
+					// A crashed run submitted this collection against an inventory
+					// the catalog has since replaced.
+					return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{},
+						fmt.Errorf("%w: backup %x was submitted at catalog generation %d, now %d; use a new backup_id",
+							gateway.ErrBackupCatalogDrift, operation[:], stored.CatalogGeneration, state.record.CatalogGeneration)
 				}
-				// A crashed run submitted this collection against an inventory
-				// the catalog has since replaced.
-				return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{},
-					fmt.Errorf("%w: backup %x was submitted at catalog generation %d, now %d; use a new backup_id",
-						gateway.ErrBackupCatalogDrift, operation[:], stored.CatalogGeneration, record.CatalogGeneration)
-			}
-			if !stored.Equal(record) {
 				return coordinator.ResumePartialExport(ctx, stored)
 			}
-			record, submitted = stored, true
-		case errors.Is(readErr, gateway.ErrReplicatedOperationMissing):
-		default:
-			return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{}, readErr
+			state.record = stored
 		}
-		resolver, err := resolve(routes)
+		resolver, err := resolve(state.routes)
 		if err != nil {
 			return gateway.ReplicatedOperationRecord{}, clusterbackup.Certificate{}, err
 		}
 		certify := func(ctx context.Context, cuts []clusterbackup.GroupCut) error {
-			if err := gateway.CheckBackupCutFences(snapshot, routes, cuts); err != nil {
-				return err
-			}
-			again, err := catalog.Read(ctx)
-			if err != nil {
-				return err
-			}
-			digest, err := gateway.CatalogSnapshotDigest(again)
-			if err != nil {
-				return err
-			}
-			if again.Generation() != cut.Generation || digest != cut.Digest {
-				return fmt.Errorf("%w: catalog generation %d became %d during collection",
-					gateway.ErrBackupCatalogDrift, cut.Generation, again.Generation())
-			}
-			if submitted {
-				return nil
-			}
-			if err := dbjob.Report(ctx, uint64(len(cuts))); err != nil {
-				return err
-			}
-			if err := dbjob.Seal(ctx); err != nil {
-				return err
-			}
-			return lifecycle.Submit(ctx, record)
+			return state.certify(ctx, catalog, lifecycle, cuts)
 		}
-		result, certificate, err := coordinator.CollectFromLeaders(ctx, record, cut, resolver, certify)
-		if !errors.Is(err, gateway.ErrBackupCatalogDrift) || submitted {
+		result, certificate, err := coordinator.CollectFromLeaders(ctx, state.record, state.cut, resolver, certify)
+		if !errors.Is(err, gateway.ErrBackupCatalogDrift) || state.submitted {
 			return result, certificate, err
 		}
 		drift = err
@@ -306,84 +313,35 @@ func runGatewayConsistentBackupAttempts(
 	explicitTimestamp := !snapshotTimestamp.IsEmpty()
 	refusals := 0
 	for attempt := 0; attempt < gatewayBackupCatalogAttempts; attempt++ {
-		snapshot, err := catalog.Read(ctx)
+		state, stored, exists, err := prepareGatewayBackupAttempt(ctx, operation, catalog)
 		if err != nil {
 			return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
 		}
-		cut, routes, err := gateway.BackupCatalogCut(snapshot)
-		if err != nil {
-			return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
-		}
-		record, err := gateway.NewBackupOperation(operation, cut)
-		if err != nil {
-			return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
-		}
-		submitted := false
-		stored, readErr := catalog.ReadOperation(ctx, operation)
-		switch {
-		case readErr == nil:
-			// Existing operations may already have published a certificate.
-			if err := dbjob.Seal(ctx); err != nil {
-				return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
-			}
-			if stored.ID != record.ID || stored.Kind != record.Kind {
-				return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, gateway.ErrBackupOperation
-			}
-			if stored.Cursor[0] == record.Cursor[0] {
+		if exists {
+			if stored.Cursor[0] == state.record.Cursor[0] {
 				if next, published, found, err := coordinator.ResumePublishedCollection(ctx, stored, false, snapshotTimestamp); err != nil || found {
 					return next, published, err
 				}
 			}
-			if !stored.Equal(record) && (stored.CatalogGeneration != record.CatalogGeneration ||
-				stored.IntentDigest != record.IntentDigest || !bytes.Equal(stored.Intent, record.Intent)) {
-				if stored.Cursor[0] != record.Cursor[0] {
-					return resumeConsistentGatewayExport(ctx, coordinator, repository, stored, snapshotTimestamp, explicitTimestamp)
+			if !stored.Equal(state.record) {
+				if gatewayBackupOperationDrifted(stored, state.record) && stored.Cursor[0] == state.record.Cursor[0] {
+					return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{},
+						fmt.Errorf("%w: backup %x was submitted at catalog generation %d, now %d; use a new backup_id",
+							gateway.ErrBackupCatalogDrift, operation[:], stored.CatalogGeneration, state.record.CatalogGeneration)
 				}
-				return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{},
-					fmt.Errorf("%w: backup %x was submitted at catalog generation %d, now %d; use a new backup_id",
-						gateway.ErrBackupCatalogDrift, operation[:], stored.CatalogGeneration, record.CatalogGeneration)
-			}
-			if !stored.Equal(record) {
 				return resumeConsistentGatewayExport(ctx, coordinator, repository, stored, snapshotTimestamp, explicitTimestamp)
 			}
-			record, submitted = stored, true
-		case errors.Is(readErr, gateway.ErrReplicatedOperationMissing):
-		default:
-			return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, readErr
+			state.record = stored
 		}
-		resolver, err := resolve(routes)
+		resolver, err := resolve(state.routes)
 		if err != nil {
 			return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{}, err
 		}
 		certify := func(ctx context.Context, cuts []clusterbackup.GroupCut) error {
-			if err := gateway.CheckBackupCutFences(snapshot, routes, cuts); err != nil {
-				return err
-			}
-			again, err := catalog.Read(ctx)
-			if err != nil {
-				return err
-			}
-			digest, err := gateway.CatalogSnapshotDigest(again)
-			if err != nil {
-				return err
-			}
-			if again.Generation() != cut.Generation || digest != cut.Digest {
-				return fmt.Errorf("%w: catalog generation %d became %d during collection",
-					gateway.ErrBackupCatalogDrift, cut.Generation, again.Generation())
-			}
-			if submitted {
-				return nil
-			}
-			if err := dbjob.Report(ctx, uint64(len(cuts))); err != nil {
-				return err
-			}
-			if err := dbjob.Seal(ctx); err != nil {
-				return err
-			}
-			return lifecycle.Submit(ctx, record)
+			return state.certify(ctx, catalog, lifecycle, cuts)
 		}
-		result, cc, err := coordinator.CollectConsistentFromLeaders(ctx, record, cut, snapshotTimestamp, resolver, certify)
-		if err != nil && !submitted && !explicitTimestamp && gatewayConsistentRefusalRetryable(err) {
+		result, cc, err := coordinator.CollectConsistentFromLeaders(ctx, state.record, state.cut, snapshotTimestamp, resolver, certify)
+		if err != nil && !state.submitted && !explicitTimestamp && gatewayConsistentRefusalRetryable(err) {
 			refusals++
 			if refusals >= gatewayConsistentRefusalAttempts {
 				return gateway.ReplicatedOperationRecord{}, clusterbackup.ConsistentCertificate{},
@@ -395,7 +353,7 @@ func runGatewayConsistentBackupAttempts(
 			attempt-- // A refusal is not catalog drift.
 			continue
 		}
-		if !errors.Is(err, gateway.ErrBackupCatalogDrift) || submitted {
+		if !errors.Is(err, gateway.ErrBackupCatalogDrift) || state.submitted {
 			return result, cc, err
 		}
 		drift = err
@@ -459,6 +417,24 @@ func (runtime *gatewayBackupOperatorRuntime) authorized() bool {
 		runtime.gate.CheckAuthority(runtime.principal, serviceauthz.CapabilityBackup) == serviceauthz.DecisionAllow
 }
 
+func (runtime *gatewayBackupOperatorRuntime) findCertificate(operation [sha256.Size]byte) (clusterbackup.Certificate, bool, error) {
+	summaries, err := runtime.repository.List()
+	if err != nil {
+		return clusterbackup.Certificate{}, false, err
+	}
+	for _, summary := range summaries {
+		if summary.Operation != operation {
+			continue
+		}
+		cert, certErr := runtime.repository.Certificate(summary.Certificate)
+		if certErr != nil {
+			return clusterbackup.Certificate{}, false, certErr
+		}
+		return cert, true, nil
+	}
+	return clusterbackup.Certificate{}, false, nil
+}
+
 // ConsistentMetadata loads and verifies the persisted consistency sidecar for
 // record when present in the server-local backup repository.
 func (runtime *gatewayBackupOperatorRuntime) ConsistentMetadata(
@@ -468,21 +444,11 @@ func (runtime *gatewayBackupOperatorRuntime) ConsistentMetadata(
 	if ctx == nil || !runtime.authorized() || record.ID == ([sha256.Size]byte{}) {
 		return clusterbackup.ConsistentCertificate{}, false, nil
 	}
-	summaries, err := runtime.repository.List()
-	if err != nil {
+	cert, found, err := runtime.findCertificate(record.ID)
+	if err != nil || !found {
 		return clusterbackup.ConsistentCertificate{}, false, err
 	}
-	for _, summary := range summaries {
-		if summary.Operation != record.ID {
-			continue
-		}
-		cert, certErr := runtime.repository.Certificate(summary.Certificate)
-		if certErr != nil {
-			return clusterbackup.ConsistentCertificate{}, false, certErr
-		}
-		return runtime.repository.VerifyConsistentSidecarIfPresent(cert)
-	}
-	return clusterbackup.ConsistentCertificate{}, false, nil
+	return runtime.repository.VerifyConsistentSidecarIfPresent(cert)
 }
 
 // VerifyOperation verifies the published certificate and, when present, the
@@ -494,28 +460,21 @@ func (runtime *gatewayBackupOperatorRuntime) VerifyOperation(
 	if ctx == nil || operation == ([sha256.Size]byte{}) || !runtime.authorized() {
 		return clusterbackup.Certificate{}, nil, errGatewayBackupOperator
 	}
-	summaries, err := runtime.repository.List()
+	cert, found, err := runtime.findCertificate(operation)
 	if err != nil {
 		return clusterbackup.Certificate{}, nil, err
 	}
-	for _, summary := range summaries {
-		if summary.Operation != operation {
-			continue
-		}
-		cert, certErr := runtime.repository.Certificate(summary.Certificate)
-		if certErr != nil {
-			return clusterbackup.Certificate{}, nil, certErr
-		}
-		cc, ok, sidecarErr := runtime.repository.VerifyConsistentSidecarIfPresent(cert)
-		if sidecarErr != nil {
-			return clusterbackup.Certificate{}, nil, sidecarErr
-		}
-		if ok {
-			return cert, &cc, nil
-		}
-		return cert, nil, nil
+	if !found {
+		return clusterbackup.Certificate{}, nil, clusterbackup.ErrNotFound
 	}
-	return clusterbackup.Certificate{}, nil, clusterbackup.ErrNotFound
+	cc, ok, sidecarErr := runtime.repository.VerifyConsistentSidecarIfPresent(cert)
+	if sidecarErr != nil {
+		return clusterbackup.Certificate{}, nil, sidecarErr
+	}
+	if ok {
+		return cert, &cc, nil
+	}
+	return cert, nil, nil
 }
 
 // List reports every backup published in the server-local repository, enriching

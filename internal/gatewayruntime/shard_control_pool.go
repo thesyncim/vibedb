@@ -488,22 +488,9 @@ func (c *gatewayPooledPeerConnection) RemoteAddr() net.Addr {
 	return c.remoteAddr
 }
 
-func (c *gatewayPooledPeerConnection) SetDeadline(t time.Time) error {
+func (c *gatewayPooledPeerConnection) finishIO(conn rafttransport.PeerConnection, tainted bool) {
 	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return net.ErrClosed
-	}
-	c.readDeadline = t
-	c.writeDeadline = t
-	conn := c.conn
-	c.ioActive++
-	c.mu.Unlock()
-
-	err := conn.SetDeadline(t)
-
-	c.mu.Lock()
-	if err != nil {
+	if tainted {
 		c.tainted = true
 	}
 	c.ioActive--
@@ -512,59 +499,59 @@ func (c *gatewayPooledPeerConnection) SetDeadline(t time.Time) error {
 	if closeNow {
 		_ = conn.Close()
 	}
+}
+
+func (c *gatewayPooledPeerConnection) abortRedial(conn rafttransport.PeerConnection) {
+	if conn != nil {
+		_ = conn.Close()
+	}
+	c.mu.Lock()
+	c.canRetry = false
+	c.reqBuf = nil
+	c.tainted = true
+	c.ioActive--
+	c.mu.Unlock()
+}
+
+func (c *gatewayPooledPeerConnection) setDeadline(t time.Time, setRead, setWrite bool) error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return net.ErrClosed
+	}
+	if setRead {
+		c.readDeadline = t
+	}
+	if setWrite {
+		c.writeDeadline = t
+	}
+	conn := c.conn
+	c.ioActive++
+	c.mu.Unlock()
+
+	var err error
+	switch {
+	case setRead && setWrite:
+		err = conn.SetDeadline(t)
+	case setRead:
+		err = conn.SetReadDeadline(t)
+	default:
+		err = conn.SetWriteDeadline(t)
+	}
+	c.finishIO(conn, err != nil)
 	return err
+}
+
+func (c *gatewayPooledPeerConnection) SetDeadline(t time.Time) error {
+	return c.setDeadline(t, true, true)
 }
 
 func (c *gatewayPooledPeerConnection) SetReadDeadline(t time.Time) error {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return net.ErrClosed
-	}
-	c.readDeadline = t
-	conn := c.conn
-	c.ioActive++
-	c.mu.Unlock()
-
-	err := conn.SetReadDeadline(t)
-
-	c.mu.Lock()
-	if err != nil {
-		c.tainted = true
-	}
-	c.ioActive--
-	closeNow := c.closed && c.ioActive == 0
-	c.mu.Unlock()
-	if closeNow {
-		_ = conn.Close()
-	}
-	return err
+	return c.setDeadline(t, true, false)
 }
 
 func (c *gatewayPooledPeerConnection) SetWriteDeadline(t time.Time) error {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return net.ErrClosed
-	}
-	c.writeDeadline = t
-	conn := c.conn
-	c.ioActive++
-	c.mu.Unlock()
-
-	err := conn.SetWriteDeadline(t)
-
-	c.mu.Lock()
-	if err != nil {
-		c.tainted = true
-	}
-	c.ioActive--
-	closeNow := c.closed && c.ioActive == 0
-	c.mu.Unlock()
-	if closeNow {
-		_ = conn.Close()
-	}
-	return err
+	return c.setDeadline(t, false, true)
 }
 
 func (c *gatewayPooledPeerConnection) Write(p []byte) (int, error) {
@@ -615,18 +602,18 @@ func (c *gatewayPooledPeerConnection) Write(p []byte) (int, error) {
 
 	if canRetry && isShardControlTransportClosed(err) {
 		freshConn, redialErr := c.redialAndReplay(conn, false)
-		if redialErr == nil {
-			c.mu.Lock()
-			c.ioActive--
-			closeNow := c.closed && c.ioActive == 0
-			c.mu.Unlock()
-			if closeNow {
-				_ = freshConn.Close()
-				return 0, net.ErrClosed
-			}
-			return len(p), nil
+		if redialErr != nil {
+			return 0, redialErr
 		}
-		return 0, redialErr
+		c.mu.Lock()
+		c.ioActive--
+		closeNow := c.closed && c.ioActive == 0
+		c.mu.Unlock()
+		if closeNow {
+			_ = freshConn.Close()
+			return 0, net.ErrClosed
+		}
+		return len(p), nil
 	}
 
 	c.mu.Lock()
@@ -681,14 +668,7 @@ func (c *gatewayPooledPeerConnection) Read(dst []byte) (int, error) {
 		c.mu.Unlock()
 		if !rd.IsZero() {
 			if deadlineErr := freshConn.SetReadDeadline(rd); deadlineErr != nil {
-				c.mu.Lock()
-				c.tainted = true
-				c.ioActive--
-				closeNow := c.closed && c.ioActive == 0
-				c.mu.Unlock()
-				if closeNow {
-					_ = freshConn.Close()
-				}
+				c.finishIO(freshConn, true)
 				return 0, deadlineErr
 			}
 		}
@@ -743,11 +723,9 @@ func (c *gatewayPooledPeerConnection) redialAndReplay(
 		return nil, net.ErrClosed
 	}
 	reqBytes := append([]byte(nil), c.reqBuf...)
-	var ioDeadline time.Time
+	ioDeadline := c.writeDeadline
 	if fromRead {
 		ioDeadline = c.readDeadline
-	} else {
-		ioDeadline = c.writeDeadline
 	}
 	baseCtx := c.opener.closeCtx
 	if baseCtx == nil {
@@ -775,35 +753,17 @@ func (c *gatewayPooledPeerConnection) redialAndReplay(
 
 	freshConn, freshTLSGen, err := c.opener.dialFresh(redialCtx, c.key.node, c.key.address)
 	if err != nil {
-		c.mu.Lock()
-		c.canRetry = false
-		c.reqBuf = nil
-		c.tainted = true
-		c.ioActive--
-		c.mu.Unlock()
+		c.abortRedial(nil)
 		return nil, err
 	}
-
 	if !ioDeadline.IsZero() {
 		if err := freshConn.SetWriteDeadline(ioDeadline); err != nil {
-			_ = freshConn.Close()
-			c.mu.Lock()
-			c.canRetry = false
-			c.reqBuf = nil
-			c.tainted = true
-			c.ioActive--
-			c.mu.Unlock()
+			c.abortRedial(freshConn)
 			return nil, err
 		}
 	}
 	if err := writeAllConn(freshConn, reqBytes); err != nil {
-		_ = freshConn.Close()
-		c.mu.Lock()
-		c.canRetry = false
-		c.reqBuf = nil
-		c.tainted = true
-		c.ioActive--
-		c.mu.Unlock()
+		c.abortRedial(freshConn)
 		return nil, err
 	}
 
@@ -823,25 +783,13 @@ func (c *gatewayPooledPeerConnection) redialAndReplay(
 
 	if !readDeadline.IsZero() {
 		if err := freshConn.SetReadDeadline(readDeadline); err != nil {
-			_ = freshConn.Close()
-			c.mu.Lock()
-			c.canRetry = false
-			c.reqBuf = nil
-			c.tainted = true
-			c.ioActive--
-			c.mu.Unlock()
+			c.abortRedial(freshConn)
 			return nil, err
 		}
 	}
 	if fromRead || !writeDeadline.IsZero() {
 		if err := freshConn.SetWriteDeadline(writeDeadline); err != nil {
-			_ = freshConn.Close()
-			c.mu.Lock()
-			c.canRetry = false
-			c.reqBuf = nil
-			c.tainted = true
-			c.ioActive--
-			c.mu.Unlock()
+			c.abortRedial(freshConn)
 			return nil, err
 		}
 	}

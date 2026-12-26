@@ -162,43 +162,41 @@ func (runtime *Runtime) openDDL() error {
 		runtime.refreshLiveControlDirectory, config.Logf)
 	// Check the original actor at the common local/forwarded DDL boundary.
 	// Schema recovery itself keeps its persisted owner principal unchanged.
-	runtime.pgDDL = func(ctx context.Context, actor serviceauthz.Authority, text string) error {
+	authorize := func(ctx context.Context, actor serviceauthz.Authority) (context.Context, error) {
 		actorCtx, err := serviceauthz.WithAuthority(ctx, actor)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if runtime.clientTLS != nil && runtime.clientTLS.Authorize(actorCtx, serviceauthz.CapabilitySchema, nil) != serviceauthz.DecisionAllow {
-			return gateway.ErrReplicatedUnauthorized
+			return nil, gateway.ErrReplicatedUnauthorized
+		}
+		return actorCtx, nil
+	}
+	runtime.pgDDL = func(ctx context.Context, actor serviceauthz.Authority, text string) error {
+		actorCtx, err := authorize(ctx, actor)
+		if err != nil {
+			return err
 		}
 		return run(actorCtx, actor, text)
 	}
 	runtime.pgDDLBatch = func(ctx context.Context, actor serviceauthz.Authority, expectedCatalogGen uint64, statements []string) error {
-		actorCtx, err := serviceauthz.WithAuthority(ctx, actor)
+		actorCtx, err := authorize(ctx, actor)
 		if err != nil {
 			return err
-		}
-		if runtime.clientTLS != nil && runtime.clientTLS.Authorize(actorCtx, serviceauthz.CapabilitySchema, nil) != serviceauthz.DecisionAllow {
-			return gateway.ErrReplicatedUnauthorized
 		}
 		return runBatch(actorCtx, actor, expectedCatalogGen, statements)
 	}
 	runtime.pgRBACPublish = func(ctx context.Context, actor serviceauthz.Authority, expected uint64, payload []byte) error {
-		actorCtx, err := serviceauthz.WithAuthority(ctx, actor)
+		actorCtx, err := authorize(ctx, actor)
 		if err != nil {
 			return err
-		}
-		if runtime.clientTLS != nil && runtime.clientTLS.Authorize(actorCtx, serviceauthz.CapabilitySchema, nil) != serviceauthz.DecisionAllow {
-			return gateway.ErrReplicatedUnauthorized
 		}
 		return runRBAC(actorCtx, actor, expected, payload)
 	}
 	runtime.pgObjectPublish = func(ctx context.Context, actor serviceauthz.Authority, kind string, changes []gateway.CatalogObjectChange) error {
-		actorCtx, err := serviceauthz.WithAuthority(ctx, actor)
+		actorCtx, err := authorize(ctx, actor)
 		if err != nil {
 			return err
-		}
-		if runtime.clientTLS != nil && runtime.clientTLS.Authorize(actorCtx, serviceauthz.CapabilitySchema, nil) != serviceauthz.DecisionAllow {
-			return gateway.ErrReplicatedUnauthorized
 		}
 		return runObjects(actorCtx, actor, kind, changes)
 	}
@@ -393,74 +391,52 @@ func serveGatewayDDLForward(ctx context.Context, connection net.Conn, owner *gat
 	<-peerDone
 }
 
+func authorizeGatewayDDLForwardActor(
+	ctx context.Context, capability *gateway.ClientTLS, actor serviceauthz.Authority,
+) (context.Context, error) {
+	actorCtx, err := serviceauthz.WithAuthority(ctx, actor)
+	if err != nil || capability == nil || capability.Authorize(actorCtx, serviceauthz.CapabilitySchema, nil) != serviceauthz.DecisionAllow {
+		return nil, gateway.ErrReplicatedUnauthorized
+	}
+	return actorCtx, nil
+}
+
+func withGatewayDDLForwardDeadline(actorCtx context.Context) (context.Context, context.CancelFunc, time.Time, error) {
+	ctx, cancel := context.WithTimeout(actorCtx, gatewayDDLForwardTimeout)
+	if err := ctx.Err(); err != nil {
+		cancel()
+		return nil, nil, time.Time{}, err
+	}
+	deadline, _ := ctx.Deadline()
+	return ctx, cancel, deadline, nil
+}
+
 func forwardGatewayDDL(ctx context.Context, capability *gateway.ClientTLS, dial gateway.DialFunc,
 	address string, actor serviceauthz.Authority, text string,
 ) error {
-	actorCtx, err := serviceauthz.WithAuthority(ctx, actor)
-	if err != nil || capability == nil || capability.Authorize(actorCtx, serviceauthz.CapabilitySchema, nil) != serviceauthz.DecisionAllow {
-		return gateway.ErrReplicatedUnauthorized
+	actorCtx, err := authorizeGatewayDDLForwardActor(ctx, capability, actor)
+	if err != nil {
+		return err
 	}
 	if err := validateGatewayForwardDDL(text); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(actorCtx, gatewayDDLForwardTimeout)
-	defer cancel()
-	if err := ctx.Err(); err != nil {
+	ctx, cancel, deadline, err := withGatewayDDLForwardDeadline(actorCtx)
+	if err != nil {
 		return err
 	}
-	deadline, _ := ctx.Deadline()
+	defer cancel()
 	request := gatewayDDLForwardRequest{JobID: dbjob.ID(ctx), Op: "ddl_forward", Actor: hex.EncodeToString(actor.Node[:]),
 		Generation: actor.Generation, Deadline: deadline.UnixNano(), SQL: text}
 	raw, err := vibejson.Marshal(&request)
 	if err != nil || len(raw) > maxGatewayDDLForwardRequest {
 		return errors.Join(err, ErrInvalidConfig)
 	}
-	connection, err := dial(ctx, address)
-	if err != nil {
-		return err
-	} // No command bytes have been sent.
-	defer connection.Close()
-	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
-	defer stop()
-	if err := connection.SetDeadline(deadline); err != nil {
-		return err
-	}
+	var beforeWrite func() error
 	if request.JobID == 0 {
-		if err := gateway.SealSchemaJob(ctx); err != nil {
-			return err
-		}
+		beforeWrite = func() error { return gateway.SealSchemaJob(ctx) }
 	}
-	// Any short/failed write may have delivered a complete command. Never
-	// replace unknown completion with a cancellation or retryable network error.
-	raw = append(raw, '\n')
-	if n, err := connection.Write(raw); err != nil || n != len(raw) {
-		if n != len(raw) {
-			err = errors.Join(err, io.ErrShortWrite)
-		}
-		return errors.Join(durable.ErrCommitOutcomeUnknown, err, ctx.Err())
-	}
-	scanner := bufio.NewScanner(connection)
-	scanner.Buffer(make([]byte, 4096), maxGatewayDDLForwardResponse)
-	if !scanner.Scan() {
-		return errors.Join(durable.ErrCommitOutcomeUnknown, scanner.Err(), io.ErrUnexpectedEOF, ctx.Err())
-	}
-	var response gatewayDDLForwardResponse
-	if vibejson.Unmarshal(scanner.Bytes(), &response) != nil {
-		return durable.ErrCommitOutcomeUnknown
-	}
-	canonical, err := vibejson.Marshal(&response)
-	if err != nil || !bytes.Equal(canonical, scanner.Bytes()) || response.Op != "ddl_result" ||
-		len(response.Message) > 4096 || len(response.Hint) > 1024 {
-		return durable.ErrCommitOutcomeUnknown
-	}
-	if response.Status == "ok" && response.State == "" && response.Message == "" && response.Hint == "" {
-		return nil
-	}
-	if (response.Status != "error" && response.Status != "unknown") || !validGatewayDDLSQLState(response.State) ||
-		response.Message == "" || (response.Status == "unknown") != (response.State == "40003") {
-		return durable.ErrCommitOutcomeUnknown
-	}
-	return &gatewayDDLForwardError{response: response}
+	return exchangeGatewayDDLForwardWithHook(ctx, dial, address, deadline, raw, beforeWrite)
 }
 
 // forwardGatewayRBAC asks the DDL owner to replace the role catalog at
@@ -469,19 +445,18 @@ func forwardGatewayDDL(ctx context.Context, capability *gateway.ClientTLS, dial 
 func forwardGatewayRBAC(ctx context.Context, capability *gateway.ClientTLS, dial gateway.DialFunc,
 	address string, actor serviceauthz.Authority, expected uint64, payload []byte,
 ) error {
-	actorCtx, err := serviceauthz.WithAuthority(ctx, actor)
-	if err != nil || capability == nil || capability.Authorize(actorCtx, serviceauthz.CapabilitySchema, nil) != serviceauthz.DecisionAllow {
-		return gateway.ErrReplicatedUnauthorized
+	actorCtx, err := authorizeGatewayDDLForwardActor(ctx, capability, actor)
+	if err != nil {
+		return err
 	}
 	if len(payload) == 0 || len(payload) > gateway.MaxRBACCatalogPayloadBytes {
 		return errors.Join(ErrInvalidConfig, errors.New("role catalog payload is out of bounds"))
 	}
-	ctx, cancel := context.WithTimeout(actorCtx, gatewayDDLForwardTimeout)
-	defer cancel()
-	if err := ctx.Err(); err != nil {
+	ctx, cancel, deadline, err := withGatewayDDLForwardDeadline(actorCtx)
+	if err != nil {
 		return err
 	}
-	deadline, _ := ctx.Deadline()
+	defer cancel()
 	request := gatewayDDLForwardRequest{Op: "rbac_forward", Actor: hex.EncodeToString(actor.Node[:]),
 		Generation: actor.Generation, Deadline: deadline.UnixNano(), ExpectedRBACGen: expected, RBAC: payload}
 	raw, err := vibejson.Marshal(&request)
@@ -499,16 +474,15 @@ func forwardGatewayRBAC(ctx context.Context, capability *gateway.ClientTLS, dial
 func forwardGatewayCatalogObjects(ctx context.Context, capability *gateway.ClientTLS, dial gateway.DialFunc,
 	address string, actor serviceauthz.Authority, kind string, changes []gateway.CatalogObjectChange,
 ) error {
-	actorCtx, err := serviceauthz.WithAuthority(ctx, actor)
-	if err != nil || capability == nil || capability.Authorize(actorCtx, serviceauthz.CapabilitySchema, nil) != serviceauthz.DecisionAllow {
-		return gateway.ErrReplicatedUnauthorized
-	}
-	ctx, cancel := context.WithTimeout(actorCtx, gatewayDDLForwardTimeout)
-	defer cancel()
-	if err := ctx.Err(); err != nil {
+	actorCtx, err := authorizeGatewayDDLForwardActor(ctx, capability, actor)
+	if err != nil {
 		return err
 	}
-	deadline, _ := ctx.Deadline()
+	ctx, cancel, deadline, err := withGatewayDDLForwardDeadline(actorCtx)
+	if err != nil {
+		return err
+	}
+	defer cancel()
 	request := gatewayDDLForwardRequest{Op: "object_forward", Actor: hex.EncodeToString(actor.Node[:]),
 		Generation: actor.Generation, Deadline: deadline.UnixNano(), Object: kind,
 		Objects: make([]gatewayForwardObject, len(changes))}
@@ -549,6 +523,12 @@ func openGatewayForwardObjects(objects []gatewayForwardObject) ([]gateway.Catalo
 // reply. Any short or failed write may have delivered a complete command,
 // so it reports unknown completion rather than a retryable error.
 func exchangeGatewayDDLForward(ctx context.Context, dial gateway.DialFunc, address string, deadline time.Time, raw []byte) error {
+	return exchangeGatewayDDLForwardWithHook(ctx, dial, address, deadline, raw, nil)
+}
+
+func exchangeGatewayDDLForwardWithHook(
+	ctx context.Context, dial gateway.DialFunc, address string, deadline time.Time, raw []byte, beforeWrite func() error,
+) error {
 	connection, err := dial(ctx, address)
 	if err != nil {
 		return err
@@ -558,6 +538,11 @@ func exchangeGatewayDDLForward(ctx context.Context, dial gateway.DialFunc, addre
 	defer stop()
 	if err := connection.SetDeadline(deadline); err != nil {
 		return err
+	}
+	if beforeWrite != nil {
+		if err := beforeWrite(); err != nil {
+			return err
+		}
 	}
 	raw = append(raw, '\n')
 	if n, err := connection.Write(raw); err != nil || n != len(raw) {
@@ -597,9 +582,9 @@ func readGatewayDDLForwardResponse(ctx context.Context, connection net.Conn) err
 func forwardGatewayDDLBatch(ctx context.Context, capability *gateway.ClientTLS, dial gateway.DialFunc,
 	address string, actor serviceauthz.Authority, expectedCatalogGen uint64, statements []string,
 ) error {
-	actorCtx, err := serviceauthz.WithAuthority(ctx, actor)
-	if err != nil || capability == nil || capability.Authorize(actorCtx, serviceauthz.CapabilitySchema, nil) != serviceauthz.DecisionAllow {
-		return gateway.ErrReplicatedUnauthorized
+	actorCtx, err := authorizeGatewayDDLForwardActor(ctx, capability, actor)
+	if err != nil {
+		return err
 	}
 	if len(statements) == 0 {
 		return nil
@@ -612,12 +597,11 @@ func forwardGatewayDDLBatch(ctx context.Context, capability *gateway.ClientTLS, 
 			return err
 		}
 	}
-	ctx, cancel := context.WithTimeout(actorCtx, gatewayDDLForwardTimeout)
-	defer cancel()
-	if err := ctx.Err(); err != nil {
+	ctx, cancel, deadline, err := withGatewayDDLForwardDeadline(actorCtx)
+	if err != nil {
 		return err
 	}
-	deadline, _ := ctx.Deadline()
+	defer cancel()
 	request := gatewayDDLForwardRequest{
 		Op:                 "ddl_batch_forward",
 		Actor:              hex.EncodeToString(actor.Node[:]),
@@ -630,45 +614,7 @@ func forwardGatewayDDLBatch(ctx context.Context, capability *gateway.ClientTLS, 
 	if err != nil || len(raw) > maxGatewayDDLForwardBatchRequest {
 		return errors.Join(err, ErrInvalidConfig)
 	}
-	connection, err := dial(ctx, address)
-	if err != nil {
-		return err
-	}
-	defer connection.Close()
-	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
-	defer stop()
-	if err := connection.SetDeadline(deadline); err != nil {
-		return err
-	}
-	raw = append(raw, '\n')
-	if n, err := connection.Write(raw); err != nil || n != len(raw) {
-		if n != len(raw) {
-			err = errors.Join(err, io.ErrShortWrite)
-		}
-		return errors.Join(durable.ErrCommitOutcomeUnknown, err, ctx.Err())
-	}
-	scanner := bufio.NewScanner(connection)
-	scanner.Buffer(make([]byte, 4096), maxGatewayDDLForwardResponse)
-	if !scanner.Scan() {
-		return errors.Join(durable.ErrCommitOutcomeUnknown, scanner.Err(), io.ErrUnexpectedEOF, ctx.Err())
-	}
-	var response gatewayDDLForwardResponse
-	if vibejson.Unmarshal(scanner.Bytes(), &response) != nil {
-		return durable.ErrCommitOutcomeUnknown
-	}
-	canonical, err := vibejson.Marshal(&response)
-	if err != nil || !bytes.Equal(canonical, scanner.Bytes()) || response.Op != "ddl_result" ||
-		len(response.Message) > 4096 || len(response.Hint) > 1024 {
-		return durable.ErrCommitOutcomeUnknown
-	}
-	if response.Status == "ok" && response.State == "" && response.Message == "" && response.Hint == "" {
-		return nil
-	}
-	if (response.Status != "error" && response.Status != "unknown") || !validGatewayDDLSQLState(response.State) ||
-		response.Message == "" || (response.Status == "unknown") != (response.State == "40003") {
-		return durable.ErrCommitOutcomeUnknown
-	}
-	return &gatewayDDLForwardError{response: response}
+	return exchangeGatewayDDLForward(ctx, dial, address, deadline, raw)
 }
 
 func writeGatewayDDLForwardResponse(connection net.Conn, response gatewayDDLForwardResponse) error {

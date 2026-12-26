@@ -217,6 +217,26 @@ func (runtime *Runtime) AcknowledgeFrontendDrainLifecycle(
 	return runtime.acknowledgeFrontendDrainLifecycleRoster(ctx, node, record)
 }
 
+func setFrontendParticipantDeadline(
+	ctx context.Context,
+	conn rafttransport.PeerConnection,
+	configured func() time.Time,
+	write bool,
+) error {
+	var configuredDeadline time.Time
+	if configured != nil {
+		configuredDeadline = configured()
+	}
+	deadline := frontendParticipantDeadline(ctx, configuredDeadline)
+	if deadline.IsZero() {
+		return errFrontendParticipantWire
+	}
+	if write {
+		return conn.SetWriteDeadline(deadline)
+	}
+	return conn.SetReadDeadline(deadline)
+}
+
 func (runtime *Runtime) serveFrontendDrainPreparedAckConnection(ctx context.Context, connection rafttransport.PeerConnection) error {
 	// The retiring gateway distributes its already committed proof. It need
 	// not be the topology controller allowed to initiate a drain; the handler
@@ -224,13 +244,7 @@ func (runtime *Runtime) serveFrontendDrainPreparedAckConnection(ctx context.Cont
 	if runtime == nil || ctx == nil || connection == nil || !runtime.authorizeFrontendParticipantPeer(connection) {
 		return errFrontendParticipantAuth
 	}
-	var configuredReadDeadline time.Time
-	if runtime.controlReadDeadline != nil {
-		configuredReadDeadline = runtime.controlReadDeadline()
-	}
-	if deadline := frontendParticipantDeadline(ctx, configuredReadDeadline); deadline.IsZero() {
-		return errFrontendParticipantWire
-	} else if err := connection.SetReadDeadline(deadline); err != nil {
+	if err := setFrontendParticipantDeadline(ctx, connection, runtime.controlReadDeadline, false); err != nil {
 		return err
 	}
 	raw := make([]byte, frontendDrainPreparedAckRequestWireSize)
@@ -245,13 +259,7 @@ func (runtime *Runtime) serveFrontendDrainPreparedAckConnection(ctx context.Cont
 	if err != nil {
 		return err
 	}
-	var configuredWriteDeadline time.Time
-	if runtime.controlWriteDeadline != nil {
-		configuredWriteDeadline = runtime.controlWriteDeadline()
-	}
-	if deadline := frontendParticipantDeadline(ctx, configuredWriteDeadline); deadline.IsZero() {
-		return errFrontendParticipantWire
-	} else if err := connection.SetWriteDeadline(deadline); err != nil {
+	if err := setFrontendParticipantDeadline(ctx, connection, runtime.controlWriteDeadline, true); err != nil {
 		return err
 	}
 	return writeFrontendParticipantFrame(connection, frontendDrainPreparedAckResponse{Nonce: request.Nonce,
@@ -687,25 +695,13 @@ func (runtime *Runtime) acknowledgeFrontendDrainPreparedAckPhysicalReceiver(
 	if err != nil {
 		return errors.Join(gateway.ErrScalingState, err)
 	}
-	var configuredWriteDeadline time.Time
-	if runtime.controlWriteDeadline != nil {
-		configuredWriteDeadline = runtime.controlWriteDeadline()
-	}
-	if deadline := frontendParticipantDeadline(ctx, configuredWriteDeadline); deadline.IsZero() {
-		return errFrontendParticipantWire
-	} else if err := connection.SetWriteDeadline(deadline); err != nil {
+	if err := setFrontendParticipantDeadline(ctx, connection, runtime.controlWriteDeadline, true); err != nil {
 		return err
 	}
 	if err := writeFrontendParticipantFrame(connection, encoded); err != nil {
 		return frontendParticipantRemoteError(ctx, err)
 	}
-	var configuredReadDeadline time.Time
-	if runtime.controlReadDeadline != nil {
-		configuredReadDeadline = runtime.controlReadDeadline()
-	}
-	if deadline := frontendParticipantDeadline(ctx, configuredReadDeadline); deadline.IsZero() {
-		return errFrontendParticipantWire
-	} else if err := connection.SetReadDeadline(deadline); err != nil {
+	if err := setFrontendParticipantDeadline(ctx, connection, runtime.controlReadDeadline, false); err != nil {
 		return err
 	}
 	responseRaw := make([]byte, frontenddrain.PreparedAckResponseBytes)
@@ -762,6 +758,9 @@ func (runtime *Runtime) acknowledgeFrontendDrainLifecycleRoster(ctx context.Cont
 		if errCtx := ctx.Err(); errCtx != nil {
 			return errors.Join(err, errCtx)
 		}
+		if openerLag && runtime.controlDirectory != nil {
+			_ = runtime.refreshLiveControlDirectory(ctx)
+		}
 		if currentRecord.Lifecycle != gateway.FrontendDrainPrepared {
 			// An ordinary revision error does not prove that the source floor
 			// advanced. Retrying it with the same lifecycle child would send the
@@ -773,33 +772,15 @@ func (runtime *Runtime) acknowledgeFrontendDrainLifecycleRoster(ctx context.Cont
 			if !cutMoved && !openerLag {
 				return err
 			}
-			if openerLag && runtime.controlDirectory != nil {
-				_ = runtime.refreshLiveControlDirectory(ctx)
+		} else {
+			refreshed, refreshErr := runtime.refreshPreparedFrontendDrainRosterFence(ctx, node, currentRecord)
+			if refreshErr != nil {
+				return refreshErr
 			}
-			if openerLag || attempt >= 3 {
-				backoff := frontendDrainMovedCutRetryBackoff
-				if openerLag {
-					backoff = frontendDrainSameCutRetryBackoff
-				}
-				timer := time.NewTimer(backoff)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					timer.Stop()
-					return errors.Join(err, ctx.Err())
-				}
+			if refreshed == currentRecord && !cutMoved && !openerLag {
+				return err
 			}
-			continue
-		}
-		if openerLag && runtime.controlDirectory != nil {
-			_ = runtime.refreshLiveControlDirectory(ctx)
-		}
-		refreshed, refreshErr := runtime.refreshPreparedFrontendDrainRosterFence(ctx, node, currentRecord)
-		if refreshErr != nil {
-			return refreshErr
-		}
-		if refreshed == currentRecord && !cutMoved && !openerLag {
-			return err
+			currentRecord = refreshed
 		}
 		if openerLag || attempt >= 3 {
 			backoff := frontendDrainMovedCutRetryBackoff
@@ -814,7 +795,6 @@ func (runtime *Runtime) acknowledgeFrontendDrainLifecycleRoster(ctx context.Cont
 				return errors.Join(err, ctx.Err())
 			}
 		}
-		currentRecord = refreshed
 	}
 	return gateway.ErrScalingRevision
 }
@@ -983,25 +963,13 @@ func (runtime *Runtime) acknowledgeFrontendDrainPreparedAckGatewayReceiver(
 		peer.Node != member.Node || connection.PeerKeyDigest() != [32]byte(receiver.Gateway.ServiceKeyDigest) {
 		return gateway.ErrScalingIdentity
 	}
-	var configuredWriteDeadline time.Time
-	if runtime.controlWriteDeadline != nil {
-		configuredWriteDeadline = runtime.controlWriteDeadline()
-	}
-	if deadline := frontendParticipantDeadline(ctx, configuredWriteDeadline); deadline.IsZero() {
-		return errFrontendParticipantWire
-	} else if err := connection.SetWriteDeadline(deadline); err != nil {
+	if err := setFrontendParticipantDeadline(ctx, connection, runtime.controlWriteDeadline, true); err != nil {
 		return err
 	}
 	if err := writeFrontendParticipantFrame(connection, request.marshal()); err != nil {
 		return frontendParticipantRemoteError(ctx, err)
 	}
-	var configuredReadDeadline time.Time
-	if runtime.controlReadDeadline != nil {
-		configuredReadDeadline = runtime.controlReadDeadline()
-	}
-	if deadline := frontendParticipantDeadline(ctx, configuredReadDeadline); deadline.IsZero() {
-		return errFrontendParticipantWire
-	} else if err := connection.SetReadDeadline(deadline); err != nil {
+	if err := setFrontendParticipantDeadline(ctx, connection, runtime.controlReadDeadline, false); err != nil {
 		return err
 	}
 	raw := make([]byte, frontendDrainPreparedAckResponseWireSize)

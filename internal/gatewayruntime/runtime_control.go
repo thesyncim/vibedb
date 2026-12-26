@@ -117,15 +117,8 @@ func (runtime *Runtime) openReplicaControl() error {
 		// endpoint can still be the status reader. Keep the same authenticated
 		// node aggregate available there so status does not silently discard
 		// pacing evidence when a client is connected to a participant gateway.
-		runtime.distributedMetrics, err = newGatewayDistributedMetrics(runtime.holder.Current(), shardOpener)
-		if err != nil {
-			return fmt.Errorf("open distributed metrics: %w", err)
-		}
-		if runtime.distributedMetrics != nil {
-			if err := runtime.distributedMetrics.UpdateNodeAggregates(controlDirectoryMetricEndpoints(runtime.controlDirectory)); err != nil {
-				return fmt.Errorf("add control-directory metric nodes: %w", err)
-			}
-			runtime.distributedMetricsConcurrency = min(runtime.distributedMetrics.Len(), int(manifest.Bounds.MaxConnections), 64)
+		if err := runtime.openDistributedMetrics(shardOpener, int(manifest.Bounds.MaxConnections)); err != nil {
+			return err
 		}
 		runtime.clusterControlBackend, err = newScalingOperatorBackend(runtime.authority, runtime.authority, runtime.authority)
 		if err == nil {
@@ -156,15 +149,8 @@ func (runtime *Runtime) openReplicaControl() error {
 		}
 		runtime.schemaDDL.logf = runtime.config.Logf
 	}
-	runtime.distributedMetrics, err = newGatewayDistributedMetrics(runtime.holder.Current(), shardOpener)
-	if err != nil {
-		return fmt.Errorf("open distributed metrics: %w", err)
-	}
-	if runtime.distributedMetrics != nil {
-		if err := runtime.distributedMetrics.UpdateNodeAggregates(controlDirectoryMetricEndpoints(runtime.controlDirectory)); err != nil {
-			return fmt.Errorf("add control-directory metric nodes: %w", err)
-		}
-		runtime.distributedMetricsConcurrency = min(runtime.distributedMetrics.Len(), int(manifest.Bounds.MaxConnections), 64)
+	if err := runtime.openDistributedMetrics(shardOpener, int(manifest.Bounds.MaxConnections)); err != nil {
+		return err
 	}
 	runtime.splitRuntime, err = newGatewayServingSplitRuntime(gatewayServingSplitOptions{
 		catalog: runtime.authority, drain: drainer, opener: shardOpener, tls: profile,
@@ -266,6 +252,21 @@ func (runtime *Runtime) openReplicaControl() error {
 			return fmt.Errorf("open cluster control backend: %w", scalingErr)
 		}
 		runtime.clusterControlBackend.distributedMetrics = runtime.distributedMetrics
+	}
+	return nil
+}
+
+func (runtime *Runtime) openDistributedMetrics(shardOpener *gatewayShardControlOpener, maxConnections int) error {
+	metrics, err := newGatewayDistributedMetrics(runtime.holder.Current(), shardOpener)
+	if err != nil {
+		return fmt.Errorf("open distributed metrics: %w", err)
+	}
+	runtime.distributedMetrics = metrics
+	if metrics != nil {
+		if err := metrics.UpdateNodeAggregates(controlDirectoryMetricEndpoints(runtime.controlDirectory)); err != nil {
+			return fmt.Errorf("add control-directory metric nodes: %w", err)
+		}
+		runtime.distributedMetricsConcurrency = min(metrics.Len(), maxConnections, 64)
 	}
 	return nil
 }

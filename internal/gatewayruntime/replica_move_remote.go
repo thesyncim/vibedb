@@ -958,18 +958,9 @@ func (opener *gatewayClusterControlOpener) peerNodes(exclude rafttransport.NodeI
 	return nodes
 }
 
-func (opener *gatewayClusterControlOpener) OpenGatewayControl(
-	ctx context.Context, node rafttransport.NodeID,
+func (opener *gatewayClusterControlOpener) dialGatewayControl(
+	ctx context.Context, node rafttransport.NodeID, address string,
 ) (rafttransport.PeerConnection, error) {
-	if opener == nil || ctx == nil || node == (rafttransport.NodeID{}) {
-		return nil, errGatewayReplicaControl
-	}
-	opener.mu.RLock()
-	address, found := opener.addresses[node]
-	opener.mu.RUnlock()
-	if !found {
-		return nil, errGatewayReplicaControl
-	}
 	select {
 	case opener.slots <- struct{}{}:
 	case <-ctx.Done():
@@ -996,6 +987,21 @@ func (opener *gatewayClusterControlOpener) OpenGatewayControl(
 	}}, nil
 }
 
+func (opener *gatewayClusterControlOpener) OpenGatewayControl(
+	ctx context.Context, node rafttransport.NodeID,
+) (rafttransport.PeerConnection, error) {
+	if opener == nil || ctx == nil || node == (rafttransport.NodeID{}) {
+		return nil, errGatewayReplicaControl
+	}
+	opener.mu.RLock()
+	address, found := opener.addresses[node]
+	opener.mu.RUnlock()
+	if !found {
+		return nil, errGatewayReplicaControl
+	}
+	return opener.dialGatewayControl(ctx, node, address)
+}
+
 // OpenGatewayControlMember selects the exact node incarnation captured by a
 // drain fence. It is intentionally an additive seam beside the legacy node
 // lookup used by older control clients.
@@ -1011,30 +1017,7 @@ func (opener *gatewayClusterControlOpener) OpenGatewayControlMember(
 	if !found {
 		return nil, errGatewayReplicaControl
 	}
-	select {
-	case opener.slots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, context.Cause(ctx)
-	}
-	raw, err := opener.dial(ctx, address)
-	if err != nil || raw == nil {
-		<-opener.slots
-		if raw != nil {
-			_ = raw.Close()
-		}
-		return nil, errors.Join(err, errGatewayReplicaControl)
-	}
-	connection, err := opener.tls.Client(
-		ctx, raw, member.Node, rafttransport.TrafficGatewayControl, opener.deadline,
-	)
-	if err != nil {
-		_ = raw.Close()
-		<-opener.slots
-		return nil, err
-	}
-	return &gatewayBoundedPeerConnection{PeerConnection: connection, release: func() {
-		<-opener.slots
-	}}, nil
+	return opener.dialGatewayControl(ctx, member.Node, address)
 }
 
 func newGatewayClusterDrainCertifier(
