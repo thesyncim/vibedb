@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"runtime"
 	"testing"
@@ -302,5 +303,56 @@ func TestRecoveryJournalLazyVJWCompressorAndBufferedSyncOrder(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("warm AppendPreparedBatch+Flush allocs = %.2f, want 0", allocs)
+	}
+}
+
+// A record of one writer can be in the buffer that another writer fails to
+// write. No later sync may report it as stored.
+func TestRecoveryJournalSyncFailsAfterLostBuffer(t *testing.T) {
+	rj, _ := createTestJournal(t, 1<<20)
+	defer rj.Close()
+	if err := rj.SetBufferedWrites(true); err != nil {
+		t.Fatal(err)
+	}
+	put := func(generation uint64, value []byte) error {
+		entries := []RecoveryBatchEntry{{Kind: recoveryRecordKindPut, Key: []byte("k"), Value: value}}
+		plan, err := rj.PrepareBatch(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = rj.AppendPreparedBatch(generation, entries, plan)
+		return err
+	}
+	if err := put(2, []byte(`1`)); err != nil {
+		t.Fatal(err)
+	}
+	large := make([]byte, recoveryJournalWriteBufSize)
+	random := rand.New(rand.NewPCG(1, 2)) // does not compress
+	for i := range large {
+		large[i] = byte(random.Uint32())
+	}
+	full, write := errors.New("disk full"), rj.writeAt
+	rj.writeAt = func([]byte, int64) (int, error) { return 0, full }
+	if err := put(3, large); !errors.Is(err, full) {
+		t.Fatalf("append: %v", err)
+	}
+	rj.writeAt = write
+	for range 2 {
+		if err := rj.Sync(false); !errors.Is(err, full) {
+			t.Fatalf("sync: %v", err)
+		}
+	}
+	if err := put(3, []byte(`2`)); !errors.Is(err, full) {
+		t.Fatalf("append after the failure: %v", err)
+	}
+	// A checkpoint stored the rows elsewhere.
+	if err := rj.Recycle(3, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := put(4, []byte(`3`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := rj.Sync(false); err != nil {
+		t.Fatal(err)
 	}
 }

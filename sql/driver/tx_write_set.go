@@ -251,6 +251,17 @@ func (w *txWriteSet) reserve(n int) {
 	w.keySpans = slices.Grow(w.keySpans, n)
 }
 
+// growReusable makes room for one more element. append rounds a capacity up,
+// and past maxReusableMutations a full batch would lose its storage each time.
+func growReusable[T any](s []T) []T {
+	if len(s) < cap(s) || len(s) >= maxReusableMutations {
+		return s
+	}
+	grown := make([]T, len(s), min(max(2*len(s), 8), maxReusableMutations))
+	copy(grown, s)
+	return grown
+}
+
 // insertValue appends a new key and entry by value, returning its slot index.
 // The caller guarantees key is not already present. Key bytes are copied into
 // keyArena and the index arena so callers need not keep key alive.
@@ -261,8 +272,8 @@ func (w *txWriteSet) insertValue(key string, entry txMutation) int {
 	idx := len(w.entries)
 	off := uint32(len(w.keyArena))
 	w.keyArena = append(w.keyArena, key...)
-	w.keySpans = append(w.keySpans, txKeySpan{off: off, len: uint32(len(key))})
-	w.entries = append(w.entries, entry)
+	w.keySpans = append(growReusable(w.keySpans), txKeySpan{off: off, len: uint32(len(key))})
+	w.entries = append(growReusable(w.entries), entry)
 	w.index.PutString(key, uint32(idx))
 	return idx
 }
@@ -276,8 +287,8 @@ func (w *txWriteSet) insertBytes(key []byte, entry txMutation) int {
 	idx := len(w.entries)
 	off := uint32(len(w.keyArena))
 	w.keyArena = append(w.keyArena, key...)
-	w.keySpans = append(w.keySpans, txKeySpan{off: off, len: uint32(len(key))})
-	w.entries = append(w.entries, entry)
+	w.keySpans = append(growReusable(w.keySpans), txKeySpan{off: off, len: uint32(len(key))})
+	w.entries = append(growReusable(w.entries), entry)
 	w.index.Put(key, uint32(idx))
 	return idx
 }

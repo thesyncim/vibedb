@@ -1643,6 +1643,7 @@ type RecoveryJournal struct {
 	writeBufMu       sync.Mutex
 	writeBuf         []byte
 	writeBufOff      int64
+	writeBufErr      error // of the last flush that failed
 	// adaptivePowerSafe selects the header-sync barrier strength used when an
 	// AdaptiveCapacity journal grows automatically on append. Defaults to true
 	// (power-safe barrier) so tier transitions preserve full durability.
@@ -1680,15 +1681,21 @@ func (rj *RecoveryJournal) Flush() error {
 	return rj.flushLocked()
 }
 
+// flushLocked writes the buffer. The records in it can be of other writers than
+// the caller, so after a failure every flush, and with it every sync, fails
+// until a recycle drops the records.
 func (rj *RecoveryJournal) flushLocked() error {
+	if rj.writeBufErr != nil {
+		return rj.writeBufErr
+	}
 	if len(rj.writeBuf) == 0 {
 		rj.hasBufferedBytes.Store(false)
 		return nil
 	}
-	err := writeRecoveryJournalFull(rj.writeAt, rj.writeBuf, rj.writeBufOff)
+	rj.writeBufErr = writeRecoveryJournalFull(rj.writeAt, rj.writeBuf, rj.writeBufOff)
 	rj.writeBuf = rj.writeBuf[:0]
-	rj.hasBufferedBytes.Store(false)
-	return err
+	rj.hasBufferedBytes.Store(rj.writeBufErr != nil)
+	return rj.writeBufErr
 }
 
 func (rj *RecoveryJournal) writeRegionBytes(data []byte, offset int64) error {
@@ -1697,6 +1704,9 @@ func (rj *RecoveryJournal) writeRegionBytes(data []byte, offset int64) error {
 	}
 	rj.writeBufMu.Lock()
 	defer rj.writeBufMu.Unlock()
+	if rj.writeBufErr != nil {
+		return rj.writeBufErr
+	}
 	if len(rj.writeBuf) > 0 && rj.writeBufOff+int64(len(rj.writeBuf)) != offset {
 		if err := rj.flushLocked(); err != nil {
 			return err
@@ -3358,6 +3368,7 @@ func (rj *RecoveryJournal) recycleHeader(
 	if rj.hasBufferedBytes.Load() {
 		rj.writeBufMu.Lock()
 		rj.writeBuf = rj.writeBuf[:0]
+		rj.writeBufErr = nil
 		rj.hasBufferedBytes.Store(false)
 		rj.writeBufMu.Unlock()
 	}

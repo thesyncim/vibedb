@@ -55,7 +55,6 @@ func (c *Table) recycleRecoveryJournalLocked(baseGeneration uint64) error {
 	if !c.closed && !c.journalBypass && c.journal.Cursor() != 0 && baseGeneration == c.journal.LiveEndGeneration() {
 		capture = c.imageSplit.Load()
 		if capture != nil {
-			_ = c.journal.Flush()
 			capture.CaptureCheckpoint(c.journal, baseGeneration)
 		}
 	}

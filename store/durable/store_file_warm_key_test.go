@@ -19,22 +19,26 @@ func TestWarmKeyBesideWritersAndAfterClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	keys := make([][]byte, 5000)
+	for i := range keys {
+		keys[i] = fmt.Appendf(nil, "k%06d", i)
+	}
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
-	for range 3 {
+	for range 3 { // these must not allocate: WarmKey is measured beside them
 		wg.Go(func() {
 			for i := 0; ; i++ {
 				select {
 				case <-stop:
 					return
 				default:
-					c.WarmKey(fmt.Appendf(nil, "k%06d", i%5000))
+					c.WarmKey(keys[i%len(keys)])
 				}
 			}
 		})
 	}
-	for i := range 5000 {
-		if _, err := c.Put(fmt.Appendf(nil, "k%06d", i), fmt.Appendf(nil, `{"v":%d}`, i)); err != nil {
+	for i, key := range keys {
+		if _, err := c.Put(key, fmt.Appendf(nil, `{"v":%d}`, i)); err != nil {
 			t.Fatal(err)
 		}
 	}
