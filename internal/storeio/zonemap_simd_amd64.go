@@ -43,6 +43,7 @@ func filterLeafZonesIntRangeAVX2(mins, maxs []int64, lo, hi int64, out []uint32)
 			out = append(out, uint32(i))
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return out
 }
 
@@ -75,5 +76,6 @@ func filterLeafZonesIntEqAVX2(mins, maxs []int64, blooms []uint64, target int64,
 			out = append(out, uint32(i))
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return out
 }

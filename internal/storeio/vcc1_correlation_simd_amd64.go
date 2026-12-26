@@ -34,6 +34,7 @@ func vccAddConstAVX2(dst, colA []int64, offset int64) {
 	for ; i < n; i++ {
 		dst[i] = colA[i] + offset
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 // vccAddDeltaAVX2 computes dst[i] = colA[i] + delta[i] + minDelta using BCE-free AVX2 Int64x4.Add.
@@ -56,4 +57,5 @@ func vccAddDeltaAVX2(dst, colA, delta []int64, minDelta int64) {
 	for ; i < n; i++ {
 		dst[i] = colA[i] + delta[i] + minDelta
 	}
+	archsimd.ClearAVXUpperBits()
 }

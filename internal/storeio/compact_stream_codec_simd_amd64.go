@@ -246,6 +246,7 @@ func countCompactPacked8EqualAVX2(data []byte, count int, want uint64) (matched 
 			row = chunkEnd
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return matched
 }
 
@@ -304,6 +305,7 @@ func countCompactPacked16EqualAVX2(data []byte, count int, want uint64) (matched
 			row = chunkEnd
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return matched
 }
 
@@ -447,6 +449,7 @@ func countCompactPacked8LessAVX2(data []byte, count int, threshold uint64) (matc
 			row = chunkEnd
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return matched
 }
 
@@ -483,6 +486,7 @@ func countCompactPacked16LessAVX2(data []byte, count int, threshold uint64) (mat
 			row = chunkEnd
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return matched
 }
 
@@ -635,6 +639,7 @@ func countCompactPacked8BetweenAVX2(
 			row = chunkEnd
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return matched
 }
 
@@ -674,5 +679,6 @@ func countCompactPacked16BetweenAVX2(
 			row = chunkEnd
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return matched
 }

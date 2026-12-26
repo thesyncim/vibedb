@@ -49,4 +49,5 @@ func alpInt64ToFloat64AVX512(dst []float64, src []int64, exp, fac uint8) {
 	if i < n {
 		alpInt64ToFloat64Scalar(dst[i:], src[i:], exp, fac)
 	}
+	archsimd.ClearAVXUpperBits()
 }

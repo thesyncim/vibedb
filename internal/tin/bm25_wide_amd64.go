@@ -85,5 +85,6 @@ func bm25Wide(idf, avg, boost float64, tf, dl, out []float64) []float64 {
 			dst[i] = pair[0]
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return out
 }

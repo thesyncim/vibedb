@@ -42,10 +42,12 @@ func skipSpaceAVX2(src string, i int) int {
 		v := archsimd.LoadUint8x32Array(&blk)
 		m := ^v.Equal(vSpace).Or(v.Sub(vNine).Less(vRange)).ToBits()
 		if m != 0 {
+			archsimd.ClearAVXUpperBits()
 			return i + bits.TrailingZeros32(m)
 		}
 		i += 32
 	}
+	archsimd.ClearAVXUpperBits()
 	return skipSpaceScalar(src, i)
 }
 
@@ -70,10 +72,12 @@ func scanIdentAVX2(src string, i int) int {
 		isOther := v.Equal(vUnder).Or(v.Greater(vHigh))
 		m := ^isAlpha.Or(isDig).Or(isOther).ToBits()
 		if m != 0 {
+			archsimd.ClearAVXUpperBits()
 			return i + bits.TrailingZeros32(m)
 		}
 		i += 32
 	}
+	archsimd.ClearAVXUpperBits()
 	return scanIdentScalar(src, i)
 }
 
@@ -90,9 +94,11 @@ func scanDigitsAVX2(src string, i int) int {
 		v := archsimd.LoadUint8x32Array(&blk)
 		m := ^v.Sub(vZero).Less(vRange).ToBits()
 		if m != 0 {
+			archsimd.ClearAVXUpperBits()
 			return i + bits.TrailingZeros32(m)
 		}
 		i += 32
 	}
+	archsimd.ClearAVXUpperBits()
 	return scanDigitsScalar(src, i)
 }

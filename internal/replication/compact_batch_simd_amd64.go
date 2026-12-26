@@ -39,12 +39,15 @@ func scanJSONStringEndAVX2(src []byte, start int) int {
 		}
 		pos := i + bits.TrailingZeros32(m)
 		if src[pos] == '"' {
+			archsimd.ClearAVXUpperBits()
 			return pos + 1
 		}
 		i = pos + 2
 		if i > n {
+			archsimd.ClearAVXUpperBits()
 			return -1
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return scanJSONStringTailScalar(src, i)
 }

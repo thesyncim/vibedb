@@ -155,6 +155,7 @@ func filterInt64Dense(op CompareOp, col *Column, target int64, selOut []uint16) 
 			pos++
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst[:pos]
 }
 
@@ -301,6 +302,7 @@ func filterFloat64Dense(op CompareOp, col *Column, target float64, selOut []uint
 			pos++
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst[:pos]
 }
 
@@ -429,6 +431,7 @@ func filterDictCodeSingleDense(col *Column, code uint32, selOut []uint16) []uint
 			pos++
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst[:pos]
 }
 
@@ -475,6 +478,7 @@ func filterDictCodeDualDense(col *Column, c0, c1 uint32, selOut []uint16) []uint
 			pos++
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst[:pos]
 }
 
@@ -518,6 +522,7 @@ func sumInt64Dense(col *Column) (sum int64, count int64, overflow bool) {
 	or0.Or(or1).StoreArray(&orBuf)
 	hiBits := uint64(orBuf[0]) | uint64(orBuf[1]) | uint64(orBuf[2]) | uint64(orBuf[3])
 	if (hiBits >> 50) != 0 {
+		archsimd.ClearAVXUpperBits()
 		return sumInt64DenseScalar(col)
 	}
 
@@ -529,10 +534,12 @@ func sumInt64Dense(col *Column) (sum int64, count int64, overflow bool) {
 		var ov bool
 		sum, ov = addInt64Checked(sum, vals[i])
 		if ov {
+			archsimd.ClearAVXUpperBits()
 			return 0, count, true
 		}
 		count++
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum, count, false
 }
 
@@ -602,6 +609,7 @@ func minMaxInt64Dense(col *Column) (minVal, maxVal int64, count int64) {
 			maxVal = v
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return minVal, maxVal, int64(n)
 }
 
@@ -629,6 +637,7 @@ func sumFloat64Dense(col *Column) (sum float64, count int64) {
 	for ; i < n; i++ {
 		sum += vals[i]
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum, int64(n)
 }
 
@@ -672,6 +681,7 @@ func hashInt64DenseSIMD(vals []int64, hashesOut []uint64) {
 	for ; i < n; i++ {
 		hashesOut[i] = mixHash64(hashesOut[i], uint64(vals[i]))
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 // analyzeInt64StatsDense uses pure AVX2 (VPCMPGTQ, VPCMPEQQ, VPSUBQ, VPAND, VPANDN, VPOR).
@@ -751,6 +761,7 @@ func analyzeInt64StatsDense(vals []int64) (minV, maxV, deltaMin, deltaMax int64,
 			prev = v
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return minV, maxV, deltaMin, deltaMax, runs
 }
 
@@ -806,6 +817,7 @@ func unpackFORInt64Shuffled(dst []int64, packed []byte, baseU uint64, bw int) in
 		a.PermuteOrZeroGrouped(shuffle0).ReshapeToUint64s().ShiftRight(shift0).And(mask).Add(base).BitsToInt64().StoreArray((*[4]int64)(d[0:4]))
 		b.PermuteOrZeroGrouped(shuffle1).ReshapeToUint64s().ShiftRight(shift1).And(mask).Add(base).BitsToInt64().StoreArray((*[4]int64)(d[4:8]))
 	}
+	archsimd.ClearAVXUpperBits()
 	return i
 }
 
@@ -837,6 +849,7 @@ func unpackFORInt64BW4(dst []int64, packed []byte, baseU uint64) {
 	if i < n {
 		unpackFORInt64BW4Scalar(dst[i:], packed[i>>1:], baseU)
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func unpackFORInt64BW10(dst []int64, packed []byte, baseU uint64) {
@@ -866,6 +879,7 @@ func unpackFORInt64BW8(dst []int64, packed []byte, baseU uint64) {
 	for ; i < n; i++ {
 		dst[i] = int64(baseU + uint64(packed[i]))
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func unpackFORInt64BW16(dst []int64, packed []byte, baseU uint64) {
@@ -885,6 +899,7 @@ func unpackFORInt64BW16(dst []int64, packed []byte, baseU uint64) {
 	for ; i < n; i++ {
 		dst[i] = int64(baseU + uint64(binary.LittleEndian.Uint16(packed[i*2:i*2+2])))
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func unpackFORInt64BW32(dst []int64, packed []byte, baseU uint64) {
@@ -902,6 +917,7 @@ func unpackFORInt64BW32(dst []int64, packed []byte, baseU uint64) {
 	for ; i < n; i++ {
 		dst[i] = int64(baseU + uint64(binary.LittleEndian.Uint32(packed[i*4:i*4+4])))
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func unpackUint32BW4(dst []uint32, packed []byte) {
@@ -961,6 +977,7 @@ func unpackUint32BW8(dst []uint32, packed []byte) {
 	for ; i < n; i++ {
 		dst[i] = uint32(packed[i])
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func unpackUint32BW16(dst []uint32, packed []byte) {
@@ -977,6 +994,7 @@ func unpackUint32BW16(dst []uint32, packed []byte) {
 	for ; i < n; i++ {
 		dst[i] = uint32(binary.LittleEndian.Uint16(packed[i*2 : i*2+2]))
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func maxUint32Slice(vals []uint32) uint32 {
@@ -1004,5 +1022,6 @@ func maxUint32Slice(vals []uint32) uint32 {
 			mx = vals[i]
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return mx
 }

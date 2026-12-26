@@ -40,10 +40,12 @@ func fsstNextEscapeAVX2(src []byte) int {
 	for n-i >= 32 {
 		m := archsimd.LoadUint8x32Array((*[32]uint8)(src[i:])).Equal(needle).ToBits()
 		if m != 0 {
+			archsimd.ClearAVXUpperBits()
 			return i + bits.TrailingZeros32(m)
 		}
 		i += 32
 	}
+	archsimd.ClearAVXUpperBits()
 	return i + fsstNextEscapeScalar(src[i:])
 }
 
@@ -76,5 +78,6 @@ func countStructuralRangeU32AVX2(data []byte, rows int, lo, hi uint32) int {
 			matched++
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return matched
 }

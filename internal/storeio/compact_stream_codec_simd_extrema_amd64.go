@@ -160,6 +160,7 @@ func countCompactPacked8ExtremaAVX2(
 		tailMinimum, tailMaximum, tailFound, tailSupported :=
 			countCompactPacked8ExtremaScalar(remaining, count-row)
 		if !tailSupported {
+			archsimd.ClearAVXUpperBits()
 			return 0, 0, false, false
 		}
 		if tailFound {
@@ -171,6 +172,7 @@ func countCompactPacked8ExtremaAVX2(
 			}
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return minimum, maximum, found, supported
 }
 
@@ -256,6 +258,7 @@ func countCompactPacked16ExtremaAVX2(
 		tailMinimum, tailMaximum, tailFound, tailSupported :=
 			countCompactPacked16ExtremaScalar(remaining, count-row)
 		if !tailSupported {
+			archsimd.ClearAVXUpperBits()
 			return 0, 0, false, false
 		}
 		if tailFound {
@@ -267,5 +270,6 @@ func countCompactPacked16ExtremaAVX2(
 			}
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return minimum, maximum, found, supported
 }

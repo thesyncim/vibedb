@@ -58,6 +58,7 @@ func vzmFilterIntRangeAVX2(mins, maxs []int64, lo, hi int64, out []uint32) []uin
 			out = append(out, uint32(i))
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return out
 }
 
@@ -88,6 +89,7 @@ func vzmFilterIntEqAVX2(mins, maxs []int64, blooms []uint64, target int64, mask 
 			out = append(out, uint32(i))
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return out
 }
 
@@ -140,6 +142,7 @@ func vzmFilterIntInAVX2(mins, maxs []int64, blooms []uint64, envMin, envMax int6
 			}
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return out
 }
 
@@ -172,6 +175,7 @@ func vzmFilterBytesEqAVX2(min8s, max8s, blooms []uint64, target, mask uint64, ou
 			out = append(out, uint32(i))
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return out
 }
 
@@ -201,6 +205,7 @@ func vzmFilterBytesRangeAVX2(min8s, max8s []uint64, lo8, hi8 uint64, out []uint3
 			out = append(out, uint32(i))
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return out
 }
 
@@ -253,5 +258,6 @@ func vzmFilterBytesInAVX2(min8s, max8s, blooms []uint64, envMin, envMax uint64, 
 			}
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return out
 }

@@ -27,6 +27,7 @@ func bp128Unpack8Impl(src []byte, dst []uint32) {
 	if i < n {
 		bp128Unpack8Scalar(s[i:n], dst[i:n])
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func bp128Unpack16Impl(src []byte, dst []uint32) {
@@ -44,6 +45,7 @@ func bp128Unpack16Impl(src []byte, dst []uint32) {
 	if i < n {
 		bp128Unpack16Scalar(s[i*2:n*2], dst[i:n])
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func bp128Unpack32Impl(src []byte, dst []uint32) {
@@ -61,4 +63,5 @@ func bp128Unpack32Impl(src []byte, dst []uint32) {
 	if i < n {
 		bp128Unpack32Scalar(s[i*4:n*4], dst[i:n])
 	}
+	archsimd.ClearAVXUpperBits()
 }

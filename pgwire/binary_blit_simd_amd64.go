@@ -35,6 +35,7 @@ func blitSwapInt32LEToBE(dst, src []byte, count int) {
 			v := archsimd.LoadUint8x32(src[i*4:])
 			v.PermuteOrZeroGrouped(idx).Store(dst[i*4:])
 		}
+		archsimd.ClearAVXUpperBits()
 	}
 	for ; i < count; i++ {
 		s := src[i*4:]
@@ -51,6 +52,7 @@ func blitSwapInt64LEToBE(dst, src []byte, count int) {
 			v := archsimd.LoadUint8x32(src[i*8:])
 			v.PermuteOrZeroGrouped(idx).Store(dst[i*8:])
 		}
+		archsimd.ClearAVXUpperBits()
 	}
 	for ; i < count; i++ {
 		s := src[i*8:]
@@ -77,6 +79,7 @@ func blitFrameInt32LEToFields(dst, src []byte, count int) {
 			copy(d[32:48], loBuf[16:32])
 			copy(d[48:64], hiBuf[16:32])
 		}
+		archsimd.ClearAVXUpperBits()
 	}
 	for ; i < count; i++ {
 		s := src[i*4:]
@@ -104,6 +107,7 @@ func blitFrameInt64LEToFields(dst, src []byte, count int) {
 			d[36], d[37], d[38], d[39] = 0, 0, 0, 8
 			copy(d[40:48], tmp[24:32])
 		}
+		archsimd.ClearAVXUpperBits()
 	}
 	for ; i < count; i++ {
 		s := src[i*8:]

@@ -21,13 +21,16 @@ func vli1UpperBound(keys []uint64, lo, hi int, window uint64) int {
 	i := lo
 	for ; i+3 <= hi; i += 4 {
 		if mask := archsimd.LoadUint64x4(keys[i:]).Greater(win).ToBits(); mask != 0 {
+			archsimd.ClearAVXUpperBits()
 			return i + bits.TrailingZeros8(mask)
 		}
 	}
 	for ; i <= hi; i++ {
 		if keys[i] > window {
+			archsimd.ClearAVXUpperBits()
 			return i
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return hi + 1
 }

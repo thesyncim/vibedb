@@ -36,6 +36,7 @@ func bwv1CountDispatch(banks *[8][]byte, firstDiff, count int, op BWV1Op, loB, h
 			matches++
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return matches, bytesRead
 }
 
@@ -68,6 +69,7 @@ func bwv1FilterDispatch(dst []uint32, banks *[8][]byte, firstDiff, count int, op
 			dst = append(dst, uint32(i))
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst, bytesRead
 }
 

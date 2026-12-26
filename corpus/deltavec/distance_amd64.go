@@ -63,6 +63,7 @@ func dotF32U8AVX2(q []float32, codes []uint8) float64 {
 		}
 		off = end
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -115,6 +116,7 @@ func dotAndStatsF32U8AVX2(q []float32, codes []uint8) (dot float64, sumC, sumC2 
 		}
 		off = end
 	}
+	archsimd.ClearAVXUpperBits()
 	return dot, sumC, sumC2
 }
 
@@ -158,5 +160,6 @@ func l2SqF32U8AVX2(q []float32, codes []uint8, minVal, scale float32) float64 {
 		}
 		off = end
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }

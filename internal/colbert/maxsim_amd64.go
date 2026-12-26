@@ -232,6 +232,7 @@ func maxSimF32StridedAVX2(qTokens, dTokens []float32, nQ, nD, dim, stride int) f
 		}
 		total += float64(best)
 	}
+	archsimd.ClearAVXUpperBits()
 	return float32(total)
 }
 
@@ -413,6 +414,7 @@ func maxSimSQ8StridedAVX2(qCodes []byte, qMeta []SQ8Meta, dCodes []byte, dMeta [
 		}
 		total += float64(best)
 	}
+	archsimd.ClearAVXUpperBits()
 	return float32(total)
 }
 
@@ -499,6 +501,7 @@ func maxSimSQ8AsymStridedAVX2(qF32 []float32, qSum []float32, dCodes []byte, dMe
 		}
 		total += float64(best)
 	}
+	archsimd.ClearAVXUpperBits()
 	return float32(total)
 }
 
@@ -550,6 +553,7 @@ func dot2BitAVX2(qHi, qLo, dHi, dLo []byte) int {
 		mid += bits.OnesCount8(qh&dl) + bits.OnesCount8(ql&dh)
 		ll += bits.OnesCount8(ql & dl)
 	}
+	archsimd.ClearAVXUpperBits()
 	return (hh << 2) + (mid << 1) + ll
 }
 
@@ -788,5 +792,6 @@ func maxSimBinaryStridedAVX2(qPlanes []byte, qScale []float32, dPlanes []byte, d
 		}
 		total += float64(best)
 	}
+	archsimd.ClearAVXUpperBits()
 	return float32(total)
 }
