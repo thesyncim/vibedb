@@ -230,6 +230,13 @@ func TestSLM1OpenRejectsCorruptMetadata(t *testing.T) {
 	if _, err := OpenSLM1(resign(badFence)); !errors.Is(err, ErrSLMCorrupt) {
 		t.Fatalf("non-monotonic fence err=%v, want ErrSLMCorrupt", err)
 	}
+
+	// Extent minKey greater than actual first key in IPM1 leaf.
+	badMinActual := append([]byte(nil), raw...)
+	binary.LittleEndian.PutUint64(badMinActual[slmHeaderBytes+8:slmHeaderBytes+16], 2)
+	if _, err := OpenSLM1(resign(badMinActual)); !errors.Is(err, ErrSLMCorrupt) {
+		t.Fatalf("extent minKey > actual key err=%v, want ErrSLMCorrupt", err)
+	}
 }
 
 func TestSLM1FailClosedCorruption(t *testing.T) {
@@ -332,6 +339,23 @@ func TestSLM1WarmZeroAllocs(t *testing.T) {
 	})
 	if delAllocs != 0 {
 		t.Fatalf("warm Delete/Put allocs = %.2f, want 0", delAllocs)
+	}
+
+	// Warm CompactArchiveInto zero-alloc check.
+	var arcBuf []byte
+	var aErr error
+	arcBuf, _, aErr = store.CompactArchiveInto(arcBuf[:0])
+	if aErr != nil {
+		t.Fatalf("warm CompactArchiveInto setup: %v", aErr)
+	}
+	arcAllocs := testing.AllocsPerRun(20, func() {
+		arcBuf, _, aErr = store.CompactArchiveInto(arcBuf[:0])
+		if aErr != nil {
+			t.Fatalf("warm CompactArchiveInto failed: %v", aErr)
+		}
+	})
+	if arcAllocs != 0 {
+		t.Fatalf("warm CompactArchiveInto allocs = %.2f, want 0", arcAllocs)
 	}
 }
 

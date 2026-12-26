@@ -352,4 +352,11 @@ func TestRecoverUltraEngineRejectsCorruptBankBounds(t *testing.T) {
 	if _, err := RecoverUltraEngine(cfg, badDisk); err != ErrNoValidSuperblock {
 		t.Fatalf("oversized ipmLen err=%v, want ErrNoValidSuperblock", err)
 	}
+
+	// 3. Valid superblock whose stored IPM1 leaf has fewer rows than cfg.Rows.
+	wrongCfg := cfg
+	wrongCfg.Rows = 128
+	if _, err := loadBankFromDisk(wrongCfg, disk, sb); err != ErrNoValidSuperblock {
+		t.Fatalf("mismatched IPM1 leaf dimensions err=%v, want ErrNoValidSuperblock", err)
+	}
 }

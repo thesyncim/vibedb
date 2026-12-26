@@ -8,6 +8,7 @@ package extent
 import (
 	"errors"
 	"math"
+	"math/bits"
 	"sync"
 
 	"github.com/pierrec/lz4/v4"
@@ -602,17 +603,11 @@ func (c *CompressedCache) evictFromSmallLocked() {
 		c.smallHead = (c.smallHead + 1) % c.smallCap
 		c.smallCount--
 		hm := &c.hotSlots[slotIdx]
-		if hm.freq > 0 && c.mainCount < c.mainCap {
-			hm.freq = 0
-			hm.queue = queueMain
-			c.mainQ[c.mainTail] = slotIdx
-			c.mainTail = (c.mainTail + 1) % c.mainCap
-			c.mainCount++
-			continue
-		}
 		if hm.freq > 0 {
-			// Main is full; make room in main first so promoted hot item stays hot.
-			c.evictFromMainLocked()
+			if c.mainCount >= c.mainCap {
+				// Main is full; make room in main first so promoted hot item stays hot.
+				c.evictFromMainLocked()
+			}
 			hm.freq = 0
 			hm.queue = queueMain
 			c.mainQ[c.mainTail] = slotIdx
@@ -873,12 +868,24 @@ func (c *CompressedCache) consumeGhost(pageID uint64) bool {
 	if c.ghostUsed == 0 {
 		return false
 	}
-	for i := range c.ghostUsed {
-		w := i >> 6
-		m := uint64(1) << uint(i&63)
-		if c.ghostValid[w]&m != 0 && c.ghostRing[i] == pageID {
-			c.ghostValid[w] &^= m
-			return true
+	words := (c.ghostUsed + 63) >> 6
+	for wi := range words {
+		w := c.ghostValid[wi]
+		if w == 0 {
+			continue
+		}
+		base := wi << 6
+		for w != 0 {
+			b := bits.TrailingZeros64(w)
+			idx := base + b
+			if idx >= c.ghostUsed {
+				return false
+			}
+			if c.ghostRing[idx] == pageID {
+				c.ghostValid[wi] &^= uint64(1) << uint(b)
+				return true
+			}
+			w &= w - 1
 		}
 	}
 	return false

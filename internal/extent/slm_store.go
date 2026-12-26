@@ -119,6 +119,12 @@ type SlottedExtentStore struct {
 	fences     []uint64
 	keyScratch []uint64
 
+	// Reusable archive encoding scratch (0 B/op, 0 allocs/op warm).
+	arcKeys   []int64
+	arcVals   []int64
+	arcFrame  []byte
+	arcEncScr codec.TreeEncodeScratch
+
 	// Optional OS file backing for synchronous tail ftruncate.
 	file      *os.File
 	fileBytes int64
@@ -192,10 +198,17 @@ func (s *SlottedExtentStore) Close() error {
 // Len returns the number of live rows.
 func (s *SlottedExtentStore) Len() int { return s.liveRows }
 
+func (s *SlottedExtentStore) valBytes() int64 {
+	return int64((int(s.valBitWidth) + 7) / 8)
+}
+
+func (s *SlottedExtentStore) rowBytes() int64 {
+	return 8 + s.valBytes()
+}
+
 // Stats reports current storage efficiency, write amplification, and filter stats.
 func (s *SlottedExtentStore) Stats() SLMStats {
-	rowBytes := int64(8 + (int(s.valBitWidth)+7)/8)
-	logical := int64(s.liveRows) * rowBytes
+	logical := int64(s.liveRows) * s.rowBytes()
 	var physical int64
 	dead := 0
 	for i := range s.extents {
@@ -265,7 +278,7 @@ func (s *SlottedExtentStore) Put(key, val uint64) error {
 	}
 	s.liveRows++
 	s.dirUpsert(key, uint32(extIdx), uint16(slot))
-	rowBytes := int64(8 + (int(s.valBitWidth)+7)/8)
+	rowBytes := s.rowBytes()
 	s.bytesWritten += rowBytes
 	s.logicalWritten += rowBytes
 	return nil
@@ -294,7 +307,7 @@ func (s *SlottedExtentStore) updateSlotInPlace(extIdx, slot int, newVal uint64) 
 	if err != nil {
 		return err
 	}
-	valBytes := int64((int(s.valBitWidth) + 7) / 8)
+	valBytes := s.valBytes()
 	s.logicalWritten += valBytes
 	if widened {
 		s.widenedUpdates++
@@ -545,8 +558,19 @@ func (s *SlottedExtentStore) Verify() error {
 // CRC32C-verified snapshot appended to dst. Returns (encoded, stats, err).
 func (s *SlottedExtentStore) CompactArchiveInto(dst []byte) ([]byte, codec.TreeStats, error) {
 	n := s.liveRows
-	keys := make([]int64, 0, n)
-	vals := make([]int64, 0, n)
+	if uint64(n) > math.MaxUint32 {
+		return dst[:0], codec.TreeStats{}, ErrSLMCorrupt
+	}
+	if cap(s.arcKeys) < n {
+		s.arcKeys = make([]int64, 0, n)
+	} else {
+		s.arcKeys = s.arcKeys[:0]
+	}
+	if cap(s.arcVals) < n {
+		s.arcVals = make([]int64, 0, n)
+	} else {
+		s.arcVals = s.arcVals[:0]
+	}
 	for i := range s.extents {
 		e := &s.extents[i]
 		for r := range e.liveCount {
@@ -558,20 +582,25 @@ func (s *SlottedExtentStore) CompactArchiveInto(dst []byte) ([]byte, codec.TreeS
 			if err != nil {
 				return dst[:0], codec.TreeStats{}, err
 			}
-			keys = append(keys, int64(k))
-			vals = append(vals, int64(v))
+			s.arcKeys = append(s.arcKeys, int64(k))
+			s.arcVals = append(s.arcVals, int64(v))
 		}
 	}
-	cols := []codec.TreeColumn{
-		{Kind: codec.TreeInt64, Ints: keys},
-		{Kind: codec.TreeInt64, Ints: vals},
+	cols := [2]codec.TreeColumn{
+		{Kind: codec.TreeInt64, Ints: s.arcKeys},
+		{Kind: codec.TreeInt64, Ints: s.arcVals},
 	}
-	ctrFrame, stats, err := codec.EncodeTreeInto(nil, cols)
+	ctrFrame, stats, err := codec.EncodeTreeWithScratchInto(s.arcFrame[:0], cols[:], &s.arcEncScr)
 	if err != nil {
 		return dst[:0], codec.TreeStats{}, err
 	}
+	s.arcFrame = ctrFrame
+	if uint64(len(ctrFrame)) > math.MaxUint32 {
+		return dst[:0], codec.TreeStats{}, ErrSLMCorrupt
+	}
 	base := len(dst)
-	dst = append(dst, make([]byte, slmArchiveHdrLen)...)
+	totalNeed := slmArchiveHdrLen + len(ctrFrame) + slmCRCLen
+	dst = slices.Grow(dst, totalNeed)[:base+slmArchiveHdrLen]
 	copy(dst[base:base+4], MagicSLMArchive)
 	dst[base+4] = slmVersion
 	dst[base+5] = s.valBitWidth
@@ -605,7 +634,8 @@ func OpenArchive(raw []byte) (*SlottedExtentStore, error) {
 	rowCountU := binary.LittleEndian.Uint32(body[8:12])
 	ctrLenU := binary.LittleEndian.Uint32(body[12:16])
 	if binary.LittleEndian.Uint64(body[16:24]) != 0 ||
-		uint64(slmArchiveHdrLen)+uint64(ctrLenU) != uint64(bodyLen) {
+		uint64(slmArchiveHdrLen)+uint64(ctrLenU) != uint64(bodyLen) ||
+		uint64(rowCountU) > uint64(math.MaxInt) {
 		return nil, ErrSLMCorrupt
 	}
 	rowCount := int(rowCountU)
@@ -796,7 +826,8 @@ func OpenSLM1(raw []byte) (*SlottedExtentStore, error) {
 		cp := make([]byte, eLen)
 		copy(cp, body[extPos:extPos+eLen])
 		lf, err := leaf.OpenInPlaceLeaf(cp)
-		if err != nil {
+		if err != nil || lf.ColCount() != 2 || lf.RowCount() != extSlots ||
+			lf.ColumnBitWidth(0) != 64 || lf.ColumnBitWidth(1) < vbw {
 			return nil, ErrSLMCorrupt
 		}
 		s.extents[i] = slmExtent{
@@ -808,11 +839,13 @@ func OpenSLM1(raw []byte) (*SlottedExtentStore, error) {
 		if s.sealed {
 			s.fences[i] = minK
 		}
+		var prevK uint64
 		for r := range cnt {
 			k, err := lf.Get(0, r)
-			if err != nil {
+			if err != nil || k < minK || k > maxK || (s.sealed && r > 0 && k <= prevK) {
 				return nil, ErrSLMCorrupt
 			}
+			prevK = k
 			s.dirUpsert(k, uint32(i), uint16(r))
 		}
 		extPos += eLen

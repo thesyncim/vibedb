@@ -143,9 +143,13 @@ func crc32cWordDelta(delta uint64, byteOff, totalLen int) uint32 {
 	lo := bits.TrailingZeros64(delta) >> 3
 	hi := 7 - (bits.LeadingZeros64(delta) >> 3)
 	var crc uint32
-	for i := lo; i <= hi; i++ {
-		b := byte(delta >> uint(i<<3))
-		crc = castagnoliTable[byte(crc)^b] ^ (crc >> 8)
+	if lo == hi {
+		crc = castagnoliTable[byte(delta>>uint(lo<<3))]
+	} else {
+		for i := lo; i <= hi; i++ {
+			b := byte(delta >> uint(i<<3))
+			crc = castagnoliTable[byte(crc)^b] ^ (crc >> 8)
+		}
 	}
 	rem := uint32(totalLen - (byteOff + hi + 1))
 	return shiftCRC32CZeroBytes(crc, rem)
@@ -181,6 +185,9 @@ type InPlaceLeaf struct {
 }
 
 func columnWordCount(rowCount int, bitWidth uint8) (uint32, bool) {
+	if rowCount < 0 {
+		return 0, false
+	}
 	if rowCount == 0 {
 		return 0, true
 	}
@@ -191,10 +198,7 @@ func columnWordCount(rowCount int, bitWidth uint8) (uint32, bool) {
 	if hi != 0 {
 		return 0, false
 	}
-	words := (lo + 63) >> 6
-	if lo > math.MaxUint64-63 {
-		words = (lo >> 6) + 1
-	}
+	words := ((lo - 1) >> 6) + 1
 	if words > math.MaxUint32/8 {
 		return 0, false
 	}
@@ -380,6 +384,10 @@ func (l *InPlaceLeaf) Get(col, row int) (uint64, error) {
 func (l *InPlaceLeaf) getUnchecked(col, row int) uint64 {
 	c := &l.cols[col]
 	bw := uint(c.bitWidth)
+	if bw == 64 {
+		byteOff := int(c.byteOffset) + (row << 3)
+		return binary.LittleEndian.Uint64(l.Bytes[byteOff : byteOff+8])
+	}
 	bitPos := uint64(row) * uint64(bw)
 	byteOff := int(c.byteOffset) + int((bitPos>>6)<<3)
 	bitOff := uint(bitPos & 63)

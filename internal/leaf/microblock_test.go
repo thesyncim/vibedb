@@ -200,6 +200,24 @@ func TestMicroBlockLeafBoundsAndCorruptMetadata(t *testing.T) {
 	if err := DecodeMBS1Into(&dec, resignMBS1(badConst)); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("BitWidth=0 with Min!=Max err=%v, want ErrCorrupt", err)
 	}
+
+	// 5. Nil destination and mismatched mbCount for rows.
+	if err := DecodeMBS1Into(nil, base); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("nil dst err=%v, want ErrCorrupt", err)
+	}
+	emptyWrongMB := make([]byte, mbsHeaderSize+mbsMetaSize+mbsCRCSize)
+	copy(emptyWrongMB[0:4], mbsMagic)
+	binary.LittleEndian.PutUint32(emptyWrongMB[4:8], 0)
+	binary.LittleEndian.PutUint32(emptyWrongMB[8:12], 1)
+	if err := DecodeMBS1Into(&dec, resignMBS1(emptyWrongMB)); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("rows=0 mbCount=1 err=%v, want ErrCorrupt", err)
+	}
+
+	// 6. Multi-leaf NewMicroBlockStore with short validMask must fail cleanly.
+	many := make([]int64, LeafMaxRows+10)
+	if _, err := NewMicroBlockStore(many, make([]uint64, 4)); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("multi-leaf short validMask err=%v, want ErrCorrupt", err)
+	}
 }
 
 func TestMicroBlockStoreZeroAllocsWarm(t *testing.T) {
