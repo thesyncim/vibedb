@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math/bits"
 	"slices"
 	"sync/atomic"
 
@@ -86,8 +87,9 @@ func (c *Table) primaryExactBounds(
 // per-term map entries or Go string headers. A bucket owns at most four
 // quadrant tiles (bucket<<2 | q for q in 0..3).
 type exactBucketIndexContribution struct {
-	slots    []uint16 // open-addressed FNV-1a table: 0 = empty, id+1 = occupied
+	slots    []uint32 // open-addressed table: 0 = empty, (tag16<<16)|(id+1) = occupied
 	ends     []uint32 // exclusive end offset of each term in keyArena
+	hashes   []uint64 // cached 64-bit hashes parallel to ends/masks (noscan)
 	masks    [][4]uint64
 	keyArena []byte
 }
@@ -105,12 +107,23 @@ func exactContribHash(data []byte) uint64 {
 		data = data[8:]
 	}
 	var tail uint64
-	for i, b := range data {
-		tail |= uint64(b) << (uint(i) * 8)
+	if len(data) >= 4 {
+		tail = uint64(binary.LittleEndian.Uint32(data))
+		for i := 4; i < len(data); i++ {
+			tail |= uint64(data[i]) << (uint(i) * 8)
+		}
+	} else {
+		for i, b := range data {
+			tail |= uint64(b) << (uint(i) * 8)
+		}
 	}
 	h ^= tail
 	h *= mul
 	return h ^ (h >> 31)
+}
+
+func exactContribSlotTag(h uint64) uint32 {
+	return uint32(h>>48) << 16
 }
 
 func exactContribTableSize(terms int) int {
@@ -130,8 +143,9 @@ func (c *exactBucketIndexContribution) reserveTerm(rows, seen, width int) {
 	if n == 0 {
 		size := min(rows, sample)
 		if len(c.slots) == 0 {
-			c.slots = make([]uint16, exactContribTableSize(size))
+			c.slots = make([]uint32, exactContribTableSize(size))
 			c.ends = make([]uint32, 0, size)
+			c.hashes = make([]uint64, 0, size)
 			c.masks = make([][4]uint64, 0, size)
 		}
 		if want := size * min(64, width); cap(c.keyArena) < want {
@@ -148,6 +162,7 @@ func (c *exactBucketIndexContribution) reserveTerm(rows, seen, width int) {
 	if cap(c.masks) < size {
 		c.rehash(exactContribTableSize(size))
 		c.ends = slices.Grow(c.ends, size-n)
+		c.hashes = slices.Grow(c.hashes, size-n)
 		c.masks = slices.Grow(c.masks, size-n)
 	}
 	c.keyArena = slices.Grow(c.keyArena, (size-n)*min(64, (len(c.keyArena)+n-1)/n))
@@ -155,22 +170,23 @@ func (c *exactBucketIndexContribution) reserveTerm(rows, seen, width int) {
 
 func (c *exactBucketIndexContribution) rehash(size int) {
 	if cap(c.slots) < size {
-		c.slots = make([]uint16, size)
+		c.slots = make([]uint32, size)
 	} else {
 		c.slots = c.slots[:size]
 		clear(c.slots)
 	}
-	for i := range c.ends {
-		c.insertSlot(c.termBytes(uint16(i)), uint16(i))
+	for i, h := range c.hashes {
+		c.insertSlotHash(h, uint16(i))
 	}
 }
 
-func (c *exactBucketIndexContribution) insertSlot(key []byte, id uint16) {
+func (c *exactBucketIndexContribution) insertSlotHash(h uint64, id uint16) {
 	mask := uint64(len(c.slots) - 1)
-	slot := exactContribHash(key) & mask
+	slot := h & mask
+	tagged := exactContribSlotTag(h) | uint32(id+1)
 	for {
 		if c.slots[slot] == 0 {
-			c.slots[slot] = id + 1
+			c.slots[slot] = tagged
 			return
 		}
 		slot = (slot + 1) & mask
@@ -185,38 +201,50 @@ func (c *exactBucketIndexContribution) termBytes(id uint16) []byte {
 	return c.keyArena[start:c.ends[id]]
 }
 
-func (c exactBucketIndexContribution) lookupID(key []byte) (uint16, bool) {
-	if len(c.slots) == 0 || len(c.ends) == 0 {
+func (c *exactBucketIndexContribution) lookupIDHash(key []byte, h uint64) (uint16, bool) {
+	if len(c.slots) == 0 {
 		return 0, false
 	}
 	mask := uint64(len(c.slots) - 1)
-	slot := exactContribHash(key) & mask
+	slot := h & mask
+	tag := exactContribSlotTag(h)
 	for {
 		v := c.slots[slot]
 		if v == 0 {
 			return 0, false
 		}
-		id := v - 1
-		if bytes.Equal(c.termBytes(id), key) {
-			return id, true
+		if (v & 0xffff0000) == tag {
+			id := uint16(v) - 1
+			if bytes.Equal(c.termBytes(id), key) {
+				return id, true
+			}
 		}
 		slot = (slot + 1) & mask
 	}
 }
 
+func (c *exactBucketIndexContribution) lookupID(key []byte) (uint16, bool) {
+	if len(c.slots) == 0 {
+		return 0, false
+	}
+	return c.lookupIDHash(key, exactContribHash(key))
+}
+
 func (c *exactBucketIndexContribution) intern(key []byte, rows, seen int) uint16 {
-	if id, ok := c.lookupID(key); ok {
+	h := exactContribHash(key)
+	if id, ok := c.lookupIDHash(key, h); ok {
 		return id
 	}
 	c.reserveTerm(rows, seen, len(key))
 	id := uint16(len(c.masks))
 	c.keyArena = append(c.keyArena, key...)
 	c.ends = append(c.ends, uint32(len(c.keyArena)))
+	c.hashes = append(c.hashes, h)
 	c.masks = append(c.masks, [4]uint64{})
 	if len(c.slots) == 0 || len(c.ends)*2 > len(c.slots) {
 		c.rehash(exactContribTableSize(len(c.ends)))
 	} else {
-		c.insertSlot(key, id)
+		c.insertSlotHash(h, id)
 	}
 	return id
 }
@@ -235,6 +263,7 @@ func (c exactBucketIndexContribution) lookupBytes(key []byte) ([4]uint64, bool) 
 func (c *exactBucketIndexContribution) reset() {
 	clear(c.slots)
 	c.ends = c.ends[:0]
+	c.hashes = c.hashes[:0]
 	c.masks = c.masks[:0]
 	if cap(c.keyArena) <= 64<<10 {
 		c.keyArena = c.keyArena[:0]
@@ -286,6 +315,7 @@ func (c *Table) derivePublishedContribution(
 	if plan != nil {
 		ts = c.exactTermScratch()
 	}
+	vrtSchema := c.TypedTupleSchema()
 	seen := 0
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
 	var canonical [storeio.IndexTermMaxKeyBytes]byte
@@ -312,7 +342,6 @@ func (c *Table) derivePublishedContribution(
 		quadrant := slot >> 6
 		bit := uint64(1) << uint(slot&63)
 		bucketLive[quadrant] |= bit
-		vrtSchema := c.TypedTupleSchema()
 		if plan != nil && !(vrtSchema != nil && IsTypedTuple(raw)) {
 			mask, extractErr := plan.ExtractFieldsInto(raw, &ts.extractSc)
 			if extractErr == nil {
@@ -586,13 +615,16 @@ func (c *Table) emitPrimaryExactTermRecord(
 	return true
 }
 
-func (c *Table) emitPrimaryExactTileRecord(
+func (c *Table) emitPrimaryExactTileRecordAt(
 	epoch *primaryExactEpoch, prepared *primaryExactPrepared,
-	tileID uint32, gen, live uint64, rebased bool,
+	entryIdx, tileID uint32, gen, live uint64, rebased bool,
 ) bool {
-	entryIdx, ok := epoch.reserveTileEntry(tileID)
-	if !ok {
-		return false
+	if entryIdx == primaryExactNilIdx {
+		var ok bool
+		entryIdx, ok = epoch.reserveTileEntryMiss(tileID)
+		if !ok {
+			return false
+		}
 	}
 	recIdx, ok := epoch.allocTileRecord()
 	if !ok {
@@ -608,6 +640,123 @@ func (c *Table) emitPrimaryExactTileRecord(
 	}
 	prepared.tileRecordsAdded++
 	return true
+}
+
+func (c *Table) emitPrimaryExactTileRecord(
+	epoch *primaryExactEpoch, prepared *primaryExactPrepared,
+	tileID uint32, gen, live uint64, rebased bool,
+) bool {
+	entryIdx, ok := epoch.reserveTileEntry(tileID)
+	if !ok {
+		return false
+	}
+	return c.emitPrimaryExactTileRecordAt(
+		epoch, prepared, entryIdx, tileID, gen, live, rebased,
+	)
+}
+
+func (c *Table) resolvePrimaryExactBaseTermTileBits(
+	epoch *primaryExactEpoch,
+	indexID uint32,
+	keyRecord storeio.IndexTermKeyRecord,
+	tileID uint32,
+) (uint64, error) {
+	leaves := epoch.exact[indexID].leaves
+	if len(leaves) == 0 {
+		return 0, nil
+	}
+	at := primaryExactLeafAt(leaves, keyRecord.Canonical, tileID)
+	if at < 0 {
+		return 0, nil
+	}
+	match, found := leaves[at].view.LookupRecord(keyRecord)
+	if !found {
+		return 0, nil
+	}
+	iterator := match.MaskIterator()
+	tile, mask, more := iterator.Seek(tileID)
+	if !more || tile != tileID {
+		return 0, nil
+	}
+	if mask.Chunk != 0 {
+		return 0, storeio.ErrPrimaryExactIndexCorrupt
+	}
+	return mask.Bits, nil
+}
+
+// emitPrimaryExactTermDelta resolves the current tile bits and links the
+// updated absolute record in one lookup pass, skipping emission when XOR diff
+// is zero (the bit already holds the requested state).
+func (c *Table) emitPrimaryExactTermDelta(
+	epoch *primaryExactEpoch,
+	prepared *primaryExactPrepared,
+	indexID uint32,
+	route, chainHash uint64,
+	term []byte,
+	tileID uint32,
+	rebase, generation, bit uint64,
+	add bool,
+) (bool, error) {
+	entryIdx := epoch.lookupTermEntry(chainHash, indexID, term)
+	postingID := primaryExactNilIdx
+	var bits uint64
+	resolved := false
+	if entryIdx != primaryExactNilIdx {
+		postingID = epoch.lookupPosting(entryIdx, tileID)
+		if postingID != primaryExactNilIdx {
+			if recIdx := pendingPostingHead(epoch, prepared, postingID); recIdx != primaryExactNilIdx {
+				record := epoch.termRecords.at(recIdx)
+				if record.gen >= rebase {
+					bits = record.bits
+				}
+				resolved = true
+			}
+		}
+	}
+	if !resolved {
+		if rebase == 0 {
+			baseBits, err := c.resolvePrimaryExactBaseTermTileBits(
+				epoch, indexID,
+				storeio.IndexTermKeyRecord{RouteHash: route, Canonical: term},
+				tileID,
+			)
+			if err != nil {
+				return false, err
+			}
+			bits = baseBits
+		}
+	}
+	newBits := bits
+	if add {
+		newBits |= bit
+	} else {
+		newBits &^= bit
+	}
+	if newBits^bits == 0 {
+		return true, nil
+	}
+	var ok bool
+	if entryIdx == primaryExactNilIdx {
+		entryIdx, ok = epoch.reserveTermEntryMiss(chainHash, indexID, term)
+		if !ok {
+			return false, nil
+		}
+	}
+	if postingID == primaryExactNilIdx {
+		postingID, ok = epoch.reservePostingMiss(entryIdx, tileID)
+		if !ok {
+			return false, nil
+		}
+	}
+	recIdx, ok := epoch.allocTermRecord()
+	if !ok {
+		return false, nil
+	}
+	posting := epoch.postings.at(postingID)
+	nextIdx := linkPrimaryExact(&prepared.termLinks, &posting.link, postingID, recIdx, posting.head.Load())
+	*epoch.termRecords.at(recIdx) = primaryExactTermRecord{next: nextIdx, gen: generation, bits: newBits}
+	prepared.termRecordsAdded++
+	return true, nil
 }
 
 // resolvePrimaryExactTermTileBits is the writer's probe-shaped read of the
@@ -704,12 +853,15 @@ func (c *Table) preparePrimaryExactRebase(
 	generation uint64,
 	bounds storeio.CommonPrimaryLeafBounds,
 ) (ok bool, err error) {
-	bucketLive, byIndex, err := c.deriveBucketExactContribution(
-		leafImage, bucket, bounds,
+	ws := getBucketDiffWorkspace()
+	defer putBucketDiffWorkspace(ws)
+	bucketLive, byIndex, err := c.derivePublishedContribution(
+		leafImage, bucket, bounds, nil, &ws.finalWork,
 	)
 	if err != nil {
 		return false, err
 	}
+	defer ws.finalWork.put(byIndex)
 	for quadrant := uint32(0); quadrant < 4; quadrant++ {
 		tileID := uint32(bucket)<<2 | quadrant
 		if !c.emitPrimaryExactTileRecord(
@@ -721,12 +873,15 @@ func (c *Table) preparePrimaryExactRebase(
 	for indexID := range byIndex {
 		contrib := &byIndex[indexID]
 		for i := range contrib.masks {
+			masks := contrib.masks[i]
+			if (masks[0] | masks[1] | masks[2] | masks[3]) == 0 {
+				continue
+			}
 			termBytes := contrib.termBytes(uint16(i))
 			chainHash := primaryExactTermChainHash(
 				storeio.IndexTermRouteHash(c.storeID, termBytes),
 				uint32(indexID),
 			)
-			masks := contrib.masks[i]
 			for quadrant := uint32(0); quadrant < 4; quadrant++ {
 				if masks[quadrant] == 0 {
 					continue
@@ -744,6 +899,46 @@ func (c *Table) preparePrimaryExactRebase(
 	return true, nil
 }
 
+type exactDiffEntry struct {
+	ref        uint32 // bit 16: 0 = final, 1 = base; low 16 bits: term id
+	qMask      uint8  // bit q set iff finalMasks[q] ^ baseMasks[q] != 0
+	finalMasks [4]uint64
+}
+
+type bucketDiffWorkspace struct {
+	baseWork    structuralPostingScratch
+	finalWork   structuralPostingScratch
+	seenBase    []uint64
+	diffEntries []exactDiffEntry
+	indexRanges [][2]int
+}
+
+var bucketDiffPool scratchlease.Pool[bucketDiffWorkspace]
+
+func getBucketDiffWorkspace() *bucketDiffWorkspace {
+	if ws := bucketDiffPool.Get(); ws != nil {
+		return ws
+	}
+	return new(bucketDiffWorkspace)
+}
+
+func putBucketDiffWorkspace(ws *bucketDiffWorkspace) {
+	ws.diffEntries = ws.diffEntries[:0]
+	ws.indexRanges = ws.indexRanges[:0]
+	ws.seenBase = ws.seenBase[:0]
+	bucketDiffPool.Put(ws)
+}
+
+func exactContribSeenWords(stack *[4]uint64, n int) []uint64 {
+	words := (n + 63) >> 6
+	if words <= len(stack) {
+		s := stack[:words]
+		clear(s)
+		return s
+	}
+	return make([]uint64, words)
+}
+
 // unionSortedExactDiffTermRefs lists every term present on either side of a
 // bucket-contribution diff in byte order using pointer-free uint32 handles
 // (bit 16: 0 = final, 1 = base; low 16 bits: term ID).
@@ -755,9 +950,49 @@ func unionSortedExactDiffTermRefs(
 	for i := range finalContrib.masks {
 		union = append(union, uint32(i))
 	}
-	for i := range baseContrib.masks {
-		if _, ok := finalContrib.lookupID(baseContrib.termBytes(uint16(i))); !ok {
-			union = append(union, (1<<16)|uint32(i))
+	baseLen := len(baseContrib.masks)
+	if baseLen > 0 {
+		if baseLen <= len(finalContrib.masks) {
+			for i := range baseContrib.masks {
+				termBytes := baseContrib.termBytes(uint16(i))
+				var h uint64
+				if i < len(baseContrib.hashes) {
+					h = baseContrib.hashes[i]
+				} else {
+					h = exactContribHash(termBytes)
+				}
+				if _, ok := finalContrib.lookupIDHash(termBytes, h); !ok {
+					union = append(union, (1<<16)|uint32(i))
+				}
+			}
+		} else {
+			var seenStack [4]uint64
+			seen := exactContribSeenWords(&seenStack, baseLen)
+			for i := range finalContrib.masks {
+				termBytes := finalContrib.termBytes(uint16(i))
+				var h uint64
+				if i < len(finalContrib.hashes) {
+					h = finalContrib.hashes[i]
+				} else {
+					h = exactContribHash(termBytes)
+				}
+				if baseID, ok := baseContrib.lookupIDHash(termBytes, h); ok {
+					seen[baseID>>6] |= uint64(1) << uint(baseID&63)
+				}
+			}
+			for w, used := range seen {
+				rem := ^used
+				if w == len(seen)-1 {
+					if tail := uint(baseLen & 63); tail != 0 {
+						rem &= (uint64(1) << tail) - 1
+					}
+				}
+				for rem != 0 {
+					bit := bits.TrailingZeros64(rem)
+					rem &= rem - 1
+					union = append(union, (1<<16)|uint32(w<<6+bit))
+				}
+			}
 		}
 	}
 	refBytes := func(ref uint32) []byte {
@@ -802,38 +1037,82 @@ func countExactContributionDiff(
 	for q := range 4 {
 		if finalLive[q] != 0 || baseLive[q] != 0 {
 			cost.tiles++
-			if finalLive[q] != baseLive[q] {
+			if finalLive[q]^baseLive[q] != 0 {
 				cost.tileRecords++
 			}
 		}
 	}
+	var seenStack [4]uint64
 	for indexID := range finalByIndex {
 		finalContrib := finalByIndex[indexID]
 		var baseContrib exactBucketIndexContribution
 		if indexID < len(baseByIndex) {
 			baseContrib = baseByIndex[indexID]
 		}
+		baseLen := len(baseContrib.masks)
+		seen := exactContribSeenWords(&seenStack, baseLen)
 		for finalID := range finalContrib.masks {
 			termBytes := finalContrib.termBytes(uint16(finalID))
 			cost.terms++
 			cost.termBytes += len(termBytes)
 			finalMasks := finalContrib.masks[finalID]
-			baseMasks, _ := baseContrib.lookupBytes(termBytes)
-			for q := range 4 {
-				if finalMasks[q] != baseMasks[q] {
+			var baseMasks [4]uint64
+			if baseLen > 0 {
+				var h uint64
+				if finalID < len(finalContrib.hashes) {
+					h = finalContrib.hashes[finalID]
+				} else {
+					h = exactContribHash(termBytes)
+				}
+				if baseID, ok := baseContrib.lookupIDHash(termBytes, h); ok {
+					seen[baseID>>6] |= uint64(1) << uint(baseID&63)
+					baseMasks = baseContrib.masks[baseID]
+				}
+			}
+			d0 := finalMasks[0] ^ baseMasks[0]
+			d1 := finalMasks[1] ^ baseMasks[1]
+			d2 := finalMasks[2] ^ baseMasks[2]
+			d3 := finalMasks[3] ^ baseMasks[3]
+			if (d0 | d1 | d2 | d3) != 0 {
+				if d0 != 0 {
+					cost.termRecords++
+				}
+				if d1 != 0 {
+					cost.termRecords++
+				}
+				if d2 != 0 {
+					cost.termRecords++
+				}
+				if d3 != 0 {
 					cost.termRecords++
 				}
 			}
 		}
-		for baseID := range baseContrib.masks {
-			termBytes := baseContrib.termBytes(uint16(baseID))
-			if _, ok := finalContrib.lookupID(termBytes); ok {
-				continue
+		for w, used := range seen {
+			rem := ^used
+			if w == len(seen)-1 {
+				if tail := uint(baseLen & 63); tail != 0 {
+					rem &= (uint64(1) << tail) - 1
+				}
 			}
-			cost.terms++
-			cost.termBytes += len(termBytes)
-			for _, bits := range baseContrib.masks[baseID] {
-				if bits != 0 {
+			for rem != 0 {
+				bit := bits.TrailingZeros64(rem)
+				rem &= rem - 1
+				baseID := uint16(w<<6 + bit)
+				termBytes := baseContrib.termBytes(baseID)
+				cost.terms++
+				cost.termBytes += len(termBytes)
+				bm := baseContrib.masks[baseID]
+				if bm[0] != 0 {
+					cost.termRecords++
+				}
+				if bm[1] != 0 {
+					cost.termRecords++
+				}
+				if bm[2] != 0 {
+					cost.termRecords++
+				}
+				if bm[3] != 0 {
 					cost.termRecords++
 				}
 			}
@@ -844,10 +1123,18 @@ func countExactContributionDiff(
 		for baseID := range baseContrib.masks {
 			cost.terms++
 			cost.termBytes += len(baseContrib.termBytes(uint16(baseID)))
-			for _, bits := range baseContrib.masks[baseID] {
-				if bits != 0 {
-					cost.termRecords++
-				}
+			bm := baseContrib.masks[baseID]
+			if bm[0] != 0 {
+				cost.termRecords++
+			}
+			if bm[1] != 0 {
+				cost.termRecords++
+			}
+			if bm[2] != 0 {
+				cost.termRecords++
+			}
+			if bm[3] != 0 {
+				cost.termRecords++
 			}
 		}
 	}
@@ -933,30 +1220,223 @@ func (c *Table) preparePrimaryExactBucketDiff(
 	generation uint64,
 	bounds storeio.CommonPrimaryLeafBounds,
 ) (ok, checkpoint bool, err error) {
-	baseLive, baseByIndex, err := c.deriveBucketExactContribution(
-		basePage, bucket, bounds,
+	ws := getBucketDiffWorkspace()
+	defer putBucketDiffWorkspace(ws)
+
+	baseLive, baseByIndex, err := c.derivePublishedContribution(
+		basePage, bucket, bounds, nil, &ws.baseWork,
 	)
 	if err != nil {
 		return false, false, err
 	}
-	finalLive, finalByIndex, err := c.deriveBucketExactContribution(
-		leafImage, bucket, bounds,
+	defer ws.baseWork.put(baseByIndex)
+
+	finalLive, finalByIndex, err := c.derivePublishedContribution(
+		leafImage, bucket, bounds, nil, &ws.finalWork,
 	)
 	if err != nil {
 		return false, false, err
 	}
-	cost := countExactContributionDiff(
-		baseLive, finalLive, baseByIndex, finalByIndex,
-	)
+	defer ws.finalWork.put(finalByIndex)
+
+	// Single-pass XOR-diff tally and changed-term collection: each final term
+	// probes baseContrib once using its cached hash, unmatched base terms are
+	// enumerated via bits.TrailingZeros64 with zero hash probes, and unchanged
+	// terms never enter the sort or emission loop.
+	var cost exactDiffCost
+	for q := range 4 {
+		if finalLive[q] != 0 || baseLive[q] != 0 {
+			cost.tiles++
+			if finalLive[q]^baseLive[q] != 0 {
+				cost.tileRecords++
+			}
+		}
+	}
+	totalIndexes := max(len(finalByIndex), len(baseByIndex))
+	ws.indexRanges = slices.Grow(ws.indexRanges[:0], totalIndexes)[:totalIndexes]
+	entries := ws.diffEntries[:0]
+	for indexID := range finalByIndex {
+		start := len(entries)
+		finalContrib := finalByIndex[indexID]
+		var baseContrib exactBucketIndexContribution
+		if indexID < len(baseByIndex) {
+			baseContrib = baseByIndex[indexID]
+		}
+		baseLen := len(baseContrib.masks)
+		words := (baseLen + 63) >> 6
+		seen := slices.Grow(ws.seenBase[:0], words)[:words]
+		clear(seen)
+		for finalID := range finalContrib.masks {
+			termBytes := finalContrib.termBytes(uint16(finalID))
+			cost.terms++
+			cost.termBytes += len(termBytes)
+			fm := finalContrib.masks[finalID]
+			var bm [4]uint64
+			if baseLen > 0 {
+				if baseID, found := baseContrib.lookupIDHash(termBytes, finalContrib.hashes[finalID]); found {
+					seen[baseID>>6] |= uint64(1) << uint(baseID&63)
+					bm = baseContrib.masks[baseID]
+				}
+			}
+			d0 := fm[0] ^ bm[0]
+			d1 := fm[1] ^ bm[1]
+			d2 := fm[2] ^ bm[2]
+			d3 := fm[3] ^ bm[3]
+			if (d0 | d1 | d2 | d3) != 0 {
+				var qMask uint8
+				if d0 != 0 {
+					qMask |= 1
+					cost.termRecords++
+				}
+				if d1 != 0 {
+					qMask |= 2
+					cost.termRecords++
+				}
+				if d2 != 0 {
+					qMask |= 4
+					cost.termRecords++
+				}
+				if d3 != 0 {
+					qMask |= 8
+					cost.termRecords++
+				}
+				entries = append(entries, exactDiffEntry{
+					ref: uint32(finalID), qMask: qMask, finalMasks: fm,
+				})
+			}
+		}
+		for w, used := range seen {
+			rem := ^used
+			if w == len(seen)-1 {
+				if tail := uint(baseLen & 63); tail != 0 {
+					rem &= (uint64(1) << tail) - 1
+				}
+			}
+			for rem != 0 {
+				bit := bits.TrailingZeros64(rem)
+				rem &= rem - 1
+				baseID := uint16(w<<6 + bit)
+				cost.terms++
+				cost.termBytes += len(baseContrib.termBytes(baseID))
+				bm := baseContrib.masks[baseID]
+				var qMask uint8
+				if bm[0] != 0 {
+					qMask |= 1
+					cost.termRecords++
+				}
+				if bm[1] != 0 {
+					qMask |= 2
+					cost.termRecords++
+				}
+				if bm[2] != 0 {
+					qMask |= 4
+					cost.termRecords++
+				}
+				if bm[3] != 0 {
+					qMask |= 8
+					cost.termRecords++
+				}
+				if qMask != 0 {
+					entries = append(entries, exactDiffEntry{
+						ref: (1 << 16) | uint32(baseID), qMask: qMask,
+					})
+				}
+			}
+		}
+		ws.seenBase = seen[:0]
+		ws.indexRanges[indexID] = [2]int{start, len(entries)}
+	}
+	for indexID := len(finalByIndex); indexID < len(baseByIndex); indexID++ {
+		start := len(entries)
+		baseContrib := baseByIndex[indexID]
+		for baseID := range baseContrib.masks {
+			cost.terms++
+			cost.termBytes += len(baseContrib.termBytes(uint16(baseID)))
+			bm := baseContrib.masks[baseID]
+			var qMask uint8
+			if bm[0] != 0 {
+				qMask |= 1
+				cost.termRecords++
+			}
+			if bm[1] != 0 {
+				qMask |= 2
+				cost.termRecords++
+			}
+			if bm[2] != 0 {
+				qMask |= 4
+				cost.termRecords++
+			}
+			if bm[3] != 0 {
+				qMask |= 8
+				cost.termRecords++
+			}
+			if qMask != 0 {
+				entries = append(entries, exactDiffEntry{
+					ref: (1 << 16) | uint32(baseID), qMask: qMask,
+				})
+			}
+		}
+		ws.indexRanges[indexID] = [2]int{start, len(entries)}
+	}
+	ws.diffEntries = entries
+
 	checkpoint = cost.fitsDrainedExactWindow(epoch)
 	if !cost.fitsExactWindowRoom(exactWindowRoom(epoch)) {
 		return false, checkpoint, nil
 	}
-	if !c.emitExactContributionDiff(
-		epoch, prepared, baseLive, baseByIndex,
-		finalLive, finalByIndex, bucket, generation,
-	) {
-		return false, checkpoint, nil
+	for quadrant := uint32(0); quadrant < 4; quadrant++ {
+		if finalLive[quadrant]^baseLive[quadrant] == 0 {
+			continue
+		}
+		tileID := uint32(bucket)<<2 | quadrant
+		if !c.emitPrimaryExactTileRecord(
+			epoch, prepared, tileID, generation, finalLive[quadrant], false,
+		) {
+			return false, checkpoint, nil
+		}
+	}
+	for indexID := range totalIndexes {
+		rng := ws.indexRanges[indexID]
+		if rng[0] == rng[1] {
+			continue
+		}
+		var finalContrib, baseContrib exactBucketIndexContribution
+		if indexID < len(finalByIndex) {
+			finalContrib = finalByIndex[indexID]
+		}
+		if indexID < len(baseByIndex) {
+			baseContrib = baseByIndex[indexID]
+		}
+		refBytes := func(ref uint32) []byte {
+			if ref&(1<<16) == 0 {
+				return finalContrib.termBytes(uint16(ref))
+			}
+			return baseContrib.termBytes(uint16(ref))
+		}
+		changed := entries[rng[0]:rng[1]]
+		if len(changed) > 1 {
+			slices.SortFunc(changed, func(a, b exactDiffEntry) int {
+				return bytes.Compare(refBytes(a.ref), refBytes(b.ref))
+			})
+		}
+		for i := range changed {
+			entry := &changed[i]
+			termBytes := refBytes(entry.ref)
+			chainHash := primaryExactTermChainHash(
+				storeio.IndexTermRouteHash(c.storeID, termBytes),
+				uint32(indexID),
+			)
+			for qMask := entry.qMask; qMask != 0; qMask &= qMask - 1 {
+				quadrant := uint32(bits.TrailingZeros8(qMask))
+				tileID := uint32(bucket)<<2 | quadrant
+				if !c.emitPrimaryExactTermRecord(
+					epoch, prepared, chainHash, uint32(indexID), termBytes,
+					tileID, generation, entry.finalMasks[quadrant],
+				) {
+					return false, checkpoint, nil
+				}
+			}
+		}
 	}
 	return true, false, nil
 }
@@ -990,7 +1470,7 @@ func (c *Table) emitExactContributionDiff(
 	bucket storeio.BucketID, generation uint64,
 ) bool {
 	for quadrant := uint32(0); quadrant < 4; quadrant++ {
-		if finalLive[quadrant] == baseLive[quadrant] {
+		if finalLive[quadrant]^baseLive[quadrant] == 0 {
 			continue
 		}
 		tileID := uint32(bucket)<<2 | quadrant
@@ -1014,21 +1494,39 @@ func (c *Table) emitExactContributionDiff(
 				id := uint16(ref)
 				termBytes = finalContrib.termBytes(id)
 				finalMasks = finalContrib.masks[id]
-				baseMasks, _ = baseContrib.lookupBytes(termBytes)
+				if len(baseContrib.masks) > 0 {
+					var h uint64
+					if int(id) < len(finalContrib.hashes) {
+						h = finalContrib.hashes[id]
+					} else {
+						h = exactContribHash(termBytes)
+					}
+					if baseID, ok := baseContrib.lookupIDHash(termBytes, h); ok {
+						baseMasks = baseContrib.masks[baseID]
+					}
+				}
 			} else {
 				id := uint16(ref)
 				termBytes = baseContrib.termBytes(id)
 				baseMasks = baseContrib.masks[id]
 			}
+			d0 := finalMasks[0] ^ baseMasks[0]
+			d1 := finalMasks[1] ^ baseMasks[1]
+			d2 := finalMasks[2] ^ baseMasks[2]
+			d3 := finalMasks[3] ^ baseMasks[3]
+			if (d0 | d1 | d2 | d3) == 0 {
+				continue
+			}
+			chainHash := primaryExactTermChainHash(
+				storeio.IndexTermRouteHash(c.storeID, termBytes),
+				uint32(indexID),
+			)
+			diffs := [4]uint64{d0, d1, d2, d3}
 			for quadrant := uint32(0); quadrant < 4; quadrant++ {
-				if finalMasks[quadrant] == baseMasks[quadrant] {
+				if diffs[quadrant] == 0 {
 					continue
 				}
 				tileID := uint32(bucket)<<2 | quadrant
-				chainHash := primaryExactTermChainHash(
-					storeio.IndexTermRouteHash(c.storeID, termBytes),
-					uint32(indexID),
-				)
 				if !c.emitPrimaryExactTermRecord(
 					epoch, prepared, chainHash, uint32(indexID), termBytes,
 					tileID, generation, finalMasks[quadrant],
@@ -1044,17 +1542,20 @@ func (c *Table) emitExactContributionDiff(
 		}
 		baseContrib := baseByIndex[indexID]
 		for baseID := range baseContrib.masks {
-			termBytes := baseContrib.termBytes(uint16(baseID))
 			masks := baseContrib.masks[baseID]
+			if (masks[0] | masks[1] | masks[2] | masks[3]) == 0 {
+				continue
+			}
+			termBytes := baseContrib.termBytes(uint16(baseID))
+			chainHash := primaryExactTermChainHash(
+				storeio.IndexTermRouteHash(c.storeID, termBytes),
+				uint32(indexID),
+			)
 			for quadrant := uint32(0); quadrant < 4; quadrant++ {
 				if masks[quadrant] == 0 {
 					continue
 				}
 				tileID := uint32(bucket)<<2 | quadrant
-				chainHash := primaryExactTermChainHash(
-					storeio.IndexTermRouteHash(c.storeID, termBytes),
-					uint32(indexID),
-				)
 				if !c.emitPrimaryExactTermRecord(
 					epoch, prepared, chainHash, uint32(indexID), termBytes,
 					tileID, generation, 0,
@@ -1201,28 +1702,32 @@ func (c *Table) preparePrimaryExactDeltaRaw(
 	tileID := uint32(resident.Bucket)<<2 | uint32(slot>>6)
 	bit := uint64(1) << uint(slot&63)
 
+	tileLookedUp := false
+	tileEntryIdx := primaryExactNilIdx
+	rebase := uint64(0)
+	ensureTile := func() uint32 {
+		if !tileLookedUp {
+			tileLookedUp = true
+			tileEntryIdx = epoch.lookupTileEntry(tileID)
+			if tileEntryIdx != primaryExactNilIdx && epoch.mayHaveRebase.Load() {
+				rebase = epoch.rebaseFrom(pendingTileHead(epoch, prepared, tileEntryIdx), ^uint64(0))
+			}
+		}
+		return tileEntryIdx
+	}
+
 	emitTerm := func(
 		indexID int, term []byte, add bool,
 	) (bool, error) {
+		if epoch.mayHaveRebase.Load() {
+			ensureTile()
+		}
 		route := storeio.IndexTermRouteHash(c.storeID, term)
 		chainHash := primaryExactTermChainHash(route, uint32(indexID))
-		bits, resolveErr := c.resolvePrimaryExactTermTileBitsPrepared(
-			epoch, prepared, uint32(indexID),
-			storeio.IndexTermKeyRecord{RouteHash: route, Canonical: term},
-			chainHash, tileID,
+		return c.emitPrimaryExactTermDelta(
+			epoch, prepared, uint32(indexID), route, chainHash, term,
+			tileID, rebase, generation, bit, add,
 		)
-		if resolveErr != nil {
-			return false, resolveErr
-		}
-		if add {
-			bits |= bit
-		} else {
-			bits &^= bit
-		}
-		return c.emitPrimaryExactTermRecord(
-			epoch, prepared, chainHash, uint32(indexID), term,
-			tileID, generation, bits,
-		), nil
 	}
 
 	// Single-pass static prefix trie + dirty-column bitmask + shared-prefix
@@ -1314,16 +1819,25 @@ func (c *Table) preparePrimaryExactDeltaRaw(
 	}
 	if !found || deleting {
 		// Insert and delete move a live bit; a slot-stable update does not.
-		live := resolvePrimaryExactLiveWordPrepared(epoch, prepared, tileID)
-		if deleting {
-			live &^= bit
-		} else {
-			live |= bit
+		entryIdx := ensureTile()
+		live := epoch.live.word(tileID)
+		if entryIdx != primaryExactNilIdx {
+			if recIdx := pendingTileHead(epoch, prepared, entryIdx); recIdx != primaryExactNilIdx {
+				live = epoch.tileRecords.at(recIdx).live
+			}
 		}
-		if !c.emitPrimaryExactTileRecord(
-			epoch, prepared, tileID, generation, live, false,
-		) {
-			return false, nil
+		newLive := live
+		if deleting {
+			newLive &^= bit
+		} else {
+			newLive |= bit
+		}
+		if newLive^live != 0 {
+			if !c.emitPrimaryExactTileRecordAt(
+				epoch, prepared, entryIdx, tileID, generation, newLive, false,
+			) {
+				return false, nil
+			}
 		}
 	}
 	return true, nil
@@ -1445,8 +1959,14 @@ func (w *structuralPostingScratch) recycle(buckets map[storeio.BucketID]*structu
 }
 
 // put keeps byIndex for the next take, or reports that it holds enough.
+// Allow at least one workspace for any schema size and up to 24 total
+// index workspaces (e.g. 3 splits x 8 indexes) so multi-index leaf
+// derivation and splits stay allocation-free when warm.
 func (w *structuralPostingScratch) put(byIndex []exactBucketIndexContribution) bool {
-	if (w.used+1)*len(byIndex) > len(w.free) || len(byIndex) == 0 {
+	if len(byIndex) == 0 || w.used >= len(w.free) {
+		return false
+	}
+	if w.used > 0 && (w.used+1)*len(byIndex) > 24 {
 		return false
 	}
 	for i := range byIndex {
@@ -1787,6 +2307,33 @@ func (s lowExactSink) Allocate(kind storeio.PageKind, length uint32, logicalID u
 // bytes are already canonical; this only wraps dirty leaves in packs.
 // Fresh page refs are recorded on the staged leaves, so the epoch installed
 // at publish carries the durable identity of every leaf.
+type exactStageScratch struct {
+	live   map[storeio.PageRef]int
+	seen   map[storeio.PageRef]struct{}
+	staged []primaryExactStagedLeaf
+}
+
+var exactStageScratchPool scratchlease.Pool[exactStageScratch]
+
+func getExactStageScratch() *exactStageScratch {
+	if ws := exactStageScratchPool.Get(); ws != nil {
+		return ws
+	}
+	return &exactStageScratch{
+		live:   make(map[storeio.PageRef]int),
+		seen:   make(map[storeio.PageRef]struct{}),
+		staged: make([]primaryExactStagedLeaf, 0, 96),
+	}
+}
+
+func putExactStageScratch(ws *exactStageScratch) {
+	clear(ws.live)
+	clear(ws.seen)
+	clear(ws.staged)
+	ws.staged = ws.staged[:0]
+	exactStageScratchPool.Put(ws)
+}
+
 func (c *Table) stagePrimaryExactPagesLocked(
 	tx *storeio.WriteTransaction,
 	state *fileStoreState,
@@ -1803,29 +2350,32 @@ func (c *Table) stagePrimaryExactPagesLocked(
 		extendExactTail(exact[i].leaves, maxPageSize)
 	}
 
+	ws := getExactStageScratch()
+	defer putExactStageScratch(ws)
+
 	// Retire superseded packs against the currently installed epoch (the
 	// fold's input). A pack survives while any staged leaf still names it;
 	// dirty leaves still carry a zero ref, so they do not keep a pack alive.
 	if state.root.ExactIndexRoot != (storeio.PageRef{}) {
 		old := c.primaryEpoch.exact
 		for indexID := range old {
-			live := make(map[storeio.PageRef]int)
+			clear(ws.live)
 			if indexID < len(exact) {
-				retainExactPacks(exact[indexID].leaves, live)
+				retainExactPacks(exact[indexID].leaves, ws.live)
 			}
-			seen := make(map[storeio.PageRef]struct{})
+			clear(ws.seen)
 			for at := range old[indexID].leaves {
 				ref := old[indexID].leaves[at].ref
 				if ref == (storeio.PageRef{}) {
 					continue
 				}
-				if _, kept := live[ref]; kept {
+				if _, kept := ws.live[ref]; kept {
 					continue
 				}
-				if _, retired := seen[ref]; retired {
+				if _, retired := ws.seen[ref]; retired {
 					continue
 				}
-				seen[ref] = struct{}{}
+				ws.seen[ref] = struct{}{}
 				if err := c.appendPrimaryRetirement(state, ref); err != nil {
 					return storeio.PageRef{}, err
 				}
@@ -1861,7 +2411,7 @@ func (c *Table) stagePrimaryExactPagesLocked(
 		rootEntries = make([]storeio.PrimaryExactRootEntry, len(exact))
 	}
 	rootEntries = rootEntries[:len(exact)]
-	stagedScratch := make([]primaryExactStagedLeaf, 0, 96)
+	stagedScratch := ws.staged[:0]
 	for indexID := range exact {
 		resident := &exact[indexID]
 		if !resident.present() {
@@ -1877,6 +2427,7 @@ func (c *Table) stagePrimaryExactPagesLocked(
 			return storeio.PageRef{}, err
 		}
 		stagedScratch = staged[:0]
+		ws.staged = stagedScratch
 		catalogRef, pages, err := stagePrimaryExactCatalog(
 			sink, pageSize, maxPageSize, staged, resident.catalog[:0],
 		)
