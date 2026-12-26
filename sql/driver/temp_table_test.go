@@ -585,3 +585,144 @@ func TestTempTableStandaloneNewTempSession(t *testing.T) {
 		t.Fatalf("TempTableDocs after commit = (%d, %v), want (0, true)", len(docs), ok)
 	}
 }
+
+func TestTempTableSyntheticKeyAndInjectRowID(t *testing.T) {
+	var tbl tempTable
+	if got := tbl.nextSyntheticKey(); got != "__row_00000000000000000001" {
+		t.Fatalf("first synthetic key = %q, want __row_00000000000000000001", got)
+	}
+	tbl.nextRowID = 999999
+	if got := tbl.nextSyntheticKey(); got != "__row_00000000000001000000" {
+		t.Fatalf("millionth synthetic key = %q, want __row_00000000000001000000", got)
+	}
+	if got := string(injectTempRowID([]byte("{}"), "k1")); got != `{"__vibedb_temp_rowid":"k1"}` {
+		t.Fatalf("empty inject = %q", got)
+	}
+	if got := string(injectTempRowID([]byte(` {"a":1} `), "k2")); got != `{"__vibedb_temp_rowid":"k2","a":1}` {
+		t.Fatalf("object inject = %q", got)
+	}
+	if got := string(injectTempRowID([]byte("[1,2]"), "k3")); got != "[1,2]" {
+		t.Fatalf("non-object inject = %q", got)
+	}
+}
+
+func TestTempTableMultiUniqueIndexReuseAndAmbiguousDropIndex(t *testing.T) {
+	ctx := context.Background()
+	db, _ := openTempTestDB(t)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("conn: %v", err)
+	}
+	defer conn.Close()
+
+	// Multiple unique indexes validated over the same rows must not leak keys across indexes.
+	if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE t1 (id INT PRIMARY KEY, a TEXT, b TEXT)`); err != nil {
+		t.Fatalf("create t1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO t1 (id, a, b) VALUES (1, 'x', 'y'), (2, 'y', 'x')`); err != nil {
+		t.Fatalf("insert t1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX uq_a ON t1 (a)`); err != nil {
+		t.Fatalf("create uq_a: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE UNIQUE INDEX uq_b ON t1 (b)`); err != nil {
+		t.Fatalf("create uq_b: %v", err)
+	}
+
+	// Validate both indexes together in one call to exercise bytemap reuse/reset.
+	s := NewTempSession()
+	defer s.Close()
+	for _, q := range []string{
+		`CREATE TEMP TABLE m (id INT PRIMARY KEY, a TEXT, b TEXT)`,
+		`INSERT INTO m (id, a, b) VALUES (1, 'x', 'y'), (2, 'y', 'x')`,
+	} {
+		p, err := s.Prepare(ctx, q)
+		if err != nil {
+			t.Fatalf("prepare %q: %v", q, err)
+		}
+		if _, err := p.Exec(ctx, nil); err != nil {
+			_ = p.Close()
+			t.Fatalf("exec %q: %v", q, err)
+		}
+		_ = p.Close()
+	}
+	tbl := s.conn.lookupTempTable("m")
+	idxs := []indexMeta{
+		{Name: "uq_a", Paths: []string{"/a"}, Unique: true},
+		{Name: "uq_b", Paths: []string{"/b"}, Unique: true},
+	}
+	if err := validateTempUniqueIndexOverDocs(tbl, idxs, &tbl.rows); err != nil {
+		t.Fatalf("expected disjoint unique values across two indexes, got: %v", err)
+	}
+	// Duplicate on the second index must still be caught.
+	p, err := s.Prepare(ctx, `INSERT INTO m (id, a, b) VALUES (3, 'z', 'x')`)
+	if err != nil {
+		t.Fatalf("prepare dup: %v", err)
+	}
+	if _, err := p.Exec(ctx, nil); err != nil {
+		_ = p.Close()
+		t.Fatalf("exec dup: %v", err)
+	}
+	_ = p.Close()
+	if err := validateTempUniqueIndexOverDocs(tbl, idxs, &tbl.rows); !errors.Is(err, ErrUniqueConstraint) {
+		t.Fatalf("expected ErrUniqueConstraint on second index, got: %v", err)
+	}
+
+	// Ambiguous DROP INDEX across two temp tables without ON <table>.
+	if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE t2 (id INT PRIMARY KEY, c TEXT)`); err != nil {
+		t.Fatalf("create t2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE INDEX dup_idx ON t1 (a)`); err != nil {
+		t.Fatalf("create dup_idx on t1: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE INDEX dup_idx ON t2 (c)`); err != nil {
+		t.Fatalf("create dup_idx on t2: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `DROP INDEX dup_idx`); !errors.Is(err, ErrIndexAmbiguous) {
+		t.Fatalf("ambiguous DROP INDEX = %v, want ErrIndexAmbiguous", err)
+	}
+	if _, err := conn.ExecContext(ctx, `DROP INDEX dup_idx ON t2`); err != nil {
+		t.Fatalf("qualified DROP INDEX = %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `DROP INDEX dup_idx`); err != nil {
+		t.Fatalf("now-unique DROP INDEX = %v", err)
+	}
+}
+
+func TestTempTableAlterDefaultGuards(t *testing.T) {
+	ctx := context.Background()
+	db, _ := openTempTestDB(t)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("conn: %v", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `
+		CREATE TEMP TABLE td (
+			id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+			v INT,
+			g INT GENERATED ALWAYS AS (v * 2) STORED
+		)
+	`); err != nil {
+		t.Fatalf("create td: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE td ALTER COLUMN v SET DEFAULT 7`); err != nil {
+		t.Fatalf("set default v: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE td ALTER COLUMN v DROP DEFAULT`); err != nil {
+		t.Fatalf("drop default v: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE td ALTER COLUMN id SET DEFAULT 1`); !errors.Is(err, ErrInvalidTableDefinition) {
+		t.Fatalf("identity set default = %v, want ErrInvalidTableDefinition", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE td ALTER COLUMN id DROP DEFAULT`); !errors.Is(err, ErrInvalidTableDefinition) {
+		t.Fatalf("identity drop default = %v, want ErrInvalidTableDefinition", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE td ALTER COLUMN g SET DEFAULT 1`); !errors.Is(err, ErrInvalidTableDefinition) {
+		t.Fatalf("generated set default = %v, want ErrInvalidTableDefinition", err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE td ALTER COLUMN g DROP DEFAULT`); !errors.Is(err, ErrInvalidTableDefinition) {
+		t.Fatalf("generated drop default = %v, want ErrInvalidTableDefinition", err)
+	}
+}

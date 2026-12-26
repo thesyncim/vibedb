@@ -941,41 +941,10 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 	}
 	if tree.Kind.IsQuery() {
 		if tree.Kind == sqlast.KindSelect && tree.Select != nil {
-			if expandedRoles, ok := ExpandVirtualPGRolesStar(src, tree.Select); ok {
-				relName := tree.Select.From[0].Name
-				isShadowed := false
-				if !hasPrefixFoldASCII(relName, "pg_catalog.") {
-					if c.db == nil {
-						tbl, _, _ := c.temps.lookup(relName)
-						isShadowed = tbl != nil
-					} else if lockErr := rlockContext(ctx, &c.db.mu); lockErr == nil {
-						_, isShadowed = c.db.tables[relName]
-						c.db.mu.RUnlock()
-					}
-				}
-				if !isShadowed {
-					if roleParsed, parseErr := sqlast.ParseStatement(expandedRoles); parseErr == nil && roleParsed != nil && roleParsed.Kind == sqlast.KindSelect && roleParsed.Select != nil {
-						src = expandedRoles
-						*tree = *roleParsed
-					}
-				}
-			} else if expandedExt, ok := ExpandVirtualPGExtensionStar(src, tree.Select); ok {
-				relName := tree.Select.From[0].Name
-				isShadowed := false
-				if !hasPrefixFoldASCII(relName, "pg_catalog.") {
-					if c.db == nil {
-						tbl, _, _ := c.temps.lookup(relName)
-						isShadowed = tbl != nil
-					} else if lockErr := rlockContext(ctx, &c.db.mu); lockErr == nil {
-						_, isShadowed = c.db.tables[relName]
-						c.db.mu.RUnlock()
-					}
-				}
-				if !isShadowed {
-					if extParsed, parseErr := sqlast.ParseStatement(expandedExt); parseErr == nil && extParsed != nil && extParsed.Kind == sqlast.KindSelect && extParsed.Select != nil {
-						src = expandedExt
-						*tree = *extParsed
-					}
+			if expanded, ok := expandVirtualCatalogStar(ctx, c, src, tree.Select); ok {
+				if parsed, parseErr := sqlast.ParseStatement(expanded); parseErr == nil && parsed != nil && parsed.Kind == sqlast.KindSelect && parsed.Select != nil {
+					src = expanded
+					*tree = *parsed
 				}
 			}
 		}
@@ -1062,22 +1031,13 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 						break
 					}
 				}
-				c.db.mu.RUnlock()
 				if hasVirtual && !s.hasTempDep {
 					s.virtualCatalog = true
 					if len(s.dependencies) == 0 {
 						s.dependencies = selectExecutablePhysicalDependencies(tree.Select)
 					}
 				}
-				if s.catalogJoin && !s.virtualCatalog && !s.hasTempDep && !s.explain && s.views == nil && len(s.dependencies) == 1 &&
-					len(tree.Select.From) == 2 && s.query.Table() == tree.Select.From[0].Name && s.dependencies[0].name == s.query.Table() {
-					s.joinScan = compilePrimarySelfScan(src, tree.Select, queryParameterTypes)
-				}
 				if !s.query.RequiresCatalog() && !s.virtualCatalog && !s.hasTempDep {
-					if lockErr := rlockContext(ctx, &c.db.mu); lockErr != nil {
-						s.query.Release()
-						return nil, lockErr
-					}
 					var t *table
 					if c.tx != nil {
 						if c.tx.ddl != nil {
@@ -1123,7 +1083,11 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 						s.hnswPlan = compileHNSWQueryPlan(src, tree.Select)
 						s.sidecar = compileSidecarQueryPlans(src, tree.Select)
 					}
-					c.db.mu.RUnlock()
+				}
+				c.db.mu.RUnlock()
+				if s.catalogJoin && !s.virtualCatalog && !s.hasTempDep && !s.explain && s.views == nil && len(s.dependencies) == 1 &&
+					len(tree.Select.From) == 2 && s.query.Table() == tree.Select.From[0].Name && s.dependencies[0].name == s.query.Table() {
+					s.joinScan = compilePrimarySelfScan(src, tree.Select, queryParameterTypes)
 				}
 			}
 		}
@@ -1620,6 +1584,31 @@ func (c *conn) requireDirectWriteAllowed() error {
 	return nil
 }
 
+func expandVirtualCatalogStar(ctx context.Context, c *conn, src string, sel *sqlast.SelectStmt) (string, bool) {
+	expanded, ok := ExpandVirtualPGRolesStar(src, sel)
+	if !ok {
+		expanded, ok = ExpandVirtualPGExtensionStar(src, sel)
+	}
+	if !ok {
+		return "", false
+	}
+	relName := sel.From[0].Name
+	if !hasPrefixFoldASCII(relName, "pg_catalog.") {
+		if c.db == nil {
+			if tbl, _, _ := c.temps.lookup(relName); tbl != nil {
+				return "", false
+			}
+		} else if lockErr := rlockContext(ctx, &c.db.mu); lockErr == nil {
+			_, shadowed := c.db.tables[relName]
+			c.db.mu.RUnlock()
+			if shadowed {
+				return "", false
+			}
+		}
+	}
+	return expanded, true
+}
+
 func (c *conn) values(args []sqldriver.NamedValue) ([]any, error) {
 	if cap(c.args) < len(args) {
 		c.args = make([]any, len(args))
@@ -1627,7 +1616,6 @@ func (c *conn) values(args []sqldriver.NamedValue) ([]any, error) {
 		clear(c.args[len(args):])
 	}
 	c.args = c.args[:len(args)]
-	clear(c.args)
 	for i, arg := range args {
 		if arg.Name != "" {
 			clear(c.args)
