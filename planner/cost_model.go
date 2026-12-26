@@ -1110,17 +1110,35 @@ func (m *DistributedPlanModel) ChildPropertyAlternatives(
 		if len(expr.Children) != 2 || meta == nil {
 			return nil, nil
 		}
-		lKeys, rKeys := m.joinKeyColumns(memo, expr.Children[0], expr.Children[1], meta.Predicate)
-		if len(lKeys) == 0 || len(lKeys) != len(rKeys) {
+		var lBuf, rBuf [4]ColumnID
+		lKeys, rKeys := m.joinKeyColumnsInto(memo, expr.Children[0], expr.Children[1], meta.Predicate, lBuf[:0], rBuf[:0])
+		n := len(lKeys)
+		if n == 0 || n != len(rKeys) {
 			return nil, nil
 		}
-		// Single allocation for outer [][]PhysicalProperties and inner [2]PhysicalProperties.
+		if n <= 2 {
+			var pack struct {
+				outer [2][]PhysicalProperties
+				hash  [2]PhysicalProperties
+				keys  [4]ColumnID
+			}
+			copy(pack.keys[:n], lKeys)
+			copy(pack.keys[n:n*2], rKeys)
+			pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: pack.keys[:n:n], Partitions: shards}}
+			pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: pack.keys[n : n*2 : n*2], Partitions: shards}}
+			pack.outer[0] = pack.hash[:]
+			pack.outer[1] = staticSingletonTwoAlt[0]
+			return pack.outer[:], nil
+		}
+		combined := make([]ColumnID, n*2)
+		copy(combined[:n], lKeys)
+		copy(combined[n:], rKeys)
 		var pack struct {
 			outer [2][]PhysicalProperties
 			hash  [2]PhysicalProperties
 		}
-		pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: lKeys, Partitions: shards}}
-		pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: rKeys, Partitions: shards}}
+		pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[:n:n], Partitions: shards}}
+		pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[n:], Partitions: shards}}
 		pack.outer[0] = pack.hash[:]
 		pack.outer[1] = staticSingletonTwoAlt[0]
 		return pack.outer[:], nil
@@ -1129,16 +1147,34 @@ func (m *DistributedPlanModel) ChildPropertyAlternatives(
 		if len(expr.Children) != 2 || meta == nil {
 			return nil, nil
 		}
-		lKeys, rKeys := m.joinKeyColumns(memo, expr.Children[0], expr.Children[1], meta.Predicate)
-		if len(lKeys) == 0 || len(lKeys) != len(rKeys) {
+		var lBuf, rBuf [4]ColumnID
+		lKeys, rKeys := m.joinKeyColumnsInto(memo, expr.Children[0], expr.Children[1], meta.Predicate, lBuf[:0], rBuf[:0])
+		n := len(lKeys)
+		if n == 0 || n != len(rKeys) {
 			return nil, nil
 		}
+		if n <= 2 {
+			var pack struct {
+				outer [1][]PhysicalProperties
+				hash  [2]PhysicalProperties
+				keys  [4]ColumnID
+			}
+			copy(pack.keys[:n], lKeys)
+			copy(pack.keys[n:n*2], rKeys)
+			pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: pack.keys[:n:n], Partitions: shards}}
+			pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: pack.keys[n : n*2 : n*2], Partitions: shards}}
+			pack.outer[0] = pack.hash[:]
+			return pack.outer[:], nil
+		}
+		combined := make([]ColumnID, n*2)
+		copy(combined[:n], lKeys)
+		copy(combined[n:], rKeys)
 		var pack struct {
 			outer [1][]PhysicalProperties
 			hash  [2]PhysicalProperties
 		}
-		pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: lKeys, Partitions: shards}}
-		pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: rKeys, Partitions: shards}}
+		pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[:n:n], Partitions: shards}}
+		pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[n:], Partitions: shards}}
 		pack.outer[0] = pack.hash[:]
 		return pack.outer[:], nil
 

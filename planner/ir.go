@@ -1164,24 +1164,30 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 	}
 	var statesBuf [8]colState
 	states := statesBuf[:0]
-	findColIdx := func(col ColumnID) int {
-		for i := range states {
-			if states[i].col == col {
-				return i
-			}
-		}
-		states = append(states, colState{col: col, finiteIdx: -1})
-		return len(states) - 1
-	}
-
+	var conjIdx int
 	for i, k := range kids {
+		var st *colState
+		switch k.Kind {
+		case PredIsNull, PredEq, PredIn, PredNeq, PredLt, PredLte, PredGt, PredGte, PredLike:
+			conjIdx = -1
+			for j := range states {
+				if states[j].col == k.Col {
+					conjIdx = j
+					break
+				}
+			}
+			if conjIdx < 0 {
+				conjIdx = len(states)
+				states = append(states, colState{col: k.Col, finiteIdx: -1})
+			}
+			st = &states[conjIdx]
+		}
 		switch k.Kind {
 		case PredIsNull:
-			states[findColIdx(k.Col)].hasIsNull = true
+			st.hasIsNull = true
 		case PredIsNotNull:
 			// Does not set hasStrict for itself alone, but conflicts with IS NULL.
 		case PredEq:
-			st := &states[findColIdx(k.Col)]
 			st.hasStrict = true
 			if k.ValueJSON == "" {
 				continue
@@ -1207,7 +1213,6 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 				}
 			}
 		case PredIn:
-			st := &states[findColIdx(k.Col)]
 			st.hasStrict = true
 			nonNull := canonicalizeNonNullScalars(k.ValuesJSON)
 			if len(nonNull) == 0 {
@@ -1232,7 +1237,6 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 				}
 			}
 		case PredGt, PredGte:
-			st := &states[findColIdx(k.Col)]
 			st.hasStrict = true
 			if k.ValueJSON == "" {
 				continue
@@ -1249,7 +1253,6 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 				}
 			}
 		case PredLt, PredLte:
-			st := &states[findColIdx(k.Col)]
 			st.hasStrict = true
 			if k.ValueJSON == "" {
 				continue
@@ -1266,7 +1269,6 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 				}
 			}
 		case PredNeq:
-			st := &states[findColIdx(k.Col)]
 			st.hasStrict = true
 			if k.ValueJSON != "" {
 				if isNullScalarJSON(k.ValueJSON) {
@@ -1275,7 +1277,6 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 				st.neqVals = append(st.neqVals, k.ValueJSON)
 			}
 		case PredLike:
-			st := &states[findColIdx(k.Col)]
 			st.hasStrict = true
 			if k.ValueJSON != "" {
 				if isNullScalarJSON(k.ValueJSON) {
@@ -1284,8 +1285,30 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 				st.likePats = append(st.likePats, k.ValueJSON)
 			}
 		case PredColEq, PredColCmp:
-			states[findColIdx(k.Col)].hasStrict = true
-			states[findColIdx(k.RightCol)].hasStrict = true
+			li := -1
+			ri := -1
+			for j := range states {
+				if states[j].col == k.Col {
+					li = j
+				}
+				if states[j].col == k.RightCol {
+					ri = j
+				}
+			}
+			if li < 0 {
+				li = len(states)
+				states = append(states, colState{col: k.Col, finiteIdx: -1})
+			}
+			states[li].hasStrict = true
+			if ri < 0 {
+				if k.RightCol == k.Col {
+					ri = li
+				} else {
+					ri = len(states)
+					states = append(states, colState{col: k.RightCol, finiteIdx: -1})
+				}
+			}
+			states[ri].hasStrict = true
 		}
 	}
 
@@ -1650,7 +1673,7 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 		}
 		p.Rows = ExactEstimate(rows)
 		p.RowBytes = ExactEstimate(width)
-		p.FDs = p.EffectiveFDs()
+		p.populateEffectiveFDs()
 
 	case OpLogicalFilter:
 		if len(n.Children) == 0 {
@@ -1672,7 +1695,7 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 		// Compute outer references: columns used in predicate that are not in child output.
 		used := n.Predicate.UsedCols()
 		p.OuterRefs = cp.OuterRefs.Union(used.Difference(cp.EffectiveOutputCols()))
-		p.FDs = p.EffectiveFDs()
+		p.populateEffectiveFDs()
 
 	case OpLogicalProject:
 		if len(n.Children) == 0 {
@@ -1742,23 +1765,26 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 		}
 		if cp.Equiv != nil {
 			projected := cp.Equiv.Project(usedFromChild)
-			for _, cls := range projected.Classes() {
-				var first ColumnID
-				hasFirst := false
-				cls.Members.ForEach(func(inC ColumnID) bool {
-					if outC, ok := getInToOut(inC); ok {
-						if !hasFirst {
-							first = outC
-							hasFirst = true
-							if cls.HasConstant {
-								equiv.AddConstant(outC, cls.ConstantJSON)
+			if projected != nil {
+				for i := range projected.classes {
+					cls := &projected.classes[i]
+					var first ColumnID
+					hasFirst := false
+					cls.Members.ForEach(func(inC ColumnID) bool {
+						if outC, ok := getInToOut(inC); ok {
+							if !hasFirst {
+								first = outC
+								hasFirst = true
+								if cls.HasConstant {
+									equiv.AddConstant(outC, cls.ConstantJSON)
+								}
+							} else {
+								equiv.AddEquality(first, outC)
 							}
-						} else {
-							equiv.AddEquality(first, outC)
 						}
-					}
-					return true
-				})
+						return true
+					})
+				}
 			}
 		}
 		childColCount := max(1, cp.EffectiveOutputCols().Len())
@@ -1772,7 +1798,7 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 		p.OuterRefs = cp.OuterRefs.Union(usedFromChild.Difference(cp.EffectiveOutputCols()))
 		p.Equiv = equiv
 		p.FDs = fds
-		p.FDs = p.EffectiveFDs()
+		p.populateEffectiveFDs()
 
 	case OpLogicalJoin, OpLogicalSemiJoin, OpLogicalAntiJoin, OpLogicalMarkJoin, OpLogicalApply:
 		if len(n.Children) < 2 {
@@ -1804,7 +1830,10 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 				p.Rows = ExactEstimate(max(1, lp.Rows.Value*0.5))
 			}
 		case JoinMark:
-			p.Columns = append(slices.Clone(lp.Columns), n.MarkCol)
+			cols := make([]ColumnID, len(lp.Columns)+1)
+			copy(cols, lp.Columns)
+			cols[len(lp.Columns)] = n.MarkCol
+			p.Columns = cols
 			p.OutputCols = lCols.Union(NewColSet(n.MarkCol))
 			p.NotNullCols = lp.NotNullCols.Clone()
 			p.UniqueKeys = cloneUniqueKeys(lp.UniqueKeys)
@@ -1812,7 +1841,10 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 			p.Equiv.Merge(lp.Equiv)
 			p.Rows = lp.Rows
 		default:
-			p.Columns = append(slices.Clone(lp.Columns), rp.Columns...)
+			cols := make([]ColumnID, len(lp.Columns)+len(rp.Columns))
+			copy(cols, lp.Columns)
+			copy(cols[len(lp.Columns):], rp.Columns)
+			p.Columns = cols
 			p.OutputCols = lCols.Union(rCols)
 			p.RowBytes = ExactEstimate(lp.RowBytes.Value + rp.RowBytes.Value)
 			switch jt {
@@ -1880,7 +1912,7 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 			// Apply binds left columns for the right child's outer references.
 			p.OuterRefs = p.OuterRefs.Difference(lCols)
 		}
-		p.FDs = p.EffectiveFDs()
+		p.populateEffectiveFDs()
 
 	case OpLogicalAggregate:
 		if len(n.Children) == 0 {
@@ -1917,7 +1949,7 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 			p.Equiv = cp.Equiv.Project(NewColSet(n.GroupKeys...))
 		}
 		p.OuterRefs = cp.OuterRefs.Clone()
-		p.FDs = p.EffectiveFDs()
+		p.populateEffectiveFDs()
 
 	case OpLogicalDistinct:
 		if len(n.Children) == 0 {
@@ -1935,7 +1967,7 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 			p.UniqueKeys = append(p.UniqueKeys, slices.Clone(cols))
 			p.Rows = ExactEstimate(max(1, cp.Rows.Value*0.5))
 		}
-		p.FDs = p.EffectiveFDs()
+		p.populateEffectiveFDs()
 
 	case OpLogicalSort, OpGather, OpMergeGather, OpRepartition, OpBroadcast, OpExchange:
 		if len(n.Children) > 0 {
@@ -1981,7 +2013,7 @@ func (n *RelNode) DeriveProperties() LogicalProperties {
 		}
 		p.Rows = ExactEstimate(totalRows)
 		p.RowBytes = ExactEstimate(max(16, maxBytes))
-		p.FDs = p.EffectiveFDs()
+		p.populateEffectiveFDs()
 	}
 	n.Props = p
 	return p
@@ -2013,7 +2045,8 @@ func extractEquivalencesFromPred(p *Pred, eq *EquivClasses, notNull *ColSet) {
 	if p == nil {
 		return
 	}
-	for _, c := range SplitConjuncts(p) {
+	var conjBuf [16]*Pred
+	for _, c := range AppendConjuncts(conjBuf[:0], p) {
 		switch c.Kind {
 		case PredEq:
 			if !isNullScalarJSON(c.ValueJSON) {
@@ -2043,7 +2076,11 @@ func extractEquivalencesFromPred(p *Pred, eq *EquivClasses, notNull *ColSet) {
 
 func extractJoinKeyCols(p *Pred, lCols, rCols ColSet) (ColSet, ColSet) {
 	var leftKeys, rightKeys ColSet
-	for _, c := range SplitConjuncts(p) {
+	if p == nil {
+		return leftKeys, rightKeys
+	}
+	var conjBuf [16]*Pred
+	for _, c := range AppendConjuncts(conjBuf[:0], p) {
 		if c.Kind != PredColEq {
 			continue
 		}

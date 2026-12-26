@@ -374,6 +374,19 @@ func (p LogicalProperties) EffectiveOutputCols() ColSet {
 func (p LogicalProperties) EffectiveFDs() FDSet {
 	out := p.FDs.Clone()
 	allCols := p.EffectiveOutputCols()
+	extraCap := len(p.UniqueKeys)
+	if p.Equiv != nil {
+		for i := range p.Equiv.classes {
+			if n := p.Equiv.classes[i].Members.Len(); n > 1 {
+				extraCap += (n - 1) * 2
+			}
+		}
+	}
+	if extraCap > 0 && cap(out.Deps)-len(out.Deps) < extraCap {
+		grown := make([]FunctionalDep, len(out.Deps), len(out.Deps)+extraCap)
+		copy(grown, out.Deps)
+		out.Deps = grown
+	}
 	for _, key := range p.UniqueKeys {
 		if len(key) == 0 {
 			continue
@@ -387,6 +400,37 @@ func (p LogicalProperties) EffectiveFDs() FDSet {
 	}
 	out.AddFromEquivClasses(p.Equiv)
 	return out
+}
+
+// populateEffectiveFDs augments p.FDs in place with p.UniqueKeys and p.Equiv.
+// Callers must ensure p.FDs is already exclusively owned by p.
+func (p *LogicalProperties) populateEffectiveFDs() {
+	allCols := p.EffectiveOutputCols()
+	extraCap := len(p.UniqueKeys)
+	if p.Equiv != nil {
+		for i := range p.Equiv.classes {
+			if n := p.Equiv.classes[i].Members.Len(); n > 1 {
+				extraCap += (n - 1) * 2
+			}
+		}
+	}
+	if extraCap > 0 && cap(p.FDs.Deps)-len(p.FDs.Deps) < extraCap {
+		grown := make([]FunctionalDep, len(p.FDs.Deps), len(p.FDs.Deps)+extraCap)
+		copy(grown, p.FDs.Deps)
+		p.FDs.Deps = grown
+	}
+	for _, key := range p.UniqueKeys {
+		if len(key) == 0 {
+			continue
+		}
+		ks := NewColSet(key...)
+		if ks.SubsetOf(p.NotNullCols) {
+			p.FDs.AddStrictKey(ks, allCols)
+		} else {
+			p.FDs.AddLaxKey(ks, allCols)
+		}
+	}
+	p.FDs.AddFromEquivClasses(p.Equiv)
 }
 
 // HasUniqueKey reports whether cols is a strict superkey of the group's output

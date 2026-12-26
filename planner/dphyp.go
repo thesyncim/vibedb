@@ -251,60 +251,32 @@ func BuildHypergraphFromTree(relations []JoinRelationSpec, root *JoinInputTree) 
 	if root == nil {
 		return hg
 	}
+	type recordedOp struct {
+		joinType          JoinType
+		nullRejectingLeft bool
+		leftRels          RelMask
+		rightRels         RelMask
+	}
 	type subInfo struct {
 		rels     RelMask
-		relSet   ColSet
 		opsStart uint32
 		opsLen   uint32
 	}
-	infoMap := make(map[*JoinInputTree]subInfo)
-	var opsSlab []*JoinInputTree
-	var collect func(*JoinInputTree) subInfo
-	collect = func(node *JoinInputTree) subInfo {
-		if node == nil {
+	var opsSlab []recordedOp
+	var build func(*JoinInputTree) subInfo
+	build = func(opB *JoinInputTree) subInfo {
+		if opB == nil {
 			return subInfo{}
 		}
-		if node.IsLeaf {
+		if opB.IsLeaf {
 			var mask RelMask
-			if node.RelIdx >= 0 && node.RelIdx < 64 {
-				mask = SingletonRel(node.RelIdx)
+			if opB.RelIdx >= 0 && opB.RelIdx < 64 {
+				mask = SingletonRel(opB.RelIdx)
 			}
-			var set ColSet
-			if node.RelIdx >= 0 {
-				set.Add(ColumnID(node.RelIdx))
-			}
-			si := subInfo{rels: mask, relSet: set}
-			infoMap[node] = si
-			return si
+			return subInfo{rels: mask}
 		}
-		li := collect(node.Left)
-		ri := collect(node.Right)
-		start := uint32(len(opsSlab))
-		opsSlab = append(opsSlab, opsSlab[li.opsStart:li.opsStart+li.opsLen]...)
-		opsSlab = append(opsSlab, opsSlab[ri.opsStart:ri.opsStart+ri.opsLen]...)
-		opsSlab = append(opsSlab, node)
-		si := subInfo{
-			rels:     li.rels.Union(ri.rels),
-			relSet:   li.relSet.Union(ri.relSet),
-			opsStart: start,
-			opsLen:   uint32(len(opsSlab)) - start,
-		}
-		infoMap[node] = si
-		return si
-	}
-	collect(root)
-
-	// Build one hyperedge per join operator in post-order using CD-C rules.
-	var build func(*JoinInputTree)
-	build = func(opB *JoinInputTree) {
-		if opB == nil || opB.IsLeaf {
-			return
-		}
-		build(opB.Left)
-		build(opB.Right)
-
-		lInfo := infoMap[opB.Left]
-		rInfo := infoMap[opB.Right]
+		lInfo := build(opB.Left)
+		rInfo := build(opB.Right)
 
 		// Syntactic Eligibility Set (SES): relations directly referenced by predicates.
 		var sesLeft, sesRight RelMask
@@ -338,30 +310,30 @@ func BuildHypergraphFromTree(relations []JoinRelationSpec, root *JoinInputTree) 
 
 		// CD-C left child conflicts: check every operator o_a inside Left subtree.
 		for _, opA := range opsSlab[lInfo.opsStart : lInfo.opsStart+lInfo.opsLen] {
-			la := infoMap[opA.Left].rels
-			ra := infoMap[opA.Right].rels
+			la := opA.leftRels
+			ra := opA.rightRels
 			// Check associativity: (R1 opA R2) opB R3 == R1 opA (R2 opB R3)
-			if !joinAssocValid(opA.JoinType, opB.JoinType, opB.NullRejectingLeft) {
+			if !joinAssocValid(opA.joinType, opB.JoinType, opB.NullRejectingLeft) {
 				rules = append(rules, ConflictRule{From: ra, To: la})
 			}
 			// Check l-asscom: (R1 opA R2) opB R3 == (R1 opB R3) opA R2
-			if !joinLAsscomValid(opA.JoinType, opB.JoinType) {
+			if !joinLAsscomValid(opA.joinType, opB.JoinType) {
 				rules = append(rules, ConflictRule{From: la, To: ra})
 			}
 		}
 
 		// CD-C right child conflicts: check every operator o_a inside Right subtree.
 		for _, opA := range opsSlab[rInfo.opsStart : rInfo.opsStart+rInfo.opsLen] {
-			la := infoMap[opA.Left].rels
-			ra := infoMap[opA.Right].rels
+			la := opA.leftRels
+			ra := opA.rightRels
 			// Check reverse associativity: R1 opB (R2 opA R3) == (R1 opB R2) opA R3.
 			// Under Moerkotte & Neumann CD-C, reverse associativity depends on whether
 			// opA's predicate rejects NULLs on its left input (R2), i.e., opA.NullRejectingLeft.
-			if !joinAssocValid(opB.JoinType, opA.JoinType, opA.NullRejectingLeft) {
+			if !joinAssocValid(opB.JoinType, opA.joinType, opA.nullRejectingLeft) {
 				rules = append(rules, ConflictRule{From: la, To: ra})
 			}
 			// Check r-asscom: R1 opB (R2 opA R3) == R2 opA (R1 opB R3)
-			if !joinRAsscomValid(opB.JoinType, opA.JoinType) {
+			if !joinRAsscomValid(opB.JoinType, opA.joinType) {
 				rules = append(rules, ConflictRule{From: ra, To: la})
 			}
 		}
@@ -403,6 +375,20 @@ func BuildHypergraphFromTree(relations []JoinRelationSpec, root *JoinInputTree) 
 			NullRejectingLeft:  opB.NullRejectingLeft,
 			NullRejectingRight: opB.NullRejectingRight,
 		})
+		start := uint32(len(opsSlab))
+		opsSlab = append(opsSlab, opsSlab[lInfo.opsStart:lInfo.opsStart+lInfo.opsLen]...)
+		opsSlab = append(opsSlab, opsSlab[rInfo.opsStart:rInfo.opsStart+rInfo.opsLen]...)
+		opsSlab = append(opsSlab, recordedOp{
+			joinType:          opB.JoinType,
+			nullRejectingLeft: opB.NullRejectingLeft,
+			leftRels:          lInfo.rels,
+			rightRels:         rInfo.rels,
+		})
+		return subInfo{
+			rels:     lInfo.rels.Union(rInfo.rels),
+			opsStart: start,
+			opsLen:   uint32(len(opsSlab)) - start,
+		}
 	}
 	build(root)
 	return hg
@@ -504,10 +490,40 @@ func PlanJoinTree(hg JoinHypergraph) JoinTreePlan {
 		} else if n <= dphypFlatMaxRelations {
 			solver.dpFlat = make([]*JoinTreeNode, 1<<uint(n))
 		} else {
-			solver.dpMap = make(map[RelMask]*JoinTreeNode, min(1<<min(n, 12), 4096))
+			solver.dpTable = make([]dphypDPSlot, nextIndexPow2(min(1<<min(n, 12), 4096)))
 		}
-		if plan, ok := solver.solve(); ok {
-			return plan
+		if n <= 16 {
+			var adjBuf [16]RelMask
+			for i := range edges {
+				e := &edges[i]
+				if e.Left.Count() == 1 && e.Right.Count() == 1 {
+					u := e.Left.LowestBit()
+					v := e.Right.LowestBit()
+					adjBuf[u] |= SingletonRel(v)
+					adjBuf[v] |= SingletonRel(u)
+				} else {
+					solver.hyperEdges = append(solver.hyperEdges, i)
+				}
+			}
+			if plan, ok := solver.solve(adjBuf[:n]); ok {
+				return plan
+			}
+		} else {
+			binaryAdj := make([]RelMask, n)
+			for i := range edges {
+				e := &edges[i]
+				if e.Left.Count() == 1 && e.Right.Count() == 1 {
+					u := e.Left.LowestBit()
+					v := e.Right.LowestBit()
+					binaryAdj[u] |= SingletonRel(v)
+					binaryAdj[v] |= SingletonRel(u)
+				} else {
+					solver.hyperEdges = append(solver.hyperEdges, i)
+				}
+			}
+			if plan, ok := solver.solve(binaryAdj); ok {
+				return plan
+			}
 		}
 	}
 
@@ -776,27 +792,69 @@ func (a *joinNodeArena) copyStrings(vals []string) []string {
 	return a.cols[start : start+len(vals) : start+len(vals)]
 }
 
+type dphypDPSlot struct {
+	mask RelMask
+	node *JoinTreeNode
+}
+
 type dphypSolver struct {
-	hg        JoinHypergraph
-	n         int
-	dpInline  [64]*JoinTreeNode
-	dpFlat    []*JoinTreeNode
-	dpMap     map[RelMask]*JoinTreeNode
-	subplans  int
-	leaves    []*JoinTreeNode
-	arena     joinNodeArena
-	pairs     int
-	probes    int
-	maxProbes int
-	exceeded  bool
-	predsBuf  []JoinEdgeInput
+	hg         JoinHypergraph
+	n          int
+	dpInline   [64]*JoinTreeNode
+	dpFlat     []*JoinTreeNode
+	dpTable    []dphypDPSlot
+	dpCount    int
+	hyperEdges []int
+	subplans   int
+	leaves     []*JoinTreeNode
+	arena      joinNodeArena
+	pairs      int
+	probes     int
+	maxProbes  int
+	exceeded   bool
+	predsBuf   []JoinEdgeInput
+}
+
+func dphypMaskHash(m RelMask) uint64 {
+	x := uint64(m) * 0x9e3779b97f4a7c15
+	return x ^ (x >> 32)
 }
 
 func (s *dphypSolver) getDP(mask RelMask) *JoinTreeNode {
 	if s.dpFlat != nil {
 		return s.dpFlat[mask]
 	}
-	return s.dpMap[mask]
+	if len(s.dpTable) == 0 {
+		return nil
+	}
+	m := uint64(len(s.dpTable) - 1)
+	for pos := dphypMaskHash(mask) & m; ; pos = (pos + 1) & m {
+		slot := s.dpTable[pos]
+		if slot.mask == 0 {
+			return nil
+		}
+		if slot.mask == mask {
+			return slot.node
+		}
+	}
+}
+
+func (s *dphypSolver) growDPTable() {
+	old := s.dpTable
+	size := max(64, len(old)*2)
+	next := make([]dphypDPSlot, size)
+	m := uint64(size - 1)
+	for _, slot := range old {
+		if slot.mask == 0 {
+			continue
+		}
+		pos := dphypMaskHash(slot.mask) & m
+		for next[pos].mask != 0 {
+			pos = (pos + 1) & m
+		}
+		next[pos] = slot
+	}
+	s.dpTable = next
 }
 
 func (s *dphypSolver) setDP(mask RelMask, node *JoinTreeNode) {
@@ -807,13 +865,29 @@ func (s *dphypSolver) setDP(mask RelMask, node *JoinTreeNode) {
 		s.dpFlat[mask] = node
 		return
 	}
-	if _, ok := s.dpMap[mask]; !ok && node != nil {
-		s.subplans++
+	if (s.dpCount+1)*10 > len(s.dpTable)*7 {
+		s.growDPTable()
 	}
-	s.dpMap[mask] = node
+	m := uint64(len(s.dpTable) - 1)
+	for pos := dphypMaskHash(mask) & m; ; pos = (pos + 1) & m {
+		slot := &s.dpTable[pos]
+		if slot.mask == 0 {
+			slot.mask = mask
+			slot.node = node
+			s.dpCount++
+			if node != nil {
+				s.subplans++
+			}
+			return
+		}
+		if slot.mask == mask {
+			slot.node = node
+			return
+		}
+	}
 }
 
-func (s *dphypSolver) solve() (JoinTreePlan, bool) {
+func (s *dphypSolver) solve(binaryAdj []RelMask) (JoinTreePlan, bool) {
 	s.maxProbes = max(s.hg.MaxCsgCmpPairs*64, 1<<20)
 	for i := 0; i < s.n; i++ {
 		s.setDP(SingletonRel(i), s.leaves[i])
@@ -825,8 +899,8 @@ func (s *dphypSolver) solve() (JoinTreePlan, bool) {
 			return JoinTreePlan{}, false
 		}
 		si := SingletonRel(i)
-		s.emitCsg(si)
-		s.enumerateCsgRec(si, PrefixMask(i))
+		s.emitCsg(si, binaryAdj)
+		s.enumerateCsgRec(si, PrefixMask(i), binaryAdj)
 	}
 	if s.exceeded {
 		return JoinTreePlan{}, false
@@ -851,11 +925,15 @@ func (s *dphypSolver) solve() (JoinTreePlan, bool) {
 // (u, v) whose source endpoint is contained in sub and whose target endpoint is
 // completely disjoint from (sub ∪ forbidden), add the minimal relation of the
 // target endpoint to the neighborhood.
-func (s *dphypSolver) neighborhood(sub, forbidden RelMask) RelMask {
+func (s *dphypSolver) neighborhood(sub, forbidden RelMask, binaryAdj []RelMask) RelMask {
 	excl := sub.Union(forbidden)
 	var nbh RelMask
-	for i := range s.hg.Edges {
-		e := &s.hg.Edges[i]
+	for w := uint64(sub); w != 0; w &= w - 1 {
+		nbh |= binaryAdj[bits.TrailingZeros64(w)]
+	}
+	nbh &^= excl
+	for _, idx := range s.hyperEdges {
+		e := &s.hg.Edges[idx]
 		// Forward direction: e.Left ⊆ sub, e.Right disjoint from excl.
 		if e.Left.SubsetOf(sub) && !e.Right.Overlaps(excl) {
 			nbh = nbh.Union(e.Right.LowestBitMask())
@@ -871,11 +949,11 @@ func (s *dphypSolver) neighborhood(sub, forbidden RelMask) RelMask {
 	return nbh
 }
 
-func (s *dphypSolver) enumerateCsgRec(s1, x RelMask) {
+func (s *dphypSolver) enumerateCsgRec(s1, x RelMask, binaryAdj []RelMask) {
 	if s.exceeded {
 		return
 	}
-	nbh := s.neighborhood(s1, x)
+	nbh := s.neighborhood(s1, x, binaryAdj)
 	if nbh.Empty() {
 		return
 	}
@@ -889,7 +967,7 @@ func (s *dphypSolver) enumerateCsgRec(s1, x RelMask) {
 		}
 		next := s1.Union(sub)
 		if s.getDP(next) != nil {
-			s.emitCsg(next)
+			s.emitCsg(next, binaryAdj)
 			if s.exceeded {
 				return
 			}
@@ -897,20 +975,20 @@ func (s *dphypSolver) enumerateCsgRec(s1, x RelMask) {
 	}
 	nextForbidden := x.Union(nbh)
 	for sub := (RelMask(0) - nbh) & nbh; sub != 0; sub = (sub - nbh) & nbh {
-		s.enumerateCsgRec(s1.Union(sub), nextForbidden)
+		s.enumerateCsgRec(s1.Union(sub), nextForbidden, binaryAdj)
 		if s.exceeded {
 			return
 		}
 	}
 }
 
-func (s *dphypSolver) emitCsg(s1 RelMask) {
+func (s *dphypSolver) emitCsg(s1 RelMask, binaryAdj []RelMask) {
 	if s.exceeded {
 		return
 	}
 	minBit := s1.LowestBit()
 	x := s1.Union(PrefixMask(minBit))
-	nbh := s.neighborhood(s1, x)
+	nbh := s.neighborhood(s1, x, binaryAdj)
 	if nbh.Empty() {
 		return
 	}
@@ -926,18 +1004,18 @@ func (s *dphypSolver) emitCsg(s1 RelMask) {
 				return
 			}
 		}
-		s.enumerateCmpRec(s1, s2, x.Union(nbh.Intersect(PrefixMask(vj))))
+		s.enumerateCmpRec(s1, s2, x.Union(nbh.Intersect(PrefixMask(vj))), binaryAdj)
 		if s.exceeded {
 			return
 		}
 	}
 }
 
-func (s *dphypSolver) enumerateCmpRec(s1, s2, x RelMask) {
+func (s *dphypSolver) enumerateCmpRec(s1, s2, x RelMask, binaryAdj []RelMask) {
 	if s.exceeded {
 		return
 	}
-	nbh := s.neighborhood(s2, x)
+	nbh := s.neighborhood(s2, x, binaryAdj)
 	if nbh.Empty() {
 		return
 	}
@@ -957,7 +1035,7 @@ func (s *dphypSolver) enumerateCmpRec(s1, s2, x RelMask) {
 	}
 	nextForbidden := x.Union(nbh)
 	for sub := (RelMask(0) - nbh) & nbh; sub != 0; sub = (sub - nbh) & nbh {
-		s.enumerateCmpRec(s1, s2.Union(sub), nextForbidden)
+		s.enumerateCmpRec(s1, s2.Union(sub), nextForbidden, binaryAdj)
 		if s.exceeded {
 			return
 		}
@@ -1069,10 +1147,10 @@ func (s *dphypSolver) combineDisconnectedComponents(full RelMask) *JoinTreeNode 
 				}
 			}
 		} else {
-			for mask := range s.dpMap {
-				if mask.SubsetOf(remaining) && mask.Count() > bestSize {
-					bestSize = mask.Count()
-					bestMask = mask
+			for _, slot := range s.dpTable {
+				if slot.mask != 0 && slot.mask.SubsetOf(remaining) && slot.mask.Count() > bestSize {
+					bestSize = slot.mask.Count()
+					bestMask = slot.mask
 				}
 			}
 		}
@@ -1206,7 +1284,60 @@ func planJoinTreeGOO(hg JoinHypergraph, leaves []*JoinTreeNode) JoinTreePlan {
 		valid    bool
 	}
 
-	connected := make(map[pairKey]int, len(edges))
+	type pairSlot struct {
+		key uint64
+		idx int32
+		gen uint32
+	}
+	pairSlots := make([]pairSlot, max(64, nextIndexPow2(len(edges)*2+1)))
+	var pairGen uint32 = 1
+	packPair := func(pk pairKey) uint64 {
+		return uint64(uint32(pk.a)) | uint64(uint32(pk.b))<<32
+	}
+	pairHash := func(k uint64) uint64 {
+		x := k * 0x9e3779b97f4a7c15
+		return x ^ (x >> 32)
+	}
+	lookupPair := func(pk pairKey) (int, bool) {
+		k := packPair(pk)
+		m := uint64(len(pairSlots) - 1)
+		for pos := pairHash(k) & m; ; pos = (pos + 1) & m {
+			sl := pairSlots[pos]
+			if sl.gen != pairGen {
+				return 0, false
+			}
+			if sl.key == k {
+				return int(sl.idx), true
+			}
+		}
+	}
+	insertPair := func(pk pairKey, idx int, count int) {
+		if (count+1)*10 > len(pairSlots)*7 {
+			old := pairSlots
+			next := make([]pairSlot, len(old)*2)
+			m := uint64(len(next) - 1)
+			for _, sl := range old {
+				if sl.gen != pairGen {
+					continue
+				}
+				pos := pairHash(sl.key) & m
+				for next[pos].gen == pairGen {
+					pos = (pos + 1) & m
+				}
+				next[pos] = sl
+			}
+			pairSlots = next
+		}
+		k := packPair(pk)
+		m := uint64(len(pairSlots) - 1)
+		for pos := pairHash(k) & m; ; pos = (pos + 1) & m {
+			sl := &pairSlots[pos]
+			if sl.gen != pairGen {
+				*sl = pairSlot{key: k, idx: int32(idx), gen: pairGen}
+				return
+			}
+		}
+	}
 	accums := make([]pairAccum, 0, len(edges))
 	pairOrder := make([]pairKey, 0, len(edges))
 	arena := joinNodeArena{
@@ -1283,7 +1414,11 @@ func planJoinTreeGOO(hg JoinHypergraph, leaves []*JoinTreeNode) JoinTreePlan {
 				break
 			}
 		} else {
-			clear(connected)
+			pairGen++
+			if pairGen == 0 {
+				clear(pairSlots)
+				pairGen = 1
+			}
 			accums = accums[:0]
 			pairOrder = pairOrder[:0]
 
@@ -1318,9 +1453,9 @@ func planJoinTreeGOO(hg JoinHypergraph, leaves []*JoinTreeNode) JoinTreePlan {
 						swapped = true
 					}
 				}
-				accIdx, exists := connected[pk]
+				accIdx, exists := lookupPair(pk)
 				if !exists {
-					connected[pk] = len(accums)
+					insertPair(pk, len(accums), len(accums))
 					accums = append(accums, pairAccum{
 						joinType: ge.edge.JoinType,
 						swapped:  swapped,
