@@ -126,48 +126,32 @@ func (s *OrdinalSpace) build() {
 	}()
 
 	var sources []vecViewSource
+	addSealedMeta := func(src *vecViewSource, meta storeio.OrdinalMeta, fp storeio.OrdinalFingerprint) {
+		src.hasGen = true
+		src.gen = meta.Generation
+		src.hasFP = true
+		src.fp = fp
+		src.fpCount = meta.Count
+	}
 	if dense != nil {
-		src := vecViewSource{
-			name:     "dense",
-			withView: dense.WithOrdinalView,
-		}
+		src := vecViewSource{name: "dense", withView: dense.WithOrdinalView}
 		if sv2, ok := dense.(*hnsw.SealedIndexV2); ok {
-			meta := sv2.OrdinalMeta()
-			src.hasGen = true
-			src.gen = meta.Generation
-			src.hasFP = true
-			src.fp = sv2.OrdinalFingerprint()
-			src.fpCount = meta.Count
+			addSealedMeta(&src, sv2.OrdinalMeta(), sv2.OrdinalFingerprint())
 		}
 		sources = append(sources, src)
 	}
 	if sparse != nil {
-		src := vecViewSource{
-			name:     "sparse",
-			withView: sparse.WithOrdinalView,
-		}
+		src := vecViewSource{name: "sparse", withView: sparse.WithOrdinalView}
 		if sv2, ok := sparse.(*sparsevec.SealedIndexV2); ok {
-			meta := sv2.OrdinalMeta()
-			src.hasGen = true
-			src.gen = meta.Generation
-			src.hasFP = true
-			src.fp = sv2.OrdinalFingerprint()
-			src.fpCount = meta.Count
+			addSealedMeta(&src, sv2.OrdinalMeta(), sv2.OrdinalFingerprint())
 		}
 		sources = append(sources, src)
 	}
 	if col != nil && col.Sealed() != nil {
 		sc := col.Sealed()
-		meta := sc.OrdinalMeta()
-		sources = append(sources, vecViewSource{
-			name:     "colbert",
-			withView: col.WithOrdinalView,
-			hasGen:   true,
-			gen:      meta.Generation,
-			hasFP:    true,
-			fp:       sc.OrdinalFingerprint(),
-			fpCount:  meta.Count,
-		})
+		src := vecViewSource{name: "colbert", withView: col.WithOrdinalView}
+		addSealedMeta(&src, sc.OrdinalMeta(), sc.OrdinalFingerprint())
+		sources = append(sources, src)
 	}
 
 	// 1. O(1) sealed v2 generation and equal-count fingerprint verification.

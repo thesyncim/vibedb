@@ -213,6 +213,19 @@ func (fs *FilterSet) Clear(ord uint32) bool {
 	return true
 }
 
+// wordRange computes the inclusive word bounds and edge bitmasks for [lo, hi)
+// assuming 0 <= lo < hi.
+func wordRange(lo, hi uint32) (startWord, endWord int, loMask, hiMask uint64) {
+	startWord = int(lo >> 6)
+	endWord = int((hi - 1) >> 6)
+	loMask = ^uint64(0) << (lo & 63)
+	hiMask = ^uint64(0)
+	if hiShift := hi & 63; hiShift != 0 {
+		hiMask = (uint64(1) << hiShift) - 1
+	}
+	return
+}
+
 // SetRange sets all ordinals in [lo, hi) clamped to [0, MaxOrd()), updating
 // the cached popcount in word-level steps with zero allocations.
 func (fs *FilterSet) SetRange(lo, hi uint32) {
@@ -223,14 +236,7 @@ func (fs *FilterSet) SetRange(lo, hi uint32) {
 		hi = fs.maxOrd
 	}
 	words := fs.words
-	startWord := int(lo >> 6)
-	endWord := int((hi - 1) >> 6)
-	loMask := ^uint64(0) << (lo & 63)
-	hiShift := hi & 63
-	hiMask := ^uint64(0)
-	if hiShift != 0 {
-		hiMask = (uint64(1) << hiShift) - 1
-	}
+	startWord, endWord, loMask, hiMask := wordRange(lo, hi)
 	if startWord == endWord {
 		m := loMask & hiMask
 		before := words[startWord]
@@ -265,14 +271,7 @@ func (fs *FilterSet) ClearRange(lo, hi uint32) {
 		hi = fs.maxOrd
 	}
 	words := fs.words
-	startWord := int(lo >> 6)
-	endWord := int((hi - 1) >> 6)
-	loMask := ^uint64(0) << (lo & 63)
-	hiShift := hi & 63
-	hiMask := ^uint64(0)
-	if hiShift != 0 {
-		hiMask = (uint64(1) << hiShift) - 1
-	}
+	startWord, endWord, loMask, hiMask := wordRange(lo, hi)
 	if startWord == endWord {
 		m := loMask & hiMask
 		before := words[startWord]
@@ -374,14 +373,7 @@ func (fs *FilterSet) AnyInRange(lo, hi uint32) bool {
 		hi = fs.maxOrd
 	}
 	words := fs.words
-	startWord := int(lo >> 6)
-	endWord := int((hi - 1) >> 6)
-	loMask := ^uint64(0) << (lo & 63)
-	hiShift := hi & 63
-	hiMask := ^uint64(0)
-	if hiShift != 0 {
-		hiMask = (uint64(1) << hiShift) - 1
-	}
+	startWord, endWord, loMask, hiMask := wordRange(lo, hi)
 	if startWord == endWord {
 		return (words[startWord] & loMask & hiMask) != 0
 	}

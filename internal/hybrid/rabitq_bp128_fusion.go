@@ -521,6 +521,30 @@ func (e *FilteredFusionEngine) SearchInto(q *FilteredFusionQuery, sc *FilteredFu
 	return FuseWeightedRRFInto(stageLists, stageWeights, q.KRRf, q.TopK, sc.fuseScratch), nil
 }
 
+func pushTopKFromBitset(heap []Hit, words []uint64, dists []float32, limit, k int) []Hit {
+	for wi, w := range words {
+		base := wi << 6
+		if base >= limit {
+			break
+		}
+		for w != 0 {
+			bit := w & -w
+			id := base + bits.TrailingZeros64(w)
+			w ^= bit
+			if id >= limit {
+				break
+			}
+			item := Hit{DocID: uint64(id), Score: -dists[id]}
+			if len(heap) < k {
+				heap = pushHitHeap(heap, item)
+			} else if betterHit(item, heap[0]) {
+				replaceHitHeapRoot(heap, item)
+			}
+		}
+	}
+	return heap
+}
+
 // selectFilteredTopKFromDists picks the topK closest filtered documents from
 // a dense distance slice (sim = -dist), maintaining deterministic ascending
 // DocID tie-breaking with 0 B/op, 0 allocs/op warm.
@@ -538,31 +562,11 @@ func selectFilteredTopKFromDists(dists []float32, filter DocFilter, hasFilter bo
 			}
 		}
 	} else if filter.FilterSet != nil && filter.Roaring == nil && filter.DocBitset == nil {
-		words := filter.FilterSet.Words()
 		limit := len(dists)
 		if maxOrd := int(filter.FilterSet.MaxOrd()); uint64(filter.FilterSet.MaxOrd()) < uint64(limit) {
 			limit = maxOrd
 		}
-		for wi, w := range words {
-			base := wi << 6
-			if base >= limit {
-				break
-			}
-			for w != 0 {
-				bit := w & -w
-				id := base + bits.TrailingZeros64(w)
-				w ^= bit
-				if id >= limit {
-					break
-				}
-				item := Hit{DocID: uint64(id), Score: -dists[id]}
-				if len(heap) < k {
-					heap = pushHitHeap(heap, item)
-				} else if betterHit(item, heap[0]) {
-					replaceHitHeapRoot(heap, item)
-				}
-			}
-		}
+		heap = pushTopKFromBitset(heap, filter.FilterSet.Words(), dists, limit, k)
 	} else if filter.Roaring != nil && filter.FilterSet == nil && filter.DocBitset == nil {
 		if filter.Roaring.Count()*4 < uint64(len(dists)) {
 			roaringBuf = filter.Roaring.AppendIDsInto(roaringBuf[:0])
@@ -594,27 +598,7 @@ func selectFilteredTopKFromDists(dists []float32, filter DocFilter, hasFilter bo
 			}
 		}
 	} else if filter.DocBitset != nil && filter.FilterSet == nil && filter.Roaring == nil {
-		words := filter.DocBitset
-		for wi, w := range words {
-			base := wi << 6
-			if base >= len(dists) {
-				break
-			}
-			for w != 0 {
-				bit := w & -w
-				id := base + bits.TrailingZeros64(w)
-				w ^= bit
-				if id >= len(dists) {
-					break
-				}
-				item := Hit{DocID: uint64(id), Score: -dists[id]}
-				if len(heap) < k {
-					heap = pushHitHeap(heap, item)
-				} else if betterHit(item, heap[0]) {
-					replaceHitHeapRoot(heap, item)
-				}
-			}
-		}
+		heap = pushTopKFromBitset(heap, filter.DocBitset, dists, len(dists), k)
 	} else {
 		for i, d := range dists {
 			id := uint64(i)

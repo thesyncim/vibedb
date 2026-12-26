@@ -635,35 +635,47 @@ func (t *ART) Get(key []byte) (uint64, bool) {
 			return 0, false
 		}
 		idx := refNodeIdx(ref)
-		switch refNodeKind(ref) {
+		kind := refNodeKind(ref)
+		var hdr *artHdr
+		switch kind {
 		case artKindNode4:
-			n := &t.node4s[idx]
-			if pLen := int(n.hdr.prefixLen); pLen > 0 {
-				if kLen-depth < pLen {
-					return 0, false
-				}
-				inlineLim := pLen
-				if inlineLim > artInlinePrefixCap {
-					inlineLim = artInlinePrefixCap
-				}
-				for i := 0; i < inlineLim; i++ {
-					if n.hdr.prefix[i] != key[depth+i] {
-						return 0, false
-					}
-				}
-				depth += pLen
-			}
-			if depth == kLen {
-				if n.hdr.leaf == artNull {
-					return 0, false
-				}
-				l := &t.leaves[refLeafIdx(n.hdr.leaf)]
-				if int(l.keyLen) == kLen && bytes.Equal(t.arena[l.keyOff:l.keyOff+l.keyLen], key) {
-					return l.val, true
-				}
+			hdr = &t.node4s[idx].hdr
+		case artKindNode16:
+			hdr = &t.node16s[idx].hdr
+		case artKindNode48:
+			hdr = &t.node48s[idx].hdr
+		default:
+			hdr = &t.node256[idx].hdr
+		}
+		if pLen := int(hdr.prefixLen); pLen > 0 {
+			if kLen-depth < pLen {
 				return 0, false
 			}
-			b := key[depth]
+			inlineLim := pLen
+			if inlineLim > artInlinePrefixCap {
+				inlineLim = artInlinePrefixCap
+			}
+			for i := 0; i < inlineLim; i++ {
+				if hdr.prefix[i] != key[depth+i] {
+					return 0, false
+				}
+			}
+			depth += pLen
+		}
+		if depth == kLen {
+			if hdr.leaf == artNull {
+				return 0, false
+			}
+			l := &t.leaves[refLeafIdx(hdr.leaf)]
+			if int(l.keyLen) == kLen && bytes.Equal(t.arena[l.keyOff:l.keyOff+l.keyLen], key) {
+				return l.val, true
+			}
+			return 0, false
+		}
+		b := key[depth]
+		switch kind {
+		case artKindNode4:
+			n := &t.node4s[idx]
 			cnt := int(n.hdr.count)
 			ref = artNull
 			for i := 0; i < cnt; i++ {
@@ -674,96 +686,20 @@ func (t *ART) Get(key []byte) (uint64, bool) {
 			}
 		case artKindNode16:
 			n := &t.node16s[idx]
-			if pLen := int(n.hdr.prefixLen); pLen > 0 {
-				if kLen-depth < pLen {
-					return 0, false
-				}
-				inlineLim := pLen
-				if inlineLim > artInlinePrefixCap {
-					inlineLim = artInlinePrefixCap
-				}
-				for i := 0; i < inlineLim; i++ {
-					if n.hdr.prefix[i] != key[depth+i] {
-						return 0, false
-					}
-				}
-				depth += pLen
-			}
-			if depth == kLen {
-				if n.hdr.leaf == artNull {
-					return 0, false
-				}
-				l := &t.leaves[refLeafIdx(n.hdr.leaf)]
-				if int(l.keyLen) == kLen && bytes.Equal(t.arena[l.keyOff:l.keyOff+l.keyLen], key) {
-					return l.val, true
-				}
-				return 0, false
-			}
-			if pos := n.findSlot(key[depth]); pos >= 0 {
+			if pos := n.findSlot(b); pos >= 0 {
 				ref = n.children[pos]
 			} else {
 				return 0, false
 			}
 		case artKindNode48:
 			n := &t.node48s[idx]
-			if pLen := int(n.hdr.prefixLen); pLen > 0 {
-				if kLen-depth < pLen {
-					return 0, false
-				}
-				inlineLim := pLen
-				if inlineLim > artInlinePrefixCap {
-					inlineLim = artInlinePrefixCap
-				}
-				for i := 0; i < inlineLim; i++ {
-					if n.hdr.prefix[i] != key[depth+i] {
-						return 0, false
-					}
-				}
-				depth += pLen
-			}
-			if depth == kLen {
-				if n.hdr.leaf == artNull {
-					return 0, false
-				}
-				l := &t.leaves[refLeafIdx(n.hdr.leaf)]
-				if int(l.keyLen) == kLen && bytes.Equal(t.arena[l.keyOff:l.keyOff+l.keyLen], key) {
-					return l.val, true
-				}
-				return 0, false
-			}
-			if slot := n.index[key[depth]]; slot != artNode48Empty {
+			if slot := n.index[b]; slot != artNode48Empty {
 				ref = n.children[slot-1]
 			} else {
 				return 0, false
 			}
 		default:
-			n := &t.node256[idx]
-			if pLen := int(n.hdr.prefixLen); pLen > 0 {
-				if kLen-depth < pLen {
-					return 0, false
-				}
-				inlineLim := pLen
-				if inlineLim > artInlinePrefixCap {
-					inlineLim = artInlinePrefixCap
-				}
-				for i := 0; i < inlineLim; i++ {
-					if n.hdr.prefix[i] != key[depth+i] {
-						return 0, false
-					}
-				}
-				depth += pLen
-			}
-			if depth == kLen {
-				if n.hdr.leaf == artNull {
-					return 0, false
-				}
-				l := &t.leaves[refLeafIdx(n.hdr.leaf)]
-				if int(l.keyLen) == kLen && bytes.Equal(t.arena[l.keyOff:l.keyOff+l.keyLen], key) {
-					return l.val, true
-				}
-				return 0, false
-			}
-			ref = n.children[key[depth]]
+			ref = t.node256[idx].children[b]
 		}
 		depth++
 	}

@@ -262,6 +262,13 @@ func (e *Engine) resolveCanonicalOrdinal(
 	return uint32(docID), true
 }
 
+func (e *Engine) acceptsHit(q *Query, docID uint64, dense DenseSearcher, sparse SparseSearcher, col ColBERTReranker) bool {
+	if q.FilterSet != nil && !e.filterSetAcceptsDocID(q.FilterSet, docID, dense, sparse, col) {
+		return false
+	}
+	return q.Filter == nil || q.Filter(docID)
+}
+
 func (e *Engine) filterSetAcceptsDocID(
 	fs *filterset.FilterSet,
 	docID uint64,
@@ -446,10 +453,7 @@ func (e *Engine) SearchInto(q *Query, scratch *SearchScratch) ([]Hit, error) {
 	if len(q.BM25Hits) > 0 {
 		buf := scratch.listBufs[2][:0]
 		for _, h := range q.BM25Hits {
-			if q.FilterSet != nil && !e.filterSetAcceptsDocID(q.FilterSet, h.DocID, dense, sparse, col) {
-				continue
-			}
-			if q.Filter != nil && !q.Filter(h.DocID) {
+			if !e.acceptsHit(q, h.DocID, dense, sparse, col) {
 				continue
 			}
 			buf = append(buf, h)
@@ -514,10 +518,7 @@ func (e *Engine) SearchInto(q *Query, scratch *SearchScratch) ([]Hit, error) {
 			}
 			start := len(extraFlat)
 			for _, h := range extra {
-				if q.FilterSet != nil && !e.filterSetAcceptsDocID(q.FilterSet, h.DocID, dense, sparse, col) {
-					continue
-				}
-				if q.Filter != nil && !q.Filter(h.DocID) {
+				if !e.acceptsHit(q, h.DocID, dense, sparse, col) {
 					continue
 				}
 				extraFlat = append(extraFlat, h)
