@@ -4,8 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
-	"runtime"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/storemem"
@@ -37,13 +35,7 @@ func (b *Builder) compactDocuments(state *State) error {
 	if err != nil {
 		return err
 	}
-	layout := storeOwnedDocRefGeneral
-	if storeCanUseOwnedDocRefs(state.Chunks, len(b.shapes)) {
-		layout = storeOwnedDocRefWide
-		if storeCanUseCompactDocRefs(state.Chunks, len(b.shapes)) {
-			layout = storeOwnedDocRefCompact
-		}
-	}
+	layout := storeSelectOwnedDocRefLayout(state.Chunks, len(b.shapes))
 	owned, err := newStoreOwnedDocuments(b.count, dataBytes, layout)
 	if err != nil {
 		return fmt.Errorf("vibedb: compact Builder documents: %w", err)
@@ -207,44 +199,7 @@ const (
 )
 
 func newStoreOwnedDocuments(count, dataBytes int, layout storeOwnedDocRefLayout) (*storeMappedDocs, error) {
-	var owned *storeMappedDocs
-	var err error
-	switch layout {
-	case storeOwnedDocRefCompact:
-		if count < 0 || count > math.MaxInt/storeCompactDocRefBytes {
-			return nil, ErrCheckpointTooLarge
-		}
-		block, allocErr := storemem.Allocate(count * storeCompactDocRefBytes)
-		if allocErr != nil {
-			return nil, allocErr
-		}
-		owned = &storeMappedDocs{
-			refData:   unsafe.Pointer(unsafe.SliceData(block.Bytes())),
-			refStride: unsafe.Sizeof(storeCompactDocRef{}), block: block,
-		}
-		if count != 0 {
-			owned.compactRefs = unsafe.Slice((*storeCompactDocRef)(unsafe.Pointer(unsafe.SliceData(block.Bytes()))), count)
-		}
-		runtime.SetFinalizer(owned, (*storeMappedDocs).release)
-	case storeOwnedDocRefWide:
-		if count < 0 || count > math.MaxInt/storeOwnedDocRefBytes {
-			return nil, ErrCheckpointTooLarge
-		}
-		block, allocErr := storemem.Allocate(count * storeOwnedDocRefBytes)
-		if allocErr != nil {
-			return nil, allocErr
-		}
-		owned = &storeMappedDocs{
-			refData:   unsafe.Pointer(unsafe.SliceData(block.Bytes())),
-			refStride: unsafe.Sizeof(storeOwnedDocRef{}), block: block,
-		}
-		if count != 0 {
-			owned.ownedRefs = unsafe.Slice((*storeOwnedDocRef)(unsafe.Pointer(unsafe.SliceData(block.Bytes()))), count)
-		}
-		runtime.SetFinalizer(owned, (*storeMappedDocs).release)
-	default:
-		owned, err = newStoreMappedDocs(count)
-	}
+	owned, err := newStoreMappedDocsWithLayout(count, layout)
 	if err != nil {
 		return nil, err
 	}
@@ -257,40 +212,35 @@ func newStoreOwnedDocuments(count, dataBytes int, layout storeOwnedDocRefLayout)
 	return owned, nil
 }
 
-func storeCanUseCompactDocRefs(chunks storeChunkVector, shapeCount int) bool {
+func storeSelectOwnedDocRefLayout(chunks storeChunkVector, shapeCount int) storeOwnedDocRefLayout {
 	if shapeCount >= int(storeOwnedNoShape) {
-		return false
+		return storeOwnedDocRefGeneral
 	}
-	compact := true
-	chunks.Each(func(_ uint32, chunk *Chunk) bool {
-		for i := 0; i < chunk.Docs.Len(); i++ {
-			index := chunk.Docs.DocAt(i)
-			if uint64(len(index.Src)) > uint64(^uint32(0)) || len(index.Entries) > int(^uint16(0)) {
-				compact = false
-				return false
-			}
-		}
-		return true
-	})
-	return compact
-}
-
-func storeCanUseOwnedDocRefs(chunks storeChunkVector, shapeCount int) bool {
-	if shapeCount >= int(storeOwnedNoShape) {
-		return false
-	}
-	compact := true
+	canWide, canCompact := true, true
 	chunks.Each(func(_ uint32, chunk *Chunk) bool {
 		for i := 0; i < chunk.Docs.Len(); i++ {
 			ref := chunk.Docs.ShapeTapeRefAt(i)
 			if ref.Rec != nil && (ref.Start > ShapeNarrowMaxEnd || ref.End > ShapeNarrowMaxEnd) {
-				compact = false
+				canWide = false
+				canCompact = false
 				return false
+			}
+			if canCompact {
+				index := chunk.Docs.DocAt(i)
+				if uint64(len(index.Src)) > uint64(^uint32(0)) || len(index.Entries) > int(^uint16(0)) {
+					canCompact = false
+				}
 			}
 		}
 		return true
 	})
-	return compact
+	if canCompact {
+		return storeOwnedDocRefCompact
+	}
+	if canWide {
+		return storeOwnedDocRefWide
+	}
+	return storeOwnedDocRefGeneral
 }
 
 func storeOwnedDocumentDataBytes(chunks storeChunkVector) (int, error) {

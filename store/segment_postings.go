@@ -64,6 +64,22 @@ import (
 // at ingest (indexPostings) and read by WhereExists and WhereContains. The zero
 // value is not ready; Segment.indexPostings constructs it on the first indexed
 // document.
+// postValueNode and postValueGroup store inverted value postings in a
+// pointer-free open-addressed hash table plus flat linked-node slab, avoiding
+// per-bucket Go slice headers and GC-scanned map buckets.
+type postValueNode struct {
+	ord  int32
+	next uint32 // 1-based index into valueNodes (0 = end)
+}
+
+type postValueGroup struct {
+	hash uint64
+	head uint32 // 1-based index into valueNodes
+	tail uint32 // 1-based index into valueNodes
+	last int32
+	_    uint32
+}
+
 type docPostings struct {
 	// docs counts the documents folded into the postings. Postings are trusted
 	// only when this equals the segment's Len: enabling Segment.Postings after some
@@ -87,11 +103,13 @@ type docPostings struct {
 	shapeIDs  map[*ShapeRecord]int32
 	remainder []int32
 
-	// Value-containment family. value maps a (path, canonical value) bucket to
-	// the ascending ordinals of documents carrying that scalar under that
-	// top-level key, deduplicated so a document appears at most once per bucket
-	// however many times the value recurs within it.
-	value map[uint64][]int32
+	// Value-containment family. Maps a (path, canonical value) bucket to the
+	// ascending ordinals of documents carrying that scalar under that top-level
+	// key, deduplicated so a document appears at most once per bucket however
+	// many times the value recurs within it.
+	valueSlots  []uint32 // 1-based index into valueGroups (0 = empty)
+	valueGroups []postValueGroup
+	valueNodes  []postValueNode
 
 	// wide is scratch for widening one narrow value entry during ingest so the
 	// per-member hash reads a Node without a heap local, the ShapeCache.wide
@@ -110,7 +128,6 @@ func (s *Segment) indexPostings(ord int, index vibejson.Index, ref ShapeTapeRef)
 	if p == nil {
 		p = &docPostings{
 			shapeIDs: make(map[*ShapeRecord]int32),
-			value:    make(map[uint64][]int32),
 		}
 		s.postings = p
 	}
@@ -152,17 +169,8 @@ func (p *docPostings) addShapeDoc(rec *ShapeRecord, ord int32) {
 		p.shapeDocs[sid] = append(docs, ord)
 		return
 	}
-	lo, hi := 0, len(docs)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if docs[mid] < ord {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	at := lo
-	if at < len(docs) && docs[at] == ord {
+	at, found := slices.BinarySearch(docs, ord)
+	if found {
 		return
 	}
 	docs = append(docs, 0)
@@ -180,17 +188,7 @@ func (p *docPostings) promoteShapeDoc(rec *ShapeRecord, ord int32) {
 	if p == nil || rec == nil {
 		return
 	}
-	lo, hi := 0, len(p.remainder)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if p.remainder[mid] < ord {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	at := lo
-	if at < len(p.remainder) && p.remainder[at] == ord {
+	if at, found := slices.BinarySearch(p.remainder, ord); found {
 		copy(p.remainder[at:], p.remainder[at+1:])
 		p.remainder = p.remainder[:len(p.remainder)-1]
 	}
@@ -268,13 +266,72 @@ func (p *docPostings) indexClassicValues(index vibejson.Index, ord int32) {
 // occurrences of a bucket contiguously before the next document, so the
 // adjacent check deduplicates a repeated value within one document while the
 // list stays ascending across documents.
+func (p *docPostings) growValueSlots() {
+	size := max(len(p.valueSlots)*2, 64)
+	slots := make([]uint32, size)
+	mask := uint64(size - 1)
+	for i := range p.valueGroups {
+		pos := p.valueGroups[i].hash & mask
+		for slots[pos] != 0 {
+			pos = (pos + 1) & mask
+		}
+		slots[pos] = uint32(i + 1)
+	}
+	p.valueSlots = slots
+}
+
+func (p *docPostings) valueGroupHead(bucket uint64) (uint32, bool) {
+	if len(p.valueSlots) == 0 {
+		return 0, false
+	}
+	mask := uint64(len(p.valueSlots) - 1)
+	for pos := bucket & mask; ; pos = (pos + 1) & mask {
+		ref := p.valueSlots[pos]
+		if ref == 0 {
+			return 0, false
+		}
+		g := &p.valueGroups[ref-1]
+		if g.hash == bucket {
+			return g.head, true
+		}
+	}
+}
+
 func (p *docPostings) addValue(pathHash uint32, valueHash uint64, ord int32) {
 	bucket := postBucket(pathHash, valueHash)
-	list := p.value[bucket]
-	if n := len(list); n > 0 && list[n-1] == ord {
-		return
+	if len(p.valueSlots) == 0 || len(p.valueGroups)*2 >= len(p.valueSlots) {
+		p.growValueSlots()
 	}
-	p.value[bucket] = append(list, ord)
+	mask := uint64(len(p.valueSlots) - 1)
+	pos := bucket & mask
+	for {
+		ref := p.valueSlots[pos]
+		if ref == 0 {
+			nodeIdx := uint32(len(p.valueNodes) + 1)
+			p.valueNodes = append(p.valueNodes, postValueNode{ord: ord})
+			p.valueGroups = append(p.valueGroups, postValueGroup{
+				hash: bucket,
+				head: nodeIdx,
+				tail: nodeIdx,
+				last: ord,
+			})
+			p.valueSlots[pos] = uint32(len(p.valueGroups))
+			return
+		}
+		g := &p.valueGroups[ref-1]
+		if g.hash == bucket {
+			if g.last == ord {
+				return
+			}
+			nodeIdx := uint32(len(p.valueNodes) + 1)
+			p.valueNodes = append(p.valueNodes, postValueNode{ord: ord})
+			p.valueNodes[g.tail-1].next = nodeIdx
+			g.tail = nodeIdx
+			g.last = ord
+			return
+		}
+		pos = (pos + 1) & mask
+	}
 }
 
 // postingsReady reports whether the postings cover every stored document. It is
@@ -404,9 +461,13 @@ func (s *Segment) AppendWhereContainsIndex(dst []int, path string, needle vibejs
 	}
 	bucket := postBucket(hashKey(path), valueHash)
 	key := vibejson.CompileKey(path)
-	for _, ord := range s.postings.value[bucket] {
-		if s.fieldContainsAt(int(ord), key, root) {
-			dst = append(dst, int(ord))
+	if head, ok := s.postings.valueGroupHead(bucket); ok {
+		nodes := s.postings.valueNodes
+		for cur := head; cur != 0; cur = nodes[cur-1].next {
+			ord := nodes[cur-1].ord
+			if s.fieldContainsAt(int(ord), key, root) {
+				dst = append(dst, int(ord))
+			}
 		}
 	}
 	// Candidates are ascending and already deduplicated, so verified survivors

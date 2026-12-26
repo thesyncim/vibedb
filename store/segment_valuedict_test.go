@@ -521,3 +521,32 @@ func valueDictEnumCorpus(n int) [][]byte {
 	}
 	return docs
 }
+
+func TestValueInternerResetReusesArena(t *testing.T) {
+	var in ValueInterner
+	vals := []string{`"alpha-value"`, `"beta-value"`, `"gamma-value"`}
+	for _, v := range vals {
+		in.InternString(v)
+	}
+	if in.Len() != len(vals) || in.Bytes() == 0 {
+		t.Fatalf("warm state = (%d, %d)", in.Len(), in.Bytes())
+	}
+	in.Reset()
+	if in.Len() != 0 || in.Bytes() != 0 {
+		t.Fatalf("after Reset = (%d, %d), want (0, 0)", in.Len(), in.Bytes())
+	}
+	if _, ok := in.Lookup([]byte(vals[0])); ok {
+		t.Fatal("lookup succeeded after Reset")
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		for i, v := range vals {
+			if id := in.InternString(v); id != uint32(i) {
+				panic("unexpected id after Reset")
+			}
+		}
+		in.Reset()
+	})
+	if allocs != 0 {
+		t.Fatalf("warm ValueInterner Reset+Intern allocated %.2f times, want 0", allocs)
+	}
+}

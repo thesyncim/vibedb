@@ -419,6 +419,8 @@ func (b *Builder) build(steps storeBuilderBuildSteps) (*Table, error) {
 	b.shapes = nil
 	b.shapeSet = nil
 	b.sourceHint = 0
+	b.entryHint = 0
+	b.keyBytes = 0
 	b.currentDocBytes = 0
 	return collection, nil
 }

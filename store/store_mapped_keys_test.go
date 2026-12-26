@@ -70,6 +70,9 @@ func TestStoreMappedKeysReleaseClosesSourceBlockWithoutMainBlock(t *testing.T) {
 	if got := m.externalBytes(); got != 0 {
 		t.Fatalf("externalBytes = %d, want 0", got)
 	}
+	if _, ok := m.lookup(0, "k"); ok {
+		t.Fatal("lookup succeeded after release")
+	}
 	// Double release and nil release must be safe.
 	m.release()
 	(*storeMappedKeys)(nil).release()

@@ -302,7 +302,7 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 			if err != nil {
 				// Keep the complete heap root and Building state retryable. A later
 				// BackfillIndex call can retry only the fold without rescanning rows.
-				b.root = storeIndexBuildBulkMap(&bulk)
+				b.root = storeIndexApplyBulkMap(nil, &bulk)
 				return storeLogicalIndexInfo(name, b), err
 			}
 		} else {
@@ -321,11 +321,7 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 		b.dirty = storeIndexMaskVector{}
 		changed = true
 	} else if len(bulk.groups) != 0 {
-		if bulkRoot == nil {
-			b.root = storeIndexBuildBulkMap(&bulk)
-		} else {
-			b.root = storeIndexApplyBulkMap(bulkRoot, &bulk)
-		}
+		b.root = storeIndexApplyBulkMap(bulkRoot, &bulk)
 	}
 	b.updateState()
 	if changed {

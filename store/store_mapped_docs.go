@@ -153,21 +153,41 @@ type storeMappedDocs struct {
 }
 
 func newStoreMappedDocs(count int) (*storeMappedDocs, error) {
-	size := int(unsafe.Sizeof(storeMappedDocRef{}))
-	if count < 0 || count > math.MaxInt/size {
+	return newStoreMappedDocsWithLayout(count, storeOwnedDocRefGeneral)
+}
+
+func newStoreMappedDocsWithLayout(count int, layout storeOwnedDocRefLayout) (*storeMappedDocs, error) {
+	var refSize int
+	switch layout {
+	case storeOwnedDocRefCompact:
+		refSize = storeCompactDocRefBytes
+	case storeOwnedDocRefWide:
+		refSize = storeOwnedDocRefBytes
+	default:
+		refSize = storeMappedDocRefBytes
+	}
+	if count < 0 || count > math.MaxInt/refSize {
 		return nil, ErrCheckpointTooLarge
 	}
-	block, err := storemem.Allocate(count * size)
+	block, err := storemem.Allocate(count * refSize)
 	if err != nil {
 		return nil, err
 	}
-	var refs []storeMappedDocRef
-	if count != 0 {
-		refs = unsafe.Slice((*storeMappedDocRef)(unsafe.Pointer(unsafe.SliceData(block.Bytes()))), count)
-	}
+	data := block.Bytes()
 	m := &storeMappedDocs{
-		refs: refs, refData: unsafe.Pointer(unsafe.SliceData(block.Bytes())),
-		refStride: unsafe.Sizeof(storeMappedDocRef{}), block: block,
+		refData:   unsafe.Pointer(unsafe.SliceData(data)),
+		refStride: uintptr(refSize),
+		block:     block,
+	}
+	if count != 0 {
+		switch layout {
+		case storeOwnedDocRefCompact:
+			m.compactRefs = unsafe.Slice((*storeCompactDocRef)(unsafe.Pointer(unsafe.SliceData(data))), count)
+		case storeOwnedDocRefWide:
+			m.ownedRefs = unsafe.Slice((*storeOwnedDocRef)(unsafe.Pointer(unsafe.SliceData(data))), count)
+		default:
+			m.refs = unsafe.Slice((*storeMappedDocRef)(unsafe.Pointer(unsafe.SliceData(data))), count)
+		}
 	}
 	runtime.SetFinalizer(m, (*storeMappedDocs).release)
 	return m, nil
@@ -177,6 +197,7 @@ func (m *storeMappedDocs) release() {
 	if m == nil {
 		return
 	}
+	runtime.SetFinalizer(m, nil)
 	if m.block != nil {
 		_ = m.block.Close()
 	}
@@ -363,20 +384,7 @@ func (s *Segment) NarrowAt(i int, ref ShapeTapeRef, ordinal int) ShapeNarrowValu
 	if s.mappedDocs == nil {
 		return s.narrow[int(ref.off)+ordinal]
 	}
-	index := s.mappedBase + uint64(i)
-	var srcOff uint64
-	var srcLen uint32
-	var kind uint8
-	if s.mappedDocs.compactRefs != nil {
-		r := &s.mappedDocs.compactRefs[index]
-		srcOff, srcLen, kind = r.sourceOff, r.srcLen, r.kind
-	} else if s.mappedDocs.ownedRefs != nil {
-		r := &s.mappedDocs.ownedRefs[index]
-		srcOff, srcLen, kind = r.sourceOff, r.srcLen, r.kind
-	} else {
-		r := &s.mappedDocs.refs[index]
-		srcOff, srcLen, kind = r.sourceOff, r.srcLen, r.kind
-	}
+	srcOff, srcLen, kind := s.templateRowMeta(i)
 	srcEnd := srcOff + uint64(srcLen)
 	var value ShapeNarrowValue
 	switch kind {
