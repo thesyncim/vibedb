@@ -220,7 +220,7 @@ func (inst *Instance) ensureBatchScratch(ctx context.Context, h BatchHandles) er
 	return nil
 }
 
-func alignUp(v, align uint32) uint32 {
+func alignUp64(v, align uint64) uint64 {
 	return (v + align - 1) &^ (align - 1)
 }
 
@@ -265,18 +265,25 @@ func (inst *Instance) evalUnaryBatch[T any](
 	if err := inst.ensureBatchScratch(ctx, h); err != nil {
 		return err
 	}
-	start := alignUp(inst.scratchPtr, 16)
-	end := inst.scratchPtr + inst.scratchCap
+	start := alignUp64(uint64(inst.scratchPtr), 16)
+	end := uint64(inst.scratchPtr) + uint64(inst.scratchCap)
 	if end <= start || end-start < 32 {
 		return ErrScratchUnavailable
 	}
-	chunkCap := int(((end - start) / 2) / uint32(elemBytes))
+	chunkCap := int(((end - start) / 2) / uint64(elemBytes))
 	// Round chunkCap down for 16-byte SIMD alignment of outPtr.
 	if chunkCap > alignMask {
 		chunkCap &^= alignMask
 	}
-	inPtr := start
-	outPtr := alignUp(inPtr+uint32(chunkCap*elemBytes), 16)
+	if chunkCap <= 0 {
+		return ErrScratchUnavailable
+	}
+	inPtr := uint32(start)
+	outPtr64 := alignUp64(start+uint64(chunkCap)*uint64(elemBytes), 16)
+	if outPtr64+uint64(chunkCap)*uint64(elemBytes) > end {
+		return ErrScratchUnavailable
+	}
+	outPtr := uint32(outPtr64)
 
 	for off := 0; off < len(in); {
 		n := len(in) - off
@@ -354,8 +361,8 @@ func (inst *Instance) evalI64BinaryBatch(ctx context.Context, h BatchHandles, a,
 	if err := inst.ensureBatchScratch(ctx, h); err != nil {
 		return err
 	}
-	start := alignUp(inst.scratchPtr, 16)
-	end := inst.scratchPtr + inst.scratchCap
+	start := alignUp64(uint64(inst.scratchPtr), 16)
+	end := uint64(inst.scratchPtr) + uint64(inst.scratchCap)
 	if end <= start || end-start < 48 {
 		return ErrScratchUnavailable
 	}
@@ -363,9 +370,19 @@ func (inst *Instance) evalI64BinaryBatch(ctx context.Context, h BatchHandles, a,
 	if chunkCap >= 2 {
 		chunkCap &^= 1
 	}
-	aPtr := start
-	bPtr := alignUp(aPtr+uint32(chunkCap*8), 16)
-	outPtr := alignUp(bPtr+uint32(chunkCap*8), 16)
+	if chunkCap <= 0 {
+		return ErrScratchUnavailable
+	}
+	span := uint64(chunkCap) * 8
+	aPtr64 := start
+	bPtr64 := alignUp64(aPtr64+span, 16)
+	outPtr64 := alignUp64(bPtr64+span, 16)
+	if outPtr64+span > end {
+		return ErrScratchUnavailable
+	}
+	aPtr := uint32(aPtr64)
+	bPtr := uint32(bPtr64)
+	outPtr := uint32(outPtr64)
 
 	for off := 0; off < len(a); {
 		n := len(a) - off
@@ -445,12 +462,17 @@ func (inst *Instance) evalF32PairReduction(ctx context.Context, h BatchHandles, 
 	}
 	n := len(a)
 	byteLen := uint64(n) * 4
-	aPtr := alignUp(inst.scratchPtr, 16)
-	bPtr := alignUp(aPtr+uint32(byteLen), 16)
 	scratchEnd := uint64(inst.scratchPtr) + uint64(inst.scratchCap)
-	if uint64(bPtr)+byteLen > scratchEnd {
+	aPtr64 := alignUp64(uint64(inst.scratchPtr), 16)
+	if aPtr64 > scratchEnd || byteLen > scratchEnd-aPtr64 {
 		return 0, ErrOutputBufferTooSmall
 	}
+	bPtr64 := alignUp64(aPtr64+byteLen, 16)
+	if bPtr64 > scratchEnd || byteLen > scratchEnd-bPtr64 {
+		return 0, ErrOutputBufferTooSmall
+	}
+	aPtr := uint32(aPtr64)
+	bPtr := uint32(bPtr64)
 	aBuf, ok := inst.mem.Read(aPtr, uint32(byteLen))
 	if !ok {
 		return 0, ErrOutOfBoundsMemory
@@ -511,9 +533,18 @@ func (inst *Instance) evalBytesBatch(ctx context.Context, h BatchHandles, inData
 	offsetsBytes := uint64(count+1) * 4
 
 	scratchEnd := uint64(inst.scratchPtr) + uint64(inst.scratchCap)
-	inDataPtr := uint64(alignUp(inst.scratchPtr, 4))
-	inOffsetsPtr := uint64(alignUp(uint32(inDataPtr+payloadLen), 4))
+	inDataPtr := alignUp64(uint64(inst.scratchPtr), 4)
+	if inDataPtr > scratchEnd || payloadLen > scratchEnd-inDataPtr {
+		return nil, nil, ErrOutputBufferTooSmall
+	}
+	inOffsetsPtr := alignUp64(inDataPtr+payloadLen, 4)
+	if inOffsetsPtr > scratchEnd || offsetsBytes > scratchEnd-inOffsetsPtr {
+		return nil, nil, ErrOutputBufferTooSmall
+	}
 	outOffsetsPtr := inOffsetsPtr + offsetsBytes
+	if offsetsBytes > scratchEnd-outOffsetsPtr {
+		return nil, nil, ErrOutputBufferTooSmall
+	}
 	outDataPtr := outOffsetsPtr + offsetsBytes
 	if outDataPtr > scratchEnd {
 		return nil, nil, ErrOutputBufferTooSmall

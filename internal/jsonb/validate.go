@@ -145,7 +145,7 @@ func validDecimal(b []byte) bool {
 	if v.digit(0) == 0 || v.digit(nd-1) == 0 {
 		return false
 	}
-	if point > maxWeightDigits || int64(nd)-point > int64(scale) {
+	if point < -maxDisplayScale || point > maxWeightDigits || int64(nd)-point > int64(scale) {
 		return false
 	}
 	// The integer and scaled forms are mandatory when they apply.

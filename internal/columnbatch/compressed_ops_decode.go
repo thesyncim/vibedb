@@ -658,6 +658,9 @@ func decodeColumnSelectedRows(
 			var acc uint32
 			for i := 0; i <= maxRow; i++ {
 				l := binary.LittleEndian.Uint32(data[4+i*4 : 8+i*4])
+				if l > MaxCellLen || uint64(acc)+uint64(l) > uint64(arenaLen) {
+					return ErrCorruptStream
+				}
 				acc += l
 				offs[i+1] = acc
 			}
@@ -838,7 +841,7 @@ func DecodeWideStripeChunkWithScratchInto(
 	if err != nil {
 		return err
 	}
-	if rowStart+rowCount > numRows {
+	if rowStart > numRows || rowCount > numRows-rowStart {
 		return ErrBoundsExceeded
 	}
 	var stackCols [64]int

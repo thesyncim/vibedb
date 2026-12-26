@@ -278,15 +278,16 @@ func FuseWeightedInto(lists [][]Hit, weights []float32, norm ScoreNorm, topK int
 					maxV = h.Score
 				}
 			}
-			span := maxV - minV
+			span := float64(maxV) - float64(minV)
 			if span <= 0 {
 				for _, h := range list {
 					scratch.addScore(h.DocID, w)
 				}
 			} else {
-				invSpan := w / span
+				invSpan := float64(w) / span
+				minF64 := float64(minV)
 				for _, h := range list {
-					scratch.addScore(h.DocID, (h.Score-minV)*invSpan)
+					scratch.addScore(h.DocID, float32((float64(h.Score)-minF64)*invSpan))
 				}
 			}
 		case NormZScore:

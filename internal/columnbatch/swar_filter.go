@@ -229,7 +229,7 @@ func swarFilterPacked(
 		if rem := rows & 63; rem != 0 {
 			byteStart := fullWords * 8
 			var word uint64
-			for k := 0; byteStart+k < len(packed); k++ {
+			for k := 0; k < 8 && byteStart+k < len(packed); k++ {
 				word |= uint64(packed[byteStart+k]) << uint(k*8)
 			}
 			var mask uint64
@@ -517,7 +517,7 @@ func swarFilterPackedBitset(
 			if rem := rows & 63; rem != 0 {
 				byteStart := fullWords * 8
 				var word uint64
-				for k := 0; byteStart+k < len(packed); k++ {
+				for k := 0; k < 8 && byteStart+k < len(packed); k++ {
 					word |= uint64(packed[byteStart+k]) << uint(k*8)
 				}
 				if word&((uint64(1)<<uint(rem))-1) != 0 {
