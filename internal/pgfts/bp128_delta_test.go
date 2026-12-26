@@ -361,3 +361,307 @@ func TestBP128DeltaLaterBlockTopKRegression(t *testing.T) {
 		}
 	}
 }
+
+func assertBMWStrictlyConservative(t *testing.T, label string, idx *BP128Index, bmw *BP128BMWIndex) {
+	t.Helper()
+	if idx.NumTerms() == 0 || len(idx.blockMeta) == 0 {
+		return
+	}
+	if bmw == nil || bmw.idx != idx {
+		t.Fatalf("%s: expected non-nil BMW bound to idx", label)
+	}
+	var docs [bp128BlockDocs]uint32
+	var tfs [bp128BlockDocs]uint32
+	for ti := range idx.NumTerms() {
+		bs := int(idx.termBlockOffs[ti])
+		be := int(idx.termBlockOffs[ti+1])
+		idf := bm25IDF(idx.numDocs, int(idx.termDF[ti]))
+		termBound := bmw.TermMaxScore(ti)
+		var prev uint32
+		hasPrev := false
+		for bi := bs; bi < be; bi++ {
+			blk := idx.blockMeta[bi]
+			cnt := int(blk.count)
+			docBytes := bp128PackedBytes(cnt, blk.docBits)
+			tfBytes := bp128PackedBytes(cnt, blk.tfBits)
+			rawDocs := idx.postings[blk.dataOff : blk.dataOff+uint32(docBytes)]
+			rawTFs := idx.postings[blk.dataOff+uint32(docBytes) : blk.dataOff+uint32(docBytes+tfBytes)]
+			if cnt == bp128BlockDocs {
+				bp128Unpack128Impl(rawDocs, blk.docBits, &docs)
+				bp128Unpack128Impl(rawTFs, blk.tfBits, &tfs)
+			} else {
+				bp128UnpackBlockScalar(rawDocs, cnt, blk.docBits, docs[:cnt])
+				bp128UnpackBlockScalar(rawTFs, cnt, blk.tfBits, tfs[:cnt])
+			}
+			bBound := bmw.BlockMaxScore(ti, bi)
+			if bBound > termBound {
+				t.Fatalf("%s: ti=%d bi=%d blockBound=%g > termBound=%g", label, ti, bi, bBound, termBound)
+			}
+			for i := range cnt {
+				if hasPrev {
+					prev = prev + docs[i] + 1
+				} else {
+					prev = docs[i]
+					hasPrev = true
+				}
+				sc := bm25Score(idf, tfs[i]+1, idx.docLens[prev], idx.avgDocLen)
+				if sc > bBound {
+					t.Fatalf("%s: ti=%d bi=%d doc=%d score=%g > blockBound=%g (q=%d)",
+						label, ti, bi, prev, sc, bBound, bmw.blockMaxQ[bi])
+				}
+				if sc > termBound {
+					t.Fatalf("%s: ti=%d bi=%d doc=%d score=%g > termBound=%g",
+						label, ti, bi, prev, sc, termBound)
+				}
+			}
+		}
+	}
+}
+
+func TestBP128DeltaReuseBMWStrictlyConservativeAndParity(t *testing.T) {
+	base := NewBP128Builder(ConfigSimple).Build()
+	var bmw *BP128BMWIndex
+	var msc BP128MergeScratch
+	delta := NewBP128DeltaOverlay(0)
+	liveDocs := make(map[uint32]string)
+	var tsv TSVector
+
+	// Multi-wave insert + delete + update + oscillating doc lengths across >4,000 docs.
+	docSeq := 0
+	for wave := range 6 {
+		// Alternate short and long waves so avgDocLen oscillates up and down.
+		pad := ""
+		if wave%2 == 1 {
+			pad = " p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15"
+		}
+		for i := range 700 {
+			text := makeDeltaTestDoc(docSeq) + pad
+			if wave == 2 && i < 20 {
+				text = "wave2only common"
+			}
+			ToTSVectorBytesInto(&tsv, ConfigSimple, []byte(text))
+			id := delta.AddTSVector(&tsv)
+			liveDocs[id] = text
+			docSeq++
+		}
+		if wave >= 1 {
+			// Kill a mix of base docs and delta docs.
+			for kill := uint32(wave * 17); kill < uint32(docSeq); kill += 97 {
+				if _, ok := liveDocs[kill]; !ok {
+					continue
+				}
+				if delta.Kill(kill, base.DocLen(kill)) {
+					delete(liveDocs, kill)
+				}
+			}
+		}
+		// Extinguish "wave2only" on wave 4.
+		if wave == 4 {
+			for id, txt := range liveDocs {
+				if txt == "wave2only common" {
+					if delta.Kill(id, base.DocLen(id)) {
+						delete(liveDocs, id)
+					}
+				}
+			}
+		}
+		// Add a delta-only term whose doc is immediately killed (termLiveDF == 0).
+		ToTSVectorBytesInto(&tsv, ConfigSimple, []byte("ghostterm alpha"))
+		ghostID := delta.AddTSVector(&tsv)
+		delta.Kill(ghostID, 0)
+
+		base, bmw = MergeBP128DeltaReuse(base, delta, bmw, &msc)
+		delta.Reset(base.NumDocs())
+		assertBMWStrictlyConservative(t, fmt.Sprintf("wave=%d", wave), base, bmw)
+	}
+
+	// Build ground-truth reference index over live docs.
+	liveIDs := make([]uint32, 0, len(liveDocs))
+	for id := range liveDocs {
+		liveIDs = append(liveIDs, id)
+	}
+	slices.Sort(liveIDs)
+	refBuilder := NewBP128Builder(ConfigSimple)
+	for _, id := range liveIDs {
+		refBuilder.AddDocBytes([]byte(liveDocs[id]))
+	}
+	ref := refBuilder.Build()
+
+	queries := []string{"alpha", "beta", "common", "alpha & beta", "alpha | gamma", "wave2only", "ghostterm"}
+	var sc, refSc BP128Scratch
+	var bmwSc BP128BMWScratch
+	for _, qs := range queries {
+		q := mustParseTSQuery(t, qs)
+		gotCount, handled, err := base.CountExactInto(q, &sc, nil)
+		if err != nil || !handled {
+			t.Fatalf("count %q: handled=%v err=%v", qs, handled, err)
+		}
+		refCount, _, _ := ref.CountExactInto(q, &refSc, nil)
+		if gotCount != refCount {
+			t.Fatalf("count %q: got %d want %d", qs, gotCount, refCount)
+		}
+		gotBMW, bHandled, bErr := bmw.SearchTSQueryBMWInto(q, 15, nil, &bmwSc)
+		if bErr != nil || !bHandled {
+			t.Fatalf("bmw %q: handled=%v err=%v", qs, bHandled, bErr)
+		}
+		refHits, _, _ := base.SearchBM25ExactInto(q, base.NumDocs(), nil, &sc)
+		if len(refHits) > 15 {
+			refHits = refHits[:15]
+		}
+		if len(gotBMW) != len(refHits) {
+			t.Fatalf("bmw %q len: got %d want %d", qs, len(gotBMW), len(refHits))
+		}
+		for i := range refHits {
+			if gotBMW[i].DocID != refHits[i].DocID || math.Float32bits(gotBMW[i].Score) != math.Float32bits(refHits[i].Score) {
+				t.Fatalf("bmw %q hit[%d]: got=%+v want=%+v", qs, i, gotBMW[i], refHits[i])
+			}
+		}
+	}
+
+	// CompactPostings + PGB1 round-trip must preserve exact counts and scores.
+	msc.CompactPostings(base)
+	if base.HasDeadPostingBytes() {
+		t.Fatalf("expected zero dead posting bytes after CompactPostings")
+	}
+	raw := base.MarshalAppend(nil)
+	rt, err := UnmarshalBP128Index(raw)
+	if err != nil {
+		t.Fatalf("UnmarshalBP128Index: %v", err)
+	}
+	for _, qs := range queries {
+		q := mustParseTSQuery(t, qs)
+		gotCount, _, _ := rt.CountExactInto(q, &sc, nil)
+		refCount, _, _ := ref.CountExactInto(q, &refSc, nil)
+		if gotCount != refCount {
+			t.Fatalf("roundtrip count %q: got %d want %d", qs, gotCount, refCount)
+		}
+	}
+}
+
+func TestBP128DeltaReuseDeadBaseBlockBoundaries(t *testing.T) {
+	// Create a multi-block term "span" across 350 docs (blocks: 128, 128, 94)
+	// plus "onlyfirst" in block 0 (completely killed) and "onlyb0" with block 0 killed.
+	builder := NewBP128Builder(ConfigSimple)
+	liveDocs := make(map[uint32]string)
+	for i := range 350 {
+		txt := fmt.Sprintf("span u%d", i)
+		if i < 10 {
+			txt += " onlyfirst"
+		}
+		if i >= 120 && i < 260 {
+			txt += " midband"
+		}
+		builder.AddDocBytes([]byte(txt))
+		liveDocs[uint32(i)] = txt
+	}
+	base := builder.Build()
+	bmw := BuildBP128BMW(base)
+	var msc BP128MergeScratch
+	delta := NewBP128DeltaOverlay(base.NumDocs())
+
+	// Kill all "onlyfirst" docs (0..9), middle block doc 150, and a doc in block 2 (300).
+	for _, k := range []uint32{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 150, 300} {
+		delta.Kill(k, base.DocLen(k))
+		delete(liveDocs, k)
+	}
+	var tsv TSVector
+	ToTSVectorBytesInto(&tsv, ConfigSimple, []byte("span fresh"))
+	id := delta.AddTSVector(&tsv)
+	liveDocs[id] = "span fresh"
+
+	base, bmw = MergeBP128DeltaReuse(base, delta, bmw, &msc)
+	assertBMWStrictlyConservative(t, "boundaries", base, bmw)
+
+	var sc BP128Scratch
+	for _, tc := range []struct {
+		q    string
+		want int64
+	}{
+		{"span", int64(len(liveDocs))},
+		{"onlyfirst", 0},
+		{"midband", 139},
+		{"fresh", 1},
+		{"span & midband", 139},
+		{"span & fresh", 1},
+	} {
+		got, handled, err := base.CountExactInto(mustParseTSQuery(t, tc.q), &sc, nil)
+		if err != nil || !handled || got != tc.want {
+			t.Fatalf("query %q: got=%d handled=%v err=%v want=%d", tc.q, got, handled, err, tc.want)
+		}
+	}
+}
+
+func TestBP128DeltaNonReuseLeavesBaseImmutable(t *testing.T) {
+	builder := NewBP128Builder(ConfigSimple)
+	for i := range 300 {
+		builder.AddDocBytes([]byte(makeDeltaTestDoc(i)))
+	}
+	base := builder.Build()
+	beforeRaw := base.MarshalAppend(nil)
+
+	delta := NewBP128DeltaOverlay(base.NumDocs())
+	delta.Kill(5, base.DocLen(5))
+	delta.Kill(128, base.DocLen(128))
+	var tsv TSVector
+	ToTSVectorBytesInto(&tsv, ConfigSimple, []byte("alpha newword"))
+	delta.AddTSVector(&tsv)
+
+	merged := MergeBP128Delta(base, delta)
+	afterRaw := base.MarshalAppend(nil)
+	if !slices.Equal(beforeRaw, afterRaw) {
+		t.Fatalf("MergeBP128Delta mutated base index")
+	}
+	var sc BP128Scratch
+	if got, _, _ := merged.CountExactInto(mustParseTSQuery(t, "newword"), &sc, nil); got != 1 {
+		t.Fatalf("merged newword count=%d want 1", got)
+	}
+	if got, _, _ := base.CountExactInto(mustParseTSQuery(t, "newword"), &sc, nil); got != 0 {
+		t.Fatalf("base newword count=%d want 0", got)
+	}
+}
+
+func BenchmarkBP128DeltaMerge(b *testing.B) {
+	ftsDocs := []string{
+		"distributed consensus raft linearizable transaction log replication quorum leader",
+		"columnar compression bitpacking simd neon avx2 zero allocation cache line",
+		"hybrid vector search rabitq quantization bm25 roaring bitmap filter topk",
+		"postgres wire protocol prepared statement streaming cursor execution batch",
+		"secondary index postings delta encoding prefix dictionary lookup btree",
+		"full text ranking inverted list block max wand topk fusion scoring",
+		"sparse lexical retrieval learned weights inverted posting list query",
+		"memory pool slab allocator pointer free garbage collection pause latency",
+	}
+	for _, tc := range []struct {
+		name     string
+		docs     int
+		highCard bool
+	}{
+		{"pgcompare_12k", 12000, false},
+		{"pgcompare_50k", 50000, false},
+		{"highcard_50k", 50000, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			for b.Loop() {
+				base := NewBP128Builder(ConfigSimple).Build()
+				var bmw *BP128BMWIndex
+				var msc BP128MergeScratch
+				delta := NewBP128DeltaOverlay(0)
+				var tsv TSVector
+				for i := range tc.docs {
+					var text string
+					if tc.highCard {
+						text = fmt.Sprintf("%s u%d t%d", ftsDocs[i%len(ftsDocs)], i, i%500)
+					} else {
+						text = fmt.Sprintf("%s doc%d", ftsDocs[i%len(ftsDocs)], i%53)
+					}
+					ToTSVectorBytesInto(&tsv, ConfigSimple, []byte(text))
+					delta.AddTSVector(&tsv)
+					if delta.ShouldMerge(DefaultBP128DeltaMaxDocs) {
+						base, bmw = MergeBP128DeltaReuse(base, delta, bmw, &msc)
+						delta.Reset(base.NumDocs())
+					}
+				}
+			}
+		})
+	}
+}
