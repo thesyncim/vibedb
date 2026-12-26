@@ -8,6 +8,17 @@ func MAC(s string, extended bool, check func() error) (bool, error) {
 		return false, err
 	}
 	if extended {
+		if check == nil && len(s) == 23 {
+			sep := s[2]
+			if (sep == ':' || sep == '-' || sep == '.') && s[5] == sep && s[8] == sep && s[11] == sep && s[14] == sep && s[17] == sep && s[20] == sep {
+				if ((hexValue[s[0]] - 1) | (hexValue[s[1]] - 1) | (hexValue[s[3]] - 1) | (hexValue[s[4]] - 1) |
+					(hexValue[s[6]] - 1) | (hexValue[s[7]] - 1) | (hexValue[s[9]] - 1) | (hexValue[s[10]] - 1) |
+					(hexValue[s[12]] - 1) | (hexValue[s[13]] - 1) | (hexValue[s[15]] - 1) | (hexValue[s[16]] - 1) |
+					(hexValue[s[18]] - 1) | (hexValue[s[19]] - 1) | (hexValue[s[21]] - 1) | (hexValue[s[22]] - 1)) <= 15 {
+					return true, nil
+				}
+			}
+		}
 		return mac8(s, check)
 	}
 	if check == nil && len(s) == 17 {

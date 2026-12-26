@@ -102,7 +102,12 @@ func TestParseIntervalMatchesPostgreSQL(t *testing.T) {
 		"day": ErrDateTimeSyntax, "days 1": ErrDateTimeSyntax, "1 day hour": ErrDateTimeSyntax,
 		"1.5 2": ErrDateTimeSyntax, "1 day 2 hours 3 days": ErrDateTimeSyntax,
 		"01:02:03 1": ErrDateTimeSyntax, "1e3 sec": ErrDateTimeSyntax, "1 2 days": ErrDateTimeSyntax,
-		"2147483648 days": ErrIntervalRange,
+		"2147483648 days":                ErrIntervalRange,
+		"9223372036854775807 days":       ErrIntervalRange,
+		"2000000000000000000 weeks":      ErrIntervalRange,
+		"1000000000000000000 years":      ErrIntervalRange,
+		"2147483647 days 500 weeks":      ErrIntervalRange,
+		"1000000000000000000 millennium": ErrIntervalRange,
 	}
 	for in, want := range bad {
 		iv, err := ParseInterval(in)

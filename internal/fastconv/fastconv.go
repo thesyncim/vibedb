@@ -90,6 +90,12 @@ func AppendInt64(dst []byte, v int64) []byte {
 	return AppendUint64(dst, uint64(v))
 }
 
+// SWARIs4Digits reports whether all 4 bytes of w are ASCII digits '0'..'9'.
+// Exact for all 2^32 inputs.
+func SWARIs4Digits(w uint32) bool {
+	return (((w + 0x46464646) | (w - 0x30303030)) & 0x80808080) == 0
+}
+
 // SWARIs8Digits reports whether all 8 bytes of w are ASCII digits '0'..'9'.
 // Exact for all 2^64 inputs: any byte outside ['0','9'] sets bit 7 in either
 // (b + 0x46) or (b - 0x30) at or before any borrow/carry can propagate.
@@ -99,11 +105,31 @@ func SWARIs8Digits(w uint64) bool {
 
 // parse8DigitsLE converts 8 little-endian ASCII digit bytes ('d0'..'d7') to
 // their base-10 uint64 value with zero branches and zero unsafe.
+// Intermediate sums fit within each lane (<=99, <=9999, <=99999999), so
+// masking is only needed once after each stage.
 func parse8DigitsLE(w uint64) uint64 {
 	v := w - 0x3030303030303030
-	v = ((v & 0x00FF00FF00FF00FF) * 10) + ((v >> 8) & 0x00FF00FF00FF00FF)
-	v = ((v & 0x0000FFFF0000FFFF) * 100) + ((v >> 16) & 0x0000FFFF0000FFFF)
-	return (v&0x00000000FFFFFFFF)*10000 + (v >> 32)
+	v = (v*10 + (v >> 8)) & 0x00FF00FF00FF00FF
+	v = (v*100 + (v >> 16)) & 0x0000FFFF0000FFFF
+	return (v*10000 + (v >> 32)) & 0x00000000FFFFFFFF
+}
+
+// SWARParse8DigitsLE validates and parses 8 little-endian ASCII digits into [0, 99999999].
+func SWARParse8DigitsLE(w uint64) (uint64, bool) {
+	if !SWARIs8Digits(w) {
+		return 0, false
+	}
+	return parse8DigitsLE(w), true
+}
+
+// SWARParse4DigitsLE validates and parses 4 little-endian ASCII digits into [0, 9999].
+func SWARParse4DigitsLE(w uint32) (uint32, bool) {
+	if !SWARIs4Digits(w) {
+		return 0, false
+	}
+	v := w - 0x30303030
+	v = (v*10 + (v >> 8)) & 0x00FF00FF
+	return (v*100 + (v >> 16)) & 0x0000FFFF, true
 }
 
 // ParseUint64Fast parses an unsigned decimal ASCII integer using SWAR 8-digit

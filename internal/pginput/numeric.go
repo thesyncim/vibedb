@@ -459,10 +459,24 @@ func Float(text string, bits int, check func() error) (bool, error) {
 		mantissa, _, _ = strings.Cut(mantissa, "P")
 		return n != 0 || strings.Trim(mantissa, "0.") == "", nil
 	}
+	if len(s) > 0 && len(s) < 4096 {
+		if check != nil {
+			if err := check(); err != nil {
+				return false, err
+			}
+		}
+		if d, ok := scanDecimalFast(s, 0); ok {
+			return checkFloatWeight(s, d, bits)
+		}
+	}
 	d, ok, err := scanDecimal(s, 0, false, check)
 	if !ok || err != nil {
 		return false, err
 	}
+	return checkFloatWeight(s, d, bits)
+}
+
+func checkFloatWeight(s string, d decimalShape, bits int) (bool, error) {
 	if d.zero {
 		return true, nil
 	}

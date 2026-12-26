@@ -142,6 +142,24 @@ func TestSWARIs8DigitsAndParseUint64Fast(t *testing.T) {
 			t.Fatalf("ParseUint64Fast(%q) unexpectedly accepted", bad)
 		}
 	}
+	if v, ok := SWARParse8DigitsLE(binary.LittleEndian.Uint64([]byte("01234567"))); !ok || v != 1234567 {
+		t.Fatalf("SWARParse8DigitsLE=(%d,%v)", v, ok)
+	}
+	if _, ok := SWARParse8DigitsLE(binary.LittleEndian.Uint64([]byte("0123x567"))); ok {
+		t.Fatal("SWARParse8DigitsLE accepted non-digit")
+	}
+	if v, ok := SWARParse4DigitsLE(binary.LittleEndian.Uint32([]byte("2026"))); !ok || v != 2026 {
+		t.Fatalf("SWARParse4DigitsLE=(%d,%v)", v, ok)
+	}
+	for pos := range 4 {
+		for _, bad := range []byte{'/', ':', '.', '-', 'a', 0x00, 0x7F, 0x80, 0xB0, 0xB9, 0xFF} {
+			b := []byte("1234")
+			b[pos] = bad
+			if _, ok := SWARParse4DigitsLE(binary.LittleEndian.Uint32(b)); ok {
+				t.Fatalf("SWARParse4DigitsLE pos=%d bad=%#x accepted", pos, bad)
+			}
+		}
+	}
 }
 
 func TestFastConvZeroAllocs(t *testing.T) {

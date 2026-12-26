@@ -107,7 +107,7 @@ func valueHasPointers[V any]() bool {
 func NewTable[V any](hint int) *Table[V] {
 	t := &Table[V]{hasPtr: valueHasPointers[V]()}
 	if hint > 0 {
-		t.init(groupsForHint(hint), hint*16)
+		t.init(groupsForHint(hint), arenaCapForHint(hint))
 	}
 	return t
 }
@@ -117,7 +117,7 @@ func NewTable[V any](hint int) *Table[V] {
 func NewTableWithBackend[V any](hint int, b memlife.Backend) *Table[V] {
 	t := &Table[V]{backend: b, hasPtr: valueHasPointers[V]()}
 	if hint > 0 {
-		t.init(groupsForHint(hint), hint*16)
+		t.init(groupsForHint(hint), arenaCapForHint(hint))
 	}
 	return t
 }
@@ -170,6 +170,10 @@ func groupsForHint(hint int) int {
 	if hint <= 0 {
 		return 1
 	}
+	const maxHint = math.MaxInt / loadDen
+	if hint > maxHint {
+		panic("bytemap: hint overflows table capacity")
+	}
 	// Minimum capacity C such that C*7/8 >= hint and C is a multiple of 8 power of two.
 	need := (uint64(hint)*loadDen + loadNum - 1) / loadNum
 	if need < groupWidth {
@@ -182,21 +186,32 @@ func groupsForHint(hint int) int {
 	return int(capPow2 / groupWidth)
 }
 
+func arenaCapForHint(hint int) int {
+	if hint <= 0 {
+		return 0
+	}
+	const maxArenaHint = math.MaxUint32 / 16
+	if hint > maxArenaHint {
+		return math.MaxUint32
+	}
+	return hint * 16
+}
+
 func maxLoad(capacity int) int {
 	return (capacity * loadNum) / loadDen
 }
 
 func (t *Table[V]) init(numGroups, arenaCap int) {
+	if t.arenaReg != nil {
+		_ = t.arenaReg.Close()
+		t.arenaReg = nil
+	}
 	capacity := numGroups * groupWidth
 	t.groups = make([]group[V], numGroups)
 	fillEmptyGroups(t.groups)
 	if arenaCap > 0 {
 		t.arena, t.arenaReg = allocArenaSlice(t.backend, arenaCap)
 	} else {
-		if t.arenaReg != nil {
-			_ = t.arenaReg.Close()
-			t.arenaReg = nil
-		}
 		t.arena = nil
 	}
 	t.len = 0
@@ -222,31 +237,36 @@ func wymix(a, b uint64) uint64 {
 }
 
 // hashBytes hashes b in pure Go without unsafe or allocations using a single
-// 64x64->128 multiply for keys up to 16 bytes, straight-line multi-lane ILP
+// 64x64->128 multiply for keys up to 16 bytes, parallel multi-lane ILP
 // multiplies for 17..64 bytes, and a 4-lane 64-byte-stride loop (wyhash/rapidhash
 // style) for longer keys so independent multiplies overlap on superscalar CPUs.
 func hashBytes(b []byte) uint64 {
 	n := len(b)
 	if n >= 16 {
 		if n == 16 {
+			_ = b[15]
 			return wymix(binary.LittleEndian.Uint64(b)^hashSeed0, binary.LittleEndian.Uint64(b[8:])^(hashSeed1^16))
 		}
 		if n <= 32 {
-			s := wymix(binary.LittleEndian.Uint64(b)^hashSeed2, binary.LittleEndian.Uint64(b[8:])^(hashSeed0^uint64(n)))
-			return wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed1, binary.LittleEndian.Uint64(b[n-8:])^s)
+			_ = b[15]
+			s0 := wymix(binary.LittleEndian.Uint64(b)^hashSeed0, binary.LittleEndian.Uint64(b[8:])^(hashSeed1^uint64(n)))
+			s1 := wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed2, binary.LittleEndian.Uint64(b[n-8:])^hashSeed3)
+			return s0 ^ s1
 		}
 		if n <= 48 {
+			_ = b[31]
 			s0 := wymix(binary.LittleEndian.Uint64(b)^hashSeed0, binary.LittleEndian.Uint64(b[8:])^(hashSeed1^uint64(n)))
 			s1 := wymix(binary.LittleEndian.Uint64(b[16:])^hashSeed2, binary.LittleEndian.Uint64(b[24:])^hashSeed3)
 			s2 := wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed4, binary.LittleEndian.Uint64(b[n-8:])^hashSeed0)
-			return wymix(s0^s1, s2^(hashSeed1^uint64(n)))
+			return s0 ^ s1 ^ s2
 		}
 		if n <= 64 {
+			_ = b[47]
 			s0 := wymix(binary.LittleEndian.Uint64(b)^hashSeed0, binary.LittleEndian.Uint64(b[8:])^(hashSeed1^uint64(n)))
 			s1 := wymix(binary.LittleEndian.Uint64(b[16:])^hashSeed2, binary.LittleEndian.Uint64(b[24:])^hashSeed3)
 			s2 := wymix(binary.LittleEndian.Uint64(b[32:])^hashSeed4, binary.LittleEndian.Uint64(b[40:])^hashSeed0)
 			s3 := wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed1, binary.LittleEndian.Uint64(b[n-8:])^hashSeed2)
-			return wymix(s0^s1, s2^s3^uint64(n))
+			return (s0 ^ s1) ^ (s2 ^ s3)
 		}
 		s0 := hashSeed0 ^ uint64(n)
 		s1 := hashSeed1 ^ uint64(n)
@@ -254,23 +274,27 @@ func hashBytes(b []byte) uint64 {
 		s3 := hashSeed3 ^ uint64(n)
 		p := b
 		for len(p) >= 64 {
-			s0 = wymix(binary.LittleEndian.Uint64(p[0:8])^hashSeed0, binary.LittleEndian.Uint64(p[8:16])^s0)
-			s1 = wymix(binary.LittleEndian.Uint64(p[16:24])^hashSeed1, binary.LittleEndian.Uint64(p[24:32])^s1)
-			s2 = wymix(binary.LittleEndian.Uint64(p[32:40])^hashSeed2, binary.LittleEndian.Uint64(p[40:48])^s2)
-			s3 = wymix(binary.LittleEndian.Uint64(p[48:56])^hashSeed3, binary.LittleEndian.Uint64(p[56:64])^s3)
+			_ = p[63]
+			s0 = wymix(binary.LittleEndian.Uint64(p[0:])^hashSeed0, binary.LittleEndian.Uint64(p[8:])^s0)
+			s1 = wymix(binary.LittleEndian.Uint64(p[16:])^hashSeed1, binary.LittleEndian.Uint64(p[24:])^s1)
+			s2 = wymix(binary.LittleEndian.Uint64(p[32:])^hashSeed2, binary.LittleEndian.Uint64(p[40:])^s2)
+			s3 = wymix(binary.LittleEndian.Uint64(p[48:])^hashSeed3, binary.LittleEndian.Uint64(p[56:])^s3)
 			p = p[64:]
 		}
 		if len(p) > 48 {
-			s0 = wymix(binary.LittleEndian.Uint64(p[0:8])^hashSeed0, binary.LittleEndian.Uint64(p[8:16])^s0)
-			s1 = wymix(binary.LittleEndian.Uint64(p[16:24])^hashSeed1, binary.LittleEndian.Uint64(p[24:32])^s1)
-			s2 = wymix(binary.LittleEndian.Uint64(p[32:40])^hashSeed2, binary.LittleEndian.Uint64(p[40:48])^s2)
+			_ = p[47]
+			s0 = wymix(binary.LittleEndian.Uint64(p[0:])^hashSeed0, binary.LittleEndian.Uint64(p[8:])^s0)
+			s1 = wymix(binary.LittleEndian.Uint64(p[16:])^hashSeed1, binary.LittleEndian.Uint64(p[24:])^s1)
+			s2 = wymix(binary.LittleEndian.Uint64(p[32:])^hashSeed2, binary.LittleEndian.Uint64(p[40:])^s2)
 			s3 = wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed3, binary.LittleEndian.Uint64(b[n-8:])^s3)
 		} else if len(p) > 32 {
-			s0 = wymix(binary.LittleEndian.Uint64(p[0:8])^hashSeed0, binary.LittleEndian.Uint64(p[8:16])^s0)
-			s1 = wymix(binary.LittleEndian.Uint64(p[16:24])^hashSeed1, binary.LittleEndian.Uint64(p[24:32])^s1)
+			_ = p[31]
+			s0 = wymix(binary.LittleEndian.Uint64(p[0:])^hashSeed0, binary.LittleEndian.Uint64(p[8:])^s0)
+			s1 = wymix(binary.LittleEndian.Uint64(p[16:])^hashSeed1, binary.LittleEndian.Uint64(p[24:])^s1)
 			s2 = wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed2, binary.LittleEndian.Uint64(b[n-8:])^s2)
 		} else if len(p) > 16 {
-			s0 = wymix(binary.LittleEndian.Uint64(p[0:8])^hashSeed0, binary.LittleEndian.Uint64(p[8:16])^s0)
+			_ = p[15]
+			s0 = wymix(binary.LittleEndian.Uint64(p[0:])^hashSeed0, binary.LittleEndian.Uint64(p[8:])^s0)
 			s1 = wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed1, binary.LittleEndian.Uint64(b[n-8:])^s1)
 		} else if len(p) > 0 {
 			s0 = wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed0, binary.LittleEndian.Uint64(b[n-8:])^s0)
@@ -289,15 +313,15 @@ func hashBytes(b []byte) uint64 {
 	return wymix((uint64(b[0])<<16|uint64(b[n>>1])<<8|uint64(b[n-1]))^hashSeed0, hashSeed1^uint64(n))
 }
 
-func leUint64String(s string) uint64 {
-	_ = s[7]
-	return uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
-		uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+func leUint64StringAt(s string, off int) uint64 {
+	_ = s[off+7]
+	return uint64(s[off]) | uint64(s[off+1])<<8 | uint64(s[off+2])<<16 | uint64(s[off+3])<<24 |
+		uint64(s[off+4])<<32 | uint64(s[off+5])<<40 | uint64(s[off+6])<<48 | uint64(s[off+7])<<56
 }
 
-func leUint32String(s string) uint32 {
-	_ = s[3]
-	return uint32(s[0]) | uint32(s[1])<<8 | uint32(s[2])<<16 | uint32(s[3])<<24
+func leUint32StringAt(s string, off int) uint32 {
+	_ = s[off+3]
+	return uint32(s[off]) | uint32(s[off+1])<<8 | uint32(s[off+2])<<16 | uint32(s[off+3])<<24
 }
 
 // hashString computes the exact same hash as hashBytes([]byte(s)) with zero
@@ -306,64 +330,124 @@ func hashString(s string) uint64 {
 	n := len(s)
 	if n >= 16 {
 		if n == 16 {
-			return wymix(leUint64String(s)^hashSeed0, leUint64String(s[8:])^(hashSeed1^16))
+			_ = s[15]
+			return wymix(leUint64StringAt(s, 0)^hashSeed0, leUint64StringAt(s, 8)^(hashSeed1^16))
 		}
 		if n <= 32 {
-			st := wymix(leUint64String(s)^hashSeed2, leUint64String(s[8:])^(hashSeed0^uint64(n)))
-			return wymix(leUint64String(s[n-16:])^hashSeed1, leUint64String(s[n-8:])^st)
+			_ = s[15]
+			s0 := wymix(leUint64StringAt(s, 0)^hashSeed0, leUint64StringAt(s, 8)^(hashSeed1^uint64(n)))
+			s1 := wymix(leUint64StringAt(s, n-16)^hashSeed2, leUint64StringAt(s, n-8)^hashSeed3)
+			return s0 ^ s1
 		}
 		if n <= 48 {
-			s0 := wymix(leUint64String(s)^hashSeed0, leUint64String(s[8:])^(hashSeed1^uint64(n)))
-			s1 := wymix(leUint64String(s[16:])^hashSeed2, leUint64String(s[24:])^hashSeed3)
-			s2 := wymix(leUint64String(s[n-16:])^hashSeed4, leUint64String(s[n-8:])^hashSeed0)
-			return wymix(s0^s1, s2^(hashSeed1^uint64(n)))
+			_ = s[31]
+			s0 := wymix(leUint64StringAt(s, 0)^hashSeed0, leUint64StringAt(s, 8)^(hashSeed1^uint64(n)))
+			s1 := wymix(leUint64StringAt(s, 16)^hashSeed2, leUint64StringAt(s, 24)^hashSeed3)
+			s2 := wymix(leUint64StringAt(s, n-16)^hashSeed4, leUint64StringAt(s, n-8)^hashSeed0)
+			return s0 ^ s1 ^ s2
 		}
 		if n <= 64 {
-			s0 := wymix(leUint64String(s)^hashSeed0, leUint64String(s[8:])^(hashSeed1^uint64(n)))
-			s1 := wymix(leUint64String(s[16:])^hashSeed2, leUint64String(s[24:])^hashSeed3)
-			s2 := wymix(leUint64String(s[32:])^hashSeed4, leUint64String(s[40:])^hashSeed0)
-			s3 := wymix(leUint64String(s[n-16:])^hashSeed1, leUint64String(s[n-8:])^hashSeed2)
-			return wymix(s0^s1, s2^s3^uint64(n))
+			_ = s[47]
+			s0 := wymix(leUint64StringAt(s, 0)^hashSeed0, leUint64StringAt(s, 8)^(hashSeed1^uint64(n)))
+			s1 := wymix(leUint64StringAt(s, 16)^hashSeed2, leUint64StringAt(s, 24)^hashSeed3)
+			s2 := wymix(leUint64StringAt(s, 32)^hashSeed4, leUint64StringAt(s, 40)^hashSeed0)
+			s3 := wymix(leUint64StringAt(s, n-16)^hashSeed1, leUint64StringAt(s, n-8)^hashSeed2)
+			return (s0 ^ s1) ^ (s2 ^ s3)
 		}
 		s0 := hashSeed0 ^ uint64(n)
 		s1 := hashSeed1 ^ uint64(n)
 		s2 := hashSeed2 ^ uint64(n)
 		s3 := hashSeed3 ^ uint64(n)
-		p := s
-		for len(p) >= 64 {
-			s0 = wymix(leUint64String(p[0:8])^hashSeed0, leUint64String(p[8:16])^s0)
-			s1 = wymix(leUint64String(p[16:24])^hashSeed1, leUint64String(p[24:32])^s1)
-			s2 = wymix(leUint64String(p[32:40])^hashSeed2, leUint64String(p[40:48])^s2)
-			s3 = wymix(leUint64String(p[48:56])^hashSeed3, leUint64String(p[56:64])^s3)
-			p = p[64:]
+		i := 0
+		for i+64 <= n {
+			_ = s[i+63]
+			s0 = wymix(leUint64StringAt(s, i)^hashSeed0, leUint64StringAt(s, i+8)^s0)
+			s1 = wymix(leUint64StringAt(s, i+16)^hashSeed1, leUint64StringAt(s, i+24)^s1)
+			s2 = wymix(leUint64StringAt(s, i+32)^hashSeed2, leUint64StringAt(s, i+40)^s2)
+			s3 = wymix(leUint64StringAt(s, i+48)^hashSeed3, leUint64StringAt(s, i+56)^s3)
+			i += 64
 		}
-		if len(p) > 48 {
-			s0 = wymix(leUint64String(p[0:8])^hashSeed0, leUint64String(p[8:16])^s0)
-			s1 = wymix(leUint64String(p[16:24])^hashSeed1, leUint64String(p[24:32])^s1)
-			s2 = wymix(leUint64String(p[32:40])^hashSeed2, leUint64String(p[40:48])^s2)
-			s3 = wymix(leUint64String(s[n-16:])^hashSeed3, leUint64String(s[n-8:])^s3)
-		} else if len(p) > 32 {
-			s0 = wymix(leUint64String(p[0:8])^hashSeed0, leUint64String(p[8:16])^s0)
-			s1 = wymix(leUint64String(p[16:24])^hashSeed1, leUint64String(p[24:32])^s1)
-			s2 = wymix(leUint64String(s[n-16:])^hashSeed2, leUint64String(s[n-8:])^s2)
-		} else if len(p) > 16 {
-			s0 = wymix(leUint64String(p[0:8])^hashSeed0, leUint64String(p[8:16])^s0)
-			s1 = wymix(leUint64String(s[n-16:])^hashSeed1, leUint64String(s[n-8:])^s1)
-		} else if len(p) > 0 {
-			s0 = wymix(leUint64String(s[n-16:])^hashSeed0, leUint64String(s[n-8:])^s0)
+		rem := n - i
+		if rem > 48 {
+			_ = s[i+47]
+			s0 = wymix(leUint64StringAt(s, i)^hashSeed0, leUint64StringAt(s, i+8)^s0)
+			s1 = wymix(leUint64StringAt(s, i+16)^hashSeed1, leUint64StringAt(s, i+24)^s1)
+			s2 = wymix(leUint64StringAt(s, i+32)^hashSeed2, leUint64StringAt(s, i+40)^s2)
+			s3 = wymix(leUint64StringAt(s, n-16)^hashSeed3, leUint64StringAt(s, n-8)^s3)
+		} else if rem > 32 {
+			_ = s[i+31]
+			s0 = wymix(leUint64StringAt(s, i)^hashSeed0, leUint64StringAt(s, i+8)^s0)
+			s1 = wymix(leUint64StringAt(s, i+16)^hashSeed1, leUint64StringAt(s, i+24)^s1)
+			s2 = wymix(leUint64StringAt(s, n-16)^hashSeed2, leUint64StringAt(s, n-8)^s2)
+		} else if rem > 16 {
+			_ = s[i+15]
+			s0 = wymix(leUint64StringAt(s, i)^hashSeed0, leUint64StringAt(s, i+8)^s0)
+			s1 = wymix(leUint64StringAt(s, n-16)^hashSeed1, leUint64StringAt(s, n-8)^s1)
+		} else if rem > 0 {
+			s0 = wymix(leUint64StringAt(s, n-16)^hashSeed0, leUint64StringAt(s, n-8)^s0)
 		}
 		return wymix(s0^s2, s1^s3^hashSeed4)
 	}
 	if n >= 8 {
-		return wymix(leUint64String(s)^hashSeed0, leUint64String(s[n-8:])^(hashSeed1^uint64(n)))
+		return wymix(leUint64StringAt(s, 0)^hashSeed0, leUint64StringAt(s, n-8)^(hashSeed1^uint64(n)))
 	}
 	if n >= 4 {
-		return wymix(uint64(leUint32String(s))^hashSeed0, uint64(leUint32String(s[n-4:]))^(hashSeed1^uint64(n)))
+		return wymix(uint64(leUint32StringAt(s, 0))^hashSeed0, uint64(leUint32StringAt(s, n-4))^(hashSeed1^uint64(n)))
 	}
 	if n == 0 {
 		return hashSeed2
 	}
 	return wymix((uint64(s[0])<<16|uint64(s[n>>1])<<8|uint64(s[n-1]))^hashSeed0, hashSeed1^uint64(n))
+}
+
+// eqArenaBytes compares arena[off:off+len(key)] against key using inline word
+// comparisons for short keys (<=24B) to avoid calling runtime.memequal.
+// Callers must verify int(e.len) == len(key) first.
+func eqArenaBytes(arena []byte, off, _ uint32, key []byte) bool {
+	klen := len(key)
+	a := arena[int(off) : int(off)+klen]
+	if klen <= 16 {
+		if klen >= 8 {
+			return binary.LittleEndian.Uint64(a) == binary.LittleEndian.Uint64(key) &&
+				binary.LittleEndian.Uint64(a[klen-8:]) == binary.LittleEndian.Uint64(key[klen-8:])
+		}
+		if klen >= 4 {
+			return binary.LittleEndian.Uint32(a) == binary.LittleEndian.Uint32(key) &&
+				binary.LittleEndian.Uint32(a[klen-4:]) == binary.LittleEndian.Uint32(key[klen-4:])
+		}
+		return klen == 0 || (a[0] == key[0] && a[klen>>1] == key[klen>>1] && a[klen-1] == key[klen-1])
+	}
+	if klen <= 24 {
+		return binary.LittleEndian.Uint64(a) == binary.LittleEndian.Uint64(key) &&
+			binary.LittleEndian.Uint64(a[8:]) == binary.LittleEndian.Uint64(key[8:]) &&
+			binary.LittleEndian.Uint64(a[klen-8:]) == binary.LittleEndian.Uint64(key[klen-8:])
+	}
+	return string(a) == string(key)
+}
+
+// eqArenaString compares arena[off:off+len(key)] against string key using inline
+// word comparisons for short keys (<=24B) to avoid calling runtime.memequal.
+// Callers must verify int(e.len) == len(key) first.
+func eqArenaString(arena []byte, off, _ uint32, key string) bool {
+	klen := len(key)
+	a := arena[int(off) : int(off)+klen]
+	if klen <= 16 {
+		if klen >= 8 {
+			return binary.LittleEndian.Uint64(a) == leUint64StringAt(key, 0) &&
+				binary.LittleEndian.Uint64(a[klen-8:]) == leUint64StringAt(key, klen-8)
+		}
+		if klen >= 4 {
+			return binary.LittleEndian.Uint32(a) == leUint32StringAt(key, 0) &&
+				binary.LittleEndian.Uint32(a[klen-4:]) == leUint32StringAt(key, klen-4)
+		}
+		return klen == 0 || (a[0] == key[0] && a[klen>>1] == key[klen>>1] && a[klen-1] == key[klen-1])
+	}
+	if klen <= 24 {
+		return binary.LittleEndian.Uint64(a) == leUint64StringAt(key, 0) &&
+			binary.LittleEndian.Uint64(a[8:]) == leUint64StringAt(key, 8) &&
+			binary.LittleEndian.Uint64(a[klen-8:]) == leUint64StringAt(key, klen-8)
+	}
+	return string(a) == key
 }
 
 func h2Tag(h uint64) uint8 {
@@ -442,7 +526,7 @@ func (t *Table[V]) Reserve(n int) {
 		return
 	}
 	if len(t.groups) == 0 {
-		t.init(groupsForHint(n), n*16)
+		t.init(groupsForHint(n), arenaCapForHint(n))
 		return
 	}
 	wantGroups := groupsForHint(n)
@@ -474,7 +558,7 @@ func (t *Table[V]) Put(key []byte, val V) (prev V, replaced bool) {
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == string(key) {
+			if int(e.len) == klen && eqArenaBytes(arena, e.off, e.len, key) {
 				prev = e.val
 				e.val = val
 				return prev, true
@@ -538,7 +622,7 @@ func (t *Table[V]) GetOrPut(key []byte, val V) (out V, inserted bool) {
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == string(key) {
+			if int(e.len) == klen && eqArenaBytes(arena, e.off, e.len, key) {
 				return e.val, false
 			}
 		}
@@ -628,7 +712,7 @@ func (t *Table[V]) PutString(key string, val V) (prev V, replaced bool) {
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == key {
+			if int(e.len) == klen && eqArenaString(arena, e.off, e.len, key) {
 				prev = e.val
 				e.val = val
 				return prev, true
@@ -696,42 +780,33 @@ func (t *Table[V]) insertUniqueString(h uint64, tag uint8, key string, val V) (z
 	}
 }
 
-func (t *Table[V]) appendKeyString(key string) (uint32, uint32) {
-	if uint64(len(t.arena))+uint64(len(key)) > math.MaxUint32 {
+func (t *Table[V]) prepareArena(itemLen int) (uint32, uint32) {
+	if uint64(len(t.arena))+uint64(itemLen) > math.MaxUint32 {
 		if t.deadBytes > 0 {
 			t.compactArena()
 		}
-		if uint64(len(t.arena))+uint64(len(key)) > math.MaxUint32 {
+		if uint64(len(t.arena))+uint64(itemLen) > math.MaxUint32 {
 			panic(ErrArenaOverflow)
 		}
-	} else if len(t.arena)+len(key) > cap(t.arena) && t.deadBytes > len(t.arena)/2 && t.deadBytes >= minCompactDeadBytes {
+	} else if len(t.arena)+itemLen > cap(t.arena) && t.deadBytes > len(t.arena)/2 && t.deadBytes >= minCompactDeadBytes {
 		t.compactArena()
 	}
-	if t.backend != nil && len(t.arena)+len(key) > cap(t.arena) {
-		t.arena, t.arenaReg = growArenaSlice(t.backend, t.arena, t.arenaReg, len(key))
+	if t.backend != nil && len(t.arena)+itemLen > cap(t.arena) {
+		t.arena, t.arenaReg = growArenaSlice(t.backend, t.arena, t.arenaReg, itemLen)
 	}
-	off := uint32(len(t.arena))
+	return uint32(len(t.arena)), uint32(itemLen)
+}
+
+func (t *Table[V]) appendKeyString(key string) (uint32, uint32) {
+	off, klen := t.prepareArena(len(key))
 	t.arena = append(t.arena, key...)
-	return off, uint32(len(key))
+	return off, klen
 }
 
 func (t *Table[V]) appendKey(key []byte) (uint32, uint32) {
-	if uint64(len(t.arena))+uint64(len(key)) > math.MaxUint32 {
-		if t.deadBytes > 0 {
-			t.compactArena()
-		}
-		if uint64(len(t.arena))+uint64(len(key)) > math.MaxUint32 {
-			panic(ErrArenaOverflow)
-		}
-	} else if len(t.arena)+len(key) > cap(t.arena) && t.deadBytes > len(t.arena)/2 && t.deadBytes >= minCompactDeadBytes {
-		t.compactArena()
-	}
-	if t.backend != nil && len(t.arena)+len(key) > cap(t.arena) {
-		t.arena, t.arenaReg = growArenaSlice(t.backend, t.arena, t.arenaReg, len(key))
-	}
-	off := uint32(len(t.arena))
+	off, klen := t.prepareArena(len(key))
 	t.arena = append(t.arena, key...)
-	return off, uint32(len(key))
+	return off, klen
 }
 
 func (t *Table[V]) compactArena() {
@@ -839,7 +914,7 @@ func (t *Table[V]) Get(key []byte) (val V, ok bool) {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == string(key) {
+			if int(e.len) == klen && eqArenaBytes(arena, e.off, e.len, key) {
 				return e.val, true
 			}
 		}
@@ -869,7 +944,7 @@ func (t *Table[V]) GetPtr(key []byte) (*V, bool) {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == string(key) {
+			if int(e.len) == klen && eqArenaBytes(arena, e.off, e.len, key) {
 				return &e.val, true
 			}
 		}
@@ -898,7 +973,7 @@ func (t *Table[V]) Has(key []byte) bool {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == string(key) {
+			if int(e.len) == klen && eqArenaBytes(arena, e.off, e.len, key) {
 				return true
 			}
 		}
@@ -929,7 +1004,7 @@ func (t *Table[V]) Delete(key []byte) (prev V, deleted bool) {
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			shift := uint(bits.TrailingZeros64(m)) &^ 7
 			e := &grp.entries[shift>>3]
-			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == string(key) {
+			if int(e.len) == klen && eqArenaBytes(arena, e.off, e.len, key) {
 				prev = e.val
 				t.deadBytes += int(e.len)
 				if t.hasPtr {
@@ -978,7 +1053,7 @@ func (t *Table[V]) GetString(key string) (val V, ok bool) {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == key {
+			if int(e.len) == klen && eqArenaString(arena, e.off, e.len, key) {
 				return e.val, true
 			}
 		}
@@ -1009,7 +1084,7 @@ func (t *Table[V]) GetPtrString(key string) (*V, bool) {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == key {
+			if int(e.len) == klen && eqArenaString(arena, e.off, e.len, key) {
 				return &e.val, true
 			}
 		}
@@ -1039,7 +1114,7 @@ func (t *Table[V]) HasString(key string) bool {
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			e := &grp.entries[bits.TrailingZeros64(m)>>3]
-			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == key {
+			if int(e.len) == klen && eqArenaString(arena, e.off, e.len, key) {
 				return true
 			}
 		}
@@ -1070,7 +1145,7 @@ func (t *Table[V]) DeleteString(key string) (prev V, deleted bool) {
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
 			shift := uint(bits.TrailingZeros64(m)) &^ 7
 			e := &grp.entries[shift>>3]
-			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == key {
+			if int(e.len) == klen && eqArenaString(arena, e.off, e.len, key) {
 				prev = e.val
 				t.deadBytes += int(e.len)
 				if t.hasPtr {

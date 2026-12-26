@@ -1,6 +1,10 @@
 package pginput
 
-import "time"
+import (
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/fastconv"
+)
 
 // Error is a PostgreSQL input-function failure carrying its SQLSTATE. Values
 // are shared sentinels, so a caller compares with errors.Is and formats its
@@ -102,24 +106,10 @@ const (
 	maxDateUnixSec int64 = 253402300799
 )
 
-// daysFromCivil returns the number of days since 1970-01-01 (Howard Hinnant's
-// branchless civil-to-days algorithm for the proleptic Gregorian calendar).
+// daysFromCivil returns the number of days since 1970-01-01 using fastconv's
+// branchless civil-to-days algorithm.
 func daysFromCivil(y, m, d int) int64 {
-	if m <= 2 {
-		y--
-	}
-	era := y / 400
-	if y < 0 && y%400 != 0 {
-		era--
-	}
-	yoe := y - era*400
-	mp := m - 3
-	if m <= 2 {
-		mp += 12
-	}
-	doy := (153*mp+2)/5 + d - 1
-	doe := yoe*365 + yoe/4 - yoe/100 + doy
-	return int64(era)*146097 + int64(doe) - 719468
+	return int64(fastconv.FastDaysFromCivil(y, m, d))
 }
 
 // ParseTimestamp parses PostgreSQL TIMESTAMP (withZone false) or TIMESTAMP
@@ -192,17 +182,18 @@ func AppendDate(dst []byte, d Date) []byte {
 	case DateNegInfinity:
 		return append(dst, "-infinity"...)
 	}
-	var buf [10]byte
-	buf[0] = byte('0' + d.Year/1000%10)
-	buf[1] = byte('0' + d.Year/100%10)
-	buf[2] = byte('0' + d.Year/10%10)
-	buf[3] = byte('0' + d.Year%10)
-	buf[4] = '-'
-	buf[5] = byte('0' + d.Month/10%10)
-	buf[6] = byte('0' + d.Month%10)
-	buf[7] = '-'
-	buf[8] = byte('0' + d.Day/10%10)
-	buf[9] = byte('0' + d.Day%10)
+	pHi := (d.Year / 100 % 100) * 2
+	pLo := (d.Year % 100) * 2
+	pM := (d.Month % 100) * 2
+	pD := (d.Day % 100) * 2
+	buf := [10]byte{
+		fastconv.DigitPairs[pHi], fastconv.DigitPairs[pHi+1],
+		fastconv.DigitPairs[pLo], fastconv.DigitPairs[pLo+1],
+		'-',
+		fastconv.DigitPairs[pM], fastconv.DigitPairs[pM+1],
+		'-',
+		fastconv.DigitPairs[pD], fastconv.DigitPairs[pD+1],
+	}
 	return append(dst, buf[:]...)
 }
 
@@ -295,6 +286,7 @@ func AppendZone(dst []byte, zone int) []byte {
 // preferTime selects how an undelimited 4- or 6-digit number reads: HHMM[SS]
 // for the time types, YYMMDD for date.
 func parse2Digits(s string) int {
+	_ = s[1]
 	a, b := s[0]-'0', s[1]-'0'
 	if a > 9 || b > 9 {
 		return -1
@@ -308,6 +300,70 @@ func parse4Digits(s string) int {
 		return -1
 	}
 	return v
+}
+
+func finishISOClock(dt *dateTime, hh, mm, ss int, rest string) bool {
+	var frac int64
+	if len(rest) > 0 && rest[0] == '.' {
+		i := 1
+		fracDigits := 0
+		roundUp := false
+		for i < len(rest) && isDigit(rest[i]) {
+			if fracDigits < 6 {
+				frac = frac*10 + int64(rest[i]-'0')
+				fracDigits++
+			} else if fracDigits == 6 {
+				roundUp = rest[i] >= '5'
+				fracDigits++
+			}
+			i++
+		}
+		if i == 1 {
+			return false
+		}
+		for fracDigits < 6 {
+			frac *= 10
+			fracDigits++
+		}
+		if roundUp {
+			frac++
+		}
+		rest = rest[i:]
+	}
+	if err := dt.setClock(hh, mm, ss, frac, true); err != nil {
+		return false
+	}
+	if rest == "" {
+		return true
+	}
+	if len(rest) == 1 && (rest[0] == 'Z' || rest[0] == 'z') {
+		dt.hasZone = true
+		return true
+	}
+	if rest[0] != '+' && rest[0] != '-' {
+		return false
+	}
+	z, err := parseZoneOffset(rest)
+	if err != nil {
+		return false
+	}
+	dt.hasZone, dt.zone = true, z
+	return true
+}
+
+func decodeISOTimeFast(s string) (dateTime, bool) {
+	var dt dateTime
+	if len(s) < 8 || s[2] != ':' || s[5] != ':' {
+		return dt, false
+	}
+	hh, mm, ss := parse2Digits(s[:2]), parse2Digits(s[3:5]), parse2Digits(s[6:8])
+	if hh < 0 || mm < 0 || ss < 0 {
+		return dt, false
+	}
+	if !finishISOClock(&dt, hh, mm, ss, s[8:]) {
+		return dateTime{}, false
+	}
+	return dt, true
 }
 
 func decodeISOFast(s string) (dateTime, bool) {
@@ -330,52 +386,9 @@ func decodeISOFast(s string) (dateTime, bool) {
 	if hh < 0 || mm < 0 || ss < 0 {
 		return dt, false
 	}
-	rest := s[19:]
-	var frac int64
-	if len(rest) > 0 && rest[0] == '.' {
-		i := 1
-		fracDigits := 0
-		roundUp := false
-		for i < len(rest) && isDigit(rest[i]) {
-			if fracDigits < 6 {
-				frac = frac*10 + int64(rest[i]-'0')
-				fracDigits++
-			} else if fracDigits == 6 {
-				roundUp = rest[i] >= '5'
-				fracDigits++
-			}
-			i++
-		}
-		if i == 1 {
-			return dt, false
-		}
-		for fracDigits < 6 {
-			frac *= 10
-			fracDigits++
-		}
-		if roundUp {
-			frac++
-		}
-		rest = rest[i:]
+	if !finishISOClock(&dt, hh, mm, ss, s[19:]) {
+		return dateTime{}, false
 	}
-	if err := dt.setClock(hh, mm, ss, frac, true); err != nil {
-		return dt, false
-	}
-	if rest == "" {
-		return dt, true
-	}
-	if len(rest) == 1 && (rest[0] == 'Z' || rest[0] == 'z') {
-		dt.hasZone = true
-		return dt, true
-	}
-	if rest[0] != '+' && rest[0] != '-' {
-		return dt, false
-	}
-	z, err := parseZoneOffset(rest)
-	if err != nil {
-		return dt, false
-	}
-	dt.hasZone, dt.zone = true, z
 	return dt, true
 }
 
@@ -384,6 +397,11 @@ func decodeDateTime(text string, preferTime bool) (dateTime, error) {
 	s := trimSpace(text)
 	if s == "" {
 		return dt, ErrDateTimeSyntax
+	}
+	if preferTime {
+		if fast, ok := decodeISOTimeFast(s); ok {
+			return fast, nil
+		}
 	}
 	if fast, ok := decodeISOFast(s); ok {
 		return fast, nil
@@ -978,9 +996,15 @@ func indexByte(s string, a, b byte) int {
 }
 
 func append2(dst []byte, v int) []byte {
-	return append(dst, byte('0'+v/10%10), byte('0'+v%10))
+	p := (v % 100) * 2
+	return append(dst, fastconv.DigitPairs[p], fastconv.DigitPairs[p+1])
 }
 
 func append4(dst []byte, v int) []byte {
-	return append(dst, byte('0'+v/1000%10), byte('0'+v/100%10), byte('0'+v/10%10), byte('0'+v%10))
+	pHi := (v / 100 % 100) * 2
+	pLo := (v % 100) * 2
+	return append(dst,
+		fastconv.DigitPairs[pHi], fastconv.DigitPairs[pHi+1],
+		fastconv.DigitPairs[pLo], fastconv.DigitPairs[pLo+1],
+	)
 }

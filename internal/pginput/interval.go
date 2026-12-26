@@ -96,7 +96,7 @@ func (a *intervalAcc) addFracDays(frac float64, scale int64) {
 	}
 	frac *= float64(scale)
 	extra := int64(frac)
-	a.days += extra
+	a.days = addOverflow(a.days, extra, &a.bad)
 	a.addMicros(0, frac-float64(extra), usPerDay)
 }
 
@@ -113,26 +113,34 @@ func (a *intervalAcc) addUnit(u intervalUnit, val int64, frac float64) {
 	case unitHour:
 		a.addMicros(val, frac, usPerHour)
 	case unitDay:
-		a.days += val
+		a.days = addOverflow(a.days, val, &a.bad)
 		a.addMicros(0, frac, usPerDay)
 	case unitWeek:
-		a.days += val * 7
+		if ov, days := mulOverflow(val, 7); ov {
+			a.bad = true
+		} else {
+			a.days = addOverflow(a.days, days, &a.bad)
+		}
 		a.addFracDays(frac, 7)
 	case unitMonth:
-		a.months += val
+		a.months = addOverflow(a.months, val, &a.bad)
 		a.addFracDays(frac, daysPerMon)
 	case unitYear, unitDecade, unitCentury, unitMillennium:
-		scale := int64(1)
+		scale := int64(monsPerYear)
 		switch u {
 		case unitDecade:
-			scale = 10
+			scale = 10 * monsPerYear
 		case unitCentury:
-			scale = 100
+			scale = 100 * monsPerYear
 		case unitMillennium:
-			scale = 1000
+			scale = 1000 * monsPerYear
 		}
-		a.months += val * scale * monsPerYear
-		a.months += int64(math.RoundToEven(frac * float64(scale*monsPerYear)))
+		if ov, mons := mulOverflow(val, scale); ov {
+			a.bad = true
+		} else {
+			a.months = addOverflow(a.months, mons, &a.bad)
+		}
+		a.months = addOverflow(a.months, int64(math.RoundToEven(frac*float64(scale))), &a.bad)
 	}
 	if a.months > math.MaxInt32 || a.months < math.MinInt32 || a.days > math.MaxInt32 || a.days < math.MinInt32 {
 		a.bad = true
