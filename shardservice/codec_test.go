@@ -1733,3 +1733,49 @@ func BenchmarkFrameEncoderOwned(b *testing.B) {
 		}
 	}
 }
+
+func TestDecodeResponseRowBatchTruncatedColumnsRejectedBeforeAlloc(t *testing.T) {
+	// Sequence 0, Final=true, ColumnCount=maxColumns, with no column bytes.
+	var body []byte
+	body = append(body, wireVersion, byte(ResponseRowBatch))
+	body = binary.BigEndian.AppendUint32(body, 0)
+	body = append(body, 1)
+	body = binary.BigEndian.AppendUint32(body, maxColumns)
+	_, err := decodeResponseBodyInto(body, nil, replyLimits(0, maxFrameBody))
+	if !errors.Is(err, errImpossibleCount) {
+		t.Fatalf("expected errImpossibleCount, got %v", err)
+	}
+}
+
+func TestDecodeResponseRowBatchWorkspaceColumnReuse(t *testing.T) {
+	resp := &ShardResponse{
+		Kind: ResponseRowBatch,
+		RowBatch: RowBatchReply{
+			Sequence:    0,
+			Final:       true,
+			ColumnCount: 2,
+		},
+		Columns: []Column{
+			{Name: "id", TypeOID: 23},
+			{Name: "name", TypeOID: 25},
+		},
+		Rows: rowsOfJSON([][]Cell{{{Bytes: []byte("1")}, {Bytes: []byte(`"a"`)}}}),
+	}
+	var buf bytes.Buffer
+	if err := EncodeResponse(&buf, resp); err != nil {
+		t.Fatal(err)
+	}
+	frame := buf.Bytes()
+	ws := &ResponseDecodeWorkspace{Columns: make([]Column, 0, 4)}
+	origPtr := &ws.Columns[:1][0]
+	got, err := decodeResponseBodyInto(frame[5:], ws, replyLimits(0, maxFrameBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Columns) != 2 || got.Columns[0].Name != "id" || got.Columns[1].Name != "name" {
+		t.Fatalf("unexpected columns: %+v", got.Columns)
+	}
+	if &got.Columns[0] != origPtr {
+		t.Fatal("expected RowBatch Sequence==0 decode to reuse workspace Columns backing array")
+	}
+}
