@@ -536,21 +536,60 @@ func (p *FusedProgram) execFORScalarAgg(col *FusedColInput, n int) FusedResult {
 		return FusedResult{}
 	}
 	var matched uint64
-	var sum int64
-	minV, maxV := int64(math.MaxInt64), int64(math.MinInt64)
+	var sumOff uint64
+	var minOff, maxOff uint64 = math.MaxUint64, 0
 	var regs [fusedBatchWidth]uint64
 	pos, acc, accBits, bw := 0, uint64(0), 0, int(col.BitWidth)
+	if ok && all {
+		for base := 0; base < n; base += fusedBatchWidth {
+			chunk := min(fusedBatchWidth, n-base)
+			pos, acc, accBits = unpack8(col.Packed, bw, mask, pos, acc, accBits, base, chunk, &regs)
+			for lane := range chunk {
+				off := regs[lane]
+				sumOff += off
+				if off < minOff {
+					minOff = off
+				}
+				if off > maxOff {
+					maxOff = off
+				}
+			}
+		}
+		matched = uint64(n)
+		return finalizeScalarAgg(matched, int64(matched)*baseVal+int64(sumOff), baseVal+int64(minOff), baseVal+int64(maxOff))
+	}
+	if ok {
+		for base := 0; base < n; base += fusedBatchWidth {
+			chunk := min(fusedBatchWidth, n-base)
+			pos, acc, accBits = unpack8(col.Packed, bw, mask, pos, acc, accBits, base, chunk, &regs)
+			for lane := range chunk {
+				off := regs[lane]
+				if (off-loOff <= span) == invert {
+					continue
+				}
+				matched++
+				sumOff += off
+				if off < minOff {
+					minOff = off
+				}
+				if off > maxOff {
+					maxOff = off
+				}
+			}
+		}
+		if matched == 0 {
+			return FusedResult{}
+		}
+		return finalizeScalarAgg(matched, int64(matched)*baseVal+int64(sumOff), baseVal+int64(minOff), baseVal+int64(maxOff))
+	}
+	var sum int64
+	minV, maxV := int64(math.MaxInt64), int64(math.MinInt64)
 	for base := 0; base < n; base += fusedBatchWidth {
 		chunk := min(fusedBatchWidth, n-base)
 		pos, acc, accBits = unpack8(col.Packed, bw, mask, pos, acc, accBits, base, chunk, &regs)
 		for lane := range chunk {
-			off := regs[lane]
-			v := baseVal + int64(off)
-			if ok {
-				if !all && (off-loOff <= span) == invert {
-					continue
-				}
-			} else if !evalFusedPred(pred, v, true) {
+			v := baseVal + int64(regs[lane])
+			if !evalFusedPred(pred, v, true) {
 				continue
 			}
 			matched++

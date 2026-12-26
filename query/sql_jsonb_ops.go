@@ -79,18 +79,49 @@ func evalJSONBConcat(
 			k string
 			v vibejson.RawValue
 		}
-		var mergedStack [8]kv
-		merged := mergedStack[:0]
-		var indexByKey bytemap.Table[uint32]
-		var outNeed int64 = 2
+		const (
+			concatStackCap = 64
+			concatHashSize = 128 // power of two, >= 2*concatStackCap
+			concatHashMask = concatHashSize - 1
+		)
+		var (
+			mergedStack [concatStackCap]kv
+			hashStack   [concatHashSize]uint16 // 1-based index into merged, 0 = empty
+			merged      = mergedStack[:0]
+			useMap      bool
+			indexByKey  bytemap.Table[uint32]
+			outNeed     int64 = 2
+		)
 		const entryOverhead int64 = 64
-		const concatMapThreshold = 16
+
+		hashKey := func(k string) uint32 {
+			h := uint32(2166136261)
+			for i := 0; i < len(k); i++ {
+				h ^= uint32(k[i])
+				h *= 16777619
+			}
+			h ^= h >> 16
+			return h
+		}
 
 		addEntry := func(k string, v vibejson.RawValue) error {
 			idx := -1
-			if indexByKey.Len() > 0 {
+			if useMap {
 				if existing, exists := indexByKey.GetString(k); exists {
 					idx = int(existing)
+				}
+			} else if len(merged) >= 8 {
+				slot := hashKey(k) & concatHashMask
+				for {
+					entry := hashStack[slot]
+					if entry == 0 {
+						break
+					}
+					if merged[entry-1].k == k {
+						idx = int(entry - 1)
+						break
+					}
+					slot = (slot + 1) & concatHashMask
 				}
 			} else {
 				for i := range merged {
@@ -113,15 +144,30 @@ func evalJSONBConcat(
 			if err := reserveScalarArena(intermediate, charge, arena, entryOverhead, resource); err != nil {
 				return err
 			}
-			pos := uint32(len(merged))
+			pos := len(merged)
 			merged = append(merged, kv{k: k, v: v})
-			if indexByKey.Len() > 0 {
-				indexByKey.PutString(k, pos)
-			} else if len(merged) >= concatMapThreshold {
+			if useMap {
+				indexByKey.PutString(k, uint32(pos))
+			} else if len(merged) > concatStackCap {
+				useMap = true
 				indexByKey.Reserve(len(merged) * 2)
 				for i := range merged {
 					indexByKey.PutString(merged[i].k, uint32(i))
 				}
+			} else if len(merged) == 8 {
+				for i := range merged {
+					slot := hashKey(merged[i].k) & concatHashMask
+					for hashStack[slot] != 0 {
+						slot = (slot + 1) & concatHashMask
+					}
+					hashStack[slot] = uint16(i + 1)
+				}
+			} else if len(merged) > 8 {
+				slot := hashKey(k) & concatHashMask
+				for hashStack[slot] != 0 {
+					slot = (slot + 1) & concatHashMask
+				}
+				hashStack[slot] = uint16(pos + 1)
 			}
 			entryBytes := saturatedBytes(saturatedBytes(jsonStringEncodedLen(k), int64(len(v.Bytes()))), 2)
 			outNeed = saturatedBytes(outNeed, entryBytes)
@@ -245,15 +291,15 @@ func evalJSONBDelete(
 			}
 			idx = n
 		}
-		var count int64
-		if err := vibejson.EachArray(leftRaw, func(_ int, _ vibejson.RawValue) error {
-			count++
-			return nil
-		}); err != nil {
-			return statementScalarValue{}, fmt.Errorf("%w: invalid jsonb array: %v", ErrScalarInvalidText, err)
-		}
 		target := idx
 		if target < 0 {
+			var count int64
+			if err := vibejson.EachArray(leftRaw, func(_ int, _ vibejson.RawValue) error {
+				count++
+				return nil
+			}); err != nil {
+				return statementScalarValue{}, fmt.Errorf("%w: invalid jsonb array: %v", ErrScalarInvalidText, err)
+			}
 			target = count + target
 		}
 		start := len(*arena)
@@ -332,12 +378,31 @@ type jsonbInlineKey struct {
 type jsonbKeySet struct {
 	single     string
 	hasSingle  bool
-	inlineBuf  [128]byte
+	inlineBuf  [256]byte
 	inlineUsed int
-	inlineKeys [8]jsonbInlineKey
+	inlineKeys [16]jsonbInlineKey
 	inlineLen  int
+	inlineHash [32]uint8 // 1-based index into inlineKeys, 0 = empty (used when inlineLen > 4)
 	useSet     bool
 	set        bytemap.Set
+}
+
+func jsonbKeyHash(b []byte) uint32 {
+	h := uint32(2166136261)
+	for i := 0; i < len(b); i++ {
+		h ^= uint32(b[i])
+		h *= 16777619
+	}
+	return h ^ (h >> 16)
+}
+
+func jsonbKeyHashString(s string) uint32 {
+	h := uint32(2166136261)
+	for i := 0; i < len(s); i++ {
+		h ^= uint32(s[i])
+		h *= 16777619
+	}
+	return h ^ (h >> 16)
 }
 
 func (ks *jsonbKeySet) addBytes(b []byte) {
@@ -346,8 +411,25 @@ func (ks *jsonbKeySet) addBytes(b []byte) {
 			off := ks.inlineUsed
 			copy(ks.inlineBuf[off:], b)
 			ks.inlineUsed += len(b)
-			ks.inlineKeys[ks.inlineLen] = jsonbInlineKey{off: uint16(off), len: uint16(len(b))}
+			idx := ks.inlineLen
+			ks.inlineKeys[idx] = jsonbInlineKey{off: uint16(off), len: uint16(len(b))}
 			ks.inlineLen++
+			if ks.inlineLen == 5 {
+				for i := range ks.inlineLen {
+					e := ks.inlineKeys[i]
+					slot := jsonbKeyHash(ks.inlineBuf[e.off:e.off+e.len]) & 31
+					for ks.inlineHash[slot] != 0 {
+						slot = (slot + 1) & 31
+					}
+					ks.inlineHash[slot] = uint8(i + 1)
+				}
+			} else if ks.inlineLen > 5 {
+				slot := jsonbKeyHash(b) & 31
+				for ks.inlineHash[slot] != 0 {
+					slot = (slot + 1) & 31
+				}
+				ks.inlineHash[slot] = uint8(idx + 1)
+			}
 			return
 		}
 		ks.useSet = true
@@ -371,6 +453,20 @@ func (ks *jsonbKeySet) hasString(k string) bool {
 	if ks.useSet {
 		return ks.set.HasString(k)
 	}
+	if ks.inlineLen >= 5 {
+		slot := jsonbKeyHashString(k) & 31
+		for {
+			entry := ks.inlineHash[slot]
+			if entry == 0 {
+				return false
+			}
+			e := ks.inlineKeys[entry-1]
+			if len(k) == int(e.len) && string(ks.inlineBuf[e.off:e.off+e.len]) == k {
+				return true
+			}
+			slot = (slot + 1) & 31
+		}
+	}
 	for i := range ks.inlineLen {
 		e := ks.inlineKeys[i]
 		if len(k) == int(e.len) && string(ks.inlineBuf[e.off:e.off+e.len]) == k {
@@ -386,6 +482,20 @@ func (ks *jsonbKeySet) hasBytes(b []byte) bool {
 	}
 	if ks.useSet {
 		return ks.set.Has(b)
+	}
+	if ks.inlineLen >= 5 {
+		slot := jsonbKeyHash(b) & 31
+		for {
+			entry := ks.inlineHash[slot]
+			if entry == 0 {
+				return false
+			}
+			e := ks.inlineKeys[entry-1]
+			if len(b) == int(e.len) && string(ks.inlineBuf[e.off:e.off+e.len]) == byteview.String(b) {
+				return true
+			}
+			slot = (slot + 1) & 31
+		}
 	}
 	for i := range ks.inlineLen {
 		e := ks.inlineKeys[i]

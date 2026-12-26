@@ -1,6 +1,7 @@
 package query
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -8,6 +9,8 @@ import (
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
+
+var errJSONStop = errors.New("json stop")
 
 func (r *statementScalar) evalJSONNonStrictFunc(
 	name string,
@@ -72,6 +75,7 @@ func (r *statementScalar) evalJSONNonStrictFunc(
 				}
 			}
 			var need int64 = 2
+			var dupMask uint64
 			wroteCount := false
 			for i := 0; i < nPairs; i++ {
 				dup := false
@@ -82,6 +86,9 @@ func (r *statementScalar) evalJSONNonStrictFunc(
 					}
 				}
 				if dup {
+					if i < 64 {
+						dupMask |= uint64(1) << uint(i)
+					}
 					continue
 				}
 				if wroteCount {
@@ -100,11 +107,15 @@ func (r *statementScalar) evalJSONNonStrictFunc(
 			*arena = append(*arena, '{')
 			wrote := false
 			for i := 0; i < nPairs; i++ {
-				dup := false
-				for j := i + 1; j < nPairs; j++ {
-					if keys[j] == keys[i] {
-						dup = true
-						break
+				var dup bool
+				if i < 64 {
+					dup = dupMask&(uint64(1)<<uint(i)) != 0
+				} else {
+					for j := i + 1; j < nPairs; j++ {
+						if keys[j] == keys[i] {
+							dup = true
+							break
+						}
 					}
 				}
 				if dup {
@@ -251,9 +262,10 @@ func (r *statementScalar) evalJSONFunc(
 					if i == idx {
 						next = v
 						found = true
+						return errJSONStop
 					}
 					return nil
-				}); err != nil || !found {
+				}); (err != nil && !errors.Is(err, errJSONStop)) || !found {
 					return nullScalarValue(), nil
 				}
 				cur = next

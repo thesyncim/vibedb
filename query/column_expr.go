@@ -642,8 +642,34 @@ func (e *colExpr) evalLines(rows int, x *colVec) *colVec {
 }
 
 func (e *colExpr) foldOne(dictIdx int, s []byte, upper bool, grew *bool) colString {
-	needsFold := false
-	for _, c := range s {
+	var orAll, mask uint64
+	i := 0
+	if upper {
+		for ; i+8 <= len(s); i += 8 {
+			w := binary.LittleEndian.Uint64(s[i:])
+			orAll |= w
+			mask |= (w + 0x1f1f1f1f1f1f1f1f) ^ (w + 0x0505050505050505)
+		}
+	} else {
+		for ; i+8 <= len(s); i += 8 {
+			w := binary.LittleEndian.Uint64(s[i:])
+			orAll |= w
+			mask |= (w + 0x3f3f3f3f3f3f3f3f) ^ (w + 0x2525252525252525)
+		}
+	}
+	if orAll&0x8080808080808080 != 0 {
+		text := byteview.String(s)
+		var folded string
+		if upper {
+			folded = strings.ToUpper(text)
+		} else {
+			folded = strings.ToLower(text)
+		}
+		return colString{text: byteview.Bytes(folded)}
+	}
+	needsFold := mask&0x8080808080808080 != 0
+	for ; i < len(s); i++ {
+		c := s[i]
 		if c >= utf8.RuneSelf {
 			text := byteview.String(s)
 			var folded string
@@ -676,19 +702,32 @@ func (e *colExpr) foldOne(dictIdx int, s []byte, upper bool, grew *bool) colStri
 	}
 	e.foldBuf = e.foldBuf[:end]
 	dst := e.foldBuf[start:end:end]
+	j := 0
 	if upper {
-		for i, c := range s {
+		for ; j+8 <= len(s); j += 8 {
+			w := binary.LittleEndian.Uint64(s[j:])
+			m := ((w + 0x1f1f1f1f1f1f1f1f) ^ (w + 0x0505050505050505)) & 0x8080808080808080
+			binary.LittleEndian.PutUint64(dst[j:], w&^(m>>2))
+		}
+		for ; j < len(s); j++ {
+			c := s[j]
 			if c >= 'a' && c <= 'z' {
 				c -= 'a' - 'A'
 			}
-			dst[i] = c
+			dst[j] = c
 		}
 	} else {
-		for i, c := range s {
+		for ; j+8 <= len(s); j += 8 {
+			w := binary.LittleEndian.Uint64(s[j:])
+			m := ((w + 0x3f3f3f3f3f3f3f3f) ^ (w + 0x2525252525252525)) & 0x8080808080808080
+			binary.LittleEndian.PutUint64(dst[j:], w|(m>>2))
+		}
+		for ; j < len(s); j++ {
+			c := s[j]
 			if c >= 'A' && c <= 'Z' {
 				c += 'a' - 'A'
 			}
-			dst[i] = c
+			dst[j] = c
 		}
 	}
 	e.foldRefs = append(e.foldRefs, colFoldRef{
