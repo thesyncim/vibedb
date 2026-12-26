@@ -1,10 +1,69 @@
 package durable
 
 import (
+	"bytes"
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
+
+func matchAbsentKeyCache(
+	storeID [16]byte,
+	primaryRoot storeio.PageRef,
+	preds []storeio.LeafPredicate,
+	absentStore *[16]byte,
+	absentRoot *storeio.PageRef,
+	absentCount *int,
+	absentLen *[8]uint8,
+	absentKeys *[8][64]byte,
+) bool {
+	if *absentStore != storeID || *absentRoot != primaryRoot {
+		*absentStore = storeID
+		*absentRoot = primaryRoot
+		*absentCount = 0
+		return false
+	}
+	n := *absentCount
+	if n == 0 {
+		return false
+	}
+	for i := range preds {
+		p := &preds[i]
+		if p.Negate || !p.Op.RequiresPresence() || len(p.Key) == 0 || len(p.Key) > 64 {
+			continue
+		}
+		for j := range n {
+			if int(absentLen[j]) == len(p.Key) && bytes.Equal(absentKeys[j][:absentLen[j]], p.Key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func recordAbsentKeyCache(
+	preds, orPreds []storeio.LeafPredicate,
+	absentCount *int,
+	absentLen *[8]uint8,
+	absentKeys *[8][64]byte,
+) {
+	if len(preds) != 1 || len(orPreds) != 0 ||
+		preds[0].Negate || !preds[0].Op.RequiresPresence() ||
+		len(preds[0].Key) == 0 || len(preds[0].Key) > 64 ||
+		*absentCount >= len(*absentKeys) {
+		return
+	}
+	k := preds[0].Key
+	for j := range *absentCount {
+		if int(absentLen[j]) == len(k) && bytes.Equal(absentKeys[j][:absentLen[j]], k) {
+			return
+		}
+	}
+	slot := *absentCount
+	absentLen[slot] = uint8(len(k))
+	copy(absentKeys[slot][:len(k)], k)
+	*absentCount++
+}
 
 // ErrLateMatUnsupported is returned when a later leaf in a multi-leaf scan
 // cannot be served by ExecuteLateMat after earlier leaves already delivered
@@ -118,22 +177,8 @@ func (s *Snapshot) ExecuteLateMat(
 	}
 	// Fast exact skip when a required AND-key was already proven absent from
 	// every leaf of this exact immutable (StoreID, PrimaryRoot) generation.
-	if sc.absentStore != root.StoreID || sc.absentRoot != root.PrimaryRoot {
-		sc.absentStore = root.StoreID
-		sc.absentRoot = root.PrimaryRoot
-		sc.absentCount = 0
-	} else if sc.absentCount > 0 {
-		for i := range query.Preds {
-			p := &query.Preds[i]
-			if p.Negate || !p.Op.RequiresPresence() || len(p.Key) == 0 || len(p.Key) > 64 {
-				continue
-			}
-			for j := range sc.absentCount {
-				if int(sc.absentLen[j]) == len(p.Key) && string(sc.absentKeys[j][:sc.absentLen[j]]) == string(p.Key) {
-					return DurableLateMatResult{Handled: true}, nil
-				}
-			}
-		}
+	if matchAbsentKeyCache(root.StoreID, root.PrimaryRoot, query.Preds, &sc.absentStore, &sc.absentRoot, &sc.absentCount, &sc.absentLen, &sc.absentKeys) {
+		return DurableLateMatResult{Handled: true}, nil
 	}
 	leafBounds := storeio.CommonPrimaryLeafBounds{
 		FileEnd:           s.state.fileEnd,
@@ -154,34 +199,17 @@ func (s *Snapshot) ExecuteLateMat(
 	}()
 
 	var res DurableLateMatResult
+	leafQuery := *query
 	rem := limit
 	for {
 		_, view, ok := cursor.CurrentUnifiedLeaf()
 		if !ok {
-			if limit < 0 && res.Leaves > 0 && res.SkippedLeaves == res.Leaves &&
-				len(query.Preds) == 1 && len(query.OrPreds) == 0 &&
-				!query.Preds[0].Negate && query.Preds[0].Op.RequiresPresence() &&
-				len(query.Preds[0].Key) > 0 && len(query.Preds[0].Key) <= 64 &&
-				sc.absentCount < len(sc.absentKeys) {
-				k := query.Preds[0].Key
-				dup := false
-				for j := range sc.absentCount {
-					if int(sc.absentLen[j]) == len(k) && string(sc.absentKeys[j][:sc.absentLen[j]]) == string(k) {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					slot := sc.absentCount
-					sc.absentLen[slot] = uint8(len(k))
-					copy(sc.absentKeys[slot][:len(k)], k)
-					sc.absentCount++
-				}
+			if limit < 0 && res.Leaves > 0 && res.SkippedLeaves == res.Leaves {
+				recordAbsentKeyCache(query.Preds, query.OrPreds, &sc.absentCount, &sc.absentLen, &sc.absentKeys)
 			}
 			res.Handled = true
 			return res, nil
 		}
-		leafQuery := *query
 		if limit > 0 {
 			leafQuery.Limit = rem
 		} else {
@@ -296,22 +324,8 @@ func (s *Snapshot) executeLateMatAggSerial(
 	}
 	root := &s.state.root
 	// Exact proven-absent key fast skip for immutable clean generations.
-	if sc.absentStore != root.StoreID || sc.absentRoot != root.PrimaryRoot {
-		sc.absentStore = root.StoreID
-		sc.absentRoot = root.PrimaryRoot
-		sc.absentCount = 0
-	} else if sc.absentCount > 0 {
-		for i := range preds {
-			p := &preds[i]
-			if p.Negate || !p.Op.RequiresPresence() || len(p.Key) == 0 || len(p.Key) > 64 {
-				continue
-			}
-			for j := range sc.absentCount {
-				if int(sc.absentLen[j]) == len(p.Key) && string(sc.absentKeys[j][:sc.absentLen[j]]) == string(p.Key) {
-					return DurableLateMatResult{Handled: true}, nil
-				}
-			}
-		}
+	if matchAbsentKeyCache(root.StoreID, root.PrimaryRoot, preds, &sc.absentStore, &sc.absentRoot, &sc.absentCount, &sc.absentLen, &sc.absentKeys) {
+		return DurableLateMatResult{Handled: true}, nil
 	}
 
 	leafBounds := storeio.CommonPrimaryLeafBounds{
@@ -339,25 +353,8 @@ func (s *Snapshot) executeLateMatAggSerial(
 	for {
 		_, view, ok := cursor.CurrentUnifiedLeaf()
 		if !ok {
-			if res.Leaves > 0 && res.SkippedLeaves == res.Leaves &&
-				len(preds) == 1 && len(orPreds) == 0 &&
-				!preds[0].Negate && preds[0].Op.RequiresPresence() &&
-				len(preds[0].Key) > 0 && len(preds[0].Key) <= 64 &&
-				sc.absentCount < len(sc.absentKeys) {
-				k := preds[0].Key
-				dup := false
-				for j := range sc.absentCount {
-					if int(sc.absentLen[j]) == len(k) && string(sc.absentKeys[j][:sc.absentLen[j]]) == string(k) {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					slot := sc.absentCount
-					sc.absentLen[slot] = uint8(len(k))
-					copy(sc.absentKeys[slot][:len(k)], k)
-					sc.absentCount++
-				}
+			if res.Leaves > 0 && res.SkippedLeaves == res.Leaves {
+				recordAbsentKeyCache(preds, orPreds, &sc.absentCount, &sc.absentLen, &sc.absentKeys)
 			}
 			res.Handled = true
 			return res, nil
@@ -404,6 +401,9 @@ type DurableGroupByScratch struct {
 	absentCount int
 	absentLen   [8]uint8
 	absentKeys  [8][64]byte
+	// Reusable parallel merge output buffers matching GroupBy.Finalize lifetime.
+	merged  []storeio.LeafGroupRow
+	keySlab []byte
 }
 
 // Close releases retained snapshot/cursor handles while keeping buffer capacities.
@@ -486,22 +486,8 @@ func (s *Snapshot) executeLateMatGroupBySerial(
 	}
 	gs.GroupBy.Reset(len(specs))
 	root := &s.state.root
-	if gs.absentStore != root.StoreID || gs.absentRoot != root.PrimaryRoot {
-		gs.absentStore = root.StoreID
-		gs.absentRoot = root.PrimaryRoot
-		gs.absentCount = 0
-	} else if gs.absentCount > 0 {
-		for i := range preds {
-			p := &preds[i]
-			if p.Negate || !p.Op.RequiresPresence() || len(p.Key) == 0 || len(p.Key) > 64 {
-				continue
-			}
-			for j := range gs.absentCount {
-				if int(gs.absentLen[j]) == len(p.Key) && string(gs.absentKeys[j][:gs.absentLen[j]]) == string(p.Key) {
-					return nil, DurableLateMatResult{Handled: true}, nil
-				}
-			}
-		}
+	if matchAbsentKeyCache(root.StoreID, root.PrimaryRoot, preds, &gs.absentStore, &gs.absentRoot, &gs.absentCount, &gs.absentLen, &gs.absentKeys) {
+		return nil, DurableLateMatResult{Handled: true}, nil
 	}
 
 	leafBounds := storeio.CommonPrimaryLeafBounds{
@@ -526,25 +512,8 @@ func (s *Snapshot) executeLateMatGroupBySerial(
 	for {
 		_, view, ok := cursor.CurrentUnifiedLeaf()
 		if !ok {
-			if res.Leaves > 0 && res.SkippedLeaves == res.Leaves &&
-				len(preds) == 1 && len(orPreds) == 0 &&
-				!preds[0].Negate && preds[0].Op.RequiresPresence() &&
-				len(preds[0].Key) > 0 && len(preds[0].Key) <= 64 &&
-				gs.absentCount < len(gs.absentKeys) {
-				k := preds[0].Key
-				dup := false
-				for j := range gs.absentCount {
-					if int(gs.absentLen[j]) == len(k) && string(gs.absentKeys[j][:gs.absentLen[j]]) == string(k) {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					slot := gs.absentCount
-					gs.absentLen[slot] = uint8(len(k))
-					copy(gs.absentKeys[slot][:len(k)], k)
-					gs.absentCount++
-				}
+			if res.Leaves > 0 && res.SkippedLeaves == res.Leaves {
+				recordAbsentKeyCache(preds, orPreds, &gs.absentCount, &gs.absentLen, &gs.absentKeys)
 			}
 			res.Handled = true
 			return gs.GroupBy.Finalize(), res, nil

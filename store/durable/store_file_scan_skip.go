@@ -52,9 +52,15 @@ func (s *Snapshot) RangeDataSkippingRawBuffer(
 	defer func() {
 		s.scanSpliceScratch = cursor.ReleaseSpliceScratch()
 	}()
-	scanBundle := acquireCompactPrimaryScanBundle()
-	defer releaseCompactPrimaryScanBundle(scanBundle)
-	decoder := &scanBundle.decoder
+	var (
+		scanBundle *compactPrimaryScanBundle
+		decoder    *storeio.CompactPrimaryScanDecoder
+	)
+	if !filter.alwaysFalse {
+		scanBundle = acquireCompactPrimaryScanBundle()
+		defer releaseCompactPrimaryScanBundle(scanBundle)
+		decoder = &scanBundle.decoder
+	}
 	for {
 		_, stripe, ok := cursor.CurrentUnifiedLeaf()
 		if !ok {

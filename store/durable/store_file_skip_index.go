@@ -210,6 +210,7 @@ func (s *Snapshot) CompileDataSkippingFilter(
 		if order > 0 || order == 0 &&
 			(!constraint.lowerInclusive || !constraint.upperInclusive) {
 			dst.alwaysFalse = true
+			break
 		}
 	}
 	return dst.count != 0, nil
@@ -322,25 +323,35 @@ func (f *DataSkippingFilter) appendTextConstraint(ordinal uint8, predicate DataS
 	if f.textCount >= len(f.textConstraints) {
 		return
 	}
-	pat := predicate.Pattern
-	if pat == "" {
-		raw := predicate.Value.Root().Raw().Bytes()
-		if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
-			inner := raw[1 : len(raw)-1]
-			if bytes.IndexByte(inner, '\\') < 0 {
-				pat = string(inner)
-			}
+	var patBytes []byte
+	if predicate.Pattern != "" {
+		if len(predicate.Pattern) > DataSkippingTextMaxPatternBytes {
+			return
 		}
+		f.ensureTextArena()
+		slot := f.textCount
+		start := slot * DataSkippingTextMaxPatternBytes
+		end := start + len(predicate.Pattern)
+		patBytes = f.textArena[start:end]
+		copy(patBytes, predicate.Pattern)
+	} else {
+		raw := predicate.Value.Root().Raw().Bytes()
+		if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+			return
+		}
+		inner := raw[1 : len(raw)-1]
+		if len(inner) == 0 || len(inner) > DataSkippingTextMaxPatternBytes || bytes.IndexByte(inner, '\\') >= 0 {
+			return
+		}
+		f.ensureTextArena()
+		slot := f.textCount
+		start := slot * DataSkippingTextMaxPatternBytes
+		end := start + len(inner)
+		patBytes = f.textArena[start:end]
+		copy(patBytes, inner)
 	}
-	if len(pat) == 0 || len(pat) > DataSkippingTextMaxPatternBytes {
-		return
-	}
-	f.ensureTextArena()
 	slot := f.textCount
-	start := slot * DataSkippingTextMaxPatternBytes
-	end := start + len(pat)
-	buf := f.textArena[start:end]
-	copy(buf, pat)
+	buf := patBytes
 
 	tc := &f.textConstraints[slot]
 	tc.ordinal = ordinal

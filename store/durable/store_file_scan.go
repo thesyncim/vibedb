@@ -1395,6 +1395,20 @@ func (s *Snapshot) rangePrimaryMasks(
 			bytes.Compare(s.maskGroups[groupAt+1].floor, lower) <= 0 {
 			continue
 		}
+		if group.selected[0]|group.selected[1]|group.selected[2]|group.selected[3] == 0 {
+			continue
+		}
+		leafLower, leafUpper, leafExclusive := lower, upper, lowerExclusive
+		if len(lower) != 0 && groupAt > 0 {
+			cmpFloor := bytes.Compare(group.floor, lower)
+			if cmpFloor > 0 || (cmpFloor == 0 && !lowerExclusive) {
+				leafLower, leafExclusive = nil, false
+			}
+		}
+		if len(upper) != 0 && groupAt+1 < len(s.maskGroups) &&
+			bytes.Compare(s.maskGroups[groupAt+1].floor, upper) <= 0 {
+			leafUpper = nil
+		}
 		var (
 			stripe  storeio.CompactPrimaryStripeView
 			header  storeio.PageHeader
@@ -1446,7 +1460,7 @@ func (s *Snapshot) rangePrimaryMasks(
 		if s.waitingLeaf(group.bucket) {
 			scratch, err = s.rangePrimaryOverlayMaskedLeaf(
 				header, payload, group.bucket, bounds, group.selected,
-				lower, upper, lowerExclusive, scratch, fn,
+				leafLower, leafUpper, leafExclusive, scratch, fn,
 			)
 		} else {
 			if lease.Page() != nil {
@@ -1460,7 +1474,7 @@ func (s *Snapshot) rangePrimaryMasks(
 			scratch, err = stripe.VisitSelectedPostingRows(
 				group.selected, scratch,
 				func(slot uint8, key, raw []byte, overflow bool) error {
-					if !rawKeyWithinBounds(key, lower, upper, lowerExclusive) {
+					if !rawKeyWithinBounds(key, leafLower, leafUpper, leafExclusive) {
 						return nil
 					}
 					quadrant := slot >> 6
@@ -1565,11 +1579,16 @@ func (s *Snapshot) rangePrimaryOverlayMaskedLeaf(
 		}
 		return nil
 	}
+	if fromLeaf[0]|fromLeaf[1]|fromLeaf[2]|fromLeaf[3] == 0 {
+		return scratch, waiting(nil)
+	}
 	scratch, err = stripe.VisitSelectedPostingRows(
 		fromLeaf, scratch,
 		func(slot uint8, key, value []byte, overflow bool) error {
-			if err := waiting(key); err != nil {
-				return err
+			if len(records) != 0 {
+				if err := waiting(key); err != nil {
+					return err
+				}
 			}
 			if !rawKeyWithinBounds(key, lower, upper, lowerExclusive) {
 				return nil

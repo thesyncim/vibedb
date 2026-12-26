@@ -192,11 +192,14 @@ func (idx *LeafZoneIndex) VisitPrunedColumnBlocks(
 			runRows += int(idx.rowCounts[end])
 			j++
 		}
-		var lower []byte
+		var lower, upper []byte
 		if start > 0 {
 			lower = idx.fence(start)
 		}
-		res, err := s.VisitColumnBlocks(f, lower, nil, false, runRows, chunk, nil, scratch, visit, row)
+		if end+1 < totalLeaves {
+			upper = idx.fence(end + 1)
+		}
+		res, err := s.VisitColumnBlocks(f, lower, upper, false, runRows, chunk, nil, scratch, visit, row)
 		agg.Rows += res.Rows
 		agg.Native += res.Native
 		if err != nil {
@@ -323,7 +326,13 @@ func BuildLeafZoneIndex(
 		return idx, nil
 	}
 
-	states := make([]zoneColState, len(cols))
+	var statesBuf [8]zoneColState
+	var states []zoneColState
+	if len(cols) <= len(statesBuf) {
+		states = statesBuf[:len(cols)]
+	} else {
+		states = make([]zoneColState, len(cols))
+	}
 	hasOpenLeaf := false
 	var lastBucket storeio.BucketID
 	curLeaf := -1

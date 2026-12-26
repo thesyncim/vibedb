@@ -258,6 +258,14 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 	}
 
 	root := &s.state.root
+	var preds, orPreds []storeio.LeafPredicate
+	if query != nil {
+		preds = query.Preds
+		orPreds = query.OrPreds
+	}
+	if matchAbsentKeyCache(root.StoreID, root.PrimaryRoot, preds, &sc.absentStore, &sc.absentRoot, &sc.absentCount, &sc.absentLen, &sc.absentKeys) {
+		return DurableLateMatResult{Handled: true}, nil
+	}
 	leafBounds := storeio.CommonPrimaryLeafBounds{
 		FileEnd:           s.state.fileEnd,
 		NextLogicalID:     root.NextLogicalID,
@@ -404,6 +412,9 @@ func (s *Snapshot) ExecuteLateMatAggWorkers(
 			}
 		}
 	}
+	if total.Leaves > 0 && total.SkippedLeaves == total.Leaves {
+		recordAbsentKeyCache(preds, orPreds, &sc.absentCount, &sc.absentLen, &sc.absentKeys)
+	}
 	total.Handled = true
 	return total, nil
 }
@@ -440,6 +451,14 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 	}
 
 	root := &s.state.root
+	var preds, orPreds []storeio.LeafPredicate
+	if query != nil {
+		preds = query.Preds
+		orPreds = query.OrPreds
+	}
+	if matchAbsentKeyCache(root.StoreID, root.PrimaryRoot, preds, &gs.absentStore, &gs.absentRoot, &gs.absentCount, &gs.absentLen, &gs.absentKeys) {
+		return nil, DurableLateMatResult{Handled: true}, nil
+	}
 	leafBounds := storeio.CommonPrimaryLeafBounds{
 		FileEnd:           s.state.fileEnd,
 		NextLogicalID:     root.NextLogicalID,
@@ -567,6 +586,7 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 	var total DurableLateMatResult
 	totalKeyBytes := 0
 	totalEst := 0
+	maxWorkerRows := 0
 	for wi := range workers {
 		st := states[wi]
 		if st.err != nil {
@@ -580,6 +600,9 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 		total.SkippedLeaves += st.res.SkippedLeaves
 		total.ShortCircuitLeaves += st.res.ShortCircuitLeaves
 		totalEst += len(st.rows)
+		if len(st.rows) > maxWorkerRows {
+			maxWorkerRows = len(st.rows)
+		}
 		for i := range st.rows {
 			if !st.rows[i].IsNull && !st.rows[i].IsIntKey {
 				totalKeyBytes += len(st.rows[i].KeyRaw)
@@ -588,9 +611,20 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 	}
 
 	// Pointer-free open-addressed hash table (noscan, zero Go maps) for merging
-	// small per-worker group summaries into one deterministic slice.
-	merged := make([]storeio.LeafGroupRow, 0, min(totalEst, 4096))
-	keySlab := make([]byte, 0, totalKeyBytes)
+	// small per-worker group summaries into gs's reusable output buffers.
+	initCap := min(max(maxWorkerRows, 16), 4096)
+	if cap(gs.merged) < initCap {
+		gs.merged = make([]storeio.LeafGroupRow, 0, initCap)
+	} else {
+		gs.merged = gs.merged[:0]
+	}
+	merged := gs.merged
+	if cap(gs.keySlab) < totalKeyBytes {
+		gs.keySlab = make([]byte, 0, totalKeyBytes)
+	} else {
+		gs.keySlab = gs.keySlab[:0]
+	}
+	keySlab := gs.keySlab
 	nullIdx := -1
 	ms := lateMatMergeSlotPool.Get().(*lateMatMergeSlots)
 	defer lateMatMergeSlotPool.Put(ms)
@@ -748,6 +782,11 @@ func (s *Snapshot) ExecuteLateMatGroupByWorkers(
 			return bytes.Compare(a.KeyRaw, b.KeyRaw)
 		}
 	})
+	gs.merged = merged
+	gs.keySlab = keySlab
+	if total.Leaves > 0 && total.SkippedLeaves == total.Leaves {
+		recordAbsentKeyCache(preds, orPreds, &gs.absentCount, &gs.absentLen, &gs.absentKeys)
+	}
 	total.Handled = true
 	return merged, total, nil
 }

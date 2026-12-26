@@ -61,17 +61,19 @@ func (c *Table) ProjectRangeFields(
 		return false
 	}
 	route, ok := router.Route(lower)
+	firstLeaf := true
 	for more := true; more; {
 		if !ok || route.Ref.Generation > generation {
 			return false
 		}
 		if limit, more, ok = c.projectRangeLeaf(
-			router, route, overlay, state, generation, lower, upper, limit, keys, s, visit,
+			router, route, overlay, state, generation, lower, upper, limit, keys, firstLeaf, s, visit,
 		); !ok {
 			return false
 		}
 		if more {
 			route, ok = router.RouteAtRank(route.Rank() + 1)
+			firstLeaf = false
 		}
 	}
 	return overlay == nil || overlay.folds.Load() == folds
@@ -82,7 +84,7 @@ func (c *Table) ProjectRangeFields(
 func (c *Table) projectRangeLeaf(
 	router *storeio.ResidentPrimaryRouter, route storeio.ResidentPrimaryRoute,
 	overlay *primaryUnifiedOverlay, state *fileStoreState, generation uint64,
-	lower, upper []byte, limit int, keys []string, s *FieldRangeScratch, visit FieldRangeVisitor,
+	lower, upper []byte, limit int, keys []string, firstLeaf bool, s *FieldRangeScratch, visit FieldRangeVisitor,
 ) (left int, more, ok bool) {
 	var err error
 	s.records, err = overlay.appendLatestBucketRecordsUnordered(s.records, route.Bucket, generation)
@@ -104,12 +106,56 @@ func (c *Table) projectRangeLeaf(
 	fence, more := router.UpperFence(route)
 	more = more && bytes.Compare(fence, upper) < 0
 
+	// On leaves after the first, every key exceeds the previous fence (> lower),
+	// so first is 0. When more is true, fence < upper bounds the whole leaf.
+	first := 0
+	if firstLeaf {
+		first = stripe.FirstRankFrom(lower)
+	}
+	last := stripe.Len()
+	if !more {
+		last = stripe.FirstRankFrom(upper)
+	}
+	if len(s.records) == 0 {
+		if first >= last {
+			return limit, more && limit != 0, true
+		}
+		if limit >= 0 && last-first > limit {
+			last = first + limit
+		}
+		n := last - first
+		if cap(s.ranks) < n {
+			s.ranks = make([]int, n)
+		} else {
+			s.ranks = s.ranks[:n]
+		}
+		for i := range s.ranks {
+			s.ranks[i] = first + i
+		}
+		s.block.KeepRaw = true
+		rows, projected, err := stripe.ExtractRowColumns(s.ranks, keys, &s.block)
+		if err != nil || !projected || rows != n {
+			return limit, false, false
+		}
+		if limit >= 0 {
+			limit -= rows
+		}
+		if !visit.VisitFieldBlock(&s.block, 0, rows) {
+			return limit, false, false
+		}
+		return limit, more && limit != 0, true
+	}
+
 	// The rows of the leaf in range, without those that a waiting record
 	// replaces or deletes.
-	first, last := stripe.FirstRankFrom(lower), stripe.FirstRankFrom(upper)
-	s.ranks = s.ranks[:0]
-	for rank := first; rank < last; rank++ {
-		s.ranks = append(s.ranks, rank)
+	n := max(last-first, 0)
+	if cap(s.ranks) < n {
+		s.ranks = make([]int, n)
+	} else {
+		s.ranks = s.ranks[:n]
+	}
+	for i := range s.ranks {
+		s.ranks[i] = first + i
 	}
 	puts, gone := s.records[:0], false
 	for _, index := range s.records {
@@ -134,14 +180,17 @@ func (c *Table) projectRangeLeaf(
 		s.ranks = kept
 	}
 	if len(puts) > 1 {
-		n, err := overlay.sortLatestBucketRecordsSlice(puts)
+		np, err := overlay.sortLatestBucketRecordsSlice(puts)
 		if err != nil {
 			return limit, false, false
 		}
-		puts = puts[:n]
+		puts = puts[:np]
 	}
 	if limit >= 0 && len(s.ranks) > limit {
 		s.ranks = s.ranks[:limit]
+	}
+	if len(s.ranks) == 0 && len(puts) == 0 {
+		return limit, more && limit != 0, true
 	}
 	s.block.KeepRaw = true
 	rows, projected, err := stripe.ExtractRowColumns(s.ranks, keys, &s.block)
@@ -151,9 +200,11 @@ func (c *Table) projectRangeLeaf(
 	next := 0
 	for _, index := range puts {
 		at := next
-		if n := stripe.FirstRankFrom(overlay.recordKey(index)); n > first {
-			for at < rows && s.ranks[at] < n {
-				at++
+		if next < rows {
+			if pos := stripe.FirstRankFrom(overlay.recordKey(index)); pos > first {
+				for at < rows && s.ranks[at] < pos {
+					at++
+				}
 			}
 		}
 		if limit >= 0 {
