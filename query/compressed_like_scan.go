@@ -30,7 +30,7 @@ func (c *CompiledFSSTLike) scan(col *CDEFSSTColumn, idx *CompressedLikeBlockInde
 	if (idx != nil && idx.rowCount != rows) || (len(col.Nulls) != 0 && len(col.Nulls) < (rows+63)/64) {
 		return 0, ErrCDEInvalidInput
 	}
-	if rows > 0 && (col.Offsets[0] != 0 || int(col.Offsets[len(col.Offsets)-1]) != len(col.Data)) {
+	if rows > 0 && (col.Offsets[0] != 0 || uint64(col.Offsets[len(col.Offsets)-1]) != uint64(len(col.Data))) {
 		return 0, ErrCDEInvalidInput
 	}
 	if sc == nil {
@@ -52,6 +52,9 @@ func (c *CompiledFSSTLike) scan(col *CDEFSSTColumn, idx *CompressedLikeBlockInde
 		}
 		return count, nil
 	}
+	offsets := col.Offsets
+	data := col.Data
+	dataLen := uint64(len(data))
 	numBlocks := (rows + CompressedLikeBlockRows - 1) / CompressedLikeBlockRows
 	for b := range numBlocks {
 		canMatch, blockFold := c.blockCanMatch(idx, b)
@@ -65,11 +68,11 @@ func (c *CompiledFSSTLike) scan(col *CDEFSSTColumn, idx *CompressedLikeBlockInde
 			if col.isNull(r) {
 				continue
 			}
-			lo, hi := col.Offsets[r], col.Offsets[r+1]
-			if hi < lo || int(hi) > len(col.Data) {
+			lo, hi := offsets[r], offsets[r+1]
+			if hi < lo || uint64(hi) > dataLen {
 				return 0, ErrCDEInvalidInput
 			}
-			enc := col.Data[lo:hi]
+			enc := data[lo:hi]
 			var matched bool
 			var err error
 			if useFallback || (idx == nil && c.insensitive && c.needleHasKOrS && c.encHasNonASCII(enc)) {
@@ -195,6 +198,8 @@ func (c *CompiledFSSTLike) matchRowSuffix(col *CDEFSSTColumn, enc []byte) (bool,
 		return true, nil
 	}
 	pos := len(needle)
+	ins := c.insensitive
+	symCount := col.SymCount
 	for p := len(enc) - 1; p >= 0; {
 		prev255 := 0
 		for q := p - 1; q >= 0 && enc[q] == cdeFSSTEscapeCode; q-- {
@@ -202,7 +207,7 @@ func (c *CompiledFSSTLike) matchRowSuffix(col *CDEFSSTColumn, enc []byte) (bool,
 		}
 		if prev255&1 == 1 {
 			b := enc[p]
-			if c.insensitive {
+			if ins {
 				b = foldASCII(b)
 			}
 			if b != needle[pos-1] {
@@ -212,27 +217,39 @@ func (c *CompiledFSSTLike) matchRowSuffix(col *CDEFSSTColumn, enc []byte) (bool,
 				return true, nil
 			}
 			p -= 2
-			continue
-		}
-		code := enc[p]
-		if code == cdeFSSTEscapeCode || uint16(code) >= col.SymCount {
-			return false, ErrCDEInvalidInput
-		}
-		sl := int(col.SymLen[code])
-		sb := col.SymBytes[code][:sl]
-		for i := sl - 1; i >= 0; i-- {
-			b := sb[i]
-			if c.insensitive {
-				b = foldASCII(b)
+			prev255--
+		} else {
+			code := enc[p]
+			if code == cdeFSSTEscapeCode || uint16(code) >= symCount {
+				return false, ErrCDEInvalidInput
 			}
-			if b != needle[pos-1] {
+			sl := int(col.SymLen[code])
+			sb := col.SymBytes[code][:sl]
+			for i := sl - 1; i >= 0; i-- {
+				b := sb[i]
+				if ins {
+					b = foldASCII(b)
+				}
+				if b != needle[pos-1] {
+					return false, nil
+				}
+				if pos--; pos == 0 {
+					return true, nil
+				}
+			}
+			p--
+		}
+		// Match any remaining paired escape bytes (literal 0xFF) in O(pairs)
+		// instead of rescanning the escape run quadratically.
+		for pairs := prev255 >> 1; pairs > 0; pairs-- {
+			if needle[pos-1] != cdeFSSTEscapeCode {
 				return false, nil
 			}
 			if pos--; pos == 0 {
 				return true, nil
 			}
+			p -= 2
 		}
-		p--
 	}
 	return false, nil
 }

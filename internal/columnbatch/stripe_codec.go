@@ -2534,50 +2534,84 @@ func unpackFORInt64(dst []int64, packed []byte, base int64, bw int) {
 		}
 		return
 	case 1:
-		fullBytes := n >> 3
-		if fullBytes > 0 {
-			_ = packed[fullBytes-1]
-			for bi := 0; bi < fullBytes; bi++ {
-				b := uint64(packed[bi])
-				j := bi << 3
-				d := dst[j : j+8 : j+8]
-				d[0] = int64(baseU + (b & 1))
-				d[1] = int64(baseU + ((b >> 1) & 1))
-				d[2] = int64(baseU + ((b >> 2) & 1))
-				d[3] = int64(baseU + ((b >> 3) & 1))
-				d[4] = int64(baseU + ((b >> 4) & 1))
-				d[5] = int64(baseU + ((b >> 5) & 1))
-				d[6] = int64(baseU + ((b >> 6) & 1))
-				d[7] = int64(baseU + ((b >> 7) & 1))
+		i := 0
+		if n >= 32 {
+			groups := n >> 5
+			_ = packed[groups*4-1]
+			_ = dst[groups*32-1]
+			for g := 0; g < groups; g++ {
+				w := uint64(binary.LittleEndian.Uint32(packed[g*4 : g*4+4]))
+				d := dst[g*32 : g*32+32 : g*32+32]
+				for k := range 8 {
+					s := k * 4
+					b := w >> uint(s)
+					d[s] = int64(baseU + (b & 1))
+					d[s+1] = int64(baseU + ((b >> 1) & 1))
+					d[s+2] = int64(baseU + ((b >> 2) & 1))
+					d[s+3] = int64(baseU + ((b >> 3) & 1))
+				}
 			}
+			i = groups << 5
 		}
-		if rem := n & 7; rem != 0 {
-			b := uint64(packed[fullBytes])
-			j := fullBytes << 3
+		for ; i+8 <= n; i += 8 {
+			b := uint64(packed[i>>3])
+			d := dst[i : i+8 : i+8]
+			d[0] = int64(baseU + (b & 1))
+			d[1] = int64(baseU + ((b >> 1) & 1))
+			d[2] = int64(baseU + ((b >> 2) & 1))
+			d[3] = int64(baseU + ((b >> 3) & 1))
+			d[4] = int64(baseU + ((b >> 4) & 1))
+			d[5] = int64(baseU + ((b >> 5) & 1))
+			d[6] = int64(baseU + ((b >> 6) & 1))
+			d[7] = int64(baseU + ((b >> 7) & 1))
+		}
+		if rem := n - i; rem != 0 {
+			b := uint64(packed[i>>3])
 			for k := 0; k < rem; k++ {
-				dst[j+k] = int64(baseU + ((b >> uint(k)) & 1))
+				dst[i+k] = int64(baseU + ((b >> uint(k)) & 1))
 			}
 		}
 		return
 	case 2:
-		fullBytes := n >> 2
-		if fullBytes > 0 {
-			_ = packed[fullBytes-1]
-			for bi := 0; bi < fullBytes; bi++ {
-				b := uint64(packed[bi])
-				j := bi << 2
-				d := dst[j : j+4 : j+4]
-				d[0] = int64(baseU + (b & 3))
-				d[1] = int64(baseU + ((b >> 2) & 3))
-				d[2] = int64(baseU + ((b >> 4) & 3))
-				d[3] = int64(baseU + ((b >> 6) & 3))
+		i := 0
+		if n >= 16 {
+			groups := n >> 4
+			_ = packed[groups*4-1]
+			_ = dst[groups*16-1]
+			for g := 0; g < groups; g++ {
+				w := uint64(binary.LittleEndian.Uint32(packed[g*4 : g*4+4]))
+				d := dst[g*16 : g*16+16 : g*16+16]
+				d[0] = int64(baseU + (w & 3))
+				d[1] = int64(baseU + ((w >> 2) & 3))
+				d[2] = int64(baseU + ((w >> 4) & 3))
+				d[3] = int64(baseU + ((w >> 6) & 3))
+				d[4] = int64(baseU + ((w >> 8) & 3))
+				d[5] = int64(baseU + ((w >> 10) & 3))
+				d[6] = int64(baseU + ((w >> 12) & 3))
+				d[7] = int64(baseU + ((w >> 14) & 3))
+				d[8] = int64(baseU + ((w >> 16) & 3))
+				d[9] = int64(baseU + ((w >> 18) & 3))
+				d[10] = int64(baseU + ((w >> 20) & 3))
+				d[11] = int64(baseU + ((w >> 22) & 3))
+				d[12] = int64(baseU + ((w >> 24) & 3))
+				d[13] = int64(baseU + ((w >> 26) & 3))
+				d[14] = int64(baseU + ((w >> 28) & 3))
+				d[15] = int64(baseU + (w >> 30))
 			}
+			i = groups << 4
 		}
-		if rem := n & 3; rem != 0 {
-			b := uint64(packed[fullBytes])
-			j := fullBytes << 2
+		for ; i+4 <= n; i += 4 {
+			b := uint64(packed[i>>2])
+			d := dst[i : i+4 : i+4]
+			d[0] = int64(baseU + (b & 3))
+			d[1] = int64(baseU + ((b >> 2) & 3))
+			d[2] = int64(baseU + ((b >> 4) & 3))
+			d[3] = int64(baseU + ((b >> 6) & 3))
+		}
+		if rem := n - i; rem != 0 {
+			b := uint64(packed[i>>2])
 			for k := 0; k < rem; k++ {
-				dst[j+k] = int64(baseU + ((b >> uint(k*2)) & 3))
+				dst[i+k] = int64(baseU + ((b >> uint(k*2)) & 3))
 			}
 		}
 		return
@@ -3025,24 +3059,45 @@ func unpackUint32(dst []uint32, packed []byte, bw int) {
 		}
 		return
 	case 2:
-		fullBytes := n >> 2
-		if fullBytes > 0 {
-			_ = packed[fullBytes-1]
-			for bi := 0; bi < fullBytes; bi++ {
-				b := uint32(packed[bi])
-				j := bi << 2
-				d := dst[j : j+4 : j+4]
-				d[0] = b & 3
-				d[1] = (b >> 2) & 3
-				d[2] = (b >> 4) & 3
-				d[3] = (b >> 6) & 3
+		i := 0
+		if n >= 16 {
+			groups := n >> 4
+			_ = packed[groups*4-1]
+			_ = dst[groups*16-1]
+			for g := 0; g < groups; g++ {
+				w := binary.LittleEndian.Uint32(packed[g*4 : g*4+4])
+				d := dst[g*16 : g*16+16 : g*16+16]
+				d[0] = w & 3
+				d[1] = (w >> 2) & 3
+				d[2] = (w >> 4) & 3
+				d[3] = (w >> 6) & 3
+				d[4] = (w >> 8) & 3
+				d[5] = (w >> 10) & 3
+				d[6] = (w >> 12) & 3
+				d[7] = (w >> 14) & 3
+				d[8] = (w >> 16) & 3
+				d[9] = (w >> 18) & 3
+				d[10] = (w >> 20) & 3
+				d[11] = (w >> 22) & 3
+				d[12] = (w >> 24) & 3
+				d[13] = (w >> 26) & 3
+				d[14] = (w >> 28) & 3
+				d[15] = w >> 30
 			}
+			i = groups << 4
 		}
-		if rem := n & 3; rem != 0 {
-			b := uint32(packed[fullBytes])
-			j := fullBytes << 2
+		for ; i+4 <= n; i += 4 {
+			b := uint32(packed[i>>2])
+			d := dst[i : i+4 : i+4]
+			d[0] = b & 3
+			d[1] = (b >> 2) & 3
+			d[2] = (b >> 4) & 3
+			d[3] = (b >> 6) & 3
+		}
+		if rem := n - i; rem != 0 {
+			b := uint32(packed[i>>2])
 			for k := 0; k < rem; k++ {
-				dst[j+k] = (b >> uint(k*2)) & 3
+				dst[i+k] = (b >> uint(k*2)) & 3
 			}
 		}
 		return

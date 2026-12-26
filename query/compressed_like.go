@@ -131,11 +131,12 @@ func BuildCompressedLikeBlockIndex(col *CDEFSSTColumn) (*CompressedLikeBlockInde
 		return nil, ErrCDEInvalidInput
 	}
 	if len(col.Offsets) > 0 {
-		if col.Offsets[0] != 0 || int(col.Offsets[len(col.Offsets)-1]) != len(col.Data) {
+		last := col.Offsets[len(col.Offsets)-1]
+		if col.Offsets[0] != 0 || uint64(last) != uint64(len(col.Data)) {
 			return nil, ErrCDEInvalidInput
 		}
 		for i := 1; i < len(col.Offsets); i++ {
-			if col.Offsets[i] < col.Offsets[i-1] || uint64(col.Offsets[i]) > uint64(len(col.Data)) {
+			if col.Offsets[i] < col.Offsets[i-1] {
 				return nil, ErrCDEInvalidInput
 			}
 		}

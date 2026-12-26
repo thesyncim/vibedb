@@ -456,7 +456,7 @@ func EvalLocalColumnBlockDictFilterSum(
 					c2 += h2
 					c3 += h3
 				}
-				if orCodes < cardU && (mag>>48) == 0 && (uint64(s^(s>>63))>>62) == 0 {
+				if orCodes < cardU && (mag>>48) == 0 && (uint64(s^(s>>63))>>61) == 0 {
 					chunkSum := s0 + s1 + s2 + s3
 					next := s + chunkSum
 					if ((s ^ next) & (chunkSum ^ next)) < 0 {
