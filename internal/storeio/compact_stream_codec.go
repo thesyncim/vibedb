@@ -1713,16 +1713,25 @@ func readCompactUvarint(src []byte) (uint64, int, bool) {
 	if len(src) == 0 {
 		return 0, 0, false
 	}
-	if b := src[0]; b < 0x80 {
-		return uint64(b), 1, true
+	b0 := src[0]
+	if b0 < 0x80 {
+		return uint64(b0), 1, true
 	}
-	var value uint64
-	for i := 0; i < min(len(src), 10); i++ {
+	if len(src) < 2 {
+		return 0, 0, false
+	}
+	b1 := src[1]
+	value := uint64(b0&0x7f) | uint64(b1&0x7f)<<7
+	if b1 < 0x80 {
+		return value, 2, true
+	}
+	limit := min(len(src), 10)
+	for i := 2; i < limit; i++ {
 		b := src[i]
 		if i == 9 && b > 1 {
 			return 0, 0, false
 		}
-		value |= uint64(b&0x7f) << (7 * i)
+		value |= uint64(b&0x7f) << uint(7*i)
 		if b < 0x80 {
 			return value, i + 1, true
 		}
@@ -2526,12 +2535,43 @@ func (v compactStreamView) appendAlphabetValue(dst []byte, row int) ([]byte, boo
 // appendPrefixInteger appends the text of a stream of numbered names for one
 // of its numbers.
 func (v *compactStreamView) appendPrefixInteger(dst []byte, value int64) ([]byte, bool) {
-	start := len(dst)
 	if value < 0 {
 		return dst, false
 	}
 	prefix, _ := v.dictionaryEntry(0)
 	suffix, _ := v.dictionaryEntry(1)
+	if v.data[0]&1 != 0 {
+		width := int(v.data[1])
+		if width > 0 && width <= 20 {
+			start := len(dst)
+			total := len(prefix) + width + len(suffix)
+			if cap(dst)-start < total {
+				dst = slices.Grow(dst, total)
+			}
+			dst = dst[:start+total]
+			copy(dst[start:], prefix)
+			u := uint64(value)
+			floor := start + len(prefix)
+			pos := floor + width
+			for pos-floor >= 2 {
+				pair := u % 100
+				u /= 100
+				pos -= 2
+				dst[pos] = canonicalDecimalPairs[pair*2]
+				dst[pos+1] = canonicalDecimalPairs[pair*2+1]
+			}
+			if pos > floor {
+				dst[floor] = byte('0' + u%10)
+				u /= 10
+			}
+			if u != 0 {
+				return dst[:start], false
+			}
+			copy(dst[floor+width:], suffix)
+			return dst, true
+		}
+	}
+	start := len(dst)
 	dst = append(dst, prefix...)
 	digits := len(dst)
 	dst = strconv.AppendUint(dst, uint64(value), 10)

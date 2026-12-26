@@ -3013,9 +3013,10 @@ func (v IndexTermLeafView) reconstructKey(index int, dst []byte) ([]byte, bool) 
 	if restartLength > cap(dst) {
 		return dst, false
 	}
+	keys := v.encoded[int(v.keyAt):]
 	if index == restart {
 		dst = dst[:restartLength]
-		copy(dst, v.encoded[int(v.keyAt)+restartAt:int(v.keyAt)+restartAt+restartLength])
+		copy(dst, keys[restartAt:restartAt+restartLength])
 		return dst, true
 	}
 	record := v.descriptor(index)
@@ -3028,8 +3029,8 @@ func (v IndexTermLeafView) reconstructKey(index int, dst []byte) ([]byte, bool) 
 		return dst, false
 	}
 	dst = dst[:keyLength]
-	copy(dst[:shared], v.encoded[int(v.keyAt)+restartAt:int(v.keyAt)+restartAt+shared])
-	copy(dst[shared:], v.encoded[int(v.keyAt)+suffixAt:int(v.keyAt)+suffixAt+suffixLength])
+	copy(dst[:shared], keys[restartAt:restartAt+shared])
+	copy(dst[shared:], keys[suffixAt:suffixAt+suffixLength])
 	return dst, true
 }
 

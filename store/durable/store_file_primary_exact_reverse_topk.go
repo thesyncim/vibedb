@@ -21,6 +21,7 @@ type orderedTopKBucket struct {
 	bucket storeio.BucketID
 	mask   [4]uint64
 	first  int
+	head   int16
 }
 
 type orderedTopKCellSpan struct {
@@ -257,13 +258,29 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 		}
 		if at < len(resident.leaves) {
 			it := resident.leaves[at].view.Range(idxLower, idxUpper)
+			var validPrefixBuf [128]byte
+			var validPrefix []byte
 			for {
 				key, match, next := it.Next()
 				if !next {
 					break
 				}
-				if !checkOrderedTermKey(key, prefixLen, minArity, &orderKinds, &orderKindsSet) {
-					return false, nil
+				if prefixLen > 0 && len(validPrefix) > 0 &&
+					len(key) > len(validPrefix)+1 &&
+					len(key) <= storeio.IndexTermMaxKeyBytes &&
+					key[len(key)-1] == 0 &&
+					bytes.HasPrefix(key, validPrefix) {
+					if !checkOrderedTermKeyAt(key, len(validPrefix)-1, prefixLen, prefixLen, minArity, &orderKinds, &orderKindsSet) {
+						return false, nil
+					}
+				} else {
+					ok, prefixEnd := checkOrderedTermKeyPrefix(key, prefixLen, minArity, &orderKinds, &orderKindsSet)
+					if !ok {
+						return false, nil
+					}
+					if prefixLen > 0 && prefixEnd > 0 && 1+prefixEnd <= len(validPrefixBuf) {
+						validPrefix = append(validPrefixBuf[:0], key[:1+prefixEnd]...)
+					}
 				}
 				if merged {
 					for len(waiting) != 0 && bytes.Compare(waiting[0], key) < 0 {
@@ -470,6 +487,9 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 		// posting has multiple bits, fall back cleanly on the rare tie path.
 		// Few postings, so a linear scan beats AES map hashing.
 		buckets := sc.buckets[:0]
+		var nextLocal [256]int16
+		var lastBucket storeio.BucketID
+		lastBI := -1
 		for i := range n {
 			p := chunk[i]
 			if !merged && p.bits&^epoch.live.word(p.tileID) != 0 {
@@ -481,18 +501,29 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 			bucket := storeio.BucketID(p.tileID >> 2)
 			quadrant := p.tileID & 3
 			found := -1
-			for bi := range buckets {
-				if buckets[bi].bucket == bucket {
-					found = bi
-					break
+			if lastBI >= 0 && lastBucket == bucket {
+				found = lastBI
+			} else {
+				for bi := range buckets {
+					if buckets[bi].bucket == bucket {
+						found = bi
+						break
+					}
 				}
 			}
 			if found >= 0 {
 				buckets[found].mask[quadrant] |= p.bits
+				nextLocal[i] = buckets[found].head
+				buckets[found].head = int16(i)
+				lastBI = found
+				lastBucket = bucket
 			} else {
 				var m [4]uint64
 				m[quadrant] = p.bits
-				buckets = append(buckets, orderedTopKBucket{bucket: bucket, mask: m, first: i})
+				nextLocal[i] = -1
+				lastBI = len(buckets)
+				lastBucket = bucket
+				buckets = append(buckets, orderedTopKBucket{bucket: bucket, mask: m, first: i, head: int16(i)})
 			}
 		}
 		sc.buckets = buckets
@@ -509,8 +540,11 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 			sc.batchValid = sc.batchValid[:n]
 		}
 		clear(sc.batchValid)
-		sc.batchSpans = sc.batchSpans[:0]
-		sc.batchText = sc.batchText[:0]
+		singleBucket := len(buckets) == 1
+		if !singleBucket {
+			sc.batchSpans = sc.batchSpans[:0]
+			sc.batchText = sc.batchText[:0]
+		}
 		if hasKeyBounds {
 			sc.batchKeys = sc.batchKeys[:0]
 			if cap(sc.batchKeySt) < n {
@@ -526,14 +560,10 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 		var slotToLocal [256]int16
 		for bi := range buckets {
 			b := &buckets[bi]
-			// Mark only slots belonging to this bucket.
-			for i := b.first; i < n; i++ {
-				if storeio.BucketID(chunk[i].tileID>>2) != b.bucket {
-					continue
-				}
+			for i := b.head; i >= 0; i = nextLocal[i] {
 				q := chunk[i].tileID & 3
 				slotID := int(q<<6) | bits.TrailingZeros64(chunk[i].bits)
-				slotToLocal[slotID] = int16(i)
+				slotToLocal[slotID] = i
 			}
 			stripe, ok, aErr := acquireBucket(b.bucket)
 			if aErr != nil {
@@ -560,6 +590,24 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 			}
 			if !allProjected {
 				return false, false, nil
+			}
+			if singleBucket {
+				for ri := range nRows {
+					localIdx := int(slotToLocal[sc.maskProj.Slot(ri)])
+					sc.batchValid[localIdx] = true
+					if hasKeyBounds {
+						k := sc.maskProj.Key(ri)
+						st := uint32(len(sc.batchKeys))
+						sc.batchKeys = append(sc.batchKeys, k...)
+						sc.batchKeySt[localIdx] = st
+						sc.batchKeyEn[localIdx] = uint32(len(sc.batchKeys))
+					}
+					base := localIdx * numCols
+					for ci := range numCols {
+						sc.batchVals[base+ci] = sc.maskProj.Col(ci, ri)
+					}
+				}
+				continue
 			}
 			for ri := range nRows {
 				localIdx := int(slotToLocal[sc.maskProj.Slot(ri)])
@@ -597,14 +645,16 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 		}
 
 		// Resolve deferred string/raw spans once sc.batchText stops growing.
-		for i := range sc.batchSpans {
-			sp := sc.batchSpans[i]
-			raw := sc.batchText[sp.start:sp.end:sp.end]
-			if sp.isStr {
-				sc.batchVals[sp.idx].Raw = raw
-				sc.batchVals[sp.idx].Text = raw[1 : len(raw)-1]
-			} else {
-				sc.batchVals[sp.idx].Raw = raw
+		if !singleBucket {
+			for i := range sc.batchSpans {
+				sp := sc.batchSpans[i]
+				raw := sc.batchText[sp.start:sp.end:sp.end]
+				if sp.isStr {
+					sc.batchVals[sp.idx].Raw = raw
+					sc.batchVals[sp.idx].Text = raw[1 : len(raw)-1]
+				} else {
+					sc.batchVals[sp.idx].Raw = raw
+				}
 			}
 		}
 
@@ -705,15 +755,45 @@ func checkOrderedTermKey(
 	orderKinds *[store.MaxIndexColumns]orderedkey.Kind,
 	orderKindsSet *[store.MaxIndexColumns]bool,
 ) bool {
+	ok, _ := checkOrderedTermKeyPrefix(key, prefixLen, minArity, orderKinds, orderKindsSet)
+	return ok
+}
+
+func checkOrderedTermKeyPrefix(
+	key []byte,
+	prefixLen, minArity int,
+	orderKinds *[store.MaxIndexColumns]orderedkey.Kind,
+	orderKindsSet *[store.MaxIndexColumns]bool,
+) (bool, int) {
 	if len(key) < 3 || len(key) > storeio.IndexTermMaxKeyBytes || key[len(key)-1] != 0 {
-		return false
+		return false, 0
 	}
+	return checkOrderedTermKeyAtTracked(key, 0, 0, prefixLen, minArity, orderKinds, orderKindsSet)
+}
+
+func checkOrderedTermKeyAt(
+	key []byte,
+	startOffset, startCount int,
+	prefixLen, minArity int,
+	orderKinds *[store.MaxIndexColumns]orderedkey.Kind,
+	orderKindsSet *[store.MaxIndexColumns]bool,
+) bool {
+	ok, _ := checkOrderedTermKeyAtTracked(key, startOffset, startCount, prefixLen, minArity, orderKinds, orderKindsSet)
+	return ok
+}
+
+func checkOrderedTermKeyAtTracked(
+	key []byte,
+	offset, count int,
+	prefixLen, minArity int,
+	orderKinds *[store.MaxIndexColumns]orderedkey.Kind,
+	orderKindsSet *[store.MaxIndexColumns]bool,
+) (bool, int) {
 	body := key[1 : len(key)-1]
-	offset := 0
-	count := 0
+	prefixEnd := 0
 	for offset < len(body) {
 		if count == storeio.IndexTermMaxComponents {
-			return false
+			return false, 0
 		}
 		var kind orderedkey.Kind
 		var next int
@@ -727,9 +807,41 @@ func checkOrderedTermKey(
 			next = offset + 1
 		case 0x30: // tagNumber (ascending)
 			kind = orderedkey.KindNumber
+			if offset+3 < len(body) && body[offset+1] == 0x30 {
+				hdr := body[offset+2]
+				i := -1
+				if hdr == 0x80 {
+					i = offset + 3
+				} else if hdr == 0x81 {
+					if offset+4 >= len(body) || body[offset+3] == 0 {
+						return false, 0
+					}
+					i = offset + 4
+				}
+				if i >= 0 {
+					digitsStart := i
+					foundEnd := false
+					for i < len(body) {
+						b := body[i]
+						if b-1 >= 100 {
+							if b != 0 || i <= digitsStart || body[digitsStart] < 11 || body[i-1] < 2 {
+								return false, 0
+							}
+							next = i + 1
+							foundEnd = true
+							break
+						}
+						i++
+					}
+					if !foundEnd {
+						return false, 0
+					}
+					break
+				}
+			}
 			end, ok := orderedkey.AscendingNumberEnd(body, offset)
 			if !ok {
-				return false
+				return false, 0
 			}
 			next = end
 		case 0x40: // tagString (ascending): 0x00 0x00 terminates, 0x00 0xff escapes NUL
@@ -737,9 +849,12 @@ func checkOrderedTermKey(
 			i := offset + 1
 			for i < len(body) {
 				b := body[i]
-				if b == 0 {
+				if b-1 >= 0x7f {
+					if b != 0 {
+						return checkOrderedTermKeyFallback(key, prefixLen, minArity, orderKinds, orderKindsSet), 0
+					}
 					if i+1 >= len(body) {
-						return false
+						return false, 0
 					}
 					esc := body[i+1]
 					if esc == 0 {
@@ -750,37 +865,37 @@ func checkOrderedTermKey(
 						i += 2
 						continue
 					}
-					return false
-				}
-				if b >= 0x80 {
-					return checkOrderedTermKeyFallback(key, prefixLen, minArity, orderKinds, orderKindsSet)
+					return false, 0
 				}
 				i++
 			}
-			return false
+			return false, 0
 		strDone:
 			next = i
 		default:
-			return checkOrderedTermKeyFallback(key, prefixLen, minArity, orderKinds, orderKindsSet)
+			return checkOrderedTermKeyFallback(key, prefixLen, minArity, orderKinds, orderKindsSet), 0
 		}
 		if next <= offset || next > len(body) {
-			return false
+			return false, 0
 		}
 		if count >= prefixLen && count < minArity {
 			if kind == orderedkey.KindNull {
-				return false
+				return false, 0
 			}
 			if !orderKindsSet[count] {
 				orderKinds[count] = kind
 				orderKindsSet[count] = true
 			} else if orderKinds[count] != kind {
-				return false
+				return false, 0
 			}
 		}
 		offset = next
 		count++
+		if count == prefixLen {
+			prefixEnd = offset
+		}
 	}
-	return count >= minArity
+	return count >= minArity, prefixEnd
 }
 
 func checkOrderedTermKeyFallback(
