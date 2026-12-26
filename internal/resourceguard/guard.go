@@ -259,11 +259,7 @@ func (g *Guard) AdmitWriteClass(class WriteClass) error {
 		}
 	}
 	if g.diskGuard != nil {
-		if err := g.diskGuard.Admit(class); err != nil {
-			g.diskRejects.Add(1)
-			return err
-		}
-		return nil
+		return g.admitDiskGuardWrite(class)
 	}
 	return g.admitDiskFloor()
 }
@@ -273,17 +269,7 @@ func (g *Guard) admitDiskFloor() error {
 	if g.minFreeDiskBytes == 0 {
 		return nil
 	}
-	packed := g.packedState.Load()
-	if g.useCoarseClock {
-		if coarseNowMicros()-int64(packed>>packedTimeShift) >= g.sampleIntervalUS {
-			g.maybeRefreshCoarse()
-			packed = g.packedState.Load()
-		}
-	} else {
-		g.maybeRefreshExact()
-		packed = g.packedState.Load()
-	}
-	if packed&flagDiskTripped != 0 {
+	if g.loadPackedFresh()&flagDiskTripped != 0 {
 		g.diskRejects.Add(1)
 		return ErrDiskWatermarkExceeded
 	}

@@ -291,46 +291,15 @@ func (b *Block) recomputeZones() {
 			zm.AllNull = false
 			switch cs.Kind {
 			case ColInt64:
-				v := b.ints[c][r]
-				if !zm.Valid {
-					zm.MinI64, zm.MaxI64, zm.Valid = v, v, true
-				} else {
-					if v < zm.MinI64 {
-						zm.MinI64 = v
-					}
-					if v > zm.MaxI64 {
-						zm.MaxI64 = v
-					}
-				}
+				updateZoneI64(&zm, b.ints[c][r])
 			case ColFloat64:
-				v := b.floats[c][r]
-				if !math.IsNaN(v) {
-					if !zm.Valid {
-						zm.MinF64, zm.MaxF64, zm.Valid = v, v, true
-					} else {
-						if v < zm.MinF64 {
-							zm.MinF64 = v
-						}
-						if v > zm.MaxF64 {
-							zm.MaxF64 = v
-						}
-					}
-				}
+				updateZoneF64(&zm, b.floats[c][r])
 			case ColBool:
 				v := int64(0)
 				if b.bools[c][r] {
 					v = 1
 				}
-				if !zm.Valid {
-					zm.MinI64, zm.MaxI64, zm.Valid = v, v, true
-				} else {
-					if v < zm.MinI64 {
-						zm.MinI64 = v
-					}
-					if v > zm.MaxI64 {
-						zm.MaxI64 = v
-					}
-				}
+				updateZoneI64(&zm, v)
 			}
 		}
 		b.zones[c] = zm
