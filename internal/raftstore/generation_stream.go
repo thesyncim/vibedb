@@ -131,27 +131,28 @@ func validateGenerationRetainedBatch(batch *retainedEntryBatch, options normaliz
 	return nil
 }
 
-func validateGenerationReadyEntries(entries []*pb.Entry, options normalizedOptions) error {
-	if len(entries) > MaxReadyEntries || uint64(len(entries)) > options.maxEntries {
+func validateGenerationReadyBatch(batch *retainedEntryBatch, options normalizedOptions) error {
+	count := batch.len()
+	if count > MaxReadyEntries || uint64(count) > options.maxEntries {
 		return fmt.Errorf("%w: Ready entry count", ErrBounds)
 	}
 	var previousIndex uint64
 	var previousTerm uint64
 	var batchBytes int64
-	for ordinal, entry := range entries {
-		if entry == nil || entry.GetIndex() == 0 || entry.GetIndex() == math.MaxUint64 ||
-			entry.GetTerm() == 0 || entry.GetTerm() == math.MaxUint64 ||
-			len(entry.ProtoReflect().GetUnknown()) != 0 ||
-			entry.GetType() < pb.EntryNormal || entry.GetType() > pb.EntryConfChangeV2 ||
-			(ordinal != 0 && (entry.GetIndex() != previousIndex+1 ||
-				entry.GetTerm() < previousTerm)) ||
-			len(entry.GetData()) > raftmodel.MaxProposalBytes ||
-			batchBytes > int64(raftmodel.MaxUncommittedEntriesSize)-int64(len(entry.GetData())) {
+	for ordinal := range count {
+		entry := batch.entries[ordinal]
+		if entry.index == 0 || entry.index == math.MaxUint64 ||
+			entry.term == 0 || entry.term == math.MaxUint64 ||
+			entry.entryType < pb.EntryNormal || entry.entryType > pb.EntryConfChangeV2 ||
+			(ordinal != 0 && (entry.index != previousIndex+1 ||
+				entry.term < previousTerm)) ||
+			int64(entry.dataLen) > raftmodel.MaxProposalBytes ||
+			batchBytes > int64(raftmodel.MaxUncommittedEntriesSize)-int64(entry.dataLen) {
 			return fmt.Errorf("%w: malformed entry ordinal %d", ErrInvalid, ordinal)
 		}
-		previousIndex = entry.GetIndex()
-		previousTerm = entry.GetTerm()
-		batchBytes += int64(len(entry.GetData()))
+		previousIndex = entry.index
+		previousTerm = entry.term
+		batchBytes += int64(entry.dataLen)
 	}
 	return nil
 }
@@ -617,6 +618,9 @@ func (builder *GenerationBuilder) replaySourceIntoGeneration(
 	}()
 	previousDigest := header.headerDigest
 	var sourceHard *pb.HardState
+	var sourceHardTerm uint64
+	var sourceHardVote uint64
+	var sourceHardCommit uint64
 	var sourceFirst uint64
 	var sourceLast uint64
 	var sourceLastTerm uint64
@@ -693,6 +697,9 @@ func (builder *GenerationBuilder) replaySourceIntoGeneration(
 			header.snapshotBytes = snapshotBytes
 			image := bootstrapImage(bootstrap.Snapshot)
 			sourceHard = cloneHardState(image.hard)
+			sourceHardTerm = sourceHard.GetTerm()
+			sourceHardVote = sourceHard.GetVote()
+			sourceHardCommit = sourceHard.GetCommit()
 			sourceFirst = image.first
 			sourceLast = image.last
 			sourceLastTerm = image.baseTerm
@@ -779,6 +786,9 @@ func (builder *GenerationBuilder) replaySourceIntoGeneration(
 					ErrGenerationSource)
 			}
 			sourceHard = cloneHardState(seal.hard)
+			sourceHardTerm = sourceHard.GetTerm()
+			sourceHardVote = sourceHard.GetVote()
+			sourceHardCommit = sourceHard.GetCommit()
 			sourceGeneration = seal
 			sourceGenerationSeen = true
 
@@ -797,7 +807,7 @@ func (builder *GenerationBuilder) replaySourceIntoGeneration(
 				return nil, headerState{}, fmt.Errorf("%w: source Ready identity regression",
 					ErrGenerationSource)
 			}
-			payload, decodeErr := unmarshalReadyPayloadView(record.payload, builder.options)
+			payload, decodeErr := unmarshalReadyPayloadInto(&readyBatch, record.payload, builder.options)
 			if decodeErr != nil {
 				return nil, headerState{}, decodeErr
 			}
@@ -805,71 +815,59 @@ func (builder *GenerationBuilder) replaySourceIntoGeneration(
 				return nil, headerState{}, fmt.Errorf("%w: source Ready sync flag",
 					ErrGenerationSource)
 			}
-			if payload.hard != nil && len(payload.hard.ProtoReflect().GetUnknown()) != 0 {
-				return nil, headerState{}, fmt.Errorf("%w: source HardState unknown fields",
-					ErrGenerationSource)
-			}
-			if validateErr := validateGenerationReadyEntries(
-				payload.entries, builder.options,
+			if validateErr := validateGenerationReadyBatch(
+				&readyBatch, builder.options,
 			); validateErr != nil {
 				return nil, headerState{}, fmt.Errorf("%w: source Ready %d: %w",
 					ErrGenerationSource, sequence, validateErr)
 			}
 			nextLast := sourceLast
 			nextLastTerm := sourceLastTerm
-			if len(payload.entries) != 0 {
-				start := payload.entries[0].GetIndex()
+			if readyBatch.len() != 0 {
+				start := readyBatch.entries[0].index
 				if start < sourceFirst || start > sourceLast+1 {
 					return nil, headerState{}, fmt.Errorf(
 						"%w: source entries start %d outside [%d,%d]",
 						ErrGenerationSource, start, sourceFirst, sourceLast+1,
 					)
 				}
-				nextLast = payload.entries[len(payload.entries)-1].GetIndex()
-				nextLastTerm = payload.entries[len(payload.entries)-1].GetTerm()
-				if sourceHard.GetCommit() > nextLast {
+				nextLast = readyBatch.entries[readyBatch.len()-1].index
+				nextLastTerm = readyBatch.entries[readyBatch.len()-1].term
+				if sourceHardCommit > nextLast {
 					return nil, headerState{}, fmt.Errorf(
 						"%w: source Ready truncates committed index %d to %d",
-						ErrGenerationSource, sourceHard.GetCommit(), nextLast,
+						ErrGenerationSource, sourceHardCommit, nextLast,
 					)
 				}
-				readyBatch.reset()
-				for _, entry := range payload.entries {
-					if appendErr := readyBatch.appendRaw(entry.GetType(), entry.GetTerm(), entry.GetIndex(), entry.GetData()); appendErr != nil {
-						return nil, headerState{}, fmt.Errorf("%w: source Ready %d: %w",
-							ErrGenerationSource, sequence, appendErr)
-					}
-				}
 				if projectErr := scratch.projectBatch(
-					&readyBatch, sourceHard.GetCommit(),
+					&readyBatch, sourceHardCommit,
 				); projectErr != nil {
 					return nil, headerState{}, fmt.Errorf("%w: source Ready %d: %w",
 						ErrGenerationSource, sequence, projectErr)
 				}
 			}
-			nextHard := sourceHard
-			if !isEmptyHardState(payload.hard) {
-				candidate := payload.hard
-				if candidate.GetTerm() == math.MaxUint64 ||
-					candidate.GetTerm() < sourceHard.GetTerm() ||
-					candidate.GetCommit() < sourceHard.GetCommit() ||
-					(candidate.GetTerm() == sourceHard.GetTerm() &&
-						sourceHard.GetVote() != 0 && candidate.GetVote() != sourceHard.GetVote()) ||
-					candidate.GetCommit() < sourceFirst-1 || candidate.GetCommit() > nextLast ||
-					(candidate.GetTerm() == 0 && candidate.GetVote() != 0) ||
-					(candidate.GetVote() != 0 && raft.IsLocalMsgTarget(candidate.GetVote())) {
+			nextTerm, nextVote, nextCommit := sourceHardTerm, sourceHardVote, sourceHardCommit
+			if payload.hardPresent && (payload.term != 0 || payload.vote != 0 || payload.commit != 0) {
+				if payload.term == math.MaxUint64 ||
+					payload.term < sourceHardTerm ||
+					payload.commit < sourceHardCommit ||
+					(payload.term == sourceHardTerm &&
+						sourceHardVote != 0 && payload.vote != sourceHardVote) ||
+					payload.commit < sourceFirst-1 || payload.commit > nextLast ||
+					(payload.term == 0 && payload.vote != 0) ||
+					(payload.vote != 0 && raft.IsLocalMsgTarget(payload.vote)) {
 					return nil, headerState{}, fmt.Errorf(
 						"%w: source HardState regression", ErrGenerationSource,
 					)
 				}
-				nextHard = candidate
+				nextTerm, nextVote, nextCommit = payload.term, payload.vote, payload.commit
 			}
-			if nextHard.GetTerm() < nextLastTerm || nextHard.GetCommit() > nextLast {
+			if nextTerm < nextLastTerm || nextCommit > nextLast {
 				return nil, headerState{}, fmt.Errorf(
 					"%w: source HardState does not cover durable log", ErrGenerationSource,
 				)
 			}
-			sourceHard = nextHard
+			sourceHardTerm, sourceHardVote, sourceHardCommit = nextTerm, nextVote, nextCommit
 			sourceLast = nextLast
 			sourceLastTerm = nextLastTerm
 			lastReady = retryKey{
@@ -883,6 +881,9 @@ func (builder *GenerationBuilder) replaySourceIntoGeneration(
 		}
 		previousDigest = record.digest
 		offset = end
+	}
+	if sourceHard != nil {
+		sourceHard = newHardState(sourceHardTerm, sourceHardVote, sourceHardCommit)
 	}
 	if sourceHard != nil && (sourceHard.GetTerm() != builder.current.hard.GetTerm() ||
 		sourceHard.GetVote() != builder.current.hard.GetVote() ||

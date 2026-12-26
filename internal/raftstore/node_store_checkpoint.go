@@ -13,6 +13,8 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
+var nodeCheckpointMagic = [8]byte{'V', 'D', 'B', 'C', 'K', 'P', 0, 0}
+
 func checkpointAAD(logID [16]byte, group, index, term uint64, id [16]byte) [56]byte {
 	var aad [56]byte
 	copy(aad[:16], logID[:])
@@ -50,7 +52,7 @@ func (s *NodeStore) publishCheckpointPinnedKey(group uint64, snapshot *pb.Snapsh
 	nonce := s.cryptoWork.deriveObjectNonce("node-checkpoint", group, digest)
 	ciphertext := s.crypto.aead.Seal(nil, nonce[:], plain, aad[:])
 	var header [96]byte
-	copy(header[:8], []byte("VDBCKP\x00\x00"))
+	copy(header[:8], nodeCheckpointMagic[:])
 	binary.LittleEndian.PutUint16(header[8:10], 1)
 	binary.LittleEndian.PutUint64(header[16:24], group)
 	binary.LittleEndian.PutUint64(header[24:32], index)
@@ -320,7 +322,7 @@ func (s *NodeStore) loadCheckpointForMember(group, memberID uint64, cp seglog.Ch
 	if err != nil {
 		return nil, err
 	}
-	if len(data) < 96 || string(data[:8]) != "VDBCKP\x00\x00" || binary.LittleEndian.Uint16(data[8:10]) != 1 ||
+	if len(data) < 96 || !bytes.Equal(data[:8], nodeCheckpointMagic[:]) || binary.LittleEndian.Uint16(data[8:10]) != 1 ||
 		!allZero(data[10:16]) || binary.LittleEndian.Uint64(data[16:24]) != group ||
 		binary.LittleEndian.Uint64(data[24:32]) != cp.Index || binary.LittleEndian.Uint64(data[32:40]) != cp.Term ||
 		!allZero(data[88:96]) {

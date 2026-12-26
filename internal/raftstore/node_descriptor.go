@@ -6,6 +6,7 @@ import (
 	"hash/crc32"
 	"math"
 	"slices"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/raftstore/seglog"
@@ -81,12 +82,16 @@ func validNodeStoreBounds(bounds nodeStoreBounds) bool {
 		bounds.readerSlots <= math.MaxUint32 && bounds.maxGroups > 0 && bounds.maxGroups <= math.MaxUint32
 }
 
+func validNonEmptyUTF8NoNUL(s string, maxBytes int) bool {
+	return len(s) != 0 && len(s) <= maxBytes && utf8.ValidString(s) && strings.IndexByte(s, 0) < 0
+}
+
 func validateGroupDescriptor(descriptor GroupDescriptor, allowZeroKey bool) error {
 	if (!allowZeroKey && descriptor.LogKey == 0) || descriptor.LogKey >= nodeDescriptorGroup || descriptor.TopologyRecoveryEpoch == 0 ||
 		descriptor.AllocationGeneration == 0 || descriptor.MemberID == 0 || descriptor.GroupID == ([16]byte{}) ||
 		descriptor.ShardIncarnation == ([16]byte{}) || descriptor.StoreID == ([16]byte{}) ||
-		len(descriptor.Distribution) == 0 || len(descriptor.Distribution) > MaxIdentityComponentBytes || !utf8.ValidString(descriptor.Distribution) || bytes.IndexByte([]byte(descriptor.Distribution), 0) >= 0 ||
-		len(descriptor.Shard) == 0 || len(descriptor.Shard) > MaxIdentityComponentBytes || !utf8.ValidString(descriptor.Shard) || bytes.IndexByte([]byte(descriptor.Shard), 0) >= 0 {
+		!validNonEmptyUTF8NoNUL(descriptor.Distribution, MaxIdentityComponentBytes) ||
+		!validNonEmptyUTF8NoNUL(descriptor.Shard, MaxIdentityComponentBytes) {
 		return ErrInvalid
 	}
 	return nil

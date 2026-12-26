@@ -7,7 +7,6 @@ import (
 	"math/bits"
 	"os"
 	"slices"
-	"sort"
 
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -167,8 +166,23 @@ func (e *Engine) PersistWave(w Wave) error {
 	}
 	e.log.events = append(e.log.events, events...)
 	e.applySequence = sequence
+	var lastGroupID uint64
+	var lastGroup *engineGroup
+	batchIdx := 0
 	for _, event := range events {
-		if err = e.applyEvent(event, e.log.state.ActiveID, true); err != nil {
+		var g *engineGroup
+		if event.GroupID == lastGroupID {
+			g = lastGroup
+		} else if event.Kind != eventWave {
+			for batchIdx < len(w.Batches) && w.Batches[batchIdx].GroupID < event.GroupID {
+				batchIdx++
+			}
+			if batchIdx < len(w.Batches) && w.Batches[batchIdx].GroupID == event.GroupID {
+				g = batchGroupsPtr.at(e.groups, event.GroupID, batchIdx)
+			}
+			lastGroupID, lastGroup = event.GroupID, g
+		}
+		if err = e.applyEventWithGroup(event, g, e.log.state.ActiveID, true); err != nil {
 			return e.log.poison(err)
 		}
 	}
@@ -914,6 +928,10 @@ func sealWaveHeader(frame []byte, sequence uint64, id WaveID) {
 }
 
 func (e *Engine) applyEvent(event segmentEvent, segmentID uint64, prevalidated bool) error {
+	return e.applyEventWithGroup(event, nil, segmentID, prevalidated)
+}
+
+func (e *Engine) applyEventWithGroup(event segmentEvent, g *engineGroup, segmentID uint64, prevalidated bool) error {
 	if event.Kind == eventWave {
 		id := WaveID(event.Reference)
 		if previous, ok := e.waves[id]; ok && previous.digest != ([32]byte{}) && previous.digest != event.Digest {
@@ -929,10 +947,12 @@ func (e *Engine) applyEvent(event segmentEvent, segmentID uint64, prevalidated b
 		e.sequence = event.Index
 		return nil
 	}
-	g := e.groups[event.GroupID]
 	if g == nil {
-		g = &engineGroup{owner: e, id: event.GroupID}
-		e.groups[event.GroupID] = g
+		g = e.groups[event.GroupID]
+		if g == nil {
+			g = &engineGroup{owner: e, id: event.GroupID}
+			e.groups[event.GroupID] = g
+		}
 	}
 	switch event.Kind {
 	case eventWaveRef:
@@ -1147,7 +1167,7 @@ func (e *Engine) recordSealedSummary(groupID uint64, summary sealedRunSummary, s
 		return
 	}
 	if _, exists := e.sealedSummaries[groupID]; !exists {
-		at := sort.Search(len(e.sealedSummaryOrder), func(i int) bool { return e.sealedSummaryOrder[i] >= groupID })
+		at, _ := slices.BinarySearch(e.sealedSummaryOrder, groupID)
 		e.sealedSummaryOrder = append(e.sealedSummaryOrder, 0)
 		copy(e.sealedSummaryOrder[at+1:], e.sealedSummaryOrder[at:])
 		e.sealedSummaryOrder[at] = groupID

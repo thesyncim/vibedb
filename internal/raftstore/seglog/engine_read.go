@@ -127,15 +127,22 @@ func (e *Engine) acquireReaderLocked(segmentID uint64) (*segmentReader, ReadLeas
 	return reader, ReadLease{state: &readLeaseState{reader: reader, engine: e}}, true
 }
 
-func (e *Engine) acquireReaderRefLocked(segmentID uint64) (*segmentReader, bool) {
+func (e *Engine) findAcceptingReaderLocked(segmentID uint64) *segmentReader {
 	for _, reader := range e.readers {
-		if reader == nil || reader.id != segmentID || reader.file == nil || reader.state != segmentReaderAccepting {
-			continue
+		if reader != nil && reader.id == segmentID && reader.file != nil && reader.state == segmentReaderAccepting {
+			return reader
 		}
-		reader.leases.Add(1)
-		return reader, true
 	}
-	return nil, false
+	return nil
+}
+
+func (e *Engine) acquireReaderRefLocked(segmentID uint64) (*segmentReader, bool) {
+	reader := e.findAcceptingReaderLocked(segmentID)
+	if reader == nil {
+		return nil, false
+	}
+	reader.leases.Add(1)
+	return reader, true
 }
 
 func (e *Engine) detachReaderLocked(reader *segmentReader) error {
@@ -218,18 +225,16 @@ func (e *Engine) prepareAndAcquireReader(segmentID uint64, acquireLease bool) (*
 		e.metaMu.RUnlock()
 		return nil, false, errBoundsNoReaders
 	}
-	for _, reader := range e.readers {
-		if reader != nil && reader.id == segmentID && reader.file != nil && reader.state == segmentReaderAccepting {
-			if acquireLease {
-				reader.leases.Add(1)
-				e.readerMu.Unlock()
-				e.metaMu.RUnlock()
-				return reader, false, nil
-			}
+	if reader := e.findAcceptingReaderLocked(segmentID); reader != nil {
+		if acquireLease {
+			reader.leases.Add(1)
 			e.readerMu.Unlock()
 			e.metaMu.RUnlock()
-			return nil, false, nil
+			return reader, false, nil
 		}
+		e.readerMu.Unlock()
+		e.metaMu.RUnlock()
+		return nil, false, nil
 	}
 	hasUnleased := false
 	for _, candidate := range e.readers {
@@ -301,19 +306,17 @@ func (e *Engine) prepareAndAcquireReader(segmentID uint64, acquireLease bool) (*
 		_ = f.Close()
 		return nil, false, errBoundsNoReaders
 	}
-	for _, reader := range e.readers {
-		if reader != nil && reader.id == segmentID && reader.file != nil && reader.state == segmentReaderAccepting {
-			if acquireLease {
-				reader.leases.Add(1)
-			}
-			e.readerMu.Unlock()
-			e.metaMu.RUnlock()
-			_ = f.Close()
-			if acquireLease {
-				return reader, false, nil
-			}
-			return nil, false, nil
+	if reader := e.findAcceptingReaderLocked(segmentID); reader != nil {
+		if acquireLease {
+			reader.leases.Add(1)
 		}
+		e.readerMu.Unlock()
+		e.metaMu.RUnlock()
+		_ = f.Close()
+		if acquireLease {
+			return reader, false, nil
+		}
+		return nil, false, nil
 	}
 	slot := e.findUnleasedReaderSlotLocked()
 	if slot < 0 {
@@ -376,10 +379,8 @@ func (e *Engine) prepareSegmentRLocked(segmentID uint64) error {
 	if e.closing || len(e.readers) == 0 {
 		return errBoundsNoReaders
 	}
-	for _, reader := range e.readers {
-		if reader != nil && reader.id == segmentID && reader.file != nil && reader.state == segmentReaderAccepting {
-			return nil
-		}
+	if e.findAcceptingReaderLocked(segmentID) != nil {
+		return nil
 	}
 	slot := e.findUnleasedReaderSlotLocked()
 	if slot < 0 {

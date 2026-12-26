@@ -497,102 +497,177 @@ func unmarshalReadyPayloadView(data []byte, options normalizedOptions) (readyPay
 	return unmarshalReadyPayloadMode(data, options, nil)
 }
 
+type readyPayloadHeader struct {
+	entryCount  uint32
+	hardPresent bool
+	mustSync    bool
+	term        uint64
+	vote        uint64
+	commit      uint64
+}
+
+func decodeReadyPayloadHeader(reader *decoder, options normalizedOptions) (readyPayloadHeader, error) {
+	version, err := reader.u16()
+	if err != nil || version != codecVersion {
+		return readyPayloadHeader{}, fmt.Errorf("%w: Ready codec version", ErrCorrupt)
+	}
+	flags, err := reader.u16()
+	if err != nil || flags&^uint16(1) != 0 {
+		return readyPayloadHeader{}, fmt.Errorf("%w: Ready flags", ErrCorrupt)
+	}
+	entryCount, err := reader.u32()
+	if err != nil || entryCount > MaxReadyEntries || uint64(entryCount) > options.maxEntries {
+		return readyPayloadHeader{}, fmt.Errorf("%w: Ready entry count", ErrCorrupt)
+	}
+	hardPresent, err := reader.u8()
+	if err != nil || hardPresent > 1 {
+		return readyPayloadHeader{}, fmt.Errorf("%w: Ready HardState marker", ErrCorrupt)
+	}
+	reserved, err := reader.take(7)
+	if err != nil || !allZero(reserved) {
+		return readyPayloadHeader{}, fmt.Errorf("%w: Ready reserved bytes", ErrCorrupt)
+	}
+	term, err := reader.u64()
+	if err != nil {
+		return readyPayloadHeader{}, err
+	}
+	vote, err := reader.u64()
+	if err != nil {
+		return readyPayloadHeader{}, err
+	}
+	commit, err := reader.u64()
+	if err != nil {
+		return readyPayloadHeader{}, err
+	}
+	if hardPresent == 0 && (term != 0 || vote != 0 || commit != 0) {
+		return readyPayloadHeader{}, fmt.Errorf("%w: absent HardState has data", ErrCorrupt)
+	}
+	if uint64(entryCount) > uint64(len(reader.data)-reader.offset)/32 {
+		return readyPayloadHeader{}, fmt.Errorf("%w: impossible Ready entry geometry", ErrCorrupt)
+	}
+	return readyPayloadHeader{
+		entryCount:  entryCount,
+		hardPresent: hardPresent == 1,
+		mustSync:    flags&1 != 0,
+		term:        term,
+		vote:        vote,
+		commit:      commit,
+	}, nil
+}
+
+func decodeReadyEntry(reader *decoder, options normalizedOptions, totalData int64) (retainedEntry, int, error) {
+	entryType, decodeErr := reader.u32()
+	if decodeErr != nil {
+		return retainedEntry{}, 0, decodeErr
+	}
+	reservedType, decodeErr := reader.u32()
+	if decodeErr != nil || reservedType != 0 || entryType > uint32(pb.EntryConfChangeV2) {
+		return retainedEntry{}, 0, fmt.Errorf("%w: entry type", ErrCorrupt)
+	}
+	entryTerm, decodeErr := reader.u64()
+	if decodeErr != nil {
+		return retainedEntry{}, 0, decodeErr
+	}
+	entryIndex, decodeErr := reader.u64()
+	if decodeErr != nil {
+		return retainedEntry{}, 0, decodeErr
+	}
+	dataLength, decodeErr := reader.u32()
+	if decodeErr != nil || dataLength > raftmodel.MaxProposalBytes {
+		return retainedEntry{}, 0, fmt.Errorf("%w: entry bytes", ErrCorrupt)
+	}
+	reservedEntry, decodeErr := reader.u32()
+	if decodeErr != nil || reservedEntry != 0 {
+		return retainedEntry{}, 0, fmt.Errorf("%w: entry reserved", ErrCorrupt)
+	}
+	if totalData > options.maxLiveBytes-int64(dataLength) {
+		return retainedEntry{}, 0, fmt.Errorf("%w: recovered entry bytes", ErrBounds)
+	}
+	dataOff := reader.offset
+	if _, decodeErr = reader.take(int(dataLength)); decodeErr != nil {
+		return retainedEntry{}, 0, decodeErr
+	}
+	return retainedEntry{
+		entryType: pb.EntryType(entryType),
+		term:      entryTerm,
+		index:     entryIndex,
+		dataOff:   uint32(dataOff),
+		dataLen:   dataLength,
+	}, dataOff, nil
+}
+
+// unmarshalReadyPayloadInto decodes a Ready payload directly into dst without
+// allocating protobuf Entry or HardState objects. Entry payloads alias data
+// until dst is reset or data is reused.
+func unmarshalReadyPayloadInto(
+	dst *retainedEntryBatch,
+	data []byte,
+	options normalizedOptions,
+) (readyPayloadHeader, error) {
+	reader := decoder{data: data}
+	hdr, err := decodeReadyPayloadHeader(&reader, options)
+	if err != nil {
+		return readyPayloadHeader{}, err
+	}
+	dst.reset()
+	if hdr.entryCount != 0 {
+		dst.data = data
+		dst.borrowed = true
+		if cap(dst.entries) < int(hdr.entryCount) {
+			dst.entries = make([]retainedEntry, 0, int(hdr.entryCount))
+		}
+	}
+	var totalData int64
+	for range hdr.entryCount {
+		entry, _, decodeErr := decodeReadyEntry(&reader, options, totalData)
+		if decodeErr != nil {
+			return readyPayloadHeader{}, decodeErr
+		}
+		dst.entries = append(dst.entries, entry)
+		totalData += int64(entry.dataLen)
+	}
+	if err := reader.done(); err != nil {
+		return readyPayloadHeader{}, err
+	}
+	return hdr, nil
+}
+
 func unmarshalReadyPayloadMode(
 	data []byte,
 	options normalizedOptions,
 	owned *readyDecoder,
 ) (readyPayload, error) {
 	reader := decoder{data: data}
-	version, err := reader.u16()
-	if err != nil || version != codecVersion {
-		return readyPayload{}, fmt.Errorf("%w: Ready codec version", ErrCorrupt)
-	}
-	flags, err := reader.u16()
-	if err != nil || flags&^uint16(1) != 0 {
-		return readyPayload{}, fmt.Errorf("%w: Ready flags", ErrCorrupt)
-	}
-	entryCount, err := reader.u32()
-	if err != nil || entryCount > MaxReadyEntries || uint64(entryCount) > options.maxEntries {
-		return readyPayload{}, fmt.Errorf("%w: Ready entry count", ErrCorrupt)
-	}
-	hardPresent, err := reader.u8()
-	if err != nil || hardPresent > 1 {
-		return readyPayload{}, fmt.Errorf("%w: Ready HardState marker", ErrCorrupt)
-	}
-	reserved, err := reader.take(7)
-	if err != nil || !allZero(reserved) {
-		return readyPayload{}, fmt.Errorf("%w: Ready reserved bytes", ErrCorrupt)
-	}
-	term, err := reader.u64()
+	hdr, err := decodeReadyPayloadHeader(&reader, options)
 	if err != nil {
 		return readyPayload{}, err
 	}
-	vote, err := reader.u64()
-	if err != nil {
-		return readyPayload{}, err
-	}
-	commit, err := reader.u64()
-	if err != nil {
-		return readyPayload{}, err
-	}
-	if uint64(entryCount) > uint64(len(data)-reader.offset)/32 {
-		return readyPayload{}, fmt.Errorf("%w: impossible Ready entry geometry", ErrCorrupt)
-	}
-	result := readyPayload{mustSync: flags&1 != 0, owned: owned != nil}
-	if owned != nil && cap(owned.entries) >= int(entryCount) {
+	result := readyPayload{mustSync: hdr.mustSync, owned: owned != nil}
+	if owned != nil && cap(owned.entries) >= int(hdr.entryCount) {
 		clear(owned.entries)
-		result.entries = owned.entries[:entryCount]
+		result.entries = owned.entries[:hdr.entryCount]
 	} else {
-		result.entries = make([]*pb.Entry, int(entryCount))
+		result.entries = make([]*pb.Entry, int(hdr.entryCount))
 	}
 	if owned != nil {
 		owned.entries = result.entries
 	}
-	if hardPresent == 1 {
-		result.hard = newHardState(term, vote, commit)
-	} else if term != 0 || vote != 0 || commit != 0 {
-		return readyPayload{}, fmt.Errorf("%w: absent HardState has data", ErrCorrupt)
+	if hdr.hardPresent {
+		result.hard = newHardState(hdr.term, hdr.vote, hdr.commit)
 	}
 	var totalData int64
 	for position := range result.entries {
-		entryType, decodeErr := reader.u32()
+		entry, dataOff, decodeErr := decodeReadyEntry(&reader, options, totalData)
 		if decodeErr != nil {
 			return readyPayload{}, decodeErr
 		}
-		reservedType, decodeErr := reader.u32()
-		if decodeErr != nil || reservedType != 0 || entryType > uint32(pb.EntryConfChangeV2) {
-			return readyPayload{}, fmt.Errorf("%w: entry type", ErrCorrupt)
-		}
-		entryTerm, decodeErr := reader.u64()
-		if decodeErr != nil {
-			return readyPayload{}, decodeErr
-		}
-		entryIndex, decodeErr := reader.u64()
-		if decodeErr != nil {
-			return readyPayload{}, decodeErr
-		}
-		dataLength, decodeErr := reader.u32()
-		if decodeErr != nil || dataLength > raftmodel.MaxProposalBytes {
-			return readyPayload{}, fmt.Errorf("%w: entry bytes", ErrCorrupt)
-		}
-		reservedEntry, decodeErr := reader.u32()
-		if decodeErr != nil || reservedEntry != 0 {
-			return readyPayload{}, fmt.Errorf("%w: entry reserved", ErrCorrupt)
-		}
-		if totalData > options.maxLiveBytes-int64(dataLength) {
-			return readyPayload{}, fmt.Errorf("%w: recovered entry bytes", ErrBounds)
-		}
-		payload, decodeErr := reader.take(int(dataLength))
-		if decodeErr != nil {
-			return readyPayload{}, decodeErr
-		}
-		typeValue := pb.EntryType(entryType)
+		payload := data[dataOff : dataOff+int(entry.dataLen)]
 		entryData := payload
 		if owned != nil {
 			entryData = append([]byte(nil), payload...)
 		}
-		result.entries[position] = newEntrySlab(entryTerm, entryIndex, typeValue, entryData)
-		totalData += int64(dataLength)
+		result.entries[position] = newEntrySlab(entry.term, entry.index, entry.entryType, entryData)
+		totalData += int64(entry.dataLen)
 	}
 	if err := reader.done(); err != nil {
 		return readyPayload{}, err

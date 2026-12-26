@@ -1,6 +1,7 @@
 package seglog
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
@@ -207,7 +208,7 @@ func marshalMetadataSlotMAC(dst []byte, slot metadataSlot, mac hash.Hash, sum *[
 }
 
 func unmarshalMetadataSlot(src []byte, key [32]byte) (metadataSlot, error) {
-	if len(src) != metadataSlotBytes || key == ([32]byte{}) || string(src[:8]) != string(metadataMagic[:]) || binary.LittleEndian.Uint16(src[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(src[10:12]) != metadataSlotBytes || binary.LittleEndian.Uint32(src[metadataSlotCRCOffset:]) != crc32.Checksum(src[:metadataSlotCRCOffset], crcTable) {
+	if len(src) != metadataSlotBytes || key == ([32]byte{}) || !bytes.Equal(src[:8], metadataMagic[:]) || binary.LittleEndian.Uint16(src[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(src[10:12]) != metadataSlotBytes || binary.LittleEndian.Uint32(src[metadataSlotCRCOffset:]) != crc32.Checksum(src[:metadataSlotCRCOffset], crcTable) {
 		return metadataSlot{}, ErrCorrupt
 	}
 	mac := hmac.New(sha256.New, key[:])
@@ -508,7 +509,7 @@ func validateCatalogRecord(record catalogRecord) error {
 }
 
 func unmarshalCatalogRecord(src []byte, key [32]byte) (catalogRecord, [32]byte, error) {
-	if len(src) != catalogRecordBytes || key == ([32]byte{}) || string(src[:8]) != string(catalogMagic[:]) || binary.LittleEndian.Uint16(src[8:10]) != canonicalFormatMarker || src[11] != 0 || binary.LittleEndian.Uint32(src[catalogCRCOffset:]) != crc32.Checksum(src[:catalogCRCOffset], crcTable) {
+	if len(src) != catalogRecordBytes || key == ([32]byte{}) || !bytes.Equal(src[:8], catalogMagic[:]) || binary.LittleEndian.Uint16(src[8:10]) != canonicalFormatMarker || src[11] != 0 || binary.LittleEndian.Uint32(src[catalogCRCOffset:]) != crc32.Checksum(src[:catalogCRCOffset], crcTable) {
 		return catalogRecord{}, [32]byte{}, ErrCorrupt
 	}
 	mac := hmac.New(sha256.New, key[:])

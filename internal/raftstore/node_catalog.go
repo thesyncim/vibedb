@@ -109,24 +109,12 @@ func writeCatalogPart(file *os.File, part []byte, mac io.Writer) error {
 		if written == 0 {
 			return io.ErrShortWrite
 		}
-		if _, err = mac.Write(part[:written]); err != nil {
-			return err
+		if mac != nil {
+			if _, err = mac.Write(part[:written]); err != nil {
+				return err
+			}
 		}
 		part = part[written:]
-	}
-	return nil
-}
-
-func writeCatalogTrailer(file *os.File, trailer []byte) error {
-	for len(trailer) != 0 {
-		written, err := file.Write(trailer)
-		if err != nil {
-			return err
-		}
-		if written == 0 {
-			return io.ErrShortWrite
-		}
-		trailer = trailer[written:]
 	}
 	return nil
 }
@@ -234,11 +222,12 @@ func (s *NodeStore) CheckpointDescriptorCatalog() error {
 			return err
 		}
 	}
-	trailer := mac.Sum(nil)
+	var trailerBuf [descriptorCatalogTrailerBytes]byte
+	trailer := mac.Sum(trailerBuf[:0])
 	if len(trailer) != descriptorCatalogTrailerBytes {
 		return ErrCorrupt
 	}
-	if err = writeCatalogTrailer(file, trailer); err != nil {
+	if err = writeCatalogPart(file, trailer, nil); err != nil {
 		return err
 	}
 	if hook != nil {
@@ -589,7 +578,8 @@ func (s *NodeStore) readDescriptorCatalog(checkpoint seglog.Checkpoint, limit in
 	if n, readErr := file.Read(extra[:]); n != 0 || readErr != io.EOF {
 		return nil, ErrCorrupt
 	}
-	if !hmac.Equal(trailer[:], mac.Sum(nil)) {
+	var wantTrailer [descriptorCatalogTrailerBytes]byte
+	if !hmac.Equal(trailer[:], mac.Sum(wantTrailer[:0])) {
 		return nil, ErrCorrupt
 	}
 	return descriptors, nil

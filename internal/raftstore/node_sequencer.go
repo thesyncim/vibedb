@@ -97,7 +97,9 @@ func (s *Submission) Prepare(ready NodeReady) error {
 	if state := s.state.Load(); state == submissionQueued || state == submissionWaiting {
 		return ErrSubmissionPending
 	}
-	clear(s.readySeries[:])
+	if s.seriesCount != 0 {
+		clear(s.readySeries[:])
+	}
 	s.Ready, s.seriesGroup, s.seriesCount = ready, 0, 0
 	s.err, s.kind, s.count, s.catalog, s.snapshot = nil, submissionReady, 0, descriptorCatalogCandidate{}, nil
 	s.ticket.Store(0)
@@ -106,7 +108,9 @@ func (s *Submission) Prepare(ready NodeReady) error {
 }
 
 func (s *Submission) invalidatePrepare() {
-	clear(s.readySeries[:])
+	if s.seriesCount != 0 {
+		clear(s.readySeries[:])
+	}
 	s.Ready, s.seriesGroup, s.seriesCount = NodeReady{}, 0, 0
 	s.err, s.kind, s.count, s.registerIncarnation, s.catalog, s.snapshot = nil, 0, 0, 0, descriptorCatalogCandidate{}, nil
 	s.ticket.Store(0)
@@ -124,7 +128,9 @@ func (s *Submission) prepareControl(kind submissionKind, count int) error {
 		s.invalidatePrepare()
 		return ErrInvalid
 	}
-	clear(s.readySeries[:])
+	if s.seriesCount != 0 {
+		clear(s.readySeries[:])
+	}
 	s.Ready, s.seriesGroup, s.seriesCount = NodeReady{}, 0, 0
 	s.err, s.kind, s.count, s.registerIncarnation, s.catalog, s.snapshot = nil, kind, uint8(count), 0, descriptorCatalogCandidate{}, nil
 	s.ticket.Store(0)

@@ -525,16 +525,26 @@ func validSectorChecksum(data []byte) bool {
 }
 
 func allZero(data []byte) bool {
-	var words uint64
 	i := 0
+	for ; i+32 <= len(data); i += 32 {
+		if (binary.LittleEndian.Uint64(data[i:]) |
+			binary.LittleEndian.Uint64(data[i+8:]) |
+			binary.LittleEndian.Uint64(data[i+16:]) |
+			binary.LittleEndian.Uint64(data[i+24:])) != 0 {
+			return false
+		}
+	}
 	for ; i+8 <= len(data); i += 8 {
-		words |= binary.LittleEndian.Uint64(data[i:])
+		if binary.LittleEndian.Uint64(data[i:]) != 0 {
+			return false
+		}
 	}
-	var tail byte
 	for ; i < len(data); i++ {
-		tail |= data[i]
+		if data[i] != 0 {
+			return false
+		}
 	}
-	return words == 0 && tail == 0
+	return true
 }
 
 func currentTagContext(slot int, fileID [16]byte) []byte {

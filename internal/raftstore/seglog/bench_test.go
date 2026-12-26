@@ -307,6 +307,7 @@ func BenchmarkCarryCheckpointRetirements(b *testing.B) {
 func BenchmarkSealedDirectory16(b *testing.B) {
 	runs := makeBenchSealedRuns(16)
 	dst := make([]byte, 0, 4096)
+	dec := make([]sealedGroupRun, 0, 16)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
@@ -321,7 +322,7 @@ func BenchmarkSealedDirectory16(b *testing.B) {
 			RetryBytes:     retryBytes,
 			RetryCount:     retryCount,
 		}
-		if _, err := decodeSealedDirectory(enc, hdr); err != nil {
+		if dec, err = decodeSealedDirectoryInto(enc, hdr, dec[:0]); err != nil {
 			b.Fatal(err)
 		}
 	}
