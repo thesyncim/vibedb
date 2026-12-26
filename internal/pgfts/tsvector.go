@@ -85,205 +85,233 @@ func ToTSVectorBytesInto(dst *TSVector, cfg Config, text []byte) *TSVector {
 }
 
 func scanTSVectorString(dst *TSVector, cfg Config, text string) {
-	var wordBuf [128]byte
-	var overflow []byte
-	wLen := 0
+	rawArena := dst.rawArena
+	rawToks := dst.rawToks
 	var pos uint32
 	isEN := cfg == ConfigEnglish
-
-	flush := func() {
-		var w []byte
-		if overflow != nil {
-			w = overflow
-		} else {
-			if wLen == 0 {
-				return
-			}
-			w = wordBuf[:wLen]
-		}
-		pos++
-		if isEN {
-			if IsEnglishStopword(w) {
-				wLen = 0
-				overflow = nil
-				return
-			}
-			w = stemEnglishInPlace(w)
-		}
-		off := uint32(len(dst.rawArena))
-		dst.rawArena = append(dst.rawArena, w...)
-		p := pos
-		if p > uint32(MaxPosition) {
-			p = uint32(MaxPosition)
-		}
-		dst.rawToks = append(dst.rawToks, rawLexPos{
-			off:    off,
-			length: uint32(len(w)),
-			pos:    MakePosEntry(uint16(p), WeightD),
-		})
-		wLen = 0
-		overflow = nil
-	}
-
 	tab := &scanTab
+	wordStart := len(rawArena)
+
 	for i, n := 0, len(text); i < n; {
 		c := text[i]
 		if c < utf8.RuneSelf {
-			if b := tab[c]; b != 0 {
-				if overflow == nil && wLen < len(wordBuf) {
-					wordBuf[wLen] = b
-					wLen++
-				} else {
-					if overflow == nil {
-						overflow = append(make([]byte, 0, 256), wordBuf[:wLen]...)
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+				runStart := i
+				i++
+				for i < n {
+					ch := text[i]
+					if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' {
+						i++
+						continue
 					}
-					overflow = append(overflow, b)
+					break
 				}
-			} else {
-				flush()
+				rawArena = append(rawArena, text[runStart:i]...)
+				continue
+			}
+			if b := tab[c]; b != 0 {
+				rawArena = append(rawArena, b)
+				i++
+				continue
 			}
 			i++
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(text[i:])
-		i += size
-		if isCombiningMark(r) {
-			continue
-		}
-		if f := foldRune(r); f != 0 {
-			if overflow == nil && wLen < len(wordBuf) {
-				wordBuf[wLen] = f
-				wLen++
-			} else {
-				if overflow == nil {
-					overflow = append(make([]byte, 0, 256), wordBuf[:wLen]...)
-				}
-				overflow = append(overflow, f)
-			}
-			continue
-		}
-		if r == utf8.RuneError && size <= 1 {
-			flush()
-			continue
-		}
-		l := unicode.ToLower(r)
-		if !unicode.IsLetter(l) && !unicode.IsDigit(l) {
-			flush()
-			continue
-		}
-		var enc [utf8.UTFMax]byte
-		en := utf8.EncodeRune(enc[:], l)
-		if overflow == nil && wLen+en <= len(wordBuf) {
-			wLen += copy(wordBuf[wLen:], enc[:en])
 		} else {
-			if overflow == nil {
-				overflow = append(make([]byte, 0, 256), wordBuf[:wLen]...)
+			r, size := utf8.DecodeRuneInString(text[i:])
+			i += size
+			if isCombiningMark(r) {
+				continue
 			}
-			overflow = append(overflow, enc[:en]...)
+			if f := foldRune(r); f != 0 {
+				rawArena = append(rawArena, f)
+				continue
+			}
+			if !(r == utf8.RuneError && size <= 1) {
+				l := unicode.ToLower(r)
+				if unicode.IsLetter(l) || unicode.IsDigit(l) {
+					var enc [utf8.UTFMax]byte
+					en := utf8.EncodeRune(enc[:], l)
+					rawArena = append(rawArena, enc[:en]...)
+					continue
+				}
+			}
+		}
+		if len(rawArena) > wordStart {
+			pos++
+			wLen := len(rawArena) - wordStart
+			if isEN {
+				w := rawArena[wordStart:]
+				if IsEnglishStopword(w) {
+					rawArena = rawArena[:wordStart]
+					continue
+				}
+				w = stemEnglishInPlace(w)
+				wLen = len(w)
+				if wLen <= cap(rawArena)-wordStart {
+					rawArena = rawArena[:wordStart+wLen]
+				} else {
+					rawArena = append(rawArena[:wordStart], w...)
+				}
+			}
+			p := pos
+			if p > uint32(MaxPosition) {
+				p = uint32(MaxPosition)
+			}
+			rawToks = append(rawToks, rawLexPos{
+				off:    uint32(wordStart),
+				length: uint32(wLen),
+				pos:    MakePosEntry(uint16(p), WeightD),
+			})
+			wordStart = len(rawArena)
 		}
 	}
-	flush()
+	if len(rawArena) > wordStart {
+		pos++
+		wLen := len(rawArena) - wordStart
+		keep := true
+		if isEN {
+			w := rawArena[wordStart:]
+			if IsEnglishStopword(w) {
+				rawArena = rawArena[:wordStart]
+				keep = false
+			} else {
+				w = stemEnglishInPlace(w)
+				wLen = len(w)
+				if wLen <= cap(rawArena)-wordStart {
+					rawArena = rawArena[:wordStart+wLen]
+				} else {
+					rawArena = append(rawArena[:wordStart], w...)
+				}
+			}
+		}
+		if keep {
+			p := pos
+			if p > uint32(MaxPosition) {
+				p = uint32(MaxPosition)
+			}
+			rawToks = append(rawToks, rawLexPos{
+				off:    uint32(wordStart),
+				length: uint32(wLen),
+				pos:    MakePosEntry(uint16(p), WeightD),
+			})
+		}
+	}
+	dst.rawArena = rawArena
+	dst.rawToks = rawToks
 }
 
 func scanTSVectorBytes(dst *TSVector, cfg Config, text []byte) {
-	var wordBuf [128]byte
-	var overflow []byte
-	wLen := 0
+	rawArena := dst.rawArena
+	rawToks := dst.rawToks
 	var pos uint32
 	isEN := cfg == ConfigEnglish
-
-	flush := func() {
-		var w []byte
-		if overflow != nil {
-			w = overflow
-		} else {
-			if wLen == 0 {
-				return
-			}
-			w = wordBuf[:wLen]
-		}
-		pos++
-		if isEN {
-			if IsEnglishStopword(w) {
-				wLen = 0
-				overflow = nil
-				return
-			}
-			w = stemEnglishInPlace(w)
-		}
-		off := uint32(len(dst.rawArena))
-		dst.rawArena = append(dst.rawArena, w...)
-		p := pos
-		if p > uint32(MaxPosition) {
-			p = uint32(MaxPosition)
-		}
-		dst.rawToks = append(dst.rawToks, rawLexPos{
-			off:    off,
-			length: uint32(len(w)),
-			pos:    MakePosEntry(uint16(p), WeightD),
-		})
-		wLen = 0
-		overflow = nil
-	}
-
 	tab := &scanTab
+	wordStart := len(rawArena)
+
 	for i, n := 0, len(text); i < n; {
 		c := text[i]
 		if c < utf8.RuneSelf {
-			if b := tab[c]; b != 0 {
-				if overflow == nil && wLen < len(wordBuf) {
-					wordBuf[wLen] = b
-					wLen++
-				} else {
-					if overflow == nil {
-						overflow = append(make([]byte, 0, 256), wordBuf[:wLen]...)
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+				runStart := i
+				i++
+				for i < n {
+					ch := text[i]
+					if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' {
+						i++
+						continue
 					}
-					overflow = append(overflow, b)
+					break
 				}
-			} else {
-				flush()
+				rawArena = append(rawArena, text[runStart:i]...)
+				continue
+			}
+			if b := tab[c]; b != 0 {
+				rawArena = append(rawArena, b)
+				i++
+				continue
 			}
 			i++
-			continue
-		}
-		r, size := utf8.DecodeRune(text[i:])
-		i += size
-		if isCombiningMark(r) {
-			continue
-		}
-		if f := foldRune(r); f != 0 {
-			if overflow == nil && wLen < len(wordBuf) {
-				wordBuf[wLen] = f
-				wLen++
-			} else {
-				if overflow == nil {
-					overflow = append(make([]byte, 0, 256), wordBuf[:wLen]...)
-				}
-				overflow = append(overflow, f)
-			}
-			continue
-		}
-		if r == utf8.RuneError && size <= 1 {
-			flush()
-			continue
-		}
-		l := unicode.ToLower(r)
-		if !unicode.IsLetter(l) && !unicode.IsDigit(l) {
-			flush()
-			continue
-		}
-		var enc [utf8.UTFMax]byte
-		en := utf8.EncodeRune(enc[:], l)
-		if overflow == nil && wLen+en <= len(wordBuf) {
-			wLen += copy(wordBuf[wLen:], enc[:en])
 		} else {
-			if overflow == nil {
-				overflow = append(make([]byte, 0, 256), wordBuf[:wLen]...)
+			r, size := utf8.DecodeRune(text[i:])
+			i += size
+			if isCombiningMark(r) {
+				continue
 			}
-			overflow = append(overflow, enc[:en]...)
+			if f := foldRune(r); f != 0 {
+				rawArena = append(rawArena, f)
+				continue
+			}
+			if !(r == utf8.RuneError && size <= 1) {
+				l := unicode.ToLower(r)
+				if unicode.IsLetter(l) || unicode.IsDigit(l) {
+					var enc [utf8.UTFMax]byte
+					en := utf8.EncodeRune(enc[:], l)
+					rawArena = append(rawArena, enc[:en]...)
+					continue
+				}
+			}
+		}
+		if len(rawArena) > wordStart {
+			pos++
+			wLen := len(rawArena) - wordStart
+			if isEN {
+				w := rawArena[wordStart:]
+				if IsEnglishStopword(w) {
+					rawArena = rawArena[:wordStart]
+					continue
+				}
+				w = stemEnglishInPlace(w)
+				wLen = len(w)
+				if wLen <= cap(rawArena)-wordStart {
+					rawArena = rawArena[:wordStart+wLen]
+				} else {
+					rawArena = append(rawArena[:wordStart], w...)
+				}
+			}
+			p := pos
+			if p > uint32(MaxPosition) {
+				p = uint32(MaxPosition)
+			}
+			rawToks = append(rawToks, rawLexPos{
+				off:    uint32(wordStart),
+				length: uint32(wLen),
+				pos:    MakePosEntry(uint16(p), WeightD),
+			})
+			wordStart = len(rawArena)
 		}
 	}
-	flush()
+	if len(rawArena) > wordStart {
+		pos++
+		wLen := len(rawArena) - wordStart
+		keep := true
+		if isEN {
+			w := rawArena[wordStart:]
+			if IsEnglishStopword(w) {
+				rawArena = rawArena[:wordStart]
+				keep = false
+			} else {
+				w = stemEnglishInPlace(w)
+				wLen = len(w)
+				if wLen <= cap(rawArena)-wordStart {
+					rawArena = rawArena[:wordStart+wLen]
+				} else {
+					rawArena = append(rawArena[:wordStart], w...)
+				}
+			}
+		}
+		if keep {
+			p := pos
+			if p > uint32(MaxPosition) {
+				p = uint32(MaxPosition)
+			}
+			rawToks = append(rawToks, rawLexPos{
+				off:    uint32(wordStart),
+				length: uint32(wLen),
+				pos:    MakePosEntry(uint16(p), WeightD),
+			})
+		}
+	}
+	dst.rawArena = rawArena
+	dst.rawToks = rawToks
 }
 
 // lexemeFastHash hashes a lexeme in ~3-6 instructions without invoking
@@ -399,7 +427,7 @@ func finalizeTSVector(dst *TSVector) {
 				break
 			}
 			g := &groups[gi-1]
-			if g.hash == hi && g.length == t.length && g.key == key && bytes.Equal(rawArena[g.off:g.off+g.length], lex) {
+			if g.hash == hi && g.length == t.length && g.key == key && (t.length <= 8 || bytes.Equal(rawArena[g.off:g.off+g.length], lex)) {
 				next[g.tail-1] = self
 				g.tail = self
 				break
@@ -450,6 +478,7 @@ func finalizeTSVector(dst *TSVector) {
 		posOff := len(dst.Positions)
 
 		ascending := true
+		hasDupPos := false
 		var last PosEntry
 		for ti := g.head; ti != 0; ti = next[ti-1] {
 			pos := toks[ti-1].pos
@@ -458,26 +487,31 @@ func finalizeTSVector(dst *TSVector) {
 			}
 			if pos < last {
 				ascending = false
+			} else if last != 0 && pos.Pos() == last.Pos() {
+				hasDupPos = true
 			}
 			last = pos
 			dst.Positions = append(dst.Positions, pos)
 		}
 		positions := dst.Positions[posOff:]
-		if !ascending {
-			slices.Sort(positions)
-		}
-		// Entries at one position are adjacent and ascending by weight, so the
-		// last of each run is the one to keep.
-		kept := 0
-		for _, pos := range positions {
-			if kept > 0 && positions[kept-1].Pos() == pos.Pos() {
-				positions[kept-1] = pos
-				continue
+		kept := len(positions)
+		if !ascending || hasDupPos {
+			if !ascending {
+				slices.Sort(positions)
 			}
-			positions[kept] = pos
-			kept++
+			// Entries at one position are adjacent and ascending by weight, so the
+			// last of each run is the one to keep.
+			kept = 0
+			for _, pos := range positions {
+				if kept > 0 && positions[kept-1].Pos() == pos.Pos() {
+					positions[kept-1] = pos
+					continue
+				}
+				positions[kept] = pos
+				kept++
+			}
+			dst.Positions = dst.Positions[:posOff+kept]
 		}
-		dst.Positions = dst.Positions[:posOff+kept]
 
 		dst.Entries = append(dst.Entries, LexemeEntry{
 			ArenaOff: arenaOff,

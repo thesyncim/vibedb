@@ -42,17 +42,20 @@ type BP128BMWScratch struct {
 	RecordStats bool
 	Stats       BMWStats
 
-	terms     []int
-	cursors   []bmwCursor
-	order     []int // indices into cursors, sorted by ascending termMax
-	prefixMax []float64
-	evalIdxs  []int // matched cursor indices during candidate scoring
-	heap      []BM25Hit
+	terms      []int
+	cursors    []bmwCursor
+	order      []int // indices into cursors, sorted by ascending termMax
+	active     []int // indices into cursors, sorted by ascending curDoc (BMW mode)
+	prefixMax  []float64
+	evalIdxs   []int     // matched cursor indices during candidate scoring
+	evalScores []float64 // cached exact per-cursor scores during candidate scoring
+	heap       []BM25Hit
 }
 
 type bmwCursor struct {
 	termIdx    int
 	idf        float64
+	idfK1p1    float64
 	termMax    float64
 	blockStart int
 	blockEnd   int
@@ -67,6 +70,15 @@ type bmwCursor struct {
 	exhausted  bool
 	docs       [bp128BlockDocs]uint32
 	tfs        [bp128BlockDocs]uint32
+}
+
+// bm25ScoreFast computes BM25 using precomputed idfK1p1 = idf*(k1+1) and
+// k1BOverAvg = k1*b/avgDocLen, replacing the per-posting docLen/avgDocLen
+// division with one multiply-add. Callers comparing against a threshold use
+// bmwCannotBeat (which adds a 1e-12 cushion) for airtight safety.
+func bm25ScoreFast(idfK1p1 float64, tf uint32, dl uint32, k1BOverAvg float64) float64 {
+	tff := float64(tf)
+	return (idfK1p1 * tff) / (tff + (bp128DefaultK1*(1.0-bp128DefaultB) + k1BOverAvg*float64(dl)))
 }
 
 // BuildBP128BMW computes strictly monotonic uint8 block-max BM25 impact scores
@@ -388,21 +400,21 @@ func (m *BP128BMWIndex) decodeBlock(c *bmwCursor, bi int, sc *BP128BMWScratch) {
 	rawDocs := idx.postings[blk.dataOff : blk.dataOff+uint32(docBytes)]
 	rawTFs := idx.postings[blk.dataOff+uint32(docBytes) : blk.dataOff+uint32(docBytes+tfBytes)]
 	if cnt == bp128BlockDocs {
-		bp128Unpack128Impl(rawDocs, blk.docBits, &c.docs)
-		bp128Unpack128Impl(rawTFs, blk.tfBits, &c.tfs)
+		bp128Unpack128Delta1(rawDocs, blk.docBits, hasPrev, prev, &c.docs)
+		bp128Unpack128Add1(rawTFs, blk.tfBits, &c.tfs)
 	} else {
 		bp128UnpackBlockScalar(rawDocs, cnt, blk.docBits, c.docs[:cnt])
 		bp128UnpackBlockScalar(rawTFs, cnt, blk.tfBits, c.tfs[:cnt])
-	}
-	for i := range cnt {
-		if hasPrev {
-			prev = prev + c.docs[i] + 1
-		} else {
-			prev = c.docs[i]
-			hasPrev = true
+		for i := range cnt {
+			if hasPrev {
+				prev = prev + c.docs[i] + 1
+			} else {
+				prev = c.docs[i]
+				hasPrev = true
+			}
+			c.docs[i] = prev
+			c.tfs[i]++
 		}
-		c.docs[i] = prev
-		c.tfs[i]++
 	}
 	c.blockIdx = bi
 	c.docIdx = 0
@@ -568,6 +580,7 @@ func (m *BP128BMWIndex) SearchTopKBMWInto(
 		c := &sc.cursors[active]
 		c.termIdx = ti
 		c.idf = bm25IDF(idx.numDocs, int(idx.termDF[ti]))
+		c.idfK1p1 = c.idf * (bp128DefaultK1 + 1.0)
 		c.termMax = m.termMaxSc[ti]
 		c.blockStart = bs
 		c.blockEnd = be
@@ -597,10 +610,20 @@ func (m *BP128BMWIndex) SearchTopKBMWInto(
 	} else {
 		sc.evalIdxs = sc.evalIdxs[:0]
 	}
+	if cap(sc.evalScores) < active {
+		sc.evalScores = make([]float64, 0, active)
+	} else {
+		sc.evalScores = sc.evalScores[:0]
+	}
 	if cap(sc.order) < active {
 		sc.order = make([]int, active)
 	} else {
 		sc.order = sc.order[:active]
+	}
+	if cap(sc.active) < active {
+		sc.active = make([]int, 0, active)
+	} else {
+		sc.active = sc.active[:0]
 	}
 	if cap(sc.prefixMax) < active+1 {
 		sc.prefixMax = make([]float64, active+1)
@@ -683,6 +706,13 @@ func (m *BP128BMWIndex) searchSingleTerm(cursors []bmwCursor, k int, sc *BP128BM
 	c := &cursors[0]
 	idx := m.idx
 	heap := sc.heap
+	docLens := idx.docLens
+	avgDocLen := idx.avgDocLen
+	var k1BOverAvg float64
+	if avgDocLen > 0 {
+		k1BOverAvg = bp128DefaultK1 * bp128DefaultB / avgDocLen
+	}
+	idfK1p1 := c.idfK1p1
 	for bi := c.blockStart; bi < c.blockEnd; bi++ {
 		bmax := m.BlockMaxScore(c.termIdx, bi)
 		if bmax <= 0 || (len(heap) == k && bmwCannotBeat(bmax, heap[0].Score)) {
@@ -693,14 +723,34 @@ func (m *BP128BMWIndex) searchSingleTerm(cursors []bmwCursor, k int, sc *BP128BM
 		}
 		m.decodeBlock(c, bi, sc)
 		cnt := c.docCount
+		if len(heap) < k {
+			for i := range cnt {
+				docID := c.docs[i]
+				score := bm25Score(c.idf, c.tfs[i], docLens[docID], avgDocLen)
+				if sc.RecordStats {
+					sc.Stats.DocsScored++
+				}
+				if score > 0 {
+					heap = bmwMinHeapPush(heap, k, docID, float32(score))
+				}
+			}
+			continue
+		}
+		th := heap[0].Score
 		for i := range cnt {
 			docID := c.docs[i]
-			score := bm25Score(c.idf, c.tfs[i], idx.docLens[docID], idx.avgDocLen)
+			dl := docLens[docID]
+			fast := bm25ScoreFast(idfK1p1, c.tfs[i], dl, k1BOverAvg)
+			if bmwCannotBeat(fast, th) {
+				continue
+			}
+			score := bm25Score(c.idf, c.tfs[i], dl, avgDocLen)
 			if sc.RecordStats {
 				sc.Stats.DocsScored++
 			}
 			if score > 0 {
 				heap = bmwMinHeapPush(heap, k, docID, float32(score))
+				th = heap[0].Score
 			}
 		}
 	}
@@ -774,8 +824,16 @@ func (m *BP128BMWIndex) searchOR(cursors []bmwCursor, k int, sc *BP128BMWScratch
 	idx := m.idx
 	heap := sc.heap
 	order := sc.order
+	active := sc.active[:0]
 	prefixMax := sc.prefixMax
 	evalIdxs := sc.evalIdxs
+	evalScores := sc.evalScores
+	docLens := idx.docLens
+	avgDocLen := idx.avgDocLen
+	var k1BOverAvg float64
+	if avgDocLen > 0 {
+		k1BOverAvg = bp128DefaultK1 * bp128DefaultB / avgDocLen
+	}
 	n := len(cursors)
 
 	// Sort order by ascending termMax so non-essential low-IDF terms sit at [0..split-1]
@@ -798,8 +856,16 @@ func (m *BP128BMWIndex) searchOR(cursors []bmwCursor, k int, sc *BP128BMWScratch
 		prefixMax[i+1] = prefixMax[i] + cursors[order[i]].termMax
 	}
 
+	// Warm up cursors once for Block-Max WAND.
+	for i := range n {
+		c := &cursors[i]
+		m.decodeBlock(c, c.blockStart, sc)
+		if !c.exhausted {
+			active = append(active, i)
+		}
+	}
+
 	split := 0
-	// Advance split strictly right whenever prefixMax[split] cannot beat heap threshold.
 	updateSplit := func() {
 		if len(heap) < k {
 			return
@@ -810,181 +876,204 @@ func (m *BP128BMWIndex) searchOR(cursors []bmwCursor, k int, sc *BP128BMWScratch
 		}
 	}
 
-	// Single essential term (split == n-1) drives block by block and checks
-	// non-essential terms lazily with block-max pruning before decode.
-	for split < n {
-		if split == n-1 {
-			ess := &cursors[order[n-1]]
-			if ess.exhausted {
+	// Block-Max WAND loop while multiple terms remain essential (or heap is filling).
+	for len(active) > 0 {
+		if len(heap) == k {
+			updateSplit()
+			if split >= n {
 				break
 			}
-			// Resume from current block (or start from blockStart if not yet decoded).
-			startBI := ess.blockStart
-			startDocIdx := 0
-			if ess.decoded {
-				startBI = ess.blockIdx
-				startDocIdx = ess.docIdx
-			}
-			for bi := startBI; bi < ess.blockEnd; bi++ {
-				heapFull := len(heap) == k
-				var th float32
-				if heapFull {
-					th = heap[0].Score
-					if bmwCannotBeat(prefixMax[n-1]+m.BlockMaxScore(ess.termIdx, bi), th) {
-						continue
-					}
-				}
-				if bi != ess.blockIdx || !ess.decoded {
-					m.decodeBlock(ess, bi, sc)
-					startDocIdx = 0
-				}
-				cnt := ess.docCount
-				nonEssMax := prefixMax[n-1]
-				for di := startDocIdx; di < cnt; di++ {
-					docID := ess.docs[di]
-					dl := idx.docLens[docID]
-					essScore := bm25Score(ess.idf, ess.tfs[di], dl, idx.avgDocLen)
-					heapFull = len(heap) == k
-					if heapFull {
-						th = heap[0].Score
-						if bmwCannotBeat(essScore+nonEssMax, th) {
-							continue
-						}
-					}
-					// Probe non-essential terms from highest termMax down to 0.
-					evalIdxs = evalIdxs[:0]
-					evalIdxs = append(evalIdxs, order[n-1])
-					ess.curDoc = docID
-					ess.curTF = ess.tfs[di]
-					running := essScore
-					alive := true
-					for j := n - 2; j >= 0; j-- {
-						if heapFull && bmwCannotBeat(running+prefixMax[j+1], th) {
-							alive = false
-							break
-						}
-						cj := &cursors[order[j]]
-						tf, found := m.lookupDocAt(cj, docID, running, prefixMax[j], heapFull, th, sc)
-						if found {
-							running += bm25Score(cj.idf, tf, dl, idx.avgDocLen)
-							evalIdxs = append(evalIdxs, order[j])
-						}
-					}
-					if !alive || running <= 0 {
-						continue
-					}
-					// Sum in ascending termIdx order for bit-exact float32 parity.
-					var exactScore float64
-					if len(evalIdxs) == 1 {
-						exactScore = essScore
-					} else {
-						for a := 1; a < len(evalIdxs); a++ {
-							key := evalIdxs[a]
-							keyTI := cursors[key].termIdx
-							b := a - 1
-							for b >= 0 && cursors[evalIdxs[b]].termIdx > keyTI {
-								evalIdxs[b+1] = evalIdxs[b]
-								b--
-							}
-							evalIdxs[b+1] = key
-						}
-						for _, ci := range evalIdxs {
-							c := &cursors[ci]
-							exactScore += bm25Score(c.idf, c.curTF, dl, idx.avgDocLen)
-						}
-					}
-					if sc.RecordStats {
-						sc.Stats.DocsScored++
-					}
-					if exactScore > 0 {
-						heap = bmwMinHeapPush(heap, k, docID, float32(exactScore))
-						if len(heap) == k && bmwCannotBeat(prefixMax[n], heap[0].Score) {
-							sc.heap = heap
-							sc.evalIdxs = evalIdxs
-							if sc.RecordStats {
-								sc.Stats.BlocksSkipped = sc.Stats.BlocksTotal - sc.Stats.BlocksDecoded
-							}
-							return
-						}
-					}
-				}
-			}
-			break
-		}
-
-		// Ensure all currently essential cursors [split..n-1] have a decoded block.
-		minDoc := uint32(math.MaxUint32)
-		liveEss := 0
-		for i := split; i < n; i++ {
-			c := &cursors[order[i]]
-			if c.exhausted {
-				continue
-			}
-			if !c.decoded {
-				m.decodeBlock(c, c.blockStart, sc)
-			}
-			liveEss++
-			if c.curDoc < minDoc {
-				minDoc = c.curDoc
-			}
-		}
-		if liveEss == 0 {
-			break
-		}
-
-		heapFull := len(heap) == k
-		var th float32
-		if heapFull {
-			th = heap[0].Score
-		}
-		dl := idx.docLens[minDoc]
-		evalIdxs = evalIdxs[:0]
-		var running float64
-		for i := split; i < n; i++ {
-			ci := order[i]
-			c := &cursors[ci]
-			if !c.exhausted && c.curDoc == minDoc {
-				evalIdxs = append(evalIdxs, ci)
-				running += bm25Score(c.idf, c.curTF, dl, idx.avgDocLen)
-			}
-		}
-
-		alive := true
-		if heapFull && bmwCannotBeat(running+prefixMax[split], th) {
-			alive = false
-		}
-		if alive {
-			for j := split - 1; j >= 0; j-- {
-				if heapFull && bmwCannotBeat(running+prefixMax[j+1], th) {
-					alive = false
+			if split == n-1 {
+				// Switch to ultra-tight single-essential-term block scanner with
+				// non-essential block-max pre-checks before decoding ess blocks.
+				ess := &cursors[order[n-1]]
+				if ess.exhausted {
 					break
 				}
-				cj := &cursors[order[j]]
-				tf, found := m.lookupDocAt(cj, minDoc, running, prefixMax[j], heapFull, th, sc)
-				if found {
-					running += bm25Score(cj.idf, tf, dl, idx.avgDocLen)
-					evalIdxs = append(evalIdxs, order[j])
+				startBI := ess.blockIdx
+				startDocIdx := ess.docIdx
+				nonEssMax := prefixMax[n-1]
+				// Subtract any non-essential terms already exhausted.
+				for j := range n - 1 {
+					if cursors[order[j]].exhausted {
+						nonEssMax -= cursors[order[j]].termMax
+					}
 				}
+				for bi := startBI; bi < ess.blockEnd; bi++ {
+					th := heap[0].Score
+					essBMax := m.BlockMaxScore(ess.termIdx, bi)
+					if bmwCannotBeat(nonEssMax+essBMax, th) {
+						continue
+					}
+					// Tighten non-essential upper bound using block-max metadata
+					// covering ess block [essFirst, essLast] (zero block unpacking!).
+					essLast := idx.blockMeta[bi].lastDocID
+					essFirst := uint32(0)
+					if bi > ess.blockStart {
+						essFirst = idx.blockMeta[bi-1].lastDocID + 1
+					}
+					tightNonEss := 0.0
+					for j := range n - 1 {
+						cj := &cursors[order[j]]
+						if cj.exhausted {
+							continue
+						}
+						st := cj.blockIdx
+						if cj.decoded && cj.blockLast < essFirst {
+							st = cj.blockIdx + 1
+						}
+						bj := m.findBlockAt(cj, st, essFirst)
+						if bj >= cj.blockEnd {
+							cj.exhausted = true
+							nonEssMax -= cj.termMax
+							continue
+						}
+						if idx.blockMeta[bj].lastDocID >= essLast {
+							tightNonEss += m.BlockMaxScore(cj.termIdx, bj)
+						} else {
+							tightNonEss += cj.termMax
+						}
+					}
+					if bmwCannotBeat(tightNonEss+essBMax, th) {
+						continue
+					}
+					if bi != ess.blockIdx || !ess.decoded {
+						m.decodeBlock(ess, bi, sc)
+						startDocIdx = 0
+					}
+					cnt := ess.docCount
+					essIDFK1p1 := ess.idfK1p1
+					for di := startDocIdx; di < cnt; di++ {
+						docID := ess.docs[di]
+						dl := docLens[docID]
+						essFast := bm25ScoreFast(essIDFK1p1, ess.tfs[di], dl, k1BOverAvg)
+						th = heap[0].Score
+						if bmwCannotBeat(essFast+tightNonEss, th) {
+							continue
+						}
+						essScore := bm25Score(ess.idf, ess.tfs[di], dl, avgDocLen)
+						if bmwCannotBeat(essScore+tightNonEss, th) {
+							continue
+						}
+						evalIdxs = evalIdxs[:0]
+						evalScores = evalScores[:0]
+						evalIdxs = append(evalIdxs, order[n-1])
+						evalScores = append(evalScores, essScore)
+						ess.curDoc = docID
+						ess.curTF = ess.tfs[di]
+						running := essScore
+						remMax := nonEssMax
+						alive := true
+						for j := n - 2; j >= 0; j-- {
+							if bmwCannotBeat(running+remMax, th) {
+								alive = false
+								break
+							}
+							cj := &cursors[order[j]]
+							if cj.exhausted {
+								continue
+							}
+							remMax -= cj.termMax
+							tf, found := m.lookupDocAt(cj, docID, running, remMax, true, th, sc)
+							if found {
+								cs := bm25Score(cj.idf, tf, dl, avgDocLen)
+								running += cs
+								evalIdxs = append(evalIdxs, order[j])
+								evalScores = append(evalScores, cs)
+							}
+						}
+						if !alive || running <= 0 {
+							continue
+						}
+						var exactScore float64
+						if len(evalIdxs) == 1 {
+							exactScore = essScore
+						} else {
+							for a := 1; a < len(evalIdxs); a++ {
+								keyIdx := evalIdxs[a]
+								keySc := evalScores[a]
+								keyTI := cursors[keyIdx].termIdx
+								b := a - 1
+								for b >= 0 && cursors[evalIdxs[b]].termIdx > keyTI {
+									evalIdxs[b+1] = evalIdxs[b]
+									evalScores[b+1] = evalScores[b]
+									b--
+								}
+								evalIdxs[b+1] = keyIdx
+								evalScores[b+1] = keySc
+							}
+							for _, cs := range evalScores {
+								exactScore += cs
+							}
+						}
+						if sc.RecordStats {
+							sc.Stats.DocsScored++
+						}
+						if exactScore > 0 {
+							heap = bmwMinHeapPush(heap, k, docID, float32(exactScore))
+							if bmwCannotBeat(prefixMax[n], heap[0].Score) {
+								sc.heap = heap
+								sc.evalIdxs = evalIdxs
+								sc.evalScores = evalScores
+								sc.active = active
+								if sc.RecordStats {
+									sc.Stats.BlocksSkipped = sc.Stats.BlocksTotal - sc.Stats.BlocksDecoded
+								}
+								return
+							}
+						}
+					}
+					startDocIdx = 0
+				}
+				break
 			}
 		}
-		if alive && running > 0 {
+
+		// Sort active cursors by ascending curDoc.
+		mActive := len(active)
+		for i := 1; i < mActive; i++ {
+			key := active[i]
+			keyDoc := cursors[key].curDoc
+			j := i - 1
+			for j >= 0 && cursors[active[j]].curDoc > keyDoc {
+				active[j+1] = active[j]
+				j--
+			}
+			active[j+1] = key
+		}
+
+		if len(heap) < k {
+			// Heap not full yet: score minDoc directly (DAAT).
+			minDoc := cursors[active[0]].curDoc
+			dl := docLens[minDoc]
+			evalIdxs = evalIdxs[:0]
+			evalScores = evalScores[:0]
+			endP := 0
+			for endP < mActive && cursors[active[endP]].curDoc == minDoc {
+				ci := active[endP]
+				evalIdxs = append(evalIdxs, ci)
+				evalScores = append(evalScores, bm25Score(cursors[ci].idf, cursors[ci].curTF, dl, avgDocLen))
+				endP++
+			}
 			var exactScore float64
 			if len(evalIdxs) == 1 {
-				exactScore = running
+				exactScore = evalScores[0]
 			} else {
 				for a := 1; a < len(evalIdxs); a++ {
-					key := evalIdxs[a]
-					keyTI := cursors[key].termIdx
+					keyIdx := evalIdxs[a]
+					keySc := evalScores[a]
+					keyTI := cursors[keyIdx].termIdx
 					b := a - 1
 					for b >= 0 && cursors[evalIdxs[b]].termIdx > keyTI {
 						evalIdxs[b+1] = evalIdxs[b]
+						evalScores[b+1] = evalScores[b]
 						b--
 					}
-					evalIdxs[b+1] = key
+					evalIdxs[b+1] = keyIdx
+					evalScores[b+1] = keySc
 				}
-				for _, ci := range evalIdxs {
-					c := &cursors[ci]
-					exactScore += bm25Score(c.idf, c.curTF, dl, idx.avgDocLen)
+				for _, cs := range evalScores {
+					exactScore += cs
 				}
 			}
 			if sc.RecordStats {
@@ -992,21 +1081,167 @@ func (m *BP128BMWIndex) searchOR(cursors []bmwCursor, k int, sc *BP128BMWScratch
 			}
 			if exactScore > 0 {
 				heap = bmwMinHeapPush(heap, k, minDoc, float32(exactScore))
-				updateSplit()
+			}
+			// Advance all cursors at minDoc.
+			write := 0
+			for i := range mActive {
+				ci := active[i]
+				c := &cursors[ci]
+				if i < endP {
+					m.advanceSkip(c, minDoc+1, sc)
+				}
+				if !c.exhausted {
+					active[write] = ci
+					write++
+				}
+			}
+			active = active[:write]
+			continue
+		}
+
+		// Heap is full: true Block-Max WAND pivot selection.
+		th := heap[0].Score
+		var upper float64
+		pivot := -1
+		for i := range mActive {
+			upper += cursors[active[i]].termMax
+			if !bmwCannotBeat(upper, th) {
+				pivot = i
+				break
 			}
 		}
-		// Advance all essential cursors sitting on minDoc. (Note: updateSplit
-		// can promote split to n-1; only advance cursors whose curDoc == minDoc.)
-		for i := range n {
-			c := &cursors[order[i]]
-			if c.decoded && !c.exhausted && c.curDoc == minDoc {
-				m.advanceSkip(c, minDoc+1, sc)
+		if pivot < 0 {
+			break
+		}
+		pivotDoc := cursors[active[pivot]].curDoc
+		for pivot+1 < mActive && cursors[active[pivot+1]].curDoc == pivotDoc {
+			pivot++
+		}
+
+		// Compute tight block-max upper bound over active[0..pivot] at pivotDoc
+		// without unpacking any intermediate blocks.
+		var bSum float64
+		minBlockLast := uint32(math.MaxUint32)
+		for i := 0; i <= pivot; i++ {
+			c := &cursors[active[i]]
+			if c.blockLast >= pivotDoc {
+				bSum += c.blockMax
+				if c.blockLast < minBlockLast {
+					minBlockLast = c.blockLast
+				}
+			} else {
+				bi := m.findBlockAt(c, c.blockIdx+1, pivotDoc)
+				if bi >= c.blockEnd {
+					continue
+				}
+				bSum += m.BlockMaxScore(c.termIdx, bi)
+				if last := idx.blockMeta[bi].lastDocID; last < minBlockLast {
+					minBlockLast = last
+				}
 			}
+		}
+
+		if bmwCannotBeat(bSum, th) {
+			// Safe block-max skip: no doc in [pivotDoc .. nextDoc-1] can beat th.
+			nextDoc := minBlockLast
+			if nextDoc < math.MaxUint32 {
+				nextDoc++
+			}
+			if pivot+1 < mActive && cursors[active[pivot+1]].curDoc < nextDoc {
+				nextDoc = cursors[active[pivot+1]].curDoc
+			}
+			// Advance the highest-termMax cursor in [0..pivot].
+			advPos := 0
+			bestMax := cursors[active[0]].termMax
+			for i := 1; i <= pivot; i++ {
+				if tm := cursors[active[i]].termMax; tm > bestMax {
+					bestMax = tm
+					advPos = i
+				}
+			}
+			c := &cursors[active[advPos]]
+			m.advanceSkip(c, nextDoc, sc)
+			if c.exhausted {
+				active = append(active[:advPos], active[advPos+1:]...)
+			}
+			continue
+		}
+
+		if cursors[active[0]].curDoc == pivotDoc {
+			// All cursors in [0..pivot] align on pivotDoc; score exact!
+			dl := docLens[pivotDoc]
+			evalIdxs = evalIdxs[:0]
+			evalScores = evalScores[:0]
+			for i := 0; i <= pivot; i++ {
+				ci := active[i]
+				evalIdxs = append(evalIdxs, ci)
+				evalScores = append(evalScores, bm25Score(cursors[ci].idf, cursors[ci].curTF, dl, avgDocLen))
+			}
+			var exactScore float64
+			if len(evalIdxs) == 1 {
+				exactScore = evalScores[0]
+			} else {
+				for a := 1; a < len(evalIdxs); a++ {
+					keyIdx := evalIdxs[a]
+					keySc := evalScores[a]
+					keyTI := cursors[keyIdx].termIdx
+					b := a - 1
+					for b >= 0 && cursors[evalIdxs[b]].termIdx > keyTI {
+						evalIdxs[b+1] = evalIdxs[b]
+						evalScores[b+1] = evalScores[b]
+						b--
+					}
+					evalIdxs[b+1] = keyIdx
+					evalScores[b+1] = keySc
+				}
+				for _, cs := range evalScores {
+					exactScore += cs
+				}
+			}
+			if sc.RecordStats {
+				sc.Stats.DocsScored++
+			}
+			if exactScore > 0 {
+				heap = bmwMinHeapPush(heap, k, pivotDoc, float32(exactScore))
+			}
+			write := 0
+			for i := range mActive {
+				ci := active[i]
+				c := &cursors[ci]
+				if i <= pivot {
+					m.advanceSkip(c, pivotDoc+1, sc)
+				}
+				if !c.exhausted {
+					active[write] = ci
+					write++
+				}
+			}
+			active = active[:write]
+			continue
+		}
+
+		// Align the highest-termMax cursor preceding pivotDoc to pivotDoc.
+		advPos := 0
+		bestMax := cursors[active[0]].termMax
+		for i := 1; i < pivot; i++ {
+			if cursors[active[i]].curDoc < pivotDoc {
+				if tm := cursors[active[i]].termMax; tm > bestMax {
+					bestMax = tm
+					advPos = i
+				}
+			}
+		}
+		c := &cursors[active[advPos]]
+		m.advanceSkip(c, pivotDoc, sc)
+		if c.exhausted {
+			active = append(active[:advPos], active[advPos+1:]...)
 		}
 	}
 
 	sc.heap = heap
 	sc.evalIdxs = evalIdxs
+	sc.evalScores = evalScores
+	sc.active = active
 	if sc.RecordStats {
 		sc.Stats.BlocksSkipped = sc.Stats.BlocksTotal - sc.Stats.BlocksDecoded
 	}
@@ -1036,7 +1271,14 @@ func (m *BP128BMWIndex) searchAND(cursors []bmwCursor, k int, sc *BP128BMWScratc
 	// Quick term-level upper-bound check only applies when heap fills.
 	// Initialize driver's first block lazily inside the loop so we can skip
 	// low-scoring blocks before decoding!
+	docLens := idx.docLens
+	avgDocLen := idx.avgDocLen
+	var k1BOverAvg float64
+	if avgDocLen > 0 {
+		k1BOverAvg = bp128DefaultK1 * bp128DefaultB / avgDocLen
+	}
 	driver := &cursors[order[0]]
+	driverIDFK1p1 := driver.idfK1p1
 	driverBlock := driver.blockStart
 	for driverBlock < driver.blockEnd {
 		heapFull := len(heap) == k
@@ -1098,10 +1340,12 @@ func (m *BP128BMWIndex) searchAND(cursors []bmwCursor, k int, sc *BP128BMWScratc
 			tf0 := driver.tfs[di]
 
 			// If heap is full, check block-max upper bound for this exact docID
-			// before unpacking followers (using current blockMax if already positioned).
+			// before unpacking followers (using exact driver score + current blockMax).
 			heapFull = len(heap) == k
+			var driverFast float64
 			if heapFull {
 				thresholdF32 = heap[0].Score
+				driverFast = bm25ScoreFast(driverIDFK1p1, tf0, docLens[docID], k1BOverAvg)
 			}
 
 			matched := true
@@ -1126,14 +1370,17 @@ func (m *BP128BMWIndex) searchAND(cursors []bmwCursor, k int, sc *BP128BMWScratc
 						return
 					}
 					if heapFull {
-						// Check block-max upper bound with ci's exact target block before unpacking!
-						upper := driver.blockMax + m.BlockMaxScore(ci.termIdx, next)
+						// Check block-max upper bound with driver's fast score and
+						// ci's exact target block before unpacking!
+						upper := driverFast + m.BlockMaxScore(ci.termIdx, next)
 						for j := 1; j < n; j++ {
 							if j == i {
 								continue
 							}
 							cj := &cursors[order[j]]
-							if cj.decoded && cj.blockLast >= docID {
+							if j < i {
+								upper += bm25ScoreFast(cj.idfK1p1, cj.curTF, docLens[docID], k1BOverAvg)
+							} else if cj.decoded && cj.blockLast >= docID {
 								upper += cj.blockMax
 							} else {
 								upper += cj.termMax

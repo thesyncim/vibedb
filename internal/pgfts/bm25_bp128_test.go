@@ -646,3 +646,93 @@ func TestBP128LaterBlockTopKRegression(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkBP128Unpack128(b *testing.B) {
+	rng := rand.New(rand.NewSource(42))
+	var dst [bp128BlockDocs]uint32
+	for _, bw := range []uint8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 16, 20, 32} {
+		var mask uint32
+		if bw == 32 {
+			mask = math.MaxUint32
+		} else {
+			mask = (uint32(1) << bw) - 1
+		}
+		var vals [bp128BlockDocs]uint32
+		for i := range vals {
+			vals[i] = rng.Uint32() & mask
+		}
+		packed := bp128PackBlock(nil, vals[:], bw)
+		b.Run("bw="+string(rune('0'+bw/10))+string(rune('0'+bw%10)), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				bp128Unpack128Impl(packed, bw, &dst)
+			}
+			benchIntSink = int(dst[0] ^ dst[127])
+		})
+	}
+}
+
+func BenchmarkBP128DecodeBlockDelta1(b *testing.B) {
+	rng := rand.New(rand.NewSource(99))
+	var dst [bp128BlockDocs]uint32
+	for _, bw := range []uint8{1, 4, 5, 8, 12, 16} {
+		mask := (uint32(1) << bw) - 1
+		var vals [bp128BlockDocs]uint32
+		for i := range vals {
+			vals[i] = rng.Uint32() & mask
+		}
+		packed := bp128PackBlock(nil, vals[:], bw)
+		b.Run("bw="+string(rune('0'+bw/10))+string(rune('0'+bw%10)), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				bp128Unpack128Delta1(packed, bw, true, 100, &dst)
+			}
+			benchIntSink = int(dst[0] ^ dst[127])
+		})
+	}
+}
+
+func TestBP128Unpack128Delta1AndAdd1Parity(t *testing.T) {
+	rng := rand.New(rand.NewSource(2026))
+	var vals, got, want [bp128BlockDocs]uint32
+	for bw := uint8(0); bw <= 32; bw++ {
+		var mask uint32
+		if bw == 32 {
+			mask = math.MaxUint32
+		} else if bw > 0 {
+			mask = (uint32(1) << bw) - 1
+		}
+		for i := range vals {
+			vals[i] = rng.Uint32() & mask
+		}
+		packed := bp128PackBlock(nil, vals[:], bw)
+		for _, hasPrev := range []bool{false, true} {
+			prevInit := uint32(0)
+			if hasPrev {
+				prevInit = 12345
+			}
+			bp128Unpack128Delta1(packed, bw, hasPrev, prevInit, &got)
+			prev := prevInit
+			hp := hasPrev
+			for i := range vals {
+				if hp {
+					prev = prev + vals[i] + 1
+				} else {
+					prev = vals[i]
+					hp = true
+				}
+				want[i] = prev
+			}
+			if got != want {
+				t.Fatalf("delta1 bw=%d hasPrev=%v mismatch: got[0..3]=%v want[0..3]=%v", bw, hasPrev, got[:4], want[:4])
+			}
+		}
+		bp128Unpack128Add1(packed, bw, &got)
+		for i := range vals {
+			want[i] = vals[i] + 1
+		}
+		if got != want {
+			t.Fatalf("add1 bw=%d mismatch: got[0..3]=%v want[0..3]=%v", bw, got[:4], want[:4])
+		}
+	}
+}
