@@ -390,6 +390,34 @@ func pprInto(
 				continue
 			}
 
+			if unfilteredOut && delta == nil && base != nil && len(outOffsets) > 0 {
+				for pos := start; pos < end; pos++ {
+					v := outEdges[pos].Target
+					var rv uint64
+					if touchedEpoch[v] != epoch {
+						touchedEpoch[v] = epoch
+						pArr[v] = 0
+						rv = perEdge
+						rArr[v] = rv
+						touched = append(touched, v)
+					} else {
+						rv = rArr[v] + perEdge
+						rArr[v] = rv
+					}
+					if queuedEpoch[v] != epoch && rv >= eps {
+						var vDeg uint64
+						if v < baseNodeCount {
+							vOff := outOffsets[v : v+2]
+							vDeg = vOff[1] - vOff[0]
+						}
+						if vDeg == 0 || rv/vDeg >= eps {
+							enqueue(v)
+						}
+					}
+				}
+				continue
+			}
+
 			for pos := start; pos < end; pos++ {
 				v := outEdges[pos].Target
 				if touchedEpoch[v] != epoch {

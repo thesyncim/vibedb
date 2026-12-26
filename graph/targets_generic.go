@@ -9,10 +9,18 @@ import (
 )
 
 func appendTargets(dst []NodeID, edges []vgraph.CSREdge) []NodeID {
+	n := len(edges)
+	if n == 0 {
+		return dst
+	}
 	start := len(dst)
-	dst = slices.Grow(dst, len(edges))[:start+len(edges)]
+	if cap(dst)-start < n {
+		dst = slices.Grow(dst, n)
+	}
+	dst = dst[:start+n]
+	out := dst[start:]
 	for i, e := range edges {
-		dst[start+i] = NodeID(e.Target)
+		out[i] = NodeID(e.Target)
 	}
 	return dst
 }

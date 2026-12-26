@@ -679,6 +679,8 @@ func typedWalkInto(
 		}
 
 		transBuf := scratch.transBuf
+		sealedCSR := src == nil && delta == nil && base != nil
+		hasDFASpan := dfaSpan.Active
 		for head := 0; head < len(scratch.queue); head++ {
 			cur := scratch.queue[head]
 			u := cur.node
@@ -703,7 +705,17 @@ func typedWalkInto(
 				var scanned uint32
 				for {
 					var edges []CSREdge
-					if src != nil {
+					if sealedCSR {
+						if u < baseNodeCount {
+							if stepDir == DirOut && len(outOffsets) > 0 {
+								off := outOffsets[u : u+2]
+								edges = outEdges[off[0]:off[1]]
+							} else if stepDir == DirIn && len(inOffsets) > 0 {
+								off := inOffsets[u : u+2]
+								edges = inEdges[off[0]:off[1]]
+							}
+						}
+					} else if src != nil {
 						var err error
 						edges, skip, err = src.Page(u, stepDir, skip)
 						if err != nil {
@@ -711,7 +723,7 @@ func typedWalkInto(
 							scratch.ResetStats()
 							return out[:startOutLen], 0, err
 						}
-					} else if delta == nil || !delta.nodeHasDelta(u) {
+					} else if !delta.nodeHasDelta(u) {
 						if u < baseNodeCount {
 							if stepDir == DirOut && len(outOffsets) > 0 {
 								edges = outEdges[outOffsets[u]:outOffsets[u+1]]
@@ -743,13 +755,33 @@ func typedWalkInto(
 						}
 						for j := range stateTrans {
 							tr := &stateTrans[j]
-							if !walkTransitionMatchesEdge(base, delta, tr, typeClass, dfaSpan, stepDir, e, src, &spanErr) {
-								if spanErr != nil {
-									scratch.clearTouched()
-									scratch.ResetStats()
-									return out[:startOutLen], 0, spanErr
-								}
+							if tr.Dir&stepDir == 0 {
 								continue
+							}
+							if !tr.MatchAllTypes {
+								cls := e.Type
+								if typeClass != nil {
+									cls = typeClass[e.Type]
+								}
+								if cls >= 64 || (tr.EdgeTypeMask&(uint64(1)<<cls)) == 0 {
+									continue
+								}
+							}
+							if (e.Cond & tr.CondMask) != tr.CondEq {
+								continue
+							}
+							if tr.MinConfidence > 0 && e.Conf < tr.MinConfidence {
+								continue
+							}
+							if (hasDFASpan && !tr.SkipDFASpanFilter) || tr.SpanFilter.Active {
+								if !walkTransitionMatchesEdge(base, delta, tr, typeClass, dfaSpan, stepDir, e, src, &spanErr) {
+									if spanErr != nil {
+										scratch.clearTouched()
+										scratch.ResetStats()
+										return out[:startOutLen], 0, spanErr
+									}
+									continue
+								}
 							}
 							nextDay := effDay
 							if tr.FreezeDay && e.FromDay != UnknownDay {

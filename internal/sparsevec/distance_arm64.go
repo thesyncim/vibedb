@@ -14,8 +14,28 @@ func init() {
 
 func chunkMaxes16NEON(scores []float32, dst []float32) {
 	chunks := len(scores) >> 4
+	if chunks == 0 {
+		return
+	}
 	dst = dst[:chunks]
-	for c := 0; c < chunks; c++ {
+	_ = scores[(chunks<<4)-1]
+	c := 0
+	for ; c+2 <= chunks; c += 2 {
+		base := c << 4
+		p0 := (*[16]float32)(scores[base : base+16])
+		p1 := (*[16]float32)(scores[base+16 : base+32])
+		a0 := archsimd.LoadFloat32x4Array((*[4]float32)(p0[0:4]))
+		a1 := archsimd.LoadFloat32x4Array((*[4]float32)(p0[4:8]))
+		a2 := archsimd.LoadFloat32x4Array((*[4]float32)(p0[8:12]))
+		a3 := archsimd.LoadFloat32x4Array((*[4]float32)(p0[12:16]))
+		b0 := archsimd.LoadFloat32x4Array((*[4]float32)(p1[0:4]))
+		b1 := archsimd.LoadFloat32x4Array((*[4]float32)(p1[4:8]))
+		b2 := archsimd.LoadFloat32x4Array((*[4]float32)(p1[8:12]))
+		b3 := archsimd.LoadFloat32x4Array((*[4]float32)(p1[12:16]))
+		dst[c] = a0.Max(a1).Max(a2.Max(a3)).ReduceMax()
+		dst[c+1] = b0.Max(b1).Max(b2.Max(b3)).ReduceMax()
+	}
+	for ; c < chunks; c++ {
 		base := c << 4
 		ps := (*[16]float32)(scores[base : base+16])
 		v0 := archsimd.LoadFloat32x4Array((*[4]float32)(ps[0:4]))
@@ -39,12 +59,41 @@ func collectWindowCandsNEON(scores []float32, cutoff float32, dst []windowCand) 
 		v1 := archsimd.LoadFloat32x4Array((*[4]float32)(ps[4:8]))
 		v2 := archsimd.LoadFloat32x4Array((*[4]float32)(ps[8:12]))
 		v3 := archsimd.LoadFloat32x4Array((*[4]float32)(ps[12:16]))
-		m := v0.Max(v1).Max(v2.Max(v3)).ReduceMax()
+		m01 := v0.Max(v1)
+		m23 := v2.Max(v3)
+		m := m01.Max(m23).ReduceMax()
 		if m > 0 {
 			if m > cutoff {
-				for k := i; k < i+16; k++ {
-					if s := scores[k]; s > cutoff {
-						dst = append(dst, windowCand{off: uint32(k), score: s})
+				if m01.ReduceMax() > cutoff {
+					if v0.ReduceMax() > cutoff {
+						for k := 0; k < 4; k++ {
+							if s := ps[k]; s > cutoff {
+								dst = append(dst, windowCand{off: uint32(i + k), score: s})
+							}
+						}
+					}
+					if v1.ReduceMax() > cutoff {
+						for k := 4; k < 8; k++ {
+							if s := ps[k]; s > cutoff {
+								dst = append(dst, windowCand{off: uint32(i + k), score: s})
+							}
+						}
+					}
+				}
+				if m23.ReduceMax() > cutoff {
+					if v2.ReduceMax() > cutoff {
+						for k := 8; k < 12; k++ {
+							if s := ps[k]; s > cutoff {
+								dst = append(dst, windowCand{off: uint32(i + k), score: s})
+							}
+						}
+					}
+					if v3.ReduceMax() > cutoff {
+						for k := 12; k < 16; k++ {
+							if s := ps[k]; s > cutoff {
+								dst = append(dst, windowCand{off: uint32(i + k), score: s})
+							}
+						}
 					}
 				}
 			}
@@ -142,19 +191,23 @@ func dotNEON(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) float
 	nb4 := nb - 3
 
 	for i < na4 && j < nb4 {
-		// Hint bounds check elimination once per iteration.
-		aLast := aIdx[i+3]
 		bFirst := bIdx[j]
-		if aLast < bFirst {
+		for aIdx[i+3] < bFirst {
 			i += 4
-			continue
+			if i >= na4 {
+				goto tail
+			}
 		}
-		bLast := bIdx[j+3]
 		aFirst := aIdx[i]
-		if bLast < aFirst {
+		if bIdx[j+3] < aFirst {
 			j += 4
+			for j < nb4 && bIdx[j+3] < aFirst {
+				j += 4
+			}
 			continue
 		}
+		aLast := aIdx[i+3]
+		bLast := bIdx[j+3]
 
 		// Blocks [i..i+3] and [j..j+3] overlap: match all 4 lanes of A against B.
 		vb := archsimd.LoadUint32x4Array((*[4]uint32)(bIdx[j : j+4]))
@@ -186,6 +239,7 @@ func dotNEON(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) float
 		}
 	}
 
+tail:
 	sum := sumF32x4ToF64(acc)
 	for i < na && j < nb {
 		ai := aIdx[i]
@@ -204,8 +258,8 @@ func dotNEON(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) float
 }
 
 // l2SqNEON computes exact squared L2 distance without norm-cancellation loss,
-// accelerating disjoint 4-element blocks with NEON FMA while merging overlapping
-// blocks directly via (a - b)^2.
+// using 4x4 NEON block intersection to square unmatched blocks via FMLA and
+// merging only matching blocks directly via (a - b)^2.
 func l2SqNEON(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) float32 {
 	na, nb := len(aIdx), len(bIdx)
 	if na > len(aVal) {
@@ -227,22 +281,76 @@ func l2SqNEON(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) floa
 		return float32(float64(normSqNEON(aVal)) + float64(normSqNEON(bVal)))
 	}
 
-	acc := archsimd.BroadcastFloat32x4(0)
+	accA := archsimd.BroadcastFloat32x4(0)
+	accB := archsimd.BroadcastFloat32x4(0)
 	var sum float64
 	i, j := 0, 0
-	for i < na && j < nb {
-		if i+4 <= na && aIdx[i+3] < bIdx[j] {
+	na4 := na - 3
+	nb4 := nb - 3
+	for i < na4 && j < nb4 {
+		bFirst := bIdx[j]
+		for aIdx[i+3] < bFirst {
 			va := archsimd.LoadFloat32x4Array((*[4]float32)(aVal[i : i+4]))
-			acc = va.MulAdd(va, acc)
+			accA = va.MulAdd(va, accA)
 			i += 4
+			if i >= na4 {
+				goto tail
+			}
+		}
+		aFirst := aIdx[i]
+		if bIdx[j+3] < aFirst {
+			for j < nb4 && bIdx[j+3] < aFirst {
+				vb := archsimd.LoadFloat32x4Array((*[4]float32)(bVal[j : j+4]))
+				accB = vb.MulAdd(vb, accB)
+				j += 4
+			}
 			continue
 		}
-		if j+4 <= nb && bIdx[j+3] < aIdx[i] {
-			vb := archsimd.LoadFloat32x4Array((*[4]float32)(bVal[j : j+4]))
-			acc = vb.MulAdd(vb, acc)
-			j += 4
+		aLast := aIdx[i+3]
+		bLast := bIdx[j+3]
+		vb := archsimd.LoadUint32x4Array((*[4]uint32)(bIdx[j : j+4]))
+		m0 := archsimd.BroadcastUint32x4(aFirst).Equal(vb)
+		m1 := archsimd.BroadcastUint32x4(aIdx[i+1]).Equal(vb)
+		m2 := archsimd.BroadcastUint32x4(aIdx[i+2]).Equal(vb)
+		m3 := archsimd.BroadcastUint32x4(aLast).Equal(vb)
+		if m0.Or(m1).Or(m2.Or(m3)).ToInt32x4().ReduceMin() == 0 {
+			// No index in [i..i+3] matches any index in [j..j+3]. Because both
+			// slices are strictly ascending, aLast != bLast and the smaller block
+			// is strictly disjoint from all remaining elements of the other slice.
+			if aLast < bLast {
+				va := archsimd.LoadFloat32x4Array((*[4]float32)(aVal[i : i+4]))
+				accA = va.MulAdd(va, accA)
+				i += 4
+			} else {
+				vbf := archsimd.LoadFloat32x4Array((*[4]float32)(bVal[j : j+4]))
+				accB = vbf.MulAdd(vbf, accB)
+				j += 4
+			}
 			continue
 		}
+		iEnd, jEnd := i+4, j+4
+		for i < iEnd && j < jEnd {
+			ai := aIdx[i]
+			bj := bIdx[j]
+			if ai == bj {
+				d := float64(aVal[i]) - float64(bVal[j])
+				sum += d * d
+				i++
+				j++
+			} else if ai < bj {
+				v := float64(aVal[i])
+				sum += v * v
+				i++
+			} else {
+				v := float64(bVal[j])
+				sum += v * v
+				j++
+			}
+		}
+	}
+
+tail:
+	for i < na && j < nb {
 		ai := aIdx[i]
 		bj := bIdx[j]
 		if ai == bj {
@@ -260,7 +368,7 @@ func l2SqNEON(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) floa
 			j++
 		}
 	}
-	sum += sumF32x4ToF64(acc)
+	sum += sumF32x4ToF64(accA.Add(accB))
 	if i < na {
 		sum += float64(normSqNEON(aVal[i:]))
 	}

@@ -208,6 +208,40 @@ func dotScalar(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) flo
 
 	var sum float64
 	i, j := 0, 0
+	na4, nb4 := na-3, nb-3
+	for i < na4 && j < nb4 {
+		bFirst := bIdx[j]
+		for aIdx[i+3] < bFirst {
+			i += 4
+			if i >= na4 {
+				goto tail
+			}
+		}
+		aFirst := aIdx[i]
+		if bIdx[j+3] < aFirst {
+			j += 4
+			for j < nb4 && bIdx[j+3] < aFirst {
+				j += 4
+			}
+			continue
+		}
+		iEnd, jEnd := i+4, j+4
+		for i < iEnd && j < jEnd {
+			ai := aIdx[i]
+			bj := bIdx[j]
+			if ai == bj {
+				sum += float64(aVal[i]) * float64(bVal[j])
+				i++
+				j++
+			} else if ai < bj {
+				i++
+			} else {
+				j++
+			}
+		}
+	}
+
+tail:
 	for i < na && j < nb {
 		ai := aIdx[i]
 		bj := bIdx[j]

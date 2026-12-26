@@ -169,18 +169,23 @@ func dotAVX2(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) float
 	nb8 := nb - 7
 
 	for i < na4 && j < nb8 {
-		aLast := aIdx[i+3]
 		bFirst := bIdx[j]
-		if aLast < bFirst {
+		for aIdx[i+3] < bFirst {
 			i += 4
-			continue
+			if i >= na4 {
+				goto tail
+			}
 		}
-		bLast := bIdx[j+7]
 		aFirst := aIdx[i]
-		if bLast < aFirst {
+		if bIdx[j+7] < aFirst {
 			j += 8
+			for j < nb8 && bIdx[j+7] < aFirst {
+				j += 8
+			}
 			continue
 		}
+		aLast := aIdx[i+3]
+		bLast := bIdx[j+7]
 
 		vb := archsimd.LoadUint32x8Array((*[8]uint32)(bIdx[j : j+8]))
 
@@ -209,6 +214,7 @@ func dotAVX2(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) float
 		}
 	}
 
+tail:
 	sum := sumF32x8ToF64(acc)
 	for i < na && j < nb {
 		ai := aIdx[i]
