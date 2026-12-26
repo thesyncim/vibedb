@@ -69,6 +69,9 @@ func ReserveN(count int) (addresses []string, err error) {
 	if count == 0 {
 		return nil, nil
 	}
+	if count > High-Low {
+		return nil, fmt.Errorf("%w: requested %d ports in [%d,%d)", ErrExhausted, count, Low, High)
+	}
 	listeners := make([]net.Listener, 0, count)
 	defer func() {
 		for index := len(listeners) - 1; index >= 0; index-- {

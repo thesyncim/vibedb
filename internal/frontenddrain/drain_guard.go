@@ -100,7 +100,6 @@ type DrainCoordinator struct {
 
 	mu            sync.Mutex
 	activeDrainID [32]byte
-	drained       bool
 	waitCh        chan struct{}
 
 	// Atomic diagnostic counters.
@@ -126,11 +125,7 @@ func (c *DrainCoordinator) AdmitSession() (SessionLease, error) {
 	}
 	for {
 		cur := c.state.Load()
-		if cur&coordDrainingBit != 0 {
-			c.rejectedDraining.Add(1)
-			return SessionLease{}, ErrDrainInProgress
-		}
-		if cur&coordActiveMask == coordActiveMask {
+		if cur&coordDrainingBit != 0 || cur&coordActiveMask == coordActiveMask {
 			c.rejectedDraining.Add(1)
 			return SessionLease{}, ErrDrainInProgress
 		}
@@ -212,23 +207,17 @@ func (c *DrainCoordinator) StartDrain(drainID [32]byte) error {
 		return ErrDrainAlreadyStarted
 	}
 	c.activeDrainID = drainID
-	c.drained = false
-	for {
-		cur := c.state.Load()
-		if c.state.CompareAndSwap(cur, cur|coordDrainingBit) {
-			break
-		}
-	}
+	c.state.Or(coordDrainingBit)
 	c.coordState.Store(uint32(CoordinatorDraining))
 	c.drainsStarted.Add(1)
 	return nil
 }
 
 func (c *DrainCoordinator) tryMarkDrainedLocked(drainID [32]byte) bool {
-	if c.activeDrainID != drainID || c.state.Load()&coordDrainingBit == 0 || c.state.Load()&coordActiveMask != 0 {
+	cur := c.state.Load()
+	if c.activeDrainID != drainID || cur&coordDrainingBit == 0 || cur&coordActiveMask != 0 {
 		return false
 	}
-	c.drained = true
 	c.coordState.Store(uint32(CoordinatorDrained))
 	c.drainsCompleted.Add(1)
 	return true
@@ -269,13 +258,16 @@ func (c *DrainCoordinator) WaitDrain(ctx context.Context, drainID [32]byte, maxW
 	}
 	c.mu.Unlock()
 
-	cleanupWaiter := func() {
+	finishWait := func() (drained bool, active uint64) {
 		c.mu.Lock()
 		if c.waitCh == ch {
 			c.waitCh = nil
 			c.state.And(^coordWaiterBit)
 		}
+		drained = c.tryMarkDrainedLocked(drainID)
+		active = c.state.Load() & coordActiveMask
 		c.mu.Unlock()
+		return drained, active
 	}
 
 	var timer *time.Timer
@@ -292,39 +284,24 @@ func (c *DrainCoordinator) WaitDrain(ctx context.Context, drainID [32]byte, maxW
 
 	select {
 	case <-ch:
-		cleanupWaiter()
-		c.mu.Lock()
-		ok := c.tryMarkDrainedLocked(drainID)
-		c.mu.Unlock()
-		if ok {
+		if drained, _ := finishWait(); drained {
 			return nil
 		}
 		return ErrDrainIDMismatch
 	case <-timerCh:
-		cleanupWaiter()
-		if c.state.Load()&coordActiveMask == 0 {
-			c.mu.Lock()
-			ok := c.tryMarkDrainedLocked(drainID)
-			c.mu.Unlock()
-			if ok {
-				return nil
-			}
+		drained, active := finishWait()
+		if drained {
+			return nil
 		}
 		c.drainsStalled.Add(1)
 		return &DrainTimeoutError{
 			DrainID:        drainID,
-			ActiveSessions: c.state.Load() & coordActiveMask,
+			ActiveSessions: active,
 			Elapsed:        time.Since(start),
 		}
 	case <-ctxDone:
-		cleanupWaiter()
-		if c.state.Load()&coordActiveMask == 0 {
-			c.mu.Lock()
-			ok := c.tryMarkDrainedLocked(drainID)
-			c.mu.Unlock()
-			if ok {
-				return nil
-			}
+		if drained, _ := finishWait(); drained {
+			return nil
 		}
 		c.drainsCanceled.Add(1)
 		return ctx.Err()
@@ -347,7 +324,6 @@ func (c *DrainCoordinator) AbortDrain(drainID [32]byte) error {
 		c.waitCh = nil
 	}
 	c.activeDrainID = [32]byte{}
-	c.drained = false
 	c.state.And(^(coordDrainingBit | coordWaiterBit))
 	c.coordState.Store(uint32(CoordinatorOpen))
 	c.drainsAborted.Add(1)

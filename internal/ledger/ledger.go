@@ -179,6 +179,14 @@ func (l *Ledger) oldestEntry() uint64 {
 	return best
 }
 
+func (l *Ledger) removeSlot(slot uint64, class Class, bytes uint64, pinned bool) {
+	if !pinned {
+		l.wheelRemove(slot)
+	}
+	l.slab.subDebtCounter(class, bytes, pinned)
+	l.slab.freeSlot(slot)
+}
+
 // ReportDebt idempotently inserts or updates debt for (class, id).
 // Passing bytes == 0 removes any existing entry. Pinned entries retain their
 // pinned state while updating bytes/deadline and stay excluded from D_max.
@@ -191,13 +199,7 @@ func (l *Ledger) ReportDebt(class Class, id uint64, bytes uint64, deadline uint6
 		if slot == noSlot {
 			return
 		}
-		pinned := l.slab.entryPinned(slot)
-		oldBytes := l.slab.entryBytes(slot)
-		if !pinned {
-			l.wheelRemove(slot)
-		}
-		l.slab.subDebtCounter(class, oldBytes, pinned)
-		l.slab.freeSlot(slot)
+		l.removeSlot(slot, class, l.slab.entryBytes(slot), l.slab.entryPinned(slot))
 		return
 	}
 	if slot != noSlot {
@@ -209,23 +211,19 @@ func (l *Ledger) ReportDebt(class Class, id uint64, bytes uint64, deadline uint6
 		if oldDeadline != deadline {
 			if !pinned {
 				l.wheelRemove(slot)
-				l.slab.setDeadline(slot, deadline)
+			}
+			l.slab.setDeadline(slot, deadline)
+			if !pinned {
 				l.wheelInsert(slot)
-			} else {
-				l.slab.setDeadline(slot, deadline)
 			}
 		}
-		if l.slab.activeBytes > l.maxObservedDebtBytes {
-			l.maxObservedDebtBytes = l.slab.activeBytes
-		}
+		l.maxObservedDebtBytes = max(l.maxObservedDebtBytes, l.slab.activeBytes)
 		return
 	}
 	slot = l.slab.allocSlot(class, id, bytes, deadline)
 	l.slab.addDebtCounter(class, bytes, false)
 	l.wheelInsert(slot)
-	if l.slab.activeBytes > l.maxObservedDebtBytes {
-		l.maxObservedDebtBytes = l.slab.activeBytes
-	}
+	l.maxObservedDebtBytes = max(l.maxObservedDebtBytes, l.slab.activeBytes)
 }
 
 // PinDebt marks an existing debt entry as snapshot-pinned, excluding its bytes
@@ -261,9 +259,7 @@ func (l *Ledger) UnpinDebt(class Class, id uint64) bool {
 	l.slab.subDebtCounter(class, b, true)
 	l.slab.addDebtCounter(class, b, false)
 	l.wheelInsert(slot)
-	if l.slab.activeBytes > l.maxObservedDebtBytes {
-		l.maxObservedDebtBytes = l.slab.activeBytes
-	}
+	l.maxObservedDebtBytes = max(l.maxObservedDebtBytes, l.slab.activeBytes)
 	return true
 }
 
@@ -299,77 +295,67 @@ func (l *Ledger) RecordCommit(writeBytes uint64, retireFn RetireFunc) CommitTaxR
 			l.maxObservedCommitIORatio = ratio
 		}
 	}
-	if l.slab.activeBytes > l.maxObservedDebtBytes {
-		l.maxObservedDebtBytes = l.slab.activeBytes
-	}
-	if l.cfg.MaxDebtBytes > 0 && l.slab.activeBytes > l.cfg.MaxDebtBytes {
-		res.OverBudget = true
-		res.DelayBytes = l.slab.activeBytes - l.cfg.MaxDebtBytes
+	l.maxObservedDebtBytes = max(l.maxObservedDebtBytes, l.slab.activeBytes)
+	if res.OverBudget {
 		l.totalBackpressureEvents++
 	}
-	res.ActiveDebtBytes = l.slab.activeBytes
-	res.PinnedDebtBytes = l.slab.pinnedBytes
 	return res
 }
 
 // Maintain is an exported goroutine-free idle maintenance hook allowing the
 // host to retire oldest-deadline unpinned debt during quiet or read-only windows.
 func (l *Ledger) Maintain(budgetBytes uint64, retireFn RetireFunc) CommitTaxResult {
-	res := l.retireWithBudget(budgetBytes, retireFn)
+	return l.retireWithBudget(budgetBytes, retireFn)
+}
+
+func (l *Ledger) retireWithBudget(budget uint64, retireFn RetireFunc) CommitTaxResult {
+	res := CommitTaxResult{BudgetBytes: budget}
+	if budget != 0 && retireFn != nil && l.wheelOccupied != 0 {
+		remaining := budget
+		for remaining > 0 && l.wheelOccupied != 0 {
+			slot := l.oldestEntry()
+			if slot == noSlot {
+				break
+			}
+			class := l.slab.entryClass(slot)
+			id := l.slab.entryID(slot)
+			curBytes := l.slab.entryBytes(slot)
+
+			entryBudget := min(curBytes, remaining)
+			retired, ioSpent := retireFn(class, id, entryBudget)
+			if retired == 0 && ioSpent == 0 {
+				break
+			}
+			if ioSpent >= remaining {
+				remaining = 0
+			} else {
+				remaining -= ioSpent
+			}
+			res.IOSpent += ioSpent
+			l.totalIOSpent += ioSpent
+
+			if retired == 0 {
+				continue
+			}
+			if retired >= curBytes {
+				l.removeSlot(slot, class, curBytes, false)
+				res.RetiredBytes += curBytes
+				l.totalRetiredBytes += curBytes
+				res.RetiredCount++
+			} else {
+				newBytes := curBytes - retired
+				l.slab.setBytes(slot, newBytes)
+				l.slab.adjustDebtBytes(class, curBytes, newBytes, false)
+				res.RetiredBytes += retired
+				l.totalRetiredBytes += retired
+			}
+		}
+	}
 	if l.cfg.MaxDebtBytes > 0 && l.slab.activeBytes > l.cfg.MaxDebtBytes {
 		res.OverBudget = true
 		res.DelayBytes = l.slab.activeBytes - l.cfg.MaxDebtBytes
 	}
 	res.ActiveDebtBytes = l.slab.activeBytes
 	res.PinnedDebtBytes = l.slab.pinnedBytes
-	return res
-}
-
-func (l *Ledger) retireWithBudget(budget uint64, retireFn RetireFunc) CommitTaxResult {
-	res := CommitTaxResult{BudgetBytes: budget}
-	if budget == 0 || retireFn == nil || l.wheelOccupied == 0 {
-		return res
-	}
-	remaining := budget
-	for remaining > 0 && l.wheelOccupied != 0 {
-		slot := l.oldestEntry()
-		if slot == noSlot {
-			break
-		}
-		class := l.slab.entryClass(slot)
-		id := l.slab.entryID(slot)
-		curBytes := l.slab.entryBytes(slot)
-
-		entryBudget := min(curBytes, remaining)
-		retired, ioSpent := retireFn(class, id, entryBudget)
-		if retired == 0 && ioSpent == 0 {
-			break
-		}
-		if ioSpent >= remaining {
-			remaining = 0
-		} else {
-			remaining -= ioSpent
-		}
-		res.IOSpent += ioSpent
-		l.totalIOSpent += ioSpent
-
-		if retired == 0 {
-			continue
-		}
-		if retired >= curBytes {
-			l.wheelRemove(slot)
-			l.slab.subDebtCounter(class, curBytes, false)
-			l.slab.freeSlot(slot)
-			res.RetiredBytes += curBytes
-			l.totalRetiredBytes += curBytes
-			res.RetiredCount++
-		} else {
-			newBytes := curBytes - retired
-			l.slab.setBytes(slot, newBytes)
-			l.slab.adjustDebtBytes(class, curBytes, newBytes, false)
-			res.RetiredBytes += retired
-			l.totalRetiredBytes += retired
-		}
-	}
 	return res
 }

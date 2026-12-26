@@ -123,13 +123,13 @@ func (r *Rows) fill() {
 func (r *Rows) end() {
 	r.oneKey[0], r.oneFound[0] = nil, false
 	keys, found := r.keys, r.found
-	if len(keys) == 1 && &keys[0] == &r.oneKey[0] {
+	if cap(keys) == len(r.oneKey) && &keys[:1][0] == &r.oneKey[0] {
 		keys = nil
 	} else {
 		clear(keys)
 		keys = keys[:0]
 	}
-	if len(found) == 1 && &found[0] == &r.oneFound[0] {
+	if cap(found) == len(r.oneFound) && &found[:1][0] == &r.oneFound[0] {
 		found = nil
 	} else {
 		found = found[:0]

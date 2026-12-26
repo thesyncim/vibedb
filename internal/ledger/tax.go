@@ -37,14 +37,10 @@ func DefaultConfig() Config {
 
 // Validate checks that c contains finite, non-negative parameters.
 func (c Config) Validate() error {
-	if math.IsNaN(c.TaxRateTau) || math.IsInf(c.TaxRateTau, 0) || c.TaxRateTau < 0 {
-		return ErrInvalidConfig
-	}
-	if math.IsNaN(c.DebtGenPerWrite) || math.IsInf(c.DebtGenPerWrite, 0) || c.DebtGenPerWrite < 0 {
-		return ErrInvalidConfig
-	}
-	if math.IsNaN(c.RetireCostPerDebt) || math.IsInf(c.RetireCostPerDebt, 0) || c.RetireCostPerDebt < 0 {
-		return ErrInvalidConfig
+	for _, v := range [3]float64{c.TaxRateTau, c.DebtGenPerWrite, c.RetireCostPerDebt} {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return ErrInvalidConfig
+		}
 	}
 	if c.InitialCapacity < 0 {
 		return ErrInvalidConfig

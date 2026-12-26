@@ -191,3 +191,16 @@ func TestUpdateSharesRowsInOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestRowsEndDropsReslicedInlineBuffers(t *testing.T) {
+	var r Rows
+	r.Keys = []string{"a"}
+	r.size = 1
+	r.fill()
+	// Reslice to len=0 while cap=1 still points into oneKey/oneFound.
+	r.keys, r.found = r.keys[:0], r.found[:0]
+	r.end()
+	if r.keys != nil || r.found != nil {
+		t.Fatalf("end retained inline backing slice: keys cap=%d found cap=%d", cap(r.keys), cap(r.found))
+	}
+}

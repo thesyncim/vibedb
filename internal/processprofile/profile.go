@@ -26,8 +26,11 @@ func StartFromEnv(label string) (stop func(), err error) {
 	duration := 60 * time.Second
 	if value := os.Getenv("VIBEDB_PROFILE_DURATION"); value != "" {
 		duration, err = time.ParseDuration(value)
-		if err != nil || duration < time.Second || duration > 5*time.Minute {
-			return nil, fmt.Errorf("invalid profile duration")
+		if err != nil {
+			return nil, fmt.Errorf("invalid profile duration %q: %w", value, err)
+		}
+		if duration < time.Second || duration > 5*time.Minute {
+			return nil, fmt.Errorf("invalid profile duration %q: must be between 1s and 5m", value)
 		}
 	}
 	info, err := os.Stat(dir)
@@ -40,17 +43,25 @@ func StartFromEnv(label string) (stop func(), err error) {
 		return nil, err
 	}
 	recorder := trace.NewFlightRecorder(trace.FlightRecorderConfig{MinAge: duration, MaxBytes: 16 << 20})
+	recorderStarted, started := false, false
+	defer func() {
+		if started {
+			return
+		}
+		if recorderStarted {
+			recorder.Stop()
+		}
+		_ = cpu.Close()
+		_ = os.Remove(cpu.Name())
+	}()
 	if err = recorder.Start(); err != nil {
-		_ = cpu.Close()
-		_ = os.Remove(cpu.Name())
 		return nil, err
 	}
+	recorderStarted = true
 	if err = pprof.StartCPUProfile(cpu); err != nil {
-		recorder.Stop()
-		_ = cpu.Close()
-		_ = os.Remove(cpu.Name())
 		return nil, err
 	}
+	started = true
 	var once sync.Once
 	finish := func() {
 		once.Do(func() {

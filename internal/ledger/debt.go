@@ -70,7 +70,6 @@ const (
 	offPrev       = 4
 	offNext       = 5
 	metaPinnedBit = uint64(1) << 8
-	metaUsedBit   = uint64(1) << 9
 	metaClassMask = uint64(0xff)
 )
 
@@ -267,7 +266,7 @@ func (s *debtSlab) allocSlot(class Class, id, bytes, deadline uint64) uint64 {
 	s.words[b+offID] = id
 	s.words[b+offBytes] = bytes
 	s.words[b+offDeadline] = deadline
-	s.words[b+offMeta] = uint64(class) | metaUsedBit
+	s.words[b+offMeta] = uint64(class)
 	s.words[b+offPrev] = noSlot
 	s.words[b+offNext] = noSlot
 	s.insertHashOnly(slot)

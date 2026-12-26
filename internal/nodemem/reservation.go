@@ -51,6 +51,14 @@ type Reservation struct {
 	prev, next *Reservation
 }
 
+func (r *Reservation) ensureShard() uint8 {
+	if !r.shardAssigned {
+		r.shard = pickShard()
+		r.shardAssigned = true
+	}
+	return r.shard
+}
+
 // Begin starts a statement against l (nil: inactive). If r was left active
 // from a prior statement (for example after a recovered panic), Begin releases
 // any leftover charge first so neither the query share nor the shed registry
@@ -59,10 +67,7 @@ func (r *Reservation) Begin(l *Ledger) {
 	if r.ledger.Load() != nil {
 		r.Release()
 	}
-	if !r.shardAssigned {
-		r.shard = pickShard()
-		r.shardAssigned = true
-	}
+	r.ensureShard()
 	r.epoch++
 	if r.epoch == 0 {
 		r.epoch = 1
