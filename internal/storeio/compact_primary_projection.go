@@ -200,24 +200,21 @@ func compactProjectionValueLenPtr(v *compactStreamView, row int) (length, peak i
 		if !ok {
 			return 0, 0, false
 		}
-		var digits [20]byte
-		nDigits := len(strconv.AppendInt(digits[:0], value, 10))
+		nDigits := canonicalIntRenderedLen(value)
 		return nDigits, nDigits, true
 	case compactStreamDelta:
 		value, ok := unifiedDeltaIntegerValue(*v, row)
 		if !ok {
 			return 0, 0, false
 		}
-		var digits [20]byte
-		nDigits := len(strconv.AppendInt(digits[:0], value, 10))
+		nDigits := canonicalIntRenderedLen(value)
 		return nDigits, nDigits, true
 	case compactStreamDeltaPack:
 		value, ok := unifiedPackedDeltaIntegerValue(*v, row)
 		if !ok {
 			return 0, 0, false
 		}
-		var digits [20]byte
-		nDigits := len(strconv.AppendInt(digits[:0], value, 10))
+		nDigits := canonicalIntRenderedLen(value)
 		return nDigits, nDigits, true
 	case compactStreamDate:
 		if v.width > 32 || len(v.data) < 4 {
@@ -237,8 +234,7 @@ func compactProjectionValueLenPtr(v *compactStreamView, row int) (length, peak i
 		if !okPrefix || !okSuffix {
 			return 0, 0, false
 		}
-		var digits [20]byte
-		width := len(strconv.AppendUint(digits[:0], uint64(value), 10))
+		width := canonicalIntRenderedLen(value)
 		if v.data[0]&1 != 0 {
 			if len(v.data) < 2 || int(v.data[1]) < width {
 				return 0, 0, false
@@ -406,7 +402,17 @@ func (s *compactProjectionSequentialState) advance(
 				uint64(bit+s.width) > uint64(available)*8 {
 				return false
 			}
-			u := compactReadBits(v.data[s.cursor:], bit, s.width)
+			var u uint64
+			if s.width <= 56 {
+				byteAt := bit >> 3
+				if byteAt+8 <= available {
+					u = (binary.LittleEndian.Uint64(v.data[s.cursor+byteAt:]) >> uint(bit&7)) & ((uint64(1) << uint(s.width)) - 1)
+				} else {
+					u = compactReadBits(v.data[s.cursor:], bit, s.width)
+				}
+			} else {
+				u = compactReadBits(v.data[s.cursor:], bit, s.width)
+			}
 			delta := int64(u>>1) ^ -int64(u&1)
 			value, ok := unifiedCheckedIntegerAdd(s.value, delta)
 			if !ok {
@@ -423,9 +429,17 @@ func (s *compactProjectionSequentialState) advance(
 	if s.cursor < 0 || s.cursor >= len(v.data) {
 		return false
 	}
-	u, n, ok := readCompactUvarint(v.data[s.cursor:])
-	if !ok || n <= 0 || n > len(v.data)-s.cursor {
-		return false
+	var u uint64
+	var n int
+	if b := v.data[s.cursor]; b < 0x80 {
+		u = uint64(b)
+		n = 1
+	} else {
+		var ok bool
+		u, n, ok = readCompactUvarint(v.data[s.cursor:])
+		if !ok || n <= 0 || n > len(v.data)-s.cursor {
+			return false
+		}
 	}
 	delta := int64(u>>1) ^ -int64(u&1)
 	value, ok := unifiedCheckedIntegerAdd(s.value, delta)
@@ -724,17 +738,18 @@ func compactProjectionStreamAt(
 		return compactStreamView{}, false
 	}
 	streamRaw := entry.streamRaw
-	for at := 0; at <= hole; at++ {
-		stream, admitted := admittedCompactStreamWithDict(streamRaw, entry.dict)
-		if !admitted || !stream.matchesShapeRows(entry.rows, leafRows) {
+	for at := 0; at < hole; at++ {
+		encLen, okLen := compactStreamEncodedLen(streamRaw)
+		if !okLen {
 			return compactStreamView{}, false
 		}
-		if at == hole {
-			return stream, true
-		}
-		streamRaw = streamRaw[stream.encoded:]
+		streamRaw = streamRaw[encLen:]
 	}
-	return compactStreamView{}, false
+	stream, admitted := admittedCompactStreamWithDict(streamRaw, entry.dict)
+	if !admitted || !stream.matchesShapeRows(entry.rows, leafRows) {
+		return compactStreamView{}, false
+	}
+	return stream, true
 }
 
 // prepareUnifiedProjectionShape resolves all requested paths and records their

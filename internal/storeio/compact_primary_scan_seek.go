@@ -76,14 +76,30 @@ func (s *compactStreamSequentialState) seek(v *compactStreamView, row int) {
 					next.value = decodePackedDeltaSteps(next.value, v.data[next.cursor:], next.width, within-1)
 				}
 			} else {
+				data := v.data
+				cur := next.cursor
+				val := next.value
 				for i := 1; i < within; i++ {
-					value, n, ok := readCompactUvarint(v.data[next.cursor:])
-					if !ok {
+					if cur >= len(data) {
 						return
 					}
-					next.cursor += n
-					next.value += int64(value>>1) ^ -int64(value&1)
+					var value uint64
+					if b := data[cur]; b < 0x80 {
+						value = uint64(b)
+						cur++
+					} else {
+						var n int
+						var ok bool
+						value, n, ok = readCompactUvarint(data[cur:])
+						if !ok {
+							return
+						}
+						cur += n
+					}
+					val += int64(value>>1) ^ -int64(value&1)
 				}
+				next.cursor = cur
+				next.value = val
 			}
 		}
 	case compactStreamAlphabet:
@@ -127,6 +143,40 @@ func (s *compactStreamSequentialState) seek(v *compactStreamView, row int) {
 				return
 			}
 			steps = 0
+		} else if lw <= 16 {
+			data := v.data
+			lenMask := (uint64(1) << uint(lw)) - 1
+			uLW := uint(lw)
+			var word uint64
+			bitsLeft := 0
+			for range steps {
+				var delta uint64
+				if bitsLeft < lw {
+					byteOff := lBit >> 3
+					if byteOff+8 <= len(data) {
+						word = binary.LittleEndian.Uint64(data[byteOff:]) >> uint(lBit&7)
+						bitsLeft = 64 - (lBit & 7)
+					} else {
+						delta = compactReadBits(data, lBit, lw)
+						bitsLeft = 0
+						goto gotDelta
+					}
+				}
+				delta = word & lenMask
+				word >>= uLW
+				bitsLeft -= lw
+			gotDelta:
+				length := base + delta
+				if length > CommonPrimaryLeafMaxExtentBytes {
+					return
+				}
+				lBit += lw
+				valBit += int(length) * elemW
+				if valBit > maxBit {
+					return
+				}
+			}
+			steps = 0
 		}
 		for range steps {
 			var delta uint64
@@ -167,11 +217,39 @@ func (s *compactStreamSequentialState) skipAlphabet(v *compactStreamView, row in
 	}
 	skipped := row - s.next
 	symbols := int(s.value) * skipped
-	if s.width != 0 {
-		for range skipped {
-			symbols += int(compactReadBits(v.data, s.lengthBit, s.width))
-			s.lengthBit += s.width
+	if lw := s.width; lw != 0 {
+		lBit := s.lengthBit
+		data := v.data
+		if lw <= 16 {
+			lenMask := (uint64(1) << uint(lw)) - 1
+			uLW := uint(lw)
+			var word uint64
+			bitsLeft := 0
+			for range skipped {
+				if bitsLeft < lw {
+					byteOff := lBit >> 3
+					if byteOff+8 <= len(data) {
+						word = binary.LittleEndian.Uint64(data[byteOff:]) >> uint(lBit&7)
+						bitsLeft = 64 - (lBit & 7)
+					} else {
+						symbols += int(compactReadBits(data, lBit, lw))
+						lBit += lw
+						bitsLeft = 0
+						continue
+					}
+				}
+				symbols += int(word & lenMask)
+				word >>= uLW
+				bitsLeft -= lw
+				lBit += lw
+			}
+		} else {
+			for range skipped {
+				symbols += int(compactReadBits(data, lBit, lw))
+				lBit += lw
+			}
 		}
+		s.lengthBit = lBit
 	}
 	s.bit += symbols * int(v.width)
 	s.next = row

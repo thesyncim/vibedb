@@ -83,20 +83,14 @@ func maskAt(key []byte, off int) (tag, mask byte, err error) {
 	}
 }
 
-// base100Digits maps each base-100 pair 0..99 to its two ASCII decimal digits
-// without integer division in the hot decode loop.
-var base100Digits = [100][2]byte{
-	{'0', '0'}, {'0', '1'}, {'0', '2'}, {'0', '3'}, {'0', '4'}, {'0', '5'}, {'0', '6'}, {'0', '7'}, {'0', '8'}, {'0', '9'},
-	{'1', '0'}, {'1', '1'}, {'1', '2'}, {'1', '3'}, {'1', '4'}, {'1', '5'}, {'1', '6'}, {'1', '7'}, {'1', '8'}, {'1', '9'},
-	{'2', '0'}, {'2', '1'}, {'2', '2'}, {'2', '3'}, {'2', '4'}, {'2', '5'}, {'2', '6'}, {'2', '7'}, {'2', '8'}, {'2', '9'},
-	{'3', '0'}, {'3', '1'}, {'3', '2'}, {'3', '3'}, {'3', '4'}, {'3', '5'}, {'3', '6'}, {'3', '7'}, {'3', '8'}, {'3', '9'},
-	{'4', '0'}, {'4', '1'}, {'4', '2'}, {'4', '3'}, {'4', '4'}, {'4', '5'}, {'4', '6'}, {'4', '7'}, {'4', '8'}, {'4', '9'},
-	{'5', '0'}, {'5', '1'}, {'5', '2'}, {'5', '3'}, {'5', '4'}, {'5', '5'}, {'5', '6'}, {'5', '7'}, {'5', '8'}, {'5', '9'},
-	{'6', '0'}, {'6', '1'}, {'6', '2'}, {'6', '3'}, {'6', '4'}, {'6', '5'}, {'6', '6'}, {'6', '7'}, {'6', '8'}, {'6', '9'},
-	{'7', '0'}, {'7', '1'}, {'7', '2'}, {'7', '3'}, {'7', '4'}, {'7', '5'}, {'7', '6'}, {'7', '7'}, {'7', '8'}, {'7', '9'},
-	{'8', '0'}, {'8', '1'}, {'8', '2'}, {'8', '3'}, {'8', '4'}, {'8', '5'}, {'8', '6'}, {'8', '7'}, {'8', '8'}, {'8', '9'},
-	{'9', '0'}, {'9', '1'}, {'9', '2'}, {'9', '3'}, {'9', '4'}, {'9', '5'}, {'9', '6'}, {'9', '7'}, {'9', '8'}, {'9', '9'},
-}
+// base100DigitsU16 packs each base-100 pair 0..99 into one little-endian
+// uint16 for single-store emission in the hot decode loop.
+var base100DigitsU16 = func() (out [100]uint16) {
+	for i := range 100 {
+		out[i] = uint16('0'+i/10) | uint16('0'+i%10)<<8
+	}
+	return
+}()
 
 // numberSpan locates a number's parts starting at the sign byte. digitsStart and
 // digitsEnd bound the encoded base-100 digit-pair run, excluding the terminator.
@@ -456,15 +450,14 @@ func writeDecodedPairs(out, pairs []byte, valMask byte, n int) {
 	last := len(pairs) - 1
 	pos := 0
 	for k := 0; k < last; k++ {
-		d := base100Digits[(pairs[k]^valMask)-1]
-		out[pos] = d[0]
-		out[pos+1] = d[1]
+		binary.LittleEndian.PutUint16(out[pos:], base100DigitsU16[(pairs[k]^valMask)-1])
 		pos += 2
 	}
-	d := base100Digits[(pairs[last]^valMask)-1]
-	out[pos] = d[0]
+	d := base100DigitsU16[(pairs[last]^valMask)-1]
 	if n&1 == 0 {
-		out[pos+1] = d[1]
+		binary.LittleEndian.PutUint16(out[pos:], d)
+	} else {
+		out[pos] = byte(d)
 	}
 }
 
@@ -480,19 +473,17 @@ func appendDecodedPairsWithDot(dst, pairs []byte, valMask byte, n, dotAt int) []
 	fullBefore := dotAt / 2
 	pos := 0
 	for k := 0; k < fullBefore; k++ {
-		d := base100Digits[(pairs[k]^valMask)-1]
-		out[pos] = d[0]
-		out[pos+1] = d[1]
+		binary.LittleEndian.PutUint16(out[pos:], base100DigitsU16[(pairs[k]^valMask)-1])
 		pos += 2
 	}
 	k := fullBefore
 	if dotAt&1 == 1 {
-		d := base100Digits[(pairs[k]^valMask)-1]
-		out[pos] = d[0]
+		d := base100DigitsU16[(pairs[k]^valMask)-1]
+		out[pos] = byte(d)
 		out[pos+1] = '.'
 		pos += 2
 		if k*2+1 < n {
-			out[pos] = d[1]
+			out[pos] = byte(d >> 8)
 			pos++
 		}
 		k++
@@ -502,16 +493,15 @@ func appendDecodedPairsWithDot(dst, pairs []byte, valMask byte, n, dotAt int) []
 	}
 	last := len(pairs) - 1
 	for ; k < last; k++ {
-		d := base100Digits[(pairs[k]^valMask)-1]
-		out[pos] = d[0]
-		out[pos+1] = d[1]
+		binary.LittleEndian.PutUint16(out[pos:], base100DigitsU16[(pairs[k]^valMask)-1])
 		pos += 2
 	}
 	if k == last {
-		d := base100Digits[(pairs[last]^valMask)-1]
-		out[pos] = d[0]
+		d := base100DigitsU16[(pairs[last]^valMask)-1]
 		if n&1 == 0 {
-			out[pos+1] = d[1]
+			binary.LittleEndian.PutUint16(out[pos:], d)
+		} else {
+			out[pos] = byte(d)
 		}
 	}
 	return dst

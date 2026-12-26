@@ -42,8 +42,8 @@ func SmallInteger(key string) (int64, bool) {
 		}
 		v /= 10
 	}
-	for ; digits > 0; digits-- {
-		v *= 10
+	if digits > 0 {
+		v *= int64(pow10Uint64[digits])
 	}
 	if mask != 0 {
 		v = -v

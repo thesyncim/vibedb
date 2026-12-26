@@ -10,6 +10,7 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -184,7 +185,16 @@ func decodeExponent(key []byte, i int, mask byte) (decodedExponent, int, error) 
 	switch {
 	case header == expHeaderZero:
 		return decodedExponent{}, i, nil
-	case header > expHeaderZero && header < expHeaderWidePositive:
+	case header == expHeaderZero+1:
+		if i >= len(key) {
+			return decodedExponent{}, 0, ErrKeyTruncated
+		}
+		v := key[i] ^ mask
+		if v == 0 {
+			return decodedExponent{}, 0, ErrMalformedKey
+		}
+		return decodedExponent{compact: int64(v)}, i + 1, nil
+	case header > expHeaderZero+1 && header < expHeaderWidePositive:
 		n := int(header - expHeaderZero)
 		if i+n > len(key) {
 			return decodedExponent{}, 0, ErrKeyTruncated
@@ -993,6 +1003,28 @@ func AppendStringString(dst []byte, decoded string, direction Direction) ([]byte
 	payload := out[1 : 1+n]
 
 	i := 0
+	for ; i+32 <= n; i += 32 {
+		w0 := uint64(decoded[i]) | uint64(decoded[i+1])<<8 | uint64(decoded[i+2])<<16 | uint64(decoded[i+3])<<24 |
+			uint64(decoded[i+4])<<32 | uint64(decoded[i+5])<<40 | uint64(decoded[i+6])<<48 | uint64(decoded[i+7])<<56
+		w1 := uint64(decoded[i+8]) | uint64(decoded[i+9])<<8 | uint64(decoded[i+10])<<16 | uint64(decoded[i+11])<<24 |
+			uint64(decoded[i+12])<<32 | uint64(decoded[i+13])<<40 | uint64(decoded[i+14])<<48 | uint64(decoded[i+15])<<56
+		w2 := uint64(decoded[i+16]) | uint64(decoded[i+17])<<8 | uint64(decoded[i+18])<<16 | uint64(decoded[i+19])<<24 |
+			uint64(decoded[i+20])<<32 | uint64(decoded[i+21])<<40 | uint64(decoded[i+22])<<48 | uint64(decoded[i+23])<<56
+		w3 := uint64(decoded[i+24]) | uint64(decoded[i+25])<<8 | uint64(decoded[i+26])<<16 | uint64(decoded[i+27])<<24 |
+			uint64(decoded[i+28])<<32 | uint64(decoded[i+29])<<40 | uint64(decoded[i+30])<<48 | uint64(decoded[i+31])<<56
+		bad := (w0 | (w0 - 0x0101010101010101)) |
+			(w1 | (w1 - 0x0101010101010101)) |
+			(w2 | (w2 - 0x0101010101010101)) |
+			(w3 | (w3 - 0x0101010101010101))
+		if bad&0x8080808080808080 != 0 {
+			break
+		}
+		ow := payload[i : i+32 : i+32]
+		binary.LittleEndian.PutUint64(ow[0:8], w0^mask64)
+		binary.LittleEndian.PutUint64(ow[8:16], w1^mask64)
+		binary.LittleEndian.PutUint64(ow[16:24], w2^mask64)
+		binary.LittleEndian.PutUint64(ow[24:32], w3^mask64)
+	}
 	for ; i+8 <= n; i += 8 {
 		w := uint64(decoded[i]) |
 			uint64(decoded[i+1])<<8 |
@@ -1024,13 +1056,15 @@ slow:
 	}
 	dst = dst[:start+1+i]
 	tailStart := len(dst)
-	for j := i; j < n; j++ {
-		b := decoded[j]
-		if b == 0 {
-			dst = append(dst, 0, 0xff)
-		} else {
-			dst = append(dst, b)
+	for rem := decoded[i:]; len(rem) > 0; {
+		idx := strings.IndexByte(rem, 0)
+		if idx < 0 {
+			dst = append(dst, rem...)
+			break
 		}
+		dst = append(dst, rem[:idx]...)
+		dst = append(dst, 0, 0xff)
+		rem = rem[idx+1:]
 	}
 	dst = append(dst, 0, 0)
 	if mask != 0 {
@@ -1049,6 +1083,20 @@ func StringEncodedSize(decoded []byte) (int, bool) {
 	}
 	// Fast single-pass SWAR check: pure ASCII with no NUL bytes.
 	i := 0
+	for ; i+32 <= n; i += 32 {
+		sw := decoded[i : i+32 : i+32]
+		w0 := binary.LittleEndian.Uint64(sw[0:8])
+		w1 := binary.LittleEndian.Uint64(sw[8:16])
+		w2 := binary.LittleEndian.Uint64(sw[16:24])
+		w3 := binary.LittleEndian.Uint64(sw[24:32])
+		bad := (w0 | (w0 - 0x0101010101010101)) |
+			(w1 | (w1 - 0x0101010101010101)) |
+			(w2 | (w2 - 0x0101010101010101)) |
+			(w3 | (w3 - 0x0101010101010101))
+		if bad&0x8080808080808080 != 0 {
+			break
+		}
+	}
 	for ; i+8 <= n; i += 8 {
 		w := binary.LittleEndian.Uint64(decoded[i : i+8])
 		if (w|(w-0x0101010101010101))&0x8080808080808080 != 0 {
@@ -1139,30 +1187,92 @@ func appendJSONStringContent(
 	}
 	encodedBytes := 0
 	utf8Checked := false
+	mask64 := uint64(0)
+	if mask != 0 {
+		mask64 = ^uint64(0)
+	}
 	for i := 1; i < end; {
-		// Scan maximal clean printable ASCII run (valid UTF-8, non-zero, unescaped).
+		// SWAR 8-byte bulk scan + fused emit for clean printable ASCII runs
+		// (0x20 <= b <= 0x7f, b != '"', b != '\\').
 		runStart := i
-		for i < end {
-			b := raw[i]
-			if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
-				break
-			}
-			i++
-		}
-		if i > runStart {
-			runLen := i - runStart
-			encodedBytes += runLen
-			if emit {
-				if mask == 0 {
-					dst = append(dst, raw[runStart:i]...)
-				} else {
-					pos := len(dst)
-					dst = append(dst, raw[runStart:i]...)
-					invert(dst[pos:])
+		if emit && cap(dst)-len(dst) >= end-i {
+			pos := len(dst)
+			for ; i+8 <= end; i += 8 {
+				w := binary.LittleEndian.Uint64(raw[i : i+8])
+				xq := w ^ 0x2222222222222222
+				xb := w ^ 0x5c5c5c5c5c5c5c5c
+				bad := ((w - 0x2020202020202020) | w |
+					((xq - 0x0101010101010101) &^ xq) |
+					((xb - 0x0101010101010101) &^ xb)) & 0x8080808080808080
+				if bad != 0 {
+					tz := bits.TrailingZeros64(bad) >> 3
+					if tz > 0 {
+						out := dst[pos : pos+tz]
+						dst = dst[:pos+tz]
+						for k := 0; k < tz; k++ {
+							out[k] = raw[i+k] ^ mask
+						}
+						pos += tz
+						i += tz
+					}
+					encodedBytes += i - runStart
+					goto swarDone
 				}
+				dst = dst[:pos+8]
+				binary.LittleEndian.PutUint64(dst[pos:pos+8], w^mask64)
+				pos += 8
 			}
+			for i < end {
+				b := raw[i]
+				if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
+					break
+				}
+				dst = dst[:pos+1]
+				dst[pos] = b ^ mask
+				pos++
+				i++
+			}
+			encodedBytes += i - runStart
+		swarDone:
 			if i == end {
 				break
+			}
+		} else {
+			for ; i+8 <= end; i += 8 {
+				w := binary.LittleEndian.Uint64(raw[i : i+8])
+				xq := w ^ 0x2222222222222222
+				xb := w ^ 0x5c5c5c5c5c5c5c5c
+				bad := ((w - 0x2020202020202020) | w |
+					((xq - 0x0101010101010101) &^ xq) |
+					((xb - 0x0101010101010101) &^ xb)) & 0x8080808080808080
+				if bad != 0 {
+					i += bits.TrailingZeros64(bad) >> 3
+					goto scanDone
+				}
+			}
+			for i < end {
+				b := raw[i]
+				if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
+					break
+				}
+				i++
+			}
+		scanDone:
+			if i > runStart {
+				runLen := i - runStart
+				encodedBytes += runLen
+				if emit {
+					if mask == 0 {
+						dst = append(dst, raw[runStart:i]...)
+					} else {
+						pos := len(dst)
+						dst = append(dst, raw[runStart:i]...)
+						invert(dst[pos:])
+					}
+				}
+				if i == end {
+					break
+				}
 			}
 		}
 
