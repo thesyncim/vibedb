@@ -622,7 +622,7 @@ func (d *CDEDictColumn) Validate() error {
 		}
 		return nil
 	}
-	if d.DictOffsets[0] != 0 || int(d.DictOffsets[len(d.DictOffsets)-1]) != len(d.DictData) {
+	if d.DictOffsets[0] != 0 || uint64(d.DictOffsets[len(d.DictOffsets)-1]) != uint64(len(d.DictData)) {
 		return ErrCDEInvalidInput
 	}
 	for i := 1; i < len(d.DictOffsets); i++ {
@@ -1600,7 +1600,7 @@ func (f *CDEFSSTColumn) Validate() error {
 		}
 		return nil
 	}
-	if f.Offsets[0] != 0 || int(f.Offsets[len(f.Offsets)-1]) != len(f.Data) {
+	if f.Offsets[0] != 0 || uint64(f.Offsets[len(f.Offsets)-1]) != uint64(len(f.Data)) {
 		return ErrCDEInvalidInput
 	}
 	if len(f.Nulls) != 0 && len(f.Nulls) < (f.RowCount()+63)/64 {
@@ -1644,7 +1644,7 @@ func (f *CDEFSSTColumn) DecodeRowInto(dst []byte, row int) ([]byte, bool, error)
 	}
 	lo := f.Offsets[row]
 	hi := f.Offsets[row+1]
-	if hi < lo || int(hi) > len(f.Data) {
+	if hi < lo || uint64(hi) > uint64(len(f.Data)) {
 		return dst[:0], false, ErrCDEInvalidInput
 	}
 	enc := f.Data[lo:hi]
@@ -2561,9 +2561,13 @@ func cdeSumPackedU64(src []byte, n int, bw uint8) (hi, lo uint64) {
 	case 0:
 		return 0, 0
 	case 1:
-		fullBytes := n >> 3
+		fullWords := n >> 6
 		var s uint64
-		for _, b := range src[:fullBytes] {
+		for w := 0; w < fullWords; w++ {
+			s += uint64(bits.OnesCount64(binary.LittleEndian.Uint64(src[w*8 : w*8+8])))
+		}
+		fullBytes := n >> 3
+		for _, b := range src[fullWords*8 : fullBytes] {
 			s += uint64(bits.OnesCount8(b))
 		}
 		if rem := uint(n) & 7; rem != 0 {
@@ -2585,8 +2589,16 @@ func cdeSumPackedU64(src []byte, n int, bw uint8) (hi, lo uint64) {
 		return 0, s
 	case 4:
 		var s uint64
+		fullWords := n >> 4
+		const nibMask = 0x0f0f0f0f0f0f0f0f
+		const ones = 0x0101010101010101
+		for w := 0; w < fullWords; w++ {
+			v := binary.LittleEndian.Uint64(src[w*8 : w*8+8])
+			byteSum := (v & nibMask) + ((v >> 4) & nibMask)
+			s += (byteSum * ones) >> 56
+		}
 		full := n >> 1
-		for _, b := range src[:full] {
+		for _, b := range src[fullWords*8 : full] {
 			s += uint64(b&0x0f) + uint64(b>>4)
 		}
 		if (n & 1) != 0 {

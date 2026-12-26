@@ -298,6 +298,94 @@ func stringsContainsUpper(s string) bool {
 	return false
 }
 
+func TestSWARCompactHelpersAndAll2BitMasks(t *testing.T) {
+	// Test compactEvenBits64, compactNibbleHiBits64, compactByteHiBits64 on random patterns.
+	rng := rand.New(rand.NewPCG(1234, 5678))
+	for range 256 {
+		var w2, w4, w8 uint64
+		var want2 uint32
+		var want4 uint16
+		var want8 uint8
+		for k := range 32 {
+			if rng.IntN(2) == 1 {
+				w2 |= uint64(1) << uint(k*2)
+				want2 |= uint32(1) << uint(k)
+			}
+		}
+		for k := range 16 {
+			if rng.IntN(2) == 1 {
+				w4 |= uint64(8) << uint(k*4)
+				want4 |= uint16(1) << uint(k)
+			}
+		}
+		for k := range 8 {
+			if rng.IntN(2) == 1 {
+				w8 |= uint64(0x80) << uint(k*8)
+				want8 |= uint8(1) << uint(k)
+			}
+		}
+		if got := compactEvenBits64(w2); got != want2 {
+			t.Fatalf("compactEvenBits64: got %#x want %#x", got, want2)
+		}
+		if got := compactNibbleHiBits64(w4); got != want4 {
+			t.Fatalf("compactNibbleHiBits64: got %#x want %#x", got, want4)
+		}
+		if got := compactByteHiBits64(w8); got != want8 {
+			t.Fatalf("compactByteHiBits64: got %#x want %#x", got, want8)
+		}
+	}
+
+	// Exhaustively test all 16 2-bit masks on swarFilterPackedBitset with and without nulls.
+	const rows = 131
+	vals := make([]uint32, rows)
+	for i := range vals {
+		vals[i] = uint32(rng.IntN(4))
+	}
+	packed := packUint32(nil, vals, 2)
+	var ci stripeColInfo
+	ci.rows = rows
+	ci.hasNulls = true
+	ci.nullData = make([]byte, NullWords(rows)*8)
+	for i := range rows {
+		if i%5 == 0 {
+			ci.nullData[i>>3] |= 1 << uint(i&7)
+		}
+	}
+	for m := uint64(0); m < 16; m++ {
+		mb := []uint64{m}
+		for _, info := range []*stripeColInfo{nil, &ci} {
+			var want []uint32
+			for i, v := range vals {
+				if info != nil && info.isNull(i) {
+					continue
+				}
+				if (m>>v)&1 != 0 {
+					want = append(want, uint32(i))
+				}
+			}
+			got, handled, err := swarFilterPackedBitset(info, packed, rows, 2, mb, 3, nil)
+			if err != nil || !handled || !slices.Equal(got, want) {
+				t.Fatalf("mask=%#x nulls=%v handled=%v err=%v got=%v want=%v", m, info != nil, handled, err, got, want)
+			}
+		}
+	}
+
+	// Short nullData and short packed buffers must fail closed without panicking.
+	shortCI := stripeColInfo{rows: rows, hasNulls: true, nullData: make([]byte, 4)}
+	if _, _, err := swarFilterPacked(&shortCI, packed, rows, 2, 0, 1, 3, nil); err != ErrCorruptStream {
+		t.Fatalf("short nullData swarFilterPacked: got %v want ErrCorruptStream", err)
+	}
+	if _, _, err := swarFilterPackedBitset(&shortCI, packed, rows, 2, []uint64{5}, 3, nil); err != ErrCorruptStream {
+		t.Fatalf("short nullData swarFilterPackedBitset: got %v want ErrCorruptStream", err)
+	}
+	if _, _, err := swarFilterPacked(nil, packed[:4], rows, 2, 0, 1, 3, nil); err != ErrCorruptStream {
+		t.Fatalf("short packed swarFilterPacked: got %v want ErrCorruptStream", err)
+	}
+	if _, err := filterCodesBitsetU32(nil, []uint32{0, 1}, 0, 2, 65, []uint64{1}, nil); err != ErrCorruptStream {
+		t.Fatalf("short matchBits filterCodesBitsetU32: got %v want ErrCorruptStream", err)
+	}
+}
+
 func BenchmarkSWARFilterPackedBitset_4096(b *testing.B) {
 	for _, bw := range []int{2, 4, 8} {
 		b.Run(fmt.Sprintf("bw%d", bw), func(b *testing.B) {

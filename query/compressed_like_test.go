@@ -240,6 +240,51 @@ func TestCompressedLikeBlockSkipAndZeroAlloc(t *testing.T) {
 	}
 }
 
+func TestCompressedLikeSuffixEscapedFFRun(t *testing.T) {
+	// Exercise matchRowSuffix directly with both odd (escaped literal 'Z') and
+	// even (symbol 'Z') runs of escaped 0xFF bytes so the O(n) paired-escape
+	// fast path is verified without UTF-8 replacement in likeToken.
+	var col CDEFSSTColumn
+	col.SymCount = 1
+	col.SymLen[0] = 1
+	col.SymBytes[0][0] = 'Z'
+
+	const ffCount = 1024
+	oddEnc := make([]byte, 0, ffCount*2+2)
+	for range ffCount {
+		oddEnc = append(oddEnc, cdeFSSTEscapeCode, cdeFSSTEscapeCode)
+	}
+	oddEnc = append(oddEnc, cdeFSSTEscapeCode, 'Z')
+
+	evenEnc := make([]byte, 0, ffCount*2+1)
+	for range ffCount {
+		evenEnc = append(evenEnc, cdeFSSTEscapeCode, cdeFSSTEscapeCode)
+	}
+	evenEnc = append(evenEnc, 0) // symbol 0 == 'Z'
+
+	wantSuffix := make([]byte, 17)
+	for i := range 16 {
+		wantSuffix[i] = cdeFSSTEscapeCode
+	}
+	wantSuffix[16] = 'Z'
+	badSuffix := append(append([]byte(nil), wantSuffix[:16]...), 'Y')
+
+	comp := &CompiledFSSTLike{kind: likeKindSuffix, needle: wantSuffix}
+	for name, enc := range map[string][]byte{"odd": oddEnc, "even": evenEnc} {
+		ok, err := comp.matchRowSuffix(&col, enc)
+		if err != nil || !ok {
+			t.Fatalf("%s matchRowSuffix got=(%v,%v) want=(true,nil)", name, ok, err)
+		}
+	}
+	compBad := &CompiledFSSTLike{kind: likeKindSuffix, needle: badSuffix}
+	for name, enc := range map[string][]byte{"odd": oddEnc, "even": evenEnc} {
+		ok, err := compBad.matchRowSuffix(&col, enc)
+		if err != nil || ok {
+			t.Fatalf("%s bad matchRowSuffix got=(%v,%v) want=(false,nil)", name, ok, err)
+		}
+	}
+}
+
 var compressedLikeSink uint64
 
 func BenchmarkCompressedLikeVsDecompress(b *testing.B) {

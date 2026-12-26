@@ -755,8 +755,21 @@ func (p *compiledPredicate) selectSpanColumnBatch(
 		chunkHi := min(chunkLo+columnbatch.MaxBatchRows, hi)
 		sel := p.evalColumnBatchChunk(denseCols, chunkLo, chunkHi, nil, cb.sel[:0])
 		cb.sel = sel
-		for _, r := range sel {
-			dst = append(dst, chunkLo+int(r))
+		if len(sel) == 0 {
+			continue
+		}
+		base := len(dst)
+		need := base + len(sel)
+		if cap(dst) < need {
+			grown := make([]int, need)
+			copy(grown, dst)
+			dst = grown
+		} else {
+			dst = dst[:need]
+		}
+		out := dst[base:need:need]
+		for i, r := range sel {
+			out[i] = chunkLo + int(r)
 		}
 	}
 	return dst, true
