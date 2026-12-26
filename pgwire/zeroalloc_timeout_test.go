@@ -8,11 +8,8 @@ import (
 )
 
 func TestStatementTimeoutReuseZeroAlloc(t *testing.T) {
-	s := &session{
-		params: map[string]string{
-			"statement_timeout": "5s",
-		},
-	}
+	s := &session{}
+	s.setParamRaw("statement_timeout", "5s")
 	s.updateCachedParam("statement_timeout", "5s")
 	s.bindCancellationCheck()
 	// Warm the single per-session time.Timer once.
@@ -34,11 +31,8 @@ func TestStatementTimeoutReuseZeroAlloc(t *testing.T) {
 }
 
 func TestStatementTimeoutStaleTimerDoesNotCancelDisabledStatement(t *testing.T) {
-	s := &session{
-		params: map[string]string{
-			"statement_timeout": "10ms",
-		},
-	}
+	s := &session{}
+	s.setParamRaw("statement_timeout", "10ms")
 	s.updateCachedParam("statement_timeout", "10ms")
 	s.bindCancellationCheck()
 

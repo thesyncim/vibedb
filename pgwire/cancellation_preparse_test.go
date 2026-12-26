@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -156,14 +157,14 @@ func newPreparseTestSession(t *testing.T) (*session, *bytes.Buffer) {
 	s := &session{
 		database:   "app",
 		user:       "tester",
-		params:     make(map[string]string, len(parameters)),
+		params:     bytemap.NewBytesTable(len(parameters)),
 		statements: map[string]*prepared{},
 		portals:    map[string]*portal{},
 		sql:        &embeddedSession{runtime},
 		w:          newWriter(output, 16<<10),
 	}
 	for name, parameter := range parameters {
-		s.params[name] = parameter.initial
+		s.setParamRaw(name, parameter.initial)
 	}
 	if err := runtime.SetCancelFlag(&s.queryCancel); err != nil {
 		t.Fatalf("install cancellation flag: %v", err)
@@ -222,7 +223,7 @@ func TestMaxSimpleQueryPreparseCancellationExecutesNothingAndReusesSession(t *te
 	if !bytes.Contains(output.Bytes(), []byte(sqlstateQueryCanceled)) {
 		t.Fatalf("canceled simple Query did not emit SQLSTATE %s", sqlstateQueryCanceled)
 	}
-	if got := s.params["application_name"]; got != "" {
+	if got := s.getParam("application_name"); got != "" {
 		t.Fatalf("preflight cancellation executed a leading SET: %q", got)
 	}
 
@@ -232,7 +233,7 @@ func TestMaxSimpleQueryPreparseCancellationExecutesNothingAndReusesSession(t *te
 	if err := s.simpleQuery("SET application_name = 'after'"); err != nil {
 		t.Fatalf("simple Query after cancellation: %v", err)
 	}
-	if got := s.params["application_name"]; got != "after" {
+	if got := s.getParam("application_name"); got != "after" {
 		t.Fatalf("session after cancellation retained application_name %q, want after", got)
 	}
 	if bytes.Contains(output.Bytes(), []byte(sqlstateQueryCanceled)) {

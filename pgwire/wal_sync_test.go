@@ -10,7 +10,7 @@ func TestShowWalSyncMethod(t *testing.T) {
 	prev := pageio.EffectiveWALSyncMethod()
 	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
 
-	s := &session{params: make(map[string]string)}
+	s := &session{}
 	for _, m := range []pageio.WALSyncMethod{pageio.WALSyncFsync, pageio.WALSyncFdatasync, pageio.WALSyncFsyncWritethrough} {
 		if err := pageio.SetDefaultWALSyncMethod(m); err != nil {
 			t.Fatal(err)

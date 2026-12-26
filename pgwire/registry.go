@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/settings"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // The settings registry (internal/settings) is the single list of run-time
@@ -118,22 +119,24 @@ func (s *session) settingPrivilege(p *parameter) error {
 // privilege to a startup option as to SET, except that backend-context
 // settings may be given there.
 func (s *session) checkStartupPrivileges() error {
-	if len(s.paramSources) == 0 {
+	if s.paramSources == nil || s.paramSources.Len() == 0 {
 		return nil
 	}
 	superuser := -1
-	for name, src := range s.paramSources {
+	var denied string
+	s.paramSources.Iterate(func(k []byte, src settings.Source) bool {
 		if src != settings.SourceClient {
-			continue
+			return true
 		}
+		name := byteview.String(k)
 		p, ok := parameters[name]
 		if !ok || p.setting == nil {
-			continue
+			return true
 		}
 		switch p.setting.Context {
 		case settings.ContextSuperuser, settings.ContextSuperuserBackend:
 		default:
-			continue
+			return true
 		}
 		if superuser < 0 {
 			superuser = 0
@@ -142,9 +145,14 @@ func (s *session) checkStartupPrivileges() error {
 			}
 		}
 		if superuser == 0 {
-			return fatal(sqlstateInsufficientPrivilege,
-				"permission denied to set parameter \""+strings.Clone(name)+"\"")
+			denied = string(k)
+			return false
 		}
+		return true
+	})
+	if denied != "" {
+		return fatal(sqlstateInsufficientPrivilege,
+			"permission denied to set parameter \""+denied+"\"")
 	}
 	return nil
 }
@@ -188,7 +196,7 @@ func (s *session) buildSettingsRows() ([]column, [][]*string) {
 			enumVals = strPtr("{" + strings.Join(def.Enum, ",") + "}")
 		}
 		rows = append(rows, []*string{
-			strPtr(name), base(s.params[name]), unit, strPtr(def.Category), strPtr(def.Short), nil,
+			strPtr(name), base(s.getParam(name)), unit, strPtr(def.Category), strPtr(def.Short), nil,
 			strPtr(def.Context.String()), strPtr(def.Kind.String()), strPtr(s.paramSource(name, p).String()),
 			minVal, maxVal, enumVals,
 			base(def.Default), base(s.initialParam(name, p)), nil, nil, strPtr("f"),
@@ -200,11 +208,14 @@ func (s *session) buildSettingsRows() ([]column, [][]*string) {
 
 // paramSource reports where the session's value of name came from.
 func (s *session) paramSource(name string, p *parameter) settings.Source {
-	if s.params[name] != s.initialParam(name, p) {
+	cur, _ := s.getParamView(name)
+	if cur != s.initialParamView(name, p) {
 		return settings.SourceSession
 	}
-	if src, ok := s.paramSources[name]; ok {
-		return src
+	if s.paramSources != nil {
+		if src, ok := s.paramSources.Get(byteview.Bytes(name)); ok {
+			return src
+		}
 	}
 	if s.serverOverrides(name) {
 		return settings.SourceServer

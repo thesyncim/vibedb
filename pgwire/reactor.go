@@ -928,9 +928,15 @@ func (sh *reactorShard) trySimpleQueryDirect(rc *reactorConn, sess *session, dat
 	if bytes.IndexByte(body, 0) != end {
 		return false, false, true
 	}
-	// Copy out of stack rxBuf because simpleQuery shares sql with
-	// pg_stat_activity, simpleCache, and statement stats.
-	sql := string(body[:end])
+	// Probe the simple-query cache directly on stack rxBuf before allocating
+	// string(body[:end]). On an exact hit, hit.sql is an owned immutable string
+	// equal to body[:end], preserving pg_stat_activity and stmtStats semantics.
+	var sql string
+	if hit := sess.cachedSimpleBytes(body[:end], false); hit != nil {
+		sql = hit.sql
+	} else {
+		sql = string(body[:end])
+	}
 	sess.r.received += int64(len(data))
 	sess.endImplicitTransaction()
 	sess.stampMessage()

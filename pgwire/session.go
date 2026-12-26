@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/settings"
@@ -60,16 +61,18 @@ type session struct {
 	database string
 	// params are the run-time settings in effect. It is keyed by the canonical
 	// parameter spelling, never by whatever case the client used.
-	params map[string]string
+	params *bytemap.BytesTable
 	// resetValues holds, per parameter, the value RESET restores when it is
 	// not the built-in one: from the startup packet or a catalog default.
 	// paramSources records each such value's source. Both stay nil for a
 	// session with neither.
-	resetValues map[string]string
+	resetValues *bytemap.BytesTable
 	// roleAdmitted marks a session counted against its role's CONNECTION
 	// LIMIT. It is written and read under the server's registry lock.
 	roleAdmitted bool
-	paramSources map[string]settings.Source
+	paramSources *bytemap.Table[settings.Source]
+	// appName caches params["application_name"] for activity updates.
+	appName string
 
 	// sql is the shared typed SQL runtime used by both database/sql and this
 	// protocol adapter.
@@ -171,8 +174,8 @@ type session struct {
 	// simpleCache reuses lowered preparations across identical simple-query
 	// texts; see simple_cache.go. It shares the prepared-input byte budget
 	// with the named tables and dies with the session.
-	simpleCache map[string]*prepared
-	simpleOrder []string
+	simpleCache *bytemap.Table[*prepared]
+	simpleOrder []*prepared
 	// parked are the unnamed statements that the session may take back, the
 	// one parked longest ago first; see unnamed_cache.go.
 	parked []*prepared
@@ -206,12 +209,13 @@ type session struct {
 	// mode. Both are what SHOW reports; neither changes execution.
 	transactionUncommitted bool
 	transactionDeferrable  bool
-	txSavedParams          map[string]string
-	txLocalParams          map[string]string
+	txSavedParams          *bytemap.BytesTable
+	txLocalParams          *bytemap.BytesTable
 	// txParamUndo journals every parameter change of the open block, oldest
 	// first, so ROLLBACK TO can revert the changes made after its savepoint
 	// (each savepoint records the journal length it was created at).
-	txParamUndo []txParamUndo
+	txParamUndo  []txParamUndo
+	txParamArena []byte
 	// readPolicy is the session's vibedb.read_policy; appliedReadPolicy is
 	// the policy the backend last accepted. They differ only inside an
 	// explicit transaction block, whose reads run strong whatever the session
@@ -304,7 +308,7 @@ func newSession(s *Server, conn net.Conn) *session {
 	session := &session{
 		server:      s,
 		baseContext: serviceauthz.FrontendConnectionContextFromConn(context.Background(), conn),
-		params:      map[string]string{},
+		params:      bytemap.NewBytesTable(len(parameters)),
 		// statements and portals allocate lazily on first named object write
 		// via setStmt/setPortal to keep idle/simple-query connections lean.
 		// A fresh backend session reads at the default bound without a call.
@@ -605,10 +609,7 @@ func (s *session) bindCancellationCheck() {
 // the backend as idle and is ignored; it cannot arm the next command.
 func (s *session) endCancelable() {
 	state := s.idleActivityState()
-	var appName string
-	if len(s.params) > 0 {
-		appName = s.params["application_name"]
-	}
+	appName := s.appName
 	s.cancelMu.Lock()
 	if s.statementTimer != nil {
 		s.statementTimer.Stop()
@@ -635,10 +636,7 @@ func (s *session) idleActivityState() string {
 
 func (s *session) refreshIdleActivityState() {
 	state := s.idleActivityState()
-	var appName string
-	if len(s.params) > 0 {
-		appName = s.params["application_name"]
-	}
+	appName := s.appName
 	s.cancelMu.Lock()
 	if !s.cancelActive {
 		s.activityState = state
@@ -648,7 +646,7 @@ func (s *session) refreshIdleActivityState() {
 }
 
 func (s *session) recordActivityQuery(sql string) {
-	appName := s.params["application_name"]
+	appName := s.appName
 	s.cancelMu.Lock()
 	s.activityQuery = sql
 	s.activityAppName = appName
