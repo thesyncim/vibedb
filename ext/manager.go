@@ -77,6 +77,26 @@ func lookupManagerSlot(idx *bytemap.Table[managerSlot], name string) (managerSlo
 	return idx.GetString(strings.ToLower(name))
 }
 
+func canonicalExtensionName(name string) (string, error) {
+	canon := normalizeName(name)
+	if canon == "" {
+		return "", &Error{
+			Code:    SQLStateInvalidParamValue,
+			Message: "extension name must not be empty",
+			Err:     ErrInvalidExtensionName,
+		}
+	}
+	return canon, nil
+}
+
+func rollbackEnabled(m *Manager, exts []*Extension) {
+	for i := len(exts) - 1; i >= 0; i-- {
+		if exts[i].OnDisable != nil {
+			_ = exts[i].OnDisable(m)
+		}
+	}
+}
+
 func (s *managerSnapshot) installedIndex(name string) (int, bool) {
 	slot, ok := s.index.GetString(name)
 	if !ok {
@@ -275,13 +295,9 @@ func (m *Manager) CreateExtension(name string, opts CreateOptions) error {
 	if m == nil {
 		return errInvalidArg("nil extension manager")
 	}
-	canon := normalizeName(name)
-	if canon == "" {
-		return &Error{
-			Code:    SQLStateInvalidParamValue,
-			Message: "extension name must not be empty",
-			Err:     ErrInvalidExtensionName,
-		}
+	canon, err := canonicalExtensionName(name)
+	if err != nil {
+		return err
 	}
 
 	m.mu.Lock()
@@ -365,11 +381,7 @@ func (m *Manager) createExtensionLocked(canon string, opts CreateOptions) error 
 		installedSchemas[i] = schema
 		if ext.OnEnable != nil {
 			if err := ext.OnEnable(m, schema); err != nil {
-				for j := enabledCount - 1; j >= 0; j-- {
-					if toInstall[j].OnDisable != nil {
-						_ = toInstall[j].OnDisable(m)
-					}
-				}
+				rollbackEnabled(m, toInstall[:enabledCount])
 				return err
 			}
 		}
@@ -412,13 +424,9 @@ func (m *Manager) dropExtension(name string, ifExists bool, cascade bool) error 
 	if m == nil {
 		return errInvalidArg("nil extension manager")
 	}
-	canon := normalizeName(name)
-	if canon == "" {
-		return &Error{
-			Code:    SQLStateInvalidParamValue,
-			Message: "extension name must not be empty",
-			Err:     ErrInvalidExtensionName,
-		}
+	canon, err := canonicalExtensionName(name)
+	if err != nil {
+		return err
 	}
 
 	m.mu.Lock()
@@ -677,11 +685,7 @@ func (m *Manager) Restore(data []byte) error {
 		}
 		if ext.OnEnable != nil {
 			if err := ext.OnEnable(m, orderedSchema[i]); err != nil {
-				for j := len(newlyEnabled) - 1; j >= 0; j-- {
-					if newlyEnabled[j].OnDisable != nil {
-						_ = newlyEnabled[j].OnDisable(m)
-					}
-				}
+				rollbackEnabled(m, newlyEnabled)
 				return err
 			}
 		}
@@ -770,69 +774,58 @@ func (m *Manager) publishSnapshotLocked(installed []InstalledExtension, generati
 			if ext.BindScalar != nil {
 				def = ext.BindScalar(m, def)
 			}
-			if sp, ok := snap.index.GetPtrString(def.Name); ok {
-				if idx := sp.scalarIdx(); idx != 0 {
-					snap.scalarFuncs[idx-1] = def
-				} else {
-					snap.scalarFuncs = append(snap.scalarFuncs, def)
-					*sp = withSlotField(*sp, slotShiftScalar, len(snap.scalarFuncs))
-				}
-			} else {
-				snap.scalarFuncs = append(snap.scalarFuncs, def)
-				snap.index.PutString(def.Name, withSlotField(0, slotShiftScalar, len(snap.scalarFuncs)))
-			}
+			registerSlot(snap, &snap.scalarFuncs, def.Name, slotShiftScalar, def)
 		}
 		for i := range ext.BatchFuncs {
 			def := ext.BatchFuncs[i]
-			if sp, ok := snap.index.GetPtrString(def.Name); ok {
-				if idx := sp.batchIdx(); idx != 0 {
-					snap.batchFuncs[idx-1] = def
-				} else {
-					snap.batchFuncs = append(snap.batchFuncs, def)
-					*sp = withSlotField(*sp, slotShiftBatch, len(snap.batchFuncs))
-				}
-			} else {
-				snap.batchFuncs = append(snap.batchFuncs, def)
-				snap.index.PutString(def.Name, withSlotField(0, slotShiftBatch, len(snap.batchFuncs)))
-			}
+			registerSlot(snap, &snap.batchFuncs, def.Name, slotShiftBatch, def)
 		}
 		for i := range ext.TableFuncs {
 			def := ext.TableFuncs[i]
 			if ext.BindTable != nil {
 				def = ext.BindTable(m, def)
 			}
-			if sp, ok := snap.index.GetPtrString(def.Name); ok {
-				if idx := sp.tableIdx(); idx != 0 {
-					snap.tableFuncs[idx-1] = def
-				} else {
-					snap.tableFuncs = append(snap.tableFuncs, def)
-					*sp = withSlotField(*sp, slotShiftTable, len(snap.tableFuncs))
-				}
-			} else {
-				snap.tableFuncs = append(snap.tableFuncs, def)
-				snap.index.PutString(def.Name, withSlotField(0, slotShiftTable, len(snap.tableFuncs)))
-			}
+			registerSlot(snap, &snap.tableFuncs, def.Name, slotShiftTable, def)
 		}
 	}
 
 	m.snap.Store(snap)
 }
 
-// extensionOID computes a deterministic PostgreSQL-style OID in
+func registerSlot[T any](snap *managerSnapshot, dst *[]T, name string, shift uint, def T) {
+	if sp, ok := snap.index.GetPtrString(name); ok {
+		if idx := int((*sp >> shift) & slotMask16); idx != 0 {
+			(*dst)[idx-1] = def
+			return
+		}
+		*dst = append(*dst, def)
+		*sp = withSlotField(*sp, shift, len(*dst))
+		return
+	}
+	*dst = append(*dst, def)
+	snap.index.PutString(name, withSlotField(0, shift, len(*dst)))
+}
+
+// stableOID computes a deterministic PostgreSQL-style OID in
 // [16384, 2147483647] matching sql/driver/pg_catalog.go's OID scheme.
-func extensionOID(name string) int64 {
+func stableOID(prefix, name string) int64 {
 	const (
 		minOID = 16384
 		span   = 2147483647 - minOID
 	)
 	h := fnv.New32a()
-	_, _ = h.Write([]byte("pg_extension:"))
+	_, _ = h.Write([]byte(prefix))
 	_, _ = h.Write([]byte(name))
 	return int64(minOID) + int64(h.Sum32())%int64(span)
 }
 
+func extensionOID(name string) int64 {
+	return stableOID("pg_extension:", name)
+}
+
 func schemaNamespaceOID(schema string) int64 {
-	switch normalizeName(schema) {
+	canon := normalizeName(schema)
+	switch canon {
 	case "pg_catalog":
 		return 11
 	case "", "public":
@@ -840,13 +833,6 @@ func schemaNamespaceOID(schema string) int64 {
 	case "information_schema":
 		return 13000
 	default:
-		const (
-			minOID = 16384
-			span   = 2147483647 - minOID
-		)
-		h := fnv.New32a()
-		_, _ = h.Write([]byte("pg_namespace:"))
-		_, _ = h.Write([]byte(normalizeName(schema)))
-		return int64(minOID) + int64(h.Sum32())%int64(span)
+		return stableOID("pg_namespace:", canon)
 	}
 }

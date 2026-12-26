@@ -5,16 +5,12 @@ package schemainstall
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"sync"
-
-	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 // Activator is the serving-runtime-specific generation swap. DirectoryBackend
@@ -66,26 +62,8 @@ func OpenDirectoryBackend(options DirectoryOptions) (*DirectoryBackend, error) {
 		options.MaxDiskBytes == 0 || options.Activator == nil {
 		return nil, ErrInvalid
 	}
-	path := filepath.Clean(options.Path)
-	if err := os.MkdirAll(path, 0o700); err != nil {
-		return nil, err
-	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.Join(ErrInvalid, err)
-	}
-	root, err := os.OpenRoot(path)
+	root, lock, err := openLockedRoot(options.Path, "artifacts.lock")
 	if err != nil {
-		return nil, err
-	}
-	lock, err := openRegular(root, "artifacts.lock", os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		_ = root.Close()
-		return nil, err
-	}
-	if err = storeio.LockWriter(lock); err != nil {
-		_ = lock.Close()
-		_ = root.Close()
 		return nil, err
 	}
 	backend := &DirectoryBackend{root: root, lock: lock, maxArtifacts: options.MaxArtifacts,
@@ -208,34 +186,9 @@ func (backend *DirectoryBackend) prepareArtifact(
 		return [32]byte{}, "", ErrBound
 	}
 	name := artifactName(request.Operation)
-	temporary := "." + name + ".tmp"
-	file, err := openRegular(backend.root, temporary, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
+	if err := writeAtomicFile(backend.root, name, bundle); err != nil {
 		return [32]byte{}, "", err
 	}
-	landed := false
-	defer func() {
-		_ = file.Close()
-		if !landed {
-			_ = backend.root.Remove(temporary)
-		}
-	}()
-	if err = writeAll(file, bundle); err == nil {
-		err = file.Sync()
-	}
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = backend.root.Rename(temporary, name)
-	}
-	if err == nil {
-		err = syncRoot(backend.root)
-	}
-	if err != nil {
-		return [32]byte{}, "", err
-	}
-	landed = true
 	backend.artifacts[request.Operation] = artifactMeta{bytes: request.BundleBytes, digest: request.BundleDigest}
 	return request.BundleDigest, name, nil
 }
@@ -358,7 +311,7 @@ func (backend *DirectoryBackend) recover() error {
 			continue
 		}
 		if len(name) > 1 && name[0] == '.' {
-			if _, ok := openArtifactTemporaryName(name); !ok || entry.Type()&os.ModeSymlink != 0 {
+			if _, ok := parseTemporaryName("b-", name); !ok || entry.Type()&os.ModeSymlink != 0 {
 				return ErrInvalid
 			}
 			if err = backend.root.Remove(name); err != nil {
@@ -366,7 +319,7 @@ func (backend *DirectoryBackend) recover() error {
 			}
 			continue
 		}
-		operation, ok := openArtifactName(name)
+		operation, ok := parsePrefixedHexName("b-", name)
 		if !ok || entry.Type()&os.ModeSymlink != 0 || entry.IsDir() {
 			return ErrInvalid
 		}
@@ -406,30 +359,11 @@ func (backend *DirectoryBackend) Close() error {
 		return nil
 	}
 	backend.closed = true
-	err := storeio.UnlockWriter(backend.lock)
-	return errors.Join(err, backend.lock.Close(), backend.root.Close())
+	return closeLockedRoot(backend.lock, backend.root)
 }
 
 func artifactName(operation [32]byte) string {
-	var encoded [64]byte
-	hex.Encode(encoded[:], operation[:])
-	return "b-" + string(encoded[:])
-}
-
-func openArtifactName(name string) ([32]byte, bool) {
-	var operation [32]byte
-	if len(name) != 66 || name[:2] != "b-" {
-		return operation, false
-	}
-	n, err := hex.Decode(operation[:], []byte(name[2:]))
-	return operation, err == nil && n == len(operation) && operation != ([32]byte{}) && artifactName(operation) == name
-}
-
-func openArtifactTemporaryName(name string) ([32]byte, bool) {
-	if len(name) != 72 || name[0] != '.' || name[len(name)-4:] != ".tmp" {
-		return [32]byte{}, false
-	}
-	return openArtifactName(name[1 : len(name)-4])
+	return prefixedHexName("b-", operation)
 }
 
 var _ Backend = (*DirectoryBackend)(nil)
