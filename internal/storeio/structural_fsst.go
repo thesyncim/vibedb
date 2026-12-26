@@ -562,25 +562,46 @@ func (c *StructuralColumn) parseFSSTMode(body []byte, validate bool) error {
 		if err := idx.validate(len(data)); err != nil {
 			return err
 		}
-		for row := range c.rows {
-			s, e, err := idx.rowSpan(row, len(data))
-			if err != nil {
-				return err
-			}
-			p := s
-			for p < e {
-				code := data[p]
-				if code == fsstEscapeCode {
-					if p+1 >= e {
+		if symCnt == fsstMaxSymbols {
+			// Every code 0..254 is valid; only escape bytes (255) need a following byte.
+			for row := range c.rows {
+				s, e, err := idx.rowSpan(row, len(data))
+				if err != nil {
+					return err
+				}
+				p := s
+				for p < e {
+					esc := p + fsstNextEscapeImpl(data[p:e])
+					if esc >= e {
+						break
+					}
+					if esc+1 >= e {
 						return ErrStructuralCorrupt
 					}
-					p += 2
-					continue
+					p = esc + 2
 				}
-				if int(code) >= symCnt {
-					return ErrStructuralCorrupt
+			}
+		} else {
+			for row := range c.rows {
+				s, e, err := idx.rowSpan(row, len(data))
+				if err != nil {
+					return err
 				}
-				p++
+				p := s
+				for p < e {
+					code := data[p]
+					if code == fsstEscapeCode {
+						if p+1 >= e {
+							return ErrStructuralCorrupt
+						}
+						p += 2
+						continue
+					}
+					if int(code) >= symCnt {
+						return ErrStructuralCorrupt
+					}
+					p++
+				}
 			}
 		}
 	}
@@ -629,18 +650,29 @@ func fsstDecodeWithTables(dst, src []byte, syms *[256]uint64, lens *[256]uint8) 
 	i := 0
 	for i < len(src) {
 		rem := len(src) - i
-		if rem >= 32 {
+		if rem >= 16 {
 			runEnd := i + fsstNextEscapeImpl(src[i:])
-			for i < runEnd {
-				if len(buf)-pos < 8 {
-					nd := make([]byte, pos, max(len(buf)*2, pos+(len(src)-i)*8+8))
-					copy(nd, buf[:pos])
-					buf = nd[:cap(nd)]
-				}
+			runLen := runEnd - i
+			if len(buf)-pos < runLen*8 {
+				nd := make([]byte, pos, max(len(buf)*2, pos+rem*8+8))
+				copy(nd, buf[:pos])
+				buf = nd[:cap(nd)]
+			}
+			for ; i+4 <= runEnd; i += 4 {
+				c0, c1, c2, c3 := src[i], src[i+1], src[i+2], src[i+3]
+				binary.LittleEndian.PutUint64(buf[pos:], syms[c0])
+				pos += int(lens[c0])
+				binary.LittleEndian.PutUint64(buf[pos:], syms[c1])
+				pos += int(lens[c1])
+				binary.LittleEndian.PutUint64(buf[pos:], syms[c2])
+				pos += int(lens[c2])
+				binary.LittleEndian.PutUint64(buf[pos:], syms[c3])
+				pos += int(lens[c3])
+			}
+			for ; i < runEnd; i++ {
 				code := src[i]
 				binary.LittleEndian.PutUint64(buf[pos:], syms[code])
 				pos += int(lens[code])
-				i++
 			}
 			if i < len(src) {
 				if len(buf)-pos < 1 {
@@ -654,21 +686,23 @@ func fsstDecodeWithTables(dst, src []byte, syms *[256]uint64, lens *[256]uint8) 
 			}
 			continue
 		}
-		if len(buf)-pos < 8 {
+		if len(buf)-pos < rem*8 {
 			nd := make([]byte, pos, max(len(buf)*2, pos+rem*8+8))
 			copy(nd, buf[:pos])
 			buf = nd[:cap(nd)]
 		}
-		code := src[i]
-		if code == fsstEscapeCode {
-			buf[pos] = src[i+1]
-			pos++
-			i += 2
-			continue
+		for i < len(src) {
+			code := src[i]
+			if code == fsstEscapeCode {
+				buf[pos] = src[i+1]
+				pos++
+				i += 2
+				continue
+			}
+			binary.LittleEndian.PutUint64(buf[pos:], syms[code])
+			pos += int(lens[code])
+			i++
 		}
-		binary.LittleEndian.PutUint64(buf[pos:], syms[code])
-		pos += int(lens[code])
-		i++
 	}
 	return buf[:pos]
 }
@@ -1193,13 +1227,19 @@ func (t *fsstTable) findLongest(src []byte) (uint8, int) {
 }
 
 func (t *fsstTable) encodeRow(dst, src []byte) []byte {
-	i := 0
 	n := len(src)
+	// Worst case: every source byte is escaped (2 bytes output per input byte).
+	dst = slices.Grow(dst, n*2)
+	out := len(dst)
+	buf := dst[:cap(dst)]
+	i := 0
 	for i+8 <= n {
 		first := src[i]
 		lm := t.lenMask[first]
 		if lm == 0 {
-			dst = append(dst, fsstEscapeCode, first)
+			buf[out] = fsstEscapeCode
+			buf[out+1] = first
+			out += 2
 			i++
 			continue
 		}
@@ -1208,7 +1248,8 @@ func (t *fsstTable) encodeRow(dst, src []byte) []byte {
 			if lm >= 0x20 {
 				for c := t.hash6[fsstHash6(word)]; c != fsstEscapeCode; c = t.next[c] {
 					if (word & t.masks[c]) == t.vals[c] {
-						dst = append(dst, c)
+						buf[out] = c
+						out++
 						i += int(t.lens[c])
 						goto nextByte
 					}
@@ -1218,7 +1259,8 @@ func (t *fsstTable) encodeRow(dst, src []byte) []byte {
 				w5 := word & 0xFFFFFFFFFF
 				for c := t.hash5[fsstHash5(word)]; c != fsstEscapeCode; c = t.next[c] {
 					if t.vals[c] == w5 {
-						dst = append(dst, c)
+						buf[out] = c
+						out++
 						i += 5
 						goto nextByte
 					}
@@ -1228,7 +1270,8 @@ func (t *fsstTable) encodeRow(dst, src []byte) []byte {
 				w4 := uint32(word)
 				for c := t.hash4[fsstHash4(word)]; c != fsstEscapeCode; c = t.next[c] {
 					if uint32(t.vals[c]) == w4 {
-						dst = append(dst, c)
+						buf[out] = c
+						out++
 						i += 4
 						goto nextByte
 					}
@@ -1238,7 +1281,8 @@ func (t *fsstTable) encodeRow(dst, src []byte) []byte {
 				w3 := uint32(word & 0xFFFFFF)
 				for c := t.hash3[fsstHash3(word)]; c != fsstEscapeCode; c = t.next[c] {
 					if uint32(t.vals[c]) == w3 {
-						dst = append(dst, c)
+						buf[out] = c
+						out++
 						i += 3
 						goto nextByte
 					}
@@ -1247,33 +1291,40 @@ func (t *fsstTable) encodeRow(dst, src []byte) []byte {
 		}
 		if lm&0x02 != 0 {
 			if c := t.short2[binary.LittleEndian.Uint16(src[i:i+2])]; c != fsstEscapeCode {
-				dst = append(dst, c)
+				buf[out] = c
+				out++
 				i += 2
 				continue
 			}
 		}
 		if lm&0x01 != 0 {
 			if c := t.short1[first]; c != fsstEscapeCode {
-				dst = append(dst, c)
+				buf[out] = c
+				out++
 				i++
 				continue
 			}
 		}
-		dst = append(dst, fsstEscapeCode, first)
+		buf[out] = fsstEscapeCode
+		buf[out+1] = first
+		out += 2
 		i++
 	nextByte:
 	}
 	for i < n {
 		code, step := t.findLongest(src[i:])
 		if code == fsstEscapeCode {
-			dst = append(dst, fsstEscapeCode, src[i])
+			buf[out] = fsstEscapeCode
+			buf[out+1] = src[i]
+			out += 2
 			i++
 		} else {
-			dst = append(dst, code)
+			buf[out] = code
+			out++
 			i += step
 		}
 	}
-	return dst
+	return buf[:out]
 }
 
 func buildFSSTSampleInto(dst [][]byte, rows [][]byte) [][]byte {

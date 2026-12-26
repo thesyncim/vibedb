@@ -95,6 +95,11 @@ func (r *cascadeBitReader) readBits(width int) (uint64, bool) {
 	if width <= 0 {
 		return 0, true
 	}
+	if r.accBits <= 32 && r.pos+4 <= len(r.src) {
+		r.acc |= uint64(binary.LittleEndian.Uint32(r.src[r.pos:])) << uint(r.accBits)
+		r.pos += 4
+		r.accBits += 32
+	}
 	for r.accBits <= 56 && r.pos < len(r.src) {
 		r.acc |= uint64(r.src[r.pos]) << uint(r.accBits)
 		r.pos++
@@ -238,11 +243,56 @@ func cascadeUnpackBitpacked(dst []uint64, src []byte, width int) error {
 		}
 	default:
 		mask := (uint64(1) << uint(width)) - 1
-		var acc uint64
+		i := 0
+		var bitPos uint64
+		srcLen := len(src)
+		if width <= 57 && srcLen >= 8 {
+			safeBytes := uint64(srcLen - 8)
+			wU := uint64(width)
+			for ; i+4 <= n && ((bitPos+3*wU)>>3) <= safeBytes; i += 4 {
+				b0 := bitPos >> 3
+				s0 := uint(bitPos & 7)
+				bitPos += wU
+				b1 := bitPos >> 3
+				s1 := uint(bitPos & 7)
+				bitPos += wU
+				b2 := bitPos >> 3
+				s2 := uint(bitPos & 7)
+				bitPos += wU
+				b3 := bitPos >> 3
+				s3 := uint(bitPos & 7)
+				bitPos += wU
+				out := dst[i : i+4]
+				out[0] = (binary.LittleEndian.Uint64(src[b0:]) >> s0) & mask
+				out[1] = (binary.LittleEndian.Uint64(src[b1:]) >> s1) & mask
+				out[2] = (binary.LittleEndian.Uint64(src[b2:]) >> s2) & mask
+				out[3] = (binary.LittleEndian.Uint64(src[b3:]) >> s3) & mask
+			}
+			for ; i < n && (bitPos>>3) <= safeBytes; i++ {
+				dst[i] = (binary.LittleEndian.Uint64(src[bitPos>>3:]) >> uint(bitPos&7)) & mask
+				bitPos += wU
+			}
+		}
+		if i == n {
+			// Verify trailing padding bits in the final byte are strictly zero.
+			if bitPos&7 != 0 {
+				last := src[srcLen-1]
+				if last>>uint(bitPos&7) != 0 {
+					return ErrCascadeCorrupt
+				}
+			}
+			return nil
+		}
+		pos := int(bitPos >> 3)
 		accBits := 0
-		pos := 0
-		for i := range n {
-			for accBits <= 56 && pos < len(src) {
+		var acc uint64
+		if shift := uint(bitPos & 7); shift != 0 {
+			acc = uint64(src[pos]) >> shift
+			pos++
+			accBits = 8 - int(shift)
+		}
+		for ; i < n; i++ {
+			for accBits <= 56 && pos < srcLen {
 				acc |= uint64(src[pos]) << uint(accBits)
 				pos++
 				accBits += 8
@@ -253,7 +303,7 @@ func cascadeUnpackBitpacked(dst []uint64, src []byte, width int) error {
 				acc = 0
 				accBits = 0
 				for have < width {
-					if pos >= len(src) {
+					if pos >= srcLen {
 						return ErrCascadeCorrupt
 					}
 					b := uint64(src[pos])
@@ -276,7 +326,7 @@ func cascadeUnpackBitpacked(dst []uint64, src []byte, width int) error {
 			acc >>= uint(width)
 			accBits -= width
 		}
-		if pos != len(src) || acc != 0 {
+		if pos != srcLen || acc != 0 {
 			return ErrCascadeCorrupt
 		}
 	}

@@ -100,7 +100,18 @@ func filterIntNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, lo
 				return dst, nil
 			}
 			bitPos := 0
-			for i := range rows {
+			i := 0
+			if w <= 57 && len(packed) >= 8 {
+				safeBytes := len(packed) - 8
+				wi := int(w)
+				for ; i < rows && (bitPos>>3) <= safeBytes; i++ {
+					if ((binary.LittleEndian.Uint64(packed[bitPos>>3:]) >> uint(bitPos&7)) & maxOff) == off {
+						dst = append(dst, uint32(i))
+					}
+					bitPos += wi
+				}
+			}
+			for ; i < rows; i++ {
 				if cascadeReadBits(packed, bitPos, w) == off {
 					dst = append(dst, uint32(i))
 				}
@@ -128,10 +139,23 @@ func filterIntNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, lo
 			if uint64(hi-base) < maxOff {
 				hiOff = uint64(hi - base)
 			}
+			span := hiOff - loOff
 			bitPos := 0
-			for i := range rows {
+			i := 0
+			if w <= 57 && len(packed) >= 8 {
+				safeBytes := len(packed) - 8
+				wi := int(w)
+				for ; i < rows && (bitPos>>3) <= safeBytes; i++ {
+					c := (binary.LittleEndian.Uint64(packed[bitPos>>3:]) >> uint(bitPos&7)) & maxOff
+					if c-loOff <= span {
+						dst = append(dst, uint32(i))
+					}
+					bitPos += wi
+				}
+			}
+			for ; i < rows; i++ {
 				c := cascadeReadBits(packed, bitPos, w)
-				if c >= loOff && c <= hiOff {
+				if c-loOff <= span {
 					dst = append(dst, uint32(i))
 				}
 				bitPos += int(w)

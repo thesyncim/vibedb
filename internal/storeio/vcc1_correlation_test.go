@@ -418,9 +418,13 @@ func BenchmarkVCC1(b *testing.B) {
 		}
 	})
 	b.Run("VCD1_VAdd_Only_32k", func(b *testing.B) {
+		tmp := make([]int64, rows)
+		if dv.BitWidth() > 0 {
+			unpackU64ToI64LE(tmp, dv.packed, uint8(dv.BitWidth()))
+		}
 		b.ReportAllocs()
 		for b.Loop() {
-			vccAddDeltaImpl(dstI, created, sc.unpackTmp, dv.MinDelta())
+			vccAddDeltaImpl(dstI, created, tmp, dv.MinDelta())
 		}
 	})
 }
