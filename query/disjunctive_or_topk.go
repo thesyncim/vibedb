@@ -553,10 +553,20 @@ func (sc *DisjunctiveScratch) tryAcceptEntity(idx *DisjunctiveORTopKIndex, rank 
 	if rank >= cutoff {
 		return cutoff
 	}
-	if !sc.seenEpoch.Mark(rank) {
-		if sc.RecordStats {
-			sc.Stats.DuplicatesSkipped++
+	if !sc.RecordStats {
+		// Filter tenant/residual predicates before touching the 800KB+ seenEpoch
+		// stamp array so rejected rows never dirty L2 cache lines.
+		if !idx.matchesEntityPreds(rank, tenantID, reqFlags, forbidFlags, residualFn) {
+			return cutoff
 		}
+		if !sc.seenEpoch.Mark(rank) {
+			return cutoff
+		}
+		sc.heap, cutoff = TopKPushMaxUint32(sc.heap, maxK, rank)
+		return cutoff
+	}
+	if !sc.seenEpoch.Mark(rank) {
+		sc.Stats.DuplicatesSkipped++
 		return cutoff
 	}
 	if !idx.matchesEntityPreds(rank, tenantID, reqFlags, forbidFlags, residualFn) {

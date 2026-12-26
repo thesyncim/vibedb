@@ -229,6 +229,26 @@ func (s *yannakakisKeySet) build(active []uint64, rowCount int, keys []int64, nu
 			continue
 		}
 		base := wi << 6
+		if w == ^uint64(0) {
+			ks := keys[base : base+64]
+			for j := 0; j < 64; j++ {
+				k := ks[j]
+				if first {
+					minKey = k
+					maxKey = k
+					first = false
+				} else {
+					if k < minKey {
+						minKey = k
+					}
+					if k > maxKey {
+						maxKey = k
+					}
+				}
+			}
+			activeNonNull += 64
+			continue
+		}
 		for w != 0 {
 			tz := bits.TrailingZeros64(w)
 			w &= w - 1
@@ -266,6 +286,13 @@ func (s *yannakakisKeySet) build(active []uint64, rowCount int, keys []int64, nu
 				continue
 			}
 			base := wi << 6
+			if w == ^uint64(0) {
+				ks := keys[base : base+64]
+				for j := 0; j < 64; j++ {
+					s.insertDense(ks[j])
+				}
+				continue
+			}
 			for w != 0 {
 				tz := bits.TrailingZeros64(w)
 				w &= w - 1
@@ -284,6 +311,13 @@ func (s *yannakakisKeySet) build(active []uint64, rowCount int, keys []int64, nu
 			continue
 		}
 		base := wi << 6
+		if w == ^uint64(0) {
+			ks := keys[base : base+64]
+			for j := 0; j < 64; j++ {
+				s.insertHash(ks[j])
+			}
+			continue
+		}
 		for w != 0 {
 			tz := bits.TrailingZeros64(w)
 			w &= w - 1
@@ -315,12 +349,22 @@ func (s *yannakakisKeySet) filterActive(active []uint64, rowCount int, keys []in
 			}
 			base := wi << 6
 			out := uint64(0)
-			for w != 0 {
-				tz := bits.TrailingZeros64(w)
-				w &= w - 1
-				off := uint64(keys[base+tz]) - uint64(minKey)
-				if off <= span && (words[off>>6]&(uint64(1)<<(off&63))) != 0 {
-					out |= uint64(1) << tz
+			if w == ^uint64(0) {
+				ks := keys[base : base+64]
+				for j := 0; j < 64; j++ {
+					off := uint64(ks[j]) - uint64(minKey)
+					if off <= span && (words[off>>6]&(uint64(1)<<(off&63))) != 0 {
+						out |= uint64(1) << j
+					}
+				}
+			} else {
+				for w != 0 {
+					tz := bits.TrailingZeros64(w)
+					w &= w - 1
+					off := uint64(keys[base+tz]) - uint64(minKey)
+					if off <= span && (words[off>>6]&(uint64(1)<<(off&63))) != 0 {
+						out |= uint64(1) << tz
+					}
 				}
 			}
 			active[wi] = out
@@ -328,6 +372,10 @@ func (s *yannakakisKeySet) filterActive(active []uint64, rowCount int, keys []in
 		}
 		return surviving
 	}
+	slots := s.slots
+	gen := s.gen
+	g := s.curGen
+	mask := s.mask
 	for wi := 0; wi < nWords; wi++ {
 		w := active[wi]
 		if w == 0 {
@@ -342,11 +390,38 @@ func (s *yannakakisKeySet) filterActive(active []uint64, rowCount int, keys []in
 		}
 		base := wi << 6
 		out := uint64(0)
-		for w != 0 {
-			tz := bits.TrailingZeros64(w)
-			w &= w - 1
-			if s.containsHash(keys[base+tz]) {
-				out |= uint64(1) << tz
+		if w == ^uint64(0) {
+			ks := keys[base : base+64]
+			for j := 0; j < 64; j++ {
+				k := ks[j]
+				idx := yannakakisMix64(uint64(k)) & mask
+				for {
+					if gen[idx] != g {
+						break
+					}
+					if slots[idx] == k {
+						out |= uint64(1) << j
+						break
+					}
+					idx = (idx + 1) & mask
+				}
+			}
+		} else {
+			for w != 0 {
+				tz := bits.TrailingZeros64(w)
+				w &= w - 1
+				k := keys[base+tz]
+				idx := yannakakisMix64(uint64(k)) & mask
+				for {
+					if gen[idx] != g {
+						break
+					}
+					if slots[idx] == k {
+						out |= uint64(1) << tz
+						break
+					}
+					idx = (idx + 1) & mask
+				}
 			}
 		}
 		active[wi] = out
@@ -920,18 +995,24 @@ func (s *YannakakisScratch) enumEdge(plan *YannakakisPlan, depth int, emit func(
 	if !ok {
 		return emitted, false
 	}
-	last := depth == len(s.adjEdge)-1
 	child := e.Child
-	end := off + length
-	for p := off; p < end; p++ {
-		s.rowBuf[child] = int(idx.rows[p])
-		if last {
+	rows := idx.rows[off : off+length]
+	rowBuf := s.rowBuf
+	if depth == len(s.adjEdge)-1 {
+		if emit == nil {
+			return emitted + int(length), false
+		}
+		for _, r := range rows {
+			rowBuf[child] = int(r)
 			emitted++
-			if emit != nil && !emit(s.rowBuf) {
+			if !emit(rowBuf) {
 				return emitted, true
 			}
-			continue
 		}
+		return emitted, false
+	}
+	for _, r := range rows {
+		rowBuf[child] = int(r)
 		var stopped bool
 		emitted, stopped = s.enumEdge(plan, depth+1, emit, emitted)
 		if stopped {
@@ -942,10 +1023,6 @@ func (s *YannakakisScratch) enumEdge(plan *YannakakisPlan, depth int, emit func(
 }
 
 func yannakakisMix64(x uint64) uint64 {
-	x ^= x >> 30
-	x *= 0xbf58476d1ce4e5b9
-	x ^= x >> 27
-	x *= 0x94d049bb133111eb
-	x ^= x >> 31
-	return x
+	hi, lo := bits.Mul64(x^0xa0761d6478bd642f, 0xe7037ed1a0b428db)
+	return hi ^ lo
 }

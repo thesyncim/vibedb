@@ -656,8 +656,12 @@ func (h *hashJoin) hash(side int, doc []byte) (uint64, bool, error) {
 				return 0, false, errHashJoinCorrupt
 			}
 			text := key[mark+5:]
-			if f, err := strconv.ParseFloat(string(text), 64); err == nil {
-				key = appendHashNumber(key[:mark], f)
+			if looksLikeFloatStart(text) {
+				if f, err := strconv.ParseFloat(string(text), 64); err == nil {
+					key = appendHashNumber(key[:mark], f)
+				} else {
+					binary.LittleEndian.PutUint32(key[mark+1:], uint32(len(text)))
+				}
 			} else {
 				binary.LittleEndian.PutUint32(key[mark+1:], uint32(len(text)))
 			}
@@ -685,6 +689,17 @@ func (h *hashJoin) hash(side int, doc []byte) (uint64, bool, error) {
 		return 0, false, nil
 	}
 	return maphash.Bytes(h.seeds[h.depth], key), true, nil
+}
+
+// looksLikeFloatStart quickly rejects strings that cannot possibly parse with
+// strconv.ParseFloat, avoiding unnecessary string conversion and parsing.
+func looksLikeFloatStart(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	c := b[0]
+	return (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' ||
+		c == 'i' || c == 'I' || c == 'n' || c == 'N' || c == '_'
 }
 
 // parseFastIntFloat64 parses plain decimal integers up to 15 digits (exact in
@@ -765,7 +780,7 @@ func (h *hashJoin) route(side int, doc []byte) error {
 		}
 		hash = 0
 	}
-	return h.put(int(hash%hashJoinFanout), doc)
+	return h.put(int(hash&(hashJoinFanout-1)), doc)
 }
 
 // hashBatch hashes every document in docs into hashes/oks using caller-owned
