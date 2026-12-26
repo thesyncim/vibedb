@@ -640,7 +640,9 @@ func (s *colSource) each(emit func(*colBatch) error) error {
 			}
 			paths = append(paths, q.slots[slot].path)
 			s.scan.pointers = append(s.scan.pointers, pointer)
-			s.scan.readers = append(s.scan.readers, colReader{typ: q.slots[slot].typ, key: q.slots[slot].key})
+			s.scan.readers = append(s.scan.readers, colReader{
+				typ: q.slots[slot].typ, key: q.slots[slot].key, unlisted: !q.slots[slot].listed && len(q.sources) == 1,
+			})
 		}
 		filter, err := durable.NewProjectionFilter(paths)
 		if err != nil {
