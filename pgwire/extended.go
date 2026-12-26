@@ -262,7 +262,13 @@ func (s *session) handleParse() error {
 	if old != nil && s.reuseUnnamedParse(old, m) {
 		return s.answerOrDefer(s.canDeferPipeline(old), pendingDirectParseComplete, s.w.parseComplete)
 	}
+	if m.name == "" && s.unparkFor(m) {
+		return s.answerOrDefer(s.canDeferPipeline(s.unnamedStmt), pendingDirectParseComplete, s.w.parseComplete)
+	}
 	charge := preparedInputCharge(m.name, m.query, len(m.paramOIDs))
+	if s.statementBytes+charge > maxPreparedInputBytes {
+		s.dropParked()
+	}
 	retained := s.statementBytes + charge
 	if old != nil {
 		retained -= old.retainedBytes
@@ -289,6 +295,9 @@ func (s *session) handleParse() error {
 			len(m.paramOIDs), stmt.wireParams))
 	}
 	derivedCharge := preparedDerivedCharge(stmt)
+	if parked := s.statementBytes; retained > maxPreparedInputBytes-derivedCharge && s.dropParked() {
+		retained -= parked - s.statementBytes
+	}
 	if derivedCharge > maxPreparedInputBytes-charge ||
 		retained > maxPreparedInputBytes-derivedCharge {
 		stmt.release()
@@ -310,19 +319,20 @@ func (s *session) handleParse() error {
 		stmt.release()
 		return err
 	}
-	prevStatementBytes := s.statementBytes
+	added := retained - s.statementBytes
 	s.statementBytes = retained
 	if err := s.syncConnMem(); err != nil {
-		s.statementBytes = prevStatementBytes
+		s.statementBytes -= added
 		stmt.release()
 		return err
 	}
 	if old != nil {
 		// Replacing the unnamed statement. Every portal built from it is
 		// invalidated, because its plan is about to be released.
+		// Its memory is out of statementBytes already.
 		s.closePortalsOf(old)
-		old.release()
 		s.statementBindBytes -= old.bindBytes
+		s.parkStatement(old)
 		_ = s.syncConnMem()
 	}
 	s.setStmt(ownedName, stmt)

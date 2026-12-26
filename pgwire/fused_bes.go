@@ -23,14 +23,15 @@ var (
 		msgExecute, 0, 0, 0, 9, 0, 0, 0, 0, 0,
 		msgSync, 0, 0, 0, 4,
 	}
-	fusedBindCompleteBytes = [5]byte{msgBindComplete, 0, 0, 0, 4}
-	fusedSelect1Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', 0}
-	fusedSelect0Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '0', 0}
-	fusedUpdate1Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'U', 'P', 'D', 'A', 'T', 'E', ' ', '1', 0}
-	fusedUpdate0Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'U', 'P', 'D', 'A', 'T', 'E', ' ', '0', 0}
-	fusedDelete1Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'D', 'E', 'L', 'E', 'T', 'E', ' ', '1', 0}
-	fusedDelete0Bytes      = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'D', 'E', 'L', 'E', 'T', 'E', ' ', '0', 0}
-	fusedInsert1Bytes      = [16]byte{msgCommandComplete, 0, 0, 0, 15, 'I', 'N', 'S', 'E', 'R', 'T', ' ', '0', ' ', '1', 0}
+	fusedParseCompleteBytes = [5]byte{msgParseComplete, 0, 0, 0, 4}
+	fusedBindCompleteBytes  = [5]byte{msgBindComplete, 0, 0, 0, 4}
+	fusedSelect1Bytes       = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', 0}
+	fusedSelect0Bytes       = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '0', 0}
+	fusedUpdate1Bytes       = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'U', 'P', 'D', 'A', 'T', 'E', ' ', '1', 0}
+	fusedUpdate0Bytes       = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'U', 'P', 'D', 'A', 'T', 'E', ' ', '0', 0}
+	fusedDelete1Bytes       = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'D', 'E', 'L', 'E', 'T', 'E', ' ', '1', 0}
+	fusedDelete0Bytes       = [14]byte{msgCommandComplete, 0, 0, 0, 13, 'D', 'E', 'L', 'E', 'T', 'E', ' ', '0', 0}
+	fusedInsert1Bytes       = [16]byte{msgCommandComplete, 0, 0, 0, 15, 'I', 'N', 'S', 'E', 'R', 'T', ' ', '0', ' ', '1', 0}
 )
 
 type fusedBESFlusher struct {

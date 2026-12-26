@@ -94,6 +94,9 @@ func (s *session) storeSimple(text string, stmt *prepared) bool {
 		}
 		return false
 	}
+	if s.statementBytes+charge > maxPreparedInputBytes {
+		s.dropParked()
+	}
 	if s.simpleCache == nil {
 		s.simpleCache = make(map[string]*prepared, simpleCacheMaxEntries)
 	}
@@ -138,12 +141,17 @@ func (s *session) storeSimple(text string, stmt *prepared) bool {
 	return true
 }
 
-// clearSimpleCache releases every cached simple preparation and returns its
+// clearSimpleCache releases every cached simple preparation and every parked
+// unnamed statement, and returns its
 // retained-byte charge to statementBytes and the node connection memory share.
 // Both SET vibedb.typed_results toggles and DISCARD ALL rely on this keeping
 // statementBytes and ShareConnections free of drift.
 func (s *session) clearSimpleCache() {
+	dropped := s.dropParked()
 	if len(s.simpleCache) == 0 && len(s.simpleOrder) == 0 {
+		if dropped {
+			_ = s.syncConnMem()
+		}
 		return
 	}
 	for _, stmt := range s.simpleCache {

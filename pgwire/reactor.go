@@ -547,35 +547,43 @@ func drainInlineFrames(sess *session, data, out []byte) ([]byte, int) {
 		}
 		return out, pos
 	}
-	for pos+5 <= len(data) && (data[pos] == msgBind || data[pos] == msgQuery) {
+	for pos+5 <= len(data) && (data[pos] == msgBind || data[pos] == msgQuery || data[pos] == msgParse) {
+		start, answered := pos, len(out)
+		if data[pos] == msgParse {
+			parse := sess.parseAgain(data[pos:])
+			if pos += parse; parse == 0 || pos+5 > len(data) || data[pos] != msgBind {
+				return out, start
+			}
+			out = append(out, fusedParseCompleteBytes[:]...)
+		}
 		msgLen := int(binary.BigEndian.Uint32(data[pos+1 : pos+5]))
 		if msgLen < 4 {
-			break
+			return out[:answered], start
 		}
 		bindEnd := pos + 1 + msgLen
 		if bindEnd > len(data) {
-			break
+			return out[:answered], start
 		}
 		if data[pos] == msgQuery {
 			text := data[pos+5 : bindEnd]
 			end := len(text) - 1
 			if end < 0 || bytes.IndexByte(text, 0) != end {
-				break
+				return out[:answered], start
 			}
 			nextOut, ok := sess.appendShaped(byteview.String(text[:end]), out)
 			if !ok {
-				break
+				return out[:answered], start
 			}
 			out, pos = nextOut, bindEnd
 			continue
 		}
 		tail, describe := fusedSelectTail(data[bindEnd:])
 		if tail == 0 {
-			break
+			return out[:answered], start
 		}
 		nextOut, ok := sess.tryFusedBindExecuteSyncInline(data[pos+5:bindEnd], out, describe)
 		if !ok {
-			break
+			return out[:answered], start
 		}
 		out = nextOut
 		pos = bindEnd + tail
