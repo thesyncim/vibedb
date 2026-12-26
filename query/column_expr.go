@@ -2,12 +2,14 @@ package query
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"math"
 	"math/bits"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/storeio"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -51,6 +53,35 @@ type colVec struct {
 	dict     []colString
 	constant bool
 	interned bool // dict is the run's interner, so equal codes are equal strings
+	lines    *colLines
+}
+
+// colLines is a dictionary stored in one piece: entry i is the string between
+// the quotes that span i of data begins and ends with, free of escapes. Each
+// span begins where the one before it ends. A vector may have the lines alone,
+// when nothing reads its dict.
+type colLines struct {
+	data  []byte
+	spans []storeio.ColumnSpan
+}
+
+func (l *colLines) text(i int) []byte {
+	span := l.spans[i]
+	return l.data[span.Start+1 : span.End-1]
+}
+
+// ascii reports whether all strings consist of ASCII.
+func (l *colLines) ascii() bool {
+	text := l.data[l.spans[0].Start:l.spans[len(l.spans)-1].End]
+	var high uint64
+	for ; len(text) >= 32; text = text[32:] {
+		high |= binary.LittleEndian.Uint64(text) | binary.LittleEndian.Uint64(text[8:]) |
+			binary.LittleEndian.Uint64(text[16:]) | binary.LittleEndian.Uint64(text[24:])
+	}
+	for _, c := range text {
+		high |= uint64(c)
+	}
+	return high&0x8080808080808080 == 0
 }
 
 func (v *colVec) mask() int {
@@ -198,8 +229,14 @@ func (e *colExpr) eval(b *colBatch) (*colVec, error) {
 		e.out = colVec{ints: e.ints, constant: x.constant}
 		return &e.out, nil
 	case colOpLike:
+		if x.lines != nil && len(x.lines.spans) <= b.n && e.like.anchor != nil {
+			return e.evalLines(b.n, x), nil
+		}
 		return e.evalVerdicts(b.n, x, func(s []byte) int64 { return colBit(e.like.match(s) != e.negated) }), nil
 	case colOpLength:
+		if x.lines != nil && len(x.lines.spans) <= b.n && x.lines.ascii() {
+			return e.evalVerdicts(b.n, x, func(s []byte) int64 { return int64(len(s)) }), nil
+		}
 		return e.evalVerdicts(b.n, x, func(s []byte) int64 { return int64(utf8.RuneCount(s)) }), nil
 	case colOpOctets:
 		return e.evalVerdicts(b.n, x, func(s []byte) int64 { return int64(len(s)) }), nil
@@ -529,24 +566,68 @@ func (e *colExpr) evalCompare(rows int, x, y *colVec) (*colVec, error) {
 
 // evalVerdicts applies f to each distinct string of x that the batch can hold.
 func (e *colExpr) evalVerdicts(rows int, x *colVec, f func([]byte) int64) *colVec {
-	n := e.begin(rows, x)
-	if len(x.dict) > n {
+	n, entries := e.begin(rows, x), len(x.dict)
+	if x.lines != nil {
+		entries = len(x.lines.spans)
+	}
+	if entries > n {
 		for r, code := range x.ints[:n] {
 			e.ints[r] = 0
-			if x.nulls == nil || !x.nulls[r] {
+			if x.nulls != nil && x.nulls[r] {
+				continue
+			}
+			if x.lines != nil {
+				e.ints[r] = f(x.lines.text(int(code)))
+			} else {
 				e.ints[r] = f(x.dict[code].text)
 			}
 		}
 		return e.finish(x, n)
 	}
-	e.verd = colGrow(e.verd, max(len(x.dict), 1))
+	e.verd = colGrow(e.verd, max(entries, 1))
 	e.verd[0] = 0 // what the codes of an all-NULL column name
-	for i := range x.dict {
-		e.verd[i] = f(x.dict[i].text)
+	if x.lines != nil {
+		for i := range e.verd {
+			e.verd[i] = f(x.lines.text(i))
+		}
+	} else {
+		for i := range x.dict {
+			e.verd[i] = f(x.dict[i].text)
+		}
 	}
 	verd := e.verd
 	for r, code := range x.ints[:n] {
 		e.ints[r] = verd[code]
+	}
+	return e.finish(x, n)
+}
+
+// evalLines is evalVerdicts for LIKE on strings that are stored in one piece. It
+// looks for the pattern's longest part in all of them at once.
+func (e *colExpr) evalLines(rows int, x *colVec) *colVec {
+	n := e.begin(rows, x)
+	e.verd = colGrow(e.verd, len(x.lines.spans))
+	miss, hit := colBit(e.negated), colBit(!e.negated)
+	for i := range e.verd {
+		e.verd[i] = miss
+	}
+	data, spans, anchor := x.lines.data, x.lines.spans, e.like.anchor
+	for row, at := 0, int(spans[0].Start); ; row++ {
+		next := textIndex(data[at:], anchor)
+		if next < 0 {
+			break
+		}
+		for at += next; int(spans[row].End) <= at; row++ {
+		}
+		if e.like.contains || e.like.match(x.lines.text(row)) {
+			e.verd[row] = hit
+		}
+		if at = int(spans[row].End); row == len(spans)-1 {
+			break
+		}
+	}
+	for r, code := range x.ints[:n] {
+		e.ints[r] = e.verd[code]
 	}
 	return e.finish(x, n)
 }
@@ -822,19 +903,28 @@ func (v *colVec) selectTrue(n int, sel []int32) []int32 {
 // colLike is a LIKE pattern: literal parts split at its percent signs, or the
 // whole pattern when it holds an underscore or an escape.
 type colLike struct {
-	parts   [][]byte
-	pattern string
+	parts    [][]byte
+	pattern  string
+	anchor   []byte // the longest part, nil when lines have to be matched one by one
+	contains bool   // the anchor is all there is to find
 }
 
 func (l *colLike) compile(pattern string) {
-	l.parts, l.pattern = l.parts[:0], ""
+	l.parts, l.pattern, l.anchor, l.contains = l.parts[:0], "", nil, false
 	if strings.ContainsAny(pattern, `_\`) {
 		l.pattern = pattern
 		return
 	}
 	for part := range strings.SplitSeq(pattern, "%") {
 		l.parts = append(l.parts, []byte(part))
+		if len(part) > len(l.anchor) {
+			l.anchor = l.parts[len(l.parts)-1]
+		}
 	}
+	if bytes.IndexByte(l.anchor, '"') >= 0 { // It could match between two strings.
+		l.anchor = nil
+	}
+	l.contains = len(l.parts) == 3 && len(l.parts[0])+len(l.parts[2]) == 0
 }
 
 func (l *colLike) match(s []byte) bool {
@@ -866,6 +956,27 @@ func (e *colExpr) uses(f func(slot int)) {
 	}
 	for _, kid := range e.kids {
 		kid.uses(f)
+	}
+}
+
+// lists calls f for the slots whose dictionary e reads, and not only the
+// strings one at a time.
+func (e *colExpr) lists(f func(slot int)) {
+	if e.op == colOpSlot {
+		f(e.slot)
+	}
+	for i, kid := range e.kids {
+		if kid.op == colOpSlot {
+			switch e.op {
+			case colOpLike, colOpLength, colOpOctets, colOpIsNull:
+				continue
+			case colOpCompare:
+				if i == 0 && e.kids[1].op == colOpConst {
+					continue
+				}
+			}
+		}
+		kid.lists(f)
 	}
 }
 

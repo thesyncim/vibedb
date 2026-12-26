@@ -101,6 +101,7 @@ type ColumnBlockWorkspace struct {
 	// The rows being delivered: visited rows from first of leaf.
 	leaf           *CompactPrimaryStripeView
 	first, visited int
+	symbols        fsstCachedDecoder // of the text column being expanded
 }
 
 type columnBlockScratch struct {
@@ -200,6 +201,7 @@ func (w *ColumnBlockWorkspace) Release() {
 // Scrub releases the workspace and clears the stored values its buffers hold.
 // The shape templates stay: they hold member names, not values.
 func (w *ColumnBlockWorkspace) Scrub() {
+	w.symbols = fsstCachedDecoder{}
 	w.Release()
 	clear(w.keys[:])
 	clear(w.unpacked[:cap(w.unpacked)])
@@ -1202,6 +1204,10 @@ func (w *ColumnBlockWorkspace) loadSpans(
 		return true
 	case compactStreamFront:
 		return frontSpans(scratch, v, first, spans)
+	case compactStreamStructural:
+		return w.structuralSpans(scratch, v, first, spans)
+	case compactStreamDictFSST:
+		return tableDictSpans(scratch, v, first, spans)
 	case compactStreamRankAffine:
 		for i := range spans {
 			r := i

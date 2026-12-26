@@ -80,6 +80,17 @@ var columnPlanQueries = []string{
 	`SELECT t.g, t.s FROM (SELECT x.g, sum(x.v) s FROM (SELECT grp g, val v FROM items WHERE val > 3) x GROUP BY x.g) t WHERE t.s > 5 ORDER BY 1`,
 	`SELECT id, val, name FROM items ORDER BY name DESC NULLS LAST, val, id LIMIT 60`,
 	`SELECT id, ok, big, grp FROM items ORDER BY ok, grp DESC, big DESC NULLS LAST, id`,
+	`SELECT count(*) FROM bodies WHERE body LIKE '%raft%'`,
+	`SELECT id FROM bodies WHERE body NOT LIKE '%raft%'`,
+	`SELECT id, body FROM bodies WHERE body LIKE 'vector%raft%log ' ORDER BY id`,
+	`SELECT id FROM bodies WHERE body LIKE '%log ' OR body LIKE 'raft%'`,
+	`SELECT id FROM bodies WHERE body LIKE '%r_ft%' AND body LIKE '%'`,
+	`SELECT id FROM bodies WHERE body LIKE '%"%' OR body LIKE '%é%' OR body LIKE ''`,
+	`SELECT sum(length(body)), sum(octet_length(body)), count(body) FROM bodies`,
+	`SELECT length(body), count(*), min(body) FROM bodies WHERE body LIKE '%a%' GROUP BY 1 ORDER BY 1`,
+	`SELECT count(*), sum(id) FROM bodies WHERE (body > 'raft' OR body = 'log ') AND body <> 'raft log ' AND id > 3`,
+	`SELECT sum(length(body)) FROM bodies WHERE body IS NOT NULL AND (body = 'raft ' OR length(body) > 20) AND id % 3 = 0`,
+	`SELECT upper(body) FROM bodies WHERE body LIKE '%quorum%' AND body LIKE '%transaction%' ORDER BY id LIMIT 20`,
 }
 
 func columnPlanSession(t *testing.T, rows int) *Session {
@@ -89,6 +100,7 @@ func columnPlanSession(t *testing.T, rows int) *Session {
 	execSessionSQL(t, session, `CREATE TABLE items (id INT PRIMARY KEY, grp INT, val INT, name TEXT, ok BOOLEAN, big BIGINT, note NUMERIC)`)
 	execSessionSQL(t, session, `CREATE TABLE orders (id INT PRIMARY KEY, item_id INT, qty INT, status TEXT)`)
 	execSessionSQL(t, session, `CREATE TABLE cats (id INT PRIMARY KEY, name TEXT)`)
+	execSessionSQL(t, session, `CREATE TABLE bodies (id INT PRIMARY KEY, body TEXT)`)
 	rng := rand.New(rand.NewPCG(1, 2))
 	null := func(value string) string {
 		if rng.IntN(9) == 0 {
@@ -106,6 +118,25 @@ func columnPlanSession(t *testing.T, rows int) *Session {
 			execSessionSQL(t, session, `INSERT INTO `+table+` VALUES `+strings.Join(values, ","))
 		}
 	}
+	words := strings.Fields("columnar compression vector search quantization raft transaction log quorum cursor")
+	bodies := rand.New(rand.NewPCG(5, 6))
+	insert("bodies", 0, rows/2+3, func(i int) string {
+		var body strings.Builder
+		for range bodies.IntN(12) {
+			body.WriteString(words[bodies.IntN(len(words))] + " ")
+		}
+		// The first rows are plain, then some have characters of several
+		// bytes, and the last ones have escapes and NULLs.
+		switch part := 6 * i / (rows + 1); {
+		case part > 0 && bodies.IntN(20) == 0:
+			body.WriteString("é日 ")
+		case part > 1 && bodies.IntN(20) == 0:
+			body.WriteString("\"raft\\ \n")
+		case part > 1 && bodies.IntN(20) == 0:
+			return fmt.Sprintf(`(%d, NULL)`, i)
+		}
+		return fmt.Sprintf(`(%d, '%s')`, i, body.String())
+	})
 	insert("cats", 0, 12, func(i int) string { return fmt.Sprintf(`(%d, 'c%d')`, i, i%10) })
 	item := func(i int) string {
 		name := fmt.Sprintf(`'n%d'`, rng.IntN(max(40, rows/20)))

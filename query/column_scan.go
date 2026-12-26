@@ -177,7 +177,7 @@ func (t *colInterner) intern(v *colVec, n int, ids, ints *[]int64) {
 			out[r] = known[code]
 		}
 	}
-	v.ints, v.dict, v.interned = out, t.dict, true
+	v.ints, v.dict, v.interned, v.lines = out, t.dict, true, nil
 }
 
 func colCopyString(arena *byteSlabArena, s colString) colString {
@@ -199,6 +199,8 @@ type colReader struct {
 	typ colType
 	key bool // read as interned ids where that is cheaper
 
+	unlisted bool // needs no dictionary if the strings are colLines
+
 	ints  []int64
 	dense []int64 // a value or code per value, before the rows without one
 	nulls []bool
@@ -206,11 +208,12 @@ type colReader struct {
 	dict  []colString
 	ids   []int64
 	data  []byte
+	lines colLines
 }
 
 // read decodes b, whose storage it borrows.
 func (c *colReader) read(texts *colInterner, b *storeio.ColumnBlock, rows int) (colVec, error) {
-	c.data, c.dict = c.data[:0], c.dict[:0]
+	c.data, c.dict, c.lines = c.data[:0], c.dict[:0], colLines{}
 	if b.Kind == storeio.ColumnBlockMissing {
 		c.ints, c.nulls = colGrow(c.ints, rows), colGrow(c.nulls, rows)
 		clear(c.ints)
@@ -237,6 +240,9 @@ func (c *colReader) read(texts *colInterner, b *storeio.ColumnBlock, rows int) (
 		return colVec{}, err
 	}
 	out := colVec{ints: values, dict: c.dict}
+	if len(c.lines.spans) != 0 {
+		out.lines = &c.lines
+	}
 	if interned {
 		out.dict, out.interned = texts.dict, true
 	}
@@ -314,6 +320,32 @@ func (c *colReader) numbers(b *storeio.ColumnBlock) (values []int64, holes bool,
 	return nil, false, errColumnPlan
 }
 
+// readLines makes a dictionary of b's values if they are strings in one piece
+// and none has an escape.
+func (c *colReader) readLines(b *storeio.ColumnBlock) bool {
+	spans := b.Spans[:b.Count]
+	first, last := spans[0].Start, spans[len(spans)-1].End
+	if last < first || bytes.IndexByte(b.Data[first:last], '\\') >= 0 {
+		return false
+	}
+	end := first
+	for _, span := range spans {
+		if span.Start != end || span.End < span.Start+2 || b.Data[span.Start] != '"' {
+			return false
+		}
+		end = span.End
+	}
+	if !c.unlisted {
+		c.dict = colGrow(c.dict, len(spans))
+		for i, span := range spans {
+			raw := b.Data[span.Start:span.End]
+			c.dict[i] = colString{raw: raw, text: raw[1 : len(raw)-1]}
+		}
+	}
+	c.lines = colLines{b.Data, spans}
+	return true
+}
+
 // strings decodes b into dictionary codes.
 func (c *colReader) strings(b *storeio.ColumnBlock) (codes []int64, holes bool, err error) {
 	n := b.Count
@@ -329,6 +361,13 @@ func (c *colReader) strings(b *storeio.ColumnBlock) (codes []int64, holes bool, 
 	case storeio.ColumnBlockDigits:
 		c.data = colGrow(c.data, n*(len(b.Prefix)+b.Width+len(b.Suffix)))[:0]
 	case storeio.ColumnBlockJSON:
+		if c.typ.kind == colText && n != 0 && c.readLines(b) {
+			c.dense = colGrow(c.dense, n)
+			for i := range c.dense {
+				c.dense[i] = int64(i)
+			}
+			return c.dense, false, nil
+		}
 	default:
 		return nil, false, errColumnPlan
 	}

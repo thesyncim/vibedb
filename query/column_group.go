@@ -408,7 +408,7 @@ func (g *colGrouping) batch() *colBatch {
 				}
 			}
 			if a.typ.kind == colText {
-				v.dict = a.best
+				v.dict, v.lines = a.best, nil
 				for gid := range a.acc {
 					a.acc[gid] = int64(gid)
 				}

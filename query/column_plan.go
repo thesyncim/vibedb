@@ -17,6 +17,7 @@ type colSlot struct {
 	typ    colType
 	used   bool
 	key    bool // a join, grouping or membership key by itself
+	listed bool // some expression reads its dictionary; see colLines
 	need   int  // the last pipeline stage that reads it; see colBlock.arrange
 }
 
@@ -1200,6 +1201,7 @@ func (b *colBlock) finish() bool {
 	use := func(e *colExpr) {
 		if e != nil {
 			e.uses(func(slot int) { b.slots[slot].used = true })
+			e.lists(func(slot int) { b.slots[slot].listed = true })
 		}
 	}
 	filters := func(f *colFilter) {
