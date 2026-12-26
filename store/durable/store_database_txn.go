@@ -968,6 +968,24 @@ func checkTxnLimits(limits TxnLimits, collections, documents int, bytes int64) e
 	return nil
 }
 
+func validateNamedTable(member NamedTable) error {
+	if member.Name == "" {
+		return ErrTableName
+	}
+	if member.Table == nil {
+		return fmt.Errorf("%w: nil table %q", ErrTxnTable, member.Name)
+	}
+	if member.BatchDocumentsHint < 0 ||
+		member.BatchDocumentsHint > member.Table.options.MaxBatchDocuments {
+		return fmt.Errorf(
+			"%w: table %q batch hint %d exceeds [0,%d]",
+			ErrTxnTable, member.Name, member.BatchDocumentsHint,
+			member.Table.options.MaxBatchDocuments,
+		)
+	}
+	return nil
+}
+
 func validateTxnMembers(members []NamedTable) ([]NamedTable, error) {
 	if len(members) == 0 {
 		return nil, nil
@@ -978,21 +996,8 @@ func validateTxnMembers(members []NamedTable) ([]NamedTable, error) {
 	if len(ordered) <= 16 {
 		for i := range ordered {
 			member := ordered[i]
-			if member.Name == "" {
-				return nil, ErrTableName
-			}
-			if member.Table == nil {
-				return nil, fmt.Errorf(
-					"%w: nil table %q", ErrTxnTable, member.Name,
-				)
-			}
-			if member.BatchDocumentsHint < 0 ||
-				member.BatchDocumentsHint > member.Table.options.MaxBatchDocuments {
-				return nil, fmt.Errorf(
-					"%w: table %q batch hint %d exceeds [0,%d]",
-					ErrTxnTable, member.Name, member.BatchDocumentsHint,
-					member.Table.options.MaxBatchDocuments,
-				)
+			if err := validateNamedTable(member); err != nil {
+				return nil, err
 			}
 			for j := range i {
 				if ordered[j].Name == member.Name {
@@ -1015,25 +1020,12 @@ func validateTxnMembers(members []NamedTable) ([]NamedTable, error) {
 	seenHandle := make(map[*Table]string, len(ordered))
 	for i := range ordered {
 		member := ordered[i]
-		if member.Name == "" {
-			return nil, ErrTableName
+		if err := validateNamedTable(member); err != nil {
+			return nil, err
 		}
 		if !seenName.AddString(member.Name) {
 			return nil, fmt.Errorf(
 				"%w: duplicate name %q", ErrTxnTable, member.Name,
-			)
-		}
-		if member.Table == nil {
-			return nil, fmt.Errorf(
-				"%w: nil table %q", ErrTxnTable, member.Name,
-			)
-		}
-		if member.BatchDocumentsHint < 0 ||
-			member.BatchDocumentsHint > member.Table.options.MaxBatchDocuments {
-			return nil, fmt.Errorf(
-				"%w: table %q batch hint %d exceeds [0,%d]",
-				ErrTxnTable, member.Name, member.BatchDocumentsHint,
-				member.Table.options.MaxBatchDocuments,
 			)
 		}
 		if previous, exists := seenHandle[member.Table]; exists {

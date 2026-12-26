@@ -12,15 +12,22 @@ import (
 // Close resumes at the final phase without touching consumed resources.
 var unlockTableWriter = storeio.UnlockWriter
 
+func (c *Table) requiredDirtyBytes(transactionBytes uint64) (required, tailCharge uint64, err error) {
+	tailCharge = c.primaryTailCurrentChargeBytes.Load()
+	if transactionBytes > ^uint64(0)-tailCharge {
+		return 0, 0, storeio.ErrInvalidWrite
+	}
+	return transactionBytes + tailCharge, tailCharge, nil
+}
+
 func (c *Table) ensureDirtyCapacityFor(
 	transactionPages int, transactionBytes uint64,
 ) error {
 	c.clearPrimaryVolatileRetiredLocked()
-	tailCharge := c.primaryTailCurrentChargeBytes.Load()
-	if transactionBytes > ^uint64(0)-tailCharge {
-		return storeio.ErrInvalidWrite
+	required, _, err := c.requiredDirtyBytes(transactionBytes)
+	if err != nil {
+		return err
 	}
-	required := transactionBytes + tailCharge
 	if c.cache.DirtyCapacityAvailable() >= required &&
 		!c.committer.NeedsFrameCheckpointFor(transactionPages) {
 		return nil
@@ -28,7 +35,6 @@ func (c *Table) ensureDirtyCapacityFor(
 	if err := c.checkpointGroupPhysicalFence(); err != nil {
 		return err
 	}
-	var err error
 	// Both buffered-visible and journal-backed synchronous tables publish
 	// canonical primary frames ahead of their physical root. A committer flush
 	// advances only the root fence and cannot materialize those deferred frames;
@@ -48,11 +54,10 @@ func (c *Table) ensureDirtyCapacityFor(
 		c.cache.MarkDurable(c.committer.DurableGeneration())
 	}
 	c.clearPrimaryVolatileRetiredLocked()
-	tailCharge = c.primaryTailCurrentChargeBytes.Load()
-	if transactionBytes > ^uint64(0)-tailCharge {
-		return storeio.ErrInvalidWrite
+	required, tailCharge, err := c.requiredDirtyBytes(transactionBytes)
+	if err != nil {
+		return err
 	}
-	required = transactionBytes + tailCharge
 	if tailCharge != 0 && c.cache.DirtyCapacityAvailable() < required {
 		return fmt.Errorf(
 			"%w: retained primary-tail metadata needs %d dirty bytes",
@@ -180,6 +185,16 @@ func (c *Table) Flush() error {
 	return err
 }
 
+func (c *Table) checkOpenUnownedLocked() error {
+	if err := c.rejectCheckpointGroupOwner(); err != nil {
+		return err
+	}
+	if c.closed {
+		return ErrClosed
+	}
+	return nil
+}
+
 func (c *Table) flushImpl() error {
 	if c == nil || c.committer == nil {
 		return ErrClosed
@@ -193,11 +208,8 @@ func (c *Table) flushImpl() error {
 		}
 		c.writer.Lock()
 		defer c.writer.Unlock()
-		if err := c.rejectCheckpointGroupOwner(); err != nil {
+		if err := c.checkOpenUnownedLocked(); err != nil {
 			return err
-		}
-		if c.closed {
-			return ErrClosed
 		}
 		deltaLane := c.bufferedJournalDeltaLane()
 		handled, err := c.checkpointBufferedJournalDeltaLocked()
@@ -223,11 +235,8 @@ func (c *Table) flushImpl() error {
 	if c.syncJournalLane() {
 		c.writer.Lock()
 		defer c.writer.Unlock()
-		if err := c.rejectCheckpointGroupOwner(); err != nil {
+		if err := c.checkOpenUnownedLocked(); err != nil {
 			return err
-		}
-		if c.closed {
-			return ErrClosed
 		}
 		return c.checkpointBufferedLocked()
 	}
@@ -243,11 +252,8 @@ func (c *Table) flushImpl() error {
 	// journal-backed synchronous open selected syncJournalLane above).
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	if err := c.rejectCheckpointGroupOwner(); err != nil {
+	if err := c.checkOpenUnownedLocked(); err != nil {
 		return err
-	}
-	if c.closed {
-		return ErrClosed
 	}
 	if err := c.completePhysicalDurabilityLocked(generation); err != nil {
 		return err

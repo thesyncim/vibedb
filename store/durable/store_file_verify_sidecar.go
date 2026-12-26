@@ -73,6 +73,10 @@ func (w *verifyWalker) verifyTinSidecar() {
 	if name == "" {
 		return
 	}
+	corrupt := func(offset uint64, format string, args ...any) {
+		w.report.TinSidecarCheck = "corrupt"
+		w.fail("tin-sidecar", offset, 0, format, args...)
+	}
 	sidecarPath := tinSidecarPath(name)
 	f, err := os.Open(sidecarPath)
 	if err != nil {
@@ -80,57 +84,48 @@ func (w *verifyWalker) verifyTinSidecar() {
 			w.report.TinSidecarCheck = "absent"
 			return
 		}
-		w.report.TinSidecarCheck = "corrupt"
-		w.fail("tin-sidecar", 0, 0, "open sidecar %q: %v", sidecarPath, err)
+		corrupt(0, "open sidecar %q: %v", sidecarPath, err)
 		return
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		w.report.TinSidecarCheck = "corrupt"
-		w.fail("tin-sidecar", 0, 0, "stat sidecar: %v", err)
+		corrupt(0, "stat sidecar: %v", err)
 		return
 	}
 	fileSize := info.Size()
 	if fileSize < tinSidecarPrefix+tinSidecarCRCSize {
-		w.report.TinSidecarCheck = "corrupt"
-		w.fail("tin-sidecar", 0, 0, "sidecar truncated (%d bytes)", fileSize)
+		corrupt(0, "sidecar truncated (%d bytes)", fileSize)
 		return
 	}
 	var prefix [tinSidecarPrefix]byte
 	if _, err := f.ReadAt(prefix[:], 0); err != nil {
-		w.report.TinSidecarCheck = "corrupt"
-		w.fail("tin-sidecar", 0, 0, "read sidecar prefix: %v", err)
+		corrupt(0, "read sidecar prefix: %v", err)
 		return
 	}
 	if string(prefix[0:4]) != tinSidecarMagic {
-		w.report.TinSidecarCheck = "corrupt"
-		w.fail("tin-sidecar", 0, 0, "invalid sidecar magic %q", string(prefix[0:4]))
+		corrupt(0, "invalid sidecar magic %q", string(prefix[0:4]))
 		return
 	}
 	if prefix[4] != tinSidecarVersion {
-		w.report.TinSidecarCheck = "corrupt"
-		w.fail("tin-sidecar", 0, 0, "unsupported sidecar version %d", prefix[4])
+		corrupt(0, "unsupported sidecar version %d", prefix[4])
 		return
 	}
 	metaLen := uint64(binary.LittleEndian.Uint32(prefix[5:9]))
 	if metaLen < tinSidecarPrefix+16+8+4+4 || int64(metaLen)+tinSidecarCRCSize > fileSize {
-		w.report.TinSidecarCheck = "corrupt"
-		w.fail("tin-sidecar", 0, 0, "sidecar metadata length %d out of bounds (file=%d)", metaLen, fileSize)
+		corrupt(0, "sidecar metadata length %d out of bounds (file=%d)", metaLen, fileSize)
 		return
 	}
 	metaBuf := make([]byte, metaLen+tinSidecarCRCSize)
 	if _, err := f.ReadAt(metaBuf, 0); err != nil {
-		w.report.TinSidecarCheck = "corrupt"
-		w.fail("tin-sidecar", 0, 0, "read sidecar metadata: %v", err)
+		corrupt(0, "read sidecar metadata: %v", err)
 		return
 	}
 	gotCRC := crc32.Checksum(metaBuf[:metaLen], tinSidecarCRCTable)
 	wantCRC := binary.LittleEndian.Uint32(metaBuf[metaLen:])
 	if gotCRC != wantCRC {
-		w.report.TinSidecarCheck = "corrupt"
-		w.fail("tin-sidecar", 0, 0, "sidecar metadata CRC32C mismatch (got %08x want %08x)", gotCRC, wantCRC)
+		corrupt(0, "sidecar metadata CRC32C mismatch (got %08x want %08x)", gotCRC, wantCRC)
 		return
 	}
 
@@ -139,15 +134,13 @@ func (w *verifyWalker) verifyTinSidecar() {
 	copy(sidecarStoreID[:], metaBuf[pos:pos+16])
 	pos += 16
 	if sidecarStoreID != w.storeID {
-		w.report.TinSidecarCheck = "corrupt"
-		w.fail("tin-sidecar", 0, 0, "sidecar StoreID does not match primary store")
+		corrupt(0, "sidecar StoreID does not match primary store")
 		return
 	}
 	generation := binary.LittleEndian.Uint64(metaBuf[pos : pos+8])
 	pos += 8
 	if generation > w.root.Generation {
-		w.report.TinSidecarCheck = "corrupt"
-		w.fail("tin-sidecar", 0, 0, "sidecar generation %d exceeds primary root generation %d", generation, w.root.Generation)
+		corrupt(0, "sidecar generation %d exceeds primary root generation %d", generation, w.root.Generation)
 		return
 	}
 	// Skip liveRows (4 bytes), read declared path count.
@@ -155,8 +148,7 @@ func (w *verifyWalker) verifyTinSidecar() {
 	pathCount := uint64(binary.LittleEndian.Uint32(metaBuf[pos : pos+4]))
 	pos += 4
 	if pathCount > (metaLen-uint64(pos))/16 {
-		w.report.TinSidecarCheck = "corrupt"
-		w.fail("tin-sidecar", 0, 0, "sidecar stream table count %d exceeds metadata (remaining=%d)", pathCount, metaLen-uint64(pos))
+		corrupt(0, "sidecar stream table count %d exceeds metadata (remaining=%d)", pathCount, metaLen-uint64(pos))
 		return
 	}
 	tableBytes := pathCount * 16
@@ -167,14 +159,12 @@ func (w *verifyWalker) verifyTinSidecar() {
 		streamOff := binary.LittleEndian.Uint64(metaBuf[at : at+8])
 		streamLen := binary.LittleEndian.Uint64(metaBuf[at+8 : at+16])
 		if streamOff < minStreamOff || streamLen == 0 || streamOff+streamLen > uint64(fileSize) || streamOff+streamLen < streamOff {
-			w.report.TinSidecarCheck = "corrupt"
-			w.fail("tin-sidecar", streamOff, 0, "sidecar stream %d bounds [%d, +%d) outside file (%d)", i, streamOff, streamLen, fileSize)
+			corrupt(streamOff, "sidecar stream %d bounds [%d, +%d) outside file (%d)", i, streamOff, streamLen, fileSize)
 			return
 		}
 		section := io.NewSectionReader(f, int64(streamOff), int64(streamLen))
 		if _, err := tin.OpenSealedAt(section, int64(streamLen)); err != nil {
-			w.report.TinSidecarCheck = "corrupt"
-			w.fail("tin-sidecar", streamOff, 0, "sidecar stream %d corrupt: %v", i, err)
+			corrupt(streamOff, "sidecar stream %d corrupt: %v", i, err)
 			return
 		}
 	}

@@ -481,14 +481,18 @@ func (x *verifyIndexCheck) finishUniqueTerm(w *verifyWalker, id int) {
 	state.uniqueTerm = state.uniqueTerm[:0]
 }
 
+func isFullNonNullUniqueTerm(exact *store.ExactIndex, term []byte) bool {
+	arity, null, valid := primaryExactTermArityAndNull(term)
+	return valid && !null && arity == int(exact.N)
+}
+
 // uniqueDuplicate reports two live rows carrying one full-arity non-NULL term
 // of a unique index. Terms containing SQL NULL or truncated leading prefixes
 // (missing trailing columns) never conflict, as in validatePrimaryUniquePut.
 func (x *verifyIndexCheck) uniqueDuplicate(
 	w *verifyWalker, id int, term []byte, first, second uint64,
 ) {
-	arity, null, valid := primaryExactTermArityAndNull(term)
-	if !valid || null || arity != int(x.indexes[id].N) {
+	if !isFullNonNullUniqueTerm(x.indexes[id], term) {
 		return
 	}
 	x.postingFinding(w, id, "index-unique-duplicate",
@@ -694,7 +698,7 @@ func (x *verifyIndexCheck) nameDivergent(
 		if pass.probe == nil {
 			continue
 		}
-		if arity, null, valid := primaryExactTermArityAndNull([]byte(row.term)); !valid || null || arity != int(exact.N) {
+		if !isFullNonNullUniqueTerm(exact, []byte(row.term)) {
 			continue
 		}
 		probeIdx, ok := pass.probe.GetString(row.term)
@@ -726,7 +730,7 @@ func (x *verifyIndexCheck) nameDivergent(
 			if probeIdx, ok := pass.probe.GetString(row.term); ok && len(pass.probeLists[probeIdx]) != 0 {
 				continue
 			}
-			if arity, null, valid := primaryExactTermArityAndNull([]byte(row.term)); !valid || null || arity != int(exact.N) {
+			if !isFullNonNullUniqueTerm(exact, []byte(row.term)) {
 				continue
 			}
 			if firstPos, ok := seen.GetString(row.term); ok {
