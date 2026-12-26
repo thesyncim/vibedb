@@ -24,10 +24,18 @@ func appendDataRow(dst []byte, cells []query.Cell, cols []column, formats []int1
 }
 
 func writeDataRow(w *writer, cells []query.Cell, cols []column, formats []int16) (err error) {
-	if w.buf, err = appendDataRow(w.buf[:0], cells, cols, formats); err == nil {
-		w.write(w.buf)
+	if w.err != nil {
+		return w.err
 	}
-	return err
+	start := len(w.out)
+	w.out, err = appendDataRow(w.out, cells, cols, formats)
+	if err != nil {
+		w.out = w.out[:start]
+		return err
+	}
+	w.sent += int64(len(w.out) - start)
+	w.maybeFlush()
+	return w.err
 }
 
 func verifyDataRows(rows query.Cursor, cols []column, formats []int16) error {

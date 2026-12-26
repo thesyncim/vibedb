@@ -223,7 +223,7 @@ func (s *session) finishExtendedBatch() error {
 		s.writeReadyForQuery()
 		// Coalesce pipelined Sync responses into one write syscall when another
 		// complete frontend message is already sitting unread in the read buffer.
-		if s.r.hasCompleteMessage() && s.w.bw.Available() >= 256 && !s.failed {
+		if s.r.hasCompleteMessage() && s.w.available() >= 256 && !s.failed {
 			return nil
 		}
 		return s.flush()

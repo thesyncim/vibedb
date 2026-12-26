@@ -152,7 +152,7 @@ func (p *reactorPool) handOff(sess *session, origConn net.Conn) bool {
 	if p == nil || p.closed.Load() || sess == nil || sess.server == nil || origConn == nil {
 		return false
 	}
-	if sess.r == nil || sess.w == nil || sess.r.buffered() != 0 || sess.w.bw.Buffered() != 0 {
+	if sess.r == nil || sess.w == nil || sess.r.buffered() != 0 || sess.w.buffered() != 0 {
 		return false
 	}
 	if sess.notifyListenCount > 0 || sess.terminated || sess.failed || len(sess.directPending) != 0 {
@@ -235,20 +235,15 @@ func (p *reactorPool) handOff(sess *session, origConn net.Conn) bool {
 	if len(sess.r.buf) == 0 && cap(sess.r.buf) > 0 {
 		sess.r.buf = nil
 	}
-	if len(sess.w.buf) == 0 && cap(sess.w.buf) > 0 {
-		sess.w.buf = nil
+	if len(sess.w.out) == 0 && cap(sess.w.out) > 0 {
+		sess.w.out = nil
 	}
 	sess.handedOff = true
 	sess.conn = rc
 	p.activeConns.Add(1)
 	sess.r.br.Reset(rc)
-	sess.w.bw.Reset(rc)
-	sess.w.beforeWrite = func() {
-		if sess.replyWaiter != nil {
-			sess.replyWaiter.AwaitReply()
-		}
-		sess.refreshWriteDeadline(rc, sess.server.opts.WriteTimeout)
-	}
+	sess.w.reset(rc)
+	sess.configureBeforeWrite(rc)
 
 	shard.enqueue(rc)
 	p.mu.RUnlock()
@@ -802,6 +797,83 @@ func (s *session) tryInlineDML(data []byte, rc *reactorConn) (consumed int, hand
 	return s.tryFusedWritesInline(data)
 }
 
+// trySimpleQueryDirect executes a single complete simple-protocol 'Q' frame
+// directly from stickyWaitOrInline's stack buffer, avoiding rxRing writes,
+// rxRing->bufio.Reader copies, and runOneReactorTurn bounces.
+//
+// Returns (stayInline, handled, alive):
+//   - handled == false: fall back to rxRing + runOneReactorTurn.
+//   - alive == false:   session ended or errored; caller must finalize rc.
+//   - stayInline == true:  session remains clean and idle; loop in stickyWaitOrInline.
+//   - stayInline == false: continue on this worker via runOneReactorTurn.
+func (sh *reactorShard) trySimpleQueryDirect(rc *reactorConn, sess *session, data []byte) (stayInline, handled, alive bool) {
+	if sess.binaryMode ||
+		sess.transactionStatus() != statusIdle ||
+		sess.failed ||
+		sess.terminated ||
+		len(sess.directPending) != 0 ||
+		sess.w.buffered() != 0 ||
+		sess.r.buffered() != 0 ||
+		(rc.rxRing != nil && !rc.rxRing.IsEmpty()) ||
+		(rc.txRing != nil && !rc.txRing.IsEmpty()) ||
+		sess.notifyListenCount != 0 ||
+		sess.notifyPending.Load() {
+		return false, false, true
+	}
+	if len(data) < 6 || data[0] != msgQuery {
+		return false, false, true
+	}
+	msgLen := int(binary.BigEndian.Uint32(data[1:5]))
+	if msgLen < 5 || 1+msgLen != len(data) || msgLen-4 > maxMessageBody {
+		return false, false, true
+	}
+	body := data[5:]
+	end := len(body) - 1
+	if bytes.IndexByte(body, 0) != end {
+		return false, false, true
+	}
+	// Copy out of stack rxBuf because simpleQuery shares sql with
+	// pg_stat_activity, simpleCache, and statement stats.
+	sql := string(body[:end])
+	sess.r.received += int64(len(data))
+	sess.endImplicitTransaction()
+	sess.stampMessage()
+	sess.recordActivityQuery(sql)
+	err := sess.simpleQuery(sql)
+	sess.endImplicitTransaction()
+	if err != nil {
+		sess.endErr = sess.endWith(err)
+		return false, true, false
+	}
+	if sess.terminated {
+		return false, true, false
+	}
+	if sess.transactionTimeout > 0 && sess.wasTransactionTimeout() {
+		sess.endErr = sess.endTimedOutTransaction()
+		return false, true, false
+	}
+	if sess.transactionStatus() == statusIdle &&
+		!sess.failed &&
+		!sess.terminated &&
+		len(sess.directPending) == 0 &&
+		sess.w.buffered() == 0 &&
+		sess.r.buffered() == 0 &&
+		(rc.rxRing == nil || rc.rxRing.IsEmpty()) &&
+		(rc.txRing == nil || rc.txRing.IsEmpty()) &&
+		sess.notifyListenCount == 0 &&
+		!sess.notifyPending.Load() &&
+		!rc.closed.Load() &&
+		!sh.pool.closed.Load() {
+		if sess.idleSessionTimeout > 0 {
+			rc.idleDeadlineNS = time.Now().Add(sess.idleSessionTimeout).UnixNano()
+		} else {
+			rc.idleDeadlineNS = 0
+		}
+		return true, true, true
+	}
+	return false, true, true
+}
+
 // stickyWaitOrInline keeps write-heavy workers resident across back-to-back
 // requests to avoid addCh + poller.wake() + EV_ADD/EV_DELETE + goroutine spawn
 // ping-pong. Arriving raw fused DML frames execute directly from the stack
@@ -903,6 +975,17 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 				return false, true
 			}
 		}
+		if len(data) >= 6 && data[0] == msgQuery {
+			if stayInline, ok, alive := sh.trySimpleQueryDirect(rc, sess, data); ok {
+				if !alive {
+					return false, false
+				}
+				if stayInline {
+					continue
+				}
+				return false, true
+			}
+		}
 		if rc.rxRing == nil {
 			rc.rxRing = new(reactorRing)
 		}
@@ -940,7 +1023,7 @@ func (sh *reactorShard) runWorker(rc *reactorConn, initial []byte, expired bool)
 			!sess.failed &&
 			!sess.terminated &&
 			len(sess.directPending) == 0 &&
-			sess.w.bw.Buffered() == 0 &&
+			sess.w.buffered() == 0 &&
 			sess.r.buffered() == 0 &&
 			(rc.rxRing == nil || rc.rxRing.IsEmpty()) &&
 			(rc.txRing == nil || rc.txRing.IsEmpty()) &&

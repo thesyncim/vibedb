@@ -950,15 +950,21 @@ func appendDirectJSON(dst []byte, view *colwire.View, op wireOp, end int) ([]byt
 	return dst, nil
 }
 
-// writeColwireBatch writes every row in dec straight into w's connection send
+// writeColwireBatch writes every row in dec straight into w's unified output
 // buffer using cw's reusable state.
 func writeColwireBatch(w *writer, cw *ColwireDataRowWriter, dec *colwire.Decoder, cols []column, formats []int16) error {
+	if w.err != nil {
+		return w.err
+	}
+	start := len(w.out)
 	var err error
-	w.buf, err = cw.AppendBatch(w.buf[:0], dec, cols, formats)
+	w.out, err = cw.AppendBatch(w.out, dec, cols, formats)
 	if err != nil {
+		w.out = w.out[:start]
 		return err
 	}
-	w.write(w.buf)
+	w.sent += int64(len(w.out) - start)
+	w.maybeFlush()
 	return w.err
 }
 

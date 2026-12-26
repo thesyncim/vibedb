@@ -329,7 +329,7 @@ func (s *session) operationContext() context.Context {
 func (s *session) setTransport(conn net.Conn) {
 	s.conn = conn
 	s.r = newReader(conn, 4<<10)
-	s.w = newWriter(conn, 8<<10)
+	s.w = newWriter(conn, writeFlushThreshold)
 	// The accepted connection may carry a leftover startup/handshake deadline.
 	s.readDeadlineArmed = true
 	s.writeDeadlineArmed = true
@@ -337,10 +337,20 @@ func (s *session) setTransport(conn net.Conn) {
 	s.readDeadlineDur = 0
 	s.writeDeadlineSetAt = time.Time{}
 	s.writeDeadlineDur = 0
-	// bufio.Writer may flush from inside Write when one DataRow is larger than
-	// its buffer. Arming only session.flush is therefore too late: the socket
-	// write has already happened. Refresh immediately before every operation
-	// that can reach the connection, including an automatic flush.
+	if s.server == nil || s.server.opts.WriteTimeout <= 0 {
+		s.refreshWriteDeadline(conn, 0)
+	}
+	s.configureBeforeWrite(conn)
+}
+
+// configureBeforeWrite installs the pre-write deadline/reply-waiter hook only
+// when either is active, avoiding a closure allocation and indirect call on the
+// common fast path where WriteTimeout <= 0 and replyWaiter == nil.
+func (s *session) configureBeforeWrite(conn net.Conn) {
+	if s.replyWaiter == nil && (s.server == nil || s.server.opts.WriteTimeout <= 0) {
+		s.w.beforeWrite = nil
+		return
+	}
 	s.w.beforeWrite = func() {
 		if s.replyWaiter != nil {
 			s.replyWaiter.AwaitReply()
@@ -859,7 +869,7 @@ func (s *session) loop() error {
 // once the session has ended; err is nil if the client ended it.
 func (s *session) turn() (more bool, err error) {
 	txStatus := s.transactionStatus()
-	idleClean := txStatus == statusIdle && !s.failed && len(s.directPending) == 0 && s.w.bw.Buffered() == 0
+	idleClean := txStatus == statusIdle && !s.failed && len(s.directPending) == 0 && s.w.buffered() == 0
 	if idleClean && s.notifyPending.Load() {
 		if err := s.flushNotifications(); err != nil {
 			return false, s.endWith(err)
@@ -1112,7 +1122,7 @@ func (s *session) dispatch(tag byte, body []byte) error {
 				return err
 			}
 		}
-		if s.w.bw.Buffered() > 0 {
+		if s.w.buffered() > 0 {
 			_ = s.flush()
 		}
 		s.terminated = true

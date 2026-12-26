@@ -2235,25 +2235,33 @@ func (s *session) executeRuntimeQuery(p *portal, limit int32) error {
 }
 
 // sendRuntimeRows sends up to limit rows of p, or all of them. Rows are encoded
-// into w.buf and leave when it is full. Until the first ones leave, an error or
-// a cancel discards them, and before they do the rows after them are checked.
-// So a result fails before its first row or not at all, except on the later
-// pages of a streamed one.
+// directly into w.out and leave once the buffer reaches flushAt (or on final
+// flush). Until the first ones leave, an error or a cancel discards them back
+// to base, and before they do the rows after them are checked. So a result
+// fails before its first row or not at all, except on the later pages of a
+// streamed one.
 func (s *session) sendRuntimeRows(p *portal, kind sqlast.Kind, limit int32) error {
 	w, e := s.w, &s.rows
-	w.buf = w.buf[:0]
-	send := func() {
+	if len(w.out) >= retainedBuffer {
+		_ = w.flush()
+	}
+	base := len(w.out)
+	send := func(force bool) {
 		p.rowsVerified = true
-		if len(w.buf) != 0 {
-			w.write(w.buf)
-			w.buf = w.buf[:0]
+		if len(w.out) > base {
+			w.sent += int64(len(w.out) - base)
+			if force || len(w.out) >= w.flushAt {
+				_ = w.flush()
+			}
+			base = len(w.out)
 		}
 	}
 	fail := func(err error) error {
 		if p.rowsVerified {
-			send()
+			send(true)
+		} else {
+			w.out = w.out[:base]
 		}
-		w.buf = w.buf[:0]
 		cancelPortal(p)
 		return err
 	}
@@ -2275,10 +2283,19 @@ func (s *session) sendRuntimeRows(p *portal, kind sqlast.Kind, limit int32) erro
 				return fail(s.queryCanceledError())
 			}
 			from := at
-			w.buf, at, err = e.appendRows(w.buf, from, n, retainedBuffer)
+			w.out, at, err = e.appendRows(w.out, from, n, retainedBuffer)
 			p.row += at - from
 			if err != nil {
 				return fail(err)
+			}
+			if at == from && base > 0 {
+				_ = w.flush()
+				base = len(w.out)
+				if w.err != nil {
+					cancelPortal(p)
+					return w.err
+				}
+				continue
 			}
 			if at == n && want != 0 {
 				break
@@ -2288,11 +2305,15 @@ func (s *session) sendRuntimeRows(p *portal, kind sqlast.Kind, limit int32) erro
 				return fail(s.queryCanceledError())
 			}
 			if !p.rowsVerified {
-				if err := e.verify(at, n, p.runtime.Snapshot(), w.buf); err != nil {
+				if err := e.verify(at, n, p.runtime.Snapshot(), w.out); err != nil {
 					return fail(err)
 				}
 			}
-			send()
+			send(at < n)
+			if w.err != nil {
+				cancelPortal(p)
+				return w.err
+			}
 		}
 	}
 	if want == 0 {
@@ -2305,12 +2326,13 @@ func (s *session) sendRuntimeRows(p *portal, kind sqlast.Kind, limit int32) erro
 	p.state = portalExhausted
 	if err := p.runtime.Close(); err != nil {
 		if p.rowsVerified {
-			send()
+			send(true)
+		} else {
+			w.out = w.out[:base]
 		}
-		w.buf = w.buf[:0]
 		return asPGErrorIn(err, p.stmt.sql)
 	}
-	send()
+	send(false)
 	if s.server != nil && s.server.stmtStats != nil {
 		s.server.recordStatementStatForPrepared(p.stmt, s.database, s.user, time.Since(p.execStart), int64(p.row))
 	}

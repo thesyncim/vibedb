@@ -297,6 +297,7 @@ func (s *session) negotiate(body []byte) error {
 	if waiter, ok := runtime.(BackendReplyWaiter); ok {
 		waiter.DeferReplies()
 		s.replyWaiter = waiter
+		s.configureBeforeWrite(s.conn)
 	}
 	if remote, ok := runtime.(interface{ Cancel() }); ok {
 		s.cancelMu.Lock()

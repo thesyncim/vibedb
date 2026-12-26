@@ -457,31 +457,31 @@ func (w *writer) fixedRow(cols []column, values []*string, formats []int16) erro
 			case oidInt4:
 				n, _ := strconv.ParseInt(*v, 10, 32)
 				w.int32(4)
-				w.buf = binary.BigEndian.AppendUint32(w.buf, uint32(n))
+				w.out = binary.BigEndian.AppendUint32(w.out, uint32(n))
 				continue
 			case oidInt8:
 				n, _ := strconv.ParseInt(*v, 10, 64)
 				w.int32(8)
-				w.buf = appendUint64(w.buf, uint64(n))
+				w.out = appendUint64(w.out, uint64(n))
 				continue
 			case oidNumeric:
 				spec, _ := parsePGNumericSpec(*v)
-				lenPos := len(w.buf)
+				lenPos := len(w.out)
 				w.int32(0)
-				w.buf = appendPGNumericBinarySpec(w.buf, spec)
-				binary.BigEndian.PutUint32(w.buf[lenPos:], uint32(len(w.buf)-lenPos-4))
+				w.out = appendPGNumericBinarySpec(w.out, spec)
+				binary.BigEndian.PutUint32(w.out[lenPos:], uint32(len(w.out)-lenPos-4))
 				continue
 			case oidFloat8:
 				f, _ := strconv.ParseFloat(*v, 64)
 				w.int32(8)
-				w.buf = appendUint64(w.buf, math.Float64bits(f))
+				w.out = appendUint64(w.out, math.Float64bits(f))
 				continue
 			case oidBool:
 				w.int32(1)
 				if *v == "t" {
-					w.buf = append(w.buf, 1)
+					w.out = append(w.out, 1)
 				} else {
-					w.buf = append(w.buf, 0)
+					w.out = append(w.out, 0)
 				}
 				continue
 			}

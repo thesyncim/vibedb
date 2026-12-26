@@ -509,9 +509,9 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 			w.begin(msgNoData)
 			w.end()
 			w.begin(msgCommandComplete)
-			w.buf = append(w.buf, "SELECT "...)
-			w.buf = append(w.buf, "42"...)
-			w.buf = append(w.buf, 0)
+			w.out = append(w.out, "SELECT "...)
+			w.out = append(w.out, "42"...)
+			w.out = append(w.out, 0)
 			w.end()
 			w.begin(msgReadyForQuery)
 			w.byte(statusIdle)
@@ -621,7 +621,7 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 			s.failed = false
 			s.r.br.Reset(conn)
 			s.r.pending = 0
-			s.w.bw.Reset(conn)
+			s.w.reset(conn)
 			s.w.err = nil
 			if err := s.loop(); err != nil {
 				b.Fatal(err)

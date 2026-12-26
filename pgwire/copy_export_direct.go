@@ -64,16 +64,7 @@ func (s *session) executeCopyToStdoutDirect(cmd *copyCommand) (bool, error) {
 		}
 		frame[0] = msgCopyData
 		binary.BigEndian.PutUint32(frame[1:5], uint32(len(frame)-1))
-		if s.w.beforeWrite != nil {
-			s.w.beforeWrite()
-		}
-		n, werr := s.w.bw.Write(frame)
-		s.w.sent += int64(n)
-		if werr != nil {
-			s.w.err = werr
-			return werr
-		}
-		return nil
+		return s.w.writeRaw(frame)
 	}
 	rows, handled, err := exporter.ExportCopyDirect(ctx, opts, begin, flushFrame)
 	if !handled {

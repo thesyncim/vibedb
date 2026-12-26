@@ -462,7 +462,7 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 	}
 	if dw, ok := stmt.runtime.(BackendDirectPGv3Int64Writer); ok && len(stmt.directColOIDs) != 0 &&
 		(stmt.paramOrder == nil || (nParams == 1 && stmt.paramOrder[0] == 1) || (nParams == 2 && stmt.paramOrder[0] == 1 && stmt.paramOrder[1] == 2)) {
-		base := s.w.buf[:0]
+		base := s.w.out[:0]
 		if cap(base) < binReplyHdrLen {
 			base = make([]byte, binReplyHdrLen, 256)
 		} else {
@@ -477,13 +477,13 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 			nParams,
 			inlineRejectFlush,
 		)
-		s.w.buf = written
+		s.w.out = written
 		if handled && err == nil {
 			written[0] = binStatusOK
 			binary.BigEndian.PutUint32(written[1:5], uint32(rows))
 			binary.BigEndian.PutUint32(written[5:9], uint32(len(written)-binReplyHdrLen))
 			_, werr := s.conn.Write(written)
-			s.w.buf = written[:0]
+			s.w.out = written[:0]
 			return werr == nil
 		}
 	}
@@ -500,12 +500,12 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 	}
 	defer br.Close()
 	s.rows.reset(stmt.cols, fmts)
-	out := append(s.w.buf[:0], 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	out := append(s.w.out[:0], 0, 0, 0, 0, 0, 0, 0, 0, 0)
 	var rowCount uint32
 	for {
 		n, err := br.nextRun(64, &s.rows)
 		if err != nil {
-			s.w.buf = out[:0]
+			s.w.out = out[:0]
 			_ = s.writeBinaryError(binStatusError, err.Error())
 			return true
 		}
@@ -515,7 +515,7 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 		rowCount += uint32(n)
 		out, _, err = s.rows.appendRows(out, 0, n, retainedBuffer)
 		if err != nil {
-			s.w.buf = out[:0]
+			s.w.out = out[:0]
 			_ = s.writeBinaryError(binStatusError, err.Error())
 			return true
 		}
@@ -524,7 +524,7 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 	binary.BigEndian.PutUint32(out[1:5], rowCount)
 	binary.BigEndian.PutUint32(out[5:9], uint32(len(out)-binReplyHdrLen))
 	_, werr := s.conn.Write(out)
-	s.w.buf = out[:0]
+	s.w.out = out[:0]
 	return werr == nil
 }
 
@@ -940,7 +940,7 @@ func (s *session) handleBinaryTypedInsert() bool {
 	}
 	// Decode first row's typed arguments into reusable scratch arena.
 	insRows := &s.fusedFlusher.insRows
-	argBuf := s.w.buf[:0]
+	argBuf := s.w.out[:0]
 	for i := range nParams {
 		var kb [1]byte
 		if _, err := io.ReadFull(s.r.br, kb[:]); err != nil {
@@ -982,7 +982,7 @@ func (s *session) handleBinaryTypedInsert() bool {
 			return false
 		}
 	}
-	s.w.buf = argBuf
+	s.w.out = argBuf
 
 	// Coalesce up to pipeDMLMaxBatch-1 additional pipelined typed INSERT frames
 	// already buffered in s.r.br for the exact same statement ID.
@@ -1003,7 +1003,7 @@ func (s *session) handleBinaryTypedInsert() bool {
 		}
 	}
 	handled := s.runWrites(stmt, k)
-	s.w.buf = s.w.buf[:0]
+	s.w.out = s.w.out[:0]
 	if discardBytes > 0 {
 		_, _ = s.r.br.Discard(discardBytes)
 	}
