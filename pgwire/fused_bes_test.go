@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -743,5 +744,57 @@ func TestFusedBindExecuteSyncDirectDML(t *testing.T) {
 	conn.out = nil
 	if allocs != 0 {
 		t.Fatalf("tryFusedBindExecuteSyncRaw DML warm allocs = %.2f, want 0", allocs)
+	}
+}
+
+func TestFusedCommandCompleteAndReadyFraming(t *testing.T) {
+	wantFrame := func(tag string) []byte {
+		out := make([]byte, 0, 6+len(tag))
+		out = append(out, msgCommandComplete)
+		out = binary.BigEndian.AppendUint32(out, uint32(5+len(tag)))
+		out = append(out, tag...)
+		return append(out, 0)
+	}
+
+	var buf [64]byte
+	for _, n := range []int64{0, 1, 2, 9, 10, 42, 100000} {
+		got := appendFusedCommandCompleteSelect(buf[:0], n)
+		want := wantFrame(fmt.Sprintf("SELECT %d", n))
+		if !bytes.Equal(got, want) {
+			t.Fatalf("SELECT %d: got %x, want %x", n, got, want)
+		}
+		got = appendFusedCommandCompleteDML(buf[:0], sqlast.KindInsert, n)
+		want = wantFrame(fmt.Sprintf("INSERT 0 %d", n))
+		if !bytes.Equal(got, want) {
+			t.Fatalf("INSERT 0 %d: got %x, want %x", n, got, want)
+		}
+		got = appendFusedCommandCompleteDML(buf[:0], sqlast.KindUpdate, n)
+		want = wantFrame(fmt.Sprintf("UPDATE %d", n))
+		if !bytes.Equal(got, want) {
+			t.Fatalf("UPDATE %d: got %x, want %x", n, got, want)
+		}
+		got = appendFusedCommandCompleteDML(buf[:0], sqlast.KindDelete, n)
+		want = wantFrame(fmt.Sprintf("DELETE %d", n))
+		if !bytes.Equal(got, want) {
+			t.Fatalf("DELETE %d: got %x, want %x", n, got, want)
+		}
+	}
+
+	for _, st := range []byte{statusIdle, statusInTx, statusFailedT} {
+		got := appendReadyForQuery(buf[:0], st)
+		want := []byte{msgReadyForQuery, 0, 0, 0, 5, st}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("ReadyForQuery(%q): got %x, want %x", st, got, want)
+		}
+	}
+
+	if allocs := testing.AllocsPerRun(200, func() {
+		out := appendFusedCommandCompleteSelect(buf[:0], 42)
+		out = appendFusedCommandCompleteDML(out[:0], sqlast.KindInsert, 12)
+		out = appendFusedCommandCompleteDML(out[:0], sqlast.KindUpdate, 1)
+		out = appendFusedCommandCompleteDML(out[:0], sqlast.KindDelete, 0)
+		_ = appendReadyForQuery(out, statusIdle)
+	}); allocs != 0 {
+		t.Fatalf("framing helpers allocated %.2f allocs/op, want 0", allocs)
 	}
 }

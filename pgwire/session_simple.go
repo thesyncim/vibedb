@@ -27,21 +27,14 @@ type simpleMultiInsertFastExecutor interface {
 
 func (s *session) replySimpleFastInsert(sql string, rows int64, execStart time.Time, err error) error {
 	if err != nil {
-		pg := s.backendError(err, sql)
-		s.w.errorResponse(pg)
-		if pg.severity == "FATAL" {
-			_ = s.flush()
+		if pg := s.writeDMLError(err, sql, false); pg != nil {
 			return pg
 		}
 	} else {
-		s.server.recordBorrowedStatementStat(s.database, s.user, sql, time.Since(execStart), rows)
-		if rows == 1 {
-			s.w.commandComplete("INSERT 0 1")
-		} else {
-			var tagBuf [24]byte
-			tag := strconv.AppendInt(append(tagBuf[:0], "INSERT 0 "...), rows, 10)
-			s.w.commandCompleteBytes(tag)
+		if !execStart.IsZero() {
+			s.server.recordBorrowedStatementStat(s.database, s.user, sql, time.Since(execStart), rows)
 		}
+		s.appendDMLComplete(sqlast.KindInsert, rows)
 	}
 	_ = s.takeCancel()
 	s.writeReadyForQuery()
@@ -84,19 +77,8 @@ func (s *session) simpleQuery(sql string) error {
 				s.writeReadyForQuery()
 				return s.flush()
 			}
-			var execStart time.Time
-			if s.server != nil && s.server.stmtStats != nil {
-				execStart = time.Now()
-			}
-			if okSingle {
-				if rows, handled, err := fast.TryExecSimpleInsert(s.operationContext(), sql); handled {
-					return s.replySimpleFastInsert(sql, rows, execStart, err)
-				}
-			}
-			if okMulti {
-				if rows, handled, err := multi.TryExecSimpleMultiInsert(s.operationContext(), sql); handled {
-					return s.replySimpleFastInsert(sql, rows, execStart, err)
-				}
+			if rows, execStart, handled, err := s.execSimpleFastInsert(fast, okSingle, multi, okMulti, sql); handled {
+				return s.replySimpleFastInsert(sql, rows, execStart, err)
 			}
 		}
 	}

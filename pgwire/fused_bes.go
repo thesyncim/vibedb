@@ -47,6 +47,11 @@ type fusedBESFlusher struct {
 	binHdr      [23]byte
 }
 
+func (f *fusedBESFlusher) reset() {
+	f.s = nil
+	f.sent = false
+}
+
 func (f *fusedBESFlusher) flush(buf []byte) error {
 	if len(buf) == 0 {
 		return nil
@@ -83,6 +88,24 @@ func fusedSelectTail(tail []byte) (n int, describe bool) {
 	return n + fusedExecuteSyncLen, describe
 }
 
+func appendFusedCommandCompleteCount(dst []byte, prefix string, count int64) []byte {
+	start := len(dst)
+	dst = append(dst, msgCommandComplete, 0, 0, 0, 0)
+	dst = append(dst, prefix...)
+	dst = strconv.AppendInt(dst, count, 10)
+	dst = append(dst, 0)
+	binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
+	return dst
+}
+
+func (s *session) replaceUnnamedPortal() {
+	if old := s.unnamedPortal; old != nil {
+		s.deletePortal("")
+		s.portalBytes -= old.retainedBytes
+		s.recyclePortal(old)
+	}
+}
+
 func appendFusedCommandCompleteSelect(dst []byte, rows int64) []byte {
 	switch rows {
 	case 1:
@@ -90,12 +113,7 @@ func appendFusedCommandCompleteSelect(dst []byte, rows int64) []byte {
 	case 0:
 		return append(dst, fusedSelect0Bytes[:]...)
 	default:
-		start := len(dst)
-		dst = append(dst, msgCommandComplete, 0, 0, 0, 0, 'S', 'E', 'L', 'E', 'C', 'T', ' ')
-		dst = strconv.AppendInt(dst, rows, 10)
-		dst = append(dst, 0)
-		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
-		return dst
+		return appendFusedCommandCompleteCount(dst, "SELECT ", rows)
 	}
 }
 
@@ -249,11 +267,7 @@ func (s *session) tryFusedBindExecuteSyncInline(bindBody, dst []byte, describe b
 		return dst, false
 	}
 	// Match PostgreSQL Bind: replace any lingering unnamed portal.
-	if old := s.unnamedPortal; old != nil {
-		s.deletePortal("")
-		s.portalBytes -= old.retainedBytes
-		s.recyclePortal(old)
-	}
+	s.replaceUnnamedPortal()
 	return out, true
 }
 
@@ -294,25 +308,19 @@ func (s *session) appendDirectRows(dst []byte, stmt *prepared, params [2]int64, 
 		s.server.recordStatementStatForPrepared(stmt, s.database, s.user, time.Since(execStart), rows)
 	}
 	out = appendFusedCommandCompleteSelect(out, rows)
-	return append(out, msgReadyForQuery, 0, 0, 0, 5, s.transactionStatus()), true
+	return appendReadyForQuery(out, s.transactionStatus()), true
 }
 
 func appendFusedCommandCompleteDML(dst []byte, kind sqlast.Kind, affected int64) []byte {
-	if kind == sqlast.KindInsert {
+	switch kind {
+	case sqlast.KindInsert:
 		if affected == 1 {
 			return append(dst, fusedInsert1Bytes[:]...)
 		}
 		if affected >= 0 && affected <= 9 {
 			return append(dst, msgCommandComplete, 0, 0, 0, 15, 'I', 'N', 'S', 'E', 'R', 'T', ' ', '0', ' ', '0'+byte(affected), 0)
 		}
-		start := len(dst)
-		dst = append(dst, msgCommandComplete, 0, 0, 0, 0, 'I', 'N', 'S', 'E', 'R', 'T', ' ', '0', ' ')
-		dst = strconv.AppendInt(dst, affected, 10)
-		dst = append(dst, 0)
-		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
-		return dst
-	}
-	switch kind {
+		return appendFusedCommandCompleteCount(dst, "INSERT 0 ", affected)
 	case sqlast.KindUpdate:
 		switch affected {
 		case 1:
@@ -320,12 +328,7 @@ func appendFusedCommandCompleteDML(dst []byte, kind sqlast.Kind, affected int64)
 		case 0:
 			return append(dst, fusedUpdate0Bytes[:]...)
 		}
-		start := len(dst)
-		dst = append(dst, msgCommandComplete, 0, 0, 0, 0, 'U', 'P', 'D', 'A', 'T', 'E', ' ')
-		dst = strconv.AppendInt(dst, affected, 10)
-		dst = append(dst, 0)
-		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
-		return dst
+		return appendFusedCommandCompleteCount(dst, "UPDATE ", affected)
 	default:
 		switch affected {
 		case 1:
@@ -333,12 +336,7 @@ func appendFusedCommandCompleteDML(dst []byte, kind sqlast.Kind, affected int64)
 		case 0:
 			return append(dst, fusedDelete0Bytes[:]...)
 		}
-		start := len(dst)
-		dst = append(dst, msgCommandComplete, 0, 0, 0, 0, 'D', 'E', 'L', 'E', 'T', 'E', ' ')
-		dst = strconv.AppendInt(dst, affected, 10)
-		dst = append(dst, 0)
-		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
-		return dst
+		return appendFusedCommandCompleteCount(dst, "DELETE ", affected)
 	}
 }
 
@@ -368,6 +366,36 @@ func decodeFusedInsertArg(view *pgBindView, body []byte, i int, declaredOID int3
 		return true
 	}
 	return false
+}
+
+func (s *session) abortFusedReadBurst(f *fusedBESFlusher, takeCancel bool) (bool, error) {
+	f.reset()
+	if takeCancel {
+		_ = s.takeCancel()
+	}
+	s.endCancelable()
+	return false, nil
+}
+
+func (s *session) flushFusedReadBurst(base int, sentAny bool) (bool, error) {
+	w := s.w
+	flushBase := base
+	if sentAny {
+		flushBase = 0
+	}
+	if len(w.out) > flushBase {
+		w.sent += int64(len(w.out) - flushBase)
+	}
+
+	pipelineWait := !sentAny && s.r.hasCompleteMessage() && w.available() >= 256 && !s.failed
+	if !pipelineWait && !s.notifyPending.Load() {
+		s.endCancelable()
+		return true, w.flush()
+	}
+	if pipelineWait {
+		return true, nil
+	}
+	return true, s.flush()
 }
 
 func (s *session) execFusedReadBurst(
@@ -445,10 +473,7 @@ func (s *session) execFusedReadBurst(
 			desc, derr = stmt.rowDescription(resultFormats)
 			if derr != nil {
 				if executed == 0 {
-					f.s = nil
-					f.sent = false
-					s.endCancelable()
-					return false, nil
+					return s.abortFusedReadBurst(f, false)
 				}
 				break
 			}
@@ -475,27 +500,19 @@ func (s *session) execFusedReadBurst(
 		if !handled {
 			w.out = w.out[:frameStart]
 			if executed == 0 {
-				f.s = nil
-				f.sent = false
-				s.endCancelable()
-				return false, nil
+				return s.abortFusedReadBurst(f, false)
 			}
 			break
 		}
 		if werr != nil && !sentAny {
 			w.out = w.out[:frameStart]
 			if executed == 0 {
-				f.s = nil
-				f.sent = false
-				_ = s.takeCancel()
-				s.endCancelable()
-				return false, nil
+				return s.abortFusedReadBurst(f, true)
 			}
 			break
 		}
 		if werr != nil && sentAny {
-			f.s = nil
-			f.sent = false
+			f.reset()
 			w.out = w.out[:0]
 			_ = s.takeCancel()
 			s.endCancelable()
@@ -515,15 +532,10 @@ func (s *session) execFusedReadBurst(
 		}
 	}
 
-	f.s = nil
-	f.sent = false
+	f.reset()
 
 	// Replace any lingering unnamed portal cleanly, matching PostgreSQL Bind.
-	if old := s.unnamedPortal; old != nil {
-		s.deletePortal("")
-		s.portalBytes -= old.retainedBytes
-		s.recyclePortal(old)
-	}
+	s.replaceUnnamedPortal()
 	s.r.pending += consumed
 	s.r.received += int64(consumed)
 	_ = s.takeCancel()
@@ -535,21 +547,5 @@ func (s *session) execFusedReadBurst(
 		}
 	}
 
-	flushBase := base
-	if sentAny {
-		flushBase = 0
-	}
-	if len(w.out) > flushBase {
-		w.sent += int64(len(w.out) - flushBase)
-	}
-
-	pipelineWait := !sentAny && s.r.hasCompleteMessage() && w.available() >= 256 && !s.failed
-	if !pipelineWait && !s.notifyPending.Load() {
-		s.endCancelable()
-		return true, w.flush()
-	}
-	if pipelineWait {
-		return true, nil
-	}
-	return true, s.flush()
+	return s.flushFusedReadBurst(base, sentAny)
 }
