@@ -143,7 +143,14 @@ func normalizeL2Into(src, dst []float32) {
 			return
 		}
 	}
-	invNorm := float32(1.0 / math.Sqrt(normSq))
+	invNorm64 := 1.0 / math.Sqrt(normSq)
+	invNorm := float32(invNorm64)
+	if math.IsInf(float64(invNorm), 0) || math.IsNaN(float64(invNorm)) {
+		for i := 0; i < n; i++ {
+			dst[i] = float32(float64(src[i]) * invNorm64)
+		}
+		return
+	}
 	i := 0
 	for ; i+4 <= n; i += 4 {
 		dst[i] = src[i] * invNorm

@@ -307,8 +307,12 @@ func sortSparsePairsInPlace(idx []uint32, val []float32) {
 // FormatAppend appends v in canonical pgvector 1-based sparsevec text format
 // ("{1:0.42,17:1.5}/250002") to dst with 0 B/op, 0 allocs/op when cap(dst) suffices.
 func FormatAppend(dst []byte, v SparseVec) []byte {
+	n := len(v.Indices)
+	if len(v.Values) < n {
+		n = len(v.Values)
+	}
 	dst = append(dst, '{')
-	for i := range v.Indices {
+	for i := 0; i < n; i++ {
 		if i > 0 {
 			dst = append(dst, ',')
 		}

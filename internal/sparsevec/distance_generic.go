@@ -28,10 +28,15 @@ func chunkMaxes16Scalar(scores []float32, dst []float32) {
 	for c := 0; c < chunks; c++ {
 		base := c << 4
 		s := scores[base : base+16]
-		var m float32
-		for j := 0; j < 16; j++ {
-			if s[j] > m {
-				m = s[j]
+		m := s[0]
+		for j := 1; j < 16; j++ {
+			v := s[j]
+			if v != v {
+				m = v
+				break
+			}
+			if v > m {
+				m = v
 			}
 		}
 		dst[c] = m
@@ -83,11 +88,44 @@ func CosineDistance(a, b SparseVec) float32 {
 	}
 	na := float64(normSqImpl(a.Values))
 	nb := float64(normSqImpl(b.Values))
-	denom := math.Sqrt(na * nb)
+	fallback := false
+	if na == 0 || nb == 0 || math.IsNaN(na) || math.IsInf(na, 0) || math.IsNaN(nb) || math.IsInf(nb, 0) {
+		fallback = true
+		var sa, sb float64
+		for _, v := range a.Values {
+			fv := float64(v)
+			sa += fv * fv
+		}
+		for _, v := range b.Values {
+			fv := float64(v)
+			sb += fv * fv
+		}
+		na, nb = sa, sb
+	}
+	denom := math.Sqrt(na) * math.Sqrt(nb)
 	if denom == 0 {
 		return 1
 	}
-	dot := float64(dotImpl(a.Indices, a.Values, b.Indices, b.Values))
+	var dot float64
+	if !fallback {
+		dot = float64(dotImpl(a.Indices, a.Values, b.Indices, b.Values))
+	}
+	if fallback || math.IsInf(dot, 0) || math.IsNaN(dot) {
+		dot = 0
+		i, j := 0, 0
+		for i < len(a.Indices) && j < len(b.Indices) {
+			ai, bj := a.Indices[i], b.Indices[j]
+			if ai == bj {
+				dot += float64(a.Values[i]) * float64(b.Values[j])
+				i++
+				j++
+			} else if ai < bj {
+				i++
+			} else {
+				j++
+			}
+		}
+	}
 	cos := dot / denom
 	if cos > 1 {
 		cos = 1

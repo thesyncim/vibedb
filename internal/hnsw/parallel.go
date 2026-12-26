@@ -164,10 +164,10 @@ func (b *ParallelBuilder) InsertBatch(docIDs []uint64, vectors [][]float32) erro
 // reallocates after this returns.
 func (idx *Index) prepareParallelBatchLocked(docIDs []uint64, n int) error {
 	first := idx.store.count
-	total := first + n
-	if total > math.MaxInt32 || int64(total)*int64(idx.dim) > math.MaxInt {
+	if int64(first)+int64(n) > math.MaxInt32 || (int64(first)+int64(n))*int64(idx.dim) > math.MaxInt {
 		return ErrIndexFull
 	}
+	total := first + n
 	if int64(len(idx.l0Neighbors))+int64(n)*int64(idx.maxM0) > math.MaxInt {
 		return ErrIndexFull
 	}

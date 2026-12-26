@@ -39,6 +39,13 @@ func MaxSimSQ8(qCodes []byte, qMeta []SQ8Meta, dCodes []byte, dMeta []SQ8Meta, d
 	if dim <= 0 || nQ == 0 || nD == 0 {
 		return 0
 	}
+	maxInt := uint64(^uint(0) >> 1)
+	if uint64(nQ) > maxInt/uint64(dim) || uint64(nD) > maxInt/uint64(dim) {
+		return 0
+	}
+	if len(qCodes) < nQ*dim || len(dCodes) < nD*dim {
+		return 0
+	}
 	return maxSimSQ8Impl(qCodes, qMeta, dCodes, dMeta, nQ, nD, dim, dim)
 }
 
@@ -103,10 +110,10 @@ func maxSimF32StridedScalar(qTokens, dTokens []float32, nQ, nD, dim, stride int)
 		q1 := qTokens[(qi+1)*stride : (qi+1)*stride+dim : (qi+1)*stride+dim]
 		q2 := qTokens[(qi+2)*stride : (qi+2)*stride+dim : (qi+2)*stride+dim]
 		q3 := qTokens[(qi+3)*stride : (qi+3)*stride+dim : (qi+3)*stride+dim]
-		m0 := float32(-math.MaxFloat32)
-		m1 := float32(-math.MaxFloat32)
-		m2 := float32(-math.MaxFloat32)
-		m3 := float32(-math.MaxFloat32)
+		m0 := float32(math.Inf(-1))
+		m1 := float32(math.Inf(-1))
+		m2 := float32(math.Inf(-1))
+		m3 := float32(math.Inf(-1))
 		for dj := 0; dj < nD; dj++ {
 			d := dTokens[dj*stride : dj*stride+dim : dj*stride+dim]
 			var s0, s1, s2, s3 float32
@@ -142,7 +149,7 @@ func maxSimF32StridedScalar(qTokens, dTokens []float32, nQ, nD, dim, stride int)
 	}
 	for ; qi < nQ; qi++ {
 		q := qTokens[qi*stride : qi*stride+dim]
-		best := float32(-math.MaxFloat32)
+		best := float32(math.Inf(-1))
 		for dj := 0; dj < nD; dj++ {
 			d := dTokens[dj*stride : dj*stride+dim]
 			s := dotF32Scalar(q, d, dim)
@@ -176,10 +183,10 @@ func maxSimSQ8StridedScalar(qCodes []byte, qMeta []SQ8Meta, dCodes []byte, dMeta
 		q3 := qCodes[(qi+3)*stride : (qi+3)*stride+dim : (qi+3)*stride+dim]
 		qm0, qm1, qm2, qm3 := qMeta[qi], qMeta[qi+1], qMeta[qi+2], qMeta[qi+3]
 		qo0, qo1, qo2, qo3 := dimF*qm0.Offset, dimF*qm1.Offset, dimF*qm2.Offset, dimF*qm3.Offset
-		m0 := float32(-math.MaxFloat32)
-		m1 := float32(-math.MaxFloat32)
-		m2 := float32(-math.MaxFloat32)
-		m3 := float32(-math.MaxFloat32)
+		m0 := float32(math.Inf(-1))
+		m1 := float32(math.Inf(-1))
+		m2 := float32(math.Inf(-1))
+		m3 := float32(math.Inf(-1))
 		for dj := 0; dj < nD; dj++ {
 			d := dCodes[dj*stride : dj*stride+dim : dj*stride+dim]
 			dm := dMeta[dj]
@@ -220,7 +227,7 @@ func maxSimSQ8StridedScalar(qCodes []byte, qMeta []SQ8Meta, dCodes []byte, dMeta
 	for ; qi < nQ; qi++ {
 		q := qCodes[qi*stride : qi*stride+dim]
 		qm := qMeta[qi]
-		best := float32(-math.MaxFloat32)
+		best := float32(math.Inf(-1))
 		for dj := 0; dj < nD; dj++ {
 			d := dCodes[dj*stride : dj*stride+dim]
 			raw := dotSQ8SignedScalar(q, d, dim)
@@ -242,7 +249,7 @@ func maxSimSQ8AsymStridedScalar(qF32 []float32, qSum []float32, dCodes []byte, d
 	for qi := 0; qi < nQ; qi++ {
 		q := qF32[qi*qStride : qi*qStride+dim]
 		qs := qSum[qi]
-		best := float32(-math.MaxFloat32)
+		best := float32(math.Inf(-1))
 		for dj := 0; dj < nD; dj++ {
 			d := dCodes[dj*dStride : dj*dStride+dim]
 			dm := dMeta[dj]
@@ -313,10 +320,10 @@ func maxSim2BitStridedScalar(qPlanes []byte, qMeta []Q2Meta, dPlanes []byte, dMe
 		qm0, qm1, qm2, qm3 := qMeta[qi], qMeta[qi+1], qMeta[qi+2], qMeta[qi+3]
 		qo0, qo1, qo2, qo3 := dimF*qm0.Offset, dimF*qm1.Offset, dimF*qm2.Offset, dimF*qm3.Offset
 		qs0, qs1, qs2, qs3 := qm0.Scale*qm0.SumCode, qm1.Scale*qm1.SumCode, qm2.Scale*qm2.SumCode, qm3.Scale*qm3.SumCode
-		m0 := float32(-math.MaxFloat32)
-		m1 := float32(-math.MaxFloat32)
-		m2 := float32(-math.MaxFloat32)
-		m3 := float32(-math.MaxFloat32)
+		m0 := float32(math.Inf(-1))
+		m1 := float32(math.Inf(-1))
+		m2 := float32(math.Inf(-1))
+		m3 := float32(math.Inf(-1))
 		for dj := 0; dj < nD; dj++ {
 			dBase := dj * tokBytes
 			dH := dPlanes[dBase : dBase+planeBytes : dBase+planeBytes]
@@ -391,7 +398,7 @@ func maxSim2BitStridedScalar(qPlanes []byte, qMeta []Q2Meta, dPlanes []byte, dMe
 		qm := qMeta[qi]
 		qmOffDim := dimF * qm.Offset
 		qmSum := qm.Scale * qm.SumCode
-		best := float32(-math.MaxFloat32)
+		best := float32(math.Inf(-1))
 		for dj := 0; dj < nD; dj++ {
 			dBase := dj * tokBytes
 			dHi := dPlanes[dBase : dBase+planeBytes]
@@ -424,10 +431,10 @@ func maxSimBinaryStridedScalar(qPlanes []byte, qScale []float32, dPlanes []byte,
 		q2 := qPlanes[(qi+2)*planeBytes : (qi+3)*planeBytes : (qi+3)*planeBytes]
 		q3 := qPlanes[(qi+3)*planeBytes : (qi+4)*planeBytes : (qi+4)*planeBytes]
 		qs0, qs1, qs2, qs3 := qScale[qi], qScale[qi+1], qScale[qi+2], qScale[qi+3]
-		m0 := float32(-math.MaxFloat32)
-		m1 := float32(-math.MaxFloat32)
-		m2 := float32(-math.MaxFloat32)
-		m3 := float32(-math.MaxFloat32)
+		m0 := float32(math.Inf(-1))
+		m1 := float32(math.Inf(-1))
+		m2 := float32(math.Inf(-1))
+		m3 := float32(math.Inf(-1))
 		for dj := 0; dj < nD; dj++ {
 			d := dPlanes[dj*planeBytes : (dj+1)*planeBytes : (dj+1)*planeBytes]
 			var h0, h1, h2, h3 int
@@ -465,7 +472,7 @@ func maxSimBinaryStridedScalar(qPlanes []byte, qScale []float32, dPlanes []byte,
 	for ; qi < nQ; qi++ {
 		q := qPlanes[qi*planeBytes : (qi+1)*planeBytes]
 		qs := qScale[qi]
-		best := float32(-math.MaxFloat32)
+		best := float32(math.Inf(-1))
 		for dj := 0; dj < nD; dj++ {
 			d := dPlanes[dj*planeBytes : (dj+1)*planeBytes]
 			ham := popXorBytesScalar(q, d)

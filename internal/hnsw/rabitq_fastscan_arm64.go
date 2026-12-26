@@ -154,14 +154,14 @@ func rabitqLUTScan16Impl(blk, lut []byte, byteGroups int, out *[16]uint32) {
 			packed0 := archsimd.LoadUint8x16Array((*[16]uint8)(b0[0:16]))
 			rLo0 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[0:16])).LookupOrZero(packed0.And(mask0F))
 			rHi0 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[16:32])).LookupOrZero(packed0.ShiftAllRight(4))
-			accLo0 = accLo0.Add(rLo0.ExtendLo8ToUint16().Add(rHi0.ExtendLo8ToUint16()))
-			accHi0 = accHi0.Add(rLo0.HiToLo().ExtendLo8ToUint16().Add(rHi0.HiToLo().ExtendLo8ToUint16()))
+			accLo0 = accLo0.Add(rLo0.ExtendLo8ToUint16()).Add(rHi0.ExtendLo8ToUint16())
+			accHi0 = accHi0.Add(rLo0.HiToLo().ExtendLo8ToUint16()).Add(rHi0.HiToLo().ExtendLo8ToUint16())
 
 			packed1 := archsimd.LoadUint8x16Array((*[16]uint8)(b0[16:32]))
 			rLo1 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[32:48])).LookupOrZero(packed1.And(mask0F))
 			rHi1 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[48:64])).LookupOrZero(packed1.ShiftAllRight(4))
-			accLo1 = accLo1.Add(rLo1.ExtendLo8ToUint16().Add(rHi1.ExtendLo8ToUint16()))
-			accHi1 = accHi1.Add(rLo1.HiToLo().ExtendLo8ToUint16().Add(rHi1.HiToLo().ExtendLo8ToUint16()))
+			accLo1 = accLo1.Add(rLo1.ExtendLo8ToUint16()).Add(rHi1.ExtendLo8ToUint16())
+			accHi1 = accHi1.Add(rLo1.HiToLo().ExtendLo8ToUint16()).Add(rHi1.HiToLo().ExtendLo8ToUint16())
 		}
 		if g < byteGroups {
 			bOff := g * 16
@@ -169,8 +169,8 @@ func rabitqLUTScan16Impl(blk, lut []byte, byteGroups int, out *[16]uint32) {
 			packed := archsimd.LoadUint8x16Array((*[16]uint8)(blk[bOff : bOff+16]))
 			rLo := archsimd.LoadUint8x16Array((*[16]uint8)(lut[lOff : lOff+16])).LookupOrZero(packed.And(mask0F))
 			rHi := archsimd.LoadUint8x16Array((*[16]uint8)(lut[lOff+16 : lOff+32])).LookupOrZero(packed.ShiftAllRight(4))
-			accLo0 = accLo0.Add(rLo.ExtendLo8ToUint16().Add(rHi.ExtendLo8ToUint16()))
-			accHi0 = accHi0.Add(rLo.HiToLo().ExtendLo8ToUint16().Add(rHi.HiToLo().ExtendLo8ToUint16()))
+			accLo0 = accLo0.Add(rLo.ExtendLo8ToUint16()).Add(rHi.ExtendLo8ToUint16())
+			accHi0 = accHi0.Add(rLo.HiToLo().ExtendLo8ToUint16()).Add(rHi.HiToLo().ExtendLo8ToUint16())
 		}
 		var lo0, hi0, lo1, hi1 [8]uint16
 		accLo0.StoreArray(&lo0)
@@ -195,14 +195,14 @@ func rabitqLUTScan16Impl(blk, lut []byte, byteGroups int, out *[16]uint32) {
 			packed0 := archsimd.LoadUint8x16Array((*[16]uint8)(b0[0:16]))
 			rLo0 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[0:16])).LookupOrZero(packed0.And(mask0F))
 			rHi0 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[16:32])).LookupOrZero(packed0.ShiftAllRight(4))
-			accLo0 = accLo0.Add(rLo0.ExtendLo8ToUint16().Add(rHi0.ExtendLo8ToUint16()))
-			accHi0 = accHi0.Add(rLo0.HiToLo().ExtendLo8ToUint16().Add(rHi0.HiToLo().ExtendLo8ToUint16()))
+			accLo0 = accLo0.Add(rLo0.ExtendLo8ToUint16()).Add(rHi0.ExtendLo8ToUint16())
+			accHi0 = accHi0.Add(rLo0.HiToLo().ExtendLo8ToUint16()).Add(rHi0.HiToLo().ExtendLo8ToUint16())
 
 			packed1 := archsimd.LoadUint8x16Array((*[16]uint8)(b0[16:32]))
 			rLo1 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[32:48])).LookupOrZero(packed1.And(mask0F))
 			rHi1 := archsimd.LoadUint8x16Array((*[16]uint8)(l0[48:64])).LookupOrZero(packed1.ShiftAllRight(4))
-			accLo1 = accLo1.Add(rLo1.ExtendLo8ToUint16().Add(rHi1.ExtendLo8ToUint16()))
-			accHi1 = accHi1.Add(rLo1.HiToLo().ExtendLo8ToUint16().Add(rHi1.HiToLo().ExtendLo8ToUint16()))
+			accLo1 = accLo1.Add(rLo1.ExtendLo8ToUint16()).Add(rHi1.ExtendLo8ToUint16())
+			accHi1 = accHi1.Add(rLo1.HiToLo().ExtendLo8ToUint16()).Add(rHi1.HiToLo().ExtendLo8ToUint16())
 		}
 		for ; g < end; g++ {
 			bOff := g * 16
@@ -210,8 +210,8 @@ func rabitqLUTScan16Impl(blk, lut []byte, byteGroups int, out *[16]uint32) {
 			packed := archsimd.LoadUint8x16Array((*[16]uint8)(blk[bOff : bOff+16]))
 			rLo := archsimd.LoadUint8x16Array((*[16]uint8)(lut[lOff : lOff+16])).LookupOrZero(packed.And(mask0F))
 			rHi := archsimd.LoadUint8x16Array((*[16]uint8)(lut[lOff+16 : lOff+32])).LookupOrZero(packed.ShiftAllRight(4))
-			accLo0 = accLo0.Add(rLo.ExtendLo8ToUint16().Add(rHi.ExtendLo8ToUint16()))
-			accHi0 = accHi0.Add(rLo.HiToLo().ExtendLo8ToUint16().Add(rHi.HiToLo().ExtendLo8ToUint16()))
+			accLo0 = accLo0.Add(rLo.ExtendLo8ToUint16()).Add(rHi.ExtendLo8ToUint16())
+			accHi0 = accHi0.Add(rLo.HiToLo().ExtendLo8ToUint16()).Add(rHi.HiToLo().ExtendLo8ToUint16())
 		}
 		var lo0, hi0, lo1, hi1 [8]uint16
 		accLo0.StoreArray(&lo0)

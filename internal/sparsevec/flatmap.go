@@ -4,6 +4,10 @@ func flatMapCap(count int) int {
 	if count <= 0 {
 		return 0
 	}
+	maxInt := uint64(^uint(0) >> 1)
+	if uint64(count) > maxInt/4 {
+		return int(uint64(1) << (62 - (maxInt >> 63) + (maxInt >> 63)))
+	}
 	want := count + (count >> 2) + 4
 	capN := 16
 	for capN < want {
@@ -94,7 +98,7 @@ func (m *u32Int32Map) grow(newCap int) {
 func (m *u32Int32Map) set(key uint32, val int32) {
 	if len(m.entries) == 0 {
 		m.grow(16)
-	} else if (m.count+1)*5 > len(m.entries)*4 {
+	} else if m.count >= (len(m.entries)/5)*4 {
 		m.grow(len(m.entries) << 1)
 	}
 	mask := m.mask
@@ -180,7 +184,7 @@ func (m *u64U32Map) grow(newCap int) {
 func (m *u64U32Map) set(key uint64, val uint32) {
 	if len(m.entries) == 0 {
 		m.grow(16)
-	} else if (m.count+1)*5 > len(m.entries)*4 {
+	} else if m.count >= (len(m.entries)/5)*4 {
 		m.grow(len(m.entries) << 1)
 	}
 	mask := m.mask

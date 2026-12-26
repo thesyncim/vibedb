@@ -242,8 +242,8 @@ func BuildIVFHybrid(ids []uint32, vectors []float32, dim int, cfg IVFHybridConfi
 		dst := codes1[pos*binWords : (pos+1)*binWords]
 		var rSq float64
 		for d := range dim {
-			r := v[d] - cent[d]
-			rSq += float64(r) * float64(r)
+			r := float64(v[d]) - float64(cent[d])
+			rSq += r * r
 			if r >= 0 {
 				dst[d>>6] |= uint64(1) << uint(d&63)
 			}
@@ -254,7 +254,11 @@ func BuildIVFHybrid(ids []uint32, vectors []float32, dim int, cfg IVFHybridConfi
 	for c := range nlist {
 		cnt := listOffsets[c+1] - listOffsets[c]
 		if cnt > 0 {
-			meanResNorm[c] = float32(resNormSum[c] / float64(cnt))
+			m := float32(resNormSum[c] / float64(cnt))
+			if !isFiniteF32(m) || m < 0 {
+				return nil, ErrInvalidHybridInput
+			}
+			meanResNorm[c] = m
 		}
 	}
 
@@ -306,9 +310,9 @@ func (idx *IVFHybrid) SearchInto(
 	if oversample <= 0 {
 		oversample = ivhDefaultOversample
 	}
-	capR := k * oversample
-	if capR > idx.count || capR < k {
-		capR = idx.count
+	capR := idx.count
+	if oversample <= idx.count/k {
+		capR = k * oversample
 	}
 	ratio := params.DirectFallbackRatio
 	if ratio == 0 {
@@ -421,6 +425,9 @@ func maxHammingThreshold(dim int, qDotC, rQScale float32, heap []ivfCandidate, c
 		return 0
 	}
 	needCos := (worst - qDotC) / rQScale
+	if needCos != needCos {
+		return uint32(dim) + 1
+	}
 	if needCos >= 1 {
 		return 0
 	}

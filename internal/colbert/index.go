@@ -1,6 +1,7 @@
 package colbert
 
 import (
+	"fmt"
 	"math"
 	"slices"
 	"sync"
@@ -82,6 +83,10 @@ func New(cfg Config) (*Index, error) {
 	if err != nil {
 		return nil, err
 	}
+	maxInt := uint64(^uint(0) >> 1)
+	if uint64(norm.InitialDocs) >= maxInt || uint64(norm.InitialDocs) > maxInt/8 {
+		return nil, fmt.Errorf("%w: initial docs exceeds addressable limit", ErrInvalidConfig)
+	}
 	idx := &Index{
 		cfg:        norm,
 		dim:        norm.Dim,
@@ -94,19 +99,32 @@ func New(cfg Config) (*Index, error) {
 	}
 	idx.docIDToInternal.init(norm.InitialDocs)
 	if norm.InitialDocs > 0 {
-		idx.deleted = make([]uint64, (norm.InitialDocs+63)/64)
+		idx.deleted = make([]uint64, (uint64(norm.InitialDocs)+63)/64)
 	}
 	if norm.InitialTokens > 0 {
+		nt := uint64(norm.InitialTokens)
 		switch norm.Quantization {
 		case QuantF32:
+			if nt > maxInt/uint64(idx.f32Stride) {
+				return nil, fmt.Errorf("%w: initial tokens exceed addressable limit", ErrInvalidConfig)
+			}
 			idx.f32Tokens = make([]float32, 0, norm.InitialTokens*idx.f32Stride)
 		case QuantSQ8:
+			if nt > maxInt/uint64(idx.sq8Stride) {
+				return nil, fmt.Errorf("%w: initial tokens exceed addressable limit", ErrInvalidConfig)
+			}
 			idx.sq8Codes = make([]byte, 0, norm.InitialTokens*idx.sq8Stride)
 			idx.sq8Meta = make([]SQ8Meta, 0, norm.InitialTokens)
 		case Quant2Bit:
+			if nt > maxInt/uint64(2*idx.planeBytes) {
+				return nil, fmt.Errorf("%w: initial tokens exceed addressable limit", ErrInvalidConfig)
+			}
 			idx.q2Planes = make([]byte, 0, norm.InitialTokens*2*idx.planeBytes)
 			idx.q2Meta = make([]Q2Meta, 0, norm.InitialTokens)
 		case QuantBinary:
+			if nt > maxInt/uint64(idx.planeBytes) {
+				return nil, fmt.Errorf("%w: initial tokens exceed addressable limit", ErrInvalidConfig)
+			}
 			idx.binPlanes = make([]byte, 0, norm.InitialTokens*idx.planeBytes)
 			idx.binScale = make([]float32, 0, norm.InitialTokens)
 		}
@@ -143,15 +161,6 @@ func (idx *Index) Insert(docID uint64, tokens []float32) error {
 		return ErrIndexFull
 	}
 
-	slot := uint32(len(idx.docIDs))
-	if oldSlot, exists := idx.docIDToInternal.set(docID, slot); exists {
-		idx.markDeletedLocked(oldSlot)
-	}
-	idx.docIDs = append(idx.docIDs, docID)
-	if needWords := (len(idx.docIDs) + 63) / 64; len(idx.deleted) < needWords {
-		idx.deleted = append(idx.deleted, 0)
-	}
-
 	dim := idx.dim
 	switch idx.quant {
 	case QuantF32:
@@ -168,33 +177,60 @@ func (idx *Index) Insert(docID uint64, tokens []float32) error {
 	case QuantSQ8:
 		stride := idx.sq8Stride
 		codeBase := len(idx.sq8Codes)
+		metaBase := len(idx.sq8Meta)
 		idx.sq8Codes = growSlice(idx.sq8Codes, nTok*stride)
 		idx.sq8Meta = slices.Grow(idx.sq8Meta, nTok)
 		for t := 0; t < nTok; t++ {
 			m := QuantizeTokenSQ8(tokens[t*dim:(t+1)*dim], idx.sq8Codes[codeBase+t*stride:codeBase+(t+1)*stride])
+			if !isFiniteF32(m.Offset) || !isFiniteF32(m.Scale) || !isFiniteF32(m.SumR) || m.Scale < 0 {
+				idx.sq8Codes = idx.sq8Codes[:codeBase]
+				idx.sq8Meta = idx.sq8Meta[:metaBase]
+				return ErrInvalidVector
+			}
 			idx.sq8Meta = append(idx.sq8Meta, m)
 		}
 	case Quant2Bit:
 		pb := idx.planeBytes
 		tokBytes := 2 * pb
 		planeBase := len(idx.q2Planes)
+		metaBase := len(idx.q2Meta)
 		idx.q2Planes = growSlice(idx.q2Planes, nTok*tokBytes)
 		idx.q2Meta = slices.Grow(idx.q2Meta, nTok)
 		for t := 0; t < nTok; t++ {
 			off := planeBase + t*tokBytes
 			m := QuantizeToken2Bit(tokens[t*dim:(t+1)*dim], idx.q2Planes[off:off+pb], idx.q2Planes[off+pb:off+tokBytes])
+			if !isFiniteF32(m.Offset) || !isFiniteF32(m.Scale) || !isFiniteF32(m.SumCode) || m.Scale < 0 {
+				idx.q2Planes = idx.q2Planes[:planeBase]
+				idx.q2Meta = idx.q2Meta[:metaBase]
+				return ErrInvalidVector
+			}
 			idx.q2Meta = append(idx.q2Meta, m)
 		}
 	case QuantBinary:
 		pb := idx.planeBytes
 		planeBase := len(idx.binPlanes)
+		scaleBase := len(idx.binScale)
 		idx.binPlanes = growSlice(idx.binPlanes, nTok*pb)
 		idx.binScale = slices.Grow(idx.binScale, nTok)
 		for t := 0; t < nTok; t++ {
 			off := planeBase + t*pb
 			sc := QuantizeTokenBinary(tokens[t*dim:(t+1)*dim], idx.binPlanes[off:off+pb])
+			if !isFiniteF32(sc) || sc < 0 {
+				idx.binPlanes = idx.binPlanes[:planeBase]
+				idx.binScale = idx.binScale[:scaleBase]
+				return ErrInvalidVector
+			}
 			idx.binScale = append(idx.binScale, sc)
 		}
+	}
+
+	slot := uint32(len(idx.docIDs))
+	if oldSlot, exists := idx.docIDToInternal.set(docID, slot); exists {
+		idx.markDeletedLocked(oldSlot)
+	}
+	idx.docIDs = append(idx.docIDs, docID)
+	if needWords := (len(idx.docIDs) + 63) / 64; len(idx.deleted) < needWords {
+		idx.deleted = append(idx.deleted, 0)
 	}
 
 	idx.totalTokens += int64(nTok)
@@ -482,6 +518,14 @@ func growSlice[T any](s []T, n int) []T {
 }
 
 func betterHit(a, b Hit) bool {
+	aNaN := a.Score != a.Score
+	bNaN := b.Score != b.Score
+	if aNaN || bNaN {
+		if aNaN != bNaN {
+			return !aNaN
+		}
+		return a.DocID < b.DocID
+	}
 	if a.Score != b.Score {
 		return a.Score > b.Score
 	}
@@ -489,6 +533,14 @@ func betterHit(a, b Hit) bool {
 }
 
 func worseHit(a, b Hit) bool {
+	aNaN := a.Score != a.Score
+	bNaN := b.Score != b.Score
+	if aNaN || bNaN {
+		if aNaN != bNaN {
+			return aNaN
+		}
+		return a.DocID > b.DocID
+	}
 	if a.Score != b.Score {
 		return a.Score < b.Score
 	}

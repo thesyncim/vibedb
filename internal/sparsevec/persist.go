@@ -105,8 +105,12 @@ func Open(path string) (*SparseIndex, error) {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
+	var maxFileSize int64 = -1
+	if fi, err := f.Stat(); err == nil {
+		maxFileSize = fi.Size()
+	}
 	br := bufio.NewReaderSize(f, vspvIOBufSize)
-	return ReadFrom(br)
+	return readFromWithMaxSize(br, maxFileSize)
 }
 
 // Verify checks the header, structural invariants, CRC32C, and SHA-256 integrity
@@ -301,6 +305,10 @@ func (idx *SparseIndex) writeBodyLocked(w io.Writer) error {
 
 // ReadFrom decodes and cryptographically/CRC-verifies a .vspv stream from r.
 func ReadFrom(r io.Reader) (*SparseIndex, error) {
+	return readFromWithMaxSize(r, -1)
+}
+
+func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*SparseIndex, error) {
 	br, ok := r.(*bufio.Reader)
 	if !ok {
 		br = bufio.NewReaderSize(r, vspvIOBufSize)
@@ -348,9 +356,31 @@ func ReadFrom(r io.Reader) (*SparseIndex, error) {
 	if deletedCount > numDocs || numLists > dim {
 		return nil, fmt.Errorf("%w: inconsistent counts in header", ErrCorruptFile)
 	}
+	if numDocs == math.MaxUint32 {
+		return nil, fmt.Errorf("%w: numDocs exceeds maximum index capacity", ErrCorruptFile)
+	}
 	maxInt := uint64(^uint(0) >> 1)
-	if uint64(numDocs) > maxInt/8 || uint64(numLists) > maxInt/128 || totalPostings > maxInt/4 || totalBlocks > maxInt/12 {
+	if uint64(numDocs) > maxInt/8 || uint64(numLists) > maxInt/176 || totalPostings > maxInt/4 || totalBlocks > maxInt/12 {
 		return nil, fmt.Errorf("%w: header counts exceed addressable limit", ErrCorruptFile)
+	}
+	words := int((uint64(numDocs) + 63) / 64)
+	if maxFileSize >= 0 {
+		minBytes := uint64(vspvHeaderSize) + uint64(vspvFooterSize) + uint64(numDocs)*8 + uint64(words)*8
+		wBytes := uint64(2)
+		if quant == QuantU8 {
+			wBytes = 1
+		}
+		if totalPostings > (math.MaxUint64-minBytes)/wBytes {
+			return nil, fmt.Errorf("%w: header counts exceed file size", ErrCorruptFile)
+		}
+		minBytes += totalPostings * wBytes
+		if totalBlocks > (math.MaxUint64-minBytes)/5 {
+			return nil, fmt.Errorf("%w: header counts exceed file size", ErrCorruptFile)
+		}
+		minBytes += totalBlocks * 5
+		if minBytes > uint64(maxFileSize) {
+			return nil, fmt.Errorf("%w: header counts exceed file size %d", ErrCorruptFile, maxFileSize)
+		}
 	}
 
 	idx, err := NewIndex(Config{
@@ -382,7 +412,6 @@ func ReadFrom(r io.Reader) (*SparseIndex, error) {
 	}
 
 	// Section 2: tombstones (bulk read in 64 KiB chunks).
-	words := (int(numDocs) + 63) / 64
 	idx.deleted = make([]uint64, words)
 	var actualDeleted uint32
 	for i := 0; i < words; {
@@ -414,6 +443,9 @@ func ReadFrom(r io.Reader) (*SparseIndex, error) {
 
 	for i := uint32(0); i < numDocs; i++ {
 		if (idx.deleted[i>>6] & (uint64(1) << (i & 63))) == 0 {
+			if _, dup := idx.docIDToInternal.get(idx.docIDs[i]); dup {
+				return nil, fmt.Errorf("%w: duplicate live docID %d", ErrCorruptFile, idx.docIDs[i])
+			}
 			idx.docIDToInternal.set(idx.docIDs[i], i)
 		}
 	}
@@ -558,6 +590,9 @@ func ReadFrom(r io.Reader) (*SparseIndex, error) {
 					v := math.Float32frombits(binary.LittleEndian.Uint32(raw[p*4:]))
 					if !isFiniteF32(v) {
 						return nil, fmt.Errorf("%w: non-finite weight", ErrCorruptFile)
+					}
+					if absW := float32(math.Abs(float64(v))); absW > bMaxW {
+						return nil, fmt.Errorf("%w: signed weight |%v| exceeds blockMaxW %v", ErrCorruptFile, v, bMaxW)
 					}
 					wF32 = append(wF32, v)
 				}

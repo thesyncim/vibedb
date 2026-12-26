@@ -84,10 +84,10 @@ func maxSimF32StridedAVX2(qTokens, dTokens []float32, nQ, nD, dim, stride int) f
 		q2 := qTokens[(qi+2)*stride : (qi+2)*stride+dim][:dim]
 		q3 := qTokens[(qi+3)*stride : (qi+3)*stride+dim][:dim]
 
-		m0 := float32(-math.MaxFloat32)
-		m1 := float32(-math.MaxFloat32)
-		m2 := float32(-math.MaxFloat32)
-		m3 := float32(-math.MaxFloat32)
+		m0 := float32(math.Inf(-1))
+		m1 := float32(math.Inf(-1))
+		m2 := float32(math.Inf(-1))
+		m3 := float32(math.Inf(-1))
 
 		dj := 0
 		for ; dj+2 <= nD; dj += 2 {
@@ -207,7 +207,7 @@ func maxSimF32StridedAVX2(qTokens, dTokens []float32, nQ, nD, dim, stride int) f
 
 	for ; qi < nQ; qi++ {
 		q := qTokens[qi*stride : qi*stride+dim][:dim]
-		best := float32(-math.MaxFloat32)
+		best := float32(math.Inf(-1))
 		for dj := 0; dj < nD; dj++ {
 			d := dTokens[dj*stride : dj*stride+dim][:dim]
 			a0 := archsimd.BroadcastFloat32x8(0)
@@ -257,10 +257,10 @@ func maxSimSQ8StridedAVX2(qCodes []byte, qMeta []SQ8Meta, dCodes []byte, dMeta [
 		q3 := qCodes[(qi+3)*stride : (qi+3)*stride+dim][:dim]
 		qm0, qm1, qm2, qm3 := qMeta[qi], qMeta[qi+1], qMeta[qi+2], qMeta[qi+3]
 
-		m0 := float32(-math.MaxFloat32)
-		m1 := float32(-math.MaxFloat32)
-		m2 := float32(-math.MaxFloat32)
-		m3 := float32(-math.MaxFloat32)
+		m0 := float32(math.Inf(-1))
+		m1 := float32(math.Inf(-1))
+		m2 := float32(math.Inf(-1))
+		m3 := float32(math.Inf(-1))
 
 		dj := 0
 		for ; dj+2 <= nD; dj += 2 {
@@ -383,7 +383,7 @@ func maxSimSQ8StridedAVX2(qCodes []byte, qMeta []SQ8Meta, dCodes []byte, dMeta [
 	for ; qi < nQ; qi++ {
 		q := qCodes[qi*stride : qi*stride+dim][:dim]
 		qm := qMeta[qi]
-		best := float32(-math.MaxFloat32)
+		best := float32(math.Inf(-1))
 		for dj := 0; dj < nD; dj++ {
 			d := dCodes[dj*stride : dj*stride+dim][:dim]
 			acc0 := archsimd.BroadcastInt32x8(0)
@@ -434,10 +434,10 @@ func maxSimSQ8AsymStridedAVX2(qF32 []float32, qSum []float32, dCodes []byte, dMe
 		q3 := qF32[(qi+3)*qStride : (qi+3)*qStride+dim][:dim]
 		qs0, qs1, qs2, qs3 := qSum[qi], qSum[qi+1], qSum[qi+2], qSum[qi+3]
 
-		m0 := float32(-math.MaxFloat32)
-		m1 := float32(-math.MaxFloat32)
-		m2 := float32(-math.MaxFloat32)
-		m3 := float32(-math.MaxFloat32)
+		m0 := float32(math.Inf(-1))
+		m1 := float32(math.Inf(-1))
+		m2 := float32(math.Inf(-1))
+		m3 := float32(math.Inf(-1))
 
 		for dj := 0; dj < nD; dj++ {
 			d := dCodes[dj*dStride : dj*dStride+dim][:dim]
@@ -481,7 +481,7 @@ func maxSimSQ8AsymStridedAVX2(qF32 []float32, qSum []float32, dCodes []byte, dMe
 	for ; qi < nQ; qi++ {
 		q := qF32[qi*qStride : qi*qStride+dim][:dim]
 		qs := qSum[qi]
-		best := float32(-math.MaxFloat32)
+		best := float32(math.Inf(-1))
 		for dj := 0; dj < nD; dj++ {
 			d := dCodes[dj*dStride : dj*dStride+dim][:dim]
 			dm := dMeta[dj]
@@ -585,7 +585,7 @@ func maxSim2BitStridedAVX2(qPlanes []byte, qMeta []Q2Meta, dPlanes []byte, dMeta
 			qm0, qm1, qm2, qm3 := qMeta[qi], qMeta[qi+1], qMeta[qi+2], qMeta[qi+3]
 			qo0, qo1, qo2, qo3 := dimF*qm0.Offset, dimF*qm1.Offset, dimF*qm2.Offset, dimF*qm3.Offset
 			qs0, qs1, qs2, qs3 := qm0.Scale*qm0.SumCode, qm1.Scale*qm1.SumCode, qm2.Scale*qm2.SumCode, qm3.Scale*qm3.SumCode
-			m0, m1, m2, m3 := float32(-math.MaxFloat32), float32(-math.MaxFloat32), float32(-math.MaxFloat32), float32(-math.MaxFloat32)
+			m0, m1, m2, m3 := float32(math.Inf(-1)), float32(math.Inf(-1)), float32(math.Inf(-1)), float32(math.Inf(-1))
 			for dj := 0; dj < nD; dj++ {
 				db := dj * 32
 				dHi, dLo := archsimd.LoadUint8x16(dPlanes[db:db+16]), archsimd.LoadUint8x16(dPlanes[db+16:db+32])
@@ -614,7 +614,7 @@ func maxSim2BitStridedAVX2(qPlanes []byte, qMeta []Q2Meta, dPlanes []byte, dMeta
 			qm := qMeta[qi]
 			qOff := dimF * qm.Offset
 			qSum := qm.Scale * qm.SumCode
-			best := float32(-math.MaxFloat32)
+			best := float32(math.Inf(-1))
 			for dj := 0; dj < nD; dj++ {
 				db := dj * 32
 				dHi, dLo := archsimd.LoadUint8x16(dPlanes[db:db+16]), archsimd.LoadUint8x16(dPlanes[db+16:db+32])
@@ -636,7 +636,7 @@ func maxSim2BitStridedAVX2(qPlanes []byte, qMeta []Q2Meta, dPlanes []byte, dMeta
 		qm := qMeta[qi]
 		qOff := dimF * qm.Offset
 		qSum := qm.Scale * qm.SumCode
-		best := float32(-math.MaxFloat32)
+		best := float32(math.Inf(-1))
 		for dj := 0; dj < nD; dj++ {
 			dBase := dj * tokBytes
 			intDot := dot2BitAVX2(qHi, qLo, dPlanes[dBase:dBase+planeBytes], dPlanes[dBase+planeBytes:dBase+tokBytes])
@@ -664,7 +664,7 @@ func maxSimBinaryStridedAVX2(qPlanes []byte, qScale []float32, dPlanes []byte, d
 			vq2 := archsimd.LoadUint8x16(qPlanes[(qi+2)*16 : (qi+3)*16])
 			vq3 := archsimd.LoadUint8x16(qPlanes[(qi+3)*16 : (qi+4)*16])
 			qs0, qs1, qs2, qs3 := qScale[qi], qScale[qi+1], qScale[qi+2], qScale[qi+3]
-			m0, m1, m2, m3 := float32(-math.MaxFloat32), float32(-math.MaxFloat32), float32(-math.MaxFloat32), float32(-math.MaxFloat32)
+			m0, m1, m2, m3 := float32(math.Inf(-1)), float32(math.Inf(-1)), float32(math.Inf(-1)), float32(math.Inf(-1))
 			for dj := 0; dj < nD; dj++ {
 				vd := archsimd.LoadUint8x16(dPlanes[dj*16 : (dj+1)*16])
 				ds := dScale[dj]
@@ -686,7 +686,7 @@ func maxSimBinaryStridedAVX2(qPlanes []byte, qScale []float32, dPlanes []byte, d
 		for ; qi < nQ; qi++ {
 			vq := archsimd.LoadUint8x16(qPlanes[qi*16 : (qi+1)*16])
 			qs := qScale[qi]
-			best := float32(-math.MaxFloat32)
+			best := float32(math.Inf(-1))
 			for dj := 0; dj < nD; dj++ {
 				vd := archsimd.LoadUint8x16(dPlanes[dj*16 : (dj+1)*16])
 				if s := qs * dScale[dj] * float32(dim-2*sumUint8x16PopAVX(onesCount16(vq.Xor(vd)))); s > best {
@@ -705,7 +705,7 @@ func maxSimBinaryStridedAVX2(qPlanes []byte, qScale []float32, dPlanes []byte, d
 		q2 := qPlanes[(qi+2)*planeBytes : (qi+3)*planeBytes][:planeBytes]
 		q3 := qPlanes[(qi+3)*planeBytes : (qi+4)*planeBytes][:planeBytes]
 		qs0, qs1, qs2, qs3 := qScale[qi], qScale[qi+1], qScale[qi+2], qScale[qi+3]
-		m0, m1, m2, m3 := float32(-math.MaxFloat32), float32(-math.MaxFloat32), float32(-math.MaxFloat32), float32(-math.MaxFloat32)
+		m0, m1, m2, m3 := float32(math.Inf(-1)), float32(math.Inf(-1)), float32(math.Inf(-1)), float32(math.Inf(-1))
 		for dj := 0; dj < nD; dj++ {
 			d := dPlanes[dj*planeBytes : (dj+1)*planeBytes][:planeBytes]
 			ds := dScale[dj]
@@ -764,7 +764,7 @@ func maxSimBinaryStridedAVX2(qPlanes []byte, qScale []float32, dPlanes []byte, d
 	for ; qi < nQ; qi++ {
 		q := qPlanes[qi*planeBytes : (qi+1)*planeBytes]
 		qs := qScale[qi]
-		best := float32(-math.MaxFloat32)
+		best := float32(math.Inf(-1))
 		for dj := 0; dj < nD; dj++ {
 			d := dPlanes[dj*planeBytes : (dj+1)*planeBytes]
 			var ham int

@@ -1,6 +1,10 @@
 package hnsw
 
-import "github.com/thesyncim/vibedb/internal/filterset"
+import (
+	"math"
+
+	"github.com/thesyncim/vibedb/internal/filterset"
+)
 
 // acquireScratch retrieves a reusable SearchScratch via a 1-slot lock-free
 // atomic cache (immune to GC clearing) with sync.Pool overflow for concurrent readers.
@@ -192,9 +196,10 @@ func (idx *Index) runSearchCoreLocked(query []float32, k, ef int, fs *filterset.
 
 	rerankK := k
 	if rerankF32 {
-		rerankK = k * idx.cfg.RerankFactor
-		if rerankK < k {
-			rerankK = k
+		if k > math.MaxInt/idx.cfg.RerankFactor {
+			rerankK = math.MaxInt
+		} else {
+			rerankK = k * idx.cfg.RerankFactor
 		}
 		if ef < rerankK {
 			ef = rerankK
@@ -202,7 +207,11 @@ func (idx *Index) runSearchCoreLocked(query []float32, k, ef int, fs *filterset.
 	} else if rerankAsymSQ8 {
 		// Asymmetric exact-query reranking of top min(ef, k*3) candidates removes
 		// query quantization noise with zero extra RAM or disk footprint.
-		rerankK = k * 3
+		if k > math.MaxInt/3 {
+			rerankK = math.MaxInt
+		} else {
+			rerankK = k * 3
+		}
 		if rerankK < 24 {
 			rerankK = 24
 		}
@@ -212,7 +221,11 @@ func (idx *Index) runSearchCoreLocked(query []float32, k, ef int, fs *filterset.
 	} else if rerankAsymSQ4Cand {
 		// Asymmetric exact-query reranking of top min(ef, k*4) candidates removes
 		// symmetric int8 query quantization noise with zero extra RAM or disk footprint.
-		rerankK = k * 4
+		if k > math.MaxInt/4 {
+			rerankK = math.MaxInt
+		} else {
+			rerankK = k * 4
+		}
 		if rerankK < 32 {
 			rerankK = 32
 		}

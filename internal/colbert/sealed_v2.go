@@ -583,7 +583,7 @@ func parseSealedColBERTContainer(container *storeio.SealedContainerV2, oc openV2
 			return nil, fmt.Errorf("%w: unexpected tombstone section when deletedCount=0", ErrCorruptFile)
 		}
 	} else {
-		words := uint64(numDocs+63) / 64
+		words := (uint64(numDocs) + 63) / 64
 		if !hasDel || delDesc.ElemSize != 8 || !storeio.SectionLenMatches(delRaw, words, 8) {
 			return nil, fmt.Errorf("%w: invalid tombstone section", ErrCorruptFile)
 		}

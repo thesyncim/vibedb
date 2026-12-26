@@ -26,6 +26,13 @@ func mixU64(k uint64) uint64 {
 }
 
 func u64TableCap(entries int) int {
+	if entries <= 0 {
+		return 16
+	}
+	maxInt := uint64(^uint(0) >> 1)
+	if uint64(entries) > maxInt/4 {
+		return int(uint64(1) << (62 - (maxInt >> 63) + (maxInt >> 63)))
+	}
 	size := 16
 	need := entries * 2
 	for size < need {

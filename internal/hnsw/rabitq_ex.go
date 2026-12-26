@@ -265,6 +265,10 @@ func (s *RaBitQExStore) Add(vec []float32, scratch *RaBitQExScratch) (int, error
 		}
 	}
 
+	clear(bestC[:s.dim])
+	if std <= 0 || math.IsNaN(std) || math.IsInf(std, 0) {
+		tLo, tHi = 0, 0
+	}
 	const steps = 12
 	bestCos := -1.0
 	bestIP := 0.0
@@ -586,6 +590,9 @@ func (s *RaBitQExStore) TopKInto(q *RaBitQExQuery, k int, dstIDs []int, dstDists
 			default:
 				d = -estDot
 			}
+			if d != d {
+				continue
+			}
 			if len(dstDists) == k && d >= worst {
 				continue
 			}
@@ -723,6 +730,9 @@ func UnmarshalRaBitQEx(src []byte) (*RaBitQExStore, error) {
 // 4-bit LUT FastScan over byteGroups packed bytes per vector.
 func rabitqLUTScan16Scalar(blk, lut []byte, byteGroups int, out *[16]uint32) {
 	*out = [16]uint32{}
+	if byteGroups <= 0 || len(blk) < byteGroups*16 || len(lut) < byteGroups*32 {
+		return
+	}
 	for g := range byteGroups {
 		src := blk[g*16 : g*16+16]
 		tabLo := lut[g*32 : g*32+16]

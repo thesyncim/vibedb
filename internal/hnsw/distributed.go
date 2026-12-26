@@ -254,6 +254,17 @@ func (h *mergeMinHeap) len() int {
 }
 
 func mergeEntryLess(a, b mergeEntry) bool {
+	aNaN := a.res.Distance != a.res.Distance
+	bNaN := b.res.Distance != b.res.Distance
+	if aNaN || bNaN {
+		if aNaN != bNaN {
+			return !aNaN
+		}
+		if a.res.ID != b.res.ID {
+			return a.res.ID < b.res.ID
+		}
+		return a.shardIdx < b.shardIdx
+	}
 	if a.res.Distance != b.res.Distance {
 		return a.res.Distance < b.res.Distance
 	}
@@ -481,9 +492,14 @@ func (s *DistributedScratch) ensureShards(numShards int) {
 
 func (s *DistributedScratch) ensureDedupCap(limit int) {
 	need := 64
-	target := limit * 4
-	for need < target {
-		need <<= 1
+	maxInt := int(^uint(0) >> 1)
+	if limit > maxInt/4 {
+		need = int(uint(1) << (62 - (uint(maxInt) >> 63) + (uint(maxInt) >> 63)))
+	} else {
+		target := limit * 4
+		for need < target {
+			need <<= 1
+		}
 	}
 	if len(s.dedupKeys) < need {
 		s.dedupKeys = make([]uint64, need)
@@ -810,9 +826,10 @@ func (d *DistributedIndex) SearchWithEfInto(ctx context.Context, query []float32
 	twoPhase := d.cfg.TwoPhaseRerank
 	mergeLimit := k
 	if twoPhase {
-		mergeLimit = k * d.cfg.RerankFactor
-		if mergeLimit < k {
-			mergeLimit = k
+		if k > math.MaxInt/d.cfg.RerankFactor {
+			mergeLimit = math.MaxInt
+		} else {
+			mergeLimit = k * d.cfg.RerankFactor
 		}
 	}
 

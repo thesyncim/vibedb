@@ -102,8 +102,12 @@ func Open(path string) (*Index, error) {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
+	var maxFileSize int64 = -1
+	if fi, err := f.Stat(); err == nil {
+		maxFileSize = fi.Size()
+	}
 	br := bufio.NewReaderSize(f, vcolbIOBufSize)
-	return ReadFrom(br)
+	return readFromWithMaxSize(br, maxFileSize)
 }
 
 // Verify checks header, payload structure, CRC32C, and SHA-256 integrity of a
@@ -324,6 +328,10 @@ func (idx *Index) writeBodyLocked(w io.Writer) error {
 
 // ReadFrom decodes and verifies a .vcolb stream from r fail-closed.
 func ReadFrom(r io.Reader) (*Index, error) {
+	return readFromWithMaxSize(r, -1)
+}
+
+func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*Index, error) {
 	br, ok := r.(*bufio.Reader)
 	if !ok {
 		br = bufio.NewReaderSize(r, vcolbIOBufSize)
@@ -375,13 +383,37 @@ func ReadFrom(r io.Reader) (*Index, error) {
 	if uint64(numDocs) > maxInt/8 || totalTokens > uint64(math.MaxUint32) || totalTokens*uint64(align16(dim))*4 > maxInt {
 		return nil, fmt.Errorf("%w: header counts exceed addressable limit", ErrCorruptFile)
 	}
+	words := int((uint64(numDocs) + 63) / 64)
+	if maxFileSize >= 0 {
+		rawPlane := uint64((dim + 7) / 8)
+		var minTokBytes uint64
+		switch quant {
+		case QuantF32:
+			minTokBytes = uint64(dim) * 4
+		case QuantSQ8:
+			minTokBytes = 8 + uint64(dim)
+		case Quant2Bit:
+			minTokBytes = 8 + 2*rawPlane
+		case QuantBinary:
+			minTokBytes = 4 + rawPlane
+		}
+		// Header + docIDs + tombstones + at least 1 byte/doc uvarint + token payloads + footer.
+		minBytes := uint64(vcolbHeaderSize) + uint64(vcolbFooterSize) + uint64(numDocs)*9 + uint64(words)*8
+		if totalTokens > 0 && minTokBytes > 0 {
+			if totalTokens > (math.MaxUint64-minBytes)/minTokBytes {
+				return nil, fmt.Errorf("%w: header counts exceed file size", ErrCorruptFile)
+			}
+			minBytes += totalTokens * minTokBytes
+		}
+		if minBytes > uint64(maxFileSize) {
+			return nil, fmt.Errorf("%w: header counts exceed file size %d", ErrCorruptFile, maxFileSize)
+		}
+	}
 
 	idx, err := New(Config{
 		Dim:             dim,
 		Quantization:    quant,
 		AsymmetricQuery: (flags & vcolbFlagAsymmetricQuery) != 0,
-		InitialDocs:     int(numDocs),
-		InitialTokens:   int(totalTokens),
 	})
 	if err != nil {
 		return nil, err
@@ -398,7 +430,6 @@ func ReadFrom(r io.Reader) (*Index, error) {
 	}
 
 	// Section 2: tombstones.
-	words := (int(numDocs) + 63) / 64
 	idx.deleted = make([]uint64, words)
 	var actualDeleted uint32
 	for i := 0; i < words; i++ {
@@ -423,7 +454,9 @@ func ReadFrom(r io.Reader) (*Index, error) {
 	idx.docIDToInternal.init(int(numDocs - deletedCount))
 	for i := uint32(0); i < numDocs; i++ {
 		if (idx.deleted[i>>6] & (uint64(1) << (i & 63))) == 0 {
-			idx.docIDToInternal.set(idx.docIDs[i], i)
+			if _, dup := idx.docIDToInternal.set(idx.docIDs[i], i); dup {
+				return nil, fmt.Errorf("%w: duplicate live docID %d", ErrCorruptFile, idx.docIDs[i])
+			}
 		}
 	}
 
@@ -435,10 +468,10 @@ func ReadFrom(r io.Reader) (*Index, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: truncated doc token count: %v", ErrCorruptFile, err)
 		}
-		running += cnt
-		if running > totalTokens {
+		if cnt > totalTokens-running {
 			return nil, fmt.Errorf("%w: doc token offsets exceed totalTokens", ErrCorruptFile)
 		}
+		running += cnt
 		idx.docOffsets[i+1] = uint32(running)
 	}
 	if running != totalTokens {
@@ -505,7 +538,11 @@ func ReadFrom(r io.Reader) (*Index, error) {
 				}
 				sumQ += int64(q)
 			}
-			idx.sq8Meta[t].SumR = float32(float64(idx.sq8Meta[t].Scale) * float64(sumQ))
+			sumR := float32(float64(idx.sq8Meta[t].Scale) * float64(sumQ))
+			if !isFiniteF32(sumR) {
+				return nil, fmt.Errorf("%w: non-finite sq8 sumR", ErrCorruptFile)
+			}
+			idx.sq8Meta[t].SumR = sumR
 		}
 	case Quant2Bit:
 		pb := idx.planeBytes

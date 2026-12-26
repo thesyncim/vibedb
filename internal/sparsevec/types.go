@@ -254,8 +254,15 @@ func Float32ToFloat16(f float32) uint16 {
 		// Clamp finite overflow to max finite binary16 (65504).
 		return sign | 0x7bff
 	}
-	if unbiased < -24 {
+	if unbiased < -25 {
 		return sign // underflow to signed zero
+	}
+	if unbiased == -25 {
+		// Tie at exactly 2^-25 rounds to even (0); strictly greater rounds to min subnormal.
+		if mant != 0 {
+			return sign | 0x0001
+		}
+		return sign
 	}
 	if unbiased < -14 {
 		// Subnormal binary16: implicit leading 1 bit in float32 mantissa.

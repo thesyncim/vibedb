@@ -74,9 +74,12 @@ type FilteredVVRScratch struct {
 
 func (sc *FilteredVVRScratch) prepareFiltered(count, ef, maxDegree, twoHopCap int) {
 	sc.vvr.prepare(count, ef, maxDegree)
-	if cap(sc.vvr.nbrIDs) < twoHopCap {
-		sc.vvr.nbrIDs = make([]uint32, 0, twoHopCap)
-		sc.vvr.nbrDists = make([]float32, 0, twoHopCap)
+	needNbr := max(twoHopCap, 12)
+	if cap(sc.vvr.nbrIDs) < needNbr {
+		sc.vvr.nbrIDs = make([]uint32, 0, needNbr)
+	}
+	if cap(sc.vvr.nbrDists) < needNbr {
+		sc.vvr.nbrDists = make([]float32, 0, needNbr)
 	}
 	if cap(sc.hopVisited) < count {
 		sc.hopVisited = make([]uint32, count)
@@ -200,6 +203,9 @@ func (v *VamanaRaBitQ) acornSeedBeam(
 	}
 	if len(nbrIDs) > 1 {
 		insertionSortUint32(nbrIDs)
+	}
+	if cap(sc.vvr.nbrDists) < len(nbrIDs) {
+		sc.vvr.nbrDists = make([]float32, len(nbrIDs))
 	}
 	nbrDists := sc.vvr.nbrDists[:len(nbrIDs)]
 	v.scoreBatchInto(&sc.vvr.rq, nbrIDs, nbrDists)
@@ -333,6 +339,9 @@ func (v *VamanaRaBitQ) acornBeamSearch(
 
 		for i, nid := range nbrIDs {
 			d := nbrDists[i]
+			if d != d {
+				continue
+			}
 			if len(beam) == ef && d >= beam[ef-1].dist {
 				continue
 			}

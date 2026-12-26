@@ -156,11 +156,14 @@ func (c Config) normalize() (Config, error) {
 	if c.EfConstruction < c.M {
 		c.EfConstruction = c.M
 	}
+	if c.EfConstruction > maxAllowedEf {
+		return Config{}, fmt.Errorf("%w: EfConstruction %d exceeds limit %d", ErrInvalidConfig, c.EfConstruction, maxAllowedEf)
+	}
 	if c.EfSearch == 0 {
 		c.EfSearch = DefaultEfSearch
 	}
-	if c.EfSearch < 1 {
-		return Config{}, fmt.Errorf("%w: EfSearch %d must be >= 1", ErrInvalidConfig, c.EfSearch)
+	if c.EfSearch < 1 || c.EfSearch > maxAllowedEf {
+		return Config{}, fmt.Errorf("%w: EfSearch %d out of range [1, %d]", ErrInvalidConfig, c.EfSearch, maxAllowedEf)
 	}
 	if c.Quantization == QuantNone {
 		c.KeepFloat32 = true
@@ -168,6 +171,8 @@ func (c Config) normalize() (Config, error) {
 	} else if c.KeepFloat32 {
 		if c.RerankFactor <= 0 {
 			c.RerankFactor = DefaultRerankFactor
+		} else if c.RerankFactor > maxAllowedRerankFactor {
+			return Config{}, fmt.Errorf("%w: RerankFactor %d exceeds limit %d", ErrInvalidConfig, c.RerankFactor, maxAllowedRerankFactor)
 		}
 	} else {
 		c.RerankFactor = 0

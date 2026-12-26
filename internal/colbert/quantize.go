@@ -13,8 +13,16 @@ func QuantizeTokenSQ8(src []float32, dst []byte) SQ8Meta {
 	}
 	minV := float64(src[0])
 	maxV := minV
+	if math.IsNaN(minV) || math.IsInf(minV, 0) {
+		clear(dst)
+		return SQ8Meta{}
+	}
 	for i := 1; i < n; i++ {
 		v := float64(src[i])
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			clear(dst)
+			return SQ8Meta{}
+		}
 		if v < minV {
 			minV = v
 		}
@@ -36,7 +44,7 @@ func QuantizeTokenSQ8(src []float32, dst []byte) SQ8Meta {
 		qf := math.Round((float64(src[i]) - mid) * invScale)
 		if qf > 127 {
 			qf = 127
-		} else if qf < -127 {
+		} else if !(qf >= -127) {
 			qf = -127
 		}
 		qi := int8(qf)
@@ -79,12 +87,18 @@ func QuantizeToken2Bit(src []float32, dstHi, dstLo []byte) Q2Meta {
 	var sum, sumSq float64
 	for i := 0; i < n; i++ {
 		v := float64(src[i])
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return Q2Meta{}
+		}
 		sum += v
 		sumSq += v * v
 	}
 	invN := 1.0 / float64(n)
 	mean := sum * invN
 	variance := sumSq*invN - mean*mean
+	if math.IsNaN(variance) || math.IsInf(variance, 0) {
+		return Q2Meta{}
+	}
 	if variance <= 1e-24 {
 		return Q2Meta{Offset: float32(mean)}
 	}
@@ -135,6 +149,10 @@ func QuantizeTokenBinary(src []float32, dst []byte) float32 {
 	var absSum float64
 	for i := 0; i < n; i++ {
 		v := src[i]
+		if !isFiniteF32(v) {
+			clear(dst)
+			return 0
+		}
 		if v >= 0 {
 			dst[i>>3] |= byte(1 << (uint(i) & 7))
 			absSum += float64(v)

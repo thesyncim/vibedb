@@ -753,7 +753,7 @@ func parseSealedSparseContainer(container *storeio.SealedContainerV2, oc openV2C
 			return nil, fmt.Errorf("%w: unexpected tombstone section when deletedCount=0", ErrCorruptFile)
 		}
 	} else {
-		words := uint64(numDocs+63) / 64
+		words := (uint64(numDocs) + 63) / 64
 		if !hasDel || delDesc.ElemSize != 8 || !storeio.SectionLenMatches(delRaw, words, 8) {
 			return nil, fmt.Errorf("%w: invalid tombstone section", ErrCorruptFile)
 		}
@@ -1122,7 +1122,12 @@ func (idx *SealedIndexV2) WithOrdinals(fn func(storeio.OrdinalTable) error) erro
 }
 
 // Len returns the number of live (non-deleted) documents.
-func (idx *SealedIndexV2) Len() int { return int(idx.ordinals.Count()) - idx.deletedCount }
+func (idx *SealedIndexV2) Len() int {
+	if idx == nil {
+		return 0
+	}
+	return int(idx.ordinals.Count()) - idx.deletedCount
+}
 
 // TotalDocs returns total dense ordinals including tombstones.
 func (idx *SealedIndexV2) TotalDocs() int { return int(idx.ordinals.Count()) }

@@ -123,7 +123,7 @@ func (idx *Index) reserveGraph(capNodes int) error {
 		copy(next, idx.docIDs)
 		idx.docIDs = next
 	}
-	words := (capNodes + 63) / 64
+	words := int((uint64(capNodes) + 63) / 64)
 	if cap(idx.deleted) < words {
 		next := make([]uint64, len(idx.deleted), words)
 		copy(next, idx.deleted)
