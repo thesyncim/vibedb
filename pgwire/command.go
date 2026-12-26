@@ -116,23 +116,7 @@ func classify(src string) (statementKind, string) {
 	return kind, reason
 }
 
-// eqUpperASCII reports whether s equals upper (an ASCII uppercase literal)
-// under ASCII case folding without allocating.
-func eqUpperASCII(s, upper string) bool {
-	if len(s) != len(upper) {
-		return false
-	}
-	for i := range len(s) {
-		c := s[i]
-		if c >= 'a' && c <= 'z' {
-			c -= 'a' - 'A'
-		}
-		if c != upper[i] {
-			return false
-		}
-	}
-	return true
-}
+func eqUpperASCII(s, upper string) bool { return eqFoldASCIIUpper(s, upper) }
 
 func classifyWord(word string, s *scanner) (statementKind, string) {
 	switch len(word) {
@@ -1394,15 +1378,7 @@ func requireUnitFloatGUC(name string) func(string) error {
 	}
 }
 
-func requireCopyChunkRows(v string) error {
-	s := strings.TrimSpace(strings.Trim(v, "'\""))
-	n, err := strconv.Atoi(s)
-	if err != nil || n < 0 || n > 100000 {
-		return newError(sqlstateInvalidParameterValue,
-			"vibedb.copy_chunk_rows must be an integer between 0 and 100000")
-	}
-	return nil
-}
+var requireCopyChunkRows = requirePositiveRangeGUC("vibedb.copy_chunk_rows", 0, 100000)
 
 // parseReadPolicy decodes a vibedb.read_policy value case-insensitively.
 func parseReadPolicy(v string) (ReadPolicy, bool) {
@@ -2197,6 +2173,35 @@ func integerLiteral(digits string) (string, columnType) {
 	}
 }
 
+func (fn shimFunctions) userShimColumn(word string) (shimColumn, bool) {
+	switch {
+	case strings.EqualFold(word, "current_user"):
+		return fn.currentUserColumn("current_user"), true
+	case strings.EqualFold(word, "user"):
+		return fn.currentUserColumn("user"), true
+	case strings.EqualFold(word, "session_user"):
+		v := fn.user
+		return shimColumn{name: "session_user", value: &v, typ: typeText}, true
+	}
+	return shimColumn{}, false
+}
+
+func (fn shimFunctions) currentUserColumn(name string) shimColumn {
+	if fn.currentUser != nil {
+		get := fn.currentUser
+		return shimColumn{
+			name: name,
+			typ:  typeText,
+			eval: func() *string {
+				v := get()
+				return &v
+			},
+		}
+	}
+	v := fn.user
+	return shimColumn{name: name, value: &v, typ: typeText}
+}
+
 // parseShimItem recognizes one select-list item.
 func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 	if n, ok := s.number(); ok {
@@ -2223,48 +2228,15 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 	if strings.EqualFold(word, "pg_catalog") && s.symbol('.') {
 		word = s.word()
 	}
-	canonical := ""
+	if col, ok := fn.userShimColumn(word); ok {
+		return col, true
+	}
 	switch {
 	case strings.EqualFold(word, "null"):
 		return shimColumn{name: "?column?", value: nil, typ: typeText}, true
 	case strings.EqualFold(word, "true"), strings.EqualFold(word, "false"):
-		v := "t"
-		if strings.EqualFold(word, "false") {
-			v = "f"
-		}
+		v := boolWord(strings.EqualFold(word, "true"), "t", "f")
 		return shimColumn{name: "?column?", value: &v, typ: typeBool}, true
-	case strings.EqualFold(word, "current_user"):
-		canonical = "current_user"
-		if fn.currentUser != nil {
-			get := fn.currentUser
-			return shimColumn{
-				name: canonical,
-				typ:  typeText,
-				eval: func() *string {
-					v := get()
-					return &v
-				},
-			}, true
-		}
-		v := fn.user
-		return shimColumn{name: canonical, value: &v, typ: typeText}, true
-	case strings.EqualFold(word, "session_user"):
-		v := fn.user
-		return shimColumn{name: "session_user", value: &v, typ: typeText}, true
-	case strings.EqualFold(word, "user"):
-		if fn.currentUser != nil {
-			get := fn.currentUser
-			return shimColumn{
-				name: "user",
-				typ:  typeText,
-				eval: func() *string {
-					v := get()
-					return &v
-				},
-			}, true
-		}
-		v := fn.user
-		return shimColumn{name: "user", value: &v, typ: typeText}, true
 	case strings.EqualFold(word, "current_catalog"):
 		v := fn.database
 		return shimColumn{name: "current_catalog", value: &v, typ: typeText}, true
@@ -2348,6 +2320,9 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 	if !s.symbol('(') || !s.symbol(')') {
 		return shimColumn{}, false
 	}
+	if col, ok := fn.userShimColumn(word); ok {
+		return col, true
+	}
 	switch {
 	case strings.EqualFold(word, "version"):
 		v := versionString
@@ -2358,38 +2333,6 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 	case strings.EqualFold(word, "current_schema"):
 		v := "public"
 		return shimColumn{name: "current_schema", value: &v, typ: typeText}, true
-	case strings.EqualFold(word, "current_user"):
-		canonical = "current_user"
-		if fn.currentUser != nil {
-			get := fn.currentUser
-			return shimColumn{
-				name: canonical,
-				typ:  typeText,
-				eval: func() *string {
-					v := get()
-					return &v
-				},
-			}, true
-		}
-		v := fn.user
-		return shimColumn{name: canonical, value: &v, typ: typeText}, true
-	case strings.EqualFold(word, "session_user"):
-		v := fn.user
-		return shimColumn{name: "session_user", value: &v, typ: typeText}, true
-	case strings.EqualFold(word, "user"):
-		if fn.currentUser != nil {
-			get := fn.currentUser
-			return shimColumn{
-				name: "user",
-				typ:  typeText,
-				eval: func() *string {
-					v := get()
-					return &v
-				},
-			}, true
-		}
-		v := fn.user
-		return shimColumn{name: "user", value: &v, typ: typeText}, true
 	case strings.EqualFold(word, "pg_backend_pid"):
 		v := strconv.Itoa(int(fn.pid))
 		return shimColumn{name: "pg_backend_pid", value: &v, typ: typeInt8}, true

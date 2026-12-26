@@ -139,24 +139,13 @@ var (
 func loadDiscoveryShapes() []discoveryShape {
 	discoveryShapesOnce.Do(func() {
 		var shapes []discoveryShape
-		if err := vibejson.Unmarshal(byteview.Bytes(golandQueriesJSON), &shapes); err != nil {
-			panic(err)
+		for _, raw := range [...]string{golandQueriesJSON, jdbcQueriesJSON, golandIncrementalQueriesJSON, golandAuxQueriesJSON} {
+			var batch []discoveryShape
+			if err := vibejson.Unmarshal(byteview.Bytes(raw), &batch); err != nil {
+				panic(err)
+			}
+			shapes = append(shapes, batch...)
 		}
-		var jdbc []discoveryShape
-		if err := vibejson.Unmarshal(byteview.Bytes(jdbcQueriesJSON), &jdbc); err != nil {
-			panic(err)
-		}
-		shapes = append(shapes, jdbc...)
-		var incremental []discoveryShape
-		if err := vibejson.Unmarshal(byteview.Bytes(golandIncrementalQueriesJSON), &incremental); err != nil {
-			panic(err)
-		}
-		shapes = append(shapes, incremental...)
-		var aux []discoveryShape
-		if err := vibejson.Unmarshal(byteview.Bytes(golandAuxQueriesJSON), &aux); err != nil {
-			panic(err)
-		}
-		shapes = append(shapes, aux...)
 		for i := range shapes {
 			shapes[i].tokens, _ = discoveryTokens(shapes[i].SQL, nil)
 			shapes[i].resultCols = buildDiscoveryResultColumns(&shapes[i])
@@ -352,12 +341,7 @@ func discoveryTokensInto(dst []string, sql string, check func() error) ([]string
 }
 
 func toLowerASCIIIfNeeded(s string) string {
-	for i := range len(s) {
-		if s[i] >= 'A' && s[i] <= 'Z' {
-			return strings.ToLower(s)
-		}
-	}
-	return s
+	return asciiLowerIfUpper(s)
 }
 
 type discoveryFilter struct {

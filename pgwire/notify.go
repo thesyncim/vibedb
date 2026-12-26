@@ -897,25 +897,7 @@ func parseChannelIdent(s *scanner) (string, error) {
 
 // foldASCIIIdentifier folds ASCII A-Z to a-z without allocating when already lowercase.
 func foldASCIIIdentifier(s string) string {
-	hasUpper := false
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 'A' && s[i] <= 'Z' {
-			hasUpper = true
-			break
-		}
-	}
-	if !hasUpper {
-		return s
-	}
-	b := make([]byte, len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		b[i] = c
-	}
-	return string(b)
+	return asciiLowerIfUpper(s)
 }
 
 func parseListenCancelable(src string, check func() error) (cmd *notifyCommand, err error) {

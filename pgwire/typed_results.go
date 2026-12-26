@@ -655,47 +655,11 @@ func canonicalVirtualCatalogName(name string) (string, bool) {
 	if trimmed == "" {
 		return "", false
 	}
-	if !hasASCIIUpper(trimmed) {
-		if strings.HasPrefix(trimmed, "pg_catalog.") || strings.HasPrefix(trimmed, "information_schema.") {
-			if idx, ok := virtualCatalogCanonIdx.GetString(trimmed); ok {
-				return virtualCatalogTables[idx].name, true
-			}
-			return "", false
-		}
-		if idx, ok := virtualCatalogShortIdx.GetString(trimmed); ok {
-			return virtualCatalogTables[idx].name, true
-		}
-		return "", false
+	tbl := &virtualCatalogShortIdx
+	if hasPrefixFoldASCIIUpper(trimmed, "PG_CATALOG.") || hasPrefixFoldASCIIUpper(trimmed, "INFORMATION_SCHEMA.") {
+		tbl = &virtualCatalogCanonIdx
 	}
-	var stack [64]byte
-	if len(trimmed) <= len(stack) {
-		for i := 0; i < len(trimmed); i++ {
-			c := trimmed[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			stack[i] = c
-		}
-		low := stack[:len(trimmed)]
-		if hasPrefixFoldASCIIUpper(trimmed, "PG_CATALOG.") || hasPrefixFoldASCIIUpper(trimmed, "INFORMATION_SCHEMA.") {
-			if idx, ok := virtualCatalogCanonIdx.Get(low); ok {
-				return virtualCatalogTables[idx].name, true
-			}
-			return "", false
-		}
-		if idx, ok := virtualCatalogShortIdx.Get(low); ok {
-			return virtualCatalogTables[idx].name, true
-		}
-		return "", false
-	}
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "pg_catalog.") || strings.HasPrefix(lower, "information_schema.") {
-		if idx, ok := virtualCatalogCanonIdx.GetString(lower); ok {
-			return virtualCatalogTables[idx].name, true
-		}
-		return "", false
-	}
-	if idx, ok := virtualCatalogShortIdx.GetString(lower); ok {
+	if idx, ok := getLowerBytemap(tbl, trimmed); ok {
 		return virtualCatalogTables[idx].name, true
 	}
 	return "", false
@@ -706,25 +670,7 @@ func virtualCatalogColumnType(table, col string) (columnType, bool) {
 	if !ok {
 		return columnType{}, false
 	}
-	cols := &virtualCatalogTables[idx].cols
-	if ct, ok := cols.GetString(col); ok {
-		return ct, true
-	}
-	if !hasASCIIUpper(col) {
-		return columnType{}, false
-	}
-	var stack [64]byte
-	if len(col) <= len(stack) {
-		for i := 0; i < len(col); i++ {
-			c := col[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			stack[i] = c
-		}
-		return cols.Get(stack[:len(col)])
-	}
-	return cols.GetString(strings.ToLower(col))
+	return getLowerBytemap(&virtualCatalogTables[idx].cols, col)
 }
 
 // virtualCatalogTableDefs maps every column of every built-in pg_catalog.*

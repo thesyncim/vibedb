@@ -1,7 +1,9 @@
 package pgwire
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -544,11 +546,9 @@ func respondListIndexes(a *catalogAnswer, _ string) *fixedResult {
 			entries = append(entries, indexRow{name: index.Name, table: t.Name})
 		}
 	}
-	for i := 1; i < len(entries); i++ {
-		for j := i; j > 0 && entries[j].name < entries[j-1].name; j-- {
-			entries[j], entries[j-1] = entries[j-1], entries[j]
-		}
-	}
+	slices.SortFunc(entries, func(x, y indexRow) int {
+		return cmp.Compare(x.name, y.name)
+	})
 	b := newCatalogRowBuilder(len(cols), len(entries))
 	for _, entry := range entries {
 		b.add("public")
@@ -703,36 +703,31 @@ func respondTableIndexes(a *catalogAnswer, capture string) *fixedResult {
 	b.add("f")
 	b.add("0")
 	b.add("f")
-	sorted := make([]sqldriver.IndexInfo, len(t.Indexes))
-	copy(sorted, t.Indexes)
-	for i := 1; i < len(sorted); i++ {
-		for j := i; j > 0 && sorted[j].Name < sorted[j-1].Name; j-- {
-			sorted[j], sorted[j-1] = sorted[j-1], sorted[j]
-		}
-	}
+	sorted := slices.Clone(t.Indexes)
+	slices.SortFunc(sorted, func(x, y sqldriver.IndexInfo) int {
+		return cmp.Compare(x.Name, y.Name)
+	})
 	for _, index := range sorted {
 		display := make([]string, len(index.Paths))
 		for i, path := range index.Paths {
 			display[i] = pointerDisplayName(path)
 		}
-		unique := "f"
 		definition := "CREATE INDEX "
 		if index.Unique {
-			unique = "t"
 			definition = "CREATE UNIQUE INDEX "
 		}
 		b.add(index.Name)
-		b.add("f")
-		b.add(unique)
-		b.add("f")
-		b.add("t")
+		b.addBool(false)
+		b.addBool(index.Unique)
+		b.addBool(false)
+		b.addBool(true)
 		b.add(definition + index.Name + " ON public." + t.Name +
 			" USING exact (" + strings.Join(display, ", ") + ")")
 		b.addNull()
 		b.addNull()
 		b.addNull()
 		b.addNull()
-		b.add("f")
+		b.addBool(false)
 		b.add("0")
 		b.addNull()
 	}

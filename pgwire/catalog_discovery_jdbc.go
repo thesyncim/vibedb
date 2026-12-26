@@ -128,19 +128,13 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 	case "JDBC client info properties":
 		add(dPtrNegOne) // no PostgreSQL name-width constraint
 	case "JDBC type info":
-		add(dPtrBool, dPtrOIDBool)
-		add(dPtrInt8, dPtrOIDInt8)
-		add(dPtrInt4, dPtrOIDInt4)
-		add(dPtrText, dPtrOIDText)
-		add(dPtrJSON, dPtrJSONOID)
-		add(dPtrNumeric, dPtrOIDNumeric)
+		for _, t := range jdbcBuiltinTypes {
+			add(t.name, t.oid)
+		}
 	case "JDBC type cache":
-		add(dPtrFalse, dPtrB, dPtrBool, dPtrOIDBool)
-		add(dPtrFalse, dPtrB, dPtrInt8, dPtrOIDInt8)
-		add(dPtrFalse, dPtrB, dPtrInt4, dPtrOIDInt4)
-		add(dPtrFalse, dPtrB, dPtrText, dPtrOIDText)
-		add(dPtrFalse, dPtrB, dPtrJSON, dPtrJSONOID)
-		add(dPtrFalse, dPtrB, dPtrNumeric, dPtrOIDNumeric)
+		for _, t := range jdbcBuiltinTypes {
+			add(dPtrFalse, dPtrB, t.name, t.oid)
+		}
 	case "JDBC version columns":
 		// There is no xmin/MVCC system column. No such PostgreSQL type is
 		// exported by this catalog; returning a synthetic xid would make JDBC
@@ -152,6 +146,15 @@ func (s *session) answerJDBCDiscovery(shape *discoveryShape, f discoveryFilter, 
 		return nil, buildErr
 	}
 	return catalogResult(cols, rows), nil
+}
+
+var jdbcBuiltinTypes = [...]struct{ name, oid *string }{
+	{dPtrBool, dPtrOIDBool},
+	{dPtrInt8, dPtrOIDInt8},
+	{dPtrInt4, dPtrOIDInt4},
+	{dPtrText, dPtrOIDText},
+	{dPtrJSON, dPtrJSONOID},
+	{dPtrNumeric, dPtrOIDNumeric},
 }
 
 func jdbcDiscoveryColumnTypes(cols []column) {

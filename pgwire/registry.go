@@ -55,32 +55,34 @@ func init() {
 	}
 }
 
-// lookupParameterFast resolves name case-insensitively against parameters in
-// O(1) without allocating on common names (<= 64 bytes).
-func lookupParameterFast(name string) (string, *parameter, bool) {
-	if idx, ok := paramIndexTable.GetString(name); ok {
-		e := paramIndexEntries[idx]
-		return e.canonical, e.p, true
+// getLowerBytemap performs a case-insensitive ASCII lookup in t without
+// allocating for keys up to 64 bytes.
+func getLowerBytemap[V any](t *bytemap.Table[V], s string) (V, bool) {
+	if v, ok := t.GetString(s); ok {
+		return v, true
 	}
-	if !hasASCIIUpper(name) {
-		return name, nil, false
+	if !hasASCIIUpper(s) {
+		var zero V
+		return zero, false
 	}
 	var stack [64]byte
-	if len(name) <= len(stack) {
-		for i := 0; i < len(name); i++ {
-			c := name[i]
+	if len(s) <= len(stack) {
+		for i := range len(s) {
+			c := s[i]
 			if c >= 'A' && c <= 'Z' {
 				c += 'a' - 'A'
 			}
 			stack[i] = c
 		}
-		if idx, ok := paramIndexTable.Get(stack[:len(name)]); ok {
-			e := paramIndexEntries[idx]
-			return e.canonical, e.p, true
-		}
-		return name, nil, false
+		return t.Get(stack[:len(s)])
 	}
-	if idx, ok := paramIndexTable.GetString(strings.ToLower(name)); ok {
+	return t.GetString(strings.ToLower(s))
+}
+
+// lookupParameterFast resolves name case-insensitively against parameters in
+// O(1) without allocating on common names (<= 64 bytes).
+func lookupParameterFast(name string) (string, *parameter, bool) {
+	if idx, ok := getLowerBytemap(&paramIndexTable, name); ok {
 		e := paramIndexEntries[idx]
 		return e.canonical, e.p, true
 	}
@@ -179,39 +181,49 @@ func (s *session) buildSettingsRows() ([]column, [][]*string) {
 	cols := textCols("name", "setting", "unit", "category", "short_desc", "extra_desc",
 		"context", "vartype", "source", "min_val", "max_val", "enumvals",
 		"boot_val", "reset_val", "sourcefile", "sourceline", "pending_restart")
-	rows := make([][]*string, 0, len(parameters))
+	b := newCatalogRowBuilder(len(cols), len(parameters))
 	for name, p := range parameters {
 		def := p.setting
 		if def == nil || def.Flags&settings.FlagNoShowAll != 0 {
 			continue
 		}
-		base := func(text string) *string {
+		base := func(text string) string {
 			if v, err := def.Parse(text); err == nil {
-				return strPtr(def.BaseText(v))
+				return def.BaseText(v)
 			}
-			return strPtr(text)
+			return text
 		}
-		var unit, minVal, maxVal, enumVals *string
-		if u := def.Unit.String(); u != "" {
-			unit = strPtr(u)
-		}
+		unit := def.Unit.String()
+		var minVal, maxVal, enumVals string
 		switch def.Kind {
 		case settings.KindInt:
-			minVal = strPtr(strconv.FormatFloat(def.Min, 'f', -1, 64))
-			maxVal = strPtr(strconv.FormatFloat(def.Max, 'f', -1, 64))
+			minVal = strconv.FormatFloat(def.Min, 'f', -1, 64)
+			maxVal = strconv.FormatFloat(def.Max, 'f', -1, 64)
 		case settings.KindReal:
-			minVal = strPtr(strconv.FormatFloat(def.Min, 'g', -1, 64))
-			maxVal = strPtr(strconv.FormatFloat(def.Max, 'g', -1, 64))
+			minVal = strconv.FormatFloat(def.Min, 'g', -1, 64)
+			maxVal = strconv.FormatFloat(def.Max, 'g', -1, 64)
 		case settings.KindEnum:
-			enumVals = strPtr("{" + strings.Join(def.Enum, ",") + "}")
+			enumVals = "{" + strings.Join(def.Enum, ",") + "}"
 		}
-		rows = append(rows, []*string{
-			strPtr(name), base(s.getParam(name)), unit, strPtr(def.Category), strPtr(def.Short), nil,
-			strPtr(def.Context.String()), strPtr(def.Kind.String()), strPtr(s.paramSource(name, p).String()),
-			minVal, maxVal, enumVals,
-			base(def.Default), base(s.initialParam(name, p)), nil, nil, strPtr("f"),
-		})
+		b.add(name)
+		b.add(base(s.getParam(name)))
+		b.addOpt(unit, unit != "")
+		b.add(def.Category)
+		b.add(def.Short)
+		b.addNull()
+		b.add(def.Context.String())
+		b.add(def.Kind.String())
+		b.add(s.paramSource(name, p).String())
+		b.addOpt(minVal, minVal != "")
+		b.addOpt(maxVal, maxVal != "")
+		b.addOpt(enumVals, enumVals != "")
+		b.add(base(def.Default))
+		b.add(base(s.initialParam(name, p)))
+		b.addNull()
+		b.addNull()
+		b.add("f")
 	}
+	rows := b.materialize()
 	sortRowsByFirstColumn(rows)
 	return cols, rows
 }
