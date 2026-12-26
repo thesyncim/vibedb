@@ -1,6 +1,7 @@
 package delta
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -16,6 +17,8 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // TempPrefix marks temporary staging files created by Builder.WriteFile prior
@@ -154,9 +157,16 @@ type builderDoc struct {
 	vectorIndex   int32
 }
 
-type builderPosting struct {
+type postingTerm struct {
+	head  int32
+	tail  int32
+	count uint32
+}
+
+type postingNode struct {
 	localOrd uint32
 	tf       uint32
+	next     int32
 }
 
 type builderSQ8Meta struct {
@@ -174,7 +184,7 @@ type Builder struct {
 
 	shadowBaseSet   map[uint32]struct{}
 	tombstoneExtSet map[uint64]struct{}
-	shadowedTermDF  map[string]uint32
+	shadowedTermDF  bytemap.Table[uint32]
 
 	seenExtIDs   map[uint64]struct{}
 	seenOrdinals map[uint32]struct{}
@@ -182,7 +192,10 @@ type Builder struct {
 	docs         []builderDoc
 	payloadBlob  []byte
 	totalTokens  uint64
-	postings     map[string][]builderPosting
+	postings     bytemap.Table[uint32]
+	postingTerms []postingTerm
+	postingNodes []postingNode
+	docTerms     bytemap.Table[uint32]
 	vecToLocal   []uint32
 	vecF32Data   []float32
 	vecSQ8Meta   []builderSQ8Meta
@@ -204,10 +217,8 @@ func NewBuilder(baseGen, deltaSeq uint64, cfg BuilderConfig) (*Builder, error) {
 		cfg:             cfg,
 		shadowBaseSet:   make(map[uint32]struct{}),
 		tombstoneExtSet: make(map[uint64]struct{}),
-		shadowedTermDF:  make(map[string]uint32),
 		seenExtIDs:      make(map[uint64]struct{}),
 		seenOrdinals:    make(map[uint32]struct{}),
-		postings:        make(map[string][]builderPosting),
 	}, nil
 }
 
@@ -277,12 +288,15 @@ func (b *Builder) RecordShadowedTermDF(term string, count uint32) error {
 	if count == 0 {
 		return nil
 	}
-	prev := b.shadowedTermDF[term]
-	sum := uint64(prev) + uint64(count)
-	if sum > math.MaxUint32 {
-		return fmt.Errorf("%w: shadowed term DF overflow for %q", ErrTooLarge, term)
+	if p, ok := b.shadowedTermDF.GetPtrString(term); ok {
+		sum := uint64(*p) + uint64(count)
+		if sum > math.MaxUint32 {
+			return fmt.Errorf("%w: shadowed term DF overflow for %q", ErrTooLarge, term)
+		}
+		*p = uint32(sum)
+		return nil
 	}
-	b.shadowedTermDF[term] = uint32(sum)
+	b.shadowedTermDF.PutString(term, count)
 	return nil
 }
 
@@ -415,9 +429,9 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 	}
 
 	// Validate and merge document terms before mutating builder state.
-	var docTerms map[string]uint32
 	if len(doc.Terms) > 0 {
-		docTerms = make(map[string]uint32, len(doc.Terms))
+		b.docTerms.Reset()
+		b.docTerms.Reserve(len(doc.Terms))
 		for i, tf := range doc.Terms {
 			if tf.Term == "" {
 				return fmt.Errorf("%w: term[%d] must be non-empty", ErrInvalidInput, i)
@@ -428,12 +442,15 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 			if tf.TF == 0 {
 				return fmt.Errorf("%w: term %q must have tf >= 1", ErrInvalidInput, tf.Term)
 			}
-			prev := docTerms[tf.Term]
-			sum := uint64(prev) + uint64(tf.TF)
-			if sum > math.MaxUint32 {
-				return fmt.Errorf("%w: term frequency overflow for %q", ErrTooLarge, tf.Term)
+			if p, ok := b.docTerms.GetPtrString(tf.Term); ok {
+				sum := uint64(*p) + uint64(tf.TF)
+				if sum > math.MaxUint32 {
+					return fmt.Errorf("%w: term frequency overflow for %q", ErrTooLarge, tf.Term)
+				}
+				*p = uint32(sum)
+			} else {
+				b.docTerms.PutString(tf.Term, tf.TF)
 			}
-			docTerms[tf.Term] = uint32(sum)
 		}
 	}
 
@@ -483,10 +500,29 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 	})
 	b.totalTokens = newTotalTokens
 
-	for term, tf := range docTerms {
-		b.postings[term] = append(b.postings[term], builderPosting{
-			localOrd: localOrd,
-			tf:       tf,
+	if len(doc.Terms) > 0 {
+		b.docTerms.Iterate(func(term []byte, tf uint32) bool {
+			nodeIdx := int32(len(b.postingNodes))
+			b.postingNodes = append(b.postingNodes, postingNode{
+				localOrd: localOrd,
+				tf:       tf,
+				next:     -1,
+			})
+			if termID, ok := b.postings.Get(term); ok {
+				pt := &b.postingTerms[termID]
+				b.postingNodes[pt.tail].next = nodeIdx
+				pt.tail = nodeIdx
+				pt.count++
+			} else {
+				termID := uint32(len(b.postingTerms))
+				b.postingTerms = append(b.postingTerms, postingTerm{
+					head:  nodeIdx,
+					tail:  nodeIdx,
+					count: 1,
+				})
+				b.postings.Put(term, termID)
+			}
+			return true
 		})
 	}
 	return nil
@@ -933,7 +969,7 @@ func (b *Builder) buildSection2(maxBytes uint64) ([]byte, uint32, error) {
 }
 
 func (b *Builder) buildSection3(maxBytes uint64) ([]byte, uint32, error) {
-	nTerms := len(b.postings)
+	nTerms := b.postings.Len()
 	if nTerms == 0 {
 		return nil, 0, nil
 	}
@@ -941,16 +977,23 @@ func (b *Builder) buildSection3(maxBytes uint64) ([]byte, uint32, error) {
 		return nil, 0, fmt.Errorf("%w: term count exceeds uint32", ErrTooLarge)
 	}
 
-	terms := make([]string, 0, nTerms)
-	var termBytesLen uint64
-	for term := range b.postings {
-		terms = append(terms, term)
-		termBytesLen += uint64(len(term))
+	type termSortEntry struct {
+		term   []byte
+		termID uint32
 	}
+	terms := make([]termSortEntry, 0, nTerms)
+	var termBytesLen uint64
+	b.postings.Iterate(func(term []byte, termID uint32) bool {
+		terms = append(terms, termSortEntry{term: term, termID: termID})
+		termBytesLen += uint64(len(term))
+		return true
+	})
 	if termBytesLen > math.MaxUint32 {
 		return nil, 0, fmt.Errorf("%w: total term bytes %d exceeds uint32", ErrTooLarge, termBytesLen)
 	}
-	slices.Sort(terms)
+	slices.SortFunc(terms, func(a, c termSortEntry) int {
+		return bytes.Compare(a.term, c.term)
+	})
 
 	type encodedTerm struct {
 		termOff    uint32
@@ -968,17 +1011,20 @@ func (b *Builder) buildSection3(maxBytes uint64) ([]byte, uint32, error) {
 		termBlob = make([]byte, 0, int(termBytesLen))
 	}
 
-	for i, term := range terms {
-		pl := b.postings[term]
+	for i, te := range terms {
+		pt := b.postingTerms[te.termID]
 		tOff := uint32(len(termBlob))
-		termBlob = append(termBlob, term...)
+		termBlob = append(termBlob, te.term...)
 
 		pStart := uint64(len(postingsBlob))
 		var prev uint32
-		for j, p := range pl {
+		first := true
+		for idx := pt.head; idx >= 0; idx = b.postingNodes[idx].next {
+			p := b.postingNodes[idx]
 			var deltaOrd uint64
-			if j == 0 {
+			if first {
 				deltaOrd = uint64(p.localOrd)
+				first = false
 			} else {
 				deltaOrd = uint64(p.localOrd - prev - 1)
 			}
@@ -994,8 +1040,8 @@ func (b *Builder) buildSection3(maxBytes uint64) ([]byte, uint32, error) {
 		}
 		entries[i] = encodedTerm{
 			termOff:    tOff,
-			termLen:    uint32(len(term)),
-			df:         uint32(len(pl)),
+			termLen:    uint32(len(te.term)),
+			df:         pt.count,
 			postingOff: pStart,
 			postingLen: uint32(pLen),
 		}
@@ -1114,7 +1160,7 @@ func (b *Builder) buildSection4(maxBytes uint64) ([]byte, error) {
 }
 
 func (b *Builder) buildSection5(maxBytes uint64) ([]byte, uint32, error) {
-	nTerms := len(b.shadowedTermDF)
+	nTerms := b.shadowedTermDF.Len()
 	if nTerms == 0 {
 		return nil, 0, nil
 	}
@@ -1126,19 +1172,31 @@ func (b *Builder) buildSection5(maxBytes uint64) ([]byte, uint32, error) {
 		return nil, 0, fmt.Errorf("%w: shadowed term DF count exceeds uint32", ErrTooLarge)
 	}
 
-	terms := make([]string, 0, nTerms)
+	type shadowedEntry struct {
+		term []byte
+		df   uint32
+	}
+	terms := make([]shadowedEntry, 0, nTerms)
 	var termBytesLen uint64
-	for term, df := range b.shadowedTermDF {
+	var boundErr error
+	b.shadowedTermDF.Iterate(func(term []byte, df uint32) bool {
 		if uint64(df) > maxPossible {
-			return nil, 0, fmt.Errorf("%w: shadowed term DF %d for %q exceeds max bound %d", ErrInvalidInput, df, term, maxPossible)
+			boundErr = fmt.Errorf("%w: shadowed term DF %d for %q exceeds max bound %d", ErrInvalidInput, df, term, maxPossible)
+			return false
 		}
-		terms = append(terms, term)
+		terms = append(terms, shadowedEntry{term: term, df: df})
 		termBytesLen += uint64(len(term))
+		return true
+	})
+	if boundErr != nil {
+		return nil, 0, boundErr
 	}
 	if termBytesLen > math.MaxUint32 {
 		return nil, 0, fmt.Errorf("%w: shadowed term bytes %d exceeds uint32", ErrTooLarge, termBytesLen)
 	}
-	slices.Sort(terms)
+	slices.SortFunc(terms, func(a, c shadowedEntry) int {
+		return bytes.Compare(a.term, c.term)
+	})
 
 	total, ok := checkedMulAdd64(shadowedDFSubHeaderSize, uint64(nTerms), uint64(shadowedDFEntrySize))
 	if !ok {
@@ -1157,13 +1215,13 @@ func (b *Builder) buildSection5(maxBytes uint64) ([]byte, uint32, error) {
 	pos := int(shadowedDFSubHeaderSize)
 	blobPos := pos + nTerms*int(shadowedDFEntrySize)
 	var termOff uint32
-	for _, term := range terms {
-		tLen := uint32(len(term))
+	for _, te := range terms {
+		tLen := uint32(len(te.term))
 		binary.LittleEndian.PutUint32(buf[pos:pos+4], termOff)
 		binary.LittleEndian.PutUint32(buf[pos+4:pos+8], tLen)
-		binary.LittleEndian.PutUint32(buf[pos+8:pos+12], b.shadowedTermDF[term])
+		binary.LittleEndian.PutUint32(buf[pos+8:pos+12], te.df)
 		pos += int(shadowedDFEntrySize)
-		copy(buf[blobPos+int(termOff):blobPos+int(termOff)+int(tLen)], term)
+		copy(buf[blobPos+int(termOff):blobPos+int(termOff)+int(tLen)], te.term)
 		termOff += tLen
 	}
 	return buf, uint32(nTerms), nil

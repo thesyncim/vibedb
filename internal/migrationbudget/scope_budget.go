@@ -7,6 +7,57 @@ import (
 	"sync/atomic"
 )
 
+type scopeCount struct {
+	key   string
+	count int
+}
+
+type scopeCounter struct {
+	entries []scopeCount
+}
+
+func (c *scopeCounter) get(key string) int {
+	for i := range c.entries {
+		if c.entries[i].key == key {
+			return c.entries[i].count
+		}
+	}
+	return 0
+}
+
+func (c *scopeCounter) inc(key string) {
+	for i := range c.entries {
+		if c.entries[i].key == key {
+			c.entries[i].count++
+			return
+		}
+	}
+	c.entries = append(c.entries, scopeCount{key: key, count: 1})
+}
+
+func (c *scopeCounter) dec(key string) {
+	if key == "" {
+		return
+	}
+	for i := range c.entries {
+		if c.entries[i].key == key {
+			if c.entries[i].count <= 1 {
+				last := len(c.entries) - 1
+				c.entries[i] = c.entries[last]
+				c.entries[last] = scopeCount{}
+				c.entries = c.entries[:last]
+			} else {
+				c.entries[i].count--
+			}
+			return
+		}
+	}
+}
+
+func (c *scopeCounter) len() int {
+	return len(c.entries)
+}
+
 var (
 	// ErrClusterConcurrencyLimit indicates cluster-wide concurrent split or
 	// move slots are exhausted.
@@ -95,8 +146,8 @@ type ConcurrencyBudget struct {
 	peakSplits   int
 	peakMoves    int
 	peakTotal    int
-	tableSplits  map[string]int
-	nodeMoves    map[string]int
+	tableSplits  scopeCounter
+	nodeMoves    scopeCounter
 
 	acquiredSplits     uint64
 	acquiredMoves      uint64
@@ -114,8 +165,8 @@ func NewConcurrencyBudget(policy ConcurrencyPolicy) (*ConcurrencyBudget, error) 
 	return &ConcurrencyBudget{
 		policy:      policy,
 		wake:        make(chan struct{}),
-		tableSplits: make(map[string]int, policy.MaxClusterSplits),
-		nodeMoves:   make(map[string]int, policy.MaxClusterMoves*2),
+		tableSplits: scopeCounter{entries: make([]scopeCount, 0, min(policy.MaxClusterSplits, 16))},
+		nodeMoves:   scopeCounter{entries: make([]scopeCount, 0, min(policy.MaxClusterMoves*2, 32))},
 	}, nil
 }
 
@@ -149,18 +200,14 @@ func (lease *ScopeLease) Release() {
 		if budget.activeSplits > 0 {
 			budget.activeSplits--
 		}
-		if count := budget.tableSplits[lease.table]; count <= 1 {
-			delete(budget.tableSplits, lease.table)
-		} else {
-			budget.tableSplits[lease.table] = count - 1
-		}
+		budget.tableSplits.dec(lease.table)
 	case scopeLeaseMove:
 		if budget.activeMoves > 0 {
 			budget.activeMoves--
 		}
-		decrementNodeCounter(budget.nodeMoves, lease.sourceNode)
+		budget.nodeMoves.dec(lease.sourceNode)
 		if lease.targetNode != lease.sourceNode {
-			decrementNodeCounter(budget.nodeMoves, lease.targetNode)
+			budget.nodeMoves.dec(lease.targetNode)
 		}
 	}
 	if budget.waiters > 0 {
@@ -169,17 +216,6 @@ func (lease *ScopeLease) Release() {
 		budget.wake = make(chan struct{})
 	}
 	budget.mu.Unlock()
-}
-
-func decrementNodeCounter(counts map[string]int, node string) {
-	if node == "" {
-		return
-	}
-	if count := counts[node]; count <= 1 {
-		delete(counts, node)
-	} else {
-		counts[node] = count - 1
-	}
 }
 
 // TryAcquireSplit attempts to admit one concurrent split for table without
@@ -252,12 +288,12 @@ func (budget *ConcurrencyBudget) tryAcquireSplitLocked(table string) (*ScopeLeas
 		budget.rejectedClusterCap++
 		return nil, ErrClusterConcurrencyLimit
 	}
-	if budget.tableSplits[table] >= budget.policy.MaxPerTableSplits {
+	if budget.tableSplits.get(table) >= budget.policy.MaxPerTableSplits {
 		budget.rejectedTableCap++
 		return nil, ErrTableConcurrencyLimit
 	}
 	budget.activeSplits++
-	budget.tableSplits[table]++
+	budget.tableSplits.inc(table)
 	budget.acquiredSplits++
 	if budget.activeSplits > budget.peakSplits {
 		budget.peakSplits = budget.activeSplits
@@ -337,14 +373,14 @@ func (budget *ConcurrencyBudget) tryAcquireMoveLocked(sourceNode, targetNode str
 		budget.rejectedClusterCap++
 		return nil, ErrClusterConcurrencyLimit
 	}
-	if budget.nodeMoves[sourceNode] >= budget.policy.MaxPerNodeMoves ||
-		budget.nodeMoves[targetNode] >= budget.policy.MaxPerNodeMoves {
+	if budget.nodeMoves.get(sourceNode) >= budget.policy.MaxPerNodeMoves ||
+		budget.nodeMoves.get(targetNode) >= budget.policy.MaxPerNodeMoves {
 		budget.rejectedNodeCap++
 		return nil, ErrNodeConcurrencyLimit
 	}
 	budget.activeMoves++
-	budget.nodeMoves[sourceNode]++
-	budget.nodeMoves[targetNode]++
+	budget.nodeMoves.inc(sourceNode)
+	budget.nodeMoves.inc(targetNode)
 	budget.acquiredMoves++
 	if budget.activeMoves > budget.peakMoves {
 		budget.peakMoves = budget.activeMoves
@@ -390,8 +426,8 @@ func (budget *ConcurrencyBudget) Metrics() ConcurrencyMetrics {
 		PeakSplits:         budget.peakSplits,
 		PeakMoves:          budget.peakMoves,
 		PeakTotal:          budget.peakTotal,
-		ActiveTables:       len(budget.tableSplits),
-		ActiveNodes:        len(budget.nodeMoves),
+		ActiveTables:       budget.tableSplits.len(),
+		ActiveNodes:        budget.nodeMoves.len(),
 		AcquiredSplits:     budget.acquiredSplits,
 		AcquiredMoves:      budget.acquiredMoves,
 		RejectedClusterCap: budget.rejectedClusterCap,

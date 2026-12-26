@@ -6,7 +6,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
+
+type registrySnap struct {
+	index bytemap.Table[uint32]
+	exts  []*Extension
+}
 
 // Registry holds compile-time registered Extension descriptors.
 // Most callers use the package-level Register and DefaultRegistry, following
@@ -14,14 +21,13 @@ import (
 // Reads are wait-free via an immutable RCU snapshot published on Register.
 type Registry struct {
 	mu   sync.Mutex
-	snap atomic.Pointer[map[string]*Extension]
+	snap atomic.Pointer[registrySnap]
 }
 
 // NewRegistry returns an empty isolated Registry.
 func NewRegistry() *Registry {
 	r := &Registry{}
-	empty := make(map[string]*Extension)
-	r.snap.Store(&empty)
+	r.snap.Store(&registrySnap{})
 	return r
 }
 
@@ -135,32 +141,67 @@ func (r *Registry) Register(ext *Extension) error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	cur := r.loadMap()
-	if _, exists := cur[name]; exists {
+	cur := r.loadSnap()
+	if cur != nil && cur.index.HasString(name) {
 		return fmt.Errorf("duplicate extension %q", name)
 	}
-	next := make(map[string]*Extension, len(cur)+1)
-	for k, v := range cur {
-		next[k] = v
+	n := 0
+	if cur != nil {
+		n = len(cur.exts)
 	}
-	next[name] = &cp
-	r.snap.Store(&next)
+	next := &registrySnap{
+		exts: make([]*Extension, n+1),
+	}
+	next.index.Reserve(n + 1)
+	if cur != nil {
+		copy(next.exts, cur.exts)
+		for i, e := range cur.exts {
+			next.index.PutString(e.Name, uint32(i))
+		}
+	}
+	next.exts[n] = &cp
+	next.index.PutString(name, uint32(n))
+	r.snap.Store(next)
 	return nil
 }
 
-func (r *Registry) loadMap() map[string]*Extension {
-	if p := r.snap.Load(); p != nil {
-		return *p
-	}
-	return nil
+func (r *Registry) loadSnap() *registrySnap {
+	return r.snap.Load()
 }
 
 // Get looks up a registered extension by name (case-insensitive) without locks.
 func (r *Registry) Get(name string) (*Extension, bool) {
-	if r == nil {
+	if r == nil || len(name) == 0 {
 		return nil, false
 	}
-	return lookupNormalizedMap(r.loadMap(), name)
+	snap := r.loadSnap()
+	if snap == nil || len(snap.exts) == 0 {
+		return nil, false
+	}
+	if isLowerASCII(name) {
+		if idx, ok := snap.index.GetString(name); ok {
+			return snap.exts[idx], true
+		}
+		return nil, false
+	}
+	if len(name) <= 64 {
+		var buf [64]byte
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			buf[i] = c
+		}
+		if idx, ok := snap.index.Get(buf[:len(name)]); ok {
+			return snap.exts[idx], true
+		}
+		return nil, false
+	}
+	if idx, ok := snap.index.GetString(strings.ToLower(name)); ok {
+		return snap.exts[idx], true
+	}
+	return nil, false
 }
 
 // List returns all registered extensions sorted deterministically by Name.
@@ -168,11 +209,12 @@ func (r *Registry) List() []*Extension {
 	if r == nil {
 		return nil
 	}
-	m := r.loadMap()
-	out := make([]*Extension, 0, len(m))
-	for _, ext := range m {
-		out = append(out, ext)
+	snap := r.loadSnap()
+	if snap == nil || len(snap.exts) == 0 {
+		return nil
 	}
+	out := make([]*Extension, len(snap.exts))
+	copy(out, snap.exts)
 	slices.SortFunc(out, func(a, b *Extension) int {
 		return strings.Compare(a.Name, b.Name)
 	})
@@ -187,12 +229,19 @@ func (r *Registry) Clone() *Registry {
 	if r == nil {
 		return clone
 	}
-	cur := r.loadMap()
-	cp := make(map[string]*Extension, len(cur))
-	for k, v := range cur {
-		cp[k] = v
+	cur := r.loadSnap()
+	if cur == nil || len(cur.exts) == 0 {
+		return clone
 	}
-	clone.snap.Store(&cp)
+	cp := &registrySnap{
+		exts: make([]*Extension, len(cur.exts)),
+	}
+	copy(cp.exts, cur.exts)
+	cp.index.Reserve(len(cur.exts))
+	for i, e := range cur.exts {
+		cp.index.PutString(e.Name, uint32(i))
+	}
+	clone.snap.Store(cp)
 	return clone
 }
 

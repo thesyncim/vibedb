@@ -10,6 +10,7 @@ import (
 	"math"
 	"sort"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
@@ -108,7 +109,8 @@ type History struct {
 func (h *History) Validate() error {
 	ids := make(map[uint64]struct{}, len(h.Ops))
 	puts := make(map[[2]string]uint64)
-	sessions := make(map[string][]int)
+	var sessions keyIntLists
+	var keys bytemap.Set
 	for i := range h.Ops {
 		op := &h.Ops[i]
 		if _, dup := ids[op.ID]; dup {
@@ -134,12 +136,13 @@ func (h *History) Validate() error {
 			if op.HasTS && op.Outcome != OK {
 				return fmt.Errorf("histcheck: write %d reports a commit timestamp without OK", op.ID)
 			}
-			keys := make(map[string]struct{}, len(op.Writes))
+			keys.Reset()
+			keys.Reserve(len(op.Writes))
 			for _, m := range op.Writes {
-				if _, dup := keys[m.Key]; dup {
+				if keys.HasString(m.Key) {
 					return fmt.Errorf("histcheck: write %d mutates %q twice", op.ID, m.Key)
 				}
-				keys[m.Key] = struct{}{}
+				keys.AddString(m.Key)
 				if m.Delete {
 					if m.Value != "" {
 						return fmt.Errorf("histcheck: write %d deletes %q with a value", op.ID, m.Key)
@@ -169,12 +172,13 @@ func (h *History) Validate() error {
 			if op.Kind == KindStaleRead && (op.Staleness <= 0 || (op.Outcome == OK && !op.HasTS)) {
 				return fmt.Errorf("histcheck: stale read %d needs a positive bound and, when OK, T", op.ID)
 			}
-			keys := make(map[string]struct{}, len(op.Reads))
+			keys.Reset()
+			keys.Reserve(len(op.Reads))
 			for _, o := range op.Reads {
-				if _, dup := keys[o.Key]; dup {
+				if keys.HasString(o.Key) {
 					return fmt.Errorf("histcheck: read %d observes %q twice", op.ID, o.Key)
 				}
-				keys[o.Key] = struct{}{}
+				keys.AddString(o.Key)
 				if o.Absent == (o.Value != "") {
 					return fmt.Errorf("histcheck: read %d key %q must be either absent or a value", op.ID, o.Key)
 				}
@@ -185,10 +189,11 @@ func (h *History) Validate() error {
 		if op.Session != "" && op.Complete != Never {
 			// A session moves on after an op it never saw complete; that op
 			// stays open-ended and is exempt from the sequencing check.
-			sessions[op.Session] = append(sessions[op.Session], i)
+			sessions.add(op.Session, i)
 		}
 	}
-	for name, members := range sessions {
+	for sIdx, members := range sessions.lists {
+		name := sessions.keys[sIdx]
 		sort.Slice(members, func(a, b int) bool { return h.Ops[members[a]].Invoke < h.Ops[members[b]].Invoke })
 		for i := 1; i < len(members); i++ {
 			prev, cur := &h.Ops[members[i-1]], &h.Ops[members[i]]

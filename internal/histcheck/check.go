@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // Check names a property. Every violation carries exactly one.
@@ -146,6 +148,47 @@ func (h *History) Witness(v Violation) string {
 	return out.String()
 }
 
+type keyIntLists struct {
+	ids   bytemap.Table[uint32]
+	keys  []string
+	lists [][]int
+}
+
+func (k *keyIntLists) reserve(n int) {
+	if n <= 0 {
+		return
+	}
+	k.ids.Reserve(n)
+	if len(k.keys) == 0 && cap(k.keys) < n {
+		k.keys = make([]string, 0, n)
+	}
+	if len(k.lists) == 0 && cap(k.lists) < n {
+		k.lists = make([][]int, 0, n)
+	}
+}
+
+func (k *keyIntLists) add(key string, val int) {
+	if id, ok := k.ids.GetString(key); ok {
+		k.lists[id] = append(k.lists[id], val)
+		return
+	}
+	id := uint32(len(k.lists))
+	k.ids.PutString(key, id)
+	k.keys = append(k.keys, key)
+	k.lists = append(k.lists, []int{val})
+}
+
+func (k *keyIntLists) get(key string) []int {
+	if id, ok := k.ids.GetString(key); ok {
+		return k.lists[id]
+	}
+	return nil
+}
+
+func (k *keyIntLists) id(key string) (uint32, bool) {
+	return k.ids.GetString(key)
+}
+
 // index holds the per-history lookups shared by the checks.
 type index struct {
 	h *History
@@ -153,16 +196,16 @@ type index struct {
 	writer map[[2]string]int
 	// writesByKey lists write op indices that mutate a key and may have
 	// committed (OK or Unknown).
-	writesByKey map[string][]int
+	writesByKey keyIntLists
 	// deleters lists write op indices that delete a key and may have committed.
-	deleters map[string][]int
+	deleters keyIntLists
 }
 
 func committable(op *Op) bool { return op.Outcome == OK || op.Outcome == Unknown }
 
 func newIndex(h *History) *index {
-	ix := &index{h: h, writer: make(map[[2]string]int),
-		writesByKey: make(map[string][]int), deleters: make(map[string][]int)}
+	ix := &index{h: h, writer: make(map[[2]string]int)}
+	ix.writesByKey.reserve(min(len(h.Ops), 64))
 	for i := range h.Ops {
 		op := &h.Ops[i]
 		if op.Kind != KindWrite {
@@ -175,9 +218,9 @@ func newIndex(h *History) *index {
 			if !committable(op) {
 				continue
 			}
-			ix.writesByKey[m.Key] = append(ix.writesByKey[m.Key], i)
+			ix.writesByKey.add(m.Key, i)
 			if m.Delete {
-				ix.deleters[m.Key] = append(ix.deleters[m.Key], i)
+				ix.deleters.add(m.Key, i)
 			}
 		}
 	}
@@ -305,7 +348,7 @@ func checkFractured(ix *index) []Violation {
 				var stale []int
 				if o2.Absent {
 					allPrecede := true
-					for _, d := range ix.deleters[o2.Key] {
+					for _, d := range ix.deleters.get(o2.Key) {
 						if !ix.precedes(d, w) {
 							allPrecede = false
 							break
@@ -341,23 +384,25 @@ func checkFractured(ix *index) []Violation {
 	return out
 }
 
-// orderScopes names what two writes can share that makes their timestamp
-// order exact: a key, a group, a session, a gateway.
-func orderScopes(op *Op) []string {
-	scopes := make([]string, 0, len(op.Writes)+len(op.Groups)+2)
+// forEachOrderScope invokes fn with each scope key (key, group, session,
+// gateway) written into buf without allocating strings.
+func forEachOrderScope(op *Op, buf *[]byte, fn func(scope []byte)) {
 	for _, m := range op.Writes {
-		scopes = append(scopes, "key\x00"+m.Key)
+		*buf = append(append((*buf)[:0], "key\x00"...), m.Key...)
+		fn(*buf)
 	}
 	for _, g := range op.Groups {
-		scopes = append(scopes, "group\x00"+g)
+		*buf = append(append((*buf)[:0], "group\x00"...), g...)
+		fn(*buf)
 	}
 	if op.Session != "" {
-		scopes = append(scopes, "session\x00"+op.Session)
+		*buf = append(append((*buf)[:0], "session\x00"...), op.Session...)
+		fn(*buf)
 	}
 	if op.Gateway != "" {
-		scopes = append(scopes, "gateway\x00"+op.Gateway)
+		*buf = append(append((*buf)[:0], "gateway\x00"...), op.Gateway...)
+		fn(*buf)
 	}
-	return scopes
 }
 
 // checkTimestampOrder sweeps OK timestamped writes by invocation, keeping
@@ -382,19 +427,22 @@ func checkTimestampOrder(ix *index, maxSkew int64, strict bool) ([]Violation, []
 	var out []Violation
 	var observed []Note
 	var maxOp *Op
-	scoped := make(map[string]*Op)
+	var scoped bytemap.Table[int]
+	scoped.Reserve(len(writes))
+	var scopeBuf []byte
 	next := 0
 	for _, b := range byInvoke {
 		for next < len(byComplete) && byComplete[next].Complete < b.Invoke {
-			a := byComplete[next]
+			idx := next
+			a := byComplete[idx]
 			if maxOp == nil || maxOp.TS.Less(a.TS) {
 				maxOp = a
 			}
-			for _, scope := range orderScopes(a) {
-				if m := scoped[scope]; m == nil || m.TS.Less(a.TS) {
-					scoped[scope] = a
+			forEachOrderScope(a, &scopeBuf, func(scope []byte) {
+				if mIdx, ok := scoped.Get(scope); !ok || byComplete[mIdx].TS.Less(a.TS) {
+					scoped.Put(scope, idx)
 				}
-			}
+			})
 			next++
 		}
 		if maxOp == nil || maxOp.TS.Less(b.TS) {
@@ -402,11 +450,14 @@ func checkTimestampOrder(ix *index, maxSkew int64, strict bool) ([]Violation, []
 		}
 		var shared *Op
 		var sharedScope string
-		for _, scope := range orderScopes(b) {
-			if a := scoped[scope]; a != nil && b.TS.LessEq(a.TS) && (shared == nil || shared.TS.Less(a.TS)) {
-				shared, sharedScope = a, scope
+		forEachOrderScope(b, &scopeBuf, func(scope []byte) {
+			if aIdx, ok := scoped.Get(scope); ok {
+				a := byComplete[aIdx]
+				if b.TS.LessEq(a.TS) && (shared == nil || shared.TS.Less(a.TS)) {
+					shared, sharedScope = a, string(scope)
+				}
 			}
-		}
+		})
 		switch {
 		case shared != nil:
 			kind, name, _ := strings.Cut(sharedScope, "\x00")
@@ -463,20 +514,29 @@ func (ix *index) exposes(a, b *Op) uint64 {
 // contract) every OK snapshot or stale read must report T at least the T of
 // every earlier OK read and the commit timestamp of every earlier OK write.
 func checkSessions(h *History) []Violation {
-	sessions := make(map[string][]*Op)
+	type sessionOps struct {
+		name string
+		ops  []*Op
+	}
+	var sessIdx bytemap.Table[uint32]
+	sessIdx.Reserve(min(len(h.Ops), 16))
+	var sessions []sessionOps
 	for i := range h.Ops {
 		if op := &h.Ops[i]; op.Session != "" {
-			sessions[op.Session] = append(sessions[op.Session], op)
+			if id, ok := sessIdx.GetString(op.Session); ok {
+				sessions[id].ops = append(sessions[id].ops, op)
+			} else {
+				id = uint32(len(sessions))
+				sessIdx.PutString(op.Session, id)
+				sessions = append(sessions, sessionOps{name: op.Session, ops: []*Op{op}})
+			}
 		}
 	}
-	names := make([]string, 0, len(sessions))
-	for name := range sessions {
-		names = append(names, name)
-	}
-	sort.Strings(names)
+	sort.Slice(sessions, func(a, b int) bool { return sessions[a].name < sessions[b].name })
 	var out []Violation
-	for _, name := range names {
-		ops := sessions[name]
+	for _, s := range sessions {
+		name := s.name
+		ops := s.ops
 		sort.Slice(ops, func(a, b int) bool { return ops[a].Invoke < ops[b].Invoke })
 		var lastRead, lastWrite *Op
 		for _, op := range ops {

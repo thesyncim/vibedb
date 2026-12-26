@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
@@ -61,7 +62,8 @@ type TxnHistory struct {
 func CheckSerializable(h *TxnHistory) (Result, error) {
 	byID := make(map[uint64]int, len(h.Txns))
 	writer := make(map[[2]string]int)
-	versions := make(map[string][]int)
+	var versions keyIntLists
+	versions.reserve(len(h.Txns))
 	for i := range h.Txns {
 		tx := &h.Txns[i]
 		if _, dup := byID[tx.ID]; dup {
@@ -85,29 +87,26 @@ func CheckSerializable(h *TxnHistory) (Result, error) {
 				if tx.TS.IsEmpty() {
 					return Result{}, fmt.Errorf("histcheck: committed txn %d wrote without a commit timestamp", tx.ID)
 				}
-				versions[m.Key] = append(versions[m.Key], i)
+				versions.add(m.Key, i)
 			}
 		}
 	}
-	keys := make([]string, 0, len(versions))
+	keys := make([]string, len(versions.keys))
+	copy(keys, versions.keys)
 	pos := make(map[[2]int]int)
-	for k, vs := range versions {
+	for i, k := range versions.keys {
+		vs := versions.lists[i]
 		slices.SortFunc(vs, func(a, b int) int { return h.Txns[a].TS.Compare(h.Txns[b].TS) })
 		for j := 1; j < len(vs); j++ {
 			if h.Txns[vs[j-1]].TS.Equal(h.Txns[vs[j]].TS) {
 				return Result{}, fmt.Errorf("histcheck: txns %d and %d write %q at one timestamp", h.Txns[vs[j-1]].ID, h.Txns[vs[j]].ID, k)
 			}
 		}
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	keyID := make(map[string]int, len(keys))
-	for i, k := range keys {
-		keyID[k] = i
-		for j, w := range versions[k] {
+		for j, w := range vs {
 			pos[[2]int{i, w}] = j + 1
 		}
 	}
+	slices.Sort(keys)
 
 	var r Result
 	edges := make([][]int, len(h.Txns))
@@ -116,7 +115,7 @@ func CheckSerializable(h *TxnHistory) (Result, error) {
 			edges[from] = append(edges[from], to)
 		}
 	}
-	for _, vs := range versions {
+	for _, vs := range versions.lists {
 		for j := 1; j < len(vs); j++ {
 			add(vs[j-1], vs[j])
 		}
@@ -124,7 +123,7 @@ func CheckSerializable(h *TxnHistory) (Result, error) {
 	// observe adds the edges of reader seeing key at version p (0 is the
 	// initial state).
 	observe := func(reader int, key string, p int) {
-		vs := versions[key]
+		vs := versions.get(key)
 		if p > 0 {
 			add(vs[p-1], reader)
 		}
@@ -136,7 +135,7 @@ func CheckSerializable(h *TxnHistory) (Result, error) {
 	absent := func(reader int, key string) {
 		p := 0
 		rts := h.Txns[reader].ReadTS
-		for j, w := range versions[key] {
+		for j, w := range versions.get(key) {
 			for _, m := range h.Txns[w].Writes {
 				if m.Key != key || !m.Delete {
 					continue
@@ -171,8 +170,10 @@ func CheckSerializable(h *TxnHistory) (Result, error) {
 				Ops:     []uint64{h.Txns[w].ID, h.Txns[reader].ID}})
 			return
 		}
-		observe(reader, o.Key, pos[[2]int{keyID[o.Key], w}])
+		kid, _ := versions.id(o.Key)
+		observe(reader, o.Key, pos[[2]int{int(kid), w}])
 	}
+	var seen bytemap.Set
 	for i := range h.Txns {
 		tx := &h.Txns[i]
 		if tx.Outcome != OK {
@@ -182,12 +183,15 @@ func CheckSerializable(h *TxnHistory) (Result, error) {
 			see(i, o)
 		}
 		for _, sc := range tx.Scans {
-			seen := make(map[string]bool, len(sc.Observed))
+			seen.Reset()
+			if len(sc.Observed) > 0 {
+				seen.Reserve(len(sc.Observed))
+			}
 			for _, o := range sc.Observed {
 				if o.Absent || !strings.HasPrefix(o.Key, sc.Prefix) {
 					return Result{}, fmt.Errorf("histcheck: txn %d scan of %q returned %q", tx.ID, sc.Prefix, o.Key)
 				}
-				seen[o.Key] = true
+				seen.AddString(o.Key)
 				see(i, o)
 			}
 			lo, _ := slices.BinarySearch(keys, sc.Prefix)
@@ -195,7 +199,7 @@ func CheckSerializable(h *TxnHistory) (Result, error) {
 				if !strings.HasPrefix(k, sc.Prefix) {
 					break
 				}
-				if !seen[k] {
+				if !seen.HasString(k) {
 					absent(i, k)
 				}
 			}
