@@ -483,7 +483,7 @@ func (s *NodeStore) publishDescriptorCatalogReferenceLocked(candidate descriptor
 		return ErrInvalid
 	}
 	if err := s.proveNamespace(); err != nil {
-		s.poisonLocked(err)
+		s.poisonWithStateLock(err)
 		return err
 	}
 	metadata, ok := s.engine.Metadata(nodeDescriptorGroup)
@@ -502,17 +502,19 @@ func (s *NodeStore) publishDescriptorCatalogReferenceLocked(candidate descriptor
 	copy(waveID[:], digest[:16])
 	if err := s.engine.PersistWave(seglog.Wave{ID: waveID, Batches: s.waveBatches[:1]}); err != nil {
 		if fatal := s.engine.FatalError(); fatal != nil {
-			s.poisonLocked(fatal)
+			s.poisonWithStateLock(fatal)
 			return errors.Join(ErrPersistenceUnknown, err, fatal)
 		}
 		return err
 	}
-	s.cacheValid = false
 	if err := s.proveNamespace(); err != nil {
-		s.poisonLocked(err)
+		s.poisonWithStateLock(err)
 		return errors.Join(ErrPersistenceUnknown, err)
 	}
+	s.stateMu.Lock()
+	s.cacheValid = false
 	s.publishCoordinatesLocked(nodeDescriptorGroup, nil, nil)
+	s.stateMu.Unlock()
 	return nil
 }
 

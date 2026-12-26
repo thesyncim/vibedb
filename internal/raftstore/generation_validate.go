@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 
@@ -156,13 +155,15 @@ func streamFreshGenerationRecords(
 	var retainedCount uint64
 	var retainedBytes uint64
 	var recovered generationSeal
+	scan := recoveryScanner{decode: newRecordDecodeWorkspace(*header)}
+	defer scan.clear()
+	prefix := scan.prefix[:]
 	for sequence := uint64(1); sequence <= current.recordSequence; sequence++ {
-		prefix := make([]byte, recordPrefixBytes)
 		if _, err := file.ReadAt(prefix, offset); err != nil {
 			return generationSeal{}, fmt.Errorf("%w: read candidate record %d prefix: %v",
 				ErrCorrupt, sequence, err)
 		}
-		envelope, err := inspectRecordPrefix(prefix, *header, options)
+		envelope, err := inspectRecordPrefixWithWorkspace(prefix, *header, options, &scan.decode)
 		if err != nil {
 			return generationSeal{}, fmt.Errorf("candidate record %d: %w", sequence, err)
 		}
@@ -171,13 +172,11 @@ func streamFreshGenerationRecords(
 			return generationSeal{}, fmt.Errorf("%w: candidate record %d exceeds current",
 				ErrCorrupt, sequence)
 		}
-		data := make([]byte, envelope.total)
-		n, readErr := file.ReadAt(data, offset)
-		if readErr != nil && !errors.Is(readErr, io.EOF) || n != len(data) {
+		if err := scan.readBody(file, offset, envelope.total); err != nil {
 			return generationSeal{}, fmt.Errorf("%w: read candidate record %d: %v",
-				ErrCorrupt, sequence, readErr)
+				ErrCorrupt, sequence, err)
 		}
-		record, err := unmarshalRecord(data, *header, options)
+		record, err := unmarshalInspectedRecord(scan.data, envelope, *header, &scan.decode)
 		if err != nil {
 			return generationSeal{}, fmt.Errorf("candidate record %d: %w", sequence, err)
 		}

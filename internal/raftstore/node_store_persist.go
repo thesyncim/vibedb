@@ -611,14 +611,7 @@ func (s *NodeStore) persistWaveLocked(ready []NodeReady, sequenced bool, superse
 		persistErr = s.engine.PersistWave(wave)
 	}
 	if persistErr != nil {
-		if fatal := s.engine.FatalError(); fatal != nil {
-			s.poisonWithStateLock(fatal)
-			return errors.Join(ErrPersistenceUnknown, persistErr, fatal)
-		}
-		if errors.Is(persistErr, seglog.ErrBackpressure) {
-			return errors.Join(ErrDurabilityBackpressure, persistErr)
-		}
-		return s.rejectedWave("persist ready wave", wave, persistErr)
+		return s.classifyPersistWaveError("persist ready wave", wave, persistErr)
 	}
 	if err := s.proveNamespace(); err != nil {
 		s.poisonWithStateLock(err)

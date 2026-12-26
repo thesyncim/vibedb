@@ -243,7 +243,7 @@ func createFamilyManifest(
 	}
 	stageBase := base + ".stage"
 	if err := reclaimFamilyManifestStage(
-		root, parentPath, directoryInfo, stageBase, options,
+		root, directoryInfo, stageBase, options,
 	); err != nil {
 		return nil, err
 	}
@@ -358,7 +358,6 @@ func createFamilyManifest(
 
 func reclaimFamilyManifestStage(
 	root *os.Root,
-	parentPath string,
 	directoryInfo os.FileInfo,
 	base string,
 	options normalizedOptions,
@@ -411,7 +410,6 @@ func reclaimFamilyManifestStage(
 	if err := options.ops.syncDirectory(root); err != nil {
 		return persistenceError("reclaim WAL family manifest stage", true, err)
 	}
-	_ = parentPath
 	return nil
 }
 
