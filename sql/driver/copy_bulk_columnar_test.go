@@ -457,3 +457,115 @@ func TestWideColumnarCopyNoSkipHighCardMultiBlockAndSeal(t *testing.T) {
 		t.Fatalf("expected 0 committed rows in logs_dup after failed COPY, got %d", got)
 	}
 }
+
+func TestWideColumnarCopySealThenInsertAndReopen(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "seal_insert.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	execSQL := func(s *Session, q string) {
+		t.Helper()
+		st, err := s.Prepare(ctx, q)
+		if err != nil {
+			t.Fatalf("prepare %q: %v", q, err)
+		}
+		defer st.Close()
+		if _, err := st.Exec(ctx, nil); err != nil {
+			t.Fatalf("exec %q: %v", q, err)
+		}
+	}
+	queryCount := func(s *Session, q string) int64 {
+		t.Helper()
+		st, err := s.Prepare(ctx, q)
+		if err != nil {
+			t.Fatalf("prepare %q: %v", q, err)
+		}
+		defer st.Close()
+		cur, err := st.Query(ctx, nil)
+		if err != nil {
+			t.Fatalf("query %q: %v", q, err)
+		}
+		defer cur.Close()
+		if !cur.Next() {
+			t.Fatalf("expected row from %q", q)
+		}
+		n, ok := cur.Cell(0).Int64()
+		if !ok {
+			t.Fatalf("expected int64 from %q", q)
+		}
+		return n
+	}
+
+	execSQL(sess, `CREATE TABLE logs (
+		id BIGINT PRIMARY KEY,
+		ts BIGINT NOT NULL,
+		service TEXT NOT NULL,
+		body TEXT NOT NULL
+	) USING columnar PARTITION BY RANGE (ts) WITH (cluster_by = 'service,ts', partition_interval = '3600000', retention = '7d', skip_columns = 'body')`)
+
+	const baseTS int64 = 1_767_225_600_000
+	const n = 5000
+	if err := sess.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	bw, ok, err := sess.BeginCopyBulk(ctx, "logs", []string{"id", "ts", "service", "body"})
+	if err != nil || !ok || bw == nil {
+		t.Fatalf("BeginCopyBulk: ok=%v err=%v", ok, err)
+	}
+	ids := make([]int64, n)
+	tss := make([]int64, n)
+	svcs := make([]string, n)
+	bodies := make([]string, n)
+	for i := range n {
+		ids[i] = int64(i + 1)
+		tss[i] = baseTS + int64(i)*100
+		svcs[i] = "svc-a"
+		bodies[i] = "ok"
+	}
+	nulls, nc := copyTestNulls(n, func(int) bool { return false })
+	if err := bw.WriteBatch([]CopyColumnBatch{
+		{Kind: CopyColumnInt64, Ints: ids, Nulls: nulls, NullCount: nc},
+		{Kind: CopyColumnInt64, Ints: tss, Nulls: nulls, NullCount: nc},
+		copyTestBytesCol(svcs, func(int) bool { return false }),
+		copyTestBytesCol(bodies, func(int) bool { return false }),
+	}, n); err != nil {
+		t.Fatalf("WriteBatch: %v", err)
+	}
+	bw.Close()
+	if err := sess.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	sess.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen DB so child partition tables start with freeLoaded == false.
+	db2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	sess2, err := db2.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess2.Close()
+
+	// SEAL -> INSERT -> SELECT must succeed with zero "reclaimer already holds" errors!
+	execSQL(sess2, `ALTER TABLE logs SEAL`)
+	execSQL(sess2, `INSERT INTO logs (id, ts, service, body) VALUES (99999, 1767225600500, 'svc-z', 'after_seal_needle')`)
+	if got := queryCount(sess2, `SELECT COUNT(*) FROM logs`); got != n+1 {
+		t.Fatalf("COUNT(*) after SEAL+INSERT = %d, want %d", got, n+1)
+	}
+	if got := queryCount(sess2, `SELECT COUNT(*) FROM logs WHERE body LIKE '%after_seal_needle%'`); got != 1 {
+		t.Fatalf("needle COUNT(*) after SEAL+INSERT = %d, want 1", got)
+	}
+}

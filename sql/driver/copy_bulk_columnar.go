@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -416,6 +419,26 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 // streaming COPY loads stay bounded in RAM.
 const widePendingFlushBytes = 64 << 20
 
+const maxWideCopyWorkers = 8
+
+type widePrepJob struct {
+	pb            *widePartitionBuf
+	blkIdx        int
+	wb            columnbatch.WideBatch
+	keys          [][]byte
+	keySpans      []wideKeySpan
+	keyArena      []byte
+	blockBase     uint64
+	clusterByCols []int
+	skipTextCols  []int
+}
+
+type widePrepResult struct {
+	blkIdx   int
+	prepared durable.PreparedWideBlock
+	err      error
+}
+
 type widePartitionBuf struct {
 	tableName           string
 	table               *table
@@ -436,6 +459,12 @@ type widePartitionBuf struct {
 	wideNeedDupChk      bool
 	wideBuilder         storeio.ColumnarWideLeafBuilder
 	pendingConflictKeys [][]byte
+
+	// Pipelined async PrepareColumnarWideBlock tracking (guarded by w.resMu).
+	nextBlkIdx int
+	inFlight   int
+	readyPrep  []widePrepResult
+	prepErr    error
 }
 
 type wideKeySpan struct {
@@ -471,6 +500,20 @@ type wideColumnarCopyWriter struct {
 	numBuf     [64]byte
 	discarded  bool
 	flushed    bool
+
+	// Bounded per-COPY worker pool for pipelined PrepareColumnarWideBlock.
+	// Strictly stopped and wg.Wait()'d in flushAllLocked and discard().
+	poolWorkers int
+	jobCh       chan *widePrepJob
+	poolWG      sync.WaitGroup
+	poolStarted bool
+	poolClosed  bool
+
+	resMu     sync.Mutex
+	resCond   *sync.Cond
+	freeJobs  []*widePrepJob
+	firstErr  error
+	totFlight int
 }
 
 func (s *Session) beginWideColumnarCopyLocked(
@@ -630,7 +673,9 @@ func (s *Session) beginWideColumnarCopyLocked(
 		skipTextCols:   skipTextCols,
 		firstBatch:     true,
 		buffers:        make(map[string]*widePartitionBuf),
+		poolWorkers:    min(max(runtime.GOMAXPROCS(0), 1), maxWideCopyWorkers),
 	}
+	ww.resCond = sync.NewCond(&ww.resMu)
 	state.copyWide = ww
 	return ww, true, nil
 }
@@ -815,6 +860,358 @@ func (pb *widePartitionBuf) checkAndRecordKey(kStart, kEnd uint32) error {
 	return nil
 }
 
+func (w *wideColumnarCopyWriter) ensurePoolStarted() {
+	if w.poolStarted || w.poolClosed {
+		return
+	}
+	n := w.poolWorkers
+	if n < 1 {
+		n = 1
+	}
+	w.jobCh = make(chan *widePrepJob, n*2)
+	w.poolStarted = true
+	for range n {
+		w.poolWG.Add(1)
+		go func() {
+			defer w.poolWG.Done()
+			var bldr storeio.ColumnarWideLeafBuilder
+			for job := range w.jobCh {
+				bldr.Reset()
+				prepared, err := durable.PrepareColumnarWideBlock(
+					job.keys, &job.wb, job.clusterByCols, job.skipTextCols, job.blockBase, &bldr,
+				)
+				pb := job.pb
+				blkIdx := job.blkIdx
+				// Clear job buffers before recycling so stale slices are never retained.
+				job.wb.Reset()
+				job.keys = job.keys[:0]
+				job.keySpans = job.keySpans[:0]
+				job.keyArena = job.keyArena[:0]
+				job.pb = nil
+
+				w.resMu.Lock()
+				pb.readyPrep = append(pb.readyPrep, widePrepResult{
+					blkIdx:   blkIdx,
+					prepared: prepared,
+					err:      err,
+				})
+				if err != nil {
+					if pb.prepErr == nil {
+						pb.prepErr = err
+					}
+					if w.firstErr == nil {
+						w.firstErr = err
+					}
+				}
+				pb.inFlight--
+				w.totFlight--
+				w.freeJobs = append(w.freeJobs, job)
+				w.resCond.Broadcast()
+				w.resMu.Unlock()
+			}
+		}()
+	}
+}
+
+func (w *wideColumnarCopyWriter) stopPool() {
+	if !w.poolStarted || w.poolClosed {
+		return
+	}
+	w.poolClosed = true
+	close(w.jobCh)
+	w.poolWG.Wait()
+	w.resMu.Lock()
+	w.freeJobs = nil
+	w.resMu.Unlock()
+}
+
+func (w *wideColumnarCopyWriter) borrowJob(pb *widePartitionBuf) *widePrepJob {
+	w.resMu.Lock()
+	var job *widePrepJob
+	if n := len(w.freeJobs); n > 0 {
+		job = w.freeJobs[n-1]
+		w.freeJobs[n-1] = nil
+		w.freeJobs = w.freeJobs[:n-1]
+	}
+	w.resMu.Unlock()
+	if job == nil {
+		job = &widePrepJob{}
+		job.wb.ResetSchema(w.specs...)
+	}
+	// Swap pb's populated batch/keys into job and give pb fresh/recycled buffers.
+	job.pb = pb
+	job.blkIdx = pb.nextBlkIdx
+	pb.nextBlkIdx++
+	job.wb, pb.wb = pb.wb, job.wb
+	job.keys, pb.keys = pb.keys, job.keys
+	job.keySpans, pb.keySpans = pb.keySpans, job.keySpans
+	job.keyArena, pb.keyArena = pb.keyArena, job.keyArena
+	// Build key slices referencing job's finalized keyArena.
+	n := len(job.keySpans)
+	if cap(job.keys) < n {
+		job.keys = make([][]byte, n)
+	} else {
+		job.keys = job.keys[:n]
+	}
+	for i, sp := range job.keySpans {
+		job.keys[i] = job.keyArena[sp.start:sp.end:sp.end]
+	}
+	job.blockBase = uint64(1) + pb.rowsFlushed
+	job.clusterByCols = w.clusterByCols
+	job.skipTextCols = w.skipTextCols
+	pb.rowsFlushed += uint64(job.wb.Rows)
+	return job
+}
+
+func (w *wideColumnarCopyWriter) enqueuePrep(job *widePrepJob) error {
+	w.ensurePoolStarted()
+	w.resMu.Lock()
+	err := w.firstErr
+	if err == nil {
+		job.pb.inFlight++
+		w.totFlight++
+	}
+	w.resMu.Unlock()
+	if err != nil {
+		// Return buffers without dispatching.
+		job.wb.Reset()
+		job.keys = job.keys[:0]
+		job.keySpans = job.keySpans[:0]
+		job.keyArena = job.keyArena[:0]
+		job.pb = nil
+		w.resMu.Lock()
+		w.freeJobs = append(w.freeJobs, job)
+		w.resMu.Unlock()
+		return err
+	}
+	w.jobCh <- job
+	return nil
+}
+
+func (w *wideColumnarCopyWriter) drainPartitionReadyLocked(pb *widePartitionBuf) error {
+	w.resMu.Lock()
+	if pb.prepErr != nil {
+		err := pb.prepErr
+		w.resMu.Unlock()
+		return err
+	}
+	if len(pb.readyPrep) == 0 {
+		w.resMu.Unlock()
+		return nil
+	}
+	ready := pb.readyPrep
+	pb.readyPrep = nil
+	w.resMu.Unlock()
+
+	if len(ready) > 1 {
+		slices.SortFunc(ready, func(a, b widePrepResult) int {
+			if a.blkIdx < b.blkIdx {
+				return -1
+			}
+			if a.blkIdx > b.blkIdx {
+				return 1
+			}
+			return 0
+		})
+	}
+	for i := range ready {
+		if ready[i].err != nil {
+			return ready[i].err
+		}
+		pb.pendingBlocks = append(pb.pendingBlocks, ready[i].prepared)
+		pb.pendingBytes += ready[i].prepared.ApproxBytes()
+	}
+	return nil
+}
+
+func (w *wideColumnarCopyWriter) waitPartitionPrep(pb *widePartitionBuf) error {
+	w.resMu.Lock()
+	for pb.inFlight > 0 {
+		w.resCond.Wait()
+	}
+	err := pb.prepErr
+	w.resMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return w.drainPartitionReadyLocked(pb)
+}
+
+func (w *wideColumnarCopyWriter) waitAllPrep() error {
+	w.resMu.Lock()
+	for w.totFlight > 0 {
+		w.resCond.Wait()
+	}
+	err := w.firstErr
+	w.resMu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, name := range w.bufOrder {
+		pb := w.buffers[name]
+		if derr := w.drainPartitionReadyLocked(pb); derr != nil {
+			return derr
+		}
+	}
+	return nil
+}
+
+func (w *wideColumnarCopyWriter) appendColRunToWide(dstCol *columnbatch.Column, cb *CopyColumnBatch, typ columnbatch.ColType, specName string, start, end int) error {
+	if cb == nil {
+		for r := start; r < end; r++ {
+			dstCol.AppendWideNull()
+		}
+		return nil
+	}
+	hasNulls := cb.NullCount > 0
+	switch typ {
+	case columnbatch.TypeInt64:
+		ints := cb.Ints
+		if !hasNulls {
+			for r := start; r < end; r++ {
+				dstCol.AppendWideInt64(ints[r])
+			}
+		} else {
+			for r := start; r < end; r++ {
+				if cb.IsNull(r) {
+					dstCol.AppendWideNull()
+				} else {
+					dstCol.AppendWideInt64(ints[r])
+				}
+			}
+		}
+	case columnbatch.TypeFloat64:
+		if cb.Kind == CopyColumnInt64 {
+			ints := cb.Ints
+			for r := start; r < end; r++ {
+				if hasNulls && cb.IsNull(r) {
+					dstCol.AppendWideNull()
+					continue
+				}
+				f := float64(ints[r])
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					return fmt.Errorf("vibedb: non-finite float in column %q", specName)
+				}
+				dstCol.AppendWideFloat64(f)
+			}
+		} else {
+			floats := cb.Floats
+			if !hasNulls {
+				for r := start; r < end; r++ {
+					f := floats[r]
+					if math.IsNaN(f) || math.IsInf(f, 0) {
+						return fmt.Errorf("vibedb: non-finite float in column %q", specName)
+					}
+					dstCol.AppendWideFloat64(f)
+				}
+			} else {
+				for r := start; r < end; r++ {
+					if cb.IsNull(r) {
+						dstCol.AppendWideNull()
+						continue
+					}
+					f := floats[r]
+					if math.IsNaN(f) || math.IsInf(f, 0) {
+						return fmt.Errorf("vibedb: non-finite float in column %q", specName)
+					}
+					dstCol.AppendWideFloat64(f)
+				}
+			}
+		}
+	case columnbatch.TypeBool:
+		bools := cb.Bools
+		if !hasNulls {
+			for r := start; r < end; r++ {
+				dstCol.AppendWideBool(bools[r])
+			}
+		} else {
+			for r := start; r < end; r++ {
+				if cb.IsNull(r) {
+					dstCol.AppendWideNull()
+				} else {
+					dstCol.AppendWideBool(bools[r])
+				}
+			}
+		}
+	case columnbatch.TypeBytes:
+		data := cb.Data
+		offs := cb.Offsets
+		if !hasNulls {
+			for r := start; r < end; r++ {
+				raw := data[offs[r]:offs[r+1]]
+				if len(raw) > columnbatch.MaxCellLen {
+					return fmt.Errorf("vibedb: columnar column %q value of %d bytes exceeds the %d-byte cell limit: %w",
+						specName, len(raw), columnbatch.MaxCellLen, durable.ErrDocumentTooLarge)
+				}
+				if !utf8.Valid(raw) {
+					return fmt.Errorf("vibedb: invalid UTF-8 in column %q", specName)
+				}
+				dstCol.AppendWideBytes(raw)
+			}
+		} else {
+			for r := start; r < end; r++ {
+				if cb.IsNull(r) {
+					dstCol.AppendWideNull()
+					continue
+				}
+				raw := data[offs[r]:offs[r+1]]
+				if len(raw) > columnbatch.MaxCellLen {
+					return fmt.Errorf("vibedb: columnar column %q value of %d bytes exceeds the %d-byte cell limit: %w",
+						specName, len(raw), columnbatch.MaxCellLen, durable.ErrDocumentTooLarge)
+				}
+				if !utf8.Valid(raw) {
+					return fmt.Errorf("vibedb: invalid UTF-8 in column %q", specName)
+				}
+				dstCol.AppendWideBytes(raw)
+			}
+		}
+	}
+	return nil
+}
+
+func (w *wideColumnarCopyWriter) appendRunToPartitionLocked(pb *widePartitionBuf, cols []CopyColumnBatch, start, end int) error {
+	for start < end {
+		space := storeio.ColumnarWideLeafMaxRows - pb.wb.Rows
+		chunkEnd := min(end, start+space)
+
+		// 1. Encode PKs and check/record ordering + uniqueness in a tight loop.
+		for r := start; r < chunkEnd; r++ {
+			kStart, kEnd, err := w.encodePK(pb, cols, r)
+			if err != nil {
+				return err
+			}
+			if err := pb.checkAndRecordKey(kStart, kEnd); err != nil {
+				return err
+			}
+		}
+
+		// 2. Column-major append (type switch + null branch hoisted outside row loop!).
+		for pi := range w.specs {
+			inIdx := w.inputForPhys[pi]
+			var cb *CopyColumnBatch
+			if inIdx >= 0 {
+				cb = &cols[inIdx]
+			}
+			if err := w.appendColRunToWide(&pb.wb.Cols[pi], cb, w.colTypes[pi], w.specs[pi].Name, start, chunkEnd); err != nil {
+				return err
+			}
+		}
+
+		n := chunkEnd - start
+		pb.wb.Rows += n
+		w.rowsTotal += int64(n)
+		start = chunkEnd
+
+		// 3. Flush full 65,536-row partition buffer (pipelined async on empty partitions!).
+		if pb.wb.Rows == storeio.ColumnarWideLeafMaxRows {
+			if err := w.dispatchOrFlushPartitionLocked(pb); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (w *wideColumnarCopyWriter) writeBatch(cols []CopyColumnBatch, rows int) error {
 	if w.discarded || w.flushed || rows == 0 {
 		return nil
@@ -845,101 +1242,213 @@ func (w *wideColumnarCopyWriter) writeBatch(cols []CopyColumnBatch, rows int) er
 		}
 	}
 
+	if err := contextCheckpoint(w.ctx); err != nil {
+		return err
+	}
+
 	w.db.mu.Lock()
 	defer w.db.mu.Unlock()
 
+	if !w.isPartitioned {
+		pb, err := w.getOrCreateBufLocked(w.parentName)
+		if err != nil {
+			return err
+		}
+		return w.appendRunToPartitionLocked(pb, cols, 0, rows)
+	}
+
+	// Fast path for numeric range-partitioned batches (e.g. chronological logs):
+	// check whether the entire batch falls in a single partition bucket before
+	// falling back to per-row routing.
+	if w.partKeyType == columnbatch.TypeInt64 && w.pm != nil && w.pm.IntervalNS > 0 {
+		pkCB := &cols[w.inputForPhys[w.partKeyPhysIdx]]
+		k0 := pkCB.Ints[0]
+		if bStart, bEnd, ok := alignedBucket(k0, w.pm.IntervalNS); ok {
+			same := true
+			for r := 1; r < rows; r++ {
+				kv := pkCB.Ints[r]
+				if kv < bStart || kv >= bEnd {
+					same = false
+					break
+				}
+			}
+			if same {
+				childName, _, found := findPartitionForKey(w.pm, k0, "", true)
+				if !found {
+					if err := w.db.ensureAutoPartitionChildrenLocked(w.ctx, w.parentName, w.parentTable, []int64{bStart}); err != nil {
+						return err
+					}
+					childName = autoChildTableName(w.parentName, bStart)
+				}
+				pb, err := w.getOrCreateBufLocked(childName)
+				if err != nil {
+					return err
+				}
+				return w.appendRunToPartitionLocked(pb, cols, 0, rows)
+			}
+		}
+	}
+
+	// General partitioned path: group contiguous runs targeting the same partition
+	// so appends still run column-major.
+	var (
+		runStart  int
+		runTarget string
+	)
 	for r := 0; r < rows; r++ {
 		if (r & 1023) == 0 {
 			if err := contextCheckpoint(w.ctx); err != nil {
 				return err
 			}
 		}
-		targetName := w.parentName
-		if w.isPartitioned {
-			kNum, kStr, isNum, err := w.resolvePartitionKey(cols, r)
+		kNum, kStr, isNum, err := w.resolvePartitionKey(cols, r)
+		if err != nil {
+			return err
+		}
+		childName, _, found := findPartitionForKey(w.pm, kNum, kStr, isNum)
+		if !found {
+			if w.pm.IntervalNS <= 0 || !isNum {
+				return fmt.Errorf("vibedb: no partition of relation %q found for row key %q", w.parentName, kStr)
+			}
+			bStart, _, ok := alignedBucket(kNum, w.pm.IntervalNS)
+			if !ok {
+				return fmt.Errorf("vibedb: partition bucket overflow for key %d", kNum)
+			}
+			if err := w.db.ensureAutoPartitionChildrenLocked(w.ctx, w.parentName, w.parentTable, []int64{bStart}); err != nil {
+				return err
+			}
+			childName = autoChildTableName(w.parentName, bStart)
+		}
+		if r == 0 {
+			runStart = 0
+			runTarget = childName
+			continue
+		}
+		if childName != runTarget {
+			pb, err := w.getOrCreateBufLocked(runTarget)
 			if err != nil {
 				return err
 			}
-			childName, _, found := findPartitionForKey(w.pm, kNum, kStr, isNum)
-			if !found {
-				if w.pm.IntervalNS <= 0 || !isNum {
-					return fmt.Errorf("vibedb: no partition of relation %q found for row key %q", w.parentName, kStr)
-				}
-				bStart, _, ok := alignedBucket(kNum, w.pm.IntervalNS)
-				if !ok {
-					return fmt.Errorf("vibedb: partition bucket overflow for key %d", kNum)
-				}
-				if err := w.db.ensureAutoPartitionChildrenLocked(w.ctx, w.parentName, w.parentTable, []int64{bStart}); err != nil {
-					return err
-				}
-				childName = autoChildTableName(w.parentName, bStart)
+			if err := w.appendRunToPartitionLocked(pb, cols, runStart, r); err != nil {
+				return err
 			}
-			targetName = childName
+			runStart = r
+			runTarget = childName
 		}
+	}
+	pb, err := w.getOrCreateBufLocked(runTarget)
+	if err != nil {
+		return err
+	}
+	return w.appendRunToPartitionLocked(pb, cols, runStart, rows)
+}
 
-		pb, err := w.getOrCreateBufLocked(targetName)
-		if err != nil {
+func (w *wideColumnarCopyWriter) dispatchOrFlushPartitionLocked(pb *widePartitionBuf) error {
+	// Non-empty existing partitions (or tables needing legacy re-seal) use the
+	// synchronous path directly.
+	if pb.hadExisting || pb.needsSeal {
+		return w.flushPartitionLocked(pb, false)
+	}
+	tbl := w.db.tables[pb.tableName]
+	if tbl == nil {
+		return fmt.Errorf("%w: %q", ErrTableNotFound, pb.tableName)
+	}
+	if tbl.collection == nil {
+		if _, err := w.db.materializeLocked(pb.tableName, nil); err != nil {
 			return err
 		}
-		kStart, kEnd, err := w.encodePK(pb, cols, r)
-		if err != nil {
+		tbl = w.db.tables[pb.tableName]
+		pb.table = tbl
+	}
+	// If there were already-flushed blocks on disk or cross-block duplicate
+	// checking is active, wait for prior async blocks for this partition and
+	// validate duplicates before dispatching the next block.
+	if pb.flushedToDisk {
+		if err := w.checkExistingPKDup(tbl, pb); err != nil {
 			return err
 		}
-		if err := pb.checkAndRecordKey(kStart, kEnd); err != nil {
+	}
+	if pb.wideNeedDupChk {
+		if err := w.waitPartitionPrep(pb); err != nil {
 			return err
 		}
-
-		// Append typed column values directly into WideBatch (ZERO JSON!).
-		for pi := range w.specs {
-			inIdx := w.inputForPhys[pi]
-			dstCol := &pb.wb.Cols[pi]
-			if inIdx < 0 {
-				dstCol.AppendWideNull()
-				continue
-			}
-			cb := &cols[inIdx]
-			if cb.NullCount > 0 && cb.IsNull(r) {
-				dstCol.AppendWideNull()
-				continue
-			}
-			switch w.colTypes[pi] {
-			case columnbatch.TypeInt64:
-				dstCol.AppendWideInt64(cb.Ints[r])
-			case columnbatch.TypeFloat64:
-				var f float64
-				if cb.Kind == CopyColumnInt64 {
-					f = float64(cb.Ints[r])
-				} else {
-					f = cb.Floats[r]
-				}
-				if math.IsNaN(f) || math.IsInf(f, 0) {
-					return fmt.Errorf("vibedb: non-finite float in column %q", w.specs[pi].Name)
-				}
-				dstCol.AppendWideFloat64(f)
-			case columnbatch.TypeBool:
-				dstCol.AppendWideBool(cb.Bools[r])
-			case columnbatch.TypeBytes:
-				raw := cb.BytesAt(r)
-				if len(raw) > columnbatch.MaxCellLen {
-					return fmt.Errorf("vibedb: columnar column %q value of %d bytes exceeds the %d-byte cell limit: %w",
-						w.specs[pi].Name, len(raw), columnbatch.MaxCellLen, durable.ErrDocumentTooLarge)
-				}
-				if !utf8.Valid(raw) {
-					return fmt.Errorf("vibedb: invalid UTF-8 in column %q", w.specs[pi].Name)
-				}
-				dstCol.AppendWideBytes(raw)
-			}
-		}
-		pb.wb.Rows++
-		w.rowsTotal++
-
-		// Flush full 65,536-row partition buffer directly as a wide VCSB block!
-		if pb.wb.Rows == storeio.ColumnarWideLeafMaxRows {
-			if err := w.flushPartitionLocked(pb, false); err != nil {
+		if len(pb.pendingBlocks) > 0 {
+			if err := w.checkPendingBlocksPKDup(pb); err != nil {
 				return err
 			}
 		}
 	}
+	// Drain any already-completed blocks to track pendingBytes accurately.
+	if err := w.drainPartitionReadyLocked(pb); err != nil {
+		return err
+	}
+	// Capture conflict keys in exact dispatch order before swapping pb's keyArena.
+	if !tbl.conflicts.recordWriteIfNoActive() {
+		for _, sp := range pb.keySpans {
+			pb.pendingConflictKeys = append(pb.pendingConflictKeys, bytes.Clone(pb.keyArena[sp.start:sp.end]))
+		}
+	}
+
+	// Swap populated WideBatch + keyArena into a pooled job and dispatch to the
+	// bounded worker pool so CSV parsing continues concurrently!
+	keepPrev := pb.strictlyAsc
+	var savedPrev []byte
+	if keepPrev {
+		savedPrev = append(savedPrev, pb.prevKey...)
+	}
+	job := w.borrowJob(pb)
+	pb.flushCount++
+	pb.resetBatch()
+	if keepPrev {
+		pb.prevKey = append(pb.prevKey[:0], savedPrev...)
+	}
+	if err := w.enqueuePrep(job); err != nil {
+		return err
+	}
+
+	// Keep per-partition buffered encoded blocks bounded under 64 MiB.
+	if pb.pendingBytes >= widePendingFlushBytes {
+		if err := w.waitPartitionPrep(pb); err != nil {
+			return err
+		}
+		if err := w.commitPartitionPendingLocked(pb); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *wideColumnarCopyWriter) commitPartitionPendingLocked(pb *widePartitionBuf) error {
+	if len(pb.pendingBlocks) == 0 {
+		return nil
+	}
+	tbl := w.db.tables[pb.tableName]
+	if tbl == nil {
+		return fmt.Errorf("%w: %q", ErrTableNotFound, pb.tableName)
+	}
+	if tbl.collection == nil {
+		if _, err := w.db.materializeLocked(pb.tableName, nil); err != nil {
+			return err
+		}
+		tbl = w.db.tables[pb.tableName]
+		pb.table = tbl
+	}
+	var err error
+	if pb.flushedToDisk {
+		err = tbl.collection.AppendColumnarWideBlocks(pb.pendingBlocks)
+	} else {
+		err = tbl.collection.PutColumnarWideBlocks(pb.pendingBlocks)
+	}
+	if err != nil {
+		return err
+	}
+	if !tbl.conflicts.recordWriteIfNoActive() && len(pb.pendingConflictKeys) > 0 {
+		tbl.conflicts.recordBinary(rawBinaryKeys(pb.pendingConflictKeys))
+	}
+	pb.pendingConflictKeys = nil
+	pb.pendingBlocks = nil
+	pb.pendingBytes = 0
+	pb.flushedToDisk = true
 	return nil
 }
 
@@ -1362,9 +1871,10 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 		return nil
 	}
 	w.db = db
-	// Preflight duplicate checks across all buffered partitions against disk
-	// and pending in-memory blocks before publishing any final buffer so errors
-	// fail closed cleanly.
+
+	// 1. Wait for any in-flight async PrepareColumnarWideBlock jobs for
+	// partitions that need cross-block duplicate checking, then preflight
+	// duplicate checks across all buffered partitions before publishing anything.
 	for _, name := range w.bufOrder {
 		pb := w.buffers[name]
 		if pb.wb.Rows == 0 {
@@ -1378,18 +1888,153 @@ func (w *wideColumnarCopyWriter) flushAllLocked(db *database) error {
 				}
 			}
 		}
-		if pb.wideNeedDupChk && len(pb.pendingBlocks) > 0 {
-			if err := w.checkPendingBlocksPKDup(pb); err != nil {
+		if pb.wideNeedDupChk {
+			if err := w.waitPartitionPrep(pb); err != nil {
 				return err
+			}
+			if len(pb.pendingBlocks) > 0 {
+				if err := w.checkPendingBlocksPKDup(pb); err != nil {
+					return err
+				}
 			}
 		}
 	}
+
+	// 2. Materialize any unmaterialized partition durable.Tables under db.mu
+	// and dispatch all empty-partition tail buffers concurrently to the bounded
+	// worker pool for parallel clusterSort + EncodeWideStripe + VTT1 prep!
+	var legacyBufs []*widePartitionBuf
 	for _, name := range w.bufOrder {
 		pb := w.buffers[name]
+		tbl := db.tables[pb.tableName]
+		if tbl == nil {
+			return fmt.Errorf("%w: %q", ErrTableNotFound, pb.tableName)
+		}
+		if (pb.wb.Rows > 0 || len(pb.pendingBlocks) > 0 || pb.inFlight > 0 || len(pb.readyPrep) > 0) && tbl.collection == nil {
+			if _, err := db.materializeLocked(pb.tableName, nil); err != nil {
+				return err
+			}
+			tbl = db.tables[pb.tableName]
+			pb.table = tbl
+		}
+		if pb.wb.Rows == 0 {
+			continue
+		}
+		if !pb.hadExisting && !pb.needsSeal {
+			if !tbl.conflicts.recordWriteIfNoActive() {
+				for _, sp := range pb.keySpans {
+					pb.pendingConflictKeys = append(pb.pendingConflictKeys, bytes.Clone(pb.keyArena[sp.start:sp.end]))
+				}
+			}
+			job := w.borrowJob(pb)
+			pb.flushCount++
+			pb.resetBatch()
+			if err := w.enqueuePrep(job); err != nil {
+				return err
+			}
+		} else {
+			legacyBufs = append(legacyBufs, pb)
+		}
+	}
+
+	// 3. Handle any legacy (non-empty existing) partitions synchronously.
+	for _, pb := range legacyBufs {
 		if err := w.flushPartitionLocked(pb, true); err != nil {
 			return err
 		}
 	}
+
+	// 4. Wait for ALL async PrepareColumnarWideBlock jobs to complete and gather
+	// every partition's pre-encoded blocks in deterministic block order.
+	if err := w.waitAllPrep(); err != nil {
+		return err
+	}
+
+	// 5. Commit & fsync all ready independent .vjc partitions in parallel!
+	// Catalog and conflict recording stay strictly serialized under db.mu.
+	type wideCommitTask struct {
+		pb         *widePartitionBuf
+		tbl        *table
+		appendMode bool
+		blocks     []durable.PreparedWideBlock
+		err        error
+	}
+	var tasks []wideCommitTask
+	for _, name := range w.bufOrder {
+		pb := w.buffers[name]
+		if len(pb.pendingBlocks) == 0 {
+			continue
+		}
+		tbl := db.tables[pb.tableName]
+		if tbl == nil || tbl.collection == nil {
+			return fmt.Errorf("%w: %q", ErrTableNotFound, pb.tableName)
+		}
+		tasks = append(tasks, wideCommitTask{
+			pb:         pb,
+			tbl:        tbl,
+			appendMode: pb.flushedToDisk,
+			blocks:     pb.pendingBlocks,
+		})
+	}
+
+	if len(tasks) == 1 {
+		tk := &tasks[0]
+		if tk.appendMode {
+			tk.err = tk.tbl.collection.AppendColumnarWideBlocks(tk.blocks)
+		} else {
+			tk.err = tk.tbl.collection.PutColumnarWideBlocks(tk.blocks)
+		}
+	} else if len(tasks) > 1 {
+		nWorkers := min(w.poolWorkers, len(tasks))
+		if nWorkers < 1 {
+			nWorkers = 1
+		}
+		taskCh := make(chan int, len(tasks))
+		for i := range tasks {
+			taskCh <- i
+		}
+		close(taskCh)
+		var wg sync.WaitGroup
+		for range nWorkers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range taskCh {
+					tk := &tasks[idx]
+					if tk.appendMode {
+						tk.err = tk.tbl.collection.AppendColumnarWideBlocks(tk.blocks)
+					} else {
+						tk.err = tk.tbl.collection.PutColumnarWideBlocks(tk.blocks)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	// Check errors and finalize conflict tracking serially under db.mu.
+	var firstCommitErr error
+	for i := range tasks {
+		tk := &tasks[i]
+		if tk.err != nil {
+			if firstCommitErr == nil {
+				firstCommitErr = tk.err
+			}
+			continue
+		}
+		pb := tk.pb
+		if !tk.tbl.conflicts.recordWriteIfNoActive() && len(pb.pendingConflictKeys) > 0 {
+			tk.tbl.conflicts.recordBinary(rawBinaryKeys(pb.pendingConflictKeys))
+		}
+		pb.pendingConflictKeys = nil
+		pb.pendingBlocks = nil
+		pb.pendingBytes = 0
+		pb.flushedToDisk = true
+	}
+	if firstCommitErr != nil {
+		return firstCommitErr
+	}
+
 	w.flushed = true
 	w.discard()
 	return nil
@@ -1400,12 +2045,14 @@ func (w *wideColumnarCopyWriter) discard() {
 		return
 	}
 	w.discarded = true
+	w.stopPool()
 	for _, pb := range w.buffers {
 		pb.resetBatch()
 		pb.seenKeys = nil
 		pb.pendingBlocks = nil
 		pb.pendingBytes = 0
 		pb.pendingConflictKeys = nil
+		pb.readyPrep = nil
 		pb.wideBuilder.Reset()
 	}
 	w.buffers = nil
