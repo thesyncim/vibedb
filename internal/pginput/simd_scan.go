@@ -1,6 +1,10 @@
 package pginput
 
-import "math/bits"
+import (
+	"math/bits"
+
+	"github.com/thesyncim/vibedb/internal/fastconv"
+)
 
 const (
 	swarOnes  uint64 = 0x0101010101010101
@@ -13,10 +17,12 @@ func swarHasByte(w, pattern uint64) uint64 {
 }
 
 func loadU32LE(s string, i int) uint32 {
+	_ = s[i+3]
 	return uint32(s[i]) | uint32(s[i+1])<<8 | uint32(s[i+2])<<16 | uint32(s[i+3])<<24
 }
 
 func loadU64LE(s string, i int) uint64 {
+	_ = s[i+7]
 	return uint64(s[i]) | uint64(s[i+1])<<8 | uint64(s[i+2])<<16 | uint64(s[i+3])<<24 |
 		uint64(s[i+4])<<32 | uint64(s[i+5])<<40 | uint64(s[i+6])<<48 | uint64(s[i+7])<<56
 }
@@ -28,35 +34,13 @@ func swarDigitMask(w uint64) uint64 {
 	return (lo + 0x5050505050505050) &^ (lo + 0x4646464646464646) &^ w & swarHighs
 }
 
-// swarAllDigits8 reports whether all 8 bytes of w are ASCII digits '0'..'9'.
-// Exact for all byte values 0..255 because &^ w forces bit 7 to 0 for any byte >= 0x80.
-func swarAllDigits8(w uint64) bool {
-	d := ((w + 0x5050505050505050) &^ (w + 0x4646464646464646)) &^ w
-	return d&swarHighs == swarHighs
-}
-
-// swarParse8Digits parses 8 little-endian ASCII digits into [0, 99999999].
-func swarParse8Digits(w uint64) (uint64, bool) {
-	if !swarAllDigits8(w) {
-		return 0, false
-	}
-	v := w - 0x3030303030303030
-	v = (v*10 + (v >> 8)) & 0x00ff00ff00ff00ff
-	v = (v*100 + (v >> 16)) & 0x0000ffff0000ffff
-	v = (v*10000 + (v >> 32)) & 0x00000000ffffffff
-	return v, true
-}
-
-// swarParse4Digits parses 4 little-endian ASCII digits into [0, 9999].
+// swarAllDigits8 and swarParse{4,8}Digits delegate to fastconv's shorter
+// carry-free SWAR formulas so both packages share one verified implementation.
+func swarAllDigits8(w uint64) bool             { return fastconv.SWARIs8Digits(w) }
+func swarParse8Digits(w uint64) (uint64, bool) { return fastconv.SWARParse8DigitsLE(w) }
 func swarParse4Digits(w uint32) (int, bool) {
-	d := ((w + 0x50505050) &^ (w + 0x46464646)) &^ w
-	if d&0x80808080 != 0x80808080 {
-		return -1, false
-	}
-	v := w - 0x30303030
-	v = (v*10 + (v >> 8)) & 0x00ff00ff
-	v = (v*100 + (v >> 16)) & 0x0000ffff
-	return int(v), true
+	v, ok := fastconv.SWARParse4DigitsLE(w)
+	return int(v), ok
 }
 
 // swarHexValidMask has bit 7 set in every byte lane that is an ASCII hex digit.

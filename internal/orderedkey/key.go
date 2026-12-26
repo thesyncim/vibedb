@@ -361,6 +361,24 @@ func appendNumber[S ~[]byte | ~string](dst []byte, number S, direction Direction
 	}
 
 	pairCount := (last-first)/2 + 1
+	start := len(dst)
+	if adjusted.compact && adjusted.value > 0 && adjusted.value <= 0xff {
+		// Common compact positive-exponent fast path (all int64 magnitudes and
+		// values in [1, 10^255]): single capacity check and direct stores.
+		total := 5 + pairCount
+		if cap(dst)-start < total {
+			dst = slices.Grow(dst, total)
+		}
+		out := dst[start : start+total]
+		_ = out[total-1]
+		out[0] = tagNumber ^ dirMask
+		out[1] = sign ^ dirMask
+		out[2] = (expHeaderZero + 1) ^ xorMask
+		out[3] = byte(adjusted.value) ^ xorMask
+		writeNumberMantissa(out[4:], number, intStart, integerDigits, first, last, xorMask)
+		out[4+pairCount] = xorMask
+		return dst[:start+total], true
+	}
 	if adjusted.compact {
 		// Pre-grow once for the entire compact component: tag(1)+sign(1)+exp(<=9)+pairs+term(1).
 		dst = slices.Grow(dst, 12+pairCount)
@@ -370,12 +388,18 @@ func appendNumber[S ~[]byte | ~string](dst []byte, number S, direction Direction
 
 	// Forward magnitude: pairs 00..99 mapped to 1..100 (0x01..0x64) + 0x00.
 	// Negative magnitude / descending direction compose into a single xorMask.
-	start := len(dst)
+	start = len(dst)
 	if cap(dst)-start < pairCount+1 {
 		dst = slices.Grow(dst, pairCount+1)
 	}
 	out := dst[start : start+pairCount+1]
 	_ = out[pairCount]
+	writeNumberMantissa(out, number, intStart, integerDigits, first, last, xorMask)
+	out[pairCount] = xorMask
+	return dst[:start+pairCount+1], true
+}
+
+func writeNumberMantissa[S ~[]byte | ~string](out []byte, number S, intStart, integerDigits, first, last int, xorMask byte) {
 	switch {
 	case last < integerDigits:
 		writeBase100Pairs(out, number[intStart+first:intStart+last+1], xorMask)
@@ -397,8 +421,6 @@ func appendNumber[S ~[]byte | ~string](dst []byte, number S, direction Direction
 		}
 		writeBase100Pairs(out[k:], fracPart, xorMask)
 	}
-	out[pairCount] = xorMask
-	return dst[:start+pairCount+1], true
 }
 
 func writeBase100Pairs[S ~[]byte | ~string](out []byte, digits S, xorMask byte) {
@@ -1195,47 +1217,79 @@ func appendJSONStringContent(
 		// SWAR 8-byte bulk scan + fused emit for clean printable ASCII runs
 		// (0x20 <= b <= 0x7f, b != '"', b != '\\').
 		runStart := i
-		if emit && cap(dst)-len(dst) >= end-i {
-			pos := len(dst)
-			for ; i+8 <= end; i += 8 {
-				w := binary.LittleEndian.Uint64(raw[i : i+8])
-				xq := w ^ 0x2222222222222222
-				xb := w ^ 0x5c5c5c5c5c5c5c5c
-				bad := ((w - 0x2020202020202020) | w |
-					((xq - 0x0101010101010101) &^ xq) |
-					((xb - 0x0101010101010101) &^ xb)) & 0x8080808080808080
-				if bad != 0 {
-					tz := bits.TrailingZeros64(bad) >> 3
-					if tz > 0 {
-						out := dst[pos : pos+tz]
-						dst = dst[:pos+tz]
-						for k := 0; k < tz; k++ {
-							out[k] = raw[i+k] ^ mask
+		if emit {
+			if cap(dst)-len(dst) >= end-i {
+				pos := len(dst)
+				outBuf := dst[pos : pos+(end-i)]
+				k := 0
+				for ; i+8 <= end; i += 8 {
+					w := binary.LittleEndian.Uint64(raw[i : i+8])
+					xq := w ^ 0x2222222222222222
+					xb := w ^ 0x5c5c5c5c5c5c5c5c
+					bad := ((w - 0x2020202020202020) | w |
+						((xq - 0x0101010101010101) &^ xq) |
+						((xb - 0x0101010101010101) &^ xb)) & 0x8080808080808080
+					if bad != 0 {
+						tz := bits.TrailingZeros64(bad) >> 3
+						for t := 0; t < tz; t++ {
+							outBuf[k+t] = raw[i+t] ^ mask
 						}
-						pos += tz
+						k += tz
 						i += tz
+						goto swarEmitDone
 					}
-					encodedBytes += i - runStart
-					goto swarDone
+					binary.LittleEndian.PutUint64(outBuf[k:k+8], w^mask64)
+					k += 8
 				}
-				dst = dst[:pos+8]
-				binary.LittleEndian.PutUint64(dst[pos:pos+8], w^mask64)
-				pos += 8
-			}
-			for i < end {
-				b := raw[i]
-				if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
+				for i < end {
+					b := raw[i]
+					if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
+						break
+					}
+					outBuf[k] = b ^ mask
+					k++
+					i++
+				}
+			swarEmitDone:
+				dst = dst[:pos+k]
+				encodedBytes += k
+				if i == end {
 					break
 				}
-				dst = dst[:pos+1]
-				dst[pos] = b ^ mask
-				pos++
-				i++
-			}
-			encodedBytes += i - runStart
-		swarDone:
-			if i == end {
-				break
+			} else {
+				for ; i+8 <= end; i += 8 {
+					w := binary.LittleEndian.Uint64(raw[i : i+8])
+					xq := w ^ 0x2222222222222222
+					xb := w ^ 0x5c5c5c5c5c5c5c5c
+					bad := ((w - 0x2020202020202020) | w |
+						((xq - 0x0101010101010101) &^ xq) |
+						((xb - 0x0101010101010101) &^ xb)) & 0x8080808080808080
+					if bad != 0 {
+						i += bits.TrailingZeros64(bad) >> 3
+						goto scanEmitDone
+					}
+				}
+				for i < end {
+					b := raw[i]
+					if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' {
+						break
+					}
+					i++
+				}
+			scanEmitDone:
+				if i > runStart {
+					encodedBytes += i - runStart
+					if mask == 0 {
+						dst = append(dst, raw[runStart:i]...)
+					} else {
+						pos := len(dst)
+						dst = append(dst, raw[runStart:i]...)
+						invert(dst[pos:])
+					}
+					if i == end {
+						break
+					}
+				}
 			}
 		} else {
 			for ; i+8 <= end; i += 8 {
@@ -1247,7 +1301,7 @@ func appendJSONStringContent(
 					((xb - 0x0101010101010101) &^ xb)) & 0x8080808080808080
 				if bad != 0 {
 					i += bits.TrailingZeros64(bad) >> 3
-					goto scanDone
+					goto scanOnlyDone
 				}
 			}
 			for i < end {
@@ -1257,22 +1311,10 @@ func appendJSONStringContent(
 				}
 				i++
 			}
-		scanDone:
-			if i > runStart {
-				runLen := i - runStart
-				encodedBytes += runLen
-				if emit {
-					if mask == 0 {
-						dst = append(dst, raw[runStart:i]...)
-					} else {
-						pos := len(dst)
-						dst = append(dst, raw[runStart:i]...)
-						invert(dst[pos:])
-					}
-				}
-				if i == end {
-					break
-				}
+		scanOnlyDone:
+			encodedBytes += i - runStart
+			if i == end {
+				break
 			}
 		}
 

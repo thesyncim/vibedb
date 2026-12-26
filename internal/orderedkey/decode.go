@@ -5,8 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"slices"
-	"strconv"
 	"unicode/utf8"
+
+	"github.com/thesyncim/vibedb/internal/fastconv"
 )
 
 // Decoding and level-wise component access.
@@ -431,7 +432,7 @@ func decodeNumber(dst, key []byte, i int, mask byte) ([]byte, int, error) {
 		dst = append(dst, '0', '.')
 		dst = appendDecodedPairs(dst, pairs, valMask, n)
 		dst = append(dst, 'e')
-		dst = strconv.AppendInt(dst, adjusted, 10)
+		dst = fastconv.AppendInt64(dst, adjusted)
 	}
 	return dst, end, nil
 }

@@ -130,6 +130,13 @@ const hexPairTable = "" +
 	"c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf" +
 	"e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
 
+var hexPairU16 = func() (t [256]uint16) {
+	for i := range 256 {
+		t[i] = uint16(lowerHex[i>>4]) | uint16(lowerHex[i&0x0f])<<8
+	}
+	return t
+}()
+
 // AppendByteaHex decodes PostgreSQL bytea text input, hex (\x pairs, with
 // whitespace allowed between pairs) or escape format (\\ and \ooo octal
 // escapes, every other byte literal), and appends the canonical output form:
@@ -138,24 +145,58 @@ func AppendByteaHex(dst []byte, s string) ([]byte, error) {
 	dst = append(dst, '\\', 'x')
 	if len(s) >= 2 && s[0] == '\\' && s[1] == 'x' {
 		body := s[2:]
-		if len(body)&1 == 0 && allHexASCII(body) {
+		if len(body)&1 == 0 {
 			pos := len(dst)
 			if cap(dst)-pos < len(body) {
 				dst = slices.Grow(dst, len(body))
 			}
-			dst = dst[:pos+len(body)]
-			out := dst[pos:]
+			out := dst[pos : pos+len(body)]
 			i := 0
-			for len(body)-i >= 8 {
+			ok := true
+			for len(body)-i >= 32 {
+				w0 := loadU64LE(body, i)
+				w1 := loadU64LE(body, i+8)
+				w2 := loadU64LE(body, i+16)
+				w3 := loadU64LE(body, i+24)
+				m := swarHexValidMask(w0) & swarHexValidMask(w1) & swarHexValidMask(w2) & swarHexValidMask(w3)
+				if m&swarHighs != swarHighs {
+					ok = false
+					break
+				}
 				// For valid ASCII hex, bit 5 is already set on '0'..'9' and
 				// setting it folds 'A'..'F' to 'a'..'f'.
-				binary.LittleEndian.PutUint64(out[i:], loadU64LE(body, i)|0x2020202020202020)
-				i += 8
+				const fold = 0x2020202020202020
+				ow := out[i : i+32 : i+32]
+				binary.LittleEndian.PutUint64(ow[0:8], w0|fold)
+				binary.LittleEndian.PutUint64(ow[8:16], w1|fold)
+				binary.LittleEndian.PutUint64(ow[16:24], w2|fold)
+				binary.LittleEndian.PutUint64(ow[24:32], w3|fold)
+				i += 32
 			}
-			for ; i < len(body); i++ {
-				out[i] = body[i] | 0x20
+			if ok {
+				for len(body)-i >= 8 {
+					w := loadU64LE(body, i)
+					if swarHexValidMask(w)&swarHighs != swarHighs {
+						ok = false
+						break
+					}
+					binary.LittleEndian.PutUint64(out[i:], w|0x2020202020202020)
+					i += 8
+				}
 			}
-			return dst, nil
+			if ok {
+				for ; i < len(body); i++ {
+					if hexValue[body[i]] == 0 {
+						ok = false
+						break
+					}
+					out[i] = body[i] | 0x20
+				}
+			}
+			if ok {
+				return dst[:pos+len(body)], nil
+			}
+			dst = dst[:pos]
 		}
 		for i := 0; i < len(body); {
 			c := body[i]
@@ -179,23 +220,43 @@ func AppendByteaHex(dst []byte, s string) ([]byte, error) {
 		}
 		return dst, nil
 	}
+	pos := len(dst)
+	if len(s) > (cap(dst)-pos)/2 {
+		grow := 4096
+		if len(s) < 2048 {
+			grow = len(s) * 2
+		}
+		dst = slices.Grow(dst, grow)
+	}
+	out := dst[:cap(dst)]
 	for i := 0; i < len(s); {
+		if pos+2 > len(out) {
+			rem := len(s) - i
+			grow := 4096
+			if rem < 2048 {
+				grow = rem * 2
+			}
+			dst = slices.Grow(out[:pos], grow)
+			out = dst[:cap(dst)]
+		}
 		b := s[i]
 		if b == '\\' {
 			switch {
 			case i+1 < len(s) && s[i+1] == '\\':
+				b = '\\'
 				i += 2
 			case i+3 < len(s) && s[i+1] >= '0' && s[i+1] <= '3' &&
 				s[i+2] >= '0' && s[i+2] <= '7' && s[i+3] >= '0' && s[i+3] <= '7':
 				b = (s[i+1]-'0')<<6 | (s[i+2]-'0')<<3 | (s[i+3] - '0')
 				i += 4
 			default:
-				return dst, ErrByteaSyntax
+				return out[:pos], ErrByteaSyntax
 			}
 		} else {
 			i++
 		}
-		dst = append(dst, lowerHex[b>>4], lowerHex[b&0x0f])
+		binary.LittleEndian.PutUint16(out[pos:], hexPairU16[b])
+		pos += 2
 	}
-	return dst, nil
+	return out[:pos], nil
 }

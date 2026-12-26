@@ -3,8 +3,8 @@ package bytemap
 import "github.com/thesyncim/vibedb/internal/memlife"
 
 // Set is a pointer-free []byte hash set backed by Table[struct{}].
-// Each entry descriptor is 16 bytes (hash uint64, off uint32, len uint32) with
-// zero value padding and zero Go pointers scanned by the GC.
+// Each entry descriptor is 8 bytes (off uint32, len uint32) with zero value
+// padding and zero Go pointers scanned by the GC.
 // Not safe for concurrent use.
 type Set struct {
 	tbl Table[struct{}]
@@ -14,7 +14,7 @@ type Set struct {
 func NewSet(hint int) *Set {
 	s := &Set{}
 	if hint > 0 {
-		s.tbl.init(groupsForHint(hint), hint*16)
+		s.tbl.init(groupsForHint(hint), arenaCapForHint(hint))
 	}
 	return s
 }
@@ -24,7 +24,7 @@ func NewSet(hint int) *Set {
 func NewSetWithBackend(hint int, b memlife.Backend) *Set {
 	s := &Set{tbl: Table[struct{}]{backend: b}}
 	if hint > 0 {
-		s.tbl.init(groupsForHint(hint), hint*16)
+		s.tbl.init(groupsForHint(hint), arenaCapForHint(hint))
 	}
 	return s
 }
