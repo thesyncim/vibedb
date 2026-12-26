@@ -37,18 +37,19 @@ const (
 )
 
 const (
-	reactorScratchSize        = 64 << 10
-	reactorInitialScratchSize = 4 << 10
-	reactorMaxIdleTickMS      = 100
-	reactorMinIdleTimeout     = 200 * time.Millisecond
-	reactorQueueCap           = 512
-	reactorTimeoutWaitStep    = 100 * time.Millisecond
-	reactorMaxFlatFD          = 65536
-	reactorInitialFlatFD      = 128
-	reactorSoloMaxConns       = 2
-	reactorSoloSpinBudget     = 80 * time.Microsecond
-	reactorPairSpinBudget     = 40 * time.Microsecond
-	reactorSoloSpinCheckMod   = 16
+	reactorScratchSize         = 64 << 10
+	reactorInitialScratchSize  = 4 << 10
+	reactorRetainedScratchSize = 8 << 10
+	reactorMaxIdleTickMS       = 100
+	reactorMinIdleTimeout      = 200 * time.Millisecond
+	reactorQueueCap            = 512
+	reactorTimeoutWaitStep     = 100 * time.Millisecond
+	reactorMaxFlatFD           = 65536
+	reactorInitialFlatFD       = 128
+	reactorSoloMaxConns        = 2
+	reactorSoloSpinBudget      = 80 * time.Microsecond
+	reactorPairSpinBudget      = 40 * time.Microsecond
+	reactorSoloSpinCheckMod    = 16
 )
 
 type reactorTimeoutErr struct{}
@@ -288,7 +289,7 @@ func (sh *reactorShard) ensureTxBuf() []byte {
 }
 
 func (sh *reactorShard) saveTxBuf(out []byte) {
-	if cap(out) <= reactorScratchSize {
+	if cap(out) <= reactorRetainedScratchSize {
 		sh.txBuf = out[:0]
 	} else {
 		sh.txBuf = nil
@@ -652,7 +653,8 @@ func (sh *reactorShard) run() {
 				return
 			}
 		}
-		if spinReady && sh.connCount > 0 && sh.connCount <= reactorSoloMaxConns && len(sh.addCh) == 0 {
+		if spinReady && sh.connCount > 0 && sh.connCount <= reactorSoloMaxConns &&
+			sh.pool.activeConns.Load() <= reactorSoloMaxConns && len(sh.addCh) == 0 {
 			rc, data, ok, eof := sh.tryFastReadSpin()
 			if eof {
 				spinReady = false
@@ -1047,7 +1049,9 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 		}
 		data := rxBuf[:rn]
 		if rn < len(rxBuf) {
-			if probeInline && !didDML {
+			probedRead := false
+			if probeInline && !didDML && (rc.txRing == nil || rc.txRing.IsEmpty()) {
+				probedRead = true
 				toReactor, alive, hit := tryStickyReadInline(rc, sess, data)
 				if hit {
 					return toReactor, alive, false
@@ -1067,6 +1071,17 @@ func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probe
 				}
 				rc.rxRing.Write(data[consumed:])
 				return false, true, false
+			}
+			// If DML declined (e.g. a connection switched from writes back to
+			// reads) and we skipped the pre-DML read probe, try the inline
+			// read path now so the connection returns immediately to the
+			// persistent reactor instead of bouncing through rxRing/dispatch
+			// for up to reactorStickyRecheck turns.
+			if !probedRead && (rc.txRing == nil || rc.txRing.IsEmpty()) {
+				toReactor, alive, hit := tryStickyReadInline(rc, sess, data)
+				if hit {
+					return toReactor, alive, false
+				}
 			}
 		}
 		if len(data) >= 6 && data[0] == msgQuery {

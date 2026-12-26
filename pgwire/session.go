@@ -305,8 +305,8 @@ func newSession(s *Server, conn net.Conn) *session {
 		server:      s,
 		baseContext: serviceauthz.FrontendConnectionContextFromConn(context.Background(), conn),
 		params:      map[string]string{},
-		statements:  map[string]*prepared{},
-		portals:     map[string]*portal{},
+		// statements and portals allocate lazily on first named object write
+		// via setStmt/setPortal to keep idle/simple-query connections lean.
 		// A fresh backend session reads at the default bound without a call.
 		readStaleness:        DefaultReadStaleness,
 		appliedReadStaleness: DefaultReadStaleness,
