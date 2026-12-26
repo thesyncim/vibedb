@@ -7,6 +7,8 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // VBD1 is a zero-copy, fail-closed, Castagnoli CRC32C-checked Order-Preserving
@@ -67,6 +69,9 @@ type DictBSIScratch struct {
 	grpPtrs [][]byte
 	aggPtrs [][]byte
 	inKeys  []uint64
+	dictMap bytemap.Table[int32]
+	unique  [][]byte
+	bsiBuf  []byte
 }
 
 // DictBSIView is a zero-copy, pointer-free validated view over a VBD1 block.
@@ -150,41 +155,53 @@ func BuildDictBSIInto(dst []byte, vals [][]byte, valid []bool, maxCard int, sc *
 		sc = &DictBSIScratch{}
 	}
 
-	// Collect unique non-null strings via an open-addressed slice+map index.
-	// Using string keys only for non-null build-time deduplication; query path is 100% zero-alloc.
-	dictMap := make(map[string]int32)
-	unique := make([][]byte, 0, min(len(vals), 64))
+	// Collect unique non-null byte slices directly via bytemap so build-time
+	// deduplication avoids string([]byte) conversions and per-entry copies.
+	sc.dictMap.Reset()
+	if sc.dictMap.SlotCount() == 0 && len(vals) > 0 {
+		sc.dictMap.Reserve(min(len(vals), 64))
+	}
 	allNonNull := len(valid) == 0
 	for i, s := range vals {
 		if !allNonNull && !valid[i] {
 			continue
 		}
-		if _, exists := dictMap[string(s)]; exists {
+		if sc.dictMap.Has(s) {
 			continue
 		}
-		if len(unique) >= maxCard {
+		if sc.dictMap.Len() >= maxCard {
 			return dst, ErrVBD1HighCard
 		}
-		cp := make([]byte, len(s))
-		copy(cp, s)
-		dictMap[string(cp)] = 0
-		unique = append(unique, cp)
+		sc.dictMap.Put(s, 0)
 	}
 
 	// Sort lexicographically and assign order-preserving IDs 0..card-1.
+	unique := sc.unique[:0]
+	sc.dictMap.Iterate(func(k []byte, _ int32) bool {
+		unique = append(unique, k)
+		return true
+	})
 	slices.SortFunc(unique, bytes.Compare)
 	dataLen := 0
 	for id, s := range unique {
-		dictMap[string(s)] = int32(id)
+		if p, ok := sc.dictMap.GetPtr(s); ok {
+			*p = int32(id)
+		}
 		dataLen += len(s)
 	}
+	sc.unique = unique
 
-	ids := make([]int64, len(vals))
+	if cap(sc.idBuf) < len(vals) {
+		sc.idBuf = make([]int64, len(vals))
+	}
+	ids := sc.idBuf[:len(vals)]
+	clear(ids)
 	for i, s := range vals {
 		if !allNonNull && !valid[i] {
 			continue
 		}
-		ids[i] = int64(dictMap[string(s)])
+		id, _ := sc.dictMap.Get(s)
+		ids[i] = int64(id)
 	}
 
 	return buildDictBSIFromSorted(dst, unique, dataLen, ids, valid, sc)
@@ -201,34 +218,49 @@ func BuildDictBSIFromStringsInto(dst []byte, vals []string, valid []bool, maxCar
 	if sc == nil {
 		sc = &DictBSIScratch{}
 	}
-	dictMap := make(map[string]int32)
-	unique := make([][]byte, 0, min(len(vals), 64))
+	sc.dictMap.Reset()
+	if sc.dictMap.SlotCount() == 0 && len(vals) > 0 {
+		sc.dictMap.Reserve(min(len(vals), 64))
+	}
 	allNonNull := len(valid) == 0
 	for i, s := range vals {
 		if !allNonNull && !valid[i] {
 			continue
 		}
-		if _, exists := dictMap[s]; exists {
+		if sc.dictMap.HasString(s) {
 			continue
 		}
-		if len(unique) >= maxCard {
+		if sc.dictMap.Len() >= maxCard {
 			return dst, ErrVBD1HighCard
 		}
-		dictMap[s] = 0
-		unique = append(unique, []byte(s))
+		sc.dictMap.PutString(s, 0)
 	}
+	unique := sc.unique[:0]
+	sc.dictMap.Iterate(func(k []byte, _ int32) bool {
+		unique = append(unique, k)
+		return true
+	})
 	slices.SortFunc(unique, bytes.Compare)
 	dataLen := 0
 	for id, s := range unique {
-		dictMap[string(s)] = int32(id)
+		if p, ok := sc.dictMap.GetPtr(s); ok {
+			*p = int32(id)
+		}
 		dataLen += len(s)
 	}
-	ids := make([]int64, len(vals))
+	sc.unique = unique
+
+	if cap(sc.idBuf) < len(vals) {
+		sc.idBuf = make([]int64, len(vals))
+	}
+	ids := sc.idBuf[:len(vals)]
+	clear(ids)
 	for i, s := range vals {
 		if !allNonNull && !valid[i] {
 			continue
 		}
-		ids[i] = int64(dictMap[s])
+		id, _ := sc.dictMap.GetString(s)
+		ids[i] = int64(id)
 	}
 	return buildDictBSIFromSorted(dst, unique, dataLen, ids, valid, sc)
 }
@@ -237,7 +269,8 @@ func buildDictBSIFromSorted(dst []byte, unique [][]byte, dataLen int, ids []int6
 	if uint64(len(ids)) > math.MaxUint32 || uint64(dataLen) > math.MaxUint32 {
 		return dst, errors.New("storeio: VBD1 size overflow")
 	}
-	bsiBytes, err := BuildBSIInto(nil, ids, valid, &sc.BSI)
+	bsiBytes, err := BuildBSIInto(sc.bsiBuf[:0], ids, valid, &sc.BSI)
+	sc.bsiBuf = bsiBytes
 	if err != nil {
 		return dst, err
 	}

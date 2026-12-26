@@ -82,7 +82,7 @@ func TestUnifiedCompetitiveSpaceBreakdown(t *testing.T) {
 			for hole, span := range builder.spans[row.spanStart:row.spanEnd] {
 				value := canonical[span.Start:span.End]
 				cost := unifiedTypedTokenCost(value)
-				if _, found := builder.dictionaryID[string(value)]; found {
+				if builder.dictionaryID.Has(value) {
 					cost = 1
 				}
 				tokenBytes[hole] += cost

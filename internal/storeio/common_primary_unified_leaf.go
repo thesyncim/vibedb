@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -165,9 +166,9 @@ type UnifiedPrimaryLeafBuilder struct {
 	plan          unifiedPrefixPlan
 	shapeRows     []int32
 	shapeSavings  []int64
-	counts        map[string]int
+	counts        bytemap.Table[int]
 	dictionary    []unifiedDictionaryCandidate
-	dictionaryID  map[string]uint8
+	dictionaryID  bytemap.Table[uint8]
 	patchValues   []unifiedPrimaryPatchValueDelta
 	patchInteger  [24]byte
 	compact       compactPrimaryBuildScratch
@@ -841,10 +842,9 @@ func (b *UnifiedPrimaryLeafBuilder) planPrefix(count int) (*unifiedPrefixPlan, e
 	// ascending tie-break, truncated at 128. The saving is computed against
 	// the typed token cost the value would otherwise take, so spellings the
 	// typed tags already store in one byte can never buy a dictionary slot.
-	if b.counts == nil {
-		b.counts = make(map[string]int, 128)
-	} else {
-		clear(b.counts)
+	b.counts.Reset()
+	if b.counts.SlotCount() == 0 {
+		b.counts.Reserve(128)
 	}
 	for i := 0; i < count; i++ {
 		row := &b.rows[i]
@@ -857,10 +857,11 @@ func (b *UnifiedPrimaryLeafBuilder) planPrefix(count int) (*unifiedPrefixPlan, e
 			if !unifiedDictionaryEligible(value) {
 				continue
 			}
-			// The builder heap and the borrowed records are stable for the
-			// whole plan cycle, so a read-only string view avoids copying
-			// every scalar merely to count candidates.
-			b.counts[byteview.String(value)]++
+			if p, ok := b.counts.GetPtr(value); ok {
+				*p++
+			} else {
+				b.counts.Put(value, 1)
+			}
 		}
 	}
 	plan.dictionaryBytes = b.selectUnifiedDictionary()
@@ -884,25 +885,24 @@ func (b *UnifiedPrimaryLeafBuilder) planPrefix(count int) (*unifiedPrefixPlan, e
 // this exact routine after applying its changed-value deltas, preventing the
 // fast path and full planner from developing subtly different ranking rules.
 func (b *UnifiedPrimaryLeafBuilder) selectUnifiedDictionary() int {
-	if len(b.dictionaryID) > 0 {
-		clear(b.dictionaryID)
-	}
+	b.dictionaryID.Reset()
 	b.dictionary = b.dictionary[:0]
-	if len(b.counts) == 0 {
+	if b.counts.Len() == 0 {
 		return 0
 	}
-	if b.dictionaryID == nil {
-		b.dictionaryID = make(map[string]uint8, unifiedTokenDictLimit)
+	if b.dictionaryID.SlotCount() == 0 {
+		b.dictionaryID.Reserve(unifiedTokenDictLimit)
 	}
-	for value, n := range b.counts {
-		cost := unifiedTypedTokenCost(byteview.Bytes(value))
+	b.counts.Iterate(func(value []byte, n int) bool {
+		cost := unifiedTypedTokenCost(value)
 		saving := n*cost - (n + 4 + len(value))
 		if saving > 0 {
 			b.dictionary = append(b.dictionary, unifiedDictionaryCandidate{
-				value: value, count: n, saving: saving,
+				value: byteview.String(value), count: n, saving: saving,
 			})
 		}
-	}
+		return true
+	})
 	slices.SortFunc(b.dictionary, func(x, y unifiedDictionaryCandidate) int {
 		if x.saving != y.saving {
 			return y.saving - x.saving
@@ -914,7 +914,7 @@ func (b *UnifiedPrimaryLeafBuilder) selectUnifiedDictionary() int {
 	}
 	dictionaryBytes := 0
 	for id, candidate := range b.dictionary {
-		b.dictionaryID[candidate.value] = uint8(id)
+		b.dictionaryID.PutString(candidate.value, uint8(id))
 		dictionaryBytes += 4 + len(candidate.value)
 	}
 	return dictionaryBytes
@@ -935,7 +935,7 @@ func (b *UnifiedPrimaryLeafBuilder) rowBodyBytes(i int, plan *unifiedPrefixPlan)
 	body := 1
 	for _, span := range b.spans[row.spanStart:row.spanEnd] {
 		value := canonical[span.Start:span.End]
-		if _, found := b.dictionaryID[byteview.String(value)]; found {
+		if b.dictionaryID.Has(value) {
 			body++
 			continue
 		}
@@ -956,7 +956,7 @@ func (b *UnifiedPrimaryLeafBuilder) appendRowBody(dst []byte, i int, plan *unifi
 	canonical := b.canonicalOf(i)
 	for _, span := range b.spans[row.spanStart:row.spanEnd] {
 		value := canonical[span.Start:span.End]
-		if id, found := b.dictionaryID[byteview.String(value)]; found {
+		if id, found := b.dictionaryID.Get(value); found {
 			dst = append(dst, id)
 			continue
 		}
