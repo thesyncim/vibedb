@@ -360,9 +360,24 @@ func (s *RaBitQStore) BatchDistancesInto(dst []float32, q *RaBitQQuery) []float3
 	qRawNorm := q.rawNorm
 	codes := s.codes
 	meta := s.meta
+	count := s.count
+	var dot4Buf [4]uint32
 	switch s.metric {
 	case MetricL2:
-		for id := range s.count {
+		id := 0
+		for ; id+4 <= count; id += 4 {
+			rabitqFastScan4Impl(codes[id*words:(id+4)*words], planes, words, &dot4Buf)
+			for j := range 4 {
+				mOff := (id + j) * rabitqMetaFloats
+				estDot := meta[mOff] * (twoLo*meta[mOff+2] + twoDelta*float32(dot4Buf[j]) - bias)
+				d2 := meta[mOff+1] + qNormSq - 2.0*estDot
+				if d2 < 0 {
+					d2 = 0
+				}
+				dst[id+j] = d2
+			}
+		}
+		for ; id < count; id++ {
 			cOff := id * words
 			mOff := id * rabitqMetaFloats
 			dot4 := rabitqDot4Impl(codes[cOff:cOff+words], planes, words)
@@ -374,7 +389,21 @@ func (s *RaBitQStore) BatchDistancesInto(dst []float32, q *RaBitQQuery) []float3
 			dst[id] = d2
 		}
 	case MetricCosine:
-		for id := range s.count {
+		id := 0
+		for ; id+4 <= count; id += 4 {
+			rabitqFastScan4Impl(codes[id*words:(id+4)*words], planes, words, &dot4Buf)
+			for j := range 4 {
+				mOff := (id + j) * rabitqMetaFloats
+				estDot := meta[mOff] * (twoLo*meta[mOff+2] + twoDelta*float32(dot4Buf[j]) - bias)
+				denom := meta[mOff+3] * qRawNorm
+				if denom <= 0 {
+					dst[id+j] = 1
+				} else {
+					dst[id+j] = 1.0 - estDot/denom
+				}
+			}
+		}
+		for ; id < count; id++ {
 			cOff := id * words
 			mOff := id * rabitqMetaFloats
 			dot4 := rabitqDot4Impl(codes[cOff:cOff+words], planes, words)
@@ -387,7 +416,16 @@ func (s *RaBitQStore) BatchDistancesInto(dst []float32, q *RaBitQQuery) []float3
 			}
 		}
 	default:
-		for id := range s.count {
+		id := 0
+		for ; id+4 <= count; id += 4 {
+			rabitqFastScan4Impl(codes[id*words:(id+4)*words], planes, words, &dot4Buf)
+			for j := range 4 {
+				mOff := (id + j) * rabitqMetaFloats
+				estDot := meta[mOff] * (twoLo*meta[mOff+2] + twoDelta*float32(dot4Buf[j]) - bias)
+				dst[id+j] = -estDot
+			}
+		}
+		for ; id < count; id++ {
 			cOff := id * words
 			mOff := id * rabitqMetaFloats
 			dot4 := rabitqDot4Impl(codes[cOff:cOff+words], planes, words)

@@ -147,7 +147,13 @@ func (r *raft) releaseSyncMsg(m *pb.Message) {
 	for i := range r.syncMsgSlots {
 		bit := uint8(1) << i
 		if r.syncMsgBusy&bit != 0 && m == &r.syncMsgSlots[i].msg {
-			r.syncMsgSlots[i].msg = pb.Message{}
+			// Clear only external reference fields; writers overwrite all scalar
+			// pointers they expose on next allocation, avoiding a ~184B memclr.
+			sm := &r.syncMsgSlots[i].msg
+			sm.Entries = nil
+			sm.Context = nil
+			sm.Responses = nil
+			sm.Snapshot = nil
 			r.syncMsgBusy &^= bit
 			return
 		}
@@ -213,10 +219,15 @@ func (r *raft) emitHeartbeat(kind pb.MessageType, to, commit uint64, ctx []byte)
 	h := slot
 	h.busy = true
 	h.from, h.to, h.term, h.kind = r.id, to, r.Term, kind
-	h.msg = pb.Message{From: &h.from, To: &h.to, Term: &h.term, Type: &h.kind}
+	h.msg.From = &h.from
+	h.msg.To = &h.to
+	h.msg.Term = &h.term
+	h.msg.Type = &h.kind
 	if kind == pb.MsgHeartbeat {
 		h.commit = commit
 		h.msg.Commit = &h.commit
+	} else {
+		h.msg.Commit = nil
 	}
 	if len(ctx) == 8 {
 		copy(h.ctx[:], ctx)
@@ -235,7 +246,7 @@ func (r *raft) emitHeartbeat(kind pb.MessageType, to, commit uint64, ctx []byte)
 func (rn *RawNode) ReleaseHeartbeat(msg *pb.Message) {
 	for _, h := range rn.raft.beats {
 		if h != nil && &h.msg == msg {
-			h.msg = pb.Message{}
+			h.msg.Context = nil
 			h.busy = false
 			return
 		}
@@ -246,12 +257,16 @@ func (rn *RawNode) ReleaseHeartbeat(msg *pb.Message) {
 // The caller has transferred individual messages and read contexts.
 func (rn *RawNode) ReleaseSlices(msgs []*pb.Message, reads []ReadState) {
 	r := rn.raft
-	if r.msgs == nil && cap(msgs) <= 8 {
-		clear(msgs)
+	if msgs != nil && r.msgs == nil && cap(msgs) <= 8 {
+		for i := range msgs {
+			msgs[i] = nil
+		}
 		r.msgs = msgs[:0]
 	}
-	if r.readStates == nil && cap(reads) <= 8 {
-		clear(reads)
+	if reads != nil && r.readStates == nil && cap(reads) <= 8 {
+		for i := range reads {
+			reads[i] = ReadState{}
+		}
 		r.readStates = reads[:0]
 	}
 }

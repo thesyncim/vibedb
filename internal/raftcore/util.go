@@ -19,6 +19,7 @@ import (
 	"fmt"
 	upstream "go.etcd.io/raft/v3"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -45,10 +46,33 @@ func voteRespMsgType(msgt pb.MessageType) pb.MessageType {
 
 type entryEncodingSize uint64
 
+func entryEncodedSize(ent *pb.Entry) int {
+	if ent == nil {
+		return 0
+	}
+	if len(ent.ProtoReflect().GetUnknown()) != 0 {
+		return proto.Size(ent)
+	}
+	var n int
+	if ent.Type != nil {
+		n += 1 + protowire.SizeVarint(uint64(*ent.Type))
+	}
+	if ent.Term != nil {
+		n += 1 + protowire.SizeVarint(*ent.Term)
+	}
+	if ent.Index != nil {
+		n += 1 + protowire.SizeVarint(*ent.Index)
+	}
+	if ent.Data != nil {
+		n += 1 + protowire.SizeBytes(len(ent.Data))
+	}
+	return n
+}
+
 func entsSize(ents []*pb.Entry) entryEncodingSize {
 	var size entryEncodingSize
 	for _, ent := range ents {
-		size += entryEncodingSize(proto.Size(ent))
+		size += entryEncodingSize(entryEncodedSize(ent))
 	}
 	return size
 }
@@ -61,9 +85,9 @@ func limitSize(ents []*pb.Entry, maxSize entryEncodingSize) []*pb.Entry {
 	if len(ents) == 0 {
 		return ents
 	}
-	size := entryEncodingSize(proto.Size(ents[0]))
+	size := entryEncodingSize(entryEncodedSize(ents[0]))
 	for limit := 1; limit < len(ents); limit++ {
-		size += entryEncodingSize(proto.Size(ents[limit]))
+		size += entryEncodingSize(entryEncodedSize(ents[limit]))
 		if size > maxSize {
 			return ents[:limit]
 		}

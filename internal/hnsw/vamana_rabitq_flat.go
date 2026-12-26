@@ -741,48 +741,123 @@ func (v *VamanaRaBitQ) scoreBatchInto(q *RaBitQExQuery, ids []uint32, dst []floa
 	out := &q.scanOut
 	metric := v.metric
 	var blocks []byte
-	if v.zeroCopy {
+	var qMeta []float32
+	var rawMeta []byte
+	zeroCopy := v.zeroCopy
+	if zeroCopy {
 		blocks = v.rawBlocks
+		rawMeta = v.rawMeta
 	} else {
 		blocks = v.quant.blocks
+		qMeta = v.quant.meta
 	}
+	lutLen := byteGroups * 32
+	if len(lut) < lutLen {
+		return dst
+	}
+	lut = lut[:lutLen:lutLen]
 
 	// Score sorted ascending ids: for blocks with >= 3 active neighbors use the
 	// 16-vector SIMD LUT FastScan kernel; for sparse 1–2 neighbor hits score
-	// only the active lanes directly (avoids ~14x wasted work on scattered graph
-	// expansions while producing bit-exact identical integer sums).
+	// only the active lanes directly (fusing 2-lane hits to load LUT once per
+	// byteGroup while producing bit-exact identical integer sums).
 	for i := 0; i < n; {
 		bi := int(ids[i] >> 4)
 		end := i + 1
 		for end < n && int(ids[end]>>4) == bi {
 			end++
 		}
-		blk := blocks[bi*blkSize : (bi+1)*blkSize]
+		blk := blocks[bi*blkSize : (bi+1)*blkSize : (bi+1)*blkSize]
 		runLen := end - i
 		if runLen >= 3 {
 			rabitqLUTScan16Impl(blk, lut, byteGroups, out)
 			for ; i < end; i++ {
 				id := ids[i]
 				lane := id & 15
-				factor, normSq, rawNorm := v.metaAt(int(id))
+				var factor, normSq, rawNorm float32
+				if zeroCopy {
+					off := int(id) * (rabitqExMetaFloats * 4)
+					factor = math.Float32frombits(binary.LittleEndian.Uint32(rawMeta[off : off+4]))
+					normSq = math.Float32frombits(binary.LittleEndian.Uint32(rawMeta[off+4 : off+8]))
+					rawNorm = math.Float32frombits(binary.LittleEndian.Uint32(rawMeta[off+8 : off+12]))
+				} else {
+					mOff := int(id) * rabitqExMetaFloats
+					factor, normSq, rawNorm = qMeta[mOff], qMeta[mOff+1], qMeta[mOff+2]
+				}
 				estDot := factor * (lutDelta*float32(out[lane]) + lutBias)
 				dst[i] = vvr1DistFromEstDot(metric, estDot, normSq, rawNorm, qNormSq, qRawNorm)
 			}
 			continue
 		}
-		for ; i < end; i++ {
-			id := ids[i]
-			lane := int(id & 15)
-			var acc uint32
+		if runLen == 2 {
+			id0, id1 := ids[i], ids[i+1]
+			lane0, lane1 := int(id0&15), int(id1&15)
+			var acc0, acc1 uint32
 			for g := range byteGroups {
-				b := blk[g*16+lane]
-				tabBase := g * 32
-				acc += uint32(lut[tabBase+int(b&0x0f)]) + uint32(lut[tabBase+16+int(b>>4)])
+				bOff := g * 16
+				tOff := g * 32
+				b0 := blk[bOff+lane0]
+				b1 := blk[bOff+lane1]
+				tabLo := lut[tOff : tOff+16 : tOff+16]
+				tabHi := lut[tOff+16 : tOff+32 : tOff+32]
+				acc0 += uint32(tabLo[b0&0x0f]) + uint32(tabHi[b0>>4])
+				acc1 += uint32(tabLo[b1&0x0f]) + uint32(tabHi[b1>>4])
 			}
-			factor, normSq, rawNorm := v.metaAt(int(id))
-			estDot := factor * (lutDelta*float32(acc) + lutBias)
-			dst[i] = vvr1DistFromEstDot(metric, estDot, normSq, rawNorm, qNormSq, qRawNorm)
+			var f0, ns0, rn0, f1, ns1, rn1 float32
+			if zeroCopy {
+				o0 := int(id0) * (rabitqExMetaFloats * 4)
+				f0 = math.Float32frombits(binary.LittleEndian.Uint32(rawMeta[o0 : o0+4]))
+				ns0 = math.Float32frombits(binary.LittleEndian.Uint32(rawMeta[o0+4 : o0+8]))
+				rn0 = math.Float32frombits(binary.LittleEndian.Uint32(rawMeta[o0+8 : o0+12]))
+				o1 := int(id1) * (rabitqExMetaFloats * 4)
+				f1 = math.Float32frombits(binary.LittleEndian.Uint32(rawMeta[o1 : o1+4]))
+				ns1 = math.Float32frombits(binary.LittleEndian.Uint32(rawMeta[o1+4 : o1+8]))
+				rn1 = math.Float32frombits(binary.LittleEndian.Uint32(rawMeta[o1+8 : o1+12]))
+			} else {
+				m0 := int(id0) * rabitqExMetaFloats
+				f0, ns0, rn0 = qMeta[m0], qMeta[m0+1], qMeta[m0+2]
+				m1 := int(id1) * rabitqExMetaFloats
+				f1, ns1, rn1 = qMeta[m1], qMeta[m1+1], qMeta[m1+2]
+			}
+			dst[i] = vvr1DistFromEstDot(metric, f0*(lutDelta*float32(acc0)+lutBias), ns0, rn0, qNormSq, qRawNorm)
+			dst[i+1] = vvr1DistFromEstDot(metric, f1*(lutDelta*float32(acc1)+lutBias), ns1, rn1, qNormSq, qRawNorm)
+			i += 2
+			continue
 		}
+		id := ids[i]
+		lane := int(id & 15)
+		var acc0, acc1, acc2, acc3 uint32
+		g := 0
+		for ; g+4 <= byteGroups; g += 4 {
+			b0 := blk[g*16+lane]
+			b1 := blk[(g+1)*16+lane]
+			b2 := blk[(g+2)*16+lane]
+			b3 := blk[(g+3)*16+lane]
+			t0 := g * 32
+			acc0 += uint32(lut[t0+int(b0&0x0f)]) + uint32(lut[t0+16+int(b0>>4)])
+			acc1 += uint32(lut[t0+32+int(b1&0x0f)]) + uint32(lut[t0+48+int(b1>>4)])
+			acc2 += uint32(lut[t0+64+int(b2&0x0f)]) + uint32(lut[t0+80+int(b2>>4)])
+			acc3 += uint32(lut[t0+96+int(b3&0x0f)]) + uint32(lut[t0+112+int(b3>>4)])
+		}
+		acc := (acc0 + acc1) + (acc2 + acc3)
+		for ; g < byteGroups; g++ {
+			b := blk[g*16+lane]
+			tabBase := g * 32
+			acc += uint32(lut[tabBase+int(b&0x0f)]) + uint32(lut[tabBase+16+int(b>>4)])
+		}
+		var factor, normSq, rawNorm float32
+		if zeroCopy {
+			off := int(id) * (rabitqExMetaFloats * 4)
+			factor = math.Float32frombits(binary.LittleEndian.Uint32(rawMeta[off : off+4]))
+			normSq = math.Float32frombits(binary.LittleEndian.Uint32(rawMeta[off+4 : off+8]))
+			rawNorm = math.Float32frombits(binary.LittleEndian.Uint32(rawMeta[off+8 : off+12]))
+		} else {
+			mOff := int(id) * rabitqExMetaFloats
+			factor, normSq, rawNorm = qMeta[mOff], qMeta[mOff+1], qMeta[mOff+2]
+		}
+		estDot := factor * (lutDelta*float32(acc) + lutBias)
+		dst[i] = vvr1DistFromEstDot(metric, estDot, normSq, rawNorm, qNormSq, qRawNorm)
+		i++
 	}
 	return dst
 }
