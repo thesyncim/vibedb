@@ -1524,7 +1524,7 @@ stageStructuralExactAndState:
 		// All borrowed routes have been consumed. Other leases remain intact.
 		path.Release()
 		// Reusing the router already proved no lease holds this root.
-		c.trimColumnarFrames(!reuse && c.leases.Pins(generation-1))
+		c.trimColumnarFrames(!reuse && c.leases.Pins(state.retentionGeneration()))
 	}
 	c.finalizeReusable()
 	c.commitFreeLog(freeLog)

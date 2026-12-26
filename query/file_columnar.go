@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -3738,7 +3739,7 @@ func appendColumnarRowJSON(dst []byte, b *columnbatch.Batch, row int) []byte {
 				dst = append(dst, "null"...)
 			} else {
 				start := len(dst)
-				dst = strconv.AppendFloat(dst, f, 'g', -1, 64)
+				dst = pginput.AppendFloat8(dst, f)
 				hasFrac := false
 				for i := start; i < len(dst); i++ {
 					if dst[i] == '.' || dst[i] == 'e' || dst[i] == 'E' {
@@ -3780,7 +3781,7 @@ func appendColumnarRowJSON(dst []byte, b *columnbatch.Batch, row int) []byte {
 				if math.IsNaN(f) || math.IsInf(f, 0) {
 					dst = append(dst, "null"...)
 				} else {
-					dst = strconv.AppendFloat(dst, f, 'g', -1, 64)
+					dst = pginput.AppendFloat8(dst, f)
 				}
 			case columnbatch.DynBytes:
 				off, length := columnbatch.UnpackRef(word)

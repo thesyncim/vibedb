@@ -6,6 +6,8 @@ import (
 	"math"
 	"strconv"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/pginput"
 )
 
 // encodeStandardDataRowRef is a straightforward per-cell PG v3 DataRow
@@ -50,7 +52,7 @@ func encodeStandardDataRowRef(dst []byte, cols []VectoredColumn, r int, colForma
 				binary.BigEndian.PutUint64(b[4:12], math.Float64bits(col.Floats[r]))
 				dst = append(dst, b[:]...)
 			} else {
-				val := appendFloat8Text(nil, col.Floats[r])
+				val := pginput.AppendFloat8(nil, col.Floats[r])
 				var l [4]byte
 				binary.BigEndian.PutUint32(l[:], uint32(len(val)))
 				dst = append(dst, l[:]...)

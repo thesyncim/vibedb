@@ -4,6 +4,7 @@ import (
 	"math"
 	"strconv"
 
+	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	vibejsonsimd "github.com/thesyncim/vibejson/simd"
@@ -20,6 +21,7 @@ type flatInsertField struct {
 	hasSchema   bool
 	schemaTypes store.SchemaType
 	typedKind   typedColumnKind
+	float       bool        // a float8 column; typedKind is typedNone
 	textLimit   int         // the n of a VARCHAR(n) column
 	numeric     typedColumn // a NUMERIC(p,s) column; typedKind is typedNumeric
 	keyClean    bool
@@ -237,12 +239,15 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 		var tk typedColumnKind
 		textLimit := math.MaxInt
 		var numeric typedColumn
+		float := false
 		for j := range cc.typed {
 			if cc.typed[j].key == key {
 				tk = cc.typed[j].kind
 				if tk == typedVarchar {
 					// Text of at most n bytes needs no other check.
 					tk, textLimit = typedNone, cc.typed[j].dim
+				} else if tk == typedFloat8 {
+					tk, float = typedNone, true
 				} else if tk == typedNumeric && cc.typed[j].dim != 0 {
 					numeric = cc.typed[j]
 				} else if tk == typedNumeric {
@@ -256,6 +261,7 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 			key:       key,
 			ordinal:   i,
 			typedKind: tk,
+			float:     float,
 			textLimit: textLimit,
 			numeric:   numeric,
 			keyClean:  isCleanJSONString(key),
@@ -406,7 +412,7 @@ func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatIns
 			}
 			return appendFlatCanonicalTimestamp(dst, byteview.Bytes(op.Text), f.typedKind == typedTimestampTZ)
 		}
-		if op.Text == "null" || f.typedKind != typedNone || len(op.Text) > f.textLimit {
+		if op.Text == "null" || f.typedKind != typedNone || f.float || len(op.Text) > f.textLimit {
 			return dst, false
 		}
 		if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {
@@ -423,8 +429,11 @@ func appendFlatTypedValue(dst []byte, op *sqlast.Operand, args []any, f *flatIns
 		if f.typedKind == typedNumeric {
 			return appendFlatNumeric(dst, raw, f)
 		}
+		if f.float && pginput.IsPlainFloat8(raw) {
+			return append(dst, raw...), true
+		}
 		v, ok := parseCanonicalPlainInt(raw)
-		if !ok {
+		if !ok || f.float {
 			return dst, false
 		}
 		if !typedIntFits(f.typedKind, v) {
@@ -504,7 +513,7 @@ func appendFlatInt(dst []byte, v int64, f *flatInsertField) ([]byte, bool) {
 		var digits [20]byte
 		return appendFlatNumeric(dst, strconv.AppendInt(digits[:0], v, 10), f)
 	}
-	if !typedIntFits(f.typedKind, v) {
+	if !typedIntFits(f.typedKind, v) || f.float && !isPlainFloatInt(v) {
 		return dst, false
 	}
 	if f.hasSchema && f.schemaTypes&(store.SchemaNumber|store.SchemaInteger) == 0 {
@@ -542,11 +551,22 @@ func appendFlatFloat(dst []byte, v float64, f *flatInsertField) ([]byte, bool) {
 	if f.hasSchema && f.schemaTypes&store.SchemaNumber == 0 {
 		return dst, false
 	}
-	out, ok := vibejsonsimd.AppendFloat64(dst, v)
-	if !ok {
+	if f.float {
+		return appendStoredFloat(dst, v)
+	}
+	return vibejsonsimd.AppendFloat64(dst, v)
+}
+
+// appendStoredFloat appends v as a float8 column stores it. ok is false for a
+// value JSON cannot spell.
+func appendStoredFloat(dst []byte, v float64) (out []byte, ok bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return dst, false
 	}
-	return out, true
+	if v == 0 {
+		v = 0 // not -0
+	}
+	return pginput.AppendFloat8(dst, v), true
 }
 
 func appendFlatString(dst []byte, v string, f *flatInsertField) ([]byte, bool) {
@@ -556,7 +576,7 @@ func appendFlatString(dst []byte, v string, f *flatInsertField) ([]byte, bool) {
 		}
 		return appendFlatCanonicalTimestamp(dst, byteview.Bytes(v), f.typedKind == typedTimestampTZ)
 	}
-	if f.typedKind != typedNone || len(v) > f.textLimit {
+	if f.typedKind != typedNone || f.float || len(v) > f.textLimit {
 		return dst, false
 	}
 	if f.hasSchema && f.schemaTypes&store.SchemaString == 0 {

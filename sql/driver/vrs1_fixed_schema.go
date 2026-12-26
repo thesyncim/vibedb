@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/exprjit"
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -26,6 +27,12 @@ import (
 // zero-JSON columnar point reads, range scans, predicates, aggregates, and
 // top-K ordering.
 const vrs1AutoBuildMinRows uint64 = 128
+
+// copiesColumns reports whether queries may copy a table into memory. The
+// column executor reads a table of documents without one.
+func (c *conn) copiesColumns(meta *tableMeta) bool {
+	return meta.Columnar || c.exec.Options.RowExecutor
+}
 
 const (
 	vrs1MaxInList         = 64
@@ -397,7 +404,7 @@ func (vc *stmtVRS1Cache) ensureProjCells(idx *durable.TableVRS1Index) ([][]query
 					dst[r] = query.NullCell()
 				} else {
 					start := len(vc.cellRawArena)
-					vc.cellRawArena = strconv.AppendFloat(vc.cellRawArena, floats[r], 'g', -1, 64)
+					vc.cellRawArena = pginput.AppendFloat8(vc.cellRawArena, floats[r])
 					dst[r] = query.FloatSpellingCell(floats[r], vc.cellRawArena[start:len(vc.cellRawArena):len(vc.cellRawArena)])
 				}
 			}
@@ -1440,7 +1447,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 			col = vc.cachedCol
 			meta = vc.meta
 			idx, delta, hasLive = col.AttachedVRS1LiveWithDelta()
-			if !hasLive && col.Len() >= vrs1AutoBuildMinRows {
+			if !hasLive && c.copiesColumns(meta) && col.Len() >= vrs1AutoBuildMinRows {
 				needAutoBuild = true
 			}
 			fastHit = true
@@ -1457,7 +1464,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		col = t.collection
 		meta = t.meta
 		idx, delta, hasLive = col.AttachedVRS1LiveWithDelta()
-		if !hasLive && col.Len() >= vrs1AutoBuildMinRows {
+		if !hasLive && c.copiesColumns(meta) && col.Len() >= vrs1AutoBuildMinRows {
 			needAutoBuild = true
 		}
 		c.db.mu.RUnlock()
@@ -1552,9 +1559,6 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 	}
 
 	if idx == nil {
-		if s.query.HasColumnPlan() && !c.exec.Options.RowExecutor {
-			return nil, false, nil // reads the stored columns without a copy
-		}
 		var err error
 		if idx, delta, err = col.BuildVRS1(schema, pkCol); err != nil {
 			return nil, false, nil

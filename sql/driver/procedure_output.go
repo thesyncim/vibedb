@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strconv"
 
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -64,7 +65,7 @@ func (p *Procedure) captureOutputs(out *query.Exec, values []sqlfunc.Value, buf 
 			if v.Kind == sqlfunc.KindBool {
 				buf = strconv.AppendBool(buf, v.Bool)
 			} else {
-				buf = strconv.AppendFloat(buf, v.Float, 'g', -1, 64)
+				buf = pginput.AppendFloat8(buf, v.Float)
 			}
 			cells[n], err = query.ParseJSONCell(buf[start:])
 		default:

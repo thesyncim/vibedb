@@ -86,8 +86,6 @@ type colBlock struct {
 	semis   []*colSemi
 	params  []*colExpr // constants to bind
 	reads   []*colExpr // constants read from scalars
-	// worthwhile is set when the row executor has no comparable plan of its own.
-	worthwhile bool
 
 	plan   *colPlan // of the outermost block
 	run    *colRun
@@ -116,7 +114,7 @@ func compileColumnPlan(tree *sqlast.SelectStmt) *colBlock {
 		return nil
 	}
 	c := colCompiler{tree: tree}
-	if !c.compile() || !c.block.worthwhile {
+	if !c.compile() {
 		return nil
 	}
 	return c.block
@@ -161,7 +159,6 @@ func (c *colCompiler) from() bool {
 			if s.query = c.query(ref.Query); s.query == nil || !c.outputNames(ref, s.query) {
 				return false
 			}
-			b.worthwhile = b.worthwhile || s.query.worthwhile
 		default:
 			return false
 		}
@@ -174,7 +171,6 @@ func (c *colCompiler) from() bool {
 		}
 		b.sources = append(b.sources, s)
 	}
-	b.worthwhile = b.worthwhile || len(b.sources) > 1
 	for i := range c.tree.From {
 		on := c.tree.From[i].On
 		if on == nil {
@@ -612,7 +608,6 @@ func (c *colCompiler) single(tree *sqlast.SelectStmt) *colExpr {
 		return nil
 	}
 	c.block.scalars = append(c.block.scalars, q)
-	c.block.worthwhile = true
 	e := colConst(typ, 0)
 	e.scalar = q
 	c.block.reads = append(c.block.reads, e)
@@ -750,7 +745,6 @@ func (c *colCompiler) predicate(e *sqlast.Expr) *colExpr {
 			strings.Contains(e.Value.Text, `\`) {
 			return nil
 		}
-		c.block.worthwhile = true
 		out := &colExpr{op: colOpLike, typ: boolean, negated: e.Negated, kids: []*colExpr{x}}
 		out.like.compile(e.Value.Text)
 		return out
@@ -854,7 +848,6 @@ func (c *colCompiler) semi(tree *sqlast.SelectStmt, in *sqlast.PathExpr, anti bo
 	if tree == nil || c.post || c.depth != 0 {
 		return false
 	}
-	c.block.worthwhile = true
 	s := &colSemi{anti: anti}
 	if in != nil {
 		q := c.query(tree)
@@ -950,7 +943,6 @@ func (c *colCompiler) grouping() bool {
 	for _, e := range t.GroupByScalarExprs() {
 		c.keys = append(c.keys, c.scalar(e, colType{}))
 	}
-	b.worthwhile = b.worthwhile || len(c.keys) != 0
 	for _, key := range c.keys {
 		if key == nil || !colKeyable(key.typ) {
 			return false
@@ -990,11 +982,9 @@ func (c *colCompiler) aggregate(kind sqlast.AggKind, distinct bool, path *sqlast
 		a.arg = c.path(path)
 	} else if arg != nil {
 		a.arg = c.scalar(arg, colType{})
-		c.block.worthwhile = true
 	}
 	if filter != nil {
 		a.filter = c.predicate(filter)
-		c.block.worthwhile = true
 	}
 	c.post = true
 	if (path != nil || arg != nil) && a.arg == nil || filter != nil && a.filter == nil ||
@@ -1005,7 +995,6 @@ func (c *colCompiler) aggregate(kind sqlast.AggKind, distinct bool, path *sqlast
 		if !colKeyable(a.arg.typ) {
 			return nil
 		}
-		c.block.worthwhile = true
 	}
 	switch kind {
 	case sqlast.AggCount:
@@ -1194,7 +1183,3 @@ func (b *colBlock) rowExprs(visit func(*colExpr)) {
 		visit(b.group.aggs[i].filter)
 	}
 }
-
-// HasColumnPlan reports whether the statement can run over the columns of
-// stored tables.
-func (s *Statement) HasColumnPlan() bool { return s.columns != nil }

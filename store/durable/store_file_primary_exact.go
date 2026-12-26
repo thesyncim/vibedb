@@ -1005,11 +1005,34 @@ const (
 	primaryExactRangeMaxMaskMergeWork = 1 << 20
 )
 
-func (w *IndexWorkspace) maxTerms() int {
-	if w.MaxTerms > 0 {
-		return min(w.MaxTerms, primaryExactRangeMaxTerms)
+// primaryExactCountedTerms is the most terms whose rows an estimate counts.
+const primaryExactCountedTerms = 16
+
+// EstimateIndexRows returns about how many rows an ordered exact index holds
+// for a prefix of its columns and a range of the next one. It counts the rows
+// of a few terms, and otherwise takes each term for an average one.
+func (s *Snapshot) EstimateIndexRows(
+	workspace *IndexWorkspace, name string, prefix []vibejson.Index, span store.IndexRange,
+) (uint64, error) {
+	workspace.estimating, workspace.terms = true, 0
+	masks, _, err := s.AppendIndexPrefixRangeCandidateMasksInto(workspace.estimate[:0], workspace, name, prefix, span)
+	workspace.estimating, workspace.estimate = false, masks
+	if err != nil {
+		return 0, err
 	}
-	return primaryExactRangeMaxTerms
+	if workspace.terms == 0 {
+		rows := uint64(0)
+		for _, m := range masks {
+			rows += uint64(bits.OnesCount64(m.Bits))
+		}
+		return rows, nil
+	}
+	total := 0
+	leaves := s.epoch.exact[s.indexNameIDs[name]].leaves
+	for i := range leaves {
+		total += leaves[i].view.Len()
+	}
+	return uint64(float64(s.Len()) * float64(workspace.terms) / float64(max(total, workspace.terms))), nil
 }
 
 // AppendIndexPrefixCandidateMasks probes an ordered exact index using a
@@ -1292,6 +1315,22 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 		}
 	}
 
+	if workspace.estimating {
+		covered := 0
+		for at := start; at < len(resident.leaves); at++ {
+			leaf := &resident.leaves[at]
+			if len(upper) != 0 && bytes.Compare(leaf.firstKey, upper) >= 0 {
+				break
+			}
+			terms := leaf.view.Range(lower, upper)
+			covered += terms.Len()
+		}
+		if covered > primaryExactCountedTerms {
+			workspace.terms = covered
+			return dst, false, nil
+		}
+	}
+
 	// O(T + C) flat chunk-bitset accumulator avoids O(T * C) repeated
 	// unionPrimaryExactRangeMasks merges across many distinct index terms.
 	bs, bsSlot := acquireExactRangeBitset()
@@ -1335,7 +1374,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 				// ascending keys; only the first key of a subsequent leaf can
 				// repeat the previous leaf's trailing split key.
 				if !firstInLeaf || !bytes.Equal(last, key) {
-					if terms == workspace.maxTerms() {
+					if terms == primaryExactRangeMaxTerms {
 						workspace.rangeProbe = probe
 						workspace.rangeAcc = acc
 						workspace.rangeMerge = merge
@@ -1448,7 +1487,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 			if bytes.Equal(last, key) {
 				return true, nil
 			}
-			if terms == workspace.maxTerms() {
+			if terms == primaryExactRangeMaxTerms {
 				return false, nil
 			}
 			last = append(last[:0], key...)
@@ -1592,7 +1631,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 				return dst, false, err
 			}
 			if len(probe) != 0 {
-				if terms == workspace.maxTerms() {
+				if terms == primaryExactRangeMaxTerms {
 					workspace.rangeProbe = probe
 					workspace.rangeAcc = acc
 					workspace.rangeMerge = merge

@@ -206,7 +206,7 @@ func (s *Session) BeginCopyBulk(ctx context.Context, tableName string, cols []st
 			tk = typedNone // a number is stored as written
 		}
 		switch tk {
-		case typedNone, typedInt2, typedInt4, typedInt8, typedBytea, typedUUID, typedDate, typedTime, typedTimeTZ, typedTimestamp, typedTimestampTZ,
+		case typedNone, typedInt2, typedInt4, typedInt8, typedFloat8, typedBytea, typedUUID, typedDate, typedTime, typedTimeTZ, typedTimestamp, typedTimestampTZ,
 			typedVarchar, typedBPChar:
 		default:
 			db.mu.Unlock()

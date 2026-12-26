@@ -36,6 +36,7 @@ type simpleInsertDirectPlan struct {
 	cols       [simpleInsertMaxCols]string
 	colKinds   [simpleInsertMaxCols]simpleInsertLiteralKind
 	textLimits [simpleInsertMaxCols]int // the n of a VARCHAR(n) column
+	floats     [simpleInsertMaxCols]bool
 	meta       *tableMeta
 	epoch      *catalogLayoutEpoch
 	hasGen     bool
@@ -301,12 +302,14 @@ func compileSimpleInsertDirectPlan(spec *simpleInsertSpec, meta *tableMeta, epoc
 		lit := &spec.values[matched]
 		switch lit.kind {
 		case simpleInsertLitInt:
-			if f.SQLType != "" && !strings.EqualFold(f.SQLType, "int") &&
+			kind, _ := classifyTypedSQLType(f.SQLType)
+			if f.SQLType != "" && kind != typedFloat8 && !strings.EqualFold(f.SQLType, "int") &&
 				!strings.EqualFold(f.SQLType, "integer") &&
 				!strings.EqualFold(f.SQLType, "bigint") &&
 				!strings.EqualFold(f.SQLType, "smallint") {
 				return simpleInsertDirectPlan{}, false
 			}
+			plan.floats[matched] = kind == typedFloat8
 		case simpleInsertLitText:
 			plan.textLimits[matched] = math.MaxInt
 			if f.SQLType != "" && !strings.EqualFold(f.SQLType, "text") &&
@@ -380,7 +383,7 @@ func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database
 					return nil, false, nil
 				}
 			}
-		} else if lit.kind != simpleInsertLitInt {
+		} else if lit.kind != simpleInsertLitInt || plan.floats[si] && !isPlainFloatInt(lit.i64) {
 			return nil, false, nil
 		}
 	}

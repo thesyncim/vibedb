@@ -4,14 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
-	vibejsonsimd "github.com/thesyncim/vibejson/simd"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -142,18 +140,10 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 				}
 			case CopyColumnFloat64:
 				v := cb.Floats[r]
-				if math.IsNaN(v) || math.IsInf(v, 0) {
+				var ok bool
+				if doc, ok = appendStoredFloat(doc, v); !ok {
 					return errors.New("non-finite float value is not supported")
 				}
-				if v == 0 {
-					v = 0
-				}
-				encoded, ok := vibejsonsimd.AppendFloat64(w.valBuf[:0], v)
-				if !ok {
-					encoded = strconv.AppendFloat(w.valBuf[:0], v, 'g', -1, 64)
-				}
-				w.valBuf = encoded
-				doc = append(doc, encoded...)
 				if cm.isPK {
 					pkFloat = v
 				}

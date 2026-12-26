@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/sql/driver"
 )
 
 const testSeedBaseTS = int64(1700000000000)
@@ -651,6 +651,8 @@ func TestKeysetOrRangeBoundEdgeCases(t *testing.T) {
 		})
 	}
 
+	db.SetMaxOpenConns(1)
+	driver.UseRowExecutor(t, db)
 	// Verify mid-table keyset OR range bound strictly prunes candidate rows
 	// compared to scanning the entire (tenant_id, bucket_id) prefix.
 	var tightPlan, widePlan string

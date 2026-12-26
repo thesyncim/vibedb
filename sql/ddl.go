@@ -218,9 +218,9 @@ type ColumnDef struct {
 	// floating-point (DOUBLE PRECISION, FLOAT, REAL).
 	ExactNumeric bool
 	// SQLType records specialized PostgreSQL type names (DATE, TIME, TIMESTAMP,
-	// TIMESTAMPTZ, UUID, BYTEA, NUMERIC, DATERANGE, TSVECTOR, VECTOR) for native
+	// TIMESTAMPTZ, UUID, BYTEA, NUMERIC, DOUBLE PRECISION, DATERANGE, TSVECTOR, VECTOR) for native
 	// pgwire OID emission and pg_catalog introspection. Empty for ordinary
-	// JSON/TEXT/INTEGER/BOOL/FLOAT.
+	// JSON/TEXT/BOOL/NUMBER.
 	SQLType string
 	// VectorDim records the declared dimension N for VECTOR(N) columns, or 0
 	// when unbounded or not a vector column.

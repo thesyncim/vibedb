@@ -9,8 +9,8 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibejson"
-	vibejsonsimd "github.com/thesyncim/vibejson/simd"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -574,10 +574,7 @@ func (e *CompactPrimaryTypedIngestEncoder) formatColumnWindow(
 			s := len(arena)
 			encoded, ok := appendFastShortFloat(arena, v)
 			if !ok {
-				encoded, ok = vibejsonsimd.AppendFloat64(arena, v)
-			}
-			if !ok {
-				encoded = strconv.AppendFloat(arena, v, 'g', -1, 64)
+				encoded = pginput.AppendFloat8(arena, v)
 			}
 			arena = encoded
 			spans[i*2] = int64(s)

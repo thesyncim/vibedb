@@ -132,7 +132,7 @@ func TestFullStackDurableRoundTripAcrossReopen(t *testing.T) {
 		t.Fatalf("reopened indexed SELECT keys = %v, want [committed]", got)
 	}
 	if path := actualAccessPath(t, c2,
-		`EXPLAIN ANALYZE SELECT id FROM docs WHERE grp = 'seed' ORDER BY id`,
+		`EXPLAIN ANALYZE SELECT id FROM docs WHERE grp = 'tx' ORDER BY id`,
 	); path != "exact-index" {
 		t.Fatalf("reopened indexed SELECT actual access path = %q, want %q",
 			path, "exact-index")

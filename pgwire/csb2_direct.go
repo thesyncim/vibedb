@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -1143,7 +1144,7 @@ func appendCSB2Float8TextField(dst []byte, v float64) []byte {
 		}
 	}
 	at := len(dst)
-	dst = appendFloat8Text(append(dst, 0, 0, 0, 0), v)
+	dst = pginput.AppendFloat8(append(dst, 0, 0, 0, 0), v)
 	dst[at+3] = byte(len(dst) - at - 4)
 	return dst
 }

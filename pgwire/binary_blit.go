@@ -7,6 +7,8 @@ import (
 	"math"
 	"slices"
 	"strconv"
+
+	"github.com/thesyncim/vibedb/internal/pginput"
 )
 
 // BlitKind selects the columnar binary encoding emitted into PostgreSQL
@@ -509,7 +511,7 @@ func appendTextDataRowsRef(dst []byte, cols []BlitColumn, nRows int) ([]byte, er
 				} else {
 					v = col.Float64[r]
 				}
-				dst = appendFloat8Text(dst, v)
+				dst = pginput.AppendFloat8(dst, v)
 			case BlitUUID:
 				u := col.UUIDData[r*16 : r*16+16]
 				hex.Encode(uuidHex[0:8], u[0:4])

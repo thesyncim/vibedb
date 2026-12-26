@@ -413,7 +413,7 @@ func (c *Table) pendingColumnarState(candidate *fileStoreState) bool {
 }
 
 // The writer holds the snapshot gate, reader fence and visibility mutex.
-// Leases name the exact physical root. Direct readers may be validating a
+// Leases name the checkpoint whose pages a state reads. Direct readers may be validating a
 // generation hint, so any active epoch still excludes all reusable records.
 // drained is the result of the structural writer's fenced registry scan.
 func (c *Table) columnarStateLocked(value fileStoreState, drained bool) *fileStoreState {
@@ -428,7 +428,7 @@ func (c *Table) columnarStateLocked(value fileStoreState, drained bool) *fileSto
 			if next == c.state.Load() || next == c.visibleState.Load() || next == c.durableState.Load() || next == c.primaryCheckpointBase || c.pendingColumnarState(next) {
 				continue
 			}
-			if !drained && c.leases.Pins(next.root.Generation) {
+			if !drained && c.leases.Pins(next.retentionGeneration()) {
 				continue
 			}
 			*next = value

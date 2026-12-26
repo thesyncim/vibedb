@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -1069,7 +1070,7 @@ func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
 	case cwptOpIntFloat8Text:
 		at := len(dst)
 		dst = append(dst, 0, 0, 0, 0)
-		dst = appendFloat8Text(dst, float64(p.ints[row]))
+		dst = pginput.AppendFloat8(dst, float64(p.ints[row]))
 		binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
 		return dst, nil
 
@@ -1200,7 +1201,7 @@ func emitPlanCell(dst []byte, p *cwptColPlan, row int) ([]byte, error) {
 			}
 			at := len(dst)
 			dst = append(dst, 0, 0, 0, 0)
-			dst = appendFloat8Text(dst, f)
+			dst = pginput.AppendFloat8(dst, f)
 			binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
 			return dst, nil
 		default:
@@ -1324,7 +1325,7 @@ func emitDictSlow(dst, raw, text []byte, op wireOp) ([]byte, error) {
 		}
 		at := len(dst)
 		dst = append(dst, 0, 0, 0, 0)
-		dst = appendFloat8Text(dst, f)
+		dst = pginput.AppendFloat8(dst, f)
 		binary.BigEndian.PutUint32(dst[at:], uint32(len(dst)-at-4))
 		return dst, nil
 	}

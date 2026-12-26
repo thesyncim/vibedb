@@ -341,6 +341,8 @@ func declaredSpecialSQLType(sqlType string) sqlast.SQLType {
 		return sqlast.SQLTypeInt4
 	case typedInt8:
 		return sqlast.SQLTypeInt8
+	case typedFloat8:
+		return sqlast.SQLTypeFloat8
 	case typedTimestamp:
 		return sqlast.SQLTypeTimestamp
 	case typedTimestampTZ:

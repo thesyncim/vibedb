@@ -541,6 +541,8 @@ func (f *colFilter) gather(b *colBatch, sel []int32) *colBatch {
 
 // colScan reads the needed columns of a table a leaf at a time.
 type colScan struct {
+	limit    int // rows to read, or negative
+	chunk    int // rows to read at a time, or zero for whole leaves
 	filter   *durable.ProjectionFilter
 	pointers []vibejson.CompiledPointer
 	scratch  durable.ColumnBlockScratch
@@ -562,7 +564,7 @@ func (s *colScan) each(run *colRun, snap *durable.Snapshot, lower, upper []byte,
 	if s.visit == nil {
 		s.visit, s.row = s.visitBlocks, s.visitRow
 	}
-	_, err := snap.VisitColumnBlocks(s.filter, lower, upper, false, -1, 0, nil, &s.scratch, s.visit, s.row)
+	_, err := snap.VisitColumnBlocks(s.filter, lower, upper, false, s.limit, s.chunk, nil, &s.scratch, s.visit, s.row)
 	clear(s.batch.cols)
 	s.run, s.emit = nil, nil
 	return err

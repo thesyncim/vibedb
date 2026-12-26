@@ -26,6 +26,7 @@ var postgresValues = []struct{ typ, input, text, binary string }{
 	{`float8`, `1e100`, `1e+100`, "54b249ad2594c37d"},
 	{`float8`, `-1.7976931348623157e308`, `-1.7976931348623157e+308`, "ffefffffffffffff"},
 	{`float8`, `5e-324`, `5e-324`, "0000000000000001"},
+	{`float8`, `'1.5'`, `1.5`, "3ff8000000000000"},
 	{`float8`, `12345678901234.5`, `12345678901234.5`, "42a674e79c5fe500"},
 	{`numeric`, `0`, `0`, "0000000000000000"},
 	{`numeric`, `0.00`, `0.00`, "0000000000000002"},
@@ -109,7 +110,6 @@ var postgresValues = []struct{ typ, input, text, binary string }{
 // refuses or returns differently from PostgreSQL 16.16. One that comes to match
 // moves to postgresValues.
 var postgresDifferences = []struct{ typ, input, text, binary string }{
-	{`float8`, `'1.5'`, `1.5`, "3ff8000000000000"},
 	{`float8`, `CAST('-0' AS float8)`, `-0`, "8000000000000000"},
 	{`float8`, `'NaN'`, `NaN`, "7ff8000000000000"},
 	{`float8`, `'Infinity'`, `Infinity`, "7ff0000000000000"},

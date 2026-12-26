@@ -1456,6 +1456,10 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 			anyBig = true
 		}
 		if !live {
+			if !c.copiesColumns(t.meta) {
+				c.db.mu.RUnlock()
+				return nil, false, nil
+			}
 			needBuild[i] = true
 			anyMissing = true
 		}
@@ -1541,9 +1545,6 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 	for i := 0; i < numTables; i++ {
 		if !needBuild[i] {
 			continue
-		}
-		if s.query.HasColumnPlan() && !c.exec.Options.RowExecutor {
-			return nil, false, nil // reads the stored columns without a copy
 		}
 		var err error
 		if idxs[i], deltas[i], err = cols[i].BuildVRS1(jc.schemas[i], jc.pkCols[i]); err != nil {

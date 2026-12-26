@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -223,7 +224,7 @@ func AppendVRT1AsCanonicalJSON(dst []byte, schema *TypedTupleSchema, src []byte)
 			if math.IsNaN(f) || math.IsInf(f, 0) {
 				return dst, fmt.Errorf("%w: non-finite float64 at col %d", ErrTypedTupleCorrupt, i)
 			}
-			dst = strconv.AppendFloat(dst, f, 'g', -1, 64)
+			dst = pginput.AppendFloat8(dst, f)
 		case TypedColBool:
 			b := fixed[c.offset]
 			if b > 1 {

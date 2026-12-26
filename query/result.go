@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -497,7 +498,7 @@ func (c Cell) AppendJSON(dst []byte) []byte {
 		if c.flag&cellInteger != 0 {
 			return strconv.AppendInt(dst, int64(c.word), 10)
 		}
-		return strconv.AppendFloat(dst, math.Float64frombits(c.word), 'g', -1, 64)
+		return pginput.AppendFloat8(dst, math.Float64frombits(c.word))
 	case TypeString:
 		return appendJSONString(dst, c.text)
 	case TypeBool:

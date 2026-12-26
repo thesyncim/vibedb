@@ -2,6 +2,7 @@ package query
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -24,14 +25,15 @@ type colWorker struct {
 	block *colBlock
 	run   colRun
 	err   error
-	upper []byte
 }
 
 // colSpans deals out key ranges.
 type colSpans struct {
 	mu     sync.Mutex
 	cursor durable.SpanCursor
-	lower  []byte
+	lower  []byte // of the next range
+	first  []byte // the end of the first range, until a worker takes it
+	upper  []byte // of all ranges
 	done   bool
 	stop   atomic.Bool // no more rows are needed, or a worker failed
 }
@@ -45,13 +47,20 @@ func (s *colSpans) next(w *colWorker) (bool, error) {
 	}
 	d := w.block.driver
 	d.lower = append(d.lower[:0], s.lower...)
-	upper, more, err := s.cursor.Next(w.upper[:0])
-	if err != nil {
-		return false, err
+	if len(s.first) != 0 {
+		d.upper = append(d.upper[:0], s.first...)
+		s.first = nil
+	} else {
+		upper, more, err := s.cursor.Next(d.upper[:0])
+		if err != nil {
+			return false, err
+		}
+		d.upper = upper
+		if s.done = !more; s.done {
+			d.upper = append(d.upper[:0], s.upper...)
+		}
 	}
-	w.upper, d.upper = upper, upper
-	s.lower = append(s.lower[:0], upper...)
-	s.done = !more
+	s.lower = append(s.lower[:0], d.upper...)
 	return true, nil
 }
 
@@ -65,6 +74,23 @@ func (b *colBlock) scanDriver() error {
 	if workers < 2 {
 		return b.driver.each(b.drive)
 	}
+	snap, ok := b.run.snapshot(b.driver.table)
+	if !ok {
+		return errColumnPlan
+	}
+	spans := &colSpans{lower: slices.Clone(b.driver.lower), upper: b.driver.upper}
+	if err := snap.Spans(&spans.cursor, spans.lower, spans.upper, colSpanRows, colSpanBytes); err != nil {
+		return err
+	}
+	defer spans.cursor.Close()
+	first, more, err := spans.cursor.Next(nil)
+	if err != nil {
+		return err
+	}
+	if !more { // a short range of a large table
+		return b.driver.each(b.drive)
+	}
+	spans.first = first
 	p := b.plan
 	for len(p.crew) < workers {
 		block := compileColumnPlan(p.tree)
@@ -75,15 +101,6 @@ func (b *colBlock) scanDriver() error {
 		block.attach(&w.run)
 		p.crew = append(p.crew, w)
 	}
-	snap, ok := b.run.snapshot(b.driver.table)
-	if !ok {
-		return errColumnPlan
-	}
-	spans := &colSpans{}
-	if err := snap.Spans(&spans.cursor, nil, nil, colSpanRows, colSpanBytes); err != nil {
-		return err
-	}
-	defer spans.cursor.Close()
 	var wg sync.WaitGroup
 	for _, w := range p.crew[:workers] {
 		if !w.join(b) {
@@ -122,7 +139,7 @@ func (b *colBlock) workers() int {
 	if err != nil {
 		return 0
 	}
-	if b.group == nil && len(b.output.order) == 0 && b.output.keep >= 0 {
+	if b.group == nil && b.output.unsorted() && b.output.keep >= 0 {
 		return 0 // stops after a few rows
 	}
 	// The codes of strings are a run's own, so a worker cannot probe with them.
