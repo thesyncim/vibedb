@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/thesyncim/vibedb/store/durable"
@@ -653,5 +655,186 @@ func TestTryExecSimpleInsertDoesNotKeepStatementText(t *testing.T) {
 				cur.Close()
 			}
 		})
+	}
+}
+
+func TestExecDirectPGv3InsertBatchCombinerAndBatchPGFTS(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "batch_insert.vdb")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	const conns = 16
+	sessions := make([]*Session, conns)
+	preps := make([]*Prepared, conns)
+	doNothingPreps := make([]*Prepared, conns)
+	for i := range conns {
+		sessions[i], err = db.NewSession(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sessions[i].Close()
+	}
+	for _, q := range []string{
+		`CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL, val INT NOT NULL, body TEXT NOT NULL, tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', body)) STORED)`,
+		`CREATE INDEX items_grp_idx ON items (grp)`,
+		`CREATE INDEX items_tsv_gin ON items USING gin (tsv)`,
+	} {
+		if _, err := sessions[0].Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range conns {
+		preps[i], err = sessions[i].Prepare(ctx, "INSERT INTO items (id, grp, val, body) VALUES ($1, $2, $3, $4)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer preps[i].Close()
+		doNothingPreps[i], err = sessions[i].Prepare(ctx, "INSERT INTO items (id, grp, val, body) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer doNothingPreps[i].Close()
+	}
+
+	body := []byte("consensus raft batch index")
+
+	// Seed row 1 via standard SQL so the table collection is opened lazily.
+	if _, err := sessions[0].Exec(ctx, "INSERT INTO items (id, grp, val, body) VALUES (1, 1, 10, 'consensus raft batch index')"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Uncontended k==1 insert must bypass combiner queue and leave leaderState idle (0).
+	var row [1]DirectInsertRow
+	var aff [1]int64
+	var errs [1]error
+	row[0].Args[0] = DirectInsertArg{IntVal: 2}
+	row[0].Args[1] = DirectInsertArg{IntVal: 2}
+	row[0].Args[2] = DirectInsertArg{IntVal: 20}
+	row[0].Args[3] = DirectInsertArg{TextVal: body, IsText: true}
+	handled := preps[0].ExecDirectPGv3InsertBatch(ctx, row[:], 4, aff[:], errs[:])
+	if !handled || errs[0] != nil || aff[0] != 1 {
+		t.Fatalf("1c k=1 insert failed: handled=%v aff=%d err=%v", handled, aff[0], errs[0])
+	}
+	if st := db.connector.db.tables["items"].directCombiner.leaderState.Load(); st != 0 {
+		t.Fatalf("1c k=1 insert left leaderState=%d, want 0", st)
+	}
+	// Single-row duplicate PK must return ErrDuplicatePrimaryKey via outErrs[0].
+	row[0].Args[0] = DirectInsertArg{IntVal: 1}
+	if !preps[0].ExecDirectPGv3InsertBatch(ctx, row[:], 4, aff[:], errs[:]) {
+		t.Fatal("1c k=1 dup insert returned handled=false, want true with ErrDuplicatePrimaryKey")
+	}
+	if !errors.Is(errs[0], ErrDuplicatePrimaryKey) || aff[0] != 0 {
+		t.Fatalf("1c k=1 dup insert = (aff=%d, err=%v), want (0, ErrDuplicatePrimaryKey)", aff[0], errs[0])
+	}
+
+	// Concurrent 16-session k==1 inserts + duplicate PKs through directCombiner.
+	const per = 10
+	var dupErrs atomic.Int64
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for w := range conns {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			var r [1]DirectInsertRow
+			var a [1]int64
+			var e [1]error
+			r[0].Args[3] = DirectInsertArg{TextVal: body, IsText: true}
+			<-start
+			// Intentional duplicate of id=1.
+			r[0].Args[0] = DirectInsertArg{IntVal: 1}
+			r[0].Args[1] = DirectInsertArg{IntVal: 1}
+			r[0].Args[2] = DirectInsertArg{IntVal: 99}
+			if !preps[w].ExecDirectPGv3InsertBatch(ctx, r[:], 4, a[:], e[:]) {
+				t.Errorf("w=%d dup k=1 returned handled=false", w)
+			} else if errors.Is(e[0], ErrDuplicatePrimaryKey) && a[0] == 0 {
+				dupErrs.Add(1)
+			} else {
+				t.Errorf("w=%d dup k=1 = (%d, %v), want (0, ErrDuplicatePrimaryKey)", w, a[0], e[0])
+			}
+			for i := range per {
+				id := int64(100 + w*per + i)
+				r[0].Args[0] = DirectInsertArg{IntVal: id}
+				r[0].Args[1] = DirectInsertArg{IntVal: (id % 8) + 1}
+				r[0].Args[2] = DirectInsertArg{IntVal: id}
+				if !preps[w].ExecDirectPGv3InsertBatch(ctx, r[:], 4, a[:], e[:]) || e[0] != nil || a[0] != 1 {
+					t.Errorf("w=%d i=%d id=%d: aff=%d err=%v", w, i, id, a[0], e[0])
+					return
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+	if got := dupErrs.Load(); got != conns {
+		t.Fatalf("dupErrs = %d, want %d", got, conns)
+	}
+
+	// k>1 batch insert exercising LatestContainsKeys + pgftsOnPutNewTSVEntriesBatchLocked.
+	var batchRows [8]DirectInsertRow
+	var batchAff [8]int64
+	var batchErrs [8]error
+	for i := range 8 {
+		id := int64(1000 + i)
+		batchRows[i].Args[0] = DirectInsertArg{IntVal: id}
+		batchRows[i].Args[1] = DirectInsertArg{IntVal: (id % 8) + 1}
+		batchRows[i].Args[2] = DirectInsertArg{IntVal: id}
+		batchRows[i].Args[3] = DirectInsertArg{TextVal: body, IsText: true}
+	}
+	if !preps[0].ExecDirectPGv3InsertBatch(ctx, batchRows[:], 4, batchAff[:], batchErrs[:]) {
+		t.Fatal("k=8 batch insert returned handled=false")
+	}
+	for i := range 8 {
+		if batchErrs[i] != nil || batchAff[i] != 1 {
+			t.Fatalf("k=8 batch[%d] = (%d, %v), want (1, nil)", i, batchAff[i], batchErrs[i])
+		}
+	}
+
+	// k>1 with existing PK and no ON CONFLICT must fail closed (handled=false, zero side effects).
+	batchRows[3].Args[0] = DirectInsertArg{IntVal: 1}
+	batchRows[4].Args[0] = DirectInsertArg{IntVal: 2004}
+	for i := range 8 {
+		batchAff[i] = -7
+		batchErrs[i] = nil
+	}
+	if preps[0].ExecDirectPGv3InsertBatch(ctx, batchRows[:], 4, batchAff[:], batchErrs[:]) {
+		t.Fatal("k=8 batch with existing PK returned handled=true, want false")
+	}
+	if batchAff[0] != -7 || batchAff[4] != -7 {
+		t.Fatalf("fail-closed batch mutated outAffected: %v", batchAff)
+	}
+
+	// k>1 ON CONFLICT DO NOTHING must skip existing keys and insert new ones.
+	batchRows[0].Args[0] = DirectInsertArg{IntVal: 1}
+	batchRows[1].Args[0] = DirectInsertArg{IntVal: 3001}
+	batchRows[2].Args[0] = DirectInsertArg{IntVal: 1000}
+	batchRows[3].Args[0] = DirectInsertArg{IntVal: 3003}
+	if !doNothingPreps[0].ExecDirectPGv3InsertBatch(ctx, batchRows[:4], 4, batchAff[:4], batchErrs[:4]) {
+		t.Fatal("k=4 ON CONFLICT DO NOTHING returned handled=false")
+	}
+	wantAff := [4]int64{0, 1, 0, 1}
+	for i, want := range wantAff {
+		if batchErrs[i] != nil || batchAff[i] != want {
+			t.Fatalf("doNothing[%d] = (%d, %v), want (%d, nil)", i, batchAff[i], batchErrs[i], want)
+		}
+	}
+
+	wantTotal := int64(2 + conns*per + 8 + 2)
+	rows, err := sessions[0].Query(ctx, "SELECT COUNT(*) FROM items WHERE tsv @@ to_tsquery('english', 'consensus')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rows.Next() {
+		_ = rows.Close()
+		t.Fatal("missing FTS COUNT(*) row")
+	}
+	gotFTS, ok := rows.Cell(0).Int64()
+	_ = rows.Close()
+	if !ok || gotFTS != wantTotal {
+		t.Fatalf("FTS COUNT(*) = (%d, %v), want %d", gotFTS, ok, wantTotal)
 	}
 }

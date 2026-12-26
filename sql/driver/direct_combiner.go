@@ -17,13 +17,13 @@ import (
 const (
 	directWriteMaxBatch = 64
 
-	// On fsync/fdatasync (~22µs barriers), spin briefly with a zero-sleep
-	// adaptive quiet-gap so all active concurrent connections coalesce into one
+	// On fsync/fdatasync (~22-80µs barriers), spin briefly with a zero-sleep
+	// adaptive quiet-gap so active concurrent connections coalesce into one
 	// PrepareBatch + pwrite + fsync without stalling idle or sparse waves.
 	// Uncontended single-client callers never enter this wait (lastBatchSize==0).
-	directWriteHoldFastSync     = 60 * time.Microsecond
-	directWriteWaitFastSync     = 45 * time.Microsecond
-	directWriteQuietGapFastSync = 10 * time.Microsecond
+	directWriteHoldFastSync     = 200 * time.Microsecond
+	directWriteWaitFastSync     = 150 * time.Microsecond
+	directWriteQuietGapFastSync = 35 * time.Microsecond
 
 	// On F_FULLFSYNC (~3-5ms barriers), sleep in 20µs slices with an adaptive
 	// quiet gap so every returning peer joins a single device barrier even
@@ -396,7 +396,20 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 	if !fullSync {
 		var nextLeader *directWriteReq
 		dc.mu.Lock()
-		updateDirectWriteBatchStats(dc, n)
+		if n >= 2 {
+			updateDirectWriteBatchStats(dc, n)
+		} else if qn := int32(len(dc.queue)); qn > 0 {
+			if dc.lastBatchSize.Load() < qn+1 {
+				dc.lastBatchSize.Store(qn + 1)
+			}
+			if dc.peakBatch.Load() < qn+1 {
+				dc.peakBatch.Store(qn + 1)
+			}
+		} else {
+			dc.lastBatchSize.Store(0)
+			dc.peakBatch.Store(0)
+			dc.smallStreak = 0
+		}
 		if len(dc.queue) > 0 {
 			nextLeader = popDirectWriteLeaderLocked(dc)
 		} else {

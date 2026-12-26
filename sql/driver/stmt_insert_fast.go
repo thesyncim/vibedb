@@ -783,6 +783,8 @@ type fastInsertBatchScratch struct {
 	typedCols [fastInsertBatchInlineCap][simpleInsertMaxCols]durable.ExactTypedColumn
 	typedCnt  [fastInsertBatchInlineCap]int
 	entries   [fastInsertBatchInlineCap]durable.TypedInsertEntry
+	keysBuf   [fastInsertBatchInlineCap][]byte
+	foundBuf  [fastInsertBatchInlineCap]bool
 	published [fastInsertBatchInlineCap]bool
 	errs      [fastInsertBatchInlineCap]error
 }
@@ -870,6 +872,7 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 	defer func() {
 		sc.spec = simpleInsertSpec{}
 		clear(sc.keyStrs[:k])
+		clear(sc.keysBuf[:k])
 		for i := range k {
 			clear(sc.typedCols[i][:sc.typedCnt[i]])
 			sc.entries[i] = durable.TypedInsertEntry{}
@@ -1122,18 +1125,102 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 		}
 	}
 
+	if k == 1 && !ins.OnConflictDoNothing {
+		entry := &sc.entries[0]
+		if t.directCombiner.shouldQueue(t) {
+			req := directWriteReqPool.Get().(*directWriteReq)
+			req.kind = directWriteInsert
+			req.tableName = ins.Table
+			req.epoch = epoch
+			req.key = entry.Key
+			req.doc = entry.Doc
+			req.typedCols = entry.TypedCols
+			req.hasGen = plan.hasGen
+			req.genColPath = plan.genColPath
+			if plan.hasGen {
+				req.tsv = &sc.tsv[0]
+			}
+			_, _, retry, derr := db.submitDirectWrite(t, req)
+			if retry {
+				return false
+			}
+			if derr != nil {
+				outAffected[0] = 0
+				outErrs[0] = mapDurableUniqueConstraintError(derr)
+				return true
+			}
+			outAffected[0] = 1
+			outErrs[0] = nil
+			return true
+		}
+		// shouldQueue succeeded in t.claim.TryLock(); hold table directly.
+		db.mu.list(t.collection)
+		t.collection.HoldAcks()
+		drainNow := false
+		found, err := col.LatestContainsKey(entry.Key)
+		if err == nil && found {
+			err = fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, entry.Key)
+		}
+		if err == nil {
+			before := col.LatestGeneration()
+			_, err = col.PutWithTypedColumns(entry.Key, entry.Doc, entry.TypedCols)
+			if err == nil || col.LatestGeneration() != before {
+				if !t.conflicts.recordWriteNoActiveAtomic() {
+					drainNow = enqueuePendingConflict(db, t, string(entry.Key), nil, 0)
+				}
+				if plan.hasGen {
+					db.pgftsOnPutNewTSVLocked(ins.Table, t, string(entry.Key), plan.genColPath, &sc.tsv[0], entry.Doc)
+				} else {
+					db.pgftsOnPutNewTSVLocked(ins.Table, t, string(entry.Key), "", nil, entry.Doc)
+				}
+			}
+		}
+		ack := t.releaseTable()
+		db.mu.RUnlock()
+		if drainNow {
+			db.mu.Lock()
+			db.drainPendingConflictsLocked()
+			db.mu.Unlock()
+		}
+		if ackErr := ack.Wait(); err == nil {
+			err = ackErr
+		}
+		if err != nil {
+			outAffected[0] = 0
+			outErrs[0] = mapDurableUniqueConstraintError(err)
+			return true
+		}
+		outAffected[0] = 1
+		outErrs[0] = nil
+		return true
+	}
+
 	db.claimTable(t)
+	candKeys := sc.keysBuf[:k]
+	for r := range k {
+		candKeys[r] = sc.entries[r].Key
+	}
+	foundBuf := sc.foundBuf[:k]
+	if err := col.LatestContainsKeys(candKeys, foundBuf); err != nil {
+		ack := t.releaseTable()
+		db.mu.RUnlock()
+		_ = ack.Wait() // nothing was written
+		return false
+	}
+	if !ins.OnConflictDoNothing {
+		for r := range k {
+			if foundBuf[r] {
+				ack := t.releaseTable()
+				db.mu.RUnlock()
+				_ = ack.Wait() // nothing was written
+				return false
+			}
+		}
+	}
 	entries := sc.entries[:0]
 	for r := range k {
-		found, err := col.LatestContainsKey(sc.entries[r].Key)
-		if err != nil || found && !ins.OnConflictDoNothing {
-			ack := t.releaseTable()
-			db.mu.RUnlock()
-			_ = ack.Wait() // nothing was written
-			return false
-		}
 		outAffected[r], outErrs[r] = 0, nil
-		if !found {
+		if !foundBuf[r] {
 			sc.rows[len(entries)] = r
 			entries = append(entries, sc.entries[r])
 		}
@@ -1142,8 +1229,10 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 	for i := range entries {
 		entries[i].Before = before
 	}
-	col.SubmitTypedInsertBatch(entries, sc.published[:len(entries)], sc.errs[:len(entries)])
+	pub := sc.published[:len(entries)]
+	col.SubmitTypedInsertBatch(entries, pub, sc.errs[:len(entries)])
 	drainNow := false
+	anyPub := false
 	for i := range entries {
 		r := sc.rows[i]
 		if err := sc.errs[i]; err == nil {
@@ -1151,18 +1240,17 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 		} else if !ins.OnConflictDoNothing || !errors.Is(err, store.ErrUniqueIndexViolation) {
 			outErrs[r] = mapDurableUniqueConstraintError(err)
 		}
-		if !sc.published[i] {
+		if !pub[i] {
 			continue
 		}
+		anyPub = true
 		if !t.conflicts.recordWriteNoActiveAtomic() &&
 			enqueuePendingConflict(db, t, string(entries[i].Key), nil, 0) {
 			drainNow = true
 		}
-		if plan.hasGen {
-			db.pgftsOnPutNewTSVLocked(ins.Table, t, string(entries[i].Key), plan.genColPath, &sc.tsv[r], entries[i].Doc)
-		} else {
-			db.pgftsOnPutNewTSVLocked(ins.Table, t, string(entries[i].Key), "", nil, entries[i].Doc)
-		}
+	}
+	if anyPub {
+		db.pgftsOnPutNewTSVEntriesBatchLocked(ins.Table, t, entries, pub, sc.rows[:len(entries)], plan.hasGen, plan.genColPath, sc.tsv[:])
 	}
 	ack := t.releaseTable()
 	db.mu.RUnlock()
