@@ -141,6 +141,9 @@ func (s *Snapshot) VisitMasksProjectedBounds(
 			bytes.Compare(s.maskGroups[groupAt+1].floor, lower) <= 0 {
 			continue
 		}
+		if group.selected[0]|group.selected[1]|group.selected[2]|group.selected[3] == 0 {
+			continue
+		}
 		var (
 			stripe  storeio.CompactPrimaryStripeView
 			header  storeio.PageHeader
@@ -198,11 +201,15 @@ func (s *Snapshot) VisitMasksProjectedBounds(
 			}
 		}
 		leafLower, leafUpper, leafExclusive := lower, upper, lowerExclusive
-		interior := groupAt > 0 && groupAt+1 < len(s.maskGroups) &&
-			(len(lower) == 0 || bytes.Compare(group.floor, lower) > 0) &&
-			(len(upper) == 0 || bytes.Compare(s.maskGroups[groupAt+1].floor, upper) < 0)
-		if interior {
-			leafLower, leafUpper, leafExclusive = nil, nil, false
+		if len(lower) != 0 && groupAt > 0 {
+			cmpFloor := bytes.Compare(group.floor, lower)
+			if cmpFloor > 0 || (cmpFloor == 0 && !lowerExclusive) {
+				leafLower, leafExclusive = nil, false
+			}
+		}
+		if len(upper) != 0 && groupAt+1 < len(s.maskGroups) &&
+			bytes.Compare(s.maskGroups[groupAt+1].floor, upper) <= 0 {
+			leafUpper = nil
 		}
 		waiting := s.waitingLeaf(group.bucket)
 		var nRows int
@@ -227,7 +234,7 @@ func (s *Snapshot) VisitMasksProjectedBounds(
 		case waiting:
 			rawScratch, err = s.rangePrimaryOverlayMaskedLeaf(
 				header, payload, group.bucket, bounds, group.selected,
-				lower, upper, lowerExclusive, rawScratch,
+				leafLower, leafUpper, leafExclusive, rawScratch,
 				func(_ store.Location, key, value []byte) error {
 					return onRaw(key, value)
 				},
@@ -236,7 +243,7 @@ func (s *Snapshot) VisitMasksProjectedBounds(
 			rawScratch, err = stripe.VisitSelectedPostingRows(
 				group.selected, rawScratch,
 				func(_ uint8, key, raw []byte, overflow bool) error {
-					if !rawKeyWithinBounds(key, lower, upper, lowerExclusive) {
+					if !rawKeyWithinBounds(key, leafLower, leafUpper, leafExclusive) {
 						return nil
 					}
 					value := raw
@@ -318,6 +325,9 @@ func (s *Snapshot) projectWaitingLeaf(
 			records[puts] = index
 			puts++
 		}
+	}
+	if fromLeaf[0]|fromLeaf[1]|fromLeaf[2]|fromLeaf[3] == 0 && puts == 0 {
+		return 0, true, nil
 	}
 	skipKeys = skipKeys && len(lower) == 0 && len(upper) == 0
 	rows, projected, err := stripe.ExtractMaskColumnsSkipKeys(
