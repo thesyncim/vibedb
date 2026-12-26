@@ -3,6 +3,8 @@ package query
 import (
 	"bytes"
 	"errors"
+	"hash/maphash"
+	"math/bits"
 
 	"github.com/thesyncim/vibedb/internal/colview"
 )
@@ -84,20 +86,14 @@ func (d *yannakakisBytesDict) intern(b []byte) int64 {
 }
 
 func yannakakisHashBytes(b []byte) uint64 {
-	var h uint64 = 14695981039346656037
-	for _, c := range b {
-		h ^= uint64(c)
-		h *= 1099511628211
-	}
-	return h
+	return maphash.Bytes(joinBloomSeed, b)
 }
 
 func nextPow2Bits(n int) uint {
-	var p uint
-	for (1 << p) < n {
-		p++
+	if n <= 1 {
+		return 0
 	}
-	return p
+	return uint(bits.Len(uint(n - 1)))
 }
 
 // YannakakisLiveRunner bridges internal/colview multi-table star, chain, and

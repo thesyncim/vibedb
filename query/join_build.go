@@ -185,9 +185,7 @@ func (b *joinBuild) index() error {
 	} else {
 		b.buckets = b.buckets[:buckets]
 	}
-	for i := range b.buckets {
-		b.buckets[i] = joinBuildEmpty
-	}
+	fillRelationJoinBucketsEmpty(b.buckets)
 	b.mask = uint32(buckets - 1)
 	b.next = resize(b.next, len(b.values))
 	useBloom := !b.bloomDisabled && len(b.values) >= joinBuildBloomMinEntries
