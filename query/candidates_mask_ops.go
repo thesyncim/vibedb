@@ -181,7 +181,7 @@ func (p *compiledPredicate) usesPrefixRangeWorkspace(
 		return p.containPlan != nil && p.containPlan.usesPrefixRangeWorkspace(paths, indexes, w)
 	case predAnd:
 		var scratch [store.MaxIndexColumns]vibejson.Index
-		plan, havePlan := p.bestCompoundPlanInto(paths, indexes, w, true, &scratch)
+		plan, havePlan := p.bestCompoundPlanIntoWithStats(paths, indexes, w, true, &scratch, planner.TableStatistic{})
 		if havePlan && !plan.fullExact {
 			return true
 		}
@@ -266,16 +266,13 @@ func (p *compiledPredicate) membership(w *Workspace) (lits []scalar, needles []v
 	return b.lits, b.needles, true
 }
 
-// membershipBounded reports whether an In leaf can be answered from the index
-// catalog. An empty membership is bounded without any index — it matches no
-// row, and an empty candidate set proves that exactly. Otherwise every
-// alternative must carry a scalar needle (compilation drops all of them if any
-// one does not, so a partial, unsound bound cannot arise) and the path must
-// have a ready single-column exact index.
-func (p *compiledPredicate) membershipBounded(paths []compiledPath, indexes []store.IndexInfo, w *Workspace) bool {
-	return p.membershipBoundedWithRanges(paths, indexes, w, false)
-}
-
+// membershipBoundedWithRanges reports whether an In leaf can be answered from
+// the index catalog. An empty membership is bounded without any index — it
+// matches no row, and an empty candidate set proves that exactly. Otherwise
+// every alternative must carry a scalar needle (compilation drops all of them
+// if any one does not, so a partial, unsound bound cannot arise) and the path
+// must have a ready single-column exact index (or a leading compound index
+// when ranges are enabled).
 func (p *compiledPredicate) membershipBoundedWithRanges(paths []compiledPath, indexes []store.IndexInfo, w *Workspace, ranges bool) bool {
 	lits, needles, bindable := p.membership(w)
 	if !bindable {
@@ -298,22 +295,10 @@ func (p *compiledPredicate) membershipBoundedWithRanges(paths []compiledPath, in
 	return false
 }
 
-// equalityNeedle resolves the exact scalar value for a static or execution-
-// bound equality. present=false with bindable=true is a bound SQL NULL: the
-// comparison is UNKNOWN for every row and therefore has the exact empty
-// candidate set without touching an index.
-func (p *compiledPredicate) equalityNeedle(w *Workspace) (
-	needle vibejson.Index,
-	present bool,
-	bindable bool,
-) {
-	return p.comparisonNeedle(w)
-}
-
-// comparisonNeedle resolves the typed scalar endpoint of any comparison.
-// Equality keeps its historical wrapper below; ordered range candidates use
-// this broader spelling so static and late-bound comparisons share one NULL
-// and binding rule.
+// comparisonNeedle resolves the typed scalar endpoint of any static or
+// execution-bound comparison. present=false with bindable=true is a bound SQL
+// NULL: the comparison is UNKNOWN for every row and therefore has the exact
+// empty candidate set without touching an index.
 func (p *compiledPredicate) comparisonNeedle(w *Workspace) (
 	needle vibejson.Index,
 	present bool,
@@ -395,7 +380,7 @@ func (p *compiledPredicate) canBoundWithRanges(
 		return singleColumnTinIndex(p.indexPath(paths), indexes)
 	case predAnd:
 		var scratch [store.MaxIndexColumns]vibejson.Index
-		if _, ok := p.bestCompoundPlanInto(paths, indexes, w, ranges, &scratch); ok {
+		if _, ok := p.bestCompoundPlanIntoWithStats(paths, indexes, w, ranges, &scratch, planner.TableStatistic{}); ok {
 			return true
 		}
 		for _, kid := range p.kids {
@@ -451,14 +436,14 @@ func (p *compiledPredicate) canAnswerExactly(paths []compiledPath, indexes []sto
 		if p.op != Eq {
 			return false
 		}
-		_, present, bindable := p.equalityNeedle(w)
+		_, present, bindable := p.comparisonNeedle(w)
 		if !bindable || !present {
 			return bindable
 		}
 		_, ok := singleColumnIndex(p.indexPath(paths), indexes)
 		return ok
 	case predIn, predInBound, predSQLInBound:
-		return p.membershipBounded(paths, indexes, w)
+		return p.membershipBoundedWithRanges(paths, indexes, w, false)
 	case predContains:
 		return p.containPlan != nil && p.containPlan.canAnswerExactly(paths, indexes, w)
 	case predAnd:
@@ -502,7 +487,7 @@ func (p *compiledPredicate) maxExactProbeColumns(
 ) int {
 	switch p.kind {
 	case predCmp, predCmpBound:
-		_, present, bindable := p.equalityNeedle(w)
+		_, present, bindable := p.comparisonNeedle(w)
 		if !bindable || !present {
 			return 0
 		}
@@ -579,16 +564,6 @@ func (p *compiledPredicate) coveredByCompoundPlan(
 	return false
 }
 
-func (p *compiledPredicate) bestCompoundPlanInto(
-	paths []compiledPath,
-	indexes []store.IndexInfo,
-	w *Workspace,
-	allowPrefixRange bool,
-	dst *[store.MaxIndexColumns]vibejson.Index,
-) (compoundPlan, bool) {
-	return p.bestCompoundPlanIntoWithStats(paths, indexes, w, allowPrefixRange, dst, planner.TableStatistic{})
-}
-
 func (p *compiledPredicate) bestCompoundPlanIntoWithStats(
 	paths []compiledPath,
 	indexes []store.IndexInfo,
@@ -629,27 +604,12 @@ func (p *compiledPredicate) bestCompoundPlanIntoWithStats(
 			break
 		}
 		fullExact := prefixLen == int(index.ColumnCount)
-		if !allowPrefixRange {
-			if !fullExact {
-				continue
-			}
-			cand := compoundPlan{
-				index:     index,
-				prefixLen: prefixLen,
-				inPos:     inPos,
-				inLeaf:    inLeaf,
-				inCount:   inCount,
-				eqLeaves:  eqLeaves,
-				fullExact: true,
-			}
-			if betterCompoundPlan(cand, best, p, paths, w, stats) {
-				best, bestValues = cand, values
-			}
-			continue
-		}
 		var span store.IndexRange
 		hasRange := false
 		if !fullExact {
+			if !allowPrefixRange {
+				continue
+			}
 			span, hasRange = p.findRangeBounds(index.Columns[prefixLen], paths, w)
 			// When prefixLen == 0, an open-upper leading-column range (>, >=)
 			// accepts JSON containers on column 0 which exact indexes omit.
@@ -659,8 +619,6 @@ func (p *compiledPredicate) bestCompoundPlanIntoWithStats(
 			if prefixLen == 0 && hasRange && !span.HasUpper {
 				span, hasRange = store.IndexRange{}, false
 			}
-		}
-		if !fullExact {
 			// Durable compound exact indexes emit the longest leading scalar
 			// prefix (1..N), so any non-empty leftmost prefix (or leading
 			// upper-bounded range) is a sound candidate superset even when
@@ -949,7 +907,7 @@ func (p *compiledPredicate) bestCompoundIndex(paths []compiledPath, indexes []st
 
 func (p *compiledPredicate) findEquality(path string, paths []compiledPath, w *Workspace) (vibejson.Index, *compiledPredicate, bool) {
 	if (p.kind == predCmp || p.kind == predCmpBound) && p.op == Eq && p.indexPath(paths) == path {
-		value, present, bindable := p.equalityNeedle(w)
+		value, present, bindable := p.comparisonNeedle(w)
 		return value, p, present && bindable
 	}
 	if p.kind == predAnd {

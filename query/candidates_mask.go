@@ -176,14 +176,7 @@ func candidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps s
 		}
 		path := p.indexPath(paths)
 		if index, ok := singleColumnIndex(path, indexes); ok {
-			out := w.nextStoreMasks()
-			w.needleScratch[0] = needle
-			var err error
-			if requireExact {
-				out, err = snapshot.AppendIndexMasks(out, index.Name, w.needleScratch[:1]...)
-			} else {
-				out, err = snapshot.AppendIndexCandidateMasks(out, index.Name, w.needleScratch[:1]...)
-			}
+			out, err := appendSingleIndexMasks(w.nextStoreMasks(), snapshot, index.Name, needle, w, requireExact)
 			if err != nil {
 				return nil, false, false, err
 			}
@@ -332,6 +325,59 @@ func complementCandidateMasks[S store.IndexSource](
 	return out, true, true, nil
 }
 
+type maskPingPong struct {
+	accSlot, probeSlot, mergeSlot int
+	acc                           []store.Mask
+}
+
+func newMaskPingPong(w *Workspace) maskPingPong {
+	return maskPingPong{
+		accSlot:   w.allocStoreMaskSlot(),
+		probeSlot: w.allocStoreMaskSlot(),
+		mergeSlot: w.allocStoreMaskSlot(),
+	}
+}
+
+func (m *maskPingPong) fold(w *Workspace, i int, probe []store.Mask) {
+	w.storeMasks[m.probeSlot] = probe
+	if i == 0 || len(m.acc) == 0 {
+		m.accSlot, m.probeSlot = m.probeSlot, m.accSlot
+		m.acc = probe
+		return
+	}
+	if len(probe) == 0 {
+		return
+	}
+	merged := unionStoreMasks(w.storeMasks[m.mergeSlot][:0], m.acc, probe)
+	w.storeMasks[m.mergeSlot] = merged
+	m.accSlot, m.mergeSlot = m.mergeSlot, m.accSlot
+	m.acc = merged
+}
+
+func appendSingleIndexMasks[S store.IndexSource](
+	dst []store.Mask,
+	snapshot S,
+	indexName string,
+	needle vibejson.Index,
+	w *Workspace,
+	requireExact bool,
+) ([]store.Mask, error) {
+	w.needleScratch[0] = needle
+	if requireExact {
+		return snapshot.AppendIndexMasks(dst, indexName, w.needleScratch[:1]...)
+	}
+	return snapshot.AppendIndexCandidateMasks(dst, indexName, w.needleScratch[:1]...)
+}
+
+func intersectInto(w *Workspace, acc []store.Mask, have bool, rows []store.Mask) ([]store.Mask, bool) {
+	if !have {
+		return rows, true
+	}
+	acc = intersectStoreMasks(w.nextStoreMasks(), acc, rows)
+	w.keepStoreMasks(acc)
+	return acc, true
+}
+
 func probeMembershipSingle[S store.IndexSource](
 	snapshot S,
 	indexName string,
@@ -340,14 +386,7 @@ func probeMembershipSingle[S store.IndexSource](
 	requireExact bool,
 ) ([]store.Mask, bool, bool, error) {
 	if len(needles) == 1 {
-		out := w.nextStoreMasks()
-		w.needleScratch[0] = needles[0]
-		var err error
-		if requireExact {
-			out, err = snapshot.AppendIndexMasks(out, indexName, w.needleScratch[:1]...)
-		} else {
-			out, err = snapshot.AppendIndexCandidateMasks(out, indexName, w.needleScratch[:1]...)
-		}
+		out, err := appendSingleIndexMasks(w.nextStoreMasks(), snapshot, indexName, needles[0], w, requireExact)
 		if err != nil {
 			return nil, false, false, err
 		}
@@ -355,38 +394,17 @@ func probeMembershipSingle[S store.IndexSource](
 		w.keepStoreMasks(out)
 		return out, true, requireExact, nil
 	}
-	accSlot := w.allocStoreMaskSlot()
-	probeSlot := w.allocStoreMaskSlot()
-	mergeSlot := w.allocStoreMaskSlot()
-	var acc []store.Mask
+	pp := newMaskPingPong(w)
 	for i := range needles {
-		w.needleScratch[0] = needles[i]
-		var probe []store.Mask
-		var err error
-		if requireExact {
-			probe, err = snapshot.AppendIndexMasks(w.storeMasks[probeSlot][:0], indexName, w.needleScratch[:1]...)
-		} else {
-			probe, err = snapshot.AppendIndexCandidateMasks(w.storeMasks[probeSlot][:0], indexName, w.needleScratch[:1]...)
-		}
-		w.storeMasks[probeSlot] = probe
+		probe, err := appendSingleIndexMasks(w.storeMasks[pp.probeSlot][:0], snapshot, indexName, needles[i], w, requireExact)
 		if err != nil {
+			w.storeMasks[pp.probeSlot] = probe
 			return nil, false, false, err
 		}
 		w.storeIndexProbes++
-		if i == 0 || len(acc) == 0 {
-			accSlot, probeSlot = probeSlot, accSlot
-			acc = probe
-			continue
-		}
-		if len(probe) == 0 {
-			continue
-		}
-		merged := unionStoreMasks(w.storeMasks[mergeSlot][:0], acc, probe)
-		w.storeMasks[mergeSlot] = merged
-		accSlot, mergeSlot = mergeSlot, accSlot
-		acc = merged
+		pp.fold(w, i, probe)
 	}
-	return acc, true, requireExact, nil
+	return pp.acc, true, requireExact, nil
 }
 
 func probeMembershipPrefix(
@@ -411,37 +429,24 @@ func probeMembershipPrefix(
 		w.keepStoreMasks(out)
 		return out, true, false, nil
 	}
-	accSlot := w.allocStoreMaskSlot()
-	probeSlot := w.allocStoreMaskSlot()
-	mergeSlot := w.allocStoreMaskSlot()
-	var acc []store.Mask
+	pp := newMaskPingPong(w)
 	for i := range needles {
 		w.needleScratch[0] = needles[i]
 		probe, bounded, err := prefixRanges.AppendIndexPrefixCandidateMasks(
-			w.storeMasks[probeSlot][:0], indexName, w.needleScratch[:1]...,
+			w.storeMasks[pp.probeSlot][:0], indexName, w.needleScratch[:1]...,
 		)
-		w.storeMasks[probeSlot] = probe
 		if err != nil {
+			w.storeMasks[pp.probeSlot] = probe
 			return nil, false, false, err
 		}
 		if !bounded {
+			w.storeMasks[pp.probeSlot] = probe
 			return nil, false, false, nil
 		}
 		w.storeIndexProbes++
-		if i == 0 || len(acc) == 0 {
-			accSlot, probeSlot = probeSlot, accSlot
-			acc = probe
-			continue
-		}
-		if len(probe) == 0 {
-			continue
-		}
-		merged := unionStoreMasks(w.storeMasks[mergeSlot][:0], acc, probe)
-		w.storeMasks[mergeSlot] = merged
-		accSlot, mergeSlot = mergeSlot, accSlot
-		acc = merged
+		pp.fold(w, i, probe)
 	}
-	return acc, true, false, nil
+	return pp.acc, true, false, nil
 }
 
 func probeCompoundOnce[S store.IndexSource](
@@ -508,75 +513,48 @@ func evalCompoundPlan[S store.IndexSource](
 		copy(wide, values[:plan.prefixLen])
 		probeNeedles = wide
 	}
-	if plan.inPos < 0 {
-		compoundMasks, bounded, err := probeCompoundOnce(
-			w.nextStoreMasks(), plan, probeNeedles, snapshot, caps, requireExact,
-		)
-		if err != nil {
-			return nil, false, false, err
-		}
-		if !bounded {
+	if plan.inPos >= 0 {
+		_, needles, bindable := plan.inLeaf.membership(w)
+		if !bindable || len(needles) == 0 {
 			return nil, false, false, nil
 		}
-		w.storeIndexProbes++
-		w.keepStoreMasks(compoundMasks)
-		recordCoveredCompoundCols(w, plan, -1)
-		return compoundMasks, true, plan.fullExact && requireExact, nil
+		if len(needles) > 1 {
+			pp := newMaskPingPong(w)
+			for i := range needles {
+				probeNeedles[plan.inPos] = needles[i]
+				probe, bounded, err := probeCompoundOnce(
+					w.storeMasks[pp.probeSlot][:0], plan, probeNeedles, snapshot, caps, requireExact,
+				)
+				if err != nil {
+					w.storeMasks[pp.probeSlot] = probe
+					return nil, false, false, err
+				}
+				if !bounded {
+					w.storeMasks[pp.probeSlot] = probe
+					return nil, false, false, nil
+				}
+				w.storeIndexProbes++
+				pp.fold(w, i, probe)
+			}
+			recordCoveredCompoundCols(w, plan, plan.inPos)
+			return pp.acc, true, plan.fullExact && requireExact, nil
+		}
+		probeNeedles[plan.inPos] = needles[0]
 	}
 
-	_, needles, bindable := plan.inLeaf.membership(w)
-	if !bindable || len(needles) == 0 {
+	compoundMasks, bounded, err := probeCompoundOnce(
+		w.nextStoreMasks(), plan, probeNeedles, snapshot, caps, requireExact,
+	)
+	if err != nil {
+		return nil, false, false, err
+	}
+	if !bounded {
 		return nil, false, false, nil
 	}
-	if len(needles) == 1 {
-		probeNeedles[plan.inPos] = needles[0]
-		compoundMasks, bounded, err := probeCompoundOnce(
-			w.nextStoreMasks(), plan, probeNeedles, snapshot, caps, requireExact,
-		)
-		if err != nil {
-			return nil, false, false, err
-		}
-		if !bounded {
-			return nil, false, false, nil
-		}
-		w.storeIndexProbes++
-		w.keepStoreMasks(compoundMasks)
-		recordCoveredCompoundCols(w, plan, -1)
-		return compoundMasks, true, plan.fullExact && requireExact, nil
-	}
-
-	accSlot := w.allocStoreMaskSlot()
-	probeSlot := w.allocStoreMaskSlot()
-	mergeSlot := w.allocStoreMaskSlot()
-	var acc []store.Mask
-	for i := range needles {
-		probeNeedles[plan.inPos] = needles[i]
-		probe, bounded, err := probeCompoundOnce(
-			w.storeMasks[probeSlot][:0], plan, probeNeedles, snapshot, caps, requireExact,
-		)
-		w.storeMasks[probeSlot] = probe
-		if err != nil {
-			return nil, false, false, err
-		}
-		if !bounded {
-			return nil, false, false, nil
-		}
-		w.storeIndexProbes++
-		if i == 0 || len(acc) == 0 {
-			accSlot, probeSlot = probeSlot, accSlot
-			acc = probe
-			continue
-		}
-		if len(probe) == 0 {
-			continue
-		}
-		merged := unionStoreMasks(w.storeMasks[mergeSlot][:0], acc, probe)
-		w.storeMasks[mergeSlot] = merged
-		accSlot, mergeSlot = mergeSlot, accSlot
-		acc = merged
-	}
-	recordCoveredCompoundCols(w, plan, plan.inPos)
-	return acc, true, plan.fullExact && requireExact, nil
+	w.storeIndexProbes++
+	w.keepStoreMasks(compoundMasks)
+	recordCoveredCompoundCols(w, plan, -1)
+	return compoundMasks, true, plan.fullExact && requireExact, nil
 }
 
 func evalCompoundFallbackLeaves[S store.IndexSource](
@@ -609,12 +587,7 @@ func evalCompoundFallbackLeaves[S store.IndexSource](
 		if len(rows) == 0 {
 			return nil, true, true, nil
 		}
-		if !have {
-			acc, have = rows, true
-		} else {
-			acc = intersectStoreMasks(w.nextStoreMasks(), acc, rows)
-			w.keepStoreMasks(acc)
-		}
+		acc, have = intersectInto(w, acc, have, rows)
 		if maskRowCountUpTo(acc, 0) == 0 {
 			return nil, true, true, nil
 		}
@@ -636,12 +609,7 @@ func evalCompoundFallbackLeaves[S store.IndexSource](
 					w.storeIndexProbes++
 					w.keepStoreMasks(out)
 					allExact = false
-					if !have {
-						acc, have = out, true
-					} else {
-						acc = intersectStoreMasks(w.nextStoreMasks(), acc, out)
-						w.keepStoreMasks(acc)
-					}
+					acc, have = intersectInto(w, acc, have, out)
 				}
 			}
 		}
@@ -754,12 +722,7 @@ func andCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, cap
 		if len(rows) == 0 {
 			return nil, true, true, nil
 		}
-		if !have {
-			acc, have = rows, true
-		} else {
-			acc = intersectStoreMasks(w.nextStoreMasks(), acc, rows)
-			w.keepStoreMasks(acc)
-		}
+		acc, have = intersectInto(w, acc, have, rows)
 
 		// An empty intersection is exact regardless of remaining conjuncts
 		// (0 AND X = 0), even when requireExact is true.
@@ -875,36 +838,12 @@ func matchCandidateMasks(
 		} else {
 			ids = tinSegPool.Match(shards, q, w.matchDocIDs[:0])
 		}
-		w.matchDocIDs = ids
-		if len(ids) == 0 {
-			return nil, true, false, nil
-		}
-		out := w.nextStoreMasks()
-		out = appendMatchMasks(out, ids)
-		if out == nil {
-			// A slot width beyond the 64-bit mask universe cannot be pruned
-			// exactly: decline rather than drop a document.
-			return nil, false, false, nil
-		}
-		w.keepStoreMasks(out)
-		return out, true, true, nil
+		return finishMatchMasks(w, ids)
 	}
 	if p.slot < len(w.matchIndexes) && w.matchIndexes[p.slot] != nil {
 		ix := w.matchIndexes[p.slot]
 		ids := ix.Match(w.matchQueries[p.slot], w.matchDocIDs[:0])
-		w.matchDocIDs = ids
-		if len(ids) == 0 {
-			return nil, true, false, nil
-		}
-		out := w.nextStoreMasks()
-		out = appendMatchMasks(out, ids)
-		if out == nil {
-			// A slot width beyond the 64-bit mask universe cannot be pruned
-			// exactly: decline rather than drop a document.
-			return nil, false, false, nil
-		}
-		w.keepStoreMasks(out)
-		return out, true, true, nil
+		return finishMatchMasks(w, ids)
 	}
 	// Durable twin: the generation-pinned build maps the same Match
 	// ordinals to stable-slot masks through its live table. Every decline
@@ -935,6 +874,22 @@ func matchCandidateMasks(
 		return out, true, false, nil
 	}
 	return nil, false, false, nil
+}
+
+func finishMatchMasks(w *Workspace, ids []tin.DocID) ([]store.Mask, bool, bool, error) {
+	w.matchDocIDs = ids
+	if len(ids) == 0 {
+		return nil, true, false, nil
+	}
+	out := w.nextStoreMasks()
+	out = appendMatchMasks(out, ids)
+	if out == nil {
+		// A slot width beyond the 64-bit mask universe cannot be pruned
+		// exactly: decline rather than drop a document.
+		return nil, false, false, nil
+	}
+	w.keepStoreMasks(out)
+	return out, true, true, nil
 }
 
 // appendMatchMasks folds ascending match DocIDs into ascending chunk masks.

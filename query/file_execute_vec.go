@@ -44,6 +44,43 @@ func fileVecTopKSiftDown(heap []fileVecTopKEntry, root, n int, desc bool) {
 	}
 }
 
+func fileVecTopKHeapify(heap []fileVecTopKEntry, desc bool) {
+	for h := len(heap)/2 - 1; h >= 0; h-- {
+		fileVecTopKSiftDown(heap, h, len(heap), desc)
+	}
+}
+
+func orderDirDesc(dir Direction) (desc, ok bool) {
+	switch dir {
+	case Asc, AscNullsFirst:
+		return false, true
+	case Desc, DescNullsLast:
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+func (p *plan) scanFileVecSpan(
+	e *Exec,
+	snapshot *durable.Snapshot,
+	columns *tableaccess.Pushdown,
+	skipFilter *durable.DataSkippingFilter,
+	n normalizedFileOptions,
+	sink func(*tableaccess.RowBatch) error,
+) error {
+	r := p.fileSpanReader0(e)
+	r.cancel.flag = e.Options.Cancel
+	r.reader.Reset(snapshot)
+	r.reader.Narrow.Skip = skipFilter
+	r.reader.MaxBytes = int(n.batchBytes)
+	err := r.reader.Scan(&r.cancel, tableaccess.Span{}, columns, n.batchRows, sink)
+	r.reader.Reset(nil)
+	r.reader.Narrow.Skip = nil
+	r.cancel.flag = nil
+	return err
+}
+
 func (p *plan) fileSpanReader0(e *Exec) *fileSpanReader {
 	if len(e.file.spans) < 1 {
 		e.file.spans = resize(e.file.spans, 1)
@@ -181,9 +218,7 @@ func (st *fileVecTopKState) consume(b *tableaccess.RowBatch) error {
 			vals[base+c] = projSlices[c][i]
 		}
 		if len(heap) == k {
-			for h := k/2 - 1; h >= 0; h-- {
-				fileVecTopKSiftDown(heap, h, k, desc)
-			}
+			fileVecTopKHeapify(heap, desc)
 			cutKey = heap[0].key
 			full = true
 		}
@@ -212,13 +247,8 @@ func (p *plan) tryRunFileVecTopK(
 	stats ExecStats,
 ) (Result, ExecStats, bool, error) {
 	ordSpec := p.order[0]
-	var desc bool
-	switch ordSpec.dir {
-	case Asc, AscNullsFirst:
-		desc = false
-	case Desc, DescNullsLast:
-		desc = true
-	default:
+	desc, ok := orderDirDesc(ordSpec.dir)
+	if !ok {
 		return Result{}, ExecStats{}, false, nil
 	}
 	if ordSpec.value < 0 || ordSpec.value >= len(colPlan.values) || len(p.columns) == 0 || len(p.columns) > 8 {
@@ -272,14 +302,7 @@ func (p *plan) tryRunFileVecTopK(
 	st.batches = 0
 	st.peakRows = 0
 
-	r := p.fileSpanReader0(e)
-	r.cancel.flag = e.Options.Cancel
-	r.reader.Reset(snapshot)
-	r.reader.Narrow.Skip = nil
-	r.reader.MaxBytes = int(n.batchBytes)
-	err := r.reader.Scan(&r.cancel, tableaccess.Span{}, columns, n.batchRows, st.sink)
-	r.reader.Reset(nil)
-	r.cancel.flag = nil
+	err := p.scanFileVecSpan(e, snapshot, columns, nil, n, st.sink)
 	if err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
@@ -294,9 +317,7 @@ func (p *plan) tryRunFileVecTopK(
 	m := len(heap)
 	if m > 1 {
 		if !st.full {
-			for h := m/2 - 1; h >= 0; h-- {
-				fileVecTopKSiftDown(heap, h, m, desc)
-			}
+			fileVecTopKHeapify(heap, desc)
 		}
 		for end := m - 1; end > 0; end-- {
 			heap[0], heap[end] = heap[end], heap[0]
@@ -328,13 +349,8 @@ func (p *plan) tryFileRowsVecTopK(rows []fileRow, limit int, fw *fileWorkspace) 
 	if limit <= 0 || len(p.order) != 1 {
 		return nil, false
 	}
-	var desc bool
-	switch p.order[0].dir {
-	case Asc, AscNullsFirst:
-		desc = false
-	case Desc, DescNullsLast:
-		desc = true
-	default:
+	desc, ok := orderDirDesc(p.order[0].dir)
+	if !ok {
 		return nil, false
 	}
 	n := len(rows)
@@ -474,14 +490,7 @@ func (p *plan) tryRunFileVecVMSum(
 	st.peakRows = 0
 	st.declined = false
 
-	r := p.fileSpanReader0(e)
-	r.cancel.flag = e.Options.Cancel
-	r.reader.Reset(snapshot)
-	r.reader.Narrow.Skip = nil
-	r.reader.MaxBytes = int(n.batchBytes)
-	err := r.reader.Scan(&r.cancel, tableaccess.Span{}, columns, n.batchRows, st.sink)
-	r.reader.Reset(nil)
-	r.cancel.flag = nil
+	err := p.scanFileVecSpan(e, snapshot, columns, nil, n, st.sink)
 	if err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
@@ -631,15 +640,7 @@ func (p *plan) tryRunFileAdaptiveIntGroups(
 	st.peakRows = 0
 	st.declined = false
 
-	r := p.fileSpanReader0(e)
-	r.cancel.flag = e.Options.Cancel
-	r.reader.Reset(snapshot)
-	r.reader.Narrow.Skip = skipFilter
-	r.reader.MaxBytes = int(n.batchBytes)
-	err := r.reader.Scan(&r.cancel, tableaccess.Span{}, columns, n.batchRows, st.sink)
-	r.reader.Reset(nil)
-	r.reader.Narrow.Skip = nil
-	r.cancel.flag = nil
+	err := p.scanFileVecSpan(e, snapshot, columns, skipFilter, n, st.sink)
 	if err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
