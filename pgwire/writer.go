@@ -10,7 +10,7 @@ import (
 
 const (
 	// defaultWriteBufSize is the initial output buffer capacity per connection.
-	defaultWriteBufSize = 8 << 10
+	defaultWriteBufSize = 4 << 10
 	// writeFlushThreshold is the mid-query auto-flush watermark. Raising it to
 	// 64 KiB lets typical multi-row responses (e.g. 50-row keyset pages and
 	// 960-row time-bucket results) flush in a single Write syscall.

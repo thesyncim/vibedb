@@ -567,9 +567,13 @@ func TestReactorFastConnsAndLazyScratch(t *testing.T) {
 	if len(sh.rxBuf) != reactorScratchSize {
 		t.Fatalf("rxBuf exceeded cap: got %d, want %d", len(sh.rxBuf), reactorScratchSize)
 	}
-	sh.saveTxBuf(make([]byte, reactorScratchSize+1))
+	sh.saveTxBuf(make([]byte, reactorRetainedScratchSize+1))
 	if sh.txBuf != nil {
 		t.Fatalf("oversized txBuf should be released, got cap=%d", cap(sh.txBuf))
+	}
+	sh.saveTxBuf(make([]byte, 0, reactorRetainedScratchSize))
+	if cap(sh.txBuf) != reactorRetainedScratchSize {
+		t.Fatalf("txBuf within retained cap should be kept, got cap=%d", cap(sh.txBuf))
 	}
 
 	rc1 := &reactorConn{fd: 3}
@@ -595,5 +599,80 @@ func TestReactorFastConnsAndLazyScratch(t *testing.T) {
 	sh.detachConn(rc3)
 	if sh.fastConns[0] != nil || sh.fastConns[1] != nil {
 		t.Fatalf("after detach all: fastConns=%v, want empty", sh.fastConns)
+	}
+}
+
+func TestReactorReadAfterWriteReturnsInline(t *testing.T) {
+	db, srv := setupReactorTestDB(t)
+	defer db.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() { _ = srv.Serve(ln) }()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	pgTrustHandshake(t, conn)
+	parseTestStmt(t, conn, "upd", `UPDATE items SET val = val + 1 WHERE id = $1`)
+	parseTestStmt(t, conn, "sel", `SELECT id, val FROM items WHERE id = $1`)
+
+	var rb [512]byte
+	updReq := buildFusedBES("upd", nil, [][]byte{[]byte("7")}, nil)
+	selReq := buildFusedBES("sel", nil, [][]byte{[]byte("7")}, nil)
+
+	// Run multiple DML ops so stickyWaitOrInline sets didDML=true.
+	for i := range 3 {
+		if _, err := conn.Write(updReq); err != nil {
+			t.Fatal(err)
+		}
+		n := readPGUntilReady(t, conn, rb[:])
+		if rb[0] != msgBindComplete || !bytes.Contains(rb[:n], []byte("UPDATE 1")) {
+			t.Fatalf("update[%d] mismatch: %q", i, rb[:n])
+		}
+	}
+
+	// Capture reactorConn after the session has transferred to the reactor.
+	var rc *reactorConn
+	srv.mu.Lock()
+	for _, sess := range srv.sessions {
+		rc = sess.reactor.Load()
+	}
+	srv.mu.Unlock()
+	if rc == nil {
+		t.Fatal("expected session to be attached to reactor")
+	}
+
+	// Switch immediately to SELECT; every read must return the updated value
+	// (70 + 3 = 73) and hand straight back to the reactor without falling back
+	// to the slow reader path (s.r.next).
+	const numSelects = 20
+	for i := range numSelects {
+		if _, err := conn.Write(selReq); err != nil {
+			t.Fatal(err)
+		}
+		n := readPGUntilReady(t, conn, rb[:])
+		if rb[0] != msgBindComplete || !bytes.Contains(rb[:n], []byte("73")) {
+			t.Fatalf("select[%d] after update mismatch: %q", i, rb[:n])
+		}
+	}
+
+	// Close server before inspecting rc.sess.r.received so there is no race.
+	_ = conn.Close()
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// If SELECTs fell back to rxRing/turn/s.r.next, s.r.received would include
+	// all numSelects*len(selReq) bytes. Inline handoff keeps it strictly at
+	// setup + the initial DML turn.
+	const setupAllowance = 256
+	if rc.sess.r.received > int64(setupAllowance+len(updReq)) {
+		t.Fatalf("selects after write fell back to slow reader path: r.received=%d, want <= %d",
+			rc.sess.r.received, setupAllowance+len(updReq))
 	}
 }
