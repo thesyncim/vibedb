@@ -11,8 +11,16 @@ func windowPlanEligibleForRadix(plan *windowPlan) bool {
 	return len(plan.partition) == 1 || len(plan.order) == 1
 }
 
+const (
+	radix11Bits    = 11
+	radix11Buckets = 1 << radix11Bits // 2048
+	radix11Mask    = radix11Buckets - 1
+	radix11Passes  = 6 // ceil(64 / 11) = 6 (shifts: 0, 11, 22, 33, 44, 55)
+)
+
 // tryRadixSortRows sorts e.order stably by (plan.partition, plan.order) using
-// skip-zero-entropy LSD radix byte passes over order-preserving uint64 keys.
+// 11-bit multi-pass LSD radix sort with reusable linear histograms and early-skip
+// for constant digit passes over order-preserving uint64 keys.
 // Supports inline int64 and compact decimal columns (including mixed scales
 // that fit in int64 without overflow) and exact NULLS FIRST / NULLS LAST
 // ordering. Falls back cleanly (returns handled=false) for any other column
@@ -90,16 +98,17 @@ func (e *windowExecutor) tryRadixSortRows(
 
 	src, dst := e.order, e.sortScratch
 	inOrder := true
+	hist := e.radixHist
 
 	// Stable LSD sort: secondary key (order) first, then primary key (partition).
 	if hasOrd {
-		src, dst, inOrder = radixPassUint64(src, dst, inOrder, ordKeys, ordOrDiff)
+		src, dst, inOrder = radixPassUint64(src, dst, inOrder, ordKeys, ordOrDiff, hist)
 		if ordHasN {
 			src, dst, inOrder = radixPassNull(src, dst, inOrder, ordNull, ordNullsF)
 		}
 	}
 	if hasPart {
-		src, dst, inOrder = radixPassUint64(src, dst, inOrder, partKeys, partOrDiff)
+		src, dst, inOrder = radixPassUint64(src, dst, inOrder, partKeys, partOrDiff, hist)
 		if partHasN {
 			// compareSpoolCells orders kindNull strictly before kindNumber (NULLS FIRST).
 			src, dst, inOrder = radixPassNull(src, dst, inOrder, partNull, true)
@@ -120,12 +129,80 @@ func extractRadixColumnKeys(
 	nulls []byte,
 	cancel *CancelFlag,
 ) (ok bool, hasNull bool, orDiff uint64, err error) {
-	var (
-		hasNonNull bool
-		minScale   int = 16
-		maxScale   int = -1
-	)
+	// Optimistic single-pass extraction for pure int64 columns (the common case).
+	// On the first compact decimal cell, fall through to the two-pass scale
+	// normalization loop below.
+	cells = cells[:rows]
+	keys = keys[:rows]
+	nulls = nulls[:rows]
+	var first uint64
+	haveFirst := false
+	needTwoPass := false
+	hasNonNull := false
+	minScale := 16
+	maxScale := -1
+	resumeRow := 0
+
 	for row := range rows {
+		if err := cancellationCheckpoint(cancel, row); err != nil {
+			return false, false, 0, err
+		}
+		vc := cells[row]
+		if vc.flags&spoolFlagExternal != 0 {
+			return false, false, 0, nil
+		}
+		if vc.flags&spoolFlagIsInt != 0 {
+			k := uint64(vc.ival) ^ (uint64(1) << 63)
+			if desc {
+				k = ^k
+			}
+			keys[row] = k
+			if hasNull {
+				nulls[row] = 0
+			}
+			if !haveFirst {
+				first = k
+				haveFirst = true
+			} else {
+				orDiff |= k ^ first
+			}
+			hasNonNull = true
+			continue
+		}
+		vk := vc.kind()
+		if vk == kindNull {
+			if !hasNull && row > 0 {
+				clear(nulls[:row])
+			}
+			hasNull = true
+			keys[row] = 0
+			nulls[row] = 1
+			continue
+		}
+		if vk != kindNumber || vc.flags&spoolFlagCompactDec == 0 {
+			return false, false, 0, nil
+		}
+		if hasNonNull {
+			minScale = 0
+			maxScale = 0
+		}
+		s := int(vc.ival & 0x0f)
+		if s < minScale {
+			minScale = s
+		}
+		if s > maxScale {
+			maxScale = s
+		}
+		hasNonNull = true
+		resumeRow = row + 1
+		needTwoPass = true
+		break
+	}
+	if !needTwoPass {
+		return true, hasNull, orDiff, nil
+	}
+
+	for row := resumeRow; row < rows; row++ {
 		if err := cancellationCheckpoint(cancel, row); err != nil {
 			return false, false, 0, err
 		}
@@ -171,8 +248,9 @@ func extractRadixColumnKeys(
 		clear(nulls)
 	}
 	uniformScale := minScale == maxScale
-	var first uint64
-	haveFirst := false
+	first = 0
+	orDiff = 0
+	haveFirst = false
 
 	for row := range rows {
 		vc := cells[row]
@@ -256,31 +334,130 @@ func radixAlreadyOrdered(
 	return true
 }
 
-func radixPassUint64(src, dst []int, inOrder bool, keys []uint64, orDiff uint64) ([]int, []int, bool) {
+func radixPassUint64(src, dst []int, inOrder bool, keys []uint64, orDiff uint64, histBuf []int) ([]int, []int, bool) {
 	if orDiff == 0 {
 		return src, dst, inOrder
 	}
 	n := len(src)
-	for shift := uint(0); shift < 64; shift += 8 {
-		if (orDiff>>shift)&0xff == 0 {
-			continue
+	var activeShifts [radix11Passes]uint
+	var activePasses [radix11Passes]int
+	numActive := 0
+	for p := range radix11Passes {
+		shift := uint(p * radix11Bits)
+		if (orDiff>>shift)&radix11Mask != 0 {
+			activeShifts[numActive] = shift
+			activePasses[numActive] = p
+			numActive++
 		}
-		var counts [256]int
+	}
+	if numActive == 0 {
+		return src, dst, inOrder
+	}
+
+	// When a reusable 6x2048 histogram buffer is available (normal prepare path),
+	// compute all active 11-bit histograms in ONE sequential scan over keys
+	// (histogram is permutation-invariant, avoiding random gather on keys[src[i]]).
+	if len(histBuf) >= radix11Passes*radix11Buckets {
+		for idx := range numActive {
+			off := activePasses[idx] * radix11Buckets
+			clear(histBuf[off : off+radix11Buckets])
+		}
+		switch numActive {
+		case 1:
+			shift := activeShifts[0]
+			c := histBuf[activePasses[0]*radix11Buckets : (activePasses[0]+1)*radix11Buckets]
+			for i := range n {
+				c[(keys[i]>>shift)&radix11Mask]++
+			}
+		case 2:
+			s0, s1 := activeShifts[0], activeShifts[1]
+			c0 := histBuf[activePasses[0]*radix11Buckets : (activePasses[0]+1)*radix11Buckets]
+			c1 := histBuf[activePasses[1]*radix11Buckets : (activePasses[1]+1)*radix11Buckets]
+			for i := range n {
+				k := keys[i]
+				c0[(k>>s0)&radix11Mask]++
+				c1[(k>>s1)&radix11Mask]++
+			}
+		case 3:
+			s0, s1, s2 := activeShifts[0], activeShifts[1], activeShifts[2]
+			c0 := histBuf[activePasses[0]*radix11Buckets : (activePasses[0]+1)*radix11Buckets]
+			c1 := histBuf[activePasses[1]*radix11Buckets : (activePasses[1]+1)*radix11Buckets]
+			c2 := histBuf[activePasses[2]*radix11Buckets : (activePasses[2]+1)*radix11Buckets]
+			for i := range n {
+				k := keys[i]
+				c0[(k>>s0)&radix11Mask]++
+				c1[(k>>s1)&radix11Mask]++
+				c2[(k>>s2)&radix11Mask]++
+			}
+		default:
+			for i := range n {
+				k := keys[i]
+				for idx := range numActive {
+					off := activePasses[idx] * radix11Buckets
+					histBuf[off+int((k>>activeShifts[idx])&radix11Mask)]++
+				}
+			}
+		}
+		for idx := range numActive {
+			off := activePasses[idx] * radix11Buckets
+			counts := histBuf[off : off+radix11Buckets]
+			// Early-skip constant digit pass if a single bucket holds all rows.
+			total := 0
+			single := false
+			for b := range radix11Buckets {
+				c := counts[b]
+				if c == n {
+					single = true
+					break
+				}
+				counts[b] = total
+				total += c
+			}
+			if single {
+				continue
+			}
+			shift := activeShifts[idx]
+			for i := range n {
+				row := src[i]
+				d := int((keys[row] >> shift) & radix11Mask)
+				pos := counts[d]
+				counts[d] = pos + 1
+				dst[pos] = row
+			}
+			src, dst = dst, src
+			inOrder = !inOrder
+		}
+		return src, dst, inOrder
+	}
+
+	// Fallback when called without prepare (e.g. direct unit tests): use a single
+	// stack 11-bit histogram with constant-digit early skip.
+	var counts [radix11Buckets]int
+	for idx := range numActive {
+		shift := activeShifts[idx]
+		clear(counts[:])
 		for i := range n {
-			b := byte(keys[src[i]] >> shift)
-			counts[b]++
+			counts[(keys[i]>>shift)&radix11Mask]++
 		}
 		total := 0
-		for b := range 256 {
+		single := false
+		for b := range radix11Buckets {
 			c := counts[b]
+			if c == n {
+				single = true
+				break
+			}
 			counts[b] = total
 			total += c
 		}
+		if single {
+			continue
+		}
 		for i := range n {
 			row := src[i]
-			b := byte(keys[row] >> shift)
-			pos := counts[b]
-			counts[b] = pos + 1
+			d := int((keys[row] >> shift) & radix11Mask)
+			pos := counts[d]
+			counts[d] = pos + 1
 			dst[pos] = row
 		}
 		src, dst = dst, src

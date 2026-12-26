@@ -75,27 +75,75 @@ func vecTopKInt64(dst []uint32, vals []int64, k int, desc bool, sc *vecTopKScrat
 		siftDownInt64(heap, i, k, desc)
 	}
 	// Threshold check keeps cutoff in registers so rejected rows never touch
-	// the heap or execute siftDown.
+	// the heap or execute siftDown. 4-way unroll hides branch latency on wide OoO cores.
 	cutKey := heap[0].key
 	if !desc {
-		for i := k; i < n; i++ {
-			v := vals[i]
-			if v >= cutKey {
-				continue
+		i := k
+		for ; i+4 <= n; i += 4 {
+			s := vals[i : i+4]
+			v0, v1, v2, v3 := s[0], s[1], s[2], s[3]
+			if v0 < cutKey {
+				heap[0] = vecTopKInt64Entry{key: v0, idx: uint32(i)}
+				siftDownInt64(heap, 0, k, false)
+				cutKey = heap[0].key
 			}
-			heap[0] = vecTopKInt64Entry{key: v, idx: uint32(i)}
-			siftDownInt64(heap, 0, k, false)
-			cutKey = heap[0].key
+			if v1 < cutKey {
+				heap[0] = vecTopKInt64Entry{key: v1, idx: uint32(i + 1)}
+				siftDownInt64(heap, 0, k, false)
+				cutKey = heap[0].key
+			}
+			if v2 < cutKey {
+				heap[0] = vecTopKInt64Entry{key: v2, idx: uint32(i + 2)}
+				siftDownInt64(heap, 0, k, false)
+				cutKey = heap[0].key
+			}
+			if v3 < cutKey {
+				heap[0] = vecTopKInt64Entry{key: v3, idx: uint32(i + 3)}
+				siftDownInt64(heap, 0, k, false)
+				cutKey = heap[0].key
+			}
+		}
+		for ; i < n; i++ {
+			v := vals[i]
+			if v < cutKey {
+				heap[0] = vecTopKInt64Entry{key: v, idx: uint32(i)}
+				siftDownInt64(heap, 0, k, false)
+				cutKey = heap[0].key
+			}
 		}
 	} else {
-		for i := k; i < n; i++ {
-			v := vals[i]
-			if v <= cutKey {
-				continue
+		i := k
+		for ; i+4 <= n; i += 4 {
+			s := vals[i : i+4]
+			v0, v1, v2, v3 := s[0], s[1], s[2], s[3]
+			if v0 > cutKey {
+				heap[0] = vecTopKInt64Entry{key: v0, idx: uint32(i)}
+				siftDownInt64(heap, 0, k, true)
+				cutKey = heap[0].key
 			}
-			heap[0] = vecTopKInt64Entry{key: v, idx: uint32(i)}
-			siftDownInt64(heap, 0, k, true)
-			cutKey = heap[0].key
+			if v1 > cutKey {
+				heap[0] = vecTopKInt64Entry{key: v1, idx: uint32(i + 1)}
+				siftDownInt64(heap, 0, k, true)
+				cutKey = heap[0].key
+			}
+			if v2 > cutKey {
+				heap[0] = vecTopKInt64Entry{key: v2, idx: uint32(i + 2)}
+				siftDownInt64(heap, 0, k, true)
+				cutKey = heap[0].key
+			}
+			if v3 > cutKey {
+				heap[0] = vecTopKInt64Entry{key: v3, idx: uint32(i + 3)}
+				siftDownInt64(heap, 0, k, true)
+				cutKey = heap[0].key
+			}
+		}
+		for ; i < n; i++ {
+			v := vals[i]
+			if v > cutKey {
+				heap[0] = vecTopKInt64Entry{key: v, idx: uint32(i)}
+				siftDownInt64(heap, 0, k, true)
+				cutKey = heap[0].key
+			}
 		}
 	}
 	// Heapsort in-place yields exact ascending (key, idx) order.
@@ -301,20 +349,49 @@ func worseInt64(a, b vecTopKInt64Entry, desc bool) bool {
 }
 
 func siftDownInt64(heap []vecTopKInt64Entry, root, n int, desc bool) {
-	for {
-		child := root*2 + 1
-		if child >= n {
-			return
+	item := heap[root]
+	if !desc {
+		for {
+			child := root*2 + 1
+			if child >= n {
+				break
+			}
+			c := heap[child]
+			if right := child + 1; right < n {
+				r := heap[right]
+				if r.key > c.key || (r.key == c.key && r.idx > c.idx) {
+					child = right
+					c = r
+				}
+			}
+			if c.key < item.key || (c.key == item.key && c.idx <= item.idx) {
+				break
+			}
+			heap[root] = c
+			root = child
 		}
-		if right := child + 1; right < n && worseInt64(heap[right], heap[child], desc) {
-			child = right
+	} else {
+		for {
+			child := root*2 + 1
+			if child >= n {
+				break
+			}
+			c := heap[child]
+			if right := child + 1; right < n {
+				r := heap[right]
+				if r.key < c.key || (r.key == c.key && r.idx > c.idx) {
+					child = right
+					c = r
+				}
+			}
+			if c.key > item.key || (c.key == item.key && c.idx <= item.idx) {
+				break
+			}
+			heap[root] = c
+			root = child
 		}
-		if !worseInt64(heap[child], heap[root], desc) {
-			return
-		}
-		heap[root], heap[child] = heap[child], heap[root]
-		root = child
 	}
+	heap[root] = item
 }
 
 // vecTopKFloat64 selects the top k row indices of vals ordered by float64 key
@@ -342,13 +419,38 @@ func vecTopKFloat64(dst []uint32, vals []float64, k int, desc bool, sc *vecTopKS
 	for i := k/2 - 1; i >= 0; i-- {
 		siftDownFloat64(heap, i, k, desc)
 	}
-	for i := k; i < n; i++ {
-		cand := vecTopKFloat64Entry{key: normalizeTopKFloat(vals[i]), idx: uint32(i)}
-		if worseFloat64(cand, heap[0], desc) {
-			continue
+	cutKey := heap[0].key
+	cutNaN := math.IsNaN(cutKey)
+	if !desc {
+		for i := k; i < n; i++ {
+			v := normalizeTopKFloat(vals[i])
+			if !cutNaN && v >= cutKey {
+				continue
+			}
+			cand := vecTopKFloat64Entry{key: v, idx: uint32(i)}
+			if worseFloat64(cand, heap[0], false) {
+				continue
+			}
+			heap[0] = cand
+			siftDownFloat64(heap, 0, k, false)
+			cutKey = heap[0].key
+			cutNaN = math.IsNaN(cutKey)
 		}
-		heap[0] = cand
-		siftDownFloat64(heap, 0, k, desc)
+	} else {
+		for i := k; i < n; i++ {
+			v := normalizeTopKFloat(vals[i])
+			if !cutNaN && v <= cutKey {
+				continue
+			}
+			cand := vecTopKFloat64Entry{key: v, idx: uint32(i)}
+			if worseFloat64(cand, heap[0], true) {
+				continue
+			}
+			heap[0] = cand
+			siftDownFloat64(heap, 0, k, true)
+			cutKey = heap[0].key
+			cutNaN = math.IsNaN(cutKey)
+		}
 	}
 	for end := k - 1; end > 0; end-- {
 		heap[0], heap[end] = heap[end], heap[0]
@@ -400,20 +502,24 @@ func worseFloat64(a, b vecTopKFloat64Entry, desc bool) bool {
 }
 
 func siftDownFloat64(heap []vecTopKFloat64Entry, root, n int, desc bool) {
+	item := heap[root]
 	for {
 		child := root*2 + 1
 		if child >= n {
-			return
+			break
 		}
-		if right := child + 1; right < n && worseFloat64(heap[right], heap[child], desc) {
+		c := heap[child]
+		if right := child + 1; right < n && worseFloat64(heap[right], c, desc) {
 			child = right
+			c = heap[right]
 		}
-		if !worseFloat64(heap[child], heap[root], desc) {
-			return
+		if !worseFloat64(c, item, desc) {
+			break
 		}
-		heap[root], heap[child] = heap[child], heap[root]
+		heap[root] = c
 		root = child
 	}
+	heap[root] = item
 }
 
 // vecTopKSpool selects the top k row ordinals of input ordered by keys (multi-
