@@ -67,6 +67,7 @@ type pgftsIndexEntry struct {
 	docIDBaseSorted int // docIDToKey[1 : docIDBaseSorted+1] strictly sorted (ignoring "" tombstones)
 	nextDocID       uint64
 	docIDToKey      []string
+	keyArena        []byte
 	keyToDocID      map[string]uint64
 	strBuf          []byte
 	tsvScratch      pgfts.TSVector
@@ -692,6 +693,23 @@ func (e *pgftsIndexEntry) killBP128DeltaIDLocked(oldID uint64, key string) {
 	e.deadDocs++
 }
 
+func (e *pgftsIndexEntry) internKeyLocked(key string) string {
+	n := len(key)
+	if n == 0 {
+		return ""
+	}
+	if cap(e.keyArena)-len(e.keyArena) < n {
+		capSize := 4096
+		if n > capSize {
+			capSize = n
+		}
+		e.keyArena = make([]byte, 0, capSize)
+	}
+	start := len(e.keyArena)
+	e.keyArena = append(e.keyArena, key...)
+	return byteview.String(e.keyArena[start:])
+}
+
 func (e *pgftsIndexEntry) upsertDeltaTSVLocked(key string, tsv *pgfts.TSVector, knownNew bool) {
 	if tsv == nil || len(tsv.Entries) == 0 {
 		if !knownNew {
@@ -706,10 +724,10 @@ func (e *pgftsIndexEntry) upsertDeltaTSVLocked(key string, tsv *pgfts.TSVector, 
 	}
 	e.nextDocID++
 	docID := e.nextDocID
-	ownedKey := strings.Clone(key)
+	ownedKey := e.internKeyLocked(key)
 	e.docIDToKey = append(e.docIDToKey, ownedKey)
 	if e.bp128DeltaKeys == nil {
-		e.bp128DeltaKeys = make(map[string]uint64, 16)
+		e.bp128DeltaKeys = make(map[string]uint64, 64)
 	}
 	e.bp128DeltaKeys[ownedKey] = docID
 	if e.keyToDocID != nil {
@@ -780,6 +798,50 @@ func (d *database) pgftsOnPutNewTSVBatchLocked(tableName string, t *table, reqs 
 	}
 }
 
+// pgftsOnPutNewTSVEntriesBatchLocked applies a batch of newly inserted
+// entries to each pgfts index on tableName under a single e.mu acquisition
+// per index.
+func (d *database) pgftsOnPutNewTSVEntriesBatchLocked(
+	tableName string,
+	t *table,
+	entries []durable.TypedInsertEntry,
+	pub []bool,
+	rows []int,
+	hasGen bool,
+	genColPath string,
+	tsvs []pgfts.TSVector,
+) {
+	if d.pgftsIdx == nil || !d.pgftsIdx.hasTableIndexes(tableName) {
+		return
+	}
+	for _, e := range d.pgftsIdx.tableEntries(tableName) {
+		e.mu.Lock()
+		if e.canUseBP128DeltaLocked() {
+			colPath := e.meta.ColumnPath
+			for i := range entries {
+				if !pub[i] {
+					continue
+				}
+				if hasGen && colPath == genColPath {
+					e.upsertDeltaTSVLocked(string(entries[i].Key), &tsvs[rows[i]], true)
+				} else {
+					e.upsertDeltaDocLocked(string(entries[i].Key), entries[i].Doc, true)
+				}
+			}
+			e.mu.Unlock()
+			continue
+		}
+		e.ensureTINLoadedLocked(t)
+		for i := range entries {
+			if !pub[i] {
+				continue
+			}
+			e.upsertDocLocked(string(entries[i].Key), entries[i].Doc)
+		}
+		e.mu.Unlock()
+	}
+}
+
 func (e *pgftsIndexEntry) upsertDeltaDocLocked(key string, doc []byte, knownNew bool) {
 	var hasStr bool
 	var err error
@@ -809,10 +871,10 @@ func (e *pgftsIndexEntry) upsertDeltaDocLocked(key string, doc []byte, knownNew 
 	}
 	e.nextDocID++
 	docID := e.nextDocID
-	ownedKey := strings.Clone(key)
+	ownedKey := e.internKeyLocked(key)
 	e.docIDToKey = append(e.docIDToKey, ownedKey)
 	if e.bp128DeltaKeys == nil {
-		e.bp128DeltaKeys = make(map[string]uint64, 16)
+		e.bp128DeltaKeys = make(map[string]uint64, 64)
 	}
 	e.bp128DeltaKeys[ownedKey] = docID
 	if e.keyToDocID != nil {
@@ -939,6 +1001,7 @@ func (e *pgftsIndexEntry) rebuildBP128Locked(t *table) error {
 	e.bp128DirtyOps = 0
 	e.bp128Delta = nil
 	e.bp128DeltaKeys = nil
+	e.keyArena = nil
 	e.docIDBaseSorted = sortedDocIDKeyPrefix(e.docIDToKey)
 	return nil
 }
@@ -970,6 +1033,7 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 	e.bp128DirtyOps = 0
 	e.bp128Delta = nil
 	e.bp128DeltaKeys = nil
+	e.keyArena = nil
 	e.docIDBaseSorted = 0
 	builder := pgfts.NewBP128Builder(pgfts.ConfigSimple)
 	if t == nil || t.collection == nil {
@@ -1336,6 +1400,7 @@ func (d *database) pgftsOnTruncateTableLocked(tableName string, t *table) {
 		e.bp128DirtyOps = 0
 		e.bp128Delta = nil
 		e.bp128DeltaKeys = nil
+		e.keyArena = nil
 		e.docIDBaseSorted = 0
 		_ = e.persistLocked(tableGen, d.directorySync)
 		e.mu.Unlock()
