@@ -454,8 +454,9 @@ func numberSeries(rows []SetValuesRow) (first, last, step int64, ok bool) {
 	for i := range rows {
 		value := rows[i].Values[0]
 		n, err := strconv.ParseInt(value.Operand.Text, 10, 64)
+		var intBuf [24]byte
 		if len(rows[i].Values) != 1 || value.Null || value.TypedConstant || value.Cast != 0 ||
-			value.Operand.Kind != OperandNumber || err != nil || strconv.FormatInt(n, 10) != value.Operand.Text {
+			value.Operand.Kind != OperandNumber || err != nil || string(strconv.AppendInt(intBuf[:0], n, 10)) != value.Operand.Text {
 			return 0, 0, 0, false
 		}
 		switch i {
@@ -801,9 +802,8 @@ func (p *printer) source(path *PathExpr) {
 	if outer := p.binding(path); outer != nil {
 		depth, source = outer.Depth, outer.Source
 	}
-	shadows := make([]*printScope, 0, 4)
-	for ; depth > 0 && scope != nil; depth-- {
-		shadows = append(shadows, scope)
+	innerStart := scope
+	for d := depth; d > 0 && scope != nil; d-- {
 		scope = scope.outer
 	}
 	if scope == nil || source < 0 || source >= len(scope.stmt.From) {
@@ -814,12 +814,14 @@ func (p *printer) source(path *PathExpr) {
 	if alias == DocumentColumn {
 		p.fail("a FROM item with a reserved name")
 	}
-	for _, inner := range shadows {
+	inner := innerStart
+	for d := depth; d > 0 && inner != nil; d-- {
 		for i := range inner.stmt.From {
 			if inner.stmt.From[i].Alias == alias {
 				p.fail("an outer name hidden by an inner one")
 			}
 		}
+		inner = inner.outer
 	}
 	p.rawIdent(alias)
 }
@@ -1258,7 +1260,13 @@ func (p *printer) argument(star bool, path *PathExpr, scalar *ScalarExpr) {
 // scalarAggregate unpacks the aggregate that newAggregateCall packs into the
 // general expression fields.
 func (p *printer) scalarAggregate(e *ScalarExpr) {
-	order := make([]WindowOrderTerm, len(e.Whens))
+	var orderBuf [4]WindowOrderTerm
+	var order []WindowOrderTerm
+	if len(e.Whens) <= len(orderBuf) {
+		order = orderBuf[:len(e.Whens)]
+	} else {
+		order = make([]WindowOrderTerm, len(e.Whens))
+	}
 	for i := range e.Whens {
 		order[i].Scalar = e.Whens[i].Match
 		if tag := e.Whens[i].Result; tag != nil {

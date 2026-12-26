@@ -1,7 +1,5 @@
 package sql
 
-import "strings"
-
 // The data-definition half of the abstract syntax tree: CREATE TABLE and
 // CREATE INDEX.
 //
@@ -63,24 +61,48 @@ const TypeAny = TypeNull | TypeBool | TypeNumber | TypeString | TypeArray | Type
 // unknown one silently.
 const TypeAll = TypeAny | TypeInteger
 
-// String answers the canonical spelling of a type set.
-func (t JSONType) String() string {
+// Append appends the canonical spelling of a type set to dst.
+func (t JSONType) Append(dst []byte) []byte {
 	if t == TypeAny {
-		return "ANY"
+		return append(dst, "ANY"...)
 	}
-	var b strings.Builder
+	start := len(dst)
 	for _, entry := range typeNames {
 		if t&entry.bit != 0 {
-			if b.Len() != 0 {
-				b.WriteString("|")
+			if len(dst) != start {
+				dst = append(dst, '|')
 			}
-			b.WriteString(entry.name)
+			dst = append(dst, entry.name...)
 		}
 	}
-	if b.Len() == 0 {
-		return "ANY"
+	if len(dst) == start {
+		return append(dst, "ANY"...)
 	}
-	return b.String()
+	return dst
+}
+
+// String answers the canonical spelling of a type set.
+func (t JSONType) String() string {
+	switch t {
+	case 0, TypeAny:
+		return "ANY"
+	case TypeNull:
+		return "NULL"
+	case TypeBool:
+		return "BOOL"
+	case TypeInteger:
+		return "INTEGER"
+	case TypeNumber:
+		return "NUMBER"
+	case TypeString:
+		return "STRING"
+	case TypeArray:
+		return "ARRAY"
+	case TypeObject:
+		return "OBJECT"
+	}
+	var buf [64]byte
+	return string(t.Append(buf[:0]))
 }
 
 var typeNames = [...]struct {

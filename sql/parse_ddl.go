@@ -170,7 +170,23 @@ func qualifySchemaTable(schema, table string) string {
 }
 
 func asciiUpper(s string) string {
-	b := make([]byte, len(s))
+	hasLower := false
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c >= 'a' && c <= 'z' {
+			hasLower = true
+			break
+		}
+	}
+	if !hasLower {
+		return s
+	}
+	var buf [64]byte
+	var b []byte
+	if len(s) <= len(buf) {
+		b = buf[:len(s)]
+	} else {
+		b = make([]byte, len(s))
+	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= 'a' && c <= 'z' {
@@ -238,6 +254,8 @@ func (p *Parser) parseAlter(dst *Statement) error {
 
 func (p *Parser) parseAlterTableBody() error {
 	p.alter = AlterTableStmt{}
+	p.ddlPaths.rewind()
+	p.ddlAlterOps = p.ddlAlterOps[:0]
 	if p.acceptKeyword(kwIf) {
 		if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
 			return err
@@ -286,12 +304,12 @@ func (p *Parser) parseAlterTableBody() error {
 			actions = p.alter.inlineAction[:1]
 		} else {
 			if len(actions) == 1 {
-				// Detach from inlineAction[0] before growing.
-				grown := make([]AlterTableOp, 1, 4)
-				grown[0] = actions[0]
+				// Detach from inlineAction[0] before growing in the reusable slab.
+				grown := append(p.ddlAlterOps[:0], actions[0])
 				actions = grown
 			}
 			actions = append(actions, op)
+			p.ddlAlterOps = actions
 			if len(actions) > maxClauseItems {
 				return p.errfAt(op.Pos, "ALTER TABLE may contain at most %d actions", maxClauseItems)
 			}
@@ -710,6 +728,8 @@ func (p *Parser) parseCreateTable() error {
 
 func (p *Parser) parseCreateTableWithTemporary(temporary bool) error {
 	p.tbl = CreateTableStmt{}
+	p.ddlPaths.rewind()
+	p.ddlOptions = p.ddlOptions[:0]
 	p.out = &p.sel
 	*p.out = SelectStmt{}
 	// The synthetic single range variable is what lets a column path be parsed
@@ -791,7 +811,7 @@ func (p *Parser) parseCreateTableWithTemporary(temporary bool) error {
 			if err != nil {
 				return err
 			}
-			p.tbl.AccessMethod = strings.ToLower(method)
+			p.tbl.AccessMethod = p.internLowerASCII(method)
 		case tokenTextEqual(p.tok, "PARTITION"):
 			if p.tbl.PartitionOf != nil {
 				return p.errHere("child partition cannot also declare PARTITION BY")
@@ -812,7 +832,12 @@ func (p *Parser) parseCreateTableWithTemporary(temporary bool) error {
 			if err != nil {
 				return err
 			}
-			opts := make([]TableOption, len(params))
+			opts := p.ddlOptions[:0]
+			if cap(opts) < len(params) {
+				opts = make([]TableOption, len(params))
+			} else {
+				opts = opts[:len(params)]
+			}
 			for i := range params {
 				opts[i] = TableOption{
 					Name:  params[i].Name,
@@ -820,6 +845,7 @@ func (p *Parser) parseCreateTableWithTemporary(temporary bool) error {
 					Pos:   params[i].Pos,
 				}
 			}
+			p.ddlOptions = opts
 			p.tbl.StorageOptions = opts
 		case p.atKeyword(kwOn):
 			if hasOnCommit {
@@ -1142,7 +1168,6 @@ func (p *Parser) parseTableItems() error {
 			}
 			if column.ForeignKey != nil {
 				fk := *column.ForeignKey
-				fk.Columns = []*PathExpr{column.Path}
 				p.tbl.ForeignKeys = append(p.tbl.ForeignKeys, fk)
 			}
 		}
@@ -1271,7 +1296,8 @@ func (p *Parser) parseColumnPathList(clause string) ([]*PathExpr, error) {
 	if err := p.expect(tokLParen, "'(' after "+clause); err != nil {
 		return nil, err
 	}
-	var paths []*PathExpr
+	var buf [8]*PathExpr
+	paths := buf[:0]
 	for {
 		path, err := p.parsePath(false)
 		if err != nil {
@@ -1286,7 +1312,12 @@ func (p *Parser) parseColumnPathList(clause string) ([]*PathExpr, error) {
 		}
 		p.advance()
 	}
-	return paths, p.expect(tokRParen, "')'")
+	if err := p.expect(tokRParen, "')'"); err != nil {
+		return nil, err
+	}
+	out := p.ddlPaths.allocDirty(len(paths))
+	copy(out, paths)
+	return out, nil
 }
 
 func (p *Parser) parseCheckConstraint() (*Expr, string, error) {
@@ -1322,13 +1353,15 @@ func (p *Parser) parseForeignKeyConstraint(constraintName string) (ForeignKeyDef
 	if err := p.expect(tokLParen, "'(' after FOREIGN KEY"); err != nil {
 		return ForeignKeyDef{}, err
 	}
+	var colBuf [8]*PathExpr
+	cols := colBuf[:0]
 	for {
 		colPath, err := p.parsePath(false)
 		if err != nil {
 			return ForeignKeyDef{}, err
 		}
-		fk.Columns = append(fk.Columns, colPath)
-		if len(fk.Columns) > maxIndexColumns {
+		cols = append(cols, colPath)
+		if len(cols) > maxIndexColumns {
 			return ForeignKeyDef{}, p.errfAt(colPath.Pos, "FOREIGN KEY may name at most %d columns", maxIndexColumns)
 		}
 		if p.tok.kind != tokComma {
@@ -1339,6 +1372,9 @@ func (p *Parser) parseForeignKeyConstraint(constraintName string) (ForeignKeyDef
 	if err := p.expect(tokRParen, "')'"); err != nil {
 		return ForeignKeyDef{}, err
 	}
+	fkCols := p.ddlPaths.allocDirty(len(cols))
+	copy(fkCols, cols)
+	fk.Columns = fkCols
 	if !tokenTextEqual(p.tok, "REFERENCES") {
 		return ForeignKeyDef{}, p.errHere("expected REFERENCES after FOREIGN KEY (...)")
 	}
@@ -1362,13 +1398,15 @@ func (p *Parser) parseReferencesClause() (string, []*PathExpr, ReferentialAction
 	var refCols []*PathExpr
 	if p.tok.kind == tokLParen {
 		p.advance()
+		var buf [8]*PathExpr
+		cols := buf[:0]
 		for {
 			colPath, err := p.parsePath(false)
 			if err != nil {
 				return "", nil, ReferentialNoAction, ReferentialNoAction, err
 			}
-			refCols = append(refCols, colPath)
-			if len(refCols) > maxIndexColumns {
+			cols = append(cols, colPath)
+			if len(cols) > maxIndexColumns {
 				return "", nil, ReferentialNoAction, ReferentialNoAction, p.errfAt(colPath.Pos, "REFERENCES may name at most %d columns", maxIndexColumns)
 			}
 			if p.tok.kind != tokComma {
@@ -1379,6 +1417,8 @@ func (p *Parser) parseReferencesClause() (string, []*PathExpr, ReferentialAction
 		if err := p.expect(tokRParen, "')'"); err != nil {
 			return "", nil, ReferentialNoAction, ReferentialNoAction, err
 		}
+		refCols = p.ddlPaths.allocDirty(len(cols))
+		copy(refCols, cols)
 	}
 	var onDelete, onUpdate ReferentialAction
 	seenDelete, seenUpdate := false, false
@@ -1448,6 +1488,11 @@ func (p *Parser) parsePrimaryKeyList(dst []*PathExpr) ([]*PathExpr, error) {
 		return dst, p.errHere("expected '(' after PRIMARY KEY: a table-level primary key names the paths it is derived from")
 	}
 	p.advance()
+	intoArena := dst == nil
+	var buf [8]*PathExpr
+	if intoArena {
+		dst = buf[:0]
+	}
 	for {
 		path, err := p.parsePath(false)
 		if err != nil {
@@ -1465,7 +1510,15 @@ func (p *Parser) parsePrimaryKeyList(dst []*PathExpr) ([]*PathExpr, error) {
 		}
 		p.advance()
 	}
-	return dst, p.expect(tokRParen, "')'")
+	if err := p.expect(tokRParen, "')'"); err != nil {
+		return nil, err
+	}
+	if intoArena {
+		out := p.ddlPaths.allocDirty(len(dst))
+		copy(out, dst)
+		return out, nil
+	}
+	return dst, nil
 }
 
 func (p *Parser) parseColumnDef() (ColumnDef, error) {
@@ -1673,9 +1726,11 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 				return column, err
 			}
 			column.References = ref
+			fkCols := p.ddlPaths.allocDirty(1)
+			fkCols[0] = column.Path
 			column.ForeignKey = &ForeignKeyDef{
 				Name:       colConstraintName,
-				Columns:    []*PathExpr{column.Path},
+				Columns:    fkCols,
 				RefTable:   ref,
 				RefColumns: refCols,
 				OnDelete:   onDelete,
@@ -1904,7 +1959,11 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 	if isVector && vectorDim > 0 {
 		// Keep the dimension with the type, as format_type spells it, so
 		// every catalog copy of the column carries it.
-		sqlType = "VECTOR(" + strconv.Itoa(vectorDim) + ")"
+		var buf [32]byte
+		b := append(buf[:0], "VECTOR("...)
+		b = strconv.AppendInt(b, int64(vectorDim), 10)
+		b = append(b, ')')
+		sqlType = p.intern(b)
 	}
 	return kind, serial, exactNumeric, sqlType, vectorDim, nil
 }
@@ -1924,7 +1983,12 @@ func (p *Parser) typeModifier(name string, first token) (string, error) {
 		if p.tok.kind == tokComma {
 			return "", newInvalidParameterError(p.lx.src, p.tok.pos, "invalid type modifier")
 		}
-		return name + "(" + strconv.Itoa(n) + ")", nil
+		var buf [32]byte
+		b := append(buf[:0], name...)
+		b = append(b, '(')
+		b = strconv.AppendInt(b, int64(n), 10)
+		b = append(b, ')')
+		return p.intern(b), nil
 	}
 	if !ok || n > maxNumericPrecision {
 		return "", newInvalidParameterError(p.lx.src, first.pos,
@@ -1949,7 +2013,13 @@ func (p *Parser) typeModifier(name string, first token) (string, error) {
 		}
 		p.advance()
 	}
-	return "NUMERIC(" + strconv.Itoa(n) + "," + strconv.Itoa(scale) + ")", nil
+	var buf [32]byte
+	b := append(buf[:0], "NUMERIC("...)
+	b = strconv.AppendInt(b, int64(n), 10)
+	b = append(b, ',')
+	b = strconv.AppendInt(b, int64(scale), 10)
+	b = append(b, ')')
+	return p.intern(b), nil
 }
 
 func (p *Parser) invalidTypeModifier(pos int, name, text string, limit int) error {

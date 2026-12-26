@@ -863,8 +863,10 @@ func predicateScalarDependencyKinds(expr *Expr) (path, aggregate bool) {
 	if expr == nil {
 		return false, false
 	}
-	for _, scalar := range []*ScalarExpr{expr.ScalarLeft, expr.ScalarRight} {
-		p, a := scalarDependencyKinds(scalar)
+	if p, a := scalarDependencyKinds(expr.ScalarLeft); p || a {
+		path, aggregate = path || p, aggregate || a
+	}
+	if p, a := scalarDependencyKinds(expr.ScalarRight); p || a {
 		path, aggregate = path || p, aggregate || a
 	}
 	if expr.Path != nil && expr.Agg == AggNone {
@@ -937,18 +939,17 @@ func firstUngroupedPredicatePath(p *Parser, expr *Expr) *PathExpr {
 	if expr == nil {
 		return nil
 	}
-	for _, path := range []*PathExpr{expr.Path, expr.RightPath} {
-		if path == expr.Path && expr.Agg != AggNone {
-			continue
-		}
-		if path != nil && !p.isGroupKey(path) {
-			return path
-		}
+	if expr.Agg == AggNone && expr.Path != nil && !p.isGroupKey(expr.Path) {
+		return expr.Path
 	}
-	for _, scalar := range []*ScalarExpr{expr.ScalarLeft, expr.ScalarRight} {
-		if path := firstUngroupedScalarPath(p, scalar); path != nil {
-			return path
-		}
+	if expr.RightPath != nil && !p.isGroupKey(expr.RightPath) {
+		return expr.RightPath
+	}
+	if path := firstUngroupedScalarPath(p, expr.ScalarLeft); path != nil {
+		return path
+	}
+	if path := firstUngroupedScalarPath(p, expr.ScalarRight); path != nil {
+		return path
 	}
 	for _, kid := range expr.Kids {
 		if path := firstUngroupedPredicatePath(p, kid); path != nil {
@@ -1111,10 +1112,14 @@ func (p *Parser) validateJoins() error {
 					"ON references %q, which this statement joins later",
 					p.out.From[sc.Path.Source].Alias)
 			}
-			for _, child := range []*ScalarExpr{sc.Left, sc.Right, sc.Else} {
-				if err := validateScalar(child); err != nil {
-					return err
-				}
+			if err := validateScalar(sc.Left); err != nil {
+				return err
+			}
+			if err := validateScalar(sc.Right); err != nil {
+				return err
+			}
+			if err := validateScalar(sc.Else); err != nil {
+				return err
 			}
 			for _, arm := range sc.Whens {
 				if err := validateExpr(arm.Predicate); err != nil {
@@ -1138,15 +1143,15 @@ func (p *Parser) validateJoins() error {
 					p.lx.src, expr.Pos, joinOnPredicateSubqueryUnsupported,
 				)
 			}
-			for _, path := range []*PathExpr{expr.Path, expr.RightPath} {
-				if path == nil || p.isCorrelationReference(path) {
-					continue
-				}
-				if path.Source > i {
-					return p.errfAt(path.Pos,
-						"ON references %q, which this statement joins later",
-						p.out.From[path.Source].Alias)
-				}
+			if expr.Path != nil && !p.isCorrelationReference(expr.Path) && expr.Path.Source > i {
+				return p.errfAt(expr.Path.Pos,
+					"ON references %q, which this statement joins later",
+					p.out.From[expr.Path.Source].Alias)
+			}
+			if expr.RightPath != nil && !p.isCorrelationReference(expr.RightPath) && expr.RightPath.Source > i {
+				return p.errfAt(expr.RightPath.Pos,
+					"ON references %q, which this statement joins later",
+					p.out.From[expr.RightPath.Source].Alias)
 			}
 			if err := validateScalar(expr.ScalarLeft); err != nil {
 				return err
@@ -1165,9 +1170,13 @@ func (p *Parser) validateJoins() error {
 			return err
 		}
 		base := len(p.joinKeyScratch)
-		terms := []*Expr{condition.Expr}
+		var singleTerm [1]*Expr
+		var terms []*Expr
 		if condition.Expr.Kind == ExprAnd {
 			terms = condition.Expr.Kids
+		} else {
+			singleTerm[0] = condition.Expr
+			terms = singleTerm[:]
 		}
 		keyTerms := 0
 		for _, term := range terms {
@@ -1277,22 +1286,28 @@ func (p *Parser) bindHaving(e *Expr) error {
 		}
 		return nil
 	case ExprScalarCompare, ExprScalarIsNull, ExprScalarTruth:
-		for _, scalar := range []*ScalarExpr{e.ScalarLeft, e.ScalarRight} {
-			if path := firstUngroupedScalarPath(p, scalar); path != nil {
-				return p.errfAt(path.Pos,
-					"HAVING scalar expression reads path %q, which is not a GROUP BY key",
-					path.Spec())
-			}
+		if path := firstUngroupedScalarPath(p, e.ScalarLeft); path != nil {
+			return p.errfAt(path.Pos,
+				"HAVING scalar expression reads path %q, which is not a GROUP BY key",
+				path.Spec())
+		}
+		if path := firstUngroupedScalarPath(p, e.ScalarRight); path != nil {
+			return p.errfAt(path.Pos,
+				"HAVING scalar expression reads path %q, which is not a GROUP BY key",
+				path.Spec())
 		}
 		return nil
 	case ExprLike:
 		if e.ScalarLeft != nil || e.ScalarRight != nil {
-			for _, scalar := range []*ScalarExpr{e.ScalarLeft, e.ScalarRight} {
-				if path := firstUngroupedScalarPath(p, scalar); path != nil {
-					return p.errfAt(path.Pos,
-						"HAVING scalar expression reads path %q, which is not a GROUP BY key",
-						path.Spec())
-				}
+			if path := firstUngroupedScalarPath(p, e.ScalarLeft); path != nil {
+				return p.errfAt(path.Pos,
+					"HAVING scalar expression reads path %q, which is not a GROUP BY key",
+					path.Spec())
+			}
+			if path := firstUngroupedScalarPath(p, e.ScalarRight); path != nil {
+				return p.errfAt(path.Pos,
+					"HAVING scalar expression reads path %q, which is not a GROUP BY key",
+					path.Spec())
 			}
 			return nil
 		}
