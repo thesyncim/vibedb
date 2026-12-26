@@ -721,7 +721,13 @@ func decodeVZW1PassthroughToPGDataRows(
 		*sCols = (*sCols)[:nCols]
 	}
 
-	kinds := make([]storeio.CascadeColKind, nCols)
+	var kindsStack [32]storeio.CascadeColKind
+	var kinds []storeio.CascadeColKind
+	if nCols <= len(kindsStack) {
+		kinds = kindsStack[:nCols]
+	} else {
+		kinds = make([]storeio.CascadeColKind, nCols)
+	}
 	for c := range nCols {
 		ch := &view.Chunks[c]
 		switch ch.Kind {
@@ -757,24 +763,27 @@ func decodeVZW1PassthroughToPGDataRows(
 		start := len(buf)
 		buf = append(buf, 'D', 0, 0, 0, 0, byte(nCols>>8), byte(nCols))
 		for c := range nCols {
-			var field []byte
 			switch kinds[c] {
 			case storeio.CascadeColInt64:
-				field = strconv.AppendInt(numScratch[:0], (*iCols)[c][r], 10)
+				at := len(buf)
+				if cap(buf)-at < 24 {
+					grown := make([]byte, at, max(cap(buf)*2, at+24, 32<<10))
+					copy(grown, buf)
+					buf = grown
+				}
+				end := writeInt64TextAt(buf[:cap(buf)], at, (*iCols)[c][r])
+				buf = buf[:end]
 			case storeio.CascadeColFloat64:
-				field = strconv.AppendFloat(numScratch[:0], (*fCols)[c][r], 'g', -1, 64)
+				field := strconv.AppendFloat(numScratch[:0], (*fCols)[c][r], 'g', -1, 64)
+				buf = appendUint32(buf, uint32(len(field)))
+				buf = append(buf, field...)
 			case storeio.CascadeColBytes:
-				field = (*sCols)[c][r]
+				field := (*sCols)[c][r]
+				buf = appendUint32(buf, uint32(len(field)))
+				buf = append(buf, field...)
 			}
-			fl := uint32(len(field))
-			buf = append(buf, byte(fl>>24), byte(fl>>16), byte(fl>>8), byte(fl))
-			buf = append(buf, field...)
 		}
-		msgLen := uint32(len(buf) - start - 1)
-		buf[start+1] = byte(msgLen >> 24)
-		buf[start+2] = byte(msgLen >> 16)
-		buf[start+3] = byte(msgLen >> 8)
-		buf[start+4] = byte(msgLen)
+		binary.BigEndian.PutUint32(buf[start+1:start+5], uint32(len(buf)-start-1))
 		if len(buf) >= 32<<10 {
 			if err := WriteVZW1Frame(w, buf); err != nil {
 				return err

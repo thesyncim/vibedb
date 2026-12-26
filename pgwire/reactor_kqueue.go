@@ -70,26 +70,6 @@ func (p *reactorPoller) queueDeleteWrite(fd int) {
 	})
 }
 
-func (p *reactorPoller) transitionToWrite(fd int, prev reactorArmState) {
-	if prev == reactorArmWrite {
-		return
-	}
-	if prev == reactorArmRead {
-		p.queueDeleteRead(fd)
-	}
-	p.queueWrite(fd)
-}
-
-func (p *reactorPoller) transitionToRead(fd int, prev reactorArmState) {
-	if prev == reactorArmRead {
-		return
-	}
-	if prev == reactorArmWrite {
-		p.queueDeleteWrite(fd)
-	}
-	p.queueRead(fd)
-}
-
 func (p *reactorPoller) dropPending(fd int) bool {
 	if len(p.changes) == 0 {
 		return false
@@ -111,22 +91,85 @@ func (p *reactorPoller) dropPending(fd int) bool {
 	return dropped
 }
 
+// cancelPendingPair removes the most recent pending (EV_DELETE delFilter,
+// EV_ADD addFilter) pair for fd if present, avoiding redundant kernel filter
+// flip-flops when an fd bounces back before the next kevent flush.
+func (p *reactorPoller) cancelPendingPair(fd int, delFilter, addFilter int16) bool {
+	n := len(p.changes)
+	if n < 2 {
+		return false
+	}
+	target := uint64(fd)
+	addIdx := -1
+	for i := n - 1; i >= 0; i-- {
+		ev := &p.changes[i]
+		if ev.Ident != target {
+			continue
+		}
+		if addIdx < 0 {
+			if ev.Filter != addFilter || ev.Flags&(unix.EV_ADD|unix.EV_ENABLE) != (unix.EV_ADD|unix.EV_ENABLE) {
+				return false
+			}
+			addIdx = i
+			continue
+		}
+		if ev.Filter != delFilter || ev.Flags != unix.EV_DELETE {
+			return false
+		}
+		// Remove both delIdx (i) and addIdx while preserving order.
+		copy(p.changes[addIdx:], p.changes[addIdx+1:])
+		p.changes = p.changes[:len(p.changes)-1]
+		copy(p.changes[i:], p.changes[i+1:])
+		p.changes = p.changes[:len(p.changes)-1]
+		return true
+	}
+	return false
+}
+
+func (p *reactorPoller) transitionToWrite(fd int, prev reactorArmState) {
+	if prev == reactorArmWrite {
+		return
+	}
+	if prev == reactorArmRead && p.cancelPendingPair(fd, unix.EVFILT_WRITE, unix.EVFILT_READ) {
+		return
+	}
+	if prev == reactorArmRead {
+		p.queueDeleteRead(fd)
+	}
+	p.queueWrite(fd)
+}
+
+func (p *reactorPoller) transitionToRead(fd int, prev reactorArmState) {
+	if prev == reactorArmRead {
+		return
+	}
+	if prev == reactorArmWrite && p.cancelPendingPair(fd, unix.EVFILT_READ, unix.EVFILT_WRITE) {
+		return
+	}
+	if prev == reactorArmWrite {
+		p.queueDeleteWrite(fd)
+	}
+	p.queueRead(fd)
+}
+
 func (p *reactorPoller) deleteSync(fd int, armed reactorArmState) {
 	if p.dropPending(fd) {
 		// An unflushed transition was dropped, so remove whichever filter may
-		// currently be registered in kqueue (ENOENT is benign).
-		d1 := [1]unix.Kevent_t{{
-			Ident:  uint64(fd),
-			Filter: unix.EVFILT_READ,
-			Flags:  unix.EV_DELETE,
-		}}
-		_, _ = unix.Kevent(p.kq, d1[:], nil, nil)
-		d2 := [1]unix.Kevent_t{{
-			Ident:  uint64(fd),
-			Filter: unix.EVFILT_WRITE,
-			Flags:  unix.EV_DELETE,
-		}}
-		_, _ = unix.Kevent(p.kq, d2[:], nil, nil)
+		// currently be registered in kqueue in a single batched syscall
+		// (ENOENT per entry is benign).
+		dels := [2]unix.Kevent_t{
+			{
+				Ident:  uint64(fd),
+				Filter: unix.EVFILT_READ,
+				Flags:  unix.EV_DELETE,
+			},
+			{
+				Ident:  uint64(fd),
+				Filter: unix.EVFILT_WRITE,
+				Flags:  unix.EV_DELETE,
+			},
+		}
+		_, _ = unix.Kevent(p.kq, dels[:], nil, nil)
 		return
 	}
 	var filter int16

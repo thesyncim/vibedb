@@ -3,12 +3,14 @@ package pgwire
 import (
 	"bytes"
 	"encoding/binary"
+	"math/bits"
 	"slices"
 	"strconv"
 	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/fastconv"
 	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -233,8 +235,8 @@ func (w *ColwireDataRowWriter) appendPlannedRange(dst []byte, from, to, limit in
 }
 
 func (w *ColwireDataRowWriter) appendPlannedRow(dst []byte, row, width int) ([]byte, error) {
-	if cap(dst)-len(dst) < encodeSlack {
-		dst = slices.Grow(dst, encodeSlack)
+	if rowNeed := 7 + width*encodeSlack; cap(dst)-len(dst) < rowNeed {
+		dst = slices.Grow(dst, rowNeed)
 	}
 	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
 	end := start + 5 + maxDataRowBytes - 4*width
@@ -242,9 +244,6 @@ func (w *ColwireDataRowWriter) appendPlannedRow(dst []byte, row, width int) ([]b
 	for c := range width {
 		p := &w.plans[c]
 		end += 4
-		if cap(dst)-len(dst) < encodeSlack {
-			dst = slices.Grow(dst, encodeSlack)
-		}
 		switch p.mode {
 		case cwModeAllNull:
 			dst = pgv3enc.AppendNull(dst)
@@ -482,10 +481,11 @@ func (w *ColwireDataRowWriter) AppendBatch(dst []byte, dec *colwire.Decoder, col
 		return w.appendFallback(dst[:batchStart], dec, cols, formats)
 	}
 	width := len(w.plans)
+	rowNeed := 7 + width*encodeSlack
 	var start int
 	for row := range rows {
-		if cap(dst)-len(dst) < encodeSlack {
-			dst = slices.Grow(dst, encodeSlack)
+		if cap(dst)-len(dst) < rowNeed {
+			dst = slices.Grow(dst, rowNeed)
 		}
 		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
 		end := start + 5 + maxDataRowBytes - 4*width
@@ -493,9 +493,6 @@ func (w *ColwireDataRowWriter) AppendBatch(dst []byte, dec *colwire.Decoder, col
 		for c := range width {
 			p := &w.plans[c]
 			end += 4
-			if cap(dst)-len(dst) < encodeSlack {
-				dst = slices.Grow(dst, encodeSlack)
-			}
 			switch p.mode {
 			case cwModeAllNull:
 				dst = pgv3enc.AppendNull(dst)
@@ -622,17 +619,53 @@ func appendDirectInt(dst []byte, v int64, op wireOp) ([]byte, error) {
 	case opJSON, opNumeric:
 		return appendIntField(dst, v), nil
 	case opJSONBBinary:
-		at := len(dst)
-		dst = appendIntField(dst, v)
-		// Shift digits by 1 to insert jsonb binary version byte 0x01.
-		dst = append(dst, 0)
-		copy(dst[at+5:], dst[at+4:len(dst)-1])
-		dst[at+4] = 1
-		dst[at+3]++
-		return dst, nil
+		return appendJSONBIntField(dst, v), nil
 	default:
 		return dst, cellTypeMismatch()
 	}
+}
+
+// appendJSONBIntField appends v in PostgreSQL jsonb binary wire format
+// ([4B len=n+1][0x01][decimal digits]) directly in place without shifting.
+func appendJSONBIntField(dst []byte, v int64) []byte {
+	if uint64(v) < 100 {
+		if v < 10 {
+			return append(dst, 0, 0, 0, 2, 1, byte('0'+v))
+		}
+		r := v * 2
+		return append(dst, 0, 0, 0, 3, 1, fastconv.DigitPairs[r], fastconv.DigitPairs[r+1])
+	}
+	u, sign := uint64(v), 0
+	if v < 0 {
+		u, sign = -u, 1
+	}
+	n := bits.Len64(u|1) * 1233 >> 12
+	if u >= pow10[n] {
+		n++
+	}
+	n = max(n, 1) + sign
+	at := len(dst)
+	dst = dst[:at+5+n]
+	out := dst[at:]
+	out[0], out[1], out[2], out[3], out[4] = 0, 0, 0, byte(n+1), 1
+	out = out[5:]
+	if sign != 0 {
+		out[0] = '-'
+	}
+	i := len(out)
+	for u >= 100 {
+		q := u / 100
+		r := (u - q*100) * 2
+		u = q
+		i -= 2
+		out[i], out[i+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
+	}
+	if u >= 10 {
+		out[i-2], out[i-1] = fastconv.DigitPairs[u*2], fastconv.DigitPairs[u*2+1]
+	} else {
+		out[i-1] = byte('0' + u)
+	}
+	return dst
 }
 
 func appendDirectBool(dst []byte, v bool, op wireOp) []byte {
@@ -1002,19 +1035,17 @@ func (w *ColwireDataRowWriter) AppendColumnarFrame(
 		}
 	}
 	batchStart := len(dst)
+	rowNeed := 7 + width*encodeSlack
 	var start int
 	for row := range rows {
-		if cap(dst)-len(dst) < encodeSlack {
-			dst = slices.Grow(dst, encodeSlack)
+		if cap(dst)-len(dst) < rowNeed {
+			dst = slices.Grow(dst, rowNeed)
 		}
 		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
 		end := start + 5 + maxDataRowBytes - 4*width
 		for c := range width {
 			op := w.plans[c].op
 			end += 4
-			if cap(dst)-len(dst) < encodeSlack {
-				dst = slices.Grow(dst, encodeSlack)
-			}
 			switch spec[c].Type {
 			case colwire.StreamColInt64:
 				dst, err = appendDirectInt(dst, w.uct1Out.Cols[c].Ints[row], op)
