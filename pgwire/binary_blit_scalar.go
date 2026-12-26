@@ -78,13 +78,17 @@ func blitFrameInt64LEToFields(dst, src []byte, count int) {
 	_ = dst[count*12-1]
 	_ = src[count*8-1]
 	i := 0
-	for ; i+2 <= count; i += 2 {
-		s := src[i*8 : i*8+16]
-		d := dst[i*12 : i*12+24]
+	for ; i+4 <= count; i += 4 {
+		s := src[i*8 : i*8+32]
+		d := dst[i*12 : i*12+48]
 		binary.BigEndian.PutUint32(d[0:4], 8)
 		binary.BigEndian.PutUint64(d[4:12], binary.LittleEndian.Uint64(s[0:8]))
 		binary.BigEndian.PutUint32(d[12:16], 8)
 		binary.BigEndian.PutUint64(d[16:24], binary.LittleEndian.Uint64(s[8:16]))
+		binary.BigEndian.PutUint32(d[24:28], 8)
+		binary.BigEndian.PutUint64(d[28:36], binary.LittleEndian.Uint64(s[16:24]))
+		binary.BigEndian.PutUint32(d[36:40], 8)
+		binary.BigEndian.PutUint64(d[40:48], binary.LittleEndian.Uint64(s[24:32]))
 	}
 	for ; i < count; i++ {
 		s := src[i*8 : i*8+8]

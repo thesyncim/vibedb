@@ -233,11 +233,7 @@ func (e *rowEncoder) appendRows(dst []byte, from, to, limit int) ([]byte, int, e
 			return dst, row, nil
 		}
 		if next > cap(dst) && cap(dst) < limit {
-			// Grow in few steps and stop at limit, so that the connection can
-			// keep the buffer for the next result.
-			grown := make([]byte, start, min(limit, max(1024, 4*cap(dst), next)))
-			copy(grown, dst)
-			dst = grown
+			dst = growRowBuf(dst, next, limit)
 		}
 		var err error
 		if dst, err = e.appendRow(dst, row); err != nil {
@@ -246,6 +242,14 @@ func (e *rowEncoder) appendRows(dst []byte, from, to, limit int) ([]byte, int, e
 		e.largest = max(e.largest, len(dst)-start)
 	}
 	return dst, to, nil
+}
+
+// growRowBuf grows dst in few steps capped at limit so a connection keeps one
+// reusable output buffer across results.
+func growRowBuf(dst []byte, need, limit int) []byte {
+	grown := make([]byte, len(dst), min(limit, max(1024, 4*cap(dst), need)))
+	copy(grown, dst)
+	return grown
 }
 
 // tryAppendAllInt8Rows emits a contiguous run of all-opInt8 or all-opInt8Binary
@@ -283,9 +287,7 @@ func (e *rowEncoder) tryAppendAllInt8Rows(dst []byte, from, to, limit int) ([]by
 		}
 		need := len(dst) + fit*rowBytes
 		if cap(dst) < need {
-			grown := make([]byte, len(dst), min(limit, max(1024, 4*cap(dst), need)))
-			copy(grown, dst)
-			dst = grown
+			dst = growRowBuf(dst, need, limit)
 		}
 		buf := dst[:need]
 		pos := len(dst)
@@ -334,14 +336,9 @@ func (e *rowEncoder) tryAppendAllInt8Rows(dst []byte, from, to, limit int) ([]by
 	if maxRowBytes > limit {
 		return dst, from, false
 	}
-	needCap := len(dst) + count*maxRowBytes
-	if needCap > limit {
-		needCap = limit
-	}
+	needCap := min(len(dst)+count*maxRowBytes, limit)
 	if cap(dst) < needCap {
-		grown := make([]byte, len(dst), min(limit, max(1024, 4*cap(dst), needCap)))
-		copy(grown, dst)
-		dst = grown
+		dst = growRowBuf(dst, needCap, limit)
 	}
 	buf := dst[:cap(dst)]
 	pos := len(dst)
@@ -350,9 +347,6 @@ func (e *rowEncoder) tryAppendAllInt8Rows(dst []byte, from, to, limit int) ([]by
 	var i int
 	for i = 0; i < count; i++ {
 		if pos+maxRowBytes > rowLimit && pos != 0 {
-			break
-		}
-		if pos+maxRowBytes > cap(buf) {
 			break
 		}
 		row := from + i
@@ -427,9 +421,7 @@ func (e *rowEncoder) tryAppendFixedWidthBinaryRows(dst []byte, from, to, limit i
 	}
 	need := len(dst) + fit*rowBytes
 	if cap(dst) < need {
-		grown := make([]byte, len(dst), min(limit, max(1024, 4*cap(dst), need)))
-		copy(grown, dst)
-		dst = grown
+		dst = growRowBuf(dst, need, limit)
 	}
 	buf := dst[:need]
 	pos := len(dst)
@@ -520,44 +512,62 @@ func (e *rowEncoder) tryAppendFixedWidthBinaryRows(dst []byte, from, to, limit i
 }
 
 func writeInt64TextAt(buf []byte, pos int, v int64) int {
-	if uint64(v) < 100 {
+	out := buf[pos:]
+	if uint64(v) < 10000 {
 		if v < 10 {
-			binary.BigEndian.PutUint32(buf[pos:pos+4], 1)
-			buf[pos+4] = byte('0' + v)
+			out[0], out[1], out[2], out[3], out[4] = 0, 0, 0, 1, byte('0'+v)
 			return pos + 5
 		}
-		r := v * 2
-		binary.BigEndian.PutUint32(buf[pos:pos+4], 2)
-		buf[pos+4] = fastconv.DigitPairs[r]
-		buf[pos+5] = fastconv.DigitPairs[r+1]
-		return pos + 6
+		if v < 100 {
+			r := v * 2
+			out[0], out[1], out[2], out[3] = 0, 0, 0, 2
+			out[4], out[5] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
+			return pos + 6
+		}
+		q := v / 100
+		r := (v - q*100) * 2
+		if q < 10 {
+			out[0], out[1], out[2], out[3] = 0, 0, 0, 3
+			out[4], out[5], out[6] = byte('0'+q), fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
+			return pos + 7
+		}
+		p := q * 2
+		out[0], out[1], out[2], out[3] = 0, 0, 0, 4
+		out[4], out[5], out[6], out[7] = fastconv.DigitPairs[p], fastconv.DigitPairs[p+1], fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
+		return pos + 8
 	}
+	return writeInt64TextSlowAt(buf, pos, v)
+}
+
+func writeInt64TextSlowAt(buf []byte, pos int, v int64) int {
 	u, sign := uint64(v), 0
 	if v < 0 {
 		u, sign = -u, 1
 	}
+	// 1233/4096 approximates log10(2); the table settles the last digit.
 	n := bits.Len64(u|1) * 1233 >> 12
 	if u >= pow10[n] {
 		n++
 	}
 	n = max(n, 1) + sign
-	binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(n))
-	out := buf[pos+4 : pos+4+n]
+	out := buf[pos : pos+4+n]
+	out[0], out[1], out[2], out[3] = 0, 0, 0, byte(n)
+	digits := out[4:]
 	if sign != 0 {
-		out[0] = '-'
+		digits[0] = '-'
 	}
-	i := len(out)
+	i := len(digits)
 	for u >= 100 {
 		q := u / 100
 		r := (u - q*100) * 2
 		u = q
 		i -= 2
-		out[i], out[i+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
+		digits[i], digits[i+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
 	}
 	if u >= 10 {
-		out[i-2], out[i-1] = fastconv.DigitPairs[u*2], fastconv.DigitPairs[u*2+1]
+		digits[i-2], digits[i-1] = fastconv.DigitPairs[u*2], fastconv.DigitPairs[u*2+1]
 	} else {
-		out[i-1] = byte('0' + u)
+		digits[i-1] = byte('0' + u)
 	}
 	return pos + 4 + n
 }
@@ -990,45 +1000,9 @@ var pow10 = [20]uint64{
 // appendIntField appends v's length word and decimal digits, writing the
 // digits where they stay. dst has room for them.
 func appendIntField(dst []byte, v int64) []byte {
-	if uint64(v) < 100 {
-		if v < 10 {
-			return append(dst, 0, 0, 0, 1, byte('0'+v))
-		}
-		r := v * 2
-		return append(dst, 0, 0, 0, 2, fastconv.DigitPairs[r], fastconv.DigitPairs[r+1])
-	}
-	u, sign := uint64(v), 0
-	if v < 0 {
-		u, sign = -u, 1
-	}
-	// 1233/4096 approximates log10(2); the table settles the last digit.
-	n := bits.Len64(u|1) * 1233 >> 12
-	if u >= pow10[n] {
-		n++
-	}
-	n = max(n, 1) + sign
 	at := len(dst)
-	dst = dst[:at+4+n]
-	out := dst[at:]
-	out[0], out[1], out[2], out[3] = 0, 0, 0, byte(n)
-	out = out[4:]
-	if sign != 0 {
-		out[0] = '-'
-	}
-	i := len(out)
-	for u >= 100 {
-		q := u / 100
-		r := (u - q*100) * 2
-		u = q
-		i -= 2
-		out[i], out[i+1] = fastconv.DigitPairs[r], fastconv.DigitPairs[r+1]
-	}
-	if u >= 10 {
-		out[i-2], out[i-1] = fastconv.DigitPairs[u*2], fastconv.DigitPairs[u*2+1]
-	} else {
-		out[i-1] = byte('0' + u)
-	}
-	return dst
+	end := writeInt64TextAt(dst[:cap(dst)], at, v)
+	return dst[:end]
 }
 
 // spelledInt reads a computed integer that carries its digits only. It refuses

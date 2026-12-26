@@ -96,11 +96,11 @@ func (a *arrayEncoder) value(element []byte) ([]byte, error) {
 		}
 		switch a.op {
 		case opInt2Binary:
-			dst = append(dst, 0, 0, 0, 2, byte(v>>8), byte(v))
+			dst = pgv3enc.AppendInt16Bin(dst, int16(v))
 		case opInt4Binary:
-			dst = appendUint32(append(dst, 0, 0, 0, 4), uint32(v))
+			dst = pgv3enc.AppendInt32Bin(dst, int32(v))
 		case opInt8Binary:
-			dst = appendFixed8(dst, uint64(v))
+			dst = pgv3enc.AppendInt64Bin(dst, v)
 		default:
 			dst = appendIntField(slices.Grow(dst, encodeSlack), v)
 		}

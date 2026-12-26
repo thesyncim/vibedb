@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1305,7 +1304,7 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 			for consumed < len(buf) {
 				var nl int
 				if cmd.format == copyFormatCSV {
-					nl = scanCSVRecord(buf[consumed:], cmd.delimiter, cmd.quote, cmd.escape)
+					nl = swarFindCSVRecord(buf[consumed:], cmd.delimiter, cmd.quote, cmd.escape)
 				} else {
 					nl = bytes.IndexByte(buf[consumed:], '\n')
 				}
@@ -1810,7 +1809,7 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 			buf = append(buf, fcBuf[:]...)
 			for i := range colNames {
 				var encErr error
-				buf, cellScratch, encErr = appendCopyBinaryCellFast(buf, cellScratch, rows.Cell(i), colKinds[i])
+				buf, cellScratch, encErr = appendCopyBinaryCell(buf, cellScratch, rows.Cell(i), colKinds[i])
 				if encErr != nil {
 					exp.frame, exp.cell = buf, cellScratch
 					return encErr
@@ -1896,152 +1895,6 @@ func appendCopyIdentQuoted(dst []byte, name string) []byte {
 	return append(dst, '"')
 }
 
-const (
-	swarLo = uint64(0x0101010101010101)
-	swarHi = uint64(0x8080808080808080)
-)
-
-func swarHasByte(w uint64, b byte) uint64 {
-	x := w ^ (uint64(b) * swarLo)
-	return (x - swarLo) & ^x & swarHi
-}
-
-func swarHasLess(w uint64, n byte) uint64 {
-	return (w - uint64(n)*swarLo) & ^w & swarHi
-}
-
-func isCopyTextSpecial(c, delimiter byte) bool {
-	return c == '\\' || c == delimiter || (c >= '\b' && c <= '\r')
-}
-
-// findCopyTextSpecial returns the index of the first byte in src requiring
-// PostgreSQL COPY TEXT escaping, or -1 if src can be copied verbatim.
-func findCopyTextSpecial(src []byte, delimiter byte) int {
-	n := len(src)
-	i := 0
-	for n-i >= 8 {
-		w := binary.LittleEndian.Uint64(src[i : i+8])
-		mask := swarHasLess(w, 0x0e) | swarHasByte(w, '\\') | swarHasByte(w, delimiter)
-		if mask != 0 {
-			for j := i; j < i+8; j++ {
-				if isCopyTextSpecial(src[j], delimiter) {
-					return j
-				}
-			}
-		}
-		i += 8
-	}
-	for ; i < n; i++ {
-		if isCopyTextSpecial(src[i], delimiter) {
-			return i
-		}
-	}
-	return -1
-}
-
-// findCopyCSVSpecial returns the index of the first byte in src requiring
-// CSV quoting, or -1 if src can be emitted unquoted verbatim.
-func findCopyCSVSpecial(src []byte, delimiter, quote, escape byte) int {
-	n := len(src)
-	i := 0
-	for n-i >= 8 {
-		w := binary.LittleEndian.Uint64(src[i : i+8])
-		mask := swarHasByte(w, delimiter) | swarHasByte(w, quote) | swarHasByte(w, '\n') | swarHasByte(w, '\r')
-		if escape != quote {
-			mask |= swarHasByte(w, escape)
-		}
-		if mask != 0 {
-			return i + bits.TrailingZeros64(mask)/8
-		}
-		i += 8
-	}
-	for ; i < n; i++ {
-		c := src[i]
-		if c == delimiter || c == quote || c == '\n' || c == '\r' || (escape != quote && c == escape) {
-			return i
-		}
-	}
-	return -1
-}
-
-// scanCSVRecord returns the index of the first unquoted '\n' in buf,
-// or -1 if buf does not yet contain a complete CSV record.
-func scanCSVRecord(buf []byte, delim, quote, escape byte) int {
-	n := len(buf)
-	inQuote := false
-	atFieldStart := true
-	i := 0
-	for i < n {
-		if inQuote {
-			for n-i >= 8 {
-				w := binary.LittleEndian.Uint64(buf[i : i+8])
-				mask := swarHasByte(w, quote) | swarHasByte(w, escape)
-				if mask != 0 {
-					i += bits.TrailingZeros64(mask) / 8
-					break
-				}
-				i += 8
-			}
-			if i >= n {
-				break
-			}
-			c := buf[i]
-			if c == escape {
-				if escape == quote {
-					if i+1 < n {
-						if buf[i+1] == quote {
-							i += 2
-							continue
-						}
-						inQuote = false
-						i++
-						continue
-					}
-					// Quote at end of chunk: wait for next chunk or CopyDone.
-					return -1
-				}
-				if i+1 < n {
-					i += 2
-					continue
-				}
-				return -1
-			}
-			if c == quote {
-				inQuote = false
-			}
-			i++
-			continue
-		}
-		if !atFieldStart {
-			for n-i >= 8 {
-				w := binary.LittleEndian.Uint64(buf[i : i+8])
-				mask := swarHasByte(w, delim) | swarHasByte(w, '\n')
-				if mask != 0 {
-					i += bits.TrailingZeros64(mask) / 8
-					break
-				}
-				i += 8
-			}
-			if i >= n {
-				break
-			}
-		}
-		c := buf[i]
-		if atFieldStart && c == quote {
-			inQuote = true
-			atFieldStart = false
-			i++
-			continue
-		}
-		if c == '\n' {
-			return i
-		}
-		atFieldStart = (c == delim)
-		i++
-	}
-	return -1
-}
-
 func (p *copyLineParser) parseLine(line []byte, cmd *copyCommand, forceNull, forceNotNull []bool) error {
 	p.fields = p.fields[:0]
 	p.scratch = p.scratch[:0]
@@ -2062,9 +1915,9 @@ func (p *copyLineParser) parseTextLine(line []byte, cmd *copyCommand) error {
 	for i < n {
 		for n-i >= 8 {
 			w := binary.LittleEndian.Uint64(line[i : i+8])
-			mask := swarHasByte(w, delim) | swarHasByte(w, '\\')
+			mask := swarMatchByte(w, delim) | swarMatchByte(w, '\\')
 			if mask != 0 {
-				i += bits.TrailingZeros64(mask) / 8
+				i += bits.TrailingZeros64(mask) >> 3
 				break
 			}
 			i += 8
@@ -2136,12 +1989,12 @@ func (p *copyLineParser) parseCSVLine(line []byte, cmd *copyCommand, forceNull, 
 			for i < n {
 				for n-i >= 8 {
 					w := binary.LittleEndian.Uint64(line[i : i+8])
-					mask := swarHasByte(w, quote)
+					mask := swarMatchByte(w, quote)
 					if escape != quote {
-						mask |= swarHasByte(w, escape)
+						mask |= swarMatchByte(w, escape)
 					}
 					if mask != 0 {
-						i += bits.TrailingZeros64(mask) / 8
+						i += bits.TrailingZeros64(mask) >> 3
 						break
 					}
 					i += 8
@@ -2216,9 +2069,9 @@ func (p *copyLineParser) parseCSVLine(line []byte, cmd *copyCommand, forceNull, 
 			start := i
 			for n-i >= 8 {
 				w := binary.LittleEndian.Uint64(line[i : i+8])
-				mask := swarHasByte(w, delim) | swarHasByte(w, quote)
+				mask := swarMatchByte(w, delim) | swarMatchByte(w, quote)
 				if mask != 0 {
-					i += bits.TrailingZeros64(mask) / 8
+					i += bits.TrailingZeros64(mask) >> 3
 					break
 				}
 				i += 8
@@ -2263,65 +2116,8 @@ func (p *copyLineParser) parseCSVLine(line []byte, cmd *copyCommand, forceNull, 
 }
 
 func (p *copyLineParser) unescapeText(b []byte) []byte {
-	first := bytes.IndexByte(b, '\\')
-	if first < 0 {
-		return b
-	}
 	start := len(p.scratch)
-	p.scratch = append(p.scratch, b[:first]...)
-	for i := first; i < len(b); i++ {
-		if b[i] == '\\' && i+1 < len(b) {
-			i++
-			c := b[i]
-			switch c {
-			case 'b':
-				p.scratch = append(p.scratch, '\b')
-			case 'f':
-				p.scratch = append(p.scratch, '\f')
-			case 'n':
-				p.scratch = append(p.scratch, '\n')
-			case 'r':
-				p.scratch = append(p.scratch, '\r')
-			case 't':
-				p.scratch = append(p.scratch, '\t')
-			case 'v':
-				p.scratch = append(p.scratch, '\v')
-			case '\\':
-				p.scratch = append(p.scratch, '\\')
-			case '0', '1', '2', '3', '4', '5', '6', '7':
-				val := c - '0'
-				for k := 0; k < 2 && i+1 < len(b); k++ {
-					next := b[i+1]
-					if next < '0' || next > '7' {
-						break
-					}
-					val = (val << 3) | (next - '0')
-					i++
-				}
-				p.scratch = append(p.scratch, val)
-			case 'x':
-				if i+1 < len(b) {
-					if d1, ok := copyHexDigit(b[i+1]); ok {
-						i++
-						val := d1
-						if i+1 < len(b) {
-							if d2, ok := copyHexDigit(b[i+1]); ok {
-								i++
-								val = (val << 4) | d2
-							}
-						}
-						p.scratch = append(p.scratch, val)
-						continue
-					}
-				}
-				p.scratch = append(p.scratch, 'x')
-			default:
-				p.scratch = append(p.scratch, c)
-			}
-			continue
-		}
-		p.scratch = append(p.scratch, b[i])
-	}
+	_ = appendUnescapedCopyText(&p.scratch, b)
 	return p.scratch[start:len(p.scratch):len(p.scratch)]
 }
 
@@ -2381,25 +2177,6 @@ func parseCopyBool(raw []byte) (bool, bool) {
 	return false, false
 }
 
-func isCopyIntBytes(raw []byte) bool {
-	if len(raw) == 0 {
-		return false
-	}
-	i := 0
-	if raw[0] == '-' || raw[0] == '+' {
-		i = 1
-		if i == len(raw) {
-			return false
-		}
-	}
-	for ; i < len(raw); i++ {
-		if raw[i] < '0' || raw[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
 func convertCopyFieldSlot(raw []byte, col sqldriver.ColumnInfo, slot *copyValueSlot) (any, error) {
 	t := col.Types &^ sqlast.TypeNull
 	switch t {
@@ -2443,15 +2220,12 @@ func convertCopyFieldSlot(raw []byte, col sqldriver.ColumnInfo, slot *copyValueS
 		slot.i64 = v
 		return &slot.i64, nil
 	case sqlast.TypeNumber, sqlast.TypeInteger | sqlast.TypeNumber:
-		s := byteview.String(raw)
-		if isCopyIntBytes(raw) {
-			if v, err := strconv.ParseInt(s, 10, 64); err == nil {
-				slot.i64 = v
-				return &slot.i64, nil
-			}
+		if v, ok := parseInt64SWAR(raw); ok {
+			slot.i64 = v
+			return &slot.i64, nil
 		}
-		v, err := strconv.ParseFloat(s, 64)
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		v, ok := parseFloat64Fast(raw)
+		if !ok || math.IsNaN(v) || math.IsInf(v, 0) {
 			return nil, fmt.Errorf("invalid input syntax for type numeric: %q", raw)
 		}
 		slot.f64 = v
@@ -2703,9 +2477,9 @@ func appendCopyHeaderRow(dst []byte, colNames []string, cmd *copyCommand) []byte
 		}
 		raw := byteview.Bytes(name)
 		if cmd.format == copyFormatCSV {
-			dst = appendCopyCSVField(dst, raw, cmd.delimiter, cmd.quote, cmd.escape, cmd.nullStr, false)
+			dst = appendCopyCSVFieldSWAR(dst, raw, cmd.delimiter, cmd.quote, cmd.escape, cmd.nullStr, false)
 		} else {
-			dst = appendCopyTextField(dst, raw, cmd.delimiter)
+			dst = appendCopyTextFieldSWAR(dst, raw, cmd.delimiter)
 		}
 	}
 	return append(dst, '\n')
@@ -2737,7 +2511,7 @@ func appendCopyCellTyped(dst, cellScratch []byte, cell query.Cell, kind copyBina
 		}
 	case query.TypeNumber:
 		if iv, ok := cell.Int64(); ok {
-			cellScratch = strconv.AppendInt(cellScratch[:0], iv, 10)
+			cellScratch = appendInt64Fast(cellScratch[:0], iv)
 			val = cellScratch
 		} else if raw := cell.Payload(); raw != nil {
 			val = raw
@@ -2754,65 +2528,7 @@ func appendCopyCellTyped(dst, cellScratch []byte, cell query.Cell, kind copyBina
 		}
 	}
 	if cmd.format == copyFormatCSV {
-		return appendCopyCSVField(dst, val, cmd.delimiter, cmd.quote, cmd.escape, cmd.nullStr, true), cellScratch
+		return appendCopyCSVFieldSWAR(dst, val, cmd.delimiter, cmd.quote, cmd.escape, cmd.nullStr, true), cellScratch
 	}
-	return appendCopyTextField(dst, val, cmd.delimiter), cellScratch
-}
-
-func appendCopyTextField(dst, src []byte, delimiter byte) []byte {
-	first := findCopyTextSpecial(src, delimiter)
-	if first < 0 {
-		return append(dst, src...)
-	}
-	dst = append(dst, src[:first]...)
-	start := first
-	for i := first; i < len(src); i++ {
-		c := src[i]
-		var esc byte
-		switch c {
-		case '\\':
-			esc = '\\'
-		case '\b':
-			esc = 'b'
-		case '\f':
-			esc = 'f'
-		case '\n':
-			esc = 'n'
-		case '\r':
-			esc = 'r'
-		case '\t':
-			esc = 't'
-		case '\v':
-			esc = 'v'
-		default:
-			if c == delimiter {
-				esc = delimiter
-			} else {
-				continue
-			}
-		}
-		dst = append(dst, src[start:i]...)
-		dst = append(dst, '\\', esc)
-		start = i + 1
-	}
-	return append(dst, src[start:]...)
-}
-
-func appendCopyCSVField(dst, src []byte, delimiter, quote, escape byte, nullStr string, checkNull bool) []byte {
-	needsQuote := checkNull && len(src) == len(nullStr) && string(src) == nullStr
-	if !needsQuote && findCopyCSVSpecial(src, delimiter, quote, escape) < 0 {
-		return append(dst, src...)
-	}
-	dst = append(dst, quote)
-	start := 0
-	for i := 0; i < len(src); i++ {
-		c := src[i]
-		if c == quote || c == escape {
-			dst = append(dst, src[start:i]...)
-			dst = append(dst, escape, c)
-			start = i + 1
-		}
-	}
-	dst = append(dst, src[start:]...)
-	return append(dst, quote)
+	return appendCopyTextFieldSWAR(dst, val, cmd.delimiter), cellScratch
 }

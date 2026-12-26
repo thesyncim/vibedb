@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/query"
@@ -425,46 +424,36 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		if !ok {
 			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-integer cell as binary smallint")
 		}
-		var b [6]byte
-		binary.BigEndian.PutUint32(b[0:4], 2)
-		binary.BigEndian.PutUint16(b[4:6], uint16(int16(v)))
-		return append(dst, b[:]...), scratch, nil
+		dst = binary.BigEndian.AppendUint32(dst, 2)
+		return binary.BigEndian.AppendUint16(dst, uint16(int16(v))), scratch, nil
 	case copyBinInt4:
 		v, ok := copyCellInt64(cell)
 		if !ok {
 			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-integer cell as binary integer")
 		}
-		var b [8]byte
-		binary.BigEndian.PutUint32(b[0:4], 4)
-		binary.BigEndian.PutUint32(b[4:8], uint32(int32(v)))
-		return append(dst, b[:]...), scratch, nil
+		dst = binary.BigEndian.AppendUint32(dst, 4)
+		return binary.BigEndian.AppendUint32(dst, uint32(int32(v))), scratch, nil
 	case copyBinInt8:
 		v, ok := copyCellInt64(cell)
 		if !ok {
 			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-integer cell as binary bigint")
 		}
-		var b [12]byte
-		binary.BigEndian.PutUint32(b[0:4], 8)
-		binary.BigEndian.PutUint64(b[4:12], uint64(v))
-		return append(dst, b[:]...), scratch, nil
+		dst = binary.BigEndian.AppendUint32(dst, 8)
+		return binary.BigEndian.AppendUint64(dst, uint64(v)), scratch, nil
 	case copyBinFloat4:
 		v, ok := copyCellFloat64(cell)
 		if !ok {
 			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-numeric cell as binary real")
 		}
-		var b [8]byte
-		binary.BigEndian.PutUint32(b[0:4], 4)
-		binary.BigEndian.PutUint32(b[4:8], math.Float32bits(float32(v)))
-		return append(dst, b[:]...), scratch, nil
+		dst = binary.BigEndian.AppendUint32(dst, 4)
+		return binary.BigEndian.AppendUint32(dst, math.Float32bits(float32(v))), scratch, nil
 	case copyBinFloat8, copyBinFloatAny:
 		v, ok := copyCellFloat64(cell)
 		if !ok {
 			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-numeric cell as binary double precision")
 		}
-		var b [12]byte
-		binary.BigEndian.PutUint32(b[0:4], 8)
-		binary.BigEndian.PutUint64(b[4:12], math.Float64bits(v))
-		return append(dst, b[:]...), scratch, nil
+		dst = binary.BigEndian.AppendUint32(dst, 8)
+		return binary.BigEndian.AppendUint64(dst, math.Float64bits(v)), scratch, nil
 	case copyBinBool:
 		b, ok := cell.Bool()
 		if !ok {
@@ -496,10 +485,8 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 		if !parsePGUUIDText(raw, &u) {
 			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "invalid uuid value for COPY binary output")
 		}
-		var b [20]byte
-		binary.BigEndian.PutUint32(b[0:4], 16)
-		copy(b[4:20], u[:])
-		return append(dst, b[:]...), scratch, nil
+		dst = binary.BigEndian.AppendUint32(dst, 16)
+		return append(dst, u[:]...), scratch, nil
 	case copyBinDate:
 		raw, ok := cell.TextBytes()
 		if !ok {
@@ -510,10 +497,8 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "invalid date value for COPY binary output")
 		}
 		days := daysFromCivil(y, m, d) - pgEpochDays
-		var b [8]byte
-		binary.BigEndian.PutUint32(b[0:4], 4)
-		binary.BigEndian.PutUint32(b[4:8], uint32(int32(days)))
-		return append(dst, b[:]...), scratch, nil
+		dst = binary.BigEndian.AppendUint32(dst, 4)
+		return binary.BigEndian.AppendUint32(dst, uint32(int32(days))), scratch, nil
 	case copyBinTimestamp, copyBinTimestamptz:
 		raw, ok := cell.TextBytes()
 		if !ok {
@@ -530,10 +515,8 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 			sec := daysFromCivil(y, m, d)*86400 + int64(h)*3600 + int64(mi)*60 + int64(se) - int64(offset)
 			us = (sec-pgEpochDays*86400)*1_000_000 + int64(micros)
 		}
-		var b [12]byte
-		binary.BigEndian.PutUint32(b[0:4], 8)
-		binary.BigEndian.PutUint64(b[4:12], uint64(us))
-		return append(dst, b[:]...), scratch, nil
+		dst = binary.BigEndian.AppendUint32(dst, 8)
+		return binary.BigEndian.AppendUint64(dst, uint64(us)), scratch, nil
 	case copyBinJSON:
 		raw := cell.Payload()
 		if raw == nil {
@@ -603,8 +586,7 @@ func copyCellFloat64(cell query.Cell) (float64, bool) {
 		return float64(v), true
 	}
 	if raw := cell.Payload(); len(raw) > 0 {
-		v, err := strconv.ParseFloat(byteview.String(raw), 64)
-		return v, err == nil
+		return parseFloat64Fast(raw)
 	}
 	return 0, false
 }

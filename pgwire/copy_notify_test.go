@@ -27,9 +27,9 @@ func TestCopySWARAndNotifyRCUZeroAllocs(t *testing.T) {
 	}
 	dst := make([]byte, 0, 128)
 	for _, tc := range textCases {
-		dst = appendCopyTextField(dst[:0], []byte(tc.in), '\t')
+		dst = appendCopyTextFieldSWAR(dst[:0], []byte(tc.in), '\t')
 		if string(dst) != tc.want {
-			t.Fatalf("appendCopyTextField(%q) = %q, want %q", tc.in, dst, tc.want)
+			t.Fatalf("appendCopyTextFieldSWAR(%q) = %q, want %q", tc.in, dst, tc.want)
 		}
 	}
 
@@ -45,31 +45,31 @@ func TestCopySWARAndNotifyRCUZeroAllocs(t *testing.T) {
 		{"", `""`},
 	}
 	for _, tc := range csvCases {
-		dst = appendCopyCSVField(dst[:0], []byte(tc.in), ',', '"', '"', "", true)
+		dst = appendCopyCSVFieldSWAR(dst[:0], []byte(tc.in), ',', '"', '"', "", true)
 		if string(dst) != tc.want {
-			t.Fatalf("appendCopyCSVField(%q) = %q, want %q", tc.in, dst, tc.want)
+			t.Fatalf("appendCopyCSVFieldSWAR(%q) = %q, want %q", tc.in, dst, tc.want)
 		}
 	}
 
-	// Verify scanCSVRecord parity with quoted newlines, escaped quotes, and chunk splits.
+	// Verify swarFindCSVRecord parity with quoted newlines, escaped quotes, and chunk splits.
 	rec := []byte(`alpha_0123456789,"quoted ""field""` + "\n" + `line2",omega_0123456789` + "\nnext")
 	wantNL := bytes.LastIndexByte(rec, '\n')
-	if got := scanCSVRecord(rec, ',', '"', '"'); got != wantNL {
-		t.Fatalf("scanCSVRecord = %d, want %d", got, wantNL)
+	if got := swarFindCSVRecord(rec, ',', '"', '"'); got != wantNL {
+		t.Fatalf("swarFindCSVRecord = %d, want %d", got, wantNL)
 	}
-	if got := scanCSVRecord([]byte(`"unterminated quote"`[:19]), ',', '"', '"'); got != -1 {
+	if got := swarFindCSVRecord([]byte(`"unterminated quote"`[:19]), ',', '"', '"'); got != -1 {
 		t.Fatalf("expected -1 for unterminated quote, got %d", got)
 	}
-	if got := scanCSVRecord([]byte(`"trailing quote"`), ',', '"', '"'); got != -1 {
+	if got := swarFindCSVRecord([]byte(`"trailing quote"`), ',', '"', '"'); got != -1 {
 		t.Fatalf("expected -1 for trailing quote at chunk end, got %d", got)
 	}
 
 	// Warm zero-alloc gates on COPY helpers.
 	longPlain := []byte("customer_0000123456789_acme_corporation_us_east_1_production_payload")
 	if allocs := testing.AllocsPerRun(200, func() {
-		dst = appendCopyTextField(dst[:0], longPlain, '\t')
-		dst = appendCopyCSVField(dst[:0], longPlain, ',', '"', '"', `\N`, true)
-		if scanCSVRecord(rec, ',', '"', '"') != wantNL {
+		dst = appendCopyTextFieldSWAR(dst[:0], longPlain, '\t')
+		dst = appendCopyCSVFieldSWAR(dst[:0], longPlain, ',', '"', '"', `\N`, true)
+		if swarFindCSVRecord(rec, ',', '"', '"') != wantNL {
 			t.Fatal("bad scan")
 		}
 	}); allocs != 0 {
@@ -202,13 +202,13 @@ func BenchmarkCopySWAR(b *testing.B) {
 	b.Run("TextEscape/SWAR", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			dst = appendCopyTextField(dst[:0], longPlain, '\t')
+			dst = appendCopyTextFieldSWAR(dst[:0], longPlain, '\t')
 		}
 	})
 	b.Run("CSVRecord/SWAR", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if scanCSVRecord(rec, ',', '"', '"') < 0 {
+			if swarFindCSVRecord(rec, ',', '"', '"') < 0 {
 				b.Fatal("bad")
 			}
 		}
