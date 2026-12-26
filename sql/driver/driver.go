@@ -400,20 +400,7 @@ type conn struct {
 	hnswFilter     hnswFilterEval
 	hnswFilterFn   func(uint64) bool
 	sidecars       *connSidecarState
-	// spareParsers retains up to two bounded parsers across sequential
-	// statements on this connection (ping-ponging when a protocol layer holds
-	// the previous unnamed statement open while preparing its replacement).
-	spareParsers [2]connSpareParser
 }
-
-type connSpareParser struct {
-	parser *sqlast.Parser
-	stmt   *stmt
-}
-
-// maxConnParserRetainedBytes caps the arena storage a connection retains per
-// spare parser so an unusually large query never pins unbounded memory.
-const maxConnParserRetainedBytes = 512 << 10
 
 var (
 	_ sqldriver.Conn               = (*conn)(nil)
@@ -619,7 +606,7 @@ func (c *conn) prepareContextMode(
 	return c.prepareWithParser(ctx, origSrc, partialAggregate, parameterTypes, nil)
 }
 
-func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAggregate bool, parameterTypes []ParamType, reusable *readScratch) (retStmt *stmt, retErr error) {
+func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAggregate bool, parameterTypes []ParamType, reusable *readScratch) (*stmt, error) {
 	if err := c.usable(ctx); err != nil {
 		return nil, err
 	}
@@ -651,7 +638,6 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 	}
 	var tree *sqlast.Statement
 	var parser *sqlast.Parser
-	var spareParser *sqlast.Parser
 	var ownedText string
 	var origText string
 	if len(paramOrder) > 0 {
@@ -685,30 +671,10 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 		tree = new(sqlast.Statement)
 		err = parser.ParseStatementWithCatalog(ctx, tree, src, c)
 		parser.SetCancellationCheck(nil)
-	} else if slot := c.takeSpareParser(); slot >= 0 {
-		spareParser = c.spareParsers[slot].parser
-		c.spareParsers[slot] = connSpareParser{}
-		if spareParser == nil {
-			spareParser = new(sqlast.Parser)
-		}
-		if hasCustomFuncs {
-			spareParser.SetFuncResolver(c.db.wasmFuncs.HasFunc)
-		} else {
-			spareParser.SetFuncResolver(nil)
-		}
-		setReadPreparationCancellation(spareParser, ctx, cancel)
-		tree = new(sqlast.Statement)
-		err = spareParser.ParseStatementWithCatalog(ctx, tree, src, c)
-		spareParser.SetCancellationCheck(nil)
-		defer func() {
-			if n, ok := spareParser.SessionReadRetainedBytes(); ok && n <= maxConnParserRetainedBytes {
-				c.spareParsers[slot].parser = spareParser
-				if retErr == nil && retStmt != nil {
-					c.spareParsers[slot].stmt = retStmt
-				}
-			}
-		}()
 	} else {
+		// The tree and its names live in the parser's memory. Row locks, tables in
+		// memory and views keep names after the statement closes, so this parser
+		// is not for a second statement.
 		var transient sqlast.Parser
 		if hasCustomFuncs {
 			transient.SetFuncResolver(c.db.wasmFuncs.HasFunc)
@@ -1624,28 +1590,7 @@ func (c *conn) Close() error {
 	c.temps = nil
 	c.routing = nil
 	c.activeRole = ""
-	clear(c.spareParsers[:])
 	return err
-}
-
-// takeSpareParser returns the index of a reusable parser slot (preferring one
-// that already owns an allocated parser), or -1 if every slot is pinned by an
-// open statement.
-func (c *conn) takeSpareParser() int {
-	empty := -1
-	for i := range c.spareParsers {
-		sp := &c.spareParsers[i]
-		if sp.stmt != nil && !sp.stmt.closed {
-			continue
-		}
-		if sp.parser != nil {
-			return i
-		}
-		if empty < 0 {
-			empty = i
-		}
-	}
-	return empty
 }
 
 func (c *conn) Ping(ctx context.Context) error { return c.usable(ctx) }
