@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/bytemap"
@@ -42,12 +43,12 @@ func estimatedMutationWireBytes(mut replication.Mutation) int {
 
 func canAddIntentBuckets(
 	scopes []distributedtxn.IntentScope,
-	seenBuckets map[uint32]struct{},
+	seenBuckets *intentBucketSet,
 	buckets []uint32,
 ) bool {
 	newCount := 0
 	for i, b := range buckets {
-		if _, exists := seenBuckets[b]; exists {
+		if seenBuckets.has(b) {
 			continue
 		}
 		dup := false
@@ -61,17 +62,84 @@ func canAddIntentBuckets(
 			newCount++
 		}
 	}
-	if newCount == 0 || len(seenBuckets)+newCount <= distributedtxn.MaxIntentScopes {
+	if newCount == 0 || seenBuckets.len()+newCount <= distributedtxn.MaxIntentScopes {
 		return true
 	}
 	candidate := make([]distributedtxn.IntentScope, len(scopes), len(scopes)+newCount)
 	copy(candidate, scopes)
 	for _, b := range buckets {
-		if _, exists := seenBuckets[b]; !exists {
+		if !seenBuckets.has(b) {
 			candidate = append(candidate, distributedtxn.IntentScope{Start: b, End: b + 1})
 		}
 	}
 	return len(coalesceIntentScopes(candidate)) <= distributedtxn.MaxIntentScopes
+}
+
+type intentBucketSet struct {
+	inline [8]uint32
+	n      int
+	spill  map[uint32]struct{}
+}
+
+func (s *intentBucketSet) has(b uint32) bool {
+	if s.spill != nil {
+		_, ok := s.spill[b]
+		return ok
+	}
+	for i := 0; i < s.n; i++ {
+		if s.inline[i] == b {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *intentBucketSet) add(b uint32) {
+	if s.spill != nil {
+		s.spill[b] = struct{}{}
+		return
+	}
+	for i := 0; i < s.n; i++ {
+		if s.inline[i] == b {
+			return
+		}
+	}
+	if s.n < len(s.inline) {
+		s.inline[s.n] = b
+		s.n++
+		return
+	}
+	s.spill = make(map[uint32]struct{}, len(s.inline)+8)
+	for i := 0; i < s.n; i++ {
+		s.spill[s.inline[i]] = struct{}{}
+	}
+	s.spill[b] = struct{}{}
+}
+
+func (s *intentBucketSet) len() int {
+	if s.spill != nil {
+		return len(s.spill)
+	}
+	return s.n
+}
+
+func hasWriteIntentKey(intents []distributedtxn.WriteIntent, key []byte) bool {
+	for i := range intents {
+		if bytes.Equal(intents[i].Key, key) {
+			return true
+		}
+	}
+	return false
+}
+
+func countWriteIntentKey(intents []distributedtxn.WriteIntent, key []byte) uint32 {
+	var n uint32
+	for i := range intents {
+		if bytes.Equal(intents[i].Key, key) {
+			n++
+		}
+	}
+	return n
 }
 
 // The returned mutations borrow immutable intent
@@ -110,7 +178,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 		return false
 	}
 	scopes := make([]distributedtxn.IntentScope, 0, len(intents)+len(readKeys))
-	seenBuckets := make(map[uint32]struct{}, len(intents)+len(readKeys))
+	var seenBuckets intentBucketSet
 	checkKeys := readKeys
 	if txnReads != nil && !txnReads.noLockedChecks {
 		txnReads.forEachLocked(func(key []byte) {
@@ -125,24 +193,44 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	// need multiplicities before an observed miss can become a check.
 	var seenRelKeys bytemap.Set
 	var relKeyBuf [128]byte
-	trackRelKeys := len(checkKeys) != 0
+	const smallBatchLinearLimit = 8
+	trackRelKeys := len(checkKeys) != 0 && len(intents)+len(checkKeys) > smallBatchLinearLimit
 	if trackRelKeys {
 		seenRelKeys.Reserve(len(intents) + len(checkKeys))
 	}
-	var writeCounts bytemap.Table[uint32]
-	trackWriteCounts := false
-	for _, intent := range intents {
-		if len(checkKeys) != 0 || intent.Op == distributedtxn.WriteOpDelete {
-			trackWriteCounts = true
-			writeCounts.Reserve(len(intents))
-			for _, write := range intents {
-				if p, ok := writeCounts.GetPtr(write.Key); ok {
-					*p++
-				} else {
-					writeCounts.Put(write.Key, 1)
+	hasRelKey := func(rel replication.RelationID, key []byte) bool {
+		if trackRelKeys {
+			return seenRelKeys.Has(appendRelationBatchKey(relKeyBuf[:0], rel, key))
+		}
+		for i := range byRelation {
+			if byRelation[i].rel != rel {
+				continue
+			}
+			for j := range byRelation[i].muts {
+				if bytes.Equal(byRelation[i].muts[j].Key, key) {
+					return true
 				}
 			}
-			break
+			return false
+		}
+		return false
+	}
+	var writeCounts bytemap.Table[uint32]
+	trackWriteCounts := false
+	if len(intents) > smallBatchLinearLimit {
+		for _, intent := range intents {
+			if len(checkKeys) != 0 || intent.Op == distributedtxn.WriteOpDelete {
+				trackWriteCounts = true
+				writeCounts.Reserve(len(intents))
+				for _, write := range intents {
+					if p, ok := writeCounts.GetPtr(write.Key); ok {
+						*p++
+					} else {
+						writeCounts.Put(write.Key, 1)
+					}
+				}
+				break
+			}
 		}
 	}
 	var (
@@ -167,7 +255,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				return nil, nil, 0, targetMutationBuildMeta{}, ErrReplicatedTransaction
 			}
 			scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
-			seenBuckets[b32] = struct{}{}
+			seenBuckets.add(b32)
 			addRelMutation(rel, mut)
 			if trackRelKeys {
 				seenRelKeys.Add(appendRelationBatchKey(relKeyBuf[:0], rel, mut.Key))
@@ -218,7 +306,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 		}
 		b32 := uint32(bucket)
 		scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
-		seenBuckets[b32] = struct{}{}
+		seenBuckets.add(b32)
 
 		var mut replication.Mutation
 		switch intent.Op {
@@ -265,8 +353,14 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 					ExpectedValueDigest: replication.Digest(obs.hash),
 				}
 				meta.hasObservedWriteChecks = true
-			} else if hasObs && !obs.found && trackWriteCounts {
-				if wc, _ := writeCounts.Get(intent.Key); wc == 1 {
+			} else if hasObs && !obs.found {
+				var wc uint32
+				if trackWriteCounts {
+					wc, _ = writeCounts.Get(intent.Key)
+				} else {
+					wc = countWriteIntentKey(intents, intent.Key)
+				}
+				if wc == 1 {
 					mut = replication.Mutation{
 						Kind: replication.MutationCheckAbsent,
 						Key:  orderedKey,
@@ -304,13 +398,33 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	// the same key.
 	if len(checkKeys) > 0 {
 		var seenReadKeys bytemap.Set
-		seenReadKeys.Reserve(len(checkKeys))
-		for _, rk := range checkKeys {
-			if trackWriteCounts && writeCounts.Has(rk) {
+		useSeenReadMap := len(checkKeys) > smallBatchLinearLimit
+		if useSeenReadMap {
+			seenReadKeys.Reserve(len(checkKeys))
+		}
+		for i, rk := range checkKeys {
+			if trackWriteCounts {
+				if writeCounts.Has(rk) {
+					continue
+				}
+			} else if hasWriteIntentKey(intents, rk) {
 				continue
 			}
-			if !seenReadKeys.Add(rk) {
-				continue
+			if useSeenReadMap {
+				if !seenReadKeys.Add(rk) {
+					continue
+				}
+			} else {
+				dup := false
+				for j := 0; j < i; j++ {
+					if bytes.Equal(checkKeys[j], rk) {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
+				}
 			}
 
 			obs, hasObs := txnReads.lookup(rk)
@@ -324,15 +438,14 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 					meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 					continue
 				}
-				relKey := appendRelationBatchKey(relKeyBuf[:0], rel, mut.Key)
-				if seenRelKeys.Has(relKey) {
+				if hasRelKey(rel, mut.Key) {
 					continue
 				}
 				candBytes := estimatedMutationWireBytes(mut)
 				// No count or byte bound: a target larger than one command is
 				// staged as pages, so every check stays atomic.
 				if (!hasRel(rel) && len(byRelation) >= replication.MaxRelationsPerBundle) ||
-					!canAddIntentBuckets(scopes, seenBuckets, []uint32{b32}) {
+					!canAddIntentBuckets(scopes, &seenBuckets, []uint32{b32}) {
 					meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 					continue
 				}
@@ -341,9 +454,11 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 					haveBits = true
 				}
 				addRelMutation(rel, mut)
-				seenRelKeys.Add(relKey)
+				if trackRelKeys {
+					seenRelKeys.Add(appendRelationBatchKey(relKeyBuf[:0], rel, mut.Key))
+				}
 				scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
-				seenBuckets[b32] = struct{}{}
+				seenBuckets.add(b32)
 				totalMutations++
 				estimatedBytes += candBytes
 				meta.hasReadChecks = true
@@ -369,8 +484,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 				continue
 			}
-			relKey := appendRelationBatchKey(relKeyBuf[:0], profile.Relation, raw)
-			if seenRelKeys.Has(relKey) {
+			if hasRelKey(profile.Relation, raw) {
 				continue
 			}
 			point, ptErr := pointForOrderedCompositeKey(raw, spec.Arity, bits)
@@ -385,7 +499,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			}
 			b32 := uint32(bucket)
 			if (!hasRel(profile.Relation) && len(byRelation) >= replication.MaxRelationsPerBundle) ||
-				!canAddIntentBuckets(scopes, seenBuckets, []uint32{b32}) {
+				!canAddIntentBuckets(scopes, &seenBuckets, []uint32{b32}) {
 				meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 				continue
 			}
@@ -400,9 +514,11 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				haveBits = true
 			}
 			addRelMutation(profile.Relation, mut)
-			seenRelKeys.Add(relKey)
+			if trackRelKeys {
+				seenRelKeys.Add(appendRelationBatchKey(relKeyBuf[:0], profile.Relation, raw))
+			}
 			scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
-			seenBuckets[b32] = struct{}{}
+			seenBuckets.add(b32)
 			totalMutations++
 			estimatedBytes += estimatedMutationWireBytes(mut)
 			meta.hasReadChecks = true
@@ -507,12 +623,25 @@ func (s *ReplicatedShardParticipantStore) settleWriteIntentConflict(
 	}
 }
 
+var participantControlBufPool = sync.Pool{
+	New: func() any {
+		return new([distributedtxn.MaxSingleTargetControlBytes]byte)
+	},
+}
+
 func (s *ReplicatedShardParticipantStore) encodeTargetCommand(
 	route ReplicatedRoute,
 	control distributedtxn.ReplicatedCommand,
 	batches []replication.RelationMutationBatch,
 ) ([]byte, error) {
-	controlBytes, err := distributedtxn.AppendReplicatedCommand(nil, control)
+	var controlDst []byte
+	var pooled *([distributedtxn.MaxSingleTargetControlBytes]byte)
+	if size, sizeErr := distributedtxn.ReplicatedCommandSize(control); sizeErr == nil && size <= distributedtxn.MaxSingleTargetControlBytes {
+		pooled = participantControlBufPool.Get().(*[distributedtxn.MaxSingleTargetControlBytes]byte)
+		controlDst = pooled[:0]
+		defer participantControlBufPool.Put(pooled)
+	}
+	controlBytes, err := distributedtxn.AppendReplicatedCommand(controlDst, control)
 	if err != nil {
 		return nil, err
 	}

@@ -142,20 +142,23 @@ func (cache *replicatedLeaderHintCache) lookup(
 	if set == nil {
 		return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, false
 	}
-	var entry replicatedLeaderHintEntry
+	var entry *replicatedLeaderHintEntry
 	if hot := set.hot.Load(); hot != nil && hot.matches(key) {
-		entry = *hot
+		entry = hot
 	} else if snap := set.snap.Load(); snap != nil {
 		for way := uint8(0); way < snap.ways; way++ {
 			candidate := &snap.entries[way]
 			if candidate.matches(key) {
-				entry = *candidate
+				entry = candidate
 				break
 			}
 		}
 	}
+	if entry == nil || !entry.valid {
+		return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, false
+	}
 	current, _, found := replicatedEndpoint(route, entry.endpoint.Member)
-	if !entry.valid || !found || current.NodeIncarnation != entry.catalogIncarnation {
+	if !found || current.NodeIncarnation != entry.catalogIncarnation {
 		return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, false
 	}
 	current.NodeIncarnation = entry.endpoint.NodeIncarnation

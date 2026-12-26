@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftserve"
+	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -172,6 +173,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 	pinDigest := s.deriveExecutionPinDigest(id)
 	s.RenewTxnRecordIfDue(ctx, id)
 
+	priorUnknown := false
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
 		route, routeErr := s.resolveRoute(snap, groupID)
 		if routeErr != nil {
@@ -288,16 +290,43 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			s.invokeBeforePropose(control.Operation, groupID, cmd)
 			proposal, propErr := s.executor.Propose(authCtx, route, cmd)
 			if propErr != nil {
+				if errors.Is(propErr, raftservice.ErrOutcomeUnknown) {
+					priorUnknown = true
+				}
 				if next, ok := s.maybeRefresh(authCtx, snap, propErr); ok {
 					snap = next
 					continue
 				}
 				if isReplicatedRowLockRefusal(propErr) {
-					abortLocalStage()
+					if priorUnknown {
+						g.mu.Lock()
+						g.stagedTxns[txnID] = &replicatedStagedTxn{
+							txnID:     txnID,
+							commitTS:  commitTS,
+							stagedRPC: true,
+							intents:   intents,
+							preImages: preImages,
+						}
+						g.mu.Unlock()
+					} else {
+						abortLocalStage()
+					}
 					return mapReplicatedRowLockError(propErr)
 				}
 				if isReplicatedWriteConflictRefusal(propErr) {
-					abortLocalStage()
+					if priorUnknown {
+						g.mu.Lock()
+						g.stagedTxns[txnID] = &replicatedStagedTxn{
+							txnID:     txnID,
+							commitTS:  commitTS,
+							stagedRPC: true,
+							intents:   intents,
+							preImages: preImages,
+						}
+						g.mu.Unlock()
+					} else {
+						abortLocalStage()
+					}
 					s.settleWriteIntentConflict(ctx, groupID, intents)
 					return &distributedtxn.WriteConflictError{
 						GroupID:    groupID,
@@ -360,7 +389,11 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 		case replicatedstate.ResultIntentBusy,
 			replicatedstate.ResultIndexConflict,
 			replicatedstate.ResultTransactionConflict:
-			abortLocalStage()
+			if priorUnknown {
+				retainStaged()
+			} else {
+				abortLocalStage()
+			}
 			if code != replicatedstate.ResultTransactionConflict {
 				// Busy, or a no vote that a foreign intent may have cast.
 				s.settleWriteIntentConflict(ctx, groupID, intents)
@@ -379,10 +412,18 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			if raiseErr == nil && raised {
 				continue
 			}
-			abortLocalStage()
+			if priorUnknown {
+				retainStaged()
+			} else {
+				abortLocalStage()
+			}
 			return errors.Join(distributedtxn.ErrSerializationFailure, raiseErr)
 		case replicatedstate.ResultKeyExists:
-			abortLocalStage()
+			if priorUnknown {
+				retainStaged()
+			} else {
+				abortLocalStage()
+			}
 			if meta.hasObservedAbsentPut {
 				return &distributedtxn.WriteConflictError{
 					GroupID:    groupID,
@@ -393,10 +434,18 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			return replicatedParticipantDataRefusal(code)
 		case replicatedstate.ResultUniqueIndexViolation,
 			replicatedstate.ResultNotNullViolation, replicatedstate.ResultTypeViolation:
-			abortLocalStage()
+			if priorUnknown {
+				retainStaged()
+			} else {
+				abortLocalStage()
+			}
 			return replicatedParticipantDataRefusalForIntents(code, snap, intents)
 		default:
-			abortLocalStage()
+			if priorUnknown {
+				retainStaged()
+			} else {
+				abortLocalStage()
+			}
 			return fmt.Errorf("%w: unexpected stage result code %d", ErrReplicatedTransaction, code)
 		}
 	}
@@ -1137,6 +1186,7 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 	id := s.deriveTxnID(txnID)
 	pinDigest := s.deriveExecutionPinDigest(id)
 
+	priorUnknown := false
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
 		route, routeErr := s.resolveRoute(snap, groupID)
 		if routeErr != nil {
@@ -1229,6 +1279,9 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 		s.invokeBeforePropose(control.Operation, groupID, cmd)
 		proposal, propErr := s.executor.Propose(authCtx, route, cmd)
 		if propErr != nil {
+			if errors.Is(propErr, raftservice.ErrOutcomeUnknown) {
+				priorUnknown = true
+			}
 			if next, ok := s.maybeRefresh(authCtx, snap, propErr); ok {
 				snap = next
 				continue
@@ -1246,10 +1299,14 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 					ConflictTS: commitTS,
 				}
 			}
+			if priorUnknown {
+				return errors.Join(distributedtxn.ErrCommitOutcomeUnknown, propErr)
+			}
 			if !errors.Is(propErr, ErrReplicatedUnauthorized) &&
 				!errors.Is(propErr, ErrUnauthorized) &&
 				!errors.Is(propErr, ErrReplicatedRoute) &&
 				!errors.Is(propErr, ErrStaleGeneration) &&
+				!errors.Is(propErr, ErrReplicatedRouteGateDraining) &&
 				!isReplicatedResourceRefusal(propErr) {
 				return errors.Join(distributedtxn.ErrCommitOutcomeUnknown, propErr)
 			}
@@ -1257,7 +1314,7 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 		}
 		code, result, compErr := durableDistributedCompletion(cmd, control, proposal.Completion)
 		if compErr != nil {
-			return compErr
+			return errors.Join(distributedtxn.ErrCommitOutcomeUnknown, compErr)
 		}
 		switch code {
 		case replicatedstate.ResultApplied:
@@ -1321,7 +1378,7 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 			replicatedstate.ResultNotNullViolation, replicatedstate.ResultTypeViolation:
 			return replicatedParticipantDataRefusalForIntents(code, snap, intents)
 		case replicatedstate.ResultTransactionReclaimed:
-			if proposal.Retries > 0 {
+			if priorUnknown || proposal.Retries > 0 {
 				// An earlier attempt may have applied and been reclaimed
 				// since: the outcome is unknown.
 				return errors.Join(distributedtxn.ErrCommitOutcomeUnknown, ErrReplicatedTransaction)
@@ -1334,7 +1391,10 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 				ConflictTS: hlc.Timestamp{WallTime: result.Timestamp.WallTime}, ReadTimestampOnly: true,
 			}
 		default:
-			return fmt.Errorf("%w: unexpected single-group commit result code %d", ErrReplicatedTransaction, code)
+			return errors.Join(
+				distributedtxn.ErrCommitOutcomeUnknown,
+				fmt.Errorf("%w: unexpected single-group commit result code %d", ErrReplicatedTransaction, code),
+			)
 		}
 	}
 	return ErrStaleGeneration

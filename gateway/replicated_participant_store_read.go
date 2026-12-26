@@ -570,7 +570,13 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 	g *replicatedParticipantGroup,
 	intents []distributedtxn.WriteIntent,
 ) *replicatedPreImages {
-	queries := make([]replicatedPointBatchQuery, 0, len(intents))
+	var queryBuf [4]replicatedPointBatchQuery
+	var queries []replicatedPointBatchQuery
+	if len(intents) <= len(queryBuf) {
+		queries = queryBuf[:0]
+	} else {
+		queries = make([]replicatedPointBatchQuery, 0, len(intents))
+	}
 	g.mu.RLock()
 	for _, intent := range intents {
 		if isDistributedGlobalIndexKey(intent.Key) {
@@ -600,6 +606,9 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 	if err != nil {
 		// Fall back to best-effort per-key capture if batch read hits an error.
 		for _, q := range queries {
+			if ctx.Err() != nil {
+				break
+			}
 			pt, rErr := s.readPointQuery(ctx, groupID, q)
 			if rErr != nil {
 				continue

@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -86,8 +87,7 @@ func (s *postgresSession) commitTxDDL(
 	rowsCommitted := false
 	defer func() {
 		// A stored row may hold a value drawn since, which must not come up again.
-		if resultErr != nil && !rowsCommitted && !errors.Is(resultErr, ErrCommitOutcomeUnknown) &&
-			!errors.Is(resultErr, distributedtxn.ErrCommitOutcomeUnknown) {
+		if resultErr != nil && !rowsCommitted && !isIndeterminateCommitError(resultErr) {
 			undoSequences()
 		}
 	}()
@@ -138,7 +138,11 @@ func (s *postgresSession) commitTxDDL(
 			var createdSoFar []string
 			for _, stmtSQL := range effectiveSQLs {
 				if err := s.backend.DDL(ctx, s.authority, stmtSQL); err != nil {
-					s.compensateDropCreatedTables(ctx, createdSoFar)
+					if !isIndeterminateCommitError(err) {
+						if compErr := s.compensateDropCreatedTables(ctx, createdSoFar); compErr != nil {
+							return errors.Join(err, compErr)
+						}
+					}
 					return err
 				}
 				var p sqlast.Parser
@@ -156,9 +160,14 @@ func (s *postgresSession) commitTxDDL(
 	replayQueries := buildReplayQueriesForTxDDL(st, survivingCreatedTables)
 	if len(replayQueries) > 0 {
 		if err := s.replayTxDDLWrites(ctx, replayQueries); err != nil {
-			s.compensateDropCreatedTables(ctx, survivingCreatedTables)
+			if !isIndeterminateCommitError(err) {
+				if compErr := s.compensateDropCreatedTables(ctx, survivingCreatedTables); compErr != nil {
+					return errors.Join(err, compErr)
+				}
+			}
 			return err
 		}
+		rowsCommitted = true
 	}
 
 	// 5. Apply shadow views and drop sequences.
@@ -331,9 +340,15 @@ func decodeShardParamsToArgs(params []shardservice.Param) []any {
 	return out
 }
 
-func (s *postgresSession) compensateDropCreatedTables(ctx context.Context, createdTables []string) {
+func isIndeterminateCommitError(err error) bool {
+	return errors.Is(err, ErrCommitOutcomeUnknown) ||
+		errors.Is(err, distributedtxn.ErrCommitOutcomeUnknown) ||
+		errors.Is(err, raftservice.ErrOutcomeUnknown)
+}
+
+func (s *postgresSession) compensateDropCreatedTables(ctx context.Context, createdTables []string) error {
 	if len(createdTables) == 0 || s.backend == nil {
-		return
+		return nil
 	}
 	compCtx := context.WithoutCancel(ctx)
 	dropSQLs := make([]string, 0, len(createdTables))
@@ -341,14 +356,18 @@ func (s *postgresSession) compensateDropCreatedTables(ctx context.Context, creat
 		dropSQLs = append(dropSQLs, "DROP TABLE IF EXISTS "+quoteSQLIdentifier(createdTables[i]))
 	}
 	if s.backend.DDLBatch != nil {
-		_ = s.backend.DDLBatch(compCtx, s.authority, 0, dropSQLs)
-		return
+		return s.backend.DDLBatch(compCtx, s.authority, 0, dropSQLs)
 	}
 	if s.backend.DDL != nil {
+		var compErr error
 		for _, sqlText := range dropSQLs {
-			_ = s.backend.DDL(compCtx, s.authority, sqlText)
+			if err := s.backend.DDL(compCtx, s.authority, sqlText); err != nil {
+				compErr = errors.Join(compErr, err)
+			}
 		}
+		return compErr
 	}
+	return nil
 }
 
 // commitShadowViews publishes a transaction's view changes. replaced reports

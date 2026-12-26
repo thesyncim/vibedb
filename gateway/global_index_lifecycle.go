@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -434,10 +435,14 @@ func ExecuteReplicatedGlobalIndexBackfill(
 						chunk := group.entries[start:end]
 						var chunkErr error
 						if indexRoute.Group == baseRoute.Group {
-							chunkErr = commitReplicatedBackfillColocatedChunk(
-								ctx, replicatedExec, baseRoute, baseProfile.Relation, indexProfile.Relation,
-								group.baseBits, chunk, tenant, nextKey, program.metadata,
-							)
+							if group.baseBits != group.indexBits {
+								chunkErr = ErrReplicatedTransaction
+							} else {
+								chunkErr = commitReplicatedBackfillColocatedChunk(
+									ctx, replicatedExec, baseRoute, baseProfile.Relation, indexProfile.Relation,
+									group.baseBits, chunk, tenant, nextKey, program.metadata,
+								)
+							}
 						} else {
 							chunkErr = commitReplicatedBackfillRemoteChunk(
 								ctx, replicatedExec, baseRoute, baseProfile, indexRoute, indexProfile.Relation,
@@ -688,7 +693,7 @@ func commitReplicatedBackfillColocatedChunk(
 		{Relation: indexRel, Mutations: indexMutations},
 	}
 	slices.SortFunc(batches, func(a, b replication.RelationMutationBatch) int {
-		return int(a.Relation) - int(b.Relation)
+		return cmp.Compare(a.Relation, b.Relation)
 	})
 	digest, err := replication.TransactionMutationDigest(batches)
 	if err != nil {
@@ -791,7 +796,7 @@ func commitReplicatedBackfillRemoteChunk(
 		return err
 	}
 	cleanReqDigest := replication.Digest(cleanDigest)
-	_, _ = replicatedExec.DirectMutate(ctx, ReplicatedDirectMutation{
+	cleanRes, cleanErr := replicatedExec.DirectMutate(ctx, ReplicatedDirectMutation{
 		Key:           nextKey(indexRoute.Group, cleanReqDigest),
 		RequestDigest: cleanReqDigest,
 		Tenant:        tenant,
@@ -802,6 +807,14 @@ func commitReplicatedBackfillRemoteChunk(
 			IntentScopes: staleScopes,
 		},
 	})
+	if err := classifyReplicatedBackfillMutateOutcome(cleanRes, cleanErr, metadata); err != nil {
+		// Propagate cleanup failures so stale index entries are never silently
+		// orphaned after a concurrent base-row modification or deletion.
+		if isRetryableBackfillError(err) {
+			return errors.Join(ErrReplicatedTransactionConflict, err)
+		}
+		return err
+	}
 	return ErrReplicatedTransactionConflict
 }
 
