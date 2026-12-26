@@ -8,6 +8,7 @@ import (
 	"io"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -84,11 +85,42 @@ func (gate *RestoreServingGate) Allows(state raftservice.ServingState) bool {
 		state.Identity.NodeIncarnation == gate.nodeIncarnation
 }
 
+const (
+	restoreServingGroupKeyBytes = 16 + 16 + 8 + 16 + 16
+	restoreServingInlineGateCap = 8
+)
+
+func encodeRestoreGroupKey(dst *[restoreServingGroupKeyBytes]byte, g raftmember.GroupKey) {
+	copy(dst[0:16], g.ClusterID[:])
+	copy(dst[16:32], g.ClusterIncarnation[:])
+	binary.LittleEndian.PutUint64(dst[32:40], g.TopologyRecoveryEpoch)
+	copy(dst[40:56], g.ShardIncarnation[:])
+	copy(dst[56:72], g.GroupID[:])
+}
+
 type RestoreServingControlService struct {
-	gates         map[raftmember.GroupKey]*RestoreServingGate
+	gates         []*RestoreServingGate
+	gateIdx       bytemap.Table[uint32] // lazy: populated when len(gates) > restoreServingInlineGateCap
 	policy        *serviceauthz.Policy
 	readDeadline  rafttransport.DeadlineFunc
 	writeDeadline rafttransport.DeadlineFunc
+}
+
+func (service *RestoreServingControlService) lookupGate(group raftmember.GroupKey) (*RestoreServingGate, bool) {
+	if len(service.gates) <= restoreServingInlineGateCap {
+		for _, gate := range service.gates {
+			if gate.group == group {
+				return gate, true
+			}
+		}
+		return nil, false
+	}
+	var key [restoreServingGroupKeyBytes]byte
+	encodeRestoreGroupKey(&key, group)
+	if idx, ok := service.gateIdx.Get(key[:]); ok {
+		return service.gates[idx], true
+	}
+	return nil, false
 }
 
 func NewRestoreServingControlService(gate *RestoreServingGate, policy *serviceauthz.Policy,
@@ -109,17 +141,32 @@ func NewRestoreServingControlRegistryService(gates []*RestoreServingGate,
 		len(policy.NodesWith(serviceauthz.CapabilityRestoreActivate)) == 0 {
 		return nil, ErrRestoreServingControl
 	}
-	registry := make(map[raftmember.GroupKey]*RestoreServingGate, len(gates))
-	for _, gate := range gates {
+	registry := make([]*RestoreServingGate, len(gates))
+	useIndex := len(gates) > restoreServingInlineGateCap
+	var gateIdx bytemap.Table[uint32]
+	if useIndex {
+		gateIdx.Reserve(len(gates))
+	}
+	var key [restoreServingGroupKeyBytes]byte
+	for i, gate := range gates {
 		if gate == nil || gate.group == (raftmember.GroupKey{}) {
 			return nil, ErrRestoreServingControl
 		}
-		if _, duplicate := registry[gate.group]; duplicate {
-			return nil, ErrRestoreServingControl
+		if useIndex {
+			encodeRestoreGroupKey(&key, gate.group)
+			if _, replaced := gateIdx.Put(key[:], uint32(i)); replaced {
+				return nil, ErrRestoreServingControl
+			}
+		} else {
+			for j := 0; j < i; j++ {
+				if registry[j].group == gate.group {
+					return nil, ErrRestoreServingControl
+				}
+			}
 		}
-		registry[gate.group] = gate
+		registry[i] = gate
 	}
-	return &RestoreServingControlService{gates: registry, policy: policy,
+	return &RestoreServingControlService{gates: registry, gateIdx: gateIdx, policy: policy,
 		readDeadline: readDeadline, writeDeadline: writeDeadline}, nil
 }
 
@@ -150,7 +197,7 @@ func (service *RestoreServingControlService) Serve(ctx context.Context,
 		serviceauthz.CapabilityRestoreActivate) != serviceauthz.DecisionAllow {
 		return ErrRestoreServingUnauthorized
 	}
-	gate, found := service.gates[grant.Group()]
+	gate, found := service.lookupGate(grant.Group())
 	if !found {
 		return ErrRestoreServingControl
 	}

@@ -71,6 +71,7 @@ type sqlCursor struct {
 
 	lastProgress   time.Time
 	prev, next     *sqlCursor
+	slotIdx        uint32
 	busy           bool
 	registered     bool
 	closeRequested bool
@@ -79,13 +80,137 @@ type sqlCursor struct {
 const (
 	sqlCursorShards    = 16
 	sqlCursorShardMask = sqlCursorShards - 1
+	sqlCursorTombstone = ^uint32(0)
 )
+
+// sqlCursorIDSlot is a pointer-free open-addressed hash slot mapping a cursor
+// ID to a 1-based index into sqlCursorShard.cursors.
+type sqlCursorIDSlot struct {
+	id  uint64
+	idx uint32 // 0 = empty, sqlCursorTombstone = tombstone, else 1-based index
+}
+
+type sqlCursorIDTable struct {
+	slots []sqlCursorIDSlot
+	live  int
+	used  int // live + tombstones
+}
+
+func sqlCursorHashID(id uint64) uint64 {
+	id ^= id >> 30
+	id *= 0xbf58476d1ce4e5b9
+	id ^= id >> 27
+	id *= 0x94d049bb133111eb
+	return id ^ (id >> 31)
+}
+
+func (t *sqlCursorIDTable) get(id uint64) (int, bool) {
+	if t.live == 0 || len(t.slots) == 0 {
+		return 0, false
+	}
+	mask := uint64(len(t.slots) - 1)
+	i := sqlCursorHashID(id) & mask
+	for {
+		s := t.slots[i]
+		if s.idx == 0 {
+			return 0, false
+		}
+		if s.idx != sqlCursorTombstone && s.id == id {
+			return int(s.idx - 1), true
+		}
+		i = (i + 1) & mask
+	}
+}
+
+func (t *sqlCursorIDTable) put(id uint64, cursorIdx int) {
+	if len(t.slots) == 0 {
+		t.rehash(16)
+	} else if (t.used+1)*2 > len(t.slots) {
+		if t.live*4 < len(t.slots) {
+			t.rehash(len(t.slots))
+		} else {
+			t.rehash(len(t.slots) * 2)
+		}
+	}
+	mask := uint64(len(t.slots) - 1)
+	i := sqlCursorHashID(id) & mask
+	firstTomb := -1
+	for {
+		s := &t.slots[i]
+		if s.idx == 0 {
+			if firstTomb >= 0 {
+				t.slots[firstTomb] = sqlCursorIDSlot{id: id, idx: uint32(cursorIdx + 1)}
+				t.live++
+				return
+			}
+			*s = sqlCursorIDSlot{id: id, idx: uint32(cursorIdx + 1)}
+			t.live++
+			t.used++
+			return
+		}
+		if s.idx == sqlCursorTombstone {
+			if firstTomb < 0 {
+				firstTomb = int(i)
+			}
+		} else if s.id == id {
+			s.idx = uint32(cursorIdx + 1)
+			return
+		}
+		i = (i + 1) & mask
+	}
+}
+
+func (t *sqlCursorIDTable) delete(id uint64) {
+	if t.live == 0 || len(t.slots) == 0 {
+		return
+	}
+	mask := uint64(len(t.slots) - 1)
+	i := sqlCursorHashID(id) & mask
+	for {
+		s := &t.slots[i]
+		if s.idx == 0 {
+			return
+		}
+		if s.idx != sqlCursorTombstone && s.id == id {
+			s.id = 0
+			s.idx = sqlCursorTombstone
+			t.live--
+			if t.live == 0 {
+				clear(t.slots)
+				t.used = 0
+			}
+			return
+		}
+		i = (i + 1) & mask
+	}
+}
+
+func (t *sqlCursorIDTable) rehash(newCap int) {
+	old := t.slots
+	t.slots = make([]sqlCursorIDSlot, newCap)
+	t.live = 0
+	t.used = 0
+	mask := uint64(newCap - 1)
+	for _, s := range old {
+		if s.idx == 0 || s.idx == sqlCursorTombstone {
+			continue
+		}
+		i := sqlCursorHashID(s.id) & mask
+		for t.slots[i].idx != 0 {
+			i = (i + 1) & mask
+		}
+		t.slots[i] = s
+		t.live++
+		t.used++
+	}
+}
 
 type sqlCursorShard struct {
 	_          cpu.CacheLinePad
 	registry   *sqlCursorRegistry
 	mu         sync.Mutex
-	byID       map[uint64]*sqlCursor
+	idTab      sqlCursorIDTable
+	cursors    []*sqlCursor
 	head, tail *sqlCursor
 	count      atomic.Int64
 	timer      *time.Timer
@@ -143,17 +268,42 @@ func (r *sqlCursorRegistry) contains(id uint64) bool {
 	}
 	sh := &r.shards[id&sqlCursorShardMask]
 	sh.mu.Lock()
-	_, ok := sh.byID[id]
+	_, ok := sh.idTab.get(id)
 	sh.mu.Unlock()
 	return ok
 }
 
 func (sh *sqlCursorShard) initLocked(r *sqlCursorRegistry) {
-	if sh.byID == nil {
+	if sh.registry == nil {
 		sh.registry = r
-		sh.byID = make(map[uint64]*sqlCursor)
 		sh.wallClock = r.nowFn.Load() == nil
 	}
+}
+
+func (sh *sqlCursorShard) lookupLocked(id uint64) *sqlCursor {
+	if idx, ok := sh.idTab.get(id); ok {
+		return sh.cursors[idx]
+	}
+	return nil
+}
+
+func (sh *sqlCursorShard) deleteLocked(r *sqlCursorRegistry, c *sqlCursor) {
+	sh.unlinkLocked(c)
+	sh.idTab.delete(c.id)
+	lastIdx := len(sh.cursors) - 1
+	pos := int(c.slotIdx)
+	if pos != lastIdx {
+		last := sh.cursors[lastIdx]
+		sh.cursors[pos] = last
+		last.slotIdx = uint32(pos)
+		sh.idTab.put(last.id, pos)
+	}
+	sh.cursors[lastIdx] = nil
+	sh.cursors = sh.cursors[:lastIdx]
+	c.slotIdx = 0
+	sh.count.Add(-1)
+	r.total.Add(-1)
+	c.registered = false
 }
 
 func (sh *sqlCursorShard) unlinkLocked(c *sqlCursor) {
@@ -193,11 +343,7 @@ func (sh *sqlCursorShard) expireLocked(r *sqlCursorRegistry, now time.Time, idle
 			break
 		}
 		if !c.busy {
-			sh.unlinkLocked(c)
-			delete(sh.byID, c.id)
-			sh.count.Add(-1)
-			r.total.Add(-1)
-			c.registered = false
+			sh.deleteLocked(r, c)
 			dst = append(dst, c)
 		}
 		c = prev
@@ -294,7 +440,7 @@ func (r *sqlCursorRegistry) register(c *sqlCursor) {
 	sh.mu.Lock()
 	sh.initLocked(r)
 	for {
-		if _, taken := sh.byID[cand]; cand != 0 && !taken {
+		if _, taken := sh.idTab.get(cand); cand != 0 && !taken {
 			break
 		}
 		_, _ = rand.Read(id[:])
@@ -307,7 +453,10 @@ func (r *sqlCursorRegistry) register(c *sqlCursor) {
 	expired := sh.expireLocked(r, now, idle, buf[:0])
 	c.registry, c.lastProgress, c.busy, c.registered = r, now, true, true
 	c.closeRequested = false
-	sh.byID[c.id] = c
+	pos := len(sh.cursors)
+	c.slotIdx = uint32(pos)
+	sh.cursors = append(sh.cursors, c)
+	sh.idTab.put(c.id, pos)
 	sh.count.Add(1)
 	r.total.Add(1)
 	sh.pushFrontLocked(c)
@@ -332,7 +481,7 @@ func (r *sqlCursorRegistry) acquire(request *ReplicatedRequest, inner *ShardRequ
 	idle := r.idle()
 	var buf [4]*sqlCursor
 	expired := sh.expireLocked(r, now, idle, buf[:0])
-	c := sh.byID[inner.Cursor.ID]
+	c := sh.lookupLocked(inner.Cursor.ID)
 	var err error
 	switch {
 	case c == nil || c.authority != inner.Authority || c.fence != request.Fence || c.sql != inner.SQL:
@@ -372,11 +521,7 @@ func (r *sqlCursorRegistry) finish(c *sqlCursor, keep bool) {
 		return
 	}
 	if c.registered {
-		sh.unlinkLocked(c)
-		delete(sh.byID, c.id)
-		sh.count.Add(-1)
-		r.total.Add(-1)
-		c.registered = false
+		sh.deleteLocked(r, c)
 	}
 	if sh.head == nil {
 		sh.stopLocked()
@@ -428,7 +573,7 @@ func (r *sqlCursorRegistry) remove(request *ReplicatedRequest, inner *ShardReque
 
 // closeAll releases every cursor, for server shutdown.
 func (r *sqlCursorRegistry) closeAll() {
-	var all []*sqlCursor
+	var buf [16]*sqlCursor
 	for i := range r.shards {
 		sh := &r.shards[i]
 		if sh.count.Load() == 0 && !sh.armed.Load() {
@@ -436,7 +581,7 @@ func (r *sqlCursorRegistry) closeAll() {
 		}
 		sh.mu.Lock()
 		sh.stopLocked()
-		shardAll := all[:0]
+		shardAll := buf[:0]
 		for c := sh.head; c != nil; c = c.next {
 			if !c.busy {
 				shardAll = append(shardAll, c)
@@ -445,11 +590,7 @@ func (r *sqlCursorRegistry) closeAll() {
 			}
 		}
 		for _, c := range shardAll {
-			sh.unlinkLocked(c)
-			delete(sh.byID, c.id)
-			sh.count.Add(-1)
-			r.total.Add(-1)
-			c.registered = false
+			sh.deleteLocked(r, c)
 		}
 		sh.mu.Unlock()
 		closeSQLCursors(shardAll)

@@ -3,6 +3,8 @@ package distribution
 import (
 	"strconv"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // DistributionSpec is the immutable identity of a logical keyspace: its name,
@@ -65,28 +67,31 @@ type ClusterConfig struct {
 // which needs the catalog.
 func (c ClusterConfig) Validate() error {
 	const smallLimit = 16
-	var specs map[DistributionName]DistributionSpec
-	if len(c.Distributions) > smallLimit {
-		specs = make(map[DistributionName]DistributionSpec, len(c.Distributions))
+	useSpecs := len(c.Distributions) > smallLimit
+	var specsIdx bytemap.Table[uint32]
+	if useSpecs {
+		specsIdx.Reserve(len(c.Distributions))
 	}
-	lookupSpec := func(name DistributionName) (DistributionSpec, bool) {
-		if specs != nil {
-			s, ok := specs[name]
-			return s, ok
+	lookupSpec := func(name DistributionName) (DistributionSpec, int, bool) {
+		if useSpecs {
+			if idx, ok := specsIdx.GetString(string(name)); ok {
+				return c.Distributions[idx], int(idx), true
+			}
+			return DistributionSpec{}, -1, false
 		}
 		for i := range c.Distributions {
 			if c.Distributions[i].Name == name {
-				return c.Distributions[i], true
+				return c.Distributions[i], i, true
 			}
 		}
-		return DistributionSpec{}, false
+		return DistributionSpec{}, -1, false
 	}
 	for i, spec := range c.Distributions {
 		if spec.Name == "" {
 			return &PlacementError{Reason: "distribution has an empty name"}
 		}
-		if specs != nil {
-			if _, dup := specs[spec.Name]; dup {
+		if useSpecs {
+			if specsIdx.HasString(string(spec.Name)) {
 				return &PlacementError{Reason: "duplicate distribution " + string(spec.Name)}
 			}
 		} else {
@@ -102,26 +107,27 @@ func (c ClusterConfig) Validate() error {
 		if bits := spec.BucketBits; bits != 0 && !ValidVirtualBucketBits(bits) {
 			return &PlacementError{Reason: "distribution " + string(spec.Name) + " has virtual bucket bits " + strconv.Itoa(int(bits)) + " outside " + strconv.Itoa(int(MinVirtualBucketBits)) + ".." + strconv.Itoa(int(MaxVirtualBucketBits))}
 		}
-		if specs != nil {
-			specs[spec.Name] = spec
+		if useSpecs {
+			specsIdx.PutString(string(spec.Name), uint32(i))
 		}
 	}
 
-	var manifests map[DistributionName]struct{}
-	if len(c.Manifests) > smallLimit {
-		manifests = make(map[DistributionName]struct{}, len(c.Manifests))
+	useManifests := len(c.Manifests) > smallLimit
+	var manifestsSet bytemap.Set
+	if useManifests {
+		manifestsSet.Reserve(len(c.Manifests))
 	}
 	for i, m := range c.Manifests {
 		if m == nil {
 			return &PlacementError{Reason: "manifest is nil"}
 		}
 		d := m.Distribution()
-		spec, ok := lookupSpec(d)
+		spec, _, ok := lookupSpec(d)
 		if !ok {
 			return &PlacementError{Reason: "manifest routes unknown distribution " + string(d)}
 		}
-		if manifests != nil {
-			if _, dup := manifests[d]; dup {
+		if useManifests {
+			if manifestsSet.HasString(string(d)) {
 				return &PlacementError{Reason: "more than one manifest for distribution " + string(d)}
 			}
 		} else {
@@ -145,14 +151,14 @@ func (c ClusterConfig) Validate() error {
 				}
 			}
 		}
-		if manifests != nil {
-			manifests[d] = struct{}{}
+		if useManifests {
+			manifestsSet.AddString(string(d))
 		}
 	}
 	for _, spec := range c.Distributions {
 		found := false
-		if manifests != nil {
-			_, found = manifests[spec.Name]
+		if useManifests {
+			found = manifestsSet.HasString(string(spec.Name))
 		} else {
 			for i := range c.Manifests {
 				if c.Manifests[i].Distribution() == spec.Name {
@@ -166,13 +172,14 @@ func (c ClusterConfig) Validate() error {
 		}
 	}
 
-	var tables map[string]struct{}
-	if len(c.Placements) > smallLimit {
-		tables = make(map[string]struct{}, len(c.Placements))
+	useTables := len(c.Placements) > smallLimit
+	var tablesSet bytemap.Set
+	if useTables {
+		tablesSet.Reserve(len(c.Placements))
 	}
 	type affinityIdentity struct {
-		distribution  DistributionName
-		tenantOrdinal int
+		distIdx       int32
+		tenantOrdinal int32
 	}
 	type affinityEntry struct {
 		group    string
@@ -180,16 +187,17 @@ func (c ClusterConfig) Validate() error {
 	}
 	var inlineAffinity [8]affinityEntry
 	inlineAffinityN := 0
-	var affinity map[string]affinityIdentity
+	var affinityIdx bytemap.Table[uint32]
+	var affinityVals []affinityIdentity
+	useAffinity := false
 	for i, p := range c.Placements {
 		if p.Table == "" {
 			return &PlacementError{Reason: "table placement has an empty table name"}
 		}
-		if tables != nil {
-			if _, dup := tables[p.Table]; dup {
+		if useTables {
+			if !tablesSet.AddString(p.Table) {
 				return &PlacementError{Reason: "more than one placement for table " + p.Table}
 			}
-			tables[p.Table] = struct{}{}
 		} else {
 			for j := 0; j < i; j++ {
 				if c.Placements[j].Table == p.Table {
@@ -197,7 +205,7 @@ func (c ClusterConfig) Validate() error {
 				}
 			}
 		}
-		spec, ok := lookupSpec(p.Distribution)
+		spec, specIdx, ok := lookupSpec(p.Distribution)
 		if !ok {
 			return &PlacementError{Reason: "table " + p.Table + " references unknown distribution " + string(p.Distribution)}
 		}
@@ -234,12 +242,16 @@ func (c ClusterConfig) Validate() error {
 			if len(p.AffinityGroup) > 128 || strings.TrimSpace(p.AffinityGroup) != p.AffinityGroup || strings.IndexByte(p.AffinityGroup, 0) >= 0 {
 				return &PlacementError{Reason: "table " + p.Table + " has an invalid affinity group"}
 			}
-			identity := affinityIdentity{distribution: p.Distribution, tenantOrdinal: tenantOrdinal}
-			if affinity != nil {
-				if prior, exists := affinity[p.AffinityGroup]; exists && prior != identity {
-					return &PlacementError{Reason: "affinity group " + p.AffinityGroup + " has inconsistent distribution or tenant ordinal"}
+			identity := affinityIdentity{distIdx: int32(specIdx), tenantOrdinal: int32(tenantOrdinal)}
+			if useAffinity {
+				if slot, exists := affinityIdx.GetString(p.AffinityGroup); exists {
+					if affinityVals[slot] != identity {
+						return &PlacementError{Reason: "affinity group " + p.AffinityGroup + " has inconsistent distribution or tenant ordinal"}
+					}
+				} else {
+					affinityIdx.PutString(p.AffinityGroup, uint32(len(affinityVals)))
+					affinityVals = append(affinityVals, identity)
 				}
-				affinity[p.AffinityGroup] = identity
 			} else {
 				matched := false
 				for j := 0; j < inlineAffinityN; j++ {
@@ -256,11 +268,15 @@ func (c ClusterConfig) Validate() error {
 						inlineAffinity[inlineAffinityN] = affinityEntry{group: p.AffinityGroup, identity: identity}
 						inlineAffinityN++
 					} else {
-						affinity = make(map[string]affinityIdentity, len(inlineAffinity)*2)
+						useAffinity = true
+						affinityIdx.Reserve(len(inlineAffinity) * 2)
+						affinityVals = make([]affinityIdentity, 0, len(inlineAffinity)*2)
 						for j := 0; j < inlineAffinityN; j++ {
-							affinity[inlineAffinity[j].group] = inlineAffinity[j].identity
+							affinityIdx.PutString(inlineAffinity[j].group, uint32(len(affinityVals)))
+							affinityVals = append(affinityVals, inlineAffinity[j].identity)
 						}
-						affinity[p.AffinityGroup] = identity
+						affinityIdx.PutString(p.AffinityGroup, uint32(len(affinityVals)))
+						affinityVals = append(affinityVals, identity)
 					}
 				}
 			}

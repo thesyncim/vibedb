@@ -79,6 +79,48 @@ func TestSQLCursorRegistryRefusesForeignSteps(t *testing.T) {
 	}
 }
 
+func TestSQLCursorRegistryLargeSlabSwapRemove(t *testing.T) {
+	const n = 48
+	r := &sqlCursorRegistry{}
+	auth := serviceauthz.Authority{Node: [16]byte{1}, Generation: 1}
+	request := &ReplicatedRequest{}
+	cursors := make([]*sqlCursor, n)
+	for i := range n {
+		c := &sqlCursor{authority: auth, sql: "SELECT 1"}
+		r.register(c)
+		r.finish(c, true)
+		cursors[i] = c
+	}
+	if r.Len() != n {
+		t.Fatalf("Len() = %d, want %d", r.Len(), n)
+	}
+	// Remove even indices to exercise swap-remove and idTab updates/tombstones.
+	for i := 0; i < n; i += 2 {
+		step := &ShardRequest{Authority: auth, SQL: "SELECT 1",
+			Cursor: SQLCursorRequest{Op: SQLCursorClose, PageBytes: 1, ID: cursors[i].id}}
+		got, err := r.acquire(request, step)
+		if err != nil || got != cursors[i] {
+			t.Fatalf("acquire(%d) = (%p, %v), want %p", i, got, err, cursors[i])
+		}
+		r.finish(got, false)
+	}
+	if r.Len() != n/2 {
+		t.Fatalf("Len() after half close = %d, want %d", r.Len(), n/2)
+	}
+	// Verify every odd cursor is still findable and every even cursor is gone.
+	for i := range n {
+		got := r.contains(cursors[i].id)
+		want := i%2 == 1
+		if got != want {
+			t.Fatalf("contains(%d) = %v, want %v", i, got, want)
+		}
+	}
+	r.closeAll()
+	if r.Len() != 0 {
+		t.Fatalf("Len() after closeAll = %d, want 0", r.Len())
+	}
+}
+
 func TestSQLCursorRequestWire(t *testing.T) {
 	req := &ShardRequest{SQL: "SELECT 1", ExecutionMode: ExecutionReadOnly,
 		Cursor: SQLCursorRequest{Op: SQLCursorNext, PageBytes: 4096, ID: 77}}

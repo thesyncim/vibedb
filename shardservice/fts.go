@@ -1,7 +1,9 @@
 package shardservice
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"math"
 	"slices"
@@ -104,26 +106,153 @@ func estimateFTSEntryBytes(entry *ftsCacheEntry) int64 {
 	return bytes
 }
 
+const (
+	ftsCacheInlineLimit = 8
+)
+
+type ftsCacheSlot struct {
+	tableOff uint32
+	tableLen uint32
+	pathOff  uint32
+	pathLen  uint32
+	entry    *ftsCacheEntry
+}
+
+func appendFTSCacheKey(dst []byte, table, path string) []byte {
+	var lenBuf [4]byte
+	binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(table)))
+	dst = append(dst, lenBuf[:]...)
+	dst = append(dst, table...)
+	dst = append(dst, path...)
+	return dst
+}
+
+func appendFTSFlightKey(dst []byte, gen uint64, table, path string) []byte {
+	var hdr [12]byte
+	binary.LittleEndian.PutUint64(hdr[:8], gen)
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(table)))
+	dst = append(dst, hdr[:]...)
+	dst = append(dst, table...)
+	dst = append(dst, path...)
+	return dst
+}
+
+func compareFTSSlotKeys(arena []byte, a, b ftsCacheSlot) int {
+	if c := bytes.Compare(arena[a.tableOff:a.tableOff+a.tableLen], arena[b.tableOff:b.tableOff+b.tableLen]); c != 0 {
+		return c
+	}
+	return bytes.Compare(arena[a.pathOff:a.pathOff+a.pathLen], arena[b.pathOff:b.pathOff+b.pathLen])
+}
+
+func buildFTSCacheSnapshot(
+	gen, allGen uint64,
+	tableGen bytemap.Table[uint64],
+	src []ftsCacheSlot,
+	srcArena []byte,
+) *ftsCacheSnapshot {
+	if len(src) == 0 {
+		return &ftsCacheSnapshot{gen: gen, allGen: allGen, tableGen: tableGen}
+	}
+	var arenaBytes int
+	var totalBytes int64
+	for i := range src {
+		arenaBytes += int(src[i].tableLen) + int(src[i].pathLen)
+		totalBytes += src[i].entry.approxBytes
+	}
+	arena := make([]byte, 0, arenaBytes)
+	slots := make([]ftsCacheSlot, len(src))
+	var entryIdx bytemap.Table[uint32]
+	useIdx := len(src) > ftsCacheInlineLimit
+	var keyBuf [128]byte
+	if useIdx {
+		entryIdx.Reserve(len(src))
+	}
+	for i, sl := range src {
+		tOff := uint32(len(arena))
+		tBytes := srcArena[sl.tableOff : sl.tableOff+sl.tableLen]
+		arena = append(arena, tBytes...)
+		pOff := uint32(len(arena))
+		pBytes := srcArena[sl.pathOff : sl.pathOff+sl.pathLen]
+		arena = append(arena, pBytes...)
+		slots[i] = ftsCacheSlot{
+			tableOff: tOff,
+			tableLen: sl.tableLen,
+			pathOff:  pOff,
+			pathLen:  sl.pathLen,
+			entry:    sl.entry,
+		}
+		if useIdx {
+			k := keyBuf[:0]
+			var lenBuf [4]byte
+			binary.LittleEndian.PutUint32(lenBuf[:], sl.tableLen)
+			k = append(k, lenBuf[:]...)
+			k = append(k, tBytes...)
+			k = append(k, pBytes...)
+			entryIdx.Put(k, uint32(i))
+		}
+	}
+	return &ftsCacheSnapshot{
+		gen:        gen,
+		allGen:     allGen,
+		tableGen:   tableGen,
+		entryIdx:   entryIdx,
+		entries:    slots,
+		keyArena:   arena,
+		totalBytes: totalBytes,
+	}
+}
+
 // ftsCacheSnapshot is an immutable copy-on-write snapshot of cached FTS indexes
 // plus global and per-table mutation generations.
 type ftsCacheSnapshot struct {
 	gen        uint64
 	allGen     uint64
-	tableGen   map[string]uint64
-	entries    map[ftsCacheKey]*ftsCacheEntry
+	tableGen   bytemap.Table[uint64]
+	entryIdx   bytemap.Table[uint32] // lazy: populated when len(entries) > ftsCacheInlineLimit
+	entries    []ftsCacheSlot
+	keyArena   []byte
 	totalBytes int64
+}
+
+func (s *ftsCacheSnapshot) lookup(key ftsCacheKey) *ftsCacheEntry {
+	if s == nil || len(s.entries) == 0 {
+		return nil
+	}
+	if len(s.entries) <= ftsCacheInlineLimit {
+		for i := range s.entries {
+			sl := s.entries[i]
+			if int(sl.tableLen) == len(key.table) &&
+				int(sl.pathLen) == len(key.path) &&
+				string(s.keyArena[sl.tableOff:sl.tableOff+sl.tableLen]) == key.table &&
+				string(s.keyArena[sl.pathOff:sl.pathOff+sl.pathLen]) == key.path {
+				return sl.entry
+			}
+		}
+		return nil
+	}
+	var stackBuf [128]byte
+	k := appendFTSCacheKey(stackBuf[:0], key.table, key.path)
+	if idx, ok := s.entryIdx.Get(k); ok {
+		return s.entries[idx].entry
+	}
+	return nil
 }
 
 func (s *ftsCacheSnapshot) effectiveGen(table string) uint64 {
 	if s == nil {
 		return 0
 	}
-	if len(s.tableGen) != 0 {
-		if g, ok := s.tableGen[table]; ok && g > s.allGen {
+	if s.tableGen.Len() != 0 {
+		if g, ok := s.tableGen.GetString(table); ok && g > s.allGen {
 			return g
 		}
 	}
 	return s.allGen
+}
+
+type ftsFlightSlot struct {
+	key  ftsFlightKey
+	call *ftsFlightCall
 }
 
 // ftsIndexCache is a bounded, generation-invalidated, lock-free-read atomic COW
@@ -131,21 +260,22 @@ func (s *ftsCacheSnapshot) effectiveGen(table string) uint64 {
 // per-table invalidation, and per-(table, path, generation) singleflight build
 // deduplication.
 //
-// Warm reads perform a single atomic pointer load and map lookup with zero
-// locks and zero allocations. Mutations call invalidate() or invalidateTable()
-// after committing to the shard database and before replying to the client so
-// stale reads are impossible.
+// Warm reads perform a single atomic pointer load and slice/bytemap lookup with
+// zero locks and zero allocations. Mutations call invalidate() or
+// invalidateTable() after committing to the shard database and before replying
+// to the client so stale reads are impossible.
 type ftsIndexCache struct {
 	// builds and clock are first to guarantee 8-byte alignment on 32-bit targets.
-	builds     atomic.Uint64
-	clock      atomic.Uint64
-	mu         sync.Mutex
-	maxEntries int
-	maxBytes   int64
-	inflight   map[ftsFlightKey]*ftsFlightCall
-	_          cpu.CacheLinePad
-	snap       atomic.Pointer[ftsCacheSnapshot]
-	_          cpu.CacheLinePad
+	builds      atomic.Uint64
+	clock       atomic.Uint64
+	mu          sync.Mutex
+	maxEntries  int
+	maxBytes    int64
+	inflightIdx bytemap.Table[uint32]
+	inflight    []ftsFlightSlot
+	_           cpu.CacheLinePad
+	snap        atomic.Pointer[ftsCacheSnapshot]
+	_           cpu.CacheLinePad
 }
 
 func newFTSIndexCache() *ftsIndexCache {
@@ -171,7 +301,7 @@ func (c *ftsIndexCache) get(key ftsCacheKey) (*ftsCacheEntry, uint64) {
 	if snap == nil {
 		return nil, 0
 	}
-	entry := snap.entries[key]
+	entry := snap.lookup(key)
 	if entry != nil {
 		entry.touch()
 	}
@@ -197,7 +327,7 @@ func (c *ftsIndexCache) putIfGenLocked(key ftsCacheKey, gen uint64, entry *ftsCa
 	if cur == nil || cur.effectiveGen(key.table) != gen {
 		return entry
 	}
-	if existing := cur.entries[key]; existing != nil {
+	if existing := cur.lookup(key); existing != nil {
 		existing.touch()
 		return existing
 	}
@@ -219,36 +349,47 @@ func (c *ftsIndexCache) putIfGenLocked(key ftsCacheKey, gen uint64, entry *ftsCa
 	}
 	entry.lastAccess.Store(c.clock.Add(1))
 
-	next := make(map[ftsCacheKey]*ftsCacheEntry, len(cur.entries)+1)
+	tmpArena := make([]byte, len(cur.keyArena)+len(key.table)+len(key.path))
+	copy(tmpArena, cur.keyArena)
+	newTOff := uint32(len(cur.keyArena))
+	copy(tmpArena[newTOff:], key.table)
+	newPOff := newTOff + uint32(len(key.table))
+	copy(tmpArena[newPOff:], key.path)
+
+	next := make([]ftsCacheSlot, len(cur.entries)+1)
+	copy(next, cur.entries)
 	var totalBytes int64
-	for k, v := range cur.entries {
-		next[k] = v
-		totalBytes += v.approxBytes
+	for i := range cur.entries {
+		totalBytes += cur.entries[i].entry.approxBytes
 	}
-	next[key] = entry
+	next[len(cur.entries)] = ftsCacheSlot{
+		tableOff: newTOff,
+		tableLen: uint32(len(key.table)),
+		pathOff:  newPOff,
+		pathLen:  uint32(len(key.path)),
+		entry:    entry,
+	}
 	totalBytes += entryBytes
 
 	for len(next) > maxEntries || totalBytes > maxBytes {
-		for k, v := range next {
-			if k != key && v.ref.Swap(false) {
-				v.lastAccess.Store(c.clock.Add(1))
+		for i := range next {
+			if next[i].entry != entry && next[i].entry.ref.Swap(false) {
+				next[i].entry.lastAccess.Store(c.clock.Add(1))
 			}
 		}
 		var (
-			victimKey ftsCacheKey
-			victim    *ftsCacheEntry
+			victimIdx int
 			victimTS  uint64
 			found     bool
 		)
-		for k, v := range next {
-			if k == key {
+		for i := range next {
+			if next[i].entry == entry {
 				continue
 			}
-			ts := v.lastAccess.Load()
+			ts := next[i].entry.lastAccess.Load()
 			if !found || ts < victimTS ||
-				(ts == victimTS && (k.table < victimKey.table || (k.table == victimKey.table && k.path < victimKey.path))) {
-				victimKey = k
-				victim = v
+				(ts == victimTS && compareFTSSlotKeys(tmpArena, next[i], next[victimIdx]) < 0) {
+				victimIdx = i
 				victimTS = ts
 				found = true
 			}
@@ -256,17 +397,13 @@ func (c *ftsIndexCache) putIfGenLocked(key ftsCacheKey, gen uint64, entry *ftsCa
 		if !found {
 			break
 		}
-		delete(next, victimKey)
-		totalBytes -= victim.approxBytes
+		totalBytes -= next[victimIdx].entry.approxBytes
+		last := len(next) - 1
+		next[victimIdx] = next[last]
+		next = next[:last]
 	}
 
-	c.snap.Store(&ftsCacheSnapshot{
-		gen:        cur.gen,
-		allGen:     cur.allGen,
-		tableGen:   cur.tableGen,
-		entries:    next,
-		totalBytes: totalBytes,
-	})
+	c.snap.Store(buildFTSCacheSnapshot(cur.gen, cur.allGen, cur.tableGen, next, tmpArena))
 	return entry
 }
 
@@ -292,7 +429,7 @@ func (c *ftsIndexCache) getOrBuild(
 		c.mu.Lock()
 		cur := c.snap.Load()
 		if cur != nil {
-			if existing := cur.entries[key]; existing != nil {
+			if existing := cur.lookup(key); existing != nil {
 				c.mu.Unlock()
 				existing.touch()
 				return existing, nil
@@ -300,7 +437,10 @@ func (c *ftsIndexCache) getOrBuild(
 		}
 		gen := cur.effectiveGen(key.table)
 		fk := ftsFlightKey{table: key.table, path: key.path, gen: gen}
-		if call, exists := c.inflight[fk]; exists {
+		var fkBuf [128]byte
+		fkBytes := appendFTSFlightKey(fkBuf[:0], gen, key.table, key.path)
+		if idx, exists := c.inflightIdx.Get(fkBytes); exists {
+			call := c.inflight[idx].call
 			c.mu.Unlock()
 			select {
 			case <-call.done:
@@ -319,10 +459,8 @@ func (c *ftsIndexCache) getOrBuild(
 			}
 		}
 		call := &ftsFlightCall{done: make(chan struct{})}
-		if c.inflight == nil {
-			c.inflight = make(map[ftsFlightKey]*ftsFlightCall)
-		}
-		c.inflight[fk] = call
+		c.inflightIdx.Put(fkBytes, uint32(len(c.inflight)))
+		c.inflight = append(c.inflight, ftsFlightSlot{key: fk, call: call})
 		c.mu.Unlock()
 
 		var (
@@ -341,7 +479,22 @@ func (c *ftsIndexCache) getOrBuild(
 					call.errResp = errResp
 					call.leaderCanceled = ctx.Err() != nil
 				}
-				delete(c.inflight, fk)
+				var delBuf [128]byte
+				delBytes := appendFTSFlightKey(delBuf[:0], fk.gen, fk.table, fk.path)
+				if idx, ok := c.inflightIdx.Delete(delBytes); ok {
+					lastIdx := len(c.inflight) - 1
+					if int(idx) != lastIdx {
+						last := c.inflight[lastIdx]
+						c.inflight[idx] = last
+						lastBytes := appendFTSFlightKey(delBuf[:0], last.key.gen, last.key.table, last.key.path)
+						c.inflightIdx.Put(lastBytes, idx)
+					}
+					c.inflight[lastIdx] = ftsFlightSlot{}
+					c.inflight = c.inflight[:lastIdx]
+					if len(c.inflight) == 0 {
+						c.inflightIdx.Reset()
+					}
+				}
 				close(call.done)
 				c.mu.Unlock()
 			}()
@@ -389,40 +542,37 @@ func (c *ftsIndexCache) invalidateTable(table string) {
 	if cur != nil {
 		nextGen = cur.gen + 1
 		allGen = cur.allGen
-		prevTableGenLen = len(cur.tableGen)
+		prevTableGenLen = cur.tableGen.Len()
 	}
-	var (
-		nextEntries map[ftsCacheKey]*ftsCacheEntry
-		totalBytes  int64
-	)
+	var nextEntries []ftsCacheSlot
 	if cur != nil && len(cur.entries) != 0 {
-		for k, v := range cur.entries {
-			if k.table == table {
+		for _, sl := range cur.entries {
+			if int(sl.tableLen) == len(table) &&
+				string(cur.keyArena[sl.tableOff:sl.tableOff+sl.tableLen]) == table {
 				continue
 			}
 			if nextEntries == nil {
-				nextEntries = make(map[ftsCacheKey]*ftsCacheEntry, len(cur.entries))
+				nextEntries = make([]ftsCacheSlot, 0, len(cur.entries))
 			}
-			nextEntries[k] = v
-			totalBytes += v.approxBytes
+			nextEntries = append(nextEntries, sl)
 		}
 	}
-	nextTableGen := make(map[string]uint64, prevTableGenLen+1)
-	if cur != nil {
-		for t, g := range cur.tableGen {
+	var nextTableGen bytemap.Table[uint64]
+	nextTableGen.Reserve(prevTableGenLen + 1)
+	if cur != nil && cur.tableGen.Len() != 0 {
+		cur.tableGen.Iterate(func(k []byte, g uint64) bool {
 			if g > allGen {
-				nextTableGen[t] = g
+				nextTableGen.Put(k, g)
 			}
-		}
+			return true
+		})
 	}
-	nextTableGen[table] = nextGen
-	c.snap.Store(&ftsCacheSnapshot{
-		gen:        nextGen,
-		allGen:     allGen,
-		tableGen:   nextTableGen,
-		entries:    nextEntries,
-		totalBytes: totalBytes,
-	})
+	nextTableGen.PutString(table, nextGen)
+	var srcArena []byte
+	if cur != nil {
+		srcArena = cur.keyArena
+	}
+	c.snap.Store(buildFTSCacheSnapshot(nextGen, allGen, nextTableGen, nextEntries, srcArena))
 	c.mu.Unlock()
 }
 
@@ -494,20 +644,24 @@ func (c *ftsIndexCache) matchSQL(sqlText, textColName string) *ftsCacheEntry {
 	// Match against the exact `<path> ==>` operand when present so we never
 	// bind to a different cached column on the same table.
 	if matchPath := ftsExtractMatchPath(sqlText); matchPath != "" {
-		for k, v := range snap.entries {
-			if k.table == table && ftsPathMatchesJSONPointer(matchPath, table, alias, k.path) {
-				v.touch()
-				return v
+		for _, sl := range snap.entries {
+			t := string(snap.keyArena[sl.tableOff : sl.tableOff+sl.tableLen])
+			p := string(snap.keyArena[sl.pathOff : sl.pathOff+sl.pathLen])
+			if t == table && ftsPathMatchesJSONPointer(matchPath, table, alias, p) {
+				sl.entry.touch()
+				return sl.entry
 			}
 		}
 		return nil
 	}
 	// Fallback when SQL has no `==>` operator: match by projected text column.
 	if textColName != "" && textColName != "__fts_text" {
-		for k, v := range snap.entries {
-			if k.table == table && ftsPathMatchesJSONPointer(textColName, table, alias, k.path) {
-				v.touch()
-				return v
+		for _, sl := range snap.entries {
+			t := string(snap.keyArena[sl.tableOff : sl.tableOff+sl.tableLen])
+			p := string(snap.keyArena[sl.pathOff : sl.pathOff+sl.pathLen])
+			if t == table && ftsPathMatchesJSONPointer(textColName, table, alias, p) {
+				sl.entry.touch()
+				return sl.entry
 			}
 		}
 		return nil
@@ -516,9 +670,10 @@ func (c *ftsIndexCache) matchSQL(sqlText, textColName string) *ftsCacheEntry {
 		matched *ftsCacheEntry
 		count   int
 	)
-	for k, v := range snap.entries {
-		if k.table == table {
-			matched = v
+	for _, sl := range snap.entries {
+		if int(sl.tableLen) == len(table) &&
+			string(snap.keyArena[sl.tableOff:sl.tableOff+sl.tableLen]) == table {
+			matched = sl.entry
 			count++
 		}
 	}
@@ -574,8 +729,6 @@ type ftsConnScratch struct {
 	spelledBuf   []byte
 	cellsBuf     []query.Cell
 	colsBuf      []Column
-	textsBuf     []string
-	hasTextBuf   []bool
 	docScores    []ftsDocScoreEntry
 	docScoreGen  uint32
 	bp128Query   pgfts.TSQuery
@@ -895,28 +1048,9 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 		// Fallback path: build a local tin.Index over matching rows only
 		// (cache miss, newly written text, or non-pure-term TINQL query).
 		if !scoredFast {
-			if cap(c.fts.textsBuf) < n {
-				c.fts.textsBuf = make([]string, n)
-			} else {
-				c.fts.textsBuf = c.fts.textsBuf[:n]
-				clear(c.fts.textsBuf)
-			}
-			if cap(c.fts.hasTextBuf) < n {
-				c.fts.hasTextBuf = make([]bool, n)
-			} else {
-				c.fts.hasTextBuf = c.fts.hasTextBuf[:n]
-				clear(c.fts.hasTextBuf)
-			}
-			texts := c.fts.textsBuf
-			hasText := c.fts.hasTextBuf
-			defer func() {
-				clear(c.fts.textsBuf)
-			}()
 			ix := tin.NewIndex()
 			for i, cell := range resp.Rows.Column(textCol) {
 				if s, ok := cell.Text(); ok {
-					texts[i] = s
-					hasText[i] = true
 					ix.AddBytes(tin.DocID(i), byteview.Bytes(s))
 				}
 			}
@@ -953,9 +1087,9 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 				}
 			}
 			if !scoredFast {
-				for i := range n {
-					if hasText[i] {
-						scores[i] = ftsScoreDocWithGlobalStats(byteview.Bytes(texts[i]), q, gs)
+				for i, cell := range resp.Rows.Column(textCol) {
+					if s, ok := cell.Text(); ok {
+						scores[i] = ftsScoreDocWithGlobalStats(byteview.Bytes(s), q, gs)
 					}
 				}
 			}
