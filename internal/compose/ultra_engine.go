@@ -547,32 +547,7 @@ func (e *UltraEngine) Flush(disk *sim.Disk) (FlushStats, error) {
 	st.DirtyRows = dirty
 
 	if dirty > 0 && disk != nil {
-		// Build compact CWL1 batch from net-dirty rows (0 allocs warm).
-		e.walMuts = e.walMuts[:0]
-		e.walPayloads = e.walPayloads[:0]
-		// Pack each row's exact column values (8B per col) into walPayloads.
-		rowBytes := e.cols * 8
-		needPay := len(e.dirtyRows) * rowBytes
-		if cap(e.walPayloads) < needPay {
-			e.walPayloads = make([]byte, needPay)
-		} else {
-			e.walPayloads = e.walPayloads[:needPay]
-		}
-		for i, r := range e.dirtyRows {
-			baseOff := i * rowBytes
-			for c := range e.cols {
-				v, _ := e.ipm.Get(c, r)
-				binary.LittleEndian.PutUint64(e.walPayloads[baseOff+c*8:], v)
-			}
-			e.walMuts = append(e.walMuts, delta.WALMutation{
-				LSN:      e.generation*100000 + uint64(i+1),
-				CommitTS: e.commitTS,
-				LeafID:   uint32(r / leaf.LeafMaxRows),
-				Key:      uint64(r),
-				ColMask:  uint16((1 << uint(min(e.cols, 16))) - 1),
-				Payload:  e.walPayloads[baseOff : baseOff+rowBytes],
-			})
-		}
+		e.stageWALBatch()
 		if len(e.walMuts) > 0 && len(e.walMuts) <= delta.CWL1MaxBatch {
 			var cwlStats delta.CWL1Stats
 			var err error
@@ -591,13 +566,7 @@ func (e *UltraEngine) Flush(disk *sim.Disk) (FlushStats, error) {
 		}
 	}
 
-	// Reset dirty tracking in O(1) via generation bump.
-	e.dirtyRows = e.dirtyRows[:0]
-	e.dirtyGen++
-	if e.dirtyGen == 0 {
-		clear(e.dirtySeen)
-		e.dirtyGen = 1
-	}
+	e.resetDirtyTracking()
 
 	if disk != nil {
 		nextGen := e.generation + 1
@@ -617,12 +586,8 @@ func (e *UltraEngine) Flush(disk *sim.Disk) (FlushStats, error) {
 	return st, nil
 }
 
-// AppendWALOnly appends a CWL1 frame for the currently buffered mutations and
-// fsyncs without advancing the checkpoint bank (used for torn-WAL recovery tests).
-func (e *UltraEngine) AppendWALOnly(disk *sim.Disk) (int, error) {
-	if disk == nil || len(e.dirtyRows) == 0 {
-		return 0, nil
-	}
+// stageWALBatch packs each dirty row's column values into reusable walPayloads/walMuts buffers.
+func (e *UltraEngine) stageWALBatch() {
 	e.walMuts = e.walMuts[:0]
 	rowBytes := e.cols * 8
 	needPay := len(e.dirtyRows) * rowBytes
@@ -646,6 +611,28 @@ func (e *UltraEngine) AppendWALOnly(disk *sim.Disk) (int, error) {
 			Payload:  e.walPayloads[baseOff : baseOff+rowBytes],
 		})
 	}
+}
+
+// resetDirtyTracking clears pending dirty row tracking in O(1) via generation bump.
+func (e *UltraEngine) resetDirtyTracking() {
+	e.dirtyRows = e.dirtyRows[:0]
+	e.dirtyGen++
+	if e.dirtyGen == 0 {
+		clear(e.dirtySeen)
+		e.dirtyGen = 1
+	}
+}
+
+// AppendWALOnly appends a CWL1 frame for the currently buffered mutations and
+// fsyncs without advancing the checkpoint bank (used for torn-WAL recovery tests).
+func (e *UltraEngine) AppendWALOnly(disk *sim.Disk) (int, error) {
+	if disk == nil || len(e.dirtyRows) == 0 {
+		return 0, nil
+	}
+	if len(e.dirtyRows) > delta.CWL1MaxBatch {
+		return 0, ErrInvalidConfig
+	}
+	e.stageWALBatch()
 	var err error
 	e.cwlBuf, _, err = delta.EncodeCWL1Into(e.cwlBuf[:0], e.generation+1, e.walMuts, &e.cwlSc)
 	if err != nil {
@@ -663,12 +650,7 @@ func (e *UltraEngine) AppendWALOnly(disk *sim.Disk) (int, error) {
 	}
 	e.walLen += uint32(len(e.cwlBuf))
 	e.welBuf, _ = e.wel.FlushInto(e.welBuf[:0])
-	e.dirtyRows = e.dirtyRows[:0]
-	e.dirtyGen++
-	if e.dirtyGen == 0 {
-		clear(e.dirtySeen)
-		e.dirtyGen = 1
-	}
+	e.resetDirtyTracking()
 	return len(e.cwlBuf), nil
 }
 
@@ -875,6 +857,24 @@ func RecoverUltraEngine(cfg Config, disk *sim.Disk) (*UltraEngine, error) {
 }
 
 func loadBankFromDisk(cfg Config, disk *sim.Disk, sb ultraSuperblock) (*UltraEngine, error) {
+	bank0Off := alignSector(ultraSuperSize * 2)
+	walOff := sb.walOff
+	if walOff <= bank0Off || (walOff-bank0Off)&1 != 0 {
+		return nil, ErrNoValidSuperblock
+	}
+	bankCap := (walOff - bank0Off) / 2
+	bank1Off := bank0Off + bankCap
+	if (sb.bank == 0 && sb.bankOff != bank0Off) || (sb.bank == 1 && sb.bankOff != bank1Off) {
+		return nil, ErrNoValidSuperblock
+	}
+	ipmA := alignSector(uint64(sb.ipmLen))
+	mbsA := alignSector(uint64(sb.mbsLen))
+	mvbA := alignSector(uint64(sb.mvbLen))
+	bffA := alignSector(uint64(sb.bffLen))
+	if ipmA > bankCap || mbsA > bankCap-ipmA || mvbA > bankCap-ipmA-mbsA || bffA > bankCap-ipmA-mbsA-mvbA {
+		return nil, ErrNoValidSuperblock
+	}
+
 	cur := int64(sb.bankOff)
 	ipmRaw := make([]byte, sb.ipmLen)
 	if n, err := disk.ReadAt(ipmRaw, cur); err != nil || n != int(sb.ipmLen) {
@@ -884,7 +884,7 @@ func loadBankFromDisk(cfg Config, disk *sim.Disk, sb ultraSuperblock) (*UltraEng
 	if err != nil {
 		return nil, err
 	}
-	cur += int64(alignSector(uint64(sb.ipmLen)))
+	cur += int64(ipmA)
 
 	mbsRaw := make([]byte, sb.mbsLen)
 	if n, err := disk.ReadAt(mbsRaw, cur); err != nil || n != int(sb.mbsLen) {
@@ -894,7 +894,7 @@ func loadBankFromDisk(cfg Config, disk *sim.Disk, sb ultraSuperblock) (*UltraEng
 	if err != nil {
 		return nil, err
 	}
-	cur += int64(alignSector(uint64(sb.mbsLen)))
+	cur += int64(mbsA)
 
 	mvbRaw := make([]byte, sb.mvbLen)
 	if n, err := disk.ReadAt(mvbRaw, cur); err != nil || n != int(sb.mvbLen) {
@@ -904,7 +904,7 @@ func loadBankFromDisk(cfg Config, disk *sim.Disk, sb ultraSuperblock) (*UltraEng
 	if err != nil {
 		return nil, err
 	}
-	cur += int64(alignSector(uint64(sb.mvbLen)))
+	cur += int64(mvbA)
 
 	bffRaw := make([]byte, sb.bffLen)
 	if n, err := disk.ReadAt(bffRaw, cur); err != nil || n != int(sb.bffLen) {
@@ -937,13 +937,6 @@ func loadBankFromDisk(cfg Config, disk *sim.Disk, sb ultraSuperblock) (*UltraEng
 		return nil, err
 	}
 
-	bank0Off := alignSector(ultraSuperSize * 2)
-	walOff := sb.walOff
-	if walOff <= bank0Off || (walOff-bank0Off)&1 != 0 {
-		return nil, ErrNoValidSuperblock
-	}
-	bankCap := (walOff - bank0Off) / 2
-	bank1Off := bank0Off + bankCap
 	e := &UltraEngine{
 		cfg:          cfg,
 		rows:         cfg.Rows,

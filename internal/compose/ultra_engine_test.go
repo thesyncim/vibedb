@@ -310,3 +310,46 @@ func TestUltraComposeZeroAllocsWarm(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoverUltraEngineRejectsCorruptBankBounds(t *testing.T) {
+	cfg, cols := makeFormulaFixture(256)
+	disk := sim.NewDisk(1 << 20)
+	eng, err := NewUltraEngine(cfg, cols, disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var raw [ultraSuperSize]byte
+	if _, err := disk.ReadAt(raw[:], ultraSuperSlot1); err != nil {
+		t.Fatal(err)
+	}
+	sb, ok := decodeSuperblock(raw[:])
+	if !ok {
+		t.Fatal("expected valid gen 1 superblock")
+	}
+
+	// 1. Mismatched bankOff for bank 0.
+	badOff := sb
+	badOff.bankOff = eng.bank1Off
+	encodeSuperblock(&raw, badOff)
+	badDisk := sim.NewDisk(int(disk.Size()))
+	img := make([]byte, disk.Size())
+	_, _ = disk.ReadAt(img, 0)
+	badDisk.LoadDurable(img)
+	_, _ = badDisk.WriteAt(raw[:], ultraSuperSlot1)
+	_ = badDisk.Fsync()
+	if _, err := RecoverUltraEngine(cfg, badDisk); err != ErrNoValidSuperblock {
+		t.Fatalf("bad bankOff err=%v, want ErrNoValidSuperblock", err)
+	}
+
+	// 2. Oversized ipmLen exceeding bankCap.
+	badLen := sb
+	badLen.ipmLen = uint32(eng.bankCap + 512)
+	encodeSuperblock(&raw, badLen)
+	badDisk.LoadDurable(img)
+	_, _ = badDisk.WriteAt(raw[:], ultraSuperSlot1)
+	_ = badDisk.Fsync()
+	if _, err := RecoverUltraEngine(cfg, badDisk); err != ErrNoValidSuperblock {
+		t.Fatalf("oversized ipmLen err=%v, want ErrNoValidSuperblock", err)
+	}
+}

@@ -212,7 +212,7 @@ func widthMask(bitWidth uint8) uint64 {
 // bit-widths and row count, computing its initial Castagnoli CRC32C.
 func NewInPlaceLeaf(specs []ColumnSpec, rowCount int) (*InPlaceLeaf, error) {
 	initGF2Tables()
-	if len(specs) == 0 || len(specs) > math.MaxUint16 || rowCount < 0 {
+	if len(specs) == 0 || len(specs) > math.MaxUint16 || rowCount < 0 || uint64(rowCount) > math.MaxUint32 {
 		return nil, ErrInvalidSpec
 	}
 	dataOff64 := uint64(ipm1HeaderBytes) + uint64(len(specs))*uint64(ipm1ColDirBytes)
@@ -285,7 +285,7 @@ func OpenInPlaceLeaf(raw []byte) (*InPlaceLeaf, error) {
 	widenCount := binary.LittleEndian.Uint32(body[24:28])
 	reserved1 := binary.LittleEndian.Uint32(body[28:32])
 	if colCount == 0 || reserved0 != 0 || reserved1 != 0 ||
-		int(totalBytes) != bodyLen || bodyLen&7 != 0 {
+		uint64(totalBytes) != uint64(bodyLen) || bodyLen&7 != 0 {
 		return nil, ErrInvalidFormat
 	}
 	wantCRC := binary.LittleEndian.Uint32(raw[bodyLen:])
@@ -293,7 +293,7 @@ func OpenInPlaceLeaf(raw []byte) (*InPlaceLeaf, error) {
 		return nil, ErrCRCMismatch
 	}
 	expectDataOff := uint64(ipm1HeaderBytes) + uint64(colCount)*uint64(ipm1ColDirBytes)
-	if uint64(dataOff) != expectDataOff || dataOff&7 != 0 || int(dataOff) > bodyLen {
+	if uint64(dataOff) != expectDataOff || dataOff&7 != 0 || uint64(dataOff) > uint64(bodyLen) {
 		return nil, ErrInvalidFormat
 	}
 	if uint64(rowCountU) > uint64(math.MaxInt) {

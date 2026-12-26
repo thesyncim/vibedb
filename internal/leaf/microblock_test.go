@@ -1,7 +1,9 @@
 package leaf
 
 import (
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -137,6 +139,66 @@ func TestMBS1CodecFailClosed(t *testing.T) {
 	badBody[len(badBody)-6] ^= 0x01
 	if err := DecodeMBS1Into(&dec, badBody); !errors.Is(err, ErrBadBodyCRC) {
 		t.Fatalf("bad body crc err=%v, want ErrBadBodyCRC", err)
+	}
+}
+
+func TestMicroBlockLeafBoundsAndCorruptMetadata(t *testing.T) {
+	vals := make([]int64, 150)
+	for i := range vals {
+		vals[i] = int64(i)
+	}
+	// Short validMask must fail cleanly instead of panicking.
+	if _, err := BuildLeaf(vals, []uint64{^uint64(0)}); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("short validMask err=%v, want ErrCorrupt", err)
+	}
+
+	resignMBS1 := func(frame []byte) []byte {
+		cp := append([]byte(nil), frame...)
+		binary.LittleEndian.PutUint32(cp[16:20], crc32.Checksum(cp[0:16], mbsCRCTable))
+		end := len(cp) - mbsCRCSize
+		binary.LittleEndian.PutUint32(cp[end:], crc32.Checksum(cp[:end], mbsCRCTable))
+		return cp
+	}
+
+	lf, err := BuildLeaf(vals, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := EncodeMBS1Into(nil, lf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dec MicroBlockLeaf
+
+	// 1. Non-final micro-block with RowCount != 64 (keeping total rows equal).
+	badRC := append([]byte(nil), base...)
+	badRC[mbsHeaderSize+31] = 63
+	badRC[mbsHeaderSize+mbsMetaSize+31] = 64
+	badRC[mbsHeaderSize+2*mbsMetaSize+31] = 23
+	if err := DecodeMBS1Into(&dec, resignMBS1(badRC)); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("non-final RowCount err=%v, want ErrCorrupt", err)
+	}
+
+	// 2. Final partial block with ValidMask bit set >= RowCount.
+	badMask := append([]byte(nil), base...)
+	lastOff := mbsHeaderSize + 2*mbsMetaSize
+	binary.LittleEndian.PutUint64(badMask[lastOff+16:lastOff+24], uint64(1)<<63)
+	if err := DecodeMBS1Into(&dec, resignMBS1(badMask)); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("out-of-range ValidMask bit err=%v, want ErrCorrupt", err)
+	}
+
+	// 3. DataLen smaller than required for BitWidth.
+	badLen := append([]byte(nil), base...)
+	binary.LittleEndian.PutUint16(badLen[mbsHeaderSize+28:mbsHeaderSize+30], 1)
+	if err := DecodeMBS1Into(&dec, resignMBS1(badLen)); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("truncated DataLen err=%v, want ErrCorrupt", err)
+	}
+
+	// 4. BitWidth == 0 with Min != Max.
+	badConst := append([]byte(nil), base...)
+	badConst[mbsHeaderSize+30] = 0
+	if err := DecodeMBS1Into(&dec, resignMBS1(badConst)); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("BitWidth=0 with Min!=Max err=%v, want ErrCorrupt", err)
 	}
 }
 

@@ -378,3 +378,54 @@ func BenchmarkCompressedCacheHotHit(b *testing.B) {
 		}
 	}
 }
+
+func TestCompressedCacheConfigAndMaxUint64Ghost(t *testing.T) {
+	if _, err := NewCompressedCache(Config{
+		ResidentBytes: 1 << 20,
+		PageSize:      4096,
+		HotFraction:   math.NaN(),
+	}); err == nil {
+		t.Fatal("expected error for NaN HotFraction")
+	}
+	if _, err := NewCompressedCache(Config{
+		ResidentBytes: 1 << 20,
+		PageSize:      4096,
+		HotFraction:   math.Inf(1),
+	}); err == nil {
+		t.Fatal("expected error for Inf HotFraction")
+	}
+	if _, err := NewCompressedCache(Config{
+		ResidentBytes: 1 << 20,
+		PageSize:      4096,
+		Codec:         WarmCodec(99),
+	}); err == nil {
+		t.Fatal("expected error for invalid WarmCodec")
+	}
+
+	cache, err := NewCompressedCache(Config{
+		ResidentBytes: 1 << 20,
+		PageSize:      4096,
+		Codec:         CodecLZ4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cache.Stats().AllocatedBytes > 1<<20 {
+		t.Fatalf("allocated %d > budget %d", cache.Stats().AllocatedBytes, 1<<20)
+	}
+	// Consuming a real ghost entry must never cause math.MaxUint64 to look present.
+	cache.pushGhost(42)
+	if !cache.consumeGhost(42) {
+		t.Fatal("expected ghost hit for 42")
+	}
+	if cache.consumeGhost(math.MaxUint64) {
+		t.Fatal("unexpected ghost hit for math.MaxUint64 sentinel")
+	}
+	cache.pushGhost(math.MaxUint64)
+	if !cache.consumeGhost(math.MaxUint64) {
+		t.Fatal("expected real ghost hit for math.MaxUint64")
+	}
+	if cache.consumeGhost(math.MaxUint64) {
+		t.Fatal("expected second consume of math.MaxUint64 to miss")
+	}
+}

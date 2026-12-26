@@ -648,3 +648,63 @@ func TestParquetDictEncodeAliasing(t *testing.T) {
 		}
 	}
 }
+
+func TestParquetBoundsAndDuplicateDictFailClosed(t *testing.T) {
+	// 1. RLE bit-packed header with groups * 8 overflowing uint64 must return ErrCorrupt immediately.
+	var rleHdr [10]byte
+	// (0x2000000000000000 << 1) | 1 overflows uint64 to 1, and groups*8 wraps to 0.
+	n := binary.PutUvarint(rleHdr[:], (uint64(1)<<61)|1)
+	if _, err := rleDecodeHybridInto(nil, rleHdr[:n], 1, 8); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("RLE groups overflow err=%v, want ErrCorrupt", err)
+	}
+
+	// 2. Duplicate dictionary pages inside one column chunk must fail closed.
+	var tw thriftWriter
+	dictPayload := []byte{0x02, 0x00, 0x00, 0x00, 'o', 'k'}
+	dh := PageHeader{
+		Type:                 pageTypeDictionary,
+		UncompressedPageSize: int32(len(dictPayload)),
+		CompressedPageSize:   int32(len(dictPayload)),
+		NumValues:            1,
+		Encoding:             EncodingPlain,
+	}
+	tw.reset(nil)
+	tw.writePageHeader(&dh)
+	var chunk []byte
+	chunk = append(chunk, tw.buf...)
+	chunk = append(chunk, dictPayload...)
+	chunk = append(chunk, tw.buf...)
+	chunk = append(chunk, dictPayload...)
+	cs := ColumnSchema{Name: "s", Type: TypeByteArr, Codec: CodecUncompressed}
+	cc := ColumnChunkMeta{Type: TypeByteArr, Codec: CodecUncompressed}
+	var cb ColumnBatch
+	var sc ParquetScratch
+	if err := decodeColumnChunkInto(&cb, &cs, &cc, chunk, 1, &sc); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("duplicate dict page err=%v, want ErrCorrupt", err)
+	}
+
+	// 3. Negative dict count and out-of-range dict code must fail closed.
+	if err := decodeDictionaryPage(TypeInt32, nil, -1, &sc); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("negative dict count err=%v, want ErrCorrupt", err)
+	}
+	sc.dictI32 = []int32{7}
+	if err := applyDictCodes(&cb, TypeInt32, []uint32{5}, 1, 1, nil, &sc); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("out-of-range dict code err=%v, want ErrCorrupt", err)
+	}
+
+	// 4. RowGroup NumRows summing past FileMetaData.NumRows (including overflow) must fail closed.
+	meta := FileMetaData{
+		Version: 2,
+		Schema:  Schema{Columns: []ColumnSchema{{Name: "a", Type: TypeInt64}}},
+		NumRows: 10,
+		RowGroups: []RowGroupMeta{
+			{NumRows: math.MaxInt64 - 2, Columns: []ColumnChunkMeta{{Type: TypeInt64, Path: "a"}}},
+			{NumRows: 13, Columns: []ColumnChunkMeta{{Type: TypeInt64, Path: "a"}}},
+		},
+	}
+	tw.reset(nil)
+	tw.writeFileMetaData(&meta)
+	if _, err := readFileMetaData(tw.buf); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("row-group sumRows overflow err=%v, want ErrCorrupt", err)
+	}
+}

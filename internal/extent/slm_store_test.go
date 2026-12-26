@@ -1,7 +1,9 @@
 package extent
 
 import (
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -179,6 +181,54 @@ func TestSLM1Parity50kOpsZeroBloatAndFileTruncate(t *testing.T) {
 		if !ok || got != want {
 			t.Fatalf("post-shrink Get(%d): got (%d,%v) want (%d,true)", k, got, ok, want)
 		}
+	}
+}
+
+func TestSLM1OpenRejectsCorruptMetadata(t *testing.T) {
+	store, err := NewSlottedExtentStore(SLMConfig{ExtentSlots: 16, InitialCapacity: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 32 {
+		if err := store.Put(uint64(i*5+1), uint64(i*10)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := store.SerializeInto(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resign := func(img []byte) []byte {
+		cp := append([]byte(nil), img...)
+		metaEnd := slmHeaderBytes + 2*slmExtMetaBytes
+		bffLen := int(binary.LittleEndian.Uint32(cp[20:24]))
+		lciLen := int(binary.LittleEndian.Uint32(cp[24:28]))
+		hdrEnd := metaEnd + bffLen + lciLen
+		binary.LittleEndian.PutUint32(cp[36:40], 0)
+		hdrCRC := crc32.Checksum(cp[:hdrEnd], slmCRCTable)
+		binary.LittleEndian.PutUint32(cp[36:40], hdrCRC)
+		bodyEnd := len(cp) - slmCRCLen
+		binary.LittleEndian.PutUint32(cp[bodyEnd:], crc32.Checksum(cp[:bodyEnd], slmCRCTable))
+		return cp
+	}
+
+	// Inverted minKey > maxKey on extent 0.
+	badMinMax := append([]byte(nil), raw...)
+	binary.LittleEndian.PutUint64(badMinMax[slmHeaderBytes+8:slmHeaderBytes+16], 999999)
+	if _, err := OpenSLM1(resign(badMinMax)); !errors.Is(err, ErrSLMCorrupt) {
+		t.Fatalf("minK>maxK err=%v, want ErrSLMCorrupt", err)
+	}
+
+	// Non-monotonic fences on sealed extent 1 (minKey <= ext0.maxKey).
+	badFence := append([]byte(nil), raw...)
+	m1 := slmHeaderBytes + slmExtMetaBytes
+	binary.LittleEndian.PutUint64(badFence[m1+8:m1+16], 1)
+	if _, err := OpenSLM1(resign(badFence)); !errors.Is(err, ErrSLMCorrupt) {
+		t.Fatalf("non-monotonic fence err=%v, want ErrSLMCorrupt", err)
 	}
 }
 

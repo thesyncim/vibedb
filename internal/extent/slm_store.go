@@ -510,6 +510,9 @@ func (s *SlottedExtentStore) Seal() error {
 	s.cdf = cdf
 
 	// Build BFF1 8-bit Binary Fuse filter over all live keys.
+	// Fail closed if BuildInto errors so a partial filter is never queried.
+	s.filterOK = false
+	s.sealed = false
 	if err := s.filter.BuildInto(s.keyScratch, &s.filterScr); err != nil {
 		return err
 	}
@@ -599,12 +602,13 @@ func OpenArchive(raw []byte) (*SlottedExtentStore, error) {
 	}
 	vbw := body[5]
 	extSlots := int(binary.LittleEndian.Uint16(body[6:8]))
-	rowCount := int(binary.LittleEndian.Uint32(body[8:12]))
-	ctrLen := int(binary.LittleEndian.Uint32(body[12:16]))
+	rowCountU := binary.LittleEndian.Uint32(body[8:12])
+	ctrLenU := binary.LittleEndian.Uint32(body[12:16])
 	if binary.LittleEndian.Uint64(body[16:24]) != 0 ||
-		slmArchiveHdrLen+ctrLen != bodyLen {
+		uint64(slmArchiveHdrLen)+uint64(ctrLenU) != uint64(bodyLen) {
 		return nil, ErrSLMCorrupt
 	}
+	rowCount := int(rowCountU)
 	frame, err := codec.OpenTree(body[slmArchiveHdrLen:])
 	if err != nil || frame.ColCount() != 2 || frame.RowCount() != rowCount {
 		return nil, ErrSLMCorrupt
@@ -714,26 +718,33 @@ func OpenSLM1(raw []byte) (*SlottedExtentStore, error) {
 	}
 	vbw := body[5]
 	extSlots := int(binary.LittleEndian.Uint16(body[6:8]))
-	liveRows := int(binary.LittleEndian.Uint32(body[8:12]))
-	extCount := int(binary.LittleEndian.Uint32(body[12:16]))
+	liveRowsU := uint64(binary.LittleEndian.Uint32(body[8:12]))
+	extCountU := uint64(binary.LittleEndian.Uint32(body[12:16]))
 	flags := binary.LittleEndian.Uint32(body[16:20])
-	bffLen := int(binary.LittleEndian.Uint32(body[20:24]))
-	lciLen := int(binary.LittleEndian.Uint32(body[24:28]))
-	extTotal := int(binary.LittleEndian.Uint32(body[28:32]))
+	bffLenU := uint64(binary.LittleEndian.Uint32(body[20:24]))
+	lciLenU := uint64(binary.LittleEndian.Uint32(body[24:28]))
+	extTotalU := uint64(binary.LittleEndian.Uint32(body[28:32]))
 	if binary.LittleEndian.Uint32(body[32:36]) != 0 || extSlots < 4 || vbw == 0 || vbw > 64 {
 		return nil, ErrSLMCorrupt
 	}
-	metaEnd := slmHeaderBytes + extCount*slmExtMetaBytes
-	hdrEnd := metaEnd + bffLen + lciLen
-	if metaEnd > bodyLen || hdrEnd > bodyLen || hdrEnd+extTotal != bodyLen {
+	metaEndU := uint64(slmHeaderBytes) + extCountU*uint64(slmExtMetaBytes)
+	hdrEndU := metaEndU + bffLenU + lciLenU
+	if metaEndU > uint64(bodyLen) || hdrEndU > uint64(bodyLen) || hdrEndU+extTotalU != uint64(bodyLen) {
 		return nil, ErrSLMCorrupt
 	}
+	liveRows := int(liveRowsU)
+	extCount := int(extCountU)
+	bffLen := int(bffLenU)
+	lciLen := int(lciLenU)
+	metaEnd := int(metaEndU)
+	hdrEnd := int(hdrEndU)
 	// Verify inner header/directory/filter/CDF CRC32C with field [36:40] zeroed.
 	wantHdr := binary.LittleEndian.Uint32(body[36:40])
-	hdrCopy := make([]byte, hdrEnd)
-	copy(hdrCopy, body[:hdrEnd])
-	binary.LittleEndian.PutUint32(hdrCopy[36:40], 0)
-	if crc32.Checksum(hdrCopy, slmCRCTable) != wantHdr {
+	var zero4 [4]byte
+	gotHdr := crc32.Update(0, slmCRCTable, body[:36])
+	gotHdr = crc32.Update(gotHdr, slmCRCTable, zero4[:])
+	gotHdr = crc32.Update(gotHdr, slmCRCTable, body[40:hdrEnd])
+	if gotHdr != wantHdr {
 		return nil, ErrSLMCorrupt
 	}
 
@@ -769,12 +780,16 @@ func OpenSLM1(raw []byte) (*SlottedExtentStore, error) {
 	for i := range extCount {
 		mOff := slmHeaderBytes + i*slmExtMetaBytes
 		cnt := int(binary.LittleEndian.Uint32(body[mOff : mOff+4]))
-		eLen := int(binary.LittleEndian.Uint32(body[mOff+4 : mOff+8]))
+		eLenU := uint64(binary.LittleEndian.Uint32(body[mOff+4 : mOff+8]))
 		minK := binary.LittleEndian.Uint64(body[mOff+8 : mOff+16])
 		maxK := binary.LittleEndian.Uint64(body[mOff+16 : mOff+24])
-		if extPos+eLen > bodyLen || cnt <= 0 || cnt > extSlots {
+		if uint64(extPos)+eLenU > uint64(bodyLen) || cnt <= 0 || cnt > extSlots || minK > maxK {
 			return nil, ErrSLMCorrupt
 		}
+		if s.sealed && i > 0 && minK <= s.extents[i-1].maxKey {
+			return nil, ErrSLMCorrupt
+		}
+		eLen := int(eLenU)
 		if i < extCount-1 && cnt != extSlots {
 			return nil, ErrSLMCorrupt
 		}
@@ -803,7 +818,7 @@ func OpenSLM1(raw []byte) (*SlottedExtentStore, error) {
 		extPos += eLen
 		total += cnt
 	}
-	if extPos != bodyLen || total != liveRows {
+	if extPos != bodyLen || total != liveRows || s.dirLen != total {
 		return nil, ErrSLMCorrupt
 	}
 	s.liveRows = total
