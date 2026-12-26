@@ -8,8 +8,9 @@ import (
 	"io/fs"
 	"os"
 	"slices"
-	"strings"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 const (
@@ -93,23 +94,22 @@ func (m *Manager) StageCandidate(in GenerationManifest) (*StagedCandidate, error
 	}
 	cand.ManifestSHA256 = computedSHA
 
-	liveByPath, liveByFold := m.snapshotLiveArtifacts()
+	liveIdx := m.snapshotLiveArtifacts()
 	var newlyDurable []string
-	seen := make(map[string]struct{})
+	var seen bytemap.Set
 	for _, ref := range cand.allFileRefs() {
-		existing, live := liveByPath[ref.path]
+		existing, live := liveIdx.lookupPath(ref.path)
 		if live && (existing.sizeBytes != ref.sizeBytes || existing.sha256 != ref.sha256) {
 			return nil, fmt.Errorf("%w: path %q already pinned by generation %d with different size or sha256",
 				ErrImmutableArtifactConflict, ref.path, existing.gen)
 		}
-		if exact, ok := liveByFold[strings.ToLower(ref.path)]; ok && exact != ref.path {
+		if folded, ok := liveIdx.lookupFold(ref.path); ok && folded.path != ref.path {
 			return nil, fmt.Errorf("%w: path %q collides case-insensitively with live path %q",
-				ErrInvalidManifest, ref.path, exact)
+				ErrInvalidManifest, ref.path, folded.path)
 		}
-		if _, done := seen[ref.path]; done {
+		if !seen.AddString(ref.path) {
 			continue
 		}
-		seen[ref.path] = struct{}{}
 		if _, err := verifyFileRefInRoot(m.root, m.dirFile, ref, !live); err != nil {
 			return nil, err
 		}
@@ -330,7 +330,7 @@ func (m *Manager) removeStagedDir(id string) error {
 type stagingScan struct {
 	// rootPaths are artifact paths referenced by candidates younger than the
 	// grace period; rootInfos are their file identities when present.
-	rootPaths map[string]struct{}
+	rootPaths bytemap.Set
 	rootInfos []os.FileInfo
 	// expiredIDs are candidates past the grace period; expiredPaths are the
 	// artifact paths they referenced (reclaimable when nothing else roots them).
@@ -342,7 +342,7 @@ type stagingScan struct {
 // that is still inside the grace period but cannot be read fails the scan so
 // garbage collection never deletes artifacts it cannot prove unreferenced.
 func (m *Manager) scanStaging(now time.Time) (stagingScan, error) {
-	scan := stagingScan{rootPaths: make(map[string]struct{})}
+	var scan stagingScan
 	ids, err := m.stagedIDs()
 	if err != nil {
 		return scan, err
@@ -375,10 +375,9 @@ func (m *Manager) scanStaging(now time.Time) (stagingScan, error) {
 			scan.expiredIDs = append(scan.expiredIDs, id)
 		case young:
 			for _, ref := range cand.Manifest.allFileRefs() {
-				if _, seen := scan.rootPaths[ref.path]; seen {
+				if !scan.rootPaths.AddString(ref.path) {
 					continue
 				}
-				scan.rootPaths[ref.path] = struct{}{}
 				if fi, err := m.root.Lstat(ref.path); err == nil {
 					scan.rootInfos = append(scan.rootInfos, fi)
 				}

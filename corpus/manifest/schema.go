@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 const (
@@ -271,32 +273,40 @@ func (m *GenerationManifest) validateBody() error {
 		return fmt.Errorf("base artifact: %w", err)
 	}
 
-	seenDeltaIDs := make(map[string]struct{}, len(m.Deltas))
-	lastSeqBySource := make(map[string]uint64, len(m.Deltas))
+	const (
+		seenDeltaBit uint8 = 1 << iota
+		seenSidecarBit
+	)
+	var seenNames bytemap.Table[uint8]
+	var lastSeqBySource bytemap.Table[uint64]
+	if n := max(len(m.Deltas), len(m.Sidecars)); n > 0 {
+		seenNames.Reserve(n)
+	}
 	for i, d := range m.Deltas {
 		if err := d.Validate(); err != nil {
 			return fmt.Errorf("delta[%d]: %w", i, err)
 		}
-		if _, dup := seenDeltaIDs[d.ID]; dup {
+		if flags, _ := seenNames.GetString(d.ID); flags&seenDeltaBit != 0 {
 			return fmt.Errorf("%w: duplicate delta id %q", ErrInvalidManifest, d.ID)
+		} else {
+			seenNames.PutString(d.ID, flags|seenDeltaBit)
 		}
-		seenDeltaIDs[d.ID] = struct{}{}
-		if prevTo, seen := lastSeqBySource[d.SourceTag]; seen && d.SeqFrom <= prevTo {
+		if prevTo, seen := lastSeqBySource.GetString(d.SourceTag); seen && d.SeqFrom <= prevTo {
 			return fmt.Errorf("%w: source %q delta %q seq_from %d <= previous seq_to %d",
 				ErrInvalidDeltaOrder, d.SourceTag, d.ID, d.SeqFrom, prevTo)
 		}
-		lastSeqBySource[d.SourceTag] = d.SeqTo
+		lastSeqBySource.PutString(d.SourceTag, d.SeqTo)
 	}
 
-	seenSidecars := make(map[string]struct{}, len(m.Sidecars))
 	for i, sc := range m.Sidecars {
 		if err := sc.Validate(); err != nil {
 			return fmt.Errorf("sidecar[%d]: %w", i, err)
 		}
-		if _, dup := seenSidecars[sc.Name]; dup {
+		if flags, _ := seenNames.GetString(sc.Name); flags&seenSidecarBit != 0 {
 			return fmt.Errorf("%w: duplicate sidecar name %q", ErrInvalidManifest, sc.Name)
+		} else {
+			seenNames.PutString(sc.Name, flags|seenSidecarBit)
 		}
-		seenSidecars[sc.Name] = struct{}{}
 	}
 
 	if m.ShadowBitmap != nil {
@@ -306,24 +316,55 @@ func (m *GenerationManifest) validateBody() error {
 	}
 
 	// Enforce internal path consistency and reject case-folding collisions within the manifest.
+	// A single table stores exact paths (tagged with pathExactBit) and folded
+	// aliases (without pathExactBit) so lowercase ASCII paths do one lookup and
+	// one insert.
+	const pathExactBit uint32 = 1 << 31
 	refs := m.allFileRefs()
-	byPath := make(map[string]fileRef, len(refs))
-	byFold := make(map[string]string, len(refs))
-	for _, r := range refs {
-		if prev, ok := byPath[r.path]; ok {
-			if prev.sizeBytes != r.sizeBytes || prev.sha256 != r.sha256 {
-				return fmt.Errorf("%w: conflicting refs for path %q within generation %d",
-					ErrImmutableArtifactConflict, r.path, m.Gen)
+	var pathTable bytemap.Table[uint32]
+	if len(refs) > 0 {
+		pathTable.Reserve(len(refs))
+	}
+	var foldBuf [128]byte
+	for i, r := range refs {
+		if prevVal, ok := pathTable.GetString(r.path); ok {
+			prev := refs[prevVal&^pathExactBit]
+			if prevVal&pathExactBit != 0 {
+				if prev.sizeBytes != r.sizeBytes || prev.sha256 != r.sha256 {
+					return fmt.Errorf("%w: conflicting refs for path %q within generation %d",
+						ErrImmutableArtifactConflict, r.path, m.Gen)
+				}
+			} else if prev.path != r.path {
+				return fmt.Errorf("%w: case-folding path collision between %q and %q",
+					ErrInvalidManifest, prev.path, r.path)
 			}
 		} else {
-			byPath[r.path] = r
+			pathTable.PutString(r.path, uint32(i)|pathExactBit)
 		}
-		folded := strings.ToLower(r.path)
-		if prevPath, ok := byFold[folded]; ok && prevPath != r.path {
-			return fmt.Errorf("%w: case-folding path collision between %q and %q",
-				ErrInvalidManifest, prevPath, r.path)
+		foldedBytes, foldedStr := foldPathKey(foldBuf[:], r.path)
+		if foldedStr == r.path {
+			continue
 		}
-		byFold[folded] = r.path
+		var prevVal uint32
+		var ok bool
+		if foldedStr != "" {
+			prevVal, ok = pathTable.GetString(foldedStr)
+		} else {
+			prevVal, ok = pathTable.Get(foldedBytes)
+		}
+		if ok {
+			prev := refs[prevVal&^pathExactBit]
+			if prev.path != r.path {
+				return fmt.Errorf("%w: case-folding path collision between %q and %q",
+					ErrInvalidManifest, prev.path, r.path)
+			}
+			continue
+		}
+		if foldedStr != "" {
+			pathTable.PutString(foldedStr, uint32(i))
+		} else {
+			pathTable.Put(foldedBytes, uint32(i))
+		}
 	}
 
 	if err := m.LexStats.Validate(); err != nil {
@@ -506,38 +547,122 @@ func ParseManifestJSON(data []byte) (*GenerationManifest, error) {
 
 // Strict exact-case field allowlists for manifest JSON objects. Go's stdlib
 // encoding/json matches struct fields case-insensitively and overwrites
-// duplicate keys; this token pass enforces exact canonical keys and uniqueness.
-var (
-	topManifestFields = map[string]string{
-		"schema_version":    "scalar",
-		"gen":               "scalar",
-		"published_at_unix": "scalar",
-		"base":              "artifact",
-		"deltas":            "deltas",
-		"sidecars":          "sidecars",
-		"shadow_bitmap":     "artifact_opt",
-		"lexstats":          "lexstats",
-		"freshness":         "freshness",
-		"rollback":          "rollback_opt",
-		"manifest_sha256":   "scalar",
-	}
-	artifactFields = map[string]struct{}{
-		"id": {}, "path": {}, "sha256": {}, "size_bytes": {},
-	}
-	deltaFields = map[string]struct{}{
-		"id": {}, "path": {}, "sha256": {}, "size_bytes": {},
-		"source_tag": {}, "seq_from": {}, "seq_to": {},
-	}
-	sidecarFields = map[string]struct{}{
-		"name": {}, "path": {}, "sha256": {}, "size_bytes": {}, "schema_tag": {},
-	}
-	lexStatsFields = map[string]struct{}{
-		"doc_count": {}, "total_tokens": {}, "avg_doc_len": {}, "vocab_size": {},
-	}
-	rollbackFields = map[string]struct{}{
-		"rollback_of": {}, "target_manifest_sha256": {},
-	}
+// duplicate keys; this token pass enforces exact canonical keys and uniqueness
+// using register bitmasks and zero map allocations.
+type strictObjectKind uint8
+
+const (
+	strictObjArtifact strictObjectKind = iota
+	strictObjDelta
+	strictObjSidecar
+	strictObjLexStats
+	strictObjRollback
 )
+
+const (
+	strictFieldScalar uint8 = iota + 1
+	strictFieldArtifact
+	strictFieldArtifactOpt
+	strictFieldLexStats
+	strictFieldDeltas
+	strictFieldSidecars
+	strictFieldFreshness
+	strictFieldRollbackOpt
+)
+
+func topManifestFieldSpec(key string) (kind uint8, bit uint16, allowed bool) {
+	switch key {
+	case "schema_version":
+		return strictFieldScalar, 1 << 0, true
+	case "gen":
+		return strictFieldScalar, 1 << 1, true
+	case "published_at_unix":
+		return strictFieldScalar, 1 << 2, true
+	case "base":
+		return strictFieldArtifact, 1 << 3, true
+	case "deltas":
+		return strictFieldDeltas, 1 << 4, true
+	case "sidecars":
+		return strictFieldSidecars, 1 << 5, true
+	case "shadow_bitmap":
+		return strictFieldArtifactOpt, 1 << 6, true
+	case "lexstats":
+		return strictFieldLexStats, 1 << 7, true
+	case "freshness":
+		return strictFieldFreshness, 1 << 8, true
+	case "rollback":
+		return strictFieldRollbackOpt, 1 << 9, true
+	case "manifest_sha256":
+		return strictFieldScalar, 1 << 10, true
+	default:
+		return 0, 0, false
+	}
+}
+
+func strictObjectFieldBit(kind strictObjectKind, key string) (uint8, bool) {
+	switch kind {
+	case strictObjArtifact:
+		switch key {
+		case "id":
+			return 1 << 0, true
+		case "path":
+			return 1 << 1, true
+		case "sha256":
+			return 1 << 2, true
+		case "size_bytes":
+			return 1 << 3, true
+		}
+	case strictObjDelta:
+		switch key {
+		case "id":
+			return 1 << 0, true
+		case "path":
+			return 1 << 1, true
+		case "sha256":
+			return 1 << 2, true
+		case "size_bytes":
+			return 1 << 3, true
+		case "source_tag":
+			return 1 << 4, true
+		case "seq_from":
+			return 1 << 5, true
+		case "seq_to":
+			return 1 << 6, true
+		}
+	case strictObjSidecar:
+		switch key {
+		case "name":
+			return 1 << 0, true
+		case "path":
+			return 1 << 1, true
+		case "sha256":
+			return 1 << 2, true
+		case "size_bytes":
+			return 1 << 3, true
+		case "schema_tag":
+			return 1 << 4, true
+		}
+	case strictObjLexStats:
+		switch key {
+		case "doc_count":
+			return 1 << 0, true
+		case "total_tokens":
+			return 1 << 1, true
+		case "avg_doc_len":
+			return 1 << 2, true
+		case "vocab_size":
+			return 1 << 3, true
+		}
+	case strictObjRollback:
+		switch key {
+		case "rollback_of":
+			return 1 << 0, true
+		case "target_manifest_sha256":
+			return 1 << 1, true
+		}
+	}
+	return 0, false
+}
 
 func validateStrictManifestJSON(data []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -549,7 +674,7 @@ func validateStrictManifestJSON(data []byte) error {
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
 		return fmt.Errorf("%w: manifest json must be an object", ErrCorruptManifest)
 	}
-	seen := make(map[string]struct{}, len(topManifestFields))
+	var seen uint16
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -559,46 +684,46 @@ func validateStrictManifestJSON(data []byte) error {
 		if !ok {
 			return fmt.Errorf("%w: non-string json key", ErrCorruptManifest)
 		}
-		kind, allowed := topManifestFields[key]
+		kind, bit, allowed := topManifestFieldSpec(key)
 		if !allowed {
 			return fmt.Errorf("%w: unknown or non-canonical manifest field %q", ErrCorruptManifest, key)
 		}
-		if _, dup := seen[key]; dup {
+		if seen&bit != 0 {
 			return fmt.Errorf("%w: duplicate manifest field %q", ErrCorruptManifest, key)
 		}
-		seen[key] = struct{}{}
+		seen |= bit
 
 		switch kind {
-		case "scalar":
+		case strictFieldScalar:
 			if err := skipScalarToken(dec, key); err != nil {
 				return err
 			}
-		case "artifact":
-			if err := validateStrictObject(dec, key, artifactFields, false); err != nil {
+		case strictFieldArtifact:
+			if err := validateStrictObject(dec, key, strictObjArtifact, false); err != nil {
 				return err
 			}
-		case "artifact_opt":
-			if err := validateStrictObject(dec, key, artifactFields, true); err != nil {
+		case strictFieldArtifactOpt:
+			if err := validateStrictObject(dec, key, strictObjArtifact, true); err != nil {
 				return err
 			}
-		case "lexstats":
-			if err := validateStrictObject(dec, key, lexStatsFields, false); err != nil {
+		case strictFieldLexStats:
+			if err := validateStrictObject(dec, key, strictObjLexStats, false); err != nil {
 				return err
 			}
-		case "deltas":
-			if err := validateStrictObjectArray(dec, key, deltaFields); err != nil {
+		case strictFieldDeltas:
+			if err := validateStrictObjectArray(dec, key, strictObjDelta); err != nil {
 				return err
 			}
-		case "sidecars":
-			if err := validateStrictObjectArray(dec, key, sidecarFields); err != nil {
+		case strictFieldSidecars:
+			if err := validateStrictObjectArray(dec, key, strictObjSidecar); err != nil {
 				return err
 			}
-		case "freshness":
+		case strictFieldFreshness:
 			if err := validateStrictMapObject(dec, key); err != nil {
 				return err
 			}
-		case "rollback_opt":
-			if err := validateStrictObject(dec, key, rollbackFields, true); err != nil {
+		case strictFieldRollbackOpt:
+			if err := validateStrictObject(dec, key, strictObjRollback, true); err != nil {
 				return err
 			}
 		}
@@ -625,7 +750,7 @@ func skipScalarToken(dec *json.Decoder, field string) error {
 	return nil
 }
 
-func validateStrictObject(dec *json.Decoder, field string, allow map[string]struct{}, allowNull bool) error {
+func validateStrictObject(dec *json.Decoder, field string, kind strictObjectKind, allowNull bool) error {
 	tok, err := dec.Token()
 	if err != nil {
 		return fmt.Errorf("%w: read %s: %w", ErrCorruptManifest, field, err)
@@ -636,7 +761,7 @@ func validateStrictObject(dec *json.Decoder, field string, allow map[string]stru
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
 		return fmt.Errorf("%w: field %q must be an object", ErrCorruptManifest, field)
 	}
-	seen := make(map[string]struct{}, len(allow))
+	var seen uint8
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -646,13 +771,14 @@ func validateStrictObject(dec *json.Decoder, field string, allow map[string]stru
 		if !ok {
 			return fmt.Errorf("%w: non-string key in %s", ErrCorruptManifest, field)
 		}
-		if _, allowed := allow[key]; !allowed {
+		bit, allowed := strictObjectFieldBit(kind, key)
+		if !allowed {
 			return fmt.Errorf("%w: unknown or non-canonical field %s.%s", ErrCorruptManifest, field, key)
 		}
-		if _, dup := seen[key]; dup {
+		if seen&bit != 0 {
 			return fmt.Errorf("%w: duplicate field %s.%s", ErrCorruptManifest, field, key)
 		}
-		seen[key] = struct{}{}
+		seen |= bit
 		if err := skipScalarToken(dec, field+"."+key); err != nil {
 			return err
 		}
@@ -663,7 +789,7 @@ func validateStrictObject(dec *json.Decoder, field string, allow map[string]stru
 	return nil
 }
 
-func validateStrictObjectArray(dec *json.Decoder, field string, allow map[string]struct{}) error {
+func validateStrictObjectArray(dec *json.Decoder, field string, kind strictObjectKind) error {
 	tok, err := dec.Token()
 	if err != nil {
 		return fmt.Errorf("%w: read %s: %w", ErrCorruptManifest, field, err)
@@ -675,7 +801,7 @@ func validateStrictObjectArray(dec *json.Decoder, field string, allow map[string
 		return fmt.Errorf("%w: field %q must be an array", ErrCorruptManifest, field)
 	}
 	for dec.More() {
-		if err := validateStrictObject(dec, field+"[]", allow, false); err != nil {
+		if err := validateStrictObject(dec, field+"[]", kind, false); err != nil {
 			return err
 		}
 	}
@@ -696,7 +822,7 @@ func validateStrictMapObject(dec *json.Decoder, field string) error {
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
 		return fmt.Errorf("%w: field %q must be an object", ErrCorruptManifest, field)
 	}
-	seen := make(map[string]struct{})
+	var seen bytemap.Set
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -706,10 +832,9 @@ func validateStrictMapObject(dec *json.Decoder, field string) error {
 		if !ok {
 			return fmt.Errorf("%w: non-string key in %s", ErrCorruptManifest, field)
 		}
-		if _, dup := seen[key]; dup {
+		if !seen.AddString(key) {
 			return fmt.Errorf("%w: duplicate key %q in %s", ErrCorruptManifest, key, field)
 		}
-		seen[key] = struct{}{}
 		if err := skipScalarToken(dec, field+"."+key); err != nil {
 			return err
 		}
@@ -866,6 +991,32 @@ func toLowerASCIIByte(c byte) byte {
 		return c | 0x20
 	}
 	return c
+}
+
+// foldPathKey lowercases s for case-folding collision checks without allocating
+// when s is ASCII and fits in buf. When foldedStr is non-empty, callers should
+// use foldedStr; otherwise they should use foldedBytes.
+func foldPathKey(buf []byte, s string) (foldedBytes []byte, foldedStr string) {
+	hasUpper := false
+	for i := range len(s) {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return nil, strings.ToLower(s)
+		}
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+		}
+	}
+	if !hasUpper {
+		return nil, s
+	}
+	if len(s) <= len(buf) {
+		for i := range len(s) {
+			buf[i] = toLowerASCIIByte(s[i])
+		}
+		return buf[:len(s)], ""
+	}
+	return nil, strings.ToLower(s)
 }
 
 func eqFoldASCII(a, b string) bool {

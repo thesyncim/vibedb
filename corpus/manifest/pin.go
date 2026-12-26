@@ -5,6 +5,8 @@ import (
 	"math"
 	"os"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 const (
@@ -12,36 +14,111 @@ const (
 	maxActivePins  int64 = (int64(1) << 62) - 1
 )
 
+type pathInfoSet struct {
+	idx   bytemap.Table[uint32]
+	infos []os.FileInfo
+}
+
+func (p *pathInfoSet) reserve(n int) {
+	if p == nil || n <= 0 {
+		return
+	}
+	p.idx.Reserve(n)
+	if cap(p.infos) < n {
+		p.infos = make([]os.FileInfo, len(p.infos), n)
+	}
+}
+
+func (p *pathInfoSet) set(relPath string, fi os.FileInfo) {
+	if p == nil {
+		return
+	}
+	if i, ok := p.idx.GetString(relPath); ok {
+		p.infos[i] = fi
+		return
+	}
+	p.idx.PutString(relPath, uint32(len(p.infos)))
+	p.infos = append(p.infos, fi)
+}
+
+func (p *pathInfoSet) get(relPath string) (os.FileInfo, bool) {
+	if p == nil {
+		return nil, false
+	}
+	i, ok := p.idx.GetString(relPath)
+	if !ok {
+		return nil, false
+	}
+	return p.infos[i], true
+}
+
 type genSlot struct {
 	refs      atomic.Int64 // >= 0 active pins; reapedRefState once reclaimed by GC
 	manifest  *GenerationManifest
 	paths     []string
-	pathSet   map[string]struct{}
-	pathInfos map[string]os.FileInfo
+	pathSet   bytemap.Table[uint32] // relPath -> index into pathInfos
+	pathInfos []os.FileInfo         // parallel to paths
 }
 
-func newGenSlot(m *GenerationManifest, infos map[string]os.FileInfo) *genSlot {
+func (s *genSlot) pathInfo(relPath string) (os.FileInfo, bool) {
+	if s == nil {
+		return nil, false
+	}
+	i, ok := s.pathSet.GetString(relPath)
+	if !ok || int(i) >= len(s.pathInfos) {
+		return nil, false
+	}
+	return s.pathInfos[i], true
+}
+
+func newGenSlot(m *GenerationManifest, infos *pathInfoSet) *genSlot {
 	cp := m.Clone()
 	refs := cp.allFileRefs()
 	paths := make([]string, 0, len(refs))
-	pathSet := make(map[string]struct{}, len(refs))
-	pathInfos := make(map[string]os.FileInfo, len(refs))
+	pathInfos := make([]os.FileInfo, 0, len(refs))
+	var pathSet bytemap.Table[uint32]
+	if len(refs) > 0 {
+		pathSet.Reserve(len(refs))
+	}
 	for _, r := range refs {
-		if _, exists := pathSet[r.path]; !exists {
-			pathSet[r.path] = struct{}{}
-			paths = append(paths, r.path)
-			if infos != nil {
-				if fi, ok := infos[r.path]; ok {
-					pathInfos[r.path] = fi
-				}
-			}
+		if pathSet.HasString(r.path) {
+			continue
 		}
+		pathSet.PutString(r.path, uint32(len(paths)))
+		paths = append(paths, r.path)
+		var fi os.FileInfo
+		if infos != nil {
+			fi, _ = infos.get(r.path)
+		}
+		pathInfos = append(pathInfos, fi)
 	}
 	return &genSlot{
 		manifest:  cp,
 		paths:     paths,
 		pathSet:   pathSet,
 		pathInfos: pathInfos,
+	}
+}
+
+// newGenSlotFrom clones a reaped slot back into a fresh live slot (refs == 0)
+// without rebuilding its path index from a map.
+func newGenSlotFrom(src *genSlot) *genSlot {
+	var pathSet bytemap.Table[uint32]
+	if len(src.paths) > 0 {
+		pathSet.Reserve(len(src.paths))
+		for i, p := range src.paths {
+			pathSet.PutString(p, uint32(i))
+		}
+	}
+	infos := make([]os.FileInfo, len(src.pathInfos))
+	copy(infos, src.pathInfos)
+	paths := make([]string, len(src.paths))
+	copy(paths, src.paths)
+	return &genSlot{
+		manifest:  src.manifest.Clone(),
+		paths:     paths,
+		pathSet:   pathSet,
+		pathInfos: infos,
 	}
 }
 
@@ -216,7 +293,7 @@ func (p *PinnedGeneration) OpenArtifact(relPath string) (*os.File, error) {
 	if err := ValidateRelativePath(relPath); err != nil {
 		return nil, err
 	}
-	if _, pinned := p.slot.pathSet[relPath]; !pinned {
+	if !p.slot.pathSet.HasString(relPath) {
 		return nil, fmt.Errorf("%w: %q is not referenced by generation %d",
 			ErrMissingArtifact, relPath, p.slot.manifest.Gen)
 	}
