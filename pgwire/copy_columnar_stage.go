@@ -449,29 +449,36 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 	var wordPos int
 	i := 0
 
-	for consumed < n {
-		if s.opts.Header && !s.headerSkipped {
-			nl := swarFindTextNewline(buf[consumed:])
-			if nl < 0 {
-				break
-			}
-			line := buf[consumed : consumed+nl]
-			if len(line) > 0 && line[len(line)-1] == '\r' {
-				line = line[:len(line)-1]
-			}
-			s.lineNum++
-			if len(line) == 2 && line[0] == '\\' && line[1] == '.' {
-				s.eofSeen = true
-				s.pending = s.pending[:0]
-				return nil
-			}
-			s.headerSkipped = true
-			consumed += nl + 1
-			i = consumed
-			wordMask = 0
-			continue
+	arenaSafe := true
+	for c := range slabs {
+		if slabs[c].Kind == CopyStageBytes && uint64(len(slabs[c].Data))+uint64(n) > math.MaxUint32 {
+			arenaSafe = false
+			break
 		}
-		if n-consumed >= 2 && buf[consumed] == '\\' && buf[consumed+1] == '.' {
+	}
+
+	if s.opts.Header && !s.headerSkipped {
+		nl := swarFindTextNewline(buf[consumed:])
+		if nl < 0 {
+			goto doneText
+		}
+		line := buf[consumed : consumed+nl]
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		s.lineNum++
+		if len(line) == 2 && line[0] == '\\' && line[1] == '.' {
+			s.eofSeen = true
+			s.pending = s.pending[:0]
+			return nil
+		}
+		s.headerSkipped = true
+		consumed += nl + 1
+		i = consumed
+	}
+
+	for consumed < n {
+		if buf[consumed] == '\\' && n-consumed >= 2 && buf[consumed+1] == '.' {
 			if n-consumed == 2 || (n-consumed == 3 && buf[consumed+2] == '\r') {
 				break
 			}
@@ -597,7 +604,7 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 				} else {
 					switch slab.Kind {
 					case CopyStageInt64:
-						v, ok := parseInt64Fast(raw)
+						v, ok := parseInt64SWAR(raw)
 						if !ok {
 							s.pending = s.pending[:0]
 							return copyTextParseErr(copyTextErrIntSyntax, s.lineNum)
@@ -632,7 +639,7 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 							slab.Bools[row] = b
 						}
 					default:
-						if uint64(len(slab.Data))+uint64(len(raw)) > math.MaxUint32 {
+						if !arenaSafe && uint64(len(slab.Data))+uint64(len(raw)) > math.MaxUint32 {
 							s.pending = s.pending[:0]
 							return copyTextParseErr(copyTextErrArenaOverflow, s.lineNum)
 						}
@@ -671,6 +678,7 @@ func (s *CopyColumnarStage) feedTextFast(chunk []byte, onBatch func(cols []CopyC
 		}
 	}
 
+doneText:
 	if usingPending {
 		if consumed == len(s.pending) {
 			s.pending = s.pending[:0]

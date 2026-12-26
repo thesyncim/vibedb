@@ -22,6 +22,7 @@ func TestCopyExportFastParity(t *testing.T) {
 		{"bool_false", copyBinBool, query.BoolCell(false)},
 		{"text_plain", copyBinText, query.QuotedStringCell([]byte(`"plain_label"`))},
 		{"text_escape", copyBinText, query.QuotedStringCell([]byte(`"a\tb\nc\"d\\e,f"`))},
+		{"text_ctrl", copyBinText, query.QuotedStringCell([]byte(`"x\by\fz\u000b_end"`))},
 		{"timestamptz", copyBinTimestamptz, query.QuotedStringCell([]byte(`"2026-01-15T12:34:56Z"`))},
 		{"timestamp", copyBinTimestamp, query.QuotedStringCell([]byte(`"2026-01-15 12:34:56"`))},
 	}
@@ -31,7 +32,9 @@ func TestCopyExportFastParity(t *testing.T) {
 		cmd  copyCommand
 	}{
 		{"text_default", copyCommand{format: copyFormatText, delimiter: '\t', nullStr: `\N`}},
+		{"text_custom_delim", copyCommand{format: copyFormatText, delimiter: '|', nullStr: `\N`}},
 		{"csv_default", copyCommand{format: copyFormatCSV, delimiter: ',', quote: '"', escape: '"', nullStr: ""}},
+		{"csv_diff_esc", copyCommand{format: copyFormatCSV, delimiter: ',', quote: '"', escape: '\\', nullStr: ""}},
 		{"csv_adversarial_null_0", copyCommand{format: copyFormatCSV, delimiter: ',', quote: '"', escape: '"', nullStr: "0"}},
 		{"csv_adversarial_delim_5", copyCommand{format: copyFormatCSV, delimiter: '5', quote: '"', escape: '"', nullStr: ""}},
 		{"csv_adversarial_quote_t", copyCommand{format: copyFormatCSV, delimiter: ',', quote: 't', escape: 't', nullStr: ""}},

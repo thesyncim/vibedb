@@ -3,10 +3,11 @@ package pgwire
 import (
 	"encoding/binary"
 	"math"
-	"strconv"
+	"math/bits"
 	"sync"
 
 	"github.com/thesyncim/vibedb/query"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -121,7 +122,7 @@ func appendCopyCellExportFast(
 	case query.TypeNumber:
 		if safe.intSafe {
 			if iv, ok := cell.Int64(); ok {
-				return strconv.AppendInt(dst, iv, 10), cellScratch
+				return appendInt64Fast(dst, iv), cellScratch
 			}
 		}
 	case query.TypeBool:
@@ -132,14 +133,113 @@ func appendCopyCellExportFast(
 			return append(dst, 'f'), cellScratch
 		}
 	case query.TypeString:
-		if safe.tsSafe && (kind == copyBinTimestamp || kind == copyBinTimestamptz) {
-			val, _ := cell.TextBytes()
-			if formatted, ok := appendTimestampText(dst, val, kind == copyBinTimestamptz); ok {
-				return formatted, cellScratch
+		val, _ := cell.TextBytes()
+		if kind == copyBinTimestamp || kind == copyBinTimestamptz {
+			if safe.tsSafe {
+				if formatted, ok := appendTimestampText(dst, val, kind == copyBinTimestamptz); ok {
+					return formatted, cellScratch
+				}
 			}
+			break
 		}
+		if cmd.format == copyFormatCSV {
+			return appendCopyCSVFieldSWAR(dst, val, cmd.delimiter, cmd.quote, cmd.escape, cmd.nullStr), cellScratch
+		}
+		return appendCopyTextFieldSWAR(dst, val, cmd.delimiter), cellScratch
 	}
 	return appendCopyCellTyped(dst, cellScratch, cell, kind, cmd)
+}
+
+func appendCopyTextFieldSWAR(dst, src []byte, delimiter byte) []byte {
+	first := swarFindTextEscape(src, delimiter)
+	if first < 0 {
+		return append(dst, src...)
+	}
+	dst = append(dst, src[:first]...)
+	n := len(src)
+	i := first
+	start := first
+	for i < n {
+		rel := swarFindTextEscape(src[i:], delimiter)
+		if rel < 0 {
+			break
+		}
+		i += rel
+		c := src[i]
+		var esc byte
+		switch c {
+		case '\\':
+			esc = '\\'
+		case '\b':
+			esc = 'b'
+		case '\f':
+			esc = 'f'
+		case '\n':
+			esc = 'n'
+		case '\r':
+			esc = 'r'
+		case '\t':
+			esc = 't'
+		case '\v':
+			esc = 'v'
+		default:
+			esc = delimiter
+		}
+		dst = append(dst, src[start:i]...)
+		dst = append(dst, '\\', esc)
+		i++
+		start = i
+	}
+	return append(dst, src[start:]...)
+}
+
+func appendCopyCSVFieldSWAR(dst, src []byte, delimiter, quote, escape byte, nullStr string) []byte {
+	needsQuote := len(src) == len(nullStr) && byteview.String(src) == nullStr
+	first := -1
+	if !needsQuote {
+		first = swarFindCSVSpecial(src, delimiter, quote, escape)
+		if first < 0 {
+			return append(dst, src...)
+		}
+	}
+	dst = append(dst, quote)
+	n := len(src)
+	i := 0
+	if first >= 0 {
+		i = first
+	}
+	start := 0
+	quoteMask := uint64(quote) * swarMask01
+	escMask := uint64(escape) * swarMask01
+	sameEsc := escape == quote
+	for i < n {
+		for n-i >= 8 {
+			w := binary.LittleEndian.Uint64(src[i : i+8])
+			xq := w ^ quoteMask
+			m := (xq - swarMask01) &^ xq
+			if !sameEsc {
+				xe := w ^ escMask
+				m |= (xe - swarMask01) &^ xe
+			}
+			if m &= swarMask80; m != 0 {
+				i += bits.TrailingZeros64(m) >> 3
+				break
+			}
+			i += 8
+		}
+		if i >= n {
+			break
+		}
+		c := src[i]
+		if c == quote || c == escape {
+			dst = append(dst, src[start:i]...)
+			dst = append(dst, escape, c)
+			start = i + 1
+		}
+		i++
+	}
+	dst = append(dst, src[start:]...)
+	return append(dst, quote)
 }
 
 // appendCopyBinaryCellFast writes common fixed-width PG COPY BINARY cells

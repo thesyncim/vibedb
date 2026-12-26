@@ -199,14 +199,15 @@ func (d *copyBinaryDecoder) feed(chunk []byte, numCols int, onRow func(fields []
 	}
 
 	fields := d.fields[:numCols]
-	for len(buf)-off >= 2 {
+	bufLen := len(buf)
+	for bufLen-off >= 2 {
 		tupleStart := off
 		fieldCount := int(int16(binary.BigEndian.Uint16(buf[off : off+2])))
 		off += 2
 		if fieldCount == -1 {
 			d.eofTrailer = true
 			d.pending = d.pending[:0]
-			if off != len(buf) {
+			if off != bufLen {
 				return newError(sqlstateCopyDataException, "COPY binary data found after end-of-data trailer")
 			}
 			return nil
@@ -217,7 +218,7 @@ func (d *copyBinaryDecoder) feed(chunk []byte, numCols int, onRow func(fields []
 		}
 		complete := true
 		for i := range numCols {
-			if len(buf)-off < 4 {
+			if bufLen-off < 4 {
 				off = tupleStart
 				complete = false
 				break
@@ -232,7 +233,7 @@ func (d *copyBinaryDecoder) feed(chunk []byte, numCols int, onRow func(fields []
 				return newError(sqlstateCopyDataException,
 					fmt.Sprintf("invalid COPY binary field length %d", flen))
 			}
-			if len(buf)-off < flen {
+			if bufLen-off < flen {
 				off = tupleStart
 				complete = false
 				break
@@ -563,7 +564,7 @@ func appendCopyBinaryCell(dst, scratch []byte, cell query.Cell, kind copyBinaryK
 			}
 		case query.TypeNumber:
 			if iv, ok := cell.Int64(); ok {
-				scratch = strconv.AppendInt(scratch[:0], iv, 10)
+				scratch = appendInt64Fast(scratch[:0], iv)
 				val = scratch
 			} else if raw := cell.Payload(); raw != nil {
 				val = raw
@@ -612,5 +613,5 @@ func copyCellFloat64(cell query.Cell) (float64, bool) {
 // allocations or function-call overhead, returning false on overflow or
 // non-canonical input so callers can fall back to pginput.Integer.
 func parseCopyInt64Fast(raw []byte) (int64, bool) {
-	return parseInt64Fast(raw)
+	return parseInt64SWAR(raw)
 }
