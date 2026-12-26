@@ -36,12 +36,17 @@ func TranscodeToPGv3DataRowsInto(
 	formats []PGFormat,
 	sc *PGTranscodeScratch,
 ) ([]byte, error) {
-	if frame == nil {
+	if frame == nil || frame.Rows < 0 {
 		return dst[:0], ErrFrameInvalid
 	}
 	nCols := len(frame.Cols)
-	if len(formats) != 0 && len(formats) != nCols {
+	if nCols > math.MaxUint16 || (len(formats) != 0 && len(formats) != nCols) {
 		return dst[:0], ErrFrameInvalid
+	}
+	for ci := range nCols {
+		if err := validateColumnLen(&frame.Cols[ci], frame.Rows); err != nil {
+			return dst[:0], err
+		}
 	}
 	if sc == nil {
 		sc = &PGTranscodeScratch{}
@@ -109,6 +114,9 @@ func formatCell(dst []byte, col *Column, r int, f PGFormat) []byte {
 // ParsePGv3DataRows validates and decodes a sequence of PostgreSQL v3 DataRow
 // ('D') messages, invoking fn per row with borrowed zero-copy field slices.
 func ParsePGv3DataRows(raw []byte, wantCols int, fn func(rowIdx int, fields [][]byte, nulls []bool) error) (int, error) {
+	if wantCols < 0 {
+		return 0, ErrFrameInvalid
+	}
 	fields := make([][]byte, wantCols)
 	nulls := make([]bool, wantCols)
 	pos := 0
@@ -117,11 +125,11 @@ func ParsePGv3DataRows(raw []byte, wantCols int, fn func(rowIdx int, fields [][]
 		if raw[pos] != 'D' || pos+7 > len(raw) {
 			return rowIdx, ErrFrameCorrupt
 		}
-		msgLen := int(binary.BigEndian.Uint32(raw[pos+1 : pos+5]))
-		if msgLen < 6 || pos+1+msgLen > len(raw) {
+		msgLenU := binary.BigEndian.Uint32(raw[pos+1 : pos+5])
+		if msgLenU < 6 || uint64(msgLenU) > uint64(len(raw)-pos-1) {
 			return rowIdx, ErrFrameCorrupt
 		}
-		end := pos + 1 + msgLen
+		end := pos + 1 + int(msgLenU)
 		nCols := int(binary.BigEndian.Uint16(raw[pos+5 : pos+7]))
 		if nCols != wantCols {
 			return rowIdx, ErrFrameCorrupt
@@ -138,7 +146,7 @@ func ParsePGv3DataRows(raw []byte, wantCols int, fn func(rowIdx int, fields [][]
 				nulls[c] = true
 				continue
 			}
-			if fLen < 0 || off+int(fLen) > end {
+			if fLen < 0 || int(fLen) > end-off {
 				return rowIdx, ErrFrameCorrupt
 			}
 			fields[c] = raw[off : off+int(fLen)]
@@ -378,7 +386,7 @@ func decodeInt64Col(col *Column, enc ColEncoding, payload []byte, rows, maxBytes
 			v := int64(binary.LittleEndian.Uint64(payload[off:]))
 			off += 8
 			cnt, n := binary.Uvarint(payload[off:])
-			if n <= 0 || cnt == 0 || uint64(r)+cnt > uint64(rows) {
+			if n <= 0 || cnt == 0 || cnt > uint64(rows-r) {
 				return ErrFrameCorrupt
 			}
 			off += n
@@ -484,15 +492,19 @@ func decodeBytesCol(col *Column, enc ColEncoding, payload []byte, rows, maxBytes
 		}
 		return decodeRawBytesPayload(col, sc.rawBuf, rows)
 	case EncDict:
-		if len(payload) < 4 {
+		if len(payload) < 8 {
 			return ErrFrameCorrupt
 		}
-		dictN := int(binary.LittleEndian.Uint32(payload[0:4]))
+		dictN64 := uint64(binary.LittleEndian.Uint32(payload[0:4]))
+		if dictN64 > uint64(len(payload)-8)/4 {
+			return ErrFrameCorrupt
+		}
+		dictN := int(dictN64)
 		offEnd := 4 + (dictN+1)*4
-		if offEnd > len(payload) {
+		lastOff := binary.LittleEndian.Uint32(payload[4+dictN*4:])
+		if uint64(lastOff) > uint64(len(payload)-offEnd) {
 			return ErrFrameCorrupt
 		}
-		lastOff := binary.LittleEndian.Uint32(payload[4+dictN*4:])
 		arenaEnd := offEnd + int(lastOff)
 		codeW := 4
 		if dictN <= 256 {
@@ -500,30 +512,31 @@ func decodeBytesCol(col *Column, enc ColEncoding, payload []byte, rows, maxBytes
 		} else if dictN <= 65536 {
 			codeW = 2
 		}
-		if uint64(arenaEnd)+uint64(rows)*uint64(codeW) != uint64(len(payload)) {
+		if uint64(rows)*uint64(codeW) != uint64(len(payload)-arenaEnd) {
 			return ErrFrameCorrupt
 		}
 		arena := payload[offEnd:arenaEnd]
 		cPos := arenaEnd
 		for r := range rows {
-			var code int
+			var codeU uint32
 			switch codeW {
 			case 1:
-				code = int(payload[cPos])
+				codeU = uint32(payload[cPos])
 				cPos++
 			case 2:
-				code = int(binary.LittleEndian.Uint16(payload[cPos:]))
+				codeU = uint32(binary.LittleEndian.Uint16(payload[cPos:]))
 				cPos += 2
 			default:
-				code = int(binary.LittleEndian.Uint32(payload[cPos:]))
+				codeU = binary.LittleEndian.Uint32(payload[cPos:])
 				cPos += 4
 			}
-			if code >= dictN {
+			if uint64(codeU) >= dictN64 {
 				return ErrFrameCorrupt
 			}
+			code := int(codeU)
 			s := binary.LittleEndian.Uint32(payload[4+code*4:])
 			e := binary.LittleEndian.Uint32(payload[4+(code+1)*4:])
-			if e < s || int(e) > len(arena) {
+			if e < s || uint64(e) > uint64(len(arena)) {
 				return ErrFrameCorrupt
 			}
 			col.Bytes[r] = arena[s:e]

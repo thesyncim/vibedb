@@ -281,6 +281,10 @@ func DecodeFrameInto(dst *Frame, raw []byte, memLimitBytes uint64, sc *FrameScra
 		sc = &FrameScratch{}
 	}
 	rows := int(rowsU)
+	maxBytes := 0
+	if memLimitBytes > 0 {
+		maxBytes = int(min(memLimitBytes, uint64(math.MaxInt32)))
+	}
 	dst.Reset(nCols)
 	dst.Rows = rows
 
@@ -315,10 +319,6 @@ func DecodeFrameInto(dst *Frame, raw []byte, memLimitBytes uint64, sc *FrameScra
 			col.Valid = col.Valid[:0]
 		}
 		payload := body[dataOff+nullLen : dataOff+nullLen+dataLen]
-		maxBytes := int(min(memLimitBytes, uint64(math.MaxInt32)))
-		if memLimitBytes == 0 {
-			maxBytes = 0
-		}
 		var err error
 		switch kind {
 		case ColInt64:

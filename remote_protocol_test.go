@@ -242,3 +242,29 @@ func TestRemoteIdleCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRemoteTimeArgumentRoundTripZeroAlloc(t *testing.T) {
+	ts := time.Date(2026, 12, 26, 19, 42, 40, 123456789, time.FixedZone("UTC+2", 2*3600))
+	var arg any = ts
+	buf := make(packet, 0, 64)
+	allocs := testing.AllocsPerRun(50, func() {
+		var err error
+		buf, err = buf[:0].argument(arg)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("argument(time.Time) allocs=%.2f, want 0.00", allocs)
+	}
+	p := buf
+	var slot bindSlot
+	got, err := p.bind(&slot)
+	if err != nil || !p.done() {
+		t.Fatalf("bind: got=%v err=%v done=%v", got, err, p.done())
+	}
+	gotTime, ok := got.(time.Time)
+	if !ok || !gotTime.Equal(ts) || gotTime.Location() != time.UTC {
+		t.Fatalf("got %v (%v), want %v UTC", got, ok, ts.UTC())
+	}
+}

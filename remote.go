@@ -181,16 +181,16 @@ func (r *Remote) call(ctx context.Context, p packet) (packet, error) {
 		r.recv = nil
 	}
 	if status != 0 {
-		msg := errors.New(string(body))
+		msg := string(body)
 		if int(status) < len(remoteErrors) {
 			cause := remoteErrors[status]
 			if op == queryOp && cause == ErrRemoteLimit {
 				// RETURNING may already have published before encoding failed.
 				cause = errors.Join(cause, ErrRemoteOutcomeUnknown)
 			}
-			return nil, &remoteError{msg.Error(), cause}
+			return nil, &remoteError{msg, cause}
 		}
-		return nil, msg
+		return nil, errors.New(msg)
 	}
 	return body, nil
 }

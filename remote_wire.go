@@ -267,7 +267,11 @@ func (p packet) argument(a any) (packet, error) {
 		}
 		return append(append(p, argRaw).uint(uint32(len(b))), b...), nil
 	case time.Time:
-		return append(p, argTime).text(v.UTC().Format(time.RFC3339Nano)), nil
+		p = append(p, argTime)
+		start := len(p)
+		p = v.UTC().AppendFormat(p.uint(0), time.RFC3339Nano)
+		binary.LittleEndian.PutUint32(p[start:], uint32(len(p)-start-4))
+		return p, nil
 	case *time.Time:
 		if v != nil {
 			return p.argument(*v)

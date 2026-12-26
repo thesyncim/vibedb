@@ -249,3 +249,72 @@ func BenchmarkVWS1VsPGv3AndVWF1(b *testing.B) {
 		}
 	})
 }
+
+func TestVWS1RejectedFramePreservesSyncState(t *testing.T) {
+	enc := NewStatefulEncoder(StatefulStreamOptions{MemLimitBytes: 64 << 10})
+	dec := NewStatefulDecoder(StatefulStreamOptions{MemLimitBytes: 64 << 10})
+	f0 := makeStreamPage(0, 16, false)
+	w0, err := enc.EncodeInto(nil, f0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out Frame
+	if err := dec.DecodeInto(&out, w0); err != nil {
+		t.Fatal(err)
+	}
+	epoch := enc.EpochID()
+	dictB := enc.DictBytes()
+
+	// Invalid frame with a different schema must not reset epoch or wipe dict.
+	bad := &Frame{Rows: 4, Cols: []Column{{Kind: ColInt64, Ints: []int64{1, 2}}}}
+	if _, err := enc.EncodeInto(nil, bad); !errors.Is(err, ErrStreamInvalid) {
+		t.Fatalf("got %v want ErrStreamInvalid", err)
+	}
+	if enc.EpochID() != epoch || enc.DictBytes() != dictB {
+		t.Fatalf("invalid frame mutated encoder state: epoch=%d->%d dict=%d->%d", epoch, enc.EpochID(), dictB, enc.DictBytes())
+	}
+
+	// Next valid batch still decodes without desync.
+	w1, err := enc.EncodeInto(nil, makeStreamPage(1, 16, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dec.DecodeInto(&out, w1); err != nil {
+		t.Fatalf("post-rejection decode failed: %v", err)
+	}
+
+	// Oversized reset frame must not overwrite decoder epoch or dict.
+	bigEnc := NewStatefulEncoder(StatefulStreamOptions{})
+	bigFrame := makeStreamPage(0, 2048, false) // 2048*8*8 = 128 KiB > 64 KiB limit
+	wBig, err := bigEnc.EncodeInto(nil, bigFrame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decEpoch := dec.EpochID()
+	if err := dec.DecodeInto(&out, wBig); !errors.Is(err, ErrStreamMemLimit) {
+		t.Fatalf("got %v want ErrStreamMemLimit", err)
+	}
+	if dec.EpochID() != decEpoch {
+		t.Fatalf("rejected frame mutated decoder epoch: %d->%d", decEpoch, dec.EpochID())
+	}
+}
+
+func TestVWS1DecodeBytesColOverflowRejected(t *testing.T) {
+	dec := NewStatefulDecoder(StatefulStreamOptions{})
+	col := &Column{Kind: ColBytes}
+	// vwsColModeDict with huge newCnt.
+	badCnt := []byte{vwsColModeDict, 0xff, 0xff, 0xff, 0xff}
+	if _, err := dec.decodeBytesCol(col, badCnt, 0, 1); !errors.Is(err, ErrStreamCorrupt) {
+		t.Fatalf("bad newCnt: got %v want ErrStreamCorrupt", err)
+	}
+	// vwsColModeDict with newCnt=1 and huge string length.
+	badLen := []byte{vwsColModeDict, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff}
+	if _, err := dec.decodeBytesCol(col, badLen, 0, 1); !errors.Is(err, ErrStreamCorrupt) {
+		t.Fatalf("bad string len: got %v want ErrStreamCorrupt", err)
+	}
+	// vwsColModeRaw with huge payload length.
+	badRaw := []byte{vwsColModeRaw, 0xff, 0xff, 0xff, 0xff}
+	if _, err := dec.decodeBytesCol(col, badRaw, 0, 1); !errors.Is(err, ErrStreamCorrupt) {
+		t.Fatalf("bad raw len: got %v want ErrStreamCorrupt", err)
+	}
+}
