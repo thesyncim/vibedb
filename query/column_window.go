@@ -66,7 +66,7 @@ func (c *colCompiler) windowed() bool {
 	w := &colWindows{inner: c.block, cut: -1}
 	b := &colBlock{windows: w}
 	b.sources = []*colSource{{query: c.block}}
-	w.block, c.windows, c.block.windowed = b, w, true
+	w.block, c.windows = b, w
 	for i := range c.tree.Columns {
 		column := &c.tree.Columns[i]
 		if q := c.star(column); q != nil {

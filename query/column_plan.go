@@ -85,16 +85,14 @@ type colBlock struct {
 	having  colFilter
 	output  colOutput
 	windows *colWindows // of a block that adds them to the rows of its source
-	// windowed marks the source of a block with windows.
-	windowed bool
-	width    int // the select list's length
-	names    []string
-	limit    colCount
-	offset   colCount
-	scalars  []*colBlock // single-value subqueries
-	semis    []*colSemi
-	params   []*colExpr // constants to bind
-	reads    []*colExpr // constants read from scalars
+	width   int         // the select list's length
+	names   []string
+	limit   colCount
+	offset  colCount
+	scalars []*colBlock // single-value subqueries
+	semis   []*colSemi
+	params  []*colExpr // constants to bind
+	reads   []*colExpr // constants read from scalars
 
 	plan   *colPlan // of the outermost block
 	run    *colRun
@@ -1108,6 +1106,9 @@ func (c *colCompiler) item(column *sqlast.ResultColumn) (e *colExpr) {
 	case column.Scalar != nil:
 		e = c.scalar(column.Scalar, colType{})
 	case column.Agg != sqlast.AggNone:
+		if column.Agg == sqlast.AggStringAgg || column.Agg == sqlast.AggArrayAgg || column.Agg == sqlast.AggJsonAgg {
+			return c.collected(column)
+		}
 		e = c.aggregate(column.Agg, column.AggDistinct, column.Path, nil, column.AggFilter, len(column.AggOrder) != 0)
 	default:
 		e = c.value(column.Path, nil)
@@ -1262,5 +1263,10 @@ func (b *colBlock) rowExprs(visit func(*colExpr)) {
 	for i := range b.group.aggs {
 		visit(b.group.aggs[i].arg)
 		visit(b.group.aggs[i].filter)
+		if kept := b.group.aggs[i].kept; kept != nil {
+			for _, e := range kept.exprs[1:] {
+				visit(e)
+			}
+		}
 	}
 }

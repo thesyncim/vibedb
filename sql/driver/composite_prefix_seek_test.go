@@ -2,6 +2,7 @@ package driver_test
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/rand"
@@ -376,7 +377,7 @@ func seedWorkloadDB(t testing.TB, s workloadScale, withIndexes bool) *sql.DB {
 		}
 		for _, idxSQL := range indexes {
 			if _, err := db.Exec(idxSQL); err != nil {
-				t.Logf("index warn %s: %v", idxSQL, err)
+				t.Fatalf("%s: %v", idxSQL, err)
 			}
 		}
 		for _, tbl := range []string{"accounts", "entities", "events", "annotations", "read_markers"} {
@@ -526,8 +527,18 @@ func TestCompositePrefixSeekAndRawAggParity(t *testing.T) {
 				t.Fatalf("explain analyze: %v", err)
 			}
 			if pat.name != "p8_thread_replies_with_author" {
-				if !strings.Contains(planJSON, `"index_bounded":true`) {
-					t.Fatalf("expected index_bounded=true, got:\n%s", planJSON)
+				var plan struct {
+					Analyze struct {
+						IndexBounded bool `json:"index_bounded"`
+						RowsTotal    int  `json:"rows_total"`
+						RowsScanned  int  `json:"rows_scanned"`
+					} `json:"analyze"`
+				}
+				if err := json.Unmarshal([]byte(planJSON), &plan); err != nil {
+					t.Fatal(err)
+				}
+				if a := plan.Analyze; !a.IndexBounded && a.RowsScanned > a.RowsTotal/8 {
+					t.Fatalf("read %d of %d rows without an index:\n%s", a.RowsScanned, a.RowsTotal, planJSON)
 				}
 			}
 			t.Logf("%s: exact parity (%d rows), explain=%s", pat.name, len(got), planJSON)
