@@ -2,7 +2,9 @@ package jsonb
 
 import (
 	"bytes"
+	"encoding/binary"
 	"hash/maphash"
+	"math"
 	"testing"
 )
 
@@ -72,6 +74,19 @@ func TestValidateRejectsNonCanonical(t *testing.T) {
 	for _, b := range bad {
 		if Validate(b) == nil {
 			t.Fatalf("% x validated", b)
+		}
+	}
+	// tagDecimal with point = math.MinInt64 or < -maxDisplayScale must be rejected
+	// without signed int64 overflow in int64(nd) - point.
+	for _, pt := range []int64{math.MinInt64, -(maxDisplayScale + 1)} {
+		var buf []byte
+		buf = append(buf, tagDecimal)
+		buf = binary.AppendUvarint(buf, 0)
+		buf = binary.AppendUvarint(buf, zigzag(pt))
+		buf = binary.AppendUvarint(buf, 1)
+		buf = append(buf, 0x10)
+		if Validate(buf) == nil {
+			t.Fatalf("decimal with point=%d unexpectedly validated", pt)
 		}
 	}
 }

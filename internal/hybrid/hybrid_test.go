@@ -70,6 +70,25 @@ func TestFuseRRFAndWeightedCorrectness(t *testing.T) {
 	if len(gotWrap) != 2 || gotWrap[0].DocID != 20 {
 		t.Fatalf("gen wraparound failed: %v", gotWrap)
 	}
+
+	// 7. Extreme finite float32 scores in NormMinMax must not overflow span to +Inf/NaN.
+	extreme := [][]Hit{{
+		{DocID: 1, Score: -3e38},
+		{DocID: 2, Score: 0},
+		{DocID: 3, Score: 3e38},
+	}}
+	gotExt := FuseWeightedInto(extreme, []float32{1}, NormMinMax, 3, sc)
+	if len(gotExt) != 3 || gotExt[0].DocID != 3 || gotExt[2].DocID != 1 {
+		t.Fatalf("NormMinMax extreme order = %v, want [3, 2, 1]", gotExt)
+	}
+	for _, h := range gotExt {
+		if math.IsNaN(float64(h.Score)) || math.IsInf(float64(h.Score), 0) {
+			t.Fatalf("NormMinMax extreme produced non-finite score: %v", h)
+		}
+	}
+	if math.Abs(float64(gotExt[0].Score-1.0)) > 1e-6 || math.Abs(float64(gotExt[1].Score-0.5)) > 1e-6 || gotExt[2].Score != 0 {
+		t.Fatalf("NormMinMax extreme scores = %v, want ~[1.0, 0.5, 0.0]", gotExt)
+	}
 }
 
 func TestHybridEngineEndToEndBGEM3AndPortuguese(t *testing.T) {

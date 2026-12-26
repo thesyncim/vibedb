@@ -200,12 +200,24 @@ func (s *Session) SetVal(name string, value int64, called bool) (int64, error) {
 func (s *Session) LastVal() (int64, error) {
 	s.mu.Lock()
 	u := s.last
-	s.mu.Unlock()
+	var (
+		has  bool
+		name string
+		uid  uint64
+		val  int64
+	)
 	if u != nil {
+		has = true
+		name = u.seq.name
+		uid = u.id
+		val = u.value
+	}
+	s.mu.Unlock()
+	if has {
 		// The sequence may have been dropped since, or a new one have its name.
-		if q, err := s.Source.Sequence(u.seq.name, false); err == nil {
-			if id, live := q.ID(); live && id == u.id {
-				return u.value, nil
+		if q, err := s.Source.Sequence(name, false); err == nil {
+			if id, live := q.ID(); live && id == uid {
+				return val, nil
 			}
 		}
 	}

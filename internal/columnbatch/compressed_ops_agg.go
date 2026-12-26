@@ -1012,6 +1012,13 @@ func AggregateEncodedTimeBucketDict(
 	if rows == 0 || (hasSel && len(sel) == 0) {
 		return true, nil
 	}
+	if hasSel {
+		for i, r := range sel {
+			if int(r) >= rows || (i > 0 && r < sel[i-1]) {
+				return false, ErrBoundsExceeded
+			}
+		}
+	}
 	switch tci.enc {
 	case EncDoD, EncRLE, EncConst, EncDeltaFOR, EncAllNull, EncRaw:
 	default:
