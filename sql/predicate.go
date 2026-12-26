@@ -2,6 +2,8 @@ package sql
 
 import (
 	"errors"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/pginput"
 )
@@ -1227,27 +1229,68 @@ func (p *Parser) finishScalarLikeExpr(
 }
 
 func rewriteLikeEscapeToBackslash(pattern, esc string) string {
-	out := make([]rune, 0, len(pattern))
 	var escRune rune
 	hasEsc := false
-	for _, r := range esc {
-		escRune = r
+	if len(esc) != 0 {
+		escRune, _ = utf8.DecodeRuneInString(esc)
 		hasEsc = true
-		break
 	}
-	runes := []rune(pattern)
-	for i := 0; i < len(runes); i++ {
-		r := runes[i]
-		if hasEsc && r == escRune && i+1 < len(runes) {
-			i++
-			out = append(out, '\\', runes[i])
+	if !hasEsc && strings.IndexByte(pattern, '\\') < 0 {
+		return pattern
+	}
+	if hasEsc && escRune < utf8.RuneSelf {
+		escByte := byte(escRune)
+		if strings.IndexByte(pattern, escByte) < 0 && strings.IndexByte(pattern, '\\') < 0 {
+			return pattern
+		}
+		var buf [64]byte
+		var out []byte
+		if len(pattern) <= len(buf)/2 {
+			out = buf[:0]
+		} else {
+			out = make([]byte, 0, len(pattern)+8)
+		}
+		for i := 0; i < len(pattern); i++ {
+			b := pattern[i]
+			if b == escByte && i+1 < len(pattern) {
+				_, sz := utf8.DecodeRuneInString(pattern[i+1:])
+				out = append(out, '\\')
+				out = append(out, pattern[i+1:i+1+sz]...)
+				i += sz
+				continue
+			}
+			if b == '\\' {
+				out = append(out, '\\', '\\')
+				continue
+			}
+			out = append(out, b)
+		}
+		return string(out)
+	}
+	var buf [64]byte
+	var out []byte
+	if len(pattern) <= len(buf)/2 {
+		out = buf[:0]
+	} else {
+		out = make([]byte, 0, len(pattern)+8)
+	}
+	for i := 0; i < len(pattern); {
+		r, sz := utf8.DecodeRuneInString(pattern[i:])
+		if hasEsc && r == escRune && i+sz < len(pattern) {
+			nextIdx := i + sz
+			_, nextSz := utf8.DecodeRuneInString(pattern[nextIdx:])
+			out = append(out, '\\')
+			out = append(out, pattern[nextIdx:nextIdx+nextSz]...)
+			i = nextIdx + nextSz
 			continue
 		}
 		if r == '\\' {
 			out = append(out, '\\', '\\')
+			i += sz
 			continue
 		}
-		out = append(out, r)
+		out = append(out, pattern[i:i+sz]...)
+		i += sz
 	}
 	return string(out)
 }
@@ -1300,7 +1343,9 @@ func (p *Parser) finishParenBoolExpr(ctx exprContext, first *Expr) (*Expr, error
 // (p0, p1, ...) <op> (v0, v1, ...) algebraically into native ExprAnd / ExprOr /
 // ExprCompare trees so index range pruning and all execution paths work natively.
 func (p *Parser) parseRowValueComparison(ctx exprContext, firstPath *PathExpr, pos int) (*Expr, error) {
-	paths := []*PathExpr{firstPath}
+	var pathBuf [8]*PathExpr
+	pathBuf[0] = firstPath
+	paths := pathBuf[:1]
 	for p.tok.kind == tokComma {
 		p.advance()
 		next, err := p.parsePath(false)
@@ -1320,7 +1365,8 @@ func (p *Parser) parseRowValueComparison(ctx exprContext, firstPath *PathExpr, p
 	if err := p.expect(tokLParen, "'(' for right-hand row value"); err != nil {
 		return nil, err
 	}
-	vals := make([]Operand, 0, len(paths))
+	var valBuf [8]Operand
+	vals := valBuf[:0]
 	for {
 		v, err := p.parseOperand()
 		if err != nil {
@@ -1709,7 +1755,8 @@ func (p *Parser) parseScalarArrayQuantTail(
 		if err := p.expect(tokLBracket, "'[' after ARRAY"); err != nil {
 			return nil, err
 		}
-		var items []*ScalarExpr
+		var itemBuf [8]*ScalarExpr
+		items := itemBuf[:0]
 		if p.tok.kind != tokRBracket {
 			for {
 				item, err := p.parseScalarExpression(scalarCtx)
@@ -1742,7 +1789,13 @@ func (p *Parser) parseScalarArrayQuantTail(
 		if err != nil {
 			return nil, err
 		}
-		items := make([]*ScalarExpr, len(list))
+		var itemBuf [8]*ScalarExpr
+		var items []*ScalarExpr
+		if len(list) <= len(itemBuf) {
+			items = itemBuf[:len(list)]
+		} else {
+			items = make([]*ScalarExpr, len(list))
+		}
 		for i, opnd := range list {
 			sc := p.newScalar(ScalarLiteral, opnd.Pos)
 			sc.Value = opnd
@@ -1855,7 +1908,8 @@ func (p *Parser) parsePathArrayQuantTail(
 			return nil, err
 		}
 		start := len(p.opScratch)
-		var scalarItems []*ScalarExpr
+		var scalarItemBuf [8]*ScalarExpr
+		scalarItems := scalarItemBuf[:0]
 		allOperands := true
 		scalarCtx := scalarContextForPredicate(ctx)
 		if p.tok.kind != tokRBracket {

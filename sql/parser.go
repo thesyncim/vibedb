@@ -271,6 +271,9 @@ type commandParserState struct {
 	alterOwner        AlterOwnerStmt
 	createGraph       CreatePropertyGraphStmt
 	dropGraph         DropPropertyGraphStmt
+	ddlPaths          chunkArena[*PathExpr]
+	ddlOptions        []TableOption
+	ddlAlterOps       []AlterTableOp
 }
 
 func (p *Parser) initCommand() {
@@ -332,7 +335,8 @@ func (p *Parser) parseDistinctOnKeys() error {
 	p.distinctOnAt = nil
 	resumeLexer, resumeTok := p.lx, p.tok
 	p.lx, p.tok = at.lx, at.tok
-	var keys []*ScalarExpr
+	var keyBuf [8]*ScalarExpr
+	keys := keyBuf[:0]
 	for {
 		key, err := p.parseDistinctOnKey()
 		if err != nil {
@@ -1882,7 +1886,8 @@ func (p *Parser) parseSelectUnnestColumn(col ResultColumn) (ResultColumn, error)
 	// spell, so only this SELECT item reaches them: WHERE, GROUP BY, JOIN ON
 	// and other items resolve names against the authored FROM items, and
 	// ORDER BY / GROUP BY see the output only through its alias or ordinal.
-	fn.Columns = []string{selectSRFName}
+	fn.Columns = p.names.allocDirty(1)
+	fn.Columns[0] = selectSRFName
 	path := p.paths.one()
 	segments := p.segs.allocDirty(1)
 	segments[0] = Segment{Key: selectSRFName}
@@ -3421,12 +3426,14 @@ func (p *Parser) parseUnnestTableRef(ref TableRef, pos int) (TableRef, error) {
 	if withOrdinality {
 		numCols++
 	}
-	colNames := make([]string, numCols)
+	colNames := p.names.allocDirty(numCols)
 	if numCols == 1 {
 		colNames[0] = alias
 	} else {
+		var colBuf [24]byte
 		for i := 0; i < len(arrays); i++ {
-			colNames[i] = "column" + strconv.Itoa(i+1)
+			colBuf = [24]byte{'c', 'o', 'l', 'u', 'm', 'n'}
+			colNames[i] = p.intern(strconv.AppendInt(colBuf[:6], int64(i+1), 10))
 		}
 		if withOrdinality {
 			colNames[numCols-1] = "ordinality"
@@ -3434,7 +3441,8 @@ func (p *Parser) parseUnnestTableRef(ref TableRef, pos int) (TableRef, error) {
 	}
 	if p.tok.kind == tokLParen {
 		p.advance()
-		var parsed []string
+		var parsedBuf [8]string
+		parsed := parsedBuf[:0]
 		for {
 			cn, err := p.parseAliasName("column alias after UNNEST(...) AS alias(")
 			if err != nil {
@@ -3455,8 +3463,10 @@ func (p *Parser) parseUnnestTableRef(ref TableRef, pos int) (TableRef, error) {
 		copy(colNames, parsed)
 	}
 	rows := make([]SetValuesRow, maxLen)
+	allVals := make([]SetValue, maxLen*numCols)
+	var ordBuf [24]byte
 	for rowIdx := 0; rowIdx < maxLen; rowIdx++ {
-		vals := make([]SetValue, numCols)
+		vals := allVals[rowIdx*numCols : (rowIdx+1)*numCols]
 		rowPos := pos
 		for colIdx, arr := range arrays {
 			if rowIdx < len(arr) {
@@ -3469,7 +3479,7 @@ func (p *Parser) parseUnnestTableRef(ref TableRef, pos int) (TableRef, error) {
 			}
 		}
 		if withOrdinality {
-			ordText := p.internLowerASCII(strconv.Itoa(rowIdx + 1))
+			ordText := p.intern(strconv.AppendInt(ordBuf[:0], int64(rowIdx+1), 10))
 			vals[numCols-1] = SetValue{
 				Operand: Operand{Kind: OperandNumber, Text: ordText, Pos: pos},
 				Pos:     pos,
@@ -3584,7 +3594,7 @@ func (p *Parser) parseUnnestFunctionRef(ref TableRef, pos int) (TableRef, error)
 	if fn.Ordinality {
 		numCols++
 	}
-	fn.Columns = make([]string, numCols)
+	fn.Columns = p.names.allocDirty(numCols)
 	for i := range fn.Args {
 		// PostgreSQL names a single-column function's output after the table
 		// alias, and every unaliased unnest column "unnest".
@@ -3697,18 +3707,24 @@ func (p *Parser) parseGenerateSeriesTableRef(ref TableRef, pos int) (TableRef, e
 	}
 	const maxGenerateSeriesRows = 1_000_000
 	var rows []SetValuesRow
+	var numBuf [24]byte
 	if stepVal > 0 && startVal <= stopVal {
 		count := (stopVal-startVal)/stepVal + 1
 		if count > maxGenerateSeriesRows {
 			return ref, p.errfHere("generate_series produces %d rows, exceeding maximum %d", count, maxGenerateSeriesRows)
 		}
-		rows = make([]SetValuesRow, 0, int(count))
+		n := int(count)
+		rows = make([]SetValuesRow, 0, n)
+		allVals := make([]SetValue, n)
+		idx := 0
 		for v := startVal; v <= stopVal; v += stepVal {
-			txt := p.internLowerASCII(strconv.FormatInt(v, 10))
+			txt := p.intern(strconv.AppendInt(numBuf[:0], v, 10))
+			allVals[idx] = SetValue{Operand: Operand{Kind: OperandNumber, Text: txt, Pos: pos}, Pos: pos}
 			rows = append(rows, SetValuesRow{
-				Values: []SetValue{{Operand: Operand{Kind: OperandNumber, Text: txt, Pos: pos}, Pos: pos}},
+				Values: allVals[idx : idx+1 : idx+1],
 				Pos:    pos,
 			})
+			idx++
 			if stopVal-v < stepVal {
 				break
 			}
@@ -3719,19 +3735,25 @@ func (p *Parser) parseGenerateSeriesTableRef(ref TableRef, pos int) (TableRef, e
 		if count > maxGenerateSeriesRows {
 			return ref, p.errfHere("generate_series produces %d rows, exceeding maximum %d", count, maxGenerateSeriesRows)
 		}
-		rows = make([]SetValuesRow, 0, int(count))
+		n := int(count)
+		rows = make([]SetValuesRow, 0, n)
+		allVals := make([]SetValue, n)
+		idx := 0
 		for v := startVal; v >= stopVal; v += stepVal {
-			txt := p.internLowerASCII(strconv.FormatInt(v, 10))
+			txt := p.intern(strconv.AppendInt(numBuf[:0], v, 10))
+			allVals[idx] = SetValue{Operand: Operand{Kind: OperandNumber, Text: txt, Pos: pos}, Pos: pos}
 			rows = append(rows, SetValuesRow{
-				Values: []SetValue{{Operand: Operand{Kind: OperandNumber, Text: txt, Pos: pos}, Pos: pos}},
+				Values: allVals[idx : idx+1 : idx+1],
 				Pos:    pos,
 			})
+			idx++
 			if v-stopVal < negStep {
 				break
 			}
 		}
 	}
-	return p.buildDerivedValuesTableRef(ref, alias, []string{colName}, rows, pos), nil
+	colNames := [1]string{colName}
+	return p.buildDerivedValuesTableRef(ref, alias, colNames[:], rows, pos), nil
 }
 
 func (p *Parser) buildDerivedValuesTableRef(
