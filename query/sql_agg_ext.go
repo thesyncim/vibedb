@@ -1275,6 +1275,9 @@ func (s *Statement) runExtAggIntoFrame(
 	if err := cancellationError(cancel); err != nil {
 		return Cursor{}, 0, err
 	}
+	if cur, handled, retained, herr := s.tryRunMultiColumnarTimeBucketInto(e, src, args, frame, rootIntermediate, resRows, resBytes); handled {
+		return cur, retained, herr
+	}
 
 	budget := &frame.intermediate
 	var charged int64
