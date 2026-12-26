@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -146,20 +147,25 @@ type rowDescTableCol struct {
 	hasColInfo bool
 }
 
+type rowDescTableColIndex struct {
+	entries []rowDescTableCol
+	byPath  *bytemap.Table[uint32]
+}
+
 type rowDescCatalog struct {
 	session            *session
 	epoch              uint64
 	epochProvider      BackendCatalogEpoch
 	cached             bool
 	tables             []sqldriver.TableInfo
-	tableByName        map[string]int
+	tableByName        *bytemap.Table[uint32]
 	hasMixedCaseTables bool
-	tableCols          []map[string]rowDescTableCol
+	tableCols          []rowDescTableColIndex
 	tableOIDsInline    [16]uint32
 	tableOIDsExtra     []uint32
 	tableOIDDone       int
 	views              []sqldriver.ViewInfo
-	viewByName         map[string]int
+	viewByName         *bytemap.Table[uint32]
 	hasMixedCaseViews  bool
 	viewsLoaded        bool
 	viewOIDs           []uint32
@@ -191,10 +197,10 @@ func (c *rowDescCatalog) initTables(tables []sqldriver.TableInfo) {
 		c.tableOIDsExtra = make([]uint32, len(tables)-len(c.tableOIDsInline))
 	}
 	if c.cached && len(tables) > 0 {
-		c.tableByName = make(map[string]int, len(tables))
+		c.tableByName = bytemap.NewTable[uint32](len(tables))
 		for i := range tables {
 			name := tables[i].Name
-			c.tableByName[name] = i
+			c.tableByName.PutString(name, uint32(i))
 			if !c.hasMixedCaseTables && hasASCIIUpper(name) {
 				c.hasMixedCaseTables = true
 			}
@@ -215,8 +221,8 @@ func (c *rowDescCatalog) findTable(name string) (int, bool) {
 		return -1, false
 	}
 	if c.tableByName != nil {
-		if idx, ok := c.tableByName[name]; ok {
-			return idx, true
+		if idx, ok := c.tableByName.GetString(name); ok {
+			return int(idx), true
 		}
 		if c.hasMixedCaseTables || hasASCIIUpper(name) {
 			for i := range c.tables {
@@ -315,10 +321,10 @@ func (c *rowDescCatalog) loadViews() {
 	c.views = views
 	c.viewOIDs = make([]uint32, len(views))
 	if c.cached {
-		c.viewByName = make(map[string]int, len(views))
+		c.viewByName = bytemap.NewTable[uint32](len(views))
 		for i := range views {
 			name := views[i].Name
-			c.viewByName[name] = i
+			c.viewByName.PutString(name, uint32(i))
 			if !c.hasMixedCaseViews && hasASCIIUpper(name) {
 				c.hasMixedCaseViews = true
 			}
@@ -335,8 +341,8 @@ func (c *rowDescCatalog) findView(name string) (int, bool) {
 		return -1, false
 	}
 	if c.viewByName != nil {
-		if idx, ok := c.viewByName[name]; ok {
-			return idx, true
+		if idx, ok := c.viewByName.GetString(name); ok {
+			return int(idx), true
 		}
 		if c.hasMixedCaseViews || hasASCIIUpper(name) {
 			for i := range c.views {
@@ -409,42 +415,47 @@ func (c *rowDescCatalog) viewColumns(idx, depth int) []colOrigin {
 	return out
 }
 
-func (c *rowDescCatalog) ensureTableCols(idx int) map[string]rowDescTableCol {
+func (c *rowDescCatalog) ensureTableCols(idx int) *rowDescTableColIndex {
 	if idx < 0 || idx >= len(c.tables) {
 		return nil
 	}
 	if c.tableCols == nil {
-		c.tableCols = make([]map[string]rowDescTableCol, len(c.tables))
+		c.tableCols = make([]rowDescTableColIndex, len(c.tables))
 	}
-	if cols := c.tableCols[idx]; cols != nil {
-		return cols
+	slot := &c.tableCols[idx]
+	if slot.byPath != nil {
+		return slot
 	}
 	info := &c.tables[idx]
-	cols := make(map[string]rowDescTableCol, len(info.Columns)+1)
+	capHint := len(info.Columns) + 1
+	entries := make([]rowDescTableCol, 0, capHint)
+	byPath := bytemap.NewTable[uint32](capHint)
 	attnum := int32(0)
 	// 1. Declared schema columns in catalog order, skipping duplicates.
 	for i := range info.Columns {
 		p := info.Columns[i].Path
-		if _, dup := cols[p]; dup {
+		if byPath.HasString(p) {
 			continue
 		}
 		attnum++
 		if attnum > math.MaxInt16 {
 			break
 		}
-		cols[p] = rowDescTableCol{
+		byPath.PutString(p, uint32(len(entries)))
+		entries = append(entries, rowDescTableCol{
 			attrNum:    int16(attnum),
 			colInfo:    info.Columns[i],
 			hasColInfo: true,
-		}
+		})
 	}
 	// 2. Primary key pointer (e.g. schema-free table with PRIMARY KEY (id)).
 	if info.PrimaryKey != "" && attnum < math.MaxInt16 {
-		if _, seen := cols[info.PrimaryKey]; !seen {
+		if !byPath.HasString(info.PrimaryKey) {
 			attnum++
-			cols[info.PrimaryKey] = rowDescTableCol{
+			byPath.PutString(info.PrimaryKey, uint32(len(entries)))
+			entries = append(entries, rowDescTableCol{
 				attrNum: int16(attnum),
-			}
+			})
 		}
 	}
 	// 3. Indexed pointers not in schema or primary key.
@@ -453,20 +464,22 @@ func (c *rowDescCatalog) ensureTableCols(idx int) map[string]rowDescTableCol {
 			break
 		}
 		for _, ptr := range info.Indexes[ii].Paths {
-			if _, seen := cols[ptr]; seen {
+			if byPath.HasString(ptr) {
 				continue
 			}
 			attnum++
 			if attnum > math.MaxInt16 {
 				break
 			}
-			cols[ptr] = rowDescTableCol{
+			byPath.PutString(ptr, uint32(len(entries)))
+			entries = append(entries, rowDescTableCol{
 				attrNum: int16(attnum),
-			}
+			})
 		}
 	}
-	c.tableCols[idx] = cols
-	return cols
+	slot.entries = entries
+	slot.byPath = byPath
+	return slot
 }
 
 func (c *rowDescCatalog) lookupTableColumnBytes(idx int, ptr []byte) (rowDescTableCol, bool) {
@@ -475,11 +488,14 @@ func (c *rowDescCatalog) lookupTableColumnBytes(idx int, ptr []byte) (rowDescTab
 	}
 	if c.cached || len(c.tables[idx].Columns) >= 16 {
 		cols := c.ensureTableCols(idx)
-		if cols == nil {
+		if cols == nil || cols.byPath == nil {
 			return rowDescTableCol{}, false
 		}
-		entry, ok := cols[string(ptr)]
-		return entry, ok
+		entryIdx, ok := cols.byPath.Get(ptr)
+		if !ok {
+			return rowDescTableCol{}, false
+		}
+		return cols.entries[entryIdx], true
 	}
 	attrNum, colInfo, hasCol, ok := lookupTableColumn(c.tables[idx], string(ptr))
 	if !ok {

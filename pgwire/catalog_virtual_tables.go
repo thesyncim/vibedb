@@ -9,8 +9,165 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
+
+// catalogRowBuilder stores text result cells in parallel contiguous value and
+// validity slices so virtual catalog and psql shim builders avoid per-cell heap
+// string pointers and per-row []*string slice allocations while constructing
+// rows. materialize() points directly into vals without copying strings.
+type catalogRowBuilder struct {
+	ncols int
+	vals  []string
+	valid []bool
+}
+
+func newCatalogRowBuilder(ncols, rowHint int) catalogRowBuilder {
+	if rowHint > 0 && ncols > 0 {
+		capCells := ncols * rowHint
+		return catalogRowBuilder{
+			ncols: ncols,
+			vals:  make([]string, 0, capCells),
+			valid: make([]bool, 0, capCells),
+		}
+	}
+	return catalogRowBuilder{ncols: ncols}
+}
+
+func (b *catalogRowBuilder) rowCount() int {
+	if b.ncols <= 0 {
+		return 0
+	}
+	return len(b.vals) / b.ncols
+}
+
+func (b *catalogRowBuilder) add(val string) {
+	b.vals = append(b.vals, val)
+	b.valid = append(b.valid, true)
+}
+
+func (b *catalogRowBuilder) addNull() {
+	b.vals = append(b.vals, "")
+	b.valid = append(b.valid, false)
+}
+
+func (b *catalogRowBuilder) addOpt(val string, valid bool) {
+	if valid {
+		b.vals = append(b.vals, val)
+		b.valid = append(b.valid, true)
+	} else {
+		b.vals = append(b.vals, "")
+		b.valid = append(b.valid, false)
+	}
+}
+
+func (b *catalogRowBuilder) addBool(v bool) {
+	if v {
+		b.add("t")
+	} else {
+		b.add("f")
+	}
+}
+
+func (b *catalogRowBuilder) addInt64(n int64) {
+	b.add(strconv.FormatInt(n, 10))
+}
+
+func (b *catalogRowBuilder) addUint64(n uint64) {
+	b.add(strconv.FormatUint(n, 10))
+}
+
+type catalogCell struct {
+	val   string
+	valid bool
+}
+
+func (b *catalogRowBuilder) cell(row, col int) catalogCell {
+	idx := row*b.ncols + col
+	return catalogCell{val: b.vals[idx], valid: b.valid[idx]}
+}
+
+// materialize packs all rows by pointing directly into the contiguous vals
+// slice (zero string copy, 2 heap allocations for ptrs + row headers).
+func (b *catalogRowBuilder) materialize() [][]*string {
+	nrows := b.rowCount()
+	if nrows == 0 {
+		return nil
+	}
+	total := nrows * b.ncols
+	ptrs := make([]*string, total)
+	rows := make([][]*string, nrows)
+	for i := range total {
+		if b.valid[i] {
+			ptrs[i] = &b.vals[i]
+		}
+	}
+	for r := range nrows {
+		off := r * b.ncols
+		rows[r] = ptrs[off : off+b.ncols : off+b.ncols]
+	}
+	return rows
+}
+
+func (b *catalogRowBuilder) materializeSelected(rowIdxs, projIdxs []int) [][]*string {
+	nrows := len(rowIdxs)
+	ncols := len(projIdxs)
+	if nrows == 0 {
+		return nil
+	}
+	total := nrows * ncols
+	ptrs := make([]*string, total)
+	rows := make([][]*string, nrows)
+	pos := 0
+	for r, ri := range rowIdxs {
+		base := ri * b.ncols
+		for _, ci := range projIdxs {
+			idx := base + ci
+			if b.valid[idx] {
+				ptrs[pos] = &b.vals[idx]
+			}
+			pos++
+		}
+		off := r * ncols
+		rows[r] = ptrs[off : off+ncols : off+ncols]
+	}
+	return rows
+}
+
+func findCatalogColIndex(cols []column, name string) (int, bool) {
+	for i := range cols {
+		if eqFoldASCIIUpper(cols[i].name, name) || asciiLowerIfUpper(cols[i].name) == name {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func resolveCatalogProjection(allCols []column, q *virtualCatalogQuery) ([]column, []int, bool) {
+	if q.star {
+		idxs := make([]int, len(allCols))
+		for i := range idxs {
+			idxs[i] = i
+		}
+		return allCols, idxs, true
+	}
+	projCols := make([]column, len(q.proj))
+	projIdxs := make([]int, len(q.proj))
+	for i, p := range q.proj {
+		idx, exists := findCatalogColIndex(allCols, p.col)
+		if !exists {
+			return nil, nil, false
+		}
+		projIdxs[i] = idx
+		col := allCols[idx]
+		if p.alias != "" {
+			col.name = p.alias
+		}
+		projCols[i] = col
+	}
+	return projCols, projIdxs, true
+}
 
 // virtualCatalogShim answers ad-hoc SELECT queries against standard PostgreSQL
 // catalog views (information_schema.tables, information_schema.columns,
@@ -44,7 +201,7 @@ func (s *session) virtualCatalogShim(
 
 func (s *session) virtualCatalogRows(q virtualCatalogQuery, describe bool) (*fixedResult, bool, error) {
 	var allCols []column
-	var allRows [][]*string
+	var table catalogRowBuilder
 	switch q.table {
 	case "vibedb_jobs":
 		source, ok := s.sql.(interface {
@@ -55,32 +212,39 @@ func (s *session) virtualCatalogRows(q virtualCatalogQuery, describe bool) (*fix
 		}
 		allCols = textCols("id", "table_name", "operation", "state", "kind", "progress")
 		if describe {
+			table = newCatalogRowBuilder(len(allCols), 0)
 			break
 		}
 		jobs, err := source.Jobs(s.operationContext())
 		if err != nil {
 			return nil, true, err
 		}
-
+		table = newCatalogRowBuilder(len(allCols), len(jobs))
 		for _, job := range jobs {
-			allRows = append(allRows, []*string{strPtr(strconv.FormatUint(job.ID, 10)), strPtr(job.Table), strPtr(job.Operation), strPtr(job.State), strPtr(job.Kind), strPtr(strconv.FormatUint(job.Progress, 10))})
+			table.addUint64(job.ID)
+			table.add(job.Table)
+			table.add(job.Operation)
+			table.add(job.State)
+			table.add(job.Kind)
+			table.addUint64(job.Progress)
 		}
 	case "pg_catalog.pg_stat_activity", "pg_stat_activity":
-		allCols, allRows = buildStatActivityRows(s.server)
+		allCols, table = buildStatActivityTable(s.server)
 	case "pg_catalog.pg_stat_statements", "pg_stat_statements":
-		allCols, allRows = buildStatStatementsRows(s.server)
+		allCols, table = buildStatStatementsTable(s.server)
 	case "pg_catalog.pg_settings", "pg_settings":
-		allCols, allRows = s.buildSettingsRows()
+		cols, rows := s.buildSettingsRows()
+		return filterSortProjectFixedRows(cols, rows, &q)
 	case "pg_catalog.pg_db_role_setting", "pg_db_role_setting":
-		var err error
-		allCols, allRows, err = s.buildDBRoleSettingRows()
+		cols, rows, err := s.buildDBRoleSettingRows()
 		if err != nil {
 			return nil, true, err
 		}
+		return filterSortProjectFixedRows(cols, rows, &q)
 	case "pg_catalog.pg_sequences", "pg_sequences", "information_schema.sequences":
 		meta := s.server.catalogMetaSnapshot()
 		seqs := s.probeSequenceLastValues(meta)
-		allCols, allRows = buildSequenceCatalogRows(q.table, s.database, s.user, seqs)
+		allCols, table = buildSequenceCatalogTable(q.table, s.database, s.user, seqs)
 	default:
 		tables, err := s.sql.Tables(s.operationContext())
 		if err != nil {
@@ -95,33 +259,84 @@ func (s *session) virtualCatalogRows(q virtualCatalogQuery, describe bool) (*fix
 			}
 		}
 		meta := s.server.catalogMetaSnapshot()
-		allCols, allRows = buildVirtualCatalogRowsWithMeta(q.table, s.database, s.user, tables, views, meta)
+		allCols, table = buildVirtualCatalogTableWithMeta(q.table, s.database, s.user, tables, views, meta)
 	}
 	if len(allCols) == 0 {
 		return nil, false, nil
 	}
-	colIndex := make(map[string]int, len(allCols))
-	for i, c := range allCols {
-		colIndex[asciiLowerIfUpper(c.name)] = i
+
+	predIdxs := make([]int, len(q.preds))
+	for i, pred := range q.preds {
+		idx, exists := findCatalogColIndex(allCols, pred.col)
+		if !exists {
+			return nil, false, nil
+		}
+		predIdxs[i] = idx
 	}
 
-	// Filter rows by WHERE predicates.
+	nrows := table.rowCount()
+	matched := make([]int, 0, nrows)
+	for r := range nrows {
+		ok := true
+		for pi, pred := range q.preds {
+			c := table.cell(r, predIdxs[pi])
+			if pred.isNullCheck {
+				if pred.negated == !c.valid {
+					ok = false
+					break
+				}
+				continue
+			}
+			if !c.valid || (pred.negated && c.val == pred.val) || (!pred.negated && c.val != pred.val) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			matched = append(matched, r)
+		}
+	}
+
+	if q.orderCol != "" {
+		if idx, exists := findCatalogColIndex(allCols, q.orderCol); exists {
+			mode := virtualCatalogSortMode(q.orderCol)
+			sort.SliceStable(matched, func(i, j int) bool {
+				return compareVirtualCatalogCellVal(table.cell(matched[i], idx), table.cell(matched[j], idx), mode, q.orderDesc)
+			})
+		}
+	}
+
+	if q.limit >= 0 && q.limit < len(matched) {
+		matched = matched[:q.limit]
+	}
+
+	projCols, projIdxs, ok := resolveCatalogProjection(allCols, &q)
+	if !ok {
+		return nil, false, nil
+	}
+	return catalogResult(projCols, table.materializeSelected(matched, projIdxs)), true, nil
+}
+
+func filterSortProjectFixedRows(allCols []column, allRows [][]*string, q *virtualCatalogQuery) (*fixedResult, bool, error) {
+	if len(allCols) == 0 {
+		return nil, false, nil
+	}
+	predIdxs := make([]int, len(q.preds))
+	for i, pred := range q.preds {
+		idx, exists := findCatalogColIndex(allCols, pred.col)
+		if !exists {
+			return nil, false, nil
+		}
+		predIdxs[i] = idx
+	}
 	filtered := make([][]*string, 0, len(allRows))
 	for _, row := range allRows {
 		match := true
-		for _, pred := range q.preds {
-			idx, exists := colIndex[pred.col]
-			if !exists {
-				return nil, false, nil
-			}
+		for pi, pred := range q.preds {
+			idx := predIdxs[pi]
 			if pred.isNullCheck {
 				isNull := row[idx] == nil
-				if pred.negated {
-					if isNull {
-						match = false
-						break
-					}
-				} else if !isNull {
+				if pred.negated == isNull {
 					match = false
 					break
 				}
@@ -132,59 +347,38 @@ func (s *session) virtualCatalogRows(q virtualCatalogQuery, describe bool) (*fix
 				break
 			}
 			val := *row[idx]
-			if pred.negated {
-				if val == pred.val {
-					match = false
-					break
-				}
-			} else {
-				if val != pred.val {
-					match = false
-					break
-				}
+			if (pred.negated && val == pred.val) || (!pred.negated && val != pred.val) {
+				match = false
+				break
 			}
 		}
 		if match {
 			filtered = append(filtered, row)
 		}
 	}
-
-	// Sort if ORDER BY was specified.
 	if q.orderCol != "" {
-		if idx, exists := colIndex[q.orderCol]; exists {
+		if idx, exists := findCatalogColIndex(allCols, q.orderCol); exists {
 			mode := virtualCatalogSortMode(q.orderCol)
 			sort.SliceStable(filtered, func(i, j int) bool {
 				return compareVirtualCatalogCell(filtered[i][idx], filtered[j][idx], mode, q.orderDesc)
 			})
 		}
 	}
-
-	// Apply LIMIT.
 	if q.limit >= 0 && q.limit < len(filtered) {
 		filtered = filtered[:q.limit]
 	}
-
-	// Project columns.
 	if q.star {
 		return catalogResult(allCols, filtered), true, nil
 	}
-	projCols := make([]column, len(q.proj))
-	projIdxs := make([]int, len(q.proj))
-	for i, p := range q.proj {
-		idx, exists := colIndex[p.col]
-		if !exists {
-			return nil, false, nil
-		}
-		projIdxs[i] = idx
-		col := allCols[idx]
-		if p.alias != "" {
-			col.name = p.alias
-		}
-		projCols[i] = col
+	projCols, projIdxs, ok := resolveCatalogProjection(allCols, q)
+	if !ok {
+		return nil, false, nil
 	}
 	projRows := make([][]*string, len(filtered))
+	ptrs := make([]*string, len(filtered)*len(projIdxs))
 	for r, row := range filtered {
-		out := make([]*string, len(projIdxs))
+		off := r * len(projIdxs)
+		out := ptrs[off : off+len(projIdxs) : off+len(projIdxs)]
 		for i, idx := range projIdxs {
 			out[i] = row[idx]
 		}
@@ -220,6 +414,17 @@ func virtualCatalogSortMode(col string) virtualCatalogSortKind {
 // compareVirtualCatalogCell defines a strict weak ordering over virtual catalog
 // cells using column-typed comparisons so int64 columns (such as 64-bit queryid)
 // never lose precision via float64 and mixed text values never create cycles.
+func compareVirtualCatalogCellVal(ac, bc catalogCell, mode virtualCatalogSortKind, desc bool) bool {
+	var a, b string
+	if ac.valid {
+		a = ac.val
+	}
+	if bc.valid {
+		b = bc.val
+	}
+	return compareVirtualCatalogStrings(a, b, mode, desc)
+}
+
 func compareVirtualCatalogCell(ap, bp *string, mode virtualCatalogSortKind, desc bool) bool {
 	var a, b string
 	if ap != nil {
@@ -228,6 +433,10 @@ func compareVirtualCatalogCell(ap, bp *string, mode virtualCatalogSortKind, desc
 	if bp != nil {
 		b = *bp
 	}
+	return compareVirtualCatalogStrings(a, b, mode, desc)
+}
+
+func compareVirtualCatalogStrings(a, b string, mode virtualCatalogSortKind, desc bool) bool {
 	switch mode {
 	case virtualSortInt64:
 		ia, errA := strconv.ParseInt(a, 10, 64)
@@ -547,29 +756,27 @@ func splitTopLevelAND(s string) []string {
 	return out
 }
 
-func buildStatActivityRows(srv *Server) ([]column, [][]*string) {
+func buildStatActivityTable(srv *Server) ([]column, catalogRowBuilder) {
 	cols := textCols("pid", "datname", "usename", "application_name", "client_addr", "backend_start", "state", "query")
 	if srv == nil {
-		return cols, nil
+		return cols, newCatalogRowBuilder(len(cols), 0)
 	}
 	snaps := srv.activitySnapshot()
-	rows := make([][]*string, 0, len(snaps))
+	b := newCatalogRowBuilder(len(cols), len(snaps))
 	for _, a := range snaps {
-		rows = append(rows, []*string{
-			strPtr(strconv.FormatInt(int64(a.pid), 10)),
-			strPtr(a.datname),
-			strPtr(a.usename),
-			strPtr(a.appName),
-			strPtr(a.clientAddr),
-			strPtr(a.backendStart),
-			strPtr(a.state),
-			strPtr(a.query),
-		})
+		b.addInt64(int64(a.pid))
+		b.add(a.datname)
+		b.add(a.usename)
+		b.add(a.appName)
+		b.add(a.clientAddr)
+		b.add(a.backendStart)
+		b.add(a.state)
+		b.add(a.query)
 	}
-	return cols, rows
+	return cols, b
 }
 
-func buildStatStatementsRows(srv *Server) ([]column, [][]*string) {
+func buildStatStatementsTable(srv *Server) ([]column, catalogRowBuilder) {
 	cols := textCols(
 		"queryid",
 		"datname",
@@ -583,25 +790,23 @@ func buildStatStatementsRows(srv *Server) ([]column, [][]*string) {
 		"query",
 	)
 	if srv == nil {
-		return cols, nil
+		return cols, newCatalogRowBuilder(len(cols), 0)
 	}
 	snaps := srv.statementStatsSnapshot()
-	rows := make([][]*string, 0, len(snaps))
+	b := newCatalogRowBuilder(len(cols), len(snaps))
 	for _, st := range snaps {
-		rows = append(rows, []*string{
-			strPtr(strconv.FormatInt(st.queryID, 10)),
-			strPtr(st.datname),
-			strPtr(st.usename),
-			strPtr(strconv.FormatUint(st.calls, 10)),
-			strPtr(strconv.FormatFloat(st.totalExecTime, 'f', 3, 64)),
-			strPtr(strconv.FormatFloat(st.minExecTime, 'f', 3, 64)),
-			strPtr(strconv.FormatFloat(st.maxExecTime, 'f', 3, 64)),
-			strPtr(strconv.FormatFloat(st.meanExecTime, 'f', 3, 64)),
-			strPtr(strconv.FormatInt(st.rows, 10)),
-			strPtr(st.query),
-		})
+		b.addInt64(st.queryID)
+		b.add(st.datname)
+		b.add(st.usename)
+		b.addUint64(st.calls)
+		b.add(strconv.FormatFloat(st.totalExecTime, 'f', 3, 64))
+		b.add(strconv.FormatFloat(st.minExecTime, 'f', 3, 64))
+		b.add(strconv.FormatFloat(st.maxExecTime, 'f', 3, 64))
+		b.add(strconv.FormatFloat(st.meanExecTime, 'f', 3, 64))
+		b.addInt64(st.rows)
+		b.add(st.query)
 	}
-	return cols, rows
+	return cols, b
 }
 
 func (s *session) probeSequenceCurrval(name string) (int64, bool) {
@@ -683,10 +888,10 @@ func (s *session) probeSequenceLastValues(meta *catalogMetadataSnapshot) []catal
 	return live
 }
 
-func buildSequenceCatalogRows(
+func buildSequenceCatalogTable(
 	tableName, database, user string,
 	seqs []catalogSequenceMeta,
-) ([]column, [][]*string) {
+) ([]column, catalogRowBuilder) {
 	switch tableName {
 	case "pg_catalog.pg_sequences", "pg_sequences":
 		cols := textCols(
@@ -702,31 +907,29 @@ func buildSequenceCatalogRows(
 			"cache_size",
 			"last_value",
 		)
-		rows := make([][]*string, 0, len(seqs))
+		b := newCatalogRowBuilder(len(cols), len(seqs))
 		for _, seq := range seqs {
 			cycleStr := "false"
 			if seq.Cycle {
 				cycleStr = "true"
 			}
-			var lastPtr *string
+			b.add("public")
+			b.add(seq.Name)
+			b.add(user)
+			b.add(seq.DataType)
+			b.addInt64(seq.StartValue)
+			b.addInt64(seq.MinValue)
+			b.addInt64(seq.MaxValue)
+			b.addInt64(seq.IncrementBy)
+			b.add(cycleStr)
+			b.addInt64(seq.CacheSize)
 			if seq.HasLast {
-				lastPtr = strPtr(strconv.FormatInt(seq.LastValue, 10))
+				b.addInt64(seq.LastValue)
+			} else {
+				b.addNull()
 			}
-			rows = append(rows, []*string{
-				strPtr("public"),
-				strPtr(seq.Name),
-				strPtr(user),
-				strPtr(seq.DataType),
-				strPtr(strconv.FormatInt(seq.StartValue, 10)),
-				strPtr(strconv.FormatInt(seq.MinValue, 10)),
-				strPtr(strconv.FormatInt(seq.MaxValue, 10)),
-				strPtr(strconv.FormatInt(seq.IncrementBy, 10)),
-				strPtr(cycleStr),
-				strPtr(strconv.FormatInt(seq.CacheSize, 10)),
-				lastPtr,
-			})
 		}
-		return cols, rows
+		return cols, b
 	case "information_schema.sequences":
 		cols := textCols(
 			"sequence_catalog",
@@ -742,30 +945,28 @@ func buildSequenceCatalogRows(
 			"increment",
 			"cycle_option",
 		)
-		rows := make([][]*string, 0, len(seqs))
+		b := newCatalogRowBuilder(len(cols), len(seqs))
 		for _, seq := range seqs {
 			cycleOpt := "NO"
 			if seq.Cycle {
 				cycleOpt = "YES"
 			}
-			rows = append(rows, []*string{
-				strPtr(database),
-				strPtr("public"),
-				strPtr(seq.Name),
-				strPtr(seq.DataType),
-				strPtr(catalogSequenceNumericPrecision(seq.DataType)),
-				strPtr("2"),
-				strPtr("0"),
-				strPtr(strconv.FormatInt(seq.StartValue, 10)),
-				strPtr(strconv.FormatInt(seq.MinValue, 10)),
-				strPtr(strconv.FormatInt(seq.MaxValue, 10)),
-				strPtr(strconv.FormatInt(seq.IncrementBy, 10)),
-				strPtr(cycleOpt),
-			})
+			b.add(database)
+			b.add("public")
+			b.add(seq.Name)
+			b.add(seq.DataType)
+			b.add(catalogSequenceNumericPrecision(seq.DataType))
+			b.add("2")
+			b.add("0")
+			b.addInt64(seq.StartValue)
+			b.addInt64(seq.MinValue)
+			b.addInt64(seq.MaxValue)
+			b.addInt64(seq.IncrementBy)
+			b.add(cycleOpt)
 		}
-		return cols, rows
+		return cols, b
 	default:
-		return nil, nil
+		return nil, catalogRowBuilder{}
 	}
 }
 
@@ -777,11 +978,19 @@ func buildVirtualCatalogRows(
 	return buildVirtualCatalogRowsWithMeta(tableName, database, user, tables, views, nil)
 }
 
+func buildVirtualCatalogRowsWithMeta(
+	tableName, database, user string,
+	tables []sqldriver.TableInfo,
+	views []sqldriver.ViewInfo,
+	meta *catalogMetadataSnapshot,
+) ([]column, [][]*string) {
+	cols, b := buildVirtualCatalogTableWithMeta(tableName, database, user, tables, views, meta)
+	return cols, b.materialize()
+}
+
 func tablePrimaryKeyColumns(t sqldriver.TableInfo, meta *catalogMetadataSnapshot) []string {
-	if meta != nil {
-		if tm, ok := meta.tables[t.Name]; ok && len(tm.PrimaryKey) > 0 {
-			return tm.PrimaryKey
-		}
+	if tm, ok := meta.tableByName(t.Name); ok && len(tm.PrimaryKey) > 0 {
+		return tm.PrimaryKey
 	}
 	if t.PrimaryKey != "" {
 		return []string{strings.TrimPrefix(t.PrimaryKey, "/")}
@@ -791,15 +1000,9 @@ func tablePrimaryKeyColumns(t sqldriver.TableInfo, meta *catalogMetadataSnapshot
 
 func tableUniqueConstraints(t sqldriver.TableInfo, meta *catalogMetadataSnapshot) []catalogUniqueMeta {
 	var out []catalogUniqueMeta
-	seenCols := make(map[string]struct{})
-	if meta != nil {
-		if tm, ok := meta.tables[t.Name]; ok {
-			for _, u := range tm.Uniques {
-				key := strings.Join(u.Columns, "\x00")
-				seenCols[key] = struct{}{}
-				out = append(out, u)
-			}
-		}
+	if tm, ok := meta.tableByName(t.Name); ok && len(tm.Uniques) > 0 {
+		out = make([]catalogUniqueMeta, len(tm.Uniques))
+		copy(out, tm.Uniques)
 	}
 	for _, idx := range t.Indexes {
 		if !idx.Unique {
@@ -809,11 +1012,16 @@ func tableUniqueConstraints(t sqldriver.TableInfo, meta *catalogMetadataSnapshot
 		for i, p := range idx.Paths {
 			cols[i] = strings.TrimPrefix(p, "/")
 		}
-		key := strings.Join(cols, "\x00")
-		if _, exists := seenCols[key]; exists {
+		dup := false
+		for i := range out {
+			if slices.Equal(out[i].Columns, cols) {
+				dup = true
+				break
+			}
+		}
+		if dup {
 			continue
 		}
-		seenCols[key] = struct{}{}
 		out = append(out, catalogUniqueMeta{Name: idx.Name, Columns: cols})
 	}
 	return out
@@ -834,13 +1042,41 @@ func sameColumnSet(a, b []string) bool {
 	return true
 }
 
+func buildTableNameIndex(tables []sqldriver.TableInfo) *bytemap.Table[uint32] {
+	if len(tables) <= catalogMetaIndexThreshold {
+		return nil
+	}
+	idx := bytemap.NewTable[uint32](len(tables))
+	for i := range tables {
+		idx.PutString(tables[i].Name, uint32(i))
+	}
+	return idx
+}
+
+func lookupTableInfoByName(tables []sqldriver.TableInfo, idx *bytemap.Table[uint32], name string) (sqldriver.TableInfo, bool) {
+	if idx != nil {
+		i, ok := idx.GetString(name)
+		if !ok {
+			return sqldriver.TableInfo{}, false
+		}
+		return tables[i], true
+	}
+	for i := range tables {
+		if tables[i].Name == name {
+			return tables[i], true
+		}
+	}
+	return sqldriver.TableInfo{}, false
+}
+
 func resolveReferencedUniqueConstraint(
 	refTable string,
 	refCols []string,
-	tableByName map[string]sqldriver.TableInfo,
+	tables []sqldriver.TableInfo,
+	tableIdx *bytemap.Table[uint32],
 	meta *catalogMetadataSnapshot,
 ) (string, []string) {
-	t, ok := tableByName[refTable]
+	t, ok := lookupTableInfoByName(tables, tableIdx, refTable)
 	if !ok {
 		return refTable + "_pkey", nil
 	}
@@ -856,26 +1092,32 @@ func resolveReferencedUniqueConstraint(
 	return refTable + "_pkey", pkCols
 }
 
-func buildVirtualCatalogRowsWithMeta(
+func buildVirtualCatalogTableWithMeta(
 	tableName, database, user string,
 	tables []sqldriver.TableInfo,
 	views []sqldriver.ViewInfo,
 	meta *catalogMetadataSnapshot,
-) ([]column, [][]*string) {
+) ([]column, catalogRowBuilder) {
 	switch tableName {
 	case "information_schema.tables":
 		cols := textCols("table_catalog", "table_schema", "table_name", "table_type")
-		rows := make([][]*string, 0, len(tables)+len(views))
+		b := newCatalogRowBuilder(len(cols), len(tables)+len(views))
 		for _, t := range tables {
 			if t.MaterializedView != nil {
 				continue
 			}
-			rows = append(rows, []*string{strPtr(database), strPtr("public"), strPtr(t.Name), strPtr("BASE TABLE")})
+			b.add(database)
+			b.add("public")
+			b.add(t.Name)
+			b.add("BASE TABLE")
 		}
 		for _, v := range views {
-			rows = append(rows, []*string{strPtr(database), strPtr("public"), strPtr(v.Name), strPtr("VIEW")})
+			b.add(database)
+			b.add("public")
+			b.add(v.Name)
+			b.add("VIEW")
 		}
-		return cols, rows
+		return cols, b
 	case "information_schema.columns":
 		cols := textCols(
 			"table_catalog",
@@ -891,65 +1133,67 @@ func buildVirtualCatalogRowsWithMeta(
 			"is_generated",
 			"generation_expression",
 		)
-		var rows [][]*string
+		colHint := 0
+		for i := range tables {
+			colHint += len(tables[i].Columns)
+		}
+		b := newCatalogRowBuilder(len(cols), colHint)
 		for _, t := range tables {
-			var tm catalogTableMeta
-			hasTM := false
-			if meta != nil {
-				tm, hasTM = meta.tables[t.Name]
-			}
+			tm, hasTM := meta.tableByName(t.Name)
 			for i, c := range t.Columns {
 				nullable := "YES"
 				if c.Required {
 					nullable = "NO"
 				}
 				colName := strings.TrimPrefix(c.Path, "/")
-				var colDefault, idGen, genExpr *string
+				var colDefault, idGen, genExpr string
+				var hasDefault, hasIDGen, hasGenExpr bool
 				isIdentity := "NO"
 				isGenerated := "NEVER"
 				if hasTM {
-					if cm, ok := tm.Columns[colName]; ok {
+					if cm, ok := tm.columnByName(colName); ok {
 						if cm.DefaultSQL != "" {
-							colDefault = strPtr(cm.DefaultSQL)
+							colDefault, hasDefault = cm.DefaultSQL, true
 						}
 						if cm.IsIdentity {
 							isIdentity = "YES"
 							if cm.IdentityGeneration != "" {
-								idGen = strPtr(cm.IdentityGeneration)
+								idGen, hasIDGen = cm.IdentityGeneration, true
 							}
 						}
 						if cm.IsGenerated {
 							isGenerated = "ALWAYS"
 							if cm.GenerationExpr != "" {
-								genExpr = strPtr(cm.GenerationExpr)
+								genExpr, hasGenExpr = cm.GenerationExpr, true
 							}
 						}
 					}
 				}
-				rows = append(rows, []*string{
-					strPtr(database),
-					strPtr("public"),
-					strPtr(t.Name),
-					strPtr(colName),
-					strPtr(strconv.Itoa(i + 1)),
-					colDefault,
-					strPtr(nullable),
-					strPtr(asciiLowerIfUpper(c.Types.String())),
-					strPtr(isIdentity),
-					idGen,
-					strPtr(isGenerated),
-					genExpr,
-				})
+				b.add(database)
+				b.add("public")
+				b.add(t.Name)
+				b.add(colName)
+				b.addInt64(int64(i + 1))
+				b.addOpt(colDefault, hasDefault)
+				b.add(nullable)
+				b.add(asciiLowerIfUpper(c.Types.String()))
+				b.add(isIdentity)
+				b.addOpt(idGen, hasIDGen)
+				b.add(isGenerated)
+				b.addOpt(genExpr, hasGenExpr)
 			}
 		}
-		return cols, rows
+		return cols, b
 	case "information_schema.views":
 		cols := textCols("table_catalog", "table_schema", "table_name", "view_definition")
-		rows := make([][]*string, 0, len(views))
+		b := newCatalogRowBuilder(len(cols), len(views))
 		for _, v := range views {
-			rows = append(rows, []*string{strPtr(database), strPtr("public"), strPtr(v.Name), strPtr(v.Query)})
+			b.add(database)
+			b.add("public")
+			b.add(v.Name)
+			b.add(v.Query)
 		}
-		return cols, rows
+		return cols, b
 	case "information_schema.table_constraints":
 		cols := textCols(
 			"constraint_catalog",
@@ -963,20 +1207,18 @@ func buildVirtualCatalogRowsWithMeta(
 			"initially_deferred",
 			"enforced",
 		)
-		var rows [][]*string
+		b := newCatalogRowBuilder(len(cols), len(tables)*2)
 		appendRow := func(cName, tName, cType string) {
-			rows = append(rows, []*string{
-				strPtr(database),
-				strPtr("public"),
-				strPtr(cName),
-				strPtr(database),
-				strPtr("public"),
-				strPtr(tName),
-				strPtr(cType),
-				strPtr("NO"),
-				strPtr("NO"),
-				strPtr("YES"),
-			})
+			b.add(database)
+			b.add("public")
+			b.add(cName)
+			b.add(database)
+			b.add("public")
+			b.add(tName)
+			b.add(cType)
+			b.add("NO")
+			b.add("NO")
+			b.add("YES")
 		}
 		for _, t := range tables {
 			if pkCols := tablePrimaryKeyColumns(t, meta); len(pkCols) > 0 {
@@ -985,18 +1227,16 @@ func buildVirtualCatalogRowsWithMeta(
 			for _, u := range tableUniqueConstraints(t, meta) {
 				appendRow(u.Name, t.Name, "UNIQUE")
 			}
-			if meta != nil {
-				if tm, ok := meta.tables[t.Name]; ok {
-					for _, fk := range tm.ForeignKeys {
-						appendRow(fk.Name, t.Name, "FOREIGN KEY")
-					}
-					for _, chk := range tm.Checks {
-						appendRow(chk.Name, t.Name, "CHECK")
-					}
+			if tm, ok := meta.tableByName(t.Name); ok {
+				for _, fk := range tm.ForeignKeys {
+					appendRow(fk.Name, t.Name, "FOREIGN KEY")
+				}
+				for _, chk := range tm.Checks {
+					appendRow(chk.Name, t.Name, "CHECK")
 				}
 			}
 		}
-		return cols, rows
+		return cols, b
 	case "information_schema.key_column_usage":
 		cols := textCols(
 			"constraint_catalog",
@@ -1009,53 +1249,50 @@ func buildVirtualCatalogRowsWithMeta(
 			"ordinal_position",
 			"position_in_unique_constraint",
 		)
-		var rows [][]*string
-		appendKCU := func(cName, tName, colName string, ord int, posInUnique *string) {
-			rows = append(rows, []*string{
-				strPtr(database),
-				strPtr("public"),
-				strPtr(cName),
-				strPtr(database),
-				strPtr("public"),
-				strPtr(tName),
-				strPtr(colName),
-				strPtr(strconv.Itoa(ord)),
-				posInUnique,
-			})
+		b := newCatalogRowBuilder(len(cols), len(tables)*2)
+		appendKCU := func(cName, tName, colName string, ord int, posInUnique int, hasPos bool) {
+			b.add(database)
+			b.add("public")
+			b.add(cName)
+			b.add(database)
+			b.add("public")
+			b.add(tName)
+			b.add(colName)
+			b.addInt64(int64(ord))
+			if hasPos {
+				b.addInt64(int64(posInUnique))
+			} else {
+				b.addNull()
+			}
 		}
-		tableByName := make(map[string]sqldriver.TableInfo, len(tables))
-		for _, t := range tables {
-			tableByName[t.Name] = t
-		}
+		tableIdx := buildTableNameIndex(tables)
 		for _, t := range tables {
 			if pkCols := tablePrimaryKeyColumns(t, meta); len(pkCols) > 0 {
 				for i, col := range pkCols {
-					appendKCU(t.Name+"_pkey", t.Name, col, i+1, nil)
+					appendKCU(t.Name+"_pkey", t.Name, col, i+1, 0, false)
 				}
 			}
 			for _, u := range tableUniqueConstraints(t, meta) {
 				for i, col := range u.Columns {
-					appendKCU(u.Name, t.Name, col, i+1, nil)
+					appendKCU(u.Name, t.Name, col, i+1, 0, false)
 				}
 			}
-			if meta != nil {
-				if tm, ok := meta.tables[t.Name]; ok {
-					for _, fk := range tm.ForeignKeys {
-						_, refUniqueCols := resolveReferencedUniqueConstraint(fk.RefTable, fk.RefColumns, tableByName, meta)
-						for i, col := range fk.Columns {
-							pos := i + 1
-							if i < len(fk.RefColumns) {
-								if idx := slices.Index(refUniqueCols, fk.RefColumns[i]); idx >= 0 {
-									pos = idx + 1
-								}
+			if tm, ok := meta.tableByName(t.Name); ok {
+				for _, fk := range tm.ForeignKeys {
+					_, refUniqueCols := resolveReferencedUniqueConstraint(fk.RefTable, fk.RefColumns, tables, tableIdx, meta)
+					for i, col := range fk.Columns {
+						pos := i + 1
+						if i < len(fk.RefColumns) {
+							if idx := slices.Index(refUniqueCols, fk.RefColumns[i]); idx >= 0 {
+								pos = idx + 1
 							}
-							appendKCU(fk.Name, t.Name, col, i+1, strPtr(strconv.Itoa(pos)))
 						}
+						appendKCU(fk.Name, t.Name, col, i+1, pos, true)
 					}
 				}
 			}
 		}
-		return cols, rows
+		return cols, b
 	case "information_schema.referential_constraints":
 		cols := textCols(
 			"constraint_catalog",
@@ -1069,37 +1306,32 @@ func buildVirtualCatalogRowsWithMeta(
 			"delete_rule",
 		)
 		if meta == nil {
-			return cols, nil
+			return cols, newCatalogRowBuilder(len(cols), 0)
 		}
-		tableByName := make(map[string]sqldriver.TableInfo, len(tables))
+		tableIdx := buildTableNameIndex(tables)
+		b := newCatalogRowBuilder(len(cols), len(tables))
 		for _, t := range tables {
-			tableByName[t.Name] = t
-		}
-		var rows [][]*string
-		for _, t := range tables {
-			tm, ok := meta.tables[t.Name]
+			tm, ok := meta.tableByName(t.Name)
 			if !ok {
 				continue
 			}
 			for _, fk := range tm.ForeignKeys {
-				uniqName, _ := resolveReferencedUniqueConstraint(fk.RefTable, fk.RefColumns, tableByName, meta)
-				rows = append(rows, []*string{
-					strPtr(database),
-					strPtr("public"),
-					strPtr(fk.Name),
-					strPtr(database),
-					strPtr("public"),
-					strPtr(uniqName),
-					strPtr("NONE"),
-					strPtr(fk.OnUpdate),
-					strPtr(fk.OnDelete),
-				})
+				uniqName, _ := resolveReferencedUniqueConstraint(fk.RefTable, fk.RefColumns, tables, tableIdx, meta)
+				b.add(database)
+				b.add("public")
+				b.add(fk.Name)
+				b.add(database)
+				b.add("public")
+				b.add(uniqName)
+				b.add("NONE")
+				b.add(fk.OnUpdate)
+				b.add(fk.OnDelete)
 			}
 		}
-		return cols, rows
+		return cols, b
 	case "pg_catalog.pg_tables", "pg_tables":
 		cols := textCols("schemaname", "tablename", "tableowner", "hasindexes")
-		rows := make([][]*string, 0, len(tables))
+		b := newCatalogRowBuilder(len(cols), len(tables))
 		for _, t := range tables {
 			if t.MaterializedView != nil {
 				continue
@@ -1108,19 +1340,25 @@ func buildVirtualCatalogRowsWithMeta(
 			if len(t.Indexes) > 0 || t.PrimaryKey != "" {
 				hasIdx = "true"
 			}
-			rows = append(rows, []*string{strPtr("public"), strPtr(t.Name), strPtr(user), strPtr(hasIdx)})
+			b.add("public")
+			b.add(t.Name)
+			b.add(user)
+			b.add(hasIdx)
 		}
-		return cols, rows
+		return cols, b
 	case "pg_catalog.pg_views", "pg_views":
 		cols := textCols("schemaname", "viewname", "viewowner", "definition")
-		rows := make([][]*string, 0, len(views))
+		b := newCatalogRowBuilder(len(cols), len(views))
 		for _, v := range views {
-			rows = append(rows, []*string{strPtr("public"), strPtr(v.Name), strPtr(user), strPtr(v.Query)})
+			b.add("public")
+			b.add(v.Name)
+			b.add(user)
+			b.add(v.Query)
 		}
-		return cols, rows
+		return cols, b
 	case "pg_catalog.pg_matviews", "pg_matviews":
 		cols := textCols("schemaname", "matviewname", "matviewowner", "tablespace", "hasindexes", "ispopulated", "definition")
-		var rows [][]*string
+		b := newCatalogRowBuilder(len(cols), 0)
 		for _, t := range tables {
 			if t.MaterializedView == nil {
 				continue
@@ -1133,20 +1371,18 @@ func buildVirtualCatalogRowsWithMeta(
 			if t.MaterializedView.Populated {
 				populated = "true"
 			}
-			rows = append(rows, []*string{
-				strPtr("public"),
-				strPtr(t.Name),
-				strPtr(user),
-				nil,
-				strPtr(hasIdx),
-				strPtr(populated),
-				strPtr(t.MaterializedView.Query),
-			})
+			b.add("public")
+			b.add(t.Name)
+			b.add(user)
+			b.addNull()
+			b.add(hasIdx)
+			b.add(populated)
+			b.add(t.MaterializedView.Query)
 		}
-		return cols, rows
+		return cols, b
 	case "pg_catalog.pg_indexes", "pg_indexes":
 		cols := textCols("schemaname", "tablename", "indexname", "indexdef")
-		var rows [][]*string
+		b := newCatalogRowBuilder(len(cols), len(tables))
 		for _, t := range tables {
 			for _, idx := range t.Indexes {
 				paths := make([]string, len(idx.Paths))
@@ -1154,11 +1390,14 @@ func buildVirtualCatalogRowsWithMeta(
 					paths[i] = strings.TrimPrefix(p, "/")
 				}
 				def := "CREATE INDEX " + idx.Name + " ON public." + t.Name + " (" + strings.Join(paths, ", ") + ")"
-				rows = append(rows, []*string{strPtr("public"), strPtr(t.Name), strPtr(idx.Name), strPtr(def)})
+				b.add("public")
+				b.add(t.Name)
+				b.add(idx.Name)
+				b.add(def)
 			}
 		}
-		return cols, rows
+		return cols, b
 	default:
-		return nil, nil
+		return nil, catalogRowBuilder{}
 	}
 }

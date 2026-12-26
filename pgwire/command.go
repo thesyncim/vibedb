@@ -85,24 +85,27 @@ const (
 	kindUnknown
 )
 
-// unsupportedStatements maps a leading keyword onto the feature it needs and
-// this server does not have. Every entry is a deliberate refusal with a reason
-// a reader of the message can act on, which is the whole reason the table
-// exists instead of a default branch saying "unsupported statement".
-var unsupportedStatements = map[string]string{
-	"REPLACE": "REPLACE is not supported; INSERT into an existing key is refused, and deliberate overwrites use UPDATE",
-
-	"VACUUM":  "storage maintenance is the owning application's, not a client's",
-	"REINDEX": "storage maintenance is the owning application's, not a client's",
-	"CLUSTER": "storage maintenance is the owning application's, not a client's",
-
-	"PREPARE": "SQL-level PREPARE is not supported: use the extended query protocol's Parse message, which every client library exposes",
-	"EXECUTE": "SQL-level EXECUTE is not supported: use the extended query protocol's Bind and Execute messages",
-
-	"DECLARE": "cursors are not supported: the extended query protocol's portals are the row-at-a-time mechanism here",
-	"MOVE":    "cursors are not supported: the extended query protocol's portals are the row-at-a-time mechanism here",
-
-	"LOCK": "there is no lock manager: readers never block and there is nothing to lock against",
+// unsupportedStatementReason maps a leading keyword onto the feature it needs
+// and this server does not have. Every entry is a deliberate refusal with a
+// reason a reader of the message can act on, which is the whole reason the
+// switch exists instead of a default branch saying "unsupported statement".
+func unsupportedStatementReason(upper string) string {
+	switch upper {
+	case "REPLACE":
+		return "REPLACE is not supported; INSERT into an existing key is refused, and deliberate overwrites use UPDATE"
+	case "VACUUM", "REINDEX", "CLUSTER":
+		return "storage maintenance is the owning application's, not a client's"
+	case "PREPARE":
+		return "SQL-level PREPARE is not supported: use the extended query protocol's Parse message, which every client library exposes"
+	case "EXECUTE":
+		return "SQL-level EXECUTE is not supported: use the extended query protocol's Bind and Execute messages"
+	case "DECLARE", "MOVE":
+		return "cursors are not supported: the extended query protocol's portals are the row-at-a-time mechanism here"
+	case "LOCK":
+		return "there is no lock manager: readers never block and there is nothing to lock against"
+	default:
+		return ""
+	}
 }
 
 // classify reports what kind of statement src is, from its leading keyword.
@@ -164,9 +167,9 @@ func classifyWord(word string, s *scanner) (statementKind, string) {
 		case eqUpperASCII(word, "COPY"):
 			return kindCopy, ""
 		case eqUpperASCII(word, "MOVE"):
-			return kindCatalogSQL, unsupportedStatements["MOVE"]
+			return kindCatalogSQL, unsupportedStatementReason("MOVE")
 		case eqUpperASCII(word, "LOCK"):
-			return kindCatalogSQL, unsupportedStatements["LOCK"]
+			return kindCatalogSQL, unsupportedStatementReason("LOCK")
 		}
 	case 5:
 		switch {
@@ -201,7 +204,7 @@ func classifyWord(word string, s *scanner) (statementKind, string) {
 		case eqUpperASCII(word, "LISTEN"):
 			return kindListen, ""
 		case eqUpperASCII(word, "VACUUM"):
-			return kindCatalogSQL, unsupportedStatements["VACUUM"]
+			return kindCatalogSQL, unsupportedStatementReason("VACUUM")
 		}
 	case 7:
 		switch {
@@ -215,17 +218,17 @@ func classifyWord(word string, s *scanner) (statementKind, string) {
 		case eqUpperASCII(word, "DISCARD"):
 			return kindDiscard, ""
 		case eqUpperASCII(word, "REPLACE"):
-			return kindCatalogSQL, unsupportedStatements["REPLACE"]
+			return kindCatalogSQL, unsupportedStatementReason("REPLACE")
 		case eqUpperASCII(word, "REINDEX"):
-			return kindCatalogSQL, unsupportedStatements["REINDEX"]
+			return kindCatalogSQL, unsupportedStatementReason("REINDEX")
 		case eqUpperASCII(word, "CLUSTER"):
-			return kindCatalogSQL, unsupportedStatements["CLUSTER"]
+			return kindCatalogSQL, unsupportedStatementReason("CLUSTER")
 		case eqUpperASCII(word, "PREPARE"):
-			return kindCatalogSQL, unsupportedStatements["PREPARE"]
+			return kindCatalogSQL, unsupportedStatementReason("PREPARE")
 		case eqUpperASCII(word, "EXECUTE"):
-			return kindCatalogSQL, unsupportedStatements["EXECUTE"]
+			return kindCatalogSQL, unsupportedStatementReason("EXECUTE")
 		case eqUpperASCII(word, "DECLARE"):
-			return kindCatalogSQL, unsupportedStatements["DECLARE"]
+			return kindCatalogSQL, unsupportedStatementReason("DECLARE")
 		}
 	case 8:
 		switch {
@@ -781,40 +784,41 @@ func (s *scanner) parameterName() string {
 	if s.pos >= len(s.src) || s.src[s.pos] != '.' {
 		return first
 	}
-	var name strings.Builder
-	name.WriteString(first)
+	var stack [128]byte
+	name := append(stack[:0], first...)
 	for s.pos < len(s.src) && s.src[s.pos] == '.' {
 		s.pos++
 		part, ok := s.parameterNamePart()
 		if !ok {
 			return ""
 		}
-		name.WriteByte('.')
-		name.WriteString(part)
+		name = append(name, '.')
+		name = append(name, part...)
 	}
-	return name.String()
+	return string(name)
 }
 
 // parameterNamePart reads one identifier of a parameter name at the current
 // position: a bare word, or a double-quoted identifier with "" escaping.
 func (s *scanner) parameterNamePart() (string, bool) {
 	if s.pos < len(s.src) && s.src[s.pos] == '"' {
-		var out strings.Builder
+		var stack [128]byte
+		out := stack[:0]
 		for i := s.pos + 1; i < len(s.src); i++ {
 			if s.canceledAt(i) {
 				return "", false
 			}
 			if s.src[i] != '"' {
-				out.WriteByte(s.src[i])
+				out = append(out, s.src[i])
 				continue
 			}
 			if i+1 < len(s.src) && s.src[i+1] == '"' {
-				out.WriteByte('"')
+				out = append(out, '"')
 				i++
 				continue
 			}
 			s.pos = i + 1
-			return out.String(), out.Len() > 0
+			return string(out), len(out) > 0
 		}
 		return "", false
 	}
@@ -951,24 +955,25 @@ func (s *scanner) quoted() (string, bool) {
 	if s.cancelErr != nil || s.pos >= len(s.src) || s.src[s.pos] != '\'' {
 		return "", false
 	}
-	var out strings.Builder
+	var stack [128]byte
+	out := stack[:0]
 	i := s.pos + 1
 	for i < len(s.src) {
 		if s.canceledAt(i) {
 			return "", false
 		}
 		if s.src[i] != '\'' {
-			out.WriteByte(s.src[i])
+			out = append(out, s.src[i])
 			i++
 			continue
 		}
 		if i+1 < len(s.src) && s.src[i+1] == '\'' {
-			out.WriteByte('\'')
+			out = append(out, '\'')
 			i += 2
 			continue
 		}
 		s.pos = i + 1
-		return out.String(), true
+		return string(out), true
 	}
 	return "", false
 }
@@ -1454,11 +1459,13 @@ func requireReadStaleness(v string) error {
 		readStalenessParameter, v)
 }
 
-// refusalHints gives a longer answer for the parameters clients most often try
+// refusalHint gives a longer answer for the parameters clients most often try
 // to set and this server refuses.
-var refusalHints = map[string]string{
-	"role":                  "there is no role system",
-	"session_authorization": "there is no role system",
+func refusalHint(name string) (string, bool) {
+	if eqUpperASCII(name, "ROLE") || eqUpperASCII(name, "SESSION_AUTHORIZATION") {
+		return "there is no role system", true
+	}
+	return "", false
 }
 
 func requireDurationGUC(v string) error {
@@ -1547,10 +1554,8 @@ func lookupParameter(name string) (string, *parameter, bool) {
 func unsupportedParameter(name string) *pgError {
 	e := newError(sqlstateFeatureNotSupported,
 		fmt.Sprintf("unrecognized or unsupported run-time parameter %q", name))
-	for known, hint := range refusalHints {
-		if strings.EqualFold(known, name) {
-			return e.withHint(hint)
-		}
+	if hint, ok := refusalHint(name); ok {
+		return e.withHint(hint)
 	}
 	return e.withHint(
 		"this server refuses a parameter it would only ignore, because a setting the client " +
@@ -1950,7 +1955,8 @@ func parseDeallocateCancelable(src string, check func() error) (nameResult strin
 	}
 	if s.src[s.pos] == '"' {
 		s.pos++
-		var b strings.Builder
+		var stack [128]byte
+		buf := stack[:0]
 		closed := false
 		for s.pos < len(s.src) {
 			if s.canceledAt(s.pos) {
@@ -1960,16 +1966,16 @@ func parseDeallocateCancelable(src string, check func() error) (nameResult strin
 			s.pos++
 			if c == '"' {
 				if s.pos < len(s.src) && s.src[s.pos] == '"' {
-					b.WriteByte('"')
+					buf = append(buf, '"')
 					s.pos++
 					continue
 				}
 				closed = true
 				break
 			}
-			b.WriteByte(c)
+			buf = append(buf, c)
 		}
-		if !closed || b.Len() == 0 {
+		if !closed || len(buf) == 0 {
 			return "", false, newError(sqlstateSyntaxError,
 				"malformed quoted statement name in DEALLOCATE")
 		}
@@ -1977,7 +1983,7 @@ func parseDeallocateCancelable(src string, check func() error) (nameResult strin
 			return "", false, newError(sqlstateSyntaxError,
 				"DEALLOCATE has unexpected tokens after the statement name")
 		}
-		return b.String(), false, nil
+		return string(buf), false, nil
 	}
 	tok := s.word()
 	if tok == "" || !s.atEnd() {
@@ -1992,45 +1998,59 @@ func parseDeallocateCancelable(src string, check func() error) (nameResult strin
 
 // unquote strips one layer of single quotes from a SET value.
 
-func unquoteCancelable(v string, check func() error) (string, error) {
-	if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
-		inner := v[1 : len(v)-1]
-		if check == nil {
-			return strings.ReplaceAll(inner, "''", "'"), nil
-		}
-		next := 0
-		first := -1
-		for i := 0; i+1 < len(inner); i++ {
-			if err := cancellationAt(check, i, &next); err != nil {
-				return "", err
-			}
-			if inner[i] == '\'' && inner[i+1] == '\'' {
-				first = i
-				break
-			}
-		}
-		if first < 0 {
-			return inner, nil
-		}
-		var out strings.Builder
-		out.Grow(len(inner) - 1)
-		out.WriteString(inner[:first])
-		next = 0
-		for i := first; i < len(inner); {
-			if err := cancellationAt(check, i-first, &next); err != nil {
-				return "", err
-			}
-			if i+1 < len(inner) && inner[i] == '\'' && inner[i+1] == '\'' {
-				out.WriteByte('\'')
-				i += 2
-				continue
-			}
-			out.WriteByte(inner[i])
-			i++
-		}
-		return out.String(), nil
+// appendUnquoteCancelable strips one layer of single quotes from a SET value
+// into dst, reporting whether dst was populated (false means v or its inner
+// substring can be returned without copying).
+func appendUnquoteCancelable(dst []byte, v string, check func() error) ([]byte, string, bool, error) {
+	if len(v) < 2 || v[0] != '\'' || v[len(v)-1] != '\'' {
+		return dst, v, false, nil
 	}
-	return v, nil
+	inner := v[1 : len(v)-1]
+	next := 0
+	first := -1
+	for i := 0; i+1 < len(inner); i++ {
+		if check != nil {
+			if err := cancellationAt(check, i, &next); err != nil {
+				return dst, "", false, err
+			}
+		}
+		if inner[i] == '\'' && inner[i+1] == '\'' {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		return dst, inner, false, nil
+	}
+	dst = append(dst, inner[:first]...)
+	next = 0
+	for i := first; i < len(inner); {
+		if check != nil {
+			if err := cancellationAt(check, i-first, &next); err != nil {
+				return dst, "", false, err
+			}
+		}
+		if i+1 < len(inner) && inner[i] == '\'' && inner[i+1] == '\'' {
+			dst = append(dst, '\'')
+			i += 2
+			continue
+		}
+		dst = append(dst, inner[i])
+		i++
+	}
+	return dst, "", true, nil
+}
+
+func unquoteCancelable(v string, check func() error) (string, error) {
+	var stack [128]byte
+	buf, raw, usedBuf, err := appendUnquoteCancelable(stack[:0], v, check)
+	if err != nil {
+		return "", err
+	}
+	if !usedBuf {
+		return raw, nil
+	}
+	return string(buf), nil
 }
 
 // A fixedResult is a result set this package produces itself rather than

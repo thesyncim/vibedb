@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -97,11 +98,13 @@ func TestPSQLUniqueSecondaryIndexMetadata(t *testing.T) {
 func TestGoLandUniqueSecondaryIndexMetadata(t *testing.T) {
 	server := &Server{opts: Options{MaxResultRows: 32, MaxResultBytes: 1 << 20}}
 	s := session{server: server}
+	oidMap := bytemap.NewTable[uint32](1)
+	oidMap.PutString("docs", firstCatalogTableOID)
 	answer := catalogAnswer{
 		database: "app",
 		user:     "user",
 		tables:   []sqldriver.TableInfo{uniqueIndexMetadataTable()},
-		oidMap:   map[string]uint32{"docs": firstCatalogTableOID},
+		oidMap:   oidMap,
 	}
 	result, err := s.answerDiscovery(discoveryTestShape(t, "RetrieveIndices"), discoveryFilter{}, &answer)
 	if err != nil {
