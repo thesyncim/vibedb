@@ -337,6 +337,7 @@ func (t *tx) stageCreateTable(
 		name:          definition.Name,
 		incarnation:   candidate,
 		primaryKey:    meta.PrimaryKey,
+		primaryKeys:   primaryKeysMeta,
 		primary:       primary,
 		schema:        definition.Schema,
 		uniqueIndexes: cloneUniqueIndexMeta(meta.Indexes),
@@ -513,10 +514,11 @@ func (t *tx) stageDropTable(
 	drop := statement.Tree().DropTable
 	name := drop.Table
 	d := t.conn.db
-	if err := rlockContext(ctx, &d.mu); err != nil {
+	if err := lockContext(ctx, &d.mu); err != nil {
 		return nil, err
 	}
-	defer d.mu.RUnlock()
+	defer d.mu.Unlock()
+	d.drainPendingConflictsLocked()
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
@@ -767,10 +769,11 @@ func (t *tx) stageAlterTable(
 	}
 	alt := statement.Tree().AlterTable
 	d := t.conn.db
-	if err := rlockContext(ctx, &d.mu); err != nil {
+	if err := lockContext(ctx, &d.mu); err != nil {
 		return nil, err
 	}
-	defer d.mu.RUnlock()
+	defer d.mu.Unlock()
+	d.drainPendingConflictsLocked()
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
@@ -1404,10 +1407,11 @@ func (t *tx) stageCreateIndex(
 		return nil, err
 	}
 	d := t.conn.db
-	if err := rlockContext(ctx, &d.mu); err != nil {
+	if err := lockContext(ctx, &d.mu); err != nil {
 		return nil, err
 	}
-	defer d.mu.RUnlock()
+	defer d.mu.Unlock()
+	d.drainPendingConflictsLocked()
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
@@ -1544,10 +1548,11 @@ func (t *tx) stageDropIndex(
 ) (sqldriver.Result, error) {
 	drop := statement.Tree().DropIndex
 	d := t.conn.db
-	if err := rlockContext(ctx, &d.mu); err != nil {
+	if err := lockContext(ctx, &d.mu); err != nil {
 		return nil, err
 	}
-	defer d.mu.RUnlock()
+	defer d.mu.Unlock()
+	d.drainPendingConflictsLocked()
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
@@ -1658,10 +1663,11 @@ func (t *tx) stageTruncate(
 	}
 
 	d := t.conn.db
-	if err := rlockContext(ctx, &d.mu); err != nil {
+	if err := lockContext(ctx, &d.mu); err != nil {
 		return nil, err
 	}
-	defer d.mu.RUnlock()
+	defer d.mu.Unlock()
+	d.drainPendingConflictsLocked()
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}

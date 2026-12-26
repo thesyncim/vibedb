@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -81,4 +82,54 @@ func TestForeignKeyConcurrentTransactions(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestForeignKeyConcurrentReadCommittedMaterializationNoRace(t *testing.T) {
+	db := openParityDB(t, "file")
+	db.SetMaxOpenConns(8)
+	for _, stmt := range []string{
+		`CREATE TABLE p (id INTEGER PRIMARY KEY)`,
+		`CREATE TABLE c1 (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p (id))`,
+		`CREATE TABLE c2 (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p (id))`,
+		`INSERT INTO p VALUES (1), (2), (3), (4)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const workers = 4
+	const iters = 25
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for w := range workers {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			tbl := "c1"
+			if w%2 == 1 {
+				tbl = "c2"
+			}
+			<-start
+			for i := range iters {
+				tx, err := db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+				if err != nil {
+					t.Errorf("begin w=%d i=%d: %v", w, i, err)
+					return
+				}
+				id := w*iters + i + 1
+				pid := (i % 4) + 1
+				if _, err := tx.Exec(fmt.Sprintf(`INSERT INTO %s VALUES (%d, %d)`, tbl, id, pid)); err != nil {
+					_ = tx.Rollback()
+					t.Errorf("insert w=%d i=%d: %v", w, i, err)
+					return
+				}
+				if err := tx.Commit(); err != nil {
+					t.Errorf("commit w=%d i=%d: %v", w, i, err)
+					return
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
 }

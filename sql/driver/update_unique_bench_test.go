@@ -32,7 +32,7 @@ func BenchmarkUpdateUnique(b *testing.B) {
 						b.Fatal(err)
 					}
 				}
-				exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER UNIQUE, n INTEGER, w INTEGER)`)
+				exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v BIGINT UNIQUE, n INTEGER, w INTEGER)`)
 				insert := []byte(`INSERT INTO t (id, v, n, w) VALUES (0, 0, 0, 0)`)
 				for i := 1; i < 1000; i++ {
 					insert = fmt.Appendf(insert, `, (%d, %d, %d, 0)`, i, i, i%100)
@@ -73,7 +73,7 @@ func BenchmarkMemoryUpdateUniqueKey(b *testing.B) {
 			for i := 1; i < rows; i++ {
 				insert = fmt.Appendf(insert, `, (%d, %d)`, i, i)
 			}
-			for _, text := range []string{`CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER UNIQUE)`, string(insert)} {
+			for _, text := range []string{`CREATE TABLE t (id INTEGER PRIMARY KEY, v BIGINT UNIQUE)`, string(insert)} {
 				if _, err := db.Exec(text); err != nil {
 					b.Fatal(err)
 				}
@@ -101,7 +101,7 @@ func BenchmarkMemoryInsertUniqueKey(b *testing.B) {
 			for i := 1; i < rows; i++ {
 				insert = fmt.Appendf(insert, `, (%d, %d)`, i, i)
 			}
-			for _, text := range []string{`CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER UNIQUE)`, string(insert)} {
+			for _, text := range []string{`CREATE TABLE t (id INTEGER PRIMARY KEY, v BIGINT UNIQUE)`, string(insert)} {
 				if _, err := db.Exec(text); err != nil {
 					b.Fatal(err)
 				}
@@ -141,7 +141,7 @@ func BenchmarkMemoryUniqueStatement(b *testing.B) {
 					for i := 1; i < rows; i++ {
 						insert = fmt.Appendf(insert, `, (%d, %d)`, i, i)
 					}
-					create := []string{`CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER` + unique + `)`, string(insert)}
+					create := []string{`CREATE TABLE t (id INTEGER PRIMARY KEY, v BIGINT` + unique + `)`, string(insert)}
 					fresh := tc.script == nil || tc.name == "first update"
 					db := OpenMemory()
 					defer db.Close()

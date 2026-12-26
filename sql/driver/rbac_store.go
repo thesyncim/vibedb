@@ -718,11 +718,7 @@ func (s *FileRBACStore) writeLocked(snap RBACCatalogSnapshot) error {
 		return err
 	}
 	cleanup = false
-	if d, derr := os.Open(s.dir); derr == nil {
-		_ = pageio.DataSync(d)
-		_ = d.Close()
-	}
-	return nil
+	return syncDirectory(s.dir)
 }
 
 // Load implements RBACStore.

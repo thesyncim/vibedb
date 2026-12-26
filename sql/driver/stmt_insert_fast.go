@@ -631,7 +631,7 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 	if err == nil {
 		before := col.LatestGeneration()
 		_, err = col.PutWithTypedColumns(key, buf, c.simpleInserts.typedCols[:nTyped])
-		if err == nil || col.LatestGeneration() != before {
+		if collectionMutationPublished(col, before, err) {
 			if !t.conflicts.recordWriteNoActiveAtomic() {
 				drainNow = enqueuePendingConflict(d, t, key, nil, 0)
 			}
@@ -1034,7 +1034,7 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 		if err == nil {
 			before := col.LatestGeneration()
 			_, err = col.PutWithTypedColumns(entry.Key, entry.Doc, entry.TypedCols)
-			if err == nil || col.LatestGeneration() != before {
+			if collectionMutationPublished(col, before, err) {
 				if !t.conflicts.recordWriteNoActiveAtomic() {
 					drainNow = enqueuePendingConflict(db, t, entry.Key, nil, 0)
 				}

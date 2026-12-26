@@ -461,3 +461,288 @@ func TestTxDDLReadOnlyTransactionRefusesAllDDL(t *testing.T) {
 		_ = tx.Rollback()
 	}
 }
+
+func TestTxDDLPreDDLSavepointRollbackCommitPreservesIncarnationAndCompositePK(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(filepath.Join(t.TempDir(), "txddl_preddl_sp.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	s, err := database.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if err := testRuntimeExec(s, `CREATE TABLE items (a INTEGER NOT NULL, b INTEGER NOT NULL, v INTEGER, PRIMARY KEY (a, b))`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := testRuntimeExec(s, `INSERT INTO items (a, b, v) VALUES (1, 2, 10)`, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.Begin(ctx, TxOptions{Isolation: IsolationRepeatableRead}); err != nil {
+		t.Fatal(err)
+	}
+	if err := testRuntimeExec(s, `UPDATE items SET v = 20 WHERE a = 1 AND b = 2`, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Savepoint created BEFORE any DDL (t.ddl == nil, opCount == 0).
+	if err := s.Savepoint(ctx, "before_ddl"); err != nil {
+		t.Fatal(err)
+	}
+	if err := testRuntimeExec(s, `CREATE TABLE tmp_ddl (id INTEGER PRIMARY KEY)`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := testRuntimeExec(s, `ALTER TABLE items ADD COLUMN c INTEGER`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RollbackTo(ctx, "before_ddl"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Commit(ctx); err != nil {
+		t.Fatalf("COMMIT after rolling back to pre-DDL savepoint failed: %v", err)
+	}
+
+	tables, err := s.Tables(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tables) != 1 || tables[0].Name != "items" {
+		t.Fatalf("committed tables = %v, want [items]", tables)
+	}
+	for _, col := range tables[0].Columns {
+		if col.Path == "/c" {
+			t.Fatalf("rolled-back column /c leaked: %+v", tables[0].Columns)
+		}
+	}
+	rows, err := runtimePrepare(t, s, `SELECT v FROM items WHERE a = 1 AND b = 2`).Query(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("missing committed row (1, 2)")
+	}
+	gotV, ok := rows.Cell(0).Int64()
+	if !ok || gotV != 20 {
+		t.Fatalf("committed v = (%d, %v), want 20", gotV, ok)
+	}
+}
+
+func TestTxDDLPreDDLSavepointPreservesSerializableReadSet(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(filepath.Join(t.TempDir(), "txddl_ssi_sp.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	s1, err := database.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s1.Close()
+	s2, err := database.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+
+	if err := testRuntimeExec(s1, `CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := testRuntimeExec(s1, `CREATE TABLE u (id INTEGER PRIMARY KEY, v INTEGER)`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := testRuntimeExec(s1, `INSERT INTO t (id, v) VALUES (1, 10)`, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s1.Begin(ctx, TxOptions{Isolation: IsolationSerializable}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := runtimePrepare(t, s1, `SELECT v FROM t WHERE id = 1`).Query(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+	}
+	_ = rows.Close()
+
+	if err := s1.Savepoint(ctx, "sp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := testRuntimeExec(s1, `CREATE TABLE scratch (id INTEGER PRIMARY KEY)`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.RollbackTo(ctx, "sp"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Concurrent commit mutates the row s1 read before the DDL savepoint.
+	if err := testRuntimeExec(s2, `UPDATE t SET v = 99 WHERE id = 1`, nil); err != nil {
+		t.Fatal(err)
+	}
+	// s1 writes an unrelated table and must still detect the SSI conflict.
+	if err := testRuntimeExec(s1, `INSERT INTO u (id, v) VALUES (1, 1)`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.Commit(ctx); !errors.Is(err, ErrTransactionConflict) {
+		t.Fatalf("SERIALIZABLE commit after DDL savepoint rollback = %v, want ErrTransactionConflict", err)
+	}
+}
+
+func TestTxDDLStageCreateMaterializedViewSpillNoDeadlock(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(filepath.Join(t.TempDir(), "txddl_mv_spill.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	s, err := database.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if err := testRuntimeExec(s, `CREATE TABLE src (id INTEGER PRIMARY KEY, v INTEGER)`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := testRuntimeExec(s, `INSERT INTO src (id, v) VALUES (1, 1)`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Savepoint(ctx, "sp"); err != nil {
+		t.Fatal(err)
+	}
+	// Mark src's write set as spilled so prepareSavepointsForDDL returns errSpilledWriteSetClone.
+	txPtr := s.conn.tx
+	st := txPtr.tables["src"]
+	if st == nil {
+		t.Fatal("missing txTable for src")
+	}
+	sp, err := openTxSpill(database.connector.db.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.close()
+	set, err := newTxSpillSet(sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.writes.spill = set
+
+	err = testRuntimeExec(s, `CREATE MATERIALIZED VIEW mv AS SELECT id, v FROM src`, nil)
+	if !errors.Is(err, errSpilledWriteSetClone) {
+		st.writes.spill = nil
+		_ = s.Rollback(ctx)
+		t.Fatalf("CREATE MATERIALIZED VIEW with spilled write set = %v, want errSpilledWriteSetClone", err)
+	}
+	st.writes.spill = nil
+	if err := s.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify d.mu was properly unlocked (write lock succeeds immediately without deadlocking).
+	database.connector.db.mu.Lock()
+	database.connector.db.mu.Unlock()
+}
+
+func TestTxDDLCommitDrainsPendingConflicts(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(filepath.Join(t.TempDir(), "txddl_pending_conflicts.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	s, err := database.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if err := testRuntimeExec(s, `CREATE TABLE docs (id STRING PRIMARY KEY, v INTEGER)`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := testRuntimeExec(s, `INSERT INTO docs VALUES ('{"id":"k1","v":1}')`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Begin(ctx, TxOptions{Isolation: IsolationSerializable}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := runtimePrepare(t, s, `SELECT v FROM docs WHERE id = 'k1'`).Query(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+	}
+	_ = rows.Close()
+	if err := testRuntimeExec(s, `CREATE TABLE other (id STRING PRIMARY KEY)`, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an undrained point-commit conflict key queued on docs using the
+	// exact encoded key tracked in docs' serializable read set.
+	d := database.connector.db
+	tbl := d.tables["docs"]
+	readState := s.conn.tx.tables["docs"]
+	if readState == nil || len(readState.serialReadOrder) == 0 {
+		t.Fatalf("expected docs serializable read key, got state=%v", readState)
+	}
+	enqueuePendingConflict(d, tbl, []byte(readState.serialReadOrder[0]), nil, 0)
+
+	if err := s.Commit(ctx); !errors.Is(err, ErrTransactionConflict) {
+		t.Fatalf("commitWithDDL with undrained pending conflict = %v, want ErrTransactionConflict", err)
+	}
+}
+
+func TestTxTryCommitSinglePointRLockPendingAtomicFallback(t *testing.T) {
+	ctx := context.Background()
+	database, err := Open(filepath.Join(t.TempDir(), "tx_pending_atomic.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	s, err := database.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if err := testRuntimeExec(s, `CREATE TABLE kv (id INTEGER PRIMARY KEY, v INTEGER)`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Begin(ctx, TxOptions{Isolation: IsolationReadCommitted}); err != nil {
+		t.Fatal(err)
+	}
+	if err := testRuntimeExec(s, `INSERT INTO kv (id, v) VALUES (1, 10)`, nil); err != nil {
+		t.Fatal(err)
+	}
+	txPtr := s.conn.tx
+	st := txPtr.tables["kv"]
+	if st == nil || st.conflicts == nil {
+		t.Fatal("expected kv txTable with conflict clock")
+	}
+	st.conflicts.pendingAtomic.Store(1)
+	handled, err := txPtr.tryCommitSinglePointRLock("kv")
+	if err != nil {
+		t.Fatalf("tryCommitSinglePointRLock err = %v", err)
+	}
+	if handled {
+		t.Fatal("tryCommitSinglePointRLock must decline when pendingAtomic != 0")
+	}
+	if got := st.conflicts.pendingAtomic.Load(); got != 1 {
+		t.Fatalf("pendingAtomic was mutated under RLock: got %d, want 1", got)
+	}
+	if err := s.Commit(ctx); err != nil {
+		t.Fatalf("fallback Commit failed: %v", err)
+	}
+}
