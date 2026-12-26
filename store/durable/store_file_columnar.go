@@ -2724,7 +2724,12 @@ func (c *Table) buildColumnarOnlineCompactionPrimary(
 		if !ok {
 			return storeio.ErrCommonPrimaryLeafCorrupt
 		}
-		lastKey, ok := view.AppendKey(lastKeyBuf[:0], view.Len()-1)
+		var lastKey []byte
+		if view.HasKeysOverflow() {
+			lastKey, ok = view.ExtLastKey()
+		} else {
+			lastKey, ok = view.AppendKey(lastKeyBuf[:0], view.Len()-1)
+		}
 		if !ok {
 			return storeio.ErrCommonPrimaryLeafCorrupt
 		}
