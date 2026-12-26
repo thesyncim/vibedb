@@ -4,6 +4,7 @@ import (
 	"strconv"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -321,20 +322,25 @@ func coordinatorImpliedConstantPredicates(
 		return nil
 	}
 	eq := queryplanner.NewEquivClasses()
-	colIDs := make(map[string]queryplanner.ColumnID)
-	pathsByID := []*sqlast.PathExpr{nil}
+	var colIDs bytemap.Table[queryplanner.ColumnID]
+	var stackKey [128]byte
+	keyBuf := stackKey[:0]
+	var pathsBuf [8]*sqlast.PathExpr
+	pathsByID := append(pathsBuf[:0], nil)
 	internCol := func(path *sqlast.PathExpr) (queryplanner.ColumnID, bool) {
 		if path == nil || path.MergedUsing != 0 || len(path.Segments) == 0 ||
 			path.Source < 0 || path.Source >= len(s.From) {
 			return 0, false
 		}
-		key := strconv.Itoa(path.Source) + ":" + string(path.AppendPointer(nil))
-		if id, ok := colIDs[key]; ok {
+		keyBuf = strconv.AppendInt(keyBuf[:0], int64(path.Source), 10)
+		keyBuf = append(keyBuf, ':')
+		keyBuf = path.AppendPointer(keyBuf)
+		if id, ok := colIDs.Get(keyBuf); ok {
 			return id, true
 		}
 		id := queryplanner.ColumnID(len(pathsByID))
 		pathsByID = append(pathsByID, path)
-		colIDs[key] = id
+		colIDs.Put(keyBuf, id)
 		return id, true
 	}
 

@@ -78,7 +78,7 @@ func placementAccessScopesInto(
 		for i := range rowKeys {
 			point, err := mapper.PointFor(rowKeys[i])
 			if err != nil {
-				return wholeShardAccessScope(manifest, target, bits)
+				return wholeShardAccessScopeInto(manifest, target, bits, dst)
 			}
 			scopes = appendOwnedPointScope(scopes, point, manifest, target, bits)
 		}
@@ -86,12 +86,12 @@ func placementAccessScopesInto(
 		var ok bool
 		scopes, ok = finiteConstraintScopesInto(constraints, mapper, manifest, target, bits, dst)
 		if !ok {
-			return wholeShardAccessScope(manifest, target, bits)
+			return wholeShardAccessScopeInto(manifest, target, bits, dst)
 		}
 	}
 	scopes = coalesceIntentScopes(scopes)
 	if len(scopes) == 0 || len(scopes) > distributedtxn.MaxIntentScopes {
-		return wholeShardAccessScope(manifest, target, bits)
+		return wholeShardAccessScopeInto(manifest, target, bits, dst)
 	}
 	return bits, scopes
 }
@@ -170,22 +170,46 @@ func wholeShardAccessScope(
 	target distribution.Target,
 	bits uint8,
 ) (uint8, []distributedtxn.IntentScope) {
+	return wholeShardAccessScopeInto(manifest, target, bits, nil)
+}
+
+func wholeShardAccessScopeInto(
+	manifest *distribution.Manifest,
+	target distribution.Target,
+	bits uint8,
+	dst []distributedtxn.IntentScope,
+) (uint8, []distributedtxn.IntentScope) {
 	if manifest == nil {
 		return 0, nil
 	}
-	for i := 0; i < manifest.ShardCount(); i++ {
-		shard, ok := manifest.ShardInfo(i)
-		if !ok || shard.ID != target.Shard ||
-			shard.AllocationGeneration != target.AllocationGeneration {
-			continue
+	ordinal := -1
+	if meta, ok := manifest.ShardMetadataAt(target.ManifestOrdinal); ok &&
+		meta.ID == target.Shard && meta.AllocationGeneration == target.AllocationGeneration {
+		ordinal = target.ManifestOrdinal
+	} else {
+		count := manifest.ShardCount()
+		for i := 0; i < count; i++ {
+			meta, ok := manifest.ShardMetadataAt(i)
+			if ok && meta.ID == target.Shard &&
+				meta.AllocationGeneration == target.AllocationGeneration {
+				ordinal = i
+				break
+			}
 		}
-		interval, ok := manifest.ShardBucketInterval(i, bits)
-		if !ok {
-			return 0, nil
-		}
-		return bits, []distributedtxn.IntentScope{{Start: interval.Start, End: interval.End}}
 	}
-	return 0, nil
+	if ordinal < 0 {
+		return 0, nil
+	}
+	interval, ok := manifest.ShardBucketInterval(ordinal, bits)
+	if !ok {
+		return 0, nil
+	}
+	if cap(dst) >= 1 {
+		dst = dst[:1]
+		dst[0] = distributedtxn.IntentScope{Start: interval.Start, End: interval.End}
+		return bits, dst
+	}
+	return bits, []distributedtxn.IntentScope{{Start: interval.Start, End: interval.End}}
 }
 
 func coalesceIntentScopes(scopes []distributedtxn.IntentScope) []distributedtxn.IntentScope {

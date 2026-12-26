@@ -152,9 +152,16 @@ func (reader *ReplicatedDataReader) readScatterBatchPinned(
 type scatterReadWorkspace struct {
 	groups         []replicatedScatterGroup
 	replicaBacking []ReplicatedEndpoint
+	values         []replicatedScatterValue
 }
 
 func (ws *scatterReadWorkspace) reset() {
+	clear(ws.values)
+	if cap(ws.values) > 1024 {
+		ws.values = nil
+	} else {
+		ws.values = ws.values[:0]
+	}
 	for i := range ws.groups {
 		clear(ws.groups[i].points)
 		ws.groups[i].points = ws.groups[i].points[:0]
@@ -524,12 +531,50 @@ func (reader *ReplicatedDataReader) readScatterBatchSnapshot(
 		}
 	}
 
+	// Fast path: a single group whose points are already in original request
+	// order can expose its validated packed buffer directly without repacking.
+	if len(groups) == 1 {
+		group := &groups[0]
+		inOrder := len(group.ordinals) == len(request.Points)
+		if inOrder {
+			for local, ordinal := range group.ordinals {
+				if ordinal != uint32(local) {
+					inOrder = false
+					break
+				}
+			}
+		}
+		if inOrder && uint64(len(group.result.Packed)) <= resultBound {
+			view, err := replicatedstate.OpenPointReadBatchValue(group.result.Packed)
+			if err == nil && view.Count() == len(request.Points) {
+				if !reader.resizeRead(reservationSlot, reservationEpoch, workingBytes, finalReservation) {
+					return ReplicatedTableScatterReadResult{}, generation, ErrReplicatedReadAdmission
+				}
+				releaseReservation = false
+				return ReplicatedTableScatterReadResult{
+					Observations: []ReplicatedGroupReadObservation{{
+						Group: group.route.Group, RouteID: group.routeID,
+						Applied: group.result.Applied, Retries: group.result.Retries,
+					}},
+					Packed: group.result.Packed, view: view,
+					reservationOwner: reader, reservationBytes: finalReservation,
+					reservationSlot: reservationSlot, reservationEpoch: reservationEpoch,
+				}, generation, nil
+			}
+		}
+	}
+
 	var inlineValues [16]replicatedScatterValue
 	var values []replicatedScatterValue
 	if len(request.Points) <= len(inlineValues) {
 		values = inlineValues[:len(request.Points)]
 	} else {
-		values = make([]replicatedScatterValue, len(request.Points))
+		if cap(ws.values) < len(request.Points) {
+			ws.values = make([]replicatedScatterValue, len(request.Points))
+		} else {
+			ws.values = ws.values[:len(request.Points)]
+		}
+		values = ws.values
 	}
 	observations := make([]ReplicatedGroupReadObservation, len(groups))
 	for groupIndex := range groups {

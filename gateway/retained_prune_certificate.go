@@ -114,7 +114,7 @@ func DistributionManifestDigest(manifest *distribution.Manifest) ([sha256.Size]b
 	binary.LittleEndian.PutUint64(scalar[:], uint64(manifest.ShardCount()))
 	_, _ = hash.Write(scalar[:])
 	for ordinal := 0; ordinal < manifest.ShardCount(); ordinal++ {
-		shard, ok := manifest.ShardInfo(ordinal)
+		shard, ok := manifest.ShardMetadataAt(ordinal)
 		if !ok || !shard.Range.Valid() {
 			return [sha256.Size]byte{}, ErrRetainedPruneCertificate
 		}
@@ -131,9 +131,13 @@ func DistributionManifestDigest(manifest *distribution.Manifest) ([sha256.Size]b
 			scalar[0] = 0
 		}
 		_, _ = hash.Write(scalar[:1])
-		binary.LittleEndian.PutUint64(scalar[:], uint64(len(shard.Leaders)))
+		binary.LittleEndian.PutUint64(scalar[:], uint64(shard.LeaderCount))
 		_, _ = hash.Write(scalar[:])
-		for _, leader := range shard.Leaders {
+		for li := 0; li < shard.LeaderCount; li++ {
+			leader, ok := manifest.ShardLeaderAt(ordinal, li)
+			if !ok {
+				return [sha256.Size]byte{}, ErrRetainedPruneCertificate
+			}
 			writeString(string(leader))
 		}
 	}

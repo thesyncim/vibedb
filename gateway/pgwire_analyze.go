@@ -1121,11 +1121,14 @@ func (e *Executor) execAnalyzeShardSQL(
 	maxRows uint64,
 	maxBytes uint64,
 ) (*shardservice.ShardResponse, error) {
-	shard, ok := manifest.ShardInfo(shardIdx)
-	if !ok || len(shard.Leaders) == 0 {
+	shard, ok := manifest.ShardMetadataAt(shardIdx)
+	if !ok || shard.LeaderCount == 0 {
 		return nil, ErrNoCatalog
 	}
-	endpoint := shard.Leaders[0]
+	endpoint, ok := manifest.ShardLeaderAt(shardIdx, 0)
+	if !ok {
+		return nil, ErrNoCatalog
+	}
 	addr, err := snap.Address(endpoint)
 	if err != nil {
 		return nil, err

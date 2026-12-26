@@ -5,7 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"fmt"
+	"encoding/hex"
 	"math"
 	"slices"
 	"strconv"
@@ -110,24 +110,36 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 	}
 	localFilters, fullyFiltered := coordinatorLocalSourceFiltersWithStatus(prepared.statement.Select, args)
 	all := &plan{generation: snap.Generation(), apart: true}
-	var description strings.Builder
-	description.WriteString("CoordinatorQuery (shared SQL engine; bounded source materialization)")
+	var descBuf [512]byte
+	desc := append(descBuf[:0], "CoordinatorQuery (shared SQL engine; bounded source materialization)"...)
 	var joinPlanPtr *queryplanner.JoinTreePlan
 	if jp, ok := optimizeCoordinatorJoinPlan(snap, prepared.statement.Select, profile); ok && jp.Root != nil {
 		joinPlanPtr = &jp
 		leaves := jp.Root.Leaves()
-		orderNames := make([]string, 0, len(leaves))
+		desc = append(desc, "\n  JoinPlan algorithm="...)
+		desc = append(desc, jp.Algorithm...)
+		desc = append(desc, " est_rows="...)
+		desc = strconv.AppendFloat(desc, jp.Root.EstimatedRows, 'f', 1, 64)
+		desc = append(desc, " strategy="...)
+		desc = append(desc, jp.Root.Strategy.String()...)
+		desc = append(desc, " pairs="...)
+		desc = strconv.AppendInt(desc, int64(jp.CsgCmpPairs), 10)
+		desc = append(desc, " order=["...)
+		wrote := false
 		for _, idx := range leaves {
 			if idx >= 0 && idx < len(prepared.statement.Select.From) {
+				if wrote {
+					desc = append(desc, ',')
+				}
 				name := prepared.statement.Select.From[idx].Alias
 				if name == "" {
 					name = prepared.statement.Select.From[idx].Name
 				}
-				orderNames = append(orderNames, name)
+				desc = append(desc, name...)
+				wrote = true
 			}
 		}
-		fmt.Fprintf(&description, "\n  JoinPlan algorithm=%s est_rows=%.1f strategy=%s pairs=%d order=[%s]",
-			jp.Algorithm, jp.Root.EstimatedRows, jp.Root.Strategy, jp.CsgCmpPairs, strings.Join(orderNames, ","))
+		desc = append(desc, ']')
 	}
 	var distJoinPlanPtr *DistributedPhysicalPlan
 	if dp, ok := planCoordinatorDistributedPhysicalJoin(snap, prepared.statement.Select, profile); ok && dp.Root >= 0 {
@@ -137,26 +149,37 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 			if node.DistMode == DistJoinNone {
 				continue
 			}
-			modeLabel := node.DistMode.String()
+			desc = append(desc, "\n  DistJoin mode="...)
+			desc = append(desc, node.DistMode.String()...)
 			if node.Flags&DistFlagPredicateTransfer != 0 {
-				modeLabel += "+DBLM1"
+				desc = append(desc, "+DBLM1"...)
 			}
-			fmt.Fprintf(&description, "\n  DistJoin mode=%s est_rows=%.1f net_bytes=%.0f bloom_bytes=%d total_cost=%.1f",
-				modeLabel, node.EstRows, node.NetBytes, node.BloomBytes, node.TotalCost)
+			desc = append(desc, " est_rows="...)
+			desc = strconv.AppendFloat(desc, node.EstRows, 'f', 1, 64)
+			desc = append(desc, " net_bytes="...)
+			desc = strconv.AppendFloat(desc, node.NetBytes, 'f', 0, 64)
+			desc = append(desc, " bloom_bytes="...)
+			desc = strconv.AppendInt(desc, int64(node.BloomBytes), 10)
+			desc = append(desc, " total_cost="...)
+			desc = strconv.AppendFloat(desc, node.TotalCost, 'f', 1, 64)
 		}
 	}
 	twoStageSpec, twoStageAgg := planCoordinatorTwoStageAgg(prepared.statement.Select)
 	if twoStageAgg {
-		fmt.Fprintf(&description, "\n  TwoStagePartialAgg groups=%d aggs=%d wire=XCB2",
-			len(twoStageSpec.GroupKeyCols), len(twoStageSpec.Aggs))
+		desc = append(desc, "\n  TwoStagePartialAgg groups="...)
+		desc = strconv.AppendInt(desc, int64(len(twoStageSpec.GroupKeyCols)), 10)
+		desc = append(desc, " aggs="...)
+		desc = strconv.AppendInt(desc, int64(len(twoStageSpec.Aggs)), 10)
+		desc = append(desc, " wire=XCB2"...)
 	}
 	winMode, hasWindow := planCoordinatorWindowMode(snap, prepared.statement.Select)
 	if hasWindow {
 		if winMode == WindowModeAligned {
-			fmt.Fprintf(&description, "\n  AlignedWindow mode=%s", winMode)
+			desc = append(desc, "\n  AlignedWindow mode="...)
 		} else {
-			fmt.Fprintf(&description, "\n  RepartitionXCB2Window mode=%s", winMode)
+			desc = append(desc, "\n  RepartitionXCB2Window mode="...)
 		}
+		desc = append(desc, winMode.String()...)
 	}
 	scanReadCut := q.ReadCut
 	scanReadCutPinned := q.ReadCutPinned
@@ -236,10 +259,29 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 				all.scatter = routed.scatter
 			}
 			fragment := sources.fragment(tables[index], index)
+			desc = append(desc, "\n  Source "...)
+			desc = strconv.AppendQuote(desc, tables[index])
+			desc = append(desc, " distribution="...)
+			desc = strconv.AppendQuote(desc, string(name))
+			desc = append(desc, " shards="...)
+			desc = strconv.AppendInt(desc, int64(len(routed.calls)), 10)
+			desc = append(desc, '/')
+			desc = strconv.AppendInt(desc, int64(bound.manifest.ShardCount()), 10)
+			desc = append(desc, " route="...)
+			desc = append(desc, routed.kind.String()...)
+			desc = append(desc, " reason="...)
+			desc = append(desc, routed.scatter.String()...)
 			if projectedCols := sources.columns[index]; projectedCols != nil {
-				fmt.Fprintf(&description, "\n  Source %q distribution=%q shards=%d/%d route=%s reason=%s projection=[%s]", tables[index], name, len(routed.calls), bound.manifest.ShardCount(), routed.kind, routed.scatter, strings.Join(projectedCols, ","))
+				desc = append(desc, " projection=["...)
+				for ci, col := range projectedCols {
+					if ci > 0 {
+						desc = append(desc, ',')
+					}
+					desc = append(desc, col...)
+				}
+				desc = append(desc, ']')
 			} else {
-				fmt.Fprintf(&description, "\n  Source %q distribution=%q shards=%d/%d route=%s reason=%s projection=*", tables[index], name, len(routed.calls), bound.manifest.ShardCount(), routed.kind, routed.scatter)
+				desc = append(desc, " projection=*"...)
 			}
 			explanation.Cost = explanation.Cost.Plus(routed.physical.Cost)
 			explanation.Planning.PlanNodes += routed.planning.PlanNodes
@@ -255,13 +297,28 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 			}
 			fragment += filter
 			for _, call := range routed.calls {
-				fmt.Fprintf(&description, "\n    Shard %q allocation=%d epoch=%d", call.target.Shard, call.target.AllocationGeneration, call.target.OwnershipEpoch)
+				desc = append(desc, "\n    Shard "...)
+				desc = strconv.AppendQuote(desc, string(call.target.Shard))
+				desc = append(desc, " allocation="...)
+				desc = strconv.AppendUint(desc, uint64(call.target.AllocationGeneration), 10)
+				desc = append(desc, " epoch="...)
+				desc = strconv.AppendUint(desc, uint64(call.target.OwnershipEpoch), 10)
 				if prior, exists := lookupShard(call.target.Shard); exists {
 					all.calls[prior].req.SQL += " UNION ALL " + fragment
 					all.calls[prior].req.Params = append(all.calls[prior].req.Params, params...)
 					// Each relation can route via a different subset of keys.
 					// The common snapshot must fence their complete union.
 					// The existing call already owns the full shard access scope.
+					// This call's request shell is unused; recycle it.
+					if call.req != nil {
+						*call.req = shardservice.ShardRequest{}
+						shardRequestPool.Put(call.req)
+					}
+					if call.pkScratch != nil {
+						clear(call.pkScratch.key[:])
+						call.pkScratch.keys[0] = nil
+						pkPointScratchPool.Put(call.pkScratch)
+					}
 					continue
 				}
 				call.req.SQL = fragment
@@ -273,6 +330,8 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 				putShard(call.target.Shard, len(all.calls))
 				all.calls = append(all.calls, call)
 			}
+			routed.calls = nil
+			releasePlan(routed)
 		}
 	}
 
@@ -296,8 +355,15 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 	if len(all.calls) > limits.MaxTargetShards {
 		return nil, &distribution.TargetLimitError{Limit: limits.MaxTargetShards, Count: len(all.calls)}
 	}
-	explanation.PhysicalPlan = description.String()
-	explanation.PlanFingerprint = fmt.Sprintf("%x", sha256.Sum256([]byte(q.SQL+"\x00"+explanation.PhysicalPlan)))
+	explanation.PhysicalPlan = string(desc)
+	h := sha256.New()
+	_, _ = h.Write(byteview.Bytes(q.SQL))
+	var zeroSep [1]byte
+	_, _ = h.Write(zeroSep[:])
+	_, _ = h.Write(desc)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	explanation.PlanFingerprint = hex.EncodeToString(sum[:])
 	explanation.RouteKind, explanation.ScatterReason = all.kind, all.scatter
 	explanation.Shards, explanation.Generation = len(all.calls), snap.Generation()
 	explanation.Planning.PlanNodes++
@@ -1351,25 +1417,73 @@ func (s *coordinatorSources) resultColumns() int {
 // columns of several tables are named by position: shards that hold different
 // tables must still answer with one result schema.
 func (s *coordinatorSources) fragment(table string, index int) string {
-	var out []string
-	for _, column := range s.columns[index] {
-		out = append(out, quoteSQLIdentifier(column))
+	var stack [256]byte
+	buf := append(stack[:0], "SELECT "...)
+	cols := s.columns[index]
+	multi := len(s.tables) > 1
+	written := 0
+	writeCol := func(expr string) {
+		if written > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, expr...)
+		if multi {
+			buf = append(buf, " AS c"...)
+			buf = strconv.AppendInt(buf, int64(written), 10)
+		}
+		written++
 	}
-	if s.columns[index] == nil {
-		out = append(out, `"$doc"`)
-	}
-	for len(out) < s.width {
-		out = append(out, "NULL")
-	}
-	if len(s.tables) > 1 {
-		for i := range out {
-			out[i] += " AS c" + strconv.Itoa(i)
+	if cols == nil {
+		writeCol(`"$doc"`)
+	} else {
+		for _, column := range cols {
+			if written > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, '"')
+			if strings.IndexByte(column, '"') < 0 {
+				buf = append(buf, column...)
+			} else {
+				for i := 0; i < len(column); i++ {
+					ch := column[i]
+					buf = append(buf, ch)
+					if ch == '"' {
+						buf = append(buf, '"')
+					}
+				}
+			}
+			buf = append(buf, '"')
+			if multi {
+				buf = append(buf, " AS c"...)
+				buf = strconv.AppendInt(buf, int64(written), 10)
+			}
+			written++
 		}
 	}
-	if s.ordinals {
-		out = append(out, strconv.Itoa(index)+" AS __source")
+	for written < s.width {
+		writeCol("NULL")
 	}
-	return "SELECT " + strings.Join(out, ",") + " FROM " + quoteSQLIdentifier(table)
+	if s.ordinals {
+		if written > 0 {
+			buf = append(buf, ',')
+		}
+		buf = strconv.AppendInt(buf, int64(index), 10)
+		buf = append(buf, " AS __source"...)
+	}
+	buf = append(buf, " FROM \""...)
+	if strings.IndexByte(table, '"') < 0 {
+		buf = append(buf, table...)
+	} else {
+		for i := 0; i < len(table); i++ {
+			ch := table[i]
+			buf = append(buf, ch)
+			if ch == '"' {
+				buf = append(buf, '"')
+			}
+		}
+	}
+	buf = append(buf, '"')
+	return string(buf)
 }
 
 // coordinatorLiveColumns computes the sorted list of top-level column names
