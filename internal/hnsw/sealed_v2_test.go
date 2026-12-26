@@ -10,6 +10,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -793,4 +794,70 @@ func FuzzOpenSealedV2HNSW(f *testing.F) {
 			_ = sealed.ScoreExactOrdinalsBatchWithScratch(q, []uint32{uint32(sealed.TotalNodes() - 1)}, nil, outD, outF)
 		}
 	})
+}
+
+func TestSealedV2MemlifeAndCloseIdempotent(t *testing.T) {
+	disable := memlife.EnableDebugTracking()
+	defer disable()
+	before := memlife.Snapshot()
+
+	idx, err := New(Config{Dim: 8, M: 8, EfConstruction: 32, Metric: MetricL2, KeepFloat32: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vec := make([]float32, 8)
+	for i := range uint64(32) {
+		vec[0] = float32(i)
+		if err := idx.Insert(i, vec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "memlife.vhnsw")
+	if err := SealV2(path, idx); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := OpenSealedV2(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if memlife.LiveBytes(memlife.TagVGraph) <= before.Tags[memlife.TagVGraph].LiveBytes {
+		t.Fatal("expected TagVGraph LiveBytes to increase while SealedIndexV2 is open")
+	}
+	if err := sealed.BuildDocIDLookup(); err != nil {
+		t.Fatal(err)
+	}
+	// Populate fastScratch before closing.
+	if _, err := sealed.SearchInto(vec, 4, 16, nil); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := sealed.Close(); err != nil {
+				t.Errorf("concurrent Close: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if sealed.idToOrd.Load() != nil {
+		t.Fatal("expected idToOrd cleared on Close")
+	}
+	if sealed.fastScratch.Load() != nil {
+		t.Fatal("expected fastScratch cleared on Close")
+	}
+	if err := sealed.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	// Open failure on corrupt file must not leak TagVGraph accounting.
+	badPath := filepath.Join(dir, "bad.vhnsw")
+	if err := os.WriteFile(badPath, []byte("not-a-valid-vhnsw"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenSealedV2(badPath); err == nil {
+		t.Fatal("expected OpenSealedV2 error on corrupt file")
+	}
+	memlife.AssertDeltaZero(t, before, memlife.TagVGraph)
 }

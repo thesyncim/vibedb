@@ -366,3 +366,65 @@ func BenchmarkIVFRaBitQEx(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkIVFRaBitQExMarkDeleted(b *testing.B) {
+	const (
+		n      = 4096
+		dim    = 32
+		kLists = 16
+	)
+	vecs, docIDs, _ := makeClusteredTestDataset(n, dim, 16, 42)
+	base, err := BuildIVFRaBitQEx(vecs, docIDs, dim, 4, kLists, 4, MetricCosine, DefaultSeed)
+	if err != nil {
+		b.Fatalf("build: %v", err)
+	}
+	b.Run("BuildAndFirstMark", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := range b.N {
+			clone := *base
+			clone.deleted = append([]uint64(nil), base.deleted...)
+			clone.slotByDoc = u64ToU32Table{}
+			clone.MarkDeleted(docIDs[i%len(docIDs)])
+		}
+	})
+	b.Run("WarmLookup", func(b *testing.B) {
+		idx := *base
+		idx.deleted = append([]uint64(nil), base.deleted...)
+		idx.MarkDeleted(docIDs[0])
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			idx.MarkDeleted(docIDs[i%len(docIDs)])
+		}
+	})
+}
+
+func TestIVFRaBitQExMarkDeletedNoscan(t *testing.T) {
+	const (
+		n      = 64
+		dim    = 16
+		kLists = 4
+	)
+	vecs, _, _ := makeClusteredTestDataset(n, dim, 4, 7)
+	docIDs := make([]uint64, n)
+	for i := range n {
+		docIDs[i] = uint64(i) * 17
+	}
+	docIDs[n-1] = ^uint64(0)
+	idx, err := BuildIVFRaBitQEx(vecs, docIDs, dim, 4, kLists, 4, MetricCosine, DefaultSeed)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if !idx.MarkDeleted(0) {
+		t.Fatal("expected docID 0 to be newly marked deleted")
+	}
+	if idx.MarkDeleted(0) {
+		t.Fatal("expected second MarkDeleted(0) to return false")
+	}
+	if !idx.MarkDeleted(^uint64(0)) {
+		t.Fatal("expected MaxUint64 docID to be newly marked deleted")
+	}
+	if idx.MarkDeleted(1) {
+		t.Fatal("expected missing docID 1 to return false")
+	}
+}

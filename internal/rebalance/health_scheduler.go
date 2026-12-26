@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"math/bits"
 
@@ -441,15 +440,16 @@ func replacementCandidateLess(left, right ReplacementCandidate) bool {
 }
 
 func failureEvidenceDigest(certificate FailureQuorumCertificate) [sha256.Size]byte {
-	hash := sha256.New()
-	_, _ = hash.Write([]byte("vibedb/rebalance/failure-quorum-certificate\x00"))
-	writeOperationString(hash, string(certificate.Distribution))
-	writeOperationString(hash, string(certificate.Shard))
+	var scratch [512]byte
+	dst := scratch[:0]
+	dst = append(dst, "vibedb/rebalance/failure-quorum-certificate\x00"...)
+	dst = appendOperationString(dst, string(certificate.Distribution))
+	dst = appendOperationString(dst, string(certificate.Shard))
 	for _, value := range [...][16]byte{
 		certificate.Group.ClusterID, certificate.Group.ClusterIncarnation,
 		certificate.Group.ShardIncarnation, certificate.Group.GroupID,
 	} {
-		_, _ = hash.Write(value[:])
+		dst = append(dst, value[:]...)
 	}
 	for _, value := range [...]uint64{
 		certificate.Group.TopologyRecoveryEpoch, certificate.CatalogGeneration,
@@ -457,23 +457,17 @@ func failureEvidenceDigest(certificate FailureQuorumCertificate) [sha256.Size]by
 		certificate.FirstFailureEpoch, certificate.ConfirmedEpoch, certificate.SuspectMember,
 		uint64(len(certificate.Confirmations)),
 	} {
-		var raw [8]byte
-		binary.LittleEndian.PutUint64(raw[:], value)
-		_, _ = hash.Write(raw[:])
+		dst = appendOperationUint64(dst, value)
 	}
 	for _, confirmation := range certificate.Confirmations {
 		for _, value := range [...]uint64{
 			confirmation.Member, confirmation.FirstFailureEpoch, confirmation.ConfirmedEpoch,
 			confirmation.LeaderTerm, confirmation.ReplicaSetVersion, confirmation.CommitIndex,
 		} {
-			var raw [8]byte
-			binary.LittleEndian.PutUint64(raw[:], value)
-			_, _ = hash.Write(raw[:])
+			dst = appendOperationUint64(dst, value)
 		}
 	}
-	var result [sha256.Size]byte
-	_ = hash.Sum(result[:0])
-	return result
+	return sha256.Sum256(dst)
 }
 
 // FailureCertificateDigest returns the stable identity of one complete
@@ -484,20 +478,17 @@ func FailureCertificateDigest(certificate FailureQuorumCertificate) [sha256.Size
 }
 
 func replacementPlacementDigest(candidate ReplacementCandidate) [sha256.Size]byte {
-	hash := sha256.New()
-	_, _ = hash.Write([]byte("vibedb/rebalance/replacement-placement\x00"))
-	_, _ = hash.Write(candidate.Node[:])
-	_, _ = hash.Write(candidate.StoreID[:])
+	var scratch [256]byte
+	dst := scratch[:0]
+	dst = append(dst, "vibedb/rebalance/replacement-placement\x00"...)
+	dst = append(dst, candidate.Node[:]...)
+	dst = append(dst, candidate.StoreID[:]...)
 	for _, value := range [...]uint64{
 		candidate.Member, candidate.NodeIncarnation, candidate.TopologyRecoveryEpoch,
 		candidate.HealthEpoch, candidate.Load,
 	} {
-		var raw [8]byte
-		binary.LittleEndian.PutUint64(raw[:], value)
-		_, _ = hash.Write(raw[:])
+		dst = appendOperationUint64(dst, value)
 	}
-	writeOperationString(hash, string(candidate.Endpoint))
-	var result [sha256.Size]byte
-	_ = hash.Sum(result[:0])
-	return result
+	dst = appendOperationString(dst, string(candidate.Endpoint))
+	return sha256.Sum256(dst)
 }

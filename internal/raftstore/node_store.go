@@ -361,29 +361,29 @@ func CreateNodeStore(dir string, identity NodeIdentity, key Key, bootstraps []No
 		_ = lock.Close()
 		return nil, errors.Join(ErrLocked, err)
 	}
-	if err = os.Mkdir(filepath.Join(dir, nodeLogDir), 0o700); err != nil {
+	fail := func(cause error) (*NodeStore, error) {
+		_ = storeio.UnlockWriter(lock)
 		_ = lock.Close()
-		return nil, err
+		return nil, cause
+	}
+	if err = os.Mkdir(filepath.Join(dir, nodeLogDir), 0o700); err != nil {
+		return fail(err)
 	}
 	if err = os.Mkdir(filepath.Join(dir, nodeCheckpointDir), 0o700); err != nil {
-		_ = lock.Close()
-		return nil, err
+		return fail(err)
 	}
 	var logID [16]byte
 	if _, err = rand.Read(logID[:]); err != nil || logID == ([16]byte{}) {
-		_ = lock.Close()
-		return nil, errors.Join(ErrInvalid, err)
+		return fail(errors.Join(ErrInvalid, err))
 	}
 	cryptoState, err := makeFileCrypto(key, logID)
 	if err != nil {
-		_ = lock.Close()
-		return nil, err
+		return fail(err)
 	}
 	authKey := deriveFileSecret(key.Material, logID, "seglog-auth-key")
 	engine, err := seglog.CreateEngineAuthenticated(filepath.Join(dir, nodeLogDir), logID, authKey, uint64(options.SegmentBytes))
 	if err != nil {
-		_ = lock.Close()
-		return nil, err
+		return fail(err)
 	}
 	engine.SetReclaimMinSegments(DefaultNodeReclaimMinSegments)
 	storedDescriptors := make([]GroupDescriptor, len(descriptors), options.MaxGroups)
@@ -1216,13 +1216,18 @@ func (s *NodeStore) Close() error {
 	}
 	if s.metaFile != nil {
 		err = errors.Join(err, s.metaFile.Close())
+		s.metaFile = nil
 	}
 	if s.pinnedDir != nil {
 		err = errors.Join(err, s.pinnedDir.Close())
+		s.pinnedDir = nil
 	}
 	if s.lock != nil {
 		err = errors.Join(err, storeio.UnlockWriter(s.lock), s.lock.Close())
+		s.lock = nil
 	}
+	s.plainArena = nil
+	s.entryCacheArena = nil
 	s.closeErr = err
 	close(done)
 	return err

@@ -527,15 +527,16 @@ func replicaMoveOperationID(plan *Plan) OperationID {
 	if !ok {
 		return OperationID{}
 	}
-	hash := sha256.New()
-	_, _ = hash.Write([]byte("vibedb/rebalance/replica-move-operation\x00"))
-	writeOperationString(hash, string(plan.request.Distribution))
-	writeOperationString(hash, string(plan.request.Shard))
+	var scratch [512]byte
+	dst := scratch[:0]
+	dst = append(dst, "vibedb/rebalance/replica-move-operation\x00"...)
+	dst = appendOperationString(dst, string(plan.request.Distribution))
+	dst = appendOperationString(dst, string(plan.request.Shard))
 	for _, id := range [...][16]byte{
 		plan.request.Group.ClusterID, plan.request.Group.ClusterIncarnation,
 		plan.request.Group.ShardIncarnation, plan.request.Group.GroupID,
 	} {
-		_, _ = hash.Write(id[:])
+		dst = append(dst, id[:]...)
 	}
 	for _, value := range [...]uint64{
 		plan.request.Group.TopologyRecoveryEpoch, plan.request.RetiringMember,
@@ -545,56 +546,51 @@ func replicaMoveOperationID(plan *Plan) OperationID {
 		uint64(plan.sourceManifest.Version()), uint64(shard.AllocationGeneration),
 		uint64(shard.Epoch),
 	} {
-		writeOperationUint64(hash, value)
+		dst = appendOperationUint64(dst, value)
 	}
-	_, _ = hash.Write(plan.request.RetiringReplica.Node[:])
-	_, _ = hash.Write(plan.request.RetiringReplica.StoreID[:])
-	writeOperationString(hash, string(plan.request.RetiringReplica.ControlEndpoint))
-	writeOperationString(hash, string(plan.request.Source))
-	writeOperationString(hash, string(plan.request.Target))
-	_, _ = hash.Write(shard.Range.Start[:])
+	dst = append(dst, plan.request.RetiringReplica.Node[:]...)
+	dst = append(dst, plan.request.RetiringReplica.StoreID[:]...)
+	dst = appendOperationString(dst, string(plan.request.RetiringReplica.ControlEndpoint))
+	dst = appendOperationString(dst, string(plan.request.Source))
+	dst = appendOperationString(dst, string(plan.request.Target))
+	dst = append(dst, shard.Range.Start[:]...)
 	if shard.Range.End.Max {
-		_, _ = hash.Write([]byte{1})
+		dst = append(dst, 1)
 	} else {
-		_, _ = hash.Write([]byte{0})
+		dst = append(dst, 0)
 	}
-	_, _ = hash.Write(shard.Range.End.Point[:])
-	writeOperationUint64(hash, uint64(len(shard.Leaders)))
+	dst = append(dst, shard.Range.End.Point[:]...)
+	dst = appendOperationUint64(dst, uint64(len(shard.Leaders)))
 	for _, leader := range shard.Leaders {
-		writeOperationString(hash, string(leader))
+		dst = appendOperationString(dst, string(leader))
 	}
-	writeOperationMembers(hash, plan.initialConf.GetVoters())
-	writeOperationMembers(hash, plan.initialConf.GetLearners())
+	dst = appendOperationMembers(dst, plan.initialConf.GetVoters())
+	dst = appendOperationMembers(dst, plan.initialConf.GetLearners())
 	if len(plan.failureAuthorization) == 0 {
-		_, _ = hash.Write([]byte{0})
+		dst = append(dst, 0)
 	} else {
-		_, _ = hash.Write([]byte{1})
-		writeOperationUint64(hash, uint64(len(plan.failureAuthorization)))
-		_, _ = hash.Write(plan.failureAuthorization)
+		dst = append(dst, 1)
+		dst = appendOperationUint64(dst, uint64(len(plan.failureAuthorization)))
+		dst = append(dst, plan.failureAuthorization...)
 	}
-	var result OperationID
-	_ = hash.Sum(result[:0])
-	return result
+	return sha256.Sum256(dst)
 }
 
-type operationHash interface{ Write([]byte) (int, error) }
-
-func writeOperationUint64(hash operationHash, value uint64) {
-	var raw [8]byte
-	binary.LittleEndian.PutUint64(raw[:], value)
-	_, _ = hash.Write(raw[:])
+func appendOperationUint64(dst []byte, value uint64) []byte {
+	return binary.LittleEndian.AppendUint64(dst, value)
 }
 
-func writeOperationString(hash operationHash, value string) {
-	writeOperationUint64(hash, uint64(len(value)))
-	_, _ = hash.Write([]byte(value))
+func appendOperationString(dst []byte, value string) []byte {
+	dst = binary.LittleEndian.AppendUint64(dst, uint64(len(value)))
+	return append(dst, value...)
 }
 
-func writeOperationMembers(hash operationHash, members []uint64) {
-	writeOperationUint64(hash, uint64(len(members)))
+func appendOperationMembers(dst []byte, members []uint64) []byte {
+	dst = appendOperationUint64(dst, uint64(len(members)))
 	for _, member := range members {
-		writeOperationUint64(hash, member)
+		dst = appendOperationUint64(dst, member)
 	}
+	return dst
 }
 
 func (p *Plan) CatalogGeneration() uint64 {

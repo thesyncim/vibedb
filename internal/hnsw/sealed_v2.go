@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -191,6 +192,12 @@ type OrdinalResult struct {
 //     remain 0 B/op; sealed backing files must remain immutable while mapped.
 type SealedIndexV2 struct {
 	container *storeio.SealedContainerV2
+
+	closeMu      sync.Mutex
+	closed       bool
+	closeErr     error
+	trackID      uint64
+	trackedBytes uint64
 
 	cfg   Config
 	dim   int
@@ -595,6 +602,10 @@ func openSealedV2Container(container *storeio.SealedContainerV2, oc openV2Config
 	if err != nil {
 		_ = container.Close()
 		return nil, mapStoreIOErr(err)
+	}
+	if size := container.Region().Size(); size > 0 {
+		out.trackedBytes = uint64(size)
+		out.trackID = memlife.RecordAlloc(memlife.TagVGraph, out.trackedBytes)
 	}
 	return out, nil
 }
@@ -1088,7 +1099,25 @@ func (idx *SealedIndexV2) Close() error {
 	if idx == nil || idx.container == nil {
 		return nil
 	}
-	return idx.container.Close()
+	idx.closeMu.Lock()
+	defer idx.closeMu.Unlock()
+	if idx.closed {
+		return idx.closeErr
+	}
+	err := idx.container.Close()
+	idx.idMapMu.Lock()
+	idx.idToOrd.Store(nil)
+	idx.idMode.Store(0)
+	idx.idMapMu.Unlock()
+	idx.fastScratch.Store(nil)
+	if err == nil && idx.trackedBytes > 0 {
+		memlife.RecordFree(memlife.TagVGraph, idx.trackID, idx.trackedBytes)
+		idx.trackID = 0
+		idx.trackedBytes = 0
+	}
+	idx.closed = true
+	idx.closeErr = err
+	return err
 }
 
 // Config returns the index configuration recorded in the sealed sidecar.

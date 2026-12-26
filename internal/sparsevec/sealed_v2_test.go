@@ -12,6 +12,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -822,4 +823,59 @@ func FuzzOpenSealedV2SparseVec(f *testing.F) {
 		}
 		_, _ = sealed.SearchInto(q, 4, nil, NewSearchScratch())
 	})
+}
+
+func TestSealedV2MemlifeAndCloseIdempotent(t *testing.T) {
+	disable := memlife.EnableDebugTracking()
+	defer disable()
+	before := memlife.Snapshot()
+
+	idx, err := NewIndex(Config{Dim: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range uint64(16) {
+		sv := SparseVec{Dim: 64, Indices: []uint32{uint32(i)}, Values: []float32{1.0}}
+		if err := idx.Insert(100+i, sv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "memlife.vspv")
+	if err := SealV2(path, idx); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := OpenSealedV2(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if memlife.LiveBytes(memlife.TagVGraph) <= before.Tags[memlife.TagVGraph].LiveBytes {
+		t.Fatal("expected TagVGraph LiveBytes to increase while SealedIndexV2 is open")
+	}
+	// Trigger non-identity reverse lookup map build.
+	if _, ok := sealed.ResolveOrdinal(105); !ok {
+		t.Fatal("expected docID 105 to resolve")
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := sealed.Close(); err != nil {
+				t.Errorf("concurrent Close: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if len(sealed.idToOrd.entries) != 0 || sealed.idMode.Load() != 0 {
+		t.Fatal("expected idToOrd and idMode cleared on Close")
+	}
+	badPath := filepath.Join(dir, "bad.vspv")
+	if err := os.WriteFile(badPath, []byte("not-a-valid-vspv"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenSealedV2(badPath); err == nil {
+		t.Fatal("expected OpenSealedV2 error on corrupt file")
+	}
+	memlife.AssertDeltaZero(t, before, memlife.TagVGraph)
 }

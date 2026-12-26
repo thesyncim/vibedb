@@ -11,6 +11,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -655,4 +656,57 @@ func TestSealedV2WithOrdinalViewAndIsLiveOrdinal(t *testing.T) {
 	if sealed.IsLiveOrdinal(0) {
 		t.Fatal("closed IsLiveOrdinal returned true")
 	}
+}
+
+func TestSealedV2MemlifeAndCloseIdempotent(t *testing.T) {
+	disable := memlife.EnableDebugTracking()
+	defer disable()
+	before := memlife.Snapshot()
+
+	idx, err := New(Config{Dim: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	toks := make([]float32, 16)
+	toks[0] = 1
+	toks[8] = 1
+	for i := range uint64(8) {
+		if err := idx.Insert(i, toks); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "memlife.vcolb")
+	if err := SealV2(path, idx); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := OpenSealedV2(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if memlife.LiveBytes(memlife.TagVGraph) <= before.Tags[memlife.TagVGraph].LiveBytes {
+		t.Fatal("expected TagVGraph LiveBytes to increase while SealedIndexV2 is open")
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := sealed.Close(); err != nil {
+				t.Errorf("concurrent Close: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := sealed.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	badPath := filepath.Join(dir, "bad.vcolb")
+	if err := os.WriteFile(badPath, []byte("not-a-valid-vcolb"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenSealedV2(badPath); err == nil {
+		t.Fatal("expected OpenSealedV2 error on corrupt file")
+	}
+	memlife.AssertDeltaZero(t, before, memlife.TagVGraph)
 }
