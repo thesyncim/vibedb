@@ -243,6 +243,7 @@ func pprInto(
 	filter := cfg.Filter
 	filterZero := filter.IsZero()
 	unfilteredOut := dir == DirOut && filterZero
+	maxDegNoOverflow := uint64(math.MaxUint64) / eps
 
 	if scratch == nil {
 		scratch = &PPRScratch{}
@@ -295,7 +296,7 @@ func pprInto(
 		}
 		if unfilteredOut {
 			vDeg := liveOutDegreeUnpinned(base, delta, v)
-			if vDeg == 0 || rv/vDeg >= eps {
+			if vDeg == 0 || (vDeg <= maxDegNoOverflow && rv >= vDeg*eps) {
 				enqueue(v)
 			}
 			return
@@ -374,7 +375,7 @@ func pprInto(
 				distributeDangling(u, ru)
 				continue
 			}
-			if ru/deg < eps {
+			if deg > maxDegNoOverflow || ru < deg*eps {
 				continue
 			}
 			stay := (ru * alpha) >> pprShift
@@ -390,7 +391,7 @@ func pprInto(
 				continue
 			}
 
-			if unfilteredOut && delta == nil && base != nil && len(outOffsets) > 0 {
+			if delta == nil {
 				for pos := start; pos < end; pos++ {
 					v := outEdges[pos].Target
 					var rv uint64
@@ -410,8 +411,11 @@ func pprInto(
 							vOff := outOffsets[v : v+2]
 							vDeg = vOff[1] - vOff[0]
 						}
-						if vDeg == 0 || rv/vDeg >= eps {
-							enqueue(v)
+						if vDeg == 0 || (vDeg <= maxDegNoOverflow && rv >= vDeg*eps) {
+							queuedEpoch[v] = epoch
+							queue[qTail] = v
+							qTail = (qTail + 1) & qMask
+							qCount++
 						}
 					}
 				}
@@ -488,7 +492,7 @@ func pprInto(
 			distributeDangling(u, ru)
 			continue
 		}
-		if ru/deg < eps {
+		if deg > maxDegNoOverflow || ru < deg*eps {
 			continue
 		}
 		stay := (ru * alpha) >> pprShift

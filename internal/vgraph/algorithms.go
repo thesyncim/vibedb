@@ -933,10 +933,12 @@ func stronglyConnectedComponentsInto(
 	next := uint32(1)
 
 	sealed := delta == nil && base != nil && len(base.outOffsets) > 0
-	if sealed && filterZero {
+	if sealed {
 		outOffsets := base.outOffsets
 		outEdges := base.outEdges
 		limit := min(n, base.header.NodeCount)
+		typeOnly := !filterZero && filter.HasType && !filter.HasMaxFromDay && filter.MinConfidence == 0
+		ft := filter.Type
 		for root := range n {
 			if index[root] != 0 {
 				continue
@@ -959,31 +961,97 @@ func stronglyConnectedComponentsInto(
 				pushed := false
 				if u < limit {
 					end := outOffsets[u+1]
-					for cur < end {
-						v := outEdges[cur].Target
-						cur++
-						if v >= n {
-							continue
-						}
-						iv := index[v]
-						if iv == 0 {
-							low[u] = lowU
-							frames[top].cursor = cur
-							index[v] = next
-							low[v] = next
-							next++
-							stack[sp] = v
-							sp++
-							var vCur uint64
-							if v < limit {
-								vCur = outOffsets[v]
+					if filterZero {
+						for cur < end {
+							v := outEdges[cur].Target
+							cur++
+							if v >= n {
+								continue
 							}
-							frames = append(frames, componentFrame{node: v, cursor: vCur})
-							pushed = true
-							break
+							iv := index[v]
+							if iv == 0 {
+								low[u] = lowU
+								frames[top].cursor = cur
+								index[v] = next
+								low[v] = next
+								next++
+								stack[sp] = v
+								sp++
+								var vCur uint64
+								if v < limit {
+									vCur = outOffsets[v]
+								}
+								frames = append(frames, componentFrame{node: v, cursor: vCur})
+								pushed = true
+								break
+							}
+							if iv < lowU {
+								lowU = iv
+							}
 						}
-						if iv < lowU {
-							lowU = iv
+					} else if typeOnly {
+						for cur < end {
+							ed := outEdges[cur]
+							cur++
+							if ed.Type != ft {
+								continue
+							}
+							v := ed.Target
+							if v >= n {
+								continue
+							}
+							iv := index[v]
+							if iv == 0 {
+								low[u] = lowU
+								frames[top].cursor = cur
+								index[v] = next
+								low[v] = next
+								next++
+								stack[sp] = v
+								sp++
+								var vCur uint64
+								if v < limit {
+									vCur = outOffsets[v]
+								}
+								frames = append(frames, componentFrame{node: v, cursor: vCur})
+								pushed = true
+								break
+							}
+							if iv < lowU {
+								lowU = iv
+							}
+						}
+					} else {
+						for cur < end {
+							ed := outEdges[cur]
+							cur++
+							if !filter.Matches(ed) {
+								continue
+							}
+							v := ed.Target
+							if v >= n {
+								continue
+							}
+							iv := index[v]
+							if iv == 0 {
+								low[u] = lowU
+								frames[top].cursor = cur
+								index[v] = next
+								low[v] = next
+								next++
+								stack[sp] = v
+								sp++
+								var vCur uint64
+								if v < limit {
+									vCur = outOffsets[v]
+								}
+								frames = append(frames, componentFrame{node: v, cursor: vCur})
+								pushed = true
+								break
+							}
+							if iv < lowU {
+								lowU = iv
+							}
 						}
 					}
 					if !pushed {
@@ -1021,13 +1089,6 @@ func stronglyConnectedComponentsInto(
 		return members, offsets
 	}
 
-	var outOffsets []uint64
-	var outEdges []CSREdge
-	if sealed {
-		outOffsets = base.outOffsets
-		outEdges = base.outEdges
-	}
-
 	for root := range n {
 		if index[root] != 0 {
 			continue
@@ -1044,73 +1105,37 @@ func stronglyConnectedComponentsInto(
 			cur := frames[top].cursor
 			lowU := low[u]
 			pushed := false
-			if sealed && u < base.header.NodeCount {
-				start, end := outOffsets[u], outOffsets[u+1]
-				if cur < end-start {
-					edges := outEdges[start+cur : end]
-					for i := range edges {
-						cur++
-						if !filterZero && !filter.Matches(edges[i]) {
-							continue
-						}
-						v := edges[i].Target
-						if v >= n {
-							continue
-						}
-						iv := index[v]
-						if iv == 0 {
-							low[u] = lowU
-							frames[top].cursor = cur
-							index[v] = next
-							low[v] = next
-							next++
-							stack[sp] = v
-							sp++
-							frames = append(frames, componentFrame{node: v})
-							pushed = true
-							break
-						}
-						if iv < lowU {
-							lowU = iv
-						}
-					}
-					if !pushed {
-						low[u] = lowU
-					}
+			oc := newOutCursor(base, delta, u)
+			total := oc.len()
+			for cur < total {
+				ed := oc.at(cur)
+				cur++
+				if ed == nil || (!filterZero && !filter.Matches(*ed)) {
+					continue
 				}
-			} else if !sealed {
-				oc := newOutCursor(base, delta, u)
-				total := oc.len()
-				for cur < total {
-					ed := oc.at(cur)
-					cur++
-					if ed == nil || (!filterZero && !filter.Matches(*ed)) {
-						continue
-					}
-					v := ed.Target
-					if v >= n {
-						continue
-					}
-					iv := index[v]
-					if iv == 0 {
-						low[u] = lowU
-						frames[top].cursor = cur
-						index[v] = next
-						low[v] = next
-						next++
-						stack[sp] = v
-						sp++
-						frames = append(frames, componentFrame{node: v})
-						pushed = true
-						break
-					}
-					if iv < lowU {
-						lowU = iv
-					}
+				v := ed.Target
+				if v >= n {
+					continue
 				}
-				if !pushed {
+				iv := index[v]
+				if iv == 0 {
 					low[u] = lowU
+					frames[top].cursor = cur
+					index[v] = next
+					low[v] = next
+					next++
+					stack[sp] = v
+					sp++
+					frames = append(frames, componentFrame{node: v})
+					pushed = true
+					break
 				}
+				if iv < lowU {
+					lowU = iv
+				}
+			}
+			if !pushed {
+				low[u] = lowU
 			}
 			if pushed {
 				continue
@@ -1209,16 +1234,55 @@ func weaklyConnectedComponentsInto(
 					}
 				}
 			}
-		} else {
+		} else if filter.HasType && !filter.HasMaxFromDay && filter.MinConfidence == 0 {
+			ft := filter.Type
+			start := outOffsets[0]
 			for u := range limit {
+				end := outOffsets[u+1]
+				if start == end {
+					continue
+				}
+				edges := outEdges[start:end]
+				start = end
 				ru := find(u)
-				edges := outEdges[outOffsets[u]:outOffsets[u+1]]
+				for i := range edges {
+					if edges[i].Type != ft {
+						continue
+					}
+					v := edges[i].Target
+					if v >= n || v == u || parent[v] == ru {
+						continue
+					}
+					rv := find(v)
+					if ru == rv {
+						continue
+					}
+					if size[ru] < size[rv] {
+						ru, rv = rv, ru
+					}
+					parent[rv] = ru
+					size[ru] += size[rv]
+					if minMember[rv] < minMember[ru] {
+						minMember[ru] = minMember[rv]
+					}
+				}
+			}
+		} else {
+			start := outOffsets[0]
+			for u := range limit {
+				end := outOffsets[u+1]
+				if start == end {
+					continue
+				}
+				edges := outEdges[start:end]
+				start = end
+				ru := find(u)
 				for i := range edges {
 					if !filter.Matches(edges[i]) {
 						continue
 					}
 					v := edges[i].Target
-					if v >= n || v == u {
+					if v >= n || v == u || parent[v] == ru {
 						continue
 					}
 					rv := find(v)

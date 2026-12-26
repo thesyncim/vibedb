@@ -1,22 +1,22 @@
 package manifest
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"maps"
 	"math"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
@@ -235,6 +235,35 @@ func (m *GenerationManifest) Clone() *GenerationManifest {
 	return &cp
 }
 
+var canonicalJSONBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 8192)
+		return &b
+	},
+}
+
+func sumCanonicalBodySHA256(m *GenerationManifest) ([sha256.Size]byte, error) {
+	bp := canonicalJSONBufPool.Get().(*[]byte)
+	raw, ok := appendCanonicalBodyJSON((*bp)[:0], m)
+	if ok {
+		sum := sha256.Sum256(raw)
+		if cap(raw) <= 64*1024 {
+			*bp = raw[:0]
+			canonicalJSONBufPool.Put(bp)
+		}
+		return sum, nil
+	}
+	if cap(*bp) <= 64*1024 {
+		*bp = (*bp)[:0]
+		canonicalJSONBufPool.Put(bp)
+	}
+	fallback, err := m.canonicalBodyJSON()
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(fallback), nil
+}
+
 // Validate verifies all structural, UTF-8, path-safety, delta-ordering,
 // internal artifact consistency, lexical-stat, freshness, and ManifestSHA256
 // invariants of m without accessing the filesystem.
@@ -245,13 +274,15 @@ func (m *GenerationManifest) Validate() error {
 	if err := ValidateSHA256(m.ManifestSHA256); err != nil {
 		return fmt.Errorf("%w: manifest_sha256: %w", ErrInvalidManifest, err)
 	}
-	want, err := m.ComputeManifestSHA256()
+	sum, err := sumCanonicalBodySHA256(m)
 	if err != nil {
 		return err
 	}
-	if subtle.ConstantTimeCompare([]byte(m.ManifestSHA256), []byte(want)) != 1 {
+	var want [sha256HexLen]byte
+	hex.Encode(want[:], sum[:])
+	if subtle.ConstantTimeCompare([]byte(m.ManifestSHA256), want[:]) != 1 {
 		return fmt.Errorf("%w: manifest_sha256 mismatch: got %s, want %s",
-			ErrChecksumMismatch, m.ManifestSHA256, want)
+			ErrChecksumMismatch, m.ManifestSHA256, string(want[:]))
 	}
 	return nil
 }
@@ -329,10 +360,15 @@ func (m *GenerationManifest) validateBody() error {
 	if m.ShadowBitmap != nil {
 		nRefs++
 	}
+	var metaBuf [32]pathMeta
 	var metas []pathMeta
 	var pathTable bytemap.Table[uint32]
-	if nRefs > 0 {
+	if nRefs <= len(metaBuf) {
+		metas = metaBuf[:0]
+	} else {
 		metas = make([]pathMeta, 0, nRefs)
+	}
+	if nRefs > 0 {
 		pathTable.Reserve(nRefs)
 	}
 	var foldBuf [128]byte
@@ -488,12 +524,180 @@ func (l LexStats) Validate() error {
 // ComputeManifestSHA256 computes the canonical lowercase 64-hex SHA-256 digest
 // over the manifest body without ManifestSHA256 itself.
 func (m *GenerationManifest) ComputeManifestSHA256() (string, error) {
-	raw, err := m.canonicalBodyJSON()
+	if m == nil {
+		return "", fmt.Errorf("%w: nil manifest", ErrInvalidManifest)
+	}
+	if err := m.LexStats.Validate(); err != nil {
+		return "", err
+	}
+	sum, err := sumCanonicalBodySHA256(m)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+func appendSafeJSONString(dst []byte, s string) ([]byte, bool) {
+	dst = append(dst, '"')
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' {
+			return nil, false
+		}
+		dst = append(dst, c)
+	}
+	return append(dst, '"'), true
+}
+
+func appendArtifactJSON(dst []byte, a ArtifactRef) ([]byte, bool) {
+	var ok bool
+	dst = append(dst, `{"id":`...)
+	if dst, ok = appendSafeJSONString(dst, a.ID); !ok {
+		return nil, false
+	}
+	dst = append(dst, `,"path":`...)
+	if dst, ok = appendSafeJSONString(dst, a.Path); !ok {
+		return nil, false
+	}
+	dst = append(dst, `,"sha256":`...)
+	if dst, ok = appendSafeJSONString(dst, a.SHA256); !ok {
+		return nil, false
+	}
+	dst = append(dst, `,"size_bytes":`...)
+	dst = strconv.AppendInt(dst, a.SizeBytes, 10)
+	return append(dst, '}'), true
+}
+
+// appendCanonicalBodyJSON encodes m.canonicalBody() directly into dst with
+// byte-for-byte parity to encoding/json.Marshal. It returns (nil, false) for
+// strings needing escaping/UTF-8 handling, floats outside encoding/json's 'f'
+// range, or freshness maps larger than 32 entries so the caller falls back to
+// json.Marshal.
+func appendCanonicalBodyJSON(dst []byte, m *GenerationManifest) ([]byte, bool) {
+	var ok bool
+	dst = append(dst, `{"schema_version":`...)
+	dst = strconv.AppendInt(dst, int64(m.SchemaVersion), 10)
+	dst = append(dst, `,"gen":`...)
+	dst = strconv.AppendUint(dst, m.Gen, 10)
+	dst = append(dst, `,"published_at_unix":`...)
+	dst = strconv.AppendInt(dst, m.PublishedAtUnix, 10)
+	dst = append(dst, `,"base":`...)
+	if dst, ok = appendArtifactJSON(dst, m.Base); !ok {
+		return nil, false
+	}
+	dst = append(dst, `,"deltas":[`...)
+	for i := range m.Deltas {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		d := &m.Deltas[i]
+		dst = append(dst, `{"id":`...)
+		if dst, ok = appendSafeJSONString(dst, d.ID); !ok {
+			return nil, false
+		}
+		dst = append(dst, `,"path":`...)
+		if dst, ok = appendSafeJSONString(dst, d.Path); !ok {
+			return nil, false
+		}
+		dst = append(dst, `,"sha256":`...)
+		if dst, ok = appendSafeJSONString(dst, d.SHA256); !ok {
+			return nil, false
+		}
+		dst = append(dst, `,"size_bytes":`...)
+		dst = strconv.AppendInt(dst, d.SizeBytes, 10)
+		dst = append(dst, `,"source_tag":`...)
+		if dst, ok = appendSafeJSONString(dst, d.SourceTag); !ok {
+			return nil, false
+		}
+		dst = append(dst, `,"seq_from":`...)
+		dst = strconv.AppendUint(dst, d.SeqFrom, 10)
+		dst = append(dst, `,"seq_to":`...)
+		dst = strconv.AppendUint(dst, d.SeqTo, 10)
+		dst = append(dst, '}')
+	}
+	dst = append(dst, `],"sidecars":[`...)
+	for i := range m.Sidecars {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		sc := &m.Sidecars[i]
+		dst = append(dst, `{"name":`...)
+		if dst, ok = appendSafeJSONString(dst, sc.Name); !ok {
+			return nil, false
+		}
+		dst = append(dst, `,"path":`...)
+		if dst, ok = appendSafeJSONString(dst, sc.Path); !ok {
+			return nil, false
+		}
+		dst = append(dst, `,"sha256":`...)
+		if dst, ok = appendSafeJSONString(dst, sc.SHA256); !ok {
+			return nil, false
+		}
+		dst = append(dst, `,"size_bytes":`...)
+		dst = strconv.AppendInt(dst, sc.SizeBytes, 10)
+		dst = append(dst, `,"schema_tag":`...)
+		if dst, ok = appendSafeJSONString(dst, sc.SchemaTag); !ok {
+			return nil, false
+		}
+		dst = append(dst, '}')
+	}
+	dst = append(dst, ']')
+	if m.ShadowBitmap != nil {
+		dst = append(dst, `,"shadow_bitmap":`...)
+		if dst, ok = appendArtifactJSON(dst, *m.ShadowBitmap); !ok {
+			return nil, false
+		}
+	}
+	dst = append(dst, `,"lexstats":{"doc_count":`...)
+	dst = strconv.AppendUint(dst, m.LexStats.DocCount, 10)
+	dst = append(dst, `,"total_tokens":`...)
+	dst = strconv.AppendUint(dst, m.LexStats.TotalTokens, 10)
+	dst = append(dst, `,"avg_doc_len":`...)
+	f := m.LexStats.AvgDocLen
+	if f == 0 {
+		dst = append(dst, '0')
+	} else {
+		abs := math.Abs(f)
+		if abs < 1e-6 || abs >= 1e21 {
+			return nil, false
+		}
+		dst = strconv.AppendFloat(dst, f, 'f', -1, 64)
+	}
+	dst = append(dst, `,"vocab_size":`...)
+	dst = strconv.AppendUint(dst, m.LexStats.VocabSize, 10)
+	dst = append(dst, `},"freshness":{`...)
+	if n := len(m.Freshness); n > 0 {
+		var keyBuf [32]string
+		if n > len(keyBuf) {
+			return nil, false
+		}
+		keys := keyBuf[:0]
+		for k := range m.Freshness {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for i, k := range keys {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			if dst, ok = appendSafeJSONString(dst, k); !ok {
+				return nil, false
+			}
+			dst = append(dst, ':')
+			dst = strconv.AppendInt(dst, m.Freshness[k], 10)
+		}
+	}
+	dst = append(dst, '}')
+	if rb := m.Rollback; rb != nil {
+		dst = append(dst, `,"rollback":{"rollback_of":`...)
+		dst = strconv.AppendUint(dst, rb.RollbackOf, 10)
+		dst = append(dst, `,"target_manifest_sha256":`...)
+		if dst, ok = appendSafeJSONString(dst, rb.TargetManifestSHA256); !ok {
+			return nil, false
+		}
+		dst = append(dst, '}')
+	}
+	return append(dst, '}'), true
 }
 
 func (m *GenerationManifest) canonicalBody() manifestBody {
@@ -560,16 +764,9 @@ func ParseManifestJSON(data []byte) (*GenerationManifest, error) {
 		return nil, err
 	}
 
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-
 	var m GenerationManifest
-	if err := dec.Decode(&m); err != nil {
+	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("%w: decode manifest json: %w", ErrCorruptManifest, err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("%w: unexpected trailing data after manifest json", ErrCorruptManifest)
 	}
 	if err := m.Validate(); err != nil {
 		return nil, err
@@ -640,7 +837,7 @@ func validateStrictManifestJSON(data []byte) error {
 		sc.skipWS()
 		switch kind {
 		case strictFieldScalar:
-			if err := sc.scanScalar(string(keyBytes)); err != nil {
+			if err := sc.scanScalar(keyBytes); err != nil {
 				return err
 			}
 		case strictFieldArtifact:
@@ -962,7 +1159,7 @@ func unescapeJSONString(raw, scratch []byte) ([]byte, error) {
 	return out, nil
 }
 
-func (s *jsonScanner) scanNumber(field string) error {
+func (s *jsonScanner) scanNumber(field []byte) error {
 	d := s.data
 	if s.pos < len(d) && d[s.pos] == '-' {
 		s.pos++
@@ -1003,15 +1200,17 @@ func (s *jsonScanner) scanNumber(field string) error {
 	return nil
 }
 
-func (s *jsonScanner) scanScalar(field string) error {
+func (s *jsonScanner) scanScalar(field []byte) error {
 	if s.pos >= len(s.data) {
 		return fmt.Errorf("%w: unexpected EOF reading %s", ErrCorruptManifest, field)
 	}
 	switch s.data[s.pos] {
 	case '"':
 		var buf [64]byte
-		_, err := s.scanString(buf[:], field)
-		return err
+		if _, err := s.scanString(buf[:], "scalar value"); err != nil {
+			return fmt.Errorf("%w (field %s)", err, field)
+		}
+		return nil
 	case 't':
 		if !s.consumeLiteral("true") {
 			return fmt.Errorf("%w: invalid literal in %s", ErrCorruptManifest, field)
@@ -1065,15 +1264,14 @@ func (s *jsonScanner) scanStrictObject(kind strictObjectKind, allowNull bool, ke
 			return fmt.Errorf("%w: expected ':' after field %q", ErrCorruptManifest, keyBytes)
 		}
 		s.skipWS()
-		if err := s.scanScalar(string(keyBytes)); err != nil {
+		if err := s.scanScalar(keyBytes); err != nil {
 			return err
 		}
-		sc := s
-		sc.skipWS()
-		if sc.consume(',') {
+		s.skipWS()
+		if s.consume(',') {
 			continue
 		}
-		if sc.consume('}') {
+		if s.consume('}') {
 			return nil
 		}
 		return fmt.Errorf("%w: expected ',' or '}' in object", ErrCorruptManifest)
@@ -1133,7 +1331,7 @@ func (s *jsonScanner) scanStrictMapObject(keyBuf []byte) error {
 			return fmt.Errorf("%w: expected ':' after map key %q", ErrCorruptManifest, keyBytes)
 		}
 		s.skipWS()
-		if err := s.scanScalar(string(keyBytes)); err != nil {
+		if err := s.scanScalar(keyBytes); err != nil {
 			return err
 		}
 		s.skipWS()

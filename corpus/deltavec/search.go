@@ -374,6 +374,7 @@ func scanStackGuarded(
 	vecBuf := scratch.vecBuf
 	var liveVecs uint64
 
+	var err error
 	nSegs := ps.Len()
 	for segIdx := 0; segIdx < nSegs; segIdx++ {
 		sv, ok := ps.Segment(segIdx)
@@ -413,45 +414,9 @@ func scanStackGuarded(
 				if filterFn != nil && !filterFn(doc.GlobalOrdinal, doc.ExternalID) {
 					continue
 				}
-
-				var score float32
-				vecIdx := uint32(doc.VectorIndex)
-				if quantKind == delta.QuantSQ8 {
-					codes, minVal, scale, ok := sv.VectorSQ8(vecIdx)
-					if !ok {
-						return errCorruptScan("sq8 vector index out of range")
-					}
-					if len(codes) != vecDim {
-						return fmt.Errorf("%w: sq8 code length %d != dim %d", delta.ErrCorruptDelta, len(codes), vecDim)
-					}
-					score = scoreSQ8(pq, codes, minVal, scale)
-				} else {
-					vec, ok := sv.VectorFloat32Into(vecIdx, vecBuf)
-					if !ok {
-						return errCorruptScan("float32 vector index out of range")
-					}
-					if len(vec) != vecDim {
-						return fmt.Errorf("%w: float32 vector length %d != dim %d", delta.ErrCorruptDelta, len(vec), vecDim)
-					}
-					score = scoreFloat32(pq, vec)
-				}
-				if !isFiniteF32(score) {
-					return fmt.Errorf("%w: non-finite score for delta segment %d local ordinal %d", delta.ErrCorruptDelta, segIdx, localOrd)
-				}
-
-				cand := DeltaHit{
-					GlobalOrdinal: doc.GlobalOrdinal,
-					ExternalID:    doc.ExternalID,
-					Score:         score,
-					DeltaIndex:    segIdx,
-					LocalOrdinal:  localOrd,
-					DeltaSeq:      deltaSeq,
-					HasLocation:   true,
-				}
-				if len(heap) < topK {
-					heap = heapPushDelta(heap, cand, higherIsBetter)
-				} else if deltaHitBetter(cand, heap[0], higherIsBetter) {
-					heapReplaceTopDelta(heap, cand, higherIsBetter)
+				heap, err = scoreAndPushDelta(sv, pq, quantKind, vecDim, uint32(doc.VectorIndex), vecBuf, segIdx, localOrd, deltaSeq, doc, topK, higherIsBetter, heap)
+				if err != nil {
+					return err
 				}
 			}
 		} else {
@@ -478,44 +443,9 @@ func scanStackGuarded(
 				if filterFn != nil && !filterFn(doc.GlobalOrdinal, doc.ExternalID) {
 					continue
 				}
-
-				var score float32
-				if quantKind == delta.QuantSQ8 {
-					codes, minVal, scale, ok := sv.VectorSQ8(vecIdx)
-					if !ok {
-						return errCorruptScan("sq8 vector index out of range")
-					}
-					if len(codes) != vecDim {
-						return fmt.Errorf("%w: sq8 code length %d != dim %d", delta.ErrCorruptDelta, len(codes), vecDim)
-					}
-					score = scoreSQ8(pq, codes, minVal, scale)
-				} else {
-					vec, ok := sv.VectorFloat32Into(vecIdx, vecBuf)
-					if !ok {
-						return errCorruptScan("float32 vector index out of range")
-					}
-					if len(vec) != vecDim {
-						return fmt.Errorf("%w: float32 vector length %d != dim %d", delta.ErrCorruptDelta, len(vec), vecDim)
-					}
-					score = scoreFloat32(pq, vec)
-				}
-				if !isFiniteF32(score) {
-					return fmt.Errorf("%w: non-finite score for delta segment %d local ordinal %d", delta.ErrCorruptDelta, segIdx, localOrd)
-				}
-
-				cand := DeltaHit{
-					GlobalOrdinal: doc.GlobalOrdinal,
-					ExternalID:    doc.ExternalID,
-					Score:         score,
-					DeltaIndex:    segIdx,
-					LocalOrdinal:  localOrd,
-					DeltaSeq:      deltaSeq,
-					HasLocation:   true,
-				}
-				if len(heap) < topK {
-					heap = heapPushDelta(heap, cand, higherIsBetter)
-				} else if deltaHitBetter(cand, heap[0], higherIsBetter) {
-					heapReplaceTopDelta(heap, cand, higherIsBetter)
+				heap, err = scoreAndPushDelta(sv, pq, quantKind, vecDim, vecIdx, vecBuf, segIdx, localOrd, deltaSeq, doc, topK, higherIsBetter, heap)
+				if err != nil {
+					return err
 				}
 			}
 		}
@@ -524,4 +454,60 @@ func scanStackGuarded(
 	scratch.liveVecs = liveVecs
 	scratch.heap = heap
 	return nil
+}
+
+func scoreAndPushDelta(
+	sv delta.PinnedSegment,
+	pq *preparedQuery,
+	quantKind delta.QuantKind,
+	vecDim int,
+	vecIdx uint32,
+	vecBuf []float32,
+	segIdx int,
+	localOrd uint32,
+	deltaSeq uint64,
+	doc delta.DeltaDoc,
+	topK int,
+	higherIsBetter bool,
+	heap []DeltaHit,
+) ([]DeltaHit, error) {
+	var score float32
+	if quantKind == delta.QuantSQ8 {
+		codes, minVal, scale, ok := sv.VectorSQ8(vecIdx)
+		if !ok {
+			return heap, errCorruptScan("sq8 vector index out of range")
+		}
+		if len(codes) != vecDim {
+			return heap, fmt.Errorf("%w: sq8 code length %d != dim %d", delta.ErrCorruptDelta, len(codes), vecDim)
+		}
+		score = scoreSQ8(pq, codes, minVal, scale)
+	} else {
+		vec, ok := sv.VectorFloat32Into(vecIdx, vecBuf)
+		if !ok {
+			return heap, errCorruptScan("float32 vector index out of range")
+		}
+		if len(vec) != vecDim {
+			return heap, fmt.Errorf("%w: float32 vector length %d != dim %d", delta.ErrCorruptDelta, len(vec), vecDim)
+		}
+		score = scoreFloat32(pq, vec)
+	}
+	if !isFiniteF32(score) {
+		return heap, fmt.Errorf("%w: non-finite score for delta segment %d local ordinal %d", delta.ErrCorruptDelta, segIdx, localOrd)
+	}
+
+	cand := DeltaHit{
+		GlobalOrdinal: doc.GlobalOrdinal,
+		ExternalID:    doc.ExternalID,
+		Score:         score,
+		DeltaIndex:    segIdx,
+		LocalOrdinal:  localOrd,
+		DeltaSeq:      deltaSeq,
+		HasLocation:   true,
+	}
+	if len(heap) < topK {
+		heap = heapPushDelta(heap, cand, higherIsBetter)
+	} else if deltaHitBetter(cand, heap[0], higherIsBetter) {
+		heapReplaceTopDelta(heap, cand, higherIsBetter)
+	}
+	return heap, nil
 }
