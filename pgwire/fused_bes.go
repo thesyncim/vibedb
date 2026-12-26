@@ -96,6 +96,22 @@ func fusedTailMatches(tail []byte) bool {
 		binary.BigEndian.Uint64(tail[7:15]) == fusedTailHi
 }
 
+// fusedDescribe is the Describe of the unnamed portal that libpq sends between
+// Bind and Execute.
+var fusedDescribe = []byte{msgDescribe, 0, 0, 0, 6, targetPortal, 0}
+
+// fusedSelectTail is the length of what follows a Bind when it executes the
+// portal to its end, or 0, and whether it asks for the description of the rows.
+func fusedSelectTail(tail []byte) (n int, describe bool) {
+	if describe = bytes.HasPrefix(tail, fusedDescribe); describe {
+		n = len(fusedDescribe)
+	}
+	if !fusedTailMatches(tail[n:]) {
+		return 0, false
+	}
+	return n + fusedExecuteSyncLen, describe
+}
+
 func appendFusedCommandCompleteSelect(dst []byte, rows int64) []byte {
 	switch rows {
 	case 1:
@@ -365,7 +381,7 @@ func (errInlineFlush) Error() string { return "pgwire: inline fused reply requir
 // write DML, non-idle state, pending notifications, active error state,
 // malformed frame, missing statement, non-scalar/NULL param, or result set
 // requiring a streaming flush.
-func (s *session) tryFusedBindExecuteSyncInline(bindBody, dst []byte) ([]byte, bool) {
+func (s *session) tryFusedBindExecuteSyncInline(bindBody, dst []byte, describe bool) ([]byte, bool) {
 	if s == nil || len(s.directPending) != 0 || s.failed ||
 		s.implicitExtended || s.extendedStandalone || s.extendedSessionChange ||
 		s.notifyPending.Load() {
@@ -448,6 +464,15 @@ func (s *session) tryFusedBindExecuteSyncInline(bindBody, dst []byte) ([]byte, b
 
 	baseLen := len(dst)
 	start := append(dst, fusedBindCompleteBytes[:]...)
+	if describe {
+		description, err := stmt.rowDescription(resultFormats)
+		if err != nil {
+			_ = s.takeCancel()
+			s.endCancelable()
+			return dst[:baseLen], false
+		}
+		start = append(start, description...)
+	}
 	written, rows, handled, werr := dw.WriteDirectPGv3Int64(
 		s.operationContext(),
 		start,

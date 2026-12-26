@@ -50,6 +50,7 @@ type stmt struct {
 	pointProjSc        *durable.PointFieldScratch
 	pointProjVals      [8]durable.PointFieldValue
 	vrs1Cache          *stmtVRS1Cache
+	direct             *directRead
 	vrs1JoinCache      *stmtVRS1JoinCache
 	complexPlan        *complexRouterPlan
 	primaryRange       *primaryRangeProgram

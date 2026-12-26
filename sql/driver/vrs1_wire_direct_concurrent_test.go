@@ -91,8 +91,8 @@ func TestVRS1WireDirectWaitFreeZeroAllocsWarm(t *testing.T) {
 			t.Fatalf("warmup: rows=%d handled=%v err=%v", rows, handled, err)
 		}
 	}
-	if p.statement.vrs1Cache == nil || p.statement.vrs1Cache.cachedLayoutEpoch == nil || p.statement.vrs1Cache.cachedCol == nil {
-		t.Fatal("expected cachedLayoutEpoch and cachedCol populated after warmup")
+	if d := p.statement.direct; d == nil || d.epoch == nil || d.table == nil {
+		t.Fatal("expected a direct read planned after warmup")
 	}
 
 	allocs := testing.AllocsPerRun(500, func() {

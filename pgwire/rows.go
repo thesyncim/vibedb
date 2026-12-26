@@ -233,46 +233,43 @@ func (w *writer) rowDescription(cols []column, formats []int16) error {
 	return nil
 }
 
-// preparedRowDescription writes a cached pre-encoded RowDescription frame for
-// stmt and formats, encoding it once lazily per format class.
+// preparedRowDescription writes the RowDescription of stmt for formats.
 func (w *writer) preparedRowDescription(stmt *prepared, formats []int16) error {
 	if stmt == nil {
 		return nil
 	}
-	if len(formats) == 0 || allFormat(formats, formatText) {
-		if stmt.rowDescText == nil {
-			frame, err := encodeRowDescriptionFrame(nil, stmt.cols, nil)
-			if err != nil {
-				return err
-			}
-			stmt.rowDescText = frame
-		}
-		w.write(stmt.rowDescText)
-		return nil
-	}
-	if allFormat(formats, formatBinary) {
-		if stmt.rowDescBin == nil {
-			frame, err := encodeRowDescriptionFrame(nil, stmt.cols, formats)
-			if err != nil {
-				return err
-			}
-			stmt.rowDescBin = frame
-		}
-		w.write(stmt.rowDescBin)
-		return nil
-	}
-	if stmt.rowDescCustom != nil && slices.Equal(stmt.rowDescFormats, formats) {
-		w.write(stmt.rowDescCustom)
-		return nil
-	}
-	frame, err := encodeRowDescriptionFrame(stmt.rowDescCustom[:0], stmt.cols, formats)
+	frame, err := stmt.rowDescription(formats)
 	if err != nil {
 		return err
 	}
-	stmt.rowDescCustom = frame
-	stmt.rowDescFormats = append(stmt.rowDescFormats[:0], formats...)
-	w.write(stmt.rowDescCustom)
+	w.write(frame)
 	return nil
+}
+
+// rowDescription returns the RowDescription frame for formats. It encodes one
+// for each class of formats once, and stays valid until the next call.
+func (p *prepared) rowDescription(formats []int16) (frame []byte, err error) {
+	if len(formats) == 0 || allFormat(formats, formatText) {
+		if p.rowDescText == nil {
+			p.rowDescText, err = encodeRowDescriptionFrame(nil, p.cols, nil)
+		}
+		return p.rowDescText, err
+	}
+	if allFormat(formats, formatBinary) {
+		if p.rowDescBin == nil {
+			p.rowDescBin, err = encodeRowDescriptionFrame(nil, p.cols, formats)
+		}
+		return p.rowDescBin, err
+	}
+	if p.rowDescCustom == nil || !slices.Equal(p.rowDescFormats, formats) {
+		frame, err := encodeRowDescriptionFrame(p.rowDescCustom[:0], p.cols, formats)
+		if err != nil {
+			return nil, err
+		}
+		p.rowDescCustom = frame
+		p.rowDescFormats = append(p.rowDescFormats[:0], formats...)
+	}
+	return p.rowDescCustom, nil
 }
 
 func allFormat(formats []int16, want int16) bool {

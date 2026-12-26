@@ -283,12 +283,12 @@ func TestReactorInlineZeroAllocsWarm(t *testing.T) {
 	_ = runSessionBytes(t, s, conn, buildFusedBES("pt", nil, [][]byte{[]byte("42")}, nil))
 	dst := make([]byte, 0, 256)
 	var ok bool
-	dst, ok = s.tryFusedBindExecuteSyncInline(body, dst[:0])
+	dst, ok = s.tryFusedBindExecuteSyncInline(body, dst[:0], false)
 	if !ok || len(dst) == 0 {
 		t.Fatalf("expected inline hit on warmup, ok=%v len=%d", ok, len(dst))
 	}
 	allocs := testing.AllocsPerRun(500, func() {
-		dst, ok = s.tryFusedBindExecuteSyncInline(body, dst[:0])
+		dst, ok = s.tryFusedBindExecuteSyncInline(body, dst[:0], false)
 		if !ok {
 			t.Fatal("expected inline hit")
 		}
