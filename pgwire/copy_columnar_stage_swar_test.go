@@ -103,6 +103,129 @@ func TestCopyStageSWARParityAndFuzz(t *testing.T) {
 		}
 	})
 
+	t.Run("isEightDigits_isFourDigits_ExhaustiveLaneCheck", func(t *testing.T) {
+		// Verify zero false positives and zero false negatives across all 256
+		// byte values in every lane, including borrow/carry adjacent pairs.
+		var buf8 [8]byte
+		for lane := range 8 {
+			for b := range 256 {
+				for i := range 8 {
+					buf8[i] = '5'
+				}
+				buf8[lane] = byte(b)
+				w := binary.LittleEndian.Uint64(buf8[:])
+				want := b >= '0' && b <= '9'
+				if got := isEightDigits(w); got != want {
+					t.Fatalf("isEightDigits lane=%d byte=0x%02x got=%v want=%v", lane, b, got, want)
+				}
+			}
+		}
+		var buf4 [4]byte
+		for lane := range 4 {
+			for b := range 256 {
+				for i := range 4 {
+					buf4[i] = '5'
+				}
+				buf4[lane] = byte(b)
+				w := binary.LittleEndian.Uint32(buf4[:])
+				want := b >= '0' && b <= '9'
+				if got := isFourDigits(w); got != want {
+					t.Fatalf("isFourDigits lane=%d byte=0x%02x got=%v want=%v", lane, b, got, want)
+				}
+			}
+		}
+		// Verify borrow interaction: '0'-1 in lane 0 followed by '0' in lane 1.
+		bad := []byte("00000000")
+		bad[0] = '/'
+		if isEightDigits(binary.LittleEndian.Uint64(bad)) {
+			t.Fatal("isEightDigits falsely accepted leading '/'")
+		}
+		if got := parseEightDigits(binary.LittleEndian.Uint64([]byte("12345678"))); got != 12345678 {
+			t.Fatalf("parseEightDigits got=%d want=12345678", got)
+		}
+		if got := parseFourDigits(binary.LittleEndian.Uint32([]byte("9042"))); got != 9042 {
+			t.Fatalf("parseFourDigits got=%d want=9042", got)
+		}
+	})
+
+	t.Run("swarFindTextEscape_10kFuzz", func(t *testing.T) {
+		rng := rand.New(rand.NewSource(777))
+		alphabet := []byte("abcd0123\x00\x01\x07\b\t\n\v\f\r\x0e\x1f\\|")
+		for iter := range 10000 {
+			n := rng.Intn(80)
+			buf := make([]byte, n)
+			for i := range n {
+				buf[i] = alphabet[rng.Intn(len(alphabet))]
+			}
+			delim := byte('\t')
+			switch iter % 4 {
+			case 1:
+				delim = '|'
+			case 2:
+				delim = 0x01
+			case 3:
+				delim = 0x0e
+			}
+			if got, want := swarFindTextEscape(buf, delim), findCopyTextSpecial(buf, delim); got != want {
+				t.Fatalf("iter=%d delim=0x%02x got=%d want=%d buf=%q", iter, delim, got, want, buf)
+			}
+		}
+	})
+
+	t.Run("appendInt64Fast_EdgeAnd10kFuzz", func(t *testing.T) {
+		edges := []int64{
+			0, 1, -1, 9, -9, 10, -10, 99, -99, 100, -100,
+			999, -999, 1000, -1000, 9999, -9999, 10000, -10000,
+			99999999, -99999999, 100000000, -100000000,
+			math.MaxInt32, math.MinInt32, math.MaxInt64, math.MinInt64,
+		}
+		var got, want []byte
+		for _, v := range edges {
+			got = appendInt64Fast(got[:0], v)
+			want = strconv.AppendInt(want[:0], v, 10)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("edge %d: got=%q want=%q", v, got, want)
+			}
+		}
+		rng := rand.New(rand.NewSource(888))
+		for range 10000 {
+			v := int64(rng.Uint64())
+			got = appendInt64Fast(got[:0], v)
+			want = strconv.AppendInt(want[:0], v, 10)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("fuzz %d: got=%q want=%q", v, got, want)
+			}
+		}
+	})
+
+	t.Run("appendPGTimestampMicrosCached_Parity", func(t *testing.T) {
+		var cache pgTimestampCache
+		var raw8 [8]byte
+		samples := []int64{
+			821795696000000,
+			821795696123456, // same second, fractional
+			821795696999999, // same second, max frac
+			821795697000000, // next second, same day
+			821795700500000, // same day, diff second
+			821882096000000, // next day
+			-1,              // pre-2000 negative
+			-86_400_000_000, // prev day
+			-86_400_000_000 + 500000,
+		}
+		var got, want []byte
+		for _, us := range samples {
+			binary.BigEndian.PutUint64(raw8[:], uint64(us))
+			for _, withTZ := range []bool{false, true} {
+				var err1, err2 error
+				got, err1 = appendPGTimestampMicrosCached(got[:0], raw8[:], withTZ, &cache)
+				want, err2 = appendPGTimestampMicrosDirect(want[:0], raw8[:], withTZ)
+				if (err1 != nil) != (err2 != nil) || !bytes.Equal(got, want) {
+					t.Fatalf("us=%d withTZ=%v got=(%q,%v) want=(%q,%v)", us, withTZ, got, err1, want, err2)
+				}
+			}
+		}
+	})
+
 	t.Run("parseInt64Fast_EdgeAnd10kFuzz", func(t *testing.T) {
 		edges := []string{
 			"", "+", "-", " ", " 1", "1 ", "1a", "0", "-0", "+0", "00000",
@@ -390,6 +513,23 @@ func TestCopyStageSWARZeroAllocsWarm(t *testing.T) {
 			t.Fatalf("%s warm allocs=%v, want 0", name, allocs)
 		}
 	}
+	intBuf := make([]byte, 0, 32)
+	var tsCache pgTimestampCache
+	checkZero("appendInt64Fast", func() {
+		intBuf = appendInt64Fast(intBuf[:0], -987654321012345)
+	})
+	checkZero("swarFindTextEscape", func() {
+		if idx := swarFindTextEscape(textLine, '\t'); idx != 5 {
+			t.Fatalf("idx=%d", idx)
+		}
+	})
+	checkZero("appendPGTimestampMicrosCached", func() {
+		var err error
+		tsBuf, err = appendPGTimestampMicrosCached(tsBuf[:0], raw8[:], true, &tsCache)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
 	checkZero("parseInt64Fast", func() {
 		if v, ok := parseInt64Fast(intRaw); !ok || v != -987654321012345 {
 			t.Fatal("bad int")
@@ -485,6 +625,36 @@ func BenchmarkCopyStageCodecs(b *testing.B) {
 			dst, err = appendPGTimestampMicrosDirect(dst[:0], raw8[:], true)
 			if err != nil {
 				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("Timestamp/Cached_appendPGTimestampMicrosCached", func(b *testing.B) {
+		var cache pgTimestampCache
+		dst := make([]byte, 0, 32)
+		var err error
+		for b.Loop() {
+			dst, err = appendPGTimestampMicrosCached(dst[:0], raw8[:], true, &cache)
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	appendSamples := []int64{42, 123456789, -987654321012, 1767225600000}
+	b.Run("AppendInt64/Legacy_strconvAppendInt", func(b *testing.B) {
+		dst := make([]byte, 0, 32)
+		for b.Loop() {
+			for _, v := range appendSamples {
+				dst = strconv.AppendInt(dst[:0], v, 10)
+			}
+		}
+	})
+	b.Run("AppendInt64/Fast_appendInt64Fast", func(b *testing.B) {
+		dst := make([]byte, 0, 32)
+		for b.Loop() {
+			for _, v := range appendSamples {
+				dst = appendInt64Fast(dst[:0], v)
 			}
 		}
 	})
