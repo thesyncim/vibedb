@@ -155,12 +155,17 @@ func NewDurableCatalog(options DurableCatalogOptions) (DurableCatalog, error) {
 		if group.Relation == 0 || group.MaxKeyBytes == 0 || group.MaxDocumentBytes == 0 {
 			return DurableCatalog{}, ErrDurableCatalogFixture
 		}
-		profiles = append(profiles, gateway.ReplicatedTableProfile{
-			Table: group.Table, Relation: group.Relation, PrimaryKeys: []string{group.PrimaryKey},
-			SchemaGeneration:    route.Command.SchemaGeneration,
-			LogicalSchemaDigest: route.LogicalSchemaDigest,
-			MaxKeyBytes:         group.MaxKeyBytes, MaxDocumentBytes: group.MaxDocumentBytes,
-		})
+		newProfile := func(table, primaryKey string, relation replication.RelationID, maxKey uint16, maxDoc uint32) gateway.ReplicatedTableProfile {
+			return gateway.ReplicatedTableProfile{
+				Table: table, Relation: relation, PrimaryKeys: []string{primaryKey},
+				SchemaGeneration:    route.Command.SchemaGeneration,
+				LogicalSchemaDigest: route.LogicalSchemaDigest,
+				MaxKeyBytes:         maxKey, MaxDocumentBytes: maxDoc,
+			}
+		}
+		profiles = append(profiles, newProfile(
+			group.Table, group.PrimaryKey, group.Relation, group.MaxKeyBytes, group.MaxDocumentBytes,
+		))
 		for _, table := range group.AdditionalTables {
 			if table.Table == "" || table.PrimaryKey == "" || table.Relation == 0 ||
 				table.MaxKeyBytes == 0 || table.MaxDocumentBytes == 0 {
@@ -174,13 +179,9 @@ func NewDurableCatalog(options DurableCatalogOptions) (DurableCatalog, error) {
 				Table: table.Table, Distribution: route.Distribution,
 				Columns: []string{table.PrimaryKey},
 			})
-			profiles = append(profiles, gateway.ReplicatedTableProfile{
-				Table: table.Table, Relation: table.Relation, PrimaryKeys: []string{table.PrimaryKey},
-				SchemaGeneration:    route.Command.SchemaGeneration,
-				LogicalSchemaDigest: route.LogicalSchemaDigest,
-				MaxKeyBytes:         table.MaxKeyBytes,
-				MaxDocumentBytes:    table.MaxDocumentBytes,
-			})
+			profiles = append(profiles, newProfile(
+				table.Table, table.PrimaryKey, table.Relation, table.MaxKeyBytes, table.MaxDocumentBytes,
+			))
 		}
 	}
 	if ledgerGroups != 1 || len(profiles) < len(options.Groups)-1 {

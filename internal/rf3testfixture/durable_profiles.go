@@ -31,29 +31,27 @@ func DurableGatewayMemberProfiles() [DurableGatewayGroups]MemberOptions {
 			TupleVersion: distribution.CurrentTupleVersion, MapperVersion: distribution.NativeMapperVersion,
 			Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		}}
+	emailGlobalIndex := func(table string, indexID uint64) []sqldriver.ReplicatedGlobalIndexRelation {
+		return []sqldriver.ReplicatedGlobalIndexRelation{{
+			Relation: 2, Table: table, IndexID: indexID, Incarnation: 1,
+			LocatorCount: 1, Unique: true,
+			KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
+			TupleVersion:  distribution.CurrentTupleVersion,
+			MapperVersion: distribution.NativeMapperVersion,
+			BucketBits:    distribution.DefaultVirtualBucketBits,
+		}}
+	}
 	profiles := [DurableGatewayGroups]MemberOptions{
 		{Table: "controlplane", CreateTable: "CREATE TABLE controlplane (PRIMARY KEY (id))"},
 		{Table: "request_ledger_home", CreateTable: "CREATE TABLE request_ledger_home (PRIMARY KEY (home))"},
 		{Table: "orders_a", CreateTable: "CREATE TABLE orders_a (PRIMARY KEY (id))",
 			SchemaStatements: []string{`CREATE INDEX by_kind_a ON orders_a (kind)`,
 				`CREATE TABLE orders_b_email (PRIMARY KEY (key))`},
-			GlobalIndexes: []sqldriver.ReplicatedGlobalIndexRelation{{
-				Relation: 2, Table: "orders_b_email", IndexID: 42, Incarnation: 1,
-				LocatorCount: 1, Unique: true,
-				KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
-				TupleVersion:  distribution.CurrentTupleVersion,
-				MapperVersion: distribution.NativeMapperVersion,
-				BucketBits:    distribution.DefaultVirtualBucketBits}}},
+			GlobalIndexes: emailGlobalIndex("orders_b_email", 42)},
 		{Table: "orders_b", CreateTable: "CREATE TABLE orders_b (PRIMARY KEY (id))",
 			SchemaStatements: []string{`CREATE INDEX by_kind_b ON orders_b (kind)`,
 				`CREATE TABLE orders_a_email (PRIMARY KEY (key))`},
-			GlobalIndexes: []sqldriver.ReplicatedGlobalIndexRelation{{
-				Relation: 2, Table: "orders_a_email", IndexID: 41, Incarnation: 1,
-				LocatorCount: 1, Unique: true,
-				KeyEncoding: sqldriver.ReplicatedRelationKeyCanonicalTuple, KeyArity: 1,
-				TupleVersion:  distribution.CurrentTupleVersion,
-				MapperVersion: distribution.NativeMapperVersion,
-				BucketBits:    distribution.DefaultVirtualBucketBits}}},
+			GlobalIndexes: emailGlobalIndex("orders_a_email", 41)},
 	}
 	for group := range profiles {
 		profiles[group].Authority = authority

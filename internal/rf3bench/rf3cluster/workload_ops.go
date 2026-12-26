@@ -21,6 +21,37 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
+func seedBatches[T any](
+	ctx context.Context,
+	c *Cluster,
+	gw *gatewayStack,
+	label string,
+	items []T,
+	sqlText string,
+	paramsFn func(T) (id string, params []any),
+) error {
+	const batchSize = 16
+	for start := 0; start < len(items); start += batchSize {
+		end := min(start+batchSize, len(items))
+		dtx, err := c.executor.BeginDistributedTx(ctx, gw.coord, sqldriver.TxOptions{})
+		if err != nil {
+			return fmt.Errorf("seed %s begin: %w", label, err)
+		}
+		for _, item := range items[start:end] {
+			id, params := paramsFn(item)
+			if _, err := dtx.ExecSQL(ctx, sqlText, params); err != nil {
+				_ = dtx.Rollback(ctx)
+				return fmt.Errorf("seed %s %s: %w", label, id, err)
+			}
+		}
+		if _, err := dtx.Commit(ctx); err != nil {
+			_ = dtx.Rollback(ctx)
+			return fmt.Errorf("seed %s commit [%d:%d]: %w", label, start, end, err)
+		}
+	}
+	return nil
+}
+
 // SeedData populates customers and accounts across all initial ranges via real
 // RF3 distributed transactions.
 func (c *Cluster) SeedData(ctx context.Context, customers []rf3bench.CustomerRecord, accounts []rf3bench.AccountRecord) error {
@@ -32,52 +63,20 @@ func (c *Cluster) SeedData(ctx context.Context, customers []rf3bench.CustomerRec
 	if gw == nil {
 		return errors.New("rf3cluster: gateway unavailable")
 	}
-
-	const batchSize = 16
-	for start := 0; start < len(customers); start += batchSize {
-		end := min(start+batchSize, len(customers))
-		dtx, err := c.executor.BeginDistributedTx(authCtx, gw.coord, sqldriver.TxOptions{})
-		if err != nil {
-			return fmt.Errorf("seed customers begin: %w", err)
-		}
-		for _, cust := range customers[start:end] {
-			if _, err := dtx.ExecSQL(
-				authCtx,
-				`INSERT INTO customers (id, name, tier, version) VALUES (?, ?, ?, ?)`,
-				[]any{cust.ID, cust.Name, cust.Tier, cust.Version},
-			); err != nil {
-				_ = dtx.Rollback(authCtx)
-				return fmt.Errorf("seed customer %s: %w", cust.ID, err)
-			}
-		}
-		if _, err := dtx.Commit(authCtx); err != nil {
-			_ = dtx.Rollback(authCtx)
-			return fmt.Errorf("seed customers commit [%d:%d]: %w", start, end, err)
-		}
+	if err := seedBatches(authCtx, c, gw, "customers", customers,
+		`INSERT INTO customers (id, name, tier, version) VALUES (?, ?, ?, ?)`,
+		func(cust rf3bench.CustomerRecord) (string, []any) {
+			return cust.ID, []any{cust.ID, cust.Name, cust.Tier, cust.Version}
+		},
+	); err != nil {
+		return err
 	}
-
-	for start := 0; start < len(accounts); start += batchSize {
-		end := min(start+batchSize, len(accounts))
-		dtx, err := c.executor.BeginDistributedTx(authCtx, gw.coord, sqldriver.TxOptions{})
-		if err != nil {
-			return fmt.Errorf("seed accounts begin: %w", err)
-		}
-		for _, acct := range accounts[start:end] {
-			if _, err := dtx.ExecSQL(
-				authCtx,
-				`INSERT INTO accounts (id, customer_id, balance, version) VALUES (?, ?, ?, ?)`,
-				[]any{acct.ID, acct.CustomerID, acct.Balance, acct.Version},
-			); err != nil {
-				_ = dtx.Rollback(authCtx)
-				return fmt.Errorf("seed account %s: %w", acct.ID, err)
-			}
-		}
-		if _, err := dtx.Commit(authCtx); err != nil {
-			_ = dtx.Rollback(authCtx)
-			return fmt.Errorf("seed accounts commit [%d:%d]: %w", start, end, err)
-		}
-	}
-	return nil
+	return seedBatches(authCtx, c, gw, "accounts", accounts,
+		`INSERT INTO accounts (id, customer_id, balance, version) VALUES (?, ?, ?, ?)`,
+		func(acct rf3bench.AccountRecord) (string, []any) {
+			return acct.ID, []any{acct.ID, acct.CustomerID, acct.Balance, acct.Version}
+		},
+	)
 }
 
 // ExecuteTransfer executes one ACID multi-range bank transfer (debit FromAccount,
@@ -271,15 +270,7 @@ func (c *Cluster) RangeScanAccounts(ctx context.Context, limit int) ([]rf3bench.
 	if err != nil {
 		return nil, err
 	}
-	out := make([]rf3bench.AccountRecord, 0, res.Rows.Len())
-	for row := range res.Rows.Len() {
-		acct, err := decodeAccountRow(&res.Rows, row)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, acct)
-	}
-	return out, nil
+	return decodeRows(&res.Rows, decodeAccountRow)
 }
 
 // SecondaryIndexReadAccountsByCustomer exercises the local secondary index idx_accounts_customer.
@@ -299,15 +290,7 @@ func (c *Cluster) SecondaryIndexReadAccountsByCustomer(ctx context.Context, cust
 	if err != nil {
 		return nil, err
 	}
-	out := make([]rf3bench.AccountRecord, 0, res.Rows.Len())
-	for row := range res.Rows.Len() {
-		acct, err := decodeAccountRow(&res.Rows, row)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, acct)
-	}
-	return out, nil
+	return decodeRows(&res.Rows, decodeAccountRow)
 }
 
 // SecondaryIndexReadCustomersByTier exercises the local secondary index idx_customers_tier.
@@ -327,15 +310,7 @@ func (c *Cluster) SecondaryIndexReadCustomersByTier(ctx context.Context, tier st
 	if err != nil {
 		return nil, err
 	}
-	out := make([]rf3bench.CustomerRecord, 0, res.Rows.Len())
-	for row := range res.Rows.Len() {
-		cust, err := decodeCustomerRow(&res.Rows, row)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, cust)
-	}
-	return out, nil
+	return decodeRows(&res.Rows, decodeCustomerRow)
 }
 
 // BatchUpsertCustomers updates multiple customer records across ranges in one
@@ -552,6 +527,18 @@ func classifyPreCommitError(err error) rf3bench.TransferOutcome {
 		return rf3bench.TransferOutcomeAbortedConflict
 	}
 	return rf3bench.TransferOutcomeAbortedTransient
+}
+
+func decodeRows[T any](rows *colwire.Rows, decode func(*colwire.Rows, int) (T, error)) ([]T, error) {
+	out := make([]T, 0, rows.Len())
+	for row := range rows.Len() {
+		item, err := decode(rows, row)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, nil
 }
 
 func decodeAccountRow(rows *colwire.Rows, row int) (rf3bench.AccountRecord, error) {

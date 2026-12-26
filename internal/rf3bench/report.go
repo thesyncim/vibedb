@@ -163,13 +163,9 @@ func (report Report) Validate() error {
 }
 
 func reservedMetadataKey(key []byte) bool {
-	for _, reserved := range [][]byte{
-		[]byte("durability"), []byte("format"), []byte("gomaxprocs"),
-		[]byte("replicas"), []byte("topology"),
-	} {
-		if bytes.Equal(key, reserved) {
-			return true
-		}
+	switch string(key) {
+	case "durability", "format", "gomaxprocs", "replicas", "topology":
+		return true
 	}
 	return false
 }
@@ -219,9 +215,12 @@ func (w *tsvWriter) write(fields ...[]byte) error {
 		w.buf = append(w.buf, field...)
 	}
 	w.buf = append(w.buf, '\n')
-	out := w.buf
+	return writeAll(w.dst, w.buf)
+}
+
+func writeAll(dst io.Writer, out []byte) error {
 	for len(out) != 0 {
-		written, err := w.dst.Write(out)
+		written, err := dst.Write(out)
 		if written > 0 {
 			out = out[written:]
 		}

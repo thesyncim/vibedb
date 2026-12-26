@@ -111,25 +111,15 @@ func (c *Cluster) TransferLeader(ctx context.Context, rangeHint int) (rf3bench.F
 	}, nil
 }
 
-// CrashAndRestartNode performs an ungraceful stop of one RF3 physical node
-// (preserving 2/3 quorum while live OLTP traffic continues), holds it down for
-// hold, then reopens its NodeStore and every shard SQL database from disk and
-// verifies full Raft catch-up across all active ranges.
-func (c *Cluster) CrashAndRestartNode(ctx context.Context, nodeIdx int, hold time.Duration) (rf3bench.FaultTargetInfo, error) {
-	c.faultOpMu.Lock()
-	defer c.faultOpMu.Unlock()
-
-	nodeIdx = nodeIdx % rf3Voters
+func normalizeNodeIdx(nodeIdx int) int {
+	nodeIdx %= rf3Voters
 	if nodeIdx < 0 {
 		nodeIdx += rf3Voters
 	}
-	targetName := fmt.Sprintf("node-%d", nodeIdx+1)
+	return nodeIdx
+}
 
-	if err := c.stopNode(nodeIdx); err != nil {
-		return rf3bench.FaultTargetInfo{Target: targetName}, fmt.Errorf("stop %s: %w", targetName, err)
-	}
-
-	// Ensure surviving 2/3 quorum elects leaders for any ranges previously led by nodeIdx (in parallel).
+func (c *Cluster) ensureQuorumFailover(ctx context.Context) error {
 	ranges := c.activeRangesSnapshot()
 	var failWG sync.WaitGroup
 	failErrs := make([]error, len(ranges))
@@ -143,7 +133,26 @@ func (c *Cluster) CrashAndRestartNode(ctx context.Context, nodeIdx int, hold tim
 		}(i, r)
 	}
 	failWG.Wait()
-	if err := errors.Join(failErrs...); err != nil {
+	return errors.Join(failErrs...)
+}
+
+// CrashAndRestartNode performs an ungraceful stop of one RF3 physical node
+// (preserving 2/3 quorum while live OLTP traffic continues), holds it down for
+// hold, then reopens its NodeStore and every shard SQL database from disk and
+// verifies full Raft catch-up across all active ranges.
+func (c *Cluster) CrashAndRestartNode(ctx context.Context, nodeIdx int, hold time.Duration) (rf3bench.FaultTargetInfo, error) {
+	c.faultOpMu.Lock()
+	defer c.faultOpMu.Unlock()
+
+	nodeIdx = normalizeNodeIdx(nodeIdx)
+	targetName := fmt.Sprintf("node-%d", nodeIdx+1)
+
+	if err := c.stopNode(nodeIdx); err != nil {
+		return rf3bench.FaultTargetInfo{Target: targetName}, fmt.Errorf("stop %s: %w", targetName, err)
+	}
+
+	// Ensure surviving 2/3 quorum elects leaders for any ranges previously led by nodeIdx (in parallel).
+	if err := c.ensureQuorumFailover(ctx); err != nil {
 		// Always attempt restart before returning so cluster stays clean.
 		_ = c.restartNodeFromDisk(context.Background(), nodeIdx)
 		return rf3bench.FaultTargetInfo{Target: targetName}, err
@@ -1091,10 +1100,7 @@ func (c *Cluster) InjectLatencyAndCancelStorm(
 	c.faultOpMu.Lock()
 	defer c.faultOpMu.Unlock()
 
-	nodeIdx = nodeIdx % rf3Voters
-	if nodeIdx < 0 {
-		nodeIdx += rf3Voters
-	}
+	nodeIdx = normalizeNodeIdx(nodeIdx)
 	if cancelOps <= 0 {
 		cancelOps = 6
 	}
@@ -1381,10 +1387,7 @@ func (c *Cluster) CrashWithTornWALAndRestartNode(
 	c.faultOpMu.Lock()
 	defer c.faultOpMu.Unlock()
 
-	nodeIdx = nodeIdx % rf3Voters
-	if nodeIdx < 0 {
-		nodeIdx += rf3Voters
-	}
+	nodeIdx = normalizeNodeIdx(nodeIdx)
 	targetName := fmt.Sprintf("node-%d", nodeIdx+1)
 	node := c.nodes[nodeIdx]
 
@@ -1393,20 +1396,7 @@ func (c *Cluster) CrashWithTornWALAndRestartNode(
 	}
 
 	// Ensure surviving 2/3 quorum serves all ranges while nodeIdx is offline.
-	ranges := c.activeRangesSnapshot()
-	var failWG sync.WaitGroup
-	failErrs := make([]error, len(ranges))
-	for i, r := range ranges {
-		failWG.Add(1)
-		go func(idx int, rng *rangeInfo) {
-			defer failWG.Done()
-			if _, err := c.waitRangeLeader(ctx, rng.groupKey, 0); err != nil {
-				failErrs[idx] = fmt.Errorf("quorum failover for %s: %w", rng.shardID, err)
-			}
-		}(i, r)
-	}
-	failWG.Wait()
-	if err := errors.Join(failErrs...); err != nil {
+	if err := c.ensureQuorumFailover(ctx); err != nil {
 		_ = c.restartNodeFromDisk(context.Background(), nodeIdx)
 		return rf3bench.FaultTargetInfo{Target: targetName}, err
 	}

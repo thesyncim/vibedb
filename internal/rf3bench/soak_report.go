@@ -6,7 +6,7 @@ import (
 	"io"
 	"os"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -592,6 +592,6 @@ func appendSortedMapKeys(dst []string, m map[string]uint64) []string {
 	for k := range m {
 		dst = append(dst, k)
 	}
-	sort.Strings(dst)
+	slices.Sort(dst)
 	return dst
 }

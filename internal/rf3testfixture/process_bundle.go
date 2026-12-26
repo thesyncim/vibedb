@@ -159,6 +159,23 @@ func CombineManagedProcessManifests(root string, documents ...[]byte) ([]byte, e
 	}, documents...)
 }
 
+func validateBootstrapGatewaySeeds(seeds []nodecontrol.BootstrapGatewaySeed) error {
+	if len(seeds) > nodecontrol.MaxBootstrapGatewaySeeds {
+		return errors.New("bounded gateway seeds exceeded")
+	}
+	seen := make(map[rafttransport.NodeID]struct{}, len(seeds))
+	for _, seed := range seeds {
+		if !seed.Valid() {
+			return errors.New("invalid gateway seed")
+		}
+		if _, found := seen[seed.NodeID]; found {
+			return errors.New("duplicate gateway seed")
+		}
+		seen[seed.NodeID] = struct{}{}
+	}
+	return nil
+}
+
 func validateProcessNodeMetadata(metadata ProcessNodeMetadata) error {
 	log := metadata.NodeLog
 	if log.Format != 1 || log.KeyID == "" || metadata.NodeIncarnation == 0 ||
@@ -168,18 +185,8 @@ func validateProcessNodeMetadata(metadata ProcessNodeMetadata) error {
 		return ErrProcessManifestBundle
 	}
 	for _, seeds := range [][]nodecontrol.BootstrapGatewaySeed{metadata.GatewaySeeds, metadata.CanonicalSourceSeeds} {
-		if len(seeds) > nodecontrol.MaxBootstrapGatewaySeeds {
+		if err := validateBootstrapGatewaySeeds(seeds); err != nil {
 			return ErrProcessManifestBundle
-		}
-		seen := make(map[rafttransport.NodeID]struct{}, len(seeds))
-		for _, seed := range seeds {
-			if !seed.Valid() {
-				return ErrProcessManifestBundle
-			}
-			if _, found := seen[seed.NodeID]; found {
-				return ErrProcessManifestBundle
-			}
-			seen[seed.NodeID] = struct{}{}
 		}
 	}
 	if len(metadata.CatalogGenesis) != 0 {
