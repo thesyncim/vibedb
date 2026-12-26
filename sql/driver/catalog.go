@@ -160,6 +160,7 @@ type tableMeta struct {
 	SealedRecoveryJournalBytes uint64                `json:"sealed_recovery_journal_bytes,omitempty"`
 	MaterializedView           *materializedViewMeta `json:"materialized_view,omitempty"`
 	Stats                      *TableStats           `json:"stats,omitempty"`
+	Partitioning               *tablePartitionMeta   `json:"partitioning,omitempty"`
 
 	// compiledConstraints caches compiled DEFAULT and CHECK expression
 	// runners for this table-layout epoch. It is lazily populated on first
@@ -2498,6 +2499,30 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 					encodedJSONStringBytes(col.MinJSON) +
 					encodedJSONStringBytes(col.MaxJSON) + 256
 				if !add(part) {
+					return size, catalogSizeError(size)
+				}
+			}
+		}
+		if p := meta.Partitioning; p != nil {
+			part := encodedJSONStringBytes(p.KeyColumn) +
+				encodedJSONStringBytes(p.KeyType) +
+				encodedJSONStringBytes(p.DefaultChild) +
+				encodedJSONStringBytes(p.Parent) + 256
+			for _, s := range p.ClusterBy {
+				part += encodedJSONStringBytes(s) + 8
+			}
+			for _, s := range p.SkipColumns {
+				part += encodedJSONStringBytes(s) + 8
+			}
+			if !add(part) {
+				return size, catalogSizeError(size)
+			}
+			for i := range p.Children {
+				ch := &p.Children[i]
+				cpart := encodedJSONStringBytes(ch.Name) +
+					encodedJSONStringBytes(ch.Lower) +
+					encodedJSONStringBytes(ch.Upper) + 128
+				if !add(cpart) {
 					return size, catalogSizeError(size)
 				}
 			}

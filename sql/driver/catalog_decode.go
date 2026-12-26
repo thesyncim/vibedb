@@ -68,7 +68,9 @@ var (
 	catalogRootFields          = vibejson.MakeFieldSet("version", "tables", "views", "shard_store", "shard_store_fence", "replicated_shard_store", "replicated_apply", "replicated_child_apply", "sequences", "roles", "grants", "format_version", "settings", "property_graphs")
 	propertyGraphMetaFields    = vibejson.MakeFieldSet("vertices", "edges", "vertex_key", "edge_key", "source", "target", "edge_alias", "edge_where")
 	roleMetaFields             = vibejson.MakeFieldSet("superuser", "login", "createdb", "in_roles", "createrole", "no_inherit", "bypassrls", "replication", "connlimit", "password_hash", "valid_until")
-	tableMetaFields            = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys", "materialized_view", "stats", "columnar", "check_names", "triggers")
+	tableMetaFields            = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys", "materialized_view", "stats", "columnar", "check_names", "triggers", "partitioning")
+	partitioningFields         = vibejson.MakeFieldSet("key_column", "key_type", "retention_ns", "interval_ns", "cluster_by", "skip_columns", "default_child", "children", "parent")
+	childPartitionFields       = vibejson.MakeFieldSet("name", "lower", "upper", "has_lower", "has_upper", "lower_num", "upper_num", "is_numeric")
 	materializedViewMetaFields = vibejson.MakeFieldSet("query", "columns", "outputs", "populated")
 	tableStatsFields           = vibejson.MakeFieldSet("row_count", "updated_unix_nano", "columns")
 	columnStatsFields          = vibejson.MakeFieldSet("name", "null_count", "non_null_count", "distinct_estimate", "min_json", "max_json")
@@ -553,6 +555,74 @@ func appendTableMeta(w vibejson.TrustedAppender, m *tableMeta) vibejson.TrustedA
 	if m.Stats != nil {
 		w = w.RawUnchecked(`,"stats":`)
 		w = appendTableStats(w, *m.Stats)
+	}
+	if m.Partitioning != nil {
+		w = w.RawUnchecked(`,"partitioning":`)
+		w = appendPartitioningMeta(w, *m.Partitioning)
+	}
+	return w.RawByteUnchecked('}')
+}
+
+func appendPartitioningMeta(w vibejson.TrustedAppender, p tablePartitionMeta) vibejson.TrustedAppender {
+	w = w.RawUnchecked(`{"key_column":`).String(p.KeyColumn)
+	if p.KeyType != "" {
+		w = w.RawUnchecked(`,"key_type":`).String(p.KeyType)
+	}
+	if p.RetentionNS != 0 {
+		w = w.RawUnchecked(`,"retention_ns":`).Int(p.RetentionNS)
+	}
+	if p.IntervalNS != 0 {
+		w = w.RawUnchecked(`,"interval_ns":`).Int(p.IntervalNS)
+	}
+	if len(p.ClusterBy) != 0 {
+		w = w.RawUnchecked(`,"cluster_by":`)
+		w = appendStringArray(w, p.ClusterBy)
+	}
+	if len(p.SkipColumns) != 0 {
+		w = w.RawUnchecked(`,"skip_columns":`)
+		w = appendStringArray(w, p.SkipColumns)
+	}
+	if p.DefaultChild != "" {
+		w = w.RawUnchecked(`,"default_child":`).String(p.DefaultChild)
+	}
+	if len(p.Children) != 0 {
+		w = w.RawUnchecked(`,"children":[`)
+		for i := range p.Children {
+			if i != 0 {
+				w = w.RawByteUnchecked(',')
+			}
+			w = appendChildPartitionMeta(w, p.Children[i])
+		}
+		w = w.RawByteUnchecked(']')
+	}
+	if p.Parent != "" {
+		w = w.RawUnchecked(`,"parent":`).String(p.Parent)
+	}
+	return w.RawByteUnchecked('}')
+}
+
+func appendChildPartitionMeta(w vibejson.TrustedAppender, ch childPartitionMeta) vibejson.TrustedAppender {
+	w = w.RawUnchecked(`{"name":`).String(ch.Name)
+	if ch.Lower != "" {
+		w = w.RawUnchecked(`,"lower":`).String(ch.Lower)
+	}
+	if ch.Upper != "" {
+		w = w.RawUnchecked(`,"upper":`).String(ch.Upper)
+	}
+	if ch.HasLower {
+		w = w.RawUnchecked(`,"has_lower":true`)
+	}
+	if ch.HasUpper {
+		w = w.RawUnchecked(`,"has_upper":true`)
+	}
+	if ch.LowerNum != 0 {
+		w = w.RawUnchecked(`,"lower_num":`).Int(ch.LowerNum)
+	}
+	if ch.UpperNum != 0 {
+		w = w.RawUnchecked(`,"upper_num":`).Int(ch.UpperNum)
+	}
+	if ch.IsNumeric {
+		w = w.RawUnchecked(`,"is_numeric":true`)
 	}
 	return w.RawByteUnchecked('}')
 }
@@ -1149,6 +1219,9 @@ func decodeTableMetaVibe(c *vibejson.DecodeCursor, dst *tableMeta) error {
 			err = decodeStringListVibe(c, &decoded.CheckNames, 64, "check constraint names")
 		case 13:
 			err = decodeTriggers(c, &decoded.Triggers)
+		case 14:
+			decoded.Partitioning = new(tablePartitionMeta)
+			err = decodePartitioningMetaVibe(c, decoded.Partitioning)
 		}
 		if err != nil {
 			return err
@@ -1168,7 +1241,141 @@ func decodeTableMetaVibe(c *vibejson.DecodeCursor, dst *tableMeta) error {
 	dst.SealedRecoveryJournalBytes = decoded.SealedRecoveryJournalBytes
 	dst.MaterializedView = decoded.MaterializedView
 	dst.Stats = decoded.Stats
+	dst.Partitioning = decoded.Partitioning
 	dst.invalidateCompiledConstraints()
+	return nil
+}
+
+func decodePartitioningMetaVibe(c *vibejson.DecodeCursor, dst *tablePartitionMeta) error {
+	if err := c.BeginObject("table partitioning metadata"); err != nil {
+		return errors.New("vibedb: SQL catalog partitioning must be a JSON object")
+	}
+	var decoded tablePartitionMeta
+	var seen uint64
+	for first := true; ; first = false {
+		name, ok, err := c.NextField(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		index, known := partitioningFields.Lookup(name, true)
+		if !known {
+			return unknownCatalogMember("partitioning metadata", name)
+		}
+		if err := markCatalogField(&seen, index, "partitioning metadata", name); err != nil {
+			return err
+		}
+		switch index {
+		case 0:
+			err = decodeBoundedCatalogString(c, &decoded.KeyColumn, maxCatalogTableNameBytes, "partition key_column")
+		case 1:
+			err = decodeBoundedCatalogString(c, &decoded.KeyType, 64, "partition key_type")
+		case 2:
+			err = c.Int(&decoded.RetentionNS)
+		case 3:
+			err = c.Int(&decoded.IntervalNS)
+		case 4:
+			err = decodeStringListVibe(c, &decoded.ClusterBy, 64, "partition cluster_by")
+		case 5:
+			err = decodeStringListVibe(c, &decoded.SkipColumns, 128, "partition skip_columns")
+		case 6:
+			err = decodeBoundedCatalogString(c, &decoded.DefaultChild, maxCatalogTableNameBytes, "partition default_child")
+		case 7:
+			err = decodeChildPartitionListVibe(c, &decoded.Children)
+		case 8:
+			err = decodeBoundedCatalogString(c, &decoded.Parent, maxCatalogTableNameBytes, "partition parent")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	*dst = decoded
+	return nil
+}
+
+func decodeChildPartitionListVibe(c *vibejson.DecodeCursor, dst *[]childPartitionMeta) error {
+	null, err := c.Null()
+	if err != nil {
+		return err
+	}
+	if null {
+		*dst = nil
+		return nil
+	}
+	if err := c.BeginArray("child partitions"); err != nil {
+		return errors.New("vibedb: SQL catalog partitioning children must be a JSON array")
+	}
+	var out []childPartitionMeta
+	for first := true; ; first = false {
+		ok, err := c.NextElement(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		if len(out) >= maxCatalogTables {
+			return errors.New("vibedb: SQL catalog child partition count exceeds table budget")
+		}
+		var ch childPartitionMeta
+		if err := decodeChildPartitionMetaVibe(c, &ch); err != nil {
+			return err
+		}
+		out = append(out, ch)
+	}
+	*dst = out
+	return nil
+}
+
+func decodeChildPartitionMetaVibe(c *vibejson.DecodeCursor, dst *childPartitionMeta) error {
+	if err := c.BeginObject("child partition metadata"); err != nil {
+		return errors.New("vibedb: SQL catalog child partition entry must be a JSON object")
+	}
+	var decoded childPartitionMeta
+	var seen uint64
+	for first := true; ; first = false {
+		name, ok, err := c.NextField(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		index, known := childPartitionFields.Lookup(name, true)
+		if !known {
+			return unknownCatalogMember("child partition metadata", name)
+		}
+		if err := markCatalogField(&seen, index, "child partition metadata", name); err != nil {
+			return err
+		}
+		switch index {
+		case 0:
+			err = decodeBoundedCatalogString(c, &decoded.Name, maxCatalogTableNameBytes, "child partition name")
+		case 1:
+			err = decodeBoundedCatalogString(c, &decoded.Lower, maxCatalogTableNameBytes, "child partition lower")
+		case 2:
+			err = decodeBoundedCatalogString(c, &decoded.Upper, maxCatalogTableNameBytes, "child partition upper")
+		case 3:
+			err = c.Bool(&decoded.HasLower)
+		case 4:
+			err = c.Bool(&decoded.HasUpper)
+		case 5:
+			err = c.Int(&decoded.LowerNum)
+		case 6:
+			err = c.Int(&decoded.UpperNum)
+		case 7:
+			err = c.Bool(&decoded.IsNumeric)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if seen&1 == 0 || decoded.Name == "" {
+		return errors.New("vibedb: SQL catalog child partition entry is missing name")
+	}
+	*dst = decoded
 	return nil
 }
 

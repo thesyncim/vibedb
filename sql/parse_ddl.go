@@ -320,6 +320,9 @@ func (p *Parser) mirrorPrimaryAlterOp(op AlterTableOp) {
 	p.alter.NewName = op.NewName
 	p.alter.UsingExpr = op.UsingExpr
 	p.alter.UsingSQL = op.UsingSQL
+	p.alter.PartitionChild = op.PartitionChild
+	p.alter.PartitionBound = op.PartitionBound
+	p.alter.ExpireBefore = op.ExpireBefore
 	p.alter.IfNotExists = op.IfNotExists
 	p.alter.IfExists = p.alter.TableIfExists || op.IfExists
 }
@@ -554,6 +557,64 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 		op.NewName = owner
 		return op, nil
 
+	case tokenTextEqual(p.tok, "ATTACH"):
+		p.advance() // ATTACH
+		if !tokenTextEqual(p.tok, "PARTITION") {
+			return op, p.errHere("expected PARTITION after ATTACH")
+		}
+		p.advance() // PARTITION
+		child, _, err := p.parseTableName()
+		if err != nil {
+			return op, err
+		}
+		spec, err := p.parseForValuesClause(p.alter.Table)
+		if err != nil {
+			return op, err
+		}
+		op.Action = AlterAttachPartition
+		op.PartitionChild = child
+		op.PartitionBound = spec
+		return op, nil
+
+	case tokenTextEqual(p.tok, "DETACH"):
+		p.advance() // DETACH
+		if !tokenTextEqual(p.tok, "PARTITION") {
+			return op, p.errHere("expected PARTITION after DETACH")
+		}
+		p.advance() // PARTITION
+		child, _, err := p.parseTableName()
+		if err != nil {
+			return op, err
+		}
+		if tokenTextEqual(p.tok, "CONCURRENTLY") {
+			p.advance()
+		}
+		op.Action = AlterDetachPartition
+		op.PartitionChild = child
+		return op, nil
+
+	case tokenTextEqual(p.tok, "EXPIRE"):
+		p.advance() // EXPIRE
+		if !tokenTextEqual(p.tok, "PARTITIONS") && !tokenTextEqual(p.tok, "PARTITION") {
+			return op, p.errHere("expected PARTITIONS after EXPIRE")
+		}
+		p.advance() // PARTITIONS
+		op.Action = AlterExpirePartitions
+		if tokenTextEqual(p.tok, "BEFORE") {
+			p.advance() // BEFORE
+			cutoff, err := p.parsePartitionCutoffExpr()
+			if err != nil {
+				return op, err
+			}
+			op.ExpireBefore = cutoff
+		}
+		return op, nil
+
+	case tokenTextEqual(p.tok, "SEAL"):
+		p.advance() // SEAL
+		op.Action = AlterSeal
+		return op, nil
+
 	case tokenTextEqual(p.tok, "ENABLE"), tokenTextEqual(p.tok, "DISABLE"):
 		p.advance() // ENABLE / DISABLE
 		if tokenTextEqual(p.tok, "REPLICA") || tokenTextEqual(p.tok, "ALWAYS") {
@@ -575,7 +636,7 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 		return op, p.featureNotSupportedHere("ALTER TABLE ENABLE/DISABLE TRIGGER is not supported")
 
 	default:
-		return op, p.featureNotSupportedHere("ALTER TABLE supports ADD, DROP, ALTER COLUMN, RENAME, and OWNER TO")
+		return op, p.featureNotSupportedHere("ALTER TABLE supports ADD, DROP, ALTER COLUMN, RENAME, OWNER TO, ATTACH/DETACH PARTITION, EXPIRE PARTITIONS, and SEAL")
 	}
 }
 
@@ -698,7 +759,23 @@ func (p *Parser) parseCreateTableWithTemporary(temporary bool) error {
 		return err
 	}
 	p.beginFilter(name, pos)
-	if !hasOnCommit && p.tok.kind == tokLParen {
+	if tokenTextEqual(p.tok, "PARTITION") {
+		peek := p.lx
+		if tokenTextEqual(peek.next(), "OF") {
+			p.advance() // PARTITION
+			p.advance() // OF
+			parent, _, err := p.parseTableName()
+			if err != nil {
+				return err
+			}
+			spec, err := p.parseForValuesClause(parent)
+			if err != nil {
+				return err
+			}
+			p.tbl.PartitionOf = spec
+		}
+	}
+	if p.tbl.PartitionOf == nil && !hasOnCommit && p.tok.kind == tokLParen {
 		if err := p.parseTableItems(); err != nil {
 			return err
 		}
@@ -715,6 +792,35 @@ func (p *Parser) parseCreateTableWithTemporary(temporary bool) error {
 				return err
 			}
 			p.tbl.AccessMethod = strings.ToLower(method)
+		case tokenTextEqual(p.tok, "PARTITION"):
+			if p.tbl.PartitionOf != nil {
+				return p.errHere("child partition cannot also declare PARTITION BY")
+			}
+			if p.tbl.PartitionBy != nil {
+				return p.errHere("duplicate PARTITION BY clause in CREATE TABLE")
+			}
+			spec, err := p.parsePartitionByClause()
+			if err != nil {
+				return err
+			}
+			p.tbl.PartitionBy = spec
+		case p.atKeyword(kwWith):
+			if len(p.tbl.StorageOptions) != 0 {
+				return p.errHere("duplicate WITH clause in CREATE TABLE")
+			}
+			params, err := p.parseWithParams()
+			if err != nil {
+				return err
+			}
+			opts := make([]TableOption, len(params))
+			for i := range params {
+				opts[i] = TableOption{
+					Name:  params[i].Name,
+					Value: params[i].Value,
+					Pos:   params[i].Pos,
+				}
+			}
+			p.tbl.StorageOptions = opts
 		case p.atKeyword(kwOn):
 			if hasOnCommit {
 				return p.errHere("ON COMMIT specified more than once in CREATE TABLE")
@@ -740,6 +846,200 @@ tableDone:
 		return err
 	}
 	return p.validateTable()
+}
+
+func (p *Parser) parsePartitionByClause() (*PartitionSpec, error) {
+	pos := p.tok.pos
+	p.advance() // PARTITION
+	if err := p.expectKeyword(kwBy, "BY after PARTITION"); err != nil {
+		return nil, err
+	}
+	if !tokenTextEqual(p.tok, "RANGE") {
+		return nil, p.featureNotSupportedHere("only PARTITION BY RANGE is supported")
+	}
+	strategy := "RANGE"
+	p.advance() // RANGE
+	if err := p.expect(tokLParen, "'(' after PARTITION BY RANGE"); err != nil {
+		return nil, err
+	}
+	col, err := p.parsePath(false)
+	if err != nil {
+		return nil, err
+	}
+	if len(col.Segments) == 0 {
+		return nil, p.errAt(col.Pos, "PARTITION BY RANGE requires a column name")
+	}
+	if p.tok.kind == tokComma {
+		return nil, p.featureNotSupportedHere("multi-column PARTITION BY RANGE is not supported")
+	}
+	if err := p.expect(tokRParen, "')' after partition key column"); err != nil {
+		return nil, err
+	}
+	return &PartitionSpec{
+		Strategy: strategy,
+		Column:   col,
+		Pos:      pos,
+	}, nil
+}
+
+func (p *Parser) parseForValuesClause(parent string) (*PartitionOfSpec, error) {
+	pos := p.tok.pos
+	if !tokenTextEqual(p.tok, "FOR") {
+		return nil, p.errHere("expected FOR VALUES after partition table name")
+	}
+	p.advance() // FOR
+	if !p.atKeyword(kwValues) {
+		return nil, p.errHere("expected VALUES after FOR")
+	}
+	p.advance() // VALUES
+	spec := &PartitionOfSpec{
+		Parent: parent,
+		Pos:    pos,
+	}
+	if p.acceptKeyword(kwDefault) {
+		spec.Default = true
+		return spec, nil
+	}
+	if !p.acceptKeyword(kwFrom) {
+		return nil, p.errHere("expected FROM (...) TO (...) or DEFAULT after FOR VALUES")
+	}
+	if err := p.expect(tokLParen, "'(' after FROM"); err != nil {
+		return nil, err
+	}
+	fromBound, err := p.parsePartitionBound(true)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expect(tokRParen, "')' after FROM bound"); err != nil {
+		return nil, err
+	}
+	if err := p.expectKeyword(kwTo, "TO after FROM (...)"); err != nil {
+		return nil, err
+	}
+	if err := p.expect(tokLParen, "'(' after TO"); err != nil {
+		return nil, err
+	}
+	toBound, err := p.parsePartitionBound(false)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expect(tokRParen, "')' after TO bound"); err != nil {
+		return nil, err
+	}
+	spec.From = fromBound
+	spec.To = toBound
+	return spec, nil
+}
+
+func (p *Parser) parsePartitionBound(allowMin bool) (PartitionBound, error) {
+	b := PartitionBound{Pos: p.tok.pos}
+	if allowMin && tokenTextEqual(p.tok, "MINVALUE") {
+		b.Kind = PartitionBoundMinValue
+		p.advance()
+		return b, nil
+	}
+	if !allowMin && tokenTextEqual(p.tok, "MAXVALUE") {
+		b.Kind = PartitionBoundMaxValue
+		p.advance()
+		return b, nil
+	}
+	if tokenTextEqual(p.tok, "MINVALUE") || tokenTextEqual(p.tok, "MAXVALUE") {
+		return b, p.errHere("MINVALUE is valid only in FROM and MAXVALUE is valid only in TO")
+	}
+	op, err := p.parsePartitionLiteralOperand()
+	if err != nil {
+		return b, err
+	}
+	b.Kind = PartitionBoundValue
+	b.Value = op
+	return b, nil
+}
+
+func (p *Parser) parsePartitionLiteralOperand() (Operand, error) {
+	// Accept optional typed literal prefix: TIMESTAMP '...', TIMESTAMPTZ '...', DATE '...'.
+	if p.tok.kind == tokIdent && (tokenTextEqual(p.tok, "TIMESTAMP") || tokenTextEqual(p.tok, "TIMESTAMPTZ") || tokenTextEqual(p.tok, "DATE")) {
+		peek := p.lx
+		if peek.next().kind == tokString {
+			p.advance()
+		}
+	}
+	var op Operand
+	op.Pos = p.tok.pos
+	switch p.tok.kind {
+	case tokNumber:
+		op.Kind = OperandNumber
+		op.Text = p.internString(p.tok.text)
+		p.advance()
+	case tokMinus:
+		p.advance()
+		if p.tok.kind != tokNumber {
+			return op, p.errHere("expected number after '-' in partition bound")
+		}
+		op.Kind = OperandNumber
+		op.Text = p.internString("-" + p.tok.text)
+		p.advance()
+	case tokString:
+		op.Kind = OperandString
+		op.Text = p.internToken(p.tok)
+		p.advance()
+	default:
+		return op, p.errHere("expected literal value (number or string) for partition bound")
+	}
+	// Accept optional PostgreSQL cast suffix (e.g. '2026-01-01'::timestamptz).
+	if p.tok.kind == tokDoubleColon {
+		p.advance()
+		if _, _, _, _, _, err := p.parseColumnTypeWithSerial(); err != nil {
+			return op, err
+		}
+	}
+	return op, nil
+}
+
+func (p *Parser) parsePartitionCutoffExpr() (*Operand, error) {
+	startPos := p.tok.pos
+	// Accept NOW() [- INTERVAL '<dur>' | - '<dur>'] or CURRENT_TIMESTAMP [- ...]
+	if tokenTextEqual(p.tok, "NOW") || tokenTextEqual(p.tok, "CURRENT_TIMESTAMP") {
+		p.advance()
+		if p.tok.kind == tokLParen {
+			p.advance()
+			if err := p.expect(tokRParen, "')' after NOW()"); err != nil {
+				return nil, err
+			}
+		}
+		if p.tok.kind == tokMinus || p.tok.kind == tokPlus {
+			sign := "-"
+			if p.tok.kind == tokPlus {
+				sign = "+"
+			}
+			p.advance()
+			if tokenTextEqual(p.tok, "INTERVAL") {
+				p.advance()
+			}
+			if p.tok.kind != tokString && p.tok.kind != tokNumber {
+				return nil, p.errHere("expected duration literal after NOW() +/-")
+			}
+			dur := p.internToken(p.tok)
+			if p.tok.kind == tokNumber {
+				dur = p.internString(p.tok.text)
+			}
+			p.advance()
+			return &Operand{
+				Kind: OperandString,
+				Text: p.internString("NOW()" + sign + dur),
+				Pos:  startPos,
+			}, nil
+		}
+		return &Operand{
+			Kind: OperandString,
+			Text: "NOW()",
+			Pos:  startPos,
+		}, nil
+	}
+	op, err := p.parsePartitionLiteralOperand()
+	if err != nil {
+		return nil, err
+	}
+	return &op, nil
 }
 
 func (p *Parser) parseOnCommitClause() (TempTableOnCommit, int, error) {
@@ -1788,6 +2088,25 @@ func (p *Parser) validateTable() error {
 					"PRIMARY KEY names %q, which is declared %s: a key is derived from a scalar value, and a container has no ordering to derive one from",
 					key.Spec(), column.Type)
 			}
+		}
+	}
+	if p.tbl.PartitionBy != nil && p.tbl.PartitionBy.Column != nil && len(p.tbl.Columns) > 0 {
+		partCol := p.tbl.PartitionBy.Column
+		found := false
+		for j := range p.tbl.Columns {
+			column := &p.tbl.Columns[j]
+			if !sameSpec(column.Path, partCol) {
+				continue
+			}
+			found = true
+			if column.Type&(TypeArray|TypeObject) != 0 {
+				return p.errfAt(partCol.Pos,
+					"PARTITION BY RANGE column %q cannot have type %s", partCol.Spec(), column.Type)
+			}
+			break
+		}
+		if !found {
+			return p.errfAt(partCol.Pos, "PARTITION BY RANGE column %q does not exist in table definition", partCol.Spec())
 		}
 	}
 	return nil
