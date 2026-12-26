@@ -261,3 +261,105 @@ func TestVisitIndexPrefixOrderedTopKHotEntityEarlyStop(t *testing.T) {
 	t.Logf("hot entity (1,200 rows, LIMIT 50): scanned=%d (%d buckets, %d index leaves — %.1f%% skipped!)",
 		res.Scanned, res.PrimaryBuckets, res.IndexLeaves, 100.0*float64(total-res.Scanned)/float64(total))
 }
+
+func TestVisitIndexPrefixOrderedTopKWithOptionsCoveredAndChunkStop(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "revtopk-opt-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	tbl, err := Create(f, Options{
+		Durability: DurabilityBufferedVisible,
+		Indexes: []store.IndexDefinition{
+			{Name: "idx_tece", Paths: []string{"/tenant_id", "/entity_id", "/created_at", "/event_id"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+
+	const total = 300
+	for start := 0; start < total; start += 50 {
+		end := min(start+50, total)
+		if err := tbl.Update(func(b *WriteBatch) error {
+			for i := start; i < end; i++ {
+				doc := fmt.Sprintf(
+					`{"tenant_id":1,"entity_id":"ent-hot","created_at":%d,"event_id":"evt-%06d","deleted_at":null,"kind":"note"}`,
+					1700000000000+int64(i)*10, i,
+				)
+				if err := b.Put([]byte(fmt.Sprintf("k-%06d", i)), []byte(doc)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+
+	prefix := []vibejson.Index{mustIndexVal(t, "1"), mustIndexVal(t, `"ent-hot"`)}
+	projKeys := []string{"event_id", "kind", "created_at", "deleted_at"}
+	opts := OrderedTopKOptions{
+		SkipPrimaryKeys: true,
+		OrderKeyCols:    []int{1, -1, -1, -1}, // event_id from index key
+	}
+	var sc OrderedTopKScratch
+	var got []string
+	res, err := snap.VisitIndexPrefixOrderedTopKWithOptions(
+		"idx_tece", prefix, store.IndexRange{}, 2, true, true, projKeys, 20,
+		[]byte("k-000000"), []byte("k-999999"), false, opts, &sc,
+		func(key []byte, vals []storeio.CompactPointValue) (bool, error) {
+			if key != nil {
+				t.Fatalf("expected skipped key to be nil, got %q", key)
+			}
+			if vals[1].Kind != storeio.CompactPointString || string(vals[1].Text) != "kind" && string(vals[1].Text) != "note" {
+				t.Fatalf("unexpected kind: %+v", vals[1])
+			}
+			if vals[3].Kind != storeio.CompactPointNull {
+				return false, nil
+			}
+			got = append(got, string(vals[0].Text))
+			return true, nil
+		},
+	)
+	if err != nil || !res.Supported || len(got) != 20 {
+		t.Fatalf("covered topk failed: res=%+v len=%d err=%v", res, len(got), err)
+	}
+	if got[0] != "evt-000299" || got[19] != "evt-000280" {
+		t.Fatalf("unexpected DESC covered output: first=%s last=%s", got[0], got[19])
+	}
+	if res.PrimaryBuckets > 2 {
+		t.Fatalf("expected chunk-boundary stop to avoid extra primary buckets, got PrimaryBuckets=%d", res.PrimaryBuckets)
+	}
+
+	// Non-ASCII string in covered order column must decline cleanly.
+	if err := tbl.Update(func(b *WriteBatch) error {
+		return b.Put([]byte("k-999000"), []byte(`{"tenant_id":1,"entity_id":"ent-hot","created_at":1700099999999,"event_id":"evt-caf\u00e9","deleted_at":null,"kind":"note"}`))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snap2, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap2.Close()
+	resNonASCII, err := snap2.VisitIndexPrefixOrderedTopKWithOptions(
+		"idx_tece", prefix, store.IndexRange{}, 2, true, true, projKeys, 5,
+		nil, nil, false, opts, &sc,
+		func(_ []byte, _ []storeio.CompactPointValue) (bool, error) { return true, nil },
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resNonASCII.Supported {
+		t.Fatalf("expected non-ASCII covered order key to decline cleanly, got %+v", resNonASCII)
+	}
+}

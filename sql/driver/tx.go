@@ -62,10 +62,10 @@ func (w *txDMLWork) recycle() {
 	if cap(w.staged) > 512 {
 		w.staged = nil
 	}
-	if w.batch = w.batch[:0]; cap(w.batch) > 32<<10 {
+	if w.batch = w.batch[:0]; cap(w.batch) > maxRetainedFlatInsertBuf {
 		w.batch = nil
 	}
-	if w.keys = w.keys[:0]; cap(w.keys) > 8<<10 {
+	if w.keys = w.keys[:0]; cap(w.keys) > 64<<10 {
 		w.keys = nil
 	}
 }

@@ -393,3 +393,40 @@ func TestPrimaryOrderedLimitSurvivesSpills(t *testing.T) {
 		}
 	}
 }
+
+func TestFindRangeBoundsNoAllocParityAndZeroAllocs(t *testing.T) {
+	q := Select(Path("/event_id"), Path("/created_at")).
+		Where(And(
+			Cmp("/tenant_id", Eq, 1),
+			Cmp("/entity_id", Eq, "ent-000020"),
+			Or(
+				Cmp("/created_at", Lt, int64(1700000450000)),
+				And(
+					Cmp("/created_at", Eq, int64(1700000450000)),
+					Cmp("/event_id", Lt, "evt-99999999"),
+				),
+			),
+		)).
+		OrderBy("/created_at", Desc).
+		OrderBy("/event_id", Desc).
+		Limit(50)
+	p, err := q.compiled()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var w Workspace
+	want, wantOK := p.where.findRangeBounds("/created_at", p.valuePaths, &w)
+	got, gotOK := findRangeBoundsNoAlloc(p.where, "/created_at", p.valuePaths, &w)
+	if wantOK != gotOK || want.HasLower != got.HasLower || want.HasUpper != got.HasUpper ||
+		want.LowerInclusive != got.LowerInclusive || want.UpperInclusive != got.UpperInclusive {
+		t.Fatalf("bounds mismatch: want=(%+v,%v) got=(%+v,%v)", want, wantOK, got, gotOK)
+	}
+	if allocs := testing.AllocsPerRun(500, func() {
+		sp, ok := findRangeBoundsNoAlloc(p.where, "/created_at", p.valuePaths, &w)
+		if !ok || !sp.HasUpper {
+			t.Fatal("expected upper bound")
+		}
+	}); allocs != 0 {
+		t.Fatalf("findRangeBoundsNoAlloc warm allocs = %.2f, want 0.00", allocs)
+	}
+}
