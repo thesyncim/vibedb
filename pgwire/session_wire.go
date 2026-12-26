@@ -86,7 +86,7 @@ func ServeSOTAWireConn(conn net.Conn, cfg SOTAWireConfig) error {
 		return ErrSOTAWireProtocol
 	}
 	conn = netpoll.WrapAdaptivePollConn(conn)
-	params, err := readSOTAStartupParams(conn, cfg.ReadTimeout)
+	modeVal, params, err := readSOTAStartupParams(conn, cfg.ReadTimeout, cfg.StartupParams != nil)
 	if err != nil {
 		return err
 	}
@@ -97,7 +97,6 @@ func ServeSOTAWireConn(conn net.Conn, cfg SOTAWireConfig) error {
 		}
 	}
 
-	modeVal := params[SOTAWireParam]
 	var mode SOTAWireMode
 	var ackVal string
 	switch modeVal {
@@ -370,68 +369,128 @@ func hasPipelineFlushOrSync(in []byte) bool {
 	return false
 }
 
-func readSOTAStartupParams(conn net.Conn, timeout time.Duration) (map[string]string, error) {
+const sotaWireStackStartupBytes = 512
+
+func readSOTAStartupParams(conn net.Conn, timeout time.Duration, needMap bool) (string, map[string]string, error) {
 	var hdr [8]byte
+	var stack [sotaWireStackStartupBytes]byte
 	for {
 		setSOTADeadline(conn, conn.SetReadDeadline, timeout)
 		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		pktLen := binary.BigEndian.Uint32(hdr[0:4])
 		code := binary.BigEndian.Uint32(hdr[4:8])
 		if pktLen < 8 || pktLen > sotaWireMaxStartupBytes {
-			return nil, ErrSOTAWireFrameLimit
+			return "", nil, ErrSOTAWireFrameLimit
 		}
 		if code == codeSSLRequest || code == codeGSSENCRequest {
 			if pktLen != 8 {
-				return nil, ErrSOTAWireProtocol
+				return "", nil, ErrSOTAWireProtocol
 			}
 			if _, err := conn.Write([]byte{'N'}); err != nil {
-				return nil, err
+				return "", nil, err
 			}
 			continue
 		}
 		if code != protocolVersion30 {
-			return nil, ErrSOTAWireProtocol
+			return "", nil, ErrSOTAWireProtocol
 		}
 		bodyLen := int(pktLen - 8)
-		body := make([]byte, bodyLen)
+		var body []byte
+		if bodyLen <= len(stack) {
+			body = stack[:bodyLen]
+		} else {
+			body = make([]byte, bodyLen)
+		}
 		if bodyLen > 0 {
 			if _, err := io.ReadFull(conn, body); err != nil {
-				return nil, err
+				return "", nil, err
 			}
 		}
-		return parseSOTAStartupBody(body)
+		if needMap {
+			return parseSOTAStartupBodyMap(body)
+		}
+		modeVal, err := parseSOTAStartupBody(body)
+		return modeVal, nil, err
 	}
 }
 
-func parseSOTAStartupBody(body []byte) (map[string]string, error) {
+func internSOTAWireMode(raw []byte) string {
+	switch string(raw) {
+	case "":
+		return ""
+	case SOTAWirePGv3:
+		return SOTAWirePGv3
+	case SOTAWireVBP:
+		return SOTAWireVBP
+	case SOTAWireVZW1:
+		return SOTAWireVZW1
+	default:
+		return string(raw)
+	}
+}
+
+// parseSOTAStartupBody validates a PostgreSQL v3 startup parameter body and
+// extracts _vibedb_wire without allocating a map or key/value strings.
+func parseSOTAStartupBody(body []byte) (string, error) {
 	if len(body) == 0 || body[len(body)-1] != 0 {
-		return nil, ErrSOTAWireProtocol
+		return "", ErrSOTAWireProtocol
+	}
+	var modeVal string
+	pos := 0
+	for pos < len(body) {
+		kEnd := bytes.IndexByte(body[pos:], 0)
+		if kEnd < 0 {
+			return "", ErrSOTAWireProtocol
+		}
+		if kEnd == 0 {
+			if pos+1 != len(body) {
+				return "", ErrSOTAWireProtocol
+			}
+			return modeVal, nil
+		}
+		key := body[pos : pos+kEnd]
+		pos += kEnd + 1
+		vEnd := bytes.IndexByte(body[pos:], 0)
+		if vEnd < 0 {
+			return "", ErrSOTAWireProtocol
+		}
+		if string(key) == SOTAWireParam {
+			modeVal = internSOTAWireMode(body[pos : pos+vEnd])
+		}
+		pos += vEnd + 1
+	}
+	return "", ErrSOTAWireProtocol
+}
+
+func parseSOTAStartupBodyMap(body []byte) (string, map[string]string, error) {
+	if len(body) == 0 || body[len(body)-1] != 0 {
+		return "", nil, ErrSOTAWireProtocol
 	}
 	params := make(map[string]string, 4)
 	pos := 0
 	for pos < len(body) {
 		kEnd := bytes.IndexByte(body[pos:], 0)
 		if kEnd < 0 {
-			return nil, ErrSOTAWireProtocol
+			return "", nil, ErrSOTAWireProtocol
 		}
 		if kEnd == 0 {
 			if pos+1 != len(body) {
-				return nil, ErrSOTAWireProtocol
+				return "", nil, ErrSOTAWireProtocol
 			}
-			return params, nil
+			return params[SOTAWireParam], params, nil
 		}
 		key := string(body[pos : pos+kEnd])
 		pos += kEnd + 1
 		vEnd := bytes.IndexByte(body[pos:], 0)
 		if vEnd < 0 {
-			return nil, ErrSOTAWireProtocol
+			return "", nil, ErrSOTAWireProtocol
 		}
 		params[key] = string(body[pos : pos+vEnd])
 		pos += vEnd + 1
 	}
-	return nil, ErrSOTAWireProtocol
+	return "", nil, ErrSOTAWireProtocol
 }
 
 func writeSOTAStartupOK(conn net.Conn, timeout time.Duration, modeVal string) error {

@@ -472,7 +472,7 @@ func TestNotifySlowAndDisconnectedListener(t *testing.T) {
 	}
 
 	srv.notifyHub.mu.RLock()
-	chCount := len(srv.notifyHub.channels)
+	chCount := srv.notifyHub.channels.Len()
 	sessCount := len(srv.notifyHub.bySess)
 	srv.notifyHub.mu.RUnlock()
 	if chCount != 0 || sessCount != 0 {

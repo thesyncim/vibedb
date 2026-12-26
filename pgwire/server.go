@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -238,7 +239,7 @@ type Server struct {
 	roleRates map[string]*roleRate
 	// Cold-path metadata identities are shared by IDE discovery connections.
 	catalogMu         sync.Mutex
-	catalogIDs        map[string]uint32
+	catalogIDs        bytemap.Table[uint32]
 	catalogNext       uint32
 	catalogNameBytes  int
 	started           time.Time
