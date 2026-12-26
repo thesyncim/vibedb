@@ -421,6 +421,7 @@ func TestFilePrimaryIndexedBatchInsertOverlaysUntilSplit(t *testing.T) {
 // path must fold and keep using row overlay instead of dirtying compact
 // primary leaves.
 func TestFilePrimaryIndexedBatchExactOverlayPressureKeepsRowOverlay(t *testing.T) {
+	lowerExactWindow(t)
 	lane := primaryIndexedBatchLanes()[0]
 	coll, file, _ := openPrimaryBatchStore(t, lane.options)
 	defer file.Close()
@@ -435,7 +436,7 @@ func TestFilePrimaryIndexedBatchExactOverlayPressureKeepsRowOverlay(t *testing.T
 	if len(coll.primaryPendingParents) != 0 {
 		t.Fatal("seed flush left dirty primary leaves")
 	}
-	updates := primaryExactOverlayTermRecordCap/2 + 32
+	updates := exactTestWindow/2 + 32
 	for i := 1; i <= updates; i++ {
 		doc := []byte(fmt.Sprintf(`{"country":"c%d","i":0}`, i))
 		if err := coll.Update(func(batch *WriteBatch) error {

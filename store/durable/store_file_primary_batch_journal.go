@@ -163,7 +163,7 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 		// must report the typed constraint error without first trying an
 		// unnecessary split. Certified sequential recovery already validated its
 		// whole original record, so its one-entry intermediate images are exempt.
-		if !(c.journalReplaying && c.primaryUniqueReplayValidated) {
+		if !c.uniqueReplayed() {
 			if err := c.validatePrimaryUniqueRecoveryBatch(
 				c.batchJournalEntries,
 			); err != nil {

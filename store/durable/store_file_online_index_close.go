@@ -459,16 +459,19 @@ func (e *onlineIndexDeltaEmitter) terms(
 			if !ok {
 				return false
 			}
+			postingID, ok := epoch.reservePosting(entryIdx, uint32(change.bucket)<<2|quadrant)
+			if !ok {
+				return false
+			}
 			recIdx, ok := epoch.allocTermRecord()
 			if !ok {
 				return false
 			}
-			entry := &epoch.termEntries[entryIdx-1]
+			posting := epoch.postings.at(postingID)
 			*epoch.termRecords.at(recIdx) = primaryExactTermRecord{
-				next: entry.head.Load(), gen: e.generation,
-				bits: after[quadrant], tileID: uint32(change.bucket)<<2 | quadrant,
+				next: posting.head.Load(), gen: e.generation, bits: after[quadrant],
 			}
-			entry.head.Store(recIdx)
+			posting.head.Store(recIdx)
 			epoch.termRecordCount.Add(1)
 			if resume {
 				e.cursor = at
@@ -490,7 +493,7 @@ func (e *onlineIndexDeltaEmitter) tile(
 	if !ok {
 		return false
 	}
-	entry := &epoch.tileEntries[entryIdx-1]
+	entry := epoch.tileEntries.at(entryIdx)
 	*epoch.tileRecords.at(recIdx) = primaryExactTileRecord{
 		next: entry.head.Load(), gen: e.generation, live: live,
 	}

@@ -56,35 +56,14 @@ import (
 // fails); chain heads are linked only inside the same snapshotGate +
 // reader-fence critical section that publishes the mutation's state, so
 // "state at G visible" implies "every record ≤ G linked". The tables never
-// resize and never delete between folds, so a lock-free reader probing to the
-// first nil slot sees a consistent prefix of the single writer's publications.
+// delete between folds and grow by publishing a larger copy, so a lock-free
+// reader probing to the first nil slot sees a consistent prefix of the single
+// writer's publications.
 
-// Overlay capacity. Sized for the pressure-driven churn window (records
-// ≈ 32 B × record-emitting mutations per window). Slot-stable indexed
-// Updates now stay on the overlay path across folds, so the window can
-// cover a useful burst (~4,000 record-emitting mutations) before a
-// foreground fold. The intern limit stays 1 MiB so 256-byte compound terms
-// hit the entry/record caps first. A single mutation that cannot fit
-// even an empty overlay escalates to a resident fold instead — correctness
-// never depends on these sizes. Tables stay 4× their entry caps so reader
-// probes stay ~1 slot at the worst admitted load factor (1/4). Never
-// resize the lookup tables under readers.
-const (
-	primaryExactOverlayTermRecordCap  = 8192
-	primaryExactOverlayTileRecordCap  = 4096
-	primaryExactOverlayTermEntryCap   = 4096
-	primaryExactOverlayTileEntryCap   = 2048
-	primaryExactOverlayTermTableSlots = 16384
-	primaryExactOverlayTileTableSlots = 8192
-	primaryExactOverlayTermBytesCap   = 1 << 20
-	primaryExactInitialTermBytes      = 16 << 10
-
-	// primaryEpochPoolMaxSlabRetained bounds how many retired epochs retain
-	// their overlay slabs (up to 1.57 MiB each). Two warm epochs cover
-	// steady-state ping-pong folds at 0 allocs/fold without allowing a burst of
-	// snapshot-pinned epochs to pin unbounded overlay RAM.
-	primaryEpochPoolMaxSlabRetained = 2
-)
+// primaryEpochPoolMaxSlabRetained bounds how many retired epochs retain their
+// window's first chunks. Two warm epochs cover steady-state ping-pong folds at 0
+// allocs/fold without allowing a burst of snapshot-pinned epochs to pin memory.
+const primaryEpochPoolMaxSlabRetained = 2
 
 // primaryExactLazyInit captures the immutable Open-time inputs needed to
 // lazily hydrate an opened table's exact-index fold base (live table +
@@ -95,39 +74,18 @@ type primaryExactLazyInit struct {
 	bounds storeio.PrimaryExactIndexBounds
 }
 
-// exactSlots packs two one-based entry IDs into each atomic word. Only
-// the exclusive writer fills empty slots, so a plain load/store preserves
-// the adjacent slot. Readers can observe either complete word. Clearing
-// requires the same reader exclusion as resetting the rest of the epoch.
-type exactSlots []atomic.Uint32
-
-const (
-	_ uint16 = primaryExactOverlayTermEntryCap
-	_ uint16 = primaryExactOverlayTileEntryCap
-)
-
-func (s exactSlots) slots() int { return len(s) * 2 }
-func (s exactSlots) load(at uint32) uint32 {
-	return uint32(uint16(s[at>>1].Load() >> ((at & 1) * 16)))
-}
-func (s exactSlots) fill(at, id uint32) {
-	word := &s[at>>1]
-	word.Store(word.Load() | id<<((at&1)*16))
-}
-
 // primaryExactNilIdx is the 0 sentinel for 1-based slab indices in
 // primaryExactEpoch. Using 1-based uint32 indices lets zero-initialized tables
 // and chain heads represent empty/nil with zero Go pointers in every slab.
 const primaryExactNilIdx uint32 = 0
 
-// primaryExactTermRecord is one absolute posting overwrite: term (named by
-// the owning chain's entry) in tile tileID holds exactly bits as of gen.
-// Absolute, not delta — newest-wins needs no reconstruction walk.
+// primaryExactTermRecord is one absolute posting overwrite: the owning
+// posting's term holds exactly bits in its tile as of gen. Absolute, not delta —
+// newest-wins needs no reconstruction walk.
 type primaryExactTermRecord struct {
-	gen    uint64
-	bits   uint64
-	tileID uint32
-	next   uint32 // 1-based index into primaryExactEpoch.termRecords; 0 = nil
+	gen  uint64
+	bits uint64
+	next uint32 // 1-based index into primaryExactEpoch.termRecords; 0 = nil
 }
 
 // primaryExactTileRecord is one absolute liveness overwrite: tile tileID's
@@ -144,19 +102,24 @@ type primaryExactTileRecord struct {
 }
 
 // primaryExactTermEntry is one distinct (physical index, canonical term)
-// touched in the current fold window: the interned term bytes plus the
-// newest-first record chain head. head is atomic because probes walk chains
-// with no lock while the writer prepends under the publish fence.
+// touched in the current fold window: the interned term bytes, the newest of its
+// postings, and its place in the order of the index's terms. Readers walk both
+// lists with no lock while the writer adds to them.
 type primaryExactTermEntry struct {
-	termOff uint32
-	termLen uint32
-	indexID uint32
-	head    atomic.Uint32 // 1-based index into primaryExactEpoch.termRecords; 0 = nil
+	termOff  uint32
+	termLen  uint32
+	indexID  uint32
+	hash     uint32
+	newest   atomic.Uint32 // 1-based index into primaryExactEpoch.postings; 0 = nil
+	after    atomic.Uint32 // the next term of the index
+	tower    uint32        // where the entry's links of the higher levels are
+	postings uint32        // how many postings it has; the writer's
 }
 
 // primaryExactTileEntry is one distinct tile touched in the current window.
 type primaryExactTileEntry struct {
 	tileID uint32
+	link   uint32        // the writer's place of this tile in a prepared mutation
 	head   atomic.Uint32 // 1-based index into primaryExactEpoch.tileRecords; 0 = nil
 }
 
@@ -365,28 +328,36 @@ type primaryExactEpoch struct {
 	// in RAM replaced. The next transaction to publish a root retires them.
 	superseded []storeio.PageRef
 
-	// Overlay — append-only between folds, stored in flat pointer-free slabs
-	// indexed by 1-based uint32 handles (0 = empty/nil). Slabs are
-	// bump-allocated by the exclusive writer; entries/records are immutable
-	// once published; termBytes interns each distinct term's canonical bytes
-	// exactly once per window. Cursors are writer-private (readers navigate
-	// only through the atomic uint32 tables and heads).
-	termTable   exactSlots
-	tileTable   exactSlots
-	termEntries []primaryExactTermEntry
-	tileEntries []primaryExactTileEntry
-	termRecords exactRecords[primaryExactTermRecord]
-	tileRecords exactRecords[primaryExactTileRecord]
-	// Grow the byte arena independently of the fixed lookup tables.
+	// Overlay — append-only between folds, see store_file_primary_exact_window.go.
+	// The exclusive writer bump-allocates; entries/records are immutable once
+	// published; termBytes interns each distinct term's canonical bytes exactly
+	// once per window. Cursors are writer-private (readers navigate only through
+	// the atomic tables and heads).
+	termTable    exactTableRef
+	tileTable    exactTableRef
+	postingTable exactTableRef
+	termEntries  exactChunks[primaryExactTermEntry]
+	postings     exactChunks[primaryExactPosting]
+	tileEntries  exactChunks[primaryExactTileEntry]
+	termRecords  exactChunks[primaryExactTermRecord]
+	tileRecords  exactChunks[primaryExactTileRecord]
+	towers       exactChunks[atomic.Uint32]
+	order        []exactOrder // one for each index
 	// An entry's offset never changes. Readers pin the old or the new
 	// immutable prefix by loading one published slice header.
 	termBytes atomic.Pointer[[]byte]
+	// recordLimit is how many term records the window may hold, or zero for
+	// the most.
+	recordLimit int
 
-	termEntryN  int
-	tileEntryN  int
-	termRecordN int
-	tileRecordN int
-	termBytesN  int
+	termEntryN     int
+	postingN       int
+	tabledPostings int
+	tileEntryN     int
+	termRecordN    int
+	tileRecordN    int
+	towerN         int
+	termBytesN     int
 
 	// Record counters, published with the same release ordering as the chain
 	// heads. A probe that loads 0 for both runs the byte-for-byte post-fold
@@ -398,7 +369,6 @@ type primaryExactEpoch struct {
 	// leave a conservative true until the epoch is recycled.
 	mayHaveRebase  atomic.Bool
 	tileEntryCount atomic.Uint32
-	termEntryCount atomic.Uint32 // entries readers may visit
 
 	// liveStorage is the epoch-owned backing for the flat live table a dirty
 	// fold clones into: the previous epoch's slots are copied verbatim and
@@ -426,151 +396,6 @@ func newPrimaryExactEpoch(indexCount int) *primaryExactEpoch {
 	return epoch
 }
 
-func (e *primaryExactEpoch) overlayAllocated() bool {
-	return e != nil && e.termTable.slots() != 0
-}
-
-// The writer installs the tail once, before publishing a chain head
-// that points into it. Readers following older heads only access first.
-// Neither segment moves until the epoch is past the reclamation floor.
-const primaryExactInitialRecords = 512
-
-type exactRecords[T any] struct {
-	first, tail []T
-	limit       int
-}
-
-func (r *exactRecords[T]) reserve(n int) bool {
-	if n >= r.limit {
-		return false
-	}
-	if n >= len(r.first) && r.tail == nil {
-		r.tail = make([]T, r.limit-len(r.first))
-	}
-	return true
-}
-
-func (r *exactRecords[T]) at(id uint32) *T {
-	i := id - 1
-	if i < uint32(len(r.first)) {
-		return &r.first[i]
-	}
-	return &r.tail[i-uint32(len(r.first))]
-}
-
-// These arrays share an epoch lifetime. Keep them in one pointer-free
-// allocation and retain the slice bounds used by the admission checks.
-type primaryExactSlabs struct {
-	termTable   [primaryExactOverlayTermTableSlots / 2]atomic.Uint32
-	tileTable   [primaryExactOverlayTileTableSlots / 2]atomic.Uint32
-	termEntries [primaryExactOverlayTermEntryCap]primaryExactTermEntry
-	tileEntries [primaryExactOverlayTileEntryCap]primaryExactTileEntry
-	termRecords [primaryExactInitialRecords]primaryExactTermRecord
-	tileRecords [primaryExactInitialRecords]primaryExactTileRecord
-	terms       [primaryExactInitialTermBytes]byte
-}
-
-// Readers gate access on the published record counts. Initialize the slice
-// headers under the writer lock before publishing any entry or record.
-func (e *primaryExactEpoch) ensureOverlayLocked() {
-	if e.termTable.slots() != 0 {
-		return
-	}
-	slab := new(primaryExactSlabs)
-	e.termTable = slab.termTable[:]
-	e.tileTable = slab.tileTable[:]
-	e.termEntries = slab.termEntries[:]
-	e.tileEntries = slab.tileEntries[:]
-	e.termRecords = exactRecords[primaryExactTermRecord]{first: slab.termRecords[:], limit: primaryExactOverlayTermRecordCap}
-	e.tileRecords = exactRecords[primaryExactTileRecord]{first: slab.tileRecords[:], limit: primaryExactOverlayTileRecordCap}
-	e.initialTerms = slab.terms[:]
-	e.termBytes.Store(&e.initialTerms)
-}
-
-func (e *primaryExactEpoch) dropOverlaySlabs() {
-	e.termTable = nil
-	e.tileTable = nil
-	e.termEntries = nil
-	e.tileEntries = nil
-	e.termRecords = exactRecords[primaryExactTermRecord]{}
-	e.tileRecords = exactRecords[primaryExactTileRecord]{}
-	e.termBytes.Store(nil)
-	e.initialTerms = nil
-	e.termEntryN, e.tileEntryN = 0, 0
-	e.termRecordN, e.tileRecordN = 0, 0
-	e.termBytesN = 0
-	e.termRecordCount.Store(0)
-	e.tileRecordCount.Store(0)
-	e.mayHaveRebase.Store(false)
-	e.tileEntryCount.Store(0)
-	e.termEntryCount.Store(0)
-}
-
-func (e *primaryExactEpoch) termRecordCap() int {
-	if e != nil && e.termRecords.limit != 0 {
-		return e.termRecords.limit
-	}
-	return primaryExactOverlayTermRecordCap
-}
-
-func (e *primaryExactEpoch) tileRecordCap() int {
-	if e != nil && e.tileRecords.limit != 0 {
-		return e.tileRecords.limit
-	}
-	return primaryExactOverlayTileRecordCap
-}
-
-func (e *primaryExactEpoch) termEntryCap() int {
-	if e != nil && len(e.termEntries) != 0 {
-		return len(e.termEntries)
-	}
-	return primaryExactOverlayTermEntryCap
-}
-
-func (e *primaryExactEpoch) tileEntryCap() int {
-	if e != nil && len(e.tileEntries) != 0 {
-		return len(e.tileEntries)
-	}
-	return primaryExactOverlayTileEntryCap
-}
-
-func (e *primaryExactEpoch) termTableCap() int {
-	if e != nil && e.termTable.slots() != 0 {
-		return e.termTable.slots()
-	}
-	return primaryExactOverlayTermTableSlots
-}
-
-func (e *primaryExactEpoch) tileTableCap() int {
-	if e != nil && e.tileTable.slots() != 0 {
-		return e.tileTable.slots()
-	}
-	return primaryExactOverlayTileTableSlots
-}
-
-// The single writer publishes a complete prefix before linking a new
-// entry. Existing readers can finish using the previous allocation. A reset
-// keeps the high-water capacity for subsequent folds.
-func (e *primaryExactEpoch) internTerm(term []byte) {
-	end := e.termBytesN + len(term)
-	buf := e.termBytes.Load()
-	if buf == nil || end > len(*buf) {
-		size := primaryExactInitialTermBytes
-		for size < end {
-			size *= 2
-		}
-		grown := make([]byte, size)
-		if buf != nil {
-			copy(grown, (*buf)[:e.termBytesN])
-		}
-		copy(grown[e.termBytesN:], term)
-		e.termBytes.Store(&grown)
-	} else {
-		copy((*buf)[e.termBytesN:], term)
-	}
-	e.termBytesN = end
-}
-
 // reset prepares a retired epoch for reuse once the reclaim floor has passed
 // its retirement generation. Base references drop (carried leaves are shared
 // with newer epochs and GC-owned, so dropping the slice elements is the whole
@@ -589,159 +414,13 @@ func (e *primaryExactEpoch) reset() {
 	e.superseded = e.superseded[:0]
 	e.lazy = nil
 	e.hydrated.Store(true)
-	if e.termTable.slots() != 0 {
-		clear(e.termTable)
-		clear(e.tileTable)
-		clear(e.termEntries[:e.termEntryN])
-		clear(e.tileEntries[:e.tileEntryN])
-	}
-	e.termEntryN, e.tileEntryN = 0, 0
-	e.termRecordN, e.tileRecordN = 0, 0
-	e.termBytesN = 0
-	e.termRecordCount.Store(0)
-	e.tileRecordCount.Store(0)
-	e.mayHaveRebase.Store(false)
-	e.tileEntryCount.Store(0)
-	e.termEntryCount.Store(0)
+	e.resetOverlay()
 	clear(e.liveStorage.slots)
 	e.liveStorage.count = 0
 }
 
 func (e *primaryExactEpoch) overlayEmpty() bool {
 	return e.termRecordCount.Load() == 0 && e.tileRecordCount.Load() == 0
-}
-
-func (e *primaryExactEpoch) termBytesFor(
-	entry *primaryExactTermEntry,
-) []byte {
-	end := entry.termOff + entry.termLen
-	return (*e.termBytes.Load())[entry.termOff:end:end]
-}
-
-// lookupTermEntry is the reader-safe (index, term) probe: atomic loads,
-// stopping at the first empty (0) slot. An entry published after the reader's
-// snapshot carries only records the generation filter skips, so missing it is
-// indistinguishable from seeing it. Returns the 1-based entry index (0 if absent).
-func (e *primaryExactEpoch) lookupTermEntry(
-	hash uint64, indexID uint32, term []byte,
-) uint32 {
-	if e.termTable.slots() == 0 {
-		return primaryExactNilIdx
-	}
-	mask := uint32(e.termTable.slots() - 1)
-	for at := uint32(hash) & mask; ; at = (at + 1) & mask {
-		idx := e.termTable.load(at)
-		if idx == primaryExactNilIdx {
-			return primaryExactNilIdx
-		}
-		entry := &e.termEntries[idx-1]
-		if entry.indexID == indexID &&
-			int(entry.termLen) == len(term) &&
-			bytes.Equal(e.termBytesFor(entry), term) {
-			return idx
-		}
-	}
-}
-
-func (e *primaryExactEpoch) lookupTileEntry(
-	tileID uint32,
-) uint32 {
-	if e.tileTable.slots() == 0 {
-		return primaryExactNilIdx
-	}
-	mask := uint32(e.tileTable.slots() - 1)
-	for at := primaryExactTileSlotHash(tileID) & mask; ; at = (at + 1) & mask {
-		idx := e.tileTable.load(at)
-		if idx == primaryExactNilIdx {
-			return primaryExactNilIdx
-		}
-		if e.tileEntries[idx-1].tileID == tileID {
-			return idx
-		}
-	}
-}
-
-// reserveTermEntry returns the 1-based entry index for (indexID, term),
-// publishing a fresh one (zero head) if the window has not touched the pair
-// yet. ok is false on overlay pressure — entry slab, table load factor, or
-// intern arena exhausted — and the caller escalates to a fold. Publishing
-// during the fallible prepare step is safe: a zero-head entry is semantically
-// absent.
-func (e *primaryExactEpoch) reserveTermEntry(
-	hash uint64, indexID uint32, term []byte,
-) (entryIdx uint32, ok bool) {
-	e.ensureOverlayLocked()
-	if idx := e.lookupTermEntry(hash, indexID, term); idx != primaryExactNilIdx {
-		return idx, true
-	}
-	if e.termEntryN >= len(e.termEntries) ||
-		e.termEntryN >= e.termTable.slots()/4 ||
-		len(term) > primaryExactOverlayTermBytesCap-e.termBytesN {
-		return primaryExactNilIdx, false
-	}
-	entryIdx = uint32(e.termEntryN + 1)
-	entry := &e.termEntries[e.termEntryN]
-	e.termEntryN++
-	off := e.termBytesN
-	e.internTerm(term)
-	*entry = primaryExactTermEntry{
-		termOff: uint32(off),
-		termLen: uint32(len(term)), indexID: indexID,
-	}
-	mask := uint32(e.termTable.slots() - 1)
-	at := uint32(hash) & mask
-	for e.termTable.load(at) != primaryExactNilIdx {
-		at = (at + 1) & mask
-	}
-	e.termTable.fill(at, entryIdx)
-	e.termEntryCount.Store(entryIdx)
-	return entryIdx, true
-}
-
-func (e *primaryExactEpoch) reserveTileEntry(
-	tileID uint32,
-) (entryIdx uint32, ok bool) {
-	e.ensureOverlayLocked()
-	if idx := e.lookupTileEntry(tileID); idx != primaryExactNilIdx {
-		return idx, true
-	}
-	if e.tileEntryN >= len(e.tileEntries) ||
-		e.tileEntryN >= e.tileTable.slots()/4 {
-		return primaryExactNilIdx, false
-	}
-	entryIdx = uint32(e.tileEntryN + 1)
-	entry := &e.tileEntries[e.tileEntryN]
-	e.tileEntryN++
-	e.tileEntryCount.Store(uint32(e.tileEntryN))
-	*entry = primaryExactTileEntry{tileID: tileID}
-	mask := uint32(e.tileTable.slots() - 1)
-	at := primaryExactTileSlotHash(tileID) & mask
-	for e.tileTable.load(at) != primaryExactNilIdx {
-		at = (at + 1) & mask
-	}
-	e.tileTable.fill(at, entryIdx)
-	return entryIdx, true
-}
-
-// allocTermRecord bump-allocates one 1-based record index; false means overlay
-// pressure. Records are unreachable until a chain head is stored, so a failed
-// mutation's prepare unwinds by restoring the cursor.
-func (e *primaryExactEpoch) allocTermRecord() (uint32, bool) {
-	e.ensureOverlayLocked()
-	if !e.termRecords.reserve(e.termRecordN) {
-		return primaryExactNilIdx, false
-	}
-	e.termRecordN++
-	return uint32(e.termRecordN), true
-}
-
-func (e *primaryExactEpoch) allocTileRecord() (uint32, bool) {
-	e.ensureOverlayLocked()
-	if !e.tileRecords.reserve(e.tileRecordN) {
-		return primaryExactNilIdx, false
-	}
-	e.tileRecordN++
-	return uint32(e.tileRecordN), true
 }
 
 // rebaseFloor returns the generation of the newest rebase of tile ≤ atGen,
@@ -752,7 +431,7 @@ func (e *primaryExactEpoch) rebaseFloor(tileID uint32, atGen uint64) uint64 {
 	if entryIdx == primaryExactNilIdx {
 		return 0
 	}
-	return e.rebaseFrom(e.tileEntries[entryIdx-1].head.Load(), atGen)
+	return e.rebaseFrom(e.tileEntries.at(entryIdx).head.Load(), atGen)
 }
 
 // rebaseFrom accepts a published or prepared head. Only the writer
@@ -776,7 +455,7 @@ func (e *primaryExactEpoch) resolveLiveWord(
 ) uint64 {
 	if overlayTiles {
 		if entryIdx := e.lookupTileEntry(tileID); entryIdx != primaryExactNilIdx {
-			for recIdx := e.tileEntries[entryIdx-1].head.Load(); recIdx != primaryExactNilIdx; {
+			for recIdx := e.tileEntries.at(entryIdx).head.Load(); recIdx != primaryExactNilIdx; {
 				record := e.tileRecords.at(recIdx)
 				recIdx = record.next
 				if record.gen <= atGen {
@@ -876,9 +555,14 @@ func (c *Table) takePrimaryExactEpochLocked(indexCount int) *primaryExactEpoch {
 		} else {
 			epoch.exact = epoch.exact[:indexCount]
 		}
+		if epoch.overlayAllocated() && len(epoch.order) != indexCount {
+			epoch.order = make([]exactOrder, indexCount)
+		}
 		return epoch
 	}
-	return newPrimaryExactEpoch(indexCount)
+	epoch := newPrimaryExactEpoch(indexCount)
+	epoch.recordLimit = exactWindowLimit(c.options.ResidentBytes)
+	return epoch
 }
 
 // primaryExactBucketOverride carries a freshly re-derived bucket
@@ -892,34 +576,32 @@ type primaryExactBucketOverride struct {
 	byIndex []exactBucketIndexContribution
 }
 
-// pendingTermHead resolves an entry's effective 1-based chain head index when
+// pendingPostingHead resolves a posting's effective 1-based chain head index when
 // a prepared but not yet installed record set is in flight (the canonical
 // mutation lane folds inside the same transaction that will publish the
 // records, so its fold must see them before the install links them).
-func pendingTermHead(
-	epoch *primaryExactEpoch, pending *primaryExactPrepared, entryIdx uint32,
+func pendingPostingHead(
+	epoch *primaryExactEpoch, pending *primaryExactPrepared, id uint32,
 ) uint32 {
+	posting := epoch.postings.at(id)
 	if pending != nil {
-		for i := range pending.termLinks {
-			if pending.termLinks[i].entryIdx == entryIdx {
-				return pending.termLinks[i].headIdx
-			}
+		if at := posting.link; at < uint32(len(pending.termLinks)) && pending.termLinks[at].entryIdx == id {
+			return pending.termLinks[at].headIdx
 		}
 	}
-	return epoch.termEntries[entryIdx-1].head.Load()
+	return posting.head.Load()
 }
 
 func pendingTileHead(
 	epoch *primaryExactEpoch, pending *primaryExactPrepared, entryIdx uint32,
 ) uint32 {
+	entry := epoch.tileEntries.at(entryIdx)
 	if pending != nil {
-		for i := range pending.tileLinks {
-			if pending.tileLinks[i].entryIdx == entryIdx {
-				return pending.tileLinks[i].headIdx
-			}
+		if at := entry.link; at < uint32(len(pending.tileLinks)) && pending.tileLinks[at].entryIdx == entryIdx {
+			return pending.tileLinks[at].headIdx
 		}
 	}
-	return epoch.tileEntries[entryIdx-1].head.Load()
+	return entry.head.Load()
 }
 
 // resolvePrimaryExactState resolves the epoch through the newest-wins read rule at
@@ -972,7 +654,7 @@ func (c *Table) resolvePrimaryExactState(
 	if overlayTiles {
 		for i := 0; i < epoch.tileEntryN; i++ {
 			entryIdx := uint32(i + 1)
-			entry := &epoch.tileEntries[i]
+			entry := epoch.tileEntries.at(entryIdx)
 			if dropTile(entry.tileID) {
 				continue
 			}
@@ -1060,71 +742,26 @@ func (c *Table) resolvePrimaryExactState(
 	}
 	if epoch.termRecordCount.Load() != 0 ||
 		pending != nil && pending.termRecordsAdded != 0 {
-		// seenTiles is per-entry newest-wins scratch; entries are the exact
-		// set of touched (index, term) pairs, so this pass is O(window).
-		var seenTileStack [16]uint32
-		seenTileCount := 0
-		var seenTiles map[uint32]struct{}
-		for i := 0; i < epoch.termEntryN; i++ {
-			entryIdx := uint32(i + 1)
-			entry := &epoch.termEntries[i]
+		for i := range epoch.termEntryN {
+			entry := epoch.termEntries.at(uint32(i + 1))
 			terms := byIndex[entry.indexID]
 			termBytes := epoch.termBytesFor(entry)
 			var ownedTerm string
-			seenTileCount = 0
-			if seenTiles != nil {
-				clear(seenTiles)
-			}
-			for recIdx := pendingTermHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; {
-				record := epoch.termRecords.at(recIdx)
-				recIdx = record.next
-				if record.gen > atGen {
-					continue
-				}
-				seen := false
-				if seenTileCount <= len(seenTileStack) {
-					for j := 0; j < seenTileCount; j++ {
-						if seenTileStack[j] == record.tileID {
-							seen = true
-							break
-						}
-					}
-					if !seen {
-						if seenTileCount < len(seenTileStack) {
-							seenTileStack[seenTileCount] = record.tileID
-							seenTileCount++
-						} else {
-							if seenTiles == nil {
-								seenTiles = make(map[uint32]struct{}, len(seenTileStack)*2)
-							}
-							for j := 0; j < len(seenTileStack); j++ {
-								seenTiles[seenTileStack[j]] = struct{}{}
-							}
-							seenTiles[record.tileID] = struct{}{}
-							seenTileCount = len(seenTileStack) + 1
-						}
-					}
-				} else {
-					if _, ok := seenTiles[record.tileID]; ok {
-						seen = true
-					} else {
-						seenTiles[record.tileID] = struct{}{}
-					}
-				}
-				if seen {
-					continue
-				}
-				if dropTile(record.tileID) {
+			for id := entry.newest.Load(); id != primaryExactNilIdx; {
+				posting := epoch.postings.at(id)
+				record := epoch.recordAt(pendingPostingHead(epoch, pending, id), atGen)
+				id = posting.next
+				if record == nil || dropTile(posting.tileID) {
 					continue
 				}
 				bits := record.bits
-				if record.gen < rebaseFloorAt(record.tileID) {
+				if record.gen < rebaseFloorAt(posting.tileID) {
 					bits = 0 // pre-rebase record: superseded slot assignment
 				}
 				tiles := terms[string(termBytes)]
 				if bits == 0 {
 					if tiles != nil {
-						delete(tiles, record.tileID)
+						delete(tiles, posting.tileID)
 						if len(tiles) == 0 {
 							delete(terms, string(termBytes))
 						}
@@ -1138,7 +775,7 @@ func (c *Table) resolvePrimaryExactState(
 					}
 					terms[ownedTerm] = tiles
 				}
-				tiles[record.tileID] = bits
+				tiles[posting.tileID] = bits
 			}
 		}
 	}
@@ -1294,22 +931,10 @@ func (c *Table) prepareDirtyPrimaryExactFoldOf(
 
 	for indexID := range epoch.exact {
 		resident := &epoch.exact[indexID]
-		entries := slices.Grow(c.foldEntryScratch[:0], min(epoch.termEntryN, 16))
-		for i := 0; i < epoch.termEntryN; i++ {
-			entryIdx := uint32(i + 1)
-			entry := &epoch.termEntries[i]
-			if entry.indexID != uint32(indexID) {
-				continue
-			}
-			has := false
-			for recIdx := pendingTermHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords.at(recIdx).next {
-				if epoch.termRecords.at(recIdx).gen <= atGen {
-					has = true
-					break
-				}
-			}
-			if has {
-				entries = append(entries, entryIdx)
+		entries := c.foldEntryScratch[:0]
+		for id := epoch.firstTerm(uint32(indexID), nil); id != primaryExactNilIdx; id = epoch.nextTerm(id) {
+			if epoch.termTouched(id, atGen, pending) {
+				entries = append(entries, id)
 			}
 		}
 		c.foldEntryScratch = entries
@@ -1326,12 +951,6 @@ func (c *Table) prepareDirtyPrimaryExactFoldOf(
 			fresh.exact[indexID].leaves = out
 			continue
 		}
-		slices.SortFunc(entries, func(a, b uint32) int {
-			return bytes.Compare(
-				epoch.termBytesFor(&epoch.termEntries[a-1]),
-				epoch.termBytesFor(&epoch.termEntries[b-1]),
-			)
-		})
 		var err error
 		out, err = c.foldDirtyIndex(
 			epoch, fresh, resident, entries, atGen, pending, budget, out,
@@ -1356,7 +975,7 @@ func (c *Table) foldLiveTable(
 	changed := c.foldChangedTiles[:0]
 	for i := 0; i < epoch.tileEntryN; i++ {
 		entryIdx := uint32(i + 1)
-		entry := &epoch.tileEntries[i]
+		entry := epoch.tileEntries.at(entryIdx)
 		for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; {
 			record := epoch.tileRecords.at(recIdx)
 			recIdx = record.next
@@ -1459,33 +1078,19 @@ func (c *Table) foldDirtyIndex(
 	overlaySlab := slices.Grow(c.foldTileScratch[:0], hint)
 	plans := slices.Grow(c.foldPlanScratch[:0], len(entries))
 	for _, entryIdx := range entries {
-		entry := &epoch.termEntries[entryIdx-1]
+		entry := epoch.termEntries.at(entryIdx)
 		term := epoch.termBytesFor(entry)
 		lo := len(overlaySlab)
-		for recIdx := pendingTermHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; {
-			record := epoch.termRecords.at(recIdx)
-			recIdx = record.next
-			if record.gen > atGen {
-				continue
+		for id := entry.newest.Load(); id != primaryExactNilIdx; {
+			posting := epoch.postings.at(id)
+			if record := epoch.recordAt(pendingPostingHead(epoch, pending, id), atGen); record != nil {
+				overlaySlab = append(overlaySlab, primaryExactProbeTile{
+					tileID: posting.tileID, bits: record.bits,
+				})
 			}
-			at, hi := lo, len(overlaySlab)
-			for at < hi {
-				mid := int(uint(at+hi) >> 1)
-				if overlaySlab[mid].tileID < record.tileID {
-					at = mid + 1
-				} else {
-					hi = mid
-				}
-			}
-			if at < len(overlaySlab) && overlaySlab[at].tileID == record.tileID {
-				continue
-			}
-			overlaySlab = append(overlaySlab, primaryExactProbeTile{})
-			copy(overlaySlab[at+1:], overlaySlab[at:])
-			overlaySlab[at] = primaryExactProbeTile{
-				tileID: record.tileID, bits: record.bits,
-			}
+			id = posting.next
 		}
+		sortProbeTiles(overlaySlab[lo:])
 		plan := primaryExactFoldPlan{
 			entryIdx: entryIdx, term: term,
 			routeHash: storeio.IndexTermRouteHash(c.storeID, term),

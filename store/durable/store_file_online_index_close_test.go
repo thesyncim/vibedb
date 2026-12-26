@@ -171,6 +171,7 @@ func TestOnlineCreateUniqueIndexRejectsADuplicateWrittenAfterPrepare(t *testing.
 // written across windows with liveness moved through the union of the old
 // and new live words, so every intermediate fold admits every posting.
 func TestOnlineCreateIndexClosesABucketLargerThanOneWindow(t *testing.T) {
+	lowerExactWindow(t)
 	file, err := os.CreateTemp(t.TempDir(), "online-close-big-*")
 	if err != nil {
 		t.Fatal(err)

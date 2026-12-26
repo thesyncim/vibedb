@@ -1636,10 +1636,10 @@ catalogChanges:
 	c.declareSameRows(nextState.root.Generation)
 	c.publishFileState(nextState)
 	// publishFileState installs the indexed physical root and resets any former
-	// packed suffix. From this point onward indexes permanently exclude the
-	// allocation-free publication lane, so make readers take the original
-	// physical fast path before a post-commit Flush can report an error.
-	c.packedLogicalCutDisabled.Store(true)
+	// packed suffix. The writers of the concurrent buffered lane do not maintain
+	// indexes, so close it before a post-commit Flush can report an error. A
+	// synchronous table keeps its cuts, and with them shared syncs.
+	c.packedLogicalCutDisabled.Store(!c.syncPointCuts)
 	if retiring {
 		c.cache.MarkUnreachable(c.retireRefScratch)
 		c.extractNeverDurableRetirements(absorbedStart)

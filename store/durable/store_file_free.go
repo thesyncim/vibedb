@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -1742,6 +1743,17 @@ func (c *Table) releaseNonResidentHolders() {
 		}
 	}
 	c.reclaimer.ForgetPendingRanges(ranges)
+	// The publication may have moved extents that no durable root named from
+	// the reclaimer to retirementAbsorbed. The pages hold those as well.
+	absorbed := slices.DeleteFunc(c.retirementAbsorbed, func(extent storeio.FreeExtent) bool {
+		at, inside := slices.BinarySearchFunc(ranges, extent.Offset, func(r [2]uint64, offset uint64) int {
+			return cmp.Compare(r[0], offset)
+		})
+		return inside || at != 0 && extent.Offset < ranges[at-1][1]
+	})
+	if len(absorbed) != len(c.retirementAbsorbed) {
+		c.retirementAbsorbed, c.holePunchAbsorbedCursor = absorbed, 0
+	}
 }
 
 // overlayFreeFoldEdits brings extents read from segment rank's page up to

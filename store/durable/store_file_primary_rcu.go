@@ -165,9 +165,9 @@ func (c *Table) anyActiveReadEpochs() bool {
 // snapshot cut without taking c.writer or c.snapshotGate. Any raised reader
 // fence, online index activity, pending parent/overlay write, or indexed table
 // diverts to the locked path. It never reads mutable index catalog fields,
-// relying instead on the one-way packedLogicalCutDisabled and onlineIndexBuild
-// atomics alongside rcuUnindexedSnapshotReady, so it is race-free with zero
-// allocations.
+// relying instead on the packedLogicalCutDisabled, primaryExactReady and
+// onlineIndexBuild atomics alongside rcuUnindexedSnapshotReady and the root's
+// index count, so it is race-free with zero allocations.
 func (c *Table) trySnapshotIntoRCU(dst *Snapshot) (bool, error) {
 	if !c.rcuUnindexedSnapshotReady.Load() ||
 		c.packedLogicalCutDisabled.Load() ||

@@ -15,14 +15,10 @@ const (
 	// directory: replacement-heavy workloads can accumulate many generations
 	// across the same bounded set of dirty leaves before paying one fold. The
 	// hash table remains at 50% load at the record ceiling.
-	// Keep enough logical replacements resident to amortize one foreground
-	// physical fold across a useful write window.  The former 4,096-record
-	// ceiling forced a whole dirty-tree checkpoint roughly every four thousand
-	// updates even when the byte and resident-memory budgets still had ample
-	// room.  A fold of a large table costs less per row
-	// the more rows wait for it, because it rewrites each leaf once for all of
-	// them. The memory is mapped on demand, so a table that few rows wait for
-	// uses little of it. The arena is charged against Options.ResidentBytes.
+	// A fold of a large table costs less per row the more rows wait for it,
+	// because it rewrites each leaf once for all of them. The memory is mapped
+	// on demand, so a table that few rows wait for uses little of it. The arena
+	// is charged against Options.ResidentBytes.
 	primaryUnifiedOverlayRecords = 262144
 	primaryUnifiedOverlayBuckets = filePrimaryPendingParentLimit
 	primaryUnifiedOverlayTable   = 524288

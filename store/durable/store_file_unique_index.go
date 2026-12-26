@@ -67,6 +67,13 @@ type primaryUniqueTermSpan struct {
 	length int
 }
 
+// uniqueReplayed reports whether Open replays rows that were checked when they
+// were written. Over leaves of an interrupted checkpoint, which can be newer
+// than the row, a check would find values that another row got only later.
+func (c *Table) uniqueReplayed() bool {
+	return c.journalReplaying && (c.primaryUniqueReplayValidated || c.replayingPartialFold)
+}
+
 // validatePrimaryUniquePutCurrent performs unique admission before a Put opens
 // or expands the routed compact leaf. A highly compressed leaf can be larger
 // than the bounded raw mutation workspace; a conflicting value must still be
@@ -78,7 +85,7 @@ func (c *Table) validatePrimaryUniquePutCurrent(
 	resident storeio.ResidentPrimaryRoute,
 ) error {
 	if len(c.options.uniqueIndexIDs) == 0 ||
-		c.journalReplaying && c.primaryUniqueReplayValidated {
+		c.uniqueReplayed() {
 		return nil
 	}
 	tileID, postingBits, found, err := c.primaryUniqueCurrentPosting(key)
@@ -106,7 +113,7 @@ func (c *Table) validatePrimaryUniquePut(
 	resident storeio.ResidentPrimaryRoute,
 	oldSlot uint8,
 ) error {
-	if c.journalReplaying && c.primaryUniqueReplayValidated {
+	if c.uniqueReplayed() {
 		return nil
 	}
 	indexIDs := c.options.uniqueIndexIDs
@@ -323,7 +330,7 @@ func (c *Table) primaryUniqueCurrentPosting(
 // Every current posting owned by a key in the batch is subtracted before the
 // probe result is judged, allowing swaps and delete-then-reuse atomically.
 func (c *Table) validatePrimaryUniqueBatch() error {
-	if c.journalReplaying && c.primaryUniqueReplayValidated {
+	if c.uniqueReplayed() {
 		return nil
 	}
 	indexIDs := c.options.uniqueIndexIDs

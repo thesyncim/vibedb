@@ -826,19 +826,17 @@ func (s *Snapshot) appendWaitingTerms(
 ) [][]byte {
 	epoch := s.epoch
 	resident := &epoch.exact[indexID]
-	for at := range epoch.termEntryCount.Load() {
-		entry := &epoch.termEntries[at]
-		if entry.indexID != indexID {
-			continue
-		}
+	for id := epoch.firstTerm(indexID, lower); id != primaryExactNilIdx; id = epoch.nextTerm(id) {
+		entry := epoch.termEntries.at(id)
 		key := epoch.termBytesFor(entry)
-		if primaryExactRangeContains(key, lower, upper) &&
-			!primaryExactResidentHasTerm(resident, s.collection.storeID, key) &&
+		if len(upper) != 0 && bytes.Compare(key, upper) >= 0 {
+			break
+		}
+		if !primaryExactResidentHasTerm(resident, s.collection.storeID, key) &&
 			primaryExactEntryVisible(epoch, entry, s.state.root.Generation) {
 			dst = append(dst, key)
 		}
 	}
-	slices.SortFunc(dst, bytes.Compare)
 	return dst
 }
 

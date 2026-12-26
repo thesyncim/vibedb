@@ -1104,7 +1104,9 @@ stageCheckpointExactAndState:
 		}
 	}()
 	exactActive := c.primaryExactActive()
-	if exactActive {
+	if exactActive && part {
+		exactRoot = base.root.ExactIndexRoot
+	} else if exactActive {
 		if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
 			return err
 		}

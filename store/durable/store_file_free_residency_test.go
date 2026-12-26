@@ -252,6 +252,47 @@ func TestFreeLogNonResidentSegmentHoldsNothingInMemory(t *testing.T) {
 	}
 }
 
+// TestFreeLogNonResidentSegmentHoldsNothingAbsorbed publishes checkpoints that a
+// later one replaces before it is written, so that their pages are free at once.
+// A fold in between writes them to a segment, which must be their only holder.
+func TestFreeLogNonResidentSegmentHoldsNothingAbsorbed(t *testing.T) {
+	image, fixture := residencyLaneImage(t, residencyLanes[1])
+	fixture.maxRetired = 1 << 14
+	file, fs := openWithResidency(t, writeStoreImage(t, image), fixture, 1)
+	want := map[string]string{}
+	absorbed, nonResident := 0, 0
+	for step := range 150 {
+		// The pages of a row live through a few folds before a new version
+		// replaces them, and segments leave memory in between.
+		at := step % 6 * 900
+		if err := rewriteRetireFixtureRows(fs, want, rowRange(fixture.rows)[at:at+20], 60+step); err != nil {
+			t.Fatalf("step %d: %v", step, err)
+		}
+		fs.writer.Lock()
+		fs.freeFoldRequired, fs.freeDirtyAll = true, true
+		err := fs.materializePrimaryParentsLocked(primaryMaterializationSnapshot)
+		fs.writer.Unlock()
+		if err != nil {
+			t.Fatalf("step %d: %v", step, err)
+		}
+		absorbed += len(fs.retirementAbsorbed)
+		nonResident = max(nonResident, fs.freeNonResident)
+		if step%30 == 29 {
+			assertFreeOwnershipExclusive(t, fs, fmt.Sprint("step ", step))
+		}
+		evictFreeSegments(t, fs)
+	}
+	if absorbed == 0 || nonResident == 0 {
+		t.Fatalf("%d extents absorbed, %d segments nonresident", absorbed, nonResident)
+	}
+	if err := fs.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if report, err := Verify(file); err != nil || !report.OK() {
+		t.Fatalf("verify: %v %+v", err, report.Findings)
+	}
+}
+
 // TestFreeLogResidencyDifferential drives random rewrites, deletes, segment
 // reloads, evictions, and reopens with one- to three-segment residency budgets.
 // After every step each free extent must have exactly one holder and the

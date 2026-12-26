@@ -393,17 +393,17 @@ type primaryExactLink struct {
 	entryIdx, headIdx uint32
 }
 
-// link returns the former head for the immutable record's next field.
-// The new head remains writer-private until publication.
-func linkPrimaryExact(links *[]primaryExactLink, entry, head, published uint32) uint32 {
-	for i := range *links {
-		l := &(*links)[i]
-		if l.entryIdx == entry {
-			old := l.headIdx
-			l.headIdx = head
-			return old
-		}
+// linkPrimaryExact returns the former head for the immutable record's next
+// field. The new head remains writer-private until publication. place is where
+// the entry remembers its position in links, so that a large batch finds it at
+// once; it counts only while the link there names the entry.
+func linkPrimaryExact(links *[]primaryExactLink, place *uint32, entry, head, published uint32) uint32 {
+	if at := *place; at < uint32(len(*links)) && (*links)[at].entryIdx == entry {
+		old := (*links)[at].headIdx
+		(*links)[at].headIdx = head
+		return old
 	}
+	*place = uint32(len(*links))
 	*links = append(*links, primaryExactLink{entryIdx: entry, headIdx: head})
 	return published
 }
@@ -510,11 +510,11 @@ func (c *Table) installPrimaryExactResidentLocked(
 	epoch := c.primaryEpoch
 	for i := range prepared.termLinks {
 		link := &prepared.termLinks[i]
-		epoch.termEntries[link.entryIdx-1].head.Store(link.headIdx)
+		epoch.postings.at(link.entryIdx).head.Store(link.headIdx)
 	}
 	for i := range prepared.tileLinks {
 		link := &prepared.tileLinks[i]
-		epoch.tileEntries[link.entryIdx-1].head.Store(link.headIdx)
+		epoch.tileEntries.at(link.entryIdx).head.Store(link.headIdx)
 	}
 	if prepared.termRecordsAdded != 0 {
 		epoch.termRecordCount.Add(prepared.termRecordsAdded)
@@ -563,14 +563,17 @@ func (c *Table) emitPrimaryExactTermRecord(
 	if !ok {
 		return false
 	}
+	postingID, ok := epoch.reservePosting(entryIdx, tileID)
+	if !ok {
+		return false
+	}
 	recIdx, ok := epoch.allocTermRecord()
 	if !ok {
 		return false
 	}
-	nextIdx := linkPrimaryExact(&prepared.termLinks, entryIdx, recIdx, epoch.termEntries[entryIdx-1].head.Load())
-	*epoch.termRecords.at(recIdx) = primaryExactTermRecord{
-		next: nextIdx, gen: gen, bits: bits, tileID: tileID,
-	}
+	posting := epoch.postings.at(postingID)
+	nextIdx := linkPrimaryExact(&prepared.termLinks, &posting.link, postingID, recIdx, posting.head.Load())
+	*epoch.termRecords.at(recIdx) = primaryExactTermRecord{next: nextIdx, gen: gen, bits: bits}
 	prepared.termRecordsAdded++
 	return true
 }
@@ -587,7 +590,8 @@ func (c *Table) emitPrimaryExactTileRecord(
 	if !ok {
 		return false
 	}
-	nextIdx := linkPrimaryExact(&prepared.tileLinks, entryIdx, recIdx, epoch.tileEntries[entryIdx-1].head.Load())
+	entry := epoch.tileEntries.at(entryIdx)
+	nextIdx := linkPrimaryExact(&prepared.tileLinks, &entry.link, entryIdx, recIdx, entry.head.Load())
 	*epoch.tileRecords.at(recIdx) = primaryExactTileRecord{
 		next: nextIdx, gen: gen, live: live, rebased: rebased,
 	}
@@ -629,16 +633,14 @@ func (c *Table) resolvePrimaryExactTermTileBitsPrepared(
 	if entryIdx := epoch.lookupTermEntry(
 		chainHash, indexID, keyRecord.Canonical,
 	); entryIdx != primaryExactNilIdx {
-		for recIdx := pendingTermHead(epoch, prepared, entryIdx); recIdx != primaryExactNilIdx; {
-			record := epoch.termRecords.at(recIdx)
-			recIdx = record.next
-			if record.tileID != tileID {
-				continue
+		if id := epoch.lookupPosting(entryIdx, tileID); id != primaryExactNilIdx {
+			if recIdx := pendingPostingHead(epoch, prepared, id); recIdx != primaryExactNilIdx {
+				record := epoch.termRecords.at(recIdx)
+				if record.gen < rebase {
+					return 0, nil
+				}
+				return record.bits, nil
 			}
-			if record.gen < rebase {
-				return 0, nil
-			}
-			return record.bits, nil
 		}
 	}
 	if rebase != 0 {
@@ -853,7 +855,7 @@ func (d exactDiffCost) fitsDrainedExactWindow(epoch *primaryExactEpoch) bool {
 		d.tileRecords <= epoch.tileRecordCap() &&
 		d.terms <= epoch.termEntryCap() &&
 		d.tiles <= epoch.tileEntryCap() &&
-		d.termBytes <= primaryExactOverlayTermBytesCap
+		d.termBytes <= epoch.termBytesCap()
 }
 
 // exactWindowRoom returns the current overlay window's remaining record,
@@ -869,11 +871,11 @@ func exactWindowRoom(epoch *primaryExactEpoch) exactDiffCost {
 		}
 	}
 	room := exactDiffCost{
-		termRecords: epoch.termRecordCap() - epoch.termRecordN,
+		termRecords: epoch.termRecordCap() - max(epoch.termRecordN, epoch.postingN),
 		tileRecords: epoch.tileRecordCap() - epoch.tileRecordN,
 		terms:       epoch.termEntryCap() - epoch.termEntryN,
 		tiles:       epoch.tileEntryCap() - epoch.tileEntryN,
-		termBytes:   primaryExactOverlayTermBytesCap - epoch.termBytesN,
+		termBytes:   epoch.termBytesCap() - epoch.termBytesN,
 	}
 	if room.termRecords < 0 {
 		room.termRecords = 0
@@ -1428,15 +1430,23 @@ func (w *structuralPostingScratch) take(n int) []exactBucketIndexContribution {
 
 func (w *structuralPostingScratch) recycle(buckets map[storeio.BucketID]*structuralBucketContribution) {
 	for _, b := range buckets {
-		if (w.used+1)*len(b.byIndex) > len(w.free) || len(b.byIndex) == 0 {
+		if !w.put(b.byIndex) {
 			break
 		}
-		for i := range b.byIndex {
-			b.byIndex[i].reset()
-		}
-		w.free[w.used] = b.byIndex
-		w.used++
 	}
+}
+
+// put keeps byIndex for the next take, or reports that it holds enough.
+func (w *structuralPostingScratch) put(byIndex []exactBucketIndexContribution) bool {
+	if (w.used+1)*len(byIndex) > len(w.free) || len(byIndex) == 0 {
+		return false
+	}
+	for i := range byIndex {
+		byIndex[i].reset()
+	}
+	w.free[w.used] = byIndex
+	w.used++
+	return true
 }
 
 func (c *Table) resetStructuralExactLocked() {
@@ -1514,9 +1524,11 @@ type structuralExactSlabs struct {
 	termTable   [1024]atomic.Uint32
 	tileTable   [32]atomic.Uint32
 	termEntries [512]primaryExactTermEntry
+	postings    [512]primaryExactPosting
 	tileEntries [16]primaryExactTileEntry
 	termRecords [512]primaryExactTermRecord
 	tileRecords [16]primaryExactTileRecord
+	towers      [512]atomic.Uint32
 	terms       [primaryExactInitialTermBytes]byte
 }
 
@@ -1537,15 +1549,21 @@ func structuralEpoch(base *primaryExactEpoch, cost exactDiffCost) *primaryExactE
 	if e == nil {
 		slab := new(structuralExactSlabs)
 		e = &primaryExactEpoch{
-			termTable: slab.termTable[:], tileTable: slab.tileTable[:],
-			termEntries: slab.termEntries[:], tileEntries: slab.tileEntries[:],
-			termRecords: exactRecords[primaryExactTermRecord]{first: slab.termRecords[:], limit: len(slab.termRecords)}, tileRecords: exactRecords[primaryExactTileRecord]{first: slab.tileRecords[:], limit: len(slab.tileRecords)},
+			termEntries:  exactChunks[primaryExactTermEntry]{first: slab.termEntries[:], limit: len(slab.termEntries)},
+			postings:     exactChunks[primaryExactPosting]{first: slab.postings[:], limit: len(slab.postings)},
+			tileEntries:  exactChunks[primaryExactTileEntry]{first: slab.tileEntries[:], limit: len(slab.tileEntries)},
+			termRecords:  exactChunks[primaryExactTermRecord]{first: slab.termRecords[:], limit: len(slab.termRecords)},
+			tileRecords:  exactChunks[primaryExactTileRecord]{first: slab.tileRecords[:], limit: len(slab.tileRecords)},
+			towers:       exactChunks[atomic.Uint32]{first: slab.towers[:], limit: len(slab.towers)},
 			initialTerms: slab.terms[:],
 		}
+		e.termTable.init(slab.termTable[:])
+		e.tileTable.init(slab.tileTable[:])
 		e.termBytes.Store(&e.initialTerms)
 		e.hydrated.Store(true)
 	}
 	e.exact, e.live, e.baseGen = base.exact, base.live, base.baseGen
+	e.order = slices.Grow(e.order[:0], len(e.exact))[:len(e.exact)]
 	return e
 }
 
