@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
@@ -282,7 +283,7 @@ func TestAppendCommandCompactZeroAllocsWarm(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	encAllocs := testing.AllocsPerRun(200, func() {
+	encAllocs := alloctest.PerRun(200, func() {
 		var e error
 		dst, _, e = AppendCommandCompact(dst[:0], cmd, &enc)
 		if e != nil {
@@ -293,7 +294,7 @@ func TestAppendCommandCompactZeroAllocsWarm(t *testing.T) {
 		t.Fatalf("AppendCommandCompact allocs/run = %v, want 0", encAllocs)
 	}
 
-	openAllocs := testing.AllocsPerRun(200, func() {
+	openAllocs := alloctest.PerRun(200, func() {
 		if _, e := OpenCommand(dst); e != nil {
 			t.Fatal(e)
 		}
