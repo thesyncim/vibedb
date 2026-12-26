@@ -154,6 +154,9 @@ func (s *session) syncConnMem() error {
 	delta := desired - s.connMemReserved
 	if delta > 0 {
 		if !s.connMemShare.TryReserve(delta) {
+			if s.dropParked() {
+				return s.syncConnMem()
+			}
 			return asPGError(nodemem.ErrConnectionMemory)
 		}
 		s.connMemReserved = desired

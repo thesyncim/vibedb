@@ -20,6 +20,7 @@ type writeRun struct {
 	kind     sqlast.Kind
 	n        int  // how many
 	used     int  // bytes of the messages after the first Bind
+	parsed   bool // each has its own Parse
 	describe bool // the client asked for the description of each portal
 }
 
@@ -123,7 +124,10 @@ func (s *session) runWrites(stmt *prepared, k int) bool {
 // runFusedWrites runs the write that the body of a Bind message is for, and
 // those of the same statement that follow it in rest, if each of them is
 // executed at once. It leaves everything to the caller if ok is false.
-func (s *session) runFusedWrites(body, rest []byte) (run writeRun, ok bool) {
+//
+// parse is the Parse message before that Bind, if any, which has been
+// answered from the unnamed statement; the others then need the same one.
+func (s *session) runFusedWrites(parse, body, rest []byte) (run writeRun, ok bool) {
 	if s.rate != nil || len(s.directPending) != 0 || s.failed ||
 		s.implicitExtended || s.extendedStandalone || s.extendedSessionChange ||
 		s.notifyPending.Load() || s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
@@ -142,9 +146,12 @@ func (s *session) runFusedWrites(body, rest []byte) (run writeRun, ok bool) {
 	if stmt == nil || !stmt.writesDirectly(int(view.paramCount)) || !s.bindWrite(stmt, &view, body, 0) {
 		return run, false
 	}
-	run = writeRun{stmt: stmt, kind: stmt.runtime.Kind(), n: 1, used: tail, describe: describe}
+	run = writeRun{stmt: stmt, kind: stmt.runtime.Kind(), n: 1, used: tail, parsed: len(parse) != 0, describe: describe}
 	for run.n < pipeDMLMaxBatch {
-		next := rest[run.used:]
+		next, again := bytes.CutPrefix(rest[run.used:], parse)
+		if !again {
+			break
+		}
 		if len(next) < 5 || next[0] != msgBind {
 			break
 		}
@@ -161,7 +168,7 @@ func (s *session) runFusedWrites(body, rest []byte) (run writeRun, ok bool) {
 			break
 		}
 		run.n++
-		run.used += 1 + size + tail
+		run.used += len(parse) + 1 + size + tail
 	}
 	s.beginCancelable()
 	defer s.endCancelable()
@@ -219,6 +226,9 @@ func (s *session) replyWrites(run *writeRun, hold bool) error {
 		if w.err != nil {
 			clear(f.dmlErrs[i:run.n])
 			return w.err
+		}
+		if run.parsed {
+			w.out = append(w.out, fusedParseCompleteBytes[:]...)
 		}
 		w.out = append(w.out, fusedBindCompleteBytes[:]...)
 		if run.describe {
@@ -324,6 +334,14 @@ func (s *session) tryFusedWritesInline(data []byte) (consumed int, handled, aliv
 	if len(data) > 0 && data[0] == msgQuery {
 		return s.trySimpleInsertInline(data)
 	}
+	var parse []byte
+	if len(data) > 0 && data[0] == msgParse {
+		parse = data[:s.parseAgain(data)]
+		if len(parse) == 0 {
+			return 0, false, true
+		}
+		data = data[len(parse):]
+	}
 	if len(data) < 5+fusedExecuteSyncLen || data[0] != msgBind {
 		return 0, false, true
 	}
@@ -331,12 +349,12 @@ func (s *session) tryFusedWritesInline(data []byte) (consumed int, handled, aliv
 	if end < 5 || end > len(data) {
 		return 0, false, true
 	}
-	run, ok := s.runFusedWrites(data[5:end], data[end:])
+	run, ok := s.runFusedWrites(parse, data[5:end], data[end:])
 	if !ok {
 		return 0, false, true
 	}
 	s.endImplicitTransaction()
-	return end + run.used, true, s.replyWrites(&run, false) == nil
+	return len(parse) + end + run.used, true, s.replyWrites(&run, false) == nil
 }
 
 // tryFusedWrites runs the writes at the start of what the session has read,
@@ -349,7 +367,7 @@ func (s *session) tryFusedWrites(body []byte) (bool, error) {
 	if err != nil || len(peek) < s.r.pending {
 		return false, nil
 	}
-	run, ok := s.runFusedWrites(body, peek[s.r.pending:])
+	run, ok := s.runFusedWrites(nil, body, peek[s.r.pending:])
 	if !ok {
 		return false, nil
 	}

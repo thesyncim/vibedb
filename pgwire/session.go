@@ -173,7 +173,10 @@ type session struct {
 	// with the named tables and dies with the session.
 	simpleCache map[string]*prepared
 	simpleOrder []string
-	shape       simpleShape
+	// parked are the unnamed statements that the session may take back, the
+	// one parked longest ago first; see unnamed_cache.go.
+	parked []*prepared
+	shape  simpleShape
 	// statementBytes and portalBytes account input retained by the two object
 	// tables. statementBytes includes statement/query names, parameter OIDs,
 	// numbered-parameter metadata, and a conservative parser/AST/lowered-plan

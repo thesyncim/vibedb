@@ -2441,6 +2441,7 @@ func (s *session) deallocateAllStatements(running *prepared) {
 			delete(s.statements, name)
 		}
 	}
+	s.dropParked()
 	s.statementBytes = 0
 	s.statementBindBytes = 0
 	_ = s.syncConnMem()

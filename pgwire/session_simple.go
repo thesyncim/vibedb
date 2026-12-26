@@ -296,12 +296,8 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 
 func (s *session) destroyUnnamed() {
 	changed := false
-	if stmt := s.unnamedStmt; stmt != nil {
-		s.closePortalsOf(stmt)
-		stmt.release()
-		s.unnamedStmt = nil
-		s.statementBytes -= stmt.retainedBytes
-		s.statementBindBytes -= stmt.bindBytes
+	if s.unnamedStmt != nil {
+		s.replaceUnnamed(nil)
 		changed = true
 	}
 	if p := s.unnamedPortal; p != nil {
