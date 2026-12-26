@@ -200,6 +200,44 @@ func TestALPZeroAllocsWarm(t *testing.T) {
 	}
 }
 
+func TestALPFailClosedMalformedALPBody(t *testing.T) {
+	makeFrame := func(subMode, flags, forWidth uint8, count uint32, data []byte) []byte {
+		bodyLen := 15 + len(data)
+		out := make([]byte, afmHdrLen+bodyLen+afmCRCLen)
+		body := out[afmHdrLen : afmHdrLen+bodyLen]
+		body[0] = subMode
+		body[1] = flags
+		binary.LittleEndian.PutUint64(body[2:10], 0)
+		body[10] = forWidth
+		binary.LittleEndian.PutUint32(body[11:15], uint32(len(data)))
+		copy(body[15:], data)
+		writeAFMHdr(out, afmModeALP, 2, 0, count, 0, uint32(bodyLen))
+		return out
+	}
+	cases := []struct {
+		name  string
+		frame []byte
+	}{
+		{"bitpacked_and_rans", makeFrame(afmSubFOR, 0x03, 8, 4, make([]byte, 4))},
+		{"width0_with_data", makeFrame(afmSubFOR, 0x00, 0, 4, make([]byte, 1))},
+		{"width0_bitpacked", makeFrame(afmSubFOR, 0x01, 0, 4, nil)},
+		{"width0_rans", makeFrame(afmSubFOR, 0x02, 0, 4, nil)},
+		{"bitpacked_width65", makeFrame(afmSubFOR, 0x01, 65, 4, make([]byte, 64))},
+		{"bitpacked_truncated", makeFrame(afmSubFOR, 0x01, 16, 4, make([]byte, 7))},
+		{"raw_width9", makeFrame(afmSubFOR, 0x00, 9, 2, make([]byte, 18))},
+		{"raw_wrong_len", makeFrame(afmSubFOR, 0x00, 4, 4, make([]byte, 12))},
+	}
+	for _, tc := range cases {
+		if _, err := OpenALPFrame(tc.frame); err == nil {
+			t.Fatalf("%s: OpenALPFrame accepted malformed AFM1 frame", tc.name)
+		}
+		var af ALPFrame
+		if err := openALPFrameValue(&af, tc.frame); err == nil {
+			t.Fatalf("%s: openALPFrameValue accepted malformed AFM1 frame", tc.name)
+		}
+	}
+}
+
 var alpBenchSink float64
 
 func BenchmarkAFM1VsLZ4AndGzip64K(b *testing.B) {

@@ -92,52 +92,18 @@ func (e *StreamBatchEncoder) EncodeDictIndexedInto(
 	}
 
 	deltaCount := uint32(len(ed.ends) - baseCount)
-	var bitWidth uint8
-	if n > 0 && maxID > 0 {
-		bitWidth = uint8(bits.Len32(maxID))
-	}
-
-	start := len(dst)
-	var hdr [streamDictHeaderBytes]byte
-	copy(hdr[:4], streamDictMagic)
-	binary.LittleEndian.PutUint16(hdr[4:6], streamDictVersion)
-	hdr[6] = bitWidth
-	hdr[7] = 0
-	binary.LittleEndian.PutUint64(hdr[8:16], ed.generation)
-	binary.LittleEndian.PutUint32(hdr[16:20], deltaCount)
-	binary.LittleEndian.PutUint32(hdr[20:24], uint32(n))
-	dst = append(dst, hdr[:]...)
-
-	var varBuf [binary.MaxVarintLen64]byte
-	for i := baseCount; i < len(ed.ends); i++ {
-		s := uint32(0)
-		if i > 0 {
-			s = ed.ends[i-1]
-		}
-		entry := ed.data[s:ed.ends[i]]
-		vn := binary.PutUvarint(varBuf[:], uint64(len(entry)))
-		dst = append(dst, varBuf[:vn]...)
-		dst = append(dst, entry...)
-	}
-
-	dst = appendBitPackedU32(dst, ids, bitWidth)
-	crc := storeio.PageChecksum(dst[start:])
-	var crcBuf [streamDictCRCBytes]byte
-	binary.LittleEndian.PutUint32(crcBuf[:], crc)
-	dst = append(dst, crcBuf[:]...)
+	dst = appendCSD1Frame(dst, ed.generation, baseCount, ed.data, ed.ends, ids, maxID)
 	ed.generation++
 	return dst, codeToID, ids, deltaCount, nil
 }
 
-// appendCSW1Fast wraps an already-written VS/ALP1 inner body with CSW1 header + CRC32C.
+// appendCSW1Wrap wraps an already-written VS/ALP1 inner body with CSW1 header + CRC32C.
 func appendCSW1Wrap(dst []byte, kind uint8, rows int, start int) []byte {
-	bodyLen := len(dst) - start - structuralWireHeaderBytes
 	copy(dst[start:start+4], structuralWireMagic)
 	binary.LittleEndian.PutUint16(dst[start+4:start+6], structuralWireVersion)
 	dst[start+6] = kind
 	dst[start+7] = 0
 	binary.LittleEndian.PutUint32(dst[start+8:start+12], uint32(rows))
-	_ = bodyLen
 	crc := storeio.PageChecksum(dst[start:])
 	var crcBuf [streamDictCRCBytes]byte
 	binary.LittleEndian.PutUint32(crcBuf[:], crc)
@@ -507,47 +473,13 @@ func tryAppendTimestampUTCCSW1Fast(dst []byte, rows [][]byte, fs *csb2FastScratc
 	dst = binary.LittleEndian.AppendUint64(dst, uint64(minV))
 	dst = binary.LittleEndian.AppendUint64(dst, spanUnits)
 	if width > 0 {
+		base := uint64(minV)
+		for i, v := range vals {
+			vals[i] = (v - base) / scale
+		}
 		pStart := len(dst)
 		dst = dst[:pStart+packedBytes]
-		out := dst[pStart:]
-		clear(out)
-		switch width {
-		case 8:
-			for i, v := range vals {
-				out[i] = byte((v - uint64(minV)) / scale)
-			}
-		case 16:
-			for i, v := range vals {
-				binary.LittleEndian.PutUint16(out[i*2:], uint16((v-uint64(minV))/scale))
-			}
-		default:
-			var bitOff uint64
-			for _, v := range vals {
-				d := (v - uint64(minV)) / scale
-				byteOff := int(bitOff >> 3)
-				shift := uint(bitOff & 7)
-				if byteOff+8 <= len(out) {
-					cur := binary.LittleEndian.Uint64(out[byteOff:])
-					binary.LittleEndian.PutUint64(out[byteOff:], cur|(d<<shift))
-					if shift+uint(width) > 64 {
-						out[byteOff+8] |= byte(d >> (64 - shift))
-					}
-				} else {
-					shifted := d
-					bShift := shift
-					for k := byteOff; k < len(out); k++ {
-						out[k] |= byte(shifted << bShift)
-						if k == byteOff {
-							shifted >>= (8 - bShift)
-							bShift = 0
-						} else {
-							shifted >>= 8
-						}
-					}
-				}
-				bitOff += uint64(width)
-			}
-		}
+		bitpackEncodeU64Unchecked(dst[pStart:], vals, width)
 	}
 	return appendCSW1Wrap(dst, byte(storeio.StructuralTimestamp), n, start), true
 }
@@ -909,7 +841,7 @@ func DecodeTextLZ4Into(dstBytes []byte, dstRows [][]byte, lz4Buf, payload []byte
 			}
 			s := len(dstBytes)
 			dstBytes = append(dstBytes, raw[pos:pos+int(slen)]...)
-			dstRows[i] = dstBytes[s:]
+			dstRows[i] = dstBytes[s:len(dstBytes):len(dstBytes)]
 			pos += int(slen)
 		}
 	} else {
@@ -961,7 +893,7 @@ func DecodeTextLZ4Into(dstBytes []byte, dstRows [][]byte, lz4Buf, payload []byte
 			copy(dstBytes[s+int(lcp):], raw[pos:pos+int(sufLen)])
 			pos += int(sufLen)
 			prevStart, prevEnd = s, s+rowLen
-			dstRows[i] = dstBytes[prevStart:prevEnd]
+			dstRows[i] = dstBytes[prevStart:prevEnd:prevEnd]
 		}
 	}
 
