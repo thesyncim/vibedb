@@ -1,9 +1,6 @@
 package exprjit
 
-import (
-	"encoding/binary"
-	"fmt"
-)
+import "fmt"
 
 // ARM64 packed byte/halfword NEON encodings (strictly V0..V7).
 func (a *a64Asm) dup16B(vd, rn uint32) {
@@ -11,10 +8,6 @@ func (a *a64Asm) dup16B(vd, rn uint32) {
 }
 func (a *a64Asm) dup8H(vd, rn uint32) {
 	a.emit(0x4E020C00 | ((rn & 31) << 5) | (vd & 31))
-}
-func (a *a64Asm) ldrQOff(vd, rn, byteOff uint32) {
-	imm12 := (byteOff >> 4) & 0xFFF
-	a.emit(0x3DC00000 | (imm12 << 10) | ((rn & 31) << 5) | (vd & 31))
 }
 func (a *a64Asm) neonAdd16B(vd, vn, vm uint32) {
 	a.emit(0x4E208400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
@@ -118,7 +111,7 @@ func EmitARM64Packed(pl packedPlan) ([]uint32, []byte, error) {
 			a.strOff(rCnt, a64Args, offPOutCnt)
 			a.patchCBZ(earlyRet, a64Count, a.pos())
 			a.emit(a64RET)
-			return finalizeARM64Packed(a.words)
+			return a.finalize(VerifyARM64PackedCode, "packed")
 		}
 
 		// Broadcast predicate constants into V1 (lo/eq) and V2 (span).
@@ -278,57 +271,7 @@ func EmitARM64Packed(pl packedPlan) ([]uint32, []byte, error) {
 	}
 	a.patchCBZ(earlyRet, a64Count, a.pos())
 	a.emit(a64RET)
-	return finalizeARM64Packed(a.words)
-}
-
-func emitARM64PackedScalar(pl packedPlan) ([]uint32, []byte, error) {
-	var a a64Asm
-	const (
-		rCnt  uint32 = 6
-		rSum  uint32 = 7
-		rData uint32 = 8
-		rIdx  uint32 = 9
-		rBase uint32 = 10
-	)
-	a.ldrOff(a64Count, a64Args, offPRowCnt)
-	earlyRet := a.pos()
-	a.cbz(a64Count, 0)
-	a.ldrOff(rData, a64Args, offPData)
-	a.ldrOff(rCnt, a64Args, offPOutCnt)
-	a.ldrOff(rSum, a64Args, offPOutSum)
-	if pl.sink == SinkFilterIndices {
-		a.ldrOff(rIdx, a64Args, offPOutIdx)
-		a.ldrOff(rBase, a64Args, offPRowBase)
-	}
-	a.movZ(a64Row, 0, 0)
-	loopHead := a.pos()
-	if pl.width == 8 {
-		a.ldrBIdx(a64TmpA, rData, a64Row)
-	} else {
-		a.ldrHIdx(a64TmpA, rData, a64Row)
-	}
-	skipRow := emitARM64PackedPred(&a, pl, a64TmpA)
-	if pl.sink == SinkFilterIndices {
-		a.add(a64TmpB, rBase, a64Row)
-		a.strWIdx4(a64TmpB, rIdx, rCnt)
-	}
-	a.addImm(rCnt, rCnt, 1)
-	if pl.sink == SinkSumI64 {
-		a.add(rSum, rSum, a64TmpA)
-	}
-	if skipRow >= 0 {
-		a.patchCBZ(skipRow, a64TmpB, a.pos())
-	}
-	a.addImm(a64Row, a64Row, 1)
-	a.cmp(a64Row, a64Count)
-	a.bCond(a64CondLT, loopHead-a.pos())
-	a.strOff(rCnt, a64Args, offPOutCnt)
-	if pl.sink == SinkSumI64 {
-		a.strOff(rSum, a64Args, offPOutSum)
-	}
-	a.patchCBZ(earlyRet, a64Count, a.pos())
-	a.emit(a64RET)
-	return finalizeARM64Packed(a.words)
+	return a.finalize(VerifyARM64PackedCode, "packed")
 }
 
 func emitARM64PackedPred(a *a64Asm, pl packedPlan, rCode uint32) int {
@@ -367,17 +310,6 @@ func emitARM64PackedPred(a *a64Asm, pl packedPlan, rCode uint32) int {
 	skip := a.pos()
 	a.cbz(a64TmpB, 0)
 	return skip
-}
-
-func finalizeARM64Packed(words []uint32) ([]uint32, []byte, error) {
-	if err := VerifyARM64PackedCode(words); err != nil {
-		return nil, nil, err
-	}
-	raw := make([]byte, len(words)*4)
-	for i, w := range words {
-		binary.LittleEndian.PutUint32(raw[i*4:], w)
-	}
-	return words, raw, nil
 }
 
 // VerifyARM64PackedCode enforces strict register, SIMD V0..V7, read-only DataPtr,
@@ -495,6 +427,14 @@ func VerifyARM64PackedCode(words []uint32) error {
 				backBranches++
 				if backBranches > 3 || (w&15) != a64CondLT {
 					return fmt.Errorf("%w: pc=%d packed unguarded/excessive back branch", ErrVerifyRejected, pc)
+				}
+				isScalarLoop := pc >= 2 && words[pc-2] == 0x91000421 && words[pc-1] == 0xEB02003F
+				isInnerU8 := pc >= 3 && words[pc-3] == (0x91000000|(64<<10)|(1<<5)|1) && words[pc-2] == (0x91000000|(63<<10)|(1<<5)|3) && words[pc-1] == 0xEB0B007F
+				isInnerU16 := pc >= 3 && words[pc-3] == (0x91000000|(32<<10)|(1<<5)|1) && words[pc-2] == (0x91000000|(31<<10)|(1<<5)|3) && words[pc-1] == 0xEB0B007F
+				isOuterU8 := pc >= 2 && words[pc-2] == (0x91000000|(63<<10)|(1<<5)|3) && words[pc-1] == 0xEB02007F
+				isOuterU16 := pc >= 2 && words[pc-2] == (0x91000000|(31<<10)|(1<<5)|3) && words[pc-1] == 0xEB02007F
+				if !isScalarLoop && !isInnerU8 && !isInnerU16 && !isOuterU8 && !isOuterU16 {
+					return fmt.Errorf("%w: pc=%d packed unguarded backward branch", ErrVerifyRejected, pc)
 				}
 			}
 		case (w&0xFF000000) == 0xB4000000 || (w&0xFF000000) == 0xB5000000: // CBZ/CBNZ forward

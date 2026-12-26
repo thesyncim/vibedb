@@ -1,9 +1,6 @@
 package exprjit
 
-import (
-	"encoding/binary"
-	"fmt"
-)
+import "fmt"
 
 const (
 	splitMix64C1 int64 = -4658895280553007687 // 0xbf58476d1ce4e5b9
@@ -43,16 +40,7 @@ func eligibleARM64HashFast(vp *VerifiedProgram) bool {
 }
 
 func emitARM64SplitMix64(a *a64Asm, dst, src, tmpA, tmpB uint32) {
-	a.lsrImm(tmpA, src, 30)
-	a.eor(dst, src, tmpA)
-	a.loadImm64(tmpB, splitMix64C1)
-	a.mul(dst, dst, tmpB)
-	a.lsrImm(tmpA, dst, 27)
-	a.eor(dst, dst, tmpA)
-	a.loadImm64(tmpB, splitMix64C2)
-	a.mul(dst, dst, tmpB)
-	a.lsrImm(tmpA, dst, 31)
-	a.eor(dst, dst, tmpA)
+	a.emitSplitMix64Regs(dst, src, tmpA, tmpB, -1, -1)
 }
 
 func emitARM64HashProbe(a *a64Asm, rKey, rVal, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt uint32) int {
@@ -100,8 +88,8 @@ func emitARM64HashProbe(a *a64Asm, rKey, rVal, rCap, rMask, rKeys, rSums, rCnts,
 	a.addImm(rOutCnt, rOutCnt, 1)
 
 	done := a.pos()
-	a.patch(jmpDone1, 0x14000000|(uint32(done-jmpDone1)&0x03FFFFFF))
-	a.patch(jmpDone2, 0x14000000|(uint32(done-jmpDone2)&0x03FFFFFF))
+	a.patchB(jmpDone1, done)
+	a.patchB(jmpDone2, done)
 	return done
 }
 
@@ -189,8 +177,8 @@ func emitARM64HashFast(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	a.addImm(rOutCnt, rOutCnt, 1)
 
 	done := a.pos()
-	a.patch(jmpDone1, 0x14000000|(uint32(done-jmpDone1)&0x03FFFFFF))
-	a.patch(jmpDone2, 0x14000000|(uint32(done-jmpDone2)&0x03FFFFFF))
+	a.patchB(jmpDone1, done)
+	a.patchB(jmpDone2, done)
 
 	a.addImm(a64Row, a64Row, 1)
 	a.cmp(a64Row, a64Count)
@@ -199,7 +187,7 @@ func emitARM64HashFast(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	a.strOff(rOutCnt, a64Args, offOutCount)
 	a.patchCBZ(earlyRet, a64Count, a.pos())
 	a.emit(a64RET)
-	return finalizeARM64Hash(a.words)
+	return a.finalize(VerifyARM64HashCode, "hash-fast")
 }
 
 func emitARM64HashGeneral(vp *VerifiedProgram) ([]uint32, []byte, error) {
@@ -371,8 +359,8 @@ func emitARM64HashGeneral(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.patchBCond(diffN, a64CondNE, a.pos())
 			a.movZ(a64TmpA, 1, 0)
 			doneDF := a.pos()
-			a.patch(doneDF1, 0x14000000|(uint32(doneDF-doneDF1)&0x03FFFFFF))
-			a.patch(doneDF2, 0x14000000|(uint32(doneDF-doneDF2)&0x03FFFFFF))
+			a.patchB(doneDF1, doneDF)
+			a.patchB(doneDF2, doneDF)
 			storeNode(i, a64TmpA)
 			a.movZ(a64TmpA, 0, 0)
 			a.setNull(i, a64TmpA)
@@ -520,7 +508,7 @@ func emitARM64HashGeneral(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.ldrOff(a64TmpB, a64Args, bitsOff)
 			a.cmp(a64TmpA, a64TmpB)
 			oob := a.pos()
-			a.bCond(2, 0) // HS (unsigned >=)
+			a.bCond(a64CondHS, 0)
 			a.lsrImm(a64TmpB, a64TmpA, 6)
 			a.ldrOff(a64TmpC, a64Args, ptrOff)
 			a.ldrIdx8(a64TmpB, a64TmpC, a64TmpB)
@@ -529,9 +517,9 @@ func emitARM64HashGeneral(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.and(a64TmpA, a64TmpB, a64TmpC)
 			doneBL := a.pos()
 			a.b(0)
-			a.patchBCond(oob, 2, a.pos())
+			a.patchBCond(oob, a64CondHS, a.pos())
 			a.movZ(a64TmpA, 0, 0)
-			a.patch(doneBL, 0x14000000|(uint32(a.pos()-doneBL)&0x03FFFFFF))
+			a.patchB(doneBL, a.pos())
 			storeNode(i, a64TmpA)
 			a.getNull(a64TmpA, int(n.A))
 			a.setNull(i, a64TmpA)
@@ -594,18 +582,7 @@ func emitARM64HashGeneral(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	a.patchCBZ(earlyRet, a64Count, a.pos())
 	a.emit(a64RET)
 
-	return finalizeARM64Hash(a.words)
-}
-
-func finalizeARM64Hash(words []uint32) ([]uint32, []byte, error) {
-	if err := VerifyARM64HashCode(words); err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", err, len(words))
-	}
-	raw := make([]byte, len(words)*4)
-	for i, w := range words {
-		binary.LittleEndian.PutUint32(raw[i*4:], w)
-	}
-	return words, raw, nil
+	return a.finalize(VerifyARM64HashCode, "hash")
 }
 
 // VerifyARM64HashCode validates an emitted ARM64 SinkHashGroupSum stream.
