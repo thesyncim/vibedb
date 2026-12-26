@@ -201,8 +201,8 @@ func TestSpillManagerNamedRunOwnership(t *testing.T) {
 		}
 		runs = append(runs, run)
 	}
-	if len(m.files) == 0 || m.live != maxSpillFanIn+1 {
-		t.Fatal(len(m.files), m.live)
+	if m.files == nil || m.files.Len() == 0 || m.live != maxSpillFanIn+1 {
+		t.Fatal(m.files, m.live)
 	}
 	if err := m.remove(runs[0]); err != nil || m.live != maxSpillFanIn {
 		t.Fatal(err, m.live)

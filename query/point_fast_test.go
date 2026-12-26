@@ -78,6 +78,7 @@ func TestDirectPointRawParityAndZeroAllocs(t *testing.T) {
 	runPair("SELECT id, score FROM scores WHERE id=?", []byte(`{"id":-9223372036854775808,"score":9223372036854775807}`), []any{int64(math.MinInt64)}, true, true)
 	runPair("SELECT score FROM scores WHERE id=?", []byte(`{"id":"item-9","score":123}`), []any{"item-9"}, true, true)
 	runPair("SELECT score FROM scores WHERE id=?", []byte(`{"id":true,"score":5}`), []any{true}, true, true)
+	runPair("SELECT score FROM scores WHERE id=?", []byte(`{"id":7,"huge":1e400,"frac":-0.25e+3,"score":42}`), []any{int64(7)}, true, true)
 
 	// Fallback cases (must safely return handled=false).
 	runPair("SELECT score FROM scores WHERE id=?", []byte(`{"id":7,"score":42}`), []any{int64(8)}, true, false)            // mismatch

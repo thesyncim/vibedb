@@ -738,7 +738,11 @@ func (sc *HyperDPhypScratch) emitCsgWithBucket(s1 uint64, b1 hyperDPBucket) {
 			sc.truncated = true
 			return
 		}
-		if slot2, ok := sc.lookup(s2); ok && sc.hasConnectingEdge(s1, s2) {
+		if sc.useDir {
+			if b2 := sc.direct[s2]; b2.gen == sc.gen && sc.hasConnectingEdge(s1, s2) {
+				sc.emitCsgCmpWithBuckets(s1, b1, s2, b2)
+			}
+		} else if slot2, ok := sc.lookup(s2); ok && sc.hasConnectingEdge(s1, s2) {
 			sc.emitCsgCmpWithBuckets(s1, b1, s2, sc.bucketAt(slot2))
 		}
 		nextX := x | (n & ((s2 << 1) - 1))
@@ -761,7 +765,14 @@ func (sc *HyperDPhypScratch) enumerateCmpRecWithBucket(s1 uint64, b1 hyperDPBuck
 			break
 		}
 		c2 := s2 | sub
-		if slot2, ok := sc.lookup(c2); ok && sc.hasConnectingEdge(s1, c2) {
+		if sc.useDir {
+			if b2 := sc.direct[c2]; b2.gen == sc.gen && sc.hasConnectingEdge(s1, c2) {
+				sc.emitCsgCmpWithBuckets(s1, b1, c2, b2)
+				if sc.truncated {
+					return
+				}
+			}
+		} else if slot2, ok := sc.lookup(c2); ok && sc.hasConnectingEdge(s1, c2) {
 			sc.emitCsgCmpWithBuckets(s1, b1, c2, sc.bucketAt(slot2))
 			if sc.truncated {
 				return
@@ -981,6 +992,40 @@ func (sc *HyperDPhypScratch) emitCsgCmpWithBuckets(s1 uint64, b1 hyperDPBucket, 
 	unionMask := s1 | s2
 
 	// Only allocate a plan node if this split improves the DP entry.
+	if sc.useDir {
+		b := &sc.direct[unionMask]
+		if b.gen == sc.gen && b.cost <= totalCost {
+			return
+		}
+		nodeIdx := int32(len(sc.nodes))
+		sc.nodes = append(sc.nodes, HyperPlanNode{
+			Mask:           unionMask,
+			Strategy:       HyperStrategyBinaryHashJoin,
+			Topology:       HyperTopoGeneral,
+			Left:           leftIdx,
+			Right:          rightIdx,
+			EdgeIdx:        repEdge,
+			RelIdx:         -1,
+			Rows:           estRows,
+			SafeUpperBound: upper,
+			Cost:           opCost,
+			SubtreeCost:    totalCost,
+		})
+		if b.gen != sc.gen {
+			sc.used++
+			sc.subsetsEval++
+		}
+		*b = hyperDPBucket{
+			mask:    unionMask,
+			gen:     sc.gen,
+			planIdx: nodeIdx,
+			cost:    totalCost,
+			rows:    estRows,
+			upper:   upper,
+			width:   b1.width + b2.width,
+		}
+		return
+	}
 	if existing, ok := sc.lookup(unionMask); ok && sc.bucketAt(existing).cost <= totalCost {
 		return
 	}

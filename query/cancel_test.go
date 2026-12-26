@@ -514,8 +514,8 @@ func TestCanceledSpillMergeStillRemovesEveryRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 0 {
-		t.Fatalf("cleanup retained %d tracked spill files", len(files))
+	if files != nil && files.Len() != 0 {
+		t.Fatalf("cleanup retained %d tracked spill files", files.Len())
 	}
 	entries, err := os.ReadDir(directory)
 	if err != nil {
@@ -563,8 +563,8 @@ func TestCancellationDuringActiveSpillWriteRemovesPartialOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 0 {
-		t.Fatalf("cleanup retained %d tracked spill files", len(files))
+	if files != nil && files.Len() != 0 {
+		t.Fatalf("cleanup retained %d tracked spill files", files.Len())
 	}
 	entries, err := os.ReadDir(directory)
 	if err != nil {

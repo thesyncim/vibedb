@@ -2,7 +2,6 @@ package query
 
 import (
 	"math"
-	"strconv"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -174,12 +173,23 @@ func (s *Statement) FillDirectPointValues(
 				} else {
 					used += 20
 				}
-			default:
+			case durable.PointFieldBool, durable.PointFieldNull, durable.PointFieldMissing:
 				used += int64(len(nullBytes))
+			default:
+				return Cursor{}, false, nil
 			}
 		}
 		if used > resultBytes {
 			return Cursor{}, false, nil
+		}
+	} else {
+		for i := 0; i < nCols; i++ {
+			switch vals[i].Kind {
+			case durable.PointFieldInt64, durable.PointFieldString, durable.PointFieldBool,
+				durable.PointFieldNull, durable.PointFieldMissing:
+			default:
+				return Cursor{}, false, nil
+			}
 		}
 	}
 
@@ -648,21 +658,54 @@ func skipJSONValue(b []byte, i int) (int, bool) {
 		}
 		return 0, false
 	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		j := i + 1
-		for j < len(b) {
-			c := b[j]
-			if (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' {
-				j++
-				continue
-			}
-			break
-		}
-		// Ensure skipped number is syntactically valid.
-		if _, err := strconv.ParseFloat(byteview.String(b[i:j]), 64); err != nil {
-			return 0, false
-		}
-		return j, true
+		return scanJSONNumberEnd(b, i)
 	default:
 		return 0, false
 	}
+}
+
+// scanJSONNumberEnd validates an RFC 8259 JSON number starting at b[i] without
+// float64 range limits or strconv overhead.
+func scanJSONNumberEnd(b []byte, i int) (int, bool) {
+	j := i
+	if b[j] == '-' {
+		j++
+		if j >= len(b) {
+			return 0, false
+		}
+	}
+	if b[j] == '0' {
+		j++
+	} else if b[j] >= '1' && b[j] <= '9' {
+		j++
+		for j < len(b) && b[j] >= '0' && b[j] <= '9' {
+			j++
+		}
+	} else {
+		return 0, false
+	}
+	if j < len(b) && b[j] == '.' {
+		j++
+		if j >= len(b) || b[j] < '0' || b[j] > '9' {
+			return 0, false
+		}
+		j++
+		for j < len(b) && b[j] >= '0' && b[j] <= '9' {
+			j++
+		}
+	}
+	if j < len(b) && (b[j] == 'e' || b[j] == 'E') {
+		j++
+		if j < len(b) && (b[j] == '+' || b[j] == '-') {
+			j++
+		}
+		if j >= len(b) || b[j] < '0' || b[j] > '9' {
+			return 0, false
+		}
+		j++
+		for j < len(b) && b[j] >= '0' && b[j] <= '9' {
+			j++
+		}
+	}
+	return j, true
 }

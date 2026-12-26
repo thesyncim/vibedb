@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
@@ -174,7 +175,7 @@ type OOCSpillStore struct {
 
 	mu     sync.Mutex
 	closed bool
-	files  map[string]*os.File
+	files  *bytemap.Table[*os.File]
 }
 
 // NewOOCSpillStore creates a spill store inside dir (or os.TempDir() if empty).
@@ -191,7 +192,7 @@ func NewOOCSpillStore(dir string, budget *OOCMemoryBudget) (*OOCSpillStore, erro
 	return &OOCSpillStore{
 		dir:    dir,
 		budget: budget,
-		files:  make(map[string]*os.File),
+		files:  bytemap.NewTable[*os.File](8),
 	}, nil
 }
 
@@ -204,7 +205,10 @@ func (s *OOCSpillStore) Budget() *OOCMemoryBudget { return s.budget }
 // Stats returns a snapshot of spill telemetry.
 func (s *OOCSpillStore) Stats() OOCSpillStats {
 	s.mu.Lock()
-	active := len(s.files)
+	active := 0
+	if s.files != nil {
+		active = s.files.Len()
+	}
 	s.mu.Unlock()
 	return OOCSpillStats{
 		RawBytes:      s.rawBytes.Load(),
@@ -246,7 +250,7 @@ func (s *OOCSpillStore) CreateFile() (*OOCSpillFile, error) {
 		return nil, err
 	}
 	path := f.Name()
-	s.files[path] = f
+	s.files.PutString(path, f)
 	s.filesCreated.Add(1)
 	return &OOCSpillFile{
 		store: s,
@@ -412,8 +416,7 @@ func (f *OOCSpillFile) Remove() error {
 	f.mu.Unlock()
 
 	f.store.mu.Lock()
-	_, tracked := f.store.files[f.path]
-	delete(f.store.files, f.path)
+	_, tracked := f.store.files.DeleteString(f.path)
 	f.store.mu.Unlock()
 
 	var firstErr error
@@ -442,14 +445,15 @@ func (s *OOCSpillStore) Close() error {
 	toClose := make([]struct {
 		path string
 		f    *os.File
-	}, 0, len(s.files))
-	for p, f := range s.files {
+	}, 0, s.files.Len())
+	s.files.Iterate(func(key []byte, f *os.File) bool {
 		toClose = append(toClose, struct {
 			path string
 			f    *os.File
-		}{p, f})
-	}
-	clear(s.files)
+		}{string(key), f})
+		return true
+	})
+	s.files.Reset()
 	s.mu.Unlock()
 
 	var firstErr error
