@@ -17,23 +17,115 @@ import (
 const (
 	directWriteMaxBatch = 64
 
-	// On fsync/fdatasync (~22-80µs barriers), spin briefly with a zero-sleep
-	// adaptive quiet-gap so active concurrent connections coalesce into one
-	// PrepareBatch + pwrite + fsync without stalling idle or sparse waves.
-	// Uncontended single-client callers never enter this wait (lastBatchSize==0).
-	directWriteHoldFastSync     = 200 * time.Microsecond
-	directWriteWaitFastSync     = 150 * time.Microsecond
-	directWriteQuietGapFastSync = 35 * time.Microsecond
+	// Cold-start coalescing defaults before the first observed ack.Wait() sample,
+	// aligned with store/durable's sync-duration EWMA controller so the driver
+	// combiner never stacks oversized fixed waits on top of store/durable.
+	// Uncontended single-client callers bypass this completely (leaderState==0).
+	directWriteHoldFastSyncDefault     = 40 * time.Microsecond
+	directWriteWaitFastSyncDefault     = 25 * time.Microsecond
+	directWriteQuietGapFastSyncDefault = 8 * time.Microsecond
 
-	// On F_FULLFSYNC (~3-5ms barriers), sleep in 20µs slices with an adaptive
-	// quiet gap so every returning peer joins a single device barrier even
-	// under scheduler jitter without stalling smaller steady-state waves or
-	// idle tails. When peak peers arrive early, awaitDirectWriteWave returns
-	// immediately.
-	directWriteHoldFull     = 2000 * time.Microsecond
-	directWriteWaitFull     = 2000 * time.Microsecond
-	directWriteQuietGapFull = 750 * time.Microsecond
+	directWriteHoldFullDefault     = 500 * time.Microsecond
+	directWriteWaitFullDefault     = 450 * time.Microsecond
+	directWriteQuietGapFullDefault = 180 * time.Microsecond
 )
+
+// directSyncEWMA tracks an integer EWMA (alpha = 1/8) of observed ack.Wait()
+// barrier durations per WAL sync mode so coalescing windows adapt smoothly to
+// actual device fsync/F_FULLFSYNC latency without double-waiting.
+type directSyncEWMA struct {
+	mode  atomic.Int32
+	nanos atomic.Int64
+}
+
+func (e *directSyncEWMA) record(d time.Duration) {
+	sample := d.Nanoseconds()
+	if sample <= 0 {
+		return
+	}
+	mode := int32(pageio.EffectiveWALSyncMethod())
+	if e.mode.Load() != mode {
+		e.mode.Store(mode)
+		e.nanos.Store(sample)
+		return
+	}
+	for {
+		prev := e.nanos.Load()
+		var next int64
+		if prev <= 0 {
+			next = sample
+		} else {
+			next = prev - (prev >> 3) + (sample >> 3)
+			if next <= 0 {
+				next = sample
+			}
+		}
+		if e.nanos.CompareAndSwap(prev, next) {
+			return
+		}
+	}
+}
+
+func (e *directSyncEWMA) load() int64 {
+	if e == nil || e.mode.Load() != int32(pageio.EffectiveWALSyncMethod()) {
+		return 0
+	}
+	return e.nanos.Load()
+}
+
+func clampDurationNanos(v, lo, hi int64) time.Duration {
+	if v < lo {
+		return time.Duration(lo)
+	}
+	if v > hi {
+		return time.Duration(hi)
+	}
+	return time.Duration(v)
+}
+
+func adaptiveDirectWriteWindow(ewmaNanos int64, fullSync, overlapped bool) (maxWait, quietGap time.Duration) {
+	if fullSync {
+		if ewmaNanos <= 0 {
+			return directWriteWaitFullDefault, directWriteQuietGapFullDefault
+		}
+		maxWait = clampDurationNanos(ewmaNanos/3, int64(250*time.Microsecond), int64(2000*time.Microsecond))
+		quietGap = clampDurationNanos(ewmaNanos/10, int64(100*time.Microsecond), int64(750*time.Microsecond))
+		return maxWait, quietGap
+	}
+	if ewmaNanos <= 0 {
+		maxWait = directWriteWaitFastSyncDefault
+		quietGap = directWriteQuietGapFastSyncDefault
+	} else {
+		maxWait = clampDurationNanos(ewmaNanos, int64(15*time.Microsecond), int64(90*time.Microsecond))
+		quietGap = clampDurationNanos(ewmaNanos*3/10, int64(6*time.Microsecond), int64(20*time.Microsecond))
+	}
+	// When a prior fast-sync wave is already in ack.Wait(), narrow the spin cap
+	// gently so wave N+1 tracks wave N's barrier without crushing quietGap
+	// below Go's goroutine-wakeup jitter (~5µs) and fragmenting waves.
+	if overlapped {
+		if ewmaNanos > 0 {
+			maxWait = clampDurationNanos(ewmaNanos*4/5, int64(15*time.Microsecond), int64(60*time.Microsecond))
+			quietGap = clampDurationNanos(ewmaNanos/4, int64(5*time.Microsecond), int64(15*time.Microsecond))
+		} else {
+			maxWait = 20 * time.Microsecond
+			quietGap = 6 * time.Microsecond
+		}
+	}
+	return maxWait, quietGap
+}
+
+func adaptiveDirectWriteHold(ewmaNanos int64, fullSync bool) time.Duration {
+	if fullSync {
+		if ewmaNanos <= 0 {
+			return directWriteHoldFullDefault
+		}
+		return clampDurationNanos(ewmaNanos/3, int64(300*time.Microsecond), int64(2000*time.Microsecond))
+	}
+	if ewmaNanos <= 0 {
+		return directWriteHoldFastSyncDefault
+	}
+	return clampDurationNanos(ewmaNanos*3/2, int64(25*time.Microsecond), int64(150*time.Microsecond))
+}
 
 type directWriteKind uint8
 
@@ -134,6 +226,8 @@ type directWriteCombiner struct {
 	queueLen      atomic.Int32
 	lastBatchSize atomic.Int32
 	peakBatch     atomic.Int32
+	inFlight      atomic.Int32 // waves currently awaiting a pending ack.Wait()
+	syncEWMA      directSyncEWMA
 	smallStreak   int32
 	mu            sync.Mutex
 	running       bool
@@ -174,13 +268,14 @@ func (dc *directWriteCombiner) shouldQueue(t *table) bool {
 	return true
 }
 
-func awaitDirectWriteWave(queueLen *atomic.Int32, target int) {
+func awaitDirectWriteWave(queueLen *atomic.Int32, target int, ewmaNanos int64, fullSync, overlapped bool) {
 	if target <= 0 || int(queueLen.Load()) >= target {
 		return
 	}
-	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
+	maxWait, quietGap := adaptiveDirectWriteWindow(ewmaNanos, fullSync, overlapped)
+	if fullSync {
 		now := time.Now()
-		deadline := now.Add(directWriteWaitFull)
+		deadline := now.Add(maxWait)
 		lastGrow := now
 		lastLen := queueLen.Load()
 		for spin := 0; ; spin++ {
@@ -188,18 +283,27 @@ func awaitDirectWriteWave(queueLen *atomic.Int32, target int) {
 			if int(cur) >= target {
 				return
 			}
-			now = time.Now()
-			remaining := deadline.Sub(now)
+			if cur > lastLen {
+				lastLen = cur
+				lastGrow = time.Now()
+			} else if spin < 32 && spin&7 != 7 {
+				runtime.Gosched()
+				continue
+			} else {
+				now = time.Now()
+				if !now.Before(deadline) || now.Sub(lastGrow) >= quietGap {
+					return
+				}
+			}
+			if spin < 32 {
+				runtime.Gosched()
+				continue
+			}
+			remaining := deadline.Sub(time.Now())
 			if remaining <= 0 {
 				return
 			}
-			if cur > lastLen {
-				lastLen = cur
-				lastGrow = now
-			} else if now.Sub(lastGrow) >= directWriteQuietGapFull {
-				return
-			}
-			if spin < 32 || remaining <= 20*time.Microsecond {
+			if remaining <= 20*time.Microsecond {
 				runtime.Gosched()
 			} else {
 				time.Sleep(20 * time.Microsecond)
@@ -207,30 +311,39 @@ func awaitDirectWriteWave(queueLen *atomic.Int32, target int) {
 		}
 	}
 	// Exit immediately once peak peer count (target) has arrived (zero dead
-	// spin after the last peer), while resetting lastGrow on every arrival so
-	// late peers within quietGap still coalesce into the same fsync.
+	// spin after the last peer), batching atomic polls to avoid per-iteration
+	// monotonic clock calls.
 	multiCore := cores.Count() > 1
 	now := time.Now()
-	deadline := now.Add(directWriteWaitFastSync)
+	deadline := now.Add(maxWait)
 	lastGrow := now
 	lastLen := queueLen.Load()
+	const pollBatch = 16
 	for {
-		cur := queueLen.Load()
-		if int(cur) >= target {
-			return
+		grew := false
+		for range pollBatch {
+			cur := queueLen.Load()
+			if int(cur) >= target {
+				return
+			}
+			if cur > lastLen {
+				lastLen = cur
+				grew = true
+				break
+			}
+			if !multiCore {
+				runtime.Gosched()
+				break
+			}
 		}
 		now = time.Now()
 		if !now.Before(deadline) {
 			return
 		}
-		if cur > lastLen {
-			lastLen = cur
+		if grew {
 			lastGrow = now
-		} else if now.Sub(lastGrow) >= directWriteQuietGapFastSync {
+		} else if now.Sub(lastGrow) >= quietGap {
 			return
-		}
-		if !multiCore {
-			runtime.Gosched()
 		}
 	}
 }
@@ -293,13 +406,14 @@ func (d *database) failDirectWriteQueueLocked(dc *directWriteCombiner, self *dir
 // BEFORE waiting on fsync so wave N+1 overlaps with wave N's barrier, and
 // signals every follower strictly AFTER ack.Wait() completes.
 func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self *directWriteReq) {
+	fullSync := pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough
 	if prev := int(dc.lastBatchSize.Load()); prev >= 2 {
 		peak := int(dc.peakBatch.Load())
 		if peak > prev {
 			prev = peak
 		}
 		target := min(prev-1, directWriteMaxBatch-1)
-		awaitDirectWriteWave(&dc.queueLen, target)
+		awaitDirectWriteWave(&dc.queueLen, target, dc.syncEWMA.load(), fullSync, !fullSync && dc.inFlight.Load() > 0)
 	}
 
 	curEpoch := d.layoutEpoch.Load()
@@ -401,59 +515,50 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 	// On F_FULLFSYNC (~3-5ms), wait for ack.Wait() and wake followers BEFORE
 	// releasing leadership or starting the hold timer so 16 concurrent writers
 	// never split into two out-of-phase 8-writer barriers.
-	fullSync := pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough
 	if !fullSync {
-		var nextLeader *directWriteReq
-		dc.mu.Lock()
-		if n >= 2 {
-			updateDirectWriteBatchStats(dc, n)
-		} else if qn := int32(dc.queued); qn > 0 {
-			if dc.lastBatchSize.Load() < qn+1 {
-				dc.lastBatchSize.Store(qn + 1)
-			}
-			if dc.peakBatch.Load() < qn+1 {
-				dc.peakBatch.Store(qn + 1)
-			}
-		} else {
-			dc.lastBatchSize.Store(0)
-			dc.peakBatch.Store(0)
-			dc.smallStreak = 0
+		nextLeader := finishDirectWriteWave(dc, n, false)
+		pending := ack.Pending()
+		if pending {
+			dc.inFlight.Add(1)
 		}
-		if dc.queued > 0 {
-			nextLeader = popDirectWriteLeaderLocked(dc)
-		} else {
-			dc.running = false
-			if n >= 2 {
-				dc.leaderState.Store(time.Now().Add(directWriteHoldFastSync).UnixNano())
-			} else {
-				dc.leaderState.Store(0)
-			}
-		}
-		dc.mu.Unlock()
-
 		if nextLeader != nil {
 			nextLeader.signal()
 		}
-
 		// ZERO durability compromise: wait for fsync covering the entire wave
 		// BEFORE signaling any follower or returning self.
-		ackErr := ack.Wait()
-		for i := 1; i < n; i++ {
-			r := local[i]
-			if ackErr != nil && r.err == nil && !r.retry {
-				r.err = ackErr
+		var ackErr error
+		if pending {
+			start := time.Now()
+			ackErr = ack.Wait()
+			dc.inFlight.Add(-1)
+			if ackErr == nil {
+				dc.syncEWMA.record(time.Since(start))
 			}
-			r.signal()
+		} else {
+			ackErr = ack.Wait()
 		}
-		if ackErr != nil && self.err == nil && !self.retry {
-			self.err = ackErr
-		}
+		signalDirectWriteWave(&local, n, ackErr)
 		return
 	}
 
 	// ZERO durability compromise: wait for F_FULLFSYNC covering the entire wave
 	// BEFORE signaling any follower, returning self, or promoting wave N+1.
+	pending := ack.Pending()
+	var start time.Time
+	if pending {
+		start = time.Now()
+	}
 	ackErr := ack.Wait()
+	if pending && ackErr == nil {
+		dc.syncEWMA.record(time.Since(start))
+	}
+	signalDirectWriteWave(&local, n, ackErr)
+	if nextLeader := finishDirectWriteWave(dc, n, true); nextLeader != nil {
+		nextLeader.signal()
+	}
+}
+
+func signalDirectWriteWave(local *[directWriteMaxBatch]*directWriteReq, n int, ackErr error) {
 	for i := 1; i < n; i++ {
 		r := local[i]
 		if ackErr != nil && r.err == nil && !r.retry {
@@ -461,17 +566,19 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 		}
 		r.signal()
 	}
-	if ackErr != nil && self.err == nil && !self.retry {
-		self.err = ackErr
+	if ackErr != nil && local[0].err == nil && !local[0].retry {
+		local[0].err = ackErr
 	}
+}
 
+func finishDirectWriteWave(dc *directWriteCombiner, n int, fullSync bool) *directWriteReq {
 	var nextLeader *directWriteReq
 	dc.mu.Lock()
 	if n >= 2 {
 		updateDirectWriteBatchStats(dc, n)
 	} else if qn := int32(dc.queued); qn > 0 {
 		// Do not collapse batch hints when queued peers already arrived while
-		// this wave's F_FULLFSYNC was in flight.
+		// this wave was in flight.
 		if dc.lastBatchSize.Load() < qn+1 {
 			dc.lastBatchSize.Store(qn + 1)
 		}
@@ -488,16 +595,14 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 	} else {
 		dc.running = false
 		if n >= 2 {
-			dc.leaderState.Store(time.Now().Add(directWriteHoldFull).UnixNano())
+			hold := adaptiveDirectWriteHold(dc.syncEWMA.load(), fullSync)
+			dc.leaderState.Store(time.Now().Add(hold).UnixNano())
 		} else {
 			dc.leaderState.Store(0)
 		}
 	}
 	dc.mu.Unlock()
-
-	if nextLeader != nil {
-		nextLeader.signal()
-	}
+	return nextLeader
 }
 
 func updateDirectWriteBatchStats(dc *directWriteCombiner, n int) {
@@ -509,7 +614,7 @@ func updateDirectWriteBatchStats(dc *directWriteCombiner, n int) {
 			dc.smallStreak = 0
 		} else {
 			dc.smallStreak++
-			if dc.smallStreak >= 4 {
+			if dc.smallStreak >= 2 {
 				dc.peakBatch.Store(int32(n))
 				dc.smallStreak = 0
 			}
