@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/query"
@@ -52,17 +53,17 @@ type txDDLState struct {
 	baseSequences      map[string]txDDLBaseSeq
 
 	tableInfo        map[string]txShadowTableMeta
-	droppedTables    map[string]bool
-	droppedOrigNames map[string]bool
-	droppedCascade   map[string]bool
+	droppedTables    *bytemap.Set
+	droppedOrigNames *bytemap.Set
+	droppedCascade   *bytemap.Set
 
 	viewsCloned  bool
 	createdViews map[string]bool
 	droppedViews map[string]bool
 
 	propertyGraphsCloned  bool
-	createdPropertyGraphs map[string]bool
-	droppedPropertyGraphs map[string]bool
+	createdPropertyGraphs *bytemap.Set
+	droppedPropertyGraphs *bytemap.Set
 
 	// shadowSequences holds the created and altered sequences, and those
 	// whose owning column was renamed, which share the live sequence.
@@ -99,9 +100,9 @@ type txSavepointDDLBackup struct {
 	baseSequences      map[string]txDDLBaseSeq
 
 	tableInfo        map[string]txShadowTableMeta
-	droppedTables    map[string]bool
-	droppedOrigNames map[string]bool
-	droppedCascade   map[string]bool
+	droppedTables    *bytemap.Set
+	droppedOrigNames *bytemap.Set
+	droppedCascade   *bytemap.Set
 
 	viewsCloned  bool
 	views        map[string]*viewMeta
@@ -110,8 +111,8 @@ type txSavepointDDLBackup struct {
 
 	propertyGraphsCloned  bool
 	propertyGraphs        map[string]*propertyGraphMeta
-	createdPropertyGraphs map[string]bool
-	droppedPropertyGraphs map[string]bool
+	createdPropertyGraphs *bytemap.Set
+	droppedPropertyGraphs *bytemap.Set
 
 	shadowSequences  map[string]*localSequence
 	droppedSequences map[string]bool
@@ -119,22 +120,53 @@ type txSavepointDDLBackup struct {
 	tables map[string]*txTableDDLSnapshot
 }
 
+func addDDLNameSet(dst **bytemap.Set, name string) {
+	if *dst == nil {
+		*dst = bytemap.NewSet(2)
+	}
+	(*dst).Add(byteview.Bytes(name))
+}
+
+func deleteDDLNameSet(s *bytemap.Set, name string) {
+	if s != nil {
+		s.Delete(byteview.Bytes(name))
+	}
+}
+
+func hasDDLNameSet(s *bytemap.Set, name string) bool {
+	return s != nil && s.Has(byteview.Bytes(name))
+}
+
+func lenDDLNameSet(s *bytemap.Set) int {
+	if s == nil {
+		return 0
+	}
+	return s.Len()
+}
+
+func cloneDDLNameSet(s *bytemap.Set) *bytemap.Set {
+	if s == nil || s.Len() == 0 {
+		return nil
+	}
+	out := bytemap.NewSet(s.Len())
+	s.Iterate(func(k []byte) bool {
+		out.Add(k)
+		return true
+	})
+	return out
+}
+
 func newTxDDLState() *txDDLState {
 	return &txDDLState{
-		baseTables:            make(map[string]txDDLBaseTable),
-		baseViews:             make(map[string]*viewMeta),
-		basePropertyGraphs:    make(map[string]*propertyGraphMeta),
-		baseSequences:         make(map[string]txDDLBaseSeq),
-		tableInfo:             make(map[string]txShadowTableMeta),
-		droppedTables:         make(map[string]bool),
-		droppedOrigNames:      make(map[string]bool),
-		droppedCascade:        make(map[string]bool),
-		createdViews:          make(map[string]bool),
-		droppedViews:          make(map[string]bool),
-		createdPropertyGraphs: make(map[string]bool),
-		droppedPropertyGraphs: make(map[string]bool),
-		shadowSequences:       make(map[string]*localSequence),
-		droppedSequences:      make(map[string]bool),
+		baseTables:         make(map[string]txDDLBaseTable),
+		baseViews:          make(map[string]*viewMeta),
+		basePropertyGraphs: make(map[string]*propertyGraphMeta),
+		baseSequences:      make(map[string]txDDLBaseSeq),
+		tableInfo:          make(map[string]txShadowTableMeta),
+		createdViews:       make(map[string]bool),
+		droppedViews:       make(map[string]bool),
+		shadowSequences:    make(map[string]*localSequence),
+		droppedSequences:   make(map[string]bool),
 	}
 }
 
@@ -150,7 +182,7 @@ func (t *tx) ensureDDLState() *txDDLState {
 }
 
 func (t *tx) isDroppedTable(name string) bool {
-	return t != nil && t.ddl != nil && t.ddl.droppedTables[name]
+	return t != nil && t.ddl != nil && hasDDLNameSet(t.ddl.droppedTables, name)
 }
 
 func (t *tx) isShadowManagedTable(name string) bool {
@@ -166,7 +198,7 @@ func (t *tx) shadowTableLocked(name string) (*table, bool) {
 		return nil, false
 	}
 	if t.ddl != nil {
-		if t.ddl.droppedTables[name] {
+		if hasDDLNameSet(t.ddl.droppedTables, name) {
 			return nil, false
 		}
 		if st := t.tables[name]; st != nil && st.incarnation != nil {
@@ -188,7 +220,7 @@ func (t *tx) shadowTableExists(name string) bool {
 		return false
 	}
 	if t.ddl != nil {
-		if t.ddl.droppedTables[name] {
+		if hasDDLNameSet(t.ddl.droppedTables, name) {
 			return false
 		}
 		if st := t.tables[name]; st != nil && st.incarnation != nil {
@@ -223,10 +255,11 @@ func (t *tx) effectiveTablesLocked() map[string]*table {
 			out[name] = tbl
 		}
 	}
-	if t.ddl != nil {
-		for name := range t.ddl.droppedTables {
-			delete(out, name)
-		}
+	if t.ddl != nil && t.ddl.droppedTables != nil {
+		t.ddl.droppedTables.Iterate(func(name []byte) bool {
+			delete(out, byteview.String(name))
+			return true
+		})
 	}
 	for name, st := range t.tables {
 		if st != nil && st.incarnation != nil {
@@ -375,24 +408,19 @@ func (t *tx) ddlSavepointBackupAllowed() error {
 
 func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointDDLBackup {
 	backup := &txSavepointDDLBackup{
-		opCount:               0,
-		baseTables:            make(map[string]txDDLBaseTable),
-		baseViews:             make(map[string]*viewMeta),
-		basePropertyGraphs:    make(map[string]*propertyGraphMeta),
-		baseSequences:         make(map[string]txDDLBaseSeq),
-		tableInfo:             make(map[string]txShadowTableMeta),
-		droppedTables:         make(map[string]bool),
-		droppedOrigNames:      make(map[string]bool),
-		droppedCascade:        make(map[string]bool),
-		views:                 cloneViewMetaMap(t.views),
-		createdViews:          make(map[string]bool),
-		droppedViews:          make(map[string]bool),
-		propertyGraphs:        cloneMap(t.propertyGraphs),
-		createdPropertyGraphs: make(map[string]bool),
-		droppedPropertyGraphs: make(map[string]bool),
-		shadowSequences:       make(map[string]*localSequence),
-		droppedSequences:      make(map[string]bool),
-		tables:                make(map[string]*txTableDDLSnapshot, len(t.tables)),
+		opCount:            0,
+		baseTables:         make(map[string]txDDLBaseTable),
+		baseViews:          make(map[string]*viewMeta),
+		basePropertyGraphs: make(map[string]*propertyGraphMeta),
+		baseSequences:      make(map[string]txDDLBaseSeq),
+		tableInfo:          make(map[string]txShadowTableMeta),
+		views:              cloneViewMetaMap(t.views),
+		createdViews:       make(map[string]bool),
+		droppedViews:       make(map[string]bool),
+		propertyGraphs:     cloneMap(t.propertyGraphs),
+		shadowSequences:    make(map[string]*localSequence),
+		droppedSequences:   make(map[string]bool),
+		tables:             make(map[string]*txTableDDLSnapshot, len(t.tables)),
 	}
 	for name, state := range t.tables {
 		if state == nil {
@@ -435,15 +463,15 @@ func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
 		backup.basePropertyGraphs = cloneMap(ddl.basePropertyGraphs)
 		backup.baseSequences = cloneMap(ddl.baseSequences)
 		backup.tableInfo = cloneMap(ddl.tableInfo)
-		backup.droppedTables = cloneMap(ddl.droppedTables)
-		backup.droppedOrigNames = cloneMap(ddl.droppedOrigNames)
-		backup.droppedCascade = cloneMap(ddl.droppedCascade)
+		backup.droppedTables = cloneDDLNameSet(ddl.droppedTables)
+		backup.droppedOrigNames = cloneDDLNameSet(ddl.droppedOrigNames)
+		backup.droppedCascade = cloneDDLNameSet(ddl.droppedCascade)
 		backup.viewsCloned = ddl.viewsCloned
 		backup.createdViews = cloneMap(ddl.createdViews)
 		backup.droppedViews = cloneMap(ddl.droppedViews)
 		backup.propertyGraphsCloned = ddl.propertyGraphsCloned
-		backup.createdPropertyGraphs = cloneMap(ddl.createdPropertyGraphs)
-		backup.droppedPropertyGraphs = cloneMap(ddl.droppedPropertyGraphs)
+		backup.createdPropertyGraphs = cloneDDLNameSet(ddl.createdPropertyGraphs)
+		backup.droppedPropertyGraphs = cloneDDLNameSet(ddl.droppedPropertyGraphs)
 		backup.droppedSequences = cloneMap(ddl.droppedSequences)
 		backup.shadowSequences = cloneMap(ddl.shadowSequences)
 	} else {
@@ -452,13 +480,8 @@ func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
 		backup.basePropertyGraphs = make(map[string]*propertyGraphMeta)
 		backup.baseSequences = make(map[string]txDDLBaseSeq)
 		backup.tableInfo = make(map[string]txShadowTableMeta)
-		backup.droppedTables = make(map[string]bool)
-		backup.droppedOrigNames = make(map[string]bool)
-		backup.droppedCascade = make(map[string]bool)
 		backup.createdViews = make(map[string]bool)
 		backup.droppedViews = make(map[string]bool)
-		backup.createdPropertyGraphs = make(map[string]bool)
-		backup.droppedPropertyGraphs = make(map[string]bool)
 		backup.shadowSequences = make(map[string]*localSequence)
 		backup.droppedSequences = make(map[string]bool)
 	}
@@ -494,15 +517,15 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 		basePropertyGraphs:    cloneMap(backup.basePropertyGraphs),
 		baseSequences:         cloneMap(backup.baseSequences),
 		tableInfo:             cloneMap(backup.tableInfo),
-		droppedTables:         cloneMap(backup.droppedTables),
-		droppedOrigNames:      cloneMap(backup.droppedOrigNames),
-		droppedCascade:        cloneMap(backup.droppedCascade),
+		droppedTables:         cloneDDLNameSet(backup.droppedTables),
+		droppedOrigNames:      cloneDDLNameSet(backup.droppedOrigNames),
+		droppedCascade:        cloneDDLNameSet(backup.droppedCascade),
 		viewsCloned:           backup.viewsCloned,
 		createdViews:          cloneMap(backup.createdViews),
 		droppedViews:          cloneMap(backup.droppedViews),
 		propertyGraphsCloned:  backup.propertyGraphsCloned,
-		createdPropertyGraphs: cloneMap(backup.createdPropertyGraphs),
-		droppedPropertyGraphs: cloneMap(backup.droppedPropertyGraphs),
+		createdPropertyGraphs: cloneDDLNameSet(backup.createdPropertyGraphs),
+		droppedPropertyGraphs: cloneDDLNameSet(backup.droppedPropertyGraphs),
 		shadowSequences:       cloneMap(backup.shadowSequences),
 		droppedSequences:      cloneMap(backup.droppedSequences),
 		retainedSnapshots:     retained,
@@ -931,7 +954,7 @@ func (t *tx) stageCreateTable(
 	t.tables[definition.Name] = state
 	t.attachTableToSavepoints(state)
 
-	delete(ddl.droppedTables, definition.Name)
+	deleteDDLNameSet(ddl.droppedTables, definition.Name)
 	ddl.tableInfo[definition.Name] = txShadowTableMeta{originName: ""}
 	for seqName, seqMeta := range createdSeqs {
 		t.createSequenceLocked(seqName, *seqMeta)
@@ -1158,8 +1181,8 @@ func (t *tx) stageDropTable(
 				t.recordBasePropertyGraphLocked(gName)
 				graphs := t.ensurePropertyGraphsClonedLocked()
 				delete(graphs, gName)
-				delete(ddl.createdPropertyGraphs, gName)
-				ddl.droppedPropertyGraphs[gName] = true
+				deleteDDLNameSet(ddl.createdPropertyGraphs, gName)
+				addDDLNameSet(&ddl.droppedPropertyGraphs, gName)
 			}
 		}
 		for otherName, otherTbl := range effTables {
@@ -1205,9 +1228,9 @@ func (t *tx) stageDropTable(
 		origName = info.originName
 	}
 	if origName != "" {
-		ddl.droppedOrigNames[origName] = true
+		addDDLNameSet(&ddl.droppedOrigNames, origName)
 		if drop.Cascade {
-			ddl.droppedCascade[origName] = true
+			addDDLNameSet(&ddl.droppedCascade, origName)
 		}
 	}
 
@@ -1219,7 +1242,7 @@ func (t *tx) stageDropTable(
 		delete(t.tables, name)
 	}
 	delete(ddl.tableInfo, name)
-	ddl.droppedTables[name] = true
+	addDDLNameSet(&ddl.droppedTables, name)
 
 	for _, seqName := range t.ownedSequencesLocked(name, "") {
 		t.dropSequenceLocked(seqName)
@@ -1804,8 +1827,8 @@ func (t *tx) stageAlterTable(
 		}
 		delete(ddl.tableInfo, definition.Table)
 		ddl.tableInfo[definition.NewName] = info
-		ddl.droppedTables[definition.Table] = true
-		delete(ddl.droppedTables, definition.NewName)
+		addDDLNameSet(&ddl.droppedTables, definition.Table)
+		deleteDDLNameSet(ddl.droppedTables, definition.NewName)
 
 		state.name = definition.NewName
 		delete(t.tables, definition.Table)
@@ -2686,7 +2709,7 @@ func (t *tx) stageCreateMaterializedView(
 	}
 	t.tables[name] = state
 	t.attachTableToSavepoints(state)
-	delete(ddl.droppedTables, name)
+	deleteDDLNameSet(ddl.droppedTables, name)
 	ddl.tableInfo[name] = txShadowTableMeta{originName: ""}
 	ddl.opCount++
 	return result{}, nil
@@ -2736,7 +2759,7 @@ func (t *tx) stageDropMaterializedView(
 		origName = info.originName
 	}
 	if origName != "" {
-		ddl.droppedOrigNames[origName] = true
+		addDDLNameSet(&ddl.droppedOrigNames, origName)
 	}
 	if st := t.tables[name]; st != nil {
 		if st.snapshot != nil {
@@ -2745,7 +2768,7 @@ func (t *tx) stageDropMaterializedView(
 		delete(t.tables, name)
 	}
 	delete(ddl.tableInfo, name)
-	ddl.droppedTables[name] = true
+	addDDLNameSet(&ddl.droppedTables, name)
 	ddl.opCount++
 	return result{}, nil
 }
@@ -3229,16 +3252,19 @@ func (t *tx) commitWithDDL() error {
 
 	// Collect purely dropped original tables.
 	var dropOrigNames []string
-	for origName := range ddl.droppedOrigNames {
-		if _, ok := d.tables[origName]; ok {
-			dropOrigNames = append(dropOrigNames, origName)
-		}
+	if ddl.droppedOrigNames != nil {
+		ddl.droppedOrigNames.Iterate(func(origName []byte) bool {
+			if _, ok := d.tables[byteview.String(origName)]; ok {
+				dropOrigNames = append(dropOrigNames, string(origName))
+			}
+			return true
+		})
 	}
 	slices.Sort(dropOrigNames)
 
 	// Check if the entire transaction coalesced to a complete no-op!
 	hasViewChanges := len(ddl.createdViews) > 0 || len(ddl.droppedViews) > 0
-	hasPropertyGraphChanges := len(ddl.createdPropertyGraphs) > 0 || len(ddl.droppedPropertyGraphs) > 0
+	hasPropertyGraphChanges := lenDDLNameSet(ddl.createdPropertyGraphs) > 0 || lenDDLNameSet(ddl.droppedPropertyGraphs) > 0
 	hasSeqChanges := len(ddl.shadowSequences) > 0 || len(ddl.droppedSequences) > 0
 	if len(ddlPlans) == 0 && len(dropOrigNames) == 0 && len(dmlOnlyDirty) == 0 && !hasViewChanges && !hasPropertyGraphChanges && !hasSeqChanges && t.distributedTarget == nil {
 		return nil
@@ -3485,30 +3511,43 @@ func (t *tx) commitWithDDL() error {
 		if d.propertyGraphs == nil {
 			d.propertyGraphs = make(map[string]*propertyGraph)
 		}
-		for gName := range ddl.droppedPropertyGraphs {
-			delete(d.catalog.PropertyGraphs, gName)
-			delete(d.propertyGraphs, gName)
+		if ddl.droppedPropertyGraphs != nil {
+			ddl.droppedPropertyGraphs.Iterate(func(gName []byte) bool {
+				key := byteview.String(gName)
+				delete(d.catalog.PropertyGraphs, key)
+				delete(d.propertyGraphs, key)
+				return true
+			})
 		}
-		for gName := range ddl.createdPropertyGraphs {
-			if gm, ok := t.propertyGraphs[gName]; ok && gm != nil {
-				compiled, cErr := compilePropertyGraphFromMeta(gName, gm)
-				if cErr != nil {
-					d.tables = savedTables
-					d.catalog.Tables = savedCatalogTables
-					d.catalog.Views = savedCatalogViews
-					d.catalog.PropertyGraphs = savedCatalogPropertyGraphs
-					d.propertyGraphs = savedPropertyGraphs
-					d.catalog.Sequences = savedCatalogSeqs
-					d.catalog.Grants = savedGrants
-					d.retired = d.retired[:retiredBefore]
-					d.catalogWritePending = previousPending
-					rErr := rollbackTxnLog()
-					discardBuilt()
-					return errors.Join(cErr, rErr)
+		var pgCompileErr error
+		if ddl.createdPropertyGraphs != nil {
+			ddl.createdPropertyGraphs.Iterate(func(gName []byte) bool {
+				name := string(gName)
+				if gm, ok := t.propertyGraphs[name]; ok && gm != nil {
+					compiled, cErr := compilePropertyGraphFromMeta(name, gm)
+					if cErr != nil {
+						pgCompileErr = cErr
+						return false
+					}
+					d.catalog.PropertyGraphs[name] = gm
+					d.propertyGraphs[name] = compiled
 				}
-				d.catalog.PropertyGraphs[gName] = gm
-				d.propertyGraphs[gName] = compiled
-			}
+				return true
+			})
+		}
+		if pgCompileErr != nil {
+			d.tables = savedTables
+			d.catalog.Tables = savedCatalogTables
+			d.catalog.Views = savedCatalogViews
+			d.catalog.PropertyGraphs = savedCatalogPropertyGraphs
+			d.propertyGraphs = savedPropertyGraphs
+			d.catalog.Sequences = savedCatalogSeqs
+			d.catalog.Grants = savedGrants
+			d.retired = d.retired[:retiredBefore]
+			d.catalogWritePending = previousPending
+			rErr := rollbackTxnLog()
+			discardBuilt()
+			return errors.Join(pgCompileErr, rErr)
 		}
 	}
 

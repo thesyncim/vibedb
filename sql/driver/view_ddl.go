@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 type preparedViewDDL struct {
@@ -385,16 +387,17 @@ func (d *database) revalidateDependentViewsLocked(
 	candidateMeta *viewMeta,
 ) (map[string]*viewMeta, error) {
 	// Collect transitive dependents via fixed-point expansion.
-	affected := map[string]bool{replacedName: true}
+	affected := bytemap.NewSet(1)
+	affected.Add(byteview.Bytes(replacedName))
 	for {
 		added := false
 		for candidate, meta := range d.catalog.Views {
-			if affected[candidate] || meta == nil {
+			if meta == nil || affected.Has(byteview.Bytes(candidate)) {
 				continue
 			}
 			for _, dep := range meta.ViewDependencies {
-				if affected[dep] {
-					affected[candidate] = true
+				if affected.Has(byteview.Bytes(dep)) {
+					affected.Add(byteview.Bytes(candidate))
 					added = true
 					break
 				}
@@ -404,8 +407,8 @@ func (d *database) revalidateDependentViewsLocked(
 			break
 		}
 	}
-	delete(affected, replacedName)
-	if len(affected) == 0 {
+	affected.Delete(byteview.Bytes(replacedName))
+	if affected.Len() == 0 {
 		return nil, nil
 	}
 	candidateViews := make(map[string]*viewMeta, len(d.catalog.Views))
@@ -416,31 +419,34 @@ func (d *database) revalidateDependentViewsLocked(
 
 	// Topological sort of affected views (dependency before dependent) with
 	// deterministic lexicographical tie-breaking.
-	inDegree := make(map[string]int, len(affected))
-	dependentsOf := make(map[string][]string, len(affected))
-	for depName := range affected {
-		inDegree[depName] = 0
-	}
-	for depName := range affected {
+	inDegree := make(map[string]int, affected.Len())
+	dependentsOf := make(map[string][]string, affected.Len())
+	affected.Iterate(func(raw []byte) bool {
+		inDegree[string(raw)] = 0
+		return true
+	})
+	affected.Iterate(func(raw []byte) bool {
+		depName := string(raw)
 		meta := d.catalog.Views[depName]
 		if meta == nil {
-			continue
+			return true
 		}
 		for _, dep := range meta.ViewDependencies {
-			if affected[dep] {
+			if affected.Has(byteview.Bytes(dep)) {
 				inDegree[depName]++
 				dependentsOf[dep] = append(dependentsOf[dep], depName)
 			}
 		}
-	}
-	ready := make([]string, 0, len(affected))
+		return true
+	})
+	ready := make([]string, 0, affected.Len())
 	for depName, deg := range inDegree {
 		if deg == 0 {
 			ready = append(ready, depName)
 		}
 	}
 	sort.Strings(ready)
-	depNames := make([]string, 0, len(affected))
+	depNames := make([]string, 0, affected.Len())
 	for len(ready) > 0 {
 		curr := ready[0]
 		ready = ready[1:]
@@ -454,7 +460,7 @@ func (d *database) revalidateDependentViewsLocked(
 		sort.Strings(ready)
 	}
 	// Append any remaining nodes (defensive, cannot happen in a valid DAG).
-	if len(depNames) < len(affected) {
+	if len(depNames) < affected.Len() {
 		var rem []string
 		for depName, deg := range inDegree {
 			if deg > 0 {
@@ -569,7 +575,7 @@ func validateReplaceViewColumns(viewName string, oldOutputs, newOutputs []string
 // dependentViews returns all ordinary views that transitively depend on root.
 func dependentViews(views map[string]*viewMeta, root string, rootIsView bool) []string {
 	var out []string
-	var seen map[string]bool
+	var seen *bytemap.Set
 	for candidate, meta := range views {
 		if candidate == root || meta == nil {
 			continue
@@ -581,9 +587,9 @@ func dependentViews(views map[string]*viewMeta, root string, rootIsView bool) []
 		for _, dep := range deps {
 			if dep == root {
 				if seen == nil {
-					seen = make(map[string]bool)
+					seen = bytemap.NewSet(4)
 				}
-				seen[candidate] = true
+				seen.Add(byteview.Bytes(candidate))
 				out = append(out, candidate)
 				break
 			}
@@ -592,12 +598,15 @@ func dependentViews(views map[string]*viewMeta, root string, rootIsView bool) []
 	for head := 0; head < len(out); head++ {
 		cur := out[head]
 		for candidate, meta := range views {
-			if candidate == root || seen[candidate] || meta == nil {
+			if candidate == root || meta == nil || (seen != nil && seen.Has(byteview.Bytes(candidate))) {
 				continue
 			}
 			for _, dep := range meta.ViewDependencies {
 				if dep == cur {
-					seen[candidate] = true
+					if seen == nil {
+						seen = bytemap.NewSet(4)
+					}
+					seen.Add(byteview.Bytes(candidate))
 					out = append(out, candidate)
 					break
 				}
