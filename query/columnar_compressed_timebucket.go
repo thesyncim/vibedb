@@ -315,16 +315,16 @@ func mergeTBAggState(dst, src *columnbatch.TimeBucketAggState, op columnbatch.Ti
 	case columnbatch.TypeFloat64:
 		switch op {
 		case columnbatch.TimeBucketAggSum, columnbatch.TimeBucketAggAvg:
-			dst.SumF64 += src.SumF64
+			sum := dst.SumF64 + src.SumF64
+			if math.IsInf(sum, 0) && !math.IsInf(dst.SumF64, 0) && !math.IsInf(src.SumF64, 0) {
+				return false
+			}
+			dst.SumF64 = sum
 			dst.Count += src.Count
 			return true
 		case columnbatch.TimeBucketAggMin, columnbatch.TimeBucketAggMax:
-			if src.MinF64 < dst.MinF64 {
-				dst.MinF64 = src.MinF64
-			}
-			if src.MaxF64 > dst.MaxF64 {
-				dst.MaxF64 = src.MaxF64
-			}
+			dst.MinF64 = float64MinPG(dst.MinF64, src.MinF64)
+			dst.MaxF64 = float64MaxPG(dst.MaxF64, src.MaxF64)
 			dst.Count += src.Count
 			return true
 		}

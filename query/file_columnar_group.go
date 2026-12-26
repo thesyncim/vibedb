@@ -433,8 +433,13 @@ func applyColumnarAggOps(aggs []columnarAggState, ops []columnarAggOp, b *column
 			if col.IsNull(row) {
 				continue
 			}
+			v := col.F64[row]
+			sum := st.sumF64 + v
+			if math.IsInf(sum, 0) && !math.IsInf(st.sumF64, 0) && !math.IsInf(v, 0) {
+				return false
+			}
 			st.colType = columnbatch.TypeFloat64
-			st.sumF64 += col.F64[row]
+			st.sumF64 = sum
 			st.count++
 		case aggOpMinMaxI64:
 			col := &b.Cols[op.colSlot]
@@ -469,12 +474,8 @@ func applyColumnarAggOps(aggs []columnarAggState, ops []columnarAggOp, b *column
 				st.maxF64 = v
 				st.hasExtreme = true
 			} else {
-				if v < st.minF64 {
-					st.minF64 = v
-				}
-				if v > st.maxF64 {
-					st.maxF64 = v
-				}
+				st.minF64 = float64MinPG(st.minF64, v)
+				st.maxF64 = float64MaxPG(st.maxF64, v)
 			}
 			st.count++
 		}

@@ -21,6 +21,28 @@ func (p *plan) allColumnarCountStar() bool {
 	return true
 }
 
+// float64MinPG / float64MaxPG follow PostgreSQL's float8 ordering where NaN is
+// greater than all non-NaN values (including +Inf), matching compareOrderedFloat64.
+func float64MinPG(cur, v float64) float64 {
+	if math.IsNaN(cur) {
+		return v
+	}
+	if v < cur {
+		return v
+	}
+	return cur
+}
+
+func float64MaxPG(cur, v float64) float64 {
+	if math.IsNaN(cur) {
+		return cur
+	}
+	if math.IsNaN(v) || v > cur {
+		return v
+	}
+	return cur
+}
+
 func mergeColumnarAggState(dst, src *columnarAggState) bool {
 	if src.count == 0 && !src.hasExtreme {
 		return true
@@ -44,7 +66,11 @@ func mergeColumnarAggState(dst, src *columnarAggState) bool {
 			dst.count += src.count
 			return true
 		case columnbatch.TypeFloat64:
-			dst.sumF64 += src.sumF64
+			sum := dst.sumF64 + src.sumF64
+			if math.IsInf(sum, 0) && !math.IsInf(dst.sumF64, 0) && !math.IsInf(src.sumF64, 0) {
+				return false
+			}
+			dst.sumF64 = sum
 			dst.count += src.count
 			return true
 		default:
@@ -68,12 +94,8 @@ func mergeColumnarAggState(dst, src *columnarAggState) bool {
 				dst.maxI64 = src.maxI64
 			}
 		case columnbatch.TypeFloat64:
-			if src.minF64 < dst.minF64 {
-				dst.minF64 = src.minF64
-			}
-			if src.maxF64 > dst.maxF64 {
-				dst.maxF64 = src.maxF64
-			}
+			dst.minF64 = float64MinPG(dst.minF64, src.minF64)
+			dst.maxF64 = float64MaxPG(dst.maxF64, src.maxF64)
 		}
 		dst.count += src.count
 		return true
@@ -347,7 +369,11 @@ func accumulateColumnarBatchAgg(
 		switch st.kind {
 		case aggSum, aggAvg:
 			s, cnt := columnbatch.SumFloat64(col, sel)
-			st.sumF64 += s
+			sum := st.sumF64 + s
+			if math.IsInf(s, 0) || math.IsInf(sum, 0) {
+				return false
+			}
+			st.sumF64 = sum
 			st.count += cnt
 			return true
 		case aggMin, aggMax:
@@ -362,12 +388,8 @@ func accumulateColumnarBatchAgg(
 					if cnt == 0 {
 						mn, mx = v, v
 					} else {
-						if v < mn {
-							mn = v
-						}
-						if v > mx {
-							mx = v
-						}
+						mn = float64MinPG(mn, v)
+						mx = float64MaxPG(mx, v)
 					}
 					cnt++
 				}
@@ -381,12 +403,8 @@ func accumulateColumnarBatchAgg(
 					if cnt == 0 {
 						mn, mx = v, v
 					} else {
-						if v < mn {
-							mn = v
-						}
-						if v > mx {
-							mx = v
-						}
+						mn = float64MinPG(mn, v)
+						mx = float64MaxPG(mx, v)
 					}
 					cnt++
 				}
@@ -399,12 +417,8 @@ func accumulateColumnarBatchAgg(
 				st.maxF64 = mx
 				st.hasExtreme = true
 			} else {
-				if mn < st.minF64 {
-					st.minF64 = mn
-				}
-				if mx > st.maxF64 {
-					st.maxF64 = mx
-				}
+				st.minF64 = float64MinPG(st.minF64, mn)
+				st.maxF64 = float64MaxPG(st.maxF64, mx)
 			}
 			st.count += cnt
 			return true
@@ -445,8 +459,8 @@ func finalizeColumnarAggCell(st *columnarAggState, w *Workspace, r *Result) (Cel
 		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
 			acc := aggAcc{
 				smallCoeff: st.sumI64,
-				smallScale: int64(st.scale),
-				dscale:     int32(max(-int64(st.scale), 0)),
+				smallScale: -int64(st.scale),
+				dscale:     int32(max(int64(st.scale), 0)),
 				numN:       int(st.count),
 			}
 			cell, err := w.exactAverageCell(&acc)
