@@ -794,7 +794,7 @@ func (s *session) tryInlineDML(data []byte, rc *reactorConn) (consumed int, hand
 	if s.binaryMode {
 		return s.tryBinaryDMLInline(data, rc)
 	}
-	return s.tryFusedDMLInline(data, rc)
+	return s.tryFusedWritesInline(data)
 }
 
 // stickyWaitOrInline keeps write-heavy workers resident across back-to-back

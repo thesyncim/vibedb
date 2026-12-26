@@ -250,16 +250,15 @@ func (p *simpleShape) position(at int) int {
 }
 
 // parameterized returns the shape's statement with one parameter for each
-// value, spelled $1 and so on, or ? when plain is set.
-func (p *simpleShape) parameterized(plain bool) string {
+// value.
+func (p *simpleShape) parameterized() string {
 	out := make([]byte, 0, len(p.text)+3*len(p.values))
 	n := 0
 	for _, c := range p.text {
 		if c == 0 || c >= shapeKinds {
 			out = append(out, c)
-		} else if n++; plain {
-			out = append(out, '?')
 		} else {
+			n++
 			out = strconv.AppendInt(append(out, '$'), int64(n), 10)
 		}
 	}
@@ -301,11 +300,6 @@ func sameColumn(a, b column) bool { return a == b }
 
 func (s *session) prepareShape() *prepared {
 	p := &s.shape
-	var parser sqlast.Parser
-	var tree sqlast.Statement
-	if parser.ParseStatement(&tree, p.parameterized(true)) != nil || !p.covers(&tree) {
-		return nil
-	}
 	oids := make([]int32, len(p.values))
 	for i, v := range p.values {
 		switch v.kind {
@@ -315,12 +309,13 @@ func (s *session) prepareShape() *prepared {
 			oids[i] = oidInt8
 		}
 	}
-	stmt, err := s.prepare("", p.parameterized(false), oids)
+	stmt, err := s.prepare("", p.parameterized(), oids)
 	if err != nil {
 		return nil
 	}
 	reuser, ok := stmt.runtime.(BackendStatementParseReuser)
-	if !ok || !reuser.ReusableForParse() || stmt.wireParams != len(p.values) {
+	parsed, hasTree := stmt.runtime.(interface{ Tree() *sqlast.Statement })
+	if !ok || !hasTree || !reuser.ReusableForParse() || !p.covers(parsed.Tree()) || stmt.wireParams != len(p.values) {
 		stmt.release()
 		return nil
 	}
@@ -337,7 +332,7 @@ func (s *session) prepareShape() *prepared {
 // covers reports whether every value of the shape, whose tree has parameters
 // for them, stands where a parameter means what the value does.
 func (p *simpleShape) covers(tree *sqlast.Statement) bool {
-	if tree.Explain {
+	if tree == nil || tree.Explain {
 		return false
 	}
 	n := 0

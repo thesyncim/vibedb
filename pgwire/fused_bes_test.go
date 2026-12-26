@@ -13,6 +13,14 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
+// fuse runs the Bind of the given body with the Execute and Sync after it.
+func fuse(s *session, body []byte) (bool, error) {
+	if handled, err := s.tryFusedBindExecuteSyncRaw(body); handled {
+		return true, err
+	}
+	return s.tryFusedWrites(body)
+}
+
 func buildFusedBES(stmtName string, paramFormats []int16, params [][]byte, resultFormats []int16) []byte {
 	var body []byte
 	body = append(body, 0) // unnamed portal
@@ -575,15 +583,11 @@ func BenchmarkFusedBESvsUnfused(b *testing.B) {
 			}
 			// Verify fused direct path handled it!
 			conn.in.Reset(fusedReq)
-			tag, body, err := s.nextMessage(maxMessageBody, 0, waitIdleSession)
+			_, body, err := s.nextMessage(maxMessageBody, 0, waitIdleSession)
 			if err != nil {
 				b.Fatal(err)
 			}
-			_ = s.msg.releaseBodyViews
-			if err := decodeFrontend(&s.msg, tag, body); err != nil {
-				b.Fatal(err)
-			}
-			if h, herr := s.tryFusedBindExecuteSync(); !h || herr != nil {
+			if h, herr := fuse(s, body); !h || herr != nil {
 				b.Fatalf("%s NOT fused! handled=%v err=%v", sh.name, h, herr)
 			}
 			s.r.discardPending()
@@ -689,37 +693,12 @@ func TestFusedBindExecuteSyncDirectDML(t *testing.T) {
 	conn.out = &sink
 	fusedHit := buildFusedBES("upd_one", nil, [][]byte{[]byte("1")}, nil)
 	conn.in.Reset(fusedHit)
-	tag, body, err := s.nextMessage(maxMessageBody, 0, waitIdleSession)
+	_, body, err := s.nextMessage(maxMessageBody, 0, waitIdleSession)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := decodeFrontend(&s.msg, tag, body); err != nil {
-		t.Fatal(err)
-	}
-	if h, herr := s.tryFusedBindExecuteSync(); !h || herr != nil {
-		st, ok := s.getStmt(s.msg.name)
-		var kind any
-		var ret, impl bool
-		var wp int
-		var pt, pkinds, porder any
-		var rtType string
-		var da int64
-		var dh bool
-		var derr error
-		if ok && st != nil && st.runtime != nil {
-			kind, ret, wp, pt = st.runtime.Kind(), st.runtime.ReturnsRows(), st.wireParams, st.paramTypes
-			pkinds, porder = st.paramKinds, st.paramOrder
-			var de BackendDirectPGv3ExecInt64
-			de, impl = st.runtime.(BackendDirectPGv3ExecInt64)
-			if impl {
-				da, dh, derr = de.ExecDirectPGv3Int64(context.Background(), [2]int64{1, 0}, 1)
-			}
-			rtType = fmt.Sprintf("%T", st.runtime)
-		}
-		pk, perr := s.r.br.Peek(s.r.pending + fusedExecuteSyncLen)
-		tm := perr == nil && len(pk) >= s.r.pending+fusedExecuteSyncLen && fusedTailMatches(pk[s.r.pending:])
-		t.Fatalf("tryFusedBindExecuteSync DML hit: h=%v err=%v ok=%v kind=%v ret=%v impl=%v rt=%s direct=(%d,%v,%v) nParams=%d wp=%d pt=%v pkinds=%v porder=%v state=%v portal=%q dp=%d failed=%v ie=%v es=%v esc=%v tailMatch=%v",
-			h, herr, ok, kind, ret, impl, rtType, da, dh, derr, len(s.msg.params), wp, pt, pkinds, porder, s.sql.State(), s.msg.portal, len(s.directPending), s.failed, s.implicitExtended, s.extendedStandalone, s.extendedSessionChange, tm)
+	if h, herr := fuse(s, body); !h || herr != nil {
+		t.Fatalf("DML hit: handled=%v err=%v", h, herr)
 	}
 	s.r.discardPending()
 	wantHit := append(append([]byte{}, fusedBindCompleteBytes[:]...), fusedUpdate1Bytes[:]...)
@@ -732,14 +711,11 @@ func TestFusedBindExecuteSyncDirectDML(t *testing.T) {
 	sink.Reset()
 	fusedMiss := buildFusedBES("upd_one", nil, [][]byte{[]byte("999")}, nil)
 	conn.in.Reset(fusedMiss)
-	tag, body, err = s.nextMessage(maxMessageBody, 0, waitIdleSession)
+	_, body, err = s.nextMessage(maxMessageBody, 0, waitIdleSession)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := decodeFrontend(&s.msg, tag, body); err != nil {
-		t.Fatal(err)
-	}
-	if h, herr := s.tryFusedBindExecuteSync(); !h || herr != nil {
+	if h, herr := fuse(s, body); !h || herr != nil {
 		t.Fatalf("tryFusedBindExecuteSync DML miss: handled=%v err=%v", h, herr)
 	}
 	s.r.discardPending()
@@ -758,7 +734,7 @@ func TestFusedBindExecuteSyncDirectDML(t *testing.T) {
 		if nerr != nil || tag != msgBind {
 			t.Fatalf("nextMessage = (%q, %v)", string(tag), nerr)
 		}
-		h, herr := s.tryFusedBindExecuteSyncRaw(body)
+		h, herr := fuse(s, body)
 		s.r.discardPending()
 		if !h || herr != nil {
 			t.Fatalf("raw fused DML: handled=%v err=%v", h, herr)

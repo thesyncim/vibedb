@@ -288,15 +288,9 @@ func (s *session) runOneBinaryTurn() bool {
 			return true
 		}
 		stmt := s.binaryStmts[stmtID]
-		if stmt.runtime != nil && !stmt.runtime.ReturnsRows() {
-			kind := stmt.runtime.Kind()
-			if (kind == sqlast.KindUpdate || kind == sqlast.KindDelete) &&
-				(stmt.paramOrder == nil || (nParams == 1 && stmt.paramOrder[0] == 1) || (nParams == 2 && stmt.paramOrder[0] == 1 && stmt.paramOrder[1] == 2)) {
-				if be, ok := stmt.runtime.(BackendDirectPGv3ExecInt64Batch); ok {
-					if handled, okWrite := s.tryExecBinaryDMLBatch(stmt, be, flags, nParams, stmtID, params); handled {
-						return okWrite
-					}
-				}
+		if stmt.writesInOrder(nParams) && stmt.runtime.Kind() != sqlast.KindInsert {
+			if handled, alive := s.tryExecBinaryDMLBatch(stmt, flags, nParams, stmtID, params); handled {
+				return alive
 			}
 		}
 		return s.execBinaryWorker(stmt, flags, params, nParams)
@@ -337,9 +331,38 @@ func prebakedPipeBinDMLReplies(affected []int64) []byte {
 	return pipeBinAffected0Replies[:k*binReplyHdrLen]
 }
 
+// writeBinaryWrites answers the n writes that runWrites ran.
+func (s *session) writeBinaryWrites(n int) bool {
+	f := &s.fusedFlusher
+	failed := false
+	for _, err := range f.dmlErrs[:n] {
+		failed = failed || err != nil
+	}
+	if !failed {
+		if pre := prebakedPipeBinDMLReplies(f.dmlAffected[:n]); pre != nil {
+			_, err := s.conn.Write(pre)
+			return err == nil
+		}
+	}
+	for i := range n {
+		var err error
+		if failure := f.dmlErrs[i]; failure != nil {
+			f.dmlErrs[i] = nil
+			err = s.writeBinaryError(binStatusError, failure.Error())
+		} else {
+			reply := [binReplyHdrLen]byte{binStatusOK}
+			binary.BigEndian.PutUint32(reply[1:5], uint32(f.dmlAffected[i]))
+			_, err = s.conn.Write(reply[:])
+		}
+		if err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *session) tryExecBinaryDMLBatch(
 	stmt *prepared,
-	be BackendDirectPGv3ExecInt64Batch,
 	flags byte,
 	nParams int,
 	stmtID uint32,
@@ -380,37 +403,11 @@ func (s *session) tryExecBinaryDMLBatch(
 	if k < 2 {
 		return false, true
 	}
-	affected := s.fusedFlusher.dmlAffected[:k]
-	bh, berr := be.ExecDirectPGv3Int64Batch(s.operationContext(), paramsBuf[:k], nParams, affected)
-	if !bh && berr == nil {
+	if !s.runWrites(stmt, k) {
 		return false, true
 	}
 	_, _ = s.r.br.Discard(off)
-	if berr != nil {
-		_ = s.writeBinaryError(binStatusError, berr.Error())
-		return true, true
-	}
-	if pre := prebakedPipeBinDMLReplies(affected); pre != nil {
-		_, werr := s.conn.Write(pre)
-		return true, werr == nil
-	}
-	need := k * binReplyHdrLen
-	out := s.w.buf[:0]
-	if cap(out) < need {
-		out = make([]byte, need)
-	} else {
-		out = out[:need]
-	}
-	for i := range k {
-		base := i * binReplyHdrLen
-		out[base] = binStatusOK
-		binary.BigEndian.PutUint32(out[base+1:base+5], uint32(affected[i]))
-		binary.BigEndian.PutUint32(out[base+5:base+9], 0)
-	}
-	s.w.buf = out
-	_, werr := s.conn.Write(out)
-	s.w.buf = out[:0]
-	return true, werr == nil
+	return true, s.writeBinaryWrites(k)
 }
 
 func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, nParams int) bool {
@@ -419,21 +416,10 @@ func (s *session) execBinaryWorker(stmt *prepared, flags byte, params [2]int64, 
 		return true
 	}
 	if !stmt.runtime.ReturnsRows() {
-		kind := stmt.runtime.Kind()
-		if de, ok := stmt.runtime.(BackendDirectPGv3ExecInt64); ok && (kind == sqlast.KindUpdate || kind == sqlast.KindDelete) &&
-			(stmt.paramOrder == nil || (nParams == 1 && stmt.paramOrder[0] == 1) || (nParams == 2 && stmt.paramOrder[0] == 1 && stmt.paramOrder[1] == 2)) {
-			affected, handled, err := de.ExecDirectPGv3Int64(s.operationContext(), params, nParams)
-			if handled {
-				if err != nil {
-					_ = s.writeBinaryError(binStatusError, err.Error())
-					return true
-				}
-				var out [binReplyHdrLen]byte
-				out[0] = binStatusOK
-				binary.BigEndian.PutUint32(out[1:5], uint32(affected))
-				binary.BigEndian.PutUint32(out[5:9], 0)
-				_, werr := s.conn.Write(out[:])
-				return werr == nil
+		if stmt.writesInOrder(nParams) && stmt.runtime.Kind() != sqlast.KindInsert {
+			s.fusedFlusher.dmlParams[0] = params
+			if s.runWrites(stmt, 1) {
+				return s.writeBinaryWrites(1)
 			}
 		}
 		var argsBuf [16]any
@@ -646,13 +632,7 @@ func (s *session) tryBinaryDMLInline(data []byte, rc *reactorConn) (consumed int
 		if stmt.runtime == nil || stmt.runtime.ReturnsRows() {
 			return 0, false, true
 		}
-		kind := stmt.runtime.Kind()
-		if kind != sqlast.KindUpdate && kind != sqlast.KindDelete {
-			return 0, false, true
-		}
-		if stmt.paramOrder != nil &&
-			!(nParams == 1 && len(stmt.paramOrder) == 1 && stmt.paramOrder[0] == 1) &&
-			!(nParams == 2 && len(stmt.paramOrder) == 2 && stmt.paramOrder[0] == 1 && stmt.paramOrder[1] == 2) {
+		if !stmt.writesInOrder(nParams) || stmt.runtime.Kind() == sqlast.KindInsert {
 			return 0, false, true
 		}
 		paramsBuf := &s.fusedFlusher.dmlParams
@@ -675,74 +655,10 @@ func (s *session) tryBinaryDMLInline(data []byte, rc *reactorConn) (consumed int
 			k++
 			off += reqLen
 		}
-		var derr error
-		var affSlice []int64
-		var singleAff int64
-		if k >= 2 {
-			be, ok := stmt.runtime.(BackendDirectPGv3ExecInt64Batch)
-			if !ok {
-				k = 1
-				off = reqLen
-			} else {
-				affSlice = s.fusedFlusher.dmlAffected[:k]
-				bh, berr := be.ExecDirectPGv3Int64Batch(s.operationContext(), paramsBuf[:k], nParams, affSlice)
-				if !bh && berr == nil {
-					return 0, false, true
-				}
-				derr = berr
-			}
+		if !s.runWrites(stmt, k) {
+			return 0, false, true
 		}
-		if k == 1 {
-			de, ok := stmt.runtime.(BackendDirectPGv3ExecInt64)
-			if !ok {
-				return 0, false, true
-			}
-			var sh bool
-			singleAff, sh, derr = de.ExecDirectPGv3Int64(s.operationContext(), firstParams, nParams)
-			if !sh {
-				return 0, false, true
-			}
-		}
-		if derr != nil {
-			_ = s.writeBinaryError(binStatusError, derr.Error())
-			return off, true, true
-		}
-		if k >= 2 {
-			if pre := prebakedPipeBinDMLReplies(affSlice); pre != nil {
-				_, werr := rc.Write(pre)
-				return off, true, werr == nil
-			}
-			need := k * binReplyHdrLen
-			out := s.w.buf[:0]
-			if cap(out) < need {
-				out = make([]byte, need)
-			} else {
-				out = out[:need]
-			}
-			for i := range k {
-				base := i * binReplyHdrLen
-				out[base] = binStatusOK
-				binary.BigEndian.PutUint32(out[base+1:base+5], uint32(affSlice[i]))
-				binary.BigEndian.PutUint32(out[base+5:base+9], 0)
-			}
-			s.w.buf = out
-			_, werr := rc.Write(out)
-			s.w.buf = out[:0]
-			return off, true, werr == nil
-		}
-		if singleAff == 1 {
-			_, werr := rc.Write(pipeBinAffected1Replies[:binReplyHdrLen])
-			return off, true, werr == nil
-		}
-		if singleAff == 0 {
-			_, werr := rc.Write(pipeBinAffected0Replies[:binReplyHdrLen])
-			return off, true, werr == nil
-		}
-		var out [binReplyHdrLen]byte
-		out[0] = binStatusOK
-		binary.BigEndian.PutUint32(out[1:5], uint32(singleAff))
-		_, werr := rc.Write(out[:])
-		return off, true, werr == nil
+		return off, true, s.writeBinaryWrites(k)
 
 	case binOpExecTypedInsert:
 		insRows := &s.fusedFlusher.insRows
@@ -754,8 +670,7 @@ func (s *session) tryBinaryDMLInline(data []byte, rc *reactorConn) (consumed int
 		if stmt.runtime == nil || stmt.runtime.ReturnsRows() || stmt.runtime.Kind() != sqlast.KindInsert {
 			return 0, false, true
 		}
-		ib, ok := stmt.runtime.(BackendDirectPGv3InsertBatch)
-		if !ok {
+		if !stmt.writesInOrder(nParams) {
 			return 0, false, true
 		}
 		k := 1
@@ -767,21 +682,10 @@ func (s *session) tryBinaryDMLInline(data []byte, rc *reactorConn) (consumed int
 			k++
 			off += c
 		}
-		affSlice := s.fusedFlusher.dmlAffected[:k]
-		ih, derr := ib.ExecDirectPGv3InsertBatch(s.operationContext(), insRows[:k], nParams, affSlice)
-		if !ih && derr == nil {
+		if !s.runWrites(stmt, k) {
 			return 0, false, true
 		}
-		if derr != nil {
-			for range k {
-				if err := s.writeBinaryError(binStatusError, derr.Error()); err != nil {
-					return off, true, false
-				}
-			}
-			return off, true, true
-		}
-		_, werr := rc.Write(pipeBinAffected1Replies[:k*binReplyHdrLen])
-		return off, true, werr == nil
+		return off, true, s.writeBinaryWrites(k)
 
 	default:
 		return 0, false, true
@@ -1030,8 +934,7 @@ func (s *session) handleBinaryTypedInsert() bool {
 		_ = s.writeBinaryError(binStatusError, "statement does not support typed insert")
 		return false
 	}
-	ib, ok := stmt.runtime.(BackendDirectPGv3InsertBatch)
-	if !ok {
+	if !stmt.writesInOrder(nParams) {
 		_ = s.writeBinaryError(binStatusError, "statement does not support typed insert")
 		return false
 	}
@@ -1099,27 +1002,20 @@ func (s *session) handleBinaryTypedInsert() bool {
 			discardBytes = off
 		}
 	}
-	affected := s.fusedFlusher.dmlAffected[:k]
-	handled, derr := ib.ExecDirectPGv3InsertBatch(s.operationContext(), insRows[:k], nParams, affected)
+	handled := s.runWrites(stmt, k)
 	s.w.buf = s.w.buf[:0]
 	if discardBytes > 0 {
 		_, _ = s.r.br.Discard(discardBytes)
 	}
-	if !handled || derr != nil {
-		msg := "typed insert declined"
-		if derr != nil {
-			msg = derr.Error()
-		}
-		for range k {
-			if err := s.writeBinaryError(binStatusError, msg); err != nil {
-				return false
-			}
-		}
-		return true
+	if handled {
+		return s.writeBinaryWrites(k)
 	}
-	// Pre-baked reply stamp emitted only after DataSync succeeded.
-	_, werr := s.conn.Write(pipeBinAffected1Replies[:k*binReplyHdrLen])
-	return werr == nil
+	for range k {
+		if err := s.writeBinaryError(binStatusError, "typed insert declined"); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // ExecTypedInsertPipeline writes len(rows) binOpExecTypedInsert frames in one

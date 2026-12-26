@@ -809,6 +809,14 @@ func (p *Prepared) pinLayout(before *catalogLayoutIdentity) {
 	}
 }
 
+// Tree is the parsed statement, which the caller must not change.
+func (p *Prepared) Tree() *sqlast.Statement {
+	if p == nil || p.statement == nil {
+		return nil
+	}
+	return p.statement.tree
+}
+
 // ReusableForParse reports whether the preparation may serve a repeated
 // parse of the same statement text: the session is usable and the
 // catalog/layout generation the plan was lowered against still governs.

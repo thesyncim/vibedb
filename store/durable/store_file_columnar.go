@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/bits"
 	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -741,7 +742,7 @@ func (c *Table) getColumnarAtState(
 			if !ok {
 				return false, storeio.ErrCommonPrimaryLeafCorrupt
 			}
-			rowIdx, found = slices.BinarySearchFunc(keys, key, bytes.Compare)
+			rowIdx, found = sort.Find(len(keys), func(i int) int { return bytes.Compare(key, keys[i]) })
 		}
 		if !found {
 			return false, nil

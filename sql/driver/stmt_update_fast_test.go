@@ -2,6 +2,7 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -232,7 +233,9 @@ func TestExecDirectPGv3Int64Batch(t *testing.T) {
 	sess.conn.db.mu.RUnlock()
 
 	before := col.Stats()
-	handled, err := updAdd1.ExecDirectPGv3Int64Batch(ctx, params, 1, out)
+	errs := make([]error, 16)
+	handled := updAdd1.ExecDirectPGv3Int64Batch(ctx, params, 1, out, errs)
+	err = errors.Join(errs...)
 	if err != nil || !handled {
 		t.Fatalf("batch: handled=%v err=%v", handled, err)
 	}
@@ -250,11 +253,12 @@ func TestExecDirectPGv3Int64Batch(t *testing.T) {
 	// Prove 0.00 allocs/run warm for K=8.
 	warmParams := [][2]int64{{1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}, {6, 0}, {7, 0}, {8, 0}}
 	warmOut := make([]int64, len(warmParams))
-	if h, werr := updAdd1.ExecDirectPGv3Int64Batch(ctx, warmParams, 1, warmOut); werr != nil || !h {
-		t.Fatalf("pre-warm batch: h=%v err=%v", h, werr)
+	if h := updAdd1.ExecDirectPGv3Int64Batch(ctx, warmParams, 1, warmOut, errs); errs[0] != nil || !h {
+		t.Fatalf("pre-warm batch: h=%v err=%v", h, errs[0])
 	}
 	allocs := testing.AllocsPerRun(20, func() {
-		h, werr := updAdd1.ExecDirectPGv3Int64Batch(ctx, warmParams, 1, warmOut)
+		h := updAdd1.ExecDirectPGv3Int64Batch(ctx, warmParams, 1, warmOut, errs)
+		werr := errs[0]
 		if werr != nil || !h {
 			t.Fatalf("warm batch: h=%v err=%v", h, werr)
 		}

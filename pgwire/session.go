@@ -1078,7 +1078,11 @@ func (s *session) dispatch(tag byte, body []byte) error {
 	defer s.msg.releaseBodyViews()
 	if tag == msgBind && !s.failed && len(s.directPending) == 0 {
 		s.stampMessage()
-		if handled, ferr := s.tryFusedBindExecuteSyncRaw(body); handled {
+		handled, ferr := s.tryFusedBindExecuteSyncRaw(body)
+		if !handled {
+			handled, ferr = s.tryFusedWrites(body)
+		}
+		if handled {
 			s.endImplicitTransaction()
 			return ferr
 		}
