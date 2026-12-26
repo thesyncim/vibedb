@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/replication"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -164,16 +165,25 @@ func declareDevTable(createTable string, indexes, globals []string) (devTablePro
 	// globally across shards (SQLSTATE 23505) without emitting untracked local
 	// unique indexes in shards.
 	var uniquePathSets [][]string
-	seenUniqueSet := make(map[string]bool)
+	var seenUniqueSet bytemap.Set
+	var keyBuf []byte
+	joinUniqueKey := func(ptrs []string) []byte {
+		keyBuf = keyBuf[:0]
+		for i, p := range ptrs {
+			if i > 0 {
+				keyBuf = append(keyBuf, 0)
+			}
+			keyBuf = append(keyBuf, p...)
+		}
+		return keyBuf
+	}
 	addUniqueSet := func(ptrs []string) {
 		if len(ptrs) == 0 || slices.Equal(ptrs, primaryKeys) {
 			return
 		}
-		key := strings.Join(ptrs, "\x00")
-		if seenUniqueSet[key] {
+		if !seenUniqueSet.Add(joinUniqueKey(ptrs)) {
 			return
 		}
-		seenUniqueSet[key] = true
 		uniquePathSets = append(uniquePathSets, ptrs)
 	}
 	hasInlineUnique := len(tree.CreateTable.UniqueConstraints) != 0
@@ -207,11 +217,11 @@ func declareDevTable(createTable string, indexes, globals []string) (devTablePro
 		effectiveCreateTable = gateway.RenderReplicatedCreateTable(tree.CreateTable)
 	}
 	if len(uniquePathSets) != 0 {
-		existingUniqueSets := make(map[string]bool)
-		usedNames := make(map[string]bool)
+		var existingUniqueSets bytemap.Set
+		var usedNames bytemap.Set
 		for _, source := range effectiveIndexes {
 			if st, pErr := sqlast.ParseStatement(source); pErr == nil && st.CreateIndex != nil {
-				usedNames[st.CreateIndex.Name] = true
+				usedNames.AddString(st.CreateIndex.Name)
 				if st.CreateIndex.Unique && len(st.CreateIndex.Paths) >= 1 && len(st.CreateIndex.Paths) <= 4 {
 					ptrs := make([]string, 0, len(st.CreateIndex.Paths))
 					valid := true
@@ -223,14 +233,14 @@ func declareDevTable(createTable string, indexes, globals []string) (devTablePro
 						ptrs = append(ptrs, string(p.AppendPointer(nil)))
 					}
 					if valid {
-						existingUniqueSets[strings.Join(ptrs, "\x00")] = true
+						existingUniqueSets.Add(joinUniqueKey(ptrs))
 					}
 				}
 			}
 		}
 		ordinal := 0
 		for _, ptrs := range uniquePathSets {
-			if existingUniqueSets[strings.Join(ptrs, "\x00")] {
+			if existingUniqueSets.Has(joinUniqueKey(ptrs)) {
 				continue
 			}
 			colIdents := make([]string, len(ptrs))
@@ -245,16 +255,16 @@ func declareDevTable(createTable string, indexes, globals []string) (devTablePro
 				}
 			}
 			candidate := "uq_" + strings.ToLower(strings.Join(colIdents, "_"))
-			if !validDevTableIdentifier(candidate) || len(name)+2+len(candidate) > 63 || usedNames[candidate] {
+			if !validDevTableIdentifier(candidate) || len(name)+2+len(candidate) > 63 || usedNames.HasString(candidate) {
 				for {
 					ordinal++
 					candidate = fmt.Sprintf("uq_%d", ordinal)
-					if !usedNames[candidate] {
+					if !usedNames.HasString(candidate) {
 						break
 					}
 				}
 			}
-			usedNames[candidate] = true
+			usedNames.AddString(candidate)
 			effectiveIndexes = append(effectiveIndexes,
 				fmt.Sprintf("CREATE UNIQUE INDEX %s ON %s (%s)", candidate, name, strings.Join(colExprs, ", ")))
 		}
@@ -262,7 +272,8 @@ func declareDevTable(createTable string, indexes, globals []string) (devTablePro
 
 	table := devTableProvision{Table: name, PrimaryKeys: primaryKeys,
 		CreateTable: effectiveCreateTable, Indexes: effectiveIndexes}
-	declared := make(map[string]bool, len(effectiveIndexes))
+	var declared bytemap.Table[uint8]
+	declared.Reserve(len(effectiveIndexes))
 	for _, source := range effectiveIndexes {
 		statement, err := sqlast.ParseStatement(source)
 		if err != nil || statement.CreateIndex == nil {
@@ -278,17 +289,21 @@ func declareDevTable(createTable string, indexes, globals []string) (devTablePro
 		if index.Table != name {
 			return devTableProvision{}, fmt.Errorf("%w: index %q names table %q, not %q", errDevCluster, index.Name, index.Table, name)
 		}
-		if _, duplicate := declared[index.Name]; duplicate {
+		if declared.HasString(index.Name) {
 			return devTableProvision{}, fmt.Errorf("%w: index %q is declared twice", errDevCluster, index.Name)
 		}
-		declared[index.Name] = index.Unique
+		var flag uint8
+		if index.Unique {
+			flag = 1
+		}
+		declared.PutString(index.Name, flag)
 	}
 	for i, global := range globals {
-		unique, found := declared[global]
+		uniqueFlag, found := declared.GetString(global)
 		switch {
 		case !found:
 			return devTableProvision{}, fmt.Errorf("%w: --global-index %q names no index of table %q", errDevCluster, global, name)
-		case unique:
+		case uniqueFlag != 0:
 			return devTableProvision{}, fmt.Errorf("%w: --global-index %q is UNIQUE and therefore already global", errDevCluster, global)
 		case slices.Contains(globals[:i], global):
 			return devTableProvision{}, fmt.Errorf("%w: --global-index %q is repeated", errDevCluster, global)
@@ -386,14 +401,14 @@ func devTableRelationNames(table devTableProvision) ([]string, error) {
 // or relation that another declaration owns, in either direction; refusing at
 // planning time keeps a collision from surfacing only after preparation.
 func checkDevTableRelationNames(inventory devTableInventory, declared devTableProvision) error {
-	owned := make(map[string]bool)
+	var owned bytemap.Set
 	for _, table := range inventory.Tables {
 		names, err := devTableRelationNames(table)
 		if err != nil {
 			return err
 		}
 		for _, name := range names {
-			owned[name] = true
+			owned.AddString(name)
 		}
 	}
 	names, err := devTableRelationNames(declared)
@@ -401,7 +416,7 @@ func checkDevTableRelationNames(inventory devTableInventory, declared devTablePr
 		return err
 	}
 	for _, name := range names {
-		if owned[name] {
+		if owned.HasString(name) {
 			return fmt.Errorf("%w: table %q relation %q is already owned by another table", errDevCluster, declared.Table, name)
 		}
 	}
@@ -421,7 +436,7 @@ func partitionDevGlobalIndexes(schemas, globals []string) ([][]string, error) {
 	if len(globals) == 0 {
 		return result, nil
 	}
-	declared := make([]map[string]bool, len(schemas))
+	declared := make([]bytemap.Set, len(schemas))
 	for i, path := range schemas {
 		raw, err := readDevFile(path, sqldriver.ReplicatedChildSchemaMaxBytes)
 		if err != nil {
@@ -431,16 +446,16 @@ func partitionDevGlobalIndexes(schemas, globals []string) ([][]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		declared[i] = make(map[string]bool, len(table.Indexes))
+		declared[i].Reserve(len(table.Indexes))
 		for _, source := range table.Indexes {
 			statement, _ := sqlast.ParseStatement(source)
-			declared[i][statement.CreateIndex.Name] = true
+			declared[i].AddString(statement.CreateIndex.Name)
 		}
 	}
 	for _, global := range globals {
 		owner := -1
 		for i := range schemas {
-			if !declared[i][global] {
+			if !declared[i].HasString(global) {
 				continue
 			}
 			if owner >= 0 {

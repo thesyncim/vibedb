@@ -26,6 +26,20 @@ import (
 	"github.com/thesyncim/vibedb/internal/statstatements"
 )
 
+func BenchmarkParsePrometheusLabels(b *testing.B) {
+	const raw = `profile="gateway",certificate="leaf",current="1.1",min_supported="1.0",max_supported="1.1"`
+	var dst promLabels
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		dst.index.Reset()
+		dst.vals = dst.vals[:0]
+		dst.spans = dst.spans[:0]
+		appendPrometheusLabels(&dst, raw)
+		_ = dst.equal("profile", "gateway")
+	}
+}
+
 func TestClusterDoctorHealthyClusterExit0(t *testing.T) {
 	now := time.Now().UTC()
 	recentBackup := now.Add(-2 * time.Hour).Unix()

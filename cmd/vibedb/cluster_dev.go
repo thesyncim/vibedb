@@ -12,7 +12,6 @@ import (
 	"encoding/asn1"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -35,6 +34,7 @@ import (
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/hotshard"
 	"github.com/thesyncim/vibedb/internal/loopbackport"
@@ -217,8 +217,8 @@ func cloneDevReadAuthority(config *devReadAuthority) *devReadAuthority {
 // performs the complete strict grammar check; this launcher check binds every
 // generated child artifact back to the cluster's immutable feature section.
 func validateDevReadAuthorityRaw(raw []byte, expected *devReadAuthority) error {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	fields, err := devManifestFields(raw, nil)
+	if err != nil {
 		// Before the read-authority section was introduced, restart validation
 		// retained opaque child artifacts as-is. Preserve that default-off
 		// resume contract, while enabled clusters still require a structured
@@ -231,8 +231,8 @@ func validateDevReadAuthorityRaw(raw []byte, expected *devReadAuthority) error {
 	return validateDevReadAuthorityFields(fields, expected)
 }
 
-func validateDevReadAuthorityFields(fields map[string]json.RawMessage, expected *devReadAuthority) error {
-	encoded, present := fields["read_authority"]
+func validateDevReadAuthorityFields(fields devManifestFieldMap, expected *devReadAuthority) error {
+	encoded, present := fields.get("read_authority")
 	if !present {
 		if expected == nil {
 			return nil
@@ -1925,11 +1925,11 @@ func devPhysicalDDLSocket(manifest devClusterManifest) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &fields); err != nil {
+		fields, err := devManifestFields(raw, nil)
+		if err != nil {
 			return "", errors.Join(errDevCluster, err)
 		}
-		gatewayRaw, ok := fields["gateway"]
+		gatewayRaw, ok := fields.get("gateway")
 		if !ok || len(gatewayRaw) == 0 {
 			return "", errDevCluster
 		}
@@ -2169,17 +2169,17 @@ func reserveDevPortsUsing(count int, reservedAddresses []string, listen func(str
 	if count < 0 {
 		return nil, errDevCluster
 	}
-	seen := make(map[string]bool, len(reservedAddresses))
+	var seen bytemap.Set
+	seen.Reserve(len(reservedAddresses))
 	for _, address := range reservedAddresses {
 		if address == "" {
 			continue
 		}
-		if !validDevPGAddress(address) || seen[address] {
+		if !validDevPGAddress(address) || !seen.AddString(address) {
 			return nil, fmt.Errorf("%w: requested listener endpoints must be distinct literal loopback addresses", errDevCluster)
 		}
-		seen[address] = true
 	}
-	listeners := make([]net.Listener, 0, count+len(seen))
+	listeners := make([]net.Listener, 0, count+seen.Len())
 	defer func() {
 		for index := len(listeners) - 1; index >= 0; index-- {
 			err = errors.Join(err, listeners[index].Close())
@@ -2470,22 +2470,22 @@ func devReplicaControlConfig(cluster devClusterManifest) (devReplicaControlManif
 	// A physical node can host one member in each independent group. The
 	// gateway control grammar is node-wide, so collapse those repeated roster
 	// entries while proving that every group agrees on its shared listeners.
-	shards := make(map[string]devReplicaControlShard, len(cluster.Members))
+	var shardIndex bytemap.Table[uint32]
+	shardIndex.Reserve(len(cluster.Members))
+	manifest.ShardEndpoints = make([]devReplicaControlShard, 0, len(cluster.Members))
 	for _, roleMembers := range members {
 		for _, member := range roleMembers {
 			candidate := devReplicaControlShard{Node: member.Node, ControlAddress: member.Control,
 				SplitSnapshotAddress: member.Snapshot}
-			if prior, found := shards[member.Node]; found {
-				if prior != candidate {
+			if idx, found := shardIndex.GetString(member.Node); found {
+				if manifest.ShardEndpoints[idx] != candidate {
 					return devReplicaControlManifest{}, errDevCluster
 				}
 				continue
 			}
-			shards[member.Node] = candidate
+			shardIndex.PutString(member.Node, uint32(len(manifest.ShardEndpoints)))
+			manifest.ShardEndpoints = append(manifest.ShardEndpoints, candidate)
 		}
-	}
-	for _, shard := range shards {
-		manifest.ShardEndpoints = append(manifest.ShardEndpoints, shard)
 	}
 	sort.Slice(manifest.ShardEndpoints, func(left, right int) bool {
 		return manifest.ShardEndpoints[left].Node < manifest.ShardEndpoints[right].Node
@@ -2623,29 +2623,42 @@ func validDevManifest(m devClusterManifest, root string) bool {
 	// The gateway-control socket is a different service from a physical
 	// node's shard-control socket. Address ownership therefore allows repeated
 	// role entries only when they resolve to the same physical node.
-	addressOwners := map[string]string{m.ClientEndpoint: "client", m.GatewayControl: "gateway-control"}
-	nodes := map[string]struct{}{m.GatewayNode: {}, m.ClientNode: {}}
-	stores := make(map[string]struct{}, len(m.Members)+len(m.LedgerMembers)+len(m.DataMembers))
-	physicalByNode := make(map[string]int, len(m.NodeManifests))
-	physicalListeners := make(map[string]devPrepareListeners, len(m.NodeManifests))
-	seenPhysicalNodes := make(map[string]struct{}, len(m.NodeManifests))
-	gatewayByNode := make(map[string]struct{}, len(m.NodeManifests))
+	const (
+		ownerClient         uint32 = 0
+		ownerGatewayControl uint32 = 1
+		ownerNodeBase       uint32 = 2
+	)
+	var addressOwners bytemap.Table[uint32]
+	addressOwners.PutString(m.ClientEndpoint, ownerClient)
+	addressOwners.PutString(m.GatewayControl, ownerGatewayControl)
+	var nodes bytemap.Set
+	nodes.AddString(m.GatewayNode)
+	nodes.AddString(m.ClientNode)
+	var stores bytemap.Set
+	stores.Reserve(len(m.Members) + len(m.LedgerMembers) + len(m.DataMembers))
+	var physicalByNode bytemap.Table[uint32]
+	physicalByNode.Reserve(len(m.NodeManifests))
+	var physicalListenersIdx bytemap.Table[uint32]
+	physicalListeners := make([]devPrepareListeners, 0, len(m.NodeManifests))
+	var seenPhysicalNodes bytemap.Set
+	var gatewayByNode bytemap.Set
+	var nonPhysicalOwners bytemap.Table[uint32]
+	nextOwner := ownerNodeBase + uint32(len(m.NodeManifests))
 	if physical {
 		for index, node := range m.NodeManifests {
 			if _, err := decodeDev16(node.Node); err != nil || node.Node == m.ClientNode {
 				return false
 			}
-			if _, duplicate := physicalByNode[node.Node]; duplicate {
+			if physicalByNode.HasString(node.Node) {
 				return false
 			}
-			physicalByNode[node.Node] = index
+			physicalByNode.PutString(node.Node, uint32(index))
 			if _, err := decodeDev16(node.GatewayNode); err != nil || node.GatewayNode == node.Node || node.GatewayNode == m.ClientNode {
 				return false
 			}
-			if _, duplicate := gatewayByNode[node.GatewayNode]; duplicate {
+			if !gatewayByNode.AddString(node.GatewayNode) {
 				return false
 			}
-			gatewayByNode[node.GatewayNode] = struct{}{}
 			if node.GatewayNode == m.GatewayNode && index != 0 {
 				return false
 			}
@@ -2677,14 +2690,15 @@ func validDevManifest(m devClusterManifest, root string) bool {
 			if node.GatewayNode == m.GatewayNode && node.GatewayControl != m.GatewayControl {
 				return false
 			}
+			nodeOwner := ownerNodeBase + uint32(index)
 			for _, address := range []string{node.GatewayControl, node.FrontendListen} {
-				if owner, exists := addressOwners[address]; exists && owner != "client" && owner != "gateway-control" {
+				if owner, exists := addressOwners.GetString(address); exists && owner != ownerClient && owner != ownerGatewayControl {
 					return false
 				}
 				if address == m.ClientEndpoint && index != 0 || address == m.GatewayControl && node.GatewayNode != m.GatewayNode {
 					return false
 				}
-				addressOwners[address] = "physical:" + node.Node
+				addressOwners.PutString(address, nodeOwner)
 			}
 			for ordinal, groupRoot := range node.Groups {
 				if groupRoot != filepath.Join(filepath.Dir(node.ServeManifest), fmt.Sprintf("group-%d", ordinal)) {
@@ -2693,12 +2707,15 @@ func validDevManifest(m devClusterManifest, root string) bool {
 				paths = append(paths, groupRoot)
 			}
 		}
-		if len(physicalByNode) != int(m.PhysicalNodes) || physicalByNode[m.NodeManifests[0].Node] != 0 || m.NodeManifests[0].GatewayNode != m.GatewayNode {
+		firstPhysicalIdx, _ := physicalByNode.GetString(m.NodeManifests[0].Node)
+		if physicalByNode.Len() != int(m.PhysicalNodes) || firstPhysicalIdx != 0 || m.NodeManifests[0].GatewayNode != m.GatewayNode {
 			return false
 		}
 	}
+	var roleNodes bytemap.Set
+	var localAddresses bytemap.Set
 	for roleIndex, members := range [][]devClusterMember{m.Members, m.LedgerMembers, m.DataMembers} {
-		roleNodes := make(map[string]struct{}, len(members))
+		roleNodes.Reset()
 		for index, member := range members {
 			if !physical {
 				paths = append(paths, member.ServeManifest)
@@ -2712,16 +2729,18 @@ func validDevManifest(m devClusterManifest, root string) bool {
 			if _, err := decodeDev16(member.Store); err != nil {
 				return false
 			}
-			if _, duplicate := roleNodes[member.Node]; duplicate {
+			if !roleNodes.AddString(member.Node) {
 				return false
 			}
-			roleNodes[member.Node] = struct{}{}
+			var memberOwner uint32
 			if physical {
-				physicalIndex, found := physicalByNode[member.Node]
+				physicalIndexU, found := physicalByNode.GetString(member.Node)
+				physicalIndex := int(physicalIndexU)
 				if !found || member.PhysicalNode != member.Node || member.ServeManifest != m.NodeManifests[physicalIndex].ServeManifest {
 					return false
 				}
-				seenPhysicalNodes[member.Node] = struct{}{}
+				memberOwner = ownerNodeBase + physicalIndexU
+				seenPhysicalNodes.AddString(member.Node)
 				placement := devPhysicalPlacement(int(m.PhysicalNodes), roleIndex)
 				if index >= len(placement) || placement[index] != physicalIndex {
 					return false
@@ -2733,65 +2752,76 @@ func validDevManifest(m devClusterManifest, root string) bool {
 					return false
 				}
 				listeners := devPrepareListeners{Peer: member.Peer, Native: member.Native, Snapshot: member.Snapshot, Control: member.Control}
-				if prior, exists := physicalListeners[member.Node]; exists && prior != listeners {
-					return false
-				}
-				physicalListeners[member.Node] = listeners
-				localAddresses := map[string]bool{m.NodeManifests[physicalIndex].FrontendListen: true, m.NodeManifests[physicalIndex].GatewayControl: true}
-				for _, address := range []string{member.Peer, member.Native, member.Snapshot, member.Control} {
-					if localAddresses[address] {
+				if priorIdx, exists := physicalListenersIdx.GetString(member.Node); exists {
+					if physicalListeners[priorIdx] != listeners {
 						return false
 					}
-					localAddresses[address] = true
+				} else {
+					physicalListenersIdx.PutString(member.Node, uint32(len(physicalListeners)))
+					physicalListeners = append(physicalListeners, listeners)
 				}
-			} else if member.PhysicalNode != "" || member.GroupRoot != "" {
+				localAddresses.Reset()
+				localAddresses.AddString(m.NodeManifests[physicalIndex].FrontendListen)
+				localAddresses.AddString(m.NodeManifests[physicalIndex].GatewayControl)
+				for _, address := range []string{member.Peer, member.Native, member.Snapshot, member.Control} {
+					if !localAddresses.AddString(address) {
+						return false
+					}
+				}
+			} else {
+				if member.PhysicalNode != "" || member.GroupRoot != "" {
+					return false
+				}
+				var ok bool
+				if memberOwner, ok = nonPhysicalOwners.GetString(member.Node); !ok {
+					memberOwner = nextOwner
+					nextOwner++
+					nonPhysicalOwners.PutString(member.Node, memberOwner)
+				}
+			}
+			if !stores.AddString(member.Store) {
 				return false
 			}
-			if _, duplicate := stores[member.Store]; duplicate {
-				return false
-			}
-			stores[member.Store] = struct{}{}
 			for _, address := range [...]string{member.Peer, member.Native, member.Snapshot, member.Control} {
 				if !validAddress(address) {
 					return false
 				}
-				if owner, duplicate := addressOwners[address]; duplicate {
-					if !physical || owner != "physical:"+member.Node {
+				if owner, duplicate := addressOwners.GetString(address); duplicate {
+					if !physical || owner != memberOwner {
 						return false
 					}
 				}
-				addressOwners[address] = "physical:" + member.Node
+				addressOwners.PutString(address, memberOwner)
 			}
 		}
 	}
 	if physical {
-		if len(seenPhysicalNodes) != len(m.NodeManifests) {
+		if seenPhysicalNodes.Len() != len(m.NodeManifests) {
 			return false
 		}
 		for index, node := range m.NodeManifests {
-			if _, storageIdentity := physicalByNode[node.GatewayNode]; storageIdentity || node.GatewayNode == m.ClientNode || node.GatewayNode == m.GatewayNode && index != 0 {
+			if physicalByNode.HasString(node.GatewayNode) || node.GatewayNode == m.ClientNode || node.GatewayNode == m.GatewayNode && index != 0 {
 				return false
 			}
 		}
 	} else {
 		for _, members := range [][]devClusterMember{m.Members, m.LedgerMembers, m.DataMembers} {
 			for _, member := range members {
-				if _, duplicate := nodes[member.Node]; duplicate {
+				if !nodes.AddString(member.Node) {
 					return false
 				}
-				nodes[member.Node] = struct{}{}
 			}
 		}
 	}
-	seenPaths := make(map[string]struct{}, len(paths))
+	var seenPaths bytemap.Set
+	seenPaths.Reserve(len(paths))
 	for _, p := range paths {
 		if !filepath.IsAbs(p) || p != filepath.Clean(p) || !strings.HasPrefix(p, root+string(filepath.Separator)) {
 			return false
 		}
-		if _, duplicate := seenPaths[p]; duplicate {
+		if !seenPaths.AddString(p) {
 			return false
 		}
-		seenPaths[p] = struct{}{}
 	}
 	return true
 }

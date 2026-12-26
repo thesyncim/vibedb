@@ -15,6 +15,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -287,17 +288,18 @@ func reserveDevPhysicalTablePlans(cluster *devClusterManifest, inventory devTabl
 	for index := range next {
 		next[index].Groups = append([]string(nil), next[index].Groups...)
 	}
-	seenNames, seenIDs, seenRoots := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	var seenNames, seenIDs, seenRoots bytemap.Set
 	for _, members := range [][]devClusterMember{cluster.Members, cluster.LedgerMembers, cluster.DataMembers} {
 		for _, member := range members {
-			seenRoots[member.GroupRoot], seenIDs[member.Store] = true, true
+			seenRoots.AddString(member.GroupRoot)
+			seenIDs.AddString(member.Store)
 		}
 	}
 	var priorOrdinal uint64
 	for tableIndex, table := range inventory.Tables {
 		declared, err := declareDevTable(table.CreateTable, table.Indexes, table.GlobalIndexes)
 		name := declared.Table
-		if err != nil || !sameDevTableDeclaration(declared, table) || !slices.Equal(declared.PrimaryKeys, table.PrimaryKeys) || seenNames[name] ||
+		if err != nil || !sameDevTableDeclaration(declared, table) || !slices.Equal(declared.PrimaryKeys, table.PrimaryKeys) || seenNames.HasString(name) ||
 			table.PlacementOrdinal >= inventory.NextPlacement || tableIndex > 0 && table.PlacementOrdinal <= priorOrdinal ||
 			len(table.GroupID) != 32 || table.Distribution != "table-"+name+"-"+table.GroupID[:12] {
 			return errors.Join(errDevCluster, err)
@@ -307,27 +309,24 @@ func reserveDevPhysicalTablePlans(cluster *devClusterManifest, inventory devTabl
 			return err
 		}
 		for _, relation := range relations {
-			if seenNames[relation] {
+			if !seenNames.AddString(relation) {
 				return fmt.Errorf("%w: relation %q is owned by two tables", errDevCluster, relation)
 			}
-			seenNames[relation] = true
 		}
 		priorOrdinal = table.PlacementOrdinal
 		for _, encoded := range append([]string{table.GroupID, table.ShardIncarnation}, table.Stores[:]...) {
-			if _, err := decodeDev16(encoded); err != nil || seenIDs[encoded] {
+			if _, err := decodeDev16(encoded); err != nil || !seenIDs.AddString(encoded) {
 				return errors.Join(errDevCluster, err)
 			}
-			seenIDs[encoded] = true
 		}
 		placement := devPhysicalPlacement(int(cluster.PhysicalNodes), int(table.PlacementOrdinal)+3)
 		for index, nodeIndex := range placement {
 			node := &next[nodeIndex]
 			groupRoot := table.GroupRoots[index]
 			ordinal, err := devPhysicalGroupOrdinal(filepath.Dir(node.ServeManifest), groupRoot)
-			if err != nil || table.PhysicalNodes[index] != node.Node || table.ServeManifests[index] != node.ServeManifest || seenRoots[groupRoot] || ordinal >= devPhysicalMaxGroups {
+			if err != nil || table.PhysicalNodes[index] != node.Node || table.ServeManifests[index] != node.ServeManifest || !seenRoots.AddString(groupRoot) || ordinal >= devPhysicalMaxGroups {
 				return errors.Join(errDevCluster, err)
 			}
-			seenRoots[groupRoot] = true
 			if ordinal == len(node.Groups) {
 				node.Groups = append(node.Groups, groupRoot)
 			} else if ordinal >= len(node.Groups) || node.Groups[ordinal] != groupRoot {
@@ -901,10 +900,13 @@ func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table de
 		profiles[0].LogicalSchemaDigest != replication.Digest(logical) {
 		return errDevCluster
 	}
-	byNode := make(map[string]string, len(members))
+	var byNode bytemap.Table[uint32]
+	byNode.Reserve(len(members))
+	childRoots := make([]string, 0, len(members))
 	boundMember := false
 	for _, member := range members {
-		byNode[member.Node] = filepath.Join(devMemberRoot(member), "split-children")
+		byNode.PutString(member.Node, uint32(len(childRoots)))
+		childRoots = append(childRoots, filepath.Join(devMemberRoot(member), "split-children"))
 		storeID, decodeErr := decodeDev16(member.Store)
 		if decodeErr != nil {
 			return decodeErr
@@ -917,13 +919,13 @@ func validateDevPhysicalTableSplitSource(root string, bundleRaw []byte, table de
 		return errDevCluster
 	}
 	for _, replica := range source.Replicas {
-		root, found := byNode[replica.Node]
-		if !found || replica.ChildRoot != root {
+		idx, found := byNode.GetString(replica.Node)
+		if !found || replica.ChildRoot != childRoots[idx] {
 			return errDevCluster
 		}
-		delete(byNode, replica.Node)
+		byNode.DeleteString(replica.Node)
 	}
-	if len(byNode) != 0 {
+	if byNode.Len() != 0 {
 		return errDevCluster
 	}
 	return nil
@@ -1067,11 +1069,11 @@ func reconcileDevPhysicalNodeGroup(member devClusterMember, appendMissing bool, 
 	if err := validateDevReadAuthorityFields(groupSource, expected); err != nil {
 		return fmt.Errorf("%w: group serving read authority: %v", errDevCluster, err)
 	}
-	split, err := devManifestFields(groupSource["split_control"], nil)
+	split, err := devManifestFields(groupSource.value("split_control"), nil)
 	if err != nil {
 		return fmt.Errorf("%w: group split-control child registry", errDevCluster)
 	}
-	bundleRaw, err := devGroupBundle(groupSource, split)
+	bundleRaw, err := devGroupBundle(&groupSource, &split)
 	if err != nil {
 		return err
 	}
@@ -1094,11 +1096,13 @@ func reconcileDevPhysicalNodeGroup(member devClusterMember, appendMissing bool, 
 		return fmt.Errorf("%w: retain node serving manifest: %v", errDevCluster, err)
 	}
 	groups = append(groups, bundleRaw)
-	source["groups"], err = json.Marshal(groups)
+	encodedGroups, err := json.Marshal(groups)
 	if err != nil {
 		return fmt.Errorf("%w: encode node group inventory: %v", errDevCluster, err)
 	}
-	order := devNodeRuntimeManifestOrder(source)
+	source.set("groups", encodedGroups)
+	var orderBuf [16]string
+	order := appendDevNodeRuntimeManifestOrder(orderBuf[:0], source)
 	raw, err := orderedDevManifestObject(source, order)
 	if err != nil {
 		return fmt.Errorf("%w: order node serving manifest: %v", errDevCluster, err)
@@ -1113,28 +1117,30 @@ func reconcileDevPhysicalNodeGroup(member devClusterMember, appendMissing bool, 
 // physical node runtime after appending a prepared group.  The optional
 // source seeds, catalog-genesis witness, read-authority proof, and embedded
 // gateway must all survive that rewrite in the order consumed by parseRF3Manifest.
-func devNodeRuntimeManifestOrder(fields map[string]json.RawMessage) []string {
-	order := make([]string, 0, 16)
-	if len(fields["node_log"]) != 0 {
-		order = append(order, "node_log")
-		if len(fields["node_incarnation"]) != 0 {
-			order = append(order, "node_incarnation")
+func devNodeRuntimeManifestOrder(fields devManifestFieldMap) []string {
+	return appendDevNodeRuntimeManifestOrder(make([]string, 0, 16), fields)
+}
+
+func appendDevNodeRuntimeManifestOrder(dst []string, fields devManifestFieldMap) []string {
+	if len(fields.value("node_log")) != 0 {
+		dst = append(dst, "node_log")
+		if len(fields.value("node_incarnation")) != 0 {
+			dst = append(dst, "node_incarnation")
 		}
 	}
-	order = append(order, "listeners", "tls", "authorization_policy")
-	for _, key := range []string{"bootstrap_gateway_seeds", "canonical_source_seeds"} {
-		if len(fields[key]) != 0 {
-			order = append(order, key)
+	dst = append(dst, "listeners", "tls", "authorization_policy")
+	for _, key := range [...]string{"bootstrap_gateway_seeds", "canonical_source_seeds"} {
+		if len(fields.value(key)) != 0 {
+			dst = append(dst, key)
 		}
 	}
-	order = append(order, "replica_control", "split_control")
-	for _, key := range []string{"catalog_genesis", "read_authority", "gateway"} {
-		if len(fields[key]) != 0 {
-			order = append(order, key)
+	dst = append(dst, "replica_control", "split_control")
+	for _, key := range [...]string{"catalog_genesis", "read_authority", "gateway"} {
+		if len(fields.value(key)) != 0 {
+			dst = append(dst, key)
 		}
 	}
-	order = append(order, "groups")
-	return order
+	return append(dst, "groups")
 }
 
 func retainDevPhysicalManifest(path string, raw []byte) error {
@@ -1253,11 +1259,13 @@ func withdrawDevPhysicalNodeGroup(serveManifest string, ordinal int) error {
 	case ordinal != len(groups)-1 || ordinal == 0:
 		return fmt.Errorf("%w: node group %d is not the newest group", errDevCluster, ordinal)
 	}
-	source["groups"], err = json.Marshal(groups[:ordinal])
+	encodedGroups, err := json.Marshal(groups[:ordinal])
 	if err != nil {
 		return err
 	}
-	raw, err := orderedDevManifestObject(source, devNodeRuntimeManifestOrder(source))
+	source.set("groups", encodedGroups)
+	var orderBuf [16]string
+	raw, err := orderedDevManifestObject(source, appendDevNodeRuntimeManifestOrder(orderBuf[:0], source))
 	if err != nil {
 		return err
 	}

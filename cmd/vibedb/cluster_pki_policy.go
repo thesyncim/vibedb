@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/clustercontrol"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -466,13 +467,14 @@ func mutatePolicyPrincipal(
 		if idx < 0 {
 			return 0, fmt.Errorf("principal %s not found in %s", nodeHex, policyPath)
 		}
-		drop := make(map[string]struct{}, len(revoke))
+		var drop bytemap.Set
+		drop.Reserve(len(revoke))
 		for _, c := range revoke {
-			drop[c] = struct{}{}
+			drop.AddString(c)
 		}
 		var kept []string
 		for _, c := range policy.Principals[idx].Capabilities {
-			if _, removed := drop[c]; !removed {
+			if !drop.HasString(c) {
 				kept = append(kept, c)
 			}
 		}
@@ -485,18 +487,24 @@ func mutatePolicyPrincipal(
 			policy.Principals[idx].Capabilities = kept
 		}
 	} else if len(grant) > 0 {
-		capSet := make(map[string]struct{}, len(grant))
+		var capSet bytemap.Set
+		capHint := len(grant)
+		if idx >= 0 {
+			capHint += len(policy.Principals[idx].Capabilities)
+		}
+		capSet.Reserve(capHint)
+		merged := make([]string, 0, capHint)
 		if idx >= 0 {
 			for _, c := range policy.Principals[idx].Capabilities {
-				capSet[c] = struct{}{}
+				if capSet.AddString(c) {
+					merged = append(merged, c)
+				}
 			}
 		}
 		for _, c := range grant {
-			capSet[c] = struct{}{}
-		}
-		merged := make([]string, 0, len(capSet))
-		for c := range capSet {
-			merged = append(merged, c)
+			if capSet.AddString(c) {
+				merged = append(merged, c)
+			}
 		}
 		if err := sortPolicyCapabilities(merged); err != nil {
 			return 0, err

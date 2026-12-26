@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
 	"github.com/thesyncim/vibedb/internal/statstatements"
 )
@@ -236,16 +237,20 @@ func resolveDoctorTargets(opts *doctorOptions) ([]doctorTarget, error) {
 	}
 
 	order := make([]string, 0)
-	roles := make(map[string]doctorTargetRole)
+	var roleIdx bytemap.Table[uint32]
+	roles := make([]doctorTargetRole, 0)
 	add := func(raw string, role doctorTargetRole) error {
 		u, err := normalizeEndpointURL(raw, defaultScheme)
 		if err != nil {
 			return err
 		}
-		if _, exists := roles[u]; !exists {
-			order = append(order, u)
+		if idx, exists := roleIdx.GetString(u); exists {
+			roles[idx] |= role
+			return nil
 		}
-		roles[u] |= role
+		roleIdx.PutString(u, uint32(len(roles)))
+		roles = append(roles, role)
+		order = append(order, u)
 		return nil
 	}
 
@@ -317,8 +322,8 @@ func resolveDoctorTargets(opts *doctorOptions) ([]doctorTarget, error) {
 	}
 
 	out := make([]doctorTarget, 0, len(order))
-	for _, u := range order {
-		out = append(out, doctorTarget{URL: u, Role: roles[u]})
+	for i, u := range order {
+		out = append(out, doctorTarget{URL: u, Role: roles[i]})
 	}
 	return out, nil
 }
@@ -946,23 +951,23 @@ func checkVersionSkew(probes []targetProbe) DoctorFinding {
 		maxSup  string
 	}
 	var observed []nodeVer
-	uniqueCurrent := make(map[string]struct{})
+	var uniqueCurrent bytemap.Set
 
 	for _, p := range probes {
 		if !p.reachable {
 			continue
 		}
 		if series := findMetrics(p.metrics, "vibedb_cluster_binary_version_info"); len(series) > 0 {
-			lbl := series[0].labels
+			lbl := &series[0].labels
 			nv := nodeVer{
 				target:  p.target.URL,
-				current: lbl["current"],
-				minSup:  lbl["min_supported"],
-				maxSup:  lbl["max_supported"],
+				current: lbl.get("current"),
+				minSup:  lbl.get("min_supported"),
+				maxSup:  lbl.get("max_supported"),
 			}
 			if nv.current != "" {
 				observed = append(observed, nv)
-				uniqueCurrent[nv.current] = struct{}{}
+				uniqueCurrent.AddString(nv.current)
 				continue
 			}
 		}
@@ -973,7 +978,7 @@ func checkVersionSkew(probes []targetProbe) DoctorFinding {
 				minSup:  p.status.MinSupported,
 				maxSup:  p.status.MaxSupported,
 			})
-			uniqueCurrent[p.status.Version] = struct{}{}
+			uniqueCurrent.AddString(p.status.Version)
 		}
 	}
 
@@ -986,7 +991,7 @@ func checkVersionSkew(probes []targetProbe) DoctorFinding {
 		}
 	}
 
-	if len(uniqueCurrent) == 1 {
+	if uniqueCurrent.Len() == 1 {
 		return DoctorFinding{
 			Status:  DoctorOK,
 			Check:   "version_skew",
@@ -1042,7 +1047,7 @@ func checkVersionSkew(probes []targetProbe) DoctorFinding {
 		Status:      DoctorWARN,
 		Check:       "version_skew",
 		Target:      "cluster",
-		Summary:     fmt.Sprintf("version skew detected (%d distinct versions across %d nodes)", len(uniqueCurrent), len(observed)),
+		Summary:     fmt.Sprintf("version skew detected (%d distinct versions across %d nodes)", uniqueCurrent.Len(), len(observed)),
 		Detail:      strings.Join(parts, ", "),
 		Remediation: "complete the rolling upgrade so all nodes converge on the target binary version",
 	}
@@ -1310,12 +1315,14 @@ func checkTLSCertExpiry(p targetProbe, opts doctorOptions, now time.Time) Doctor
 		if s.value <= 0 {
 			continue
 		}
-		src := fmt.Sprintf("metric:%s/%s", s.labels["profile"], s.labels["certificate"])
+		profile := s.labels.get("profile")
+		cert := s.labels.get("certificate")
+		src := fmt.Sprintf("metric:%s/%s", profile, cert)
 		e := certExpiry{source: src, notAfter: time.Unix(int64(s.value), 0).UTC()}
 		// A node older than vibedb_tls_cert_not_before_seconds leaves the
 		// lifetime unknown; the absolute thresholds then apply.
 		for _, b := range findMetrics(p.metrics, "vibedb_tls_cert_not_before_seconds") {
-			if b.value > 0 && b.labels["profile"] == s.labels["profile"] && b.labels["certificate"] == s.labels["certificate"] {
+			if b.value > 0 && b.labels.equal("profile", profile) && b.labels.equal("certificate", cert) {
 				e.notBefore = time.Unix(int64(b.value), 0).UTC()
 			}
 		}
@@ -1529,9 +1536,57 @@ func truncateSnippet(s string, maxLen int) string {
 
 // --- Zero-Dependency Prometheus Text Exposition Parser ---
 
+type promLabels struct {
+	index bytemap.Table[uint32]
+	vals  []byte
+	spans [][2]uint32
+}
+
+func (l *promLabels) set(key, val string) {
+	off := uint32(len(l.vals))
+	l.vals = append(l.vals, val...)
+	end := uint32(len(l.vals))
+	if idx, ok := l.index.GetString(key); ok {
+		l.spans[idx] = [2]uint32{off, end}
+		return
+	}
+	l.index.PutString(key, uint32(len(l.spans)))
+	l.spans = append(l.spans, [2]uint32{off, end})
+}
+
+func (l *promLabels) setBytes(key string, val []byte) {
+	off := uint32(len(l.vals))
+	l.vals = append(l.vals, val...)
+	end := uint32(len(l.vals))
+	if idx, ok := l.index.GetString(key); ok {
+		l.spans[idx] = [2]uint32{off, end}
+		return
+	}
+	l.index.PutString(key, uint32(len(l.spans)))
+	l.spans = append(l.spans, [2]uint32{off, end})
+}
+
+func (l *promLabels) get(key string) string {
+	idx, ok := l.index.GetString(key)
+	if !ok {
+		return ""
+	}
+	sp := l.spans[idx]
+	return string(l.vals[sp[0]:sp[1]])
+}
+
+func (l *promLabels) equal(key, val string) bool {
+	idx, ok := l.index.GetString(key)
+	if !ok {
+		return val == ""
+	}
+	sp := l.spans[idx]
+	return string(l.vals[sp[0]:sp[1]]) == val
+}
+
 type promSample struct {
 	name   string
-	labels map[string]string
+	labels promLabels
 	value  float64
 }
 
@@ -1553,7 +1608,7 @@ func parsePrometheusText(body []byte) []promSample {
 
 func parsePrometheusLine(line string) (promSample, bool) {
 	var name string
-	var labels map[string]string
+	var labels promLabels
 	var rest string
 
 	if brace := strings.IndexByte(line, '{'); brace >= 0 {
@@ -1562,7 +1617,7 @@ func parsePrometheusLine(line string) (promSample, bool) {
 		if closeBrace < 0 {
 			return promSample{}, false
 		}
-		labels = parsePrometheusLabels(line[brace+1 : closeBrace])
+		appendPrometheusLabels(&labels, line[brace+1:closeBrace])
 		rest = strings.TrimSpace(line[closeBrace+1:])
 	} else {
 		fields := strings.Fields(line)
@@ -1611,8 +1666,15 @@ func findClosingLabelBrace(line string, start int) int {
 	return -1
 }
 
-func parsePrometheusLabels(raw string) map[string]string {
-	labels := make(map[string]string)
+func parsePrometheusLabels(raw string) promLabels {
+	var labels promLabels
+	appendPrometheusLabels(&labels, raw)
+	return labels
+}
+
+func appendPrometheusLabels(labels *promLabels, raw string) {
+	var valStack [64]byte
+	valBuf := valStack[:0]
 	i := 0
 	n := len(raw)
 	for i < n {
@@ -1635,18 +1697,18 @@ func parsePrometheusLabels(raw string) map[string]string {
 			break
 		}
 		i++ // skip opening "
-		var val strings.Builder
+		valBuf = valBuf[:0]
 		for i < n {
 			if raw[i] == '\\' && i+1 < n {
 				switch raw[i+1] {
 				case 'n':
-					val.WriteByte('\n')
+					valBuf = append(valBuf, '\n')
 				case '\\':
-					val.WriteByte('\\')
+					valBuf = append(valBuf, '\\')
 				case '"':
-					val.WriteByte('"')
+					valBuf = append(valBuf, '"')
 				default:
-					val.WriteByte(raw[i+1])
+					valBuf = append(valBuf, raw[i+1])
 				}
 				i += 2
 				continue
@@ -1655,12 +1717,11 @@ func parsePrometheusLabels(raw string) map[string]string {
 				i++
 				break
 			}
-			val.WriteByte(raw[i])
+			valBuf = append(valBuf, raw[i])
 			i++
 		}
-		labels[key] = val.String()
+		labels.setBytes(key, valBuf)
 	}
-	return labels
 }
 
 func findMetrics(samples []promSample, name string) []promSample {
@@ -1686,7 +1747,7 @@ func firstMetricValue(samples []promSample, names ...string) (float64, bool) {
 
 func metricWithLabel(samples []promSample, name, labelKey, labelVal string) (float64, bool) {
 	for _, s := range samples {
-		if s.name == name && s.labels[labelKey] == labelVal {
+		if s.name == name && s.labels.equal(labelKey, labelVal) {
 			return s.value, true
 		}
 	}

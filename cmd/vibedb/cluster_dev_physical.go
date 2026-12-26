@@ -21,6 +21,7 @@ import (
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hotshard"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -671,15 +672,14 @@ func devPhysicalPGListens(single, multiple string, replicas, physical int) ([]st
 			return nil, fmt.Errorf("%w: --pg-listens needs exactly %d endpoints", errDevCluster, physical)
 		}
 	}
-	seen := map[string]bool{}
+	var seen bytemap.Set
 	for _, address := range result {
 		if address == "" && multiple == "" {
 			continue
 		}
-		if !validDevPGAddress(address) || seen[address] {
+		if !validDevPGAddress(address) || !seen.AddString(address) {
 			return nil, fmt.Errorf("%w: PostgreSQL endpoints must be distinct literal loopback addresses", errDevCluster)
 		}
-		seen[address] = true
 	}
 	return result, nil
 }
@@ -698,12 +698,12 @@ func devPhysicalMetricsListens(value string, replicas, physical int) ([]string, 
 	if len(result) != physical {
 		return nil, fmt.Errorf("%w: --metrics-http-listens needs exactly %d endpoints", errDevCluster, physical)
 	}
-	seen := make(map[string]bool, len(result))
+	var seen bytemap.Set
+	seen.Reserve(len(result))
 	for _, address := range result {
-		if !validDevPGAddress(address) || seen[address] {
+		if !validDevPGAddress(address) || !seen.AddString(address) {
 			return nil, fmt.Errorf("%w: metrics endpoints must be distinct literal loopback addresses", errDevCluster)
 		}
-		seen[address] = true
 	}
 	return result, nil
 }
@@ -783,7 +783,7 @@ func validateDevPhysicalNodeConfig(cluster devClusterManifest, index int) error 
 	// unknown and duplicate keys, without decoding the gateway a second time.
 	gatewayConfig := input.Gateway
 	expected, err := marshalDevManifest(gatewayConfig)
-	if err != nil || !bytes.Equal(fields["gateway"], expected) || gatewayConfig.CatalogClientID != node.GatewayNode ||
+	if err != nil || !bytes.Equal(fields.value("gateway"), expected) || gatewayConfig.CatalogClientID != node.GatewayNode ||
 		gatewayConfig.CatalogSessionJournal != node.CatalogSessionJournal || gatewayConfig.Listen != node.FrontendListen ||
 		gatewayConfig.TLS.Certificate != node.GatewayCertificate || gatewayConfig.TLS.Key != node.GatewayKey ||
 		gatewayConfig.ReplicaControlManifest != devPhysicalControlPath(cluster, index) || gatewayConfig.ControlParticipantOnly != (index != 0) {
@@ -799,19 +799,19 @@ func validateDevPhysicalNodeConfig(cluster devClusterManifest, index int) error 
 	); err != nil {
 		return fmt.Errorf("physical node %d: %w", index+1, err)
 	}
-	replica, err := devManifestFields(fields["replica_control"], nil)
+	replica, err := devManifestFields(fields.value("replica_control"), nil)
 	if err != nil {
 		return err
 	}
-	for field, path := range map[string]string{
-		"source_data_root":       input.Root,
-		"action_journal_path":    filepath.Join(input.Root, "replica-actions"),
-		"source_journal_path":    filepath.Join(input.Root, "source-exports"),
-		"source_repository_path": filepath.Join(input.Root, "source-artifacts"),
+	for _, check := range [...]struct{ field, path string }{
+		{"source_data_root", input.Root},
+		{"action_journal_path", filepath.Join(input.Root, "replica-actions")},
+		{"source_journal_path", filepath.Join(input.Root, "source-exports")},
+		{"source_repository_path", filepath.Join(input.Root, "source-artifacts")},
 	} {
 		var actual string
-		if err := json.Unmarshal(replica[field], &actual); err != nil || actual != path {
-			return fmt.Errorf("%w: physical node %d changes shared %s", errDevCluster, index+1, field)
+		if err := json.Unmarshal(replica.value(check.field), &actual); err != nil || actual != check.path {
+			return fmt.Errorf("%w: physical node %d changes shared %s", errDevCluster, index+1, check.field)
 		}
 	}
 	var groups []struct {
@@ -819,7 +819,7 @@ func validateDevPhysicalNodeConfig(cluster devClusterManifest, index int) error 
 			Path string `json:"path"`
 		} `json:"sql"`
 	}
-	if err := json.Unmarshal(fields["groups"], &groups); err != nil || len(groups) < len(input.Groups) || len(groups) > len(node.Groups) {
+	if err := json.Unmarshal(fields.value("groups"), &groups); err != nil || len(groups) < len(input.Groups) || len(groups) > len(node.Groups) {
 		return errors.Join(errDevCluster, err)
 	}
 	for ordinal, group := range groups {
@@ -830,9 +830,9 @@ func validateDevPhysicalNodeConfig(cluster devClusterManifest, index int) error 
 	return nil
 }
 
-func validateDevPhysicalField[T any](fields map[string]json.RawMessage, name string, value *T) error {
+func validateDevPhysicalField[T any](fields devManifestFieldMap, name string, value *T) error {
 	expected, err := marshalDevManifest(value)
-	if err != nil || !bytes.Equal(expected, fields[name]) {
+	if err != nil || !bytes.Equal(expected, fields.value(name)) {
 		return fmt.Errorf("%w: changed shared %s", errDevCluster, name)
 	}
 	return nil
