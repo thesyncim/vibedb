@@ -17,6 +17,7 @@ type indexPool struct {
 	indexes []uint32
 	notify  chan struct{}
 	waiters uint32
+	closed  bool
 	// available mirrors successful stack ownership transfers. It is a
 	// lock-free capacity hint for serialized producers; pop/popN remain the
 	// authoritative admission operations under races.
@@ -39,7 +40,7 @@ func newIndexPool(count int) *indexPool {
 
 func (p *indexPool) pop() (uint32, bool) {
 	p.mu.Lock()
-	if len(p.indexes) == 0 {
+	if p.closed || len(p.indexes) == 0 {
 		p.mu.Unlock()
 		return 0, false
 	}
@@ -53,6 +54,10 @@ func (p *indexPool) pop() (uint32, bool) {
 
 func (p *indexPool) push(index uint32) {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	p.indexes = append(p.indexes, index)
 	p.available.Add(1)
 	p.wakeLocked()
@@ -67,7 +72,7 @@ func (p *indexPool) popN(dst []uint32) bool {
 		return true
 	}
 	p.mu.Lock()
-	if len(p.indexes) < len(dst) {
+	if p.closed || len(p.indexes) < len(dst) {
 		p.mu.Unlock()
 		return false
 	}
@@ -88,6 +93,10 @@ func (p *indexPool) pushN(indexes []uint32) {
 		return
 	}
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	p.indexes = append(p.indexes, indexes...)
 	p.available.Add(int64(len(indexes)))
 	p.wakeLocked()
@@ -126,7 +135,40 @@ func (p *indexPool) prepareWait() <-chan struct{} {
 
 func (p *indexPool) finishWait() {
 	p.mu.Lock()
-	p.waiters--
+	if p.waiters > 0 {
+		p.waiters--
+	}
+	p.mu.Unlock()
+}
+
+// drain discards all currently pooled indexes while keeping the pool open.
+func (p *indexPool) drain() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	n := len(p.indexes)
+	p.indexes = p.indexes[:0]
+	p.available.Store(0)
+	p.mu.Unlock()
+	return n
+}
+
+// close drains all backing state, wakes every parked waiter, and marks the
+// pool closed. Safe to call multiple times and concurrently with waiters.
+func (p *indexPool) close() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	p.indexes = nil
+	p.available.Store(0)
+	close(p.notify)
 	p.mu.Unlock()
 }
 

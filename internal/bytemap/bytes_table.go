@@ -281,6 +281,154 @@ func (t *BytesTable) insertUnique(h uint64, tag uint8, key, val []byte) {
 	}
 }
 
+// PutString inserts or replaces string key with string val without allocating
+// []byte copies. Overwrites whose new value fits within the previous slot
+// update in place without advancing the value arena.
+func (t *BytesTable) PutString(key, val string) (replaced bool) {
+	if len(t.groups) == 0 {
+		t.init(1, max(len(key), 64), max(len(val), 64))
+	}
+	h := hashString(key)
+	tag := h2Tag(h)
+	gIdx := h & t.groupMask
+	step := uint64(0)
+	insertGroup := -1
+	insertLane := 0
+	insertFromEmpty := false
+	kArena := t.keyArena
+	kLen := len(key)
+
+	for {
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
+
+		for m := matchH2(g, tag); m != 0; m &= m - 1 {
+			lane := bits.TrailingZeros64(m) >> 3
+			e := &grp.entries[lane]
+			if int(e.keyLen) == kLen && string(kArena[e.keyOff:e.keyOff+e.keyLen]) == key {
+				if len(val) <= int(e.valLen) {
+					copy(t.valArena[e.valOff:], val)
+					t.valDeadBytes += int(e.valLen) - len(val)
+					e.valLen = uint32(len(val))
+				} else {
+					t.valDeadBytes += int(e.valLen)
+					vOff, vLen := t.appendValString(val)
+					e = &grp.entries[lane]
+					e.valOff = vOff
+					e.valLen = vLen
+				}
+				return true
+			}
+		}
+
+		if insertGroup < 0 {
+			if avail := matchEmptyOrDeleted(g); avail != 0 {
+				insertGroup = int(gIdx)
+				insertLane = bits.TrailingZeros64(avail) >> 3
+				insertFromEmpty = uint8(g>>(uint(insertLane)<<3)) == ctrlEmpty
+			}
+		}
+
+		if matchEmpty(g) != 0 {
+			break
+		}
+		step++
+		gIdx = (gIdx + step) & t.groupMask
+	}
+
+	if (insertFromEmpty && t.growthLeft == 0) || insertGroup < 0 {
+		t.growOrCompact()
+		t.insertUniqueString(h, tag, key, val)
+		return false
+	}
+
+	kOff, kL := t.appendKeyString(key)
+	vOff, vL := t.appendValString(val)
+	grp := &t.groups[insertGroup]
+	setCtrlWord(&grp.ctrl, insertLane, tag)
+	grp.entries[insertLane] = bytesEntry{
+		keyOff: kOff,
+		keyLen: kL,
+		valOff: vOff,
+		valLen: vL,
+	}
+	t.len++
+	if insertFromEmpty {
+		t.growthLeft--
+	}
+	return false
+}
+
+func (t *BytesTable) insertUniqueString(h uint64, tag uint8, key, val string) {
+	if t.growthLeft == 0 {
+		t.growOrCompact()
+	}
+	gIdx := h & t.groupMask
+	step := uint64(0)
+	for {
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
+		if avail := matchEmptyOrDeleted(g); avail != 0 {
+			lane := bits.TrailingZeros64(avail) >> 3
+			fromEmpty := uint8(g>>(uint(lane)<<3)) == ctrlEmpty
+			kOff, kL := t.appendKeyString(key)
+			vOff, vL := t.appendValString(val)
+			setCtrlWord(&grp.ctrl, lane, tag)
+			grp.entries[lane] = bytesEntry{
+				keyOff: kOff,
+				keyLen: kL,
+				valOff: vOff,
+				valLen: vL,
+			}
+			t.len++
+			if fromEmpty {
+				t.growthLeft--
+			}
+			return
+		}
+		step++
+		gIdx = (gIdx + step) & t.groupMask
+	}
+}
+
+func (t *BytesTable) appendKeyString(key string) (uint32, uint32) {
+	if uint64(len(t.keyArena))+uint64(len(key)) > math.MaxUint32 {
+		if t.keyDeadBytes > 0 {
+			t.compactKeyArena()
+		}
+		if uint64(len(t.keyArena))+uint64(len(key)) > math.MaxUint32 {
+			panic(ErrArenaOverflow)
+		}
+	} else if len(t.keyArena)+len(key) > cap(t.keyArena) && t.keyDeadBytes > len(t.keyArena)/2 && t.keyDeadBytes >= minCompactDeadBytes {
+		t.compactKeyArena()
+	}
+	if t.backend != nil && len(t.keyArena)+len(key) > cap(t.keyArena) {
+		t.keyArena, t.keyReg = growArenaSlice(t.backend, t.keyArena, t.keyReg, len(key))
+	}
+	off := uint32(len(t.keyArena))
+	t.keyArena = append(t.keyArena, key...)
+	return off, uint32(len(key))
+}
+
+func (t *BytesTable) appendValString(val string) (uint32, uint32) {
+	if uint64(len(t.valArena))+uint64(len(val)) > math.MaxUint32 {
+		if t.valDeadBytes > 0 {
+			t.compactValArena()
+		}
+		if uint64(len(t.valArena))+uint64(len(val)) > math.MaxUint32 {
+			panic(ErrArenaOverflow)
+		}
+	} else if len(t.valArena)+len(val) > cap(t.valArena) && t.valDeadBytes > len(t.valArena)/2 && t.valDeadBytes >= minCompactDeadBytes {
+		t.compactValArena()
+	}
+	if t.backend != nil && len(t.valArena)+len(val) > cap(t.valArena) {
+		t.valArena, t.valReg = growArenaSlice(t.backend, t.valArena, t.valReg, len(val))
+	}
+	off := uint32(len(t.valArena))
+	t.valArena = append(t.valArena, val...)
+	return off, uint32(len(val))
+}
+
 func (t *BytesTable) appendKey(key []byte) (uint32, uint32) {
 	if uint64(len(t.keyArena))+uint64(len(key)) > math.MaxUint32 {
 		if t.keyDeadBytes > 0 {
@@ -521,6 +669,114 @@ func (t *BytesTable) Delete(key []byte) bool {
 			lane := bits.TrailingZeros64(m) >> 3
 			e := &grp.entries[lane]
 			if int(e.keyLen) == kLen && string(kArena[e.keyOff:e.keyOff+e.keyLen]) == string(key) {
+				t.keyDeadBytes += int(e.keyLen)
+				t.valDeadBytes += int(e.valLen)
+				if matchEmpty(g) != 0 {
+					setCtrlWord(&grp.ctrl, lane, ctrlEmpty)
+					t.growthLeft++
+				} else {
+					setCtrlWord(&grp.ctrl, lane, ctrlDeleted)
+				}
+				t.len--
+				if t.len == 0 {
+					fillEmptyBytesGroups(t.groups)
+					t.keyArena = t.keyArena[:0]
+					t.valArena = t.valArena[:0]
+					t.keyDeadBytes = 0
+					t.valDeadBytes = 0
+					t.growthLeft = maxLoad(len(t.groups) * groupWidth)
+				}
+				return true
+			}
+		}
+		if matchEmpty(g) != 0 {
+			return false
+		}
+		step++
+		gIdx = (gIdx + step) & mask
+	}
+}
+
+// GetString returns a read-only, capacity-capped view of the value associated
+// with string key and true if present, without allocating a []byte(key) copy.
+func (t *BytesTable) GetString(key string) ([]byte, bool) {
+	if t.len == 0 {
+		return nil, false
+	}
+	h := hashString(key)
+	tag := h2Tag(h)
+	mask := t.groupMask
+	gIdx := h & mask
+	kArena := t.keyArena
+	kLen := len(key)
+	step := uint64(0)
+	for {
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
+		for m := matchH2(g, tag); m != 0; m &= m - 1 {
+			e := &grp.entries[bits.TrailingZeros64(m)>>3]
+			if int(e.keyLen) == kLen && string(kArena[e.keyOff:e.keyOff+e.keyLen]) == key {
+				return t.valArena[e.valOff : e.valOff+e.valLen : e.valOff+e.valLen], true
+			}
+		}
+		if matchEmpty(g) != 0 {
+			return nil, false
+		}
+		step++
+		gIdx = (gIdx + step) & mask
+	}
+}
+
+// HasString reports whether string key is present in the table, without
+// allocating a []byte(key) copy.
+func (t *BytesTable) HasString(key string) bool {
+	if t.len == 0 {
+		return false
+	}
+	h := hashString(key)
+	tag := h2Tag(h)
+	mask := t.groupMask
+	gIdx := h & mask
+	kArena := t.keyArena
+	kLen := len(key)
+	step := uint64(0)
+	for {
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
+		for m := matchH2(g, tag); m != 0; m &= m - 1 {
+			e := &grp.entries[bits.TrailingZeros64(m)>>3]
+			if int(e.keyLen) == kLen && string(kArena[e.keyOff:e.keyOff+e.keyLen]) == key {
+				return true
+			}
+		}
+		if matchEmpty(g) != 0 {
+			return false
+		}
+		step++
+		gIdx = (gIdx + step) & mask
+	}
+}
+
+// DeleteString removes string key from the table without allocating a
+// []byte(key) copy, returning true if it existed.
+func (t *BytesTable) DeleteString(key string) bool {
+	if t.len == 0 {
+		return false
+	}
+	h := hashString(key)
+	tag := h2Tag(h)
+	mask := t.groupMask
+	gIdx := h & mask
+	kArena := t.keyArena
+	kLen := len(key)
+	step := uint64(0)
+	for {
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
+		for m := matchH2(g, tag); m != 0; m &= m - 1 {
+			lane := bits.TrailingZeros64(m) >> 3
+			e := &grp.entries[lane]
+			if int(e.keyLen) == kLen && string(kArena[e.keyOff:e.keyOff+e.keyLen]) == key {
 				t.keyDeadBytes += int(e.keyLen)
 				t.valDeadBytes += int(e.valLen)
 				if matchEmpty(g) != 0 {

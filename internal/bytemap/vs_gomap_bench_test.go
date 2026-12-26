@@ -69,6 +69,21 @@ func BenchmarkBytemapVsGoMap(b *testing.B) {
 			}
 			_ = sink
 		})
+		b.Run(prefix+"TableU64/GetHit/bytemapStr", func(b *testing.B) {
+			tbl := NewTable[uint64](n)
+			defer tbl.Close()
+			for i := range n {
+				tbl.PutString(strKeys[i], uint64(i))
+			}
+			var sink uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				v, _ := tbl.GetString(strKeys[i&mask])
+				sink += v
+			}
+			_ = sink
+		})
 		b.Run(prefix+"TableU64/GetHit/gomapStr", func(b *testing.B) {
 			m := make(map[string]uint64, n)
 			for i := range n {
@@ -93,6 +108,21 @@ func BenchmarkBytemapVsGoMap(b *testing.B) {
 			b.ResetTimer()
 			for i := range b.N {
 				v, _ := tbl.Get(missKeys[i&mask])
+				sink += v
+			}
+			_ = sink
+		})
+		b.Run(prefix+"TableU64/GetMiss/bytemapStr", func(b *testing.B) {
+			tbl := NewTable[uint64](n)
+			defer tbl.Close()
+			for i := range n {
+				tbl.PutString(strKeys[i], uint64(i))
+			}
+			var sink uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				v, _ := tbl.GetString(missStrKeys[i&mask])
 				sink += v
 			}
 			_ = sink
@@ -122,6 +152,29 @@ func BenchmarkBytemapVsGoMap(b *testing.B) {
 				tbl.Put(keys[i&mask], uint64(i))
 			}
 		})
+		b.Run(prefix+"TableU64/PutUpdate/bytemapStr", func(b *testing.B) {
+			tbl := NewTable[uint64](n)
+			defer tbl.Close()
+			for i := range n {
+				tbl.PutString(strKeys[i], uint64(i))
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				tbl.PutString(strKeys[i&mask], uint64(i))
+			}
+		})
+		b.Run(prefix+"TableU64/PutUpdate/gomapStr", func(b *testing.B) {
+			m := make(map[string]uint64, n)
+			for i := range n {
+				m[strKeys[i]] = uint64(i)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				m[strKeys[i&mask]] = uint64(i)
+			}
+		})
 		b.Run(prefix+"TableU64/PutUpdate/gomapBytes", func(b *testing.B) {
 			m := make(map[string]uint64, n)
 			for i := range n {
@@ -145,6 +198,32 @@ func BenchmarkBytemapVsGoMap(b *testing.B) {
 				tbl.Reset()
 				for i := range n {
 					tbl.Put(keys[i], uint64(i))
+				}
+			}
+		})
+		b.Run(prefix+"TableU64/ResetAndRefill/bytemapStr", func(b *testing.B) {
+			tbl := NewTable[uint64](n)
+			defer tbl.Close()
+			for i := range n {
+				tbl.PutString(strKeys[i], uint64(i))
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				tbl.Reset()
+				for i := range n {
+					tbl.PutString(strKeys[i], uint64(i))
+				}
+			}
+		})
+		b.Run(prefix+"TableU64/ResetAndRefill/gomapStr", func(b *testing.B) {
+			m := make(map[string]uint64, n)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				clear(m)
+				for i := range n {
+					m[strKeys[i]] = uint64(i)
 				}
 			}
 		})
@@ -172,6 +251,22 @@ func BenchmarkBytemapVsGoMap(b *testing.B) {
 			b.ResetTimer()
 			for i := range b.N {
 				if p, ok := tbl.Get(keys[i&mask]); ok {
+					sink += *p
+				}
+			}
+			_ = sink
+		})
+		b.Run(prefix+"TablePtr/GetHit/bytemapStr", func(b *testing.B) {
+			tbl := NewTable[*int](n)
+			defer tbl.Close()
+			for i := range n {
+				tbl.PutString(strKeys[i], ptrs[i])
+			}
+			var sink int
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				if p, ok := tbl.GetString(strKeys[i&mask]); ok {
 					sink += *p
 				}
 			}
@@ -236,6 +331,22 @@ func BenchmarkBytemapVsGoMap(b *testing.B) {
 			}
 			_ = sink
 		})
+		b.Run(prefix+"Set/GetHit/bytemapStr", func(b *testing.B) {
+			s := NewSet(n)
+			defer s.Close()
+			for i := range n {
+				s.AddString(strKeys[i])
+			}
+			var sink int
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				if s.HasString(strKeys[i&mask]) {
+					sink++
+				}
+			}
+			_ = sink
+		})
 		b.Run(prefix+"Set/GetHit/gomapStr", func(b *testing.B) {
 			m := make(map[string]struct{}, n)
 			for i := range n {
@@ -295,6 +406,22 @@ func BenchmarkBytemapVsGoMap(b *testing.B) {
 			}
 			_ = sink
 		})
+		b.Run(prefix+"BytesTable/GetHit/bytemapStr", func(b *testing.B) {
+			bt := NewBytesTable(n)
+			defer bt.Close()
+			for i := range n {
+				bt.PutString(strKeys[i], strVals[i])
+			}
+			var sink int
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				if v, ok := bt.GetString(strKeys[i&mask]); ok {
+					sink += len(v)
+				}
+			}
+			_ = sink
+		})
 		b.Run(prefix+"BytesTable/GetHit/gomapStr", func(b *testing.B) {
 			m := make(map[string]string, n)
 			for i := range n {
@@ -342,6 +469,32 @@ func BenchmarkBytemapVsGoMap(b *testing.B) {
 				bt.Reset()
 				for i := range n {
 					bt.Put(keys[i], vals[i])
+				}
+			}
+		})
+		b.Run(prefix+"BytesTable/ResetAndRefill/bytemapStr", func(b *testing.B) {
+			bt := NewBytesTable(n)
+			defer bt.Close()
+			for i := range n {
+				bt.PutString(strKeys[i], strVals[i])
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				bt.Reset()
+				for i := range n {
+					bt.PutString(strKeys[i], strVals[i])
+				}
+			}
+		})
+		b.Run(prefix+"BytesTable/ResetAndRefill/gomapStr", func(b *testing.B) {
+			m := make(map[string]string, n)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				clear(m)
+				for i := range n {
+					m[strKeys[i]] = strVals[i]
 				}
 			}
 		})

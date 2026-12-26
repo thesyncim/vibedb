@@ -35,14 +35,41 @@ func (s *Set) Add(key []byte) bool {
 	return !replaced
 }
 
+// AddString inserts string key into the set without allocating a []byte(key)
+// copy and returns true if key was not already present.
+func (s *Set) AddString(key string) bool {
+	_, replaced := s.tbl.PutString(key, struct{}{})
+	return !replaced
+}
+
+// PutString inserts string key into the set without allocating a []byte(key)
+// copy and returns true if key was not already present.
+func (s *Set) PutString(key string) bool {
+	_, replaced := s.tbl.PutString(key, struct{}{})
+	return !replaced
+}
+
 // Has reports whether key is present in the set.
 func (s *Set) Has(key []byte) bool {
 	return s.tbl.Has(key)
 }
 
+// HasString reports whether string key is present in the set without
+// allocating a []byte(key) copy.
+func (s *Set) HasString(key string) bool {
+	return s.tbl.HasString(key)
+}
+
 // Delete removes key from the set and returns true if it existed.
 func (s *Set) Delete(key []byte) bool {
 	_, deleted := s.tbl.Delete(key)
+	return deleted
+}
+
+// DeleteString removes string key from the set without allocating a
+// []byte(key) copy and returns true if it existed.
+func (s *Set) DeleteString(key string) bool {
+	_, deleted := s.tbl.DeleteString(key)
 	return deleted
 }
 

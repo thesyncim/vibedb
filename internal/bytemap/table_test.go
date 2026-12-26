@@ -546,3 +546,144 @@ func TestMemoryAndGCCost100k(t *testing.T) {
 		bytemapTotal, bytemapMallocs, bytemapLive, bytemapObjs, arenaBytes, slotCount,
 		gomapTotal, gomapMallocs, gomapLive, gomapObjs)
 }
+
+func TestHashStringMatchesHashBytes(t *testing.T) {
+	rng := rand.New(rand.NewPCG(99, 123))
+	for n := range 257 {
+		buf := make([]byte, n)
+		for i := range buf {
+			buf[i] = byte(rng.IntN(256))
+		}
+		s := string(buf)
+		if hb, hs := hashBytes(buf), hashString(s); hb != hs {
+			t.Fatalf("len=%d: hashBytes=0x%016x != hashString=0x%016x", n, hb, hs)
+		}
+	}
+}
+
+func TestTableAndSetStringMethodsParityAndZeroAllocs(t *testing.T) {
+	const n = 512
+	strKeys := make([]string, n)
+	byteKeys := make([][]byte, n)
+	strKeys[0], byteKeys[0] = "", nil
+	for i := 1; i < n; i++ {
+		if i < 40 {
+			buf := make([]byte, i)
+			for j := range buf {
+				buf[j] = byte('a' + (i+j)%26)
+			}
+			strKeys[i] = string(buf)
+			byteKeys[i] = buf
+		} else {
+			strKeys[i] = fmt.Sprintf("acct:%04d:k:%06d", i%16, i)
+			byteKeys[i] = []byte(strKeys[i])
+		}
+	}
+
+	tbl := NewTable[uint64](0)
+	defer tbl.Close()
+	set := NewSet(0)
+	defer set.Close()
+
+	// Cross-API parity: PutString <-> Get/Has/Delete, Put <-> GetString/HasString/DeleteString.
+	for i := range n {
+		if i%2 == 0 {
+			if _, repl := tbl.PutString(strKeys[i], uint64(i)); repl {
+				t.Fatalf("unexpected replace at %d", i)
+			}
+			if !set.PutString(strKeys[i]) {
+				t.Fatalf("unexpected duplicate in set at %d", i)
+			}
+		} else {
+			if _, repl := tbl.Put(byteKeys[i], uint64(i)); repl {
+				t.Fatalf("unexpected replace at %d", i)
+			}
+			if !set.Add(byteKeys[i]) {
+				t.Fatalf("unexpected duplicate in set at %d", i)
+			}
+		}
+	}
+	if tbl.Len() != n || set.Len() != n {
+		t.Fatalf("len mismatch: tbl=%d set=%d want %d", tbl.Len(), set.Len(), n)
+	}
+	for i := range n {
+		if v, ok := tbl.GetString(strKeys[i]); !ok || v != uint64(i) {
+			t.Fatalf("GetString(%d) = (%d, %v), want (%d, true)", i, v, ok, i)
+		}
+		if v, ok := tbl.Get(byteKeys[i]); !ok || v != uint64(i) {
+			t.Fatalf("Get(%d) = (%d, %v), want (%d, true)", i, v, ok, i)
+		}
+		if !tbl.HasString(strKeys[i]) || !set.HasString(strKeys[i]) || !set.Has(byteKeys[i]) {
+			t.Fatalf("HasString/Has false for %d", i)
+		}
+		if p, ok := tbl.GetPtrString(strKeys[i]); !ok || *p != uint64(i) {
+			t.Fatalf("GetPtrString(%d) = (%v, %v)", i, p, ok)
+		} else {
+			*p = uint64(i + 1000)
+		}
+		if v, ok := tbl.GetString(strKeys[i]); !ok || v != uint64(i+1000) {
+			t.Fatalf("post-GetPtrString(%d) = (%d, %v)", i, v, ok)
+		}
+	}
+	// Replace in place via PutString.
+	for i := range n {
+		prev, repl := tbl.PutString(strKeys[i], uint64(i))
+		if !repl || prev != uint64(i+1000) {
+			t.Fatalf("replace %d: prev=%d repl=%v", i, prev, repl)
+		}
+	}
+	// Delete half with DeleteString, half with Delete.
+	for i := range n {
+		if i%2 == 0 {
+			prev, del := tbl.DeleteString(strKeys[i])
+			if !del || prev != uint64(i) {
+				t.Fatalf("DeleteString(%d) = (%d, %v)", i, prev, del)
+			}
+			if !set.DeleteString(strKeys[i]) {
+				t.Fatalf("Set.DeleteString(%d) = false", i)
+			}
+		} else {
+			prev, del := tbl.Delete(byteKeys[i])
+			if !del || prev != uint64(i) {
+				t.Fatalf("Delete(%d) = (%d, %v)", i, prev, del)
+			}
+			if !set.Delete(byteKeys[i]) {
+				t.Fatalf("Set.Delete(%d) = false", i)
+			}
+		}
+	}
+	if tbl.Len() != 0 || set.Len() != 0 {
+		t.Fatalf("after deletes: tbl=%d set=%d", tbl.Len(), set.Len())
+	}
+
+	// Zero-alloc warm check for all *String methods.
+	tbl.Reset()
+	set.Reset()
+	for i := range n {
+		tbl.PutString(strKeys[i], uint64(i))
+		set.AddString(strKeys[i])
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		for i := range n {
+			if _, ok := tbl.GetString(strKeys[i]); !ok {
+				t.Fatal("missing")
+			}
+			if !tbl.HasString(strKeys[i]) || !set.HasString(strKeys[i]) {
+				t.Fatal("missing has")
+			}
+			if _, ok := tbl.GetPtrString(strKeys[i]); !ok {
+				t.Fatal("missing ptr")
+			}
+			tbl.PutString(strKeys[i], uint64(i+1))
+		}
+		tbl.Reset()
+		set.Reset()
+		for i := range n {
+			tbl.PutString(strKeys[i], uint64(i))
+			set.AddString(strKeys[i])
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("Table/Set *String warm allocs = %.2f, want 0", allocs)
+	}
+}

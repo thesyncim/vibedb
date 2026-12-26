@@ -293,3 +293,73 @@ func BenchmarkBytesTableVsGoMap(b *testing.B) {
 		_ = sink
 	})
 }
+
+func TestBytesTableStringMethodsParityAndZeroAllocs(t *testing.T) {
+	const n = 256
+	keys := make([]string, n)
+	vals := make([]string, n)
+	keys[0], vals[0] = "", ""
+	for i := 1; i < n; i++ {
+		keys[i] = fmt.Sprintf("k-%06d", i)
+		vals[i] = fmt.Sprintf("val-%06d", i)
+	}
+	tbl := NewBytesTable(n)
+	defer tbl.Close()
+	for i := range n {
+		if tbl.PutString(keys[i], vals[i]) {
+			t.Fatalf("unexpected replace at %d", i)
+		}
+	}
+	for i := range n {
+		if got, ok := tbl.GetString(keys[i]); !ok || string(got) != vals[i] {
+			t.Fatalf("GetString(%q) = (%q, %v), want (%q, true)", keys[i], got, ok, vals[i])
+		}
+		if got, ok := tbl.Get([]byte(keys[i])); !ok || string(got) != vals[i] {
+			t.Fatalf("Get(%q) = (%q, %v), want (%q, true)", keys[i], got, ok, vals[i])
+		}
+		if !tbl.HasString(keys[i]) {
+			t.Fatalf("HasString(%q) = false", keys[i])
+		}
+	}
+	// Replace in place (shorter and equal length) and grow (longer).
+	if !tbl.PutString(keys[1], "x") {
+		t.Fatal("expected replace shorter")
+	}
+	if got, ok := tbl.GetString(keys[1]); !ok || string(got) != "x" {
+		t.Fatalf("got %q, want x", got)
+	}
+	if !tbl.PutString(keys[1], "much-longer-replacement-value-for-growth") {
+		t.Fatal("expected replace longer")
+	}
+	if got, ok := tbl.GetString(keys[1]); !ok || string(got) != "much-longer-replacement-value-for-growth" {
+		t.Fatalf("got %q", got)
+	}
+	if !tbl.DeleteString(keys[1]) || tbl.HasString(keys[1]) {
+		t.Fatal("DeleteString failed")
+	}
+	if tbl.DeleteString(keys[1]) {
+		t.Fatal("second DeleteString returned true")
+	}
+	// Zero-alloc warm check.
+	tbl.Reset()
+	for i := range n {
+		tbl.PutString(keys[i], vals[i])
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		tbl.Reset()
+		for i := range n {
+			tbl.PutString(keys[i], vals[i])
+		}
+		for i := range n {
+			if v, ok := tbl.GetString(keys[i]); !ok || len(v) != len(vals[i]) {
+				t.Fatal("bad get")
+			}
+			if !tbl.HasString(keys[i]) {
+				t.Fatal("bad has")
+			}
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("BytesTable *String warm allocs = %.2f, want 0", allocs)
+	}
+}

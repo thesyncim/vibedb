@@ -140,6 +140,27 @@ func (g *GroupByScratch) Reset(aggCount int) {
 	g.aggCount = aggCount
 }
 
+// Close releases the internal bytemap table and detaches all scratch slices.
+// Safe to call multiple times.
+func (g *GroupByScratch) Close() error {
+	if g == nil {
+		return nil
+	}
+	for i := range g.usedCount {
+		g.table[g.usedSlots[i]] = 0
+	}
+	g.usedCount = 0
+	g.activeCount = 0
+	g.localGen = 0
+	g.local = nil
+	g.Groups = nil
+	g.keyBuf = nil
+	g.keyRawBuf = nil
+	g.nullIdx = -1
+	g.aggCount = 0
+	return g.byteTable.Close()
+}
+
 // Finalize populates Group.KeyRaw slices from g.keyBuf after all leaves are
 // merged (safe across keyBuf growth during accumulation).
 func (g *GroupByScratch) Finalize() []LeafGroupRow {

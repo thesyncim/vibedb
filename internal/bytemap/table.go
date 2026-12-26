@@ -252,6 +252,47 @@ func hashBytes(b []byte) uint64 {
 	return wymix((uint64(b[0])<<16|uint64(b[n>>1])<<8|uint64(b[n-1]))^hashSeed0, hashSeed1^uint64(n))
 }
 
+func leUint64String(s string) uint64 {
+	_ = s[7]
+	return uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+		uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+}
+
+func leUint32String(s string) uint32 {
+	_ = s[3]
+	return uint32(s[0]) | uint32(s[1])<<8 | uint32(s[2])<<16 | uint32(s[3])<<24
+}
+
+// hashString computes the exact same hash as hashBytes([]byte(s)) with zero
+// allocation and zero unsafe usage.
+func hashString(s string) uint64 {
+	n := len(s)
+	if n >= 16 {
+		if n == 16 {
+			return wymix(leUint64String(s)^hashSeed0, leUint64String(s[8:])^(hashSeed1^16))
+		}
+		if n <= 32 {
+			st := wymix(leUint64String(s)^hashSeed2, leUint64String(s[8:])^(hashSeed0^uint64(n)))
+			return wymix(leUint64String(s[n-16:])^hashSeed1, leUint64String(s[n-8:])^st)
+		}
+		st := hashSeed0 ^ uint64(n)
+		for i := 0; i+16 < n; i += 16 {
+			st = wymix(leUint64String(s[i:])^hashSeed2, leUint64String(s[i+8:])^st)
+		}
+		return wymix(leUint64String(s[n-16:])^hashSeed1, leUint64String(s[n-8:])^st)
+	}
+	if n >= 8 {
+		return wymix(leUint64String(s)^hashSeed0, leUint64String(s[n-8:])^(hashSeed1^uint64(n)))
+	}
+	if n >= 4 {
+		return wymix(uint64(leUint32String(s))^hashSeed0, uint64(leUint32String(s[n-4:]))^(hashSeed1^uint64(n)))
+	}
+	if n == 0 {
+		return hashSeed2
+	}
+	return wymix((uint64(s[0])<<16|uint64(s[n>>1])<<8|uint64(s[n-1]))^hashSeed0, hashSeed1^uint64(n))
+}
+
 func h2Tag(h uint64) uint8 {
 	return uint8(h >> 57) // 0x00..0x7F
 }
@@ -426,6 +467,117 @@ func (t *Table[V]) insertUnique(h uint64, tag uint8, key []byte, val V) (zero V)
 		step++
 		gIdx = (gIdx + step) & t.groupMask
 	}
+}
+
+// PutString inserts or replaces string key with val without allocating a
+// []byte(key) copy. Key bytes are copied directly into the internal arena on
+// insert; overwrites update the value in place without growing the arena.
+func (t *Table[V]) PutString(key string, val V) (prev V, replaced bool) {
+	if len(t.groups) == 0 {
+		t.init(1, max(len(key), 64))
+	}
+	h := hashString(key)
+	tag := h2Tag(h)
+	gIdx := h & t.groupMask
+	step := uint64(0)
+	insertGroup := -1
+	insertLane := 0
+	insertFromEmpty := false
+	arena := t.arena
+	klen := len(key)
+
+	for {
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
+
+		for m := matchH2(g, tag); m != 0; m &= m - 1 {
+			lane := bits.TrailingZeros64(m) >> 3
+			e := &grp.entries[lane]
+			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == key {
+				prev = e.val
+				e.val = val
+				return prev, true
+			}
+		}
+
+		if insertGroup < 0 {
+			if avail := matchEmptyOrDeleted(g); avail != 0 {
+				insertGroup = int(gIdx)
+				insertLane = bits.TrailingZeros64(avail) >> 3
+				insertFromEmpty = uint8(g>>(uint(insertLane)<<3)) == ctrlEmpty
+			}
+		}
+
+		if matchEmpty(g) != 0 {
+			break
+		}
+		step++
+		gIdx = (gIdx + step) & t.groupMask
+	}
+
+	if (insertFromEmpty && t.growthLeft == 0) || insertGroup < 0 {
+		t.growOrCompact()
+		return t.insertUniqueString(h, tag, key, val), false
+	}
+
+	off, kLen := t.appendKeyString(key)
+	grp := &t.groups[insertGroup]
+	setCtrlWord(&grp.ctrl, insertLane, tag)
+	grp.entries[insertLane] = entry[V]{
+		off: off,
+		len: kLen,
+		val: val,
+	}
+	t.len++
+	if insertFromEmpty {
+		t.growthLeft--
+	}
+	return prev, false
+}
+
+func (t *Table[V]) insertUniqueString(h uint64, tag uint8, key string, val V) (zero V) {
+	if t.growthLeft == 0 {
+		t.growOrCompact()
+	}
+	gIdx := h & t.groupMask
+	step := uint64(0)
+	for {
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
+		if avail := matchEmptyOrDeleted(g); avail != 0 {
+			lane := bits.TrailingZeros64(avail) >> 3
+			fromEmpty := uint8(g>>(uint(lane)<<3)) == ctrlEmpty
+			off, klen := t.appendKeyString(key)
+			setCtrlWord(&grp.ctrl, lane, tag)
+			grp.entries[lane] = entry[V]{off: off, len: klen, val: val}
+			t.len++
+			if fromEmpty {
+				t.growthLeft--
+			}
+			return zero
+		}
+		step++
+		gIdx = (gIdx + step) & t.groupMask
+	}
+}
+
+func (t *Table[V]) appendKeyString(key string) (uint32, uint32) {
+	if uint64(len(t.arena))+uint64(len(key)) > math.MaxUint32 {
+		if t.deadBytes > 0 {
+			t.compactArena()
+		}
+		if uint64(len(t.arena))+uint64(len(key)) > math.MaxUint32 {
+			panic(ErrArenaOverflow)
+		}
+	} else if len(t.arena)+len(key) > cap(t.arena) && t.deadBytes > len(t.arena)/2 && t.deadBytes >= minCompactDeadBytes {
+		t.compactArena()
+	}
+	if t.backend != nil && len(t.arena)+len(key) > cap(t.arena) {
+		t.arena, t.arenaReg = growArenaSlice(t.backend, t.arena, t.arenaReg, len(key))
+	}
+	off := uint32(len(t.arena))
+	t.arena = append(t.arena, key...)
+	return off, uint32(len(key))
 }
 
 func (t *Table[V]) appendKey(key []byte) (uint32, uint32) {
@@ -643,6 +795,147 @@ func (t *Table[V]) Delete(key []byte) (prev V, deleted bool) {
 			lane := bits.TrailingZeros64(m) >> 3
 			e := &grp.entries[lane]
 			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == string(key) {
+				prev = e.val
+				t.deadBytes += int(e.len)
+				if t.hasPtr {
+					var zero V
+					e.val = zero
+				}
+				if matchEmpty(g) != 0 {
+					setCtrlWord(&grp.ctrl, lane, ctrlEmpty)
+					t.growthLeft++
+				} else {
+					setCtrlWord(&grp.ctrl, lane, ctrlDeleted)
+				}
+				t.len--
+				if t.len == 0 {
+					fillEmptyGroups(t.groups)
+					t.arena = t.arena[:0]
+					t.deadBytes = 0
+					t.growthLeft = maxLoad(len(t.groups) * groupWidth)
+				}
+				return prev, true
+			}
+		}
+		if matchEmpty(g) != 0 {
+			return prev, false
+		}
+		step++
+		gIdx = (gIdx + step) & mask
+	}
+}
+
+// GetString returns the value associated with string key and true if present,
+// without allocating a []byte(key) copy.
+func (t *Table[V]) GetString(key string) (val V, ok bool) {
+	if t.len == 0 {
+		return val, false
+	}
+	h := hashString(key)
+	tag := h2Tag(h)
+	mask := t.groupMask
+	gIdx := h & mask
+	arena := t.arena
+	klen := len(key)
+	step := uint64(0)
+	for {
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
+		for m := matchH2(g, tag); m != 0; m &= m - 1 {
+			e := &grp.entries[bits.TrailingZeros64(m)>>3]
+			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == key {
+				return e.val, true
+			}
+		}
+		if matchEmpty(g) != 0 {
+			return val, false
+		}
+		step++
+		gIdx = (gIdx + step) & mask
+	}
+}
+
+// GetPtrString returns a pointer to the stored value for string key for
+// in-place updates, without allocating a []byte(key) copy.
+// The pointer is invalidated by any Put that grows/rehashes, Delete of key, or Reset.
+func (t *Table[V]) GetPtrString(key string) (*V, bool) {
+	if t.len == 0 {
+		return nil, false
+	}
+	h := hashString(key)
+	tag := h2Tag(h)
+	mask := t.groupMask
+	gIdx := h & mask
+	arena := t.arena
+	klen := len(key)
+	step := uint64(0)
+	for {
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
+		for m := matchH2(g, tag); m != 0; m &= m - 1 {
+			e := &grp.entries[bits.TrailingZeros64(m)>>3]
+			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == key {
+				return &e.val, true
+			}
+		}
+		if matchEmpty(g) != 0 {
+			return nil, false
+		}
+		step++
+		gIdx = (gIdx + step) & mask
+	}
+}
+
+// HasString reports whether string key is present in the table, without
+// allocating a []byte(key) copy.
+func (t *Table[V]) HasString(key string) bool {
+	if t.len == 0 {
+		return false
+	}
+	h := hashString(key)
+	tag := h2Tag(h)
+	mask := t.groupMask
+	gIdx := h & mask
+	arena := t.arena
+	klen := len(key)
+	step := uint64(0)
+	for {
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
+		for m := matchH2(g, tag); m != 0; m &= m - 1 {
+			e := &grp.entries[bits.TrailingZeros64(m)>>3]
+			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == key {
+				return true
+			}
+		}
+		if matchEmpty(g) != 0 {
+			return false
+		}
+		step++
+		gIdx = (gIdx + step) & mask
+	}
+}
+
+// DeleteString removes string key from the table without allocating a
+// []byte(key) copy, returning its previous value and true if it existed.
+func (t *Table[V]) DeleteString(key string) (prev V, deleted bool) {
+	if t.len == 0 {
+		return prev, false
+	}
+	h := hashString(key)
+	tag := h2Tag(h)
+	mask := t.groupMask
+	gIdx := h & mask
+	arena := t.arena
+	klen := len(key)
+	step := uint64(0)
+	for {
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
+		for m := matchH2(g, tag); m != 0; m &= m - 1 {
+			lane := bits.TrailingZeros64(m) >> 3
+			e := &grp.entries[lane]
+			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == key {
 				prev = e.val
 				t.deadBytes += int(e.len)
 				if t.hasPtr {

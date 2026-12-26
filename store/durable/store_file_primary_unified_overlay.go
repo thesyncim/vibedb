@@ -146,6 +146,7 @@ type primaryUnifiedOverlay struct {
 	// bounded allocation shape after publication starts.
 	backingBytes int
 	backingOnce  sync.Once
+	closed       atomic.Bool
 	// Only tables have a close barrier for epochs, leases and writers.
 	tableOwned bool
 	block      *storemem.Block
@@ -438,7 +439,13 @@ func newLazyPrimaryUnifiedOverlay(
 }
 
 func (o *primaryUnifiedOverlay) ensureBacking() {
+	if o == nil || o.closed.Load() {
+		return
+	}
 	o.backingOnce.Do(func() {
+		if o.closed.Load() {
+			return
+		}
 		// A single demand-paged mapping keeps the same admission limits and
 		// touches only the record and byte prefixes the table actually uses.
 		// Keep standalone overlays and a failed optional mapping on the heap.
@@ -468,15 +475,51 @@ func (o *primaryUnifiedOverlay) ensureBacking() {
 	})
 }
 
+// Close releases the overlay's backing memory (off-heap block or heap slices)
+// and prevents any future lazy allocation. Idempotent and safe to retry if
+// block.Close returns an error.
+func (o *primaryUnifiedOverlay) Close() error {
+	return o.releaseBacking()
+}
+
 func (o *primaryUnifiedOverlay) releaseBacking() error {
-	if o == nil || o.block == nil {
+	if o == nil {
 		return nil
 	}
-	block := o.block
+	// Mark closed and synchronize with any in-flight ensureBacking so a lazy
+	// overlay cannot allocate a fresh off-heap block after releaseBacking.
+	o.closed.Store(true)
+	o.backingOnce.Do(func() {})
 	o.directoryReady.Store(false)
+	if o.block != nil {
+		if err := o.block.Close(); err != nil {
+			// Retain o.block and views so callers can retry Close/releaseBacking
+			// without leaking the mapping.
+			return err
+		}
+		o.block = nil
+	}
 	o.buckets, o.bucketsUsed = nil, nil
-	o.records, o.heads, o.arena, o.block = nil, nil, nil, nil
-	return block.Close()
+	o.records, o.heads, o.arena = nil, nil, nil
+	o.prepareBatchRecords = nil
+	o.prepareBatchBuckets = nil
+	o.prepareBatchHashes = nil
+	o.prepareBatchKeys = nil
+	o.prepareBatchBucketMap = nil
+	o.prepareBatchHashMap = nil
+	o.prepareBatchKeyMap = nil
+	o.foldOverflow.Store(nil)
+	o.bucketFoldOverflow.Store(nil)
+	o.ramSplits = nil
+	o.ramSplitLeaves = nil
+	o.ramSplitActive.Store(false)
+	o.partial.Store(false)
+	o.bucketCount.Store(0)
+	o.dirtyBytes.Store(0)
+	o.waitingBytes.Store(0)
+	o.count.Store(0)
+	o.used.Store(0)
+	return nil
 }
 
 func (o *primaryUnifiedOverlay) capacityBytes() int {

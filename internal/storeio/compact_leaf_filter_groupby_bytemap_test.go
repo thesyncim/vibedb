@@ -97,6 +97,15 @@ func TestGroupByScratchByteMapParityAndZeroAllocs(t *testing.T) {
 	if allocs != 0 {
 		t.Fatalf("GroupByScratch warm allocs = %.2f, want 0", allocs)
 	}
+	if err := gs.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := gs.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if gs.Groups != nil || gs.keyBuf != nil || gs.local != nil || gs.byteTable.Len() != 0 {
+		t.Fatalf("GroupByScratch.Close left state attached")
+	}
 }
 
 func BenchmarkGroupByScratchByteKeyMerge(b *testing.B) {
