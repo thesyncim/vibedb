@@ -187,21 +187,28 @@ func DecodeCascadeBytesViewInto(dst [][]byte, frame []byte, scratch *CascadeScra
 
 // --- Frame Framing & LZ4 Outer Wrap ---
 
-func finalizeVPC2Frame(dst []byte, kind CascadeColKind, codec CascadeCodec, rows uint32, body []byte, _ *CascadeScratch) ([]byte, CascadeCodec, bool, error) {
-	total := uint64(vpc2HeaderLen) + uint64(len(body)) + uint64(vpc2TrailerLen)
-	if total > uint64(vpc2MaxFrameLen) || uint64(len(body)) > uint64(vpc2MaxRawBody) {
-		return dst[:0], CascadeCodecRaw, false, ErrCascadeLimit
+func writeVPC2Frame(dst []byte, kind CascadeColKind, codec CascadeCodec, flags uint8, rows, rawLen uint32, stored []byte) ([]byte, error) {
+	total := uint64(vpc2HeaderLen) + uint64(len(stored)) + uint64(vpc2TrailerLen)
+	if total > uint64(vpc2MaxFrameLen) || uint64(rawLen) > uint64(vpc2MaxRawBody) {
+		return dst[:0], ErrCascadeLimit
 	}
 	dst = slices.Grow(dst[:0], int(total))
-	dst = append(dst, vpc2Magic0, vpc2Magic1, vpc2Magic2, vpc2Magic3, vpc2Version, uint8(kind), uint8(codec), 0)
+	dst = append(dst, vpc2Magic0, vpc2Magic1, vpc2Magic2, vpc2Magic3, vpc2Version, uint8(kind), uint8(codec), flags)
 	dst = binary.LittleEndian.AppendUint32(dst, rows)
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(body)))
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(body)))
+	dst = binary.LittleEndian.AppendUint32(dst, rawLen)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(stored)))
 	dst = binary.LittleEndian.AppendUint32(dst, 0)
-	dst = append(dst, body...)
+	dst = append(dst, stored...)
 	crc := crc32.Checksum(dst, cascadeCRCTable)
-	dst = binary.LittleEndian.AppendUint32(dst, crc)
-	return dst, codec, false, nil
+	return binary.LittleEndian.AppendUint32(dst, crc), nil
+}
+
+func finalizeVPC2Frame(dst []byte, kind CascadeColKind, codec CascadeCodec, rows uint32, body []byte, _ *CascadeScratch) ([]byte, CascadeCodec, bool, error) {
+	out, err := writeVPC2Frame(dst, kind, codec, 0, rows, uint32(len(body)), body)
+	if err != nil {
+		return out, CascadeCodecRaw, false, err
+	}
+	return out, codec, false, nil
 }
 
 func finalizeVPC2FrameWithLZ4(dst []byte, kind CascadeColKind, codec CascadeCodec, rows uint32, rawBody []byte, scratch *CascadeScratch) ([]byte, CascadeCodec, bool, error) {
@@ -236,20 +243,11 @@ func finalizeVPC2FrameWithLZ4(dst []byte, kind CascadeColKind, codec CascadeCode
 			lz4Wrapped = false
 		}
 	}
-	total := uint64(vpc2HeaderLen) + uint64(len(stored)) + uint64(vpc2TrailerLen)
-	if total > uint64(vpc2MaxFrameLen) {
-		return dst[:0], CascadeCodecRaw, false, ErrCascadeLimit
+	out, err := writeVPC2Frame(dst, kind, codec, flags, rows, uint32(rawLen), stored)
+	if err != nil {
+		return out, CascadeCodecRaw, false, err
 	}
-	dst = slices.Grow(dst[:0], int(total))
-	dst = append(dst, vpc2Magic0, vpc2Magic1, vpc2Magic2, vpc2Magic3, vpc2Version, uint8(kind), uint8(codec), flags)
-	dst = binary.LittleEndian.AppendUint32(dst, rows)
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(rawLen))
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(stored)))
-	dst = binary.LittleEndian.AppendUint32(dst, 0)
-	dst = append(dst, stored...)
-	crc := crc32.Checksum(dst, cascadeCRCTable)
-	dst = binary.LittleEndian.AppendUint32(dst, crc)
-	return dst, codec, lz4Wrapped, nil
+	return out, codec, lz4Wrapped, nil
 }
 
 func openVPC2Frame(frame []byte, wantKind CascadeColKind, scratch *CascadeScratch) (CascadeCodec, int, []byte, error) {

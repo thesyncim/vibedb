@@ -35,6 +35,97 @@ func evalOrderedPred[T ~int64 | ~float64](v T, op CascadePredOp, lo, hi T, inSet
 	}
 }
 
+func cscEnsureDictBits(sc *SotaCascadeScratch, dc int) []uint64 {
+	words := (dc + 63) >> 6
+	if cap(sc.dictBits) < words {
+		sc.dictBits = make([]uint64, words)
+	}
+	match := sc.dictBits[:words]
+	clear(match)
+	sc.dictBits = match
+	return match
+}
+
+func cscScanDictMatch(dst []uint32, codes []int64, match []uint64) []uint32 {
+	for i, code := range codes {
+		c := uint(code)
+		if match[c>>6]&(1<<(c&63)) != 0 {
+			dst = append(dst, uint32(i))
+		}
+	}
+	return dst
+}
+
+func cscBitPackRange(op CascadePredOp, base, lo, hi int64, maxOff uint64) (loOff, span uint64, all, none bool) {
+	switch op {
+	case CascadeOpEq:
+		off := uint64(lo - base)
+		if lo < base || off > maxOff {
+			return 0, 0, false, true
+		}
+		return off, 0, false, false
+	case CascadeOpLt:
+		if lo <= base {
+			return 0, 0, false, true
+		}
+		limit := uint64(lo - base)
+		if limit > maxOff {
+			return 0, 0, true, false
+		}
+		return 0, limit - 1, false, false
+	case CascadeOpLe:
+		if lo < base {
+			return 0, 0, false, true
+		}
+		limit := uint64(lo - base)
+		if limit >= maxOff {
+			return 0, 0, true, false
+		}
+		return 0, limit, false, false
+	case CascadeOpGt:
+		if lo < base {
+			return 0, 0, true, false
+		}
+		off := uint64(lo - base)
+		if off >= maxOff {
+			return 0, 0, false, true
+		}
+		return off + 1, maxOff - (off + 1), false, false
+	case CascadeOpGe:
+		if lo <= base {
+			return 0, 0, true, false
+		}
+		off := uint64(lo - base)
+		if off > maxOff {
+			return 0, 0, false, true
+		}
+		return off, maxOff - off, false, false
+	case CascadeOpBetween:
+		if hi < base {
+			return 0, 0, false, true
+		}
+		if lo <= base && uint64(hi-base) >= maxOff {
+			return 0, 0, true, false
+		}
+		if lo > base {
+			loOff = uint64(lo - base)
+			if loOff > maxOff {
+				return 0, 0, false, true
+			}
+		}
+		hiOff := maxOff
+		if uint64(hi-base) < maxOff {
+			hiOff = uint64(hi - base)
+		}
+		if loOff > hiOff {
+			return 0, 0, false, true
+		}
+		return loOff, hiOff - loOff, false, false
+	default:
+		return 0, 0, false, false
+	}
+}
+
 func (v *CascadeView) remapNonNulls(dst []uint32, start int, sc *SotaCascadeScratch) []uint32 {
 	if !v.hasNulls || len(dst) == start {
 		return dst
@@ -94,172 +185,17 @@ func filterIntNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, lo
 		maxOff := cascadeBitMask(w)
 		// Zone-map skip & offset-domain comparison (never adds base per row on eq/lt/le/gt/ge/between).
 		switch op {
-		case CascadeOpEq:
-			off := uint64(lo - base)
-			if lo < base || off > maxOff {
+		case CascadeOpEq, CascadeOpLt, CascadeOpLe, CascadeOpGt, CascadeOpGe, CascadeOpBetween:
+			loOff, span, all, none := cscBitPackRange(op, base, lo, hi, maxOff)
+			if none {
 				return dst, nil
 			}
-			bitPos := 0
-			i := 0
-			if w <= 57 && len(packed) >= 8 {
-				safeBytes := len(packed) - 8
-				wi := int(w)
-				for ; i < rows && (bitPos>>3) <= safeBytes; i++ {
-					if ((binary.LittleEndian.Uint64(packed[bitPos>>3:]) >> uint(bitPos&7)) & maxOff) == off {
-						dst = append(dst, uint32(i))
-					}
-					bitPos += wi
-				}
-			}
-			for ; i < rows; i++ {
-				if cascadeReadBits(packed, bitPos, w) == off {
-					dst = append(dst, uint32(i))
-				}
-				bitPos += int(w)
-			}
-			return dst, nil
-		case CascadeOpLt:
-			if lo <= base {
-				return dst, nil
-			}
-			limit := uint64(lo - base)
-			if limit > maxOff {
+			if all {
 				for i := range rows {
 					dst = append(dst, uint32(i))
 				}
 				return dst, nil
 			}
-			bitPos := 0
-			i := 0
-			if w <= 57 && len(packed) >= 8 {
-				safeBytes := len(packed) - 8
-				wi := int(w)
-				for ; i < rows && (bitPos>>3) <= safeBytes; i++ {
-					if ((binary.LittleEndian.Uint64(packed[bitPos>>3:]) >> uint(bitPos&7)) & maxOff) < limit {
-						dst = append(dst, uint32(i))
-					}
-					bitPos += wi
-				}
-			}
-			for ; i < rows; i++ {
-				if cascadeReadBits(packed, bitPos, w) < limit {
-					dst = append(dst, uint32(i))
-				}
-				bitPos += int(w)
-			}
-			return dst, nil
-		case CascadeOpLe:
-			if lo < base {
-				return dst, nil
-			}
-			limit := uint64(lo - base)
-			if limit >= maxOff {
-				for i := range rows {
-					dst = append(dst, uint32(i))
-				}
-				return dst, nil
-			}
-			bitPos := 0
-			i := 0
-			if w <= 57 && len(packed) >= 8 {
-				safeBytes := len(packed) - 8
-				wi := int(w)
-				for ; i < rows && (bitPos>>3) <= safeBytes; i++ {
-					if ((binary.LittleEndian.Uint64(packed[bitPos>>3:]) >> uint(bitPos&7)) & maxOff) <= limit {
-						dst = append(dst, uint32(i))
-					}
-					bitPos += wi
-				}
-			}
-			for ; i < rows; i++ {
-				if cascadeReadBits(packed, bitPos, w) <= limit {
-					dst = append(dst, uint32(i))
-				}
-				bitPos += int(w)
-			}
-			return dst, nil
-		case CascadeOpGt:
-			if lo < base {
-				for i := range rows {
-					dst = append(dst, uint32(i))
-				}
-				return dst, nil
-			}
-			off := uint64(lo - base)
-			if off >= maxOff {
-				return dst, nil
-			}
-			bitPos := 0
-			i := 0
-			if w <= 57 && len(packed) >= 8 {
-				safeBytes := len(packed) - 8
-				wi := int(w)
-				for ; i < rows && (bitPos>>3) <= safeBytes; i++ {
-					if ((binary.LittleEndian.Uint64(packed[bitPos>>3:]) >> uint(bitPos&7)) & maxOff) > off {
-						dst = append(dst, uint32(i))
-					}
-					bitPos += wi
-				}
-			}
-			for ; i < rows; i++ {
-				if cascadeReadBits(packed, bitPos, w) > off {
-					dst = append(dst, uint32(i))
-				}
-				bitPos += int(w)
-			}
-			return dst, nil
-		case CascadeOpGe:
-			if lo <= base {
-				for i := range rows {
-					dst = append(dst, uint32(i))
-				}
-				return dst, nil
-			}
-			off := uint64(lo - base)
-			if off > maxOff {
-				return dst, nil
-			}
-			bitPos := 0
-			i := 0
-			if w <= 57 && len(packed) >= 8 {
-				safeBytes := len(packed) - 8
-				wi := int(w)
-				for ; i < rows && (bitPos>>3) <= safeBytes; i++ {
-					if ((binary.LittleEndian.Uint64(packed[bitPos>>3:]) >> uint(bitPos&7)) & maxOff) >= off {
-						dst = append(dst, uint32(i))
-					}
-					bitPos += wi
-				}
-			}
-			for ; i < rows; i++ {
-				if cascadeReadBits(packed, bitPos, w) >= off {
-					dst = append(dst, uint32(i))
-				}
-				bitPos += int(w)
-			}
-			return dst, nil
-		case CascadeOpBetween:
-			if hi < base {
-				return dst, nil
-			}
-			if lo <= base && uint64(hi-base) >= maxOff {
-				for i := range rows {
-					dst = append(dst, uint32(i))
-				}
-				return dst, nil
-			}
-			loOff := uint64(0)
-			if lo > base {
-				loOff = uint64(lo - base)
-				if loOff > maxOff {
-					return dst, nil
-				}
-			}
-			hiOff := maxOff
-			if uint64(hi-base) < maxOff {
-				hiOff = uint64(hi - base)
-			}
-			span := hiOff - loOff
 			bitPos := 0
 			i := 0
 			if w <= 57 && len(packed) >= 8 {
@@ -274,8 +210,7 @@ func filterIntNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, lo
 				}
 			}
 			for ; i < rows; i++ {
-				c := cascadeReadBits(packed, bitPos, w)
-				if c-loOff <= span {
+				if cascadeReadBits(packed, bitPos, w)-loOff <= span {
 					dst = append(dst, uint32(i))
 				}
 				bitPos += int(w)
@@ -348,12 +283,7 @@ func filterIntNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, lo
 			return nil, err
 		}
 		sc.dictInt = dict
-		words := (dc + 63) >> 6
-		if cap(sc.dictBits) < words {
-			sc.dictBits = make([]uint64, words)
-		}
-		match := sc.dictBits[:words]
-		clear(match)
+		match := cscEnsureDictBits(sc, dc)
 		anyMatch := false
 		for id := range dc {
 			if evalOrderedPred(dict[id], op, lo, hi, inSet) {
@@ -361,7 +291,6 @@ func filterIntNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, lo
 				anyMatch = true
 			}
 		}
-		sc.dictBits = match
 		if !anyMatch {
 			return dst, nil
 		}
@@ -370,13 +299,7 @@ func filterIntNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, lo
 			return nil, err
 		}
 		sc.dictCodes = codes
-		for i := range rows {
-			c := uint(codes[i])
-			if match[c>>6]&(1<<(c&63)) != 0 {
-				dst = append(dst, uint32(i))
-			}
-		}
-		return dst, nil
+		return cscScanDictMatch(dst, codes, match), nil
 	default:
 		return nil, ErrSotaCascadeCorrupt
 	}
@@ -449,7 +372,6 @@ func filterFloatNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, 
 		excN := int(binary.LittleEndian.Uint32(body[1:]))
 		ml := cascadeNodeLenFast(body[5:], CascadeTypeInt64, rows)
 		mul := cscPow10F[scale]
-		excData := body[5+ml:]
 		// Fast path: filter directly on integer mantissas for range/eq predicates!
 		// Guard against extreme/infinite float bounds before converting to int64.
 		if (op == CascadeOpBetween || op == CascadeOpEq || op == CascadeOpLt || op == CascadeOpLe || op == CascadeOpGt || op == CascadeOpGe) &&
@@ -520,7 +442,6 @@ func filterFloatNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, 
 			return nil, err
 		}
 		sc.fltScratch = vals
-		_ = excData
 		for i, val := range vals {
 			if evalOrderedPred(val, op, lo, hi, inSet) {
 				dst = append(dst, uint32(i))
@@ -559,12 +480,7 @@ func filterFloatNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, 
 			return nil, err
 		}
 		sc.dictFlt = dict
-		words := (dc + 63) >> 6
-		if cap(sc.dictBits) < words {
-			sc.dictBits = make([]uint64, words)
-		}
-		match := sc.dictBits[:words]
-		clear(match)
+		match := cscEnsureDictBits(sc, dc)
 		anyMatch := false
 		for id := range dc {
 			if evalOrderedPred(dict[id], op, lo, hi, inSet) {
@@ -572,7 +488,6 @@ func filterFloatNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, 
 				anyMatch = true
 			}
 		}
-		sc.dictBits = match
 		if !anyMatch {
 			return dst, nil
 		}
@@ -581,13 +496,7 @@ func filterFloatNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, 
 			return nil, err
 		}
 		sc.dictCodes = codes
-		for i := range rows {
-			c := uint(codes[i])
-			if match[c>>6]&(1<<(c&63)) != 0 {
-				dst = append(dst, uint32(i))
-			}
-		}
-		return dst, nil
+		return cscScanDictMatch(dst, codes, match), nil
 	default:
 		return nil, ErrSotaCascadeCorrupt
 	}

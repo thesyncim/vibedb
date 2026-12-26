@@ -145,28 +145,20 @@ func decodeCascadeIntNodeInto(dst []int64, node []byte, rows int, sc *SotaCascad
 	case CascadeRLE:
 		rc := int(binary.LittleEndian.Uint32(body))
 		vl := cascadeNodeLenFast(body[4:], CascadeTypeInt64, rc)
-		var rVals, rLens []int64
-		var err error
+		var rValsBuf, rLensBuf []int64
 		if sc != nil {
-			rVals, err = decodeCascadeIntNodeInto(sc.runValInt, body[4:4+vl], rc, nil)
-			if err != nil {
-				return nil, err
-			}
-			sc.runValInt = rVals
-			rLens, err = decodeCascadeIntNodeInto(sc.runLens, body[4+vl:], rc, nil)
-			if err != nil {
-				return nil, err
-			}
-			sc.runLens = rLens
-		} else {
-			rVals, err = decodeCascadeIntNodeInto(nil, body[4:4+vl], rc, nil)
-			if err != nil {
-				return nil, err
-			}
-			rLens, err = decodeCascadeIntNodeInto(nil, body[4+vl:], rc, nil)
-			if err != nil {
-				return nil, err
-			}
+			rValsBuf, rLensBuf = sc.runValInt, sc.runLens
+		}
+		rVals, err := decodeCascadeIntNodeInto(rValsBuf, body[4:4+vl], rc, nil)
+		if err != nil {
+			return nil, err
+		}
+		rLens, err := decodeCascadeIntNodeInto(rLensBuf, body[4+vl:], rc, nil)
+		if err != nil {
+			return nil, err
+		}
+		if sc != nil {
+			sc.runValInt, sc.runLens = rVals, rLens
 		}
 		at := 0
 		for r := range rc {
@@ -181,28 +173,20 @@ func decodeCascadeIntNodeInto(dst []int64, node []byte, rows int, sc *SotaCascad
 	case CascadeDict:
 		dc := int(binary.LittleEndian.Uint32(body))
 		dl := cascadeNodeLenFast(body[4:], CascadeTypeInt64, dc)
-		var dict, codes []int64
-		var err error
+		var dictBuf, codesBuf []int64
 		if sc != nil {
-			dict, err = decodeCascadeIntNodeInto(sc.dictInt, body[4:4+dl], dc, nil)
-			if err != nil {
-				return nil, err
-			}
-			sc.dictInt = dict
-			codes, err = decodeCascadeIntNodeInto(sc.dictCodes, body[4+dl:], rows, nil)
-			if err != nil {
-				return nil, err
-			}
-			sc.dictCodes = codes
-		} else {
-			dict, err = decodeCascadeIntNodeInto(nil, body[4:4+dl], dc, nil)
-			if err != nil {
-				return nil, err
-			}
-			codes, err = decodeCascadeIntNodeInto(nil, body[4+dl:], rows, nil)
-			if err != nil {
-				return nil, err
-			}
+			dictBuf, codesBuf = sc.dictInt, sc.dictCodes
+		}
+		dict, err := decodeCascadeIntNodeInto(dictBuf, body[4:4+dl], dc, nil)
+		if err != nil {
+			return nil, err
+		}
+		codes, err := decodeCascadeIntNodeInto(codesBuf, body[4+dl:], rows, nil)
+		if err != nil {
+			return nil, err
+		}
+		if sc != nil {
+			sc.dictInt, sc.dictCodes = dict, codes
 		}
 		for i := range rows {
 			dst[i] = dict[codes[i]]
@@ -245,13 +229,13 @@ func decodeCascadeFloatNodeInto(dst []float64, node []byte, rows int, sc *SotaCa
 		scale := body[0]
 		excN := int(binary.LittleEndian.Uint32(body[1:]))
 		ml := cascadeNodeLenFast(body[5:], CascadeTypeInt64, rows)
-		var mants []int64
-		var err error
+		var mantsBuf []int64
 		if sc != nil {
-			mants, err = decodeCascadeIntNodeInto(sc.intBuf, body[5:5+ml], rows, sc)
+			mantsBuf = sc.intBuf
+		}
+		mants, err := decodeCascadeIntNodeInto(mantsBuf, body[5:5+ml], rows, sc)
+		if sc != nil {
 			sc.intBuf = mants
-		} else {
-			mants, err = decodeCascadeIntNodeInto(nil, body[5:5+ml], rows, nil)
 		}
 		if err != nil {
 			return nil, err
@@ -270,23 +254,21 @@ func decodeCascadeFloatNodeInto(dst []float64, node []byte, rows int, sc *SotaCa
 	case CascadeRLE:
 		rc := int(binary.LittleEndian.Uint32(body))
 		vl := cascadeNodeLenFast(body[4:], CascadeTypeFloat64, rc)
-		var rVals []float64
-		var rLens []int64
-		var err error
+		var rValsBuf []float64
+		var rLensBuf []int64
 		if sc != nil {
-			rVals, err = decodeCascadeFloatNodeInto(sc.runValFlt, body[4:4+vl], rc, sc)
+			rValsBuf, rLensBuf = sc.runValFlt, sc.runLens
+		}
+		rVals, err := decodeCascadeFloatNodeInto(rValsBuf, body[4:4+vl], rc, sc)
+		if sc != nil {
 			sc.runValFlt = rVals
-			if err != nil {
-				return nil, err
-			}
-			rLens, err = decodeCascadeIntNodeInto(sc.runLens, body[4+vl:], rc, sc)
+		}
+		if err != nil {
+			return nil, err
+		}
+		rLens, err := decodeCascadeIntNodeInto(rLensBuf, body[4+vl:], rc, sc)
+		if sc != nil {
 			sc.runLens = rLens
-		} else {
-			rVals, err = decodeCascadeFloatNodeInto(nil, body[4:4+vl], rc, nil)
-			if err != nil {
-				return nil, err
-			}
-			rLens, err = decodeCascadeIntNodeInto(nil, body[4+vl:], rc, nil)
 		}
 		if err != nil {
 			return nil, err
@@ -304,23 +286,21 @@ func decodeCascadeFloatNodeInto(dst []float64, node []byte, rows int, sc *SotaCa
 	case CascadeDict:
 		dc := int(binary.LittleEndian.Uint32(body))
 		dl := cascadeNodeLenFast(body[4:], CascadeTypeFloat64, dc)
-		var dict []float64
-		var codes []int64
-		var err error
+		var dictBuf []float64
+		var codesBuf []int64
 		if sc != nil {
-			dict, err = decodeCascadeFloatNodeInto(sc.dictFlt, body[4:4+dl], dc, sc)
+			dictBuf, codesBuf = sc.dictFlt, sc.dictCodes
+		}
+		dict, err := decodeCascadeFloatNodeInto(dictBuf, body[4:4+dl], dc, sc)
+		if sc != nil {
 			sc.dictFlt = dict
-			if err != nil {
-				return nil, err
-			}
-			codes, err = decodeCascadeIntNodeInto(sc.dictCodes, body[4+dl:], rows, sc)
+		}
+		if err != nil {
+			return nil, err
+		}
+		codes, err := decodeCascadeIntNodeInto(codesBuf, body[4+dl:], rows, sc)
+		if sc != nil {
 			sc.dictCodes = codes
-		} else {
-			dict, err = decodeCascadeFloatNodeInto(nil, body[4:4+dl], dc, nil)
-			if err != nil {
-				return nil, err
-			}
-			codes, err = decodeCascadeIntNodeInto(nil, body[4+dl:], rows, nil)
 		}
 		if err != nil {
 			return nil, err
@@ -467,6 +447,25 @@ func decodeCascadeBytesNodeDepthInto(data []byte, spans []ColumnSpan, node []byt
 
 // --- Public Decode APIs ---
 
+func cscScatterNulls[T any](dst, nn []T, nullBitmap []byte, rows int) []T {
+	if cap(dst) < rows {
+		dst = make([]T, rows)
+	} else {
+		dst = dst[:rows]
+	}
+	var zero T
+	ni := 0
+	for i := range rows {
+		if nullBitmap[i>>3]&(1<<(uint(i)&7)) != 0 {
+			dst[i] = nn[ni]
+			ni++
+		} else {
+			dst[i] = zero
+		}
+	}
+	return dst
+}
+
 // DecodeInt64Into decodes an int64 CSC1 frame into dst (NULL rows are zeroed).
 func (v *CascadeView) DecodeInt64Into(dst []int64, sc *SotaCascadeScratch) ([]int64, error) {
 	if v == nil || v.colType != CascadeTypeInt64 {
@@ -475,32 +474,18 @@ func (v *CascadeView) DecodeInt64Into(dst []int64, sc *SotaCascadeScratch) ([]in
 	if !v.hasNulls {
 		return decodeCascadeIntNodeInto(dst, v.rootNode, v.rows, sc)
 	}
-	if cap(dst) < v.rows {
-		dst = make([]int64, v.rows)
-	} else {
-		dst = dst[:v.rows]
-	}
-	var nn []int64
-	var err error
+	var nnBuf []int64
 	if sc != nil {
-		nn, err = decodeCascadeIntNodeInto(sc.nonNullInt, v.rootNode, v.nonNullRows, sc)
+		nnBuf = sc.nonNullInt
+	}
+	nn, err := decodeCascadeIntNodeInto(nnBuf, v.rootNode, v.nonNullRows, sc)
+	if sc != nil {
 		sc.nonNullInt = nn
-	} else {
-		nn, err = decodeCascadeIntNodeInto(nil, v.rootNode, v.nonNullRows, nil)
 	}
 	if err != nil {
 		return nil, err
 	}
-	ni := 0
-	for i := range v.rows {
-		if v.nullBitmap[i>>3]&(1<<(uint(i)&7)) != 0 {
-			dst[i] = nn[ni]
-			ni++
-		} else {
-			dst[i] = 0
-		}
-	}
-	return dst, nil
+	return cscScatterNulls(dst, nn, v.nullBitmap, v.rows), nil
 }
 
 // DecodeFloat64Into decodes a float64 CSC1 frame bit-exactly into dst.
@@ -511,32 +496,18 @@ func (v *CascadeView) DecodeFloat64Into(dst []float64, sc *SotaCascadeScratch) (
 	if !v.hasNulls {
 		return decodeCascadeFloatNodeInto(dst, v.rootNode, v.rows, sc)
 	}
-	if cap(dst) < v.rows {
-		dst = make([]float64, v.rows)
-	} else {
-		dst = dst[:v.rows]
-	}
-	var nn []float64
-	var err error
+	var nnBuf []float64
 	if sc != nil {
-		nn, err = decodeCascadeFloatNodeInto(sc.nonNullFlt, v.rootNode, v.nonNullRows, sc)
+		nnBuf = sc.nonNullFlt
+	}
+	nn, err := decodeCascadeFloatNodeInto(nnBuf, v.rootNode, v.nonNullRows, sc)
+	if sc != nil {
 		sc.nonNullFlt = nn
-	} else {
-		nn, err = decodeCascadeFloatNodeInto(nil, v.rootNode, v.nonNullRows, nil)
 	}
 	if err != nil {
 		return nil, err
 	}
-	ni := 0
-	for i := range v.rows {
-		if v.nullBitmap[i>>3]&(1<<(uint(i)&7)) != 0 {
-			dst[i] = nn[ni]
-			ni++
-		} else {
-			dst[i] = 0
-		}
-	}
-	return dst, nil
+	return cscScatterNulls(dst, nn, v.nullBitmap, v.rows), nil
 }
 
 // DecodeBytesInto decodes a byte-slice CSC1 frame into data + spans.

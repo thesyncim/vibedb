@@ -170,6 +170,15 @@ func (s *CascadeScratch) resetDict() {
 	s.dictSpans = s.dictSpans[:0]
 }
 
+func vpc2MiniRunStart(r, n int) int {
+	stride := max(vpc2SampleRunLen, (n-vpc2SampleRunLen)/(vpc2SampleRuns-1))
+	start := r * stride
+	if start+vpc2SampleRunLen > n {
+		start = n - vpc2SampleRunLen
+	}
+	return start
+}
+
 // samplePositions fills runStart[0..numRuns) covering up to 8 mini-runs of 8 contiguous
 // rows evenly distributed across [0, n).
 func sampleInt64MiniRuns(vals []int64, out []uint64) (numRuns int, total int) {
@@ -180,16 +189,9 @@ func sampleInt64MiniRuns(vals []int64, out []uint64) (numRuns int, total int) {
 		}
 		return 1, n
 	}
-	stride := (n - vpc2SampleRunLen) / (vpc2SampleRuns - 1)
-	if stride < vpc2SampleRunLen {
-		stride = vpc2SampleRunLen
-	}
 	pos := 0
 	for r := range vpc2SampleRuns {
-		start := r * stride
-		if start+vpc2SampleRunLen > n {
-			start = n - vpc2SampleRunLen
-		}
+		start := vpc2MiniRunStart(r, n)
 		for j := range vpc2SampleRunLen {
 			out[pos] = uint64(vals[start+j])
 			pos++
@@ -206,16 +208,9 @@ func sampleFloat64MiniRuns(vals []float64, out []uint64) (numRuns int, total int
 		}
 		return 1, n
 	}
-	stride := (n - vpc2SampleRunLen) / (vpc2SampleRuns - 1)
-	if stride < vpc2SampleRunLen {
-		stride = vpc2SampleRunLen
-	}
 	pos := 0
 	for r := range vpc2SampleRuns {
-		start := r * stride
-		if start+vpc2SampleRunLen > n {
-			start = n - vpc2SampleRunLen
-		}
+		start := vpc2MiniRunStart(r, n)
 		for j := range vpc2SampleRunLen {
 			out[pos] = math.Float64bits(vals[start+j])
 			pos++
@@ -233,16 +228,9 @@ func sampleBytesMiniRuns(vals [][]byte, out [][]byte, hashes []uint64) (numRuns 
 		}
 		return 1, n
 	}
-	stride := (n - vpc2SampleRunLen) / (vpc2SampleRuns - 1)
-	if stride < vpc2SampleRunLen {
-		stride = vpc2SampleRunLen
-	}
 	pos := 0
 	for r := range vpc2SampleRuns {
-		start := r * stride
-		if start+vpc2SampleRunLen > n {
-			start = n - vpc2SampleRunLen
-		}
+		start := vpc2MiniRunStart(r, n)
 		for j := range vpc2SampleRunLen {
 			b := vals[start+j]
 			out[pos] = b
@@ -251,6 +239,29 @@ func sampleBytesMiniRuns(vals [][]byte, out [][]byte, hashes []uint64) (numRuns 
 		}
 	}
 	return vpc2SampleRuns, pos
+}
+
+func vpc2SampleU64Stats(s []uint64) (allSame bool, unique int) {
+	first := s[0]
+	allSame = true
+	var uniqBuf [vpc2SampleMax]uint64
+	for _, v := range s {
+		if v != first {
+			allSame = false
+		}
+		found := false
+		for j := range unique {
+			if uniqBuf[j] == v {
+				found = true
+				break
+			}
+		}
+		if !found {
+			uniqBuf[unique] = v
+			unique++
+		}
+	}
+	return allSame, unique
 }
 
 // SelectInt64Codec chooses the estimated smallest codec for vals in <5 us
@@ -270,27 +281,7 @@ func SelectInt64Codec(vals []int64, scratch *CascadeScratch) CascadeCodec {
 	numRuns, m := sampleInt64MiniRuns(vals, scratch.sampU64[:])
 	s := scratch.sampU64[:m]
 
-	first := s[0]
-	allSame := true
-	unique := 0
-	var uniqBuf [vpc2SampleMax]uint64
-	for i := range m {
-		v := s[i]
-		if v != first {
-			allSame = false
-		}
-		found := false
-		for j := range unique {
-			if uniqBuf[j] == v {
-				found = true
-				break
-			}
-		}
-		if !found {
-			uniqBuf[unique] = v
-			unique++
-		}
-	}
+	allSame, unique := vpc2SampleU64Stats(s)
 	if allSame {
 		return CascadeCodecConst
 	}
@@ -401,27 +392,7 @@ func SelectFloat64Codec(vals []float64, scratch *CascadeScratch) CascadeCodec {
 	numRuns, m := sampleFloat64MiniRuns(vals, scratch.sampU64[:])
 	s := scratch.sampU64[:m]
 
-	first := s[0]
-	allSame := true
-	unique := 0
-	var uniqBuf [vpc2SampleMax]uint64
-	for i := range m {
-		v := s[i]
-		if v != first {
-			allSame = false
-		}
-		found := false
-		for j := range unique {
-			if uniqBuf[j] == v {
-				found = true
-				break
-			}
-		}
-		if !found {
-			uniqBuf[unique] = v
-			unique++
-		}
-	}
+	allSame, unique := vpc2SampleU64Stats(s)
 	if allSame {
 		return CascadeCodecConst
 	}

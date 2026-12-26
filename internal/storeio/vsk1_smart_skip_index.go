@@ -3,11 +3,12 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"math/bits"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 const (
@@ -148,9 +149,30 @@ type vsk1BuildEntry struct {
 	slot uint32
 }
 
-// vsk1PeelBuild builds a Binary-Fuse / XOR 3-wise peel order for deduplicated hashes.
-func vsk1PeelBuild(hashes []uint64, segLen uint32, segCount uint16, seedBase uint32) (order []vsk1BuildEntry, seed uint32, ok bool) {
-	return vsk1PeelBuildInto(hashes, segLen, segCount, seedBase, nil)
+func vsk1ValidateFuseGeom(segLen, segCount uint64) (capSlots uint64, ok bool) {
+	if segLen == 0 || segCount < 3 || (segCount > 3 && segLen&(segLen-1) != 0) {
+		return 0, false
+	}
+	if segLen > math.MaxUint64/segCount {
+		return 0, false
+	}
+	return segLen * segCount, true
+}
+
+func vsk1PeelWithRetry(hashes []uint64, seedBase uint32, sc *VSK1TokenScratch) (order []vsk1BuildEntry, segLen uint32, segCount uint16, seed uint32, ok bool) {
+	segLen, segCount = vsk1FuseParams(len(hashes))
+	order, seed, ok = vsk1PeelBuildInto(hashes, segLen, segCount, seedBase, sc)
+	if !ok {
+		// Rare peel exhaustion: bump geometry and retry once.
+		if segCount == 3 {
+			segLen += max(uint32(4), segLen/8)
+			order, seed, ok = vsk1PeelBuildInto(hashes, segLen, segCount, seedBase^0x27d4eb2d, sc)
+		} else if segCount < vsk1MaxSegCount {
+			segCount++
+			order, seed, ok = vsk1PeelBuildInto(hashes, segLen, segCount, seedBase^0x27d4eb2d, sc)
+		}
+	}
+	return order, segLen, segCount, seed, ok
 }
 
 func vsk1PeelBuildInto(hashes []uint64, segLen uint32, segCount uint16, seedBase uint32, sc *VSK1TokenScratch) (order []vsk1BuildEntry, seed uint32, ok bool) {
@@ -456,24 +478,13 @@ func (b *VSK1Builder) AddLeaf(leaf VSK1LeafInput) error {
 			continue
 		}
 
-		segLen, segCount := vsk1FuseParams(len(hashes))
 		seedBase := b.cfg.Seed ^ (leafIdx * 0x9e3779b1) ^ (uint32(ci) * 0x85ebca6b)
-		order, seed, ok := vsk1PeelBuildInto(hashes, segLen, segCount, seedBase, &b.peelSc)
+		order, segLen, segCount, seed, ok := vsk1PeelWithRetry(hashes, seedBase, &b.peelSc)
 		if !ok {
-			// Rare peel exhaustion: bump geometry and retry once.
-			if segCount == 3 {
-				segLen += max(uint32(4), segLen/8)
-				order, seed, ok = vsk1PeelBuildInto(hashes, segLen, segCount, seedBase^0x27d4eb2d, &b.peelSc)
-			} else if segCount < vsk1MaxSegCount {
-				segCount++
-				order, seed, ok = vsk1PeelBuildInto(hashes, segLen, segCount, seedBase^0x27d4eb2d, &b.peelSc)
-			}
-			if !ok {
-				// Fail-safe exactness: omit filter, keep min/max so zero false negatives.
-				desc.kind = VSK1FilterNone
-				b.descs = append(b.descs, desc)
-				continue
-			}
+			// Fail-safe exactness: omit filter, keep min/max so zero false negatives.
+			desc.kind = VSK1FilterNone
+			b.descs = append(b.descs, desc)
+			continue
 		}
 
 		capacity := int(segCount) * int(segLen)
@@ -703,17 +714,14 @@ func OpenVSK1ZeroCopy(src []byte) (*VSK1View, error) {
 				return nil, ErrVSK1Corrupt
 			}
 		case VSK1FilterFuse8, VSK1FilterFuse16, VSK1FilterTokenFuse8, VSK1FilterTrigramFuse8:
-			if segLen == 0 || segCount < 3 || (segCount > 3 && segLen&(segLen-1) != 0) {
+			capSlots, ok := vsk1ValidateFuseGeom(segLen, segCount)
+			if !ok {
 				return nil, ErrVSK1Corrupt
 			}
 			width := uint64(1)
 			if kind == VSK1FilterFuse16 {
 				width = 2
 			}
-			if segLen > math.MaxUint64/segCount {
-				return nil, ErrVSK1Corrupt
-			}
-			capSlots := segLen * segCount
 			if capSlots > math.MaxUint64/width {
 				return nil, ErrVSK1Corrupt
 			}
@@ -798,6 +806,15 @@ func (v *VSK1View) DistinctCount(leaf, col int) uint32 {
 	return binary.LittleEndian.Uint32(v.rawDescs[off+16 : off+20])
 }
 
+func (v *VSK1View) fuseDescArgs(off int) (seed uint32, filterOff int, segLen uint32, segCount uint16) {
+	d := v.rawDescs[off : off+vsk1DescSize]
+	seed = binary.LittleEndian.Uint32(d[20:24])
+	filterOff = int(binary.LittleEndian.Uint32(d[24:28]))
+	segLen = binary.LittleEndian.Uint32(d[28:32])
+	segCount = binary.LittleEndian.Uint16(d[32:34])
+	return seed, filterOff, segLen, segCount
+}
+
 func (v *VSK1View) probeHash(off int, h uint64) bool {
 	kind := VSK1FilterKind(v.rawDescs[off+34])
 	switch kind {
@@ -806,21 +823,13 @@ func (v *VSK1View) probeHash(off int, h uint64) bool {
 	case VSK1FilterSingle:
 		return h == uint64(binary.LittleEndian.Uint64(v.rawDescs[off:off+8]))
 	case VSK1FilterFuse8:
-		d := v.rawDescs[off : off+vsk1DescSize]
-		seed := binary.LittleEndian.Uint32(d[20:24])
-		filterOff := int(binary.LittleEndian.Uint32(d[24:28]))
-		segLen := binary.LittleEndian.Uint32(d[28:32])
-		segCount := binary.LittleEndian.Uint16(d[32:34])
+		seed, filterOff, segLen, segCount := v.fuseDescArgs(off)
 		h0, h1, h2 := vsk1FuseSlots(h, seed, segLen, segCount)
 		fb := v.rawFilters[filterOff : filterOff+int(segCount)*int(segLen)]
 		got := fb[h0] ^ fb[h1] ^ fb[h2]
 		return got == vsk1Fingerprint8(h)
 	case VSK1FilterFuse16:
-		d := v.rawDescs[off : off+vsk1DescSize]
-		seed := binary.LittleEndian.Uint32(d[20:24])
-		filterOff := int(binary.LittleEndian.Uint32(d[24:28]))
-		segLen := binary.LittleEndian.Uint32(d[28:32])
-		segCount := binary.LittleEndian.Uint16(d[32:34])
+		seed, filterOff, segLen, segCount := v.fuseDescArgs(off)
 		h0, h1, h2 := vsk1FuseSlots(h, seed, segLen, segCount)
 		fb := v.rawFilters[filterOff : filterOff+int(segCount)*int(segLen)*2]
 		f0 := binary.LittleEndian.Uint16(fb[h0*2 : h0*2+2])
