@@ -4,16 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
 )
 
 var ErrConfig = errors.New("kubeoperator: invalid configuration")
-
-var (
-	dnsLabel = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$`)
-	imageRef = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/@:-]*$`)
-	quantity = regexp.MustCompile(`^[1-9][0-9]*(?:[EPTGMK]i?|m)?$`)
-)
 
 func isLowerAlnum(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')

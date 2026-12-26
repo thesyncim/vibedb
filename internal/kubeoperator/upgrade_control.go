@@ -76,44 +76,17 @@ type HTTPUpgradeControlClient struct {
 
 // NewHTTPUpgradeControlClient constructs an HTTPUpgradeControlClient.
 func NewHTTPUpgradeControlClient(cfg HTTPUpgradeControlConfig) *HTTPUpgradeControlClient {
-	scheme := cfg.Scheme
-	if scheme == "" {
-		scheme = "http"
-	}
-	port := cfg.Port
-	if port <= 0 {
-		port = 7401
-	}
-	resolve := cfg.EndpointResolver
-	if resolve == nil {
-		resolve = func(cluster *VibeDBCluster) string {
-			return fmt.Sprintf("%s://%s-gateway.%s.svc.cluster.local:%d",
-				scheme, cluster.Metadata.Name, cluster.Metadata.Namespace, port)
-		}
-	}
 	startedBy := strings.TrimSpace(cfg.StartedBy)
 	if startedBy == "" {
 		startedBy = "vibedb-operator"
 	}
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		timeout := cfg.Timeout
-		if timeout <= 0 {
-			timeout = 15 * time.Second
-		}
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		if cfg.TLSConfig != nil {
-			transport.TLSClientConfig = cfg.TLSConfig.Clone()
-		}
-		httpClient = &http.Client{Transport: transport, Timeout: timeout}
-	}
 	return &HTTPUpgradeControlClient{
-		resolve:      resolve,
+		resolve:      resolveEndpointOrDefault(cfg.EndpointResolver, cfg.Scheme, cfg.Port),
 		resolvePeers: cfg.PeerEndpointsResolver,
 		resolveGroup: cfg.GroupsResolver,
 		startedBy:    startedBy,
 		bearerToken:  cfg.BearerToken,
-		client:       httpClient,
+		client:       adminHTTPClient(cfg.HTTPClient, cfg.Timeout, 15*time.Second, cfg.TLSConfig),
 	}
 }
 

@@ -247,6 +247,28 @@ func (c *VibeDBCluster) ApplyDefaults() {
 	}
 }
 
+func validatePositiveDuration(field, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return fmt.Errorf("%w: invalid %s %q", ErrInvalidClusterSpec, field, raw)
+	}
+	return nil
+}
+
+func parseDurationOr(raw string, fallback time.Duration) time.Duration {
+	if raw == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return fallback
+	}
+	return d
+}
+
 // Validate checks syntactic and semantic invariants of a VibeDBCluster.
 // Scale-below-quorum is evaluated separately during reconciliation so the
 // controller can surface a Degraded status condition without rejecting admission.
@@ -254,22 +276,22 @@ func (c *VibeDBCluster) Validate() error {
 	if c == nil {
 		return fmt.Errorf("%w: nil cluster", ErrInvalidClusterSpec)
 	}
-	if c.Metadata.Name == "" || len(c.Metadata.Name) > 63 || !dnsLabel.MatchString(c.Metadata.Name) {
+	if !isDNSLabel(c.Metadata.Name) {
 		return fmt.Errorf("%w: invalid metadata.name %q", ErrInvalidClusterSpec, c.Metadata.Name)
 	}
-	if c.Metadata.Namespace == "" || len(c.Metadata.Namespace) > 63 || !dnsLabel.MatchString(c.Metadata.Namespace) {
+	if !isDNSLabel(c.Metadata.Namespace) {
 		return fmt.Errorf("%w: invalid metadata.namespace %q", ErrInvalidClusterSpec, c.Metadata.Namespace)
 	}
-	if c.Spec.Image == "" || !imageRef.MatchString(c.Spec.Image) {
+	if !isImageRef(c.Spec.Image) {
 		return fmt.Errorf("%w: invalid spec.image %q", ErrInvalidClusterSpec, c.Spec.Image)
 	}
 	if c.Spec.Shards.Replicas < 1 {
 		return fmt.Errorf("%w: spec.shards.replicas must be >= 1, got %d", ErrInvalidClusterSpec, c.Spec.Shards.Replicas)
 	}
-	if !quantity.MatchString(c.Spec.Shards.StorageSize) {
+	if !isQuantity(c.Spec.Shards.StorageSize) {
 		return fmt.Errorf("%w: invalid spec.shards.storageSize %q", ErrInvalidClusterSpec, c.Spec.Shards.StorageSize)
 	}
-	if c.Spec.Shards.StorageClassName != "" && (len(c.Spec.Shards.StorageClassName) > 63 || !dnsLabel.MatchString(c.Spec.Shards.StorageClassName)) {
+	if c.Spec.Shards.StorageClassName != "" && !isDNSLabel(c.Spec.Shards.StorageClassName) {
 		return fmt.Errorf("%w: invalid spec.shards.storageClassName %q", ErrInvalidClusterSpec, c.Spec.Shards.StorageClassName)
 	}
 	if c.Spec.Shards.MemoryBudgetBytes < 0 {
@@ -283,29 +305,20 @@ func (c *VibeDBCluster) Validate() error {
 	default:
 		return fmt.Errorf("%w: invalid spec.gateways.serviceType %q", ErrInvalidClusterSpec, c.Spec.Gateways.ServiceType)
 	}
-	if c.Spec.TLS.SecretName != "" && (len(c.Spec.TLS.SecretName) > 63 || !dnsLabel.MatchString(c.Spec.TLS.SecretName)) {
+	if c.Spec.TLS.SecretName != "" && !isDNSLabel(c.Spec.TLS.SecretName) {
 		return fmt.Errorf("%w: invalid spec.tls.secretName %q", ErrInvalidClusterSpec, c.Spec.TLS.SecretName)
 	}
-	if c.Spec.TLS.RotationInterval != "" {
-		d, err := time.ParseDuration(c.Spec.TLS.RotationInterval)
-		if err != nil || d <= 0 {
-			return fmt.Errorf("%w: invalid spec.tls.rotationInterval %q", ErrInvalidClusterSpec, c.Spec.TLS.RotationInterval)
-		}
+	if err := validatePositiveDuration("spec.tls.rotationInterval", c.Spec.TLS.RotationInterval); err != nil {
+		return err
 	}
 	if c.Spec.UpgradePolicy.MaxUnavailable != nil && *c.Spec.UpgradePolicy.MaxUnavailable < 1 {
 		return fmt.Errorf("%w: spec.upgradePolicy.maxUnavailable must be >= 1", ErrInvalidClusterSpec)
 	}
-	if c.Spec.UpgradePolicy.DrainTimeout != "" {
-		d, err := time.ParseDuration(c.Spec.UpgradePolicy.DrainTimeout)
-		if err != nil || d <= 0 {
-			return fmt.Errorf("%w: invalid spec.upgradePolicy.drainTimeout %q", ErrInvalidClusterSpec, c.Spec.UpgradePolicy.DrainTimeout)
-		}
+	if err := validatePositiveDuration("spec.upgradePolicy.drainTimeout", c.Spec.UpgradePolicy.DrainTimeout); err != nil {
+		return err
 	}
-	if c.Spec.UpgradePolicy.ReadinessTimeout != "" {
-		d, err := time.ParseDuration(c.Spec.UpgradePolicy.ReadinessTimeout)
-		if err != nil || d <= 0 {
-			return fmt.Errorf("%w: invalid spec.upgradePolicy.readinessTimeout %q", ErrInvalidClusterSpec, c.Spec.UpgradePolicy.ReadinessTimeout)
-		}
+	if err := validatePositiveDuration("spec.upgradePolicy.readinessTimeout", c.Spec.UpgradePolicy.ReadinessTimeout); err != nil {
+		return err
 	}
 	if c.Spec.Backup.Enabled {
 		if len(strings.Fields(c.Spec.Backup.Schedule)) != 5 {
@@ -398,26 +411,12 @@ func (c *VibeDBCluster) VerifyQuorumBeforeRoll() bool {
 
 // DrainTimeout returns the configured drain timeout or DefaultDrainTimeout.
 func (c *VibeDBCluster) DrainTimeout() time.Duration {
-	if c.Spec.UpgradePolicy.DrainTimeout == "" {
-		return DefaultDrainTimeout
-	}
-	d, err := time.ParseDuration(c.Spec.UpgradePolicy.DrainTimeout)
-	if err != nil || d <= 0 {
-		return DefaultDrainTimeout
-	}
-	return d
+	return parseDurationOr(c.Spec.UpgradePolicy.DrainTimeout, DefaultDrainTimeout)
 }
 
 // ReadinessTimeout returns the configured rollout readiness timeout or DefaultReadinessTimeout.
 func (c *VibeDBCluster) ReadinessTimeout() time.Duration {
-	if c.Spec.UpgradePolicy.ReadinessTimeout == "" {
-		return DefaultReadinessTimeout
-	}
-	d, err := time.ParseDuration(c.Spec.UpgradePolicy.ReadinessTimeout)
-	if err != nil || d <= 0 {
-		return DefaultReadinessTimeout
-	}
-	return d
+	return parseDurationOr(c.Spec.UpgradePolicy.ReadinessTimeout, DefaultReadinessTimeout)
 }
 
 // RestoreOperationKey returns a deterministic idempotency key for spec.restore.

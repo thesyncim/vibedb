@@ -1,6 +1,7 @@
 package histcheck
 
 import (
+	"encoding/binary"
 	"fmt"
 	"sort"
 
@@ -171,9 +172,7 @@ func linearizeKey(ops []linOp, budget int) (bool, int, []uint64) {
 	fillCacheKey := func(state register) []byte {
 		b := keyBuf[:0]
 		for _, w := range linearized {
-			for s := 0; s < 64; s += 8 {
-				b = append(b, byte(w>>s))
-			}
+			b = binary.LittleEndian.AppendUint64(b, w)
 		}
 		if state.present {
 			b = append(b, 1)

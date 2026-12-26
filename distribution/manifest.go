@@ -139,12 +139,7 @@ func NewManifest(distribution DistributionName, version RoutingVersion, shards [
 	cp := make([]Shard, len(shards))
 	starts := make([]uint64, len(shards))
 	for i := range shards {
-		cp[i] = shards[i]
-		cp[i].ID = ShardID(strings.Clone(string(shards[i].ID)))
-		cp[i].Leaders = make([]EndpointID, len(shards[i].Leaders))
-		for j := range shards[i].Leaders {
-			cp[i].Leaders[j] = EndpointID(strings.Clone(string(shards[i].Leaders[j])))
-		}
+		cp[i] = cloneManifestShard(shards[i])
 		starts[i] = pointUint64(shards[i].Range.Start)
 	}
 	return &Manifest{

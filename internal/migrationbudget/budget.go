@@ -1013,7 +1013,7 @@ func (bucket *tokenBucket) setScale(scale uint32, now time.Time) {
 
 func (bucket *tokenBucket) take(ctx context.Context, amount uint64, budget *Budget, waitPressure bool) error {
 	for amount != 0 {
-		consumed, err := bucket.takePart(ctx, amount, budget, waitPressure)
+		consumed, err := bucket.takeChunk(ctx, amount, budget, waitPressure)
 		if err != nil {
 			return err
 		}
@@ -1086,62 +1086,6 @@ func (bucket *tokenBucket) takeChunk(ctx context.Context, amount uint64, budget 
 
 func (bucket *tokenBucket) currentBurst() uint64 {
 	return scaledBurst(bucket.burst, bucket.scaleAtom.Load())
-}
-
-func (bucket *tokenBucket) takePart(ctx context.Context, amount uint64, budget *Budget, waitPressure bool) (uint64, error) {
-	for {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		if waitPressure {
-			if err := budget.WaitPressure(ctx); err != nil {
-				return 0, err
-			}
-		}
-		if budget.closedFlag.Load() {
-			return 0, ErrClosed
-		}
-		now := budget.clock.Now()
-		bucket.mu.Lock()
-		effectiveRate := scaledRate(bucket.rate, bucket.scale)
-		bucket.refillLocked(now, effectiveRate)
-		if maximum := scaledBurst(bucket.burst, bucket.scale); amount > maximum {
-			amount = maximum
-		}
-		if bucket.tokens >= float64(amount) {
-			bucket.tokens -= float64(amount)
-			bucket.consumed += amount
-			bucket.mu.Unlock()
-			return amount, nil
-		}
-		missing := float64(amount) - bucket.tokens
-		delay := pacingDelay(missing, effectiveRate)
-		bucket.throttle++
-		bucket.mu.Unlock()
-		started := budget.clock.Now()
-		timer := budget.clock.NewTimer(delay)
-		select {
-		case <-timer.C():
-			bucket.throttled.Add(amount)
-			bucket.waitNanos.Add(durationNanosSince(started, budget.clock.Now()))
-		case <-ctx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C():
-				default:
-				}
-			}
-			return 0, ctx.Err()
-		case <-budget.closed:
-			if !timer.Stop() {
-				select {
-				case <-timer.C():
-				default:
-				}
-			}
-			return 0, ErrClosed
-		}
-	}
 }
 
 func (bucket *tokenBucket) refillLocked(now time.Time, rate uint64) {

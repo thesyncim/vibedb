@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/http"
@@ -217,7 +218,7 @@ func HTTPHandler(store Store) http.Handler {
 			return
 		}
 		expectedPresent := raw[0] == 1
-		expLen := int(raw[1])<<24 | int(raw[2])<<16 | int(raw[3])<<8 | int(raw[4])
+		expLen := int(binary.BigEndian.Uint32(raw[1:5]))
 		if expLen < 0 || 5+expLen > len(raw) {
 			http.Error(w, "invalid expected length", http.StatusBadRequest)
 			return
@@ -349,10 +350,7 @@ func (s *HTTPStore) CompareAndSwap(
 	}
 	payload := make([]byte, 5+len(expectedFrame)+len(nextFrame))
 	payload[0] = expectedFlag
-	payload[1] = byte(len(expectedFrame) >> 24)
-	payload[2] = byte(len(expectedFrame) >> 16)
-	payload[3] = byte(len(expectedFrame) >> 8)
-	payload[4] = byte(len(expectedFrame))
+	binary.BigEndian.PutUint32(payload[1:5], uint32(len(expectedFrame)))
 	copy(payload[5:], expectedFrame)
 	copy(payload[5+len(expectedFrame):], nextFrame)
 

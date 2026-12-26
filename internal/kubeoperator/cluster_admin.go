@@ -88,39 +88,42 @@ type HTTPClusterAdminClient struct {
 	client      *http.Client
 }
 
-// NewHTTPClusterAdminClient constructs an HTTPClusterAdminClient.
-func NewHTTPClusterAdminClient(cfg HTTPClusterAdminConfig) *HTTPClusterAdminClient {
-	scheme := cfg.Scheme
+func resolveEndpointOrDefault(resolver func(*VibeDBCluster) string, scheme string, port int) func(*VibeDBCluster) string {
+	if resolver != nil {
+		return resolver
+	}
 	if scheme == "" {
 		scheme = "http"
 	}
-	port := cfg.Port
 	if port <= 0 {
 		port = 7401
 	}
-	resolve := cfg.EndpointResolver
-	if resolve == nil {
-		resolve = func(cluster *VibeDBCluster) string {
-			return fmt.Sprintf("%s://%s-gateway.%s.svc.cluster.local:%d",
-				scheme, cluster.Metadata.Name, cluster.Metadata.Namespace, port)
-		}
+	return func(cluster *VibeDBCluster) string {
+		return fmt.Sprintf("%s://%s-gateway.%s.svc.cluster.local:%d",
+			scheme, cluster.Metadata.Name, cluster.Metadata.Namespace, port)
 	}
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		timeout := cfg.Timeout
-		if timeout <= 0 {
-			timeout = 30 * time.Second
-		}
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		if cfg.TLSConfig != nil {
-			transport.TLSClientConfig = cfg.TLSConfig
-		}
-		httpClient = &http.Client{Transport: transport, Timeout: timeout}
+}
+
+func adminHTTPClient(client *http.Client, timeout, defaultTimeout time.Duration, tlsCfg *tls.Config) *http.Client {
+	if client != nil {
+		return client
 	}
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if tlsCfg != nil {
+		transport.TLSClientConfig = tlsCfg.Clone()
+	}
+	return &http.Client{Transport: transport, Timeout: timeout}
+}
+
+// NewHTTPClusterAdminClient constructs an HTTPClusterAdminClient.
+func NewHTTPClusterAdminClient(cfg HTTPClusterAdminConfig) *HTTPClusterAdminClient {
 	return &HTTPClusterAdminClient{
-		resolve:     resolve,
+		resolve:     resolveEndpointOrDefault(cfg.EndpointResolver, cfg.Scheme, cfg.Port),
 		bearerToken: cfg.BearerToken,
-		client:      httpClient,
+		client:      adminHTTPClient(cfg.HTTPClient, cfg.Timeout, 30*time.Second, cfg.TLSConfig),
 	}
 }
 

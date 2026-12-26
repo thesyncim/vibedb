@@ -405,20 +405,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 					fenceErr := fmt.Errorf("%w: desired image %q (%s) is below active cluster version %s",
 						clusterversion.ErrVersionDowngrade, desired.Spec.Image, targetVer, upState.ActiveVersion)
 					status.Phase = PhaseDegraded
-					status.SetCondition(Condition{
-						Type:               ConditionUpgrading,
-						Status:             ConditionFalse,
-						ObservedGeneration: cluster.Metadata.Generation,
-						Reason:             "VersionDowngradeRejected",
-						Message:            fenceErr.Error(),
-					}, r.now())
-					status.SetCondition(Condition{
-						Type:               ConditionReady,
-						Status:             ConditionFalse,
-						ObservedGeneration: cluster.Metadata.Generation,
-						Reason:             "VersionDowngradeRejected",
-						Message:            fenceErr.Error(),
-					}, r.now())
+					setUpgradeConditions(&status, cluster.Metadata.Generation, ConditionFalse, "VersionDowngradeRejected", fenceErr.Error(), "VersionDowngradeRejected", fenceErr.Error(), r.now())
 					_ = r.updateStatus(ctx, cluster, status)
 					return ReconcileResult{}, fenceErr
 				}
@@ -426,20 +413,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 					skipErr := fmt.Errorf("%w: desired image %q (%s) skips beyond N+1 from active %s",
 						clusterversion.ErrVersionSkip, desired.Spec.Image, targetVer, upState.ActiveVersion)
 					status.Phase = PhaseDegraded
-					status.SetCondition(Condition{
-						Type:               ConditionUpgrading,
-						Status:             ConditionFalse,
-						ObservedGeneration: cluster.Metadata.Generation,
-						Reason:             "VersionSkipRejected",
-						Message:            skipErr.Error(),
-					}, r.now())
-					status.SetCondition(Condition{
-						Type:               ConditionReady,
-						Status:             ConditionFalse,
-						ObservedGeneration: cluster.Metadata.Generation,
-						Reason:             "VersionSkipRejected",
-						Message:            skipErr.Error(),
-					}, r.now())
+					setUpgradeConditions(&status, cluster.Metadata.Generation, ConditionFalse, "VersionSkipRejected", skipErr.Error(), "VersionSkipRejected", skipErr.Error(), r.now())
 					_ = r.updateStatus(ctx, cluster, status)
 					return ReconcileResult{}, skipErr
 				}
@@ -654,8 +628,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 	if tlsState.valid {
 		effectiveTLSHashForRoll = tlsState.hash
 	}
-	outdatedPods := findOutdatedShardPods(shardPods, desired.Spec.Image, effectiveTLSHashForRoll)
-	outdatedGateways := findOutdatedGatewayPods(gatewayPods, desired.Spec.Image, effectiveTLSHashForRoll)
+	outdatedPods := findOutdatedPods(shardPods, "shard", desired.Spec.Image, effectiveTLSHashForRoll)
+	outdatedGateways := findOutdatedPods(gatewayPods, "gateway", desired.Spec.Image, effectiveTLSHashForRoll)
 	upgradeNeedsFinalize := r.UpgradeControl != nil && hasUpgradeState &&
 		(observedUpgradeState.Phase.Active() || (hasTargetVer && targetVer.Compare(observedUpgradeState.ActiveVersion) > 0))
 	upgradeInProgress := len(outdatedPods) > 0 || r.hasRolloutWait(key) ||
@@ -684,12 +658,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, key NamespacedName) (res Rec
 
 	switch {
 	case !allShardsReady || !allGatewaysReady:
-		if cluster.Status.Phase == "" || cluster.Status.Phase == PhasePending || cluster.Status.Phase == PhaseBootstrapping {
-			status.Phase = PhaseBootstrapping
-		} else if !quorumHealthy {
+		status.Phase = PhaseBootstrapping
+		if !quorumHealthy && cluster.Status.Phase != "" && cluster.Status.Phase != PhasePending && cluster.Status.Phase != PhaseBootstrapping {
 			status.Phase = PhaseDegraded
-		} else {
-			status.Phase = PhaseBootstrapping
 		}
 		status.SetCondition(Condition{
 			Type:               ConditionReady,
@@ -778,20 +749,9 @@ func (r *Reconciler) reconcileRollingUpgrade(
 	// Gate 1: Never roll any pod when Raft quorum is unhealthy.
 	if desired.VerifyQuorumBeforeRoll() && !quorumHealthy {
 		status.Phase = PhaseDegraded
-		status.SetCondition(Condition{
-			Type:               ConditionUpgrading,
-			Status:             ConditionTrue,
-			ObservedGeneration: cluster.Metadata.Generation,
-			Reason:             "WaitingForQuorum",
-			Message:            "rolling upgrade paused: Raft quorum is unhealthy",
-		}, now)
-		status.SetCondition(Condition{
-			Type:               ConditionReady,
-			Status:             ConditionFalse,
-			ObservedGeneration: cluster.Metadata.Generation,
-			Reason:             "QuorumUnhealthy",
-			Message:            "rolling upgrade paused until Raft quorum recovers",
-		}, now)
+		setUpgradeConditions(status, cluster.Metadata.Generation, ConditionTrue,
+			"WaitingForQuorum", "rolling upgrade paused: Raft quorum is unhealthy",
+			"QuorumUnhealthy", "rolling upgrade paused until Raft quorum recovers", now)
 		if err := r.updateStatus(ctx, cluster, *status); err != nil {
 			return ReconcileResult{}, false, err
 		}
@@ -838,40 +798,15 @@ func (r *Reconciler) reconcileRollingUpgrade(
 		waitSince := r.markRolloutWait(key, now)
 		if now.Sub(waitSince) >= desired.ReadinessTimeout() {
 			status.Phase = PhaseDegraded
-			status.SetCondition(Condition{
-				Type:               ConditionUpgrading,
-				Status:             ConditionFalse,
-				ObservedGeneration: cluster.Metadata.Generation,
-				Reason:             "UpgradeReadinessTimeout",
-				Message:            fmt.Sprintf("rolling upgrade timed out after %s: %s", desired.ReadinessTimeout(), waitingReason),
-			}, now)
-			status.SetCondition(Condition{
-				Type:               ConditionReady,
-				Status:             ConditionFalse,
-				ObservedGeneration: cluster.Metadata.Generation,
-				Reason:             "UpgradeReadinessTimeout",
-				Message:            waitingReason,
-			}, now)
-			if err := r.updateStatus(ctx, cluster, *status); err != nil {
-				return ReconcileResult{}, false, err
-			}
-			return ReconcileResult{Requeue: true, RequeueAfter: r.requeueDelay()}, false, nil
+			setUpgradeConditions(status, cluster.Metadata.Generation, ConditionFalse,
+				"UpgradeReadinessTimeout", fmt.Sprintf("rolling upgrade timed out after %s: %s", desired.ReadinessTimeout(), waitingReason),
+				"UpgradeReadinessTimeout", waitingReason, now)
+		} else {
+			status.Phase = PhaseUpgrading
+			setUpgradeConditions(status, cluster.Metadata.Generation, ConditionTrue,
+				"WaitingForPodCatchUp", waitingReason,
+				"Upgrading", waitingReason, now)
 		}
-		status.Phase = PhaseUpgrading
-		status.SetCondition(Condition{
-			Type:               ConditionUpgrading,
-			Status:             ConditionTrue,
-			ObservedGeneration: cluster.Metadata.Generation,
-			Reason:             "WaitingForPodCatchUp",
-			Message:            waitingReason,
-		}, now)
-		status.SetCondition(Condition{
-			Type:               ConditionReady,
-			Status:             ConditionFalse,
-			ObservedGeneration: cluster.Metadata.Generation,
-			Reason:             "Upgrading",
-			Message:            waitingReason,
-		}, now)
 		if err := r.updateStatus(ctx, cluster, *status); err != nil {
 			return ReconcileResult{}, false, err
 		}
@@ -887,20 +822,9 @@ func (r *Reconciler) reconcileRollingUpgrade(
 				countReadyPods(gatewayPods) < desired.Spec.Gateways.Replicas ||
 				len(outdatedGateways) > 0 {
 				status.Phase = PhaseUpgrading
-				status.SetCondition(Condition{
-					Type:               ConditionUpgrading,
-					Status:             ConditionTrue,
-					ObservedGeneration: cluster.Metadata.Generation,
-					Reason:             "WaitingForGateways",
-					Message:            fmt.Sprintf("waiting for gateway pods to finish rolling to %s (%d/%d ready, %d outdated)", desired.Spec.Image, countReadyPods(gatewayPods), desired.Spec.Gateways.Replicas, len(outdatedGateways)),
-				}, now)
-				status.SetCondition(Condition{
-					Type:               ConditionReady,
-					Status:             ConditionFalse,
-					ObservedGeneration: cluster.Metadata.Generation,
-					Reason:             "Upgrading",
-					Message:            "waiting for all gateway pods to roll before finalizing active version",
-				}, now)
+				setUpgradeConditions(status, cluster.Metadata.Generation, ConditionTrue,
+					"WaitingForGateways", fmt.Sprintf("waiting for gateway pods to finish rolling to %s (%d/%d ready, %d outdated)", desired.Spec.Image, countReadyPods(gatewayPods), desired.Spec.Gateways.Replicas, len(outdatedGateways)),
+					"Upgrading", "waiting for all gateway pods to roll before finalizing active version", now)
 				if err := r.updateStatus(ctx, cluster, *status); err != nil {
 					return ReconcileResult{}, false, err
 				}
@@ -910,20 +834,8 @@ func (r *Reconciler) reconcileRollingUpgrade(
 				finalState, finErr := r.UpgradeControl.Finalize(ctx, desired, targetVer)
 				if finErr != nil {
 					status.Phase = PhaseDegraded
-					status.SetCondition(Condition{
-						Type:               ConditionUpgrading,
-						Status:             ConditionFalse,
-						ObservedGeneration: cluster.Metadata.Generation,
-						Reason:             "UpgradeFinalizeFailed",
-						Message:            finErr.Error(),
-					}, now)
-					status.SetCondition(Condition{
-						Type:               ConditionReady,
-						Status:             ConditionFalse,
-						ObservedGeneration: cluster.Metadata.Generation,
-						Reason:             "UpgradeFinalizeFailed",
-						Message:            finErr.Error(),
-					}, now)
+					setUpgradeConditions(status, cluster.Metadata.Generation, ConditionFalse,
+						"UpgradeFinalizeFailed", finErr.Error(), "UpgradeFinalizeFailed", finErr.Error(), now)
 					_ = r.updateStatus(ctx, cluster, *status)
 					return ReconcileResult{}, false, finErr
 				}
@@ -942,20 +854,8 @@ func (r *Reconciler) reconcileRollingUpgrade(
 		upState, prepErr := r.UpgradeControl.EnsureRolling(ctx, desired, targetVer)
 		if prepErr != nil {
 			status.Phase = PhaseDegraded
-			status.SetCondition(Condition{
-				Type:               ConditionUpgrading,
-				Status:             ConditionFalse,
-				ObservedGeneration: cluster.Metadata.Generation,
-				Reason:             "UpgradePrepareFailed",
-				Message:            prepErr.Error(),
-			}, now)
-			status.SetCondition(Condition{
-				Type:               ConditionReady,
-				Status:             ConditionFalse,
-				ObservedGeneration: cluster.Metadata.Generation,
-				Reason:             "UpgradePrepareFailed",
-				Message:            prepErr.Error(),
-			}, now)
+			setUpgradeConditions(status, cluster.Metadata.Generation, ConditionFalse,
+				"UpgradePrepareFailed", prepErr.Error(), "UpgradePrepareFailed", prepErr.Error(), now)
 			_ = r.updateStatus(ctx, cluster, *status)
 			return ReconcileResult{}, false, prepErr
 		}
@@ -990,20 +890,8 @@ func (r *Reconciler) reconcileRollingUpgrade(
 	if victimIsLeader && r.Admin != nil {
 		if drainErr := r.Admin.TransferLeadershipAndDrain(ctx, desired, victim.Metadata.Name, desired.DrainTimeout()); drainErr != nil {
 			status.Phase = PhaseDegraded
-			status.SetCondition(Condition{
-				Type:               ConditionUpgrading,
-				Status:             ConditionFalse,
-				ObservedGeneration: cluster.Metadata.Generation,
-				Reason:             "LeaderDrainFailed",
-				Message:            drainErr.Error(),
-			}, now)
-			status.SetCondition(Condition{
-				Type:               ConditionReady,
-				Status:             ConditionFalse,
-				ObservedGeneration: cluster.Metadata.Generation,
-				Reason:             "LeaderDrainFailed",
-				Message:            drainErr.Error(),
-			}, now)
+			setUpgradeConditions(status, cluster.Metadata.Generation, ConditionFalse,
+				"LeaderDrainFailed", drainErr.Error(), "LeaderDrainFailed", drainErr.Error(), now)
 			_ = r.updateStatus(ctx, cluster, *status)
 			return ReconcileResult{}, false, drainErr
 		}
@@ -1016,20 +904,9 @@ func (r *Reconciler) reconcileRollingUpgrade(
 	r.setRolloutWait(key, now)
 
 	status.Phase = PhaseUpgrading
-	status.SetCondition(Condition{
-		Type:               ConditionUpgrading,
-		Status:             ConditionTrue,
-		ObservedGeneration: cluster.Metadata.Generation,
-		Reason:             "RollingPod",
-		Message:            fmt.Sprintf("rolling shard pod %s to %s (%d remaining)", victim.Metadata.Name, desired.Spec.Image, len(outdatedPods)-1),
-	}, now)
-	status.SetCondition(Condition{
-		Type:               ConditionReady,
-		Status:             ConditionFalse,
-		ObservedGeneration: cluster.Metadata.Generation,
-		Reason:             "Upgrading",
-		Message:            fmt.Sprintf("rolling shard pod %s", victim.Metadata.Name),
-	}, now)
+	setUpgradeConditions(status, cluster.Metadata.Generation, ConditionTrue,
+		"RollingPod", fmt.Sprintf("rolling shard pod %s to %s (%d remaining)", victim.Metadata.Name, desired.Spec.Image, len(outdatedPods)-1),
+		"Upgrading", fmt.Sprintf("rolling shard pod %s", victim.Metadata.Name), now)
 	if err := r.updateStatus(ctx, cluster, *status); err != nil {
 		return ReconcileResult{}, false, err
 	}
@@ -1105,6 +982,17 @@ func (r *Reconciler) inspectTLS(ctx context.Context, cluster *VibeDBCluster) (tl
 
 	var earliestExpiry time.Time
 	certsChecked := 0
+	failCert := func(reason, msg string) *tlsInspection {
+		return &tlsInspection{
+			secretName:      secret.Metadata.Name,
+			hash:            hash,
+			resourceVersion: secret.Metadata.ResourceVersion,
+			valid:           false,
+			condStatus:      ConditionFalse,
+			reason:          reason,
+			message:         msg,
+		}
+	}
 	checkPEM := func(key string, raw []byte) *tlsInspection {
 		rest := raw
 		for len(rest) > 0 {
@@ -1118,38 +1006,14 @@ func (r *Reconciler) inspectTLS(ctx context.Context, cluster *VibeDBCluster) (tl
 			}
 			cert, parseErr := x509.ParseCertificate(block.Bytes)
 			if parseErr != nil {
-				return &tlsInspection{
-					secretName:      secret.Metadata.Name,
-					hash:            hash,
-					resourceVersion: secret.Metadata.ResourceVersion,
-					valid:           false,
-					condStatus:      ConditionFalse,
-					reason:          "CertificateParseError",
-					message:         fmt.Sprintf("invalid certificate in %s/%s: %v", secret.Metadata.Name, key, parseErr),
-				}
+				return failCert("CertificateParseError", fmt.Sprintf("invalid certificate in %s/%s: %v", secret.Metadata.Name, key, parseErr))
 			}
 			certsChecked++
 			if now.After(cert.NotAfter) {
-				return &tlsInspection{
-					secretName:      secret.Metadata.Name,
-					hash:            hash,
-					resourceVersion: secret.Metadata.ResourceVersion,
-					valid:           false,
-					condStatus:      ConditionFalse,
-					reason:          "CertificateExpired",
-					message:         fmt.Sprintf("certificate %s in %s expired at %s", key, secret.Metadata.Name, cert.NotAfter.UTC().Format(time.RFC3339)),
-				}
+				return failCert("CertificateExpired", fmt.Sprintf("certificate %s in %s expired at %s", key, secret.Metadata.Name, cert.NotAfter.UTC().Format(time.RFC3339)))
 			}
 			if now.Before(cert.NotBefore) {
-				return &tlsInspection{
-					secretName:      secret.Metadata.Name,
-					hash:            hash,
-					resourceVersion: secret.Metadata.ResourceVersion,
-					valid:           false,
-					condStatus:      ConditionFalse,
-					reason:          "CertificateNotYetValid",
-					message:         fmt.Sprintf("certificate %s in %s not valid until %s", key, secret.Metadata.Name, cert.NotBefore.UTC().Format(time.RFC3339)),
-				}
+				return failCert("CertificateNotYetValid", fmt.Sprintf("certificate %s in %s not valid until %s", key, secret.Metadata.Name, cert.NotBefore.UTC().Format(time.RFC3339)))
 			}
 			if earliestExpiry.IsZero() || cert.NotAfter.Before(earliestExpiry) {
 				earliestExpiry = cert.NotAfter
@@ -1902,9 +1766,33 @@ func countReadyPods(pods []Pod) int32 {
 	return count
 }
 
-func shardPodImage(pod Pod) string {
+func setUpgradeConditions(
+	status *VibeDBClusterStatus,
+	generation int64,
+	upgradingStatus ConditionStatus,
+	upgradingReason, upgradingMessage string,
+	readyReason, readyMessage string,
+	now time.Time,
+) {
+	status.SetCondition(Condition{
+		Type:               ConditionUpgrading,
+		Status:             upgradingStatus,
+		ObservedGeneration: generation,
+		Reason:             upgradingReason,
+		Message:            upgradingMessage,
+	}, now)
+	status.SetCondition(Condition{
+		Type:               ConditionReady,
+		Status:             ConditionFalse,
+		ObservedGeneration: generation,
+		Reason:             readyReason,
+		Message:            readyMessage,
+	}, now)
+}
+
+func podContainerImage(pod Pod, name string) string {
 	for _, c := range pod.Spec.Containers {
-		if c.Name == "shard" {
+		if c.Name == name {
 			return c.Image
 		}
 	}
@@ -1914,36 +1802,10 @@ func shardPodImage(pod Pod) string {
 	return ""
 }
 
-func findOutdatedShardPods(pods []Pod, desiredImage, desiredTLSHash string) []Pod {
+func findOutdatedPods(pods []Pod, containerName, desiredImage, desiredTLSHash string) []Pod {
 	var outdated []Pod
 	for _, pod := range pods {
-		if shardPodImage(pod) != desiredImage {
-			outdated = append(outdated, pod)
-			continue
-		}
-		if desiredTLSHash != "" && pod.Metadata.Annotations[AnnotationTLSHash] != desiredTLSHash {
-			outdated = append(outdated, pod)
-		}
-	}
-	return outdated
-}
-
-func gatewayPodImage(pod Pod) string {
-	for _, c := range pod.Spec.Containers {
-		if c.Name == "gateway" {
-			return c.Image
-		}
-	}
-	if len(pod.Spec.Containers) > 0 {
-		return pod.Spec.Containers[0].Image
-	}
-	return ""
-}
-
-func findOutdatedGatewayPods(pods []Pod, desiredImage, desiredTLSHash string) []Pod {
-	var outdated []Pod
-	for _, pod := range pods {
-		if gatewayPodImage(pod) != desiredImage {
+		if podContainerImage(pod, containerName) != desiredImage {
 			outdated = append(outdated, pod)
 			continue
 		}

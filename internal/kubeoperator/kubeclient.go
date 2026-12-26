@@ -178,35 +178,55 @@ func LoadKubeconfig(path string) (KubeClientConfig, error) {
 	return parseKubeconfig(raw, filepath.Dir(resolved))
 }
 
+type kubeconfigCluster struct {
+	Name    string `json:"name"`
+	Cluster struct {
+		Server                   string `json:"server"`
+		CertificateAuthority     string `json:"certificate-authority"`
+		CertificateAuthorityData string `json:"certificate-authority-data"`
+		InsecureSkipTLSVerify    bool   `json:"insecure-skip-tls-verify"`
+	} `json:"cluster"`
+}
+
+type kubeconfigContext struct {
+	Name    string `json:"name"`
+	Context struct {
+		Cluster   string `json:"cluster"`
+		User      string `json:"user"`
+		Namespace string `json:"namespace"`
+	} `json:"context"`
+}
+
+type kubeconfigUser struct {
+	Name string `json:"name"`
+	User struct {
+		Token                 string `json:"token"`
+		ClientCertificate     string `json:"client-certificate"`
+		ClientCertificateData string `json:"client-certificate-data"`
+		ClientKey             string `json:"client-key"`
+		ClientKeyData         string `json:"client-key-data"`
+	} `json:"user"`
+}
+
 type kubeconfigDoc struct {
-	CurrentContext string `json:"current-context"`
-	Clusters       []struct {
-		Name    string `json:"name"`
-		Cluster struct {
-			Server                   string `json:"server"`
-			CertificateAuthority     string `json:"certificate-authority"`
-			CertificateAuthorityData string `json:"certificate-authority-data"`
-			InsecureSkipTLSVerify    bool   `json:"insecure-skip-tls-verify"`
-		} `json:"cluster"`
-	} `json:"clusters"`
-	Contexts []struct {
-		Name    string `json:"name"`
-		Context struct {
-			Cluster   string `json:"cluster"`
-			User      string `json:"user"`
-			Namespace string `json:"namespace"`
-		} `json:"context"`
-	} `json:"contexts"`
-	Users []struct {
-		Name string `json:"name"`
-		User struct {
-			Token                 string `json:"token"`
-			ClientCertificate     string `json:"client-certificate"`
-			ClientCertificateData string `json:"client-certificate-data"`
-			ClientKey             string `json:"client-key"`
-			ClientKeyData         string `json:"client-key-data"`
-		} `json:"user"`
-	} `json:"users"`
+	CurrentContext string              `json:"current-context"`
+	Clusters       []kubeconfigCluster `json:"clusters"`
+	Contexts       []kubeconfigContext `json:"contexts"`
+	Users          []kubeconfigUser    `json:"users"`
+}
+
+func decodeBase64OrPath(baseDir, b64, path, field string) ([]byte, string, error) {
+	if b64 != "" {
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return nil, "", fmt.Errorf("kubeclient: decode %s: %w", field, err)
+		}
+		return raw, "", nil
+	}
+	if path != "" {
+		return nil, resolveRelativePath(baseDir, path), nil
+	}
+	return nil, "", nil
 }
 
 func parseKubeconfig(raw []byte, baseDir string) (KubeClientConfig, error) {
@@ -261,14 +281,9 @@ func parseKubeconfig(raw []byte, baseDir string) (KubeClientConfig, error) {
 			foundCluster = true
 			cfg.BaseURL = strings.TrimRight(cl.Cluster.Server, "/")
 			cfg.InsecureSkipVerify = cl.Cluster.InsecureSkipTLSVerify
-			if cl.Cluster.CertificateAuthorityData != "" {
-				ca, err := base64.StdEncoding.DecodeString(cl.Cluster.CertificateAuthorityData)
-				if err != nil {
-					return KubeClientConfig{}, fmt.Errorf("kubeclient: decode certificate-authority-data: %w", err)
-				}
-				cfg.CAData = ca
-			} else if cl.Cluster.CertificateAuthority != "" {
-				cfg.CAFile = resolveRelativePath(baseDir, cl.Cluster.CertificateAuthority)
+			var err error
+			if cfg.CAData, cfg.CAFile, err = decodeBase64OrPath(baseDir, cl.Cluster.CertificateAuthorityData, cl.Cluster.CertificateAuthority, "certificate-authority-data"); err != nil {
+				return KubeClientConfig{}, err
 			}
 			break
 		}
@@ -279,23 +294,12 @@ func parseKubeconfig(raw []byte, baseDir string) (KubeClientConfig, error) {
 	for _, u := range doc.Users {
 		if u.Name == userName {
 			cfg.BearerToken = u.User.Token
-			if u.User.ClientCertificateData != "" {
-				cert, err := base64.StdEncoding.DecodeString(u.User.ClientCertificateData)
-				if err != nil {
-					return KubeClientConfig{}, fmt.Errorf("kubeclient: decode client-certificate-data: %w", err)
-				}
-				cfg.CertData = cert
-			} else if u.User.ClientCertificate != "" {
-				cfg.CertFile = resolveRelativePath(baseDir, u.User.ClientCertificate)
+			var err error
+			if cfg.CertData, cfg.CertFile, err = decodeBase64OrPath(baseDir, u.User.ClientCertificateData, u.User.ClientCertificate, "client-certificate-data"); err != nil {
+				return KubeClientConfig{}, err
 			}
-			if u.User.ClientKeyData != "" {
-				key, err := base64.StdEncoding.DecodeString(u.User.ClientKeyData)
-				if err != nil {
-					return KubeClientConfig{}, fmt.Errorf("kubeclient: decode client-key-data: %w", err)
-				}
-				cfg.KeyData = key
-			} else if u.User.ClientKey != "" {
-				cfg.KeyFile = resolveRelativePath(baseDir, u.User.ClientKey)
+			if cfg.KeyData, cfg.KeyFile, err = decodeBase64OrPath(baseDir, u.User.ClientKeyData, u.User.ClientKey, "client-key-data"); err != nil {
+				return KubeClientConfig{}, err
 			}
 			break
 		}
@@ -348,35 +352,11 @@ func parseKubeconfigYAML(raw []byte) (kubeconfigDoc, error) {
 			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
 			switch section {
 			case "clusters":
-				doc.Clusters = append(doc.Clusters, struct {
-					Name    string `json:"name"`
-					Cluster struct {
-						Server                   string `json:"server"`
-						CertificateAuthority     string `json:"certificate-authority"`
-						CertificateAuthorityData string `json:"certificate-authority-data"`
-						InsecureSkipTLSVerify    bool   `json:"insecure-skip-tls-verify"`
-					} `json:"cluster"`
-				}{})
+				doc.Clusters = append(doc.Clusters, kubeconfigCluster{})
 			case "contexts":
-				doc.Contexts = append(doc.Contexts, struct {
-					Name    string `json:"name"`
-					Context struct {
-						Cluster   string `json:"cluster"`
-						User      string `json:"user"`
-						Namespace string `json:"namespace"`
-					} `json:"context"`
-				}{})
+				doc.Contexts = append(doc.Contexts, kubeconfigContext{})
 			case "users":
-				doc.Users = append(doc.Users, struct {
-					Name string `json:"name"`
-					User struct {
-						Token                 string `json:"token"`
-						ClientCertificate     string `json:"client-certificate"`
-						ClientCertificateData string `json:"client-certificate-data"`
-						ClientKey             string `json:"client-key"`
-						ClientKeyData         string `json:"client-key-data"`
-					} `json:"user"`
-				}{})
+				doc.Users = append(doc.Users, kubeconfigUser{})
 			}
 			subSection = ""
 			if rest == "" {
@@ -589,18 +569,25 @@ func NewHTTPKubeClient(cfg KubeClientConfig) (*HTTPKubeClient, error) {
 	return hc, nil
 }
 
+func readPEMOrFile(data []byte, path, label string) ([]byte, error) {
+	if len(data) > 0 || path == "" {
+		return data, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("kubeclient: read %s %q: %w", label, path, err)
+	}
+	return raw, nil
+}
+
 func buildTLSConfig(cfg KubeClientConfig) (*tls.Config, error) {
 	tlsCfg := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: cfg.InsecureSkipVerify,
 	}
-	caPEM := cfg.CAData
-	if len(caPEM) == 0 && cfg.CAFile != "" {
-		var err error
-		caPEM, err = os.ReadFile(cfg.CAFile)
-		if err != nil {
-			return nil, fmt.Errorf("kubeclient: read CA file %q: %w", cfg.CAFile, err)
-		}
+	caPEM, err := readPEMOrFile(cfg.CAData, cfg.CAFile, "CA file")
+	if err != nil {
+		return nil, err
 	}
 	if len(caPEM) > 0 {
 		pool := x509.NewCertPool()
@@ -609,21 +596,13 @@ func buildTLSConfig(cfg KubeClientConfig) (*tls.Config, error) {
 		}
 		tlsCfg.RootCAs = pool
 	}
-	certPEM := cfg.CertData
-	if len(certPEM) == 0 && cfg.CertFile != "" {
-		var err error
-		certPEM, err = os.ReadFile(cfg.CertFile)
-		if err != nil {
-			return nil, fmt.Errorf("kubeclient: read client cert %q: %w", cfg.CertFile, err)
-		}
+	certPEM, err := readPEMOrFile(cfg.CertData, cfg.CertFile, "client cert")
+	if err != nil {
+		return nil, err
 	}
-	keyPEM := cfg.KeyData
-	if len(keyPEM) == 0 && cfg.KeyFile != "" {
-		var err error
-		keyPEM, err = os.ReadFile(cfg.KeyFile)
-		if err != nil {
-			return nil, fmt.Errorf("kubeclient: read client key %q: %w", cfg.KeyFile, err)
-		}
+	keyPEM, err := readPEMOrFile(cfg.KeyData, cfg.KeyFile, "client key")
+	if err != nil {
+		return nil, err
 	}
 	if len(certPEM) > 0 || len(keyPEM) > 0 {
 		pair, err := tls.X509KeyPair(certPEM, keyPEM)
@@ -748,20 +727,30 @@ func crdItemPath(namespace, name string) string {
 		CRDGroup, CRDVersion, url.PathEscape(namespace), CRDPlural, url.PathEscape(name))
 }
 
-func (c *HTTPKubeClient) GetCluster(ctx context.Context, namespace, name string) (*VibeDBCluster, error) {
-	var out VibeDBCluster
-	if err := c.doJSON(ctx, http.MethodGet, crdItemPath(namespace, name), "", nil, &out); err != nil {
+func getResource[T any](ctx context.Context, c *HTTPKubeClient, path string) (*T, error) {
+	var out T
+	if err := c.doJSON(ctx, http.MethodGet, path, "", nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-func (c *HTTPKubeClient) ListClusters(ctx context.Context, namespace string) (*VibeDBClusterList, error) {
-	var out VibeDBClusterList
-	if err := c.doJSON(ctx, http.MethodGet, crdTablePath(namespace), "", nil, &out); err != nil {
+func applyResource[T any](ctx context.Context, c *HTTPKubeClient, apiBase, resource, namespace, name string, createObj, patchObj *T) (*T, error) {
+	collection := fmt.Sprintf("%s/namespaces/%s/%s", apiBase, url.PathEscape(namespace), resource)
+	item := collection + "/" + url.PathEscape(name)
+	var out T
+	if err := c.createOrPatch(ctx, collection, item, createObj, patchObj, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
+}
+
+func (c *HTTPKubeClient) GetCluster(ctx context.Context, namespace, name string) (*VibeDBCluster, error) {
+	return getResource[VibeDBCluster](ctx, c, crdItemPath(namespace, name))
+}
+
+func (c *HTTPKubeClient) ListClusters(ctx context.Context, namespace string) (*VibeDBClusterList, error) {
+	return getResource[VibeDBClusterList](ctx, c, crdTablePath(namespace))
 }
 
 // WatchClusters opens an NDJSON streaming watch on VibeDBCluster objects with
@@ -859,121 +848,50 @@ func (c *HTTPKubeClient) UpdateClusterStatus(ctx context.Context, cluster *VibeD
 }
 
 func (c *HTTPKubeClient) GetStatefulSet(ctx context.Context, namespace, name string) (*StatefulSet, error) {
-	var out StatefulSet
-	path := fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets/%s", url.PathEscape(namespace), url.PathEscape(name))
-	if err := c.doJSON(ctx, http.MethodGet, path, "", nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return getResource[StatefulSet](ctx, c, fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets/%s", url.PathEscape(namespace), url.PathEscape(name)))
 }
 
 func (c *HTTPKubeClient) ApplyStatefulSet(ctx context.Context, sts *StatefulSet) (*StatefulSet, error) {
-	ns := url.PathEscape(sts.Metadata.Namespace)
-	name := url.PathEscape(sts.Metadata.Name)
-	collection := fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets", ns)
-	item := collection + "/" + name
 	// VolumeClaimTemplates is immutable on existing StatefulSets; omit it from merge patches.
 	patchCopy := *sts
 	patchCopy.Spec.VolumeClaimTemplates = nil
-	var out StatefulSet
-	if err := c.createOrPatch(ctx, collection, item, sts, &patchCopy, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return applyResource(ctx, c, "/apis/apps/v1", "statefulsets", sts.Metadata.Namespace, sts.Metadata.Name, sts, &patchCopy)
 }
 
 func (c *HTTPKubeClient) GetDeployment(ctx context.Context, namespace, name string) (*Deployment, error) {
-	var out Deployment
-	path := fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", url.PathEscape(namespace), url.PathEscape(name))
-	if err := c.doJSON(ctx, http.MethodGet, path, "", nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return getResource[Deployment](ctx, c, fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", url.PathEscape(namespace), url.PathEscape(name)))
 }
 
 func (c *HTTPKubeClient) ApplyDeployment(ctx context.Context, dep *Deployment) (*Deployment, error) {
-	ns := url.PathEscape(dep.Metadata.Namespace)
-	name := url.PathEscape(dep.Metadata.Name)
-	collection := fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments", ns)
-	item := collection + "/" + name
-	var out Deployment
-	if err := c.createOrPatch(ctx, collection, item, dep, dep, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return applyResource(ctx, c, "/apis/apps/v1", "deployments", dep.Metadata.Namespace, dep.Metadata.Name, dep, dep)
 }
 
 func (c *HTTPKubeClient) ApplyService(ctx context.Context, svc *Service) (*Service, error) {
-	ns := url.PathEscape(svc.Metadata.Namespace)
-	name := url.PathEscape(svc.Metadata.Name)
-	collection := fmt.Sprintf("/api/v1/namespaces/%s/services", ns)
-	item := collection + "/" + name
 	patchCopy := *svc
 	if patchCopy.Spec.ClusterIP != "None" {
 		patchCopy.Spec.ClusterIP = ""
 	}
-	var out Service
-	if err := c.createOrPatch(ctx, collection, item, svc, &patchCopy, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return applyResource(ctx, c, "/api/v1", "services", svc.Metadata.Namespace, svc.Metadata.Name, svc, &patchCopy)
 }
 
 func (c *HTTPKubeClient) ApplyConfigMap(ctx context.Context, cm *ConfigMap) (*ConfigMap, error) {
-	ns := url.PathEscape(cm.Metadata.Namespace)
-	name := url.PathEscape(cm.Metadata.Name)
-	collection := fmt.Sprintf("/api/v1/namespaces/%s/configmaps", ns)
-	item := collection + "/" + name
-	var out ConfigMap
-	if err := c.createOrPatch(ctx, collection, item, cm, cm, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return applyResource(ctx, c, "/api/v1", "configmaps", cm.Metadata.Namespace, cm.Metadata.Name, cm, cm)
 }
 
 func (c *HTTPKubeClient) GetSecret(ctx context.Context, namespace, name string) (*Secret, error) {
-	var out Secret
-	path := fmt.Sprintf("/api/v1/namespaces/%s/secrets/%s", url.PathEscape(namespace), url.PathEscape(name))
-	if err := c.doJSON(ctx, http.MethodGet, path, "", nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return getResource[Secret](ctx, c, fmt.Sprintf("/api/v1/namespaces/%s/secrets/%s", url.PathEscape(namespace), url.PathEscape(name)))
 }
 
 func (c *HTTPKubeClient) ApplySecret(ctx context.Context, secret *Secret) (*Secret, error) {
-	ns := url.PathEscape(secret.Metadata.Namespace)
-	name := url.PathEscape(secret.Metadata.Name)
-	collection := fmt.Sprintf("/api/v1/namespaces/%s/secrets", ns)
-	item := collection + "/" + name
-	var out Secret
-	if err := c.createOrPatch(ctx, collection, item, secret, secret, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return applyResource(ctx, c, "/api/v1", "secrets", secret.Metadata.Namespace, secret.Metadata.Name, secret, secret)
 }
 
 func (c *HTTPKubeClient) ApplyPodDisruptionBudget(ctx context.Context, pdb *PodDisruptionBudget) (*PodDisruptionBudget, error) {
-	ns := url.PathEscape(pdb.Metadata.Namespace)
-	name := url.PathEscape(pdb.Metadata.Name)
-	collection := fmt.Sprintf("/apis/policy/v1/namespaces/%s/poddisruptionbudgets", ns)
-	item := collection + "/" + name
-	var out PodDisruptionBudget
-	if err := c.createOrPatch(ctx, collection, item, pdb, pdb, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return applyResource(ctx, c, "/apis/policy/v1", "poddisruptionbudgets", pdb.Metadata.Namespace, pdb.Metadata.Name, pdb, pdb)
 }
 
 func (c *HTTPKubeClient) ApplyCronJob(ctx context.Context, cj *CronJob) (*CronJob, error) {
-	ns := url.PathEscape(cj.Metadata.Namespace)
-	name := url.PathEscape(cj.Metadata.Name)
-	collection := fmt.Sprintf("/apis/batch/v1/namespaces/%s/cronjobs", ns)
-	item := collection + "/" + name
-	var out CronJob
-	if err := c.createOrPatch(ctx, collection, item, cj, cj, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return applyResource(ctx, c, "/apis/batch/v1", "cronjobs", cj.Metadata.Namespace, cj.Metadata.Name, cj, cj)
 }
 
 func (c *HTTPKubeClient) DeleteCronJob(ctx context.Context, namespace, name string) error {
@@ -986,11 +904,7 @@ func (c *HTTPKubeClient) ListPods(ctx context.Context, namespace, labelSelector 
 	if labelSelector != "" {
 		path += "?labelSelector=" + url.QueryEscape(labelSelector)
 	}
-	var out PodList
-	if err := c.doJSON(ctx, http.MethodGet, path, "", nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return getResource[PodList](ctx, c, path)
 }
 
 func (c *HTTPKubeClient) DeletePod(ctx context.Context, namespace, name string, gracePeriodSeconds *int64) error {
@@ -1002,12 +916,7 @@ func (c *HTTPKubeClient) DeletePod(ctx context.Context, namespace, name string, 
 }
 
 func (c *HTTPKubeClient) GetLease(ctx context.Context, namespace, name string) (*Lease, error) {
-	var out Lease
-	path := fmt.Sprintf("/apis/coordination.k8s.io/v1/namespaces/%s/leases/%s", url.PathEscape(namespace), url.PathEscape(name))
-	if err := c.doJSON(ctx, http.MethodGet, path, "", nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return getResource[Lease](ctx, c, fmt.Sprintf("/apis/coordination.k8s.io/v1/namespaces/%s/leases/%s", url.PathEscape(namespace), url.PathEscape(name)))
 }
 
 func (c *HTTPKubeClient) CreateLease(ctx context.Context, lease *Lease) (*Lease, error) {

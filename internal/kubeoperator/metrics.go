@@ -258,10 +258,7 @@ func (m *OperatorMetrics) appendPrometheusLocked(scratch *metricsRenderScratch, 
 	}
 	if len(errKeys) > 1 {
 		sort.Slice(errKeys, func(i, j int) bool {
-			if errKeys[i].namespace != errKeys[j].namespace {
-				return errKeys[i].namespace < errKeys[j].namespace
-			}
-			return errKeys[i].cluster < errKeys[j].cluster
+			return lessClusterMetricKey(errKeys[i], errKeys[j])
 		})
 	}
 	scratch.errKeys = errKeys
@@ -298,10 +295,7 @@ func (m *OperatorMetrics) appendPrometheusLocked(scratch *metricsRenderScratch, 
 	}
 	if len(phaseKeys) > 1 {
 		sort.Slice(phaseKeys, func(i, j int) bool {
-			if phaseKeys[i].namespace != phaseKeys[j].namespace {
-				return phaseKeys[i].namespace < phaseKeys[j].namespace
-			}
-			return phaseKeys[i].cluster < phaseKeys[j].cluster
+			return lessClusterMetricKey(phaseKeys[i], phaseKeys[j])
 		})
 	}
 	scratch.phaseKeys = phaseKeys
@@ -362,53 +356,50 @@ func appendPromQuotedSlow(dst []byte, v string) []byte {
 	return strconv.AppendQuote(dst, v)
 }
 
+func lessClusterMetricKey(a, b clusterMetricKey) bool {
+	if a.namespace != b.namespace {
+		return a.namespace < b.namespace
+	}
+	return a.cluster < b.cluster
+}
+
+func allowGETOrHEAD(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return true
+	}
+	w.Header().Set("Allow", "GET, HEAD")
+	w.WriteHeader(http.StatusMethodNotAllowed)
+	return false
+}
+
+func writeJSONProbe(w http.ResponseWriter, r *http.Request, ok bool, okBody, failBody string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	code, body := http.StatusOK, okBody
+	if !ok {
+		code, body = http.StatusServiceUnavailable, failBody
+	}
+	w.WriteHeader(code)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write([]byte(body))
+	}
+}
+
 // Handler returns an HTTP handler exposing /healthz, /readyz, and /metrics.
 func (m *OperatorMetrics) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		if !m.Alive() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			if r.Method == http.MethodGet {
-				_, _ = w.Write([]byte("{\"status\":\"closing\"}\n"))
-			}
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		if r.Method == http.MethodGet {
-			_, _ = w.Write([]byte("{\"status\":\"ok\"}\n"))
+		if allowGETOrHEAD(w, r) {
+			writeJSONProbe(w, r, m.Alive(), "{\"status\":\"ok\"}\n", "{\"status\":\"closing\"}\n")
 		}
 	})
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		if !m.Alive() || !m.Ready() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			if r.Method == http.MethodGet {
-				_, _ = w.Write([]byte("{\"status\":\"not_ready\"}\n"))
-			}
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		if r.Method == http.MethodGet {
-			_, _ = w.Write([]byte("{\"status\":\"ready\"}\n"))
+		if allowGETOrHEAD(w, r) {
+			writeJSONProbe(w, r, m.Alive() && m.Ready(), "{\"status\":\"ready\"}\n", "{\"status\":\"not_ready\"}\n")
 		}
 	})
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			w.WriteHeader(http.StatusMethodNotAllowed)
+		if !allowGETOrHEAD(w, r) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
