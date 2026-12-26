@@ -30,30 +30,111 @@ const (
 
 	a64CondEQ uint32 = 0
 	a64CondNE uint32 = 1
+	a64CondHS uint32 = 2 // unsigned >= (CS)
 	a64CondCC uint32 = 3 // unsigned < (LO)
+	a64CondMI uint32 = 4 // strictly < (N==1), FALSE on NaN
+	a64CondHI uint32 = 8 // unsigned >
+	a64CondLS uint32 = 9 // unsigned <=
 	a64CondGE uint32 = 10
 	a64CondLT uint32 = 11
 	a64CondGT uint32 = 12
 	a64CondLE uint32 = 13
+
+	// NZCV values that force a follow-up condition FALSE when CCMP's guard fails.
+	a64NZCVFalseLT uint32 = 4 // Z=1, N=0, C=0, V=0 -> LT/GT/NE all false
+	a64NZCVFalseLS uint32 = 2 // C=1, Z=0, N=0, V=0 -> LS/LE false
 
 	a64RET uint32 = 0xD65F03C0
 )
 
 type a64Asm struct {
 	words []uint32
+	err   error
 }
 
-func (a *a64Asm) pos() int                { return len(a.words) }
-func (a *a64Asm) emit(w uint32)           { a.words = append(a.words, w) }
-func (a *a64Asm) patch(idx int, w uint32) { a.words[idx] = w }
+func (a *a64Asm) pos() int      { return len(a.words) }
+func (a *a64Asm) emit(w uint32) { a.words = append(a.words, w) }
+
+func (a *a64Asm) setErr(err error) {
+	if a.err == nil {
+		a.err = err
+	}
+}
+
+func (a *a64Asm) patch(idx int, w uint32) {
+	if idx < 0 || idx >= len(a.words) {
+		a.setErr(fmt.Errorf("%w: patch index %d out of range [0,%d)", ErrVerifyRejected, idx, len(a.words)))
+		return
+	}
+	a.words[idx] = w
+}
+
+func (a *a64Asm) checkImm12(op string, imm uint32) uint32 {
+	if imm > 0xFFF {
+		a.setErr(fmt.Errorf("%w: %s imm12 %d out of range", ErrVerifyRejected, op, imm))
+		return 0
+	}
+	return imm
+}
+
+func (a *a64Asm) checkScaledOff(op string, byteOff, shift uint32) uint32 {
+	mask := (uint32(1) << shift) - 1
+	if (byteOff&mask) != 0 || (byteOff>>shift) > 0xFFF {
+		a.setErr(fmt.Errorf("%w: %s byte offset %d invalid for scale %d", ErrVerifyRejected, op, byteOff, 1<<shift))
+		return 0
+	}
+	return byteOff >> shift
+}
+
+func (a *a64Asm) checkBranch26(op string, off int) uint32 {
+	if off < -(1<<25) || off >= (1<<25) {
+		a.setErr(fmt.Errorf("%w: %s branch offset %d out of int26 range", ErrVerifyRejected, op, off))
+		return 0
+	}
+	return uint32(off) & 0x03FFFFFF
+}
+
+func (a *a64Asm) checkBranch19(op string, off int) uint32 {
+	if off < -(1<<18) || off >= (1<<18) {
+		a.setErr(fmt.Errorf("%w: %s branch offset %d out of int19 range", ErrVerifyRejected, op, off))
+		return 0
+	}
+	return uint32(off) & 0x7FFFF
+}
+
+func (a *a64Asm) finalize(verify func([]uint32) error, label string) ([]uint32, []byte, error) {
+	if a.err != nil {
+		return nil, nil, fmt.Errorf("%w (%s)", a.err, label)
+	}
+	if err := verify(a.words); err != nil {
+		return nil, nil, fmt.Errorf("%w (%s, words=%d)", err, label, len(a.words))
+	}
+	raw := make([]byte, len(a.words)*4)
+	for i, w := range a.words {
+		binary.LittleEndian.PutUint32(raw[i*4:], w)
+	}
+	return a.words, raw, nil
+}
 
 func (a *a64Asm) movZ(rd, imm16, hw uint32) {
+	if hw > 3 {
+		a.setErr(fmt.Errorf("%w: movZ hw %d out of range", ErrVerifyRejected, hw))
+		return
+	}
 	a.emit(0xD2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31))
 }
 func (a *a64Asm) movK(rd, imm16, hw uint32) {
+	if hw > 3 {
+		a.setErr(fmt.Errorf("%w: movK hw %d out of range", ErrVerifyRejected, hw))
+		return
+	}
 	a.emit(0xF2800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31))
 }
 func (a *a64Asm) movN(rd, imm16, hw uint32) {
+	if hw > 3 {
+		a.setErr(fmt.Errorf("%w: movN hw %d out of range", ErrVerifyRejected, hw))
+		return
+	}
 	a.emit(0x92800000 | (hw << 21) | ((imm16 & 0xFFFF) << 5) | (rd & 31))
 }
 func (a *a64Asm) loadImm64(rd uint32, v int64) {
@@ -82,10 +163,12 @@ func (a *a64Asm) loadImm64(rd uint32, v int64) {
 }
 
 func (a *a64Asm) addImm(rd, rn, imm12 uint32) {
-	a.emit(0x91000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31))
+	imm := a.checkImm12("addImm", imm12)
+	a.emit(0x91000000 | (imm << 10) | ((rn & 31) << 5) | (rd & 31))
 }
 func (a *a64Asm) cmpImm(rn, imm12 uint32) {
-	a.emit(0xF1000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | a64XZR)
+	imm := a.checkImm12("cmpImm", imm12)
+	a.emit(0xF1000000 | (imm << 10) | ((rn & 31) << 5) | a64XZR)
 }
 func (a *a64Asm) add(rd, rn, rm uint32) {
 	a.emit(0x8B000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
@@ -131,13 +214,17 @@ func (a *a64Asm) emitMagicDivMod(dst, ra uint32, d int64, isMod bool) {
 		return
 	}
 	md := ComputeMagicDiv64(d)
-	if ra != a64TmpC {
-		a.orr(a64TmpC, a64XZR, ra)
+	src := ra
+	if isMod {
+		if ra != a64TmpC {
+			a.orr(a64TmpC, a64XZR, ra)
+		}
+		src = a64TmpC
 	}
 	a.loadImm64(a64TmpB, md.Magic)
-	a.smulh(a64TmpA, a64TmpC, a64TmpB)
+	a.smulh(a64TmpA, src, a64TmpB)
 	if md.AddSub == 1 {
-		a.add(a64TmpA, a64TmpA, a64TmpC)
+		a.add(a64TmpA, a64TmpA, src)
 	}
 	if md.Shift > 0 {
 		a.asrImm(a64TmpA, a64TmpA, uint32(md.Shift))
@@ -150,10 +237,31 @@ func (a *a64Asm) emitMagicDivMod(dst, ra uint32, d int64, isMod bool) {
 	if isMod {
 		a.loadImm64(a64TmpB, d)
 		a.mul(a64TmpA, a64TmpA, a64TmpB)
-		a.sub(dst, a64TmpC, a64TmpA)
+		a.sub(dst, src, a64TmpA)
 	} else if dst != a64TmpA {
 		a.orr(dst, a64XZR, a64TmpA)
 	}
+}
+
+func (a *a64Asm) emitSplitMix64Regs(dst, src, tmpA, tmpB uint32, c1Reg, c2Reg int8) {
+	a.lsrImm(tmpA, src, 30)
+	a.eor(dst, src, tmpA)
+	if c1Reg >= 0 {
+		a.mul(dst, dst, uint32(c1Reg))
+	} else {
+		a.loadImm64(tmpB, splitMix64C1)
+		a.mul(dst, dst, tmpB)
+	}
+	a.lsrImm(tmpA, dst, 27)
+	a.eor(dst, dst, tmpA)
+	if c2Reg >= 0 {
+		a.mul(dst, dst, uint32(c2Reg))
+	} else {
+		a.loadImm64(tmpB, splitMix64C2)
+		a.mul(dst, dst, tmpB)
+	}
+	a.lsrImm(tmpA, dst, 31)
+	a.eor(dst, dst, tmpA)
 }
 
 func (a *a64Asm) mul(rd, rn, rm uint32) {
@@ -200,10 +308,12 @@ func (a *a64Asm) cneg(rd, rn, cond uint32) {
 	a.emit(0xDA800400 | ((rn & 31) << 16) | (((cond ^ 1) & 15) << 12) | ((rn & 31) << 5) | (rd & 31))
 }
 func (a *a64Asm) ldrOff(rt, rn, byteOff uint32) {
-	a.emit(0xF9400000 | (((byteOff >> 3) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31))
+	imm := a.checkScaledOff("ldrOff", byteOff, 3)
+	a.emit(0xF9400000 | (imm << 10) | ((rn & 31) << 5) | (rt & 31))
 }
 func (a *a64Asm) strOff(rt, rn, byteOff uint32) {
-	a.emit(0xF9000000 | (((byteOff >> 3) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31))
+	imm := a.checkScaledOff("strOff", byteOff, 3)
+	a.emit(0xF9000000 | (imm << 10) | ((rn & 31) << 5) | (rt & 31))
 }
 func (a *a64Asm) ldrIdx8(rt, rn, rm uint32) {
 	a.emit(0xF8607800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31))
@@ -214,25 +324,30 @@ func (a *a64Asm) strIdx8(rt, rn, rm uint32) {
 func (a *a64Asm) strWIdx4(rt, rn, rm uint32) {
 	a.emit(0xB8207800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31))
 }
-func (a *a64Asm) b(off int) { a.emit(0x14000000 | (uint32(off) & 0x03FFFFFF)) }
+func (a *a64Asm) b(off int) {
+	a.emit(0x14000000 | a.checkBranch26("b", off))
+}
 func (a *a64Asm) bCond(cond uint32, off int) {
-	a.emit(0x54000000 | ((uint32(off) & 0x7FFFF) << 5) | (cond & 15))
+	a.emit(0x54000000 | (a.checkBranch19("bCond", off) << 5) | (cond & 15))
 }
 func (a *a64Asm) cbz(rt uint32, off int) {
-	a.emit(0xB4000000 | ((uint32(off) & 0x7FFFF) << 5) | (rt & 31))
+	a.emit(0xB4000000 | (a.checkBranch19("cbz", off) << 5) | (rt & 31))
 }
 func (a *a64Asm) cbnz(rt uint32, off int) {
-	a.emit(0xB5000000 | ((uint32(off) & 0x7FFFF) << 5) | (rt & 31))
+	a.emit(0xB5000000 | (a.checkBranch19("cbnz", off) << 5) | (rt & 31))
 }
 
+func (a *a64Asm) patchB(idx, target int) {
+	a.patch(idx, 0x14000000|a.checkBranch26("patchB", target-idx))
+}
 func (a *a64Asm) patchBCond(idx int, cond uint32, target int) {
-	a.patch(idx, 0x54000000|((uint32(target-idx)&0x7FFFF)<<5)|(cond&15))
+	a.patch(idx, 0x54000000|(a.checkBranch19("patchBCond", target-idx)<<5)|(cond&15))
 }
 func (a *a64Asm) patchCBZ(idx int, rt uint32, target int) {
-	a.patch(idx, 0xB4000000|((uint32(target-idx)&0x7FFFF)<<5)|(rt&31))
+	a.patch(idx, 0xB4000000|(a.checkBranch19("patchCBZ", target-idx)<<5)|(rt&31))
 }
 func (a *a64Asm) patchCBNZ(idx int, rt uint32, target int) {
-	a.patch(idx, 0xB5000000|((uint32(target-idx)&0x7FFFF)<<5)|(rt&31))
+	a.patch(idx, 0xB5000000|(a.checkBranch19("patchCBNZ", target-idx)<<5)|(rt&31))
 }
 
 func (a *a64Asm) getNull(dst uint32, nodeIdx int) {
@@ -426,8 +541,7 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			ra := loadVal(int(n.A), a64TmpA)
 			rb := loadVal(int(n.B), a64TmpB)
 			a.cmp(ra, rb)
-			cond := map[Op]uint32{OpEq: a64CondEQ, OpNe: a64CondNE, OpLt: a64CondLT, OpLe: a64CondLE, OpGt: a64CondGT, OpGe: a64CondGE}[n.Op]
-			a.cset(dst, cond)
+			a.cset(dst, a.a64CondForCmp(n.Op))
 			if loc[i] < 0 {
 				storeVal(i, dst)
 			}
@@ -518,8 +632,7 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			// outNull = (aN|bN) & !outVal
 			ra := loadVal(int(n.A), a64TmpA)
 			a.getNull(a64TmpB, int(n.A))
-			a.bic(a64TmpC, ra, a64TmpB) // aT (wait: if rb == tmpC? load rb cleanly)
-			a.bic(a64TmpA, a64TmpC, a64XZR)
+			a.bic(a64TmpA, ra, a64TmpB) // aT
 			rb := loadVal(int(n.B), a64TmpB)
 			a.getNull(a64TmpC, int(n.B))
 			a.bic(a64TmpB, rb, a64TmpC) // bT
@@ -649,7 +762,7 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.b(0)
 			a.patchBCond(oob, a64CondHS, a.pos())
 			a.movZ(dst, 0, 0)
-			a.patch(doneProbe, 0x14000000|(uint32(a.pos()-doneProbe)&0x03FFFFFF))
+			a.patchB(doneProbe, a.pos())
 			if loc[i] < 0 {
 				storeVal(i, dst)
 			}
@@ -675,16 +788,7 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 
 		case OpHashMix64:
 			ra := loadVal(int(n.A), a64TmpA)
-			a.lsrImm(a64TmpB, ra, 30)
-			a.eor(a64TmpA, ra, a64TmpB)
-			a.loadImm64(a64TmpB, -4658895280553007687) // 0xbf58476d1ce4e5b9
-			a.mul(a64TmpA, a64TmpA, a64TmpB)
-			a.lsrImm(a64TmpB, a64TmpA, 27)
-			a.eor(a64TmpA, a64TmpA, a64TmpB)
-			a.loadImm64(a64TmpB, -7723592293110705685) // 0x94d049bb133111eb
-			a.mul(a64TmpA, a64TmpA, a64TmpB)
-			a.lsrImm(a64TmpB, a64TmpA, 31)
-			a.eor(dst, a64TmpA, a64TmpB)
+			a.emitSplitMix64Regs(dst, ra, a64TmpB, a64TmpC, -1, -1)
 			if loc[i] < 0 {
 				storeVal(i, dst)
 			}
@@ -728,8 +832,8 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.patchBCond(diffN, a64CondNE, a.pos())
 			a.movZ(dst, 1, 0)
 			doneDF := a.pos()
-			a.patch(doneDF1, 0x14000000|(uint32(doneDF-doneDF1)&0x03FFFFFF))
-			a.patch(doneDF2, 0x14000000|(uint32(doneDF-doneDF2)&0x03FFFFFF))
+			a.patchB(doneDF1, doneDF)
+			a.patchB(doneDF2, doneDF)
 			if loc[i] < 0 {
 				storeVal(i, dst)
 			}
@@ -767,7 +871,7 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		a.lsrImm(a64TmpB, a64Row, 6)
 		a.strIdx8(a64TmpC, a64TmpA, a64TmpB)
 		a.patchCBZ(noNulls, a64TmpA, a.pos())
-		a.patch(doneProj, 0x14000000|(uint32(a.pos()-doneProj)&0x03FFFFFF))
+		a.patchB(doneProj, a.pos())
 	} else {
 		if p.FilterNode >= 0 {
 			a.getNull(a64TmpA, p.FilterNode)
@@ -820,7 +924,7 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.cmp(rv, a64TmpB)
 			a.csel(a64TmpB, rv, a64TmpB, a64CondGT)
 			a.strOff(a64TmpB, a64Args, offOutMax)
-			a.patch(doneMM, 0x14000000|(uint32(a.pos()-doneMM)&0x03FFFFFF))
+			a.patchB(doneMM, a.pos())
 			a.ldrOff(a64TmpA, a64Args, offOutCount)
 			a.addImm(a64TmpA, a64TmpA, 1)
 			a.strOff(a64TmpA, a64Args, offOutCount)
@@ -865,8 +969,7 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.ldrOff(a64TmpC, a64Args, offMaxGroups)
 			a.cmp(a64TmpB, a64TmpC)
 			skipGrpRange = a.pos()
-			a.bCond(a64CondCC, 0) // wait: skip if >= maxGroups (unsigned HS = 2)
-			a.patchBCond(skipGrpRange, 2, 0)
+			a.bCond(a64CondHS, 0)
 			// GroupSums[g] += val (stash g in X6; null masks are dead after null check)
 			a.orr(a64NullLo, a64XZR, a64TmpB)
 			rv := loadVal(p.ValueNode, a64NullHi)
@@ -903,7 +1006,7 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.ldrOff(a64TmpC, a64Args, offMaxGroups)
 			a.cmp(a64TmpB, a64TmpC)
 			skipGrpRange = a.pos()
-			a.bCond(2, 0)
+			a.bCond(a64CondHS, 0)
 			a.orr(a64NullLo, a64XZR, a64TmpB)
 			rv := loadVal(p.ValueNode, a64NullHi)
 			if rv != a64NullHi {
@@ -935,7 +1038,7 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.cmp(rv, a64TmpA)
 			a.csel(a64TmpA, rv, a64TmpA, a64CondGT)
 			a.strIdx8(a64TmpA, a64TmpC, a64NullLo)
-			a.patch(doneGMM, 0x14000000|(uint32(a.pos()-doneGMM)&0x03FFFFFF))
+			a.patchB(doneGMM, a.pos())
 			a.ldrOff(a64TmpC, a64Args, offGroupCounts)
 			a.ldrIdx8(a64TmpA, a64TmpC, a64NullLo)
 			a.addImm(a64TmpA, a64TmpA, 1)
@@ -964,7 +1067,7 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		a.patchCBNZ(skipGrpNull, a64TmpB, nextRow)
 	}
 	if skipGrpRange >= 0 {
-		a.patchBCond(skipGrpRange, 2, nextRow)
+		a.patchBCond(skipGrpRange, a64CondHS, nextRow)
 	}
 
 	// Loop tail: strict advance ADD X1, X1, #1; CMP X1, X2; B.LT loopHead.
@@ -976,12 +1079,5 @@ func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	a.patchCBZ(earlyRet, a64Count, retPos)
 	a.emit(a64RET)
 
-	if err := VerifyARM64Code(a.words); err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", err, len(a.words))
-	}
-	raw := make([]byte, len(a.words)*4)
-	for i, w := range a.words {
-		binary.LittleEndian.PutUint32(raw[i*4:], w)
-	}
-	return a.words, raw, nil
+	return a.finalize(VerifyARM64Code, "scalar")
 }

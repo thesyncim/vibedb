@@ -1,28 +1,21 @@
 package exprjit
 
 import (
-	"encoding/binary"
 	"fmt"
 	"math"
 )
 
-// Extra ARM64 condition codes and encodings used by the NOT-NULL fast emitter.
-const (
-	a64CondHS uint32 = 2 // unsigned >= (CS)
-	a64CondHI uint32 = 8 // unsigned >
-	a64CondLS uint32 = 9 // unsigned <=
-
-	// NZCV values that force a follow-up condition FALSE when CCMP's guard fails.
-	a64NZCVFalseLT uint32 = 4 // Z=1, N=0, C=0, V=0 -> LT/GT/NE all false
-	a64NZCVFalseLS uint32 = 2 // C=1, Z=0, N=0, V=0 -> LS/LE false
-)
-
 func (a *a64Asm) subImm(rd, rn, imm12 uint32) {
-	a.emit(0xD1000000 | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31))
+	imm := a.checkImm12("subImm", imm12)
+	a.emit(0xD1000000 | (imm << 10) | ((rn & 31) << 5) | (rd & 31))
 }
 
 func (a *a64Asm) addLSL(rd, rn, rm, shift uint32) {
-	a.emit(0x8B000000 | ((rm & 31) << 16) | ((shift & 63) << 10) | ((rn & 31) << 5) | (rd & 31))
+	if shift > 63 {
+		a.setErr(fmt.Errorf("%w: addLSL shift %d out of range", ErrVerifyRejected, shift))
+		return
+	}
+	a.emit(0x8B000000 | ((rm & 31) << 16) | (shift << 10) | ((rn & 31) << 5) | (rd & 31))
 }
 
 func (a *a64Asm) lslImm(rd, rn, s uint32) {
@@ -41,8 +34,27 @@ func (a *a64Asm) ccmpImm(rn, imm5, nzcv, cond uint32) {
 }
 
 func (a *a64Asm) ldpOff(rt1, rt2, rn uint32, byteOff int32) {
+	if (byteOff&7) != 0 || byteOff < -512 || byteOff > 504 {
+		a.setErr(fmt.Errorf("%w: ldpOff byte offset %d out of range", ErrVerifyRejected, byteOff))
+		return
+	}
 	imm7 := uint32(byteOff>>3) & 0x7F
 	a.emit(0xA9400000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31))
+}
+
+func swapCmpOp(op Op) Op {
+	switch op {
+	case OpLt:
+		return OpGt
+	case OpLe:
+		return OpGe
+	case OpGt:
+		return OpLt
+	case OpGe:
+		return OpLe
+	default:
+		return op
+	}
 }
 
 func (a *a64Asm) a64CondForCmp(op Op) uint32 {
@@ -142,6 +154,7 @@ type noNullPlan struct {
 	regOutMin   uint32
 	regOutMax   uint32
 	regOutIdx   uint32
+	regBitAcc   uint32 // 64-bit word accumulator for unrolled SinkFilterBitmask
 	regRowBase  uint32
 	regGSum     uint32
 	regGCnt     uint32
@@ -575,6 +588,10 @@ func (pl *noNullPlan) hoistBitsetRegs() {
 			}
 		}
 	}
+	if pl.p.Sink == SinkFilterBitmask && pl.cp == nil && nextFree < 16 {
+		pl.regBitAcc = nextFree
+		nextFree++
+	}
 }
 
 // EmitARM64NoNull compiles a verified Program into a specialized NOT-NULL
@@ -656,7 +673,7 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		a.patchCBNZ(hasMinSet, a64TmpA, a.pos())
 		a.ldrOff(pl.regOutMin, a64Args, offOutMin)
 		a.ldrOff(pl.regOutMax, a64Args, offOutMax)
-		a.patch(skipLoadMM, 0x14000000|(uint32(a.pos()-skipLoadMM)&0x03FFFFFF))
+		a.patchB(skipLoadMM, a.pos())
 	case SinkFilterIndices:
 		a.ldrOff(pl.regOutCount, a64Args, offOutCount)
 		a.ldrOff(pl.regOutIdx, a64Args, offOutIndices)
@@ -798,15 +815,20 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 				storeVal(i, dst)
 			}
 		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
+			condOp := n.Op
 			if pl.isConst[n.B] {
 				ra := loadVal(int(n.A), a64TmpA)
 				a.cmpConst(ra, pl.constVal[n.B], a64TmpB)
+			} else if pl.isConst[n.A] {
+				rb := loadVal(int(n.B), a64TmpA)
+				a.cmpConst(rb, pl.constVal[n.A], a64TmpB)
+				condOp = swapCmpOp(condOp)
 			} else {
 				ra := loadVal(int(n.A), a64TmpA)
 				rb := loadVal(int(n.B), a64TmpB)
 				a.cmp(ra, rb)
 			}
-			a.cset(dst, a.a64CondForCmp(n.Op))
+			a.cset(dst, a.a64CondForCmp(condOp))
 			if pl.loc[i] < 0 {
 				storeVal(i, dst)
 			}
@@ -918,16 +940,21 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 				storeVal(i, dst)
 			}
 		case OpDivConst, OpModConst:
+			isMod := n.Op == OpModConst
 			ra := loadVal(int(n.A), a64TmpC)
 			if pl.divMagicReg >= 0 && n.Imm != 1 && n.Imm != -1 && n.Imm != math.MinInt64 {
 				md := ComputeMagicDiv64(n.Imm)
 				if md.Magic == pl.divMagicVal {
-					if ra != a64TmpC {
-						a.orr(a64TmpC, a64XZR, ra)
+					src := ra
+					if isMod {
+						if ra != a64TmpC {
+							a.orr(a64TmpC, a64XZR, ra)
+						}
+						src = a64TmpC
 					}
-					a.smulh(a64TmpA, a64TmpC, uint32(pl.divMagicReg))
+					a.smulh(a64TmpA, src, uint32(pl.divMagicReg))
 					if md.AddSub == 1 {
-						a.add(a64TmpA, a64TmpA, a64TmpC)
+						a.add(a64TmpA, a64TmpA, src)
 					}
 					if md.Shift > 0 {
 						a.asrImm(a64TmpA, a64TmpA, uint32(md.Shift))
@@ -937,10 +964,10 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 					if md.Negate {
 						a.sub(a64TmpA, a64XZR, a64TmpA)
 					}
-					if n.Op == OpModConst {
+					if isMod {
 						a.loadImm64(a64TmpB, n.Imm)
 						a.mul(a64TmpA, a64TmpA, a64TmpB)
-						a.sub(dst, a64TmpC, a64TmpA)
+						a.sub(dst, src, a64TmpA)
 					} else if dst != a64TmpA {
 						a.orr(dst, a64XZR, a64TmpA)
 					}
@@ -950,7 +977,7 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 					break
 				}
 			}
-			a.emitMagicDivMod(dst, ra, n.Imm, n.Op == OpModConst)
+			a.emitMagicDivMod(dst, ra, n.Imm, isMod)
 			if pl.loc[i] < 0 {
 				storeVal(i, dst)
 			}
@@ -968,7 +995,11 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		case OpBitsetLookup, OpBitsetSlot:
 			ptrOff, bitsOff := uint32(offBitsetPtr), uint32(offBitsetBits)
 			if n.Op == OpBitsetSlot {
-				slot := int(n.Imm) & (MaxBitsets - 1)
+				slot := int(n.Imm)
+				if slot < 0 || slot >= MaxBitsets {
+					a.setErr(ErrInvalidIR)
+					return
+				}
 				ptrOff = uint32(offBitsetSlotsPtr + slot*8)
 				bitsOff = uint32(offBitsetSlotsBits + slot*8)
 			}
@@ -989,7 +1020,7 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.b(0)
 			a.patchBCond(oob, a64CondHS, a.pos())
 			a.movZ(dst, 0, 0)
-			a.patch(doneProbe, 0x14000000|(uint32(a.pos()-doneProbe)&0x03FFFFFF))
+			a.patchB(doneProbe, a.pos())
 			if pl.loc[i] < 0 {
 				storeVal(i, dst)
 			}
@@ -1007,24 +1038,7 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			}
 		case OpHashMix64:
 			ra := loadVal(int(n.A), a64TmpA)
-			a.lsrImm(a64TmpB, ra, 30)
-			a.eor(a64TmpA, ra, a64TmpB)
-			if pl.mixC1Reg >= 0 {
-				a.mul(a64TmpA, a64TmpA, uint32(pl.mixC1Reg))
-			} else {
-				a.loadImm64(a64TmpB, -4658895280553007687) // 0xbf58476d1ce4e5b9
-				a.mul(a64TmpA, a64TmpA, a64TmpB)
-			}
-			a.lsrImm(a64TmpB, a64TmpA, 27)
-			a.eor(a64TmpA, a64TmpA, a64TmpB)
-			if pl.mixC2Reg >= 0 {
-				a.mul(a64TmpA, a64TmpA, uint32(pl.mixC2Reg))
-			} else {
-				a.loadImm64(a64TmpB, -7723592293110705685) // 0x94d049bb133111eb
-				a.mul(a64TmpA, a64TmpA, a64TmpB)
-			}
-			a.lsrImm(a64TmpB, a64TmpA, 31)
-			a.eor(dst, a64TmpA, a64TmpB)
+			a.emitSplitMix64Regs(dst, ra, a64TmpB, a64TmpC, pl.mixC1Reg, pl.mixC2Reg)
 			if pl.loc[i] < 0 {
 				storeVal(i, dst)
 			}
@@ -1045,7 +1059,7 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		reg  uint32
 		cond uint32
 	}
-	emitRowBody := func(rowOff uint32) {
+	emitRowBody := func(rowOff uint32, inUnroll bool) {
 		if pl.cp != nil {
 			var fixups []a64SkipFixup
 			for k, ct := range pl.cp.conjuncts {
@@ -1102,15 +1116,20 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 				switch pl.fusedKind[k] {
 				case 1: // Fused comparison: CMP + B.invCond (zero CSET, zero GPR!)
 					n := nodes[ct.node]
+					condOp := n.Op
 					if pl.isConst[n.B] {
 						ra := loadVal(int(n.A), a64TmpA)
 						a.cmpConst(ra, pl.constVal[n.B], a64TmpB)
+					} else if pl.isConst[n.A] {
+						rb := loadVal(int(n.B), a64TmpA)
+						a.cmpConst(rb, pl.constVal[n.A], a64TmpB)
+						condOp = swapCmpOp(condOp)
 					} else {
 						ra := loadVal(int(n.A), a64TmpA)
 						rb := loadVal(int(n.B), a64TmpB)
 						a.cmp(ra, rb)
 					}
-					cond := a.a64CondForCmp(n.Op)
+					cond := a.a64CondForCmp(condOp)
 					if !ct.negate {
 						cond ^= 1 // skip when predicate is FALSE
 					}
@@ -1274,7 +1293,7 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 				a.csel(a64TmpC, rv, a64TmpC, a64CondGT)
 				a.ldrOff(a64TmpA, a64Args, offGroupMaxs)
 				a.strIdx8(a64TmpC, a64TmpA, a64TmpB)
-				a.patch(doneGM, 0x14000000|(uint32(a.pos()-doneGM)&0x03FFFFFF))
+				a.patchB(doneGM, a.pos())
 				a.ldrIdx8(a64TmpC, pl.regGCnt, a64TmpB)
 				a.addImm(a64TmpC, a64TmpC, 1)
 				a.strIdx8(a64TmpC, pl.regGCnt, a64TmpB)
@@ -1362,17 +1381,41 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 				rf = a64TmpA
 				a.addImm(pl.regOutCount, pl.regOutCount, 1)
 			}
-			a.lsrImm(a64TmpB, a64Row, 6)
-			a.ldrIdx8(a64TmpC, pl.regOutIdx, a64TmpB)
-			if rowOff == 0 {
-				a.lslv(a64TmpB, rf, a64Row)
+			if inUnroll && pl.regBitAcc != 0 {
+				// Batch 64 rows in regBitAcc and flush once per uint64 word to eliminate
+				// back-to-back store-to-load forwarding stalls on the same cache line.
+				if rowOff == 0 {
+					a.lslv(a64TmpB, rf, a64Row)
+				} else {
+					a.addImm(a64TmpC, a64Row, rowOff)
+					a.lslv(a64TmpB, rf, a64TmpC)
+				}
+				a.orr(pl.regBitAcc, pl.regBitAcc, a64TmpB)
+				if rowOff == 3 {
+					a.addImm(a64TmpA, a64Row, 4)
+					a.lslImm(a64TmpB, a64TmpA, 58)
+					skipFlush := a.pos()
+					a.cbnz(a64TmpB, 0)
+					a.lsrImm(a64TmpB, a64Row, 6)
+					a.ldrIdx8(a64TmpC, pl.regOutIdx, a64TmpB)
+					a.orr(a64TmpC, a64TmpC, pl.regBitAcc)
+					a.strIdx8(a64TmpC, pl.regOutIdx, a64TmpB)
+					a.movZ(pl.regBitAcc, 0, 0)
+					a.patchCBNZ(skipFlush, a64TmpB, a.pos())
+				}
 			} else {
-				a.addImm(a64TmpB, a64Row, rowOff)
-				a.lslv(a64TmpB, rf, a64TmpB)
+				a.lsrImm(a64TmpB, a64Row, 6)
+				a.ldrIdx8(a64TmpC, pl.regOutIdx, a64TmpB)
+				if rowOff == 0 {
+					a.lslv(a64TmpB, rf, a64Row)
+				} else {
+					a.addImm(a64TmpB, a64Row, rowOff)
+					a.lslv(a64TmpB, rf, a64TmpB)
+				}
+				a.orr(a64TmpC, a64TmpC, a64TmpB)
+				a.lsrImm(a64TmpB, a64Row, 6)
+				a.strIdx8(a64TmpC, pl.regOutIdx, a64TmpB)
 			}
-			a.orr(a64TmpC, a64TmpC, a64TmpB)
-			a.lsrImm(a64TmpB, a64Row, 6)
-			a.strIdx8(a64TmpC, pl.regOutIdx, a64TmpB)
 		case SinkFilterIndices:
 			// Branchless write: outIndices[outCount] = uint32(rowBase + row + rowOff); outCount += pred.
 			// Caller guarantees res.Count + RowCount <= len(OutIndices) when dispatching noNullPtr.
@@ -1453,7 +1496,7 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.csel(a64TmpC, rv, a64TmpC, a64CondGT)
 			a.ldrOff(a64TmpA, a64Args, offGroupMaxs)
 			a.strIdx8(a64TmpC, a64TmpA, a64TmpB)
-			a.patch(doneGM, 0x14000000|(uint32(a.pos()-doneGM)&0x03FFFFFF))
+			a.patchB(doneGM, a.pos())
 			a.ldrIdx8(a64TmpC, pl.regGCnt, a64TmpB)
 			a.addImm(a64TmpC, a64TmpC, 1)
 			a.strIdx8(a64TmpC, pl.regGCnt, a64TmpB)
@@ -1477,15 +1520,27 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		a.cmpImm(a64Count, 4)
 		skipUnroll := a.pos()
 		a.bCond(a64CondLT, 0)
+		if pl.regBitAcc != 0 {
+			a.movZ(pl.regBitAcc, 0, 0)
+		}
 		unrollHead := a.pos()
 		for k := range uint32(4) {
-			emitRowBody(k)
+			emitRowBody(k, true)
 		}
 		// Verified 4-row advance tail: ADD X1, X1, #4; ADD X3, X1, #3; CMP X3, X2; B.LT
 		a.addImm(a64Row, a64Row, 4)
 		a.addImm(a64TmpA, a64Row, 3)
 		a.cmp(a64TmpA, a64Count)
 		a.bCond(a64CondLT, unrollHead-a.pos())
+		if pl.regBitAcc != 0 {
+			skipFinal := a.pos()
+			a.cbz(pl.regBitAcc, 0)
+			a.lsrImm(a64TmpB, a64Row, 6)
+			a.ldrIdx8(a64TmpC, pl.regOutIdx, a64TmpB)
+			a.orr(a64TmpC, a64TmpC, pl.regBitAcc)
+			a.strIdx8(a64TmpC, pl.regOutIdx, a64TmpB)
+			a.patchCBZ(skipFinal, pl.regBitAcc, a.pos())
+		}
 		a.patchBCond(skipUnroll, a64CondLT, a.pos())
 	}
 
@@ -1494,7 +1549,7 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	skipScalar := a.pos()
 	a.bCond(a64CondGE, 0)
 	scalarHead := a.pos()
-	emitRowBody(0)
+	emitRowBody(0, false)
 	a.addImm(a64Row, a64Row, 1)
 	a.cmp(a64Row, a64Count)
 	a.bCond(a64CondLT, scalarHead-a.pos())
@@ -1528,12 +1583,5 @@ func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	a.patchCBZ(earlyRet, a64Count, retPos)
 	a.emit(a64RET)
 
-	if err := VerifyARM64Code(a.words); err != nil {
-		return nil, nil, fmt.Errorf("%w (nonull, words=%d)", err, len(a.words))
-	}
-	raw := make([]byte, len(a.words)*4)
-	for i, w := range a.words {
-		binary.LittleEndian.PutUint32(raw[i*4:], w)
-	}
-	return a.words, raw, nil
+	return a.finalize(VerifyARM64Code, "nonull")
 }

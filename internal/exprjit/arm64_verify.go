@@ -298,13 +298,13 @@ func VerifyARM64Code(words []uint32) error {
 			ef.hasDeref = true
 			ef.derefBase = rn
 
-		// LDR Qd, [Xn, #uimm*16] (strictly V0..V7)
-		case (w & 0xFFC00000) == 0x3DC00000:
+		// LDR Qd, [Xn, #uimm*16] / STR Qd, [Xn, #uimm*16] (strictly V0..V7)
+		case (w&0xFFC00000) == 0x3DC00000 || (w&0xFFC00000) == 0x3D800000:
 			if rd > 7 {
-				return fmt.Errorf("%w: pc=%d NEON LDR writes forbidden V%d (only V0..V7 allowed)", ErrVerifyRejected, pc, rd)
+				return fmt.Errorf("%w: pc=%d NEON LDR/STR Q touches forbidden V%d (only V0..V7 allowed)", ErrVerifyRejected, pc, rd)
 			}
 			if rn < a64TmpA || rn >= 16 {
-				return fmt.Errorf("%w: pc=%d NEON LDR base X%d forbidden", ErrVerifyRejected, pc, rn)
+				return fmt.Errorf("%w: pc=%d NEON LDR/STR Q base X%d forbidden", ErrVerifyRejected, pc, rn)
 			}
 			ef.hasDeref = true
 			ef.derefBase = rn
@@ -347,20 +347,21 @@ func VerifyARM64Code(words []uint32) error {
 				return fmt.Errorf("%w: pc=%d scalar FP reads forbidden D%d", ErrVerifyRejected, pc, rm)
 			}
 
-		// NEON 2D FP ALU/CMP (strictly V0..V7): FADD/FSUB/FMUL/FDIV/FNEG/FABS/FCMEQ/FCMGT/FCMGE
+		// NEON 2D FP ALU/CMP (strictly V0..V7): FADD/FSUB/FMUL/FDIV/FNEG/FABS/FSQRT/FCMEQ/FCMGT/FCMGE
 		case (w&0xFFE0FC00) == 0x4E60D400 ||
 			(w&0xFFE0FC00) == 0x4EE0D400 ||
 			(w&0xFFE0FC00) == 0x6E60DC00 ||
 			(w&0xFFE0FC00) == 0x6E60FC00 ||
 			(w&0xFFFFFC00) == 0x6EE0F800 ||
 			(w&0xFFFFFC00) == 0x4EE0F800 ||
+			(w&0xFFFFFC00) == 0x6EE1F800 ||
 			(w&0xFFE0FC00) == 0x4E60E400 ||
 			(w&0xFFE0FC00) == 0x6EE0E400 ||
 			(w&0xFFE0FC00) == 0x6E60E400:
 			if rd > 7 || rn > 7 {
 				return fmt.Errorf("%w: pc=%d NEON FP touches forbidden V%d/V%d", ErrVerifyRejected, pc, rd, rn)
 			}
-			if (w&0xFFFFFC00) != 0x6EE0F800 && (w&0xFFFFFC00) != 0x4EE0F800 && rm > 7 {
+			if (w&0xFFFFFC00) != 0x6EE0F800 && (w&0xFFFFFC00) != 0x4EE0F800 && (w&0xFFFFFC00) != 0x6EE1F800 && rm > 7 {
 				return fmt.Errorf("%w: pc=%d NEON FP touches forbidden V%d", ErrVerifyRejected, pc, rm)
 			}
 
