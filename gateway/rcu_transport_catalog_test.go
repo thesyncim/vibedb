@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"sync"
 	"testing"
@@ -44,18 +43,18 @@ func newRCUBenchTransportClient() (*AuthenticatedReplicatedClient, []replicatedT
 
 func newRCUBenchViewRegistry() *distributedViewRegistry {
 	reg := newDistributedViewRegistry(rcuNoopViewStore{})
-	set := make(map[string]driver.ViewInfo, 16)
+	set := make([]driver.ViewInfo, 0, 17)
 	for i := range 16 {
 		name := fmt.Sprintf("v_orders_%d", i)
-		set[name] = driver.ViewInfo{
+		set = append(set, driver.ViewInfo{
 			Name:  name,
 			Query: "SELECT id FROM orders",
-		}
+		})
 	}
-	set["v_orders"] = driver.ViewInfo{
+	set = append(set, driver.ViewInfo{
 		Name:  "v_orders",
 		Query: "SELECT id FROM orders",
-	}
+	})
 	reg.applyCatalog(set, nil)
 	return reg
 }
@@ -248,10 +247,10 @@ func TestRCUTransportAndCatalogZeroAllocsAndRace(t *testing.T) {
 
 					name := fmt.Sprintf("dyn_v_%d", i%8)
 					if i%4 == 0 {
-						reg.applyCatalog(nil, map[string][sha256.Size]byte{name: {1}})
+						reg.applyCatalog(nil, []string{name})
 					} else {
-						reg.applyCatalog(map[string]driver.ViewInfo{
-							name: {Name: name, Query: "SELECT 1"},
+						reg.applyCatalog([]driver.ViewInfo{
+							{Name: name, Query: "SELECT 1"},
 						}, nil)
 					}
 

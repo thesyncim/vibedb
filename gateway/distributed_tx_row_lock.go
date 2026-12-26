@@ -30,11 +30,43 @@ type lockedTableRef struct {
 
 type lockedKeyRef struct {
 	tableIdx int
+	tablePos int
 	table    string
 	groupID  uint64
 	pk       string
 	key      []byte
 	preDoc   []byte
+}
+
+type scannedTableRows struct {
+	byPK   bytemap.Table[uint32]
+	rows   []distributedCandidateRow
+	locked bool
+}
+
+func (st *scannedTableRows) put(r distributedCandidateRow) {
+	if idx, replaced := st.byPK.PutString(r.pk, uint32(len(st.rows))); replaced {
+		st.rows[idx] = r
+		st.byPK.PutString(r.pk, idx)
+		return
+	}
+	st.rows = append(st.rows, r)
+}
+
+type lockedTableDocs struct {
+	byPK bytemap.Table[uint32]
+	pks  []string
+	docs [][]byte
+}
+
+func (ld *lockedTableDocs) put(pk string, doc []byte) {
+	if idx, replaced := ld.byPK.PutString(pk, uint32(len(ld.docs))); replaced {
+		ld.docs[idx] = doc
+		ld.byPK.PutString(pk, idx)
+		return
+	}
+	ld.pks = append(ld.pks, pk)
+	ld.docs = append(ld.docs, doc)
 }
 
 // QueryPreparedLocked executes a prepared locking SELECT (... FOR UPDATE /
@@ -266,9 +298,10 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 	if err != nil {
 		return query.Cursor{}, nil, distributedTxQueryStats{}, err
 	}
-	lockedTableSet := make(map[string]struct{}, len(lockedRefs))
+	var lockedTableSet bytemap.Set
+	lockedTableSet.Reserve(len(lockedRefs))
 	for _, lr := range lockedRefs {
-		lockedTableSet[lr.tableName] = struct{}{}
+		lockedTableSet.AddString(lr.tableName)
 	}
 
 	limitVal, hasLimit, err := evalLimitOffsetOperand(tree.Limit, args)
@@ -300,8 +333,11 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 	primaryTable := ""
 	touchedGroups := make(map[uint64]struct{}, 4)
 	pointLookup := false
-	// scannedRows[table][pk] = distributedCandidateRow
-	scannedRows := make(map[string]map[string]distributedCandidateRow, len(tables))
+	var tableIdx bytemap.Table[uint32]
+	if len(tables) > 0 {
+		tableIdx.Reserve(len(tables))
+	}
+	scannedRows := make([]scannedTableRows, len(tables))
 
 	for i, table := range tables {
 		if i == 0 {
@@ -311,8 +347,9 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 		if colErr != nil {
 			return query.Cursor{}, nil, distributedTxQueryStats{}, colErr
 		}
-		rowMap := make(map[string]distributedCandidateRow)
-		scannedRows[table] = rowMap
+		tableIdx.PutString(table, uint32(i))
+		rowStore := &scannedRows[i]
+		rowStore.locked = lockedTableSet.HasString(table)
 
 		pkPointers, pkCols, _ := s.tableMeta(snap, table)
 		if len(tables) == 1 && tree.With == nil && tree.Set == nil &&
@@ -335,7 +372,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				}
 				if found {
 					r := distributedCandidateRow{groupID: groupID, key: key, pk: pkKey, doc: doc}
-					rowMap[pkKey] = r
+					rowStore.put(r)
 					if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
 						return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
 					}
@@ -353,7 +390,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 		}
 		scanErr := s.forEachTableRow(ctx, snap, table, func(r distributedCandidateRow) error {
 			r = r.clone()
-			rowMap[r.pk] = r
+			rowStore.put(r)
 			_, putErr := col.Put(r.pk, r.doc)
 			return putErr
 		})
@@ -421,7 +458,16 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				if pkErr != nil {
 					return nil, pkErr
 				}
-				row, hasRow := scannedRows[lr.tableName][pkKey]
+				tablePos := -1
+				var row distributedCandidateRow
+				var hasRow bool
+				if tIdx, ok := tableIdx.GetString(lr.tableName); ok {
+					tablePos = int(tIdx)
+					if rIdx, rok := scannedRows[tIdx].byPK.GetString(pkKey); rok {
+						row = scannedRows[tIdx].rows[rIdx]
+						hasRow = true
+					}
+				}
 				var groupID uint64
 				var key []byte
 				var preDoc []byte
@@ -444,6 +490,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				}
 				tuple = append(tuple, lockedKeyRef{
 					tableIdx: i,
+					tablePos: tablePos,
 					table:    lr.tableName,
 					groupID:  groupID,
 					pk:       pkKey,
@@ -462,11 +509,8 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 	}
 
 	lockCheckpoint := s.txn.LockLogLen()
-	// Track final surviving locked rows per locked table: finalLockedDocs[table][pk] = freshDoc
-	finalLockedDocs := make(map[string]map[string][]byte, len(lockedTableSet))
-	for tbl := range lockedTableSet {
-		finalLockedDocs[tbl] = make(map[string][]byte)
-	}
+	// Track final surviving locked rows per locked table.
+	finalLockedDocs := make([]lockedTableDocs, len(tables))
 	// Track all newly acquired keys across groups in this statement for clean rollback on error.
 	stmtAcquiredByGroup := make(map[uint64][][]byte)
 	rollbackStmtLocks := func() {
@@ -478,13 +522,14 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 	// Re-evaluate a single candidate tuple whose fresh post-lock document(s) changed under READ COMMITTED.
 	reevalCandidate := func(tuple []lockedKeyRef, freshByKey *bytemap.Table[[]byte]) (bool, error) {
 		var evalDB store.Database
-		for _, table := range tables {
+		for ti, table := range tables {
 			col, colErr := evalDB.CreateTable(table, store.Options{})
 			if colErr != nil {
 				return false, colErr
 			}
-			if _, isLocked := lockedTableSet[table]; !isLocked {
-				for _, r := range scannedRows[table] {
+			if !scannedRows[ti].locked {
+				for ri := range scannedRows[ti].rows {
+					r := &scannedRows[ti].rows[ri]
 					if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
 						return false, putErr
 					}
@@ -492,7 +537,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				continue
 			}
 			for _, ref := range tuple {
-				if ref.table != table {
+				if ref.tablePos != ti {
 					continue
 				}
 				doc, ok := freshByKey.Get(ref.key)
@@ -661,8 +706,8 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 						keptKeySet.Add(ref.key)
 						doc, _ := freshDocs.Get(ref.key)
 						found, _ := freshFound.Get(ref.key)
-						if found {
-							finalLockedDocs[ref.table][ref.pk] = doc
+						if found && ref.tablePos >= 0 {
+							finalLockedDocs[ref.tablePos].put(ref.pk, doc)
 						}
 						s.recordLockedPreimage(ref.groupID, ref.key, found, doc)
 					}
@@ -766,8 +811,8 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 						keptInRound.Add(ref.key)
 						doc, _ := freshDocs.Get(ref.key)
 						found, _ := freshFound.Get(ref.key)
-						if found {
-							finalLockedDocs[ref.table][ref.pk] = doc
+						if found && ref.tablePos >= 0 {
+							finalLockedDocs[ref.tablePos].put(ref.pk, doc)
 						}
 						s.recordLockedPreimage(ref.groupID, ref.key, found, doc)
 					}
@@ -793,20 +838,22 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 	// Build final store.Database containing ONLY surviving locked rows (with fresh
 	// post-lock documents) for locked tables + all scanned rows for non-locked tables.
 	var finalDB store.Database
-	for _, table := range tables {
+	for ti, table := range tables {
 		col, colErr := finalDB.CreateTable(table, store.Options{})
 		if colErr != nil {
 			return query.Cursor{}, nil, distributedTxQueryStats{}, colErr
 		}
-		if lockedDocs, isLocked := finalLockedDocs[table]; isLocked {
-			for pk, doc := range lockedDocs {
-				if _, putErr := col.Put(pk, doc); putErr != nil {
+		if scannedRows[ti].locked {
+			ld := &finalLockedDocs[ti]
+			for i := range ld.pks {
+				if _, putErr := col.Put(ld.pks[i], ld.docs[i]); putErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
 				}
 			}
 			continue
 		}
-		for _, r := range scannedRows[table] {
+		for ri := range scannedRows[ti].rows {
+			r := &scannedRows[ti].rows[ri]
 			if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
 				return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
 			}

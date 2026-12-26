@@ -142,7 +142,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 	g.mu.RLock()
 	for _, intent := range intents {
 		if obs, hasObs := g.txnReadLocked(txnID, intent.Key); hasObs {
-			if pre, hasPre := preImages[string(intent.Key)]; hasPre && !obs.matches(pre.found, pre.value) {
+			if pre, hasPre := preImages.get(intent.Key); hasPre && !obs.matches(pre.found, pre.value) {
 				g.mu.RUnlock()
 				abortLocalStage()
 				if uqErr := checkPreImageUniqueGlobalIndexConflict(snap, intent, obs, pre); uqErr != nil {
@@ -999,7 +999,7 @@ func (s *ReplicatedShardParticipantStore) finishResolvedLocal(
 			ks := g.getOrCreateKey(intent.Key)
 			if commit {
 				if !ks.seeded {
-					if pre, hasPre := staged.preImages[string(intent.Key)]; hasPre {
+					if pre, hasPre := staged.preImages.get(intent.Key); hasPre {
 						if pre.found {
 							ks.chain.Put(hlc.Timestamp{WallTime: 1}, bytes.Clone(pre.value))
 						} else {
@@ -1114,7 +1114,7 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 	g.mu.Unlock()
 	for _, intent := range intents {
 		if obs, hasObs := txnReads.lookup(intent.Key); hasObs {
-			if pre, hasPre := preImages[string(intent.Key)]; hasPre && !obs.matches(pre.found, pre.value) {
+			if pre, hasPre := preImages.get(intent.Key); hasPre && !obs.matches(pre.found, pre.value) {
 				if uqErr := checkPreImageUniqueGlobalIndexConflict(snap, intent, obs, pre); uqErr != nil {
 					return uqErr
 				}
@@ -1265,7 +1265,7 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 			for _, intent := range intents {
 				ks := g.getOrCreateKey(intent.Key)
 				if !ks.seeded {
-					if pre, hasPre := preImages[string(intent.Key)]; hasPre {
+					if pre, hasPre := preImages.get(intent.Key); hasPre {
 						if pre.found {
 							ks.chain.Put(hlc.Timestamp{WallTime: 1}, bytes.Clone(pre.value))
 						} else {

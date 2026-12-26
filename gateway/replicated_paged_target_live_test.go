@@ -454,7 +454,7 @@ func TestLiveRF3PagedStageOwnsCallerBuffers(t *testing.T) {
 		for i, k := range keys {
 			key := string(EncodeDistributedKey("messages", k))
 			w := stage.intents[i]
-			_, seeded := stage.preImages[key]
+			_, seeded := stage.preImages.getString(key)
 			if !seeded || string(w.Key) != key || string(w.Value) != fmt.Sprintf(`{"id":%q,"n":1}`, k) || cap(w.Key) != len(w.Key) || cap(w.Value) != len(w.Value) {
 				t.Fatalf("stage lost ownership of row %d", i)
 			}

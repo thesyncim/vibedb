@@ -14,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func (s *ReplicatedShardParticipantStore) readPointFromShard(
@@ -561,14 +560,16 @@ func (s *ReplicatedShardParticipantStore) readPointQuery(ctx context.Context, gr
 	return s.readPointFromShard(ctx, groupID, q.table, q.orderedKey)
 }
 
-// Map keys borrow the input keys for the lifetime of this batch.
+// capturePreImages snapshots the pre-write values for intents whose pre-image
+// is needed for conflict checks or MVCC seeding. Keys are copied into a
+// pointer-free bytemap arena and do not alias the input slice.
 func (s *ReplicatedShardParticipantStore) capturePreImages(
 	ctx context.Context,
 	groupID uint64,
 	txnID uint64,
 	g *replicatedParticipantGroup,
 	intents []distributedtxn.WriteIntent,
-) map[string]replicatedPreImage {
+) *replicatedPreImages {
 	queries := make([]replicatedPointBatchQuery, 0, len(intents))
 	g.mu.RLock()
 	for _, intent := range intents {
@@ -593,7 +594,8 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 	if len(queries) == 0 {
 		return nil
 	}
-	preImages := make(map[string]replicatedPreImage, len(queries))
+	var preImages replicatedPreImages
+	preImages.reserve(len(queries))
 	answers, err := s.readPointsBatchFromShard(ctx, groupID, queries)
 	if err != nil {
 		// Fall back to best-effort per-key capture if batch read hits an error.
@@ -602,12 +604,12 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 			if rErr != nil {
 				continue
 			}
-			preImages[byteview.String(q.key)] = replicatedPreImage{found: pt.Found, value: bytes.Clone(pt.Value)}
+			preImages.put(q.key, replicatedPreImage{found: pt.Found, value: bytes.Clone(pt.Value)})
 		}
-		return preImages
+		return &preImages
 	}
 	for i, ans := range answers {
-		preImages[byteview.String(queries[i].key)] = replicatedPreImage{found: ans.Found, value: bytes.Clone(ans.Value)}
+		preImages.put(queries[i].key, replicatedPreImage{found: ans.Found, value: bytes.Clone(ans.Value)})
 	}
-	return preImages
+	return &preImages
 }

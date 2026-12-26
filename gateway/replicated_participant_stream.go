@@ -463,7 +463,7 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 			if !hasObs {
 				continue
 			}
-			if pre, hasPre := preImages[string(intent.Key)]; hasPre && !obs.matches(pre.found, pre.value) {
+			if pre, hasPre := preImages.get(intent.Key); hasPre && !obs.matches(pre.found, pre.value) {
 				g.mu.RUnlock()
 				if uqErr := checkPreImageUniqueGlobalIndexConflict(snap, intent, obs, pre); uqErr != nil {
 					return uqErr
