@@ -70,6 +70,31 @@ import (
 //
 // AppendField grows c and follows its concurrency rule: one cache per
 // worker.
+func (s *Segment) templateRawValue(i int, template *DocumentTemplate, ord int) vibejson.RawValue {
+	src, span := s.templateRowSpanRaw(i, template, ord)
+	raw := vibejson.RawValue{Src: src[span&0xffff : span>>16]}
+	if s.ValueDict {
+		raw = s.valueRaw(i, span&0xffff, raw)
+	}
+	return raw
+}
+
+func (s *Segment) shapeTapeRawValue(i int, r ShapeTapeRef, doc vibejson.Index, ord int) vibejson.RawValue {
+	var start, end uint32
+	if r.Narrow {
+		nv := s.NarrowAt(i, r, ord)
+		start, end = nv.Span&0xFFFF, nv.Span>>16
+	} else {
+		v := &doc.Entries[ord]
+		start, end = v.Start, v.End
+	}
+	raw := vibejson.RawValue{Src: doc.Src[start:end]}
+	if s.ValueDict {
+		raw = s.valueRaw(i, start, raw)
+	}
+	return raw
+}
+
 func (c *ShapeCache) AppendField(dst []vibejson.RawValue, s *Segment, name string) []vibejson.RawValue {
 	fs := newFieldScan(name)
 	if s.mappedDocs == nil && len(s.tapeRefs) == 0 {
@@ -94,12 +119,7 @@ func (c *ShapeCache) AppendField(dst []vibejson.RawValue, s *Segment, name strin
 	for i := 0; i < n; i++ {
 		if template, templateOK := s.TemplateAt(i); templateOK {
 			if ord := templateHint.lookup(template, fs.key); ord >= 0 {
-				src, span := s.templateRowSpanRaw(i, template, ord)
-				raw := vibejson.RawValue{Src: src[span&0xffff : span>>16]}
-				if s.ValueDict {
-					raw = s.valueRaw(i, span&0xffff, raw)
-				}
-				dst = append(dst, raw)
+				dst = append(dst, s.templateRawValue(i, template, ord))
 			} else {
 				dst = append(dst, vibejson.RawValue{})
 			}
@@ -110,19 +130,7 @@ func (c *ShapeCache) AppendField(dst []vibejson.RawValue, s *Segment, name strin
 			if ord := th.lookup(r.Rec, fs.key); ord >= 0 {
 				// Both widths are one array index; the narrow read unpacks
 				// its two 16-bit offsets from half the memory traffic.
-				var start, end uint32
-				if r.Narrow {
-					nv := s.NarrowAt(i, r, int(ord))
-					start, end = nv.Span&0xFFFF, nv.Span>>16
-				} else {
-					v := &doc.Entries[ord]
-					start, end = v.Start, v.End
-				}
-				raw := vibejson.RawValue{Src: doc.Src[start:end]}
-				if s.ValueDict {
-					raw = s.valueRaw(i, start, raw)
-				}
-				dst = append(dst, raw)
+				dst = append(dst, s.shapeTapeRawValue(i, r, doc, int(ord)))
 			} else {
 				dst = append(dst, vibejson.RawValue{})
 			}
@@ -186,12 +194,7 @@ func (c *ShapeCache) AppendFieldRows(dst []vibejson.RawValue, s *Segment, rows [
 		// answer — which is a dropped row for any predicate that reads it.
 		if template, templateOK := s.TemplateAt(i); templateOK {
 			if ord := templateHint.lookup(template, fs.key); ord >= 0 {
-				src, span := s.templateRowSpanRaw(i, template, ord)
-				raw := vibejson.RawValue{Src: src[span&0xffff : span>>16]}
-				if s.ValueDict {
-					raw = s.valueRaw(i, span&0xffff, raw)
-				}
-				dst = append(dst, raw)
+				dst = append(dst, s.templateRawValue(i, template, ord))
 			} else {
 				dst = append(dst, vibejson.RawValue{})
 			}
@@ -200,19 +203,7 @@ func (c *ShapeCache) AppendFieldRows(dst []vibejson.RawValue, s *Segment, rows [
 		if r := s.ShapeTapeRefAt(i); r.Rec != nil {
 			doc := s.DocAt(i)
 			if ord := th.lookup(r.Rec, fs.key); ord >= 0 {
-				var start, end uint32
-				if r.Narrow {
-					nv := s.NarrowAt(i, r, int(ord))
-					start, end = nv.Span&0xFFFF, nv.Span>>16
-				} else {
-					v := &doc.Entries[ord]
-					start, end = v.Start, v.End
-				}
-				raw := vibejson.RawValue{Src: doc.Src[start:end]}
-				if s.ValueDict {
-					raw = s.valueRaw(i, start, raw)
-				}
-				dst = append(dst, raw)
+				dst = append(dst, s.shapeTapeRawValue(i, r, doc, int(ord)))
 			} else {
 				dst = append(dst, vibejson.RawValue{})
 			}
@@ -547,12 +538,7 @@ func (c *ShapeCache) AppendFields(dst [][]vibejson.RawValue, s *Segment, names .
 				}
 				for j, ord := range templateOrds {
 					if ord >= 0 {
-						src, span := s.templateRowSpanRaw(i, template, int(ord))
-						raw := vibejson.RawValue{Src: src[span&0xffff : span>>16]}
-						if s.ValueDict {
-							raw = s.valueRaw(i, span&0xffff, raw)
-						}
-						dst[j] = append(dst[j], raw)
+						dst[j] = append(dst[j], s.templateRawValue(i, template, int(ord)))
 					} else {
 						dst[j] = append(dst[j], vibejson.RawValue{})
 					}
@@ -579,19 +565,7 @@ func (c *ShapeCache) AppendFields(dst [][]vibejson.RawValue, s *Segment, names .
 				}
 				for j, ord := range tapeOrds {
 					if ord >= 0 {
-						var start, end uint32
-						if r.Narrow {
-							nv := s.NarrowAt(i, r, int(ord))
-							start, end = nv.Span&0xFFFF, nv.Span>>16
-						} else {
-							v := &doc.Entries[ord]
-							start, end = v.Start, v.End
-						}
-						raw := vibejson.RawValue{Src: doc.Src[start:end]}
-						if s.ValueDict {
-							raw = s.valueRaw(i, start, raw)
-						}
-						dst[j] = append(dst[j], raw)
+						dst[j] = append(dst[j], s.shapeTapeRawValue(i, r, doc, int(ord)))
 					} else {
 						dst[j] = append(dst[j], vibejson.RawValue{})
 					}

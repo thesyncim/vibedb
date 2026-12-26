@@ -194,6 +194,33 @@ func (c *ShapeCache) AppendFieldInt64(dst []int64, valid []bool, s *Segment, nam
 //
 // AppendFieldFloat64 grows c and follows its concurrency rule: one cache
 // per worker.
+func (c *ShapeCache) templateFloat64(s *Segment, i int, template *DocumentTemplate, ord int) (float64, bool) {
+	src, span := s.templateRowSpanRaw(i, template, ord)
+	c.wide = template.Index.Entries[ord]
+	c.wide.Start, c.wide.End = span&0xffff, span>>16
+	if c.wide.Info&infoIntNumberMask == infoIntNumberBits {
+		if n, intOK := tapeInt64(&src[0], c.wide.Start, c.wide.End); intOK {
+			return float64(n), true
+		}
+	}
+	return (vibejson.Node{Src: &src[0], Entry: &c.wide}).Float64()
+}
+
+func (c *ShapeCache) shapeTapeFloat64(s *Segment, i int, r ShapeTapeRef, ord int) (float64, bool) {
+	doc := s.DocAt(i)
+	if r.Narrow {
+		nv := s.NarrowAt(i, r, ord)
+		if nv.Info&infoIntNumberMask == infoIntNumberBits {
+			if n, intOK := tapeInt64(&doc.Src[0], nv.Span&0xffff, nv.Span>>16); intOK {
+				return float64(n), true
+			}
+		}
+		c.wide = nv.widen()
+		return (vibejson.Node{Src: &doc.Src[0], Entry: &c.wide}).Float64()
+	}
+	return (vibejson.Node{Src: &doc.Src[0], Entry: &doc.Entries[ord]}).Float64()
+}
+
 func (c *ShapeCache) AppendFieldFloat64(dst []float64, valid []bool, s *Segment, name string) ([]float64, []bool) {
 	fs := newFieldScan(name)
 	if s.mappedDocs == nil && len(s.tapeRefs) == 0 {
@@ -228,18 +255,7 @@ func (c *ShapeCache) AppendFieldFloat64(dst []float64, valid []bool, s *Segment,
 			var f float64
 			var ok bool
 			if ord := templateHint.lookup(template, fs.key); ord >= 0 {
-				src, span := s.templateRowSpanRaw(i, template, ord)
-				c.wide = template.Index.Entries[ord]
-				c.wide.Start, c.wide.End = span&0xffff, span>>16
-				if c.wide.Info&infoIntNumberMask == infoIntNumberBits {
-					if n, intOK := tapeInt64(&src[0], c.wide.Start, c.wide.End); intOK {
-						f, ok = float64(n), true
-					} else {
-						f, ok = (vibejson.Node{Src: &src[0], Entry: &c.wide}).Float64()
-					}
-				} else {
-					f, ok = (vibejson.Node{Src: &src[0], Entry: &c.wide}).Float64()
-				}
+				f, ok = c.templateFloat64(s, i, template, ord)
 				if !ok {
 					f = 0
 				}
@@ -252,23 +268,7 @@ func (c *ShapeCache) AppendFieldFloat64(dst []float64, valid []bool, s *Segment,
 			var f float64
 			var ok bool
 			if ord := th.lookup(r.Rec, fs.key); ord >= 0 {
-				doc := s.DocAt(i)
-				if r.Narrow {
-					nv := s.NarrowAt(i, r, int(ord))
-					if nv.Info&infoIntNumberMask == infoIntNumberBits {
-						if n, intOK := tapeInt64(&doc.Src[0], nv.Span&0xffff, nv.Span>>16); intOK {
-							f, ok = float64(n), true
-						} else {
-							c.wide = nv.widen()
-							f, ok = (vibejson.Node{Src: &doc.Src[0], Entry: &c.wide}).Float64()
-						}
-					} else {
-						c.wide = nv.widen()
-						f, ok = (vibejson.Node{Src: &doc.Src[0], Entry: &c.wide}).Float64()
-					}
-				} else {
-					f, ok = (vibejson.Node{Src: &doc.Src[0], Entry: &doc.Entries[ord]}).Float64()
-				}
+				f, ok = c.shapeTapeFloat64(s, i, r, int(ord))
 				if !ok {
 					f = 0
 				}
@@ -363,16 +363,7 @@ func (c *ShapeCache) ReduceFieldFloat64(s *Segment, name string) Float64Aggregat
 	for i := 0; i < docCount; i++ {
 		if template, templateOK := s.TemplateAt(i); templateOK {
 			if ord := templateHint.lookup(template, fs.key); ord >= 0 {
-				src, span := s.templateRowSpanRaw(i, template, ord)
-				c.wide = template.Index.Entries[ord]
-				c.wide.Start, c.wide.End = span&0xffff, span>>16
-				if c.wide.Info&infoIntNumberMask == infoIntNumberBits {
-					if n, ok := tapeInt64(&src[0], c.wide.Start, c.wide.End); ok {
-						aggregate.Add(float64(n))
-					} else if f, ok := (vibejson.Node{Src: &src[0], Entry: &c.wide}).Float64(); ok {
-						aggregate.Add(f)
-					}
-				} else if f, ok := (vibejson.Node{Src: &src[0], Entry: &c.wide}).Float64(); ok {
+				if f, ok := c.templateFloat64(s, i, template, ord); ok {
 					aggregate.Add(f)
 				}
 			}
@@ -380,26 +371,7 @@ func (c *ShapeCache) ReduceFieldFloat64(s *Segment, name string) Float64Aggregat
 		}
 		if r := s.ShapeTapeRefAt(i); r.Rec != nil {
 			if ord := th.lookup(r.Rec, fs.key); ord >= 0 {
-				doc := s.DocAt(i)
-				var f float64
-				var ok bool
-				if r.Narrow {
-					nv := s.NarrowAt(i, r, int(ord))
-					if nv.Info&infoIntNumberMask == infoIntNumberBits {
-						if n, intOK := tapeInt64(&doc.Src[0], nv.Span&0xffff, nv.Span>>16); intOK {
-							f, ok = float64(n), true
-						} else {
-							c.wide = nv.widen()
-							f, ok = (vibejson.Node{Src: &doc.Src[0], Entry: &c.wide}).Float64()
-						}
-					} else {
-						c.wide = nv.widen()
-						f, ok = (vibejson.Node{Src: &doc.Src[0], Entry: &c.wide}).Float64()
-					}
-				} else {
-					f, ok = (vibejson.Node{Src: &doc.Src[0], Entry: &doc.Entries[ord]}).Float64()
-				}
-				if ok {
+				if f, ok := c.shapeTapeFloat64(s, i, r, int(ord)); ok {
 					aggregate.Add(f)
 				}
 			}

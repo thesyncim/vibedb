@@ -1358,53 +1358,12 @@ func (p PinnedSegment) VectorOwnerLocalOrd(vecIdx uint32) (uint32, bool) {
 
 // VectorSQ8 returns zero-copy SQ8 codes and affine params for vecIdx without atomic pinning.
 func (p PinnedSegment) VectorSQ8(vecIdx uint32) (codes []uint8, minVal, scale float32, ok bool) {
-	s := p.seg
-	if s.vecInfo.QuantKind != QuantSQ8 || vecIdx >= s.vecInfo.VectorCount {
-		return nil, 0, 0, false
-	}
-	mOff := int(vecIdx) * int(sq8MetaEntrySize)
-	minVal = math.Float32frombits(binary.LittleEndian.Uint32(s.vecSQ8MetaRaw[mOff : mOff+4]))
-	scale = math.Float32frombits(binary.LittleEndian.Uint32(s.vecSQ8MetaRaw[mOff+4 : mOff+8]))
-	stride := int(s.vecInfo.StrideBytes)
-	dOff := int(vecIdx) * stride
-	dEnd := dOff + stride
-	return s.vecDataRaw[dOff:dEnd:dEnd], minVal, scale, true
+	return p.seg.vectorSQ8Pinned(vecIdx)
 }
 
 // VectorFloat32Into decodes or dequantizes vecIdx into dst without atomic pinning.
 func (p PinnedSegment) VectorFloat32Into(vecIdx uint32, dst []float32) ([]float32, bool) {
-	s := p.seg
-	if vecIdx >= s.vecInfo.VectorCount {
-		return nil, false
-	}
-	dim := int(s.vecInfo.VectorDim)
-	var out []float32
-	if cap(dst) >= dim {
-		out = dst[:dim]
-	} else {
-		out = make([]float32, dim)
-	}
-	switch s.vecInfo.QuantKind {
-	case QuantFloat32:
-		off := int(vecIdx) * int(s.vecInfo.StrideBytes)
-		raw := s.vecDataRaw[off : off+dim*4]
-		for i := 0; i < dim; i++ {
-			out[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4 : i*4+4]))
-		}
-		return out, true
-	case QuantSQ8:
-		mOff := int(vecIdx) * int(sq8MetaEntrySize)
-		min64 := float64(math.Float32frombits(binary.LittleEndian.Uint32(s.vecSQ8MetaRaw[mOff : mOff+4])))
-		scale64 := float64(math.Float32frombits(binary.LittleEndian.Uint32(s.vecSQ8MetaRaw[mOff+4 : mOff+8])))
-		dOff := int(vecIdx) * dim
-		codes := s.vecDataRaw[dOff : dOff+dim]
-		for i := 0; i < dim; i++ {
-			out[i] = float32(min64 + scale64*float64(codes[i]))
-		}
-		return out, true
-	default:
-		return nil, false
-	}
+	return p.seg.vectorFloat32IntoPinned(vecIdx, dst)
 }
 
 func segmentTermDFPair(seg *Segment, term string) (uint32, uint32) {

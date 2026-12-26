@@ -545,35 +545,7 @@ func (d *DeltaOverlay) ForEachOutWithPayload(node NodeID, mask EdgeTypeMask, asO
 		return
 	}
 	defer d.inner.Unpin()
-	uid := uint32(node)
-	allTypes := mask.IsAll()
-	filterDay := asOf != UnknownDay
-	asOfRaw := int32(asOf)
-	base := d.inner.Base()
-	hasDelta := d.inner.NodeHasDelta(uid)
-	if start, end, ok := base.OutEdgeRangeUnpinned(uid); ok && start < end {
-		raw := base.RawOutEdges(uid)
-		for i := range raw {
-			pos := start + uint64(i)
-			if hasDelta && d.inner.OutTombstoned(pos) {
-				continue
-			}
-			e := raw[i]
-			if !allTypes && !mask.Has(EdgeType(e.Type)) {
-				continue
-			}
-			if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
-				continue
-			}
-			payload, _ := base.RawOutEdgePayload(pos)
-			if !fn(fromVGraphEdge(e), payload) {
-				return
-			}
-		}
-	}
-	if hasDelta {
-		forEachGraphAddedWithPayload(d.inner.AddedOutEdges(uid), d.inner.AddedOutEdgePayloads(uid), mask, asOf, fn)
-	}
+	forEachVGraphEdgeWithPayload(d.inner.Base(), d.inner, node, mask, asOf, false, fn)
 }
 
 // ForEachInWithPayload implements View with zero allocations under a single
@@ -584,35 +556,7 @@ func (d *DeltaOverlay) ForEachInWithPayload(node NodeID, mask EdgeTypeMask, asOf
 		return
 	}
 	defer d.inner.Unpin()
-	uid := uint32(node)
-	allTypes := mask.IsAll()
-	filterDay := asOf != UnknownDay
-	asOfRaw := int32(asOf)
-	base := d.inner.Base()
-	hasDelta := d.inner.NodeHasDelta(uid)
-	if start, end, ok := base.InEdgeRangeUnpinned(uid); ok && start < end {
-		raw := base.RawInEdges(uid)
-		for i := range raw {
-			pos := start + uint64(i)
-			if hasDelta && d.inner.InTombstoned(pos) {
-				continue
-			}
-			e := raw[i]
-			if !allTypes && !mask.Has(EdgeType(e.Type)) {
-				continue
-			}
-			if filterDay && e.FromDay != vgraph.UnknownDay && e.FromDay > asOfRaw {
-				continue
-			}
-			payload, _ := base.RawInEdgePayload(pos)
-			if !fn(fromVGraphEdge(e), payload) {
-				return
-			}
-		}
-	}
-	if hasDelta {
-		forEachGraphAddedWithPayload(d.inner.AddedInEdges(uid), d.inner.AddedInEdgePayloads(uid), mask, asOf, fn)
-	}
+	forEachVGraphEdgeWithPayload(d.inner.Base(), d.inner, node, mask, asOf, true, fn)
 }
 
 // Span implements View with zero allocations.
@@ -704,17 +648,11 @@ func (d *DeltaOverlay) PPRInto(
 	if scratch == nil {
 		scratch = &PPRScratch{}
 	}
-	scratch.seedBuf = scratch.seedBuf[:0]
-	for _, s := range seeds {
-		scratch.seedBuf = append(scratch.seedBuf, uint32(s))
-	}
+	scratch.seedBuf = copyNodeIDsToUint32(scratch.seedBuf, seeds)
 	scratch.resBuf = d.inner.PPRInto(
 		scratch.seedBuf, toVGraphPPRConfig(cfg), &scratch.inner, scratch.resBuf[:0],
 	)
-	for _, sc := range scratch.resBuf {
-		dst = append(dst, PPRScore{Node: NodeID(sc.Node), Score: sc.Score})
-	}
-	return dst
+	return appendVGraphPPRScores(dst, scratch.resBuf)
 }
 
 // PushPPRInto runs O(1/(alpha*epsilon)) sparse FIFO Forward-Push PPR over base + overlay.
@@ -733,20 +671,14 @@ func (d *DeltaOverlay) PushPPRInto(
 	if scratch == nil {
 		scratch = &PushPPRScratch{}
 	}
-	scratch.seedBuf = scratch.seedBuf[:0]
-	for _, s := range seeds {
-		scratch.seedBuf = append(scratch.seedBuf, uint32(s))
-	}
+	scratch.seedBuf = copyNodeIDsToUint32(scratch.seedBuf, seeds)
 	if cfg.HubLookup != nil {
 		defer scratch.clearHubLookup()
 	}
 	scratch.resBuf = d.inner.PushPPRInto(
 		scratch.seedBuf, toVGraphPushPPRConfig(cfg, scratch), &scratch.inner, scratch.resBuf[:0],
 	)
-	for _, sc := range scratch.resBuf {
-		dst = append(dst, PPRScore{Node: NodeID(sc.Node), Score: sc.Score})
-	}
-	return dst
+	return appendVGraphPPRScores(dst, scratch.resBuf)
 }
 
 // TypedWalkInto executes a bounded multi-hop DFA traversal over base + overlay,
@@ -774,10 +706,7 @@ func (d *DeltaOverlay) TypedWalkInto(
 		scratch = &WalkScratch{}
 	}
 	populateVGraphWalkDFA(dfa, scratch)
-	scratch.seedBuf = scratch.seedBuf[:0]
-	for _, s := range seeds {
-		scratch.seedBuf = append(scratch.seedBuf, uint32(s))
-	}
+	scratch.seedBuf = copyNodeIDsToUint32(scratch.seedBuf, seeds)
 	var trunc uint32
 	var err error
 	scratch.hitBuf, trunc, err = d.inner.TypedWalkInto(
@@ -786,10 +715,7 @@ func (d *DeltaOverlay) TypedWalkInto(
 	if err != nil {
 		return out, trunc, err
 	}
-	for i := range scratch.hitBuf {
-		out = append(out, fromVGraphWalkHit(scratch.hitBuf[i]))
-	}
-	return out, trunc, nil
+	return appendVGraphWalkHits(out, scratch.hitBuf), trunc, nil
 }
 
 // SignedComponentsInto runs Davis clusterability decomposition over the induced
@@ -811,10 +737,7 @@ func (d *DeltaOverlay) SignedComponentsInto(
 	if scratch.FixedCapacity && (len(nodes) > scratch.Capacity() || cap(scratch.nodeBuf) < len(nodes)) {
 		return SignedResult{}, ErrScratchTooSmall
 	}
-	scratch.nodeBuf = scratch.nodeBuf[:0]
-	for _, id := range nodes {
-		scratch.nodeBuf = append(scratch.nodeBuf, uint32(id))
-	}
+	scratch.nodeBuf = copyNodeIDsToUint32(scratch.nodeBuf, nodes)
 	raw, err := d.inner.SignedComponentsInto(
 		scratch.nodeBuf, posEdgeMask, negEdgeMask, int32(asOf), &scratch.inner,
 	)
@@ -839,10 +762,7 @@ func (d *DeltaOverlay) TraverseTypedInto(
 	if scratch == nil {
 		scratch = &TraverseScratch{}
 	}
-	scratch.seedBuf = scratch.seedBuf[:0]
-	for _, s := range seeds {
-		scratch.seedBuf = append(scratch.seedBuf, uint32(s))
-	}
+	scratch.seedBuf = copyNodeIDsToUint32(scratch.seedBuf, seeds)
 	if !d.inner.Pin() {
 		return dst
 	}
