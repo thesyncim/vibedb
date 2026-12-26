@@ -97,35 +97,81 @@ func planSegmentedTabletRouterAnchors(leaves []SegmentedTabletRouterLeaf) (ends 
 	return ends, count, nil
 }
 
-// TabletFenceBudget bounds the anchor pages a tablet's fences can need, from
-// totals alone. It lets a writer that keeps adding leaves skip the exact
-// planner, whose cost grows with the tablet.
-type TabletFenceBudget struct {
-	leaves, bytes, longest int
-}
-
-// Add accounts for one more leaf.
-func (b *TabletFenceBudget) Add(fence []byte) {
-	b.leaves++
-	b.bytes += 1 + len(fence)
-	b.longest = max(b.longest, len(fence))
-}
-
-// Fits reports true only when every set of fences with these totals packs into
-// one tablet. False means that the exact planner has to decide.
+// TabletFencePages follows how the fences of one tablet pack into anchor pages
+// while leaves are added. It lets a writer that keeps splitting leaves skip the
+// exact planner, whose cost grows with the tablet.
 //
-// The planner closes a page when its rows or its key arena run out. Prefix
-// compression only shrinks a fence, so a page closed for bytes holds more than
-// the arena less one longest fence.
-func (b *TabletFenceBudget) Fits() bool {
-	const rootFences = segmentedTabletRouterRootTrailerAt - segmentedTabletRouterRootKeysAt
-	if b.longest > 255 || b.longest*SegmentedTabletRouterMaxPages > rootFences ||
-		b.leaves > TabletLocalIdentityLocalCount {
+// It counts only the prefix that all fences of a page share, so its pages take
+// at least the bytes of the encoded ones.
+type TabletFencePages struct {
+	pages   [SegmentedTabletRouterMaxPages]tabletFencePage
+	count   int
+	longest int
+	fits    bool
+}
+
+type tabletFencePage struct {
+	first               []byte
+	rows, bytes, common int
+}
+
+// add accounts for one more fence and reports whether the page holds it.
+func (p *tabletFencePage) add(fence []byte, mostRows int) bool {
+	shared := min(p.common, vjwCommonPrefix(p.first, fence))
+	rows, bytes := p.rows+1, p.bytes+1+len(fence)
+	if rows > mostRows || bytes-rows*shared > segmentedTabletRouterAnchorKeyCapacity-shared {
 		return false
 	}
-	perPage := segmentedTabletRouterAnchorKeyCapacity - 1 - b.longest
-	return b.leaves/SegmentedTabletRouterRowsPerPage+b.bytes/perPage+1 <=
-		SegmentedTabletRouterMaxPages
+	p.rows, p.bytes, p.common = rows, bytes, shared
+	return true
+}
+
+// Plan packs the leaves, which are in key order. It spreads them over all pages
+// when they fit that way, so that each page has room for more.
+func (t *TabletFencePages) Plan(leaves []SegmentedTabletRouterLeaf) {
+	even := len(leaves)/SegmentedTabletRouterMaxPages + 1
+	if t.plan(leaves, min(even, SegmentedTabletRouterRowsPerPage)); !t.fits {
+		t.plan(leaves, SegmentedTabletRouterRowsPerPage)
+	}
+}
+
+func (t *TabletFencePages) plan(leaves []SegmentedTabletRouterLeaf, mostRows int) {
+	*t = TabletFencePages{}
+	for i := range leaves {
+		fence := leaves[i].Fence
+		t.longest = max(t.longest, len(fence))
+		if t.count != 0 && t.pages[t.count-1].add(fence, mostRows) {
+			continue
+		}
+		if t.count == len(t.pages) {
+			return
+		}
+		t.pages[t.count] = tabletFencePage{
+			first: bytes.Clone(fence), rows: 1, bytes: 1 + len(fence), common: len(fence),
+		}
+		t.count++
+	}
+	t.fits = t.count != 0 && len(leaves) <= TabletLocalIdentityLocalCount
+}
+
+// Add accounts for a new fence between those of the tablet.
+func (t *TabletFencePages) Add(fence []byte) {
+	if !t.fits {
+		return
+	}
+	at := t.count - 1
+	for at > 0 && bytes.Compare(fence, t.pages[at].first) < 0 {
+		at--
+	}
+	t.longest = max(t.longest, len(fence))
+	t.fits = t.pages[at].add(fence, SegmentedTabletRouterRowsPerPage)
+}
+
+// Fits reports true only when the exact planner accepts the tablet's fences.
+// False means that Plan has to run again, or that the tablet is full.
+func (t *TabletFencePages) Fits() bool {
+	const rootFences = segmentedTabletRouterRootTrailerAt - segmentedTabletRouterRootKeysAt
+	return t.fits && t.longest <= 255 && t.longest*SegmentedTabletRouterMaxPages <= rootFences
 }
 
 // TabletFitsCuts reports whether a tablet has room for its leaves after some of

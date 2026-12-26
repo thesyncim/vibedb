@@ -37,18 +37,14 @@ func (c *Table) stagePrimaryBatchForJournalLocked(
 				return staged, err
 			}
 		} else if c.primaryTailSplit == nil && !conditional {
-			// A decline that advanced the root drained the overlay and the
-			// journal, so the cheap lanes get one more look at the new root.
-			for range 2 {
-				before := c.state.Load()
+			if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
+				return staged, err
+			}
+			if retry, err := c.splitFullLeavesLocked(batch); err != nil {
+				return stagedPrimaryBatch{}, err
+			} else if retry {
 				if staged, handled, err := c.stagePrimaryBatchOrdinaryOverlayLocked(batch); handled {
 					return staged, err
-				}
-				if staged, handled, err := c.stageMultiBucketRAMSplitLocked(batch); handled {
-					return staged, err
-				}
-				if c.state.Load() == before {
-					break
 				}
 			}
 		}

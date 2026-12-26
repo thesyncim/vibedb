@@ -1088,8 +1088,8 @@ func encodeSmallestCompactPrimaryStripe(
 	return encodeCompactPrimaryStripePayload(dst[:extent], header, payload)
 }
 
-// CloneCompactPrimaryStripeGeneration copies an unchanged compact leaf into a
-// newer COW generation and reseals it. It is valid only when row content and
+// CloneCompactPrimaryStripeGeneration copies an unchanged compact leaf into
+// another COW generation and reseals it. It is valid only when row content and
 // posting slots are unchanged.
 func CloneCompactPrimaryStripeGeneration(
 	dst, src []byte,
@@ -1098,7 +1098,7 @@ func CloneCompactPrimaryStripeGeneration(
 	header, _, err := OpenPage(src)
 	if err != nil || header.Kind != PagePrimaryLeaf ||
 		PrimaryLeafClass(src) != CommonPrimaryLeafCompact ||
-		generation <= header.Generation || generation >= uint64(1)<<48 ||
+		generation == 0 || generation == header.Generation || generation >= uint64(1)<<48 ||
 		len(dst) < len(src) || commonPrimaryLeafOverlaps(dst, src) {
 		return nil, fmt.Errorf("%w: compact generation clone", ErrInvalidWrite)
 	}

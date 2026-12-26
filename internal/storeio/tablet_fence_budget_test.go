@@ -8,44 +8,88 @@ import (
 	"testing"
 )
 
-// Fits may only accept a tablet that the exact planner accepts too.
-func TestTabletFenceBudgetNeverOverpromises(t *testing.T) {
+// Fits may only accept a tablet that the exact planner accepts too, both after
+// Plan and after fences are added to it one by one.
+func TestTabletFencePagesNeverOverpromise(t *testing.T) {
 	rng := rand.New(rand.NewPCG(7, 11))
 	accepted, refused := 0, 0
-	for range 400 {
+	for round := range 400 {
 		count := 1 + rng.IntN(TabletLocalIdentityLocalCount)
-		longest := 2 + rng.IntN(40)
+		longest, shared := 2+rng.IntN(40), rng.IntN(12)
 		if rng.IntN(4) == 0 {
-			longest = 100 + rng.IntN(150)
+			longest = 100 + rng.IntN(150-shared)
 		}
 		fences := make([][]byte, count)
 		for i := range fences {
-			fences[i] = make([]byte, 2+rng.IntN(longest))
-			for b := range fences[i] {
-				fences[i][b] = byte(rng.Uint32())
+			fences[i] = make([]byte, shared+2+rng.IntN(longest))
+			for b := range fences[i][shared:] {
+				fences[i][shared+b] = byte(rng.Uint32())
+			}
+			if round%2 == 0 && rng.IntN(count) < 3 {
+				fences[i][rng.IntN(shared+1)]++
 			}
 		}
 		slices.SortFunc(fences, bytes.Compare)
 		fences = slices.CompactFunc(fences, bytes.Equal)
 		fences[0] = nil
-		var budget TabletFenceBudget
 		leaves := make([]SegmentedTabletRouterLeaf, len(fences))
 		for i := range leaves {
 			leaves[i] = SegmentedTabletRouterLeaf{LocalID: uint16(i), Fence: fences[i]}
-			budget.Add(fences[i])
+		}
+		var start []SegmentedTabletRouterLeaf
+		var added [][]byte
+		for i := range leaves {
+			if i == 0 || rng.IntN(3) != 0 {
+				start = append(start, leaves[i])
+			} else {
+				added = append(added, leaves[i].Fence)
+			}
+		}
+		rng.Shuffle(len(added), func(i, j int) { added[i], added[j] = added[j], added[i] })
+		var pages TabletFencePages
+		pages.Plan(start)
+		for _, fence := range added {
+			pages.Add(fence)
 		}
 		_, _, err := PlanSegmentedTabletRouterAnchors(leaves)
-		if budget.Fits() {
+		if pages.Fits() {
 			accepted++
 			if err != nil {
-				t.Fatalf("budget accepted %d leaves with fences up to %d bytes: %v", len(leaves), longest, err)
+				t.Fatalf("pages accepted %d leaves with fences up to %d bytes: %v", len(leaves), longest, err)
 			}
 		} else if err != nil {
 			refused++
 		}
 	}
-	if accepted == 0 || refused == 0 {
+	if accepted < 20 || refused < 20 {
 		t.Fatalf("accepted %d, refused %d: the sample misses one side", accepted, refused)
+	}
+	// An integer key: planning again must stay rare while a tablet that is
+	// filled to half takes many more leaves.
+	leaves := make([]SegmentedTabletRouterLeaf, TabletLocalIdentityLocalCount/2)
+	key := func(i int) []byte { return binary.BigEndian.AppendUint64([]byte{1}, uint64(i)*200009*256) }
+	for i := 1; i < len(leaves); i++ {
+		leaves[i] = SegmentedTabletRouterLeaf{LocalID: uint16(i), Fence: key(2 * i)}
+	}
+	var pages TabletFencePages
+	pages.Plan(leaves)
+	replans := 0
+	for i, at := range rng.Perm(len(leaves))[:1400] {
+		fence := key(2*at + 1)
+		n, _ := slices.BinarySearchFunc(leaves, fence, func(l SegmentedTabletRouterLeaf, f []byte) int {
+			return bytes.Compare(l.Fence, f)
+		})
+		leaves = slices.Insert(leaves, n, SegmentedTabletRouterLeaf{Fence: fence})
+		if pages.Add(fence); pages.Fits() {
+			continue
+		}
+		replans++
+		if pages.Plan(leaves); !pages.Fits() {
+			t.Fatalf("no room left after %d leaves", i)
+		}
+	}
+	if replans > 40 {
+		t.Fatalf("planned again %d times", replans)
 	}
 }
 

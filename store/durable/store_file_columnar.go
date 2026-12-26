@@ -1694,7 +1694,7 @@ func (c *Table) putColumnarTabletLocked(
 	plan := columnarStage{layout: layout, current: current, leaves: newLeaves, retired: retiredLeaves, images: stagedImages}
 	return c.commitPrimaryStructuralWithCountDelta(
 		state, path, structuralSplit, totalInserted, w.page[:],
-		&plan, plan.stage,
+		&plan, nil, plan.stage,
 	)
 }
 
@@ -2548,7 +2548,7 @@ func (c *Table) deleteColumnarTabletLocked(
 	plan := columnarStage{layout: layout, current: current, leaves: newLeaves, retired: retiredLeaves, images: stagedImages}
 	err = c.commitPrimaryStructuralWithCountDelta(
 		state, path, structuralEmptyReclaim, -int64(totalDeleted), w.page[:],
-		&plan, plan.stage,
+		&plan, nil, plan.stage,
 	)
 	if err != nil {
 		return 0, err

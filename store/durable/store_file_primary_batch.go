@@ -147,7 +147,6 @@ type stagedPrimaryBatch struct {
 	preparedOverlay primaryUnifiedOverlayBatchPrepared
 	overlayCount    uint64
 	tailSplit       *primaryTailSplitStage
-	ramSplit        *multiBucketRAMSplitStage
 	syncOverlay     bool
 	held            heldWrite
 	columnarCut     bool
@@ -329,7 +328,7 @@ func (c *Table) applyPrimaryBatch(batch *WriteBatch) (published bool, ticket uin
 	if !staged.live {
 		return false, 0, c.settleUnheldLocked()
 	}
-	if staged.syncOverlay && staged.preparedOverlay.live && staged.tailSplit == nil && staged.ramSplit == nil {
+	if staged.syncOverlay && staged.preparedOverlay.live && staged.tailSplit == nil {
 		staged.held.cut, _ = c.heldCut(staged.state, staged.generation, staged.overlayCount)
 	}
 	// Point of no return for the sync lane: every fallible prepare has

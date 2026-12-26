@@ -81,14 +81,76 @@ func (c *Table) foldPartLocked() error {
 	if err := c.materializePrimaryCutLocked(generation); err != nil {
 		return err
 	}
-	deferred := c.deferTopologyRecycle
-	c.deferTopologyRecycle = true
-	err := c.flushPublishedPhysicalLocked()
-	c.deferTopologyRecycle = deferred
+	err := c.flushPartLocked()
 	if err == nil && foldPartHook != nil {
 		foldPartHook()
 	}
 	return err
+}
+
+// leaveLastPartGenerationLocked makes the visible rows newer than the root of the
+// last part, because the last commit takes their generation.
+func (c *Table) leaveLastPartGenerationLocked() error {
+	overlay := c.overlay()
+	if overlay == nil || !overlay.partial.Load() {
+		return nil
+	}
+	view, ok := c.writerLogicalView()
+	base := c.primaryCheckpointBaseState()
+	if !ok || view.state == nil || base == nil {
+		return storeio.ErrGenerationOrder
+	}
+	if view.generation > base.root.Generation {
+		return nil
+	}
+	if err := c.advanceLogicalCutLocked(view, base.root.Generation+1); err != nil {
+		return err
+	}
+	c.journal.EndWindow()
+	return nil
+}
+
+// flushPartLocked writes the commits of a part to the file. The journal keeps
+// its rows.
+func (c *Table) flushPartLocked() error {
+	deferred := c.deferTopologyRecycle
+	c.deferTopologyRecycle = true
+	err := c.flushPublishedPhysicalLocked()
+	c.deferTopologyRecycle = deferred
+	return err
+}
+
+// structuralPart makes a structural commit one part of a checkpoint. The commit
+// moves leaves from memory to the file, so the routes in memory stay and only
+// the places of its leaves change.
+type structuralPart struct {
+	visible    storeio.StateRoot // what readers see before and after
+	storedRows uint64            // the rows in the leaves under the new root
+	leaves     []structuralPartLeaf
+}
+
+type structuralPartLeaf struct {
+	route  storeio.ResidentPrimaryRoute
+	stored storeio.PageRef
+}
+
+// publishStructuralPart installs the state of a structural part. The caller
+// holds the snapshot gate and the reader fence.
+func (c *Table) publishStructuralPart(state *fileStoreState, part *structuralPart, cut uint64) {
+	c.pageValidator.update(state)
+	router := c.primaryRouter.Load()
+	for i := range part.leaves {
+		leaf := &part.leaves[i]
+		memory := leaf.route.Ref
+		router.UpdateLeaf(leaf.route, leaf.stored, part.visible.Generation)
+		c.retirePrimaryVolatileRefLocked(memory)
+	}
+	c.pageValidator.advanceGeneration(part.visible.Generation)
+	c.installFileState(state)
+	c.writerCut.Store(cut)
+	c.logicalCut.Store(cut)
+	c.primaryCheckpointBase = state
+	c.overlay().partial.Store(true)
 }
 
 // advanceLogicalCutLocked shows the same rows at a later generation.
@@ -115,6 +177,7 @@ func (c *Table) publishFoldPart(state *fileStoreState, visible uint64) {
 	c.primaryRouter.Load().AdvanceGeneration(visible)
 	c.installFileState(state)
 	overlay := c.overlay()
+	overlay.partial.Store(true)
 	for i := range c.primaryPendingParents {
 		overlay.markBucketFolded(c.primaryPendingParents[i].leafRoute.Bucket, visible)
 	}

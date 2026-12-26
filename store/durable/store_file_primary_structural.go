@@ -856,7 +856,15 @@ func (c *Table) commitPrimaryStructural(
 	kind primaryStructuralKind,
 	stage structuralLeafStager,
 ) error {
-	return c.commitPrimaryStructuralWithCountDelta(state, path, kind, 0, nil, nil, stage)
+	return c.commitPrimaryStructuralWithCountDelta(state, path, kind, 0, nil, nil, nil, stage)
+}
+
+// commitPrimaryStructuralPart runs the same transaction as one part of a
+// checkpoint. base is the last checkpoint state.
+func (c *Table) commitPrimaryStructuralPart(
+	base *fileStoreState, path *filePrimaryMutationPath, part *structuralPart, stage structuralLeafStager,
+) error {
+	return c.commitPrimaryStructuralWithCountDelta(base, path, structuralSplit, 0, nil, nil, part, stage)
 }
 
 // A synced journal publishes the new root and router under one snapshot
@@ -890,6 +898,7 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	docCountDelta int64,
 	routerScratch []byte,
 	edits *columnarStage,
+	part *structuralPart,
 	stage structuralLeafStager,
 ) (err error) {
 	silent := c.deviceSilentStructuralLane()
@@ -914,8 +923,7 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	// Memory-only leaves extend the visible file end past the last byte written.
 	// Allocating from the visible end would publish a root whose file end names
 	// space no write ever reaches, and that root is rejected at the next open.
-	if c.absorbOverlayStructuralPendingParent ||
-		(c.overlay() != nil && c.overlay().ramSplitActive.Load()) {
+	if c.absorbOverlayStructuralPendingParent {
 		if base := c.primaryCheckpointBaseState(); base != nil {
 			txBase = base
 			txFileEnd = base.fileEnd
@@ -1007,7 +1015,7 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 			}
 		}
 	}
-	if !isLocalized && !reuse && !rotate {
+	if !isLocalized && !reuse && !rotate && part == nil {
 		tablets := []storeio.ResidentPrimaryTabletReplacement{{
 			TabletID: tabletID,
 			Leaves:   finalLeaves,
@@ -1384,9 +1392,11 @@ stageStructuralExactAndState:
 	// re-encoded (captured in encodeStructuralLeaf) and the buckets it removed,
 	// and stage them as durable pages in this same transaction so the postings
 	// and the rearranged tablet publish in one atomic generation.
-	preparedExact, prepareExactErr := c.prepareStructuralExactLocked(generation)
-	if prepareExactErr != nil {
-		return prepareExactErr
+	var preparedExact primaryExactPrepared
+	if part == nil {
+		if preparedExact, err = c.prepareStructuralExactLocked(generation); err != nil {
+			return err
+		}
 	}
 	var exactRoot storeio.PageRef
 	if preparedExact.active {
@@ -1428,6 +1438,15 @@ stageStructuralExactAndState:
 	nextInline := *freeLog.inline
 	if preparedExact.active {
 		value.root.ExactIndexRoot = exactRoot
+	}
+	partCut := uint64(0)
+	if part != nil {
+		value.root.DocumentCount = part.storedRows
+		value.root.Options |= storeio.StateOptionPartialFold
+		var ok bool
+		if partCut, ok = packFileLogicalCut(part.visible.Generation, 0); !ok || generation > part.visible.Generation {
+			return storeio.ErrGenerationOrder
+		}
 	}
 	if err := c.reserveFileRetirements(); err != nil {
 		return fmt.Errorf(
@@ -1492,27 +1511,35 @@ stageStructuralExactAndState:
 		c.absorbOverlayOnStructural = false
 	}
 	var nextState *fileStoreState
-	if edits != nil && c.synchronous() && c.checkpointGroup.Load() == nil {
+	if part != nil {
+		root := value.root
+		root.DocumentCount = part.visible.DocumentCount
+		nextState = c.nextFileState(root, value.fileEnd, value.freeHead)
+	} else if edits != nil && c.synchronous() && c.checkpointGroup.Load() == nil {
 		c.visibilityMu.Lock()
 		nextState = c.columnarStateLocked(value, retiring)
 		c.visibilityMu.Unlock()
 	} else {
 		nextState = c.nextFileState(value.root, value.fileEnd, value.freeHead)
 	}
-	c.pageValidator.update(nextState)
-	if reuse || rotate {
-		updates.Publish()
-	}
-	if nextRouter != nil {
-		if stable && c.syncJournalLane() {
-			nextRouter.RotateTabletRouter(c.primaryRouter.Load(), tabletID)
+	if part != nil {
+		c.publishStructuralPart(nextState, part, partCut)
+	} else {
+		c.pageValidator.update(nextState)
+		if reuse || rotate {
+			updates.Publish()
 		}
-		c.primaryRouter.Store(nextRouter)
+		if nextRouter != nil {
+			if stable && c.syncJournalLane() {
+				nextRouter.RotateTabletRouter(c.primaryRouter.Load(), tabletID)
+			}
+			c.primaryRouter.Store(nextRouter)
+		}
+		if kind != structuralIngest && edits == nil && docCountDelta == 0 {
+			c.declareSameRows(generation)
+		}
+		c.publishFileState(nextState)
 	}
-	if kind != structuralIngest && edits == nil && docCountDelta == 0 {
-		c.declareSameRows(generation)
-	}
-	c.publishFileState(nextState)
 	if retiring {
 		c.cache.MarkUnreachable(c.retireRefScratch)
 		c.extractNeverDurableRetirements(absorbedStart)
@@ -1550,6 +1577,9 @@ stageStructuralExactAndState:
 		c.primaryTabletRoutingRebuilds.Add(1)
 	}
 	c.recordStructuralLatency(kind, start)
+	if part != nil {
+		return nil // The caller flushes.
+	}
 
 	// A deferred-canonical structural transaction is a checkpoint, not a volatile
 	// edit. Ordinary deferred-canonical mutations copy-on-write into memory-only
@@ -1571,7 +1601,7 @@ stageStructuralExactAndState:
 	// mutation durable but does not by itself advance the recovered root. Structural
 	// transactions are amortized rare (one per full/empty leaf), so this device
 	// flush is not on the steady-state mutation path.
-	if silent || c.ramSplitFlushing {
+	if silent || c.runsFlushing {
 		// The structural generation is published but not durable. Record it as
 		// the checkpoint base, exactly as a device-silent materialize does, so
 		// the next materialize derives from this cut (its FileEnd, its root and

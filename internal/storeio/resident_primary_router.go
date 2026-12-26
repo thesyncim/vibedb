@@ -581,13 +581,14 @@ type ResidentPrimaryLeafSplit struct {
 
 // SplitLeaves applies several splits as one generation. Each edit copies only
 // its own path, so the cost follows the number of splits and not the number of
-// leaves in the tablets they touch. RightFence must stay immutable.
+// leaves in the tablets they touch. RightFence must stay immutable. generation
+// is that of the new leaves. When r is ahead of it, the caller advances the
+// result before it publishes it.
 func (r *ResidentPrimaryRouter) SplitLeaves(
 	splits []ResidentPrimaryLeafSplit, generation uint64,
 ) (*ResidentPrimaryRouter, error) {
 	started := time.Now()
-	if r == nil || len(splits) == 0 ||
-		generation <= r.Generation() || generation >= uint64(1)<<48 {
+	if r == nil || len(splits) == 0 || generation >= uint64(1)<<48 {
 		return nil, fmt.Errorf("%w: resident split identity", ErrInvalidWrite)
 	}
 	next := r
