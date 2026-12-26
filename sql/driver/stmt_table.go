@@ -1,8 +1,11 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"runtime"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/store"
@@ -85,6 +88,7 @@ type txTableAccess struct {
 	colReader  columnarSnapshotReader
 	eval       tableaccess.PushEval
 	pointBatch tableaccess.RowBatch
+	shares     []rowShare
 }
 
 // txTableMarkView exposes a table's staged writes as of a savepointTableMark
@@ -275,6 +279,9 @@ func (s *txTable) accessFor(t *tx) *txTableAccess {
 }
 
 func (w *txTableAccess) Get(ctx context.Context, keys [][]byte, dst *tableaccess.RowBatch, found []bool) error {
+	if took, err := w.getSplit(ctx, keys, dst, found); took {
+		return err
+	}
 	for i, key := range keys {
 		if i&255 == 0 {
 			if err := contextCheckpoint(ctx); err != nil {
@@ -401,6 +408,84 @@ func (w *txTableAccess) Exists(ctx context.Context, keys [][]byte, found []bool)
 	return nil
 }
 
+// rowShare is what one goroutine of getSplit reads.
+type rowShare struct {
+	reader durable.SortedReader
+	docs   []byte
+	ends   []int
+	err    error
+}
+
+const (
+	// getSortedRows is the least number of rows worth a cursor.
+	getSortedRows = 8
+	// getSplitRows is the least number of rows worth a goroutine.
+	getSplitRows  = 64
+	maxGetWorkers = 16
+)
+
+// getSplit is Get for ascending keys of rows that the transaction hasn't
+// written, on several processors when there are enough of them. took is false
+// when the batch is too small for that or a row isn't simply in the snapshot.
+func (w *txTableAccess) getSplit(ctx context.Context, keys [][]byte, dst *tableaccess.RowBatch, found []bool) (took bool, _ error) {
+	s := w.state
+	if len(keys) < getSortedRows || s.pointBacked || s.copySlab != nil || s.truncated || s.livePointCut ||
+		s.snapshot == nil || s.readCut != nil || s.incarnation.isColumnar() {
+		return false, nil
+	}
+	written := s.writes.count() != 0
+	for i, key := range keys {
+		if i != 0 && bytes.Compare(keys[i-1], key) >= 0 {
+			return false, nil
+		}
+		if written {
+			if _, ok := s.writes.get(byteview.String(key)); ok {
+				return false, nil
+			}
+		}
+	}
+	workers := max(1, min(len(keys)/getSplitRows, runtime.GOMAXPROCS(0), maxGetWorkers))
+	if err := contextCheckpoint(ctx); err != nil {
+		return true, err
+	}
+	for len(w.shares) < workers {
+		w.shares = append(w.shares, rowShare{})
+	}
+	read := func(i int) {
+		share := &w.shares[i]
+		share.docs, share.ends, share.err = share.docs[:0], share.ends[:0], nil
+		share.reader.Reset(s.snapshot)
+		defer share.reader.Reset(nil)
+		for k := len(keys) * i / workers; k < len(keys)*(i+1)/workers; k++ {
+			if share.docs, found[k], share.err = share.reader.AppendDocument(share.docs, keys[k]); share.err != nil {
+				return
+			}
+			share.ends = append(share.ends, len(share.docs))
+		}
+	}
+	var wait sync.WaitGroup
+	for i := 1; i < workers; i++ {
+		wait.Go(func() { read(i) })
+	}
+	read(0)
+	wait.Wait()
+	for i := range workers {
+		share, first, start := &w.shares[i], len(keys)*i/workers, 0
+		for k, end := range share.ends {
+			key := keys[first+k]
+			w.t.trackSerializablePointRead(s, byteview.String(key))
+			if found[first+k] {
+				dst.Append(key, share.docs[start:end])
+			}
+			start = end
+		}
+		if share.err != nil {
+			return true, share.err
+		}
+	}
+	return true, nil
+}
+
 // Apply stages the changes. It checks the whole batch first, so a batch that
 // fails changes nothing.
 func (w *txTableAccess) Apply(ctx context.Context, c *tableaccess.Changes) (int, error) {
@@ -464,11 +549,20 @@ func (w *txTableAccess) release() {
 	clear(w.staged)
 	w.staged = w.staged[:0]
 	w.claims.Release(maxRetainedAccessBytes)
+	if cap(w.raw) > maxRetainedAccessBytes {
+		w.raw = nil
+	}
+}
+
+// trim drops large buffers after a statement.
+func (w *txTableAccess) trim() {
 	if 48*cap(w.staged) > maxRetainedAccessBytes {
 		w.staged = nil
 	}
-	if cap(w.raw) > maxRetainedAccessBytes {
-		w.raw = nil
+	for i := range w.shares {
+		if cap(w.shares[i].docs) > maxRetainedAccessBytes {
+			w.shares[i].docs = nil
+		}
 	}
 }
 

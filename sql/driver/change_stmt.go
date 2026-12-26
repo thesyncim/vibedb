@@ -128,6 +128,7 @@ func (t *tx) changeRows(ctx context.Context, m *txStatement, args []any, returni
 	}
 
 	access := state.accessFor(t)
+	defer access.trim()
 	rows := dml.Rows{Reader: access, Keys: keys, Gone: ErrTransactionConflict}
 	if statement.Kind() == query.DMLUpdate {
 		w.update.Select(rows)

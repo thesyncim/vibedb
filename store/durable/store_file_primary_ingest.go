@@ -163,6 +163,7 @@ type ingestWorkspace struct {
 
 	// head is the next unconsumed source row, borrowed from the source.
 	headKey, headValue []byte
+	headUnchecked      bool // headValue is still as the source gave it
 	headRemove, headOK bool
 	// lastKey is the previous source key, for the order check.
 	lastKey []byte
@@ -776,8 +777,27 @@ func (c *Table) ingestTyped(src *CopyTypedIngestSource) (stats IngestStats, err 
 	return ws.stats, nil
 }
 
-// ingestAdvance reads the next source row into head, validating and
-// canonicalizing it.
+// ingestCheckHead validates and canonicalizes the head's document. Rows read
+// ahead for a merge are checked by the goroutine that merges them instead.
+func (c *Table) ingestCheckHead(ws *ingestWorkspace) error {
+	if !ws.headUnchecked {
+		return nil
+	}
+	if err := c.validatePrimarySchema(ws.headValue); err != nil {
+		return err
+	}
+	value, err := c.canonicalPrimaryMutationValue(ws.headValue)
+	if err != nil {
+		return err
+	}
+	if len(value) > c.options.MaxDocumentBytes {
+		return ErrDocumentTooLarge
+	}
+	ws.headValue, ws.headUnchecked = value, false
+	return nil
+}
+
+// ingestAdvance reads the next source row into head.
 func (c *Table) ingestAdvance(ws *ingestWorkspace, count bool) error {
 	if ws.ahead.active {
 		ws.aheadRow()
@@ -806,23 +826,17 @@ func (c *Table) ingestAdvance(ws *ingestWorkspace, count bool) error {
 		ws.lastKey = append(ws.lastKey[:0], key...)
 		ws.stats.Rows++
 	}
+	unchecked := false
 	if !remove {
 		if len(value) == 0 || len(value) > c.options.MaxDocumentBytes {
 			return ErrDocumentTooLarge
 		}
 		if !c.options.OpaqueValues && !ws.canonical {
-			if err := c.validatePrimarySchema(value); err != nil {
-				return err
-			}
-			if value, err = c.canonicalPrimaryMutationValue(value); err != nil {
-				return err
-			}
-			if len(value) > c.options.MaxDocumentBytes {
-				return ErrDocumentTooLarge
-			}
+			unchecked = true
 		}
 	}
 	ws.headKey, ws.headValue, ws.headRemove, ws.headOK = key, value, remove, true
+	ws.headUnchecked = unchecked
 	if ws.hasBulkShape {
 		if fs, ok := ws.src.(interface{ BulkRowHoleLens() []uint16 }); ok {
 			ws.bulkHeadLens = fs.BulkRowHoleLens()
@@ -1187,6 +1201,9 @@ func (c *Table) ingestAppendRange(ws *ingestWorkspace, upper []byte) (bool, erro
 // ingestAppendHead appends the head row to the window, staging its overflow
 // chain when it does not fit inline.
 func (c *Table) ingestAppendHead(ws *ingestWorkspace) error {
+	if err := c.ingestCheckHead(ws); err != nil {
+		return err
+	}
 	if c.primaryOverflowValueIsInline(len(ws.headValue)) {
 		if ws.hasBulkShape {
 			if len(ws.bulkHeadLens) == ws.bulkHoles {

@@ -2,8 +2,10 @@ package durable
 
 import (
 	"runtime"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibejson"
 )
 
 // ingestAheadMaxBytes bounds the rows read ahead for one round of leaves.
@@ -22,6 +24,7 @@ type ingestAhead struct {
 	// The source row that follows the last one read ahead.
 	nextKey, nextValue []byte
 	nextRemove, nextOK bool
+	unchecked          bool // the rows are as the source gave them
 
 	leaves []ingestAheadLeaf
 	leaf   int // the next of leaves to place
@@ -98,11 +101,13 @@ func (ws *ingestWorkspace) aheadRow() {
 	a := &ws.ahead
 	if a.at == len(a.rows) {
 		ws.headKey, ws.headValue, ws.headRemove, ws.headOK = a.nextKey, a.nextValue, a.nextRemove, a.nextOK
+		ws.headUnchecked = a.unchecked && !a.nextRemove
 		a.active = false
 		return
 	}
 	ws.headKey, ws.headValue = a.key(a.at), a.value(a.at)
 	ws.headRemove, ws.headOK = a.rows[a.at].remove, true
+	ws.headUnchecked = a.unchecked && !ws.headRemove
 	a.at++
 }
 
@@ -155,7 +160,7 @@ func (c *Table) ingestReadAhead(
 		return nil
 	}
 	a.nextKey, a.nextValue, a.nextRemove, a.nextOK = ws.headKey, ws.headValue, ws.headRemove, ws.headOK
-	a.active = true
+	a.active, a.unchecked = true, !c.options.OpaqueValues && !ws.canonical
 	ws.aheadRow()
 
 	if ws.crew == nil && len(a.leaves) > 1 && workers > 1 {
@@ -167,19 +172,58 @@ func (c *Table) ingestReadAhead(
 	if ws.crew == nil || len(a.leaves) == 1 {
 		lane := primaryFoldLane{
 			page: c.primaryLeafScratch, builder: c.primaryUnifiedBuilder,
-			changes: ws.changes[:0],
+			changes: ws.changes[:0], index: c.schemaIndexScratch[:0], documents: c.primaryUnifiedCanonical[:0],
 		}
 		for i := range a.leaves {
 			c.ingestMergeColumns(ws, &lane, &a.leaves[i])
 		}
 		clear(lane.changes)
 		ws.changes = lane.changes[:0]
+		c.schemaIndexScratch, c.primaryUnifiedCanonical = lane.index, lane.documents[:0]
 		return nil
 	}
 	ws.crew.each(len(a.leaves), func(lane *primaryFoldLane, i int) {
 		c.ingestMergeColumns(ws, lane, &a.leaves[i])
 	})
 	return nil
+}
+
+// ingestCheckAhead is ingestCheckHead for a goroutine that merges a leaf. ok is
+// false when the document is for the writer to check, which also reports what
+// is wrong with it. The document it returns is valid until the lane's next
+// leaf.
+func (c *Table) ingestCheckAhead(lane *primaryFoldLane, value []byte) (canonical []byte, ok bool) {
+	if value[0] != '{' {
+		return nil, false
+	}
+	if schema := c.options.Table.Schema; schema != nil {
+		if cap(lane.index) < len(value)+2 {
+			lane.index = make([]vibejson.IndexEntry, 0, 2*len(value)+64)
+		}
+		index, err := vibejson.BuildIndexOptions(value, lane.index[:0], c.options.Table.IndexOptions)
+		if err != nil || schema.ValidateIndex(index) != nil {
+			return nil, false
+		}
+	}
+	depth := c.options.Table.IndexOptions.MaxDepth
+	if depth <= 0 || depth > asciiCanonMaxDepth {
+		depth = asciiCanonMaxDepth
+	}
+	start := len(lane.documents)
+	lane.documents = slices.Grow(lane.documents, len(value))
+	out, canon, ok := tryCanonicalizeASCIIObject(lane.documents[start:start:cap(lane.documents)], value, depth)
+	if !ok {
+		return nil, false
+	}
+	if canon {
+		return value, true
+	}
+	if len(out) > c.options.MaxDocumentBytes || !c.primaryOverflowValueIsInline(len(out)) ||
+		len(out) > cap(lane.documents)-start {
+		return nil, false
+	}
+	lane.documents = lane.documents[:start+len(out)]
+	return out, true
 }
 
 // ingestMergeColumns merges l's rows into its leaf's stored columns, so rows
@@ -200,7 +244,7 @@ func (c *Table) ingestMergeColumns(ws *ingestWorkspace, lane *primaryFoldLane, l
 		return
 	}
 	a := &ws.ahead
-	lane.changes = lane.changes[:0]
+	lane.changes, lane.documents = lane.changes[:0], lane.documents[:0]
 	for row := l.from; row < l.to; row++ {
 		key, remove := a.key(row), a.rows[row].remove
 		rank, found := stripe.FindKey(key)
@@ -209,7 +253,13 @@ func (c *Table) ingestMergeColumns(ws *ingestWorkspace, lane *primaryFoldLane, l
 		}
 		change := storeio.CompactPrimaryChange{Key: key, Remove: remove}
 		if !remove {
-			change.Value.Inline = a.value(row)
+			value := a.value(row)
+			if a.unchecked {
+				if value, ok = c.ingestCheckAhead(lane, value); !ok {
+					return
+				}
+			}
+			change.Value.Inline = value
 		}
 		lane.changes = append(lane.changes, change)
 		if !found {

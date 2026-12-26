@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibejson"
 )
 
 // primaryFoldLeavesPerWorker is how many leaves a crew encodes per worker
@@ -24,6 +25,8 @@ type primaryFoldLane struct {
 	builder      *storeio.UnifiedPrimaryLeafBuilder
 	changes      []storeio.CompactPrimaryChange
 	replacements []storeio.CommonPrimaryUnifiedReplacement
+	index        []vibejson.IndexEntry
+	documents    []byte // the canonical forms of the rows of one leaf
 }
 
 // primaryFoldedLeaf is a leaf's checkpoint image.

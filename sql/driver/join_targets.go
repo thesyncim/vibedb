@@ -24,6 +24,7 @@ type joinTargets struct {
 	seen   map[string]struct{}
 	set    [][]byte // what row returned last
 	block  []byte   // holds keys
+	cell   []byte   // a key column's JSON
 }
 
 // end drops the statement's rows.
@@ -38,7 +39,7 @@ func (j *joinTargets) read(ctx context.Context, cursor *query.Cursor, table *tab
 			return joinedTargetKey(table, cur, 0, maxKeyBytes)
 		}
 		start := len(j.block)
-		block, err := appendJoinedKey(j.block, table, cur, width, maxKeyBytes)
+		block, err := appendJoinedKey(j.block, &j.cell, table, cur, width, maxKeyBytes)
 		if err != nil {
 			return "", err
 		}
@@ -149,6 +150,11 @@ func (j *joinTargets) match(i int) int {
 		return i
 	}
 	return int(j.order[i])
+}
+
+// share returns j for another goroutine to call row on.
+func (j *joinTargets) share() *joinTargets {
+	return &joinTargets{order: j.order, arena: j.arena, ends: j.ends, width: j.width, set: make([][]byte, j.width)}
 }
 
 // row returns the SET values of the i-th row in key order, until its next

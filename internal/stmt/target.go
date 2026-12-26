@@ -11,6 +11,9 @@ import (
 const (
 	firstTargetRows = 64
 	maxTargetRows   = 256
+	// batchRows is how many rows a batch grows to, maxTargetRows at a time, so
+	// that a large statement's rows are worth sharing among processors.
+	batchRows = 4096
 	// targetBytes is how many bytes of rows a batch aims for.
 	targetBytes = 1 << 20
 	// maxRetainedBytes bounds the rows' buffer kept between statements.
@@ -32,6 +35,7 @@ type Rows struct {
 
 	at       int
 	size     int
+	read     int // bytes the last Get returned
 	most     int // bytes in the largest batch so far
 	keys     [][]byte
 	found    []bool
@@ -51,25 +55,32 @@ func (r *Rows) next(ctx context.Context) (more bool, err error) {
 	if r.at == len(r.Keys) {
 		return false, nil
 	}
-	switch {
-	case r.Whole:
-		r.size = len(r.Keys)
-	case r.at == 0:
-		r.size = firstTargetRows
-	case r.old.Bytes() > targetBytes:
-		r.size = max(1, r.size/2)
-	case r.old.Bytes() < targetBytes/4:
-		r.size = min(maxTargetRows, 2*r.size)
-	}
 	r.old.Reset()
-	r.fill()
-	if err := r.Reader.Get(ctx, r.keys, &r.old, r.found); err != nil {
-		return false, err
+	for rows := 0; ; {
+		start := r.old.Bytes()
+		switch {
+		case r.Whole:
+			r.size = len(r.Keys)
+		case r.at == 0:
+			r.size = firstTargetRows
+		case r.read > targetBytes:
+			r.size = max(1, r.size/2)
+		case r.read < targetBytes/4:
+			r.size = min(maxTargetRows, 2*r.size)
+		}
+		r.fill()
+		if err := r.Reader.Get(ctx, r.keys, &r.old, r.found); err != nil {
+			return false, err
+		}
+		if rows += len(r.keys); r.old.Len() != rows && r.Gone != nil {
+			return false, r.Gone
+		}
+		r.read = r.old.Bytes() - start
+		if r.at == len(r.Keys) || rows >= batchRows || r.old.Bytes() >= targetBytes/2 {
+			break
+		}
 	}
 	r.most = max(r.most, r.old.Bytes())
-	if r.old.Len() != len(r.keys) && r.Gone != nil {
-		return false, r.Gone
-	}
 	return true, nil
 }
 
