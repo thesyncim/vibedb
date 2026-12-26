@@ -650,6 +650,35 @@ func (v *CommonPrimaryUnifiedLeafView) patchPlanStableReplacements(
 	if fixedBodies {
 		page = dst[:extent]
 		copy(page, v.env.page)
+		trailer := extent - PageTrailerSize
+		const maxUnifiedIncrementalCRCWrites = 7
+		useInc := len(builder.rows) <= maxUnifiedIncrementalCRCWrites &&
+			trailer >= PageHeaderSize &&
+			allZero(page[13:16]) && allZero(page[56:64])
+		var crc uint32
+		if useInc {
+			oldCRC := binary.LittleEndian.Uint32(v.env.page[trailer : trailer+4])
+			oldInv := binary.LittleEndian.Uint32(v.env.page[trailer+4:])
+			if oldCRC != ^oldInv {
+				useInc = false
+			} else {
+				binary.LittleEndian.PutUint64(page[24:32], header.Generation)
+				crc = CRC32CPatchBytes(oldCRC, v.env.page[24:32], page[24:32], trailer-32)
+				trivOff := PageHeaderSize + unifiedStart + 12
+				if trivOff+4 <= trailer {
+					binary.LittleEndian.PutUint32(page[trivOff:trivOff+4], uint32(newTrivialBytes))
+					crc = CRC32CPatchBytes(crc, v.env.page[trivOff:trivOff+4], page[trivOff:trivOff+4], trailer-(trivOff+4))
+				} else {
+					useInc = false
+				}
+			}
+		}
+		if !useInc {
+			binary.LittleEndian.PutUint32(
+				page[PageHeaderSize+unifiedStart+12:], uint32(newTrivialBytes),
+			)
+			binary.LittleEndian.PutUint64(page[24:32], header.Generation)
+		}
 		for i := range builder.rows {
 			row := &builder.rows[i]
 			_, valueStart, valueEnd, boundsOK := v.env.keyBounds(int(row.shape))
@@ -657,13 +686,19 @@ func (v *CommonPrimaryUnifiedLeafView) patchPlanStableReplacements(
 				return nil, false, ErrCommonPrimaryLeafCorrupt
 			}
 			body := builder.heap[row.heapOff : row.heapOff+row.length]
-			copy(page[PageHeaderSize+valueStart:PageHeaderSize+valueEnd], body)
+			dstStart := PageHeaderSize + valueStart
+			dstEnd := PageHeaderSize + valueEnd
+			copy(page[dstStart:dstEnd], body)
+			if useInc && dstEnd <= trailer {
+				crc = CRC32CPatchBytes(crc, v.env.page[dstStart:dstEnd], body, trailer-dstEnd)
+			} else {
+				useInc = false
+			}
 		}
-		binary.LittleEndian.PutUint32(
-			page[PageHeaderSize+unifiedStart+12:], uint32(newTrivialBytes),
-		)
-		binary.LittleEndian.PutUint64(page[24:32], header.Generation)
-		if _, sealErr := sealInitializedPage(page); sealErr != nil {
+		if useInc {
+			binary.LittleEndian.PutUint32(page[trailer:trailer+4], crc)
+			binary.LittleEndian.PutUint32(page[trailer+4:], ^crc)
+		} else if _, sealErr := sealInitializedPage(page); sealErr != nil {
 			return nil, false, sealErr
 		}
 		return page, true, nil

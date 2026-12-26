@@ -160,21 +160,26 @@ func (b *UnifiedPrimaryLeafBuilder) keepColumn(
 	switch stored.kind {
 	case compactStreamFOR, compactStreamDelta, compactStreamDeltaPack:
 		stream, ok = b.keepIntegers(stored, hole)
+	case compactStreamDate:
+		stream, ok = b.keepDates(stored, hole)
 	case compactStreamStructural:
 		if StructuralKind(stored.data[3]) != StructuralFSST {
 			return stream, false, nil
 		}
 		stream, ok = b.keepFSST(stored, hole)
-	case compactStreamDictionary, compactStreamFront, compactStreamAlphabet, compactStreamPrefixInt, compactStreamDate:
+	case compactStreamDictionary:
+		if stream, ok = b.keepDictionary(stored, hole); ok {
+			break
+		}
+		if ok = b.spellDictionary(stored, hole); !ok {
+			return stream, false, nil
+		}
+		stream, ok = s.encodeAs(stored.kind, b.columnValues(hole, ranks), ranks, len(b.rows))
+	case compactStreamFront, compactStreamAlphabet, compactStreamPrefixInt:
 		if stored.kind == compactStreamPrefixInt && stored.data[0]&2 != 0 {
 			return stream, false, nil // a progression that the change most likely ends
 		}
-		if stored.kind == compactStreamDictionary {
-			ok = b.spellDictionary(stored, hole)
-		} else {
-			ok, err = true, b.spellColumn(base, hole)
-		}
-		if err != nil || !ok {
+		if err = b.spellColumn(base, hole); err != nil {
 			return stream, false, err
 		}
 		stream, ok = s.encodeAs(stored.kind, b.columnValues(hole, ranks), ranks, len(b.rows))
@@ -230,24 +235,50 @@ func (s *compactStreamScratch) encodeAs(kind uint8, values [][]byte, ranks []uin
 	return compactStreamEncoding{}, false
 }
 
-// keepIntegers moves the integers of a column without spelling them.
+// keepIntegers moves the integers of a column without spelling them, copying
+// unchanged contiguous spans directly.
 func (b *UnifiedPrimaryLeafBuilder) keepIntegers(stored *compactStreamView, hole int) (compactStreamEncoding, bool) {
 	s, m := &b.compact.stream, &b.merge
-	m.integers = slices.Grow(m.integers[:0], stored.count)[:stored.count]
-	if !decodeStreamIntValuesInto(m.integers, compactStreamEncoding{
-		kind: stored.kind, width: stored.width, count: stored.count, data: stored.data,
-	}) {
-		return compactStreamEncoding{}, false
-	}
-	s.integers = slices.Grow(s.integers[:0], len(m.source))[:len(m.source)]
-	for at, source := range m.source {
-		if source >= 0 {
-			s.integers[at] = m.integers[source]
-			continue
-		}
-		var ok bool
-		if s.integers[at], ok = CanonicalIntValue(b.columnValue(at, hole)); !ok {
+	if m.replaces && len(m.source) == stored.count {
+		s.integers = slices.Grow(s.integers[:0], stored.count)[:stored.count]
+		if !decodeStreamIntValuesInto(s.integers, compactStreamEncoding{
+			kind: stored.kind, width: stored.width, count: stored.count, data: stored.data,
+		}) {
 			return compactStreamEncoding{}, false
+		}
+		for at, source := range m.source {
+			if source >= 0 {
+				continue
+			}
+			var ok bool
+			if s.integers[at], ok = CanonicalIntValue(b.columnValue(at, hole)); !ok {
+				return compactStreamEncoding{}, false
+			}
+		}
+	} else {
+		m.integers = slices.Grow(m.integers[:0], stored.count)[:stored.count]
+		if !decodeStreamIntValuesInto(m.integers, compactStreamEncoding{
+			kind: stored.kind, width: stored.width, count: stored.count, data: stored.data,
+		}) {
+			return compactStreamEncoding{}, false
+		}
+		s.integers = slices.Grow(s.integers[:0], len(m.source))[:len(m.source)]
+		for at := 0; at < len(m.source); {
+			source := m.source[at]
+			if source < 0 {
+				var ok bool
+				if s.integers[at], ok = CanonicalIntValue(b.columnValue(at, hole)); !ok {
+					return compactStreamEncoding{}, false
+				}
+				at++
+				continue
+			}
+			end := at + 1
+			for end < len(m.source) && m.source[end] == source+int32(end-at) {
+				end++
+			}
+			copy(s.integers[at:end], m.integers[source:int(source)+end-at])
+			at = end
 		}
 	}
 	switch stored.kind {
@@ -257,6 +288,149 @@ func (b *UnifiedPrimaryLeafBuilder) keepIntegers(stored *compactStreamView, hole
 		return s.encodeDelta(3, s.integers), true
 	}
 	return s.encodeDeltaPack(3, s.integers), true
+}
+
+// keepDates moves the day ordinals of a date column without spelling them to
+// JSON strings and re-parsing unchanged rows.
+func (b *UnifiedPrimaryLeafBuilder) keepDates(stored *compactStreamView, hole int) (compactStreamEncoding, bool) {
+	s, m := &b.compact.stream, &b.merge
+	if len(stored.data) < 4 || stored.width > 32 {
+		return compactStreamEncoding{}, false
+	}
+	base := int32(binary.LittleEndian.Uint32(stored.data))
+	packed := stored.data[4:]
+	w := int(stored.width)
+	s.dates = slices.Grow(s.dates[:0], len(m.source))[:len(m.source)]
+	if w == 0 {
+		for at, source := range m.source {
+			if source >= 0 {
+				s.dates[at] = base
+				continue
+			}
+			var ok bool
+			if s.dates[at], ok = compactDateOrdinal(b.columnValue(at, hole)); !ok {
+				return compactStreamEncoding{}, false
+			}
+		}
+	} else {
+		for at, source := range m.source {
+			if source >= 0 {
+				s.dates[at] = base + int32(compactReadBits(packed, int(source)*w, w))
+				continue
+			}
+			var ok bool
+			if s.dates[at], ok = compactDateOrdinal(b.columnValue(at, hole)); !ok {
+				return compactStreamEncoding{}, false
+			}
+		}
+	}
+	return s.encodeDate(3, s.dates), true
+}
+
+// keepDictionary rewrites a dictionary column directly when every changed row
+// already exists in the stored dictionary and no long dictionary entry is
+// stranded. Unchanged row IDs copy directly without spelling or hashing.
+func (b *UnifiedPrimaryLeafBuilder) keepDictionary(stored *compactStreamView, hole int) (compactStreamEncoding, bool) {
+	s, m := &b.compact.stream, &b.merge
+	if stored.dictCount <= 0 || stored.dictCount > math.MaxUint16 {
+		return compactStreamEncoding{}, false
+	}
+	w := int(stored.width)
+	if w == 0 {
+		entry, ok := stored.dictionaryEntry(0)
+		if !ok {
+			return compactStreamEncoding{}, false
+		}
+		for at, source := range m.source {
+			if source < 0 && !bytes.Equal(b.columnValue(at, hole), entry) {
+				return compactStreamEncoding{}, false
+			}
+		}
+		s.dict[3] = append(s.dict[3][:0], entry)
+		s.data[3] = s.data[3][:0]
+		return compactStreamEncoding{
+			kind: compactStreamDictionary, width: 0, count: len(m.source), dict: s.dict[3],
+		}, true
+	}
+	// Resolve changed rows first so we fail fast when a new value requires
+	// rebuilding the dictionary.
+	ids := s.dictRowIDs[:0]
+	for at, source := range m.source {
+		if source >= 0 {
+			continue
+		}
+		id, found := findCompactDictionaryID(stored, b.columnValue(at, hole))
+		if !found {
+			return compactStreamEncoding{}, false
+		}
+		if m.replaces && at < stored.count {
+			oldID := int(compactReadBits(stored.data, at*w, w))
+			if oldID != id {
+				if entry, ok := stored.dictionaryEntry(oldID); ok && len(entry) >= inplaceLongDictEntry {
+					return compactStreamEncoding{}, false
+				}
+			}
+		}
+		ids = append(ids, uint32(id))
+	}
+	// If deletions occurred and the dictionary holds a long entry, rebuild so
+	// unreferenced long strings are reclaimed.
+	dict := slices.Grow(s.dict[3][:0], stored.dictCount)[:stored.dictCount]
+	start := uint32(0)
+	for id := range stored.dictCount {
+		end := uint32(binary.LittleEndian.Uint16(stored.dictDir[id*2:]))
+		if !m.replaces && end-start >= inplaceLongDictEntry {
+			return compactStreamEncoding{}, false
+		}
+		dict[id] = stored.dictData[start:end:end]
+		start = end
+	}
+	s.dict[3] = dict
+	s.dictRowIDs = ids
+	dataBytes := (len(m.source)*w + 7) / 8
+	data := slices.Grow(s.data[3][:0], dataBytes)[:dataBytes]
+	changedIdx := 0
+	if m.replaces && len(m.source) == stored.count && len(data) == len(stored.data) {
+		copy(data, stored.data)
+		for at, source := range m.source {
+			if source < 0 {
+				compactOverwriteBits(data, at*w, w, uint64(ids[changedIdx]))
+				changedIdx++
+			}
+		}
+	} else {
+		clear(data)
+		if w == 8 {
+			for at := 0; at < len(m.source); {
+				source := m.source[at]
+				if source < 0 {
+					data[at] = byte(ids[changedIdx])
+					changedIdx++
+					at++
+					continue
+				}
+				end := at + 1
+				for end < len(m.source) && m.source[end] == source+int32(end-at) {
+					end++
+				}
+				copy(data[at:end], stored.data[source:int(source)+end-at])
+				at = end
+			}
+		} else {
+			for at, source := range m.source {
+				if source < 0 {
+					compactPutBits(data, at*w, w, uint64(ids[changedIdx]))
+					changedIdx++
+					continue
+				}
+				compactPutBits(data, at*w, w, compactReadBits(stored.data, int(source)*w, w))
+			}
+		}
+	}
+	s.data[3] = data
+	return compactStreamEncoding{
+		kind: compactStreamDictionary, width: stored.width, count: len(m.source), data: data, dict: dict,
+	}, true
 }
 
 // spellDictionary puts the distinct spellings of a dictionary column on the
