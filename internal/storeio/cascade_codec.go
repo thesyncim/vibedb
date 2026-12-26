@@ -127,31 +127,25 @@ type SotaCascadeScratch struct {
 	depthRowBuf  [cscMaxDepth + 4][]byte
 	depthSpanBuf [cscMaxDepth + 4][]ColumnSpan
 	depthLensBuf [cscMaxDepth + 4][]int64
-	selBuf       []uint32
 	alp          ALPScratch
 	fsst         fsstScratch
 	fsstCol      StructuralColumn
 	nodeBufA     []byte
-	nodeBufB     []byte
 	depthBuf     [cscMaxDepth + 4][]byte
 	tmpBuf       []byte
 }
 
 // CascadeView is a validated zero-copy view over a serialized CSC1 frame.
 type CascadeView struct {
-	raw          []byte
-	colType      CascadeType
-	rows         int
-	nonNullRows  int
-	hasNulls     bool
-	nullBitmap   []byte
-	rootScheme   CascadeScheme
-	innerScheme  CascadeScheme
-	rootNode     []byte
-	nonNullMap   []uint32 // populated lazily only on Filter* when hasNulls is true (via scratch)
-	alpView      ALPView
-	fsstView     StructuralColumn
-	hasCachedALP bool
+	raw         []byte
+	colType     CascadeType
+	rows        int
+	nonNullRows int
+	hasNulls    bool
+	nullBitmap  []byte
+	rootScheme  CascadeScheme
+	innerScheme CascadeScheme
+	rootNode    []byte
 }
 
 // Type returns the logical column type.
@@ -310,6 +304,18 @@ func CascadeSelectFloat64Scheme(vals []float64) CascadeScheme {
 		return CascadeDict
 	}
 	// Check exact pseudo-decimal fit across sample (scale 0..6).
+	if _, bestHits, sampleN := cscSamplePseudoDecimalScale(vals); bestHits*10 >= sampleN*9 {
+		return CascadePseudoDecimal
+	}
+	return CascadeALP
+}
+
+func cscSamplePseudoDecimalScale(vals []float64) (bestScale, bestHits, sampleN int) {
+	n := len(vals)
+	sampleN = min(n, cscSampleMax)
+	step := max(1, n/sampleN)
+	bestScale = -1
+	bestHits = -1
 	for scale := range 7 {
 		mul := cscPow10F[scale]
 		hits := 0
@@ -322,11 +328,12 @@ func CascadeSelectFloat64Scheme(vals []float64) CascadeScheme {
 				}
 			}
 		}
-		if hits*10 >= sampleN*9 {
-			return CascadePseudoDecimal
+		if hits > bestHits {
+			bestHits = hits
+			bestScale = scale
 		}
 	}
-	return CascadeALP
+	return bestScale, bestHits, sampleN
 }
 
 // CascadeSelectBytesScheme picks the best byte-slice encoding using at most 64
@@ -420,48 +427,56 @@ func cscFinalizeFrame(dst []byte, colType CascadeType, hasNulls bool, rows int, 
 
 // --- Public Encode APIs ---
 
+func cscExtractNonNull[T any](vals []T, validBitmap []byte, buf []T) (target []T, nullBM []byte, hasNulls bool, updatedBuf []T) {
+	n := len(vals)
+	target = vals
+	updatedBuf = buf
+	if len(validBitmap) == 0 {
+		return target, nil, false, updatedBuf
+	}
+	needBM := (n + 7) >> 3
+	if len(validBitmap) < needBM {
+		return target, nil, false, updatedBuf
+	}
+	nullBM = validBitmap[:needBM]
+	if cap(updatedBuf) < n {
+		updatedBuf = make([]T, 0, n)
+	}
+	nn := updatedBuf[:0]
+	for i := range n {
+		if validBitmap[i>>3]&(1<<(uint(i)&7)) != 0 {
+			nn = append(nn, vals[i])
+		} else {
+			hasNulls = true
+		}
+	}
+	updatedBuf = nn
+	if hasNulls {
+		return nn, nullBM, true, updatedBuf
+	}
+	return target, nil, false, updatedBuf
+}
+
+func cscRootScheme(node []byte, hasNulls bool) CascadeScheme {
+	if hasNulls {
+		return CascadeSparseNull
+	}
+	if len(node) > 0 {
+		return CascadeScheme(node[0])
+	}
+	return 0
+}
+
 // EncodeSotaCascadeInt64Into encodes vals (and optional validBitmap where bit=1
 // means non-null) into a CRC32C-checked CSC1 frame appended to dst.
 func EncodeSotaCascadeInt64Into(dst []byte, vals []int64, validBitmap []byte, sc *SotaCascadeScratch) ([]byte, CascadeScheme) {
 	if sc == nil {
 		sc = &SotaCascadeScratch{}
 	}
-	n := len(vals)
-	hasNulls := false
-	var nullBM []byte
-	target := vals
-	if len(validBitmap) != 0 {
-		needBM := (n + 7) >> 3
-		if len(validBitmap) >= needBM {
-			nullBM = validBitmap[:needBM]
-			if cap(sc.nonNullInt) < n {
-				sc.nonNullInt = make([]int64, 0, n)
-			}
-			nn := sc.nonNullInt[:0]
-			for i := range n {
-				if validBitmap[i>>3]&(1<<(uint(i)&7)) != 0 {
-					nn = append(nn, vals[i])
-				} else {
-					hasNulls = true
-				}
-			}
-			sc.nonNullInt = nn
-			if hasNulls {
-				target = nn
-			} else {
-				nullBM = nil
-			}
-		}
-	}
+	target, nullBM, hasNulls, nn := cscExtractNonNull(vals, validBitmap, sc.nonNullInt)
+	sc.nonNullInt = nn
 	sc.nodeBufA = encodeCascadeIntNode(sc.nodeBufA[:0], target, 0, sc)
-	scheme := CascadeScheme(0)
-	if len(sc.nodeBufA) > 0 {
-		scheme = CascadeScheme(sc.nodeBufA[0])
-	}
-	if hasNulls {
-		scheme = CascadeSparseNull
-	}
-	return cscFinalizeFrame(dst, CascadeTypeInt64, hasNulls, n, nullBM, sc.nodeBufA), scheme
+	return cscFinalizeFrame(dst, CascadeTypeInt64, hasNulls, len(vals), nullBM, sc.nodeBufA), cscRootScheme(sc.nodeBufA, hasNulls)
 }
 
 // EncodeSotaCascadeFloat64Into encodes vals (and optional validBitmap) into a
@@ -470,42 +485,10 @@ func EncodeSotaCascadeFloat64Into(dst []byte, vals []float64, validBitmap []byte
 	if sc == nil {
 		sc = &SotaCascadeScratch{}
 	}
-	n := len(vals)
-	hasNulls := false
-	var nullBM []byte
-	target := vals
-	if len(validBitmap) != 0 {
-		needBM := (n + 7) >> 3
-		if len(validBitmap) >= needBM {
-			nullBM = validBitmap[:needBM]
-			if cap(sc.nonNullFlt) < n {
-				sc.nonNullFlt = make([]float64, 0, n)
-			}
-			nn := sc.nonNullFlt[:0]
-			for i := range n {
-				if validBitmap[i>>3]&(1<<(uint(i)&7)) != 0 {
-					nn = append(nn, vals[i])
-				} else {
-					hasNulls = true
-				}
-			}
-			sc.nonNullFlt = nn
-			if hasNulls {
-				target = nn
-			} else {
-				nullBM = nil
-			}
-		}
-	}
+	target, nullBM, hasNulls, nn := cscExtractNonNull(vals, validBitmap, sc.nonNullFlt)
+	sc.nonNullFlt = nn
 	sc.nodeBufA = encodeCascadeFloatNode(sc.nodeBufA[:0], target, 0, sc)
-	scheme := CascadeScheme(0)
-	if len(sc.nodeBufA) > 0 {
-		scheme = CascadeScheme(sc.nodeBufA[0])
-	}
-	if hasNulls {
-		scheme = CascadeSparseNull
-	}
-	return cscFinalizeFrame(dst, CascadeTypeFloat64, hasNulls, n, nullBM, sc.nodeBufA), scheme
+	return cscFinalizeFrame(dst, CascadeTypeFloat64, hasNulls, len(vals), nullBM, sc.nodeBufA), cscRootScheme(sc.nodeBufA, hasNulls)
 }
 
 // EncodeSotaCascadeBytesInto encodes rows (and optional validBitmap) into a
@@ -514,42 +497,10 @@ func EncodeSotaCascadeBytesInto(dst []byte, rows [][]byte, validBitmap []byte, s
 	if sc == nil {
 		sc = &SotaCascadeScratch{}
 	}
-	n := len(rows)
-	hasNulls := false
-	var nullBM []byte
-	target := rows
-	if len(validBitmap) != 0 {
-		needBM := (n + 7) >> 3
-		if len(validBitmap) >= needBM {
-			nullBM = validBitmap[:needBM]
-			if cap(sc.nonNullByt) < n {
-				sc.nonNullByt = make([][]byte, 0, n)
-			}
-			nn := sc.nonNullByt[:0]
-			for i := range n {
-				if validBitmap[i>>3]&(1<<(uint(i)&7)) != 0 {
-					nn = append(nn, rows[i])
-				} else {
-					hasNulls = true
-				}
-			}
-			sc.nonNullByt = nn
-			if hasNulls {
-				target = nn
-			} else {
-				nullBM = nil
-			}
-		}
-	}
+	target, nullBM, hasNulls, nn := cscExtractNonNull(rows, validBitmap, sc.nonNullByt)
+	sc.nonNullByt = nn
 	sc.nodeBufA = encodeCascadeBytesNode(sc.nodeBufA[:0], target, 0, sc)
-	scheme := CascadeScheme(0)
-	if len(sc.nodeBufA) > 0 {
-		scheme = CascadeScheme(sc.nodeBufA[0])
-	}
-	if hasNulls {
-		scheme = CascadeSparseNull
-	}
-	return cscFinalizeFrame(dst, CascadeTypeBytes, hasNulls, n, nullBM, sc.nodeBufA), scheme
+	return cscFinalizeFrame(dst, CascadeTypeBytes, hasNulls, len(rows), nullBM, sc.nodeBufA), cscRootScheme(sc.nodeBufA, hasNulls)
 }
 
 // --- Recursive node encoders ---

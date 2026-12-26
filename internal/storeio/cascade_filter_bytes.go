@@ -101,12 +101,7 @@ func filterBytesNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, 
 			return nil, err
 		}
 		sc.rowBuf, sc.spansBuf = dData, dSpans
-		words := (dc + 63) >> 6
-		if cap(sc.dictBits) < words {
-			sc.dictBits = make([]uint64, words)
-		}
-		match := sc.dictBits[:words]
-		clear(match)
+		match := cscEnsureDictBits(sc, dc)
 		anyMatch := false
 		for id := range dc {
 			sp := dSpans[id]
@@ -115,7 +110,6 @@ func filterBytesNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, 
 				anyMatch = true
 			}
 		}
-		sc.dictBits = match
 		if !anyMatch {
 			return dst, nil
 		}
@@ -124,13 +118,7 @@ func filterBytesNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, 
 			return nil, err
 		}
 		sc.dictCodes = codes
-		for i := range rows {
-			c := uint(codes[i])
-			if match[c>>6]&(1<<(c&63)) != 0 {
-				dst = append(dst, uint32(i))
-			}
-		}
-		return dst, nil
+		return cscScanDictMatch(dst, codes, match), nil
 	case CascadeUncompressedBytes:
 		hdr := (rows + 1) * 4
 		prev := uint32(0)

@@ -30,6 +30,9 @@ func encodeCascadeIntNode(dst []byte, vals []int64, depth int, sc *SotaCascadeSc
 	rawCost := 1 + n*8
 	best := rawCost
 	var choice CascadeScheme = CascadeUncompressedInt
+	var deltas []int64
+	var dMin, dMax int64
+	var dW uint8
 	if depth < cscMaxDepth {
 		sampled := CascadeSelectInt64Scheme(vals)
 		// Always consider FOR and DeltaFOR cheaply alongside the sampled pick.
@@ -45,9 +48,9 @@ func encodeCascadeIntNode(dst []byte, vals []int64, depth int, sc *SotaCascadeSc
 			if cap(sc.deltaBuf) < n-1 {
 				sc.deltaBuf = make([]int64, n-1)
 			}
-			deltas := sc.deltaBuf[:n-1]
-			dMin := vals[1] - vals[0]
-			dMax := dMin
+			deltas = sc.deltaBuf[:n-1]
+			dMin = vals[1] - vals[0]
+			dMax = dMin
 			deltas[0] = dMin
 			for i := 2; i < n; i++ {
 				d := vals[i] - vals[i-1]
@@ -59,7 +62,7 @@ func encodeCascadeIntNode(dst []byte, vals []int64, depth int, sc *SotaCascadeSc
 					dMax = d
 				}
 			}
-			dW := uint8(bits.Len64(uint64(dMax - dMin)))
+			dW = uint8(bits.Len64(uint64(dMax - dMin)))
 			deltaCost := 1 + 8 + 8 + 1 + cascadePackedBytes(n-1, int(dW))
 			if deltaCost < best {
 				best = deltaCost
@@ -97,28 +100,10 @@ func encodeCascadeIntNode(dst []byte, vals []int64, depth int, sc *SotaCascadeSc
 		sc.packBuf = packed
 		return cascadeAppendBitpacked(dst, packed, int(w))
 	case CascadeDeltaFOR:
-		if cap(sc.deltaBuf) < n-1 {
-			sc.deltaBuf = make([]int64, n-1)
-		}
-		deltas := sc.deltaBuf[:n-1]
-		dMin := vals[1] - vals[0]
-		dMax := dMin
-		deltas[0] = dMin
-		for i := 2; i < n; i++ {
-			d := vals[i] - vals[i-1]
-			deltas[i-1] = d
-			if d < dMin {
-				dMin = d
-			}
-			if d > dMax {
-				dMax = d
-			}
-		}
-		w := uint8(bits.Len64(uint64(dMax - dMin)))
 		dst = append(dst, byte(CascadeDeltaFOR))
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(vals[0]))
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(dMin))
-		dst = append(dst, w)
+		dst = append(dst, dW)
 		if cap(sc.packBuf) < n-1 {
 			sc.packBuf = make([]uint64, n-1)
 		}
@@ -127,7 +112,7 @@ func encodeCascadeIntNode(dst []byte, vals []int64, depth int, sc *SotaCascadeSc
 			packed[i] = uint64(d - dMin)
 		}
 		sc.packBuf = packed
-		return cascadeAppendBitpacked(dst, packed, int(w))
+		return cascadeAppendBitpacked(dst, packed, int(dW))
 	default:
 		dst = append(dst, byte(CascadeUncompressedInt))
 		for _, v := range vals {
@@ -364,27 +349,7 @@ func tryEncodeFloatDict(dst []byte, vals []float64, depth int, sc *SotaCascadeSc
 
 func tryEncodePseudoDecimal(dst []byte, vals []float64, depth int, sc *SotaCascadeScratch) ([]byte, bool) {
 	n := len(vals)
-	sampleN := min(n, cscSampleMax)
-	step := max(1, n/sampleN)
-	bestScale := -1
-	bestHits := -1
-	for scale := range 7 {
-		mul := cscPow10F[scale]
-		hits := 0
-		for s := range sampleN {
-			v := vals[s*step]
-			if !math.IsNaN(v) && !math.IsInf(v, 0) {
-				scaled := math.Round(v * mul)
-				if scaled >= -9e15 && scaled <= 9e15 && math.Float64bits(scaled/mul) == math.Float64bits(v) {
-					hits++
-				}
-			}
-		}
-		if hits > bestHits {
-			bestHits = hits
-			bestScale = scale
-		}
-	}
+	bestScale, bestHits, sampleN := cscSamplePseudoDecimalScale(vals)
 	if bestScale < 0 || bestHits*10 < sampleN*9 {
 		return nil, false
 	}

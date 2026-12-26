@@ -88,7 +88,6 @@ var (
 // decode, and zero-decode FD predicate operations.
 type VCC1Scratch struct {
 	deltas    []uint64
-	unpackTmp []int64
 	packedBuf []byte
 	excBuf    []byte
 	excRows   []uint32
@@ -102,7 +101,6 @@ type VCC1Scratch struct {
 	excIDs    []uint32
 	addIDs    []uint32
 	remIDs    []uint32
-	tmpIDs    []uint32
 }
 
 // --- VCD1: Cross-Column Delta (colB = colA + FOR_delta + PFOR exceptions) ---
@@ -440,6 +438,28 @@ func packI64DeltaLE(dst []byte, vals []int64, base int64, bw uint8) {
 	}
 }
 
+func vccReadTailBits(src []byte, bitPos uint64, bw uint8, mask uint64) uint64 {
+	srcLen := len(src)
+	byteIdx := int(bitPos >> 3)
+	shift := uint(bitPos & 7)
+	var word uint64
+	if byteIdx+8 <= srcLen {
+		word = binary.LittleEndian.Uint64(src[byteIdx : byteIdx+8])
+	} else {
+		for k := 0; byteIdx+k < srcLen && k < 8; k++ {
+			word |= uint64(src[byteIdx+k]) << uint(k*8)
+		}
+	}
+	val := (word >> shift) & mask
+	if shift+uint(bw) > 64 {
+		nextIdx := byteIdx + 8
+		if nextIdx < srcLen {
+			val |= (uint64(src[nextIdx]) << (64 - shift)) & mask
+		}
+	}
+	return val
+}
+
 func unpackU64ToI64LE(dst []int64, src []byte, bw uint8) {
 	n := len(dst)
 	if bw == 0 {
@@ -505,24 +525,7 @@ func unpackU64ToI64LE(dst []int64, src []byte, bw uint8) {
 		}
 	}
 	for ; i < n; i++ {
-		byteIdx := int(bitPos >> 3)
-		shift := uint(bitPos & 7)
-		var word uint64
-		if byteIdx+8 <= srcLen {
-			word = binary.LittleEndian.Uint64(src[byteIdx : byteIdx+8])
-		} else {
-			for k := 0; byteIdx+k < srcLen && k < 8; k++ {
-				word |= uint64(src[byteIdx+k]) << uint(k*8)
-			}
-		}
-		val := (word >> shift) & mask
-		if shift+uint(bw) > 64 {
-			nextIdx := byteIdx + 8
-			if nextIdx < srcLen {
-				val |= (uint64(src[nextIdx]) << (64 - shift)) & mask
-			}
-		}
-		dst[i] = int64(val)
+		dst[i] = int64(vccReadTailBits(src, bitPos, bw, mask))
 		bitPos += uint64(bw)
 	}
 }
@@ -630,24 +633,7 @@ func vccUnpackAddDelta(dst, colA []int64, src []byte, bw uint8, minDelta int64) 
 		}
 	}
 	for ; i < n; i++ {
-		byteIdx := int(bitPos >> 3)
-		shift := uint(bitPos & 7)
-		var word uint64
-		if byteIdx+8 <= srcLen {
-			word = binary.LittleEndian.Uint64(src[byteIdx : byteIdx+8])
-		} else {
-			for k := 0; byteIdx+k < srcLen && k < 8; k++ {
-				word |= uint64(src[byteIdx+k]) << uint(k*8)
-			}
-		}
-		val := (word >> shift) & mask
-		if shift+uint(bw) > 64 {
-			nextIdx := byteIdx + 8
-			if nextIdx < srcLen {
-				val |= (uint64(src[nextIdx]) << (64 - shift)) & mask
-			}
-		}
-		dst[i] = colA[i] + int64(val) + minDelta
+		dst[i] = colA[i] + int64(vccReadTailBits(src, bitPos, bw, mask)) + minDelta
 		bitPos += uint64(bw)
 	}
 }

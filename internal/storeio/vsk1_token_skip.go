@@ -167,19 +167,9 @@ func vsk1BuildFuse8FilterDistinct(
 		return nil, 0, 0, 0, 0, false
 	}
 	distinct = len(hashes)
-	segLen, segCount = vsk1FuseParams(distinct)
-	order, seed, ok := vsk1PeelBuildInto(hashes, segLen, segCount, seedBase, sc)
+	order, segLen, segCount, seed, ok := vsk1PeelWithRetry(hashes, seedBase, sc)
 	if !ok {
-		if segCount == 3 {
-			segLen += max(uint32(4), segLen/8)
-			order, seed, ok = vsk1PeelBuildInto(hashes, segLen, segCount, seedBase^0x27d4eb2d, sc)
-		} else if segCount < vsk1MaxSegCount {
-			segCount++
-			order, seed, ok = vsk1PeelBuildInto(hashes, segLen, segCount, seedBase^0x27d4eb2d, sc)
-		}
-		if !ok {
-			return nil, 0, 0, 0, distinct, false
-		}
+		return nil, 0, 0, 0, distinct, false
 	}
 	capacity := int(segCount) * int(segLen)
 	if sc != nil {
@@ -240,49 +230,45 @@ func vsk1ExtractTrigramsInto(values [][]byte, sc *VSK1TokenScratch) (hashes []ui
 	return hashes, hasFoldToASCII
 }
 
-// AddLeafTokens builds an 8-bit Binary-Fuse3/XOR token filter over ASCII-lowercased
-// [a-z0-9_]+ tokens (min len 2) extracted from values and installs it on (leafID, colID).
-// AddLeaf must have been called for leafID first. Use separate colID slots if storing
-// both token and trigram filters in the same VSK1 sidecar, or use
-// EncodeTokenTrigramFilterInto for combined single-trailer storage.
-func (b *VSK1Builder) AddLeafTokens(leafID, colID int, values [][]byte, scratch *VSK1TokenScratch) error {
+func (b *VSK1Builder) addLeafTextFilter(
+	leafID, colID int,
+	values [][]byte,
+	scratch *VSK1TokenScratch,
+	extract func([][]byte, *VSK1TokenScratch) ([]uint64, bool),
+	seedSalt uint32,
+	kind VSK1FilterKind,
+) error {
 	if b == nil || leafID < 0 || leafID >= len(b.leaves) || colID < 0 || colID >= b.cfg.NumCols {
 		return ErrVSK1Corrupt
 	}
 	if len(values) == 0 {
 		return nil
 	}
-	hashes, hasFold := vsk1ExtractTokensInto(values, scratch)
-	descIdx := leafID*b.cfg.NumCols + colID
-	desc := &b.descs[descIdx]
+	hashes, hasFold := extract(values, scratch)
+	desc := &b.descs[leafID*b.cfg.NumCols+colID]
 	desc.flags |= VSK1ColIsStringHash
 	desc.flags &^= VSK1ColAllNull
 	if hasFold {
 		desc.flags |= VSK1ColHasFoldToASCII
 	}
+	desc.kind = VSK1FilterNone
+	desc.filterOff = 0
+	desc.segLen = 0
+	desc.segCount = 0
+	desc.seed = 0
 	if len(hashes) == 0 {
-		desc.kind = VSK1FilterNone
 		desc.distinct = 0
-		desc.filterOff = 0
-		desc.segLen = 0
-		desc.segCount = 0
-		desc.seed = 0
 		return nil
 	}
-	seedBase := b.cfg.Seed ^ (uint32(leafID) * 0x9e3779b1) ^ (uint32(colID) * 0x85ebca6b) ^ 0x544f4b4e
+	seedBase := b.cfg.Seed ^ (uint32(leafID) * 0x9e3779b1) ^ (uint32(colID) * 0x85ebca6b) ^ seedSalt
 	fp, segLen, segCount, seed, distinct, ok := vsk1BuildFuse8FilterDistinct(hashes, seedBase, scratch)
 	if !ok {
-		desc.kind = VSK1FilterNone
-		desc.filterOff = 0
-		desc.segLen = 0
-		desc.segCount = 0
-		desc.seed = 0
 		return nil
 	}
 	if uint64(len(b.filters)) > math.MaxUint32 {
 		return ErrVSK1Corrupt
 	}
-	desc.kind = VSK1FilterTokenFuse8
+	desc.kind = kind
 	desc.distinct = uint32(distinct)
 	desc.filterOff = uint32(len(b.filters))
 	desc.segLen = segLen
@@ -292,56 +278,22 @@ func (b *VSK1Builder) AddLeafTokens(leafID, colID int, values [][]byte, scratch 
 	return nil
 }
 
+// AddLeafTokens builds an 8-bit Binary-Fuse3/XOR token filter over ASCII-lowercased
+// [a-z0-9_]+ tokens (min len 2) extracted from values and installs it on (leafID, colID).
+// AddLeaf must have been called for leafID first. Use separate colID slots if storing
+// both token and trigram filters in the same VSK1 sidecar, or use
+// EncodeTokenTrigramFilterInto for combined single-trailer storage.
+func (b *VSK1Builder) AddLeafTokens(leafID, colID int, values [][]byte, scratch *VSK1TokenScratch) error {
+	return b.addLeafTextFilter(leafID, colID, values, scratch, vsk1ExtractTokensInto, 0x544f4b4e, VSK1FilterTokenFuse8)
+}
+
 // AddLeafTrigrams builds an 8-bit Binary-Fuse3/XOR trigram filter over ASCII-lowercased
 // 3-byte trigrams extracted from values and installs it on (leafID, colID).
 // AddLeaf must have been called for leafID first. Use separate colID slots if storing
 // both token and trigram filters in the same VSK1 sidecar, or use
 // EncodeTokenTrigramFilterInto for combined single-trailer storage.
 func (b *VSK1Builder) AddLeafTrigrams(leafID, colID int, values [][]byte, scratch *VSK1TokenScratch) error {
-	if b == nil || leafID < 0 || leafID >= len(b.leaves) || colID < 0 || colID >= b.cfg.NumCols {
-		return ErrVSK1Corrupt
-	}
-	if len(values) == 0 {
-		return nil
-	}
-	hashes, hasFold := vsk1ExtractTrigramsInto(values, scratch)
-	descIdx := leafID*b.cfg.NumCols + colID
-	desc := &b.descs[descIdx]
-	desc.flags |= VSK1ColIsStringHash
-	desc.flags &^= VSK1ColAllNull
-	if hasFold {
-		desc.flags |= VSK1ColHasFoldToASCII
-	}
-	if len(hashes) == 0 {
-		desc.kind = VSK1FilterNone
-		desc.distinct = 0
-		desc.filterOff = 0
-		desc.segLen = 0
-		desc.segCount = 0
-		desc.seed = 0
-		return nil
-	}
-	seedBase := b.cfg.Seed ^ (uint32(leafID) * 0x9e3779b1) ^ (uint32(colID) * 0x85ebca6b) ^ 0x54524947
-	fp, segLen, segCount, seed, distinct, ok := vsk1BuildFuse8FilterDistinct(hashes, seedBase, scratch)
-	if !ok {
-		desc.kind = VSK1FilterNone
-		desc.filterOff = 0
-		desc.segLen = 0
-		desc.segCount = 0
-		desc.seed = 0
-		return nil
-	}
-	if uint64(len(b.filters)) > math.MaxUint32 {
-		return ErrVSK1Corrupt
-	}
-	desc.kind = VSK1FilterTrigramFuse8
-	desc.distinct = uint32(distinct)
-	desc.filterOff = uint32(len(b.filters))
-	desc.segLen = segLen
-	desc.segCount = segCount
-	desc.seed = seed
-	b.filters = append(b.filters, fp...)
-	return nil
+	return b.addLeafTextFilter(leafID, colID, values, scratch, vsk1ExtractTrigramsInto, 0x54524947, VSK1FilterTrigramFuse8)
 }
 
 // FilterKind returns the VSK1FilterKind stored for (leafID, colID).
@@ -381,12 +333,9 @@ func (v *VSK1View) MayContainAllTokens(leafID, colID int, tokens [][]byte) bool 
 	if VSK1FilterKind(v.rawDescs[off+34]) != VSK1FilterTokenFuse8 {
 		return true
 	}
-	seed := binary.LittleEndian.Uint32(v.rawDescs[off+20 : off+24])
-	filterOff := binary.LittleEndian.Uint32(v.rawDescs[off+24 : off+28])
-	segLen := binary.LittleEndian.Uint32(v.rawDescs[off+28 : off+32])
-	segCount := binary.LittleEndian.Uint16(v.rawDescs[off+32 : off+34])
+	seed, filterOff, segLen, segCount := v.fuseDescArgs(off)
 	return vsk1ProbeAllTokens(
-		vsk1FuseSlice(v.rawFilters, filterOff, segLen, segCount),
+		vsk1FuseSlice(v.rawFilters, uint32(filterOff), segLen, segCount),
 		segLen, segCount, seed,
 		flags&VSK1ColHasFoldToASCII != 0,
 		tokens,
@@ -409,12 +358,9 @@ func (v *VSK1View) MayContainAllTrigrams(leafID, colID int, needle []byte, caseI
 	if VSK1FilterKind(v.rawDescs[off+34]) != VSK1FilterTrigramFuse8 {
 		return true
 	}
-	seed := binary.LittleEndian.Uint32(v.rawDescs[off+20 : off+24])
-	filterOff := binary.LittleEndian.Uint32(v.rawDescs[off+24 : off+28])
-	segLen := binary.LittleEndian.Uint32(v.rawDescs[off+28 : off+32])
-	segCount := binary.LittleEndian.Uint16(v.rawDescs[off+32 : off+34])
+	seed, filterOff, segLen, segCount := v.fuseDescArgs(off)
 	return vsk1ProbeAllTrigrams(
-		vsk1FuseSlice(v.rawFilters, filterOff, segLen, segCount),
+		vsk1FuseSlice(v.rawFilters, uint32(filterOff), segLen, segCount),
 		segLen, segCount, seed,
 		flags&VSK1ColHasFoldToASCII != 0,
 		needle, caseInsensitive,
@@ -439,11 +385,8 @@ func (v *VSK1View) MayContainLikePattern(leafID, colID int, pattern []byte, case
 	if kind != VSK1FilterTrigramFuse8 && kind != VSK1FilterTokenFuse8 {
 		return true
 	}
-	seed := binary.LittleEndian.Uint32(v.rawDescs[off+20 : off+24])
-	filterOff := binary.LittleEndian.Uint32(v.rawDescs[off+24 : off+28])
-	segLen := binary.LittleEndian.Uint32(v.rawDescs[off+28 : off+32])
-	segCount := binary.LittleEndian.Uint16(v.rawDescs[off+32 : off+34])
-	fb := vsk1FuseSlice(v.rawFilters, filterOff, segLen, segCount)
+	seed, filterOff, segLen, segCount := v.fuseDescArgs(off)
+	fb := vsk1FuseSlice(v.rawFilters, uint32(filterOff), segLen, segCount)
 	hasFold := flags&VSK1ColHasFoldToASCII != 0
 	if kind == VSK1FilterTrigramFuse8 {
 		return vsk1ProbeLikeTrigrams(fb, segLen, segCount, seed, hasFold, pattern, caseInsensitive)
@@ -804,25 +747,21 @@ func DecodeTokenTrigramFilter(src []byte) (VSK1TokenTrigramView, error) {
 
 	var tokLen, triLen uint64
 	if flags&VSK1TTFlagHasToken != 0 {
-		if tokSegLen == 0 || tokSegCount < 3 || (tokSegCount > 3 && tokSegLen&(tokSegLen-1) != 0) {
+		var ok bool
+		tokLen, ok = vsk1ValidateFuseGeom(tokSegLen, tokSegCount)
+		if !ok {
 			return VSK1TokenTrigramView{}, ErrVSK1Corrupt
 		}
-		if tokSegLen > math.MaxUint64/tokSegCount {
-			return VSK1TokenTrigramView{}, ErrVSK1Corrupt
-		}
-		tokLen = tokSegLen * tokSegCount
 	} else if tokSegLen != 0 || tokSegCount != 0 || tokSeed != 0 {
 		return VSK1TokenTrigramView{}, ErrVSK1Corrupt
 	}
 
 	if flags&VSK1TTFlagHasTrigram != 0 {
-		if triSegLen == 0 || triSegCount < 3 || (triSegCount > 3 && triSegLen&(triSegLen-1) != 0) {
+		var ok bool
+		triLen, ok = vsk1ValidateFuseGeom(triSegLen, triSegCount)
+		if !ok {
 			return VSK1TokenTrigramView{}, ErrVSK1Corrupt
 		}
-		if triSegLen > math.MaxUint64/triSegCount {
-			return VSK1TokenTrigramView{}, ErrVSK1Corrupt
-		}
-		triLen = triSegLen * triSegCount
 	} else if triSegLen != 0 || triSegCount != 0 || triSeed != 0 {
 		return VSK1TokenTrigramView{}, ErrVSK1Corrupt
 	}

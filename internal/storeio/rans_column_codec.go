@@ -3,10 +3,11 @@ package storeio
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"sync"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 const (
@@ -112,10 +113,7 @@ func EncodeRANSInto(dst, src []byte, sc *RANSScratch) ([]byte, RANSMode, error) 
 
 	// Fast uniform/constant check.
 	if isUniformBytes(src) {
-		base := len(dst)
-		out := appendRANSHeader(dst, RANSModeConst, uint32(n))
-		out = append(out, src[0])
-		return appendRANSCRC(out, out[base:]), RANSModeConst, nil
+		return appendRANSConst(dst, uint32(n), src[0]), RANSModeConst, nil
 	}
 
 	// Small inputs rarely pay back the frequency table header.
@@ -131,46 +129,49 @@ func EncodeRANSInto(dst, src []byte, sc *RANSScratch) ([]byte, RANSMode, error) 
 	sc.trial = sc.trial[:0]
 
 	// Candidate 1: direct rANS.
-	if cand, ok := tryEncodeRANSMode(sc.cand[:0], src, RANSModeRANS, n, sc); ok {
-		sc.cand = cand
-		if len(cand) < bestLen {
-			bestLen = len(cand)
-			bestMode = RANSModeRANS
-			sc.trial, sc.cand = sc.cand, sc.trial
-		}
-	}
+	bestLen, bestMode = tryRANSCandidate(bestLen, bestMode, src, RANSModeRANS, n, sc)
 
-	if cap(sc.work) < n {
-		sc.work = make([]byte, n)
-	}
-	work := sc.work[:n]
+	work := ransWorkBuf(sc, n)
 
 	// Candidate 2: order-1 byte delta + rANS.
 	fillRANSDelta(work, src)
-	if cand, ok := tryEncodeRANSMode(sc.cand[:0], work, RANSModeDeltaRANS, n, sc); ok {
-		sc.cand = cand
-		if len(cand) < bestLen {
-			bestLen = len(cand)
-			bestMode = RANSModeDeltaRANS
-			sc.trial, sc.cand = sc.cand, sc.trial
-		}
-	}
+	bestLen, bestMode = tryRANSCandidate(bestLen, bestMode, work, RANSModeDeltaRANS, n, sc)
 
 	// Candidate 3: order-1 byte XOR + rANS.
 	fillRANSXor(work, src)
-	if cand, ok := tryEncodeRANSMode(sc.cand[:0], work, RANSModeXorRANS, n, sc); ok {
-		sc.cand = cand
-		if len(cand) < bestLen {
-			bestLen = len(cand)
-			bestMode = RANSModeXorRANS
-			sc.trial, sc.cand = sc.cand, sc.trial
-		}
-	}
+	bestLen, bestMode = tryRANSCandidate(bestLen, bestMode, work, RANSModeXorRANS, n, sc)
 
 	if bestMode == RANSModeRaw {
 		return appendRANSRaw(dst, src), RANSModeRaw, nil
 	}
 	return append(dst, sc.trial[:bestLen]...), bestMode, nil
+}
+
+func ransWorkBuf(sc *RANSScratch, n int) []byte {
+	if cap(sc.work) < n {
+		sc.work = make([]byte, n)
+	}
+	return sc.work[:n]
+}
+
+func tryRANSCandidate(bestLen int, bestMode RANSMode, data []byte, mode RANSMode, n int, sc *RANSScratch) (int, RANSMode) {
+	if cand, ok := tryEncodeRANSMode(sc.cand[:0], data, mode, n, sc); ok {
+		sc.cand = cand
+		if len(cand) < bestLen {
+			sc.trial, sc.cand = sc.cand, sc.trial
+			return len(cand), mode
+		}
+	}
+	return bestLen, bestMode
+}
+
+func encodeRANSPrecondInto(dst, src []byte, mode RANSMode, fill func(dst, src []byte), sc *RANSScratch) []byte {
+	work := ransWorkBuf(sc, len(src))
+	fill(work, src)
+	if out, ok := tryEncodeRANSMode(dst, work, mode, len(src), sc); ok {
+		return out
+	}
+	return appendRANSRaw(dst, src)
 }
 
 // EncodeRANSModeInto encodes src using the explicitly requested mode (used for
@@ -189,10 +190,7 @@ func EncodeRANSModeInto(dst, src []byte, mode RANSMode, sc *RANSScratch) ([]byte
 		if n == 0 || !isUniformBytes(src) {
 			return dst, ErrRANSCorrupt
 		}
-		base := len(dst)
-		out := appendRANSHeader(dst, RANSModeConst, uint32(n))
-		out = append(out, src[0])
-		return appendRANSCRC(out, out[base:]), nil
+		return appendRANSConst(dst, uint32(n), src[0]), nil
 	case RANSModeRANS:
 		out, ok := tryEncodeRANSMode(dst, src, RANSModeRANS, n, sc)
 		if !ok {
@@ -200,27 +198,9 @@ func EncodeRANSModeInto(dst, src []byte, mode RANSMode, sc *RANSScratch) ([]byte
 		}
 		return out, nil
 	case RANSModeDeltaRANS:
-		if cap(sc.work) < n {
-			sc.work = make([]byte, n)
-		}
-		work := sc.work[:n]
-		fillRANSDelta(work, src)
-		out, ok := tryEncodeRANSMode(dst, work, RANSModeDeltaRANS, n, sc)
-		if !ok {
-			return appendRANSRaw(dst, src), nil
-		}
-		return out, nil
+		return encodeRANSPrecondInto(dst, src, RANSModeDeltaRANS, fillRANSDelta, sc), nil
 	case RANSModeXorRANS:
-		if cap(sc.work) < n {
-			sc.work = make([]byte, n)
-		}
-		work := sc.work[:n]
-		fillRANSXor(work, src)
-		out, ok := tryEncodeRANSMode(dst, work, RANSModeXorRANS, n, sc)
-		if !ok {
-			return appendRANSRaw(dst, src), nil
-		}
-		return out, nil
+		return encodeRANSPrecondInto(dst, src, RANSModeXorRANS, fillRANSXor, sc), nil
 	default:
 		return dst, ErrRANSCorrupt
 	}
@@ -257,6 +237,13 @@ func fillRANSXor(dst, src []byte) {
 	for i := 1; i < len(src); i++ {
 		dst[i] = src[i] ^ src[i-1]
 	}
+}
+
+func appendRANSConst(dst []byte, n uint32, val byte) []byte {
+	base := len(dst)
+	out := appendRANSHeader(dst, RANSModeConst, n)
+	out = append(out, val)
+	return appendRANSCRC(out, out[base:])
 }
 
 func appendRANSRaw(dst, src []byte) []byte {
