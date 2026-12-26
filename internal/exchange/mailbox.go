@@ -206,7 +206,7 @@ func newMailbox(spec Spec) *Mailbox {
 		queue:      make([]Batch, spec.QueuedBatches),
 		producers:  make([]producerState, spec.Producers),
 		dataReady:  make(chan struct{}, 1),
-		spaceReady: make(chan struct{}, 1),
+		spaceReady: make(chan struct{}),
 		done:       make(chan struct{}),
 	}
 }
@@ -342,9 +342,10 @@ func (m *Mailbox) Push(ctx context.Context, batch Batch) error {
 		}
 		state.active = true
 		m.pushWaiters++
+		space := m.spaceReady
 		m.mu.Unlock()
 
-		if err := m.wait(ctx, m.spaceReady); err != nil {
+		if err := m.wait(ctx, space); err != nil {
 			m.releaseProducer(batch.Producer)
 			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 				m.Cancel(context.DeadlineExceeded)
@@ -440,11 +441,8 @@ func (m *Mailbox) Ack(producer uint16, sequence uint32) error {
 	m.hasAck = true
 	m.ackProducer = producer
 	m.ackSequence = sequence
-	notify := m.pushWaiters > 0
+	m.broadcastSpaceLocked()
 	m.mu.Unlock()
-	if notify {
-		signal(m.spaceReady)
-	}
 	return nil
 }
 
@@ -498,15 +496,18 @@ func (m *Mailbox) stateErrorLocked() error {
 	return nil
 }
 
+func (m *Mailbox) broadcastSpaceLocked() {
+	if m.pushWaiters > 0 {
+		close(m.spaceReady)
+		m.spaceReady = make(chan struct{})
+	}
+}
+
 func (m *Mailbox) releaseProducer(producer uint16) {
 	m.mu.Lock()
 	m.pushWaiters--
 	m.producers[producer].active = false
-	notify := m.pushWaiters > 0
 	m.mu.Unlock()
-	if notify {
-		signal(m.spaceReady)
-	}
 }
 
 // wait allocates a timer only on the backpressured slow path and only when the

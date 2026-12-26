@@ -3,6 +3,7 @@ package delta
 import (
 	"errors"
 	"fmt"
+	stdIO "io"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -164,6 +165,31 @@ func OpenNVMeGroupCommitWAL(io BlockIO, cfg NVMeGroupCommitConfig) (*NVMeGroupCo
 	}
 	mask := int64(nc.SectorSize - 1)
 	tail := (sz + mask) &^ mask
+	nextSeq := uint64(1)
+	if sz > 0 {
+		existing := make([]byte, sz)
+		n, rErr := io.ReadAt(existing, 0)
+		if rErr != nil && !errors.Is(rErr, stdIO.EOF) {
+			return nil, rErr
+		}
+		var sc CWL1Scratch
+		validBytes, _, lastSeq, repErr := ReplayNVMeGroupCommitInto(existing[:n], nc.SectorSize, &sc, nil)
+		if repErr != nil {
+			return nil, repErr
+		}
+		if lastSeq > 0 {
+			nextSeq = lastSeq + 1
+		}
+		if validBytes < n {
+			tail = int64(validBytes)
+			if err := io.Truncate(tail); err != nil {
+				return nil, err
+			}
+			if err := io.Sync(); err != nil {
+				return nil, err
+			}
+		}
+	}
 	w := &NVMeGroupCommitWAL{
 		io:                io,
 		cfg:               nc,
@@ -171,7 +197,7 @@ func OpenNVMeGroupCommitWAL(io BlockIO, cfg NVMeGroupCommitConfig) (*NVMeGroupCo
 		completedBatchSeq: 0,
 		waiting:           make([]nvmeWaiter, 0, nc.MaxBatch),
 		flushing:          make([]nvmeWaiter, 0, nc.MaxBatch),
-		nextSeq:           1,
+		nextSeq:           nextSeq,
 		elision:           elision,
 		welBuf:            make([]byte, 0, 4096),
 		cwlBuf:            make([]byte, 0, 4096),

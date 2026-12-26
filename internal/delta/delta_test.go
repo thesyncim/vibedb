@@ -317,6 +317,45 @@ func TestXORCompressAndFailClosed(t *testing.T) {
 	}
 }
 
+func TestLogCommitIndexFullDoesNotWriteOrAdvance(t *testing.T) {
+	disk := &memCrashDisk{}
+	log, err := NewLog(disk, LogConfig{
+		LeafBytes:     4096,
+		MaxBloatRatio: 100.0,
+		MaxLeaves:     16,
+		MaxDeltas:     32,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 16)
+	capEntries := log.Index().Cap()
+	for i := range capEntries {
+		binary.LittleEndian.PutUint16(payload[0:2], uint16(i+1))
+		if _, err := log.Commit(Record{
+			Header:  Header{LeafID: 1, CommitTS: uint32(i + 1), OpCount: 1, ColMask: 1},
+			Payload: payload,
+		}); err != nil {
+			t.Fatalf("Commit(%d): %v", i, err)
+		}
+	}
+	tailBefore := log.TailOffset()
+	lsnBefore := log.NextLSN()
+	recsBefore := log.Stats().DeltaRecords
+
+	binary.LittleEndian.PutUint16(payload[0:2], uint16(capEntries+100))
+	if _, err := log.Commit(Record{
+		Header:  Header{LeafID: 1, CommitTS: 999, OpCount: 1, ColMask: 1},
+		Payload: payload,
+	}); !errors.Is(err, ErrIndexFull) {
+		t.Fatalf("expected ErrIndexFull, got %v", err)
+	}
+	if log.TailOffset() != tailBefore || log.NextLSN() != lsnBefore || log.Stats().DeltaRecords != recsBefore {
+		t.Fatalf("failed Commit mutated log state: tail=%d/%d lsn=%d/%d recs=%d/%d",
+			log.TailOffset(), tailBefore, log.NextLSN(), lsnBefore, log.Stats().DeltaRecords, recsBefore)
+	}
+}
+
 func TestDeltaIndexBackwardShiftAndZeroAllocs(t *testing.T) {
 	idx := NewDeltaIndex(32, 256)
 	for i := range 200 {

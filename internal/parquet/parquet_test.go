@@ -773,3 +773,11 @@ func TestParquetBoundsAndDuplicateDictFailClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteParquetRejectsNullsOnRequiredColumn(t *testing.T) {
+	schema := Schema{Columns: []ColumnSchema{{Name: "a", Type: TypeInt64, Optional: false}}}
+	cols := []ColumnInput{{Int64s: []int64{1, 2, 3}, Valid: []bool{true, false, true}}}
+	if _, err := WriteParquet(nil, schema, cols, WriteOptions{RowGroupRows: 3}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("required column with null err=%v, want ErrInvalidInput", err)
+	}
+}

@@ -360,3 +360,35 @@ func TestRecoverUltraEngineRejectsCorruptBankBounds(t *testing.T) {
 		t.Fatalf("mismatched IPM1 leaf dimensions err=%v, want ErrNoValidSuperblock", err)
 	}
 }
+
+func TestUltraComposeWarmFlushWELBytesNonNegative(t *testing.T) {
+	const rows = 256
+	cfg, cols := makeFormulaFixture(rows)
+	disk := sim.NewDisk(1 << 20)
+	eng, err := NewUltraEngine(cfg, cols, disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First flush: large dirty batch grows welBuf.
+	for r := range 64 {
+		sub := uint64(500 + r*13)
+		if _, err := eng.Update(r, []uint64{sub, sub / 10, sub + sub/10, 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st1, err := eng.Flush(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Second warm flush: single dirty row yields smaller welBuf than st1.WELBytes.
+	if _, err := eng.Update(0, []uint64{999, 99, 1098, 2}); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := eng.Flush(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.WELBytes <= 0 || st2.WELBytes >= st1.WELBytes {
+		t.Fatalf("expected 0 < st2.WELBytes (%d) < st1.WELBytes (%d)", st2.WELBytes, st1.WELBytes)
+	}
+}

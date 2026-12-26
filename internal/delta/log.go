@@ -172,6 +172,16 @@ func (l *Log) NextLSN() uint32 { return l.nextLSN }
 // and folds its leaf inline if pending delta bytes reach >= β * LeafBytes.
 // Allocates 0 B/op, 0 allocs/op warm when not triggering an unexpected resize.
 func (l *Log) Commit(r Record) (uint64, error) {
+	lid := r.Header.LeafID
+	var keyFP uint16
+	if int(lid) < len(l.pendingBytes) {
+		keyFP = PayloadKeyFingerprint(r.Payload)
+		if l.idx.Len() >= l.idx.Cap() {
+			if _, exists := l.idx.Lookup(lid, keyFP); !exists {
+				return 0, ErrIndexFull
+			}
+		}
+	}
 	if r.Header.LSN == 0 {
 		r.Header.LSN = l.nextLSN
 	}
@@ -201,9 +211,7 @@ func (l *Log) Commit(r Record) (uint64, error) {
 	l.stats.DeviceBytesWritten += devLen
 	l.stats.DeltaRecords++
 
-	lid := r.Header.LeafID
 	if int(lid) < len(l.pendingBytes) {
-		keyFP := PayloadKeyFingerprint(r.Payload)
 		if err := l.idx.Put(lid, keyFP, off); err != nil {
 			return 0, err
 		}
