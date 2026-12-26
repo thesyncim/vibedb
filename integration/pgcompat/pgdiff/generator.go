@@ -261,22 +261,18 @@ func (g *sqlGen) genDML() Statement {
 	case 1:
 		// INSERT ... ON CONFLICT (id) DO UPDATE / DO NOTHING.
 		targetID := 1 + g.rng.IntN(g.maxParentID+2)
+		action := "DO NOTHING"
 		if g.rng.IntN(2) == 0 {
-			return Statement{
-				SQL: fmt.Sprintf(
-					"INSERT INTO %s (id, code, grp, val, amt, active) VALUES (%d, %s, %d, %s, %s, %s) "+
-						"ON CONFLICT (id) DO UPDATE SET val = COALESCE(EXCLUDED.val, %s.val), grp = EXCLUDED.grp, active = EXCLUDED.active",
-					g.pTable, targetID, g.codeLit(g.allocID()), 1+g.rng.IntN(4),
-					g.nullableInt(-20, 150), g.nullableNumeric(), g.nullableBool(), g.pTable,
-				),
-				Kind: StmtDML,
-			}
+			action = fmt.Sprintf(
+				"DO UPDATE SET val = COALESCE(EXCLUDED.val, %s.val), grp = EXCLUDED.grp, active = EXCLUDED.active",
+				g.pTable,
+			)
 		}
 		return Statement{
 			SQL: fmt.Sprintf(
-				"INSERT INTO %s (id, code, grp, val, amt, active) VALUES (%d, %s, %d, %s, %s, %s) ON CONFLICT (id) DO NOTHING",
+				"INSERT INTO %s (id, code, grp, val, amt, active) VALUES (%d, %s, %d, %s, %s, %s) ON CONFLICT (id) %s",
 				g.pTable, targetID, g.codeLit(g.allocID()), 1+g.rng.IntN(4),
-				g.nullableInt(-20, 150), g.nullableNumeric(), g.nullableBool(),
+				g.nullableInt(-20, 150), g.nullableNumeric(), g.nullableBool(), action,
 			),
 			Kind: StmtDML,
 		}

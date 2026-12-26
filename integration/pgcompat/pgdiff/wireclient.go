@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -317,7 +318,9 @@ func (c *Client) startup(cfg DSNConfig) error {
 	}
 
 	var body bytes.Buffer
-	_ = binary.Write(&body, binary.BigEndian, int32(196608)) // protocol 3.0
+	var proto [4]byte
+	binary.BigEndian.PutUint32(proto[:], 196608) // protocol 3.0
+	body.Write(proto[:])
 	writeCString(&body, "user")
 	writeCString(&body, cfg.User)
 	if cfg.Database != "" {
@@ -330,11 +333,12 @@ func (c *Client) startup(cfg DSNConfig) error {
 	writeCString(&body, cfg.ApplicationName)
 	body.WriteByte(0)
 
-	var frame bytes.Buffer
-	_ = binary.Write(&frame, binary.BigEndian, int32(body.Len()+4))
-	frame.Write(body.Bytes())
-
-	if _, err := c.bw.Write(frame.Bytes()); err != nil {
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(body.Len()+4))
+	if _, err := c.bw.Write(lenBuf[:]); err != nil {
+		return fmt.Errorf("write startup length: %w", err)
+	}
+	if _, err := c.bw.Write(body.Bytes()); err != nil {
 		return fmt.Errorf("write startup: %w", err)
 	}
 	if err := c.bw.Flush(); err != nil {
@@ -369,14 +373,7 @@ func (c *Client) startup(cfg DSNConfig) error {
 				}
 			case 10: // AuthenticationSASL
 				mechs := parseCStringList(payload[4:])
-				hasScram := false
-				for _, m := range mechs {
-					if m == "SCRAM-SHA-256" {
-						hasScram = true
-						break
-					}
-				}
-				if !hasScram {
+				if !slices.Contains(mechs, "SCRAM-SHA-256") {
 					return fmt.Errorf("unsupported SASL mechanisms: %v", mechs)
 				}
 				scram, err = newScramClient(cfg.Password)
@@ -588,7 +585,7 @@ func parseRowDescription(b []byte) ([]ColumnDesc, error) {
 		}
 		name := string(b[off : off+nul])
 		off += nul + 1
-		if off+18 > len(b) {
+		if len(b)-off < 18 {
 			return nil, errors.New("truncated column metadata in RowDescription")
 		}
 		// tableOID(4), attrNum(2), typeOID(4), typeSize(2), typeMod(4), format(2)
@@ -617,7 +614,7 @@ func parseDataRow(b []byte) ([]Cell, error) {
 			continue
 		}
 		n := int(fieldLen)
-		if off+n > len(b) {
+		if n > len(b)-off {
 			return nil, errors.New("truncated DataRow field value")
 		}
 		raw := make([]byte, n)

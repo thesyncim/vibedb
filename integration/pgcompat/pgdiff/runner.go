@@ -3,6 +3,7 @@ package pgdiff
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -278,9 +279,7 @@ func runSession(
 	runCleanup()
 	defer runCleanup()
 
-	all := make([]Statement, 0, len(plan.Setup)+len(plan.Queries))
-	all = append(all, plan.Setup...)
-	all = append(all, plan.Queries...)
+	all := slices.Concat(plan.Setup, plan.Queries)
 
 	// Keep only DDL and mutating DML statements in the minimal history needed
 	// to reproduce a failing statement.
@@ -309,8 +308,6 @@ func runSession(
 
 		comp := CompareResults(pgRes, vibeRes, stmt.Ordered)
 		if !comp.Match {
-			histCopy := make([]string, len(history))
-			copy(histCopy, history)
 			return &Mismatch{
 				Seed:           plan.Seed,
 				SeedHex:        fmt.Sprintf("0x%016x", plan.Seed),
@@ -320,7 +317,7 @@ func runSession(
 				Reason:         comp.Reason,
 				Ordered:        stmt.Ordered,
 				SQL:            stmt.SQL,
-				History:        histCopy,
+				History:        slices.Clone(history),
 				Postgres:       summarizeResult(pgRes, comp.PGRows),
 				VibeDB:         summarizeResult(vibeRes, comp.VibeRows),
 			}, nil

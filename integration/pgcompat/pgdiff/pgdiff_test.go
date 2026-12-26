@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -263,18 +264,14 @@ func TestCanonicalizeAndCompare(t *testing.T) {
 func TestGeneratorDeterminismAndCoverage(t *testing.T) {
 	p1 := pgdiff.GenerateSession(0xdeadbeef01, 60)
 	p2 := pgdiff.GenerateSession(0xdeadbeef01, 60)
-	if len(p1.Setup) != len(p2.Setup) || len(p1.Queries) != len(p2.Queries) {
-		t.Fatalf("session length mismatch for identical seed")
+	if !slices.Equal(p1.Setup, p2.Setup) {
+		t.Fatalf("setup not deterministic for identical seed")
 	}
-	for i := range p1.Setup {
-		if p1.Setup[i] != p2.Setup[i] {
-			t.Fatalf("setup[%d] not deterministic: %+v vs %+v", i, p1.Setup[i], p2.Setup[i])
-		}
+	if !slices.Equal(p1.Queries, p2.Queries) {
+		t.Fatalf("queries not deterministic for identical seed")
 	}
-	for i := range p1.Queries {
-		if p1.Queries[i] != p2.Queries[i] {
-			t.Fatalf("queries[%d] not deterministic: %+v vs %+v", i, p1.Queries[i], p2.Queries[i])
-		}
+	if !slices.Equal(p1.Cleanup, p2.Cleanup) {
+		t.Fatalf("cleanup not deterministic for identical seed")
 	}
 
 	var corpus strings.Builder
@@ -330,44 +327,68 @@ func TestGeneratorDeterminismAndCoverage(t *testing.T) {
 	}
 }
 
-func startInProcessVibeDB(t *testing.T) (dsn string, cleanup func()) {
+func requireLivePostgresDSN(t *testing.T) string {
+	t.Helper()
+	dsn := strings.TrimSpace(os.Getenv("VIBEDB_PGDIFF_PG_DSN"))
+	if dsn == "" {
+		t.Skip("VIBEDB_PGDIFF_PG_DSN not set")
+	}
+	return dsn
+}
+
+func dialTestClient(t *testing.T, ctx context.Context, dsn string) *pgdiff.Client {
+	t.Helper()
+	c, err := pgdiff.Dial(ctx, dsn)
+	if err != nil {
+		t.Fatalf("dial client: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("close client: %v", err)
+		}
+	})
+	return c
+}
+
+func startInProcessVibeDB(t *testing.T) string {
 	t.Helper()
 	return startInProcessVibeDBWithAuth(t, pgwire.Trust(), "regress", "")
 }
 
-func startInProcessVibeDBWithAuth(t *testing.T, auth pgwire.Authenticator, user, password string) (dsn string, cleanup func()) {
+func startInProcessVibeDBWithAuth(t *testing.T, auth pgwire.Authenticator, user, password string) string {
 	t.Helper()
 	catalogPath := filepath.Join(t.TempDir(), "catalog.vdb")
 	db, err := vibedriver.Open(catalogPath)
 	if err != nil {
 		t.Fatalf("open vibedb catalog: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close vibedb catalog: %v", err)
+		}
+	})
 	srv, err := pgwire.NewServer(db, pgwire.Options{
 		Auth:     auth,
 		Database: "",
 	})
 	if err != nil {
-		_ = db.Close()
 		t.Fatalf("new pgwire server: %v", err)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		_ = srv.Close()
-		_ = db.Close()
+		if closeErr := srv.Close(); closeErr != nil {
+			t.Errorf("close pgwire server after listen failure: %v", closeErr)
+		}
 		t.Fatalf("listen loopback: %v", err)
 	}
 	done := make(chan error, 1)
 	go func() {
 		done <- srv.Serve(ln)
 	}()
-
-	addr := ln.Addr().String()
-	cred := user
-	if password != "" {
-		cred = user + ":" + password
-	}
-	return fmt.Sprintf("postgres://%s@%s/regression?sslmode=disable", cred, addr), func() {
-		_ = srv.Close()
+	t.Cleanup(func() {
+		if err := srv.Close(); err != nil {
+			t.Errorf("close pgwire server: %v", err)
+		}
 		select {
 		case err := <-done:
 			if err != nil && !errors.Is(err, pgwire.ErrServerClosed) {
@@ -376,19 +397,21 @@ func startInProcessVibeDBWithAuth(t *testing.T, auth pgwire.Authenticator, user,
 		case <-time.After(5 * time.Second):
 			t.Errorf("timed out waiting for pgwire server shutdown")
 		}
-		if err := db.Close(); err != nil {
-			t.Errorf("close vibedb catalog: %v", err)
-		}
+	})
+
+	addr := ln.Addr().String()
+	cred := user
+	if password != "" {
+		cred = user + ":" + password
 	}
+	return fmt.Sprintf("postgres://%s@%s/regression?sslmode=disable", cred, addr)
 }
 
 func TestSelfDifferentialInProcessVibeDB(t *testing.T) {
-	dsnA, stopA := startInProcessVibeDB(t)
-	defer stopA()
-	dsnB, stopB := startInProcessVibeDB(t)
-	defer stopB()
+	dsnA := startInProcessVibeDB(t)
+	dsnB := startInProcessVibeDB(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 
 	dial := func(dsn string) pgdiff.EndpointDialer {
@@ -500,17 +523,12 @@ func TestWireClientSCRAMSHA256(t *testing.T) {
 		return pgwire.Verifier{}, false, nil
 	})
 
-	dsn, stop := startInProcessVibeDBWithAuth(t, auth, "pgdiff_user", "correct-horse-battery")
-	defer stop()
+	dsn := startInProcessVibeDBWithAuth(t, auth, "pgdiff_user", "correct-horse-battery")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	client, err := pgdiff.Dial(ctx, dsn)
-	if err != nil {
-		t.Fatalf("SCRAM Dial with valid credentials failed: %v", err)
-	}
-	defer func() { _ = client.Close() }()
+	client := dialTestClient(t, ctx, dsn)
 
 	res, err := client.Exec(ctx, "SELECT 42 AS answer")
 	if err != nil {
@@ -536,7 +554,6 @@ func TestWireClientCleartextAndMD5Auth(t *testing.T) {
 	runMockAuth := func(t *testing.T, authType int32, salt [4]byte, wantResp string) {
 		t.Helper()
 		clientConn, serverConn := net.Pipe()
-		defer func() { _ = serverConn.Close() }()
 
 		srvErr := make(chan error, 1)
 		go func() {
@@ -579,6 +596,10 @@ func TestWireClientCleartextAndMD5Auth(t *testing.T) {
 				return
 			}
 			pLen := int(binary.BigEndian.Uint32(hdr[1:5]))
+			if pLen < 4 {
+				srvErr <- fmt.Errorf("bad password message len %d", pLen)
+				return
+			}
 			pwBuf := make([]byte, pLen-4)
 			if _, err := io.ReadFull(serverConn, pwBuf); err != nil {
 				srvErr <- err
@@ -600,7 +621,7 @@ func TestWireClientCleartextAndMD5Auth(t *testing.T) {
 			srvErr <- nil
 		}()
 
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		c, err := pgdiff.NewClientFromConn(ctx, clientConn, pgdiff.DSNConfig{
 			User:     "alice",
@@ -608,9 +629,13 @@ func TestWireClientCleartextAndMD5Auth(t *testing.T) {
 			Database: "testdb",
 		})
 		if err != nil {
+			_ = clientConn.Close()
+			<-srvErr
 			t.Fatalf("NewClientFromConn (auth=%d): %v", authType, err)
 		}
-		_ = c.Close()
+		if err := c.Close(); err != nil {
+			t.Errorf("close client (auth=%d): %v", authType, err)
+		}
 		if err := <-srvErr; err != nil {
 			t.Fatalf("mock auth server (auth=%d): %v", authType, err)
 		}
@@ -633,21 +658,16 @@ func TestWireClientCleartextAndMD5Auth(t *testing.T) {
 // generated by GenerateSession is syntactically and semantically valid in VibeDB:
 // only intentional integrity-constraint violations (SQLSTATE class 23xxx) may error.
 func TestGeneratedSQLHasNoSyntaxOrBindingErrors(t *testing.T) {
-	dsn, stop := startInProcessVibeDB(t)
-	defer stop()
+	dsn := startInProcessVibeDB(t)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	client, err := pgdiff.Dial(ctx, dsn)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
-	}
-	defer func() { _ = client.Close() }()
+	client := dialTestClient(t, ctx, dsn)
 
 	for seedIdx := uint64(0); seedIdx < 10; seedIdx++ {
 		plan := pgdiff.GenerateSession(pgdiff.DefaultBaseSeed+seedIdx*0x9e3779b97f4a7c15, 60)
-		all := append(append([]pgdiff.Statement{}, plan.Setup...), plan.Queries...)
+		all := slices.Concat(plan.Setup, plan.Queries)
 		for i, stmt := range all {
 			res, err := client.Exec(ctx, stmt.SQL)
 			if err != nil {
@@ -661,7 +681,11 @@ func TestGeneratedSQLHasNoSyntaxOrBindingErrors(t *testing.T) {
 			}
 		}
 		for _, cl := range plan.Cleanup {
-			_, _ = client.Exec(ctx, cl.SQL)
+			if res, err := client.Exec(ctx, cl.SQL); err != nil {
+				t.Errorf("seed %d cleanup transport error: %v (sql=%s)", seedIdx, err, cl.SQL)
+			} else if res.Err != nil {
+				t.Errorf("seed %d cleanup SQL error [%s]: %s (sql=%s)", seedIdx, res.Err.Code, res.Err.Message, cl.SQL)
+			}
 		}
 	}
 }
@@ -669,15 +693,10 @@ func TestGeneratedSQLHasNoSyntaxOrBindingErrors(t *testing.T) {
 // TestLivePostgresDifferential runs the differential oracle against a live
 // PostgreSQL 18.6 instance when VIBEDB_PGDIFF_PG_DSN is provided in the environment.
 func TestLivePostgresDifferential(t *testing.T) {
-	pgDSN := strings.TrimSpace(os.Getenv("VIBEDB_PGDIFF_PG_DSN"))
-	if pgDSN == "" {
-		t.Skip("VIBEDB_PGDIFF_PG_DSN not set")
-	}
+	pgDSN := requireLivePostgresDSN(t)
+	vibeDSN := startInProcessVibeDB(t)
 
-	vibeDSN, stopVibe := startInProcessVibeDB(t)
-	defer stopVibe()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 
 	report, err := pgdiff.Run(ctx, pgdiff.Config{

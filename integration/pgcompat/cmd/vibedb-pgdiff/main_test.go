@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,28 +21,34 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
-func startTestServer(t *testing.T) (string, func()) {
+func startTestServer(t *testing.T) string {
 	t.Helper()
 	db, err := vibedriver.Open(filepath.Join(t.TempDir(), "catalog.vdb"))
 	if err != nil {
 		t.Fatalf("open catalog: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close catalog: %v", err)
+		}
+	})
 	srv, err := pgwire.NewServer(db, pgwire.Options{Auth: pgwire.Trust()})
 	if err != nil {
-		_ = db.Close()
 		t.Fatalf("new pgwire server: %v", err)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		_ = srv.Close()
-		_ = db.Close()
+		if closeErr := srv.Close(); closeErr != nil {
+			t.Errorf("close pgwire server after listen failure: %v", closeErr)
+		}
 		t.Fatalf("listen: %v", err)
 	}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ln) }()
-
-	return fmt.Sprintf("postgres://regress@%s/regression?sslmode=disable", ln.Addr().String()), func() {
-		_ = srv.Close()
+	t.Cleanup(func() {
+		if err := srv.Close(); err != nil {
+			t.Errorf("close pgwire server: %v", err)
+		}
 		select {
 		case err := <-done:
 			if err != nil && !errors.Is(err, pgwire.ErrServerClosed) {
@@ -50,8 +57,22 @@ func startTestServer(t *testing.T) (string, func()) {
 		case <-time.After(5 * time.Second):
 			t.Errorf("server shutdown timeout")
 		}
-		_ = db.Close()
+	})
+
+	return fmt.Sprintf("postgres://regress@%s/regression?sslmode=disable", ln.Addr().String())
+}
+
+func readReport(t *testing.T, path string) pgdiff.Report {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read json report %s: %v", path, err)
 	}
+	var report pgdiff.Report
+	if err := vibejson.Unmarshal(raw, &report); err != nil {
+		t.Fatalf("unmarshal json report %s: %v", path, err)
+	}
+	return report
 }
 
 func TestCLIMissingFlagsExit2(t *testing.T) {
@@ -63,10 +84,8 @@ func TestCLIMissingFlagsExit2(t *testing.T) {
 }
 
 func TestCLISeedReplayAndJSONReport(t *testing.T) {
-	dsnA, stopA := startTestServer(t)
-	defer stopA()
-	dsnB, stopB := startTestServer(t)
-	defer stopB()
+	dsnA := startTestServer(t)
+	dsnB := startTestServer(t)
 
 	reportPath := filepath.Join(t.TempDir(), "pgdiff-report.json")
 	code := runWith([]string{
@@ -86,14 +105,7 @@ func TestCLISeedReplayAndJSONReport(t *testing.T) {
 		t.Fatalf("expected exit code 0 for self-diff replay, got %d", code)
 	}
 
-	raw, err := os.ReadFile(reportPath)
-	if err != nil {
-		t.Fatalf("read json report: %v", err)
-	}
-	var report pgdiff.Report
-	if err := vibejson.Unmarshal(raw, &report); err != nil {
-		t.Fatalf("unmarshal json report: %v", err)
-	}
+	report := readReport(t, reportPath)
 	if report.SeedsRun != 1 || report.MismatchCount != 0 || report.StatementsExecuted < 25 {
 		t.Fatalf("unexpected report: %+v", report)
 	}
@@ -102,27 +114,60 @@ func TestCLISeedReplayAndJSONReport(t *testing.T) {
 // startDivergingMockPGServer starts a minimal PostgreSQL v3 wire server that
 // accepts DDL/DML with CommandComplete and returns a single bogus row on SELECT,
 // guaranteeing a deterministic differential mismatch against VibeDB.
-func startDivergingMockPGServer(t *testing.T) (string, func()) {
+func startDivergingMockPGServer(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen mock pg: %v", err)
 	}
-	done := make(chan struct{})
+	var (
+		mu    sync.Mutex
+		conns = make(map[net.Conn]struct{})
+		wg    sync.WaitGroup
+	)
+	wg.Add(1)
 	go func() {
-		defer close(done)
+		defer wg.Done()
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			go handleDivergingConn(conn)
+			mu.Lock()
+			conns[conn] = struct{}{}
+			mu.Unlock()
+			wg.Add(1)
+			go func() {
+				defer func() {
+					mu.Lock()
+					delete(conns, conn)
+					mu.Unlock()
+					wg.Done()
+				}()
+				handleDivergingConn(conn)
+			}()
 		}
 	}()
-	return fmt.Sprintf("postgres://postgres@%s/postgres?sslmode=disable", ln.Addr().String()), func() {
-		_ = ln.Close()
-		<-done
-	}
+	t.Cleanup(func() {
+		if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Errorf("close mock pg listener: %v", err)
+		}
+		mu.Lock()
+		for c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	})
+	return fmt.Sprintf("postgres://postgres@%s/postgres?sslmode=disable", ln.Addr().String())
+}
+
+func writePGMsg(w *bytes.Buffer, tag byte, body []byte) {
+	w.WriteByte(tag)
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(4+len(body)))
+	w.Write(lenBuf[:])
+	w.Write(body)
 }
 
 func handleDivergingConn(conn net.Conn) {
@@ -148,6 +193,9 @@ func handleDivergingConn(conn net.Conn) {
 			return
 		}
 		mLen := int(binary.BigEndian.Uint32(hdr[1:5]))
+		if mLen < 4 {
+			return
+		}
 		payload := make([]byte, mLen-4)
 		if len(payload) > 0 {
 			if _, err := io.ReadFull(conn, payload); err != nil {
@@ -172,31 +220,21 @@ func handleDivergingConn(conn net.Conn) {
 				_ = binary.Write(&rd, binary.BigEndian, int16(4))  // typeSize
 				_ = binary.Write(&rd, binary.BigEndian, int32(-1)) // typeMod
 				_ = binary.Write(&rd, binary.BigEndian, int16(0))  // format text
-				resp.WriteByte('T')
-				_ = binary.Write(&resp, binary.BigEndian, int32(4+rd.Len()))
-				resp.Write(rd.Bytes())
+				writePGMsg(&resp, 'T', rd.Bytes())
 
 				// DataRow: 1 cell "999999"
 				var dr bytes.Buffer
 				_ = binary.Write(&dr, binary.BigEndian, int16(1))
 				_ = binary.Write(&dr, binary.BigEndian, int32(6))
 				dr.WriteString("999999")
-				resp.WriteByte('D')
-				_ = binary.Write(&resp, binary.BigEndian, int32(4+dr.Len()))
-				resp.Write(dr.Bytes())
-
-				tag := "SELECT 1\x00"
-				resp.WriteByte('C')
-				_ = binary.Write(&resp, binary.BigEndian, int32(4+len(tag)))
-				resp.WriteString(tag)
+				writePGMsg(&resp, 'D', dr.Bytes())
+				writePGMsg(&resp, 'C', []byte("SELECT 1\x00"))
 			} else {
 				tag := "OK\x00"
 				if strings.HasPrefix(strings.ToUpper(sql), "CREATE TABLE ") {
 					tag = "CREATE TABLE\x00"
 				}
-				resp.WriteByte('C')
-				_ = binary.Write(&resp, binary.BigEndian, int32(4+len(tag)))
-				resp.WriteString(tag)
+				writePGMsg(&resp, 'C', []byte(tag))
 			}
 			resp.Write([]byte{'Z', 0, 0, 0, 5, 'I'})
 			if _, err := conn.Write(resp.Bytes()); err != nil {
@@ -207,10 +245,8 @@ func handleDivergingConn(conn net.Conn) {
 }
 
 func TestCLIDivergenceExit1AndReproducer(t *testing.T) {
-	vibeDSN, stopVibe := startTestServer(t)
-	defer stopVibe()
-	mockPGDSN, stopPG := startDivergingMockPGServer(t)
-	defer stopPG()
+	vibeDSN := startTestServer(t)
+	mockPGDSN := startDivergingMockPGServer(t)
 
 	reportPath := filepath.Join(t.TempDir(), "divergence-report.json")
 	code := run([]string{
@@ -224,14 +260,7 @@ func TestCLIDivergenceExit1AndReproducer(t *testing.T) {
 		t.Fatalf("expected exit code 1 on divergence, got %d", code)
 	}
 
-	raw, err := os.ReadFile(reportPath)
-	if err != nil {
-		t.Fatalf("read divergence json report: %v", err)
-	}
-	var report pgdiff.Report
-	if err := vibejson.Unmarshal(raw, &report); err != nil {
-		t.Fatalf("unmarshal divergence json report: %v", err)
-	}
+	report := readReport(t, reportPath)
 	if report.MismatchCount != 1 || len(report.Mismatches) != 1 {
 		t.Fatalf("expected 1 mismatch in report, got %+v", report)
 	}

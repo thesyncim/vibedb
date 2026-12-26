@@ -162,7 +162,6 @@ func CanonicalizeRows(res QueryResult) [][]CanonicalValue {
 const repeatingDecimalScale = 12
 
 var (
-	bigZero            = big.NewInt(0)
 	bigOne             = big.NewInt(1)
 	bigTwo             = big.NewInt(2)
 	bigFive            = big.NewInt(5)
@@ -222,14 +221,14 @@ func ratToExactDecimal(r *big.Rat) (string, bool) {
 }
 
 func stripFactor(n, factor *big.Int) (*big.Int, int) {
-	rem := new(big.Int)
+	q, rem := new(big.Int), new(big.Int)
 	count := 0
 	for {
-		q, m := new(big.Int).QuoRem(n, factor, rem)
-		if m.Cmp(bigZero) != 0 {
+		q.QuoRem(n, factor, rem)
+		if rem.Sign() != 0 {
 			return n, count
 		}
-		n = q
+		n, q = q, n
 		count++
 	}
 }
@@ -414,32 +413,21 @@ func CompareResults(pgRes, vibeRes QueryResult, ordered bool) Comparison {
 		}
 	}
 
-	if ordered {
-		for i := range pgRows {
-			if !equalCanonicalRows(pgRows[i], vibeRows[i]) {
-				return Comparison{
-					Match:    false,
-					Kind:     MismatchRowOrder,
-					Reason:   fmt.Sprintf("ordered row %d differs: PostgreSQL=%s vs VibeDB=%s", i, formatRow(pgRows[i]), formatRow(vibeRows[i])),
-					PGRows:   pgRows,
-					VibeRows: vibeRows,
-				}
-			}
-		}
-		return Comparison{Match: true, PGRows: pgRows, VibeRows: vibeRows}
+	pgCmp, vibeCmp := pgRows, vibeRows
+	kind, desc, suffix := MismatchRowOrder, "ordered row", ""
+	if !ordered {
+		// Bag (multiset) comparison: sort copies deterministically.
+		pgCmp = slices.Clone(pgRows)
+		vibeCmp = slices.Clone(vibeRows)
+		slices.SortFunc(pgCmp, compareCanonicalRows)
+		slices.SortFunc(vibeCmp, compareCanonicalRows)
+		kind, desc, suffix = MismatchRowBag, "bag row", " after sorting"
 	}
-
-	// Bag (multiset) comparison: sort copies deterministically.
-	pgSorted := slices.Clone(pgRows)
-	vibeSorted := slices.Clone(vibeRows)
-	slices.SortFunc(pgSorted, compareCanonicalRows)
-	slices.SortFunc(vibeSorted, compareCanonicalRows)
-	for i := range pgSorted {
-		if !equalCanonicalRows(pgSorted[i], vibeSorted[i]) {
+	for i := range pgCmp {
+		if !equalCanonicalRows(pgCmp[i], vibeCmp[i]) {
 			return Comparison{
-				Match:    false,
-				Kind:     MismatchRowBag,
-				Reason:   fmt.Sprintf("bag row %d differs after sorting: PostgreSQL=%s vs VibeDB=%s", i, formatRow(pgSorted[i]), formatRow(vibeSorted[i])),
+				Kind:     kind,
+				Reason:   fmt.Sprintf("%s %d differs%s: PostgreSQL=%s vs VibeDB=%s", desc, i, suffix, formatRow(pgCmp[i]), formatRow(vibeCmp[i])),
 				PGRows:   pgRows,
 				VibeRows: vibeRows,
 			}

@@ -2,7 +2,6 @@ package pgdiff_test
 
 import (
 	"context"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -14,25 +13,13 @@ import (
 // an existing reference database. Both servers execute identical DML. Check
 // the command tag even for updates without RETURNING or without matched rows.
 func TestLivePostgresUpdates(t *testing.T) {
-	dsn := strings.TrimSpace(os.Getenv("VIBEDB_PGDIFF_PG_DSN"))
-	if dsn == "" {
-		t.Skip("VIBEDB_PGDIFF_PG_DSN not set")
-	}
-	vibeDSN, stop := startInProcessVibeDB(t)
-	defer stop()
+	dsn := requireLivePostgresDSN(t)
+	vibeDSN := startInProcessVibeDB(t)
 	for _, mode := range []string{"temporary", "durable"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
-			connect := func(dsn string) *pgdiff.Client {
-				c, err := pgdiff.Dial(ctx, dsn)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = c.Close() })
-				return c
-			}
-			pg, vibe := connect(dsn), connect(vibeDSN)
+			pg, vibe := dialTestClient(t, ctx, dsn), dialTestClient(t, ctx, vibeDSN)
 			exec := func(t *testing.T, c *pgdiff.Client, sql string) pgdiff.QueryResult {
 				t.Helper()
 				result, err := c.Exec(ctx, sql)
