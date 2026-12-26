@@ -60,7 +60,7 @@ const frameMagicU32 uint32 = 'V'<<24 | 'D'<<16 | 'R'<<8 | 'F'
 // Inbound owns Message and detaches it from the caller's frame buffer. Exactly
 // one of Message, Authority and a nonzero Ping is set. Node is always the
 // authenticated sending node. Quiescence is a value, present (nonzero) only
-// beside an// empty-context heartbeat or heartbeat response. A ping has no Group and no
+// beside an empty-context heartbeat or heartbeat response. A ping has no Group and no
 // From: it proves only that Node's process and transport are alive, and Ping
 // is that process's boot incarnation.
 type Inbound struct {
@@ -695,17 +695,6 @@ func validateFrameGroup(group raftmember.GroupKey) error {
 		return fmt.Errorf("%w: incomplete group lineage", ErrInvalidFrame)
 	}
 	return nil
-}
-
-func classifyOrdinaryError(err error) error {
-	if errors.Is(err, raftmodel.ErrAdmissionBound) {
-		return fmt.Errorf("%w: %w", ErrFrameTooLarge, err)
-	}
-	var unsupported *raftmodel.UnsupportedError
-	if errors.As(err, &unsupported) {
-		return fmt.Errorf("%w: %w", ErrUnsupportedFrame, err)
-	}
-	return fmt.Errorf("%w: %w", ErrInvalidFrame, err)
 }
 
 func messageOverlapsAppendRegion(dst []byte, count int, message *pb.Message) bool {
