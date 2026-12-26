@@ -21,6 +21,7 @@ import (
 	"time"
 
 	competitive "github.com/thesyncim/vibedb/bench/competitive"
+	"github.com/thesyncim/vibedb/bench/competitive/cmd/internal/cmdutil"
 )
 
 const (
@@ -266,7 +267,7 @@ func executeMixed(cfg config, clients, repetition, position int) (observation, e
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.timeout)
 	defer cancel()
 	command := exec.CommandContext(ctx, cfg.mixedBin, args...)
-	command.Env = environmentWith(os.Environ(), "LC_ALL=C", "LANG=C")
+	command.Env = cmdutil.EnvironmentWith(os.Environ(), "LC_ALL=C", "LANG=C")
 	output := boundedBuffer{limit: maximumChildOutput}
 	command.Stdout = &output
 	stderr := boundedBuffer{limit: maximumChildOutput}
@@ -363,22 +364,6 @@ func parseMixedOutput(cfg config, clients int, value []byte) (uint64, uint64, ui
 		return 0, 0, 0, fmt.Errorf("mixed child operation calls=%d want=%d", operationCalls, cfg.operations)
 	}
 	return throughput, p999, maximum, nil
-}
-
-func environmentWith(base []string, overrides ...string) []string {
-	replaced := make(map[string]struct{}, len(overrides))
-	for _, override := range overrides {
-		name, _, _ := strings.Cut(override, "=")
-		replaced[name] = struct{}{}
-	}
-	result := make([]string, 0, len(base)+len(overrides))
-	for _, item := range base {
-		name, _, _ := strings.Cut(item, "=")
-		if _, ok := replaced[name]; !ok {
-			result = append(result, item)
-		}
-	}
-	return append(result, overrides...)
 }
 
 func parseFixedMilli(value string) (uint64, error) {

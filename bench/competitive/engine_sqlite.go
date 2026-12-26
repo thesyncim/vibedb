@@ -444,17 +444,19 @@ func (s *sqliteEngine) MaintenanceFloorDescription() string {
 }
 
 func (s *sqliteEngine) Close() error {
+	var errs []error
 	for _, st := range []*sql.Stmt{s.getStmt, s.putStmt, s.upsertStmt, s.deleteStmt, s.scanStmt, s.filterStmt} {
 		if st != nil {
-			_ = st.Close()
+			errs = append(errs, st.Close())
 		}
 	}
 	for _, st := range s.indexedStmt {
 		if st != nil {
-			_ = st.Close()
+			errs = append(errs, st.Close())
 		}
 	}
-	return s.db.Close()
+	errs = append(errs, s.db.Close())
+	return errors.Join(errs...)
 }
 
 // Session returns the engine itself: *sql.DB and every *sql.Stmt prepared on it

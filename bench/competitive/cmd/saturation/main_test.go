@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/bench/competitive/cmd/internal/cmdutil"
 )
 
 func TestParseClientLevelsRequiresExactDoubling(t *testing.T) {
@@ -60,7 +62,7 @@ vibedb/bulk-unified buffered-visible churn low inline 100 200 20 64 0 0 4 update
 }
 
 func TestEnvironmentWithRemovesAmbiguousDuplicates(t *testing.T) {
-	got := environmentWith([]string{"KEEP=yes", "LANG=old", "LC_ALL=old"}, "LC_ALL=C", "LANG=C")
+	got := cmdutil.EnvironmentWith([]string{"KEEP=yes", "LANG=old", "LC_ALL=old"}, "LC_ALL=C", "LANG=C")
 	want := []string{"KEEP=yes", "LC_ALL=C", "LANG=C"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("environment=%v want=%v", got, want)

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	competitive "github.com/thesyncim/vibedb/bench/competitive"
+	"github.com/thesyncim/vibedb/bench/competitive/cmd/internal/cmdutil"
 	"github.com/thesyncim/vibedb/bench/competitive/cmd/internal/hostmetrics"
 )
 
@@ -175,7 +176,7 @@ func measurePhase(cfg config, engine competitive.Engine, dir string, docs []comp
 		return phaseResult{}, fmt.Errorf("allocated %d exceeds %d", footprint.AllocatedBytes, cfg.maxAllocated)
 	}
 	slices.Sort(latencies)
-	return phaseResult{name: name, p999: percentile(latencies, 999, 1000), maximum: latencies[len(latencies)-1], elapsed: elapsed, allocated: footprint.AllocatedBytes, physicalKnown: known, physicalWrites: writes}, nil
+	return phaseResult{name: name, p999: cmdutil.Percentile(latencies, 999, 1000), maximum: latencies[len(latencies)-1], elapsed: elapsed, allocated: footprint.AllocatedBytes, physicalKnown: known, physicalWrites: writes}, nil
 }
 
 func parseFlags(args []string) (config, error) {
@@ -200,12 +201,4 @@ func parseFlags(args []string) (config, error) {
 		return cfg, errors.New("invalid snapshot pressure configuration")
 	}
 	return cfg, nil
-}
-
-func percentile(sorted []int64, numerator, denominator int) int64 {
-	index := (len(sorted)*numerator+denominator-1)/denominator - 1
-	if index < 0 {
-		index = 0
-	}
-	return sorted[index]
 }

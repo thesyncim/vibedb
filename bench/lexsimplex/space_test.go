@@ -63,10 +63,6 @@ func heapSnapshotBytes() (alloc, inuse, objs uint64) {
 	return m.HeapAlloc, m.HeapInuse, m.HeapObjects
 }
 
-func createSharedTempDir(pattern string) (string, error) {
-	return os.MkdirTemp("", pattern)
-}
-
 func TestMain(m *testing.M) {
 	code := m.Run()
 	if benchEnv.rowDB != nil {

@@ -1246,13 +1246,6 @@ func (r *OLAPRunner) RunHitsQ29(ds *HitsDataSet) QueryResult {
 	return QueryResult{Name: "CB-Q29", Rows: 1, Checksum: h, LeavesScan: ls, LeavesPrune: lp, BytesRead: bytesRead}
 }
 
-func boolI64(b bool) int64 {
-	if b {
-		return 1
-	}
-	return 0
-}
-
 // RunSOTAEngineProof exercises durable.SOTAEngine end-to-end (typed zero-JSON
 // Put -> Flush -> Checkpoint -> FilterSumInt64) and verifies exact parity.
 func RunSOTAEngineProof(dir string, rows int) (QueryResult, durable.SOTAEngineStats, error) {

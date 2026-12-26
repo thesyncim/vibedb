@@ -25,6 +25,7 @@ import (
 	"time"
 
 	competitive "github.com/thesyncim/vibedb/bench/competitive"
+	"github.com/thesyncim/vibedb/bench/competitive/cmd/internal/cmdutil"
 	"github.com/thesyncim/vibedb/bench/competitive/cmd/internal/mixedtelemetry"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -230,7 +231,7 @@ func main() {
 		PutLoop:          *putloop,
 	})
 	check(err)
-	defer engine.Close()
+	defer func() { check(engine.Close()) }()
 	check(engine.Load(docs))
 	// Start every workload from a recoverable baseline. This is a logical
 	// durability fence, not forced representation maintenance: Pebble uses its
@@ -346,7 +347,7 @@ func main() {
 	// Warmup must not consume the measured loss window or leave stable work
 	// queued for the timed operations to inherit.
 	check(engine.Checkpoint())
-	automaticCheckpointStart := automaticCheckpointCount(engine)
+	automaticCheckpointStart := cmdutil.AutomaticCheckpointCount(engine)
 	diagnosticStats := os.Getenv("VIBEDB_MIXED_INTERNAL_STATS") != ""
 	var (
 		runtimeBefore runtime.MemStats
@@ -370,7 +371,7 @@ func main() {
 	// timer. With -checkpoint-mutations=0 this is the one explicit checkpoint.
 	check(measuredCoord.finalFlush())
 	measuredNanos := time.Since(throughputStart).Nanoseconds()
-	automaticCheckpoints := automaticCheckpointCount(engine) - automaticCheckpointStart
+	automaticCheckpoints := cmdutil.AutomaticCheckpointCount(engine) - automaticCheckpointStart
 	var (
 		runtimeAfter runtime.MemStats
 		durableAfter durable.Stats
@@ -746,10 +747,6 @@ func measuredLogicalMutationBytes(states []*clientState, choices []int, docs []c
 	return total
 }
 
-type automaticCheckpointReporter interface {
-	AutomaticCheckpoints() uint64
-}
-
 type durableStatsReporter interface {
 	DurableStats() durable.Stats
 }
@@ -1016,14 +1013,6 @@ func counterDeltaKnown(before, after uint64) (uint64, bool) {
 		return 0, false
 	}
 	return after - before, true
-}
-
-func automaticCheckpointCount(engine competitive.Engine) uint64 {
-	reporter, ok := engine.(automaticCheckpointReporter)
-	if !ok {
-		return 0
-	}
-	return reporter.AutomaticCheckpoints()
 }
 
 func mutationCount(operation int) int {

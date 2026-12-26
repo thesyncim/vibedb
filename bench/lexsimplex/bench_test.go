@@ -3,6 +3,7 @@ package lexsimplex_test
 import (
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -26,7 +27,7 @@ var benchEnv sharedBenchEnv
 func getBenchEnv(b *testing.B) *sharedBenchEnv {
 	b.Helper()
 	benchEnv.once.Do(func() {
-		dir, err := makeTempBenchDir()
+		dir, err := os.MkdirTemp("", "vibedb-lexsimplex-bench-*")
 		if err != nil {
 			benchEnv.err = err
 			return
@@ -117,10 +118,6 @@ func getBenchEnv(b *testing.B) *sharedBenchEnv {
 		b.Fatalf("bench env init: %v", benchEnv.err)
 	}
 	return &benchEnv
-}
-
-func makeTempBenchDir() (string, error) {
-	return createSharedTempDir("vibedb-lexsimplex-bench-*")
 }
 
 func reportQPS(b *testing.B) {

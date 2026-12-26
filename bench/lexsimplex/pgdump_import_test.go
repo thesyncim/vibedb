@@ -404,9 +404,9 @@ ALTER TABLE public.cases OWNER TO lexsimplex;
 			if useInserts {
 				emitf("INSERT INTO public.diplomas (%s) VALUES (%d, %s, %s, %s, %s, %d, %s, %s, %s, %s, %s, %s, %s, %d, %s, %s);\n",
 					strings.Join(cols, ", "),
-					id, sqlLit(eli), sqlLit(shortCode), sqlLit(officialRef), sqlLit(title), 1,
-					sqlLit(pubDate), sqlOptLit(consURL), sqlLit(pdfURL), sqlLit(pdfSHA),
-					sqlLit(vertical), sqlLit(ts), sqlLit(ts), normRank, sqlLit(normKind), sqlLit(canonicalRef),
+					id, sqlQuote(eli), sqlQuote(shortCode), sqlQuote(officialRef), sqlQuote(title), 1,
+					sqlQuote(pubDate), sqlOptLit(consURL), sqlQuote(pdfURL), sqlQuote(pdfSHA),
+					sqlQuote(vertical), sqlQuote(ts), sqlQuote(ts), normRank, sqlQuote(normKind), sqlQuote(canonicalRef),
 				)
 			} else {
 				emit(joinCopyRow(
@@ -483,9 +483,9 @@ ALTER TABLE public.cases OWNER TO lexsimplex;
 			if useInserts {
 				emitf("INSERT INTO public.article_versions (%s) VALUES (%d, %d, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);\n",
 					strings.Join(cols, ", "),
-					id, diplomaID, sqlLit(artKey), sqlLit(artLabel), sqlLit(hier), sqlLit(body),
-					sqlLit(status), sqlLit(validRange), sqlLit(pubDate), sqlLit(sourceELI), sqlOptLit(verifiedBy),
-					sqlLit(denseVec), sqlLit(sparseVec), sqlLit(ts),
+					id, diplomaID, sqlQuote(artKey), sqlQuote(artLabel), sqlQuote(hier), sqlQuote(body),
+					sqlQuote(status), sqlQuote(validRange), sqlQuote(pubDate), sqlQuote(sourceELI), sqlOptLit(verifiedBy),
+					sqlQuote(denseVec), sqlQuote(sparseVec), sqlQuote(ts),
 				)
 			} else {
 				emit(joinCopyRow(
@@ -552,9 +552,9 @@ ALTER TABLE public.cases OWNER TO lexsimplex;
 			if useInserts {
 				emitf("INSERT INTO public.court_decisions (%s) VALUES (%d, %s, %s, %s, %s, %t, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);\n",
 					strings.Join(cols, ", "),
-					id, sqlLit(court), sqlLit(proc), sqlLit(decDate), sqlOptLit(rapp), isAUJ,
-					sqlLit(descPG), sqlLit(summary), sqlLit(fullText), sqlLit(srcURL), sqlLit(vert),
-					sqlLit(sumVec), sqlLit(ts), sqlLit(citedProcs), sqlLit(citedAUJs), sqlLit(citedArts),
+					id, sqlQuote(court), sqlQuote(proc), sqlQuote(decDate), sqlOptLit(rapp), isAUJ,
+					sqlQuote(descPG), sqlQuote(summary), sqlQuote(fullText), sqlQuote(srcURL), sqlQuote(vert),
+					sqlQuote(sumVec), sqlQuote(ts), sqlQuote(citedProcs), sqlQuote(citedAUJs), sqlQuote(citedArts),
 				)
 			} else {
 				emit(joinCopyRow(
@@ -598,8 +598,8 @@ ALTER TABLE public.cases OWNER TO lexsimplex;
 			if useInserts {
 				emitf("INSERT INTO public.legal_edges (%s) VALUES (%d, %s, %d, %s, %d, %s, %s, %s, %s);\n",
 					strings.Join(cols, ", "),
-					id, sqlLit("article"), srcID, sqlLit("diploma"), tgtID, sqlLit(rel),
-					sqlOptLit(effDate), sqlOptLit(notes), sqlLit(ts),
+					id, sqlQuote("article"), srcID, sqlQuote("diploma"), tgtID, sqlQuote(rel),
+					sqlOptLit(effDate), sqlOptLit(notes), sqlQuote(ts),
 				)
 			} else {
 				emit(joinCopyRow(
@@ -629,7 +629,7 @@ ALTER TABLE public.cases OWNER TO lexsimplex;
 			cited := fmt.Sprintf("%06d/20.1T8PRT.P1.S1", 1+(i%max(1, cfg.Decisions)))
 			hashFields(h, citing, cited)
 			if useInserts {
-				emitf("INSERT INTO public.decision_citations (%s) VALUES (%s, %s);\n", strings.Join(cols, ", "), sqlLit(citing), sqlLit(cited))
+				emitf("INSERT INTO public.decision_citations (%s) VALUES (%s, %s);\n", strings.Join(cols, ", "), sqlQuote(citing), sqlQuote(cited))
 			} else {
 				emit(joinCopyRow(copyEsc(citing), copyEsc(cited)))
 			}
@@ -658,7 +658,7 @@ ALTER TABLE public.cases OWNER TO lexsimplex;
 			hashFields(h, id, name, slug, plan)
 			if useInserts {
 				emitf("INSERT INTO public.workspaces (%s) VALUES (%s, %s, %s, %s, %s);\n",
-					strings.Join(cols, ", "), sqlLit(id), sqlLit(name), sqlLit(slug), sqlLit(plan), sqlLit(ts))
+					strings.Join(cols, ", "), sqlQuote(id), sqlQuote(name), sqlQuote(slug), sqlQuote(plan), sqlQuote(ts))
 			} else {
 				emit(joinCopyRow(id, copyEsc(name), slug, plan, ts))
 			}
@@ -691,8 +691,8 @@ ALTER TABLE public.cases OWNER TO lexsimplex;
 			if useInserts {
 				emitf("INSERT INTO public.cases (%s) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s);\n",
 					strings.Join(cols, ", "),
-					sqlLit(id), sqlLit(wsID), sqlLit(name), sqlLit(clientRef), sqlLit(notes),
-					sqlLit(tagsPG), sqlLit(metaJSON), sqlLit(ts), sqlLit(ts))
+					sqlQuote(id), sqlQuote(wsID), sqlQuote(name), sqlQuote(clientRef), sqlQuote(notes),
+					sqlQuote(tagsPG), sqlQuote(metaJSON), sqlQuote(ts), sqlQuote(ts))
 			} else {
 				emit(joinCopyRow(id, wsID, copyEsc(name), clientRef, copyEsc(notes), copyEsc(tagsPG), copyEsc(metaJSON), ts, ts))
 			}
@@ -873,15 +873,11 @@ func formatPGTextArray(elems ...string) string {
 	return sb.String()
 }
 
-func sqlLit(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
-}
-
 func sqlOptLit(s *string) string {
 	if s == nil {
 		return "NULL"
 	}
-	return sqlLit(*s)
+	return sqlQuote(*s)
 }
 
 func optStr(s *string) string {
