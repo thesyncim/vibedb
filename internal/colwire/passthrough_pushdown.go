@@ -195,10 +195,7 @@ func popcountValidMask(mask []byte, rows int) (int, bool) {
 			return 0, false
 		}
 	}
-	pop := 0
-	for _, b := range mask {
-		pop += bits.OnesCount8(b)
-	}
+	pop := countSetBits(mask)
 	if pop <= 0 || pop > rows {
 		return 0, false
 	}
@@ -206,14 +203,29 @@ func popcountValidMask(mask []byte, rows int) (int, bool) {
 }
 
 func readPackedBitsU16(src []byte, bit, width int) uint16 {
+	bi := bit >> 3
+	shift := uint(bit & 7)
+	switch width {
+	case 1:
+		return uint16((src[bi] >> shift) & 1)
+	case 2:
+		return uint16((src[bi] >> shift) & 3)
+	case 4:
+		return uint16((src[bi] >> shift) & 0x0f)
+	case 8:
+		return uint16(src[bi])
+	}
+	if bi+4 <= len(src) {
+		return uint16((binary.LittleEndian.Uint32(src[bi:]) >> shift) & ((uint32(1) << uint(width)) - 1))
+	}
 	var v uint32
 	written := 0
 	for width > 0 {
-		bi := bit >> 3
-		shift := bit & 7
-		take := min(width, 8-shift)
+		bi = bit >> 3
+		s := bit & 7
+		take := min(width, 8-s)
 		mask := byte((1 << take) - 1)
-		v |= uint32((src[bi]>>shift)&mask) << written
+		v |= uint32((src[bi]>>s)&mask) << written
 		written += take
 		bit += take
 		width -= take
@@ -271,6 +283,72 @@ func mapShapeOrdinalsToRowsInto(dst, shapeOrds []uint32, shapeCodes []byte, widt
 	want := uint16(target)
 	ord := 0
 	out := 0
+	switch width {
+	case 1:
+		wb := byte(target)
+		for r := range rows {
+			if (shapeCodes[r>>3]>>uint(r&7))&1 != wb {
+				continue
+			}
+			if ord == int(shapeOrds[out]) {
+				dst = append(dst, uint32(r))
+				out++
+				if out == len(shapeOrds) {
+					return dst
+				}
+			}
+			ord++
+		}
+		return dst
+	case 2:
+		wb := byte(target)
+		for r := range rows {
+			if (shapeCodes[r>>2]>>uint((r&3)*2))&3 != wb {
+				continue
+			}
+			if ord == int(shapeOrds[out]) {
+				dst = append(dst, uint32(r))
+				out++
+				if out == len(shapeOrds) {
+					return dst
+				}
+			}
+			ord++
+		}
+		return dst
+	case 4:
+		wb := byte(target)
+		for r := range rows {
+			if (shapeCodes[r>>1]>>uint((r&1)*4))&0x0f != wb {
+				continue
+			}
+			if ord == int(shapeOrds[out]) {
+				dst = append(dst, uint32(r))
+				out++
+				if out == len(shapeOrds) {
+					return dst
+				}
+			}
+			ord++
+		}
+		return dst
+	case 8:
+		wb := byte(target)
+		for r, b := range shapeCodes[:rows] {
+			if b != wb {
+				continue
+			}
+			if ord == int(shapeOrds[out]) {
+				dst = append(dst, uint32(r))
+				out++
+				if out == len(shapeOrds) {
+					return dst
+				}
+			}
+			ord++
+		}
+		return dst
+	}
 	for r := range rows {
 		if readPackedBitsU16(shapeCodes, r*width, width) != want {
 			continue
@@ -833,13 +911,58 @@ func (d *PassthroughDecoder) decodeMultiShape(body []byte, ncols, rows int) erro
 	}
 	// Verify every shapeCode is < shapeCount and exact histogram matches shapeRows.
 	w := int(shapeWidth)
-	for r := range rows {
-		sc := int(readPackedBitsU16(shapeCodes, r*w, w))
-		if sc >= shapeCount {
-			d.Release()
-			return ErrCorrupt
+	switch w {
+	case 1:
+		if shapeCount == 2 {
+			ones := countSetBits(shapeCodes)
+			d.shapeSeen[1] = ones
+			d.shapeSeen[0] = rows - ones
+		} else {
+			for r := range rows {
+				sc := int((shapeCodes[r>>3] >> uint(r&7)) & 1)
+				if sc >= shapeCount {
+					d.Release()
+					return ErrCorrupt
+				}
+				d.shapeSeen[sc]++
+			}
 		}
-		d.shapeSeen[sc]++
+	case 2:
+		for r := range rows {
+			sc := int((shapeCodes[r>>2] >> uint((r&3)*2)) & 3)
+			if sc >= shapeCount {
+				d.Release()
+				return ErrCorrupt
+			}
+			d.shapeSeen[sc]++
+		}
+	case 4:
+		for r := range rows {
+			sc := int((shapeCodes[r>>1] >> uint((r&1)*4)) & 0x0f)
+			if sc >= shapeCount {
+				d.Release()
+				return ErrCorrupt
+			}
+			d.shapeSeen[sc]++
+		}
+	case 8:
+		for _, b := range shapeCodes[:rows] {
+			sc := int(b)
+			if sc >= shapeCount {
+				d.Release()
+				return ErrCorrupt
+			}
+			d.shapeSeen[sc]++
+		}
+	default:
+		for r := range rows {
+			sc := int(readPackedBitsU16(shapeCodes, r*w, w))
+			if sc >= shapeCount {
+				d.Release()
+				return ErrCorrupt
+			}
+			d.shapeSeen[sc]++
+		}
 	}
 	for s := range shapeCount {
 		if d.shapeSeen[s] != d.shapeRows[s] {

@@ -236,17 +236,8 @@ func (e *StreamBatchEncoder) EncodeBatchIndexedInto(dst []byte, cols []StreamCol
 		switch s.Type {
 		case StreamColInt64:
 			enc = StreamEncFORDelta
-			in := cols[i].Ints
-			if cap(e.u64Scratch) < len(in) {
-				e.u64Scratch = make([]uint64, len(in))
-			} else {
-				e.u64Scratch = e.u64Scratch[:len(in)]
-			}
-			for j, v := range in {
-				e.u64Scratch[j] = uint64(v)
-			}
 			var ok bool
-			dst, e.forScratch, _, ok = FORDeltaEncodeU64Into(dst, e.u64Scratch, e.forScratch[:0])
+			dst, e.forScratch, _, ok = FORDeltaEncodeI64Into(dst, cols[i].Ints, e.forScratch[:0])
 			if !ok {
 				rollback()
 				return dst[:start], ErrStreamBatchCorrupt
@@ -566,20 +557,12 @@ func (d *StreamBatchDecoder) DecodeBatchInto(dst *StreamBatchOutput, frame []byt
 
 		switch s.Type {
 		case StreamColInt64:
+			var out []int64
 			var ok bool
-			d.u64Scratch, ok = FORDeltaDecodeU64Into(d.u64Scratch[:0], payload, rowCount)
+			out, d.u64Scratch, ok = FORDeltaDecodeI64Into(dst.Cols[i].Ints[:0], payload, rowCount, d.u64Scratch[:0])
 			if !ok {
 				rollback()
 				return ErrStreamBatchCorrupt
-			}
-			out := dst.Cols[i].Ints
-			if cap(out) < rowCount {
-				out = make([]int64, rowCount)
-			} else {
-				out = out[:rowCount]
-			}
-			for j, v := range d.u64Scratch {
-				out[j] = int64(v)
 			}
 			dst.Cols[i].Ints = out
 

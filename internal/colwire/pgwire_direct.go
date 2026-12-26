@@ -470,13 +470,16 @@ func (p *MultiJSONPlan) AppendRow(dst []byte, i int) []byte {
 	base := len(dst)
 	buf := dst[base : base+need]
 	pos := 0
-	for k := range sp.nsteps {
-		st := &sp.steps[k]
+	colPos := p.colPos
+	steps := sp.steps[:sp.nsteps]
+	for k := range steps {
+		st := &steps[k]
 		*(*[32]byte)(buf[pos : pos+32]) = st.frag
 		pos += int(st.fragLen)
 		v := st.view
-		idx := p.colPos[st.colIdx]
-		p.colPos[st.colIdx] = idx + 1
+		ci := st.colIdx
+		idx := colPos[ci]
+		colPos[ci] = idx + 1
 		switch st.mode {
 		case renderBool:
 			if v.bools[idx] != 0 {
