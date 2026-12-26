@@ -107,6 +107,7 @@ type primaryBatchSplitScratch struct {
 	refs            [2]storeio.PageRef
 	retired         [1]storeio.PageRef
 	split           primaryLocalizedLeafSplit
+	partition       primaryLocalizedLeafPartition
 	leaves          []structuralLeaf
 	arena           []byte
 	multiFloors     [][]byte
@@ -234,6 +235,7 @@ func (c *Table) prepareTopology(batch *WriteBatch, offendingKey []byte, cut *run
 		clear(scratch.finalLeaves)
 		scratch.finalLeaves = scratch.finalLeaves[:0]
 		scratch.split = primaryLocalizedLeafSplit{}
+		scratch.partition = primaryLocalizedLeafPartition{}
 		clear(scratch.leaves)
 	}()
 	currentLeaves, err := c.enumerateRewriteLeaves(&path, scratch)
@@ -682,13 +684,15 @@ func (c *Table) prepareTopology(batch *WriteBatch, offendingKey []byte, cut *run
 						Ref: encoded[rank], Zone: zone,
 					}
 				}
-				return nil, []storeio.PageRef{currentLeaves[sourceIndex].ref},
-					&primaryLocalizedLeafSplit{
-						partition: &primaryLocalizedLeafPartition{
-							plan: localizedPartitionPlan, leaves: replacements,
-						},
-						resident: route, route: path.leafRoute,
-					}, nil
+				scratch.retired[0] = currentLeaves[sourceIndex].ref
+				scratch.partition = primaryLocalizedLeafPartition{
+					plan: localizedPartitionPlan, leaves: replacements,
+				}
+				scratch.split = primaryLocalizedLeafSplit{
+					partition: &scratch.partition,
+					resident:  route, route: path.leafRoute,
+				}
+				return nil, scratch.retired[:], &scratch.split, nil
 			}
 			if isLocalized {
 				rightBucketU, bucketOK := storeio.MakeTabletLocalIdentityBucket(
@@ -1244,15 +1248,21 @@ func (c *Table) enumerateRewriteLeaves(path *filePrimaryMutationPath, scratch *p
 		scratch.leaves[0] = structuralLeaf{bucket: path.leafRoute.Bucket, ref: path.leafRoute.Ref}
 		return scratch.leaves[:1], nil
 	}
-	if path.tablet.AnchorCount() == 1 {
+	anchorCount := path.tablet.AnchorCount()
+	needLeaves := min(
+		anchorCount*storeio.SegmentedTabletRouterRowsPerPage,
+		storeio.TabletLocalIdentityLocalCount,
+	)
+	if anchorCount == 1 {
 		count := path.anchor.Count()
-		if cap(scratch.leaves) < count {
-			scratch.leaves = make([]structuralLeaf, min(storeio.SegmentedTabletRouterRowsPerPage, max(16, count*2)))
-		}
-		if scratch.arena == nil {
-			scratch.arena = make([]byte, 0, storeio.SegmentedTabletRouterAnchorPageBytes)
-		}
-		return c.enumerateTabletLeavesInto(&path.tablet, scratch)
+		needLeaves = min(storeio.SegmentedTabletRouterRowsPerPage, max(16, count*2))
 	}
-	return c.enumeratePathTabletLeaves(path)
+	if cap(scratch.leaves) < needLeaves {
+		scratch.leaves = make([]structuralLeaf, needLeaves)
+	}
+	needArena := anchorCount * storeio.SegmentedTabletRouterAnchorPageBytes
+	if cap(scratch.arena) < needArena {
+		scratch.arena = make([]byte, 0, needArena)
+	}
+	return c.enumerateTabletLeavesInto(&path.tablet, scratch)
 }
