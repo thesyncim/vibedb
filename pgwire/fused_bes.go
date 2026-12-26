@@ -387,13 +387,13 @@ func (s *session) flushFusedReadBurst(base int, sentAny bool) (bool, error) {
 		w.sent += int64(len(w.out) - flushBase)
 	}
 
+	s.endCancelable()
 	pipelineWait := !sentAny && s.r.hasCompleteMessage() && w.available() >= 256 && !s.failed
-	if !pipelineWait && !s.notifyPending.Load() {
-		s.endCancelable()
-		return true, w.flush()
-	}
 	if pipelineWait {
 		return true, nil
+	}
+	if !s.notifyPending.Load() {
+		return true, w.flush()
 	}
 	return true, s.flush()
 }
@@ -515,8 +515,9 @@ func (s *session) execFusedReadBurst(
 			f.reset()
 			w.out = w.out[:0]
 			_ = s.takeCancel()
+			pg := s.backendError(werr, stmt.sql)
 			s.endCancelable()
-			return true, asPGErrorIn(werr, stmt.sql)
+			return true, pg
 		}
 
 		w.out = appendFusedCommandCompleteSelect(w.out, rows)

@@ -204,7 +204,7 @@ func BenchmarkCopyFromStdin500Rows(b *testing.B) {
 		}
 		_ = recreateStmt.Close()
 		conn.r.Reset(wire)
-		s.r.br.Reset(conn)
+		s.r.reset(conn)
 		b.StartTimer()
 
 		if err := s.executeCopyFromStdin(cmd); err != nil {

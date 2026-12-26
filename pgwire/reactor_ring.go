@@ -13,7 +13,10 @@ type reactorRing struct {
 	mask int
 }
 
-const defaultReactorRingCap = 4 << 10
+const (
+	defaultReactorRingCap     = 4 << 10
+	maxRetainedReactorRingCap = 8 << 10
+)
 
 func nextPow2(n int) int {
 	if n <= 1 {
@@ -60,9 +63,17 @@ func (r *reactorRing) IsEmpty() bool {
 	return r.head == r.tail
 }
 
-func (r *reactorRing) Reset() {
+func (r *reactorRing) resetEmpty() {
 	r.head = 0
 	r.tail = 0
+	if len(r.buf) > maxRetainedReactorRingCap {
+		r.buf = nil
+		r.mask = 0
+	}
+}
+
+func (r *reactorRing) Reset() {
+	r.resetEmpty()
 }
 
 func (r *reactorRing) copyTo(dst []byte) int {
@@ -107,8 +118,7 @@ func (r *reactorRing) Read(dst []byte) int {
 	}
 	r.head += n
 	if r.head == r.tail {
-		r.head = 0
-		r.tail = 0
+		r.resetEmpty()
 	}
 	return n
 }
@@ -151,8 +161,7 @@ func (r *reactorRing) Discard(n int) {
 	}
 	avail := r.Len()
 	if n >= avail {
-		r.head = 0
-		r.tail = 0
+		r.resetEmpty()
 		return
 	}
 	r.head += n
@@ -172,7 +181,6 @@ func (r *reactorRing) DrainInto(dst []byte) []byte {
 	}
 	dst = dst[:start+n]
 	r.copyTo(dst[start:])
-	r.head = 0
-	r.tail = 0
+	r.resetEmpty()
 	return dst
 }

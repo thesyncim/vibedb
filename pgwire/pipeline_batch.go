@@ -317,7 +317,8 @@ func ExecutePipelinedBatchInto(
 					abortWB()
 				} else if cerr := wb.CommitWriteBatch(); cerr != nil {
 					abortWB()
-					out = appendPipelineError(out, &PipelineError{Code: "58030", Message: cerr.Error()})
+					perr := pipelineWriteBatchError(cerr)
+					out = appendPipelineError(out, &perr)
 					res.Errors++
 					hadErr = true
 				} else {
@@ -346,7 +347,8 @@ func ExecutePipelinedBatchInto(
 		if !wbActive && hasWB && op.tag == msgBind {
 			if pairs := countPipelineWritePairs(in, scratch.ops, i); pairs >= 2 {
 				if err := wb.BeginWriteBatch(pairs); err != nil {
-					failOp(&PipelineError{Code: "58030", Message: err.Error()})
+					perr := pipelineWriteBatchError(err)
+					failOp(&perr)
 					continue
 				}
 				wbActive = true
@@ -459,7 +461,7 @@ func parsePipelineBatch(in []byte, sc *PipelineBatchScratch, lim PipelineBatchLi
 		}
 		tag := in[pos]
 		msgLen := binary.BigEndian.Uint32(in[pos+1 : pos+5])
-		if msgLen < 4 || uint64(msgLen) > uint64(lim.MaxMessageBytes) {
+		if msgLen < 4 || uint64(msgLen)-4 > uint64(lim.MaxMessageBytes) {
 			return pos, false, ErrPipelineProtocol
 		}
 		frameLen := 1 + uint64(msgLen)
@@ -736,6 +738,22 @@ func appendPipelineCommandComplete(dst []byte, tag string) []byte {
 
 func appendReadyForQuery(dst []byte, status byte) []byte {
 	return append(dst, msgReadyForQuery, 0, 0, 0, 5, status)
+}
+
+func pipelineWriteBatchError(err error) PipelineError {
+	pg := asPGError(err)
+	if pg == nil {
+		return PipelineError{Code: "58030", Message: err.Error()}
+	}
+	code := pg.code
+	if code == "" || (code == sqlstateInternalError && !isUnknownOutcomeError(err)) {
+		var already *pgError
+		var diag interface{ SQLState() string }
+		if !errors.As(err, &already) && !(errors.As(err, &diag) && validSQLState(diag.SQLState())) {
+			code = "58030"
+		}
+	}
+	return PipelineError{Severity: pg.severity, Code: code, Message: pg.message, Detail: pg.detail}
 }
 
 func appendPipelineError(dst []byte, perr *PipelineError) []byte {

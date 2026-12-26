@@ -110,6 +110,12 @@ func newReader(r io.Reader, bufSize int) *reader {
 	return &reader{br: bufio.NewReaderSize(r, bufSize)}
 }
 
+// reset binds r to a new source and clears any borrowed zero-copy frame length.
+func (r *reader) reset(src io.Reader) {
+	r.br.Reset(src)
+	r.pending = 0
+}
+
 // discardPending releases any zero-copy frame previously borrowed from br.
 func (r *reader) discardPending() {
 	if r.pending != 0 {
