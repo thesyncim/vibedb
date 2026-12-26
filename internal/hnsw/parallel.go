@@ -3,10 +3,11 @@ package hnsw
 import (
 	"fmt"
 	"math"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/cores"
 )
 
 // A parallel build links nodes on a single goroutine until the graph holds
@@ -65,7 +66,7 @@ type ParallelBuilder struct {
 // goroutines. workers <= 0 selects runtime.GOMAXPROCS(0).
 func (idx *Index) NewParallelBuilder(workers int) *ParallelBuilder {
 	if workers <= 0 {
-		workers = runtime.GOMAXPROCS(0)
+		workers = cores.Count()
 	}
 	return &ParallelBuilder{idx: idx, workers: workers}
 }

@@ -1,9 +1,9 @@
 package durable
 
 import (
-	"runtime"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
 )
@@ -124,7 +124,7 @@ func (c *Table) ingestReadAhead(
 		return nil
 	}
 	a.reset()
-	workers := runtime.GOMAXPROCS(0)
+	workers := cores.Count()
 	most := max(1, min(workers*primaryFoldLeavesPerWorker, ingestLeavesPerGeneration-ws.leaves))
 	for whole := true; whole && at < len(current) && len(a.leaves) < most && ws.headBefore(tabletUpper); at++ {
 		upper := tabletUpper

@@ -12,12 +12,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1082,7 +1082,7 @@ func (d *database) rebuildHNSWEntryLocked(e *hnswIndexEntry, t *table) error {
 	e.docIDToKey = make([]string, 1, estRows+1)
 	e.keyToDocID = make(map[string]uint64, estRows)
 
-	workers := runtime.GOMAXPROCS(0)
+	workers := cores.Count()
 	b := &hnswRebuild{
 		e:       e,
 		estRows: estRows,

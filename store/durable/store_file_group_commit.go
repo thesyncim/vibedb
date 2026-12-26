@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/pageio"
 )
 
@@ -200,7 +201,7 @@ func awaitCombinerWaveMode(queueLen *atomic.Int32, target int, closed *atomic.Bo
 		maxWait = groupCommitBatchWaitFastSync
 		quietGap = groupCommitBatchQuietGapFastSync
 	}
-	multiCore := runtime.GOMAXPROCS(0) > 1
+	multiCore := cores.Count() > 1
 	now := time.Now()
 	deadline := now.Add(maxWait)
 	lastGrow := now

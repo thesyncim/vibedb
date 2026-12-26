@@ -9,12 +9,12 @@ import (
 	"math"
 	"net"
 	"os"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibejson/x/byteview"
 	"golang.org/x/sys/unix"
 )
@@ -56,7 +56,7 @@ func (reactorTimeoutErr) Timeout() bool   { return true }
 func (reactorTimeoutErr) Temporary() bool { return true }
 
 func defaultReactorShards() int {
-	p := runtime.GOMAXPROCS(0)
+	p := cores.Count()
 	if p >= 8 {
 		return 8
 	}
@@ -89,6 +89,7 @@ type reactorPool struct {
 	activeConns atomic.Int64
 	wg          sync.WaitGroup
 	closed      atomic.Bool
+	giveBack    func() // the processors of the shards
 }
 
 func newReactorPool(n int) *reactorPool {
@@ -113,6 +114,7 @@ func newReactorPool(n int) *reactorPool {
 		}
 		p.shards = append(p.shards, sh)
 	}
+	p.giveBack = cores.Reserve(n)
 	for _, sh := range p.shards {
 		p.wg.Add(1)
 		go sh.run()
@@ -136,6 +138,9 @@ func (p *reactorPool) close() {
 		sh.poller.wake()
 	}
 	p.wg.Wait()
+	if p.giveBack != nil {
+		p.giveBack()
+	}
 }
 
 // handOff transfers an authenticated, idle plain *net.TCPConn or *net.UnixConn

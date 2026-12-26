@@ -2,10 +2,10 @@ package stmt
 
 import (
 	"context"
-	"runtime"
 	"slices"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 )
 
@@ -90,7 +90,7 @@ func (u *Update) Apply(ctx context.Context, in *tableaccess.Changes, from int, o
 // too small for that or its rows must be computed in order.
 func (u *Update) applySplit(ctx context.Context, in *tableaccess.Changes, from int, out *tableaccess.Changes) (n int, took bool, err error) {
 	rows := in.Len() - from
-	workers := min(rows/splitRows, runtime.GOMAXPROCS(0), maxSplits)
+	workers := min(rows/splitRows, cores.Count(), maxSplits)
 	if workers < 2 {
 		return 0, false, nil
 	}

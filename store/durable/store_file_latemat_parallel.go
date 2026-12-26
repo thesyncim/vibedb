@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"cmp"
 	"math"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -113,7 +113,7 @@ func resolveLateMatWorkers(s *Snapshot, requested int) int {
 		if s.Len() < LateMatParallelMinRows {
 			return 1
 		}
-		requested = runtime.GOMAXPROCS(0)
+		requested = cores.Count()
 	}
 	if requested > lateMatMaxParallelRows {
 		requested = lateMatMaxParallelRows

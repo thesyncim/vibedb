@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -62,7 +62,7 @@ func driverDynamicWorkers(baseWorkers int, estimatedRows uint64, pointRead bool)
 	if baseWorkers != driverQueryWorkers || pointRead || estimatedRows < driverParallelMinRows {
 		return baseWorkers
 	}
-	w := runtime.GOMAXPROCS(0)
+	w := cores.Count()
 	if w > driverMaxAutoWorkers {
 		w = driverMaxAutoWorkers
 	}

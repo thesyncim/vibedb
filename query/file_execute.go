@@ -4,11 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
-	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
@@ -681,7 +681,7 @@ type normalizedFileOptions struct {
 func normalizeFileOptions(opts ExecOptions) (normalizedFileOptions, error) {
 	workers := opts.Workers
 	if workers == 0 {
-		workers = runtime.GOMAXPROCS(0)
+		workers = cores.Count()
 	}
 	if workers < 1 {
 		return normalizedFileOptions{}, fmt.Errorf("query: Workers must be positive")

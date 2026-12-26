@@ -4,9 +4,10 @@ import (
 	"errors"
 	"math"
 	"math/bits"
-	"runtime"
 	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/cores"
 )
 
 // HyperExec implements an L1/L2-resident, radix-partitioned, morsel-parallel
@@ -88,7 +89,7 @@ func (c HyperConfig) normalize(totalRows int) (threshold, radixBits, workers int
 	}
 	workers = c.Workers
 	if workers <= 0 {
-		workers = runtime.GOMAXPROCS(0)
+		workers = cores.Count()
 		if workers > 8 {
 			workers = 8
 		}

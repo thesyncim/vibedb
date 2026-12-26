@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -182,7 +183,7 @@ func awaitDirectWriteWave(queueLen *atomic.Int32, target int) {
 	// Exit immediately once peak peer count (target) has arrived (zero dead
 	// spin after the last peer), while resetting lastGrow on every arrival so
 	// late peers within quietGap still coalesce into the same fsync.
-	multiCore := runtime.GOMAXPROCS(0) > 1
+	multiCore := cores.Count() > 1
 	now := time.Now()
 	deadline := now.Add(directWriteWaitFastSync)
 	lastGrow := now

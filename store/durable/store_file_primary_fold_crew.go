@@ -3,11 +3,11 @@ package durable
 import (
 	"errors"
 	"fmt"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
 )
@@ -73,7 +73,7 @@ var primaryFoldCrews sync.Pool
 // startPrimaryFoldCrew returns a crew for a checkpoint of the pending leaves,
 // or nil when the writer should encode them alone.
 func (c *Table) startPrimaryFoldCrew(base, visible *fileStoreState, generation uint64) (*primaryFoldCrew, error) {
-	workers := min(runtime.GOMAXPROCS(0), len(c.primaryPendingParents))
+	workers := min(cores.Count(), len(c.primaryPendingParents))
 	if workers < 2 || c.isColumnar() {
 		return nil, nil
 	}

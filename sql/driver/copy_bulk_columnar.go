@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -673,7 +673,7 @@ func (s *Session) beginWideColumnarCopyLocked(
 		skipTextCols:   skipTextCols,
 		firstBatch:     true,
 		buffers:        make(map[string]*widePartitionBuf),
-		poolWorkers:    min(max(runtime.GOMAXPROCS(0), 1), maxWideCopyWorkers),
+		poolWorkers:    min(max(cores.Count(), 1), maxWideCopyWorkers),
 	}
 	ww.resCond = sync.NewCond(&ww.resMu)
 	state.copyWide = ww

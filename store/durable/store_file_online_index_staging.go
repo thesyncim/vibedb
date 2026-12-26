@@ -5,9 +5,9 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
-	"runtime"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -78,7 +78,7 @@ func (c *Table) encodeOnlineIndexPacks(indexID uint32, leaves []primaryExactLeaf
 		packs[last].end = i + 1
 		used += size
 	}
-	workers := runtime.GOMAXPROCS(0)
+	workers := cores.Count()
 	encoders := make([]struct {
 		storeio.PrimaryExactPackEncoder
 		wire []byte
@@ -126,7 +126,7 @@ func (c *Table) writeOnlineIndexPacks(
 			writes = append(writes, i)
 		}
 	}
-	workers := runtime.GOMAXPROCS(0)
+	workers := cores.Count()
 	buffers := make([][]byte, workers)
 	refs := make([]storeio.PageRef, len(packs))
 	return refs, eachInParallel(workers, len(writes), func(worker, w int) error {
