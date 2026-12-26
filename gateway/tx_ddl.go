@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -1759,25 +1760,28 @@ func (e *ephemeralClusterTable) checkUniqueConstraint(name string, paths []strin
 		}
 		ptrs[i] = cp
 	}
-	seen := make(map[string]struct{}, len(e.rows))
+	seen := bytemap.NewSet(len(e.rows))
+	var tupleBuf []byte
 	for _, k := range e.order {
 		doc := e.rows[k]
-		tuple, ok, err := extractEphemeralUniqueTuple(doc, ptrs)
+		var ok bool
+		var err error
+		tupleBuf, ok, err = appendEphemeralUniqueTuple(tupleBuf[:0], doc, ptrs)
 		if err != nil {
 			return err
 		}
 		if !ok {
 			continue
 		}
-		if _, dup := seen[tuple]; dup {
+		if !seen.Add(tupleBuf) {
 			return fmt.Errorf("%w: index %q duplicate value", driver.ErrUniqueConstraint, name)
 		}
-		seen[tuple] = struct{}{}
 	}
 	return nil
 }
 
 func (e *ephemeralClusterTable) checkAllUniqueConstraintsForRow(pk string, doc []byte) error {
+	var candBuf, otherBuf []byte
 	for idx, paths := range e.uniqueConstraints {
 		ptrs := make([]vibejson.CompiledPointer, len(paths))
 		for i, p := range paths {
@@ -1787,7 +1791,9 @@ func (e *ephemeralClusterTable) checkAllUniqueConstraintsForRow(pk string, doc [
 			}
 			ptrs[i] = cp
 		}
-		cand, ok, err := extractEphemeralUniqueTuple(doc, ptrs)
+		var ok bool
+		var err error
+		candBuf, ok, err = appendEphemeralUniqueTuple(candBuf[:0], doc, ptrs)
 		if err != nil {
 			return err
 		}
@@ -1798,11 +1804,12 @@ func (e *ephemeralClusterTable) checkAllUniqueConstraintsForRow(pk string, doc [
 			if otherKey == pk {
 				continue
 			}
-			otherTuple, otherOK, err := extractEphemeralUniqueTuple(e.rows[otherKey], ptrs)
+			var otherOK bool
+			otherBuf, otherOK, err = appendEphemeralUniqueTuple(otherBuf[:0], e.rows[otherKey], ptrs)
 			if err != nil {
 				return err
 			}
-			if otherOK && otherTuple == cand {
+			if otherOK && bytes.Equal(otherBuf, candBuf) {
 				return fmt.Errorf("%w: unique constraint %d on %q", driver.ErrUniqueConstraint, idx+1, e.name)
 			}
 		}
@@ -1810,15 +1817,15 @@ func (e *ephemeralClusterTable) checkAllUniqueConstraintsForRow(pk string, doc [
 	return nil
 }
 
-func extractEphemeralUniqueTuple(doc []byte, ptrs []vibejson.CompiledPointer) (string, bool, error) {
-	var buf []byte
+func appendEphemeralUniqueTuple(dst, doc []byte, ptrs []vibejson.CompiledPointer) ([]byte, bool, error) {
+	buf := dst
 	for _, cp := range ptrs {
 		val, found, err := cp.GetRaw(doc)
 		if err != nil {
-			return "", false, err
+			return buf, false, err
 		}
 		if !found || val.IsNull() {
-			return "", false, nil
+			return buf, false, nil
 		}
 		var ok bool
 		switch val.Kind() {
@@ -1831,13 +1838,13 @@ func extractEphemeralUniqueTuple(doc []byte, ptrs []vibejson.CompiledPointer) (s
 		case jsondoc.String:
 			buf, ok = orderedkey.AppendJSONString(buf, val.Bytes(), orderedkey.Ascending)
 		default:
-			return "", false, store.ErrIndexScalar
+			return buf, false, store.ErrIndexScalar
 		}
 		if !ok {
-			return "", false, store.ErrIndexScalar
+			return buf, false, store.ErrIndexScalar
 		}
 	}
-	return string(buf), true, nil
+	return buf, true, nil
 }
 
 func (e *ephemeralClusterTable) putDoc(pk string, doc []byte) {

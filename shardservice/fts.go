@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sys/cpu"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/query"
@@ -68,7 +69,7 @@ type ftsFlightCall struct {
 type ftsCacheEntry struct {
 	ix          *tin.Index
 	bp128       *pgfts.BP128Index
-	textToDoc   map[string]tin.DocID
+	textToDoc   *bytemap.Table[tin.DocID]
 	approxBytes int64
 	lastAccess  atomic.Uint64
 	ref         atomic.Bool
@@ -97,8 +98,8 @@ func estimateFTSEntryBytes(entry *ftsCacheEntry) int64 {
 	if entry.bp128 != nil {
 		bytes += int64(entry.bp128.MarshalSize())
 	}
-	for text := range entry.textToDoc {
-		bytes += int64(len(text)) + 48
+	if entry.textToDoc != nil {
+		bytes += int64(entry.textToDoc.ArenaBytes()) + int64(entry.textToDoc.SlotCount())*25
 	}
 	return bytes
 }
@@ -601,7 +602,7 @@ func (c *shardConn) buildFTSCacheEntry(
 	ix := tin.NewIndex()
 	bp128Builder := pgfts.NewBP128Builder(pgfts.ConfigSimple)
 	bp128Compat := true
-	textToDoc := make(map[string]tin.DocID)
+	textToDoc := bytemap.NewTable[tin.DocID](0)
 	textBytes := 0
 	var indexedBytes int64
 	trackText := true
@@ -647,13 +648,14 @@ func (c *shardConn) buildFTSCacheEntry(
 				}
 				indexedBytes += int64(len(text))
 				if trackText {
-					if _, exists := textToDoc[text]; !exists {
-						if textBytes+len(text) > ftsMaxCachedTextBytes {
+					tb := byteview.Bytes(text)
+					if !textToDoc.Has(tb) {
+						if textBytes+len(tb) > ftsMaxCachedTextBytes {
 							trackText = false
 							textToDoc = nil
 						} else {
-							textToDoc[strings.Clone(text)] = docID
-							textBytes += len(text)
+							textToDoc.Put(tb, docID)
+							textBytes += len(tb)
 						}
 					}
 				}
@@ -686,7 +688,7 @@ func (c *shardConn) buildFTSCacheEntry(
 		approxBytes += int64(bp128.MarshalSize())
 	}
 	if textToDoc != nil {
-		approxBytes += int64(textBytes) + int64(len(textToDoc))*48
+		approxBytes += int64(textToDoc.ArenaBytes()) + int64(textToDoc.SlotCount())*25
 	}
 	return &ftsCacheEntry{
 		ix:          ix,
@@ -826,7 +828,7 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 						rowDocIDs[i] = ftsNoDocID
 						continue
 					}
-					if id, found := entry.textToDoc[s]; found {
+					if id, found := entry.textToDoc.Get(byteview.Bytes(s)); found {
 						rowDocIDs[i] = id
 					} else {
 						allFound = false
