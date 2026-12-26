@@ -245,18 +245,33 @@ func (crew *primaryFoldCrew) encodeLeaf(
 	if !ok {
 		return false
 	}
+	if cap(dst.image) < storeio.CommonPrimaryLeafMaxExtentBytes {
+		dst.image = make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes)
+	}
+	origPage := lane.page
+	lane.page = dst.image[:storeio.CommonPrimaryLeafMaxExtentBytes]
 	leaf, err := c.encodeFoldedPrimaryLeaf(
 		lane, nil, crew.base, crew.visible, pending.volatileRef, lease.Page(), &stripe,
 		pending.leafRoute.Bucket, crew.generation,
 	)
+	lane.page = origPage
 	if err != nil || leaf.rows == 0 && leaf.was > 0 {
 		// The writer notes the keys of emptied leaves from their pages.
 		return false
 	}
-	dst.image = append(dst.image[:0], leaf.image...)
+	if sameBackingArray(leaf.image, dst.image) {
+		dst.image = leaf.image
+	} else {
+		dst.image = append(dst.image[:0], leaf.image...)
+	}
 	dst.firstKey = append(dst.firstKey[:0], leaf.firstKey...)
 	dst.rows, dst.was = leaf.rows, leaf.was
 	return true
+}
+
+func sameBackingArray(a, b []byte) bool {
+	return len(a) > 0 && cap(a) > 0 && cap(a) <= cap(b) &&
+		&a[:cap(a)][cap(a)-1] == &b[:cap(b)][cap(b)-1]
 }
 
 // finish ends the crew's goroutines and gives its memory back.

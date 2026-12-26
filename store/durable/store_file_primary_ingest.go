@@ -4,32 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/bits"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
-
-// ingestPagePool recycles pre-faulted 64 KiB page buffers across bulk typed
-// leaf encodes to avoid per-import soft page faults and allocation churn.
-var ingestPagePool = sync.Pool{
-	New: func() any {
-		buf := new([storeio.CommonPrimaryLeafMaxExtentBytes]byte)
-		for off := 0; off < len(buf); off += 4096 {
-			buf[off] = 0
-		}
-		return buf
-	},
-}
-
-func borrowIngestPageBuf() *[storeio.CommonPrimaryLeafMaxExtentBytes]byte {
-	return ingestPagePool.Get().(*[storeio.CommonPrimaryLeafMaxExtentBytes]byte)
-}
-
-func releaseIngestPageBuf(buf *[storeio.CommonPrimaryLeafMaxExtentBytes]byte) {
-	if buf != nil {
-		ingestPagePool.Put(buf)
-	}
-}
 
 // Sorted ingest.
 //
@@ -158,6 +137,7 @@ type ingestWorkspace struct {
 	bulkSegLens       []uint16
 	bulkHeadLens      []uint16
 	bulkHoleLens      []uint16
+	bulkHoleSrc       interface{ BulkRowHoleLens() []uint16 }
 	savedBulkShape    bool
 	savedBulkHoleLens []uint16
 
@@ -177,11 +157,14 @@ type ingestWorkspace struct {
 	savedLastKey           []byte
 	maxKey                 []byte
 
-	// Pending output rows: the cutter window. Spans index arena.
-	spans   []ingestRowSpan
-	arena   []byte
-	records []storeio.CommonPrimaryLeafRecord
-	hint    int
+	// Pending output rows: the cutter window. Spans[spanHead:] index arena[arenaHead:].
+	spans     []ingestRowSpan
+	arena     []byte
+	spanHead  int
+	arenaHead int
+	holeHead  int
+	records   []storeio.CommonPrimaryLeafRecord
+	hint      int
 	// rows is the most rows one output leaf holds: 256 when the table keeps
 	// stable posting slots.
 	rows int
@@ -319,7 +302,7 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 		}
 	}()
 	flushed := false
-	for ws.headOK || len(ws.spans) != 0 {
+	for ws.headOK || ws.pendingSpans() != 0 {
 		ws.save()
 		err := c.ingestStep(ws)
 		if err == nil {
@@ -370,12 +353,32 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 // the source position.
 func (ws *ingestWorkspace) save() {
 	ws.savedStats = ws.stats
-	ws.savedSpans = append(ws.savedSpans[:0], ws.spans...)
-	ws.savedArena = append(ws.savedArena[:0], ws.arena...)
+	liveSpans := ws.spans[ws.spanHead:]
+	if ws.arenaHead == 0 {
+		ws.savedSpans = append(ws.savedSpans[:0], liveSpans...)
+		ws.savedArena = append(ws.savedArena[:0], ws.arena...)
+	} else {
+		base := ws.arenaHead
+		if cap(ws.savedSpans) < len(liveSpans) {
+			ws.savedSpans = make([]ingestRowSpan, len(liveSpans))
+		} else {
+			ws.savedSpans = ws.savedSpans[:len(liveSpans)]
+		}
+		for i, s := range liveSpans {
+			ws.savedSpans[i] = ingestRowSpan{
+				keyStart:   s.keyStart - base,
+				keyEnd:     s.keyEnd - base,
+				valueStart: s.valueStart - base,
+				valueEnd:   s.valueEnd - base,
+				overflow:   s.overflow,
+			}
+		}
+		ws.savedArena = append(ws.savedArena[:0], ws.arena[base:]...)
+	}
 	ws.savedHeadOK, ws.savedDone = ws.headOK, ws.srcDone
 	ws.savedLastKey = append(ws.savedLastKey[:0], ws.lastKey...)
 	ws.savedBulkShape = ws.hasBulkShape
-	ws.savedBulkHoleLens = append(ws.savedBulkHoleLens[:0], ws.bulkHoleLens...)
+	ws.savedBulkHoleLens = append(ws.savedBulkHoleLens[:0], ws.bulkHoleLens[ws.holeHead:]...)
 	ws.src.Mark()
 }
 
@@ -385,6 +388,7 @@ func (c *Table) ingestRestore(ws *ingestWorkspace) error {
 	ws.ahead.reset()
 	ws.spans = append(ws.spans[:0], ws.savedSpans...)
 	ws.arena = append(ws.arena[:0], ws.savedArena...)
+	ws.spanHead, ws.arenaHead, ws.holeHead = 0, 0, 0
 	ws.lastKey = append(ws.lastKey[:0], ws.savedLastKey...)
 	ws.hasBulkShape = ws.savedBulkShape
 	ws.bulkHoleLens = append(ws.bulkHoleLens[:0], ws.savedBulkHoleLens...)
@@ -436,6 +440,7 @@ func putIngestWorkspace(ws *ingestWorkspace) {
 	ws.headValue = nil
 	ws.bulkSegLens = nil
 	ws.bulkHeadLens = nil
+	ws.bulkHoleSrc = nil
 	clear(ws.records)
 	ws.records = ws.records[:0]
 	clear(ws.final)
@@ -452,6 +457,7 @@ func putIngestWorkspace(ws *ingestWorkspace) {
 	ws.savedSpans = ws.savedSpans[:0]
 	ws.arena = ws.arena[:0]
 	ws.savedArena = ws.savedArena[:0]
+	ws.spanHead, ws.arenaHead, ws.holeHead = 0, 0, 0
 	ws.fences = ws.fences[:0]
 	ws.bulkHoleLens = ws.bulkHoleLens[:0]
 	ws.savedBulkHoleLens = ws.savedBulkHoleLens[:0]
@@ -470,6 +476,7 @@ func (ws *ingestWorkspace) reset(src IngestSource) {
 	ws.bulkStaticBytes = 0
 	ws.bulkSegLens = nil
 	ws.bulkHeadLens = nil
+	ws.bulkHoleSrc = nil
 	ws.bulkHoleLens = ws.bulkHoleLens[:0]
 	if fs, ok := src.(interface {
 		BulkFixedSchema() (holes int, segLens []uint16, ok bool)
@@ -484,12 +491,14 @@ func (ws *ingestWorkspace) reset(src IngestSource) {
 			ws.bulkHoles = holes
 			ws.bulkStaticBytes = staticBytes
 			ws.bulkSegLens = segLens
+			ws.bulkHoleSrc = fs
 		}
 	}
 	ws.ahead.reset()
 	ws.headOK, ws.srcDone = false, false
 	ws.lastKey = ws.lastKey[:0]
 	ws.spans, ws.arena = ws.spans[:0], ws.arena[:0]
+	ws.spanHead, ws.arenaHead, ws.holeHead = 0, 0, 0
 	ws.hint = 0
 	ws.limit, ws.keep = ingestTabletLeafLimit, 0
 	ws.rows = storeio.CompactPrimaryStripeMaxRows
@@ -540,8 +549,6 @@ func (c *Table) ingestTyped(src *CopyTypedIngestSource) (stats IngestStats, err 
 	if err := enc.Reset(src.QuotedKeys); err != nil {
 		return IngestStats{}, err
 	}
-	pageBuf := borrowIngestPageBuf()
-	defer releaseIngestPageBuf(pageBuf)
 
 	winCols := ws.typedWin[:0]
 	defer func() {
@@ -838,11 +845,7 @@ func (c *Table) ingestAdvance(ws *ingestWorkspace, count bool) error {
 	ws.headKey, ws.headValue, ws.headRemove, ws.headOK = key, value, remove, true
 	ws.headUnchecked = unchecked
 	if ws.hasBulkShape {
-		if fs, ok := ws.src.(interface{ BulkRowHoleLens() []uint16 }); ok {
-			ws.bulkHeadLens = fs.BulkRowHoleLens()
-		} else {
-			ws.bulkHeadLens = nil
-		}
+		ws.bulkHeadLens = ws.bulkHoleSrc.BulkRowHoleLens()
 	}
 	return nil
 }
@@ -861,8 +864,9 @@ func (c *Table) ingestStep(ws *ingestWorkspace) error {
 		return ErrClosed
 	}
 	first := ws.headKey
-	if len(ws.spans) != 0 {
-		first = ws.arena[ws.spans[0].keyStart:ws.spans[0].keyEnd]
+	if ws.pendingSpans() != 0 {
+		s := ws.firstSpan()
+		first = ws.arena[s.keyStart:s.keyEnd]
 	}
 	route, err := c.currentPrimaryResidentRoute(state, first)
 	if err != nil {
@@ -954,7 +958,7 @@ func (c *Table) ingestStage(
 			upper = current[j+1].fence
 		}
 		ws.keep, ws.cur = len(current)-j-1, j
-		pendingHere := len(ws.spans) != 0 && j == start
+		pendingHere := ws.pendingSpans() != 0 && j == start
 		if !pendingHere && !ws.headBefore(upper) {
 			if j == start {
 				return storeio.ErrSegmentedTabletRouterCorrupt
@@ -1041,7 +1045,7 @@ func (c *Table) ingestLeaf(
 	// Rows carried from the previous step always lie past this leaf's last
 	// key. A full leaf whose range only receives rows past its last key is
 	// kept, and the rows start new leaves after it.
-	carried := len(ws.spans) != 0
+	carried := ws.pendingSpans() != 0
 	full := rows*2 >= ws.rows ||
 		leaf.ref.Length >= ingestFullLeafBytes
 	if carried || rows != 0 && full && bytes.Compare(ws.headKey, maxKey) > 0 {
@@ -1159,10 +1163,10 @@ func (c *Table) ingestLeaf(
 			return true, c.ingestCut(ws, true)
 		}
 	}
-	if len(ws.spans) > 0 && len(ws.spans) <= ws.rows {
+	if n := ws.pendingSpans(); n > 0 && n <= ws.rows {
 		// The full merged leaf fits inside one target window: probe its exact
 		// row count first instead of bisecting from the previous leaf's hint.
-		ws.hint = len(ws.spans)
+		ws.hint = n
 	}
 	return false, c.ingestCut(ws, true)
 }
@@ -1190,10 +1194,10 @@ func (c *Table) ingestAppendRange(ws *ingestWorkspace, upper []byte) (bool, erro
 			return true, nil
 		}
 	}
-	if len(ws.spans) > 0 && len(ws.spans) <= ws.rows {
+	if n := ws.pendingSpans(); n > 0 && n <= ws.rows {
 		// The full merged leaf fits inside one target window: probe its exact
 		// row count first instead of bisecting from the previous leaf's hint.
-		ws.hint = len(ws.spans)
+		ws.hint = n
 	}
 	return false, c.ingestCut(ws, true)
 }
@@ -1207,6 +1211,9 @@ func (c *Table) ingestAppendHead(ws *ingestWorkspace) error {
 	if c.primaryOverflowValueIsInline(len(ws.headValue)) {
 		if ws.hasBulkShape {
 			if len(ws.bulkHeadLens) == ws.bulkHoles {
+				if ws.holeHead > 0 && len(ws.bulkHoleLens)+ws.bulkHoles > cap(ws.bulkHoleLens) {
+					ws.compactWindow()
+				}
 				ws.bulkHoleLens = append(ws.bulkHoleLens, ws.bulkHeadLens...)
 			} else {
 				ws.hasBulkShape = false
@@ -1222,7 +1229,58 @@ func (c *Table) ingestAppendHead(ws *ingestWorkspace) error {
 	return ws.appendRow(ws.headKey, storeio.CommonPrimaryLeafValue{Overflow: head})
 }
 
+func (ws *ingestWorkspace) pendingSpans() int {
+	return len(ws.spans) - ws.spanHead
+}
+
+func (ws *ingestWorkspace) firstSpan() ingestRowSpan {
+	return ws.spans[ws.spanHead]
+}
+
+func (ws *ingestWorkspace) compactWindow() {
+	if ws.spanHead == 0 && ws.arenaHead == 0 && ws.holeHead == 0 {
+		return
+	}
+	if ws.spanHead >= len(ws.spans) {
+		ws.spans, ws.arena = ws.spans[:0], ws.arena[:0]
+		ws.bulkHoleLens = ws.bulkHoleLens[:0]
+		ws.spanHead, ws.arenaHead, ws.holeHead = 0, 0, 0
+		return
+	}
+	base := ws.arenaHead
+	if base > 0 {
+		copy(ws.arena, ws.arena[base:])
+		ws.arena = ws.arena[:len(ws.arena)-base]
+	}
+	if ws.spanHead > 0 {
+		copy(ws.spans, ws.spans[ws.spanHead:])
+		ws.spans = ws.spans[:len(ws.spans)-ws.spanHead]
+	}
+	if base > 0 {
+		for i := range ws.spans {
+			s := &ws.spans[i]
+			s.keyStart -= base
+			s.keyEnd -= base
+			s.valueStart -= base
+			s.valueEnd -= base
+		}
+	}
+	if ws.holeHead > 0 {
+		if ws.holeHead >= len(ws.bulkHoleLens) {
+			ws.bulkHoleLens = ws.bulkHoleLens[:0]
+		} else {
+			copy(ws.bulkHoleLens, ws.bulkHoleLens[ws.holeHead:])
+			ws.bulkHoleLens = ws.bulkHoleLens[:len(ws.bulkHoleLens)-ws.holeHead]
+		}
+	}
+	ws.spanHead, ws.arenaHead, ws.holeHead = 0, 0, 0
+}
+
 func (ws *ingestWorkspace) appendRow(key []byte, value storeio.CommonPrimaryLeafValue) error {
+	if (ws.arenaHead > 0 && len(ws.arena)+len(key)+len(value.Inline) > cap(ws.arena)) ||
+		(ws.spanHead > 0 && len(ws.spans) == cap(ws.spans)) {
+		ws.compactWindow()
+	}
 	span := ingestRowSpan{keyStart: len(ws.arena)}
 	ws.arena = append(ws.arena, key...)
 	span.keyEnd = len(ws.arena)
@@ -1252,47 +1310,59 @@ func (ws *ingestWorkspace) setFence(next []byte) error {
 
 // windowBytes is the raw size of the pending rows.
 func (ws *ingestWorkspace) windowBytes() int {
-	return len(ws.arena) + len(ws.spans)*storeio.PageRefSize
+	return (len(ws.arena) - ws.arenaHead) + (len(ws.spans)-ws.spanHead)*storeio.PageRefSize
 }
 
 // ingestCut emits full leaves from the window, or every pending row when
 // final is set.
 func (c *Table) ingestCut(ws *ingestWorkspace, final bool) error {
-	for len(ws.spans) != 0 {
-		if !final && len(ws.spans) < ws.rows &&
-			(ws.windowBytes() < 4*storeio.CommonPrimaryLeafMaxExtentBytes || len(ws.spans) < ws.probeAt) {
+	for ws.pendingSpans() != 0 {
+		spans := ws.spans[ws.spanHead:]
+		if !final && len(spans) < ws.rows &&
+			(ws.windowBytes() < 4*storeio.CommonPrimaryLeafMaxExtentBytes || len(spans) < ws.probeAt) {
 			return nil
 		}
-		if !final && ws.rows <= storeio.CommonPrimaryLeafWideSlots && len(ws.spans) < ws.rows*2 &&
+		if !final && ws.rows <= storeio.CommonPrimaryLeafWideSlots && len(spans) < ws.rows*2 &&
 			ws.windowBytes() < 8*storeio.CommonPrimaryLeafMaxExtentBytes {
 			// Hold up to two target leaves so a single overflow row splits
 			// evenly instead of emitting a tiny trailing splinter leaf.
 			return nil
 		}
-		window := min(len(ws.spans), ws.rows)
+		window := min(len(spans), ws.rows)
 		hint := ws.hint
 		if final && ws.rows <= storeio.CommonPrimaryLeafWideSlots &&
-			len(ws.spans) > ws.rows && len(ws.spans) <= ws.rows*2 {
+			len(spans) > ws.rows && len(spans) <= ws.rows*2 {
 			// Split a 1-to-2 leaf remainder evenly so incremental random-PK
 			// merges keep B-tree fill balanced at 50%-100% instead of creating
 			// (ws.rows, 1) splinter leaves.
-			window = len(ws.spans) / 2
+			window = len(spans) / 2
 			hint = window
 		}
-		ws.records = ws.records[:0]
-		for i := range window {
-			s := ws.spans[i]
-			value := storeio.CommonPrimaryLeafValue{Overflow: s.overflow}
-			if s.overflow == (storeio.PageRef{}) {
-				value.Inline = ws.arena[s.valueStart:s.valueEnd:s.valueEnd]
-			}
-			ws.records = append(ws.records, storeio.CommonPrimaryLeafRecord{
-				Key: ws.arena[s.keyStart:s.keyEnd:s.keyEnd], Value: value,
-				Slot: uint8(i),
-			})
+		if cap(ws.records) < window {
+			ws.records = make([]storeio.CommonPrimaryLeafRecord, window)
+		} else {
+			ws.records = ws.records[:window]
 		}
-		if ws.hasBulkShape && len(ws.bulkHoleLens) >= window*ws.bulkHoles {
-			c.primaryUnifiedBuilder.SetBulkFixedSchema(ws.bulkHoles, ws.bulkStaticBytes, ws.bulkSegLens, ws.bulkHoleLens)
+		arena := ws.arena
+		records := ws.records
+		for i := range window {
+			s := spans[i]
+			var inline []byte
+			if s.overflow == (storeio.PageRef{}) {
+				inline = arena[s.valueStart:s.valueEnd:s.valueEnd]
+			}
+			records[i] = storeio.CommonPrimaryLeafRecord{
+				Key: arena[s.keyStart:s.keyEnd:s.keyEnd],
+				Value: storeio.CommonPrimaryLeafValue{
+					Inline:   inline,
+					Overflow: s.overflow,
+				},
+				Slot: uint8(i),
+			}
+		}
+		holes := ws.bulkHoleLens[ws.holeHead:]
+		if ws.hasBulkShape && len(holes) >= window*ws.bulkHoles {
+			c.primaryUnifiedBuilder.SetBulkFixedSchema(ws.bulkHoles, ws.bulkStaticBytes, ws.bulkSegLens, holes)
 		} else {
 			c.primaryUnifiedBuilder.SetBulkFixedSchema(0, 0, nil, nil)
 		}
@@ -1336,32 +1406,29 @@ func (c *Table) ingestCut(ws *ingestWorkspace, final bool) error {
 	return nil
 }
 
-// shift drops the first n pending rows and compacts the arena.
+// shift drops the first n pending rows in O(1) by advancing cursor heads.
+// Backing buffers are compacted lazily only when an append would otherwise grow.
 func (ws *ingestWorkspace) shift(n int) {
-	if ws.hasBulkShape {
-		off := n * ws.bulkHoles
-		if n == len(ws.spans) || off >= len(ws.bulkHoleLens) {
-			ws.bulkHoleLens = ws.bulkHoleLens[:0]
-		} else {
-			copy(ws.bulkHoleLens, ws.bulkHoleLens[off:])
-			ws.bulkHoleLens = ws.bulkHoleLens[:len(ws.bulkHoleLens)-off]
-		}
-	}
-	if n == len(ws.spans) {
-		ws.spans, ws.arena = ws.spans[:0], ws.arena[:0]
+	if n <= 0 {
 		return
 	}
-	base := ws.spans[n].keyStart
-	copy(ws.arena, ws.arena[base:])
-	ws.arena = ws.arena[:len(ws.arena)-base]
-	copy(ws.spans, ws.spans[n:])
-	ws.spans = ws.spans[:len(ws.spans)-n]
-	for i := range ws.spans {
-		s := &ws.spans[i]
-		s.keyStart -= base
-		s.keyEnd -= base
-		s.valueStart -= base
-		s.valueEnd -= base
+	rem := len(ws.spans) - ws.spanHead - n
+	if rem <= 0 {
+		ws.spans, ws.arena = ws.spans[:0], ws.arena[:0]
+		ws.bulkHoleLens = ws.bulkHoleLens[:0]
+		ws.spanHead, ws.arenaHead, ws.holeHead = 0, 0, 0
+		return
+	}
+	ws.spanHead += n
+	ws.arenaHead = ws.spans[ws.spanHead].keyStart
+	if ws.hasBulkShape {
+		off := ws.holeHead + n*ws.bulkHoles
+		if off >= len(ws.bulkHoleLens) {
+			ws.bulkHoleLens = ws.bulkHoleLens[:0]
+			ws.holeHead = 0
+		} else {
+			ws.holeHead = off
+		}
 	}
 }
 
@@ -1428,13 +1495,10 @@ func (c *Table) ingestEmit(ws *ingestWorkspace, rows []storeio.CommonPrimaryLeaf
 
 func (ws *ingestWorkspace) freeLocal() (uint16, bool) {
 	for w := range ws.used {
-		if ws.used[w] != ^uint64(0) {
-			for b := 0; b < 64; b++ {
-				if ws.used[w]&(1<<b) == 0 {
-					ws.used[w] |= 1 << b
-					return uint16(w*64 + b), true
-				}
-			}
+		if free := ^ws.used[w]; free != 0 {
+			b := bits.TrailingZeros64(free)
+			ws.used[w] |= uint64(1) << b
+			return uint16(w*64 + b), true
 		}
 	}
 	return 0, false
@@ -1497,8 +1561,9 @@ func (c *Table) ingestMoveTabletSuffix(ws *ingestWorkspace, from int) error {
 	for {
 		state := c.state.Load()
 		first := ws.headKey
-		if len(ws.spans) != 0 {
-			first = ws.arena[ws.spans[0].keyStart:ws.spans[0].keyEnd]
+		if ws.pendingSpans() != 0 {
+			s := ws.firstSpan()
+			first = ws.arena[s.keyStart:s.keyEnd]
 		}
 		route, err := c.currentPrimaryResidentRoute(state, first)
 		if err != nil {

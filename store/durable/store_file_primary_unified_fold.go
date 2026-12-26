@@ -29,24 +29,27 @@ func (o *primaryUnifiedOverlay) primaryUnifiedFixedReplacements(
 		return dst[:0], false, nil
 	}
 	dst = dst[:0]
+	arena := o.arena
+	arenaLen := uint32(len(arena))
+	records := o.records
+	recordsLen := len(records)
 	for _, index := range indexes {
-		if int(index) >= len(o.records) {
+		if int(index) >= recordsLen {
 			return dst[:0], false, storeio.ErrCommonPrimaryLeafCorrupt
 		}
-		record := &o.records[index]
-		keyEnd := record.keyOffset + uint32(record.keyLen)
-		valueEnd := record.valueOff + record.valueLen
+		record := &records[index]
 		if record.kind != primaryUnifiedOverlayPut {
 			return dst[:0], false, nil
 		}
+		keyEnd := record.keyOffset + uint32(record.keyLen)
+		valueEnd := record.valueOff + record.valueLen
 		if record.keyLen == 0 || record.valueLen == 0 ||
-			keyEnd > uint32(len(o.arena)) ||
-			valueEnd > uint32(len(o.arena)) {
+			keyEnd > arenaLen || valueEnd > arenaLen {
 			return dst[:0], false, storeio.ErrCommonPrimaryLeafCorrupt
 		}
 		dst = append(dst, storeio.CommonPrimaryUnifiedReplacement{
-			Key:         o.arena[record.keyOffset:keyEnd:keyEnd],
-			Value:       o.arena[record.valueOff:valueEnd:valueEnd],
+			Key:         arena[record.keyOffset:keyEnd:keyEnd],
+			Value:       arena[record.valueOff:valueEnd:valueEnd],
 			ScalarPatch: record.scalarPatch,
 			Slot:        record.slot,
 		})

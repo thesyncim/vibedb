@@ -46,12 +46,7 @@ func CreateFromRecords(
 	file *os.File,
 	options Options,
 ) (fileEnd int64, err error) {
-	return createFromBorrowedRecords(
-		len(input), input, file, options,
-		func(at int) (string, []byte) {
-			return input[at].Key, input[at].Value
-		},
-	)
+	return createFromBorrowedRecords(input, nil, file, options)
 }
 
 // CreateFromByteRecords is CreateFromRecords without a string-shaped key
@@ -62,20 +57,14 @@ func CreateFromByteRecords(
 	file *os.File,
 	options Options,
 ) (fileEnd int64, err error) {
-	return createFromBorrowedRecords(
-		len(input), input, file, options,
-		func(at int) (string, []byte) {
-			return byteview.String(input[at].Key), input[at].Value
-		},
-	)
+	return createFromBorrowedRecords(nil, input, file, options)
 }
 
 func createFromBorrowedRecords(
-	count int,
-	source any,
+	recordsIn []PrimaryBulkRecord,
+	byteRecordsIn []PrimaryBulkBytesRecord,
 	file *os.File,
 	options Options,
-	recordAt func(int) (string, []byte),
 ) (fileEnd int64, err error) {
 	if file == nil {
 		return 0, fmt.Errorf("vibedb: CreateFromRecords requires a non-nil file")
@@ -124,27 +113,55 @@ func createFromBorrowedRecords(
 			ErrPrimaryCutoverUnsupported,
 		)
 	}
+	count := len(recordsIn)
+	var source any = recordsIn
+	if byteRecordsIn != nil {
+		count = len(byteRecordsIn)
+		source = byteRecordsIn
+	}
 	if count == 0 {
 		return 0, fmt.Errorf(
 			"%w: CreateFromRecords requires at least one document",
 			ErrPrimaryCutoverUnsupported,
 		)
 	}
+	maxKey := min(normalized.MaxKeyBytes, storeio.CommonPrimaryLeafMaxKeyBytes)
+	maxDoc := normalized.MaxDocumentBytes
+	maxInline := normalized.InlineValueBytes
 	records := make([]storeio.PrimaryGraphRecord, count)
-	for i := range count {
-		key, value := recordAt(i)
-		if len(key) == 0 || len(key) > normalized.MaxKeyBytes ||
-			len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
-			return 0, ErrKeyTooLarge
+	if byteRecordsIn != nil {
+		for i := range byteRecordsIn {
+			key := byteRecordsIn[i].Key
+			value := byteRecordsIn[i].Value
+			if len(key) == 0 || len(key) > maxKey {
+				return 0, ErrKeyTooLarge
+			}
+			if len(value) == 0 || len(value) > maxDoc {
+				return 0, ErrDocumentTooLarge
+			}
+			if len(value) > maxInline {
+				return 0, ErrPrimaryCutoverUnsupported
+			}
+			records[i] = storeio.PrimaryGraphRecord{
+				Key: byteview.String(key), Value: byteview.String(value),
+			}
 		}
-		if len(value) == 0 || len(value) > normalized.MaxDocumentBytes {
-			return 0, ErrDocumentTooLarge
-		}
-		if len(value) > normalized.InlineValueBytes {
-			return 0, ErrPrimaryCutoverUnsupported
-		}
-		records[i] = storeio.PrimaryGraphRecord{
-			Key: key, Value: byteview.String(value),
+	} else {
+		for i := range recordsIn {
+			key := recordsIn[i].Key
+			value := recordsIn[i].Value
+			if len(key) == 0 || len(key) > maxKey {
+				return 0, ErrKeyTooLarge
+			}
+			if len(value) == 0 || len(value) > maxDoc {
+				return 0, ErrDocumentTooLarge
+			}
+			if len(value) > maxInline {
+				return 0, ErrPrimaryCutoverUnsupported
+			}
+			records[i] = storeio.PrimaryGraphRecord{
+				Key: key, Value: byteview.String(value),
+			}
 		}
 	}
 	if err := sortPrimaryBulkRecords(records); err != nil {
@@ -570,17 +587,18 @@ func canonicalizePrimaryBulkRecords(
 	var ws storeio.CanonicalWorkspace
 	entryStore := make([]vibejson.IndexEntry, 0, 128)
 	for at := range records {
-		if len(records[at].Value) == 0 || len(records[at].Value) > maxDocumentBytes {
+		raw := byteview.Bytes(records[at].Value)
+		if len(raw) == 0 || len(raw) > maxDocumentBytes {
 			return ErrDocumentTooLarge
 		}
-		if len(records[at].Value) > inlineValueBytes {
+		if len(raw) > inlineValueBytes {
 			return ErrPrimaryCutoverUnsupported
 		}
 		var index vibejson.Index
 		for {
 			var err error
 			index, err = vibejson.BuildIndexOptions(
-				byteview.Bytes(records[at].Value), entryStore[:cap(entryStore)], indexOptions,
+				raw, entryStore[:cap(entryStore)], indexOptions,
 			)
 			if err == nil {
 				entryStore = index.Entries
@@ -667,12 +685,34 @@ func primaryBulkStoreID(
 	options normalizedFileStoreOptions,
 ) [16]byte {
 	hash := sha256.New()
-	_, _ = hash.Write([]byte("vibejson unified primary bulk v0\x00"))
-	var fixed [8]byte
-	writeUint64 := func(value uint64) {
-		binary.LittleEndian.PutUint64(fixed[:], value)
-		_, _ = hash.Write(fixed[:])
+	var buf [4096]byte
+	pos := 0
+	flush := func() {
+		if pos > 0 {
+			_, _ = hash.Write(buf[:pos])
+			pos = 0
+		}
 	}
+	writeBytes := func(p []byte) {
+		if len(p) <= len(buf)-pos {
+			pos += copy(buf[pos:], p)
+			return
+		}
+		flush()
+		if len(p) >= len(buf) {
+			_, _ = hash.Write(p)
+			return
+		}
+		pos = copy(buf[:], p)
+	}
+	writeUint64 := func(value uint64) {
+		if len(buf)-pos < 8 {
+			flush()
+		}
+		binary.LittleEndian.PutUint64(buf[pos:], value)
+		pos += 8
+	}
+	writeBytes([]byte("vibejson unified primary bulk v0\x00"))
 	writeUint64(uint64(options.PageSize))
 	writeUint64(uint64(options.MaxPageSize))
 	writeUint64(uint64(options.MaterializationDamageGranule))
@@ -693,12 +733,16 @@ func primaryBulkStoreID(
 	writeUint64(options.indexCatalogHash)
 	writeUint64(uint64(len(records)))
 	for _, record := range records {
-		writeUint64(uint64(len(record.Key)))
-		_, _ = hash.Write(byteview.Bytes(record.Key))
-		writeUint64(uint64(len(record.Value)))
-		_, _ = hash.Write(byteview.Bytes(record.Value))
+		key := byteview.Bytes(record.Key)
+		val := byteview.Bytes(record.Value)
+		writeUint64(uint64(len(key)))
+		writeBytes(key)
+		writeUint64(uint64(len(val)))
+		writeBytes(val)
 	}
-	sum := hash.Sum(nil)
+	flush()
+	var sumBuf [sha256.Size]byte
+	sum := hash.Sum(sumBuf[:0])
 	var storeID [16]byte
 	copy(storeID[:], sum)
 	if storeID == ([16]byte{}) {

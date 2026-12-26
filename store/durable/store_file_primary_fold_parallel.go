@@ -140,8 +140,8 @@ func (c *Table) setupPrimaryNativeFoldContexts() error {
 			); err != nil {
 				return fmt.Errorf("vibedb: configure compact fold summaries: %w", err)
 			}
-			context.jobs = make(chan primaryNativeFoldJob)
-			context.done = make(chan struct{})
+			context.jobs = make(chan primaryNativeFoldJob, 1)
+			context.done = make(chan struct{}, 1)
 		}
 	}
 	return nil
