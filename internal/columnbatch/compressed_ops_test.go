@@ -1137,3 +1137,33 @@ func BenchmarkNewCodecsVsLZ4(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkMatchEncodedTextLikeLongPattern(b *testing.B) {
+	const rows = 1024
+	longCore := strings.Repeat("abcdefghij", 16) // 160 bytes > litBuf (128)
+	pattern := "%" + longCore + "%"
+	batch := &Batch{}
+	batch.ResetSchema(ColSpec{Name: "msg", Type: TypeBytes})
+	for i := 0; i < rows; i++ {
+		if i%16 == 0 {
+			batch.Cols[0].AppendString("hit-" + longCore + "-end")
+		} else {
+			batch.Cols[0].AppendString(fmt.Sprintf("miss-%04d-%s", i%32, strings.Repeat("z", 160)))
+		}
+	}
+	batch.Rows = rows
+	stripe, err := EncodeBatch(nil, batch)
+	if err != nil {
+		b.Fatal(err)
+	}
+	dst := make([]uint32, 0, rows)
+	var sc CompressedOpScratch
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		dst, _, err = MatchEncodedTextLike(stripe, 0, pattern, false, dst[:0], &sc)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}

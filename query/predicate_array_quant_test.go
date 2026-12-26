@@ -119,3 +119,82 @@ func TestJoinInnerDenseIntColumnBatchPreservesScalar(t *testing.T) {
 		t.Fatalf("semi-join rows = %d, want 1", execSemi.Result.RowCount)
 	}
 }
+
+func BenchmarkParseArrayParamValuesBytes(b *testing.B) {
+	jsonInput := []byte(`["alpha","beta","gamma\ndelta","epsilon",123,true,null]`)
+	pgInput := []byte(`{"alpha","beta","gamma\"delta",epsilon,123,true,NULL}`)
+	var c compiler
+	b.Run("JSON_Bytes_WithCompiler", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			c.resetReadReuse()
+			vals, hasNull, isNull, err := parseArrayParamValues(&c, jsonInput)
+			if err != nil || isNull || !hasNull || len(vals) != 6 {
+				b.Fatalf("unexpected result: len=%d hasNull=%v isNull=%v err=%v", len(vals), hasNull, isNull, err)
+			}
+		}
+	})
+	b.Run("PG_Bytes_WithCompiler", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			c.resetReadReuse()
+			vals, hasNull, isNull, err := parseArrayParamValues(&c, pgInput)
+			if err != nil || isNull || !hasNull || len(vals) != 6 {
+				b.Fatalf("unexpected result: len=%d hasNull=%v isNull=%v err=%v", len(vals), hasNull, isNull, err)
+			}
+		}
+	})
+}
+
+func TestParseArrayParamValuesBufferOverwrite(t *testing.T) {
+	// With nil compiler, returned string/Number values must survive input mutation.
+	jbuf := []byte(`["alpha","esc\nval",1.25]`)
+	jvals, _, _, err := parseArrayParamValues(nil, jbuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range jbuf {
+		jbuf[i] = 'Z'
+	}
+	if jvals[0].(string) != "alpha" || jvals[1].(string) != "esc\nval" || jvals[2].(Number) != "1.25" {
+		t.Fatalf("JSON nil-compiler values corrupted after overwrite: %#v", jvals)
+	}
+
+	pbuf := []byte(`{"quoted\"x",plain,2.50,null}`)
+	pvals, hasNull, _, err := parseArrayParamValues(nil, pbuf)
+	if err != nil || !hasNull {
+		t.Fatalf("PG parse failed: hasNull=%v err=%v", hasNull, err)
+	}
+	for i := range pbuf {
+		pbuf[i] = 'Q'
+	}
+	if pvals[0].(string) != `quoted"x` || pvals[1].(string) != "plain" || pvals[2].(Number) != "2.50" {
+		t.Fatalf("PG nil-compiler values corrupted after overwrite: %#v", pvals)
+	}
+
+	// With non-nil compiler, interned values live in compiler arena and survive input mutation.
+	var c compiler
+	jbuf2 := []byte(`["alpha","esc\nval",1.25]`)
+	jvals2, _, _, err := parseArrayParamValues(&c, jbuf2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range jbuf2 {
+		jbuf2[i] = 'Z'
+	}
+	if *jvals2[0].(*string) != "alpha" || *jvals2[1].(*string) != "esc\nval" || *jvals2[2].(*Number) != "1.25" {
+		t.Fatalf("JSON compiler values corrupted after overwrite: %#v", jvals2)
+	}
+
+	pbuf2 := []byte(`{"quoted\"x",plain,2.50,null}`)
+	pvals2, hasNull2, _, err := parseArrayParamValues(&c, pbuf2)
+	if err != nil || !hasNull2 {
+		t.Fatalf("PG parse with compiler failed: hasNull=%v err=%v", hasNull2, err)
+	}
+	for i := range pbuf2 {
+		pbuf2[i] = 'Q'
+	}
+	if *pvals2[0].(*string) != `quoted"x` || *pvals2[1].(*string) != "plain" || *pvals2[2].(*Number) != "2.50" {
+		t.Fatalf("PG compiler values corrupted after overwrite: %#v", pvals2)
+	}
+}

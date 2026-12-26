@@ -1,15 +1,35 @@
 package query
 
 import (
+	"bytes"
 	"fmt"
 	"strconv"
-	"strings"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
+
+func bytesEqualFoldASCII(b []byte, lit string) bool {
+	if len(b) != len(lit) {
+		return false
+	}
+	for i := range len(b) {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		l := lit[i]
+		if l >= 'A' && l <= 'Z' {
+			l += 'a' - 'A'
+		}
+		if c != l {
+			return false
+		}
+	}
+	return true
+}
 
 // parseArrayParamValues decodes a bound parameter for `col <op> ANY($1)` /
 // `ALL($1)` into Go scalar values suitable for native `In` / `Cmp` lowering.
@@ -23,16 +43,16 @@ func parseArrayParamValues(c *compiler, arg any) (vals []any, hasNull, isNull bo
 		if v == nil {
 			return nil, false, true, nil
 		}
-		return parseArrayTextValues(c, *v)
+		return parseArrayTextValues(c, byteview.Bytes(*v))
 	case string:
-		return parseArrayTextValues(c, v)
+		return parseArrayTextValues(c, byteview.Bytes(v))
 	case []byte:
 		if v == nil {
 			return nil, false, true, nil
 		}
-		return parseArrayTextValues(c, string(v))
+		return parseArrayTextValues(c, v)
 	case vibejson.RawValue:
-		return parseArrayTextValues(c, byteview.String(v.Src))
+		return parseArrayTextValues(c, v.Src)
 	case []int64:
 		if v == nil {
 			return nil, false, true, nil
@@ -129,8 +149,8 @@ func parseArrayParamValues(c *compiler, arg any) (vals []any, hasNull, isNull bo
 	}
 }
 
-func parseArrayTextValues(c *compiler, text string) (vals []any, hasNull, isNull bool, err error) {
-	trimmed := strings.TrimSpace(text)
+func parseArrayTextValues(c *compiler, raw []byte) (vals []any, hasNull, isNull bool, err error) {
+	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, false, false, fmt.Errorf(
 			"%w: ANY/ALL array parameter is empty", ErrParameterType,
@@ -138,16 +158,15 @@ func parseArrayTextValues(c *compiler, text string) (vals []any, hasNull, isNull
 	}
 	if trimmed[0] == '[' {
 		var entries [64]vibejson.IndexEntry
-		raw := byteview.Bytes(trimmed)
 		var idx vibejson.Index
 		if len(trimmed) < 1024 {
-			idx, err = vibejson.BuildIndex(raw, entries[:])
+			idx, err = vibejson.BuildIndex(trimmed, entries[:])
 		} else {
-			idx, err = vibejson.BuildIndex(raw, nil)
+			idx, err = vibejson.BuildIndex(trimmed, nil)
 		}
 		if err != nil {
 			// Fallback to dynamic index buffer if fixed scratch was too small.
-			idx, err = vibejson.BuildIndex(raw, nil)
+			idx, err = vibejson.BuildIndex(trimmed, nil)
 			if err != nil {
 				return nil, false, false, fmt.Errorf(
 					"%w: invalid JSON array parameter for ANY/ALL: %v", ErrParameterType, err,
@@ -177,19 +196,19 @@ func parseArrayTextValues(c *compiler, text string) (vals []any, hasNull, isNull
 				bv, _ := el.Bool()
 				vals = append(vals, bv)
 			case document.String:
-				var str string
+				var sb []byte
 				if rawBytes, clean := el.StringBytes(); clean {
-					str = byteview.String(rawBytes)
+					sb = rawBytes
 				} else {
 					scratch, _ = el.AppendText(scratch[:0])
-					str = string(scratch)
+					sb = scratch
 				}
 				if c != nil {
 					box := c.strs.one()
-					*box = c.internString(str)
+					*box = c.intern(sb)
 					vals = append(vals, box)
 				} else {
-					vals = append(vals, str)
+					vals = append(vals, string(sb))
 				}
 			case document.Number:
 				numRaw := el.Raw().Bytes()
@@ -220,11 +239,12 @@ func parseArrayTextValues(c *compiler, text string) (vals []any, hasNull, isNull
 	)
 }
 
-func parsePGArrayLiteralValues(c *compiler, literal string) (vals []any, hasNull, isNull bool, err error) {
+func parsePGArrayLiteralValues(c *compiler, literal []byte) (vals []any, hasNull, isNull bool, err error) {
 	inner := literal[1 : len(literal)-1]
-	if len(strings.TrimSpace(inner)) == 0 {
+	if len(bytes.TrimSpace(inner)) == 0 {
 		return nil, false, false, nil
 	}
+	var buf []byte
 	i := 0
 	for i < len(inner) {
 		for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t') {
@@ -235,7 +255,7 @@ func parsePGArrayLiteralValues(c *compiler, literal string) (vals []any, hasNull
 		}
 		if inner[i] == '"' {
 			i++
-			var buf []byte
+			buf = buf[:0]
 			closed := false
 			for i < len(inner) {
 				if inner[i] == '\\' && i+1 < len(inner) {
@@ -255,13 +275,12 @@ func parsePGArrayLiteralValues(c *compiler, literal string) (vals []any, hasNull
 			if !closed {
 				return nil, false, false, fmt.Errorf("%w: unterminated quoted element in PostgreSQL array literal", ErrParameterType)
 			}
-			s := string(buf)
 			if c != nil {
 				box := c.strs.one()
-				*box = c.internString(s)
+				*box = c.intern(buf)
 				vals = append(vals, box)
 			} else {
-				vals = append(vals, s)
+				vals = append(vals, string(buf))
 			}
 			for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t') {
 				i++
@@ -278,42 +297,42 @@ func parsePGArrayLiteralValues(c *compiler, literal string) (vals []any, hasNull
 		for i < len(inner) && inner[i] != ',' {
 			i++
 		}
-		tok := strings.TrimSpace(inner[start:i])
+		tok := bytes.TrimSpace(inner[start:i])
 		if i < len(inner) && inner[i] == ',' {
 			i++
 		}
-		if strings.EqualFold(tok, "NULL") {
+		if bytesEqualFoldASCII(tok, "NULL") {
 			hasNull = true
 			continue
 		}
-		if tok == "true" || tok == "t" {
+		if len(tok) == 4 && tok[0] == 't' && tok[1] == 'r' && tok[2] == 'u' && tok[3] == 'e' || len(tok) == 1 && tok[0] == 't' {
 			vals = append(vals, true)
 			continue
 		}
-		if tok == "false" || tok == "f" {
+		if len(tok) == 5 && tok[0] == 'f' && tok[1] == 'a' && tok[2] == 'l' && tok[3] == 's' && tok[4] == 'e' || len(tok) == 1 && tok[0] == 'f' {
 			vals = append(vals, false)
 			continue
 		}
-		if iv, pErr := strconv.ParseInt(tok, 10, 64); pErr == nil {
+		if iv, pErr := strconv.ParseInt(byteview.String(tok), 10, 64); pErr == nil {
 			vals = append(vals, iv)
 			continue
 		}
-		if vibejson.ValidNumber(byteview.Bytes(tok)) {
+		if vibejson.ValidNumber(tok) {
 			if c != nil {
 				box := c.nums.one()
-				*box = Number(c.internString(tok))
+				*box = Number(c.intern(tok))
 				vals = append(vals, box)
 			} else {
-				vals = append(vals, Number(tok))
+				vals = append(vals, Number(string(tok)))
 			}
 			continue
 		}
 		if c != nil {
 			box := c.strs.one()
-			*box = c.internString(tok)
+			*box = c.intern(tok)
 			vals = append(vals, box)
 		} else {
-			vals = append(vals, tok)
+			vals = append(vals, string(tok))
 		}
 	}
 	return vals, hasNull, false, nil

@@ -5,7 +5,9 @@ import (
 	"math/bits"
 
 	"github.com/thesyncim/vibedb/internal/bitmap"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/jsonb"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -109,12 +111,36 @@ type MultiMemberIndex struct {
 	attrsSlab   []byte
 
 	objectDocs    *bitmap.Bitmap
-	tenantBitmaps map[string]*bitmap.Bitmap
-	kindBitmaps   map[string]*bitmap.Bitmap
-	memberBitmaps map[string]*bitmap.Bitmap
-	keyExists     map[string]*bitmap.Bitmap
-	keyVal        map[string]*bitmap.Bitmap
-	keyArrayElem  map[string]*bitmap.Bitmap
+	tenantBitmaps bytemap.Table[*bitmap.Bitmap]
+	kindBitmaps   bytemap.Table[*bitmap.Bitmap]
+	memberBitmaps bytemap.Table[*bitmap.Bitmap]
+	keyExists     bytemap.Table[*bitmap.Bitmap]
+	keyVal        bytemap.Table[*bitmap.Bitmap]
+	keyArrayElem  bytemap.Table[*bitmap.Bitmap]
+}
+
+func appendMMRawDocID(tbl *bytemap.Table[[]uint32], key []byte, docID uint32) {
+	if ids, ok := tbl.GetPtr(key); ok {
+		*ids = append(*ids, docID)
+		return
+	}
+	tbl.Put(key, []uint32{docID})
+}
+
+func buildMMBitmapTable(dst *bytemap.Table[*bitmap.Bitmap], src *bytemap.Table[[]uint32]) {
+	if src.Len() == 0 {
+		return
+	}
+	dst.Reserve(src.Len())
+	src.Iterate(func(key []byte, ids []uint32) bool {
+		dst.Put(key, bitmap.Build(ids))
+		return true
+	})
+}
+
+func lookupMMBitmap(tbl *bytemap.Table[*bitmap.Bitmap], key []byte) *bitmap.Bitmap {
+	bm, _ := tbl.Get(key)
+	return bm
 }
 
 // NumEntities returns the number of indexed entities.
@@ -125,25 +151,19 @@ func (idx *MultiMemberIndex) NumEntities() int { return int(idx.numEntities) }
 func BuildMultiMemberIndex(entities []MultiMemberEntity, links []MultiMemberLink) (*MultiMemberIndex, error) {
 	n := len(entities)
 	idx := &MultiMemberIndex{
-		numEntities:   uint32(n),
-		entityIDs:     make([]uint64, n),
-		tsValues:      make([]int64, n),
-		tsValid:       make([]uint64, (n+63)>>6),
-		attrsOff:      make([]uint32, n+1),
-		tenantBitmaps: make(map[string]*bitmap.Bitmap),
-		kindBitmaps:   make(map[string]*bitmap.Bitmap),
-		memberBitmaps: make(map[string]*bitmap.Bitmap),
-		keyExists:     make(map[string]*bitmap.Bitmap),
-		keyVal:        make(map[string]*bitmap.Bitmap),
-		keyArrayElem:  make(map[string]*bitmap.Bitmap),
+		numEntities: uint32(n),
+		entityIDs:   make([]uint64, n),
+		tsValues:    make([]int64, n),
+		tsValid:     make([]uint64, (n+63)>>6),
+		attrsOff:    make([]uint32, n+1),
 	}
 
 	entityToDoc := make(map[uint64]uint32, n)
-	tenantRaw := make(map[string][]uint32)
-	kindRaw := make(map[string][]uint32)
-	keyExistsRaw := make(map[string][]uint32)
-	keyValRaw := make(map[string][]uint32)
-	keyArrRaw := make(map[string][]uint32)
+	var tenantRaw bytemap.Table[[]uint32]
+	var kindRaw bytemap.Table[[]uint32]
+	var keyExistsRaw bytemap.Table[[]uint32]
+	var keyValRaw bytemap.Table[[]uint32]
+	var keyArrRaw bytemap.Table[[]uint32]
 	var objDocs []uint32
 	var encBuf []byte
 	var keyBuf []byte
@@ -157,8 +177,8 @@ func BuildMultiMemberIndex(entities []MultiMemberEntity, links []MultiMemberLink
 			idx.tsValues[i] = e.Timestamp
 			idx.tsValid[i>>6] |= 1 << (uint(i) & 63)
 		}
-		tenantRaw[e.TenantID] = append(tenantRaw[e.TenantID], docID)
-		kindRaw[e.Kind] = append(kindRaw[e.Kind], docID)
+		appendMMRawDocID(&tenantRaw, byteview.Bytes(e.TenantID), docID)
+		appendMMRawDocID(&kindRaw, byteview.Bytes(e.Kind), docID)
 
 		idx.attrsOff[i] = uint32(len(idx.attrsSlab))
 		var err error
@@ -178,13 +198,12 @@ func BuildMultiMemberIndex(entities []MultiMemberEntity, links []MultiMemberLink
 				if !ok {
 					continue
 				}
-				ks := string(k)
 				// Exact PG16 ? semantics: JSON null values DO exist as keys.
-				keyExistsRaw[ks] = append(keyExistsRaw[ks], docID)
+				appendMMRawDocID(&keyExistsRaw, k, docID)
 				switch val.Kind() {
 				case jsonb.Null, jsonb.Bool, jsonb.String, jsonb.Number:
 					keyBuf = appendAttrKeyVal(keyBuf[:0], k, val)
-					keyValRaw[string(keyBuf)] = append(keyValRaw[string(keyBuf)], docID)
+					appendMMRawDocID(&keyValRaw, keyBuf, docID)
 				case jsonb.Array:
 					alen := val.Len()
 					for ai := range alen {
@@ -195,7 +214,7 @@ func BuildMultiMemberIndex(entities []MultiMemberEntity, links []MultiMemberLink
 						switch elem.Kind() {
 						case jsonb.Null, jsonb.Bool, jsonb.String, jsonb.Number:
 							keyBuf = appendAttrKeyVal(keyBuf[:0], k, elem)
-							keyArrRaw[string(keyBuf)] = append(keyArrRaw[string(keyBuf)], docID)
+							appendMMRawDocID(&keyArrRaw, keyBuf, docID)
 						}
 					}
 				}
@@ -208,46 +227,33 @@ func BuildMultiMemberIndex(entities []MultiMemberEntity, links []MultiMemberLink
 					continue
 				}
 				if s, ok := elem.Str(); ok {
-					keyExistsRaw[string(s)] = append(keyExistsRaw[string(s)], docID)
+					appendMMRawDocID(&keyExistsRaw, s, docID)
 				}
 			}
 		case jsonb.String:
 			if s, ok := v.Str(); ok {
-				keyExistsRaw[string(s)] = append(keyExistsRaw[string(s)], docID)
+				appendMMRawDocID(&keyExistsRaw, s, docID)
 			}
 		}
 	}
 	idx.attrsOff[n] = uint32(len(idx.attrsSlab))
 
-	memberRaw := make(map[string][]uint32)
+	var memberRaw bytemap.Table[[]uint32]
 	for i := range links {
 		docID, ok := entityToDoc[links[i].EntityID]
 		if !ok {
 			continue
 		}
-		acct := links[i].AccountID
-		memberRaw[acct] = append(memberRaw[acct], docID)
+		appendMMRawDocID(&memberRaw, byteview.Bytes(links[i].AccountID), docID)
 	}
 
 	idx.objectDocs = bitmap.Build(objDocs)
-	for k, ids := range tenantRaw {
-		idx.tenantBitmaps[k] = bitmap.Build(ids)
-	}
-	for k, ids := range kindRaw {
-		idx.kindBitmaps[k] = bitmap.Build(ids)
-	}
-	for k, ids := range memberRaw {
-		idx.memberBitmaps[k] = bitmap.Build(ids)
-	}
-	for k, ids := range keyExistsRaw {
-		idx.keyExists[k] = bitmap.Build(ids)
-	}
-	for k, ids := range keyValRaw {
-		idx.keyVal[k] = bitmap.Build(ids)
-	}
-	for k, ids := range keyArrRaw {
-		idx.keyArrayElem[k] = bitmap.Build(ids)
-	}
+	buildMMBitmapTable(&idx.tenantBitmaps, &tenantRaw)
+	buildMMBitmapTable(&idx.kindBitmaps, &kindRaw)
+	buildMMBitmapTable(&idx.memberBitmaps, &memberRaw)
+	buildMMBitmapTable(&idx.keyExists, &keyExistsRaw)
+	buildMMBitmapTable(&idx.keyVal, &keyValRaw)
+	buildMMBitmapTable(&idx.keyArrayElem, &keyArrRaw)
 	return idx, nil
 }
 
@@ -255,18 +261,20 @@ func BuildMultiMemberIndex(entities []MultiMemberEntity, links []MultiMemberLink
 // bitmap index and column slabs.
 func (idx *MultiMemberIndex) EstimatedBytes() int {
 	total := len(idx.entityIDs)*8 + len(idx.tsValues)*8 + len(idx.tsValid)*8 + len(idx.attrsOff)*4 + len(idx.attrsSlab)
-	addMap := func(m map[string]*bitmap.Bitmap) {
-		for _, bm := range m {
+	addTable := func(tbl *bytemap.Table[*bitmap.Bitmap]) {
+		total += tbl.ArenaBytes()
+		tbl.Iterate(func(_ []byte, bm *bitmap.Bitmap) bool {
 			total += bm.EstimatedBytes()
-		}
+			return true
+		})
 	}
 	total += idx.objectDocs.EstimatedBytes()
-	addMap(idx.tenantBitmaps)
-	addMap(idx.kindBitmaps)
-	addMap(idx.memberBitmaps)
-	addMap(idx.keyExists)
-	addMap(idx.keyVal)
-	addMap(idx.keyArrayElem)
+	addTable(&idx.tenantBitmaps)
+	addTable(&idx.kindBitmaps)
+	addTable(&idx.memberBitmaps)
+	addTable(&idx.keyExists)
+	addTable(&idx.keyVal)
+	addTable(&idx.keyArrayElem)
 	return total
 }
 
@@ -495,7 +503,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 	if posN >= mmMaxPosTerms {
 		return dst, ErrMultiMemberLimit
 	}
-	if !addPos(idx.tenantBitmaps[q.TenantID]) {
+	if !addPos(lookupMMBitmap(&idx.tenantBitmaps, byteview.Bytes(q.TenantID))) {
 		sc.Stats.EarlyAborted = true
 		return dst, nil
 	}
@@ -504,7 +512,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 	if posN >= mmMaxPosTerms {
 		return dst, ErrMultiMemberLimit
 	}
-	if !addPos(idx.kindBitmaps[q.Kind]) {
+	if !addPos(lookupMMBitmap(&idx.kindBitmaps, byteview.Bytes(q.Kind))) {
 		sc.Stats.EarlyAborted = true
 		return dst, nil
 	}
@@ -514,7 +522,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 		if posN >= mmMaxPosTerms {
 			return dst, ErrMultiMemberLimit
 		}
-		if !addPos(idx.keyExists[hk]) {
+		if !addPos(lookupMMBitmap(&idx.keyExists, byteview.Bytes(hk))) {
 			sc.Stats.EarlyAborted = true
 			return dst, nil
 		}
@@ -523,7 +531,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 	// 4. NOT (attrs ? key) (negative existence; JSON null IS present in keyExists)
 	negN := 0
 	for _, nk := range q.NotHasKeys {
-		bm := idx.keyExists[nk]
+		bm := lookupMMBitmap(&idx.keyExists, byteview.Bytes(nk))
 		if bm == nil || bm.Card == 0 {
 			continue
 		}
@@ -564,7 +572,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 						return dst, ErrMultiMemberLimit
 					}
 					sc.keyBuf = appendAttrKeyVal(sc.keyBuf[:0], k, val)
-					if !addPos(idx.keyVal[string(sc.keyBuf)]) {
+					if !addPos(lookupMMBitmap(&idx.keyVal, sc.keyBuf)) {
 						sc.Stats.EarlyAborted = true
 						return dst, nil
 					}
@@ -575,7 +583,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 					if posN >= mmMaxPosTerms {
 						return dst, ErrMultiMemberLimit
 					}
-					if !addPos(idx.keyExists[string(k)]) {
+					if !addPos(lookupMMBitmap(&idx.keyExists, k)) {
 						sc.Stats.EarlyAborted = true
 						return dst, nil
 					}
@@ -591,7 +599,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 								continue
 							}
 							sc.keyBuf = appendAttrKeyVal(sc.keyBuf[:0], k, elem)
-							if !addPos(idx.keyArrayElem[string(sc.keyBuf)]) {
+							if !addPos(lookupMMBitmap(&idx.keyArrayElem, sc.keyBuf)) {
 								sc.Stats.EarlyAborted = true
 								return dst, nil
 							}
@@ -603,7 +611,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 					if posN >= mmMaxPosTerms {
 						return dst, ErrMultiMemberLimit
 					}
-					if !addPos(idx.keyExists[string(k)]) {
+					if !addPos(lookupMMBitmap(&idx.keyExists, k)) {
 						sc.Stats.EarlyAborted = true
 						return dst, nil
 					}
@@ -619,7 +627,7 @@ func (idx *MultiMemberIndex) QueryInto(dst []MultiMemberRow, q MultiMemberQuery,
 	memPresent := 0
 	if memCount > 0 {
 		for i := range memCount {
-			bm := idx.memberBitmaps[sc.dedupMem[i]]
+			bm := lookupMMBitmap(&idx.memberBitmaps, byteview.Bytes(sc.dedupMem[i]))
 			if bm != nil && bm.Card > 0 {
 				sc.memTerms[memPresent] = bm
 				memPresent++

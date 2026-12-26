@@ -144,13 +144,21 @@ type colExpr struct {
 	list    []colExpr // IN's constants
 	like    colLike
 
-	out    colVec
-	ints   []int64
-	aux    []int64
-	nulls  []bool
-	verd   []int64 // a verdict per dictionary entry
-	dict   []colString
-	konstN bool // the constant is NULL
+	out      colVec
+	ints     []int64
+	aux      []int64
+	nulls    []bool
+	verd     []int64 // a verdict per dictionary entry
+	dict     []colString
+	foldBuf  []byte
+	foldRefs []colFoldRef
+	konstN   bool // the constant is NULL
+}
+
+type colFoldRef struct {
+	dictIdx int32
+	start   int32
+	end     int32
 }
 
 func colGrow[T any](s []T, n int) []T {
@@ -542,9 +550,9 @@ func (e *colExpr) evalCompare(rows int, x, y *colVec) (*colVec, error) {
 			c := y.dict[y.ints[0]].text
 			switch e.cmp {
 			case sqlast.OpEq:
-				return e.evalVerdicts(rows, x, func(s []byte) int64 { return colBit(string(s) == string(c)) }), nil
+				return e.evalVerdicts(rows, x, func(s []byte) int64 { return colBit(bytes.Equal(s, c)) }), nil
 			case sqlast.OpNe:
-				return e.evalVerdicts(rows, x, func(s []byte) int64 { return colBit(string(s) != string(c)) }), nil
+				return e.evalVerdicts(rows, x, func(s []byte) int64 { return colBit(!bytes.Equal(s, c)) }), nil
 			}
 			return e.evalVerdicts(rows, x, func(s []byte) int64 { return colBit(colOrdered(bytes.Compare(s, c), e.cmp)) }), nil
 		}
@@ -633,32 +641,90 @@ func (e *colExpr) evalLines(rows int, x *colVec) *colVec {
 	return e.finish(x, n)
 }
 
+func (e *colExpr) foldOne(dictIdx int, s []byte, upper bool, grew *bool) colString {
+	needsFold := false
+	for _, c := range s {
+		if c >= utf8.RuneSelf {
+			text := byteview.String(s)
+			var folded string
+			if upper {
+				folded = strings.ToUpper(text)
+			} else {
+				folded = strings.ToLower(text)
+			}
+			return colString{text: byteview.Bytes(folded)}
+		}
+		if upper {
+			if c >= 'a' && c <= 'z' {
+				needsFold = true
+			}
+		} else if c >= 'A' && c <= 'Z' {
+			needsFold = true
+		}
+	}
+	if !needsFold {
+		return colString{text: s}
+	}
+	start := len(e.foldBuf)
+	end := start + len(s)
+	if end > cap(e.foldBuf) {
+		newCap := max(cap(e.foldBuf)*2, end+64)
+		grown := make([]byte, start, newCap)
+		copy(grown, e.foldBuf)
+		e.foldBuf = grown
+		*grew = true
+	}
+	e.foldBuf = e.foldBuf[:end]
+	dst := e.foldBuf[start:end:end]
+	if upper {
+		for i, c := range s {
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			dst[i] = c
+		}
+	} else {
+		for i, c := range s {
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			dst[i] = c
+		}
+	}
+	e.foldRefs = append(e.foldRefs, colFoldRef{
+		dictIdx: int32(dictIdx),
+		start:   int32(start),
+		end:     int32(end),
+	})
+	return colString{text: dst}
+}
+
 func (e *colExpr) evalFold(rows int, x *colVec) *colVec {
 	n := e.begin(rows, x)
-	fold := func(s []byte) colString {
-		text := byteview.String(s)
-		var folded string
-		if e.op == colOpUpper {
-			folded = strings.ToUpper(text)
-		} else {
-			folded = strings.ToLower(text)
-		}
-		return colString{text: byteview.Bytes(folded)}
-	}
+	upper := e.op == colOpUpper
+	e.foldBuf = e.foldBuf[:0]
+	e.foldRefs = e.foldRefs[:0]
+	grew := false
 	if len(x.dict) > n {
 		e.dict = colGrow(e.dict, n)
 		for r, code := range x.ints[:n] {
 			e.ints[r], e.dict[r] = int64(r), colString{}
 			if x.nulls == nil || !x.nulls[r] {
-				e.dict[r] = fold(x.dict[code].text)
+				e.dict[r] = e.foldOne(r, x.dict[code].text, upper, &grew)
 			}
 		}
 	} else {
 		e.dict = colGrow(e.dict, len(x.dict))
 		for i := range x.dict {
-			e.dict[i] = fold(x.dict[i].text)
+			e.dict[i] = e.foldOne(i, x.dict[i].text, upper, &grew)
 		}
 		copy(e.ints, x.ints[:n])
+	}
+	if grew {
+		buf := e.foldBuf
+		for _, ref := range e.foldRefs {
+			e.dict[ref.dictIdx].text = buf[ref.start:ref.end:ref.end]
+		}
 	}
 	out := e.finish(x, n)
 	out.dict = e.dict
@@ -732,7 +798,7 @@ func (e *colExpr) evalIn(b *colBatch) (*colVec, error) {
 	if e.kids[0].typ.kind == colText {
 		out = e.evalVerdicts(b.n, x, func(s []byte) int64 {
 			for i := range e.list {
-				if c := &e.list[i]; !c.konstN && string(c.out.dict[0].text) == string(s) {
+				if c := &e.list[i]; !c.konstN && bytes.Equal(c.out.dict[0].text, s) {
 					return 1
 				}
 			}
@@ -891,7 +957,7 @@ func (e *colExpr) evalNullIf(rows int, x, y *colVec) (*colVec, error) {
 		}
 		j := r & y.mask()
 		if text {
-			e.nulls[r] = string(e.dict[r].text) == string(y.dict[y.ints[j]].text)
+			e.nulls[r] = bytes.Equal(e.dict[r].text, y.dict[y.ints[j]].text)
 		} else {
 			e.nulls[r] = e.ints[r] == y.ints[j]
 		}
@@ -944,7 +1010,7 @@ func (l *colLike) compile(pattern string) {
 		return
 	}
 	for part := range strings.SplitSeq(pattern, "%") {
-		l.parts = append(l.parts, []byte(part))
+		l.parts = append(l.parts, byteview.Bytes(part))
 		if len(part) > len(l.anchor) {
 			l.anchor = l.parts[len(l.parts)-1]
 		}
@@ -961,7 +1027,7 @@ func (l *colLike) match(s []byte) bool {
 	}
 	last := len(l.parts) - 1
 	if last == 0 {
-		return string(s) == string(l.parts[0])
+		return bytes.Equal(s, l.parts[0])
 	}
 	if !bytes.HasPrefix(s, l.parts[0]) {
 		return false
@@ -1008,6 +1074,69 @@ func (e *colExpr) lists(f func(slot int)) {
 	}
 }
 
+var colPercentSep = [1]byte{'%'}
+
+func colLikePartsEqual(a, b [][]byte) bool {
+	if len(a) == len(b) {
+		same := true
+		for i := range a {
+			if !bytes.Equal(a[i], b[i]) {
+				same = false
+				break
+			}
+		}
+		if same {
+			return true
+		}
+	}
+	var ai, bi int
+	var pa, pb []byte
+	var aSep, bSep bool
+	if len(a) > 0 {
+		pa = a[0]
+	}
+	if len(b) > 0 {
+		pb = b[0]
+	}
+	for {
+		for len(pa) == 0 {
+			if aSep {
+				aSep = false
+				pa = a[ai]
+				continue
+			}
+			ai++
+			if ai >= len(a) {
+				break
+			}
+			aSep = true
+			pa = colPercentSep[:]
+		}
+		for len(pb) == 0 {
+			if bSep {
+				bSep = false
+				pb = b[bi]
+				continue
+			}
+			bi++
+			if bi >= len(b) {
+				break
+			}
+			bSep = true
+			pb = colPercentSep[:]
+		}
+		if len(pa) == 0 || len(pb) == 0 {
+			return len(pa) == len(pb)
+		}
+		n := min(len(pa), len(pb))
+		if !bytes.Equal(pa[:n], pb[:n]) {
+			return false
+		}
+		pa = pa[n:]
+		pb = pb[n:]
+	}
+}
+
 func (e *colExpr) equal(o *colExpr) bool {
 	if e.op != o.op || e.typ != o.typ || e.cmp != o.cmp || e.negated != o.negated ||
 		e.slot != o.slot || e.param != o.param || e.scalar != o.scalar || e.konstN != o.konstN ||
@@ -1016,15 +1145,14 @@ func (e *colExpr) equal(o *colExpr) bool {
 	}
 	if e.op == colOpConst && e.param == 0 && e.scalar == nil && !e.konstN {
 		if e.typ.kind == colText {
-			if string(e.out.dict[0].text) != string(o.out.dict[0].text) {
+			if !bytes.Equal(e.out.dict[0].text, o.out.dict[0].text) {
 				return false
 			}
 		} else if e.out.ints[0] != o.out.ints[0] {
 			return false
 		}
 	}
-	if e.op == colOpLike && (e.like.pattern != o.like.pattern ||
-		string(bytes.Join(e.like.parts, []byte("%"))) != string(bytes.Join(o.like.parts, []byte("%")))) {
+	if e.op == colOpLike && (e.like.pattern != o.like.pattern || !colLikePartsEqual(e.like.parts, o.like.parts)) {
 		return false
 	}
 	for i := range e.kids {

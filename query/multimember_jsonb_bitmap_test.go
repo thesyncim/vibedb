@@ -600,3 +600,76 @@ func BenchmarkMultiMemberJSONBBitmap200k1M(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkBuildMultiMemberIndex(b *testing.B) {
+	entities, links := makeMultiMemberDataset(10_000, 30_000)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		idx, err := BuildMultiMemberIndex(entities, links)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if idx.NumEntities() != len(entities) {
+			b.Fatal("unexpected entity count")
+		}
+	}
+}
+
+func TestMultiMemberBufferOverwriteNoAliasing(t *testing.T) {
+	rawA := []byte(`{"category":"vip","tier":1,"tags":["alpha","beta"]}`)
+	rawB := []byte(`{"category":"std","tier":2,"tags":["gamma"]}`)
+	entities := []MultiMemberEntity{
+		{EntityID: 1, TenantID: "t0", Kind: "group", AttrsJSON: rawA, Timestamp: 100},
+		{EntityID: 2, TenantID: "t0", Kind: "group", AttrsJSON: rawB, Timestamp: 200},
+	}
+	links := []MultiMemberLink{
+		{EntityID: 1, AccountID: "a1"},
+		{EntityID: 2, AccountID: "a2"},
+	}
+	idx, err := BuildMultiMemberIndex(entities, links)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Overwrite source JSON buffers after index build to prove zero aliasing.
+	for i := range rawA {
+		rawA[i] = 'X'
+	}
+	for i := range rawB {
+		rawB[i] = 'Y'
+	}
+	var sc MultiMemberScratch
+	dst := make([]MultiMemberRow, 0, 4)
+	q := MultiMemberQuery{
+		TenantID:     "t0",
+		Kind:         "group",
+		ContainsJSON: []byte(`{"category":"vip","tier":1,"tags":["alpha"]}`),
+		Members:      []string{"a1"},
+		Limit:        10,
+	}
+	dst, err = idx.QueryInto(dst[:0], q, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dst) != 1 || dst[0].EntityID != 1 {
+		t.Fatalf("after source buffer overwrite got %+v, want [{EntityID:1}]", dst)
+	}
+	// Mutate query ContainsJSON after first call and ensure scratch reset handles reuse.
+	for i := range q.ContainsJSON {
+		q.ContainsJSON[i] = 'Z'
+	}
+	q2 := MultiMemberQuery{
+		TenantID:     "t0",
+		Kind:         "group",
+		ContainsJSON: []byte(`{"category":"std","tier":2}`),
+		Members:      []string{"a2"},
+		Limit:        10,
+	}
+	dst, err = idx.QueryInto(dst[:0], q2, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dst) != 1 || dst[0].EntityID != 2 {
+		t.Fatalf("second query after overwrite got %+v, want [{EntityID:2}]", dst)
+	}
+}
