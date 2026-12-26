@@ -515,5 +515,25 @@ func (c Cell) AppendJSON(dst []byte) []byte {
 
 // String returns the cell's compact JSON representation.
 func (c Cell) String() string {
-	return string(c.AppendJSON(nil))
+	switch c.kind {
+	case TypeBool:
+		if c.raw == nil {
+			if c.flag&cellTrue != 0 {
+				return "true"
+			}
+			return "false"
+		}
+		if staticResultBytes(c.raw, trueBytes) {
+			return "true"
+		}
+		if staticResultBytes(c.raw, falseBytes) {
+			return "false"
+		}
+	case TypeNull:
+		if c.raw == nil || staticResultBytes(c.raw, nullBytes) {
+			return "null"
+		}
+	}
+	var buf [64]byte
+	return string(c.AppendJSON(buf[:0]))
 }

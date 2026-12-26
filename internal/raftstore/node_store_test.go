@@ -1194,3 +1194,21 @@ func TestNodeStoreAdversarialMagicOverflowReturnsErrBounds(t *testing.T) {
 		t.Fatalf("adversarial magic overflow err = %v, want ErrBounds", err)
 	}
 }
+
+func TestNodeStoreCloseReleasesHandles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node")
+	options := NodeStoreOptions{MaxWaveBytes: 64 << 10, MaxSegmentEvents: 64, RecentWaves: 16, MaxEntriesPerGroup: 16, MaxGroups: 8}
+	store, err := CreateNodeStore(dir, testNodeIdentity(), testKey(), []NodeBootstrap{{Descriptor: testGroupDescriptor(10), Snapshot: nodeSnapshot(10, 1, 1)}}, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if store.metaFile != nil || store.pinnedDir != nil || store.lock != nil || store.plainArena != nil || store.entryCacheArena != nil {
+		t.Fatal("expected Close to release file handles and arenas")
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}

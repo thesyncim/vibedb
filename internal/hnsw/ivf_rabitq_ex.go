@@ -47,8 +47,8 @@ type IVFRaBitQEx struct {
 	lists       []*RaBitQExStore
 
 	// Lazily populated only when MarkDeleted is called so read-only indexes
-	// carry zero map memory or GC pointer overhead.
-	slotByDoc map[uint64]uint32
+	// carry zero lookup table memory or GC pointer overhead.
+	slotByDoc u64ToU32Table
 }
 
 // IVFRaBitQExScratch holds reusable query buffers so SearchInto allocates zero
@@ -214,14 +214,13 @@ func (idx *IVFRaBitQEx) MarkDeleted(docID uint64) bool {
 	if idx == nil || idx.count == 0 {
 		return false
 	}
-	if idx.slotByDoc == nil {
-		m := make(map[uint64]uint32, idx.count)
+	if len(idx.slotByDoc.slots) == 0 {
+		idx.slotByDoc.init(idx.count)
 		for i, id := range idx.extDocIDs {
-			m[id] = uint32(i)
+			idx.slotByDoc.set(id, uint32(i))
 		}
-		idx.slotByDoc = m
 	}
-	slot, ok := idx.slotByDoc[docID]
+	slot, ok := idx.slotByDoc.get(docID)
 	if !ok {
 		return false
 	}

@@ -482,3 +482,25 @@ func TestOwnedReplicaMoveCertificateUsesGroupFenceAcrossHeadPublications(t *test
 		t.Fatal("accepted shared-head generation as the group's snapshot fence")
 	}
 }
+
+func BenchmarkFailureCertificateDigest(b *testing.B) {
+	cert := FailureQuorumCertificate{
+		Distribution:      "orders",
+		Shard:             "shard-0001",
+		CatalogGeneration: 19,
+		ReplicaSetVersion: 40,
+		LeaderTerm:        7,
+		CommitIndex:       1234,
+		FirstFailureEpoch: 50,
+		ConfirmedEpoch:    55,
+		SuspectMember:     3,
+		Confirmations: []FailureConfirmation{
+			{Member: 1, FirstFailureEpoch: 50, ConfirmedEpoch: 55, LeaderTerm: 7, ReplicaSetVersion: 40, CommitIndex: 1234},
+			{Member: 2, FirstFailureEpoch: 50, ConfirmedEpoch: 55, LeaderTerm: 7, ReplicaSetVersion: 40, CommitIndex: 1234},
+		},
+	}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = FailureCertificateDigest(cert)
+	}
+}
