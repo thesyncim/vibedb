@@ -348,7 +348,8 @@ func BenchmarkWriteSnapshotArtifactExceptionalRow(b *testing.B) {
 	key := bytes.Repeat([]byte{'k'}, replication.MaxMutationKeyBytes)
 	value := bytes.Repeat([]byte{'v'}, replication.MaxMutationValueBytes)
 	rowBytes, ok := snapshotArtifactRowBytes(SnapshotArtifactUser, key, value)
-	if !ok || rowBytes != MaxSnapshotArtifactChunkBytes {
+	if !ok || rowBytes != replication.MaxMutationKeyBytes+
+		replication.MaxMutationValueBytes+snapshotArtifactRowHeaderBytes {
 		b.Fatalf("maximum exceptional row = %d, %t", rowBytes, ok)
 	}
 	writer := snapshotArtifactWriter{

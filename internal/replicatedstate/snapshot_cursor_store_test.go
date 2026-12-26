@@ -176,3 +176,62 @@ func TestSnapshotCursorStoreRejectsForeignArtifact(t *testing.T) {
 		t.Fatalf("foreign cursor error = %v", err)
 	}
 }
+
+func TestSnapshotCursorStoreAdvancesAcrossBundleRelationCertificate(t *testing.T) {
+	artifact, written, snapshot := bundleSnapshotArtifactFixture(t)
+	defer snapshot.Close()
+	firstRel := bytes.Index(artifact, snapshotArtifactRelationMagic[:])
+	if firstRel < 0 {
+		t.Fatal("first relation certificate missing")
+	}
+	afterRel := firstRel + snapshotArtifactRelationBytes
+	_, beforeCursor, err := ContinueSnapshotArtifact(
+		bytes.NewReader(artifact[:firstRel]), nil, SnapshotArtifactCallbacks{},
+	)
+	if !errors.Is(err, ErrSnapshotArtifact) || beforeCursor == nil || beforeCursor.Offset() != uint64(firstRel) {
+		t.Fatalf("before relation cursor=%+v err=%v", beforeCursor, err)
+	}
+	_, afterCursor, err := ContinueSnapshotArtifact(
+		bytes.NewReader(artifact[firstRel:afterRel]), beforeCursor, SnapshotArtifactCallbacks{},
+	)
+	if !errors.Is(err, ErrSnapshotArtifact) || afterCursor == nil || afterCursor.Offset() != uint64(afterRel) {
+		t.Fatalf("after relation cursor=%+v err=%v", afterCursor, err)
+	}
+	if afterCursor.NextSequence() != beforeCursor.NextSequence() {
+		t.Fatalf("relation certificate unexpectedly changed sequence: %d -> %d",
+			beforeCursor.NextSequence(), afterCursor.NextSequence())
+	}
+	beforeRaw, err := AppendSnapshotArtifactCursor(nil, beforeCursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterRaw, err := AppendSnapshotArtifactCursor(nil, afterCursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "bundle.cursor")
+	store, err := OpenSnapshotCursorStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Persist(beforeRaw); err != nil {
+		t.Fatalf("persist chunk cursor: %v", err)
+	}
+	if err := store.Persist(afterRaw); err != nil {
+		t.Fatalf("persist relation-certificate cursor: %v", err)
+	}
+	if err := store.Persist(beforeRaw); !errors.Is(err, ErrSnapshotStage) {
+		t.Fatalf("regression across relation certificate error = %v", err)
+	}
+	reopened, err := OpenSnapshotArtifactCursor(afterRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, _, err := ContinueSnapshotArtifact(
+		bytes.NewReader(artifact[afterRel:]), reopened, SnapshotArtifactCallbacks{},
+	)
+	if err != nil || !equalSnapshotArtifactManifest(resumed, written) {
+		t.Fatalf("resumed=%+v err=%v", resumed, err)
+	}
+}

@@ -1369,13 +1369,14 @@ func (gt *groupLockTable) wouldCycle(waiter RowLockOwnerID, blockers []RowLockOw
 func waitDieMustAbortLocked(
 	requesterID RowLockOwnerID,
 	requesterTS uint64,
+	strength RowLockStrength,
 	slot *rowLockSlot,
 ) bool {
 	if slot == nil {
 		return false
 	}
-	checkHolder := func(holderID RowLockOwnerID, holderLease *rowLockOwnerLease) bool {
-		if holderID == (RowLockOwnerID{}) || holderID == requesterID {
+	checkHolder := func(holderID RowLockOwnerID, holderLease *rowLockOwnerLease, held RowLockStrength) bool {
+		if holderID == (RowLockOwnerID{}) || holderID == requesterID || !held.conflictsWith(strength) {
 			return false
 		}
 		var holderTS uint64
@@ -1384,11 +1385,11 @@ func waitDieMustAbortLocked(
 		}
 		return ownerOlder(holderTS, holderID, requesterTS, requesterID)
 	}
-	if checkHolder(slot.exclusive, slot.exclusiveLease) {
+	if checkHolder(slot.exclusive, slot.exclusiveLease, slot.exclusiveStr) {
 		return true
 	}
 	for i := range slot.shared {
-		if checkHolder(slot.shared[i].owner, slot.shared[i].lease) {
+		if checkHolder(slot.shared[i].owner, slot.shared[i].lease, slot.shared[i].strength) {
 			return true
 		}
 	}
@@ -1624,6 +1625,12 @@ func (m *RowLockManager) Acquire(
 		nowNs := timeToUnixNano(now)
 		expiryNs := timeToUnixNano(now.Add(leaseTTL))
 		lease := gt.getOrCreateOwnerLease(req.OwnerID, req.OwnerTS, req.OwnerTag, expiryNs)
+		if lease.state.Load() > 0 && nowNs >= lease.expiresAt.Load() && uint16(lease.shardMask.Load()) != 0 {
+			// Do not resurrect an owner's already-expired locks on other keys
+			// by refreshing its lease on a new Acquire.
+			m.releaseOwnerAll(gt, req.OwnerID)
+			continue
+		}
 
 		gt.lockShards(shardMask)
 		firstSh := &gt.shards[firstShardIdx]
@@ -1811,7 +1818,7 @@ func (m *RowLockManager) Acquire(
 			return ReplicatedRowLockResultValue{}, err
 		}
 		if req.HasPriorLocks || lease.state.Load() > 0 {
-			if waitDieMustAbortLocked(req.OwnerID, req.OwnerTS, conflictSlot) {
+			if waitDieMustAbortLocked(req.OwnerID, req.OwnerTS, req.Strength, conflictSlot) {
 				err := conflictLocked(conflictSlot, req.OwnerID, ErrRowLockDeadlock)
 				gt.unlockShards(shardMask)
 				gt.tryRetireOwnerLease(lease)
@@ -2200,7 +2207,7 @@ func (m *RowLockManager) GateWrite(
 				return ErrRowLockDeadlock
 			}
 			if l := gt.lookupOwnerLease(proposerOwnerID); l != nil && l.state.Load() > 0 {
-				if waitDieMustAbortLocked(proposerOwnerID, l.ts.Load(), conflictSlot) {
+				if waitDieMustAbortLocked(proposerOwnerID, l.ts.Load(), RowLockStrengthUpdate, conflictSlot) {
 					gt.unlockShards(shardMask)
 					gt.retireOwnerLeases(retired)
 					return ErrRowLockDeadlock
