@@ -152,17 +152,18 @@ func (w *verifyWalker) verifyTinSidecar() {
 	}
 	// Skip liveRows (4 bytes), read declared path count.
 	pos += 4
-	pathCount := int(binary.LittleEndian.Uint32(metaBuf[pos : pos+4]))
-	tableBytes := uint64(pathCount) * 16
-	if tableBytes > metaLen-uint64(pos) {
+	pathCount := uint64(binary.LittleEndian.Uint32(metaBuf[pos : pos+4]))
+	pos += 4
+	if pathCount > (metaLen-uint64(pos))/16 {
 		w.report.TinSidecarCheck = "corrupt"
-		w.fail("tin-sidecar", 0, 0, "sidecar stream table length %d exceeds metadata", tableBytes)
+		w.fail("tin-sidecar", 0, 0, "sidecar stream table count %d exceeds metadata (remaining=%d)", pathCount, metaLen-uint64(pos))
 		return
 	}
+	tableBytes := pathCount * 16
 	tableStart := int(metaLen - tableBytes)
 	minStreamOff := metaLen + tinSidecarCRCSize
-	for i := 0; i < pathCount; i++ {
-		at := tableStart + i*16
+	for i := uint64(0); i < pathCount; i++ {
+		at := tableStart + int(i*16)
 		streamOff := binary.LittleEndian.Uint64(metaBuf[at : at+8])
 		streamLen := binary.LittleEndian.Uint64(metaBuf[at+8 : at+16])
 		if streamOff < minStreamOff || streamLen == 0 || streamOff+streamLen > uint64(fileSize) || streamOff+streamLen < streamOff {

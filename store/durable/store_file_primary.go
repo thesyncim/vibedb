@@ -733,11 +733,12 @@ func validateOpenedPrimaryTablet(
 	tablet, err := storeio.OpenGlobalTabletCatalogTabletRoot(
 		lease.Page(), ref, bounds,
 	)
-	locatorRef, locatorOK := tablet.LocatorRef()
-	lease.Release()
 	if err != nil {
+		lease.Release()
 		return fmt.Errorf("vibedb: open ordered primary tablet: %w", err)
 	}
+	locatorRef, locatorOK := tablet.LocatorRef()
+	lease.Release()
 	if !locatorOK {
 		return fmt.Errorf(
 			"%w: ordered primary tablet locator",

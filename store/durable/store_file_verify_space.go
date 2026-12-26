@@ -58,9 +58,14 @@ func (w *verifyWalker) checkSpaceAccounting() {
 	}
 	extents := make([]ownedExtent, 0, len(w.reachable)+len(w.free)+len(w.freePages)+len(owned)+1)
 	add := func(offset, length uint64, owner spaceOwner) {
-		if length != 0 {
-			extents = append(extents, ownedExtent{offset: offset, end: offset + length, owner: owner})
+		if length == 0 {
+			return
 		}
+		if offset > ^uint64(0)-length {
+			w.fail("bounds", offset, 0, "%s extent [%d,+%d) overflows uint64", owner, offset, length)
+			return
+		}
+		extents = append(extents, ownedExtent{offset: offset, end: offset + length, owner: owner})
 	}
 	add(0, layout.DataStart, spaceLayout)
 	for _, extent := range w.reachable {

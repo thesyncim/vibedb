@@ -126,6 +126,3 @@ func (c *Table) readerFloor(current uint64) uint64 {
 	}
 	return floor
 }
-
-// exactRootRecoveryFloorForTest exposes the installed floor to package tests
-// without making it a detached public authority.

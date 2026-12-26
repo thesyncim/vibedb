@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"slices"
@@ -369,7 +370,6 @@ type verifyExactCatalogState struct {
 	leaves       uint32
 	indexID      uint32
 	packRef      storeio.PageRef
-	packPage     []byte
 }
 
 // walkExactCatalogPage proves one PagePrimaryExactCatalog page and, for a
@@ -439,7 +439,6 @@ func (w *verifyWalker) walkExactCatalogPage(
 					return nil
 				}
 				state.packRef = entry.Leaf
-				state.packPage = page
 			}
 			memberID, idErr := w.exactPackDecoder.MemberIndexID(int(entry.Member))
 			if idErr != nil {
@@ -1211,13 +1210,17 @@ func Salvage(src, out *os.File, options Options) (SalvageReport, error) {
 		scanKeys     [][]byte
 		scanKeyArena []byte
 	)
+	scanBuf := make([]byte, bootstrap.MaxPageSize)
 	for offset := layout.DataStart; offset+uint64(pageSize) <= fileEnd; {
 		readLen := uint64(bootstrap.MaxPageSize)
 		if remaining := fileEnd - offset; remaining < readLen {
 			readLen = remaining
 		}
-		buf := make([]byte, readLen)
-		n, _ := src.ReadAt(buf, int64(offset))
+		buf := scanBuf[:readLen]
+		n, rerr := src.ReadAt(buf, int64(offset))
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return report, rerr
+		}
 		header, _, err := storeio.OpenPage(buf[:n])
 		if err != nil {
 			// No valid page begins here; step one quantum and keep scanning.
@@ -1416,10 +1419,7 @@ func salvageColumnarLeaves(
 	// Apply surviving columnar leaves in ascending (generation, offset) order so
 	// last-write-wins overwrites older generations on duplicate keys.
 	slices.SortFunc(columnarHits, func(a, b salvageLeafHit) int {
-		if c := cmp.Compare(a.generation, b.generation); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.offset, b.offset)
+		return cmp.Or(cmp.Compare(a.generation, b.generation), cmp.Compare(a.offset, b.offset))
 	})
 
 	salvageOpts := options
