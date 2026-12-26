@@ -3,9 +3,11 @@ package replication
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math/bits"
+	"slices"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 const (
@@ -171,32 +173,28 @@ type VDSDiffScratch struct {
 type VDSMerkleTree struct {
 	numLeaves int
 	base      int // power-of-2 leaf offset; nodes[1] is root, nodes[base+i] is leaf i
-	height    uint8
 	nodes     []VDSFingerprint
 }
 
 // NewVDSMerkleTree allocates a Merkle tree sized for leafCap leaves.
 func NewVDSMerkleTree(leafCap int) *VDSMerkleTree {
-	base, h := merkleBase(leafCap)
+	base := merkleBase(leafCap)
 	return &VDSMerkleTree{
 		numLeaves: 0,
 		base:      base,
-		height:    h,
 		nodes:     make([]VDSFingerprint, base*2),
 	}
 }
 
-func merkleBase(n int) (int, uint8) {
+func merkleBase(n int) int {
 	if n < 1 {
 		n = 1
 	}
 	base := 1
-	var h uint8
 	for base < n {
 		base <<= 1
-		h++
 	}
-	return base, h
+	return base
 }
 
 // Root returns the 128-bit Merkle root covering all leaves.
@@ -225,7 +223,7 @@ func (t *VDSMerkleTree) LeafFingerprint(idx int) VDSFingerprint {
 
 // Reset clears leaf fingerprints while preserving backing slice capacity.
 func (t *VDSMerkleTree) Reset(numLeaves int) {
-	base, h := merkleBase(numLeaves)
+	base := merkleBase(numLeaves)
 	need := base * 2
 	if cap(t.nodes) < need {
 		t.nodes = make([]VDSFingerprint, need)
@@ -234,7 +232,6 @@ func (t *VDSMerkleTree) Reset(numLeaves int) {
 		clear(t.nodes)
 	}
 	t.base = base
-	t.height = h
 	t.numLeaves = numLeaves
 }
 
@@ -266,13 +263,12 @@ func (t *VDSMerkleTree) UpdateLeaf(idx int, fp VDSFingerprint) {
 	}
 	if idx >= t.base {
 		// Grow tree capacity to fit idx while preserving existing leaves.
-		newBase, newH := merkleBase(idx + 1)
+		newBase := merkleBase(idx + 1)
 		newNodes := make([]VDSFingerprint, newBase*2)
 		for i := range t.numLeaves {
 			newNodes[newBase+i] = t.nodes[t.base+i]
 		}
 		t.base = newBase
-		t.height = newH
 		t.nodes = newNodes
 		t.rebuildInternal()
 	}
@@ -457,13 +453,7 @@ func EncodeVDSFrameInto(dst []byte, f VDSFrame) ([]byte, error) {
 	}
 	start := len(dst)
 	need := vdsHeaderSize + len(f.Payload) + vdsCRCSize
-	if cap(dst)-start < need {
-		grown := make([]byte, start+need)
-		copy(grown, dst)
-		dst = grown
-	} else {
-		dst = dst[:start+need]
-	}
+	dst = slices.Grow(dst, need)[:start+need]
 	buf := dst[start:]
 	buf[0] = vdsMagic0
 	buf[1] = vdsMagic1
