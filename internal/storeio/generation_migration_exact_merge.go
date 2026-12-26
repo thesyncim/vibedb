@@ -1,6 +1,9 @@
 package storeio
 
-import "fmt"
+import (
+	"fmt"
+	"math"
+)
 
 const GenerationMigrationExactMergeMaxFanIn = 64
 
@@ -55,6 +58,7 @@ func MergeGenerationMigrationExactRuns(
 			}
 			writer.runID, writer.region = output.Runs+1, &output
 			writer.records, writer.keyArena = writer.records[:0], writer.keyArena[:0]
+			writer.usedBytes = generationMigrationExactRunHeaderBytes
 			writer.pending, writer.hasPending, writer.ordinal = GenerationMigrationExactRunRecord{}, false, 0
 			for index := 0; index < spanCount; index++ {
 				cursors[index] = generationMigrationExactRunCursor{read: read, span: spans[index], page: pageScratch[(index+1)*int(pageBytes) : (index+2)*int(pageBytes)]}
@@ -123,6 +127,9 @@ func scanGenerationMigrationExactRunSpan(read GenerationMigrationExactRunReader,
 		if view.Last() {
 			return span, at, nil
 		}
+		if ordinal == math.MaxUint32 {
+			return generationMigrationExactRunSpan{}, at, ErrGenerationMigrationManifestCorrupt
+		}
 	}
 }
 
@@ -150,6 +157,9 @@ func (c *generationMigrationExactRunCursor) load(storeID [16]byte, generation ui
 		return ErrGenerationMigrationManifestCorrupt
 	}
 	ref := c.span.first
+	if c.pageAt > (^uint64(0)-ref.Offset)/uint64(ref.Length) || c.pageAt > ^uint64(0)-ref.LogicalID {
+		return ErrGenerationMigrationManifestCorrupt
+	}
 	ref.Offset += c.pageAt * uint64(ref.Length)
 	ref.LogicalID += c.pageAt
 	if err := c.read(ref, c.page); err != nil {
@@ -195,6 +205,7 @@ type generationMigrationExactOrderedRunWriter struct {
 	region     *GenerationMigrationExactRunRegion
 	records    []GenerationMigrationExactRunRecord
 	keyArena   []byte
+	usedBytes  int
 	pending    GenerationMigrationExactRunRecord
 	pendingKey [IndexTermMaxKeyBytes]byte
 	hasPending bool
@@ -231,12 +242,8 @@ func (w *generationMigrationExactOrderedRunWriter) setPending(record GenerationM
 
 func (w *generationMigrationExactOrderedRunWriter) appendPending() error {
 	recordBytes := generationMigrationExactRunRecordBytes + len(w.pending.Key)
-	used := generationMigrationExactRunHeaderBytes
-	for index := range w.records {
-		used += generationMigrationExactRunRecordBytes + len(w.records[index].Key)
-	}
 	limit := int(w.pageBytes) - PageHeaderSize - PageTrailerSize
-	if len(w.records) != 0 && used+recordBytes > limit {
+	if len(w.records) != 0 && w.usedBytes+recordBytes > limit {
 		if err := w.flush(false); err != nil {
 			return err
 		}
@@ -245,6 +252,7 @@ func (w *generationMigrationExactOrderedRunWriter) appendPending() error {
 	w.keyArena = append(w.keyArena, w.pending.Key...)
 	w.pending.Key = w.keyArena[start:len(w.keyArena):len(w.keyArena)]
 	w.records = append(w.records, w.pending)
+	w.usedBytes += recordBytes
 	w.hasPending = false
 	return nil
 }
@@ -291,5 +299,6 @@ func (w *generationMigrationExactOrderedRunWriter) flush(last bool) error {
 	w.ordinal++
 	w.records = w.records[:0]
 	w.keyArena = w.keyArena[:0]
+	w.usedBytes = generationMigrationExactRunHeaderBytes
 	return nil
 }

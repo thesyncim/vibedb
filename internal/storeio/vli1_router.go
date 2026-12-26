@@ -192,7 +192,7 @@ func (m *vli1Model) build(keys []uint64, start int) {
 // windows.
 func (m *vli1Model) buildASCIIDecimal(searchKeys []uint64, count, first, skip int, prefix []byte, keyAt func(int) []byte) bool {
 	*m = vli1Model{}
-	if count-first < vli1MinKeys || first < 0 || first > 255 || count > 256 {
+	if count-first < vli1MinKeys || first < 0 || first > 255 || count > 256 || len(searchKeys) < count {
 		return false
 	}
 	firstKey := keyAt(first)
@@ -266,17 +266,26 @@ func (m *vli1Model) bounds(count int, window uint64) (lo, hi int) {
 }
 
 // vli1UpperBoundScalar returns the first index in [lo, hi] with keys[i] > window,
-// or hi+1 if all entries in [lo, hi] are <= window.
+// or hi+1 if all entries in [lo, hi] are <= window. Uses a branchless binary
+// search (CSEL on arm64 / CMOV on amd64) to eliminate unpredictable branch
+// mispredictions inside bounded VLI1 verification windows.
 func vli1UpperBoundScalar(keys []uint64, lo, hi int, window uint64) int {
-	for lo <= hi {
-		m := int(uint(lo+hi) >> 1)
-		if keys[m] <= window {
-			lo = m + 1
-		} else {
-			hi = m - 1
-		}
+	if lo > hi {
+		return lo
 	}
-	return lo
+	base := lo
+	size := hi - lo + 1
+	for size > 1 {
+		half := size >> 1
+		if keys[base+half] <= window {
+			base += half
+		}
+		size -= half
+	}
+	if keys[base] <= window {
+		return base + 1
+	}
+	return base
 }
 
 // vli1SearchFloor locates the largest index in [0, count) whose packed uint64

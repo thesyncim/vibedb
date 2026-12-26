@@ -111,7 +111,7 @@ func OpenGenerationMigrationStagingChainPage(
 	src []byte, expected PageRef, storeID, migrationID [16]byte, generation uint64,
 ) (GenerationMigrationStagingChainPageView, error) {
 	var view GenerationMigrationStagingChainPageView
-	if expected.Kind != PageMigrationStagingChain || expected.Length != uint32(len(src)) ||
+	if expected.Kind != PageMigrationStagingChain || !validPhysicalPageSize(expected.Length) || len(src) != int(expected.Length) ||
 		expected.Generation == 0 || expected.Generation > generation {
 		return view, ErrGenerationMigrationManifestCorrupt
 	}

@@ -104,6 +104,12 @@ func linkGenerationMigrationStagingExtent(
 		Generation: manifest.TargetGeneration, Length: pageSize,
 		Kind: PageMigrationStagingChain,
 	}
+	if manifest.StagingChainSequence == ^uint64(0) ||
+		manifest.StagingExtentCount == ^uint64(0) ||
+		manifest.StagingAllocatedBytes > ^uint64(0)-totalBytes ||
+		manifest.StagingUsedBytes > ^uint64(0)-totalBytes {
+		return manifest, fmt.Errorf("%w: migration staging counter overflow", ErrInvalidWrite)
+	}
 	image := make([]byte, pageSize)
 	_, err := EncodeGenerationMigrationStagingChainPage(
 		image, manifest.StoreID, manifest.MigrationID, manifest.TargetGeneration,

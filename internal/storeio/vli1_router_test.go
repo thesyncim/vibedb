@@ -537,7 +537,9 @@ func BenchmarkVLI1RouterLookup(b *testing.B) {
 				for i := range keys {
 					idx := rng.Intn(count)
 					keys[i] = fences[idx]
-					ranks[i] = idx
+					// Zipfian fences intentionally contain duplicate keys; floor
+					// routing returns the highest matching rank.
+					ranks[i] = vli1RefFloor(fences, fences[idx])
 				}
 				b.Run("bsearch", func(b *testing.B) {
 					b.ReportAllocs()

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"io"
+	"math"
 	"os"
 )
 
@@ -174,6 +175,9 @@ func (s *GenerationMigrationManifestStore) ResolveRetirementIntent(
 		return fmt.Errorf("%w: retirement intent resolver", ErrInvalidWrite)
 	}
 	want := m.RetirementIntentOrdinal - m.RetirementOrdinal
+	if want > uint64(math.MaxInt) {
+		return ErrGenerationMigrationManifestCorrupt
+	}
 	batch, cursor, err := AppendGenerationMigrationRetirementBatch(
 		make([]FreeExtent, 0, min(want, 1<<16)), s.file, m, m.RetirementCursor, int(want), scratch,
 	)
