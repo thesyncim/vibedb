@@ -185,11 +185,7 @@ func (s *session) runFusedWrites(parse, body, rest []byte) (run writeRun, ok boo
 		run.n, run.used = 1, tail
 	}
 	_ = s.takeCancel()
-	if old := s.unnamedPortal; old != nil {
-		s.deletePortal("")
-		s.portalBytes -= old.retainedBytes
-		s.recyclePortal(old)
-	}
+	s.replaceUnnamedPortal()
 	return run, true
 }
 
@@ -216,6 +212,34 @@ func (s *session) bindWrite(stmt *prepared, view *pgBindView, body []byte, i int
 	return true
 }
 
+// appendDMLComplete appends a length-prefixed CommandComplete frame for a DML
+// statement directly to s.w.out and accounts for it in s.w.sent.
+func (s *session) appendDMLComplete(kind sqlast.Kind, affected int64) {
+	w := s.w
+	if w.err != nil {
+		return
+	}
+	start := len(w.out)
+	w.out = appendFusedCommandCompleteDML(w.out, kind, affected)
+	w.sent += int64(len(w.out) - start)
+}
+
+// writeDMLError emits an ErrorResponse for err, optionally remapping error
+// positions for shaped statements. When the error is FATAL it flushes and
+// returns it so the caller terminates the session; otherwise it returns nil.
+func (s *session) writeDMLError(err error, sql string, remapShape bool) *pgError {
+	pg := s.backendError(err, sql)
+	if remapShape {
+		_ = s.shapeError(pg)
+	}
+	s.w.errorResponse(pg)
+	if pg.severity == "FATAL" {
+		_ = s.flush()
+		return pg
+	}
+	return nil
+}
+
 // replyWrites answers every write of run. hold leaves the answers in the
 // buffer for those of the messages that are already here.
 func (s *session) replyWrites(run *writeRun, hold bool) error {
@@ -237,11 +261,8 @@ func (s *session) replyWrites(run *writeRun, hold bool) error {
 		if err := f.dmlErrs[i]; err != nil {
 			f.dmlErrs[i] = nil
 			w.sent += int64(len(w.out) - start)
-			pg := s.backendError(err, run.stmt.sql)
-			w.errorResponse(pg)
-			if pg.severity == "FATAL" {
+			if pg := s.writeDMLError(err, run.stmt.sql, false); pg != nil {
 				clear(f.dmlErrs[i+1 : run.n])
-				_ = s.flush()
 				return pg
 			}
 			s.writeReadyForQuery()
@@ -253,7 +274,7 @@ func (s *session) replyWrites(run *writeRun, hold bool) error {
 			continue
 		}
 		w.out = appendFusedCommandCompleteDML(w.out, run.kind, f.dmlAffected[i])
-		w.out = append(w.out, msgReadyForQuery, 0, 0, 0, 5, status)
+		w.out = appendReadyForQuery(w.out, status)
 	}
 	w.sent += int64(len(w.out) - start)
 	if hold {
@@ -262,11 +283,32 @@ func (s *session) replyWrites(run *writeRun, hold bool) error {
 	return s.flush()
 }
 
+// execSimpleFastInsert tries the single-row and multi-row literal autocommit
+// INSERT fast hooks in order. execStart is non-zero when stmtStats timing is
+// active and a hook ran.
+func (s *session) execSimpleFastInsert(
+	fast simpleInsertFastExecutor, okSingle bool,
+	multi simpleMultiInsertFastExecutor, okMulti bool,
+	sql string,
+) (rows int64, execStart time.Time, handled bool, err error) {
+	if s.server != nil && s.server.stmtStats != nil {
+		execStart = time.Now()
+	}
+	if okSingle {
+		rows, handled, err = fast.TryExecSimpleInsert(s.operationContext(), sql)
+	}
+	if !handled && okMulti {
+		rows, handled, err = multi.TryExecSimpleMultiInsert(s.operationContext(), sql)
+	}
+	return rows, execStart, handled, err
+}
+
 // trySimpleDMLInline executes a single literal autocommit INSERT (or
 // multi-row INSERT via simpleMultiInsertFastExecutor), or a cached shaped
-// UPDATE/DELETE (including string parameters and composite PKs), directly from
-// a simple-protocol 'Q' frame inside stickyWaitOrInline, avoiding the rxRing
-// copy, bufio reader/writer round-trips, and runOneReactorTurn bounce.
+// INSERT/UPDATE/DELETE (including string parameters and composite PKs),
+// directly from a simple-protocol 'Q' frame inside stickyWaitOrInline,
+// avoiding the rxRing copy, bufio reader/writer round-trips, and
+// runOneReactorTurn bounce.
 func (s *session) trySimpleDMLInline(data []byte) (consumed int, handled, alive bool) {
 	if s.rate != nil || len(s.directPending) != 0 || s.failed ||
 		s.notifyPending.Load() || s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
@@ -289,7 +331,8 @@ func (s *session) trySimpleDMLInline(data []byte) (consumed int, handled, alive 
 	if lead == 'i' {
 		fast, okSingle := s.sql.(simpleInsertFastExecutor)
 		multi, okMulti := s.sql.(simpleMultiInsertFastExecutor)
-		if !okSingle && !okMulti {
+		hasShapeCache := s.simpleCacheLen() != 0
+		if !okSingle && !okMulti && !hasShapeCache {
 			return 0, false, true
 		}
 		s.beginCancelable()
@@ -297,46 +340,44 @@ func (s *session) trySimpleDMLInline(data []byte) (consumed int, handled, alive 
 		if s.takeCancel() {
 			return 0, false, true
 		}
-		var execStart time.Time
-		hasStats := s.server != nil && s.server.stmtStats != nil
-		if hasStats {
-			execStart = time.Now()
-		}
 		text := byteview.String(raw[:last])
-		var (
-			rows int64
-			ok   bool
-			err  error
-		)
-		if okSingle {
-			rows, ok, err = fast.TryExecSimpleInsert(s.operationContext(), text)
+		if okSingle || okMulti {
+			rows, execStart, ok, err := s.execSimpleFastInsert(fast, okSingle, multi, okMulti, text)
+			if ok {
+				_ = s.takeCancel()
+				s.destroyUnnamed()
+				if err != nil {
+					if s.writeDMLError(err, text, false) != nil {
+						return end, true, false
+					}
+					s.writeReadyForQuery()
+					return end, true, s.flush() == nil
+				}
+				if !execStart.IsZero() {
+					s.server.recordBorrowedStatementStat(s.database, s.user, text, time.Since(execStart), rows)
+				}
+				w := s.w
+				w.out = appendFusedCommandCompleteDML(w.out[:0], sqlast.KindInsert, rows)
+				w.out = appendReadyForQuery(w.out, s.transactionStatus())
+				w.sent += int64(len(w.out))
+				return end, true, s.flush() == nil
+			}
 		}
-		if !ok && okMulti {
-			rows, ok, err = multi.TryExecSimpleMultiInsert(s.operationContext(), text)
-		}
-		if !ok {
+		if !hasShapeCache {
 			return 0, false, true
 		}
-		_ = s.takeCancel()
-		s.destroyUnnamed()
-		w := s.w
+		stmt := s.shaped(text)
+		if stmt == nil {
+			return 0, false, true
+		}
+		handled, err := s.execShapedWrite(stmt, text, true)
+		if !handled {
+			return 0, false, true
+		}
 		if err != nil {
-			pg := s.backendError(err, text)
-			w.errorResponse(pg)
-			if pg.severity == "FATAL" {
-				_ = s.flush()
-				return end, true, false
-			}
-			s.writeReadyForQuery()
-			return end, true, s.flush() == nil
+			return end, true, false
 		}
-		if hasStats {
-			s.server.recordBorrowedStatementStat(s.database, s.user, text, time.Since(execStart), rows)
-		}
-		w.out = appendFusedCommandCompleteDML(w.out[:0], sqlast.KindInsert, rows)
-		w.out = append(w.out, msgReadyForQuery, 0, 0, 0, 5, s.transactionStatus())
-		w.sent += int64(len(w.out))
-		return end, true, s.flush() == nil
+		return end, true, s.w.err == nil
 	}
 	if (lead != 'u' && lead != 'd') || s.simpleCacheLen() == 0 {
 		return 0, false, true
@@ -430,6 +471,18 @@ func (s *session) tryShapedWrite(text string) (bool, error) {
 	return s.execShapedWrite(stmt, text, false)
 }
 
+func (s *session) finishShapedWrite(stmt *prepared, kind sqlast.Kind, affected int64, err error) (bool, error) {
+	if err != nil {
+		if pg := s.writeDMLError(err, stmt.sql, true); pg != nil {
+			return true, pg
+		}
+	} else {
+		s.appendDMLComplete(kind, affected)
+	}
+	s.writeReadyForQuery()
+	return true, s.flush()
+}
+
 func (s *session) execShapedWrite(stmt *prepared, text string, destroyUnnamed bool) (bool, error) {
 	if stmt.runtime == nil || stmt.runtime.ReturnsRows() {
 		return false, nil
@@ -469,22 +522,9 @@ func (s *session) execShapedWrite(stmt *prepared, text string, destroyUnnamed bo
 				if destroyUnnamed {
 					s.destroyUnnamed()
 				}
-				if err := f.dmlErrs[0]; err != nil {
-					f.dmlErrs[0] = nil
-					pg := s.backendError(err, stmt.sql)
-					_ = s.shapeError(pg)
-					s.w.errorResponse(pg)
-					if pg.severity == "FATAL" {
-						_ = s.flush()
-						return true, pg
-					}
-				} else {
-					start := len(s.w.out)
-					s.w.out = appendFusedCommandCompleteDML(s.w.out, kind, f.dmlAffected[0])
-					s.w.sent += int64(len(s.w.out) - start)
-				}
-				s.writeReadyForQuery()
-				return true, s.flush()
+				err := f.dmlErrs[0]
+				f.dmlErrs[0] = nil
+				return s.finishShapedWrite(stmt, kind, f.dmlAffected[0], err)
 			}
 		}
 	}
@@ -520,22 +560,8 @@ func (s *session) execShapedWrite(stmt *prepared, text string, destroyUnnamed bo
 	}
 	res, err := stmt.runtime.Exec(s.operationContext(), p.args)
 	_ = s.takeCancel()
-	if err != nil {
-		pg := s.backendError(err, stmt.sql)
-		_ = s.shapeError(pg)
-		s.w.errorResponse(pg)
-		if pg.severity == "FATAL" {
-			_ = s.flush()
-			return true, pg
-		}
-	} else {
-		if stats != nil {
-			stats.recordForPreparedShard(stmt, s.database, s.user, uint64(s.pid), time.Since(execStart), res.RowsAffected)
-		}
-		start := len(s.w.out)
-		s.w.out = appendFusedCommandCompleteDML(s.w.out, kind, res.RowsAffected)
-		s.w.sent += int64(len(s.w.out) - start)
+	if err == nil && stats != nil {
+		stats.recordForPreparedShard(stmt, s.database, s.user, uint64(s.pid), time.Since(execStart), res.RowsAffected)
 	}
-	s.writeReadyForQuery()
-	return true, s.flush()
+	return s.finishShapedWrite(stmt, kind, res.RowsAffected, err)
 }
