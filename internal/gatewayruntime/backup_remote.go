@@ -61,15 +61,15 @@ func newGatewayBackupLeaderResolver(operation [sha256.Size]byte, opener *gateway
 		read: read, write: write, routes: directory}, nil
 }
 
-func (resolver *gatewayBackupLeaderResolver) ResolveBackupLeader(ctx context.Context,
-	group raftmember.GroupKey,
-) (uint64, clusterbackup.LiveArtifactExporter, error) {
+func (resolver *gatewayBackupLeaderResolver) resolveLeaderClient(
+	ctx context.Context, group raftmember.GroupKey,
+) (uint64, clusterbackup.LiveClient, error) {
 	if resolver == nil || ctx == nil {
-		return 0, nil, errGatewayBackupRemote
+		return 0, clusterbackup.LiveClient{}, errGatewayBackupRemote
 	}
 	route, found := resolver.routes[group]
 	if !found {
-		return 0, nil, errGatewayBackupRemote
+		return 0, clusterbackup.LiveClient{}, errGatewayBackupRemote
 	}
 	step := gatewayBackupObservationStep(resolver.operation, group)
 	var observed error
@@ -89,7 +89,13 @@ func (resolver *gatewayBackupLeaderResolver) ResolveBackupLeader(ctx context.Con
 			observed = err
 		}
 	}
-	return 0, nil, backupLeaderUnavailable(group, observed)
+	return 0, clusterbackup.LiveClient{}, backupLeaderUnavailable(group, observed)
+}
+
+func (resolver *gatewayBackupLeaderResolver) ResolveBackupLeader(ctx context.Context,
+	group raftmember.GroupKey,
+) (uint64, clusterbackup.LiveArtifactExporter, error) {
+	return resolver.resolveLeaderClient(ctx, group)
 }
 
 // backupLeaderUnavailable reports, on one line and cause first, that no

@@ -753,17 +753,25 @@ func (r *gatewaySchemaDDLRuntime) releaseAbandonedDrain(ctx context.Context,
 // group's ID, so the directory leads here to every group the operation may
 // have drained. A directory whose replicated operation record exists is the
 // main Recover loop's (or, for a table drop, recoverRetainedTableDrop's).
-func (r *gatewaySchemaDDLRuntime) releaseOrphanedDrains(ctx context.Context) error {
+func (r *gatewaySchemaDDLRuntime) readRetainedSchemaOperationEntries() ([]os.DirEntry, bool, error) {
 	entries, err := os.ReadDir(r.journal)
 	if os.IsNotExist(err) {
-		return nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	const maxRetainedSchemaOperations = 4096
 	if len(entries) > maxRetainedSchemaOperations {
-		return gateway.ErrSchemaRolloutConflict
+		return nil, false, gateway.ErrSchemaRolloutConflict
+	}
+	return entries, true, nil
+}
+
+func (r *gatewaySchemaDDLRuntime) releaseOrphanedDrains(ctx context.Context) error {
+	entries, exists, err := r.readRetainedSchemaOperationEntries()
+	if err != nil || !exists || len(entries) == 0 {
+		return err
 	}
 	current, err := r.authority.Read(ctx)
 	if err != nil {
@@ -1103,16 +1111,9 @@ func (r *gatewaySchemaDDLRuntime) enterPublication(ctx context.Context) (*schema
 }
 
 func (r *gatewaySchemaDDLRuntime) recoverRetainedTableDrop(ctx context.Context) error {
-	entries, err := os.ReadDir(r.journal)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
+	entries, exists, err := r.readRetainedSchemaOperationEntries()
+	if err != nil || !exists {
 		return err
-	}
-	const maxRetainedSchemaOperations = 4096
-	if len(entries) > maxRetainedSchemaOperations {
-		return gateway.ErrSchemaRolloutConflict
 	}
 	retained := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {

@@ -338,18 +338,21 @@ func controlDirectoryShardEndpoints(
 	return directory.ShardControlEndpoints()
 }
 
+func convertGatewayControlEndpoints(source []gateway.GatewayControlDirectoryEndpoint) []gatewayControlEndpoint {
+	result := make([]gatewayControlEndpoint, len(source))
+	for index, endpoint := range source {
+		result[index] = gatewayControlEndpoint{Member: endpoint.Member, Address: endpoint.Address}
+	}
+	return result
+}
+
 func controlDirectoryGatewayEndpoints(
 	directory *gateway.ReplicatedControlDirectory,
 ) []gatewayControlEndpoint {
 	if directory == nil {
 		return nil
 	}
-	source := directory.GatewayControlEndpoints()
-	result := make([]gatewayControlEndpoint, len(source))
-	for index, endpoint := range source {
-		result[index] = gatewayControlEndpoint{Member: endpoint.Member, Address: endpoint.Address}
-	}
-	return result
+	return convertGatewayControlEndpoints(directory.GatewayControlEndpoints())
 }
 
 func controlDirectoryGatewayEndpointsWithHistory(
@@ -358,12 +361,16 @@ func controlDirectoryGatewayEndpointsWithHistory(
 	if directory == nil {
 		return nil
 	}
-	source := directory.GatewayControlEndpointsWithHistory()
-	result := make([]gatewayControlEndpoint, len(source))
-	for index, endpoint := range source {
-		result[index] = gatewayControlEndpoint{Member: endpoint.Member, Address: endpoint.Address}
+	return convertGatewayControlEndpoints(directory.GatewayControlEndpointsWithHistory())
+}
+
+func shardEndpointIncarnationKey(endpoint gateway.ReplicatedEndpoint) [24]byte {
+	var key [24]byte
+	copy(key[:16], endpoint.Node[:])
+	for index := uint(0); index < 8; index++ {
+		key[16+index] = byte(endpoint.NodeIncarnation >> (8 * index))
 	}
-	return result
+	return key
 }
 
 func mergeGatewayShardControlEndpoints(
@@ -373,19 +380,10 @@ func mergeGatewayShardControlEndpoints(
 	result := slices.Clone(manifest)
 	seen := make(map[[24]byte]struct{}, len(result)+len(directory))
 	for _, endpoint := range result {
-		var key [24]byte
-		copy(key[:16], endpoint.Node[:])
-		for index := uint(0); index < 8; index++ {
-			key[16+index] = byte(endpoint.NodeIncarnation >> (8 * index))
-		}
-		seen[key] = struct{}{}
+		seen[shardEndpointIncarnationKey(endpoint)] = struct{}{}
 	}
 	for _, endpoint := range directory {
-		var key [24]byte
-		copy(key[:16], endpoint.Node[:])
-		for index := uint(0); index < 8; index++ {
-			key[16+index] = byte(endpoint.NodeIncarnation >> (8 * index))
-		}
+		key := shardEndpointIncarnationKey(endpoint)
 		if _, found := seen[key]; !found {
 			result = append(result, endpoint)
 			seen[key] = struct{}{}
@@ -825,13 +823,16 @@ func (runtime *Runtime) refreshLiveControlDirectory(ctx context.Context) (err er
 			runtime.publishedFrontendDrainSourceOK = false
 			return fmt.Errorf("%w: canonical frontend drain cut digest unavailable", gateway.ErrScalingRevision)
 		}
-		if runtime.publishedFrontendDrainCutValid && runtime.publishedFrontendDrainCutDigest == digest {
+		recordPublishedSource := func() {
 			if projection.source != nil && runtime.config.Authorization != nil {
 				runtime.publishedFrontendDrainSource = makePublishedFrontendDrainSource(
 					*projection.source, runtime.config.Authorization.Generation(),
 				)
 				runtime.publishedFrontendDrainSourceOK = true
 			}
+		}
+		if runtime.publishedFrontendDrainCutValid && runtime.publishedFrontendDrainCutDigest == digest {
+			recordPublishedSource()
 			return nil
 		}
 		// Invalidate before starting an unfinished round. A later source epoch
@@ -845,12 +846,7 @@ func (runtime *Runtime) refreshLiveControlDirectory(ctx context.Context) (err er
 		}
 		runtime.publishedFrontendDrainCutDigest = publishedDigest
 		runtime.publishedFrontendDrainCutValid = true
-		if projection.source != nil && runtime.config.Authorization != nil {
-			runtime.publishedFrontendDrainSource = makePublishedFrontendDrainSource(
-				*projection.source, runtime.config.Authorization.Generation(),
-			)
-			runtime.publishedFrontendDrainSourceOK = true
-		}
+		recordPublishedSource()
 	} else {
 		runtime.publishedFrontendDrainCutValid = false
 		runtime.publishedFrontendDrainSourceOK = false

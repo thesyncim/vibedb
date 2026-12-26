@@ -632,45 +632,32 @@ func (frontend *frontendAdmission) FrontendContinuationCredential(
 	return credential, credential.Valid()
 }
 
-func (frontend *frontendAdmission) admitNative() (serviceauthz.FrontendConnToken, bool) {
+func (frontend *frontendAdmission) admit(scope serviceauthz.FrontendContinuationScope) (serviceauthz.FrontendConnToken, bool) {
 	if frontend == nil {
 		return serviceauthz.FrontendConnToken{}, false
 	}
 	frontend.mu.Lock()
 	defer frontend.mu.Unlock()
-	if frontend.draining {
-		return serviceauthz.FrontendConnToken{}, false
-	}
-	if len(frontend.tokens) >= maxFrontendContinuationTokens {
+	if frontend.draining || len(frontend.tokens) >= maxFrontendContinuationTokens {
 		return serviceauthz.FrontendConnToken{}, false
 	}
 	token, err := serviceauthz.MintFrontendConnToken()
 	if err != nil {
 		return serviceauthz.FrontendConnToken{}, false
 	}
-	frontend.tokens[token] = frontendTokenState{scope: serviceauthz.FrontendScopeNative}
-	frontend.nativeActive++
+	frontend.tokens[token] = frontendTokenState{scope: scope}
+	if scope == serviceauthz.FrontendScopeNative {
+		frontend.nativeActive++
+	}
 	return token, true
 }
 
+func (frontend *frontendAdmission) admitNative() (serviceauthz.FrontendConnToken, bool) {
+	return frontend.admit(serviceauthz.FrontendScopeNative)
+}
+
 func (frontend *frontendAdmission) admitPG() (serviceauthz.FrontendConnToken, bool) {
-	if frontend == nil {
-		return serviceauthz.FrontendConnToken{}, false
-	}
-	frontend.mu.Lock()
-	defer frontend.mu.Unlock()
-	if frontend.draining {
-		return serviceauthz.FrontendConnToken{}, false
-	}
-	if len(frontend.tokens) >= maxFrontendContinuationTokens {
-		return serviceauthz.FrontendConnToken{}, false
-	}
-	token, err := serviceauthz.MintFrontendConnToken()
-	if err != nil {
-		return serviceauthz.FrontendConnToken{}, false
-	}
-	frontend.tokens[token] = frontendTokenState{scope: serviceauthz.FrontendScopePostgreSQL}
-	return token, true
+	return frontend.admit(serviceauthz.FrontendScopePostgreSQL)
 }
 
 func (frontend *frontendAdmission) releaseNative(token serviceauthz.FrontendConnToken) {
