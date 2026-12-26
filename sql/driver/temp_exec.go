@@ -44,11 +44,8 @@ func (c *conn) classifyTempStatement(tree *sqlast.Statement) (tempOp bool, hasTe
 		return false, false
 	case sqlast.KindTruncate:
 		if tree.Truncate != nil {
-			tables := tree.Truncate.Tables
-			if len(tables) == 0 && tree.Truncate.Table != "" {
-				tables = []string{tree.Truncate.Table}
-			}
-			for _, name := range tables {
+			var single [1]string
+			for _, name := range truncateTableNames(tree.Truncate, &single) {
 				if c.isTempName(name) {
 					return true, true
 				}

@@ -524,6 +524,10 @@ func stripPGTempPrefix(name string) (bare string, explicitTemp bool) {
 	return name, false
 }
 
+func (tc *tempCatalog) nameExists(name string, includeMemoryObjects bool) bool {
+	return tc.tables[name] != nil || includeMemoryObjects && (tc.sequences[name] != nil || tc.views[name] != nil || tc.propertyGraphs[name] != nil)
+}
+
 func (tc *tempCatalog) lookup(name string) (tbl *tempTable, bare string, explicitTemp bool) {
 	bare, explicitTemp = stripPGTempPrefix(name)
 	if tc == nil {
@@ -632,6 +636,26 @@ func (c *conn) isReadOnlyTx() bool {
 		return c.tx.refusesWrites()
 	}
 	return c.temps != nil && c.temps.inTx && c.temps.txReadOnly
+}
+
+func (c *conn) finishTempDDL(bumpEpoch bool) {
+	if bumpEpoch && c.temps != nil {
+		c.temps.epoch++
+	}
+	if !c.inActiveTx() && c.temps != nil {
+		c.temps.applyOnCommit()
+	}
+}
+
+func truncateTableNames(trunc *sqlast.TruncateStmt, single *[1]string) []string {
+	if len(trunc.Tables) != 0 {
+		return trunc.Tables
+	}
+	if trunc.Table != "" {
+		single[0] = trunc.Table
+		return single[:]
+	}
+	return nil
 }
 
 // Only scalar bounds are consumed here. Normalization builds a page
