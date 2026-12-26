@@ -164,3 +164,55 @@ func BenchmarkManifestAndPlacement(b *testing.B) {
 		}
 	})
 }
+
+func TestClusterConfigValidateLargeTables(t *testing.T) {
+	const n = 20 // exceeds smallLimit (16) and inlineAffinity (8)
+	var cfg ClusterConfig
+	for i := 0; i < n; i++ {
+		name := DistributionName(fmt.Sprintf("d%02d", i))
+		m, err := NewManifest(name, 1, makeTestShards(2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Distributions = append(cfg.Distributions, DistributionSpec{Name: name, Arity: 2})
+		cfg.Manifests = append(cfg.Manifests, m)
+		cfg.Placements = append(cfg.Placements, TablePlacement{
+			Table:         fmt.Sprintf("t%02d", i),
+			Distribution:  name,
+			Columns:       []string{"/tenant", "/id"},
+			TenantPath:    "/tenant",
+			AffinityGroup: fmt.Sprintf("ag%02d", i), // 20 > inlineAffinity (8)
+		})
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("large cfg.Validate failed: %v", err)
+	}
+	// Duplicate distribution rejected.
+	badDist := cfg
+	badDist.Distributions = append([]DistributionSpec(nil), cfg.Distributions...)
+	badDist.Distributions[n-1] = badDist.Distributions[0]
+	if err := badDist.Validate(); err == nil {
+		t.Fatal("Validate accepted duplicate distribution in large config")
+	}
+	// Duplicate manifest rejected.
+	badMan := cfg
+	badMan.Manifests = append([]*Manifest(nil), cfg.Manifests...)
+	badMan.Manifests[n-1] = badMan.Manifests[0]
+	if err := badMan.Validate(); err == nil {
+		t.Fatal("Validate accepted duplicate manifest in large config")
+	}
+	// Duplicate table rejected.
+	badTbl := cfg
+	badTbl.Placements = append([]TablePlacement(nil), cfg.Placements...)
+	badTbl.Placements[n-1].Table = badTbl.Placements[0].Table
+	if err := badTbl.Validate(); err == nil {
+		t.Fatal("Validate accepted duplicate table in large config")
+	}
+	// Inconsistent affinity group across spilled bytemap rejected.
+	badAff := cfg
+	badAff.Placements = append([]TablePlacement(nil), cfg.Placements...)
+	badAff.Placements[12].AffinityGroup = badAff.Placements[0].AffinityGroup
+	if err := badAff.Validate(); err == nil {
+		t.Fatal("Validate accepted mismatched affinity group in large config")
+	}
+}

@@ -195,6 +195,56 @@ func TestRestoreServingControlRegistryRejectsDuplicateGroups(t *testing.T) {
 	}
 }
 
+func TestRestoreServingControlRegistryLargeIndex(t *testing.T) {
+	const n = 12 // exceeds restoreServingInlineGateCap (8)
+	gates := make([]*RestoreServingGate, n)
+	node := rafttransport.NodeID{6}
+	for i := range n {
+		group := raftmember.GroupKey{
+			ClusterID:             [16]byte{1},
+			ClusterIncarnation:    [16]byte{2},
+			TopologyRecoveryEpoch: 3,
+			ShardIncarnation:      [16]byte{4},
+			GroupID:               [16]byte{byte(i + 1)},
+		}
+		g, err := NewRestoreServingGate(raftmember.RuntimeIdentity{
+			Group: group, MemberID: uint64(i + 1), StoreID: [16]byte{7}, NodeIncarnation: 1,
+		}, node, [32]byte{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gates[i] = g
+	}
+	policy, err := serviceauthz.NewPolicy(1, []serviceauthz.Entry{{
+		Node: rafttransport.NodeID{9}, Capabilities: serviceauthz.CapabilityRestoreActivate,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := func() time.Time { return time.Now().Add(time.Second) }
+	svc, err := NewRestoreServingControlRegistryService(gates, policy, deadline, deadline)
+	if err != nil {
+		t.Fatalf("large registry init failed: %v", err)
+	}
+	for i, want := range gates {
+		got, ok := svc.lookupGate(want.group)
+		if !ok || got != want {
+			t.Fatalf("lookupGate(%d) = (%p, %v), want (%p, true)", i, got, ok, want)
+		}
+	}
+	missing := raftmember.GroupKey{GroupID: [16]byte{0xff}}
+	if _, ok := svc.lookupGate(missing); ok {
+		t.Fatal("lookupGate matched missing group")
+	}
+	dupGates := append([]*RestoreServingGate(nil), gates...)
+	dupGates[n-1] = dupGates[0]
+	if _, err = NewRestoreServingControlRegistryService(dupGates, policy, deadline, deadline); !errors.Is(
+		err, ErrRestoreServingControl,
+	) {
+		t.Fatalf("large registry duplicate group err=%v", err)
+	}
+}
+
 func restoreServingGrantFixture(t *testing.T, group raftmember.GroupKey, member uint64,
 	node rafttransport.NodeID, store [16]byte, incarnation uint64,
 ) clusterrestore.ServingGrant {

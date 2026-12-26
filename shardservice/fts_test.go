@@ -1650,3 +1650,47 @@ func TestFTSTextToDocBufferOverwriteSafe(t *testing.T) {
 		t.Fatalf("overwritten buffer unexpectedly matched table entry")
 	}
 }
+
+func TestFTSIndexCacheLargeBytemapAndEviction(t *testing.T) {
+	const maxEntries = 12 // exceeds ftsCacheInlineLimit (8)
+	c := newFTSIndexCacheWithLimits(maxEntries, 1<<30)
+	entries := make([]*ftsCacheEntry, 16)
+	for i := range 16 {
+		k := ftsCacheKey{table: fmt.Sprintf("tbl_%02d", i), path: "/body"}
+		e := &ftsCacheEntry{approxBytes: 1024}
+		entries[i] = e
+		got, errResp := c.getOrBuild(context.Background(), k, func(context.Context) (*ftsCacheEntry, *ShardResponse) {
+			return e, nil
+		})
+		if errResp != nil || got != e {
+			t.Fatalf("getOrBuild(%v) = (%p, %v), want %p", k, got, errResp, e)
+		}
+	}
+	if got := c.entryCount(); got != maxEntries {
+		t.Fatalf("entryCount = %d, want %d", got, maxEntries)
+	}
+	// Entries 0..3 were evicted (FIFO/LRU with untouched ref bits); 4..15 remain.
+	for i := 4; i < 16; i++ {
+		k := ftsCacheKey{table: fmt.Sprintf("tbl_%02d", i), path: "/body"}
+		if got, _ := c.get(k); got != entries[i] {
+			t.Fatalf("get(%v) = %p, want %p", k, got, entries[i])
+		}
+	}
+	for i := 0; i < 4; i++ {
+		k := ftsCacheKey{table: fmt.Sprintf("tbl_%02d", i), path: "/body"}
+		if got, _ := c.get(k); got != nil {
+			t.Fatalf("evicted key %v still present", k)
+		}
+	}
+	// Invalidate one table; others stay warm and effectiveGen updates.
+	c.invalidateTable("tbl_05")
+	if got, _ := c.get(ftsCacheKey{table: "tbl_05", path: "/body"}); got != nil {
+		t.Fatal("invalidated table still cached")
+	}
+	if got, _ := c.get(ftsCacheKey{table: "tbl_06", path: "/body"}); got != entries[6] {
+		t.Fatal("unrelated table evicted by invalidateTable")
+	}
+	if c.tableGeneration("tbl_05") <= c.tableGeneration("tbl_06") {
+		t.Fatal("expected tbl_05 generation > tbl_06 generation")
+	}
+}
