@@ -18,13 +18,10 @@ type roleRate struct {
 func (srv *Server) acquireRate(role string) *roleRate {
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	if srv.roleRates == nil {
-		srv.roleRates = make(map[string]*roleRate)
-	}
-	r := srv.roleRates[role]
-	if r == nil {
+	r, ok := srv.roleRates.GetString(role)
+	if !ok || r == nil {
 		r = new(roleRate)
-		srv.roleRates[role] = r
+		srv.roleRates.PutString(role, r)
 	}
 	r.refs++
 	return r
@@ -33,8 +30,10 @@ func (srv *Server) acquireRate(role string) *roleRate {
 func (srv *Server) releaseRate(role string, r *roleRate) {
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	if r.refs--; r.refs == 0 && srv.roleRates[role] == r {
-		delete(srv.roleRates, role)
+	if r.refs--; r.refs == 0 {
+		if cur, ok := srv.roleRates.GetString(role); ok && cur == r {
+			srv.roleRates.DeleteString(role)
+		}
 	}
 }
 

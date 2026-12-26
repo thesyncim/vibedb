@@ -9,7 +9,8 @@ import (
 // Every parameter this layer accepts is defined in the registry, so its type,
 // context and description come from one place.
 func TestEveryParameterIsRegistered(t *testing.T) {
-	for name, p := range parameters {
+	for _, e := range parameters {
+		name, p := e.canonical, e.p
 		if p.setting == nil {
 			t.Errorf("parameter %q has no registry definition", name)
 			continue
@@ -19,7 +20,7 @@ func TestEveryParameterIsRegistered(t *testing.T) {
 		}
 	}
 	for _, def := range settings.All() {
-		if _, ok := parameters[def.Name]; !ok {
+		if _, ok := parameterByName(def.Name); !ok {
 			t.Errorf("registry setting %q is not served", def.Name)
 		}
 	}

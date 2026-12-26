@@ -163,8 +163,8 @@ func newPreparseTestSession(t *testing.T) (*session, *bytes.Buffer) {
 		sql:        &embeddedSession{runtime},
 		w:          newWriter(output, 16<<10),
 	}
-	for name, parameter := range parameters {
-		s.setParamRaw(name, parameter.initial)
+	for _, e := range parameters {
+		s.setParamRaw(e.canonical, e.p.initial)
 	}
 	if err := runtime.SetCancelFlag(&s.queryCancel); err != nil {
 		t.Fatalf("install cancellation flag: %v", err)

@@ -236,7 +236,7 @@ const (
 type Server struct {
 	// roleRates holds the shared rate buckets of roles with a rate limit set
 	// (rate_limit.go); guarded by mu.
-	roleRates map[string]*roleRate
+	roleRates bytemap.Table[*roleRate]
 	// Cold-path metadata identities are shared by IDE discovery connections.
 	catalogMu         sync.Mutex
 	catalogIDs        bytemap.Table[uint32]

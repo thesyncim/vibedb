@@ -328,9 +328,9 @@ func expectStalenessCalls(t *testing.T, backend *readPolicyBackend, want ...time
 }
 
 func TestReadStalenessDefaultMatchesParameter(t *testing.T) {
-	if got, ok := parseReadStaleness(parameters[readStalenessParameter].initial); !ok || got != DefaultReadStaleness {
+	if got, ok := parseReadStaleness(readStalenessParam.initial); !ok || got != DefaultReadStaleness {
 		t.Fatalf("initial %q parses to %v, want DefaultReadStaleness %v",
-			parameters[readStalenessParameter].initial, got, DefaultReadStaleness)
+			readStalenessParam.initial, got, DefaultReadStaleness)
 	}
 }
 

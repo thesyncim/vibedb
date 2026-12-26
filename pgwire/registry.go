@@ -1,7 +1,9 @@
 package pgwire
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -24,35 +26,63 @@ type paramIndexEntry struct {
 }
 
 // paramIndexTable maps lowercase parameter names to indices in
-// paramIndexEntries. It is populated once in init after every settings.All
-// entry has been registered and is strictly read-only thereafter.
+// parameters. It is populated once in init after every settings.All
+// entry has been registered, sorted by canonical name, and is strictly
+// read-only thereafter.
 var (
-	paramIndexTable   bytemap.Table[uint32]
-	paramIndexEntries []paramIndexEntry
+	paramIndexTable    bytemap.Table[uint32]
+	parameters         []paramIndexEntry
+	readPolicyParam    *parameter
+	readStalenessParam *parameter
 )
 
 func init() {
-	for _, def := range settings.All() {
-		if _, p, ok := lookupParameter(def.Name); ok {
-			p.setting = def
+	defs := settings.All()
+	parameters = make([]paramIndexEntry, 0, len(initialParameters)+len(defs))
+	paramIndexTable.Reserve(len(initialParameters) + len(defs))
+	for _, e := range initialParameters {
+		idx := uint32(len(parameters))
+		parameters = append(parameters, e)
+		paramIndexTable.PutString(asciiLowerIfUpper(e.canonical), idx)
+	}
+	for _, def := range defs {
+		if idx, ok := getLowerBytemap(&paramIndexTable, def.Name); ok {
+			parameters[idx].p.setting = def
 			continue
 		}
-		parameters[def.Name] = &parameter{
-			report:  def.Report(),
-			initial: def.Default,
-			check:   registryCheck(def),
-			fixed:   def.Context == settings.ContextInternal,
-			setting: def,
-			why:     def.Short,
+		idx := uint32(len(parameters))
+		parameters = append(parameters, paramIndexEntry{
+			canonical: def.Name,
+			p: &parameter{
+				report:  def.Report(),
+				initial: def.Default,
+				check:   registryCheck(def),
+				fixed:   def.Context == settings.ContextInternal,
+				setting: def,
+				why:     def.Short,
+			},
+		})
+		paramIndexTable.PutString(asciiLowerIfUpper(def.Name), idx)
+	}
+	slices.SortFunc(parameters, func(a, b paramIndexEntry) int {
+		return cmp.Compare(a.canonical, b.canonical)
+	})
+	paramIndexTable.Reset()
+	for i, e := range parameters {
+		paramIndexTable.PutString(asciiLowerIfUpper(e.canonical), uint32(i))
+	}
+	readPolicyParam, _ = parameterByName(readPolicyParameter)
+	readStalenessParam, _ = parameterByName(readStalenessParameter)
+}
+
+func parameterByName(name string) (*parameter, bool) {
+	if idx, ok := getLowerBytemap(&paramIndexTable, name); ok {
+		e := parameters[idx]
+		if e.canonical == name {
+			return e.p, true
 		}
 	}
-	paramIndexEntries = make([]paramIndexEntry, 0, len(parameters))
-	paramIndexTable.Reserve(len(parameters))
-	for canonical, p := range parameters {
-		idx := uint32(len(paramIndexEntries))
-		paramIndexEntries = append(paramIndexEntries, paramIndexEntry{canonical: canonical, p: p})
-		paramIndexTable.PutString(asciiLowerIfUpper(canonical), idx)
-	}
+	return nil, false
 }
 
 // getLowerBytemap performs a case-insensitive ASCII lookup in t without
@@ -83,7 +113,7 @@ func getLowerBytemap[V any](t *bytemap.Table[V], s string) (V, bool) {
 // O(1) without allocating on common names (<= 64 bytes).
 func lookupParameterFast(name string) (string, *parameter, bool) {
 	if idx, ok := getLowerBytemap(&paramIndexTable, name); ok {
-		e := paramIndexEntries[idx]
+		e := parameters[idx]
 		return e.canonical, e.p, true
 	}
 	return name, nil, false
@@ -141,7 +171,7 @@ func (s *session) checkStartupPrivileges() error {
 			return true
 		}
 		name := byteview.String(k)
-		p, ok := parameters[name]
+		p, ok := parameterByName(name)
 		if !ok || p.setting == nil {
 			return true
 		}
@@ -182,7 +212,8 @@ func (s *session) buildSettingsRows() ([]column, [][]*string) {
 		"context", "vartype", "source", "min_val", "max_val", "enumvals",
 		"boot_val", "reset_val", "sourcefile", "sourceline", "pending_restart")
 	b := newCatalogRowBuilder(len(cols), len(parameters))
-	for name, p := range parameters {
+	for _, e := range parameters {
+		name, p := e.canonical, e.p
 		def := p.setting
 		if def == nil || def.Flags&settings.FlagNoShowAll != 0 {
 			continue
@@ -224,7 +255,6 @@ func (s *session) buildSettingsRows() ([]column, [][]*string) {
 		b.add("f")
 	}
 	rows := b.materialize()
-	sortRowsByFirstColumn(rows)
 	return cols, rows
 }
 

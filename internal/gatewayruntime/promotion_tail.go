@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -48,11 +49,12 @@ func (r *Runtime) runPrivateTail() error {
 	var targets []gateway.ReplicatedTransactionTarget
 	var timed []bool                        // per target: its rows carry statement times
 	var layouts []*durable.TypedTupleSchema // per target: how its table stores binary rows
-	index := make(map[string]uint32)
+	var index bytemap.Table[uint32]
 	job, err := dbimage.ReadJob(cfg.PromotionRoot)
 	if err != nil || !job.RaftTail || job.ID != cfg.PromotionJob || job.Phase != "prepared" || len(job.Images) == 0 {
 		return errors.Join(err, errors.New("invalid promotion job"))
 	}
+	index.Reserve(len(job.Images))
 	snap := r.holder.Current()
 	for _, profile := range snap.ReplicatedTableProfiles() {
 		image, yes := job.Images[profile.Table]
@@ -80,10 +82,10 @@ func (r *Runtime) runPrivateTail() error {
 			return errors.New("missing promotion route")
 		}
 		file := filepath.Base(image.Path) + ".rjournal"
-		if _, exists := index[file]; exists {
+		if index.HasString(file) {
 			return errors.New("duplicate promotion route")
 		}
-		index[file] = uint32(len(targets))
+		index.PutString(file, uint32(len(targets)))
 		timed = append(timed, snap.TableReadsClock(profile.Table))
 		layouts = append(layouts, snap.TableRowSchema(profile.Table))
 		bits := spec.EffectiveBucketBits()
@@ -177,7 +179,7 @@ func (r *Runtime) runPrivateTail() error {
 		second = makeWorker()
 	}
 	visit := func(name string, rows []storeio.RecoveryBatchEntry) error {
-		id, ok := index[name]
+		id, ok := index.GetString(name)
 		if !ok {
 			return fmt.Errorf("unknown promotion table %s", name)
 		}

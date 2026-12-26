@@ -349,7 +349,8 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 			},
 			tag: "SHOW",
 		}
-		for canonical, p := range parameters {
+		for _, e := range parameters {
+			canonical, p := e.canonical, e.p
 			if p.setting != nil && p.setting.Flags&settings.FlagNoShowAll != 0 {
 				continue
 			}
@@ -418,7 +419,8 @@ func (s *session) applySet(cmd setCommand) error {
 				return err
 			}
 		}
-		for name, p := range parameters {
+		for _, e := range parameters {
+			name, p := e.canonical, e.p
 			if name == readPolicyParameter || name == readStalenessParameter || p.fixed {
 				continue
 			}
@@ -428,7 +430,7 @@ func (s *session) applySet(cmd setCommand) error {
 		if s.params != nil {
 			var custom []string
 			s.params.Iterate(func(key, _ []byte) bool {
-				if _, provided := parameters[byteview.String(key)]; !provided {
+				if _, provided := parameterByName(byteview.String(key)); !provided {
 					custom = append(custom, string(key))
 				}
 				return true
@@ -503,7 +505,7 @@ func (s *session) setReadPolicy(policy ReadPolicy) error {
 		return err
 	}
 	s.readPolicy = policy
-	s.setParameter(readPolicyParameter, parameters[readPolicyParameter], readPolicyName(policy))
+	s.setParameter(readPolicyParameter, readPolicyParam, readPolicyName(policy))
 	return nil
 }
 
@@ -517,7 +519,7 @@ func (s *session) setReadStaleness(value string) error {
 		return err
 	}
 	s.readStaleness = staleness
-	s.setParameter(readStalenessParameter, parameters[readStalenessParameter], value)
+	s.setParameter(readStalenessParameter, readStalenessParam, value)
 	return nil
 }
 
@@ -529,7 +531,7 @@ func (s *session) resetReadSettings() error {
 	if err := s.setReadPolicy(ReadPolicyStrong); err != nil {
 		return err
 	}
-	return s.setReadStaleness(parameters[readStalenessParameter].initial)
+	return s.setReadStaleness(readStalenessParam.initial)
 }
 
 // applyReadStaleness makes staleness the backend's bound. It is a no-op when
@@ -546,7 +548,7 @@ func (s *session) applyReadStaleness(staleness time.Duration) error {
 			"%s = %v is not supported by this server's execution backend", readStalenessParameter,
 			staleness)).
 			withHint("this backend serves no stale reads; only the default " +
-				parameters[readStalenessParameter].initial + " is available here")
+				readStalenessParam.initial + " is available here")
 	}
 	if err := setter.SetReadStaleness(staleness); err != nil {
 		if pg, ok := err.(*pgError); ok {
@@ -601,7 +603,7 @@ func (s *session) syncTransactionReadPolicy() {
 	if s.applyReadPolicy(want) != nil {
 		_ = s.applyReadPolicy(ReadPolicyStrong)
 		s.readPolicy = ReadPolicyStrong
-		s.setParameter(readPolicyParameter, parameters[readPolicyParameter], readPolicyName(ReadPolicyStrong))
+		s.setParameter(readPolicyParameter, readPolicyParam, readPolicyName(ReadPolicyStrong))
 	}
 }
 
@@ -675,7 +677,7 @@ func (s *session) restoreTxParams(rollback bool) {
 	if restore != nil && restore.Len() > 0 {
 		restore.Iterate(func(k, v []byte) bool {
 			name := byteview.String(k)
-			p, ok := parameters[name]
+			p, ok := parameterByName(name)
 			if !ok {
 				// A custom placeholder outlives the transaction that created
 				// it, as in PostgreSQL: rolled back, it reads as empty.
@@ -703,7 +705,7 @@ func (s *session) restoreTxParams(rollback bool) {
 func (s *session) rollbackTxParams(mark int) {
 	for i := len(s.txParamUndo) - 1; i >= mark; i-- {
 		undo := s.txParamUndo[i]
-		p, ok := parameters[undo.name]
+		p, ok := parameterByName(undo.name)
 		if !ok {
 			p = customParameter
 		}

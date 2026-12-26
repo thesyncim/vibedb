@@ -111,7 +111,7 @@ func TestRoleStatementRate(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		srv.mu.Lock()
-		n := len(srv.roleRates)
+		n := srv.roleRates.Len()
 		srv.mu.Unlock()
 		if n == 0 {
 			break
