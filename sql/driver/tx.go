@@ -1459,7 +1459,7 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 			if state.writes.count() == 0 {
 				return query.FromFileFiltered(state.snapshot, &state.filterSource), nil
 			}
-			if err := materializeFilteredOverlayInto(&state.emptyDocs, state); err != nil {
+			if err := materializeFilteredOverlayInto(&state.emptyDocs, state, primaryRangeBinding{}); err != nil {
 				return query.Source{}, err
 			}
 			return query.FromSegment(&state.emptyDocs), nil
@@ -3086,12 +3086,14 @@ func (s *txTable) Keep(key []byte) bool {
 	return s.readCut == nil || s.readCut.OwnsKey(s.readRelation, key)
 }
 
-func materializeFilteredOverlayInto(seg *store.Segment, state *txTable) error {
+// span bounds the keys to read, unless it is empty. Rows the transaction
+// inserted come from any key.
+func materializeFilteredOverlayInto(seg *store.Segment, state *txTable, span primaryRangeBinding) error {
 	seg.Reset()
 	if state.snapshot != nil && state.snapshot.Len() > 0 {
 		vrt := state.snapshot.TypedTupleSchema()
 		var vrtBuf []byte
-		err := state.snapshot.RangeRaw(func(key, doc []byte) error {
+		err := state.snapshot.RangeBoundsRaw(span.lower, span.upper, span.lowerExclusive, func(key, doc []byte) error {
 			if !state.Keep(key) {
 				return nil
 			}

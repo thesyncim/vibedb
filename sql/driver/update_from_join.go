@@ -2,12 +2,15 @@ package driver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/rowkey"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // materializeUpdateFromJoinLocked executes the compiled UPDATE ... FROM join
@@ -25,7 +28,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 	canonicalize bool,
 	joined *joinedReturning,
 ) ([]string, []seedDocument, error) {
-	cursor, err := c.runJoinFilterLocked(ctx, statement.Tree().Update.Filter, jf, args, t)
+	cursor, err := c.runJoinFilterLocked(ctx, statement.Tree().Update.Filter, jf, statement.JoinKey(), args, t)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -40,13 +43,12 @@ func (c *conn) materializeUpdateFromJoinLocked(
 		patches = patchBuf[:len(assignments)]
 	}
 	stagedBytes := 0
-	var routeScratch []byte
+	var routeScratch, oldScratch []byte
 	for cursor.Next() {
 		if err := contextCheckpoint(ctx); err != nil {
 			return nil, nil, err
 		}
-		oldDoc := cursor.Cell(0).Payload()
-		key, err := joinedTargetKey(t, &cursor, limits.MaxKeyBytes)
+		key, err := joinedTargetKey(t, &cursor, statement.JoinKey(), limits.MaxKeyBytes)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -54,6 +56,17 @@ func (c *conn) materializeUpdateFromJoinLocked(
 			continue
 		}
 		seen[key] = struct{}{}
+		oldDoc := cursor.Cell(0).Payload()
+		if statement.JoinKey() != 0 {
+			var found bool
+			if oldScratch, found, err = t.collection.LatestAppendDocument(oldScratch[:0], byteview.Bytes(key)); err != nil {
+				return nil, nil, err
+			}
+			if !found {
+				return nil, nil, ErrTransactionConflict
+			}
+			oldDoc = oldScratch
+		}
 		for i, a := range assignments {
 			cell := cursor.Cell(1 + i)
 			val := cell.JSON()
@@ -138,7 +151,13 @@ func (c *conn) materializeUpdateFromJoinLocked(
 
 // Ownership of keys passes to staged writes and conflict tracking, which
 // can outlive the join cursor. Validate the binary row ID before staging.
-func joinedTargetKey(t *table, cursor *query.Cursor, maxKeyBytes int) (string, error) {
+// joinedTargetKey is the key of the row a mutation's join matched. width is
+// the statement's JoinKey.
+func joinedTargetKey(t *table, cursor *query.Cursor, width, maxKeyBytes int) (string, error) {
+	if width != 0 {
+		key, err := appendJoinedKey(nil, t, cursor, width, maxKeyBytes)
+		return byteview.String(key), err
+	}
 	if !isSyntheticRowID(t.meta.PrimaryKey) {
 		return tableDocumentKey(t, cursor.Cell(0).Payload(), maxKeyBytes)
 	}
@@ -147,6 +166,73 @@ func joinedTargetKey(t *table, cursor *query.Cursor, maxKeyBytes int) (string, e
 		return "", fmt.Errorf("vibedb: missing physical key for joined mutation")
 	}
 	return strings.Clone(key), nil
+}
+
+// appendJoinedKey appends the key whose width columns cursor selects.
+func appendJoinedKey(dst []byte, t *table, cursor *query.Cursor, width, maxKeyBytes int) ([]byte, error) {
+	pointers := t.meta.PrimaryKeys
+	if len(pointers) <= 1 {
+		if width != 1 {
+			return dst, errJoinedKeyWidth
+		}
+		return appendJoinedKeyColumn(dst, cursor.Cell(0), t.meta.PrimaryKey, maxKeyBytes)
+	}
+	if len(pointers) != width {
+		return dst, errJoinedKeyWidth
+	}
+	start, last := len(dst), cursor.Width()-width
+	for i, pointer := range pointers {
+		cell := cursor.Cell(0)
+		if i != 0 {
+			cell = cursor.Cell(last + i)
+		}
+		var err error
+		if dst, err = appendJoinedKeyColumn(dst, cell, pointer, maxKeyBytes-(len(dst)-start)); err != nil {
+			return dst[:start], err
+		}
+	}
+	return dst, nil
+}
+
+var errJoinedKeyWidth = errors.New("vibedb: internal mutation key width does not match its table")
+
+func appendJoinedKeyColumn(dst []byte, cell query.Cell, pointer string, maxKeyBytes int) ([]byte, error) {
+	var scratch [128]byte
+	return rowkey.AppendJSON(dst, cell.AppendJSON(scratch[:0]), pointer, maxKeyBytes)
+}
+
+// joinKeyColumns returns the primary key of a mutation's target as typed
+// paths, or nil when its join has to select the whole row. The caller holds
+// the catalog lock.
+func (c *conn) joinKeyColumns(tree *sqlast.Statement, name string) []sqlast.PathExpr {
+	if c.db == nil {
+		return nil
+	}
+	if c.temps != nil && len(c.temps.tables) != 0 {
+		// Writes that read temporary tables build new rows from the join's.
+		if c.lookupTempTable(name) != nil {
+			return nil
+		}
+		for _, dependency := range dmlExecutablePhysicalDependencies(tree) {
+			if c.lookupTempTable(dependency.name) != nil {
+				return nil
+			}
+		}
+	}
+	t := c.db.tables[name]
+	if t == nil || t.meta == nil || t.isColumnar() || isSyntheticRowID(t.meta.PrimaryKey) {
+		return nil
+	}
+	pointers := tableMetaPrimaryKeys(t.meta)
+	key := make([]sqlast.PathExpr, 0, len(pointers))
+	for _, pointer := range pointers {
+		if len(pointer) < 2 || pointer[0] != '/' || strings.ContainsAny(pointer[1:], "/~") {
+			return nil
+		}
+		segments := []sqlast.Segment{{Key: pointer[1:]}}
+		key = append(key, sqlast.PathExpr{Segments: segments, Type: c.ResolveColumnType(name, segments)})
+	}
+	return key
 }
 
 func runMutationJoin(jf *query.Statement, exec *query.Exec, src query.Source, args []any, t *table) (query.Cursor, error) {

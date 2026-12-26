@@ -190,7 +190,7 @@ func (s *stmt) captureMutationInto(
 			joinUpdatePreflighted = true
 		} else {
 			keys, err = s.conn.matchingJoinKeysLocked(
-				ctx, s.mutation.Tree().Delete.Filter, jf, args, t, limits,
+				ctx, s.mutation.Tree().Delete.Filter, jf, s.mutation.JoinKey(), args, t, limits,
 			)
 		}
 	} else {
@@ -423,7 +423,7 @@ func (s *stmt) captureMutationImagesInto(
 		if err = s.conn.routeDelete(s.mutation, args); err == nil {
 			if jf := s.mutation.JoinFilter(); jf != nil {
 				keys, err = s.conn.matchingJoinKeysLocked(
-					ctx, s.mutation.Tree().Delete.Filter, jf, args, t, limits,
+					ctx, s.mutation.Tree().Delete.Filter, jf, s.mutation.JoinKey(), args, t, limits,
 				)
 			} else {
 				keys, err = s.conn.matchingKeysLocked(

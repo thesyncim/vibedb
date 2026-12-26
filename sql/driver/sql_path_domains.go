@@ -402,7 +402,16 @@ func (c *conn) bindStatementColumnTypes(ctx context.Context, tree *sqlast.Statem
 			}
 		}
 	}
-	return sqlast.BindStatementTypes(tree, c, s.paramColumnTypes, c.transactionNow())
+	if err := sqlast.BindStatementTypes(tree, c, s.paramColumnTypes, c.transactionNow()); err != nil {
+		return err
+	}
+	switch tree.Kind {
+	case sqlast.KindUpdate:
+		tree.Update.Key = c.joinKeyColumns(tree, tree.Update.Table)
+	case sqlast.KindDelete:
+		tree.Delete.Key = c.joinKeyColumns(tree, tree.Delete.Table)
+	}
+	return nil
 }
 
 func insertHasExpressions(insert *sqlast.InsertStmt) bool {

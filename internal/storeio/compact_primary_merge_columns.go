@@ -1,6 +1,7 @@
 package storeio
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"slices"
@@ -102,6 +103,9 @@ func (b *UnifiedPrimaryLeafBuilder) keepKeys(keys [][]byte) (compactStreamEncodi
 		return compactStreamEncoding{}, false
 	}
 	stored := &b.merge.from.key
+	if b.merge.replaces {
+		return stored.encoding(), true
+	}
 	stream, ok := b.compact.stream.encodeAs(stored.kind, keys, nil, 0)
 	return stream, ok && keptCodecSuits(stored, stream)
 }
@@ -115,6 +119,9 @@ func keptCodecSuits(stored *compactStreamView, stream compactStreamEncoding) boo
 
 // mergeColumn encodes one column of a merge that takes the columns over.
 func (b *UnifiedPrimaryLeafBuilder) mergeColumn(hole int, ranks []uint16) (compactStreamEncoding, error) {
+	if b.keepsColumn(hole) {
+		return b.merge.columns[hole].encoding(), nil
+	}
 	if stream, ok, err := b.keepColumn(b.merge.from, hole, ranks); ok || err != nil {
 		return stream, err
 	}
@@ -122,6 +129,26 @@ func (b *UnifiedPrimaryLeafBuilder) mergeColumn(hole int, ranks []uint16) (compa
 		return compactStreamEncoding{}, err
 	}
 	return b.compact.stream.encodeShape(b.columnValues(hole, ranks), ranks, len(b.rows)), nil
+}
+
+// keepsColumn reports whether the changes leave every value of a column as it
+// is.
+func (b *UnifiedPrimaryLeafBuilder) keepsColumn(hole int) bool {
+	m := &b.merge
+	stored := &m.columns[hole]
+	if !m.replaces || stored.kind == compactStreamDictFSST {
+		return false
+	}
+	for at, source := range m.source {
+		if source >= 0 {
+			continue
+		}
+		var ok bool
+		if m.stored, ok = stored.appendValue(m.stored[:0], at); !ok || !bytes.Equal(m.stored, b.columnValue(at, hole)) {
+			return false
+		}
+	}
+	return true
 }
 
 // keepColumn encodes a column with the codec it has. ok is false when that

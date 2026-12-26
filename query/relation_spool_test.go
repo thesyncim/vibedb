@@ -507,6 +507,9 @@ func TestSQLRelationSpoolWarmExecutionIsAllocationFree(t *testing.T) {
 }
 
 func TestRelationSpoolSinglePassHintBounds(t *testing.T) {
+	// A buffer that another test left in the pool would replace the hinted size.
+	for relationSpoolPool.Get() != nil {
+	}
 	t.Run("limit scales dataHint proportionally", func(t *testing.T) {
 		const rowCount = 10000
 		cells := make([]Cell, rowCount)

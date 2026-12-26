@@ -374,12 +374,17 @@ func PrepareParsedStatementWithParameterTypes(
 	if err != nil {
 		return nil, err
 	}
+	s.planColumns(tree)
+	return s, nil
+}
+
+// planColumns lets s run over stored columns if tree allows it.
+func (s *Statement) planColumns(tree *sqlast.SelectStmt) {
 	if block := compileColumnPlan(tree); block != nil {
 		s.columns = &colPlan{tree: tree, block: block}
 		block.attach(&s.columns.run)
 		block.plan = s.columns
 	}
-	return s, nil
 }
 
 func checkParameterTypes(tree *sqlast.SelectStmt, parameterTypes []ParameterType) error {

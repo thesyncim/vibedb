@@ -335,6 +335,28 @@ func (s *stmt) extractJoinPrimaryPointKeys(
 	return out
 }
 
+// borrowTransactionSnapshots reads the transaction's own snapshots in place. It
+// reports false when the transaction wrote to one of the tables, or sees it
+// through more than a snapshot.
+func borrowTransactionSnapshots(t *tx, driving string, dependencies []physicalDependency) (query.Source, bool) {
+	if t.done || driving == "" {
+		return query.Source{}, false
+	}
+	for _, dependency := range dependencies {
+		state := t.tables[dependency.name]
+		if state == nil || state.ensureMaterializedSnapshot() != nil || state.snapshot == nil || state.truncated ||
+			state.writes.count() != 0 || state.copySlab != nil || state.incarnation.isColumnar() ||
+			state.readCut != nil && !state.readCut.FullOwnership() {
+			return query.Source{}, false
+		}
+	}
+	var borrowed durable.DatabaseSnapshot
+	for _, dependency := range dependencies {
+		borrowed.Borrow(dependency.name, t.tables[dependency.name].snapshot)
+	}
+	return query.FromFileDatabase(borrowed, driving), true
+}
+
 // materializeTransactionJoinSource is the transactional twin. Every base
 // snapshot belongs to the transaction's current coherent cut, and pending rows
 // are overlaid exactly as tx.view does. Cut refresh happens before this call,
@@ -345,6 +367,9 @@ func (c *conn) materializeTransactionJoinSource(
 	driving string,
 	dependencies []physicalDependency,
 ) (query.Source, error) {
+	if source, ok := borrowTransactionSnapshots(transaction, driving, dependencies); ok {
+		return source, nil
+	}
 	rows := func(visit joinRowVisitor) error {
 		if transaction.done {
 			return fmt.Errorf("vibedb: transaction is finished")

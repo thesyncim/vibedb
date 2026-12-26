@@ -208,6 +208,9 @@ type ingestWorkspace struct {
 	generation  uint64
 	state       *fileStoreState
 	tx          *storeio.WriteTransaction
+	ahead       ingestAhead
+	crew        *primaryFoldCrew // started by the first round of several leaves
+	changes     []storeio.CompactPrimaryChange
 	typedEnc    storeio.CompactPrimaryTypedIngestEncoder
 	typedWin    []storeio.TypedIngestColumn
 }
@@ -280,6 +283,10 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 		}
 	}
 	defer func() {
+		if ws.crew != nil {
+			ws.crew.finish()
+			ws.crew = nil
+		}
 		putIngestWorkspace(ws)
 		if c.primaryUnifiedBuilder != nil {
 			c.primaryUnifiedBuilder.SetBulkFSSTHints(false)
@@ -365,6 +372,7 @@ func (ws *ingestWorkspace) save() {
 // ingestRestore rewinds an aborted step to its starting point.
 func (c *Table) ingestRestore(ws *ingestWorkspace) error {
 	ws.stats, ws.probeAt = ws.savedStats, 0
+	ws.ahead.reset()
 	ws.spans = append(ws.spans[:0], ws.savedSpans...)
 	ws.arena = append(ws.arena[:0], ws.savedArena...)
 	ws.lastKey = append(ws.lastKey[:0], ws.savedLastKey...)
@@ -401,12 +409,14 @@ func putIngestWorkspace(ws *ingestWorkspace) {
 	}
 	if cap(ws.arena) > ingestPoolMaxArenaBytes ||
 		cap(ws.savedArena) > ingestPoolMaxArenaBytes ||
+		ws.ahead.oversized() ||
 		cap(ws.spans) > ingestPoolMaxSpans ||
 		cap(ws.savedSpans) > ingestPoolMaxSpans {
 		// Drop oversized workspaces so GC reclaims peak ingest buffers when idle.
 		return
 	}
 	ws.src = nil
+	ws.ahead.reset()
 	ws.state = nil
 	ws.tx = nil
 	ws.payload = nil
@@ -466,6 +476,7 @@ func (ws *ingestWorkspace) reset(src IngestSource) {
 			ws.bulkSegLens = segLens
 		}
 	}
+	ws.ahead.reset()
 	ws.headOK, ws.srcDone = false, false
 	ws.lastKey = ws.lastKey[:0]
 	ws.spans, ws.arena = ws.spans[:0], ws.arena[:0]
@@ -759,6 +770,10 @@ func (c *Table) ingestTyped(src *CopyTypedIngestSource) (stats IngestStats, err 
 // ingestAdvance reads the next source row into head, validating and
 // canonicalizing it.
 func (c *Table) ingestAdvance(ws *ingestWorkspace, count bool) error {
+	if ws.ahead.active {
+		ws.aheadRow()
+		return nil
+	}
 	ws.headOK = false
 	if ws.srcDone {
 		return nil
@@ -927,8 +942,16 @@ func (c *Table) ingestStage(
 			ws.final = append(ws.final, current[j].routerLeaf())
 			continue
 		}
-		if j > start && ws.leaves >= ingestLeavesPerGeneration {
+		if j > start && ws.leaves >= ingestLeavesPerGeneration && !ws.ahead.active {
 			break
+		}
+		if err := c.ingestReadAhead(ws, current, j, tabletUpper); err != nil {
+			return err
+		}
+		if placed, err := c.ingestPlaceAhead(ws, j); err != nil {
+			return err
+		} else if placed {
+			continue
 		}
 		stop, err := c.ingestLeaf(ws, current[j], j == 0, upper)
 		if err != nil {
@@ -1082,7 +1105,7 @@ func (c *Table) ingestLeaf(
 		if err := c.ingestCut(ws, false); err != nil {
 			return false, err
 		}
-		if ws.leaves >= ingestLeavesPerGeneration && ws.headBefore(upper) {
+		if ws.leaves >= ingestLeavesPerGeneration && !ws.ahead.active && ws.headBefore(upper) {
 			if oi < len(old) {
 				// Rows of this leaf remain: close the window, then keep
 				// them as one leaf. They fit, being a subset of one leaf.
@@ -1140,7 +1163,7 @@ func (c *Table) ingestAppendRange(ws *ingestWorkspace, upper []byte) (bool, erro
 		if err := c.ingestCut(ws, false); err != nil {
 			return false, err
 		}
-		if ws.leaves >= ingestLeavesPerGeneration && ws.headBefore(upper) {
+		if ws.leaves >= ingestLeavesPerGeneration && !ws.ahead.active && ws.headBefore(upper) {
 			return true, nil
 		}
 	}

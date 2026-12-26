@@ -155,6 +155,7 @@ type DMLStatement struct {
 	kind       DMLKind
 	tree       *sqlast.Statement
 	joinFilter *Statement
+	joinKey    int // see JoinKey
 
 	// filter is the SELECT this statement's row selection is, or nil when the
 	// statement needs no predicate evaluation — an INSERT, a DELETE with no
@@ -346,6 +347,7 @@ func (scratch *DMLScratch) Prepare(src string, tree *sqlast.Statement, parameter
 			if err != nil {
 				return nil, err
 			}
+			source.planColumns(tree.Insert.Source)
 			d.source = source
 			if err := validateInsertSelectShape(d.source, tree.Insert); err != nil {
 				d.source.Release()
@@ -368,7 +370,7 @@ func (scratch *DMLScratch) Prepare(src string, tree *sqlast.Statement, parameter
 	case sqlast.KindUpdate:
 		d.kind = DMLUpdate
 		if tree.Update.Filter != nil && (len(tree.Update.Filter.From) > 1 ||
-			predicateNeedsStatement(tree.Update.Filter.Where)) {
+			predicateNeedsStatement(tree.Update.Filter.Where) || computesManyRows(tree.Update)) {
 			if err := d.prepareUpdateFromJoin(src, tree.Update, parameterTypes); err != nil {
 				d.Release()
 				return nil, err
@@ -478,6 +480,47 @@ func predicateNeedsStatement(e *sqlast.Expr) bool {
 	return predicateHasSubquery(e) || exprHasScalar(e)
 }
 
+// computesManyRows reports whether an UPDATE computes values for rows that its
+// WHERE doesn't name by primary key. One query then finds the rows and
+// computes all of their values.
+func computesManyRows(u *sqlast.UpdateStmt) bool {
+	if len(u.Key) == 0 || u.Limit != nil || len(u.OrderBy) != 0 || namesKey(u.Filter.Where, &u.Key[0]) {
+		return false
+	}
+	for i := range u.Assignments {
+		if u.Assignments[i].Expr != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// namesKey reports whether every row e accepts has one of the key values e
+// lists.
+func namesKey(e *sqlast.Expr, key *sqlast.PathExpr) bool {
+	if e == nil || e.Negated {
+		return false
+	}
+	switch e.Kind {
+	case sqlast.ExprAnd:
+		for _, kid := range e.Kids {
+			if namesKey(kid, key) {
+				return true
+			}
+		}
+		return false
+	case sqlast.ExprCompare:
+		if e.Op != sqlast.OpEq {
+			return false
+		}
+	case sqlast.ExprIn:
+	default:
+		return false
+	}
+	return e.Path != nil && len(e.Path.Segments) == 1 && !e.Path.Segments[0].IsIndex &&
+		e.Path.Segments[0].Key == key.Segments[0].Key
+}
+
 // predicateHasSubquery reports whether a mutation's WHERE reads another
 // relation through IN, EXISTS or a scalar comparison subquery. Such a
 // mutation selects its rows through the relational join filter, which runs
@@ -527,20 +570,44 @@ func (d *DMLStatement) JoinFilter() *Statement {
 	return d.joinFilter
 }
 
+// JoinKey is the number of primary key columns JoinFilter selects in place of
+// the target row, or 0 when it selects the row. The first is in cell 0 and the
+// others are the last cells.
+func (d *DMLStatement) JoinKey() int {
+	if d == nil {
+		return 0
+	}
+	return d.joinKey
+}
+
+// joinTarget surrounds cols with what names the target row of a match.
+func (d *DMLStatement) joinTarget(key []sqlast.PathExpr, pos int, cols []sqlast.ResultColumn) []sqlast.ResultColumn {
+	d.joinKey = len(key)
+	out := make([]sqlast.ResultColumn, 0, max(1, len(key))+len(cols))
+	if len(key) == 0 {
+		out = append(out, sqlast.ResultColumn{Path: &sqlast.PathExpr{Source: 0, Pos: pos}, Pos: pos})
+		return append(out, cols...)
+	}
+	out = append(out, sqlast.ResultColumn{Path: &key[0], Pos: pos})
+	out = append(out, cols...)
+	for i := range key[1:] {
+		out = append(out, sqlast.ResultColumn{Path: &key[1+i], Pos: pos})
+	}
+	return out
+}
+
 func (d *DMLStatement) prepareDeleteUsingJoin(
 	src string,
 	del *sqlast.DeleteStmt,
 	parameterTypes []ParameterType,
 ) error {
 	proj := *del.Filter
-	proj.Columns = []sqlast.ResultColumn{{
-		Path: &sqlast.PathExpr{Source: 0, Pos: del.Pos},
-		Pos:  del.Pos,
-	}}
+	proj.Columns = d.joinTarget(del.Key, del.Pos, nil)
 	stmt, err := prepareTreeWithParameterTypes(src, &proj, parameterTypes)
 	if err != nil {
 		return err
 	}
+	stmt.planColumns(&proj)
 	d.joinFilter = stmt
 	return nil
 }
@@ -551,11 +618,7 @@ func (d *DMLStatement) prepareUpdateFromJoin(
 	parameterTypes []ParameterType,
 ) error {
 	proj := *upd.Filter
-	cols := make([]sqlast.ResultColumn, 0, 1+len(upd.Assignments)+len(upd.ReturningSources))
-	cols = append(cols, sqlast.ResultColumn{
-		Path: &sqlast.PathExpr{Source: 0, Pos: upd.Pos},
-		Pos:  upd.Pos,
-	})
+	cols := make([]sqlast.ResultColumn, 0, len(upd.Assignments)+len(upd.ReturningSources))
 	for i := range upd.Assignments {
 		a := &upd.Assignments[i]
 		if a.Expr != nil {
@@ -576,11 +639,12 @@ func (d *DMLStatement) prepareUpdateFromJoin(
 		path := &upd.ReturningSources[i]
 		cols = append(cols, sqlast.ResultColumn{Path: path, Pos: path.Pos})
 	}
-	proj.Columns = cols
+	proj.Columns = d.joinTarget(upd.Key, upd.Pos, cols)
 	stmt, err := prepareTreeWithParameterTypes(src, &proj, parameterTypes)
 	if err != nil {
 		return err
 	}
+	stmt.planColumns(&proj)
 	d.joinFilter = stmt
 	return nil
 }
