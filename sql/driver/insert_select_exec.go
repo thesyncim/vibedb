@@ -339,7 +339,7 @@ func (c *conn) insertSelectLocked(
 		var document []byte
 		if len(source.fields) > 0 {
 			rowDocBuf = source.appendRow(rowDocBuf[:0], &cursor, limits.MaxDocumentBytes)
-			document = append([]byte(nil), rowDocBuf...)
+			document = rowDocBuf
 		} else {
 			cell := cursor.Cell(0)
 			if cell.Kind() != query.TypeJSON {
@@ -678,7 +678,7 @@ func (t *tx) stageInsertSelect(
 		var document []byte
 		if len(plan.fields) > 0 {
 			rowDocBuf = plan.appendRow(rowDocBuf[:0], &cursor, state.limits.MaxDocumentBytes)
-			document = append([]byte(nil), rowDocBuf...)
+			document = rowDocBuf
 		} else {
 			cell := cursor.Cell(0)
 			if cell.Kind() != query.TypeJSON {

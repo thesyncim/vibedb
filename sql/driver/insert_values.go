@@ -186,14 +186,25 @@ func (f *valuesInsert) key(doc []byte) (string, error) {
 }
 
 func (f *valuesInsert) appendKey(dst, doc []byte) ([]byte, error) {
-	if len(f.primaries) <= 1 {
-		dst, _, err := appendDocumentKey(dst, doc, f.rows.meta.PrimaryKey, f.primary, f.maxKeyBytes)
+	return appendPrimaryKey(dst, doc, f.rows.meta.PrimaryKey, f.primary, f.rows.meta.PrimaryKeys, f.primaries, f.maxKeyBytes)
+}
+
+func appendPrimaryKey(
+	dst, doc []byte,
+	primaryKey string,
+	primary vibejson.CompiledPointer,
+	primaryKeys []string,
+	primaries []vibejson.CompiledPointer,
+	maxKeyBytes int,
+) ([]byte, error) {
+	if len(primaries) <= 1 {
+		dst, _, err := appendDocumentKey(dst, doc, primaryKey, primary, maxKeyBytes)
 		return dst, err
 	}
 	start := len(dst)
-	for i, primary := range f.primaries {
+	for i, p := range primaries {
 		var err error
-		dst, _, err = appendDocumentKey(dst, doc, f.rows.meta.PrimaryKeys[i], primary, f.maxKeyBytes-(len(dst)-start))
+		dst, _, err = appendDocumentKey(dst, doc, primaryKeys[i], p, maxKeyBytes-(len(dst)-start))
 		if err != nil {
 			return dst, err
 		}

@@ -449,31 +449,41 @@ func (c *conn) runMemoryMerge(
 	}
 	source.into(tbl.meta, staged.schema, env, limits.MaxDocumentBytes)
 
-	var log dml.Log
-	defer func() { _ = log.Close() }()
-	mc := memoryMergeCommit{w: &w, triggers: triggers}
-	log.Readers = append(log.Readers, &mc)
-	var trigReader mergeTriggerReader
-	if triggers.afterRows || triggers.afterStatement {
-		trigReader = mergeTriggerReader{dmlTriggers: *triggers}
-		log.Readers = append(log.Readers, &trigReader)
-	}
-	casc := memoryMergeCascade{mc: &mc}
-	if w.plan != nil {
-		log.Readers = append(log.Readers, &casc)
-	}
-	var ret mergeImageCollector
-	if wantReturning {
-		log.Readers = append(log.Readers, &ret)
-	}
 	var after [1]dml.After
-	after[0] = &log
+	mc := memoryMergeCommit{w: &w, triggers: triggers}
+	if !triggers.afterRows && !triggers.afterStatement && w.plan == nil && !wantReturning {
+		after[0] = &mc
+	} else {
+		var log dml.Log
+		defer func() { _ = log.Close() }()
+		log.Readers = append(log.Readers, &mc)
+		var trigReader mergeTriggerReader
+		if triggers.afterRows || triggers.afterStatement {
+			trigReader = mergeTriggerReader{dmlTriggers: *triggers}
+			log.Readers = append(log.Readers, &trigReader)
+		}
+		casc := memoryMergeCascade{mc: &mc}
+		if w.plan != nil {
+			log.Readers = append(log.Readers, &casc)
+		}
+		var ret mergeImageCollector
+		if wantReturning {
+			log.Readers = append(log.Readers, &ret)
+		}
+		after[0] = &log
+		var write dml.Write
+		affected, err := write.Run(ctx, &source, dml.Target{Writer: &w, After: after[:]})
+		if err != nil {
+			return 0, nil, err
+		}
+		return affected, ret.images, nil
+	}
 	var write dml.Write
 	affected, err := write.Run(ctx, &source, dml.Target{Writer: &w, After: after[:]})
 	if err != nil {
 		return 0, nil, err
 	}
-	return affected, ret.images, nil
+	return affected, nil, nil
 }
 
 type memoryMergeCommit struct {
@@ -619,7 +629,10 @@ func (c *conn) runFileMerge(
 	}
 	target := dml.Target{Writer: &w}
 	var after [1]dml.After
-	if len(log.Readers) != 0 {
+	if len(log.Readers) == 1 {
+		after[0] = log.Readers[0]
+		target.After = after[:]
+	} else if len(log.Readers) > 1 {
 		after[0] = &log
 		target.After = after[:]
 	}

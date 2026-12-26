@@ -246,6 +246,85 @@ func (sc *simpleInsertCache) matchDirectPlan(spec *simpleInsertSpec, meta *table
 	return p, true
 }
 
+func matchOrCompileSimpleInsertDirectPlan(
+	sc *simpleInsertCache,
+	spec *simpleInsertSpec,
+	meta *tableMeta,
+	epoch *catalogLayoutEpoch,
+) (*simpleInsertDirectPlan, bool) {
+	if plan, ok := sc.matchDirectPlan(spec, meta, epoch); ok {
+		sc.hits++
+		return plan, true
+	}
+	compiled, ok := compileSimpleInsertDirectPlan(spec, meta, epoch)
+	if !ok {
+		return nil, false
+	}
+	sc.directPlan = compiled
+	sc.misses++
+	return &sc.directPlan, true
+}
+
+func appendSimpleInsertJSONDoc(dst []byte, spec *simpleInsertSpec, plan *simpleInsertDirectPlan, tsvFmt []byte) []byte {
+	dst = append(dst, '{')
+	for si := range spec.nCols {
+		if si > 0 {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, '"')
+		dst = append(dst, spec.cols[si]...)
+		dst = append(dst, '"', ':')
+		lit := &spec.values[si]
+		if lit.kind == simpleInsertLitInt {
+			dst = strconv.AppendInt(dst, lit.i64, 10)
+		} else {
+			dst = append(dst, '"')
+			dst = append(dst, lit.text...)
+			dst = append(dst, '"')
+		}
+	}
+	if plan.hasGen {
+		if spec.nCols > 0 {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, '"')
+		dst = append(dst, plan.genColName...)
+		dst = append(dst, '"', ':', '"')
+		dst = append(dst, tsvFmt...)
+		dst = append(dst, '"')
+	}
+	return append(dst, '}')
+}
+
+func fillSimpleInsertTypedCols(dst *[simpleInsertMaxCols]durable.ExactTypedColumn, spec *simpleInsertSpec, plan *simpleInsertDirectPlan, tsvFmt []byte) int {
+	nTyped := spec.nCols
+	for si := range spec.nCols {
+		lit := &spec.values[si]
+		if lit.kind == simpleInsertLitInt {
+			dst[si] = durable.ExactTypedColumn{
+				Name: spec.cols[si],
+				Kind: durable.ExactTypedInt64,
+				I64:  lit.i64,
+			}
+		} else {
+			dst[si] = durable.ExactTypedColumn{
+				Name: spec.cols[si],
+				Kind: durable.ExactTypedText,
+				Text: lit.text,
+			}
+		}
+	}
+	if plan.hasGen && nTyped < simpleInsertMaxCols {
+		dst[nTyped] = durable.ExactTypedColumn{
+			Name: plan.genColName,
+			Kind: durable.ExactTypedText,
+			Text: byteview.String(tsvFmt),
+		}
+		nTyped++
+	}
+	return nTyped
+}
+
 func compileSimpleInsertDirectPlan(spec *simpleInsertSpec, meta *tableMeta, epoch *catalogLayoutEpoch) (simpleInsertDirectPlan, bool) {
 	if meta == nil || meta.Schema == nil || !meta.tableCaps().Has(simpleInsertDirectGenCaps) {
 		return simpleInsertDirectPlan{}, false
@@ -286,7 +365,7 @@ func compileSimpleInsertDirectPlan(spec *simpleInsertSpec, meta *tableMeta, epoc
 			return simpleInsertDirectPlan{}, false
 		}
 		if f.GeneratedExpr != "" {
-			if plan.hasGen || !strings.EqualFold(f.SQLType, "tsvector") {
+			if plan.hasGen || !eqFoldASCII(f.SQLType, "tsvector") {
 				return simpleInsertDirectPlan{}, false
 			}
 			cfg, srcCol, ok := parseSimpleToTSVectorGenExpr(f.GeneratedExpr)
@@ -314,22 +393,21 @@ func compileSimpleInsertDirectPlan(spec *simpleInsertSpec, meta *tableMeta, epoc
 		lit := &spec.values[matched]
 		switch lit.kind {
 		case simpleInsertLitInt:
+			bits := fastIntBits(f.SQLType)
 			kind, _ := classifyTypedSQLType(f.SQLType)
-			if f.SQLType != "" && kind != typedFloat8 && !strings.EqualFold(f.SQLType, "int") &&
-				!strings.EqualFold(f.SQLType, "integer") &&
-				!strings.EqualFold(f.SQLType, "bigint") &&
-				!strings.EqualFold(f.SQLType, "smallint") {
+			if f.SQLType != "" && kind != typedFloat8 && bits == 0 {
 				return simpleInsertDirectPlan{}, false
 			}
 			plan.floats[matched] = kind == typedFloat8
-			plan.intCols[matched] = fastIntBits(f.SQLType) != 0
-			if plan.intBits[matched] = fastIntBits(f.SQLType); plan.intBits[matched] == 0 {
-				plan.intBits[matched] = 64
+			plan.intCols[matched] = bits != 0
+			if bits == 0 {
+				bits = 64
 			}
+			plan.intBits[matched] = bits
 		case simpleInsertLitText:
 			plan.textLimits[matched] = math.MaxInt
-			if f.SQLType != "" && !strings.EqualFold(f.SQLType, "text") &&
-				!strings.EqualFold(f.SQLType, "varchar") {
+			if f.SQLType != "" && !eqFoldASCII(f.SQLType, "text") &&
+				!eqFoldASCII(f.SQLType, "varchar") {
 				kind, limit := classifyTypedSQLType(f.SQLType)
 				if kind != typedVarchar {
 					return simpleInsertDirectPlan{}, false
@@ -393,6 +471,65 @@ func plainInsertText[T string | []byte](text T) bool {
 	return true
 }
 
+// prepareSimpleInsertRow encodes a single-row literal INSERT (VRT1 or JSON),
+// computes its optional generated TSVector, validates document/key bounds, and
+// populates c.simpleInserts.typedCols.
+func (c *conn) prepareSimpleInsertRow(
+	t *table,
+	spec *simpleInsertSpec,
+	plan *simpleInsertDirectPlan,
+) (doc, key []byte, tsv *pgfts.TSVector, nTyped int, handled bool, err error) {
+	if !plan.accepts(spec) {
+		return nil, nil, nil, 0, false, nil
+	}
+	if plan.hasGen && spec.values[plan.genSrcIdx].kind != simpleInsertLitText {
+		return nil, nil, nil, 0, false, nil
+	}
+	var tsvFmt []byte
+	if plan.hasGen {
+		tsv = &c.simpleInserts.tsvScratch
+		pgfts.ToTSVectorBytesInto(tsv, plan.genCfg, byteview.Bytes(spec.values[plan.genSrcIdx].text))
+		tsvFmt = pgfts.FormatTSVectorAppend(c.simpleInserts.tsvFmtBuf[:0], tsv)
+		c.simpleInserts.tsvFmtBuf = tsvFmt
+		// Fall back cleanly if formatted tsvector ever needs JSON escaping.
+		if !plainInsertText(tsvFmt) {
+			return nil, nil, nil, 0, false, nil
+		}
+	}
+	var isVRT bool
+	if vrtSchema := t.collection.TypedTupleSchema(); vrtSchema != nil {
+		var encOK bool
+		doc, key, encOK = encodeSimpleInsertVRT1(c.flatInsertBuf[:0], c.insertKeyRaw[:0], vrtSchema, spec, plan, tsvFmt, t.meta.PrimaryKey)
+		if encOK {
+			isVRT = true
+			c.flatInsertBuf = doc
+			c.insertKeyRaw = key
+		}
+	}
+	if !isVRT {
+		doc = appendSimpleInsertJSONDoc(c.flatInsertBuf[:0], spec, plan, tsvFmt)
+		c.flatInsertBuf = doc
+	}
+	limits, err := tableMutationLimits(t)
+	if err != nil {
+		return nil, nil, nil, 0, true, err
+	}
+	if len(doc) > limits.MaxDocumentBytes {
+		return nil, nil, nil, 0, true, durable.ErrDocumentTooLarge
+	}
+	if !isVRT {
+		key, _, err = appendDocumentKey(c.insertKeyRaw[:0], doc, t.meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
+		if err != nil {
+			return nil, nil, nil, 0, false, nil
+		}
+		c.insertKeyRaw = key
+	} else if len(key) > limits.MaxKeyBytes {
+		return nil, nil, nil, 0, false, nil
+	}
+	nTyped = fillSimpleInsertTypedCols(&c.simpleInserts.typedCols, spec, plan, tsvFmt)
+	return doc, key, tsv, nTyped, true, nil
+}
+
 // tryExecSimpleInsertWithGenLocked executes a single-row literal INSERT on a
 // table with exact scalar secondary indexes and/or a single STORED
 // to_tsvector('<cfg>', <col>) generated column directly against
@@ -403,102 +540,13 @@ func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database
 	if c.activeRole != "" || t.collection == nil || d.stageHasNonPGFTSDerivedIndexesLocked(spec.table) {
 		return nil, false, nil
 	}
-	meta := t.meta
-	epoch := d.layoutEpoch.Load()
-	plan, ok := c.simpleInserts.matchDirectPlan(spec, meta, epoch)
+	plan, ok := matchOrCompileSimpleInsertDirectPlan(&c.simpleInserts, spec, t.meta, d.layoutEpoch.Load())
 	if !ok {
-		compiled, cok := compileSimpleInsertDirectPlan(spec, meta, epoch)
-		if !cok {
-			return nil, false, nil
-		}
-		c.simpleInserts.directPlan = compiled
-		c.simpleInserts.misses++
-		plan = &c.simpleInserts.directPlan
-	} else {
-		c.simpleInserts.hits++
-	}
-	if !plan.accepts(spec) {
 		return nil, false, nil
 	}
-	if plan.hasGen && spec.values[plan.genSrcIdx].kind != simpleInsertLitText {
-		return nil, false, nil
-	}
-
-	var tsv *pgfts.TSVector
-	var tsvFmt []byte
-	if plan.hasGen {
-		tsv = &c.simpleInserts.tsvScratch
-		pgfts.ToTSVectorBytesInto(tsv, plan.genCfg, byteview.Bytes(spec.values[plan.genSrcIdx].text))
-		tsvFmt = pgfts.FormatTSVectorAppend(c.simpleInserts.tsvFmtBuf[:0], tsv)
-		c.simpleInserts.tsvFmtBuf = tsvFmt
-		// Fall back cleanly if formatted tsvector ever needs JSON escaping.
-		if !plainInsertText(tsvFmt) {
-			return nil, false, nil
-		}
-	}
-
-	// Encode pure VRT1 binary tuple directly when schema is attached (zero JSON).
-	var buf []byte
-	var key []byte
-	var isVRT bool
-	if vrtSchema := t.collection.TypedTupleSchema(); vrtSchema != nil {
-		var encOK bool
-		buf, key, encOK = encodeSimpleInsertVRT1(c.flatInsertBuf[:0], c.insertKeyRaw[:0], vrtSchema, spec, plan, tsvFmt, meta.PrimaryKey)
-		if encOK {
-			isVRT = true
-			c.flatInsertBuf = buf
-			c.insertKeyRaw = key
-		}
-	}
-	if !isVRT {
-		// Encode canonical JSON document directly into reusable connection buffer.
-		buf = c.flatInsertBuf[:0]
-		buf = append(buf, '{')
-		for si := range spec.nCols {
-			if si > 0 {
-				buf = append(buf, ',')
-			}
-			buf = append(buf, '"')
-			buf = append(buf, spec.cols[si]...)
-			buf = append(buf, '"', ':')
-			lit := &spec.values[si]
-			if lit.kind == simpleInsertLitInt {
-				buf = strconv.AppendInt(buf, lit.i64, 10)
-			} else {
-				buf = append(buf, '"')
-				buf = append(buf, lit.text...)
-				buf = append(buf, '"')
-			}
-		}
-		if plan.hasGen {
-			if spec.nCols > 0 {
-				buf = append(buf, ',')
-			}
-			buf = append(buf, '"')
-			buf = append(buf, plan.genColName...)
-			buf = append(buf, '"', ':', '"')
-			buf = append(buf, tsvFmt...)
-			buf = append(buf, '"')
-		}
-		buf = append(buf, '}')
-		c.flatInsertBuf = buf
-	}
-
-	limits, err := tableMutationLimits(t)
-	if err != nil {
-		return nil, true, err
-	}
-	if len(buf) > limits.MaxDocumentBytes {
-		return nil, true, durable.ErrDocumentTooLarge
-	}
-	if !isVRT {
-		key, _, err = appendDocumentKey(c.insertKeyRaw[:0], buf, meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
-		if err != nil {
-			return nil, false, nil
-		}
-		c.insertKeyRaw = key
-	} else if len(key) > limits.MaxKeyBytes {
-		return nil, false, nil
+	buf, key, tsv, nTyped, handled, err := c.prepareSimpleInsertRow(t, spec, plan)
+	if !handled || err != nil {
+		return nil, handled, err
 	}
 	found, err := t.collection.LatestContainsKey(key)
 	if err != nil {
@@ -508,31 +556,6 @@ func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database
 		return nil, true, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
 	}
 	before := t.collection.Generation()
-	nTyped := spec.nCols
-	for si := range spec.nCols {
-		lit := &spec.values[si]
-		if lit.kind == simpleInsertLitInt {
-			c.simpleInserts.typedCols[si] = durable.ExactTypedColumn{
-				Name: spec.cols[si],
-				Kind: durable.ExactTypedInt64,
-				I64:  lit.i64,
-			}
-		} else {
-			c.simpleInserts.typedCols[si] = durable.ExactTypedColumn{
-				Name: spec.cols[si],
-				Kind: durable.ExactTypedText,
-				Text: lit.text,
-			}
-		}
-	}
-	if plan.hasGen && nTyped < simpleInsertMaxCols {
-		c.simpleInserts.typedCols[nTyped] = durable.ExactTypedColumn{
-			Name: plan.genColName,
-			Kind: durable.ExactTypedText,
-			Text: byteview.String(tsvFmt),
-		}
-		nTyped++
-	}
 	_, putErr := t.collection.PutWithTypedColumns(key, buf, c.simpleInserts.typedCols[:nTyped])
 	if !collectionMutationPublished(t.collection, before, putErr) {
 		return nil, true, mapDurableUniqueConstraintError(putErr)
@@ -563,126 +586,18 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 	if c.activeRole != "" || t.collection == nil || d.stageHasNonPGFTSDerivedIndexesLocked(spec.table) {
 		return nil, false, false, nil
 	}
-	meta := t.meta
 	epoch := d.layoutEpoch.Load()
-	plan, ok := c.simpleInserts.matchDirectPlan(spec, meta, epoch)
+	plan, ok := matchOrCompileSimpleInsertDirectPlan(&c.simpleInserts, spec, t.meta, epoch)
 	if !ok {
-		compiled, cok := compileSimpleInsertDirectPlan(spec, meta, epoch)
-		if !cok {
-			return nil, false, false, nil
-		}
-		c.simpleInserts.directPlan = compiled
-		c.simpleInserts.misses++
-		plan = &c.simpleInserts.directPlan
-	} else {
-		c.simpleInserts.hits++
-	}
-	if !plan.accepts(spec) {
 		return nil, false, false, nil
 	}
-	if plan.hasGen && spec.values[plan.genSrcIdx].kind != simpleInsertLitText {
-		return nil, false, false, nil
-	}
-
-	var tsv *pgfts.TSVector
-	var tsvFmt []byte
-	if plan.hasGen {
-		tsv = &c.simpleInserts.tsvScratch
-		pgfts.ToTSVectorBytesInto(tsv, plan.genCfg, byteview.Bytes(spec.values[plan.genSrcIdx].text))
-		tsvFmt = pgfts.FormatTSVectorAppend(c.simpleInserts.tsvFmtBuf[:0], tsv)
-		c.simpleInserts.tsvFmtBuf = tsvFmt
-		if !plainInsertText(tsvFmt) {
-			return nil, false, false, nil
-		}
-	}
-
-	var buf []byte
-	var key []byte
-	var isVRT bool
-	if vrtSchema := t.collection.TypedTupleSchema(); vrtSchema != nil {
-		var encOK bool
-		buf, key, encOK = encodeSimpleInsertVRT1(c.flatInsertBuf[:0], c.insertKeyRaw[:0], vrtSchema, spec, plan, tsvFmt, meta.PrimaryKey)
-		if encOK {
-			isVRT = true
-			c.flatInsertBuf = buf
-			c.insertKeyRaw = key
-		}
-	}
-	if !isVRT {
-		buf = c.flatInsertBuf[:0]
-		buf = append(buf, '{')
-		for si := range spec.nCols {
-			if si > 0 {
-				buf = append(buf, ',')
-			}
-			buf = append(buf, '"')
-			buf = append(buf, spec.cols[si]...)
-			buf = append(buf, '"', ':')
-			lit := &spec.values[si]
-			if lit.kind == simpleInsertLitInt {
-				buf = strconv.AppendInt(buf, lit.i64, 10)
-			} else {
-				buf = append(buf, '"')
-				buf = append(buf, lit.text...)
-				buf = append(buf, '"')
-			}
-		}
-		if plan.hasGen {
-			if spec.nCols > 0 {
-				buf = append(buf, ',')
-			}
-			buf = append(buf, '"')
-			buf = append(buf, plan.genColName...)
-			buf = append(buf, '"', ':', '"')
-			buf = append(buf, tsvFmt...)
-			buf = append(buf, '"')
-		}
-		buf = append(buf, '}')
-		c.flatInsertBuf = buf
-	}
-
-	limits, err := tableMutationLimits(t)
-	if err != nil {
+	buf, key, tsv, nTyped, encHandled, encErr := c.prepareSimpleInsertRow(t, spec, plan)
+	if encErr != nil {
 		d.mu.RUnlock()
-		return nil, true, false, err
+		return nil, true, false, encErr
 	}
-	if len(buf) > limits.MaxDocumentBytes {
-		d.mu.RUnlock()
-		return nil, true, false, durable.ErrDocumentTooLarge
-	}
-	if !isVRT {
-		key, _, err = appendDocumentKey(c.insertKeyRaw[:0], buf, meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
-		if err != nil {
-			return nil, false, false, nil
-		}
-		c.insertKeyRaw = key
-	} else if len(key) > limits.MaxKeyBytes {
+	if !encHandled {
 		return nil, false, false, nil
-	}
-	nTyped := spec.nCols
-	for si := range spec.nCols {
-		lit := &spec.values[si]
-		if lit.kind == simpleInsertLitInt {
-			c.simpleInserts.typedCols[si] = durable.ExactTypedColumn{
-				Name: spec.cols[si],
-				Kind: durable.ExactTypedInt64,
-				I64:  lit.i64,
-			}
-		} else {
-			c.simpleInserts.typedCols[si] = durable.ExactTypedColumn{
-				Name: spec.cols[si],
-				Kind: durable.ExactTypedText,
-				Text: lit.text,
-			}
-		}
-	}
-	if plan.hasGen && nTyped < simpleInsertMaxCols {
-		c.simpleInserts.typedCols[nTyped] = durable.ExactTypedColumn{
-			Name: plan.genColName,
-			Kind: durable.ExactTypedText,
-			Text: byteview.String(tsvFmt),
-		}
-		nTyped++
 	}
 	if t.directCombiner.shouldQueue(t) {
 		req := directWriteReqPool.Get().(*directWriteReq)
@@ -977,18 +892,10 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 		}
 	}
 	sc.bind(&rows[0])
-	plan, ok := c.simpleInserts.matchDirectPlan(spec, meta, epoch)
+	plan, ok := matchOrCompileSimpleInsertDirectPlan(&c.simpleInserts, spec, meta, epoch)
 	if !ok {
-		compiled, cok := compileSimpleInsertDirectPlan(spec, meta, epoch)
-		if !cok {
-			db.mu.RUnlock()
-			return false
-		}
-		c.simpleInserts.directPlan = compiled
-		c.simpleInserts.misses++
-		plan = &c.simpleInserts.directPlan
-	} else {
-		c.simpleInserts.hits++
+		db.mu.RUnlock()
+		return false
 	}
 	limits, err := tableMutationLimits(t)
 	if err != nil {
@@ -1042,33 +949,7 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 			}
 		}
 		if !isVRT {
-			docArena = append(docArena, '{')
-			for si := range spec.nCols {
-				if si > 0 {
-					docArena = append(docArena, ',')
-				}
-				docArena = append(docArena, '"')
-				docArena = append(docArena, spec.cols[si]...)
-				docArena = append(docArena, '"', ':')
-				if spec.values[si].kind == simpleInsertLitInt {
-					docArena = strconv.AppendInt(docArena, spec.values[si].i64, 10)
-				} else {
-					docArena = append(docArena, '"')
-					docArena = append(docArena, spec.values[si].text...)
-					docArena = append(docArena, '"')
-				}
-			}
-			if hasGen {
-				if spec.nCols > 0 {
-					docArena = append(docArena, ',')
-				}
-				docArena = append(docArena, '"')
-				docArena = append(docArena, plan.genColName...)
-				docArena = append(docArena, '"', ':', '"')
-				docArena = append(docArena, tsvFmt...)
-				docArena = append(docArena, '"')
-			}
-			docArena = append(docArena, '}')
+			docArena = appendSimpleInsertJSONDoc(docArena, spec, plan, tsvFmt)
 			keyOut, _, kerr := appendDocumentKey(keyArena[keyStart:], docArena[docStart:], meta.PrimaryKey, t.primary, limits.MaxKeyBytes)
 			if kerr != nil {
 				db.mu.RUnlock()
@@ -1090,33 +971,7 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 		sc.docLen[r] = docLen
 		sc.keyOff[r] = keyStart
 		sc.keyLen[r] = keyLen
-
-		nTyped := spec.nCols
-		for si := range spec.nCols {
-			lit := &spec.values[si]
-			if lit.kind == simpleInsertLitInt {
-				sc.typedCols[r][si] = durable.ExactTypedColumn{
-					Name: spec.cols[si],
-					Kind: durable.ExactTypedInt64,
-					I64:  lit.i64,
-				}
-			} else {
-				sc.typedCols[r][si] = durable.ExactTypedColumn{
-					Name: spec.cols[si],
-					Kind: durable.ExactTypedText,
-					Text: lit.text,
-				}
-			}
-		}
-		if hasGen && nTyped < simpleInsertMaxCols {
-			sc.typedCols[r][nTyped] = durable.ExactTypedColumn{
-				Name: plan.genColName,
-				Kind: durable.ExactTypedText,
-				Text: byteview.String(tsvFmt),
-			}
-			nTyped++
-		}
-		sc.typedCnt[r] = nTyped
+		sc.typedCnt[r] = fillSimpleInsertTypedCols(&sc.typedCols[r], spec, plan, tsvFmt)
 	}
 	sc.docArena = docArena
 	sc.keyArena = keyArena
@@ -1435,54 +1290,8 @@ func scanSimpleIdent(s string, i int) (string, int, bool) {
 // zero heap allocations. Trailing whitespace and a single optional semicolon are
 // accepted.
 func parseSimpleInsertLiteral(src string, dst *simpleInsertSpec) bool {
-	i := skipASCIIWhitespace(src, 0)
-	var ok bool
-	if i, ok = matchASCIIKeyword(src, i, "insert"); !ok {
-		return false
-	}
-	i = skipASCIIWhitespace(src, i)
-	if i, ok = matchASCIIKeyword(src, i, "into"); !ok {
-		return false
-	}
-	i = skipASCIIWhitespace(src, i)
-	table, i, ok := scanSimpleIdent(src, i)
+	table, nCols, i, ok := parseSimpleMultiInsertHeader(src, &dst.cols)
 	if !ok {
-		return false
-	}
-	i = skipASCIIWhitespace(src, i)
-	if i >= len(src) || src[i] != '(' {
-		return false
-	}
-	i++
-	nCols := 0
-	for {
-		i = skipASCIIWhitespace(src, i)
-		col, next, ok := scanSimpleIdent(src, i)
-		if !ok || nCols >= simpleInsertMaxCols {
-			return false
-		}
-		dst.cols[nCols] = col
-		nCols++
-		i = skipASCIIWhitespace(src, next)
-		if i >= len(src) {
-			return false
-		}
-		if src[i] == ',' {
-			i++
-			continue
-		}
-		if src[i] == ')' {
-			i++
-			break
-		}
-		return false
-	}
-	i = skipASCIIWhitespace(src, i)
-	if i, ok = matchASCIIKeyword(src, i, "values"); !ok {
-		return false
-	}
-	i = skipASCIIWhitespace(src, i)
-	if i >= len(src) || src[i] != '(' {
 		return false
 	}
 	i++

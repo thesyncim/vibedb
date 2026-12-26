@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -46,13 +47,18 @@ type MergeSource struct {
 	triggers bool
 	tape     []vibejson.IndexEntry
 
-	exec    query.Exec
-	pair    store.Database // the matched row and the source row, for UPDATE
-	target  *store.Table
-	source  *store.Table
-	alone   query.ValidatedRawSource // the source row, for INSERT
-	patches []jsonObjectPatch
-	arena   []byte // the rows of the batch
+	exec          query.Exec
+	pair          store.Database // the matched row and the source row, for UPDATE
+	target        *store.Table
+	source        *store.Table
+	alone         query.ValidatedRawSource // the source row, for INSERT
+	patches       []jsonObjectPatch
+	singlePatches []singlePassJSONPatch
+	patchBuf      []byte
+	image         []byte
+	changed       bytemap.Set
+	decideArgs    []any
+	arena         []byte // the rows of the batch
 }
 
 // Into sets the rules of the cluster table the MERGE writes.
@@ -82,7 +88,7 @@ func (s *MergeSource) Each(ctx context.Context, c *tableaccess.Changes, emit fun
 	}
 	defer release()
 	inserts := newInsertRows(0, s.meta, s.schema, sqlast.InsertOverridingNone, s.env, s.maxBytes, &s.tape)
-	changed := make(map[string]struct{})
+	s.changed.Reset()
 	flush := func() error {
 		err := emit()
 		s.arena = s.arena[:0]
@@ -92,7 +98,7 @@ func (s *MergeSource) Each(ctx context.Context, c *tableaccess.Changes, emit fun
 	for cursor.Next() {
 		err := contextCheckpoint(ctx)
 		if err == nil {
-			err = s.row(&cursor, &inserts, changed, c)
+			err = s.row(&cursor, &inserts, c)
 		}
 		if err != nil {
 			if first := flush(); first != nil {
@@ -114,8 +120,8 @@ func (s *MergeSource) Each(ctx context.Context, c *tableaccess.Changes, emit fun
 // byte-identical rows, is written exactly where it matched.
 func (s *MergeSource) decide() (query.Cursor, func(), error) {
 	p := s.Plan
-	deps := []physicalDependency{{name: p.sourceAlias}, {name: p.targetAlias}}
-	joined, err := joinRows(s.Exec, deps, p.sourceAlias, func(visit joinRowVisitor) error {
+	deps := [2]physicalDependency{{name: p.sourceAlias}, {name: p.targetAlias}}
+	joined, err := joinRows(s.Exec, deps[:], p.sourceAlias, func(visit joinRowVisitor) error {
 		var key [8]byte
 		for i, doc := range s.Rows {
 			// Big-endian ordinals keep the source in order.
@@ -129,14 +135,14 @@ func (s *MergeSource) decide() (query.Cursor, func(), error) {
 	if err != nil {
 		return query.Cursor{}, nil, err
 	}
-	var args []any
+	s.decideArgs = s.decideArgs[:0]
 	for _, span := range p.decideArgs {
-		args = append(args, sliceMergeArgs(s.Args, span.base, span.count)...)
+		s.decideArgs = append(s.decideArgs, sliceMergeArgs(s.Args, span.base, span.count)...)
 	}
 	// The rows below run the action expressions, so the join keeps its own
 	// execution.
 	exec := &query.Exec{Options: s.Exec}
-	cursor, err := p.decide.RunWithRelationKeysInto(exec, joined, args, p.targetAlias)
+	cursor, err := p.decide.RunWithRelationKeysInto(exec, joined, s.decideArgs, p.targetAlias)
 	if err != nil {
 		exec.Release()
 		return query.Cursor{}, nil, err
@@ -145,7 +151,7 @@ func (s *MergeSource) decide() (query.Cursor, func(), error) {
 }
 
 // row adds the change of one joined row, if a WHEN clause gives it one.
-func (s *MergeSource) row(cursor *query.Cursor, inserts *InsertRows, changed map[string]struct{}, c *tableaccess.Changes) error {
+func (s *MergeSource) row(cursor *query.Cursor, inserts *InsertRows, c *tableaccess.Changes) error {
 	choice, ok := cursor.Cell(2).Int64()
 	if !ok || choice < 0 {
 		return nil
@@ -188,13 +194,12 @@ func (s *MergeSource) row(cursor *query.Cursor, inserts *InsertRows, changed map
 			return err
 		}
 	}
-	if _, twice := changed[string(oldKey)]; twice {
+	if !s.changed.Add(oldKey) {
 		return ErrMergeCardinality
 	}
-	changed[string(oldKey)] = struct{}{}
 	if cl.Action == sqlast.MergeActionDelete {
 		if s.triggers {
-			if _, err := rewriteTriggerImagesInto(nil, s.meta, nil, old, sqlast.TriggerDelete, s.maxBytes); err != nil {
+			if _, err := rewriteTriggerImageReusing(&s.image, s.meta, nil, old, sqlast.TriggerDelete, s.maxBytes); err != nil {
 				return err
 			}
 		}
@@ -204,6 +209,9 @@ func (s *MergeSource) row(cursor *query.Cursor, inserts *InsertRows, changed map
 	}
 	if doc, err = s.updated(cp, doc, old); err != nil {
 		return err
+	}
+	if len(doc) > 0 && len(s.patchBuf) > 0 && &doc[0] == &s.patchBuf[0] {
+		doc = s.keep(doc)
 	}
 	key, err := s.key(doc, oldKey)
 	if err != nil {
@@ -229,9 +237,12 @@ func (s *MergeSource) updated(cp *mergeClausePlan, doc, old []byte) ([]byte, err
 		return nil, err
 	}
 	if s.Canonical {
-		if doc, err = vibejson.AppendCanonicalize(nil, doc); err != nil {
+		start := len(s.arena)
+		if s.arena, err = vibejson.AppendCanonicalize(s.arena, doc); err != nil {
+			s.arena = s.arena[:start]
 			return nil, err
 		}
+		doc = s.arena[start:len(s.arena):len(s.arena)]
 	}
 	if err := validateDocument(s.schema, doc, s.maxBytes, &s.tape); err != nil {
 		return nil, err
@@ -242,6 +253,7 @@ func (s *MergeSource) updated(cp *mergeClausePlan, doc, old []byte) ([]byte, err
 // assign evaluates an UPDATE clause's SET list.
 func (s *MergeSource) assign(cl *sqlast.MergeWhenClause, cp *mergeClausePlan, old, source []byte) ([]byte, error) {
 	s.patches = s.patches[:0]
+	s.singlePatches = s.singlePatches[:0]
 	if cp.project != nil {
 		if s.target == nil {
 			var err error
@@ -267,11 +279,24 @@ func (s *MergeSource) assign(cl *sqlast.MergeWhenClause, cp *mergeClausePlan, ol
 			if a.Value.Kind == sqlast.OperandDefault {
 				continue
 			}
-			s.patches = append(s.patches, jsonObjectPatch{column: a.Column, value: mergeCellValue(cursor.Cell(value), s.maxBytes)})
+			v := mergeCellValue(cursor.Cell(value), s.maxBytes)
+			s.patches = append(s.patches, jsonObjectPatch{column: a.Column, value: v})
+			s.singlePatches = append(s.singlePatches, singlePassJSONPatch{column: a.Column, value: v})
 			value++
 		}
 	}
-	return patchJSONObject(old, s.patches, s.maxBytes)
+	if len(s.patches) == 0 {
+		return old, nil
+	}
+	if out, ok := patchJSONObjectSinglePass(s.patchBuf[:0], old, s.singlePatches, s.maxBytes); ok {
+		s.patchBuf = out
+		return out, nil
+	}
+	out, err := patchJSONObjectInto(s.patchBuf[:0], old, s.patches, s.maxBytes)
+	if err == nil && len(out) > 0 && cap(out) <= 64<<10 {
+		s.patchBuf = out
+	}
+	return out, err
 }
 
 // insert evaluates an INSERT clause's VALUES.
