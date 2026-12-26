@@ -4,7 +4,6 @@ package main
 
 import (
 	"bytes"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -173,12 +172,9 @@ func run(args []string, out io.Writer) error {
 	}
 
 	forcedStart := automaticCheckpointCount(engine)
-	writeBefore, writeKnown, err := hostmetrics.LinuxPhysicalWriteBytes()
+	writeCounter, err := hostmetrics.StartPhysicalWriteCounter(cfg.requirePhysicalWrite)
 	if err != nil {
 		return err
-	}
-	if cfg.requirePhysicalWrite && !writeKnown {
-		return errors.New("Linux /proc/self/io write_bytes is required for qualified churn evidence")
 	}
 	rng := rand.New(rand.NewSource(cfg.seed))
 	updated := make([]bool, len(docs))
@@ -279,25 +275,9 @@ func run(args []string, out io.Writer) error {
 		return err
 	}
 	start = start.Add(time.Since(verifyStart))
-	writeAfter, afterKnown, err := hostmetrics.LinuxPhysicalWriteBytes()
+	physicalWrites, writeKnown, err := writeCounter.Finish(cfg.requirePhysicalWrite, true, cfg.maxPhysicalWrites)
 	if err != nil {
 		return err
-	}
-	writeKnown = writeKnown && afterKnown
-	physicalWrites := int64(0)
-	if writeKnown {
-		physicalWrites = writeAfter - writeBefore
-		if physicalWrites < 0 {
-			return errors.New("Linux process write_bytes counter regressed")
-		}
-		if cfg.requirePhysicalWrite && physicalWrites == 0 {
-			return errors.New("Linux process write_bytes reported zero for nonzero churn")
-		}
-		if cfg.maxPhysicalWrites > 0 && physicalWrites > cfg.maxPhysicalWrites {
-			return fmt.Errorf("physical writes %d exceed hard bound %d", physicalWrites, cfg.maxPhysicalWrites)
-		}
-	} else if cfg.requirePhysicalWrite {
-		return errors.New("Linux process write_bytes became unavailable")
 	}
 	rss, err := hostmetrics.MaxRSSBytes()
 	if err != nil {
@@ -338,7 +318,7 @@ func run(args []string, out io.Writer) error {
 			forced, cfg.requirePhysicalWrite, publishable, floor.MaintenanceFloorDescription(), s.phase,
 			s.mutationIndex, s.apparentBytes, s.allocatedBytes, s.elapsed.Seconds(),
 			rss, cfg.maxRSSBytes, cfg.maxAllocatedBytes, logicalWriteBytes, writeKnown,
-			writeSource(writeKnown), physicalWrites, cfg.maxPhysicalWrites, writeRatio,
+			hostmetrics.PhysicalWriteSource(writeKnown), physicalWrites, cfg.maxPhysicalWrites, writeRatio,
 			profile.Profile, profile.Compression, profile.Provenance,
 		)
 	}
@@ -461,13 +441,6 @@ func publicationShape(cfg config) bool {
 		cfg.cardinalityName == "low" && cfg.storageProfileName == "intrinsic" &&
 		cfg.requirePhysicalWrite && cfg.maxRSSBytes > 0 &&
 		cfg.maxAllocatedBytes > 0 && cfg.maxPhysicalWrites > 0
-}
-
-func writeSource(known bool) string {
-	if known {
-		return "linux-proc-self-io-write_bytes"
-	}
-	return "unavailable"
 }
 
 func printHeader(w io.Writer) {

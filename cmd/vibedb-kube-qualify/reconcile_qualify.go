@@ -24,7 +24,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/clusterversion"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/kubeoperator"
-	"github.com/thesyncim/vibejson"
 )
 
 type reconcileQualifyOptions struct {
@@ -151,12 +150,7 @@ func runReconcileQualify(arguments []string, stdout io.Writer) error {
 	}
 	evidence.DurationMillis = time.Since(started).Milliseconds()
 
-	raw, err := vibejson.Marshal(&evidence)
-	if err != nil {
-		return err
-	}
-	_, err = stdout.Write(append(raw, '\n'))
-	return err
+	return writeEvidenceLine(stdout, &evidence)
 }
 
 func resolveManifestPath(explicit, repoRel string) (string, error) {

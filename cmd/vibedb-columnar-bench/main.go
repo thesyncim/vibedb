@@ -163,8 +163,11 @@ func computeIODelta(before cgroupIOStat, okBefore bool, after cgroupIOStat, okAf
 
 func dirSizeBytes(root string) int64 {
 	var total int64
-	_ = filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
-		if err == nil && info != nil && !info.IsDir() {
+	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, infoErr := d.Info(); infoErr == nil {
 			total += info.Size()
 		}
 		return nil
@@ -328,6 +331,75 @@ func formatCell(v any) string {
 	}
 }
 
+func runQueries(
+	engine string,
+	specs []querySpec,
+	sqlFor func(querySpec) string,
+	reps int,
+	ioPath string,
+	execSelect func(string) ([][]string, error),
+	execMutation func(string) error,
+) []queryReport {
+	results := make([]queryReport, 0, len(specs))
+	for _, spec := range specs {
+		qr := queryReport{Name: spec.Name, SQL: sqlFor(spec)}
+		qIOBefore, qOKBefore := readCgroupIOStat(ioPath)
+		qTotalStart := time.Now()
+
+		if spec.IsMutation {
+			t0 := time.Now()
+			err := execMutation(qr.SQL)
+			elapsed := time.Since(t0).Nanoseconds()
+			if err != nil {
+				qr.Error = err.Error()
+			} else {
+				qr.ColdNS = elapsed
+				qr.WarmNS = []int64{elapsed}
+				qr.P50NS = elapsed
+				qr.P99NS = elapsed
+				if spec.VerifySQL != "" {
+					if vrows, verr := execSelect(spec.VerifySQL); verr != nil {
+						qr.Error = fmt.Sprintf("verify: %v", verr)
+					} else {
+						qr.RowCount = len(vrows)
+						qr.SampleRows = vrows
+					}
+				}
+			}
+		} else {
+			t0 := time.Now()
+			coldRows, err := execSelect(qr.SQL)
+			qr.ColdNS = time.Since(t0).Nanoseconds()
+			if err != nil {
+				qr.Error = err.Error()
+			} else {
+				qr.RowCount = len(coldRows)
+				qr.SampleRows = coldRows
+				qr.WarmNS = make([]int64, 0, reps)
+				for range reps {
+					ts := time.Now()
+					_, werr := execSelect(qr.SQL)
+					dur := time.Since(ts).Nanoseconds()
+					if werr != nil {
+						qr.Error = werr.Error()
+						break
+					}
+					qr.WarmNS = append(qr.WarmNS, dur)
+				}
+				qr.P50NS = percentileNS(qr.WarmNS, 0.50)
+				qr.P99NS = percentileNS(qr.WarmNS, 0.99)
+			}
+		}
+		qTotalElapsed := time.Since(qTotalStart).Nanoseconds()
+		qIOAfter, qOKAfter := readCgroupIOStat(ioPath)
+		qr.IO = computeIODelta(qIOBefore, qOKBefore, qIOAfter, qOKAfter, qTotalElapsed)
+		results = append(results, qr)
+		fmt.Fprintf(os.Stderr, "[%s] %s cold=%.2fms p50=%.2fms p99=%.2fms rows=%d err=%q\n",
+			engine, qr.Name, float64(qr.ColdNS)/1e6, float64(qr.P50NS)/1e6, float64(qr.P99NS)/1e6, qr.RowCount, qr.Error)
+	}
+	return results
+}
+
 func runVibeDB(ctx context.Context, dbPath, dataDir string, rows int64, batchSize, reps int, ioPath string) (benchReport, error) {
 	rep := benchReport{
 		Engine:      "vibedb",
@@ -437,63 +509,15 @@ func runVibeDB(ctx context.Context, dbPath, dataDir string, rows int64, batchSiz
 		return out, rs.Err()
 	}
 
-	for _, spec := range buildQueries(rows) {
-		qr := queryReport{Name: spec.Name, SQL: spec.VibeSQL}
-		qIOBefore, qOKBefore := readCgroupIOStat(ioPath)
-		qTotalStart := time.Now()
-
-		if spec.IsMutation {
-			t0 := time.Now()
-			_, err := db.ExecContext(ctx, spec.VibeSQL)
-			elapsed := time.Since(t0).Nanoseconds()
-			if err != nil {
-				qr.Error = err.Error()
-			} else {
-				qr.ColdNS = elapsed
-				qr.WarmNS = []int64{elapsed}
-				qr.P50NS = elapsed
-				qr.P99NS = elapsed
-				if spec.VerifySQL != "" {
-					if vrows, verr := execSelect(spec.VerifySQL); verr != nil {
-						qr.Error = fmt.Sprintf("verify: %v", verr)
-					} else {
-						qr.RowCount = len(vrows)
-						qr.SampleRows = vrows
-					}
-				}
-			}
-		} else {
-			// Cold run
-			t0 := time.Now()
-			coldRows, err := execSelect(spec.VibeSQL)
-			qr.ColdNS = time.Since(t0).Nanoseconds()
-			if err != nil {
-				qr.Error = err.Error()
-			} else {
-				qr.RowCount = len(coldRows)
-				qr.SampleRows = coldRows
-				qr.WarmNS = make([]int64, 0, reps)
-				for i := 0; i < reps; i++ {
-					ts := time.Now()
-					_, werr := execSelect(spec.VibeSQL)
-					dur := time.Since(ts).Nanoseconds()
-					if werr != nil {
-						qr.Error = werr.Error()
-						break
-					}
-					qr.WarmNS = append(qr.WarmNS, dur)
-				}
-				qr.P50NS = percentileNS(qr.WarmNS, 0.50)
-				qr.P99NS = percentileNS(qr.WarmNS, 0.99)
-			}
-		}
-		qTotalElapsed := time.Since(qTotalStart).Nanoseconds()
-		qIOAfter, qOKAfter := readCgroupIOStat(ioPath)
-		qr.IO = computeIODelta(qIOBefore, qOKBefore, qIOAfter, qOKAfter, qTotalElapsed)
-		rep.Queries = append(rep.Queries, qr)
-		fmt.Fprintf(os.Stderr, "[vibedb] %s cold=%.2fms p50=%.2fms p99=%.2fms rows=%d err=%q\n",
-			qr.Name, float64(qr.ColdNS)/1e6, float64(qr.P50NS)/1e6, float64(qr.P99NS)/1e6, qr.RowCount, qr.Error)
-	}
+	rep.Queries = runQueries(
+		"vibedb",
+		buildQueries(rows),
+		func(spec querySpec) string { return spec.VibeSQL },
+		reps,
+		ioPath,
+		execSelect,
+		func(q string) error { _, err := db.ExecContext(ctx, q); return err },
+	)
 	rep.Status = "complete"
 	return rep, nil
 }
@@ -598,6 +622,7 @@ func runClickHouse(ctx context.Context, endpoint, dataDir string, rows int64, ba
 		errCh <- writeErr
 	}()
 	_, insertErr := ch.exec(ctx, "INSERT INTO orders FORMAT TabSeparated", pr)
+	_ = pr.CloseWithError(insertErr)
 	pipeErr := <-errCh
 	if insertErr != nil {
 		rep.Error = fmt.Sprintf("bulk insert: %v", insertErr)
@@ -625,7 +650,9 @@ func runClickHouse(ctx context.Context, endpoint, dataDir string, rows int64, ba
 
 	diskAfterLoad := chTableBytes()
 	settleStart := time.Now()
-	_, _ = ch.exec(ctx, "OPTIMIZE TABLE orders FINAL", nil)
+	if _, optErr := ch.exec(ctx, "OPTIMIZE TABLE orders FINAL", nil); optErr != nil {
+		fmt.Fprintf(os.Stderr, "[clickhouse] OPTIMIZE TABLE orders FINAL: %v\n", optErr)
+	}
 	settleElapsed := time.Since(settleStart).Nanoseconds()
 	diskAfterSettle := chTableBytes()
 
@@ -643,62 +670,15 @@ func runClickHouse(ctx context.Context, endpoint, dataDir string, rows int64, ba
 		IO:                     computeIODelta(ioBefore, okBefore, ioAfter, okAfter, loadElapsed),
 	}
 
-	for _, spec := range buildQueries(rows) {
-		qr := queryReport{Name: spec.Name, SQL: spec.CHSQL}
-		qIOBefore, qOKBefore := readCgroupIOStat(ioPath)
-		qTotalStart := time.Now()
-
-		if spec.IsMutation {
-			t0 := time.Now()
-			_, err := ch.exec(ctx, spec.CHSQL, nil)
-			elapsed := time.Since(t0).Nanoseconds()
-			if err != nil {
-				qr.Error = err.Error()
-			} else {
-				qr.ColdNS = elapsed
-				qr.WarmNS = []int64{elapsed}
-				qr.P50NS = elapsed
-				qr.P99NS = elapsed
-				if spec.VerifySQL != "" {
-					if vrows, verr := ch.selectTSV(ctx, spec.VerifySQL); verr != nil {
-						qr.Error = fmt.Sprintf("verify: %v", verr)
-					} else {
-						qr.RowCount = len(vrows)
-						qr.SampleRows = vrows
-					}
-				}
-			}
-		} else {
-			t0 := time.Now()
-			coldRows, err := ch.selectTSV(ctx, spec.CHSQL)
-			qr.ColdNS = time.Since(t0).Nanoseconds()
-			if err != nil {
-				qr.Error = err.Error()
-			} else {
-				qr.RowCount = len(coldRows)
-				qr.SampleRows = coldRows
-				qr.WarmNS = make([]int64, 0, reps)
-				for i := 0; i < reps; i++ {
-					ts := time.Now()
-					_, werr := ch.selectTSV(ctx, spec.CHSQL)
-					dur := time.Since(ts).Nanoseconds()
-					if werr != nil {
-						qr.Error = werr.Error()
-						break
-					}
-					qr.WarmNS = append(qr.WarmNS, dur)
-				}
-				qr.P50NS = percentileNS(qr.WarmNS, 0.50)
-				qr.P99NS = percentileNS(qr.WarmNS, 0.99)
-			}
-		}
-		qTotalElapsed := time.Since(qTotalStart).Nanoseconds()
-		qIOAfter, qOKAfter := readCgroupIOStat(ioPath)
-		qr.IO = computeIODelta(qIOBefore, qOKBefore, qIOAfter, qOKAfter, qTotalElapsed)
-		rep.Queries = append(rep.Queries, qr)
-		fmt.Fprintf(os.Stderr, "[clickhouse] %s cold=%.2fms p50=%.2fms p99=%.2fms rows=%d err=%q\n",
-			qr.Name, float64(qr.ColdNS)/1e6, float64(qr.P50NS)/1e6, float64(qr.P99NS)/1e6, qr.RowCount, qr.Error)
-	}
+	rep.Queries = runQueries(
+		"clickhouse",
+		buildQueries(rows),
+		func(spec querySpec) string { return spec.CHSQL },
+		reps,
+		ioPath,
+		func(q string) ([][]string, error) { return ch.selectTSV(ctx, q) },
+		func(q string) error { _, err := ch.exec(ctx, q, nil); return err },
+	)
 	rep.Status = "complete"
 	return rep, nil
 }

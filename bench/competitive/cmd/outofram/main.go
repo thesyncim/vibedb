@@ -33,7 +33,7 @@ func main() {
 	}
 }
 
-func run(args []string, out io.Writer) error {
+func run(args []string, out io.Writer) (retErr error) {
 	cfg, err := parseFlags(args)
 	if err != nil {
 		return err
@@ -97,7 +97,7 @@ func run(args []string, out io.Writer) error {
 		MaxDocumentBytes: shape.MaxDocumentBytes(), CacheBytes: competitive.DefaultCacheBytes,
 	}
 
-	writeBefore, writeKnown, err := hostmetrics.LinuxPhysicalWriteBytes()
+	writeCounter, err := hostmetrics.StartPhysicalWriteCounter(false)
 	if err != nil {
 		return err
 	}
@@ -172,7 +172,11 @@ func run(args []string, out io.Writer) error {
 		err = flush()
 	}
 	if engine != nil {
-		defer engine.Close()
+		defer func() {
+			if closeErr := engine.Close(); closeErr != nil && retErr == nil {
+				retErr = closeErr
+			}
+		}()
 	}
 	if err != nil {
 		return err
@@ -203,34 +207,19 @@ func run(args []string, out io.Writer) error {
 	if rss > maxRSS {
 		return fmt.Errorf("peak RSS %d exceeds hard bound %d", rss, maxRSS)
 	}
-	writeAfter, afterKnown, err := hostmetrics.LinuxPhysicalWriteBytes()
+	physicalWrites, writeKnown, err := writeCounter.Finish(false, false, maxWrites)
 	if err != nil {
 		return err
-	}
-	writeKnown = writeKnown && afterKnown
-	physicalWrites := int64(0)
-	if writeKnown {
-		physicalWrites = writeAfter - writeBefore
-		if physicalWrites < 0 {
-			return errors.New("physical write counter regressed")
-		}
-		if physicalWrites > maxWrites {
-			return fmt.Errorf("physical writes %d exceed hard bound %d", physicalWrites, maxWrites)
-		}
 	}
 	footprint, err := competitive.MeasureDiskFootprint(dir)
 	if err != nil {
 		return err
 	}
-	writeSource := "unavailable"
-	if writeKnown {
-		writeSource = "linux-proc-self-io-write_bytes"
-	}
 	fmt.Fprintln(out, "engine\tgoos\tdurability\texact-indexes\tcardinality\tdocument-shape\tdocs\tcheckpoint-documents\tcache-bytes\tstorage-profile\tlogical-bytes\tphysical-memory-bytes\tloader-peak-bytes\tmax-loader-bytes\tpeak-rss-bytes\tmax-rss-bytes\tphysical-write-known\tphysical-write-source\tphysical-write-bytes\tmax-physical-write-bytes\tapparent-bytes\tallocated-bytes\tload-and-scan-seconds")
 	fmt.Fprintf(out, "%s\t%s\t%s\t%d\t%s\t%s\t%d\t%d\t%d\tintrinsic\t%d\t%d\t%d\t%d\t%d\t%d\t%t\t%s\t%d\t%d\t%d\t%d\t%.6f\n",
 		cfg.engineName, runtime.GOOS, durability, cfg.exactIndexes, card, shape, cfg.corpus,
 		cfg.checkpointDocuments, competitive.DefaultCacheBytes, logicalBytes,
-		physicalMemory, peakLoaderBytes, cfg.maxLoaderBytes, rss, maxRSS, writeKnown, writeSource,
+		physicalMemory, peakLoaderBytes, cfg.maxLoaderBytes, rss, maxRSS, writeKnown, hostmetrics.PhysicalWriteSource(writeKnown),
 		physicalWrites, maxWrites, footprint.ApparentBytes, footprint.AllocatedBytes,
 		time.Since(started).Seconds())
 	return nil

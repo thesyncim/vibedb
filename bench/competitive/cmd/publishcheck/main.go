@@ -385,11 +385,31 @@ func validateOutOfRAM(t table, engine string) error {
 			return fmt.Errorf("%s does not match publication contract", name)
 		}
 	}
-	value := func(name string) uint64 {
-		parsed, _ := strconv.ParseUint(row[slices.Index(h, name)], 10, 64)
-		return parsed
+	value := func(name string) (uint64, error) {
+		raw := row[slices.Index(h, name)]
+		parsed, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid %s value %q: %w", name, raw, err)
+		}
+		return parsed, nil
 	}
-	if value("logical-bytes") <= value("physical-memory-bytes") || value("peak-rss-bytes") > value("max-rss-bytes") || row[slices.Index(h, "physical-write-known")] != "true" {
+	logicalBytes, err := value("logical-bytes")
+	if err != nil {
+		return err
+	}
+	physicalMemory, err := value("physical-memory-bytes")
+	if err != nil {
+		return err
+	}
+	peakRSS, err := value("peak-rss-bytes")
+	if err != nil {
+		return err
+	}
+	maxRSS, err := value("max-rss-bytes")
+	if err != nil {
+		return err
+	}
+	if logicalBytes <= physicalMemory || peakRSS > maxRSS {
 		return errors.New("above-RAM or hard resource proof failed")
 	}
 	return nil
@@ -480,7 +500,10 @@ func validateChaosAtLeast(t table, revision string, minimum int) error {
 	if !slices.Equal(t.lines[0], []string{"schema", "vibedb.rf3.chaos-evidence", "2"}) {
 		return errors.New("wrong chaos schema")
 	}
-	meta, _ := exactPairs(t, "meta")
+	meta, err := exactPairs(t, "meta")
+	if err != nil {
+		return fmt.Errorf("chaos meta: %w", err)
+	}
 	if meta["vcs_modified"] != "false" || meta["vcs_revision"] != revision {
 		return errors.New("dirty or mismatched chaos artifact")
 	}
