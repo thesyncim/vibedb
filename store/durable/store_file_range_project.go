@@ -224,7 +224,9 @@ func (c *Table) projectRangeLeaf(
 		if !storeio.ProjectRow(overlay.recordValue(index), keys, s.fields, true) || !visit.VisitFields(s.fields) {
 			return limit, false, false
 		}
-		limit--
+		if limit > 0 {
+			limit--
+		}
 	}
 	if limit >= 0 {
 		rows = min(rows, next+limit)

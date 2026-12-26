@@ -1558,13 +1558,21 @@ func (s *Snapshot) rangePrimaryOverlayMaskedLeaf(
 	// nil.
 	waiting := func(key []byte) error {
 		for len(records) != 0 {
-			record := &overlay.records[records[0]]
-			keyEnd := record.keyOffset + uint32(record.keyLen)
-			valueEnd := record.valueOff + record.valueLen
-			if record.valueLen == 0 || keyEnd > uint32(len(overlay.arena)) ||
-				valueEnd > uint32(len(overlay.arena)) {
+			index := records[0]
+			if int(index) >= len(overlay.records) {
 				return storeio.ErrCommonPrimaryLeafCorrupt
 			}
+			record := &overlay.records[index]
+			keyEnd64 := uint64(record.keyOffset) + uint64(record.keyLen)
+			valueEnd64 := uint64(record.valueOff) + uint64(record.valueLen)
+			if record.keyLen == 0 || record.valueLen == 0 ||
+				keyEnd64 > uint64(len(overlay.arena)) ||
+				record.valueOff != uint32(keyEnd64) ||
+				valueEnd64 > uint64(len(overlay.arena)) {
+				return storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			keyEnd := uint32(keyEnd64)
+			valueEnd := uint32(valueEnd64)
 			rowKey := overlay.arena[record.keyOffset:keyEnd:keyEnd]
 			if key != nil && bytes.Compare(rowKey, key) >= 0 {
 				return nil
