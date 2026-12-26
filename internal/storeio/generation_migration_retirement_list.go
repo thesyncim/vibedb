@@ -369,35 +369,26 @@ func AppendGenerationMigrationListExtents(
 	dst []FreeExtent, file *os.File, manifest GenerationMigrationManifest, scratch []byte,
 ) ([]FreeExtent, error) {
 	start := manifest.RetirementList.Start
-	if file == nil || start == 0 ||
-		manifest.StagingChainTail != (PageRef{}) && len(scratch) < int(manifest.StagingChainTail.Length) {
+	if start == 0 {
 		return dst, fmt.Errorf("%w: migration list extents", ErrInvalidWrite)
 	}
-	for chain := manifest.StagingChainTail; chain != (PageRef{}) && chain.Offset >= start; {
-		page := scratch[:chain.Length]
-		if _, err := file.ReadAt(page, int64(chain.Offset)); err != nil {
-			return dst, err
-		}
-		view, err := OpenGenerationMigrationStagingChainPage(
-			page, chain, manifest.StoreID, manifest.MigrationID, manifest.TargetGeneration,
-		)
-		if err != nil {
-			return dst, err
-		}
-		it := view.Iterator()
-		for {
-			extent, ok := it.Next()
-			if !ok {
-				break
+	err := walkGenerationMigrationStagingChain(
+		file, manifest, scratch, "migration list extents", start,
+		func(_ PageRef, view GenerationMigrationStagingChainPageView) error {
+			it := view.Iterator()
+			for {
+				extent, ok := it.Next()
+				if !ok {
+					return nil
+				}
+				if extent.Offset < start {
+					return ErrGenerationMigrationManifestCorrupt
+				}
+				dst = append(dst, FreeExtent{Offset: extent.Offset, Length: extent.Length})
 			}
-			if extent.Offset < start {
-				return dst, ErrGenerationMigrationManifestCorrupt
-			}
-			dst = append(dst, FreeExtent{Offset: extent.Offset, Length: extent.Length})
-		}
-		chain = view.Previous()
-	}
-	return dst, nil
+		},
+	)
+	return dst, err
 }
 
 // AppendGenerationMigrationChainLinks appends the chain link page of every
@@ -405,22 +396,12 @@ func AppendGenerationMigrationListExtents(
 func AppendGenerationMigrationChainLinks(
 	dst []FreeExtent, file *os.File, manifest GenerationMigrationManifest, scratch []byte,
 ) ([]FreeExtent, error) {
-	if file == nil || manifest.StagingChainTail != (PageRef{}) && len(scratch) < int(manifest.StagingChainTail.Length) {
-		return dst, fmt.Errorf("%w: migration chain links", ErrInvalidWrite)
-	}
-	for chain := manifest.StagingChainTail; chain != (PageRef{}); {
-		page := scratch[:chain.Length]
-		if _, err := file.ReadAt(page, int64(chain.Offset)); err != nil {
-			return dst, err
-		}
-		view, err := OpenGenerationMigrationStagingChainPage(
-			page, chain, manifest.StoreID, manifest.MigrationID, manifest.TargetGeneration,
-		)
-		if err != nil {
-			return dst, err
-		}
-		dst = append(dst, FreeExtent{Offset: chain.Offset, Length: uint64(chain.Length)})
-		chain = view.Previous()
-	}
-	return dst, nil
+	err := walkGenerationMigrationStagingChain(
+		file, manifest, scratch, "migration chain links", 0,
+		func(chain PageRef, _ GenerationMigrationStagingChainPageView) error {
+			dst = append(dst, FreeExtent{Offset: chain.Offset, Length: uint64(chain.Length)})
+			return nil
+		},
+	)
+	return dst, err
 }

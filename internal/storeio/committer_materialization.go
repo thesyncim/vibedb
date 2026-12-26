@@ -514,12 +514,9 @@ func validateMaterializationDataWrites(
 				return writeErr
 			}
 			if !write.frameNative() {
-				word, bit := int(write.Buffer)>>6, uint(write.Buffer)&63
-				mask := uint64(1) << bit
-				if seen[word]&mask != 0 {
-					return ErrDuplicateBuffer
+				if err := checkDuplicateBuffer(seen, write); err != nil {
+					return err
 				}
-				seen[word] |= mask
 			}
 			if rank != 0 && write.Offset < previousEnd {
 				return ErrOverlappingWrite

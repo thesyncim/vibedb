@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"errors"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -48,5 +49,50 @@ func TestCommitterWaitDoesNotHoldLockWhileFailureDrains(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("waiter never observed the drained failure")
+	}
+}
+
+type failingBufferDevice struct {
+	err    error
+	closed bool
+}
+
+func (*failingBufferDevice) Backend() Backend             { return BackendPortable }
+func (d *failingBufferDevice) Buffer(int) ([]byte, error) { return nil, d.err }
+func (*failingBufferDevice) Commit([]Write, Write) error  { return nil }
+func (d *failingBufferDevice) Close() error               { d.closed = true; return nil }
+
+func TestCommitterBufferInitFailureClosesDeviceAndNotifiesDrained(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "committer-buf-fail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	want := errors.New("buffer map failed")
+	dev := &failingBufferDevice{err: want}
+	c := &Committer{
+		deviceOptions:   DeviceOptions{Backend: BackendPortable},
+		bufferCount:     2,
+		done:            make(chan struct{}),
+		failed:          make(chan struct{}),
+		failureNotified: make(chan struct{}),
+	}
+	c.wait = sync.NewCond(&c.waitMu)
+	initCh := make(chan committerInit, 1)
+	c.run(file, initCh, func(*os.File, DeviceOptions) (Device, error) {
+		return dev, nil
+	})
+	res := <-initCh
+	if !errors.Is(res.err, want) {
+		t.Fatalf("init err = %v, want %v", res.err, want)
+	}
+	if !dev.closed {
+		t.Fatal("expected device to be closed on Buffer init failure")
+	}
+	select {
+	case <-c.failureNotified:
+	default:
+		t.Fatal("expected failureNotified to be closed on Buffer init failure")
 	}
 }

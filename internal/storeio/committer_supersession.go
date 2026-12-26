@@ -295,16 +295,5 @@ func (c *Committer) mergeManualBatchLocked(
 // frames and the root buffer now belong to the merged descriptor.
 func (c *Committer) recycleMergedBatchLocked(batch *Batch) {
 	clear(batch.pages)
-	batch.pages = batch.pages[:0]
-	batch.bufferIndexes = batch.bufferIndexes[:0]
-	batch.root = Write{}
-	batch.rootGeneration = 0
-	batch.rootFileEnd = 0
-	batch.dataBufferCount = 0
-	batch.publicationDescriptor = nil
-	batch.expectedPreviousGeneration = 0
-	batch.conditionalPublication = false
-	batch.generation = 0
-	batch.state.Store(batchFree)
-	c.freeBatches.push(batch.index)
+	c.recycleBatchCoreLocked(batch)
 }

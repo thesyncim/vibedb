@@ -3,6 +3,7 @@ package storeio
 import (
 	"encoding/binary"
 	"fmt"
+	"os"
 )
 
 const (
@@ -204,4 +205,39 @@ func (it *GenerationMigrationStagingExtentIterator) Next() (GenerationMigrationS
 	it.at += generationMigrationStagingExtentBytes
 	it.remaining--
 	return extent, true
+}
+
+// walkGenerationMigrationStagingChain reads and authenticates each staging
+// chain link backwards from manifest.StagingChainTail while chain.Offset >=
+// minOffset. Every link's length is checked against len(scratch) so a corrupt
+// Previous reference fails closed instead of panicking on slice bounds.
+func walkGenerationMigrationStagingChain(
+	file *os.File, manifest GenerationMigrationManifest,
+	scratch []byte, op string, minOffset uint64,
+	visit func(PageRef, GenerationMigrationStagingChainPageView) error,
+) error {
+	if file == nil ||
+		manifest.StagingChainTail != (PageRef{}) && len(scratch) < int(manifest.StagingChainTail.Length) {
+		return fmt.Errorf("%w: %s", ErrInvalidWrite, op)
+	}
+	for chain := manifest.StagingChainTail; chain != (PageRef{}) && chain.Offset >= minOffset; {
+		if chain.Length == 0 || uint64(chain.Length) > uint64(len(scratch)) {
+			return ErrGenerationMigrationManifestCorrupt
+		}
+		page := scratch[:chain.Length]
+		if _, err := file.ReadAt(page, int64(chain.Offset)); err != nil {
+			return err
+		}
+		view, err := OpenGenerationMigrationStagingChainPage(
+			page, chain, manifest.StoreID, manifest.MigrationID, manifest.TargetGeneration,
+		)
+		if err != nil {
+			return err
+		}
+		if err := visit(chain, view); err != nil {
+			return err
+		}
+		chain = view.Previous()
+	}
+	return nil
 }

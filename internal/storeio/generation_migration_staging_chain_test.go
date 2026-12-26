@@ -2,6 +2,7 @@ package storeio
 
 import (
 	"errors"
+	"os"
 	"testing"
 )
 
@@ -52,5 +53,45 @@ func TestGenerationMigrationStagingChainRejectsNoncanonicalExtents(t *testing.T)
 		PageRef{}, 2, 8192, 8192, bad,
 	); !errors.Is(err, ErrInvalidWrite) {
 		t.Fatalf("reordered extent error = %v", err)
+	}
+}
+
+func TestWalkGenerationMigrationStagingChainRejectsOversizedPreviousLink(t *testing.T) {
+	const pageSize = uint32(4096)
+	file, err := os.CreateTemp(t.TempDir(), "staging-chain-oversized-prev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	migrationID := [16]byte{7}
+	prev := PageRef{
+		Offset: 32 << 10, LogicalID: 1, Generation: 4,
+		Length: pageSize * 2, Kind: PageMigrationStagingChain,
+	}
+	tail := PageRef{
+		Offset: 64 << 10, LogicalID: 2, Generation: 4,
+		Length: pageSize, Kind: PageMigrationStagingChain,
+	}
+	extents := []GenerationMigrationStagingExtent{
+		{Offset: tail.Offset, Length: 64 << 10, FirstLogicalID: 2, LogicalIDCount: 16},
+	}
+	page, err := EncodeGenerationMigrationStagingChainPage(
+		make([]byte, pageSize), testStoreID, migrationID, tail.Generation, tail.LogicalID, 2,
+		prev, 2, 128<<10, 2*uint64(pageSize), extents,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt(page, int64(tail.Offset)); err != nil {
+		t.Fatal(err)
+	}
+	manifest := GenerationMigrationManifest{
+		StoreID: testStoreID, MigrationID: migrationID,
+		TargetGeneration: tail.Generation, StagingChainTail: tail,
+	}
+	scratch := make([]byte, pageSize)
+	if _, err := AppendGenerationMigrationChainLinks(nil, file, manifest, scratch); !errors.Is(err, ErrGenerationMigrationManifestCorrupt) {
+		t.Fatalf("chain links error = %v, want ErrGenerationMigrationManifestCorrupt", err)
 	}
 }

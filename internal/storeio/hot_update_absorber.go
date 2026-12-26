@@ -19,7 +19,6 @@ const (
 	vhaEntryLen   = 32
 	vhaTrailerLen = 4
 
-	slotEmpty    uint8 = 0
 	slotOccupied uint8 = 1
 
 	defaultHotThreshold uint8  = 2

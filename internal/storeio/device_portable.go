@@ -61,12 +61,8 @@ func openPortableDevice(file *os.File, options DeviceOptions) (*portableDevice, 
 func (*portableDevice) Backend() Backend { return BackendPortable }
 
 func (d *portableDevice) bindFrameArena(arena []byte, frameSize int) error {
-	if d.closed || len(arena) == 0 || frameSize <= 0 ||
-		len(arena)%frameSize != 0 {
-		return ErrInvalidWrite
-	}
-	if len(d.frameArena) != 0 && &d.frameArena[0] != &arena[0] {
-		return ErrInvalidWrite
+	if err := validateFrameArena(d.closed, d.frameArena, arena, frameSize); err != nil {
+		return err
 	}
 	d.frameArena = arena
 	d.frameSize = frameSize
@@ -137,19 +133,8 @@ func (d *portableDevice) CommitMaterialized(
 	root Write,
 	mode materializationCommitMode,
 ) (materializationCommitResult, error) {
-	if d.closed {
-		return materializationCommitResult{}, ErrClosed
-	}
-	if mode != materializationPatchOnly && mode != materializationHybrid {
-		return materializationCommitResult{}, ErrInvalidWrite
-	}
-	if _, err := validateWrite(
-		d.buffers, d.bufferSize, journal,
-	); err != nil {
-		return materializationCommitResult{}, err
-	}
-	if err := validateCommit(
-		d.buffers, d.bufferSize, d.seen, targets, root,
+	if err := validateMaterializationCommit(
+		d.closed, d.buffers, d.bufferSize, d.seen, journal, targets, root, mode,
 	); err != nil {
 		return materializationCommitResult{}, err
 	}
