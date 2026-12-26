@@ -1,12 +1,14 @@
 package driver
 
 import (
+	"bytes"
 	"math"
 	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // TransitionAggregates owns state for one invocation. Aggregates use one
@@ -200,9 +202,9 @@ func (v *transitionValue) add(op string, cell query.Cell) error {
 	}
 	if !v.decimal {
 		n, ok := cell.Int64()
-		if !ok && len(cell.Payload()) > 0 && !strings.ContainsAny(string(cell.Payload()), ".eE") {
+		if payload := cell.Payload(); !ok && len(payload) > 0 && bytes.IndexAny(payload, ".eE") < 0 {
 			var err error
-			n, err = strconv.ParseInt(string(cell.Payload()), 10, 64)
+			n, err = strconv.ParseInt(byteview.String(payload), 10, 64)
 			if err != nil {
 				return errAggregateOverflow
 			}
@@ -316,6 +318,10 @@ func emitAggregateRow(p *triggerProgram, emit triggerEmitter, args []any, values
 
 func compileAggregate(check *compiledCheckConstraint, a *triggerProgram) {
 	fn := a.fn
+	if len(fn.Aggregates) == 0 {
+		check.runner.compileErr = errTriggerShape
+		return
+	}
 	fn.InsertSQL += " VALUES (?" + strings.Repeat(",?", len(fn.Aggregates)-1) + ")"
 	a.insert, check.runner.compileErr = ast.ParseStatement(fn.InsertSQL)
 	if check.runner.compileErr == nil && len(fn.Columns) > 0 {

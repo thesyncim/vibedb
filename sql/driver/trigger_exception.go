@@ -78,6 +78,9 @@ func (p *localTriggerPlan) EndTriggerException(failed bool) error {
 		tx = c.tx
 	} else {
 		m := p.exception
+		if m == nil || len(m.offsets) == 0 {
+			return errTriggerShape
+		}
 		i := len(m.offsets) - 1
 		start := m.offsets[i]
 		m.offsets = m.offsets[:i]

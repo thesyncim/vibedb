@@ -97,6 +97,29 @@ func (plan *insertSelectPlan) appendRow(dst []byte, cursor *query.Cursor, maxByt
 	return append(dst, '}')
 }
 
+// insertSelectRowDocument builds or extracts the candidate JSON document for
+// the current source row into rowDocBuf when column fields are mapped.
+func (plan *insertSelectPlan) rowDocument(
+	insert *sqlast.InsertStmt,
+	cursor *query.Cursor,
+	rowDocBuf []byte,
+	row int,
+	maxBytes int,
+) (document, nextBuf []byte, err error) {
+	if len(plan.fields) > 0 {
+		nextBuf = plan.appendRow(rowDocBuf[:0], cursor, maxBytes)
+		return nextBuf, nextBuf, nil
+	}
+	cell := cursor.Cell(0)
+	if cell.Kind() != query.TypeJSON {
+		return nil, rowDocBuf, &query.InsertSelectShapeError{
+			Pos: insertSelectOutputPosition(insert), Columns: 1,
+			Type: cell.Kind(), Row: row,
+		}
+	}
+	return cell.Payload(), rowDocBuf, nil
+}
+
 const insertSelectIntermediateResource = "INSERT SELECT source, atomic staging, and RETURNING"
 
 type insertSelectIntermediateBudget struct {
@@ -301,6 +324,12 @@ func (c *conn) insertSelectLocked(
 	} else {
 		clear(c.insertSeen)
 	}
+	c.pointDocs.Reset()
+	scratch := c.pointRaw[:0]
+	var rowDocBuf []byte
+	stagedBytes := 0
+	cancellable := ctx.Done() != nil
+	row := 0
 	defer func() {
 		if cap(seeds) > maxRetainedInsertSeeds {
 			c.insertSeeds = nil
@@ -314,17 +343,11 @@ func (c *conn) insertSelectLocked(
 			clear(c.insertSeen)
 		}
 		c.resetInsertKeyRaw()
+		c.pointRaw = scratch
 	}()
-	c.pointDocs.Reset()
-	scratch := c.pointRaw[:0]
-	var rowDocBuf []byte
-	stagedBytes := 0
-	cancellable := ctx.Done() != nil
-	row := 0
 	for {
 		next, nextErr := cursor.NextWithCancel(c.exec.Options.Cancel)
 		if nextErr != nil {
-			c.pointRaw = scratch
 			return nil, nextErr
 		}
 		if !next {
@@ -332,41 +355,27 @@ func (c *conn) insertSelectLocked(
 		}
 		if cancellable {
 			if err := contextCheckpoint(ctx); err != nil {
-				c.pointRaw = scratch
 				return nil, err
 			}
 		}
 		var document []byte
-		if len(source.fields) > 0 {
-			rowDocBuf = source.appendRow(rowDocBuf[:0], &cursor, limits.MaxDocumentBytes)
-			document = rowDocBuf
-		} else {
-			cell := cursor.Cell(0)
-			if cell.Kind() != query.TypeJSON {
-				c.pointRaw = scratch
-				return nil, &query.InsertSelectShapeError{
-					Pos: insertSelectOutputPosition(tree), Columns: 1,
-					Type: cell.Kind(), Row: row,
-				}
-			}
-			document = cell.Payload()
+		document, rowDocBuf, err = source.rowDocument(tree, &cursor, rowDocBuf, row, limits.MaxDocumentBytes)
+		if err != nil {
+			return nil, err
 		}
 		document, err = applyColumnDefaultsAndIdentity(
 			document, t.meta, limits.MaxDocumentBytes, tree.Overriding, c.exprEnv(),
 		)
 		if err != nil {
-			c.pointRaw = scratch
 			return nil, err
 		}
 		if err := validateCheckConstraints(t.meta, document, c.sqlClock()); err != nil {
-			c.pointRaw = scratch
 			return nil, err
 		}
 		if err := validateDocumentWithIntermediateBudget(
 			t.schema, document, limits.MaxDocumentBytes, &c.insertTape,
 			&intermediate,
 		); err != nil {
-			c.pointRaw = scratch
 			return nil, err
 		}
 		var key string
@@ -374,11 +383,9 @@ func (c *conn) insertSelectLocked(
 			c.insertKeyRaw, document, t, limits.MaxKeyBytes, &intermediate,
 		)
 		if err != nil {
-			c.pointRaw = scratch
 			return nil, err
 		}
 		if _, duplicate := c.insertSeen[key]; duplicate {
-			c.pointRaw = scratch
 			return nil, fmt.Errorf(
 				"%w: %q appears twice in one SELECT source",
 				ErrDuplicatePrimaryKey, key,
@@ -386,7 +393,6 @@ func (c *conn) insertSelectLocked(
 		}
 		c.insertSeen[key] = struct{}{}
 		if len(seeds) >= limits.MaxBatchDocuments {
-			c.pointRaw = scratch
 			return nil, fmt.Errorf(
 				"vibedb: INSERT SELECT admits more than %d documents: %w",
 				limits.MaxBatchDocuments, durable.ErrBatchTooLarge,
@@ -394,7 +400,6 @@ func (c *conn) insertSelectLocked(
 		}
 		if len(key) > limits.MaxBatchBytes-stagedBytes ||
 			len(document) > limits.MaxBatchBytes-stagedBytes-len(key) {
-			c.pointRaw = scratch
 			return nil, fmt.Errorf(
 				"vibedb: INSERT SELECT exceeds the %d-byte durable batch limit: %w",
 				limits.MaxBatchBytes, durable.ErrBatchTooLarge,
@@ -404,12 +409,10 @@ func (c *conn) insertSelectLocked(
 			document, key, c.insertTape,
 			int64(unsafe.Sizeof(seedDocument{})),
 		)); err != nil {
-			c.pointRaw = scratch
 			return nil, err
 		}
 		ordinal, appendErr := c.pointDocs.Append(document)
 		if appendErr != nil {
-			c.pointRaw = scratch
 			return nil, appendErr
 		}
 		owned := c.pointDocs.DocAt(ordinal).Src
@@ -422,7 +425,6 @@ func (c *conn) insertSelectLocked(
 		stagedBytes += len(key) + len(document)
 		row++
 	}
-	c.pointRaw = scratch
 	if t.collection != nil {
 		if err := c.rejectExistingSeedsForTable(ctx, t, seeds); err != nil {
 			return nil, err
@@ -645,8 +647,11 @@ func (t *tx) stageInsertSelect(
 	} else {
 		clear(c.insertSeen)
 	}
-	defer clear(c.insertSeen)
 	scratch := c.pointRaw[:0]
+	defer func() {
+		clear(c.insertSeen)
+		c.pointRaw = scratch
+	}()
 	prospectiveDistinct := state.writes.count()
 	prospectiveBytes := state.stagedBytes
 	insert := statement.Tree().Insert
@@ -663,7 +668,6 @@ func (t *tx) stageInsertSelect(
 	for {
 		next, nextErr := cursor.NextWithCancel(c.exec.Options.Cancel)
 		if nextErr != nil {
-			c.pointRaw = scratch
 			return dst, nextErr
 		}
 		if !next {
@@ -671,42 +675,28 @@ func (t *tx) stageInsertSelect(
 		}
 		if cancellable {
 			if err := contextCheckpoint(ctx); err != nil {
-				c.pointRaw = scratch
 				return dst, err
 			}
 		}
 		var document []byte
-		if len(plan.fields) > 0 {
-			rowDocBuf = plan.appendRow(rowDocBuf[:0], &cursor, state.limits.MaxDocumentBytes)
-			document = rowDocBuf
-		} else {
-			cell := cursor.Cell(0)
-			if cell.Kind() != query.TypeJSON {
-				c.pointRaw = scratch
-				return dst, &query.InsertSelectShapeError{
-					Pos: insertSelectOutputPosition(insert), Columns: 1,
-					Type: cell.Kind(), Row: row,
-				}
-			}
-			document = cell.Payload()
+		document, rowDocBuf, err = plan.rowDocument(insert, &cursor, rowDocBuf, row, state.limits.MaxDocumentBytes)
+		if err != nil {
+			return dst, err
 		}
 		document, err = applyColumnDefaultsAndIdentity(
 			document, txTableMeta, state.limits.MaxDocumentBytes, insert.Overriding, c.exprEnv(),
 		)
 		if err != nil {
-			c.pointRaw = scratch
 			return dst, err
 		}
 		if actionMeta != nil {
 			document, err = rewriteTriggerRow(actionMeta, document, false, state.limits.MaxDocumentBytes)
 			if err != nil {
-				c.pointRaw = scratch
 				return dst, err
 			}
 		}
 		if txTableMeta != nil {
 			if err := validateAfterBeforeRow(txTableMeta, document, t.conn.sqlClock()); err != nil {
-				c.pointRaw = scratch
 				return dst, err
 			}
 		}
@@ -714,7 +704,6 @@ func (t *tx) stageInsertSelect(
 			state.schema, document, state.limits.MaxDocumentBytes,
 			&state.validationTape, &intermediate,
 		); err != nil {
-			c.pointRaw = scratch
 			return dst, err
 		}
 		var key string
@@ -730,11 +719,9 @@ func (t *tx) stageInsertSelect(
 			)
 		}
 		if err != nil {
-			c.pointRaw = scratch
 			return dst, err
 		}
 		if _, duplicate := c.insertSeen[key]; duplicate {
-			c.pointRaw = scratch
 			return dst, fmt.Errorf(
 				"%w: %q appears twice in one SELECT source",
 				ErrDuplicatePrimaryKey, key,
@@ -744,11 +731,9 @@ func (t *tx) stageInsertSelect(
 		var found bool
 		found, err = state.contains(key)
 		if err != nil {
-			c.pointRaw = scratch
 			return dst, err
 		}
 		if found {
-			c.pointRaw = scratch
 			return dst, fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, key)
 		}
 		nextDistinct := prospectiveDistinct
@@ -759,7 +744,6 @@ func (t *tx) stageInsertSelect(
 			nextDistinct++
 		}
 		if nextDistinct > state.limits.MaxBatchDocuments {
-			c.pointRaw = scratch
 			return dst, fmt.Errorf(
 				"%w: INSERT SELECT would bring table %q above %d transaction keys: %w",
 				ErrTransactionTooLarge, insert.Table,
@@ -768,7 +752,6 @@ func (t *tx) stageInsertSelect(
 		}
 		if len(key) > state.limits.MaxBatchBytes-nextBytes ||
 			len(document) > state.limits.MaxBatchBytes-nextBytes-len(key) {
-			c.pointRaw = scratch
 			return dst, fmt.Errorf(
 				"%w: INSERT SELECT exceeds the %d-byte transaction batch limit for table %q: %w",
 				ErrTransactionTooLarge, state.limits.MaxBatchBytes,
@@ -779,12 +762,10 @@ func (t *tx) stageInsertSelect(
 			document, key, state.validationTape,
 			int64(unsafe.Sizeof(stagedTxMutation{})),
 		)); err != nil {
-			c.pointRaw = scratch
 			return dst, err
 		}
 		ordinal, appendErr := c.pointDocs.Append(document)
 		if appendErr != nil {
-			c.pointRaw = scratch
 			return dst, appendErr
 		}
 		dst = append(dst, stagedTxMutation{
@@ -794,7 +775,6 @@ func (t *tx) stageInsertSelect(
 		prospectiveBytes = nextBytes + len(key) + len(document)
 		row++
 	}
-	c.pointRaw = scratch
 	if err := c.routeInsertStagedWithBinding(placement, dst); err != nil {
 		return dst, err
 	}
