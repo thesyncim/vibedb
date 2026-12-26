@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/parquet"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
@@ -79,7 +80,7 @@ type sotaVPKTable struct {
 	schema         storeio.VPK1Schema
 	schemaHash     uint64
 	hasSortedIntPK bool
-	colIndex       map[string]int
+	colIndex       bytemap.Table[uint32]
 	leaves         []*sotaVPKLeaf
 	sketches       []sotaColSketchCache
 	encScratch     storeio.VPK1EncodeScratch
@@ -114,8 +115,10 @@ type SOTASQLBridge struct {
 	dir       string
 	closed    bool
 	txCounter uint64
-	tables    map[string]*sotaVPKTable
-	views     map[string]*sotaIVMView
+	tableIdx  bytemap.Table[uint32]
+	tables    []*sotaVPKTable
+	viewIdx   bytemap.Table[uint32]
+	views     []*sotaIVMView
 	pqBatch   parquet.ParquetBatch
 	pqScratch parquet.ParquetScratch
 	pqBuf     []byte
@@ -129,10 +132,42 @@ func OpenSOTASQLBridge(dir string) (*SOTASQLBridge, error) {
 		}
 	}
 	return &SOTASQLBridge{
-		dir:    dir,
-		tables: make(map[string]*sotaVPKTable),
-		views:  make(map[string]*sotaIVMView),
+		dir: dir,
 	}, nil
+}
+
+func (b *SOTASQLBridge) tableLocked(name string) *sotaVPKTable {
+	idx, ok := b.tableIdx.GetString(name)
+	if !ok {
+		return nil
+	}
+	return b.tables[idx]
+}
+
+func (b *SOTASQLBridge) setTableLocked(name string, tbl *sotaVPKTable) {
+	if idx, ok := b.tableIdx.GetString(name); ok {
+		b.tables[idx] = tbl
+		return
+	}
+	b.tableIdx.PutString(name, uint32(len(b.tables)))
+	b.tables = append(b.tables, tbl)
+}
+
+func (b *SOTASQLBridge) viewLocked(name string) *sotaIVMView {
+	idx, ok := b.viewIdx.GetString(name)
+	if !ok {
+		return nil
+	}
+	return b.views[idx]
+}
+
+func (b *SOTASQLBridge) setViewLocked(name string, v *sotaIVMView) {
+	if idx, ok := b.viewIdx.GetString(name); ok {
+		b.views[idx] = v
+		return
+	}
+	b.viewIdx.PutString(name, uint32(len(b.views)))
+	b.views = append(b.views, v)
 }
 
 // Close releases references held by the bridge.
@@ -156,10 +191,15 @@ func (b *SOTASQLBridge) BeginMVCCSnapshot() uint64 {
 	return b.CurrentTxID()
 }
 
+func (t *sotaVPKTable) colIdx(name string) (int, bool) {
+	idx, ok := t.colIndex.GetString(name)
+	return int(idx), ok
+}
+
 // TableLeafCount returns the number of VPK1 leaves backing table name.
 func (b *SOTASQLBridge) TableLeafCount(name string) int {
 	b.mu.RLock()
-	tbl := b.tables[strings.ToLower(name)]
+	tbl := b.tableLocked(strings.ToLower(name))
 	if tbl == nil {
 		b.mu.RUnlock()
 		return 0
@@ -172,7 +212,7 @@ func (b *SOTASQLBridge) TableLeafCount(name string) int {
 // TableBaseRows returns the sum of base row counts across all VPK1 leaves in table name.
 func (b *SOTASQLBridge) TableBaseRows(name string) int {
 	b.mu.RLock()
-	tbl := b.tables[strings.ToLower(name)]
+	tbl := b.tableLocked(strings.ToLower(name))
 	if tbl == nil {
 		b.mu.RUnlock()
 		return 0
@@ -197,10 +237,10 @@ func (b *SOTASQLBridge) CreateVPKTable(name string, schema storeio.VPK1Schema, h
 	if b.closed {
 		return ErrSOTABridgeClosed
 	}
-	if _, exists := b.tables[key]; exists {
+	if b.tableIdx.HasString(key) {
 		return fmt.Errorf("sota-sql: table %q already exists", name)
 	}
-	b.tables[key] = newSOTAVPKTable(key, schema, hasSortedIntPK)
+	b.setTableLocked(key, newSOTAVPKTable(key, schema, hasSortedIntPK))
 	return nil
 }
 
@@ -208,10 +248,11 @@ func newSOTAVPKTable(key string, schema storeio.VPK1Schema, hasSortedIntPK bool)
 	colsCopy := make([]storeio.VPK1ColSchema, len(schema.Cols))
 	copy(colsCopy, schema.Cols)
 	s := storeio.VPK1Schema{Cols: colsCopy}
-	colIdx := make(map[string]int, len(colsCopy))
+	var colIdx bytemap.Table[uint32]
+	colIdx.Reserve(len(colsCopy))
 	sketches := make([]sotaColSketchCache, len(colsCopy))
 	for i, c := range colsCopy {
-		colIdx[strings.ToLower(c.Name)] = i
+		colIdx.PutString(strings.ToLower(c.Name), uint32(i))
 		sketches[i].dirty = true
 	}
 	return &sotaVPKTable{
@@ -234,7 +275,7 @@ func (b *SOTASQLBridge) AppendVPKLeaf(tableName string, cols []storeio.VPK1Colum
 	if b.closed {
 		return ErrSOTABridgeClosed
 	}
-	tbl := b.tables[key]
+	tbl := b.tableLocked(key)
 	if tbl == nil {
 		return ErrSOTABridgeTableNotFound
 	}
@@ -423,7 +464,7 @@ func (b *SOTASQLBridge) execSelect(stmt string) (*SOTASQLResult, error) {
 
 	// 2. DBSP IVM1 view
 	b.mu.RLock()
-	_, isView := b.views[target]
+	isView := b.viewIdx.HasString(target)
 	b.mu.RUnlock()
 	if isView {
 		res, ok := b.ReadIVMTopK(target)
@@ -449,7 +490,7 @@ func (b *SOTASQLBridge) execSelect(stmt string) (*SOTASQLResult, error) {
 
 	// 4. DML1 MVCC table scan / point lookup
 	b.mu.RLock()
-	tbl := b.tables[target]
+	tbl := b.tableLocked(target)
 	if tbl == nil {
 		b.mu.RUnlock()
 		return nil, ErrSOTABridgeTableNotFound
@@ -491,8 +532,7 @@ func resolveQualifiedCol(tbl *sotaVPKTable, raw string) (int, bool) {
 	if dot := strings.LastIndexByte(col, '.'); dot >= 0 {
 		col = col[dot+1:]
 	}
-	idx, ok := tbl.colIndex[strings.ToLower(col)]
-	return idx, ok
+	return tbl.colIdx(strings.ToLower(col))
 }
 
 // INSERT INTO <table> [(cols...)] VALUES (v1, v2, ...)

@@ -59,12 +59,12 @@ func (b *SOTASQLBridge) ApproxDistinctAndQuantile(
 
 	// Zero-alloc warm read fast path under RLock.
 	b.mu.RLock()
-	tbl := b.tables[tKey]
+	tbl := b.tableLocked(tKey)
 	if tbl == nil {
 		b.mu.RUnlock()
 		return 0, 0, false, false, ErrSOTABridgeTableNotFound
 	}
-	colIdx, exists := tbl.colIndex[cKey]
+	colIdx, exists := tbl.colIdx(cKey)
 	if !exists {
 		b.mu.RUnlock()
 		return 0, 0, false, false, ErrSOTABridgeColNotFound
@@ -85,7 +85,7 @@ func (b *SOTASQLBridge) ApproxDistinctAndQuantile(
 	// Cold / cache-miss path: decode & merge leaf HCS1 bundles under write lock.
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	tbl = b.tables[tKey]
+	tbl = b.tableLocked(tKey)
 	if tbl == nil {
 		return 0, 0, false, false, ErrSOTABridgeTableNotFound
 	}
@@ -114,11 +114,11 @@ func (b *SOTASQLBridge) MergeLeafSketches(tableName, colName string, q float64) 
 	cKey := strings.ToLower(strings.TrimSpace(colName))
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	tbl := b.tables[tKey]
+	tbl := b.tableLocked(tKey)
 	if tbl == nil {
 		return 0, 0, false, ErrSOTABridgeTableNotFound
 	}
-	colIdx, exists := tbl.colIndex[cKey]
+	colIdx, exists := tbl.colIdx(cKey)
 	if !exists {
 		return 0, 0, false, ErrSOTABridgeColNotFound
 	}

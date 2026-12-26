@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -148,9 +149,10 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 		return result, err
 	}
 	target := catalogFile(decoded)
-	sourceRelByTable := make(map[string]replication.RelationID, len(target.ReplicatedShardStore.Relations))
+	var sourceRelByTable bytemap.Table[replication.RelationID]
+	sourceRelByTable.Reserve(len(target.ReplicatedShardStore.Relations))
 	for _, rel := range target.ReplicatedShardStore.Relations {
-		sourceRelByTable[rel.Table] = replication.RelationID(rel.Relation)
+		sourceRelByTable.PutString(rel.Table, replication.RelationID(rel.Relation))
 	}
 	transform, noOp, err := lowerReplicatedSchemaDDLWithTransform(&target, statement)
 	defer transform.close()
@@ -232,7 +234,7 @@ func (a *ReplicatedApply) buildReplicatedSchemaDDLImage(
 			if ordinal == 0 {
 				sourceID, existed = 1, true
 			} else {
-				sourceID, existed = sourceRelByTable[relation.Table]
+				sourceID, existed = sourceRelByTable.GetString(relation.Table)
 			}
 			if existed {
 				var checkMeta *tableMeta

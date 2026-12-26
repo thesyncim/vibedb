@@ -127,7 +127,7 @@ func (b *SOTASQLBridge) execCopyToParquet(tableName, filePath, optStr string) (*
 	if b.closed {
 		return nil, ErrSOTABridgeClosed
 	}
-	tbl := b.tables[tableName]
+	tbl := b.tableLocked(tableName)
 	if tbl == nil {
 		return nil, ErrSOTABridgeTableNotFound
 	}
@@ -264,11 +264,11 @@ func (b *SOTASQLBridge) execCopyFromParquet(tableName, filePath string) (*SOTASQ
 	if err != nil {
 		return nil, err
 	}
-	tbl := b.tables[tableName]
+	tbl := b.tableLocked(tableName)
 	if tbl == nil {
 		sortedPK := len(vpkCols) > 0 && vpkCols[0].Kind == storeio.VPK1Int64 && isStrictlySortedInt64Batch(&b.pqBatch.Cols[0])
 		tbl = newSOTAVPKTable(tableName, storeio.VPK1Schema{Cols: vpkCols}, sortedPK)
-		b.tables[tableName] = tbl
+		b.setTableLocked(tableName, tbl)
 	}
 	inputs := make([]storeio.VPK1ColumnInput, len(tbl.schema.Cols))
 	for i, col := range tbl.schema.Cols {

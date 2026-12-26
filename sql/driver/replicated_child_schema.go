@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	vibesql "github.com/thesyncim/vibedb/sql"
@@ -118,7 +119,8 @@ func validateReplicatedChildSchemaDefinition(table string, primaryKeys []string,
 	}
 	created := make([]bool, len(globals))
 	indexes := make([]indexMeta, 0, len(statements))
-	names := make(map[string]struct{}, len(statements))
+	var names bytemap.Set
+	names.Reserve(len(statements))
 	for _, source := range statements {
 		var statement vibesql.Statement
 		if parser.ParseStatement(&statement, source) != nil {
@@ -145,7 +147,7 @@ func validateReplicatedChildSchemaDefinition(table string, primaryKeys []string,
 			if index.Unique || !index.HasName || index.IfNotExists || index.Table != table || len(indexes) == 4096 {
 				return fail()
 			}
-			if _, duplicate := names[index.Name]; duplicate {
+			if names.HasString(index.Name) {
 				return fail()
 			}
 			paths := make([]string, len(index.Paths))
@@ -162,7 +164,7 @@ func validateReplicatedChildSchemaDefinition(table string, primaryKeys []string,
 			if err != nil {
 				return fail()
 			}
-			names[name] = struct{}{}
+			names.AddString(name)
 			indexes = append(indexes, meta)
 		default:
 			return fail()

@@ -40,8 +40,8 @@ type ClusterTableConstraints struct {
 	hasSeqDefault bool        // explicit DEFAULT calling nextval(...)
 	identitySeqs  bytemap.Set // SERIAL/IDENTITY implicit sequence names
 	fks           []ClusterForeignKey
-	writeRefusal  error               // see WriteRefusal
-	autoPaths     map[string]struct{} // JSON pointers with DEFAULT or SERIAL/IDENTITY
+	writeRefusal  error       // see WriteRefusal
+	autoPaths     bytemap.Set // JSON pointers with DEFAULT or SERIAL/IDENTITY
 }
 
 // CompileClusterTableConstraints compiles all column DEFAULT, SERIAL/IDENTITY,
@@ -97,7 +97,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		}
 		fks = append(fks, fk)
 	}
-	var autoPaths map[string]struct{}
+	var autoPaths bytemap.Set
 	var identitySeqs bytemap.Set
 	hasGenerated := false
 	hasIdentity := false
@@ -105,10 +105,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 	hasJSONCols := false
 	hasTypedCols := false
 	markAuto := func(ptr string) {
-		if autoPaths == nil {
-			autoPaths = make(map[string]struct{}, 2)
-		}
-		autoPaths[ptr] = struct{}{}
+		autoPaths.AddString(ptr)
 	}
 	markIdentitySeq := func(seqName string) {
 		identitySeqs.Add(byteview.Bytes(seqName))
@@ -346,11 +343,10 @@ func (c *ClusterTableConstraints) HasIdentity() bool {
 // HasAutoValueFor reports whether the given RFC 6901 pointer (e.g. "/id") has
 // a DEFAULT, SERIAL, or IDENTITY value that can populate an omitted column.
 func (c *ClusterTableConstraints) HasAutoValueFor(pointer string) bool {
-	if c == nil || len(c.autoPaths) == 0 {
+	if c == nil || c.autoPaths.Len() == 0 {
 		return false
 	}
-	_, ok := c.autoPaths[pointer]
-	return ok
+	return c.autoPaths.HasString(pointer)
 }
 
 // ForeignKeys returns all declared FOREIGN KEY constraints.

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	vibesql "github.com/thesyncim/vibedb/sql"
 )
 
@@ -116,11 +117,20 @@ type declaredColumnRule struct {
 	sequence                                  bool
 }
 
-func columnRules(s *schemaMeta) map[string]declaredColumnRule {
-	out := make(map[string]declaredColumnRule)
+type columnRuleTable struct {
+	idx   bytemap.Table[uint32]
+	paths []string
+	rules []declaredColumnRule
+}
+
+func columnRules(s *schemaMeta) columnRuleTable {
+	var out columnRuleTable
 	if s == nil {
 		return out
 	}
+	out.idx.Reserve(len(s.Fields))
+	out.paths = make([]string, 0, len(s.Fields))
+	out.rules = make([]declaredColumnRule, 0, len(s.Fields))
 	for _, f := range s.Fields {
 		r := declaredColumnRule{defaultSQL: strings.TrimSpace(f.DefaultSQL), generated: strings.TrimSpace(f.GeneratedExpr),
 			identity: f.Identity, sequence: f.IdentitySequence != ""}
@@ -136,7 +146,13 @@ func columnRules(s *schemaMeta) map[string]declaredColumnRule {
 			}
 		}
 		if r != (declaredColumnRule{}) {
-			out[f.Path] = r
+			if pos, exists := out.idx.GetString(f.Path); exists {
+				out.rules[pos] = r
+			} else {
+				out.idx.PutString(f.Path, uint32(len(out.rules)))
+				out.paths = append(out.paths, f.Path)
+				out.rules = append(out.rules, r)
+			}
 		}
 	}
 	return out
@@ -144,13 +160,14 @@ func columnRules(s *schemaMeta) map[string]declaredColumnRule {
 
 func compareDeclaredColumns(source, declared *schemaMeta) error {
 	want, have := columnRules(source), columnRules(declared)
-	for path, r := range want {
-		if have[path] != r {
+	for i, path := range want.paths {
+		pos, ok := have.idx.GetString(path)
+		if !ok || have.rules[pos] != want.rules[i] {
 			return fmt.Errorf("declared column %q differs from the source in DEFAULT, GENERATED, identity or type", strings.TrimPrefix(path, "/"))
 		}
 	}
-	for path := range have {
-		if _, ok := want[path]; !ok {
+	for _, path := range have.paths {
+		if !want.idx.HasString(path) {
 			return fmt.Errorf("declared column %q adds a DEFAULT, GENERATED, identity or type rule absent from the source", strings.TrimPrefix(path, "/"))
 		}
 	}

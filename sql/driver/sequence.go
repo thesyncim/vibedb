@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/sequence"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -255,10 +256,10 @@ func (d *database) changeSequenceLocked(name string, change func(sequence.State)
 
 // restartOwnedSequencesLockedContext is TRUNCATE ... RESTART IDENTITY for the
 // sequences the tables in targetSet own.
-func (d *database) restartOwnedSequencesLockedContext(ctx context.Context, targetSet map[string]struct{}) error {
+func (d *database) restartOwnedSequencesLockedContext(ctx context.Context, targetSet *bytemap.Set) error {
 	var names []string
 	for name, meta := range d.catalog.Sequences {
-		if _, ok := targetSet[meta.OwnerTable]; ok && meta.OwnerTable != "" {
+		if meta.OwnerTable != "" && targetSet.HasString(meta.OwnerTable) {
 			names = append(names, name)
 		}
 	}
