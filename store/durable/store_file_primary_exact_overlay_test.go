@@ -136,10 +136,10 @@ func rebuildPrimaryExactLeavesFromGraph(
 	state := coll.state.Load()
 	router := coll.primaryRouter.Load()
 	bounds := coll.primaryLeafBounds(state)
-	live := make(map[uint32]*[storeio.TermPostingTileChunks]uint64)
-	byIndex := make([]map[string]map[uint32]uint64, len(coll.options.indexes))
+	live := make(map[uint32]uint64)
+	byIndex := make([]primaryExactTermSet, len(coll.options.indexes))
 	for i := range byIndex {
-		byIndex[i] = make(map[string]map[uint32]uint64)
+		byIndex[i] = newPrimaryExactTermSet()
 	}
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
 	var canonical [storeio.IndexTermMaxKeyBytes]byte
@@ -161,12 +161,7 @@ func rebuildPrimaryExactLeavesFromGraph(
 				}
 				tileID := uint32(route.Bucket)<<2 | uint32(slot>>6)
 				bit := uint64(1) << uint(slot&63)
-				mask := live[tileID]
-				if mask == nil {
-					mask = new([storeio.TermPostingTileChunks]uint64)
-					live[tileID] = mask
-				}
-				mask[0] |= bit
+				live[tileID] |= bit
 				for indexID, exact := range coll.options.indexes {
 					key, present, termErr := appendPrimaryExactDocumentTerm(
 						canonical[:0], components[:], exact, raw,
@@ -177,12 +172,8 @@ func rebuildPrimaryExactLeavesFromGraph(
 					if !present {
 						continue
 					}
-					tiles := byIndex[indexID][string(key)]
-					if tiles == nil {
-						tiles = make(map[uint32]uint64)
-						byIndex[indexID][string(key)] = tiles
-					}
-					tiles[tileID] |= bit
+					id := byIndex[indexID].getOrAdd(key)
+					byIndex[indexID].terms[id].orTile(tileID, bit)
 				}
 				return nil
 			},
@@ -192,11 +183,11 @@ func rebuildPrimaryExactLeavesFromGraph(
 			t.Fatal(err)
 		}
 	}
-	table := newPrimaryLiveTable(live)
+	table := newPrimaryLiveTableWords(live)
 	out := make([][][]byte, len(byIndex))
 	for i := range byIndex {
-		leaves, err := coll.encodePrimaryExactLeaves(
-			byIndex[i], live, table.lookup,
+		leaves, err := coll.encodePrimaryExactLeavesWords(
+			&byIndex[i], live, table,
 		)
 		if err != nil {
 			t.Fatal(err)

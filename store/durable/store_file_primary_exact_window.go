@@ -446,7 +446,10 @@ func exactPostingHash(entryIdx, tileID uint32) uint32 {
 
 // lookupPosting is the writer's search for one tile of a term.
 func (e *primaryExactEpoch) lookupPosting(entryIdx, tileID uint32) uint32 {
-	entry := e.termEntries.at(entryIdx)
+	return e.lookupPostingEntry(e.termEntries.at(entryIdx), entryIdx, tileID)
+}
+
+func (e *primaryExactEpoch) lookupPostingEntry(entry *primaryExactTermEntry, entryIdx, tileID uint32) uint32 {
 	if entry.postings <= exactListedPostings {
 		for id := entry.newest.Load(); id != primaryExactNilIdx; {
 			posting := e.postings.at(id)
@@ -490,12 +493,15 @@ func (e *primaryExactEpoch) reservePosting(entryIdx, tileID uint32) (uint32, boo
 // reservePostingMiss inserts (entryIdx, tileID) when the writer has already
 // confirmed lookupPosting returned primaryExactNilIdx.
 func (e *primaryExactEpoch) reservePostingMiss(entryIdx, tileID uint32) (uint32, bool) {
+	return e.reservePostingMissEntry(e.termEntries.at(entryIdx), entryIdx, tileID)
+}
+
+func (e *primaryExactEpoch) reservePostingMissEntry(entry *primaryExactTermEntry, entryIdx, tileID uint32) (uint32, bool) {
 	if !e.postings.reserve(e.postingN) {
 		return primaryExactNilIdx, false
 	}
 	e.postingN++
 	id := uint32(e.postingN)
-	entry := e.termEntries.at(entryIdx)
 	*e.postings.at(id) = primaryExactPosting{
 		tileID: tileID, entry: entryIdx, next: entry.newest.Load(),
 	}
@@ -513,6 +519,16 @@ func (e *primaryExactEpoch) reservePostingMiss(entryIdx, tileID uint32) (uint32,
 		}
 	}
 	return uint32(e.postingN), true
+}
+
+// allocTermRecordReady bump-allocates a record when ensureOverlayLocked has
+// already succeeded for the owning entry/posting.
+func (e *primaryExactEpoch) allocTermRecordReady() (uint32, bool) {
+	if !e.termRecords.reserve(e.termRecordN) {
+		return primaryExactNilIdx, false
+	}
+	e.termRecordN++
+	return uint32(e.termRecordN), true
 }
 
 // allocTermRecord bump-allocates one 1-based record index; false means that the

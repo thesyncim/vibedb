@@ -49,13 +49,17 @@ type exactTrieEdge struct {
 type exactTrieNode struct {
 	edgeStart uint32
 	edgeCount uint32
-	leafCol   int8 // -1 if internal-only, else 0..63
+	hashOff   uint32 // offset into ExactIndexPlan.edgeHash (0 when hashMask == 0)
+	hashMask  uint32 // power-of-2 minus 1 when hash-indexed, else 0
+	lenMask   uint64 // bit min(len(tok), 63) for every outgoing edge
+	leafCol   int8   // -1 if internal-only, else 0..63
 }
 
 type exactDAGNode struct {
 	parent int32 // -1 for root (version byte)
 	col    uint8 // leaf column appended by this edge
-	_      [3]byte
+	shared bool  // true if used as a parent or terminal of multiple indexes
+	_      [2]byte
 }
 
 type exactPlanIndex struct {
@@ -79,8 +83,32 @@ type ExactIndexPlan struct {
 	tokenArena []byte
 	trieNodes  []exactTrieNode
 	trieEdges  []exactTrieEdge
+	edgeHash   []int32 // 1-based index into trieEdges (0 = empty)
 	dagNodes   []exactDAGNode
 	indexes    []exactPlanIndex
+}
+
+func exactHashBytes(b []byte) uint32 {
+	h := uint32(2166136261)
+	for _, c := range b {
+		h = (h ^ uint32(c)) * 16777619
+	}
+	return h
+}
+
+func exactHashString(s string) uint32 {
+	h := uint32(2166136261)
+	for i := range len(s) {
+		h = (h ^ uint32(s[i])) * 16777619
+	}
+	return h
+}
+
+func exactTokLenBit(n int) uint64 {
+	if n >= 64 {
+		return uint64(1) << 63
+	}
+	return uint64(1) << uint(n)
 }
 
 // ExactTypedKind identifies the scalar type stored in an ExactTypedColumn.
@@ -120,6 +148,28 @@ func (p *ExactIndexPlan) TopLevelColID(name string) (int, bool) {
 		return -1, false
 	}
 	root := &p.trieNodes[0]
+	if root.lenMask&exactTokLenBit(len(name)) == 0 {
+		return -1, false
+	}
+	if root.hashMask != 0 {
+		slot := exactHashString(name) & root.hashMask
+		for {
+			entry := p.edgeHash[root.hashOff+slot]
+			if entry == 0 {
+				return -1, false
+			}
+			e := &p.trieEdges[entry-1]
+			tok := p.tokenArena[e.tokOff : e.tokOff+e.tokLen]
+			if len(tok) == len(name) && string(tok) == name {
+				child := &p.trieNodes[e.child]
+				if child.leafCol >= 0 {
+					return int(child.leafCol), true
+				}
+				return -1, false
+			}
+			slot = (slot + 1) & root.hashMask
+		}
+	}
 	end := root.edgeStart + root.edgeCount
 	for ei := root.edgeStart; ei < end; ei++ {
 		e := &p.trieEdges[ei]
@@ -256,16 +306,41 @@ func CompileExactIndexPlan(indexes []*store.ExactIndex) (*ExactIndexPlan, error)
 		planIndexes[idxID] = pi
 	}
 
-	// Flatten trie into contiguous pointer-free node & edge slices.
+	// Mark DAG nodes that are shared across prefixes or duplicate full indexes.
+	// Unshared leaf DAG nodes materialize straight into termOut without
+	// copying through dagBuf.
+	dagNodes[0].shared = true
+	for d := 1; d < len(dagNodes); d++ {
+		if parent := dagNodes[d].parent; parent >= 0 {
+			dagNodes[parent].shared = true
+		}
+	}
+	termUses := make([]uint8, len(dagNodes))
+	for i := range planIndexes {
+		if n := planIndexes[i].arity; n > 0 {
+			id := planIndexes[i].dagPath[n-1]
+			if termUses[id] < 2 {
+				termUses[id]++
+				if termUses[id] >= 2 {
+					dagNodes[id].shared = true
+				}
+			}
+		}
+	}
+
+	// Flatten trie into contiguous pointer-free node, edge & lookup-hash slices.
 	flatNodes := make([]exactTrieNode, len(bNodes))
 	totalEdges := 0
 	for i := range bNodes {
 		totalEdges += len(bNodes[i].edges)
 	}
 	flatEdges := make([]exactTrieEdge, 0, totalEdges)
+	var edgeHash []int32
 	for i := range bNodes {
 		start := uint32(len(flatEdges))
+		var lenMask uint64
 		for _, e := range bNodes[i].edges {
+			lenMask |= exactTokLenBit(len(e.token))
 			off := uint32(len(tokenArena))
 			tokenArena = append(tokenArena, e.token...)
 			flatEdges = append(flatEdges, exactTrieEdge{
@@ -275,9 +350,29 @@ func CompileExactIndexPlan(indexes []*store.ExactIndex) (*ExactIndexPlan, error)
 				child:    e.child,
 			})
 		}
+		var hashOff, hashMask uint32
+		if n := len(bNodes[i].edges); n >= 4 {
+			tblSize := 8
+			for tblSize < n*2 {
+				tblSize <<= 1
+			}
+			hashOff = uint32(len(edgeHash))
+			hashMask = uint32(tblSize - 1)
+			edgeHash = append(edgeHash, make([]int32, tblSize)...)
+			for k, e := range bNodes[i].edges {
+				slot := exactHashBytes(e.token) & hashMask
+				for edgeHash[hashOff+slot] != 0 {
+					slot = (slot + 1) & hashMask
+				}
+				edgeHash[hashOff+slot] = int32(start) + int32(k) + 1
+			}
+		}
 		flatNodes[i] = exactTrieNode{
 			edgeStart: start,
 			edgeCount: uint32(len(bNodes[i].edges)),
+			hashOff:   hashOff,
+			hashMask:  hashMask,
+			lenMask:   lenMask,
 			leafCol:   bNodes[i].leafCol,
 		}
 	}
@@ -297,6 +392,7 @@ func CompileExactIndexPlan(indexes []*store.ExactIndex) (*ExactIndexPlan, error)
 		tokenArena: tokenArena,
 		trieNodes:  flatNodes,
 		trieEdges:  flatEdges,
+		edgeHash:   edgeHash,
 		dagNodes:   dagNodes,
 		indexes:    planIndexes,
 	}, nil
@@ -477,13 +573,32 @@ func (p *ExactIndexPlan) extractObject(raw []byte, pos int, nodeIdx int32, depth
 
 		// Match keyBytes against current trie node's static outgoing edges.
 		childIdx := int32(-1)
-		endEdge := node.edgeStart + node.edgeCount
-		for ei := node.edgeStart; ei < endEdge; ei++ {
-			e := &p.trieEdges[ei]
-			tok := p.tokenArena[e.tokOff : e.tokOff+e.tokLen]
-			if bytes.Equal(tok, keyBytes) {
-				childIdx = e.child
-				break
+		if node.lenMask&exactTokLenBit(len(keyBytes)) != 0 {
+			if node.hashMask != 0 {
+				slot := exactHashBytes(keyBytes) & node.hashMask
+				for {
+					entry := p.edgeHash[node.hashOff+slot]
+					if entry == 0 {
+						break
+					}
+					e := &p.trieEdges[entry-1]
+					tok := p.tokenArena[e.tokOff : e.tokOff+e.tokLen]
+					if bytes.Equal(tok, keyBytes) {
+						childIdx = e.child
+						break
+					}
+					slot = (slot + 1) & node.hashMask
+				}
+			} else {
+				endEdge := node.edgeStart + node.edgeCount
+				for ei := node.edgeStart; ei < endEdge; ei++ {
+					e := &p.trieEdges[ei]
+					tok := p.tokenArena[e.tokOff : e.tokOff+e.tokLen]
+					if bytes.Equal(tok, keyBytes) {
+						childIdx = e.child
+						break
+					}
+				}
 			}
 		}
 
@@ -612,11 +727,15 @@ type ExactTermScratch struct {
 	compBuf            []byte
 	compOff            [MaxExactTrieCols]int32
 	compLen            [MaxExactTrieCols]int32
-	compState          [MaxExactTrieCols]uint8 // 0=uncomputed, 1=valid, 2=non-scalar/missing, 3=error
+	compValidMask      uint64
+	compBadMask        uint64
+	compErrMask        uint64
 	dagBuf             []byte
 	dagOff             []int32
 	dagLen             []int32
-	dagState           []uint8 // 0=uncomputed, 1=valid, 2=oversized
+	dagState           []uint8 // used only when len(dagNodes) > 64
+	dagValidMask       uint64  // used when len(dagNodes) <= 64
+	dagOverMask        uint64  // used when len(dagNodes) <= 64
 	termOut            [storeio.IndexTermMaxKeyBytes]byte
 	dagStack           [store.MaxIndexColumns]int32
 	extractSc          ExactExtractScratch
@@ -630,43 +749,81 @@ type ExactTermScratch struct {
 
 func (ts *ExactTermScratch) resetForPlan(p *ExactIndexPlan, presentMask uint64) {
 	ts.compBuf = ts.compBuf[:0]
-	ts.dagBuf = ts.dagBuf[:0]
-	// Only reset columns present in the document (missing ones stay 0/2).
-	for c := range p.colCount {
-		if presentMask&(uint64(1)<<uint(c)) == 0 {
-			ts.compState[c] = 2
-		} else {
-			ts.compState[c] = 0
-		}
-	}
+	ts.compValidMask = 0
+	ts.compErrMask = 0
+	ts.compBadMask = ^presentMask
 	nDAG := len(p.dagNodes)
 	if cap(ts.dagOff) < nDAG {
 		ts.dagOff = make([]int32, nDAG)
 		ts.dagLen = make([]int32, nDAG)
-		ts.dagState = make([]uint8, nDAG)
 	} else {
 		ts.dagOff = ts.dagOff[:nDAG]
 		ts.dagLen = ts.dagLen[:nDAG]
-		ts.dagState = ts.dagState[:nDAG]
 	}
-	clear(ts.dagState)
+	if nDAG <= 64 {
+		ts.dagValidMask = 1
+		ts.dagOverMask = 0
+	} else {
+		if cap(ts.dagState) < nDAG {
+			ts.dagState = make([]uint8, nDAG)
+		} else {
+			ts.dagState = ts.dagState[:nDAG]
+		}
+		clear(ts.dagState)
+		ts.dagState[0] = 1
+	}
 	// Root DAG node 0 holds the single version byte.
-	ts.dagBuf = append(ts.dagBuf, exactTermVersion)
+	if cap(ts.dagBuf) < 1 {
+		ts.dagBuf = make([]byte, 1, 64)
+	} else {
+		ts.dagBuf = ts.dagBuf[:1]
+	}
+	ts.dagBuf[0] = exactTermVersion
 	ts.dagOff[0] = 0
 	ts.dagLen[0] = 1
-	ts.dagState[0] = 1
+}
+
+func (ts *ExactTermScratch) dagGetState(id int32, small bool) uint8 {
+	if small {
+		bit := uint64(1) << uint(id)
+		if ts.dagValidMask&bit != 0 {
+			return 1
+		}
+		if ts.dagOverMask&bit != 0 {
+			return 2
+		}
+		return 0
+	}
+	return ts.dagState[id]
+}
+
+func (ts *ExactTermScratch) dagSetValid(id int32, small bool) {
+	if small {
+		ts.dagValidMask |= uint64(1) << uint(id)
+	} else {
+		ts.dagState[id] = 1
+	}
+}
+
+func (ts *ExactTermScratch) dagSetOver(id int32, small bool) {
+	if small {
+		ts.dagOverMask |= uint64(1) << uint(id)
+	} else {
+		ts.dagState[id] = 2
+	}
 }
 
 func (ts *ExactTermScratch) encodeComponent(col int, val vibejson.RawValue) bool {
-	switch ts.compState[col] {
-	case 1:
+	bit := uint64(1) << uint(col)
+	if ts.compValidMask&bit != 0 {
 		return true
-	case 2, 3:
+	}
+	if (ts.compBadMask|ts.compErrMask)&bit != 0 {
 		return false
 	}
 	comp, ok := primaryExactComponent(val)
 	if !ok {
-		ts.compState[col] = 2
+		ts.compBadMask |= bit
 		return false
 	}
 	start := len(ts.compBuf)
@@ -688,65 +845,106 @@ func (ts *ExactTermScratch) encodeComponent(col int, val vibejson.RawValue) bool
 	}
 	if !encOK || len(ts.compBuf)-start >= storeio.IndexTermMaxKeyBytes {
 		ts.compBuf = ts.compBuf[:start]
-		ts.compState[col] = 3
+		ts.compErrMask |= bit
 		return false
 	}
 	ts.compOff[col] = int32(start)
 	ts.compLen[col] = int32(len(ts.compBuf) - start)
-	ts.compState[col] = 1
+	ts.compValidMask |= bit
 	return true
 }
 
 func (p *ExactIndexPlan) materializeDAGTerm(dagID int32, ts *ExactTermScratch) ([]byte, bool, error) {
-	if ts.dagState[dagID] == 2 {
-		return nil, false, fmt.Errorf("%w: exact term exceeds ordered-primary bound", ErrPrimaryCutoverUnsupported)
-	}
-	if ts.dagState[dagID] == 0 {
-		// Push uncomputed ancestors onto fixed stack (depth <= MaxIndexColumns).
-		top := 0
-		cur := dagID
-		for ts.dagState[cur] == 0 {
-			ts.dagStack[top] = cur
-			top++
-			cur = p.dagNodes[cur].parent
-		}
-		if ts.dagState[cur] == 2 {
-			ts.dagState[dagID] = 2
-			return nil, false, fmt.Errorf("%w: exact term exceeds ordered-primary bound", ErrPrimaryCutoverUnsupported)
-		}
-		for i := top - 1; i >= 0; i-- {
-			id := ts.dagStack[i]
-			node := p.dagNodes[id]
-			pOff := ts.dagOff[node.parent]
-			pLen := ts.dagLen[node.parent]
+	node := &p.dagNodes[dagID]
+	// Fast path for unshared terminal DAG nodes: write directly into termOut
+	// without allocating, appending, or reading back through dagBuf.
+	if !node.shared {
+		if node.parent == 0 {
 			cOff := ts.compOff[node.col]
 			cLen := ts.compLen[node.col]
-			newLen := int(pLen) + int(cLen)
-			// Match storeio.AppendIndexTermKey: body length must be < IndexTermMaxKeyBytes
-			// so appending the 1-byte terminator stays <= IndexTermMaxKeyBytes.
+			newLen := 1 + int(cLen)
 			if newLen >= storeio.IndexTermMaxKeyBytes {
-				ts.dagState[id] = 2
 				return nil, false, fmt.Errorf("%w: exact term exceeds ordered-primary bound", ErrPrimaryCutoverUnsupported)
 			}
-			outStart := len(ts.dagBuf)
-			if cap(ts.dagBuf)-outStart < newLen {
-				grown := make([]byte, outStart+max(newLen, cap(ts.dagBuf)))
-				copy(grown, ts.dagBuf)
-				ts.dagBuf = grown[:outStart]
-			}
-			ts.dagBuf = ts.dagBuf[:outStart+newLen]
-			copy(ts.dagBuf[outStart:], ts.dagBuf[pOff:pOff+pLen])
-			copy(ts.dagBuf[outStart+int(pLen):], ts.compBuf[cOff:cOff+cLen])
-			ts.dagOff[id] = int32(outStart)
-			ts.dagLen[id] = int32(newLen)
-			ts.dagState[id] = 1
+			ts.termOut[0] = exactTermVersion
+			copy(ts.termOut[1:], ts.compBuf[cOff:cOff+cLen])
+			ts.termOut[newLen] = exactTermTerminator
+			return ts.termOut[:newLen+1], true, nil
 		}
+		if err := p.ensureDAGNode(node.parent, ts); err != nil {
+			return nil, false, err
+		}
+		pOff := ts.dagOff[node.parent]
+		pLen := ts.dagLen[node.parent]
+		cOff := ts.compOff[node.col]
+		cLen := ts.compLen[node.col]
+		newLen := int(pLen) + int(cLen)
+		if newLen >= storeio.IndexTermMaxKeyBytes {
+			return nil, false, fmt.Errorf("%w: exact term exceeds ordered-primary bound", ErrPrimaryCutoverUnsupported)
+		}
+		copy(ts.termOut[:pLen], ts.dagBuf[pOff:pOff+pLen])
+		copy(ts.termOut[pLen:], ts.compBuf[cOff:cOff+cLen])
+		ts.termOut[newLen] = exactTermTerminator
+		return ts.termOut[:newLen+1], true, nil
+	}
+	if err := p.ensureDAGNode(dagID, ts); err != nil {
+		return nil, false, err
 	}
 	off := ts.dagOff[dagID]
 	ln := ts.dagLen[dagID]
 	copy(ts.termOut[:ln], ts.dagBuf[off:off+ln])
 	ts.termOut[ln] = exactTermTerminator
 	return ts.termOut[:ln+1], true, nil
+}
+
+func (p *ExactIndexPlan) ensureDAGNode(dagID int32, ts *ExactTermScratch) error {
+	small := len(p.dagNodes) <= 64
+	switch ts.dagGetState(dagID, small) {
+	case 1:
+		return nil
+	case 2:
+		return fmt.Errorf("%w: exact term exceeds ordered-primary bound", ErrPrimaryCutoverUnsupported)
+	}
+	// Push uncomputed ancestors onto fixed stack (depth <= MaxIndexColumns).
+	top := 0
+	cur := dagID
+	for ts.dagGetState(cur, small) == 0 {
+		ts.dagStack[top] = cur
+		top++
+		cur = p.dagNodes[cur].parent
+	}
+	if ts.dagGetState(cur, small) == 2 {
+		ts.dagSetOver(dagID, small)
+		return fmt.Errorf("%w: exact term exceeds ordered-primary bound", ErrPrimaryCutoverUnsupported)
+	}
+	for i := top - 1; i >= 0; i-- {
+		id := ts.dagStack[i]
+		n := p.dagNodes[id]
+		pOff := ts.dagOff[n.parent]
+		pLen := ts.dagLen[n.parent]
+		cOff := ts.compOff[n.col]
+		cLen := ts.compLen[n.col]
+		newLen := int(pLen) + int(cLen)
+		// Match storeio.AppendIndexTermKey: body length must be < IndexTermMaxKeyBytes
+		// so appending the 1-byte terminator stays <= IndexTermMaxKeyBytes.
+		if newLen >= storeio.IndexTermMaxKeyBytes {
+			ts.dagSetOver(id, small)
+			return fmt.Errorf("%w: exact term exceeds ordered-primary bound", ErrPrimaryCutoverUnsupported)
+		}
+		outStart := len(ts.dagBuf)
+		if cap(ts.dagBuf)-outStart < newLen {
+			grown := make([]byte, outStart+max(newLen, cap(ts.dagBuf)))
+			copy(grown, ts.dagBuf)
+			ts.dagBuf = grown[:outStart]
+		}
+		ts.dagBuf = ts.dagBuf[:outStart+newLen]
+		copy(ts.dagBuf[outStart:], ts.dagBuf[pOff:pOff+pLen])
+		copy(ts.dagBuf[outStart+int(pLen):], ts.compBuf[cOff:cOff+cLen])
+		ts.dagOff[id] = int32(outStart)
+		ts.dagLen[id] = int32(newLen)
+		ts.dagSetValid(id, small)
+	}
+	return nil
 }
 
 // EncodeIndexTermInto encodes the canonical exact-index term for indexID from
@@ -763,7 +961,7 @@ func (p *ExactIndexPlan) EncodeIndexTermInto(
 	for ci := 0; ci < int(pi.arity); ci++ {
 		col := int(pi.cols[ci])
 		if !ts.encodeComponent(col, ex.vals[col]) {
-			if ts.compState[col] == 3 {
+			if ts.compErrMask&(uint64(1)<<uint(col)) != 0 {
 				return nil, false, fmt.Errorf("%w: exact term exceeds ordered-primary bound", ErrPrimaryCutoverUnsupported)
 			}
 			break
@@ -839,14 +1037,15 @@ func (p *ExactIndexPlan) prepareTypedComponentsInto(
 			return 0, false
 		}
 		compLen := len(ts.compBuf) - start
+		bit := uint64(1) << uint(colID)
 		if compLen >= storeio.IndexTermMaxKeyBytes {
 			ts.compBuf = ts.compBuf[:start]
-			ts.compState[colID] = 3
+			ts.compErrMask |= bit
 			continue
 		}
 		ts.compOff[colID] = int32(start)
 		ts.compLen[colID] = int32(compLen)
-		ts.compState[colID] = 1
+		ts.compValidMask |= bit
 	}
 	return seenMask, true
 }
@@ -861,16 +1060,16 @@ func (p *ExactIndexPlan) encodePreloadedIndexTermInto(
 	n := 0
 	for ci := 0; ci < int(pi.arity); ci++ {
 		col := int(pi.cols[ci])
-		switch ts.compState[col] {
-		case 1:
+		bit := uint64(1) << uint(col)
+		if ts.compValidMask&bit != 0 {
 			n = ci + 1
-		case 3:
-			return nil, false, fmt.Errorf("%w: exact term exceeds ordered-primary bound", ErrPrimaryCutoverUnsupported)
-		default:
-			goto done
+			continue
 		}
+		if ts.compErrMask&bit != 0 {
+			return nil, false, fmt.Errorf("%w: exact term exceeds ordered-primary bound", ErrPrimaryCutoverUnsupported)
+		}
+		break
 	}
-done:
 	if n == 0 {
 		return nil, false, nil
 	}
@@ -1102,6 +1301,9 @@ func (p *ExactIndexPlan) DeriveLeafTermsInto(
 // --- Zero-alloc pure-Go JSON scanning helpers (fail-closed) ---
 
 func skipJSONWS(raw []byte, pos int) int {
+	if pos < len(raw) && raw[pos] > ' ' {
+		return pos
+	}
 	for pos < len(raw) {
 		switch raw[pos] {
 		case ' ', '\t', '\r', '\n':
@@ -1114,6 +1316,9 @@ func skipJSONWS(raw []byte, pos int) int {
 }
 
 func readJSONKey(raw []byte, pos int, keyBuf *[]byte) ([]byte, int, error) {
+	if end, ok := scanPlainASCIIStringSWAR(raw, pos); ok {
+		return raw[pos+1 : end-1], end, nil
+	}
 	pos++ // skip opening '"'
 	start := pos
 	escaped := false
@@ -1217,6 +1422,9 @@ func exactParseHex4(b []byte) (uint16, bool) {
 }
 
 func skipJSONString(raw []byte, pos int) (int, error) {
+	if end, ok := scanPlainASCIIStringSWAR(raw, pos); ok {
+		return end, nil
+	}
 	pos++ // skip opening '"'
 	for pos < len(raw) {
 		c := raw[pos]
@@ -1326,12 +1534,23 @@ func skipJSONValue(raw []byte, pos, depth int) (int, error) {
 		}
 		return 0, ErrExactPlanMalformedJSON
 	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		for pos < len(raw) {
+		if raw[pos] == '-' {
+			pos++
+		}
+		for pos < len(raw) && raw[pos] >= '0' && raw[pos] <= '9' {
+			pos++
+		}
+		if pos < len(raw) {
 			switch raw[pos] {
-			case '-', '+', '.', 'e', 'E', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-				pos++
-			default:
-				return pos, nil
+			case '-', '+', '.', 'e', 'E':
+				for pos < len(raw) {
+					switch raw[pos] {
+					case '-', '+', '.', 'e', 'E', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+						pos++
+					default:
+						return pos, nil
+					}
+				}
 			}
 		}
 		return pos, nil
