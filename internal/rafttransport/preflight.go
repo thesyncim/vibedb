@@ -299,58 +299,74 @@ func validateAndMeasureOrdinaryMessage(message *pb.Message) (int, error) {
 	return size, nil
 }
 
+// appendCanonicalVarint avoids protowire.AppendVarint overhead for the common
+// single-byte varints (small IDs, terms, enum values, and lengths).
+func appendCanonicalVarint(dst []byte, v uint64) []byte {
+	if v < 0x80 {
+		return append(dst, byte(v))
+	}
+	return protowire.AppendVarint(dst, v)
+}
+
+func fastVarint(src []byte) (uint64, int) {
+	if src[0] < 0x80 {
+		return uint64(src[0]), 1
+	}
+	return protowire.ConsumeVarint(src)
+}
+
 // appendCanonicalOrdinaryMessage appends the exact canonical deterministic
 // proto2 wire encoding of a validated ordinary pb.Message directly into dst.
 func appendCanonicalOrdinaryMessage(dst []byte, m *pb.Message) []byte {
 	if m.Type != nil {
 		dst = append(dst, tagMsgType)
-		dst = protowire.AppendVarint(dst, uint64(int64(int32(*m.Type))))
+		dst = appendCanonicalVarint(dst, uint64(int64(int32(*m.Type))))
 	}
 	if m.To != nil {
 		dst = append(dst, tagMsgTo)
-		dst = protowire.AppendVarint(dst, *m.To)
+		dst = appendCanonicalVarint(dst, *m.To)
 	}
 	if m.From != nil {
 		dst = append(dst, tagMsgFrom)
-		dst = protowire.AppendVarint(dst, *m.From)
+		dst = appendCanonicalVarint(dst, *m.From)
 	}
 	if m.Term != nil {
 		dst = append(dst, tagMsgTerm)
-		dst = protowire.AppendVarint(dst, *m.Term)
+		dst = appendCanonicalVarint(dst, *m.Term)
 	}
 	if m.LogTerm != nil {
 		dst = append(dst, tagMsgLogTerm)
-		dst = protowire.AppendVarint(dst, *m.LogTerm)
+		dst = appendCanonicalVarint(dst, *m.LogTerm)
 	}
 	if m.Index != nil {
 		dst = append(dst, tagMsgIndex)
-		dst = protowire.AppendVarint(dst, *m.Index)
+		dst = appendCanonicalVarint(dst, *m.Index)
 	}
 	for _, entry := range m.Entries {
 		es := sizeOrdinaryEntry(entry)
 		dst = append(dst, tagMsgEntries)
-		dst = protowire.AppendVarint(dst, uint64(es))
+		dst = appendCanonicalVarint(dst, uint64(es))
 		if entry.Type != nil {
 			dst = append(dst, tagEntryType)
-			dst = protowire.AppendVarint(dst, uint64(int64(int32(*entry.Type))))
+			dst = appendCanonicalVarint(dst, uint64(int64(int32(*entry.Type))))
 		}
 		if entry.Term != nil {
 			dst = append(dst, tagEntryTerm)
-			dst = protowire.AppendVarint(dst, *entry.Term)
+			dst = appendCanonicalVarint(dst, *entry.Term)
 		}
 		if entry.Index != nil {
 			dst = append(dst, tagEntryIndex)
-			dst = protowire.AppendVarint(dst, *entry.Index)
+			dst = appendCanonicalVarint(dst, *entry.Index)
 		}
 		if entry.Data != nil {
 			dst = append(dst, tagEntryData)
-			dst = protowire.AppendVarint(dst, uint64(len(entry.Data)))
+			dst = appendCanonicalVarint(dst, uint64(len(entry.Data)))
 			dst = append(dst, entry.Data...)
 		}
 	}
 	if m.Commit != nil {
 		dst = append(dst, tagMsgCommit)
-		dst = protowire.AppendVarint(dst, *m.Commit)
+		dst = appendCanonicalVarint(dst, *m.Commit)
 	}
 	if m.Reject != nil {
 		var b byte
@@ -361,11 +377,11 @@ func appendCanonicalOrdinaryMessage(dst []byte, m *pb.Message) []byte {
 	}
 	if m.RejectHint != nil {
 		dst = append(dst, tagMsgRejectHint)
-		dst = protowire.AppendVarint(dst, *m.RejectHint)
+		dst = appendCanonicalVarint(dst, *m.RejectHint)
 	}
 	if m.Context != nil {
 		dst = append(dst, tagMsgContext)
-		dst = protowire.AppendVarint(dst, uint64(len(m.Context)))
+		dst = appendCanonicalVarint(dst, uint64(len(m.Context)))
 		dst = append(dst, m.Context...)
 	}
 	return dst
@@ -673,7 +689,7 @@ func decodeCanonicalOrdinaryMessage(
 		for i := range entryCount {
 			// Tag was already verified as canonical field 7 (single byte 0x3a).
 			erest = erest[1:]
-			entryLen, n := protowire.ConsumeVarint(erest)
+			entryLen, n := fastVarint(erest)
 			entryBytes := erest[n : n+int(entryLen)]
 			erest = erest[n+int(entryLen):]
 
@@ -687,25 +703,25 @@ func decodeCanonicalOrdinaryMessage(
 				entryBytes = entryBytes[1:]
 				switch tag {
 				case tagEntryType:
-					v, c := protowire.ConsumeVarint(entryBytes)
+					v, c := fastVarint(entryBytes)
 					eType = pb.EntryType(int32(v))
 					eslab.entryType = eType
 					e.Type = &eslab.entryType
 					entryBytes = entryBytes[c:]
 				case tagEntryTerm:
-					v, c := protowire.ConsumeVarint(entryBytes)
+					v, c := fastVarint(entryBytes)
 					eTerm = v
 					eslab.term = v
 					e.Term = &eslab.term
 					entryBytes = entryBytes[c:]
 				case tagEntryIndex:
-					v, c := protowire.ConsumeVarint(entryBytes)
+					v, c := fastVarint(entryBytes)
 					eIndex = v
 					eslab.index = v
 					e.Index = &eslab.index
 					entryBytes = entryBytes[c:]
 				case tagEntryData:
-					dlen, c := protowire.ConsumeVarint(entryBytes)
+					dlen, c := fastVarint(entryBytes)
 					d := int(dlen)
 					raw := entryBytes[c : c+d]
 					entryBytes = entryBytes[c+d:]
@@ -896,29 +912,43 @@ func preflightEntry(payload []byte) (int64, error) {
 }
 
 func consumeCanonicalTag(src []byte) (protowire.Number, protowire.Type, int, error) {
+	if len(src) > 0 && src[0] < 0x80 && src[0]>>3 != 0 && src[0]&7 <= 5 {
+		b := src[0]
+		return protowire.Number(b >> 3), protowire.Type(b & 7), 1, nil
+	}
 	number, wireType, consumed := protowire.ConsumeTag(src)
 	if consumed < 0 {
 		return 0, 0, 0, fmt.Errorf("%w: protobuf tag: %w", ErrInvalidFrame, protowire.ParseError(consumed))
 	}
-	raw := uint64(number)<<3 | uint64(wireType)
-	if consumed != protowire.SizeVarint(raw) {
+	if consumed > 1 && src[consumed-1] == 0 {
 		return 0, 0, 0, fmt.Errorf("%w: noncanonical protobuf tag", ErrInvalidFrame)
 	}
 	return number, wireType, consumed, nil
 }
 
 func consumeCanonicalVarint(src []byte) (uint64, int, error) {
+	if len(src) > 0 && src[0] < 0x80 {
+		return uint64(src[0]), 1, nil
+	}
 	value, consumed := protowire.ConsumeVarint(src)
 	if consumed < 0 {
 		return 0, 0, fmt.Errorf("%w: protobuf varint: %w", ErrInvalidFrame, protowire.ParseError(consumed))
 	}
-	if consumed != protowire.SizeVarint(value) {
+	if consumed > 1 && src[consumed-1] == 0 {
 		return 0, 0, fmt.Errorf("%w: noncanonical protobuf varint", ErrInvalidFrame)
 	}
 	return value, consumed, nil
 }
 
 func consumeCanonicalBytes(src []byte) ([]byte, int, error) {
+	if len(src) > 0 && src[0] < 0x80 {
+		length := int(src[0])
+		if length > len(src)-1 {
+			return nil, 0, fmt.Errorf("%w: truncated protobuf bytes", ErrInvalidFrame)
+		}
+		end := 1 + length
+		return src[1:end], end, nil
+	}
 	length, prefixBytes, err := consumeCanonicalVarint(src)
 	if err != nil {
 		return nil, 0, err

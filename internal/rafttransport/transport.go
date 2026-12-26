@@ -1879,24 +1879,25 @@ func (transport *OrdinaryTransport) buildPeerBatch(peer *ordinaryPeer) ([]byte, 
 	}
 
 	if cap(peer.writeBuffer) < wireBytes {
-		peer.writeBuffer = make([]byte, 0, wireBytes)
+		peer.writeBuffer = make([]byte, wireBytes)
 	} else {
-		peer.writeBuffer = peer.writeBuffer[:0]
+		peer.writeBuffer = peer.writeBuffer[:wireBytes]
 	}
+	off := 0
 	for index := range frames {
-		var err error
-		peer.writeBuffer, err = appendStreamRecord(
-			peer.writeBuffer, peer.batchFrames[index].bytes,
-		)
+		frame := peer.batchFrames[index].bytes
 		peer.batchFrames[index] = nil
-		if err != nil {
+		if len(frame) < FrameHeaderBytes || len(frame) > MaxFrameBytes {
 			clear(peer.batchFrames[index+1 : frames])
 			transport.releasePeerBatch(peer)
-			transport.cancel(err)
+			transport.cancel(ErrFrameTooLarge)
 			return nil, 0
 		}
+		binary.BigEndian.PutUint32(peer.writeBuffer[off:off+StreamRecordHeaderBytes], uint32(len(frame)))
+		off += StreamRecordHeaderBytes
+		off += copy(peer.writeBuffer[off:], frame)
 	}
-	return peer.writeBuffer, frames
+	return peer.writeBuffer[:off], frames
 }
 
 func (transport *OrdinaryTransport) releasePeerBatch(peer *ordinaryPeer) {

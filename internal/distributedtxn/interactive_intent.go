@@ -79,7 +79,7 @@ type txnGroupState struct {
 	spanTail    int
 	locks       []stagedRowLock
 	activeLocks int
-	lockMap     map[string]int
+	lockMap     keyIndex
 }
 
 func (g *txnGroupState) reset() {
@@ -94,10 +94,7 @@ func (g *txnGroupState) reset() {
 	g.spanTail = 0
 	g.locks = g.locks[:0]
 	g.activeLocks = 0
-	if g.lockMap != nil {
-		clear(g.lockMap)
-		g.lockMap = nil
-	}
+	g.lockMap.reset()
 }
 
 // CommitCheck is a condition a transaction verifies at commit, after every one
