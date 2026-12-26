@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"errors"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // The online index build closes under the writer in time proportional to what
@@ -139,34 +139,47 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 	for i := range changes {
 		changed[changes[i].bucket] = struct{}{}
 	}
-	rows := make(map[string]int)
-	holder := make(map[string]storeio.BucketID)
+	type onlineUniqueTermDelta struct {
+		rows   int
+		holder storeio.BucketID
+	}
+	var deltas bytemap.Table[onlineUniqueTermDelta]
 	for i := range changes {
 		after := &changes[i].after
+		bucket := changes[i].bucket
 		for walk := after.walk(); walk.next(); {
-			term := byteview.String(walk.key)
-			rows[term] += walk.rows()
-			holder[term] = changes[i].bucket
+			if d, ok := deltas.GetPtr(walk.key); ok {
+				d.rows += walk.rows()
+				d.holder = bucket
+			} else {
+				deltas.Put(walk.key, onlineUniqueTermDelta{rows: walk.rows(), holder: bucket})
+			}
 		}
 	}
-	for term, count := range rows {
-		arity, containsNull, valid := primaryExactTermArityAndNull(
-			byteview.Bytes(term),
-		)
+	var deltaErr error
+	deltas.Iterate(func(term []byte, d onlineUniqueTermDelta) bool {
+		arity, containsNull, valid := primaryExactTermArityAndNull(term)
 		if !valid {
-			return storeio.ErrInvalidWrite
+			deltaErr = storeio.ErrInvalidWrite
+			return false
 		}
 		if containsNull || arity != int(b.exact.N) {
-			continue
+			return true
 		}
-		if owner, ok := b.owners.get(byteview.Bytes(term)); ok {
+		count := d.rows
+		if owner, ok := b.owners.get(term); ok {
 			if _, moved := changed[owner]; !moved {
 				count++
 			}
 		}
 		if count > 1 {
-			return store.ErrUniqueIndexViolation
+			deltaErr = store.ErrUniqueIndexViolation
+			return false
 		}
+		return true
+	})
+	if deltaErr != nil {
+		return deltaErr
 	}
 	// The moved buckets' terms now name their owners, so a later delta is
 	// checked against the state this one accepted.
@@ -178,13 +191,14 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 			}
 		}
 	}
-	for term := range rows {
-		arity, containsNull, _ := primaryExactTermArityAndNull(byteview.Bytes(term))
+	deltas.Iterate(func(term []byte, d onlineUniqueTermDelta) bool {
+		arity, containsNull, _ := primaryExactTermArityAndNull(term)
 		if containsNull || arity != int(b.exact.N) {
-			continue
+			return true
 		}
-		b.owners.set(byteview.Bytes(term), holder[term])
-	}
+		b.owners.set(term, d.holder)
+		return true
+	})
 	return nil
 }
 

@@ -376,7 +376,7 @@ func checkpointGroupTestStageUncertifiedAtMarkerEpoch(
 		1,
 		1,
 		members[:1],
-		map[string]*WriteBatch{members[0].Name: write},
+		writeBatchIndex{members: members[:1], batches: []*WriteBatch{write}},
 		TxnLimits{MaxTables: 1, MaxDocuments: 1, MaxBytes: 1 << 20},
 	); err != nil {
 		t.Fatal(err)

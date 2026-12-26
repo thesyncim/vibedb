@@ -663,16 +663,21 @@ func TestDurableDatabaseCloseRetainsOwnershipUntilSnapshotRelease(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry := db.collections["orders"]
+	idx, ok := db.collectionIdx.GetString("orders")
+	if !ok {
+		_ = snapshot.Close()
+		t.Fatal("missing orders entry")
+	}
+	entry := &db.entries[idx]
 	first := db.Close()
 	if !errors.Is(first, storeio.ErrLeasesActive) {
 		_ = snapshot.Close()
 		t.Fatalf("first Database.Close = %v, want %v", first, storeio.ErrLeasesActive)
 	}
-	if db.CloseCompleted() || db.state != databaseClosing || db.collections == nil || entry.isCloseDone() {
+	if db.CloseCompleted() || db.state != databaseClosing || len(db.entries) == 0 || entry.isCloseDone() {
 		_ = snapshot.Close()
-		t.Fatalf("incomplete database close = completed %v state %v tables nil %v entry done %v",
-			db.CloseCompleted(), db.state, db.collections == nil, entry.isCloseDone())
+		t.Fatalf("incomplete database close = completed %v state %v entries len %d entry done %v",
+			db.CloseCompleted(), db.state, len(db.entries), entry.isCloseDone())
 	}
 	if _, err := entry.file.Stat(); err != nil {
 		_ = snapshot.Close()
@@ -693,9 +698,9 @@ func TestDurableDatabaseCloseRetainsOwnershipUntilSnapshotRelease(t *testing.T) 
 	if second != nil {
 		t.Fatalf("retry Database.Close = %v", second)
 	}
-	if !db.CloseCompleted() || db.collections != nil || !entry.isCloseDone() {
-		t.Fatalf("completed database close = completed %v tables nil %v entry done %v",
-			db.CloseCompleted(), db.collections == nil, entry.isCloseDone())
+	if !db.CloseCompleted() || db.entries != nil || !entry.isCloseDone() {
+		t.Fatalf("completed database close = completed %v entries nil %v entry done %v",
+			db.CloseCompleted(), db.entries == nil, entry.isCloseDone())
 	}
 	if _, err := entry.file.Stat(); err == nil {
 		t.Fatal("owner descriptor remained open after completed teardown")

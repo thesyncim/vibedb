@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
@@ -666,14 +667,14 @@ func (b *onlineIndexBuild) validateUnique() error {
 // the one that the checked order says, unless the term moved since.
 type onlineUniqueOwners struct {
 	order *onlineIndexOrder
-	moved map[string]storeio.BucketID
+	moved bytemap.Table[storeio.BucketID]
 }
 
 // onlineUniqueNoOwner marks a term that lost its row.
 const onlineUniqueNoOwner = ^storeio.BucketID(0)
 
 func (o *onlineUniqueOwners) get(term []byte) (storeio.BucketID, bool) {
-	if bucket, ok := o.moved[string(term)]; ok {
+	if bucket, ok := o.moved.Get(term); ok {
 		return bucket, bucket != onlineUniqueNoOwner
 	}
 	if o.order == nil {
@@ -696,8 +697,5 @@ func (o *onlineUniqueOwners) get(term []byte) (storeio.BucketID, bool) {
 }
 
 func (o *onlineUniqueOwners) set(term []byte, bucket storeio.BucketID) {
-	if o.moved == nil {
-		o.moved = make(map[string]storeio.BucketID)
-	}
-	o.moved[string(term)] = bucket
+	o.moved.Put(term, bucket)
 }

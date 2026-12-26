@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tablename"
 )
@@ -142,16 +143,18 @@ type Database struct {
 	fileMode   os.FileMode
 	registryID uint64
 
-	mu          sync.RWMutex
-	state       databaseCloseState
-	closeErr    error
-	collections map[string]*databaseEntry
+	mu            sync.RWMutex
+	state         databaseCloseState
+	closeErr      error
+	collectionIdx bytemap.Table[uint32]
+	entries       []databaseEntry
+	freeEntries   []uint32
 
-	// order is the table set in name order. snapshotOrder contains the
-	// same handles in their process-global gate order. Both are rebuilt on
-	// catalog mutation so SnapshotInto remains allocation-free while results
-	// and catalog iteration stay name ordered.
-	order         []*databaseEntry
+	// order holds live entry indices in name order. snapshotOrder contains
+	// the same handles in their process-global gate order. Both are rebuilt
+	// on catalog mutation so SnapshotInto remains allocation-free while
+	// results and catalog iteration stay name ordered.
+	order         []uint32
 	snapshotOrder []*Table
 
 	// catalogSnap is the immutable RCU view served to wait-free readers
@@ -160,9 +163,14 @@ type Database struct {
 	catalogSnap atomic.Pointer[databaseCatalogSnapshot]
 }
 
+type databaseCatalogEntry struct {
+	name       string
+	collection *Table
+}
+
 type databaseCatalogSnapshot struct {
 	state databaseCloseState
-	order []*databaseEntry // immutable, sorted by entry.name, excludes deleting
+	order []databaseCatalogEntry // immutable, sorted by name, excludes deleting
 }
 
 var nextDatabaseRegistryID atomic.Uint64
@@ -171,9 +179,16 @@ func (d *Database) publishSnapshotLocked() {
 	if d == nil {
 		return
 	}
-	var order []*databaseEntry
+	var order []databaseCatalogEntry
 	if d.state == databaseOpen && len(d.order) != 0 {
-		order = slices.Clone(d.order)
+		order = make([]databaseCatalogEntry, len(d.order))
+		for i, idx := range d.order {
+			entry := &d.entries[idx]
+			order[i] = databaseCatalogEntry{
+				name:       entry.name,
+				collection: entry.collection,
+			}
+		}
 	}
 	d.catalogSnap.Store(&databaseCatalogSnapshot{
 		state: d.state,
@@ -330,8 +345,7 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 	}
 	d := &Database{
 		dir: dir, fileMode: fileMode,
-		registryID:  nextDatabaseRegistryID.Add(1),
-		collections: make(map[string]*databaseEntry),
+		registryID: nextDatabaseRegistryID.Add(1),
 	}
 	opened := make([]*Table, 0, len(items))
 	for _, item := range items {
@@ -370,9 +384,11 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 			))
 		}
 		collection.setTinSidecarPath(tinSidecarPath(filepath.Join(d.dir, base)))
-		d.collections[name] = &databaseEntry{
+		idx := uint32(len(d.entries))
+		d.entries = append(d.entries, databaseEntry{
 			name: name, filename: base, collection: collection, file: file,
-		}
+		})
+		d.collectionIdx.PutString(name, idx)
 		opened = append(opened, collection)
 	}
 	if err := validateOrphanRecoveryJournals(
@@ -412,8 +428,9 @@ func abortDatabaseOpen(
 ) error {
 	cleanupErr := error(nil)
 	if d != nil {
-		for _, entry := range d.collections {
-			if entry == nil {
+		for i := range d.entries {
+			entry := &d.entries[i]
+			if entry.collection == nil && entry.file == nil {
 				continue
 			}
 			if entry.collection != nil {
@@ -425,7 +442,9 @@ func abortDatabaseOpen(
 				cleanupErr = errors.Join(cleanupErr, entry.file.Close())
 			}
 		}
-		d.collections = nil
+		_ = d.collectionIdx.Close()
+		d.entries = nil
+		d.freeEntries = nil
 		d.order = nil
 		d.snapshotOrder = nil
 	}
@@ -548,7 +567,7 @@ func (d *Database) CreateTable(name string, options Options) (*Table, error) {
 	if log := lookupDatabaseTxnLog(d); log != nil && log.checkpointGroupMutationFenced() {
 		return nil, ErrCheckpointGroupOwned
 	}
-	if _, exists := d.collections[name]; exists {
+	if _, exists := d.collectionIdx.GetString(name); exists {
 		return nil, ErrTableExists
 	}
 	filename, _ := tablename.Encode(name)
@@ -588,11 +607,20 @@ func (d *Database) CreateTable(name string, options Options) (*Table, error) {
 		}
 	}
 	collection.setTinSidecarPath(tinSidecarPath(path))
-	entry := &databaseEntry{
+	entryVal := databaseEntry{
 		name: strings.Clone(name), filename: filename,
 		collection: collection, file: file,
 	}
-	d.collections[entry.name] = entry
+	var idx uint32
+	if n := len(d.freeEntries); n > 0 {
+		idx = d.freeEntries[n-1]
+		d.freeEntries = d.freeEntries[:n-1]
+		d.entries[idx] = entryVal
+	} else {
+		idx = uint32(len(d.entries))
+		d.entries = append(d.entries, entryVal)
+	}
+	d.collectionIdx.PutString(entryVal.name, idx)
 	d.reorder()
 	return collection, nil
 }
@@ -670,10 +698,11 @@ func (d *Database) DropTable(name string) error {
 	if log := lookupDatabaseTxnLog(d); log != nil && log.checkpointGroupMutationFenced() {
 		return ErrCheckpointGroupOwned
 	}
-	entry, ok := d.collections[name]
+	idx, ok := d.collectionIdx.GetString(name)
 	if !ok {
 		return nil
 	}
+	entry := &d.entries[idx]
 	if !entry.isDeleting() {
 		if err := d.retireTableBeforeDrop(entry); err != nil {
 			return err
@@ -717,7 +746,9 @@ func (d *Database) DropTable(name string) error {
 	if log := lookupDatabaseTxnLog(d); log != nil {
 		log.unregisterTable(entry.collection)
 	}
-	delete(d.collections, name)
+	d.collectionIdx.DeleteString(name)
+	*entry = databaseEntry{}
+	d.freeEntries = append(d.freeEntries, idx)
 	d.reorder()
 	return closeErr
 }
@@ -810,7 +841,11 @@ func (d *Database) Close() error {
 		}
 	}
 	var retryable error
-	for _, entry := range d.collections {
+	for i := range d.entries {
+		entry := &d.entries[i]
+		if entry.collection == nil && entry.file == nil {
+			continue
+		}
 		err := entry.close()
 		if !entry.isCloseDone() {
 			retryable = errors.Join(retryable, err)
@@ -821,7 +856,9 @@ func (d *Database) Close() error {
 	if retryable != nil {
 		return errors.Join(d.closeErr, retryable)
 	}
-	d.collections = nil
+	_ = d.collectionIdx.Close()
+	d.entries = nil
+	d.freeEntries = nil
 	d.state = databaseClosed
 	d.publishSnapshotLocked()
 	return d.closeErr
@@ -878,9 +915,10 @@ func (e *databaseEntry) close() error {
 func validateOrphanRecoveryJournals(
 	root *os.Root, items []os.DirEntry, decisions *storeio.TxnDecisions,
 ) error {
-	present := make(map[string]struct{}, len(items))
+	var present bytemap.Set
+	present.Reserve(len(items))
 	for _, item := range items {
-		present[item.Name()] = struct{}{}
+		present.AddString(item.Name())
 	}
 	for _, item := range items {
 		base := item.Name()
@@ -888,7 +926,7 @@ func validateOrphanRecoveryJournals(
 			continue
 		}
 		primary := strings.TrimSuffix(base, tablename.JournalSuffix)
-		if _, exists := present[primary]; exists {
+		if present.HasString(primary) {
 			continue
 		}
 		file, err := root.OpenFile(base, os.O_RDONLY, 0)
@@ -925,9 +963,10 @@ func validateOrphanRecoveryJournals(
 }
 
 func removeOrphanRecoveryJournals(dir string, items []os.DirEntry) error {
-	present := make(map[string]struct{}, len(items))
+	var present bytemap.Set
+	present.Reserve(len(items))
 	for _, item := range items {
-		present[item.Name()] = struct{}{}
+		present.AddString(item.Name())
 	}
 	var removedPath string
 	for _, item := range items {
@@ -936,7 +975,7 @@ func removeOrphanRecoveryJournals(dir string, items []os.DirEntry) error {
 			continue
 		}
 		primary := strings.TrimSuffix(base, tablename.JournalSuffix)
-		if _, exists := present[primary]; exists {
+		if present.HasString(primary) {
 			continue
 		}
 		path := filepath.Join(dir, base)
@@ -958,15 +997,16 @@ func removeOrphanRecoveryJournals(dir string, items []os.DirEntry) error {
 func (d *Database) reorder() {
 	d.order = d.order[:0]
 	d.snapshotOrder = d.snapshotOrder[:0]
-	for _, entry := range d.collections {
-		if entry.isDeleting() {
+	for i := range d.entries {
+		entry := &d.entries[i]
+		if entry.collection == nil || entry.isDeleting() {
 			continue
 		}
-		d.order = append(d.order, entry)
+		d.order = append(d.order, uint32(i))
 		d.snapshotOrder = append(d.snapshotOrder, entry.collection)
 	}
-	slices.SortFunc(d.order, func(a, b *databaseEntry) int {
-		return strings.Compare(a.name, b.name)
+	slices.SortFunc(d.order, func(a, b uint32) int {
+		return strings.Compare(d.entries[a].name, d.entries[b].name)
 	})
 	sortTableSnapshotOrder(d.snapshotOrder)
 	d.publishSnapshotLocked()

@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -488,15 +489,15 @@ func validateMissingCheckpointGroupActivation(
 		return fmt.Errorf("%w: missing-certificate membership", ErrCheckpointGroupCorrupt)
 	}
 	seedIndex := -1
-	seenNames := make(map[string]struct{}, len(names))
+	var seenNames bytemap.Set
+	seenNames.Reserve(len(names))
 	for i, name := range names {
 		if name == "" {
 			return fmt.Errorf("%w: empty missing-certificate member name", ErrCheckpointGroupCorrupt)
 		}
-		if _, duplicate := seenNames[name]; duplicate {
+		if !seenNames.AddString(name) {
 			return fmt.Errorf("%w: duplicate missing-certificate member name", ErrCheckpointGroupCorrupt)
 		}
-		seenNames[name] = struct{}{}
 		if name == seedPendingMember {
 			seedIndex = i
 		}

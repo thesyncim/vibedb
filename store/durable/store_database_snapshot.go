@@ -732,7 +732,8 @@ func (d *Database) SnapshotInto(dst *DatabaseSnapshot) error {
 	// skewing. Handle order rather than name order is what lets a capture that
 	// overlaps a caller-owned SnapshotTables avoid the opposite lock order.
 	staged := dst.prepareSnapshotEntries(len(d.order))
-	for i, source := range d.order {
+	for i, idx := range d.order {
+		source := &d.entries[idx]
 		entry := &staged[i]
 		entry.name = source.name
 		entry.snapshot = nil
@@ -750,7 +751,8 @@ func (d *Database) SnapshotInto(dst *DatabaseSnapshot) error {
 	// Final acquisition — pin every member's state and acquire its lease with every gate
 	// held at once, so the captured generations are a set that genuinely
 	// coexisted: no member could publish between the first pin and the last.
-	for i, source := range d.order {
+	for i, idx := range d.order {
+		source := &d.entries[idx]
 		entry := &staged[i]
 		err := source.collection.snapshotGateHeldInto(entry.storage)
 		if err != nil {

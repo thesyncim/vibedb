@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -19,7 +20,7 @@ type checkpointGroupBatchWorkspace struct {
 	privateWrites []WriteBatch
 	members       []NamedTable
 	database      *DatabaseBatch
-	byName        map[string]*WriteBatch
+	nameIdx       bytemap.Table[uint32]
 	writeBackings []writeBatchWorkspace
 	batches       []*WriteBatch
 	dirty         []NamedTable
@@ -70,10 +71,12 @@ func (workspace *checkpointGroupBatchWorkspace) prepareBatch(members []NamedTabl
 			}
 		}
 	}
-	if workspace.byName == nil {
-		workspace.byName = make(map[string]*WriteBatch, len(members))
+	useNameIdx := len(members) > 8
+	if useNameIdx {
+		workspace.nameIdx.Reset()
+		workspace.nameIdx.Reserve(len(members))
 	} else {
-		clear(workspace.byName)
+		workspace.nameIdx.Reset()
 	}
 	if cap(workspace.writeBackings) < len(members) {
 		workspace.writeBackings = make([]writeBatchWorkspace, len(members))
@@ -116,9 +119,15 @@ func (workspace *checkpointGroupBatchWorkspace) prepareBatch(members []NamedTabl
 		write.writeBatchWorkspace = backing
 		backing.owner = write
 		workspace.batches[index] = write
-		workspace.byName[member.Name] = write
+		if useNameIdx {
+			workspace.nameIdx.PutString(member.Name, uint32(index))
+		}
 	}
-	database.byName = workspace.byName
+	if useNameIdx {
+		database.nameIdx = &workspace.nameIdx
+	} else {
+		database.nameIdx = nil
+	}
 	database.members = members
 	database.batches = workspace.batches
 	database.owner = database
@@ -138,7 +147,7 @@ func (workspace *checkpointGroupBatchWorkspace) release() {
 		workspace.writeBackings[index].collection = nil
 		workspace.batches[index] = nil
 	}
-	clear(workspace.byName)
+	workspace.nameIdx.Reset()
 	clear(workspace.dirty)
 	workspace.batches = workspace.batches[:0]
 	workspace.dirty = workspace.dirty[:0]
@@ -168,7 +177,7 @@ func (g *CheckpointGroup) Seed(
 	if err := g.checkUsableLocked(); err != nil {
 		return err
 	}
-	owned := g.byName[member.Name]
+	owned := g.memberByName(member.Name)
 	if owned == nil || owned != member.Table || member.Name != seed.Member ||
 		g.seedApplied != applied || g.seedState != stateCommitment ||
 		g.seedMember != memberDigest {
@@ -217,7 +226,8 @@ func (g *CheckpointGroup) Seed(
 		return err
 	}
 	dirty := []NamedTable{{Name: member.Name, Table: owned}}
-	byName := map[string]*WriteBatch{member.Name: wb}
+	dirtyBatches := []*WriteBatch{wb}
+	batchIdx := writeBatchIndex{members: dirty, batches: dirtyBatches}
 	for attempt := 0; attempt < 2; attempt++ {
 		room, roomErr := g.markerRoomLocked(1)
 		if roomErr != nil {
@@ -237,7 +247,7 @@ func (g *CheckpointGroup) Seed(
 			}
 			continue
 		}
-		err = g.commitTransitionLocked(1, applied, dirty, byName, limits)
+		err = g.commitTransitionLocked(1, applied, dirty, batchIdx, limits)
 		if errors.Is(err, ErrCheckpointGroupPressure) {
 			if err := g.checkpointLocked(); err != nil {
 				return err
@@ -394,7 +404,7 @@ func (g *CheckpointGroup) updateLocked(
 	for i, member := range ordered {
 		if i < len(g.members) && g.members[i].name == member.Name && g.members[i].collection == member.Table {
 			// Common ordered path avoids a map lookup.
-		} else if owned := g.byName[member.Name]; owned == nil || owned != member.Table {
+		} else if owned := g.memberByName(member.Name); owned == nil || owned != member.Table {
 			return fmt.Errorf(
 				"%w: member %q is outside the fixed group",
 				ErrCheckpointGroupOwned, member.Name,
@@ -522,7 +532,7 @@ func (g *CheckpointGroup) updateLocked(
 				return ErrTxnTooLarge
 			}
 		}
-		err = g.commitTransitionLocked(g.txn+1, update.lastApplied, dirty, batch.byName, limits)
+		err = g.commitTransitionLocked(g.txn+1, update.lastApplied, dirty, batch.batchIndex(), limits)
 		if isExactCheckpointGroupCertificationRequired(err) {
 			if certificationRetry {
 				return err
@@ -588,7 +598,7 @@ func (g *CheckpointGroup) commitTransitionLocked(
 	txnID uint64,
 	applied uint64,
 	dirty []NamedTable,
-	byName map[string]*WriteBatch,
+	batches writeBatchIndex,
 	limits TxnLimits,
 ) (err error) {
 	log := g.log
@@ -640,7 +650,7 @@ func (g *CheckpointGroup) commitTransitionLocked(
 			return fmt.Errorf("vibedb: table %q persistence: %w", order[i].Name, failure)
 		}
 	}
-	if err := canonicalizePrimaryTransactionBatches(dirty, byName, limits); err != nil {
+	if err := canonicalizePrimaryTransactionBatches(dirty, batches, limits); err != nil {
 		return err
 	}
 	if cap(g.batch.staged) < len(order) {
@@ -662,7 +672,7 @@ func (g *CheckpointGroup) commitTransitionLocked(
 	}()
 	for i := range order {
 		c := order[i].Table
-		st, stageErr := c.stagePrimaryBatchConditionalLocked(byName[order[i].Name])
+		st, stageErr := c.stagePrimaryBatchConditionalLocked(batches.get(order[i].Name))
 		if stageErr != nil {
 			return stageErr
 		}

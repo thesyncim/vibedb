@@ -102,7 +102,7 @@ func TestTxnIdleBatchDetachesTables(t *testing.T) {
 		if err := ApplyTableWrites(log, members, TxnLimits{}, func(string) ([]byte, []byte, bool, bool) { return nil, nil, false, false }); err != nil {
 			t.Fatal(err)
 		}
-		if log.idleBatch != ws || ws.writeBackings[0].collection != nil || ws.members[0].Table != nil || len(ws.byName) != 0 {
+		if log.idleBatch != ws || ws.writeBackings[0].collection != nil || ws.members[0].Table != nil || ws.nameIdx.Len() != 0 {
 			t.Fatal("workspace missing or retains table")
 		}
 		runtime.GC()

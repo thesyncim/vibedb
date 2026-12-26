@@ -8,6 +8,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
 )
@@ -236,36 +237,42 @@ func BuildTableDictBSI(s *Snapshot, cols []string, maxCard int, scratch *ColumnB
 		ptrs[i] = cp
 	}
 
-	vals := make([][][]byte, len(cols))
+	valIDs := make([][]uint32, len(cols))
 	valid := make([][]bool, len(cols))
 	supported := make([]bool, len(cols))
-	seen := make([]map[string][]byte, len(cols))
+	seen := make([]bytemap.Table[uint32], len(cols))
+	dict := make([]bytemap.OrderedSlab, len(cols))
 	for i := range cols {
 		supported[i] = true
-		seen[i] = make(map[string][]byte)
 	}
 	var totalRows uint64
 
+	dropCol := func(c int) {
+		supported[c] = false
+		valIDs[c], valid[c] = nil, nil
+		seen[c] = bytemap.Table[uint32]{}
+		dict[c] = bytemap.OrderedSlab{}
+	}
+
 	recordVal := func(c int, s []byte, isNull bool) {
 		if isNull {
-			vals[c] = append(vals[c], nil)
+			valIDs[c] = append(valIDs[c], 0)
 			valid[c] = append(valid[c], false)
 			return
 		}
-		if existing, ok := seen[c][string(s)]; ok {
-			vals[c] = append(vals[c], existing)
+		if id, ok := seen[c].Get(s); ok {
+			valIDs[c] = append(valIDs[c], id)
 			valid[c] = append(valid[c], true)
 			return
 		}
-		if len(seen[c]) >= maxCard {
-			supported[c] = false
-			vals[c], valid[c], seen[c] = nil, nil, nil
+		if seen[c].Len() >= maxCard {
+			dropCol(c)
 			return
 		}
-		cp := make([]byte, len(s))
-		copy(cp, s)
-		seen[c][string(cp)] = cp
-		vals[c] = append(vals[c], cp)
+		id := uint32(dict[c].Len())
+		dict[c].Append(s)
+		seen[c].Put(s, id)
+		valIDs[c] = append(valIDs[c], id)
 		valid[c] = append(valid[c], true)
 	}
 
@@ -283,8 +290,7 @@ func BuildTableDictBSI(s *Snapshot, cols []string, maxCard int, scratch *ColumnB
 				}
 			case storeio.ColumnBlockInts:
 				// Pure integer column is not a string dictionary column.
-				supported[c] = false
-				vals[c], valid[c], seen[c] = nil, nil, nil
+				dropCol(c)
 			case storeio.ColumnBlockDict:
 				// Decode each dictionary entry once per block.
 				decoded := make([][]byte, len(cb.Entries))
@@ -300,8 +306,7 @@ func BuildTableDictBSI(s *Snapshot, cols []string, maxCard int, scratch *ColumnB
 					isNullEntry[ei] = isNull
 				}
 				if !entryOK {
-					supported[c] = false
-					vals[c], valid[c], seen[c] = nil, nil, nil
+					dropCol(c)
 					continue
 				}
 				vi := 0
@@ -331,15 +336,13 @@ func BuildTableDictBSI(s *Snapshot, cols []string, maxCard int, scratch *ColumnB
 					vi++
 					v, ok, isNull := parseStrictJSONString(cb.Data[sp.Start:sp.End])
 					if !ok {
-						supported[c] = false
-						vals[c], valid[c], seen[c] = nil, nil, nil
+						dropCol(c)
 						break
 					}
 					recordVal(c, v, isNull)
 				}
 			default:
-				supported[c] = false
-				vals[c], valid[c], seen[c] = nil, nil, nil
+				dropCol(c)
 			}
 		}
 		return nil
@@ -353,8 +356,7 @@ func BuildTableDictBSI(s *Snapshot, cols []string, maxCard int, scratch *ColumnB
 			}
 			v, found, err := ptrs[c].GetRaw(doc)
 			if err != nil {
-				supported[c] = false
-				vals[c], valid[c], seen[c] = nil, nil, nil
+				dropCol(c)
 				continue
 			}
 			if !found {
@@ -363,8 +365,7 @@ func BuildTableDictBSI(s *Snapshot, cols []string, maxCard int, scratch *ColumnB
 			}
 			sv, ok, isNull := parseStrictJSONString(v.Bytes())
 			if !ok {
-				supported[c] = false
-				vals[c], valid[c], seen[c] = nil, nil, nil
+				dropCol(c)
 				continue
 			}
 			recordVal(c, sv, isNull)
@@ -377,6 +378,7 @@ func BuildTableDictBSI(s *Snapshot, cols []string, maxCard int, scratch *ColumnB
 	}
 
 	var dictSc storeio.DictBSIScratch
+	var colVals [][]byte
 	idx := &TableDictBSIIndex{
 		Identity: snapshotIdentityOf(s),
 		RowCount: totalRows,
@@ -388,7 +390,21 @@ func BuildTableDictBSI(s *Snapshot, cols []string, maxCard int, scratch *ColumnB
 		if !supported[c] {
 			continue
 		}
-		raw, err := storeio.BuildDictBSIInto(nil, vals[c], valid[c], maxCard, &dictSc)
+		ids := valIDs[c]
+		vflags := valid[c]
+		if cap(colVals) < len(ids) {
+			colVals = make([][]byte, len(ids))
+		} else {
+			colVals = colVals[:len(ids)]
+		}
+		for i, id := range ids {
+			if vflags[i] {
+				colVals[i] = dict[c].Get(int(id))
+			} else {
+				colVals[i] = nil
+			}
+		}
+		raw, err := storeio.BuildDictBSIInto(nil, colVals, vflags, maxCard, &dictSc)
 		if errors.Is(err, storeio.ErrVBD1HighCard) {
 			continue
 		}

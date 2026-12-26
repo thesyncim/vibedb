@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -365,15 +366,10 @@ func newWALBackedCheckpointGroup(
 		return nil, errors.Join(err, rv.Close())
 	}
 
-	byName := make(map[string]*Table, len(ordered))
-	for _, member := range ordered {
-		byName[member.name] = member.collection
-	}
 	group := &CheckpointGroup{
 		log:                  log,
 		members:              ordered,
 		namedMembers:         checkpointNamedMembers(ordered),
-		byName:               byName,
 		opts:                 options,
 		walBacked:            true,
 		rootVectorCheckpoint: rv,
@@ -381,6 +377,7 @@ func newWALBackedCheckpointGroup(
 		walLineage:           lineage,
 		rootVectorSequence:   selected.Sequence,
 	}
+	group.rebuildNameIndex()
 	for _, collection := range order {
 		collection.checkpointGroup.Store(group)
 	}
@@ -617,16 +614,16 @@ func openTablesWithWALBackedCheckpointGroupWithMembership(
 
 	collections := make([]*Table, len(requests))
 	freshTarget := make([]bool, len(requests))
-	seenNames := make(map[string]struct{}, len(requests))
+	var seenNames bytemap.Set
+	seenNames.Reserve(len(requests))
 	seenStores := make(map[[16]byte]int, len(requests))
 	for i := range requests {
 		if names[i] == "" {
 			return abort(collections[:i], ErrTableName)
 		}
-		if _, dup := seenNames[names[i]]; dup {
+		if !seenNames.AddString(names[i]) {
 			return abort(collections[:i], fmt.Errorf("%w: duplicate member %q", ErrTxnTable, names[i]))
 		}
-		seenNames[names[i]] = struct{}{}
 		digest := sha256.Sum256([]byte(names[i]))
 		target, inSource := targetsByDigest[digest]
 		isKeptMember := inSource
@@ -795,15 +792,10 @@ func openTablesWithWALBackedCheckpointGroupWithMembership(
 		log.registerTable(collection)
 	}
 
-	byName := make(map[string]*Table, len(members))
-	for _, member := range members {
-		byName[member.name] = member.collection
-	}
 	group := &CheckpointGroup{
 		log:                  log,
 		members:              members,
 		namedMembers:         checkpointNamedMembers(members),
-		byName:               byName,
 		opts:                 options,
 		walBacked:            true,
 		rootVectorCheckpoint: rv,
@@ -813,6 +805,7 @@ func openTablesWithWALBackedCheckpointGroupWithMembership(
 		applied:              vector.Cut.Applied,
 		txn:                  vector.Cut.Applied,
 	}
+	group.rebuildNameIndex()
 	group.certApplied.Store(vector.Cut.Applied)
 	group.certTxn.Store(vector.Cut.Applied)
 	group.foldedTxn.Store(vector.Cut.Applied)
@@ -898,8 +891,11 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 		return fmt.Errorf("%w: transition has no durable mutation", ErrCheckpointGroupSequence)
 	}
 	defer g.batch.release()
-	for _, member := range members {
-		if owned := g.byName[member.Name]; owned == nil || owned != member.Table {
+	for i, member := range members {
+		if i < len(g.members) && g.members[i].name == member.Name && g.members[i].collection == member.Table {
+			continue
+		}
+		if owned := g.memberByName(member.Name); owned == nil || owned != member.Table {
 			return fmt.Errorf(
 				"%w: member %q is outside the fixed group",
 				ErrCheckpointGroupOwned, member.Name,
@@ -936,8 +932,8 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 	dirty := g.batch.dirty[:0]
 	totalDocs := 0
 	var totalBytes int64
-	for _, member := range members {
-		wb := batch.byName[member.Name]
+	for i, member := range members {
+		wb := batch.batches[i]
 		if wb.Len() == 0 {
 			continue
 		}
@@ -959,7 +955,7 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 	certificationRetry := false
 	pressureRetry := false
 	for attempt := 0; attempt < 3; attempt++ {
-		err = g.commitTransitionWALBackedLocked(g.txn+1, update.lastApplied, dirty, batch.byName, limits)
+		err = g.commitTransitionWALBackedLocked(g.txn+1, update.lastApplied, dirty, batch.batchIndex(), limits)
 		if isExactCheckpointGroupCertificationRequired(err) {
 			if certificationRetry {
 				return err
@@ -1020,7 +1016,7 @@ func (g *CheckpointGroup) commitTransitionWALBackedLocked(
 	txnID uint64,
 	applied uint64,
 	dirty []NamedTable,
-	byName map[string]*WriteBatch,
+	batches writeBatchIndex,
 	limits TxnLimits,
 ) (err error) {
 	log := g.log
@@ -1058,7 +1054,7 @@ func (g *CheckpointGroup) commitTransitionWALBackedLocked(
 			return ErrCheckpointGroupOwned
 		}
 	}
-	if err := canonicalizePrimaryTransactionBatches(dirty, byName, limits); err != nil {
+	if err := canonicalizePrimaryTransactionBatches(dirty, batches, limits); err != nil {
 		return err
 	}
 	if cap(g.batch.staged) < len(order) {
@@ -1080,7 +1076,7 @@ func (g *CheckpointGroup) commitTransitionWALBackedLocked(
 	}()
 	for i := range order {
 		c := order[i].Table
-		st, stageErr := c.stagePrimaryBatchConditionalLocked(byName[order[i].Name])
+		st, stageErr := c.stagePrimaryBatchConditionalLocked(batches.get(order[i].Name))
 		if stageErr != nil {
 			return stageErr
 		}

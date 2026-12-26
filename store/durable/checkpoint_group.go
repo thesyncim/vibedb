@@ -9,6 +9,8 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // A CheckpointGroup is the fixed-membership durability owner used by local
@@ -374,7 +376,7 @@ type CheckpointGroup struct {
 	// members whose join or leave no published vector has settled yet.
 	memberIntents []checkpointMemberIntent
 	namedMembers  []NamedTable
-	byName        map[string]*Table
+	nameIdx       bytemap.Table[uint32]
 	opts          CheckpointGroupOptions
 	file          *os.File
 	fileInfo      os.FileInfo
@@ -438,6 +440,26 @@ type CheckpointGroup struct {
 	// WAL-backed checkpoint (the replay a crash would cost). It is protected
 	// by mu.
 	walBackedLogicalBytes uint64
+}
+
+func (g *CheckpointGroup) rebuildNameIndex() {
+	g.nameIdx.Reset()
+	g.nameIdx.Reserve(len(g.members))
+	for i := range g.members {
+		if g.members[i].leftAt == 0 {
+			g.nameIdx.PutString(g.members[i].name, uint32(i))
+		}
+	}
+}
+
+func (g *CheckpointGroup) memberByName(name string) *Table {
+	if idx, ok := g.nameIdx.GetString(name); ok && int(idx) < len(g.members) {
+		m := &g.members[idx]
+		if m.leftAt == 0 && m.name == name {
+			return m.collection
+		}
+	}
+	return nil
 }
 
 // checkpointGroupFaultPoint is a package test seam. Production leaves the hook
