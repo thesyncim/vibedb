@@ -64,26 +64,29 @@ func main() {
 		os.Exit(2)
 	}
 
-	if _, _, err := pgcompare.FindPostgresBinaries(); err != nil {
+	if err := run(cfg, walSync); err != nil {
 		fmt.Fprintf(os.Stderr, "pgcompare: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func run(cfg pgcompare.Config, walSync string) error {
+	if _, _, err := pgcompare.FindPostgresBinaries(); err != nil {
+		return err
+	}
 	repoRoot, err := os.Getwd()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "pgcompare: getwd: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("getwd: %w", err)
 	}
 	tmpDir, err := os.MkdirTemp("", "vibedb-pgcompare-*")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "pgcompare: mkdirtemp: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("mkdirtemp: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
 	vibeBin := filepath.Join(tmpDir, "vibesrv")
 	if err := pgcompare.BuildVibeServerBinary(repoRoot, vibeBin); err != nil {
-		fmt.Fprintf(os.Stderr, "pgcompare: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 
 	uptimeOut, _ := exec.Command("uptime").Output()
@@ -96,100 +99,48 @@ func main() {
 
 	switch walSync {
 	case "fsync":
-		fsyncCfg := withDefaultConcOps(cfg, 2000)
-		vibeRep, vdb1Rep, err := runEngine("VibeDB (fsync)", false, func() (*pgcompare.ServerProcess, error) {
-			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync")
-		}, fsyncCfg, cfg.VDB1)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync): %v\n", err)
-			os.Exit(1)
-		}
-		pgRep, _, err := runEngine("PG (fsync)", true, func() (*pgcompare.ServerProcess, error) {
-			return pgcompare.StartNativePostgres(tmpDir)
-		}, fsyncCfg, false)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync): %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Print(pgcompare.FormatComparisonTable(vibeRep, pgRep))
-		printPGVacuumNote(pgRep)
-		if cfg.VDB1 && len(vdb1Rep.Metrics) > 0 {
-			fmt.Println()
-			fmt.Println("=== Native VDB1 Binary Wire (VibeDB fsync) ===")
-			fmt.Print(pgcompare.FormatSingleEngineTable(vdb1Rep))
-		}
+		return runMatchedMode("", "fsync", "", vibeBin, tmpDir, cfg, 2000)
 	case "fsync_writethrough":
-		wtCfg := withDefaultConcOps(cfg, 400)
-		vibeRep, vdb1Rep, err := runEngine("VibeDB (fsync_writethrough)", false, func() (*pgcompare.ServerProcess, error) {
-			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync_writethrough")
-		}, wtCfg, cfg.VDB1)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync_writethrough): %v\n", err)
-			os.Exit(1)
-		}
-		pgRep, _, err := runEngine("PG (fsync_writethrough)", true, func() (*pgcompare.ServerProcess, error) {
-			return pgcompare.StartNativePostgresWithSync(tmpDir, "fsync_writethrough")
-		}, wtCfg, false)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync_writethrough): %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Print(pgcompare.FormatComparisonTable(vibeRep, pgRep))
-		printPGVacuumNote(pgRep)
-		if cfg.VDB1 && len(vdb1Rep.Metrics) > 0 {
-			fmt.Println()
-			fmt.Println("=== Native VDB1 Binary Wire (VibeDB fsync_writethrough) ===")
-			fmt.Print(pgcompare.FormatSingleEngineTable(vdb1Rep))
-		}
+		return runMatchedMode("", "fsync_writethrough", "fsync_writethrough", vibeBin, tmpDir, cfg, 400)
 	case "both":
-		fsyncCfg := withDefaultConcOps(cfg, 2000)
-		vibeDef, vdb1Def, err := runEngine("VibeDB (fsync)", false, func() (*pgcompare.ServerProcess, error) {
-			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync")
-		}, fsyncCfg, cfg.VDB1)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync): %v\n", err)
-			os.Exit(1)
-		}
-		pgDef, _, err := runEngine("PG (fsync)", true, func() (*pgcompare.ServerProcess, error) {
-			return pgcompare.StartNativePostgres(tmpDir)
-		}, fsyncCfg, false)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync): %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println("=== Matched mode: fsync ===")
-		fmt.Print(pgcompare.FormatComparisonTable(vibeDef, pgDef))
-		printPGVacuumNote(pgDef)
-		if cfg.VDB1 && len(vdb1Def.Metrics) > 0 {
-			fmt.Println()
-			fmt.Println("=== Native VDB1 Binary Wire (VibeDB fsync) ===")
-			fmt.Print(pgcompare.FormatSingleEngineTable(vdb1Def))
+		if err := runMatchedMode("=== Matched mode: fsync ===", "fsync", "", vibeBin, tmpDir, cfg, 2000); err != nil {
+			return err
 		}
 		fmt.Println()
-		wtCfg := withDefaultConcOps(cfg, 400)
-		vibeFull, vdb1Full, err := runEngine("VibeDB (fsync_writethrough)", false, func() (*pgcompare.ServerProcess, error) {
-			return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, "fsync_writethrough")
-		}, wtCfg, cfg.VDB1)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "pgcompare vibedb (fsync_writethrough): %v\n", err)
-			os.Exit(1)
-		}
-		pgFull, _, err := runEngine("PG (fsync_writethrough)", true, func() (*pgcompare.ServerProcess, error) {
-			return pgcompare.StartNativePostgresWithSync(tmpDir, "fsync_writethrough")
-		}, wtCfg, false)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "pgcompare postgres (fsync_writethrough): %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Println("=== Matched mode: fsync_writethrough (F_FULLFSYNC) ===")
-		fmt.Print(pgcompare.FormatComparisonTable(vibeFull, pgFull))
-		printPGVacuumNote(pgFull)
-		if cfg.VDB1 && len(vdb1Full.Metrics) > 0 {
-			fmt.Println()
-			fmt.Println("=== Native VDB1 Binary Wire (VibeDB fsync_writethrough) ===")
-			fmt.Print(pgcompare.FormatSingleEngineTable(vdb1Full))
-		}
+		return runMatchedMode("=== Matched mode: fsync_writethrough (F_FULLFSYNC) ===", "fsync_writethrough", "fsync_writethrough", vibeBin, tmpDir, cfg, 400)
+	default:
+		return fmt.Errorf("invalid -wal-sync %q", walSync)
 	}
+}
+
+func runMatchedMode(heading, modeLabel, pgSync, vibeBin, tmpDir string, cfg pgcompare.Config, defaultConcOps int) error {
+	modeCfg := withDefaultConcOps(cfg, defaultConcOps)
+	vibeRep, vdb1Rep, err := runEngine("VibeDB ("+modeLabel+")", false, func() (*pgcompare.ServerProcess, error) {
+		return pgcompare.StartVibeDBServerWithSync(vibeBin, tmpDir, modeLabel)
+	}, modeCfg, cfg.VDB1)
+	if err != nil {
+		return fmt.Errorf("vibedb (%s): %w", modeLabel, err)
+	}
+	pgRep, _, err := runEngine("PG ("+modeLabel+")", true, func() (*pgcompare.ServerProcess, error) {
+		if pgSync == "" {
+			return pgcompare.StartNativePostgres(tmpDir)
+		}
+		return pgcompare.StartNativePostgresWithSync(tmpDir, pgSync)
+	}, modeCfg, false)
+	if err != nil {
+		return fmt.Errorf("postgres (%s): %w", modeLabel, err)
+	}
+	if heading != "" {
+		fmt.Println(heading)
+	}
+	fmt.Print(pgcompare.FormatComparisonTable(vibeRep, pgRep))
+	printPGVacuumNote(pgRep)
+	if cfg.VDB1 && len(vdb1Rep.Metrics) > 0 {
+		fmt.Println()
+		fmt.Printf("=== Native VDB1 Binary Wire (VibeDB %s) ===\n", modeLabel)
+		fmt.Print(pgcompare.FormatSingleEngineTable(vdb1Rep))
+	}
+	return nil
 }
 
 func printPGVacuumNote(pgRep pgcompare.EngineReport) {
@@ -247,20 +198,28 @@ func runEngine(name string, isPostgres bool, start func() (*pgcompare.ServerProc
 	var preVacKB, postVacKB int64
 	var vacDur time.Duration
 	if runErr == nil && cfg.IsPostgres && cfg.PGVacuumFull {
-		preVacKB, _ = pgcompare.DirSizeKB(srv.DataDir)
-		vacClient, dialErr := pgcompare.DialPG(srv.Addr, srv.User, srv.Database, 5*time.Second)
-		if dialErr != nil {
-			runErr = fmt.Errorf("dial for final VACUUM FULL: %w", dialErr)
+		var szErr error
+		preVacKB, szErr = pgcompare.DirSizeKB(srv.DataDir)
+		if szErr != nil {
+			runErr = fmt.Errorf("measure pre-vacuum data dir: %w", szErr)
 		} else {
-			vacDur, runErr = pgcompare.VacuumFullAnalyzePG(vacClient)
-			_ = vacClient.Close()
+			vacClient, dialErr := pgcompare.DialPG(srv.Addr, srv.User, srv.Database, 5*time.Second)
+			if dialErr != nil {
+				runErr = fmt.Errorf("dial for final VACUUM FULL: %w", dialErr)
+			} else {
+				vacDur, runErr = pgcompare.VacuumFullAnalyzePG(vacClient)
+				_ = vacClient.Close()
+			}
 		}
 	}
 	_ = srv.Stop()
 	if runErr != nil {
 		return pgcompare.EngineReport{}, pgcompare.EngineReport{}, runErr
 	}
-	sizeKB, _ := pgcompare.DirSizeKB(srv.DataDir)
+	sizeKB, err := pgcompare.DirSizeKB(srv.DataDir)
+	if err != nil {
+		return pgcompare.EngineReport{}, pgcompare.EngineReport{}, fmt.Errorf("measure data dir: %w", err)
+	}
 	if cfg.IsPostgres && cfg.PGVacuumFull {
 		postVacKB = sizeKB
 		sizeKB = preVacKB

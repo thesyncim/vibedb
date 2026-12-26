@@ -1,7 +1,12 @@
 package pgcompare
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
 	"errors"
+	"io"
+	"net"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -130,6 +135,184 @@ func TestPGCompareHelpers(t *testing.T) {
 	}
 	if n, ok := ParseRowCountSuffix("INSERT 0 42"); !ok || n != 42 {
 		t.Fatalf("ParseRowCountSuffix got (%d, %v), want (42, true)", n, ok)
+	}
+	if _, err := decodeDataRowText([]byte{0}, "NULL"); err == nil {
+		t.Fatal("decodeDataRowText accepted truncated header")
+	}
+	if _, err := decodeDataRowText([]byte{0, 1, 0, 0}, "NULL"); err == nil {
+		t.Fatal("decodeDataRowText accepted truncated column length")
+	}
+	if _, err := decodeDataRowText([]byte{0, 1, 0, 0, 0, 5, 'a', 'b'}, "NULL"); err == nil {
+		t.Fatal("decodeDataRowText accepted truncated column value")
+	}
+	row, err := decodeDataRowText([]byte{0, 2, 0, 0, 0, 2, 'o', 'k', 0xff, 0xff, 0xff, 0xff}, "<NULL>")
+	if err != nil || !slices.Equal(row, []string{"ok", "<NULL>"}) {
+		t.Fatalf("decodeDataRowText got (%v, %v), want ([ok <NULL>], nil)", row, err)
+	}
+	pgErr := parsePGError([]byte("C42P01\x00Mmissing table\x00Ddetail text"))
+	if pgErr == nil || !strings.Contains(pgErr.Error(), "42P01") || !strings.Contains(pgErr.Error(), "missing table") || !strings.Contains(pgErr.Error(), "detail text") {
+		t.Fatalf("parsePGError unexpected error: %v", pgErr)
+	}
+}
+
+func TestPGClientSimpleRowsAndCopy(t *testing.T) {
+	cConn, sConn := net.Pipe()
+	defer cConn.Close()
+	defer sConn.Close()
+
+	writeMsg := func(w io.Writer, tag byte, body []byte) error {
+		var hdr [5]byte
+		hdr[0] = tag
+		binary.BigEndian.PutUint32(hdr[1:5], uint32(len(body)+4))
+		if _, err := w.Write(hdr[:]); err != nil {
+			return err
+		}
+		if len(body) > 0 {
+			_, err := w.Write(body)
+			return err
+		}
+		return nil
+	}
+	readMsg := func(r *bufio.Reader) (byte, []byte, error) {
+		var hdr [5]byte
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			return 0, nil, err
+		}
+		n := int(binary.BigEndian.Uint32(hdr[1:5])) - 4
+		buf := make([]byte, n)
+		if n > 0 {
+			if _, err := io.ReadFull(r, buf); err != nil {
+				return 0, nil, err
+			}
+		}
+		return hdr[0], buf, nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		defer close(errCh)
+		defer sConn.Close()
+		br := bufio.NewReader(sConn)
+		// Startup message.
+		var lenBuf [4]byte
+		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
+			errCh <- err
+			return
+		}
+		rem := make([]byte, binary.BigEndian.Uint32(lenBuf[:])-4)
+		if _, err := io.ReadFull(br, rem); err != nil {
+			errCh <- err
+			return
+		}
+		if err := writeMsg(sConn, 'R', []byte{0, 0, 0, 0}); err != nil {
+			errCh <- err
+			return
+		}
+		if err := writeMsg(sConn, 'Z', []byte{'I'}); err != nil {
+			errCh <- err
+			return
+		}
+
+		// QuerySimpleRows.
+		tag, _, err := readMsg(br)
+		if err != nil || tag != 'Q' {
+			errCh <- errors.New("expected Q for QuerySimpleRows")
+			return
+		}
+		var dr bytes.Buffer
+		_ = binary.Write(&dr, binary.BigEndian, uint16(2))
+		_ = binary.Write(&dr, binary.BigEndian, int32(2))
+		dr.WriteString("42")
+		_ = binary.Write(&dr, binary.BigEndian, int32(-1))
+		if err := writeMsg(sConn, 'D', dr.Bytes()); err != nil {
+			errCh <- err
+			return
+		}
+		if err := writeMsg(sConn, 'Z', []byte{'I'}); err != nil {
+			errCh <- err
+			return
+		}
+
+		// CopyIn.
+		if tag, _, err := readMsg(br); err != nil || tag != 'Q' {
+			errCh <- errors.New("expected Q for CopyIn")
+			return
+		}
+		if err := writeMsg(sConn, 'G', []byte{0, 0, 0}); err != nil {
+			errCh <- err
+			return
+		}
+		var got bytes.Buffer
+		for {
+			tag, body, err := readMsg(br)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if tag == 'c' {
+				break
+			}
+			if tag != 'd' {
+				errCh <- errors.New("expected d frame")
+				return
+			}
+			got.Write(body)
+		}
+		if got.String() != "hello\tworld\n" {
+			errCh <- errors.New("copy payload mismatch: " + got.String())
+			return
+		}
+		if err := writeMsg(sConn, 'C', []byte("COPY 1\x00")); err != nil {
+			errCh <- err
+			return
+		}
+		if err := writeMsg(sConn, 'Z', []byte{'I'}); err != nil {
+			errCh <- err
+			return
+		}
+
+		// CopyOut.
+		if tag, _, err := readMsg(br); err != nil || tag != 'Q' {
+			errCh <- errors.New("expected Q for CopyOut")
+			return
+		}
+		if err := writeMsg(sConn, 'd', []byte("out1\n")); err != nil {
+			errCh <- err
+			return
+		}
+		if err := writeMsg(sConn, 'd', []byte("out2\n")); err != nil {
+			errCh <- err
+			return
+		}
+		if err := writeMsg(sConn, 'Z', []byte{'I'}); err != nil {
+			errCh <- err
+			return
+		}
+	}()
+
+	client, err := newPGClient(cConn, "postgres", "bench")
+	if err != nil {
+		t.Fatalf("newPGClient: %v", err)
+	}
+	defer client.Close()
+
+	rows, err := client.QuerySimpleRows("SELECT 42, NULL", "<NULL>")
+	if err != nil {
+		t.Fatalf("QuerySimpleRows: %v", err)
+	}
+	if len(rows) != 1 || !slices.Equal(rows[0], []string{"42", "<NULL>"}) {
+		t.Fatalf("QuerySimpleRows got %v, want [[42 <NULL>]]", rows)
+	}
+	n, err := client.CopyIn("COPY t FROM STDIN", []byte("hello\tworld\n"), 5)
+	if err != nil || n != 1 {
+		t.Fatalf("CopyIn got (%d, %v), want (1, nil)", n, err)
+	}
+	out, err := client.CopyOut("COPY t TO STDOUT")
+	if err != nil || string(out) != "out1\nout2\n" {
+		t.Fatalf("CopyOut got (%q, %v), want (%q, nil)", string(out), err, "out1\nout2\n")
+	}
+	if srvErr := <-errCh; srvErr != nil {
+		t.Fatalf("mock server error: %v", srvErr)
 	}
 }
 

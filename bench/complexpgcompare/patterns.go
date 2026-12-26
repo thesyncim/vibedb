@@ -1,19 +1,16 @@
 package complexpgcompare
 
 import (
-	"bufio"
-	"encoding/binary"
-	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/rand"
-	"net"
 	"os/exec"
 	"runtime"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/thesyncim/vibedb/bench/pgcompare"
 )
 
 // Scale controls the deterministic multi-tenant dataset size.
@@ -1021,201 +1018,34 @@ func HostLoadAvg() string {
 // SimpleClient is a minimal PGv3 simple-query TCP client returning decoded
 // text row values so parity and timing run identically on PostgreSQL and VibeDB.
 type SimpleClient struct {
-	conn net.Conn
-	br   *bufio.Reader
-	buf  []byte
-	hdr  [5]byte
-	msg  []byte
+	pg *pgcompare.PGClient
 }
 
 // DialSimple connects to a PGv3 server over TCP using trust authentication.
 func DialSimple(addr, user, database string, timeout time.Duration) (*SimpleClient, error) {
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
-	conn, err := net.DialTimeout("tcp", addr, timeout)
+	pg, err := pgcompare.DialPG(addr, user, database, timeout)
 	if err != nil {
 		return nil, err
 	}
-	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-	}
-	c := &SimpleClient{
-		conn: conn,
-		br:   bufio.NewReaderSize(conn, 64*1024),
-		buf:  make([]byte, 0, 4096),
-		msg:  make([]byte, 0, 4096),
-	}
-	if err := c.startup(user, database); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	return c, nil
+	return &SimpleClient{pg: pg}, nil
 }
 
 // Close sends Terminate ('X') and closes the connection.
 func (c *SimpleClient) Close() error {
-	if c == nil || c.conn == nil {
+	if c == nil || c.pg == nil {
 		return nil
 	}
-	_, _ = c.conn.Write([]byte{'X', 0, 0, 0, 4})
-	err := c.conn.Close()
-	c.conn = nil
-	return err
-}
-
-func (c *SimpleClient) startup(user, database string) error {
-	if user == "" {
-		user = "postgres"
-	}
-	if database == "" {
-		database = "postgres"
-	}
-	p := c.buf[:0]
-	p = binary.BigEndian.AppendUint32(p, 0)
-	p = binary.BigEndian.AppendUint32(p, 196608)
-	p = append(p, "user\x00"...)
-	p = append(p, user...)
-	p = append(p, 0)
-	p = append(p, "database\x00"...)
-	p = append(p, database...)
-	p = append(p, 0)
-	p = append(p, "client_encoding\x00UTF8\x00\x00"...)
-	binary.BigEndian.PutUint32(p[0:4], uint32(len(p)))
-	c.buf = p
-	if _, err := c.conn.Write(p); err != nil {
-		return err
-	}
-	for {
-		typ, body, err := c.readMsg()
-		if err != nil {
-			return err
-		}
-		switch typ {
-		case 'R':
-			if len(body) < 4 || binary.BigEndian.Uint32(body[0:4]) != 0 {
-				return errors.New("complexpgcompare: server requires non-trust auth")
-			}
-		case 'Z':
-			return nil
-		case 'E':
-			return parseSimpleErr(body)
-		}
-	}
+	return c.pg.Close()
 }
 
 // Exec runs a simple query and discards result rows.
 func (c *SimpleClient) Exec(sql string) error {
-	_, err := c.QueryRows(sql)
+	_, err := c.pg.ExecSimple(sql)
 	return err
 }
 
 // QueryRows executes sql using the PGv3 simple query protocol and returns all
 // decoded text rows (NULL represented as "<NULL>").
 func (c *SimpleClient) QueryRows(sql string) ([][]string, error) {
-	p := c.buf[:0]
-	p = append(p, 'Q')
-	p = binary.BigEndian.AppendUint32(p, uint32(len(sql)+5))
-	p = append(p, sql...)
-	p = append(p, 0)
-	c.buf = p
-	if _, err := c.conn.Write(p); err != nil {
-		return nil, err
-	}
-	var rows [][]string
-	var firstErr error
-	for {
-		typ, body, err := c.readMsg()
-		if err != nil {
-			return nil, err
-		}
-		switch typ {
-		case 'D':
-			if len(body) < 2 {
-				return nil, errors.New("complexpgcompare: truncated DataRow")
-			}
-			cols := int(binary.BigEndian.Uint16(body[0:2]))
-			pos := 2
-			row := make([]string, cols)
-			for i := range cols {
-				if pos+4 > len(body) {
-					return nil, errors.New("complexpgcompare: truncated DataRow column")
-				}
-				n := int32(binary.BigEndian.Uint32(body[pos : pos+4]))
-				pos += 4
-				if n < 0 {
-					row[i] = "<NULL>"
-					continue
-				}
-				if pos+int(n) > len(body) {
-					return nil, errors.New("complexpgcompare: truncated DataRow value")
-				}
-				row[i] = string(body[pos : pos+int(n)])
-				pos += int(n)
-			}
-			rows = append(rows, row)
-		case 'E':
-			if firstErr == nil {
-				firstErr = parseSimpleErr(body)
-			}
-		case 'Z':
-			if firstErr != nil {
-				return nil, firstErr
-			}
-			return rows, nil
-		}
-	}
-}
-
-func (c *SimpleClient) readMsg() (byte, []byte, error) {
-	if _, err := io.ReadFull(c.br, c.hdr[:]); err != nil {
-		return 0, nil, err
-	}
-	typ := c.hdr[0]
-	n := int(binary.BigEndian.Uint32(c.hdr[1:5])) - 4
-	if n < 0 {
-		return 0, nil, fmt.Errorf("complexpgcompare: invalid message length %d", n)
-	}
-	if cap(c.msg) < n {
-		c.msg = make([]byte, n)
-	} else {
-		c.msg = c.msg[:n]
-	}
-	if n > 0 {
-		if _, err := io.ReadFull(c.br, c.msg); err != nil {
-			return 0, nil, err
-		}
-	}
-	return typ, c.msg, nil
-}
-
-func parseSimpleErr(body []byte) error {
-	var code, msg string
-	for len(body) > 0 {
-		kind := body[0]
-		body = body[1:]
-		if kind == 0 {
-			break
-		}
-		end := 0
-		for end < len(body) && body[end] != 0 {
-			end++
-		}
-		val := string(body[:end])
-		if end < len(body) {
-			body = body[end+1:]
-		} else {
-			body = nil
-		}
-		switch kind {
-		case 'C':
-			code = val
-		case 'M':
-			msg = val
-		}
-	}
-	if code != "" {
-		return fmt.Errorf("postgres %s: %s", code, msg)
-	}
-	return fmt.Errorf("postgres error: %s", msg)
+	return c.pg.QuerySimpleRows(sql, "<NULL>")
 }

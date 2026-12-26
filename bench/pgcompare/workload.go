@@ -230,6 +230,56 @@ func SeedAndBenchmark(engine string, c *PGClient, cfg Config) ([]Metric, error) 
 	return metrics, nil
 }
 
+func splitWorkerOps(totalOps, conns int) (workerOps, workerStart []int) {
+	baseOps := totalOps / conns
+	remOps := totalOps % conns
+	workerOps = make([]int, conns)
+	workerStart = make([]int, conns)
+	offset := 0
+	for w := range conns {
+		n := baseOps
+		if w < remOps {
+			n++
+		}
+		workerOps[w] = n
+		workerStart[w] = offset
+		offset += n
+	}
+	return workerOps, workerStart
+}
+
+func runParallelBench(engine, name string, conns, totalOps int, workerOps, workerStart []int, fn func(worker, n, off int) error) (Metric, error) {
+	var ready, wg sync.WaitGroup
+	start := make(chan struct{})
+	errs := make([]error, conns)
+	ready.Add(conns)
+	wg.Add(conns)
+	for w := range conns {
+		go func(worker int) {
+			defer wg.Done()
+			n := workerOps[worker]
+			off := workerStart[worker]
+			ready.Done()
+			<-start
+			if err := fn(worker, n, off); err != nil {
+				errs[worker] = fmt.Errorf("%s %s worker %d: %w", engine, name, worker, err)
+			}
+		}(w)
+	}
+	ready.Wait()
+	t0 := time.Now()
+	close(start)
+	wg.Wait()
+	elapsed := time.Since(t0)
+	for _, err := range errs {
+		if err != nil {
+			return Metric{}, err
+		}
+	}
+	rate := float64(totalOps) / elapsed.Seconds()
+	return Metric{Name: name, Unit: "ops/s", Value: rate, Rows: int64(totalOps), Higher: true}, nil
+}
+
 // RunConcurrentBenchmarks executes multi-connection PGv3 TCP OLTP benchmarks
 // (Point SELECT, Durable INSERT, Durable UPDATE) across cfg.Conns parallel
 // clients synchronized at a common start barrier. It reuses primary as worker
@@ -277,55 +327,17 @@ func RunConcurrentBenchmarks(engine, addr, user, database string, primary *PGCli
 		}
 	}
 
-	baseOps := totalOps / conns
-	remOps := totalOps % conns
-	workerOps := make([]int, conns)
-	workerStart := make([]int, conns)
-	offset := 0
-	for w := range conns {
-		n := baseOps
-		if w < remOps {
-			n++
-		}
-		workerOps[w] = n
-		workerStart[w] = offset
-		offset += n
-	}
-
+	workerOps, workerStart := splitWorkerOps(totalOps, conns)
 	runParallel := func(name string, fn func(w int, c *PGClient, localIdx, globalStart int) error) (Metric, error) {
-		var ready, wg sync.WaitGroup
-		start := make(chan struct{})
-		errs := make([]error, conns)
-		ready.Add(conns)
-		wg.Add(conns)
-		for w := range conns {
-			go func(worker int) {
-				defer wg.Done()
-				c := clients[worker]
-				n := workerOps[worker]
-				off := workerStart[worker]
-				ready.Done()
-				<-start
-				for i := range n {
-					if err := fn(worker, c, i, off); err != nil {
-						errs[worker] = fmt.Errorf("%s %s worker %d op %d: %w", engine, name, worker, i, err)
-						return
-					}
+		return runParallelBench(engine, name, conns, totalOps, workerOps, workerStart, func(w, n, off int) error {
+			c := clients[w]
+			for i := range n {
+				if err := fn(w, c, i, off); err != nil {
+					return fmt.Errorf("op %d: %w", i, err)
 				}
-			}(w)
-		}
-		ready.Wait()
-		t0 := time.Now()
-		close(start)
-		wg.Wait()
-		elapsed := time.Since(t0)
-		for _, err := range errs {
-			if err != nil {
-				return Metric{}, err
 			}
-		}
-		rate := float64(totalOps) / elapsed.Seconds()
-		return Metric{Name: name, Unit: "ops/s", Value: rate, Rows: int64(totalOps), Higher: true}, nil
+			return nil
+		})
 	}
 
 	var metrics []Metric
@@ -426,52 +438,11 @@ func RunUnixAndPipelineBenchmarks(engine, addr, unixSock, user, database string,
 		}
 	}
 
-	baseOps := totalOps / conns
-	remOps := totalOps % conns
-	workerOps := make([]int, conns)
-	workerStart := make([]int, conns)
-	offset := 0
-	for w := range conns {
-		n := baseOps
-		if w < remOps {
-			n++
-		}
-		workerOps[w] = n
-		workerStart[w] = offset
-		offset += n
-	}
-
+	workerOps, workerStart := splitWorkerOps(totalOps, conns)
 	runParallel := func(name string, fn func(w int, c *PGClient, n, off int) error) (Metric, error) {
-		var ready, wg sync.WaitGroup
-		start := make(chan struct{})
-		errs := make([]error, conns)
-		ready.Add(conns)
-		wg.Add(conns)
-		for w := range conns {
-			go func(worker int) {
-				defer wg.Done()
-				c := clients[worker]
-				n := workerOps[worker]
-				off := workerStart[worker]
-				ready.Done()
-				<-start
-				if err := fn(worker, c, n, off); err != nil {
-					errs[worker] = fmt.Errorf("%s %s worker %d: %w", engine, name, worker, err)
-				}
-			}(w)
-		}
-		ready.Wait()
-		t0 := time.Now()
-		close(start)
-		wg.Wait()
-		elapsed := time.Since(t0)
-		for _, err := range errs {
-			if err != nil {
-				return Metric{}, err
-			}
-		}
-		rate := float64(totalOps) / elapsed.Seconds()
-		return Metric{Name: name, Unit: "ops/s", Value: rate, Rows: int64(totalOps), Higher: true}, nil
+		return runParallelBench(engine, name, conns, totalOps, workerOps, workerStart, func(w, n, off int) error {
+			return fn(w, clients[w], n, off)
+		})
 	}
 
 	var metrics []Metric
@@ -591,24 +562,13 @@ func RunUnixAndPipelineBenchmarks(engine, addr, unixSock, user, database string,
 					params[1] = strconv.AppendInt(numBuf[1][:0], grp, 10)
 					params[2] = strconv.AppendInt(numBuf[2][:0], val, 10)
 					params[3] = []byte(doc)
-					bindStart := len(c.buf)
-					c.buf = append(c.buf, 'B', 0, 0, 0, 0)
-					c.buf = appendCString(c.buf, "")
-					c.buf = appendCString(c.buf, "up_ins_one")
-					c.buf = binary.BigEndian.AppendUint16(c.buf, 0)
-					c.buf = binary.BigEndian.AppendUint16(c.buf, 4)
+					var bindStart int
+					c.buf, bindStart = appendBindExecSyncPrefix(c.buf, "up_ins_one", 4)
 					for p := range 4 {
 						c.buf = binary.BigEndian.AppendUint32(c.buf, uint32(len(params[p])))
 						c.buf = append(c.buf, params[p]...)
 					}
-					c.buf = binary.BigEndian.AppendUint16(c.buf, 0)
-					binary.BigEndian.PutUint32(c.buf[bindStart+1:bindStart+5], uint32(len(c.buf)-bindStart-1))
-					execStart := len(c.buf)
-					c.buf = append(c.buf, 'E', 0, 0, 0, 0)
-					c.buf = appendCString(c.buf, "")
-					c.buf = binary.BigEndian.AppendUint32(c.buf, 0)
-					binary.BigEndian.PutUint32(c.buf[execStart+1:execStart+5], uint32(len(c.buf)-execStart-1))
-					c.buf = append(c.buf, 'S', 0, 0, 0, 4)
+					c.buf = appendBindExecSyncSuffix(c.buf, bindStart)
 				}
 				if _, err := c.conn.Write(c.buf); err != nil {
 					return err
@@ -648,17 +608,7 @@ func (c *PGClient) QuerySimpleCount(sql string) (int64, error) {
 }
 
 func appendInt(dst []byte, v int64) []byte {
-	if v == 0 {
-		return append(dst, '0')
-	}
-	var tmp [20]byte
-	i := len(tmp)
-	for v > 0 {
-		i--
-		tmp[i] = byte('0' + v%10)
-		v /= 10
-	}
-	return append(dst, tmp[i:]...)
+	return strconv.AppendInt(dst, v, 10)
 }
 
 func createSchema(c *PGClient) error {
@@ -677,14 +627,23 @@ func createSchema(c *PGClient) error {
 	return nil
 }
 
+func execInTx(c *PGClient, sql string) error {
+	if _, err := c.ExecSimple("BEGIN"); err != nil {
+		return err
+	}
+	if _, err := c.ExecSimple(sql); err != nil {
+		_, _ = c.ExecSimple("ROLLBACK")
+		return err
+	}
+	_, err := c.ExecSimple("COMMIT")
+	return err
+}
+
 func seedData(c *PGClient, cfg Config) error {
 	const batch = 500
 	var sb strings.Builder
 
 	// categories
-	if _, err := c.ExecSimple("BEGIN"); err != nil {
-		return err
-	}
 	sb.Reset()
 	sb.WriteString("INSERT INTO categories (id, name, region) VALUES ")
 	for g := 1; g <= cfg.Groups; g++ {
@@ -693,22 +652,13 @@ func seedData(c *PGClient, cfg Config) error {
 		}
 		fmt.Fprintf(&sb, "(%d,'group_%d',%d)", g, g, g%8)
 	}
-	if _, err := c.ExecSimple(sb.String()); err != nil {
-		return err
-	}
-	if _, err := c.ExecSimple("COMMIT"); err != nil {
+	if err := execInTx(c, sb.String()); err != nil {
 		return err
 	}
 
 	// items
 	for start := 1; start <= cfg.Items; start += batch {
-		end := start + batch - 1
-		if end > cfg.Items {
-			end = cfg.Items
-		}
-		if _, err := c.ExecSimple("BEGIN"); err != nil {
-			return err
-		}
+		end := min(start+batch-1, cfg.Items)
 		sb.Reset()
 		sb.WriteString("INSERT INTO items (id, grp, val, body) VALUES ")
 		for id := start; id <= end; id++ {
@@ -718,23 +668,14 @@ func seedData(c *PGClient, cfg Config) error {
 			fmt.Fprintf(&sb, "(%d,%d,%d,'%s doc%d')",
 				id, (id%cfg.Groups)+1, (id*37)%100000, ftsDocs[id%len(ftsDocs)], id%53)
 		}
-		if _, err := c.ExecSimple(sb.String()); err != nil {
-			return err
-		}
-		if _, err := c.ExecSimple("COMMIT"); err != nil {
+		if err := execInTx(c, sb.String()); err != nil {
 			return err
 		}
 	}
 
 	// orders
 	for start := 1; start <= cfg.Orders; start += batch {
-		end := start + batch - 1
-		if end > cfg.Orders {
-			end = cfg.Orders
-		}
-		if _, err := c.ExecSimple("BEGIN"); err != nil {
-			return err
-		}
+		end := min(start+batch-1, cfg.Orders)
 		sb.Reset()
 		sb.WriteString("INSERT INTO orders (id, item_id, qty, status) VALUES ")
 		for id := start; id <= end; id++ {
@@ -747,10 +688,7 @@ func seedData(c *PGClient, cfg Config) error {
 			}
 			fmt.Fprintf(&sb, "(%d,%d,%d,'%s')", id, (id%cfg.Items)+1, (id%9)+1, st)
 		}
-		if _, err := c.ExecSimple(sb.String()); err != nil {
-			return err
-		}
-		if _, err := c.ExecSimple("COMMIT"); err != nil {
+		if err := execInTx(c, sb.String()); err != nil {
 			return err
 		}
 	}
@@ -811,49 +749,11 @@ func RunVDB1Benchmarks(engine, addr, unixSock, user, database string, cfg Config
 		}
 	}
 
-	baseOps := totalOps / conns
-	remOps := totalOps % conns
-	workerOps := make([]int, conns)
-	workerStart := make([]int, conns)
-	offset := 0
-	for w := range conns {
-		n := baseOps
-		if w < remOps {
-			n++
-		}
-		workerOps[w] = n
-		workerStart[w] = offset
-		offset += n
-	}
-
+	workerOps, workerStart := splitWorkerOps(totalOps, conns)
 	runParallel := func(name string, fn func(w int, c *pgwire.BinaryClient, n, off int) error) (Metric, error) {
-		var ready, wg sync.WaitGroup
-		start := make(chan struct{})
-		errs := make([]error, conns)
-		ready.Add(conns)
-		wg.Add(conns)
-		for w := range conns {
-			go func(worker int) {
-				defer wg.Done()
-				ready.Done()
-				<-start
-				if err := fn(worker, clients[worker], workerOps[worker], workerStart[worker]); err != nil {
-					errs[worker] = fmt.Errorf("%s %s worker %d: %w", engine, name, worker, err)
-				}
-			}(w)
-		}
-		ready.Wait()
-		t0 := time.Now()
-		close(start)
-		wg.Wait()
-		elapsed := time.Since(t0)
-		for _, err := range errs {
-			if err != nil {
-				return Metric{}, err
-			}
-		}
-		rate := float64(totalOps) / elapsed.Seconds()
-		return Metric{Name: name, Unit: "ops/s", Value: rate, Rows: int64(totalOps), Higher: true}, nil
+		return runParallelBench(engine, name, conns, totalOps, workerOps, workerStart, func(w, n, off int) error {
+			return fn(w, clients[w], n, off)
+		})
 	}
 
 	var metrics []Metric
@@ -1018,17 +918,11 @@ func FormatComparisonTable(vibe, pg EngineReport) string {
 			vm.Name, vm.Value, vm.Unit, pm.Value, pm.Unit, formatMetricRatio(vm, pm), vm.Rows)
 	}
 	if vibe.DataDirKB > 0 || pg.DataDirKB > 0 {
-		ratio := ""
-		if vibe.DataDirKB > 0 {
-			ratio = fmt.Sprintf("%.2fx smaller", float64(pg.DataDirKB)/float64(vibe.DataDirKB))
-		}
+		ratio := formatSmallerRatio(pg.DataDirKB, vibe.DataDirKB)
 		if pg.DataDirPostVacuumKB > 0 {
 			fmt.Fprintf(&sb, "| Storage: Data dir (pre-VACUUM FULL) | %.2f MiB | %.2f MiB | %s | - |\n",
 				float64(vibe.DataDirKB)/1024.0, float64(pg.DataDirKB)/1024.0, ratio)
-			postRatio := ""
-			if vibe.DataDirKB > 0 {
-				postRatio = fmt.Sprintf("%.2fx smaller", float64(pg.DataDirPostVacuumKB)/float64(vibe.DataDirKB))
-			}
+			postRatio := formatSmallerRatio(pg.DataDirPostVacuumKB, vibe.DataDirKB)
 			fmt.Fprintf(&sb, "| Storage: Data dir (PG post-VACUUM FULL vs VibeDB no-VACUUM) | %.2f MiB | %.2f MiB | %s | - |\n",
 				float64(vibe.DataDirKB)/1024.0, float64(pg.DataDirPostVacuumKB)/1024.0, postRatio)
 		} else {
@@ -1037,12 +931,8 @@ func FormatComparisonTable(vibe, pg EngineReport) string {
 		}
 	}
 	if vibe.PeakMemoryKB > 0 || pg.PeakMemoryKB > 0 {
-		ratio := ""
-		if vibe.PeakMemoryKB > 0 {
-			ratio = fmt.Sprintf("%.2fx smaller", float64(pg.PeakMemoryKB)/float64(vibe.PeakMemoryKB))
-		}
 		fmt.Fprintf(&sb, "| "+memoryRow+" | %.2f MiB | %.2f MiB | %s | - |\n",
-			float64(vibe.PeakMemoryKB)/1024.0, float64(pg.PeakMemoryKB)/1024.0, ratio)
+			float64(vibe.PeakMemoryKB)/1024.0, float64(pg.PeakMemoryKB)/1024.0, formatSmallerRatio(pg.PeakMemoryKB, vibe.PeakMemoryKB))
 	}
 	return sb.String()
 }
@@ -1069,28 +959,25 @@ func FormatMatchedComparisonTable(vibe, pgDefault, pgFullSync EngineReport) stri
 			vm.Rows)
 	}
 	if vibe.DataDirKB > 0 || pgDefault.DataDirKB > 0 || pgFullSync.DataDirKB > 0 {
-		rDef, rFull := "", ""
-		if vibe.DataDirKB > 0 {
-			rDef = fmt.Sprintf("%.2fx smaller", float64(pgDefault.DataDirKB)/float64(vibe.DataDirKB))
-			rFull = fmt.Sprintf("%.2fx smaller", float64(pgFullSync.DataDirKB)/float64(vibe.DataDirKB))
-		}
 		fmt.Fprintf(&sb, "| Storage: Data dir (`du -sk`) | %.2f MiB | %.2f MiB | %s | %.2f MiB | %s | - |\n",
 			float64(vibe.DataDirKB)/1024.0,
-			float64(pgDefault.DataDirKB)/1024.0, rDef,
-			float64(pgFullSync.DataDirKB)/1024.0, rFull)
+			float64(pgDefault.DataDirKB)/1024.0, formatSmallerRatio(pgDefault.DataDirKB, vibe.DataDirKB),
+			float64(pgFullSync.DataDirKB)/1024.0, formatSmallerRatio(pgFullSync.DataDirKB, vibe.DataDirKB))
 	}
 	if vibe.PeakMemoryKB > 0 || pgDefault.PeakMemoryKB > 0 || pgFullSync.PeakMemoryKB > 0 {
-		rDef, rFull := "", ""
-		if vibe.PeakMemoryKB > 0 {
-			rDef = fmt.Sprintf("%.2fx smaller", float64(pgDefault.PeakMemoryKB)/float64(vibe.PeakMemoryKB))
-			rFull = fmt.Sprintf("%.2fx smaller", float64(pgFullSync.PeakMemoryKB)/float64(vibe.PeakMemoryKB))
-		}
 		fmt.Fprintf(&sb, "| "+memoryRow+" | %.2f MiB | %.2f MiB | %s | %.2f MiB | %s | - |\n",
 			float64(vibe.PeakMemoryKB)/1024.0,
-			float64(pgDefault.PeakMemoryKB)/1024.0, rDef,
-			float64(pgFullSync.PeakMemoryKB)/1024.0, rFull)
+			float64(pgDefault.PeakMemoryKB)/1024.0, formatSmallerRatio(pgDefault.PeakMemoryKB, vibe.PeakMemoryKB),
+			float64(pgFullSync.PeakMemoryKB)/1024.0, formatSmallerRatio(pgFullSync.PeakMemoryKB, vibe.PeakMemoryKB))
 	}
 	return sb.String()
+}
+
+func formatSmallerRatio(pgKB, vibeKB int64) string {
+	if vibeKB <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%.2fx smaller", float64(pgKB)/float64(vibeKB))
 }
 
 func formatMetricRatio(vibe, pg Metric) string {
