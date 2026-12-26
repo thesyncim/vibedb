@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/binary"
 	"math"
@@ -12,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/exprjit"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -1378,25 +1380,25 @@ func vrs1EvalDeltaPredVal(bp *vrs1BoundPred, delta *durable.VRS1DeltaOverlay, dr
 			return found
 		}
 	case durable.TypedColText:
-		raw := delta.Texts[bp.col][dr]
+		raw := byteview.String(delta.Texts[bp.col][dr])
 		switch bp.exprKind {
 		case sqlast.ExprCompare:
 			switch bp.op {
 			case sqlast.OpEq:
-				return string(raw) == bp.s1
+				return raw == bp.s1
 			case sqlast.OpNe:
-				return string(raw) != bp.s1
+				return raw != bp.s1
 			case sqlast.OpLt:
-				return string(raw) < bp.s1
+				return raw < bp.s1
 			case sqlast.OpLe:
-				return string(raw) <= bp.s1
+				return raw <= bp.s1
 			case sqlast.OpGt:
-				return string(raw) > bp.s1
+				return raw > bp.s1
 			case sqlast.OpGe:
-				return string(raw) >= bp.s1
+				return raw >= bp.s1
 			}
 		case sqlast.ExprBetween:
-			in := string(raw) >= bp.s1 && string(raw) <= bp.s2
+			in := raw >= bp.s1 && raw <= bp.s2
 			if bp.negated {
 				return !in
 			}
@@ -1404,7 +1406,7 @@ func vrs1EvalDeltaPredVal(bp *vrs1BoundPred, delta *durable.VRS1DeltaOverlay, dr
 		case sqlast.ExprIn:
 			found := false
 			for _, x := range bp.sList {
-				if string(raw) == x {
+				if raw == x {
 					found = true
 					break
 				}
@@ -1670,12 +1672,7 @@ func vrs1CompareTaggedOrder(
 		} else {
 			vb = orderCB.tSpans[b]
 		}
-		sa, sb := string(va), string(vb)
-		if sa < sb {
-			c = -1
-		} else if sa > sb {
-			c = 1
-		}
+		c = bytes.Compare(va, vb)
 	}
 	if c != 0 {
 		if desc {
@@ -1787,7 +1784,7 @@ func (r *vrs1Rows) foldDeltaAggRows(
 					}
 				case durable.TypedColText:
 					raw := delta.Texts[ao.col][dr]
-					if !acc.hasVal || string(raw) < string(r.groupTextArena[acc.minOff:acc.minOff+acc.minLen]) {
+					if !acc.hasVal || bytes.Compare(raw, r.groupTextArena[acc.minOff:acc.minOff+acc.minLen]) < 0 {
 						acc.minOff = uint32(len(r.groupTextArena))
 						acc.minLen = uint32(len(raw))
 						r.groupTextArena = append(r.groupTextArena, raw...)
@@ -1816,7 +1813,7 @@ func (r *vrs1Rows) foldDeltaAggRows(
 					}
 				case durable.TypedColText:
 					raw := delta.Texts[ao.col][dr]
-					if !acc.hasVal || string(raw) > string(r.groupTextArena[acc.maxOff:acc.maxOff+acc.maxLen]) {
+					if !acc.hasVal || bytes.Compare(raw, r.groupTextArena[acc.maxOff:acc.maxOff+acc.maxLen]) > 0 {
 						acc.maxOff = uint32(len(r.groupTextArena))
 						acc.maxLen = uint32(len(raw))
 						r.groupTextArena = append(r.groupTextArena, raw...)

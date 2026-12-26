@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -735,7 +736,7 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 			}
 		}
 		isSelf := fk.RefTable == childName
-		var selfUniqueTuples map[string]struct{}
+		var selfUniqueTuples *bytemap.Set
 		if isSelf {
 			if isPK {
 				if selfSeedByKey == nil {
@@ -749,7 +750,7 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 				if err != nil {
 					return err
 				}
-				selfUniqueTuples = make(map[string]struct{}, len(seeds))
+				selfUniqueTuples = bytemap.NewSet(len(seeds))
 				for i := range seeds {
 					rvals, hasNull, err := extractFKRawValues(seeds[i].document, refPtrs, rawBuf[:0])
 					if err != nil {
@@ -760,7 +761,7 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 					}
 					tk, ok := appendOrderedTupleFromRaw(keyStack[:0], rvals, perm)
 					if ok {
-						selfUniqueTuples[string(tk)] = struct{}{}
+						selfUniqueTuples.Add(tk)
 					}
 				}
 			}
@@ -805,7 +806,7 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 				if isSelf {
 					tk, ok := appendOrderedTupleFromRaw(keyStack[:0], rawVals, perm)
 					if ok {
-						if _, inBatch := selfUniqueTuples[byteview.String(tk)]; inBatch {
+						if selfUniqueTuples.Has(tk) {
 							continue
 						}
 					}
@@ -1273,7 +1274,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 	}
 	foundUnshadowed := false
 	scanErr := snap.RangeMasksRaw(masks, func(key, _ []byte) error {
-		if !p.isKeyShadowed(parentName, string(key)) {
+		if !p.isKeyShadowed(parentName, byteview.String(key)) {
 			foundUnshadowed = true
 			return errFKMatch
 		}
@@ -1380,7 +1381,7 @@ func (p *fkMutationPlan) scanReferencingChildren(
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
 		}
-		if p.isKeyShadowed(childName, string(key)) {
+		if p.isKeyShadowed(childName, byteview.String(key)) {
 			return nil
 		}
 		if vrt != nil && durable.IsTypedTuple(doc) {

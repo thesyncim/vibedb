@@ -3,7 +3,9 @@ package driver
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	sqldriver "database/sql/driver"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/query"
@@ -58,9 +61,9 @@ type pgftsIndexEntry struct {
 	bp128BMW        *pgfts.BP128BMWIndex
 	bp128Delta      *pgfts.BP128DeltaOverlay
 	mergeScratch    pgfts.BP128MergeScratch
-	bp128DeltaKeys  map[string]uint64 // keys appended via bp128Delta (bounded)
-	bp128DocIDs     []uint32          // bp128DocID -> entry docID (empty when dense: docID == bpID+1)
-	bp128Dead       []uint64          // bitset indexed by bp128DocID (1 = deleted since build)
+	bp128DeltaKeys  *bytemap.Table[uint64] // keys appended via bp128Delta (bounded)
+	bp128DocIDs     []uint32               // bp128DocID -> entry docID (empty when dense: docID == bpID+1)
+	bp128Dead       []uint64               // bitset indexed by bp128DocID (1 = deleted since build)
 	bp128HasDead    bool
 	bp128Stale      bool
 	bp128DirtyOps   int
@@ -68,7 +71,7 @@ type pgftsIndexEntry struct {
 	nextDocID       uint64
 	docIDToKey      []string
 	keyArena        []byte
-	keyToDocID      map[string]uint64
+	keyToDocID      *bytemap.Table[uint64]
 	strBuf          []byte
 	tsvScratch      pgfts.TSVector
 	tokBuf          []byte
@@ -259,7 +262,7 @@ func newPGFTSIndexEntry(dataDir string, meta pgftsIndexMeta) (*pgftsIndexEntry, 
 		colPtr:     ptr,
 		idx:        tin.NewIndexWithAnalyzer(tin.AnalyzerDefault),
 		docIDToKey: make([]string, 1),
-		keyToDocID: make(map[string]uint64),
+		keyToDocID: bytemap.NewTable[uint64](0),
 	}, nil
 }
 
@@ -352,10 +355,10 @@ func (e *pgftsIndexEntry) ensureKeyMapLocked() {
 	if e.keyToDocID != nil {
 		return
 	}
-	m := make(map[string]uint64, len(e.docIDToKey))
+	m := bytemap.NewTable[uint64](len(e.docIDToKey))
 	for i := 1; i < len(e.docIDToKey); i++ {
 		if k := e.docIDToKey[i]; k != "" {
-			m[k] = uint64(i)
+			m.Put(byteview.Bytes(k), uint64(i))
 		}
 	}
 	e.keyToDocID = m
@@ -391,11 +394,11 @@ func (e *pgftsIndexEntry) ensureTINLoadedLocked(t *table) {
 		}
 	}
 	idx := tin.NewIndexWithAnalyzer(tin.AnalyzerDefault)
-	if t != nil && t.collection != nil && len(e.keyToDocID) > 0 {
+	if t != nil && t.collection != nil && e.keyToDocID.Len() > 0 {
 		if limits, err := tableMutationLimits(t); err == nil {
 			if snap, sErr := t.collection.Snapshot(); sErr == nil {
 				_ = rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
-					docID, ok := e.keyToDocID[string(key)]
+					docID, ok := e.keyToDocID.Get(key)
 					if !ok || docID == 0 {
 						return nil
 					}
@@ -452,7 +455,7 @@ func (e *pgftsIndexEntry) persistLocked(tableGen uint64, syncDirFn func(string) 
 		_ = os.Remove(e.vbp1Path)
 	}
 	e.ensureKeyMapLocked()
-	if err := saveSidecarMapFile(e.mapPath, pgftsMapMagic, tableGen, e.nextDocID, e.docIDToKey, e.keyToDocID, syncDirFn); err != nil {
+	if err := saveSidecarMapByteTable(e.mapPath, pgftsMapMagic, tableGen, e.nextDocID, e.docIDToKey, e.keyToDocID, syncDirFn); err != nil {
 		return fmt.Errorf("vibedb: save pgfts map %q: %w", e.meta.Name, err)
 	}
 	e.dirty = false
@@ -497,7 +500,7 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 			tableGen = t.collection.Generation()
 		}
 		loaded := false
-		mapGen, nextID, idToKey, keyToID, mErr := loadSidecarMapFile(entry.mapPath, pgftsMapMagic)
+		mapGen, nextID, idToKey, _, mErr := loadSidecarMapFile(entry.mapPath, pgftsMapMagic)
 		if mErr == nil && mapGen == tableGen {
 			if isDenseDocIDMap(idToKey, nextID) {
 				if rawBP, bpErr := os.ReadFile(entry.vbp1Path); bpErr == nil {
@@ -519,12 +522,15 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 						entry.idx = idx
 						entry.nextDocID = nextID
 						entry.docIDToKey = idToKey
-						entry.keyToDocID = keyToID
+						km := bytemap.NewTable[uint64](len(idToKey))
 						for i := 1; i < len(idToKey); i++ {
 							if idToKey[i] == "" {
 								entry.deadDocs++
+							} else {
+								km.Put(byteview.Bytes(idToKey[i]), uint64(i))
 							}
 						}
+						entry.keyToDocID = km
 						loaded = true
 						if rawBP, bpErr := os.ReadFile(entry.vbp1Path); bpErr == nil {
 							if bp, uBPErr := pgfts.UnmarshalBP128Index(rawBP); uBPErr == nil &&
@@ -626,7 +632,61 @@ func (e *pgftsIndexEntry) mergeBP128DeltaLocked() {
 	e.bp128DirtyOps = 0
 }
 
-func (e *pgftsIndexEntry) binarySearchBaseKeyLocked(key string) uint64 {
+func saveSidecarMapByteTable(
+	path string,
+	magic [8]byte,
+	tableGen uint64,
+	nextDocID uint64,
+	docIDToKey []string,
+	keyToDocID *bytemap.Table[uint64],
+	syncDirFn func(string) error,
+) error {
+	totalKeyBytes := 0
+	live := 0
+	if keyToDocID != nil {
+		live = keyToDocID.Len()
+		keyToDocID.Iterate(func(k []byte, _ uint64) bool {
+			totalKeyBytes += len(k)
+			return true
+		})
+	}
+	const headerSize = 8 + 4 + 8 + 8 + 4
+	bodySize := headerSize + live*(8+4) + totalKeyBytes
+	buf := make([]byte, bodySize+sha256.Size)
+	copy(buf[0:8], magic[:])
+	binary.LittleEndian.PutUint32(buf[8:12], 1)
+	binary.LittleEndian.PutUint64(buf[12:20], tableGen)
+	binary.LittleEndian.PutUint64(buf[20:28], nextDocID)
+
+	off := headerSize
+	written := uint32(0)
+	if keyToDocID != nil {
+		for docID := uint64(1); docID < uint64(len(docIDToKey)); docID++ {
+			k := docIDToKey[docID]
+			if k == "" {
+				continue
+			}
+			if cur, ok := keyToDocID.Get(byteview.Bytes(k)); !ok || cur != docID {
+				continue
+			}
+			binary.LittleEndian.PutUint64(buf[off:off+8], docID)
+			off += 8
+			binary.LittleEndian.PutUint32(buf[off:off+4], uint32(len(k)))
+			off += 4
+			copy(buf[off:off+len(k)], k)
+			off += len(k)
+			written++
+		}
+	}
+	binary.LittleEndian.PutUint32(buf[28:32], written)
+	buf = buf[:off+sha256.Size]
+	sum := sha256.Sum256(buf[:off])
+	copy(buf[off:], sum[:])
+	return atomicWriteFile(path, buf, syncDirFn)
+}
+
+func (e *pgftsIndexEntry) binarySearchBaseKeyLocked(key []byte) uint64 {
+	ks := byteview.String(key)
 	lo, hi := 1, e.docIDBaseSorted+1
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
@@ -639,9 +699,9 @@ func (e *pgftsIndexEntry) binarySearchBaseKeyLocked(key string) uint64 {
 			continue
 		}
 		k := e.docIDToKey[p]
-		if k < key {
+		if k < ks {
 			lo = p + 1
-		} else if k > key {
+		} else if k > ks {
 			hi = mid
 		} else {
 			return uint64(p)
@@ -650,12 +710,13 @@ func (e *pgftsIndexEntry) binarySearchBaseKeyLocked(key string) uint64 {
 	return 0
 }
 
-func (e *pgftsIndexEntry) lookupDocIDNoTINLocked(key string) uint64 {
+func (e *pgftsIndexEntry) lookupDocIDNoTINLocked(key []byte) uint64 {
 	if e.keyToDocID != nil {
-		return e.keyToDocID[key]
+		id, _ := e.keyToDocID.Get(key)
+		return id
 	}
 	if e.bp128DeltaKeys != nil {
-		if id, ok := e.bp128DeltaKeys[key]; ok {
+		if id, ok := e.bp128DeltaKeys.Get(key); ok {
 			return id
 		}
 	}
@@ -668,12 +729,13 @@ func (e *pgftsIndexEntry) lookupDocIDNoTINLocked(key string) uint64 {
 	}
 	if len(e.docIDToKey) > 1 {
 		e.ensureKeyMapLocked()
-		return e.keyToDocID[key]
+		id, _ := e.keyToDocID.Get(key)
+		return id
 	}
 	return 0
 }
 
-func (e *pgftsIndexEntry) killBP128DeltaIDLocked(oldID uint64, key string) {
+func (e *pgftsIndexEntry) killBP128DeltaIDLocked(oldID uint64, key []byte) {
 	if oldID == 0 {
 		return
 	}
@@ -681,10 +743,10 @@ func (e *pgftsIndexEntry) killBP128DeltaIDLocked(oldID uint64, key string) {
 		e.docIDToKey[oldID] = ""
 	}
 	if e.bp128DeltaKeys != nil {
-		delete(e.bp128DeltaKeys, key)
+		e.bp128DeltaKeys.Delete(key)
 	}
 	if e.keyToDocID != nil {
-		delete(e.keyToDocID, key)
+		e.keyToDocID.Delete(key)
 	}
 	delta := e.ensureBP128DeltaLocked()
 	bpID := uint32(oldID - 1)
@@ -693,7 +755,7 @@ func (e *pgftsIndexEntry) killBP128DeltaIDLocked(oldID uint64, key string) {
 	e.deadDocs++
 }
 
-func (e *pgftsIndexEntry) internKeyLocked(key string) string {
+func (e *pgftsIndexEntry) internKeyLocked(key []byte) string {
 	n := len(key)
 	if n == 0 {
 		return ""
@@ -707,10 +769,10 @@ func (e *pgftsIndexEntry) internKeyLocked(key string) string {
 	}
 	start := len(e.keyArena)
 	e.keyArena = append(e.keyArena, key...)
-	return byteview.String(e.keyArena[start:])
+	return byteview.String(e.keyArena[start : start+n : start+n])
 }
 
-func (e *pgftsIndexEntry) upsertDeltaTSVLocked(key string, tsv *pgfts.TSVector, knownNew bool) {
+func (e *pgftsIndexEntry) upsertDeltaTSVLocked(key []byte, tsv *pgfts.TSVector, knownNew bool) {
 	if tsv == nil || len(tsv.Entries) == 0 {
 		if !knownNew {
 			e.deleteDeltaKeyLocked(key)
@@ -727,11 +789,11 @@ func (e *pgftsIndexEntry) upsertDeltaTSVLocked(key string, tsv *pgfts.TSVector, 
 	ownedKey := e.internKeyLocked(key)
 	e.docIDToKey = append(e.docIDToKey, ownedKey)
 	if e.bp128DeltaKeys == nil {
-		e.bp128DeltaKeys = make(map[string]uint64, 64)
+		e.bp128DeltaKeys = bytemap.NewTable[uint64](64)
 	}
-	e.bp128DeltaKeys[ownedKey] = docID
+	e.bp128DeltaKeys.Put(key, docID)
 	if e.keyToDocID != nil {
-		e.keyToDocID[ownedKey] = docID
+		e.keyToDocID.Put(key, docID)
 	}
 	delta := e.ensureBP128DeltaLocked()
 	delta.AddTSVector(tsv)
@@ -743,7 +805,7 @@ func (e *pgftsIndexEntry) upsertDeltaTSVLocked(key string, tsv *pgfts.TSVector, 
 	}
 }
 
-func (d *database) pgftsOnPutNewTSVLocked(tableName string, t *table, key string, colPath string, tsv *pgfts.TSVector, doc []byte) {
+func (d *database) pgftsOnPutNewTSVLocked(tableName string, t *table, key []byte, colPath string, tsv *pgfts.TSVector, doc []byte) {
 	if d.pgftsIdx == nil || !d.pgftsIdx.hasTableIndexes(tableName) {
 		return
 	}
@@ -779,9 +841,9 @@ func (d *database) pgftsOnPutNewTSVBatchLocked(tableName string, t *table, reqs 
 					continue
 				}
 				if r.hasGen && colPath == r.genColPath && r.tsv != nil {
-					e.upsertDeltaTSVLocked(string(r.key), r.tsv, true)
+					e.upsertDeltaTSVLocked(r.key, r.tsv, true)
 				} else {
-					e.upsertDeltaDocLocked(string(r.key), r.doc, true)
+					e.upsertDeltaDocLocked(r.key, r.doc, true)
 				}
 			}
 			e.mu.Unlock()
@@ -792,7 +854,7 @@ func (d *database) pgftsOnPutNewTSVBatchLocked(tableName string, t *table, reqs 
 			if !pub[i] {
 				continue
 			}
-			e.upsertDocLocked(string(r.key), r.doc)
+			e.upsertDocLocked(r.key, r.doc)
 		}
 		e.mu.Unlock()
 	}
@@ -823,9 +885,9 @@ func (d *database) pgftsOnPutNewTSVEntriesBatchLocked(
 					continue
 				}
 				if hasGen && colPath == genColPath {
-					e.upsertDeltaTSVLocked(string(entries[i].Key), &tsvs[rows[i]], true)
+					e.upsertDeltaTSVLocked(entries[i].Key, &tsvs[rows[i]], true)
 				} else {
-					e.upsertDeltaDocLocked(string(entries[i].Key), entries[i].Doc, true)
+					e.upsertDeltaDocLocked(entries[i].Key, entries[i].Doc, true)
 				}
 			}
 			e.mu.Unlock()
@@ -836,13 +898,13 @@ func (d *database) pgftsOnPutNewTSVEntriesBatchLocked(
 			if !pub[i] {
 				continue
 			}
-			e.upsertDocLocked(string(entries[i].Key), entries[i].Doc)
+			e.upsertDocLocked(entries[i].Key, entries[i].Doc)
 		}
 		e.mu.Unlock()
 	}
 }
 
-func (e *pgftsIndexEntry) upsertDeltaDocLocked(key string, doc []byte, knownNew bool) {
+func (e *pgftsIndexEntry) upsertDeltaDocLocked(key []byte, doc []byte, knownNew bool) {
 	var hasStr bool
 	var err error
 	e.strBuf, hasStr, err = extractJSONStringBytes(e.colPtr, doc, e.strBuf)
@@ -874,11 +936,11 @@ func (e *pgftsIndexEntry) upsertDeltaDocLocked(key string, doc []byte, knownNew 
 	ownedKey := e.internKeyLocked(key)
 	e.docIDToKey = append(e.docIDToKey, ownedKey)
 	if e.bp128DeltaKeys == nil {
-		e.bp128DeltaKeys = make(map[string]uint64, 64)
+		e.bp128DeltaKeys = bytemap.NewTable[uint64](64)
 	}
-	e.bp128DeltaKeys[ownedKey] = docID
+	e.bp128DeltaKeys.Put(key, docID)
 	if e.keyToDocID != nil {
-		e.keyToDocID[ownedKey] = docID
+		e.keyToDocID.Put(key, docID)
 	}
 	delta := e.ensureBP128DeltaLocked()
 	delta.AddTSVector(&e.tsvScratch)
@@ -890,7 +952,7 @@ func (e *pgftsIndexEntry) upsertDeltaDocLocked(key string, doc []byte, knownNew 
 	}
 }
 
-func (e *pgftsIndexEntry) deleteDeltaKeyLocked(key string) {
+func (e *pgftsIndexEntry) deleteDeltaKeyLocked(key []byte) {
 	oldID := e.lookupDocIDNoTINLocked(key)
 	if oldID == 0 {
 		return
@@ -959,10 +1021,10 @@ func (e *pgftsIndexEntry) rebuildBP128Locked(t *table) error {
 	defer snap.Close()
 	e.ensureKeyMapLocked()
 	builder := pgfts.NewBP128Builder(pgfts.ConfigSimple)
-	docIDs := make([]uint32, 0, len(e.keyToDocID))
+	docIDs := make([]uint32, 0, e.keyToDocID.Len())
 	dense := true
 	err = rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
-		docID, ok := e.keyToDocID[string(key)]
+		docID, ok := e.keyToDocID.Get(key)
 		if !ok || docID == 0 || docID > uint64(^uint32(0)) {
 			return nil
 		}
@@ -1066,7 +1128,7 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 		if len(e.tsvScratch.Entries) == 0 {
 			return nil
 		}
-		ownedKey := string(key)
+		ownedKey := e.internKeyLocked(key)
 		if hasPrev && ownedKey <= prevKey {
 			sorted = false
 		}
@@ -1169,7 +1231,7 @@ func (d *database) tryDropPGFTSIndexLocked(drop *sqlast.DropIndexStmt) (bool, er
 
 // --- Live Mutation Maintenance -----------------------------------------------
 
-func (e *pgftsIndexEntry) upsertDocLocked(key string, doc []byte) {
+func (e *pgftsIndexEntry) upsertDocLocked(key []byte, doc []byte) {
 	var hasStr bool
 	var err error
 	e.strBuf, hasStr, err = extractJSONStringBytes(e.colPtr, doc, e.strBuf)
@@ -1186,7 +1248,7 @@ func (e *pgftsIndexEntry) upsertDocLocked(key string, doc []byte) {
 		e.deleteKeyLocked(key)
 		return
 	}
-	if oldID, exists := e.keyToDocID[key]; exists {
+	if oldID, exists := e.keyToDocID.Get(key); exists {
 		e.idx.Remove(tin.DocID(oldID))
 		e.idx.AddBytes(tin.DocID(oldID), tokens)
 		e.markBP128DeadLocked(oldID)
@@ -1199,9 +1261,9 @@ func (e *pgftsIndexEntry) upsertDocLocked(key string, doc []byte) {
 	}
 	e.nextDocID++
 	docID := e.nextDocID
-	ownedKey := strings.Clone(key)
+	ownedKey := e.internKeyLocked(key)
 	e.docIDToKey = append(e.docIDToKey, ownedKey)
-	e.keyToDocID[ownedKey] = docID
+	e.keyToDocID.Put(key, docID)
 	e.idx.AddBytes(tin.DocID(docID), tokens)
 	e.bp128Stale = true
 	e.bp128DirtyOps++
@@ -1209,12 +1271,11 @@ func (e *pgftsIndexEntry) upsertDocLocked(key string, doc []byte) {
 	e.dirtyOps++
 }
 
-func (e *pgftsIndexEntry) deleteKeyLocked(key string) {
-	oldID, exists := e.keyToDocID[key]
+func (e *pgftsIndexEntry) deleteKeyLocked(key []byte) {
+	oldID, exists := e.keyToDocID.Delete(key)
 	if !exists {
 		return
 	}
-	delete(e.keyToDocID, key)
 	if int(oldID) < len(e.docIDToKey) {
 		e.docIDToKey[oldID] = ""
 	}
@@ -1257,14 +1318,14 @@ func (d *database) pgftsOnPutSeedsLocked(tableName string, t *table, seeds []see
 		e.mu.Lock()
 		if e.canUseBP128DeltaLocked() {
 			for i := range seeds {
-				e.upsertDeltaDocLocked(seeds[i].key, seeds[i].document, false)
+				e.upsertDeltaDocLocked(byteview.Bytes(seeds[i].key), seeds[i].document, false)
 			}
 			e.mu.Unlock()
 			continue
 		}
 		e.ensureTINLoadedLocked(t)
 		for i := range seeds {
-			e.upsertDocLocked(seeds[i].key, seeds[i].document)
+			e.upsertDocLocked(byteview.Bytes(seeds[i].key), seeds[i].document)
 		}
 		if len(seeds) >= 64 && e.idx != nil && e.idx.Docs() >= 256 {
 			e.idx.Seal()
@@ -1281,14 +1342,14 @@ func (d *database) pgftsOnDeleteKeysLocked(tableName string, t *table, keys []st
 		e.mu.Lock()
 		if e.canUseBP128DeltaLocked() {
 			for _, k := range keys {
-				e.deleteDeltaKeyLocked(k)
+				e.deleteDeltaKeyLocked(byteview.Bytes(k))
 			}
 			e.mu.Unlock()
 			continue
 		}
 		e.ensureTINLoadedLocked(t)
 		for _, k := range keys {
-			e.deleteKeyLocked(k)
+			e.deleteKeyLocked(byteview.Bytes(k))
 		}
 		e.mu.Unlock()
 	}
@@ -1315,9 +1376,9 @@ func (d *database) pgftsOnTxTableCommitLocked(tableName string, t *table, state 
 					continue
 				}
 				if mut.remove || len(mut.document()) == 0 {
-					e.deleteDeltaKeyLocked(k)
+					e.deleteDeltaKeyLocked(byteview.Bytes(k))
 				} else {
-					e.upsertDeltaDocLocked(k, mut.document(), !mut.existed)
+					e.upsertDeltaDocLocked(byteview.Bytes(k), mut.document(), !mut.existed)
 				}
 			}
 			e.mu.Unlock()
@@ -1330,9 +1391,9 @@ func (d *database) pgftsOnTxTableCommitLocked(tableName string, t *table, state 
 				continue
 			}
 			if mut.remove || len(mut.document()) == 0 {
-				e.deleteKeyLocked(k)
+				e.deleteKeyLocked(byteview.Bytes(k))
 			} else {
-				e.upsertDocLocked(k, mut.document())
+				e.upsertDocLocked(byteview.Bytes(k), mut.document())
 			}
 		}
 		e.mu.Unlock()
@@ -1352,9 +1413,9 @@ func (d *database) pgftsOnFKEditsLocked(tableName string, t *table, keys []strin
 					continue
 				}
 				if ed.remove || len(ed.newDoc) == 0 {
-					e.deleteDeltaKeyLocked(k)
+					e.deleteDeltaKeyLocked(byteview.Bytes(k))
 				} else {
-					e.upsertDeltaDocLocked(k, ed.newDoc, !ed.existed)
+					e.upsertDeltaDocLocked(byteview.Bytes(k), ed.newDoc, !ed.existed)
 				}
 			}
 			e.mu.Unlock()
@@ -1367,9 +1428,9 @@ func (d *database) pgftsOnFKEditsLocked(tableName string, t *table, keys []strin
 				continue
 			}
 			if ed.remove || len(ed.newDoc) == 0 {
-				e.deleteKeyLocked(k)
+				e.deleteKeyLocked(byteview.Bytes(k))
 			} else {
-				e.upsertDocLocked(k, ed.newDoc)
+				e.upsertDocLocked(byteview.Bytes(k), ed.newDoc)
 			}
 		}
 		e.mu.Unlock()
@@ -1389,7 +1450,7 @@ func (d *database) pgftsOnTruncateTableLocked(tableName string, t *table) {
 		e.nextDocID = 0
 		e.deadDocs = 0
 		e.docIDToKey = make([]string, 1)
-		e.keyToDocID = make(map[string]uint64)
+		e.keyToDocID = bytemap.NewTable[uint64](0)
 		e.idx = tin.NewIndexWithAnalyzer(tin.AnalyzerDefault)
 		e.setBP128Locked(pgfts.NewBP128Builder(pgfts.ConfigSimple).Build())
 		e.bp128DocIDs = nil

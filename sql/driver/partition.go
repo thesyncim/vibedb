@@ -18,6 +18,7 @@ import (
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // tablePartitionMeta is persisted in tableMeta for both partitioned parent
@@ -705,7 +706,8 @@ func pathMatchesPointer(p *sqlast.PathExpr, keyPtr string) bool {
 	if p == nil || len(p.Segments) == 0 {
 		return false
 	}
-	return string(p.AppendPointer(nil)) == keyPtr
+	var buf [128]byte
+	return byteview.String(p.AppendPointer(buf[:0])) == keyPtr
 }
 
 func extractPartitionRange(where *sqlast.Expr, keyPtr, keyType string, args []any) partitionRange {
@@ -2839,7 +2841,7 @@ func (s *stmt) queryPartitionedJoinRowsLocked(ctx context.Context, args []any) (
 			seq := seqByName[p.logicalName] + 1
 			seqByName[p.logicalName] = seq
 			key := strconv.AppendUint(keyBuf[:0], seq, 10)
-			return b.Append(string(key), doc)
+			return b.Append(byteview.String(key), doc)
 		})
 		if err != nil {
 			return nil, err

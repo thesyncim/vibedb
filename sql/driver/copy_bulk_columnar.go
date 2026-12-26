@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
@@ -448,7 +449,7 @@ type widePartitionBuf struct {
 	keyArena            []byte
 	prevKey             []byte
 	strictlyAsc         bool
-	seenKeys            map[string]struct{}
+	seenKeys            *bytemap.Set
 	hadExisting         bool
 	flushCount          int
 	needsSeal           bool
@@ -833,27 +834,25 @@ func (pb *widePartitionBuf) checkAndRecordKey(kStart, kEnd uint32) error {
 		if cmp > 0 {
 			pb.strictlyAsc = false
 			if pb.seenKeys == nil {
-				pb.seenKeys = make(map[string]struct{}, max(pb.wb.Rows*2, 1024))
+				pb.seenKeys = bytemap.NewSet(max(pb.wb.Rows*2, 1024))
 			}
 			for _, sp := range pb.keySpans {
-				pb.seenKeys[string(pb.keyArena[sp.start:sp.end])] = struct{}{}
+				pb.seenKeys.Add(pb.keyArena[sp.start:sp.end])
 			}
 			if pb.flushCount > 0 {
 				pb.wideNeedDupChk = true
 			}
-			if _, dup := pb.seenKeys[string(curKey)]; dup {
+			if !pb.seenKeys.Add(curKey) {
 				return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(curKey))
 			}
-			pb.seenKeys[string(curKey)] = struct{}{}
 		}
 	} else if !pb.strictlyAsc {
 		if pb.seenKeys == nil {
-			pb.seenKeys = make(map[string]struct{}, max(pb.wb.Rows*2, 1024))
+			pb.seenKeys = bytemap.NewSet(max(pb.wb.Rows*2, 1024))
 		}
-		if _, dup := pb.seenKeys[string(curKey)]; dup {
+		if !pb.seenKeys.Add(curKey) {
 			return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(curKey))
 		}
-		pb.seenKeys[string(curKey)] = struct{}{}
 	}
 	pb.prevKey = append(pb.prevKey[:0], curKey...)
 	pb.keySpans = append(pb.keySpans, wideKeySpan{start: kStart, end: kEnd})
@@ -1506,7 +1505,7 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 		maxB      []byte
 		i64Set    map[int64]struct{}
 		f64Set    map[float64]struct{}
-		strSet    map[string]struct{}
+		strSet    *bytemap.Set
 		wantFalse bool
 		wantTrue  bool
 		rawSc     durable.ColumnarRawScanScratch
@@ -1570,7 +1569,7 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 			hasMinMax = true
 		}
 	case columnbatch.TypeBytes:
-		strSet = make(map[string]struct{}, pb.wb.Rows)
+		strSet = bytemap.NewSet(pb.wb.Rows)
 		for r := 0; r < pb.wb.Rows; r++ {
 			if pkCol.IsNull(r) {
 				continue
@@ -1586,7 +1585,7 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 					maxB = b
 				}
 			}
-			strSet[string(b)] = struct{}{}
+			strSet.Add(b)
 		}
 	default:
 		keys := pb.buildKeys()
@@ -1666,10 +1665,10 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 						return ErrDuplicatePrimaryKey
 					}
 				default:
-					val := string(col.Bytes(r))
-					if _, dup := strSet[val]; dup {
+					val := col.Bytes(r)
+					if strSet.Has(val) {
 						dupFound = true
-						dupDesc = val
+						dupDesc = string(val)
 						return ErrDuplicatePrimaryKey
 					}
 				}
@@ -1693,7 +1692,7 @@ func (w *wideColumnarCopyWriter) checkPendingBlocksPKDup(pb *widePartitionBuf) e
 	var (
 		i64Set    map[int64]struct{}
 		f64Set    map[float64]struct{}
-		strSet    map[string]struct{}
+		strSet    *bytemap.Set
 		wantFalse bool
 		wantTrue  bool
 		decodeB   = columnbatch.GetBatch()
@@ -1734,10 +1733,10 @@ func (w *wideColumnarCopyWriter) checkPendingBlocksPKDup(pb *widePartitionBuf) e
 			return nil
 		}
 	case columnbatch.TypeBytes:
-		strSet = make(map[string]struct{}, pb.wb.Rows)
+		strSet = bytemap.NewSet(pb.wb.Rows)
 		for r := 0; r < pb.wb.Rows; r++ {
 			if !pkCol.IsNull(r) {
-				strSet[string(pkCol.Bytes(r))] = struct{}{}
+				strSet.Add(pkCol.Bytes(r))
 			}
 		}
 	default:
@@ -1777,9 +1776,9 @@ func (w *wideColumnarCopyWriter) checkPendingBlocksPKDup(pb *widePartitionBuf) e
 						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, strconv.FormatBool(b))
 					}
 				default:
-					val := string(col.Bytes(r))
-					if _, dup := strSet[val]; dup {
-						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, val)
+					val := col.Bytes(r)
+					if strSet.Has(val) {
+						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(val))
 					}
 				}
 			}
@@ -1953,9 +1952,9 @@ func (w *wideColumnarCopyWriter) flushPartitionLocked(pb *widePartitionBuf, fina
 	pb.needsSeal = true
 	pb.flushCount++
 	if !finalSeal && pb.seenKeys == nil {
-		pb.seenKeys = make(map[string]struct{}, len(keys))
+		pb.seenKeys = bytemap.NewSet(len(keys))
 		for _, k := range keys {
-			pb.seenKeys[string(k)] = struct{}{}
+			pb.seenKeys.Add(k)
 		}
 	}
 	pb.resetBatch()
