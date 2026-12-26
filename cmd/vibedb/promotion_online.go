@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/dbimage"
@@ -42,7 +43,7 @@ type onlinePromotion struct {
 }
 
 func runOnlinePromotion(root, url, addr, name, listen, binary string, schemas []string, standby, serve bool) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// A full seed may take hours. Bound stalled reads, not the total
 	// duration of an actively streaming HTTPS response.

@@ -1249,6 +1249,9 @@ func writeRF3DiagnosticRecord(manifest rf3Manifest, raw []byte) {
 			renameErr := error(nil)
 			if writeErr == nil && syncErr == nil && closeErr == nil {
 				renameErr = os.Rename(temporary, filepath.Join(directory, "rf3-diagnostics.json"))
+				if renameErr == nil {
+					_ = syncPrepareRF3Directory(directory)
+				}
 			}
 			if renameErr != nil || writeErr != nil || syncErr != nil || closeErr != nil {
 				_ = os.Remove(temporary)

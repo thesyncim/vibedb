@@ -138,7 +138,10 @@ func runClusterVersionTo(args []string, stdout, stderr io.Writer) int {
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(report)
+		if err := enc.Encode(report); err != nil {
+			fmt.Fprintf(stderr, "cluster version: encode json: %v\n", err)
+			return 1
+		}
 		return exitCode
 	}
 

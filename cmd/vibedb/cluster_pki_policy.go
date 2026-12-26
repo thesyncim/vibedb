@@ -24,6 +24,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/clustercontrol"
+	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -334,7 +335,7 @@ func writeAtomicSynced(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	committed = true
-	return nil
+	return dbimage.SyncDir(filepath.Dir(path))
 }
 
 func runClusterPolicy(args []string) int {

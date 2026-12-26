@@ -396,7 +396,10 @@ func writePITRCLIOutput[T any](stdout, stderr io.Writer, cmd string, asJSON bool
 		fmt.Fprintf(stderr, "%s: encode json: %v\n", cmd, err)
 		return 1
 	}
-	_, _ = stdout.Write(append(raw, '\n'))
+	if _, err := stdout.Write(append(raw, '\n')); err != nil {
+		fmt.Fprintf(stderr, "%s: write json: %v\n", cmd, err)
+		return 1
+	}
 	return 0
 }
 
