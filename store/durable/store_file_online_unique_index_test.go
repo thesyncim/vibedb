@@ -1,9 +1,9 @@
 package durable
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
-	"math/bits"
 	"os"
 	"slices"
 	"testing"
@@ -211,16 +211,12 @@ func onlineUniqueCollisionScanWitness(
 	if err != nil || !present {
 		return 0, [4]uint64{}, fmt.Errorf("canonical needle present=%v: %w", present, err)
 	}
-	termID, ok := bucket.terms[string(needle)]
-	if !ok || int(termID) >= len(bucket.termMasks) {
-		return 0, [4]uint64{}, nil
+	for walk := bucket.walk(); walk.next(); {
+		if bytes.Equal(walk.key, needle) {
+			return walk.rows(), walk.masks, nil
+		}
 	}
-	mask := bucket.termMasks[termID]
-	rows := 0
-	for _, word := range mask {
-		rows += bits.OnesCount64(word)
-	}
-	return rows, mask, nil
+	return 0, [4]uint64{}, nil
 }
 
 func forceOnlineUniqueOverlayBaseSlotCollision(t *testing.T, c *Table) {

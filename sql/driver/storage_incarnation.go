@@ -451,8 +451,8 @@ func (d *database) checkRoleTablePrivilege(role, table string, priv sqlast.Table
 	return nil
 }
 
-// dropIndexStorageLockedContext rebuilds a table without one exact index and
-// atomically publishes the resulting storage incarnation.
+// dropIndexStorageLockedContext removes one index of a table. Only a columnar
+// or replicated table is rebuilt for that, as a new storage incarnation.
 func (d *database) dropIndexStorageLockedContext(
 	ctx context.Context,
 	tableName string,
@@ -491,9 +491,46 @@ func (d *database) dropIndexStorageLockedContext(
 	if err := d.checkDropIndexPropertyGraphLocked(tableName, indexName); err != nil {
 		return err
 	}
-	return d.replaceTableStorageLockedContext(
-		ctx, tableName, indexes, t.schema, true,
-	)
+	if t.collection == nil || t.isColumnar() || d.catalog.ReplicatedShardStore != nil {
+		return d.replaceTableStorageLockedContext(
+			ctx, tableName, indexes, t.schema, true,
+		)
+	}
+	return d.dropIndexInPlaceLocked(ctx, tableName, t, indexName)
+}
+
+// dropIndexInPlaceLocked removes an index from the table's file, which then is
+// what names its indexes: Open repairs a catalog that a crash left behind it.
+func (d *database) dropIndexInPlaceLocked(
+	ctx context.Context, tableName string, t *table, indexName string,
+) error {
+	err := t.collection.DropIndexContext(ctx, indexName)
+	if errors.Is(err, durable.ErrIndexBuildInProgress) {
+		return fmt.Errorf("%w: table %q", ErrIndexBuildInProgress, tableName)
+	}
+	if err != nil && !errors.Is(err, durable.ErrCommitOutcomeUnknown) && !errors.Is(err, store.ErrIndexNotFound) {
+		return err
+	}
+	if errors.Is(err, store.ErrIndexNotFound) {
+		err = nil // The catalog trails the file.
+	}
+	t.schemaRev = d.nextTableSchemaRevLocked()
+	d.advanceLayoutEpochLocked()
+	if _, syncErr := syncTableIndexMeta(t); err != nil || syncErr != nil {
+		d.catalogWritePending = true
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: index dropped before SQL catalog refresh: %v", durable.ErrCommitOutcomeUnknown, syncErr)
+	}
+	published, err := d.persistCatalogJobLocked(0)
+	if err != nil {
+		d.catalogWritePending = !published
+		if !published {
+			err = fmt.Errorf("%w: index dropped before SQL catalog publication: %v", durable.ErrCommitOutcomeUnknown, err)
+		}
+	}
+	return err
 }
 
 // resolveDropIndexLocked applies DROP INDEX's optional ON qualification. Index

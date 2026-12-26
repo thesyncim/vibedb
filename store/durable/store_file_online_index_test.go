@@ -734,17 +734,13 @@ func TestOnlineCreateIndexMatchesCanonicalAggregation(t *testing.T) {
 			mask[0] = bits
 			live[tileID] = mask
 		}
-		for key, termID := range bucket.terms {
-			if int(termID) >= len(bucket.termMasks) {
-				t.Fatal("bucket term mask index is out of bounds")
-			}
-			masks := bucket.termMasks[termID]
-			tiles := terms[key]
+		for walk := bucket.walk(); walk.next(); {
+			tiles := terms[string(walk.key)]
 			if tiles == nil {
 				tiles = make(map[uint32]uint64, 4)
-				terms[key] = tiles
+				terms[string(walk.key)] = tiles
 			}
-			for quadrant, bits := range masks {
+			for quadrant, bits := range walk.masks {
 				if bits != 0 {
 					tiles[uint32(bucketID)<<2|uint32(quadrant)] = bits
 				}
@@ -759,12 +755,23 @@ func TestOnlineCreateIndexMatchesCanonicalAggregation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := online.encodeOnlineIndexBuckets(
-		build.buckets,
-		func(tileID uint32) *[storeio.TermPostingTileChunks]uint64 {
-			return live[tileID]
-		},
-	)
+	order, err := orderOnlineIndex(build.buckets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var merged []storeio.IndexTermLeafTerm
+	for r := range order.ranges {
+		if err := order.ranges[r].eachRun(
+			online.storeID, func(tileID uint32) bool { return live[tileID] != nil },
+			func(run *onlineIndexTermRun, _, _ bool) error {
+				merged, *run = append(merged, run.terms...), onlineIndexTermRun{}
+				return nil
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := storeio.AppendIndexTermLeaf(nil, online.storeID, merged)
 	if err != nil {
 		t.Fatal(err)
 	}

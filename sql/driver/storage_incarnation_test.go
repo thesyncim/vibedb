@@ -183,7 +183,7 @@ func TestTruncateStorageIncarnationPreservesIndexesAndSnapshot(t *testing.T) {
 	}
 }
 
-func TestDropIndexStorageIncarnationCopiesRowsAndReopens(t *testing.T) {
+func TestDropIndexKeepsStorageAndReopens(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "catalog.vdb")
 	database, err := openDatabase(path)
 	if err != nil {
@@ -213,8 +213,8 @@ func TestDropIndexStorageIncarnationCopiesRowsAndReopens(t *testing.T) {
 		_ = oldSnapshot.Close()
 		t.Fatal(err)
 	}
-	if newTable == oldTable || newPath == oldPath {
-		t.Fatal("DROP INDEX did not publish a new table incarnation")
+	if newTable != oldTable || newPath != oldPath {
+		t.Fatal("DROP INDEX rewrote the table")
 	}
 	if got := snapshotIndexNames(oldSnapshot); len(got) != 2 {
 		t.Fatalf("old snapshot indexes = %v, want both indexes", got)
@@ -267,7 +267,7 @@ func TestDropIndexStorageIncarnationCopiesRowsAndReopens(t *testing.T) {
 	}
 }
 
-func TestDropIndexRebuildCommitsBoundedBatchNotPerRow(t *testing.T) {
+func TestTableRebuildCommitsBoundedBatchNotPerRow(t *testing.T) {
 	database, err := openDatabase(filepath.Join(t.TempDir(), "catalog.vdb"))
 	if err != nil {
 		t.Fatal(err)
@@ -313,8 +313,8 @@ func TestDropIndexRebuildCommitsBoundedBatchNotPerRow(t *testing.T) {
 	database.mu.Lock()
 	_, err = database.materializeLocked("docs", seeds)
 	if err == nil {
-		err = database.dropIndexStorageLockedContext(
-			context.Background(), "docs", "by_kind",
+		err = database.replaceTableStorageLockedContext(
+			context.Background(), "docs", nil, database.tables["docs"].schema, true,
 		)
 	}
 	rebuilt := database.tables["docs"].collection

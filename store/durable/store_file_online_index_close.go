@@ -1,9 +1,8 @@
 package durable
 
 import (
+	"bytes"
 	"errors"
-	mathbits "math/bits"
-	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
@@ -44,7 +43,7 @@ var (
 )
 
 // errOnlineIndexWideBucket reports a stripe wider than the posting geometry;
-// b.splitKey holds its median key.
+// b.scratch.splitKey holds its median key.
 var errOnlineIndexWideBucket = errors.New("vibedb: online index bucket needs a split")
 
 // onlineIndexBucketChange is one bucket whose rows moved after the bucket's
@@ -90,7 +89,7 @@ func (b *onlineIndexBuild) reconcileChangedLocked(
 			// Split under the writer and restart over the new vector: only
 			// buckets written since their last scan can be wide, so the
 			// restarts are bounded by the writes, and none interleave here.
-			if err := c.partitionPrimaryLeafForIndex(b.splitKey); err != nil {
+			if err := c.partitionPrimaryLeafForIndex(b.scratch.splitKey); err != nil {
 				return changes, err
 			}
 			return b.reconcileChangedLocked(c, changes)
@@ -98,7 +97,7 @@ func (b *onlineIndexBuild) reconcileChangedLocked(
 		if err != nil {
 			return changes, err
 		}
-		b.buckets[route.Bucket] = next
+		b.buckets[route.Bucket], b.order = next, nil
 		changes = append(changes, onlineIndexBucketChange{
 			bucket: route.Bucket, before: previous, after: next,
 		})
@@ -108,6 +107,7 @@ func (b *onlineIndexBuild) reconcileChangedLocked(
 	if retained == entry {
 		return changes, nil
 	}
+	b.order = nil
 	present := make(map[storeio.BucketID]struct{}, router.Len())
 	for rank := 0; rank < router.Len(); rank++ {
 		route, _ := router.RouteAtRank(rank)
@@ -143,15 +143,10 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 	holder := make(map[string]storeio.BucketID)
 	for i := range changes {
 		after := &changes[i].after
-		for term, termID := range after.terms {
-			count := 0
-			for _, bits := range after.termMasks[termID] {
-				count += mathbits.OnesCount64(bits)
-			}
-			if count != 0 {
-				rows[term] += count
-				holder[term] = changes[i].bucket
-			}
+		for walk := after.walk(); walk.next(); {
+			term := byteview.String(walk.key)
+			rows[term] += walk.rows()
+			holder[term] = changes[i].bucket
 		}
 	}
 	for term, count := range rows {
@@ -164,7 +159,7 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 		if containsNull || arity != int(b.exact.N) {
 			continue
 		}
-		if owner, ok := b.uniqueOwners.get(byteview.Bytes(term)); ok {
+		if owner, ok := b.owners.get(byteview.Bytes(term)); ok {
 			if _, moved := changed[owner]; !moved {
 				count++
 			}
@@ -176,10 +171,10 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 	// The moved buckets' terms now name their owners, so a later delta is
 	// checked against the state this one accepted.
 	for i := range changes {
-		for term := range changes[i].before.terms {
-			tb := byteview.Bytes(term)
-			if owner, ok := b.uniqueOwners.get(tb); ok && owner == changes[i].bucket {
-				b.uniqueOwners.del(tb)
+		for walk := changes[i].before.walk(); walk.next(); {
+			tb := walk.key
+			if owner, ok := b.owners.get(tb); ok && owner == changes[i].bucket {
+				b.owners.set(tb, onlineUniqueNoOwner)
 			}
 		}
 	}
@@ -188,7 +183,7 @@ func (b *onlineIndexBuild) validateUniqueDelta(
 		if containsNull || arity != int(b.exact.N) {
 			continue
 		}
-		b.uniqueOwners.set(byteview.Bytes(term), holder[term])
+		b.owners.set(byteview.Bytes(term), holder[term])
 	}
 	return nil
 }
@@ -267,8 +262,8 @@ func (b *onlineIndexBuild) closeLocked(
 	beforeByIndex, afterByIndex := byIndex[:targetID+1], byIndex[targetID+1:]
 	for i := range changes {
 		change := &changes[i]
-		fillExactContribFromMap(&beforeByIndex[targetID], change.before.terms, change.before.termMasks)
-		fillExactContribFromMap(&afterByIndex[targetID], change.after.terms, change.after.termMasks)
+		change.before.fillContribution(&beforeByIndex[targetID])
+		change.after.fillContribution(&afterByIndex[targetID])
 		cost := countExactContributionDiff(
 			change.before.live, change.after.live, beforeByIndex, afterByIndex,
 		)
@@ -399,51 +394,31 @@ func (e *onlineIndexDeltaEmitter) foldOnce(
 // posting is retried after a fold without rewriting those already folded.
 // records progress in e.cursor, so a refused record is retried after a fold
 // without rewriting the ones already folded.
-// unionSortedExactDiffTerms lists every term present on either side of an
-// online-index bucket diff in byte order, so diff emission is deterministic.
-func unionSortedExactDiffTerms(
-	scratch []string,
-	finalTerms, baseTerms map[string]uint16,
-) []string {
-	union := slices.Grow(scratch[:0], len(finalTerms)+len(baseTerms))
-	for term := range finalTerms {
-		union = append(union, term)
-	}
-	for term := range baseTerms {
-		if _, ok := finalTerms[term]; !ok {
-			union = append(union, term)
-		}
-	}
-	slices.Sort(union)
-	return union
-}
-
-func fillExactContribFromMap(
-	dst *exactBucketIndexContribution,
-	terms map[string]uint16,
-	masks [][4]uint64,
-) {
-	dst.reset()
-	for term, id := range terms {
-		slotID := dst.intern(byteview.Bytes(term), len(terms), len(dst.masks)+1)
-		dst.masks[slotID] = masks[id]
-	}
-}
-
 func (e *onlineIndexDeltaEmitter) terms(
 	epoch *primaryExactEpoch, change *onlineIndexBucketChange, resume bool,
 ) bool {
 	at := 0
-	var terms [16]string
-	for _, term := range unionSortedExactDiffTerms(terms[:0], change.after.terms, change.before.terms) {
+	old, fresh := change.before.walk(), change.after.walk()
+	hasOld, hasFresh := old.next(), fresh.next()
+	for hasOld || hasFresh {
 		var before, after [4]uint64
-		if id, ok := change.before.terms[term]; ok {
-			before = change.before.termMasks[id]
+		var termBytes []byte
+		order := 0
+		if !hasOld {
+			order = 1
+		} else if !hasFresh {
+			order = -1
+		} else {
+			order = bytes.Compare(old.key, fresh.key)
 		}
-		if id, ok := change.after.terms[term]; ok {
-			after = change.after.termMasks[id]
+		if order <= 0 {
+			termBytes, before = old.key, old.masks
+			hasOld = old.next()
 		}
-		termBytes := byteview.Bytes(term)
+		if order >= 0 {
+			termBytes, after = fresh.key, fresh.masks
+			hasFresh = fresh.next()
+		}
 		chainHash := primaryExactTermChainHash(
 			storeio.IndexTermRouteHash(e.c.storeID, termBytes), e.indexID,
 		)
@@ -520,24 +495,12 @@ func (e *onlineIndexDeltaEmitter) fold(
 	return folded.epoch, nil
 }
 
-func onlineIndexTermRows(bucket *onlineIndexBucket, term string) int {
-	id, ok := bucket.terms[term]
-	if !ok {
-		return 0
-	}
-	rows := 0
-	for _, bits := range bucket.termMasks[id] {
-		rows += mathbits.OnesCount64(bits)
-	}
-	return rows
-}
-
 func (b *onlineIndexBuild) recordDuplicate(term string) {
 	b.uniqueDuplicate = term
 	b.uniqueDuplicateRows = make(map[storeio.BucketID]int)
 	for bucketID := range b.buckets {
 		bucket := b.buckets[bucketID]
-		if rows := onlineIndexTermRows(&bucket, term); rows != 0 {
+		if rows := bucket.termRows(term); rows != 0 {
 			b.uniqueDuplicateRows[bucketID] = rows
 		}
 	}
@@ -563,7 +526,7 @@ func (b *onlineIndexBuild) duplicateCurrent(
 		}
 	}
 	for i := range changes {
-		rows += onlineIndexTermRows(&changes[i].after, b.uniqueDuplicate)
+		rows += changes[i].after.termRows(b.uniqueDuplicate)
 	}
 	return rows > 1
 }
