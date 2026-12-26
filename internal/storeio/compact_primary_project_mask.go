@@ -192,22 +192,56 @@ func (v *CompactPrimaryStripeView) ExtractMaskColumnsSkipKeys(
 	needKeys := hasBounds || !skipKeys
 	first, last := 0, totalRows
 	if hasBounds {
-		rows := 0
-		for _, word := range selected {
-			rows += bits.OnesCount64(word)
+		loOK := len(lower) == 0
+		hiOK := len(upper) == 0
+		if !loOK {
+			if minKey, ok := v.AppendKey(sc.tmpKey[:0], 0); ok {
+				if len(upper) != 0 && bytes.Compare(minKey, upper) >= 0 {
+					return 0, true, nil
+				}
+				if c := bytes.Compare(minKey, lower); c > 0 || (c == 0 && !lowerExclusive) {
+					loOK = true
+				}
+			}
 		}
-		// Finding where the bounds fall takes fewer keys than comparing each.
-		if rows > 2*bits.Len(uint(totalRows)) {
-			if len(lower) != 0 {
-				first = v.boundRank(lower, lowerExclusive, sc)
+		if !hiOK {
+			if maxKey, ok := v.AppendKey(sc.tmpKey[:0], totalRows-1); ok {
+				if len(lower) != 0 {
+					if c := bytes.Compare(maxKey, lower); c < 0 || (c == 0 && lowerExclusive) {
+						return 0, true, nil
+					}
+				}
+				if bytes.Compare(maxKey, upper) < 0 {
+					hiOK = true
+				}
 			}
-			if len(upper) != 0 {
-				last = v.boundRank(upper, false, sc)
+		} else if !loOK {
+			if maxKey, ok := v.AppendKey(sc.tmpKey[:0], totalRows-1); ok {
+				if c := bytes.Compare(maxKey, lower); c < 0 || (c == 0 && lowerExclusive) {
+					return 0, true, nil
+				}
 			}
-			if first < 0 || last < 0 {
-				return 0, false, nil
-			}
+		}
+		if loOK && hiOK {
 			hasBounds, needKeys = false, !skipKeys
+		} else {
+			rows := 0
+			for _, word := range selected {
+				rows += bits.OnesCount64(word)
+			}
+			// Finding where the bounds fall takes fewer keys than comparing each.
+			if rows > 2*bits.Len(uint(totalRows)) {
+				if !loOK {
+					first = v.boundRank(lower, lowerExclusive, sc)
+				}
+				if !hiOK {
+					last = v.boundRank(upper, false, sc)
+				}
+				if first < 0 || last < 0 {
+					return 0, false, nil
+				}
+				hasBounds, needKeys = false, !skipKeys
+			}
 		}
 	}
 	if len(v.slots) == 0 {
@@ -286,6 +320,14 @@ func (v *CompactPrimaryStripeView) ExtractMaskColumnsSkipKeys(
 // boundRank is the first row whose key is not below key, or not at or below it
 // when after is set. It is -1 when a key cannot be decoded.
 func (v *CompactPrimaryStripeView) boundRank(key []byte, after bool, sc *MaskProjectScratch) int {
+	if v.key.kind == compactStreamFront {
+		if rank, found := v.frontLowerBoundFast(key, nil); rank >= 0 {
+			if after && found {
+				return rank + 1
+			}
+			return rank
+		}
+	}
 	low, high := 0, v.Len()
 	for low < high {
 		middle := int(uint(low+high) >> 1)

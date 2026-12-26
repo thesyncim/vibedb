@@ -224,3 +224,26 @@ func TestSimpleReadByKeyDoesNotAllocate(t *testing.T) {
 		t.Fatalf("%v allocations", allocs)
 	}
 }
+
+func TestPlanShapeReusesCachedShape(t *testing.T) {
+	_, srv := setupReactorTestDB(t)
+	s, conn := newFusedTestSession(t, srv, true)
+	const q = "SELECT id, val FROM items WHERE id = 42"
+	msg := appendPGMsg(nil, msgQuery, append([]byte(q), 0))
+	runSessionBytes(t, s, conn, msg)
+	runSessionBytes(t, s, conn, msg)
+	if !s.shape.scan(q) {
+		t.Fatal("expected query to scan as a shape")
+	}
+	shapeKey := string(s.shape.text)
+	first := s.cachedSimple(shapeKey, true)
+	if first == nil {
+		t.Fatal("expected shape to be cached after second execution")
+	}
+	for range 5 {
+		runSessionBytes(t, s, conn, msg)
+		if got := s.cachedSimple(shapeKey, true); got != first {
+			t.Fatalf("planShape replaced cached shape pointer: got %p, want %p", got, first)
+		}
+	}
+}

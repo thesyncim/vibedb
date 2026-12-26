@@ -574,16 +574,9 @@ func encodeFlatInsertDocumentWithExprsPlanInto(
 	if dst == nil {
 		dst = make([]byte, 0, nCols*24+2)
 	}
-	var localTSV pgfts.TSVector
-	if tsvScratch == nil {
-		tsvScratch = &localTSV
-	}
-	var tsvStack [256]byte
 	var tsvBuf []byte
 	if tsvBufPtr != nil {
 		tsvBuf = (*tsvBufPtr)[:0]
-	} else {
-		tsvBuf = tsvStack[:0]
 	}
 	planCols := plan.prepare(insert, ordinals, meta)
 	quotedBuf := plan.quotedBuf
@@ -602,6 +595,9 @@ func encodeFlatInsertDocumentWithExprsPlanInto(
 		wrote++
 		dst = append(dst, quotedBuf[pc.quotedStart:pc.quotedEnd]...)
 		if exprMap[i] == -2 {
+			if tsvScratch == nil {
+				tsvScratch = new(pgfts.TSVector)
+			}
 			pgfts.ToTSVectorBytesInto(tsvScratch, tsvCfgs[i], byteview.Bytes(tsvTexts[i]))
 			tsvBuf = pgfts.FormatTSVectorAppend(tsvBuf[:0], tsvScratch)
 			if tsvBufPtr != nil {

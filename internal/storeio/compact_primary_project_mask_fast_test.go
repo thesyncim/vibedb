@@ -93,6 +93,44 @@ func TestCompactPrimaryMultiShapePointAndMaskZeroAllocs(t *testing.T) {
 	}
 }
 
+func TestExtractMaskColumnsSkipKeysBucketBounds(t *testing.T) {
+	rows := 32
+	keys := make([]string, rows)
+	docs := make([]string, rows)
+	for i := range rows {
+		keys[i] = "k-" + itoaPad4(i)
+		docs[i] = `{"id":` + itoaSimple(i) + `,"kind":"alpha"}`
+	}
+	view := buildTestCompactStripe(t, keys, docs)
+	projKeys := []string{"id", "kind"}
+	var sc MaskProjectScratch
+	sel := [4]uint64{(1 << 32) - 1}
+
+	// Fully inside [k-0000, k-9999) -> all 32 rows.
+	n, ok, err := view.ExtractMaskColumnsSkipKeys(sel, projKeys, []byte("k-0000"), []byte("k-9999"), false, true, &sc)
+	if err != nil || !ok || n != rows {
+		t.Fatalf("inside bounds = (%d, %v, %v), want (%d, true, nil)", n, ok, err, rows)
+	}
+	// Fully above upper -> 0 rows.
+	n, ok, err = view.ExtractMaskColumnsSkipKeys(sel, projKeys, nil, []byte("k-0000"), false, true, &sc)
+	if err != nil || !ok || n != 0 {
+		t.Fatalf("below lower = (%d, %v, %v), want (0, true, nil)", n, ok, err)
+	}
+	// Fully below lower (exclusive on max) -> 0 rows.
+	n, ok, err = view.ExtractMaskColumnsSkipKeys(sel, projKeys, []byte("k-0031"), nil, true, true, &sc)
+	if err != nil || !ok || n != 0 {
+		t.Fatalf("above max excl = (%d, %v, %v), want (0, true, nil)", n, ok, err)
+	}
+	// Partial overlap (k-0010, k-0020) -> 9 rows (11..19).
+	n, ok, err = view.ExtractMaskColumnsSkipKeys(sel, projKeys, []byte("k-0010"), []byte("k-0020"), true, true, &sc)
+	if err != nil || !ok || n != 9 {
+		t.Fatalf("partial bounds = (%d, %v, %v), want (9, true, nil)", n, ok, err)
+	}
+	if sc.Col(0, 0).IntVal != 11 || sc.Col(0, 8).IntVal != 19 {
+		t.Fatalf("unexpected id range: first=%d last=%d", sc.Col(0, 0).IntVal, sc.Col(0, 8).IntVal)
+	}
+}
+
 func itoaPad4(n int) string {
 	var buf [4]byte
 	for i := 3; i >= 0; i-- {

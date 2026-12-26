@@ -107,22 +107,24 @@ type fileSmallScan struct {
 	maskProjMode     uint8 // 0=full, 1=singleRowAgg, 2=groupAgg
 
 	// Reusable scratch for ordered composite-index Top-K early-stop scans.
-	orderedTopK   *durable.OrderedTopKScratch
-	topKRowVals   [][]scalar
-	topKRowSlots  []scalar
-	topKOutCells  []scalar
-	topKOutSpans  []maskProjectedSpan
-	topKOutText   []byte
-	topKOutRows   int
-	topKOutCols   int
-	topKRowFn     func(key []byte, vals []storeio.CompactPointValue) (bool, error)
-	topKConst     []scalar
-	topKIsConst   []bool
-	topKConstBuf  []byte
-	topKPrefixIdx int
-	topKPrefixLen int
-	topKPredNodes []topKPredNode
-	topKPredRoot  int // -1 if none/unsupported, -2 if always true
+	orderedTopK     *durable.OrderedTopKScratch
+	topKRowVals     [][]scalar
+	topKRowSlots    []scalar
+	topKOutCells    []scalar
+	topKOutSpans    []maskProjectedSpan
+	topKOutText     []byte
+	topKOutRows     int
+	topKOutCols     int
+	topKRowFn       func(key []byte, vals []storeio.CompactPointValue) (bool, error)
+	topKDirectRowFn func(key []byte, vals []storeio.CompactPointValue) (bool, error)
+	topKConst       []scalar
+	topKIsConst     []bool
+	topKConstBuf    []byte
+	topKPrefixIdx   int
+	topKPrefixLen   int
+	topKOrderCols   []int
+	topKPredNodes   []topKPredNode
+	topKPredRoot    int // -1 if none/unsupported, -2 if always true
 }
 
 type topKPredOp uint8
@@ -2048,7 +2050,7 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	// sound keyset OR upper/lower bounds from candidates_mask.go).
 	var idxSpan store.IndexRange
 	if bestPrefixLen < int(indexes[bestIdxPos].ColumnCount) {
-		if sp, ok := p.where.findRangeBounds(indexes[bestIdxPos].Columns[bestPrefixLen], p.valuePaths, &e.Workspace); ok {
+		if sp, ok := findRangeBoundsNoAlloc(p.where, indexes[bestIdxPos].Columns[bestPrefixLen], p.valuePaths, &e.Workspace); ok {
 			idxSpan = sp
 		}
 	}
@@ -2060,6 +2062,9 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	s := e.file.small
 	if s.topKRowFn == nil {
 		s.topKRowFn = s.onOrderedTopKRow
+	}
+	if s.topKDirectRowFn == nil {
+		s.topKDirectRowFn = s.onOrderedTopKRowDirect
 	}
 	if s.maskProjPlan != p || s.maskProjMode != 2 || s.topKPrefixIdx != bestIdxPos || s.topKPrefixLen != bestPrefixLen ||
 		len(s.topKConst) != len(p.valuePaths) || len(s.topKIsConst) != len(p.valuePaths) {
@@ -2115,6 +2120,18 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 		s.maskValNeedsRaw = valRaw
 		s.topKIsConst = isConst
 		s.topKConst = constVals
+		orderKeyCols := resize(s.topKOrderCols, len(keys))
+		for ki, kname := range keys {
+			orderKeyCols[ki] = -1
+			for j := range p.order {
+				if indexes[bestIdxPos].Columns[bestPrefixLen+j] == "/"+kname &&
+					topKPathHasStringCmp(p.where, p.valuePaths, "/"+kname) {
+					orderKeyCols[ki] = j
+					break
+				}
+			}
+		}
+		s.topKOrderCols = orderKeyCols
 		s.maskProjMode = 2
 	}
 	// Refresh constant scalars on every call so parameterized plans never reuse stale bounds.
@@ -2184,9 +2201,9 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	}
 	rowFn := s.topKRowFn
 	if directResult {
-		rowFn = s.onOrderedTopKRowDirect
+		rowFn = s.topKDirectRowFn
 	}
-	res, err := snapshot.VisitIndexPrefixOrderedTopK(
+	res, err := snapshot.VisitIndexPrefixOrderedTopKWithOptions(
 		indexes[bestIdxPos].Name,
 		bestPrefix[:bestPrefixLen],
 		idxSpan,
@@ -2196,6 +2213,10 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 		s.maskProjKeys,
 		p.limit,
 		lower, upper, lowerExclusive,
+		durable.OrderedTopKOptions{
+			SkipPrimaryKeys: span == nil || span.keep.filter == nil,
+			OrderKeyCols:    s.topKOrderCols,
+		},
 		s.orderedScratch(),
 		rowFn,
 	)
@@ -2333,6 +2354,215 @@ func (s *fileSmallScan) onOrderedTopKRowDirect(key []byte, vals []storeio.Compac
 		res.Columns[col].Cells[row] = cell
 	}
 	return true, nil
+}
+
+func topKPathHasStringCmp(pred *compiledPredicate, paths []compiledPath, indexPath string) bool {
+	if pred == nil {
+		return false
+	}
+	switch pred.kind {
+	case predCmp:
+		return pred.lit.kind == kindString && pred.col >= 0 && pred.col < len(paths) &&
+			paths[pred.col].indexPath() == indexPath
+	case predAnd, predOr:
+		for _, k := range pred.kids {
+			if topKPathHasStringCmp(k, paths, indexPath) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+const maxRangeBoundNoAllocDepth = 16
+
+type rangeBoundVal struct {
+	lower    *compiledPredicate
+	lowerVal scalar
+	lowerInc bool
+	upper    *compiledPredicate
+	upperVal scalar
+	upperInc bool
+}
+
+func (rb *rangeBoundVal) mergeLower(cand *compiledPredicate, val scalar, inc bool) {
+	if rb.lower == nil {
+		rb.lower, rb.lowerVal, rb.lowerInc = cand, val, inc
+		return
+	}
+	if val.kind != rb.lowerVal.kind {
+		return
+	}
+	c := compareScalar(val, rb.lowerVal)
+	if c > 0 || (c == 0 && !inc && rb.lowerInc) {
+		rb.lower, rb.lowerVal, rb.lowerInc = cand, val, inc
+	}
+}
+
+func (rb *rangeBoundVal) mergeUpper(cand *compiledPredicate, val scalar, inc bool) {
+	if rb.upper == nil {
+		rb.upper, rb.upperVal, rb.upperInc = cand, val, inc
+		return
+	}
+	if val.kind != rb.upperVal.kind {
+		return
+	}
+	c := compareScalar(val, rb.upperVal)
+	if c < 0 || (c == 0 && !inc && rb.upperInc) {
+		rb.upper, rb.upperVal, rb.upperInc = cand, val, inc
+	}
+}
+
+func collectRangeBoundsVal(
+	p *compiledPredicate,
+	path string,
+	paths []compiledPath,
+	w *Workspace,
+	allowEq bool,
+	depth int,
+) (rangeBoundVal, bool) {
+	var rb rangeBoundVal
+	if p == nil {
+		return rb, true
+	}
+	if depth >= maxRangeBoundNoAllocDepth {
+		return rb, false
+	}
+	switch p.kind {
+	case predAnd:
+		for _, kid := range p.kids {
+			krb, ok := collectRangeBoundsVal(kid, path, paths, w, allowEq, depth+1)
+			if !ok {
+				return rangeBoundVal{}, false
+			}
+			if krb.lower != nil {
+				rb.mergeLower(krb.lower, krb.lowerVal, krb.lowerInc)
+			}
+			if krb.upper != nil {
+				rb.mergeUpper(krb.upper, krb.upperVal, krb.upperInc)
+			}
+		}
+		return rb, true
+	case predOr:
+		if len(p.kids) < 2 {
+			if len(p.kids) == 1 {
+				return collectRangeBoundsVal(p.kids[0], path, paths, w, allowEq, depth+1)
+			}
+			return rb, true
+		}
+		var (
+			orLo, orHi       *compiledPredicate
+			orLoVal, orHiVal scalar
+			orLoInc, orHiInc bool
+			hasLo, hasHi     = true, true
+		)
+		for _, kid := range p.kids {
+			krb, ok := collectRangeBoundsVal(kid, path, paths, w, true, depth+1)
+			if !ok {
+				return rangeBoundVal{}, false
+			}
+			if hasLo {
+				if krb.lower == nil {
+					hasLo = false
+				} else if orLo == nil {
+					orLo, orLoVal, orLoInc = krb.lower, krb.lowerVal, krb.lowerInc
+				} else if krb.lowerVal.kind != orLoVal.kind {
+					hasLo = false
+				} else {
+					c := compareScalar(krb.lowerVal, orLoVal)
+					if c < 0 || (c == 0 && krb.lowerInc && !orLoInc) {
+						orLo, orLoVal, orLoInc = krb.lower, krb.lowerVal, krb.lowerInc
+					}
+				}
+			}
+			if hasHi {
+				if krb.upper == nil {
+					hasHi = false
+				} else if orHi == nil {
+					orHi, orHiVal, orHiInc = krb.upper, krb.upperVal, krb.upperInc
+				} else if krb.upperVal.kind != orHiVal.kind {
+					hasHi = false
+				} else {
+					c := compareScalar(krb.upperVal, orHiVal)
+					if c > 0 || (c == 0 && krb.upperInc && !orHiInc) {
+						orHi, orHiVal, orHiInc = krb.upper, krb.upperVal, krb.upperInc
+					}
+				}
+			}
+			if !hasLo && !hasHi {
+				return rb, true
+			}
+		}
+		if hasLo && orLo != nil {
+			rb.mergeLower(orLo, orLoVal, orLoInc)
+		}
+		if hasHi && orHi != nil {
+			rb.mergeUpper(orHi, orHiVal, orHiInc)
+		}
+		return rb, true
+	case predCmp, predCmpBound:
+		if p.indexPath(paths) != path {
+			return rb, true
+		}
+		isRange := orderedRangeOp(p.op)
+		if !isRange && !(allowEq && p.op == Eq) {
+			return rb, true
+		}
+		if _, present, bindable := p.comparisonNeedle(w); !bindable || !present {
+			return rb, true
+		}
+		value, present, bindable := p.comparisonScalar(w)
+		if !bindable || !present {
+			return rb, true
+		}
+		switch p.op {
+		case Gt, Ge:
+			rb.mergeLower(p, value, p.op == Ge)
+		case Lt, Le:
+			rb.mergeUpper(p, value, p.op == Le)
+		case Eq:
+			rb.mergeLower(p, value, true)
+			rb.mergeUpper(p, value, true)
+		}
+		return rb, true
+	default:
+		return rb, true
+	}
+}
+
+func findRangeBoundsNoAlloc(
+	p *compiledPredicate,
+	path string,
+	paths []compiledPath,
+	w *Workspace,
+) (store.IndexRange, bool) {
+	rb, ok := collectRangeBoundsVal(p, path, paths, w, false, 0)
+	if !ok {
+		return p.findRangeBounds(path, paths, w)
+	}
+	if rb.lower == nil && rb.upper == nil {
+		return store.IndexRange{}, false
+	}
+	var span store.IndexRange
+	if rb.lower != nil {
+		needle, present, bindable := rb.lower.comparisonNeedle(w)
+		if !bindable || !present {
+			return store.IndexRange{}, false
+		}
+		span.Lower = needle
+		span.HasLower = true
+		span.LowerInclusive = rb.lowerInc
+	}
+	if rb.upper != nil {
+		needle, present, bindable := rb.upper.comparisonNeedle(w)
+		if !bindable || !present {
+			return store.IndexRange{}, false
+		}
+		span.Upper = needle
+		span.HasUpper = true
+		span.UpperInclusive = rb.upperInc
+	}
+	return span, span.HasLower || span.HasUpper
 }
 
 func (s *fileSmallScan) compileTopKPred(pred *compiledPredicate) int {

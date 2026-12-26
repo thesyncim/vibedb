@@ -290,6 +290,9 @@ func (s *session) planShape(text string, stmt *prepared) {
 	case !p.seen.has(h):
 		p.seen.add(h)
 	default:
+		if s.cachedSimple(byteview.String(p.text), true) != nil {
+			return
+		}
 		if shape := s.prepareShape(); shape == nil {
 			p.refused.add(h)
 		} else if !slices.EqualFunc(shape.cols, stmt.cols, sameColumn) || !s.storeSimple(string(p.text), shape) {

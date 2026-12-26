@@ -22,6 +22,7 @@ type orderedTopKBucket struct {
 	mask   [4]uint64
 	first  int
 	head   int16
+	count  int16
 }
 
 type orderedTopKCellSpan struct {
@@ -42,15 +43,23 @@ type OrderedTopKScratch struct {
 	rawScratch []byte
 
 	// Per-chunk bucket-coalesced extraction scratch (0 B/0 warm).
-	buckets    []orderedTopKBucket
-	batchVals  []storeio.CompactPointValue
-	batchValid []bool
-	batchSpans []orderedTopKCellSpan
-	batchText  []byte
-	batchKeys  []byte
-	batchKeySt []uint32
-	batchKeyEn []uint32
-	rowVals    []storeio.CompactPointValue
+	buckets     []orderedTopKBucket
+	batchVals   []storeio.CompactPointValue
+	batchValid  []bool
+	batchSpans  []orderedTopKCellSpan
+	batchText   []byte
+	batchKeys   []byte
+	batchKeySt  []uint32
+	batchKeyEn  []uint32
+	rowVals     []storeio.CompactPointValue
+	pointProj   storeio.CompactPointScratch
+	pointVals   []storeio.CompactPointValue
+	leafKeys    []string
+	leafIdx     []int
+	termKeyBuf  []byte
+	termKeyOff  []uint32
+	termKeyLen  []uint16
+	coveredText []byte
 
 	// Terms of rows that no index leaf holds yet, in key order.
 	waiting [][]byte
@@ -88,6 +97,23 @@ type OrderedTopKResult struct {
 //     ordinal tie-breaking to the general executor).
 //   - Declines when any selected row is overflow, union-shaped, escaped, or
 //     fails template projection.
+//
+// OrderedTopKOptions configures optional fast-path behaviors for
+// VisitIndexPrefixOrderedTopKWithOptions. The zero value preserves the exact
+// defaults of VisitIndexPrefixOrderedTopK.
+type OrderedTopKOptions struct {
+	// SkipPrimaryKeys tells the scanner that onRow never reads its key slice,
+	// letting leaf extraction skip primary key decoding and copying whenever a
+	// bucket is proven inside [lower, upper).
+	SkipPrimaryKeys bool
+	// OrderKeyCols optionally maps each projKeys[i] to an order-column offset
+	// j in [0, orderCols), or -1 to decode from the primary leaf. When >= 0,
+	// plain unescaped ascending string components (tag 0x40) are decoded from
+	// the index term key instead of the primary leaf; other encodings decline
+	// cleanly to Supported=false so the caller runs the general executor.
+	OrderKeyCols []int
+}
+
 func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 	name string,
 	prefix []vibejson.Index,
@@ -99,6 +125,30 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 	need int,
 	lower, upper []byte,
 	lowerExclusive bool,
+	sc *OrderedTopKScratch,
+	onRow func(key []byte, vals []storeio.CompactPointValue) (matched bool, err error),
+) (OrderedTopKResult, error) {
+	return s.VisitIndexPrefixOrderedTopKWithOptions(
+		name, prefix, span, orderCols, desc, nullsFirst, projKeys, need,
+		lower, upper, lowerExclusive, OrderedTopKOptions{}, sc, onRow,
+	)
+}
+
+// VisitIndexPrefixOrderedTopKWithOptions is VisitIndexPrefixOrderedTopK with
+// optional fast-path controls for skipping primary key copies and decoding
+// index-covered order-key columns directly from the index term.
+func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
+	name string,
+	prefix []vibejson.Index,
+	span store.IndexRange,
+	orderCols int,
+	desc bool,
+	nullsFirst bool,
+	projKeys []string,
+	need int,
+	lower, upper []byte,
+	lowerExclusive bool,
+	opts OrderedTopKOptions,
 	sc *OrderedTopKScratch,
 	onRow func(key []byte, vals []storeio.CompactPointValue) (matched bool, err error),
 ) (OrderedTopKResult, error) {
@@ -230,13 +280,60 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 	var orderKinds [store.MaxIndexColumns]orderedkey.Kind
 	var orderKindsSet [store.MaxIndexColumns]bool
 
+	// Partition projKeys into leaf-decoded columns vs index-covered order-key columns.
+	useCovered := false
+	leafProjKeys := projKeys
+	if len(opts.OrderKeyCols) == len(projKeys) {
+		for _, oc := range opts.OrderKeyCols {
+			if oc >= 0 && oc < orderCols {
+				useCovered = true
+				break
+			}
+		}
+	}
+	if useCovered {
+		sc.leafKeys = sc.leafKeys[:0]
+		if cap(sc.leafIdx) < len(projKeys) {
+			sc.leafIdx = make([]int, len(projKeys))
+		} else {
+			sc.leafIdx = sc.leafIdx[:len(projKeys)]
+		}
+		for i, pk := range projKeys {
+			if oc := opts.OrderKeyCols[i]; oc >= 0 && oc < orderCols {
+				sc.leafIdx[i] = -1
+			} else {
+				sc.leafIdx[i] = len(sc.leafKeys)
+				sc.leafKeys = append(sc.leafKeys, pk)
+			}
+		}
+		leafProjKeys = sc.leafKeys
+	}
+	numLeafCols := len(leafProjKeys)
+
 	var termSeq uint32
+	var termSeqBase uint32
 	// collect reads the postings of the terms in one index leaf's part of the
 	// range, in key order, into sc.termRefs. It reports false when a term
 	// cannot be ordered by its key.
 	collect := func(at int) (bool, error) {
 		refs := sc.termRefs[:0]
 		sc.lastKey = sc.lastKey[:0]
+		termSeqBase = termSeq
+		if useCovered {
+			sc.termKeyBuf = sc.termKeyBuf[:0]
+			sc.termKeyOff = sc.termKeyOff[:0]
+			sc.termKeyLen = sc.termKeyLen[:0]
+		}
+		recordTermKey := func(key []byte, prefixEnd int) {
+			if !useCovered {
+				return
+			}
+			suf := key[1+prefixEnd : len(key)-1]
+			st := uint32(len(sc.termKeyBuf))
+			sc.termKeyBuf = append(sc.termKeyBuf, suf...)
+			sc.termKeyOff = append(sc.termKeyOff, st)
+			sc.termKeyLen = append(sc.termKeyLen, uint16(len(suf)))
+		}
 		waiting := sc.waiting
 		if at > startLeaf {
 			waiting = waiting[waitingTermsBefore(waiting, resident.leaves[at].firstKey):]
@@ -244,13 +341,14 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 		if at < endLeaf {
 			waiting = waiting[:waitingTermsBefore(waiting, resident.leaves[at+1].firstKey)]
 		}
-		resolve := func(key []byte) error {
+		resolve := func(key []byte, prefixEnd int) error {
 			var err error
 			sc.probe, err = s.appendPrimaryExactMasksKey(sc.probe[:0], &sc.index, indexID, key)
 			if err != nil || len(sc.probe) == 0 {
 				return err
 			}
 			termSeq++
+			recordTermKey(key, prefixEnd)
 			for _, mask := range sc.probe {
 				refs = append(refs, orderedTopKPosting{tileID: mask.Chunk, bits: mask.Bits, termSeq: termSeq})
 			}
@@ -265,17 +363,27 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 				if !next {
 					break
 				}
+				var prefixEnd int
 				if prefixLen > 0 && len(validPrefix) > 0 &&
 					len(key) > len(validPrefix)+1 &&
 					len(key) <= storeio.IndexTermMaxKeyBytes &&
 					key[len(key)-1] == 0 &&
 					bytes.HasPrefix(key, validPrefix) {
-					if !checkOrderedTermKeyAt(key, len(validPrefix)-1, prefixLen, prefixLen, minArity, &orderKinds, &orderKindsSet) {
+					ok, fallback := checkOrderedAscSuffix(key[len(validPrefix):len(key)-1], prefixLen, orderCols, &orderKinds, &orderKindsSet)
+					if fallback {
+						if !checkOrderedTermKeyFallback(key, prefixLen, minArity, &orderKinds, &orderKindsSet) {
+							return false, nil
+						}
+						prefixEnd = len(validPrefix) - 1
+					} else if !ok {
 						return false, nil
+					} else {
+						prefixEnd = len(validPrefix) - 1
 					}
 				} else {
-					ok, prefixEnd := checkOrderedTermKeyPrefix(key, prefixLen, minArity, &orderKinds, &orderKindsSet)
-					if !ok {
+					var ok bool
+					ok, prefixEnd = checkOrderedTermKeyPrefix(key, prefixLen, minArity, &orderKinds, &orderKindsSet)
+					if !ok || (useCovered && prefixEnd == 0) {
 						return false, nil
 					}
 					if prefixLen > 0 && prefixEnd > 0 && 1+prefixEnd <= len(validPrefixBuf) {
@@ -284,7 +392,11 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 				}
 				if merged {
 					for len(waiting) != 0 && bytes.Compare(waiting[0], key) < 0 {
-						if err := resolve(waiting[0]); err != nil {
+						wOK, wPrefixEnd := checkOrderedTermKeyPrefix(waiting[0], prefixLen, minArity, &orderKinds, &orderKindsSet)
+						if !wOK || (useCovered && wPrefixEnd == 0) {
+							return false, nil
+						}
+						if err := resolve(waiting[0], wPrefixEnd); err != nil {
 							return false, err
 						}
 						waiting = waiting[1:]
@@ -297,16 +409,17 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 					hash := storeio.IndexTermRouteHash(s.collection.storeID, key)
 					if epoch.mayHaveRebase.Load() || at > startLeaf && bytes.Equal(key, resident.leaves[at].firstKey) ||
 						epoch.lookupTermEntry(primaryExactTermChainHash(hash, indexID), indexID, key) != primaryExactNilIdx {
-						if err := resolve(key); err != nil {
+						if err := resolve(key, prefixEnd); err != nil {
 							return false, err
 						}
 						continue
 					}
 					// No row with this term changed, so its leaf is the answer.
 				}
-				if len(sc.lastKey) == 0 || !bytes.Equal(sc.lastKey, key) {
+				if len(sc.lastKey) != len(key) || (len(key) >= 2 && sc.lastKey[len(key)-2] != key[len(key)-2]) || !bytes.Equal(sc.lastKey, key) {
 					termSeq++
 					sc.lastKey = append(sc.lastKey[:0], key...)
+					recordTermKey(key, prefixEnd)
 				}
 				maskIt := match.MaskIterator()
 				for {
@@ -327,7 +440,11 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 			}
 		}
 		for _, key := range waiting {
-			if err := resolve(key); err != nil {
+			wOK, wPrefixEnd := checkOrderedTermKeyPrefix(key, prefixLen, minArity, &orderKinds, &orderKindsSet)
+			if !wOK || (useCovered && wPrefixEnd == 0) {
+				return false, nil
+			}
+			if err := resolve(key, wPrefixEnd); err != nil {
 				return false, err
 			}
 		}
@@ -464,10 +581,16 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 
 	numCols := len(projKeys)
 	hasKeyBounds := len(lower) != 0 || len(upper) != 0
+	needKeys := hasKeyBounds && !opts.SkipPrimaryKeys
 	if cap(sc.rowVals) < numCols {
 		sc.rowVals = make([]storeio.CompactPointValue, numCols)
 	} else {
 		sc.rowVals = sc.rowVals[:numCols]
+	}
+	if cap(sc.pointVals) < numLeafCols {
+		sc.pointVals = make([]storeio.CompactPointValue, numLeafCols)
+	} else {
+		sc.pointVals = sc.pointVals[:numLeafCols]
 	}
 
 	var prevTermSeq uint32
@@ -476,8 +599,9 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 
 	// processChunk extracts all single-bit postings in chunk[0..len(chunk)-1]
 	// (ordered from highest-priority index term to lowest) by coalescing them
-	// into one ExtractMaskColumnsSkipKeys call per unique primary bucket, then
-	// delivers rows in exact chunk order stopping as soon as res.Matched == need.
+	// into one ExtractMaskColumnsSkipKeys call per unique primary bucket (or
+	// ProjectPointFields for sparse buckets <= 4 rows), then delivers rows in
+	// exact chunk order stopping as soon as res.Matched == need.
 	processChunk := func(chunk []orderedTopKPosting) (stop, supported bool, err error) {
 		n := len(chunk)
 		if n == 0 {
@@ -513,6 +637,7 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 			}
 			if found >= 0 {
 				buckets[found].mask[quadrant] |= p.bits
+				buckets[found].count++
 				nextLocal[i] = buckets[found].head
 				buckets[found].head = int16(i)
 				lastBI = found
@@ -523,12 +648,12 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 				nextLocal[i] = -1
 				lastBI = len(buckets)
 				lastBucket = bucket
-				buckets = append(buckets, orderedTopKBucket{bucket: bucket, mask: m, first: i, head: int16(i)})
+				buckets = append(buckets, orderedTopKBucket{bucket: bucket, mask: m, first: i, head: int16(i), count: 1})
 			}
 		}
 		sc.buckets = buckets
 
-		totalCells := n * numCols
+		totalCells := n * numLeafCols
 		if cap(sc.batchVals) < totalCells {
 			sc.batchVals = make([]storeio.CompactPointValue, totalCells)
 		} else {
@@ -541,11 +666,8 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 		}
 		clear(sc.batchValid)
 		singleBucket := len(buckets) == 1
-		if !singleBucket {
-			sc.batchSpans = sc.batchSpans[:0]
-			sc.batchText = sc.batchText[:0]
-		}
-		if hasKeyBounds {
+		deferredText := !singleBucket
+		if needKeys {
 			sc.batchKeys = sc.batchKeys[:0]
 			if cap(sc.batchKeySt) < n {
 				sc.batchKeySt = make([]uint32, n)
@@ -555,15 +677,21 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 				sc.batchKeyEn = sc.batchKeyEn[:n]
 			}
 		}
+		if deferredText {
+			sc.batchSpans = sc.batchSpans[:0]
+			sc.batchText = sc.batchText[:0]
+		}
 
 		// Map each bucket's (quadrant<<6 | slot) -> local index in chunk.
 		var slotToLocal [256]int16
+		var usedPointProj bool
 		for bi := range buckets {
 			b := &buckets[bi]
-			for i := b.head; i >= 0; i = nextLocal[i] {
-				q := chunk[i].tileID & 3
-				slotID := int(q<<6) | bits.TrailingZeros64(chunk[i].bits)
-				slotToLocal[slotID] = i
+			if numLeafCols == 0 && !hasKeyBounds && !needKeys {
+				for i := b.head; i >= 0; i = nextLocal[i] {
+					sc.batchValid[i] = true
+				}
+				continue
 			}
 			stripe, ok, aErr := acquireBucket(b.bucket)
 			if aErr != nil {
@@ -572,17 +700,66 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 			if !ok {
 				return false, false, nil
 			}
+			if !hasKeyBounds && !needKeys && !s.waitingLeaf(b.bucket) && b.count <= 4 && numLeafCols > 0 {
+				if !usedPointProj && !deferredText {
+					deferredText = true
+					sc.batchSpans = sc.batchSpans[:0]
+					sc.batchText = sc.batchText[:0]
+				}
+				usedPointProj = true
+				for i := b.head; i >= 0; i = nextLocal[i] {
+					q := chunk[i].tileID & 3
+					slotID := uint8(q<<6) | uint8(bits.TrailingZeros64(chunk[i].bits))
+					rank, rok := stripe.RankAtSlot(slotID)
+					if !rok {
+						continue
+					}
+					_, _, ptOK := stripe.ProjectPointFields(rank, "", leafProjKeys, sc.pointVals[:numLeafCols], &sc.pointProj)
+					if !ptOK {
+						return false, false, nil
+					}
+					sc.batchValid[i] = true
+					base := int(i) * numLeafCols
+					for ci := range numLeafCols {
+						cv := sc.pointVals[ci]
+						switch cv.Kind {
+						case storeio.CompactPointString:
+							st := uint32(len(sc.batchText))
+							sc.batchText = append(sc.batchText, cv.Raw...)
+							sc.batchSpans = append(sc.batchSpans, orderedTopKCellSpan{
+								idx: base + ci, start: st, end: uint32(len(sc.batchText)), isStr: true,
+							})
+							sc.batchVals[base+ci] = storeio.CompactPointValue{Kind: storeio.CompactPointString}
+						case storeio.CompactPointRaw:
+							st := uint32(len(sc.batchText))
+							sc.batchText = append(sc.batchText, cv.Raw...)
+							sc.batchSpans = append(sc.batchSpans, orderedTopKCellSpan{
+								idx: base + ci, start: st, end: uint32(len(sc.batchText)),
+							})
+							sc.batchVals[base+ci] = storeio.CompactPointValue{Kind: storeio.CompactPointRaw}
+						default:
+							sc.batchVals[base+ci] = cv
+						}
+					}
+				}
+				continue
+			}
+			for i := b.head; i >= 0; i = nextLocal[i] {
+				q := chunk[i].tileID & 3
+				slotID := int(q<<6) | bits.TrailingZeros64(chunk[i].bits)
+				slotToLocal[slotID] = i
+			}
 			var nRows int
 			var allProjected bool
 			var pErr error
 			if s.waitingLeaf(b.bucket) {
 				nRows, allProjected, pErr = s.projectWaitingLeaf(
-					&stripe, b.bucket, b.mask, projKeys, lower, upper, lowerExclusive,
-					!hasKeyBounds, &sc.maskProj,
+					&stripe, b.bucket, b.mask, leafProjKeys, lower, upper, lowerExclusive,
+					!needKeys, &sc.maskProj,
 				)
 			} else {
 				nRows, allProjected, pErr = stripe.ExtractMaskColumnsSkipKeys(
-					b.mask, projKeys, lower, upper, lowerExclusive, !hasKeyBounds, &sc.maskProj,
+					b.mask, leafProjKeys, lower, upper, lowerExclusive, !needKeys, &sc.maskProj,
 				)
 			}
 			if pErr != nil {
@@ -591,19 +768,19 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 			if !allProjected {
 				return false, false, nil
 			}
-			if singleBucket {
+			if !deferredText {
 				for ri := range nRows {
 					localIdx := int(slotToLocal[sc.maskProj.Slot(ri)])
 					sc.batchValid[localIdx] = true
-					if hasKeyBounds {
+					if needKeys {
 						k := sc.maskProj.Key(ri)
 						st := uint32(len(sc.batchKeys))
 						sc.batchKeys = append(sc.batchKeys, k...)
 						sc.batchKeySt[localIdx] = st
 						sc.batchKeyEn[localIdx] = uint32(len(sc.batchKeys))
 					}
-					base := localIdx * numCols
-					for ci := range numCols {
+					base := localIdx * numLeafCols
+					for ci := range numLeafCols {
 						sc.batchVals[base+ci] = sc.maskProj.Col(ci, ri)
 					}
 				}
@@ -612,15 +789,15 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 			for ri := range nRows {
 				localIdx := int(slotToLocal[sc.maskProj.Slot(ri)])
 				sc.batchValid[localIdx] = true
-				if hasKeyBounds {
+				if needKeys {
 					k := sc.maskProj.Key(ri)
 					st := uint32(len(sc.batchKeys))
 					sc.batchKeys = append(sc.batchKeys, k...)
 					sc.batchKeySt[localIdx] = st
 					sc.batchKeyEn[localIdx] = uint32(len(sc.batchKeys))
 				}
-				base := localIdx * numCols
-				for ci := range numCols {
+				base := localIdx * numLeafCols
+				for ci := range numLeafCols {
 					cv := sc.maskProj.Col(ci, ri)
 					switch cv.Kind {
 					case storeio.CompactPointString:
@@ -645,7 +822,7 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 		}
 
 		// Resolve deferred string/raw spans once sc.batchText stops growing.
-		if !singleBucket {
+		if deferredText {
 			for i := range sc.batchSpans {
 				sp := sc.batchSpans[i]
 				raw := sc.batchText[sp.start:sp.end:sp.end]
@@ -674,11 +851,36 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 			}
 			res.Scanned++
 			var key []byte
-			if hasKeyBounds {
+			if needKeys {
 				key = sc.batchKeys[sc.batchKeySt[i]:sc.batchKeyEn[i]]
 			}
-			base := i * numCols
-			matched, cbErr := onRow(key, sc.batchVals[base:base+numCols])
+			var vals []storeio.CompactPointValue
+			if !useCovered {
+				base := i * numLeafCols
+				vals = sc.batchVals[base : base+numLeafCols]
+			} else {
+				base := i * numLeafCols
+				tIdx := int(p.termSeq - termSeqBase - 1)
+				if tIdx < 0 || tIdx >= len(sc.termKeyOff) {
+					return false, false, nil
+				}
+				off := sc.termKeyOff[tIdx]
+				suf := sc.termKeyBuf[off : off+uint32(sc.termKeyLen[tIdx])]
+				sc.coveredText = sc.coveredText[:0]
+				for ci := range numCols {
+					if oc := opts.OrderKeyCols[ci]; oc >= 0 && oc < orderCols {
+						cv, ok := decodeOrderSuffixString(suf, oc, &sc.coveredText)
+						if !ok {
+							return false, false, nil
+						}
+						sc.rowVals[ci] = cv
+					} else {
+						sc.rowVals[ci] = sc.batchVals[base+sc.leafIdx[ci]]
+					}
+				}
+				vals = sc.rowVals
+			}
+			matched, cbErr := onRow(key, vals)
 			if cbErr != nil {
 				return false, false, cbErr
 			}
@@ -702,6 +904,16 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopK(
 		idx := 0
 		total := len(refs)
 		for idx < total {
+			if res.Matched >= need && prevTermValid {
+				nextP := refs[idx]
+				if reverse {
+					nextP = refs[total-1-idx]
+				}
+				if nextP.termSeq != prevTermSeq {
+					return true, true, nil
+				}
+				want = 1
+			}
 			want = min(want, total-idx)
 			if reverse {
 				for j := range want {
@@ -780,6 +992,232 @@ func checkOrderedTermKeyAt(
 ) bool {
 	ok, _ := checkOrderedTermKeyAtTracked(key, startOffset, startCount, prefixLen, minArity, orderKinds, orderKindsSet)
 	return ok
+}
+
+// checkOrderedAscSuffix validates the non-prefix suffix of an index key whose
+// leading prefixLen components already matched validPrefix. Returns
+// (ok, fallback); fallback=true delegates uncommon tags or non-ASCII strings to
+// checkOrderedTermKeyFallback.
+func checkOrderedAscSuffix(
+	body []byte,
+	prefixLen, orderCols int,
+	orderKinds *[store.MaxIndexColumns]orderedkey.Kind,
+	orderKindsSet *[store.MaxIndexColumns]bool,
+) (ok, fallback bool) {
+	offset := 0
+	count := 0
+	n := len(body)
+	for offset < n {
+		var kind orderedkey.Kind
+		var next int
+		tag := body[offset]
+		switch tag {
+		case 0x10: // NULL
+			if count < orderCols {
+				return false, false
+			}
+			next = offset + 1
+		case 0x20, 0x21: // bool
+			kind = orderedkey.KindBool
+			next = offset + 1
+		case 0x30: // ascending number
+			kind = orderedkey.KindNumber
+			if offset+3 < n && body[offset+1] == 0x30 {
+				hdr := body[offset+2]
+				i := -1
+				if hdr == 0x80 {
+					i = offset + 3
+				} else if hdr == 0x81 {
+					if offset+4 >= n || body[offset+3] == 0 {
+						return false, false
+					}
+					i = offset + 4
+				}
+				if i >= 0 {
+					digitsStart := i
+					for i < n {
+						b := body[i]
+						if b-1 >= 100 {
+							if b != 0 || i <= digitsStart || body[digitsStart] < 11 || body[i-1] < 2 {
+								return false, false
+							}
+							next = i + 1
+							goto suffixHaveNext
+						}
+						i++
+					}
+					return false, false
+				}
+			}
+			end, numOK := orderedkey.AscendingNumberEnd(body, offset)
+			if !numOK {
+				return false, false
+			}
+			next = end
+		case 0x40: // ascending string
+			kind = orderedkey.KindString
+			i := offset + 1
+			for i < n {
+				b := body[i]
+				if b-1 >= 0x7f {
+					if b != 0 {
+						return false, true
+					}
+					if i+1 >= n {
+						return false, false
+					}
+					esc := body[i+1]
+					if esc == 0 {
+						next = i + 2
+						goto suffixHaveNext
+					}
+					if esc == 0xff {
+						i += 2
+						continue
+					}
+					return false, false
+				}
+				i++
+			}
+			return false, false
+		default:
+			return false, true
+		}
+	suffixHaveNext:
+		if next <= offset || next > n {
+			return false, false
+		}
+		if count < orderCols {
+			idx := prefixLen + count
+			if !orderKindsSet[idx] {
+				orderKinds[idx] = kind
+				orderKindsSet[idx] = true
+			} else if orderKinds[idx] != kind {
+				return false, false
+			}
+		}
+		offset = next
+		count++
+	}
+	return count >= orderCols, false
+}
+
+// decodeOrderSuffixString extracts component targetCol (0-based within the
+// post-prefix order suffix) as a plain unescaped JSON string, appending
+// '"'+text+'"' to *dst. Returns ok=false for non-string, escaped, quoted, or
+// control-byte strings so the caller falls back cleanly.
+func decodeOrderSuffixString(suffix []byte, targetCol int, dst *[]byte) (storeio.CompactPointValue, bool) {
+	offset := 0
+	n := len(suffix)
+	for col := 0; col <= targetCol; col++ {
+		if offset >= n {
+			return storeio.CompactPointValue{}, false
+		}
+		tag := suffix[offset]
+		if col == targetCol {
+			if tag != 0x40 {
+				return storeio.CompactPointValue{}, false
+			}
+			strStart := offset + 1
+			i := strStart
+			for i < n {
+				b := suffix[i]
+				if b == 0 {
+					if i+1 >= n || suffix[i+1] != 0 {
+						return storeio.CompactPointValue{}, false
+					}
+					buf := *dst
+					start := len(buf)
+					buf = append(buf, '"')
+					buf = append(buf, suffix[strStart:i]...)
+					buf = append(buf, '"')
+					*dst = buf
+					raw := buf[start:]
+					return storeio.CompactPointValue{
+						Kind: storeio.CompactPointString,
+						Text: raw[1 : len(raw)-1],
+						Raw:  raw,
+					}, true
+				}
+				if b < 0x20 || b == '"' || b == '\\' || b >= 0x80 {
+					return storeio.CompactPointValue{}, false
+				}
+				i++
+			}
+			return storeio.CompactPointValue{}, false
+		}
+		// Skip earlier component.
+		switch tag {
+		case 0x20, 0x21:
+			offset++
+		case 0x30:
+			if offset+3 < n && suffix[offset+1] == 0x30 {
+				hdr := suffix[offset+2]
+				i := -1
+				if hdr == 0x80 {
+					i = offset + 3
+				} else if hdr == 0x81 {
+					if offset+4 >= n || suffix[offset+3] == 0 {
+						return storeio.CompactPointValue{}, false
+					}
+					i = offset + 4
+				}
+				if i >= 0 {
+					digitsStart := i
+					found := false
+					for i < n {
+						b := suffix[i]
+						if b-1 >= 100 {
+							if b != 0 || i <= digitsStart || suffix[digitsStart] < 11 || suffix[i-1] < 2 {
+								return storeio.CompactPointValue{}, false
+							}
+							offset = i + 1
+							found = true
+							break
+						}
+						i++
+					}
+					if !found {
+						return storeio.CompactPointValue{}, false
+					}
+					continue
+				}
+			}
+			end, ok := orderedkey.AscendingNumberEnd(suffix, offset)
+			if !ok {
+				return storeio.CompactPointValue{}, false
+			}
+			offset = end
+		case 0x40:
+			i := offset + 1
+			found := false
+			for i < n {
+				b := suffix[i]
+				if b == 0 {
+					if i+1 >= n {
+						return storeio.CompactPointValue{}, false
+					}
+					if suffix[i+1] == 0 {
+						offset = i + 2
+						found = true
+						break
+					}
+					if suffix[i+1] == 0xff {
+						i += 2
+						continue
+					}
+					return storeio.CompactPointValue{}, false
+				}
+				i++
+			}
+			if !found {
+				return storeio.CompactPointValue{}, false
+			}
+		default:
+			return storeio.CompactPointValue{}, false
+		}
+	}
+	return storeio.CompactPointValue{}, false
 }
 
 func checkOrderedTermKeyAtTracked(
