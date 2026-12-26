@@ -436,11 +436,20 @@ func RunColumnarVCSBVsDocumentVCS1Seed(docDB, colDB, idxDB *stdsql.DB, seed uint
 	g := newColOracleGen(seed)
 	var history []string
 
+	targets := [3]struct {
+		name string
+		db   *stdsql.DB
+	}{
+		{name: "doc_vcs1", db: docDB},
+		{name: "col_vcsb", db: colDB},
+		{name: "idx_vcs1", db: idxDB},
+	}
+
 	execAll := func(stmt string) error {
 		history = append(history, stmt)
-		for name, db := range map[string]*stdsql.DB{"doc_vcs1": docDB, "col_vcsb": colDB, "idx_vcs1": idxDB} {
-			if _, err := db.Exec(stmt); err != nil {
-				return fmt.Errorf("seed=0x%016x [%s] exec failed: %s: %w", seed, name, stmt, err)
+		for _, target := range targets {
+			if _, err := target.db.Exec(stmt); err != nil {
+				return fmt.Errorf("seed=0x%016x [%s] exec failed: %s: %w", seed, target.name, stmt, err)
 			}
 		}
 		return nil
@@ -526,9 +535,9 @@ func RunColumnarVCSBVsDocumentVCS1Seed(docDB, colDB, idxDB *stdsql.DB, seed uint
 		return err
 	}
 	dupStmt := fmt.Sprintf("INSERT INTO items (id, dim_id, grp, status, val, score, active, region, amt, meta, tags) VALUES %s", g.genItemValues(1))
-	for name, db := range map[string]*stdsql.DB{"doc_vcs1": docDB, "col_vcsb": colDB, "idx_vcs1": idxDB} {
-		if _, err := db.Exec(dupStmt); err == nil {
-			return fmt.Errorf("seed=0x%016x [%s] expected duplicate PK error on id=1, got nil", seed, name)
+	for _, target := range targets {
+		if _, err := target.db.Exec(dupStmt); err == nil {
+			return fmt.Errorf("seed=0x%016x [%s] expected duplicate PK error on id=1, got nil", seed, target.name)
 		}
 	}
 
@@ -552,38 +561,38 @@ func RunColumnarVCSBVsDocumentVCS1Seed(docDB, colDB, idxDB *stdsql.DB, seed uint
 		spUpdate := fmt.Sprintf("UPDATE items SET val = -9007199254740993 WHERE id = %d", baseID+7)
 		spInsert2 := fmt.Sprintf("INSERT INTO items (id, dim_id, grp, status, val, score, active, region, amt, meta, tags) VALUES %s", g.genItemValues(baseID+101))
 		history = append(history, "-- SAVEPOINT tx", spInsert1, "SAVEPOINT sp1", spDelete, spUpdate, "ROLLBACK TO SAVEPOINT sp1", spInsert2, "COMMIT")
-		for name, db := range map[string]*stdsql.DB{"doc_vcs1": docDB, "col_vcsb": colDB, "idx_vcs1": idxDB} {
-			tx, err := db.Begin()
+		for _, target := range targets {
+			tx, err := target.db.Begin()
 			if err != nil {
-				return fmt.Errorf("seed=0x%016x [%s] begin sp tx: %w", seed, name, err)
+				return fmt.Errorf("seed=0x%016x [%s] begin sp tx: %w", seed, target.name, err)
 			}
 			for _, s := range []string{spInsert1, "SAVEPOINT sp1", spDelete, spUpdate, "ROLLBACK TO SAVEPOINT sp1", spInsert2} {
 				if _, err := tx.Exec(s); err != nil {
 					_ = tx.Rollback()
-					return fmt.Errorf("seed=0x%016x [%s] sp tx %s: %w", seed, name, s, err)
+					return fmt.Errorf("seed=0x%016x [%s] sp tx %s: %w", seed, target.name, s, err)
 				}
 			}
 			if err := tx.Commit(); err != nil {
-				return fmt.Errorf("seed=0x%016x [%s] commit sp tx: %w", seed, name, err)
+				return fmt.Errorf("seed=0x%016x [%s] commit sp tx: %w", seed, target.name, err)
 			}
 		}
 
 		// Transaction with full ROLLBACK.
 		rbDelete := fmt.Sprintf("DELETE FROM items WHERE id = %d", baseID+8)
 		rbUpdate := fmt.Sprintf("UPDATE items SET grp = 999 WHERE id = %d", baseID+9)
-		for name, db := range map[string]*stdsql.DB{"doc_vcs1": docDB, "col_vcsb": colDB, "idx_vcs1": idxDB} {
-			tx, err := db.Begin()
+		for _, target := range targets {
+			tx, err := target.db.Begin()
 			if err != nil {
-				return fmt.Errorf("seed=0x%016x [%s] begin rb tx: %w", seed, name, err)
+				return fmt.Errorf("seed=0x%016x [%s] begin rb tx: %w", seed, target.name, err)
 			}
 			for _, s := range []string{rbDelete, rbUpdate} {
 				if _, err := tx.Exec(s); err != nil {
 					_ = tx.Rollback()
-					return fmt.Errorf("seed=0x%016x [%s] rb tx %s: %w", seed, name, s, err)
+					return fmt.Errorf("seed=0x%016x [%s] rb tx %s: %w", seed, target.name, s, err)
 				}
 			}
 			if err := tx.Rollback(); err != nil {
-				return fmt.Errorf("seed=0x%016x [%s] rollback tx: %w", seed, name, err)
+				return fmt.Errorf("seed=0x%016x [%s] rollback tx: %w", seed, target.name, err)
 			}
 		}
 		return nil

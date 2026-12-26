@@ -813,15 +813,15 @@ func (s *dmlSession) verifyPostMutationOracles() error {
 		if err != nil {
 			return s.discrepancy("DML-DQP-GroupBy", []string{qGB}, fmt.Sprintf("indexed group error: %v", err))
 		}
-		mapP := make(map[string]*groupAgg)
-		if err := mergeGroupRows(mapP, rawP, groupCol.Type); err != nil {
+		var mapP groupAggTable
+		if err := mergeGroupRows(&mapP, rawP, groupCol.Type); err != nil {
 			return s.discrepancy("DML-DQP-GroupBy", []string{qGB}, fmt.Sprintf("plain group parse: %v", err))
 		}
-		mapI := make(map[string]*groupAgg)
-		if err := mergeGroupRows(mapI, rawI, groupCol.Type); err != nil {
+		var mapI groupAggTable
+		if err := mergeGroupRows(&mapI, rawI, groupCol.Type); err != nil {
 			return s.discrepancy("DML-DQP-GroupBy", []string{qGB}, fmt.Sprintf("indexed group parse: %v", err))
 		}
-		if ok, detail := groupMapsEqual(mapP, mapI); !ok {
+		if ok, detail := groupMapsEqual(&mapP, &mapI); !ok {
 			return s.discrepancy("DML-DQP-GroupBy", []string{qGB}, detail)
 		}
 

@@ -1,12 +1,15 @@
 package sqloracle
 
 import (
+	"bytes"
 	stdsql "database/sql"
 	"fmt"
 	"math/big"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // Discrepancy describes an oracle invariant violation with a copy-pasteable
@@ -79,38 +82,53 @@ func ExecSchema(db *stdsql.DB, schema Schema) error {
 // canonicalRow encodes a row's typed cells into a collision-free string key.
 type canonicalRow string
 
-func encodeCell(v any) string {
+func encodeCellInto(dst []byte, v any) []byte {
 	switch x := v.(type) {
 	case nil:
-		return "N"
+		return append(dst, 'N')
 	case bool:
 		if x {
-			return "B:1"
+			return append(dst, "B:1"...)
 		}
-		return "B:0"
+		return append(dst, "B:0"...)
 	case int64:
-		return "I:" + strconv.FormatInt(x, 10)
+		dst = append(dst, "I:"...)
+		return strconv.AppendInt(dst, x, 10)
 	case float64:
-		return "F:" + strconv.FormatFloat(x, 'g', -1, 64)
+		dst = append(dst, "F:"...)
+		return strconv.AppendFloat(dst, x, 'g', -1, 64)
 	case []byte:
-		return "S:" + strconv.Itoa(len(x)) + ":" + string(x)
+		dst = append(dst, "S:"...)
+		dst = strconv.AppendInt(dst, int64(len(x)), 10)
+		dst = append(dst, ':')
+		return append(dst, x...)
 	case string:
-		return "S:" + strconv.Itoa(len(x)) + ":" + x
+		dst = append(dst, "S:"...)
+		dst = strconv.AppendInt(dst, int64(len(x)), 10)
+		dst = append(dst, ':')
+		return append(dst, x...)
 	default:
 		s := fmt.Sprint(x)
-		return "O:" + strconv.Itoa(len(s)) + ":" + s
+		dst = append(dst, "O:"...)
+		dst = strconv.AppendInt(dst, int64(len(s)), 10)
+		dst = append(dst, ':')
+		return append(dst, s...)
 	}
 }
 
+func encodeCell(v any) string {
+	return string(encodeCellInto(nil, v))
+}
+
 func encodeRow(vals []any) canonicalRow {
-	var b strings.Builder
+	var buf []byte
 	for i, v := range vals {
 		if i > 0 {
-			b.WriteByte('|')
+			buf = append(buf, '|')
 		}
-		b.WriteString(encodeCell(v))
+		buf = encodeCellInto(buf, v)
 	}
-	return canonicalRow(b.String())
+	return canonicalRow(buf)
 }
 
 // queryRows executes query and returns rows both as raw cell slices and
@@ -166,23 +184,45 @@ func multisetEqual(a, b []canonicalRow) (bool, string) {
 	if len(a) != len(b) {
 		return false, fmt.Sprintf("row count mismatch: got %d vs %d", len(a), len(b))
 	}
-	ca := make(map[canonicalRow]int, len(a))
+	var ca, cb bytemap.Table[int]
+	ca.Reserve(len(a))
 	for _, r := range a {
-		ca[r]++
+		if p, ok := ca.GetPtrString(string(r)); ok {
+			*p++
+		} else {
+			ca.PutString(string(r), 1)
+		}
 	}
-	cb := make(map[canonicalRow]int, len(b))
+	cb.Reserve(len(b))
 	for _, r := range b {
-		cb[r]++
-	}
-	for k, va := range ca {
-		if vb := cb[k]; va != vb {
-			return false, fmt.Sprintf("row %q count mismatch: left=%d right=%d", k, va, vb)
+		if p, ok := cb.GetPtrString(string(r)); ok {
+			*p++
+		} else {
+			cb.PutString(string(r), 1)
 		}
 	}
-	for k, vb := range cb {
-		if va := ca[k]; va != vb {
-			return false, fmt.Sprintf("row %q count mismatch: left=%d right=%d", k, va, vb)
+	var mismatch string
+	ca.Iterate(func(k []byte, va int) bool {
+		vb, _ := cb.Get(k)
+		if va != vb {
+			mismatch = fmt.Sprintf("row %q count mismatch: left=%d right=%d", k, va, vb)
+			return false
 		}
+		return true
+	})
+	if mismatch != "" {
+		return false, mismatch
+	}
+	cb.Iterate(func(k []byte, vb int) bool {
+		va, _ := ca.Get(k)
+		if va != vb {
+			mismatch = fmt.Sprintf("row %q count mismatch: left=%d right=%d", k, va, vb)
+			return false
+		}
+		return true
+	})
+	if mismatch != "" {
+		return false, mismatch
 	}
 	return true, ""
 }
@@ -306,29 +346,37 @@ func parseInt64(v any) (int64, error) {
 	}
 }
 
-func encodeGroupKey(v any, colType ColType) (string, error) {
+type groupAggTable struct {
+	index  bytemap.Table[uint32]
+	values []groupAgg
+}
+
+func encodeGroupKeyInto(dst []byte, v any, colType ColType) ([]byte, error) {
 	if v == nil {
-		return "N", nil
+		return append(dst, 'N'), nil
 	}
 	if colType == ColNumeric || colType == ColInteger {
 		r, ok, err := parseExactRat(v)
 		if err != nil {
-			return "", err
+			return dst, err
 		}
 		if !ok {
-			return "N", nil
+			return append(dst, 'N'), nil
 		}
-		return "Q:" + r.RatString(), nil
+		dst = append(dst, "Q:"...)
+		return append(dst, r.RatString()...), nil
 	}
-	return encodeCell(v), nil
+	return encodeCellInto(dst, v), nil
 }
 
-func mergeGroupRows(dst map[string]*groupAgg, rows [][]any, groupColType ColType) error {
+func mergeGroupRows(dst *groupAggTable, rows [][]any, groupColType ColType) error {
+	var keyBuf []byte
 	for _, row := range rows {
 		if len(row) != 5 {
 			return fmt.Errorf("expected 5 aggregate columns, got %d", len(row))
 		}
-		key, err := encodeGroupKey(row[0], groupColType)
+		var err error
+		keyBuf, err = encodeGroupKeyInto(keyBuf[:0], row[0], groupColType)
 		if err != nil {
 			return fmt.Errorf("GROUP BY key parse: %w", err)
 		}
@@ -349,11 +397,13 @@ func mergeGroupRows(dst map[string]*groupAgg, rows [][]any, groupColType ColType
 			return fmt.Errorf("MAX parse: %w", err)
 		}
 
-		acc := dst[key]
-		if acc == nil {
-			acc = &groupAgg{}
-			dst[key] = acc
+		idx, ok := dst.index.Get(keyBuf)
+		if !ok {
+			idx = uint32(len(dst.values))
+			dst.values = append(dst.values, groupAgg{})
+			dst.index.Put(keyBuf, idx)
 		}
+		acc := &dst.values[idx]
 		acc.count += cnt
 		if sOK {
 			if acc.sum == nil {
@@ -393,24 +443,32 @@ func formatRat(r *big.Rat) string {
 	return r.RatString()
 }
 
-func groupMapsEqual(wantMap, gotMap map[string]*groupAgg) (bool, string) {
-	if len(wantMap) != len(gotMap) {
-		return false, fmt.Sprintf("group count mismatch: left=%d right=%d", len(wantMap), len(gotMap))
+func groupMapsEqual(wantMap, gotMap *groupAggTable) (bool, string) {
+	if wantMap.index.Len() != gotMap.index.Len() {
+		return false, fmt.Sprintf("group count mismatch: left=%d right=%d", wantMap.index.Len(), gotMap.index.Len())
 	}
-	keys := make([]string, 0, len(wantMap))
-	for k := range wantMap {
-		keys = append(keys, k)
+	type keyRef struct {
+		key []byte
+		idx uint32
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		w := wantMap[k]
-		g := gotMap[k]
-		if g == nil {
-			return false, fmt.Sprintf("group %q missing in right result", k)
+	keys := make([]keyRef, 0, wantMap.index.Len())
+	wantMap.index.Iterate(func(k []byte, idx uint32) bool {
+		keys = append(keys, keyRef{key: k, idx: idx})
+		return true
+	})
+	slices.SortFunc(keys, func(a, b keyRef) int {
+		return bytes.Compare(a.key, b.key)
+	})
+	for _, kr := range keys {
+		w := &wantMap.values[kr.idx]
+		gIdx, ok := gotMap.index.Get(kr.key)
+		if !ok {
+			return false, fmt.Sprintf("group %q missing in right result", kr.key)
 		}
+		g := &gotMap.values[gIdx]
 		if w.count != g.count || !ratEqual(w.sum, g.sum) || !ratEqual(w.min, g.min) || !ratEqual(w.max, g.max) {
 			return false, fmt.Sprintf("group %q mismatch: left=(cnt=%d sum=%s min=%s max=%s) right=(cnt=%d sum=%s min=%s max=%s)",
-				k, w.count, formatRat(w.sum), formatRat(w.min), formatRat(w.max),
+				kr.key, w.count, formatRat(w.sum), formatRat(w.min), formatRat(w.max),
 				g.count, formatRat(g.sum), formatRat(g.min), formatRat(g.max))
 		}
 	}
@@ -446,18 +504,18 @@ func CheckTLPGroupBy(db *stdsql.DB, schema Schema, tbl Table, groupCol, aggCol C
 		return &Discrepancy{Oracle: "TLP-GroupBy", Seed: schema.Seed, DDL: schema.DDL, Inserts: schema.Inserts, Queries: queries, Detail: fmt.Sprintf("WHERE (P) IS NULL GROUP BY error: %v", err)}
 	}
 
-	wantMap := make(map[string]*groupAgg)
-	if err := mergeGroupRows(wantMap, rAll, groupCol.Type); err != nil {
+	var wantMap groupAggTable
+	if err := mergeGroupRows(&wantMap, rAll, groupCol.Type); err != nil {
 		return &Discrepancy{Oracle: "TLP-GroupBy", Seed: schema.Seed, DDL: schema.DDL, Inserts: schema.Inserts, Queries: queries, Detail: fmt.Sprintf("unfiltered parse error: %v", err)}
 	}
-	gotMap := make(map[string]*groupAgg)
+	var gotMap groupAggTable
 	for _, part := range [][][]any{rTrue, rFalse, rNull} {
-		if err := mergeGroupRows(gotMap, part, groupCol.Type); err != nil {
+		if err := mergeGroupRows(&gotMap, part, groupCol.Type); err != nil {
 			return &Discrepancy{Oracle: "TLP-GroupBy", Seed: schema.Seed, DDL: schema.DDL, Inserts: schema.Inserts, Queries: queries, Detail: fmt.Sprintf("partition parse error: %v", err)}
 		}
 	}
 
-	if ok, detail := groupMapsEqual(wantMap, gotMap); !ok {
+	if ok, detail := groupMapsEqual(&wantMap, &gotMap); !ok {
 		return &Discrepancy{
 			Oracle:  "TLP-GroupBy",
 			Seed:    schema.Seed,
@@ -769,15 +827,15 @@ func RunDQPSeed(db *stdsql.DB, seed uint64, queriesPerSeed int) error {
 		}
 
 		if isGroupBy {
-			plainMap := make(map[string]*groupAgg)
-			if err := mergeGroupRows(plainMap, rawPlain, groupColType); err != nil {
+			var plainMap groupAggTable
+			if err := mergeGroupRows(&plainMap, rawPlain, groupColType); err != nil {
 				return &Discrepancy{Oracle: "DQP", Seed: seed, DDL: allDDL, Inserts: allInserts, Queries: queries, Detail: fmt.Sprintf("plain group parse: %v", err)}
 			}
-			idxMap := make(map[string]*groupAgg)
-			if err := mergeGroupRows(idxMap, rawIdx, groupColType); err != nil {
+			var idxMap groupAggTable
+			if err := mergeGroupRows(&idxMap, rawIdx, groupColType); err != nil {
 				return &Discrepancy{Oracle: "DQP", Seed: seed, DDL: allDDL, Inserts: allInserts, Queries: queries, Detail: fmt.Sprintf("indexed group parse: %v", err)}
 			}
-			if ok, detail := groupMapsEqual(plainMap, idxMap); !ok {
+			if ok, detail := groupMapsEqual(&plainMap, &idxMap); !ok {
 				return &Discrepancy{Oracle: "DQP", Seed: seed, DDL: allDDL, Inserts: allInserts, Queries: queries, Detail: detail}
 			}
 			continue

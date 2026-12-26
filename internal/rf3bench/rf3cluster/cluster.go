@@ -32,6 +32,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/multiraft"
@@ -298,7 +299,7 @@ type faultNet struct {
 	mu           sync.RWMutex
 	raftAddrs    [rf3Voters]string
 	rpcAddrs     [rf3Voters]string
-	virtualToIdx map[string]int
+	virtualToIdx bytemap.Table[uint32]
 	raftConns    map[*trackedRaftConn]struct{}
 	nodeDown     [rf3Voters]atomic.Bool
 	isolated     [rf3Voters]atomic.Bool
@@ -307,11 +308,11 @@ type faultNet struct {
 
 func newFaultNet() *faultNet {
 	fn := &faultNet{
-		virtualToIdx: make(map[string]int, rf3Voters),
-		raftConns:    make(map[*trackedRaftConn]struct{}),
+		raftConns: make(map[*trackedRaftConn]struct{}),
 	}
+	fn.virtualToIdx.Reserve(rf3Voters)
 	for i := 0; i < rf3Voters; i++ {
-		fn.virtualToIdx[logicalRPCAddr(i)] = i
+		fn.virtualToIdx.PutString(logicalRPCAddr(i), uint32(i))
 	}
 	return fn
 }
@@ -378,7 +379,7 @@ func (fn *faultNet) dialRaft(ctx context.Context, fromIdx, toIdx int) (net.Conn,
 
 func (fn *faultNet) dialRPC(ctx context.Context, virtualAddr string) (net.Conn, error) {
 	fn.mu.RLock()
-	idx, ok := fn.virtualToIdx[virtualAddr]
+	idx, ok := fn.virtualToIdx.GetString(virtualAddr)
 	var realAddr string
 	if ok {
 		realAddr = fn.rpcAddrs[idx]
@@ -390,7 +391,7 @@ func (fn *faultNet) dialRPC(ctx context.Context, virtualAddr string) (net.Conn, 
 	if fn.nodeDown[idx].Load() {
 		return nil, errors.New("rf3cluster: target shard node is down")
 	}
-	if err := fn.maybeDelay(ctx, idx, idx); err != nil {
+	if err := fn.maybeDelay(ctx, int(idx), int(idx)); err != nil {
 		return nil, err
 	}
 	if realAddr == "" {
@@ -444,7 +445,8 @@ type Cluster struct {
 
 	// Topology & range state.
 	rangesMu          sync.RWMutex
-	tables            map[string]*tableTopology
+	tableIdx          bytemap.Table[uint32]
+	tableTopos        []*tableTopology
 	tableOrder        []string
 	nextAllocGen      atomic.Uint64
 	nextRangeSeq      atomic.Uint64
@@ -572,7 +574,7 @@ func New(ctx context.Context, cfg Config) (*Cluster, error) {
 		userNode:      userNode,
 		userAuth:      userAuth,
 		net:           newFaultNet(),
-		tables:        make(map[string]*tableTopology, 3),
+		tableTopos:    make([]*tableTopology, 0, 3),
 		tableOrder:    []string{"accounts", "ledger_entries", "customers"},
 		diskProbe:     diskProbe,
 		stopPulse:     make(chan struct{}),
@@ -721,7 +723,8 @@ func New(ctx context.Context, cfg Config) (*Cluster, error) {
 			topo.ranges = append(topo.ranges, r)
 			allInitialRanges = append(allInitialRanges, r)
 		}
-		c.tables[entry.spec.name] = topo
+		c.tableIdx.PutString(entry.spec.name, uint32(len(c.tableTopos)))
+		c.tableTopos = append(c.tableTopos, topo)
 	}
 
 	// Provision NodeStore + SQL shards on all 3 nodes in parallel for fast startup.
@@ -1037,7 +1040,8 @@ func (c *Cluster) provisionNodeInitial(ctx context.Context, nodeIdx int, ranges 
 			defer wg.Done()
 			for idx := range jobs {
 				r := ranges[idx]
-				spec := c.tables[r.table].spec
+				tidx, _ := c.tableIdx.GetString(r.table)
+				spec := c.tableTopos[tidx].spec
 				meta, prepErr := c.prepareShardOnNode(ctx, node, r, spec, bootstrap)
 				results[idx] = shardResult{r: r, meta: meta, err: prepErr}
 			}
@@ -1169,7 +1173,8 @@ func commandFenceFor(identity raftmember.RuntimeIdentity, auth sqldriver.Replica
 }
 
 func (c *Cluster) populateRangeDescriptor(r *rangeInfo) {
-	spec := c.tables[r.table].spec
+	tidx, _ := c.tableIdx.GetString(r.table)
+	spec := c.tableTopos[tidx].spec
 	meta0 := r.perNode[0]
 	rangeDigest := sha256.Sum256([]byte(fmt.Sprintf("range/%s/%s/%d", r.distribution, r.shardID, r.allocGen)))
 	lineageDigest := sha256.Sum256([]byte(fmt.Sprintf("lineage/%s/%s/%d", r.distribution, r.shardID, r.allocGen)))
@@ -1563,7 +1568,8 @@ func (c *Cluster) buildCatalogSnapshotLocked() (*gateway.Snapshot, error) {
 	indexes := make([]gateway.IndexDescriptor, 0, len(c.tableOrder))
 
 	for _, tableName := range c.tableOrder {
-		topo := c.tables[tableName]
+		tidx, _ := c.tableIdx.GetString(tableName)
+		topo := c.tableTopos[tidx]
 		spec := topo.spec
 		cfg.Distributions = append(cfg.Distributions, distribution.DistributionSpec{
 			Name:          spec.distribution,
@@ -1685,7 +1691,9 @@ func (c *Cluster) activeRangesSnapshot() []*rangeInfo {
 	defer c.rangesMu.RUnlock()
 	var out []*rangeInfo
 	for _, name := range c.tableOrder {
-		out = append(out, c.tables[name].ranges...)
+		if idx, ok := c.tableIdx.GetString(name); ok {
+			out = append(out, c.tableTopos[idx].ranges...)
+		}
 	}
 	return out
 }
@@ -1695,7 +1703,7 @@ func (c *Cluster) RangeCount() int {
 	c.rangesMu.RLock()
 	defer c.rangesMu.RUnlock()
 	total := 0
-	for _, topo := range c.tables {
+	for _, topo := range c.tableTopos {
 		total += len(topo.ranges)
 	}
 	return total
@@ -1705,9 +1713,9 @@ func (c *Cluster) RangeCount() int {
 func (c *Cluster) TableRangeCounts() map[string]int {
 	c.rangesMu.RLock()
 	defer c.rangesMu.RUnlock()
-	out := make(map[string]int, len(c.tables))
-	for name, topo := range c.tables {
-		out[name] = len(topo.ranges)
+	out := make(map[string]int, len(c.tableTopos))
+	for _, topo := range c.tableTopos {
+		out[topo.spec.name] = len(topo.ranges)
 	}
 	return out
 }

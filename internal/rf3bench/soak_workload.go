@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 )
 
@@ -109,13 +110,14 @@ type InvariantResult struct {
 	Summary    string `json:"summary"`
 }
 
-// invariantCheckScratch retains bounded reusable maps and slices across periodic
-// conservation-of-money checks so the soak harness itself does not generate GC
-// noise that distorts heap measurements.
+// invariantCheckScratch retains bounded reusable bytemap tables and flat slices
+// across periodic conservation-of-money checks so the soak harness itself does
+// not generate GC noise that distorts heap measurements.
 type invariantCheckScratch struct {
-	seenAccounts map[string]AccountRecord
-	ledgerDeltas map[string]int64
-	seenLedger   map[string]struct{}
+	seenAccounts bytemap.Table[uint32] // account ID -> slot in accounts/ledgerDeltas
+	accounts     []AccountRecord
+	ledgerDeltas []int64
+	seenLedger   bytemap.Set
 	committedIDs []string
 	abortedIDs   []string
 	violations   []string
@@ -123,14 +125,15 @@ type invariantCheckScratch struct {
 
 func newInvariantCheckScratch(expectedAccounts int) invariantCheckScratch {
 	n := max(expectedAccounts, 16)
-	return invariantCheckScratch{
-		seenAccounts: make(map[string]AccountRecord, n),
-		ledgerDeltas: make(map[string]int64, n),
-		seenLedger:   make(map[string]struct{}, n*4),
-		committedIDs: make([]string, 0, soakRecentTransferRingSize),
-		abortedIDs:   make([]string, 0, soakRecentAbortedRingSize),
-		violations:   make([]string, 0, 8),
-	}
+	var s invariantCheckScratch
+	s.seenAccounts.Reserve(n)
+	s.accounts = make([]AccountRecord, 0, n)
+	s.ledgerDeltas = make([]int64, 0, n)
+	s.seenLedger.Reserve(n * 4)
+	s.committedIDs = make([]string, 0, soakRecentTransferRingSize)
+	s.abortedIDs = make([]string, 0, soakRecentAbortedRingSize)
+	s.violations = make([]string, 0, 8)
+	return s
 }
 
 // EvaluateConsistencySnapshot runs the complete zero-tolerance conservation-of-money
@@ -182,9 +185,10 @@ func evaluateConsistencySnapshotWithScratch(
 		ZeroPhantomCommits: true,
 	}
 
-	clear(scratch.seenAccounts)
-	clear(scratch.ledgerDeltas)
-	clear(scratch.seenLedger)
+	scratch.seenAccounts.Reset()
+	scratch.accounts = scratch.accounts[:0]
+	scratch.ledgerDeltas = scratch.ledgerDeltas[:0]
+	scratch.seenLedger.Reset()
 	violations := scratch.violations[:0]
 
 	if len(snap.Accounts) != expectedAccounts {
@@ -195,10 +199,14 @@ func evaluateConsistencySnapshotWithScratch(
 	var logicalBytes uint64
 	minBal := int64(math.MaxInt64)
 	for _, acct := range snap.Accounts {
-		if _, dup := scratch.seenAccounts[acct.ID]; dup {
+		if slotPtr, dup := scratch.seenAccounts.GetPtrString(acct.ID); dup {
 			violations = append(violations, fmt.Sprintf("duplicate account %q across ranges", acct.ID))
+			scratch.accounts[*slotPtr] = acct
+		} else {
+			scratch.seenAccounts.PutString(acct.ID, uint32(len(scratch.accounts)))
+			scratch.accounts = append(scratch.accounts, acct)
+			scratch.ledgerDeltas = append(scratch.ledgerDeltas, 0)
 		}
-		scratch.seenAccounts[acct.ID] = acct
 		sum += acct.Balance
 		if acct.Balance < minBal {
 			minBal = acct.Balance
@@ -223,13 +231,13 @@ func evaluateConsistencySnapshotWithScratch(
 	}
 
 	// Reconcile immutable ledger entries against account balances.
+	var missingLedgerAcct string
 	for _, entry := range snap.LedgerEntries {
-		if _, dup := scratch.seenLedger[entry.ID]; dup {
+		if !scratch.seenLedger.AddString(entry.ID) {
 			res.LedgerReconciled = false
 			violations = append(violations, fmt.Sprintf("duplicate ledger entry %q", entry.ID))
 			continue
 		}
-		scratch.seenLedger[entry.ID] = struct{}{}
 		logicalBytes += estimateLedgerLogicalBytes(entry)
 		if entry.Amount <= 0 || entry.FromAccount == entry.ToAccount {
 			res.LedgerReconciled = false
@@ -237,32 +245,38 @@ func evaluateConsistencySnapshotWithScratch(
 				entry.ID, entry.FromAccount, entry.ToAccount, entry.Amount))
 			continue
 		}
-		scratch.ledgerDeltas[entry.FromAccount] -= entry.Amount
-		scratch.ledgerDeltas[entry.ToAccount] += entry.Amount
+		if fromIdx, ok := scratch.seenAccounts.GetString(entry.FromAccount); ok {
+			scratch.ledgerDeltas[fromIdx] -= entry.Amount
+		} else if missingLedgerAcct == "" {
+			missingLedgerAcct = entry.FromAccount
+		}
+		if toIdx, ok := scratch.seenAccounts.GetString(entry.ToAccount); ok {
+			scratch.ledgerDeltas[toIdx] += entry.Amount
+		} else if missingLedgerAcct == "" {
+			missingLedgerAcct = entry.ToAccount
+		}
 	}
 
-	for id, acct := range scratch.seenAccounts {
-		wantBalance := initialBalance + scratch.ledgerDeltas[id]
+	for i, acct := range scratch.accounts {
+		delta := scratch.ledgerDeltas[i]
+		wantBalance := initialBalance + delta
 		if acct.Balance != wantBalance {
 			res.LedgerReconciled = false
 			violations = append(violations, fmt.Sprintf("account %q balance=%d != initial(%d)+ledger_delta(%d)=%d",
-				id, acct.Balance, initialBalance, scratch.ledgerDeltas[id], wantBalance))
+				acct.ID, acct.Balance, initialBalance, delta, wantBalance))
 			break // cap violation text length while preserving failure signal
 		}
 	}
-	for id := range scratch.ledgerDeltas {
-		if _, ok := scratch.seenAccounts[id]; !ok {
-			res.LedgerReconciled = false
-			violations = append(violations, fmt.Sprintf("ledger references missing account %q", id))
-			break
-		}
+	if missingLedgerAcct != "" {
+		res.LedgerReconciled = false
+		violations = append(violations, fmt.Sprintf("ledger references missing account %q", missingLedgerAcct))
 	}
 
 	for _, id := range recentCommitted {
 		if id == "" {
 			continue
 		}
-		if _, ok := scratch.seenLedger[id]; !ok {
+		if !scratch.seenLedger.HasString(id) {
 			res.ZeroLostCommits = false
 			violations = append(violations, fmt.Sprintf("lost committed transfer %q missing from ledger", id))
 			break
@@ -272,7 +286,7 @@ func evaluateConsistencySnapshotWithScratch(
 		if id == "" {
 			continue
 		}
-		if _, ok := scratch.seenLedger[id]; ok {
+		if scratch.seenLedger.HasString(id) {
 			res.ZeroPhantomCommits = false
 			violations = append(violations, fmt.Sprintf("phantom aborted transfer %q appeared in ledger", id))
 			break
@@ -417,7 +431,7 @@ type workloadTracker struct {
 	hist boundedLatencyHistogram
 
 	mu              sync.Mutex
-	errorCounts     map[string]uint64
+	errorCounts     bytemap.Table[uint64]
 	committedRing   [soakRecentTransferRingSize]string
 	committedCursor int
 	abortedRing     [soakRecentAbortedRingSize]string
@@ -437,8 +451,8 @@ func newWorkloadTracker(cfg SoakConfig, customers []CustomerRecord, accounts []A
 		customers:            customers,
 		accounts:             accounts,
 		customerLogicalBytes: custBytes,
-		errorCounts:          make(map[string]uint64, 24),
 	}
+	t.errorCounts.Reserve(24)
 	t.logicalDataBytesCount.Store(custBytes + acctBytes)
 	return t
 }
@@ -468,7 +482,11 @@ func (t *workloadTracker) recordOp(kind soakOpKind, latency time.Duration) {
 
 func (t *workloadTracker) recordError(category string) {
 	t.mu.Lock()
-	t.errorCounts[category]++
+	if p, ok := t.errorCounts.GetPtrString(category); ok {
+		*p++
+	} else {
+		t.errorCounts.PutString(category, 1)
+	}
 	t.mu.Unlock()
 }
 
@@ -538,9 +556,10 @@ func (t *workloadTracker) populateReport(report *SoakReport, elapsed time.Durati
 		}
 	}
 	t.mu.Lock()
-	for k, v := range t.errorCounts {
-		report.ErrorBreakdown[k] = v
-	}
+	t.errorCounts.Iterate(func(k []byte, v uint64) bool {
+		report.ErrorBreakdown[string(k)] = v
+		return true
+	})
 	t.mu.Unlock()
 }
 
