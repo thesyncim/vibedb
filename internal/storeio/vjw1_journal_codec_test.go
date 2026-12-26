@@ -194,6 +194,9 @@ func TestVJW1JournalRoundTripCompressionAndFallback(t *testing.T) {
 	if _, err := rjF.AppendBatch(2, tiny); err != nil {
 		t.Fatal(err)
 	}
+	if rjF.vjwCompressor != nil {
+		t.Fatal("tiny batch must skip LZ4 compressor allocation")
+	}
 	fF, err := os.Open(pathF)
 	if err != nil {
 		t.Fatal(err)
@@ -421,6 +424,207 @@ func TestVJWCompressorCacheSurvivesGCAndBoundsCap(t *testing.T) {
 	}
 }
 
+func TestRecoveryJournalTailSentinelAndPackedNoLZ4Probe(t *testing.T) {
+	// 1. Verify trailing 8-byte epoch-inverted sentinel guard on sector-padded record.
+	buf := make([]byte, RecoveryJournalMinSectorSize)
+	for i := range buf {
+		buf[i] = 0xAA // pre-poison scratch to prove tail beyond sentinel is untouched
+	}
+	rec := RecoveryRecord{
+		Sequence:   1,
+		Generation: 2,
+		Kind:       RecoveryRecordKindPut,
+		Key:        []byte("k1"),
+		Value:      []byte(`{"v":"small"}`),
+	}
+	n, err := EncodeRecoveryRecord(buf, RecoveryJournalMinSectorSize, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != RecoveryJournalMinSectorSize {
+		t.Fatalf("padded = %d, want %d", n, RecoveryJournalMinSectorSize)
+	}
+	bodyEnd := RecoveryJournalRecordPrefixSize + len(rec.Key) + len(rec.Value)
+	crc := PageChecksum(buf[:bodyEnd])
+	if gotCRC := binary.LittleEndian.Uint32(buf[bodyEnd : bodyEnd+4]); gotCRC != crc {
+		t.Fatalf("crc got %x want %x", gotCRC, crc)
+	}
+	if gotInv := binary.LittleEndian.Uint32(buf[bodyEnd+4 : bodyEnd+8]); gotInv != ^crc {
+		t.Fatalf("inv crc got %x want %x", gotInv, ^crc)
+	}
+	wantSentinel := ^(rec.Generation ^ (uint64(crc)<<32 | uint64(^crc)))
+	gotSentinel := binary.LittleEndian.Uint64(buf[bodyEnd+8 : bodyEnd+16])
+	if gotSentinel != wantSentinel {
+		t.Fatalf("tail sentinel got %x want %x", gotSentinel, wantSentinel)
+	}
+	// Bytes past the 8-byte sentinel guard were not redundantly zero-filled.
+	if buf[n-1] != 0xAA {
+		t.Fatalf("expected byte past tail sentinel to remain 0xAA, got %x", buf[n-1])
+	}
+	// Full torn-write prefix sweep: any truncation before CRC seal fails with
+	// truncatable tail; at or past CRC seal decodes whole cleanly.
+	for cut := 0; cut < bodyEnd+RecoveryJournalRecordTrailerSize; cut++ {
+		if _, _, err := DecodeRecoveryRecord(buf[:cut], RecoveryJournalMinSectorSize, 1); !errors.Is(err, errRecoveryJournalTruncatableTail) {
+			t.Fatalf("cut=%d: err=%v, want truncatable tail", cut, err)
+		}
+	}
+	for cut := bodyEnd + RecoveryJournalRecordTrailerSize; cut <= n; cut++ {
+		got, padded, err := DecodeRecoveryRecord(buf[:cut], RecoveryJournalMinSectorSize, 1)
+		if err != nil || padded != n || !bytes.Equal(got.Key, rec.Key) || !bytes.Equal(got.Value, rec.Value) {
+			t.Fatalf("cut=%d: got=%+v padded=%d err=%v", cut, got, padded, err)
+		}
+	}
+
+	// 2. Verify packed 8-byte journal skips LZ4 probing on small batches (< 2 KiB)
+	// and replays every record cleanly including after reopen.
+	path := filepath.Join(t.TempDir(), "packed.rjournal")
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rj, err := CreateRecoveryJournal(file, RecoveryJournalHeader{
+		StoreID:        [16]byte{9},
+		JournalID:      [16]byte{10},
+		PageSize:       4096,
+		SectorSize:     RecoveryJournalPackedAlignment,
+		BaseGeneration: 1,
+		Capacity:       64 << 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rj.SetBufferedWrites(true); err != nil {
+		t.Fatal(err)
+	}
+	small := []RecoveryBatchEntry{
+		{Kind: RecoveryRecordKindPut, Key: []byte("a"), Value: []byte(`{"x":1}`)},
+		{Kind: RecoveryRecordKindPut, Key: []byte("b"), Value: []byte(`{"x":2}`)},
+	}
+	for g := uint64(2); g <= 20; g++ {
+		if _, err := rj.AppendBatch(g, small); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rj.vjwCompressor != nil {
+		t.Fatal("packed small batches (< 2 KiB) must not allocate lz4.Compressor")
+	}
+	if err := rj.Sync(false); err != nil {
+		t.Fatal(err)
+	}
+	// Also append an out-of-order batch and confirm it fails closed without mutating state.
+	cursorBefore := rj.Cursor()
+	seqBefore := rj.NextSequence()
+	badOrder := []RecoveryBatchEntry{
+		{Kind: RecoveryRecordKindPut, Key: []byte("z"), Value: []byte("1")},
+		{Kind: RecoveryRecordKindPut, Key: []byte("a"), Value: []byte("2")},
+	}
+	if _, err := rj.AppendBatch(21, badOrder); !errors.Is(err, ErrInvalidWrite) {
+		t.Fatalf("badOrder err = %v, want ErrInvalidWrite", err)
+	}
+	if rj.Cursor() != cursorBefore || rj.NextSequence() != seqBefore {
+		t.Fatalf("journal state mutated after rejected batch")
+	}
+	if err := rj.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f2, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f2.Close()
+	reopened, err := OpenRecoveryJournal(f2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	count := 0
+	if err := reopened.Replay(0, func(r RecoveryRecord) error {
+		count++
+		if len(r.Entries) != 2 {
+			t.Fatalf("rec %d entries = %d, want 2", count, len(r.Entries))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if count != 19 {
+		t.Fatalf("replayed %d batches, want 19", count)
+	}
+}
+
+func TestVJW1DirectEncodeZeroAllocsAndBufferedOversizeOrdering(t *testing.T) {
+	entries := makeStructuredJSONEntries(64, false)
+	plan, ok := prepareRecoveryBatch(RecoveryJournalMinSectorSize, entries)
+	if !ok {
+		t.Fatal("prepareRecoveryBatch failed")
+	}
+	dst := make([]byte, plan.padded)
+	var raw []byte
+	var comp *lz4.Compressor
+	var compPadded int
+	raw, comp, compPadded, ok = encodeVJWBatchRecordInto(
+		dst, RecoveryJournalMinSectorSize, RecoveryRecordKindCompressedBatch,
+		1, 2, entries, plan.padded, raw, comp,
+	)
+	if !ok || compPadded >= plan.padded {
+		t.Fatalf("direct encode failed: ok=%t comp=%d raw=%d", ok, compPadded, plan.padded)
+	}
+	rec, padded, err := DecodeRecoveryRecord(dst[:compPadded], RecoveryJournalMinSectorSize, 1)
+	if err != nil || padded != compPadded || rec.Kind != RecoveryRecordKindBatch {
+		t.Fatalf("decode direct: err=%v padded=%d want=%d kind=%d", err, padded, compPadded, rec.Kind)
+	}
+	assertEntriesEqual(t, rec.Entries, entries)
+
+	if allocs := alloctest.PerRun(50, func() {
+		var did bool
+		raw, comp, compPadded, did = encodeVJWBatchRecordInto(
+			dst, RecoveryJournalMinSectorSize, RecoveryRecordKindCompressedBatch,
+			1, 2, entries, plan.padded, raw, comp,
+		)
+		if !did {
+			t.Fatal("expected compression")
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm encodeVJWBatchRecordInto allocs = %.2f, want 0", allocs)
+	}
+
+	// Verify buffered small record flushes before an oversized (>= 64 KiB) direct write.
+	rj, path := createTestJournal(t, 256<<10)
+	if err := rj.SetBufferedWrites(true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rj.Append(RecoveryRecordKindPut, 2, []byte("small"), []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	bigVal := bytes.Repeat([]byte("X"), recoveryJournalWriteBufSize+1024)
+	if _, err := rj.Append(RecoveryRecordKindPut, 3, []byte("big"), bigVal); err != nil {
+		t.Fatal(err)
+	}
+	if err := rj.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f2, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f2.Close()
+	reopened, err := OpenRecoveryJournal(f2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var gens []uint64
+	if err := reopened.Replay(0, func(r RecoveryRecord) error {
+		gens = append(gens, r.Generation)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(gens) != 2 || gens[0] != 2 || gens[1] != 3 {
+		t.Fatalf("replayed gens = %v, want [2 3]", gens)
+	}
+}
+
 func FuzzVJW1JournalDecode(f *testing.F) {
 	entries := makeStructuredJSONEntries(8, false)
 	plan, ok := prepareRecoveryBatch(RecoveryJournalMinSectorSize, entries)
@@ -496,6 +700,26 @@ func BenchmarkVJW1Journal(b *testing.B) {
 			}
 			if _, err := encodeRecoveryCompressedBatchRecord(dst, RecoveryJournalMinSectorSize, RecoveryRecordKindCompressedBatch, 1, 1, uint32(len(entries)), body, compPadded); err != nil {
 				b.Fatal(err)
+			}
+		}
+		b.ReportMetric(float64(compPadded), "wal-B/batch")
+		b.ReportMetric(float64(rawPadded)/float64(compPadded), "ratio-x")
+	})
+	b.Run("vjw1_encode_direct", func(b *testing.B) {
+		dst := make([]byte, rawPadded)
+		var rawSc []byte
+		var comp *lz4.Compressor
+		var compPadded int
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var ok bool
+			rawSc, comp, compPadded, ok = encodeVJWBatchRecordInto(
+				dst, RecoveryJournalMinSectorSize, RecoveryRecordKindCompressedBatch,
+				1, 1, entries, rawPadded, rawSc, comp,
+			)
+			if !ok {
+				b.Fatal("expected direct compression")
 			}
 		}
 		b.ReportMetric(float64(compPadded), "wal-B/batch")

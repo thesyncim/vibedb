@@ -19,10 +19,19 @@ func PreallocateFile(f *os.File, minBytes int64) error {
 	if f == nil || minBytes <= 0 {
 		return nil
 	}
-	defer runtime.KeepAlive(f)
 	err := unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_KEEP_SIZE, 0, minBytes)
+	runtime.KeepAlive(f)
 	if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) {
 		return nil
 	}
 	return err
+}
+
+// PreallocateFileFromSize skips fallocate when currentSize already meets
+// minBytes, avoiding unnecessary kernel calls when the caller tracks size.
+func PreallocateFileFromSize(f *os.File, currentSize, minBytes int64) error {
+	if f == nil || minBytes <= 0 || currentSize >= minBytes {
+		return nil
+	}
+	return PreallocateFile(f, minBytes)
 }

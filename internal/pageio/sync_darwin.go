@@ -16,8 +16,9 @@ const darwinSyncMaxEINTRRetries = 8
 // PostgreSQL-aligned default is fsync(2); opting into fsync_writethrough
 // upgrades every call to fcntl(F_FULLFSYNC) to drain volatile drive caches.
 func DataSync(file *os.File) error {
-	defer runtime.KeepAlive(file)
-	return SyncDataFD(int(file.Fd()))
+	err := SyncDataFD(int(file.Fd()))
+	runtime.KeepAlive(file)
+	return err
 }
 
 // SyncDataFD flushes descriptor according to EffectiveWALSyncMethod(), retrying
@@ -32,8 +33,9 @@ func SyncDataFD(descriptor int) error {
 // FullSync executes F_FULLFSYNC on file regardless of EffectiveWALSyncMethod(),
 // draining volatile drive write caches.
 func FullSync(file *os.File) error {
-	defer runtime.KeepAlive(file)
-	return FullSyncFD(int(file.Fd()))
+	err := FullSyncFD(int(file.Fd()))
+	runtime.KeepAlive(file)
+	return err
 }
 
 // FullSyncFD executes F_FULLFSYNC on descriptor, retrying EINTR up to 8 times.
@@ -59,8 +61,9 @@ func fsyncFD(fd int) error {
 // FilesystemSync implements the ordinary filesystem-strength checkpoint
 // boundary using plain fsync instead of os.File.Sync's F_FULLFSYNC on Darwin.
 func FilesystemSync(file *os.File) error {
-	defer runtime.KeepAlive(file)
-	return fsyncFD(int(file.Fd()))
+	err := fsyncFD(int(file.Fd()))
+	runtime.KeepAlive(file)
+	return err
 }
 
 // DataBarrier orders a completed phase before a subsequent write. Under
@@ -72,7 +75,6 @@ func DataBarrier(file *os.File) error {
 	if EffectiveWALSyncMethod() != WALSyncFsyncWritethrough {
 		return DataSync(file)
 	}
-	defer runtime.KeepAlive(file)
 	fd := file.Fd()
 	var err error
 	for retries := 0; ; retries++ {
@@ -81,6 +83,7 @@ func DataBarrier(file *os.File) error {
 			break
 		}
 	}
+	runtime.KeepAlive(file)
 	if err == nil {
 		return nil
 	}
