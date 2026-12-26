@@ -31,9 +31,41 @@ func newTableResources(
 	if err != nil {
 		return nil, err
 	}
+	var (
+		committer     *storeio.Committer
+		readFile      *os.File
+		directRead    bool
+		cache         *storeio.PageCache
+		leases        *storeio.GenerationLeases
+		reusableBlock *storemem.Block
+		ready         bool
+	)
+	defer func() {
+		if ready {
+			return
+		}
+		if reusableBlock != nil {
+			_ = reusableBlock.Close()
+		}
+		if leases != nil {
+			_ = leases.Close()
+		}
+		if cache != nil {
+			_ = cache.Close()
+		}
+		if readFile != nil && readFile != file {
+			_ = readFile.Close()
+		}
+		if committer != nil {
+			_ = committer.Close()
+		}
+		if writeFile != nil && writeFile != file {
+			_ = writeFile.Close()
+		}
+	}()
 	syncCounters := new(storeio.SyncCounters)
 	syncDeferral := new(storeio.SyncDeferral)
-	committer, err := storeCommitterFactory(writeFile, storeio.DeviceOptions{
+	committer, err = storeCommitterFactory(writeFile, storeio.DeviceOptions{
 		Backend: storeio.Backend(options.Backend), BufferCount: options.BufferCount,
 		BufferSize: max(options.MaxPageSize, os.Getpagesize()), QueueDepth: options.BufferCount,
 		CheckpointSync: storeio.CheckpointSync(options.CheckpointStrength),
@@ -48,23 +80,16 @@ func newTableResources(
 			options.Durability == DurabilitySync && journalBacked,
 	})
 	if err != nil {
-		if writeFile != file {
-			_ = writeFile.Close()
-		}
 		return nil, err
 	}
-	readFile, directRead, err := storeio.OpenPageCacheFile(file, storeio.DirectMode(options.ReadMode))
+	readFile, directRead, err = storeio.OpenPageCacheFile(file, storeio.DirectMode(options.ReadMode))
 	if err != nil {
-		_ = committer.Close()
-		if writeFile != file {
-			_ = writeFile.Close()
-		}
 		return nil, err
 	}
 	pageValidator := newFileStorePageValidator(
 		uint32(options.PageSize), uint32(len(options.indexes)),
 	)
-	cache, err := storeio.NewPageCache(readFile, storeio.PageCacheOptions{
+	cache, err = storeio.NewPageCache(readFile, storeio.PageCacheOptions{
 		PageSize: options.PageSize, MaxPageSize: options.MaxPageSize,
 		ResidentBytes: options.ResidentBytes -
 			int64(options.primaryUnifiedOverlayBytes),
@@ -75,25 +100,10 @@ func newTableResources(
 		ValidateLoaded: pageValidator.validateLoaded,
 	})
 	if err != nil {
-		if readFile != file {
-			_ = readFile.Close()
-		}
-		_ = committer.Close()
-		if writeFile != file {
-			_ = writeFile.Close()
-		}
 		return nil, err
 	}
-	leases, err := storeio.NewGenerationLeases(storeio.GenerationLeaseOptions{MaxLeases: options.MaxSnapshotLeases})
+	leases, err = storeio.NewGenerationLeases(storeio.GenerationLeaseOptions{MaxLeases: options.MaxSnapshotLeases})
 	if err != nil {
-		_ = cache.Close()
-		if readFile != file {
-			_ = readFile.Close()
-		}
-		_ = committer.Close()
-		if writeFile != file {
-			_ = writeFile.Close()
-		}
 		return nil, err
 	}
 	extentSize := int(unsafe.Sizeof(storeio.FreeExtent{}))
@@ -113,15 +123,6 @@ func newTableResources(
 	if reusableCapacity > math.MaxInt/extentSize ||
 		freeExtentMaximaCapacity > (math.MaxInt-reusableCapacity*extentSize)/8 ||
 		retiredIntervalIndexBytes == 0 || retiredExtentArenaBytes == 0 {
-		_ = leases.Close()
-		_ = cache.Close()
-		if readFile != file {
-			_ = readFile.Close()
-		}
-		_ = committer.Close()
-		if writeFile != file {
-			_ = writeFile.Close()
-		}
 		return nil, store.ErrCheckpointTooLarge
 	}
 	reusableExtentBytes := reusableCapacity * extentSize
@@ -167,28 +168,10 @@ func newTableResources(
 	const leafExtent = storeio.CommonPrimaryLeafMaxExtentBytes
 	leafAt, _, leafOK := layout.appendRegion(3*leafExtent, 1, 64)
 	if !ok || !deltaOK || !leafOK || layout.bytes > math.MaxInt {
-		_ = leases.Close()
-		_ = cache.Close()
-		if readFile != file {
-			_ = readFile.Close()
-		}
-		_ = committer.Close()
-		if writeFile != file {
-			_ = writeFile.Close()
-		}
 		return nil, store.ErrCheckpointTooLarge
 	}
-	reusableBlock, err := storemem.Allocate(int(layout.bytes))
+	reusableBlock, err = storemem.Allocate(int(layout.bytes))
 	if err != nil {
-		_ = leases.Close()
-		_ = cache.Close()
-		if readFile != file {
-			_ = readFile.Close()
-		}
-		_ = committer.Close()
-		if writeFile != file {
-			_ = writeFile.Close()
-		}
 		return nil, err
 	}
 	reusableArena := unsafe.Slice(
@@ -216,16 +199,6 @@ func newTableResources(
 		},
 	)
 	if err != nil {
-		_ = reusableBlock.Close()
-		_ = leases.Close()
-		_ = cache.Close()
-		if readFile != file {
-			_ = readFile.Close()
-		}
-		_ = committer.Close()
-		if writeFile != file {
-			_ = writeFile.Close()
-		}
 		return nil, err
 	}
 	arena := reusableBlock.Bytes()
@@ -290,16 +263,6 @@ func newTableResources(
 		)
 	}
 	if !ok || freeScratchLayout.bytes > uintptr(math.MaxInt) {
-		_ = reusableBlock.Close()
-		_ = leases.Close()
-		_ = cache.Close()
-		if readFile != file {
-			_ = readFile.Close()
-		}
-		_ = committer.Close()
-		if writeFile != file {
-			_ = writeFile.Close()
-		}
 		return nil, store.ErrCheckpointTooLarge
 	}
 	concurrentContexts := newPrimaryConcurrentContextPool(options)
@@ -399,6 +362,7 @@ func newTableResources(
 		imageArenaBytes := options.MaxPageSize + options.PageSize
 		block, allocateErr := storemem.Allocate(2 * imageArenaBytes)
 		if allocateErr != nil {
+			ready = true
 			_ = collection.closeResources()
 			return nil, allocateErr
 		}
@@ -412,9 +376,11 @@ func newTableResources(
 		collection.promoteDurableState,
 		collection.poisonPersistence,
 	); err != nil {
+		ready = true
 		_ = collection.closeResources()
 		return nil, err
 	}
+	ready = true
 	return collection, nil
 }
 

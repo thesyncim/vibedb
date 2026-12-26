@@ -291,6 +291,14 @@ func openTable(
 	collection.residentShare, collection.residentGrant = share, grant
 	collection.registerResidentHolder()
 	granted = true
+	collection.writerLocked = true
+	locked = false
+	collectionReady := false
+	defer func() {
+		if !collectionReady {
+			_ = collection.closeResources()
+		}
+	}()
 	collection.physicalHighWater = physicalHighWater
 	if cfg.exactRecoveryFloor != 0 {
 		var floorErr error
@@ -302,20 +310,20 @@ func openTable(
 			floorErr = collection.installExactRootRecoveryFloor(cfg.exactRecoveryFloor)
 		}
 		if floorErr != nil {
-			_ = collection.closeResources()
 			return nil, floorErr
 		}
 	}
-	collection.writerLocked = true
-	locked = false
 	if err := collection.committer.InitializeRecovery(
 		root.Generation, rootSlot, fallbackGeneration,
 	); err != nil {
-		_ = collection.closeResources()
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
 		return nil, err
 	}
 	fallbackFileEnd := inline.FileEnd
-	if info, statErr := file.Stat(); statErr == nil && info.Size() > 0 {
+	if info.Size() > 0 {
 		fileBytes := uint64(info.Size())
 		collection.observedFileSize = fileBytes
 		if fallbackGeneration != root.Generation && fileBytes > fallbackFileEnd {
@@ -328,7 +336,6 @@ func openTable(
 		if err := collection.committer.InitializeMaterializationRecovery(
 			recovery.JournalSequence, recovery.JournalSlot,
 		); err != nil {
-			_ = collection.closeResources()
 			return nil, err
 		}
 	}
@@ -342,16 +349,13 @@ func openTable(
 	if err := validateOpenedPrimaryGraph(
 		collection.cache, root, state.fileEnd,
 	); err != nil {
-		_ = collection.closeResources()
 		return nil, err
 	}
 	if err := collection.setupResidentPrimaryLocked(state); err != nil {
-		_ = collection.closeResources()
 		return nil, err
 	}
 	collection.initializeFileState(state)
 	if err := collection.reconcileOnlineMigrationOnOpenLocked(state); err != nil {
-		_ = collection.closeResources()
 		return nil, err
 	}
 	// A root that names a journal must pair, replay, and recycle it before the
@@ -365,17 +369,16 @@ func openTable(
 		// not adopt a root that may reference acknowledgements only the journal
 		// records.
 		if !collection.buffered() && !collection.synchronous() {
-			_ = collection.closeResources()
 			return nil, fmt.Errorf(
 				"vibedb: journaled store must reopen buffered-visible or synchronous")
 		}
 		if err := collection.openRecoveryJournalLocked(
 			root.JournalID, root.Generation,
 		); err != nil {
-			_ = collection.closeResources()
 			return nil, err
 		}
 		if cfg.deferJournalReplay {
+			collectionReady = true
 			return collection, nil
 		}
 		// Catalog-owned opens thread an explicit resolver. Standalone Open
@@ -386,19 +389,16 @@ func openTable(
 				cfg, collection.storeID, root.JournalID, file.Name(),
 			)
 			if resolveErr != nil {
-				_ = collection.closeResources()
 				return nil, resolveErr
 			}
 			if err := collection.replayRecoveryJournalResolvedLocked(
 				root.Generation, resolve, markerEpoch,
 			); err != nil {
-				_ = collection.closeResources()
 				return nil, err
 			}
 		} else if err := collection.replayRecoveryJournalLocked(
 			root.Generation,
 		); err != nil {
-			_ = collection.closeResources()
 			return nil, err
 		}
 	}
@@ -412,10 +412,10 @@ func openTable(
 	if !cfg.checkpointGroupRecovery {
 		// A WAL-backed group releases its members' regions once it owns them.
 		if err := collection.releaseStagingRegionAtOpen(indexDDLOwner{}); err != nil {
-			_ = collection.closeResources()
 			return nil, err
 		}
 	}
+	collectionReady = true
 	return collection, nil
 }
 
@@ -517,11 +517,16 @@ func (c *Table) createInitialState() error {
 	if err != nil {
 		return err
 	}
+	txActive := true
+	defer func() {
+		if txActive {
+			_ = tx.Abort()
+		}
+	}()
 	primaryRoot, err := storeio.BuildEmptyPrimaryGraphSummarized(
 		tx, c.options.skipIndexes,
 	)
 	if err != nil {
-		_ = tx.Abort()
 		return err
 	}
 	exactIndexRoot, err := buildPrimaryExactIndexes(
@@ -529,7 +534,6 @@ func (c *Table) createInitialState() error {
 		uint32(c.options.PageSize), uint32(c.options.MaxPageSize),
 	)
 	if err != nil {
-		_ = tx.Abort()
 		return err
 	}
 	root := storeio.StateRoot{
@@ -554,7 +558,6 @@ func (c *Table) createInitialState() error {
 			uint32(c.options.MaterializationDamageGranule)
 	}
 	if err := catalog.apply(&root, uint32(c.options.MaxPageSize)); err != nil {
-		_ = tx.Abort()
 		return err
 	}
 	// Mint the paired journal before the root that names it is published, so a
@@ -570,8 +573,11 @@ func (c *Table) createInitialState() error {
 	if journalRequired {
 		var journalID [16]byte
 		if _, err := rand.Read(journalID[:]); err != nil {
-			_ = tx.Abort()
 			return fmt.Errorf("vibedb: mint recovery journal identity: %w", err)
+		}
+		overlayBytes := 0
+		if c.buffered() && !c.options.RecoveryJournal {
+			overlayBytes = c.options.primaryUnifiedOverlayBytes
 		}
 		header := recoveryJournalHeaderFor(
 			c.cacheStoreID(), journalID, uint32(c.options.PageSize),
@@ -581,15 +587,9 @@ func (c *Table) createInitialState() error {
 				c.options.InlineValueBytes,
 				c.options.MaxDocumentBytes,
 			), 1,
-			func() int {
-				if c.buffered() && !c.options.RecoveryJournal {
-					return c.options.primaryUnifiedOverlayBytes
-				}
-				return 0
-			}(), c.options.SealedRecoveryJournalBytes, c.options.PortableSealedCapacity,
+			overlayBytes, c.options.SealedRecoveryJournalBytes, c.options.PortableSealedCapacity,
 		)
 		if err := createSiblingRecoveryJournal(c.file.Name(), header); err != nil {
-			_ = tx.Abort()
 			return err
 		}
 		root.JournalID = journalID
@@ -597,7 +597,6 @@ func (c *Table) createInitialState() error {
 	if c.options.PhysicalCapacityBytes != 0 &&
 		(tx.FileEnd() != initialPhysicalEnd ||
 			tx.FileEnd() > c.physicalHighWater) {
-		_ = tx.Abort()
 		return fmt.Errorf(
 			"%w: planned initial high-water=%d expected=%d allocated=%d",
 			ErrPhysicalCapacity, tx.FileEnd(), initialPhysicalEnd,
@@ -606,9 +605,9 @@ func (c *Table) createInitialState() error {
 	}
 	inlineFree := storeio.NewInlineFreeDelta(storeio.PageRef{}, storeio.PageRef{})
 	if err := tx.PublishInline(root, inlineFree); err != nil {
-		_ = tx.Abort()
 		return err
 	}
+	txActive = false
 	if err := c.committer.Flush(); err != nil {
 		return err
 	}

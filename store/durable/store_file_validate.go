@@ -69,6 +69,27 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 	return v.validateLoaded(header, payload, ref)
 }
 
+func (v *fileStorePageValidator) catalogBounds(storeID [16]byte) storeio.GlobalTabletCatalogBounds {
+	return storeio.GlobalTabletCatalogBounds{
+		StoreID:                storeID,
+		SelectedRootGeneration: v.generation.Load(),
+		FileEnd:                v.fileEnd.Load(),
+		NextLogicalID:          v.nextLogicalID.Load(),
+	}
+}
+
+func (v *fileStorePageValidator) exactIndexBounds(storeID [16]byte, indexCount uint32) storeio.PrimaryExactIndexBounds {
+	return storeio.PrimaryExactIndexBounds{
+		StoreID:           storeID,
+		Generation:        v.generation.Load(),
+		FileEnd:           v.fileEnd.Load(),
+		NextLogicalID:     v.nextLogicalID.Load(),
+		AllocationQuantum: v.pageSize,
+		MaxPageSize:       storeio.MaxPhysicalPageSize,
+		IndexCount:        indexCount,
+	}
+}
+
 func (v *fileStorePageValidator) validateLoaded(header storeio.PageHeader, payload []byte, ref storeio.PageRef) error {
 	if v == nil {
 		return nil
@@ -93,31 +114,19 @@ func (v *fileStorePageValidator) validateLoaded(header storeio.PageHeader, paylo
 		)
 	case storeio.PagePrimaryCatalog:
 		return storeio.ValidateGlobalTabletCatalogNodeLoaded(
-			header, payload, ref, storeio.GlobalTabletCatalogBounds{
-				StoreID: header.StoreID, SelectedRootGeneration: v.generation.Load(),
-				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
-			},
+			header, payload, ref, v.catalogBounds(header.StoreID),
 		)
 	case storeio.PagePrimaryLocator:
 		return storeio.ValidateGlobalTabletCatalogLocatorLoaded(
-			header, payload, ref, storeio.GlobalTabletCatalogBounds{
-				StoreID: header.StoreID, SelectedRootGeneration: v.generation.Load(),
-				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
-			},
+			header, payload, ref, v.catalogBounds(header.StoreID),
 		)
 	case storeio.PageTabletRoute:
 		return storeio.ValidateGlobalTabletCatalogTabletRootLoaded(
-			header, payload, ref, storeio.GlobalTabletCatalogBounds{
-				StoreID: header.StoreID, SelectedRootGeneration: v.generation.Load(),
-				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
-			},
+			header, payload, ref, v.catalogBounds(header.StoreID),
 		)
 	case storeio.PagePrimaryAnchor:
 		return storeio.ValidateGlobalTabletCatalogAnchorLoaded(
-			header, payload, ref, storeio.GlobalTabletCatalogBounds{
-				StoreID: header.StoreID, SelectedRootGeneration: v.generation.Load(),
-				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
-			},
+			header, payload, ref, v.catalogBounds(header.StoreID),
 		)
 	case storeio.PagePrimaryLeaf:
 		if ref.LogicalID < storeio.PrimaryLeafLogicalIDBase ||
@@ -156,36 +165,18 @@ func (v *fileStorePageValidator) validateLoaded(header storeio.PageHeader, paylo
 			}
 		}
 		return storeio.ValidatePrimaryExactRootPageLoaded(
-			header, payload, ref, storeio.PrimaryExactIndexBounds{
-				StoreID: header.StoreID, Generation: v.generation.Load(),
-				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
-				AllocationQuantum: v.pageSize,
-				MaxPageSize:       storeio.MaxPhysicalPageSize,
-				IndexCount:        indexCount,
-			},
+			header, payload, ref, v.exactIndexBounds(header.StoreID, indexCount),
 		)
 	case storeio.PagePrimaryExactLeaf:
 		return storeio.ValidatePrimaryExactLeafPageLoaded(
-			header, payload, ref, storeio.PrimaryExactIndexBounds{
-				StoreID: header.StoreID, Generation: v.generation.Load(),
-				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
-				AllocationQuantum: v.pageSize,
-				MaxPageSize:       storeio.MaxPhysicalPageSize,
-				IndexCount:        v.indexHighWater.Load(),
-			},
+			header, payload, ref, v.exactIndexBounds(header.StoreID, v.indexHighWater.Load()),
 		)
 	case storeio.PagePrimaryExactCatalog:
 		return storeio.ValidatePrimaryExactCatalogPageLoaded(
-			header, payload, ref, storeio.PrimaryExactIndexBounds{
-				StoreID: header.StoreID, Generation: v.generation.Load(),
-				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
-				AllocationQuantum: v.pageSize,
-				MaxPageSize:       storeio.MaxPhysicalPageSize,
-				IndexCount:        v.indexHighWater.Load(),
-			},
+			header, payload, ref, v.exactIndexBounds(header.StoreID, v.indexHighWater.Load()),
 		)
 	case storeio.PagePrimaryExactPack:
-		bounds := storeio.PrimaryExactIndexBounds{StoreID: header.StoreID, Generation: v.generation.Load(), FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(), AllocationQuantum: v.pageSize, MaxPageSize: storeio.MaxPhysicalPageSize, IndexCount: v.indexHighWater.Load()}
+		bounds := v.exactIndexBounds(header.StoreID, v.indexHighWater.Load())
 		decoder, _ := v.exactPackDecoders.Get().(*storeio.PrimaryExactPackDecoder)
 		if decoder == nil {
 			decoder = &storeio.PrimaryExactPackDecoder{}
@@ -200,7 +191,7 @@ func (v *fileStorePageValidator) validateLoaded(header storeio.PageHeader, paylo
 		return storeio.ValidatePrimaryExactPackPageLoaded(header, payload, ref, bounds, decoder)
 	case storeio.PagePrimaryExactInventory:
 		return storeio.ValidatePrimaryExactInventoryPageLoaded(
-			header, payload, ref, storeio.PrimaryExactIndexBounds{StoreID: header.StoreID, Generation: v.generation.Load(), FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(), AllocationQuantum: v.pageSize, MaxPageSize: storeio.MaxPhysicalPageSize, IndexCount: v.indexHighWater.Load()},
+			header, payload, ref, v.exactIndexBounds(header.StoreID, v.indexHighWater.Load()),
 		)
 	default:
 		// validPageKind is intentionally private to storeio, so this default is

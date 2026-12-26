@@ -342,6 +342,9 @@ func (c *Table) reclaimTrailingSpaceLocked() {
 		beforeEnd := before.fileEnd
 		beforePending := c.reclaimer.Stats().PendingBytes
 		moved := c.relocateTailLeavesLocked()
+		if c.PersistenceError() != nil {
+			return
+		}
 		if !c.advanceTailRootsLocked() {
 			return
 		}
@@ -533,6 +536,9 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 			target = route
 		}
 	}
+	if maxEnd == 0 {
+		return false, nil
+	}
 	_, targetFloor, _ := router.ResolveBucketFloor(target.Bucket)
 	if len(targetFloor) == 0 {
 		targetFloor = []byte{0}
@@ -691,10 +697,8 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 	}()
 
 	var (
-		leafPage          storeio.TransactionPage
-		retiredOverflows  []storeio.PageRef
-		oldMaxOverflowEnd uint64
-		newMaxOverflowEnd uint64
+		leafPage storeio.TransactionPage
+		ovReloc  tailOverflowReloc
 	)
 	leafBounds := c.primaryLeafBounds(state)
 	freeFoldReserve := c.freeFoldPageLimitFor(c.freeFoldLimit) +
@@ -703,7 +707,7 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 	if c.totalReusableBytesLocked()*2 >= state.fileEnd {
 		maxOverflowPages = tailRelocateMaxOverflowPagesHigh
 	}
-	overflowBudget := min(maxOverflowPages, max(0, tx.RemainingPages()-freeFoldReserve))
+	ovReloc.budget = min(maxOverflowPages, max(0, tx.RemainingPages()-freeFoldReserve))
 	srcLeafPage := path.leafLease.Page()
 	if storeio.PrimaryLeafClass(srcLeafPage) == storeio.CommonPrimaryLeafColumnar {
 		leafPage, err = tx.AllocateLow(
@@ -726,7 +730,7 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 			return false, err
 		}
 		needsOverflowReloc := false
-		if overflowBudget > 0 && stripe.HasOverflowRows() {
+		if ovReloc.budget > 0 && stripe.HasOverflowRows() {
 			for row := range stripe.Len() {
 				if ref, isOv := stripe.OverflowRef(row); isOv &&
 					c.hasLowerHoleForOverflowLocked(ref, state.fileEnd) {
@@ -744,44 +748,18 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 				return false, err
 			}
 			for row := range records {
-				if overflowBudget <= 0 || !records[row].Value.IsOverflow() {
+				if !records[row].Value.IsOverflow() {
 					continue
 				}
-				head := records[row].Value.Overflow
-				if !c.hasLowerHoleForOverflowLocked(head, state.fileEnd) {
-					continue
-				}
-				extents, cErr := c.collectPrimaryOverflowExtents(nil, head, leafBounds)
-				if cErr != nil {
-					err = cErr
-					return false, err
-				}
-				if len(extents) == 0 || len(extents) > overflowBudget {
-					continue
-				}
-				resolved, rErr := c.appendPrimaryOverflowValue(
-					c.overflowValueScratch[:0], head, leafBounds,
+				var newHead storeio.PageRef
+				newHead, err = c.relocateOverflowChainLowLocked(
+					tx, state.fileEnd, records[row].Value.Overflow,
+					leafBounds, generation, &ovReloc,
 				)
-				if rErr != nil {
-					err = rErr
+				if err != nil {
 					return false, err
-				}
-				c.overflowValueScratch = resolved
-				newHead, sErr := c.stagePrimaryOverflowChainLow(tx, resolved, generation)
-				if sErr != nil {
-					err = sErr
-					return false, err
-				}
-				for _, ext := range extents {
-					oldMaxOverflowEnd = max(oldMaxOverflowEnd, ext.Offset+uint64(ext.Length))
-				}
-				for _, staged := range c.overflowChainScratch {
-					ref := staged.Ref()
-					newMaxOverflowEnd = max(newMaxOverflowEnd, ref.Offset+uint64(ref.Length))
 				}
 				records[row].Value.Overflow = newHead
-				retiredOverflows = append(retiredOverflows, extents...)
-				overflowBudget -= len(extents)
 			}
 			leafHeader := stripe.Header()
 			leafHeader.Generation = generation
@@ -831,7 +809,7 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 		leafView := storeio.AdmittedCommonPrimaryLeaf(
 			srcLeafPage, c.storeID, path.leafRoute.Bucket, leafBounds,
 		)
-		if overflowBudget > 0 && leafView.HasOverflowRows() {
+		if ovReloc.budget > 0 && leafView.HasOverflowRows() {
 			header := path.leafLease.Header()
 			header.Generation = generation
 			payload, initErr := storeio.InitPage(leafPage.Bytes(), header)
@@ -842,37 +820,9 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 			copy(payload, path.leafLease.Payload())
 			if err = leafView.RewriteOverflowRefs(
 				payload, func(head storeio.PageRef) (storeio.PageRef, error) {
-					if overflowBudget <= 0 || !c.hasLowerHoleForOverflowLocked(head, state.fileEnd) {
-						return head, nil
-					}
-					extents, cErr := c.collectPrimaryOverflowExtents(nil, head, leafBounds)
-					if cErr != nil {
-						return storeio.PageRef{}, cErr
-					}
-					if len(extents) == 0 || len(extents) > overflowBudget {
-						return head, nil
-					}
-					resolved, rErr := c.appendPrimaryOverflowValue(
-						c.overflowValueScratch[:0], head, leafBounds,
+					return c.relocateOverflowChainLowLocked(
+						tx, state.fileEnd, head, leafBounds, generation, &ovReloc,
 					)
-					if rErr != nil {
-						return storeio.PageRef{}, rErr
-					}
-					c.overflowValueScratch = resolved
-					newHead, sErr := c.stagePrimaryOverflowChainLow(tx, resolved, generation)
-					if sErr != nil {
-						return storeio.PageRef{}, sErr
-					}
-					for _, ext := range extents {
-						oldMaxOverflowEnd = max(oldMaxOverflowEnd, ext.Offset+uint64(ext.Length))
-					}
-					for _, staged := range c.overflowChainScratch {
-						ref := staged.Ref()
-						newMaxOverflowEnd = max(newMaxOverflowEnd, ref.Offset+uint64(ref.Length))
-					}
-					retiredOverflows = append(retiredOverflows, extents...)
-					overflowBudget -= len(extents)
-					return newHead, nil
 				},
 			); err != nil {
 				return false, err
@@ -900,8 +850,8 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 			return false, err
 		}
 		newMaxEnd := nextLeaf.Offset + uint64(nextLeaf.Length)
-		if len(retiredOverflows) > 0 {
-			if newMaxOverflowEnd >= oldMaxOverflowEnd || newMaxEnd > state.fileEnd {
+		if len(ovReloc.retired) > 0 {
+			if ovReloc.newMaxEnd >= ovReloc.oldMaxEnd || newMaxEnd > state.fileEnd {
 				_ = tx.Abort()
 				return false, nil
 			}
@@ -909,7 +859,7 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 			_ = tx.Abort()
 			return false, nil
 		}
-		for _, ref := range retiredOverflows {
+		for _, ref := range ovReloc.retired {
 			if err = c.appendPrimaryRetirement(state, ref); err != nil {
 				return false, err
 			}
@@ -918,11 +868,10 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 			return false, err
 		}
 		nextPrimaryRoot = nextLeaf
-		goto stageTailRelocateState
-	}
-
-	{
-		anchorPage, err := tx.AllocateLow(
+	} else {
+		var anchorPage, tabletPage, catalogPage, rootPage storeio.TransactionPage
+		var cow storeio.SegmentedTabletRouterCOWResult
+		anchorPage, err = tx.AllocateLow(
 			storeio.PagePrimaryAnchor,
 			storeio.SegmentedTabletRouterAnchorPageBytes,
 			path.anchorRoute.Ref.LogicalID,
@@ -930,7 +879,7 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 		if err != nil {
 			return false, err
 		}
-		cow, err := path.tablet.RewriteHandle(
+		cow, err = path.tablet.RewriteHandle(
 			c.primaryRootScratch,
 			anchorPage.Bytes(),
 			generation, path.leafRoute, nextLeaf,
@@ -943,7 +892,7 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 			return false, err
 		}
 
-		tabletPage, err := tx.AllocateLow(
+		tabletPage, err = tx.AllocateLow(
 			storeio.PageTabletRoute,
 			storeio.GlobalTabletCatalogTabletBytes,
 			path.tabletRoute.Ref.LogicalID,
@@ -953,7 +902,8 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 		}
 		locator, ok := path.tablet.LocatorRef()
 		if !ok {
-			return false, storeio.ErrGlobalTabletCatalogCorrupt
+			err = storeio.ErrGlobalTabletCatalogCorrupt
+			return false, err
 		}
 		var retiredLocator storeio.PageRef
 		if locator != (storeio.PageRef{}) && locator.Offset > lowOffset+tailRelocateMinFreeBytes {
@@ -1003,7 +953,7 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 			return false, err
 		}
 
-		catalogPage, err := tx.AllocateLow(
+		catalogPage, err = tx.AllocateLow(
 			storeio.PagePrimaryCatalog,
 			storeio.GlobalTabletCatalogNodeBytes,
 			path.catalogLease.Header().LogicalID,
@@ -1048,7 +998,7 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 			childRef = branchPage.Ref()
 		}
 
-		rootPage, err := tx.AllocateLow(
+		rootPage, err = tx.AllocateLow(
 			storeio.PagePrimaryCatalog,
 			state.root.PrimaryRoot.Length,
 			state.root.PrimaryRoot.LogicalID,
@@ -1082,8 +1032,8 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 		if retiredLocator != (storeio.PageRef{}) {
 			newMaxEnd = max(newMaxEnd, locator.Offset+uint64(locator.Length))
 		}
-		if len(retiredOverflows) > 0 {
-			if newMaxOverflowEnd >= oldMaxOverflowEnd || newMaxEnd > state.fileEnd {
+		if len(ovReloc.retired) > 0 {
+			if ovReloc.newMaxEnd >= ovReloc.oldMaxEnd || newMaxEnd > state.fileEnd {
 				_ = tx.Abort()
 				return false, nil
 			}
@@ -1102,7 +1052,7 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 				return false, err
 			}
 		}
-		for _, ref := range retiredOverflows {
+		for _, ref := range ovReloc.retired {
 			if err = c.appendPrimaryRetirement(state, ref); err != nil {
 				return false, err
 			}
@@ -1123,7 +1073,6 @@ func (c *Table) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool
 		nextPrimaryRoot = rootPage.Ref()
 	}
 
-stageTailRelocateState:
 	freeLog, err := c.syncFreeLogFor(tx, state, c.freeFoldLimit)
 	if err != nil {
 		return false, err
@@ -1157,6 +1106,54 @@ stageTailRelocateState:
 	c.commitFreeLog(freeLog)
 	c.inlineFree = nextInline
 	return true, nil
+}
+
+type tailOverflowReloc struct {
+	budget    int
+	oldMaxEnd uint64
+	newMaxEnd uint64
+	retired   []storeio.PageRef
+}
+
+func (c *Table) relocateOverflowChainLowLocked(
+	tx *storeio.WriteTransaction,
+	fileEnd uint64,
+	head storeio.PageRef,
+	leafBounds storeio.CommonPrimaryLeafBounds,
+	generation uint64,
+	reloc *tailOverflowReloc,
+) (storeio.PageRef, error) {
+	if reloc.budget <= 0 || !c.hasLowerHoleForOverflowLocked(head, fileEnd) {
+		return head, nil
+	}
+	extents, err := c.collectPrimaryOverflowExtents(nil, head, leafBounds)
+	if err != nil {
+		return storeio.PageRef{}, err
+	}
+	if len(extents) == 0 || len(extents) > reloc.budget {
+		return head, nil
+	}
+	resolved, err := c.appendPrimaryOverflowValue(
+		c.overflowValueScratch[:0], head, leafBounds,
+	)
+	if err != nil {
+		return storeio.PageRef{}, err
+	}
+	c.overflowValueScratch = resolved
+	newHead, err := c.stagePrimaryOverflowChainLow(tx, resolved, generation)
+	if err != nil {
+		return storeio.PageRef{}, err
+	}
+	for _, ext := range extents {
+		reloc.oldMaxEnd = max(reloc.oldMaxEnd, ext.Offset+uint64(ext.Length))
+	}
+	for _, staged := range c.overflowChainScratch {
+		ref := staged.Ref()
+		reloc.newMaxEnd = max(reloc.newMaxEnd, ref.Offset+uint64(ref.Length))
+	}
+	reloc.retired = append(reloc.retired, extents...)
+	reloc.budget -= len(extents)
+	return newHead, nil
 }
 
 func (c *Table) advanceFreeReclaimRootLocked() (err error) {

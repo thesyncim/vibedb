@@ -368,17 +368,7 @@ func (c *Table) closeWithPolicy(discard bool) error {
 			if c.leases.AnyActive() {
 				return errors.Join(c.closeErr, storeio.ErrLeasesActive)
 			}
-			if err := c.readEpochs.Close(); err != nil {
-				return errors.Join(c.closeErr, err)
-			}
-			if err := c.rcuEpochs.Close(); err != nil {
-				return errors.Join(c.closeErr, err)
-			}
-			c.closePhase = closePhaseReadEpochs
-			if err := c.leases.Close(); err != nil {
-				return errors.Join(c.closeErr, err)
-			}
-			c.closePhase = closePhaseLeases
+			c.closePhase = closePhasePersistence
 		} else {
 			// Fold the final deferred window into a durable root and recycle the
 			// journal so a reopen replays nothing. This boundary is recorded before
