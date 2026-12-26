@@ -334,14 +334,14 @@ func TestDirectPooledSessionFIFOEvictionBoundsOrder(t *testing.T) {
 			t.Fatalf("expected reusable prepared statement at %d", i)
 		}
 	}
-	if len(pooled.cache) != directPreparedCacheMaxEntries {
-		t.Fatalf("cache len = %d, want %d", len(pooled.cache), directPreparedCacheMaxEntries)
+	if pooled.cache.Len() != directPreparedCacheMaxEntries {
+		t.Fatalf("cache len = %d, want %d", pooled.cache.Len(), directPreparedCacheMaxEntries)
 	}
-	if len(pooled.order) != directPreparedCacheMaxEntries {
-		t.Fatalf("order len = %d, want %d", len(pooled.order), directPreparedCacheMaxEntries)
+	if len(pooled.entries) != directPreparedCacheMaxEntries {
+		t.Fatalf("entries len = %d, want %d", len(pooled.entries), directPreparedCacheMaxEntries)
 	}
-	if cap(pooled.order) > directPreparedCacheMaxEntries*2 {
-		t.Fatalf("order cap grew unboundedly: cap=%d", cap(pooled.order))
+	if cap(pooled.entries) > directPreparedCacheMaxEntries*2 {
+		t.Fatalf("entries cap grew unboundedly: cap=%d", cap(pooled.entries))
 	}
 }
 

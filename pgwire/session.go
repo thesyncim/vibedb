@@ -371,14 +371,24 @@ func (s *session) configureBeforeWrite(conn net.Conn) {
 // so tight deadlines and timeout tests remain exact.
 const minDeadlineRefreshInterval = 200 * time.Millisecond
 
+func (s *session) resetReadDeadlineState() {
+	s.readDeadlineArmed = false
+	s.readDeadlineSetAt = time.Time{}
+	s.readDeadlineDur = 0
+}
+
+func (s *session) resetWriteDeadlineState() {
+	s.writeDeadlineArmed = false
+	s.writeDeadlineSetAt = time.Time{}
+	s.writeDeadlineDur = 0
+}
+
 // refreshReadDeadline keeps the connection's read deadline ahead of wait
 // without issuing a SetReadDeadline syscall on every message.
 func (s *session) refreshReadDeadline(wait time.Duration) {
 	if wait <= 0 {
 		if s.readDeadlineArmed {
-			s.readDeadlineArmed = false
-			s.readDeadlineSetAt = time.Time{}
-			s.readDeadlineDur = 0
+			s.resetReadDeadlineState()
 			deadline(s.conn, s.conn.SetReadDeadline, 0)
 		}
 		return
@@ -405,9 +415,7 @@ func (s *session) refreshReadDeadline(wait time.Duration) {
 func (s *session) refreshWriteDeadline(conn net.Conn, wt time.Duration) {
 	if wt <= 0 {
 		if s.writeDeadlineArmed {
-			s.writeDeadlineArmed = false
-			s.writeDeadlineSetAt = time.Time{}
-			s.writeDeadlineDur = 0
+			s.resetWriteDeadlineState()
 			deadline(conn, conn.SetWriteDeadline, 0)
 		}
 		return
@@ -746,11 +754,18 @@ func (s *session) release() {
 		p.release()
 		s.unnamedPortal = nil
 	}
+	if p := s.simplePortal; p != nil {
+		p.release()
+		s.simplePortal = nil
+	}
+	if p := s.sparePortal; p != nil {
+		p.release()
+		s.sparePortal = nil
+	}
 	for _, p := range s.portals {
 		p.release()
 	}
 	s.portals = nil
-	s.sparePortal = nil
 	s.portalBytes = 0
 	if st := s.unnamedStmt; st != nil {
 		st.release()
@@ -760,6 +775,8 @@ func (s *session) release() {
 		st.release()
 	}
 	s.statements = nil
+	s.dropParked()
+	s.parked = nil
 	s.clearSimpleCache()
 	s.statementBytes = 0
 	s.statementBindBytes = 0
@@ -1024,9 +1041,7 @@ func (s *session) nextMessage(max int, wait time.Duration, kind waitKind) (byte,
 	}
 	tag, body, err := s.r.next(max)
 	if err != nil && isTimeout(err) {
-		s.readDeadlineArmed = false
-		s.readDeadlineSetAt = time.Time{}
-		s.readDeadlineDur = 0
+		s.resetReadDeadlineState()
 		deadline(s.conn, s.conn.SetReadDeadline, 0)
 		return 0, nil, fatal(sqlstateProtocolViolation, fmt.Sprintf(
 			"terminating connection: a frontend message did not arrive within %s of its first byte",
@@ -1042,9 +1057,7 @@ func (s *session) nextMessage(max int, wait time.Duration, kind waitKind) (byte,
 // timeoutError is the FATAL for an expired wait. It clears the expired read
 // deadline so nothing else on the connection inherits it.
 func (s *session) timeoutError(kind waitKind) *pgError {
-	s.readDeadlineArmed = false
-	s.readDeadlineSetAt = time.Time{}
-	s.readDeadlineDur = 0
+	s.resetReadDeadlineState()
 	deadline(s.conn, s.conn.SetReadDeadline, 0)
 	switch kind {
 	case waitIdleInTransaction:

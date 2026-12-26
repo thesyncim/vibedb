@@ -116,11 +116,16 @@ func (p *reactorPoller) cancelPendingPair(fd int, delFilter, addFilter int16) bo
 		if ev.Filter != delFilter || ev.Flags != unix.EV_DELETE {
 			return false
 		}
-		// Remove both delIdx (i) and addIdx while preserving order.
-		copy(p.changes[addIdx:], p.changes[addIdx+1:])
-		p.changes = p.changes[:len(p.changes)-1]
-		copy(p.changes[i:], p.changes[i+1:])
-		p.changes = p.changes[:len(p.changes)-1]
+		// Remove both delIdx (i) and addIdx in a single shift pass.
+		w := i
+		for j := i + 1; j < n; j++ {
+			if j == addIdx {
+				continue
+			}
+			p.changes[w] = p.changes[j]
+			w++
+		}
+		p.changes = p.changes[:w]
 		return true
 	}
 	return false

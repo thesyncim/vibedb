@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1400,12 +1401,7 @@ func validateTextParameter(raw []byte) error {
 }
 
 func containsNUL(raw []byte) bool {
-	for _, b := range raw {
-		if b == 0 {
-			return true
-		}
-	}
-	return false
+	return bytes.IndexByte(raw, 0) >= 0
 }
 
 // coerceDeclaredStringParameter applies PostgreSQL's source input semantics

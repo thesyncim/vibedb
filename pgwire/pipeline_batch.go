@@ -189,15 +189,19 @@ type PipelineBatchScratch struct {
 	skipUntilSync bool
 }
 
+func (s *PipelineBatchScratch) resetParse() {
+	s.ops = s.ops[:0]
+	s.paramFormats = s.paramFormats[:0]
+	s.resultFormats = s.resultFormats[:0]
+	s.paramSpans = s.paramSpans[:0]
+}
+
 // Reset clears error-recovery state and retains arena capacities for reuse.
 func (s *PipelineBatchScratch) Reset() {
 	if s == nil {
 		return
 	}
-	s.ops = s.ops[:0]
-	s.paramFormats = s.paramFormats[:0]
-	s.resultFormats = s.resultFormats[:0]
-	s.paramSpans = s.paramSpans[:0]
+	s.resetParse()
 	clear(s.paramViews)
 	s.paramViews = s.paramViews[:0]
 	s.bindView = PipelineBind{}
@@ -235,8 +239,7 @@ func ExecutePipelinedBatchInto(
 	exec PipelineBatchExecutor,
 	scratch *PipelineBatchScratch,
 	limits PipelineBatchLimits,
-) ([]byte, PipelineBatchResult, error) {
-	var res PipelineBatchResult
+) (out []byte, res PipelineBatchResult, err error) {
 	if exec == nil {
 		return dst, res, ErrPipelineProtocol
 	}
@@ -244,18 +247,14 @@ func ExecutePipelinedBatchInto(
 		scratch = new(PipelineBatchScratch)
 	}
 	lim := limits.normalized()
+	scratch.resetParse()
 
-	scratch.ops = scratch.ops[:0]
-	scratch.paramFormats = scratch.paramFormats[:0]
-	scratch.resultFormats = scratch.resultFormats[:0]
-	scratch.paramSpans = scratch.paramSpans[:0]
-
-	consumed, needMore, err := parsePipelineBatch(in, scratch, lim)
+	consumed, needMore, perr := parsePipelineBatch(in, scratch, lim)
 	res.Consumed = consumed
 	res.NeedMore = needMore
-	if err != nil {
+	if perr != nil {
 		res.InErrorRecovery = scratch.skipUntilSync
-		return dst, res, err
+		return dst, res, perr
 	}
 	if len(scratch.ops) == 0 {
 		res.InErrorRecovery = scratch.skipUntilSync
@@ -275,10 +274,10 @@ func ExecutePipelinedBatchInto(
 		}
 	}
 
-	status, err := exec.Begin()
-	if err != nil {
+	status, berr := exec.Begin()
+	if berr != nil {
 		res.InErrorRecovery = scratch.skipUntilSync
-		return dst, res, err
+		return dst, res, berr
 	}
 	defer exec.End()
 	if status == 0 {
@@ -286,18 +285,28 @@ func ExecutePipelinedBatchInto(
 	}
 	res.TxStatus = status
 
-	out := dst
+	out = dst
 	startLen := len(out)
 	hadError := scratch.skipUntilSync
 
 	wb, hasWB := exec.(PipelineWriteBatchExecutor)
 	wbActive := false
-	defer func() {
+	abortWB := func() {
 		if wbActive {
 			wb.AbortWriteBatch()
+			wbActive = false
 			res.WriteBatchesAborted++
 		}
-	}()
+	}
+	defer abortWB()
+
+	failOp := func(opErr *PipelineError) {
+		abortWB()
+		out = appendPipelineError(out, opErr)
+		scratch.skipUntilSync = true
+		hadError = true
+		res.Errors++
+	}
 
 	for i := range scratch.ops {
 		op := &scratch.ops[i]
@@ -305,18 +314,16 @@ func ExecutePipelinedBatchInto(
 			hadErr := scratch.skipUntilSync
 			if wbActive {
 				if hadErr {
-					wb.AbortWriteBatch()
-					res.WriteBatchesAborted++
+					abortWB()
 				} else if cerr := wb.CommitWriteBatch(); cerr != nil {
-					wb.AbortWriteBatch()
-					res.WriteBatchesAborted++
+					abortWB()
 					out = appendPipelineError(out, &PipelineError{Code: "58030", Message: cerr.Error()})
 					res.Errors++
 					hadErr = true
 				} else {
 					res.WriteBatchesCommitted++
+					wbActive = false
 				}
-				wbActive = false
 			}
 			scratch.skipUntilSync = false
 			hadError = false
@@ -338,11 +345,8 @@ func ExecutePipelinedBatchInto(
 		}
 		if !wbActive && hasWB && op.tag == msgBind {
 			if pairs := countPipelineWritePairs(in, scratch.ops, i); pairs >= 2 {
-				if berr := wb.BeginWriteBatch(pairs); berr != nil {
-					out = appendPipelineError(out, &PipelineError{Code: "58030", Message: berr.Error()})
-					scratch.skipUntilSync = true
-					hadError = true
-					res.Errors++
+				if err := wb.BeginWriteBatch(pairs); err != nil {
+					failOp(&PipelineError{Code: "58030", Message: err.Error()})
 					continue
 				}
 				wbActive = true
@@ -351,16 +355,8 @@ func ExecutePipelinedBatchInto(
 		switch op.tag {
 		case msgBind:
 			b := materializePipelineBind(in, op, scratch)
-			if perr := exec.Bind(b); perr != nil {
-				if wbActive {
-					wb.AbortWriteBatch()
-					wbActive = false
-					res.WriteBatchesAborted++
-				}
-				out = appendPipelineError(out, perr)
-				scratch.skipUntilSync = true
-				hadError = true
-				res.Errors++
+			if opErr := exec.Bind(b); opErr != nil {
+				failOp(opErr)
 			} else {
 				out = append(out, pipelineBindComplete[:]...)
 				res.OpsExecuted++
@@ -368,41 +364,27 @@ func ExecutePipelinedBatchInto(
 		case msgExecute:
 			portal := spanBytes(in, op.portalOff, op.portalLen)
 			var tag string
-			var perr *PipelineError
-			out, tag, perr = exec.Execute(portal, op.maxRows, out)
-			if perr != nil {
-				if wbActive {
-					wb.AbortWriteBatch()
-					wbActive = false
-					res.WriteBatchesAborted++
-				}
-				out = appendPipelineError(out, perr)
-				scratch.skipUntilSync = true
-				hadError = true
-				res.Errors++
+			var opErr *PipelineError
+			out, tag, opErr = exec.Execute(portal, op.maxRows, out)
+			if opErr != nil {
+				failOp(opErr)
 			} else {
 				out = appendPipelineCommandComplete(out, tag)
 				res.OpsExecuted++
 			}
 		case msgDescribe:
 			name := spanBytes(in, op.nameOff, op.nameLen)
-			var perr *PipelineError
-			out, perr = exec.Describe(op.target, name, out)
-			if perr != nil {
-				out = appendPipelineError(out, perr)
-				scratch.skipUntilSync = true
-				hadError = true
-				res.Errors++
+			var opErr *PipelineError
+			out, opErr = exec.Describe(op.target, name, out)
+			if opErr != nil {
+				failOp(opErr)
 			} else {
 				res.OpsExecuted++
 			}
 		case msgClose:
 			name := spanBytes(in, op.nameOff, op.nameLen)
-			if perr := exec.Close(op.target, name); perr != nil {
-				out = appendPipelineError(out, perr)
-				scratch.skipUntilSync = true
-				hadError = true
-				res.Errors++
+			if opErr := exec.Close(op.target, name); opErr != nil {
+				failOp(opErr)
 			} else {
 				out = append(out, pipelineCloseComplete[:]...)
 				res.OpsExecuted++
