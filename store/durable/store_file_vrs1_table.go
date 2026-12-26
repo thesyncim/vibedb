@@ -705,7 +705,9 @@ type vrs1ByteBuf struct {
 }
 
 type vrs1BuildScratch struct {
-	nullBits      [][]byte
+	nullArena     []byte
+	nullStride    int
+	ncols         int
 	hasNull       []bool
 	ints          [][]int64
 	floats        [][]float64
@@ -787,12 +789,12 @@ func putVRS1BuildScratch(sc *vrs1BuildScratch) {
 		}
 		sc.bools[i] = sc.bools[i][:0]
 	}
-	for i := range sc.nullBits {
-		if cap(sc.nullBits[i]) > (vrs1PoolMaxRows+7)/8 {
-			return
-		}
-		sc.nullBits[i] = sc.nullBits[i][:0]
+	if sc.nullStride > (vrs1PoolMaxRows+7)/8 {
+		return
 	}
+	sc.nullArena = sc.nullArena[:0]
+	sc.nullStride = 0
+	sc.ncols = 0
 	clear(sc.hasNull)
 	sc.hasNull = sc.hasNull[:0]
 	clear(sc.inputs)
@@ -805,11 +807,8 @@ func putVRS1BuildScratch(sc *vrs1BuildScratch) {
 }
 
 func (sc *vrs1BuildScratch) prepare(ncols int) {
-	if cap(sc.nullBits) < ncols {
-		sc.nullBits = make([][]byte, ncols)
-	} else {
-		sc.nullBits = sc.nullBits[:ncols]
-	}
+	sc.ncols = ncols
+	sc.nullStride = 0
 	if cap(sc.hasNull) < ncols {
 		sc.hasNull = make([]bool, ncols)
 	} else {
@@ -844,27 +843,40 @@ func (sc *vrs1BuildScratch) prepare(ncols int) {
 	}
 }
 
+func (sc *vrs1BuildScratch) ensureNullStride(need int) {
+	if need <= sc.nullStride {
+		return
+	}
+	newStride := max(need, sc.nullStride*2)
+	total := sc.ncols * newStride
+	var grown []byte
+	if cap(sc.nullArena) < total {
+		grown = make([]byte, total)
+	} else {
+		grown = sc.nullArena[:total]
+	}
+	oldStride := sc.nullStride
+	if oldStride > 0 && len(sc.nullArena) >= sc.ncols*oldStride {
+		// Copy backward so in-place re-striding never overwrites unread columns.
+		for col := sc.ncols - 1; col >= 0; col-- {
+			dstOff := col * newStride
+			srcOff := col * oldStride
+			copy(grown[dstOff:dstOff+oldStride], sc.nullArena[srcOff:srcOff+oldStride])
+			clear(grown[dstOff+oldStride : dstOff+newStride])
+		}
+	} else {
+		clear(grown)
+	}
+	sc.nullArena = grown
+	sc.nullStride = newStride
+}
+
 func (sc *vrs1BuildScratch) setNull(col, row int) {
 	byteIdx := row >> 3
-	bm := sc.nullBits[col]
-	if byteIdx >= len(bm) {
-		need := byteIdx + 1
-		if cap(bm) < need {
-			size := cap(bm) * 2
-			if size < need {
-				size = need
-			}
-			grown := make([]byte, need, size)
-			copy(grown, bm)
-			bm = grown
-		} else {
-			prev := len(bm)
-			bm = bm[:need]
-			clear(bm[prev:need])
-		}
-		sc.nullBits[col] = bm
+	if byteIdx >= sc.nullStride {
+		sc.ensureNullStride(byteIdx + 1)
 	}
-	bm[byteIdx] |= 1 << (uint(row) & 7)
+	sc.nullArena[col*sc.nullStride+byteIdx] |= 1 << (uint(row) & 7)
 	sc.hasNull[col] = true
 }
 
@@ -970,14 +982,11 @@ func BuildTableVRS1FromSnapshot(
 	defer putVRS1BuildScratch(sc)
 	sc.prepare(ncols)
 	estNullBytes := (estRows + 7) / 8
+	if estNullBytes > 0 {
+		sc.ensureNullStride(estNullBytes)
+	}
 	textCols := 0
 	for i, c := range schema.cols {
-		if cap(sc.nullBits[i]) < estNullBytes {
-			sc.nullBits[i] = make([]byte, estNullBytes)
-		} else {
-			sc.nullBits[i] = sc.nullBits[i][:estNullBytes]
-			clear(sc.nullBits[i])
-		}
 		switch c.kind {
 		case TypedColInt64, TypedColTimestamp:
 			if cap(sc.ints[i]) < estRows {
@@ -1304,18 +1313,11 @@ func BuildTableVRS1FromSnapshot(
 	for i, c := range schema.cols {
 		var bm []byte
 		if sc.hasNull[i] {
-			if len(sc.nullBits[i]) < nb {
-				prev := len(sc.nullBits[i])
-				if cap(sc.nullBits[i]) < nb {
-					grown := make([]byte, nb)
-					copy(grown, sc.nullBits[i])
-					sc.nullBits[i] = grown
-				} else {
-					sc.nullBits[i] = sc.nullBits[i][:nb]
-					clear(sc.nullBits[i][prev:nb])
-				}
+			if sc.nullStride < nb {
+				sc.ensureNullStride(nb)
 			}
-			bm = sc.nullBits[i][:nb]
+			base := i * sc.nullStride
+			bm = sc.nullArena[base : base+nb]
 		}
 		switch c.kind {
 		case TypedColInt64, TypedColTimestamp:

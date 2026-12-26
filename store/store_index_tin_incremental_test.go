@@ -96,7 +96,8 @@ func TestHeapTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 				t.Fatalf("snap%d TinSearch(%q): %v", idx+1, q, err)
 			}
 			// Compare against a fresh full build on the exact same snapshot state.
-			freshIx, err := buildTinIndex(snap.state, c.tinDefs["body_tin"])
+			bodyDef, _ := c.tinDefLookupLocked("body_tin")
+			freshIx, err := buildTinIndex(snap.state, bodyDef)
 			if err != nil {
 				t.Fatalf("snap%d buildTinIndex: %v", idx+1, err)
 			}
@@ -190,7 +191,8 @@ func TestHeapTinIncrementalRandomizedMultiIndexParity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fresh, err := buildTinIndex(snap.state, c.tinDefs[name])
+			tdef, _ := c.tinDefLookupLocked(name)
+			fresh, err := buildTinIndex(snap.state, tdef)
 			if err != nil {
 				t.Fatal(err)
 			}

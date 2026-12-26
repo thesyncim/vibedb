@@ -103,7 +103,7 @@ func BenchmarkStorePackedIndexFoldFromRoot(b *testing.B) {
 	if err != nil || info.State != IndexBuilding {
 		b.Fatalf("setup backfill: info=%+v err=%v", info, err)
 	}
-	idx := tbl.indexes["v"]
+	idx := tbl.indexByNameLocked("v")
 	if idx == nil || idx.root == nil {
 		b.Fatal("expected populated transient root")
 	}
@@ -253,7 +253,7 @@ func TestStoreIndexPackedFromRootMatchesPendingMap(t *testing.T) {
 	if err != nil || info.State != IndexBuilding {
 		t.Fatalf("setup backfill: info=%+v err=%v", info, err)
 	}
-	root := tbl.indexes["v"].root
+	root := tbl.indexByNameLocked("v").root
 	ref, err := newStorePackedIndex(storeIndexPending(root))
 	if err != nil {
 		t.Fatal(err)

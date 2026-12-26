@@ -350,9 +350,8 @@ func BuildCanonicalPageCatalog(
 		cursor += 4 + len(suffix)
 		previous = value
 	}
-	var lookupStack [128]byte
 	lookup := func(s string) uint16 {
-		id, _ := stringIDs.Get(append(lookupStack[:0], s...))
+		id, _ := stringIDs.GetString(s)
 		return id
 	}
 	for _, definition := range physical {
@@ -465,6 +464,8 @@ func normalizePageCatalogDefinition(
 		)
 	}
 	indexes := make([]PageCatalogIndex, len(definition.Indexes))
+	totalIndexPaths := 0
+	var strBytes int
 	for i, index := range definition.Indexes {
 		if err := pageCatalogString(index.Name, false); err != nil {
 			return PageCatalogDefinition{}, nil, nil, fmt.Errorf(
@@ -476,11 +477,7 @@ func normalizePageCatalogDefinition(
 				"%w: index %q path count", ErrPageCatalogDefinition, index.Name,
 			)
 		}
-		indexes[i] = PageCatalogIndex{
-			Name:   strings.Clone(index.Name),
-			Paths:  make([]string, len(index.Paths)),
-			Unique: index.Unique,
-		}
+		strBytes += len(index.Name)
 		for pathIndex, path := range index.Paths {
 			if err := pageCatalogPointer(path, true); err != nil {
 				return PageCatalogDefinition{}, nil, nil, fmt.Errorf(
@@ -488,7 +485,40 @@ func normalizePageCatalogDefinition(
 					ErrPageCatalogDefinition, index.Name, pathIndex, err,
 				)
 			}
-			indexes[i].Paths[pathIndex] = strings.Clone(path)
+			strBytes += len(path)
+		}
+		totalIndexPaths += len(index.Paths)
+	}
+	var strArena strings.Builder
+	if strBytes > 0 {
+		strArena.Grow(strBytes)
+	}
+	for _, index := range definition.Indexes {
+		strArena.WriteString(index.Name)
+		for _, path := range index.Paths {
+			strArena.WriteString(path)
+		}
+	}
+	ownedStrings := strArena.String()
+	var pathsArena []string
+	if totalIndexPaths > 0 {
+		pathsArena = make([]string, totalIndexPaths)
+	}
+	strCursor := 0
+	pathCursor := 0
+	for i, index := range definition.Indexes {
+		name := ownedStrings[strCursor : strCursor+len(index.Name)]
+		strCursor += len(index.Name)
+		start := pathCursor
+		for _, path := range index.Paths {
+			pathsArena[pathCursor] = ownedStrings[strCursor : strCursor+len(path)]
+			strCursor += len(path)
+			pathCursor++
+		}
+		indexes[i] = PageCatalogIndex{
+			Name:   name,
+			Paths:  pathsArena[start:pathCursor:pathCursor],
+			Unique: index.Unique,
 		}
 	}
 	slices.SortFunc(indexes, func(a, b PageCatalogIndex) int {
@@ -505,7 +535,7 @@ func normalizePageCatalogDefinition(
 
 	physical := make([]pageCatalogPhysicalDefinition, len(indexes))
 	for i, index := range indexes {
-		physical[i] = pageCatalogPhysicalDefinition{paths: slices.Clone(index.Paths)}
+		physical[i] = pageCatalogPhysicalDefinition{paths: index.Paths}
 	}
 	slices.SortFunc(physical, comparePageCatalogPhysical)
 	physical = slices.CompactFunc(physical, func(a, b pageCatalogPhysicalDefinition) bool {
@@ -575,9 +605,9 @@ func normalizePageCatalogTinIndexes(
 		}
 	}
 	for _, entry := range out {
-		if slices.ContainsFunc(indexes, func(index PageCatalogIndex) bool {
-			return index.Name == entry.Name
-		}) {
+		if _, found := slices.BinarySearchFunc(indexes, entry.Name, func(index PageCatalogIndex, name string) int {
+			return strings.Compare(index.Name, name)
+		}); found {
 			return nil, fmt.Errorf(
 				"%w: tin index %q shadows an exact alias",
 				ErrPageCatalogDefinition, entry.Name,
@@ -634,6 +664,7 @@ func normalizePageCatalogSchema(schema *PageCatalogSchema) (*PageCatalogSchema, 
 	}
 	root = canonicalPageCatalogSchemaTypes(root)
 	fields := make([]PageCatalogSchemaField, len(schema.Fields))
+	var strBytes int
 	for i, field := range schema.Fields {
 		if err := pageCatalogPointer(field.Path, false); err != nil {
 			return nil, fmt.Errorf(
@@ -646,8 +677,22 @@ func normalizePageCatalogSchema(schema *PageCatalogSchema) (*PageCatalogSchema, 
 				ErrPageCatalogDefinition, field.Path, field.Types,
 			)
 		}
+		strBytes += len(field.Path)
+	}
+	var strArena strings.Builder
+	if strBytes > 0 {
+		strArena.Grow(strBytes)
+	}
+	for _, field := range schema.Fields {
+		strArena.WriteString(field.Path)
+	}
+	ownedStrings := strArena.String()
+	strCursor := 0
+	for i, field := range schema.Fields {
+		path := ownedStrings[strCursor : strCursor+len(field.Path)]
+		strCursor += len(field.Path)
 		fields[i] = PageCatalogSchemaField{
-			Path:     strings.Clone(field.Path),
+			Path:     path,
 			Types:    canonicalPageCatalogSchemaTypes(field.Types),
 			Required: field.Required,
 		}
@@ -702,9 +747,8 @@ func pageCatalogStrings(
 		)
 	}
 	ids := bytemap.NewTable[uint16](len(values))
-	var scratchStack [128]byte
 	for i, value := range values {
-		ids.Put(append(scratchStack[:0], value...), uint16(i))
+		ids.PutString(value, uint16(i))
 	}
 	return values, ids, nil
 }
@@ -1148,9 +1192,11 @@ func pageCatalogPhysicalIndex(
 	physical []pageCatalogPhysicalDefinition, paths []string,
 ) int {
 	target := pageCatalogPhysicalDefinition{paths: paths}
-	return slices.IndexFunc(physical, func(candidate pageCatalogPhysicalDefinition) bool {
-		return comparePageCatalogPhysical(candidate, target) == 0
-	})
+	idx, found := slices.BinarySearchFunc(physical, target, comparePageCatalogPhysical)
+	if !found {
+		return -1
+	}
+	return idx
 }
 
 func clonePageCatalogIndexes(indexes []PageCatalogIndex) []PageCatalogIndex {

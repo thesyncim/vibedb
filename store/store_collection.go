@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode/utf8"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 var (
@@ -45,8 +47,16 @@ type databaseTableEntry struct {
 }
 
 type databaseTableDir struct {
-	byName  map[string]*Table
+	byName  *bytemap.Table[uint32]
 	ordered []databaseTableEntry // sorted by name for lock-free AppendTables
+}
+
+func newDatabaseTableDir(ordered []databaseTableEntry) *databaseTableDir {
+	byName := bytemap.NewTable[uint32](len(ordered))
+	for i, entry := range ordered {
+		byName.PutString(entry.name, uint32(i))
+	}
+	return &databaseTableDir{byName: byName, ordered: ordered}
 }
 
 // Database is a concurrency-safe catalog of independent JSON tables.
@@ -77,28 +87,23 @@ func (d *Database) CreateTable(
 	defer d.mu.Unlock()
 	prev := d.dir.Load()
 	if prev != nil {
-		if _, exists := prev.byName[name]; exists {
+		if prev.byName.HasString(name) {
 			return nil, ErrTableExists
 		}
 	}
 	size := 1
 	if prev != nil {
-		size += len(prev.byName)
+		size += len(prev.ordered)
 	}
-	byName := make(map[string]*Table, size)
 	ordered := make([]databaseTableEntry, 0, size)
 	if prev != nil {
-		for k, v := range prev.byName {
-			byName[k] = v
-		}
 		ordered = append(ordered, prev.ordered...)
 	}
-	byName[collection.name] = collection
 	ordered = append(ordered, databaseTableEntry{name: collection.name, table: collection})
 	slices.SortFunc(ordered, func(a, b databaseTableEntry) int {
 		return strings.Compare(a.name, b.name)
 	})
-	d.dir.Store(&databaseTableDir{byName: byName, ordered: ordered})
+	d.dir.Store(newDatabaseTableDir(ordered))
 	return collection, nil
 }
 
@@ -112,8 +117,11 @@ func (d *Database) Table(name string) (*Table, bool) {
 	if dir == nil {
 		return nil, false
 	}
-	collection, ok := dir.byName[name]
-	return collection, ok
+	idx, ok := dir.byName.GetString(name)
+	if !ok {
+		return nil, false
+	}
+	return dir.ordered[idx].table, true
 }
 
 // DropTable removes name from the catalog. Existing handles and
@@ -128,19 +136,13 @@ func (d *Database) DropTable(name string) bool {
 	if prev == nil {
 		return false
 	}
-	if _, ok := prev.byName[name]; !ok {
+	if !prev.byName.HasString(name) {
 		return false
 	}
-	size := len(prev.byName) - 1
+	size := len(prev.ordered) - 1
 	if size == 0 {
 		d.dir.Store(nil)
 		return true
-	}
-	byName := make(map[string]*Table, size)
-	for k, v := range prev.byName {
-		if k != name {
-			byName[k] = v
-		}
 	}
 	ordered := make([]databaseTableEntry, 0, size)
 	for _, entry := range prev.ordered {
@@ -148,7 +150,7 @@ func (d *Database) DropTable(name string) bool {
 			ordered = append(ordered, entry)
 		}
 	}
-	d.dir.Store(&databaseTableDir{byName: byName, ordered: ordered})
+	d.dir.Store(newDatabaseTableDir(ordered))
 	return true
 }
 

@@ -1100,7 +1100,9 @@ func (c *Table) PutColumnarBatch(keys [][]byte, batch *columnbatch.Batch) error 
 	if batch.Rows == 0 {
 		return nil
 	}
-	return c.PutColumnarBatches(keys, []*columnbatch.Batch{batch})
+	var single [1]*columnbatch.Batch
+	single[0] = batch
+	return c.PutColumnarBatches(keys, single[:])
 }
 
 // PutColumnarBatches upserts multiple typed column batches in bulk directly
@@ -1117,7 +1119,13 @@ func (c *Table) PutColumnarBatches(keys [][]byte, batches []*columnbatch.Batch) 
 	if len(batches) == 0 {
 		return columnbatch.ErrInvalidBatch
 	}
-	offsets := make([]int, len(batches)+1)
+	var offsetsStack [17]int
+	var offsets []int
+	if len(batches)+1 <= len(offsetsStack) {
+		offsets = offsetsStack[:len(batches)+1]
+	} else {
+		offsets = make([]int, len(batches)+1)
+	}
 	totalRows := 0
 	var schemaBatch *columnbatch.Batch
 	for bi, batch := range batches {

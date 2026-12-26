@@ -350,7 +350,9 @@ func (c *Table) prepareTopology(batch *WriteBatch, offendingKey []byte, cut *run
 			cut = unionKeys[len(unionKeys)/2]
 			c.primaryBalancedTopologyCuts.Add(1)
 		}
-		cuts = [][]byte{cut}
+		var singleCut [1][]byte
+		singleCut[0] = cut
+		cuts = singleCut[:]
 	}
 	if cut == nil && len(cuts) == 0 {
 		// The planner found no legal subdivision, so one row cannot fit any
@@ -362,10 +364,18 @@ func (c *Table) prepareTopology(batch *WriteBatch, offendingKey []byte, cut *run
 	}
 
 	floors := scratch.floors[:]
+	var fenceArena []byte
 	if cut != nil {
 		floors = cut.floors
 	} else if len(cuts) != 1 {
 		floors = make([][]byte, len(cuts)+1)
+		totalFenceBytes := 0
+		for _, c := range cuts {
+			totalFenceBytes += len(c)
+		}
+		if totalFenceBytes > 0 {
+			fenceArena = make([]byte, 0, totalFenceBytes)
+		}
 	}
 	floors[0] = currentLeaves[sourceIndex].fence
 	for at, cut := range cuts {
@@ -376,8 +386,14 @@ func (c *Table) prepareTopology(batch *WriteBatch, offendingKey []byte, cut *run
 			!bytes.Equal(unionKeys[position], cut) {
 			return storeio.ErrInvalidWrite
 		}
-		floor := scratch.fence[:]
-		if len(cuts) != 1 || len(cut) > len(floor) {
+		var floor []byte
+		if len(cuts) == 1 && len(cut) <= len(scratch.fence) {
+			floor = scratch.fence[:]
+		} else if len(cuts) != 1 {
+			start := len(fenceArena)
+			fenceArena = fenceArena[:start+len(cut)]
+			floor = fenceArena[start : start+len(cut) : start+len(cut)]
+		} else {
 			floor = make([]byte, len(cut))
 		}
 		floor, err = storeio.ShortestPrimaryFence(
