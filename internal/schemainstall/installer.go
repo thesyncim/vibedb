@@ -87,6 +87,18 @@ func (installer *Installer) withOperation(
 	return run()
 }
 
+func (installer *Installer) publishOrSettle(ctx context.Context, expected uint64, next Record) error {
+	err := installer.journal.Publish(ctx, expected, next)
+	if err == nil {
+		return nil
+	}
+	settled, readErr := installer.journal.Read(ctx, next.Request.Operation)
+	if readErr != nil || settled != next {
+		return errors.Join(ErrOutcomeUnknown, err, readErr)
+	}
+	return nil
+}
+
 func (installer *Installer) Prepare(ctx context.Context, request Request, bundle []byte) (Receipt, error) {
 	if !validRequest(request) || uint64(len(bundle)) != request.BundleBytes ||
 		sha256.Sum256(bundle) != request.BundleDigest {
@@ -133,11 +145,8 @@ func (installer *Installer) Prepare(ctx context.Context, request Request, bundle
 		}
 		record := Record{Request: request, Revision: 1, State: StatePrepared,
 			Installation: InstallationDigest(request, artifactDigest)}
-		if err = installer.journal.Publish(ctx, 0, record); err != nil {
-			settled, readErr := installer.journal.Read(ctx, request.Operation)
-			if readErr != nil || settled != record {
-				return errors.Join(ErrOutcomeUnknown, err, readErr)
-			}
+		if err = installer.publishOrSettle(ctx, 0, record); err != nil {
+			return err
 		}
 		receipt = receiptFor(record)
 		return nil
@@ -166,11 +175,8 @@ func (installer *Installer) Authorize(ctx context.Context, authorization Authori
 		next.Revision++
 		next.State = StateAuthorized
 		next.Authorization = authorization
-		if err = installer.journal.Publish(ctx, current.Revision, next); err != nil {
-			settled, readErr := installer.journal.Read(ctx, authorization.Operation)
-			if readErr != nil || settled != next {
-				return errors.Join(ErrOutcomeUnknown, err, readErr)
-			}
+		if err = installer.publishOrSettle(ctx, current.Revision, next); err != nil {
+			return err
 		}
 		result = next
 		return nil
@@ -213,11 +219,8 @@ func (installer *Installer) Activate(ctx context.Context, authorization Authoriz
 		next := current
 		next.Revision++
 		next.State = StateActive
-		if err = installer.journal.Publish(ctx, current.Revision, next); err != nil {
-			settled, readErr := installer.journal.Read(ctx, authorization.Operation)
-			if readErr != nil || settled != next {
-				return errors.Join(ErrOutcomeUnknown, err, readErr)
-			}
+		if err = installer.publishOrSettle(ctx, current.Revision, next); err != nil {
+			return err
 		}
 		result = next
 		return nil
@@ -289,11 +292,8 @@ func (installer *Installer) Drain(ctx context.Context, authorization Authorizati
 		next.Revision++
 		next.State = StateDrained
 		next.DrainProof = proof
-		if err = installer.journal.Publish(ctx, current.Revision, next); err != nil {
-			settled, readErr := installer.journal.Read(ctx, authorization.Operation)
-			if readErr != nil || settled != next {
-				return errors.Join(ErrOutcomeUnknown, err, readErr)
-			}
+		if err = installer.publishOrSettle(ctx, current.Revision, next); err != nil {
+			return err
 		}
 		result = next
 		return nil

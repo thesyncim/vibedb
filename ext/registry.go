@@ -262,30 +262,3 @@ func isLowerASCII(s string) bool {
 	}
 	return true
 }
-
-// lookupNormalizedMap performs a zero-allocation case-insensitive lookup in m
-// whose keys are lowercase ASCII strings.
-func lookupNormalizedMap[V any](m map[string]V, name string) (V, bool) {
-	var zero V
-	if len(m) == 0 || len(name) == 0 {
-		return zero, false
-	}
-	if isLowerASCII(name) {
-		v, ok := m[name]
-		return v, ok
-	}
-	if len(name) <= 64 {
-		var buf [64]byte
-		for i := 0; i < len(name); i++ {
-			c := name[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			buf[i] = c
-		}
-		v, ok := m[string(buf[:len(name)])]
-		return v, ok
-	}
-	v, ok := m[strings.ToLower(name)]
-	return v, ok
-}

@@ -210,6 +210,71 @@ func (s *BuildControlService) writeResponse(ctx context.Context, connection raft
 	return writeAll(connection, body)
 }
 
+func (c *Client) openAuthorizedBuildConn(
+	ctx context.Context, node rafttransport.NodeID, group raftmember.GroupKey, classifyOpen bool,
+) (rafttransport.PeerConnection, func() bool, error) {
+	if classifyOpen {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+	}
+	connection, err := c.opener.OpenShardControl(ctx, node)
+	if err != nil || connection == nil {
+		if connection != nil {
+			_ = connection.Close()
+		}
+		if classifyOpen {
+			if cause := context.Cause(ctx); cause != nil {
+				return nil, nil, errors.Join(cause, err)
+			}
+			if transientControlOpenFailure(err) {
+				return nil, nil, errors.Join(ErrTransientControlOpen, ErrMissing, err)
+			}
+		}
+		return nil, nil, errors.Join(ErrMissing, err)
+	}
+	peer := connection.PeerIdentity()
+	domain := rafttransport.TrustDomain{ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation}
+	if connection.TrafficClass() != rafttransport.TrafficShardControl || peer.Node != node || peer.TrustDomain != domain {
+		_ = connection.Close()
+		return nil, nil, rafttransport.ErrUnauthorized
+	}
+	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	return connection, stop, nil
+}
+
+func (c *Client) sendBuildRequestAndWaitAdmission(
+	ctx context.Context, connection rafttransport.PeerConnection, request BuildRequest,
+) error {
+	deadline := boundedClientDeadline(ctx, c.writeDeadline())
+	if deadline.IsZero() {
+		return ErrInvalid
+	}
+	if err := connection.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	raw, err := AppendBuildRequest(nil, request)
+	if err != nil {
+		return err
+	}
+	// Admission precedes the SQL body. It is not a build receipt and cannot
+	// authorize prepare; it prevents full-duplex deadlock on early rejection.
+	if err = writeAll(connection, raw); err != nil {
+		return err
+	}
+	deadline = boundedClientDeadline(ctx, c.readDeadline())
+	if deadline.IsZero() {
+		return ErrInvalid
+	}
+	if err := connection.SetReadDeadline(deadline); err != nil {
+		return err
+	}
+	if n, err := readBuildResponseHeader(connection, request); err != nil || n != 0 {
+		return errors.Join(ErrInvalid, err)
+	}
+	return nil
+}
+
 // Build materializes an unpublished successor on one authenticated replica.
 // Transport errors retain uncertainty: retry this exact request, never mint
 // a replacement operation or infer that a timed-out build did not run.
@@ -219,55 +284,14 @@ func (c *Client) Build(ctx context.Context, node rafttransport.NodeID, request B
 		uint64(len(sql)) != request.SQLBytes || sha256.Sum256([]byte(sql)) != request.SQLDigest {
 		return target, ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
-		return target, err
-	}
-	connection, err := c.opener.OpenShardControl(ctx, node)
-	if err != nil || connection == nil {
-		if connection != nil {
-			_ = connection.Close()
-		}
-		if cause := context.Cause(ctx); cause != nil {
-			return target, errors.Join(cause, err)
-		}
-		if transientControlOpenFailure(err) {
-			return target, errors.Join(ErrTransientControlOpen, ErrMissing, err)
-		}
-		return target, errors.Join(ErrMissing, err)
-	}
-	defer connection.Close()
-	peer := connection.PeerIdentity()
-	domain := rafttransport.TrustDomain{ClusterID: request.Group.ClusterID, ClusterIncarnation: request.Group.ClusterIncarnation}
-	if connection.TrafficClass() != rafttransport.TrafficShardControl || peer.Node != node || peer.TrustDomain != domain {
-		return target, rafttransport.ErrUnauthorized
-	}
-	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
-	defer stop()
-	deadline := boundedClientDeadline(ctx, c.writeDeadline())
-	if deadline.IsZero() {
-		return target, ErrInvalid
-	}
-	if err := connection.SetWriteDeadline(deadline); err != nil {
-		return target, err
-	}
-	raw, err := AppendBuildRequest(nil, request)
+	connection, stop, err := c.openAuthorizedBuildConn(ctx, node, request.Group, true)
 	if err != nil {
 		return target, err
 	}
-	// Admission precedes the SQL body. It is not a build receipt and cannot
-	// authorize prepare; it prevents full-duplex deadlock on early rejection.
-	if err = writeAll(connection, raw); err != nil {
+	defer connection.Close()
+	defer stop()
+	if err := c.sendBuildRequestAndWaitAdmission(ctx, connection, request); err != nil {
 		return target, err
-	}
-	deadline = boundedClientDeadline(ctx, c.readDeadline())
-	if deadline.IsZero() {
-		return target, ErrInvalid
-	}
-	if err := connection.SetReadDeadline(deadline); err != nil {
-		return target, err
-	}
-	if n, err := readBuildResponseHeader(connection, request); err != nil || n != 0 {
-		return target, errors.Join(ErrInvalid, err)
 	}
 	if err := writeAll(connection, []byte(sql)); err != nil {
 		return target, errors.Join(ErrOutcomeUnknown, err)
@@ -302,49 +326,14 @@ func (c *Client) BuildShadow(ctx context.Context, node rafttransport.NodeID, req
 		sha256.Sum256([]byte(sql)) != request.SQLDigest {
 		return false, ErrInvalid
 	}
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	connection, err := c.opener.OpenShardControl(ctx, node)
-	if err != nil || connection == nil {
-		if connection != nil {
-			_ = connection.Close()
-		}
-		if cause := context.Cause(ctx); cause != nil {
-			return false, errors.Join(cause, err)
-		}
-		if transientControlOpenFailure(err) {
-			return false, errors.Join(ErrTransientControlOpen, ErrMissing, err)
-		}
-		return false, errors.Join(ErrMissing, err)
-	}
-	defer connection.Close()
-	peer := connection.PeerIdentity()
-	domain := rafttransport.TrustDomain{ClusterID: request.Group.ClusterID, ClusterIncarnation: request.Group.ClusterIncarnation}
-	if connection.TrafficClass() != rafttransport.TrafficShardControl || peer.Node != node || peer.TrustDomain != domain {
-		return false, rafttransport.ErrUnauthorized
-	}
-	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
-	defer stop()
-	if deadline := boundedClientDeadline(ctx, c.writeDeadline()); deadline.IsZero() {
-		return false, ErrInvalid
-	} else if err := connection.SetWriteDeadline(deadline); err != nil {
-		return false, err
-	}
-	raw, err := AppendBuildRequest(nil, request)
+	connection, stop, err := c.openAuthorizedBuildConn(ctx, node, request.Group, true)
 	if err != nil {
 		return false, err
 	}
-	if err = writeAll(connection, raw); err != nil {
+	defer connection.Close()
+	defer stop()
+	if err := c.sendBuildRequestAndWaitAdmission(ctx, connection, request); err != nil {
 		return false, err
-	}
-	if deadline := boundedClientDeadline(ctx, c.readDeadline()); deadline.IsZero() {
-		return false, ErrInvalid
-	} else if err := connection.SetReadDeadline(deadline); err != nil {
-		return false, err
-	}
-	if n, err := readBuildResponseHeader(connection, request); err != nil || n != 0 {
-		return false, errors.Join(ErrInvalid, err)
 	}
 	if err := writeAll(connection, []byte(sql)); err != nil {
 		return false, errors.Join(ErrOutcomeUnknown, err)
@@ -376,40 +365,14 @@ func (c *Client) ResumeBuild(ctx context.Context, node rafttransport.NodeID,
 	if c == nil || ctx == nil || node == (rafttransport.NodeID{}) || !validBuildRequest(lookup) {
 		return BuildRequest{}, "", target, false, ErrInvalid
 	}
-	connection, err := c.opener.OpenShardControl(ctx, node)
-	if err != nil || connection == nil {
-		if connection != nil {
-			_ = connection.Close()
-		}
-		return BuildRequest{}, "", target, false, errors.Join(ErrMissing, err)
-	}
-	defer connection.Close()
-	peer := connection.PeerIdentity()
-	domain := rafttransport.TrustDomain{ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation}
-	if connection.TrafficClass() != rafttransport.TrafficShardControl || peer.Node != node || peer.TrustDomain != domain {
-		return BuildRequest{}, "", target, false, rafttransport.ErrUnauthorized
-	}
-	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
-	defer stop()
-	if deadline := boundedClientDeadline(ctx, c.writeDeadline()); deadline.IsZero() {
-		return BuildRequest{}, "", target, false, ErrInvalid
-	} else if err = connection.SetWriteDeadline(deadline); err != nil {
-		return BuildRequest{}, "", target, false, err
-	}
-	raw, err := AppendBuildRequest(nil, lookup)
-	if err == nil {
-		err = writeAll(connection, raw)
-	}
+	connection, stop, err := c.openAuthorizedBuildConn(ctx, node, group, false)
 	if err != nil {
 		return BuildRequest{}, "", target, false, err
 	}
-	if deadline := boundedClientDeadline(ctx, c.readDeadline()); deadline.IsZero() {
-		return BuildRequest{}, "", target, false, ErrInvalid
-	} else if err = connection.SetReadDeadline(deadline); err != nil {
+	defer connection.Close()
+	defer stop()
+	if err := c.sendBuildRequestAndWaitAdmission(ctx, connection, lookup); err != nil {
 		return BuildRequest{}, "", target, false, err
-	}
-	if n, admissionErr := readBuildResponseHeader(connection, lookup); admissionErr != nil || n != 0 {
-		return BuildRequest{}, "", target, false, errors.Join(admissionErr, ErrInvalid)
 	}
 	return readBuildResumeResponse(connection, lookup)
 }

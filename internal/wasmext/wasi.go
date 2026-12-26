@@ -120,60 +120,34 @@ func (w *wasiRegistry) register(ctx context.Context, rt wazero.Runtime) error {
 		stack[0] = wasiESUCCESS
 	})
 
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(api.GoModuleFunc(w.fdWrite), []api.ValueType{i32, i32, i32, i32}, []api.ValueType{i32}).
-		Export("fd_write")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(api.GoModuleFunc(w.fdRead), []api.ValueType{i32, i32, i32, i32}, []api.ValueType{i32}).
-		Export("fd_read")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(api.GoModuleFunc(w.fdSeek), []api.ValueType{i32, i64, i32, i32}, []api.ValueType{i32}).
-		Export("fd_seek")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(api.GoModuleFunc(w.fdFdstatGet), []api.ValueType{i32, i32}, []api.ValueType{i32}).
-		Export("fd_fdstat_get")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(enosys, []api.ValueType{i32, i32}, []api.ValueType{i32}).
-		Export("fd_fdstat_set_flags")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(ebadf, []api.ValueType{i32}, []api.ValueType{i32}).
-		Export("fd_close")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(ebadf, []api.ValueType{i32, i32}, []api.ValueType{i32}).
-		Export("fd_prestat_get")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(ebadf, []api.ValueType{i32, i32, i32}, []api.ValueType{i32}).
-		Export("fd_prestat_dir_name")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(api.GoModuleFunc(w.procExit), []api.ValueType{i32}, nil).
-		Export("proc_exit")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(api.GoModuleFunc(w.clockTimeGet), []api.ValueType{i32, i64, i32}, []api.ValueType{i32}).
-		Export("clock_time_get")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(api.GoModuleFunc(w.clockResGet), []api.ValueType{i32, i32}, []api.ValueType{i32}).
-		Export("clock_res_get")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(api.GoModuleFunc(w.randomGet), []api.ValueType{i32, i32}, []api.ValueType{i32}).
-		Export("random_get")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(zeroTwoU32, []api.ValueType{i32, i32}, []api.ValueType{i32}).
-		Export("environ_sizes_get")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(noopSuccess, []api.ValueType{i32, i32}, []api.ValueType{i32}).
-		Export("environ_get")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(zeroTwoU32, []api.ValueType{i32, i32}, []api.ValueType{i32}).
-		Export("args_sizes_get")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(noopSuccess, []api.ValueType{i32, i32}, []api.ValueType{i32}).
-		Export("args_get")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(enosys, []api.ValueType{i32, i32, i32, i32}, []api.ValueType{i32}).
-		Export("poll_oneoff")
-	b.NewFunctionBuilder().
-		WithGoModuleFunction(noopSuccess, nil, []api.ValueType{i32}).
-		Export("sched_yield")
+	exports := [...]struct {
+		name    string
+		fn      api.GoModuleFunc
+		params  []api.ValueType
+		results []api.ValueType
+	}{
+		{"fd_write", w.fdWrite, []api.ValueType{i32, i32, i32, i32}, []api.ValueType{i32}},
+		{"fd_read", w.fdRead, []api.ValueType{i32, i32, i32, i32}, []api.ValueType{i32}},
+		{"fd_seek", w.fdSeek, []api.ValueType{i32, i64, i32, i32}, []api.ValueType{i32}},
+		{"fd_fdstat_get", w.fdFdstatGet, []api.ValueType{i32, i32}, []api.ValueType{i32}},
+		{"fd_fdstat_set_flags", enosys, []api.ValueType{i32, i32}, []api.ValueType{i32}},
+		{"fd_close", ebadf, []api.ValueType{i32}, []api.ValueType{i32}},
+		{"fd_prestat_get", ebadf, []api.ValueType{i32, i32}, []api.ValueType{i32}},
+		{"fd_prestat_dir_name", ebadf, []api.ValueType{i32, i32, i32}, []api.ValueType{i32}},
+		{"proc_exit", w.procExit, []api.ValueType{i32}, nil},
+		{"clock_time_get", w.clockTimeGet, []api.ValueType{i32, i64, i32}, []api.ValueType{i32}},
+		{"clock_res_get", w.clockResGet, []api.ValueType{i32, i32}, []api.ValueType{i32}},
+		{"random_get", w.randomGet, []api.ValueType{i32, i32}, []api.ValueType{i32}},
+		{"environ_sizes_get", zeroTwoU32, []api.ValueType{i32, i32}, []api.ValueType{i32}},
+		{"environ_get", noopSuccess, []api.ValueType{i32, i32}, []api.ValueType{i32}},
+		{"args_sizes_get", zeroTwoU32, []api.ValueType{i32, i32}, []api.ValueType{i32}},
+		{"args_get", noopSuccess, []api.ValueType{i32, i32}, []api.ValueType{i32}},
+		{"poll_oneoff", enosys, []api.ValueType{i32, i32, i32, i32}, []api.ValueType{i32}},
+		{"sched_yield", noopSuccess, nil, []api.ValueType{i32}},
+	}
+	for _, e := range exports {
+		b.NewFunctionBuilder().WithGoModuleFunction(e.fn, e.params, e.results).Export(e.name)
+	}
 
 	_, err := b.Instantiate(ctx)
 	return err
@@ -361,23 +335,22 @@ func (w *wasiRegistry) randomGet(_ context.Context, mod api.Module, stack []uint
 	stack[0] = wasiESUCCESS
 }
 
+func nextSplitMix64(state *uint64) uint64 {
+	*state += 0x9e3779b97f4a7c15
+	z := *state
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
 func fillSplitMix64(state *uint64, dst []byte) {
 	i := 0
 	for i+8 <= len(dst) {
-		*state += 0x9e3779b97f4a7c15
-		z := *state
-		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
-		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
-		z = z ^ (z >> 31)
-		binary.LittleEndian.PutUint64(dst[i:i+8], z)
+		binary.LittleEndian.PutUint64(dst[i:i+8], nextSplitMix64(state))
 		i += 8
 	}
 	if i < len(dst) {
-		*state += 0x9e3779b97f4a7c15
-		z := *state
-		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
-		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
-		z = z ^ (z >> 31)
+		z := nextSplitMix64(state)
 		for i < len(dst) {
 			dst[i] = byte(z)
 			z >>= 8

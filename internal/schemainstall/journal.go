@@ -36,26 +36,8 @@ func OpenFileJournal(path string, maxRecords int) (*FileJournal, error) {
 	if path == "" || maxRecords <= 0 || maxRecords > AbsoluteMaxRecords {
 		return nil, ErrBound
 	}
-	path = filepath.Clean(path)
-	if err := os.MkdirAll(path, 0o700); err != nil {
-		return nil, err
-	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.Join(ErrInvalid, err)
-	}
-	root, err := os.OpenRoot(path)
+	root, lock, err := openLockedRoot(path, "journal.lock")
 	if err != nil {
-		return nil, err
-	}
-	lock, err := openRegular(root, "journal.lock", os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		_ = root.Close()
-		return nil, err
-	}
-	if err = storeio.LockWriter(lock); err != nil {
-		_ = lock.Close()
-		_ = root.Close()
 		return nil, err
 	}
 	journal := &FileJournal{root: root, lock: lock, maxRecords: maxRecords,
@@ -113,35 +95,9 @@ func (journal *FileJournal) Publish(ctx context.Context, expected uint64, next R
 	if err != nil {
 		return err
 	}
-	name := recordName(next.Request.Operation)
-	temporary := "." + name + ".tmp"
-	file, err := openRegular(journal.root, temporary, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
+	if err = writeAtomicFile(journal.root, recordName(next.Request.Operation), raw); err != nil {
 		return err
 	}
-	landed := false
-	defer func() {
-		_ = file.Close()
-		if !landed {
-			_ = journal.root.Remove(temporary)
-		}
-	}()
-	if err = writeAll(file, raw); err == nil {
-		err = file.Sync()
-	}
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = journal.root.Rename(temporary, name)
-	}
-	if err == nil {
-		err = syncRoot(journal.root)
-	}
-	if err != nil {
-		return err
-	}
-	landed = true
 	journal.records[next.Request.Operation] = next
 	return nil
 }
@@ -178,17 +134,15 @@ func (journal *FileJournal) recover() error {
 			continue
 		}
 		if len(name) > 1 && name[0] == '.' {
-			operation, ok := openTemporaryName(name)
-			if !ok || entry.Type()&os.ModeSymlink != 0 {
+			if _, ok := parseTemporaryName("s-", name); !ok || entry.Type()&os.ModeSymlink != 0 {
 				return ErrInvalid
 			}
-			_ = operation
 			if err = journal.root.Remove(name); err != nil {
 				return err
 			}
 			continue
 		}
-		operation, ok := openRecordName(name)
+		operation, ok := parsePrefixedHexName("s-", name)
 		if !ok || entry.Type()&os.ModeSymlink != 0 || entry.IsDir() {
 			return ErrInvalid
 		}
@@ -235,32 +189,95 @@ func (journal *FileJournal) Close() error {
 		return nil
 	}
 	journal.closed = true
-	err := storeio.UnlockWriter(journal.lock)
-	err = errors.Join(err, journal.lock.Close(), journal.root.Close())
-	return err
+	return closeLockedRoot(journal.lock, journal.root)
 }
 
 func recordName(operation [32]byte) string {
+	return prefixedHexName("s-", operation)
+}
+
+func prefixedHexName(prefix string, operation [32]byte) string {
 	var encoded [64]byte
 	hex.Encode(encoded[:], operation[:])
-	return "s-" + string(encoded[:])
+	return prefix + string(encoded[:])
 }
 
-func openRecordName(name string) ([32]byte, bool) {
+func parsePrefixedHexName(prefix, name string) ([32]byte, bool) {
 	var operation [32]byte
-	if len(name) != 66 || name[:2] != "s-" {
+	if len(name) != len(prefix)+64 || name[:len(prefix)] != prefix {
 		return operation, false
 	}
-	n, err := hex.Decode(operation[:], []byte(name[2:]))
-	return operation, err == nil && n == len(operation) && operation != ([32]byte{}) && recordName(operation) == name
+	n, err := hex.Decode(operation[:], []byte(name[len(prefix):]))
+	return operation, err == nil && n == len(operation) && operation != ([32]byte{}) && prefixedHexName(prefix, operation) == name
 }
 
-func openTemporaryName(name string) ([32]byte, bool) {
-	var operation [32]byte
-	if len(name) != 72 || name[0] != '.' || name[len(name)-4:] != ".tmp" {
-		return operation, false
+func parseTemporaryName(prefix, name string) ([32]byte, bool) {
+	if len(name) != len(prefix)+69 || name[0] != '.' || name[len(name)-4:] != ".tmp" {
+		return [32]byte{}, false
 	}
-	return openRecordName(name[1 : len(name)-4])
+	return parsePrefixedHexName(prefix, name[1:len(name)-4])
+}
+
+func openLockedRoot(path, lockName string) (*os.Root, *os.File, error) {
+	path = filepath.Clean(path)
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return nil, nil, err
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, errors.Join(ErrInvalid, err)
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	lock, err := openRegular(root, lockName, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		_ = root.Close()
+		return nil, nil, err
+	}
+	if err = storeio.LockWriter(lock); err != nil {
+		_ = lock.Close()
+		_ = root.Close()
+		return nil, nil, err
+	}
+	return root, lock, nil
+}
+
+func closeLockedRoot(lock *os.File, root *os.Root) error {
+	return errors.Join(storeio.UnlockWriter(lock), lock.Close(), root.Close())
+}
+
+func writeAtomicFile(root *os.Root, name string, data []byte) error {
+	temporary := "." + name + ".tmp"
+	file, err := openRegular(root, temporary, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	landed := false
+	defer func() {
+		_ = file.Close()
+		if !landed {
+			_ = root.Remove(temporary)
+		}
+	}()
+	if err = writeAll(file, data); err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = root.Rename(temporary, name)
+	}
+	if err == nil {
+		err = syncRoot(root)
+	}
+	if err != nil {
+		return err
+	}
+	landed = true
+	return nil
 }
 
 func openRegular(root *os.Root, name string, flags int, mode os.FileMode) (*os.File, error) {
