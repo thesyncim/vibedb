@@ -23,6 +23,17 @@ func AppendFloat8(dst []byte, v float64) []byte {
 	}
 }
 
+// AppendFloat4 appends float4out's spelling of v, positional for exponents
+// from -4 to 5.
+func AppendFloat4(dst []byte, v float32) []byte {
+	if abs := math.Abs(float64(v)); abs >= 1e6 && abs <= math.MaxFloat32 || abs < 1e-4 && abs != 0 {
+		return strconv.AppendFloat(dst, float64(v), 'e', -1, 32)
+	} else if abs <= math.MaxFloat32 {
+		return strconv.AppendFloat(dst, float64(v), 'f', -1, 32)
+	}
+	return AppendFloat8(dst, float64(v))
+}
+
 // IsPlainFloat8 reports whether the JSON number src is certainly spelled as
 // AppendFloat8 spells it: at most 15 digits, no exponent, no trailing zero
 // after the point, and not a small fraction.
