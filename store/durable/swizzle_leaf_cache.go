@@ -211,9 +211,17 @@ func NewSwizzleLeafCache[T any](capacity int, maxBytes uint64, onEvict func(page
 	// Note: dir.Install/dir.Evict are called while c.mu is held, so mutating
 	// pageIndex here never acquires c.mu recursively or inverts lock ordering.
 	c.dir = storeio.NewSwizzleDir[T](capacity, maxBytes, func(pageID uint64, node *T) {
-		c.seq.Add(1)
-		c.pageIndex.Load().delete(pageID)
-		c.seq.Add(1)
+		tbl := c.pageIndex.Load()
+		if cur, ok := tbl.get(pageID); ok {
+			// A pinned entry replaced by a newer Install may be evicted later by
+			// clock cooling. Skip deleting pageIndex if it now points to a
+			// different live node so the replacement stays discoverable.
+			if p, live := c.dir.Lookup(cur); !live || p == node {
+				c.seq.Add(1)
+				tbl.delete(pageID)
+				c.seq.Add(1)
+			}
+		}
 		if c.onEvict != nil {
 			c.onEvict(pageID, node)
 		}

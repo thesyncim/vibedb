@@ -2,6 +2,7 @@ package durable
 
 import (
 	"bytes"
+	"math"
 	"math/bits"
 	"sync"
 	"sync/atomic"
@@ -1074,7 +1075,7 @@ func (o *primaryUnifiedOverlay) probeDirectSlot(
 	folds uint64,
 	ok bool,
 ) {
-	if len(o.directSlots) == 0 {
+	if len(o.directSlots) == 0 || len(key) == 0 || len(key) > math.MaxUint16 {
 		return nil, primaryUnifiedOverlayMissing, 0, false, 0, 0, 0, 0, 0, false
 	}
 	ds := &o.directSlots[hash&primaryUnifiedOverlayDirectMask]
@@ -1140,7 +1141,7 @@ func (o *primaryUnifiedOverlay) lookupChainWithMetaHead(
 	folds uint64,
 	stampable bool,
 ) {
-	if o == nil || head == 0 || !o.directoryReady.Load() {
+	if o == nil || head == 0 || !o.directoryReady.Load() || len(key) == 0 || len(key) > math.MaxUint16 {
 		return nil, primaryUnifiedOverlayMissing, 0, 0, 0, 0, 0, false
 	}
 	foldsBefore := o.folds.Load()
@@ -1268,6 +1269,7 @@ func (o *primaryUnifiedOverlay) lookupScalarDeltaFastWithHead(
 	knownKeyOff uint32,
 ) (whereVal PointFieldValue, found, ok bool) {
 	if o == nil || head == 0 || len(o.scalarSlots) == 0 ||
+		len(key) == 0 || len(key) > math.MaxUint16 ||
 		len(projKeys) > primaryUnifiedOverlayScalarMaxProj || len(projKeys) > len(dst) {
 		return PointFieldValue{}, false, false
 	}
@@ -1431,6 +1433,7 @@ func (o *primaryUnifiedOverlay) tryStampScalarDelta(
 	rawSpans [4]uint64,
 ) {
 	if o == nil || head == 0 || recGen == 0 || len(o.scalarSlots) == 0 ||
+		len(key) == 0 || len(key) > math.MaxUint16 ||
 		len(projKeys) > primaryUnifiedOverlayScalarMaxProj || len(projKeys) > len(vals) {
 		return
 	}

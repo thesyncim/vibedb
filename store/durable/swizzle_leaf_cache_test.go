@@ -230,6 +230,34 @@ func TestSwizzleLeafCacheCoolingEvictionRaceAndZeroAllocs(t *testing.T) {
 	wg.Wait()
 }
 
+func TestSwizzleLeafCachePinnedReplaceEvictionKeepsLiveIndex(t *testing.T) {
+	type leafBlock struct{ version int }
+	cache := NewSwizzleLeafCache[leafBlock](4, 400, nil)
+	oldNode := &leafBlock{version: 10}
+	newNode := &leafBlock{version: 20}
+	oldH, err := cache.Install(42, oldNode, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cache.PinHandle(oldH); !ok {
+		t.Fatal("PinHandle(oldH) failed")
+	}
+	// Replace page 42 while oldNode is pinned; oldNode remains resident in dir.
+	newH, err := cache.Install(42, newNode, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.UnpinHandle(oldH)
+	if _, ok := cache.EvictHandle(oldH); !ok {
+		t.Fatal("EvictHandle(oldH) should evict the unpinned replaced handle")
+	}
+	got, gotH, ok := cache.LookupByPageID(42)
+	if !ok || gotH != newH || got != newNode {
+		t.Fatalf("LookupByPageID(42) after evicting replaced handle = (%v, %+v, %v), want (%p, %+v, true)",
+			got, gotH, ok, newNode, newH)
+	}
+}
+
 func BenchmarkVRS1LookupAndSwizzleCache(b *testing.B) {
 	for _, n := range []int{10_000, 262_144} {
 		pks := make([]int64, n)

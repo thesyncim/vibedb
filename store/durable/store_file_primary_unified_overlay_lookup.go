@@ -3,6 +3,7 @@ package durable
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"math/bits"
 	"slices"
 
@@ -19,7 +20,8 @@ func (o *primaryUnifiedOverlay) lookup(
 func (o *primaryUnifiedOverlay) lookupWithWide(
 	bucket storeio.BucketID, hash uint64, key []byte, generation uint64,
 ) ([]byte, primaryUnifiedOverlayDisposition, uint8, bool) {
-	if o == nil || o.count.Load() == 0 || !o.directoryReady.Load() {
+	if o == nil || o.count.Load() == 0 || !o.directoryReady.Load() ||
+		len(key) == 0 || len(key) > math.MaxUint16 {
 		return nil, primaryUnifiedOverlayMissing, 0, false
 	}
 	// Writer-stamped direct slot is authoritative without touching the 2 MiB
@@ -109,7 +111,8 @@ func (o *primaryUnifiedOverlay) lookupPending(
 func (o *primaryUnifiedOverlay) lookupPendingWithWide(
 	bucket storeio.BucketID, hash uint64, key []byte,
 ) ([]byte, primaryUnifiedOverlayDisposition, uint8, bool) {
-	if o == nil || o.count.Load() == 0 || !o.directoryReady.Load() {
+	if o == nil || o.count.Load() == 0 || !o.directoryReady.Load() ||
+		len(key) == 0 || len(key) > math.MaxUint16 {
 		return nil, primaryUnifiedOverlayMissing, 0, false
 	}
 	if val, disp, slot, wide, _, _, _, _, _, hit := o.probeDirectSlot(
@@ -178,7 +181,7 @@ func (o *primaryUnifiedOverlay) lookupPendingWithWide(
 func (o *primaryUnifiedOverlay) pendingKeyReservationWide(
 	bucket storeio.BucketID, hash uint64, key []byte,
 ) (bool, error) {
-	if o == nil || o.count.Load() == 0 {
+	if o == nil || o.count.Load() == 0 || len(key) == 0 || len(key) > math.MaxUint16 {
 		return false, nil
 	}
 	head := o.heads[hash&(primaryUnifiedOverlayTable-1)].Load()
@@ -225,7 +228,7 @@ func (o *primaryUnifiedOverlay) sameSizeReusableRecord(
 	stableSlot uint8,
 	journalDurableGeneration uint64,
 ) (*primaryUnifiedOverlayRecord, bool) {
-	if o == nil || len(key) == 0 || valueLen <= 0 ||
+	if o == nil || len(key) == 0 || len(key) > math.MaxUint16 || valueLen <= 0 ||
 		journalDurableGeneration == 0 ||
 		o.count.Load() >= uint32(len(o.records)) {
 		return nil, false
