@@ -1240,3 +1240,50 @@ func TestPostgreSQLDirectUnknownStaysWithItsStatement(t *testing.T) {
 		}
 	}
 }
+
+// Every attempt of a write sends its parameters, and none stay with the slot.
+func TestPostgreSQLDirectRetriesKeepParameters(t *testing.T) {
+	for name, refusal := range map[string]error{
+		"refused": errors.Join(gateway.ErrDurableSQLNotAdmitted, raftservice.ErrServingFence),
+		"aborted": &gateway.DurableSQLAbortError{ResultCode: replicatedstate.ResultTransactionConflict},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &directPoolService{}
+			p := testDirectPool(t, s)
+			check := func(q []gateway.Query) {
+				t.Helper()
+				if params := q[0].Params; len(params) != 2 || !params[0].Valid() || string(params[0].Bytes) != "a" ||
+					!params[1].Valid() || string(params[1].Bytes) != "7" {
+					t.Fatalf("parameters are %v", params)
+				}
+			}
+			s.prepare = func(ctx context.Context, id durableExecBatchIdentity, q []gateway.Query) (*gateway.DurableSQLDirectPlan, error) {
+				check(q)
+				return (&directPoolService{}).PrepareDirectBatch(ctx, serviceauthz.Authority{}, id, q)
+			}
+			calls := 0
+			s.execute = func(_ context.Context, _ durableExecBatchIdentity, q []gateway.Query, _ *gateway.DurableSQLDirectPlan) (durableExecBatchExecuteResult, error) {
+				check(q)
+				if calls++; calls < 3 {
+					return durableExecBatchExecuteResult{}, refusal
+				}
+				return durableExecBatchExecuteResult{Direct: true, Result: &gateway.Result{RowsAffected: 1}}, nil
+			}
+			if _, _, err := p.Write(t.Context(), gateway.Query{
+				SQL:    "UPDATE docs SET n = ? WHERE id = ?",
+				Params: []shardservice.Param{shardservice.StringParam("a"), shardservice.NumberParam("7")},
+			}); err != nil || calls != 3 {
+				t.Fatalf("calls=%d err=%v", calls, err)
+			}
+			for range cap(p.slots) {
+				slot := <-p.slots
+				for _, param := range slot.paramScratch {
+					if param.Kind != shardservice.ParamInvalid || param.Bytes != nil {
+						t.Fatalf("the slot kept %v", param)
+					}
+				}
+				defer func() { p.slots <- slot }()
+			}
+		})
+	}
+}

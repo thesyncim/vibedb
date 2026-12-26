@@ -465,6 +465,7 @@ func (p *postgresDirectPool) park(slot *postgresDirectSlot) {
 		defer p.settling.Done()
 		p.settle(slot)
 		slot.queries[0] = gateway.Query{}
+		slot.clearParamScratch()
 		p.slots <- slot
 	}()
 }
@@ -515,10 +516,11 @@ func (s *postgresDirectSlot) clearParamScratch() {
 	}
 }
 
+// clearPending ends an attempt. The statement keeps its parameters, which the
+// next attempt sends again.
 func (s *postgresDirectSlot) clearPending() {
 	s.pending = nil
 	s.pendingBuf = postgresDirectPending{}
-	s.clearParamScratch()
 }
 
 // Preparation is read-only. Admission backpressure or a changing leader can
