@@ -28,6 +28,7 @@ func (r *rangeRegistry) hasIndexName(_ string) bool                { return fals
 func (r *rangeRegistry) hasTableEntries(_ string) bool             { return false }
 func (r *rangeRegistry) hasExcludes(_ string) bool                 { return false }
 func (r *rangeRegistry) tableEntries(_ string) []*rangeIndexEntry  { return nil }
+func (r *rangeRegistry) tableHasDirtyColumn(_, _ string) bool      { return false }
 func (r *rangeRegistry) tableExcludes(_ string) []*rangeIndexEntry { return nil }
 func (r *rangeRegistry) lookupGiST(_, _ string) *rangeIndexEntry   { return nil }
 func (r *rangeRegistry) snapshotMetas() []rangeIndexMeta           { return nil }

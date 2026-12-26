@@ -70,3 +70,62 @@ func TestCompositePrimaryKeyAndConflictTarget(t *testing.T) {
 		t.Fatal("expected duplicate composite PK error after reopen, got nil")
 	}
 }
+
+func TestCompositePKUpdateDeleteWithSecondaryAndPGFTSIndexes(t *testing.T) {
+	db, err := sql.Open("vibedb", filepath.Join(t.TempDir(), "cpk_idx.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	ddls := []string{
+		`CREATE TABLE events (
+			tenant_id integer NOT NULL,
+			event_id text NOT NULL,
+			entity_id text NOT NULL,
+			body text NOT NULL,
+			body_tsv tsvector NOT NULL,
+			reply_count integer NOT NULL DEFAULT 0,
+			updated_at bigint NOT NULL,
+			PRIMARY KEY (tenant_id, event_id)
+		)`,
+		`CREATE INDEX idx_ev_entity ON events (tenant_id, entity_id, updated_at)`,
+		`CREATE INDEX idx_ev_body_tsv ON events USING gin (body_tsv)`,
+		`INSERT INTO events VALUES
+			(1, 'e1', 'ent-1', 'hello world', to_tsvector('simple', 'hello world'), 1, 100),
+			(1, 'e2', 'ent-1', 'other text', to_tsvector('simple', 'other text'), 2, 200)`,
+	}
+	for _, q := range ddls {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("exec %q: %v", q, err)
+		}
+	}
+
+	// Composite-PK UPDATE with arithmetic expression + to_tsvector must update
+	// both primary storage and PGFTS / secondary B-tree indexes.
+	if _, err := db.Exec(`UPDATE events SET body = 'updated alpha', body_tsv = to_tsvector('simple', 'updated alpha'), reply_count = reply_count + 5, updated_at = 300 WHERE tenant_id = 1 AND event_id = 'e1'`); err != nil {
+		t.Fatalf("update e1: %v", err)
+	}
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM events WHERE tenant_id = 1 AND body_tsv @@ to_tsquery('simple', 'alpha')`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("fts alpha count = %d, err = %v (want 1)", count, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM events WHERE tenant_id = 1 AND body_tsv @@ to_tsquery('simple', 'hello')`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("fts hello count = %d, err = %v (want 0)", count, err)
+	}
+	var rc int
+	if err := db.QueryRow(`SELECT reply_count FROM events WHERE tenant_id = 1 AND event_id = 'e1'`).Scan(&rc); err != nil || rc != 6 {
+		t.Fatalf("reply_count = %d, err = %v (want 6)", rc, err)
+	}
+
+	// Composite-PK DELETE must remove row from primary storage and PGFTS index.
+	if _, err := db.Exec(`DELETE FROM events WHERE tenant_id = 1 AND event_id = 'e1'`); err != nil {
+		t.Fatalf("delete e1: %v", err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM events WHERE tenant_id = 1 AND body_tsv @@ to_tsquery('simple', 'alpha')`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("post-delete fts alpha count = %d, err = %v (want 0)", count, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM events WHERE tenant_id = 1 AND entity_id = 'ent-1'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("post-delete entity count = %d, err = %v (want 1)", count, err)
+	}
+}

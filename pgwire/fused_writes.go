@@ -544,9 +544,9 @@ func (s *session) execShapedWrite(stmt *prepared, text string, destroyUnnamed bo
 			}
 		}
 	}
-	// Shaped UPDATE/DELETE fallback for string parameters, composite PKs,
-	// >2 parameters, DELETE, or statements the direct batch path declined.
-	if kind != sqlast.KindUpdate && kind != sqlast.KindDelete {
+	// Shaped INSERT/UPDATE/DELETE fallback for string parameters, composite PKs,
+	// >2 parameters, DELETE, expressions, or statements the direct batch path declined.
+	if kind != sqlast.KindInsert && kind != sqlast.KindUpdate && kind != sqlast.KindDelete {
 		return false, nil
 	}
 	if s.takeCancel() {

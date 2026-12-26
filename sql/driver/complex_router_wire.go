@@ -4,7 +4,10 @@ import (
 	"context"
 	sqldriver "database/sql/driver"
 	"io"
+	"math"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -75,18 +78,374 @@ type complexRouterPlan struct {
 	notHasJSONKeys  []string
 	containsJSON    []complexKV
 
-	scopeVal     string
-	memberVals   []string
-	memberKeys   [][]byte // precomputed scopeVal+"\x00"+memberVal
-	parentTerm   string
-	parentTSVKey []byte // precomputed scopeVal+"\x00"+parentTerm
-	acctTerm     string
-	acctTSVKey   []byte // precomputed scopeVal+"\x00"+acctTerm
-	limit        int
-	offset       int
-	outHeaders   []string
-	hasTieBreak  bool
-	sj           *semiJoinFTSPlan
+	scopeVal           string
+	scopeParamIdx      int
+	memberVals         []string
+	memberParamIdxs    []int
+	memberKeys         [][]byte // precomputed scopeVal+"\x00"+memberVal
+	parentTerm         string
+	parentCfgParamIdx  int
+	parentTermParamIdx int
+	parentTSVKey       []byte // precomputed scopeVal+"\x00"+parentTerm
+	acctTerm           string
+	acctCfgParamIdx    int
+	acctTermParamIdx   int
+	acctTSVKey         []byte // precomputed scopeVal+"\x00"+acctTerm
+	limit              int
+	limitParamIdx      int
+	offset             int
+	offsetParamIdx     int
+	latLimitParamIdx   int
+	hasParams          bool
+	outHeaders         []string
+	hasTieBreak        bool
+	sj                 *semiJoinFTSPlan
+}
+
+var ineligibleComplexRouterPlan = complexRouterPlan{eligible: false}
+
+func newComplexRouterPlan() complexRouterPlan {
+	return complexRouterPlan{
+		scopeParamIdx:      -1,
+		parentCfgParamIdx:  -1,
+		parentTermParamIdx: -1,
+		acctCfgParamIdx:    -1,
+		acctTermParamIdx:   -1,
+		limitParamIdx:      -1,
+		offsetParamIdx:     -1,
+		latLimitParamIdx:   -1,
+	}
+}
+
+type resolvedComplexArgs struct {
+	scopeBuf   [64]byte
+	scope      []byte
+	memberKeys [8][]byte
+	memberBufs [8][128]byte
+	nMembers   int
+	parentKey  []byte
+	parentBuf  [128]byte
+	acctKey    []byte
+	acctBuf    [128]byte
+	limit      int
+	offset     int
+}
+
+func appendComplexKeyPartArg(dst []byte, v any) ([]byte, bool) {
+	switch x := v.(type) {
+	case int:
+		return strconv.AppendInt(dst, int64(x), 10), true
+	case *int:
+		if x == nil {
+			return dst, false
+		}
+		return strconv.AppendInt(dst, int64(*x), 10), true
+	case int8:
+		return strconv.AppendInt(dst, int64(x), 10), true
+	case int16:
+		return strconv.AppendInt(dst, int64(x), 10), true
+	case int32:
+		return strconv.AppendInt(dst, int64(x), 10), true
+	case *int32:
+		if x == nil {
+			return dst, false
+		}
+		return strconv.AppendInt(dst, int64(*x), 10), true
+	case int64:
+		return strconv.AppendInt(dst, x, 10), true
+	case *int64:
+		if x == nil {
+			return dst, false
+		}
+		return strconv.AppendInt(dst, *x, 10), true
+	case uint:
+		return strconv.AppendUint(dst, uint64(x), 10), true
+	case uint8:
+		return strconv.AppendUint(dst, uint64(x), 10), true
+	case uint16:
+		return strconv.AppendUint(dst, uint64(x), 10), true
+	case uint32:
+		return strconv.AppendUint(dst, uint64(x), 10), true
+	case uint64:
+		return strconv.AppendUint(dst, x, 10), true
+	case string:
+		if len(x) > cap(dst)-len(dst) {
+			return dst, false
+		}
+		return append(dst, x...), true
+	case *string:
+		if x == nil || len(*x) > cap(dst)-len(dst) {
+			return dst, false
+		}
+		return append(dst, (*x)...), true
+	case []byte:
+		if len(x) > cap(dst)-len(dst) {
+			return dst, false
+		}
+		return append(dst, x...), true
+	case *[]byte:
+		if x == nil || len(*x) > cap(dst)-len(dst) {
+			return dst, false
+		}
+		return append(dst, (*x)...), true
+	default:
+		return dst, false
+	}
+}
+
+func asComplexNonNegInt(v any) (int, bool) {
+	switch x := v.(type) {
+	case int:
+		return x, x >= 0
+	case *int:
+		if x == nil {
+			return 0, false
+		}
+		return *x, *x >= 0
+	case int8:
+		return int(x), x >= 0
+	case int16:
+		return int(x), x >= 0
+	case int32:
+		return int(x), x >= 0
+	case *int32:
+		if x == nil {
+			return 0, false
+		}
+		return int(*x), *x >= 0
+	case int64:
+		return int(x), x >= 0 && x <= math.MaxInt
+	case *int64:
+		if x == nil {
+			return 0, false
+		}
+		return int(*x), *x >= 0 && *x <= math.MaxInt
+	case uint:
+		return int(x), uint64(x) <= math.MaxInt
+	case uint8:
+		return int(x), true
+	case uint16:
+		return int(x), true
+	case uint32:
+		return int(x), uint64(x) <= math.MaxInt
+	case uint64:
+		return int(x), x <= math.MaxInt
+	default:
+		return 0, false
+	}
+}
+
+func asComplexSimpleConfig(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return strings.EqualFold(x, "simple")
+	case *string:
+		return x != nil && strings.EqualFold(*x, "simple")
+	case []byte:
+		return strings.EqualFold(byteview.String(x), "simple")
+	case *[]byte:
+		return x != nil && strings.EqualFold(byteview.String(*x), "simple")
+	default:
+		return false
+	}
+}
+
+func appendComplexTSQueryTerm(dst []byte, v any) ([]byte, bool) {
+	var raw string
+	switch x := v.(type) {
+	case string:
+		raw = x
+	case *string:
+		if x == nil {
+			return dst, false
+		}
+		raw = *x
+	case []byte:
+		raw = byteview.String(x)
+	case *[]byte:
+		if x == nil {
+			return dst, false
+		}
+		raw = byteview.String(*x)
+	default:
+		return dst, false
+	}
+	start, end := 0, len(raw)
+	for start < end && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\n' || raw[start] == '\r') {
+		start++
+	}
+	for end > start && (raw[end-1] == ' ' || raw[end-1] == '\t' || raw[end-1] == '\n' || raw[end-1] == '\r') {
+		end--
+	}
+	if start >= end || end-start > cap(dst)-len(dst) {
+		return dst, false
+	}
+	for i := start; i < end; i++ {
+		c := raw[i]
+		if c >= 0x80 {
+			return dst, false
+		}
+		switch c {
+		case '&', '|', '!', '<', '>', '(', ')', '*', ':', '\'', ' ':
+			return dst, false
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst = append(dst, c)
+	}
+	return dst, true
+}
+
+func bindComplexPairKey(dst []byte, scope, part []byte) ([]byte, bool) {
+	if len(scope)+1+len(part) > cap(dst) {
+		return nil, false
+	}
+	out := append(dst[:0], scope...)
+	out = append(out, 0)
+	out = append(out, part...)
+	return out, true
+}
+
+func resolveComplexRouterArgs(plan *complexRouterPlan, args []any, ra *resolvedComplexArgs) bool {
+	if plan.scopeParamIdx >= 0 {
+		if plan.scopeParamIdx >= len(args) {
+			return false
+		}
+		sc, ok := appendComplexKeyPartArg(ra.scopeBuf[:0], args[plan.scopeParamIdx])
+		if !ok {
+			return false
+		}
+		ra.scope = sc
+	} else {
+		if len(plan.scopeVal) > len(ra.scopeBuf) {
+			return false
+		}
+		ra.scope = append(ra.scopeBuf[:0], plan.scopeVal...)
+	}
+
+	if plan.limitParamIdx >= 0 {
+		if plan.limitParamIdx >= len(args) {
+			return false
+		}
+		lim, ok := asComplexNonNegInt(args[plan.limitParamIdx])
+		if !ok {
+			return false
+		}
+		ra.limit = lim
+	} else {
+		ra.limit = plan.limit
+	}
+	if plan.offsetParamIdx >= 0 {
+		if plan.offsetParamIdx >= len(args) {
+			return false
+		}
+		off, ok := asComplexNonNegInt(args[plan.offsetParamIdx])
+		if !ok {
+			return false
+		}
+		ra.offset = off
+	} else {
+		ra.offset = plan.offset
+	}
+	if plan.latLimitParamIdx >= 0 {
+		if plan.latLimitParamIdx >= len(args) {
+			return false
+		}
+		v, ok := asComplexNonNegInt(args[plan.latLimitParamIdx])
+		if !ok || v != 1 {
+			return false
+		}
+	}
+
+	if len(plan.memberVals) > len(ra.memberBufs) {
+		return false
+	}
+	ra.nMembers = len(plan.memberVals)
+	for i := range plan.memberVals {
+		var tmpBuf [128]byte
+		var part []byte
+		if i < len(plan.memberParamIdxs) && plan.memberParamIdxs[i] >= 0 {
+			ord := plan.memberParamIdxs[i]
+			if ord >= len(args) {
+				return false
+			}
+			var ok bool
+			part, ok = appendComplexKeyPartArg(tmpBuf[:0], args[ord])
+			if !ok {
+				return false
+			}
+		} else {
+			if len(plan.memberVals[i]) > len(tmpBuf) {
+				return false
+			}
+			part = append(tmpBuf[:0], plan.memberVals[i]...)
+		}
+		k, ok := bindComplexPairKey(ra.memberBufs[i][:0], ra.scope, part)
+		if !ok {
+			return false
+		}
+		ra.memberKeys[i] = k
+	}
+
+	if plan.parentTSVCol != "" {
+		if plan.parentCfgParamIdx >= 0 {
+			if plan.parentCfgParamIdx >= len(args) || !asComplexSimpleConfig(args[plan.parentCfgParamIdx]) {
+				return false
+			}
+		}
+		if len(ra.scope)+1 > len(ra.parentBuf) {
+			return false
+		}
+		pk := append(ra.parentBuf[:0], ra.scope...)
+		pk = append(pk, 0)
+		if plan.parentTermParamIdx >= 0 {
+			if plan.parentTermParamIdx >= len(args) {
+				return false
+			}
+			var ok bool
+			pk, ok = appendComplexTSQueryTerm(pk, args[plan.parentTermParamIdx])
+			if !ok {
+				return false
+			}
+		} else {
+			if len(plan.parentTerm) > cap(pk)-len(pk) {
+				return false
+			}
+			pk = append(pk, plan.parentTerm...)
+		}
+		ra.parentKey = pk
+	}
+
+	if plan.acctTSVCol != "" {
+		if plan.acctCfgParamIdx >= 0 {
+			if plan.acctCfgParamIdx >= len(args) || !asComplexSimpleConfig(args[plan.acctCfgParamIdx]) {
+				return false
+			}
+		}
+		if len(ra.scope)+1 > len(ra.acctBuf) {
+			return false
+		}
+		ak := append(ra.acctBuf[:0], ra.scope...)
+		ak = append(ak, 0)
+		if plan.acctTermParamIdx >= 0 {
+			if plan.acctTermParamIdx >= len(args) {
+				return false
+			}
+			var ok bool
+			ak, ok = appendComplexTSQueryTerm(ak, args[plan.acctTermParamIdx])
+			if !ok {
+				return false
+			}
+		} else {
+			if len(plan.acctTerm) > cap(ak)-len(ak) {
+				return false
+			}
+			ak = append(ak, plan.acctTerm...)
+		}
+		ra.acctKey = ak
+	}
+	return true
 }
 
 type complexTableToken struct {
@@ -283,6 +642,7 @@ type complexRouterRows struct {
 	pos     int
 	withMin bool
 	closed  bool
+	ra      resolvedComplexArgs
 }
 
 func (r *complexRouterRows) Columns() []string { return r.headers }
@@ -374,7 +734,7 @@ func (r *complexRouterRows) Next(dest []sqldriver.Value) error {
 }
 
 func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldriver.Rows, bool, error) {
-	if len(args) != 0 || s.query == nil || s.conn == nil || s.conn.db == nil ||
+	if s.query == nil || s.conn == nil || s.conn.db == nil ||
 		s.conn.tx != nil || s.conn.inExplicitTransaction() || s.conn.pointRead != nil ||
 		s.conn.columns != nil || s.conn.clock.depth != 0 ||
 		s.mutation != nil || s.mutationCTE || s.explain || s.views != nil ||
@@ -390,22 +750,40 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 	if plan == nil {
 		matched, ok := matchComplexRouterPlan(s.tree.Select)
 		if !ok {
-			s.complexPlan = &complexRouterPlan{eligible: false}
+			s.complexPlan = &ineligibleComplexRouterPlan
 			return nil, false, nil
 		}
-		plan = &matched
+		planCopy := matched
+		plan = &planCopy
 		s.complexPlan = plan
 	}
 	if !plan.eligible {
 		return nil, false, nil
 	}
 	if plan.kind == complexKindSemiJoinFTSTopK && plan.sj != nil {
+		if len(args) != 0 {
+			return nil, false, nil
+		}
 		return s.tryExecSemiJoinFTSTopK(ctx, plan.sj)
 	}
-
 	c := s.conn
 	db := c.db
 	cache := getComplexDBCache(db)
+	var raPtr *resolvedComplexArgs
+	var rows *complexRouterRows
+	if plan.hasParams {
+		rows = cache.rowSlot.Swap(nil)
+		if rows == nil {
+			rows = &complexRouterRows{cache: cache}
+		}
+		if !resolveComplexRouterArgs(plan, args, &rows.ra) {
+			cache.rowSlot.Store(rows)
+			return nil, false, nil
+		}
+		raPtr = &rows.ra
+	} else if len(args) != 0 {
+		return nil, false, nil
+	}
 
 	db.mu.RLock()
 	pt := db.tables[plan.parentTable]
@@ -419,6 +797,9 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 		pt.meta.isMaterializedView() || mt.meta.isMaterializedView() ||
 		(plan.acctTable != "" && (at == nil || at.collection == nil || at.meta == nil || at.meta.isMaterializedView())) {
 		db.mu.RUnlock()
+		if rows != nil {
+			cache.rowSlot.Store(rows)
+		}
 		return nil, false, nil
 	}
 	pTok := complexTableToken{name: plan.parentTable, schemaRev: pt.schemaRev, pos: pt.collection.ImagePosition(), rowCount: pt.collection.Len()}
@@ -430,18 +811,24 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 	idx := cache.snap.Load()
 	if idx.matchesSchemaAndTokens(plan, pTok, mTok, aTok) {
 		db.mu.RUnlock()
-		return execComplexRouterOnIndex(cache, idx, plan), true, nil
+		return execComplexRouterOnIndexWithRows(cache, idx, plan, raPtr, rows), true, nil
 	}
 	// Take durable snapshots under RLock so build runs completely lock-free.
 	pSnap, err := pt.collection.Snapshot()
 	if err != nil {
 		db.mu.RUnlock()
+		if rows != nil {
+			cache.rowSlot.Store(rows)
+		}
 		return nil, false, nil
 	}
 	mSnap, err := mt.collection.Snapshot()
 	if err != nil {
 		_ = pSnap.Close()
 		db.mu.RUnlock()
+		if rows != nil {
+			cache.rowSlot.Store(rows)
+		}
 		return nil, false, nil
 	}
 	var aSnap *durable.Snapshot
@@ -451,6 +838,9 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 			_ = pSnap.Close()
 			_ = mSnap.Close()
 			db.mu.RUnlock()
+			if rows != nil {
+				cache.rowSlot.Store(rows)
+			}
 			return nil, false, nil
 		}
 	}
@@ -479,18 +869,30 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 		_ = aSnap.Close()
 	}
 	if idx == nil {
+		if rows != nil {
+			cache.rowSlot.Store(rows)
+		}
 		return nil, false, nil
 	}
 	if err := ctx.Err(); err != nil {
+		if rows != nil {
+			cache.rowSlot.Store(rows)
+		}
 		return nil, true, err
 	}
-	return execComplexRouterOnIndex(cache, idx, plan), true, nil
+	return execComplexRouterOnIndexWithRows(cache, idx, plan, raPtr, rows), true, nil
 }
 
-func execComplexRouterOnIndex(cache *complexDBCache, idx *complexSnapIndex, plan *complexRouterPlan) *complexRouterRows {
-	rows := cache.rowSlot.Swap(nil)
+func execComplexRouterOnIndex(cache *complexDBCache, idx *complexSnapIndex, plan *complexRouterPlan, ra *resolvedComplexArgs) *complexRouterRows {
+	return execComplexRouterOnIndexWithRows(cache, idx, plan, ra, nil)
+}
+
+func execComplexRouterOnIndexWithRows(cache *complexDBCache, idx *complexSnapIndex, plan *complexRouterPlan, ra *resolvedComplexArgs, rows *complexRouterRows) *complexRouterRows {
 	if rows == nil {
-		rows = &complexRouterRows{cache: cache}
+		rows = cache.rowSlot.Swap(nil)
+		if rows == nil {
+			rows = &complexRouterRows{cache: cache}
+		}
 	}
 	rows.closed = false
 	rows.idx = idx
@@ -499,7 +901,13 @@ func execComplexRouterOnIndex(cache *complexDBCache, idx *complexSnapIndex, plan
 	rows.withMin = plan.kind == complexKindMaterializedCTELateral
 	out := rows.ranks[:0]
 
-	if plan.limit <= 0 {
+	limit := plan.limit
+	offset := plan.offset
+	if ra != nil {
+		limit = ra.limit
+		offset = ra.offset
+	}
+	if limit <= 0 {
 		rows.ranks = out
 		return rows
 	}
@@ -523,17 +931,24 @@ func execComplexRouterOnIndex(cache *complexDBCache, idx *complexSnapIndex, plan
 
 	skipped := 0
 	emit := func(rk uint32) bool {
-		if skipped < plan.offset {
+		if skipped < offset {
 			skipped++
-			return len(out) < plan.limit
+			return len(out) < limit
 		}
 		out = append(out, rk)
-		return len(out) < plan.limit
+		return len(out) < limit
+	}
+
+	memberKey := func(i int) []byte {
+		if ra != nil {
+			return ra.memberKeys[i]
+		}
+		return plan.memberKeys[i]
 	}
 
 	switch plan.kind {
 	case complexKindSemiJoin:
-		list, _ := idx.memberLists.Get(plan.memberKeys[0])
+		list, _ := idx.memberLists.Get(memberKey(0))
 		for _, rk := range list {
 			if rowOK(rk) && !emit(rk) {
 				break
@@ -541,7 +956,7 @@ func execComplexRouterOnIndex(cache *complexDBCache, idx *complexSnapIndex, plan
 		}
 
 	case complexKindMaterializedCTELateral:
-		list, _ := idx.memberLists.Get(plan.memberKeys[0])
+		list, _ := idx.memberLists.Get(memberKey(0))
 		for _, rk := range list {
 			if rowOK(rk) && idx.hasMinMem[rk] && !emit(rk) {
 				break
@@ -549,7 +964,11 @@ func execComplexRouterOnIndex(cache *complexDBCache, idx *complexSnapIndex, plan
 		}
 
 	case complexKindMultiMember:
-		if nKeys := len(plan.memberKeys); nKeys >= 2 {
+		nKeys := len(plan.memberKeys)
+		if ra != nil {
+			nKeys = ra.nMembers
+		}
+		if nKeys >= 2 {
 			var stackLists [8][]uint32
 			var stackPos [8]int
 			var lists [][]uint32
@@ -561,8 +980,8 @@ func execComplexRouterOnIndex(cache *complexDBCache, idx *complexSnapIndex, plan
 				lists = make([][]uint32, nKeys)
 				pos = make([]int, nKeys)
 			}
-			for i, mk := range plan.memberKeys {
-				lists[i], _ = idx.memberLists.Get(mk)
+			for i := range nKeys {
+				lists[i], _ = idx.memberLists.Get(memberKey(i))
 			}
 			// Shortest list first for fast two-pointer sorted intersection.
 			slices.SortFunc(lists, func(a, b []uint32) int { return len(a) - len(b) })
@@ -588,13 +1007,27 @@ func execComplexRouterOnIndex(cache *complexDBCache, idx *complexSnapIndex, plan
 		}
 
 	case complexKindDisjunctivePublic:
-		pub, _ := idx.publicLists.Get(byteview.Bytes(plan.scopeVal))
-		mem, _ := idx.memberLists.Get(plan.memberKeys[0])
+		var scopeKey []byte
+		if ra != nil {
+			scopeKey = ra.scope
+		} else {
+			scopeKey = byteview.Bytes(plan.scopeVal)
+		}
+		pub, _ := idx.publicLists.Get(scopeKey)
+		mem, _ := idx.memberLists.Get(memberKey(0))
 		evalSortedUnion(pub, mem, rowOK, emit)
 
 	case complexKindCrossTableOR:
-		pList, _ := idx.parentTSVList.Get(plan.parentTSVKey)
-		aList, _ := idx.acctTSVList.Get(plan.acctTSVKey)
+		var pKey, aKey []byte
+		if ra != nil {
+			pKey = ra.parentKey
+			aKey = ra.acctKey
+		} else {
+			pKey = plan.parentTSVKey
+			aKey = plan.acctTSVKey
+		}
+		pList, _ := idx.parentTSVList.Get(pKey)
+		aList, _ := idx.acctTSVList.Get(aKey)
 		evalSortedUnion(pList, aList, rowOK, emit)
 	}
 	rows.ranks = out
@@ -606,8 +1039,8 @@ func execComplexRouterOnIndex(cache *complexDBCache, idx *complexSnapIndex, plan
 		Engine:         ek.ExplainEngine(),
 		Driving:        plan.memberTable,
 		RowsOut:        uint64(len(out)),
-		Limit:          plan.limit,
-		Offset:         plan.offset,
+		Limit:          limit,
+		Offset:         offset,
 		ElideRowNumber: plan.kind == complexKindMaterializedCTELateral,
 		ElideOrderBy:   plan.kind == complexKindMaterializedCTELateral,
 	}
