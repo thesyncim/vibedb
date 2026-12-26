@@ -33,6 +33,7 @@ type BP128BMWIndex struct {
 	idx       *BP128Index
 	blockMaxQ []uint8   // len == len(idx.blockMeta), strictly conservative uint8 impact bound
 	termMaxSc []float64 // len == len(idx.termDF), exact monotonic upper bound per term
+	avgDrift  float64   // cumulative conservative upper-bound drift ratio from incremental avgDocLen updates (>= 1.0)
 }
 
 // BP128BMWScratch holds reusable, pointer-free query state so
@@ -84,6 +85,7 @@ func BuildBP128BMW(idx *BP128Index) *BP128BMWIndex {
 			idx:       idx,
 			blockMaxQ: blockMaxQ,
 			termMaxSc: termMaxSc,
+			avgDrift:  1.0,
 		}
 	}
 
@@ -174,6 +176,7 @@ func BuildBP128BMW(idx *BP128Index) *BP128BMWIndex {
 		idx:       idx,
 		blockMaxQ: blockMaxQ,
 		termMaxSc: termMaxSc,
+		avgDrift:  1.0,
 	}
 }
 

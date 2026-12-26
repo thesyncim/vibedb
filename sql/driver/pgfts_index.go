@@ -57,6 +57,7 @@ type pgftsIndexEntry struct {
 	bp128           *pgfts.BP128Index
 	bp128BMW        *pgfts.BP128BMWIndex
 	bp128Delta      *pgfts.BP128DeltaOverlay
+	mergeScratch    pgfts.BP128MergeScratch
 	bp128DeltaKeys  map[string]uint64 // keys appended via bp128Delta (bounded)
 	bp128DocIDs     []uint32          // bp128DocID -> entry docID (empty when dense: docID == bpID+1)
 	bp128Dead       []uint64          // bitset indexed by bp128DocID (1 = deleted since build)
@@ -439,6 +440,9 @@ func (e *pgftsIndexEntry) persistLocked(tableGen uint64, syncDirFn func(string) 
 		_ = os.Remove(e.vftsPath)
 	}
 	if e.bp128 != nil && !e.bp128Stale && !e.bp128HasDead {
+		if e.bp128.HasDeadPostingBytes() {
+			e.mergeScratch.CompactPostings(e.bp128)
+		}
 		rawBP := e.bp128.MarshalAppend(nil)
 		if err := atomicWriteFile(e.vbp1Path, rawBP, syncDirFn); err != nil {
 			return fmt.Errorf("vibedb: save pgfts bp128 snapshot %q: %w", e.meta.Name, err)
@@ -609,8 +613,9 @@ func (e *pgftsIndexEntry) mergeBP128DeltaLocked() {
 		return
 	}
 	hadDead := e.bp128HasDead || e.bp128Delta.HasDead()
-	merged := pgfts.MergeBP128Delta(e.bp128, e.bp128Delta)
-	e.setBP128Locked(merged)
+	merged, mergedBMW := pgfts.MergeBP128DeltaReuse(e.bp128, e.bp128Delta, e.bp128BMW, &e.mergeScratch)
+	e.bp128 = merged
+	e.bp128BMW = mergedBMW
 	e.bp128DocIDs = nil
 	clear(e.bp128Dead)
 	e.bp128Dead = e.bp128Dead[:0]

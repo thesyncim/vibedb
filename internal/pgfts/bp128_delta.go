@@ -828,50 +828,218 @@ func SearchBM25ExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q 
 	return dst, true, nil
 }
 
+// BP128MergeScratch holds reusable backing buffers across incremental delta
+// merges so repeated merges avoid allocator churn and OS madvise spikes.
+type BP128MergeScratch struct {
+	deltaOrder      []int
+	merged          []bp128Posting
+	termOffs        []uint32
+	termData        []byte
+	termBlockOffs   []uint32
+	termDF          []uint32
+	blockMeta       []bp128Block
+	postings        []byte
+	blockMaxQ       []uint8
+	termMaxSc       []float64
+	touchedBlockMax []float64
+}
+
+// CompactPostings reclaims any orphaned bytes inside idx.postings while reusing
+// s.postings as scratch capacity.
+func (s *BP128MergeScratch) CompactPostings(idx *BP128Index) {
+	if s == nil || idx == nil || !idx.HasDeadPostingBytes() {
+		return
+	}
+	s.postings = idx.CompactPostings(s.postings)
+}
+
+func bp128DeadBitRange(bitsSlice []uint64) (minDoc, maxDoc uint32, ok bool) {
+	first := -1
+	last := -1
+	for i, w := range bitsSlice {
+		if w != 0 {
+			if first < 0 {
+				first = i
+			}
+			last = i
+		}
+	}
+	if first < 0 {
+		return 0, 0, false
+	}
+	minDoc = uint32(first*64 + bits.TrailingZeros64(bitsSlice[first]))
+	maxDoc = uint32(last*64 + bits.Len64(bitsSlice[last]) - 1)
+	return minDoc, maxDoc, true
+}
+
+func bp128BitsetAnyInRange(bitsSlice []uint64, lo, hi uint32) bool {
+	if lo > hi || len(bitsSlice) == 0 {
+		return false
+	}
+	wLo := int(lo >> 6)
+	if wLo >= len(bitsSlice) {
+		return false
+	}
+	wHi := int(hi >> 6)
+	if wHi >= len(bitsSlice) {
+		wHi = len(bitsSlice) - 1
+		hi = uint32(wHi*64 + 63)
+	}
+	loMask := ^uint64(0) << (lo & 63)
+	hiMask := ^uint64(0) >> (63 - (hi & 63))
+	if wLo == wHi {
+		return (bitsSlice[wLo] & loMask & hiMask) != 0
+	}
+	if (bitsSlice[wLo] & loMask) != 0 {
+		return true
+	}
+	for w := wLo + 1; w < wHi; w++ {
+		if bitsSlice[w] != 0 {
+			return true
+		}
+	}
+	return (bitsSlice[wHi] & hiMask) != 0
+}
+
+func compareBytesToString(b []byte, s string) int {
+	n := len(b)
+	if len(s) < n {
+		n = len(s)
+	}
+	for i := range n {
+		if b[i] < s[i] {
+			return -1
+		}
+		if b[i] > s[i] {
+			return 1
+		}
+	}
+	if len(b) < len(s) {
+		return -1
+	}
+	if len(b) > len(s) {
+		return 1
+	}
+	return 0
+}
+
+func nextafterPosInf(x float64) float64 {
+	if x <= 0 || math.IsInf(x, 1) || math.IsNaN(x) {
+		return math.Nextafter(x, math.Inf(1))
+	}
+	return math.Float64frombits(math.Float64bits(x) + 1)
+}
+
+func bp128BlockByteSize(blk bp128Block) int {
+	cnt := int(blk.count)
+	return bp128PackedBytes(cnt, blk.docBits) + bp128PackedBytes(cnt, blk.tfBits)
+}
+
+func bp128BlockHasAnyDead(deadBase []uint64, minDead, maxDead, firstDoc, lastDoc uint32) bool {
+	if lastDoc < minDead || firstDoc > maxDead {
+		return false
+	}
+	return bp128BitsetAnyInRange(deadBase, firstDoc, lastDoc)
+}
+
 // MergeBP128Delta folds delta into base and returns a fresh, immutable, 100%
 // pointer-free BP128Index preserving stable docIDs across [0, base+delta) so
 // callers never need to revive tin.Index or rescan the table. Dead docs have
-// zero postings emitted and docLen set to 0.
+// zero postings emitted and docLen set to 0. Untouched terms and full base
+// blocks are raw-copied without unpacking or repacking.
 func MergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay) *BP128Index {
+	merged, _ := mergeBP128Delta(base, delta, nil, nil, false)
+	return merged
+}
+
+// MergeBP128DeltaReuse folds delta into base while reusing base's append-only
+// docLens/postings arenas and sc's double-buffered slice storage, and updates
+// prevBMW incrementally without unpacking untouched posting blocks.
+//
+// Caller MUST hold exclusive ownership of base and prevBMW (no concurrent
+// readers may retain references to their internal slices).
+func MergeBP128DeltaReuse(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128BMWIndex, sc *BP128MergeScratch) (*BP128Index, *BP128BMWIndex) {
+	return mergeBP128Delta(base, delta, prevBMW, sc, true)
+}
+
+func mergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128BMWIndex, sc *BP128MergeScratch, reuseBase bool) (*BP128Index, *BP128BMWIndex) {
 	if delta == nil || delta.IsEmpty() {
-		return base
+		return base, prevBMW
+	}
+	if sc == nil {
+		var local BP128MergeScratch
+		sc = &local
 	}
 	cfg := ConfigSimple
 	baseDocs := 0
+	var baseTotalDocLen uint64
+	var baseDeadPostingBytes int
+	baseAvgDocLen := 0.0
+	baseTerms := 0
 	if base != nil {
 		cfg = base.cfg
 		baseDocs = base.numDocs
+		baseTotalDocLen = base.totalDocLen
+		baseDeadPostingBytes = base.deadPostingBytes
+		baseAvgDocLen = base.avgDocLen
+		baseTerms = len(base.termDF)
 	}
 	totalDocs := int(delta.nextDocID)
-	docLens := make([]uint32, totalDocs)
-	var totalDocLen uint64
-	if base != nil {
-		copy(docLens, base.docLens)
-		if delta.deadBaseCount > 0 {
-			for i := range baseDocs {
-				if delta.IsBaseDead(uint32(i)) {
-					docLens[i] = 0
+
+	// Build docLens and compute exact totalDocLen in O(|delta|) time.
+	var docLens []uint32
+	if reuseBase && base != nil {
+		docLens = append(base.docLens, delta.deltaDocLens...)
+	} else {
+		docLens = make([]uint32, totalDocs)
+		if base != nil {
+			copy(docLens, base.docLens)
+		}
+		copy(docLens[baseDocs:], delta.deltaDocLens)
+	}
+	if delta.deadBaseCount > 0 {
+		for wIdx, w := range delta.deadBase {
+			for w != 0 {
+				tz := bits.TrailingZeros64(w)
+				docID := wIdx*64 + tz
+				if docID < baseDocs {
+					docLens[docID] = 0
 				}
+				w &= w - 1
 			}
 		}
 	}
-	for slot, dl := range delta.deltaDocLens {
-		if delta.IsDeltaDead(uint32(baseDocs + slot)) {
-			docLens[baseDocs+slot] = 0
-		} else {
-			docLens[baseDocs+slot] = dl
+	if delta.deadDeltaCount > 0 {
+		for wIdx, w := range delta.deadDelta {
+			for w != 0 {
+				tz := bits.TrailingZeros64(w)
+				slot := wIdx*64 + tz
+				if slot < len(delta.deltaDocLens) {
+					docLens[baseDocs+slot] = 0
+				}
+				w &= w - 1
+			}
 		}
 	}
-	for _, dl := range docLens {
-		totalDocLen += uint64(dl)
+	var totalDocLen uint64
+	if baseTotalDocLen >= delta.deadBaseLen {
+		totalDocLen = baseTotalDocLen - delta.deadBaseLen
 	}
+	totalDocLen += delta.deltaTotalLen
 	liveDocs := baseDocs - delta.deadBaseCount + delta.LiveDeltaDocs()
 	avgDocLen := 0.0
 	if liveDocs > 0 {
 		avgDocLen = float64(totalDocLen) / float64(liveDocs)
 	}
 
-	deltaOrder := make([]int, len(delta.termNames))
+	// Sort only the terms touched by delta.
+	deltaOrder := sc.deltaOrder[:0]
+	nDelta := len(delta.termNames)
+	if cap(deltaOrder) < nDelta {
+		deltaOrder = make([]int, nDelta)
+	} else {
+		deltaOrder = deltaOrder[:nDelta]
+	}
 	for i := range deltaOrder {
 		deltaOrder[i] = i
 	}
@@ -884,40 +1052,177 @@ func MergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay) *BP128Index {
 		}
 		return 0
 	})
+	sc.deltaOrder = deltaOrder
 
-	baseTerms := 0
-	if base != nil {
-		baseTerms = len(base.termDF)
-	}
+	// Prepare output slices, reusing sc buffers in exclusive-ownership mode.
 	capTerms := baseTerms + len(deltaOrder)
-	termOffs := make([]uint32, 0, capTerms+1)
-	termBlockOffs := make([]uint32, 0, capTerms+1)
-	termDF := make([]uint32, 0, capTerms)
-	var termData []byte
-	var blockMeta []bp128Block
-	var postings []byte
+	var (
+		termOffs      []uint32
+		termData      []byte
+		termBlockOffs []uint32
+		termDF        []uint32
+		blockMeta     []bp128Block
+		postings      []byte
+	)
+	baseTermDataLen := 0
+	baseBlocksLen := 0
+	if base != nil {
+		baseTermDataLen = len(base.termData)
+		baseBlocksLen = len(base.blockMeta)
+	}
+	estBlocks := baseBlocksLen + len(deltaOrder)
+	growCap := func(curCap, need int) int {
+		if need <= curCap {
+			return curCap
+		}
+		next := curCap * 2
+		if next < need {
+			next = need
+		}
+		return next
+	}
+	if reuseBase {
+		termOffs = sc.termOffs[:0]
+		if cap(termOffs) < capTerms+1 {
+			termOffs = make([]uint32, 0, growCap(cap(termOffs), capTerms+1))
+		}
+		termData = sc.termData[:0]
+		estTermData := baseTermDataLen + len(deltaOrder)*8
+		if cap(termData) < estTermData {
+			termData = make([]byte, 0, growCap(cap(termData), estTermData))
+		}
+		termBlockOffs = sc.termBlockOffs[:0]
+		if cap(termBlockOffs) < capTerms+1 {
+			termBlockOffs = make([]uint32, 0, growCap(cap(termBlockOffs), capTerms+1))
+		}
+		termDF = sc.termDF[:0]
+		if cap(termDF) < capTerms {
+			termDF = make([]uint32, 0, growCap(cap(termDF), capTerms))
+		}
+		blockMeta = sc.blockMeta[:0]
+		if cap(blockMeta) < estBlocks {
+			blockMeta = make([]bp128Block, 0, growCap(cap(blockMeta), estBlocks))
+		}
+		if base != nil {
+			postings = base.postings
+		} else {
+			postings = sc.postings[:0]
+		}
+	} else {
+		termOffs = make([]uint32, 0, capTerms+1)
+		termData = make([]byte, 0, baseTermDataLen)
+		termBlockOffs = make([]uint32, 0, capTerms+1)
+		termDF = make([]uint32, 0, capTerms)
+		blockMeta = make([]bp128Block, 0, estBlocks)
+	}
+
+	// Incremental BMW state: when caller wants a BMW index and prevBMW matches
+	// base with live docs, scale untouched terms in O(1) without unpacking.
+	wantBMW := reuseBase && liveDocs > 0 && capTerms > 0
+	canIncrBMW := wantBMW && prevBMW != nil && prevBMW.idx == base &&
+		baseDocs > 0 && baseAvgDocLen > 0 && len(prevBMW.termMaxSc) == baseTerms &&
+		len(prevBMW.blockMaxQ) == baseBlocksLen
+	var (
+		blockMaxQ  []uint8
+		termMaxSc  []float64
+		touchedMax []float64
+		avgRatio   = 1.0
+		avgDrift   = 1.0
+	)
+	const idfLUTMaxDF = 128
+	var idfRatioLUT [idfLUTMaxDF + 1]float64
+	if canIncrBMW {
+		avgDrift = prevBMW.avgDrift
+		if avgDrift < 1.0 {
+			avgDrift = 1.0
+		}
+		if avgDocLen > baseAvgDocLen {
+			avgRatio = avgDocLen / baseAvgDocLen
+		} else if avgDocLen > 0 && avgDocLen < baseAvgDocLen {
+			avgDrift *= baseAvgDocLen / avgDocLen
+		}
+		if avgDrift > 1.25 {
+			canIncrBMW = false
+		}
+	}
+	if canIncrBMW {
+		for df := 1; df <= idfLUTMaxDF && df <= baseDocs; df++ {
+			oIDF := bm25IDF(baseDocs, df)
+			if oIDF > 0 {
+				nIDF := bm25IDF(totalDocs, df)
+				if nIDF > 0 {
+					idfRatioLUT[df] = nIDF / oIDF
+				}
+			}
+		}
+		blockMaxQ = sc.blockMaxQ[:0]
+		if cap(blockMaxQ) < estBlocks {
+			blockMaxQ = make([]uint8, 0, growCap(cap(blockMaxQ), estBlocks))
+		}
+		termMaxSc = sc.termMaxSc[:0]
+		if cap(termMaxSc) < capTerms {
+			termMaxSc = make([]float64, 0, growCap(cap(termMaxSc), capTerms))
+		}
+		touchedMax = sc.touchedBlockMax
+	}
+
+	var deadMinDoc, deadMaxDoc uint32
+	hasDeadBase := false
+	if delta.deadBaseCount > 0 {
+		deadMinDoc, deadMaxDoc, hasDeadBase = bp128DeadBitRange(delta.deadBase)
+	}
+	deadPostingBytes := 0
+	if reuseBase {
+		deadPostingBytes = baseDeadPostingBytes
+	}
 
 	var dDeltas [bp128BlockDocs]uint32
 	var tfDeltas [bp128BlockDocs]uint32
-	var merged []bp128Posting
+	merged := sc.merged[:0]
 	var cur bp128Cursor
 
-	emitTerm := func(term string, plist []bp128Posting) {
-		if len(plist) == 0 {
+	quantizeTermBMW := func(termStartBlk, termEndBlk int, maxs []float64) {
+		var termTrueMax float64
+		for _, bm := range maxs {
+			if bm > termTrueMax {
+				termTrueMax = bm
+			}
+		}
+		if termTrueMax <= 0 {
+			termMaxSc = append(termMaxSc, 0)
+			for range termEndBlk - termStartBlk {
+				blockMaxQ = append(blockMaxQ, 0)
+			}
 			return
 		}
-		termOffs = append(termOffs, uint32(len(termData)))
-		termData = append(termData, term...)
-		termBlockOffs = append(termBlockOffs, uint32(len(blockMeta)))
-		termDF = append(termDF, uint32(len(plist)))
+		termMax := math.Nextafter(termTrueMax, math.Inf(1))
+		termMaxSc = append(termMaxSc, termMax)
+		invScale := 255.0 / termMax
+		for _, bm := range maxs {
+			if bm <= 0 {
+				blockMaxQ = append(blockMaxQ, 0)
+				continue
+			}
+			q := int(math.Ceil(bm * invScale))
+			if q < 1 {
+				q = 1
+			} else if q > 255 {
+				q = 255
+			}
+			for q < 255 && termMax*(float64(q)/255.0) < bm {
+				q++
+			}
+			blockMaxQ = append(blockMaxQ, uint8(q))
+		}
+	}
 
-		var prevDoc uint32
-		hasPrev := false
+	packPostings := func(plist []bp128Posting, hasPrev bool, prevDoc uint32, computeBM25 bool, idf float64, dstMax []float64) (uint32, []float64) {
 		for off := 0; off < len(plist); off += bp128BlockDocs {
 			end := min(off+bp128BlockDocs, len(plist))
 			cnt := end - off
 			var maxDD, maxTFD, maxTF uint32
 			minDL := uint32(math.MaxUint32)
+			var bmax float64
 			for i := range cnt {
 				p := plist[off+i]
 				var dd uint32
@@ -943,8 +1248,14 @@ func MergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay) *BP128Index {
 				if p.tf > maxTF {
 					maxTF = p.tf
 				}
-				if dl := docLens[p.docID]; dl < minDL {
+				dl := docLens[p.docID]
+				if dl < minDL {
 					minDL = dl
+				}
+				if computeBM25 {
+					if scv := bm25Score(idf, p.tf, dl, avgDocLen); scv > bmax {
+						bmax = scv
+					}
 				}
 			}
 			if minDL > math.MaxUint16 {
@@ -967,29 +1278,111 @@ func MergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay) *BP128Index {
 				docBits:   docBits,
 				tfBits:    tfBits,
 			})
+			if computeBM25 {
+				dstMax = append(dstMax, bmax)
+			}
 		}
+		return prevDoc, dstMax
 	}
 
-	appendBaseTerm := func(ti int, dst []bp128Posting) []bp128Posting {
-		bs := int(base.termBlockOffs[ti])
-		be := int(base.termBlockOffs[ti+1])
-		if bs >= be {
+	packDeltaPostings := func(plist []bp128DeltaPosting, hasPrev bool, prevDoc uint32, computeBM25 bool, idf float64, dstMax []float64) (uint32, []float64) {
+		for off := 0; off < len(plist); off += bp128BlockDocs {
+			end := min(off+bp128BlockDocs, len(plist))
+			cnt := end - off
+			var maxDD, maxTFD, maxTF uint32
+			minDL := uint32(math.MaxUint32)
+			var bmax float64
+			for i := range cnt {
+				p := plist[off+i]
+				var dd uint32
+				if hasPrev {
+					dd = p.docID - prevDoc - 1
+				} else {
+					dd = p.docID
+					hasPrev = true
+				}
+				prevDoc = p.docID
+				dDeltas[i] = dd
+				if dd > maxDD {
+					maxDD = dd
+				}
+				tfd := uint32(0)
+				if p.tf > 1 {
+					tfd = p.tf - 1
+				}
+				tfDeltas[i] = tfd
+				if tfd > maxTFD {
+					maxTFD = tfd
+				}
+				if p.tf > maxTF {
+					maxTF = p.tf
+				}
+				dl := docLens[p.docID]
+				if dl < minDL {
+					minDL = dl
+				}
+				if computeBM25 {
+					if scv := bm25Score(idf, p.tf, dl, avgDocLen); scv > bmax {
+						bmax = scv
+					}
+				}
+			}
+			if minDL > math.MaxUint16 {
+				minDL = math.MaxUint16
+			}
+			if maxTF > math.MaxUint16 {
+				maxTF = math.MaxUint16
+			}
+			docBits := uint8(bits.Len32(maxDD))
+			tfBits := uint8(bits.Len32(maxTFD))
+			dataOff := uint32(len(postings))
+			postings = bp128PackBlock(postings, dDeltas[:cnt], docBits)
+			postings = bp128PackBlock(postings, tfDeltas[:cnt], tfBits)
+			blockMeta = append(blockMeta, bp128Block{
+				lastDocID: prevDoc,
+				dataOff:   dataOff,
+				maxTF:     uint16(maxTF),
+				minDocLen: uint16(minDL),
+				count:     uint8(cnt),
+				docBits:   docBits,
+				tfBits:    tfBits,
+			})
+			if computeBM25 {
+				dstMax = append(dstMax, bmax)
+			}
+		}
+		return prevDoc, dstMax
+	}
+
+	copyRawBlock := func(oldBlkIdx int) {
+		blk := base.blockMeta[oldBlkIdx]
+		if !reuseBase {
+			nBytes := bp128BlockByteSize(blk)
+			oldOff := int(blk.dataOff)
+			blk.dataOff = uint32(len(postings))
+			postings = append(postings, base.postings[oldOff:oldOff+nBytes]...)
+		}
+		blockMeta = append(blockMeta, blk)
+	}
+
+	appendBaseBlockRange := func(ti, startBlk, endBlk int, dst []bp128Posting) []bp128Posting {
+		if startBlk >= endBlk {
 			return dst
 		}
 		cur.termIdx = ti
-		cur.blockStart = bs
-		cur.blockEnd = be
+		cur.blockStart = int(base.termBlockOffs[ti])
+		cur.blockEnd = int(base.termBlockOffs[ti+1])
 		cur.idf = 0
-		base.loadBlock(&cur, bs)
+		base.loadBlock(&cur, startBlk)
 		for {
 			for i := range cur.docCount {
 				id := cur.docs[i]
-				if delta.deadBaseCount == 0 || !delta.IsBaseDead(id) {
+				if !hasDeadBase || !delta.IsBaseDead(id) {
 					dst = append(dst, bp128Posting{docID: id, tf: cur.tfs[i]})
 				}
 			}
 			next := cur.blockIdx + 1
-			if next >= be {
+			if next >= endBlk {
 				break
 			}
 			base.loadBlock(&cur, next)
@@ -1006,45 +1399,370 @@ func MergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay) *BP128Index {
 		return dst
 	}
 
+	copyUntouchedBaseTerm := func(ti int) {
+		bs := int(base.termBlockOffs[ti])
+		be := int(base.termBlockOffs[ti+1])
+		termStartOff := uint32(len(termData))
+		termStartBlk := uint32(len(blockMeta))
+		termOffs = append(termOffs, termStartOff)
+		termData = append(termData, base.termBytes(ti)...)
+		termBlockOffs = append(termBlockOffs, termStartBlk)
+		df := base.termDF[ti]
+		termDF = append(termDF, df)
+		if reuseBase {
+			blockMeta = append(blockMeta, base.blockMeta[bs:be]...)
+		} else {
+			for bi := bs; bi < be; bi++ {
+				copyRawBlock(bi)
+			}
+		}
+		if canIncrBMW {
+			blockMaxQ = append(blockMaxQ, prevBMW.blockMaxQ[bs:be]...)
+			oldTM := prevBMW.termMaxSc[ti]
+			if oldTM <= 0 {
+				termMaxSc = append(termMaxSc, 0)
+			} else if totalDocs == baseDocs && avgRatio == 1.0 {
+				termMaxSc = append(termMaxSc, oldTM)
+			} else {
+				var idfRatio float64
+				if int(df) <= idfLUTMaxDF && int(df) <= baseDocs {
+					idfRatio = idfRatioLUT[df]
+				} else {
+					oIDF := bm25IDF(baseDocs, int(df))
+					if oIDF > 0 {
+						idfRatio = bm25IDF(totalDocs, int(df)) / oIDF
+					}
+				}
+				scale := idfRatio * avgRatio
+				termMaxSc = append(termMaxSc, math.Nextafter(oldTM*scale*(1.0+1e-12), math.Inf(1)))
+			}
+		}
+	}
+
+	// Fast batch copy for a contiguous run of untouched base terms [startTI, endTI).
+	copyUntouchedBaseRun := func(startTI, endTI int) {
+		if startTI >= endTI {
+			return
+		}
+		if !hasDeadBase {
+			nTerms := endTI - startTI
+			tdBase := uint32(len(termData))
+			bmBase := uint32(len(blockMeta))
+			oldTDStart := base.termOffs[startTI]
+			oldTDEnd := base.termOffs[endTI]
+			termData = append(termData, base.termData[oldTDStart:oldTDEnd]...)
+			tdDelta := tdBase - oldTDStart
+			baseOffs := base.termOffs[startTI:endTI]
+			toBase := len(termOffs)
+			termOffs = slices.Grow(termOffs, nTerms)[:toBase+nTerms]
+			dstTO := termOffs[toBase:]
+			for i, o := range baseOffs {
+				dstTO[i] = o + tdDelta
+			}
+			oldBMStart := base.termBlockOffs[startTI]
+			oldBMEnd := base.termBlockOffs[endTI]
+			bmDelta := bmBase - oldBMStart
+			baseBMOffs := base.termBlockOffs[startTI:endTI]
+			tboBase := len(termBlockOffs)
+			termBlockOffs = slices.Grow(termBlockOffs, nTerms)[:tboBase+nTerms]
+			dstTBO := termBlockOffs[tboBase:]
+			for i, o := range baseBMOffs {
+				dstTBO[i] = o + bmDelta
+			}
+			srcDF := base.termDF[startTI:endTI]
+			termDF = append(termDF, srcDF...)
+			if reuseBase {
+				blockMeta = append(blockMeta, base.blockMeta[oldBMStart:oldBMEnd]...)
+			} else {
+				for bi := int(oldBMStart); bi < int(oldBMEnd); bi++ {
+					copyRawBlock(bi)
+				}
+			}
+			if canIncrBMW {
+				blockMaxQ = append(blockMaxQ, prevBMW.blockMaxQ[oldBMStart:oldBMEnd]...)
+				srcTM := prevBMW.termMaxSc[startTI:endTI]
+				if totalDocs == baseDocs && avgRatio == 1.0 {
+					termMaxSc = append(termMaxSc, srcTM...)
+				} else {
+					tmBase := len(termMaxSc)
+					termMaxSc = slices.Grow(termMaxSc, nTerms)[:tmBase+nTerms]
+					dstTM := termMaxSc[tmBase:]
+					scaleFactor := avgRatio * (1.0 + 1e-12)
+					df1Scale := 0.0
+					if baseDocs >= 1 {
+						df1Scale = idfRatioLUT[1] * scaleFactor
+					}
+					for i, oldTM := range srcTM {
+						if oldTM <= 0 {
+							dstTM[i] = 0
+							continue
+						}
+						df := srcDF[i]
+						var s float64
+						if df == 1 {
+							s = df1Scale
+						} else if int(df) <= idfLUTMaxDF && int(df) <= baseDocs {
+							s = idfRatioLUT[df] * scaleFactor
+						} else {
+							oIDF := bm25IDF(baseDocs, int(df))
+							if oIDF > 0 {
+								s = (bm25IDF(totalDocs, int(df)) / oIDF) * scaleFactor
+							}
+						}
+						dstTM[i] = nextafterPosInf(oldTM * s)
+					}
+				}
+			}
+			return
+		}
+		// hasDeadBase == true: skip unpacking any term whose blocks don't touch deadBase.
+		for ti := startTI; ti < endTI; ti++ {
+			bs := int(base.termBlockOffs[ti])
+			be := int(base.termBlockOffs[ti+1])
+			if bs >= be {
+				continue
+			}
+			// Find the first block that may overlap deadBase.
+			copyEnd := bs
+			for copyEnd < be {
+				firstDoc := uint32(0)
+				if copyEnd > bs {
+					firstDoc = base.blockMeta[copyEnd-1].lastDocID + 1
+				}
+				if bp128BlockHasAnyDead(delta.deadBase, deadMinDoc, deadMaxDoc, firstDoc, base.blockMeta[copyEnd].lastDocID) {
+					break
+				}
+				copyEnd++
+			}
+			if copyEnd == be {
+				copyUntouchedBaseTerm(ti)
+				continue
+			}
+			// Some block overlaps deadBase: unpack [copyEnd, be) and filter live postings.
+			merged = appendBaseBlockRange(ti, copyEnd, be, merged[:0])
+			var prefixCount uint32
+			for bi := bs; bi < copyEnd; bi++ {
+				prefixCount += uint32(base.blockMeta[bi].count)
+			}
+			newDF := prefixCount + uint32(len(merged))
+			if newDF == 0 {
+				if reuseBase {
+					for bi := copyEnd; bi < be; bi++ {
+						deadPostingBytes += bp128BlockByteSize(base.blockMeta[bi])
+					}
+				}
+				continue
+			}
+			if reuseBase {
+				for bi := copyEnd; bi < be; bi++ {
+					deadPostingBytes += bp128BlockByteSize(base.blockMeta[bi])
+				}
+			}
+			termOffs = append(termOffs, uint32(len(termData)))
+			termData = append(termData, base.termBytes(ti)...)
+			termStartBlk := len(blockMeta)
+			termBlockOffs = append(termBlockOffs, uint32(termStartBlk))
+			termDF = append(termDF, newDF)
+			var oldIDF, newIDF, idfRatio float64
+			if canIncrBMW {
+				oldIDF = bm25IDF(baseDocs, int(base.termDF[ti]))
+				newIDF = bm25IDF(totalDocs, int(newDF))
+				if oldIDF > 0 && newIDF > 0 {
+					idfRatio = newIDF / oldIDF
+				}
+				touchedMax = touchedMax[:0]
+			}
+			var prevDoc uint32
+			hasPrev := copyEnd > bs
+			for bi := bs; bi < copyEnd; bi++ {
+				copyRawBlock(bi)
+				prevDoc = base.blockMeta[bi].lastDocID
+				if canIncrBMW {
+					blk := base.blockMeta[bi]
+					bm := prevBMW.BlockMaxScore(ti, bi) * idfRatio * avgRatio
+					bm = math.Nextafter(bm*(1.0+1e-12), math.Inf(1))
+					if blk.maxTF < math.MaxUint16 {
+						if mb := math.Nextafter(bm25Score(newIDF, uint32(blk.maxTF), uint32(blk.minDocLen), avgDocLen), math.Inf(1)); mb < bm {
+							bm = mb
+						}
+					}
+					touchedMax = append(touchedMax, bm)
+				}
+			}
+			_, touchedMax = packPostings(merged, hasPrev, prevDoc, canIncrBMW, newIDF, touchedMax)
+			if canIncrBMW {
+				quantizeTermBMW(termStartBlk, len(blockMeta), touchedMax)
+			}
+		}
+	}
+
+	emitDeltaOnlyTerm := func(dtid int) {
+		liveDF := delta.termLiveDF[dtid]
+		if liveDF == 0 {
+			return
+		}
+		termOffs = append(termOffs, uint32(len(termData)))
+		termData = append(termData, delta.termNames[dtid]...)
+		termStartBlk := len(blockMeta)
+		termBlockOffs = append(termBlockOffs, uint32(termStartBlk))
+		termDF = append(termDF, liveDF)
+		var newIDF float64
+		if canIncrBMW {
+			newIDF = bm25IDF(totalDocs, int(liveDF))
+			touchedMax = touchedMax[:0]
+		}
+		if delta.deadDeltaCount == 0 {
+			_, touchedMax = packDeltaPostings(delta.termPostings[dtid], false, 0, canIncrBMW, newIDF, touchedMax)
+		} else {
+			merged = appendDeltaTerm(dtid, merged[:0])
+			_, touchedMax = packPostings(merged, false, 0, canIncrBMW, newIDF, touchedMax)
+		}
+		if canIncrBMW {
+			quantizeTermBMW(termStartBlk, len(blockMeta), touchedMax)
+		}
+	}
+
+	emitMergedTerm := func(ti, dtid int) {
+		if delta.termLiveDF[dtid] == 0 {
+			copyUntouchedBaseRun(ti, ti+1)
+			return
+		}
+		bs := int(base.termBlockOffs[ti])
+		be := int(base.termBlockOffs[ti+1])
+		// Raw-copy leading full blocks that contain zero dead base docs.
+		copyEnd := bs
+		for copyEnd < be && base.blockMeta[copyEnd].count == bp128BlockDocs {
+			if hasDeadBase {
+				firstDoc := uint32(0)
+				if copyEnd > bs {
+					firstDoc = base.blockMeta[copyEnd-1].lastDocID + 1
+				}
+				if bp128BlockHasAnyDead(delta.deadBase, deadMinDoc, deadMaxDoc, firstDoc, base.blockMeta[copyEnd].lastDocID) {
+					break
+				}
+			}
+			copyEnd++
+		}
+		var prefixCount uint32
+		for bi := bs; bi < copyEnd; bi++ {
+			prefixCount += uint32(base.blockMeta[bi].count)
+		}
+		var newDF uint32
+		var useDirectDelta bool
+		if copyEnd == be {
+			// All base blocks are full and live: zero base unpacking!
+			newDF = prefixCount + delta.termLiveDF[dtid]
+			useDirectDelta = delta.deadDeltaCount == 0
+		} else {
+			merged = appendBaseBlockRange(ti, copyEnd, be, merged[:0])
+			merged = appendDeltaTerm(dtid, merged)
+			newDF = prefixCount + uint32(len(merged))
+			if reuseBase {
+				for bi := copyEnd; bi < be; bi++ {
+					deadPostingBytes += bp128BlockByteSize(base.blockMeta[bi])
+				}
+			}
+		}
+		if newDF == 0 {
+			return
+		}
+		termOffs = append(termOffs, uint32(len(termData)))
+		termData = append(termData, delta.termNames[dtid]...)
+		termStartBlk := len(blockMeta)
+		termBlockOffs = append(termBlockOffs, uint32(termStartBlk))
+		termDF = append(termDF, newDF)
+		var oldIDF, newIDF, idfRatio float64
+		if canIncrBMW {
+			oldIDF = bm25IDF(baseDocs, int(base.termDF[ti]))
+			newIDF = bm25IDF(totalDocs, int(newDF))
+			if oldIDF > 0 && newIDF > 0 {
+				idfRatio = newIDF / oldIDF
+			}
+			touchedMax = touchedMax[:0]
+		}
+		var prevDoc uint32
+		hasPrev := copyEnd > bs
+		for bi := bs; bi < copyEnd; bi++ {
+			copyRawBlock(bi)
+			prevDoc = base.blockMeta[bi].lastDocID
+			if canIncrBMW {
+				blk := base.blockMeta[bi]
+				bm := prevBMW.BlockMaxScore(ti, bi) * idfRatio * avgRatio
+				bm = math.Nextafter(bm*(1.0+1e-12), math.Inf(1))
+				if blk.maxTF < math.MaxUint16 {
+					if mb := math.Nextafter(bm25Score(newIDF, uint32(blk.maxTF), uint32(blk.minDocLen), avgDocLen), math.Inf(1)); mb < bm {
+						bm = mb
+					}
+				}
+				touchedMax = append(touchedMax, bm)
+			}
+		}
+		if useDirectDelta {
+			_, touchedMax = packDeltaPostings(delta.termPostings[dtid], hasPrev, prevDoc, canIncrBMW, newIDF, touchedMax)
+		} else {
+			_, touchedMax = packPostings(merged, hasPrev, prevDoc, canIncrBMW, newIDF, touchedMax)
+		}
+		if canIncrBMW {
+			quantizeTermBMW(termStartBlk, len(blockMeta), touchedMax)
+		}
+	}
+
 	bi, di := 0, 0
 	for bi < baseTerms || di < len(deltaOrder) {
 		if di >= len(deltaOrder) {
-			bt := string(base.termBytes(bi))
-			merged = appendBaseTerm(bi, merged[:0])
-			emitTerm(bt, merged)
-			bi++
-			continue
+			copyUntouchedBaseRun(bi, baseTerms)
+			break
 		}
 		if bi >= baseTerms {
-			tid := deltaOrder[di]
-			if delta.termLiveDF[tid] > 0 {
-				merged = appendDeltaTerm(tid, merged[:0])
-				emitTerm(delta.termNames[tid], merged)
-			}
+			emitDeltaOnlyTerm(deltaOrder[di])
 			di++
 			continue
 		}
-		btBytes := base.termBytes(bi)
 		dtid := deltaOrder[di]
 		dt := delta.termNames[dtid]
-		bt := string(btBytes)
-		switch {
-		case bt < dt:
-			merged = appendBaseTerm(bi, merged[:0])
-			emitTerm(bt, merged)
-			bi++
-		case bt > dt:
-			if delta.termLiveDF[dtid] > 0 {
-				merged = appendDeltaTerm(dtid, merged[:0])
-				emitTerm(dt, merged)
+		if !hasDeadBase {
+			// Gallop + binary search to skip contiguous untouched base terms in O(log skip).
+			runStart := bi
+			if bi < baseTerms && compareBytesToString(base.termBytes(bi), dt) < 0 {
+				lo := bi
+				step := 1
+				hi := bi + step
+				for hi < baseTerms && compareBytesToString(base.termBytes(hi), dt) < 0 {
+					lo = hi
+					step <<= 1
+					hi = lo + step
+				}
+				if hi > baseTerms {
+					hi = baseTerms
+				}
+				l, r := lo+1, hi
+				for l < r {
+					mid := int(uint(l+r) >> 1)
+					if compareBytesToString(base.termBytes(mid), dt) < 0 {
+						l = mid + 1
+					} else {
+						r = mid
+					}
+				}
+				bi = l
 			}
+			if bi > runStart {
+				copyUntouchedBaseRun(runStart, bi)
+			}
+			if bi >= baseTerms {
+				continue
+			}
+		}
+		cmp := compareBytesToString(base.termBytes(bi), dt)
+		switch {
+		case cmp < 0:
+			copyUntouchedBaseRun(bi, bi+1)
+			bi++
+		case cmp > 0:
+			emitDeltaOnlyTerm(dtid)
 			di++
 		default:
-			merged = appendBaseTerm(bi, merged[:0])
-			if delta.termLiveDF[dtid] > 0 {
-				merged = appendDeltaTerm(dtid, merged)
-			}
-			emitTerm(dt, merged)
+			emitMergedTerm(bi, dtid)
 			bi++
 			di++
 		}
@@ -1052,17 +1770,49 @@ func MergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay) *BP128Index {
 	termOffs = append(termOffs, uint32(len(termData)))
 	termBlockOffs = append(termBlockOffs, uint32(len(blockMeta)))
 
-	return &BP128Index{
-		cfg:           cfg,
-		numDocs:       totalDocs,
-		totalDocLen:   totalDocLen,
-		avgDocLen:     avgDocLen,
-		docLens:       docLens,
-		termOffs:      termOffs,
-		termData:      termData,
-		termBlockOffs: termBlockOffs,
-		termDF:        termDF,
-		blockMeta:     blockMeta,
-		postings:      postings,
+	sc.merged = merged[:0]
+	if reuseBase && base != nil {
+		// Recycle base's old metadata slices for the next merge (double-buffer).
+		sc.termOffs = base.termOffs[:0]
+		sc.termData = base.termData[:0]
+		sc.termBlockOffs = base.termBlockOffs[:0]
+		sc.termDF = base.termDF[:0]
+		sc.blockMeta = base.blockMeta[:0]
 	}
+
+	out := &BP128Index{
+		cfg:              cfg,
+		numDocs:          totalDocs,
+		totalDocLen:      totalDocLen,
+		avgDocLen:        avgDocLen,
+		docLens:          docLens,
+		termOffs:         termOffs,
+		termData:         termData,
+		termBlockOffs:    termBlockOffs,
+		termDF:           termDF,
+		blockMeta:        blockMeta,
+		postings:         postings,
+		deadPostingBytes: deadPostingBytes,
+	}
+	if reuseBase && out.deadPostingBytes > 64*1024 && out.deadPostingBytes*2 > len(out.postings) {
+		sc.postings = out.CompactPostings(sc.postings)
+	}
+
+	var outBMW *BP128BMWIndex
+	if wantBMW && len(termDF) > 0 && len(blockMeta) > 0 {
+		if canIncrBMW {
+			sc.touchedBlockMax = touchedMax[:0]
+			sc.blockMaxQ = prevBMW.blockMaxQ[:0]
+			sc.termMaxSc = prevBMW.termMaxSc[:0]
+			outBMW = &BP128BMWIndex{
+				idx:       out,
+				blockMaxQ: blockMaxQ,
+				termMaxSc: termMaxSc,
+				avgDrift:  avgDrift,
+			}
+		} else {
+			outBMW = BuildBP128BMW(out)
+		}
+	}
+	return out, outBMW
 }

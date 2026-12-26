@@ -62,17 +62,18 @@ type bp128Block struct {
 
 // BP128Index holds a compact, GC-noscan inverted index for exact BM25 search.
 type BP128Index struct {
-	cfg           Config
-	numDocs       int
-	totalDocLen   uint64
-	avgDocLen     float64
-	docLens       []uint32     // numDocs
-	termOffs      []uint32     // numTerms + 1 (byte offsets in termData, sorted lex order)
-	termData      []byte       // concatenated sorted terms
-	termBlockOffs []uint32     // numTerms + 1 (block offsets in blockMeta)
-	termDF        []uint32     // numTerms (exact document frequency)
-	blockMeta     []bp128Block // numBlocks
-	postings      []byte       // concatenated BP128 blocks
+	cfg              Config
+	numDocs          int
+	totalDocLen      uint64
+	avgDocLen        float64
+	docLens          []uint32     // numDocs
+	termOffs         []uint32     // numTerms + 1 (byte offsets in termData, sorted lex order)
+	termData         []byte       // concatenated sorted terms
+	termBlockOffs    []uint32     // numTerms + 1 (block offsets in blockMeta)
+	termDF           []uint32     // numTerms (exact document frequency)
+	blockMeta        []bp128Block // numBlocks
+	postings         []byte       // concatenated BP128 blocks (append-only during incremental merges)
+	deadPostingBytes int          // orphaned bytes in postings awaiting compaction
 }
 
 // BP128Builder collects documents via AddTSVector or AddDocBytes and seals them
@@ -463,7 +464,44 @@ func (idx *BP128Index) TotalPostings() int {
 }
 
 // PostingBytes returns the compressed BP128 posting payload bytes (excluding headers/metadata).
+// PostingBytes returns the total byte size of the postings buffer.
 func (idx *BP128Index) PostingBytes() int { return len(idx.postings) }
+
+// HasDeadPostingBytes reports whether incremental merges left orphaned bytes
+// inside postings that CompactPostings can reclaim before persistence.
+func (idx *BP128Index) HasDeadPostingBytes() bool {
+	return idx != nil && idx.deadPostingBytes > 0
+}
+
+// CompactPostings packs all live blocks sequentially into scratch (reusing its
+// capacity when sufficient), updates blockMeta offsets in place, and swaps the
+// old postings buffer out as the returned reusable scratch slice.
+func (idx *BP128Index) CompactPostings(scratch []byte) []byte {
+	if idx == nil || idx.deadPostingBytes == 0 {
+		return scratch
+	}
+	liveNeed := len(idx.postings) - idx.deadPostingBytes
+	if liveNeed < 0 {
+		liveNeed = 0
+	}
+	out := scratch[:0]
+	if cap(out) < liveNeed {
+		out = make([]byte, 0, liveNeed)
+	}
+	for i := range idx.blockMeta {
+		blk := &idx.blockMeta[i]
+		cnt := int(blk.count)
+		nBytes := bp128PackedBytes(cnt, blk.docBits) + bp128PackedBytes(cnt, blk.tfBits)
+		oldOff := int(blk.dataOff)
+		newOff := uint32(len(out))
+		out = append(out, idx.postings[oldOff:oldOff+nBytes]...)
+		blk.dataOff = newOff
+	}
+	old := idx.postings
+	idx.postings = out
+	idx.deadPostingBytes = 0
+	return old[:0]
+}
 
 // BytesPerPosting returns amortized BP128 bytes per posting (postings + blockMeta).
 func (idx *BP128Index) BytesPerPosting() float64 {
