@@ -475,48 +475,77 @@ func (s *DynamicTopKScanner) ScanInt64(dst []uint32, col colview.ColView, zm *Zo
 		stats.RowsScanned += end - start
 
 		if !hasNullBM || !z.HasNull {
-			for r := start; r < end; r++ {
-				v := vals[r]
-				if len(h) == k {
-					w := h[0]
-					if w.valid {
-						if spec.Desc {
-							if v < w.key {
-								continue
-							}
-							if v == w.key {
-								if spec.TieBreakAsc {
-									if uint32(r) >= w.rowID {
-										continue
-									}
-								} else if uint32(r) <= w.rowID {
-									continue
-								}
-							}
-						} else {
-							if v > w.key {
-								continue
-							}
-							if v == w.key {
-								if spec.TieBreakAsc {
-									if uint32(r) >= w.rowID {
-										continue
-									}
-								} else if uint32(r) <= w.rowID {
-									continue
-								}
-							}
-						}
-					} else if !spec.NullsLast {
-						continue
-					}
-					h[0] = topKIntEntry{key: v, rowID: uint32(r), valid: true}
-					siftDownInt(h, 0, spec)
-					stats.RowsAccepted++
-				} else {
-					h = append(h, topKIntEntry{key: v, rowID: uint32(r), valid: true})
+			r := start
+			if len(h) < k {
+				for ; r < end && len(h) < k; r++ {
+					h = append(h, topKIntEntry{key: vals[r], rowID: uint32(r), valid: true})
 					siftUpInt(h, len(h)-1, spec)
 					stats.RowsAccepted++
+				}
+			}
+			if r < end {
+				cut := h[0]
+				cutKey, cutRow, cutValid := cut.key, cut.rowID, cut.valid
+				if !cutValid && !spec.NullsLast {
+					// All k slots hold NULLs under NULLS FIRST; no non-null row can beat them.
+					continue
+				}
+				if spec.Desc && spec.TieBreakAsc {
+					for ; r < end; r++ {
+						v := vals[r]
+						if cutValid {
+							if v < cutKey || (v == cutKey && uint32(r) >= cutRow) {
+								continue
+							}
+						}
+						h[0] = topKIntEntry{key: v, rowID: uint32(r), valid: true}
+						siftDownInt(h, 0, spec)
+						cut = h[0]
+						cutKey, cutRow, cutValid = cut.key, cut.rowID, cut.valid
+						stats.RowsAccepted++
+					}
+				} else if spec.Desc {
+					for ; r < end; r++ {
+						v := vals[r]
+						if cutValid {
+							if v < cutKey || (v == cutKey && uint32(r) <= cutRow) {
+								continue
+							}
+						}
+						h[0] = topKIntEntry{key: v, rowID: uint32(r), valid: true}
+						siftDownInt(h, 0, spec)
+						cut = h[0]
+						cutKey, cutRow, cutValid = cut.key, cut.rowID, cut.valid
+						stats.RowsAccepted++
+					}
+				} else if spec.TieBreakAsc {
+					for ; r < end; r++ {
+						v := vals[r]
+						if cutValid {
+							if v > cutKey || (v == cutKey && uint32(r) >= cutRow) {
+								continue
+							}
+						}
+						h[0] = topKIntEntry{key: v, rowID: uint32(r), valid: true}
+						siftDownInt(h, 0, spec)
+						cut = h[0]
+						cutKey, cutRow, cutValid = cut.key, cut.rowID, cut.valid
+						stats.RowsAccepted++
+					}
+				} else {
+					for ; r < end; r++ {
+						v := vals[r]
+						if cutValid {
+							if v > cutKey || (v == cutKey && uint32(r) <= cutRow) {
+								continue
+							}
+						}
+						h[0] = topKIntEntry{key: v, rowID: uint32(r), valid: true}
+						siftDownInt(h, 0, spec)
+						cut = h[0]
+						cutKey, cutRow, cutValid = cut.key, cut.rowID, cut.valid
+						stats.RowsAccepted++
+					}
 				}
 			}
 		} else {
@@ -600,24 +629,85 @@ func (s *DynamicTopKScanner) ScanFloat64(dst []uint32, col colview.ColView, zm *
 		stats.RowsScanned += end - start
 
 		noNull := !hasNullBM || !z.HasNull
-		for r := start; r < end; r++ {
-			isNull := !noNull && colview.IsNullBit(nulls, r)
-			var v float64
-			if !isNull {
-				v = vals[r]
+		if noNull {
+			r := start
+			if len(h) < k {
+				for ; r < end && len(h) < k; r++ {
+					h = append(h, topKFltEntry{key: vals[r], rowID: uint32(r), valid: true})
+					siftUpFlt(h, len(h)-1, spec)
+					stats.RowsAccepted++
+				}
 			}
-			cand := topKFltEntry{key: v, rowID: uint32(r), valid: !isNull}
-			if len(h) == k {
-				if !fltOutranks(cand, h[0], spec) {
+			if r < end {
+				cut := h[0]
+				cutKey, cutRow, cutValid := cut.key, cut.rowID, cut.valid
+				cutNaN := cutValid && math.IsNaN(cutKey)
+				if !cutValid && !spec.NullsLast {
 					continue
 				}
-				h[0] = cand
-				siftDownFlt(h, 0, spec)
-				stats.RowsAccepted++
-			} else {
-				h = append(h, cand)
-				siftUpFlt(h, len(h)-1, spec)
-				stats.RowsAccepted++
+				for ; r < end; r++ {
+					v := vals[r]
+					if cutValid && !cutNaN {
+						if spec.Desc {
+							if v < cutKey {
+								continue
+							}
+							if v == cutKey {
+								if spec.TieBreakAsc {
+									if uint32(r) >= cutRow {
+										continue
+									}
+								} else if uint32(r) <= cutRow {
+									continue
+								}
+							}
+						} else {
+							if v > cutKey {
+								continue
+							}
+							if v == cutKey {
+								if spec.TieBreakAsc {
+									if uint32(r) >= cutRow {
+										continue
+									}
+								} else if uint32(r) <= cutRow {
+									continue
+								}
+							}
+						}
+					}
+					cand := topKFltEntry{key: v, rowID: uint32(r), valid: true}
+					if !fltOutranks(cand, cut, spec) {
+						continue
+					}
+					h[0] = cand
+					siftDownFlt(h, 0, spec)
+					cut = h[0]
+					cutKey, cutRow, cutValid = cut.key, cut.rowID, cut.valid
+					cutNaN = cutValid && math.IsNaN(cutKey)
+					stats.RowsAccepted++
+				}
+			}
+		} else {
+			for r := start; r < end; r++ {
+				isNull := colview.IsNullBit(nulls, r)
+				var v float64
+				if !isNull {
+					v = vals[r]
+				}
+				cand := topKFltEntry{key: v, rowID: uint32(r), valid: !isNull}
+				if len(h) == k {
+					if !fltOutranks(cand, h[0], spec) {
+						continue
+					}
+					h[0] = cand
+					siftDownFlt(h, 0, spec)
+					stats.RowsAccepted++
+				} else {
+					h = append(h, cand)
+					siftUpFlt(h, len(h)-1, spec)
+					stats.RowsAccepted++
+				}
 			}
 		}
 	}

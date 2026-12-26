@@ -168,15 +168,10 @@ func (v VecStringView) Hash(arena []byte, seed uint64) uint64 {
 	return uvecHashBytes(v.Bytes(arena, &buf), seed)
 }
 
-// uvecLowerASCIIInto lowercases ASCII 'A'..'Z' in src into dst using 8-byte
-// borrow-free SWAR while passing every non-ASCII/UTF-8 byte (>= 0x80) verbatim.
-func uvecLowerASCIIInto(src, dst []byte) []byte {
+// uvecLowerASCIIFixed lowercases ASCII 'A'..'Z' from src into dst (len(dst) == len(src))
+// using 8-byte borrow-free SWAR while passing non-ASCII bytes verbatim.
+func uvecLowerASCIIFixed(src, dst []byte) {
 	n := len(src)
-	if cap(dst) < n {
-		dst = make([]byte, n)
-	} else {
-		dst = dst[:n]
-	}
 	const (
 		addA = uint64(0x3f3f3f3f3f3f3f3f) // 0x80 - 'A'
 		addZ = uint64(0x2525252525252525) // 0x80 - ('Z'+1)
@@ -198,6 +193,18 @@ func uvecLowerASCIIInto(src, dst []byte) []byte {
 		}
 		dst[i] = c
 	}
+}
+
+// uvecLowerASCIIInto lowercases ASCII 'A'..'Z' in src into dst using 8-byte
+// borrow-free SWAR while passing every non-ASCII/UTF-8 byte (>= 0x80) verbatim.
+func uvecLowerASCIIInto(src, dst []byte) []byte {
+	n := len(src)
+	if cap(dst) < n {
+		dst = make([]byte, n)
+	} else {
+		dst = dst[:n]
+	}
+	uvecLowerASCIIFixed(src, dst)
 	return dst
 }
 

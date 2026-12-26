@@ -408,18 +408,37 @@ func (vm *UniversalVecVM) EvalBatch(prog *UVecProgram, batch *UVecBatch) error {
 			dst.Null = a.Null
 			setOutBacked(ins.Dst, true)
 			var buf [UVecShortMax]byte
+			var outShort [UVecShortMax]byte
 			for i := range n {
 				if dst.Null.IsNull(i) {
 					dst.Str[i] = VecStringView{}
 					continue
 				}
 				srcB := a.Str[i].Bytes(arA, &buf)
-				if len(srcB) == 0 {
+				slen := len(srcB)
+				if slen == 0 {
 					dst.Str[i] = VecStringView{}
 					continue
 				}
-				vm.tmpLower = uvecLowerASCIIInto(srcB, vm.tmpLower)
-				dst.Str[i] = MakeVecStringViewBytes(vm.tmpLower, &vm.OutArena)
+				if slen <= UVecShortMax {
+					uvecLowerASCIIFixed(srcB, outShort[:slen])
+					dst.Str[i] = MakeVecStringViewBytes(outShort[:slen], &vm.OutArena)
+					continue
+				}
+				off := len(vm.OutArena)
+				if cap(vm.OutArena)-off < slen {
+					grown := make([]byte, off+slen, max(cap(vm.OutArena)*2, off+slen))
+					copy(grown, vm.OutArena)
+					vm.OutArena = grown
+				} else {
+					vm.OutArena = vm.OutArena[:off+slen]
+				}
+				uvecLowerASCIIFixed(srcB, vm.OutArena[off:off+slen])
+				var v VecStringView
+				v.Len = uint32(slen)
+				copy(v.Prefix[:], vm.OutArena[off:off+4])
+				v.Offset = uint64(off)
+				dst.Str[i] = v
 			}
 
 		case UVecOpSubstr:
@@ -465,9 +484,45 @@ func (vm *UniversalVecVM) EvalBatch(prog *UVecProgram, batch *UVecBatch) error {
 			dst.Kind = a.Kind
 			dst.Null = a.Null
 			if a.Kind == UVecTypeDate {
+				hasPrev := false
+				var prevIn, prevOut int64
 				for i := range n {
 					if !dst.Null.IsNull(i) {
-						dst.I64[i] = uvecDateTruncDay(a.I64[i], ins.Unit)
+						v := a.I64[i]
+						if hasPrev && v == prevIn {
+							dst.I64[i] = prevOut
+						} else {
+							prevIn = v
+							prevOut = uvecDateTruncDay(v, ins.Unit)
+							hasPrev = true
+							dst.I64[i] = prevOut
+						}
+					}
+				}
+			} else if ins.Unit == UVecUnitDay || ins.Unit == UVecUnitWeek || ins.Unit == UVecUnitMonth || ins.Unit == UVecUnitQuarter || ins.Unit == UVecUnitYear {
+				hasPrev := false
+				var prevStart, prevEnd, prevOut int64
+				for i := range n {
+					if !dst.Null.IsNull(i) {
+						v := a.I64[i]
+						if hasPrev && v >= prevStart && v < prevEnd {
+							dst.I64[i] = prevOut
+						} else {
+							day := uvecFloorDiv(v, uvecMicrosPerDay)
+							prevStart = day * uvecMicrosPerDay
+							if prevStart <= math.MaxInt64-uvecMicrosPerDay {
+								prevEnd = prevStart + uvecMicrosPerDay
+								hasPrev = true
+							} else {
+								hasPrev = false
+							}
+							if ins.Unit == UVecUnitDay {
+								prevOut = prevStart
+							} else {
+								prevOut = uvecDateTruncDay(day, ins.Unit) * uvecMicrosPerDay
+							}
+							dst.I64[i] = prevOut
+						}
 					}
 				}
 			} else {
@@ -483,9 +538,41 @@ func (vm *UniversalVecVM) EvalBatch(prog *UVecProgram, batch *UVecBatch) error {
 			dst.Kind = UVecTypeInt64
 			dst.Null = a.Null
 			if a.Kind == UVecTypeDate {
+				hasPrev := false
+				var prevIn, prevOut int64
 				for i := range n {
 					if !dst.Null.IsNull(i) {
-						dst.I64[i] = uvecExtractFromDays(a.I64[i], ins.Unit)
+						v := a.I64[i]
+						if hasPrev && v == prevIn {
+							dst.I64[i] = prevOut
+						} else {
+							prevIn = v
+							prevOut = uvecExtractFromDays(v, ins.Unit)
+							hasPrev = true
+							dst.I64[i] = prevOut
+						}
+					}
+				}
+			} else if ins.Unit == UVecUnitYear || ins.Unit == UVecUnitQuarter || ins.Unit == UVecUnitMonth || ins.Unit == UVecUnitDay || ins.Unit == UVecUnitDOW || ins.Unit == UVecUnitDOY {
+				hasPrev := false
+				var prevStart, prevEnd, prevOut int64
+				for i := range n {
+					if !dst.Null.IsNull(i) {
+						v := a.I64[i]
+						if hasPrev && v >= prevStart && v < prevEnd {
+							dst.I64[i] = prevOut
+						} else {
+							day := uvecFloorDiv(v, uvecMicrosPerDay)
+							prevStart = day * uvecMicrosPerDay
+							if prevStart <= math.MaxInt64-uvecMicrosPerDay {
+								prevEnd = prevStart + uvecMicrosPerDay
+								hasPrev = true
+							} else {
+								hasPrev = false
+							}
+							prevOut = uvecExtractFromDays(day, ins.Unit)
+							dst.I64[i] = prevOut
+						}
 					}
 				}
 			} else {

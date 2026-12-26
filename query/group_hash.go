@@ -35,23 +35,16 @@ func (gs *groupedScratch) ensureSeed() {
 }
 
 func mixGroupInt64(seed uint64, v int64) uint64 {
-	x := uint64(v) ^ seed
-	x ^= x >> 33
-	x *= 0xff51afd7ed558ccd
-	x ^= x >> 33
-	x *= 0xc4ceb9fe1a85ec53
-	return x ^ (x >> 33)
+	hi, lo := bits.Mul64(uint64(v)^seed, 0xe7037ed1a0b428db)
+	return hi ^ lo
 }
 
 func mixMultiInt64(seed uint64, nullMask uint8, vals []int64) uint64 {
 	h := seed ^ (uint64(nullMask) * 0x9e3779b97f4a7c15)
 	for _, v := range vals {
-		h ^= uint64(v) + 0x517cc1b727220a95
-		h = bits.RotateLeft64(h, 27) * 0x9ddfea08eb382d69
+		hi, lo := bits.Mul64(uint64(v)^h, 0x9ddfea08eb382d69)
+		h = hi ^ lo
 	}
-	h ^= h >> 33
-	h *= 0xff51afd7ed558ccd
-	h ^= h >> 33
 	return h
 }
 
@@ -183,7 +176,7 @@ func (p *plan) runGroupedMode(
 	}
 	if err != nil {
 		clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
-		w.groups = w.groups[:groupCount]
+		w.groups = resize(w.groups, groupCount)
 		return err
 	}
 
@@ -192,7 +185,7 @@ func (p *plan) runGroupedMode(
 	// documents. Clearing the tail releases those references while preserving
 	// the warmed flat slabs.
 	clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
-	w.groups = w.groups[:groupCount]
+	w.groups = resize(w.groups, groupCount)
 	w.groupOrder = resize(w.groupOrder[:0], groupCount)
 	for i := range w.groupOrder {
 		w.groupOrder[i] = i
@@ -330,7 +323,6 @@ func (p *plan) groupSingleColumn(
 		if nullGID < 0 {
 			nullGID = int32(groupCount)
 			nextCount := groupCount + 1
-			w.groups = resize(w.groups, nextCount)
 			gs.scalars = resize(gs.scalars, nextCount)
 			gs.accs = resize(gs.accs, nextCount*accStride)
 			gs.scalars[nullGID] = *val
@@ -403,7 +395,6 @@ func (p *plan) groupSingleInt64(
 				gid = groupCount
 				nullGID = int32(gid)
 				nextCount := groupCount + 1
-				w.groups = resize(w.groups, nextCount)
 				gs.scalars = resize(gs.scalars, nextCount)
 				gs.accs = resize(gs.accs, nextCount*accStride)
 				gs.scalars[gid] = *val
@@ -435,7 +426,6 @@ func (p *plan) groupSingleInt64(
 					s.gid = int32(gid)
 					s.gen = gen
 					nextCount := groupCount + 1
-					w.groups = resize(w.groups, nextCount)
 					gs.scalars = resize(gs.scalars, nextCount)
 					gs.accs = resize(gs.accs, nextCount*accStride)
 					gs.scalars[gid] = *val
@@ -501,7 +491,6 @@ func (p *plan) groupSingleString(
 				gid = groupCount
 				nullGID = int32(gid)
 				nextCount := groupCount + 1
-				w.groups = resize(w.groups, nextCount)
 				gs.scalars = resize(gs.scalars, nextCount)
 				gs.accs = resize(gs.accs, nextCount*accStride)
 				gs.scalars[gid] = *val
@@ -537,7 +526,6 @@ func (p *plan) groupSingleString(
 					s.gid = int32(gid)
 					s.gen = gen
 					nextCount := groupCount + 1
-					w.groups = resize(w.groups, nextCount)
 					gs.scalars = resize(gs.scalars, nextCount)
 					gs.accs = resize(gs.accs, nextCount*accStride)
 					gs.scalars[gid] = *val
@@ -654,7 +642,6 @@ func (p *plan) groupMultiInt64OrGeneral(
 				s.gid = int32(gid)
 				s.gen = gen
 				nextCount := groupCount + 1
-				w.groups = resize(w.groups, nextCount)
 				gs.scalars = resize(gs.scalars, nextCount*scalarStride)
 				gs.accs = resize(gs.accs, nextCount*accStride)
 				dstScalars := gs.scalars[gid*scalarStride : (gid+1)*scalarStride]
@@ -740,7 +727,6 @@ func (p *plan) groupGeneralFrom(
 		gid := int(id)
 		if !exists {
 			nextCount := groupCount + 1
-			w.groups = resize(w.groups, nextCount)
 			gs.scalars = resize(gs.scalars, nextCount*scalarStride)
 			gs.accs = resize(gs.accs, nextCount*accStride)
 			scalars := gs.scalars[gid*scalarStride : (gid+1)*scalarStride]

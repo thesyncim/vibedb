@@ -149,6 +149,7 @@ type windowExecutor struct {
 	radixOrdKeys      []uint64
 	radixPartNull     []byte
 	radixOrdNull      []byte
+	radixHist         []int
 	deque             []int
 	dequePos          []int32
 	dequeVals         []int64
@@ -328,6 +329,7 @@ func (e *windowExecutor) resetTransient() {
 	e.radixOrdKeys = e.radixOrdKeys[:0]
 	e.radixPartNull = e.radixPartNull[:0]
 	e.radixOrdNull = e.radixOrdNull[:0]
+	e.radixHist = e.radixHist[:0]
 	e.deque = e.deque[:0]
 	e.dequePos = e.dequePos[:0]
 	e.dequeVals = e.dequeVals[:0]
@@ -853,6 +855,16 @@ func (e *windowExecutor) prepare(shape windowExecutionShape, cancel *CancelFlag)
 	} else {
 		e.radixOrdKeys = e.radixOrdKeys[:0]
 		e.radixOrdNull = e.radixOrdNull[:0]
+	}
+	if shape.needsRadixPart || shape.needsRadixOrd {
+		needHist := radix11Passes * radix11Buckets
+		if cap(e.radixHist) < needHist {
+			e.radixHist = make([]int, needHist)
+		} else {
+			e.radixHist = e.radixHist[:needHist]
+		}
+	} else {
+		e.radixHist = e.radixHist[:0]
 	}
 	if shape.needsDeque {
 		if cap(e.deque) < shape.rows {

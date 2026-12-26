@@ -33,10 +33,12 @@ func topNFunc[T any](items []T, k int, cmp func(a, b T) int) []T {
 	for i := k/2 - 1; i >= 0; i-- {
 		topNSiftDown(heap, i, cmp)
 	}
+	rootVal := heap[0]
 	for i := k; i < n; i++ {
-		if cmp(items[i], heap[0]) < 0 {
+		if cmp(items[i], rootVal) < 0 {
 			heap[0], items[i] = items[i], heap[0]
 			topNSiftDown(heap, 0, cmp)
+			rootVal = heap[0]
 		}
 	}
 	for end := k - 1; end > 0; end-- {
@@ -109,19 +111,25 @@ func topNFuncCancelable[T any](
 
 func topNSiftDown[T any](heap []T, root int, cmp func(a, b T) int) {
 	n := len(heap)
+	item := heap[root]
 	for {
 		left := 2*root + 1
 		if left >= n {
 			break
 		}
 		worst := left
-		if right := left + 1; right < n && cmp(heap[left], heap[right]) < 0 {
-			worst = right
+		worstVal := heap[left]
+		if right := left + 1; right < n {
+			if rVal := heap[right]; cmp(worstVal, rVal) < 0 {
+				worst = right
+				worstVal = rVal
+			}
 		}
-		if cmp(heap[root], heap[worst]) >= 0 {
+		if cmp(item, worstVal) >= 0 {
 			break
 		}
-		heap[root], heap[worst] = heap[worst], heap[root]
+		heap[root] = worstVal
 		root = worst
 	}
+	heap[root] = item
 }
