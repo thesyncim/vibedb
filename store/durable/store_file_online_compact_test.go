@@ -2,6 +2,8 @@ package durable
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"testing"
 
@@ -954,5 +956,58 @@ func TestCompactOnlineDirtyLeafCatchupAvoidsStarvation(t *testing.T) {
 		if !bytes.Equal(got2[k], wv) {
 			t.Fatalf("reopened key %q mismatch: got=%q want=%q", k, got2[k], wv)
 		}
+	}
+}
+
+func TestCompactOnlineClearsObserverOnError(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "online-compact-observer-leak-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	opts := testBatchOptions(64)
+	opts.ResidentBytes = 32 << 20
+	opts.MaxRetiredExtents = 1 << 16
+	c, err := Create(file, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	for i := range 64 {
+		k := fmt.Appendf(nil, "k-%04d", i)
+		v := fmt.Appendf(nil, `{"i":%d}`, i)
+		if _, err := c.Put(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Poison the table right after stage build so settleOnlineMigrationBaseLocked
+	// fails before the explicit observer-clear line. CompactOnline must still
+	// clear onlineMigrationDirty and onlineMigrationObserver without panicking.
+	savedHook := onlineCompactionAfterStageBuildHook
+	injected := false
+	onlineCompactionAfterStageBuildHook = func() {
+		if injected {
+			return
+		}
+		injected = true
+		_ = c.poisonJournal(errors.New("injected settle failure"))
+	}
+	defer func() { onlineCompactionAfterStageBuildHook = savedHook }()
+
+	if _, err := c.CompactOnline(); err == nil {
+		t.Fatal("expected CompactOnline error after injected persistence failure")
+	}
+	if !injected {
+		t.Fatal("hook did not fire")
+	}
+	if c.onlineMigrationDirty != nil || c.onlineMigrationObserver != nil {
+		t.Fatalf("online migration observer leaked after error: dirty=%v observer=%v",
+			c.onlineMigrationDirty != nil, c.onlineMigrationObserver != nil)
 	}
 }

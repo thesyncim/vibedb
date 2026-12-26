@@ -1355,3 +1355,44 @@ func TestPrimaryUnifiedOverlayLifecycleNoLeaks(t *testing.T) {
 
 	memlife.AssertDeltaZero(t, before, memlife.TagStoreMem)
 }
+
+func TestPrimaryUnifiedOverlayOversizedKeyLookupFailsClosed(t *testing.T) {
+	overlay := newPrimaryUnifiedOverlay(
+		64<<10, 8, 4*uint64(64<<10+4*4096), 64<<10, 4*4096,
+	)
+	defer overlay.Close()
+
+	shortKey := []byte("abc")
+	const hash = uint64(0x123456789abcdef0)
+	prepared, err := overlay.prepare(
+		1, hash, 1, shortKey, []byte(`{"x":1}`), 0, 1, primaryUnifiedOverlayPut, 0,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlay.publish(prepared)
+
+	// A 65536+3 byte key truncates to uint16(3) == len("abc") without guards.
+	oversized := make([]byte, (1<<16)+len(shortKey))
+	copy(oversized, shortKey)
+
+	if _, disp, _, _ := overlay.lookupWithWide(1, hash, oversized, 1); disp != primaryUnifiedOverlayMissing {
+		t.Fatalf("lookupWithWide(oversized) disp=%v, want missing", disp)
+	}
+	if _, disp, _, _ := overlay.lookupPendingWithWide(1, hash, oversized); disp != primaryUnifiedOverlayMissing {
+		t.Fatalf("lookupPendingWithWide(oversized) disp=%v, want missing", disp)
+	}
+	if _, _, _, _, _, _, _, _, _, hit := overlay.probeDirectSlot(1, hash, oversized, true, 1); hit {
+		t.Fatal("probeDirectSlot(oversized) unexpectedly hit")
+	}
+	if _, ok := overlay.sameSizeReusableRecord(1, hash, oversized, 7, 0, 1); ok {
+		t.Fatal("sameSizeReusableRecord(oversized) unexpectedly matched")
+	}
+	if wide, err := overlay.pendingKeyReservationWide(1, hash, oversized); err != nil || wide {
+		t.Fatalf("pendingKeyReservationWide(oversized) = (%v, %v), want (false, nil)", wide, err)
+	}
+	// The genuine short key must still resolve cleanly.
+	if val, disp, _, _ := overlay.lookupWithWide(1, hash, shortKey, 1); disp != primaryUnifiedOverlayValue || !bytes.Equal(val, []byte(`{"x":1}`)) {
+		t.Fatalf("lookupWithWide(shortKey) = (%q, %v), want value", val, disp)
+	}
+}
