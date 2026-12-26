@@ -31,21 +31,32 @@ type viewOverlayResolver struct {
 
 const viewOverlayIndexThreshold = 8
 
-func (r *viewOverlayResolver) lookup(name string) *viewMeta {
+func (r *viewOverlayResolver) reset() {
+	r.idx.Reset()
+	r.overlay = r.overlay[:0]
+}
+
+func (r *viewOverlayResolver) find(name string) (*viewMeta, bool) {
 	if len(r.overlay) > 0 {
 		if r.idx.Len() != 0 {
 			if slot, ok := r.idx.GetString(name); ok {
-				return r.overlay[slot].meta
+				return r.overlay[slot].meta, true
 			}
 		} else {
 			for i := range r.overlay {
 				if r.overlay[i].name == name {
-					return r.overlay[i].meta
+					return r.overlay[i].meta, true
 				}
 			}
 		}
 	}
-	return r.base[name]
+	meta, ok := r.base[name]
+	return meta, ok
+}
+
+func (r *viewOverlayResolver) lookup(name string) *viewMeta {
+	meta, _ := r.find(name)
+	return meta
 }
 
 func (r *viewOverlayResolver) set(name string, meta *viewMeta) {
@@ -76,20 +87,7 @@ func (r *viewOverlayResolver) set(name string, meta *viewMeta) {
 func (r *viewOverlayResolver) ResolveSQLView(
 	name string,
 ) (query.SQLViewDefinition, bool, error) {
-	if len(r.overlay) > 0 {
-		if r.idx.Len() != 0 {
-			if slot, ok := r.idx.GetString(name); ok {
-				return resolveViewDef(r.overlay[slot].meta, true, name)
-			}
-		} else {
-			for i := range r.overlay {
-				if r.overlay[i].name == name {
-					return resolveViewDef(r.overlay[i].meta, true, name)
-				}
-			}
-		}
-	}
-	meta, ok := r.base[name]
+	meta, ok := r.find(name)
 	return resolveViewDef(meta, ok, name)
 }
 

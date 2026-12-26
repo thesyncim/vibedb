@@ -129,6 +129,52 @@ func compilePropertyGraphFromMeta(name string, meta *propertyGraphMeta) (*proper
 	return propertyGraphFromDefinition(propertyGraphDefFromMeta(name, meta))
 }
 
+func appendSortedGraphNames(dst []string, graphs map[string]*propertyGraphMeta, keep func(*propertyGraphMeta) bool) []string {
+	for name, meta := range graphs {
+		if meta != nil && (keep == nil || keep(meta)) {
+			dst = append(dst, name)
+		}
+	}
+	sort.Strings(dst)
+	return dst
+}
+
+func validatePropertyGraphTables(p *propertyGraph, tables map[string]*table, revalidating bool) error {
+	v, e := tables[p.Vertices], tables[p.Edges]
+	if v == nil || e == nil {
+		if revalidating {
+			return fmt.Errorf("vibedb: SQL catalog property graph %q references missing table", p.Name)
+		}
+		return ErrTableNotFound
+	}
+	if v.meta.isMaterializedView() || e.meta.isMaterializedView() {
+		if revalidating {
+			return fmt.Errorf("vibedb: SQL catalog property graph %q cannot reference a materialized view", p.Name)
+		}
+		return errors.New("vibedb: a property graph requires base tables, not materialized views")
+	}
+	if v.isColumnar() || e.isColumnar() {
+		if revalidating {
+			return fmt.Errorf("vibedb: SQL catalog property graph %q requires row-store tables", p.Name)
+		}
+		return errors.New("vibedb: session graph needs row-store tables")
+	}
+	indexes, err := p.check(v.meta, e.meta)
+	if err != nil {
+		if revalidating {
+			return fmt.Errorf("vibedb: SQL catalog property graph %q: %w", p.Name, err)
+		}
+		return err
+	}
+	if indexes.source == "" {
+		if revalidating {
+			return fmt.Errorf("vibedb: SQL catalog property graph %q requires an exact index on %s%s", p.Name, p.Edges, p.Source)
+		}
+		return fmt.Errorf("vibedb: create an exact index on %s%s for outgoing edges", p.Edges, p.Source)
+	}
+	return nil
+}
+
 func (d *database) validatePropertyGraphCatalog() error {
 	if len(d.catalog.PropertyGraphs) == 0 {
 		return nil
@@ -144,10 +190,7 @@ func (d *database) validatePropertyGraphCatalog() error {
 	if len(d.catalog.PropertyGraphs) > len(stackNames) {
 		names = make([]string, 0, len(d.catalog.PropertyGraphs))
 	}
-	for name := range d.catalog.PropertyGraphs {
-		names = append(names, name)
-	}
-	sort.Strings(names)
+	names = appendSortedGraphNames(names, d.catalog.PropertyGraphs, nil)
 	for _, name := range names {
 		meta := d.catalog.PropertyGraphs[name]
 		if _, exists := d.tables[name]; exists {
@@ -163,22 +206,8 @@ func (d *database) validatePropertyGraphCatalog() error {
 		if err != nil {
 			return fmt.Errorf("vibedb: revalidate SQL catalog property graph %q: %w", name, err)
 		}
-		v, e := d.tables[p.Vertices], d.tables[p.Edges]
-		if v == nil || e == nil {
-			return fmt.Errorf("vibedb: SQL catalog property graph %q references missing table", name)
-		}
-		if v.meta.isMaterializedView() || e.meta.isMaterializedView() {
-			return fmt.Errorf("vibedb: SQL catalog property graph %q cannot reference a materialized view", name)
-		}
-		if v.isColumnar() || e.isColumnar() {
-			return fmt.Errorf("vibedb: SQL catalog property graph %q requires row-store tables", name)
-		}
-		indexes, err := p.check(v.meta, e.meta)
-		if err != nil {
-			return fmt.Errorf("vibedb: SQL catalog property graph %q: %w", name, err)
-		}
-		if indexes.source == "" {
-			return fmt.Errorf("vibedb: SQL catalog property graph %q requires an exact index on %s%s", name, p.Edges, p.Source)
+		if err := validatePropertyGraphTables(p, d.tables, true); err != nil {
+			return err
 		}
 		d.propertyGraphs[name] = p
 	}
@@ -232,7 +261,7 @@ func (c *conn) lookupPersistentPropertyGraphFast(ctx context.Context, name strin
 		epoch = c.db.layoutEpoch.Load()
 	}
 	if epoch != nil {
-		if compiled := epoch.compiledPropertyGraphs[name]; compiled != nil {
+		if compiled := epoch.compiledPropertyGraph(name); compiled != nil {
 			return compiled.graph, compiled, epoch, nil
 		}
 		if epoch.propertyGraphs[name] == nil {
@@ -438,22 +467,8 @@ func (d *database) createPropertyGraphLocked(ctx context.Context, src string, st
 	if err != nil {
 		return result{}, err
 	}
-	v, e := d.tables[p.Vertices], d.tables[p.Edges]
-	if v == nil || e == nil {
-		return result{}, ErrTableNotFound
-	}
-	if v.meta.isMaterializedView() || e.meta.isMaterializedView() {
-		return result{}, errors.New("vibedb: a property graph requires base tables, not materialized views")
-	}
-	if v.isColumnar() || e.isColumnar() {
-		return result{}, errors.New("vibedb: session graph needs row-store tables")
-	}
-	indexes, err := p.check(v.meta, e.meta)
-	if err != nil {
+	if err := validatePropertyGraphTables(p, d.tables, false); err != nil {
 		return result{}, err
-	}
-	if indexes.source == "" {
-		return result{}, fmt.Errorf("vibedb: create an exact index on %s%s for outgoing edges", p.Edges, p.Source)
 	}
 	meta := propertyGraphMetaFromDef(p.SessionGraphDefinition)
 	if d.catalog.PropertyGraphs == nil {
@@ -587,16 +602,12 @@ func (d *database) checkDropIndexPropertyGraphLocked(tableName, indexName string
 		return nil
 	}
 	var stackNames [8]string
-	names := stackNames[:0]
-	for name, meta := range d.catalog.PropertyGraphs {
-		if meta != nil && meta.Edges == tableName {
-			names = append(names, name)
-		}
-	}
+	names := appendSortedGraphNames(stackNames[:0], d.catalog.PropertyGraphs, func(meta *propertyGraphMeta) bool {
+		return meta.Edges == tableName
+	})
 	if len(names) == 0 {
 		return nil
 	}
-	sort.Strings(names)
 	for _, name := range names {
 		meta := d.catalog.PropertyGraphs[name]
 		hasOther := false
@@ -629,16 +640,12 @@ func checkPropertyGraphsForTableAlter(
 		return nil
 	}
 	var stackNames [8]string
-	names := stackNames[:0]
-	for name, meta := range graphs {
-		if meta != nil && (meta.Vertices == tableName || meta.Edges == tableName) {
-			names = append(names, name)
-		}
-	}
+	names := appendSortedGraphNames(stackNames[:0], graphs, func(meta *propertyGraphMeta) bool {
+		return meta.Vertices == tableName || meta.Edges == tableName
+	})
 	if len(names) == 0 {
 		return nil
 	}
-	sort.Strings(names)
 	for _, name := range names {
 		meta := graphs[name]
 		if action == sqlast.AlterRenameTable {
@@ -880,22 +887,8 @@ func (t *tx) execPropertyGraphDDL(ctx context.Context, src string, tree *sqlast.
 	if err != nil {
 		return result{}, err
 	}
-	v, e := effTables[p.Vertices], effTables[p.Edges]
-	if v == nil || e == nil {
-		return result{}, ErrTableNotFound
-	}
-	if v.meta.isMaterializedView() || e.meta.isMaterializedView() {
-		return result{}, errors.New("vibedb: a property graph requires base tables, not materialized views")
-	}
-	if v.isColumnar() || e.isColumnar() {
-		return result{}, errors.New("vibedb: session graph needs row-store tables")
-	}
-	indexes, err := p.check(v.meta, e.meta)
-	if err != nil {
+	if err := validatePropertyGraphTables(p, effTables, false); err != nil {
 		return result{}, err
-	}
-	if indexes.source == "" {
-		return result{}, fmt.Errorf("vibedb: create an exact index on %s%s for outgoing edges", p.Edges, p.Source)
 	}
 	t.recordBasePropertyGraphLocked(p.Name)
 	t.recordBaseTableLocked(p.Vertices)

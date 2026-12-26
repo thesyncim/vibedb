@@ -357,61 +357,61 @@ func (c *catalogFileVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.T
 	return w.RawByteUnchecked('}')
 }
 
-func sortedCatalogKeys[T any](values map[string]*T) []string {
-	names := make([]string, 0, len(values))
+func appendCatalogMap[T any](
+	w vibejson.TrustedAppender,
+	values map[string]*T,
+	appendVal func(vibejson.TrustedAppender, *T) vibejson.TrustedAppender,
+) vibejson.TrustedAppender {
+	w = w.RawByteUnchecked('{')
+	var stackNames [8]string
+	names := stackNames[:0]
+	if len(values) > len(stackNames) {
+		names = make([]string, 0, len(values))
+	}
 	for name := range values {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	return names
+	for ordinal, name := range names {
+		if ordinal != 0 {
+			w = w.RawByteUnchecked(',')
+		}
+		w = w.String(name).RawByteUnchecked(':')
+		if values[name] == nil {
+			w = w.RawUnchecked("null")
+		} else {
+			w = appendVal(w, values[name])
+		}
+	}
+	return w.RawByteUnchecked('}')
+}
+
+func appendTableMetaPtr(w vibejson.TrustedAppender, m *tableMeta) vibejson.TrustedAppender {
+	return appendTableMeta(w, m)
+}
+
+func appendViewMetaPtr(w vibejson.TrustedAppender, m *viewMeta) vibejson.TrustedAppender {
+	return appendViewMeta(w, *m)
+}
+
+func appendPropertyGraphMetaPtr(w vibejson.TrustedAppender, m *propertyGraphMeta) vibejson.TrustedAppender {
+	return appendPropertyGraphMeta(w, *m)
+}
+
+func appendSequenceMetaPtr(w vibejson.TrustedAppender, m *sequenceMeta) vibejson.TrustedAppender {
+	return appendSequenceMeta(w, *m)
 }
 
 func appendCatalogTables(w vibejson.TrustedAppender, values map[string]*tableMeta) vibejson.TrustedAppender {
-	w = w.RawByteUnchecked('{')
-	for ordinal, name := range sortedCatalogKeys(values) {
-		if ordinal != 0 {
-			w = w.RawByteUnchecked(',')
-		}
-		w = w.String(name).RawByteUnchecked(':')
-		if values[name] == nil {
-			w = w.RawUnchecked("null")
-		} else {
-			w = appendTableMeta(w, values[name])
-		}
-	}
-	return w.RawByteUnchecked('}')
+	return appendCatalogMap(w, values, appendTableMetaPtr)
 }
 
 func appendCatalogViews(w vibejson.TrustedAppender, values map[string]*viewMeta) vibejson.TrustedAppender {
-	w = w.RawByteUnchecked('{')
-	for ordinal, name := range sortedCatalogKeys(values) {
-		if ordinal != 0 {
-			w = w.RawByteUnchecked(',')
-		}
-		w = w.String(name).RawByteUnchecked(':')
-		if values[name] == nil {
-			w = w.RawUnchecked("null")
-		} else {
-			w = appendViewMeta(w, *values[name])
-		}
-	}
-	return w.RawByteUnchecked('}')
+	return appendCatalogMap(w, values, appendViewMetaPtr)
 }
 
 func appendCatalogPropertyGraphs(w vibejson.TrustedAppender, values map[string]*propertyGraphMeta) vibejson.TrustedAppender {
-	w = w.RawByteUnchecked('{')
-	for ordinal, name := range sortedCatalogKeys(values) {
-		if ordinal != 0 {
-			w = w.RawByteUnchecked(',')
-		}
-		w = w.String(name).RawByteUnchecked(':')
-		if values[name] == nil {
-			w = w.RawUnchecked("null")
-		} else {
-			w = appendPropertyGraphMeta(w, *values[name])
-		}
-	}
-	return w.RawByteUnchecked('}')
+	return appendCatalogMap(w, values, appendPropertyGraphMetaPtr)
 }
 
 func appendPropertyGraphMeta(w vibejson.TrustedAppender, m propertyGraphMeta) vibejson.TrustedAppender {
@@ -435,19 +435,7 @@ func appendPropertyGraphMeta(w vibejson.TrustedAppender, m propertyGraphMeta) vi
 }
 
 func appendCatalogSequences(w vibejson.TrustedAppender, values map[string]*sequenceMeta) vibejson.TrustedAppender {
-	w = w.RawByteUnchecked('{')
-	for ordinal, name := range sortedCatalogKeys(values) {
-		if ordinal != 0 {
-			w = w.RawByteUnchecked(',')
-		}
-		w = w.String(name).RawByteUnchecked(':')
-		if values[name] == nil {
-			w = w.RawUnchecked("null")
-		} else {
-			w = appendSequenceMeta(w, *values[name])
-		}
-	}
-	return w.RawByteUnchecked('}')
+	return appendCatalogMap(w, values, appendSequenceMetaPtr)
 }
 
 func appendSequenceMeta(w vibejson.TrustedAppender, m sequenceMeta) vibejson.TrustedAppender {
@@ -875,11 +863,16 @@ func decodeCatalogFile(c *vibejson.DecodeCursor, dst *catalogFile) error {
 	return nil
 }
 
-func decodeCatalogTables(c *vibejson.DecodeCursor, dst *map[string]*tableMeta) error {
-	if err := c.BeginObject("SQL catalog tables"); err != nil {
-		return errors.New("vibedb: SQL catalog tables must be a JSON object")
+func decodeCatalogMap[T any](
+	c *vibejson.DecodeCursor,
+	dst *map[string]*T,
+	objLabel, objErr, section, entryLabel string,
+	allowNull bool,
+) error {
+	if err := c.BeginObject(objLabel); err != nil {
+		return errors.New(objErr)
 	}
-	decoded := make(map[string]*tableMeta)
+	decoded := make(map[string]*T)
 	for first := true; ; first = false {
 		name, ok, err := c.NextField(first)
 		if err != nil {
@@ -889,109 +882,93 @@ func decodeCatalogTables(c *vibejson.DecodeCursor, dst *map[string]*tableMeta) e
 			break
 		}
 		if _, duplicate := decoded[name]; duplicate {
-			return duplicateCatalogMember("tables", name)
+			return duplicateCatalogMember(section, name)
 		}
-		if len(name) > maxCatalogTableNameBytes {
-			return errors.New("vibedb: SQL catalog table name exceeds its byte bound")
-		}
-		if err := checkCatalogTableCount(len(decoded) + 1); err != nil {
-			return err
+		var zero *T
+		switch any(zero).(type) {
+		case *propertyGraphMeta:
+			if err := validatePropertyGraphName(name); err != nil {
+				return err
+			}
+			if err := checkCatalogPropertyGraphCount(len(decoded) + 1); err != nil {
+				return err
+			}
+		case *roleMeta:
+			if err := validateCatalogRoleName(name); err != nil {
+				return err
+			}
+			if err := checkCatalogRoleCount(len(decoded) + 1); err != nil {
+				return err
+			}
+		case *tableMeta:
+			if len(name) > maxCatalogTableNameBytes {
+				return errors.New("vibedb: SQL catalog table name exceeds its byte bound")
+			}
+			if err := checkCatalogTableCount(len(decoded) + 1); err != nil {
+				return err
+			}
+		case *viewMeta:
+			if len(name) > maxCatalogTableNameBytes {
+				return errors.New("vibedb: SQL catalog view name exceeds its byte bound")
+			}
+			if err := checkCatalogViewCount(len(decoded) + 1); err != nil {
+				return err
+			}
+		case *sequenceMeta:
+			if len(name) > maxCatalogTableNameBytes {
+				return errors.New("vibedb: SQL catalog sequence name exceeds its byte bound")
+			}
+			if err := checkCatalogSequenceCount(len(decoded) + 1); err != nil {
+				return err
+			}
 		}
 		null, err := c.Null()
 		if err != nil {
 			return err
 		}
 		if null {
+			if !allowNull {
+				return fmt.Errorf("vibedb: SQL catalog %s %q must not be null", entryLabel, name)
+			}
 			decoded[strings.Clone(name)] = nil
 			continue
 		}
-		meta := new(tableMeta)
-		if err := decodeTableMetaVibe(c, meta); err != nil {
-			return fmt.Errorf("table %q: %w", name, err)
+		meta := new(T)
+		switch m := any(meta).(type) {
+		case *tableMeta:
+			err = decodeTableMetaVibe(c, m)
+		case *viewMeta:
+			err = decodeViewMetaVibe(c, m)
+		case *propertyGraphMeta:
+			err = decodePropertyGraphMetaVibe(c, m)
+		case *sequenceMeta:
+			err = decodeSequenceMetaVibe(c, m)
+		case *roleMeta:
+			err = decodeRoleMetaVibe(c, m)
+		}
+		if err != nil {
+			return fmt.Errorf("%s %q: %w", entryLabel, name, err)
 		}
 		decoded[strings.Clone(name)] = meta
 	}
 	*dst = decoded
 	return nil
+}
+
+func decodeCatalogTables(c *vibejson.DecodeCursor, dst *map[string]*tableMeta) error {
+	return decodeCatalogMap(c, dst, "SQL catalog tables", "vibedb: SQL catalog tables must be a JSON object", "tables", "table", true)
 }
 
 func decodeCatalogViews(c *vibejson.DecodeCursor, dst *map[string]*viewMeta) error {
-	if err := c.BeginObject("SQL catalog views"); err != nil {
-		return errors.New("vibedb: SQL catalog views must be a JSON object")
-	}
-	decoded := make(map[string]*viewMeta)
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		if _, duplicate := decoded[name]; duplicate {
-			return duplicateCatalogMember("views", name)
-		}
-		if len(name) > maxCatalogTableNameBytes {
-			return errors.New("vibedb: SQL catalog view name exceeds its byte bound")
-		}
-		if err := checkCatalogViewCount(len(decoded) + 1); err != nil {
-			return err
-		}
-		null, err := c.Null()
-		if err != nil {
-			return err
-		}
-		if null {
-			decoded[strings.Clone(name)] = nil
-			continue
-		}
-		meta := new(viewMeta)
-		if err := decodeViewMetaVibe(c, meta); err != nil {
-			return fmt.Errorf("view %q: %w", name, err)
-		}
-		decoded[strings.Clone(name)] = meta
-	}
-	*dst = decoded
-	return nil
+	return decodeCatalogMap(c, dst, "SQL catalog views", "vibedb: SQL catalog views must be a JSON object", "views", "view", true)
 }
 
 func decodeCatalogPropertyGraphs(c *vibejson.DecodeCursor, dst *map[string]*propertyGraphMeta) error {
-	if err := c.BeginObject("SQL catalog property graphs"); err != nil {
-		return errors.New("vibedb: SQL catalog property graphs must be a JSON object")
-	}
-	decoded := make(map[string]*propertyGraphMeta)
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		if _, duplicate := decoded[name]; duplicate {
-			return duplicateCatalogMember("property_graphs", name)
-		}
-		if err := validatePropertyGraphName(name); err != nil {
-			return err
-		}
-		if err := checkCatalogPropertyGraphCount(len(decoded) + 1); err != nil {
-			return err
-		}
-		null, err := c.Null()
-		if err != nil {
-			return err
-		}
-		if null {
-			return fmt.Errorf("vibedb: SQL catalog property graph %q must not be null", name)
-		}
-		meta := new(propertyGraphMeta)
-		if err := decodePropertyGraphMetaVibe(c, meta); err != nil {
-			return fmt.Errorf("property graph %q: %w", name, err)
-		}
-		decoded[strings.Clone(name)] = meta
-	}
-	*dst = decoded
-	return nil
+	return decodeCatalogMap(c, dst, "SQL catalog property graphs", "vibedb: SQL catalog property graphs must be a JSON object", "property_graphs", "property graph", false)
+}
+
+func decodeCatalogSequences(c *vibejson.DecodeCursor, dst *map[string]*sequenceMeta) error {
+	return decodeCatalogMap(c, dst, "SQL catalog sequences", "vibedb: SQL catalog sequences must be a JSON object", "sequences", "sequence", true)
 }
 
 func decodePropertyGraphMetaVibe(c *vibejson.DecodeCursor, dst *propertyGraphMeta) error {
@@ -1055,46 +1032,6 @@ func decodePropertyGraphMetaVibe(c *vibejson.DecodeCursor, dst *propertyGraphMet
 	}
 	if len(JoinPropertyGraphPredicate(decoded.EdgeAlias, decoded.EdgeWhere)) > maxCatalogPropertyGraphPredicateBytes {
 		return fmt.Errorf("vibedb: property graph edge predicate exceeds %d bytes", maxCatalogPropertyGraphPredicateBytes)
-	}
-	*dst = decoded
-	return nil
-}
-
-func decodeCatalogSequences(c *vibejson.DecodeCursor, dst *map[string]*sequenceMeta) error {
-	if err := c.BeginObject("SQL catalog sequences"); err != nil {
-		return errors.New("vibedb: SQL catalog sequences must be a JSON object")
-	}
-	decoded := make(map[string]*sequenceMeta)
-	for first := true; ; first = false {
-		name, ok, err := c.NextField(first)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			break
-		}
-		if _, duplicate := decoded[name]; duplicate {
-			return duplicateCatalogMember("sequences", name)
-		}
-		if len(name) > maxCatalogTableNameBytes {
-			return errors.New("vibedb: SQL catalog sequence name exceeds its byte bound")
-		}
-		if err := checkCatalogSequenceCount(len(decoded) + 1); err != nil {
-			return err
-		}
-		null, err := c.Null()
-		if err != nil {
-			return err
-		}
-		if null {
-			decoded[strings.Clone(name)] = nil
-			continue
-		}
-		meta := new(sequenceMeta)
-		if err := decodeSequenceMetaVibe(c, meta); err != nil {
-			return fmt.Errorf("sequence %q: %w", name, err)
-		}
-		decoded[strings.Clone(name)] = meta
 	}
 	*dst = decoded
 	return nil
