@@ -12,6 +12,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -385,8 +386,8 @@ func writeReports(path string, rep *report) error {
 	if err != nil {
 		return err
 	}
-	writeMarkdown(f, rep)
-	if err := f.Close(); err != nil {
+	writeErr := writeMarkdown(f, rep)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return err
 	}
 	log.Printf("wrote %s and %s", path, mdPath)

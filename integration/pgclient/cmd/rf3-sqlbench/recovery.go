@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -23,12 +24,12 @@ type recoveryOracle struct {
 	Scores            [][]int  `json:"scores"`
 }
 
-func writeRecoveryOracle(c config, tables []string, scores [][]int) error {
+func writeRecoveryOracle(c config, tables []string, scores [][]int) (err error) {
 	file, err := os.OpenFile(c.recoveryOracle, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { err = errors.Join(err, file.Close()) }()
 	oracle := recoveryOracle{
 		Version: 1, Engine: c.engine, Rows: c.rows, Tables: tables,
 		Payload: payload, PayloadMode: c.payloadMode,

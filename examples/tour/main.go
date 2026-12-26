@@ -248,14 +248,14 @@ func stopNames(ctx context.Context, db vibedb.DB) (map[int64]string, error) {
 // route asks for the fastest path from Harbor to Airport. graph_path returns
 // the stop ids as a JSON array, and graph_cost the total of the weight column.
 // Both projections share one search.
-func route(ctx context.Context, db vibedb.DB, names map[int64]string) (string, error) {
+func route(ctx context.Context, db vibedb.DB, names map[int64]string) (summary string, err error) {
 	const fastest = `SELECT graph_path('city', ?, ?, 'minutes'),
 		graph_cost('city', ?, ?, 'minutes')`
 	rows, err := db.Query(ctx, fastest, harbor, airport, harbor, airport)
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
+	defer func() { err = errors.Join(err, rows.Close()) }()
 	if !rows.Next() || rows.Cell(0).IsNull() {
 		return "no route", nil
 	}

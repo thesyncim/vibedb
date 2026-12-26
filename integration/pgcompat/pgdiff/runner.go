@@ -234,6 +234,18 @@ func RunWithDialers(ctx context.Context, cfg Config, pgDialer, vibeDialer Endpoi
 	return report, nil
 }
 
+func dialWithTimeout(ctx context.Context, timeout time.Duration, dial EndpointDialer) (*Client, error) {
+	dctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return dial(dctx)
+}
+
+func execWithTimeout(ctx context.Context, timeout time.Duration, client *Client, sql string) (QueryResult, error) {
+	qctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return client.Exec(qctx, sql)
+}
+
 func runSession(
 	ctx context.Context,
 	cfg Config,
@@ -241,17 +253,13 @@ func runSession(
 	pgDialer, vibeDialer EndpointDialer,
 	report *Report,
 ) (*Mismatch, error) {
-	dialCtx, cancelDial := context.WithTimeout(ctx, cfg.QueryTimeout)
-	pgClient, err := pgDialer(dialCtx)
-	cancelDial()
+	pgClient, err := dialWithTimeout(ctx, cfg.QueryTimeout, pgDialer)
 	if err != nil {
 		return nil, fmt.Errorf("connect postgres: %w", err)
 	}
 	defer func() { _ = pgClient.Close() }()
 
-	dialCtx2, cancelDial2 := context.WithTimeout(ctx, cfg.QueryTimeout)
-	vibeClient, err := vibeDialer(dialCtx2)
-	cancelDial2()
+	vibeClient, err := dialWithTimeout(ctx, cfg.QueryTimeout, vibeDialer)
 	if err != nil {
 		return nil, fmt.Errorf("connect vibedb: %w", err)
 	}
@@ -279,16 +287,12 @@ func runSession(
 	history := make([]string, 0, len(plan.Setup))
 
 	for idx, stmt := range all {
-		qCtx, cancel := context.WithTimeout(ctx, cfg.QueryTimeout)
-		pgRes, pgErr := pgClient.Exec(qCtx, stmt.SQL)
-		cancel()
+		pgRes, pgErr := execWithTimeout(ctx, cfg.QueryTimeout, pgClient, stmt.SQL)
 		if pgErr != nil {
 			return nil, fmt.Errorf("postgres transport error at step %d (%s): %w", idx, stmt.SQL, pgErr)
 		}
 
-		qCtx2, cancel2 := context.WithTimeout(ctx, cfg.QueryTimeout)
-		vibeRes, vibeErr := vibeClient.Exec(qCtx2, stmt.SQL)
-		cancel2()
+		vibeRes, vibeErr := execWithTimeout(ctx, cfg.QueryTimeout, vibeClient, stmt.SQL)
 		if vibeErr != nil {
 			return nil, fmt.Errorf("vibedb transport error at step %d (%s): %w", idx, stmt.SQL, vibeErr)
 		}

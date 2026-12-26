@@ -317,15 +317,17 @@ func isPGErrorCode(err error, codes ...string) bool {
 // live 3-node RF3 `vibedb cluster dev` instance running across all TestORM*
 // suites in a single `go test` invocation.
 type sharedORMClusterManager struct {
-	multi   bool
-	peers   []string
-	mu      sync.Mutex
-	started bool
-	initErr error
-	dsn     string
-	log     *processLog
-	root    string
-	cmd     *exec.Cmd
+	prefix    string
+	extraArgs []string
+	multi     bool
+	peers     []string
+	mu        sync.Mutex
+	started   bool
+	initErr   error
+	dsn       string
+	log       *processLog
+	root      string
+	cmd       *exec.Cmd
 }
 
 var sharedORMCluster = &sharedORMClusterManager{}
@@ -344,16 +346,25 @@ func acquireSharedORMCluster(t testing.TB) (string, *processLog) {
 	return sharedORMCluster.dsn, sharedORMCluster.log
 }
 
-func (m *sharedORMClusterManager) startLocked() error {
+func (m *sharedORMClusterManager) startLocked() (retErr error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	// Keep the cluster root short for Unix domain sockets.
-	root, err := os.MkdirTemp("/tmp", "vdb-orm-")
+	prefix := m.prefix
+	if prefix == "" {
+		prefix = "vdb-orm-"
+	}
+	root, err := os.MkdirTemp("/tmp", prefix)
 	if err != nil {
 		return err
 	}
 	m.root = root
+	defer func() {
+		if retErr != nil {
+			m.stopLocked()
+		}
+	}()
 	bin := filepath.Join(root, "bin")
 	if err := os.MkdirAll(bin, 0o700); err != nil {
 		return err
@@ -382,9 +393,9 @@ func (m *sharedORMClusterManager) startLocked() error {
 		for range 2 {
 			peer, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
-				listener.Close()
+				_ = listener.Close()
 				for _, p := range listeners {
-					p.Close()
+					_ = p.Close()
 				}
 				return err
 			}
@@ -393,13 +404,16 @@ func (m *sharedORMClusterManager) startLocked() error {
 			listeners = append(listeners, peer)
 		}
 		for _, p := range listeners {
-			p.Close()
+			_ = p.Close()
 		}
 		pgArgs = []string{"--pg-listens", strings.Join(addresses, ",")}
 	}
 	_ = listener.Close()
 
-	cluster := exec.Command(filepath.Join(bin, "vibedb"), append([]string{"cluster", "dev", "--root", filepath.Join(root, "state")}, pgArgs...)...)
+	clusterArgs := []string{"cluster", "dev", "--root", filepath.Join(root, "state")}
+	clusterArgs = append(clusterArgs, pgArgs...)
+	clusterArgs = append(clusterArgs, m.extraArgs...)
+	cluster := exec.Command(filepath.Join(bin, "vibedb"), clusterArgs...)
 	output, err := cluster.StdoutPipe()
 	if err != nil {
 		return err
@@ -429,7 +443,6 @@ func (m *sharedORMClusterManager) startLocked() error {
 	select {
 	case <-ready:
 	case <-ctx.Done():
-		m.stopLocked()
 		return fmt.Errorf("cluster did not become ready:\n%s", log.String())
 	}
 	m.dsn = fmt.Sprintf("postgres://local@%s/vibedb?sslmode=disable", address)

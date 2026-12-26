@@ -266,6 +266,7 @@ func newLoopbackPGWireEngine(path string, conns int) (*pgxEngine, error) {
 	e, err := newPGXEngine("vibedb", url, false)
 	if err != nil {
 		_ = srv.Close()
+		wg.Wait()
 		_ = db.Close()
 		return nil, err
 	}

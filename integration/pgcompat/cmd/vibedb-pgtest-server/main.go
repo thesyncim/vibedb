@@ -95,5 +95,9 @@ func writeReadyFile(path, address string) error {
 	if err := os.WriteFile(temporary, []byte(address+"\n"), 0o600); err != nil {
 		return err
 	}
-	return os.Rename(temporary, path)
+	if err := os.Rename(temporary, path); err != nil {
+		_ = os.Remove(temporary)
+		return err
+	}
+	return nil
 }
