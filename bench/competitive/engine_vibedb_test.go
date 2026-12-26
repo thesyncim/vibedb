@@ -26,7 +26,14 @@ func TestVibeDBSameSizeUsesCompactColumnPatch(t *testing.T) {
 			t.Fatalf("put %d: %v", i, err)
 		}
 	}
+	// The updates stay in the overlay until something folds it.
+	if err := v.coll.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	stats := v.coll.Stats()
+	if stats.PrimaryOverlayCheckpointFolds == beforeStats.PrimaryOverlayCheckpointFolds {
+		t.Fatal("flush did not fold the pending updates")
+	}
 	if stats.ConcurrentPrimaryScalarPatches ==
 		beforeStats.ConcurrentPrimaryScalarPatches {
 		t.Fatalf(
@@ -38,7 +45,7 @@ func TestVibeDBSameSizeUsesCompactColumnPatch(t *testing.T) {
 	if stats.PrimaryCompactColumnPatches == beforeStats.PrimaryCompactColumnPatches {
 		t.Fatalf(
 			"same-size workload did not engage compact column patching (attempts=%d folds=%d)",
-			stats.PrimaryCompactColumnPatchAttempts, stats.PrimaryOverlayFolds,
+			stats.PrimaryCompactColumnPatchAttempts, stats.PrimaryOverlayCheckpointFolds,
 		)
 	}
 }
