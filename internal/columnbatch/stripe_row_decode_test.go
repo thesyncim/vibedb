@@ -256,7 +256,7 @@ func TestDecodeRowProjectedParityAllEncodings(t *testing.T) {
 				for _, e := range encs {
 					seen[e] = true
 				}
-				for _, want := range []Encoding{EncConst, EncRLE, EncDeltaFOR, EncDict, EncRaw, EncLZ4, EncAllNull} {
+				for _, want := range []Encoding{EncConst, EncRLE, EncDeltaFOR, EncDoD, EncDictHash, EncRaw, EncLZ4, EncAllNull} {
 					if !seen[want] {
 						t.Fatalf("expected encoding %v in 512-row corpus, saw %v", want, encs)
 					}
