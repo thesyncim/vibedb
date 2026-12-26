@@ -684,6 +684,9 @@ func (c *Table) openRecoveryJournalLocked(
 	journal.SetSyncCounters(c.syncCounters)
 	journal.SetSyncDeferral(c.syncDeferral)
 	c.journal = journal
+	if c.syncJournalLane() || c.bufferedJournalAckLane() {
+		_ = journal.SetBufferedWrites(true)
+	}
 	c.journalReady.Store(true)
 	c.journalDeltaGeneration.Store(rootGeneration)
 	c.journalDeltaAppendedGeneration.Store(rootGeneration)

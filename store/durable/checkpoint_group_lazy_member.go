@@ -517,8 +517,8 @@ func (g *CheckpointGroup) addMemberLegacyLocked(member NamedTable) error {
 		_ = oldFile.Close()
 	}
 
-	if g.opts.BufferedJournalWrites && c.journal != nil {
-		_ = c.journal.SetBufferedWrites(true)
+	if c.journal != nil {
+		_ = c.journal.SetBufferedWrites(g.opts.BufferedJournalWrites)
 	}
 	if !g.walBacked {
 		pinCheckpointGroupAdaptiveJournalLocked(c)

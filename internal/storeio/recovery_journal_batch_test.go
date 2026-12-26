@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/alloctest"
 )
 
 // TestRecoveryBatchRecordRoundTrip proves a batch record encodes every entry
@@ -222,5 +225,82 @@ func TestRecoveryBatchPreparedPlanFailsClosedAfterLengthChange(t *testing.T) {
 	if rj.cursor != cursor || rj.nextSequence != sequence {
 		t.Fatalf("journal advanced after rejected plan: cursor %d->%d sequence %d->%d",
 			cursor, rj.cursor, sequence, rj.nextSequence)
+	}
+}
+
+func TestRecoveryJournalLazyVJWCompressorAndBufferedSyncOrder(t *testing.T) {
+	rj, _ := createTestJournal(t, 1<<20)
+	defer rj.Close()
+
+	if err := rj.SetBufferedWrites(true); err != nil {
+		t.Fatalf("SetBufferedWrites(true): %v", err)
+	}
+
+	var events []string
+	rj.writeAt = func(p []byte, _ int64) (int, error) {
+		events = append(events, "write")
+		return len(p), nil
+	}
+	rj.journalSync = func(_ *os.File) error {
+		events = append(events, "sync")
+		return nil
+	}
+
+	entries := make([]RecoveryBatchEntry, 16)
+	for i := range entries {
+		entries[i] = RecoveryBatchEntry{
+			Kind:  recoveryRecordKindPut,
+			Key:   []byte(fmt.Sprintf("item/%06d", i)),
+			Value: []byte(`{"grp":1,"val":42,"body":"distributed consensus raft quorum log replication"}`),
+		}
+	}
+	plan, err := rj.PrepareBatch(entries)
+	if err != nil {
+		t.Fatalf("PrepareBatch: %v", err)
+	}
+
+	// Buffered append must coalesce in user space without issuing pwrite.
+	if _, err := rj.AppendPreparedBatch(2, entries, plan); err != nil {
+		t.Fatalf("AppendPreparedBatch(1): %v", err)
+	}
+	if _, err := rj.AppendPreparedBatch(3, entries, plan); err != nil {
+		t.Fatalf("AppendPreparedBatch(2): %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("expected 0 writes before Sync, got %v", events)
+	}
+	if rj.vjwCompressor == nil {
+		t.Fatal("expected lazy vjwCompressor to be initialized after compressed batch")
+	}
+	comp := rj.vjwCompressor
+
+	// Sync must flush coalesced bytes strictly before issuing the OS barrier.
+	if err := rj.Sync(false); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if len(events) != 2 || events[0] != "write" || events[1] != "sync" {
+		t.Fatalf("expected [write sync], got %v", events)
+	}
+
+	// Forced GC must not evict the journal's lazy compressor; warm path is 0 allocs.
+	runtime.GC()
+	runtime.GC()
+	if rj.vjwCompressor != comp {
+		t.Fatal("lazy vjwCompressor was replaced across GC")
+	}
+	allocs := alloctest.PerRun(50, func() {
+		rj.cursor = 0
+		rj.family = recoveryRecordFamilyEmpty
+		rj.atomicLastGeneration = 0
+		rj.atomicLastKind = 0
+		if _, err := rj.AppendPreparedBatch(2, entries, plan); err != nil {
+			t.Fatalf("warm AppendPreparedBatch: %v", err)
+		}
+		if err := rj.Flush(); err != nil {
+			t.Fatalf("warm Flush: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("warm AppendPreparedBatch+Flush allocs = %.2f, want 0", allocs)
 	}
 }

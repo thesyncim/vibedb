@@ -1423,14 +1423,23 @@ type primaryExactFoldScratch struct {
 	keyOffsets []int
 }
 
-// primaryExactFoldScratchSlot retains one reusable scratch slab across GC
-// cycles so low GOGC (e.g. GOGC=25) does not wipe a sync.Pool between
-// consecutive leaf splits and trigger multi-MB mallocgcLarge/madvise churn.
-var primaryExactFoldScratchSlot atomic.Pointer[primaryExactFoldScratch]
+// primaryExactFoldScratchSlot and primaryExactFoldScratchOverflow retain
+// reusable scratch slabs across GC cycles so low GOGC (e.g. GOGC=25) does not
+// wipe a sync.Pool between consecutive leaf splits and trigger multi-MB
+// mallocgcLarge/madvise churn.
+var (
+	primaryExactFoldScratchSlot     atomic.Pointer[primaryExactFoldScratch]
+	primaryExactFoldScratchOverflow [3]atomic.Pointer[primaryExactFoldScratch]
+)
 
 func getPrimaryExactFoldScratch() *primaryExactFoldScratch {
 	if p := primaryExactFoldScratchSlot.Swap(nil); p != nil {
 		return p
+	}
+	for i := range primaryExactFoldScratchOverflow {
+		if p := primaryExactFoldScratchOverflow[i].Swap(nil); p != nil {
+			return p
+		}
 	}
 	return &primaryExactFoldScratch{}
 }
@@ -1471,7 +1480,14 @@ func putPrimaryExactFoldScratch(sc *primaryExactFoldScratch) {
 	if sc.terms == nil && sc.postings == nil && sc.keyArena == nil && sc.keyOffsets == nil {
 		return
 	}
-	primaryExactFoldScratchSlot.CompareAndSwap(nil, sc)
+	if primaryExactFoldScratchSlot.CompareAndSwap(nil, sc) {
+		return
+	}
+	for i := range primaryExactFoldScratchOverflow {
+		if primaryExactFoldScratchOverflow[i].CompareAndSwap(nil, sc) {
+			return
+		}
+	}
 }
 
 func growFoldCap(cur, need int) int {
