@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 func testLedger(t *testing.T, bound uint64) *Ledger {
@@ -253,5 +255,29 @@ func TestPageCacheReserveAtLeastExceedsShareOnlyByTheMinimum(t *testing.T) {
 	}
 	if share.OverShare() != 0 {
 		t.Fatal("release left an excess grant")
+	}
+}
+
+func TestLedgerStatsIncludesOffHeapMemlife(t *testing.T) {
+	ledger := testLedger(t, 128<<20)
+	before := ledger.Stats().OffHeap
+	const sz = 16 << 10
+	memlife.AddLive(memlife.TagCowBranch, sz)
+	mid := ledger.Stats().OffHeap
+	if mid.Tags[memlife.TagCowBranch].LiveBytes != before.Tags[memlife.TagCowBranch].LiveBytes+sz {
+		memlife.SubLive(memlife.TagCowBranch, sz)
+		t.Fatalf("OffHeap TagCowBranch live = %d, want %d", mid.Tags[memlife.TagCowBranch].LiveBytes, before.Tags[memlife.TagCowBranch].LiveBytes+sz)
+	}
+	if mid.TotalPeakBytes < mid.TotalLiveBytes {
+		memlife.SubLive(memlife.TagCowBranch, sz)
+		t.Fatalf("OffHeap peak %d < live %d", mid.TotalPeakBytes, mid.TotalLiveBytes)
+	}
+	memlife.SubLive(memlife.TagCowBranch, sz)
+	after := ledger.Stats().OffHeap
+	if after.Tags[memlife.TagCowBranch].LiveBytes != before.Tags[memlife.TagCowBranch].LiveBytes {
+		t.Fatalf("OffHeap TagCowBranch live after SubLive = %d, want %d", after.Tags[memlife.TagCowBranch].LiveBytes, before.Tags[memlife.TagCowBranch].LiveBytes)
+	}
+	if a := testing.AllocsPerRun(200, func() { _ = ledger.Stats() }); a != 0 {
+		t.Fatalf("Ledger.Stats allocs = %.2f, want 0", a)
 	}
 }

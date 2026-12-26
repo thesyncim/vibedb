@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // ErrQueryMemory is the sentinel of every query-share refusal.
@@ -688,6 +690,7 @@ type Stats struct {
 	PendingShedBytes      int64
 	ReleaseThresholdBytes int64
 	ShedTargetBytes       int64
+	OffHeap               memlife.Stats
 }
 
 // Stats returns the current charges and shed counters. It is completely
@@ -712,6 +715,7 @@ func (l *Ledger) Stats() Stats {
 		PendingShedBytes:      l.pendingShed.Load(),
 		ReleaseThresholdBytes: int64(l.plan.ReleaseBytes()),
 		ShedTargetBytes:       l.shedTarget.Load(),
+		OffHeap:               memlife.Snapshot(),
 	}
 	for id := range l.shares {
 		stats.Charged[id] = l.shares[id].Used()

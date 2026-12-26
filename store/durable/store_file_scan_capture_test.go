@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"runtime"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
@@ -133,5 +134,75 @@ func TestPrimaryCurrentScanOverlayCaptureAfterDisplacingLeafFolds(t *testing.T) 
 	defer releasePrimaryCurrentScanOverlayCapture(got)
 	if a, b := got.head(first), got.head(second); a != 0 || b != 2 {
 		t.Fatalf("heads = %d, %d, want 0, 2", a, b)
+	}
+}
+
+func TestPrimaryCurrentScanCaptureCacheSurvivesGCAndBoundsCap(t *testing.T) {
+	DrainPrimaryCurrentScanCaptureCache()
+	t.Cleanup(DrainPrimaryCurrentScanCaptureCache)
+
+	ptrs := make([]*primaryCurrentScanOverlayCapture, primaryCurrentScanCaptureCacheCap+3)
+	for i := range ptrs {
+		ptrs[i] = new(primaryCurrentScanOverlayCapture)
+		releasePrimaryCurrentScanOverlayCapture(ptrs[i])
+	}
+	retained := 0
+	for i := range primaryCurrentScanCaptureSlots {
+		if primaryCurrentScanCaptureSlots[i].Load() != nil {
+			retained++
+		}
+	}
+	if retained != primaryCurrentScanCaptureCacheCap {
+		t.Fatalf("retained %d capture dirs, want cap %d", retained, primaryCurrentScanCaptureCacheCap)
+	}
+
+	runtime.GC()
+	runtime.GC()
+	got := acquirePrimaryCurrentScanOverlayCapture()
+	found := false
+	for i := range primaryCurrentScanCaptureCacheCap {
+		if got == ptrs[i] {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("cached overlay capture directory was dropped across GC")
+	}
+	releasePrimaryCurrentScanOverlayCapture(got)
+
+	if a := alloctest.PerRun(500, func() {
+		d := acquirePrimaryCurrentScanOverlayCapture()
+		releasePrimaryCurrentScanOverlayCapture(d)
+	}); a != 0 {
+		t.Fatalf("warm capture acquire/release allocs = %.2f, want 0", a)
+	}
+
+	DrainPrimaryCurrentScanCaptureCache()
+	for i := range primaryCurrentScanCaptureSlots {
+		if primaryCurrentScanCaptureSlots[i].Load() != nil {
+			t.Fatalf("slot %d still populated after DrainPrimaryCurrentScanCaptureCache", i)
+		}
+	}
+}
+
+func BenchmarkPrimaryCurrentScanOverlayCaptureDirty(b *testing.B) {
+	overlay := newPrimaryUnifiedOverlay(1<<20, 16, 4<<20, 4096, 4096)
+	overlay.directoryReady.Store(true)
+	const bucketA = storeio.BucketID(11)
+	mask := uint32(primaryUnifiedOverlayBucketTable - 1)
+	slotA := primaryUnifiedOverlayBucketHash(bucketA) & mask
+	overlay.records[0] = primaryUnifiedOverlayRecord{generation: 2, bucket: uint32(bucketA)}
+	overlay.setBucketHead(slotA, 1)
+	overlay.bucketCount.Store(1)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		got, err := capturePrimaryCurrentScanOverlay(nil, overlay)
+		if err != nil || got == nil {
+			b.Fatal(err)
+		}
+		releasePrimaryCurrentScanOverlayCapture(got)
 	}
 }

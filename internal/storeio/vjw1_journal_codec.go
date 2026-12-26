@@ -3,7 +3,7 @@ package storeio
 import (
 	"bytes"
 	"encoding/binary"
-	"sync"
+	"sync/atomic"
 
 	"github.com/pierrec/lz4/v4"
 )
@@ -31,11 +31,39 @@ const (
 	vjwBatchMinCompressEntries = 1
 )
 
-// vjwCompressorPool lazily pools *lz4.Compressor instances so RecoveryJournal
-// carries zero unconditional 139 KiB embedded compressor state while steady-state
-// compressed appends run with 0 allocs/op.
-var vjwCompressorPool = sync.Pool{
-	New: func() any { return new(lz4.Compressor) },
+// vjwCompressorCacheCap bounds retained *lz4.Compressor instances (~139 KiB
+// each) across GC cycles so low GOGC does not wipe a sync.Pool and churn
+// multi-MiB allocations while keeping retained memory strictly bounded.
+const vjwCompressorCacheCap = 4
+
+var vjwCompressorSlots [vjwCompressorCacheCap]atomic.Pointer[lz4.Compressor]
+
+func getVJWCompressor() *lz4.Compressor {
+	for i := range vjwCompressorSlots {
+		if c := vjwCompressorSlots[i].Swap(nil); c != nil {
+			return c
+		}
+	}
+	return new(lz4.Compressor)
+}
+
+func putVJWCompressor(c *lz4.Compressor) {
+	if c == nil {
+		return
+	}
+	for i := range vjwCompressorSlots {
+		if vjwCompressorSlots[i].CompareAndSwap(nil, c) {
+			return
+		}
+	}
+}
+
+// DrainVJWCompressorCache drops all cached *lz4.Compressor instances so callers
+// or tests can reclaim retained memory explicitly.
+func DrainVJWCompressorCache() {
+	for i := range vjwCompressorSlots {
+		vjwCompressorSlots[i].Store(nil)
+	}
 }
 
 // vjwDecodeScratch owns reusable decompression and front-code key reconstruction
@@ -137,9 +165,9 @@ func encodeVJWBatchBody(
 	}
 	comp := compScratch[:needComp]
 
-	compressor := vjwCompressorPool.Get().(*lz4.Compressor)
+	compressor := getVJWCompressor()
 	n, err := compressor.CompressBlock(raw, comp[vjwBatchHeaderSize:])
-	vjwCompressorPool.Put(compressor)
+	putVJWCompressor(compressor)
 	if err != nil || n <= 0 || n >= rawLen {
 		return nil, raw, compScratch, 0, false
 	}

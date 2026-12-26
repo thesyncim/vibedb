@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"golang.org/x/sys/unix"
 )
@@ -64,14 +66,26 @@ func openMmapNoFollow(path string) (*storeio.MmapRegion, func() error, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("lexstats: mmap %q: %w", path, err)
 	}
+	trackID := memlife.RecordAlloc(memlife.TagStoreIOArena, uint64(cap(mapped)))
 	clamped := mapped[:n:n]
 	region, err := storeio.NewReadOnlyRegionFromBytes(clamped)
 	if err != nil {
-		_ = unix.Munmap(mapped)
+		if unix.Munmap(mapped) == nil {
+			memlife.RecordFree(memlife.TagStoreIOArena, trackID, uint64(cap(mapped)))
+		}
 		return nil, nil, mapStoreIOErr(err)
 	}
+	var unmapped atomic.Bool
 	unmap := func() error {
-		return unix.Munmap(mapped)
+		if !unmapped.CompareAndSwap(false, true) {
+			return nil
+		}
+		if err := unix.Munmap(mapped); err != nil {
+			unmapped.Store(false)
+			return err
+		}
+		memlife.RecordFree(memlife.TagStoreIOArena, trackID, uint64(cap(mapped)))
+		return nil
 	}
 	return region, unmap, nil
 }

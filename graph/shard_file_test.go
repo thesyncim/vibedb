@@ -6,6 +6,9 @@ import (
 	"os"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
+	"github.com/thesyncim/vibedb/internal/vgraph"
 )
 
 func fileShard(t testing.TB, dir string, v TraversalSource, start, end NodeID) *FileTraversalShard {
@@ -161,4 +164,48 @@ func TestFileShardLargeRow(t *testing.T) {
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatal(err, len(got), len(want))
 	}
+}
+
+func TestMapShardFileAndGraphWorkMemLifecycle(t *testing.T) {
+	disable := memlife.EnableDebugTracking()
+	defer disable()
+	before := memlife.Snapshot()
+
+	dir := t.TempDir()
+	f, err := newShardFile(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, 4096)
+	if _, err := f.Write(buf); err != nil {
+		t.Fatal(err)
+	}
+	_, releaseShard, err := mapShardFile(f, len(buf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := memlife.LiveBytes(memlife.TagVGraph); got < before.Tags[memlife.TagVGraph].LiveBytes+uint64(len(buf)) {
+		_ = releaseShard()
+		t.Fatalf("TagVGraph after mapShardFile = %d", got)
+	}
+	if err := releaseShard(); err != nil {
+		t.Fatal(err)
+	}
+	// Second release must be idempotent and not double-free.
+	if err := releaseShard(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, releaseWork, err := vgraph.MapGraphWork(dir, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := releaseWork(); err != nil {
+		t.Fatal(err)
+	}
+	if err := releaseWork(); err != nil {
+		t.Fatal(err)
+	}
+	memlife.AssertDeltaZero(t, before, memlife.TagVGraph)
 }

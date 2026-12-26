@@ -121,28 +121,31 @@ func (s CowBranchStats) DedupRatio() float64 {
 // CowBranchStore manages O(1) copy-on-write branches backed by a deduplicated,
 // inline-refcounted leaf store.
 type CowBranchStore struct {
-	mu            sync.RWMutex
-	nodes         []cowNode // 1-based; index 0 is cowNilNode sentinel
-	freeNodes     []uint32
-	leaves        []cowLeaf // 1-based; index 0 is cowNilLeaf sentinel
-	freeLeaves    []uint32
-	branches      []cowBranch // 1-based; index 0 is cowNilBranch sentinel
-	freeBranches  []uint32
-	dedupTable    []cowDedupSlot
-	dedupLen      int
-	branchTable   []cowBranchSlot
-	branchLen     int
-	payload       []byte
-	freeSpans     []cowFreeSpan
-	reclaimStack  []uint32
-	liveLeaves    uint64
-	liveNodes     uint64
-	logicalLeaves uint64
-	logicalBytes  uint64
-	uniqueBytes   uint64
-	reclaimedL    uint64
-	reclaimedN    uint64
-	dedupHits     uint64
+	mu             sync.RWMutex
+	nodes          []cowNode // 1-based; index 0 is cowNilNode sentinel
+	freeNodes      []uint32
+	leaves         []cowLeaf // 1-based; index 0 is cowNilLeaf sentinel
+	freeLeaves     []uint32
+	branches       []cowBranch // 1-based; index 0 is cowNilBranch sentinel
+	freeBranches   []uint32
+	dedupTable     []cowDedupSlot
+	dedupLen       int
+	branchTable    []cowBranchSlot
+	branchLen      int
+	payload        []byte
+	payloadTracked uint64
+	payloadTrackID uint64
+	closed         bool
+	freeSpans      []cowFreeSpan
+	reclaimStack   []uint32
+	liveLeaves     uint64
+	liveNodes      uint64
+	logicalLeaves  uint64
+	logicalBytes   uint64
+	uniqueBytes    uint64
+	reclaimedL     uint64
+	reclaimedN     uint64
+	dedupHits      uint64
 }
 
 // NewCowBranchStore creates an empty copy-on-write branch store with modest
@@ -162,6 +165,36 @@ func NewCowBranchStore() *CowBranchStore {
 	}
 }
 
+// Close releases all backing payload memory accounted under memlife.TagCowBranch
+// and clears internal arenas. It is idempotent and safe to call on nil.
+func (s *CowBranchStore) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.releasePayloadLocked()
+	s.nodes = nil
+	s.freeNodes = nil
+	s.leaves = nil
+	s.freeLeaves = nil
+	s.branches = nil
+	s.freeBranches = nil
+	s.dedupTable = nil
+	s.branchTable = nil
+	s.freeSpans = nil
+	s.reclaimStack = nil
+	s.dedupLen = 0
+	s.branchLen = 0
+	s.liveLeaves = 0
+	s.liveNodes = 0
+	s.logicalLeaves = 0
+	s.logicalBytes = 0
+	s.uniqueBytes = 0
+	s.closed = true
+	return nil
+}
+
 // CreateBranch registers a new empty branch with the given non-zero branch ID.
 func (s *CowBranchStore) CreateBranch(branchID uint64) error {
 	if branchID == 0 {
@@ -169,6 +202,9 @@ func (s *CowBranchStore) CreateBranch(branchID uint64) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
 	if s.lookupBranchSlot(branchID) != cowNilBranch {
 		return ErrCowBranchExists
 	}
@@ -184,6 +220,9 @@ func (s *CowBranchStore) ForkBranch(parentID, childID uint64) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
 	pSlot := s.lookupBranchSlot(parentID)
 	if pSlot == cowNilBranch {
 		return ErrCowBranchNotFound
@@ -209,6 +248,9 @@ func (s *CowBranchStore) DropBranch(branchID uint64) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
 	slot := s.lookupBranchSlot(branchID)
 	if slot == cowNilBranch {
 		return ErrCowBranchNotFound
@@ -246,6 +288,9 @@ func (s *CowBranchStore) findLeafSlot(b cowBranch, leafID uint64) uint32 {
 func (s *CowBranchStore) GetLeafInto(branchID, leafID uint64, dst []byte) ([]byte, bool, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.closed {
+		return dst[:0], false, ErrClosed
+	}
 	bSlot := s.lookupBranchSlot(branchID)
 	if bSlot == cowNilBranch {
 		return dst[:0], false, ErrCowBranchNotFound
@@ -279,6 +324,9 @@ func (s *CowBranchStore) PutLeaf(branchID, leafID uint64, payload []byte) (Conte
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return ContentHash{}, false, ErrClosed
+	}
 	bSlot := s.lookupBranchSlot(branchID)
 	if bSlot == cowNilBranch {
 		return ContentHash{}, false, ErrCowBranchNotFound
@@ -406,6 +454,9 @@ func (s *CowBranchStore) DeleteLeaf(branchID, leafID uint64) (bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return false, ErrClosed
+	}
 	bSlot := s.lookupBranchSlot(branchID)
 	if bSlot == cowNilBranch {
 		return false, ErrCowBranchNotFound
@@ -536,6 +587,9 @@ func (s *CowBranchStore) emitSubtree(stack []cowDiffFrame, out []BranchDiffEntry
 func (s *CowBranchStore) DiffBranchesInto(baseID, targetID uint64, dst []BranchDiffEntry) ([]BranchDiffEntry, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.closed {
+		return dst[:0], ErrClosed
+	}
 	bSlot := s.lookupBranchSlot(baseID)
 	if bSlot == cowNilBranch {
 		return dst[:0], ErrCowBranchNotFound
@@ -618,6 +672,9 @@ func (s *CowBranchStore) DiffBranchesInto(baseID, targetID uint64, dst []BranchD
 func (s *CowBranchStore) BranchLeafCount(branchID uint64) (uint64, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.closed {
+		return 0, ErrClosed
+	}
 	slot := s.lookupBranchSlot(branchID)
 	if slot == cowNilBranch {
 		return 0, ErrCowBranchNotFound

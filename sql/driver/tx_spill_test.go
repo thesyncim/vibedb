@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // VIBEDB_TX_SPILL_THRESHOLD lowers the spill threshold for the whole test
@@ -604,4 +606,50 @@ func BenchmarkTxSpillInsertUndo(b *testing.B) {
 	for b.Loop() {
 		run()
 	}
+}
+
+func TestTxSpillAddressPoolMemLifecycleAndDrain(t *testing.T) {
+	requireTxSpill(t)
+	if err := DrainSpillAddressPool(); err != nil {
+		t.Fatalf("initial DrainSpillAddressPool: %v", err)
+	}
+	before := memlife.Snapshot()
+
+	f, err := os.CreateTemp(t.TempDir(), "spill-pool-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	const sz = 64 << 10
+	if err := f.Truncate(sz); err != nil {
+		t.Fatal(err)
+	}
+	reg1, err := mapSpillRegion(f, 0, sz, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := memlife.LiveBytes(memlife.TagSpill); got != before.Tags[memlife.TagSpill].LiveBytes+sz {
+		retireSpillRegion(reg1)
+		_ = DrainSpillAddressPool()
+		t.Fatalf("TagSpill after map = %d, want +%d", got, sz)
+	}
+	retireSpillRegion(reg1)
+
+	// Reusing the pooled VA range must not double-charge TagSpill.
+	reg2, err := mapSpillRegion(f, 0, sz, true)
+	if err != nil {
+		_ = DrainSpillAddressPool()
+		t.Fatal(err)
+	}
+	if got := memlife.LiveBytes(memlife.TagSpill); got != before.Tags[memlife.TagSpill].LiveBytes+sz {
+		retireSpillRegion(reg2)
+		_ = DrainSpillAddressPool()
+		t.Fatalf("TagSpill after pool reuse = %d, want +%d", got, sz)
+	}
+	retireSpillRegion(reg2)
+
+	if err := DrainSpillAddressPool(); err != nil {
+		t.Fatalf("DrainSpillAddressPool: %v", err)
+	}
+	memlife.AssertDeltaZero(t, before, memlife.TagSpill)
 }
