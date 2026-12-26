@@ -1,9 +1,12 @@
 package storeio
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/pageio"
 )
 
 // BenchmarkRecoveryJournalAppendSync measures the recovery journal's
@@ -80,7 +83,7 @@ func BenchmarkRecoveryJournalAppendBatchCheckpoint(b *testing.B) {
 	for i := range entries {
 		entries[i] = RecoveryBatchEntry{
 			Kind:  RecoveryRecordKindPut,
-			Key:   []byte("benchmark-key"),
+			Key:   fmt.Appendf(nil, "benchmark-key-%04d", i),
 			Value: []byte(`{"value":"journal-checkpoint-payload"}`),
 		}
 	}
@@ -126,5 +129,114 @@ func BenchmarkRecoveryJournalAppendBatchCheckpoint(b *testing.B) {
 		if got := plan.PaddedSize(); got <= 0 {
 			b.Fatalf("padded size = %d", got)
 		}
+	}
+}
+
+// BenchmarkRecoveryJournalDurableCommit measures single-row and 16-row durable
+// commits across both sector-aligned (512 B) and packed (8 B) journals using
+// DataSync (WALSyncFsync) and explicit FullSync (F_FULLFSYNC on Darwin).
+func BenchmarkRecoveryJournalDurableCommit(b *testing.B) {
+	singleKey := []byte("row/00000001")
+	singleVal := []byte(`{"id":1,"status":"active","amount":4200,"note":"oltp-single-row-commit"}`)
+
+	batch16 := make([]RecoveryBatchEntry, 16)
+	for i := range batch16 {
+		batch16[i] = RecoveryBatchEntry{
+			Kind:  RecoveryRecordKindPut,
+			Key:   fmt.Appendf(nil, "row/%08d", i),
+			Value: fmt.Appendf(nil, `{"id":%d,"status":"active","amount":%d}`, i, i*100),
+		}
+	}
+
+	modes := []struct {
+		name      string
+		sector    uint32
+		fullSync  bool
+		batchSize int
+		buffered  bool
+	}{
+		{"1row_sector512_DataSync", RecoveryJournalMinSectorSize, false, 1, false},
+		{"1row_sector512_FullSync", RecoveryJournalMinSectorSize, true, 1, false},
+		{"1row_packed8_DataSync", RecoveryJournalPackedAlignment, false, 1, false},
+		{"1row_packed8_FullSync", RecoveryJournalPackedAlignment, true, 1, false},
+		{"16row_sector512_DataSync", RecoveryJournalMinSectorSize, false, 16, false},
+		{"16row_sector512_DataSync_Buffered", RecoveryJournalMinSectorSize, false, 16, true},
+		{"16row_sector512_FullSync", RecoveryJournalMinSectorSize, true, 16, false},
+		{"16row_packed8_DataSync_Buffered", RecoveryJournalPackedAlignment, false, 16, true},
+	}
+
+	for _, m := range modes {
+		b.Run(m.name, func(b *testing.B) {
+			path := filepath.Join(b.TempDir(), "durable.rjournal")
+			file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+			if err != nil {
+				b.Fatalf("open: %v", err)
+			}
+			defer file.Close()
+
+			var perCommit int
+			if m.batchSize == 1 {
+				perCommit = recoveryRecordPadded(m.sector, len(singleKey), len(singleVal))
+			} else {
+				perCommit = RecoveryBatchRecordPaddedSize(m.sector, batch16)
+			}
+			// Cap preallocated file size so huge b.N runs stay compact and recycle cleanly.
+			const capBytes = uint64(4 << 20)
+			rj, err := CreateRecoveryJournal(file, RecoveryJournalHeader{
+				StoreID:        [16]byte{1},
+				JournalID:      [16]byte{2},
+				PageSize:       4096,
+				SectorSize:     m.sector,
+				BaseGeneration: 1,
+				Capacity:       capBytes,
+			})
+			if err != nil {
+				b.Fatalf("create: %v", err)
+			}
+			defer rj.Close()
+			if m.fullSync {
+				rj.journalDataSync = pageio.FullSync
+			}
+			if m.buffered {
+				if err := rj.SetBufferedWrites(true); err != nil {
+					b.Fatalf("SetBufferedWrites: %v", err)
+				}
+			}
+
+			var plan RecoveryBatchPlan
+			if m.batchSize > 1 {
+				plan, err = rj.PrepareBatch(batch16)
+				if err != nil {
+					b.Fatalf("PrepareBatch: %v", err)
+				}
+			}
+			gen := uint64(2)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if rj.Cursor()+uint64(perCommit) > rj.Capacity() {
+					b.StopTimer()
+					if err := rj.Recycle(gen-1, true); err != nil {
+						b.Fatalf("recycle: %v", err)
+					}
+					b.StartTimer()
+				}
+				if m.batchSize == 1 {
+					if _, err := rj.Append(RecoveryRecordKindPut, gen, singleKey, singleVal); err != nil {
+						b.Fatalf("append: %v", err)
+					}
+				} else {
+					if _, err := rj.AppendPreparedBatch(gen, batch16, plan); err != nil {
+						b.Fatalf("append batch: %v", err)
+					}
+				}
+				if err := rj.Sync(true); err != nil {
+					b.Fatalf("sync: %v", err)
+				}
+				gen++
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(perCommit), "device-bytes/commit")
+		})
 	}
 }

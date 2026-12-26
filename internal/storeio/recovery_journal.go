@@ -557,28 +557,38 @@ func checkedRecoveryBatchBodyAdd(
 	return checkedSizeAdd(next, valueLen, wireLimit)
 }
 
-// checkedRecoveryBatchBodyLen sums the framed length of every entry in a batch
-// record without allowing the uint32 body field or native int to wrap.
-func checkedRecoveryBatchBodyLen(
-	entries []RecoveryBatchEntry,
+// checkedRecoveryBatchEntriesAndBodyLen validates every entry's kind,
+// canonical unique-key order (for non-delta batches), well-formedness, and
+// framed body length in a single pass without allowing uint32 wrap.
+func checkedRecoveryBatchEntriesAndBodyLen(
+	recordKind uint16, entries []RecoveryBatchEntry,
 ) (uint64, bool) {
+	if recordKind != recoveryRecordKindBatch &&
+		recordKind != recoveryRecordKindDeltaBatch &&
+		recordKind != recoveryRecordKindConditionalBatch {
+		return 0, false
+	}
 	if len(entries) == 0 || uint64(len(entries)) > uint64(^uint32(0)) {
 		return 0, false
 	}
 	var body uint64
+	var prevKey []byte
 	for i := range entries {
-		if entries[i].Kind != recoveryRecordKindPut &&
-			entries[i].Kind != recoveryRecordKindDelete &&
-			entries[i].Kind != recoveryRecordKindStampedPut &&
-			entries[i].Kind != recoveryRecordKindFieldDelta ||
-			!recoveryBatchEntryWellFormed(entries[i].Kind, entries[i].Value) {
+		e := entries[i]
+		if !recoveryBatchEntryKindAllowed(recordKind, e.Kind) ||
+			!recoveryBatchEntryWellFormed(e.Kind, e.Value) {
 			return 0, false
 		}
+		if recordKind != recoveryRecordKindDeltaBatch && i != 0 &&
+			bytes.Compare(prevKey, e.Key) >= 0 {
+			return 0, false
+		}
+		prevKey = e.Key
 		var ok bool
 		body, ok = checkedRecoveryBatchBodyAdd(
 			body,
-			uint64(len(entries[i].Key)),
-			uint64(len(entries[i].Value)),
+			uint64(len(e.Key)),
+			uint64(len(e.Value)),
 		)
 		if !ok {
 			return 0, false
@@ -590,10 +600,7 @@ func checkedRecoveryBatchBodyLen(
 func checkedRecoveryBatchRecordPaddedSize(
 	sectorSize uint32, entries []RecoveryBatchEntry,
 ) (int, bool) {
-	if !recoveryBatchEntriesAllowed(recoveryRecordKindBatch, entries) {
-		return 0, false
-	}
-	body, ok := checkedRecoveryBatchBodyLen(entries)
+	body, ok := checkedRecoveryBatchEntriesAndBodyLen(recoveryRecordKindBatch, entries)
 	if !ok {
 		return 0, false
 	}
@@ -651,10 +658,7 @@ func prepareRecoveryDeltaBatch(
 func prepareRecoveryBatchForKind(
 	recordKind uint16, sectorSize uint32, entries []RecoveryBatchEntry,
 ) (RecoveryBatchPlan, bool) {
-	if !recoveryBatchEntriesAllowed(recordKind, entries) {
-		return RecoveryBatchPlan{}, false
-	}
-	body, ok := checkedRecoveryBatchBodyLen(entries)
+	body, ok := checkedRecoveryBatchEntriesAndBodyLen(recordKind, entries)
 	if !ok {
 		return RecoveryBatchPlan{}, false
 	}
@@ -951,6 +955,25 @@ func recoveryJournalHeaderAuthenticated(src []byte) bool {
 		PageChecksum(src[:RecoveryJournalHeaderSize-8]) == checksum
 }
 
+// sealRecoveryRecordTail terminates a framed record with an 8-byte
+// epoch-inverted sentinel guard when padding holds at least 8 bytes, avoiding
+// full-sector zero-filling on small OLTP commits. Sub-8-byte remainders (such
+// as packed 8-byte alignment) are cleared in a single write. Decoders bound
+// every record by its prefix lengths and authenticate [crc32c, ^crc32c]; bytes
+// past bodyEnd+8 are never read as record payload.
+func sealRecoveryRecordTail(buf []byte, bodyEnd int, generation uint64, checksum uint32) {
+	tail := buf[bodyEnd+RecoveryJournalRecordTrailerSize:]
+	if len(tail) == 0 {
+		return
+	}
+	if len(tail) < 8 {
+		clear(tail)
+		return
+	}
+	sentinel := ^(generation ^ (uint64(checksum)<<32 | uint64(^checksum)))
+	binary.LittleEndian.PutUint64(tail[:8], sentinel)
+}
+
 // EncodeRecoveryRecord writes one sector-padded record into dst and returns the
 // exact padded length. dst must be at least the padded length. The record CRC
 // covers the fixed prefix, key, and value; the complement mirrors it so a
@@ -996,9 +1019,7 @@ func EncodeRecoveryRecord(
 	checksum := PageChecksum(buf[:cursor])
 	binary.LittleEndian.PutUint32(buf[cursor:cursor+4], checksum)
 	binary.LittleEndian.PutUint32(buf[cursor+4:cursor+8], ^checksum)
-	if cursor+8 < len(buf) {
-		clear(buf[cursor+8:])
-	}
+	sealRecoveryRecordTail(buf, cursor, rec.Generation, checksum)
 	return padded, nil
 }
 
@@ -1011,8 +1032,7 @@ func encodeRecoveryBatchRecordPrepared(
 	}
 	if rec.Kind != recoveryRecordKindBatch &&
 		rec.Kind != recoveryRecordKindDeltaBatch ||
-		!plan.validForKind(rec.Kind, sectorSize, len(rec.Entries)) ||
-		!recoveryBatchEntriesAllowed(rec.Kind, rec.Entries) {
+		!plan.validForKind(rec.Kind, sectorSize, len(rec.Entries)) {
 		return 0, fmt.Errorf("%w: batch plan", ErrInvalidWrite)
 	}
 	if rec.Kind == recoveryRecordKindDeltaBatch &&
@@ -1033,13 +1053,23 @@ func encodeRecoveryBatchRecordPrepared(
 	binary.LittleEndian.PutUint32(buf[28:32], uint32(plan.bodyLen))
 	cursor := uint64(RecoveryJournalRecordPrefixSize)
 	bodyEnd := cursor + plan.bodyLen
+	var prevKey []byte
 	for i := range rec.Entries {
 		entry := rec.Entries[i]
+		if !recoveryBatchEntryKindAllowed(rec.Kind, entry.Kind) ||
+			!recoveryBatchEntryWellFormed(entry.Kind, entry.Value) {
+			return 0, fmt.Errorf("%w: batch plan", ErrInvalidWrite)
+		}
 		if len(entry.Key) == 0 ||
 			uint64(len(entry.Key)) > uint64(^uint32(0)) ||
 			uint64(len(entry.Value)) > uint64(^uint32(0)) {
 			return 0, fmt.Errorf("%w: batch entry key or value length", ErrInvalidWrite)
 		}
+		if rec.Kind != recoveryRecordKindDeltaBatch && i != 0 &&
+			bytes.Compare(prevKey, entry.Key) >= 0 {
+			return 0, fmt.Errorf("%w: batch plan", ErrInvalidWrite)
+		}
+		prevKey = entry.Key
 		entryEnd := cursor + RecoveryBatchEntryHeaderSize +
 			uint64(len(entry.Key)) + uint64(len(entry.Value))
 		if entryEnd > bodyEnd {
@@ -1059,9 +1089,7 @@ func encodeRecoveryBatchRecordPrepared(
 	checksum := PageChecksum(buf[:cursor])
 	binary.LittleEndian.PutUint32(buf[cursor:cursor+4], checksum)
 	binary.LittleEndian.PutUint32(buf[cursor+4:cursor+8], ^checksum)
-	if cursor+8 < uint64(len(buf)) {
-		clear(buf[cursor+8:])
-	}
+	sealRecoveryRecordTail(buf, int(cursor), rec.Generation, checksum)
 	return plan.padded, nil
 }
 
@@ -1555,8 +1583,18 @@ func validateRecoveryRecordInWindow(
 func (rj *RecoveryJournal) validateAppendRecord(
 	rec RecoveryRecord,
 ) (recoveryRecordFamily, uint64, uint64, uint16, recoveryConditionalChain, error) {
-	if err := validateRecoveryRecord(rec); err != nil ||
-		!recoveryRecordBuildsAfterBase(rec, uint64(len(rec.Entries)), rj.header.BaseGeneration) {
+	if err := validateRecoveryRecord(rec); err != nil {
+		return recoveryRecordFamilyEmpty, 0, 0, 0, recoveryConditionalChain{}, fmt.Errorf(
+			"%w: record does not build beyond journal base", ErrInvalidWrite,
+		)
+	}
+	return rj.validateAppendWindow(rec)
+}
+
+func (rj *RecoveryJournal) validateAppendWindow(
+	rec RecoveryRecord,
+) (recoveryRecordFamily, uint64, uint64, uint16, recoveryConditionalChain, error) {
+	if !recoveryRecordBuildsAfterBase(rec, uint64(len(rec.Entries)), rj.header.BaseGeneration) {
 		return recoveryRecordFamilyEmpty, 0, 0, 0, recoveryConditionalChain{}, fmt.Errorf(
 			"%w: record does not build beyond journal base", ErrInvalidWrite,
 		)
@@ -1618,7 +1656,6 @@ type RecoveryJournal struct {
 	headerSlot    uint32
 	scratch       []byte
 	vjwRaw        []byte
-	vjwComp       []byte
 	vjwCompressor *lz4.Compressor
 	replayScratch recoveryReplayScratch
 	// journalSync and journalDataSync are injected so a fault seam can wrap the
@@ -1636,7 +1673,7 @@ type RecoveryJournal struct {
 	// bufferedWrites coalesces sequential record appends in user space until
 	// the buffer fills or Flush/Sync/Replay/GrowCapacity/Close runs. writeBufMu
 	// and hasBufferedBytes synchronize Flush called concurrently from group-
-	// commit Sync against Recycle/writeRegionBytes without adding lock overhead
+	// commit Sync against Recycle/writeEncoded without adding lock overhead
 	// when bufferedWrites is disabled.
 	bufferedWrites   atomic.Bool
 	hasBufferedBytes atomic.Bool
@@ -1698,39 +1735,62 @@ func (rj *RecoveryJournal) flushLocked() error {
 	return rj.writeBufErr
 }
 
-func (rj *RecoveryJournal) writeRegionBytes(data []byte, offset int64) error {
-	if !rj.bufferedWrites.Load() {
-		return writeRecoveryJournalFull(rj.writeAt, data, offset)
+// writeEncoded encodes directly into the coalescing write buffer when
+// bufferedWrites is enabled and the reservation fits inside
+// recoveryJournalWriteBufSize, avoiding an intermediate copy through
+// rj.scratch. When unbuffered (or for oversized records), it encodes into
+// rj.scratch and writes directly to rj.writeAt. encode returns the exact byte
+// count to commit (0 < n <= maxSize); on error, rj.writeBuf is unchanged.
+func (rj *RecoveryJournal) writeEncoded(
+	maxSize int, offset int64, encode func(dst []byte) (int, error),
+) (int, error) {
+	if !rj.bufferedWrites.Load() || maxSize >= recoveryJournalWriteBufSize {
+		if rj.hasBufferedBytes.Load() {
+			if err := rj.Flush(); err != nil {
+				return 0, err
+			}
+		}
+		if cap(rj.scratch) < maxSize {
+			rj.scratch = make([]byte, maxSize)
+		}
+		n, err := encode(rj.scratch[:maxSize])
+		if err != nil {
+			return 0, err
+		}
+		if err := writeRecoveryJournalFull(rj.writeAt, rj.scratch[:n], offset); err != nil {
+			return 0, err
+		}
+		return n, nil
 	}
 	rj.writeBufMu.Lock()
 	defer rj.writeBufMu.Unlock()
 	if rj.writeBufErr != nil {
-		return rj.writeBufErr
+		return 0, rj.writeBufErr
 	}
 	if len(rj.writeBuf) > 0 && rj.writeBufOff+int64(len(rj.writeBuf)) != offset {
 		if err := rj.flushLocked(); err != nil {
-			return err
+			return 0, err
 		}
 	}
-	if len(rj.writeBuf)+len(data) > recoveryJournalWriteBufSize {
-		if len(rj.writeBuf) > 0 {
-			if err := rj.flushLocked(); err != nil {
-				return err
-			}
-		}
-		if len(data) >= recoveryJournalWriteBufSize {
-			return writeRecoveryJournalFull(rj.writeAt, data, offset)
+	if len(rj.writeBuf)+maxSize > recoveryJournalWriteBufSize && len(rj.writeBuf) > 0 {
+		if err := rj.flushLocked(); err != nil {
+			return 0, err
 		}
 	}
 	if rj.writeBuf == nil {
 		rj.writeBuf = make([]byte, 0, recoveryJournalWriteBufSize)
 	}
-	if len(rj.writeBuf) == 0 {
+	start := len(rj.writeBuf)
+	n, err := encode(rj.writeBuf[start : start+maxSize])
+	if err != nil {
+		return 0, err
+	}
+	if start == 0 {
 		rj.writeBufOff = offset
 	}
-	rj.writeBuf = append(rj.writeBuf, data...)
+	rj.writeBuf = rj.writeBuf[:start+n]
 	rj.hasBufferedBytes.Store(len(rj.writeBuf) > 0)
-	return nil
+	return n, nil
 }
 
 // RecoveryJournalPairing is an external exact identity and recovery-epoch
@@ -2489,14 +2549,10 @@ func (rj *RecoveryJournal) Append(kind uint16, generation uint64, key, value []b
 	if err := rj.ensureAppendCapacity(end); err != nil {
 		return 0, err
 	}
-	if cap(rj.scratch) < padded {
-		rj.scratch = make([]byte, padded)
-	}
-	if _, err := EncodeRecoveryRecord(rj.scratch[:padded], rj.header.SectorSize, rec); err != nil {
-		return 0, err
-	}
 	offset := int64(recoveryJournalRegionStart) + int64(rj.cursor)
-	if err := rj.writeRegionBytes(rj.scratch[:padded], offset); err != nil {
+	if _, err := rj.writeEncoded(padded, offset, func(dst []byte) (int, error) {
+		return EncodeRecoveryRecord(dst, rj.header.SectorSize, rec)
+	}); err != nil {
 		return 0, err
 	}
 	rj.cursor += uint64(padded)
@@ -2977,53 +3033,37 @@ func (rj *RecoveryJournal) appendPreparedBatch(
 		Entries:    entries,
 	}
 	nextFamily, nextDeltaEnd, nextAtomicGeneration, nextAtomicKind, nextConditional, err :=
-		rj.validateAppendRecord(rec)
+		rj.validateAppendWindow(rec)
 	if err != nil {
 		return 0, err
 	}
 	if err := rj.ensureAppendCapacity(end); err != nil {
 		return 0, err
 	}
-	// Prefer VJW front-coded + LZ4 encoding whenever it strictly saves at
-	// least one full sector on disk; otherwise fall back cleanly to the
-	// uncompressed batch record with zero overhead on tiny commits.
-	written := plan.padded
-	if wireKind, ok := vjwWireKindFor(recordKind); ok {
-		var vjwBody []byte
-		var compPadded int
-		var compressed bool
-		vjwBody, rj.vjwRaw, rj.vjwComp, rj.vjwCompressor, compPadded, compressed = encodeVJWBatchBodyWith(
-			entries, rj.header.SectorSize, plan.padded, rj.vjwRaw, rj.vjwComp, rj.vjwCompressor,
-		)
-		if compressed {
-			if cap(rj.scratch) < compPadded {
-				rj.scratch = make([]byte, compPadded)
-			}
-			if _, err := encodeRecoveryCompressedBatchRecord(
-				rj.scratch[:compPadded], rj.header.SectorSize, wireKind,
-				rec.Sequence, rec.Generation, uint32(len(entries)), vjwBody, compPadded,
-			); err != nil {
-				return 0, err
-			}
-			written = compPadded
-			end = rj.cursor + uint64(compPadded)
-		}
-	}
-	if written == plan.padded {
-		if cap(rj.scratch) < plan.padded {
-			rj.scratch = make([]byte, plan.padded)
-		}
-		if _, err := encodeRecoveryBatchRecordPrepared(
-			rj.scratch[:plan.padded], rj.header.SectorSize, rec, plan,
-		); err != nil {
-			return 0, err
-		}
-	}
+	// Encode directly into the write buffer (zero intermediate copy). Prefer
+	// VJW1 front-coded + LZ4 encoding whenever the batch is >= 2 KiB and
+	// compression strictly reduces the padded size; otherwise fall back
+	// cleanly to the uncompressed batch record with zero probing overhead.
 	offset := int64(recoveryJournalRegionStart) + int64(rj.cursor)
-	if err := rj.writeRegionBytes(rj.scratch[:written], offset); err != nil {
+	written, err := rj.writeEncoded(plan.padded, offset, func(dst []byte) (int, error) {
+		if wireKind, ok := vjwWireKindFor(recordKind); ok {
+			var compPadded int
+			var compressed bool
+			rj.vjwRaw, rj.vjwCompressor, compPadded, compressed = encodeVJWBatchRecordInto(
+				dst, rj.header.SectorSize, wireKind,
+				rec.Sequence, rec.Generation, entries, plan.padded,
+				rj.vjwRaw, rj.vjwCompressor,
+			)
+			if compressed {
+				return compPadded, nil
+			}
+		}
+		return encodeRecoveryBatchRecordPrepared(dst, rj.header.SectorSize, rec, plan)
+	})
+	if err != nil {
 		return 0, err
 	}
-	rj.cursor = end
+	rj.cursor += uint64(written)
 	rj.family = nextFamily
 	rj.deltaEndGeneration = nextDeltaEnd
 	rj.atomicLastGeneration = nextAtomicGeneration
@@ -3471,90 +3511,6 @@ func (rj *RecoveryJournal) Close() error {
 	rj.replayScratch.close()
 	rj.vjwCompressor = nil
 	return errors.Join(flushErr, rj.file.Close())
-}
-
-// encodeVJWBatchBodyWith mirrors encodeVJWBatchBody using a caller-owned lazy
-// *lz4.Compressor so single-writer RecoveryJournal instances never lose their
-// compressor state to sync.Pool eviction under aggressive GOGC settings.
-func encodeVJWBatchBodyWith(
-	entries []RecoveryBatchEntry,
-	sectorSize uint32,
-	uncompressedPadded int,
-	rawScratch []byte,
-	compScratch []byte,
-	compressor *lz4.Compressor,
-) (payload []byte, outRaw []byte, outComp []byte, outCompressor *lz4.Compressor, compressedPadded int, ok bool) {
-	if len(entries) < vjwBatchMinCompressEntries || uncompressedPadded <= int(sectorSize) {
-		return nil, rawScratch, compScratch, compressor, 0, false
-	}
-	if cap(rawScratch) < uncompressedPadded {
-		rawScratch = make([]byte, 0, uncompressedPadded)
-	}
-	raw := rawScratch[:0]
-	var prevKey []byte
-	var arenaLen uint64
-
-	for i := range entries {
-		e := entries[i]
-		if len(e.Key) == 0 || e.Kind > 255 {
-			return nil, raw, compScratch, compressor, 0, false
-		}
-		shared := 0
-		if i > 0 {
-			shared = vjwCommonPrefix(prevKey, e.Key)
-		}
-		suffix := e.Key[shared:]
-		if shared > 0 {
-			nextArena, addOK := checkedSizeAdd(arenaLen, uint64(len(e.Key)), RecoveryJournalMaxCapacityBytes)
-			if !addOK {
-				return nil, raw, compScratch, compressor, 0, false
-			}
-			arenaLen = nextArena
-		}
-		raw = append(raw, byte(e.Kind))
-		raw = appendVJWVarint(raw, uint64(shared))
-		raw = appendVJWVarint(raw, uint64(len(suffix)))
-		raw = appendVJWVarint(raw, uint64(len(e.Value)))
-		raw = append(raw, suffix...)
-		raw = append(raw, e.Value...)
-		if uint64(len(raw)) > RecoveryJournalMaxCapacityBytes {
-			return nil, raw, compScratch, compressor, 0, false
-		}
-		prevKey = e.Key
-	}
-	rawLen := len(raw)
-	if rawLen == 0 || rawLen <= vjwBatchHeaderSize {
-		return nil, raw, compScratch, compressor, 0, false
-	}
-	bound := lz4.CompressBlockBound(rawLen)
-	if bound <= 0 {
-		return nil, raw, compScratch, compressor, 0, false
-	}
-	needComp := vjwBatchHeaderSize + bound
-	if cap(compScratch) < needComp {
-		compScratch = make([]byte, needComp)
-	}
-	comp := compScratch[:needComp]
-	if compressor == nil {
-		compressor = new(lz4.Compressor)
-	}
-	n, err := compressor.CompressBlock(raw, comp[vjwBatchHeaderSize:])
-	if err != nil || n <= 0 || n >= rawLen {
-		return nil, raw, compScratch, compressor, 0, false
-	}
-	bodyLen := vjwBatchHeaderSize + n
-	padded, padOK := checkedRecoveryPadRaw(
-		sectorSize,
-		uint64(RecoveryJournalRecordPrefixSize)+uint64(bodyLen)+uint64(RecoveryJournalRecordTrailerSize),
-	)
-	if !padOK || padded >= uncompressedPadded {
-		return nil, raw, compScratch, compressor, 0, false
-	}
-	binary.LittleEndian.PutUint32(comp[0:4], vjwBatchMagic)
-	binary.LittleEndian.PutUint32(comp[4:8], uint32(rawLen))
-	binary.LittleEndian.PutUint32(comp[8:12], uint32(arenaLen))
-	binary.LittleEndian.PutUint32(comp[12:16], 0)
-	return comp[:bodyLen], raw, compScratch, compressor, padded, true
 }
 
 // readFullAt reads exactly len(buf) bytes at off, treating a short read as a

@@ -1,6 +1,7 @@
 package storeio
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 )
@@ -51,7 +52,9 @@ func decodeRecoveryConditionalHeader(src []byte) (RecoveryConditionalHeader, boo
 func checkedRecoveryConditionalBatchBodyLen(
 	entries []RecoveryBatchEntry,
 ) (uint64, bool) {
-	entriesBody, ok := checkedRecoveryBatchBodyLen(entries)
+	entriesBody, ok := checkedRecoveryBatchEntriesAndBodyLen(
+		recoveryRecordKindConditionalBatch, entries,
+	)
 	if !ok {
 		return 0, false
 	}
@@ -63,11 +66,6 @@ func checkedRecoveryConditionalBatchBodyLen(
 func prepareRecoveryConditionalBatch(
 	sectorSize uint32, entries []RecoveryBatchEntry,
 ) (RecoveryBatchPlan, bool) {
-	if !recoveryBatchEntriesAllowed(
-		recoveryRecordKindConditionalBatch, entries,
-	) {
-		return RecoveryBatchPlan{}, false
-	}
 	body, ok := checkedRecoveryConditionalBatchBodyLen(entries)
 	if !ok {
 		return RecoveryBatchPlan{}, false
@@ -126,6 +124,7 @@ func encodeRecoveryConditionalBatchRecordPrepared(
 		buf[cursor:headerEnd], rec.Conditional,
 	)
 	cursor = headerEnd
+	var prevKey []byte
 	for i := range rec.Entries {
 		entry := rec.Entries[i]
 		if entry.Kind != recoveryRecordKindPut &&
@@ -144,6 +143,12 @@ func encodeRecoveryConditionalBatchRecordPrepared(
 				ErrInvalidWrite,
 			)
 		}
+		if i != 0 && bytes.Compare(prevKey, entry.Key) >= 0 {
+			return 0, fmt.Errorf(
+				"%w: conditional batch plan", ErrInvalidWrite,
+			)
+		}
+		prevKey = entry.Key
 		entryEnd := cursor + RecoveryBatchEntryHeaderSize +
 			uint64(len(entry.Key)) + uint64(len(entry.Value))
 		if entryEnd > bodyEnd {
@@ -173,9 +178,7 @@ func encodeRecoveryConditionalBatchRecordPrepared(
 	checksum := PageChecksum(buf[:cursor])
 	binary.LittleEndian.PutUint32(buf[cursor:cursor+4], checksum)
 	binary.LittleEndian.PutUint32(buf[cursor+4:cursor+8], ^checksum)
-	if cursor+8 < uint64(len(buf)) {
-		clear(buf[cursor+8:])
-	}
+	sealRecoveryRecordTail(buf, int(cursor), rec.Generation, checksum)
 	return plan.padded, nil
 }
 
@@ -361,23 +364,17 @@ func (rj *RecoveryJournal) AppendPreparedConditionalBatch(
 		},
 	}
 	nextFamily, nextDeltaEnd, nextAtomicGeneration, nextAtomicKind, nextConditional, err :=
-		rj.validateAppendRecord(rec)
+		rj.validateAppendWindow(rec)
 	if err != nil {
 		return 0, err
 	}
 	if err := rj.ensureAppendCapacity(end); err != nil {
 		return 0, err
 	}
-	if cap(rj.scratch) < plan.padded {
-		rj.scratch = make([]byte, plan.padded)
-	}
-	if _, err := encodeRecoveryConditionalBatchRecordPrepared(
-		rj.scratch[:plan.padded], rj.header.SectorSize, rec, plan,
-	); err != nil {
-		return 0, err
-	}
 	offset := int64(recoveryJournalRegionStart) + int64(rj.cursor)
-	if err := rj.writeRegionBytes(rj.scratch[:plan.padded], offset); err != nil {
+	if _, err := rj.writeEncoded(plan.padded, offset, func(dst []byte) (int, error) {
+		return encodeRecoveryConditionalBatchRecordPrepared(dst, rj.header.SectorSize, rec, plan)
+	}); err != nil {
 		return 0, err
 	}
 	rj.cursor = end

@@ -24,23 +24,30 @@ func PreallocateFile(f *os.File, minBytes int64) error {
 	if err != nil {
 		return err
 	}
-	if info.Size() >= minBytes {
+	return PreallocateFileFromSize(f, info.Size(), minBytes)
+}
+
+// PreallocateFileFromSize reserves physical storage up to minBytes when the
+// caller already knows the file's logical size, avoiding a redundant fstat(2).
+// Unsupported filesystems return nil.
+func PreallocateFileFromSize(f *os.File, currentSize, minBytes int64) error {
+	if f == nil || minBytes <= 0 || currentSize >= minBytes {
 		return nil
 	}
-	defer runtime.KeepAlive(f)
 	fd := f.Fd()
-	delta := minBytes - info.Size()
+	delta := minBytes - currentSize
 	store := unix.Fstore_t{
 		Flags:   unix.F_ALLOCATECONTIG,
 		Posmode: unix.F_PEOFPOSMODE,
 		Offset:  0,
 		Length:  delta,
 	}
-	err = unix.FcntlFstore(fd, unix.F_PREALLOCATE, &store)
+	err := unix.FcntlFstore(fd, unix.F_PREALLOCATE, &store)
 	if err != nil {
 		store.Flags = unix.F_ALLOCATEALL
 		err = unix.FcntlFstore(fd, unix.F_PREALLOCATE, &store)
 	}
+	runtime.KeepAlive(f)
 	if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOTTY) {
 		return nil
 	}

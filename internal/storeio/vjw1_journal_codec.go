@@ -26,9 +26,12 @@ const (
 	RecoveryRecordKindCompressedDeltaBatch = recoveryRecordKindCompressedDeltaBatch
 
 	vjwBatchHeaderSize = 16
-	// vjwBatchMinCompressEntries skips compression on single-row records unless the
-	// record already spans more than one sector (enforced by plan.padded > sectorSize).
+	// vjwBatchMinCompressEntries skips compression on empty batches.
 	vjwBatchMinCompressEntries = 1
+	// vjwBatchMinCompressBytes skips front-coding and LZ4 probing on small
+	// OLTP batches (under 2 KiB), including packed journals whose sectorSize
+	// is 8 bytes, so tiny commits pay zero compression-probe overhead.
+	vjwBatchMinCompressBytes = 2048
 )
 
 // vjwCompressorCacheCap bounds retained *lz4.Compressor instances (~139 KiB
@@ -113,7 +116,9 @@ func encodeVJWBatchBody(
 	rawScratch []byte,
 	compScratch []byte,
 ) (payload []byte, outRaw []byte, outComp []byte, compressedPadded int, ok bool) {
-	if len(entries) < vjwBatchMinCompressEntries || uncompressedPadded <= int(sectorSize) {
+	if len(entries) < vjwBatchMinCompressEntries ||
+		uncompressedPadded <= int(sectorSize) ||
+		uncompressedPadded < vjwBatchMinCompressBytes {
 		return nil, rawScratch, compScratch, 0, false
 	}
 	if cap(rawScratch) < uncompressedPadded {
@@ -214,10 +219,118 @@ func encodeRecoveryCompressedBatchRecord(
 	checksum := vjwChecksum(buf[:bodyEnd])
 	binary.LittleEndian.PutUint32(buf[bodyEnd:bodyEnd+4], checksum)
 	binary.LittleEndian.PutUint32(buf[bodyEnd+4:bodyEnd+8], ^checksum)
-	if bodyEnd+8 < padded {
-		clear(buf[bodyEnd+8:])
-	}
+	sealRecoveryRecordTail(buf, bodyEnd, generation, checksum)
 	return padded, nil
+}
+
+// encodeVJWBatchRecordInto validates, front-codes, LZ4-compresses, frames, and
+// CRC32C-seals a VJW1 batch or delta-batch record directly into dst with zero
+// intermediate compressed-body buffer or copy. It returns ok=false (leaving dst
+// safe to overwrite) when the batch is smaller than vjwBatchMinCompressBytes,
+// when any entry fails validation, or when compression does not strictly reduce
+// the padded size below uncompressedPadded.
+func encodeVJWBatchRecordInto(
+	dst []byte,
+	sectorSize uint32,
+	wireKind uint16,
+	sequence uint64,
+	generation uint64,
+	entries []RecoveryBatchEntry,
+	uncompressedPadded int,
+	rawScratch []byte,
+	compressor *lz4.Compressor,
+) (outRaw []byte, outCompressor *lz4.Compressor, compressedPadded int, ok bool) {
+	logicalKind, kindOK := vjwLogicalKindFor(wireKind)
+	if !kindOK ||
+		len(entries) < vjwBatchMinCompressEntries ||
+		uncompressedPadded <= int(sectorSize) ||
+		uncompressedPadded < vjwBatchMinCompressBytes ||
+		len(dst) < uncompressedPadded {
+		return rawScratch, compressor, 0, false
+	}
+	maxUsefulPadded := uncompressedPadded - int(sectorSize)
+	maxUsefulComp := maxUsefulPadded - RecoveryJournalRecordPrefixSize - RecoveryJournalRecordTrailerSize - vjwBatchHeaderSize
+	if maxUsefulComp <= 0 {
+		return rawScratch, compressor, 0, false
+	}
+	if cap(rawScratch) < uncompressedPadded {
+		rawScratch = make([]byte, 0, uncompressedPadded)
+	}
+	raw := rawScratch[:0]
+	var prevKey []byte
+	var arenaLen uint64
+
+	for i := range entries {
+		e := entries[i]
+		if len(e.Key) == 0 || e.Kind > 255 ||
+			!recoveryBatchEntryKindAllowed(logicalKind, e.Kind) ||
+			!recoveryBatchEntryWellFormed(e.Kind, e.Value) {
+			return raw, compressor, 0, false
+		}
+		if logicalKind != recoveryRecordKindDeltaBatch && i > 0 && bytes.Compare(prevKey, e.Key) >= 0 {
+			return raw, compressor, 0, false
+		}
+		shared := 0
+		if i > 0 {
+			shared = vjwCommonPrefix(prevKey, e.Key)
+		}
+		suffix := e.Key[shared:]
+		if shared > 0 {
+			nextArena, addOK := checkedSizeAdd(arenaLen, uint64(len(e.Key)), RecoveryJournalMaxCapacityBytes)
+			if !addOK {
+				return raw, compressor, 0, false
+			}
+			arenaLen = nextArena
+		}
+		raw = append(raw, byte(e.Kind))
+		raw = appendVJWVarint(raw, uint64(shared))
+		raw = appendVJWVarint(raw, uint64(len(suffix)))
+		raw = appendVJWVarint(raw, uint64(len(e.Value)))
+		raw = append(raw, suffix...)
+		raw = append(raw, e.Value...)
+		if uint64(len(raw)) > RecoveryJournalMaxCapacityBytes {
+			return raw, compressor, 0, false
+		}
+		prevKey = e.Key
+	}
+	rawLen := len(raw)
+	if rawLen == 0 || rawLen <= vjwBatchHeaderSize {
+		return raw, compressor, 0, false
+	}
+	if compressor == nil {
+		compressor = new(lz4.Compressor)
+	}
+	compStart := RecoveryJournalRecordPrefixSize + vjwBatchHeaderSize
+	n, err := compressor.CompressBlock(raw, dst[compStart:compStart+maxUsefulComp])
+	if err != nil || n <= 0 || n >= rawLen || n > maxUsefulComp {
+		return raw, compressor, 0, false
+	}
+	bodyLen := vjwBatchHeaderSize + n
+	bodyEnd := RecoveryJournalRecordPrefixSize + bodyLen
+	padded, padOK := checkedRecoveryPadRaw(
+		sectorSize,
+		uint64(bodyEnd)+uint64(RecoveryJournalRecordTrailerSize),
+	)
+	if !padOK || padded >= uncompressedPadded {
+		return raw, compressor, 0, false
+	}
+	buf := dst[:padded]
+	binary.LittleEndian.PutUint32(buf[0:4], recoveryRecordMagic)
+	binary.LittleEndian.PutUint16(buf[4:6], wireKind)
+	buf[6], buf[7] = 0, 0
+	binary.LittleEndian.PutUint64(buf[8:16], sequence)
+	binary.LittleEndian.PutUint64(buf[16:24], generation)
+	binary.LittleEndian.PutUint32(buf[24:28], uint32(len(entries)))
+	binary.LittleEndian.PutUint32(buf[28:32], uint32(bodyLen))
+	binary.LittleEndian.PutUint32(buf[RecoveryJournalRecordPrefixSize:RecoveryJournalRecordPrefixSize+4], vjwBatchMagic)
+	binary.LittleEndian.PutUint32(buf[RecoveryJournalRecordPrefixSize+4:RecoveryJournalRecordPrefixSize+8], uint32(rawLen))
+	binary.LittleEndian.PutUint32(buf[RecoveryJournalRecordPrefixSize+8:RecoveryJournalRecordPrefixSize+12], uint32(arenaLen))
+	binary.LittleEndian.PutUint32(buf[RecoveryJournalRecordPrefixSize+12:RecoveryJournalRecordPrefixSize+16], 0)
+	checksum := vjwChecksum(buf[:bodyEnd])
+	binary.LittleEndian.PutUint32(buf[bodyEnd:bodyEnd+4], checksum)
+	binary.LittleEndian.PutUint32(buf[bodyEnd+4:bodyEnd+8], ^checksum)
+	sealRecoveryRecordTail(buf, bodyEnd, generation, checksum)
+	return raw, compressor, padded, true
 }
 
 // decodeRecoveryCompressedBatchRecord validates and decodes one VJW compressed
