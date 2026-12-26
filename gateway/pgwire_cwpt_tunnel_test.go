@@ -228,7 +228,7 @@ func TestClusterCWPTTunnelZeroAllocs(t *testing.T) {
 		if err := run(); err != nil {
 			t.Fatal(err)
 		}
-	}); a != 0 {
+	}); a != 0 && !raceDetectorEnabled { // the race detector drops pooled buffers
 		t.Fatalf("cluster CWPT tunnel warm hop allocated %.2f times, want 0", a)
 	}
 }

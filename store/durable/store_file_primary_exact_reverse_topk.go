@@ -23,7 +23,6 @@ type orderedTopKBucket struct {
 	mask   [4]uint64
 	first  int
 	head   int16
-	count  int16
 }
 
 type orderedTopKCellSpan struct {
@@ -53,8 +52,6 @@ type OrderedTopKScratch struct {
 	batchKeySt  []uint32
 	batchKeyEn  []uint32
 	rowVals     []storeio.CompactPointValue
-	pointProj   storeio.CompactPointScratch
-	pointVals   []storeio.CompactPointValue
 	leafKeys    []string
 	leafIdx     []int
 	termKeyBuf  []byte
@@ -650,11 +647,6 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 	} else {
 		sc.rowVals = sc.rowVals[:numCols]
 	}
-	if cap(sc.pointVals) < numLeafCols {
-		sc.pointVals = make([]storeio.CompactPointValue, numLeafCols)
-	} else {
-		sc.pointVals = sc.pointVals[:numLeafCols]
-	}
 
 	if len(opts.Subfields) > 0 {
 		sc.maskProj.SetSubfields(opts.Subfields)
@@ -667,9 +659,8 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 
 	// processChunk extracts all single-bit postings in chunk[0..len(chunk)-1]
 	// (ordered from highest-priority index term to lowest) by coalescing them
-	// into one ExtractMaskColumnsSkipKeys call per unique primary bucket (or
-	// ProjectPointFields for sparse buckets <= 4 rows), then delivers rows in
-	// exact chunk order stopping as soon as res.Matched == need.
+	// into one ExtractMaskColumnsSkipKeys call per unique primary bucket, then
+	// delivers rows in exact chunk order stopping as soon as res.Matched == need.
 	processChunk := func(chunk []orderedTopKPosting) (stop, supported bool, err error) {
 		n := len(chunk)
 		if n == 0 {
@@ -705,7 +696,6 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 			}
 			if found >= 0 {
 				buckets[found].mask[quadrant] |= p.bits
-				buckets[found].count++
 				nextLocal[i] = buckets[found].head
 				buckets[found].head = int16(i)
 				lastBI = found
@@ -716,7 +706,7 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 				nextLocal[i] = -1
 				lastBI = len(buckets)
 				lastBucket = bucket
-				buckets = append(buckets, orderedTopKBucket{bucket: bucket, mask: m, first: i, head: int16(i), count: 1})
+				buckets = append(buckets, orderedTopKBucket{bucket: bucket, mask: m, first: i, head: int16(i)})
 			}
 		}
 		sc.buckets = buckets
@@ -752,7 +742,6 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 
 		// Map each bucket's (quadrant<<6 | slot) -> local index in chunk.
 		var slotToLocal [256]int16
-		var usedPointProj bool
 		for bi := range buckets {
 			b := &buckets[bi]
 			if numLeafCols == 0 && !hasKeyBounds && !needKeys {
@@ -767,50 +756,6 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 			}
 			if !ok {
 				return false, false, nil
-			}
-			if len(opts.Subfields) == 0 && !hasKeyBounds && !needKeys && !s.waitingLeaf(b.bucket) && b.count <= 4 && numLeafCols > 0 {
-				if !usedPointProj && !deferredText {
-					deferredText = true
-					sc.batchSpans = sc.batchSpans[:0]
-					sc.batchText = sc.batchText[:0]
-				}
-				usedPointProj = true
-				for i := b.head; i >= 0; i = nextLocal[i] {
-					q := chunk[i].tileID & 3
-					slotID := uint8(q<<6) | uint8(bits.TrailingZeros64(chunk[i].bits))
-					rank, rok := stripe.RankAtSlot(slotID)
-					if !rok {
-						continue
-					}
-					_, _, ptOK := stripe.ProjectPointFields(rank, "", leafProjKeys, sc.pointVals[:numLeafCols], &sc.pointProj)
-					if !ptOK {
-						return false, false, nil
-					}
-					sc.batchValid[i] = true
-					base := int(i) * numLeafCols
-					for ci := range numLeafCols {
-						cv := sc.pointVals[ci]
-						switch cv.Kind {
-						case storeio.CompactPointString:
-							st := uint32(len(sc.batchText))
-							sc.batchText = append(sc.batchText, cv.Raw...)
-							sc.batchSpans = append(sc.batchSpans, orderedTopKCellSpan{
-								idx: base + ci, start: st, end: uint32(len(sc.batchText)), isStr: true,
-							})
-							sc.batchVals[base+ci] = storeio.CompactPointValue{Kind: storeio.CompactPointString}
-						case storeio.CompactPointRaw:
-							st := uint32(len(sc.batchText))
-							sc.batchText = append(sc.batchText, cv.Raw...)
-							sc.batchSpans = append(sc.batchSpans, orderedTopKCellSpan{
-								idx: base + ci, start: st, end: uint32(len(sc.batchText)),
-							})
-							sc.batchVals[base+ci] = storeio.CompactPointValue{Kind: storeio.CompactPointRaw}
-						default:
-							sc.batchVals[base+ci] = cv
-						}
-					}
-				}
-				continue
 			}
 			for i := b.head; i >= 0; i = nextLocal[i] {
 				q := chunk[i].tileID & 3

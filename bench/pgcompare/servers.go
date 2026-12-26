@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -48,6 +49,10 @@ func FindPostgresBinaries() (initdbPath, postgresPath string, err error) {
 		"/opt/homebrew/bin",
 		"/usr/local/bin",
 	}
+	// Debian and Ubuntu keep every major version outside PATH.
+	debian, _ := filepath.Glob("/usr/lib/postgresql/*/bin")
+	slices.Reverse(debian)
+	candidates = append(candidates, debian...)
 	for _, dir := range candidates {
 		ip := filepath.Join(dir, "initdb")
 		pp := filepath.Join(dir, "postgres")

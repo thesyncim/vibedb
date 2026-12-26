@@ -843,6 +843,9 @@ func (sc *CompactPointScratch) ensureTemplate(entry *compactPrimaryShapeView) bo
 // primary leaf — never rendering untouched columns to JSON and never
 // allocating when warm. Returns supported=false on any shape or value that
 // requires the full JSON render fallback.
+//
+// An empty whereKey asks for no WHERE column: whereFound is then always true.
+// When whereFound is false the row has no such column and dst is unspecified.
 func (v *CompactPrimaryStripeView) ProjectPointFields(
 	rank int,
 	whereKey string,
@@ -883,7 +886,7 @@ func (v *CompactPrimaryStripeView) ProjectPointFields(
 		whereHole = sc.lastWhereHole
 		maxHole = sc.lastMaxHole
 		projHoles = &sc.lastProjHoles
-		if whereHole < 0 {
+		if whereHole < 0 && whereKey != "" {
 			return CompactPointValue{}, false, true
 		}
 	} else {
@@ -904,7 +907,7 @@ func (v *CompactPrimaryStripeView) ProjectPointFields(
 				}
 			}
 		}
-		for h := 0; h < holes; h++ {
+		for h := 0; h < holes && whereKey != ""; h++ {
 			k := byteview.String(sc.keyArena[sc.holeKeys[h].start:sc.holeKeys[h].end])
 			if k == whereKey {
 				whereHole = h
@@ -923,7 +926,7 @@ func (v *CompactPrimaryStripeView) ProjectPointFields(
 		sc.lastMaxHole = maxHole
 		sc.lastProjValid = true
 		projHoles = &sc.lastProjHoles
-		if whereHole < 0 {
+		if whereHole < 0 && whereKey != "" {
 			// whereKey not present in this single-shape leaf: cannot match.
 			return CompactPointValue{}, false, true
 		}
@@ -958,7 +961,9 @@ func (v *CompactPrimaryStripeView) ProjectPointFields(
 		streamRaw = streamRaw[stream.encoded:]
 	}
 
-	whereVal = sc.results[whereHole]
+	if whereHole >= 0 {
+		whereVal = sc.results[whereHole]
+	}
 	for i := range projKeys {
 		if h := projHoles[i]; h >= 0 {
 			dst[i] = sc.results[h]

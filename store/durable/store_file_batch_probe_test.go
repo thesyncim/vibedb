@@ -73,7 +73,7 @@ func TestBatchProbeSortedLeafReuseAndParity(t *testing.T) {
 
 	bs := snap.BeginBatchProbe(&sc)
 	for i := 0; i < n; i++ {
-		_, found, projected, err := bs.ProbeProjected(keys[i], projKeys[0], projKeys, vals[:])
+		found, projected, err := bs.ProbeProjected(keys[i], projKeys, vals[:])
 		if err != nil {
 			bs.End()
 			t.Fatalf("ProbeProjected(%d): %v", i, err)
@@ -276,7 +276,7 @@ func BenchmarkBatchProbeVsAppendRaw(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			bs := snap.BeginBatchProbe(&sc)
 			for j := 0; j < n; j++ {
-				_, ok, proj, err := bs.ProbeProjected(keys[j], projKeys[0], projKeys, vals[:])
+				ok, proj, err := bs.ProbeProjected(keys[j], projKeys, vals[:])
 				if err != nil || !ok || !proj {
 					bs.End()
 					b.Fatalf("ProbeProjected: ok=%v proj=%v err=%v", ok, proj, err)
@@ -285,4 +285,32 @@ func BenchmarkBatchProbeVsAppendRaw(b *testing.B) {
 			bs.End()
 		}
 	})
+}
+
+// TestBatchProbeReportsRowWithoutProjectedField finds a row whose projected
+// column was never set, as a join on its key does.
+func TestBatchProbeReportsRowWithoutProjectedField(t *testing.T) {
+	const n = 300
+	tbl, keys, _ := openBatchProbeTestTable(t, "batch_probe_absent.vdb", n)
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	projKeys := []string{"note", "entity_id"}
+	var (
+		sc        BatchProbeScratch
+		vals      = make([]PointFieldValue, n*len(projKeys))
+		found     = make([]bool, n)
+		projected = make([]bool, n)
+	)
+	if err := snap.BatchProbeProjectedInto(keys, projKeys, vals, found, projected, &sc); err != nil {
+		t.Fatal(err)
+	}
+	for i := range n {
+		if row := vals[i*2:]; !found[i] || !projected[i] || row[0].Kind != PointFieldMissing ||
+			string(row[1].Text) != fmt.Sprintf("ent-%06d", i) {
+			t.Fatalf("row %d = %+v found %v projected %v", i, row[:2], found[i], projected[i])
+		}
+	}
 }

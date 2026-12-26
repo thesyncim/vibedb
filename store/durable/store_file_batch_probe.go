@@ -246,59 +246,55 @@ func (bs *BatchProbeSession) ProbeDocument(key, dst []byte) ([]byte, bool, error
 }
 
 // ProbeProjected looks up key on the pinned compact primary leaf and decodes
-// ONLY whereKey and projKeys directly from its column streams without rendering
+// ONLY projKeys directly from its column streams without rendering
 // untouched columns to JSON.
 //
-// When projected=false, the key requires the full ProbeRaw / AppendRaw fallback
+// A field that the row does not have is PointFieldMissing. When projected=false, the key requires the full ProbeRaw / AppendRaw fallback
 // (overlay value, overflow row, columnar leaf, multi-shape/union leaf, escaped
 // string, or router generation transition). Text/Raw slices in returned values
 // borrow from BatchProbeScratch until the next ProbeProjected call.
 func (bs *BatchProbeSession) ProbeProjected(
 	key []byte,
-	whereKey string,
 	projKeys []string,
 	dst []PointFieldValue,
-) (whereVal PointFieldValue, found, projected bool, err error) {
+) (found, projected bool, err error) {
 	if bs == nil || bs.snap == nil || bs.snap.collection == nil || bs.snap.state == nil {
-		return PointFieldValue{}, false, false, ErrClosed
+		return false, false, ErrClosed
 	}
 	if len(key) == 0 || len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
-		return PointFieldValue{}, false, true, nil
+		return false, true, nil
 	}
 	routed, err := bs.ensureLeaf(key)
 	if err != nil {
-		return PointFieldValue{}, false, false, err
+		return false, false, err
 	}
 	if !routed {
-		return PointFieldValue{}, false, false, nil
+		return false, false, nil
 	}
 	if _, disp := bs.lookupOverlay(key); disp == primaryUnifiedOverlayDeleted {
-		return PointFieldValue{}, false, true, nil
+		return false, true, nil
 	} else if disp == primaryUnifiedOverlayValue {
-		return PointFieldValue{}, false, false, nil
+		return false, false, nil
 	}
 	sc := bs.sc
 	if sc.isCol {
-		return PointFieldValue{}, false, false, nil
+		return false, false, nil
 	}
 	rank, keyFound := sc.stripe.FindKeyPointScratch(key, &sc.point)
 	if !keyFound {
-		return PointFieldValue{}, false, true, nil
+		return false, true, nil
 	}
 	if _, overflow := sc.stripe.OverflowRef(rank); overflow {
-		return PointFieldValue{}, false, false, nil
+		return false, false, nil
 	}
-	if len(projKeys) == 0 && whereKey == "" {
-		return PointFieldValue{}, true, true, nil
+	if len(projKeys) == 0 {
+		return true, true, nil
 	}
-	wv, whereFound, ok := sc.stripe.ProjectPointFields(rank, whereKey, projKeys, dst, &sc.point)
+	_, _, ok := sc.stripe.ProjectPointFields(rank, "", projKeys, dst, &sc.point)
 	if !ok {
-		return PointFieldValue{}, false, false, nil
+		return false, false, nil
 	}
-	if !whereFound {
-		return PointFieldValue{}, false, true, nil
-	}
-	return wv, true, true, nil
+	return true, true, nil
 }
 
 // ProbeProjectedMany is ProbeProjected for many keys: key i ends at ends[i] in
@@ -411,16 +407,12 @@ func (s *Snapshot) BatchProbeProjectedInto(
 	if len(foundOut) < len(keys) || len(projectedOut) < len(keys) || len(dst) < len(keys)*stride {
 		return fmt.Errorf("durable: BatchProbeProjectedInto destination buffers too small")
 	}
-	whereKey := ""
-	if stride > 0 {
-		whereKey = projKeys[0]
-	}
 	sc.batchText = sc.batchText[:0]
 	bs := s.BeginBatchProbe(sc)
 	defer bs.End()
 	for i, k := range keys {
 		rowDst := dst[i*stride : (i+1)*stride]
-		_, found, ok, err := bs.ProbeProjected(k, whereKey, projKeys, rowDst)
+		found, ok, err := bs.ProbeProjected(k, projKeys, rowDst)
 		if err != nil {
 			return err
 		}

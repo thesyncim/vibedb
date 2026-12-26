@@ -47,9 +47,9 @@ func TestShardStmtCacheReusesAndInvalidates(t *testing.T) {
 		t.Fatalf("cache entries = %d, want 1", got)
 	}
 
-	// A preparation made under a transaction observes the begin layout, not
-	// the published generation, so it must never enter the cache. A distinct
-	// text isolates this from the entry cached above.
+	// A preparation made under a transaction carries the layout the transaction
+	// began with. It is reused while that layout governs execution, and the
+	// DDL below retires it. A distinct text isolates this from the entry above.
 	const txRead = `SELECT n FROM docs WHERE id = ?`
 	if err := sess.Begin(ctx, sqldriver.TxOptions{
 		ReadOnly: true, Isolation: sqldriver.IsolationRepeatableRead,
@@ -61,8 +61,8 @@ func TestShardStmtCacheReusesAndInvalidates(t *testing.T) {
 		t.Fatalf("prepareCached in transaction: %v", err)
 	}
 	release()
-	if txFirst.LayoutCurrent() {
-		t.Fatalf("in-transaction prepare claims a reusable layout, want unstamped")
+	if !txFirst.LayoutCurrent() {
+		t.Fatalf("in-transaction prepare is not stamped with the transaction's layout")
 	}
 	txSecond, _, release, err := c.prepareCached(ctx, txRead, nil, false)
 	if err != nil {
@@ -72,11 +72,11 @@ func TestShardStmtCacheReusesAndInvalidates(t *testing.T) {
 	if err := sess.Rollback(context.Background()); err != nil {
 		t.Fatalf("Rollback: %v", err)
 	}
-	if txSecond == txFirst {
-		t.Fatalf("in-transaction prepare was cached, want a fresh plan per request")
+	if txSecond != txFirst {
+		t.Fatalf("repeated in-transaction prepare returned distinct statements, want cache reuse")
 	}
-	if got := len(c.stmtCache); got != 1 {
-		t.Fatalf("cache entries after transaction = %d, want 1", got)
+	if got := len(c.stmtCache); got != 2 {
+		t.Fatalf("cache entries after transaction = %d, want 2", got)
 	}
 
 	// Any DDL publish retires the entry: the next identical request must
@@ -90,8 +90,11 @@ func TestShardStmtCacheReusesAndInvalidates(t *testing.T) {
 	if third == first {
 		t.Fatalf("post-DDL prepare reused the pre-DDL plan, want invalidation")
 	}
-	if got := len(c.stmtCache); got != 1 {
-		t.Fatalf("cache entries after DDL = %d, want 1", got)
+	if txFirst.LayoutCurrent() {
+		t.Fatalf("a plan prepared in a transaction before the DDL is still current")
+	}
+	if got := len(c.stmtCache); got != 2 {
+		t.Fatalf("cache entries after DDL = %d, want 2", got)
 	}
 
 	// Sixteen further distinct statements evict the oldest entry first.
