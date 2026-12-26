@@ -616,12 +616,18 @@ func TestStripeCraftedValidCRCEdgeCases(t *testing.T) {
 		const rows = MaxBatchRows
 		var p []byte
 		p = binary.LittleEndian.AppendUint32(p, rows)
-		p = binary.LittleEndian.AppendUint32(p, rows)
+		p = binary.LittleEndian.AppendUint32(p, rows*2)
 		for i := 0; i < rows; i++ {
-			p = binary.LittleEndian.AppendUint32(p, 1)
+			var entry [2]byte
+			entry[0] = byte('a' + (i / 256))
+			entry[1] = byte(i)
+			p = binary.LittleEndian.AppendUint64(p, CanonicalHash64(entry[:]))
 		}
 		for i := 0; i < rows; i++ {
-			p = append(p, byte('a'+(i%26)))
+			p = binary.LittleEndian.AppendUint32(p, 2)
+		}
+		for i := 0; i < rows; i++ {
+			p = append(p, byte('a'+(i/256)), byte(i))
 		}
 		p = append(p, 13) // 13 bits allows values up to 8191 >= 4096
 		indices := make([]uint32, rows)

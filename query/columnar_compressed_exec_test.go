@@ -167,7 +167,7 @@ func TestCompressedExecDifferentialAndZeroAllocSkip(t *testing.T) {
 
 	// Build dimension table matching a subset of services.
 	// Build dimension table matching a subset of services (repeated rows so
-	// StripeEncoder emits EncDictHash for zero-decompression join verification).
+	// StripeEncoder emits EncDict for zero-decompression join verification).
 	dimTbl, dimFile := openExecTestTable(t, dimPath, execTestDimSpecs())
 	defer dimFile.Close()
 	defer dimTbl.Close()
@@ -398,7 +398,7 @@ func TestCompressedExecEndToEndBenchmarkReport(t *testing.T) {
 		baseTS := int64(1_700_000_000_000) + int64(bi)*100_000_000
 		ks, wb, rawBytes := buildExecLogBlock(blockRows, baseTS, bi, needleBlock, needle)
 		totalJSONBytes += uint64(rawBytes)
-		// Keep time order (EncDoD timestamps + EncDictHash services) for zero-decompress join & agg bench.
+		// Keep time order (EncDoD timestamps + EncDict services) for zero-decompress join & agg bench.
 		if err := tbl.PutColumnarWideBatch(ks, wb, nil, []int{3, 4}); err != nil {
 			t.Fatalf("part %d PutColumnarWideBatch: %v", bi, err)
 		}
@@ -418,7 +418,7 @@ func TestCompressedExecEndToEndBenchmarkReport(t *testing.T) {
 	_ = logPath
 
 	// Build dimension table matching a subset of services (repeated rows so
-	// StripeEncoder emits EncDictHash for zero-decompression join verification).
+	// StripeEncoder emits EncDict for zero-decompression join verification).
 	dimTbl, dimFile := openExecTestTable(t, dimPath, execTestDimSpecs())
 	defer dimFile.Close()
 	defer dimTbl.Close()

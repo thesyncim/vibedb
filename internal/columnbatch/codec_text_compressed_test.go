@@ -77,23 +77,36 @@ func TestEncFSSTRoundTripAndFailClosed(t *testing.T) {
 	if err := decodeFSSTColumn(&dst, rows, encoded[:len(encoded)-1]); err == nil {
 		t.Fatal("expected error for truncated FSST")
 	}
-	badEsc := make([]byte, 0, 64)
-	badEsc = append(badEsc, 0) // symCount=0
-	badEsc = binary.LittleEndian.AppendUint32(badEsc, 0)
-	badEsc = binary.LittleEndian.AppendUint32(badEsc, 1)
-	badEsc = binary.LittleEndian.AppendUint32(badEsc, 1)
-	badEsc = append(badEsc, fsstEscape) // dangling escape byte!
+	badEsc := make([]byte, 0, 128)
+	badEsc = append(badEsc, 0)                                 // symCount=0
+	badEsc = append(badEsc, make([]byte, 8+fsstBloomBytes)...) // foldBits(1 u64) + bloom(32B)
+	badEsc = binary.LittleEndian.AppendUint32(badEsc, 0)       // offsets[0]
+	badEsc = binary.LittleEndian.AppendUint32(badEsc, 1)       // offsets[1]
+	badEsc = binary.LittleEndian.AppendUint32(badEsc, 1)       // streamLen
+	badEsc = append(badEsc, fsstEscape)                        // dangling escape byte!
 	if err := decodeFSSTColumn(&dst, 1, badEsc); err == nil {
 		t.Fatal("expected error for dangling FSST escape")
 	}
-	badSym := make([]byte, 0, 64)
-	badSym = append(badSym, 1, 2, 'a', 'b') // symCount=1
-	badSym = binary.LittleEndian.AppendUint32(badSym, 0)
-	badSym = binary.LittleEndian.AppendUint32(badSym, 1)
-	badSym = binary.LittleEndian.AppendUint32(badSym, 1)
-	badSym = append(badSym, 5) // invalid symbol index 5 >= 1
+	badSym := make([]byte, 0, 128)
+	badSym = append(badSym, 1, 2, 'a', 'b')                    // symCount=1
+	badSym = append(badSym, make([]byte, 8+fsstBloomBytes)...) // foldBits(1 u64) + bloom(32B)
+	badSym = binary.LittleEndian.AppendUint32(badSym, 0)       // offsets[0]
+	badSym = binary.LittleEndian.AppendUint32(badSym, 1)       // offsets[1]
+	badSym = binary.LittleEndian.AppendUint32(badSym, 1)       // streamLen
+	badSym = append(badSym, 5)                                 // invalid symbol index 5 >= 1
 	if err := decodeFSSTColumn(&dst, 1, badSym); err == nil {
 		t.Fatal("expected error for OOB FSST symbol code")
+	}
+	// Non-zero trailing padding bit in foldBits must fail closed.
+	badFold := make([]byte, 0, 128)
+	badFold = append(badFold, 0)
+	badFold = binary.LittleEndian.AppendUint64(badFold, 1<<1) // numBlocks=1, bit 1 is padding!
+	badFold = append(badFold, make([]byte, fsstBloomBytes)...)
+	badFold = binary.LittleEndian.AppendUint32(badFold, 0)
+	badFold = binary.LittleEndian.AppendUint32(badFold, 0)
+	badFold = binary.LittleEndian.AppendUint32(badFold, 0)
+	if err := decodeFSSTColumn(&dst, 1, badFold); err == nil {
+		t.Fatal("expected error for dirty FSST foldBits padding")
 	}
 }
 

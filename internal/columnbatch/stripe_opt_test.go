@@ -656,17 +656,20 @@ func TestDictFilterBytesEQAndPrefixParity(t *testing.T) {
 		}
 	}
 
-	// Crafted EncDict with duplicate dictionary entries ("dup" at code 0 and code 2)
-	// must match ALL duplicate codes in FilterBytesEQ and FilterBytesPrefix.
+	// Crafted EncDict with duplicate dictionary entries ("dup" at code 0 and code 1)
+	// must fail closed because EncDict requires strictly ascending unique entries.
 	{
 		const rows = 16
 		var p []byte
 		p = binary.LittleEndian.AppendUint32(p, 3) // dictCount
-		p = binary.LittleEndian.AppendUint32(p, 9) // dictArenaLen: "dup"+"xyz"+"dup"
+		p = binary.LittleEndian.AppendUint32(p, 9) // dictArenaLen: "dup"+"dup"+"xyz"
+		p = binary.LittleEndian.AppendUint64(p, CanonicalHash64([]byte("dup")))
+		p = binary.LittleEndian.AppendUint64(p, CanonicalHash64([]byte("dup")))
+		p = binary.LittleEndian.AppendUint64(p, CanonicalHash64([]byte("xyz")))
 		p = binary.LittleEndian.AppendUint32(p, 3)
 		p = binary.LittleEndian.AppendUint32(p, 3)
 		p = binary.LittleEndian.AppendUint32(p, 3)
-		p = append(p, "dupxyzdup"...)
+		p = append(p, "dupdupxyz"...)
 		p = append(p, 2) // bw=2
 		codes := make([]uint32, rows)
 		for i := range codes {
@@ -684,18 +687,8 @@ func TestDictFilterBytesEQAndPrefixParity(t *testing.T) {
 
 		dst := GetBatch()
 		defer PutBatch(dst)
-		if err := DecodeBatchInto(dst, stream); err != nil {
-			t.Fatalf("decode crafted dup dict: %v", err)
-		}
-		got := FilterBytesEQ(&dst.Cols[0], []byte("dup"), nil, nil)
-		var want []uint16
-		for i := 0; i < rows; i++ {
-			if i%3 == 0 || i%3 == 2 {
-				want = append(want, uint16(i))
-			}
-		}
-		if !slices.Equal(got, want) {
-			t.Fatalf("crafted dup dict FilterBytesEQ: got %v want %v", got, want)
+		if err := DecodeBatchInto(dst, stream); err == nil {
+			t.Fatalf("expected DecodeBatchInto to reject duplicate EncDict entries")
 		}
 	}
 

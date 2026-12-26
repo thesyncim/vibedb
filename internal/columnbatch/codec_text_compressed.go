@@ -5,16 +5,20 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"strconv"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
-	fsstMaxSymbols = 255
-	fsstEscape     = 0xFF
-	fsstMaxSymLen  = 8
-	fsstTrainBytes = 16384
-	fsstRounds     = 5
-	fsstPairTabSz  = 4096 // power of 2 for bigram counting during training
-	fsstPairTabMsk = fsstPairTabSz - 1
+	fsstMaxSymbols    = 255
+	fsstEscape        = 0xFF
+	fsstMaxSymLen     = 8
+	fsstTrainBytes    = 16384
+	fsstRounds        = 5
+	fsstPairTabSz     = 4096 // power of 2 for bigram counting during training
+	fsstPairTabMsk    = fsstPairTabSz - 1
+	fsstMiniBlockRows = 64
+	fsstBloomBytes    = 32 // 256-bit ASCII case-folded trigram bitmask per 64-row mini-block (0.5 B/row)
 
 	tplMaxTemplates = 16
 	tplMaxSlots     = 16
@@ -22,6 +26,93 @@ const (
 	tplSlotInt64    = uint8(1)
 	tplSlotBytes    = uint8(2)
 )
+
+func foldTrigramBit(b0, b1, b2 byte) uint8 {
+	k := uint32(toLowerASCII(b0)) | (uint32(toLowerASCII(b1)) << 8) | (uint32(toLowerASCII(b2)) << 16)
+	k *= 0x9e3779b1
+	return uint8(k >> 24)
+}
+
+func foldsToASCII(r rune) bool {
+	if r < 0x80 {
+		return false
+	}
+	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+		if f < 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+// addRowToTrigramBloom sets all ASCII case-folded trigram bits from row into bloom
+// and returns true if row contains any non-ASCII rune that folds to ASCII under
+// Unicode SimpleFold (e.g. U+017F 'ſ', U+212A 'K').
+func addRowToTrigramBloom(row []byte, bloom *[4]uint64) bool {
+	hasFold := false
+	n := len(row)
+	for i := 0; i < n; i++ {
+		b0 := row[i]
+		if b0 >= 0x80 {
+			if !hasFold {
+				r, _ := utf8.DecodeRune(row[i:])
+				if foldsToASCII(r) {
+					hasFold = true
+				}
+			}
+			continue
+		}
+		if i+2 < n {
+			b1 := row[i+1]
+			b2 := row[i+2]
+			if b1 < 0x80 && b2 < 0x80 {
+				bit := foldTrigramBit(b0, b1, b2)
+				bloom[bit>>6] |= uint64(1) << (bit & 63)
+			}
+		}
+	}
+	return hasFold
+}
+
+// extractLikeTrigramBloom extracts all contiguous ASCII literal runs of length >= 3
+// from a SQL LIKE pattern (honoring '%', '_', and '\' escapes) and returns the
+// required 256-bit case-folded trigram mask plus whether any trigram was added.
+func extractLikeTrigramBloom(pat string) (q [4]uint64, hasAny bool) {
+	var r0, r1 byte
+	runLen := 0
+	for i := 0; i < len(pat); i++ {
+		c := pat[i]
+		if c == '%' || c == '_' {
+			runLen = 0
+			continue
+		}
+		if c == '\\' {
+			if i+1 < len(pat) {
+				i++
+				c = pat[i]
+			}
+		}
+		if c >= 0x80 {
+			runLen = 0
+			continue
+		}
+		switch runLen {
+		case 0:
+			r0 = c
+			runLen = 1
+		case 1:
+			r1 = c
+			runLen = 2
+		default:
+			bit := foldTrigramBit(r0, r1, c)
+			q[bit>>6] |= uint64(1) << (bit & 63)
+			hasAny = true
+			r0 = r1
+			r1 = c
+		}
+	}
+	return q, hasAny
+}
 
 // fsstTable is a pure-Go, bounds-safe Fast Static Symbol Table (NO unsafe).
 type fsstTable struct {
@@ -62,6 +153,8 @@ type fsstEncoderScratch struct {
 	outBuf   []byte
 	offsets  []uint32
 	stream   []byte
+	blooms   [][4]uint64
+	foldBits []uint64
 }
 
 func (f *fsstTable) rebuildIndex() {
@@ -390,12 +483,14 @@ func (e *StripeEncoder) tryEncodeFSST(col *Column, rows int, sizeLimit int) ([]b
 		return nil, false
 	}
 
-	// Calculate symbol table byte overhead.
+	// Calculate symbol table + inline 64-row mini-block trigram bloom overhead.
 	symTotalBytes := 0
 	for c := 0; c < fs.table.count; c++ {
 		symTotalBytes += int(fs.table.lens[c])
 	}
-	hdrOverhead := 1 + fs.table.count + symTotalBytes + (rows+1)*4 + 4
+	numBlocks := (rows + fsstMiniBlockRows - 1) / fsstMiniBlockRows
+	foldWords := NullWords(numBlocks)
+	hdrOverhead := 1 + fs.table.count + symTotalBytes + foldWords*8 + numBlocks*fsstBloomBytes + (rows+1)*4 + 4
 	if hdrOverhead >= sizeLimit {
 		return nil, false
 	}
@@ -404,6 +499,18 @@ func (e *StripeEncoder) tryEncodeFSST(col *Column, rows int, sizeLimit int) ([]b
 		fs.offsets = make([]uint32, rows+1)
 	} else {
 		fs.offsets = fs.offsets[:rows+1]
+	}
+	if cap(fs.blooms) < numBlocks {
+		fs.blooms = make([][4]uint64, numBlocks)
+	} else {
+		fs.blooms = fs.blooms[:numBlocks]
+		clear(fs.blooms)
+	}
+	if cap(fs.foldBits) < foldWords {
+		fs.foldBits = make([]uint64, foldWords)
+	} else {
+		fs.foldBits = fs.foldBits[:foldWords]
+		clear(fs.foldBits)
 	}
 	fs.stream = fs.stream[:0]
 	fs.offsets[0] = 0
@@ -418,7 +525,12 @@ func (e *StripeEncoder) tryEncodeFSST(col *Column, rows int, sizeLimit int) ([]b
 			ref := refs[i]
 			off, l := int(ref>>refOffBits), int(ref&refLenMask)
 			if l > 0 {
-				fs.stream = fs.table.encodeInto(fs.stream, arena[off:off+l])
+				row := arena[off : off+l]
+				bi := i >> 6
+				if addRowToTrigramBloom(row, &fs.blooms[bi]) {
+					fs.foldBits[bi>>6] |= uint64(1) << (uint(bi) & 63)
+				}
+				fs.stream = fs.table.encodeInto(fs.stream, row)
 			}
 		}
 		if len(fs.stream) >= maxStream {
@@ -449,6 +561,18 @@ func (e *StripeEncoder) tryEncodeFSST(col *Column, rows int, sizeLimit int) ([]b
 		l := int(fs.table.lens[c])
 		pos += copy(out[pos:pos+l], fs.table.syms[c][:l])
 	}
+	for w := 0; w < foldWords; w++ {
+		binary.LittleEndian.PutUint64(out[pos:pos+8], fs.foldBits[w])
+		pos += 8
+	}
+	for b := 0; b < numBlocks; b++ {
+		bl := &fs.blooms[b]
+		binary.LittleEndian.PutUint64(out[pos:pos+8], bl[0])
+		binary.LittleEndian.PutUint64(out[pos+8:pos+16], bl[1])
+		binary.LittleEndian.PutUint64(out[pos+16:pos+24], bl[2])
+		binary.LittleEndian.PutUint64(out[pos+24:pos+32], bl[3])
+		pos += fsstBloomBytes
+	}
 	for i := 0; i <= rows; i++ {
 		binary.LittleEndian.PutUint32(out[pos:pos+4], fs.offsets[i])
 		pos += 4
@@ -462,13 +586,30 @@ func (e *StripeEncoder) tryEncodeFSST(col *Column, rows int, sizeLimit int) ([]b
 
 // fsstView provides zero-allocation, pure-Go bounds-safe access to a validated EncFSST payload.
 type fsstView struct {
-	symCount int
-	symLens  []byte
-	symOffs  [fsstMaxSymbols]uint16
-	symData  []byte
-	offsets  []byte // (rows+1) * 4 bytes LE
-	stream   []byte
-	rows     int
+	symCount  int
+	symLens   []byte
+	symOffs   [fsstMaxSymbols]uint16
+	symData   []byte
+	numBlocks int
+	foldBits  []byte // NullWords(numBlocks) * 8 bytes LE
+	blooms    []byte // numBlocks * 32 bytes LE
+	offsets   []byte // (rows+1) * 4 bytes LE
+	stream    []byte
+	rows      int
+}
+
+func (v *fsstView) blockHasFoldToASCII(b int) bool {
+	word := binary.LittleEndian.Uint64(v.foldBits[(b>>6)*8 : (b>>6)*8+8])
+	return (word>>(uint(b)&63))&1 != 0
+}
+
+func (v *fsstView) blockMatchesBloom(b int, q *[4]uint64) bool {
+	off := b * fsstBloomBytes
+	bl := v.blooms[off : off+fsstBloomBytes]
+	return (binary.LittleEndian.Uint64(bl[0:8])&q[0]) == q[0] &&
+		(binary.LittleEndian.Uint64(bl[8:16])&q[1]) == q[1] &&
+		(binary.LittleEndian.Uint64(bl[16:24])&q[2]) == q[2] &&
+		(binary.LittleEndian.Uint64(bl[24:32])&q[3]) == q[3]
 }
 
 func parseFSSTMeta(data []byte, rows int) (fsstView, error) {
@@ -502,10 +643,25 @@ func parseFSSTMeta(data []byte, rows int) (fsstView, error) {
 	v.symData = data[pos : pos+symTotal]
 	pos += symTotal
 
+	numBlocks := (rows + fsstMiniBlockRows - 1) / fsstMiniBlockRows
+	foldWords := NullWords(numBlocks)
+	foldBytes := uint64(foldWords) * 8
+	bloomBytes := uint64(numBlocks) * fsstBloomBytes
 	offsBytes := uint64(rows+1) * 4
-	if uint64(pos)+offsBytes+4 > uint64(len(data)) {
+	if uint64(pos)+foldBytes+bloomBytes+offsBytes+4 > uint64(len(data)) {
 		return v, ErrCorruptStream
 	}
+	v.numBlocks = numBlocks
+	v.foldBits = data[pos : pos+int(foldBytes)]
+	pos += int(foldBytes)
+	if rem := numBlocks & 63; rem != 0 {
+		last := binary.LittleEndian.Uint64(v.foldBits[(foldWords-1)*8 : foldWords*8])
+		if last&^((uint64(1)<<uint(rem))-1) != 0 {
+			return v, ErrCorruptStream
+		}
+	}
+	v.blooms = data[pos : pos+int(bloomBytes)]
+	pos += int(bloomBytes)
 	v.offsets = data[pos : pos+int(offsBytes)]
 	pos += int(offsBytes)
 	streamLenU32 := binary.LittleEndian.Uint32(data[pos : pos+4])

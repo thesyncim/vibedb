@@ -22,15 +22,11 @@ const (
 	stripeMaxColName        = 256
 	stripeMaxArenaSize      = 64 << 20 // 64 MiB fail-closed cap per column
 	maxDictEntries          = 2048
-	dictHashTableSize       = 4096 // power of 2, load factor <= 0.5 for maxDictEntries
-	dictHashTableMask       = dictHashTableSize - 1
 	stripeEncoderPoolMaxCap = 1 << 20 // 1 MiB scratch cap retained in sync.Pool
 
 	colFlagAllValid uint8 = 1 << 0
 	colFlagAllNull  uint8 = 1 << 1
 	colFlagKnown    uint8 = colFlagAllValid | colFlagAllNull
-
-	stripeFlagWide uint8 = 1 << 0
 )
 
 var (
@@ -51,7 +47,6 @@ const (
 	EncLZ4
 	EncDoD
 	EncALP
-	EncDictHash
 	EncFSST
 	EncTemplate
 )
@@ -81,8 +76,6 @@ func (e Encoding) String() string {
 		return "dod"
 	case EncALP:
 		return "alp"
-	case EncDictHash:
-		return "dict_hash"
 	case EncFSST:
 		return "fsst"
 	case EncTemplate:
@@ -125,17 +118,16 @@ type StripeEncoder struct {
 	rawScratch   []byte
 	lz4Scratch   []byte
 	lz4Comp      *lz4.Compressor
-	dictTable    []uint64 // open-addressed slots: [gen:16 | hashTag:32 | dictIdx:16]
 	dictGen      uint16
 	dictEntries  []dictEntry // unique entries (zero Go pointers)
-	dictU64      []uint64    // unique 64-bit scalar values for Int64/Float64 EncDict
+	dictU64      []uint64    // unique 64-bit scalar values for EncDict
 	dictIndices  []uint32    // per-row dictionary codes
 	dodScratch   []byte
 	alpScratch   []byte
 	alpMantissas []int64
 	alpExcIdx    []uint32
 	alpExcBits   []uint64
-	dhTable      []uint64
+	dhTable      []uint64 // single shared open-addressed table: [gen:16 | hashTag:32 | dictIdx:16]
 	dhOrder      []uint32
 	dhRemap      []uint32
 	dhScratch    []byte
@@ -225,19 +217,6 @@ func (e *StripeEncoder) resizeRawScratch(n int) []byte {
 		e.rawScratch = make([]byte, n)
 	}
 	return e.rawScratch
-}
-
-func (e *StripeEncoder) resetDictTable() {
-	if len(e.dictTable) != dictHashTableSize {
-		e.dictTable = make([]uint64, dictHashTableSize)
-		e.dictGen = 1
-		return
-	}
-	e.dictGen++
-	if e.dictGen == 0 {
-		clear(e.dictTable)
-		e.dictGen = 1
-	}
 }
 
 func (e *StripeEncoder) resizeDictIndices(rows int) []uint32 {
@@ -387,9 +366,9 @@ func (e *StripeEncoder) encodeColumnData(dst []byte, col *Column, rows int) ([]b
 
 const maxScalarDictEntries = 256
 
-func (e *StripeEncoder) buildU64Dict(col *Column, rows int, isFloat bool) (dictCount int, bw int, dictBytes int, ok bool) {
+func (e *StripeEncoder) buildU64Dict(col *Column, rows int) (dictCount int, bw int, dictBytes int, ok bool) {
 	e.resetDictTable()
-	table := (*[dictHashTableSize]uint64)(e.dictTable)
+	table := (*[dictBuildTableSize]uint64)(e.dhTable)
 	gen := uint64(e.dictGen)
 	genPrefix := gen << 48
 	dictU64 := e.dictU64[:0]
@@ -397,23 +376,13 @@ func (e *StripeEncoder) buildU64Dict(col *Column, rows int, isFloat bool) (dictC
 	_ = indices[rows-1]
 	hasNulls := col.hasNulls
 	nulls := col.Nulls
-	var i64Vals []int64
-	var f64Vals []float64
-	if isFloat {
-		f64Vals = col.F64[:rows]
-	} else {
-		i64Vals = col.I64[:rows]
-	}
+	f64Vals := col.F64[:rows]
 
 	const hashMul uint64 = 0x9e3779b97f4a7c15
 	for i := 0; i < rows; i++ {
 		var u uint64
 		if !hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0 {
-			if isFloat {
-				u = math.Float64bits(f64Vals[i])
-			} else {
-				u = uint64(i64Vals[i])
-			}
+			u = math.Float64bits(f64Vals[i])
 		} else if len(dictU64) > 0 {
 			// Carry code 0 for NULL slots so NULLs never inflate dictionary cardinality.
 			indices[i] = 0
@@ -422,7 +391,7 @@ func (e *StripeEncoder) buildU64Dict(col *Column, rows int, isFloat bool) (dictC
 		h := (u ^ (u >> 30)) * hashMul
 		h ^= h >> 33
 		genTag := genPrefix | (uint64(uint32(h>>32)) << 16)
-		pos := int(h) & dictHashTableMask
+		pos := int(h) & dictBuildTableMask
 		var idx uint32
 		for {
 			slot := table[pos]
@@ -443,7 +412,7 @@ func (e *StripeEncoder) buildU64Dict(col *Column, rows int, isFloat bool) (dictC
 					break
 				}
 			}
-			pos = (pos + 1) & dictHashTableMask
+			pos = (pos + 1) & dictBuildTableMask
 		}
 		indices[i] = idx
 	}
@@ -585,17 +554,6 @@ func (e *StripeEncoder) encodeInt64Column(dst []byte, col *Column, rows int) ([]
 		bestSize = rleBytes
 		bestEnc = EncRLE
 	}
-	// Try dictionary encoding for wide-span low-cardinality int64 columns
-	// (e.g. scattered 64-bit IDs, epoch timestamps, or sparse decimal tiers).
-	dictCount, dictBW := 0, 0
-	if rows >= 8 && bestSize > rows*2 {
-		if dc, dbw, dBytes, ok := e.buildU64Dict(col, rows, false); ok && dBytes < bestSize {
-			bestSize = dBytes
-			bestEnc = EncDict
-			dictCount = dc
-			dictBW = dbw
-		}
-	}
 	// Try 64-row mini-block Delta-of-Delta (EncDoD) and pick when strictly smaller.
 	var dodEncoded []byte
 	if enc, ok := e.tryEncodeDoD(col, rows, bestSize); ok {
@@ -603,13 +561,13 @@ func (e *StripeEncoder) encodeInt64Column(dst []byte, col *Column, rows int) ([]
 		bestEnc = EncDoD
 		dodEncoded = enc
 	}
-	// Try sorted canonical-hash-anchored dictionary (EncDictHash, up to 8192 entries).
-	var dhEncoded []byte
+	// Try sorted canonical-hash-anchored dictionary (EncDict, up to 8192 entries).
+	var dictEncoded []byte
 	if rows >= 8 && bestSize > rows*2 {
-		if enc, ok := e.tryEncodeDictHashInt64(col, rows, bestSize); ok {
+		if enc, ok := e.tryEncodeDictInt64(col, rows, bestSize); ok {
 			bestSize = len(enc)
-			bestEnc = EncDictHash
-			dhEncoded = enc
+			bestEnc = EncDict
+			dictEncoded = enc
 		}
 	}
 
@@ -618,12 +576,8 @@ func (e *StripeEncoder) encodeInt64Column(dst []byte, col *Column, rows int) ([]
 		dst = append(dst, dodEncoded...)
 		return dst, EncDoD, nil
 
-	case EncDictHash:
-		dst = append(dst, dhEncoded...)
-		return dst, EncDictHash, nil
-
 	case EncDict:
-		dst = e.appendU64Dict(dst, dictCount, dictBW)
+		dst = append(dst, dictEncoded...)
 		return dst, EncDict, nil
 
 	case EncDeltaFOR:
@@ -768,7 +722,7 @@ func (e *StripeEncoder) encodeFloat64Column(dst []byte, col *Column, rows int) (
 	}
 	dictCount, dictBW := 0, 0
 	if rows >= 8 && bestSize > rows*2 {
-		if dc, dbw, dBytes, ok := e.buildU64Dict(col, rows, true); ok && dBytes < bestSize {
+		if dc, dbw, dBytes, ok := e.buildU64Dict(col, rows); ok && dBytes < bestSize {
 			bestSize = dBytes
 			bestEnc = EncDict
 			dictCount = dc
@@ -937,132 +891,6 @@ func encodeBoolColumn(dst []byte, col *Column, rows int) ([]byte, Encoding, erro
 	return dst, EncRaw, nil
 }
 
-// dictKeyShort extracts inline head/tail words covering every byte for len <= 16
-// and computes a fast ephemeral 64-bit hash for dictionary encoding.
-// Kept compact so the >=8B fast path inlines directly into encodeBytesColumn.
-func dictKeyShort(s []byte) (head, tail, h uint64) {
-	const (
-		p1 uint64 = 0x9e3779b185ebca87
-		p3 uint64 = 0x165667b19e3779f9
-	)
-	n := len(s)
-	if n >= 8 {
-		head = binary.LittleEndian.Uint64(s[0:8])
-		tail = binary.LittleEndian.Uint64(s[n-8 : n])
-		h = (head ^ bits.RotateLeft64(tail, 31) ^ uint64(n)*p3) * p1
-		return head, tail, h ^ (h >> 33)
-	}
-	return dictKeyTiny(s)
-}
-
-func dictKeyTiny(s []byte) (head, tail, h uint64) {
-	const (
-		p1 uint64 = 0x9e3779b185ebca87
-		p2 uint64 = 0xc2b2ae3d27d4eb4f
-		p3 uint64 = 0x165667b19e3779f9
-	)
-	n := len(s)
-	if n == 0 {
-		return 0, 0, p3
-	}
-	if n >= 4 {
-		head = uint64(binary.LittleEndian.Uint32(s[0:4])) | (uint64(binary.LittleEndian.Uint32(s[n-4:n])) << 32)
-	} else {
-		head = uint64(s[0]) | (uint64(s[n>>1]) << 8) | (uint64(s[n-1]) << 16)
-	}
-	h = (head ^ uint64(n)*p2) * p1
-	return head, 0, h ^ (h >> 33)
-}
-
-func dictHashBytesTail(s []byte, h uint64) uint64 {
-	const (
-		p1 uint64 = 0x9e3779b185ebca87
-		p2 uint64 = 0xc2b2ae3d27d4eb4f
-	)
-	n := len(s)
-	step := 8
-	if n > 128 {
-		step = n >> 3
-	}
-	for i := 8; i+8 <= n-8; i += step {
-		h = bits.RotateLeft64(h^binary.LittleEndian.Uint64(s[i:i+8])*p2, 31) * p1
-	}
-	return h ^ (h >> 33)
-}
-
-func (e *StripeEncoder) dictProbeHasRepeat(
-	col *Column,
-	refs []uint64,
-	arena []byte,
-	arenaLenU64 uint64,
-	entries []dictEntry,
-	rows, start int,
-) bool {
-	const maxProbes = 32
-	rem := rows - start
-	step := rem / maxProbes
-	if step < 1 {
-		step = 1
-	} else if step > 1 {
-		step |= 1 // keep odd to avoid lockstep with power-of-two periods
-	}
-	table := (*[dictHashTableSize]uint64)(e.dictTable)
-	gen := uint64(e.dictGen)
-	genPrefix := gen << 48
-	hasNulls := col.hasNulls
-	nulls := col.Nulls
-	var prevSlice []byte
-	hasPrev := false
-
-	for p := start; p < rows; p += step {
-		var s []byte
-		if !hasNulls || (nulls[p>>6]>>(uint(p)&63))&1 == 0 {
-			rawRef := refs[p]
-			uOff := rawRef >> refOffBits
-			uLen := rawRef & refLenMask
-			if uOff > arenaLenU64 || uLen > arenaLenU64-uOff {
-				return false
-			}
-			if uLen > 0 {
-				s = arena[int(uOff):int(uOff+uLen)]
-			}
-		}
-		if hasPrev && bytes.Equal(s, prevSlice) {
-			return true
-		}
-		prevSlice = s
-		hasPrev = true
-
-		head, tail, h := dictKeyShort(s)
-		if len(s) > 16 {
-			h = dictHashBytesTail(s, h)
-		}
-		genTag := genPrefix | (uint64(uint32(h>>32)) << 16)
-		pos := int(h) & dictHashTableMask
-		for {
-			slot := table[pos]
-			if slot>>48 != gen {
-				break
-			}
-			if slot&^uint64(0xffff) == genTag {
-				cand := entries[slot&0xffff]
-				candLen := int(cand.ref & refLenMask)
-				if candLen == len(s) && cand.head == head && cand.tail == tail {
-					if candLen <= 16 {
-						return true
-					}
-					candOff := int(cand.ref >> refOffBits)
-					if bytes.Equal(arena[candOff+8:candOff+candLen-8], s[8:candLen-8]) {
-						return true
-					}
-				}
-			}
-			pos = (pos + 1) & dictHashTableMask
-		}
-	}
-	return false
-}
-
 func (e *StripeEncoder) encodeBytesColumn(dst []byte, col *Column, rows int) ([]byte, Encoding, error) {
 	return e.encodeBytesColumnWithTemplate(dst, col, rows, true)
 }
@@ -1121,13 +949,13 @@ func (e *StripeEncoder) encodeBytesColumnWithTemplate(dst []byte, col *Column, r
 	bestEnc := EncRaw
 	bestSize := rawNeed
 
-	// 2. Try EncDictHash (sorted, canonical-hash-anchored, up to 8192 entries)
+	// 2. Try EncDict (sorted, canonical-hash-anchored, up to 8192 entries)
 	//    and EncRLE over its sorted dictionary codes when dictCount <= maxDictEntries.
 	//    Dictionary encodings enable zero-decompress join/filter/group-by and preserve
 	//    HasDict() == true, so when a low-cardinality column compresses smaller than
 	//    raw via dictionary (or dict+RLE), prefer it over non-queryable LZ4.
 	if rows >= 4 {
-		enc, ok, err := e.tryEncodeDictHashBytes(col, rows, bestSize)
+		enc, ok, err := e.tryEncodeDictBytes(col, rows, bestSize)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -1181,7 +1009,7 @@ func (e *StripeEncoder) encodeBytesColumnWithTemplate(dst []byte, col *Column, r
 				}
 			}
 			dst = append(dst, enc...)
-			return dst, EncDictHash, nil
+			return dst, EncDict, nil
 		}
 	}
 
@@ -1785,8 +1613,8 @@ type stripeColSpan struct {
 }
 
 // EncodeWideStripe encodes a WideBatch (up to MaxWideStripeRows = 65536 rows)
-// into a VCSB stripe using StripeVersion = 1. When rows > MaxBatchRows, header
-// flag stripeFlagWide is set so standard MaxBatchRows decoders fail closed.
+// into a unified VCSB stripe (StripeVersion = 1, flags = 0). Standard Batch
+// decoders enforce rows <= MaxBatchRows and fail closed with ErrBoundsExceeded.
 func EncodeWideStripe(dst []byte, wb *WideBatch) ([]byte, error) {
 	enc := stripeEncoderPool.Get().(*StripeEncoder)
 	out, err := enc.EncodeWideStripe(dst, wb)
@@ -1822,14 +1650,10 @@ func (e *StripeEncoder) EncodeWideStripe(dst []byte, wb *WideBatch) ([]byte, err
 		}
 	}
 
-	var flags uint8
-	if wb.Rows > MaxBatchRows {
-		flags = stripeFlagWide
-	}
 	var hdr [stripeHeaderSize]byte
 	copy(hdr[0:4], StripeMagic[:])
 	hdr[4] = StripeVersion
-	hdr[5] = flags
+	hdr[5] = 0
 	binary.LittleEndian.PutUint16(hdr[6:8], uint16(len(wb.Cols)))
 	binary.LittleEndian.PutUint32(hdr[8:12], uint32(wb.Rows))
 	start := len(dst)
@@ -1848,8 +1672,7 @@ func (e *StripeEncoder) EncodeWideStripe(dst []byte, wb *WideBatch) ([]byte, err
 	return dst, nil
 }
 
-// ValidateWideStripe validates either a standard VCSB stripe (flags == 0, <= MaxBatchRows)
-// or a wide VCSB stripe (flags == stripeFlagWide, <= MaxWideStripeRows).
+// ValidateWideStripe validates a unified VCSB stripe (flags == 0, <= MaxWideStripeRows).
 func ValidateWideStripe(src []byte) (numCols, numRows int, err error) {
 	return validateStripeHeaderAndCols(src, true)
 }
@@ -1864,12 +1687,7 @@ func validateStripeHeaderAndCols(src []byte, allowWide bool) (numCols, numRows i
 	if src[4] != StripeVersion {
 		return 0, 0, ErrBadVersion
 	}
-	flags := src[5]
-	if allowWide {
-		if flags != 0 && flags != stripeFlagWide {
-			return 0, 0, ErrBadFlags
-		}
-	} else if flags != 0 {
+	if src[5] != 0 {
 		return 0, 0, ErrBadFlags
 	}
 	colsU16 := binary.LittleEndian.Uint16(src[6:8])
@@ -1877,7 +1695,7 @@ func validateStripeHeaderAndCols(src []byte, allowWide bool) (numCols, numRows i
 	wantCRC := binary.LittleEndian.Uint32(src[12:16])
 
 	maxRows := uint32(MaxBatchRows)
-	if allowWide && flags == stripeFlagWide {
+	if allowWide {
 		maxRows = MaxWideStripeRows
 	}
 	if int(colsU16) > MaxBatchCols || rowsU32 > maxRows {
@@ -2629,43 +2447,7 @@ func decodeInt64Column(batch *Batch, col *Column, enc Encoding, rows int, data [
 		return nil
 
 	case EncDict:
-		if len(data) < 3 {
-			return ErrCorruptStream
-		}
-		dictCount := int(binary.LittleEndian.Uint16(data[0:2]))
-		bw := int(data[2])
-		if dictCount == 0 || dictCount > maxScalarDictEntries || dictCount > rows || bw > 8 {
-			return ErrCorruptStream
-		}
-		valsEnd := 3 + dictCount*8
-		packedLen := packedByteLen(rows, bw)
-		if len(data) != valsEnd+packedLen {
-			return ErrCorruptStream
-		}
-		var dictVals [maxScalarDictEntries]int64
-		for d := 0; d < dictCount; d++ {
-			dictVals[d] = int64(binary.LittleEndian.Uint64(data[3+d*8 : 3+d*8+8]))
-		}
-		codes := batch.resizeDictIndices(rows)
-		unpackUint32(codes, data[valsEnd:], bw)
-		if uint32(1)<<uint(bw) > uint32(dictCount) {
-			if maxUint32Slice(codes) >= uint32(dictCount) {
-				return ErrCorruptStream
-			}
-		}
-		i := 0
-		for ; i+4 <= rows; i += 4 {
-			cw := codes[i : i+4 : i+4]
-			dw := dst[i : i+4 : i+4]
-			dw[0] = dictVals[cw[0]]
-			dw[1] = dictVals[cw[1]]
-			dw[2] = dictVals[cw[2]]
-			dw[3] = dictVals[cw[3]]
-		}
-		for ; i < rows; i++ {
-			dst[i] = dictVals[codes[i]]
-		}
-		return nil
+		return decodeDictInt64Column(batch, col, rows, data)
 
 	case EncRLE:
 		if len(data) < 4 {
@@ -2733,9 +2515,6 @@ func decodeInt64Column(batch *Batch, col *Column, enc Encoding, rows int, data [
 
 	case EncDoD:
 		return decodeDoDColumn(col, rows, data)
-
-	case EncDictHash:
-		return decodeDictHashInt64Column(batch, col, rows, data)
 
 	default:
 		return ErrInvalidEncoding
@@ -3668,87 +3447,7 @@ func decodeBytesColumn(batch *Batch, col *Column, enc Encoding, rows int, data [
 		return nil
 
 	case EncDict:
-		col.DictRefs = col.DictRefs[:0]
-		col.DictCodes = col.DictCodes[:0]
-		if len(data) < 8 {
-			return ErrCorruptStream
-		}
-		dictCountU32 := binary.LittleEndian.Uint32(data[0:4])
-		dictArenaLenU32 := binary.LittleEndian.Uint32(data[4:8])
-		if dictCountU32 == 0 || dictCountU32 > uint32(rows) || uint64(dictArenaLenU32) > stripeMaxArenaSize {
-			return ErrCorruptStream
-		}
-		dictCount := int(dictCountU32)
-		dictArenaLen := int(dictArenaLenU32)
-		lensBytes := uint64(dictCount) * 4
-		headerAndArena := uint64(8) + lensBytes + uint64(dictArenaLen) + 1
-		if headerAndArena > uint64(len(data)) {
-			return ErrCorruptStream
-		}
-		col.resizeDictRefs(dictCount)
-		off := 8
-		arenaOff := 0
-		for d := 0; d < dictCount; d++ {
-			lU32 := binary.LittleEndian.Uint32(data[off : off+4])
-			off += 4
-			if lU32 > MaxCellLen || uint64(arenaOff)+uint64(lU32) > uint64(dictArenaLen) {
-				col.DictRefs = col.DictRefs[:0]
-				return ErrCorruptStream
-			}
-			col.DictRefs[d] = PackRef(arenaOff, int(lU32))
-			arenaOff += int(lU32)
-		}
-		if arenaOff != dictArenaLen {
-			col.DictRefs = col.DictRefs[:0]
-			return ErrCorruptStream
-		}
-		col.resizeArena(dictArenaLen)
-		copy(col.Arena, data[off:off+dictArenaLen])
-		off += dictArenaLen
-
-		bw := int(data[off])
-		off++
-		if bw > 16 {
-			col.DictRefs = col.DictRefs[:0]
-			return ErrCorruptStream
-		}
-		packed := data[off:]
-		if len(packed) != packedByteLen(rows, bw) {
-			col.DictRefs = col.DictRefs[:0]
-			return ErrCorruptStream
-		}
-
-		col.resizeDictCodes(rows)
-		unpackUint32(col.DictCodes, packed, bw)
-
-		if uint32(1)<<uint(bw) > dictCountU32 {
-			if maxUint32Slice(col.DictCodes) >= dictCountU32 {
-				col.DictRefs = col.DictRefs[:0]
-				col.DictCodes = col.DictCodes[:0]
-				return ErrCorruptStream
-			}
-		}
-
-		col.resizeRefs(rows)
-		dictRefs := col.DictRefs
-		dictCodes := col.DictCodes
-		refs := col.Refs
-		i := 0
-		for ; i+4 <= rows; i += 4 {
-			cw := dictCodes[i : i+4 : i+4]
-			rw := refs[i : i+4 : i+4]
-			rw[0] = dictRefs[cw[0]]
-			rw[1] = dictRefs[cw[1]]
-			rw[2] = dictRefs[cw[2]]
-			rw[3] = dictRefs[cw[3]]
-		}
-		for ; i < rows; i++ {
-			refs[i] = dictRefs[dictCodes[i]]
-		}
-		return nil
-
-	case EncDictHash:
-		return decodeDictHashBytesColumn(batch, col, rows, data)
+		return decodeDictBytesColumn(batch, col, rows, data)
 
 	case EncFSST:
 		return decodeFSSTColumn(col, rows, data)

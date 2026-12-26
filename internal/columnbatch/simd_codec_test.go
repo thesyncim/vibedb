@@ -412,13 +412,21 @@ func TestCorruptNewCodecsFailClosed(t *testing.T) {
 	}{
 		{"i64_dict_trunc", TypeInt64, 8, EncDict, []byte{1, 0}},
 		{"i64_dict_zero_entries", TypeInt64, 8, EncDict, []byte{0, 0, 0}},
-		{"i64_dict_bad_bw", TypeInt64, 8, EncDict, append([]byte{1, 0, 33}, make([]byte, 8)...)},
+		{"i64_dict_bad_bw", TypeInt64, 8, EncDict, func() []byte {
+			p := binary.LittleEndian.AppendUint32(nil, 1)
+			p = binary.LittleEndian.AppendUint64(p, CanonicalHash64Int64(10))
+			p = binary.LittleEndian.AppendUint64(p, 10)
+			p = append(p, 33)
+			return p
+		}()},
 		{"i64_dict_oob_code", TypeInt64, 4, EncDict, func() []byte {
 			// dictCount=2, bw=2, entries=[10,20], packed code=3 (>= 2)
-			p := []byte{2, 0, 2}
+			p := binary.LittleEndian.AppendUint32(nil, 2)
+			p = binary.LittleEndian.AppendUint64(p, CanonicalHash64Int64(10))
+			p = binary.LittleEndian.AppendUint64(p, CanonicalHash64Int64(20))
 			p = binary.LittleEndian.AppendUint64(p, 10)
 			p = binary.LittleEndian.AppendUint64(p, 20)
-			p = append(p, 0xff) // codes = 3,3,3,3
+			p = append(p, 2, 0xff) // codes = 3,3,3,3
 			return p
 		}()},
 		{"f64_dict_oob_code", TypeFloat64, 4, EncDict, func() []byte {
