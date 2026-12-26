@@ -2,12 +2,9 @@ package gatewayruntime
 
 import (
 	"bufio"
-	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"strings"
 	"sync"
@@ -16,13 +13,11 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/serviceerrors"
 	"github.com/thesyncim/vibedb/internal/servicetls"
-	"github.com/thesyncim/vibedb/shardservice"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -168,26 +163,6 @@ func (values *repeatedFlag) Set(value string) error {
 	return nil
 }
 
-func completeReplicatedCatalogRouteSeedHandoff(
-	control *gateway.ReplicatedCatalogRouteSeedControl,
-	attempts int,
-	attemptTimeout time.Duration,
-) (bool, error) {
-	if control == nil {
-		return false, nil
-	}
-	select {
-	case <-control.ShutdownRequired():
-	default:
-		return false, nil
-	}
-	ctx, cancel := context.WithTimeout(
-		context.Background(), replicatedCatalogRouteHandoffTimeout(attempts, attemptTimeout),
-	)
-	defer cancel()
-	return true, control.CompleteQuiescedHandoff(ctx)
-}
-
 func nonCanceledError(err error, shutdownCause ...error) error {
 	return serviceerrors.Without(err, append(shutdownCause, context.Canceled)...)
 }
@@ -231,48 +206,6 @@ func newGatewayWithDial(catalogPath string, dial gateway.DialFunc,
 		ResourceGuard: guard, SlowQueryThreshold: slowThreshold, SlowQueryObserver: slowObserver,
 	})
 	return exec, holder, nil
-}
-
-func loadReplicatedCatalogSeeds(
-	genesisPath, routeSeedPath string,
-) (*gateway.Snapshot, *gateway.Snapshot, gateway.ReplicatedCatalogRouteSeedState, error) {
-	if err := gateway.ValidateReplicatedCatalogRouteSeedSeparation(
-		genesisPath, routeSeedPath,
-	); err != nil {
-		return nil, nil, gateway.ReplicatedCatalogRouteSeedState{}, err
-	}
-	genesis, err := gateway.LoadSnapshot(genesisPath)
-	if err != nil || genesis.Generation() != 1 {
-		return nil, nil, gateway.ReplicatedCatalogRouteSeedState{},
-			errors.Join(err, gateway.ErrReplicatedCatalog)
-	}
-	state, err := gateway.LoadReplicatedCatalogRouteSeed(routeSeedPath)
-	if err != nil {
-		return nil, nil, gateway.ReplicatedCatalogRouteSeedState{}, err
-	}
-	routeSeed, found := state.Active()
-	if !found {
-		routeSeed = genesis
-	}
-	return genesis, routeSeed, state, nil
-}
-
-func sameReplicatedCatalogRoute(left, right gateway.ReplicatedRoute) bool {
-	if left.Distribution != right.Distribution || left.Shard != right.Shard ||
-		left.Group != right.Group ||
-		left.AllocationGeneration != right.AllocationGeneration ||
-		left.Command != right.Command || left.RangeIdentity != right.RangeIdentity ||
-		left.LineageDigest != right.LineageDigest ||
-		left.ForwardingRuleDigest != right.ForwardingRuleDigest ||
-		len(left.Replicas) != len(right.Replicas) {
-		return false
-	}
-	for index := range left.Replicas {
-		if left.Replicas[index] != right.Replicas[index] {
-			return false
-		}
-	}
-	return true
 }
 
 func newReplicatedCatalogGateway(
@@ -423,7 +356,6 @@ func newReplicatedCatalogGateway(
 		}
 		return nil, nil, nil, nil, nil, err
 	}
-	var resumedSession *gateway.NativeSession
 	openAndSettle := func(targetRoute gateway.ReplicatedRoute, path string, snapshot *gateway.Snapshot) (*gateway.NativeSession, error) {
 		nextSession, openErr := newSession(targetRoute, path, snapshot)
 		if openErr != nil {
@@ -434,281 +366,33 @@ func newReplicatedCatalogGateway(
 		}
 		return nextSession, nil
 	}
-	resumeCatalogHandoff := func() error {
-		// A crash can occur after the route-seed rename and before the handoff
-		// record reaches Complete. Reconcile that durable active cut first; the
-		// absence of a pending file is not permission to fall back to the base
-		// journal path.
-		if handoffFound && handoff.Phase == catalogSessionHandoffComplete {
-			// Complete is also the durable pointer to the exact journal binding.
-			// Catalog generations may advance afterwards for metadata or an
-			// address-only reachability publication while retaining that binding.
-			// Requiring the old generation number here would reopen the base
-			// journal after a cleanly completed handoff and strand recovery.
-			active, activeExists := routeSeedState.Active()
-			if activeExists && active != nil && active.Generation() >= handoff.NextGeneration {
-				var activeReplicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
-				activeRoute, activeOK := active.ResolveReplicatedRoute(
-					gateway.ReplicatedCatalogDistribution, gateway.ReplicatedCatalogShard,
-					activeReplicas[:0],
-				)
-				binding, bindingErr := gateway.NativeSessionJournalBinding(
-					activeRoute, string(gateway.ReplicatedCatalogDistribution),
-					string(gateway.ReplicatedCatalogShard), []byte{replicatedCatalogControllerTenant},
-					relation, serviceauthz.CapabilityTopology,
-				)
-				expectedPath := catalogSessionJournalPath(journalPath, handoff.NextGeneration)
-				if activeOK && bindingErr == nil && binding == handoff.NextBinding &&
-					handoff.CurrentJournalPath == expectedPath && handoff.NextJournalPath == expectedPath &&
-					catalogSessionHandoffPathsValid(handoff, journalPath) {
-					nextSession, openErr := openAndSettle(activeRoute, expectedPath, active)
-					if openErr != nil {
-						return openErr
-					}
-					resumedSession = nextSession
-					currentJournalPath = expectedPath
-					routeSeed, route = active, activeRoute
-					return nil
-				}
-			}
-		}
-		if handoffFound && handoff.Phase >= catalogSessionHandoffNewReady {
-			active, activeExists := routeSeedState.Active()
-			if activeExists && active != nil && active.Generation() == handoff.NextGeneration {
-				var activeReplicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
-				activeRoute, activeOK := active.ResolveReplicatedRoute(
-					gateway.ReplicatedCatalogDistribution, gateway.ReplicatedCatalogShard,
-					activeReplicas[:0],
-				)
-				if !activeOK {
-					return gateway.ErrReplicatedCatalogMissing
-				}
-				digest, digestErr := gateway.CatalogSnapshotDigest(active)
-				binding, bindingErr := gateway.NativeSessionJournalBinding(
-					activeRoute, string(gateway.ReplicatedCatalogDistribution),
-					string(gateway.ReplicatedCatalogShard), []byte{replicatedCatalogControllerTenant},
-					relation, serviceauthz.CapabilityTopology,
-				)
-				expectedPath := catalogSessionJournalPath(journalPath, handoff.NextGeneration)
-				if digestErr != nil || bindingErr != nil || digest != handoff.NextSnapshotDigest ||
-					binding != handoff.NextBinding || handoff.NextJournalPath != expectedPath ||
-					handoff.CurrentJournalPath != expectedPath ||
-					!catalogSessionHandoffPathsValid(handoff, journalPath) {
-					return errors.Join(digestErr, bindingErr, gateway.ErrReplicatedCatalogConflict)
-				}
-				nextSession, openErr := openAndSettle(activeRoute, expectedPath, active)
-				if openErr != nil {
-					return openErr
-				}
-				resumedSession = nextSession
-				currentJournalPath = expectedPath
-				routeSeed, route = active, activeRoute
-				pendingAfterRecovery, pendingAfterRecoveryExists := routeSeedState.Pending()
-				if pendingAfterRecoveryExists {
-					// The pending file may already describe a subsequent catalog
-					// move observed after this handoff. Promote only the candidate
-					// named by this durable transition. A newer candidate is
-					// handled below as a fresh serialized rollover.
-					if pendingAfterRecovery == nil || pendingAfterRecovery.Generation() < handoff.NextGeneration {
-						return gateway.ErrReplicatedCatalogConflict
-					}
-					if pendingAfterRecovery.Generation() == handoff.NextGeneration {
-						refreshed, promoteErr := routeSeedState.PromotePendingAndReload()
-						if promoteErr != nil {
-							return promoteErr
-						}
-						routeSeedState = refreshed
-					}
-				}
-				if handoff.Phase != catalogSessionHandoffComplete {
-					handoff, openErr = catalogSessionHandoffPhaseAdvance(
-						handoff, catalogSessionHandoffComplete, expectedPath,
-					)
-					if openErr != nil {
-						return openErr
-					}
-					if openErr = storeCatalogSessionHandoff(handoffPath, handoff); openErr != nil {
-						return openErr
-					}
-				}
-				if pendingAfterRecoveryExists && pendingAfterRecovery.Generation() > handoff.NextGeneration {
-					// The active session and seed now agree on the completed
-					// predecessor. Keep that exact next journal as the old
-					// binding while the following candidate goes through its own
-					// durable handoff record.
-					handoffFound = false
-				} else {
-					return nil
-				}
-			}
-		}
-		pending, pendingExists := routeSeedState.Pending()
-		if !pendingExists {
-			if handoffFound {
-				// Every nonterminal record names a candidate that must still be
-				// present, and a complete record must agree with the active seed.
-				// Missing evidence is never permission to reopen a predecessor.
-				return gateway.ErrReplicatedCatalogConflict
-			}
-			return nil
-		}
-		var pendingReplicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
-		pendingRoute, pendingOK := pending.ResolveReplicatedRoute(
-			gateway.ReplicatedCatalogDistribution, gateway.ReplicatedCatalogShard,
-			pendingReplicas[:0],
-		)
-		if !pendingOK {
-			return gateway.ErrReplicatedCatalogMissing
-		}
-		changed := !sameReplicatedCatalogRoute(route, pendingRoute)
-		if !changed {
-			if handoffFound && handoff.Phase != catalogSessionHandoffComplete {
-				return gateway.ErrReplicatedCatalogConflict
-			}
-			refreshed, promoteErr := routeSeedState.PromotePendingAndReload()
-			if promoteErr != nil {
-				return promoteErr
-			}
-			routeSeedState, routeSeed = refreshed, pending
-			return nil
-		}
-		active, activeExists := routeSeedState.Active()
-		if !activeExists || active == nil {
-			return gateway.ErrReplicatedCatalogConflict
-		}
-		if handoffFound && handoff.Phase == catalogSessionHandoffComplete {
-			// The complete record is the durable current-journal pointer. A
-			// subsequent catalog move starts a fresh transition record.
-			handoffFound = false
-		}
-		if !handoffFound {
-			nextPath := catalogSessionJournalPath(journalPath, pending.Generation())
-			handoff, err = catalogSessionHandoffFromRoutes(
-				route, pendingRoute, active, pending, currentJournalPath, nextPath, relation,
-				catalogSessionJournalGeneration(journalPath, currentJournalPath),
-			)
-			if err != nil {
-				return err
-			}
-			if !catalogSessionHandoffPathsValid(handoff, journalPath) {
-				return gateway.ErrReplicatedCatalogConflict
-			}
-			if err = storeCatalogSessionHandoff(handoffPath, handoff); err != nil {
-				return err
-			}
-			handoffFound = true
-		} else {
-			if handoff.OldGeneration != active.Generation() ||
-				handoff.NextGeneration != pending.Generation() {
-				return gateway.ErrReplicatedCatalogConflict
-			}
-			if evidenceErr := validateCatalogSessionHandoffEvidence(
-				handoff, route, pendingRoute, active, pending, relation,
-			); evidenceErr != nil {
-				return evidenceErr
-			}
-			expectedNextPath := catalogSessionJournalPath(journalPath, pending.Generation())
-			expectedCurrentPath := handoff.OldJournalPath
-			if handoff.Phase >= catalogSessionHandoffNewReady {
-				expectedCurrentPath = handoff.NextJournalPath
-			}
-			if !catalogSessionHandoffPathsValid(handoff, journalPath) ||
-				handoff.NextJournalPath != expectedNextPath || currentJournalPath != expectedCurrentPath {
-				return gateway.ErrReplicatedCatalogConflict
-			}
-		}
-		var nextSession *gateway.NativeSession
-		if handoff.Phase <= catalogSessionHandoffPrepared {
-			present, presentErr := gateway.NativeSessionJournalPresent(handoff.OldJournalPath)
-			if presentErr != nil {
-				return presentErr
-			}
-			if present {
-				oldSession, openErr := newSession(route, handoff.OldJournalPath, active)
-				if openErr != nil {
-					return openErr
-				}
-				status := oldSession.Status()
-				if status.Pending {
-					if settleErr := oldSession.SettleCatalogRouteHandoff(
-						authorizedContext, pendingRoute, pending,
-					); settleErr != nil {
-						return settleErr
-					}
-					// Settling the retained command leaves the predecessor
-					// journal active. Re-read the phase before deciding whether
-					// its retire/release proof can continue.
-					status = oldSession.Status()
-				}
-				if status.Active || status.Retired || status.Released {
-					var settleErr error
-					if status.Released {
-						settleErr = oldSession.RetireReleaseAndDestroy(authorizedContext)
-					} else {
-						settleErr = oldSession.RetireReleaseAndDestroyViaCatalogRoute(
-							authorizedContext, pendingRoute, pending,
-						)
-					}
-					if settleErr != nil {
-						return settleErr
-					}
-				} else {
-					return gateway.ErrReplicatedCatalogConflict
-				}
-			}
-			handoff, err = catalogSessionHandoffPhaseAdvance(
-				handoff, catalogSessionHandoffOldSettled, handoff.OldJournalPath,
-			)
-			if err != nil {
-				return err
-			}
-			if err = storeCatalogSessionHandoff(handoffPath, handoff); err != nil {
-				return err
-			}
-		}
-		if handoff.Phase <= catalogSessionHandoffOldSettled {
-			nextSession, err = openAndSettle(pendingRoute, handoff.NextJournalPath, pending)
-			if err != nil {
-				return err
-			}
-			handoff, err = catalogSessionHandoffPhaseAdvance(
-				handoff, catalogSessionHandoffNewReady, handoff.NextJournalPath,
-			)
-			if err != nil {
-				return err
-			}
-			if err = storeCatalogSessionHandoff(handoffPath, handoff); err != nil {
-				return err
-			}
-		}
-		if nextSession == nil {
-			nextSession, err = openAndSettle(pendingRoute, handoff.NextJournalPath, pending)
-			if err != nil {
-				return err
-			}
-		}
-		refreshed, promoteErr := routeSeedState.PromotePendingAndReload()
-		if promoteErr != nil {
-			return promoteErr
-		}
-		routeSeedState, routeSeed, route = refreshed, pending, pendingRoute
-		resumedSession = nextSession
-		handoff, err = catalogSessionHandoffPhaseAdvance(
-			handoff, catalogSessionHandoffComplete, handoff.NextJournalPath,
-		)
-		if err != nil {
-			return err
-		}
-		return storeCatalogSessionHandoff(handoffPath, handoff)
+	handoffState := &replicatedCatalogHandoff{
+		journalPath:        journalPath,
+		currentJournalPath: currentJournalPath,
+		handoffPath:        handoffPath,
+		handoff:            handoff,
+		handoffFound:       handoffFound,
+		routeSeedState:     routeSeedState,
+		routeSeed:          routeSeed,
+		route:              route,
+		relation:           relation,
+		holder:             holder,
+		authorizedContext:  authorizedContext,
+		attempts:           attempts,
+		lease:              lease,
+		newSession:         newSession,
+		openAndSettle:      openAndSettle,
 	}
-	if err = resumeCatalogHandoff(); err != nil {
+	if err = handoffState.resume(); err != nil {
 		if replicatedPool != nil {
 			_ = replicatedPool.Close()
 		}
 		return nil, nil, nil, nil, nil, err
 	}
+	routeSeedState, routeSeed, route = handoffState.routeSeedState, handoffState.routeSeed, handoffState.route
+	currentJournalPath = handoffState.currentJournalPath
 	_, routeSeedExists := routeSeedState.Active()
-	session := resumedSession
+	session := handoffState.resumedSession
 	if session == nil {
 		session, err = newSession(route, currentJournalPath, routeSeed)
 	}
@@ -727,106 +411,8 @@ func newReplicatedCatalogGateway(
 		}
 		return nil, nil, nil, nil, nil, err
 	}
-	currentSession := session
-	rollover := func(
-		rolloverCtx context.Context, oldRoute, nextRoute gateway.ReplicatedRoute,
-		nextSnapshot *gateway.Snapshot,
-	) (gateway.ReplicatedCatalogSessionRolloverResult, error) {
-		oldSnapshot := holder.Current()
-		if oldSnapshot == nil {
-			oldSnapshot = routeSeed
-		}
-		nextPath := catalogSessionJournalPath(journalPath, nextSnapshot.Generation())
-		handoff, handoffErr := catalogSessionHandoffFromRoutes(
-			oldRoute, nextRoute, oldSnapshot, nextSnapshot,
-			currentJournalPath, nextPath, relation,
-			catalogSessionJournalGeneration(journalPath, currentJournalPath),
-		)
-		if handoffErr != nil {
-			return gateway.ReplicatedCatalogSessionRolloverResult{}, handoffErr
-		}
-		if !catalogSessionHandoffPathsValid(handoff, journalPath) {
-			return gateway.ReplicatedCatalogSessionRolloverResult{}, gateway.ErrReplicatedCatalogConflict
-		}
-		if handoffErr = storeCatalogSessionHandoff(handoffPath, handoff); handoffErr != nil {
-			return gateway.ReplicatedCatalogSessionRolloverResult{}, handoffErr
-		}
-		currentRoute, currentRouteOK := currentSession.CatalogRoute()
-		if currentSession == nil || !currentRouteOK || !sameReplicatedCatalogRoute(currentRoute, oldRoute) {
-			return gateway.ReplicatedCatalogSessionRolloverResult{}, gateway.ErrNativeSession
-		}
-		status := currentSession.Status()
-		if status.Pending {
-			if handoffErr = currentSession.SettleCatalogRouteHandoff(
-				rolloverCtx, nextRoute, nextSnapshot,
-			); handoffErr != nil {
-				return gateway.ReplicatedCatalogSessionRolloverResult{}, handoffErr
-			}
-			// RetryPending settles the exact old bytes but leaves this
-			// predecessor active until the explicit Retire and Release
-			// commands below. Refresh the phase after that settlement.
-			status = currentSession.Status()
-		}
-		if status.Active || status.Retired || status.Released {
-			if status.Released {
-				handoffErr = currentSession.RetireReleaseAndDestroy(rolloverCtx)
-			} else {
-				handoffErr = currentSession.RetireReleaseAndDestroyViaCatalogRoute(
-					rolloverCtx, nextRoute, nextSnapshot,
-				)
-			}
-			if handoffErr != nil {
-				return gateway.ReplicatedCatalogSessionRolloverResult{}, handoffErr
-			}
-		} else {
-			return gateway.ReplicatedCatalogSessionRolloverResult{}, gateway.ErrNativeSession
-		}
-		handoff, handoffErr = catalogSessionHandoffPhaseAdvance(
-			handoff, catalogSessionHandoffOldSettled, currentJournalPath,
-		)
-		if handoffErr != nil {
-			return gateway.ReplicatedCatalogSessionRolloverResult{}, handoffErr
-		}
-		if handoffErr = storeCatalogSessionHandoff(handoffPath, handoff); handoffErr != nil {
-			return gateway.ReplicatedCatalogSessionRolloverResult{}, handoffErr
-		}
-		nextSession, openErr := newSession(nextRoute, nextPath, nextSnapshot)
-		if openErr != nil {
-			return gateway.ReplicatedCatalogSessionRolloverResult{}, openErr
-		}
-		if openErr = settleReplicatedCatalogSessionStartup(
-			rolloverCtx, nextSession, attempts, lease,
-		); openErr != nil {
-			return gateway.ReplicatedCatalogSessionRolloverResult{}, openErr
-		}
-		handoff, handoffErr = catalogSessionHandoffPhaseAdvance(
-			handoff, catalogSessionHandoffNewReady, nextPath,
-		)
-		if handoffErr != nil {
-			return gateway.ReplicatedCatalogSessionRolloverResult{}, handoffErr
-		}
-		if handoffErr = storeCatalogSessionHandoff(handoffPath, handoff); handoffErr != nil {
-			return gateway.ReplicatedCatalogSessionRolloverResult{}, handoffErr
-		}
-		currentSession = nextSession
-		currentJournalPath = nextPath
-		return gateway.ReplicatedCatalogSessionRolloverResult{
-			Session: nextSession,
-			Complete: func() error {
-				complete, found, loadErr := loadCatalogSessionHandoff(handoffPath)
-				if loadErr != nil || !found || complete.Transition != handoff.Transition {
-					return errors.Join(loadErr, gateway.ErrReplicatedCatalog)
-				}
-				complete, loadErr = catalogSessionHandoffPhaseAdvance(
-					complete, catalogSessionHandoffComplete, nextPath,
-				)
-				if loadErr != nil {
-					return loadErr
-				}
-				return storeCatalogSessionHandoff(handoffPath, complete)
-			},
-		}, nil
-	}
+	handoffState.currentSession = session
+	rollover := handoffState.rollover
 	authority, err := gateway.NewReplicatedCatalogAuthority(gateway.ReplicatedCatalogAuthorityOptions{
 		Executor: replicated, Route: route, Relation: relation, Holder: holder, Session: session,
 		Authority: internalAuthority, SessionRollover: rollover, GatewayParticipants: participants,
@@ -913,57 +499,6 @@ func newReplicatedCatalogGateway(
 // proof. A fresh open or renewal may be retried only while it has not been
 // admitted; once admission is ambiguous the loop switches permanently to the
 // retained bytes. Deterministic validation/authentication errors fail at once.
-func settleReplicatedCatalogSessionStartup(
-	ctx context.Context, session *gateway.NativeSession, attempts int, lease time.Duration,
-) error {
-	if ctx == nil || session == nil || attempts <= 0 || lease <= 0 {
-		return gateway.ErrNativeSession
-	}
-	renew := session.Status().Active && !session.Status().Pending
-	for attempt := 0; attempt < attempts; attempt++ {
-		var err error
-		status := session.Status()
-		switch {
-		case status.Pending:
-			_, err = session.RetryPending(ctx)
-		case !status.Active:
-			deadline := time.Now().Add(lease).UnixNano()
-			if deadline <= 0 {
-				return gateway.ErrNativeSession
-			}
-			_, err = session.Open(ctx, deadline)
-		case renew:
-			next := time.Now().Add(lease).UnixNano()
-			if next <= status.LeaseDeadline {
-				if status.LeaseDeadline == math.MaxInt64 {
-					return gateway.ErrNativeSession
-				}
-				next = status.LeaseDeadline + 1
-			}
-			_, err = session.Renew(ctx, status.LeaseDeadline, next)
-		default:
-			return nil
-		}
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, gateway.ErrReplicatedLeader) &&
-			!errors.Is(err, raftservice.ErrOutcomeUnknown) {
-			return err
-		}
-		if attempt+1 == attempts {
-			return err
-		}
-		timer := time.NewTimer(250 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return errors.Join(err, context.Cause(ctx))
-		case <-timer.C:
-		}
-	}
-	return gateway.ErrNativeSession
-}
 
 type replicatedCatalogRouteSeedStartupHooks struct {
 	journalPresent   func(string) (bool, error)
@@ -1023,44 +558,6 @@ func recoverReplicatedCatalogRouteSeedStartup(
 	// promoted. Returning the new route lets startup continue on the live
 	// binding; a process restart is no longer the normal route-change path.
 	return pending, pendingRoute, refreshed, nil
-}
-
-func replicatedCatalogRouteHandoffTimeout(attempts int, attemptTimeout time.Duration) time.Duration {
-	const minimum = 5 * time.Second
-	const maximum = 2 * time.Minute
-	if attempts <= 0 || attemptTimeout <= 0 {
-		return minimum
-	}
-	// A retained outcome-unknown command, Retire, and Release can each execute
-	// one independently bounded proposal. Cap the aggregate shutdown budget: an
-	// interrupted handoff is durable and resumes from the pending seed plus
-	// native-session journal on the next process start.
-	factor := int64(attempts)
-	if factor > math.MaxInt64/3 {
-		return maximum
-	}
-	factor *= 3
-	if attemptTimeout > maximum/time.Duration(factor) {
-		return maximum
-	}
-	timeout := attemptTimeout * time.Duration(factor)
-	if timeout < minimum {
-		return minimum
-	}
-	return timeout
-}
-
-const replicatedCatalogControllerTenant = byte(1)
-
-func decodeFixedHex(encoded string, destination []byte) error {
-	if len(encoded) != hex.EncodedLen(len(destination)) {
-		return gateway.ErrReplicatedCatalog
-	}
-	written, err := hex.Decode(destination, []byte(encoded))
-	if err != nil || written != len(destination) {
-		return gateway.ErrReplicatedCatalog
-	}
-	return nil
 }
 
 // serveGateway accepts connections until ctx is canceled, then closes the
@@ -1516,285 +1013,6 @@ func handleConnPolicyDurable(ctx context.Context, conn net.Conn, exec *gateway.E
 	}
 }
 
-func writeNativeDataConnResponse(
-	connection net.Conn,
-	response *nativeDataWireResponse,
-	scratch *nativeDataResponseScratch,
-	timeout time.Duration,
-) error {
-	if connection == nil || timeout <= 0 {
-		return errInvalidNativeDataResponse
-	}
-	if err := connection.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
-		return err
-	}
-	writeErr := writeNativeDataResponseDirect(connection, response, scratch)
-	clearErr := connection.SetWriteDeadline(time.Time{})
-	if writeErr != nil {
-		return writeErr
-	}
-	return clearErr
-}
-
-func nativeDataRequestCandidate(source []byte) bool {
-	index := skipNativeJSONSpace(source, 0)
-	if index >= len(source) || source[index] != '{' {
-		return false
-	}
-	index = skipNativeJSONSpace(source, index+1)
-	if len(source)-index < len(`"op"`) ||
-		!bytes.Equal(source[index:index+len(`"op"`)], []byte(`"op"`)) {
-		return false
-	}
-	index = skipNativeJSONSpace(source, index+len(`"op"`))
-	if index >= len(source) || source[index] != ':' {
-		return false
-	}
-	index = skipNativeJSONSpace(source, index+1)
-	for _, operation := range [...]string{`"get"`, `"put"`, `"delete"`} {
-		if len(source)-index < len(operation) ||
-			!bytes.Equal(source[index:index+len(operation)], []byte(operation)) {
-			continue
-		}
-		next := index + len(operation)
-		if next == len(source) {
-			return true
-		}
-		switch source[next] {
-		case ',', '}', ' ', '\t', '\r', '\n':
-			return true
-		default:
-			return false
-		}
-	}
-	return false
-}
-
-func skipNativeJSONSpace(source []byte, index int) int {
-	for index < len(source) {
-		switch source[index] {
-		case ' ', '\t', '\r', '\n':
-			index++
-		default:
-			return index
-		}
-	}
-	return index
-}
-
-func serveRequestCapability(request *serveRequest) serviceauthz.Capability {
-	if request == nil {
-		return 0
-	}
-	if request.Op == "metrics" {
-		return serviceauthz.CapabilityTopology
-	}
-	if gatewayBackupOperation(request.Op) {
-		return serviceauthz.CapabilityBackup
-	}
-	var required serviceauthz.Capability
-	if request.hasSQL() {
-		required = serviceauthz.SQLCapability(request.sqlText())
-	}
-	for index := range request.Statements {
-		required |= serviceauthz.SQLCapability(request.Statements[index].sqlText())
-	}
-	return required
-}
-
-// writeServeResponse emits one NDJSON response without converting raw result
-// cells into strings or passing them through a generic JSON tree.
-func writeServeResponse(w *vibejson.Writer, resp *serveResponse) error {
-	if resp == nil {
-		return errServeResponseTransactionState
-	}
-	hasTransaction := resp.TransactionID != (replication.ID128{})
-	hasOutcome := resp.Committed || resp.OutcomeUnknown
-	if hasTransaction != hasOutcome || resp.Committed && resp.OutcomeUnknown {
-		return errServeResponseTransactionState
-	}
-	if resp.DurableAck != nil && (!resp.Committed || !validDurableExecBatchAckRequest(resp.DurableAck)) {
-		return errServeResponseTransactionState
-	}
-	if err := w.BeginObject(); err != nil {
-		return err
-	}
-	stringField := func(name, value string) error {
-		if value == "" {
-			return nil
-		}
-		if err := w.Key(name); err != nil {
-			return err
-		}
-		return w.String(value)
-	}
-	if err := stringField("kind", resp.Kind); err != nil {
-		return err
-	}
-	if len(resp.Columns) != 0 {
-		if err := w.Key("columns"); err != nil {
-			return err
-		}
-		if err := w.BeginArray(); err != nil {
-			return err
-		}
-		for _, column := range resp.Columns {
-			if err := w.String(column); err != nil {
-				return err
-			}
-		}
-		if err := w.EndArray(); err != nil {
-			return err
-		}
-	}
-	if len(resp.Rows) != 0 {
-		if err := w.Key("rows"); err != nil {
-			return err
-		}
-		if err := w.BeginArray(); err != nil {
-			return err
-		}
-		for _, row := range resp.Rows {
-			if err := w.BeginArray(); err != nil {
-				return err
-			}
-			for _, cell := range row {
-				if err := w.RawUnchecked(cell); err != nil {
-					return err
-				}
-			}
-			if err := w.EndArray(); err != nil {
-				return err
-			}
-		}
-		if err := w.EndArray(); err != nil {
-			return err
-		}
-	}
-	if resp.RowsAffected != 0 {
-		if err := w.Key("rows_affected"); err != nil {
-			return err
-		}
-		if err := w.Int(resp.RowsAffected); err != nil {
-			return err
-		}
-	}
-	if err := stringField("route", resp.Route); err != nil {
-		return err
-	}
-	if resp.Generation != 0 {
-		if err := w.Key("generation"); err != nil {
-			return err
-		}
-		if err := w.Uint(resp.Generation); err != nil {
-			return err
-		}
-	}
-	if resp.ShardsFanned != 0 {
-		if err := w.Key("shards_fanned"); err != nil {
-			return err
-		}
-		if err := w.Int(int64(resp.ShardsFanned)); err != nil {
-			return err
-		}
-	}
-	if resp.Retries != 0 {
-		if err := w.Key("retries"); err != nil {
-			return err
-		}
-		if err := w.Int(int64(resp.Retries)); err != nil {
-			return err
-		}
-	}
-	if resp.TransactionID != (replication.ID128{}) {
-		if err := w.Key("transaction_id"); err != nil {
-			return err
-		}
-		if err := writeNativeHex(w, resp.TransactionID[:]); err != nil {
-			return err
-		}
-	}
-	if resp.Committed {
-		if err := w.Key("committed"); err != nil {
-			return err
-		}
-		if err := w.Bool(true); err != nil {
-			return err
-		}
-	}
-	if resp.OutcomeUnknown {
-		if err := w.Key("outcome_unknown"); err != nil {
-			return err
-		}
-		if err := w.Bool(true); err != nil {
-			return err
-		}
-	}
-	if resp.DurableAck != nil {
-		ack := resp.DurableAck
-		if err := writeDurableExecBatchAckHexField(w, "request_id", ack.Identity.RequestID[:]); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckHexField(w, "request_digest", ack.Identity.RequestDigest[:]); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckHexField(w, "installation_id", ack.Identity.Reference.Installation[:]); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckUintField(w, "issuer_epoch", ack.Identity.Reference.Epoch); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckUintField(w, "lane_ordinal", uint64(ack.Identity.Reference.LaneOrdinal)); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckHexField(w, "grant_digest", ack.Identity.Reference.GrantDigest[:]); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckUintField(w, "issuer_sequence", ack.Identity.IssuerSequence); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckUintField(w, "terminal_revision", ack.TerminalRevision); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckHexField(w, "result_digest", ack.ResultDigest[:]); err != nil {
-			return err
-		}
-		if err := writeDurableExecBatchAckHexField(w, "ack_token", ack.AckToken[:]); err != nil {
-			return err
-		}
-	}
-	if resp.Metrics != nil {
-		if err := writeGatewayMetrics(w, *resp.Metrics); err != nil {
-			return err
-		}
-	}
-	if resp.DistributedMetrics != nil {
-		if err := writeGatewayDistributedMetrics(w, resp.DistributedMetrics); err != nil {
-			return err
-		}
-	}
-	if resp.ControllerMetrics != nil {
-		if err := writeGatewayControllerMetrics(w, resp.ControllerMetrics.Snapshot()); err != nil {
-			return err
-		}
-	}
-	if err := writeGatewayBackupResponseFields(w, resp); err != nil {
-		return err
-	}
-	if err := stringField("error", resp.Error); err != nil {
-		return err
-	}
-	if err := w.EndObject(); err != nil {
-		return err
-	}
-	if err := w.Newline(); err != nil {
-		return err
-	}
-	return w.Flush()
-}
-
-// execRequest translates one request and dispatches it, mapping any failure into
-// an error reply rather than dropping the connection.
 func execRequest(ctx context.Context, exec *gateway.Executor, req serveRequest) *serveResponse {
 	var res *gateway.Result
 	var err error
@@ -1825,132 +1043,4 @@ func execRequest(ctx context.Context, exec *gateway.Executor, req serveRequest) 
 		return &serveResponse{Error: err.Error()}
 	}
 	return encodeResult(res)
-}
-
-func buildBatchQueries(req serveRequest) ([]gateway.Query, error) {
-	if req.hasSQL() || len(req.Params) != 0 || req.MaxResultBytes != 0 {
-		return nil, errors.New("exec_batch uses statements instead of top-level sql or params")
-	}
-	if len(req.Statements) == 0 {
-		return nil, gateway.ErrBatchEmpty
-	}
-	class, err := parseClass(req.Class)
-	if err != nil {
-		return nil, err
-	}
-	queries := make([]gateway.Query, len(req.Statements))
-	for i := range req.Statements {
-		params, err := buildParams(req.Statements[i].Params)
-		if err != nil {
-			return nil, fmt.Errorf("statement %d: %w", i, err)
-		}
-		queries[i] = gateway.Query{SQL: req.Statements[i].sqlText(), Params: params, Class: class}
-	}
-	return queries, nil
-}
-
-// buildQuery turns a request envelope into a gateway query. Placement, routing,
-// ordering, and limiting are deliberately absent here: the executor derives
-// them from SQL against its pinned catalog generation.
-func buildQuery(req serveRequest) (gateway.Query, error) {
-	if req.MaxResultBytes != 0 {
-		return gateway.Query{}, errors.New("max_result_bytes is only valid for read_batch")
-	}
-	params, err := buildParams(req.Params)
-	if err != nil {
-		return gateway.Query{}, err
-	}
-	class, err := parseClass(req.Class)
-	if err != nil {
-		return gateway.Query{}, err
-	}
-	return gateway.Query{
-		SQL:    req.sqlText(),
-		Params: params,
-		Class:  class,
-	}, nil
-}
-
-// buildParams maps the typed request parameters onto shard-service parameters in
-// placeholder order.
-func buildParams(in []serveParam) ([]shardservice.Param, error) {
-	if len(in) == 0 {
-		return nil, nil
-	}
-	out := make([]shardservice.Param, len(in))
-	for i, p := range in {
-		kind := p.wireKind
-		if kind == 0 {
-			switch p.Kind {
-			case "null":
-				kind = serveParamNull
-			case "bool":
-				kind = serveParamBool
-			case "number":
-				kind = serveParamNumber
-			case "string":
-				kind = serveParamString
-			case "document":
-				kind = serveParamDocument
-			}
-		}
-		switch kind {
-		case serveParamNull:
-			out[i] = shardservice.NullParam()
-		case serveParamBool:
-			out[i] = shardservice.BoolParam(p.Bool)
-		case serveParamNumber:
-			out[i] = shardservice.NumberParam(p.textValue())
-		case serveParamString:
-			out[i] = shardservice.StringParam(p.textValue())
-		case serveParamDocument:
-			out[i] = shardservice.DocumentParam(p.textValue())
-		default:
-			return nil, fmt.Errorf("unknown parameter kind %q", p.Kind)
-		}
-	}
-	return out, nil
-}
-
-// parseClass maps the request's class name onto an operational class, defaulting
-// to the interactive profile.
-func parseClass(name string) (gateway.OperationClass, error) {
-	switch name {
-	case "", "interactive":
-		return gateway.ClassInteractive, nil
-	case "batch":
-		return gateway.ClassBatch, nil
-	case "admin":
-		return gateway.ClassAdmin, nil
-	default:
-		return 0, fmt.Errorf("unknown class %q", name)
-	}
-}
-
-// encodeResult renders a merged result as a reply envelope, carrying each cell as
-// raw JSON so an already-encoded value is not re-encoded.
-func encodeResult(res *gateway.Result) *serveResponse {
-	resp := &serveResponse{
-		Kind:          res.Kind.String(),
-		RowsAffected:  res.RowsAffected,
-		Route:         res.RouteKind.String(),
-		Generation:    res.Generation,
-		ShardsFanned:  res.ShardsFanned,
-		Retries:       res.Retries,
-		TransactionID: res.TransactionID,
-		Committed:     res.TransactionID != (replication.ID128{}),
-	}
-	for _, col := range res.Columns {
-		resp.Columns = append(resp.Columns, col.Name)
-	}
-	if res.Rows.Len() > 0 {
-		resp.Rows = make([][]serveRawValue, res.Rows.Len())
-		for i := range resp.Rows {
-			resp.Rows[i] = make([]serveRawValue, res.Rows.Columns())
-			for c := range resp.Rows[i] {
-				resp.Rows[i][c] = res.Rows.Column(c)[i].JSON()
-			}
-		}
-	}
-	return resp
 }
