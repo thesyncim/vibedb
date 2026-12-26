@@ -14,6 +14,7 @@ import (
 	"time"
 	"weak"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -36,12 +37,13 @@ type vcs1StatsEntry struct {
 	rowCount        uint64
 	updatedUnixNano int64
 	raw             []byte
-	colNames        []string
 }
 
 type vcs1StatsTableMap struct {
-	mu     sync.RWMutex
-	tables map[string]vcs1StatsEntry
+	mu      sync.RWMutex
+	index   bytemap.Table[uint32]
+	entries []vcs1StatsEntry
+	free    []uint32
 }
 
 var (
@@ -65,7 +67,7 @@ func getVCS1TableMap(db *database, create bool) *vcs1StatsTableMap {
 	if m = vcs1Registry[wp]; m != nil {
 		return m
 	}
-	m = &vcs1StatsTableMap{tables: make(map[string]vcs1StatsEntry)}
+	m = &vcs1StatsTableMap{}
 	vcs1Registry[wp] = m
 	runtime.AddCleanup(db, func(key weak.Pointer[database]) {
 		vcs1RegistryMu.Lock()
@@ -75,7 +77,7 @@ func getVCS1TableMap(db *database, create bool) *vcs1StatsTableMap {
 	return m
 }
 
-func storeVCS1Stats(db *database, table string, st *TableStats, raw []byte, colNames []string) {
+func storeVCS1Stats(db *database, table string, st *TableStats, raw []byte, _ []string) {
 	if db == nil || st == nil {
 		return
 	}
@@ -84,16 +86,27 @@ func storeVCS1Stats(db *database, table string, st *TableStats, raw []byte, colN
 		return
 	}
 	m := getVCS1TableMap(db, true)
-	namesCopy := make([]string, len(colNames))
-	copy(namesCopy, colNames)
 	rawCopy := make([]byte, len(raw))
 	copy(rawCopy, raw)
-	m.mu.Lock()
-	m.tables[table] = vcs1StatsEntry{
+	entry := vcs1StatsEntry{
 		rowCount:        st.RowCount,
 		updatedUnixNano: st.UpdatedUnixNano,
 		raw:             rawCopy,
-		colNames:        namesCopy,
+	}
+	m.mu.Lock()
+	if idx, ok := m.index.GetString(table); ok {
+		m.entries[idx] = entry
+	} else {
+		var slot uint32
+		if n := len(m.free); n > 0 {
+			slot = m.free[n-1]
+			m.free = m.free[:n-1]
+			m.entries[slot] = entry
+		} else {
+			slot = uint32(len(m.entries))
+			m.entries = append(m.entries, entry)
+		}
+		m.index.PutString(table, slot)
 	}
 	m.mu.Unlock()
 }
@@ -104,7 +117,10 @@ func deleteVCS1Stats(db *database, table string) {
 		return
 	}
 	m.mu.Lock()
-	delete(m.tables, table)
+	if idx, deleted := m.index.DeleteString(table); deleted {
+		m.entries[idx] = vcs1StatsEntry{}
+		m.free = append(m.free, idx)
+	}
 	m.mu.Unlock()
 }
 
@@ -117,7 +133,11 @@ func loadVCS1Stats(db *database, table string, st *TableStats) (vcs1StatsEntry, 
 		return vcs1StatsEntry{}, false
 	}
 	m.mu.RLock()
-	entry, ok := m.tables[table]
+	idx, ok := m.index.GetString(table)
+	var entry vcs1StatsEntry
+	if ok {
+		entry = m.entries[idx]
+	}
 	m.mu.RUnlock()
 	if !ok || entry.rowCount != st.RowCount || entry.updatedUnixNano != st.UpdatedUnixNano {
 		return vcs1StatsEntry{}, false
@@ -493,25 +513,78 @@ func validateAnalyzeColumns(table string, meta *tableMeta, cols []string) error 
 	if len(cols) == 0 || meta == nil {
 		return nil
 	}
-	declared := make(map[string]struct{})
+	totalDeclared := 0
+	if meta.Schema != nil {
+		totalDeclared += len(meta.Schema.Fields)
+	}
+	if meta.MaterializedView != nil {
+		totalDeclared += len(meta.MaterializedView.Outputs)
+	}
+	if totalDeclared == 0 {
+		return nil
+	}
+	if totalDeclared <= 16 {
+		hasDeclared := false
+		if meta.Schema != nil {
+			for i := range meta.Schema.Fields {
+				p := meta.Schema.Fields[i].Path
+				if len(p) > 1 && p[0] == '/' && strings.IndexByte(p[1:], '/') < 0 {
+					hasDeclared = true
+					break
+				}
+			}
+		}
+		if !hasDeclared && meta.MaterializedView != nil && len(meta.MaterializedView.Outputs) > 0 {
+			hasDeclared = true
+		}
+		if !hasDeclared {
+			return nil
+		}
+		for _, col := range cols {
+			found := false
+			if meta.Schema != nil {
+				for i := range meta.Schema.Fields {
+					p := meta.Schema.Fields[i].Path
+					if len(p) > 1 && p[0] == '/' && strings.IndexByte(p[1:], '/') < 0 && p[1:] == col {
+						found = true
+						break
+					}
+				}
+			}
+			if !found && meta.MaterializedView != nil {
+				for _, out := range meta.MaterializedView.Outputs {
+					if out == col {
+						found = true
+						break
+					}
+				}
+			}
+			if !found {
+				return fmt.Errorf("%w: column %q of relation %q does not exist", query.ErrUndefinedColumn, col, table)
+			}
+		}
+		return nil
+	}
+	var declared bytemap.Set
+	declared.Reserve(totalDeclared)
 	if meta.Schema != nil {
 		for i := range meta.Schema.Fields {
 			p := meta.Schema.Fields[i].Path
 			if len(p) > 1 && p[0] == '/' && strings.IndexByte(p[1:], '/') < 0 {
-				declared[p[1:]] = struct{}{}
+				declared.AddString(p[1:])
 			}
 		}
 	}
 	if meta.MaterializedView != nil {
 		for _, out := range meta.MaterializedView.Outputs {
-			declared[out] = struct{}{}
+			declared.AddString(out)
 		}
 	}
-	if len(declared) == 0 {
+	if declared.Len() == 0 {
 		return nil
 	}
 	for _, col := range cols {
-		if _, ok := declared[col]; !ok {
+		if !declared.HasString(col) {
 			return fmt.Errorf("%w: column %q of relation %q does not exist", query.ErrUndefinedColumn, col, table)
 		}
 	}
@@ -558,12 +631,13 @@ func computeTableStatsFull(
 	}
 
 	var cols []colStatsAccumulator
-	colIndex := make(map[string]int, 16)
+	var colIndex bytemap.Table[uint32]
+	colIndex.Reserve(16)
 	restrictCols := len(selectedColumns) > 0
 
 	addCol := func(name string, priorRows uint64) int {
-		if idx, ok := colIndex[name]; ok {
-			return idx
+		if idx, ok := colIndex.GetString(name); ok {
+			return int(idx)
 		}
 		if len(cols) >= maxAnalyzedColumns {
 			return -1
@@ -576,7 +650,7 @@ func computeTableStatsFull(
 		}
 		acc.vcs1Spec.NullCount = priorRows
 		cols = append(cols, acc)
-		colIndex[owned] = idx
+		colIndex.PutString(owned, uint32(idx))
 		return idx
 	}
 
@@ -612,8 +686,11 @@ func computeTableStatsFull(
 			}
 			seen[0], seen[1] = 0, 0
 			scanTopLevelJSONObject(doc, func(key, rawVal []byte, kind byte) {
-				idx, ok := colIndex[string(key)]
-				if !ok {
+				idxU, ok := colIndex.Get(key)
+				var idx int
+				if ok {
+					idx = int(idxU)
+				} else {
 					if restrictCols {
 						return
 					}
@@ -672,6 +749,11 @@ func computeTableStatsFull(
 
 	// Build unified VCS1 blob when within exact full-sample bounds (so
 	// nonNull + nullCount == rowCount holds exactly for every column).
+	var vcs1ColIDsBuf [maxAnalyzedColumns]int32
+	vcs1ColIDs := vcs1ColIDsBuf[:len(cols)]
+	for i := range vcs1ColIDs {
+		vcs1ColIDs[i] = -1
+	}
 	if len(cols) > 0 && rowCount <= vcs1FullSampleCap {
 		var b storeio.VCS1Builder
 		b.Reset(0, rowCount)
@@ -694,6 +776,7 @@ func computeTableStatsFull(
 			}
 			colID := uint32(len(b.Cols))
 			acc.vcs1Spec.ColID = colID
+			vcs1ColIDs[i] = int32(colID)
 			b.Cols = append(b.Cols, acc.vcs1Spec)
 			vcs1Names = append(vcs1Names, acc.name)
 		}
@@ -716,20 +799,24 @@ func computeTableStatsFull(
 	}
 	if len(cols) > 0 {
 		stats.Columns = make([]ColumnStats, len(cols))
-		nameToVCS1 := make(map[string]storeio.VCS1ColumnView)
+		var vcs1ViewIdxBuf [maxAnalyzedColumns]int32
+		vcs1ViewIdx := vcs1ViewIdxBuf[:len(vcs1Names)]
+		for i := range vcs1ViewIdx {
+			vcs1ViewIdx[i] = -1
+		}
 		if hasVCS1 {
 			for i := 0; i < vcs1View.ColCount; i++ {
 				cv := vcs1View.ColumnAt(i)
-				if int(cv.ColID) < len(vcs1Names) {
-					nameToVCS1[vcs1Names[cv.ColID]] = cv
+				if int(cv.ColID) < len(vcs1ViewIdx) {
+					vcs1ViewIdx[cv.ColID] = int32(i)
 				}
 			}
 		}
 		for i := range cols {
 			acc := &cols[i]
 			var distinct uint64
-			if cv, ok := nameToVCS1[acc.name]; ok {
-				distinct = cv.NDV
+			if cid := vcs1ColIDs[i]; hasVCS1 && cid >= 0 && int(cid) < len(vcs1ViewIdx) && vcs1ViewIdx[cid] >= 0 {
+				distinct = vcs1View.ColumnAt(int(vcs1ViewIdx[cid])).NDV
 			} else if !acc.vcs1Invalid {
 				distinct = clampHLL(acc.vcs1Spec.HLL.Estimate(), acc.nonNullCount)
 			} else {
@@ -775,25 +862,50 @@ func computeTableStatsFromVRS1(
 	}
 	var targets []targetCol
 	if len(selectedColumns) > 0 {
-		byName := make(map[string]int, len(colNames))
-		for i, nm := range colNames {
-			byName[nm] = i
+		var byName bytemap.Table[uint32]
+		if len(colNames) > 16 {
+			byName.Reserve(len(colNames))
+			for i, nm := range colNames {
+				byName.PutString(nm, uint32(i))
+			}
 		}
-		seen := make(map[string]bool, len(selectedColumns))
+		var seenInline [2]uint64
+		var seenWide []bool
+		if len(colNames) > 128 {
+			seenWide = make([]bool, len(colNames))
+		}
 		targets = make([]targetCol, 0, len(selectedColumns))
 		for _, sel := range selectedColumns {
-			if seen[sel] {
-				continue
+			ord := -1
+			if len(colNames) <= 16 {
+				for i, nm := range colNames {
+					if nm == sel {
+						ord = i
+						break
+					}
+				}
+			} else if idx, ok := byName.GetString(sel); ok {
+				ord = int(idx)
 			}
-			ord, found := byName[sel]
-			if !found {
+			if ord < 0 {
 				return nil, nil, nil, false, nil
+			}
+			if seenWide != nil {
+				if seenWide[ord] {
+					continue
+				}
+				seenWide[ord] = true
+			} else {
+				bit := uint64(1) << (uint(ord) & 63)
+				if seenInline[ord>>6]&bit != 0 {
+					continue
+				}
+				seenInline[ord>>6] |= bit
 			}
 			k, err := schema.ColumnKind(ord)
 			if err != nil {
 				return nil, nil, nil, false, nil
 			}
-			seen[sel] = true
 			targets = append(targets, targetCol{name: sel, ord: ord, kind: k})
 		}
 	} else {
@@ -1486,11 +1598,14 @@ func (c *conn) execAnalyze(
 	c.db.mu.RUnlock()
 
 	type computedStats struct {
+		name     string
 		stats    *TableStats
 		vcs1Raw  []byte
 		vcs1Cols []string
+		oldStats *TableStats
+		applied  bool
 	}
-	computed := make(map[string]computedStats, len(targetNames))
+	computed := make([]computedStats, 0, len(targetNames))
 	for _, name := range targetNames {
 		if err := contextCheckpoint(ctx); err != nil {
 			return nil, err
@@ -1532,11 +1647,12 @@ func (c *conn) execAnalyze(
 			vcs1Raw = nil
 			vcs1Cols = nil
 		}
-		computed[name] = computedStats{
+		computed = append(computed, computedStats{
+			name:     name,
 			stats:    stats,
 			vcs1Raw:  vcs1Raw,
 			vcs1Cols: vcs1Cols,
-		}
+		})
 	}
 
 	if err := lockContext(ctx, &c.db.mu); err != nil {
@@ -1556,20 +1672,25 @@ func (c *conn) execAnalyze(
 		return result{}, nil
 	}
 	previousPending := c.db.catalogWritePending
-	saved := make(map[string]*TableStats, len(computed))
-	for name, entry := range computed {
-		meta := c.db.catalog.Tables[name]
+	for i := range computed {
+		entry := &computed[i]
+		meta := c.db.catalog.Tables[entry.name]
 		if meta == nil {
 			continue
 		}
-		saved[name] = meta.Stats
+		entry.oldStats = meta.Stats
+		entry.applied = true
 		meta.Stats = entry.stats
 	}
 	published, persistErr := c.db.persistCatalogLocked()
 	if persistErr != nil && !published {
-		for name, oldStats := range saved {
-			if meta := c.db.catalog.Tables[name]; meta != nil {
-				meta.Stats = oldStats
+		for i := range computed {
+			entry := &computed[i]
+			if !entry.applied {
+				continue
+			}
+			if meta := c.db.catalog.Tables[entry.name]; meta != nil {
+				meta.Stats = entry.oldStats
 			}
 		}
 		c.db.catalogWritePending = previousPending
@@ -1578,11 +1699,12 @@ func (c *conn) execAnalyze(
 	if persistErr != nil {
 		return nil, persistErr
 	}
-	for name, entry := range computed {
-		if _, ok := saved[name]; !ok {
+	for i := range computed {
+		entry := &computed[i]
+		if !entry.applied {
 			continue
 		}
-		storeVCS1Stats(c.db, name, entry.stats, entry.vcs1Raw, entry.vcs1Cols)
+		storeVCS1Stats(c.db, entry.name, entry.stats, entry.vcs1Raw, entry.vcs1Cols)
 	}
 	return result{}, nil
 }
@@ -1591,15 +1713,23 @@ func mergePartialEmbeddedTableStats(existing, updated *TableStats) *TableStats {
 	if existing == nil || len(existing.Columns) == 0 {
 		return updated
 	}
-	byName := make(map[string]ColumnStats, len(existing.Columns)+len(updated.Columns))
+	var index bytemap.Table[uint32]
+	index.Reserve(len(existing.Columns) + len(updated.Columns))
+	mergedCols := make([]ColumnStats, 0, len(existing.Columns)+len(updated.Columns))
 	for _, c := range existing.Columns {
-		byName[c.Name] = c
+		if idx, ok := index.GetString(c.Name); ok {
+			mergedCols[idx] = c
+			continue
+		}
+		index.PutString(c.Name, uint32(len(mergedCols)))
+		mergedCols = append(mergedCols, c)
 	}
 	for _, c := range updated.Columns {
-		byName[c.Name] = c
-	}
-	mergedCols := make([]ColumnStats, 0, len(byName))
-	for _, c := range byName {
+		if idx, ok := index.GetString(c.Name); ok {
+			mergedCols[idx] = c
+			continue
+		}
+		index.PutString(c.Name, uint32(len(mergedCols)))
 		mergedCols = append(mergedCols, c)
 	}
 	sort.Slice(mergedCols, func(i, j int) bool {

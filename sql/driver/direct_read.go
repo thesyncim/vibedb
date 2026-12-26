@@ -3,9 +3,11 @@ package driver
 import (
 	"bytes"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/pgv3enc"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -116,8 +118,12 @@ func (d *directRead) plan(s *stmt, t *table, prev *directRead) {
 		}
 	}
 	d.limit = sel.Limit
-	names := make(map[string]bool, len(meta.Schema.Fields))
-	var all []string
+	var names bytemap.Set
+	useNamesSet := len(meta.Schema.Fields) > 16
+	if useNamesSet {
+		names.Reserve(len(meta.Schema.Fields))
+	}
+	all := make([]string, 0, len(meta.Schema.Fields))
 	for i := range meta.Schema.Fields {
 		f := &meta.Schema.Fields[i]
 		name := strings.TrimPrefix(f.Path, "/")
@@ -127,7 +133,9 @@ func (d *directRead) plan(s *stmt, t *table, prev *directRead) {
 		if name == key && store.SchemaType(f.Types)&^store.SchemaNull != store.SchemaInteger {
 			return
 		}
-		names[name] = true
+		if useNamesSet {
+			names.AddString(name)
+		}
 		all = append(all, name)
 	}
 	headers := s.query.Columns()
@@ -149,7 +157,14 @@ func (d *directRead) plan(s *stmt, t *table, prev *directRead) {
 			break
 		}
 		name, ok := directColumn(c.Path)
-		if !ok || !names[name] {
+		if !ok {
+			return
+		}
+		if useNamesSet {
+			if !names.HasString(name) {
+				return
+			}
+		} else if !slices.Contains(all, name) {
 			return
 		}
 		cols = append(cols, name)

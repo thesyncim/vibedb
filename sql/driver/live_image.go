@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/imageblock"
@@ -264,7 +265,9 @@ func (s *Session) stageMemory(ctx context.Context, dst string) (err error) {
 type ImageCursor struct {
 	epoch       *catalogLayoutEpoch
 	revision    uint64
-	generations map[string]uint64
+	index       bytemap.Table[uint32]
+	generations []uint64
+	initialized bool
 }
 
 // Changed samples before staging. A concurrent commit can cause one
@@ -300,16 +303,24 @@ func (c *ImageCursor) Changed(ctx context.Context, s *Session) (bool, error) {
 		return false, err
 	}
 	epoch := d.layoutEpoch.Load()
-	changed := d.catalogWritePending || c.epoch != epoch || c.revision != rev || c.generations == nil || len(c.generations) != len(d.tables)
-	if c.epoch != epoch || c.generations == nil {
-		c.generations = make(map[string]uint64, len(d.tables))
+	changed := d.catalogWritePending || c.epoch != epoch || c.revision != rev || !c.initialized || c.index.Len() != len(d.tables)
+	if c.epoch != epoch || !c.initialized {
+		c.index.Reset()
+		c.generations = c.generations[:0]
+		c.initialized = true
 	}
 	for name, t := range d.tables {
 		gen := t.collection.Generation()
-		prev, ok := c.generations[name]
-		if !ok || prev != gen {
+		idx, ok := c.index.GetString(name)
+		if !ok {
 			changed = true
-			c.generations[name] = gen
+			c.index.PutString(name, uint32(len(c.generations)))
+			c.generations = append(c.generations, gen)
+			continue
+		}
+		if c.generations[idx] != gen {
+			changed = true
+			c.generations[idx] = gen
 		}
 	}
 	c.epoch, c.revision = epoch, rev
