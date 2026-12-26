@@ -3,8 +3,10 @@ package pgwire
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -63,6 +65,17 @@ func TestFullStackDurableRoundTripAcrossReopen(t *testing.T) {
 		t.Fatalf("seed RETURNING keys = %v, want [a b]", got)
 	}
 
+	// Rows of another group, so that an index beats a scan.
+	var filler strings.Builder
+	filler.WriteString(`INSERT INTO docs VALUES `)
+	for i := range 1000 {
+		if i != 0 {
+			filler.WriteByte(',')
+		}
+		fmt.Fprintf(&filler, `('{"id":"filler-%04d","grp":"filler","n":%d}')`, i, i)
+	}
+	wireOK(t, c.query(filler.String()))
+
 	// A SELECT that uses the index. EXPLAIN ANALYZE reports the access path the
 	// planner actually took at runtime, so the assertion is a measured claim
 	// that the index answered the predicate rather than a full scan.
@@ -113,7 +126,7 @@ func TestFullStackDurableRoundTripAcrossReopen(t *testing.T) {
 
 	// Every committed row survived, in key order, across the reopen.
 	if got := wireKeys(t, mustSelect(t, c2,
-		`SELECT id FROM docs ORDER BY id`)); !equalStrings(
+		`SELECT id FROM docs WHERE grp <> 'filler' ORDER BY id`)); !equalStrings(
 		got, []string{"a", "b", "committed"}) {
 		t.Fatalf("reopened catalog keys = %v, want [a b committed]", got)
 	}
