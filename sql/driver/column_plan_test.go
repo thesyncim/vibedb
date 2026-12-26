@@ -85,6 +85,23 @@ var columnPlanQueries = []string{
 	`SELECT status, string_agg(status, '' ORDER BY id), json_agg(qty ORDER BY qty NULLS FIRST, id), sum(qty) FROM orders WHERE id < 700 GROUP BY status ORDER BY 1`,
 	`SELECT array_agg(name), string_agg(name, '"') FROM cats`,
 	`SELECT count(*), sum(id) FROM items WHERE val IN (-3, 7, 60, NULL, 7)`,
+	`SELECT * FROM items ORDER BY val DESC, id LIMIT 20`,
+	`SELECT * FROM items WHERE grp = 3`,
+	`SELECT * FROM items WHERE val > 20 AND name <> 'changed' ORDER BY name, id DESC LIMIT 30 OFFSET 7`,
+	`SELECT i.*, i.val FROM items i WHERE i.val IS NULL ORDER BY i.id`,
+	`SELECT o.*, i.* FROM orders o JOIN items i ON i.id = o.item_id WHERE i.grp = 2 AND o.qty > 3 ORDER BY o.id LIMIT 300`,
+	`SELECT c.*, i.* FROM cats c LEFT JOIN items i ON i.grp = c.id AND i.id < 5 ORDER BY c.id, i.id`,
+	`SELECT * FROM bodies WHERE body LIKE '%raft%' ORDER BY id DESC`,
+	`SELECT * FROM items WHERE id < 0 AND val > 3 ORDER BY val`,
+	`SELECT id, name, val, grp FROM items ORDER BY val, id LIMIT 7`,
+	`SELECT name, name, ok, big FROM items WHERE val = 7`,
+	`SELECT name FROM items WHERE val > 1 ORDER BY id`,
+	`SELECT i.name, o.status, c.name, o.qty FROM orders o JOIN items i ON i.id = o.item_id JOIN cats c ON c.id = i.grp WHERE o.qty > 2 ORDER BY o.id LIMIT 90`,
+	`SELECT c.name, i.name, i.val FROM cats c LEFT JOIN items i ON i.grp = c.id AND i.id < 5 ORDER BY c.id, i.id`,
+	`SELECT id, body FROM bodies WHERE id % 3 = 1`,
+	`SELECT * FROM pages ORDER BY v, id LIMIT 11`,
+	`SELECT page, id FROM pages WHERE v > 9`,
+	`SELECT body, id, length(body) FROM bodies ORDER BY length(body) DESC, id LIMIT 12`,
 	`SELECT count(*), sum(id) FROM items WHERE val IN (3, 67, 66, -9223372036854775808, 9223372036854775807)`,
 	`SELECT count(*) FROM items WHERE val NOT IN (1, 2, 3, 65)`,
 	`SELECT count(*), sum(id) FROM items WHERE val NOT IN (1, NULL)`,
@@ -149,6 +166,15 @@ func columnPlanSession(t *testing.T, rows int) *Session {
 			return fmt.Sprintf(`(%d, NULL)`, i)
 		}
 		return fmt.Sprintf(`(%d, '%s')`, i, body.String())
+	})
+	// Some rows are too large for a leaf.
+	execSessionSQL(t, session, `CREATE TABLE pages (id INT PRIMARY KEY, v INT, page TEXT)`)
+	insert("pages", 0, 60, func(i int) string {
+		size := 40
+		if i%7 == 3 {
+			size = 90_000
+		}
+		return fmt.Sprintf(`(%d, %d, '%s')`, i, i*7%31, strings.Repeat(string(rune('a'+i%26)), size+i))
 	})
 	insert("cats", 0, 12, func(i int) string { return fmt.Sprintf(`(%d, 'c%d')`, i, i%10) })
 	item := func(i int) string {

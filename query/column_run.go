@@ -29,6 +29,7 @@ type colRun struct {
 	node  ownedNodeAccount
 	stats ExecStats
 	tape  evalScratch
+	rows  colFetch
 	// workers share one memory limit, their plan's run's.
 	parent *colRun
 	mu     sync.Mutex
@@ -260,6 +261,7 @@ func (s *Statement) runColumnPlan(e *Exec, src Source, args []any) (Cursor, bool
 	run.exec, run.src, run.args, run.limit, run.used = e, src, args, limit, 0
 	run.node.bind(e.Options.Memory)
 	run.texts.reset()
+	run.rows.places.reset()
 	run.stats = ExecStats{Workers: 1}
 	defer p.finish()
 	if err := run.canceled(); err != nil {
@@ -633,7 +635,13 @@ func (s *colSource) each(emit func(*colBatch) error) error {
 	}
 	if s.scan.filter == nil && len(s.slots) != 0 {
 		paths := make([]string, 0, len(s.slots))
+		s.scan.place = -1
 		for _, slot := range s.slots {
+			if q.slots[slot].typ.kind == colRow {
+				s.scan.place = slot
+				continue
+			}
+			s.scan.slots = append(s.scan.slots, slot)
 			pointer, err := vibejson.CompilePointer(q.slots[slot].path)
 			if err != nil {
 				return errColumnPlan
@@ -644,11 +652,14 @@ func (s *colSource) each(emit func(*colBatch) error) error {
 				typ: q.slots[slot].typ, key: q.slots[slot].key, unlisted: !q.slots[slot].listed && len(q.sources) == 1,
 			})
 		}
+		if len(paths) == 0 {
+			return errColumnPlan
+		}
 		filter, err := durable.NewProjectionFilter(paths)
 		if err != nil {
 			return errColumnPlan
 		}
-		s.scan.filter, s.scan.slots = filter, s.slots
+		s.scan.filter = filter
 	}
 	if len(s.slots) == 0 { // only the number of rows matters
 		s.derived.n = int(snap.Len())
@@ -839,70 +850,90 @@ func (b *colBlock) write(run *colRun, r *Result, names []string, rows []int32) e
 	payload := int64(0)
 	run.budget.begin(math.MaxInt64)
 	for i := range r.Columns {
-		c, typ := &r.Columns[i], b.output.types[i]
+		c, col := &r.Columns[i], i
+		if b.shown != nil {
+			col = b.shown[i]
+		}
 		c.Header = names[i]
 		if len(rows) < len(c.Cells) {
 			clear(c.Cells[len(rows):])
 		}
 		c.Cells = resize(c.Cells, len(rows))
-		v := b.output.rows.vec(i)
-		for at, row := range rows {
-			if v.nulls != nil && v.nulls[row] {
-				c.Cells[at] = nullCell()
-				payload += int64(len(nullBytes))
-				continue
-			}
-			x := v.ints[row]
-			switch typ.kind {
-			case colInt, colNum:
-				c.Cells[at] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(x)}
-				payload += int64(intDigits64(x))
-				if x < 0 {
-					payload++
-				}
-				continue
-			case colBool:
-				c.Cells[at] = Cell{kind: TypeBool, raw: falseBytes}
-				if x != 0 {
-					c.Cells[at] = Cell{kind: TypeBool, flag: cellTrue, raw: trueBytes}
-				}
-			case colText:
-				s := v.dict[x]
-				if s.raw == nil {
-					raw := r.fileData.appendJSONString(byteview.String(s.text))
-					s = colString{raw: raw, text: r.fileData.appendBytes(s.text)}
-					c.Cells[at] = Cell{kind: TypeString, raw: s.raw, text: byteview.String(s.text)}
-				} else {
-					c.Cells[at] = r.ownProjectedCell(Cell{kind: TypeString, raw: s.raw, text: byteview.String(s.text)})
-				}
-			case colSpell:
-				var text []byte
-				cell, err := ParseJSONCellInto(v.dict[x].raw, &text)
-				if err != nil {
-					return err
-				}
-				c.Cells[at] = r.ownFileCell(cell)
-			case colAvg:
-				a := &run.average
-				a.flags, a.smallCoeff, a.numN = aggFlagInlineSum, x, int(v.aux[row])
-				var cell Cell
-				if run.digits, cell, err = numericAggregateCell(&run.decimal, a, true, run.digits[:0], &a.lease, &run.budget); err != nil {
-					return errColumnPlan
-				}
-				c.Cells[at] = r.ownFileCell(cell)
-			}
-			payload += resultCellPayloadBytes(c.Cells[at])
+		if col < 0 {
+			continue
 		}
+		v := b.output.rows.vec(col)
+		for at, row := range rows {
+			cell, size, err := run.cell(r, b.output.types[col], &v, row)
+			if err != nil {
+				return err
+			}
+			c.Cells[at] = cell
+			payload += size
+		}
+	}
+	for i := range b.late {
+		late := &b.late[i]
+		v := b.output.rows.vec(late.col)
+		size, err := run.rows.read(run, late, b.sources[late.source].table, r, &v, rows)
+		if err != nil {
+			return err
+		}
+		payload += size
 	}
 	run.stats.ColumnPlan, run.stats.ProjectedRows = true, uint64(len(rows))
 	run.exec.Stats = run.stats
 	return r.admitResultBytes(payload)
 }
 
+// cell returns row of v as a cell that r owns, and its size.
+func (run *colRun) cell(r *Result, typ colType, v *colVec, row int32) (cell Cell, size int64, err error) {
+	if v.nulls != nil && v.nulls[row] {
+		return nullCell(), int64(len(nullBytes)), nil
+	}
+	x := v.ints[row]
+	switch typ.kind {
+	case colInt, colNum:
+		size = int64(intDigits64(x))
+		if x < 0 {
+			size++
+		}
+		return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(x)}, size, nil
+	case colBool:
+		cell = Cell{kind: TypeBool, raw: falseBytes}
+		if x != 0 {
+			cell = Cell{kind: TypeBool, flag: cellTrue, raw: trueBytes}
+		}
+	case colText:
+		s := v.dict[x]
+		if s.raw == nil {
+			raw := r.fileData.appendJSONString(byteview.String(s.text))
+			cell = Cell{kind: TypeString, raw: raw, text: byteview.String(r.fileData.appendBytes(s.text))}
+		} else {
+			cell = r.ownProjectedCell(Cell{kind: TypeString, raw: s.raw, text: byteview.String(s.text)})
+		}
+	case colSpell:
+		var text []byte
+		if cell, err = ParseJSONCellInto(v.dict[x].raw, &text); err != nil {
+			return cell, 0, err
+		}
+		cell = r.ownFileCell(cell)
+	case colAvg:
+		a := &run.average
+		a.flags, a.smallCoeff, a.numN = aggFlagInlineSum, x, int(v.aux[row])
+		if run.digits, cell, err = numericAggregateCell(&run.decimal, a, true, run.digits[:0], &a.lease, &run.budget); err != nil {
+			return cell, 0, errColumnPlan
+		}
+		cell = r.ownFileCell(cell)
+	}
+	return cell, resultCellPayloadBytes(cell), nil
+}
+
 // Rough costs in nanoseconds that weigh a scan against index probes.
 const (
 	colProbeCost  = 4500 // finding and joining one row through an index
 	colFetchCost  = 3000 // reading one row that an index of the only table lists
+	colLateCost   = 2000 // reading the late columns of one row of the result
 	colNumberCost = 8    // reading one number or boolean of a column
 	colTextCost   = 60   // reading and numbering one string of a column
 )
@@ -911,9 +942,11 @@ const (
 func (b *colBlock) cost(s *colSource) uint64 {
 	cost := uint64(0)
 	for _, slot := range s.slots {
-		if k := b.slots[slot].typ.kind; k == colText || k == colSpell {
+		switch b.slots[slot].typ.kind {
+		case colText, colSpell:
 			cost += colTextCost
-		} else {
+		case colRow: // counted, not read
+		default:
 			cost += colNumberCost
 		}
 	}
@@ -976,6 +1009,12 @@ func (b *colBlock) prefersRows(run *colRun) bool {
 	limit := scan / (colProbeCost * uint64(len(b.sources)+len(b.semis)))
 	if len(b.sources)+len(b.semis) == 1 {
 		limit = scan / colFetchCost
+		if len(b.late) != 0 {
+			// Both ways read the rows that stay, but the index reads all it finds.
+			if limit = scan / (colFetchCost - colLateCost); b.output.keep >= 0 {
+				limit = min(limit, (scan+colLateCost*uint64(b.output.keep))/colFetchCost)
+			}
+		}
 	}
 	for _, s := range b.sources {
 		if matches <= limit {

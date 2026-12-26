@@ -30,6 +30,7 @@ const (
 	colBool                 // 0 or 1
 	colText                 // a code into dict
 	colSpell                // a code into dict; only the JSON spelling is known
+	colRow                  // the place of a stored row, for its document; see colPlaces
 )
 
 type colType struct {

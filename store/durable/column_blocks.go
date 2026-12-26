@@ -22,6 +22,7 @@ type ColumnBlockScratch struct {
 	// The scan in progress.
 	cursor storeio.PrimaryGraphCursor
 	table  *Table
+	rows   *Snapshot         // between calls of VisitRowsAt
 	typed  *TypedTupleSchema // of the table's typed rows, or nil
 	bounds storeio.CommonPrimaryLeafBounds
 	row    func(raw []byte) error
@@ -139,6 +140,59 @@ func (s *Snapshot) VisitColumnBlocks(
 	return ColumnBlockResult{Rows: rows, Native: native}, err
 }
 
+// VisitRowsAt passes on single rows: those that offsets, in ascending order,
+// count from the row at key on. They must lie in the leaf of key, as the rows of
+// a block that VisitColumnBlocks delivered from this snapshot do. With f they
+// come as columns, as [storeio.PrimaryGraphCursor.VisitLeafColumns] says, and
+// otherwise, or if the leaf has no such columns, as documents. Call EndRows after
+// the last call with a scratch.
+func (s *Snapshot) VisitRowsAt(
+	f *ProjectionFilter, key []byte, offsets []int, scratch *ColumnBlockScratch,
+	visit func(picked bool, columns []storeio.ColumnBlock) error, row func(raw []byte) error,
+) error {
+	if s == nil || s.collection == nil || s.state == nil {
+		return ErrClosed
+	}
+	if s.live != nil {
+		return ErrLiveSnapshot
+	}
+	cursor := &scratch.cursor
+	if scratch.rows == s {
+		// Rows wanted in key order are often in neighboring leaves.
+		if ok, err := cursor.StepTo(key, 2); !ok || err != nil {
+			scratch.EndRows()
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if scratch.rows != s {
+		scratch.EndRows()
+		root := &s.state.root
+		leafBounds := storeio.CommonPrimaryLeafBounds{
+			FileEnd:           s.state.fileEnd,
+			NextLogicalID:     root.NextLogicalID,
+			AllocationQuantum: root.PageSize,
+		}
+		if err := storeio.InitPrimaryGraphCursor(
+			cursor, s.collection.cache, root.PrimaryRoot, s.catalogBounds(), leafBounds, key, nil,
+		); err != nil {
+			return err
+		}
+		cursor.AdoptSpliceScratch(scratch.fallback)
+		if scratch.inline == nil {
+			scratch.inline = scratch.readRow
+		}
+		scratch.rows, scratch.table, scratch.bounds = s, s.collection, leafBounds
+		scratch.typed = s.collection.TypedTupleSchema()
+	}
+	scratch.row = row
+	if f == nil {
+		return cursor.VisitLeafRows(offsets, scratch.inline)
+	}
+	return cursor.VisitLeafColumns(f.inner, &scratch.storage, offsets, visit, scratch.inline)
+}
+
 // readRow passes on a row that has no columns as a JSON document, whether it
 // is stored out of line or as a typed tuple.
 func (s *ColumnBlockScratch) readRow(raw []byte, overflow storeio.PageRef) error {
@@ -159,11 +213,18 @@ func (s *ColumnBlockScratch) readRow(raw []byte, overflow storeio.PageRef) error
 	return s.row(raw)
 }
 
+// EndRows releases the leaf that VisitRowsAt keeps for the next call.
+func (s *ColumnBlockScratch) EndRows() {
+	if s.rows != nil {
+		s.finish()
+	}
+}
+
 func (s *ColumnBlockScratch) finish() {
 	s.fallback = s.cursor.ReleaseSpliceScratch()
 	s.cursor.Close()
 	s.cursor = storeio.PrimaryGraphCursor{}
-	s.table, s.typed, s.row, s.Offset = nil, nil, nil, 0
+	s.table, s.typed, s.row, s.rows, s.Offset = nil, nil, nil, nil, 0
 }
 
 func (s *Snapshot) catalogBounds() storeio.GlobalTabletCatalogBounds {
