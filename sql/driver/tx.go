@@ -145,6 +145,7 @@ type txTable struct {
 	copyHoleLensOK bool
 	copyHoleCount  int
 	copySlab       *txCopyBulkSlab
+	copyWide       *wideColumnarCopyWriter
 }
 
 // tx owns one coherent generation-leased cut. Read Committed replaces its base
@@ -446,6 +447,10 @@ func resetTableState(
 	docChunks := state.docChunks[:0]
 	validationTape := state.validationTape[:0]
 	releaseCopySlab(state.copySlab)
+	if state.copyWide != nil {
+		state.copyWide.discard()
+		state.copyWide = nil
+	}
 	*state = txTable{
 		reusable:         reusable,
 		work:             state.work,
@@ -2473,6 +2478,15 @@ func (t *tx) Commit() (err error) {
 				ErrTransactionConflict, name,
 			)
 		}
+		if state.copyWide != nil {
+			if err := state.copyWide.flushAllLocked(t.conn.db); err != nil {
+				return err
+			}
+			state.copyWide = nil
+			if state.writes.count() == 0 && state.copySlab == nil {
+				continue
+			}
+		}
 		// Every commit to the table advances its revision, so a table whose
 		// revision has not moved since BEGIN cannot conflict: skip the
 		// per-key checks, which cost one lookup per written row.
@@ -2498,6 +2512,9 @@ func (t *tx) Commit() (err error) {
 			}
 		}
 		dirty = append(dirty, commitDirtyTable{name: name, state: state, table: table, unchanged: unchanged})
+	}
+	if len(dirty) == 0 {
+		return nil
 	}
 
 	// Materialize every absent dirty table as an EMPTY durable file first. The
@@ -2629,6 +2646,9 @@ func stateHasDirtyOverlay(state *txTable) bool {
 	if state.copySlab != nil && state.copySlab.rows > 0 {
 		return true
 	}
+	if state.copyWide != nil && state.copyWide.rowsTotal > 0 {
+		return true
+	}
 	if state.writes.count() == 0 {
 		return false
 	}
@@ -2665,6 +2685,10 @@ func (t *tx) commitOneTable(name string, table *table, state *txTable) error {
 				cc.recordBinary(&copySlabBinaryKeys{slab: state.copySlab})
 			}
 			releaseCopySlab(state.copySlab)
+			if state.copyWide != nil {
+				state.copyWide.discard()
+				state.copyWide = nil
+			}
 			state.copySlab = nil
 		} else {
 			table.conflicts.recordTransaction(state)

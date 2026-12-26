@@ -49,6 +49,10 @@ const (
 	// TableCapVRS1Eligible is set when a table satisfies the static metadata
 	// requirements for compileTableVRS1Schema.
 	TableCapVRS1Eligible
+	// TableCapWideColumnarCopyEligible is set when a USING columnar table
+	// (non-partitioned or partitioned parent) satisfies the static metadata
+	// requirements for direct-to-wide-columnar streaming COPY FROM.
+	TableCapWideColumnarCopyEligible
 
 	tableCapInitialized TableCaps = 1 << 63
 )
@@ -68,6 +72,15 @@ const (
 
 	copyBulkRequiredCaps = TableCapHasSchema |
 		TableCapNotColumnar |
+		TableCapSinglePK |
+		TableCapNoSecondaryIdx |
+		TableCapNoTriggers |
+		TableCapNoChecks |
+		TableCapNoFK |
+		TableCapNoGenerated |
+		TableCapNoIdentity
+
+	wideColumnarCopyRequiredCaps = TableCapHasSchema |
 		TableCapSinglePK |
 		TableCapNoSecondaryIdx |
 		TableCapNoTriggers |
@@ -150,6 +163,9 @@ func computeTableCaps(meta *tableMeta) TableCaps {
 	}
 	if caps.Has(copyBulkRequiredCaps) && meta.Partitioning == nil {
 		caps |= TableCapCopyBulkEligible
+	}
+	if meta.Columnar && caps.Has(wideColumnarCopyRequiredCaps) && !meta.Partitioning.isChild() {
+		caps |= TableCapWideColumnarCopyEligible
 	}
 	if caps.Has(vrs1RequiredCaps) && len(meta.PrimaryKeys) <= 1 && meta.Schema != nil && len(meta.Schema.Fields) <= durable.MaxTypedTupleColumns {
 		caps |= TableCapVRS1Eligible

@@ -1093,6 +1093,19 @@ func (s *stmt) queryRowsCandidates(
 			s.conn.db.mu.RUnlock()
 			return nil, errors.New("vibedb: candidate keys do not support catalog joins")
 		}
+		if r, ok, err := s.tryExecColumnarEquiJoinLocked(ctx, args); ok {
+			return r, err
+		}
+		hasPartitionedDep := false
+		for _, dep := range s.dependencies {
+			if dt, ok := s.conn.db.tables[dep.name]; ok && dt.meta != nil && dt.meta.Partitioning.isParent() {
+				hasPartitionedDep = true
+				break
+			}
+		}
+		if hasPartitionedDep {
+			return s.queryPartitionedJoinRowsLocked(ctx, args)
+		}
 		hasColumnarDep := false
 		var depKeyMeta map[string]joinTableKeyMeta
 		collectJoinMeta := !s.usesDirectDurableCatalog() && s.tree != nil &&

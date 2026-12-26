@@ -22,6 +22,9 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 	if w.mem != nil {
 		return w.mem.WriteBatch(cols, rows)
 	}
+	if w.wide != nil {
+		return w.wide.writeBatch(cols, rows)
+	}
 	if w.tx.done {
 		return errors.New("vibedb: bulk COPY transaction state is no longer active")
 	}
@@ -497,6 +500,13 @@ func (w *CopyBulkWriter) Close() {
 	if w.mem != nil {
 		w.mem.Close()
 		w.mem = nil
+		return
+	}
+	if w.wide != nil {
+		// Leave state.copyWide attached so tx.Commit flushes (and tx.Rollback
+		// discards) buffered wide blocks atomically; pgwire calls Commit without
+		// calling Close first.
+		w.wide = nil
 		return
 	}
 	w.orderIdx = nil

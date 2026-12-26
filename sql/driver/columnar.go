@@ -45,6 +45,7 @@ func buildColumnarLayout(meta *tableMeta) ([]columnbatch.ColSpec, *query.Columna
 	}
 	specs := make([]columnbatch.ColSpec, 0, len(meta.Schema.Fields))
 	names := make([]string, 0, len(meta.Schema.Fields))
+	types := make([]columnbatch.ColType, 0, len(meta.Schema.Fields))
 	for _, field := range meta.Schema.Fields {
 		name, ok := columnarFieldName(field.Path)
 		if !ok {
@@ -64,8 +65,9 @@ func buildColumnarLayout(meta *tableMeta) ([]columnbatch.ColSpec, *query.Columna
 			Type: colType,
 		})
 		names = append(names, name)
+		types = append(types, colType)
 	}
-	return specs, &query.ColumnarSchema{Columns: names}, nil
+	return specs, &query.ColumnarSchema{Columns: names, Types: types}, nil
 }
 
 func columnarFieldName(path string) (string, bool) {

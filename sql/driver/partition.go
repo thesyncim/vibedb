@@ -1,7 +1,6 @@
 package driver
 
 import (
-	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
 	"errors"
@@ -1741,29 +1740,55 @@ func (s *stmt) queryPartitionedRows(ctx context.Context, parent *table, args []a
 		holder := query.NewFileOverlaySource(overlay)
 		source = query.FromFileOverlay(pinned[0].snap, &holder)
 	} else {
-		// Multi-partition columnar fallback: collect docs into a transient store.Table snapshot.
-		memTbl, err := store.New(store.Options{})
-		if err != nil {
-			return nil, err
-		}
-		var docIdx uint64
-		var keyBuf [20]byte
+		allColumnar := true
 		for i := range pinned {
-			err := rangeTableSnapshotRaw(pinned[i].tbl, pinned[i].snap, 4096, func(_, doc []byte) error {
-				docIdx++
-				key := strconv.AppendUint(keyBuf[:0], docIdx, 10)
-				_, perr := memTbl.Put(string(key), bytes.Clone(doc))
-				return perr
-			})
-			if err != nil {
-				return nil, err
+			if !pinned[i].tbl.isColumnar() {
+				allColumnar = false
+				break
 			}
 		}
-		memSnap, err := memTbl.Snapshot()
-		if err != nil {
-			return nil, err
+		if allColumnar {
+			snaps := make([]*durable.Snapshot, len(pinned))
+			for i := range pinned {
+				snaps[i] = pinned[i].snap
+			}
+			source = query.FromMultiFileColumnar(snaps, pinned[0].tbl.columnarSchema)
+		} else {
+			// Mixed row + columnar partitions (e.g., manual ATTACH PARTITION):
+			// use the first row partition as the FromFileOverlay base without
+			// allocating any transient store.Table.
+			baseIdx := 0
+			for i := range pinned {
+				if !pinned[i].tbl.isColumnar() {
+					baseIdx = i
+					break
+				}
+			}
+			ovTables := make([]*table, 0, len(pinned)-1)
+			ovSnaps := make([]*durable.Snapshot, 0, len(pinned)-1)
+			var delta int64
+			for i := range pinned {
+				if i == baseIdx {
+					continue
+				}
+				ovTables = append(ovTables, pinned[i].tbl)
+				ovSnaps = append(ovSnaps, pinned[i].snap)
+				delta += int64(pinned[i].snap.Len())
+			}
+			limits, lerr := tableMutationLimits(pinned[baseIdx].tbl)
+			maxKey := 4096
+			if lerr == nil && limits.MaxKeyBytes > 0 {
+				maxKey = limits.MaxKeyBytes
+			}
+			overlay := &partitionOverlay{
+				tables:   ovTables,
+				snaps:    ovSnaps,
+				maxKey:   maxKey,
+				lenDelta: delta,
+			}
+			holder := query.NewFileOverlaySource(overlay)
+			source = query.FromFileOverlay(pinned[baseIdx].snap, &holder)
 		}
-		source = query.FromSnapshot(memSnap)
 	}
 
 	cursor, err := s.query.RunInto(&s.conn.exec, source, args)
@@ -1831,4 +1856,818 @@ func (d *database) detachDroppedChildFromParentLocked(childName string, childMet
 		pm.Children = oldChildren
 		pm.DefaultChild = oldDefault
 	}
+}
+
+// --- Zero-Decompression Columnar Equi-JOIN Pushdown & Partitioned JOIN Fallback ---
+
+func extractPartitionRangeForSource(where *sqlast.Expr, srcIdx int, keyPtr, keyType string, args []any) partitionRange {
+	var rng partitionRange
+	if where == nil || keyPtr == "" {
+		return rng
+	}
+	var walk func(expr *sqlast.Expr)
+	walk = func(expr *sqlast.Expr) {
+		if expr == nil || rng.empty {
+			return
+		}
+		if expr.Kind == sqlast.ExprAnd {
+			for _, kid := range expr.Kids {
+				walk(kid)
+			}
+			return
+		}
+		if expr.Negated || expr.RightPath != nil || expr.Subquery != nil || expr.Path == nil {
+			return
+		}
+		if expr.Path.Source != srcIdx || !pathMatchesPointer(expr.Path, keyPtr) {
+			return
+		}
+		switch expr.Kind {
+		case sqlast.ExprCompare:
+			pt, ok := operandToPartitionPoint(expr.Value, keyType, args)
+			if !ok {
+				return
+			}
+			switch expr.Op {
+			case sqlast.OpEq:
+				rng.applyLower(pt.num, pt.str, pt.isNum, false)
+				rng.applyUpper(pt.num, pt.str, pt.isNum, false)
+				rng.applyPoints([]partitionPoint{pt})
+			case sqlast.OpLt:
+				rng.applyUpper(pt.num, pt.str, pt.isNum, true)
+			case sqlast.OpLe:
+				rng.applyUpper(pt.num, pt.str, pt.isNum, false)
+			case sqlast.OpGt:
+				rng.applyLower(pt.num, pt.str, pt.isNum, true)
+			case sqlast.OpGe:
+				rng.applyLower(pt.num, pt.str, pt.isNum, false)
+			}
+		case sqlast.ExprBetween:
+			if len(expr.List) != 2 {
+				return
+			}
+			lo, okLo := operandToPartitionPoint(expr.List[0], keyType, args)
+			hi, okHi := operandToPartitionPoint(expr.List[1], keyType, args)
+			if okLo {
+				rng.applyLower(lo.num, lo.str, lo.isNum, false)
+			}
+			if okHi {
+				rng.applyUpper(hi.num, hi.str, hi.isNum, false)
+			}
+		case sqlast.ExprIn:
+			if len(expr.List) == 0 {
+				rng.empty = true
+				return
+			}
+			pts := make([]partitionPoint, 0, len(expr.List))
+			for _, item := range expr.List {
+				pt, ok := operandToPartitionPoint(item, keyType, args)
+				if !ok {
+					return
+				}
+				pts = append(pts, pt)
+			}
+			rng.applyPoints(pts)
+		}
+	}
+	walk(where)
+	return rng
+}
+
+func resolveTopLevelColumnIndex(t *table, p *sqlast.PathExpr) (int, bool) {
+	if t == nil || p == nil || len(p.Segments) != 1 || p.Segments[0].IsIndex {
+		return -1, false
+	}
+	idx := findColumnarColIndex(t.columnarCols, p.Segments[0].Key)
+	return idx, idx >= 0
+}
+
+func parseOperandInt64(op sqlast.Operand, args []any) (int64, bool) {
+	switch op.Kind {
+	case sqlast.OperandNumber:
+		v, err := strconv.ParseInt(strings.TrimSpace(op.Text), 10, 64)
+		return v, err == nil
+	case sqlast.OperandParam:
+		if op.Ordinal < 0 || op.Ordinal >= len(args) || args[op.Ordinal] == nil {
+			return 0, false
+		}
+		switch v := args[op.Ordinal].(type) {
+		case int64:
+			return v, true
+		case int:
+			return int64(v), true
+		case int32:
+			return int64(v), true
+		case uint32:
+			return int64(v), true
+		case query.Number:
+			n, err := strconv.ParseInt(strings.TrimSpace(string(v)), 10, 64)
+			return n, err == nil
+		}
+	}
+	return 0, false
+}
+
+func parseOperandFloat64(op sqlast.Operand, args []any) (float64, bool) {
+	switch op.Kind {
+	case sqlast.OperandNumber:
+		f, err := strconv.ParseFloat(strings.TrimSpace(op.Text), 64)
+		if err != nil || math.IsNaN(f) {
+			return 0, false
+		}
+		return f, true
+	case sqlast.OperandParam:
+		if op.Ordinal < 0 || op.Ordinal >= len(args) || args[op.Ordinal] == nil {
+			return 0, false
+		}
+		switch v := args[op.Ordinal].(type) {
+		case float64:
+			if math.IsNaN(v) {
+				return 0, false
+			}
+			return v, true
+		case float32:
+			f := float64(v)
+			if math.IsNaN(f) {
+				return 0, false
+			}
+			return f, true
+		case int64:
+			return float64(v), true
+		case int:
+			return float64(v), true
+		case query.Number:
+			f, err := strconv.ParseFloat(strings.TrimSpace(string(v)), 64)
+			if err != nil || math.IsNaN(f) {
+				return 0, false
+			}
+			return f, true
+		}
+	}
+	return 0, false
+}
+
+func parseOperandString(op sqlast.Operand, args []any) (string, bool) {
+	switch op.Kind {
+	case sqlast.OperandString:
+		return op.Text, true
+	case sqlast.OperandParam:
+		if op.Ordinal < 0 || op.Ordinal >= len(args) || args[op.Ordinal] == nil {
+			return "", false
+		}
+		switch v := args[op.Ordinal].(type) {
+		case string:
+			return v, true
+		case []byte:
+			return string(v), true
+		}
+	}
+	return "", false
+}
+
+func extractJoinCompressedPreds(
+	where *sqlast.Expr,
+	tbls [2]*table,
+	args []any,
+) (preds [2][]query.CompressedPredicate, ok bool) {
+	if where == nil {
+		return preds, true
+	}
+	var walk func(e *sqlast.Expr) bool
+	walk = func(e *sqlast.Expr) bool {
+		if e == nil {
+			return true
+		}
+		if e.Kind == sqlast.ExprAnd {
+			for _, kid := range e.Kids {
+				if !walk(kid) {
+					return false
+				}
+			}
+			return true
+		}
+		if e.Negated || e.RightPath != nil || e.Subquery != nil || e.Path == nil || e.ScalarLeft != nil || e.ScalarRight != nil {
+			return false
+		}
+		src := e.Path.Source
+		if src != 0 && src != 1 {
+			return false
+		}
+		t := tbls[src]
+		ci, cok := resolveTopLevelColumnIndex(t, e.Path)
+		if !cok {
+			return false
+		}
+		ct := t.columnarCols[ci].Type
+		switch e.Kind {
+		case sqlast.ExprCompare:
+			switch ct {
+			case columnbatch.TypeInt64:
+				v, vok := parseOperandInt64(e.Value, args)
+				if !vok {
+					return false
+				}
+				switch e.Op {
+				case sqlast.OpEq:
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64Range, Col: ci, LoI64: v, HiI64: v, HasLo: true, HasHi: true})
+				case sqlast.OpGe:
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64Range, Col: ci, LoI64: v, HasLo: true})
+				case sqlast.OpGt:
+					if v == math.MaxInt64 {
+						return false
+					}
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64Range, Col: ci, LoI64: v + 1, HasLo: true})
+				case sqlast.OpLe:
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64Range, Col: ci, HiI64: v, HasHi: true})
+				case sqlast.OpLt:
+					if v == math.MinInt64 {
+						return false
+					}
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64Range, Col: ci, HiI64: v - 1, HasHi: true})
+				default:
+					return false
+				}
+				return true
+			case columnbatch.TypeFloat64:
+				f, fok := parseOperandFloat64(e.Value, args)
+				if !fok {
+					return false
+				}
+				switch e.Op {
+				case sqlast.OpEq:
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredFloat64Range, Col: ci, LoF64: f, HiF64: f, HasLo: true, HasHi: true})
+				case sqlast.OpGe:
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredFloat64Range, Col: ci, LoF64: f, HasLo: true})
+				case sqlast.OpLe:
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredFloat64Range, Col: ci, HiF64: f, HasHi: true})
+				default:
+					return false
+				}
+				return true
+			case columnbatch.TypeBytes:
+				sv, sok := parseOperandString(e.Value, args)
+				if !sok {
+					return false
+				}
+				b := []byte(sv)
+				switch e.Op {
+				case sqlast.OpEq:
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesEq, Col: ci, BytesVal: b})
+				case sqlast.OpGe:
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesRange, Col: ci, LoBytes: b, HasLo: true})
+				case sqlast.OpLe:
+					preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesRange, Col: ci, HiBytes: b, HasHi: true})
+				default:
+					return false
+				}
+				return true
+			default:
+				return false
+			}
+		case sqlast.ExprBetween:
+			if len(e.List) != 2 {
+				return false
+			}
+			switch ct {
+			case columnbatch.TypeInt64:
+				lo, okLo := parseOperandInt64(e.List[0], args)
+				hi, okHi := parseOperandInt64(e.List[1], args)
+				if !okLo || !okHi {
+					return false
+				}
+				preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredInt64Range, Col: ci, LoI64: lo, HiI64: hi, HasLo: true, HasHi: true})
+				return true
+			case columnbatch.TypeFloat64:
+				lo, okLo := parseOperandFloat64(e.List[0], args)
+				hi, okHi := parseOperandFloat64(e.List[1], args)
+				if !okLo || !okHi {
+					return false
+				}
+				preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredFloat64Range, Col: ci, LoF64: lo, HiF64: hi, HasLo: true, HasHi: true})
+				return true
+			case columnbatch.TypeBytes:
+				lo, okLo := parseOperandString(e.List[0], args)
+				hi, okHi := parseOperandString(e.List[1], args)
+				if !okLo || !okHi {
+					return false
+				}
+				preds[src] = append(preds[src], query.CompressedPredicate{Kind: query.PredBytesRange, Col: ci, LoBytes: []byte(lo), HiBytes: []byte(hi), HasLo: true, HasHi: true})
+				return true
+			default:
+				return false
+			}
+		case sqlast.ExprLike:
+			if ct != columnbatch.TypeBytes {
+				return false
+			}
+			pat, pok := parseOperandString(e.Value, args)
+			if !pok {
+				return false
+			}
+			preds[src] = append(preds[src], query.CompressedPredicate{
+				Kind:            query.PredBytesLike,
+				Col:             ci,
+				Pattern:         pat,
+				PatternBytes:    []byte(pat),
+				CaseInsensitive: e.Insensitive,
+			})
+			return true
+		default:
+			return false
+		}
+	}
+	if !walk(where) {
+		return [2][]query.CompressedPredicate{}, false
+	}
+	return preds, true
+}
+
+func (s *stmt) snapshotTableOrPartitionsLocked(t *table, where *sqlast.Expr, srcIdx int, args []any) ([]*durable.Snapshot, bool, error) {
+	if t == nil {
+		return nil, false, nil
+	}
+	if !t.meta.Partitioning.isParent() {
+		if !t.isColumnar() {
+			return nil, false, nil
+		}
+		if t.collection == nil {
+			return nil, true, nil
+		}
+		snap, err := t.collection.Snapshot()
+		if err != nil {
+			return nil, false, err
+		}
+		return []*durable.Snapshot{snap}, true, nil
+	}
+	pm := t.meta.Partitioning
+	rng := extractPartitionRangeForSource(where, srcIdx, pm.KeyColumn, pm.KeyType, args)
+	matched, _, _ := prunePartitions(pm, rng)
+	snaps := make([]*durable.Snapshot, 0, len(matched))
+	for _, chName := range matched {
+		ch := s.conn.db.tables[chName]
+		if ch == nil || ch.collection == nil {
+			continue
+		}
+		if !ch.isColumnar() {
+			for _, sn := range snaps {
+				_ = sn.Close()
+			}
+			return nil, false, nil
+		}
+		snap, err := ch.collection.Snapshot()
+		if err != nil {
+			for _, sn := range snaps {
+				_ = sn.Close()
+			}
+			return nil, false, err
+		}
+		snaps = append(snaps, snap)
+	}
+	return snaps, true, nil
+}
+
+// tryExecColumnarEquiJoinLocked intercepts eligible 2-table INNER equi-JOINs
+// over single- or multi-partition USING columnar tables and executes them via
+// query.CompressedDictEquiJoinInto (BuildEncodedDictCodeMap +
+// JoinEncodedDictStripes, zero string decompression, WSK1/VTT1 block skipping).
+//
+// Caller holds s.conn.db.mu.RLock(). When handled == true, this method has
+// released s.conn.db.mu.RUnlock(); when handled == false, the lock remains held
+// so the caller seamlessly falls back to the general SQL join executor.
+func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*rows, bool, error) {
+	if s == nil || s.conn == nil || s.conn.tx != nil || s.tree == nil || s.tree.Kind != sqlast.KindSelect {
+		return nil, false, nil
+	}
+	sel := s.tree.Select
+	if sel == nil || sel.With != nil || sel.Distinct || sel.Having != nil || len(sel.Windows) != 0 {
+		return nil, false, nil
+	}
+	if len(sel.From) != 2 {
+		return nil, false, nil
+	}
+	f0, f1 := &sel.From[0], &sel.From[1]
+	if f0.Kind != sqlast.RelationTable || f1.Kind != sqlast.RelationTable {
+		return nil, false, nil
+	}
+	if f1.Join != sqlast.JoinInner || f1.On == nil || len(f1.On.Keys) != 1 {
+		return nil, false, nil
+	}
+	// Require simple single equi-join ON condition (no extra non-equi conjuncts).
+	if f1.On.Expr != nil && (f1.On.Expr.Kind != sqlast.ExprCompare || f1.On.Expr.Op != sqlast.OpEq || f1.On.Expr.Negated) {
+		return nil, false, nil
+	}
+	if len(sel.GroupBy) > 1 {
+		return nil, false, nil
+	}
+
+	t0 := s.conn.db.tables[f0.Name]
+	t1 := s.conn.db.tables[f1.Name]
+	if t0 == nil || t1 == nil || !t0.isColumnar() || !t1.isColumnar() {
+		return nil, false, nil
+	}
+	if len(t0.columnarCols) == 0 || len(t1.columnarCols) == 0 {
+		return nil, false, nil
+	}
+
+	// Resolve join key columns (Left/Right may name source 0 or 1 in either order).
+	key := f1.On.Keys[0]
+	if key.Left == nil || key.Right == nil {
+		return nil, false, nil
+	}
+	var factJoinCol, dimJoinCol int
+	var okL, okR bool
+	if key.Left.Source == 0 && key.Right.Source == 1 {
+		factJoinCol, okL = resolveTopLevelColumnIndex(t0, key.Left)
+		dimJoinCol, okR = resolveTopLevelColumnIndex(t1, key.Right)
+	} else if key.Left.Source == 1 && key.Right.Source == 0 {
+		dimJoinCol, okL = resolveTopLevelColumnIndex(t1, key.Left)
+		factJoinCol, okR = resolveTopLevelColumnIndex(t0, key.Right)
+	} else {
+		return nil, false, nil
+	}
+	if !okL || !okR {
+		return nil, false, nil
+	}
+	// Require matching physical types (dict join only matches identical ColTypes).
+	if t0.columnarCols[factJoinCol].Type != t1.columnarCols[dimJoinCol].Type {
+		return nil, false, nil
+	}
+
+	tbls := [2]*table{t0, t1}
+	preds, predsOK := extractJoinCompressedPreds(sel.Where, tbls, args)
+	if !predsOK {
+		return nil, false, nil
+	}
+
+	// Optional GROUP BY (single column).
+	grouped := len(sel.GroupBy) == 1
+	var groupSide uint8
+	groupCol := -1
+	if grouped {
+		gp := sel.GroupBy[0]
+		if gp == nil || (gp.Source != 0 && gp.Source != 1) {
+			return nil, false, nil
+		}
+		var gok bool
+		groupCol, gok = resolveTopLevelColumnIndex(tbls[gp.Source], gp)
+		if !gok {
+			return nil, false, nil
+		}
+		groupSide = uint8(gp.Source)
+	}
+
+	// Translate SELECT outputs.
+	headers := s.query.Columns()
+	if len(headers) != len(sel.Columns) {
+		return nil, false, nil
+	}
+	outputs := make([]query.CompressedJoinOutput, len(sel.Columns))
+	for i := range sel.Columns {
+		rc := &sel.Columns[i]
+		if rc.AggDistinct || rc.AggFilter != nil || rc.Window != nil || rc.Scalar != nil {
+			return nil, false, nil
+		}
+		out := query.CompressedJoinOutput{Header: headers[i]}
+		switch rc.Agg {
+		case sqlast.AggNone:
+			if rc.Path == nil || (rc.Path.Source != 0 && rc.Path.Source != 1) {
+				return nil, false, nil
+			}
+			ci, cok := resolveTopLevelColumnIndex(tbls[rc.Path.Source], rc.Path)
+			if !cok {
+				return nil, false, nil
+			}
+			out.Kind = query.JoinOutputGroupKey
+			out.Side = uint8(rc.Path.Source)
+			out.Col = ci
+			if grouped && (out.Side != groupSide || out.Col != groupCol) {
+				return nil, false, nil
+			}
+		case sqlast.AggCount:
+			if rc.Path == nil || len(rc.Path.Segments) == 0 {
+				out.Kind = query.JoinOutputCountStar
+			} else {
+				if rc.Path.Source != 0 && rc.Path.Source != 1 {
+					return nil, false, nil
+				}
+				ci, cok := resolveTopLevelColumnIndex(tbls[rc.Path.Source], rc.Path)
+				if !cok {
+					return nil, false, nil
+				}
+				out.Kind = query.JoinOutputCountCol
+				out.Side = uint8(rc.Path.Source)
+				out.Col = ci
+			}
+		case sqlast.AggSum, sqlast.AggAvg, sqlast.AggMin, sqlast.AggMax:
+			if rc.Path == nil || (rc.Path.Source != 0 && rc.Path.Source != 1) {
+				return nil, false, nil
+			}
+			ci, cok := resolveTopLevelColumnIndex(tbls[rc.Path.Source], rc.Path)
+			if !cok {
+				return nil, false, nil
+			}
+			ct := tbls[rc.Path.Source].columnarCols[ci].Type
+			if ct != columnbatch.TypeInt64 && ct != columnbatch.TypeFloat64 {
+				return nil, false, nil
+			}
+			out.Side = uint8(rc.Path.Source)
+			out.Col = ci
+			switch rc.Agg {
+			case sqlast.AggSum:
+				out.Kind = query.JoinOutputSum
+			case sqlast.AggAvg:
+				out.Kind = query.JoinOutputAvg
+			case sqlast.AggMin:
+				out.Kind = query.JoinOutputMin
+			case sqlast.AggMax:
+				out.Kind = query.JoinOutputMax
+			}
+		default:
+			return nil, false, nil
+		}
+		outputs[i] = out
+	}
+
+	// Translate ORDER BY terms matching output columns.
+	var orders []query.CompressedJoinOrder
+	for i := range sel.OrderBy {
+		ot := &sel.OrderBy[i]
+		if ot.Nulls != 0 || ot.Scalar != nil {
+			return nil, false, nil
+		}
+		outIdx := -1
+		if ot.Output > 0 {
+			if ot.Output <= len(outputs) {
+				outIdx = ot.Output - 1
+			}
+		} else if ot.Path != nil && len(ot.Path.Segments) == 1 && !ot.Path.Segments[0].IsIndex {
+			if ot.Path.Source == 0 || ot.Path.Source == 1 {
+				ci, cok := resolveTopLevelColumnIndex(tbls[ot.Path.Source], ot.Path)
+				if cok {
+					for oi := range outputs {
+						if outputs[oi].Kind == query.JoinOutputGroupKey && outputs[oi].Side == uint8(ot.Path.Source) && outputs[oi].Col == ci {
+							outIdx = oi
+							break
+						}
+					}
+				}
+			}
+			if outIdx < 0 {
+				name := ot.Path.Segments[0].Key
+				for oi := range headers {
+					if headers[oi] == name {
+						outIdx = oi
+						break
+					}
+				}
+			}
+		}
+		if outIdx < 0 {
+			return nil, false, nil
+		}
+		orders = append(orders, query.CompressedJoinOrder{OutCol: outIdx, Desc: ot.Desc})
+	}
+
+	hasLimit := false
+	limit := 0
+	if sel.Limit != nil {
+		v, vok := parseOperandInt64(*sel.Limit, args)
+		if !vok || v < 0 {
+			return nil, false, nil
+		}
+		hasLimit = true
+		limit = int(v)
+	}
+	offset := 0
+	if sel.Offset != nil {
+		v, vok := parseOperandInt64(*sel.Offset, args)
+		if !vok || v < 0 {
+			return nil, false, nil
+		}
+		offset = int(v)
+	}
+
+	// Capture consistent snapshots under db.mu.RLock().
+	factSnaps, fOK, fErr := s.snapshotTableOrPartitionsLocked(t0, sel.Where, 0, args)
+	if fErr != nil {
+		s.conn.db.mu.RUnlock()
+		return nil, true, fErr
+	}
+	if !fOK {
+		return nil, false, nil
+	}
+	dimSnaps, dOK, dErr := s.snapshotTableOrPartitionsLocked(t1, sel.Where, 1, args)
+	if dErr != nil {
+		for _, sn := range factSnaps {
+			_ = sn.Close()
+		}
+		s.conn.db.mu.RUnlock()
+		return nil, true, dErr
+	}
+	if !dOK {
+		for _, sn := range factSnaps {
+			_ = sn.Close()
+		}
+		return nil, false, nil
+	}
+
+	// Release lock before executing parallel compressed join.
+	// Note: if CompressedDictEquiJoinInto declines (e.g. non-dict stripe encoding),
+	// we re-acquire RLock and return (nil, false, nil) for clean general SQL fallback.
+	s.conn.db.mu.RUnlock()
+	releaseAll := func() {
+		for _, sn := range factSnaps {
+			_ = sn.Close()
+		}
+		for _, sn := range dimSnaps {
+			_ = sn.Close()
+		}
+	}
+
+	var totalFactRows uint64
+	for _, sn := range factSnaps {
+		totalFactRows += sn.Len()
+	}
+	workers := driverDynamicWorkers(s.conn.exec.Options.Workers, totalFactRows, false)
+	cur, handled, err := query.CompressedDictEquiJoinInto(&s.conn.exec, query.CompressedJoinSpec{
+		FactSnaps: factSnaps,
+		FactCol:   factJoinCol,
+		FactPreds: preds[0],
+		DimSnaps:  dimSnaps,
+		DimCol:    dimJoinCol,
+		DimPreds:  preds[1],
+		Grouped:   grouped,
+		GroupSide: groupSide,
+		GroupCol:  groupCol,
+		Outputs:   outputs,
+		Order:     orders,
+		HasLimit:  hasLimit,
+		Limit:     limit,
+		Offset:    offset,
+		Workers:   workers,
+	})
+	releaseAll()
+	if err != nil {
+		return nil, true, err
+	}
+	if !handled {
+		if lerr := rlockContext(ctx, &s.conn.db.mu); lerr != nil {
+			return nil, true, lerr
+		}
+		return nil, false, nil
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, true, err
+	}
+	s.conn.open = true
+	return s.conn.resetRows(s, cur, nil), true, nil
+}
+
+// queryPartitionedJoinRowsLocked executes any general SQL JOIN referencing at
+// least one partitioned parent table (LEFT/RIGHT/FULL/CROSS/non-dict/OR/etc.)
+// by capturing consistent snapshots of all dependencies and pruned child
+// partitions under db.mu.RLock() and passing them to query.FromNamedSnapshots.
+//
+// Caller holds s.conn.db.mu.RLock() and this method releases it.
+func (s *stmt) queryPartitionedJoinRowsLocked(ctx context.Context, args []any) (*rows, error) {
+	type pinnedDep struct {
+		logicalName string
+		tbl         *table
+		snap        *durable.Snapshot
+		maxKey      int
+	}
+	var pinned []pinnedDep
+	releaseAll := func() {
+		for i := range pinned {
+			_ = pinned[i].snap.Close()
+		}
+	}
+
+	var where *sqlast.Expr
+	var from []sqlast.TableRef
+	if s.tree != nil && s.tree.Kind == sqlast.KindSelect && s.tree.Select != nil {
+		where = s.tree.Select.Where
+		from = s.tree.Select.From
+	}
+	findFromIdx := func(name string) int {
+		for i := range from {
+			if from[i].Kind == sqlast.RelationTable && from[i].Name == name {
+				return i
+			}
+		}
+		return -1
+	}
+
+	for _, dep := range s.dependencies {
+		t, ok := s.conn.db.tables[dep.name]
+		if !ok {
+			s.conn.db.mu.RUnlock()
+			releaseAll()
+			return nil, missingTableDependency(dep.name, dep.pos, false)
+		}
+		if t.meta.isUnpopulatedMatView() {
+			s.conn.db.mu.RUnlock()
+			releaseAll()
+			return nil, fmt.Errorf("%w: %q; run REFRESH MATERIALIZED VIEW to populate it", ErrMaterializedViewNotPopulated, dep.name)
+		}
+		if !t.meta.Partitioning.isParent() {
+			if t.collection == nil {
+				continue
+			}
+			snap, err := t.collection.Snapshot()
+			if err != nil {
+				s.conn.db.mu.RUnlock()
+				releaseAll()
+				return nil, err
+			}
+			maxKey := 4096
+			if limits, lerr := tableMutationLimits(t); lerr == nil && limits.MaxKeyBytes > 0 {
+				maxKey = limits.MaxKeyBytes
+			}
+			pinned = append(pinned, pinnedDep{logicalName: dep.name, tbl: t, snap: snap, maxKey: maxKey})
+			continue
+		}
+		pm := t.meta.Partitioning
+		var matched []string
+		if srcIdx := findFromIdx(dep.name); srcIdx >= 0 && where != nil {
+			rng := extractPartitionRangeForSource(where, srcIdx, pm.KeyColumn, pm.KeyType, args)
+			matched, _, _ = prunePartitions(pm, rng)
+		} else {
+			for i := range pm.Children {
+				matched = append(matched, pm.Children[i].Name)
+			}
+			if pm.DefaultChild != "" {
+				matched = append(matched, pm.DefaultChild)
+			}
+		}
+		for _, chName := range matched {
+			ch := s.conn.db.tables[chName]
+			if ch == nil || ch.collection == nil {
+				continue
+			}
+			snap, err := ch.collection.Snapshot()
+			if err != nil {
+				s.conn.db.mu.RUnlock()
+				releaseAll()
+				return nil, err
+			}
+			maxKey := 4096
+			if limits, lerr := tableMutationLimits(ch); lerr == nil && limits.MaxKeyBytes > 0 {
+				maxKey = limits.MaxKeyBytes
+			}
+			pinned = append(pinned, pinnedDep{logicalName: dep.name, tbl: ch, snap: snap, maxKey: maxKey})
+		}
+	}
+	s.conn.db.mu.RUnlock()
+	defer releaseAll()
+
+	// Build one logical heap snapshot per dependency name (merging pruned child partitions).
+	byName := make(map[string]*store.Builder, len(s.dependencies))
+	seqByName := make(map[string]uint64, len(s.dependencies))
+	for _, dep := range s.dependencies {
+		if _, exists := byName[dep.name]; !exists {
+			b, berr := store.NewBuilder(store.Options{})
+			if berr != nil {
+				return nil, berr
+			}
+			byName[dep.name] = b
+		}
+	}
+	var keyBuf [20]byte
+	for i := range pinned {
+		p := &pinned[i]
+		b := byName[p.logicalName]
+		err := rangeTableSnapshotRaw(p.tbl, p.snap, p.maxKey, func(_, doc []byte) error {
+			seq := seqByName[p.logicalName] + 1
+			seqByName[p.logicalName] = seq
+			key := strconv.AppendUint(keyBuf[:0], seq, 10)
+			return b.Append(string(key), doc)
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	named := make([]query.NamedSnapshot, 0, len(byName))
+	for name, b := range byName {
+		tbl, err := b.Build()
+		if err != nil {
+			return nil, err
+		}
+		sn, err := tbl.Snapshot()
+		if err != nil {
+			return nil, err
+		}
+		named = append(named, query.NamedSnapshot{Name: name, Snapshot: sn})
+	}
+	source := query.FromNamedSnapshots(named, s.query.Table())
+	cursor, err := s.query.RunInto(&s.conn.exec, source, args)
+	if err != nil {
+		return nil, err
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	s.conn.open = true
+	return s.conn.resetRows(s, cursor, nil), nil
 }
