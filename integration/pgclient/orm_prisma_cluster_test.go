@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // TestORMPrisma qualifies real Prisma Client and Prisma Migrate patterns over
@@ -77,15 +79,16 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 			return
 		}
 		types := map[string]bool{}
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var cname, tname, ctype string
-			if err := rows.Scan(&cname, &tname, &ctype); err != nil {
-				rows.Close()
-				t.Fatalf("scan table_constraints: %v", err)
+			if err := r.Scan(&cname, &tname, &ctype); err != nil {
+				return err
 			}
 			types[ctype] = true
+			return nil
+		}); err != nil {
+			t.Fatalf("table_constraints: %v", err)
 		}
-		rows.Close()
 		if !types["PRIMARY KEY"] {
 			globalORMScorecard.knownGap(t, orm, "Introspection", "information_schema constraints & key usage", ep.kind,
 				tcSQL, "reports PRIMARY KEY, UNIQUE, FOREIGN KEY", fmt.Sprintf("got types=%v", types))
@@ -100,10 +103,12 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 			return
 		}
 		kcuCount := 0
-		for rows.Next() {
+		if err := scanAllRows(rows, func(pgx.Rows) error {
 			kcuCount++
+			return nil
+		}); err != nil {
+			t.Fatalf("key_column_usage: %v", err)
 		}
-		rows.Close()
 		if kcuCount == 0 {
 			globalORMScorecard.knownGap(t, orm, "Introspection", "information_schema constraints & key usage", ep.kind,
 				kcuSQL, "at least 1 key column row", "returned 0 rows")
@@ -118,10 +123,12 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 			return
 		}
 		rcCount := 0
-		for rows.Next() {
+		if err := scanAllRows(rows, func(pgx.Rows) error {
 			rcCount++
+			return nil
+		}); err != nil {
+			t.Fatalf("referential_constraints: %v", err)
 		}
-		rows.Close()
 		if rcCount == 0 {
 			globalORMScorecard.knownGap(t, orm, "Introspection", "information_schema constraints & key usage", ep.kind,
 				rcSQL, "reports FK from prisma_posts.author_id -> prisma_authors.id", "returned 0 rows")
@@ -242,16 +249,17 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 			t.Fatalf("nested-create in-tx JOIN: %v", err)
 		}
 		var slugs []string
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var author, slug string
-			if err := rows.Scan(&author, &slug); err != nil {
-				rows.Close()
-				_ = tx.Rollback(ctx)
-				t.Fatalf("scan nested-create JOIN: %v", err)
+			if err := r.Scan(&author, &slug); err != nil {
+				return err
 			}
 			slugs = append(slugs, unquoteWireText(slug))
+			return nil
+		}); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("nested-create JOIN: %v", err)
 		}
-		rows.Close()
 		if strings.Join(slugs, ",") != "algorithm-g,notes-on-engine" {
 			_ = tx.Rollback(ctx)
 			t.Fatalf("in-tx nested-create slugs = %v, want [algorithm-g notes-on-engine]", slugs)
@@ -408,19 +416,17 @@ func runPrismaQualification(t *testing.T, ep *ormEndpoint) {
 				t.Fatalf("cursor page %d (cursor=%d): %v", pages, cursor, err)
 			}
 			pageCount := 0
-			for rows.Next() {
+			if err := scanAllRows(rows, func(r pgx.Rows) error {
 				var id int64
-				if err := rows.Scan(&id); err != nil {
-					rows.Close()
-					t.Fatalf("scan cursor id: %v", err)
+				if err := r.Scan(&id); err != nil {
+					return err
 				}
 				collected = append(collected, id)
 				cursor = id
 				pageCount++
-			}
-			rows.Close()
-			if err := rows.Err(); err != nil {
-				t.Fatalf("cursor page %d rows err: %v", pages, err)
+				return nil
+			}); err != nil {
+				t.Fatalf("cursor page %d: %v", pages, err)
 			}
 			if pageCount == 0 {
 				break

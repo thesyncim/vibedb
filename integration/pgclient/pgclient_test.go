@@ -82,6 +82,12 @@ func TestPGXTLSWithSCRAM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pgx connect over TLS+SCRAM: %v", err)
 	}
+	connClosed := false
+	defer func() {
+		if !connClosed {
+			_ = conn.Close(context.Background())
+		}
+	}()
 	if _, ok := conn.PgConn().Conn().(*tls.Conn); !ok {
 		t.Fatalf("pgx transport is %T, want *tls.Conn", conn.PgConn().Conn())
 	}
@@ -95,6 +101,7 @@ func TestPGXTLSWithSCRAM(t *testing.T) {
 	if err := conn.Close(ctx); err != nil {
 		t.Fatalf("close pgx TLS connection: %v", err)
 	}
+	connClosed = true
 	server.stop()
 }
 

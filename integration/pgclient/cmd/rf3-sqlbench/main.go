@@ -203,7 +203,7 @@ func run(c config) (runErr error) {
 	for _, n := range concurrencies {
 		for _, workload := range workloads {
 			count := c.operations
-			if strings.HasPrefix(workload, "range_") || workload == "group_16" {
+			if isScanWorkload(workload) {
 				count = c.scans
 			}
 			if count < n {
@@ -326,7 +326,7 @@ func run(c config) (runErr error) {
 		for _, n := range concurrencies {
 			for rep := 1; rep <= c.repetitions; rep++ {
 				count := c.operations
-				if strings.HasPrefix(workload, "range_") || workload == "group_16" {
+				if isScanWorkload(workload) {
 					count = c.scans
 				}
 				r.ActiveTrial = &trialRecord{Workload: workload, Clients: n, Repetition: rep, Phase: "preparing-or-measuring"}
@@ -489,22 +489,34 @@ func parseTables(raw string) ([]string, error) {
 	return tables, nil
 }
 
+func isScanWorkload(workload string) bool {
+	return strings.HasPrefix(workload, "range_") || workload == "group_16"
+}
+
+func isAllowedWorkload(workload string) bool {
+	switch workload {
+	case "point_hit", "point_miss", "range_32", "range_64", "range_256", "group_16",
+		"update_existing", "update_multi_existing", "update_hot", "update_multi_hot",
+		"mixed_read_update", "update_uniform", "mixed_uniform":
+		return true
+	default:
+		return false
+	}
+}
+
 func parseWorkloads(raw string) ([]string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, fmt.Errorf("workloads must not be empty")
 	}
-	allowed := map[string]struct{}{
-		"point_hit": {}, "point_miss": {}, "range_32": {}, "range_64": {}, "range_256": {}, "group_16": {},
-		"update_existing": {}, "update_multi_existing": {}, "update_hot": {}, "update_multi_hot": {}, "mixed_read_update": {}, "update_uniform": {}, "mixed_uniform": {},
-	}
-	workloads := make([]string, 0, len(strings.Split(raw, ",")))
-	seen := make(map[string]struct{}, len(allowed))
-	for _, part := range strings.Split(raw, ",") {
+	parts := strings.Split(raw, ",")
+	workloads := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, part := range parts {
 		workload := strings.TrimSpace(part)
 		if workload == "mixed" {
 			workload = "mixed_read_update"
 		}
-		if _, ok := allowed[workload]; !ok {
+		if !isAllowedWorkload(workload) {
 			return nil, fmt.Errorf("invalid workload %q", workload)
 		}
 		if _, ok := seen[workload]; ok {

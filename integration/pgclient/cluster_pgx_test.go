@@ -306,7 +306,7 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pgx connect second session: %v", err)
 	}
-	defer conn2.Close(ctx)
+	defer conn2.Close(context.Background())
 	_, err = conn2.Exec(ctx, `SELECT id FROM accounts WHERE id = $1 FOR UPDATE NOWAIT`, "acct-0")
 	expectCode(t, "concurrent FOR UPDATE NOWAIT", "55P03", err)
 	var skippedID string

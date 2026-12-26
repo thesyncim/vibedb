@@ -102,15 +102,18 @@ func loadDiagnosticControl(path, directory string) (*diagnosticControl, error) {
 	if len(targets) != 3 && len(targets) != 6 {
 		return nil, fmt.Errorf("diagnostics require exactly three or six ready candidate nodes")
 	}
-	nodes, pids, paths := map[string]bool{}, map[int]bool{}, map[string]bool{}
-	for _, target := range targets {
+	for i, target := range targets {
 		node, err := hex.DecodeString(target.NodeID)
 		if err != nil || len(node) != 16 || strings.ToLower(target.NodeID) != target.NodeID || target.PID <= 1 ||
 			target.Executable != "/bench/candidate-vibedb-shard" || !filepath.IsAbs(target.Path) ||
-			filepath.Base(target.Path) != "rf3-diagnostics.json" || nodes[target.NodeID] || pids[target.PID] || paths[target.Path] {
+			filepath.Base(target.Path) != "rf3-diagnostics.json" {
 			return nil, fmt.Errorf("invalid or duplicate candidate diagnostic binding")
 		}
-		nodes[target.NodeID], pids[target.PID], paths[target.Path] = true, true, true
+		for _, prev := range targets[:i] {
+			if prev.NodeID == target.NodeID || prev.PID == target.PID || prev.Path == target.Path {
+				return nil, fmt.Errorf("invalid or duplicate candidate diagnostic binding")
+			}
+		}
 	}
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		return nil, err
