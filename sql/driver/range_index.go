@@ -1286,6 +1286,26 @@ func (d *database) rangeOnPutSeedsLocked(tableName string, t *table, seeds []see
 	}
 }
 
+func (r *rangeRegistry) tableHasDirtyColumn(tableName, colName string) bool {
+	if r == nil || !r.hasTableEntries(tableName) {
+		return false
+	}
+	for _, e := range r.tableEntries(tableName) {
+		if e.meta.WhereSQL != "" {
+			return true
+		}
+		if len(e.meta.RangeColumn) == len(colName)+1 && e.meta.RangeColumn[0] == '/' && e.meta.RangeColumn[1:] == colName {
+			return true
+		}
+		for _, p := range e.meta.PartitionColumns {
+			if len(p) == len(colName)+1 && p[0] == '/' && p[1:] == colName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (d *database) rangeOnDeleteKeysLocked(tableName string, t *table, keys []string) {
 	if d.rangeIdx == nil || len(keys) == 0 || !d.rangeIdx.hasTableEntries(tableName) {
 		return

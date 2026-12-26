@@ -374,7 +374,6 @@ func (c *conn) tryExecCompositePKDeleteLocked(
 	if hasTriggerActions(t.meta) ||
 		d.hasReferencingForeignKeysLocked(name) ||
 		(d.rangeIdx != nil && d.rangeIdx.hasExcludes(name)) ||
-		d.stageHasNonPGFTSDerivedIndexesLocked(name) ||
 		c.clusterBinding(name) != nil {
 		return nil, false, nil
 	}
@@ -395,11 +394,10 @@ func (c *conn) tryExecCompositePKDeleteLocked(
 	if err != nil {
 		if collectionMutationPublished(t.collection, before, err) {
 			t.conflicts.recordKeyBytes(key)
-			if d.pgftsIdx != nil && d.pgftsIdx.hasTableIndexes(name) {
-				var ks [1]string
-				ks[0] = byteview.String(key)
-				d.pgftsOnDeleteKeysLocked(name, t, ks[:])
-			}
+			var ks [1]string
+			ks[0] = byteview.String(key)
+			d.hnswOnDeleteKeysLocked(name, t, ks[:])
+			d.sidecarsOnDeleteKeysLocked(name, t, ks[:])
 		}
 		return nil, true, err
 	}
@@ -409,11 +407,10 @@ func (c *conn) tryExecCompositePKDeleteLocked(
 	if !t.conflicts.recordWriteNoActiveAtomic() {
 		t.conflicts.recordKeyBytes(key)
 	}
-	if d.pgftsIdx != nil && d.pgftsIdx.hasTableIndexes(name) {
-		var ks [1]string
-		ks[0] = byteview.String(key)
-		d.pgftsOnDeleteKeysLocked(name, t, ks[:])
-	}
+	var ks [1]string
+	ks[0] = byteview.String(key)
+	d.hnswOnDeleteKeysLocked(name, t, ks[:])
+	d.sidecarsOnDeleteKeysLocked(name, t, ks[:])
 	return affectedResult(1), true, nil
 }
 
@@ -634,7 +631,7 @@ func (c *conn) tryExecCompositePKUpdateLocked(
 		len(t.meta.Checks) != 0 || len(t.meta.ForeignKeys) != 0 ||
 		d.hasReferencingForeignKeysLocked(name) ||
 		(d.rangeIdx != nil && d.rangeIdx.hasExcludes(name)) ||
-		d.stageHasNonPGFTSDerivedIndexesLocked(name) ||
+		d.stageHasNonRangePGFTSDerivedIndexesLocked(name) ||
 		c.clusterBinding(name) != nil ||
 		assignsKey(upd, t.meta) {
 		return nil, false, nil
@@ -657,6 +654,7 @@ func (c *conn) tryExecCompositePKUpdateLocked(
 	fields := t.meta.Schema.Fields
 	pgftsEntries := d.pgftsIdx.tableEntries(name)
 	pgftsDirty := false
+	rangeDirty := false
 
 	for ai := range upd.Assignments {
 		a := &upd.Assignments[ai]
@@ -706,6 +704,9 @@ func (c *conn) tryExecCompositePKUpdateLocked(
 				}
 			}
 		}
+		if !rangeDirty && d.rangeIdx != nil && d.rangeIdx.tableHasDirtyColumn(name, colName) {
+			rangeDirty = true
+		}
 	}
 	for ai := range upd.Assignments {
 		patches[ai].value = vals[valStart[ai]:valEnd[ai]]
@@ -721,7 +722,7 @@ func (c *conn) tryExecCompositePKUpdateLocked(
 	}
 
 	// Single unindexed NOT NULL integer column update: zero doc fetch, zero re-encode.
-	if len(upd.Assignments) == 1 && singleIntReq && singleIntBits > 0 && !pgftsDirty {
+	if len(upd.Assignments) == 1 && singleIntReq && singleIntBits > 0 && !pgftsDirty && !rangeDirty {
 		indexed := false
 		for i := range t.meta.Indexes {
 			for _, fp := range t.meta.Indexes[i].Paths {
@@ -794,10 +795,15 @@ func (c *conn) tryExecCompositePKUpdateLocked(
 	if !t.conflicts.recordWriteNoActiveAtomic() {
 		t.conflicts.recordKeyBytes(key)
 	}
-	if pgftsDirty {
+	if pgftsDirty || rangeDirty {
 		var oneSeed [1]seedDocument
 		oneSeed[0] = seedDocument{key: byteview.String(key), document: newDoc}
-		d.pgftsOnPutSeedsLocked(name, t, oneSeed[:])
+		if rangeDirty {
+			d.rangeOnPutSeedsLocked(name, t, oneSeed[:])
+		}
+		if pgftsDirty {
+			d.pgftsOnPutSeedsLocked(name, t, oneSeed[:])
+		}
 	}
 	return affectedResult(1), true, mapDurableUniqueConstraintError(putErr)
 }
@@ -940,6 +946,23 @@ func (c *conn) changedKeysLocked(ctx context.Context, statement *query.DMLStatem
 		isPrimaryPredicate(filter.Where, t.rowKeyPath()) {
 		return c.bindPointPredicateKeys(filter.Where, args, limits.MaxKeyBytes)
 	}
+	if u := tree.Update; u != nil && filter != nil && u.Limit == nil && len(u.OrderBy) == 0 &&
+		filter.Where != nil && len(t.meta.PrimaryKeys) > 1 && len(t.meta.PrimaryKeys) <= compositePKMaxCols {
+		if ops, arity, ok := matchCompositePKPointPredicate(filter.Where, t.meta.PrimaryKeys); ok {
+			var keyBuf [256]byte
+			key, matchable, err := bindCompositePKKeyStack(keyBuf[:], &ops, arity, args, limits.MaxKeyBytes)
+			if err != nil {
+				return nil, err
+			}
+			clear(c.pointKeys)
+			if !matchable {
+				c.pointKeys = c.pointKeys[:0]
+				return c.pointKeys, nil
+			}
+			c.pointKeys = append(c.pointKeys[:0], string(key))
+			return c.pointKeys, nil
+		}
+	}
 	return c.matchingKeysLocked(ctx, statement, args, t, limits, len(w.rows.document))
 }
 
@@ -981,6 +1004,24 @@ func (c *conn) matchingKeysLocked(
 		where, t.rowKeyPath(), args, c.pointKeys,
 		limits.MaxKeyBytes)
 	c.pointKeys = keys
+	if !point && err == nil && where != nil && len(t.meta.PrimaryKeys) > 1 && len(t.meta.PrimaryKeys) <= compositePKMaxCols {
+		if ops, arity, ok := matchCompositePKPointPredicate(where, t.meta.PrimaryKeys); ok {
+			var keyBuf [256]byte
+			var key []byte
+			var matchable bool
+			key, matchable, err = bindCompositePKKeyStack(keyBuf[:], &ops, arity, args, limits.MaxKeyBytes)
+			if err == nil {
+				clear(c.pointKeys)
+				if !matchable {
+					c.pointKeys = c.pointKeys[:0]
+				} else {
+					c.pointKeys = append(c.pointKeys[:0], string(key))
+				}
+				keys = c.pointKeys
+				point = true
+			}
+		}
+	}
 	if point || err != nil {
 		if err != nil {
 			return nil, err

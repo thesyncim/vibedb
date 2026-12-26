@@ -14,7 +14,7 @@ import (
 // ============================================================================
 
 func matchComplexRouterPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
-	var p complexRouterPlan
+	p := newComplexRouterPlan()
 	if sel == nil || sel.Set != nil || sel.Distinct || sel.GroupBy != nil || sel.Having != nil || sel.LockMode != 0 {
 		return p, false
 	}
@@ -36,16 +36,14 @@ func matchComplexRouterPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
 	}
 	p.parentTable = sel.From[0].Name
 	p.pkCol = pkCol
-	p.outHeaders = []string{pkCol}
-	if sel.Columns[0].Alias != "" {
-		p.outHeaders[0] = sel.Columns[0].Alias
-	}
 
-	if !matchGreatestOrderLimit(sel, &p) {
+	base := sel.ParamBase
+	if !matchGreatestOrderLimit(sel, &p, base) {
 		return matchSemiJoinFTSTopKPlan(sel)
 	}
 
-	terms := flattenAndExprs(sel.Where, nil)
+	var termBuf [16]*sqlast.Expr
+	terms := flattenAndExprs(sel.Where, termBuf[:0])
 	var existsCount int
 	var hasOr bool
 	for _, term := range terms {
@@ -55,14 +53,20 @@ func matchComplexRouterPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
 				return p, false
 			}
 			col, ok := simplePathKey(term.Path)
-			if !ok || (term.Value.Kind != sqlast.OperandNumber && term.Value.Kind != sqlast.OperandString) {
+			if !ok || p.scopeCol != "" {
 				return p, false
 			}
-			if p.scopeCol != "" {
+			switch term.Value.Kind {
+			case sqlast.OperandNumber, sqlast.OperandString:
+				p.scopeCol = col
+				p.scopeVal = term.Value.Text
+			case sqlast.OperandParam:
+				p.scopeCol = col
+				p.scopeParamIdx = base + term.Value.Ordinal
+				p.hasParams = true
+			default:
 				return p, false
 			}
-			p.scopeCol = col
-			p.scopeVal = term.Value.Text
 
 		case sqlast.ExprIsNull:
 			if term.Negated {
@@ -112,7 +116,7 @@ func matchComplexRouterPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
 			if term.Negated || term.Subquery == nil {
 				return p, false
 			}
-			if !matchChildExistsSubquery(term.Subquery, &p) {
+			if !matchChildExistsSubquery(term.Subquery, &p, base) {
 				return p, false
 			}
 			existsCount++
@@ -121,12 +125,12 @@ func matchComplexRouterPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
 			if hasOr || len(term.Kids) != 2 {
 				return p, false
 			}
-			if matchDisjunctivePublicOr(term, &p) {
+			if matchDisjunctivePublicOr(term, &p, base) {
 				p.kind = complexKindDisjunctivePublic
 				hasOr = true
 				continue
 			}
-			if matchCrossTableOR(term, &p) {
+			if matchCrossTableOR(term, &p, base) {
 				p.kind = complexKindCrossTableOR
 				hasOr = true
 				continue
@@ -151,35 +155,55 @@ func matchComplexRouterPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
 			return p, false
 		}
 	}
-	populateComplexMemberKeys(&p)
-	if p.parentTerm != "" {
-		p.parentTSVKey = appendComplexPairKey(nil, p.scopeVal, p.parentTerm)
+	header := pkCol
+	if sel.Columns[0].Alias != "" {
+		header = sel.Columns[0].Alias
 	}
-	if p.acctTerm != "" {
-		p.acctTSVKey = appendComplexPairKey(nil, p.scopeVal, p.acctTerm)
+	p.outHeaders = []string{header}
+	if !p.hasParams {
+		populateComplexMemberKeys(&p)
+		if p.parentTerm != "" {
+			p.parentTSVKey = appendComplexPairKey(nil, p.scopeVal, p.parentTerm)
+		}
+		if p.acctTerm != "" {
+			p.acctTSVKey = appendComplexPairKey(nil, p.scopeVal, p.acctTerm)
+		}
 	}
 	p.eligible = true
 	return p, true
 }
 
-func matchGreatestOrderLimit(sel *sqlast.SelectStmt, p *complexRouterPlan) bool {
-	if sel.Limit == nil || sel.Limit.Kind != sqlast.OperandNumber {
+func matchGreatestOrderLimit(sel *sqlast.SelectStmt, p *complexRouterPlan, paramBase int) bool {
+	if sel.Limit == nil {
 		return false
 	}
-	lim, err := strconv.Atoi(sel.Limit.Text)
-	if err != nil || lim < 0 {
+	switch sel.Limit.Kind {
+	case sqlast.OperandNumber:
+		lim, err := strconv.Atoi(sel.Limit.Text)
+		if err != nil || lim < 0 {
+			return false
+		}
+		p.limit = lim
+	case sqlast.OperandParam:
+		p.limitParamIdx = paramBase + sel.Limit.Ordinal
+		p.hasParams = true
+	default:
 		return false
 	}
-	p.limit = lim
 	if sel.Offset != nil {
-		if sel.Offset.Kind != sqlast.OperandNumber {
+		switch sel.Offset.Kind {
+		case sqlast.OperandNumber:
+			off, err := strconv.Atoi(sel.Offset.Text)
+			if err != nil || off < 0 {
+				return false
+			}
+			p.offset = off
+		case sqlast.OperandParam:
+			p.offsetParamIdx = paramBase + sel.Offset.Ordinal
+			p.hasParams = true
+		default:
 			return false
 		}
-		off, err := strconv.Atoi(sel.Offset.Text)
-		if err != nil || off < 0 {
-			return false
-		}
-		p.offset = off
 	}
 	if len(sel.OrderBy) < 1 || len(sel.OrderBy) > 2 {
 		return false
@@ -223,20 +247,23 @@ func matchGreatestOrderLimit(sel *sqlast.SelectStmt, p *complexRouterPlan) bool 
 	return true
 }
 
-func matchChildExistsSubquery(sub *sqlast.SelectStmt, p *complexRouterPlan) bool {
+func matchChildExistsSubquery(sub *sqlast.SelectStmt, p *complexRouterPlan, parentBase int) bool {
 	if sub == nil || sub.Set != nil || sub.With != nil || sub.GroupBy != nil || sub.Having != nil || len(sub.OrderBy) > 0 {
 		return false
 	}
 	if len(sub.From) != 1 || sub.From[0].Kind != sqlast.RelationTable || sub.Where == nil {
 		return false
 	}
+	subBase := parentBase + sub.ParamBase
 	if p.memberTable != "" && p.memberTable != sub.From[0].Name {
 		return false
 	}
 	p.memberTable = sub.From[0].Name
 	var hasScope, hasPK, hasVal bool
 	var val string
-	for _, term := range flattenAndExprs(sub.Where, nil) {
+	paramIdx := -1
+	var subTermBuf [16]*sqlast.Expr
+	for _, term := range flattenAndExprs(sub.Where, subTermBuf[:0]) {
 		switch term.Kind {
 		case sqlast.ExprCompare:
 			if term.Op != sqlast.OpEq || term.Negated || term.Subquery != nil {
@@ -261,15 +288,24 @@ func matchChildExistsSubquery(sub *sqlast.SelectStmt, p *complexRouterPlan) bool
 				}
 				continue
 			}
-			if term.Value.Kind != sqlast.OperandString && term.Value.Kind != sqlast.OperandNumber {
-				return false
-			}
 			if p.memberKeyCol != "" && p.memberKeyCol != col {
 				return false
 			}
-			p.memberKeyCol = col
-			val = term.Value.Text
-			hasVal = true
+			switch term.Value.Kind {
+			case sqlast.OperandString, sqlast.OperandNumber:
+				p.memberKeyCol = col
+				val = term.Value.Text
+				paramIdx = -1
+				hasVal = true
+			case sqlast.OperandParam:
+				p.memberKeyCol = col
+				val = ""
+				paramIdx = subBase + term.Value.Ordinal
+				p.hasParams = true
+				hasVal = true
+			default:
+				return false
+			}
 
 		case sqlast.ExprIsNull:
 			if term.Negated {
@@ -289,10 +325,11 @@ func matchChildExistsSubquery(sub *sqlast.SelectStmt, p *complexRouterPlan) bool
 		return false
 	}
 	p.memberVals = append(p.memberVals, val)
+	p.memberParamIdxs = append(p.memberParamIdxs, paramIdx)
 	return true
 }
 
-func matchDisjunctivePublicOr(orExpr *sqlast.Expr, p *complexRouterPlan) bool {
+func matchDisjunctivePublicOr(orExpr *sqlast.Expr, p *complexRouterPlan, parentBase int) bool {
 	var boolSide, exSide *sqlast.Expr
 	if orExpr.Kids[0].Kind == sqlast.ExprCompare && orExpr.Kids[1].Kind == sqlast.ExprExists {
 		boolSide, exSide = orExpr.Kids[0], orExpr.Kids[1]
@@ -309,10 +346,10 @@ func matchDisjunctivePublicOr(orExpr *sqlast.Expr, p *complexRouterPlan) bool {
 		return false
 	}
 	p.publicBoolCol = col
-	return !exSide.Negated && matchChildExistsSubquery(exSide.Subquery, p)
+	return !exSide.Negated && matchChildExistsSubquery(exSide.Subquery, p, parentBase)
 }
 
-func matchCrossTableOR(orExpr *sqlast.Expr, p *complexRouterPlan) bool {
+func matchCrossTableOR(orExpr *sqlast.Expr, p *complexRouterPlan, parentBase int) bool {
 	var tsvSide, exSide *sqlast.Expr
 	if orExpr.Kids[0].Kind == sqlast.ExprScalarTruth && orExpr.Kids[1].Kind == sqlast.ExprExists {
 		tsvSide, exSide = orExpr.Kids[0], orExpr.Kids[1]
@@ -321,22 +358,29 @@ func matchCrossTableOR(orExpr *sqlast.Expr, p *complexRouterPlan) bool {
 	} else {
 		return false
 	}
-	pCol, pTerm, ok := matchSimpleTSQuery(tsvSide)
+	pCol, pTerm, pCfgOrd, pTermOrd, ok := matchSimpleTSQuery(tsvSide, parentBase)
 	if !ok || exSide.Negated || exSide.Subquery == nil {
 		return false
 	}
 	sub := exSide.Subquery
+	subBase := parentBase + sub.ParamBase
 	if len(sub.From) != 2 || sub.From[0].Kind != sqlast.RelationTable || sub.From[1].Kind != sqlast.RelationTable ||
 		sub.From[1].Join != sqlast.JoinInner || sub.Where == nil {
 		return false
 	}
 	p.parentTSVCol = pCol
 	p.parentTerm = pTerm
+	p.parentCfgParamIdx = pCfgOrd
+	p.parentTermParamIdx = pTermOrd
+	if pCfgOrd >= 0 || pTermOrd >= 0 {
+		p.hasParams = true
+	}
 	p.memberTable = sub.From[0].Name
 	p.acctTable = sub.From[1].Name
 
 	var hasScope, hasPK, hasAcctTSV bool
-	for _, term := range flattenAndExprs(sub.Where, nil) {
+	var subTermBuf [16]*sqlast.Expr
+	for _, term := range flattenAndExprs(sub.Where, subTermBuf[:0]) {
 		switch term.Kind {
 		case sqlast.ExprCompare:
 			if term.Op != sqlast.OpEq || term.Negated || term.RightPath == nil {
@@ -369,12 +413,17 @@ func matchCrossTableOR(orExpr *sqlast.Expr, p *complexRouterPlan) bool {
 			p.memberDelCol = col
 
 		case sqlast.ExprScalarTruth:
-			aCol, aTerm, ok := matchSimpleTSQuery(term)
+			aCol, aTerm, aCfgOrd, aTermOrd, ok := matchSimpleTSQuery(term, subBase)
 			if !ok {
 				return false
 			}
 			p.acctTSVCol = aCol
 			p.acctTerm = aTerm
+			p.acctCfgParamIdx = aCfgOrd
+			p.acctTermParamIdx = aTermOrd
+			if aCfgOrd >= 0 || aTermOrd >= 0 {
+				p.hasParams = true
+			}
 			hasAcctTSV = true
 
 		default:
@@ -383,7 +432,8 @@ func matchCrossTableOR(orExpr *sqlast.Expr, p *complexRouterPlan) bool {
 	}
 	// Derive join key column between memberTable (From[0]) and acctTable (From[1]) from ON clause.
 	if sub.From[1].On != nil && sub.From[1].On.Expr != nil {
-		for _, ot := range flattenAndExprs(sub.From[1].On.Expr, nil) {
+		var onTermBuf [8]*sqlast.Expr
+		for _, ot := range flattenAndExprs(sub.From[1].On.Expr, onTermBuf[:0]) {
 			if ot.Kind != sqlast.ExprCompare || ot.Op != sqlast.OpEq || ot.RightPath == nil {
 				return false
 			}
@@ -402,7 +452,7 @@ func matchCrossTableOR(orExpr *sqlast.Expr, p *complexRouterPlan) bool {
 }
 
 func matchMaterializedCTELateralPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
-	var p complexRouterPlan
+	p := newComplexRouterPlan()
 	if sel.With.Recursive || len(sel.With.CTEs) != 1 || len(sel.From) != 2 || len(sel.Columns) != 2 {
 		return p, false
 	}
@@ -432,24 +482,33 @@ func matchMaterializedCTELateralPlan(sel *sqlast.SelectStmt) (complexRouterPlan,
 	}
 	p.pkCol = pkCol
 	p.memberKeyCol = mkCol
-	p.outHeaders = []string{pkCol, mkCol}
-	if !matchGreatestOrderLimit(innerCTE, &p) {
+	cteBase := sel.ParamBase + innerCTE.ParamBase
+	if !matchGreatestOrderLimit(innerCTE, &p, cteBase) {
 		return p, false
 	}
 	var hasExists bool
-	for _, term := range flattenAndExprs(innerCTE.Where, nil) {
+	var cteTermBuf [16]*sqlast.Expr
+	for _, term := range flattenAndExprs(innerCTE.Where, cteTermBuf[:0]) {
 		switch term.Kind {
 		case sqlast.ExprCompare:
-			if term.Op != sqlast.OpEq || term.Negated || term.RightPath != nil ||
-				(term.Value.Kind != sqlast.OperandNumber && term.Value.Kind != sqlast.OperandString) {
+			if term.Op != sqlast.OpEq || term.Negated || term.RightPath != nil {
 				return p, false
 			}
 			col, ok := simplePathKey(term.Path)
 			if !ok || p.scopeCol != "" {
 				return p, false
 			}
-			p.scopeCol = col
-			p.scopeVal = term.Value.Text
+			switch term.Value.Kind {
+			case sqlast.OperandNumber, sqlast.OperandString:
+				p.scopeCol = col
+				p.scopeVal = term.Value.Text
+			case sqlast.OperandParam:
+				p.scopeCol = col
+				p.scopeParamIdx = cteBase + term.Value.Ordinal
+				p.hasParams = true
+			default:
+				return p, false
+			}
 		case sqlast.ExprIsNull:
 			if term.Negated {
 				return p, false
@@ -460,7 +519,7 @@ func matchMaterializedCTELateralPlan(sel *sqlast.SelectStmt) (complexRouterPlan,
 			}
 			p.delCol = col
 		case sqlast.ExprExists:
-			if term.Negated || hasExists || !matchChildExistsSubquery(term.Subquery, &p) {
+			if term.Negated || hasExists || !matchChildExistsSubquery(term.Subquery, &p, cteBase) {
 				return p, false
 			}
 			hasExists = true
@@ -470,7 +529,19 @@ func matchMaterializedCTELateralPlan(sel *sqlast.SelectStmt) (complexRouterPlan,
 	}
 	// Verify lateral subquery selects ORDER BY memberKeyCol ASC LIMIT 1 from memberTable.
 	lq := lat.Query
-	if len(lq.From) != 1 || lq.From[0].Name != p.memberTable || len(lq.OrderBy) != 1 || lq.OrderBy[0].Desc || lq.Limit == nil || lq.Limit.Text != "1" {
+	latBase := sel.ParamBase + lq.ParamBase
+	if len(lq.From) != 1 || lq.From[0].Name != p.memberTable || len(lq.OrderBy) != 1 || lq.OrderBy[0].Desc || lq.Limit == nil {
+		return p, false
+	}
+	switch lq.Limit.Kind {
+	case sqlast.OperandNumber:
+		if lq.Limit.Text != "1" {
+			return p, false
+		}
+	case sqlast.OperandParam:
+		p.latLimitParamIdx = latBase + lq.Limit.Ordinal
+		p.hasParams = true
+	default:
 		return p, false
 	}
 	okOrd, ok := simplePathKey(lq.OrderBy[0].Path)
@@ -478,43 +549,63 @@ func matchMaterializedCTELateralPlan(sel *sqlast.SelectStmt) (complexRouterPlan,
 		return p, false
 	}
 	p.kind = complexKindMaterializedCTELateral
-	populateComplexMemberKeys(&p)
+	p.outHeaders = []string{pkCol, mkCol}
+	if !p.hasParams {
+		populateComplexMemberKeys(&p)
+	}
 	p.eligible = true
 	return p, true
 }
 
-func matchSimpleTSQuery(term *sqlast.Expr) (col, lexeme string, ok bool) {
+func matchSimpleTSQuery(term *sqlast.Expr, paramBase int) (col, lexeme string, cfgParam, termParam int, ok bool) {
+	cfgParam, termParam = -1, -1
 	if term == nil || term.Kind != sqlast.ExprScalarTruth || term.Negated || term.ScalarLeft == nil {
-		return "", "", false
+		return "", "", -1, -1, false
 	}
-	bin := term.ScalarLeft
-	if bin.Kind != sqlast.ScalarBinary || bin.Op != sqlast.ScalarTSMatch || bin.Left == nil || bin.Right == nil {
-		return "", "", false
+	bin := unwrapScalarCast(term.ScalarLeft)
+	if bin == nil || bin.Kind != sqlast.ScalarBinary || bin.Op != sqlast.ScalarTSMatch || bin.Left == nil || bin.Right == nil {
+		return "", "", -1, -1, false
 	}
-	if bin.Left.Kind != sqlast.ScalarPath {
-		return "", "", false
+	left := unwrapScalarCast(bin.Left)
+	if left == nil || left.Kind != sqlast.ScalarPath {
+		return "", "", -1, -1, false
 	}
-	c, ok := simplePathKey(bin.Left.Path)
+	c, ok := simplePathKey(left.Path)
 	if !ok {
-		return "", "", false
+		return "", "", -1, -1, false
 	}
-	fn := bin.Right
-	if fn.Kind != sqlast.ScalarFunc || !strings.EqualFold(fn.Value.Text, "to_tsquery") || len(fn.Whens) != 2 {
-		return "", "", false
+	fn := unwrapScalarCast(bin.Right)
+	if fn == nil || fn.Kind != sqlast.ScalarFunc || !strings.EqualFold(fn.Value.Text, "to_tsquery") || len(fn.Whens) != 2 {
+		return "", "", -1, -1, false
 	}
-	cfg := fn.Whens[0].Result
-	arg := fn.Whens[1].Result
+	cfg := unwrapScalarCast(fn.Whens[0].Result)
+	arg := unwrapScalarCast(fn.Whens[1].Result)
 	if cfg == nil || arg == nil || cfg.Kind != sqlast.ScalarLiteral || arg.Kind != sqlast.ScalarLiteral {
-		return "", "", false
+		return "", "", -1, -1, false
 	}
-	if !strings.EqualFold(cfg.Value.Text, "simple") {
-		return "", "", false
+	switch cfg.Value.Kind {
+	case sqlast.OperandString:
+		if !strings.EqualFold(cfg.Value.Text, "simple") {
+			return "", "", -1, -1, false
+		}
+	case sqlast.OperandParam:
+		cfgParam = paramBase + cfg.Value.Ordinal
+	default:
+		return "", "", -1, -1, false
 	}
-	tok := strings.TrimSpace(strings.ToLower(arg.Value.Text))
-	if tok == "" || strings.ContainsAny(tok, "&|!<>()*:' ") {
-		return "", "", false
+	switch arg.Value.Kind {
+	case sqlast.OperandString:
+		tok := strings.TrimSpace(strings.ToLower(arg.Value.Text))
+		if tok == "" || strings.ContainsAny(tok, "&|!<>()*:' ") {
+			return "", "", -1, -1, false
+		}
+		lexeme = tok
+	case sqlast.OperandParam:
+		termParam = paramBase + arg.Value.Ordinal
+	default:
+		return "", "", -1, -1, false
 	}
-	return c, tok, true
+	return c, lexeme, cfgParam, termParam, true
 }
 
 func matchDriverIsNotTrue(term *sqlast.Expr) (string, bool) {

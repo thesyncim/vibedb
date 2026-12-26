@@ -6,6 +6,7 @@ import (
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -472,13 +473,20 @@ func (c *conn) rangeMutationRows(
 	if t.isColumnar() {
 		return rangeTableSnapshotRaw(t, snapshot, maxKeyBytes, fn)
 	}
-	bounds, bounded, empty, err := c.bindPrimaryRangeProgram(keyRangeProgram(t, where), args, maxKeyBytes)
+	prog := keyRangeProgram(t, where)
+	bounds, bounded, empty, err := c.bindPrimaryRangeProgram(prog, args, maxKeyBytes)
 	if err != nil || empty {
 		return err
 	}
-	masks, indexed, err := filter.Candidates(snapshot)
-	if err != nil {
-		return err
+	var (
+		masks   []store.Mask
+		indexed bool
+	)
+	if prog == nil || !prog.exactPoint || !bounded {
+		masks, indexed, err = filter.Candidates(snapshot)
+		if err != nil {
+			return err
+		}
 	}
 	if !bounded && !indexed {
 		return rangeTableSnapshotRaw(t, snapshot, maxKeyBytes, fn)

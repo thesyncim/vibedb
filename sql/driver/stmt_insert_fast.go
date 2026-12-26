@@ -175,8 +175,12 @@ func (sc *simpleInsertCache) release() {
 }
 
 func (d *database) stageHasNonPGFTSDerivedIndexesLocked(name string) bool {
+	return (d.rangeIdx != nil && d.rangeIdx.hasTableEntries(name)) ||
+		d.stageHasNonRangePGFTSDerivedIndexesLocked(name)
+}
+
+func (d *database) stageHasNonRangePGFTSDerivedIndexesLocked(name string) bool {
 	return (d.hnsw != nil && d.hnsw.hasTableIndexes(name)) ||
-		(d.rangeIdx != nil && d.rangeIdx.hasTableEntries(name)) ||
 		(d.trgmIdx != nil && d.trgmIdx.hasTableIndexes(name)) ||
 		(d.sparseIdx != nil && d.sparseIdx.hasTableIndexes(name))
 }
