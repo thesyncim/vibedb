@@ -7,6 +7,7 @@ import (
 	"math"
 	"strconv"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
@@ -40,14 +41,15 @@ func patchInteractiveJSONObject(doc []byte, patches []interactiveJSONPatch, maxB
 		lastMember int
 	}
 	entries := make([]patchEntry, len(patches))
-	byColumn := make(map[string]int, len(patches))
+	var byColumn bytemap.Table[uint32]
+	byColumn.Reserve(len(patches))
 	for i, p := range patches {
 		entries[i] = patchEntry{
 			keyJSON:    strconv.AppendQuote(nil, p.column),
 			value:      p.value,
 			lastMember: -1,
 		}
-		byColumn[p.column] = i
+		byColumn.PutString(p.column, uint32(i))
 	}
 
 	var keyScratch [64]byte
@@ -64,7 +66,7 @@ func patchInteractiveJSONObject(doc []byte, patches []interactiveJSONPatch, maxB
 			keyText, _ = key.AppendText(keyText[:0])
 			keyBytes = keyText
 		}
-		if idx, assigned := byColumn[string(keyBytes)]; assigned {
+		if idx, assigned := byColumn.Get(keyBytes); assigned {
 			entries[idx].lastMember = member
 		}
 	}

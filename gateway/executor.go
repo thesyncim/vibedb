@@ -14,6 +14,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -140,10 +141,11 @@ type Executor struct {
 	idGen              atomic.Pointer[sqldriver.ClusterIDGenerator]
 	// planSnap serves lock-free concurrent reads from an immutable COW map
 	// snapshot; planMu serializes cold publications and evictions only.
-	planSnap  atomic.Pointer[executorPlanSnapshot]
-	planMu    sync.Mutex
-	planCache map[string]executorPlanEntry
-	planOrder []string
+	planSnap     atomic.Pointer[executorPlanSnapshot]
+	planMu       sync.Mutex
+	planCacheIdx bytemap.Table[uint32]
+	planCache    []executorPlanEntry
+	planFree     []uint32
 	// legacyRecovery runs legacy-journal recovery passes in the
 	// foreground: at start and from conflicts.
 	legacyRecovery legacyRecoveryGate

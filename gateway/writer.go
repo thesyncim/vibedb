@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/rowkey"
 	"github.com/thesyncim/vibedb/query"
@@ -927,7 +928,20 @@ type capturedUniqueClaims struct {
 	arenaLen int
 	arenaBuf [512]byte
 	arena    []byte
-	taken    map[string]struct{} // spill above len(inline): index name, NUL, entry key
+	taken    *bytemap.Set // spill above len(inline): index name, NUL, entry key
+}
+
+func formatUniqueClaimKey(dst []byte, name string, entry []byte) []byte {
+	need := len(name) + 1 + len(entry)
+	if need > cap(dst) {
+		dst = make([]byte, need)
+	} else {
+		dst = dst[:need]
+	}
+	n := copy(dst, name)
+	dst[n] = 0
+	copy(dst[n+1:], entry)
+	return dst
 }
 
 func (c *capturedUniqueClaims) bytesOf(cl capturedUniqueClaim) []byte {
@@ -955,11 +969,10 @@ func (c *capturedUniqueClaims) take(index *preparedGlobalIndex, entry []byte) er
 		return nil
 	}
 	if c.taken != nil {
-		key := index.program.metadata.Name + "\x00" + string(entry)
-		if _, held := c.taken[key]; held {
+		var scratch [256]byte
+		if !c.taken.Add(formatUniqueClaimKey(scratch[:0], index.program.metadata.Name, entry)) {
 			return uniqueGlobalIndexViolationError(c.table, index.program.metadata.Name)
 		}
-		c.taken[key] = struct{}{}
 		return nil
 	}
 	if c.containsInline(index, entry) {
@@ -987,12 +1000,13 @@ func (c *capturedUniqueClaims) take(index *preparedGlobalIndex, entry []byte) er
 		c.count++
 		return nil
 	}
-	c.taken = make(map[string]struct{}, max(c.rows, c.count+1))
+	c.taken = bytemap.NewSet(max(c.rows, c.count+1))
+	var scratch [256]byte
 	for i := range c.count {
 		cl := c.inline[i]
-		c.taken[cl.index.program.metadata.Name+"\x00"+string(c.bytesOf(cl))] = struct{}{}
+		c.taken.Add(formatUniqueClaimKey(scratch[:0], cl.index.program.metadata.Name, c.bytesOf(cl)))
 	}
-	c.taken[index.program.metadata.Name+"\x00"+string(entry)] = struct{}{}
+	c.taken.Add(formatUniqueClaimKey(scratch[:0], index.program.metadata.Name, entry))
 	c.count = 0
 	c.arenaLen = 0
 	c.arena = nil
@@ -1006,7 +1020,8 @@ func (c *capturedUniqueClaims) free(index *preparedGlobalIndex, entry []byte) er
 		return nil
 	}
 	if c.taken != nil {
-		if _, held := c.taken[index.program.metadata.Name+"\x00"+string(entry)]; held {
+		var scratch [256]byte
+		if c.taken.Has(formatUniqueClaimKey(scratch[:0], index.program.metadata.Name, entry)) {
 			return uniqueGlobalIndexViolationError(c.table, index.program.metadata.Name)
 		}
 		return nil

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 )
@@ -807,35 +808,50 @@ func detectReplicatedTableRename(current, next *Snapshot) (string, string, bool)
 		len(current.replicatedTables) == 0 || len(next.replicatedTables) == 0 {
 		return "", "", false
 	}
-	oldBase := make(map[string]ReplicatedTableProfile, len(current.replicatedTables))
-	for _, entry := range current.replicatedTables {
-		prof, ok := current.replicatedTableProfileAt(entry)
-		if !ok {
-			return "", "", false
+	collectBase := func(snap *Snapshot, idx *bytemap.Table[uint32]) ([]ReplicatedTableProfile, bool) {
+		idx.Reserve(len(snap.replicatedTables))
+		profs := make([]ReplicatedTableProfile, 0, len(snap.replicatedTables))
+		for _, entry := range snap.replicatedTables {
+			prof, ok := snap.replicatedTableProfileAt(entry)
+			if !ok {
+				return nil, false
+			}
+			if prof.Relation != 1 {
+				continue
+			}
+			if pos, exists := idx.GetString(prof.Table); exists {
+				profs[pos] = prof
+			} else {
+				idx.PutString(prof.Table, uint32(len(profs)))
+				profs = append(profs, prof)
+			}
 		}
-		if prof.Relation == 1 {
-			oldBase[prof.Table] = prof
-		}
+		return profs, true
 	}
-	newBase := make(map[string]ReplicatedTableProfile, len(next.replicatedTables))
-	for _, entry := range next.replicatedTables {
-		prof, ok := next.replicatedTableProfileAt(entry)
-		if !ok {
-			return "", "", false
-		}
-		if prof.Relation == 1 {
-			newBase[prof.Table] = prof
-		}
+	var oldIdx, newIdx bytemap.Table[uint32]
+	oldProfs, ok := collectBase(current, &oldIdx)
+	if !ok {
+		return "", "", false
+	}
+	newProfs, ok := collectBase(next, &newIdx)
+	if !ok {
+		return "", "", false
 	}
 	var removed, added []ReplicatedTableProfile
-	for name, prof := range oldBase {
-		if _, exists := newBase[name]; !exists {
-			removed = append(removed, prof)
+	for i := range oldProfs {
+		if !newIdx.HasString(oldProfs[i].Table) {
+			removed = append(removed, oldProfs[i])
+			if len(removed) > 1 {
+				return "", "", false
+			}
 		}
 	}
-	for name, prof := range newBase {
-		if _, exists := oldBase[name]; !exists {
-			added = append(added, prof)
+	for i := range newProfs {
+		if !oldIdx.HasString(newProfs[i].Table) {
+			added = append(added, newProfs[i])
+			if len(added) > 1 {
+				return "", "", false
+			}
 		}
 	}
 	if len(removed) != 1 || len(added) != 1 {

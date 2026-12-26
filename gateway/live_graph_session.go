@@ -19,10 +19,8 @@ func (p *postgresStatement) RequiresAutocommit() bool {
 		return false
 	}
 	if p.singleGraphName != "" {
-		if p.session.liveGraphs != nil {
-			if _, ok := p.session.liveGraphs.names[p.singleGraphName]; ok {
-				return true
-			}
+		if p.session.liveGraphs.hasName(p.singleGraphName) {
+			return true
 		}
 		if p.session.backend != nil && p.session.backend.Executor != nil && p.session.backend.Executor.catalog != nil {
 			if _, ok := p.session.backend.Executor.catalog.Current().PropertyGraph(p.singleGraphName); ok {
@@ -37,10 +35,8 @@ func (p *postgresStatement) RequiresAutocommit() bool {
 		return p.session.backend != nil && p.session.backend.Executor != nil
 	}
 	return p.compiled.ReferencesGraph(func(name string) bool {
-		if p.session.liveGraphs != nil {
-			if _, ok := p.session.liveGraphs.names[name]; ok {
-				return true
-			}
+		if p.session.liveGraphs.hasName(name) {
+			return true
 		}
 		if p.session.backend != nil && p.session.backend.Executor != nil && p.session.backend.Executor.catalog != nil {
 			if _, ok := p.session.backend.Executor.catalog.Current().PropertyGraph(name); ok {
@@ -78,8 +74,7 @@ func (s *postgresSession) liveGraphDDL(t *sqlast.Statement) bool {
 		return t.CreatePropertyGraph.Temporary
 	}
 	if t.Kind == sqlast.KindDropPropertyGraph && s.liveGraphs != nil && t.DropPropertyGraph != nil {
-		_, ok := s.liveGraphs.names[t.DropPropertyGraph.Name]
-		return ok
+		return s.liveGraphs.hasName(t.DropPropertyGraph.Name)
 	}
 	return false
 }
@@ -121,17 +116,14 @@ func (p *liveGraphStatement) Exec(ctx context.Context, args []any) (driver.Resul
 	}
 	g := s.liveGraphs
 	if drop := p.tree.DropPropertyGraph; drop != nil {
-		if g != nil {
-			if _, ok := g.names[drop.Name]; ok {
-				delete(g.names, drop.Name)
-				g.answer.ready = false
-				g.plan = liveGraphPlan{}
-				if len(g.names) == 0 {
-					s.liveGraphs.close()
-					s.liveGraphs = nil
-				}
-				return r, nil
+		if g != nil && g.deleteName(drop.Name) {
+			g.answer.ready = false
+			g.plan = liveGraphPlan{}
+			if len(g.names) == 0 {
+				s.liveGraphs.close()
+				s.liveGraphs = nil
 			}
+			return r, nil
 		}
 		if drop.IfExists {
 			return r, nil
@@ -144,11 +136,9 @@ func (p *liveGraphStatement) Exec(ctx context.Context, args []any) (driver.Resul
 	}
 	create := p.tree.CreatePropertyGraph
 	if g == nil {
-		g = &liveGraphCatalog{s: s, data: transport.Executor, names: make(map[string]driver.SessionGraphDefinition)}
-	} else if g.names == nil {
-		g.names = make(map[string]driver.SessionGraphDefinition)
+		g = &liveGraphCatalog{s: s, data: transport.Executor}
 	}
-	if _, exists := g.names[create.Name]; exists {
+	if g.hasName(create.Name) {
 		if create.IfNotExists {
 			return r, nil
 		}
@@ -167,7 +157,7 @@ func (p *liveGraphStatement) Exec(ctx context.Context, args []any) (driver.Resul
 	}
 	g.answer.ready = false
 	g.plan = plan
-	g.names[d.Name] = d
+	g.putName(d)
 	s.liveGraphs = g
 	return r, nil
 }

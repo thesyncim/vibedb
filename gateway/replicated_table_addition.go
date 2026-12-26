@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
@@ -186,7 +187,8 @@ func BuildReplicatedTableAdditionBatch(current *Snapshot, additions []*Snapshot)
 	nextIndexes := current.indexDescriptors()
 
 	seenDist := make(map[distribution.DistributionName]struct{}, len(additions))
-	seenRel := make(map[string]struct{}, len(additions))
+	var seenRel bytemap.Set
+	seenRel.Reserve(len(additions))
 	addedAny := false
 
 	for _, addition := range additions {
@@ -219,10 +221,9 @@ func BuildReplicatedTableAdditionBatch(current *Snapshot, additions []*Snapshot)
 			if _, exists := current.Placement(added.Table); exists {
 				return nil, &CatalogError{Reason: "table addition relation name already exists"}
 			}
-			if _, dup := seenRel[added.Table]; dup {
+			if !seenRel.AddString(added.Table) {
 				return nil, &CatalogError{Reason: "table addition batch repeats relation name"}
 			}
-			seenRel[added.Table] = struct{}{}
 		}
 		for id, address := range addition.endpoints {
 			if previous, ok := endpoints[id]; ok && previous != address {
@@ -273,13 +274,22 @@ func replicatedProvisionBase(addition *Snapshot, profiles []ReplicatedTableProfi
 func validateReplicatedProvisionRelations(addition *Snapshot, base ReplicatedTableProfile,
 	profiles []ReplicatedTableProfile, indexes []IndexDescriptor,
 ) error {
-	owners := make(map[string]int, len(indexes))
+	var ownerIdx bytemap.Table[uint32]
+	ownerIdx.Reserve(len(indexes))
+	ownerCounts := make([]int, 0, len(indexes))
+	unmatched := 0
 	for _, index := range indexes {
 		if index.Table != base.Table {
 			return &CatalogError{Reason: "table addition index names another table"}
 		}
 		if index.Flags&IndexGlobal != 0 {
-			owners[index.Relation]++
+			if idx, ok := ownerIdx.GetString(index.Relation); ok {
+				ownerCounts[idx]++
+			} else {
+				ownerIdx.PutString(index.Relation, uint32(len(ownerCounts)))
+				ownerCounts = append(ownerCounts, 1)
+				unmatched++
+			}
 		}
 	}
 	distributionName := addition.config.Distributions[0].Name
@@ -288,12 +298,19 @@ func validateReplicatedProvisionRelations(addition *Snapshot, base ReplicatedTab
 		if !placed || placement.Distribution != distributionName {
 			return &CatalogError{Reason: "table addition relation is outside its distribution"}
 		}
-		if candidate.Relation != 1 && owners[candidate.Table] != 1 {
-			return &CatalogError{Reason: "table addition relation is not one global index of its base table"}
+		if candidate.Relation != 1 {
+			idx, ok := ownerIdx.GetString(candidate.Table)
+			if !ok || ownerCounts[idx] != 1 {
+				return &CatalogError{Reason: "table addition relation is not one global index of its base table"}
+			}
+			ownerCounts[idx] = 0
+			unmatched--
+		} else if idx, ok := ownerIdx.GetString(candidate.Table); ok && ownerCounts[idx] > 0 {
+			ownerCounts[idx] = 0
+			unmatched--
 		}
-		delete(owners, candidate.Table)
 	}
-	if len(owners) != 0 {
+	if unmatched != 0 {
 		return &CatalogError{Reason: "table addition global index relation is not provisioned"}
 	}
 	return nil

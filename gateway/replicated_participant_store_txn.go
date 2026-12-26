@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -1152,19 +1153,18 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 		}
 		var rangeChecks []byte
 		if spans != nil && spans.Len() != 0 {
-			var writes map[string]struct{}
+			var writes bytemap.Set
 			if len(intents) > 8 {
-				writes = make(map[string]struct{}, len(intents))
+				writes.Reserve(len(intents))
 				for i := range intents {
-					writes[string(intents[i].Key)] = struct{}{}
+					writes.Add(intents[i].Key)
 				}
 			}
 			var onePhase rangeCheckOnePhase
 			checkErr := s.streamRangeChecks(snap, txnReads, spans, id,
 				func(key []byte, _ observedKeySnapshot) bool {
-					if writes != nil {
-						_, ok := writes[string(key)]
-						return ok
+					if writes.Len() != 0 {
+						return writes.Has(key)
 					}
 					for i := range intents {
 						if bytes.Equal(intents[i].Key, key) {

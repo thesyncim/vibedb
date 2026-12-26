@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -583,9 +584,11 @@ func buildReplicatedBackfillGroups(
 ) ([]replicatedBackfillGroup, error) {
 	groups := make([]replicatedBackfillGroup, 0, min(rows.Len(), 4))
 	byTarget := make(map[distribution.ShardID]int, cap(groups))
-	var seenUnique map[string][]byte
+	var seenUnique bytemap.Table[uint32]
+	var seenPKs [][]byte
 	if unique {
-		seenUnique = make(map[string][]byte, rows.Len())
+		seenUnique.Reserve(rows.Len())
+		seenPKs = make([][]byte, 0, rows.Len())
 	}
 	if rows.Len() != 0 && rows.Columns() != pkCount+1 {
 		return nil, ErrIndexBackfillTask
@@ -610,18 +613,20 @@ func buildReplicatedBackfillGroups(
 		if route.BaseTarget.Shard != baseShard {
 			continue
 		}
-		basePK := bytes.Clone(route.BasePrimaryKey)
-		entryKey := bytes.Clone(route.EntryKey)
-		locatorValue := bytes.Clone(route.LocatorValue)
 		if unique {
-			keyStr := string(entryKey)
-			if prevPK, dup := seenUnique[keyStr]; dup {
-				if !bytes.Equal(prevPK, basePK) {
+			if prevIdx, dup := seenUnique.Get(route.EntryKey); dup {
+				if !bytes.Equal(seenPKs[prevIdx], route.BasePrimaryKey) {
 					return nil, newUniqueIndexBackfillViolation(program.metadata)
 				}
 				continue
 			}
-			seenUnique[keyStr] = basePK
+		}
+		basePK := bytes.Clone(route.BasePrimaryKey)
+		entryKey := bytes.Clone(route.EntryKey)
+		locatorValue := bytes.Clone(route.LocatorValue)
+		if unique {
+			seenUnique.Put(entryKey, uint32(len(seenPKs)))
+			seenPKs = append(seenPKs, basePK)
 		}
 		gIdx, ok := byTarget[route.IndexTarget.Shard]
 		if !ok {
