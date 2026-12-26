@@ -1,7 +1,6 @@
 package rafttransport
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -14,7 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	pb "go.etcd.io/raft/v3/raftpb"
-	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 var (
@@ -468,10 +467,16 @@ func (registry *StaticRegistry) decodeInbound(
 	if header.flags == frameFlagQuiescence {
 		marker = openQuiescenceMarker(frame[FrameHeaderBytes:QuiescenceFrameHeaderBytes])
 		if err := validateQuiescenceMarker(marker, message); err != nil {
+			if heartbeat != nil {
+				heartbeat.put()
+			}
 			return Inbound{}, err
 		}
 	}
 	if view == nil {
+		if heartbeat != nil {
+			heartbeat.put()
+		}
 		return Inbound{}, fmt.Errorf("%w: missing committed membership", ErrUnauthorized)
 	}
 	measured := len(payload)
@@ -490,7 +495,11 @@ func (registry *StaticRegistry) decodeInbound(
 	authorityErr := validateAuthorizedMessage(view, message, false)
 	message.Entries = entries
 	if authorityErr != nil {
-		if message.GetType() == pb.MsgHeartbeatResp && retiredOutboundSource(view, message) {
+		retiredResp := message.GetType() == pb.MsgHeartbeatResp && retiredOutboundSource(view, message)
+		if heartbeat != nil {
+			heartbeat.put()
+		}
+		if retiredResp {
 			// A just-removed member that has not yet applied its removal
 			// may still answer or probe with a heartbeat response. It is
 			// dropped, not treated as a stream fault.
@@ -905,33 +914,130 @@ func authorizedCommittedConfReplay(
 func openSingleConfChange(
 	entry *pb.Entry,
 ) (pb.ConfChangeType, uint64, [raftmember.MembershipTransitionDigestBytes]byte, error) {
-	var digest [raftmember.MembershipTransitionDigestBytes]byte
+	var zero [raftmember.MembershipTransitionDigestBytes]byte
 	if entry == nil {
-		return 0, 0, digest, ErrInvalidFrame
+		return 0, 0, zero, ErrInvalidFrame
 	}
-	if entry.GetType() == pb.EntryConfChange {
-		var change pb.ConfChange
-		if err := proto.Unmarshal(entry.GetData(), &change); err != nil ||
-			len(change.GetContext()) != raftmember.MembershipTransitionDigestBytes {
-			return 0, 0, digest, ErrInvalidFrame
+	data := entry.GetData()
+	var (
+		changeType pb.ConfChangeType
+		member     uint64
+		lastField  protowire.Number
+		context    []byte
+	)
+	switch entry.GetType() {
+	case pb.EntryConfChange:
+		for len(data) != 0 {
+			num, wt, tagLen, err := consumeCanonicalTag(data)
+			if err != nil || tagLen != 1 || num < 1 || num > 4 || num <= lastField {
+				return 0, 0, zero, ErrInvalidFrame
+			}
+			lastField = num
+			data = data[tagLen:]
+			switch num {
+			case 1, 2, 3:
+				if wt != protowire.VarintType {
+					return 0, 0, zero, ErrInvalidFrame
+				}
+				v, n, err := consumeCanonicalVarint(data)
+				if err != nil {
+					return 0, 0, zero, ErrInvalidFrame
+				}
+				if num == 2 {
+					if uint64(int64(int32(v))) != v {
+						return 0, 0, zero, ErrInvalidFrame
+					}
+					changeType = pb.ConfChangeType(int32(v))
+				} else if num == 3 {
+					member = v
+				}
+				data = data[n:]
+			case 4:
+				if wt != protowire.BytesType {
+					return 0, 0, zero, ErrInvalidFrame
+				}
+				b, n, err := consumeCanonicalBytes(data)
+				if err != nil || len(b) != raftmember.MembershipTransitionDigestBytes {
+					return 0, 0, zero, ErrInvalidFrame
+				}
+				context = b
+				data = data[n:]
+			}
 		}
-		canonical, err := proto.MarshalOptions{Deterministic: true}.Marshal(&change)
-		if err != nil || !bytes.Equal(canonical, entry.GetData()) {
-			return 0, 0, digest, ErrInvalidFrame
+		if context == nil {
+			return 0, 0, zero, ErrInvalidFrame
 		}
-		copy(digest[:], change.GetContext())
-		return change.GetType(), change.GetNodeId(), digest, nil
+		copy(zero[:], context)
+		return changeType, member, zero, nil
+	case pb.EntryConfChangeV2:
+		var hasChange bool
+		for len(data) != 0 {
+			num, wt, tagLen, err := consumeCanonicalTag(data)
+			if err != nil || tagLen != 1 || num < 1 || num > 3 || num <= lastField {
+				return 0, 0, zero, ErrInvalidFrame
+			}
+			lastField = num
+			data = data[tagLen:]
+			switch num {
+			case 1:
+				if wt != protowire.VarintType {
+					return 0, 0, zero, ErrInvalidFrame
+				}
+				v, n, err := consumeCanonicalVarint(data)
+				if err != nil || v != uint64(pb.ConfChangeTransition_ConfChangeTransitionAuto) {
+					return 0, 0, zero, ErrInvalidFrame
+				}
+				data = data[n:]
+			case 2:
+				if wt != protowire.BytesType {
+					return 0, 0, zero, ErrInvalidFrame
+				}
+				b, n, err := consumeCanonicalBytes(data)
+				if err != nil {
+					return 0, 0, zero, ErrInvalidFrame
+				}
+				var singleLast protowire.Number
+				for len(b) != 0 {
+					snum, swt, stagLen, serr := consumeCanonicalTag(b)
+					if serr != nil || stagLen != 1 || snum < 1 || snum > 2 || snum <= singleLast || swt != protowire.VarintType {
+						return 0, 0, zero, ErrInvalidFrame
+					}
+					singleLast = snum
+					b = b[stagLen:]
+					sv, sn, serr := consumeCanonicalVarint(b)
+					if serr != nil {
+						return 0, 0, zero, ErrInvalidFrame
+					}
+					if snum == 1 {
+						if uint64(int64(int32(sv))) != sv {
+							return 0, 0, zero, ErrInvalidFrame
+						}
+						changeType = pb.ConfChangeType(int32(sv))
+					} else {
+						member = sv
+					}
+					b = b[sn:]
+				}
+				hasChange = true
+				data = data[n:]
+			case 3:
+				if wt != protowire.BytesType {
+					return 0, 0, zero, ErrInvalidFrame
+				}
+				b, n, err := consumeCanonicalBytes(data)
+				if err != nil || len(b) != raftmember.MembershipTransitionDigestBytes {
+					return 0, 0, zero, ErrInvalidFrame
+				}
+				context = b
+				data = data[n:]
+			}
+		}
+		if !hasChange || context == nil {
+			return 0, 0, zero, ErrInvalidFrame
+		}
+		copy(zero[:], context)
+		return changeType, member, zero, nil
+	default:
+		return 0, 0, zero, ErrInvalidFrame
 	}
-	var change pb.ConfChangeV2
-	if err := proto.Unmarshal(entry.GetData(), &change); err != nil ||
-		len(change.GetContext()) != raftmember.MembershipTransitionDigestBytes ||
-		len(change.GetChanges()) != 1 || change.GetTransition() != pb.ConfChangeTransition_ConfChangeTransitionAuto {
-		return 0, 0, digest, ErrInvalidFrame
-	}
-	canonical, err := proto.MarshalOptions{Deterministic: true}.Marshal(&change)
-	if err != nil || !bytes.Equal(canonical, entry.GetData()) {
-		return 0, 0, digest, ErrInvalidFrame
-	}
-	copy(digest[:], change.GetContext())
-	return change.GetChanges()[0].GetType(), change.GetChanges()[0].GetNodeId(), digest, nil
 }

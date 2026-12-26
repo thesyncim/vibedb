@@ -1156,6 +1156,7 @@ func (j *Journal) writeEntryLocked(kind journalEntryKind, state byte, revision u
 		return ErrTooLarge
 	}
 	j.directBuf = appendJournalEntry(j.directBuf[:0], kind, state, revision, id, payload)
+	written := int64(len(j.directBuf))
 	j.ensurePreallocLocked(j.file, len(j.directBuf))
 	err := writeAndSyncJournalBuf(j.file, j.directBuf, j.syncHook)
 	if cap(j.directBuf) > maxRetainedJournalBufBytes {
@@ -1165,7 +1166,7 @@ func (j *Journal) writeEntryLocked(kind journalEntryKind, state byte, revision u
 		j.sticky = errors.Join(ErrOutcomeUnknown, err)
 		return j.sticky
 	}
-	j.fileOffset += int64(len(j.directBuf))
+	j.fileOffset += written
 	j.retainedBytes += entryBytes
 	return nil
 }
