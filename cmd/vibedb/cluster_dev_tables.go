@@ -14,6 +14,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -206,15 +207,15 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 	for i, member := range cluster.DataMembers {
 		groups[i] = []string{member.ServeManifest}
 	}
-	seen := make(map[string]bool, len(inventory.Tables))
+	var seen bytemap.Set
+	seen.Reserve(len(inventory.Tables))
 	for tableIndex, table := range inventory.Tables {
 		name, primaries, err := parseDevTableDDL(table.CreateTable)
 		if err != nil || len(table.Indexes) != 0 || len(table.GlobalIndexes) != 0 ||
-			!validDevProvisionBundleFormat(table.ProvisionBundleFormat) || name != table.Table || !slices.Equal(primaries, table.PrimaryKeys) || seen[name] ||
+			!validDevProvisionBundleFormat(table.ProvisionBundleFormat) || name != table.Table || !slices.Equal(primaries, table.PrimaryKeys) || !seen.AddString(name) ||
 			table.Distribution != "" && table.Distribution != "table-"+table.Table+"-"+table.GroupID[:min(12, len(table.GroupID))] {
 			return errors.Join(errDevCluster, err)
 		}
-		seen[name] = true
 		path := filepath.Join(root, table.artifactStem()+"-catalog.vibejson")
 		bundlePath := filepath.Join(root, table.artifactStem()+devTableProvisionBundleSuffix)
 		raw, fragmentErr := readDevFile(path, 4<<20)
@@ -585,7 +586,7 @@ func composeDevGroupManifest(paths []string) ([]byte, error) {
 	if len(paths) < 2 || len(paths) > 64 {
 		return nil, errDevCluster
 	}
-	var process map[string]json.RawMessage
+	var process devManifestFieldMap
 	bundles := make([]json.RawMessage, 0, len(paths))
 	for i, path := range paths {
 		raw, err := readDevFile(path, 4<<20)
@@ -596,33 +597,34 @@ func composeDevGroupManifest(paths []string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		split, err := devManifestFields(source["split_control"], nil)
+		split, err := devManifestFields(source.value("split_control"), nil)
 		if err != nil {
 			return nil, err
 		}
-		bundleRaw, err := devGroupBundle(source, split)
+		bundleRaw, err := devGroupBundle(&source, &split)
 		if err != nil {
 			return nil, err
 		}
 		bundles = append(bundles, bundleRaw)
 		if i == 0 {
-			registry, err := devManifestFields(split["child_registry"], nil)
+			registry, err := devManifestFields(split.value("child_registry"), nil)
 			if err != nil {
 				return nil, err
 			}
-			split["max_operations"] = registry["max_operations"]
-			delete(split, "child_registry")
-			source["split_control"], err = orderedDevManifestObject(split, []string{"journal_path", "max_records", "max_file_bytes", "grants", "max_operations"})
+			split.set("max_operations", registry.value("max_operations"))
+			split.delete("child_registry")
+			encodedSplit, err := orderedDevManifestObject(split, []string{"journal_path", "max_records", "max_file_bytes", "grants", "max_operations"})
 			if err != nil {
 				return nil, err
 			}
+			source.set("split_control", encodedSplit)
 			process = source
 		} else {
-			if len(source["node_log"]) != 0 && !bytes.Equal(process["node_log"], source["node_log"]) {
+			if len(source.value("node_log")) != 0 && !bytes.Equal(process.value("node_log"), source.value("node_log")) {
 				return nil, fmt.Errorf("%w: group changes shared node log", errDevCluster)
 			}
-			for _, key := range []string{"listeners", "tls", "authorization_policy", "read_authority"} {
-				if !bytes.Equal(process[key], source[key]) {
+			for _, key := range [...]string{"listeners", "tls", "authorization_policy", "read_authority"} {
+				if !bytes.Equal(process.value(key), source.value(key)) {
 					return nil, fmt.Errorf("%w: group changes shared %s", errDevCluster, key)
 				}
 			}
@@ -632,36 +634,45 @@ func composeDevGroupManifest(paths []string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	process["groups"] = raw
-	order := devNodeRuntimeManifestOrder(process)
+	process.set("groups", raw)
+	var orderBuf [16]string
+	order := appendDevNodeRuntimeManifestOrder(orderBuf[:0], process)
 	return orderedDevManifestObject(process, order)
 }
 
-func orderedDevManifestObject(fields map[string]json.RawMessage, order []string) ([]byte, error) {
-	if len(fields) != len(order) {
+func orderedDevManifestObject(fields devManifestFieldMap, order []string) ([]byte, error) {
+	return appendOrderedDevManifestObject(nil, fields, order)
+}
+
+func appendOrderedDevManifestObject(dst []byte, fields devManifestFieldMap, order []string) ([]byte, error) {
+	if fields.len() != len(order) {
 		return nil, errDevCluster
 	}
 	size := 2 + max(0, len(order)-1)
 	for _, key := range order {
-		value, ok := fields[key]
+		value, ok := fields.get(key)
 		if !ok || len(value) == 0 {
 			return nil, errDevCluster
 		}
 		size += len(key) + 3 + len(value)
 	}
-	result := make([]byte, 1, size)
-	result[0] = '{'
-	for i, key := range order {
-		value := fields[key]
-		if i > 0 {
-			result = append(result, ',')
-		}
-		result = append(result, '"')
-		result = append(result, key...)
-		result = append(result, '"', ':')
-		result = append(result, value...)
+	if cap(dst)-len(dst) < size {
+		next := make([]byte, len(dst), len(dst)+size)
+		copy(next, dst)
+		dst = next
 	}
-	return append(result, '}'), nil
+	dst = append(dst, '{')
+	for i, key := range order {
+		value := fields.value(key)
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, '"')
+		dst = append(dst, key...)
+		dst = append(dst, '"', ':')
+		dst = append(dst, value...)
+	}
+	return append(dst, '}'), nil
 }
 
 func writeDevFileOnce(path string, raw []byte) error {

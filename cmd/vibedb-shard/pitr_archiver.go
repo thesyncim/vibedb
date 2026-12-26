@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/pitr"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -337,7 +338,7 @@ type pitrShardArchiver struct {
 	mu        sync.Mutex
 	static    []pitrGroupSource
 	sources   []*pitrSourceState
-	cursors   map[string]uint64
+	cursors   pitrCursorTable
 	nextSegID uint64
 	nextLSN   uint64
 	prevSHA   [32]byte
@@ -350,29 +351,90 @@ type pitrShardArchiver struct {
 	started  bool
 }
 
-func loadPITRWALCursors(ctx context.Context, store pitr.ObjectStore) (map[string]uint64, error) {
-	cursors := make(map[string]uint64)
+type pitrCursorTable struct {
+	index  bytemap.Table[uint32]
+	values []uint64
+}
+
+func (c *pitrCursorTable) getString(key string) uint64 {
+	idx, ok := c.index.GetString(key)
+	if !ok {
+		return 0
+	}
+	return c.values[idx]
+}
+
+func (c *pitrCursorTable) setString(key string, val uint64) {
+	if idx, ok := c.index.GetString(key); ok {
+		c.values[idx] = val
+		return
+	}
+	c.index.PutString(key, uint32(len(c.values)))
+	c.values = append(c.values, val)
+}
+
+func (c *pitrCursorTable) advanceString(key string, next uint64) bool {
+	if idx, ok := c.index.GetString(key); ok {
+		if next > c.values[idx] {
+			c.values[idx] = next
+			return true
+		}
+		return false
+	}
+	if next == 0 {
+		return false
+	}
+	c.index.PutString(key, uint32(len(c.values)))
+	c.values = append(c.values, next)
+	return true
+}
+
+func (c *pitrCursorTable) len() int {
+	return c.index.Len()
+}
+
+func (c *pitrCursorTable) reserve(n int) {
+	c.index.Reserve(n)
+	if cap(c.values) < n {
+		vals := make([]uint64, len(c.values), n)
+		copy(vals, c.values)
+		c.values = vals
+	}
+}
+
+func (c *pitrCursorTable) toMap() map[string]uint64 {
+	out := make(map[string]uint64, c.index.Len())
+	c.index.Iterate(func(key []byte, idx uint32) bool {
+		out[string(key)] = c.values[idx]
+		return true
+	})
+	return out
+}
+
+func loadPITRWALCursors(ctx context.Context, store pitr.ObjectStore) (pitrCursorTable, error) {
+	var cursors pitrCursorTable
 	var through uint64
 	raw, err := store.Get(ctx, pitrWALCursorObjectKey)
 	switch {
 	case err == nil:
 		var doc pitrWALCursorDoc
 		if err := vibejson.Unmarshal(raw, &doc); err != nil || doc.Version != pitrCursorDocVersion || doc.NextIndex == nil {
-			return nil, fmt.Errorf("%w: undecodable archive cursor %q", pitr.ErrCorrupted, pitrWALCursorObjectKey)
+			return pitrCursorTable{}, fmt.Errorf("%w: undecodable archive cursor %q", pitr.ErrCorrupted, pitrWALCursorObjectKey)
 		}
+		cursors.reserve(len(doc.NextIndex))
 		for k, v := range doc.NextIndex {
-			cursors[k] = v
+			cursors.setString(k, v)
 		}
 		through = doc.ArchivedThroughLSN
 	case !errors.Is(err, pitr.ErrNotFound):
-		return nil, fmt.Errorf("pitr: read wal cursor state: %w", err)
+		return pitrCursorTable{}, fmt.Errorf("pitr: read wal cursor state: %w", err)
 	}
 
 	// One flush writes several segments before the cursor document; a crash
 	// between them leaves archived segments the document does not cover.
 	walObjs, err := store.List(ctx, pitrWALSegmentListPrefix)
 	if err != nil {
-		return nil, fmt.Errorf("pitr: list wal segments for cursor recovery: %w", err)
+		return pitrCursorTable{}, fmt.Errorf("pitr: list wal segments for cursor recovery: %w", err)
 	}
 	dec := pitr.NewSegmentDecoder()
 	for _, obj := range walObjs {
@@ -381,31 +443,31 @@ func loadPITRWALCursors(ctx context.Context, store pitr.ObjectStore) (map[string
 		}
 		segBytes, err := store.Get(ctx, obj.Key)
 		if err != nil {
-			return nil, fmt.Errorf("pitr: read wal segment %q for cursor recovery: %w", obj.Key, err)
+			return pitrCursorTable{}, fmt.Errorf("pitr: read wal segment %q for cursor recovery: %w", obj.Key, err)
 		}
 		if _, _, err := dec.Decode(segBytes, func(rec pitr.WALRecord) error {
 			if rec.LSN <= through {
 				return nil
 			}
-			advancePITRCursor(cursors, rec)
+			advancePITRCursor(&cursors, rec)
 			return nil
 		}); err != nil {
-			return nil, fmt.Errorf("pitr: decode wal segment %q for cursor recovery: %w", obj.Key, err)
+			return pitrCursorTable{}, fmt.Errorf("pitr: decode wal segment %q for cursor recovery: %w", obj.Key, err)
 		}
 	}
 	return cursors, nil
 }
 
 // advancePITRCursor moves the cursor past an archived entry or gap record.
-func advancePITRCursor(cursors map[string]uint64, rec pitr.WALRecord) {
+func advancePITRCursor(cursors *pitrCursorTable, rec pitr.WALRecord) {
 	switch rec.Kind {
 	case pitr.RecordPut:
-		if group, idx, ok := pitr.ParseEntryKey(rec.Key); ok && idx+1 > cursors[group] {
-			cursors[group] = idx + 1
+		if group, idx, ok := pitr.ParseEntryKey(rec.Key); ok {
+			cursors.advanceString(group, idx+1)
 		}
 	case pitr.RecordGap:
-		if group, _, to, err := pitr.DecodeGapRecord(rec); err == nil && to+1 > cursors[group] {
-			cursors[group] = to + 1
+		if group, _, to, err := pitr.DecodeGapRecord(rec); err == nil {
+			cursors.advanceString(group, to+1)
 		}
 	}
 }
@@ -538,29 +600,31 @@ func (a *pitrShardArchiver) reconcileLocked() error {
 		}
 		want = append(want, discovered...)
 	}
-	previous := make(map[string]*pitrSourceState, len(a.sources))
-	for _, s := range a.sources {
-		previous[s.Name] = s
+	var previous bytemap.Table[uint32]
+	previous.Reserve(len(a.sources))
+	for i, s := range a.sources {
+		previous.PutString(s.Name, uint32(i))
 	}
 	next := make([]*pitrSourceState, 0, len(want))
-	seen := make(map[string]struct{}, len(want))
+	var seen bytemap.Set
+	seen.Reserve(len(want))
 	changed := len(want) != len(a.sources)
 	for _, g := range want {
 		if g.Log == nil {
 			continue
 		}
-		if _, dup := seen[g.Name]; dup {
+		if !seen.AddString(g.Name) {
 			return fmt.Errorf("pitr: two archived groups share the name %q", g.Name)
 		}
-		seen[g.Name] = struct{}{}
-		if old := previous[g.Name]; old != nil && old.LogKey == g.LogKey {
+		if prevIdx, ok := previous.GetString(g.Name); ok && a.sources[prevIdx].LogKey == g.LogKey {
+			old := a.sources[prevIdx]
 			old.pitrGroupSource = g
 			next = append(next, old)
 			continue
 		}
 		changed = true
 		s := &pitrSourceState{pitrGroupSource: g, hold: &pitrGroupHold{}}
-		s.hold.next.Store(a.cursors[g.Name])
+		s.hold.next.Store(a.cursors.getString(g.Name))
 		next = append(next, s)
 	}
 	a.sources = next
@@ -758,7 +822,7 @@ func (a *pitrShardArchiver) updateLagLocked() {
 		if err != nil {
 			continue
 		}
-		if next := a.cursors[s.Name]; commit+1 > next && next != 0 {
+		if next := a.cursors.getString(s.Name); commit+1 > next && next != 0 {
 			lag += commit + 1 - next
 		} else if next == 0 && commit > 0 {
 			first, err := s.Log.FirstIndex()
@@ -823,8 +887,7 @@ func (a *pitrShardArchiver) flushRoundLocked(ctx context.Context) (int, error) {
 		a.nextLSN = lsn
 		a.prevSHA = segSHA
 		for _, p := range chunk {
-			if p.next > a.cursors[p.source.Name] {
-				a.cursors[p.source.Name] = p.next
+			if a.cursors.advanceString(p.source.Name, p.next) {
 				p.source.hold.next.Store(p.next)
 			}
 			if p.rec.Kind == pitr.RecordGap {
@@ -856,7 +919,7 @@ func (a *pitrShardArchiver) readSourceLocked(src *pitrSourceState, batch []pendi
 			return batch, fmt.Errorf("pitr: read first index for %q: %w", src.Name, err)
 		}
 		first = max(first, 1)
-		next := a.cursors[src.Name]
+		next := a.cursors.getString(src.Name)
 		switch {
 		case next == 0:
 			// First sight of the group: its archive range starts here.
@@ -910,12 +973,9 @@ func (a *pitrShardArchiver) readEntriesLocked(src *pitrSourceState, batch []pend
 func (a *pitrShardArchiver) persistCursorsLocked(ctx context.Context) error {
 	doc := pitrWALCursorDoc{
 		Version:            pitrCursorDocVersion,
-		NextIndex:          make(map[string]uint64, len(a.cursors)),
+		NextIndex:          a.cursors.toMap(),
 		ArchivedThroughLSN: a.nextLSN - 1,
 		UpdatedAt:          a.now().UnixNano(),
-	}
-	for k, v := range a.cursors {
-		doc.NextIndex[k] = v
 	}
 	raw, err := vibejson.Marshal(&doc)
 	if err != nil {

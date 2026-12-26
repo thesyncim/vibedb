@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -280,7 +281,8 @@ func loadRF3CanonicalSourceRoster(path string) (*rf3CanonicalSourceRoster, error
 		return nil, errors.Join(errRF3CanonicalSourceRoster, err)
 	}
 	seenNodes := make(map[rafttransport.NodeID]struct{}, len(roster.Seeds))
-	seenAddresses := make(map[string]struct{}, len(roster.Seeds))
+	var seenAddresses bytemap.Set
+	seenAddresses.Reserve(len(roster.Seeds))
 	for index, seed := range roster.Seeds {
 		if !seed.Valid() || index > 0 && bytes.Compare(roster.Seeds[index-1].NodeID[:], seed.NodeID[:]) >= 0 {
 			return nil, errRF3CanonicalSourceRoster
@@ -288,10 +290,10 @@ func loadRF3CanonicalSourceRoster(path string) (*rf3CanonicalSourceRoster, error
 		if _, found := seenNodes[seed.NodeID]; found {
 			return nil, errRF3CanonicalSourceRoster
 		}
-		if _, found := seenAddresses[seed.ControlAddress]; found {
+		if !seenAddresses.AddString(seed.ControlAddress) {
 			return nil, errRF3CanonicalSourceRoster
 		}
-		seenNodes[seed.NodeID], seenAddresses[seed.ControlAddress] = struct{}{}, struct{}{}
+		seenNodes[seed.NodeID] = struct{}{}
 	}
 	return &roster, nil
 }
@@ -392,7 +394,8 @@ func rf3FrontendDrainPreparedAckSeedEndpoints(
 		return nil, nil
 	}
 	endpoints := make([]servicetls.Endpoint, 0, len(seeds))
-	seenAddresses := make(map[string]struct{}, len(seeds))
+	var seenAddresses bytemap.Set
+	seenAddresses.Reserve(len(seeds))
 	for _, seed := range seeds {
 		if !seed.Valid() {
 			return nil, errRF3FrontendDrainPreparedAckReaderUnavailable
@@ -400,11 +403,10 @@ func rf3FrontendDrainPreparedAckSeedEndpoints(
 		if _, found := destination[seed.NodeID]; found {
 			return nil, errRF3FrontendDrainPreparedAckReaderUnavailable
 		}
-		if _, found := seenAddresses[seed.ControlAddress]; found {
+		if !seenAddresses.AddString(seed.ControlAddress) {
 			return nil, errRF3FrontendDrainPreparedAckReaderUnavailable
 		}
 		destination[seed.NodeID] = seed
-		seenAddresses[seed.ControlAddress] = struct{}{}
 		endpoints = append(endpoints, servicetls.Endpoint{Address: seed.ControlAddress, Node: seed.NodeID})
 	}
 	return endpoints, nil

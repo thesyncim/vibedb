@@ -51,21 +51,20 @@ func TestDevPhysicalPlacementIsDeterministicAndCoversSixNodes(t *testing.T) {
 }
 
 func TestDevNodeRuntimeManifestOrderRoundTripsAllBootstrapFields(t *testing.T) {
-	fields := map[string]json.RawMessage{
-		"node_log":                json.RawMessage(`{}`),
-		"node_incarnation":        json.RawMessage(`1`),
-		"listeners":               json.RawMessage(`{}`),
-		"tls":                     json.RawMessage(`{}`),
-		"authorization_policy":    json.RawMessage(`"policy"`),
-		"bootstrap_gateway_seeds": json.RawMessage(`[]`),
-		"canonical_source_seeds":  json.RawMessage(`[]`),
-		"replica_control":         json.RawMessage(`{}`),
-		"split_control":           json.RawMessage(`{}`),
-		"catalog_genesis":         json.RawMessage(`{}`),
-		"read_authority":          json.RawMessage(`{}`),
-		"gateway":                 json.RawMessage(`{}`),
-		"groups":                  json.RawMessage(`[]`),
-	}
+	var fields devManifestFieldMap
+	fields.set("node_log", json.RawMessage(`{}`))
+	fields.set("node_incarnation", json.RawMessage(`1`))
+	fields.set("listeners", json.RawMessage(`{}`))
+	fields.set("tls", json.RawMessage(`{}`))
+	fields.set("authorization_policy", json.RawMessage(`"policy"`))
+	fields.set("bootstrap_gateway_seeds", json.RawMessage(`[]`))
+	fields.set("canonical_source_seeds", json.RawMessage(`[]`))
+	fields.set("replica_control", json.RawMessage(`{}`))
+	fields.set("split_control", json.RawMessage(`{}`))
+	fields.set("catalog_genesis", json.RawMessage(`{}`))
+	fields.set("read_authority", json.RawMessage(`{}`))
+	fields.set("gateway", json.RawMessage(`{}`))
+	fields.set("groups", json.RawMessage(`[]`))
 	raw, err := orderedDevManifestObject(fields, devNodeRuntimeManifestOrder(fields))
 	if err != nil {
 		t.Fatal(err)
@@ -75,22 +74,22 @@ func TestDevNodeRuntimeManifestOrderRoundTripsAllBootstrapFields(t *testing.T) {
 		t.Fatalf("canonical runtime order=%s, want %s", raw, want)
 	}
 	var decoded map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &decoded); err != nil || len(decoded) != len(fields) {
+	if err := json.Unmarshal(raw, &decoded); err != nil || len(decoded) != fields.len() {
 		t.Fatalf("runtime manifest roundtrip fields=%d err=%v", len(decoded), err)
 	}
-	for key, value := range fields {
-		if !bytes.Equal(decoded[key], value) {
-			t.Fatalf("runtime field %q changed: %s != %s", key, decoded[key], value)
+	fields.iterate(func(key []byte, value json.RawMessage) bool {
+		if !bytes.Equal(decoded[string(key)], value) {
+			t.Fatalf("runtime field %q changed: %s != %s", key, decoded[string(key)], value)
 		}
-	}
-	processFields := map[string]json.RawMessage{
-		"listeners":            json.RawMessage(`{}`),
-		"tls":                  json.RawMessage(`{}`),
-		"authorization_policy": json.RawMessage(`"policy"`),
-		"replica_control":      json.RawMessage(`{}`),
-		"split_control":        json.RawMessage(`{}`),
-		"groups":               json.RawMessage(`[]`),
-	}
+		return true
+	})
+	var processFields devManifestFieldMap
+	processFields.set("listeners", json.RawMessage(`{}`))
+	processFields.set("tls", json.RawMessage(`{}`))
+	processFields.set("authorization_policy", json.RawMessage(`"policy"`))
+	processFields.set("replica_control", json.RawMessage(`{}`))
+	processFields.set("split_control", json.RawMessage(`{}`))
+	processFields.set("groups", json.RawMessage(`[]`))
 	processRaw, err := orderedDevManifestObject(processFields, devNodeRuntimeManifestOrder(processFields))
 	if err != nil || string(processRaw) != `{"listeners":{},"tls":{},"authorization_policy":"policy","replica_control":{},"split_control":{},"groups":[]}` {
 		t.Fatalf("group process order=%s err=%v", processRaw, err)

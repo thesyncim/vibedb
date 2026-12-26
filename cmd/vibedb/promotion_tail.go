@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/promotionbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -14,19 +15,20 @@ import (
 )
 
 type promotionTail struct {
-	replicate  func(snapshot.Position) error
-	job        *dbimage.Job
-	mirror     string
-	hook       func(string) error
-	changes    snapshot.JournalChanges
-	inventory  devTableInventory
-	journals   map[string]uint32
-	tables     []tailTable
-	window     promotionbatch.Window
-	dirty      []*tailTable
-	current    *tailTable
-	voters     [3]tailVoter
-	afterFirst func() error // fault injection between durable member checkpoints
+	replicate     func(snapshot.Position) error
+	job           *dbimage.Job
+	mirror        string
+	hook          func(string) error
+	changes       snapshot.JournalChanges
+	inventory     devTableInventory
+	journals      bytemap.Table[uint32]
+	journalsReady bool
+	tables        []tailTable
+	window        promotionbatch.Window
+	dirty         []*tailTable
+	current       *tailTable
+	voters        [3]tailVoter
+	afterFirst    func() error // fault injection between durable member checkpoints
 }
 
 type tailTable struct {
@@ -90,7 +92,8 @@ func (t *promotionTail) indexTables() error {
 	if len(t.inventory.Tables) != len(t.job.Schemas) {
 		return errors.New("incomplete bootstrap inventory")
 	}
-	t.journals = make(map[string]uint32, len(t.inventory.Tables))
+	t.journals.Reset()
+	t.journals.Reserve(len(t.inventory.Tables))
 	t.tables = make([]tailTable, len(t.inventory.Tables))
 	for i := range t.inventory.Tables {
 		table := &t.inventory.Tables[i]
@@ -99,12 +102,13 @@ func (t *promotionTail) indexTables() error {
 			return errors.New("incomplete bootstrap group")
 		}
 		name := filepath.Base(image.Path) + ".rjournal"
-		if _, exists := t.journals[name]; exists {
+		if t.journals.HasString(name) {
 			return errors.New("duplicate promotion journal")
 		}
-		t.journals[name] = uint32(i)
+		t.journals.PutString(name, uint32(i))
 		t.tables[i].table = table
 	}
+	t.journalsReady = true
 	return nil
 }
 
@@ -113,7 +117,7 @@ func (t *promotionTail) advance(from, to snapshot.Position) error {
 		return storeio.ErrJournalGap
 	}
 	j := t.job
-	if t.replicate == nil && t.journals == nil {
+	if t.replicate == nil && !t.journalsReady {
 		raw, e := readDevFile(filepath.Join(j.Root, "tables.vibejson"), 4<<20)
 		if e != nil {
 			return e
@@ -185,7 +189,7 @@ func (t *promotionTail) advance(from, to snapshot.Position) error {
 }
 
 func (t *promotionTail) collect(file string, rows []storeio.RecoveryBatchEntry) error {
-	id, ok := t.journals[file]
+	id, ok := t.journals.GetString(file)
 	if !ok {
 		return fmt.Errorf("missing journal target %q", file)
 	}

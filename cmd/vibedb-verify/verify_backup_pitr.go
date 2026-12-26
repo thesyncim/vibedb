@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,7 +16,7 @@ import (
 
 // reorderFlagsFirst permits flags either before or after a single positional
 // target path (e.g. both "backup --json /repo" and "backup /repo --json").
-func reorderFlagsFirst(args []string, valueFlags map[string]bool) []string {
+func reorderFlagsFirst(args []string, valueFlags ...string) []string {
 	flags := make([]string, 0, len(args))
 	positional := make([]string, 0, 1)
 	for i := 0; i < len(args); i++ {
@@ -27,7 +28,7 @@ func reorderFlagsFirst(args []string, valueFlags map[string]bool) []string {
 		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			flags = append(flags, arg)
 			name := strings.TrimLeft(arg, "-")
-			if !strings.Contains(name, "=") && valueFlags[name] && i+1 < len(args) {
+			if !strings.Contains(name, "=") && slices.Contains(valueFlags, name) && i+1 < len(args) {
 				i++
 				flags = append(flags, args[i])
 			}
@@ -47,9 +48,7 @@ func runVerifyBackup(args []string) int {
 	failOrphans := fs.Bool("fail-on-orphans", false, "treat orphaned partial upload artifacts and unreferenced chunks as findings")
 	rateLimit := fs.Int64("rate-limit-bytes", 0, "optional bytes/sec bandwidth throttle for offline scrub I/O")
 
-	reordered := reorderFlagsFirst(args, map[string]bool{
-		"rate-limit-bytes": true,
-	})
+	reordered := reorderFlagsFirst(args, "rate-limit-bytes")
 	if err := fs.Parse(reordered); err != nil || fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
 		usage()
 		return 2
@@ -130,12 +129,7 @@ func runVerifyPITR(args []string) int {
 	s3Region := fs.String("s3-region", "", "optional S3 region override")
 	s3PathStyle := fs.Bool("s3-path-style", false, "force path-style S3 addressing")
 
-	reordered := reorderFlagsFirst(args, map[string]bool{
-		"max-hlc-gap":      true,
-		"rate-limit-bytes": true,
-		"s3-endpoint":      true,
-		"s3-region":        true,
-	})
+	reordered := reorderFlagsFirst(args, "max-hlc-gap", "rate-limit-bytes", "s3-endpoint", "s3-region")
 	if err := fs.Parse(reordered); err != nil || fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
 		usage()
 		return 2

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibejson"
 )
@@ -394,8 +395,10 @@ func parseRF3ManifestGatewayPeers(node vibejson.Node) ([]rf3ManifestGatewayPeer,
 	}
 	iter, _ := node.ArrayIter()
 	result := make([]rf3ManifestGatewayPeer, 0, count)
-	nodes := make(map[string]struct{}, count)
-	addresses := make(map[string]struct{}, count)
+	var nodes bytemap.Set
+	nodes.Reserve(count)
+	var addresses bytemap.Set
+	addresses.Reserve(count)
 	for range count {
 		value, present := iter.Next()
 		if !present {
@@ -425,13 +428,12 @@ func parseRF3ManifestGatewayPeers(node vibejson.Node) ([]rf3ManifestGatewayPeer,
 			return nil, err
 		}
 		nodeText := hex.EncodeToString(nodeID[:])
-		if _, duplicate := nodes[nodeText]; duplicate {
+		if !nodes.AddString(nodeText) {
 			return nil, errInvalidRF3Manifest
 		}
-		if _, duplicate := addresses[address]; duplicate {
+		if !addresses.AddString(address) {
 			return nil, errInvalidRF3Manifest
 		}
-		nodes[nodeText], addresses[address] = struct{}{}, struct{}{}
 		if _, _, extra := fields.Next(); extra {
 			return nil, errInvalidRF3Manifest
 		}

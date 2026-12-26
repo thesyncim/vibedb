@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
@@ -649,15 +650,21 @@ func parseRF3ManifestGroups(node vibejson.Node, nodeLog *rf3NodeLogManifest) ([]
 	}
 	iter, _ := node.ArrayIter()
 	groups := make([]rf3ManifestGroup, 0, count)
-	paths := make(map[string]struct{}, count*5)
+	var paths bytemap.Set
+	paths.Reserve(count * 5)
 	if nodeLog != nil {
-		paths[nodeLog.Path], paths[nodeLog.KeyMaterialPath] = struct{}{}, struct{}{}
+		paths.AddString(nodeLog.Path)
+		paths.AddString(nodeLog.KeyMaterialPath)
 	}
 	groupKeys := make(map[raftmember.GroupKey]struct{}, count)
 	nodes := make(map[rafttransport.NodeID]string, rf3ManifestMembers)
-	addresses := make(map[string]rafttransport.NodeID, rf3ManifestMembers)
+	var addrIdx bytemap.Table[uint32]
+	addrIdx.Reserve(rf3ManifestMembers)
+	addrNodes := make([]rafttransport.NodeID, 0, rf3ManifestMembers)
 	nativeAddresses := make(map[rafttransport.NodeID]string, rf3ManifestMembers)
-	nativeOwners := make(map[string]rafttransport.NodeID, rf3ManifestMembers)
+	var nativeOwnerIdx bytemap.Table[uint32]
+	nativeOwnerIdx.Reserve(rf3ManifestMembers)
+	nativeOwnerNodes := make([]rafttransport.NodeID, 0, rf3ManifestMembers)
 	for index := 0; index < count; index++ {
 		value, present := iter.Next()
 		if !present {
@@ -673,10 +680,9 @@ func parseRF3ManifestGroups(node vibejson.Node, nodeLog *rf3NodeLogManifest) ([]
 		groupKeys[group.Route.Group] = struct{}{}
 		sharedKey := nodeLog != nil && group.WAL.KeyID == nodeLog.KeyID && group.WAL.KeyMaterialPath == nodeLog.KeyMaterialPath
 		if !sharedKey {
-			if _, duplicate := paths[group.WAL.KeyMaterialPath]; duplicate {
+			if !paths.AddString(group.WAL.KeyMaterialPath) {
 				return nil, errInvalidRF3Manifest
 			}
-			paths[group.WAL.KeyMaterialPath] = struct{}{}
 		}
 		for _, path := range [...]string{
 			group.WAL.Path, group.SQL.Path,
@@ -685,28 +691,37 @@ func parseRF3ManifestGroups(node vibejson.Node, nodeLog *rf3NodeLogManifest) ([]
 			group.Route.MembershipGrantPath,
 			group.ChildRegistry.Root, group.ChildRegistry.StaticBootstrapPath,
 		} {
-			if _, duplicate := paths[path]; duplicate {
+			if !paths.AddString(path) {
 				return nil, errInvalidRF3Manifest
 			}
-			paths[path] = struct{}{}
 		}
 		for _, member := range group.Members {
 			if address, found := nodes[member.NodeID]; found && address != member.PeerAddress {
 				return nil, errInvalidRF3Manifest
 			}
-			if node, found := addresses[member.PeerAddress]; found && node != member.NodeID {
-				return nil, errInvalidRF3Manifest
+			if idx, found := addrIdx.GetString(member.PeerAddress); found {
+				if addrNodes[idx] != member.NodeID {
+					return nil, errInvalidRF3Manifest
+				}
+			} else {
+				addrIdx.PutString(member.PeerAddress, uint32(len(addrNodes)))
+				addrNodes = append(addrNodes, member.NodeID)
 			}
 			if member.NativeAddress != "" {
 				if address, found := nativeAddresses[member.NodeID]; found && address != member.NativeAddress {
 					return nil, errInvalidRF3Manifest
 				}
-				if node, found := nativeOwners[member.NativeAddress]; found && node != member.NodeID {
-					return nil, errInvalidRF3Manifest
+				if idx, found := nativeOwnerIdx.GetString(member.NativeAddress); found {
+					if nativeOwnerNodes[idx] != member.NodeID {
+						return nil, errInvalidRF3Manifest
+					}
+				} else {
+					nativeOwnerIdx.PutString(member.NativeAddress, uint32(len(nativeOwnerNodes)))
+					nativeOwnerNodes = append(nativeOwnerNodes, member.NodeID)
 				}
-				nativeAddresses[member.NodeID], nativeOwners[member.NativeAddress] = member.NativeAddress, member.NodeID
+				nativeAddresses[member.NodeID] = member.NativeAddress
 			}
-			nodes[member.NodeID], addresses[member.PeerAddress] = member.PeerAddress, member.NodeID
+			nodes[member.NodeID] = member.PeerAddress
 		}
 		groups = append(groups, group)
 	}

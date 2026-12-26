@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -68,13 +69,16 @@ func validateRF3GroupAppend(current, next rf3Manifest) error {
 		}
 	}
 	groups := make(map[raftmember.GroupKey]bool, len(all))
-	paths := make(map[string]bool, 2*len(all))
+	var paths bytemap.Set
+	paths.Reserve(2 * len(all))
 	for _, group := range all {
-		if groups[group.Route.Group] || paths[group.WAL.Path] || paths[group.SQL.Path] || group.WAL.Path == group.SQL.Path ||
+		if groups[group.Route.Group] || paths.HasString(group.WAL.Path) || paths.HasString(group.SQL.Path) || group.WAL.Path == group.SQL.Path ||
 			group.EnrolledTarget != nil {
 			return errInvalidRF3Manifest
 		}
-		groups[group.Route.Group], paths[group.WAL.Path], paths[group.SQL.Path] = true, true, true
+		groups[group.Route.Group] = true
+		paths.AddString(group.WAL.Path)
+		paths.AddString(group.SQL.Path)
 	}
 	return nil
 }
@@ -112,13 +116,16 @@ func validateRF3GroupTransition(current, next rf3Manifest) error {
 	}
 	added, retained := 0, 0
 	groups := make(map[raftmember.GroupKey]bool, len(all))
-	paths := make(map[string]bool, 2*len(all))
+	var paths bytemap.Set
+	paths.Reserve(2 * len(all))
 	for _, bundle := range all {
-		if groups[bundle.Route.Group] || paths[bundle.WAL.Path] || paths[bundle.SQL.Path] || bundle.WAL.Path == bundle.SQL.Path ||
+		if groups[bundle.Route.Group] || paths.HasString(bundle.WAL.Path) || paths.HasString(bundle.SQL.Path) || bundle.WAL.Path == bundle.SQL.Path ||
 			bundle.EnrolledTarget != nil {
 			return errInvalidRF3Manifest
 		}
-		groups[bundle.Route.Group], paths[bundle.WAL.Path], paths[bundle.SQL.Path] = true, true, true
+		groups[bundle.Route.Group] = true
+		paths.AddString(bundle.WAL.Path)
+		paths.AddString(bundle.SQL.Path)
 		if previous, found := oldByGroup[bundle.Route.Group]; found {
 			if !reflect.DeepEqual(previous, bundle) {
 				return fmt.Errorf("%w: reload replaces a retained group", errInvalidRF3Manifest)
@@ -161,7 +168,9 @@ func validateRF3GroupTransition(current, next rf3Manifest) error {
 // keeping it here protects in-memory callers of the append validators too.
 func validateRF3GroupRosterUnion(groups []rf3ManifestGroup) error {
 	nodes := make(map[rafttransport.NodeID]string, len(groups)*rf3ManifestMembers)
-	addresses := make(map[string]rafttransport.NodeID, len(groups)*rf3ManifestMembers)
+	var addrIdx bytemap.Table[uint32]
+	addrIdx.Reserve(len(groups) * rf3ManifestMembers)
+	addrNodes := make([]rafttransport.NodeID, 0, len(groups)*rf3ManifestMembers)
 	for _, group := range groups {
 		count := group.MemberCount
 		if count == 0 {
@@ -181,10 +190,15 @@ func validateRF3GroupRosterUnion(groups []rf3ManifestGroup) error {
 			if prior, found := nodes[member.NodeID]; found && prior != member.PeerAddress {
 				return errInvalidRF3Manifest
 			}
-			if prior, found := addresses[member.PeerAddress]; found && prior != member.NodeID {
-				return errInvalidRF3Manifest
+			if idx, found := addrIdx.GetString(member.PeerAddress); found {
+				if addrNodes[idx] != member.NodeID {
+					return errInvalidRF3Manifest
+				}
+			} else {
+				addrIdx.PutString(member.PeerAddress, uint32(len(addrNodes)))
+				addrNodes = append(addrNodes, member.NodeID)
 			}
-			nodes[member.NodeID], addresses[member.PeerAddress] = member.PeerAddress, member.NodeID
+			nodes[member.NodeID] = member.PeerAddress
 		}
 	}
 	return nil

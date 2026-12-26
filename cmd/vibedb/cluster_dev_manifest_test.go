@@ -34,3 +34,23 @@ func TestDevManifestFields(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkDevManifestFieldsAndOrder(b *testing.B) {
+	raw := []byte(`{"node_log":{},"node_incarnation":1,"listeners":{},"tls":{},"authorization_policy":"policy","bootstrap_gateway_seeds":[],"canonical_source_seeds":[],"replica_control":{},"split_control":{},"catalog_genesis":{},"read_authority":{},"gateway":{},"groups":[{}]}`)
+	var orderBuf [16]string
+	var dst []byte
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		var groups []json.RawMessage
+		fields, err := devManifestFields(raw, &groups)
+		if err != nil {
+			b.Fatal(err)
+		}
+		order := appendDevNodeRuntimeManifestOrder(orderBuf[:0], fields)
+		dst, err = appendOrderedDevManifestObject(dst[:0], fields, order)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
