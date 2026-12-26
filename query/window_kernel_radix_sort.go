@@ -417,9 +417,12 @@ func radixPassUint64(src, dst []int, inOrder bool, keys []uint64, orDiff uint64,
 				continue
 			}
 			shift := activeShifts[idx]
+			src = src[:n]
+			dst = dst[:n]
+			_ = counts[radix11Buckets-1]
 			for i := range n {
 				row := src[i]
-				d := int((keys[row] >> shift) & radix11Mask)
+				d := (keys[row] >> shift) & radix11Mask
 				pos := counts[d]
 				counts[d] = pos + 1
 				dst[pos] = row
