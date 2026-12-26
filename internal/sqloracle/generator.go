@@ -7,6 +7,8 @@ import (
 	"math/rand/v2"
 	"strconv"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // ColType identifies the SQL column type generated for oracle tables.
@@ -202,13 +204,12 @@ func (g *Generator) generateIndexes(tbl Table) []Index {
 
 	// Always create 1..2 single-column secondary indexes.
 	singleCount := 1 + g.rng.IntN(2)
-	usedSingle := make(map[string]bool)
-	for i := 0; i < singleCount && len(usedSingle) < len(nonPK); i++ {
+	var usedSingle bytemap.Set
+	for i := 0; i < singleCount && usedSingle.Len() < len(nonPK); i++ {
 		c := nonPK[g.rng.IntN(len(nonPK))]
-		if usedSingle[c.Name] {
+		if !usedSingle.AddString(c.Name) {
 			continue
 		}
-		usedSingle[c.Name] = true
 		indexes = append(indexes, Index{
 			Name:    fmt.Sprintf("idx_%s_%s", tbl.Name, c.Name),
 			Table:   tbl.Name,
@@ -235,12 +236,7 @@ func (g *Generator) generateIndexes(tbl Table) []Index {
 
 func (g *Generator) generateRows(tbl Table, numRows int) [][]string {
 	rows := make([][]string, 0, numRows)
-	uniqueSeen := make([]map[string]bool, len(tbl.Columns))
-	for i, c := range tbl.Columns {
-		if c.Unique {
-			uniqueSeen[i] = make(map[string]bool)
-		}
-	}
+	uniqueSeen := make([]bytemap.Set, len(tbl.Columns))
 
 	for r := 0; r < numRows; r++ {
 		row := make([]string, len(tbl.Columns))
@@ -254,14 +250,12 @@ func (g *Generator) generateRows(tbl Table, numRows int) [][]string {
 				// Ensure uniqueness for non-NULL values on UNIQUE columns,
 				// normalizing numeric equivalents like 0 and 0.00.
 				key := canonicalUniqueKey(c.Type, val)
-				for tries := 0; uniqueSeen[ci][key] && tries < 16; tries++ {
+				for tries := 0; uniqueSeen[ci].HasString(key) && tries < 16; tries++ {
 					val = g.uniqueFallbackLiteral(c.Type, r, tries)
 					key = canonicalUniqueKey(c.Type, val)
 				}
-				if uniqueSeen[ci][key] {
+				if !uniqueSeen[ci].AddString(key) {
 					val = "NULL"
-				} else {
-					uniqueSeen[ci][key] = true
 				}
 			}
 			row[ci] = val
@@ -504,9 +498,10 @@ func (g *Generator) GenerateCaseSafePredicate(tables []Table, qualified bool, ma
 // TLP actively exercise VibeDB's exact-index access paths rather than mostly
 // falling back to full table scans.
 func (g *Generator) GenerateIndexTargetedPredicate(tbl Table, caseSafe bool) Predicate {
-	colByName := make(map[string]int, len(tbl.Columns))
+	var colByName bytemap.Table[uint32]
+	colByName.Reserve(len(tbl.Columns))
 	for i, c := range tbl.Columns {
-		colByName[c.Name] = i
+		colByName.PutString(c.Name, uint32(i))
 	}
 
 	pickValueForCol := func(colIdx int) string {
@@ -541,8 +536,8 @@ func (g *Generator) GenerateIndexTargetedPredicate(tbl Table, caseSafe bool) Pre
 		idx := compIdxs[g.rng.IntN(len(compIdxs))]
 		parts := make([]string, 0, len(idx.Columns)+1)
 		for _, cn := range idx.Columns {
-			ci := colByName[cn]
-			parts = append(parts, fmt.Sprintf("%s = %s", cn, pickValueForCol(ci)))
+			ci, _ := colByName.GetString(cn)
+			parts = append(parts, fmt.Sprintf("%s = %s", cn, pickValueForCol(int(ci))))
 		}
 		// Optionally attach a residual predicate to test index + filter recheck.
 		if g.rng.IntN(2) == 0 {
@@ -561,7 +556,8 @@ func (g *Generator) GenerateIndexTargetedPredicate(tbl Table, caseSafe bool) Pre
 	colIdx := 0
 	if len(singleIdxs) > 0 {
 		idx := singleIdxs[g.rng.IntN(len(singleIdxs))]
-		colIdx = colByName[idx.Columns[0]]
+		ci, _ := colByName.GetString(idx.Columns[0])
+		colIdx = int(ci)
 	} else if len(tbl.Columns) > 1 {
 		colIdx = 1 + g.rng.IntN(len(tbl.Columns)-1)
 	}

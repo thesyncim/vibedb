@@ -27,15 +27,6 @@ var processManifestCommonFields = [...]string{
 	"split_control",
 }
 
-var processManifestGroupFields = [...]string{
-	"wal",
-	"sql",
-	"route",
-	"child_registry",
-	"members",
-	"enrolled_target",
-}
-
 // ProcessNodeLogManifest is the physical-node portion of the managed RF3
 // manifest. It is kept in the fixture package so external-process tests and
 // operator compositions use the same canonical node-log grammar as
@@ -232,12 +223,12 @@ func CombineProcessManifests(documents ...[]byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		shared, registry, bound, err := splitProcessControl(fields.values["split_control"])
+		shared, registry, bound, err := splitProcessControl(fields.get(mfSplitControl))
 		if err != nil {
 			return nil, err
 		}
-		fields.values["split_control"] = shared
-		fields.values["child_registry"] = registry
+		fields.set(mfSplitControl, shared)
+		fields.set(mfChildRegistry, registry)
 		if bound > maxOperations {
 			maxOperations = bound
 		}
@@ -249,21 +240,27 @@ func CombineProcessManifests(documents ...[]byte) ([]byte, error) {
 		groups[index] = fields.groupOnly()
 	}
 	// One process-wide operation budget, not the sum of all group budgets.
-	shared := common.values["split_control"]
-	shared = append(shared[:len(shared)-1:len(shared)-1], `,"max_operations":`...)
-	shared = strconv.AppendUint(shared, maxOperations, 10)
-	common.values["split_control"] = append(shared, '}')
+	baseShared := common.get(mfSplitControl)
+	mergedShared := make([]byte, 0, len(baseShared)+32)
+	mergedShared = append(mergedShared, baseShared[:len(baseShared)-1]...)
+	mergedShared = append(mergedShared, `,"max_operations":`...)
+	mergedShared = strconv.AppendUint(mergedShared, maxOperations, 10)
+	mergedShared = append(mergedShared, '}')
 
 	var output bytes.Buffer
 	writer := vibejson.NewWriter(&output)
 	if err := writer.BeginObject(); err != nil {
 		return nil, err
 	}
-	for _, name := range processManifestCommonFields {
-		if err := writer.Key(name); err != nil {
+	for _, id := range processManifestCommonIDs {
+		if err := writer.Key(processManifestFieldNames[id]); err != nil {
 			return nil, err
 		}
-		if err := writer.RawUnchecked(common.values[name]); err != nil {
+		value := common.get(id)
+		if id == mfSplitControl {
+			value = mergedShared
+		}
+		if err := writer.RawUnchecked(value); err != nil {
 			return nil, err
 		}
 	}
@@ -277,15 +274,14 @@ func CombineProcessManifests(documents ...[]byte) ([]byte, error) {
 		if err := writer.BeginObject(); err != nil {
 			return nil, err
 		}
-		for _, name := range processManifestGroupFields {
-			value, found := group.values[name]
-			if !found {
+		for _, id := range processManifestGroupIDs {
+			if !group.has(id) {
 				continue
 			}
-			if err := writer.Key(name); err != nil {
+			if err := writer.Key(processManifestFieldNames[id]); err != nil {
 				return nil, err
 			}
-			if err := writer.RawUnchecked(value); err != nil {
+			if err := writer.RawUnchecked(group.get(id)); err != nil {
 				return nil, err
 			}
 		}
@@ -308,8 +304,115 @@ func CombineProcessManifests(documents ...[]byte) ([]byte, error) {
 	return output.Bytes(), nil
 }
 
+type processManifestFieldID uint8
+
+const (
+	mfListeners processManifestFieldID = iota
+	mfTLS
+	mfAuthorizationPolicy
+	mfReplicaControl
+	mfSplitControl
+	mfWAL
+	mfSQL
+	mfRoute
+	mfChildRegistry
+	mfMembers
+	mfEnrolledTarget
+	mfCount
+)
+
+const (
+	processManifestCommonMask uint16 = (1 << mfListeners) | (1 << mfTLS) |
+		(1 << mfAuthorizationPolicy) | (1 << mfReplicaControl) | (1 << mfSplitControl)
+	processManifestGroupMask uint16 = (1 << mfWAL) | (1 << mfSQL) | (1 << mfRoute) |
+		(1 << mfChildRegistry) | (1 << mfMembers) | (1 << mfEnrolledTarget)
+)
+
+var processManifestFieldNames = [mfCount]string{
+	mfListeners:           "listeners",
+	mfTLS:                 "tls",
+	mfAuthorizationPolicy: "authorization_policy",
+	mfReplicaControl:      "replica_control",
+	mfSplitControl:        "split_control",
+	mfWAL:                 "wal",
+	mfSQL:                 "sql",
+	mfRoute:               "route",
+	mfChildRegistry:       "child_registry",
+	mfMembers:             "members",
+	mfEnrolledTarget:      "enrolled_target",
+}
+
+var processManifestCommonIDs = [...]processManifestFieldID{
+	mfListeners,
+	mfTLS,
+	mfAuthorizationPolicy,
+	mfReplicaControl,
+	mfSplitControl,
+}
+
+var processManifestGroupIDs = [...]processManifestFieldID{
+	mfWAL,
+	mfSQL,
+	mfRoute,
+	mfChildRegistry,
+	mfMembers,
+	mfEnrolledTarget,
+}
+
+func lookupProcessManifestField(name string) (processManifestFieldID, bool) {
+	switch name {
+	case "listeners":
+		return mfListeners, true
+	case "tls":
+		return mfTLS, true
+	case "authorization_policy":
+		return mfAuthorizationPolicy, true
+	case "replica_control":
+		return mfReplicaControl, true
+	case "split_control":
+		return mfSplitControl, true
+	case "wal":
+		return mfWAL, true
+	case "sql":
+		return mfSQL, true
+	case "route":
+		return mfRoute, true
+	case "members":
+		return mfMembers, true
+	case "enrolled_target":
+		return mfEnrolledTarget, true
+	default:
+		// child_registry is accepted only nested under singleton split_control.
+		return 0, false
+	}
+}
+
 type processManifestFields struct {
-	values map[string][]byte
+	slab    []byte
+	offs    [mfCount]uint32
+	lens    [mfCount]uint32
+	present uint16
+}
+
+func (fields *processManifestFields) has(id processManifestFieldID) bool {
+	return fields.present&(uint16(1)<<id) != 0
+}
+
+func (fields *processManifestFields) get(id processManifestFieldID) []byte {
+	if !fields.has(id) {
+		return nil
+	}
+	off := fields.offs[id]
+	end := off + fields.lens[id]
+	return fields.slab[off:end:end]
+}
+
+func (fields *processManifestFields) set(id processManifestFieldID, raw []byte) {
+	off := uint32(len(fields.slab))
+	fields.slab = append(fields.slab, raw...)
+	fields.offs[id] = off
+	fields.lens[id] = uint32(len(raw))
+	fields.present |= uint16(1) << id
 }
 
 func splitProcessControl(raw []byte) (shared, registry []byte, maxOperations uint64, err error) {
@@ -322,20 +425,37 @@ func splitProcessControl(raw []byte) (shared, registry []byte, maxOperations uin
 		return nil, nil, 0, ErrProcessManifestBundle
 	}
 	names := [...]string{"journal_path", "max_records", "max_file_bytes", "grants", "child_registry"}
-	values := make(map[string][]byte, len(names))
+	var (
+		slab []byte
+		offs [5]uint32
+		lens [5]uint32
+		seen uint8
+	)
 	for _, member := range members {
-		allowed := false
-		for _, name := range names {
-			allowed = allowed || member.Key == name
+		idx := -1
+		switch member.Key {
+		case "journal_path":
+			idx = 0
+		case "max_records":
+			idx = 1
+		case "max_file_bytes":
+			idx = 2
+		case "grants":
+			idx = 3
+		case "child_registry":
+			idx = 4
 		}
-		if _, duplicate := values[member.Key]; duplicate || !allowed {
+		if idx < 0 || seen&(uint8(1)<<idx) != 0 {
 			return nil, nil, 0, ErrProcessManifestBundle
 		}
 		encoded, marshalErr := member.Value.MarshalJSON()
 		if marshalErr != nil {
 			return nil, nil, 0, errors.Join(ErrProcessManifestBundle, marshalErr)
 		}
-		values[member.Key] = encoded
+		offs[idx] = uint32(len(slab))
+		lens[idx] = uint32(len(encoded))
+		slab = append(slab, encoded...)
+		seen |= uint8(1) << idx
 	}
 	child, _ := parsed.Get("child_registry")
 	bound, _ := child.Get("max_operations")
@@ -351,10 +471,12 @@ func splitProcessControl(raw []byte) (shared, registry []byte, maxOperations uin
 		shared = append(shared, '"')
 		shared = append(shared, name...)
 		shared = append(shared, '"', ':')
-		shared = append(shared, values[name]...)
+		off := offs[index]
+		shared = append(shared, slab[off:off+lens[index]]...)
 	}
 	shared = append(shared, '}')
-	return shared, values["child_registry"], maxOperations, nil
+	regOff := offs[4]
+	return shared, slab[regOff : regOff+lens[4] : regOff+lens[4]], maxOperations, nil
 }
 
 func openProcessManifestFields(document []byte) (processManifestFields, error) {
@@ -366,69 +488,44 @@ func openProcessManifestFields(document []byte) (processManifestFields, error) {
 	if !ok {
 		return processManifestFields{}, ErrProcessManifestBundle
 	}
-	fields := processManifestFields{values: make(map[string][]byte, len(members))}
+	fields := processManifestFields{slab: make([]byte, 0, len(document))}
 	for _, member := range members {
-		if _, duplicate := fields.values[member.Key]; duplicate ||
-			!processManifestFieldAllowed(member.Key) {
+		id, allowed := lookupProcessManifestField(member.Key)
+		if !allowed || fields.has(id) {
 			return processManifestFields{}, ErrProcessManifestBundle
 		}
 		raw, marshalErr := member.Value.MarshalJSON()
 		if marshalErr != nil {
 			return processManifestFields{}, errors.Join(ErrProcessManifestBundle, marshalErr)
 		}
-		fields.values[member.Key] = raw
+		fields.set(id, raw)
 	}
-	for _, name := range processManifestCommonFields {
-		if len(fields.values[name]) == 0 {
+	for _, id := range processManifestCommonIDs {
+		if len(fields.get(id)) == 0 {
 			return processManifestFields{}, ErrProcessManifestBundle
 		}
 	}
-	for _, name := range [...]string{"wal", "sql", "route", "members"} {
-		if len(fields.values[name]) == 0 {
+	for _, id := range [...]processManifestFieldID{mfWAL, mfSQL, mfRoute, mfMembers} {
+		if len(fields.get(id)) == 0 {
 			return processManifestFields{}, ErrProcessManifestBundle
 		}
 	}
 	return fields, nil
 }
 
-func processManifestFieldAllowed(name string) bool {
-	if name == "child_registry" {
-		return false // accepted only nested under singleton split_control
-	}
-	for _, candidate := range processManifestCommonFields {
-		if name == candidate {
-			return true
-		}
-	}
-	for _, candidate := range processManifestGroupFields {
-		if name == candidate {
-			return true
-		}
-	}
-	return false
-}
-
 func (fields processManifestFields) commonOnly() processManifestFields {
-	common := processManifestFields{values: make(map[string][]byte, len(processManifestCommonFields))}
-	for _, name := range processManifestCommonFields {
-		common.values[name] = fields.values[name]
-	}
-	return common
+	fields.present &= processManifestCommonMask
+	return fields
 }
 
 func (fields processManifestFields) groupOnly() processManifestFields {
-	group := processManifestFields{values: make(map[string][]byte, len(processManifestGroupFields))}
-	for _, name := range processManifestGroupFields {
-		if value, found := fields.values[name]; found {
-			group.values[name] = value
-		}
-	}
-	return group
+	fields.present &= processManifestGroupMask
+	return fields
 }
 
 func (fields processManifestFields) sameCommon(other processManifestFields) bool {
-	for _, name := range processManifestCommonFields {
-		if !bytes.Equal(fields.values[name], other.values[name]) {
+	for _, id := range processManifestCommonIDs {
+		if !bytes.Equal(fields.get(id), other.get(id)) {
 			return false
 		}
 	}

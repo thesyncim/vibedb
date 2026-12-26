@@ -576,8 +576,12 @@ func (c *Cluster) selectSplittableRange(preferredTable string, rangeHint int) (*
 	defer c.rangesMu.RUnlock()
 
 	tryTable := func(name string) (*rangeInfo, *tableTopology, int) {
-		topo, ok := c.tables[name]
-		if !ok || len(topo.ranges) == 0 {
+		idx, ok := c.tableIdx.GetString(name)
+		if !ok {
+			return nil, nil, -1
+		}
+		topo := c.tableTopos[idx]
+		if len(topo.ranges) == 0 {
 			return nil, nil, -1
 		}
 		n := len(topo.ranges)

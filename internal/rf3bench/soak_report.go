@@ -459,12 +459,12 @@ func RenderSoakReportMarkdown(w io.Writer, report *SoakReport) error {
 	if len(report.OpBreakdown) > 0 {
 		fmt.Fprintf(&b, "## Operation & Error Breakdown\n\n")
 		fmt.Fprintf(&b, "| Category | Count |\n|---|---|\n")
-		opKeys := sortedStringKeys(report.OpBreakdown)
-		for _, k := range opKeys {
+		keys := appendSortedMapKeys(nil, report.OpBreakdown)
+		for _, k := range keys {
 			fmt.Fprintf(&b, "| op:%s | `%d` |\n", k, report.OpBreakdown[k])
 		}
-		errKeys := sortedStringKeys(report.ErrorBreakdown)
-		for _, k := range errKeys {
+		keys = appendSortedMapKeys(keys[:0], report.ErrorBreakdown)
+		for _, k := range keys {
 			fmt.Fprintf(&b, "| err:%s | `%d` |\n", k, report.ErrorBreakdown[k])
 		}
 		fmt.Fprintf(&b, "\n")
@@ -587,11 +587,11 @@ func bytesToMiB(n uint64) float64 {
 	return float64(n) / (1024 * 1024)
 }
 
-func sortedStringKeys(m map[string]uint64) []string {
-	keys := make([]string, 0, len(m))
+func appendSortedMapKeys(dst []string, m map[string]uint64) []string {
+	dst = dst[:0]
 	for k := range m {
-		keys = append(keys, k)
+		dst = append(dst, k)
 	}
-	sort.Strings(keys)
-	return keys
+	sort.Strings(dst)
+	return dst
 }

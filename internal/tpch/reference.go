@@ -1,14 +1,18 @@
 package tpch
 
 import (
+	"bytes"
 	"context"
 	stdsql "database/sql"
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 func ratZero() *big.Rat {
@@ -204,23 +208,34 @@ func refQ04(ds *DataSet) [][]any {
 			lateOrders[l.OrderKey] = struct{}{}
 		}
 	}
-	counts := make(map[string]int64)
+	var counts bytemap.Table[int64]
 	for _, o := range ds.Orders {
 		if o.OrderDate < "1993-07-01" || o.OrderDate >= "1993-10-01" {
 			continue
 		}
 		if _, ok := lateOrders[o.OrderKey]; ok {
-			counts[o.OrderPriority]++
+			if p, found := counts.GetPtrString(o.OrderPriority); found {
+				*p++
+			} else {
+				counts.PutString(o.OrderPriority, 1)
+			}
 		}
 	}
-	keys := make([]string, 0, len(counts))
-	for k := range counts {
-		keys = append(keys, k)
+	type item struct {
+		key   []byte
+		count int64
 	}
-	sort.Strings(keys)
-	rows := make([][]any, 0, len(keys))
-	for _, k := range keys {
-		rows = append(rows, []any{k, counts[k]})
+	items := make([]item, 0, counts.Len())
+	counts.Iterate(func(k []byte, v int64) bool {
+		items = append(items, item{key: k, count: v})
+		return true
+	})
+	slices.SortFunc(items, func(a, b item) int {
+		return bytes.Compare(a.key, b.key)
+	})
+	rows := make([][]any, 0, len(items))
+	for _, it := range items {
+		rows = append(rows, []any{string(it.key), it.count})
 	}
 	return rows
 }
@@ -260,7 +275,8 @@ func refQ05(ds *DataSet) [][]any {
 			orderCustNation[o.OrderKey] = nk
 		}
 	}
-	revByNation := make(map[string]*big.Rat)
+	var revByNationIdx bytemap.Table[uint32]
+	var revByNation []big.Rat
 	for _, l := range ds.LineItems {
 		cnk, ok := orderCustNation[l.OrderKey]
 		if !ok {
@@ -271,28 +287,32 @@ func refQ05(ds *DataSet) [][]any {
 			continue
 		}
 		nname := asiaNations[snk]
-		if revByNation[nname] == nil {
-			revByNation[nname] = ratZero()
+		idx, found := revByNationIdx.GetString(nname)
+		if !found {
+			idx = uint32(len(revByNation))
+			revByNation = append(revByNation, big.Rat{})
+			revByNationIdx.PutString(nname, idx)
 		}
-		ratAdd(revByNation[nname], ratDiscPrice(l))
+		ratAdd(&revByNation[idx], ratDiscPrice(l))
 	}
 	type item struct {
-		name string
-		rev  *big.Rat
+		name []byte
+		idx  uint32
 	}
-	list := make([]item, 0, len(revByNation))
-	for k, v := range revByNation {
-		list = append(list, item{k, v})
-	}
+	list := make([]item, 0, revByNationIdx.Len())
+	revByNationIdx.Iterate(func(k []byte, idx uint32) bool {
+		list = append(list, item{name: k, idx: idx})
+		return true
+	})
 	sort.Slice(list, func(i, j int) bool {
-		if cmp := list[i].rev.Cmp(list[j].rev); cmp != 0 {
+		if cmp := revByNation[list[i].idx].Cmp(&revByNation[list[j].idx]); cmp != 0 {
 			return cmp > 0
 		}
-		return list[i].name < list[j].name
+		return bytes.Compare(list[i].name, list[j].name) < 0
 	})
 	rows := make([][]any, 0, len(list))
 	for _, it := range list {
-		rows = append(rows, []any{it.name, it.rev})
+		rows = append(rows, []any{string(it.name), new(big.Rat).Set(&revByNation[it.idx])})
 	}
 	return rows
 }
@@ -504,7 +524,8 @@ func refQ12(ds *DataSet) [][]any {
 		high int64
 		low  int64
 	}
-	groups := make(map[string]*counts)
+	var groupIdx bytemap.Table[uint32]
+	var groups []counts
 	for _, l := range ds.LineItems {
 		if l.ShipMode != "MAIL" && l.ShipMode != "SHIP" {
 			continue
@@ -519,26 +540,35 @@ func refQ12(ds *DataSet) [][]any {
 		if !ok {
 			continue
 		}
-		g := groups[l.ShipMode]
-		if g == nil {
-			g = &counts{}
-			groups[l.ShipMode] = g
+		idx, found := groupIdx.GetString(l.ShipMode)
+		if !found {
+			idx = uint32(len(groups))
+			groups = append(groups, counts{})
+			groupIdx.PutString(l.ShipMode, idx)
 		}
+		g := &groups[idx]
 		if prio == "1-URGENT" || prio == "2-HIGH" {
 			g.high++
 		} else {
 			g.low++
 		}
 	}
-	keys := make([]string, 0, len(groups))
-	for k := range groups {
-		keys = append(keys, k)
+	type item struct {
+		key []byte
+		idx uint32
 	}
-	sort.Strings(keys)
-	rows := make([][]any, 0, len(keys))
-	for _, k := range keys {
-		g := groups[k]
-		rows = append(rows, []any{k, g.high, g.low})
+	items := make([]item, 0, groupIdx.Len())
+	groupIdx.Iterate(func(k []byte, idx uint32) bool {
+		items = append(items, item{key: k, idx: idx})
+		return true
+	})
+	slices.SortFunc(items, func(a, b item) int {
+		return bytes.Compare(a.key, b.key)
+	})
+	rows := make([][]any, 0, len(items))
+	for _, it := range items {
+		g := groups[it.idx]
+		rows = append(rows, []any{string(it.key), g.high, g.low})
 	}
 	return rows
 }

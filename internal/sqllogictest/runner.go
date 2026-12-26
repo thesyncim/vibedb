@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	_ "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -100,7 +101,7 @@ func (r *Report) Err() error {
 // Runner executes SQLLogicTest scripts against a *sql.DB.
 type Runner struct {
 	openDB      func(ctx context.Context) (*stdsql.DB, func() error, error)
-	dialects    map[string]struct{}
+	dialects    bytemap.Set
 	failFast    bool
 	maxFailures int
 }
@@ -111,14 +112,14 @@ func NewRunner(opts Options) *Runner {
 	if openDB == nil {
 		openDB = DefaultOpenDB
 	}
-	dialects := make(map[string]struct{})
+	var dialects bytemap.Set
 	if len(opts.Dialects) == 0 {
-		dialects["vibedb"] = struct{}{}
-		dialects["postgresql"] = struct{}{}
+		dialects.AddString("vibedb")
+		dialects.AddString("postgresql")
 	} else {
 		for _, d := range opts.Dialects {
 			if norm := strings.ToLower(strings.TrimSpace(d)); norm != "" {
-				dialects[norm] = struct{}{}
+				dialects.AddString(norm)
 			}
 		}
 	}
@@ -294,8 +295,13 @@ func (r *Runner) RunFS(ctx context.Context, fsys fs.FS, pattern string) ([]*Repo
 
 type labelEntry struct {
 	count int
-	hash  string
+	hash  [md5.Size]byte
 	line  int
+}
+
+type labelTable struct {
+	index   bytemap.Table[uint32]
+	entries []labelEntry
 }
 
 type execSession struct {
@@ -389,7 +395,7 @@ func (r *Runner) RunScript(ctx context.Context, script *Script) (report *Report,
 	}()
 
 	report = &Report{File: script.File}
-	labels := make(map[string]labelEntry)
+	var labels labelTable
 
 	for i := range script.Records {
 		if err := ctx.Err(); err != nil {
@@ -422,7 +428,7 @@ func (r *Runner) RunScript(ctx context.Context, script *Script) (report *Report,
 		case RecordQuery:
 			report.Executed++
 			report.Queries++
-			if fail := r.execQuery(ctx, sess, script.File, rec, labels); fail != nil {
+			if fail := r.execQuery(ctx, sess, script.File, rec, &labels); fail != nil {
 				report.Failures = append(report.Failures, *fail)
 				if r.failFast || len(report.Failures) >= r.maxFailures {
 					return report, report.Err()
@@ -436,14 +442,14 @@ func (r *Runner) RunScript(ctx context.Context, script *Script) (report *Report,
 
 func (r *Runner) shouldExecute(rec *Record) bool {
 	for _, d := range rec.SkipIf {
-		if _, ok := r.dialects[d]; ok {
+		if r.dialects.HasString(d) {
 			return false
 		}
 	}
 	if len(rec.OnlyIf) > 0 {
 		matched := false
 		for _, d := range rec.OnlyIf {
-			if _, ok := r.dialects[d]; ok {
+			if r.dialects.HasString(d) {
 				matched = true
 				break
 			}
@@ -518,7 +524,7 @@ func (r *Runner) execQuery(
 	sess *execSession,
 	file string,
 	rec *Record,
-	labels map[string]labelEntry,
+	labels *labelTable,
 ) *Failure {
 	rows, err := sess.queryContext(ctx, rec.SQL)
 	if err != nil {
@@ -596,20 +602,23 @@ func (r *Runner) execQuery(
 				Message: fmt.Sprintf("rows iteration error: %v", err),
 			}
 		}
-		digest := hex.EncodeToString(h.Sum(nil))
+		var sumBuf [md5.Size]byte
+		h.Sum(sumBuf[:0])
 		if rec.ExpectedHash != "" {
-			if count != rec.ExpectedHashCount || digest != rec.ExpectedHash {
+			var hexBuf [md5.Size * 2]byte
+			hex.Encode(hexBuf[:], sumBuf[:])
+			if count != rec.ExpectedHashCount || string(hexBuf[:]) != rec.ExpectedHash {
 				return &Failure{
 					File:     file,
 					Line:     rec.Line,
 					SQL:      rec.SQL,
 					Expected: fmt.Sprintf("%d values hashing to %s", rec.ExpectedHashCount, rec.ExpectedHash),
-					Actual:   fmt.Sprintf("%d values hashing to %s", count, digest),
+					Actual:   fmt.Sprintf("%d values hashing to %s", count, string(hexBuf[:])),
 					Message:  "query result hash mismatch",
 				}
 			}
 		}
-		return verifyLabel(file, rec, count, digest, labels)
+		return verifyLabel(file, rec, count, sumBuf, labels)
 	}
 
 	// Materialize formatted values for sorting or literal comparison.
@@ -648,14 +657,16 @@ func (r *Runner) execQuery(
 	applySort(actualValues, nCols, rec.Sort)
 
 	if rec.ExpectedHash != "" {
-		digest := hashValues(actualValues)
-		if len(actualValues) != rec.ExpectedHashCount || digest != rec.ExpectedHash {
+		digest := hashValuesRaw(actualValues)
+		var hexBuf [md5.Size * 2]byte
+		hex.Encode(hexBuf[:], digest[:])
+		if len(actualValues) != rec.ExpectedHashCount || string(hexBuf[:]) != rec.ExpectedHash {
 			return &Failure{
 				File:     file,
 				Line:     rec.Line,
 				SQL:      rec.SQL,
 				Expected: fmt.Sprintf("%d values hashing to %s", rec.ExpectedHashCount, rec.ExpectedHash),
-				Actual:   fmt.Sprintf("%d values hashing to %s", len(actualValues), digest),
+				Actual:   fmt.Sprintf("%d values hashing to %s", len(actualValues), string(hexBuf[:])),
 				Message:  "query result hash mismatch",
 			}
 		}
@@ -681,32 +692,35 @@ func (r *Runner) execQuery(
 	}
 
 	if rec.Label != "" {
-		digest := hashValues(actualValues)
+		digest := hashValuesRaw(actualValues)
 		return verifyLabel(file, rec, len(actualValues), digest, labels)
 	}
 	return nil
 }
 
-func verifyLabel(file string, rec *Record, count int, digest string, labels map[string]labelEntry) *Failure {
+func verifyLabel(file string, rec *Record, count int, digest [md5.Size]byte, labels *labelTable) *Failure {
 	if rec.Label == "" {
 		return nil
 	}
-	prev, exists := labels[rec.Label]
+	idx, exists := labels.index.GetString(rec.Label)
 	if !exists {
-		labels[rec.Label] = labelEntry{
+		idx = uint32(len(labels.entries))
+		labels.entries = append(labels.entries, labelEntry{
 			count: count,
 			hash:  digest,
 			line:  rec.Line,
-		}
+		})
+		labels.index.PutString(rec.Label, idx)
 		return nil
 	}
+	prev := labels.entries[idx]
 	if prev.count != count || prev.hash != digest {
 		return &Failure{
 			File:     file,
 			Line:     rec.Line,
 			SQL:      rec.SQL,
-			Expected: fmt.Sprintf("label %q (from line %d): %d values hashing to %s", rec.Label, prev.line, prev.count, prev.hash),
-			Actual:   fmt.Sprintf("%d values hashing to %s", count, digest),
+			Expected: fmt.Sprintf("label %q (from line %d): %d values hashing to %s", rec.Label, prev.line, prev.count, hex.EncodeToString(prev.hash[:])),
+			Actual:   fmt.Sprintf("%d values hashing to %s", count, hex.EncodeToString(digest[:])),
 			Message:  fmt.Sprintf("cross-query label %q mismatch", rec.Label),
 		}
 	}
@@ -749,15 +763,22 @@ func applySort(values []string, nCols int, mode SortMode) {
 	}
 }
 
-// hashValues computes the standard SQLLogicTest MD5 hash over formatted values:
-// each value followed by '\n'.
-func hashValues(values []string) string {
+func hashValuesRaw(values []string) [md5.Size]byte {
 	h := md5.New()
 	for _, v := range values {
 		_, _ = io.WriteString(h, v)
 		_, _ = io.WriteString(h, "\n")
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	var sum [md5.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+// hashValues computes the standard SQLLogicTest MD5 hash over formatted values:
+// each value followed by '\n'.
+func hashValues(values []string) string {
+	sum := hashValuesRaw(values)
+	return hex.EncodeToString(sum[:])
 }
 
 func formatValue(colType byte, val any) (string, error) {
