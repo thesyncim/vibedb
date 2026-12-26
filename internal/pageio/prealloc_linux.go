@@ -19,7 +19,7 @@ func PreallocateFile(f *os.File, minBytes int64) error {
 	if f == nil || minBytes <= 0 {
 		return nil
 	}
-	err := unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_KEEP_SIZE, 0, minBytes)
+	err := fallocateRetryEINTR(int(f.Fd()), unix.FALLOC_FL_KEEP_SIZE, 0, minBytes)
 	runtime.KeepAlive(f)
 	if err == nil {
 		return nil
@@ -28,6 +28,18 @@ func PreallocateFile(f *os.File, minBytes int64) error {
 		return nil
 	}
 	return err
+}
+
+func fallocateRetryEINTR(fd int, mode uint32, off, length int64) error {
+	for retries := 0; ; retries++ {
+		err := unix.Fallocate(fd, mode, off, length)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, unix.EINTR) || retries == linuxSyncMaxEINTRRetries {
+			return err
+		}
+	}
 }
 
 // PreallocateFileFromSize skips fallocate when currentSize already meets

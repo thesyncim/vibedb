@@ -2,6 +2,7 @@ package pageio
 
 import (
 	"io"
+	"math"
 	"os"
 )
 
@@ -34,7 +35,11 @@ func alignUp(n, align int) int {
 		return n
 	}
 	if rem := n % align; rem != 0 {
-		return n + (align - rem)
+		add := align - rem
+		if n > math.MaxInt-add {
+			return n
+		}
+		return n + add
 	}
 	return n
 }
@@ -78,6 +83,9 @@ func (w *WriteBuffer) Reserve(n int) []byte {
 		return nil
 	}
 	cur := len(w.buf)
+	if n > math.MaxInt-cur {
+		panic("pageio: WriteBuffer.Reserve size overflow")
+	}
 	need := cur + n
 	if cap(w.buf) < need {
 		align := w.align

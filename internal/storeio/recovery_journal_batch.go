@@ -28,12 +28,15 @@ func recoveryBatchEntriesAllowed(
 
 func recoveryBatchEntryKindAllowed(recordKind, entryKind uint16) bool {
 	switch recordKind {
-	case recoveryRecordKindBatch, recoveryRecordKindConditionalBatch,
-		recoveryRecordKindDeltaBatch:
+	case recoveryRecordKindBatch, recoveryRecordKindDeltaBatch:
 		return entryKind == recoveryRecordKindPut ||
 			entryKind == recoveryRecordKindDelete ||
 			entryKind == recoveryRecordKindStampedPut ||
 			entryKind == recoveryRecordKindFieldDelta
+	case recoveryRecordKindConditionalBatch:
+		return entryKind == recoveryRecordKindPut ||
+			entryKind == recoveryRecordKindDelete ||
+			entryKind == recoveryRecordKindStampedPut
 	default:
 		return false
 	}
