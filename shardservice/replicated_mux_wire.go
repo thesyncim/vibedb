@@ -108,15 +108,50 @@ func canEncodeReplicatedMuxCompactResponse(resp *ReplicatedResponse, fence Repli
 	}
 }
 
+// routeTableSlot is a pointer-free open-addressed entry in routeTableSnapshot.
+// handle == 0 marks an empty slot.
+type routeTableSlot struct {
+	handle uint32
+	key    replicatedRouteKey
+}
+
+// routeTableSnapshot is an immutable, pointer-free power-of-2 open-addressed
+// snapshot of active RouteHandles for lock-free reads.
+type routeTableSnapshot struct {
+	slots []routeTableSlot
+	mask  uint32
+}
+
+var emptyRouteTableSnapshot routeTableSnapshot
+
+func buildRouteTableSnapshot(entries []routeTableSlot) *routeTableSnapshot {
+	if len(entries) == 0 {
+		return &emptyRouteTableSnapshot
+	}
+	size := uint32(8)
+	for int(size)*3 < len(entries)*4 {
+		size <<= 1
+	}
+	slots := make([]routeTableSlot, size)
+	mask := size - 1
+	for _, entry := range entries {
+		idx := (entry.handle * 0x9e3779b1) & mask
+		for slots[idx].handle != 0 {
+			idx = (idx + 1) & mask
+		}
+		slots[idx] = entry
+	}
+	return &routeTableSnapshot{slots: slots, mask: mask}
+}
+
 // serverRouteTable is a bounded, connection-local mapping from uint32
 // RouteHandle to replicatedRouteKey. Reads are lock-free via a copy-on-write
-// atomic snapshot; rare mutations (registration/eviction) serialize on mu.
+// atomic pointer-free open-addressed snapshot; rare mutations serialize on mu.
 type serverRouteTable struct {
-	snap     atomic.Pointer[map[uint32]replicatedRouteKey]
+	snap     atomic.Pointer[routeTableSnapshot]
 	mu       sync.Mutex
 	capacity int
-	byHandle map[uint32]replicatedRouteKey
-	order    []uint32
+	entries  []routeTableSlot // insertion order (oldest at index 0)
 }
 
 func newServerRouteTable(capacity int) *serverRouteTable {
@@ -128,32 +163,36 @@ func newServerRouteTable(capacity int) *serverRouteTable {
 	}
 	t := &serverRouteTable{
 		capacity: capacity,
-		byHandle: make(map[uint32]replicatedRouteKey, min(capacity, 64)),
-		order:    make([]uint32, 0, min(capacity, 64)),
+		entries:  make([]routeTableSlot, 0, min(capacity, 64)),
 	}
-	empty := make(map[uint32]replicatedRouteKey)
-	t.snap.Store(&empty)
+	t.snap.Store(&emptyRouteTableSnapshot)
 	return t
 }
 
 func (t *serverRouteTable) publishLocked() {
-	cp := make(map[uint32]replicatedRouteKey, len(t.byHandle))
-	for k, v := range t.byHandle {
-		cp[k] = v
-	}
-	t.snap.Store(&cp)
+	t.snap.Store(buildRouteTableSnapshot(t.entries))
 }
 
 func (t *serverRouteTable) lookup(handle uint32) (replicatedRouteKey, bool) {
 	if t == nil || handle == 0 {
 		return replicatedRouteKey{}, false
 	}
-	m := t.snap.Load()
-	if m == nil {
+	snap := t.snap.Load()
+	if snap == nil || len(snap.slots) == 0 {
 		return replicatedRouteKey{}, false
 	}
-	key, ok := (*m)[handle]
-	return key, ok
+	mask := snap.mask
+	idx := (handle * 0x9e3779b1) & mask
+	for {
+		slot := snap.slots[idx]
+		if slot.handle == handle {
+			return slot.key, true
+		}
+		if slot.handle == 0 {
+			return replicatedRouteKey{}, false
+		}
+		idx = (idx + 1) & mask
+	}
 }
 
 func (t *serverRouteTable) register(handle uint32, key replicatedRouteKey) bool {
@@ -162,22 +201,21 @@ func (t *serverRouteTable) register(handle uint32, key replicatedRouteKey) bool 
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if existing, ok := t.byHandle[handle]; ok {
-		if existing == key {
+	for i := range t.entries {
+		if t.entries[i].handle == handle {
+			if t.entries[i].key == key {
+				return true
+			}
+			t.entries[i].key = key
+			t.publishLocked()
 			return true
 		}
-		t.byHandle[handle] = key
-		t.publishLocked()
-		return true
 	}
-	for len(t.byHandle) >= t.capacity && len(t.order) > 0 {
-		oldest := t.order[0]
-		copy(t.order, t.order[1:])
-		t.order = t.order[:len(t.order)-1]
-		delete(t.byHandle, oldest)
+	for len(t.entries) >= t.capacity && len(t.entries) > 0 {
+		copy(t.entries, t.entries[1:])
+		t.entries = t.entries[:len(t.entries)-1]
 	}
-	t.byHandle[handle] = key
-	t.order = append(t.order, handle)
+	t.entries = append(t.entries, routeTableSlot{handle: handle, key: key})
 	t.publishLocked()
 	return true
 }
@@ -187,16 +225,13 @@ func (t *serverRouteTable) evict(handle uint32) {
 		return
 	}
 	t.mu.Lock()
-	if _, ok := t.byHandle[handle]; ok {
-		delete(t.byHandle, handle)
-		for i, h := range t.order {
-			if h == handle {
-				copy(t.order[i:], t.order[i+1:])
-				t.order = t.order[:len(t.order)-1]
-				break
-			}
+	for i := range t.entries {
+		if t.entries[i].handle == handle {
+			copy(t.entries[i:], t.entries[i+1:])
+			t.entries = t.entries[:len(t.entries)-1]
+			t.publishLocked()
+			break
 		}
-		t.publishLocked()
 	}
 	t.mu.Unlock()
 }

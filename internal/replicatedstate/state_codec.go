@@ -14,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/encoding/protowire"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -159,6 +158,95 @@ type State struct {
 // unchanged. Input strings must not overlap the writable append region in
 // dst's current backing array; such aliases are rejected before dst is
 // modified. Aliases into an old backing array are safe when append relocates.
+// openConfStateCanonical decodes a deterministic pb.ConfState wire payload
+// matching appendConfStateDeterministic (fields 1..4 repeated non-packed
+// varint uint64 in order, field 5 optional bool varint 0 or 1, minimal
+// varints, no unknown fields) with a single uint64 slab and zero reflection.
+func openConfStateCanonical(src []byte) (*pb.ConfState, error) {
+	if len(src) == 0 {
+		return nil, ErrStateCorrupt
+	}
+	var nVoters, nLearners, nOutgoing, nNext int
+	var hasAutoLeave, autoLeaveVal bool
+	var prevField protowire.Number
+	rem := src
+	for len(rem) > 0 {
+		num, typ, tn := protowire.ConsumeTag(rem)
+		if tn != 1 || typ != protowire.VarintType || num < 1 || num > 5 || num < prevField {
+			return nil, ErrStateCorrupt
+		}
+		prevField = num
+		rem = rem[tn:]
+		v, vn := protowire.ConsumeVarint(rem)
+		if vn <= 0 || protowire.SizeVarint(v) != vn {
+			return nil, ErrStateCorrupt
+		}
+		rem = rem[vn:]
+		switch num {
+		case 1:
+			nVoters++
+		case 2:
+			nLearners++
+		case 3:
+			nOutgoing++
+		case 4:
+			nNext++
+		case 5:
+			if hasAutoLeave || v > 1 {
+				return nil, ErrStateCorrupt
+			}
+			hasAutoLeave = true
+			autoLeaveVal = v == 1
+		}
+	}
+	total := nVoters + nLearners + nOutgoing + nNext
+	conf := new(pb.ConfState)
+	var slab []uint64
+	if total > 0 {
+		slab = make([]uint64, total)
+	}
+	oV, oL, oO, oN := 0, nVoters, nVoters+nLearners, nVoters+nLearners+nOutgoing
+	if nVoters > 0 {
+		conf.Voters = slab[oV:oL:oL]
+	}
+	if nLearners > 0 {
+		conf.Learners = slab[oL:oO:oO]
+	}
+	if nOutgoing > 0 {
+		conf.VotersOutgoing = slab[oO:oN:oN]
+	}
+	if nNext > 0 {
+		conf.LearnersNext = slab[oN:total:total]
+	}
+	if hasAutoLeave {
+		b := autoLeaveVal
+		conf.AutoLeave = &b
+	}
+	rem = src
+	iV, iL, iO, iN := 0, 0, 0, 0
+	for len(rem) > 0 {
+		num, _, tn := protowire.ConsumeTag(rem)
+		rem = rem[tn:]
+		v, vn := protowire.ConsumeVarint(rem)
+		rem = rem[vn:]
+		switch num {
+		case 1:
+			conf.Voters[iV] = v
+			iV++
+		case 2:
+			conf.Learners[iL] = v
+			iL++
+		case 3:
+			conf.VotersOutgoing[iO] = v
+			iO++
+		case 4:
+			conf.LearnersNext[iN] = v
+			iN++
+		}
+	}
+	return conf, nil
+}
+
 func appendConfStateDeterministic(dst []byte, cs *pb.ConfState) []byte {
 	for _, v := range cs.Voters {
 		dst = protowire.AppendTag(dst, 1, protowire.VarintType)
@@ -476,16 +564,18 @@ func OpenState(src []byte) (State, error) {
 	state.Binding.Shard = string(src[cursor : cursor+shardLen])
 	cursor += shardLen
 	confBytes := src[cursor : cursor+confLen]
-	conf := new(pb.ConfState)
-	if err := proto.Unmarshal(confBytes, conf); err != nil || len(conf.ProtoReflect().GetUnknown()) != 0 {
+	conf, err := openConfStateCanonical(confBytes)
+	if err != nil {
 		return State{}, fmt.Errorf("%w: ConfState", ErrStateCorrupt)
 	}
-	canonical, err := proto.MarshalOptions{Deterministic: true}.Marshal(conf)
-	if err != nil || !bytes.Equal(canonical, confBytes) {
-		return State{}, fmt.Errorf("%w: noncanonical ConfState", ErrStateCorrupt)
-	}
 	state.ConfState = conf
-	if err := validateState(state); err != nil {
+	if err := validateStateStructure(state); err != nil {
+		return State{}, err
+	}
+	if err := raftmodel.ValidateConfState(state.ConfState, state.Applied); err != nil {
+		return State{}, fmt.Errorf("%w: invalid ConfState: %v", ErrStateCorrupt, err)
+	}
+	if err := validateStateRecord(state); err != nil {
 		return State{}, err
 	}
 	return state, nil

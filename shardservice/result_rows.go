@@ -346,7 +346,7 @@ type cwptToColwireScratch struct {
 	csbDec      *colwire.StreamBatchDecoder
 	csbSpec     []colwire.StreamColSpec
 	csbOut      colwire.StreamBatchOutput
-	csbNulls    [][]byte
+	csbNullOff  []int
 }
 
 var cwptToColwirePool = sync.Pool{New: func() any { return new(cwptToColwireScratch) }}
@@ -425,19 +425,19 @@ func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCa
 			if err := s.csbDec.DecodeBatchInto(&s.csbOut, csb2Frame); err != nil {
 				return finishErr()
 			}
-			if cap(s.csbNulls) < ncols {
-				s.csbNulls = make([][]byte, ncols)
+			if cap(s.csbNullOff) < ncols {
+				s.csbNullOff = make([]int, ncols)
 			} else {
-				s.csbNulls = s.csbNulls[:ncols]
+				s.csbNullOff = s.csbNullOff[:ncols]
 			}
 			rowMaskBytes := (nrows + 7) / 8
 			off := 0
 			for c := range ncols {
 				if nullColMask != nil && (nullColMask[c>>3]>>(c&7))&1 != 0 {
-					s.csbNulls[c] = nullRows[off : off+rowMaskBytes]
+					s.csbNullOff[c] = off
 					off += rowMaskBytes
 				} else {
-					s.csbNulls[c] = nil
+					s.csbNullOff[c] = -1
 				}
 			}
 			if cap(s.spelled) < ncols {
@@ -450,7 +450,7 @@ func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCa
 			for r := range nrows {
 				s.cellBuf = s.cellBuf[:0]
 				for c := range ncols {
-					if bm := s.csbNulls[c]; bm != nil && (bm[r>>3]>>(r&7))&1 != 0 {
+					if bmOff := s.csbNullOff[c]; bmOff >= 0 && (nullRows[bmOff+(r>>3)]>>(r&7))&1 != 0 {
 						s.spans[c] = [2]int{-1, -1}
 						continue
 					}
