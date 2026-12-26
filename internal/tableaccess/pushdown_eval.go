@@ -3,6 +3,7 @@ package tableaccess
 import (
 	"bytes"
 	"fmt"
+	"math/bits"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/filterterm"
@@ -10,9 +11,9 @@ import (
 	"github.com/thesyncim/vibejson/document"
 )
 
-// pushChunk is the most rows one selection pass covers: the columnbatch
-// kernels address rows with uint16 selection vectors over at most
-// MaxBatchRows rows, which also keeps a pass's columns in L1/L2.
+// pushChunk is the most rows one selection pass covers: selection vectors
+// address rows with uint16 indices over at most MaxBatchRows rows, which
+// also keeps a pass's scratch in L1/L2.
 const pushChunk = columnbatch.MaxBatchRows
 
 // PushEval evaluates a Pushdown over row batches. It owns the scratch a pass
@@ -20,28 +21,20 @@ const pushChunk = columnbatch.MaxBatchRows
 // scan at a time; the Pushdown it applies may be shared.
 //
 // Evaluation is column-at-a-time: each term extracts its column for the rows
-// still selected, then narrows the selection in one pass. An integer
-// comparison runs the columnbatch int64 kernel over the extracted column
-// (SIMD over a dense first column); cells the kernel cannot decide (a decimal
-// spelling, another JSON kind) are compared exactly beside it and merged in.
+// still selected and narrows the selection in one fused pass. Cells whose
+// spelling is not a canonical <=18-digit integer (decimals, overflow, other
+// JSON kinds) are compared exactly inline in row order.
 type PushEval struct {
-	sel, out, exc, tmp []uint16 // two selection buffers, kernel exceptions, merge
-	vals               []int64
-	nulls              []uint64
-	col                columnbatch.Column
-	text               []byte // decoded string cells
-	proj               []byte // projected documents of lent rows
-	projEnds           []int
+	sel, out []uint16 // alternating selection buffers
+	text     []byte   // decoded string cells
+	proj     []byte   // projected documents of lent rows
+	projEnds []int
 }
 
 func (e *PushEval) grow() {
 	if cap(e.sel) < pushChunk {
 		e.sel = make([]uint16, 0, pushChunk)
 		e.out = make([]uint16, 0, pushChunk)
-		e.exc = make([]uint16, 0, pushChunk)
-		e.tmp = make([]uint16, 0, pushChunk)
-		e.vals = make([]int64, pushChunk)
-		e.nulls = make([]uint64, columnbatch.NullWords(pushChunk))
 	}
 }
 
@@ -61,9 +54,25 @@ func (e *PushEval) Apply(p *Pushdown, b *RowBatch, from int) error {
 			if err != nil {
 				return err
 			}
-			for _, r := range sel {
-				b.moveRow(w, lo+int(r))
-				w++
+			if len(b.views) != 0 {
+				views := b.views
+				for _, r := range sel {
+					src := lo + int(r)
+					if w != src {
+						views[2*w], views[2*w+1] = views[2*src], views[2*src+1]
+					}
+					w++
+				}
+			} else {
+				off := b.off
+				for _, r := range sel {
+					src := lo + int(r)
+					if w != src {
+						d, s := 3*w, 3*src
+						off[d], off[d+1], off[d+2] = off[s], off[s+1], off[s+2]
+					}
+					w++
+				}
 			}
 		}
 		b.truncate(w)
@@ -119,7 +128,8 @@ func (e *PushEval) cell(p *Pushdown, t *pushTerm, b *RowBatch, row int) (vibejso
 // invoking vibejson.RawValue.Int64. It rejects leading zeros (except "0"),
 // "-0", floats, exponents, and >=19-digit numbers so the caller falls back.
 func parseFastInt64(b []byte) (int64, bool) {
-	if len(b) == 0 {
+	n := len(b)
+	if n == 0 {
 		return 0, false
 	}
 	neg := false
@@ -127,22 +137,19 @@ func parseFastInt64(b []byte) (int64, bool) {
 	if b[0] == '-' {
 		neg = true
 		i = 1
-		if i >= len(b) {
+		if n == 1 {
 			return 0, false
 		}
 	}
 	c := b[i]
 	if c == '0' {
-		if !neg && len(b) == 1 {
-			return 0, true
-		}
-		return 0, false
+		return 0, !neg && n == 1
 	}
-	if c < '1' || c > '9' || len(b)-i > 18 {
+	if c < '1' || c > '9' || n-i > 18 {
 		return 0, false
 	}
 	v := int64(c - '0')
-	for i++; i < len(b); i++ {
+	for i++; i < n; i++ {
 		d := b[i] - '0'
 		if d > 9 {
 			return 0, false
@@ -155,40 +162,112 @@ func parseFastInt64(b []byte) (int64, bool) {
 	return v, true
 }
 
-// selectInt narrows sel by an integer comparison through the int64 kernel.
+func matchIntOp(op Op, v, ival int64) bool {
+	switch op {
+	case OpEQ:
+		return v == ival
+	case OpNE:
+		return v != ival
+	case OpLT:
+		return v < ival
+	case OpLE:
+		return v <= ival
+	case OpGT:
+		return v > ival
+	default: // OpGE
+		return v >= ival
+	}
+}
+
+// selectInt narrows sel by an integer comparison in a single fused pass:
+// canonical <=18-digit integers are parsed and compared in registers without
+// materializing a column buffer, and non-canonical cells fall back inline.
 func (e *PushEval) selectInt(p *Pushdown, t *pushTerm, b *RowBatch, lo, hi int, sel, dst []uint16) ([]uint16, error) {
 	n := hi - lo
-	vals, nulls := e.vals[:n], e.nulls[:columnbatch.NullWords(n)]
-	clear(nulls)
-	exc := e.exc[:0]
-	hasNulls := false
 	col := &p.columns[t.col]
 	colName := col.name
-	isViews := len(b.views) != 0
+	op := t.op
+	ival := t.ival
+	out := dst
+	if len(b.views) != 0 {
+		views := b.views
+		if sel == nil {
+			for r := 0; r < n; r++ {
+				doc := views[2*(lo+r)+1]
+				val, found, ok := topField(doc, colName)
+				if ok {
+					if !found {
+						continue
+					}
+					if v, fastOK := parseFastInt64(val); fastOK {
+						if matchIntOp(op, v, ival) {
+							out = append(out, uint16(r))
+						}
+						continue
+					}
+					if e.compare(t, vibejson.RawValue{Src: val}) {
+						out = append(out, uint16(r))
+					}
+					continue
+				}
+				raw, has, err := col.pointer.GetRaw(doc)
+				if err != nil {
+					return nil, fmt.Errorf("tableaccess: row %q: %w", views[2*(lo+r)], err)
+				}
+				if has && e.compare(t, raw) {
+					out = append(out, uint16(r))
+				}
+			}
+		} else {
+			for _, rs := range sel {
+				row := lo + int(rs)
+				doc := views[2*row+1]
+				val, found, ok := topField(doc, colName)
+				if ok {
+					if !found {
+						continue
+					}
+					if v, fastOK := parseFastInt64(val); fastOK {
+						if matchIntOp(op, v, ival) {
+							out = append(out, rs)
+						}
+						continue
+					}
+					if e.compare(t, vibejson.RawValue{Src: val}) {
+						out = append(out, rs)
+					}
+					continue
+				}
+				raw, has, err := col.pointer.GetRaw(doc)
+				if err != nil {
+					return nil, fmt.Errorf("tableaccess: row %q: %w", views[2*row], err)
+				}
+				if has && e.compare(t, raw) {
+					out = append(out, rs)
+				}
+			}
+		}
+		return out, nil
+	}
+	data := b.data
+	off := b.off
 	if sel == nil {
 		for r := 0; r < n; r++ {
 			row := lo + r
-			var doc []byte
-			if isViews {
-				doc = b.views[2*row+1]
-			} else {
-				doc = b.data[b.off[3*row+1]:b.off[3*row+2]]
-			}
-			val, _, ok := topField(doc, colName)
+			doc := data[off[3*row+1]:off[3*row+2]]
+			val, found, ok := topField(doc, colName)
 			if ok {
+				if !found {
+					continue
+				}
 				if v, fastOK := parseFastInt64(val); fastOK {
-					vals[r] = v
+					if matchIntOp(op, v, ival) {
+						out = append(out, uint16(r))
+					}
 					continue
 				}
-				raw := vibejson.RawValue{Src: val}
-				if v, intOK := raw.Int64(); intOK {
-					vals[r] = v
-					continue
-				}
-				nulls[r>>6] |= 1 << (uint(r) & 63)
-				hasNulls = true
-				if k := raw.Kind(); k != document.Invalid && k != document.Null {
-					exc = append(exc, uint16(r))
+				if e.compare(t, vibejson.RawValue{Src: val}) {
+					out = append(out, uint16(r))
 				}
 				continue
 			}
@@ -196,45 +275,27 @@ func (e *PushEval) selectInt(p *Pushdown, t *pushTerm, b *RowBatch, lo, hi int, 
 			if err != nil {
 				return nil, fmt.Errorf("tableaccess: row %q: %w", b.Key(row), err)
 			}
-			if has {
-				if v, intOK := raw.Int64(); intOK {
-					vals[r] = v
-					continue
-				}
-			}
-			nulls[r>>6] |= 1 << (uint(r) & 63)
-			hasNulls = true
-			if has {
-				if k := raw.Kind(); k != document.Invalid && k != document.Null {
-					exc = append(exc, uint16(r))
-				}
+			if has && e.compare(t, raw) {
+				out = append(out, uint16(r))
 			}
 		}
 	} else {
 		for _, rs := range sel {
-			r := int(rs)
-			row := lo + r
-			var doc []byte
-			if isViews {
-				doc = b.views[2*row+1]
-			} else {
-				doc = b.data[b.off[3*row+1]:b.off[3*row+2]]
-			}
-			val, _, ok := topField(doc, colName)
+			row := lo + int(rs)
+			doc := data[off[3*row+1]:off[3*row+2]]
+			val, found, ok := topField(doc, colName)
 			if ok {
+				if !found {
+					continue
+				}
 				if v, fastOK := parseFastInt64(val); fastOK {
-					vals[r] = v
+					if matchIntOp(op, v, ival) {
+						out = append(out, rs)
+					}
 					continue
 				}
-				raw := vibejson.RawValue{Src: val}
-				if v, intOK := raw.Int64(); intOK {
-					vals[r] = v
-					continue
-				}
-				nulls[r>>6] |= 1 << (uint(r) & 63)
-				hasNulls = true
-				if k := raw.Kind(); k != document.Invalid && k != document.Null {
-					exc = append(exc, rs)
+				if e.compare(t, vibejson.RawValue{Src: val}) {
+					out = append(out, rs)
 				}
 				continue
 			}
@@ -242,69 +303,59 @@ func (e *PushEval) selectInt(p *Pushdown, t *pushTerm, b *RowBatch, lo, hi int, 
 			if err != nil {
 				return nil, fmt.Errorf("tableaccess: row %q: %w", b.Key(row), err)
 			}
-			if has {
-				if v, intOK := raw.Int64(); intOK {
-					vals[r] = v
-					continue
-				}
-			}
-			nulls[r>>6] |= 1 << (uint(r) & 63)
-			hasNulls = true
-			if has {
-				if k := raw.Kind(); k != document.Invalid && k != document.Null {
-					exc = append(exc, rs)
-				}
+			if has && e.compare(t, raw) {
+				out = append(out, rs)
 			}
 		}
 	}
-	e.col.ViewInt64(vals, nulls, hasNulls)
-	out := columnbatch.FilterInt64(kernelOp(t.op), &e.col, t.ival, sel, dst)
-	if len(exc) == 0 {
-		e.exc = exc
-		return out, nil
-	}
-	kept := exc[:0]
-	for _, r := range exc {
-		raw, err := e.cell(p, t, b, lo+int(r))
-		if err != nil {
-			return nil, err
-		}
-		if e.compare(t, raw) {
-			kept = append(kept, r)
-		}
-	}
-	e.exc = exc
-	if len(kept) == 0 {
-		return out, nil
-	}
-	// Merge the two ascending runs.
-	merged := e.tmp[:0]
-	i, j := 0, 0
-	for i < len(out) && j < len(kept) {
-		if out[i] < kept[j] {
-			merged = append(merged, out[i])
-			i++
-		} else {
-			merged = append(merged, kept[j])
-			j++
-		}
-	}
-	merged = append(merged, out[i:]...)
-	merged = append(merged, kept[j:]...)
-	e.tmp = merged[:0]
-	return dst[:copy(dst[:len(merged)], merged)], nil
+	return out, nil
 }
 
 // selectScalar narrows sel by a null test or a non-integer comparison.
 func (e *PushEval) selectScalar(p *Pushdown, t *pushTerm, b *RowBatch, lo, hi int, sel, dst []uint16) ([]uint16, error) {
+	col := &p.columns[t.col]
+	colName := col.name
+	op := t.op
 	out := dst
-	test := func(r int) error {
-		raw, err := e.cell(p, t, b, lo+r)
-		if err != nil {
-			return err
+	isViews := len(b.views) != 0
+	var count int
+	if sel == nil {
+		count = hi - lo
+	} else {
+		count = len(sel)
+	}
+	for idx := 0; idx < count; idx++ {
+		var rs uint16
+		if sel == nil {
+			rs = uint16(idx)
+		} else {
+			rs = sel[idx]
+		}
+		row := lo + int(rs)
+		var doc []byte
+		if isViews {
+			doc = b.views[2*row+1]
+		} else {
+			doc = b.data[b.off[3*row+1]:b.off[3*row+2]]
+		}
+		var raw vibejson.RawValue
+		if val, found, ok := topField(doc, colName); ok {
+			if found {
+				raw.Src = val
+			}
+		} else {
+			var has bool
+			var err error
+			raw, has, err = col.pointer.GetRaw(doc)
+			if err != nil {
+				return nil, fmt.Errorf("tableaccess: row %q: %w", b.Key(row), err)
+			}
+			if !has {
+				raw = vibejson.RawValue{}
+			}
 		}
 		var keep bool
-		switch t.op {
+		switch op {
 		case OpIsNull:
 			k := raw.Kind()
 			keep = k == document.Invalid || k == document.Null
@@ -315,21 +366,7 @@ func (e *PushEval) selectScalar(p *Pushdown, t *pushTerm, b *RowBatch, lo, hi in
 			keep = e.compare(t, raw)
 		}
 		if keep {
-			out = append(out, uint16(r))
-		}
-		return nil
-	}
-	if sel == nil {
-		for r := 0; r < hi-lo; r++ {
-			if err := test(r); err != nil {
-				return nil, err
-			}
-		}
-	} else {
-		for _, r := range sel {
-			if err := test(int(r)); err != nil {
-				return nil, err
-			}
+			out = append(out, rs)
 		}
 	}
 	return out, nil
@@ -407,6 +444,12 @@ func (e *PushEval) compare(t *pushTerm, raw vibejson.RawValue) bool {
 			}
 			e.text, s = text, text
 		}
+		if t.op == OpEQ {
+			return bytes.Equal(s, t.lit)
+		}
+		if t.op == OpNE {
+			return !bytes.Equal(s, t.lit)
+		}
 		sign = bytes.Compare(s, t.lit)
 	}
 	return acceptSign(t.op, sign)
@@ -429,40 +472,21 @@ func acceptSign(op Op, sign int) bool {
 	}
 }
 
-func kernelOp(op Op) columnbatch.CompareOp {
-	switch op {
-	case OpEQ:
-		return columnbatch.OpEQ
-	case OpNE:
-		return columnbatch.OpNE
-	case OpLT:
-		return columnbatch.OpLT
-	case OpLE:
-		return columnbatch.OpLE
-	case OpGT:
-		return columnbatch.OpGT
-	default:
-		return columnbatch.OpGE
-	}
-}
-
 // appendProjected appends doc's projection: the projected columns present in
 // doc, in projection order, each with its original value bytes.
 func (p *Pushdown) appendProjected(dst, doc []byte) ([]byte, error) {
 	dst = append(dst, '{')
 	first := true
-	if len(p.project) > 1 && len(p.project) <= maxMultiProject {
+	if pf := p.projFast; pf != nil {
 		var starts, ends [maxMultiProject]int
-		if present, ok := topFieldsInto(doc, p, &starts, &ends); ok {
-			for k, c := range p.project {
-				if present&(1<<uint(k)) == 0 {
-					continue
-				}
+		if present, ok := topFieldsInto(doc, pf, &starts, &ends); ok {
+			for mask := present; mask != 0; mask &= mask - 1 {
+				k := bits.TrailingZeros16(mask)
 				if !first {
 					dst = append(dst, ',')
 				}
 				first = false
-				dst = append(dst, p.columns[c].quoted...)
+				dst = append(dst, pf.quoted[k]...)
 				dst = append(dst, doc[starts[k]:ends[k]]...)
 			}
 			return append(dst, '}'), nil

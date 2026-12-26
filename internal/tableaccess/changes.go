@@ -167,9 +167,20 @@ func (k *Claims) ReadKeys(ctx context.Context, r KeyReader, c *Changes) error {
 func (k *Claims) collect(c *Changes) {
 	k.keys, k.next = k.keys[:0], 0
 	n := c.Len()
-	for i := range n {
-		if c.claims(i) {
+	if n == 0 || (len(c.kinds) == 0 && c.kind == Delete) {
+		k.found = k.found[:0]
+		return
+	}
+	if len(c.kinds) == 0 && c.kind == Insert {
+		k.keys = slices.Grow(k.keys, n)
+		for i := range n {
 			k.keys = append(k.keys, c.new.Key(i))
+		}
+	} else {
+		for i := range n {
+			if c.claims(i) {
+				k.keys = append(k.keys, c.new.Key(i))
+			}
 		}
 	}
 	k.found = slices.Grow(k.found[:0], len(k.keys))[:len(k.keys)]

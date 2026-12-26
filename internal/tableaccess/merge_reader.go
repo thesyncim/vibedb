@@ -38,9 +38,6 @@ type MergeReader struct {
 	eval    PushEval
 	drop    Sink
 	add     func(key, doc []byte) error
-
-	one   [1][]byte
-	found [1]bool
 }
 
 // Reset points the reader at another table and keeps its buffers.
@@ -55,21 +52,26 @@ func (r *MergeReader) lends() bool {
 }
 
 func (r *MergeReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, found []bool) error {
+	lends := r.lends()
+	runStart := -1
 	for i, key := range keys {
 		doc, present, shadowed := r.staged.Lookup(key)
 		if !shadowed {
-			r.one[0] = key
-			if err := r.base.Get(ctx, r.one[:], dst, r.found[:]); err != nil {
-				r.one[0] = nil
+			if runStart < 0 {
+				runStart = i
+			}
+			continue
+		}
+		if runStart >= 0 {
+			if err := r.base.Get(ctx, keys[runStart:i], dst, found[runStart:i]); err != nil {
 				return err
 			}
-			found[i] = r.found[0]
-			continue
+			runStart = -1
 		}
 		found[i] = present
 		switch {
 		case !present:
-		case r.lends():
+		case lends:
 			// A batch is lent or owned as a whole, and doc is only ours for
 			// the call.
 			dst.appendBorrowed(key, append([]byte(nil), doc...))
@@ -77,7 +79,9 @@ func (r *MergeReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, fou
 			dst.Append(key, doc)
 		}
 	}
-	r.one[0] = nil
+	if runStart >= 0 {
+		return r.base.Get(ctx, keys[runStart:], dst, found[runStart:])
+	}
 	return nil
 }
 
@@ -122,10 +126,30 @@ func (r *MergeReader) deliver(b *RowBatch) error {
 // fill it up, so a small table still arrives as one batch.
 func (r *MergeReader) dropWritten(b *RowBatch) error {
 	kept := 0
-	for i := range b.Len() {
-		if _, _, shadowed := r.staged.Lookup(b.Key(i)); !shadowed {
-			b.moveRow(kept, i)
-			kept++
+	staged := r.staged
+	if len(b.views) != 0 {
+		views := b.views
+		n := len(views) / 2
+		for i := range n {
+			if _, _, shadowed := staged.Lookup(views[2*i]); !shadowed {
+				if kept != i {
+					views[2*kept], views[2*kept+1] = views[2*i], views[2*i+1]
+				}
+				kept++
+			}
+		}
+	} else {
+		data := b.data
+		off := b.off
+		n := len(off) / 3
+		for i := range n {
+			if _, _, shadowed := staged.Lookup(data[off[3*i]:off[3*i+1]]); !shadowed {
+				if kept != i {
+					d, s := 3*kept, 3*i
+					off[d], off[d+1], off[d+2] = off[s], off[s+1], off[s+2]
+				}
+				kept++
+			}
 		}
 	}
 	b.truncate(kept)

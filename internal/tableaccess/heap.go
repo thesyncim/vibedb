@@ -22,6 +22,7 @@ type HeapReader struct {
 	bounded   bool
 	rows      int
 	batch     RowBatch
+	viewsHigh int // high-water len(batch.views) during Scan, cleared once on exit
 	batchRows int
 	sink      Sink
 	ctx       context.Context
@@ -69,17 +70,14 @@ func (r *HeapReader) Scan(ctx context.Context, span Span, push *Pushdown, batchR
 	}
 	r.span, r.push, r.batchRows, r.sink, r.ctx, r.err = span, push, batchRows, sink, ctx, nil
 	r.bounded = span.Lower != nil || span.Upper != nil
-	r.rows = 0
+	r.rows, r.viewsHigh = 0, 0
 	r.batch.Reset()
+	if cap(r.batch.views) < 2*batchRows {
+		r.batch.views = make([][]byte, 0, 2*batchRows)
+	}
 	if r.bounded {
-		if cap(r.batch.views) < 2*batchRows {
-			r.batch.views = make([][]byte, 0, 2*batchRows)
-		}
 		r.snap.Range(r.visit)
 	} else {
-		if cap(r.batch.views) < 2*batchRows {
-			r.batch.views = make([][]byte, 0, 2*batchRows)
-		}
 		r.snap.EachChunk(r.visitHeap)
 	}
 	err := r.err
@@ -87,6 +85,11 @@ func (r *HeapReader) Scan(ctx context.Context, span Span, push *Pushdown, batchR
 		err = r.flush()
 	}
 	r.sink, r.ctx, r.push = nil, nil, nil
+	if r.viewsHigh > len(r.batch.views) {
+		n := min(r.viewsHigh, cap(r.batch.views))
+		clear(r.batch.views[:n])
+	}
+	r.viewsHigh = 0
 	r.batch.Reset()
 	if err == ErrStop {
 		return nil
@@ -108,11 +111,14 @@ func (r *HeapReader) visitRow(key string, value vibejson.RawValue) bool {
 		r.err = err
 		return false
 	}
+	if n := len(r.batch.views); n > r.viewsHigh {
+		r.viewsHigh = n
+	}
 	if err := r.flush(); err != nil {
 		r.err = err
 		return false
 	}
-	r.batch.Reset()
+	r.batch.views = r.batch.views[:0]
 	return true
 }
 
@@ -132,22 +138,33 @@ func (r *HeapReader) flush() error {
 // and document view directly, with no per-row callback.
 func (r *HeapReader) visitChunk(_ uint32, chunk *store.Chunk) bool {
 	b := &r.batch
+	views := b.views
+	rows := r.rows
+	batchRows := r.batchRows
 	for live := chunk.Live; live != 0; live &= live - 1 {
 		slot := bits.TrailingZeros64(live)
-		b.views = append(b.views, byteview.Bytes(chunk.Key(slot)), chunk.Raw(slot))
-		if r.rows++; r.rows < r.batchRows {
+		views = append(views, byteview.Bytes(chunk.Key(slot)), chunk.Raw(slot))
+		if rows++; rows < batchRows {
 			continue
 		}
-		r.rows = 0
+		b.views = views
+		if n := len(views); n > r.viewsHigh {
+			r.viewsHigh = n
+		}
+		rows = 0
 		if err := r.ctx.Err(); err != nil {
 			r.err = err
+			r.rows = 0
 			return false
 		}
 		if err := r.flush(); err != nil {
 			r.err = err
+			r.rows = 0
 			return false
 		}
-		b.Reset()
+		views = b.views[:0]
 	}
+	b.views = views
+	r.rows = rows
 	return true
 }

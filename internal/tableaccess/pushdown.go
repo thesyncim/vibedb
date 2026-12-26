@@ -4,10 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Pushdown is what a scan evaluates before rows reach its sink: a
@@ -27,11 +29,27 @@ import (
 // container; numbers by exact decimal value, strings by decoded bytes). A
 // scan that pushes a WHERE down therefore keeps exactly the rows the query
 // would.
+// maxMultiProject caps the single-pass multi-column projection fast path.
+const maxMultiProject = 16
+
+type projFast struct {
+	first  [256]uint16 // bit k set iff project[k]'s name is non-empty and starts with byte b
+	empty  uint16      // bit k set iff project[k]'s name is ""
+	names  [maxMultiProject]string
+	quoted [maxMultiProject][]byte
+}
+
+var (
+	litTrueBytes  = []byte("true")
+	litFalseBytes = []byte("false")
+)
+
 type Pushdown struct {
-	columns []pushColumn
-	terms   []pushTerm
-	project []int                     // nil keeps the whole document
-	blocks  *durable.ProjectionFilter // set by NewColumnScan
+	columns  []pushColumn
+	terms    []pushTerm
+	project  []int                     // nil keeps the whole document
+	projFast *projFast                 // set when 1 < len(project) <= maxMultiProject
+	blocks   *durable.ProjectionFilter // set by NewColumnScan
 }
 
 // NewColumnScan asks a scan for typed columns, named by JSON pointers, instead
@@ -149,17 +167,81 @@ func NewPushdown(names []string, terms []Term, project []int) (*Pushdown, error)
 // NewPushdownColumns compiles a spec whose columns carry their purposes.
 // Names, terms and literals are copied.
 func NewPushdownColumns(columns []Column, terms []Term, project []int) (*Pushdown, error) {
-	p := &Pushdown{columns: make([]pushColumn, len(columns))}
-	for i, c := range columns {
+	// Size flat arenas so names, quoted keys, pointers, and literals share
+	// two pointer-free backing allocations instead of allocating per element.
+	nameBytes := 0
+	for _, c := range columns {
 		if c.Purpose&^purposeMask != 0 {
 			return nil, fmt.Errorf("%w: column %q: purpose %#x", ErrPushdown, c.Name, c.Purpose)
 		}
-		ptr, err := vibejson.CompilePointer(pointerFor(c.Name))
+		// Reserve room for name + "/"+name (plus escapes when needed).
+		nameBytes += len(c.Name) + 1 + len(c.Name)
+		if strings.IndexByte(c.Name, '~') >= 0 || strings.IndexByte(c.Name, '/') >= 0 {
+			nameBytes += len(c.Name)
+		}
+	}
+	byteArenaSize := 0
+	for _, c := range columns {
+		byteArenaSize += len(c.Name) + 3
+	}
+	for _, t := range terms {
+		if (t.Op >= OpEQ && t.Op <= OpGE) && (t.Kind == LitNumber || t.Kind == LitString) {
+			byteArenaSize += len(t.Lit)
+		}
+	}
+	var strBuf []byte
+	if nameBytes > 0 {
+		strBuf = make([]byte, 0, nameBytes)
+	}
+	type nameSpan struct {
+		nameStart, nameEnd int
+		ptrStart, ptrEnd   int
+	}
+	var spansBuf [8]nameSpan
+	spans := spansBuf[:0]
+	if len(columns) > len(spansBuf) {
+		spans = make([]nameSpan, 0, len(columns))
+	}
+	for _, c := range columns {
+		ns := len(strBuf)
+		strBuf = append(strBuf, c.Name...)
+		ne := len(strBuf)
+		ps := len(strBuf)
+		strBuf = append(strBuf, '/')
+		for i := 0; i < len(c.Name); i++ {
+			switch c.Name[i] {
+			case '~':
+				strBuf = append(strBuf, '~', '0')
+			case '/':
+				strBuf = append(strBuf, '~', '1')
+			default:
+				strBuf = append(strBuf, c.Name[i])
+			}
+		}
+		pe := len(strBuf)
+		spans = append(spans, nameSpan{ns, ne, ps, pe})
+	}
+	// strSlab is never mutated again, so substrings are safe and immutable.
+	strSlab := string(strBuf)
+
+	var byteSlab []byte
+	if byteArenaSize > 0 {
+		byteSlab = make([]byte, 0, byteArenaSize)
+	}
+	p := &Pushdown{columns: make([]pushColumn, len(columns))}
+	for i, c := range columns {
+		sp := spans[i]
+		name := strSlab[sp.nameStart:sp.nameEnd]
+		ptrStr := strSlab[sp.ptrStart:sp.ptrEnd]
+		ptr, err := vibejson.CompilePointer(ptrStr)
 		if err != nil {
 			return nil, fmt.Errorf("%w: column %q: %v", ErrPushdown, c.Name, err)
 		}
-		quoted := vibejson.AppendString(nil, c.Name)
-		p.columns[i] = pushColumn{name: c.Name, purpose: c.Purpose, pointer: ptr, quoted: append(quoted, ':')}
+		qs := len(byteSlab)
+		byteSlab = vibejson.AppendString(byteSlab, name)
+		byteSlab = append(byteSlab, ':')
+		qe := len(byteSlab)
+		p.columns[i] = pushColumn{name: name, purpose: c.Purpose, pointer: ptr, quoted: byteSlab[qs:qe:qe]}
 	}
 	p.terms = make([]pushTerm, len(terms))
 	for i, t := range terms {
@@ -167,7 +249,7 @@ func NewPushdownColumns(columns []Column, terms []Term, project []int) (*Pushdow
 			return nil, fmt.Errorf("%w: term %d names column %d of %d", ErrPushdown, i, t.Column, len(columns))
 		}
 		if p.columns[t.Column].purpose&PurposeFilter == 0 {
-			return nil, fmt.Errorf("%w: term %d reads column %q, which is not a filter column", ErrPushdown, i, columns[t.Column].Name)
+			return nil, fmt.Errorf("%w: term %d reads column %q, which is not a filter column", ErrPushdown, i, p.columns[t.Column].name)
 		}
 		pt := pushTerm{col: t.Column, op: t.Op, kind: t.Kind}
 		switch t.Op {
@@ -177,7 +259,7 @@ func NewPushdownColumns(columns []Column, terms []Term, project []int) (*Pushdow
 			switch t.Kind {
 			case LitNull:
 			case LitBool:
-				switch string(t.Lit) {
+				switch byteview.String(t.Lit) {
 				case "true":
 					pt.bval = true
 				case "false":
@@ -189,10 +271,16 @@ func NewPushdownColumns(columns []Column, terms []Term, project []int) (*Pushdow
 				if _, ok := raw.NumberBytes(); !ok {
 					return nil, fmt.Errorf("%w: term %d: number literal %q", ErrPushdown, i, t.Lit)
 				}
-				pt.lit = append([]byte(nil), t.Lit...)
+				ls := len(byteSlab)
+				byteSlab = append(byteSlab, t.Lit...)
+				le := len(byteSlab)
+				pt.lit = byteSlab[ls:le:le]
 				pt.ival, pt.isInt = raw.Int64()
 			case LitString:
-				pt.lit = append([]byte{}, t.Lit...)
+				ls := len(byteSlab)
+				byteSlab = append(byteSlab, t.Lit...)
+				le := len(byteSlab)
+				pt.lit = byteSlab[ls:le:le]
 			default:
 				return nil, fmt.Errorf("%w: term %d: literal kind %d", ErrPushdown, i, t.Kind)
 			}
@@ -209,25 +297,23 @@ func NewPushdownColumns(columns []Column, terms []Term, project []int) (*Pushdow
 			}
 			p.project[i] = c
 		}
-	}
-	return p, nil
-}
-
-// pointerFor spells a top-level field name as a JSON Pointer.
-func pointerFor(name string) string {
-	buf := make([]byte, 0, len(name)+1)
-	buf = append(buf, '/')
-	for i := 0; i < len(name); i++ {
-		switch name[i] {
-		case '~':
-			buf = append(buf, '~', '0')
-		case '/':
-			buf = append(buf, '~', '1')
-		default:
-			buf = append(buf, name[i])
+		if len(p.project) > 1 && len(p.project) <= maxMultiProject {
+			pf := new(projFast)
+			for k, c := range p.project {
+				col := &p.columns[c]
+				pf.names[k] = col.name
+				pf.quoted[k] = col.quoted
+				bit := uint16(1) << uint(k)
+				if len(col.name) == 0 {
+					pf.empty |= bit
+				} else {
+					pf.first[col.name[0]] |= bit
+				}
+			}
+			p.projFast = pf
 		}
 	}
-	return string(buf)
+	return p, nil
 }
 
 // Filters reports whether the spec drops any row.
@@ -319,7 +405,11 @@ func PushdownFromFilter(terms []filterterm.Term, project []string) (*Pushdown, e
 			case filterterm.LitNull:
 				t.Kind = LitNull
 			case filterterm.LitBool:
-				t.Kind, t.Lit = LitBool, []byte(strconv.FormatBool(ft.Bool))
+				if ft.Bool {
+					t.Kind, t.Lit = LitBool, litTrueBytes
+				} else {
+					t.Kind, t.Lit = LitBool, litFalseBytes
+				}
 			case filterterm.LitNumber:
 				t.Kind, t.Lit = LitNumber, ft.Text
 			case filterterm.LitString:
