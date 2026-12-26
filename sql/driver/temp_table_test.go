@@ -726,3 +726,28 @@ func TestTempTableAlterDefaultGuards(t *testing.T) {
 		t.Fatalf("generated drop default = %v, want ErrInvalidTableDefinition", err)
 	}
 }
+
+func TestTempTableASSelectErrorLeavesConnUsable(t *testing.T) {
+	ctx := context.Background()
+	db, _ := openTempTestDB(t)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatalf("conn: %v", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE src_rows (id INT PRIMARY KEY, v INT)`); err != nil {
+		t.Fatalf("create src_rows: %v", err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO src_rows (id, v) VALUES (1, 0)`); err != nil {
+		t.Fatalf("insert src_rows: %v", err)
+	}
+	// Runtime error during row iteration must close both rowset and prepared stmt.
+	if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE bad_ctas AS SELECT 1 / v AS q FROM src_rows`); err == nil {
+		t.Fatal("expected division-by-zero error in CREATE TEMP TABLE AS SELECT")
+	}
+	var got int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM src_rows`).Scan(&got); err != nil || got != 1 {
+		t.Fatalf("conn unusable after failed CTAS: (%d, %v), want (1, nil)", got, err)
+	}
+}
