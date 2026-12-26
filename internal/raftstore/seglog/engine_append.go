@@ -56,25 +56,26 @@ func (e *Engine) PersistWave(w Wave) error {
 		e.metaMu.Unlock()
 		return err
 	}
-	var batchGroupsStack [16]*engineGroup
-	var batchGroups []*engineGroup
-	if len(w.Batches) <= len(batchGroupsStack) {
-		batchGroups = batchGroupsStack[:len(w.Batches)]
+	var batchGroups batchGroupCache
+	var batchGroupsPtr *batchGroupCache
+	if len(w.Batches) <= len(batchGroups.groups) {
+		batchGroups.count = len(w.Batches)
 		for i := range w.Batches {
-			batchGroups[i] = e.groups[w.Batches[i].GroupID]
+			batchGroups.groups[i] = e.groups[w.Batches[i].GroupID]
 		}
+		batchGroupsPtr = &batchGroups
 	}
-	if e.waveLimit == 0 || len(e.waves)-e.reclaimedWaveStatesWithGroups(w.Batches, batchGroups)+1 > e.waveLimit {
+	if e.waveLimit == 0 || len(e.waves)-e.reclaimedWaveStatesWithGroups(w.Batches, batchGroupsPtr)+1 > e.waveLimit {
 		e.metaMu.Unlock()
 		return errBoundsWaveIDs
 	}
-	frame, _, events, err := e.prepareWaveWithGroups(w, true, batchGroups)
+	frame, _, events, err := e.prepareWaveWithGroups(w, true, batchGroupsPtr)
 	if err != nil {
 		e.metaMu.Unlock()
 		return err
 	}
 	entriesFit := e.ensureWaveEntryCapacity(w)
-	if !entriesFit || !e.waveFitsActiveWithGroups(w, len(frame), len(events), batchGroups) {
+	if !entriesFit || !e.waveFitsActiveWithGroups(w, len(frame), len(events), batchGroupsPtr) {
 		if e.log.activeOffset == segmentHeaderBytes {
 			if e.sealPending {
 				e.metaMu.Unlock()
@@ -102,7 +103,7 @@ func (e *Engine) PersistWave(w Wave) error {
 			e.metaMu.Unlock()
 			return err
 		}
-		if !e.ensureWaveEntryCapacity(w) || !e.waveFitsActiveWithGroups(w, len(frame), len(events), batchGroups) {
+		if !e.ensureWaveEntryCapacity(w) || !e.waveFitsActiveWithGroups(w, len(frame), len(events), batchGroupsPtr) {
 			// Frozen locations remain in the group indexes until the asynchronous
 			// seal publishes its compact routes. The device sequencer waits on the
 			// seal and retries the exact WaveID; no accepted Ready is discarded.
@@ -111,7 +112,7 @@ func (e *Engine) PersistWave(w Wave) error {
 		}
 	}
 	for i := range w.Batches {
-		g := batchGroupAt(e.groups, batchGroups, w.Batches[i].GroupID, i)
+		g := batchGroupsPtr.at(e.groups, w.Batches[i].GroupID, i)
 		if !e.activeBuild.touch(g, e.log.state.ActiveID) {
 			e.metaMu.Unlock()
 			return errBoundsBuildTouch
@@ -173,7 +174,7 @@ func (e *Engine) PersistWave(w Wave) error {
 	}
 	newGroup := false
 	for i := range w.Batches {
-		if g := batchGroupAt(e.groups, batchGroups, w.Batches[i].GroupID, i); g != nil {
+		if g := batchGroupsPtr.at(e.groups, w.Batches[i].GroupID, i); g != nil {
 			if g.meta.seq.Load() == 0 {
 				newGroup = true
 			}
@@ -188,9 +189,14 @@ func (e *Engine) PersistWave(w Wave) error {
 	return nil
 }
 
-func batchGroupAt(groups map[uint64]*engineGroup, cached []*engineGroup, id uint64, i int) *engineGroup {
-	if cached != nil {
-		return cached[i]
+type batchGroupCache struct {
+	groups [16]*engineGroup
+	count  int
+}
+
+func (c *batchGroupCache) at(groups map[uint64]*engineGroup, id uint64, i int) *engineGroup {
+	if c != nil && i < c.count {
+		return c.groups[i]
 	}
 	return groups[id]
 }
@@ -199,7 +205,7 @@ func (e *Engine) waveFitsActive(w Wave, frameBytes, events int) bool {
 	return e.waveFitsActiveWithGroups(w, frameBytes, events, nil)
 }
 
-func (e *Engine) waveFitsActiveWithGroups(w Wave, frameBytes, events int, cached []*engineGroup) bool {
+func (e *Engine) waveFitsActiveWithGroups(w Wave, frameBytes, events int, cached *batchGroupCache) bool {
 	if e.sealHeadroom == 0 || frameBytes < 0 || events < 0 ||
 		len(e.log.events)+events > cap(e.log.events) ||
 		e.log.activeOffset > e.log.state.SegmentCapacity-e.sealHeadroom ||
@@ -209,7 +215,7 @@ func (e *Engine) waveFitsActiveWithGroups(w Wave, frameBytes, events int, cached
 	missingBuildGroups := 0
 	for i := range w.Batches {
 		batch := &w.Batches[i]
-		group := batchGroupAt(e.groups, cached, batch.GroupID, i)
+		group := cached.at(e.groups, batch.GroupID, i)
 		if group == nil || len(group.Entries)-replacementCount(group.Entries, batch.ReplaceFrom)+len(batch.Entries) > cap(group.Entries) {
 			return false
 		}
@@ -224,10 +230,10 @@ func (e *Engine) reclaimedWaveStates(batches []ReadyBatch) int {
 	return e.reclaimedWaveStatesWithGroups(batches, nil)
 }
 
-func (e *Engine) reclaimedWaveStatesWithGroups(batches []ReadyBatch, cached []*engineGroup) int {
+func (e *Engine) reclaimedWaveStatesWithGroups(batches []ReadyBatch, cached *batchGroupCache) int {
 	reclaimed := 0
 	for i := range batches {
-		group := batchGroupAt(e.groups, cached, batches[i].GroupID, i)
+		group := cached.at(e.groups, batches[i].GroupID, i)
 		if group == nil || group.latestWaveID == (WaveID{}) {
 			continue
 		}
@@ -235,7 +241,7 @@ func (e *Engine) reclaimedWaveStatesWithGroups(batches []ReadyBatch, cached []*e
 		seen := false
 		refs := uint32(0)
 		for j := 0; j < i; j++ {
-			other := batchGroupAt(e.groups, cached, batches[j].GroupID, j)
+			other := cached.at(e.groups, batches[j].GroupID, j)
 			if other != nil && other.latestWaveID == old {
 				seen = true
 				break
@@ -245,7 +251,7 @@ func (e *Engine) reclaimedWaveStatesWithGroups(batches []ReadyBatch, cached []*e
 			continue
 		}
 		for j := i; j < len(batches); j++ {
-			other := batchGroupAt(e.groups, cached, batches[j].GroupID, j)
+			other := cached.at(e.groups, batches[j].GroupID, j)
 			if other != nil && other.latestWaveID == old {
 				refs++
 			}
@@ -261,7 +267,7 @@ func (e *Engine) prepareWave(w Wave, validateState bool) ([]byte, [32]byte, []se
 	return e.prepareWaveWithGroups(w, validateState, nil)
 }
 
-func (e *Engine) prepareWaveWithGroups(w Wave, validateState bool, cached []*engineGroup) ([]byte, [32]byte, []segmentEvent, error) {
+func (e *Engine) prepareWaveWithGroups(w Wave, validateState bool, cached *batchGroupCache) ([]byte, [32]byte, []segmentEvent, error) {
 	e.frameBuf = e.frameBuf[:0]
 	encodedBytes, eventCount, err := waveSize(w)
 	if err != nil {
@@ -276,7 +282,7 @@ func (e *Engine) prepareWaveWithGroups(w Wave, validateState bool, cached []*eng
 	if validateState {
 		missing := 0
 		for i := range w.Batches {
-			group := batchGroupAt(e.groups, cached, w.Batches[i].GroupID, i)
+			group := cached.at(e.groups, w.Batches[i].GroupID, i)
 			if group == nil || group.buildSegmentID != e.log.state.ActiveID {
 				missing++
 			}
@@ -296,7 +302,7 @@ func (e *Engine) prepareWaveWithGroups(w Wave, validateState bool, cached []*eng
 		if batch.GroupID == 0 || batch.GroupID == engineWaveGroup || batch.GroupID <= previousGroup {
 			return nil, [32]byte{}, nil, ErrRaftState
 		}
-		group := batchGroupAt(e.groups, cached, batch.GroupID, batchIndex)
+		group := cached.at(e.groups, batch.GroupID, batchIndex)
 		if validateState && group == nil {
 			return nil, [32]byte{}, nil, errBoundsUnknownGroup
 		}

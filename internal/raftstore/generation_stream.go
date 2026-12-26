@@ -41,9 +41,15 @@ type generationScratch struct {
 	sequence          uint64
 	previous          [sha256.Size]byte
 	chunks            []generationScratchChunk
-	pending           []*pb.Entry
+	pending           retainedEntryBatch
 	pendingPlainBytes int
 	pendingFootprint  int64
+	payloadBuf        []byte
+	recordBuf         []byte
+	readBuf           []byte
+	chunkBatch        retainedEntryBatch
+	encodeWS          recordEncodeWorkspace
+	decodeWS          recordDecodeWorkspace
 	hard              *pb.HardState
 	first             uint64
 	last              uint64
@@ -70,9 +76,59 @@ func newGenerationScratch(
 		store: store, incarnation: incarnation,
 		initialEnd: store.current.walEnd, writeOffset: store.current.walEnd,
 		sequence: store.current.recordSequence, previous: store.current.chainDigest,
-		first: baseIndex + 1, last: baseIndex,
+		decodeWS: newRecordDecodeWorkspace(store.header),
+		first:    baseIndex + 1, last: baseIndex,
 		baseTerm: baseTerm, baseKnown: baseKnown, lastTerm: baseTerm,
 	}, nil
+}
+
+func (scratch *generationScratch) clearBuffers() {
+	if scratch == nil {
+		return
+	}
+	scratch.pending.clear()
+	scratch.chunkBatch.clear()
+	clear(scratch.payloadBuf[:cap(scratch.payloadBuf)])
+	scratch.payloadBuf = scratch.payloadBuf[:0]
+	clear(scratch.recordBuf[:cap(scratch.recordBuf)])
+	scratch.recordBuf = scratch.recordBuf[:0]
+	clear(scratch.readBuf[:cap(scratch.readBuf)])
+	scratch.readBuf = scratch.readBuf[:0]
+	clear(scratch.encodeWS.aad[:cap(scratch.encodeWS.aad)])
+	clear(scratch.encodeWS.tagContext[:])
+	clear(scratch.encodeWS.crypto.sequence[:])
+	clear(scratch.encodeWS.crypto.sum[:])
+	clear(scratch.decodeWS.aad[:cap(scratch.decodeWS.aad)])
+	clear(scratch.decodeWS.plaintext[:cap(scratch.decodeWS.plaintext)])
+	clear(scratch.decodeWS.tagContext[:])
+	clear(scratch.decodeWS.crypto.sequence[:])
+	clear(scratch.decodeWS.crypto.sum[:])
+}
+
+func validateGenerationRetainedBatch(batch *retainedEntryBatch, options normalizedOptions) error {
+	count := batch.len()
+	if count > MaxReadyEntries || uint64(count) > options.maxEntries {
+		return fmt.Errorf("%w: Ready entry count", ErrBounds)
+	}
+	var previousIndex uint64
+	var previousTerm uint64
+	var batchBytes int64
+	for ordinal := range count {
+		entry := batch.entries[ordinal]
+		if entry.index == 0 || entry.index == math.MaxUint64 ||
+			entry.term == 0 || entry.term == math.MaxUint64 ||
+			entry.entryType < pb.EntryNormal || entry.entryType > pb.EntryConfChangeV2 ||
+			(ordinal != 0 && (entry.index != previousIndex+1 ||
+				entry.term < previousTerm)) ||
+			uint64(entry.dataLen) > raftmodel.MaxProposalBytes ||
+			batchBytes > int64(raftmodel.MaxUncommittedEntriesSize)-int64(entry.dataLen) {
+			return fmt.Errorf("%w: malformed entry ordinal %d", ErrInvalid, ordinal)
+		}
+		previousIndex = entry.index
+		previousTerm = entry.term
+		batchBytes += int64(entry.dataLen)
+	}
+	return nil
 }
 
 func validateGenerationReadyEntries(entries []*pb.Entry, options normalizedOptions) error {
@@ -100,8 +156,10 @@ func validateGenerationReadyEntries(entries []*pb.Entry, options normalizedOptio
 	return nil
 }
 
-func (scratch *generationScratch) applyEntries(
-	entries []*pb.Entry,
+func (scratch *generationScratch) applyBatchRange(
+	batch *retainedEntryBatch,
+	startPos int,
+	endPos int,
 	committed uint64,
 ) error {
 	if scratch == nil || scratch.store == nil || scratch.first == 0 ||
@@ -110,24 +168,25 @@ func (scratch *generationScratch) applyEntries(
 		return fmt.Errorf("%w: invalid generation scratch image", ErrCorrupt)
 	}
 	options := scratch.store.options
-	if len(entries) == 0 {
+	count := endPos - startPos
+	if count == 0 {
 		return nil
 	}
-	start := entries[0].GetIndex()
+	start := batch.entries[startPos].index
 	if start < scratch.first || start > scratch.last+1 {
 		return fmt.Errorf("%w: entries start %d outside [%d,%d]",
 			ErrInvalid, start, scratch.first, scratch.last+1)
 	}
 	boundaryTerm, err := scratch.term(start - 1)
-	if err != nil || entries[0].GetTerm() < boundaryTerm {
+	if err != nil || batch.entries[startPos].term < boundaryTerm {
 		return fmt.Errorf("%w: entry term decreases across retained boundary", ErrInvalid)
 	}
-	overlapLast := entries[len(entries)-1].GetIndex()
+	overlapLast := batch.entries[endPos-1].index
 	if overlapLast > scratch.last {
 		overlapLast = scratch.last
 	}
 	if start <= overlapLast {
-		if err := scratch.compareOverlap(start, overlapLast, entries, committed); err != nil {
+		if err := scratch.compareOverlapBatch(start, overlapLast, batch, startPos, committed); err != nil {
 			return err
 		}
 	}
@@ -135,63 +194,61 @@ func (scratch *generationScratch) applyEntries(
 	if err != nil {
 		return err
 	}
-	newBytes := entriesFootprint(entries)
+	newBytes := batch.footprintFrom(startPos)
 	nextLive := scratch.liveBytes - removedBytes + newBytes
-	newCount := start - scratch.first + uint64(len(entries))
+	newCount := start - scratch.first + uint64(count)
 	if nextLive < 0 || nextLive > options.maxLiveBytes || newCount > options.maxEntries {
 		return fmt.Errorf("%w: generation scratch live geometry", ErrBounds)
 	}
 	if err := scratch.truncate(start); err != nil {
 		return err
 	}
-	if err := scratch.append(entries); err != nil {
+	if err := scratch.appendBatchRange(batch, startPos, endPos); err != nil {
 		return err
 	}
 	scratch.liveBytes = nextLive
-	scratch.last = entries[len(entries)-1].GetIndex()
-	scratch.lastTerm = entries[len(entries)-1].GetTerm()
+	scratch.last = batch.entries[endPos-1].index
+	scratch.lastTerm = batch.entries[endPos-1].term
 	return nil
 }
 
-// project applies one already-validated historical Ready to the logical suffix
-// above the future checkpoint. The term at the checkpoint is historical state:
-// it can be absent or lower than the final snapshot term until a later Ready
-// regrows or overwrites that index.
-func (scratch *generationScratch) project(
-	entries []*pb.Entry,
+// projectBatch applies one already-validated historical Ready to the logical
+// suffix above the future checkpoint. The term at the checkpoint is historical
+// state: it can be absent or lower than the final snapshot term until a later
+// Ready regrows or overwrites that index.
+func (scratch *generationScratch) projectBatch(
+	batch *retainedEntryBatch,
 	committed uint64,
 ) error {
-	if len(entries) == 0 {
+	count := batch.len()
+	if count == 0 {
 		return nil
 	}
 	baseIndex := scratch.first - 1
-	start := entries[0].GetIndex()
-	last := entries[len(entries)-1].GetIndex()
+	start := batch.entries[0].index
+	last := batch.entries[count-1].index
 	if start > baseIndex {
-		return scratch.applyEntries(entries, committed)
+		return scratch.applyBatchRange(batch, 0, count, committed)
 	}
 	overlapLast := last
 	if overlapLast > scratch.last {
 		overlapLast = scratch.last
 	}
 	if start <= overlapLast {
-		if err := scratch.compareOverlap(start, overlapLast, entries, committed); err != nil {
+		if err := scratch.compareOverlapBatch(start, overlapLast, batch, 0, committed); err != nil {
 			return err
 		}
 	}
 	baseKnown := last >= baseIndex
 	var baseTerm uint64
 	if baseKnown {
-		baseTerm = entries[baseIndex-start].GetTerm()
+		baseTerm = batch.entries[baseIndex-start].term
 	}
 	scratch.reset(baseTerm, baseKnown)
-	if last == baseIndex {
+	if last <= baseIndex {
 		return nil
 	}
-	if last < baseIndex {
-		return nil
-	}
-	return scratch.applyEntries(entries[baseIndex+1-start:], committed)
+	return scratch.applyBatchRange(batch, int(baseIndex+1-start), count, committed)
 }
 
 func (scratch *generationScratch) reset(baseTerm uint64, baseKnown bool) {
@@ -208,10 +265,11 @@ func (scratch *generationScratch) reset(baseTerm uint64, baseKnown bool) {
 	scratch.liveBytes = 0
 }
 
-func (scratch *generationScratch) compareOverlap(
+func (scratch *generationScratch) compareOverlapBatch(
 	first uint64,
 	last uint64,
-	replacements []*pb.Entry,
+	replacements *retainedEntryBatch,
+	replStart int,
 	committed uint64,
 ) error {
 	for _, chunk := range scratch.chunks {
@@ -221,36 +279,39 @@ func (scratch *generationScratch) compareOverlap(
 		if chunk.first > last {
 			break
 		}
-		entries, err := scratch.readChunk(chunk)
-		if err != nil {
+		if err := scratch.readChunkInto(chunk, &scratch.chunkBatch); err != nil {
 			return err
 		}
-		for _, existing := range entries {
-			index := existing.GetIndex()
+		for i := range scratch.chunkBatch.len() {
+			existing := scratch.chunkBatch.entries[i]
+			index := existing.index
 			if index < first || index > last {
 				continue
 			}
-			replacement := replacements[index-first]
-			equal := entriesSemanticallyEqual(existing, replacement)
-			if existing.GetTerm() == replacement.GetTerm() && !equal {
+			replPos := replStart + int(index-first)
+			replacement := replacements.entries[replPos]
+			equal := scratch.chunkBatch.entrySemanticallyEqual(i, replacement, replacements.dataOf(replPos))
+			if existing.term == replacement.term && !equal {
 				return fmt.Errorf("%w: entry %d changes bytes within term %d",
-					ErrCorrupt, index, replacement.GetTerm())
+					ErrCorrupt, index, replacement.term)
 			}
 			if index <= committed && !equal {
 				return fmt.Errorf("%w: entry %d overwrites committed prefix", ErrInvalid, index)
 			}
 		}
 	}
-	for _, existing := range scratch.pending {
-		index := existing.GetIndex()
+	for i := range scratch.pending.len() {
+		existing := scratch.pending.entries[i]
+		index := existing.index
 		if index < first || index > last {
 			continue
 		}
-		replacement := replacements[index-first]
-		equal := entriesSemanticallyEqual(existing, replacement)
-		if existing.GetTerm() == replacement.GetTerm() && !equal {
+		replPos := replStart + int(index-first)
+		replacement := replacements.entries[replPos]
+		equal := scratch.pending.entrySemanticallyEqual(i, replacement, replacements.dataOf(replPos))
+		if existing.term == replacement.term && !equal {
 			return fmt.Errorf("%w: entry %d changes bytes within term %d",
-				ErrCorrupt, index, replacement.GetTerm())
+				ErrCorrupt, index, replacement.term)
 		}
 		if index <= committed && !equal {
 			return fmt.Errorf("%w: entry %d overwrites committed prefix", ErrInvalid, index)
@@ -276,17 +337,16 @@ func (scratch *generationScratch) term(index uint64) (uint64, error) {
 		if index < chunk.first || index > chunk.last {
 			continue
 		}
-		entries, err := scratch.readChunk(chunk)
-		if err != nil {
+		if err := scratch.readChunkInto(chunk, &scratch.chunkBatch); err != nil {
 			return 0, err
 		}
-		return entries[index-chunk.first].GetTerm(), nil
+		return scratch.chunkBatch.entries[index-chunk.first].term, nil
 	}
-	if len(scratch.pending) != 0 {
-		first := scratch.pending[0].GetIndex()
-		last := scratch.pending[len(scratch.pending)-1].GetIndex()
+	if n := scratch.pending.len(); n != 0 {
+		first := scratch.pending.entries[0].index
+		last := scratch.pending.entries[n-1].index
 		if index >= first && index <= last {
-			return scratch.pending[index-first].GetTerm(), nil
+			return scratch.pending.entries[index-first].term, nil
 		}
 	}
 	return 0, ErrCorrupt
@@ -305,20 +365,19 @@ func (scratch *generationScratch) footprintFrom(index uint64) (int64, error) {
 			result += chunk.footprint
 			continue
 		}
-		entries, err := scratch.readChunk(chunk)
-		if err != nil {
+		if err := scratch.readChunkInto(chunk, &scratch.chunkBatch); err != nil {
 			return 0, err
 		}
-		result += entriesFootprint(entries[index-chunk.first:])
+		result += scratch.chunkBatch.footprintFrom(int(index - chunk.first))
 	}
-	if len(scratch.pending) != 0 {
-		first := scratch.pending[0].GetIndex()
-		last := scratch.pending[len(scratch.pending)-1].GetIndex()
+	if n := scratch.pending.len(); n != 0 {
+		first := scratch.pending.entries[0].index
+		last := scratch.pending.entries[n-1].index
 		switch {
 		case index <= first:
 			result += scratch.pendingFootprint
 		case index <= last:
-			result += entriesFootprint(scratch.pending[index-first:])
+			result += scratch.pending.footprintFrom(int(index - first))
 		}
 	}
 	return result, nil
@@ -341,29 +400,27 @@ func (scratch *generationScratch) truncate(index uint64) error {
 			scratch.chunks = scratch.chunks[:position]
 			return nil
 		}
-		entries, err := scratch.readChunk(chunk)
-		if err != nil {
+		if err := scratch.readChunkInto(chunk, &scratch.chunkBatch); err != nil {
 			return err
 		}
-		keep := entries[:index-chunk.first]
+		keep := int(index - chunk.first)
 		scratch.clearPending()
 		clear(scratch.chunks[position+1:])
 		scratch.chunks = scratch.chunks[:position]
 		scratch.writeOffset = chunk.offset
 		scratch.sequence = chunk.sequence - 1
 		scratch.previous = chunk.previous
-		if err := scratch.append(keep); err != nil {
+		if err := scratch.appendBatchRange(&scratch.chunkBatch, 0, keep); err != nil {
 			return err
 		}
 		return nil
 	}
-	if len(scratch.pending) != 0 {
-		first := scratch.pending[0].GetIndex()
-		last := scratch.pending[len(scratch.pending)-1].GetIndex()
+	if n := scratch.pending.len(); n != 0 {
+		first := scratch.pending.entries[0].index
+		last := scratch.pending.entries[n-1].index
 		if index >= first && index <= last {
 			keep := int(index - first)
-			clear(scratch.pending[keep:])
-			scratch.pending = scratch.pending[:keep]
+			scratch.pending.truncate(keep)
 			scratch.recountPending()
 			return nil
 		}
@@ -371,19 +428,22 @@ func (scratch *generationScratch) truncate(index uint64) error {
 	return ErrCorrupt
 }
 
-func (scratch *generationScratch) append(entries []*pb.Entry) error {
-	for _, entry := range entries {
-		if !scratch.pendingCanAppend(entry) && len(scratch.pending) != 0 {
+func (scratch *generationScratch) appendBatchRange(batch *retainedEntryBatch, startPos, endPos int) error {
+	for i := startPos; i < endPos; i++ {
+		entry := batch.entries[i]
+		dataLen := int(entry.dataLen)
+		if !scratch.pendingCanAppend(dataLen) && scratch.pending.len() != 0 {
 			if err := scratch.flushPending(); err != nil {
 				return err
 			}
 		}
-		if !scratch.pendingCanAppend(entry) {
+		if !scratch.pendingCanAppend(dataLen) {
 			return ErrBounds
 		}
-		cloned := cloneEntry(entry)
-		scratch.pending = append(scratch.pending, cloned)
-		entryBytes := 32 + len(cloned.GetData())
+		if err := scratch.pending.appendRaw(entry.entryType, entry.term, entry.index, batch.dataOf(i)); err != nil {
+			return err
+		}
+		entryBytes := 32 + dataLen
 		if scratch.pendingPlainBytes == 0 {
 			scratch.pendingPlainBytes = retainedPayloadHeaderBytes
 		}
@@ -393,38 +453,41 @@ func (scratch *generationScratch) append(entries []*pb.Entry) error {
 	return nil
 }
 
-func (scratch *generationScratch) pendingCanAppend(entry *pb.Entry) bool {
-	if entry == nil || len(scratch.pending) >= MaxReadyEntries {
+func (scratch *generationScratch) pendingCanAppend(dataLen int) bool {
+	if scratch.pending.len() >= MaxReadyEntries {
 		return false
 	}
 	plainBytes := scratch.pendingPlainBytes
 	if plainBytes == 0 {
 		plainBytes = retainedPayloadHeaderBytes
 	}
-	plainBytes += 32 + len(entry.GetData())
+	plainBytes += 32 + dataLen
 	if generationRecordBytes(plainBytes, len(scratch.store.header.keyID)) >
 		scratch.store.options.maxRecordBytes {
 		return false
 	}
-	return len(scratch.pending) == 0 || plainBytes <= DefaultGenerationRetainedChunkBytes
+	return scratch.pending.len() == 0 || plainBytes <= DefaultGenerationRetainedChunkBytes
 }
 
 func (scratch *generationScratch) flushPending() error {
-	if len(scratch.pending) == 0 {
+	if scratch.pending.len() == 0 {
 		return nil
 	}
-	payload, err := marshalRetainedEntries(scratch.pending)
+	payload, err := appendRetainedEntryBatch(scratch.payloadBuf[:0], &scratch.pending)
 	if err != nil {
 		return err
 	}
+	scratch.payloadBuf = payload
 	sequence := scratch.sequence + 1
-	record, digest, _, err := marshalRecord(
+	record, digest, _, err := marshalRecordInto(
+		scratch.recordBuf, &scratch.encodeWS,
 		recordKindRetainedEntries, 0, sequence, scratch.incarnation, 0,
 		scratch.previous, payload, scratch.store.header, scratch.store.options,
 	)
 	if err != nil {
 		return err
 	}
+	scratch.recordBuf = record
 	end, ok := addInt64(scratch.writeOffset, len(record))
 	if !ok || end > scratch.store.options.maxFileBytes {
 		return ErrFull
@@ -436,8 +499,8 @@ func (scratch *generationScratch) flushPending() error {
 	}
 	scratch.chunks = append(scratch.chunks, generationScratchChunk{
 		offset: scratch.writeOffset, total: len(record),
-		first:    scratch.pending[0].GetIndex(),
-		last:     scratch.pending[len(scratch.pending)-1].GetIndex(),
+		first:    scratch.pending.entries[0].index,
+		last:     scratch.pending.entries[scratch.pending.len()-1].index,
 		sequence: sequence, previous: scratch.previous, digest: digest,
 		footprint: scratch.pendingFootprint,
 	})
@@ -449,8 +512,7 @@ func (scratch *generationScratch) flushPending() error {
 }
 
 func (scratch *generationScratch) clearPending() {
-	clear(scratch.pending)
-	scratch.pending = scratch.pending[:0]
+	scratch.pending.reset()
 	scratch.pendingPlainBytes = 0
 	scratch.pendingFootprint = 0
 }
@@ -458,41 +520,58 @@ func (scratch *generationScratch) clearPending() {
 func (scratch *generationScratch) recountPending() {
 	scratch.pendingPlainBytes = 0
 	scratch.pendingFootprint = 0
-	if len(scratch.pending) == 0 {
+	if scratch.pending.len() == 0 {
 		return
 	}
 	scratch.pendingPlainBytes = retainedPayloadHeaderBytes
-	for _, entry := range scratch.pending {
-		entryBytes := 32 + len(entry.GetData())
+	for i := range scratch.pending.len() {
+		entryBytes := 32 + int(scratch.pending.entries[i].dataLen)
 		scratch.pendingPlainBytes += entryBytes
 		scratch.pendingFootprint += int64(entryBytes)
 	}
 }
 
-func (scratch *generationScratch) readChunk(
+func (scratch *generationScratch) readChunkInto(
 	chunk generationScratchChunk,
-) ([]*pb.Entry, error) {
-	data := make([]byte, chunk.total)
+	dst *retainedEntryBatch,
+) error {
+	if cap(scratch.readBuf) < chunk.total {
+		scratch.readBuf = make([]byte, chunk.total)
+	}
+	data := scratch.readBuf[:chunk.total]
 	n, err := scratch.store.file.ReadAt(data, chunk.offset)
 	if err != nil || n != len(data) {
-		return nil, fmt.Errorf("%w: read generation scratch chunk: %v", ErrCorrupt, err)
+		return fmt.Errorf("%w: read generation scratch chunk: %v", ErrCorrupt, err)
 	}
-	record, err := unmarshalRecord(data, scratch.store.header, scratch.store.options)
+	if len(data) < recordPrefixBytes {
+		return fmt.Errorf("%w: short record", ErrCorrupt)
+	}
+	envelope, err := inspectRecordPrefixWithWorkspace(
+		data[:recordPrefixBytes], scratch.store.header, scratch.store.options, &scratch.decodeWS,
+	)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	record, err := unmarshalInspectedRecord(
+		data, envelope, scratch.store.header, &scratch.decodeWS,
+	)
+	if err != nil {
+		return err
 	}
 	if record.envelope.kind != recordKindRetainedEntries ||
 		record.envelope.sequence != chunk.sequence ||
 		record.envelope.incarnation != scratch.incarnation ||
 		record.envelope.previous != chunk.previous || record.digest != chunk.digest {
-		return nil, fmt.Errorf("%w: generation scratch identity", ErrCorrupt)
+		return fmt.Errorf("%w: generation scratch identity", ErrCorrupt)
 	}
-	entries, err := unmarshalRetainedEntriesView(record.payload, scratch.store.options)
-	if err != nil || len(entries) == 0 || entries[0].GetIndex() != chunk.first ||
-		entries[len(entries)-1].GetIndex() != chunk.last {
-		return nil, errors.Join(ErrCorrupt, err)
+	if err := unmarshalRetainedEntryBatchInto(dst, record.payload, scratch.store.options, false); err != nil {
+		return errors.Join(ErrCorrupt, err)
 	}
-	return entries, nil
+	if dst.len() == 0 || dst.entries[0].index != chunk.first ||
+		dst.entries[dst.len()-1].index != chunk.last {
+		return ErrCorrupt
+	}
+	return nil
 }
 
 // replaySourceIntoGeneration validates the exact captured current-slot cut and
@@ -517,6 +596,10 @@ func (builder *GenerationBuilder) replaySourceIntoGeneration(
 	)
 	var prefix [recordPrefixBytes]byte
 	var recordData []byte
+	var retainedBatch retainedEntryBatch
+	var readyBatch retainedEntryBatch
+	var scratch *generationScratch
+	finished := false
 	decodeWorkspace := newRecordDecodeWorkspace(header)
 	defer func() {
 		clear(prefix[:])
@@ -526,9 +609,13 @@ func (builder *GenerationBuilder) replaySourceIntoGeneration(
 		clear(decodeWorkspace.tagContext[:])
 		clear(decodeWorkspace.crypto.sequence[:])
 		clear(decodeWorkspace.crypto.sum[:])
+		retainedBatch.clear()
+		readyBatch.clear()
+		if !finished && scratch != nil {
+			scratch.clearBuffers()
+		}
 	}()
 	previousDigest := header.headerDigest
-	var scratch *generationScratch
 	var sourceHard *pb.HardState
 	var sourceFirst uint64
 	var sourceLast uint64
@@ -634,33 +721,33 @@ func (builder *GenerationBuilder) replaySourceIntoGeneration(
 				return nil, headerState{}, fmt.Errorf("%w: retained source incarnation",
 					ErrGenerationSource)
 			}
-			entries, decodeErr := unmarshalRetainedEntriesView(record.payload, builder.options)
-			if decodeErr != nil || len(entries) == 0 ||
-				entries[0].GetIndex() != sourceLast+1 {
+			if decodeErr := unmarshalRetainedEntryBatchInto(&retainedBatch, record.payload, builder.options, false); decodeErr != nil ||
+				retainedBatch.len() == 0 || retainedBatch.entries[0].index != sourceLast+1 {
 				return nil, headerState{}, errors.Join(ErrGenerationSource, decodeErr)
 			}
-			if validateErr := validateGenerationReadyEntries(entries, builder.options); validateErr != nil {
+			if validateErr := validateGenerationRetainedBatch(&retainedBatch, builder.options); validateErr != nil {
 				return nil, headerState{}, errors.Join(ErrGenerationSource, validateErr)
 			}
-			if entries[0].GetTerm() < sourceLastTerm {
+			if retainedBatch.entries[0].term < sourceLastTerm {
 				return nil, headerState{}, fmt.Errorf("%w: retained source term regression",
 					ErrGenerationSource)
 			}
-			if projectErr := scratch.project(entries, sourceHard.GetCommit()); projectErr != nil {
+			if projectErr := scratch.projectBatch(&retainedBatch, sourceHard.GetCommit()); projectErr != nil {
 				return nil, headerState{}, errors.Join(ErrGenerationSource, projectErr)
 			}
-			for _, entry := range entries {
-				footprint := uint64(32 + len(entry.GetData()))
+			for i := range retainedBatch.len() {
+				entry := retainedBatch.entries[i]
+				footprint := uint64(32 + uint64(entry.dataLen))
 				if retainedCount == math.MaxUint64 ||
 					retainedBytes > math.MaxUint64-footprint {
 					return nil, headerState{}, ErrBounds
 				}
-				retainedHash.add(entry)
+				retainedHash.addRetained(entry, retainedBatch.dataOf(i))
 				retainedCount++
 				retainedBytes += footprint
 			}
-			sourceLast = entries[len(entries)-1].GetIndex()
-			sourceLastTerm = entries[len(entries)-1].GetTerm()
+			sourceLast = retainedBatch.entries[retainedBatch.len()-1].index
+			sourceLastTerm = retainedBatch.entries[retainedBatch.len()-1].term
 
 		case record.envelope.kind == recordKindGenerationSeal && scratch != nil:
 			if builder.parentBinding == ([sha256.Size]byte{}) || sourceGenerationSeen ||
@@ -746,8 +833,15 @@ func (builder *GenerationBuilder) replaySourceIntoGeneration(
 						ErrGenerationSource, sourceHard.GetCommit(), nextLast,
 					)
 				}
-				if projectErr := scratch.project(
-					payload.entries, sourceHard.GetCommit(),
+				readyBatch.reset()
+				for _, entry := range payload.entries {
+					if appendErr := readyBatch.appendRaw(entry.GetType(), entry.GetTerm(), entry.GetIndex(), entry.GetData()); appendErr != nil {
+						return nil, headerState{}, fmt.Errorf("%w: source Ready %d: %w",
+							ErrGenerationSource, sequence, appendErr)
+					}
+				}
+				if projectErr := scratch.projectBatch(
+					&readyBatch, sourceHard.GetCommit(),
 				); projectErr != nil {
 					return nil, headerState{}, fmt.Errorf("%w: source Ready %d: %w",
 						ErrGenerationSource, sequence, projectErr)
@@ -831,6 +925,7 @@ func (builder *GenerationBuilder) replaySourceIntoGeneration(
 	scratch.hard = sourceHard
 	scratch.sourceFirst = sourceFirst
 	scratch.sourceLast = sourceLast
+	finished = true
 	return scratch, header, nil
 }
 
@@ -839,6 +934,7 @@ func (builder *GenerationBuilder) finishGenerationScratch(
 	scratch *generationScratch,
 	sourceHeader headerState,
 ) error {
+	defer scratch.clearBuffers()
 	if err := scratch.flushPending(); err != nil {
 		return err
 	}
@@ -874,17 +970,17 @@ func (builder *GenerationBuilder) finishGenerationScratch(
 			chunk.sequence != sequence+1 || chunk.previous != previous {
 			return fmt.Errorf("%w: generation scratch chain", ErrCorrupt)
 		}
-		entries, err := scratch.readChunk(chunk)
-		if err != nil {
+		if err := scratch.readChunkInto(chunk, &scratch.chunkBatch); err != nil {
 			return err
 		}
-		for _, entry := range entries {
-			footprint := uint64(32 + len(entry.GetData()))
+		for i := range scratch.chunkBatch.len() {
+			entry := scratch.chunkBatch.entries[i]
+			footprint := uint64(32 + uint64(entry.dataLen))
 			if retainedCount == math.MaxUint64 ||
 				retainedBytes > math.MaxUint64-footprint {
 				return ErrBounds
 			}
-			retainedHash.add(entry)
+			retainedHash.addRetained(entry, scratch.chunkBatch.dataOf(i))
 			retainedCount++
 			retainedBytes += footprint
 		}
@@ -928,18 +1024,21 @@ func (builder *GenerationBuilder) finishGenerationScratch(
 	if err := validateGenerationSealStatic(seal); err != nil {
 		return err
 	}
-	sealPayload, err := marshalGenerationSeal(seal)
+	var sealBuf [generationSealPayloadBytes]byte
+	sealPayload, err := appendGenerationSeal(sealBuf[:0], seal)
 	if err != nil {
 		return err
 	}
 	sequence++
-	sealRecord, sealDigest, _, err := marshalRecord(
+	sealRecord, sealDigest, _, err := marshalRecordInto(
+		scratch.recordBuf, &scratch.encodeWS,
 		recordKindGenerationSeal, 0, sequence, builder.current.currentIncarnation,
 		0, previous, sealPayload, stage.header, stage.options,
 	)
 	if err != nil {
 		return err
 	}
+	scratch.recordBuf = sealRecord
 	end, ok := addInt64(offset, len(sealRecord))
 	if !ok || end > stage.options.maxFileBytes || sequence > stage.options.maxRecords {
 		return ErrFull

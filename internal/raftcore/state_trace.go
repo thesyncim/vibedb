@@ -255,15 +255,17 @@ func traceSendMessage(r *raft, m *raftpb.Message) {
 		return
 	}
 
-	prop := map[string]any{}
+	var prop map[string]any
 
 	var evt stateMachineEventType
 	switch m.GetType() {
 	case raftpb.MsgApp:
 		evt = rsmSendAppendEntriesRequest
 		if p, exist := r.trk.Progress[m.GetFrom()]; exist {
-			prop["match"] = p.Match
-			prop["next"] = p.Next
+			prop = map[string]any{
+				"match": p.Match,
+				"next":  p.Next,
+			}
 		}
 
 	case raftpb.MsgHeartbeat, raftpb.MsgSnap:
