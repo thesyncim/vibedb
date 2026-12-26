@@ -341,7 +341,7 @@ func (bs *BatchProbeSession) ProbeProjectedMany(
 			}
 			switch disposition {
 			case primaryUnifiedOverlayValue:
-				if !storeio.ProjectRow(value, projKeys, dst[i*fields:]) {
+				if !storeio.ProjectRow(value, projKeys, dst[i*fields:], false) {
 					return false, nil
 				}
 				found[i] = true

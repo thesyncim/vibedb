@@ -179,6 +179,9 @@ type primaryUnifiedOverlay struct {
 	// base. Records remain readable until a reader-free publication can recycle
 	// the arena; generations above folded are the next checkpoint's dirty set.
 	folded atomic.Uint64
+	// folds counts the calls that took records out of the bucket directory. A
+	// reader of several leaves compares it to tell whether it missed some.
+	folds atomic.Uint64
 	// foldCount, foldInline, and foldOverflow record the strictly increasing
 	// sequence of non-recycled fold boundaries since the last recycle. Only
 	// folds that consumed at least one newer overlay record append a boundary,

@@ -2,6 +2,7 @@ package driver
 
 import (
 	"bytes"
+	"math"
 	"strconv"
 	"strings"
 
@@ -13,20 +14,49 @@ import (
 )
 
 // directRead answers a SELECT of columns by the integer primary key of a row
-// table with rows encoded for the wire straight from the stored columns.
+// table, one key or a range of them, with rows encoded for the wire straight
+// from the stored columns.
 type directRead struct {
 	epoch *catalogLayoutEpoch // the tables that it was planned for
 	table *durable.Table      // nil when the statement needs the executor
 
 	key   string
-	value sqlast.Operand
+	value sqlast.Operand // the key, unless there are bounds
 	cols  []string
+
+	bounds []directBound // of a range of keys
+	limit  *sqlast.Operand
 
 	vals    []durable.PointFieldValue
 	scratch durable.PointFieldScratch
 	doc     []byte // a row that has not reached the columns yet
 	text    []byte
+
+	span         durable.FieldRangeScratch
+	lower, upper []byte
+
+	// The range being read.
+	out     []byte
+	start   int
+	rows    int64
+	oids    []int32
+	formats []int16
 }
+
+// directBound is one side of a range of keys.
+type directBound struct {
+	op    sqlast.CmpOp
+	value sqlast.Operand
+}
+
+const (
+	// directRangeBytes is how much of a reply is worth holding back until the
+	// rows turn out to be of one moment. The executor streams longer ones.
+	directRangeBytes = 32 << 10
+	// directRangeAttempts is how often a range is read again after a write
+	// moved its rows.
+	directRangeAttempts = 4
+)
 
 // directRead returns the plan of s for the current tables.
 func (s *stmt) directRead() *directRead {
@@ -62,19 +92,29 @@ func (d *directRead) plan(s *stmt, t *table) {
 	}
 	if from := &sel.From[0]; len(sel.From) != 1 || from.Query != nil || sel.With != nil || sel.Set != nil ||
 		sel.Distinct || sel.DistinctGrouped || len(sel.GroupBy) != 0 || sel.Having != nil ||
-		len(sel.Windows) != 0 || len(sel.OrderBy) != 0 || sel.Limit != nil || sel.Offset != nil ||
-		sel.LockMode != 0 || sel.Correlation != nil {
+		len(sel.Windows) != 0 || sel.Offset != nil || sel.LockMode != 0 || sel.Correlation != nil ||
+		!strings.HasPrefix(meta.PrimaryKey, "/") {
 		return
 	}
-	w := sel.Where
-	if w == nil || w.Kind != sqlast.ExprCompare || w.Op != sqlast.OpEq || w.Negated || w.RightPath != nil ||
-		w.Subquery != nil || w.ScalarLeft != nil || w.ScalarRight != nil || w.Agg != sqlast.AggNone {
+	key := meta.PrimaryKey[1:]
+	d.bounds = appendDirectBounds(d.bounds, sel.Where, key)
+	switch {
+	case len(d.bounds) == 0:
 		return
-	}
-	key, ok := directColumn(w.Path)
-	if !ok || "/"+key != meta.PrimaryKey {
+	case d.bounds[0].op == sqlast.OpEq:
+		if len(d.bounds) != 1 || len(sel.OrderBy) != 0 || sel.Limit != nil {
+			return
+		}
+		d.value, d.bounds = d.bounds[0].value, nil
+	case len(d.bounds) == 1 && sel.Limit == nil || len(sel.OrderBy) > 1:
 		return
+	case len(sel.OrderBy) == 1:
+		term := &sel.OrderBy[0]
+		if name, ok := directColumn(term.Path); !ok || name != key || term.Desc || term.Scalar != nil || term.Output != 0 {
+			return
+		}
 	}
+	d.limit = sel.Limit
 	names := make(map[string]bool, len(meta.Schema.Fields))
 	var all []string
 	for i := range meta.Schema.Fields {
@@ -116,9 +156,42 @@ func (d *directRead) plan(s *stmt, t *table) {
 	if len(cols) == 0 || len(cols) > dirtyJSONMaxProjCols || len(cols) != len(headers) {
 		return
 	}
-	d.key, d.value, d.cols = key, w.Value, cols
+	d.key, d.cols = key, cols
 	d.vals = make([]durable.PointFieldValue, len(cols))
+	d.scratch.KeepRaw = true
 	d.table = t.collection
+}
+
+// appendDirectBounds adds the comparisons of key with a value that w is made
+// of, or returns nothing when it has other parts.
+func appendDirectBounds(dst []directBound, w *sqlast.Expr, key string) []directBound {
+	if w == nil || w.Negated || w.Subquery != nil || w.ScalarLeft != nil || w.ScalarRight != nil ||
+		w.Agg != sqlast.AggNone || w.RightPath != nil {
+		return nil
+	}
+	if w.Kind == sqlast.ExprAnd {
+		for _, kid := range w.Kids {
+			if dst = appendDirectBounds(dst, kid, key); dst == nil {
+				return nil
+			}
+		}
+		for i := range dst {
+			if dst[i].op == sqlast.OpEq {
+				return nil
+			}
+		}
+		return dst
+	}
+	if name, ok := directColumn(w.Path); !ok || name != key {
+		return nil
+	}
+	switch {
+	case w.Kind == sqlast.ExprBetween && len(w.List) == 2:
+		return append(dst, directBound{sqlast.OpGe, w.List[0]}, directBound{sqlast.OpLe, w.List[1]})
+	case w.Kind == sqlast.ExprCompare && w.Op != sqlast.OpNe:
+		return append(dst, directBound{w.Op, w.Value})
+	}
+	return nil
 }
 
 func directColumn(path *sqlast.PathExpr) (string, bool) {
@@ -128,9 +201,12 @@ func directColumn(path *sqlast.PathExpr) (string, bool) {
 	return path.Segments[0].Key, true
 }
 
-// append adds the row of the key to dst as a DataRow. ok is false, and dst as
+// append adds the row of the key, or those of the range, to dst as a DataRow. ok is false, and dst as
 // it was, when the executor must answer.
 func (d *directRead) append(dst []byte, oids []int32, formats []int16, params [2]int64, paramCount int) (out []byte, rows int64, ok bool) {
+	if d.bounds != nil {
+		return d.appendRange(dst, oids, formats, params, paramCount)
+	}
 	n, ok := extractVRS1Int64OperandRaw(d.value, params, paramCount)
 	if !ok || len(oids) != len(d.cols) {
 		return dst, 0, false
@@ -152,7 +228,7 @@ func (d *directRead) append(dst []byte, oids []int32, formats []int16, params [2
 	}
 	out, start := pgv3enc.BeginDataRow(dst, uint16(len(oids)))
 	for i := range d.vals {
-		if out, ok = appendDirectValue(out, &d.vals[i], oids[i], pgDirectFormatFor(formats, i)); !ok {
+		if out, ok = d.appendValue(out, &d.vals[i], oids[i], pgDirectFormatFor(formats, i)); !ok {
 			return dst, 0, false
 		}
 	}
@@ -160,6 +236,111 @@ func (d *directRead) append(dst []byte, oids []int32, formats []int16, params [2
 		return dst, 0, false
 	}
 	return pgv3enc.FinishDataRow(out, start), 1, true
+}
+
+// appendRange is append for a range of keys.
+func (d *directRead) appendRange(dst []byte, oids []int32, formats []int16, params [2]int64, paramCount int) (out []byte, rows int64, ok bool) {
+	if len(oids) != len(d.cols) {
+		return dst, 0, false
+	}
+	low, high, limit := int64(math.MinInt64), int64(math.MaxInt64), int64(-1)
+	empty := false
+	for i := range d.bounds {
+		n, ok := extractVRS1Int64OperandRaw(d.bounds[i].value, params, paramCount)
+		if !ok {
+			return dst, 0, false
+		}
+		switch d.bounds[i].op {
+		case sqlast.OpGt:
+			if empty = empty || n == math.MaxInt64; !empty {
+				low = max(low, n+1)
+			}
+		case sqlast.OpGe:
+			low = max(low, n)
+		case sqlast.OpLt:
+			if empty = empty || n == math.MinInt64; !empty {
+				high = min(high, n-1)
+			}
+		case sqlast.OpLe:
+			high = min(high, n)
+		default:
+			return dst, 0, false
+		}
+	}
+	if d.limit != nil {
+		if limit, ok = extractVRS1Int64OperandRaw(*d.limit, params, paramCount); !ok || limit < 0 {
+			return dst, 0, false
+		}
+	}
+	if empty || low > high || limit == 0 {
+		return dst, 0, true
+	}
+	var number [24]byte
+	if d.lower, ok = orderedkey.AppendNumber(d.lower[:0], strconv.AppendInt(number[:0], low, 10), orderedkey.Ascending); !ok {
+		return dst, 0, false
+	}
+	if d.upper, ok = orderedkey.AppendNumber(d.upper[:0], strconv.AppendInt(number[:0], high, 10), orderedkey.Ascending); !ok {
+		return dst, 0, false
+	}
+	d.upper = append(d.upper, 0) // the next key there could be
+	d.start, d.oids, d.formats = len(dst), oids, formats
+	ok = false
+	for range directRangeAttempts {
+		d.out, d.rows = dst, 0
+		if ok = d.table.ProjectRangeFields(
+			d.lower, d.upper, int(min(limit, math.MaxInt)), d.cols, &d.span, d,
+		); ok || d.rows < 0 {
+			break
+		}
+	}
+	out, rows = d.out, d.rows
+	d.out, d.oids, d.formats = nil, nil, nil
+	if !ok {
+		return dst, 0, false
+	}
+	return out, rows, true
+}
+
+// VisitFieldBlock implements [durable.FieldRangeVisitor].
+func (d *directRead) VisitFieldBlock(block *durable.FieldBlock, first, last int) bool {
+	for r := first; r < last; r++ {
+		out, start := pgv3enc.BeginDataRow(d.out, uint16(len(d.oids)))
+		for i := range d.oids {
+			var ok bool
+			if out, ok = d.appendValue(out, block.Value(i, r), d.oids[i], pgDirectFormatFor(d.formats, i)); !ok {
+				return d.refuse()
+			}
+		}
+		if len(out)-d.start > directRangeBytes {
+			return d.refuse()
+		}
+		d.out = pgv3enc.FinishDataRow(out, start)
+	}
+	d.rows += int64(last - first)
+	return true
+}
+
+// VisitFields implements [durable.FieldRangeVisitor].
+func (d *directRead) VisitFields(fields []durable.PointFieldValue) bool {
+	out, start := pgv3enc.BeginDataRow(d.out, uint16(len(d.oids)))
+	for i := range fields {
+		var ok bool
+		if out, ok = d.appendValue(out, &fields[i], d.oids[i], pgDirectFormatFor(d.formats, i)); !ok {
+			return d.refuse()
+		}
+	}
+	if len(out)-d.start > directRangeBytes {
+		return d.refuse()
+	}
+	d.out = pgv3enc.FinishDataRow(out, start)
+	d.rows++
+	return true
+}
+
+// refuse ends the read of a range that only the executor can answer.
+func (d *directRead) refuse() bool {
+	d.rows = -1
+	return false
 }
 
 // appendDocument is append for a row written since its leaf was packed.
@@ -176,14 +357,13 @@ func (d *directRead) appendDocument(dst, key []byte, oids []int32, formats []int
 	if !scanFlatJSONSpans(doc, d.cols, spans[:len(d.cols)]) {
 		return dst, 0, false
 	}
-	d.text = d.text[:0]
 	out, start := pgv3enc.BeginDataRow(dst, uint16(len(oids)))
 	for i := range d.cols {
 		v, ok := d.token(doc[spans[i].start:spans[i].end])
 		if !ok {
 			return dst, 0, false
 		}
-		if out, ok = appendDirectValue(out, &v, oids[i], pgDirectFormatFor(formats, i)); !ok {
+		if out, ok = d.appendValue(out, &v, oids[i], pgDirectFormatFor(formats, i)); !ok {
 			return dst, 0, false
 		}
 	}
@@ -204,9 +384,7 @@ func (d *directRead) token(tok []byte) (v durable.PointFieldValue, ok bool) {
 			return v, false
 		}
 		if v.Text = tok[1 : len(tok)-1]; bytes.IndexByte(v.Text, '\\') >= 0 {
-			d.text, ok = unescapeJSONStringBytes(d.text[:0], tok)
-			v.Text = d.text
-			return v, ok
+			v.Kind, v.Raw = durable.PointFieldRaw, tok
 		}
 		return v, true
 	case tok[0] == 'n':
@@ -226,7 +404,7 @@ func (d *directRead) token(tok []byte) (v durable.PointFieldValue, ok bool) {
 	return v, false
 }
 
-func appendDirectValue(dst []byte, v *durable.PointFieldValue, oid int32, format int16) ([]byte, bool) {
+func (d *directRead) appendValue(dst []byte, v *durable.PointFieldValue, oid int32, format int16) ([]byte, bool) {
 	switch v.Kind {
 	case durable.PointFieldMissing, durable.PointFieldNull:
 		return pgv3enc.AppendNull(dst), true
@@ -240,6 +418,13 @@ func appendDirectValue(dst []byte, v *durable.PointFieldValue, oid int32, format
 	case durable.PointFieldString:
 		return appendPGDirectText(dst, v.Text, oid, format)
 	case durable.PointFieldRaw:
+		if len(v.Raw) != 0 && v.Raw[0] == '"' {
+			var ok bool
+			if d.text, ok = unescapeJSONStringBytes(d.text[:0], v.Raw); !ok || oid == pgDirectOIDJSON {
+				return dst, false
+			}
+			return appendPGDirectText(dst, d.text, oid, format)
+		}
 		if oid != pgDirectOIDFloat8 || len(v.Raw) == 0 || v.Raw[0] != '-' && (v.Raw[0] < '0' || v.Raw[0] > '9') {
 			return dst, false
 		}

@@ -839,8 +839,8 @@ func TestVRS1WireDirectContiguousRangeAndMutatedCountAll(t *testing.T) {
 		return out, int64(h - l)
 	}
 
-	// Warm wire frame cache once.
-	dst, _, _, err = pAsc.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, nil, [2]int64{10, 73}, 2, nil)
+	// Warm wire frame cache once, with a range too long for the stored columns.
+	dst, _, _, err = pAsc.WriteDirectPGv3Int64(ctx, dst[:0], colOIDs, nil, [2]int64{1, 2500}, 2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

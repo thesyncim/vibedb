@@ -162,7 +162,9 @@ func (p *Prepared) WriteDirectPGv3Int64(
 
 	if d := s.directRead(); d != nil {
 		out, rows, ok := d.append(dst, colOIDs, formats, params, paramCount)
-		return out, rows, ok, nil
+		if ok || d.bounds == nil {
+			return out, rows, ok, nil
+		}
 	}
 
 	vc := s.vrs1Cache

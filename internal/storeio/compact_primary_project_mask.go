@@ -60,6 +60,11 @@ type maskShapeState struct {
 // and queries on a single goroutine; never retains page-cache slices after
 // ExtractMaskColumnsInto returns except copied template bytes.
 type MaskProjectScratch struct {
+	// KeepRaw delivers scalars that have no kind of their own, which are
+	// numbers with a fraction or an exponent and strings with escapes, as
+	// CompactPointRaw instead of declining the leaf.
+	KeepRaw bool
+
 	cache     [maxMaskCachedShapes]maskShapeTemplate
 	cacheNext int
 	// Per-leaf decoded shape mappings and stream headers.
@@ -110,6 +115,11 @@ func (sc *MaskProjectScratch) Key(ri int) []byte {
 // from sc until the next call reusing sc.
 func (sc *MaskProjectScratch) Col(ci, ri int) CompactPointValue {
 	return sc.cols[ci*sc.rowCount+ri]
+}
+
+// Value is Col without a copy.
+func (sc *MaskProjectScratch) Value(ci, ri int) *CompactPointValue {
+	return &sc.cols[ci*sc.rowCount+ri]
 }
 
 // Scrub zeroes retained value and key buffers while preserving capacity.
@@ -474,7 +484,7 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 				var val CompactPointValue
 				var ok bool
 				if hasVCC1 && (st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD) {
-					val, ok = decodeMaskDirectHoleVCC1(*st, h, rank, ord, &sc.shapeVCCRefs[s], &sc.valueBuf)
+					val, ok = decodeMaskDirectHoleVCC1(*st, h, rank, ord, &sc.shapeVCCRefs[s], &sc.valueBuf, sc.KeepRaw)
 				} else if packedAt := st.packedDeltaOffset(); packedAt >= 0 && sc.shapeTplIdx[s] < maxMaskCachedShapes {
 					ti := sc.shapeTplIdx[s]
 					bit := uint16(1) << uint(ti)
@@ -489,7 +499,7 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 						} else {
 							start := len(sc.valueBuf)
 							if sc.valueBuf, ok = st.appendPrefixInteger(sc.valueBuf, iv); ok {
-								val, ok = parseCompactPointRaw(sc.valueBuf[start:])
+								val, ok = parseCompactPointScalar(sc.valueBuf[start:], sc.KeepRaw)
 							}
 						}
 					} else {
@@ -507,10 +517,10 @@ func (v *CompactPrimaryStripeView) decodeMaskColumns(
 					out, ok = sc.seqState[ti].appendValue(sc.valueBuf, st, coord)
 					if ok {
 						sc.valueBuf = out
-						val, ok = parseCompactPointRaw(out[start:])
+						val, ok = parseCompactPointScalar(out[start:], sc.KeepRaw)
 					}
 				} else {
-					val, ok = decodeMaskDirectHole(*st, coord, &sc.valueBuf)
+					val, ok = decodeMaskDirectHole(*st, coord, &sc.valueBuf, sc.KeepRaw)
 				}
 				if !ok {
 					sc.rowCount = 0
@@ -1015,7 +1025,7 @@ func packedDeltaIntegerSeq(
 	return value, block, steps, value, bitPos, true
 }
 
-func decodeMaskDirectHole(stream compactStreamView, coord int, valueBuf *[]byte) (CompactPointValue, bool) {
+func decodeMaskDirectHole(stream compactStreamView, coord int, valueBuf *[]byte, keepRaw bool) (CompactPointValue, bool) {
 	switch stream.kind {
 	case compactStreamFOR:
 		if len(stream.data) < 8 {
@@ -1052,7 +1062,7 @@ func decodeMaskDirectHole(stream compactStreamView, coord int, valueBuf *[]byte)
 		return CompactPointValue{}, false
 	}
 	*valueBuf = out
-	return parseCompactPointRaw(out[start:])
+	return parseCompactPointScalar(out[start:], keepRaw)
 }
 
 func decodeMaskDirectHoleVCC1(
@@ -1060,6 +1070,7 @@ func decodeMaskDirectHoleVCC1(
 	hole, rank, ord int,
 	vccRefs *[vccMaxRefHoles]compactStreamView,
 	valueBuf *[]byte,
+	keepRaw bool,
 ) (CompactPointValue, bool) {
 	coord := stream.shapeCoordinate(rank, ord)
 	if stream.kind == compactStreamCrossDelta && len(stream.data) >= vccCrossDeltaHdrBytes && stream.data[3]&vccStreamFlagDate == 0 {
@@ -1080,7 +1091,7 @@ func decodeMaskDirectHoleVCC1(
 		return CompactPointValue{}, false
 	}
 	*valueBuf = out
-	return parseCompactPointRaw(out[start:])
+	return parseCompactPointScalar(out[start:], keepRaw)
 }
 
 func appendMaskHoleVCC1(
