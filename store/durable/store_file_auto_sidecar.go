@@ -5,11 +5,11 @@ import (
 	"errors"
 	"os"
 	"sort"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -692,7 +692,7 @@ func discoverAutoSidecarOptions(s *Snapshot) (SidecarBundleOptions, bool) {
 	}
 	defer cursor.Close()
 
-	kinds := make(map[string]sampleColKind)
+	var kinds bytemap.Table[sampleColKind]
 	var docBuf []byte
 	sampled := 0
 	for sampled < autoSidecarMaxSampleDocs {
@@ -708,26 +708,28 @@ func discoverAutoSidecarOptions(s *Snapshot) (SidecarBundleOptions, bool) {
 				continue
 			}
 			sampled++
-			scanTopLevelJSONKinds(docBuf, kinds)
+			scanTopLevelJSONKinds(docBuf, &kinds)
 		}
 		if err := cursor.NextLeaf(); err != nil {
 			break
 		}
 	}
-	if len(kinds) == 0 {
+	if kinds.Len() == 0 {
 		return SidecarBundleOptions{}, false
 	}
-	names := make([]string, 0, len(kinds))
-	for k := range kinds {
-		names = append(names, k)
-	}
+	names := make([]string, 0, kinds.Len())
+	kinds.Iterate(func(k []byte, _ sampleColKind) bool {
+		names = append(names, string(k))
+		return true
+	})
 	sort.Strings(names)
 
 	var opts SidecarBundleOptions
 	opts.MaxCard = AutoSidecarDefaultMaxCard
 	for _, k := range names {
 		ptr := "/" + k
-		switch kinds[k] {
+		kind, _ := kinds.GetString(k)
+		switch kind {
 		case sampleKindInt:
 			if len(opts.IntCols) < autoSidecarMaxIntCols {
 				opts.IntCols = append(opts.IntCols, ptr)
@@ -825,7 +827,40 @@ func skipAutoJSONValue(b []byte, i int) (int, bool) {
 	}
 }
 
-func scanTopLevelJSONKinds(doc []byte, kinds map[string]sampleColKind) {
+func parseAutoJSONInt64Ok(val []byte) bool {
+	if len(val) == 0 {
+		return false
+	}
+	i := 0
+	neg := false
+	if val[0] == '-' {
+		neg = true
+		i = 1
+		if i >= len(val) {
+			return false
+		}
+	}
+	const maxPos = uint64(1<<63 - 1)
+	const maxNeg = uint64(1 << 63)
+	limit := maxPos
+	if neg {
+		limit = maxNeg
+	}
+	var acc uint64
+	for ; i < len(val); i++ {
+		d := val[i] - '0'
+		if d > 9 {
+			return false
+		}
+		if acc > (limit-uint64(d))/10 {
+			return false
+		}
+		acc = acc*10 + uint64(d)
+	}
+	return true
+}
+
+func scanTopLevelJSONKinds(doc []byte, kinds *bytemap.Table[sampleColKind]) {
 	i := skipAutoJSONWS(doc, 0)
 	if i >= len(doc) || doc[i] != '{' {
 		return
@@ -853,31 +888,34 @@ func scanTopLevelJSONKinds(doc []byte, kinds map[string]sampleColKind) {
 		if !kEsc && len(keyRaw) > 0 && keyRaw[0] != '_' {
 			val := doc[vStart:vEnd]
 			if !bytes.Equal(val, bsiNullLiteral) && len(val) > 0 {
-				k := string(keyRaw)
-				cur := kinds[k]
+				cur, _ := kinds.Get(keyRaw)
 				if cur != sampleKindMixed {
+					var next sampleColKind
 					switch val[0] {
 					case '"':
 						// Bound automatic dict string length to <= 64 bytes.
 						if len(val) <= 66 && !bytes.ContainsRune(val[1:len(val)-1], '\\') {
 							if cur == sampleKindUnknown || cur == sampleKindStr {
-								kinds[k] = sampleKindStr
+								next = sampleKindStr
 							} else {
-								kinds[k] = sampleKindMixed
+								next = sampleKindMixed
 							}
 						} else {
-							kinds[k] = sampleKindMixed
+							next = sampleKindMixed
 						}
 					case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-						if _, err := strconv.ParseInt(string(val), 10, 64); err != nil {
-							kinds[k] = sampleKindMixed
+						if !parseAutoJSONInt64Ok(val) {
+							next = sampleKindMixed
 						} else if cur == sampleKindUnknown || cur == sampleKindInt {
-							kinds[k] = sampleKindInt
+							next = sampleKindInt
 						} else {
-							kinds[k] = sampleKindMixed
+							next = sampleKindMixed
 						}
 					default:
-						kinds[k] = sampleKindMixed
+						next = sampleKindMixed
+					}
+					if next != cur {
+						kinds.Put(keyRaw, next)
 					}
 				}
 			}

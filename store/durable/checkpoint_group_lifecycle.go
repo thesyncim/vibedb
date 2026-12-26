@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tablename"
 )
@@ -581,25 +582,26 @@ func claimCheckpointGroupCatalogLocked(
 func validateCheckpointGroupDirectoryMembership(
 	log *TxnLog, members []checkpointGroupMember,
 ) error {
-	allowed := make(map[string]struct{}, len(members)*2)
-	optional := make(map[string]struct{}, len(members))
+	var allowed, optional, seen bytemap.Set
+	allowed.Reserve(len(members) * 2)
+	optional.Reserve(len(members))
 	for _, member := range members {
 		primary := filepath.Base(member.collection.file.Name())
-		allowed[primary] = struct{}{}
+		allowed.AddString(primary)
 		if member.collection.journalEnabled() {
-			allowed[filepath.Base(RecoveryJournalPath(member.collection.file.Name()))] = struct{}{}
+			allowed.AddString(filepath.Base(RecoveryJournalPath(member.collection.file.Name())))
 		} else if member.journalID != ([16]byte{}) || member.collection.options.SealedRecoveryJournalBytes != 0 {
-			optional[filepath.Base(RecoveryJournalPath(member.collection.file.Name()))] = struct{}{}
+			optional.AddString(filepath.Base(RecoveryJournalPath(member.collection.file.Name())))
 		}
 	}
 	entries, err := fs.ReadDir(log.root.FS(), ".")
 	if err != nil {
 		return err
 	}
-	seen := make(map[string]struct{}, len(allowed))
+	seen.Reserve(allowed.Len())
 	for _, entry := range entries {
 		name := entry.Name()
-		if _, ok := allowed[name]; ok {
+		if allowed.HasString(name) {
 			info, infoErr := entry.Info()
 			if infoErr != nil {
 				return infoErr
@@ -607,10 +609,10 @@ func validateCheckpointGroupDirectoryMembership(
 			if !info.Mode().IsRegular() {
 				return fmt.Errorf("%w: checkpoint member entry %q is not regular", ErrTxnTable, name)
 			}
-			seen[name] = struct{}{}
+			seen.AddString(name)
 			continue
 		}
-		if _, ok := optional[name]; ok {
+		if optional.HasString(name) {
 			info, infoErr := entry.Info()
 			if infoErr != nil {
 				return infoErr
@@ -652,7 +654,7 @@ func validateCheckpointGroupDirectoryMembership(
 			)
 		}
 	}
-	if len(seen) != len(allowed) {
+	if seen.Len() != allowed.Len() {
 		return fmt.Errorf("%w: fixed checkpoint member entry is missing", ErrTxnTable)
 	}
 	return nil
@@ -697,13 +699,9 @@ func checkpointGroupFromCertificateLocked(
 	if err != nil {
 		return nil, err
 	}
-	byName := make(map[string]*Table, len(members))
-	for _, member := range members {
-		byName[member.name] = member.collection
-	}
 	group := &CheckpointGroup{
 		log: log, members: members, namedMembers: checkpointNamedMembers(members),
-		byName: byName, opts: options,
+		opts: options,
 		file: file, fileInfo: info, sequence: certificate.sequence,
 		txnBase: certificate.txnBase, markerEpoch: certificate.markerEpoch,
 		markerID: certificate.markerID, txn: certificate.txnHighWater,
@@ -718,6 +716,7 @@ func checkpointGroupFromCertificateLocked(
 		retentionApplied:    certificate.retentionApplied,
 		retentionCommitment: certificate.retentionCommitment,
 	}
+	group.rebuildNameIndex()
 	group.certApplied.Store(certificate.applied)
 	group.certTxn.Store(certificate.txnHighWater)
 	group.foldedTxn.Store(certificate.txnHighWater)

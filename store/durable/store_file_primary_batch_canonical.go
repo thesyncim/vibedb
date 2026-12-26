@@ -64,11 +64,11 @@ func (batch *WriteBatch) logicalBytes() int64 {
 // All target writers must be held. Complete normalization and final-byte
 // admission for every member before any staged plan can borrow an arena. Raw
 // Unicode line separators can expand even when the original input fit limits.
-func canonicalizePrimaryTransactionBatches(members []NamedTable, byName map[string]*WriteBatch, limits TxnLimits) error {
+func canonicalizePrimaryTransactionBatches(members []NamedTable, batches writeBatchIndex, limits TxnLimits) error {
 	var totalBytes int64
 	totalDocs := 0
 	for _, member := range members {
-		batch := byName[member.Name]
+		batch := batches.get(member.Name)
 		if err := member.Table.canonicalizePrimaryBatchValues(batch); err != nil {
 			return err
 		}

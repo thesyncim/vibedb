@@ -80,7 +80,7 @@ func (g *CheckpointGroup) memberForIndexDDL(member string) (*Table, error) {
 			ErrCheckpointGroupOwned,
 		)
 	}
-	c := g.byName[member]
+	c := g.memberByName(member)
 	if c == nil {
 		return nil, fmt.Errorf(
 			"%w: member %q is outside the group", ErrCheckpointGroupOwned, member,

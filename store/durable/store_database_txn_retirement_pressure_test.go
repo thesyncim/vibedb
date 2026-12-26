@@ -22,8 +22,8 @@ func TestDropTableRetryAfterRetirementSyncFailureIsPoisoned(t *testing.T) {
 		t.Fatal("seed commit did not mint transaction marker")
 	}
 	db.mu.RLock()
-	entry := db.collections["b"]
-	primary := filepath.Join(db.dir, entry.filename)
+	idx, _ := db.collectionIdx.GetString("b")
+	primary := filepath.Join(db.dir, db.entries[idx].filename)
 	db.mu.RUnlock()
 
 	var fault *storeio.FaultTxnMarker

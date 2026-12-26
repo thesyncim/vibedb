@@ -105,7 +105,7 @@ func (g *CheckpointGroup) CreateAndAddMember(
 	if err := g.checkUsableLocked(); err != nil {
 		return nil, nil, err
 	}
-	if g.byName[name] != nil {
+	if g.memberByName(name) != nil {
 		return nil, nil, fmt.Errorf("%w: member %q already exists", ErrCheckpointGroupOwned, name)
 	}
 	if len(g.members)+1 > checkpointGroupMemberLimit(g.walBacked) {
@@ -248,7 +248,7 @@ func (g *CheckpointGroup) AddMember(member NamedTable) error {
 	if err := g.checkUsableLocked(); err != nil {
 		return err
 	}
-	if existing := g.byName[member.Name]; existing != nil {
+	if existing := g.memberByName(member.Name); existing != nil {
 		if existing == member.Table {
 			return nil
 		}
@@ -393,7 +393,7 @@ func (g *CheckpointGroup) addMemberWALBackedLocked(member NamedTable) error {
 	g.rootVectorSequence = selected.Sequence
 	g.members = nextMembers
 	g.namedMembers = checkpointNamedMembers(nextMembers)
-	g.byName[newMember.name] = c
+	g.rebuildNameIndex()
 	return nil
 }
 
@@ -528,7 +528,7 @@ func (g *CheckpointGroup) addMemberLegacyLocked(member NamedTable) error {
 	g.sequence = nextCert.sequence
 	g.members = nextMembers
 	g.namedMembers = checkpointNamedMembers(nextMembers)
-	g.byName[newMember.name] = c
+	g.rebuildNameIndex()
 	g.retentionCommitment = nextCert.retentionCommitment
 	return nil
 }

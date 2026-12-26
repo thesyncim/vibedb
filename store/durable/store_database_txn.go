@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -718,11 +719,44 @@ func (l *TxnLog) registeredTables() []*Table {
 // Database.Update. Table returns the WriteBatch for a member name;
 // TableHandle avoids a name lookup when the caller already owns the
 // authenticated, pre-opened durable handle.
+type writeBatchIndex struct {
+	members []NamedTable
+	batches []*WriteBatch
+	nameIdx *bytemap.Table[uint32]
+}
+
+func (ix writeBatchIndex) get(name string) *WriteBatch {
+	if len(ix.members) != len(ix.batches) {
+		return nil
+	}
+	if len(ix.members) <= 8 || ix.nameIdx == nil {
+		for i := range ix.members {
+			if ix.members[i].Name == name {
+				return ix.batches[i]
+			}
+		}
+		return nil
+	}
+	idx, ok := ix.nameIdx.GetString(name)
+	if !ok || int(idx) >= len(ix.batches) {
+		return nil
+	}
+	return ix.batches[idx]
+}
+
 type DatabaseBatch struct {
-	byName  map[string]*WriteBatch
+	nameIdx *bytemap.Table[uint32]
 	members []NamedTable
 	batches []*WriteBatch
 	owner   *DatabaseBatch
+}
+
+func (b *DatabaseBatch) batchIndex() writeBatchIndex {
+	return writeBatchIndex{
+		members: b.members,
+		batches: b.batches,
+		nameIdx: b.nameIdx,
+	}
 }
 
 func (b *DatabaseBatch) owned() bool {
@@ -734,8 +768,8 @@ func (b *DatabaseBatch) Table(name string) (*WriteBatch, error) {
 	if !b.owned() {
 		return nil, ErrTxnTable
 	}
-	batch, ok := b.byName[name]
-	if !ok || batch == nil {
+	batch := b.batchIndex().get(name)
+	if batch == nil {
 		return nil, fmt.Errorf("%w: %q", ErrTxnTable, name)
 	}
 	return batch, nil
@@ -870,10 +904,14 @@ func updateTables(log *TxnLog, members []NamedTable, limits TxnLimits, fn func(*
 	dirty := ws.dirty[:0]
 	var totalDocs int
 	var totalBytes int64
-	for _, member := range ordered {
-		wb := batch.byName[member.Name]
+	singleIdx := -1
+	for i, member := range ordered {
+		wb := ws.batches[i]
 		if wb.Len() == 0 {
 			continue
+		}
+		if singleIdx < 0 {
+			singleIdx = i
 		}
 		dirty = append(dirty, member)
 		totalDocs += wb.Len()
@@ -885,7 +923,7 @@ func updateTables(log *TxnLog, members []NamedTable, limits TxnLimits, fn func(*
 	}
 	if len(dirty) == 1 {
 		return applyWriteBatchViaUpdate(
-			dirty[0].Table, batch.byName[dirty[0].Name],
+			dirty[0].Table, ws.batches[singleIdx],
 		)
 	}
 
@@ -972,19 +1010,19 @@ func validateTxnMembers(members []NamedTable) ([]NamedTable, error) {
 		}
 		return ordered, nil
 	}
-	seenName := make(map[string]struct{}, len(ordered))
+	var seenName bytemap.Set
+	seenName.Reserve(len(ordered))
 	seenHandle := make(map[*Table]string, len(ordered))
 	for i := range ordered {
 		member := ordered[i]
 		if member.Name == "" {
 			return nil, ErrTableName
 		}
-		if _, dup := seenName[member.Name]; dup {
+		if !seenName.AddString(member.Name) {
 			return nil, fmt.Errorf(
 				"%w: duplicate name %q", ErrTxnTable, member.Name,
 			)
 		}
-		seenName[member.Name] = struct{}{}
 		if member.Table == nil {
 			return nil, fmt.Errorf(
 				"%w: nil table %q", ErrTxnTable, member.Name,
@@ -1032,7 +1070,7 @@ func closeDatabaseBatch(batch *DatabaseBatch) {
 		return
 	}
 	batch.owner = nil
-	batch.byName = nil
+	batch.nameIdx = nil
 	batch.members = nil
 	batch.batches = nil
 }
@@ -1060,7 +1098,11 @@ var (
 )
 
 func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedTable, limits TxnLimits) (err error) {
-	dirty, byName := ws.dirty, ws.byName
+	dirty := ws.dirty
+	batches := writeBatchIndex{members: members, batches: ws.batches}
+	if len(members) > 8 {
+		batches.nameIdx = &ws.nameIdx
+	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
 	if l.checkpointGroup != nil || l.checkpointGroupRetired {
@@ -1125,7 +1167,7 @@ func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedT
 	if l.nextTxnID == ^uint64(0) {
 		return fmt.Errorf("%w: transaction id space exhausted", ErrTxnTooLarge)
 	}
-	if err := canonicalizePrimaryTransactionBatches(dirty, byName, limits); err != nil {
+	if err := canonicalizePrimaryTransactionBatches(dirty, batches, limits); err != nil {
 		return err
 	}
 
@@ -1144,7 +1186,7 @@ func (l *TxnLog) commitMulti(ws *checkpointGroupBatchWorkspace, members []NamedT
 
 	for i := range order {
 		c := order[i].Table
-		wb := byName[order[i].Name]
+		wb := batches.get(order[i].Name)
 		st, stageErr := c.stageTxnParticipantLocked(wb)
 		if stageErr != nil {
 			return stageErr
@@ -1438,7 +1480,8 @@ func (d *Database) Update(fn func(*DatabaseBatch) error) error {
 	}
 	var local [8]NamedTable
 	members := slices.Grow(local[:0], len(d.order))
-	for _, entry := range d.order {
+	for _, idx := range d.order {
+		entry := &d.entries[idx]
 		if err := log.registerTableUnlessCheckpointGroup(entry.collection); err != nil {
 			return err
 		}

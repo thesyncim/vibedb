@@ -143,7 +143,7 @@ func BenchmarkDatabaseTableLookupParallel(b *testing.B) {
 				i++
 				db.mu.RLock()
 				if db.state == databaseOpen {
-					if e, ok := db.collections[names[i%tables]]; ok && !e.isDeleting() {
+					if idx, ok := db.collectionIdx.GetString(names[i%tables]); ok && !db.entries[idx].isDeleting() {
 						sink++
 					}
 				}

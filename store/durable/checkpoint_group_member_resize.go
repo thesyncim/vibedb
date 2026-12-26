@@ -298,6 +298,7 @@ func (g *CheckpointGroup) settleWALBackedMembershipLocked() []checkpointGroupMem
 		}
 		g.members = next
 		g.namedMembers = checkpointNamedMembers(next)
+		g.rebuildNameIndex()
 		for _, m := range departed {
 			m.collection.writer.Lock()
 			m.collection.checkpointGroupRetired.Store(true)
@@ -405,7 +406,7 @@ func (g *CheckpointGroup) AddMemberAt(
 	if !g.walBacked {
 		return nil, nil, fmt.Errorf("%w: AddMemberAt requires a WAL-backed group", ErrDatabaseTransactionUnsupportedLane)
 	}
-	if existing := g.byName[name]; existing != nil {
+	if existing := g.memberByName(name); existing != nil {
 		if existing.file == nil || filepath.Base(existing.file.Name()) != filepath.Base(path) {
 			return nil, nil, fmt.Errorf("%w: member %q already exists at another path", ErrCheckpointGroupOwned, name)
 		}
@@ -580,7 +581,7 @@ func (g *CheckpointGroup) AddMemberAt(
 	c.walBackedRetiredBaseline.Store(c.reclaimer.Stats().RetiredBytes)
 	g.members = next
 	g.namedMembers = checkpointNamedMembers(next)
-	g.byName[next[slices.IndexFunc(next, func(m checkpointGroupMember) bool { return m.collection == c })].name] = c
+	g.rebuildNameIndex()
 	return file, c, nil
 }
 
@@ -607,7 +608,7 @@ func (g *CheckpointGroup) RemoveMemberAt(applied uint64, name string) error {
 	if !g.walBacked {
 		return fmt.Errorf("%w: RemoveMemberAt requires a WAL-backed group", ErrDatabaseTransactionUnsupportedLane)
 	}
-	c := g.byName[name]
+	c := g.memberByName(name)
 	if c == nil {
 		return nil
 	}
@@ -637,6 +638,6 @@ func (g *CheckpointGroup) RemoveMemberAt(applied uint64, name string) error {
 	}
 	g.memberIntents = intents
 	g.members[index].leftAt = applied
-	delete(g.byName, name)
+	g.nameIdx.DeleteString(name)
 	return nil
 }
