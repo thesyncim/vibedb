@@ -412,7 +412,21 @@ func (b *TableDictBuilder) ExtendFrom(parent *TableDict, nextGeneration uint64) 
 	b.fsstData = append(b.fsstData, parent.fsstData...)
 	b.fsstEnds = append(b.fsstEnds, parent.fsstEnds...)
 	b.fsstDecs = append(b.fsstDecs, parent.fsstDecs...)
-	b.fsstEncs = append(b.fsstEncs, parent.fsstEncs...)
+	if len(parent.fsstEncs) == len(parent.fsstEnds) {
+		b.fsstEncs = append(b.fsstEncs, parent.fsstEncs...)
+	} else {
+		// Rebuild encoders if extending a decoder-only TableDict so IDs stay aligned.
+		if cap(b.fsstEncs) < len(b.fsstEnds) {
+			b.fsstEncs = make([]fsstTable, len(b.fsstEnds))
+		} else {
+			b.fsstEncs = b.fsstEncs[:len(b.fsstEnds)]
+		}
+		prev := uint32(0)
+		for i, end := range b.fsstEnds {
+			_, _ = parseFSSTTableBytes(b.fsstData[prev:end], &b.fsstEncs[i])
+			prev = end
+		}
+	}
 	b.rehashFSST(len(b.fsstEnds))
 }
 
@@ -564,10 +578,23 @@ func appendTableDictEncoded(
 // reusing dst's backing slices (zero heap allocations when warm and
 // buildEncoders is false or dst.fsstEncs is already sized).
 // Template and FSST raw data slices alias encoded directly.
-func DecodeTableDictInto(dst *TableDict, encoded []byte, buildEncoders bool) error {
+func DecodeTableDictInto(dst *TableDict, encoded []byte, buildEncoders bool) (retErr error) {
 	if dst == nil {
 		return ErrTableDictCorrupt
 	}
+	defer func() {
+		if retErr != nil {
+			dst.generation = 0
+			dst.tplData = nil
+			dst.tplEnds = dst.tplEnds[:0]
+			clear(dst.tplHash)
+			dst.fsstData = nil
+			dst.fsstEnds = dst.fsstEnds[:0]
+			clear(dst.fsstDecs)
+			dst.fsstDecs = dst.fsstDecs[:0]
+			dst.fsstEncs = dst.fsstEncs[:0]
+		}
+	}()
 	if len(encoded) < tableDictHeaderBytes+tableDictTrailerBytes {
 		return ErrTableDictCorrupt
 	}
@@ -588,7 +615,7 @@ func DecodeTableDictInto(dst *TableDict, encoded []byte, buildEncoders bool) err
 	generation := binary.LittleEndian.Uint64(encoded[8:16])
 	tplCount := int(binary.LittleEndian.Uint16(encoded[16:18]))
 	fsstCount := int(binary.LittleEndian.Uint16(encoded[18:20]))
-	if tplCount >= MaxTableDictEntries || fsstCount >= MaxTableDictEntries {
+	if tplCount > MaxTableDictEntries || fsstCount > MaxTableDictEntries {
 		return ErrTableDictCorrupt
 	}
 	tplSecLen := uint64(binary.LittleEndian.Uint32(encoded[20:24]))

@@ -755,13 +755,57 @@ func (v *ALPView) floatRangeIntBounds(lo, hi float64, loIncl, hiIncl bool) (qLo,
 		if qLo < v.minVal {
 			qLo = v.minVal
 		}
-		for qLo <= v.maxVal && !alpSatisfiesLo(alpReconstruct(qLo, v.exp, v.fac), lo, loIncl) {
+		for steps := 0; qLo <= v.maxVal && !alpSatisfiesLo(alpReconstruct(qLo, v.exp, v.fac), lo, loIncl); steps++ {
 			if qLo == math.MaxInt64 {
 				return 0, 0, false, true
 			}
+			if steps >= 64 {
+				// Binary search over [qLo, v.maxVal] to avoid spinning on large float64 ULPs.
+				l, r := qLo, v.maxVal
+				found := false
+				for l <= r {
+					mid := l + (r-l)/2
+					if alpSatisfiesLo(alpReconstruct(mid, v.exp, v.fac), lo, loIncl) {
+						found = true
+						qLo = mid
+						if mid == math.MinInt64 {
+							break
+						}
+						r = mid - 1
+					} else {
+						if mid == math.MaxInt64 {
+							break
+						}
+						l = mid + 1
+					}
+				}
+				if !found {
+					return 0, 0, false, true
+				}
+				break
+			}
 			qLo++
 		}
-		for qLo > v.minVal && alpSatisfiesLo(alpReconstruct(qLo-1, v.exp, v.fac), lo, loIncl) {
+		for steps := 0; qLo > v.minVal && alpSatisfiesLo(alpReconstruct(qLo-1, v.exp, v.fac), lo, loIncl); steps++ {
+			if steps >= 64 {
+				l, r := v.minVal, qLo-1
+				for l <= r {
+					mid := l + (r-l)/2
+					if alpSatisfiesLo(alpReconstruct(mid, v.exp, v.fac), lo, loIncl) {
+						qLo = mid
+						if mid == math.MinInt64 {
+							break
+						}
+						r = mid - 1
+					} else {
+						if mid == math.MaxInt64 {
+							break
+						}
+						l = mid + 1
+					}
+				}
+				break
+			}
 			qLo--
 		}
 	}
@@ -780,13 +824,56 @@ func (v *ALPView) floatRangeIntBounds(lo, hi float64, loIncl, hiIncl bool) (qLo,
 		if qHi > v.maxVal {
 			qHi = v.maxVal
 		}
-		for qHi >= v.minVal && !alpSatisfiesHi(alpReconstruct(qHi, v.exp, v.fac), hi, hiIncl) {
+		for steps := 0; qHi >= v.minVal && !alpSatisfiesHi(alpReconstruct(qHi, v.exp, v.fac), hi, hiIncl); steps++ {
 			if qHi == math.MinInt64 {
 				return 0, 0, false, true
 			}
+			if steps >= 64 {
+				l, r := v.minVal, qHi
+				found := false
+				for l <= r {
+					mid := l + (r-l)/2
+					if alpSatisfiesHi(alpReconstruct(mid, v.exp, v.fac), hi, hiIncl) {
+						found = true
+						qHi = mid
+						if mid == math.MaxInt64 {
+							break
+						}
+						l = mid + 1
+					} else {
+						if mid == math.MinInt64 {
+							break
+						}
+						r = mid - 1
+					}
+				}
+				if !found {
+					return 0, 0, false, true
+				}
+				break
+			}
 			qHi--
 		}
-		for qHi < v.maxVal && alpSatisfiesHi(alpReconstruct(qHi+1, v.exp, v.fac), hi, hiIncl) {
+		for steps := 0; qHi < v.maxVal && alpSatisfiesHi(alpReconstruct(qHi+1, v.exp, v.fac), hi, hiIncl); steps++ {
+			if steps >= 64 {
+				l, r := qHi+1, v.maxVal
+				for l <= r {
+					mid := l + (r-l)/2
+					if alpSatisfiesHi(alpReconstruct(mid, v.exp, v.fac), hi, hiIncl) {
+						qHi = mid
+						if mid == math.MaxInt64 {
+							break
+						}
+						l = mid + 1
+					} else {
+						if mid == math.MinInt64 {
+							break
+						}
+						r = mid - 1
+					}
+				}
+				break
+			}
 			qHi++
 		}
 	}

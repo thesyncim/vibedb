@@ -370,6 +370,14 @@ func (c *BWV1Column) countKeys(op BWV1Op, lo, hi uint64) (matches int, bytesRead
 	case 1:
 		return c.count, 0
 	}
+	if op == BWV1OpBetween {
+		if lo < c.minKey {
+			lo = c.minKey
+		}
+		if hi > c.maxKey {
+			hi = c.maxKey
+		}
+	}
 	loB := bwv1KeyBytes(lo)
 	hiB := bwv1KeyBytes(hi)
 	return bwv1CountDispatch(&c.banks, c.firstDiff, c.count, op, loB, hiB)
@@ -402,6 +410,14 @@ func (c *BWV1Column) filterKeysInto(dst []uint32, op BWV1Op, lo, hi uint64) ([]u
 			dst[i] = uint32(i)
 		}
 		return dst, 0
+	}
+	if op == BWV1OpBetween {
+		if lo < c.minKey {
+			lo = c.minKey
+		}
+		if hi > c.maxKey {
+			hi = c.maxKey
+		}
 	}
 	loB := bwv1KeyBytes(lo)
 	hiB := bwv1KeyBytes(hi)

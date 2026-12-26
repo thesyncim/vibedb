@@ -86,7 +86,7 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 		switch e.kind {
 		case scanExtDictFrag:
 		case scanExtFOR:
-			if len(e.static) > 32 {
+			if len(e.static) >= 32 {
 				return skelUsed
 			}
 		case scanExtDate:
@@ -524,14 +524,14 @@ func (f *CompactPrimaryScanFast) compileExtShape(
 	if outOps == 10 && plan.tailLen == 2 &&
 		plan.ops[0].kind == cmpOpDict16Exact && plan.ops[0].width > 0 && plan.ops[0].width <= 8 &&
 		plan.ops[1].kind == cmpOpDict16 && plan.ops[1].width > 0 && plan.ops[1].width <= 8 &&
-		plan.ops[2].kind == cmpOpRankAffine && plan.ops[2].staticLen <= 16 && plan.ops[2].extra == 0 &&
-		plan.ops[3].kind == cmpOpRankAffine && plan.ops[3].staticLen <= 16 && plan.ops[3].extra == 1 &&
+		plan.ops[2].kind == cmpOpRankAffine && plan.ops[2].staticLen < 16 && plan.ops[2].extra == 0 &&
+		plan.ops[3].kind == cmpOpRankAffine && plan.ops[3].staticLen < 16 && plan.ops[3].extra == 1 &&
 		plan.ops[3].base == plan.ops[2].base && plan.ops[3].step == plan.ops[2].step &&
 		plan.ops[4].kind == cmpOpDict128Exact && plan.ops[4].width > 0 && plan.ops[4].width <= 8 &&
-		plan.ops[5].kind == cmpOpDate1900 && plan.ops[5].width <= 32 &&
+		plan.ops[5].kind == cmpOpDate1900 && plan.ops[5].width <= 32 && plan.ops[5].staticLen < 32 &&
 		plan.ops[6].kind == cmpOpDict32 && plan.ops[6].width > 0 && plan.ops[6].width <= 8 &&
 		plan.ops[7].kind == cmpOpDict32Exact && plan.ops[7].width > 0 && plan.ops[7].width <= 8 &&
-		(plan.ops[8].kind == cmpOpFOR1000 || plan.ops[8].kind == cmpOpFORUint6) && plan.ops[8].width != 0 && plan.ops[8].width <= 32 && plan.ops[8].staticLen <= 16 {
+		(plan.ops[8].kind == cmpOpFOR1000 || plan.ops[8].kind == cmpOpFORUint6) && plan.ops[8].width != 0 && plan.ops[8].width <= 32 && plan.ops[8].staticLen < 16 {
 		switch plan.ops[9].kind {
 		case cmpOpFusedDict32Exact:
 			if plan.ops[9].width > 0 && plan.ops[9].width <= 8 {

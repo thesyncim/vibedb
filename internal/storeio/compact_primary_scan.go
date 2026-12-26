@@ -1482,12 +1482,28 @@ func (s *compactStreamSequentialState) appendValue(
 	if packedDelta {
 		if row%compactStreamRestart == 0 {
 			block := row / compactStreamRestart
-			s.cursor = int(binary.LittleEndian.Uint32(v.data[prefix+block*4:]))
+			at := prefix + block*4
+			if at < 0 || len(v.data)-at < 4 {
+				return dst, false
+			}
+			s.cursor = int(binary.LittleEndian.Uint32(v.data[at:]))
+			if s.cursor < 0 || len(v.data)-s.cursor < 9 {
+				return dst, false
+			}
 			s.value = int64(binary.LittleEndian.Uint64(v.data[s.cursor:]))
 			s.width = int(v.data[s.cursor+8])
+			if s.width > 64 {
+				return dst, false
+			}
 			s.cursor += 9
 		} else {
 			within := row%compactStreamRestart - 1
+			if s.cursor < 0 || s.cursor > len(v.data) || s.width < 0 || s.width > 64 {
+				return dst, false
+			}
+			if uint64(within)*uint64(s.width) > uint64(len(v.data)-s.cursor)*8 {
+				return dst, false
+			}
 			u := compactReadBits(v.data[s.cursor:], within*s.width, s.width)
 			s.value += int64(u>>1) ^ -int64(u&1)
 		}
@@ -1625,7 +1641,14 @@ func compactSpreadAlphabet5(packed uint64) uint64 {
 func (s *compactStreamSequentialState) appendAlphabet(dst []byte, v *compactStreamView, row int) ([]byte, bool) {
 	if row%compactStreamRestart == 0 {
 		block := row / compactStreamRestart
-		s.cursor = int(binary.LittleEndian.Uint32(v.data[block*4:]))
+		at := block * 4
+		if at < 0 || len(v.data)-at < 4 {
+			return dst, false
+		}
+		s.cursor = int(binary.LittleEndian.Uint32(v.data[at:]))
+		if s.cursor < 0 || s.cursor > len(v.data) {
+			return dst, false
+		}
 		base, n, ok := readCompactUvarint(v.data[s.cursor:])
 		if !ok {
 			return dst, false
@@ -1646,16 +1669,30 @@ func (s *compactStreamSequentialState) appendAlphabet(dst []byte, v *compactStre
 		s.bit = (s.cursor + lengthBytes) * 8
 	}
 	if s.alphabetEnd == 0 {
+		if len(v.dictDir) < 2 {
+			return dst, false
+		}
 		s.alphabetEnd = int(binary.LittleEndian.Uint16(v.dictDir))
 		s.prefixEnd = s.alphabetEnd
 		if v.dictCount == 3 {
+			if len(v.dictDir) < 4 {
+				return dst, false
+			}
 			s.prefixEnd = int(binary.LittleEndian.Uint16(v.dictDir[2:]))
+		}
+		if s.alphabetEnd <= 0 || s.alphabetEnd > len(v.dictData) ||
+			s.prefixEnd < s.alphabetEnd || s.prefixEnd > len(v.dictData) {
+			return dst, false
 		}
 		// Admission requires strictly increasing symbols. Equal endpoint span
 		// and cardinality therefore prove every symbol is contiguous.
 		if int(v.dictData[s.alphabetEnd-1])-int(v.dictData[0]) == s.alphabetEnd-1 {
 			s.alphabetBase = uint16(v.dictData[0]) + 1
 		}
+	}
+	if s.alphabetEnd <= 0 || s.alphabetEnd > len(v.dictData) ||
+		s.prefixEnd < s.alphabetEnd || s.prefixEnd > len(v.dictData) {
+		return dst, false
 	}
 	alphabet := v.dictData[:s.alphabetEnd]
 	prefix := v.dictData[s.alphabetEnd:s.prefixEnd]

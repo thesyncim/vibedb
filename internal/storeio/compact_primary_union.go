@@ -244,7 +244,7 @@ func (v *CompactPrimaryStripeView) unionShapeEntry(shape int) (compactPrimaryUni
 	templateBytes := int(binary.LittleEndian.Uint32(raw[8:]))
 	streamBytes := int(binary.LittleEndian.Uint32(raw[12:]))
 	if rows < 1 || cols > compactUnionMaxCols || maskMode > unionMaskAllPresent ||
-		compactPrimaryShapeHeader+templateBytes+streamBytes != len(raw) {
+		uint64(compactPrimaryShapeHeader)+uint64(templateBytes)+uint64(streamBytes) != uint64(len(raw)) {
 		return compactPrimaryUnionView{}, false
 	}
 	tmpl := raw[compactPrimaryShapeHeader : compactPrimaryShapeHeader+templateBytes]

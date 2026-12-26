@@ -1484,6 +1484,9 @@ func compareNumberToInt(raw []byte, v int64) int {
 	if at := bytes.IndexAny(digits, "eE"); at >= 0 {
 		exponent := digits[at+1:]
 		digits = digits[:at]
+		if len(exponent) == 0 {
+			return -1
+		}
 		down := exponent[0] == '-'
 		if down || exponent[0] == '+' {
 			exponent = exponent[1:]

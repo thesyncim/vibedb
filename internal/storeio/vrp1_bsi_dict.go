@@ -536,17 +536,11 @@ func fillChunkBM(dst *[8192]byte, kind RoaringKind, card uint32, elemCount uint1
 	if kind == RoaringBitmap {
 		return data
 	}
-	clear(dst[:])
 	if kind == RoaringEliasFano {
-		if cap(*arrScratch) < int(card) {
-			*arrScratch = make([]uint16, 0, int(card))
-		}
-		vals := efDecodeInto((*arrScratch)[:], data, int(card))
-		for _, x := range vals {
-			dst[x>>3] |= 1 << (x & 7)
-		}
+		efScatterIntoBitmap(dst, data, int(card))
 		return dst[:]
 	}
+	clear(dst[:])
 	orIntoBitmap(dst[:], kind, int(elemCount), data)
 	return dst[:]
 }
@@ -598,12 +592,20 @@ func (sc *DictBSIScratch) ensureSliceBMs(bw int, isAgg bool) {
 
 func (v *DictBSIView) inIDsChunkBMInto(dst []byte, ids []int64, mask *RoaringView, sc *DictBSIScratch) []byte {
 	bw := v.bsi.BitWidth()
-	minU := uint64(v.bsi.MinBound())
+	minBound := v.bsi.MinBound()
+	maxBound := v.bsi.MaxBound()
+	minU := uint64(minBound)
 	keys := sc.inKeys[:0]
 	for _, id := range ids {
+		if id < minBound || id > maxBound {
+			continue
+		}
 		keys = append(keys, uint64(id)-minU)
 	}
 	sc.inKeys = keys
+	if len(keys) == 0 {
+		return finalizeVRP1(dst, 0, 0, nil, nil)
+	}
 
 	sc.ensureSliceBMs(bw, false)
 	rp := &sc.BSI.rp
@@ -796,13 +798,24 @@ func (v *DictBSIView) GroupByStringCountSum(
 			}
 		}
 		minID := uint64(v.bsi.MinBound())
-		groupDictBMRecurse(v, root, rootCnt, minID, 0, bw-1, sc.grpPtrs, sc.lvlBM, sc.lvlAndBM, agg != nil, aggEBM, aggMin, sc.aggPtrs, emit)
+		if !groupDictBMRecurse(v, root, rootCnt, minID, 0, bw-1, sc.grpPtrs, sc.lvlBM, sc.lvlAndBM, agg != nil, aggEBM, aggMin, sc.aggPtrs, emit) {
+			return nil
+		}
 		return nil
 	}
 
-	return v.bsi.GroupByCountSum(mask, agg, &sc.BSI, func(id int64, count uint64, sum int64, sumNonNull, sumOK bool) bool {
+	var outErr error
+	err := v.bsi.GroupByCountSum(mask, agg, &sc.BSI, func(id int64, count uint64, sum int64, sumNonNull, sumOK bool) bool {
+		if id < 0 || id >= int64(v.card) {
+			outErr = ErrVBD1Corrupt
+			return false
+		}
 		return emit(v.EntryAt(int(id)), count, sum, sumNonNull, sumOK)
 	})
+	if outErr != nil {
+		return outErr
+	}
+	return err
 }
 
 func groupDictBMRecurse(
@@ -825,12 +838,16 @@ func groupDictBMRecurse(
 		return true
 	}
 	if b < 0 {
+		id := minID + prefix
+		if id >= uint64(v.card) {
+			return false
+		}
 		var s int64
 		var nn, ok bool
 		if hasAgg {
 			s, nn, ok = sumChunkBM128(cur, aggEBM, aggMin, aggPtrs)
 		}
-		return emit(v.EntryAt(int(minID+prefix)), uint64(curCnt), s, nn, ok)
+		return emit(v.EntryAt(int(id)), uint64(curCnt), s, nn, ok)
 	}
 	sb := slicePtrs[b]
 	if sb == nil {
@@ -853,13 +870,13 @@ func groupDictBMRecurse(
 	return true
 }
 
-func sumChunkBM128(cur, aggEBM []byte, aggMin int64, aggPtrs [][]byte) (sum int64, nonNull, ok bool) {
+func sumChunkBM128Raw(cur, aggEBM []byte, aggMin int64, aggPtrs [][]byte) (resHi int64, resLo uint64, nonNull, ok bool) {
 	if aggEBM == nil {
-		return 0, false, true
+		return 0, 0, false, true
 	}
 	nn := uint64(rpBitmapAndCount(cur, aggEBM))
 	if nn == 0 {
-		return 0, false, true
+		return 0, 0, false, true
 	}
 	var addHi, addLo uint64
 	for b, sb := range aggPtrs {
@@ -885,7 +902,7 @@ func sumChunkBM128(cur, aggEBM []byte, aggMin int64, aggPtrs [][]byte) (sum int6
 	if aggMin >= 0 {
 		hi, lo := bits.Mul64(uint64(aggMin), nn)
 		if hi > math.MaxInt64 {
-			return 0, true, false
+			return 0, 0, true, false
 		}
 		baseHi, baseLo = int64(hi), lo
 	} else {
@@ -900,7 +917,15 @@ func sumChunkBM128(cur, aggEBM []byte, aggMin int64, aggPtrs [][]byte) (sum int6
 		baseHi, baseLo = int64(negHi), negLo
 	}
 	resLo, carry := bits.Add64(baseLo, addLo, 0)
-	resHi := baseHi + int64(addHi+carry)
+	resHi = baseHi + int64(addHi+carry)
+	return resHi, resLo, true, true
+}
+
+func sumChunkBM128(cur, aggEBM []byte, aggMin int64, aggPtrs [][]byte) (sum int64, nonNull, ok bool) {
+	resHi, resLo, nn, good := sumChunkBM128Raw(cur, aggEBM, aggMin, aggPtrs)
+	if !good || !nn {
+		return 0, nn, good
+	}
 	res := int64(resLo)
 	if resHi != res>>63 {
 		return 0, true, false

@@ -36,7 +36,7 @@ func bwv1CountDispatch(banks *[8][]byte, firstDiff, count int, op BWV1Op, loB, h
 	flushes := 0
 	matches := 0
 	drain16 := func() {
-		matches += int(acc16.ReduceSum())
+		matches += int(acc16.ExtendLo4ToUint32().Add(acc16.HiToLo().ExtendLo4ToUint32()).ReduceSum())
 		acc16 = archsimd.Uint16x8{}
 		flushes = 0
 	}

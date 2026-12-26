@@ -237,9 +237,13 @@ func (v *BSIView) inRecurse(keys []uint64, cur *RoaringView, b int, sc *BSIScrat
 	}
 	mid := lo
 
+	// Compute bit-b intersection count once when either branch needs it.
+	var withB uint64
+	if mid > 0 || mid < len(keys) {
+		withB = CountAnd(cur, &v.slices[b])
+	}
 	// Left branch: bit b == 0.
 	if mid > 0 {
-		withB := CountAnd(cur, &v.slices[b])
 		if withB < cur.Count() {
 			next := cur
 			if withB > 0 {
@@ -260,7 +264,6 @@ func (v *BSIView) inRecurse(keys []uint64, cur *RoaringView, b int, sc *BSIScrat
 	}
 	// Right branch: bit b == 1.
 	if mid < len(keys) {
-		withB := CountAnd(cur, &v.slices[b])
 		if withB > 0 {
 			next := cur
 			if withB < cur.Count() {

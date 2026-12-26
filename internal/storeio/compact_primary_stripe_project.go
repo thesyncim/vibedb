@@ -641,6 +641,9 @@ func (v *CompactPrimaryStripeView) OpenScalarColumn(
 	}
 	column.stream = stream
 	if stream.kind == compactStreamCrossDelta || stream.kind == compactStreamCrossFD {
+		if refs == nil {
+			return column, false
+		}
 		column.refs = refs
 		return column, loadVCC1RefStreams(entry, v.rows, &refs.streams, &refs.count)
 	}

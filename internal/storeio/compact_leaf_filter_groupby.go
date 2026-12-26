@@ -76,11 +76,14 @@ func splitBlockBloom64Count(expectedKeys, maxBytes int) int {
 	if maxBytes < 64 {
 		maxBytes = 64
 	}
-	blocks := (expectedKeys + splitBlockBloom64KeysPerBlock - 1) / splitBlockBloom64KeysPerBlock
 	maxBlocks := maxBytes / 64
 	if maxBlocks < 1 {
 		maxBlocks = 1
 	}
+	if expectedKeys > math.MaxInt-splitBlockBloom64KeysPerBlock+1 {
+		return maxBlocks
+	}
+	blocks := (expectedKeys + splitBlockBloom64KeysPerBlock - 1) / splitBlockBloom64KeysPerBlock
 	if blocks > maxBlocks {
 		return maxBlocks
 	}
@@ -522,7 +525,7 @@ func sumMinMaxPacked8Scalar(data []byte, count int) (sum uint64, mn, mx uint64) 
 
 // sumMinMaxPacked16Scalar computes exact unsigned sum, min, max over count LE uint16 values.
 func sumMinMaxPacked16Scalar(data []byte, count int) (sum uint64, mn, mx uint64) {
-	if count <= 0 || len(data) < count*2 {
+	if count <= 0 || count > math.MaxInt/2 || len(data) < count*2 {
 		return 0, 0, 0
 	}
 	mn = uint64(binary.LittleEndian.Uint16(data[0:2]))
