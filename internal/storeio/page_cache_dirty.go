@@ -370,7 +370,7 @@ func (c *PageCache) MarkDurable(generation uint64) {
 	for i := len(c.dirtyFrames) - 1; i >= 0; i-- {
 		index := int(c.dirtyFrames[i])
 		frame := c.frameAt(index)
-		if frame.dirty > generation {
+		if frame.dirty == UnfencedDirtyGeneration || frame.dirty > generation {
 			continue
 		}
 		frame.lock.Lock()

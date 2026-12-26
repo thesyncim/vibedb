@@ -73,7 +73,9 @@ func (c *PageCache) ReplaceCanonicalDirty(
 	frame := c.frameAt(index)
 	frame.lock.Lock()
 	defer frame.lock.Unlock()
-	if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != 0 || c.framePinned(index, frame) {
+	if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != 0 ||
+		frame.flags.Load()&(pageCacheFrameWritePinned|pageCacheFrameDoomed) != 0 ||
+		c.framePinned(index, frame) {
 		return ErrCanonicalPageBusy
 	}
 	// Lock-free pins announce before validating, so a reader can validate

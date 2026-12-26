@@ -142,6 +142,13 @@ func (c *PageCache) scoreWindowLocked(start, span int) (pageCacheWindowScore, bo
 			score.empty++
 			index++
 		case pageCacheReady:
+			// Under c.mu, dirty and write-pinned frames cannot transition from
+			// clean to dirty; skip them before acquiring frame.lock so window
+			// eviction never collides with the committer's lock order.
+			if frame.dirty != 0 ||
+				frame.flags.Load()&pageCacheFrameWritePinned != 0 {
+				return pageCacheWindowScore{}, false
+			}
 			frame.lock.Lock()
 			if frame.state.Load() != uint32(pageCacheReady) || frame.dirty != 0 ||
 				c.framePinned(index, frame) ||
@@ -215,6 +222,12 @@ func (c *PageCache) prepareEvictWindowLocked(start, span int) (count int, ok boo
 		case pageCacheEmpty:
 			index++
 		case pageCacheReady:
+			// Skip dirty/write-pinned frames before locking so ascending-index
+			// window locking cannot invert with the committer's frame locks.
+			if frame.dirty != 0 ||
+				frame.flags.Load()&pageCacheFrameWritePinned != 0 {
+				return 0, false
+			}
 			extentSpan := int(frame.reservationSpan)
 			if extentSpan > end-index || count == len(c.evictionScratch) {
 				return 0, false

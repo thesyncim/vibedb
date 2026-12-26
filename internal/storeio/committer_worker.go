@@ -352,15 +352,59 @@ func (c *Committer) bindDeviceFrameArena(
 
 func (c *Committer) lockFrameWrites(writes []Write) (int, error) {
 	cache := c.frameCache.Load()
+	var stackOrder [32]int
+	order := stackOrder[:0]
 	for index := range writes {
-		write := &writes[index]
-		if !write.frameNative() {
+		if !writes[index].frameNative() {
 			continue
 		}
-		if cache == nil || int(write.frameIndex) >= cache.frameCount {
-			c.unlockFrameWrites(writes, index)
+		if cache == nil || int(writes[index].frameIndex) >= cache.frameCount {
 			return 0, ErrInvalidWrite
 		}
+		if len(order) == cap(order) {
+			grown := make([]int, len(order), max(2*cap(order), len(writes)))
+			copy(grown, order)
+			order = grown
+		}
+		order = append(order, index)
+	}
+	if len(order) == 0 {
+		return len(writes), nil
+	}
+	sorted := true
+	for i := 1; i < len(order); i++ {
+		if writes[order[i]].frameIndex <= writes[order[i-1]].frameIndex {
+			sorted = false
+			break
+		}
+	}
+	if !sorted {
+		slices.SortFunc(order, func(a, b int) int {
+			switch {
+			case writes[a].frameIndex < writes[b].frameIndex:
+				return -1
+			case writes[a].frameIndex > writes[b].frameIndex:
+				return 1
+			default:
+				return 0
+			}
+		})
+		for i := 1; i < len(order); i++ {
+			if writes[order[i]].frameIndex == writes[order[i-1]].frameIndex {
+				return 0, fmt.Errorf(
+					"%w: duplicate frame-native write index %d",
+					ErrInvalidWrite, writes[order[i]].frameIndex,
+				)
+			}
+		}
+	}
+	unlockOrder := func(locked int) {
+		for i := locked - 1; i >= 0; i-- {
+			cache.frameAt(int(writes[order[i]].frameIndex)).lock.Unlock()
+		}
+	}
+	for pos, index := range order {
+		write := &writes[index]
 		frame := cache.frameAt(int(write.frameIndex))
 		frame.lock.Lock()
 		if frame.state.Load() != uint32(pageCacheReady) ||
@@ -370,7 +414,7 @@ func (c *Committer) lockFrameWrites(writes []Write) (int, error) {
 			frame.length() != write.Length ||
 			frame.kind() != write.kind {
 			frame.lock.Unlock()
-			c.unlockFrameWrites(writes, index)
+			unlockOrder(pos)
 			return 0, fmt.Errorf(
 				"%w: cache frame changed before checkpoint",
 				ErrInvalidWrite,
@@ -381,7 +425,7 @@ func (c *Committer) lockFrameWrites(writes []Write) (int, error) {
 			_, err := sealPage(page, false)
 			if err != nil {
 				frame.lock.Unlock()
-				c.unlockFrameWrites(writes, index)
+				unlockOrder(pos)
 				return 0, fmt.Errorf(
 					"%w: reseal frame before checkpoint: %v",
 					ErrInvalidWrite, err,
@@ -540,6 +584,16 @@ func (c *Committer) prewriteOldestSealed() (bool, error) {
 			if !write.frameNative() ||
 				write.pendingFlags&(pendingWriteSuperseded|pendingWritePrewritten) != 0 ||
 				int(write.frameIndex) >= cache.frameCount {
+				continue
+			}
+			duplicate := false
+			for _, existing := range writes {
+				if existing.frameIndex == write.frameIndex {
+					duplicate = true
+					break
+				}
+			}
+			if duplicate {
 				continue
 			}
 			frame := cache.frameAt(int(write.frameIndex))

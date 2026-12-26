@@ -41,7 +41,17 @@ var (
 	arenaPoolMisses    uint64
 	mincoreScratchMu   sync.Mutex
 	mincoreScratch     []byte
+	munmapFunc         = syscall.Munmap
 )
+
+func munmapRetry(arena []byte) error {
+	for {
+		err := munmapFunc(arena)
+		if err != syscall.EINTR {
+			return err
+		}
+	}
+}
 
 func recordArenaDebugAlloc(arena []byte) {
 	if len(arena) == 0 || !memlife.DebugTrackingEnabled() {
@@ -225,7 +235,7 @@ func releaseArenaWithPolicy(arena []byte, directUnmap bool) error {
 					var failedEvictedBuf [arenaPoolMaxEntries]pooledArena
 					failedEvicted := failedEvictedBuf[:0]
 					for _, cold := range evicted {
-						if err := syscall.Munmap(cold.arena); err == nil {
+						if err := munmapRetry(cold.arena); err == nil {
 							memlife.SubLive(memlife.TagStoreIOArena, uint64(cap(cold.arena)))
 							recordArenaDebugFree(cold.arena)
 						} else {
@@ -234,8 +244,13 @@ func releaseArenaWithPolicy(arena []byte, directUnmap bool) error {
 					}
 					if len(failedEvicted) > 0 {
 						arenaPoolMu.Lock()
+						// Keep failed unmaps at the front (oldest) so FIFO
+						// eviction retries them before dropping hotter arenas.
+						retained := make([]pooledArena, len(failedEvicted)+len(arenaPoolIdle))
+						copy(retained, failedEvicted)
+						copy(retained[len(failedEvicted):], arenaPoolIdle)
+						arenaPoolIdle = retained
 						for _, cold := range failedEvicted {
-							arenaPoolIdle = append(arenaPoolIdle, cold)
 							arenaPoolIdleBytes += int64(cap(cold.arena))
 						}
 						arenaPoolMu.Unlock()
@@ -252,7 +267,7 @@ func releaseArenaWithPolicy(arena []byte, directUnmap bool) error {
 			arenaPoolMu.Unlock()
 		}
 
-		if err := syscall.Munmap(arena); err != nil {
+		if err := munmapRetry(arena); err != nil {
 			return err
 		}
 		memlife.SubLive(memlife.TagStoreIOArena, uint64(cap(arena)))
@@ -265,7 +280,7 @@ func releaseArenaWithPolicy(arena []byte, directUnmap bool) error {
 		return nil
 	}
 
-	if err := syscall.Munmap(arena); err != nil {
+	if err := munmapRetry(arena); err != nil {
 		return err
 	}
 	memlife.SubLive(memlife.TagStoreIOArena, uint64(cap(arena)))
@@ -294,12 +309,18 @@ func clearResidentArenaPages(arena []byte) bool {
 	vec := mincoreScratch[:numPages]
 	clear(vec)
 
-	_, _, errno := unix.Syscall(
-		unix.SYS_MINCORE,
-		uintptr(unsafe.Pointer(&arena[0])),
-		uintptr(len(arena)),
-		uintptr(unsafe.Pointer(&vec[0])),
-	)
+	var errno syscall.Errno
+	for {
+		_, _, errno = unix.Syscall(
+			unix.SYS_MINCORE,
+			uintptr(unsafe.Pointer(&arena[0])),
+			uintptr(len(arena)),
+			uintptr(unsafe.Pointer(&vec[0])),
+		)
+		if errno != unix.EINTR {
+			break
+		}
+	}
 	runtime.KeepAlive(arena)
 	runtime.KeepAlive(vec)
 	if errno != 0 {
@@ -337,7 +358,7 @@ func DrainPooledArenas() error {
 	var firstErr error
 	var retained []pooledArena
 	for _, entry := range idle {
-		if err := syscall.Munmap(entry.arena); err != nil {
+		if err := munmapRetry(entry.arena); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}

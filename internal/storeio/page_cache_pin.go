@@ -142,7 +142,8 @@ func (c *PageCache) tryPinReady(hash uint64, key pageCacheKey, lease *PageLease)
 	if len(slots) == 0 {
 		return false
 	}
-	mask := uint64(len(slots) - 1)
+	mask := tbl.mask
+	frameCount := uint(c.frameCount)
 	for probe := uint64(0); probe <= mask; probe++ {
 		entry := slots[(hash+probe)&mask].Load()
 		if entry == cacheTableEmpty {
@@ -152,7 +153,7 @@ func (c *PageCache) tryPinReady(hash uint64, key pageCacheKey, lease *PageLease)
 			continue
 		}
 		index := int(entry - 1)
-		if index < 0 || index >= c.frameCount {
+		if uint(index) >= frameCount {
 			continue
 		}
 		frame := c.residentFrame(index)

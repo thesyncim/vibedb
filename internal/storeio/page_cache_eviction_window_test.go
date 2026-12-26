@@ -239,3 +239,92 @@ func newTwoSlotReadyPageCache(t *testing.T) (*PageCache, []PageRef) {
 	}
 	return cache, refs
 }
+
+func TestPageCacheEvictionWindowSkipsDirtyAndWritePinnedBeforeLock(t *testing.T) {
+	cache, refs := newTwoSlotReadyPageCache(t)
+	key, err := cache.validateRef(refs[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.mu.Lock()
+	index, ok := cache.lookupLocked(cacheKeyHash(key), key)
+	if !ok {
+		cache.mu.Unlock()
+		t.Fatal("second ready reference is not in cache")
+	}
+	frame := cache.frameAt(index)
+	frame.lock.Lock()
+	frame.dirty = key.generation
+	cache.dirtyBytes += uint64(frame.length())
+	cache.chargeDirtyLocked(index, frame.reservationSpan, key.generation)
+	cache.recordDirtyFrameLocked(index)
+	// Hold frame.lock while calling prepareEvictWindowLocked: skipping dirty
+	// frames before locking must return immediately instead of deadlocking.
+	count, prepared := cache.prepareEvictWindowLocked(0, 2)
+	if prepared || count != 0 {
+		if prepared {
+			for locked := count - 1; locked >= 0; locked-- {
+				cache.frameAt(int(cache.evictionScratch[locked])).lock.Unlock()
+			}
+		}
+		frame.lock.Unlock()
+		cache.mu.Unlock()
+		t.Fatalf("prepareEvictWindowLocked with dirty frame = (%d, %v), want (0, false)", count, prepared)
+	}
+	cache.dirtyBytes -= uint64(frame.length())
+	cache.dischargeDirtyLocked(index, frame.reservationSpan, key.generation)
+	cache.removeDirtyFrameLocked(index)
+	frame.dirty = 0
+	frame.flags.Or(pageCacheFrameWritePinned)
+	count, prepared = cache.prepareEvictWindowLocked(0, 2)
+	if prepared || count != 0 {
+		if prepared {
+			for locked := count - 1; locked >= 0; locked-- {
+				cache.frameAt(int(cache.evictionScratch[locked])).lock.Unlock()
+			}
+		}
+		frame.flags.And(^uint32(pageCacheFrameWritePinned))
+		frame.lock.Unlock()
+		cache.mu.Unlock()
+		t.Fatalf("prepareEvictWindowLocked with write-pinned frame = (%d, %v), want (0, false)", count, prepared)
+	}
+	frame.flags.And(^uint32(pageCacheFrameWritePinned))
+	frame.lock.Unlock()
+	cache.mu.Unlock()
+}
+
+func TestPageCacheMarkDurableSkipsUnfencedDirtyGeneration(t *testing.T) {
+	file, storeID, refs := newPageCacheFixture(t, 1)
+	cache, err := NewPageCache(file, PageCacheOptions{
+		PageSize: pageCacheTestPageSize, ResidentBytes: pageCacheTestPageSize,
+		StoreID: storeID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+
+	lease, err := cache.Acquire(refs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageCopy := append([]byte(nil), lease.Page()...)
+	lease.Release()
+	if !cache.Invalidate(refs[0]) {
+		t.Fatal("failed to invalidate clean frame")
+	}
+	if err := cache.AdmitBufferedDirty(refs[0], pageCopy, UnfencedDirtyGeneration); err != nil {
+		t.Fatalf("AdmitBufferedDirty: %v", err)
+	}
+	cache.MarkDurable(^uint64(0))
+	if placement := cache.DirtyPlacement(); placement.UnfencedExtents != 1 {
+		t.Fatalf("MarkDurable(^0) released unfenced extent: %+v", placement)
+	}
+	if got := cache.DirtyReservedBytes(); got != pageCacheTestPageSize {
+		t.Fatalf("DirtyReservedBytes after MarkDurable(^0) = %d, want %d", got, pageCacheTestPageSize)
+	}
+	cache.MarkUnreachable([]PageRef{refs[0]})
+	if got := cache.DirtyReservedBytes(); got != 0 {
+		t.Fatalf("DirtyReservedBytes after MarkUnreachable = %d, want 0", got)
+	}
+}
