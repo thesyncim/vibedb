@@ -761,3 +761,27 @@ func TestReserveReadyIncludesExactLogicalEntryHeadroom(t *testing.T) {
 		t.Fatalf("one slot below entry reserve = %v", err)
 	}
 }
+
+func TestStoreReadHelpersBoundsGuards(t *testing.T) {
+	if _, err := selectStoreEntries(0, 10, nil, 1, 2, math.MaxUint64); !errors.Is(err, raft.ErrCompacted) {
+		t.Fatalf("first=0 err = %v, want ErrCompacted", err)
+	}
+	if _, err := selectStoreEntries(2, 3, []*pb.Entry{entry(2, 1, "a")}, 2, 4, math.MaxUint64); !errors.Is(err, raft.ErrUnavailable) {
+		t.Fatalf("short slice err = %v, want ErrUnavailable", err)
+	}
+	if _, err := selectStoreTerm(0, 10, 1, nil, 0); !errors.Is(err, raft.ErrCompacted) {
+		t.Fatalf("term first=0 err = %v, want ErrCompacted", err)
+	}
+	if _, err := selectStoreTerm(2, 3, 1, []*pb.Entry{entry(2, 1, "a")}, 3); !errors.Is(err, raft.ErrUnavailable) {
+		t.Fatalf("term short slice err = %v, want ErrUnavailable", err)
+	}
+	entries := []*pb.Entry{entry(2, 1, "a"), entry(3, 1, "b")}
+	got, err := selectStoreEntries(2, 3, entries, 2, 4, math.MaxUint64)
+	if err != nil || len(got) != 2 || cap(got) != 2 {
+		t.Fatalf("unbounded entries = len %d cap %d err %v", len(got), cap(got), err)
+	}
+	opts := normalizedOptions{maxRecords: 10, maxEntries: 10, maxLiveBytes: 100, maxFileBytes: 1000, maxRecordBytes: 100}
+	if _, err := reserveReadyCount(opts, 11, 0, 0, 11, 1); !errors.Is(err, ErrFull) {
+		t.Fatalf("underflow reserveReadyCount err = %v, want ErrFull", err)
+	}
+}
