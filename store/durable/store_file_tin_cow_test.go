@@ -99,11 +99,11 @@ func TestTinCOWSharedMapsAndOdeltaPerDerivation10k(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(base.readers) == 0 || len(base.baseKeyToOrdinal) != initialRows {
+	if len(base.readers) == 0 || tinTableLen(base.baseKeyToOrdinal) != initialRows {
 		t.Fatalf("setup: expected reopened base with %d rows, got readers=%d map=%d",
-			initialRows, len(base.readers), len(base.baseKeyToOrdinal))
+			initialRows, len(base.readers), tinTableLen(base.baseKeyToOrdinal))
 	}
-	baseKeyMapPtr := reflect.ValueOf(base.baseKeyToOrdinal).UnsafePointer()
+	baseKeyMapPtr := base.baseKeyToOrdinal
 	baseBucketMapPtr := reflect.ValueOf(base.baseBucketKeys).UnsafePointer()
 	baseLeafMapPtr := reflect.ValueOf(base.leafRefs).UnsafePointer()
 
@@ -117,13 +117,13 @@ func TestTinCOWSharedMapsAndOdeltaPerDerivation10k(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reflect.ValueOf(gen1.baseKeyToOrdinal).UnsafePointer() != baseKeyMapPtr ||
+	if gen1.baseKeyToOrdinal != baseKeyMapPtr ||
 		reflect.ValueOf(gen1.baseBucketKeys).UnsafePointer() != baseBucketMapPtr ||
 		reflect.ValueOf(gen1.leafRefs).UnsafePointer() != baseLeafMapPtr {
 		t.Fatal("gen1 did not share immutable base maps COW")
 	}
-	if len(gen1.deltaKeyToOrdinal) != 0 {
-		t.Fatalf("gen1 update allocated deltaKeyToOrdinal of len %d, want 0", len(gen1.deltaKeyToOrdinal))
+	if tinTableLen(gen1.deltaKeyToOrdinal) != 0 {
+		t.Fatalf("gen1 update allocated deltaKeyToOrdinal of len %d, want 0", tinTableLen(gen1.deltaKeyToOrdinal))
 	}
 	if len(gen1.deltaBucketKeys) == 0 || len(gen1.deltaBucketKeys) > 2 {
 		t.Fatalf("gen1 deltaBucketKeys len = %d, want 1..2", len(gen1.deltaBucketKeys))
@@ -157,13 +157,13 @@ func TestTinCOWSharedMapsAndOdeltaPerDerivation10k(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reflect.ValueOf(gen2.baseKeyToOrdinal).UnsafePointer() != baseKeyMapPtr ||
+	if gen2.baseKeyToOrdinal != baseKeyMapPtr ||
 		reflect.ValueOf(gen2.baseBucketKeys).UnsafePointer() != baseBucketMapPtr ||
 		reflect.ValueOf(gen2.leafRefs).UnsafePointer() != baseLeafMapPtr {
 		t.Fatal("gen2 did not share immutable base maps COW")
 	}
-	if len(gen2.deltaKeyToOrdinal) != 1 {
-		t.Fatalf("gen2 deltaKeyToOrdinal len = %d, want 1", len(gen2.deltaKeyToOrdinal))
+	if tinTableLen(gen2.deltaKeyToOrdinal) != 1 {
+		t.Fatalf("gen2 deltaKeyToOrdinal len = %d, want 1", tinTableLen(gen2.deltaKeyToOrdinal))
 	}
 	if ord, ok := gen2.ordinalOf([]byte("doc-99999")); !ok || ord != uint64(initialRows) {
 		t.Fatalf("gen2 ordinalOf(doc-99999) = (%d, %v), want (%d, true)", ord, ok, initialRows)
@@ -187,18 +187,18 @@ func TestTinCOWSharedMapsAndOdeltaPerDerivation10k(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reflect.ValueOf(gen3.baseKeyToOrdinal).UnsafePointer() != baseKeyMapPtr ||
+	if gen3.baseKeyToOrdinal != baseKeyMapPtr ||
 		reflect.ValueOf(gen3.baseBucketKeys).UnsafePointer() != baseBucketMapPtr ||
 		reflect.ValueOf(gen3.leafRefs).UnsafePointer() != baseLeafMapPtr {
 		t.Fatal("gen3 did not share immutable base maps COW")
 	}
-	if len(gen3.deltaKeyToOrdinal) != 2 {
-		t.Fatalf("gen3 deltaKeyToOrdinal len = %d, want 2", len(gen3.deltaKeyToOrdinal))
+	if tinTableLen(gen3.deltaKeyToOrdinal) != 2 {
+		t.Fatalf("gen3 deltaKeyToOrdinal len = %d, want 2", tinTableLen(gen3.deltaKeyToOrdinal))
 	}
-	if gen3.deltaKeyToOrdinal["doc-05000"] != tinOrdinalDeleted {
-		t.Fatalf("gen3 tombstone = %d, want tinOrdinalDeleted", gen3.deltaKeyToOrdinal["doc-05000"])
+	if ord, ok := gen3.deltaKeyToOrdinal.Get([]byte("doc-05000")); !ok || ord != tinOrdinalDeleted {
+		t.Fatalf("gen3 tombstone = (%d, %v), want (tinOrdinalDeleted, true)", ord, ok)
 	}
-	if reflect.ValueOf(gen3.deltaKeyToOrdinal).UnsafePointer() == reflect.ValueOf(gen2.deltaKeyToOrdinal).UnsafePointer() {
+	if gen3.deltaKeyToOrdinal == gen2.deltaKeyToOrdinal {
 		t.Fatal("gen3 mutated gen2 deltaKeyToOrdinal map in place")
 	}
 	if _, ok := gen3.ordinalOf([]byte("doc-05000")); ok {
@@ -281,7 +281,7 @@ func TestTinCOWSharedMapsAndOdeltaPerDerivation10k(t *testing.T) {
 		compacted.keyOverrides != nil || compacted.keyAppended != nil ||
 		compacted.slots.overrides != nil || compacted.slots.appended != nil {
 		t.Fatalf("compacted build retained unflattened deltas: k2o=%d bk=%d lr=%d ko=%d ka=%d so=%d sa=%d",
-			len(compacted.deltaKeyToOrdinal), len(compacted.deltaBucketKeys), len(compacted.deltaLeafRefs),
+			tinTableLen(compacted.deltaKeyToOrdinal), len(compacted.deltaBucketKeys), len(compacted.deltaLeafRefs),
 			len(compacted.keyOverrides), len(compacted.keyAppended),
 			len(compacted.slots.overrides), len(compacted.slots.appended))
 	}
@@ -408,8 +408,8 @@ func TestTinCOWDeleteReinsertAcrossGenerations(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if gen1.deltaKeyToOrdinal["doc-00042"] != tinOrdinalDeleted {
-				t.Fatalf("gen1 tombstone = %d, want tinOrdinalDeleted", gen1.deltaKeyToOrdinal["doc-00042"])
+			if ord, ok := gen1.deltaKeyToOrdinal.Get([]byte("doc-00042")); !ok || ord != tinOrdinalDeleted {
+				t.Fatalf("gen1 tombstone = (%d, %v), want (tinOrdinalDeleted, true)", ord, ok)
 			}
 			if _, ok := gen1.ordinalOf([]byte("doc-00042")); ok {
 				t.Fatal("gen1 still resolved deleted doc-00042")
@@ -465,8 +465,8 @@ func TestTinCOWDeleteReinsertAcrossGenerations(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if gen4.deltaKeyToOrdinal["doc-00042"] != tinOrdinalDeleted {
-				t.Fatalf("gen4 second delete tombstone = %d, want tinOrdinalDeleted", gen4.deltaKeyToOrdinal["doc-00042"])
+			if ord, ok := gen4.deltaKeyToOrdinal.Get([]byte("doc-00042")); !ok || ord != tinOrdinalDeleted {
+				t.Fatalf("gen4 second delete tombstone = (%d, %v), want (tinOrdinalDeleted, true)", ord, ok)
 			}
 			if _, ok := gen4.ordinalOf([]byte("doc-00042")); ok {
 				t.Fatal("gen4 still resolved twice-deleted doc-00042")
@@ -510,7 +510,7 @@ func TestTinCOWDeleteReinsertAcrossGenerations(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, present := gen6.deltaKeyToOrdinal["doc-delta-only"]; present {
+			if _, present := gen6.deltaKeyToOrdinal.Get([]byte("doc-delta-only")); present {
 				t.Fatalf("gen6 left stale tombstone for non-base key doc-delta-only")
 			}
 			if _, ok := gen6.ordinalOf([]byte("doc-delta-only")); ok {
@@ -583,8 +583,8 @@ func TestTinSaveSnapshotBuildPureInsertsNilRemap(t *testing.T) {
 	if build.numOrdinals() != build.liveRows || build.liveRows != 1600 {
 		t.Fatalf("expected pure-insert nOrds==liveRows==1600, got %d/%d", build.numOrdinals(), build.liveRows)
 	}
-	if len(build.keyAppended) != 100 || len(build.deltaKeyToOrdinal) != 100 {
-		t.Fatalf("expected 100 appended keys & delta ordinals, got %d/%d", len(build.keyAppended), len(build.deltaKeyToOrdinal))
+	if len(build.keyAppended) != 100 || tinTableLen(build.deltaKeyToOrdinal) != 100 {
+		t.Fatalf("expected 100 appended keys & delta ordinals, got %d/%d", len(build.keyAppended), tinTableLen(build.deltaKeyToOrdinal))
 	}
 
 	// Explicitly persist via saveTinSnapshotBuild (taking the nil remap path).
@@ -834,12 +834,14 @@ func TestTinCOWOrdinalTableOverlayEdges(t *testing.T) {
 	ref3 := storeio.PageRef{Offset: 400, LogicalID: 3, Generation: 2, Length: 4096, Kind: 1}
 	ref2v2 := storeio.PageRef{Offset: 500, LogicalID: 2, Generation: 3, Length: 4096, Kind: 1}
 
+	baseKeyToOrd := bytemap.NewTable[uint64](3)
+	baseKeyToOrd.Put(k0, 0)
+	baseKeyToOrd.Put(k1, 1)
+	baseKeyToOrd.Put(k2, 2)
 	base := &tinSnapshotBuild{
-		keys:  [][]byte{k0, k1, k2},
-		slots: &tinSlotMap{slots: []TinSlotHit{{Chunk: 4, Bit: 0}, {Chunk: 4, Bit: 1}, {Chunk: 8, Bit: 0}}, rows: 3},
-		baseKeyToOrdinal: map[string]uint64{
-			"k0": 0, "k1": 1, "k2": 2,
-		},
+		keys:             [][]byte{k0, k1, k2},
+		slots:            &tinSlotMap{slots: []TinSlotHit{{Chunk: 4, Bit: 0}, {Chunk: 4, Bit: 1}, {Chunk: 8, Bit: 0}}, rows: 3},
+		baseKeyToOrdinal: baseKeyToOrd,
 		leafRefs: map[storeio.BucketID]storeio.PageRef{
 			1: ref1, 2: ref2,
 		},
@@ -965,7 +967,7 @@ func TestTinCOWOrdinalTableOverlayEdges(t *testing.T) {
 	if _, leaked := gen2.deltaBucketKeys[3]; leaked {
 		t.Fatal("gen2 leaked removed delta-only bucket 3 in deltaBucketKeys")
 	}
-	if _, leaked := gen2.deltaKeyToOrdinal["k3"]; leaked {
+	if gen2.deltaKeyToOrdinal != nil && gen2.deltaKeyToOrdinal.Has([]byte("k3")) {
 		t.Fatal("gen2 leaked removed delta-only key k3 in deltaKeyToOrdinal")
 	}
 	if gotRef, ok := gen2.leafRefAt(2); !ok || gotRef != ref2v2 {

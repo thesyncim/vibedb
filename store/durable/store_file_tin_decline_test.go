@@ -60,7 +60,7 @@ func TestTinDerivationCopiesOrdinalTables(t *testing.T) {
 	if baseSlot, ok := base.slots.slotAt(42); !ok || base.keyAt(42) == nil {
 		t.Fatalf("base ordinal 42 corrupted: slot=%+v ok=%v", baseSlot, ok)
 	}
-	if reflect.ValueOf(derived.baseKeyToOrdinal).UnsafePointer() != reflect.ValueOf(base.baseKeyToOrdinal).UnsafePointer() ||
+	if derived.baseKeyToOrdinal != base.baseKeyToOrdinal ||
 		reflect.ValueOf(derived.baseBucketKeys).UnsafePointer() != reflect.ValueOf(base.baseBucketKeys).UnsafePointer() ||
 		reflect.ValueOf(derived.leafRefs).UnsafePointer() != reflect.ValueOf(base.leafRefs).UnsafePointer() {
 		t.Fatal("expected COW derived build to share immutable base key-to-ordinal, bucket-key, and leaf-ref maps")

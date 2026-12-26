@@ -301,8 +301,22 @@ func AppendIndexTermLeaf(
 	storeID [16]byte,
 	terms []IndexTermLeafTerm,
 ) ([]byte, error) {
-	scratch := indexTermLeafBuilderPool.Get().(*IndexTermLeafBuilder)
-	defer indexTermLeafBuilderPool.Put(scratch)
+	var scratch *IndexTermLeafBuilder
+	select {
+	case scratch = <-indexTermLeafBuilderCache:
+	default:
+		scratch = indexTermLeafBuilderPool.Get().(*IndexTermLeafBuilder)
+	}
+	defer func() {
+		if cap(scratch.postings) <= indexTermLeafMaxRetainedPostings {
+			select {
+			case indexTermLeafBuilderCache <- scratch:
+				return
+			default:
+			}
+		}
+		indexTermLeafBuilderPool.Put(scratch)
+	}()
 	return scratch.Append(dst, storeID, terms)
 }
 
@@ -619,9 +633,16 @@ type indexTermLeafPayloadUse struct {
 	assigned   bool
 }
 
-var indexTermLeafBuilderPool = sync.Pool{
-	New: func() any { return &IndexTermLeafBuilder{} },
-}
+const indexTermLeafMaxRetainedPostings = 1024
+
+var (
+	indexTermLeafBuilderPool = sync.Pool{
+		New: func() any { return &IndexTermLeafBuilder{} },
+	}
+	// Small bounded cache keeps hot pointer-free derivedPostings slabs alive
+	// across GC cycles without retaining oversized buffers.
+	indexTermLeafBuilderCache = make(chan *IndexTermLeafBuilder, 4)
+)
 
 func (s *IndexTermLeafBuilder) derivedTerms(
 	n int,
@@ -1069,7 +1090,14 @@ func (v IndexTermLeafView) lookupRecordIndex(
 
 // Range returns [lower, upper) in canonical key order. A nil bound is open.
 func (v IndexTermLeafView) Range(lower, upper []byte) IndexTermLeafIterator {
-	start, end := 0, int(v.termCount)
+	start, end := v.RangeBounds(lower, upper)
+	return IndexTermLeafIterator{leaf: v, next: uint16(start), end: uint16(end)}
+}
+
+// RangeBounds returns the term index interval [start, end) matching [lower, upper).
+// A nil bound is open.
+func (v IndexTermLeafView) RangeBounds(lower, upper []byte) (start, end int) {
+	start, end = 0, int(v.termCount)
 	if lower != nil {
 		start = v.lowerBound(lower)
 	}
@@ -1079,7 +1107,297 @@ func (v IndexTermLeafView) Range(lower, upper []byte) IndexTermLeafIterator {
 	if end < start {
 		end = start
 	}
-	return IndexTermLeafIterator{leaf: v, next: uint16(start), end: uint16(end)}
+	return start, end
+}
+
+// AppendKeyAt appends the canonical key bytes of term index to dst.
+func (v IndexTermLeafView) AppendKeyAt(index int, dst []byte) ([]byte, bool) {
+	if index < 0 || index >= int(v.termCount) {
+		return dst, false
+	}
+	var scratch [IndexTermMaxKeyBytes]byte
+	key, ok := v.reconstructKey(index, scratch[:0])
+	if !ok {
+		return dst, false
+	}
+	return append(dst, key...), true
+}
+
+// VisitRangeMasks streams every (tileID, chunk, bits) posting mask for terms
+// in [start, end) in canonical order without reconstructing interior keys or
+// copying per-term IndexTermLeafAggregateIterator structs. It returns true if
+// fn returned false to stop iteration early.
+func (v IndexTermLeafView) VisitRangeMasks(
+	start, end int,
+	fn func(tileID uint32, chunk uint8, bits uint64) bool,
+) bool {
+	if start < 0 {
+		start = 0
+	}
+	if end > int(v.termCount) {
+		end = int(v.termCount)
+	}
+	if start >= end {
+		return false
+	}
+	if v.descriptorAt == 0 {
+		base := binary.LittleEndian.Uint64(v.encoded[14:])
+		postingAt := int(v.postingAt)
+		switch v.globalStride {
+		case 0:
+			for i := start; i < end; i++ {
+				pos := base + uint64(i)
+				if !fn(uint32(pos>>6), 0, uint64(1)<<uint(pos&63)) {
+					return true
+				}
+			}
+		case 1:
+			for i := start; i < end; i++ {
+				pos := base + uint64(v.encoded[postingAt+i])
+				if !fn(uint32(pos>>6), 0, uint64(1)<<uint(pos&63)) {
+					return true
+				}
+			}
+		case 2:
+			for i := start; i < end; i++ {
+				pos := base + uint64(binary.LittleEndian.Uint16(v.encoded[postingAt+2*i:]))
+				if !fn(uint32(pos>>6), 0, uint64(1)<<uint(pos&63)) {
+					return true
+				}
+			}
+		default:
+			for i := start; i < end; i++ {
+				pos := v.densePosition(i)
+				if !fn(uint32(pos>>6), 0, uint64(1)<<uint(pos&63)) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if v.flags != 0 {
+		baseTile := v.globalBase
+		payloadAt := int(v.globalPayloadAt)
+		encoded := v.encoded
+		switch v.flags {
+		case indexTermLeafFlagGlobalSameRow:
+			row := int(v.globalRow)
+			ch := uint8(row >> 6)
+			m := uint64(1) << uint(row&63)
+			for i := start; i < end; i++ {
+				if !fn(baseTile+uint32(i), ch, m) {
+					return true
+				}
+			}
+		case indexTermLeafFlagGlobalSameMask:
+			ch := v.globalChunk
+			m := v.globalMask
+			for i := start; i < end; i++ {
+				if !fn(baseTile+uint32(i), ch, m) {
+					return true
+				}
+			}
+		case indexTermLeafFlagGlobalDirect1:
+			pos := payloadAt + start*2
+			for i := start; i < end; i++ {
+				row := int(binary.LittleEndian.Uint16(encoded[pos : pos+2]))
+				pos += 2
+				if !fn(baseTile+uint32(i), uint8(row>>6), uint64(1)<<uint(row&63)) {
+					return true
+				}
+			}
+		case indexTermLeafFlagGlobalSameN1:
+			ch := v.globalChunk
+			pos := payloadAt + start*8
+			for i := start; i < end; i++ {
+				m := binary.LittleEndian.Uint64(encoded[pos : pos+8])
+				pos += 8
+				if !fn(baseTile+uint32(i), ch, m) {
+					return true
+				}
+			}
+		case indexTermLeafFlagGlobalDirectN1:
+			pos := payloadAt + start*9
+			for i := start; i < end; i++ {
+				ch := encoded[pos]
+				m := binary.LittleEndian.Uint64(encoded[pos+1 : pos+9])
+				pos += 9
+				if !fn(baseTile+uint32(i), ch, m) {
+					return true
+				}
+			}
+		case indexTermLeafFlagGlobalDirectN2:
+			pos := payloadAt + start*18
+			for i := start; i < end; i++ {
+				tile := baseTile + uint32(i)
+				if !fn(tile, encoded[pos], binary.LittleEndian.Uint64(encoded[pos+1:pos+9])) {
+					return true
+				}
+				if !fn(tile, encoded[pos+9], binary.LittleEndian.Uint64(encoded[pos+10:pos+18])) {
+					return true
+				}
+				pos += 18
+			}
+		}
+		return false
+	}
+	encoded := v.encoded
+	postingAt := int(v.postingAt)
+	dictAt := int(v.dictionaryAt)
+	for i := start; i < end; i++ {
+		rec := v.descriptor(i)
+		pos := postingAt + int(binary.LittleEndian.Uint16(rec[2:4]))
+		rem := binary.LittleEndian.Uint16(rec[10:12])
+		prevTile := uint32(0)
+		havePrev := false
+		for rem != 0 {
+			kind := encoded[pos]
+			if isIndexTermLeafBP128Block(kind) {
+				if v.visitRangeMasksSlow(pos, rem, prevTile, havePrev, true, fn) {
+					return true
+				}
+				break
+			}
+			if isIndexTermLeafDirectBlock(kind) {
+				base, n := trustedTermPostingUvarint(encoded[pos+1 : dictAt])
+				tile := uint32(base)
+				p := pos + 1 + n
+				switch kind {
+				case indexTermLeafDirect1SameRow:
+					row := int(binary.LittleEndian.Uint16(encoded[p : p+2]))
+					ch := uint8(row >> 6)
+					m := uint64(1) << uint(row&63)
+					for range rem {
+						if !fn(tile, ch, m) {
+							return true
+						}
+						tile++
+					}
+				case indexTermLeafDirectN1SameMask:
+					ch := encoded[p]
+					m := binary.LittleEndian.Uint64(encoded[p+1 : p+9])
+					for range rem {
+						if !fn(tile, ch, m) {
+							return true
+						}
+						tile++
+					}
+				case indexTermLeafDirect1Contiguous:
+					for range rem {
+						row := int(binary.LittleEndian.Uint16(encoded[p : p+2]))
+						p += 2
+						if !fn(tile, uint8(row>>6), uint64(1)<<uint(row&63)) {
+							return true
+						}
+						tile++
+					}
+				case indexTermLeafDirectN1Contiguous:
+					for range rem {
+						if !fn(tile, encoded[p], binary.LittleEndian.Uint64(encoded[p+1:p+9])) {
+							return true
+						}
+						p += 9
+						tile++
+					}
+				case indexTermLeafDirectN1SameChunk:
+					ch := encoded[p]
+					p++
+					p += indexTermLeafAlign8Padding(p)
+					for range rem {
+						if !fn(tile, ch, binary.LittleEndian.Uint64(encoded[p:p+8])) {
+							return true
+						}
+						p += 8
+						tile++
+					}
+				case indexTermLeafDirectN2Contiguous:
+					for range rem {
+						if !fn(tile, encoded[p], binary.LittleEndian.Uint64(encoded[p+1:p+9])) {
+							return true
+						}
+						if !fn(tile, encoded[p+9], binary.LittleEndian.Uint64(encoded[p+10:p+18])) {
+							return true
+						}
+						p += 18
+						tile++
+					}
+				}
+				break
+			}
+			if kind == indexTermLeafDirect1 || kind == indexTermLeafDirectN {
+				delta, n := trustedTermPostingUvarint(encoded[pos+1 : dictAt])
+				tile := uint32(delta)
+				if havePrev {
+					tile = prevTile + 1 + uint32(delta)
+				}
+				payloadAt := pos + 1 + n
+				prevTile = tile
+				havePrev = true
+				rem--
+				if kind == indexTermLeafDirect1 {
+					row := int(binary.LittleEndian.Uint16(encoded[payloadAt : payloadAt+2]))
+					pos = payloadAt + 2
+					if !fn(tile, uint8(row>>6), uint64(1)<<uint(row&63)) {
+						return true
+					}
+					continue
+				}
+				cnt := int(encoded[payloadAt])
+				p := payloadAt + 1
+				pos = p + cnt*9
+				for range cnt {
+					if !fn(tile, encoded[p], binary.LittleEndian.Uint64(encoded[p+1:p+9])) {
+						return true
+					}
+					p += 9
+				}
+				continue
+			}
+			if v.visitRangeMasksSlow(pos, rem, prevTile, havePrev, false, fn) {
+				return true
+			}
+			break
+		}
+	}
+	return false
+}
+
+// visitRangeMasksSlow isolates the 460-byte IndexTermLeafAggregateIterator
+// frame from VisitRangeMasks so direct-encoded leaves avoid reserving or
+// clearing it on the stack.
+func (v IndexTermLeafView) visitRangeMasksSlow(
+	pos int,
+	rem uint16,
+	prevTile uint32,
+	havePrev bool,
+	bp128 bool,
+	fn func(tileID uint32, chunk uint8, bits uint64) bool,
+) bool {
+	var agg IndexTermLeafAggregateIterator
+	if bp128 {
+		agg = IndexTermLeafAggregateIterator{
+			leaf:   v,
+			haveBP: true,
+			bp:     newBP128IterCursor(v.encoded, pos, int(rem)),
+		}
+	} else {
+		agg = IndexTermLeafAggregateIterator{
+			leaf:         v,
+			position:     pos,
+			remaining:    rem,
+			previousTile: prevTile,
+			havePrevious: havePrev,
+		}
+	}
+	for {
+		tile, m, ok := agg.Next()
+		if !ok {
+			return false
+		}
+		if !fn(tile, m.Chunk, m.Bits) {
+			return true
+		}
+	}
 }
 
 func (v IndexTermLeafView) Ordered() IndexTermLeafIterator {

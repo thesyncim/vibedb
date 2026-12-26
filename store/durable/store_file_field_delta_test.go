@@ -647,7 +647,9 @@ func TestUpdateJSONIntFieldDirectBatchCrossConnCoalescingAndZeroAllocs(t *testin
 	if err := tbl.UpdateJSONIntFieldDirectBatch(warmOps); err != nil {
 		t.Fatal(err)
 	}
+	warmRuns := int64(1)
 	allocs := alloctest.PerRun(50, func() {
+		warmRuns++
 		if err := tbl.UpdateJSONIntFieldDirectBatch(warmOps); err != nil {
 			t.Fatal(err)
 		}
@@ -706,8 +708,7 @@ func TestUpdateJSONIntFieldDirectBatchCrossConnCoalescingAndZeroAllocs(t *testin
 	}
 	var expected [numRows]int64
 	for i := range 8 {
-		// alloctest.PerRun(50, ...) runs 1 warmup + 50 measured = 51, plus 1 explicit = 52.
-		expected[i] = 52
+		expected[i] = warmRuns
 	}
 	for w := range workers {
 		for wave := range waves {
@@ -827,4 +828,104 @@ func TestFieldDeltaReachesVRS1(t *testing.T) {
 		t.Fatalf("Delete(row 40): deleted=%v err=%v", deleted, err)
 	}
 	check(40, 0, false)
+}
+
+func TestUpdateJSONIntFieldDirectBatchRetriesAfterJournalRoom(t *testing.T) {
+	prev := pageio.DefaultWALSyncMethod()
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+	path := filepath.Join(t.TempDir(), "fd_batch_retry.db")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl, err := Create(f, Options{Durability: DurabilitySync, RecoveryJournal: true})
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+
+	const numRows = 32
+	keys := make([][]byte, numRows)
+	for i := range numRows {
+		id := int64(i + 1)
+		keys[i] = orderedkey.AppendInt64Ascending(nil, id)
+		doc := []byte(fmt.Sprintf(`{"id":%d,"val":0}`, id))
+		if _, err := tbl.Put(keys[i], doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Fill the journal close to its current capacity (with a small bounded
+	// iteration cap) so the next UpdateJSONIntFieldDirectBatch wave actually
+	// triggers ensurePrimaryBatchJournalRoom() and exercises the retry path.
+	if tbl.journal != nil {
+		padKey := orderedkey.AppendInt64Ascending(nil, 9999)
+		padVal := make([]byte, 0, 16<<10)
+		padVal = append(padVal, `{"p":"`...)
+		for len(padVal) < (16<<10)-2 {
+			padVal = append(padVal, 'x')
+		}
+		padVal = append(padVal, `"}`...)
+		for range 128 {
+			maxCap := tbl.journal.MaxCapacity()
+			cur := tbl.journal.Cursor()
+			if cur >= maxCap || maxCap-cur <= 16<<10 {
+				break
+			}
+			if _, err := tbl.Put(padKey, padVal); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	fk := []byte(`"val":`)
+	ops := make([]FieldDeltaBatchOp, 16)
+	for j := range ops {
+		ops[j] = FieldDeltaBatchOp{
+			Key:      keys[j],
+			FieldKey: fk,
+			Op:       FieldDeltaAddInt64,
+			Operand:  1,
+		}
+	}
+	var expected [numRows]int64
+	fallbacks := 0
+	const waves = 16
+	for wave := range waves {
+		for j := range ops {
+			row := (j + wave) % numRows
+			ops[j].Key = keys[row]
+			expected[row]++
+		}
+		if err := tbl.UpdateJSONIntFieldDirectBatch(ops); err != nil {
+			t.Fatal(err)
+		}
+		for j := range ops {
+			if !ops[j].Handled {
+				fallbacks++
+			}
+			if !ops[j].Updated || ops[j].Err != nil {
+				t.Fatalf("wave=%d j=%d: %+v", wave, j, ops[j])
+			}
+		}
+	}
+	if fallbacks != 0 {
+		t.Fatalf("UpdateJSONIntFieldDirectBatch produced %d unhandled fallbacks across %d waves (%d ops), want 0",
+			fallbacks, waves, waves*len(ops))
+	}
+	for i := range numRows {
+		raw, found, err := tbl.AppendRaw(nil, keys[i])
+		if err != nil || !found {
+			t.Fatalf("row %d: found=%v err=%v", i+1, found, err)
+		}
+		want := fmt.Sprintf(`{"id":%d,"val":%d}`, i+1, expected[i])
+		if string(raw) != want {
+			t.Fatalf("row %d: got %s, want %s", i+1, raw, want)
+		}
+	}
 }
