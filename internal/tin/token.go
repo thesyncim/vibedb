@@ -52,18 +52,26 @@ func scanString(text string, emit func(hash uint64, pos uint32)) {
 			h = fnvOffset
 			inWord = true
 		}
+		h = mix(h, b)
+		i++
 		for i < n {
 			c := text[i]
 			if c >= utf8.RuneSelf {
-				break
+				goto nextScanOuter
 			}
 			b := scanTab[c]
 			if b == 0 {
-				break
+				emit(h, pos)
+				pos++
+				inWord = false
+				h = fnvOffset
+				i++
+				goto nextScanOuter
 			}
 			h = mix(h, b)
 			i++
 		}
+	nextScanOuter:
 	}
 	flush()
 }
@@ -266,7 +274,8 @@ func scanPairsBytes(buf []byte, out []tokPos) []tokPos {
 			i += size
 			continue
 		}
-		if b := scanTab[c]; b == 0 {
+		b := scanTab[c]
+		if b == 0 {
 			s.flush()
 			i++
 			continue
@@ -275,20 +284,28 @@ func scanPairsBytes(buf []byte, out []tokPos) []tokPos {
 			s.h = fnvOffset
 			s.inWord = true
 		}
-		h := s.h
+		h := mix(s.h, b)
+		i++
 		for i < n {
 			c := buf[i]
 			if c >= utf8.RuneSelf {
-				break
+				s.h = h
+				goto nextBytesOuter
 			}
 			b := scanTab[c]
 			if b == 0 {
-				break
+				s.out = append(s.out, tokPos{hash: h, pos: s.pos})
+				s.pos++
+				s.inWord = false
+				s.h = fnvOffset
+				i++
+				goto nextBytesOuter
 			}
 			h = mix(h, b)
 			i++
 		}
 		s.h = h
+	nextBytesOuter:
 	}
 	s.flush()
 	return s.out
@@ -305,33 +322,41 @@ func scanPairs(text string, out []tokPos) []tokPos {
 			i += size
 			continue
 		}
-		if b := scanTab[c]; b == 0 {
+		b := scanTab[c]
+		if b == 0 {
 			s.flush()
 			i++
 			continue
 		}
-		// ASCII word run: the per-byte in-word branch hoists out, and
-		// the run may still continue through a multibyte letter, so
-		// the token stays open in s (flushed by the next separator,
-		// a breaking rune, or the trailing flush) exactly as before.
+		// ASCII word run: peel the first byte, hoist inWord, and flush
+		// directly on an ASCII separator to avoid bouncing through the
+		// outer loop.
 		if !s.inWord {
 			s.h = fnvOffset
 			s.inWord = true
 		}
-		h := s.h
+		h := mix(s.h, b)
+		i++
 		for i < n {
 			c := text[i]
 			if c >= utf8.RuneSelf {
-				break
+				s.h = h
+				goto nextStrOuter
 			}
 			b := scanTab[c]
 			if b == 0 {
-				break
+				s.out = append(s.out, tokPos{hash: h, pos: s.pos})
+				s.pos++
+				s.inWord = false
+				s.h = fnvOffset
+				i++
+				goto nextStrOuter
 			}
 			h = mix(h, b)
 			i++
 		}
 		s.h = h
+	nextStrOuter:
 	}
 	s.flush()
 	return s.out

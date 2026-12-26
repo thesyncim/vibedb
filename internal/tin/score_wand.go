@@ -94,12 +94,7 @@ func (ix *Index) scoreOrTopKFiltered(sc *queryScratch, q Query, topK int, fs *fi
 		}
 	}
 	return ix.scoreOrWandTopKImpl(sc, kids, q.boostOf(), topK, fs, res, out, ix.nDocs,
-		float64(ix.tokens)/float64(max(ix.nDocs, 1)), func(term uint64) int {
-			if p := ix.postingsOf(term); p != nil {
-				return p.docCount()
-			}
-			return 0
-		}, fs == nil)
+		float64(ix.tokens)/float64(max(ix.nDocs, 1)), nil, fs == nil)
 }
 
 // scoreOrWandTopK appends an all-term OR's best topK hits in rank order,
@@ -128,18 +123,22 @@ func (ix *Index) scoreOrWandTopKImpl(sc *queryScratch, kids []Query, boost float
 		return out, true
 	}
 	total, smallest, present := 0, 0, 0
+	lists := sc.termLists[:0]
 	for _, k := range kids {
 		p := ix.postingsOf(k.Term)
+		lists = append(lists, p)
 		if p == nil || p.docCount() == 0 {
 			// A missing kid contributes nothing to the union.
 			continue
 		}
-		if n := p.docCount(); smallest == 0 || n < smallest {
+		n := p.docCount()
+		if smallest == 0 || n < smallest {
 			smallest = n
 		}
-		total += p.docCount()
+		total += n
 		present++
 	}
+	sc.termLists = lists
 	if total == 0 || nDocs == 0 {
 		return out, true
 	}
@@ -148,23 +147,44 @@ func (ix *Index) scoreOrWandTopKImpl(sc *queryScratch, kids []Query, boost float
 	}
 	curs := sc.wandCurs[:0]
 	for ki, k := range kids {
-		p := ix.postingsOf(k.Term)
+		p := lists[ki]
 		if p == nil || p.docCount() == 0 {
 			continue
 		}
-		c := wandCursor{p: p, idfV: idf(nDocs, df(k.Term)), avg: avg, boost: k.boostOf(), kidIdx: ki}
+		dfVal := p.docCount()
+		if df != nil {
+			dfVal = df(k.Term)
+		}
+		c := wandCursor{p: p, idfV: idf(nDocs, dfVal), avg: avg, boost: k.boostOf(), kidIdx: ki}
 		ix.wandEnter(sc, &c)
 		curs = append(curs, c)
 	}
 	sc.wandCurs = curs[:0]
 	h := sc.topHeap[:0]
+	nCurs := len(curs)
+	thresh := 0.0
+	bar := 0.0
+	threshValid := false
 	for {
 		// Cursors stay sorted by (doc ASC, kidIdx ASC): equal docs always
 		// sum in original query-kid order regardless of prior cursor motion,
 		// so sharded and single-node WAND sums are bit-for-bit identical.
-		for i := 1; i < len(curs); i++ {
-			for j := i; j > 0 && (curs[j].doc < curs[j-1].doc || (curs[j].doc == curs[j-1].doc && curs[j].kidIdx < curs[j-1].kidIdx)); j-- {
-				curs[j], curs[j-1] = curs[j-1], curs[j]
+		if nCurs == 2 {
+			if curs[1].doc < curs[0].doc || (curs[1].doc == curs[0].doc && curs[1].kidIdx < curs[0].kidIdx) {
+				curs[0], curs[1] = curs[1], curs[0]
+			}
+		} else {
+			for i := 1; i < nCurs; i++ {
+				cur := curs[i]
+				j := i - 1
+				if !(cur.doc < curs[j].doc || (cur.doc == curs[j].doc && cur.kidIdx < curs[j].kidIdx)) {
+					continue
+				}
+				for j >= 0 && (cur.doc < curs[j].doc || (cur.doc == curs[j].doc && cur.kidIdx < curs[j].kidIdx)) {
+					curs[j+1] = curs[j]
+					j--
+				}
+				curs[j+1] = cur
 			}
 		}
 		if curs[0].doc == wandExhausted {
@@ -175,15 +195,18 @@ func (ix *Index) scoreOrWandTopKImpl(sc *queryScratch, kids []Query, boost float
 		if len(h) < topK {
 			pivot = curs[0].doc
 		} else {
-			thresh := h[0].Score
-			limit := thresh
-			if boost != 0 {
-				limit = thresh / boost
+			if !threshValid {
+				thresh = h[0].Score
+				limit := thresh
+				if boost != 0 {
+					limit = thresh / boost
+				}
+				// Margin matches blockSkippable: advance while the
+				// cumulative bound clears the threshold by less than
+				// the rounding margin.
+				bar = limit * (1 - 1e-9)
+				threshValid = true
 			}
-			// Margin matches blockSkippable: advance while the
-			// cumulative bound clears the threshold by less than
-			// the rounding margin.
-			bar := limit * (1 - 1e-9)
 			cum := 0.0
 			pivot = wandExhausted
 			for i := range curs {
@@ -264,9 +287,13 @@ func (ix *Index) scoreOrWandTopKImpl(sc *queryScratch, kids []Query, boost float
 				sum += bm25One(curs[i].idfV, avg, curs[i].boost, ix.wandFreq(sc, &curs[i]), dl)
 				i++
 			}
-			c := Scored{Doc: pivot, Score: sum * boost}
-			if len(h) < topK || worseScored(h[0], c) {
-				h = heapPush(h, topK, c)
+			score := sum * boost
+			if len(h) < topK {
+				h = heapPush(h, topK, Scored{Doc: pivot, Score: score})
+				threshValid = false
+			} else if score > h[0].Score || (score == h[0].Score && pivot < h[0].Doc) {
+				h = heapPush(h, topK, Scored{Doc: pivot, Score: score})
+				threshValid = false
 			}
 			for j := 0; j < i; j++ {
 				ix.wandAdvance(sc, &curs[j], pivot+1)
@@ -375,17 +402,33 @@ func (ix *Index) wandSealedBound(c *wandCursor) float64 {
 func (ix *Index) wandAdvance(sc *queryScratch, c *wandCursor, target DocID) {
 	p := c.p
 	if p.sealed == nil {
-		lo, hi := c.idx, len(p.ids)
-		for lo < hi {
-			m := lo + (hi-lo)/2
-			if p.ids[m] < target {
-				lo = m + 1
-			} else {
-				hi = m
+		n := len(p.ids)
+		lo := c.idx
+		if lo+1 < n && p.ids[lo+1] >= target {
+			lo++
+		} else {
+			// Exponential gallop forward from c.idx.
+			step := 1
+			for step < n-lo && p.ids[lo+step] < target {
+				lo += step
+				step <<= 1
+			}
+			hi := n
+			if step < n-lo {
+				hi = lo + step
+			}
+			lo++
+			for lo < hi {
+				m := lo + (hi-lo)/2
+				if p.ids[m] < target {
+					lo = m + 1
+				} else {
+					hi = m
+				}
 			}
 		}
 		c.idx = lo
-		if lo >= len(p.ids) {
+		if lo >= n {
 			c.doc = wandExhausted
 			c.ub = 0
 			c.blkEnd = wandExhausted
@@ -400,19 +443,34 @@ func (ix *Index) wandAdvance(sc *queryScratch, c *wandCursor, target DocID) {
 		return
 	}
 	s := p.sealed
-	// Binary-search forward across sealed block firstDocIDs without decoding
-	// skipped intermediate blocks.
-	if c.blk+1 < len(s.blk) && DocID(s.first[c.blk+1]) <= target {
-		lo, hi := c.blk+1, len(s.blk)
-		for lo < hi {
-			m := lo + (hi-lo)/2
-			if DocID(s.first[m]) <= target {
-				lo = m + 1
-			} else {
-				hi = m
+	nBlk := len(s.blk)
+	// Advance across sealed block firstDocIDs without decoding skipped
+	// intermediate blocks: O(1) next-block check, then exponential gallop.
+	if c.blk+1 < nBlk && DocID(s.first[c.blk+1]) <= target {
+		if c.blk+2 >= nBlk || DocID(s.first[c.blk+2]) > target {
+			c.blk++
+		} else {
+			lo := c.blk + 1
+			step := 1
+			for step < nBlk-lo && DocID(s.first[lo+step]) <= target {
+				lo += step
+				step <<= 1
 			}
+			hi := nBlk
+			if step < nBlk-lo {
+				hi = lo + step
+			}
+			lo++
+			for lo < hi {
+				m := lo + (hi-lo)/2
+				if DocID(s.first[m]) <= target {
+					lo = m + 1
+				} else {
+					hi = m
+				}
+			}
+			c.blk = lo - 1
 		}
-		c.blk = lo - 1
 		c.wrow = 0
 		c.ub = ix.wandSealedBound(c)
 		c.blkEnd = wandSealedBlkEnd(s, c.blk)
@@ -437,7 +495,24 @@ func (ix *Index) wandAdvance(sc *queryScratch, c *wandCursor, target DocID) {
 		}
 	} else {
 		ids, _, _ := ix.sealedBlock(sc, s, c.blk)
-		lo, hi := c.wrow, len(ids)
+		nIDs := len(ids)
+		lo := c.wrow
+		if lo+1 < nIDs && ids[lo+1] >= target {
+			c.wrow = lo + 1
+			c.doc = ids[lo+1]
+			return
+		}
+		// Exponential gallop inside decoded block.
+		step := 1
+		for step < nIDs-lo && ids[lo+step] < target {
+			lo += step
+			step <<= 1
+		}
+		hi := nIDs
+		if step < nIDs-lo {
+			hi = lo + step
+		}
+		lo++
 		for lo < hi {
 			m := lo + (hi-lo)/2
 			if ids[m] < target {
@@ -446,7 +521,7 @@ func (ix *Index) wandAdvance(sc *queryScratch, c *wandCursor, target DocID) {
 				hi = m
 			}
 		}
-		if lo < len(ids) {
+		if lo < nIDs {
 			c.wrow = lo
 			c.doc = ids[lo]
 			return
@@ -456,7 +531,7 @@ func (ix *Index) wandAdvance(sc *queryScratch, c *wandCursor, target DocID) {
 	// the next block's first doc is guaranteed >= target with zero unpacking.
 	c.blk++
 	c.wrow = 0
-	if c.blk >= len(s.blk) {
+	if c.blk >= nBlk {
 		c.doc = wandExhausted
 		c.ub = 0
 		c.blkEnd = wandExhausted

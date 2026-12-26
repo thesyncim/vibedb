@@ -49,12 +49,7 @@ func (ix *Index) scoreAndTopKFiltered(sc *queryScratch, q Query, topK int, fs *f
 		return out, true
 	}
 	return ix.scoreAndTopKCoreFiltered(sc, kids, q.boostOf(), topK, fs, res, out, ix.nDocs,
-		float64(ix.tokens)/float64(max(ix.nDocs, 1)), func(term uint64) int {
-			if p := ix.postingsOf(term); p != nil {
-				return p.docCount()
-			}
-			return 0
-		})
+		float64(ix.tokens)/float64(max(ix.nDocs, 1)), nil)
 }
 
 // scoreAndTopKCore is scoreAndTopK with caller-supplied corpus statistics:
@@ -92,9 +87,18 @@ func (ix *Index) scoreAndTopKCoreFiltered(sc *queryScratch, kids []Query, boost 
 	// Shortest-first by the shared df view drives the intersect; sums
 	// never depend on it (they fold in query-kid order below).
 	short := 0
-	for i := range lists {
-		if df(kids[i].Term) < df(kids[short].Term) {
+	shortDF := lists[0].docCount()
+	if df != nil {
+		shortDF = df(kids[0].Term)
+	}
+	for i := 1; i < len(lists); i++ {
+		d := lists[i].docCount()
+		if df != nil {
+			d = df(kids[i].Term)
+		}
+		if d < shortDF {
 			short = i
+			shortDF = d
 		}
 	}
 	lists[0], lists[short] = lists[short], lists[0]
@@ -122,7 +126,11 @@ func (ix *Index) scoreAndTopKCoreFiltered(sc *queryScratch, kids []Query, boost 
 	// left fold whatever the gates or list lengths picked.
 	for ki, k := range kids {
 		li := swappedLane(ki, short)
-		ix.andKidScores(sc, lists[li], idf(nDocs, df(k.Term)), avg, k.boostOf(), poss[li], dl, sums)
+		dfVal := lists[li].docCount()
+		if df != nil {
+			dfVal = df(k.Term)
+		}
+		ix.andKidScores(sc, lists[li], idf(nDocs, dfVal), avg, k.boostOf(), poss[li], dl, sums)
 	}
 	h := sc.topHeap[:0]
 	for i, d := range keep {
@@ -270,16 +278,20 @@ func (ix *Index) andIntersectFiltered(sc *queryScratch, lists []*postings, fs *f
 				sc.andOther = other
 			}
 			w, i, j := 0, 0, 0
-			for i < len(driver) && j < len(other) {
-				switch {
-				case driver[i] < other[j]:
+			nd, no := len(driver), len(other)
+			for i < nd && j < no {
+				di := driver[i]
+				oj := other[j]
+				if di < oj {
 					i++
-				case driver[i] > other[j]:
+				} else if di > oj {
 					j++
-				default:
-					driver[w] = driver[i]
-					for k := 0; k < o; k++ {
-						lane(k)[w] = lane(k)[i]
+				} else {
+					driver[w] = di
+					if w != i {
+						for k := 0; k < o; k++ {
+							lane(k)[w] = lane(k)[i]
+						}
 					}
 					lane(o)[w] = j
 					w++
@@ -290,18 +302,114 @@ func (ix *Index) andIntersectFiltered(sc *queryScratch, lists []*postings, fs *f
 			driver = driver[:w]
 			continue
 		}
+		// Monotonic exponential gallop: driver is strictly ascending, so
+		// neither open nor sealed probes restart from index 0 / block 0.
 		w := 0
-		for i, d := range driver {
-			p, ok := ix.listPos(sc, l, d)
-			if !ok {
-				continue
+		if l.sealed == nil {
+			ids := l.ids
+			nIDs := len(ids)
+			j := 0
+			for i, d := range driver {
+				if j >= nIDs {
+					break
+				}
+				if ids[j] > d {
+					continue
+				}
+				if ids[j] == d {
+					driver[w] = d
+					if w != i {
+						for k := 0; k < o; k++ {
+							lane(k)[w] = lane(k)[i]
+						}
+					}
+					lane(o)[w] = j
+					w++
+					j++
+					continue
+				}
+				step := 1
+				lo := j
+				for step < nIDs-lo && ids[lo+step] < d {
+					lo += step
+					step <<= 1
+				}
+				hi := nIDs
+				if step < nIDs-lo {
+					hi = lo + step
+				}
+				lo++
+				for lo < hi {
+					m := lo + (hi-lo)/2
+					if ids[m] < d {
+						lo = m + 1
+					} else {
+						hi = m
+					}
+				}
+				j = lo
+				if j < nIDs && ids[j] == d {
+					driver[w] = d
+					if w != i {
+						for k := 0; k < o; k++ {
+							lane(k)[w] = lane(k)[i]
+						}
+					}
+					lane(o)[w] = j
+					w++
+					j++
+				}
 			}
-			driver[w] = d
-			for k := 0; k < o; k++ {
-				lane(k)[w] = lane(k)[i]
+		} else {
+			s := l.sealed
+			nBlk := len(s.blk)
+			curBlk := 0
+			for i, d := range driver {
+				if curBlk >= nBlk {
+					break
+				}
+				if DocID(s.first[curBlk]) > d {
+					continue
+				}
+				if curBlk+1 < nBlk && DocID(s.first[curBlk+1]) <= d {
+					if curBlk+2 >= nBlk || DocID(s.first[curBlk+2]) > d {
+						curBlk++
+					} else {
+						lo := curBlk + 1
+						step := 1
+						for step < nBlk-lo && DocID(s.first[lo+step]) <= d {
+							lo += step
+							step <<= 1
+						}
+						hi := nBlk
+						if step < nBlk-lo {
+							hi = lo + step
+						}
+						lo++
+						for lo < hi {
+							m := lo + (hi-lo)/2
+							if DocID(s.first[m]) <= d {
+								lo = m + 1
+							} else {
+								hi = m
+							}
+						}
+						curBlk = lo - 1
+					}
+				}
+				row, ok := ix.sealedBlockFindRow(sc, s, curBlk, d)
+				if !ok {
+					continue
+				}
+				driver[w] = d
+				if w != i {
+					for k := 0; k < o; k++ {
+						lane(k)[w] = lane(k)[i]
+					}
+				}
+				lane(o)[w] = row
+				w++
 			}
-			lane(o)[w] = p
-			w++
 		}
 		driver = driver[:w]
 		if len(driver) == 0 {
@@ -315,6 +423,30 @@ func (ix *Index) andIntersectFiltered(sc *queryScratch, lists []*postings, fs *f
 	}
 	sc.andPoss = poss
 	return driver, poss
+}
+
+// sealedBlockFindRow locates doc inside sealed block b, matching
+// sealedFindRow's cache-on-second-miss policy without re-searching s.first.
+func (ix *Index) sealedBlockFindRow(sc *queryScratch, s *sealedPostings, b int, doc DocID) (int, bool) {
+	if s.blk[b].idW == 0 {
+		first := DocID(s.first[b])
+		if doc < first || uint64(doc-first) >= uint64(s.blk[b].rows) {
+			return 0, false
+		}
+		return b*sealedBlockRows + int(doc-first), true
+	}
+	for i := range sc.blk {
+		if sc.blk[i].src == s && sc.blk[i].num == b {
+			return binaryBlockRow(b, sc.blk[i].ids[:sc.blk[i].rows], doc)
+		}
+	}
+	if sc.missSrc == s && sc.missBlk == b {
+		sc.missSrc = nil
+		ids, _, _ := ix.sealedBlock(sc, s, b)
+		return binaryBlockRow(b, ids, doc)
+	}
+	sc.missSrc, sc.missBlk = s, b
+	return linearBlockRow(s, b, doc)
 }
 
 // listPos resolves one document's position in either layout: binary

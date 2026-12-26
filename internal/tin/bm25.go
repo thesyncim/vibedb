@@ -28,9 +28,48 @@ func bm25Scores(idf, avg, boost float64, tf, dl, out []float64) []float64 {
 }
 
 // bm25Scalar is the portable spelling and the differential oracle.
+// It pre-extends out once and unrolls 4x to keep multiple independent FP64
+// division chains in flight while preserving exact bm25One rounding order.
 func bm25Scalar(idf, avg, boost float64, tf, dl, out []float64) []float64 {
-	for i := range tf {
-		out = append(out, bm25One(idf, avg, boost, tf[i], dl[i]))
+	total := len(tf)
+	if total == 0 {
+		return out
+	}
+	baseIdx := len(out)
+	out = extendN(out, total)
+	dst := out[baseIdx : baseIdx+total]
+	tf = tf[:total]
+	dl = dl[:total]
+
+	const base = 1 - bm25B
+	const k1p1 = bm25K1 + 1
+	boostIdf := boost * idf
+
+	i := 0
+	for ; i+4 <= total; i += 4 {
+		f0, f1, f2, f3 := tf[i], tf[i+1], tf[i+2], tf[i+3]
+		d0, d1, d2, d3 := dl[i], dl[i+1], dl[i+2], dl[i+3]
+
+		n0 := base + float64(bm25B*(d0/avg))
+		n1 := base + float64(bm25B*(d1/avg))
+		n2 := base + float64(bm25B*(d2/avg))
+		n3 := base + float64(bm25B*(d3/avg))
+
+		den0 := f0 + float64(bm25K1*n0)
+		den1 := f1 + float64(bm25K1*n1)
+		den2 := f2 + float64(bm25K1*n2)
+		den3 := f3 + float64(bm25K1*n3)
+
+		dst[i] = boostIdf * f0 * k1p1 / den0
+		dst[i+1] = boostIdf * f1 * k1p1 / den1
+		dst[i+2] = boostIdf * f2 * k1p1 / den2
+		dst[i+3] = boostIdf * f3 * k1p1 / den3
+	}
+	for ; i < total; i++ {
+		f := tf[i]
+		norm := base + float64(bm25B*(dl[i]/avg))
+		den := f + float64(bm25K1*norm)
+		dst[i] = boostIdf * f * k1p1 / den
 	}
 	return out
 }

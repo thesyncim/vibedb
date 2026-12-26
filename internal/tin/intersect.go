@@ -18,6 +18,9 @@ func intersectInto(a, b []DocID, out []DocID) []DocID {
 	if na == 0 || nb == 0 {
 		return out
 	}
+	if a[na-1] < b[0] || b[nb-1] < a[0] {
+		return out
+	}
 	if nb >= gallopIntersectRatio*na {
 		return intersectGallop(a, b, out)
 	}
@@ -33,14 +36,19 @@ func intersectInto(a, b []DocID, out []DocID) []DocID {
 // the read cursor in either input.
 func intersectGallop(small, large []DocID, out []DocID) []DocID {
 	j, nl := 0, len(large)
+	if nl == 0 || len(small) == 0 {
+		return out
+	}
+	lastLarge := large[nl-1]
 	for _, target := range small {
-		if j >= nl {
+		if j >= nl || target > lastLarge {
 			break
 		}
-		if large[j] > target {
+		cur := large[j]
+		if cur > target {
 			continue
 		}
-		if large[j] == target {
+		if cur == target {
 			out = append(out, target)
 			j++
 			continue
@@ -78,15 +86,20 @@ func intersectGallop(small, large []DocID, out []DocID) []DocID {
 // intersectScalar intersects two sorted lists into out. out may alias a
 // (all call sites intersect in place); it must not alias b.
 func intersectScalar(a, b []DocID, out []DocID) []DocID {
+	na, nb := len(a), len(b)
+	if na == 0 || nb == 0 || a[na-1] < b[0] || b[nb-1] < a[0] {
+		return out
+	}
 	i, j := 0, 0
-	for i < len(a) && j < len(b) {
-		switch {
-		case a[i] < b[j]:
+	for i < na && j < nb {
+		ai := a[i]
+		bj := b[j]
+		if ai < bj {
 			i++
-		case a[i] > b[j]:
+		} else if ai > bj {
 			j++
-		default:
-			out = append(out, a[i])
+		} else {
+			out = append(out, ai)
 			i++
 			j++
 		}
