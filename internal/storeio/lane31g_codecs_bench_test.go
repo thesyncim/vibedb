@@ -33,7 +33,7 @@ func BenchmarkLane31GVCD1DecodeWidths(b *testing.B) {
 		colB := make([]int64, rows)
 		span := int64(1)<<bw - 1
 		for i := range rows {
-			colB[i] = colA[i] + 5 + int64((i*2654435761)&int(span))
+			colB[i] = colA[i] + 5 + int64((uint64(i)*2654435761)&uint64(span))
 		}
 		var sc VCC1Scratch
 		enc, err := BuildCrossDeltaInto(nil, colA, colB, nil, 0, &sc)

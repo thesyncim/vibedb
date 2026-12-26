@@ -849,7 +849,7 @@ func (p *FusedProgram) validateBatch(batch *FusedBatch) error {
 	if batch.Rows < 0 || len(batch.Cols) < p.spec.NumCols {
 		return errFusedInvalidBatch
 	}
-	if p.spec.Sink == FusedSinkTopK && batch.Rows > math.MaxUint32 {
+	if p.spec.Sink == FusedSinkTopK && uint64(batch.Rows) > math.MaxUint32 {
 		return fmt.Errorf("%w: TopK batch rows %d exceeds uint32 RowID range", errFusedInvalidBatch, batch.Rows)
 	}
 	if p.spec.Sink == FusedSinkDirectCodeAgg {

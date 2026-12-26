@@ -190,9 +190,10 @@ func arenaCapForHint(hint int) int {
 	if hint <= 0 {
 		return 0
 	}
-	const maxArenaHint = math.MaxUint32 / 16
+	const maxArenaCap = int(min(uint64(math.MaxInt), uint64(math.MaxUint32)))
+	const maxArenaHint = maxArenaCap / 16
 	if hint > maxArenaHint {
-		return math.MaxUint32
+		return maxArenaCap
 	}
 	return hint * 16
 }

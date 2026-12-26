@@ -241,7 +241,7 @@ func (ws *exactStreamScratch) addChanges(indexID int, term []byte, base uint32, 
 			continue
 		}
 		if !recorded {
-			if len(ws.terms) > math.MaxUint32 || len(term) > math.MaxUint32-len(ws.terms) {
+			if uint64(len(ws.terms)) > math.MaxUint32 || uint64(len(term)) > math.MaxUint32-uint64(len(ws.terms)) {
 				return storeio.ErrPrimaryExactIndexCorrupt
 			}
 			off = uint32(len(ws.terms))

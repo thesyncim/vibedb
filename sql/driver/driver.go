@@ -810,7 +810,8 @@ func (c *conn) preparePortalStmt(origSrc string) (*stmt, bool, error) {
 	} else if _, err := parsed.Columns(&c.portals); err != nil {
 		return nil, true, err
 	}
-	return &stmt{conn: c, text: strings.Clone(origSrc), tree: &sqlast.Statement{Kind: kind}, portal: &parsed}, true, nil
+	portalCopy := parsed
+	return &stmt{conn: c, text: strings.Clone(origSrc), tree: &sqlast.Statement{Kind: kind}, portal: &portalCopy}, true, nil
 }
 
 func (c *conn) parsePrepareStatement(
