@@ -304,6 +304,10 @@ type journalDeltaDesc struct {
 	kind   uint16
 }
 
+// journalDeltaRecords is how many records a delta batch describes without an
+// allocation.
+const journalDeltaRecords = 32768
+
 // journalDeltaStackBatchCap is the stack-allocated RecoveryBatchEntry window
 // used to reconstruct slices transiently during delta journal flushes without
 // retaining pointer-bearing scratch on Table.
@@ -319,7 +323,7 @@ func newBufferedJournalDeltaDescScratch(
 	if !bufferedJournalDeltaEntryScratchEnabled(options) {
 		return nil
 	}
-	return make([]journalDeltaDesc, primaryUnifiedOverlayRecords)
+	return make([]journalDeltaDesc, journalDeltaRecords)
 }
 
 func materializeJournalDeltaEntries(
@@ -395,9 +399,9 @@ func (c *Table) journalSiblingPath() (string, error) {
 // recoveryJournalCheckpointRecords overflow records: one must fit, the
 // journal recycles at the next.
 func recoveryJournalCapacityBytesFor(
-	sectorSize uint32, maxKeyBytes, inlineValueBytes, maxDocumentBytes int,
-	deltaOverlayBytes int,
+	maxKeyBytes, inlineValueBytes, maxDocumentBytes, deltaOverlayBytes int,
 ) uint64 {
+	const sectorSize = storeio.RecoveryJournalMinSectorSize
 	if deltaOverlayBytes > 0 {
 		// The dirty window adapts independently to resident/physical geometry.
 		// The journal contract does not: it is one fixed two-MiB append window
@@ -430,8 +434,7 @@ func recoveryJournalCapacityBytesFor(
 			capacity = need
 		}
 	}
-	sector := uint64(sectorSize)
-	return (capacity + sector - 1) / sector * sector
+	return (capacity + sectorSize - 1) / sectorSize * sectorSize
 }
 
 // recoveryJournalInitialDocumentBytes keeps the synchronous journal's initial
@@ -497,7 +500,7 @@ const journalWindowRowsPerLeaf = 512
 // even an empty journal can't take is left to growJournalForRecordLocked.
 func (c *Table) growJournalWindowLocked(recordBytes int) (grown bool, err error) {
 	header, overlay := c.journal.Header(), c.overlay()
-	limit := min(primaryUnifiedOverlayRecords*uint64(header.SectorSize), recoveryJournalMaxCapacityBytes)
+	limit := recoveryJournalMaxCapacityBytes
 	if !header.AdaptiveCapacity || header.SealedCapacity || header.MaxCapacity >= limit ||
 		recordBytes <= 0 || uint64(recordBytes) > header.MaxCapacity || c.journal.WindowEnded() ||
 		!overlay.hasPending() || !c.canFoldInPartsLocked() ||
@@ -523,7 +526,6 @@ func (c *Table) nominalRecoveryJournalCapacityLocked() uint64 {
 		deltaOverlayBytes = c.options.primaryUnifiedOverlayBytes
 	}
 	return recoveryJournalCapacityBytesFor(
-		header.SectorSize,
 		c.options.MaxKeyBytes,
 		c.options.InlineValueBytes,
 		recoveryJournalInitialDocumentBytes(
@@ -566,17 +568,16 @@ func recoveryJournalHeaderFor(
 	baseGeneration uint64, deltaOverlayBytes int,
 	sealedCapacityBytes uint64, portableCapacity bool,
 ) storeio.RecoveryJournalHeader {
-	sectorSize := uint32(storeio.RecoveryJournalMinSectorSize)
 	header := storeio.RecoveryJournalHeader{
 		Format:         storeio.RecoveryJournalFormat,
 		StoreID:        storeID,
 		JournalID:      journalID,
 		PageSize:       pageSize,
-		SectorSize:     sectorSize,
+		SectorSize:     storeio.RecoveryJournalMinSectorSize,
 		BaseGeneration: baseGeneration,
 		BaseSequence:   0,
 		Capacity: recoveryJournalCapacityBytesFor(
-			sectorSize, maxKeyBytes, inlineValueBytes, maxDocumentBytes,
+			maxKeyBytes, inlineValueBytes, maxDocumentBytes,
 			deltaOverlayBytes,
 		),
 	}
@@ -585,6 +586,7 @@ func recoveryJournalHeaderFor(
 		header.SealedCapacity = true
 		header.PortableCapacity = portableCapacity
 	} else if deltaOverlayBytes == 0 {
+		header.SectorSize = storeio.RecoveryJournalPackedAlignment
 		// Unsealed synchronous and per-mutation acknowledgement journals start
 		// compact (64 KiB) and grow geometrically on demand up to their nominal
 		// cadence capacity, cutting small-table .rjournal bloat by ~31.5x.

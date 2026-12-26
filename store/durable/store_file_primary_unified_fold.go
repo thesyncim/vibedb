@@ -18,7 +18,7 @@ func (o *primaryUnifiedOverlay) primaryUnifiedFixedReplacements(
 	if o == nil || cap(dst) < storeio.CommonPrimaryLeafWideSlots {
 		return dst[:0], false, nil
 	}
-	var indexStack [storeio.CommonPrimaryLeafWideSlots]uint16
+	var indexStack [storeio.CommonPrimaryLeafWideSlots]uint32
 	indexes, err := o.appendLatestBucketRecordsUnordered(
 		indexStack[:0], bucket, generation,
 	)

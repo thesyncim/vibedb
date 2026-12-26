@@ -86,6 +86,11 @@ const (
 	// granule. Record starts are aligned to the sector so a torn multi-sector
 	// append cannot rewrite an already-synced earlier record.
 	RecoveryJournalMinSectorSize = 512
+	// RecoveryJournalPackedAlignment is the granule of a journal that packs its
+	// records. An append then writes to a sector that has synced records, as the
+	// last page of a write-ahead log does. It writes the same bytes over them, so
+	// a torn write can't change them.
+	RecoveryJournalPackedAlignment = 8
 	// RecoveryJournalMaxCapacityBytes is the authoritative upper bound for the
 	// ordinary record region and any individual record read by recovery. The maximum
 	// transaction profile stores a 16 MiB command, 15,104 exact intent rows
@@ -808,7 +813,7 @@ func validateRecoveryJournalGeometry(h RecoveryJournalHeader) error {
 	if !validPhysicalPageSize(h.PageSize) {
 		return fmt.Errorf("%w: page size", ErrRecoveryJournalCorrupt)
 	}
-	if h.SectorSize != RecoveryJournalMinSectorSize ||
+	if h.SectorSize != RecoveryJournalMinSectorSize && h.SectorSize != RecoveryJournalPackedAlignment ||
 		h.SectorSize > h.PageSize || h.PageSize%h.SectorSize != 0 {
 		return fmt.Errorf("%w: sector size", ErrRecoveryJournalCorrupt)
 	}

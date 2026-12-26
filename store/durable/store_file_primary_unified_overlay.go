@@ -19,21 +19,23 @@ const (
 	// physical fold across a useful write window.  The former 4,096-record
 	// ceiling forced a whole dirty-tree checkpoint roughly every four thousand
 	// updates even when the byte and resident-memory budgets still had ample
-	// room.  Thirty-two thousand entries remain representable by the uint16
-	// fold indexes and keep all metadata and redo storage statically bounded.
-	// The 8 MiB arena is still charged against Options.ResidentBytes: it trades
-	// cache residency for a longer, predictable foreground fold interval rather
-	// than introducing hidden memory.
-	primaryUnifiedOverlayRecords = 32768
+	// room.  A fold of a large table costs less per row
+	// the more rows wait for it, because it rewrites each leaf once for all of
+	// them. The memory is mapped on demand, so a table that few rows wait for
+	// uses little of it. The arena is charged against Options.ResidentBytes.
+	primaryUnifiedOverlayRecords = 262144
 	primaryUnifiedOverlayBuckets = filePrimaryPendingParentLimit
-	primaryUnifiedOverlayTable   = 65536
+	primaryUnifiedOverlayTable   = 524288
 	// The bucket directory stays at <=50% load at the overlay's hard
 	// distinct-bucket limit. Open addressing therefore gives the mutation and
 	// scan lanes a bounded, allocation-free bucket lookup without the previous
 	// record-window rescans (including the quadratic distinct-bucket census).
 	primaryUnifiedOverlayBucketTable = 16384
 	primaryUnifiedOverlayLeaves      = 8192
-	primaryUnifiedOverlayMax         = 8 << 20
+	// The arena is at most primaryUnifiedOverlayMax, and primaryUnifiedOverlaySmall
+	// or a quarter of Options.ResidentBytes.
+	primaryUnifiedOverlayMax   = 28 << 20
+	primaryUnifiedOverlaySmall = 8 << 20
 
 	primaryUnifiedOverlayPut    = 1
 	primaryUnifiedOverlayDelete = 2

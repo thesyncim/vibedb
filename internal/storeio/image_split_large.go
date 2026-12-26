@@ -28,7 +28,7 @@ func (a *packedAppend) streamLargeBatch(out *SplitOutput, s *recoveryRecordStrea
 		}
 		block := s.buffer[:k]
 		if pos == 0 {
-			if !entries.begin(block, n, source, dst.Sequence) {
+			if !entries.begin(block, n, dst.Header.SectorSize, source, dst.Sequence) {
 				return ErrJournalGap
 			}
 		}

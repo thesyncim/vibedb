@@ -77,7 +77,7 @@ func (o *primaryUnifiedOverlay) applyBucket(
 	bucket storeio.BucketID,
 	generation uint64,
 ) ([]storeio.CommonPrimaryLeafRecord, error) {
-	var indexStack [storeio.CommonPrimaryLeafWideSlots]uint16
+	var indexStack [storeio.CommonPrimaryLeafWideSlots]uint32
 	indexes, err := o.appendLatestBucketRecords(indexStack[:0], bucket, generation)
 	if err != nil {
 		return records, err
@@ -158,7 +158,7 @@ var errPrimaryOverlayShared = fmt.Errorf("%w: more waiting rows than slots", sto
 // and independently proves each key's admitted rank and slot, avoiding an
 // unnecessary quadratic sort on its hot fold path.
 func (o *primaryUnifiedOverlay) latestBucketRecordsUnordered(
-	dst *[storeio.CommonPrimaryLeafWideSlots]uint16,
+	dst *[storeio.CommonPrimaryLeafWideSlots]uint32,
 	bucket storeio.BucketID,
 	generation uint64,
 ) (int, error) {
@@ -181,7 +181,7 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnordered(
 // bucket directory, but an active reader pin prevents recycling these records
 // and their arena while this captured chain is traversed.
 func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
-	dst *[storeio.CommonPrimaryLeafWideSlots]uint16,
+	dst *[storeio.CommonPrimaryLeafWideSlots]uint32,
 	bucket storeio.BucketID,
 	head uint32,
 	afterGeneration, generation uint64,
@@ -309,7 +309,7 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 			return 0, storeio.ErrCommonPrimaryLeafCorrupt
 		}
 		seenSlots[word] |= bit
-		dst[slot] = uint16(index)
+		dst[slot] = uint32(index)
 		n++
 	}
 	// Compact the slot-index table in place using word-level trailing-zero
@@ -333,7 +333,7 @@ func (o *primaryUnifiedOverlay) latestBucketRecordsUnorderedFromHead(
 // distinct slots adjacent, preserving the full corruption check for every
 // structural consumer.
 func (o *primaryUnifiedOverlay) latestBucketRecords(
-	dst *[storeio.CommonPrimaryLeafWideSlots]uint16,
+	dst *[storeio.CommonPrimaryLeafWideSlots]uint32,
 	bucket storeio.BucketID,
 	generation uint64,
 ) (int, error) {
@@ -388,7 +388,7 @@ func (s *primaryUnifiedMultiSlotScratch) reset(minCap int) {
 	}
 }
 
-func (s *primaryUnifiedMultiSlotScratch) grow(out []uint16, records []primaryUnifiedOverlayRecord) {
+func (s *primaryUnifiedMultiSlotScratch) grow(out []uint32, records []primaryUnifiedOverlayRecord) {
 	newSize := len(s.slots) << 1
 	if newSize < 1024 {
 		newSize = 1024
@@ -408,10 +408,10 @@ func (s *primaryUnifiedMultiSlotScratch) grow(out []uint16, records []primaryUni
 }
 
 func (o *primaryUnifiedOverlay) appendLatestBucketRecordsUnordered(
-	dst []uint16,
+	dst []uint32,
 	bucket storeio.BucketID,
 	generation uint64,
-) ([]uint16, error) {
+) ([]uint32, error) {
 	if o == nil {
 		return dst[:0], nil
 	}
@@ -427,16 +427,16 @@ func (o *primaryUnifiedOverlay) appendLatestBucketRecordsUnordered(
 }
 
 func (o *primaryUnifiedOverlay) appendLatestBucketRecordsUnorderedFromHead(
-	dst []uint16,
+	dst []uint32,
 	bucket storeio.BucketID,
 	head uint32,
 	afterGeneration, generation uint64,
-) ([]uint16, error) {
+) ([]uint32, error) {
 	if o == nil || head == 0 || generation <= afterGeneration {
 		return dst[:0], nil
 	}
 	if !o.bucketMultiSlot(bucket) {
-		var stack [storeio.CommonPrimaryLeafWideSlots]uint16
+		var stack [storeio.CommonPrimaryLeafWideSlots]uint32
 		n, err := o.latestBucketRecordsUnorderedFromHead(
 			&stack, bucket, head, afterGeneration, generation,
 		)
@@ -452,11 +452,11 @@ func (o *primaryUnifiedOverlay) appendLatestBucketRecordsUnorderedFromHead(
 }
 
 func (o *primaryUnifiedOverlay) appendLatestBucketRecordsMultiSlotFromHead(
-	dst []uint16,
+	dst []uint32,
 	bucket storeio.BucketID,
 	head uint32,
 	afterGeneration, generation uint64,
-) ([]uint16, error) {
+) ([]uint32, error) {
 	records := o.records
 	recordsLen := uint32(len(records))
 	arena := o.arena
@@ -547,16 +547,16 @@ func (o *primaryUnifiedOverlay) appendLatestBucketRecordsMultiSlotFromHead(
 		}
 		scratch.epochs[slot] = scratch.epoch
 		scratch.slots[slot] = uint32(len(out) + 1)
-		out = append(out, uint16(index))
+		out = append(out, uint32(index))
 	}
 	return out, nil
 }
 
 func (o *primaryUnifiedOverlay) appendLatestBucketRecords(
-	dst []uint16,
+	dst []uint32,
 	bucket storeio.BucketID,
 	generation uint64,
-) ([]uint16, error) {
+) ([]uint32, error) {
 	out, err := o.appendLatestBucketRecordsUnordered(dst, bucket, generation)
 	if err != nil || len(out) == 0 {
 		return out, err
@@ -569,11 +569,11 @@ func (o *primaryUnifiedOverlay) appendLatestBucketRecords(
 }
 
 func (o *primaryUnifiedOverlay) appendLatestBucketRecordsFromHead(
-	dst []uint16,
+	dst []uint32,
 	bucket storeio.BucketID,
 	head uint32,
 	afterGeneration, generation uint64,
-) ([]uint16, error) {
+) ([]uint32, error) {
 	out, err := o.appendLatestBucketRecordsUnorderedFromHead(
 		dst, bucket, head, afterGeneration, generation,
 	)
@@ -588,14 +588,14 @@ func (o *primaryUnifiedOverlay) appendLatestBucketRecordsFromHead(
 }
 
 func (o *primaryUnifiedOverlay) sortLatestBucketRecords(
-	dst *[storeio.CommonPrimaryLeafWideSlots]uint16,
+	dst *[storeio.CommonPrimaryLeafWideSlots]uint32,
 	n int,
 ) (int, error) {
 	return o.sortLatestBucketRecordsSlice(dst[:n])
 }
 
 func (o *primaryUnifiedOverlay) sortLatestBucketRecordsSlice(
-	dst []uint16,
+	dst []uint32,
 ) (int, error) {
 	n := len(dst)
 	if n <= 1 {
@@ -625,7 +625,7 @@ func (o *primaryUnifiedOverlay) sortLatestBucketRecordsSlice(
 			dst[at] = index
 		}
 	} else {
-		slices.SortFunc(dst[:n], func(a, b uint16) int {
+		slices.SortFunc(dst[:n], func(a, b uint32) int {
 			left := &records[a]
 			leftEnd := left.keyOffset + uint32(left.keyLen)
 			right := &records[b]

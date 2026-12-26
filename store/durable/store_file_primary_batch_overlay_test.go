@@ -261,7 +261,7 @@ func TestPrimaryUnifiedOverlayBatchPublishesSameGenerationCollisions(t *testing.
 				mutation.hash, mutation.key, value, disposition)
 		}
 	}
-	var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+	var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 	got, err := overlay.latestBucketRecords(&indexes, bucketA, 9)
 	if err != nil || got != 2 {
 		t.Fatalf("same-generation bucket records = %d,%v, want 2,nil", got, err)

@@ -255,7 +255,7 @@ func TestPrimaryUnifiedFixedReplacementsKeepsArbitrarySlotOrder(t *testing.T) {
 			replacements[0].Key, replacements[1].Key)
 	}
 
-	var indexes [storeio.CommonPrimaryLeafWideSlots]uint16
+	var indexes [storeio.CommonPrimaryLeafWideSlots]uint32
 	count, err := overlay.latestBucketRecords(&indexes, bucket, 2)
 	if err != nil || count != 2 {
 		t.Fatalf("structural latest = %d,%v", count, err)

@@ -155,7 +155,7 @@ func TestBufferedJournalDeltaEntryScratchEligibility(t *testing.T) {
 		change func(*Options)
 		want   int
 	}{
-		{name: "ordinary buffered delta", want: primaryUnifiedOverlayRecords},
+		{name: "ordinary buffered delta", want: journalDeltaRecords},
 		{
 			name: "async visible",
 			change: func(options *Options) {
@@ -246,10 +246,10 @@ func TestBufferedJournalDeltaEntryScratchIsLazy(t *testing.T) {
 	if err := coll.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(coll.journalDeltaDescs); got != primaryUnifiedOverlayRecords {
+	if got := len(coll.journalDeltaDescs); got != journalDeltaRecords {
 		t.Fatalf(
 			"journal delta entry scratch = %d records, want %d",
-			got, primaryUnifiedOverlayRecords,
+			got, journalDeltaRecords,
 		)
 	}
 }
@@ -487,7 +487,7 @@ func TestBufferedJournalDeltaUsesOverlaySizedJournal(t *testing.T) {
 	)
 	ackHeader := ack.journal.Header()
 	wantAckCapacity := recoveryJournalCapacityBytesFor(
-		ackHeader.SectorSize, ack.options.MaxKeyBytes,
+		ack.options.MaxKeyBytes,
 		ack.options.InlineValueBytes, ack.options.MaxDocumentBytes, 0,
 	)
 	if !ackHeader.AdaptiveCapacity || ack.journal.MaxCapacity() != wantAckCapacity {

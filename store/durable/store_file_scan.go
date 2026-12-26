@@ -509,7 +509,7 @@ func (c *Table) rangeRawCurrentAt(
 	if captured != nil {
 		overlay = captured.overlay
 	}
-	var indexStack [storeio.CommonPrimaryLeafWideSlots]uint16
+	var indexStack [storeio.CommonPrimaryLeafWideSlots]uint32
 	var baseKeyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
 	var visited uint64
 	for {
@@ -1487,7 +1487,7 @@ func (s *Snapshot) rangePrimaryOverlayMaskedLeaf(
 	if !ok || stripe.Len() > storeio.CommonPrimaryLeafWideSlots {
 		return scratch, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	var buffer [storeio.CommonPrimaryLeafWideSlots]uint16
+	var buffer [storeio.CommonPrimaryLeafWideSlots]uint32
 	overlay, records, err := s.waitingRecords(buffer[:0], bucket)
 	if err != nil {
 		return scratch, err

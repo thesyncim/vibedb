@@ -3,6 +3,7 @@ package durable
 import (
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,10 +18,11 @@ func TestOverlayWindowsOutliveTheirReaders(t *testing.T) {
 		batches = 1700
 	}
 	key := func(at int) []byte { return fmt.Appendf(nil, "k%05d", at) }
+	pad := strings.Repeat("window", 50)
 	docs := map[string][]byte{}
 	want := make([]int, keys)
 	for at := range keys {
-		docs[string(key(at))] = fmt.Appendf(nil, `{"id":%d,"version":0}`, at)
+		docs[string(key(at))] = fmt.Appendf(nil, `{"id":%d,"version":0,"words":%q}`, at, pad)
 	}
 	table := buildIndexedPrimaryFile(t, t.TempDir(), "windows-*", docs, Options{Durability: DurabilitySync, MaxBatchDocuments: batchRows})
 	defer table.Close()
@@ -37,7 +39,7 @@ func TestOverlayWindowsOutliveTheirReaders(t *testing.T) {
 				got, found, err := table.AppendRaw(buffer[:0], key(at))
 				var id, version int
 				if err == nil {
-					_, err = fmt.Sscanf(string(got), `{"id":%d,"version":%d}`, &id, &version)
+					_, err = fmt.Sscanf(string(got), `{"id":%d,"version":%d,`, &id, &version)
 				}
 				if err != nil || !found || id != at || version < seen[at] {
 					t.Errorf("row %d = %q, %t, %v; it was at version %d", at, got, found, err, seen[at])
@@ -58,7 +60,7 @@ func TestOverlayWindowsOutliveTheirReaders(t *testing.T) {
 		t.Helper()
 		at := 0
 		if err := h.snapshot.RangeRaw(func(k, v []byte) error {
-			doc := fmt.Sprintf(`{"id":%d,"version":%d}`, at, h.rows[at])
+			doc := fmt.Sprintf(`{"id":%d,"version":%d,"words":%q}`, at, h.rows[at], pad)
 			if string(k) != string(key(at)) || string(v) != doc {
 				return fmt.Errorf("row %q is %q, want %q", k, v, doc)
 			}
@@ -69,7 +71,7 @@ func TestOverlayWindowsOutliveTheirReaders(t *testing.T) {
 		}
 		for at := range keys / 10 {
 			got, _, err := h.snapshot.AppendRaw(nil, key(at*10))
-			if doc := fmt.Sprintf(`{"id":%d,"version":%d}`, at*10, h.rows[at*10]); err != nil || string(got) != doc {
+			if doc := fmt.Sprintf(`{"id":%d,"version":%d,"words":%q}`, at*10, h.rows[at*10], pad); err != nil || string(got) != doc {
 				t.Fatalf("AppendRaw = %q, %v; want %q", got, err, doc)
 			}
 		}
@@ -81,7 +83,7 @@ func TestOverlayWindowsOutliveTheirReaders(t *testing.T) {
 		if err := table.Update(func(batch *WriteBatch) error {
 			for _, at := range rng.Perm(keys)[:batchRows] {
 				want[at]++
-				if err := batch.Put(key(at), fmt.Appendf(nil, `{"id":%d,"version":%d}`, at, want[at])); err != nil {
+				if err := batch.Put(key(at), fmt.Appendf(nil, `{"id":%d,"version":%d,"words":%q}`, at, want[at], pad)); err != nil {
 					return err
 				}
 			}

@@ -22,8 +22,9 @@ const (
 	// the leaves they turn into, which all stay in the cache until the fold.
 	maxRuns      = 64
 	maxRunLeaves = 256
-	// runBytes bounds the bytes of one run, so that runLeavesOf is at most 32.
+	// runBytes and runRows bound one run, so that runLeavesOf is at most 38.
 	runBytes = 14 * runPayload
+	runRows  = 4 * storeio.CompactPrimaryStripeMaxRows
 	// runPayload is what one leaf holds.
 	runPayload = storeio.CommonPrimaryLeafMaxExtentBytes - storeio.PageHeaderSize - storeio.PageTrailerSize
 )
@@ -38,9 +39,10 @@ type waitingRuns struct {
 }
 
 // runLeavesOf bounds the leaves of a run. No row of a run takes more than half
-// a leaf, so all leaves but the last are at least half full, and the most rows
-// a run can have fill at most three more.
-func runLeavesOf(bytes int) int { return 2*((bytes+runPayload-1)/runPayload) + 4 }
+// a leaf, so a leaf before the last is at least half full of bytes or of rows.
+func runLeavesOf(bytes, rows int) int {
+	return 2*((bytes+runPayload-1)/runPayload) + 2*((rows+storeio.CompactPrimaryStripeMaxRows-1)/storeio.CompactPrimaryStripeMaxRows) + 2
+}
 
 // runKeyBytes is the longest key of a run.
 const runKeyBytes = 64
@@ -62,10 +64,11 @@ func (c *Table) admitRunLocked(
 	runs *waitingRuns, router *storeio.ResidentPrimaryRouter, bucket storeio.BucketID,
 	stripe *storeio.CompactPrimaryStripeView, bytes, waiting, keyBytes int,
 ) bool {
-	if bytes > runBytes || waiting > storeio.CompactPrimaryStripeMaxRows || keyBytes > runKeyBytes {
+	rows := stripe.Len() + max(waiting, 0)
+	if bytes > runBytes || rows > runRows || keyBytes > runKeyBytes {
 		return false
 	}
-	leaves := runLeavesOf(bytes)
+	leaves := runLeavesOf(bytes, rows)
 	at := slices.Index(runs.buckets[:runs.count], bucket)
 	if at < 0 {
 		if at = runs.count; at == maxRuns {
@@ -181,7 +184,7 @@ func (o *primaryUnifiedOverlay) pendingBucketKey(bucket storeio.BucketID) []byte
 func (o *primaryUnifiedOverlay) mergeBucketRows(
 	dst, base []storeio.CommonPrimaryLeafRecord, bucket storeio.BucketID, generation uint64,
 ) ([]storeio.CommonPrimaryLeafRecord, error) {
-	var stack [storeio.CommonPrimaryLeafWideSlots]uint16
+	var stack [storeio.CommonPrimaryLeafWideSlots]uint32
 	waiting, err := o.appendLatestBucketRecords(stack[:0], bucket, generation)
 	if err != nil {
 		return dst, err

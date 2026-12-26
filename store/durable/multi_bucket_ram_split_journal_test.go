@@ -85,7 +85,7 @@ func TestMultiBucketRAMSplitAtJournalCapacity(t *testing.T) {
 			if _, err := tbl.Put(key, fmt.Appendf(nil, `{"grp":1,"id":1,"n":%d}`, n)); err != nil {
 				t.Fatal(err)
 			}
-			if n > 20000 {
+			if n > 200000 {
 				t.Fatal("journal never filled")
 			}
 		}

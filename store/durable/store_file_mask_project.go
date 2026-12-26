@@ -277,8 +277,8 @@ func (s *Snapshot) waitingLeaf(bucket storeio.BucketID) bool {
 // the snapshot sees. The generation bound is essential: the shared overlay may
 // already hold records of a newer publication than this snapshot's cut.
 func (s *Snapshot) waitingRecords(
-	dst []uint16, bucket storeio.BucketID,
-) (*primaryUnifiedOverlay, []uint16, error) {
+	dst []uint32, bucket storeio.BucketID,
+) (*primaryUnifiedOverlay, []uint32, error) {
 	generation := s.state.root.Generation
 	if s.live != nil {
 		overlay := s.live.overlay
@@ -304,7 +304,7 @@ func (s *Snapshot) projectWaitingLeaf(
 	lowerExclusive, skipKeys bool,
 	sc *storeio.MaskProjectScratch,
 ) (int, bool, error) {
-	var buffer [storeio.CommonPrimaryLeafWideSlots]uint16
+	var buffer [storeio.CommonPrimaryLeafWideSlots]uint32
 	overlay, records, err := s.waitingRecords(buffer[:0], bucket)
 	if err != nil {
 		return 0, false, err

@@ -147,18 +147,40 @@ func splitBoundary(base, baseSeq, start, end, gen, seq uint64) (splitWindow, boo
 	return splitWindow{base: base, generation: gen, sequence: seq, start: uint32(start), end: uint32(end)}, true
 }
 
-// Acknowledge publishes a coherent (base generation, offset) pair even
-// when the writer is midway through a split. The journal fits in 51,563
-// sectors and table generations use 48 bits. Fail closed on wider inputs.
-func (s *ImageSplit) Acknowledge(p RecoveryPosition) {
-	if p.Header.BaseGeneration >= 1<<48 || p.Offset > RecoveryJournalMaxCapacityBytes || p.Offset%RecoveryJournalMinSectorSize != 0 {
-		s.ack.Store(0)
-		return
+// splitAck is a coherent (base generation, offset) pair in one word. Zero
+// means none. The offset counts packed granules and takes 22 bits; the base
+// keeps its low 42 bits, which name one generation near any other generation
+// of the same table.
+type splitAck uint64
+
+const splitAckOffsetBits = 22
+
+const _ = uint64(1<<splitAckOffsetBits-1) - RecoveryJournalMaxCapacityBytes/RecoveryJournalPackedAlignment - 1
+
+func makeSplitAck(p RecoveryPosition) splitAck {
+	if p.Header.BaseGeneration == 0 || p.Offset > RecoveryJournalMaxCapacityBytes || p.Offset%RecoveryJournalPackedAlignment != 0 {
+		return 0
 	}
-	s.ack.Store(p.Header.BaseGeneration<<16 | p.Offset/RecoveryJournalMinSectorSize)
+	return splitAck(p.Header.BaseGeneration<<splitAckOffsetBits | (p.Offset/RecoveryJournalPackedAlignment + 1))
+}
+
+// position returns the base generation closest to near, or a zero base when
+// there is no acknowledgement.
+func (a splitAck) position(near uint64) (base, offset uint64) {
+	if a == 0 {
+		return 0, 0
+	}
+	ahead := int64(uint64(a)-near<<splitAckOffsetBits) >> splitAckOffsetBits
+	return near + uint64(ahead), (uint64(a)&(1<<splitAckOffsetBits-1) - 1) * RecoveryJournalPackedAlignment
+}
+
+// Acknowledge publishes a coherent (base generation, offset) pair even
+// when the writer is midway through a split. Fail closed on wider inputs.
+func (s *ImageSplit) Acknowledge(p RecoveryPosition) {
+	s.ack.Store(uint64(makeSplitAck(p)))
 	if s.reclaimable.Load() {
 		s.mu.Lock()
-		f := s.reclaim(s.ack.Load())
+		f := s.reclaim(splitAck(s.ack.Load()))
 		s.mu.Unlock()
 		// Final close can wait for filesystem work. Let the next split
 		// proceed once the file is detached.
@@ -169,12 +191,12 @@ func (s *ImageSplit) Acknowledge(p RecoveryPosition) {
 // reclaim runs under mu. A frame can finish syncing just after Capture
 // copied its last record. Keep the split boundary for replay, but close
 // the file if the remaining suffix fits in one transfer block.
-func (s *ImageSplit) reclaim(ack uint64) spill.Scratch {
+func (s *ImageSplit) reclaim(ack splitAck) spill.Scratch {
 	if s.pin != nil {
 		s.pin.reclaim = true
 		return spill.Scratch{}
 	}
-	base := ack >> 16
+	base, offset := ack.position(s.through)
 	if base >= s.through && s.largeHistory() && len(s.windows) > 0 {
 		// Confirm can still need the last sequence after the WAL sync.
 		s.keepWindows(len(s.windows) - 1)
@@ -190,7 +212,7 @@ func (s *ImageSplit) reclaim(ack uint64) spill.Scratch {
 		s.raw = s.raw[:0]
 		return s.detach()
 	}
-	s.trim(base, (ack&0xffff)*RecoveryJournalMinSectorSize)
+	s.trim(base, offset)
 	n := s.tail - s.head
 	if n > imageblock.Size {
 		return spill.Scratch{}
@@ -240,8 +262,8 @@ func (s *ImageSplit) capture(r *RecoveryJournal, generation, advance uint64) {
 		s.anchor.generation = generation + advance
 		r.imageAnchor = &s.anchor
 	}
-	ack := s.ack.Load()
-	base, offset := ack>>16, (ack&0xffff)*RecoveryJournalMinSectorSize
+	ack := splitAck(s.ack.Load())
+	base, offset := ack.position(p.Header.BaseGeneration)
 	// A parked archive can lag the synced journal by one rotation.
 	// Keep that entire window readable until the replacement is durable.
 	s.anchor.unread = (s.startup && base != 0 && base < p.Header.BaseGeneration) || (base == p.Header.BaseGeneration && offset < p.Offset)
@@ -270,7 +292,7 @@ func (s *ImageSplit) capture(r *RecoveryJournal, generation, advance uint64) {
 	}
 	s.pending = true
 	// An acknowledgement before reclaimable.Store(true) skipped the mutex.
-	if latest := s.ack.Load(); latest != ack && s.reclaimable.Load() {
+	if latest := splitAck(s.ack.Load()); latest != ack && s.reclaimable.Load() {
 		f := s.reclaim(latest)
 		f.Close()
 	}
@@ -811,11 +833,11 @@ func (a *packedAppend) splitWindow(output *SplitOutput, file *os.File, scratch *
 		a.buf = a.raw[:0]
 		count := end.Sequence - dst.Sequence
 		if end.Sequence <= dst.Sequence || end.Generation < source || end.Generation-source != count ||
-			count > uint64(length)/RecoveryJournalMinSectorSize || dst.Generation > ^uint64(0)-count {
+			count > uint64(length)/max(uint64(dst.Header.SectorSize), RecoveryJournalRecordPrefixSize+RecoveryJournalRecordTrailerSize) || dst.Generation > ^uint64(0)-count {
 			return ErrJournalGap
 		}
-		// Small windows fit one entry. A minimum-sized window has
-		// exactly one sector per record. For wide rows, use individual
+		// Small windows fit one entry. A minimum-sized window with whole
+		// sectors has exactly one per record. For wide rows, use individual
 		// entries so sizing never needs to inspect record boundaries.
 		header := uint64(21 + len(a.name))
 		room := uint64(cap(a.buf)) - header
@@ -824,7 +846,7 @@ func (a *packedAppend) splitWindow(output *SplitOutput, file *os.File, scratch *
 			switch n := uint64(length); {
 			case n <= room:
 				entries = 1
-			case n == count*RecoveryJournalMinSectorSize:
+			case dst.Header.SectorSize == RecoveryJournalMinSectorSize && n == count*RecoveryJournalMinSectorSize:
 				per := room / RecoveryJournalMinSectorSize
 				entries = (count + per - 1) / per
 			case n > count*(room/2):

@@ -809,11 +809,13 @@ func TestConcurrentPrimaryActiveSnapshotPressureIsBounded(t *testing.T) {
 			got, baseGeneration+primaryUnifiedOverlayRecords+1)
 	}
 	after := coll.Stats()
-	if got := after.PrimaryOverlayFolds - baseStats.PrimaryOverlayFolds; got != 1 {
+	// So many records outgrow the journal's delta window, so the pressure ends in
+	// a checkpoint.
+	if got := after.PrimaryOverlayCheckpointFolds - baseStats.PrimaryOverlayCheckpointFolds; got != 1 {
 		t.Fatalf("snapshot pressure folds = %d, want 1", got)
 	}
-	if got := after.PrimaryOverlayPressureFolds - baseStats.PrimaryOverlayPressureFolds; got != 1 {
-		t.Fatalf("classified pressure folds = %d, want 1", got)
+	if got := after.AutomaticCheckpoints - baseStats.AutomaticCheckpoints; got != 1 {
+		t.Fatalf("automatic checkpoints = %d, want 1", got)
 	}
 	if got := after.PrimaryOverlayMaterializationAttempts -
 		baseStats.PrimaryOverlayMaterializationAttempts; got != 1 {
@@ -1827,11 +1829,11 @@ func TestConcurrentPrimaryDeletePressurePublishesPrefixAndRetries(t *testing.T) 
 		t.Fatalf("pressure delete count = %d, want %d", got, baseCount-2)
 	}
 	afterDelete := fixture.collection.Stats()
-	if got := afterDelete.PrimaryOverlayFolds - baseStats.PrimaryOverlayFolds; got != 1 {
+	if got := afterDelete.PrimaryOverlayCheckpointFolds - baseStats.PrimaryOverlayCheckpointFolds; got != 1 {
 		t.Fatalf("pressure delete folds = %d, want one foreground fold", got)
 	}
-	if got := afterDelete.AutomaticCheckpoints - baseStats.AutomaticCheckpoints; got != 0 {
-		t.Fatalf("pressure delete automatic checkpoints = %d, want zero", got)
+	if got := afterDelete.AutomaticCheckpoints - baseStats.AutomaticCheckpoints; got != 1 {
+		t.Fatalf("pressure delete automatic checkpoints = %d, want 1", got)
 	}
 	if got := staged.Load(); got < 3 {
 		t.Fatalf("pressure delete stages = %d, want prefix plus pressure retry", got)
@@ -2932,10 +2934,10 @@ func TestConcurrentPrimaryReplacePressureFallsBackWithoutDeadlock(t *testing.T) 
 		t.Fatalf("staged calls = %d, want at least %d including pressure retry", got, writes)
 	}
 	after := fixture.collection.Stats()
-	if after.PrimaryOverlayFolds <= baseStats.PrimaryOverlayFolds {
+	if after.PrimaryOverlayCheckpointFolds <= baseStats.PrimaryOverlayCheckpointFolds {
 		t.Fatalf(
 			"primary overlay folds = %d, baseline %d",
-			after.PrimaryOverlayFolds, baseStats.PrimaryOverlayFolds,
+			after.PrimaryOverlayCheckpointFolds, baseStats.PrimaryOverlayCheckpointFolds,
 		)
 	}
 	if got := after.ConcurrentPrimaryReplaces - baseStats.ConcurrentPrimaryReplaces; got != primaryUnifiedOverlayRecords {
