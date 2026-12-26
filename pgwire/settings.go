@@ -299,7 +299,7 @@ func (s *session) setConfig(name string, value *string, isLocal bool) (*string, 
 			return nil, err
 		}
 		if setting.class == settingCustom {
-			if _, exists := s.params[setting.name]; !exists {
+			if !s.hasParam(setting.name) {
 				s.setParameter(setting.name, customParameter, "")
 			}
 		}
@@ -525,7 +525,8 @@ func (s *session) evalSettingCall(setConfig bool, args []*string) (*string, erro
 // boolParam reads a Boolean run-time parameter, already validated when it
 // was set, as PostgreSQL's parse_bool does.
 func (s *session) boolParam(name string) bool {
-	on, _ := parseBoolSetting(strings.TrimSpace(strings.Trim(s.params[name], "'\"")))
+	raw, _ := s.getParamView(name)
+	on, _ := parseBoolSetting(trimGUCQuoted(raw))
 	return on
 }
 

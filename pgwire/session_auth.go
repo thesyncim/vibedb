@@ -174,7 +174,7 @@ func (s *session) negotiate(body []byte) error {
 	}
 	for name, p := range parameters {
 		initial := s.initialParam(name, p)
-		s.params[name] = initial
+		s.setParamRaw(name, initial)
 		s.updateCachedParam(name, initial)
 	}
 	f := fields{b: body}
@@ -223,7 +223,7 @@ func (s *session) negotiate(body []byte) error {
 	if s.conn != nil && s.conn.RemoteAddr() != nil {
 		s.clientAddr = s.conn.RemoteAddr().String()
 	}
-	s.activityAppName = s.params["application_name"]
+	s.activityAppName = s.appName
 	s.activityState = "idle"
 	// Admission happens before authentication, not after. SCRAM costs a PBKDF2
 	// round per attempt, so a limit enforced afterwards would bound the sessions
@@ -315,7 +315,7 @@ func (s *session) negotiate(body []byte) error {
 	if err := s.flush(); err != nil {
 		return err
 	}
-	if wireMode := s.params[SOTAWireParam]; wireMode != "" {
+	if wireMode := s.getParam(SOTAWireParam); wireMode != "" {
 		s.terminated = true
 		return s.serveSOTAWireUpgrade(wireMode)
 	}
@@ -401,21 +401,21 @@ func (s *session) startupParameter(name, value string) error {
 	case SOTAWireParam:
 		switch value {
 		case "", SOTAWirePGv3:
-			delete(s.params, SOTAWireParam)
+			s.deleteParamRaw(SOTAWireParam)
 			return nil
 		case SOTAWireVBP:
 			if s.server.opts.VBPExec == nil && s.server.opts.VBPExecFactory == nil {
 				return fatal(sqlstateFeatureNotSupported,
 					"_vibedb_wire=vbp is not enabled on this server")
 			}
-			s.params[SOTAWireParam] = SOTAWireVBP
+			s.setParamRaw(SOTAWireParam, SOTAWireVBP)
 			return nil
 		case SOTAWireVZW1:
 			if s.server.opts.VZW1Handler == nil {
 				return fatal(sqlstateFeatureNotSupported,
 					"_vibedb_wire=vzw1 is not enabled on this server")
 			}
-			s.params[SOTAWireParam] = SOTAWireVZW1
+			s.setParamRaw(SOTAWireParam, SOTAWireVZW1)
 			return nil
 		default:
 			return fatal(sqlstateFeatureNotSupported,
@@ -443,7 +443,7 @@ func (s *session) startupParameter(name, value string) error {
 		// Applied by negotiate like the policy.
 		s.readStaleness, _ = parseReadStaleness(value)
 	}
-	s.params[canonical] = value
+	s.setParamRaw(canonical, value)
 	s.updateCachedParam(canonical, value)
 	s.setResetValue(canonical, value, settings.SourceClient)
 	return nil
@@ -460,12 +460,13 @@ func (s *session) reportParameters() {
 	s.w.parameterStatus("integer_datetimes", "on")
 	s.w.parameterStatus("is_superuser", "off")
 	s.w.parameterStatus("session_authorization", s.user)
-	if wireMode := s.params[SOTAWireParam]; wireMode != "" {
+	if wireMode := s.getParam(SOTAWireParam); wireMode != "" {
 		s.w.parameterStatus(SOTAWireParam, wireMode)
 	}
 	for name, p := range parameters {
 		if p.report {
-			s.w.parameterStatus(name, s.params[name])
+			val, _ := s.getParamView(name)
+			s.w.parameterStatus(name, val)
 		}
 	}
 }

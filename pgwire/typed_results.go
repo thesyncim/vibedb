@@ -606,15 +606,17 @@ func inferredColumnParamOID(col sqldriver.ColumnInfo, allowJSON bool) int32 {
 	return 0
 }
 
-var virtualCatalogShortNames = func() map[string]string {
+var virtualCatalogShortNames, virtualCatalogCanonNames = func() (map[string]string, map[string]string) {
 	const prefix = "pg_catalog."
-	m := make(map[string]string, len(virtualCatalogColumnTypes))
+	short := make(map[string]string, len(virtualCatalogColumnTypes))
+	canon := make(map[string]string, len(virtualCatalogColumnTypes))
 	for k := range virtualCatalogColumnTypes {
+		canon[k] = k
 		if strings.HasPrefix(k, prefix) {
-			m[k[len(prefix):]] = k
+			short[k[len(prefix):]] = k
 		}
 	}
-	return m
+	return short, canon
 }()
 
 func canonicalVirtualCatalogName(name string) (string, bool) {
@@ -643,14 +645,8 @@ func canonicalVirtualCatalogName(name string) (string, bool) {
 		}
 		low := string(stack[:len(trimmed)])
 		if hasPrefixFoldASCIIUpper(trimmed, "PG_CATALOG.") || hasPrefixFoldASCIIUpper(trimmed, "INFORMATION_SCHEMA.") {
-			if _, ok := virtualCatalogColumnTypes[low]; ok {
-				for k := range virtualCatalogColumnTypes {
-					if k == low {
-						return k, true
-					}
-				}
-			}
-			return "", false
+			canon, ok := virtualCatalogCanonNames[low]
+			return canon, ok
 		}
 		canon, ok := virtualCatalogShortNames[low]
 		return canon, ok

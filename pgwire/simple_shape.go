@@ -311,13 +311,13 @@ func (p *simpleShape) placeholders() string {
 // values, or nil, and leaves the values of text in s.shape.
 func (s *session) shaped(text string) *prepared {
 	// A write is rarely sent twice with the same values.
-	if len(s.simpleCache) != 0 && len(text) != 0 && (text[0]|0x20 == 's' || text[0]|0x20 == 'w') && s.cachedSimple(text, false) != nil {
+	if s.simpleCacheLen() != 0 && len(text) != 0 && (text[0]|0x20 == 's' || text[0]|0x20 == 'w') && s.cachedSimple(text, false) != nil {
 		return nil
 	}
 	if !s.shape.scan(text) {
 		return nil
 	}
-	return s.cachedSimple(byteview.String(s.shape.text), true)
+	return s.cachedSimpleBytes(s.shape.text, true)
 }
 
 // planShape prepares the shape of text, which has just been prepared as stmt,
@@ -333,7 +333,7 @@ func (s *session) planShape(text string, stmt *prepared) {
 	case !p.seen.has(h):
 		p.seen.add(h)
 	default:
-		if s.cachedSimple(byteview.String(p.text), true) != nil {
+		if s.cachedSimpleBytes(p.text, true) != nil {
 			return
 		}
 		// A string has the type of what it is compared with, or is text.
@@ -521,13 +521,13 @@ func (s *session) bindShape(p *portal, stmt *prepared, text string) error {
 // appendShaped answers the simple Query text into dst when it reads rows by
 // their key with a plan that the session has.
 func (s *session) appendShaped(text string, dst []byte) ([]byte, bool) {
-	if len(s.simpleCache) == 0 || s.rate != nil || s.failed || len(s.directPending) != 0 ||
+	if s.simpleCacheLen() == 0 || s.rate != nil || s.failed || len(s.directPending) != 0 ||
 		s.implicitExtended || s.extendedStandalone || s.extendedSessionChange || s.notifyPending.Load() ||
 		s.sql == nil || s.sql.State() != sqldriver.SessionIdle || len(text) < 6 || text[0]|0x20 != 's' ||
 		!s.shape.scan(text) || len(s.shape.values) > 2 {
 		return dst, false
 	}
-	stmt := s.cachedSimple(byteview.String(s.shape.text), true)
+	stmt := s.cachedSimpleBytes(s.shape.text, true)
 	if stmt == nil {
 		return dst, false
 	}

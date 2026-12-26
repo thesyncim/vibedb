@@ -26,7 +26,7 @@ func TestSimpleCacheReusesRuntime(t *testing.T) {
 			t.Fatalf("sessions = %d, want 1", len(srv.sessions))
 		}
 		for _, sess := range srv.sessions {
-			entry, ok := sess.simpleCache[q]
+			entry, ok := sess.simpleCache.Get([]byte(q))
 			if !ok {
 				t.Fatalf("no simple-cache entry for %q", q)
 			}
@@ -39,7 +39,7 @@ func TestSimpleCacheReusesRuntime(t *testing.T) {
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
 		for _, sess := range srv.sessions {
-			return len(sess.simpleCache)
+			return sess.simpleCacheLen()
 		}
 		return -1
 	}
@@ -106,13 +106,16 @@ func TestTypedResultsToggleNoStatementBytesOrShareConnectionsLeak(t *testing.T) 
 			for _, st := range sess.statements {
 				sum += st.retainedBytes
 			}
-			for _, st := range sess.simpleCache {
-				sum += st.retainedBytes
+			if sess.simpleCache != nil {
+				sess.simpleCache.Iterate(func(_ []byte, st *prepared) bool {
+					sum += st.retainedBytes
+					return true
+				})
 			}
 			if sess.statementBytes != sum {
 				t.Fatalf("statementBytes drift: s.statementBytes=%d != live sum=%d", sess.statementBytes, sum)
 			}
-			return sess.statementBytes, sess.portalBytes, len(sess.simpleCache),
+			return sess.statementBytes, sess.portalBytes, sess.simpleCacheLen(),
 				int64(SessionBaseBytes) + int64(sess.statementBytes) + int64(sess.portalBytes)
 		}
 		return 0, 0, 0, 0
@@ -209,9 +212,9 @@ func TestSimpleCacheSkipsOversizedSQL(t *testing.T) {
 	if stored := s.storeSimple(bigSQL, &prepared{}); stored {
 		t.Fatalf("storeSimple unexpectedly cached oversized SQL")
 	}
-	if len(s.simpleCache) != 0 || len(s.simpleOrder) != 0 || s.statementBytes != 0 {
+	if s.simpleCacheLen() != 0 || len(s.simpleOrder) != 0 || s.statementBytes != 0 {
 		t.Fatalf("oversized storeSimple mutated session cache: cache=%d order=%d bytes=%d",
-			len(s.simpleCache), len(s.simpleOrder), s.statementBytes)
+			s.simpleCacheLen(), len(s.simpleOrder), s.statementBytes)
 	}
 
 	srv := newTestServer(t, Options{})
@@ -237,10 +240,13 @@ func TestSimpleCacheSkipsOversizedSQL(t *testing.T) {
 	var gotCache, gotBytes int
 	var gotKeys []string
 	for _, sess := range srv.sessions {
-		gotCache += len(sess.simpleCache)
+		gotCache += sess.simpleCacheLen()
 		gotBytes += sess.statementBytes
-		for k := range sess.simpleCache {
-			gotKeys = append(gotKeys, k)
+		if sess.simpleCache != nil {
+			sess.simpleCache.Iterate(func(k []byte, _ *prepared) bool {
+				gotKeys = append(gotKeys, string(k))
+				return true
+			})
 		}
 	}
 	srv.mu.Unlock()

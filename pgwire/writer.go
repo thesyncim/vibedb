@@ -316,6 +316,15 @@ func (w *writer) commandComplete(tag string) {
 	w.end()
 }
 
+func (w *writer) commandCompleteBytes(tag []byte) {
+	w.begin(msgCommandComplete)
+	if w.err == nil {
+		w.out = append(w.out, tag...)
+		w.out = append(w.out, 0)
+	}
+	w.end()
+}
+
 func (w *writer) commandCompleteCount(prefix string, count int64) {
 	w.begin(msgCommandComplete)
 	if w.err == nil {

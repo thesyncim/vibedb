@@ -9,9 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/settings"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func isASCIISpace(b byte) bool {
@@ -47,7 +49,54 @@ func trimGUCQuoted(raw string) string {
 	return trimSpaceExact(raw[start:end])
 }
 
+func (s *session) getParam(name string) string {
+	if s.params == nil {
+		return ""
+	}
+	v, ok := s.params.Get(byteview.Bytes(name))
+	if !ok || len(v) == 0 {
+		return ""
+	}
+	return string(v)
+}
+
+// getParamView aliases the session's BytesTable value arena. Callers must not
+// retain the returned string across any mutation of s.params.
+func (s *session) getParamView(name string) (string, bool) {
+	if s.params == nil {
+		return "", false
+	}
+	v, ok := s.params.Get(byteview.Bytes(name))
+	if !ok {
+		return "", false
+	}
+	return byteview.String(v), true
+}
+
+func (s *session) setParamRaw(name, value string) {
+	if s.params == nil {
+		s.params = bytemap.NewBytesTable(len(parameters))
+	}
+	s.params.Put(byteview.Bytes(name), byteview.Bytes(value))
+}
+
+func (s *session) deleteParamRaw(name string) {
+	if s.params != nil {
+		s.params.Delete(byteview.Bytes(name))
+	}
+}
+
+func (s *session) hasParam(name string) bool {
+	return s.params != nil && s.params.Has(byteview.Bytes(name))
+}
+
 func (s *session) updateCachedParam(name, value string) {
+	if name == "application_name" {
+		if s.appName != value {
+			s.appName = strings.Clone(value)
+		}
+		return
+	}
 	if s.applyLimitParam(name, value) {
 		return
 	}
@@ -176,10 +225,28 @@ func formatDurationGUCParam(d time.Duration) string {
 
 // initialParam is the value a fresh session has and RESET restores. Every
 // setting starts at its fixed initial value unless the server overrides it.
-func (s *session) initialParam(name string, p *parameter) string {
-	if v, ok := s.resetValues[name]; ok {
-		return v
+// initialParamView returns the initial value for name, potentially aliasing
+// s.resetValues. Callers must not retain the returned string across resetValues
+// mutation.
+func (s *session) initialParamView(name string, p *parameter) string {
+	if s.resetValues != nil {
+		if v, ok := s.resetValues.Get(byteview.Bytes(name)); ok {
+			return byteview.String(v)
+		}
 	}
+	return s.builtinInitialParam(name, p)
+}
+
+func (s *session) initialParam(name string, p *parameter) string {
+	if s.resetValues != nil {
+		if v, ok := s.resetValues.Get(byteview.Bytes(name)); ok {
+			return string(v)
+		}
+	}
+	return s.builtinInitialParam(name, p)
+}
+
+func (s *session) builtinInitialParam(name string, p *parameter) string {
 	switch name {
 	case typedResultsParameter:
 		if s.server.opts.DefaultTypedResults {
@@ -210,7 +277,7 @@ func (s *session) durationParam(name string) time.Duration {
 	case "idle_in_transaction_session_timeout":
 		return s.idleInTxTimeout
 	}
-	raw, ok := s.params[name]
+	raw, ok := s.getParamView(name)
 	if !ok || raw == "" || raw == "0" {
 		return 0
 	}
@@ -255,7 +322,8 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 		return &fixedResult{cols: textCols("transaction_deferrable"), rows: [][]*string{{strPtr(boolSetting(on))}}, tag: "SHOW"}, nil
 	}
 	if eqFoldASCIIUpper(name, "TRANSACTION_ISOLATION") {
-		level, uncommitted, _ := parseIsolationName(s.params["default_transaction_isolation"])
+		isoRaw, _ := s.getParamView("default_transaction_isolation")
+		level, uncommitted, _ := parseIsolationName(isoRaw)
 		if inBlock {
 			level, uncommitted = s.transactionIsolation, s.transactionUncommitted
 		}
@@ -277,7 +345,7 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 			if p.setting != nil && p.setting.Flags&settings.FlagNoShowAll != 0 {
 				continue
 			}
-			value := s.params[canonical]
+			value := s.getParam(canonical)
 			desc := p.why
 			if p.setting != nil {
 				desc = p.setting.Short
@@ -306,11 +374,11 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 		return nil, unsupportedParameter(name)
 	case settingCustom:
 		// A placeholder exists once SET, RESET or set_config has named it.
-		if _, ok := s.params[canonical]; !ok {
+		if !s.hasParam(canonical) {
 			return nil, unrecognizedParameter(name)
 		}
 	}
-	value := s.params[canonical]
+	value := s.getParam(canonical)
 	return &fixedResult{
 		cols: []column{{name: canonical, typ: typeText}},
 		rows: [][]*string{{strPtr(value)}},
@@ -352,14 +420,20 @@ func (s *session) applySet(cmd setCommand) error {
 				continue
 			}
 			s.saveTxParam(name, inTx, cmd.local)
-			s.setParameter(name, p, s.initialParam(name, p))
+			s.setParameter(name, p, s.initialParamView(name, p))
 		}
-		for name := range s.params {
-			if _, provided := parameters[name]; provided {
-				continue
+		if s.params != nil {
+			var custom []string
+			s.params.Iterate(func(key, _ []byte) bool {
+				if _, provided := parameters[byteview.String(key)]; !provided {
+					custom = append(custom, string(key))
+				}
+				return true
+			})
+			for _, name := range custom {
+				s.saveTxParam(name, inTx, cmd.local)
+				s.setParameter(name, customParameter, "")
 			}
-			s.saveTxParam(name, inTx, cmd.local)
-			s.setParameter(name, customParameter, "")
 		}
 		return nil
 	}
@@ -388,7 +462,7 @@ func (s *session) applySet(cmd setCommand) error {
 	}
 	value := cmd.value
 	if cmd.reset {
-		value = s.initialParam(canonical, p)
+		value = s.initialParamView(canonical, p)
 	} else if p.check != nil {
 		if err := p.check(value); err != nil {
 			return newError(sqlstateInvalidParameterValue, err.Error())
@@ -529,37 +603,64 @@ func (s *session) syncTransactionReadPolicy() {
 }
 
 // txParamUndo is one journaled parameter change: the value before it and
-// whether, and with what value, SET LOCAL had saved the parameter.
+// whether, and with what value, SET LOCAL had saved the parameter. Byte
+// payloads live in session.txParamArena to avoid per-change string allocations.
 type txParamUndo struct {
-	name      string
-	prev      string
-	local     bool
-	localPrev string
+	name     string
+	prevOff  uint32
+	prevLen  uint32
+	localOff uint32
+	localLen uint32
+	local    bool
 }
 
 func (s *session) saveTxParam(name string, inTx, local bool) {
 	if !inTx {
 		return
 	}
-	localPrev, hadLocal := s.txLocalParams[name]
+	key := byteview.Bytes(name)
+	var prevBytes []byte
+	if s.params != nil {
+		prevBytes, _ = s.params.Get(key)
+	}
+	// Append prev before localPrev so txParamUndo[mark].prevOff marks the exact
+	// start of entry mark in txParamArena for O(1) savepoint truncation.
+	prevOff := uint32(len(s.txParamArena))
+	s.txParamArena = append(s.txParamArena, prevBytes...)
+	prevLen := uint32(len(prevBytes))
+	var localOff, localLen uint32
+	var hadLocal bool
+	if s.txLocalParams != nil {
+		if raw, ok := s.txLocalParams.Get(key); ok {
+			localOff = uint32(len(s.txParamArena))
+			s.txParamArena = append(s.txParamArena, raw...)
+			localLen = uint32(len(raw))
+			hadLocal = true
+		}
+	}
 	s.txParamUndo = append(s.txParamUndo, txParamUndo{
-		name: name, prev: s.params[name], local: hadLocal, localPrev: localPrev,
+		name:     name,
+		prevOff:  prevOff,
+		prevLen:  prevLen,
+		localOff: localOff,
+		localLen: localLen,
+		local:    hadLocal,
 	})
 	if s.txSavedParams == nil {
-		s.txSavedParams = make(map[string]string)
+		s.txSavedParams = bytemap.NewBytesTable(4)
 	}
-	if _, exists := s.txSavedParams[name]; !exists {
-		s.txSavedParams[name] = s.params[name]
+	if !s.txSavedParams.Has(key) {
+		s.txSavedParams.Put(key, prevBytes)
 	}
 	if local {
 		if s.txLocalParams == nil {
-			s.txLocalParams = make(map[string]string)
+			s.txLocalParams = bytemap.NewBytesTable(4)
 		}
-		if _, exists := s.txLocalParams[name]; !exists {
-			s.txLocalParams[name] = s.params[name]
+		if !s.txLocalParams.Has(key) {
+			s.txLocalParams.Put(key, prevBytes)
 		}
 	} else if s.txLocalParams != nil {
-		delete(s.txLocalParams, name)
+		s.txLocalParams.Delete(key)
 	}
 }
 
@@ -568,19 +669,28 @@ func (s *session) restoreTxParams(rollback bool) {
 	if rollback {
 		restore = s.txSavedParams
 	}
-	for name, prev := range restore {
-		p, ok := parameters[name]
-		if !ok {
-			// A custom placeholder outlives the transaction that created
-			// it, as in PostgreSQL: rolled back, it reads as empty.
-			p = customParameter
-		}
-		s.setParameter(name, p, prev)
+	if restore != nil && restore.Len() > 0 {
+		restore.Iterate(func(k, v []byte) bool {
+			name := byteview.String(k)
+			p, ok := parameters[name]
+			if !ok {
+				// A custom placeholder outlives the transaction that created
+				// it, as in PostgreSQL: rolled back, it reads as empty.
+				p = customParameter
+			}
+			s.setParameter(name, p, byteview.String(v))
+			return true
+		})
 	}
-	clear(s.txSavedParams)
-	clear(s.txLocalParams)
+	if s.txSavedParams != nil {
+		s.txSavedParams.Reset()
+	}
+	if s.txLocalParams != nil {
+		s.txLocalParams.Reset()
+	}
 	clear(s.txParamUndo)
 	s.txParamUndo = s.txParamUndo[:0]
+	s.txParamArena = s.txParamArena[:0]
 }
 
 // rollbackTxParams reverts, newest first, every parameter change journaled
@@ -594,29 +704,32 @@ func (s *session) rollbackTxParams(mark int) {
 		if !ok {
 			p = customParameter
 		}
-		s.setParameter(undo.name, p, undo.prev)
+		prev := byteview.String(s.txParamArena[undo.prevOff : undo.prevOff+undo.prevLen])
+		s.setParameter(undo.name, p, prev)
+		key := byteview.Bytes(undo.name)
 		if undo.local {
 			if s.txLocalParams == nil {
-				s.txLocalParams = make(map[string]string)
+				s.txLocalParams = bytemap.NewBytesTable(4)
 			}
-			s.txLocalParams[undo.name] = undo.localPrev
-		} else {
-			delete(s.txLocalParams, undo.name)
+			s.txLocalParams.Put(key, s.txParamArena[undo.localOff:undo.localOff+undo.localLen])
+		} else if s.txLocalParams != nil {
+			s.txLocalParams.Delete(key)
 		}
 	}
 	if mark < len(s.txParamUndo) {
+		s.txParamArena = s.txParamArena[:s.txParamUndo[mark].prevOff]
 		clear(s.txParamUndo[mark:])
 		s.txParamUndo = s.txParamUndo[:mark]
 	}
 }
 
 func (s *session) setParameter(name string, p *parameter, value string) {
-	if current, ok := s.params[name]; ok && current == value {
+	if current, ok := s.getParamView(name); ok && current == value {
 		return
 	}
-	// SET text may borrow the current simple Query message. The session map
-	// outlives that reader buffer, so this is the ownership boundary.
-	s.params[name] = strings.Clone(value)
+	// The BytesTable copies key and value bytes into its owned arenas, so
+	// SET text borrowing the current message buffer is safe without cloning.
+	s.setParamRaw(name, value)
 	s.updateCachedParam(name, value)
 	if p.report {
 		s.w.parameterStatus(name, value)
@@ -753,7 +866,8 @@ func (s *session) applySetTransaction(cmd *setTransaction) error {
 // defaultTransactionMode is the mode a transaction gets from the session's
 // default_transaction_isolation, _read_only and _deferrable.
 func (s *session) defaultTransactionMode() transactionMode {
-	level, uncommitted, _ := parseIsolationName(s.params["default_transaction_isolation"])
+	isoRaw, _ := s.getParamView("default_transaction_isolation")
+	level, uncommitted, _ := parseIsolationName(isoRaw)
 	if level == sqldriver.IsolationDefault {
 		level = sqldriver.IsolationReadCommitted
 	}

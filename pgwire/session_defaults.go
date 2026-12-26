@@ -3,7 +3,9 @@ package pgwire
 import (
 	"context"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/settings"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // BackendSessionDefaults is implemented by a BackendSession whose catalog
@@ -49,8 +51,10 @@ func (s *session) applyCatalogDefaults(ctx context.Context) error {
 		if !ok {
 			continue
 		}
-		if s.paramSources[canonical] == settings.SourceClient {
-			continue
+		if s.paramSources != nil {
+			if src, ok := s.paramSources.Get(byteview.Bytes(canonical)); ok && src == settings.SourceClient {
+				continue
+			}
 		}
 		if d.Source == settings.SourceSystem && s.serverOverrides(canonical) {
 			continue
@@ -72,7 +76,7 @@ func (s *session) applyCatalogDefaults(ctx context.Context) error {
 			}
 			s.readStaleness = bound
 		}
-		s.params[canonical] = d.Value
+		s.setParamRaw(canonical, d.Value)
 		s.updateCachedParam(canonical, d.Value)
 		s.setResetValue(canonical, d.Value, d.Source)
 	}
@@ -83,11 +87,12 @@ func (s *session) applyCatalogDefaults(ctx context.Context) error {
 // it came from.
 func (s *session) setResetValue(name, value string, src settings.Source) {
 	if s.resetValues == nil {
-		s.resetValues = make(map[string]string, 4)
-		s.paramSources = make(map[string]settings.Source, 4)
+		s.resetValues = bytemap.NewBytesTable(4)
+		s.paramSources = bytemap.NewTable[settings.Source](4)
 	}
-	s.resetValues[name] = value
-	s.paramSources[name] = src
+	key := byteview.Bytes(name)
+	s.resetValues.Put(key, byteview.Bytes(value))
+	s.paramSources.Put(key, src)
 }
 
 // serverOverrides reports whether a server flag of this process sets name.

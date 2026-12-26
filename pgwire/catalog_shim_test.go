@@ -551,7 +551,6 @@ func TestCatalogShimPresenceDoesNotChangeSuccessfulQueryAllocations(t *testing.T
 	s := &session{
 		database:   "app",
 		user:       "tester",
-		params:     map[string]string{},
 		statements: map[string]*prepared{},
 		portals:    map[string]*portal{},
 		sql:        &embeddedSession{runtime},

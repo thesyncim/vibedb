@@ -45,8 +45,11 @@ func checkStatementBytes(t *testing.T, s *session) {
 	for _, stmt := range s.parked {
 		held += stmt.retainedBytes
 	}
-	for _, stmt := range s.simpleCache {
-		held += stmt.retainedBytes
+	if s.simpleCache != nil {
+		s.simpleCache.Iterate(func(_ []byte, stmt *prepared) bool {
+			held += stmt.retainedBytes
+			return true
+		})
 	}
 	for _, stmt := range s.statements {
 		held += stmt.retainedBytes

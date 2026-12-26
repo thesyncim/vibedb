@@ -379,7 +379,7 @@ func (s *session) tryFusedWrites(body []byte) (bool, error) {
 // tryShapedWrite answers the simple Query text if a plan of its shape writes
 // its row without the executor.
 func (s *session) tryShapedWrite(text string) (bool, error) {
-	if len(s.simpleCache) == 0 || s.sql.State() != sqldriver.SessionIdle || len(text) == 0 || text[0]|0x20 == 's' {
+	if s.simpleCacheLen() == 0 || s.sql.State() != sqldriver.SessionIdle || len(text) == 0 || text[0]|0x20 == 's' {
 		return false, nil
 	}
 	stmt := s.shaped(text)

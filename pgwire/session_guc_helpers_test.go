@@ -59,7 +59,7 @@ func TestSessionGUCTrimHelpersParityAndZeroAllocs(t *testing.T) {
 		t.Fatalf("parsePGMemoryBytes allocs/run = %v, want 0", allocs)
 	}
 
-	sess := &session{params: make(map[string]string)}
+	sess := &session{}
 	if allocs := testing.AllocsPerRun(100, func() {
 		if err := sess.startupParameter("user", "alice"); err != nil {
 			t.Fatal(err)

@@ -1,6 +1,11 @@
 package pgwire
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
 
 // simpleCacheMaxEntries bounds the simple-query preparation cache. Entries
 // retain one cloned SQL key plus a lowered plan each, so the table stays
@@ -15,13 +20,23 @@ const simpleCacheMaxEntries = 16
 // parser arena reuse.
 const simpleCacheMaxSQLBytes = 4 << 10
 
-// cachedSimple returns the reusable simple preparation for text, or nil.
-// A stored statement has wire parameters only when text is a shape, see
-// simpleShape. A hit skips protocol classification, parameter rewriting, semantic compilation,
-// and RowDescription construction exactly like the unnamed-Parse fast path.
-// The text may alias the reused message buffer; it is only compared here.
-func (s *session) cachedSimple(text string, shape bool) *prepared {
-	stmt, ok := s.simpleCache[text]
+func (s *session) simpleCacheLen() int {
+	if s.simpleCache == nil {
+		return 0
+	}
+	return s.simpleCache.Len()
+}
+
+// cachedSimpleBytes returns the reusable simple preparation for raw UTF-8 SQL
+// bytes, or nil, without allocating a string copy for the lookup. A stored
+// statement has wire parameters only when text is a shape (see simpleShape).
+// The slice may alias the reused message or stack buffer; it is only compared
+// here.
+func (s *session) cachedSimpleBytes(text []byte, shape bool) *prepared {
+	if s.simpleCache == nil {
+		return nil
+	}
+	stmt, ok := s.simpleCache.Get(text)
 	if !ok || stmt == nil || stmt.runtime == nil || (stmt.wireParams != 0) != shape {
 		return nil
 	}
@@ -33,6 +48,15 @@ func (s *session) cachedSimple(text string, shape bool) *prepared {
 		return nil
 	}
 	return stmt
+}
+
+// cachedSimple returns the reusable simple preparation for text, or nil.
+// A stored statement has wire parameters only when text is a shape, see
+// simpleShape. A hit skips protocol classification, parameter rewriting, semantic compilation,
+// and RowDescription construction exactly like the unnamed-Parse fast path.
+// The text may alias the reused message buffer; it is only compared here.
+func (s *session) cachedSimple(text string, shape bool) *prepared {
+	return s.cachedSimpleBytes(byteview.Bytes(text), shape)
 }
 
 // prepareSimple prepares one simple statement, borrowing the session's
@@ -82,19 +106,24 @@ func (s *session) storeSimple(text string, stmt *prepared) bool {
 	if len(text) > simpleCacheMaxSQLBytes {
 		return false
 	}
+	key := byteview.Bytes(text)
 	evicted := false
-	if old, ok := s.simpleCache[text]; ok {
-		// A generation boundary retired this entry; drop it before the
-		// fresh preparation replaces the slot, keeping the byte budget
-		// and the FIFO order exact.
-		old.release()
-		s.statementBytes -= old.retainedBytes
-		evicted = true
-		delete(s.simpleCache, text)
-		for i, key := range s.simpleOrder {
-			if key == text {
-				s.simpleOrder = append(s.simpleOrder[:i], s.simpleOrder[i+1:]...)
-				break
+	if s.simpleCache != nil {
+		if old, ok := s.simpleCache.Get(key); ok {
+			// A generation boundary retired this entry; drop it before the
+			// fresh preparation replaces the slot, keeping the byte budget
+			// and the FIFO order exact.
+			old.release()
+			s.statementBytes -= old.retainedBytes
+			evicted = true
+			s.simpleCache.Delete(key)
+			for i, entry := range s.simpleOrder {
+				if entry == old {
+					copy(s.simpleOrder[i:], s.simpleOrder[i+1:])
+					s.simpleOrder[len(s.simpleOrder)-1] = nil
+					s.simpleOrder = s.simpleOrder[:len(s.simpleOrder)-1]
+					break
+				}
 			}
 		}
 	}
@@ -109,18 +138,20 @@ func (s *session) storeSimple(text string, stmt *prepared) bool {
 		s.dropParked()
 	}
 	if s.simpleCache == nil {
-		s.simpleCache = make(map[string]*prepared, simpleCacheMaxEntries)
+		s.simpleCache = bytemap.NewTable[*prepared](simpleCacheMaxEntries)
 	}
 	for (len(s.simpleOrder) >= simpleCacheMaxEntries ||
 		s.statementBytes+charge > maxPreparedInputBytes) && len(s.simpleOrder) > 0 {
 		victim := s.simpleOrder[0]
-		if old, ok := s.simpleCache[victim]; ok {
-			old.release()
-			s.statementBytes -= old.retainedBytes
+		if victim != nil {
+			s.simpleCache.Delete(byteview.Bytes(victim.sql))
+			s.statementBytes -= victim.retainedBytes
+			victim.release()
 			evicted = true
 		}
-		delete(s.simpleCache, victim)
-		s.simpleOrder = append(s.simpleOrder[:0], s.simpleOrder[1:]...)
+		copy(s.simpleOrder, s.simpleOrder[1:])
+		s.simpleOrder[len(s.simpleOrder)-1] = nil
+		s.simpleOrder = s.simpleOrder[:len(s.simpleOrder)-1]
 	}
 	if len(s.simpleOrder) >= simpleCacheMaxEntries ||
 		s.statementBytes+charge > maxPreparedInputBytes {
@@ -142,13 +173,13 @@ func (s *session) storeSimple(text string, stmt *prepared) bool {
 		return false
 	}
 	// prepareSimple owns text before compiling and passes this same allocation
-	// here, so the map key and every backend compiler that retained SQL share one
-	// stable source rather than borrowing the reader's message buffer.
-	key := text
+	// here, so the cache entry and every backend compiler that retained SQL share
+	// one stable source rather than borrowing the reader's message buffer.
+	// The bytemap copies key bytes into its pointer-free arena.
 	stmt.sql = text
 	stmt.retainedBytes = charge
-	s.simpleCache[key] = stmt
-	s.simpleOrder = append(s.simpleOrder, key)
+	s.simpleCache.Put(key, stmt)
+	s.simpleOrder = append(s.simpleOrder, stmt)
 	return true
 }
 
@@ -159,22 +190,27 @@ func (s *session) storeSimple(text string, stmt *prepared) bool {
 // statementBytes and ShareConnections free of drift.
 func (s *session) clearSimpleCache() {
 	dropped := s.dropParked()
-	if len(s.simpleCache) == 0 && len(s.simpleOrder) == 0 {
+	if s.simpleCacheLen() == 0 && len(s.simpleOrder) == 0 {
 		if dropped {
 			_ = s.syncConnMem()
 		}
 		return
 	}
-	for _, stmt := range s.simpleCache {
-		if stmt != nil {
-			s.statementBytes -= stmt.retainedBytes
-			stmt.release()
-		}
+	if s.simpleCache != nil {
+		s.simpleCache.Iterate(func(_ []byte, stmt *prepared) bool {
+			if stmt != nil {
+				s.statementBytes -= stmt.retainedBytes
+				stmt.release()
+			}
+			return true
+		})
+		_ = s.simpleCache.Close()
+		s.simpleCache = nil
 	}
 	if s.statementBytes < 0 {
 		s.statementBytes = 0
 	}
-	s.simpleCache = nil
+	clear(s.simpleOrder)
 	s.simpleOrder = nil
 	_ = s.syncConnMem()
 }

@@ -71,7 +71,7 @@ func (s *session) simpleQuery(sql string) error {
 					s.server.recordBorrowedStatementStat(s.database, s.user, sql, time.Since(execStart), rows)
 					var tagBuf [24]byte
 					tag := strconv.AppendInt(append(tagBuf[:0], "INSERT 0 "...), rows, 10)
-					s.w.commandComplete(string(tag))
+					s.w.commandCompleteBytes(tag)
 				}
 				_ = s.takeCancel()
 				s.writeReadyForQuery()
