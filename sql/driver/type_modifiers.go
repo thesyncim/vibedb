@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/pginput"
+	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -87,8 +88,18 @@ func (c *pgCatalogColSnap) atttypmod() int64 {
 // value has at most n bytes and is not decoded.
 func assignText(col *typedColumn, val *vibejson.RawValue, textBuf []byte) ([]byte, bool, error) {
 	src := val.Src
-	if len(src) < 2 || src[0] != '"' {
-		return nil, false, nil // the schema check reports any other JSON kind
+	if len(src) != 0 && src[0] != '"' {
+		text, ok := appendScalarText(textBuf, src)
+		if !ok {
+			return nil, false, nil // the schema check reports an array or object
+		}
+		if col.kind != typedText {
+			var err error
+			if text, err = cutText(col, text); err != nil {
+				return nil, false, err
+			}
+		}
+		return text, true, nil
 	}
 	if len(src)-2 <= col.dim && (col.kind == typedVarchar || len(src) == 2 || src[len(src)-2] != ' ') {
 		return nil, false, nil
@@ -103,6 +114,82 @@ func assignText(col *typedColumn, val *vibejson.RawValue, textBuf []byte) ([]byt
 	}
 	cut, err := cutText(col, text)
 	return cut, err == nil && len(cut) != len(text), err
+}
+
+// appendScalarText appends the text PostgreSQL casts a number or a boolean to.
+// A number with an exponent is written out, as numeric is, unless it is the
+// spelling a float8 column stores, which is float8's text already.
+func appendScalarText(dst, src []byte) ([]byte, bool) {
+	switch src[0] {
+	case 't', 'f':
+		return append(dst, src...), true
+	case '[', '{':
+		return dst, false
+	}
+	if bytes.IndexAny(src, "eE") >= 0 {
+		var spelled [32]byte
+		if v, err := strconv.ParseFloat(byteview.String(src), 64); err != nil || !bytes.Equal(pginput.AppendFloat8(spelled[:0], v), src) {
+			scale := int(pginput.NumericScale(src))
+			if out, _, ok := appendRoundedDecimal(dst, src, scale, maxNumericWeight+scale); ok {
+				return out, true
+			}
+		}
+	}
+	return append(dst, src...), true
+}
+
+// assignBool is PostgreSQL's assignment of text to a BOOLEAN column. A number
+// has no assignment cast to boolean.
+func assignBool(col *typedColumn, val *vibejson.RawValue, textBuf []byte) ([]byte, bool, error) {
+	if len(val.Src) == 0 || val.Src[0] != '"' {
+		return nil, false, assignmentMismatch(col, val.Src)
+	}
+	text, clean := val.StringBytes()
+	if !clean {
+		decoded, ok, err := val.AppendText(textBuf)
+		if err != nil || !ok {
+			return nil, false, typedSyntaxError(col)
+		}
+		text = decoded
+	}
+	v, ok := settings.ParseBool(byteview.String(text))
+	if !ok {
+		return nil, false, typedSyntaxError(col)
+	}
+	return strconv.AppendBool(textBuf[:0], v), true, nil
+}
+
+// assignmentMismatch reports a number or a boolean that PostgreSQL has no
+// assignment cast for. An array or object is left to the schema check.
+func assignmentMismatch(col *typedColumn, src []byte) error {
+	if len(src) == 0 {
+		return nil
+	}
+	var from string
+	switch c := src[0]; {
+	case c == 't' || c == 'f':
+		from = "boolean"
+	case c == '-' || c >= '0' && c <= '9':
+		from = "numeric"
+		if v, exact := parsePlainJSONInt(src); exact && v == int64(int32(v)) {
+			from = "integer"
+		} else if exact {
+			from = "bigint"
+		}
+	default:
+		return nil
+	}
+	to := typedColumnLabels[col.kind]
+	switch col.kind {
+	case typedTimestamp:
+		to = "timestamp without time zone"
+	case typedTimestampTZ:
+		to = "timestamp with time zone"
+	case typedTime:
+		to = "time without time zone"
+	}
+	return &columnInputError{code: "42804", msg: fmt.Sprintf(
+		"column %q is of type %s but expression is of type %s", col.key, to, from)}
 }
 
 // cutText returns the part of text that a VARCHAR(n) or CHAR(n) column stores.
@@ -162,7 +249,7 @@ func assignNumeric(col *typedColumn, val *vibejson.RawValue, textBuf, dst []byte
 		}
 	}
 	if len(src) == 0 || src[0] != '-' && src[0] != '.' && (src[0] < '0' || src[0] > '9') {
-		return nil, false, nil // the schema check reports any other JSON kind
+		return nil, false, assignmentMismatch(col, src)
 	}
 	precision, scale := col.numericPrecisionScale()
 	if col.dim == 0 {

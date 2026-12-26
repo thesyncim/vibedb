@@ -199,7 +199,7 @@ func TestMemoryColumnsFallbackAndAdmission(t *testing.T) {
 	s := columnSession(t)
 	ctx := t.Context()
 	columnExec(t, s, insertFact, 1, 42, "blue")
-	for _, errArgs := range [][]any{{2, 0, "new", 1, 9, "dup"}, {2, 10, "new", 3, nil, "null"}, {2, 7, "new", 3, 9, 10}} {
+	for _, errArgs := range [][]any{{2, 0, "new", 1, 9, "dup"}, {2, 10, "new", 3, nil, "null"}, {2, 7, "new", 3, true, "bool"}} {
 		_, err := s.Exec(ctx, insertFact+",(?,?,?)", errArgs...)
 		if err == nil {
 			t.Fatal("invalid batch succeeded")

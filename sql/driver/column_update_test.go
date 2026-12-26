@@ -462,8 +462,8 @@ func TestDeclaredColumnUpdatePreflight(t *testing.T) {
 	if _, err := db.Exec(`UPDATE docs SET id = ? WHERE id = ?`, "a", "b"); err != nil {
 		t.Fatalf("primary-key move back = %v", err)
 	}
-	if _, err := db.Exec(`UPDATE docs SET state = 7 WHERE id = 'a'`); !errors.Is(err, store.ErrSchemaViolation) {
-		t.Fatalf("wrong-type assignment error = %v, want ErrSchemaViolation", err)
+	if _, err := db.Exec(`UPDATE docs SET state = NULL WHERE id = 'a'`); !errors.Is(err, store.ErrSchemaViolation) {
+		t.Fatalf("NULL assignment error = %v, want ErrSchemaViolation", err)
 	}
 	var id, state string
 	if err := db.QueryRow(`SELECT id, state FROM docs WHERE id = 'a'`).Scan(&id, &state); err != nil {

@@ -14,6 +14,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -36,6 +37,10 @@ const (
 	// VARCHAR(n), CHAR(n) and NUMERIC(p,s); see type_modifiers.go.
 	typedVarchar
 	typedBPChar
+	// TEXT and BOOLEAN: a value of the declared JSON type is stored as written,
+	// so these only act on a value that needs an assignment cast.
+	typedText
+	typedBool
 	typedNumeric
 	// The integer widths: a number is assigned by PostgreSQL's numeric cast
 	// (ties away from zero) and text by the integer input function, and the
@@ -59,6 +64,8 @@ var typedColumnLabels = [...]string{
 	typedVector:      "vector",
 	typedVarchar:     "character varying",
 	typedBPChar:      "character",
+	typedText:        "text",
+	typedBool:        "boolean",
 	typedNumeric:     "numeric",
 	typedInt2:        "smallint",
 	typedInt4:        "integer",
@@ -149,6 +156,21 @@ func isVectorSQLType(sqlType string) bool {
 	return ok
 }
 
+// typedKindOfField is classifyTypedSQLType for a stored column. TEXT and
+// BOOLEAN have no SQLType: the JSON type alone declares them.
+func typedKindOfField(f *schemaFieldMeta) (typedColumnKind, int) {
+	if f.SQLType != "" {
+		return classifyTypedSQLType(f.SQLType)
+	}
+	switch store.SchemaType(f.Types) &^ store.SchemaNull {
+	case store.SchemaString:
+		return typedText, 0
+	case store.SchemaBool:
+		return typedBool, 0
+	}
+	return typedNone, 0
+}
+
 func compileTypedColumns(meta *tableMeta) []typedColumn {
 	if meta == nil || meta.Schema == nil {
 		return nil
@@ -156,7 +178,7 @@ func compileTypedColumns(meta *tableMeta) []typedColumn {
 	var cols []typedColumn
 	for i := range meta.Schema.Fields {
 		f := &meta.Schema.Fields[i]
-		kind, dim := classifyTypedSQLType(f.SQLType)
+		kind, dim := typedKindOfField(f)
 		if kind == typedNone {
 			continue
 		}
@@ -193,11 +215,14 @@ func (e *columnInputError) Error() string    { return e.msg }
 func (e *columnInputError) SQLState() string { return e.code }
 
 // Unwrap keeps errors.Is(err, query.ErrScalarInvalidText) true for text that
-// is not a value of the type at all.
+// is not a value of the type at all, and reports a value of the wrong type as
+// the schema violation it is.
 func (e *columnInputError) Unwrap() error {
 	switch e.code {
 	case "22007", "22P02":
 		return query.ErrScalarInvalidText
+	case "42804":
+		return store.ErrSchemaViolation
 	}
 	return nil
 }
@@ -546,6 +571,22 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 		if col == nil || bytes.Equal(val.Src, jsonNullBytes) {
 			continue
 		}
+		if col.kind == typedText && val.Src[0] == '"' ||
+			col.kind == typedBool && (val.Src[0] == 't' || val.Src[0] == 'f') {
+			continue
+		}
+		if col.kind == typedBool {
+			out, changed, err := assignBool(col, &val, textScratch[:0])
+			if err != nil {
+				releasePooledJSONIndex(poolBuf)
+				releaseCoerceTypedScratch(scratch)
+				return nil, err
+			}
+			if changed {
+				scratch = appendCoercePatch(scratch, col.key, out, false)
+			}
+			continue
+		}
 		if col.kind >= typedInt2 {
 			assign := assignInteger
 			if col.kind == typedFloat8 {
@@ -562,7 +603,7 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 			}
 			continue
 		}
-		if col.kind == typedVarchar || col.kind == typedBPChar {
+		if col.kind >= typedVarchar && col.kind <= typedText {
 			out, changed, err := assignText(col, &val, textScratch[:0])
 			if err != nil {
 				releasePooledJSONIndex(poolBuf)
@@ -598,6 +639,9 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 		if len(val.Src) < 2 || val.Src[0] != '"' {
 			releasePooledJSONIndex(poolBuf)
 			releaseCoerceTypedScratch(scratch)
+			if err := assignmentMismatch(col, val.Src); err != nil {
+				return nil, err
+			}
 			return nil, typedSyntaxError(col)
 		}
 		text, clean := val.StringBytes()
@@ -802,7 +846,7 @@ func assignInteger(col *typedColumn, src []byte, val *vibejson.RawValue, textBuf
 		}
 		return strconv.AppendInt(dst, v, 10), true, nil
 	}
-	return nil, false, nil
+	return nil, false, assignmentMismatch(col, src)
 }
 
 // assignFloat is PostgreSQL's assignment of a number or text to a float8
@@ -810,7 +854,7 @@ func assignInteger(col *typedColumn, src []byte, val *vibejson.RawValue, textBuf
 // NaN and the infinities have no JSON spelling; the schema check refuses them.
 func assignFloat(col *typedColumn, src []byte, val *vibejson.RawValue, textBuf, dst []byte) ([]byte, bool, error) {
 	if len(src) == 0 || src[0] != '"' && src[0] != '-' && (src[0] < '0' || src[0] > '9') {
-		return nil, false, nil
+		return nil, false, assignmentMismatch(col, src)
 	}
 	text, isText := src, src[0] == '"'
 	if isText {

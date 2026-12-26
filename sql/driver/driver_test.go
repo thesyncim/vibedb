@@ -436,7 +436,7 @@ func TestTypedSchemaValidationPersistsAcrossReopen(t *testing.T) {
 		t.Fatalf("nullable insert: %v", err)
 	}
 	for _, document := range []string{
-		`{"id":"wrong-name","name":7}`,
+		`{"id":"wrong-name","name":[7]}`,
 		`{"id":"missing-name","age":3}`,
 		`{"id":"boolean-age","name":"Grace","age":true}`,
 	} {
@@ -455,7 +455,7 @@ func TestTypedSchemaValidationPersistsAcrossReopen(t *testing.T) {
 	defer db.Close()
 	if _, err := db.Exec(
 		`INSERT INTO docs VALUES (?)`,
-		`{"id":"after-reopen","name":false}`,
+		`{"id":"after-reopen","name":{}}`,
 	); !errors.Is(err, store.ErrSchemaViolation) {
 		t.Fatalf("reopened wrong-type INSERT = %v, want ErrSchemaViolation", err)
 	}
@@ -496,7 +496,7 @@ func TestTypedSchemaValidatesEveryJSONKind(t *testing.T) {
 		},
 		{
 			name: "string", sqlType: "STRING NOT NULL",
-			valid: []string{`"value"`}, invalid: "false",
+			valid: []string{`"value"`}, invalid: "[false]",
 		},
 		{
 			name: "array", sqlType: "ARRAY NOT NULL",
@@ -520,9 +520,9 @@ func TestTypedSchemaValidatesEveryJSONKind(t *testing.T) {
 		},
 		{
 			// Nullable columns distinguish absence from a present wrong kind:
-			// both missing and null are admitted, while a bool is not a string.
+			// both missing and null are admitted, while an array is not a string.
 			name: "nullable_string", sqlType: "STRING",
-			valid: []string{`"value"`, "null"}, invalid: "false", acceptAbsent: true,
+			valid: []string{`"value"`, "null"}, invalid: "[false]", acceptAbsent: true,
 		},
 	}
 

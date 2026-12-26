@@ -188,7 +188,7 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 	// Reject typed columns other than integers and timestamps (dates, times, intervals, UUIDs, bytea, vectors).
 	for i := range cc.typed {
 		k := cc.typed[i].kind
-		if k < typedInt2 && k != typedTimestamp && k != typedTimestampTZ && k != typedVarchar && k != typedNumeric {
+		if k < typedInt2 && k != typedTimestamp && k != typedTimestampTZ && k != typedVarchar && k != typedText && k != typedBool && k != typedNumeric {
 			return
 		}
 	}
@@ -246,6 +246,8 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 				if tk == typedVarchar {
 					// Text of at most n bytes needs no other check.
 					tk, textLimit = typedNone, cc.typed[j].dim
+				} else if tk == typedText || tk == typedBool {
+					tk = typedNone // the schema's type is the only check
 				} else if tk == typedFloat8 {
 					tk, float = typedNone, true
 				} else if tk == typedNumeric && cc.typed[j].dim != 0 {
@@ -281,7 +283,7 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 			continue
 		}
 		for j := range cc.typed {
-			if cc.typed[j].key == df.key {
+			if cc.typed[j].key == df.key && cc.typed[j].kind != typedText && cc.typed[j].kind != typedBool {
 				// Verify static default fits the typed integer column via fallback.
 				return
 			}

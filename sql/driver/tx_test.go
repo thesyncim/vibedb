@@ -989,7 +989,7 @@ func TestTransactionValidatesSchemaAtExec(t *testing.T) {
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(
-		`INSERT INTO docs VALUES (?)`, `{"id":"bad","name":7}`,
+		`INSERT INTO docs VALUES (?)`, `{"id":"bad","name":[7]}`,
 	); !errors.Is(err, store.ErrSchemaViolation) {
 		t.Fatalf("transactional schema error = %v, want ErrSchemaViolation", err)
 	}
