@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -221,6 +222,7 @@ func startLiveRF3BundleShardGroup(
 		runtimes[member] = rt
 		g.bases[member] = base
 		reads[member] = apply
+		g.applies[member] = apply
 	}
 	if spec.readAuthority {
 		configureGraphAuthority(t, runtimes)
@@ -478,29 +480,37 @@ func startLiveRF3BundleShardGroup(
 		}(rpcCtx, srv, ln, srvTLS)
 	}
 
+	var stopOnce [3]sync.Once
+	for member := 0; member < 3; member++ {
+		m := member
+		g.stopMember[m] = func() {
+			stopOnce[m].Do(func() {
+				if rpcCancels[m] != nil {
+					rpcCancels[m]()
+				}
+				if rpcListeners[m] != nil {
+					_ = rpcListeners[m].Close()
+				}
+				if peerCancels[m] != nil {
+					peerCancels[m]()
+				}
+				if raftListeners[m] != nil {
+					_ = raftListeners[m].Close()
+				}
+				if g.owners[m] != nil {
+					select {
+					case <-g.owners[m].Done():
+					case <-time.After(5 * time.Second):
+					}
+				}
+			})
+		}
+	}
+
 	t.Cleanup(func() {
 		close(stopPulses)
 		for member := 0; member < 3; member++ {
-			if rpcCancels[member] != nil {
-				rpcCancels[member]()
-			}
-			if rpcListeners[member] != nil {
-				_ = rpcListeners[member].Close()
-			}
-		}
-		for member := 0; member < 3; member++ {
-			if peerCancels[member] != nil {
-				peerCancels[member]()
-			}
-			if raftListeners[member] != nil {
-				_ = raftListeners[member].Close()
-			}
-			if g.owners[member] != nil {
-				select {
-				case <-g.owners[member].Done():
-				case <-time.After(5 * time.Second):
-				}
-			}
+			g.stopMember[member]()
 		}
 	})
 
