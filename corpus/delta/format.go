@@ -526,13 +526,26 @@ func encodeDeltaDocRaw(dst []byte, d DeltaDoc) {
 	binary.LittleEndian.PutUint32(dst[36:40], 0)
 }
 
-// compareBytesString compares b and s lexicographically with zero allocations.
+// compareBytesString compares b and s lexicographically with zero allocations
+// using 8-byte big-endian word comparisons (SWAR).
 func compareBytesString(b []byte, s string) int {
 	n := len(b)
 	if len(s) < n {
 		n = len(s)
 	}
-	for i := 0; i < n; i++ {
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		wb := binary.BigEndian.Uint64(b[i : i+8])
+		ws := uint64(s[i])<<56 | uint64(s[i+1])<<48 | uint64(s[i+2])<<40 | uint64(s[i+3])<<32 |
+			uint64(s[i+4])<<24 | uint64(s[i+5])<<16 | uint64(s[i+6])<<8 | uint64(s[i+7])
+		if wb != ws {
+			if wb < ws {
+				return -1
+			}
+			return 1
+		}
+	}
+	for ; i < n; i++ {
 		if b[i] != s[i] {
 			if b[i] < s[i] {
 				return -1

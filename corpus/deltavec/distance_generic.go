@@ -97,15 +97,26 @@ func dotF32U8Scalar(q []float32, codes []uint8) float64 {
 	if len(codes) < n {
 		n = len(codes)
 	}
-	var s0, s1, s2, s3 float64
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		s0 += float64(q[i]) * float64(codes[i])
-		s1 += float64(q[i+1]) * float64(codes[i+1])
-		s2 += float64(q[i+2]) * float64(codes[i+2])
-		s3 += float64(q[i+3]) * float64(codes[i+3])
+	if n == 0 {
+		return 0
 	}
-	sum := (s0 + s1) + (s2 + s3)
+	q = q[:n]
+	codes = codes[:n]
+	var s0, s1, s2, s3, s4, s5, s6, s7 float64
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		qp := (*[8]float32)(q[i : i+8])
+		cp := (*[8]uint8)(codes[i : i+8])
+		s0 += float64(qp[0]) * float64(cp[0])
+		s1 += float64(qp[1]) * float64(cp[1])
+		s2 += float64(qp[2]) * float64(cp[2])
+		s3 += float64(qp[3]) * float64(cp[3])
+		s4 += float64(qp[4]) * float64(cp[4])
+		s5 += float64(qp[5]) * float64(cp[5])
+		s6 += float64(qp[6]) * float64(cp[6])
+		s7 += float64(qp[7]) * float64(cp[7])
+	}
+	sum := ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
 	for ; i < n; i++ {
 		sum += float64(q[i]) * float64(codes[i])
 	}
@@ -117,32 +128,46 @@ func dotAndStatsF32U8Scalar(q []float32, codes []uint8) (dot float64, sumC, sumC
 	if len(codes) < n {
 		n = len(codes)
 	}
-	var s0, s1, s2, s3 float64
-	var c1a, c1b uint64
-	var c2a, c2b uint64
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		u0 := uint64(codes[i])
-		u1 := uint64(codes[i+1])
-		u2 := uint64(codes[i+2])
-		u3 := uint64(codes[i+3])
-		s0 += float64(q[i]) * float64(u0)
-		s1 += float64(q[i+1]) * float64(u1)
-		s2 += float64(q[i+2]) * float64(u2)
-		s3 += float64(q[i+3]) * float64(u3)
-		c1a += u0 + u1
-		c1b += u2 + u3
-		c2a += u0*u0 + u1*u1
-		c2b += u2*u2 + u3*u3
+	if n == 0 {
+		return 0, 0, 0
 	}
-	dot = (s0 + s1) + (s2 + s3)
-	sumC = c1a + c1b
-	sumC2 = c2a + c2b
-	for ; i < n; i++ {
-		u := uint64(codes[i])
-		dot += float64(q[i]) * float64(u)
-		sumC += u
-		sumC2 += u * u
+	q = q[:n]
+	codes = codes[:n]
+	const blockLen = 4096
+	for off := 0; off < n; off += blockLen {
+		end := off + blockLen
+		if end > n {
+			end = n
+		}
+		var s0, s1, s2, s3 float64
+		var c1a, c1b uint32
+		var c2a, c2b uint32
+		i := off
+		for ; i+4 <= end; i += 4 {
+			qp := (*[4]float32)(q[i : i+4])
+			cp := (*[4]uint8)(codes[i : i+4])
+			u0 := uint32(cp[0])
+			u1 := uint32(cp[1])
+			u2 := uint32(cp[2])
+			u3 := uint32(cp[3])
+			s0 += float64(qp[0]) * float64(u0)
+			s1 += float64(qp[1]) * float64(u1)
+			s2 += float64(qp[2]) * float64(u2)
+			s3 += float64(qp[3]) * float64(u3)
+			c1a += u0 + u1
+			c1b += u2 + u3
+			c2a += u0*u0 + u1*u1
+			c2b += u2*u2 + u3*u3
+		}
+		dot += (s0 + s1) + (s2 + s3)
+		sumC += uint64(c1a) + uint64(c1b)
+		sumC2 += uint64(c2a) + uint64(c2b)
+		for ; i < end; i++ {
+			u := uint64(codes[i])
+			dot += float64(q[i]) * float64(u)
+			sumC += u
+			sumC2 += u * u
+		}
 	}
 	return dot, sumC, sumC2
 }
@@ -156,18 +181,52 @@ func l2SqF32U8Scalar(q []float32, codes []uint8, minVal, scale float32) float64 
 	if len(codes) < n {
 		n = len(codes)
 	}
+	if n == 0 {
+		return 0
+	}
+	q = q[:n]
+	codes = codes[:n]
 	m64, sc64 := float64(minVal), float64(scale)
+	if n >= 512 {
+		// Exact 256-entry stack LUT amortizes float32(m64 + sc64*code) over n dims.
+		var lut [256]float64
+		for c := 0; c < 256; c++ {
+			lut[c] = float64(float32(m64 + sc64*float64(c)))
+		}
+		var s0, s1, s2, s3 float64
+		i := 0
+		for ; i+4 <= n; i += 4 {
+			qp := (*[4]float32)(q[i : i+4])
+			cp := (*[4]uint8)(codes[i : i+4])
+			d0 := float64(qp[0]) - lut[cp[0]]
+			d1 := float64(qp[1]) - lut[cp[1]]
+			d2 := float64(qp[2]) - lut[cp[2]]
+			d3 := float64(qp[3]) - lut[cp[3]]
+			s0 += d0 * d0
+			s1 += d1 * d1
+			s2 += d2 * d2
+			s3 += d3 * d3
+		}
+		sum := (s0 + s1) + (s2 + s3)
+		for ; i < n; i++ {
+			d := float64(q[i]) - lut[codes[i]]
+			sum += d * d
+		}
+		return sum
+	}
 	var s0, s1, s2, s3 float64
 	i := 0
 	for ; i+4 <= n; i += 4 {
-		v0 := float64(float32(m64 + sc64*float64(codes[i])))
-		v1 := float64(float32(m64 + sc64*float64(codes[i+1])))
-		v2 := float64(float32(m64 + sc64*float64(codes[i+2])))
-		v3 := float64(float32(m64 + sc64*float64(codes[i+3])))
-		d0 := float64(q[i]) - v0
-		d1 := float64(q[i+1]) - v1
-		d2 := float64(q[i+2]) - v2
-		d3 := float64(q[i+3]) - v3
+		qp := (*[4]float32)(q[i : i+4])
+		cp := (*[4]uint8)(codes[i : i+4])
+		v0 := float64(float32(m64 + sc64*float64(cp[0])))
+		v1 := float64(float32(m64 + sc64*float64(cp[1])))
+		v2 := float64(float32(m64 + sc64*float64(cp[2])))
+		v3 := float64(float32(m64 + sc64*float64(cp[3])))
+		d0 := float64(qp[0]) - v0
+		d1 := float64(qp[1]) - v1
+		d2 := float64(qp[2]) - v2
+		d3 := float64(qp[3]) - v3
 		s0 += d0 * d0
 		s1 += d1 * d1
 		s2 += d2 * d2

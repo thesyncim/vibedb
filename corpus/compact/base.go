@@ -71,6 +71,7 @@ type segmentReader interface {
 	LookupExternalID(extHash uint64) (uint32, bool)
 	ForEachTerm(fn func(term []byte, df uint32) bool)
 	ForEachPosting(term string, fn func(localOrd uint32, tf uint32) bool)
+	ForEachTermPosting(fn func(term []byte, localOrd uint32, tf uint32) bool)
 	VectorBlockInfo() delta.VectorBlockInfo
 	VectorSQ8(vecIdx uint32) ([]uint8, float32, float32, bool)
 	VectorFloat32Into(vecIdx uint32, dst []float32) ([]float32, bool)
@@ -78,27 +79,42 @@ type segmentReader interface {
 }
 
 // forwardTerms inverts a segment's postings into per-document term lists.
-// Terms are visited in ascending order, so every list is already sorted.
+// Terms are visited in ascending order with zero binary searches, so every
+// list is already sorted.
 func forwardTerms(seg segmentReader) ([][]delta.TermFreq, error) {
 	out := make([][]delta.TermFreq, seg.DocCount())
 	err := seg.WithFaultGuard(func() error {
-		var terms []string
-		seg.ForEachTerm(func(term []byte, _ uint32) bool {
-			terms = append(terms, string(term))
+		var (
+			curTermBytes []byte
+			curTermStr   string
+		)
+		seg.ForEachTermPosting(func(term []byte, localOrd, tf uint32) bool {
+			// Intern one string per unique term instead of one per posting.
+			if len(curTermBytes) != len(term) || !bytesEqual(curTermBytes, term) {
+				curTermBytes = term
+				curTermStr = string(term)
+			}
+			out[localOrd] = append(out[localOrd], delta.TermFreq{Term: curTermStr, TF: tf})
 			return true
 		})
-		for _, term := range terms {
-			seg.ForEachPosting(term, func(localOrd, tf uint32) bool {
-				out[localOrd] = append(out[localOrd], delta.TermFreq{Term: term, TF: tf})
-				return true
-			})
-		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
+}
+
+func bytesEqual(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // segmentDoc materializes document localOrd of seg, copying every byte so the

@@ -743,6 +743,39 @@ func (s *StatsFile) lookupTermPinned(term string) (termID uint32, entryIdx uint3
 		true
 }
 
+func (s *StatsFile) lookupTermPinnedBytes(term []byte) (termID uint32, entryIdx uint32, ok bool) {
+	n := s.termCount
+	if !s.hasTermDict || n == 0 || len(term) == 0 {
+		return 0, 0, false
+	}
+	dict := s.termDict
+	blob := s.termBlob
+	lo, hi := uint32(0), n
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		off := int(mid) * int(termDictEntrySize)
+		tOff := int(binary.LittleEndian.Uint32(dict[off : off+4]))
+		tLen := int(binary.LittleEndian.Uint32(dict[off+4 : off+8]))
+		if bytes.Compare(blob[tOff:tOff+tLen], term) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo >= n {
+		return 0, 0, false
+	}
+	off := int(lo) * int(termDictEntrySize)
+	tOff := int(binary.LittleEndian.Uint32(dict[off : off+4]))
+	tLen := int(binary.LittleEndian.Uint32(dict[off+4 : off+8]))
+	if !bytes.Equal(blob[tOff:tOff+tLen], term) {
+		return 0, 0, false
+	}
+	return binary.LittleEndian.Uint32(dict[off+8 : off+12]),
+		binary.LittleEndian.Uint32(dict[off+12 : off+16]),
+		true
+}
+
 // DFByTerm returns the exact document frequency of UTF-8 term string (0 if
 // absent, no string dictionary, or closed). Runs in O(log VocabSize) with
 // 0 allocs/op.

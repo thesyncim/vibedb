@@ -220,13 +220,13 @@ func SearchInto(stack *delta.DeltaStack, q *Query, scratch *SearchScratch) ([]De
 	// Execute all mmap-backed DeltaStack reads under DeltaStack.WithFaultGuard.
 	// When totalRawVectors > maxLive, count live vectors cheaply first so
 	// over-cap stacks fail fast without paying for a full vector scan.
-	if err := stack.WithFaultGuard(func() error {
+	if err := stack.WithFaultGuardPinned(func(ps delta.PinnedStack) error {
 		if totalRawVectors > maxLive {
-			if _, err := countLiveVectorsGuarded(stack, maxLive); err != nil {
+			if _, err := countLiveVectorsGuarded(ps, maxLive); err != nil {
 				return err
 			}
 		}
-		return scanStackGuarded(stack, q, filterSet, vecDim, quantKind, effTopK, maxLive, scratch)
+		return scanStackGuarded(ps, q, filterSet, vecDim, quantKind, effTopK, maxLive, scratch)
 	}); err != nil {
 		scratch.out = scratch.out[:0]
 		return nil, err
@@ -278,8 +278,8 @@ func LiveVectorCount(stack *delta.DeltaStack) (uint64, error) {
 		return 0, delta.ErrClosed
 	}
 	var count uint64
-	if err := stack.WithFaultGuard(func() error {
-		c, err := countLiveVectorsGuarded(stack, math.MaxUint64)
+	if err := stack.WithFaultGuardPinned(func(ps delta.PinnedStack) error {
+		c, err := countLiveVectorsGuarded(ps, math.MaxUint64)
 		if err != nil {
 			return err
 		}
@@ -292,8 +292,8 @@ func LiveVectorCount(stack *delta.DeltaStack) (uint64, error) {
 }
 
 func checkLiveVectorCapGuarded(stack *delta.DeltaStack, maxLive uint64, scratch *SearchScratch) error {
-	return stack.WithFaultGuard(func() error {
-		c, err := countLiveVectorsGuarded(stack, maxLive)
+	return stack.WithFaultGuardPinned(func(ps delta.PinnedStack) error {
+		c, err := countLiveVectorsGuarded(ps, maxLive)
 		if err != nil {
 			return err
 		}
@@ -304,20 +304,17 @@ func checkLiveVectorCapGuarded(stack *delta.DeltaStack, maxLive uint64, scratch 
 	})
 }
 
-func errClosedOrCorrupt(stack *delta.DeltaStack, msg string) error {
-	if stack == nil || stack.Closed() {
-		return delta.ErrClosed
-	}
+func errCorruptScan(msg string) error {
 	return fmt.Errorf("%w: %s", delta.ErrCorruptDelta, msg)
 }
 
-func countLiveVectorsGuarded(stack *delta.DeltaStack, maxLive uint64) (uint64, error) {
+func countLiveVectorsGuarded(ps delta.PinnedStack, maxLive uint64) (uint64, error) {
 	var live uint64
-	nSegs := stack.Len()
+	nSegs := ps.Len()
 	for segIdx := 0; segIdx < nSegs; segIdx++ {
-		sv, ok := stack.Segment(segIdx)
+		sv, ok := ps.Segment(segIdx)
 		if !ok {
-			return 0, errClosedOrCorrupt(stack, "segment view unavailable")
+			return 0, errCorruptScan("segment view unavailable")
 		}
 		vecCount := sv.VectorCount()
 		if vecCount == 0 {
@@ -326,12 +323,12 @@ func countLiveVectorsGuarded(stack *delta.DeltaStack, maxLive uint64) (uint64, e
 		docCount := sv.DocCount()
 		if uint64(vecCount)*2 >= uint64(docCount) {
 			for localOrd := uint32(0); localOrd < docCount; localOrd++ {
-				if stack.IsDeltaDocShadowed(segIdx, localOrd) {
+				if sv.IsDocShadowed(localOrd) {
 					continue
 				}
 				doc, ok := sv.Doc(localOrd)
 				if !ok {
-					return 0, errClosedOrCorrupt(stack, "doc lookup out of range")
+					return 0, errCorruptScan("doc lookup out of range")
 				}
 				if doc.VectorIndex < 0 {
 					continue
@@ -345,9 +342,9 @@ func countLiveVectorsGuarded(stack *delta.DeltaStack, maxLive uint64) (uint64, e
 			for vecIdx := uint32(0); vecIdx < vecCount; vecIdx++ {
 				localOrd, ok := sv.VectorOwnerLocalOrd(vecIdx)
 				if !ok {
-					return 0, errClosedOrCorrupt(stack, "vector owner lookup out of range")
+					return 0, errCorruptScan("vector owner lookup out of range")
 				}
-				if stack.IsDeltaDocShadowed(segIdx, localOrd) {
+				if sv.IsDocShadowed(localOrd) {
 					continue
 				}
 				live++
@@ -361,7 +358,7 @@ func countLiveVectorsGuarded(stack *delta.DeltaStack, maxLive uint64) (uint64, e
 }
 
 func scanStackGuarded(
-	stack *delta.DeltaStack,
+	ps delta.PinnedStack,
 	q *Query,
 	filterSet OrdinalFilter,
 	vecDim int,
@@ -377,11 +374,11 @@ func scanStackGuarded(
 	vecBuf := scratch.vecBuf
 	var liveVecs uint64
 
-	nSegs := stack.Len()
+	nSegs := ps.Len()
 	for segIdx := 0; segIdx < nSegs; segIdx++ {
-		sv, ok := stack.Segment(segIdx)
+		sv, ok := ps.Segment(segIdx)
 		if !ok {
-			return errClosedOrCorrupt(stack, "segment view unavailable")
+			return errCorruptScan("segment view unavailable")
 		}
 		vecCount := sv.VectorCount()
 		if vecCount == 0 {
@@ -391,16 +388,16 @@ func scanStackGuarded(
 		deltaSeq := sv.DeltaSeq()
 
 		// Choose dense localOrd scan when most docs carry vectors (saves one
-		// VectorOwnerLocalOrd pin/unpin per vector) and sparse vecIdx scan
+		// VectorOwnerLocalOrd lookup per vector) and sparse vecIdx scan
 		// when vectors are sparsely attached across many text-only docs.
 		if uint64(vecCount)*2 >= uint64(docCount) {
 			for localOrd := uint32(0); localOrd < docCount; localOrd++ {
-				if stack.IsDeltaDocShadowed(segIdx, localOrd) {
+				if sv.IsDocShadowed(localOrd) {
 					continue
 				}
 				doc, ok := sv.Doc(localOrd)
 				if !ok {
-					return errClosedOrCorrupt(stack, "doc lookup out of range")
+					return errCorruptScan("doc lookup out of range")
 				}
 				if doc.VectorIndex < 0 {
 					continue
@@ -422,7 +419,7 @@ func scanStackGuarded(
 				if quantKind == delta.QuantSQ8 {
 					codes, minVal, scale, ok := sv.VectorSQ8(vecIdx)
 					if !ok {
-						return errClosedOrCorrupt(stack, "sq8 vector index out of range")
+						return errCorruptScan("sq8 vector index out of range")
 					}
 					if len(codes) != vecDim {
 						return fmt.Errorf("%w: sq8 code length %d != dim %d", delta.ErrCorruptDelta, len(codes), vecDim)
@@ -431,7 +428,7 @@ func scanStackGuarded(
 				} else {
 					vec, ok := sv.VectorFloat32Into(vecIdx, vecBuf)
 					if !ok {
-						return errClosedOrCorrupt(stack, "float32 vector index out of range")
+						return errCorruptScan("float32 vector index out of range")
 					}
 					if len(vec) != vecDim {
 						return fmt.Errorf("%w: float32 vector length %d != dim %d", delta.ErrCorruptDelta, len(vec), vecDim)
@@ -461,9 +458,9 @@ func scanStackGuarded(
 			for vecIdx := uint32(0); vecIdx < vecCount; vecIdx++ {
 				localOrd, ok := sv.VectorOwnerLocalOrd(vecIdx)
 				if !ok {
-					return errClosedOrCorrupt(stack, "vector owner lookup out of range")
+					return errCorruptScan("vector owner lookup out of range")
 				}
-				if stack.IsDeltaDocShadowed(segIdx, localOrd) {
+				if sv.IsDocShadowed(localOrd) {
 					continue
 				}
 				liveVecs++
@@ -473,7 +470,7 @@ func scanStackGuarded(
 				}
 				doc, ok := sv.Doc(localOrd)
 				if !ok {
-					return errClosedOrCorrupt(stack, "doc lookup out of range")
+					return errCorruptScan("doc lookup out of range")
 				}
 				if filterSet != nil && !filterSet.Has(doc.GlobalOrdinal) {
 					continue
@@ -486,7 +483,7 @@ func scanStackGuarded(
 				if quantKind == delta.QuantSQ8 {
 					codes, minVal, scale, ok := sv.VectorSQ8(vecIdx)
 					if !ok {
-						return errClosedOrCorrupt(stack, "sq8 vector index out of range")
+						return errCorruptScan("sq8 vector index out of range")
 					}
 					if len(codes) != vecDim {
 						return fmt.Errorf("%w: sq8 code length %d != dim %d", delta.ErrCorruptDelta, len(codes), vecDim)
@@ -495,7 +492,7 @@ func scanStackGuarded(
 				} else {
 					vec, ok := sv.VectorFloat32Into(vecIdx, vecBuf)
 					if !ok {
-						return errClosedOrCorrupt(stack, "float32 vector index out of range")
+						return errCorruptScan("float32 vector index out of range")
 					}
 					if len(vec) != vecDim {
 						return fmt.Errorf("%w: float32 vector length %d != dim %d", delta.ErrCorruptDelta, len(vec), vecDim)

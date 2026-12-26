@@ -161,10 +161,20 @@ func collectLive(v View, identity IdentityFunc) (*liveSet, error) {
 	}
 
 	ls.ordinalEnd = uint64(baseCount)
-	tags := make(map[string]struct{})
+	var (
+		hasFirstTag bool
+		mixedTags   bool
+		firstTag    string
+	)
 	for i := range v.stackLen() {
 		seg, _ := v.Stack.Segment(i)
-		tags[seg.SourceTag()] = struct{}{}
+		tag := seg.SourceTag()
+		if !hasFirstTag {
+			hasFirstTag = true
+			firstTag = tag
+		} else if tag != firstTag {
+			mixedTags = true
+		}
 		ls.lastDeltaSeq = seg.DeltaSeq()
 		fwd, err := forwardTerms(seg)
 		if err != nil {
@@ -190,10 +200,8 @@ func collectLive(v View, identity IdentityFunc) (*liveSet, error) {
 			ls.fromBase = append(ls.fromBase, false)
 		}
 	}
-	if len(tags) == 1 {
-		for tag := range tags {
-			ls.sourceTag = tag
-		}
+	if hasFirstTag && !mixedTags {
+		ls.sourceTag = firstTag
 	}
 
 	// Canonical order: ascending ExternalID. Sort an index so fromBase follows.

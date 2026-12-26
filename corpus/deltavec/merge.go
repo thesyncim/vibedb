@@ -133,15 +133,15 @@ func MergeBaseAndDeltaTopKInto(
 
 	higherIsBetter := metric.HigherIsBetter()
 	if stack != nil {
-		if err := stack.WithFaultGuard(func() error {
-			mergeIntoScratch(stack, baseHits, deltaHits, higherIsBetter, scratch)
+		if err := stack.WithFaultGuardPinned(func(ps delta.PinnedStack) error {
+			mergeIntoScratch(ps, true, baseHits, deltaHits, higherIsBetter, scratch)
 			return nil
 		}); err != nil {
 			scratch.mergedOut = scratch.mergedOut[:0]
 			return nil, err
 		}
 	} else {
-		mergeIntoScratch(nil, baseHits, deltaHits, higherIsBetter, scratch)
+		mergeIntoScratch(delta.PinnedStack{}, false, baseHits, deltaHits, higherIsBetter, scratch)
 	}
 
 	buf := scratch.mergeBuf
@@ -166,7 +166,8 @@ func MergeBaseAndDeltaTopKInto(
 }
 
 func mergeIntoScratch(
-	stack *delta.DeltaStack,
+	ps delta.PinnedStack,
+	hasStack bool,
 	baseHits []BaseHit,
 	deltaHits []DeltaHit,
 	higherIsBetter bool,
@@ -211,15 +212,15 @@ func mergeIntoScratch(
 	// 1. Insert surviving delta hits first. Newest delta generation always wins
 	// on duplicate ExternalID within deltaHits.
 	for _, dh := range deltaHits {
-		if stack != nil {
-			if stack.IsExternalIDTombstoned(dh.ExternalID) {
+		if hasStack {
+			if ps.IsExternalIDTombstoned(dh.ExternalID) {
 				continue
 			}
 			if dh.HasLocation {
-				if stack.IsDeltaDocShadowed(dh.DeltaIndex, dh.LocalOrdinal) {
+				if ps.IsDeltaDocShadowed(dh.DeltaIndex, dh.LocalOrdinal) {
 					continue
 				}
-				liveIdx, liveLocal, ok := stack.LookupExternalID(dh.ExternalID)
+				liveIdx, liveLocal, ok := ps.LookupExternalID(dh.ExternalID)
 				if !ok || liveIdx != dh.DeltaIndex || liveLocal != dh.LocalOrdinal {
 					continue
 				}
@@ -268,7 +269,7 @@ func mergeIntoScratch(
 		if !hasExt {
 			continue
 		}
-		if stack != nil && (stack.IsBaseShadowed(bh.BaseOrdinal) || stack.IsBaseExternalIDShadowed(bh.ExternalID)) {
+		if hasStack && (ps.IsBaseShadowed(bh.BaseOrdinal) || ps.IsBaseExternalIDShadowed(bh.ExternalID)) {
 			markBaseOrd(bh.BaseOrdinal, -1)
 			continue
 		}
@@ -320,7 +321,7 @@ func mergeIntoScratch(
 		if bh.HasExternalID || bh.ExternalID != 0 {
 			continue
 		}
-		if stack != nil && stack.IsBaseShadowed(bh.BaseOrdinal) {
+		if hasStack && ps.IsBaseShadowed(bh.BaseOrdinal) {
 			continue
 		}
 

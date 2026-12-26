@@ -6,6 +6,7 @@ import (
 
 	"github.com/thesyncim/vibedb/corpus/delta"
 	"github.com/thesyncim/vibedb/corpus/lexstats"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // DeltaOptions configures CompactDeltas.
@@ -79,11 +80,20 @@ func CompactDeltas(v View, opts DeltaOptions) (*DeltaResult, error) {
 		dropped  uint64
 		firstSeq uint64
 		lastSeq  uint64
+		firstTag string
+		tagCount int
+		seenTags bytemap.Set
 	)
-	tags := make(map[string]struct{})
 	for i := range n {
 		seg, _ := v.Stack.Segment(i)
-		tags[seg.SourceTag()] = struct{}{}
+		tag := seg.SourceTag()
+		if tagCount == 0 {
+			firstTag = tag
+			tagCount = 1
+			seenTags.AddString(tag)
+		} else if seenTags.AddString(tag) {
+			tagCount++
+		}
 		if i == 0 {
 			firstSeq = seg.DeltaSeq()
 		}
@@ -127,13 +137,11 @@ func CompactDeltas(v View, opts DeltaOptions) (*DeltaResult, error) {
 	}
 	sourceTag := opts.SourceTag
 	if sourceTag == "" {
-		if len(tags) != 1 {
+		if tagCount != 1 {
 			return nil, fmt.Errorf("%w: the stack mixes %d source tags; DeltaOptions.SourceTag is required",
-				ErrInvalidOptions, len(tags))
+				ErrInvalidOptions, tagCount)
 		}
-		for tag := range tags {
-			sourceTag = tag
-		}
+		sourceTag = firstTag
 	}
 	slices.SortFunc(live, func(a, b Doc) int {
 		switch {
@@ -218,7 +226,7 @@ func recordShadows(b *delta.Builder, base BaseReader, shadowed map[uint32]struct
 		ords = append(ords, ord)
 	}
 	slices.Sort(ords)
-	df := make(map[string]uint32)
+	var df bytemap.Table[uint32]
 	for _, ord := range ords {
 		if err := b.ShadowBaseOrdinal(ord); err != nil {
 			return err
@@ -228,17 +236,36 @@ func recordShadows(b *delta.Builder, base BaseReader, shadowed map[uint32]struct
 			return err
 		}
 		for _, tf := range doc.Terms {
-			df[tf.Term]++
+			if p, ok := df.GetPtrString(tf.Term); ok {
+				*p++
+			} else {
+				df.PutString(tf.Term, 1)
+			}
 		}
 	}
-	terms := make([]string, 0, len(df))
-	for term := range df {
-		terms = append(terms, term)
-	}
-	slices.Sort(terms)
-	for _, term := range terms {
-		if err := b.RecordShadowedTermDF(term, df[term]); err != nil {
-			return err
+	if nDF := df.Len(); nDF > 0 {
+		type termDF struct {
+			term string
+			df   uint32
+		}
+		items := make([]termDF, 0, nDF)
+		df.Iterate(func(term []byte, count uint32) bool {
+			items = append(items, termDF{term: string(term), df: count})
+			return true
+		})
+		slices.SortFunc(items, func(a, b termDF) int {
+			if a.term < b.term {
+				return -1
+			}
+			if a.term > b.term {
+				return 1
+			}
+			return 0
+		})
+		for _, it := range items {
+			if err := b.RecordShadowedTermDF(it.term, it.df); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

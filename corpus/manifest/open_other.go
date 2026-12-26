@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // openRegularReadOnly verifies every component of relPath inside root via
@@ -119,7 +121,8 @@ func syncSubdirChain(root *os.Root, dirFile *os.File, relPaths []string, syncHoo
 		}
 		return nil
 	}
-	subdirSet := make(map[string]struct{})
+	var subdirSet bytemap.Set
+	var subdirs []string
 	for _, p := range relPaths {
 		dir := p
 		for {
@@ -128,12 +131,10 @@ func syncSubdirChain(root *os.Root, dirFile *os.File, relPaths []string, syncHoo
 				break
 			}
 			dir = dir[:idx]
-			subdirSet[dir] = struct{}{}
+			if subdirSet.AddString(dir) {
+				subdirs = append(subdirs, dir)
+			}
 		}
-	}
-	subdirs := make([]string, 0, len(subdirSet))
-	for d := range subdirSet {
-		subdirs = append(subdirs, d)
 	}
 	slices.SortFunc(subdirs, func(a, b string) int {
 		da := strings.Count(a, "/")

@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // openRegularReadOnly opens relPath strictly beneath dirFile using kernel-level
@@ -197,7 +199,8 @@ func syncSubdirChain(root *os.Root, dirFile *os.File, relPaths []string, syncHoo
 	if root == nil || dirFile == nil {
 		return ErrClosed
 	}
-	subdirSet := make(map[string]struct{})
+	var subdirSet bytemap.Set
+	var subdirs []string
 	for _, p := range relPaths {
 		dir := p
 		for {
@@ -206,14 +209,12 @@ func syncSubdirChain(root *os.Root, dirFile *os.File, relPaths []string, syncHoo
 				break
 			}
 			dir = dir[:idx]
-			subdirSet[dir] = struct{}{}
+			if subdirSet.AddString(dir) {
+				subdirs = append(subdirs, dir)
+			}
 		}
 	}
-	if len(subdirSet) > 0 {
-		subdirs := make([]string, 0, len(subdirSet))
-		for d := range subdirSet {
-			subdirs = append(subdirs, d)
-		}
+	if len(subdirs) > 0 {
 		// Deepest directories first, then lexicographic for determinism.
 		slices.SortFunc(subdirs, func(a, b string) int {
 			da := strings.Count(a, "/")
