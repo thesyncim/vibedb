@@ -590,7 +590,7 @@ func (s *Server) serveConn(conn net.Conn) (err error) {
 			// Run inside a nested recover so a broken writer/conn cannot re-panic.
 			func() {
 				defer func() { _ = recover() }()
-				if sess != nil && sess.w != nil && sess.w.bw != nil && sess.w.err == nil {
+				if sess != nil && sess.w != nil && sess.w.dst != nil && sess.w.err == nil {
 					writeConn := sess.conn
 					if writeConn == nil {
 						writeConn = conn

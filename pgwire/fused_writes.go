@@ -214,16 +214,15 @@ func (s *session) bindWrite(stmt *prepared, view *pgBindView, body []byte, i int
 func (s *session) replyWrites(run *writeRun, hold bool) error {
 	f, w := &s.fusedFlusher, s.w
 	status := s.transactionStatus()
-	out := w.buf[:0]
+	start := len(w.out)
 	for i := range run.n {
-		out = append(out, fusedBindCompleteBytes[:]...)
+		w.out = append(w.out, fusedBindCompleteBytes[:]...)
 		if run.describe {
-			out = append(out, fusedNoData[:]...)
+			w.out = append(w.out, fusedNoData[:]...)
 		}
 		if err := f.dmlErrs[i]; err != nil {
 			f.dmlErrs[i] = nil
-			w.write(out)
-			w.buf = out[:0]
+			w.sent += int64(len(w.out) - start)
 			pg := s.backendError(err, run.stmt.sql)
 			w.errorResponse(pg)
 			if pg.severity == "FATAL" {
@@ -231,21 +230,15 @@ func (s *session) replyWrites(run *writeRun, hold bool) error {
 				return pg
 			}
 			s.writeReadyForQuery()
-			out = w.buf[:0]
+			start = len(w.out)
 			continue
 		}
-		out = appendFusedCommandCompleteDML(out, run.kind, f.dmlAffected[i])
-		out = append(out, msgReadyForQuery, 0, 0, 0, 5, status)
+		w.out = appendFusedCommandCompleteDML(w.out, run.kind, f.dmlAffected[i])
+		w.out = append(w.out, msgReadyForQuery, 0, 0, 0, 5, status)
 	}
-	var err error
-	if !hold && w.bw.Buffered() == 0 && s.conn != nil {
-		err = w.writeDirect(s.conn, out)
-	} else {
-		w.write(out)
-	}
-	w.buf = out[:0]
-	if hold || err != nil {
-		return err
+	w.sent += int64(len(w.out) - start)
+	if hold {
+		return w.err
 	}
 	return s.flush()
 }
@@ -306,18 +299,9 @@ func (s *session) trySimpleInsertInline(data []byte) (consumed int, handled, ali
 	if hasStats {
 		s.server.recordBorrowedStatementStat(s.database, s.user, text, time.Since(execStart), rows)
 	}
-	out := appendFusedCommandCompleteDML(w.buf[:0], sqlast.KindInsert, rows)
-	out = append(out, msgReadyForQuery, 0, 0, 0, 5, s.transactionStatus())
-	var werr error
-	if s.conn != nil {
-		werr = w.writeDirect(s.conn, out)
-	} else {
-		w.write(out)
-	}
-	w.buf = out[:0]
-	if werr != nil {
-		return end, true, false
-	}
+	w.out = appendFusedCommandCompleteDML(w.out[:0], sqlast.KindInsert, rows)
+	w.out = append(w.out, msgReadyForQuery, 0, 0, 0, 5, s.transactionStatus())
+	w.sent += int64(len(w.out))
 	return end, true, s.flush() == nil
 }
 
@@ -325,7 +309,7 @@ func (s *session) trySimpleInsertInline(data []byte) (consumed int, handled, ali
 // from rc past the reader of the session. It must not run on the event loop,
 // since it waits for the disk.
 func (s *session) tryFusedWritesInline(data []byte) (consumed int, handled, alive bool) {
-	if s == nil || s.w == nil || s.w.bw.Buffered() != 0 || s.r == nil || s.r.buffered() != 0 {
+	if s == nil || s.w == nil || s.w.buffered() != 0 || s.r == nil || s.r.buffered() != 0 {
 		return 0, false, true
 	}
 	if len(data) > 0 && data[0] == msgQuery {
@@ -362,7 +346,7 @@ func (s *session) tryFusedWrites(body []byte) (bool, error) {
 	}
 	s.r.pending += run.used
 	s.r.received += int64(run.used)
-	return true, s.replyWrites(&run, s.r.hasCompleteMessage() && s.w.bw.Available() >= 256)
+	return true, s.replyWrites(&run, s.r.hasCompleteMessage() && s.w.available() >= 256)
 }
 
 // tryShapedWrite answers the simple Query text if a plan of its shape writes
@@ -406,9 +390,9 @@ func (s *session) tryShapedWrite(text string) (bool, error) {
 			return true, pg
 		}
 	} else {
-		s.w.buf = appendFusedCommandCompleteDML(s.w.buf[:0], stmt.runtime.Kind(), f.dmlAffected[0])
-		s.w.write(s.w.buf)
-		s.w.buf = s.w.buf[:0]
+		start := len(s.w.out)
+		s.w.out = appendFusedCommandCompleteDML(s.w.out, stmt.runtime.Kind(), f.dmlAffected[0])
+		s.w.sent += int64(len(s.w.out) - start)
 	}
 	s.writeReadyForQuery()
 	return true, s.flush()

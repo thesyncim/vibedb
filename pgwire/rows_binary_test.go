@@ -576,18 +576,18 @@ func BenchmarkDataRowDirectWriterBuf(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		w.buf = w.buf[:0]
+		w.out = w.out[:0]
 		cursor := rc.Snapshot()
 		for cursor.Next() {
 			for c := range cols {
 				cells[c] = cursor.Cell(c)
 			}
 			var err error
-			w.buf, err = appendDataRow(w.buf, cells, cols, formats)
+			w.out, err = appendDataRow(w.out, cells, cols, formats)
 			if err != nil {
 				b.Fatal(err)
 			}
 		}
-		w.write(w.buf)
+		_ = w.flush()
 	}
 }

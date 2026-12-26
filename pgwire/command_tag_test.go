@@ -62,7 +62,7 @@ func TestCommandTagZeroAlloc(t *testing.T) {
 
 	t.Run("zero_allocs_per_call", func(t *testing.T) {
 		w := newWriter(io.Discard, 4096)
-		// Warm w.buf once.
+		// Warm w.out once.
 		w.commandCompleteSelect(123456)
 		_ = w.flush()
 

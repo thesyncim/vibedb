@@ -2019,7 +2019,7 @@ func TestBackendResultMessagesAreAdmittedBeforeEncoding(t *testing.T) {
 		if !errors.As(err, &pg) || pg.code != sqlstateProgramLimitExceeded {
 			t.Fatalf("oversized RowDescription = %v", err)
 		}
-		if len(w.buf) != 0 {
+		if len(w.out) != 0 {
 			t.Fatal("oversized RowDescription partially entered the writer")
 		}
 	})
@@ -2032,7 +2032,7 @@ func TestBackendResultMessagesAreAdmittedBeforeEncoding(t *testing.T) {
 		if !errors.As(err, &pg) || pg.code != sqlstateProgramLimitExceeded {
 			t.Fatalf("oversized fixed DataRow = %v", err)
 		}
-		if len(w.buf) != 0 {
+		if len(w.out) != 0 {
 			t.Fatal("oversized fixed DataRow partially entered the writer")
 		}
 	})
@@ -2044,8 +2044,8 @@ func TestErrorResponseFieldsAreBoundedAndRemainUTF8(t *testing.T) {
 	oversized := strings.Repeat("界", maxErrorFieldBytes)
 	w.errorResponse(newError(sqlstateInvalidParameterValue, oversized).
 		withHint(oversized))
-	if len(w.buf) > 2*maxErrorFieldBytes+128 {
-		t.Fatalf("bounded ErrorResponse retained %d bytes", len(w.buf))
+	if len(w.out) > 2*maxErrorFieldBytes+128 {
+		t.Fatalf("bounded ErrorResponse retained %d bytes", len(w.out))
 	}
 	if err := w.flush(); err != nil {
 		t.Fatal(err)

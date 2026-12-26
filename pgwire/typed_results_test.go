@@ -364,31 +364,40 @@ func TestPostgreSQLTypedResultsLargeAndBoundedPortals(t *testing.T) {
 
 func TestWriterFlushReleasesOversizedBuffer(t *testing.T) {
 	var sink bytes.Buffer
-	w := newWriter(&sink, 16<<10)
+	w := newWriter(&sink, 2*retainedBuffer)
 
-	// Small message stays within retainedBuffer and keeps its scratch buffer.
+	// Small message stays within retainedBuffer and keeps its output buffer.
 	w.begin(msgDataRow)
 	w.raw(bytes.Repeat([]byte("a"), 1024))
 	w.end()
 	if err := w.flush(); err != nil {
 		t.Fatalf("flush small: %v", err)
 	}
-	if cap(w.buf) == 0 || cap(w.buf) > retainedBuffer {
-		t.Fatalf("small message cap(w.buf) = %d, want in (0, %d]", cap(w.buf), retainedBuffer)
+	if cap(w.out) == 0 || cap(w.out) > retainedBuffer {
+		t.Fatalf("small message cap(w.out) = %d, want in (0, %d]", cap(w.out), retainedBuffer)
 	}
 
-	// Oversized message (> retainedBuffer) releases w.buf on flush.
+	// Oversized message (> retainedBuffer) releases w.out on flush.
 	w.begin(msgDataRow)
 	w.raw(bytes.Repeat([]byte("b"), retainedBuffer+4096))
 	w.end()
-	if cap(w.buf) <= retainedBuffer {
-		t.Fatalf("expected oversized w.buf cap > %d before flush, got %d", retainedBuffer, cap(w.buf))
+	if cap(w.out) <= retainedBuffer {
+		t.Fatalf("expected oversized w.out cap > %d before flush, got %d", retainedBuffer, cap(w.out))
 	}
 	if err := w.flush(); err != nil {
 		t.Fatalf("flush oversized: %v", err)
 	}
-	if w.buf != nil || cap(w.buf) != 0 {
-		t.Fatalf("after flush oversized cap(w.buf) = %d, want 0 (released)", cap(w.buf))
+	if w.out != nil || cap(w.out) != 0 {
+		t.Fatalf("after flush oversized cap(w.out) = %d, want 0 (released)", cap(w.out))
+	}
+
+	// Auto-flush in end() when len(out) >= flushAt also releases oversized buffers.
+	w = newWriter(&sink, 16<<10)
+	w.begin(msgDataRow)
+	w.raw(bytes.Repeat([]byte("c"), retainedBuffer+4096))
+	w.end()
+	if w.out != nil || cap(w.out) != 0 {
+		t.Fatalf("after auto-flush oversized cap(w.out) = %d, want 0 (released)", cap(w.out))
 	}
 
 	// Subsequent messages still work cleanly.

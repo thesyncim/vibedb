@@ -53,8 +53,8 @@ func (f *fusedBESFlusher) flush(buf []byte) error {
 		return f.s.queryCanceledError()
 	}
 	f.sent = true
-	f.s.w.write(buf)
-	return f.s.w.err
+	f.s.w.out = f.s.w.out[:0]
+	return f.s.w.writeRaw(buf)
 }
 
 func fusedTailMatches(tail []byte) bool {
@@ -95,25 +95,6 @@ func appendFusedCommandCompleteSelect(dst []byte, rows int64) []byte {
 		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
 		return dst
 	}
-}
-
-func (w *writer) writeDirect(conn interface{ Write([]byte) (int, error) }, buf []byte) error {
-	if w.err != nil {
-		return w.err
-	}
-	if w.beforeWrite != nil {
-		w.beforeWrite()
-	}
-	w.sent += int64(len(buf))
-	for len(buf) > 0 {
-		n, err := conn.Write(buf)
-		buf = buf[n:]
-		if err != nil {
-			w.err = err
-			return err
-		}
-	}
-	return nil
 }
 
 // tryFusedBindExecuteSyncRaw fuses a raw Bind body + buffered Execute(0) + Sync
@@ -438,10 +419,11 @@ func (s *session) execFusedDirect(
 	f.sent = false
 
 	w := s.w
+	base := len(w.out)
 	// Pre-place BindComplete right before the DataRows so the entire
 	// BindComplete + DataRows + CommandComplete + ReadyForQuery reply stays
-	// contiguous in w.buf for one direct write.
-	dst := append(w.buf[:0], fusedBindCompleteBytes[:]...)
+	// contiguous in w.out for one direct write.
+	dst := append(w.out, fusedBindCompleteBytes[:]...)
 	written, rows, handled, werr := dw.WriteDirectPGv3Int64(
 		s.operationContext(),
 		dst,
@@ -455,14 +437,14 @@ func (s *session) execFusedDirect(
 	f.s = nil
 	f.sent = false
 
-	w.buf = written
+	w.out = written
 	if !handled {
-		w.buf = w.buf[:0]
+		w.out = w.out[:base]
 		s.endCancelable()
 		return false, nil
 	}
 	if werr != nil && !sentAny {
-		w.buf = w.buf[:0]
+		w.out = w.out[:base]
 		_ = s.takeCancel()
 		s.endCancelable()
 		return false, nil
@@ -480,7 +462,7 @@ func (s *session) execFusedDirect(
 	_ = s.takeCancel()
 
 	if werr != nil {
-		w.buf = w.buf[:0]
+		w.out = w.out[:0]
 		s.endCancelable()
 		return true, asPGErrorIn(werr, stmt.sql)
 	}
@@ -488,28 +470,27 @@ func (s *session) execFusedDirect(
 		stats.recordForPreparedShard(stmt, s.database, s.user, uint64(s.pid), time.Since(execStart), rows)
 	}
 
-	// Fast single-packet reply: keep BindComplete + DataRows + CommandComplete
-	// + ReadyForQuery contiguous in w.buf and bypass bufio.Writer copies.
-	pipelineWait := s.r.hasCompleteMessage() && w.bw.Available() >= 256 && !s.failed
-	if !pipelineWait && w.bw.Buffered() == 0 && !s.notifyPending.Load() && s.conn != nil {
-		s.endCancelable()
-		status := s.transactionStatus()
-		out := appendFusedCommandCompleteSelect(w.buf, rows)
-		out = append(out, msgReadyForQuery, 0, 0, 0, 5, status)
-		w.buf = out
-		derr := w.writeDirect(s.conn, out)
-		if cap(w.buf) > retainedBuffer {
-			w.buf = nil
-		} else {
-			w.buf = w.buf[:0]
-		}
-		return true, derr
+	flushBase := base
+	if sentAny {
+		flushBase = 0
+	}
+	if len(w.out) > flushBase {
+		w.sent += int64(len(w.out) - flushBase)
 	}
 
-	if len(w.buf) != 0 {
-		w.write(w.buf)
-		w.buf = w.buf[:0]
+	// Fast single-packet reply: keep BindComplete + DataRows + CommandComplete
+	// + ReadyForQuery contiguous in w.out and flush in one write.
+	pipelineWait := s.r.hasCompleteMessage() && w.available() >= 256 && !s.failed
+	if !pipelineWait && !s.notifyPending.Load() {
+		s.endCancelable()
+		status := s.transactionStatus()
+		start := len(w.out)
+		w.out = appendFusedCommandCompleteSelect(w.out, rows)
+		w.out = append(w.out, msgReadyForQuery, 0, 0, 0, 5, status)
+		w.sent += int64(len(w.out) - start)
+		return true, w.flush()
 	}
+
 	w.commandCompleteSelect(int(rows))
 	s.writeReadyForQuery()
 	if pipelineWait {

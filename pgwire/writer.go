@@ -1,7 +1,6 @@
 package pgwire
 
 import (
-	"bufio"
 	"encoding/binary"
 	"io"
 	"strconv"
@@ -9,17 +8,24 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
+const (
+	// defaultWriteBufSize is the initial output buffer capacity per connection.
+	defaultWriteBufSize = 8 << 10
+	// writeFlushThreshold is the mid-query auto-flush watermark. Raising it to
+	// 64 KiB lets typical multi-row responses (e.g. 50-row keyset pages and
+	// 960-row time-bucket results) flush in a single Write syscall.
+	writeFlushThreshold = 64 << 10
+)
+
 // The backend message writer.
 //
-// Messages are built into one retained scratch buffer and copied into a
-// bufio.Writer when they are complete, rather than written field by field. The
-// reason is the length prefix: a message's int32 length is the second thing on
-// the wire and the last thing known, so a streaming writer would have to either
-// buffer anyway or seek, and seeking is not available on a socket. Building
-// into a buffer whose capacity survives between messages makes a DataRow free
-// of allocation once a connection has warmed up, which matters because a
-// DataRow is written once per row and everything else is written once per
-// query.
+// Messages are framed directly inside one unified output buffer (`out`) rather
+// than built into a scratch slice and copied into a separate bufio.Writer.
+// `begin` reserves the 5-byte header at `msgStart`, field helpers append
+// straight into `out`, and `end` patches the int32 length prefix in place,
+// flushing mid-query only once `len(out) >= flushAt` at a clean message
+// boundary. Oversized buffers (> retainedBuffer) are released after flush so
+// idle connections do not retain megabytes after a large result.
 //
 // The first write error is latched and every later call becomes a no-op. A
 // backend message stream has no recovery: if a DataRow could not be written
@@ -30,9 +36,10 @@ import (
 
 // A writer serializes backend messages onto one connection.
 type writer struct {
-	bw          *bufio.Writer
-	buf         []byte
-	commandBuf  [64]byte
+	dst         io.Writer
+	out         []byte
+	msgStart    int
+	flushAt     int
 	err         error
 	beforeWrite func()
 	// fatalSent is set once a FATAL ErrorResponse is written: the client knows
@@ -43,73 +50,187 @@ type writer struct {
 	sent int64
 }
 
-func newWriter(w io.Writer, bufSize int) *writer {
-	return &writer{bw: bufio.NewWriterSize(w, bufSize)}
+func newWriter(dst io.Writer, bufSize int) *writer {
+	if bufSize <= 0 {
+		bufSize = defaultWriteBufSize
+	}
+	initCap := min(bufSize, defaultWriteBufSize)
+	return &writer{
+		dst:     dst,
+		out:     make([]byte, 0, initCap),
+		flushAt: bufSize,
+	}
 }
 
-// begin starts a message with the given tag, reserving the four bytes its
-// length will be patched into.
+func (w *writer) allocOut() {
+	w.out = make([]byte, 0, min(w.flushAt, defaultWriteBufSize))
+}
+
+func (w *writer) buffered() int {
+	return len(w.out)
+}
+
+func (w *writer) available() int {
+	if rem := w.flushAt - len(w.out); rem > 0 {
+		return rem
+	}
+	return 0
+}
+
+func (w *writer) reset(dst io.Writer) {
+	w.dst = dst
+	w.out = w.out[:0]
+	w.msgStart = 0
+}
+
+func (w *writer) writeAll(b []byte) error {
+	if w.beforeWrite != nil {
+		w.beforeWrite()
+	}
+	for len(b) > 0 {
+		n, err := w.dst.Write(b)
+		b = b[n:]
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeRaw writes already-framed bytes straight to dst, flushing any buffered
+// output first so wire ordering is preserved without copying large frames into
+// out.
+func (w *writer) writeRaw(b []byte) error {
+	if w.err != nil {
+		return w.err
+	}
+	if len(w.out) > 0 {
+		if err := w.flush(); err != nil {
+			return err
+		}
+	}
+	if len(b) == 0 {
+		return nil
+	}
+	w.sent += int64(len(b))
+	w.err = w.writeAll(b)
+	return w.err
+}
+
+// begin starts a message with the given tag directly inside out, reserving the
+// four bytes its length will be patched into.
 func (w *writer) begin(tag byte) {
-	w.buf = append(w.buf[:0], tag, 0, 0, 0, 0)
+	if w.err != nil {
+		return
+	}
+	if w.out == nil {
+		w.allocOut()
+	}
+	w.msgStart = len(w.out)
+	w.out = append(w.out, tag, 0, 0, 0, 0)
 }
 
-// end patches the length and hands the message to the buffered writer.
+// end patches the message length in place and flushes mid-query only once the
+// unified buffer reaches flushAt at a clean message boundary.
 //
 // The length covers itself but not the tag, which is the protocol's own
 // convention and the single most commonly mis-transcribed detail in it.
 func (w *writer) end() {
-	binary.BigEndian.PutUint32(w.buf[1:5], uint32(len(w.buf)-1))
-	w.write(w.buf)
-}
-
-func (w *writer) write(b []byte) {
 	if w.err != nil {
 		return
 	}
-	// A buffered write that fits cannot touch the socket, so avoid refreshing
-	// its deadline (and the SetWriteDeadline syscall) on the per-row hot path.
-	// bufio.Writer reaches its underlying writer exactly when this write does
-	// not fit in the currently available space.
-	if w.beforeWrite != nil && len(b) > w.bw.Available() {
-		w.beforeWrite()
+	n := len(w.out) - w.msgStart
+	binary.BigEndian.PutUint32(w.out[w.msgStart+1:w.msgStart+5], uint32(n-1))
+	w.sent += int64(n)
+	if len(w.out) >= w.flushAt {
+		_ = w.flush()
 	}
-	w.sent += int64(len(b))
-	_, w.err = w.bw.Write(b)
 }
 
-func (w *writer) byte(b byte) { w.buf = append(w.buf, b) }
+func (w *writer) maybeFlush() {
+	if w.err == nil && len(w.out) >= w.flushAt {
+		_ = w.flush()
+	}
+}
+
+func (w *writer) write(b []byte) {
+	if w.err != nil || len(b) == 0 {
+		return
+	}
+	if len(w.out) > 0 && len(w.out)+len(b) > w.flushAt {
+		if err := w.flush(); err != nil {
+			return
+		}
+	}
+	w.sent += int64(len(b))
+	if len(w.out) == 0 && len(b) > w.flushAt {
+		w.err = w.writeAll(b)
+		return
+	}
+	if w.out == nil {
+		w.allocOut()
+	}
+	w.out = append(w.out, b...)
+}
+
+func (w *writer) byte(b byte) {
+	if w.err != nil {
+		return
+	}
+	w.out = append(w.out, b)
+}
 
 func (w *writer) int16(v int) {
-	w.buf = binary.BigEndian.AppendUint16(w.buf, uint16(int16(v)))
+	if w.err != nil {
+		return
+	}
+	w.out = binary.BigEndian.AppendUint16(w.out, uint16(int16(v)))
 }
 
 func (w *writer) int32(v int32) {
-	w.buf = binary.BigEndian.AppendUint32(w.buf, uint32(v))
+	if w.err != nil {
+		return
+	}
+	w.out = binary.BigEndian.AppendUint32(w.out, uint32(v))
 }
 
 // str appends a NUL-terminated string.
 func (w *writer) str(s string) {
-	w.buf = append(w.buf, s...)
-	w.buf = append(w.buf, 0)
+	if w.err != nil {
+		return
+	}
+	w.out = append(w.out, s...)
+	w.out = append(w.out, 0)
 }
 
-func (w *writer) raw(b []byte)       { w.buf = append(w.buf, b...) }
-func (w *writer) rawString(s string) { w.buf = append(w.buf, s...) }
+func (w *writer) raw(b []byte) {
+	if w.err != nil {
+		return
+	}
+	w.out = append(w.out, b...)
+}
 
-// flush pushes buffered messages onto the connection and reports the first
-// error seen since the last flush. Oversized scratch buffers are released once
-// flushed so an idle connection does not retain a multi-megabyte write buffer
-// after a large DataRow or staged batch.
+func (w *writer) rawString(s string) {
+	if w.err != nil {
+		return
+	}
+	w.out = append(w.out, s...)
+}
+
+// flush pushes buffered messages onto the connection in a single Write loop and
+// reports the first error seen since the last flush. Oversized buffers are
+// released once flushed so an idle connection does not retain a multi-megabyte
+// write buffer after a large DataRow or staged batch.
 func (w *writer) flush() error {
-	if w.err == nil {
-		if w.beforeWrite != nil {
-			w.beforeWrite()
-		}
-		w.err = w.bw.Flush()
+	if w.err == nil && len(w.out) > 0 {
+		w.err = w.writeAll(w.out)
 	}
-	if cap(w.buf) > retainedBuffer {
-		w.buf = nil
+	if cap(w.out) > retainedBuffer {
+		w.out = nil
+	} else {
+		w.out = w.out[:0]
 	}
+	w.msgStart = 0
 	return w.err
 }
 
@@ -183,8 +304,9 @@ func (w *writer) readyForQuery(status byte) {
 	case statusFailedT:
 		w.write(frameReadyFailed[:])
 	default:
-		w.commandBuf = [64]byte{msgReadyForQuery, 0, 0, 0, 5, status}
-		w.write(w.commandBuf[:6])
+		w.begin(msgReadyForQuery)
+		w.byte(status)
+		w.end()
 	}
 }
 
@@ -195,19 +317,12 @@ func (w *writer) commandComplete(tag string) {
 }
 
 func (w *writer) commandCompleteCount(prefix string, count int64) {
-	if len(prefix)+27 <= len(w.commandBuf) {
-		buf := append(w.commandBuf[:0], msgCommandComplete, 0, 0, 0, 0)
-		buf = append(buf, prefix...)
-		buf = strconv.AppendInt(buf, count, 10)
-		buf = append(buf, 0)
-		binary.BigEndian.PutUint32(buf[1:5], uint32(len(buf)-1))
-		w.write(buf)
-		return
-	}
 	w.begin(msgCommandComplete)
-	w.buf = append(w.buf, prefix...)
-	w.buf = strconv.AppendInt(w.buf, count, 10)
-	w.buf = append(w.buf, 0)
+	if w.err == nil {
+		w.out = append(w.out, prefix...)
+		w.out = strconv.AppendInt(w.out, count, 10)
+		w.out = append(w.out, 0)
+	}
 	w.end()
 }
 
@@ -221,8 +336,10 @@ func (w *writer) commandCompleteCopy(rows int64) {
 
 func (w *writer) commandCompleteRuntime(kind sqlast.Kind, rows int64, src string) {
 	w.begin(msgCommandComplete)
-	w.buf = appendRuntimeCommandTag(w.buf, kind, rows, src)
-	w.buf = append(w.buf, 0)
+	if w.err == nil {
+		w.out = appendRuntimeCommandTag(w.out, kind, rows, src)
+		w.out = append(w.out, 0)
+	}
 	w.end()
 }
 

@@ -26,6 +26,7 @@ func TestCancelDuringDelayedReplyKeepsTheOutcome(t *testing.T) {
 	server.mu.Unlock()
 	reply := &blockedReply{waiting: make(chan struct{}), release: make(chan struct{})}
 	session.replyWaiter = reply
+	session.configureBeforeWrite(session.conn)
 
 	c.send(msgQuery, append([]byte(`CREATE TABLE committed (id INTEGER PRIMARY KEY)`), 0))
 	c.drainWrites()

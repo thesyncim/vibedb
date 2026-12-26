@@ -12,7 +12,7 @@ import (
 const (
 	// copyExportFrameBytes coalesces many rows into large PostgreSQL CopyData
 	// ('d') wire frames, slashing write(2) syscalls and triggering bufio.Writer's
-	// zero-copy direct-write bypass without ever touching s.w.buf's retained cap.
+	// zero-copy direct-write bypass without ever touching s.w.out's retained cap.
 	copyExportFrameBytes = 60 << 10
 	copyExportBufCap     = copyExportFrameBytes + (16 << 10)
 	copyExportMaxPoolCap = 1 << 20
