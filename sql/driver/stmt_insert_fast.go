@@ -33,20 +33,27 @@ const (
 )
 
 type simpleInsertDirectPlan struct {
-	table      string
-	nCols      int
-	cols       [simpleInsertMaxCols]string
-	colKinds   [simpleInsertMaxCols]simpleInsertLiteralKind
-	textLimits [simpleInsertMaxCols]int // the n of a VARCHAR(n) column
-	floats     [simpleInsertMaxCols]bool
-	intBits    [simpleInsertMaxCols]int // width of an integer column
-	meta       *tableMeta
-	epoch      *catalogLayoutEpoch
-	hasGen     bool
-	genColName string
-	genColPath string
-	genSrcIdx  int
-	genCfg     pgfts.Config
+	table        string
+	nCols        int
+	cols         [simpleInsertMaxCols]string
+	colKinds     [simpleInsertMaxCols]simpleInsertLiteralKind
+	textLimits   [simpleInsertMaxCols]int // the n of a VARCHAR(n) column
+	floats       [simpleInsertMaxCols]bool
+	intBits      [simpleInsertMaxCols]int // width of an integer column
+	intCols      [simpleInsertMaxCols]bool
+	meta         *tableMeta
+	epoch        *catalogLayoutEpoch
+	hasGen       bool
+	genColName   string
+	genColPath   string
+	genSrcIdx    int
+	genCfg       pgfts.Config
+	vrtSchema    *durable.TypedTupleSchema
+	vrtColCount  int
+	vrtColIdx    [simpleInsertMaxCols]int
+	vrtColKinds  [simpleInsertMaxCols]durable.TypedColumnKind
+	vrtPKSpecIdx int // -1 if primary key is not a single named column in spec
+	vrtGenColIdx int // -1 if no generated column
 }
 
 type simpleInsertTemplate struct {
@@ -265,6 +272,8 @@ func compileSimpleInsertDirectPlan(spec *simpleInsertSpec, meta *tableMeta, epoc
 	plan.meta = meta
 	plan.epoch = epoch
 	plan.genSrcIdx = -1
+	plan.vrtPKSpecIdx = -1
+	plan.vrtGenColIdx = -1
 
 	var genSrcCol string
 	for fi := range fields {
@@ -313,6 +322,7 @@ func compileSimpleInsertDirectPlan(spec *simpleInsertSpec, meta *tableMeta, epoc
 				return simpleInsertDirectPlan{}, false
 			}
 			plan.floats[matched] = kind == typedFloat8
+			plan.intCols[matched] = fastIntBits(f.SQLType) != 0
 			if plan.intBits[matched] = fastIntBits(f.SQLType); plan.intBits[matched] == 0 {
 				plan.intBits[matched] = 64
 			}
@@ -567,18 +577,8 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 	} else {
 		c.simpleInserts.hits++
 	}
-	for si := range spec.nCols {
-		lit := &spec.values[si]
-		if lit.kind == simpleInsertLitText {
-			for k := 0; k < len(lit.text); k++ {
-				b := lit.text[k]
-				if b < 0x20 || b == '"' || b == '\\' || b >= 0x80 {
-					return nil, false, false, nil
-				}
-			}
-		} else if lit.kind != simpleInsertLitInt {
-			return nil, false, false, nil
-		}
+	if !plan.accepts(spec) {
+		return nil, false, false, nil
 	}
 	if plan.hasGen && spec.values[plan.genSrcIdx].kind != simpleInsertLitText {
 		return nil, false, false, nil
@@ -591,11 +591,8 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 		pgfts.ToTSVectorBytesInto(tsv, plan.genCfg, byteview.Bytes(spec.values[plan.genSrcIdx].text))
 		tsvFmt = pgfts.FormatTSVectorAppend(c.simpleInserts.tsvFmtBuf[:0], tsv)
 		c.simpleInserts.tsvFmtBuf = tsvFmt
-		for k := 0; k < len(tsvFmt); k++ {
-			b := tsvFmt[k]
-			if b < 0x20 || b == '"' || b == '\\' || b >= 0x80 {
-				return nil, false, false, nil
-			}
+		if !plainInsertText(tsvFmt) {
+			return nil, false, false, nil
 		}
 	}
 
@@ -935,16 +932,32 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 	// When PGv3 Parse left parameter OIDs unspecified (0), text decimal values
 	// for integer columns arrive as IsText=true. Coerce them in-place against the
 	// table schema so both typed and untyped prepared INSERTs hit the fast path.
+	epoch := db.layoutEpoch.Load()
+	cachedPlan := &c.simpleInserts.directPlan
+	colsMatchPlan := cachedPlan.meta == meta && cachedPlan.epoch == epoch &&
+		cachedPlan.nCols == spec.nCols && cachedPlan.table == spec.table
+	if colsMatchPlan {
+		for ci := range spec.nCols {
+			if cachedPlan.cols[ci] != spec.cols[ci] {
+				colsMatchPlan = false
+				break
+			}
+		}
+	}
 	for i := range spec.nCols {
 		param := sc.params[i]
 		if param < 0 || !rows[0].Args[param].IsText {
 			continue
 		}
 		isIntCol := false
-		for fi := range meta.Schema.Fields {
-			if f := &meta.Schema.Fields[fi]; len(f.Path) > 1 && f.Path[1:] == spec.cols[i] {
-				isIntCol = fastIntBits(f.SQLType) != 0
-				break
+		if colsMatchPlan {
+			isIntCol = cachedPlan.intCols[i]
+		} else {
+			for fi := range meta.Schema.Fields {
+				if f := &meta.Schema.Fields[fi]; len(f.Path) > 1 && f.Path[1:] == spec.cols[i] {
+					isIntCol = fastIntBits(f.SQLType) != 0
+					break
+				}
 			}
 		}
 		if !isIntCol {
@@ -964,7 +977,6 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 		}
 	}
 	sc.bind(&rows[0])
-	epoch := db.layoutEpoch.Load()
 	plan, ok := c.simpleInserts.matchDirectPlan(spec, meta, epoch)
 	if !ok {
 		compiled, cok := compileSimpleInsertDirectPlan(spec, meta, epoch)
@@ -1062,7 +1074,11 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 				db.mu.RUnlock()
 				return false
 			}
-			keyArena = append(keyArena[:keyStart], keyOut...)
+			if cap(keyArena)-keyStart >= len(keyOut) && len(keyOut) > 0 && &keyOut[0] == &keyArena[keyStart:cap(keyArena)][0] {
+				keyArena = keyArena[:keyStart+len(keyOut)]
+			} else {
+				keyArena = append(keyArena[:keyStart], keyOut...)
+			}
 		}
 		docLen := len(docArena) - docStart
 		keyLen := len(keyArena) - keyStart

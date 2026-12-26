@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/bits"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
@@ -263,6 +264,37 @@ type uniquePostimageRep struct {
 	oldCount int
 }
 
+type uniquePostimageScratch struct {
+	workspace   durable.IndexWorkspace
+	masks       []store.Mask
+	raw         []byte
+	values      [store.MaxIndexColumns]vibejson.Index
+	entries     [store.MaxIndexColumns]vibejson.IndexEntry
+	finalIdx    bytemap.Table[uint32]
+	affectedSet bytemap.Set
+	byTuple     bytemap.Table[int]
+	reps        []uniquePostimageRep
+}
+
+var uniquePostimageScratchPool = sync.Pool{
+	New: func() any { return &uniquePostimageScratch{} },
+}
+
+func (s *uniquePostimageScratch) release() {
+	clear(s.reps)
+	s.reps = s.reps[:0]
+	clear(s.values[:])
+	clear(s.entries[:])
+	s.finalIdx.Reset()
+	s.affectedSet.Reset()
+	s.byTuple.Reset()
+	if cap(s.raw) > maxPooledUniqueBytes || cap(s.masks)*16 > maxPooledUniqueBytes || cap(s.reps)*32 > maxPooledUniqueBytes {
+		s.workspace.Release()
+		return
+	}
+	uniquePostimageScratchPool.Put(s)
+}
+
 // validateUniquePostimages proves that replacing every affected key with the
 // supplied final documents leaves each logical unique index injective. It
 // checks statement-local siblings first, then probes the immutable pre-write
@@ -306,11 +338,18 @@ func validateUniquePostimages(
 		ctx = context.Background()
 	}
 
-	var workspace durable.IndexWorkspace
-	defer workspace.Release()
+	var sc *uniquePostimageScratch
+	var workspace *durable.IndexWorkspace
 	var masks []store.Mask
 	var raw []byte
 	var err error
+	if snapshot != nil {
+		sc = uniquePostimageScratchPool.Get().(*uniquePostimageScratch)
+		defer sc.release()
+		workspace = &sc.workspace
+		masks = sc.masks[:0]
+		raw = sc.raw[:0]
+	}
 
 	// Fast path for single-row INSERT/UPDATE (the dominant OLTP path):
 	// avoid finalByKey, affected, owners, representatives, and oldCounts maps
@@ -335,6 +374,7 @@ func validateUniquePostimages(
 			}
 			if !oldLoaded {
 				raw, oldFound, err = snapshot.AppendDocument(raw[:0], byteview.Bytes(key))
+				sc.raw = raw
 				if err != nil {
 					return err
 				}
@@ -350,10 +390,8 @@ func validateUniquePostimages(
 					oldCount = 1
 				}
 			}
-			var values [store.MaxIndexColumns]vibejson.Index
-			var entries [store.MaxIndexColumns]vibejson.IndexEntry
 			probe, probePresent, probeErr := uniqueProbeValues(
-				document, index, &values, &entries,
+				document, index, &sc.values, &sc.entries,
 			)
 			if probeErr != nil {
 				return probeErr
@@ -362,8 +400,9 @@ func validateUniquePostimages(
 				continue
 			}
 			masks, err = snapshot.AppendIndexMasksInto(
-				masks[:0], &workspace, index.name, probe...,
+				masks[:0], workspace, index.name, probe...,
 			)
+			sc.masks = masks
 			if err != nil {
 				return fmt.Errorf(
 					"vibedb: probe unique index %q: %w", index.name, err,
@@ -381,15 +420,30 @@ func validateUniquePostimages(
 	}
 
 	if len(postimages) <= 16 && len(affectedKeys) <= 16 {
-		return validateUniquePostimagesSmall(ctx, compiled, snapshot, postimages, affectedKeys, raw, &masks, &workspace)
+		err = validateUniquePostimagesSmall(ctx, compiled, snapshot, postimages, affectedKeys, raw, &masks, workspace, sc)
+		if sc != nil {
+			sc.masks = masks
+		}
+		return err
 	}
 
-	var finalIdx bytemap.Table[uint32]
+	if sc == nil {
+		sc = uniquePostimageScratchPool.Get().(*uniquePostimageScratch)
+		defer sc.release()
+		workspace = &sc.workspace
+		masks = sc.masks[:0]
+		raw = sc.raw[:0]
+	}
+	defer func() {
+		sc.masks = masks
+		sc.raw = raw
+	}()
+	finalIdx := &sc.finalIdx
 	finalIdx.Reserve(len(postimages))
 	for i := range postimages {
 		finalIdx.PutString(postimages[i].key, uint32(i))
 	}
-	var affectedSet bytemap.Set
+	affectedSet := &sc.affectedSet
 	if len(affectedKeys) > 0 {
 		affectedSet.Reserve(len(affectedKeys))
 		for _, key := range affectedKeys {
@@ -398,14 +452,8 @@ func validateUniquePostimages(
 	}
 
 	var tupleBuf [128]byte
-	var byTuple bytemap.Table[int]
-	var repsBuf [32]uniquePostimageRep
-	var reps []uniquePostimageRep
-	if finalIdx.Len() <= len(repsBuf) {
-		reps = repsBuf[:0]
-	} else {
-		reps = make([]uniquePostimageRep, 0, finalIdx.Len())
-	}
+	byTuple := &sc.byTuple
+	reps := sc.reps[:0]
 	for _, index := range compiled {
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
@@ -436,6 +484,7 @@ func validateUniquePostimages(
 			reps = append(reps, uniquePostimageRep{key: doc.key, document: doc.document})
 			return true
 		})
+		sc.reps = reps
 		if iterErr != nil {
 			return iterErr
 		}
@@ -479,15 +528,13 @@ func validateUniquePostimages(
 			return iterErr
 		}
 
-		var values [store.MaxIndexColumns]vibejson.Index
-		var entries [store.MaxIndexColumns]vibejson.IndexEntry
 		for i := range reps {
 			if err := contextCheckpoint(ctx); err != nil {
 				return err
 			}
 			representative := &reps[i]
 			probe, present, probeErr := uniqueProbeValues(
-				representative.document, index, &values, &entries,
+				representative.document, index, &sc.values, &sc.entries,
 			)
 			if probeErr != nil {
 				return probeErr
@@ -496,7 +543,7 @@ func validateUniquePostimages(
 				continue
 			}
 			masks, err = snapshot.AppendIndexMasksInto(
-				masks[:0], &workspace, index.name, probe...,
+				masks[:0], workspace, index.name, probe...,
 			)
 			if err != nil {
 				return fmt.Errorf(
@@ -529,6 +576,7 @@ func validateUniquePostimagesSmall(
 	raw []byte,
 	masks *[]store.Mask,
 	workspace *durable.IndexWorkspace,
+	sc *uniquePostimageScratch,
 ) error {
 	var tupleBuf [128]byte
 	var finalBuf [16]seedDocument
@@ -671,7 +719,7 @@ func validateUniquePostimagesSmall(
 				}
 			}
 		}
-		if err := probeUniquePostimageReps(ctx, snapshot, index, repBuf[:repCount], masks, workspace); err != nil {
+		if err := probeUniquePostimageReps(ctx, snapshot, index, repBuf[:repCount], masks, workspace, &sc.values, &sc.entries); err != nil {
 			return err
 		}
 	}
@@ -685,16 +733,16 @@ func probeUniquePostimageReps(
 	reps []uniquePostimageRep,
 	masks *[]store.Mask,
 	workspace *durable.IndexWorkspace,
+	values *[store.MaxIndexColumns]vibejson.Index,
+	entries *[store.MaxIndexColumns]vibejson.IndexEntry,
 ) error {
-	var values [store.MaxIndexColumns]vibejson.Index
-	var entries [store.MaxIndexColumns]vibejson.IndexEntry
 	for i := range reps {
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
 		}
 		representative := &reps[i]
 		probe, present, probeErr := uniqueProbeValues(
-			representative.document, index, &values, &entries,
+			representative.document, index, values, entries,
 		)
 		if probeErr != nil {
 			return probeErr
@@ -822,6 +870,60 @@ func transactionUniqueImageInto(
 		return dstDocs, dstKeys
 	}
 	const deletedSentinel = ^uint32(0)
+	if wCount+len(staged) <= 16 {
+		var docIdxBuf [16]uint32
+		for wi := range wCount {
+			key, mutation := state.writes.at(wi)
+			val := deletedSentinel
+			if !mutation.remove {
+				val = uint32(len(dstDocs))
+				dstDocs = append(dstDocs, seedDocument{key: key, document: mutation.document()})
+			}
+			docIdxBuf[len(dstKeys)] = val
+			dstKeys = append(dstKeys, key)
+		}
+		for i := range staged {
+			mutation := &staged[i]
+			pos := -1
+			for j := range dstKeys {
+				if dstKeys[j] == mutation.key {
+					pos = j
+					break
+				}
+			}
+			if pos < 0 {
+				val := deletedSentinel
+				if !mutation.remove {
+					val = uint32(len(dstDocs))
+					dstDocs = append(dstDocs, seedDocument{key: mutation.key, document: mutation.document})
+				}
+				docIdxBuf[len(dstKeys)] = val
+				dstKeys = append(dstKeys, mutation.key)
+				continue
+			}
+			prev := docIdxBuf[pos]
+			if mutation.remove {
+				if prev != deletedSentinel {
+					dstDocs[prev].document = nil
+				}
+				docIdxBuf[pos] = deletedSentinel
+				continue
+			}
+			if prev != deletedSentinel {
+				dstDocs[prev].document = mutation.document
+			} else {
+				docIdxBuf[pos] = uint32(len(dstDocs))
+				dstDocs = append(dstDocs, seedDocument{key: mutation.key, document: mutation.document})
+			}
+		}
+		out := dstDocs[:0]
+		for i := range dstDocs {
+			if dstDocs[i].document != nil {
+				out = append(out, dstDocs[i])
+			}
+		}
+		return out, dstKeys
+	}
 	var seen bytemap.Table[uint32]
 	seen.Reserve(wCount + len(staged))
 	for wi := range wCount {
@@ -923,7 +1025,12 @@ func validateTransactionUniqueStatement(
 	if !hasStagedOnly {
 		return validateUniquePostimages(ctx, state.uniqueIndexes, snap, postimages, affected)
 	}
+	var backedBuf, stagedBuf [8]indexMeta
 	var backed, stagedOnly []indexMeta
+	if len(state.uniqueIndexes) <= len(backedBuf) {
+		backed = backedBuf[:0]
+		stagedOnly = stagedBuf[:0]
+	}
 	for _, idx := range state.uniqueIndexes {
 		found := false
 		for _, info := range snapInfos {

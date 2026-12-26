@@ -120,9 +120,19 @@ func (r *rows) Next(dest []sqldriver.Value) error {
 	if r.stmt != nil {
 		tsCols = r.stmt.timestampCols
 	}
+	// Hoist per-statement checks outside the cell loop.
+	var proc *Procedure
+	var schema []query.OutputColumn
+	if r.stmt != nil {
+		proc = r.stmt.outputProcedure()
+		if proc != nil {
+			schema = r.columnSchema()
+		}
+	}
+	hasTS := len(tsCols) > 0
 	for i := range dest {
 		cell := r.cursor.Cell(i)
-		if i < len(tsCols) && tsCols[i] != sqlast.TimestampTypeNone && cell.Kind() == query.TypeString {
+		if hasTS && i < len(tsCols) && tsCols[i] != sqlast.TimestampTypeNone && cell.Kind() == query.TypeString {
 			if raw, ok := cell.TextBytes(); ok {
 				if parsed, ok := parseDriverTimestampBytesForKind(raw, tsCols[i]); ok {
 					dest[i] = parsed
@@ -130,7 +140,7 @@ func (r *rows) Next(dest []sqldriver.Value) error {
 				}
 			}
 		}
-		if cell.Kind() == query.TypeNumber && r.stmt.outputProcedure() != nil && r.columnSchema()[i].Representation == query.OutputSQLFloat8 {
+		if proc != nil && cell.Kind() == query.TypeNumber && i < len(schema) && schema[i].Representation == query.OutputSQLFloat8 {
 			if n, ok := cell.Float64(); ok {
 				dest[i] = n
 				continue
@@ -160,7 +170,7 @@ func (r *rows) value(cell query.Cell) sqldriver.Value {
 			r.scratch = cell.AppendJSON(r.scratch)
 			raw = r.scratch[start:]
 		}
-		if bytes.IndexAny(raw, "eE") < 0 {
+		if !hasASCIIExponent(raw) {
 			return raw
 		}
 		start := len(r.scratch)
@@ -178,6 +188,18 @@ func (r *rows) value(cell query.Cell) sqldriver.Value {
 		}
 		return []byte{}
 	}
+}
+
+func hasASCIIExponent(raw []byte) bool {
+	if len(raw) <= 32 {
+		for _, c := range raw {
+			if c == 'e' || c == 'E' {
+				return true
+			}
+		}
+		return false
+	}
+	return bytes.IndexByte(raw, 'e') >= 0 || bytes.IndexByte(raw, 'E') >= 0
 }
 
 func (r *rows) columnSchema() []query.OutputColumn {

@@ -33,6 +33,7 @@ type vrs1TopKCache struct {
 	nullWords []uint64
 	dict      [][]byte
 	dictCodes []uint32
+	dictSlots []uint32
 	winners   []uint32
 }
 
@@ -89,12 +90,13 @@ func (tc *vrs1TopKCache) ensure(vc *stmtVRS1Cache, idx *durable.TableVRS1Index, 
 		if len(cb.tSpans) < nRows {
 			return false
 		}
-		dict, codes, ok := vrs1BuildTextDict(tc.dict, tc.dictCodes, cb.tSpans[:nRows], nullWords)
+		dict, codes, slots, ok := vrs1BuildTextDictInto(tc.dict, tc.dictCodes, tc.dictSlots, cb.tSpans[:nRows], nullWords)
 		if !ok {
 			return false
 		}
 		tc.dict = dict
 		tc.dictCodes = codes
+		tc.dictSlots = slots
 		col.Kind = colview.ColDictText
 		col.Dict = dict
 		col.DictCodes = codes
@@ -163,6 +165,11 @@ func vrs1PackNullBytesInto(dst []uint64, src []byte, nRows int) []uint64 {
 // a pointer-free open-addressed hash table (zero string/map allocations).
 // Returns ok=false if distinct entries exceed vrs1TopKMaxDictEntries.
 func vrs1BuildTextDict(dict [][]byte, codes []uint32, spans [][]byte, nulls []uint64) ([][]byte, []uint32, bool) {
+	d, c, _, ok := vrs1BuildTextDictInto(dict, codes, nil, spans, nulls)
+	return d, c, ok
+}
+
+func vrs1BuildTextDictInto(dict [][]byte, codes []uint32, slots []uint32, spans [][]byte, nulls []uint64) ([][]byte, []uint32, []uint32, bool) {
 	n := len(spans)
 	if cap(codes) < n {
 		codes = make([]uint32, n)
@@ -171,10 +178,23 @@ func vrs1BuildTextDict(dict [][]byte, codes []uint32, spans [][]byte, nulls []ui
 	}
 	dict = dict[:0]
 
-	tableSize := 128
+	const initialTable = 128
 	const maxTable = vrs1TopKMaxDictEntries * 2
-	// Grow table lazily up to maxTable without exceeding dict cap.
-	slots := make([]uint32, tableSize) // 1-based index into dict; 0 = empty
+	tableSize := initialTable
+	if cap(slots) >= initialTable {
+		// Keep previous power-of-two capacity when already grown to avoid rehashing.
+		prev := cap(slots)
+		if prev > maxTable {
+			prev = maxTable
+		}
+		for tableSize*2 <= prev {
+			tableSize *= 2
+		}
+		slots = slots[:tableSize]
+		clear(slots)
+	} else {
+		slots = make([]uint32, tableSize) // 1-based index into dict; 0 = empty
+	}
 	mask := uint64(tableSize - 1)
 	hasNulls := len(nulls) > 0
 
@@ -203,14 +223,19 @@ func vrs1BuildTextDict(dict [][]byte, codes []uint32, spans [][]byte, nulls []ui
 			continue
 		}
 		if len(dict) >= vrs1TopKMaxDictEntries {
-			return dict[:0], codes[:0], false
+			return dict[:0], codes[:0], slots, false
 		}
 		if (len(dict)+1)*2 > tableSize {
 			tableSize *= 2
 			if tableSize > maxTable {
-				return dict[:0], codes[:0], false
+				return dict[:0], codes[:0], slots, false
 			}
-			slots = make([]uint32, tableSize)
+			if cap(slots) >= tableSize {
+				slots = slots[:tableSize]
+				clear(slots)
+			} else {
+				slots = make([]uint32, tableSize)
+			}
 			mask = uint64(tableSize - 1)
 			for i, existing := range dict {
 				p := vrs1HashBytesFNV(existing) & mask
@@ -229,7 +254,7 @@ func vrs1BuildTextDict(dict [][]byte, codes []uint32, spans [][]byte, nulls []ui
 		slots[pos] = code + 1
 		codes[r] = code
 	}
-	return dict, codes, true
+	return dict, codes, slots, true
 }
 
 func vrs1HashBytesFNV(b []byte) uint64 {

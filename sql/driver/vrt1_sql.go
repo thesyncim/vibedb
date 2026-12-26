@@ -252,6 +252,52 @@ func (e *typedRowEncoder) encodeSeeds(schema *durable.TypedTupleSchema, seeds []
 	return true
 }
 
+// bindVRT1 caches schema column indices and kinds directly on plan so
+// repeated single-row and batch inserts skip ColumnIndex string lookups.
+func (plan *simpleInsertDirectPlan) bindVRT1(schema *durable.TypedTupleSchema, spec *simpleInsertSpec, primaryKey string) bool {
+	if schema == nil || spec == nil || primaryKey == "" || primaryKey[0] != '/' {
+		return false
+	}
+	ncols := schema.ColumnCount()
+	if ncols <= 0 || ncols > simpleInsertMaxCols {
+		return false
+	}
+	for ci := range ncols {
+		kind, err := schema.ColumnKind(ci)
+		if err != nil {
+			return false
+		}
+		plan.vrtColKinds[ci] = kind
+	}
+	pkName := primaryKey[1:]
+	pkIdx := -1
+	for si := range spec.nCols {
+		colIdx := schema.ColumnIndex(spec.cols[si])
+		if colIdx < 0 {
+			return false
+		}
+		plan.vrtColIdx[si] = colIdx
+		if spec.cols[si] == pkName {
+			pkIdx = si
+		}
+	}
+	if pkIdx < 0 {
+		return false
+	}
+	genIdx := -1
+	if plan.hasGen {
+		genIdx = schema.ColumnIndex(plan.genColName)
+		if genIdx < 0 || plan.vrtColKinds[genIdx] != durable.TypedColText {
+			return false
+		}
+	}
+	plan.vrtColCount = ncols
+	plan.vrtPKSpecIdx = pkIdx
+	plan.vrtGenColIdx = genIdx
+	plan.vrtSchema = schema
+	return true
+}
+
 // encodeSimpleInsertVRT1 encodes a single-row simple INSERT literal directly
 // into a pure VRT1 binary tuple and ordered primary key with zero JSON
 // construction and zero heap allocations when warm.
@@ -263,28 +309,22 @@ func encodeSimpleInsertVRT1(
 	tsvFmt []byte,
 	primaryKey string,
 ) (doc []byte, key []byte, ok bool) {
-	if schema == nil || spec == nil || plan == nil || primaryKey == "" || primaryKey[0] != '/' {
+	if schema == nil || spec == nil || plan == nil {
 		return nil, nil, false
 	}
-	ncols := schema.ColumnCount()
-	if ncols <= 0 || ncols > simpleInsertMaxCols {
-		return nil, nil, false
+	if plan.vrtSchema != schema {
+		if !plan.bindVRT1(schema, spec, primaryKey) {
+			return nil, nil, false
+		}
 	}
+	ncols := plan.vrtColCount
 	var vals [simpleInsertMaxCols]durable.TypedValue
 	for ci := range ncols {
-		kind, err := schema.ColumnKind(ci)
-		if err != nil {
-			return nil, nil, false
-		}
-		vals[ci] = durable.TypedValue{Kind: kind, Null: true}
+		vals[ci] = durable.TypedValue{Kind: plan.vrtColKinds[ci], Null: true}
 	}
-	pkName := primaryKey[1:]
-	hasPK := false
+	pkSpecIdx := plan.vrtPKSpecIdx
 	for si := range spec.nCols {
-		colIdx := schema.ColumnIndex(spec.cols[si])
-		if colIdx < 0 {
-			return nil, nil, false
-		}
+		colIdx := plan.vrtColIdx[si]
 		lit := &spec.values[si]
 		if lit.kind == simpleInsertLitInt {
 			if vals[colIdx].Kind != durable.TypedColInt64 && vals[colIdx].Kind != durable.TypedColTimestamp {
@@ -292,9 +332,8 @@ func encodeSimpleInsertVRT1(
 			}
 			vals[colIdx].Int64 = lit.i64
 			vals[colIdx].Null = false
-			if spec.cols[si] == pkName {
+			if si == pkSpecIdx {
 				keyDst = orderedkey.AppendInt64Ascending(keyDst[:0], lit.i64)
-				hasPK = true
 			}
 		} else {
 			if vals[colIdx].Kind != durable.TypedColText {
@@ -302,20 +341,13 @@ func encodeSimpleInsertVRT1(
 			}
 			vals[colIdx].Text = byteview.Bytes(lit.text)
 			vals[colIdx].Null = false
-			if spec.cols[si] == pkName {
+			if si == pkSpecIdx {
 				keyDst, _ = orderedkey.AppendString(keyDst[:0], byteview.Bytes(lit.text), orderedkey.Ascending)
-				hasPK = true
 			}
 		}
 	}
-	if !hasPK {
-		return nil, nil, false
-	}
 	if plan.hasGen {
-		genIdx := schema.ColumnIndex(plan.genColName)
-		if genIdx < 0 || vals[genIdx].Kind != durable.TypedColText {
-			return nil, nil, false
-		}
+		genIdx := plan.vrtGenColIdx
 		vals[genIdx].Text = tsvFmt
 		vals[genIdx].Null = false
 	}

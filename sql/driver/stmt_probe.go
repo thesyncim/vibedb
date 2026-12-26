@@ -28,6 +28,7 @@ type uniqueProbe struct {
 	masks     []store.Mask
 	workspace durable.IndexWorkspace
 	stored    []store.IndexInfo
+	vrtBuf    []byte
 }
 
 // probedRow is one proposed row: its value, and the row that holds it.
@@ -49,7 +50,7 @@ func (p *uniqueProbe) open(indexes []indexMeta) (err error) {
 func (p *uniqueProbe) close() {
 	p.workspace.Release()
 	clear(p.stored)
-	if p.indexes = nil; cap(p.tuples)+cap(p.raw)+64*cap(p.rows)+4*cap(p.slots) > maxRetainedAccessBytes {
+	if p.indexes = nil; cap(p.tuples)+cap(p.raw)+cap(p.vrtBuf)+64*cap(p.rows)+4*cap(p.slots) > maxRetainedAccessBytes {
 		*p = uniqueProbe{}
 	}
 }
@@ -228,18 +229,17 @@ func (p *uniqueProbe) findStored(base *uniqueBase, index compiledUniqueIndex, i 
 		return nil
 	}
 	vrt := base.snapshot.TypedTupleSchema()
-	var vrtBuf []byte
 	err = base.snapshot.RangeMasksRaw(p.masks, func(key, doc []byte) error {
 		if base.written(key) {
 			return nil
 		}
 		if vrt != nil && durable.IsTypedTuple(doc) {
 			var derr error
-			vrtBuf, derr = durable.AppendVRT1AsCanonicalJSON(vrtBuf[:0], vrt, doc)
+			p.vrtBuf, derr = durable.AppendVRT1AsCanonicalJSON(p.vrtBuf[:0], vrt, doc)
 			if derr != nil {
 				return derr
 			}
-			doc = vrtBuf
+			doc = p.vrtBuf
 		}
 		p.hold(i, key, doc, keep)
 		return errStopUniqueProbe

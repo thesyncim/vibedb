@@ -217,9 +217,24 @@ func (c *txConflictClock) recordTransaction(state *txTable) {
 		c.recordBinary(spilledWriteKeys{state.writes.spill})
 		return
 	}
+	n := state.writes.count()
+	if n > 16 {
+		allLive := true
+		for wi := range n {
+			_, mutation := state.writes.at(wi)
+			if !mutation.existed && mutation.remove {
+				allLive = false
+				break
+			}
+		}
+		if allLive {
+			c.recordBinary(&state.writes)
+			return
+		}
+	}
 	var stack [16]string
 	keys := stack[:0]
-	for wi := range state.writes.count() {
+	for wi := range n {
 		key, mutation := state.writes.at(wi)
 		if mutation.existed || !mutation.remove {
 			keys = append(keys, key)
