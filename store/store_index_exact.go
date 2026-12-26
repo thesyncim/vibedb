@@ -445,9 +445,12 @@ func (m *storeIndexBulkMap) add(hash uint64, chunk uint32, mask uint64) {
 	}
 }
 
-func storeIndexBuildBulkMap(m *storeIndexBulkMap) *storeIndexPostingNode {
+// storeIndexApplyBulkMap merges all grouped backfill postings into root while
+// cloning each touched HAMT node at most once per batch. Untouched subtrees
+// remain shared with older snapshots.
+func storeIndexApplyBulkMap(root *storeIndexPostingNode, m *storeIndexBulkMap) *storeIndexPostingNode {
 	if len(m.groups) == 0 {
-		return nil
+		return root
 	}
 	slices.SortFunc(m.groups, func(a, b storeIndexBulkGroup) int {
 		ah, bh := bits.Reverse64(a.hash), bits.Reverse64(b.hash)
@@ -459,57 +462,104 @@ func storeIndexBuildBulkMap(m *storeIndexBulkMap) *storeIndexPostingNode {
 		}
 		return 0
 	})
-	leaves := make([]*storeIndexPostingLeaf, 0, len(m.groups))
 	var stack [MaxChunkDocuments]storeIndexChunkMask
 	scratch := stack[:0]
-	nodes := m.nodes
-	for i := range m.groups {
-		g := m.groups[i]
-		if g.count <= storeIndexInlineMasks {
-			var masks storeIndexMasks
-			masks.n = uint8(g.count)
-			idx := 0
-			for cur := g.head; cur != 0; cur = nodes[cur-1].next {
-				n := nodes[cur-1]
-				masks.chunks[idx] = n.chunk
-				masks.masks[idx] = n.mask
-				idx++
-			}
-			leaves = append(leaves, &storeIndexPostingLeaf{hash: g.hash, masks: masks})
-			continue
-		}
-		scratch = scratch[:0]
-		if cap(scratch) < int(g.count) {
-			scratch = make([]storeIndexChunkMask, 0, int(g.count))
-		}
-		for cur := g.head; cur != 0; cur = nodes[cur-1].next {
-			n := nodes[cur-1]
-			scratch = append(scratch, storeIndexChunkMask{chunk: n.chunk, mask: n.mask})
-		}
-		leaves = append(leaves, &storeIndexPostingLeaf{hash: g.hash, masks: storeIndexMasksFromSorted(scratch)})
-	}
-	return storeIndexPostingBuild(leaves, 0)
+	return storeIndexPostingMergeBulk(root, m.groups, m.nodes, 0, &scratch)
 }
 
-func storeIndexApplyBulkMap(root *storeIndexPostingNode, m *storeIndexBulkMap) *storeIndexPostingNode {
-	var stack [MaxChunkDocuments]storeIndexChunkMask
-	scratch := stack[:0]
-	nodes := m.nodes
-	for i := range m.groups {
-		g := m.groups[i]
-		scratch = scratch[:0]
-		if cap(scratch) < int(g.count) {
-			scratch = make([]storeIndexChunkMask, 0, int(g.count))
-		}
+func storeIndexBulkLeaf(
+	g storeIndexBulkGroup,
+	nodes []storeIndexBulkNode,
+	existing *storeIndexPostingLeaf,
+	scratch *[]storeIndexChunkMask,
+) *storeIndexPostingLeaf {
+	if existing == nil && g.count <= storeIndexInlineMasks {
+		var masks storeIndexMasks
+		masks.n = uint8(g.count)
+		idx := 0
 		for cur := g.head; cur != 0; cur = nodes[cur-1].next {
 			n := nodes[cur-1]
-			scratch = append(scratch, storeIndexChunkMask{chunk: n.chunk, mask: n.mask})
+			masks.chunks[idx] = n.chunk
+			masks.masks[idx] = n.mask
+			idx++
 		}
-		masks, _ := storeIndexPostingLookup(root, g.hash)
-		masks = storeIndexMergeBulkMasks(masks, scratch)
-		root = storeIndexPostingInsert(root, 0, &storeIndexPostingLeaf{hash: g.hash, masks: masks})
+		return &storeIndexPostingLeaf{hash: g.hash, masks: masks}
 	}
-	return root
+	s := (*scratch)[:0]
+	if cap(s) < int(g.count) {
+		s = make([]storeIndexChunkMask, 0, int(g.count))
+	}
+	for cur := g.head; cur != 0; cur = nodes[cur-1].next {
+		n := nodes[cur-1]
+		s = append(s, storeIndexChunkMask{chunk: n.chunk, mask: n.mask})
+	}
+	*scratch = s
+	if existing != nil {
+		return &storeIndexPostingLeaf{hash: g.hash, masks: storeIndexMergeBulkMasks(existing.masks, s)}
+	}
+	return &storeIndexPostingLeaf{hash: g.hash, masks: storeIndexMasksFromSorted(s)}
+}
+
+func storeIndexPostingMergeBulk(
+	root *storeIndexPostingNode,
+	groups []storeIndexBulkGroup,
+	nodes []storeIndexBulkNode,
+	shift uint,
+	scratch *[]storeIndexChunkMask,
+) *storeIndexPostingNode {
+	if len(groups) == 0 {
+		return root
+	}
+	out := new(storeIndexPostingNode)
+	if root != nil {
+		*out = *root
+	}
+	storeIndexPostingMergeBulkInto(out, groups, nodes, shift, scratch)
+	return out
+}
+
+func storeIndexPostingMergeBulkInto(
+	out *storeIndexPostingNode,
+	groups []storeIndexBulkGroup,
+	nodes []storeIndexBulkNode,
+	shift uint,
+	scratch *[]storeIndexChunkMask,
+) {
+	nextShift := shift + storeIndexTrieBits
+	for first := 0; first < len(groups); {
+		i := (groups[first].hash >> shift) & storeIndexTrieMask
+		last := first + 1
+		for last < len(groups) && (groups[last].hash>>shift)&storeIndexTrieMask == i {
+			last++
+		}
+		slot := out.slots[i]
+		if last-first == 1 {
+			g := groups[first]
+			if slot.child != nil {
+				slot.child = storeIndexPostingMergeBulk(slot.child, groups[first:last], nodes, nextShift, scratch)
+			} else if slot.leaf == nil {
+				slot.leaf = storeIndexBulkLeaf(g, nodes, nil, scratch)
+			} else if slot.leaf.hash == g.hash {
+				slot.leaf = storeIndexBulkLeaf(g, nodes, slot.leaf, scratch)
+			} else {
+				slot.child = storeIndexPostingSplit(nextShift, slot.leaf, storeIndexBulkLeaf(g, nodes, nil, scratch))
+				slot.leaf = nil
+			}
+		} else if slot.child != nil {
+			slot.child = storeIndexPostingMergeBulk(slot.child, groups[first:last], nodes, nextShift, scratch)
+		} else if slot.leaf == nil {
+			slot.child = storeIndexPostingMergeBulk(nil, groups[first:last], nodes, nextShift, scratch)
+		} else {
+			existing := slot.leaf
+			seed := new(storeIndexPostingNode)
+			seed.slots[(existing.hash>>nextShift)&storeIndexTrieMask].leaf = existing
+			storeIndexPostingMergeBulkInto(seed, groups[first:last], nodes, nextShift, scratch)
+			slot.child = seed
+			slot.leaf = nil
+		}
+		out.slots[i] = slot
+		first = last
+	}
 }
 
 func storeIndexBuildBulk(pending map[uint64][]storeIndexChunkMask) *storeIndexPostingNode {

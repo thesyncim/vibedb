@@ -637,11 +637,10 @@ func (s *Segment) Reset() {
 	clear(s.widened)
 	// The postings index is dropped rather than emptied.
 	s.postings = nil
-	// The value dictionary is dropped for space, not correctness; seen keeps
-	// its buckets when already allocated.
+	// The value dictionary is cleared while retaining its arena and table
+	// capacity for refill; refs and splices are pointer-free.
 	if s.valueDict != nil {
-		s.valueDict.values = ValueInterner{}
-		clear(s.valueDict.refs)
+		s.valueDict.values.Reset()
 		s.valueDict.refs = s.valueDict.refs[:0]
 		s.valueDict.splices = s.valueDict.splices[:0]
 		s.valueDict.seen.reset()

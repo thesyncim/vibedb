@@ -880,3 +880,54 @@ func TestStoreExactIndexStats(t *testing.T) {
 		t.Fatalf("missing IndexStats error = %v", err)
 	}
 }
+
+func TestStoreIndexApplyBulkMapPreservesSnapshotAndMergesCollisions(t *testing.T) {
+	// Place initial singleton leaves sharing low radix digit 7.
+	const hA = uint64(0x0007)
+	const hB = uint64(0x0027)
+	const hC = uint64(0x0427)
+	const hD = uint64(0x0003)
+
+	var first storeIndexBulkMap
+	first.reserve(4)
+	first.add(hA, 1, 1<<0)
+	first.add(hD, 2, 1<<1)
+	snap1 := storeIndexApplyBulkMap(nil, &first)
+
+	// Merge a batch that simultaneously:
+	// - updates existing singleton hA (same radix slot, matching hash)
+	// - splits existing singleton hA with colliding hB and hC (same low digit 7,
+	//   deeper digit collision between hB and hC)
+	// - leaves hD untouched
+	var second storeIndexBulkMap
+	second.reserve(4)
+	second.add(hA, 5, 1<<2)
+	second.add(hB, 3, 1<<3)
+	second.add(hC, 4, 1<<4)
+	snap2 := storeIndexApplyBulkMap(snap1, &second)
+
+	// Old snapshot must remain untouched.
+	if m, ok := storeIndexPostingLookup(snap1, hA); !ok || m.get(1) != 1<<0 || m.get(5) != 0 {
+		t.Fatalf("snap1 mutated for hA: ok=%v m(1)=%#x m(5)=%#x", ok, m.get(1), m.get(5))
+	}
+	if _, ok := storeIndexPostingLookup(snap1, hB); ok {
+		t.Fatal("snap1 unexpectedly contains hB")
+	}
+	if _, ok := storeIndexPostingLookup(snap1, hC); ok {
+		t.Fatal("snap1 unexpectedly contains hC")
+	}
+
+	// New snapshot must have merged hA and inserted hB, hC while preserving hD.
+	if m, ok := storeIndexPostingLookup(snap2, hA); !ok || m.get(1) != 1<<0 || m.get(5) != 1<<2 {
+		t.Fatalf("snap2 hA = (ok=%v, m1=%#x, m5=%#x)", ok, m.get(1), m.get(5))
+	}
+	if m, ok := storeIndexPostingLookup(snap2, hB); !ok || m.get(3) != 1<<3 {
+		t.Fatalf("snap2 hB = (ok=%v, m3=%#x)", ok, m.get(3))
+	}
+	if m, ok := storeIndexPostingLookup(snap2, hC); !ok || m.get(4) != 1<<4 {
+		t.Fatalf("snap2 hC = (ok=%v, m4=%#x)", ok, m.get(4))
+	}
+	if m, ok := storeIndexPostingLookup(snap2, hD); !ok || m.get(2) != 1<<1 {
+		t.Fatalf("snap2 hD = (ok=%v, m2=%#x)", ok, m.get(2))
+	}
+}

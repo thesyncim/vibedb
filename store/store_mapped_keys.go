@@ -209,6 +209,7 @@ func (m *storeMappedKeys) release() {
 	if m == nil {
 		return
 	}
+	runtime.SetFinalizer(m, nil)
 	if m.block != nil {
 		_ = m.block.Close()
 		m.block = nil
@@ -225,6 +226,10 @@ func (m *storeMappedKeys) release() {
 	m.controls = nil
 	m.slots32 = nil
 	m.slots64 = nil
+	m.mask = 0
+	m.count = 0
+	m.denseShift = 0
+	m.flexible = false
 }
 
 func (m *storeMappedKeys) externalBytes() uint64 {
@@ -354,7 +359,8 @@ func storeMappedKeyHasEmpty(word uint64) bool {
 // threaded and the table is immutable after publication. false reports a
 // complete-key duplicate; hashes and seven-bit fingerprints are routing only.
 func (m *storeMappedKeys) insert(hash, ref uint64) bool {
-	want := m.key(ref)
+	wantOff, wantLen := m.keySpan(ref)
+	want := byteview.String(m.source[wantOff : wantOff+uint64(wantLen)])
 	fingerprint := storeMappedKeyFingerprint(hash)
 	index := hash & m.mask
 	for {
@@ -364,7 +370,8 @@ func (m *storeMappedKeys) insert(hash, ref uint64) bool {
 			lane := uint(bits.TrailingZeros64(matches)) >> 3
 			if byte(word>>(lane*8)) == fingerprint {
 				slot := (index + uint64(lane)) & m.mask
-				if m.key(m.slotRef(slot)-1) == want {
+				curOff, curLen := m.keySpan(m.slotRef(slot) - 1)
+				if curLen == wantLen && byteview.String(m.source[curOff:curOff+uint64(curLen)]) == want {
 					runtime.KeepAlive(m)
 					return false
 				}

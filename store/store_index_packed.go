@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"crypto/rand"
 	"fmt"
 	"math"
@@ -56,15 +57,16 @@ type storePackedIndexIterator struct {
 	streamID uint32
 }
 
-type storePackedBuildStream struct {
-	hash    uint64
-	entries []storeIndexChunkMask
-}
-
 type storePackedStreamSpan struct {
 	hash  uint64
 	start uint32
 	count uint32
+}
+
+func sortStorePackedStreamSpans(spans []storePackedStreamSpan) {
+	slices.SortFunc(spans, func(a, b storePackedStreamSpan) int {
+		return cmp.Compare(a.hash, b.hash)
+	})
 }
 
 // storeIndexPending materializes a completed transient posting HAMT for the
@@ -205,16 +207,7 @@ func newStorePackedIndexFromRoot(root *storeIndexPostingNode) (*storePackedIndex
 	spans := make([]storePackedStreamSpan, 0, totalStreams)
 	arena := make([]storeIndexChunkMask, 0, totalWords)
 	collectStoreIndexPostingSpans(root, &spans, &arena)
-	slices.SortFunc(spans, func(a, b storePackedStreamSpan) int {
-		switch {
-		case a.hash < b.hash:
-			return -1
-		case a.hash > b.hash:
-			return 1
-		default:
-			return 0
-		}
-	})
+	sortStorePackedStreamSpans(spans)
 	return newStorePackedIndexFromSpans(spans, arena)
 }
 
@@ -229,14 +222,7 @@ func newStorePackedIndexFromBulk(m *storeIndexBulkMap) (*storePackedIndex, error
 		return nil, ErrCheckpointTooLarge
 	}
 	slices.SortFunc(m.groups, func(a, b storeIndexBulkGroup) int {
-		switch {
-		case a.hash < b.hash:
-			return -1
-		case a.hash > b.hash:
-			return 1
-		default:
-			return 0
-		}
+		return cmp.Compare(a.hash, b.hash)
 	})
 	spans := make([]storePackedStreamSpan, len(m.groups))
 	arena := make([]storeIndexChunkMask, 0, len(m.nodes))
@@ -274,16 +260,7 @@ func newStorePackedIndex(pending map[uint64][]storeIndexChunkMask) (*storePacked
 		arena = append(arena, entries...)
 		spans = append(spans, storePackedStreamSpan{hash: hash, start: start, count: uint32(len(entries))})
 	}
-	slices.SortFunc(spans, func(a, b storePackedStreamSpan) int {
-		switch {
-		case a.hash < b.hash:
-			return -1
-		case a.hash > b.hash:
-			return 1
-		default:
-			return 0
-		}
-	})
+	sortStorePackedStreamSpans(spans)
 	return newStorePackedIndexFromSpans(spans, arena)
 }
 
@@ -326,13 +303,19 @@ func newStorePackedIndexFromSpans(spans []storePackedStreamSpan, arena []storeIn
 }
 
 func (p *storePackedIndex) release() {
-	if p == nil || p.block == nil {
+	if p == nil {
 		return
 	}
-	_ = p.block.Close()
-	p.block = nil
+	runtime.SetFinalizer(p, nil)
+	if p.block != nil {
+		_ = p.block.Close()
+		p.block = nil
+	}
 	p.refs = nil
 	p.views = nil
+	p.fingerprints = 0
+	p.chunkWords = 0
+	p.candidateRows = 0
 }
 
 func (p *storePackedIndex) externalBytes() uint64 {
@@ -622,6 +605,7 @@ func (it *storePackedIndexIterator) next() (uint32, uint64, bool) {
 		}
 		page := link.LogicalID - storePackedIndexFirstLogicalID
 		if page >= uint64(len(it.index.views)) {
+			runtime.KeepAlive(it.index)
 			it.index = nil
 			return 0, 0, false
 		}

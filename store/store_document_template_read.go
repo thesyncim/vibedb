@@ -61,24 +61,11 @@ func (s *Segment) templateAtSlow(m *storeMappedDocs, i int) (*DocumentTemplate, 
 // is the whole-document root span; higher ordinals index template fields. It
 // lets a batch reader locate a field without widening the row to a classic tape.
 func (s *Segment) TemplateSpan(i int, template *DocumentTemplate, ordinal int) uint32 {
-	index := s.mappedBase + uint64(i)
 	if ordinal == 0 {
 		start, end := storeRootSpan(s.RawAt(i))
 		return start | end<<16
 	}
-	var sourceOff uint64
-	var srcLen uint32
-	var kind uint8
-	if s.mappedDocs.compactRefs != nil {
-		r := &s.mappedDocs.compactRefs[index]
-		sourceOff, srcLen, kind = r.sourceOff, r.srcLen, r.kind
-	} else if s.mappedDocs.ownedRefs != nil {
-		r := &s.mappedDocs.ownedRefs[index]
-		sourceOff, srcLen, kind = r.sourceOff, r.srcLen, r.kind
-	} else {
-		r := &s.mappedDocs.refs[index]
-		sourceOff, srcLen, kind = r.sourceOff, r.srcLen, r.kind
-	}
+	sourceOff, srcLen, kind := s.templateRowMeta(i)
 	spanIndex := template.spanIndex[ordinal]
 	if spanIndex == ^uint16(0) {
 		return 0

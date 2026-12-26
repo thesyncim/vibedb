@@ -54,6 +54,7 @@ type ValueInterner struct {
 	counts []uint32     // id -> occurrences interned so far, saturating at max uint32
 	chunk  []byte       // current arena chunk, appended to only within capacity
 	chunks [][]byte     // immutable arena chunks (1 entry per 64 KiB)
+	used   int          // chunks selected since construction or the last Reset
 	bytes  int64        // total distinct value bytes held across all chunks
 }
 
@@ -80,6 +81,19 @@ func (in *ValueInterner) Len() int {
 // accounting never rescans the arena.
 func (in *ValueInterner) Bytes() int64 {
 	return in.bytes
+}
+
+// Reset removes every interned value while retaining the table, span arrays,
+// count arrays, and arena chunks for reuse. IDs assigned after Reset start
+// again at zero. Byte slices returned before Reset become invalid and must not
+// be read afterward.
+func (in *ValueInterner) Reset() {
+	clear(in.table)
+	in.spans = in.spans[:0]
+	in.counts = in.counts[:0]
+	in.chunk = nil
+	in.used = 0
+	in.bytes = 0
 }
 
 // Value returns the raw span of an interned value. The slice borrows the
@@ -191,18 +205,10 @@ func (in *ValueInterner) insertAt(hash uint32, value string, slot uint32, haveSl
 		in.grow()
 		haveSlot = false
 	}
-	if len(in.chunks) == 0 || len(in.chunk)+len(value) > cap(in.chunk) {
-		size := max(2*cap(in.chunk), valueDictMinChunk)
-		if size > valueDictMaxChunk {
-			size = valueDictMaxChunk
-		}
-		if size < len(value) {
-			size = len(value)
-		}
-		in.chunk = make([]byte, 0, size)
-		in.chunks = append(in.chunks, in.chunk)
+	if in.used == 0 || len(in.chunk)+len(value) > cap(in.chunk) {
+		in.nextChunk(len(value))
 	}
-	chunkIdx := uint32(len(in.chunks) - 1)
+	chunkIdx := uint32(in.used - 1)
 	start := uint32(len(in.chunk))
 	in.chunk = append(in.chunk, value...)
 	in.chunks[chunkIdx] = in.chunk
@@ -219,6 +225,34 @@ func (in *ValueInterner) insertAt(hash uint32, value string, slot uint32, haveSl
 	}
 	in.table[slot] = id + 1
 	return id
+}
+
+// nextChunk selects reusable arena capacity or allocates one geometrically,
+// mirroring KeyInterner.nextChunk. Swapping an unused chunk forward is safe
+// because Reset invalidated every old Value view before chunks are reused.
+func (in *ValueInterner) nextChunk(need int) {
+	best := -1
+	for i := in.used; i < len(in.chunks); i++ {
+		if cap(in.chunks[i]) >= need && (best < 0 || cap(in.chunks[i]) < cap(in.chunks[best])) {
+			best = i
+		}
+	}
+	if best >= 0 {
+		in.chunks[in.used], in.chunks[best] = in.chunks[best], in.chunks[in.used]
+		in.chunk = in.chunks[in.used][:0]
+		in.used++
+		return
+	}
+	size := max(2*cap(in.chunk), valueDictMinChunk)
+	if size > valueDictMaxChunk {
+		size = valueDictMaxChunk
+	}
+	if size < need {
+		size = need
+	}
+	in.chunk = make([]byte, 0, size)
+	in.chunks = append(in.chunks, in.chunk)
+	in.used = len(in.chunks)
 }
 
 // grow doubles the table and reinserts every id from its stored hash. Only slots
