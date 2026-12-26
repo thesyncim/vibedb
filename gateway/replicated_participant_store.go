@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -80,9 +81,15 @@ type ReplicatedShardParticipantStoreOptions struct {
 	Clock *hlc.Clock
 }
 
-type scanSQLKey struct {
-	table string
-	pkCol string
+type scanSQLSnapTable struct {
+	index   bytemap.Table[uint32]
+	queries []string
+}
+
+func appendScanSQLCacheKey(dst []byte, table, pkKey string) []byte {
+	dst = append(dst[:0], table...)
+	dst = append(dst, 0)
+	return append(dst, pkKey...)
 }
 
 type replicatedParticipantTableInfo struct {
@@ -153,8 +160,9 @@ type replicatedParticipantCatalogIndex struct {
 	routes     map[uint64]ReplicatedRoute
 	// groups maps a route's replica group identity back to its group key,
 	// so a target's coordinator group names its anchor.
-	groups   map[[16]byte]uint64
-	profiles map[string]replicatedParticipantTableInfo
+	groups       map[[16]byte]uint64
+	profileIndex bytemap.Table[uint32]
+	profiles     []replicatedParticipantTableInfo
 }
 
 type replicatedPointBatchQuery struct {
@@ -204,11 +212,12 @@ type ReplicatedShardParticipantStore struct {
 	// record commands (settleOnAnchorTouch).
 	anchorTouches anchorTouches
 
-	mu           sync.Mutex
-	groups       map[uint64]*replicatedParticipantGroup
-	groupsSnap   atomic.Pointer[participantGroupTable]
-	scanSQLCache map[scanSQLKey]string
-	scanSQLSnap  atomic.Pointer[map[scanSQLKey]string]
+	mu             sync.Mutex
+	groups         map[uint64]*replicatedParticipantGroup
+	groupsSnap     atomic.Pointer[participantGroupTable]
+	scanSQLIndex   bytemap.Table[uint32]
+	scanSQLQueries []string
+	scanSQLSnap    atomic.Pointer[scanSQLSnapTable]
 }
 
 type replicatedMVCCKeyState struct {
@@ -248,7 +257,7 @@ type replicatedParticipantGroup struct {
 	historyRoot       uint32
 	scratchDir        string
 	mu                sync.RWMutex
-	keyIdx            map[string]uint32
+	keyIdx            bytemap.Table[uint32]
 	keyStates         []replicatedMVCCKeyState
 	freeKeySlots      []uint32
 	keyIdxHighWater   int
@@ -333,7 +342,6 @@ func (s *ReplicatedShardParticipantStore) getOrCreateGroup(groupID uint64) *repl
 	}
 	g := &replicatedParticipantGroup{
 		scratchDir:   s.scratchDir,
-		keyIdx:       make(map[string]uint32),
 		stagedTxns:   make(map[uint64]*replicatedStagedTxn),
 		resolvedTxns: make(map[uint64]bool),
 	}
@@ -417,10 +425,11 @@ func (s *ReplicatedShardParticipantStore) cachedScanSQL(table string, pkCols []s
 	} else {
 		pkKey = strings.Join(pkCols, "\x00")
 	}
-	key := scanSQLKey{table: table, pkCol: pkKey}
+	var keyBuf [128]byte
+	ck := appendScanSQLCacheKey(keyBuf[:0], table, pkKey)
 	if snap := s.scanSQLSnap.Load(); snap != nil {
-		if q, ok := (*snap)[key]; ok {
-			return q
+		if idx, ok := snap.index.Get(ck); ok {
+			return snap.queries[idx]
 		}
 	}
 	var q string
@@ -440,23 +449,29 @@ func (s *ReplicatedShardParticipantStore) cachedScanSQL(table string, pkCols []s
 		q = sb.String()
 	}
 	s.mu.Lock()
-	if s.scanSQLCache != nil {
-		if existing, ok := s.scanSQLCache[key]; ok {
-			s.mu.Unlock()
-			return existing
-		}
+	if idx, ok := s.scanSQLIndex.Get(ck); ok {
+		existing := s.scanSQLQueries[idx]
+		s.mu.Unlock()
+		return existing
 	}
-	if s.scanSQLCache == nil || len(s.scanSQLCache) >= maxParticipantScanSQLCacheEntries {
+	if len(s.scanSQLQueries) >= maxParticipantScanSQLCacheEntries {
 		// Reallocate on overflow so dropped/split tables never retain unbounded
-		// SQL strings or oversized map bucket arrays.
-		s.scanSQLCache = make(map[scanSQLKey]string, 16)
+		// SQL strings or oversized table arrays.
+		s.scanSQLIndex.Reset()
+		s.scanSQLQueries = nil
 	}
-	s.scanSQLCache[key] = q
-	clone := make(map[scanSQLKey]string, len(s.scanSQLCache))
-	for k, v := range s.scanSQLCache {
-		clone[k] = v
+	idx := uint32(len(s.scanSQLQueries))
+	s.scanSQLQueries = append(s.scanSQLQueries, q)
+	s.scanSQLIndex.Put(ck, idx)
+	snap := &scanSQLSnapTable{
+		queries: slices.Clone(s.scanSQLQueries),
 	}
-	s.scanSQLSnap.Store(&clone)
+	snap.index.Reserve(s.scanSQLIndex.Len())
+	s.scanSQLIndex.Iterate(func(k []byte, v uint32) bool {
+		snap.index.Put(k, v)
+		return true
+	})
+	s.scanSQLSnap.Store(snap)
 	s.mu.Unlock()
 	return q
 }
@@ -625,21 +640,25 @@ func (s *ReplicatedShardParticipantStore) catalogIndexFor(snap *Snapshot) *repli
 		groups[route.Group.GroupID] = key
 	}
 	rawProfiles := snap.replicatedTableProfiles()
-	profiles := make(map[string]replicatedParticipantTableInfo, len(rawProfiles))
+	var profileIndex bytemap.Table[uint32]
+	profileIndex.Reserve(len(rawProfiles))
+	profiles := make([]replicatedParticipantTableInfo, 0, len(rawProfiles))
 	for _, profile := range rawProfiles {
 		if _, spec, manifest, ok := snap.plannerTableFor(profile.Table); ok && manifest != nil {
-			profiles[profile.Table] = replicatedParticipantTableInfo{
+			profileIndex.PutString(profile.Table, uint32(len(profiles)))
+			profiles = append(profiles, replicatedParticipantTableInfo{
 				profile:  profile,
 				spec:     spec,
 				manifest: manifest,
-			}
+			})
 		}
 	}
 	next := &replicatedParticipantCatalogIndex{
-		generation: gen,
-		routes:     routes,
-		groups:     groups,
-		profiles:   profiles,
+		generation:   gen,
+		routes:       routes,
+		groups:       groups,
+		profileIndex: profileIndex,
+		profiles:     profiles,
 	}
 	s.catalogIndex.Store(next)
 	return next
@@ -662,7 +681,8 @@ func (s *ReplicatedShardParticipantStore) resolveTableProfile(snap *Snapshot, ta
 		return ReplicatedTableProfile{}, distribution.DistributionSpec{}, nil, ErrNoCatalog
 	}
 	if idx := s.catalogIndexFor(snap); idx != nil {
-		if info, ok := idx.profiles[table]; ok {
+		if slot, ok := idx.profileIndex.GetString(table); ok {
+			info := idx.profiles[slot]
 			return info.profile, info.spec, info.manifest, nil
 		}
 	}
@@ -728,7 +748,7 @@ func (s *ReplicatedShardParticipantStore) GC(safeTS hlc.Timestamp) int {
 	txnReadCutoff := s.nowNano() - s.effectiveTxnReadMaxAge().Nanoseconds()
 	for _, g := range snap.all {
 		g.mu.Lock()
-		for kstr, idx := range g.keyIdx {
+		g.keyIdx.Iterate(func(k []byte, idx uint32) bool {
 			ks := &g.keyStates[idx]
 			pruned += ks.chain.GC(safeTS)
 			// The authoritative committed value resides on the RF3 shard; once
@@ -737,9 +757,13 @@ func (s *ReplicatedShardParticipantStore) GC(safeTS hlc.Timestamp) int {
 			// can be evicted completely so bursts never leak memory.
 			if ks.activeIntentTxn == 0 && ks.chain.Len() <= 1 &&
 				(ks.latestCommitted.IsEmpty() || !safeTS.Less(ks.latestCommitted)) {
-				g.deleteKeyLocked(kstr, idx)
+				g.deleteKeyLocked(k, idx)
+				if g.keyIdx.Len() == 0 {
+					return false
+				}
 			}
-		}
+			return true
+		})
 		g.sweepStaleTxnReadsLocked(txnReadCutoff)
 		g.maybeCompactKeyStatesLocked()
 		g.mu.Unlock()
@@ -754,8 +778,8 @@ func (s *ReplicatedShardParticipantStore) InvalidateTable(table string) {
 	if table == "" {
 		return
 	}
-	prefix := string(EncodeDistributedTablePrefix(table))
-	gidxPrefix := string(EncodeDistributedGlobalIndexTablePrefix(table))
+	prefix := EncodeDistributedTablePrefix(table)
+	gidxPrefix := EncodeDistributedGlobalIndexTablePrefix(table)
 	snap := s.groupsSnap.Load()
 	if snap == nil || len(snap.all) == 0 {
 		return
@@ -763,12 +787,16 @@ func (s *ReplicatedShardParticipantStore) InvalidateTable(table string) {
 
 	for _, g := range snap.all {
 		g.mu.Lock()
-		for kstr, idx := range g.keyIdx {
+		g.keyIdx.Iterate(func(k []byte, idx uint32) bool {
 			ks := &g.keyStates[idx]
-			if ks.activeIntentTxn == 0 && (strings.HasPrefix(kstr, prefix) || strings.HasPrefix(kstr, gidxPrefix)) {
-				g.deleteKeyLocked(kstr, idx)
+			if ks.activeIntentTxn == 0 && (bytes.HasPrefix(k, prefix) || bytes.HasPrefix(k, gidxPrefix)) {
+				g.deleteKeyLocked(k, idx)
+				if g.keyIdx.Len() == 0 {
+					return false
+				}
 			}
-		}
+			return true
+		})
 		g.maybeCompactKeyStatesLocked()
 		g.mu.Unlock()
 	}
@@ -802,7 +830,7 @@ func (s *ReplicatedShardParticipantStore) maybeAmortizedGCLocked(g *replicatedPa
 	if horizon := s.gcHorizon.Load(); horizon != nil {
 		g.gcCutoff = (*horizon)(0)
 	}
-	needKeyGC := len(g.keyIdx) > participantKeyCompactMinSlots || cap(g.keyStates) > participantKeyCompactMinSlots
+	needKeyGC := g.keyIdx.Len() > participantKeyCompactMinSlots || cap(g.keyStates) > participantKeyCompactMinSlots
 	needTxnReadGC := len(g.txnReads) > 0
 	if !needKeyGC && !needTxnReadGC {
 		return
@@ -817,14 +845,18 @@ func (s *ReplicatedShardParticipantStore) maybeAmortizedGCLocked(g *replicatedPa
 		needKeyGC = !cutoff.IsEmpty()
 	}
 	if needKeyGC {
-		for kstr, idx := range g.keyIdx {
+		g.keyIdx.Iterate(func(k []byte, idx uint32) bool {
 			ks := &g.keyStates[idx]
 			ks.chain.GC(cutoff)
 			if ks.activeIntentTxn == 0 && ks.chain.Len() <= 1 &&
 				ks.latestCommitted.Less(cutoff) && ks.lastReadTS.Less(cutoff) {
-				g.deleteKeyLocked(kstr, idx)
+				g.deleteKeyLocked(k, idx)
+				if g.keyIdx.Len() == 0 {
+					return false
+				}
 			}
-		}
+			return true
+		})
 		g.maybeCompactKeyStatesLocked()
 	}
 	if needTxnReadGC {

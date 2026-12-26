@@ -3,15 +3,16 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 type targetMutationBuildMeta struct {
@@ -21,9 +22,9 @@ type targetMutationBuildMeta struct {
 	fallbackReadKeys       [][]byte
 }
 
-type relationBatchKey struct {
-	rel replication.RelationID
-	key string
+func appendRelationBatchKey(dst []byte, rel replication.RelationID, key []byte) []byte {
+	dst = binary.LittleEndian.AppendUint64(dst[:0], uint64(rel))
+	return append(dst, key...)
 }
 
 func estimatedMutationWireBytes(mut replication.Mutation) int {
@@ -86,7 +87,28 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	if err := txnReads.err(); err != nil {
 		return nil, nil, 0, targetMutationBuildMeta{}, err
 	}
-	byRelation := make(map[replication.RelationID][]replication.Mutation)
+	type relMutationSlot struct {
+		rel  replication.RelationID
+		muts []replication.Mutation
+	}
+	var byRelation []relMutationSlot
+	addRelMutation := func(rel replication.RelationID, mut replication.Mutation) {
+		for i := range byRelation {
+			if byRelation[i].rel == rel {
+				byRelation[i].muts = append(byRelation[i].muts, mut)
+				return
+			}
+		}
+		byRelation = append(byRelation, relMutationSlot{rel: rel, muts: []replication.Mutation{mut}})
+	}
+	hasRel := func(rel replication.RelationID) bool {
+		for i := range byRelation {
+			if byRelation[i].rel == rel {
+				return true
+			}
+		}
+		return false
+	}
 	scopes := make([]distributedtxn.IntentScope, 0, len(intents)+len(readKeys))
 	seenBuckets := make(map[uint32]struct{}, len(intents)+len(readKeys))
 	checkKeys := readKeys
@@ -101,16 +123,24 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	}
 	// Only read assertions need relation deduplication. Deletes also
 	// need multiplicities before an observed miss can become a check.
-	var seenRelKeys map[relationBatchKey]struct{}
-	if len(checkKeys) != 0 {
-		seenRelKeys = make(map[relationBatchKey]struct{}, len(intents)+len(checkKeys))
+	var seenRelKeys bytemap.Set
+	var relKeyBuf [128]byte
+	trackRelKeys := len(checkKeys) != 0
+	if trackRelKeys {
+		seenRelKeys.Reserve(len(intents) + len(checkKeys))
 	}
-	var writeCounts map[string]int
+	var writeCounts bytemap.Table[uint32]
+	trackWriteCounts := false
 	for _, intent := range intents {
 		if len(checkKeys) != 0 || intent.Op == distributedtxn.WriteOpDelete {
-			writeCounts = make(map[string]int, len(intents))
+			trackWriteCounts = true
+			writeCounts.Reserve(len(intents))
 			for _, write := range intents {
-				writeCounts[string(write.Key)]++
+				if p, ok := writeCounts.GetPtr(write.Key); ok {
+					*p++
+				} else {
+					writeCounts.Put(write.Key, 1)
+				}
 			}
 			break
 		}
@@ -125,11 +155,8 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 
 	for _, intent := range intents {
 		if isDistributedGlobalIndexKey(intent.Key) {
-			var gidxReads map[string]observedKeySnapshot
-			if obs, hasObs := txnReads.lookup(intent.Key); hasObs {
-				gidxReads = map[string]observedKeySnapshot{string(intent.Key): obs}
-			}
-			rel, mut, b32, bits, observedCheck, gErr := s.buildGlobalIndexTargetMutation(snap, intent, gidxReads, preImages)
+			obs, hasObs := txnReads.lookup(intent.Key)
+			rel, mut, b32, bits, observedCheck, gErr := s.buildGlobalIndexTargetMutation(snap, intent, obs, hasObs, preImages)
 			if gErr != nil {
 				return nil, nil, 0, targetMutationBuildMeta{}, gErr
 			}
@@ -141,9 +168,9 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			}
 			scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
 			seenBuckets[b32] = struct{}{}
-			byRelation[rel] = append(byRelation[rel], mut)
-			if seenRelKeys != nil {
-				seenRelKeys[relationBatchKey{rel: rel, key: string(mut.Key)}] = struct{}{}
+			addRelMutation(rel, mut)
+			if trackRelKeys {
+				seenRelKeys.Add(appendRelationBatchKey(relKeyBuf[:0], rel, mut.Key))
 			}
 			totalMutations++
 			estimatedBytes += estimatedMutationWireBytes(mut)
@@ -168,7 +195,6 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			return nil, nil, 0, targetMutationBuildMeta{}, ErrReplicatedTransaction
 		}
 
-		keyStr := byteview.String(intent.Key)
 		obs, hasObs := txnReads.lookup(intent.Key)
 
 		var orderedKey []byte
@@ -239,12 +265,19 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 					ExpectedValueDigest: replication.Digest(obs.hash),
 				}
 				meta.hasObservedWriteChecks = true
-			} else if hasObs && !obs.found && writeCounts[keyStr] == 1 {
-				mut = replication.Mutation{
-					Kind: replication.MutationCheckAbsent,
-					Key:  orderedKey,
+			} else if hasObs && !obs.found && trackWriteCounts {
+				if wc, _ := writeCounts.Get(intent.Key); wc == 1 {
+					mut = replication.Mutation{
+						Kind: replication.MutationCheckAbsent,
+						Key:  orderedKey,
+					}
+					meta.hasObservedWriteChecks = true
+				} else {
+					mut = replication.Mutation{
+						Kind: replication.MutationDelete,
+						Key:  orderedKey,
+					}
 				}
-				meta.hasObservedWriteChecks = true
 			} else {
 				mut = replication.Mutation{
 					Kind: replication.MutationDelete,
@@ -254,9 +287,9 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 		default:
 			return nil, nil, 0, targetMutationBuildMeta{}, ErrReplicatedTransaction
 		}
-		byRelation[profile.Relation] = append(byRelation[profile.Relation], mut)
-		if seenRelKeys != nil {
-			seenRelKeys[relationBatchKey{rel: profile.Relation, key: string(orderedKey)}] = struct{}{}
+		addRelMutation(profile.Relation, mut)
+		if trackRelKeys {
+			seenRelKeys.Add(appendRelationBatchKey(relKeyBuf[:0], profile.Relation, orderedKey))
 		}
 		totalMutations++
 		estimatedBytes += estimatedMutationWireBytes(mut)
@@ -270,16 +303,15 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	// mutation above and must never be paired with a separate check mutation on
 	// the same key.
 	if len(checkKeys) > 0 {
-		seenReadKeys := make(map[string]struct{}, len(checkKeys))
+		var seenReadKeys bytemap.Set
+		seenReadKeys.Reserve(len(checkKeys))
 		for _, rk := range checkKeys {
-			rkStr := string(rk)
-			if writeCounts[rkStr] > 0 {
+			if trackWriteCounts && writeCounts.Has(rk) {
 				continue
 			}
-			if _, dup := seenReadKeys[rkStr]; dup {
+			if !seenReadKeys.Add(rk) {
 				continue
 			}
-			seenReadKeys[rkStr] = struct{}{}
 
 			obs, hasObs := txnReads.lookup(rk)
 			if !hasObs || (obs.found && !obs.canUseDigestCheck()) {
@@ -292,14 +324,14 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 					meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 					continue
 				}
-				if _, exists := seenRelKeys[relationBatchKey{rel: rel, key: string(mut.Key)}]; exists {
+				relKey := appendRelationBatchKey(relKeyBuf[:0], rel, mut.Key)
+				if seenRelKeys.Has(relKey) {
 					continue
 				}
 				candBytes := estimatedMutationWireBytes(mut)
 				// No count or byte bound: a target larger than one command is
 				// staged as pages, so every check stays atomic.
-				_, relExists := byRelation[rel]
-				if (!relExists && len(byRelation) >= replication.MaxRelationsPerBundle) ||
+				if (!hasRel(rel) && len(byRelation) >= replication.MaxRelationsPerBundle) ||
 					!canAddIntentBuckets(scopes, seenBuckets, []uint32{b32}) {
 					meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 					continue
@@ -308,8 +340,8 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 					bucketBits = bits
 					haveBits = true
 				}
-				byRelation[rel] = append(byRelation[rel], mut)
-				seenRelKeys[relationBatchKey{rel: rel, key: string(mut.Key)}] = struct{}{}
+				addRelMutation(rel, mut)
+				seenRelKeys.Add(relKey)
 				scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
 				seenBuckets[b32] = struct{}{}
 				totalMutations++
@@ -337,7 +369,8 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 				continue
 			}
-			if _, exists := seenRelKeys[relationBatchKey{rel: profile.Relation, key: byteview.String(raw)}]; exists {
+			relKey := appendRelationBatchKey(relKeyBuf[:0], profile.Relation, raw)
+			if seenRelKeys.Has(relKey) {
 				continue
 			}
 			point, ptErr := pointForOrderedCompositeKey(raw, spec.Arity, bits)
@@ -351,8 +384,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				continue
 			}
 			b32 := uint32(bucket)
-			_, relExists := byRelation[profile.Relation]
-			if (!relExists && len(byRelation) >= replication.MaxRelationsPerBundle) ||
+			if (!hasRel(profile.Relation) && len(byRelation) >= replication.MaxRelationsPerBundle) ||
 				!canAddIntentBuckets(scopes, seenBuckets, []uint32{b32}) {
 				meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 				continue
@@ -367,8 +399,8 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				bucketBits = bits
 				haveBits = true
 			}
-			byRelation[profile.Relation] = append(byRelation[profile.Relation], mut)
-			seenRelKeys[relationBatchKey{rel: profile.Relation, key: string(mut.Key)}] = struct{}{}
+			addRelMutation(profile.Relation, mut)
+			seenRelKeys.Add(relKey)
 			scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
 			seenBuckets[b32] = struct{}{}
 			totalMutations++
@@ -381,15 +413,16 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 		return nil, nil, 0, meta, nil
 	}
 
-	batches := make([]replication.RelationMutationBatch, 0, len(byRelation))
-	for rel, muts := range byRelation {
+	batches := make([]replication.RelationMutationBatch, len(byRelation))
+	for i := range byRelation {
+		muts := byRelation[i].muts
 		slices.SortFunc(muts, func(a, b replication.Mutation) int {
 			return bytes.Compare(a.Key, b.Key)
 		})
-		batches = append(batches, replication.RelationMutationBatch{
-			Relation:  rel,
+		batches[i] = replication.RelationMutationBatch{
+			Relation:  byRelation[i].rel,
 			Mutations: muts,
-		})
+		}
 	}
 	slices.SortFunc(batches, func(a, b replication.RelationMutationBatch) int {
 		if a.Relation < b.Relation {

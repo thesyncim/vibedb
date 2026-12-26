@@ -65,7 +65,6 @@ func TestStatementContextReuseZeroAlloc(t *testing.T) {
 
 func TestReplicatedParticipantGroupSlabLookupZeroAlloc(t *testing.T) {
 	g := &replicatedParticipantGroup{
-		keyIdx:       make(map[string]uint32),
 		stagedTxns:   make(map[uint64]*replicatedStagedTxn),
 		resolvedTxns: make(map[uint64]bool),
 	}

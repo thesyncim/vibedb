@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"slices"
@@ -32,7 +33,7 @@ type coordinatorSourcePlan struct {
 	twoStageSpec  PartialAggSpec
 	windowMode    DistributedWindowMode
 	sources       coordinatorSources
-	fullyFiltered map[string]bool
+	fullyFiltered bytemap.Set
 }
 
 // planCoordinator is shared by execution and EXPLAIN. Every physical source is
@@ -43,7 +44,7 @@ func (e *Executor) planCoordinator(ctx context.Context, snap *Snapshot, q Query,
 
 // coordinatorSources decides how the shards send the tables of stmt.
 func (e *Executor) coordinatorSources(stmt *sqlast.SelectStmt) coordinatorSources {
-	var live map[string][]string
+	var live []coordinatorLiveTable
 	if !e.wholeDocuments {
 		live = coordinatorLiveColumns(stmt)
 	}
@@ -181,7 +182,7 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 			explanation.Planning.PlanNodes += routed.planning.PlanNodes
 			placement, _, _, _ := snap.plannerTableFor(tables[index])
 			filter, params := coordinatorSourceFilter(placement.Columns, bound.constraints)
-			if lf, ok := localFilters[tables[index]]; ok && lf.sql != "" {
+			if lf, ok := lookupCoordinatorLocalFilter(localFilters, tables[index]); ok && lf.sql != "" {
 				if filter == "" {
 					filter = " WHERE " + lf.sql
 				} else {
@@ -536,18 +537,99 @@ func operandCanonicalJSON(op sqlast.Operand, args []any) (string, bool) {
 	return "", false
 }
 
-// coordinatorCountTableRefs counts every physical table reference across
-// the entire SelectStmt graph.
-func coordinatorCountTableRefs(root *sqlast.SelectStmt) map[string]int {
-	counts := make(map[string]int)
+type coordinatorTableFilter struct {
+	table  string
+	filter coordinatorLocalFilter
+}
+
+func lookupCoordinatorLocalFilter(filters []coordinatorTableFilter, table string) (coordinatorLocalFilter, bool) {
+	for i := range filters {
+		if filters[i].table == table {
+			return filters[i].filter, true
+		}
+	}
+	return coordinatorLocalFilter{}, false
+}
+
+type coordinatorTableCount struct {
+	table string
+	count uint32
+}
+
+type coordinatorTableCounter struct {
+	fast     [8]coordinatorTableCount
+	n        int
+	overflow bytemap.Table[uint32]
+}
+
+func (c *coordinatorTableCounter) add(name string) {
+	if c.overflow.Len() > 0 {
+		if p, ok := c.overflow.GetPtrString(name); ok {
+			*p++
+		} else {
+			c.overflow.PutString(name, 1)
+		}
+		return
+	}
+	for i := range c.n {
+		if c.fast[i].table == name {
+			c.fast[i].count++
+			return
+		}
+	}
+	if c.n < len(c.fast) {
+		c.fast[c.n] = coordinatorTableCount{table: name, count: 1}
+		c.n++
+		return
+	}
+	c.overflow.Reserve(len(c.fast) * 2)
+	for i := range c.n {
+		c.overflow.PutString(c.fast[i].table, c.fast[i].count)
+	}
+	c.overflow.PutString(name, 1)
+}
+
+func (c *coordinatorTableCounter) get(name string) uint32 {
+	if c.overflow.Len() > 0 {
+		v, _ := c.overflow.GetString(name)
+		return v
+	}
+	for i := range c.n {
+		if c.fast[i].table == name {
+			return c.fast[i].count
+		}
+	}
+	return 0
+}
+
+func coordinatorCountTableRefsInto(root *sqlast.SelectStmt, counts *coordinatorTableCounter) {
 	_ = sqlast.WalkSelectStatements(root, func(s *sqlast.SelectStmt) error {
 		for i := range s.From {
 			if s.From[i].Kind == sqlast.RelationTable {
-				counts[s.From[i].Name]++
+				counts.add(s.From[i].Name)
 			}
 		}
 		return nil
 	})
+}
+
+// coordinatorCountTableRefs counts every physical table reference across
+// the entire SelectStmt graph.
+func coordinatorCountTableRefs(root *sqlast.SelectStmt) map[string]int {
+	var tc coordinatorTableCounter
+	coordinatorCountTableRefsInto(root, &tc)
+	if tc.overflow.Len() > 0 {
+		counts := make(map[string]int, tc.overflow.Len())
+		tc.overflow.Iterate(func(k []byte, v uint32) bool {
+			counts[string(k)] = int(v)
+			return true
+		})
+		return counts
+	}
+	counts := make(map[string]int, tc.n)
+	for i := range tc.n {
+		counts[tc.fast[i].table] = int(tc.fast[i].count)
+	}
 	return counts
 }
 
@@ -558,23 +640,30 @@ func coordinatorCountTableRefs(root *sqlast.SelectStmt) map[string]int {
 // (including self-joins and nested subqueries), sit on the nullable side of an
 // outer join, or participate in CTEs/set ops/correlations are conservatively
 // skipped.
-func coordinatorLocalSourceFilters(stmt *sqlast.SelectStmt, args []any) map[string]coordinatorLocalFilter {
+func coordinatorLocalSourceFilters(stmt *sqlast.SelectStmt, args []any) []coordinatorTableFilter {
 	filters, _ := coordinatorLocalSourceFiltersWithStatus(stmt, args)
 	return filters
 }
 
-func coordinatorLocalSourceFiltersWithStatus(stmt *sqlast.SelectStmt, args []any) (map[string]coordinatorLocalFilter, map[string]bool) {
+func coordinatorLocalSourceFiltersWithStatus(stmt *sqlast.SelectStmt, args []any) ([]coordinatorTableFilter, bytemap.Set) {
 	if stmt == nil || stmt.Set != nil || stmt.With != nil || stmt.Correlation != nil || stmt.Where == nil || len(stmt.From) == 0 {
-		return nil, nil
+		return nil, bytemap.Set{}
 	}
 	// Count occurrences of every physical table across the entire statement
 	// (including nested subqueries) and identify outer-nullable sources.
-	tableCount := coordinatorCountTableRefs(stmt)
-	nullable := make([]bool, len(stmt.From))
+	var tableCount coordinatorTableCounter
+	coordinatorCountTableRefsInto(stmt, &tableCount)
+	var nullableFast [8]bool
+	var nullable []bool
+	if len(stmt.From) <= len(nullableFast) {
+		nullable = nullableFast[:len(stmt.From)]
+	} else {
+		nullable = make([]bool, len(stmt.From))
+	}
 	hasRightOrFull := false
 	for i, ref := range stmt.From {
 		if ref.Kind != sqlast.RelationTable || ref.Query != nil {
-			return nil, nil
+			return nil, bytemap.Set{}
 		}
 		if i > 0 {
 			switch ref.Join {
@@ -595,25 +684,138 @@ func coordinatorLocalSourceFiltersWithStatus(stmt *sqlast.SelectStmt, args []any
 	}
 
 	type builder struct {
+		table   string
 		clauses []string
 		params  []shardservice.Param
 	}
-	type srcCol struct {
-		src int
-		col string
+	type constEntry struct {
+		src   int
+		col   string
+		param shardservice.Param
 	}
-	byTable := make(map[string]*builder)
+	var bFast [4]builder
+	builders := bFast[:0]
+	var byTableIdx bytemap.Table[uint32]
+	var seenEqBuf [8][64]byte
+	var seenEqLens [8]int
+	var seenEqN int
 	var seenEq bytemap.Set
 	var eqKeyBuf [128]byte
-	propagatedConsts := make(map[srcCol]shardservice.Param)
-	hasPushedDirect := make([]bool, len(stmt.From))
-	unpushedLocal := make([]bool, len(stmt.From))
+	var srcColBuf [128]byte
+	var cFast [8]constEntry
+	consts := cFast[:0]
+	var constIdx bytemap.Table[uint32]
+	var pushedFast [8]bool
+	var unpushedFast [8]bool
+	var hasPushedDirect, unpushedLocal []bool
+	if len(stmt.From) <= len(pushedFast) {
+		hasPushedDirect = pushedFast[:len(stmt.From)]
+		unpushedLocal = unpushedFast[:len(stmt.From)]
+	} else {
+		hasPushedDirect = make([]bool, len(stmt.From))
+		unpushedLocal = make([]bool, len(stmt.From))
+	}
 
+	tableIsUnique := func(table string) bool {
+		return tableCount.get(table) == 1
+	}
+	markEqSeen := func(kb []byte) bool {
+		if seenEq.Len() > 0 {
+			return seenEq.Add(kb)
+		}
+		for i := range seenEqN {
+			if seenEqLens[i] == len(kb) && string(seenEqBuf[i][:seenEqLens[i]]) == string(kb) {
+				return false
+			}
+		}
+		if seenEqN < len(seenEqBuf) && len(kb) <= len(seenEqBuf[0]) {
+			copy(seenEqBuf[seenEqN][:], kb)
+			seenEqLens[seenEqN] = len(kb)
+			seenEqN++
+			return true
+		}
+		seenEq.Reserve(seenEqN*2 + 4)
+		for i := range seenEqN {
+			seenEq.Add(seenEqBuf[i][:seenEqLens[i]])
+		}
+		return seenEq.Add(kb)
+	}
+	putConst := func(src int, col string, param shardservice.Param) {
+		if constIdx.Len() > 0 {
+			kb := binary.LittleEndian.AppendUint32(srcColBuf[:0], uint32(src))
+			kb = append(kb, col...)
+			if idx, ok := constIdx.Get(kb); ok {
+				consts[idx].param = param
+				return
+			}
+			idx := uint32(len(consts))
+			consts = append(consts, constEntry{src: src, col: col, param: param})
+			constIdx.Put(kb, idx)
+			return
+		}
+		for i := range consts {
+			if consts[i].src == src && consts[i].col == col {
+				consts[i].param = param
+				return
+			}
+		}
+		consts = append(consts, constEntry{src: src, col: col, param: param})
+		if len(consts) >= 16 {
+			constIdx.Reserve(len(consts) * 2)
+			for i := range consts {
+				kb := binary.LittleEndian.AppendUint32(srcColBuf[:0], uint32(consts[i].src))
+				kb = append(kb, consts[i].col...)
+				constIdx.Put(kb, uint32(i))
+			}
+		}
+	}
+	getConst := func(src int, col string) (shardservice.Param, bool) {
+		if len(consts) == 0 {
+			return shardservice.Param{}, false
+		}
+		if constIdx.Len() > 0 {
+			kb := binary.LittleEndian.AppendUint32(srcColBuf[:0], uint32(src))
+			kb = append(kb, col...)
+			if idx, ok := constIdx.Get(kb); ok {
+				return consts[idx].param, true
+			}
+			return shardservice.Param{}, false
+		}
+		for i := range consts {
+			if consts[i].src == src && consts[i].col == col {
+				return consts[i].param, true
+			}
+		}
+		return shardservice.Param{}, false
+	}
 	addClause := func(table, clause string, params []shardservice.Param) {
-		b, ok := byTable[table]
-		if !ok {
-			b = &builder{}
-			byTable[table] = b
+		var b *builder
+		if byTableIdx.Len() > 0 {
+			if idx, ok := byTableIdx.GetString(table); ok {
+				b = &builders[idx]
+			} else {
+				idx = uint32(len(builders))
+				builders = append(builders, builder{table: table})
+				byTableIdx.PutString(table, idx)
+				b = &builders[idx]
+			}
+		} else {
+			for i := range builders {
+				if builders[i].table == table {
+					b = &builders[i]
+					break
+				}
+			}
+			if b == nil {
+				builders = append(builders, builder{table: table})
+				if len(builders) >= 16 {
+					byTableIdx.Reserve(len(builders) * 2)
+					for i := range builders {
+						byTableIdx.PutString(builders[i].table, uint32(i))
+					}
+				}
+				b = &builders[len(builders)-1]
+			}
 		}
 		b.clauses = append(b.clauses, clause)
 		b.params = append(b.params, params...)
@@ -623,7 +825,7 @@ func coordinatorLocalSourceFiltersWithStatus(stmt *sqlast.SelectStmt, args []any
 			return
 		}
 		table := stmt.From[src].Name
-		if tableCount[table] != 1 {
+		if !tableIsUnique(table) {
 			return
 		}
 		kb := append(eqKeyBuf[:0], table...)
@@ -636,7 +838,7 @@ func coordinatorLocalSourceFiltersWithStatus(stmt *sqlast.SelectStmt, args []any
 			kb = append(kb, 0)
 		}
 		kb = append(kb, param.Bytes...)
-		if !seenEq.Add(kb) {
+		if !markEqSeen(kb) {
 			return
 		}
 		addClause(table, quoteSQLIdentifier(colKey)+" = ?", []shardservice.Param{param})
@@ -678,7 +880,7 @@ func coordinatorLocalSourceFiltersWithStatus(stmt *sqlast.SelectStmt, args []any
 			return
 		}
 		table := stmt.From[src].Name
-		if tableCount[table] != 1 {
+		if !tableIsUnique(table) {
 			markUnpushed(e)
 			return
 		}
@@ -703,7 +905,7 @@ func coordinatorLocalSourceFiltersWithStatus(stmt *sqlast.SelectStmt, args []any
 				return
 			}
 			if e.Op == sqlast.OpEq {
-				propagatedConsts[srcCol{src: src, col: colKey}] = param
+				putConst(src, colKey, param)
 				addEqConst(src, colKey, param, true)
 				return
 			}
@@ -766,10 +968,10 @@ func coordinatorLocalSourceFiltersWithStatus(stmt *sqlast.SelectStmt, args []any
 				continue
 			}
 			colKey := e.Path.Segments[0].Key
-			propagatedConsts[srcCol{src: src, col: colKey}] = param
+			putConst(src, colKey, param)
 			addEqConst(src, colKey, param, false)
 		}
-		if !hasRightOrFull && len(propagatedConsts) > 0 {
+		if !hasRightOrFull && len(consts) > 0 {
 			for i := 1; i < len(stmt.From); i++ {
 				ref := stmt.From[i]
 				if (ref.Join != sqlast.JoinInner && ref.Join != sqlast.JoinLeft) || ref.On == nil {
@@ -782,9 +984,9 @@ func coordinatorLocalSourceFiltersWithStatus(stmt *sqlast.SelectStmt, args []any
 						k.Left.Segments[0].IsIndex || k.Right.Segments[0].IsIndex {
 						continue
 					}
-					if param, ok := propagatedConsts[srcCol{src: k.Left.Source, col: k.Left.Segments[0].Key}]; ok {
+					if param, ok := getConst(k.Left.Source, k.Left.Segments[0].Key); ok {
 						rCol := k.Right.Segments[0].Key
-						propagatedConsts[srcCol{src: k.Right.Source, col: rCol}] = param
+						putConst(k.Right.Source, rCol, param)
 						addEqConst(k.Right.Source, rCol, param, false)
 					}
 				}
@@ -792,23 +994,24 @@ func coordinatorLocalSourceFiltersWithStatus(stmt *sqlast.SelectStmt, args []any
 		}
 	}
 
-	if len(byTable) == 0 {
-		return nil, nil
+	if len(builders) == 0 {
+		return nil, bytemap.Set{}
 	}
-	out := make(map[string]coordinatorLocalFilter, len(byTable))
-	for table, b := range byTable {
-		out[table] = coordinatorLocalFilter{
-			sql:    strings.Join(b.clauses, " AND "),
-			params: b.params,
+	out := make([]coordinatorTableFilter, len(builders))
+	for i := range builders {
+		b := &builders[i]
+		out[i] = coordinatorTableFilter{
+			table: b.table,
+			filter: coordinatorLocalFilter{
+				sql:    strings.Join(b.clauses, " AND "),
+				params: b.params,
+			},
 		}
 	}
-	var fullyFiltered map[string]bool
+	var fullyFiltered bytemap.Set
 	for i, ref := range stmt.From {
-		if !nullable[i] && tableCount[ref.Name] == 1 && hasPushedDirect[i] && !unpushedLocal[i] {
-			if fullyFiltered == nil {
-				fullyFiltered = make(map[string]bool)
-			}
-			fullyFiltered[ref.Name] = true
+		if !nullable[i] && tableIsUnique(ref.Name) && hasPushedDirect[i] && !unpushedLocal[i] {
+			fullyFiltered.AddString(ref.Name)
 		}
 	}
 	return out, fullyFiltered
@@ -1028,11 +1231,25 @@ type coordinatorSources struct {
 	ordinals bool // the last column holds the table's ordinal
 }
 
-func newCoordinatorSources(tables []string, live map[string][]string) coordinatorSources {
+type coordinatorLiveTable struct {
+	table string
+	cols  []string
+}
+
+func lookupCoordinatorLiveTable(live []coordinatorLiveTable, table string) ([]string, bool) {
+	for i := range live {
+		if live[i].table == table {
+			return live[i].cols, true
+		}
+	}
+	return nil, false
+}
+
+func newCoordinatorSources(tables []string, live []coordinatorLiveTable) coordinatorSources {
 	s := coordinatorSources{tables: tables, columns: make([][]string, len(tables))}
 	for i, table := range tables {
 		width := 1
-		if columns, ok := live[table]; ok && len(columns) <= coordinatorMaxProjectedColumns {
+		if columns, ok := lookupCoordinatorLiveTable(live, table); ok && len(columns) <= coordinatorMaxProjectedColumns {
 			s.columns[i] = append([]string{}, columns...)
 			width = len(columns)
 		}
@@ -1044,13 +1261,16 @@ func newCoordinatorSources(tables []string, live map[string][]string) coordinato
 }
 
 // joinColumns returns every table's live columns, or nil where the shards send
-// whole documents of a table.
+// whole documents of a table. The map is built solely at the query package
+// call boundary (query.PrepareTableBatchJoin).
 func (s *coordinatorSources) joinColumns() map[string][]string {
-	columns := make(map[string][]string, len(s.tables))
-	for i, table := range s.tables {
+	for i := range s.tables {
 		if s.columns[i] == nil {
 			return nil
 		}
+	}
+	columns := make(map[string][]string, len(s.tables))
+	for i, table := range s.tables {
 		columns[table] = s.columns[i]
 	}
 	return columns
@@ -1100,24 +1320,83 @@ func (s *coordinatorSources) fragment(table string, index int) string {
 // exactly those top-level columns (including []string{} when zero columns are
 // needed, e.g. SELECT COUNT(*)). Any table omitted from the map (or nil return)
 // must fall back to the full document.
-func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
+func coordinatorLiveColumns(root *sqlast.SelectStmt) []coordinatorLiveTable {
 	if root == nil {
 		return nil
 	}
 
-	tableCols := make(map[string]map[string]struct{})
-	wildcardTable := make(map[string]bool)
-	visitedCTE := make(map[*sqlast.SelectStmt]bool)
-	visitedStmt := make(map[*sqlast.SelectStmt]bool)
-	failClosed := false
+	type liveTableEntry struct {
+		table    string
+		wildcard bool
+		cols     []string
+		colSet   bytemap.Set
+	}
+	var (
+		tableIdx       bytemap.Table[uint32]
+		entries        []liveTableEntry
+		visitedCTEFast [8]*sqlast.SelectStmt
+		visitedCTEN    int
+		visitedCTEMap  map[*sqlast.SelectStmt]bool
+		visitedFast    [8]*sqlast.SelectStmt
+		visitedN       int
+		visitedMap     map[*sqlast.SelectStmt]bool
+		failClosed     bool
+	)
 
-	ensureTable := func(name string) map[string]struct{} {
-		cols, ok := tableCols[name]
-		if !ok {
-			cols = make(map[string]struct{})
-			tableCols[name] = cols
+	markVisited := func(s *sqlast.SelectStmt, fast *[8]*sqlast.SelectStmt, n *int, overflow *map[*sqlast.SelectStmt]bool) bool {
+		if *overflow != nil {
+			if (*overflow)[s] {
+				return false
+			}
+			(*overflow)[s] = true
+			return true
 		}
-		return cols
+		for i := range *n {
+			if fast[i] == s {
+				return false
+			}
+		}
+		if *n < len(fast) {
+			fast[*n] = s
+			*n++
+			return true
+		}
+		m := make(map[*sqlast.SelectStmt]bool, len(fast)+4)
+		for i := range len(fast) {
+			m[fast[i]] = true
+		}
+		m[s] = true
+		*overflow = m
+		return true
+	}
+
+	ensureTable := func(name string) *liveTableEntry {
+		if idx, ok := tableIdx.GetString(name); ok {
+			return &entries[idx]
+		}
+		idx := uint32(len(entries))
+		entries = append(entries, liveTableEntry{table: name})
+		tableIdx.PutString(name, idx)
+		return &entries[idx]
+	}
+
+	addEntryCol := func(e *liveTableEntry, key string) {
+		if e.colSet.Len() > 0 {
+			if e.colSet.AddString(key) {
+				e.cols = append(e.cols, key)
+			}
+			return
+		}
+		if slices.Contains(e.cols, key) {
+			return
+		}
+		e.cols = append(e.cols, key)
+		if len(e.cols) >= 16 {
+			e.colSet.Reserve(len(e.cols) * 2)
+			for _, c := range e.cols {
+				e.colSet.AddString(c)
+			}
+		}
 	}
 
 	markSourceTargetWildcard := func(stmt *sqlast.SelectStmt, source int) {
@@ -1127,8 +1406,7 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 		}
 		ref := stmt.From[source]
 		if ref.Kind == sqlast.RelationTable {
-			ensureTable(ref.Name)
-			wildcardTable[ref.Name] = true
+			ensureTable(ref.Name).wildcard = true
 			return
 		}
 		// Missingness / containment semantics on a derived/CTE column can
@@ -1147,17 +1425,17 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 			// expose is already recorded against the base tables they read.
 			return
 		}
-		cols := ensureTable(ref.Name)
+		e := ensureTable(ref.Name)
 		if len(segments) == 0 || segments[0].IsIndex {
-			wildcardTable[ref.Name] = true
+			e.wildcard = true
 			return
 		}
 		key := segments[0].Key
 		if !isSafeProjectedColumnName(key) {
-			wildcardTable[ref.Name] = true
+			e.wildcard = true
 			return
 		}
-		cols[key] = struct{}{}
+		addEntryCol(e, key)
 	}
 
 	var walkSelect func(s *sqlast.SelectStmt, ancestors []*sqlast.SelectStmt, extraCorr *sqlast.CorrelationSpec, inExists bool)
@@ -1165,10 +1443,9 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 	var walkSet func(e *sqlast.SetExpr, ancestors []*sqlast.SelectStmt, extraCorr *sqlast.CorrelationSpec)
 
 	walkCTE = func(cteQuery *sqlast.SelectStmt) {
-		if cteQuery == nil || visitedCTE[cteQuery] || failClosed {
+		if cteQuery == nil || failClosed || !markVisited(cteQuery, &visitedCTEFast, &visitedCTEN, &visitedCTEMap) {
 			return
 		}
-		visitedCTE[cteQuery] = true
 		walkSelect(cteQuery, nil, nil, false)
 	}
 
@@ -1189,8 +1466,7 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 			ref := e.Table.Ref
 			switch ref.Kind {
 			case sqlast.RelationTable:
-				ensureTable(ref.Name)
-				wildcardTable[ref.Name] = true
+				ensureTable(ref.Name).wildcard = true
 			case sqlast.RelationCTE:
 				walkCTE(ref.Query)
 			case sqlast.RelationDerived:
@@ -1212,10 +1488,9 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 		if s == nil || failClosed {
 			return
 		}
-		if visitedStmt[s] {
+		if !markVisited(s, &visitedFast, &visitedN, &visitedMap) {
 			return
 		}
-		visitedStmt[s] = true
 
 		if s.With != nil {
 			for _, cte := range s.With.CTEs {
@@ -1487,20 +1762,20 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) map[string][]string {
 	}
 
 	walkSelect(root, nil, nil, false)
-	if failClosed || len(tableCols) == 0 {
+	if failClosed || len(entries) == 0 {
 		return nil
 	}
-	out := make(map[string][]string, len(tableCols))
-	for table, colSet := range tableCols {
-		if wildcardTable[table] || len(colSet) > coordinatorMaxProjectedColumns {
+	out := make([]coordinatorLiveTable, 0, len(entries))
+	for i := range entries {
+		e := &entries[i]
+		if e.wildcard || len(e.cols) > coordinatorMaxProjectedColumns {
 			continue
 		}
-		cols := make([]string, 0, len(colSet))
-		for c := range colSet {
-			cols = append(cols, c)
+		slices.Sort(e.cols)
+		if e.cols == nil {
+			e.cols = []string{}
 		}
-		slices.Sort(cols)
-		out[table] = cols
+		out = append(out, coordinatorLiveTable{table: e.table, cols: e.cols})
 	}
 	return out
 }

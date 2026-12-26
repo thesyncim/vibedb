@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -26,33 +27,49 @@ const (
 	maxSequenceDirectoryOp = 64
 )
 
+type clusterSequenceSnap struct {
+	index bytemap.Table[uint32]
+	seqs  []*sequence.Sequence
+}
+
 // clusterSequences finds the cluster's sequences. Each is one record of the
 // replicated catalog, and a reservation replaces the exact record it was
 // computed from, so gateways never hand out the same value and no gateway
 // has to survive. A gateway without a replicated catalog has none.
 type clusterSequences struct {
-	catalog  DistributedProcedureStore
-	liveSnap atomic.Pointer[map[string]*sequence.Sequence]
-	mu       sync.Mutex
-	live     map[string]*sequence.Sequence
+	catalog   DistributedProcedureStore
+	liveSnap  atomic.Pointer[clusterSequenceSnap]
+	mu        sync.Mutex
+	liveIndex bytemap.Table[uint32]
+	liveNames []string
+	liveSeqs  []*sequence.Sequence
 }
 
 func newClusterSequences(catalog DistributedProcedureStore) *clusterSequences {
-	c := &clusterSequences{catalog: catalog, live: make(map[string]*sequence.Sequence)}
-	c.publishLiveLocked()
-	return c
+	return &clusterSequences{catalog: catalog}
 }
 
 func (c *clusterSequences) publishLiveLocked() {
-	if len(c.live) == 0 {
+	if len(c.liveSeqs) == 0 {
 		c.liveSnap.Store(nil)
 		return
 	}
-	clone := make(map[string]*sequence.Sequence, len(c.live))
-	for k, v := range c.live {
-		clone[k] = v
+	snap := &clusterSequenceSnap{
+		seqs: make([]*sequence.Sequence, 0, len(c.liveSeqs)),
 	}
-	c.liveSnap.Store(&clone)
+	snap.index.Reserve(len(c.liveSeqs))
+	for i, seq := range c.liveSeqs {
+		if seq == nil {
+			continue
+		}
+		snap.index.PutString(c.liveNames[i], uint32(len(snap.seqs)))
+		snap.seqs = append(snap.seqs, seq)
+	}
+	if len(snap.seqs) == 0 {
+		c.liveSnap.Store(nil)
+		return
+	}
+	c.liveSnap.Store(snap)
 }
 
 func (b *PostgreSQLBackend) clusterSequences() *clusterSequences {
@@ -110,7 +127,9 @@ func (c *clusterSequences) load(ctx context.Context, name string) (sequence.Stat
 func (c *clusterSequences) find(ctx context.Context, name string) (*sequence.Sequence, error) {
 	var seq *sequence.Sequence
 	if snap := c.liveSnap.Load(); snap != nil {
-		seq = (*snap)[name]
+		if idx, ok := snap.index.GetString(name); ok {
+			seq = snap.seqs[idx]
+		}
 	}
 	if seq != nil || c.catalog == nil {
 		return seq, nil
@@ -125,24 +144,48 @@ func (c *clusterSequences) find(ctx context.Context, name string) (*sequence.Seq
 func (c *clusterSequences) adopt(name string, state sequence.State) *sequence.Sequence {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if seq := c.live[name]; seq != nil && seq.Is(state.ID) {
+	if idx, ok := c.liveIndex.GetString(name); ok {
+		if seq := c.liveSeqs[idx]; seq != nil && seq.Is(state.ID) {
+			return seq
+		}
+		seq := sequence.New(name, state, c)
+		c.liveSeqs[idx] = seq
+		c.publishLiveLocked()
 		return seq
 	}
 	seq := sequence.New(name, state, c)
-	if c.live == nil {
-		c.live = make(map[string]*sequence.Sequence)
-	}
-	c.live[name] = seq
+	idx := uint32(len(c.liveSeqs))
+	c.liveNames = append(c.liveNames, name)
+	c.liveSeqs = append(c.liveSeqs, seq)
+	c.liveIndex.PutString(name, idx)
 	c.publishLiveLocked()
 	return seq
 }
 
+func (c *clusterSequences) removeLiveLocked(name string) *sequence.Sequence {
+	idx, ok := c.liveIndex.DeleteString(name)
+	if !ok {
+		return nil
+	}
+	removed := c.liveSeqs[idx]
+	last := len(c.liveSeqs) - 1
+	if int(idx) < last {
+		lastName := c.liveNames[last]
+		c.liveNames[idx] = lastName
+		c.liveSeqs[idx] = c.liveSeqs[last]
+		c.liveIndex.PutString(lastName, idx)
+	}
+	c.liveNames[last] = ""
+	c.liveSeqs[last] = nil
+	c.liveNames = c.liveNames[:last]
+	c.liveSeqs = c.liveSeqs[:last]
+	c.publishLiveLocked()
+	return removed
+}
+
 func (c *clusterSequences) forget(name string) {
 	c.mu.Lock()
-	if _, ok := c.live[name]; ok {
-		delete(c.live, name)
-		c.publishLiveLocked()
-	}
+	c.removeLiveLocked(name)
 	c.mu.Unlock()
 }
 
@@ -203,11 +246,7 @@ func (c *clusterSequences) drop(ctx context.Context, name string, id uint64) (dr
 			continue
 		}
 		c.mu.Lock()
-		seq := c.live[name]
-		if seq != nil {
-			delete(c.live, name)
-			c.publishLiveLocked()
-		}
+		seq := c.removeLiveLocked(name)
 		c.mu.Unlock()
 		if seq != nil {
 			seq.Lock()
@@ -488,11 +527,24 @@ func (s *postgresSession) sequenceExists(st *sessionDDLState, name string) bool 
 	return staged != nil || seq != nil
 }
 
+type sequenceStateEntry struct {
+	name    string
+	state   sequence.State
+	deleted bool
+}
+
 // sequenceStates returns every sequence st's transaction sees.
-func (s *postgresSession) sequenceStates(ctx context.Context, st *sessionDDLState) (map[string]sequence.State, error) {
-	states := make(map[string]sequence.State)
+func (s *postgresSession) sequenceStates(ctx context.Context, st *sessionDDLState) ([]sequenceStateEntry, error) {
+	var (
+		entries []sequenceStateEntry
+		index   bytemap.Table[uint32]
+	)
 	if s.backend != nil {
-		if err := s.backend.clusterSequences().all(ctx, func(name string, state sequence.State) { states[name] = state }); err != nil {
+		if err := s.backend.clusterSequences().all(ctx, func(name string, state sequence.State) {
+			idx := uint32(len(entries))
+			entries = append(entries, sequenceStateEntry{name: name, state: state})
+			index.PutString(name, idx)
+		}); err != nil {
 			return nil, err
 		}
 	}
@@ -500,14 +552,24 @@ func (s *postgresSession) sequenceStates(ctx context.Context, st *sessionDDLStat
 		for i := range st.seqEntries {
 			e := &st.seqEntries[i]
 			if e.droppedID != 0 {
-				delete(states, e.name)
+				if idx, ok := index.GetString(e.name); ok {
+					entries[idx].deleted = true
+				}
 			}
 			if e.staged != nil {
-				states[e.name] = e.staged.Position()
+				pos := e.staged.Position()
+				if idx, ok := index.GetString(e.name); ok {
+					entries[idx].state = pos
+					entries[idx].deleted = false
+				} else {
+					idx = uint32(len(entries))
+					entries = append(entries, sequenceStateEntry{name: e.name, state: pos})
+					index.PutString(e.name, idx)
+				}
 			}
 		}
 	}
-	return states, nil
+	return entries, nil
 }
 
 // Sequences lists the sequences for the PostgreSQL catalogs.
@@ -517,10 +579,16 @@ func (s *postgresSession) Sequences(ctx context.Context) ([]driver.SequenceInfo,
 		return nil, err
 	}
 	out := make([]driver.SequenceInfo, 0, len(states))
-	for name, state := range states {
-		info := sequenceInfo(name, state)
+	for i := range states {
+		if states[i].deleted {
+			continue
+		}
+		info := sequenceInfo(states[i].name, states[i].state)
 		info.Catalog = s.database
 		out = append(out, info)
+	}
+	if len(out) == 0 {
+		return nil, nil
 	}
 	slices.SortFunc(out, func(a, b driver.SequenceInfo) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
@@ -618,9 +686,9 @@ func (s *postgresSession) executeSequenceDDL(ctx context.Context, st *sessionDDL
 					return err
 				}
 			}
-		} else {
-			for table, constraints := range s.sequenceTables(nil) {
-				if err := constraints.CheckSequenceUnused(name, table); err != nil {
+		} else if snap := s.currentClusterSnapshot(); snap != nil {
+			for _, profile := range snap.ReplicatedTableProfiles() {
+				if err := snap.declaredTableConstraints(profile.Table).CheckSequenceUnused(name, profile.Table); err != nil {
 					return err
 				}
 			}
@@ -676,30 +744,11 @@ func (s *postgresSession) createSequence(ctx context.Context, st *sessionDDLStat
 	return err
 }
 
-// sequenceTables returns the rules of the committed catalog's tables.
-func (s *postgresSession) sequenceTables(st *sessionDDLState) map[string]*driver.ClusterTableConstraints {
-	if st != nil {
-		tables := make(map[string]*driver.ClusterTableConstraints, len(st.tableEntries))
-		for i := range st.tableEntries {
-			e := &st.tableEntries[i]
-			if e.flags&ddlTblShadow != 0 {
-				tables[e.name] = e.constraints
-			}
-		}
-		return tables
-	}
+func (s *postgresSession) currentClusterSnapshot() *Snapshot {
 	if s.backend == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
 		return nil
 	}
-	snap := s.backend.Executor.catalog.Current()
-	if snap == nil {
-		return nil
-	}
-	tables := make(map[string]*driver.ClusterTableConstraints)
-	for _, profile := range snap.ReplicatedTableProfiles() {
-		tables[profile.Table] = snap.declaredTableConstraints(profile.Table)
-	}
-	return tables
+	return s.backend.Executor.catalog.Current()
 }
 
 // checkSequenceOwner reports whether the column OWNED BY names exists.
@@ -707,19 +756,28 @@ func (s *postgresSession) checkSequenceOwner(st *sessionDDLState, opts sqlast.Se
 	if !opts.HasOwnedBy || opts.OwnedByNone {
 		return nil
 	}
-	var constraints *driver.ClusterTableConstraints
-	var ok bool
 	if st != nil {
-		if e, exists := st.tableEntry(opts.OwnedByTable); exists && e.flags&ddlTblShadow != 0 {
-			constraints, ok = e.constraints, true
+		e, ok := st.tableEntry(opts.OwnedByTable)
+		if !ok || e.flags&ddlTblShadow == 0 {
+			return fmt.Errorf("%w: %q", driver.ErrTableNotFound, opts.OwnedByTable)
 		}
-	} else {
-		constraints, ok = s.sequenceTables(nil)[opts.OwnedByTable]
+		return e.constraints.CheckSequenceOwner(opts)
 	}
-	if !ok {
+	snap := s.currentClusterSnapshot()
+	if snap == nil {
 		return fmt.Errorf("%w: %q", driver.ErrTableNotFound, opts.OwnedByTable)
 	}
-	return constraints.CheckSequenceOwner(opts)
+	found := false
+	for _, profile := range snap.ReplicatedTableProfiles() {
+		if profile.Table == opts.OwnedByTable {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("%w: %q", driver.ErrTableNotFound, opts.OwnedByTable)
+	}
+	return snap.declaredTableConstraints(opts.OwnedByTable).CheckSequenceOwner(opts)
 }
 
 // followTableDDL applies a table statement to the sequences its columns
@@ -765,7 +823,11 @@ func (s *postgresSession) changeOwnedSequences(ctx context.Context, st *sessionD
 	if err != nil {
 		return err
 	}
-	for name, state := range states {
+	for i := range states {
+		if states[i].deleted {
+			continue
+		}
+		name, state := states[i].name, states[i].state
 		if state.OwnerTable == "" || !slices.Contains(tables, state.OwnerTable) || column != "" && state.OwnerColumn != column {
 			continue
 		}

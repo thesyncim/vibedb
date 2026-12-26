@@ -79,10 +79,10 @@ func TestCoordinatorLocalFilterSkippedWhenTableReferencedInSubquery(t *testing.T
 		t.Fatalf("Prepare correlated JOIN EXISTS: %v", err)
 	}
 	filters := coordinatorLocalSourceFilters(prepared.statement.Select, nil)
-	if _, pushedItems := filters["items"]; pushedItems {
+	if _, pushedItems := lookupCoordinatorLocalFilter(filters, "items"); pushedItems {
 		t.Fatalf("items local filter MUST NOT be pushed when referenced in EXISTS subquery: %+v", filters)
 	}
-	if lf, pushedLinks := filters["links"]; !pushedLinks || !strings.Contains(lf.sql, `"tier" = ?`) {
+	if lf, pushedLinks := lookupCoordinatorLocalFilter(filters, "links"); !pushedLinks || !strings.Contains(lf.sql, `"tier" = ?`) {
 		t.Fatalf("single-reference table links should still receive local filter pushdown: %+v", filters)
 	}
 	spExists, err := executor.planCoordinator(t.Context(), snap, Query{SQL: corrJoinExistsSQL, Class: ClassBatch}, prepared, DefaultProfiles()[ClassBatch], nil)
@@ -129,7 +129,7 @@ func TestCoordinatorLocalFilterSkippedWhenTableReferencedInSubquery(t *testing.T
 	if err != nil {
 		t.Fatalf("Prepare IN: %v", err)
 	}
-	if lf := coordinatorLocalSourceFilters(prepIn.statement.Select, nil); lf["items"].sql != "" {
+	if lf, _ := lookupCoordinatorLocalFilter(coordinatorLocalSourceFilters(prepIn.statement.Select, nil), "items"); lf.sql != "" {
 		t.Fatalf("items filter pushed despite IN subquery self-reference: %+v", lf)
 	}
 	resIn, err := executor.Query(t.Context(), Query{SQL: inSQL, Class: ClassBatch})
@@ -153,7 +153,7 @@ func TestCoordinatorLocalFilterSkippedWhenTableReferencedInSubquery(t *testing.T
 	if err != nil {
 		t.Fatalf("Prepare scalar subquery: %v", err)
 	}
-	if lf := coordinatorLocalSourceFilters(prepScalar.statement.Select, nil); lf["items"].sql != "" {
+	if lf, _ := lookupCoordinatorLocalFilter(coordinatorLocalSourceFilters(prepScalar.statement.Select, nil), "items"); lf.sql != "" {
 		t.Fatalf("items filter pushed despite scalar subquery self-reference: %+v", lf)
 	}
 	resScalar, err := executor.Query(t.Context(), Query{SQL: scalarSubSQL, Class: ClassBatch})
@@ -196,7 +196,7 @@ func TestCoordinatorLocalFilterSkippedWhenTableReferencedInSubquery(t *testing.T
 			if counts["items"] < 2 {
 				t.Fatalf("%s: coordinatorCountTableRefs[items] = %d, want >= 2", tc.name, counts["items"])
 			}
-			if lf := coordinatorLocalSourceFilters(p.statement.Select, nil); lf["items"].sql != "" {
+			if lf, _ := lookupCoordinatorLocalFilter(coordinatorLocalSourceFilters(p.statement.Select, nil), "items"); lf.sql != "" {
 				t.Fatalf("%s: items filter must not be pushed: %+v", tc.name, lf)
 			}
 		})
@@ -215,7 +215,7 @@ func TestCoordinatorLocalFilterSkippedWhenTableReferencedInSubquery(t *testing.T
 		Where:  whereActive,
 		Having: &sqlast.Expr{Kind: sqlast.ExprExists, Subquery: subItems},
 	}
-	if lf := coordinatorLocalSourceFilters(havingStmt, nil); lf["items"].sql != "" {
+	if lf, _ := lookupCoordinatorLocalFilter(coordinatorLocalSourceFilters(havingStmt, nil), "items"); lf.sql != "" {
 		t.Fatalf("HAVING subquery failed to block items filter pushdown: %+v", lf)
 	}
 	onStmt := &sqlast.SelectStmt{
@@ -230,7 +230,7 @@ func TestCoordinatorLocalFilterSkippedWhenTableReferencedInSubquery(t *testing.T
 		},
 		Where: whereActive,
 	}
-	if lf := coordinatorLocalSourceFilters(onStmt, nil); lf["items"].sql != "" {
+	if lf, _ := lookupCoordinatorLocalFilter(coordinatorLocalSourceFilters(onStmt, nil), "items"); lf.sql != "" {
 		t.Fatalf("JOIN ON subquery failed to block items filter pushdown: %+v", lf)
 	}
 }

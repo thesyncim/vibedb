@@ -276,7 +276,7 @@ func TestCoordinatorLiveColumnsExhaustive(t *testing.T) {
 			}
 			got := coordinatorLiveColumns(stmt)
 			for table, want := range tc.wantCols {
-				cols, ok := got[table]
+				cols, ok := lookupCoordinatorLiveTable(got, table)
 				if !ok {
 					t.Fatalf("table %q omitted (treated as wildcard), want projected %v; got=%v", table, want, got)
 				}
@@ -301,7 +301,7 @@ func TestCoordinatorLiveColumnsExhaustive(t *testing.T) {
 				}
 			}
 			for _, table := range tc.wantWildcard {
-				if cols, ok := got[table]; ok {
+				if cols, ok := lookupCoordinatorLiveTable(got, table); ok {
 					t.Fatalf("table %q unexpectedly projected to %v, must read the full document", table, cols)
 				}
 				sources := newCoordinatorSources([]string{table}, got)

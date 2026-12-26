@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	queryplanner "github.com/thesyncim/vibedb/planner"
@@ -221,7 +222,11 @@ func (e *Executor) queryCoordinator(ctx context.Context, snap *Snapshot, q Query
 	if memory.Active() {
 		memPtr = &memory
 	}
-	rows, err := evalCoordinatorRowsWithStats(ctx, compiled, prepared.statement.Select, snap, tables, &sourcePlan.sources, sourcePlan.fullyFiltered, received, profile, memPtr, &cancel, args)
+	var ff *bytemap.Set
+	if sourcePlan.fullyFiltered.Len() > 0 {
+		ff = &sourcePlan.fullyFiltered
+	}
+	rows, err := evalCoordinatorRowsWithStats(ctx, compiled, prepared.statement.Select, snap, tables, &sourcePlan.sources, ff, received, profile, memPtr, &cancel, args)
 	if err != nil {
 		return nil, err
 	}
@@ -421,7 +426,7 @@ func evalCoordinatorRowsWithStats(
 	snap *Snapshot,
 	tables []string,
 	sources *coordinatorSources,
-	fullyFiltered map[string]bool,
+	fullyFiltered *bytemap.Set,
 	received []colwire.Rows, // the rows each shard sent
 	profile Profile,
 	memory *nodemem.Reservation,
@@ -744,7 +749,7 @@ func optimizeCoordinatorStatementJoins(
 	snap *Snapshot,
 	tables []string,
 	tableCounts []int,
-	fullyFiltered map[string]bool,
+	fullyFiltered *bytemap.Set,
 ) error {
 	if compiled == nil {
 		return nil
@@ -762,7 +767,7 @@ func optimizeCoordinatorStatementJoins(
 		if !ok {
 			return queryplanner.JoinTableStats{}, false, false
 		}
-		return stats, hasActual && fullyFiltered[table], true
+		return stats, hasActual && fullyFiltered != nil && fullyFiltered.HasString(table), true
 	})
 }
 

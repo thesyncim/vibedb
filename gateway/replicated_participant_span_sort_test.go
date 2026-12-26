@@ -149,13 +149,15 @@ func TestRangeChecksStreamInBoundedMemory(t *testing.T) {
 	const relation = 7
 	s := &ReplicatedShardParticipantStore{scratchDir: t.TempDir()}
 	snap := &Snapshot{}
-	s.catalogIndex.Store(&replicatedParticipantCatalogIndex{
+	catIdx := &replicatedParticipantCatalogIndex{
 		generation: snap.Generation(),
-		profiles: map[string]replicatedParticipantTableInfo{
-			table: {profile: ReplicatedTableProfile{Table: table, Relation: relation}},
+		profiles: []replicatedParticipantTableInfo{
+			{profile: ReplicatedTableProfile{Table: table, Relation: relation}},
 		},
-	})
-	g := &replicatedParticipantGroup{keyIdx: map[string]uint32{}}
+	}
+	catIdx.profileIndex.PutString(table, 0)
+	s.catalogIndex.Store(catIdx)
+	g := &replicatedParticipantGroup{}
 
 	const n = 120_000
 	reads := acquireTxnReadLog()
@@ -227,13 +229,15 @@ func TestRangeChecksPackByWorkNotCount(t *testing.T) {
 	const relation = 7
 	s := &ReplicatedShardParticipantStore{scratchDir: t.TempDir()}
 	snap := &Snapshot{}
-	s.catalogIndex.Store(&replicatedParticipantCatalogIndex{
+	catIdx := &replicatedParticipantCatalogIndex{
 		generation: snap.Generation(),
-		profiles: map[string]replicatedParticipantTableInfo{
-			table: {profile: ReplicatedTableProfile{Table: table, Relation: relation}},
+		profiles: []replicatedParticipantTableInfo{
+			{profile: ReplicatedTableProfile{Table: table, Relation: relation}},
 		},
-	})
-	g := &replicatedParticipantGroup{keyIdx: map[string]uint32{}}
+	}
+	catIdx.profileIndex.PutString(table, 0)
+	s.catalogIndex.Store(catIdx)
+	g := &replicatedParticipantGroup{}
 	reads := acquireTxnReadLog()
 	reads.scratchDir = s.scratchDir
 	defer releaseTxnReadLog(reads)

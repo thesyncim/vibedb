@@ -3,6 +3,7 @@ package gateway
 import (
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -111,15 +112,17 @@ func (g *replicatedParticipantGroup) indexHistory(ks *replicatedMVCCKeyState, pr
 	if !ok || table == "" {
 		return
 	}
-	g.historyRoot = g.toggleHistory(g.historyRoot, g.keyIdx[ks.history.key]+1)
+	idx, _ := g.keyIdx.GetString(ks.history.key)
+	g.historyRoot = g.toggleHistory(g.historyRoot, idx+1)
 }
 
-func (g *replicatedParticipantGroup) remapHistory(states []replicatedMVCCKeyState, index map[string]uint32) {
+func (g *replicatedParticipantGroup) remapHistory(states []replicatedMVCCKeyState, index *bytemap.Table[uint32]) {
 	remap := func(link uint32) uint32 {
 		if link == 0 {
 			return 0
 		}
-		return index[g.keyStates[link-1].history.key] + 1
+		idx, _ := index.GetString(g.keyStates[link-1].history.key)
+		return idx + 1
 	}
 	g.historyRoot = remap(g.historyRoot)
 	for i := range states {

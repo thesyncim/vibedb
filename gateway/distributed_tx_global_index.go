@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -502,34 +503,37 @@ func (s *DistributedTxSession) batchReadAndStageUpdates(
 		return err
 	}
 
-	var taken map[string]bool
+	var taken bytemap.Set
 	if hasMoves {
-		taken = make(map[string]bool, len(updates))
+		taken.Reserve(len(updates))
 		for i := range updates {
 			if slot := movedSlots[i]; slot >= 0 {
-				_, found := t.row(slot)
-				taken[string(updates[i].newKey)] = found
+				if _, found := t.row(slot); found {
+					taken.Add(updates[i].newKey)
+				}
 			}
 		}
 	}
 
 	// Track live changes to unique index entries within this statement so a row
 	// sees entries released or claimed by earlier rows without extra RPCs.
-	var entryState map[string]indexEntryObs
-	if hasUnique && len(deltas) > 1 {
-		entryState = make(map[string]indexEntryObs, len(deltas))
+	var entryIdx bytemap.Table[uint32]
+	var entryObs []indexEntryObs
+	trackUniqueEntries := hasUnique && len(deltas) > 1
+	if trackUniqueEntries {
+		entryIdx.Reserve(len(deltas))
+		entryObs = make([]indexEntryObs, 0, len(deltas))
 	}
 
 	for i := range updates {
 		u := &updates[i]
 		groupID, key := u.row.groupID, u.row.key
 		if u.newOrderedKey != nil {
-			taken[string(key)] = false
+			taken.Delete(key)
 			groupID, key = u.newGroupID, u.newKey
-			if taken[string(key)] {
+			if !taken.Add(key) {
 				return driver.ErrDuplicatePrimaryKey
 			}
-			taken[string(key)] = true
 			if err := s.txn.Delete(ctx, u.row.groupID, u.row.key); err != nil {
 				return wrapDistributedTxError(err)
 			}
@@ -543,8 +547,14 @@ func (s *DistributedTxSession) batchReadAndStageUpdates(
 					if err := s.txn.Delete(ctx, d.oldGroup, oldKey); err != nil {
 						return wrapDistributedTxError(err)
 					}
-					if entryState != nil && programs[d.prog].metadata.Flags&IndexUnique != 0 {
-						entryState[string(oldKey)] = indexEntryObs{}
+					if trackUniqueEntries && programs[d.prog].metadata.Flags&IndexUnique != 0 {
+						if slot, seen := entryIdx.Get(oldKey); seen {
+							entryObs[slot] = indexEntryObs{}
+						} else {
+							slot = uint32(len(entryObs))
+							entryObs = append(entryObs, indexEntryObs{})
+							entryIdx.Put(oldKey, slot)
+						}
 					}
 				}
 			}
@@ -557,10 +567,10 @@ func (s *DistributedTxSession) batchReadAndStageUpdates(
 				prog := programs[d.prog]
 				if prog.metadata.Flags&IndexUnique != 0 {
 					var obs indexEntryObs
-					if entryState != nil {
-						var seen bool
-						obs, seen = entryState[string(newKey)]
-						if !seen {
+					if trackUniqueEntries {
+						if slot, seen := entryIdx.Get(newKey); seen {
+							obs = entryObs[slot]
+						} else {
 							obs.val, obs.found = t.row(d.newSlot)
 						}
 					} else if t.slots[d.newSlot] >= 0 {
@@ -569,8 +579,15 @@ func (s *DistributedTxSession) batchReadAndStageUpdates(
 					if obs.found && !globalIndexLocatorsEqualJSON(obs.val, d.newLoc) {
 						return uniqueGlobalIndexViolationError(table, prog.metadata.Name)
 					}
-					if entryState != nil {
-						entryState[string(newKey)] = indexEntryObs{found: true, val: d.newLoc}
+					if trackUniqueEntries {
+						newObs := indexEntryObs{found: true, val: d.newLoc}
+						if slot, seen := entryIdx.Get(newKey); seen {
+							entryObs[slot] = newObs
+						} else {
+							slot = uint32(len(entryObs))
+							entryObs = append(entryObs, newObs)
+							entryIdx.Put(newKey, slot)
+						}
 					}
 				}
 				if err := s.txn.Put(ctx, d.newGroup, newKey, d.newLoc); err != nil {
@@ -735,7 +752,8 @@ func (s *ReplicatedShardParticipantStore) readPointGlobalIndexFromShard(
 func (s *ReplicatedShardParticipantStore) buildGlobalIndexTargetMutation(
 	snap *Snapshot,
 	intent distributedtxn.WriteIntent,
-	txnReads map[string]observedKeySnapshot,
+	obs observedKeySnapshot,
+	hasObs bool,
 	preImages map[string]replicatedPreImage,
 ) (replication.RelationID, replication.Mutation, uint32, uint8, bool, error) {
 	idxMeta, profile, spec, entryKey, err := s.resolveGlobalIndexRelation(snap, intent.Key)
@@ -752,9 +770,7 @@ func (s *ReplicatedShardParticipantStore) buildGlobalIndexTargetMutation(
 		return 0, replication.Mutation{}, 0, 0, false, ErrReplicatedTransaction
 	}
 
-	keyStr := string(intent.Key)
-	pre, hasPre := preImages[keyStr]
-	obs, hasObs := txnReads[keyStr]
+	pre, hasPre := preImages[byteview.String(intent.Key)]
 
 	var (
 		mut           replication.Mutation

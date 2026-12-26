@@ -442,8 +442,8 @@ func TestHybridSelectUsesTableBatchPath(t *testing.T) {
 			}
 			defer stmt.Close()
 			hst, ok := stmt.(*gatewayHybridSelectStatement)
-			if !ok || hst.batchedCols == nil {
-				t.Fatalf("query %q did not use table-batch path (batchedCols=%v)", tc.sql, hst.batchedCols)
+			if !ok || (hst.tempCols == nil && hst.permCols == nil) {
+				t.Fatalf("query %q did not use table-batch path (tempCols=%v permCols=%v)", tc.sql, hst.tempCols, hst.permCols)
 			}
 			got := wireRows(t, sess.query(t, tc.sql))
 			if tc.name == "union_all" {
@@ -476,8 +476,8 @@ func TestHybridSelectUsesTableBatchPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer wildStmt.Close()
-	if hst := wildStmt.(*gatewayHybridSelectStatement); hst.batchedCols != nil {
-		t.Fatalf("SELECT * unexpectedly took table-batch path: %v", hst.batchedCols)
+	if hst := wildStmt.(*gatewayHybridSelectStatement); hst.tempCols != nil || hst.permCols != nil {
+		t.Fatalf("SELECT * unexpectedly took table-batch path: tempCols=%v permCols=%v", hst.tempCols, hst.permCols)
 	}
 	if wildRows := wireRows(t, sess.query(t, wildSQL)); len(wildRows) != 2 {
 		t.Fatalf("SELECT * fallback returned %d rows, want 2", len(wildRows))

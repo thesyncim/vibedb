@@ -6,6 +6,7 @@ import (
 	"hash/maphash"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -434,7 +435,7 @@ func (g *replicatedParticipantGroup) raiseCommitFloorLocked(ts hlc.Timestamp) {
 }
 
 func (g *replicatedParticipantGroup) lookupKey(key []byte) *replicatedMVCCKeyState {
-	if idx, ok := g.keyIdx[string(key)]; ok {
+	if idx, ok := g.keyIdx.Get(key); ok {
 		return &g.keyStates[idx]
 	}
 	return nil
@@ -463,10 +464,10 @@ func (g *replicatedParticipantGroup) readKeyStateLocked(key []byte, readTS hlc.T
 const maxParticipantKeyStates = 1 << 16
 
 func (g *replicatedParticipantGroup) getOrCreateKey(key []byte) *replicatedMVCCKeyState {
-	if idx, ok := g.keyIdx[string(key)]; ok {
+	if idx, ok := g.keyIdx.Get(key); ok {
 		return &g.keyStates[idx]
 	}
-	if len(g.keyIdx) >= maxParticipantKeyStates {
+	if g.keyIdx.Len() >= maxParticipantKeyStates {
 		g.evictKeyStatesLocked()
 	}
 	var idx uint32
@@ -478,11 +479,10 @@ func (g *replicatedParticipantGroup) getOrCreateKey(key []byte) *replicatedMVCCK
 		idx = uint32(len(g.keyStates))
 		g.keyStates = append(g.keyStates, replicatedMVCCKeyState{})
 	}
-	kstr := string(key)
-	g.keyStates[idx].history.key = kstr
-	g.keyIdx[kstr] = idx
-	if len(g.keyIdx) > g.keyIdxHighWater {
-		g.keyIdxHighWater = len(g.keyIdx)
+	g.keyStates[idx].history.key = string(key)
+	g.keyIdx.Put(key, idx)
+	if g.keyIdx.Len() > g.keyIdxHighWater {
+		g.keyIdxHighWater = g.keyIdx.Len()
 	}
 	return &g.keyStates[idx]
 }
@@ -493,24 +493,25 @@ func (g *replicatedParticipantGroup) getOrCreateKey(key []byte) *replicatedMVCCK
 // no key-state pointer across it.
 func (g *replicatedParticipantGroup) evictKeyStatesLocked() {
 	target := maxParticipantKeyStates - maxParticipantKeyStates/8
-	for pass := 0; pass < 2 && len(g.keyIdx) > target; pass++ {
-		for kstr, idx := range g.keyIdx {
-			if len(g.keyIdx) <= target {
-				break
+	for pass := 0; pass < 2 && g.keyIdx.Len() > target; pass++ {
+		g.keyIdx.Iterate(func(k []byte, idx uint32) bool {
+			if g.keyIdx.Len() <= target {
+				return false
 			}
 			ks := &g.keyStates[idx]
 			if ks.activeIntentTxn != 0 || (pass == 0 && !ks.latestCommitted.IsEmpty()) {
-				continue
+				return true
 			}
 			g.raiseCommitFloorLocked(ks.latestCommitted)
-			g.deleteKeyLocked(kstr, idx)
-		}
+			g.deleteKeyLocked(k, idx)
+			return g.keyIdx.Len() > target
+		})
 	}
 }
 
-func (g *replicatedParticipantGroup) deleteKeyLocked(kstr string, idx uint32) {
+func (g *replicatedParticipantGroup) deleteKeyLocked(key []byte, idx uint32) {
 	g.indexHistory(&g.keyStates[idx], false)
-	delete(g.keyIdx, kstr)
+	g.keyIdx.Delete(key)
 	g.keyStates[idx] = replicatedMVCCKeyState{}
 	g.freeKeySlots = append(g.freeKeySlots, idx)
 }
@@ -520,7 +521,7 @@ func (g *replicatedParticipantGroup) deleteKeyLocked(kstr string, idx uint32) {
 // above participantKeyCompactMinSlots. Must only be called while holding g.mu.Lock
 // and when no *replicatedMVCCKeyState pointers are retained across the call.
 func (g *replicatedParticipantGroup) maybeCompactKeyStatesLocked() bool {
-	live := len(g.keyIdx)
+	live := g.keyIdx.Len()
 	highWater := max(cap(g.keyStates), g.keyIdxHighWater)
 	if highWater <= participantKeyCompactMinSlots || live*4 >= highWater {
 		if len(g.freeKeySlots) == 0 && cap(g.freeKeySlots) > participantKeyCompactMinSlots {
@@ -531,18 +532,20 @@ func (g *replicatedParticipantGroup) maybeCompactKeyStatesLocked() bool {
 	if live == 0 {
 		g.keyStates = nil
 		g.freeKeySlots = nil
-		g.keyIdx = make(map[string]uint32)
+		_ = g.keyIdx.Close()
 		g.keyIdxHighWater = 0
 		return true
 	}
 	newCap := max(live*2, 64)
 	newStates := make([]replicatedMVCCKeyState, 0, newCap)
-	newIdx := make(map[string]uint32, newCap)
-	for kstr, oldIdx := range g.keyIdx {
-		newIdx[kstr] = uint32(len(newStates))
+	var newIdx bytemap.Table[uint32]
+	newIdx.Reserve(newCap)
+	g.keyIdx.Iterate(func(k []byte, oldIdx uint32) bool {
+		newIdx.Put(k, uint32(len(newStates)))
 		newStates = append(newStates, g.keyStates[oldIdx])
-	}
-	g.remapHistory(newStates, newIdx)
+		return true
+	})
+	g.remapHistory(newStates, &newIdx)
 	g.keyStates = newStates
 	g.freeKeySlots = nil
 	g.keyIdx = newIdx
