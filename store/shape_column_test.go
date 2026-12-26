@@ -543,3 +543,57 @@ func TestAppendFieldRowsResolvesTemplatedDocuments(t *testing.T) {
 		}
 	}
 }
+
+func TestAppendFieldTypedAndFieldsResolveTemplatedDocuments(t *testing.T) {
+	builder, err := NewBuilder(Options{ChunkDocuments: 8})
+	if err != nil {
+		t.Fatalf("NewBuilder: %v", err)
+	}
+	const rows = 32
+	for i := range rows {
+		doc := fmt.Appendf(nil, `{"id":%d,"active":%t,"name":"user-%04d"}`, i, i%2 == 0, i)
+		if err := builder.Append(fmt.Sprintf("k%04d", i), doc); err != nil {
+			t.Fatalf("Append: %v", err)
+		}
+	}
+	collection, err := builder.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	snapshot, _ := collection.Snapshot()
+
+	var cache ShapeCache
+	var gotInts []int64
+	var intValid []bool
+	var gotBools []bool
+	var boolValid []bool
+	var gotFields [][]vibejson.RawValue
+	templated := false
+	snapshot.state.Chunks.Each(func(_ uint32, chunk *Chunk) bool {
+		if _, ok := chunk.Docs.TemplateAt(0); ok {
+			templated = true
+		}
+		gotInts, intValid = cache.AppendFieldInt64(gotInts, intValid, &chunk.Docs, "id")
+		gotBools, boolValid = cache.AppendFieldBool(gotBools, boolValid, &chunk.Docs, "active")
+		gotFields = cache.AppendFields(gotFields, &chunk.Docs, "id", "name")
+		return true
+	})
+	if !templated {
+		t.Skip("this Builder configuration did not admit document templates")
+	}
+	if len(gotInts) != rows || len(gotBools) != rows || len(gotFields) != 2 || len(gotFields[0]) != rows {
+		t.Fatalf("unexpected lengths: ints=%d bools=%d fields=%d", len(gotInts), len(gotBools), len(gotFields))
+	}
+	for i := range rows {
+		if !intValid[i] || gotInts[i] != int64(i) {
+			t.Fatalf("row %d: AppendFieldInt64 = (%d, %v), want (%d, true)", i, gotInts[i], intValid[i], i)
+		}
+		if !boolValid[i] || gotBools[i] != (i%2 == 0) {
+			t.Fatalf("row %d: AppendFieldBool = (%v, %v), want (%v, true)", i, gotBools[i], boolValid[i], i%2 == 0)
+		}
+		wantID := fmt.Sprintf("%d", i)
+		if string(gotFields[0][i].Bytes()) != wantID {
+			t.Fatalf("row %d: AppendFields id = %q, want %q", i, gotFields[0][i].Bytes(), wantID)
+		}
+	}
+}

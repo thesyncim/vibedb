@@ -159,8 +159,9 @@ func (c *adaptivePollConn) Read(p []byte) (int, error) {
 				if done {
 					return n, err
 				}
-				c.emaArrivalNS.Store(0)
-				c.lastWriteNS.Store(0)
+				if c.lastWriteNS.CompareAndSwap(lastWrite, 0) {
+					c.emaArrivalNS.Store(0)
+				}
 			} else {
 				adaptivePollActiveSpinners.Add(-1)
 			}

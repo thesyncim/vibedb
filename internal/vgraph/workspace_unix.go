@@ -13,6 +13,9 @@ import (
 
 // MapGraphWork provisions a temporary, unlinked workspace for graph arrays.
 func MapGraphWork(dir string, size int) ([]byte, func() error, error) {
+	if size <= 0 {
+		return nil, nil, unix.EINVAL
+	}
 	f, err := os.CreateTemp(dir, "vibedb-analysis-*")
 	if err != nil {
 		return nil, nil, err

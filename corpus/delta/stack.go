@@ -1240,8 +1240,9 @@ func (st *DeltaStack) TermDFDelta(term string) (added uint32, shadowed uint32) {
 
 	var rawAdded, sumShadowed uint64
 	for _, seg := range st.segments {
-		rawAdded += uint64(seg.TermDF(term))
-		sumShadowed += uint64(seg.ShadowedTermDF(term))
+		a, sh := segmentTermDFPair(seg, term)
+		rawAdded += uint64(a)
+		sumShadowed += uint64(sh)
 	}
 	overwritten := uint64(st.lookupOverwrittenTermDF(term))
 	if rawAdded > overwritten {
@@ -1406,6 +1407,22 @@ func (p PinnedSegment) VectorFloat32Into(vecIdx uint32, dst []float32) ([]float3
 	}
 }
 
+func segmentTermDFPair(seg *Segment, term string) (uint32, uint32) {
+	if seg == nil || seg.region == nil || !seg.region.Pin() {
+		return 0, 0
+	}
+	defer seg.region.Unpin()
+	return seg.termDFPinned(term), seg.shadowedTermDFPinned(term)
+}
+
+func segmentTermDFPairBytes(seg *Segment, term []byte) (uint32, uint32) {
+	if seg == nil || seg.region == nil || !seg.region.Pin() {
+		return 0, 0
+	}
+	defer seg.region.Unpin()
+	return seg.termDFPinnedBytes(term), seg.shadowedTermDFPinnedBytes(term)
+}
+
 // TermDFDeltaBytes is identical to TermDFDelta but accepts a []byte term slice
 // so callers holding byte-slab terms incur zero string allocations.
 func (st *DeltaStack) TermDFDeltaBytes(term []byte) (added uint32, shadowed uint32) {
@@ -1416,15 +1433,9 @@ func (st *DeltaStack) TermDFDeltaBytes(term []byte) (added uint32, shadowed uint
 
 	var rawAdded, sumShadowed uint64
 	for _, seg := range st.segments {
-		if seg == nil || seg.region == nil {
-			continue
-		}
-		if !seg.region.Pin() {
-			continue
-		}
-		rawAdded += uint64(seg.termDFPinnedBytes(term))
-		sumShadowed += uint64(seg.shadowedTermDFPinnedBytes(term))
-		seg.region.Unpin()
+		a, sh := segmentTermDFPairBytes(seg, term)
+		rawAdded += uint64(a)
+		sumShadowed += uint64(sh)
 	}
 	overwritten := uint64(st.lookupOverwrittenTermDFBytes(term))
 	if rawAdded > overwritten {

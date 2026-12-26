@@ -24,33 +24,56 @@ func bm25BatchImpl(tfs, docLens []uint32, idf, avgDocLen, k1, b float64, out []f
 	vIDF := archsimd.BroadcastFloat64x2(idf)
 
 	i := 0
-	for ; i+4 <= n; i += 4 {
-		vtf := archsimd.LoadUint32x4Array((*[4]uint32)(tfs[i : i+4]))
-		vdl := archsimd.LoadUint32x4Array((*[4]uint32)(docLens[i : i+4]))
+	if bm25OverflowFree(idf, avgDocLen, k1, b) {
+		for ; i+4 <= n; i += 4 {
+			vtf := archsimd.LoadUint32x4Array((*[4]uint32)(tfs[i : i+4]))
+			vdl := archsimd.LoadUint32x4Array((*[4]uint32)(docLens[i : i+4]))
 
-		f0 := vtf.InterleaveLo(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
-		f1 := vtf.InterleaveHi(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
-		dl0 := vdl.InterleaveLo(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
-		dl1 := vdl.InterleaveHi(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+			f0 := vtf.InterleaveLo(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+			f1 := vtf.InterleaveHi(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+			dl0 := vdl.InterleaveLo(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+			dl1 := vdl.InterleaveHi(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
 
-		norm0 := vOneMinusB.Add(vB.Mul(dl0.Div(vAvg)))
-		norm1 := vOneMinusB.Add(vB.Mul(dl1.Div(vAvg)))
-		den0 := f0.Add(vK1.Mul(norm0))
-		den1 := f1.Add(vK1.Mul(norm1))
-		res0 := vIDF.Mul(f0).Mul(vK1p1).Div(den0)
-		res1 := vIDF.Mul(f1).Mul(vK1p1).Div(den1)
+			norm0 := vOneMinusB.Add(vB.Mul(dl0.Div(vAvg)))
+			norm1 := vOneMinusB.Add(vB.Mul(dl1.Div(vAvg)))
+			den0 := f0.Add(vK1.Mul(norm0))
+			den1 := f1.Add(vK1.Mul(norm1))
+			res0 := vIDF.Mul(f0).Mul(vK1p1).Div(den0)
+			res1 := vIDF.Mul(f1).Mul(vK1p1).Div(den1)
 
-		nz0 := f0.NotEqual(vZero)
-		nz1 := f1.NotEqual(vZero)
-		bad0 := nz0.And(res0.Sub(res0).NotEqual(vZero))
-		bad1 := nz1.And(res1.Sub(res1).NotEqual(vZero))
-		if bad0.Or(bad1).ToInt64x2().ToBits().ReshapeToUint32s().ReduceMax() != 0 {
-			bm25BatchScalar(tfs[i:i+4], docLens[i:i+4], idf, avgDocLen, k1, b, out[i:i+4])
-			continue
+			pd := (*[4]float64)(out[i : i+4])
+			res0.Masked(f0.NotEqual(vZero)).StoreArray((*[2]float64)(pd[0:2]))
+			res1.Masked(f1.NotEqual(vZero)).StoreArray((*[2]float64)(pd[2:4]))
 		}
-		pd := (*[4]float64)(out[i : i+4])
-		res0.Masked(nz0).StoreArray((*[2]float64)(pd[0:2]))
-		res1.Masked(nz1).StoreArray((*[2]float64)(pd[2:4]))
+	} else {
+		for ; i+4 <= n; i += 4 {
+			vtf := archsimd.LoadUint32x4Array((*[4]uint32)(tfs[i : i+4]))
+			vdl := archsimd.LoadUint32x4Array((*[4]uint32)(docLens[i : i+4]))
+
+			f0 := vtf.InterleaveLo(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+			f1 := vtf.InterleaveHi(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+			dl0 := vdl.InterleaveLo(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+			dl1 := vdl.InterleaveHi(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+
+			norm0 := vOneMinusB.Add(vB.Mul(dl0.Div(vAvg)))
+			norm1 := vOneMinusB.Add(vB.Mul(dl1.Div(vAvg)))
+			den0 := f0.Add(vK1.Mul(norm0))
+			den1 := f1.Add(vK1.Mul(norm1))
+			res0 := vIDF.Mul(f0).Mul(vK1p1).Div(den0)
+			res1 := vIDF.Mul(f1).Mul(vK1p1).Div(den1)
+
+			nz0 := f0.NotEqual(vZero)
+			nz1 := f1.NotEqual(vZero)
+			bad0 := nz0.And(res0.Sub(res0).NotEqual(vZero))
+			bad1 := nz1.And(res1.Sub(res1).NotEqual(vZero))
+			if bad0.Or(bad1).ToInt64x2().ToBits().ReshapeToUint32s().ReduceMax() != 0 {
+				bm25BatchScalar(tfs[i:i+4], docLens[i:i+4], idf, avgDocLen, k1, b, out[i:i+4])
+				continue
+			}
+			pd := (*[4]float64)(out[i : i+4])
+			res0.Masked(nz0).StoreArray((*[2]float64)(pd[0:2]))
+			res1.Masked(nz1).StoreArray((*[2]float64)(pd[2:4]))
+		}
 	}
 	if i < n {
 		bm25BatchScalar(tfs[i:], docLens[i:], idf, avgDocLen, k1, b, out[i:])
@@ -78,33 +101,56 @@ func bm25PlusBatchImpl(tfs, docLens []uint32, idf, avgDocLen, k1, b, deltaParam 
 	vDelta := archsimd.BroadcastFloat64x2(deltaParam)
 
 	i := 0
-	for ; i+4 <= n; i += 4 {
-		vtf := archsimd.LoadUint32x4Array((*[4]uint32)(tfs[i : i+4]))
-		vdl := archsimd.LoadUint32x4Array((*[4]uint32)(docLens[i : i+4]))
+	if bm25PlusOverflowFree(idf, avgDocLen, k1, b, deltaParam) {
+		for ; i+4 <= n; i += 4 {
+			vtf := archsimd.LoadUint32x4Array((*[4]uint32)(tfs[i : i+4]))
+			vdl := archsimd.LoadUint32x4Array((*[4]uint32)(docLens[i : i+4]))
 
-		f0 := vtf.InterleaveLo(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
-		f1 := vtf.InterleaveHi(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
-		dl0 := vdl.InterleaveLo(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
-		dl1 := vdl.InterleaveHi(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+			f0 := vtf.InterleaveLo(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+			f1 := vtf.InterleaveHi(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+			dl0 := vdl.InterleaveLo(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+			dl1 := vdl.InterleaveHi(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
 
-		norm0 := vOneMinusB.Add(vB.Mul(dl0.Div(vAvg)))
-		norm1 := vOneMinusB.Add(vB.Mul(dl1.Div(vAvg)))
-		den0 := f0.Add(vK1.Mul(norm0))
-		den1 := f1.Add(vK1.Mul(norm1))
-		res0 := vIDF.Mul(f0.Mul(vK1p1).Div(den0).Add(vDelta))
-		res1 := vIDF.Mul(f1.Mul(vK1p1).Div(den1).Add(vDelta))
+			norm0 := vOneMinusB.Add(vB.Mul(dl0.Div(vAvg)))
+			norm1 := vOneMinusB.Add(vB.Mul(dl1.Div(vAvg)))
+			den0 := f0.Add(vK1.Mul(norm0))
+			den1 := f1.Add(vK1.Mul(norm1))
+			res0 := vIDF.Mul(f0.Mul(vK1p1).Div(den0).Add(vDelta))
+			res1 := vIDF.Mul(f1.Mul(vK1p1).Div(den1).Add(vDelta))
 
-		nz0 := f0.NotEqual(vZero)
-		nz1 := f1.NotEqual(vZero)
-		bad0 := nz0.And(res0.Sub(res0).NotEqual(vZero))
-		bad1 := nz1.And(res1.Sub(res1).NotEqual(vZero))
-		if bad0.Or(bad1).ToInt64x2().ToBits().ReshapeToUint32s().ReduceMax() != 0 {
-			bm25PlusBatchScalar(tfs[i:i+4], docLens[i:i+4], idf, avgDocLen, k1, b, deltaParam, out[i:i+4])
-			continue
+			pd := (*[4]float64)(out[i : i+4])
+			res0.Masked(f0.NotEqual(vZero)).StoreArray((*[2]float64)(pd[0:2]))
+			res1.Masked(f1.NotEqual(vZero)).StoreArray((*[2]float64)(pd[2:4]))
 		}
-		pd := (*[4]float64)(out[i : i+4])
-		res0.Masked(nz0).StoreArray((*[2]float64)(pd[0:2]))
-		res1.Masked(nz1).StoreArray((*[2]float64)(pd[2:4]))
+	} else {
+		for ; i+4 <= n; i += 4 {
+			vtf := archsimd.LoadUint32x4Array((*[4]uint32)(tfs[i : i+4]))
+			vdl := archsimd.LoadUint32x4Array((*[4]uint32)(docLens[i : i+4]))
+
+			f0 := vtf.InterleaveLo(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+			f1 := vtf.InterleaveHi(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+			dl0 := vdl.InterleaveLo(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+			dl1 := vdl.InterleaveHi(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+
+			norm0 := vOneMinusB.Add(vB.Mul(dl0.Div(vAvg)))
+			norm1 := vOneMinusB.Add(vB.Mul(dl1.Div(vAvg)))
+			den0 := f0.Add(vK1.Mul(norm0))
+			den1 := f1.Add(vK1.Mul(norm1))
+			res0 := vIDF.Mul(f0.Mul(vK1p1).Div(den0).Add(vDelta))
+			res1 := vIDF.Mul(f1.Mul(vK1p1).Div(den1).Add(vDelta))
+
+			nz0 := f0.NotEqual(vZero)
+			nz1 := f1.NotEqual(vZero)
+			bad0 := nz0.And(res0.Sub(res0).NotEqual(vZero))
+			bad1 := nz1.And(res1.Sub(res1).NotEqual(vZero))
+			if bad0.Or(bad1).ToInt64x2().ToBits().ReshapeToUint32s().ReduceMax() != 0 {
+				bm25PlusBatchScalar(tfs[i:i+4], docLens[i:i+4], idf, avgDocLen, k1, b, deltaParam, out[i:i+4])
+				continue
+			}
+			pd := (*[4]float64)(out[i : i+4])
+			res0.Masked(nz0).StoreArray((*[2]float64)(pd[0:2]))
+			res1.Masked(nz1).StoreArray((*[2]float64)(pd[2:4]))
+		}
 	}
 	if i < n {
 		bm25PlusBatchScalar(tfs[i:], docLens[i:], idf, avgDocLen, k1, b, deltaParam, out[i:])

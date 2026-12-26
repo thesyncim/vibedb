@@ -488,8 +488,7 @@ func isAllZero(b []byte) bool {
 }
 
 func isFiniteFloat32(v float32) bool {
-	f := float64(v)
-	return !math.IsNaN(f) && !math.IsInf(f, 0)
+	return (math.Float32bits(v) & 0x7f800000) != 0x7f800000
 }
 
 func isNegZeroFloat32(v float32) bool {

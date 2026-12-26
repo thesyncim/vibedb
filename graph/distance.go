@@ -92,12 +92,14 @@ func (r *DistanceReader) initWorkspace(dir string, mapped bool) error {
 func (r *DistanceReader) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if release := r.release; release != nil {
+		if err := release(); err != nil {
+			return err
+		}
+		r.release = nil
+	}
 	r.closed = true
 	r.queue, r.seen, r.pages, r.local, r.remote = nil, nil, nil, nil, nil
-	if release := r.release; release != nil {
-		r.release = nil
-		return release()
-	}
 	return nil
 }
 
@@ -109,7 +111,8 @@ func (r *DistanceReader) enqueue(v NodeID) {
 		if len(r.queue) == cap(r.queue) {
 			// Each node enters at most once. Grow with the explored
 			// prefix and reuse its high-water mark across searches.
-			q := make([]NodeID, len(r.queue), min(2*cap(r.queue), int(r.count)))
+			nextCap := cap(r.queue) + min(cap(r.queue), int(r.count)-cap(r.queue))
+			q := make([]NodeID, len(r.queue), nextCap)
 			copy(q, r.queue)
 			r.queue = q
 		}

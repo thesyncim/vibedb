@@ -187,7 +187,7 @@ func CompactToBase(v View, opts BaseOptions) (*BaseResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	remap, err := newOrdinalRemap(v.Base.Gen(), opts.NewBaseGen, entries, uint32(ls.ordinalEnd))
+	remap, err := newOrdinalRemapOwned(v.Base.Gen(), opts.NewBaseGen, entries, uint32(ls.ordinalEnd))
 	if err != nil {
 		return nil, err
 	}

@@ -121,8 +121,12 @@ func TestBitmapCodecFailClosed(t *testing.T) {
 		}
 	}
 	for _, cut := range []int{0, 1, 16, vbmHdrLen - 1, vbmHdrLen, len(wire) - 1} {
-		if _, err := Unmarshal(wire[:cut]); err == nil {
+		dst := Build([]uint32{1, 2, 3})
+		if err := UnmarshalInto(wire[:cut], dst); err == nil {
 			t.Fatalf("expected error on truncation len=%d", cut)
+		}
+		if dst.Card != 0 || len(dst.Chunks) != 0 {
+			t.Fatalf("truncation len=%d left partial state card=%d chunks=%d", cut, dst.Card, len(dst.Chunks))
 		}
 	}
 	if _, err := Unmarshal(append(slices.Clone(wire), 0)); err == nil {

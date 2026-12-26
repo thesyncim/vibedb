@@ -319,8 +319,6 @@ func (c *Table) tinSegmentsLocked(s Snapshot, name string, n int) ([]*tin.Index,
 		if segs, ok := byState[tinSegKey{name, n}]; ok {
 			return segs, nil
 		}
-	} else {
-		c.evictTinSegCacheLocked()
 	}
 	ids := make([]uint32, 0, state.ChunkCount)
 	state.Chunks.Each(func(id uint32, _ *Chunk) bool {
@@ -374,6 +372,9 @@ func (c *Table) tinSegmentsLocked(s Snapshot, name string, n int) ([]*tin.Index,
 	}
 	if c.tinSegCache == nil {
 		c.tinSegCache = make(map[*State]map[tinSegKey][]*tin.Index)
+	}
+	if _, exists := c.tinSegCache[state]; !exists {
+		c.evictTinSegCacheLocked()
 	}
 	byState := c.tinSegCache[state]
 	if byState == nil {

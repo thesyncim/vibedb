@@ -458,46 +458,6 @@ func spanMatchesEdgeUnpinned(base *Reader, delta *DeltaOverlay, spanID uint32, s
 	return sf.MatchesSpan(sp)
 }
 
-func walkTransitionMatchesEdge(
-	base *Reader,
-	delta *DeltaOverlay,
-	tr *WalkTransition,
-	typeClass *[256]uint8,
-	dfaSpan SpanFilter,
-	stepDir Direction,
-	e CSREdge, src PageSource, failure *error,
-) bool {
-	if tr.Dir&stepDir == 0 {
-		return false
-	}
-	if !tr.MatchAllTypes {
-		cls := e.Type
-		if typeClass != nil {
-			cls = typeClass[e.Type]
-		}
-		if cls >= 64 || (tr.EdgeTypeMask&(uint64(1)<<cls)) == 0 {
-			return false
-		}
-	}
-	if (e.Cond & tr.CondMask) != tr.CondEq {
-		return false
-	}
-	if tr.MinConfidence > 0 && e.Conf < tr.MinConfidence {
-		return false
-	}
-	if dfaSpan.Active && !tr.SkipDFASpanFilter {
-		if !spanMatchesEdgeUnpinned(base, delta, e.Span, dfaSpan, src, failure) {
-			return false
-		}
-	}
-	if tr.SpanFilter.Active {
-		if !spanMatchesEdgeUnpinned(base, delta, e.Span, tr.SpanFilter, src, failure) {
-			return false
-		}
-	}
-	return true
-}
-
 // TypedWalkInto executes a bounded multi-hop DFA traversal from seeds as of
 // calendar day asOf, appending accepted hits to out in deterministic BFS order
 // and returning (out, truncatedFlags, err).
@@ -773,8 +733,18 @@ func typedWalkInto(
 							if tr.MinConfidence > 0 && e.Conf < tr.MinConfidence {
 								continue
 							}
-							if (hasDFASpan && !tr.SkipDFASpanFilter) || tr.SpanFilter.Active {
-								if !walkTransitionMatchesEdge(base, delta, tr, typeClass, dfaSpan, stepDir, e, src, &spanErr) {
+							if hasDFASpan && !tr.SkipDFASpanFilter {
+								if !spanMatchesEdgeUnpinned(base, delta, e.Span, dfaSpan, src, &spanErr) {
+									if spanErr != nil {
+										scratch.clearTouched()
+										scratch.ResetStats()
+										return out[:startOutLen], 0, spanErr
+									}
+									continue
+								}
+							}
+							if tr.SpanFilter.Active {
+								if !spanMatchesEdgeUnpinned(base, delta, e.Span, tr.SpanFilter, src, &spanErr) {
 									if spanErr != nil {
 										scratch.clearTouched()
 										scratch.ResetStats()

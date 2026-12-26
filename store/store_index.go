@@ -235,6 +235,11 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 		// Warm the sidecar for the current state; queries build lazily
 		// anyway, so backfill is an eager cache fill, never a requirement.
 		if state := c.state.Load(); state != nil {
+			if entry := c.tinCache[state]; entry != nil {
+				if cached, ok := entry.get(name); ok && cached.path == tdef.path && cached.index != nil {
+					return tinIndexInfo(tdef), nil
+				}
+			}
 			ix, err := buildTinIndex(state, tdef)
 			if err != nil {
 				return IndexInfo{}, err
@@ -430,12 +435,14 @@ func (c *Table) noteIndexesForChunkLocked(id uint32, old, next *Chunk, changed u
 		}
 		oldInfo, oldRoot, oldDirty := b.info, b.root, b.dirty.root
 		covered := b.has(id)
-		if b.base != nil && b.dirty.get(id) == 0 {
+		newlyDirty := b.base != nil && b.dirty.get(id) == 0
+		if newlyDirty {
 			// Shadow the whole chunk before changing one slot. Base postings for
 			// every tuple in a dirty chunk are skipped by readers, so seed the
-			// delta with the complete old image exactly once.
+			// delta with the complete old image exactly once (except whole-chunk
+			// delete, where marking dirty already shadows the base chunk).
 			b.dirty = b.dirty.set(id, 1)
-			if oldLive {
+			if oldLive && nextLive {
 				b.root = storeIndexSetChunk(b.root, b.exact, id, old, true)
 			}
 		}
@@ -445,7 +452,7 @@ func (c *Table) noteIndexesForChunkLocked(id uint32, old, next *Chunk, changed u
 			b.root = storeIndexSetChunk(b.root, b.exact, id, next, true)
 			b.mark(id)
 		case oldLive && !nextLive:
-			if covered {
+			if covered && !newlyDirty {
 				b.root = storeIndexSetChunk(b.root, b.exact, id, old, false)
 			}
 			b.info.TotalChunks--

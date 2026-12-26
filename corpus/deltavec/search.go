@@ -168,7 +168,11 @@ func SearchInto(stack *delta.DeltaStack, q *Query, scratch *SearchScratch) ([]De
 	}
 
 	// Fast empty FilterSet short-circuit while preserving live-vector cap enforcement.
-	if filterSet != nil && filterSet.Popcount() == 0 {
+	filterPop := -1
+	if filterSet != nil {
+		filterPop = filterSet.Popcount()
+	}
+	if filterPop == 0 {
 		if totalRawVectors > maxLive {
 			if err := checkLiveVectorCapGuarded(stack, maxLive, scratch); err != nil {
 				return nil, err
@@ -183,7 +187,7 @@ func SearchInto(stack *delta.DeltaStack, q *Query, scratch *SearchScratch) ([]De
 
 	// Clamp top-K heap capacity to min(TopK, totalRawVectors, maxLive, popcount)
 	// so large TopK values (including math.MaxInt) never panic or OOM.
-	effTopK := clampSearchTopK(q.TopK, totalRawVectors, maxLive, filterSet)
+	effTopK := clampSearchTopK(q.TopK, totalRawVectors, maxLive, filterPop)
 
 	if scratch == nil {
 		scratch = &SearchScratch{}
@@ -250,15 +254,13 @@ func SearchInto(stack *delta.DeltaStack, q *Query, scratch *SearchScratch) ([]De
 	return scratch.out, nil
 }
 
-func clampSearchTopK(topK int, totalRawVectors, maxLive uint64, filterSet OrdinalFilter) int {
+func clampSearchTopK(topK int, totalRawVectors, maxLive uint64, filterPop int) int {
 	limit := totalRawVectors
 	if maxLive < limit {
 		limit = maxLive
 	}
-	if filterSet != nil {
-		if pop := filterSet.Popcount(); pop >= 0 && uint64(pop) < limit {
-			limit = uint64(pop)
-		}
+	if filterPop >= 0 && uint64(filterPop) < limit {
+		limit = uint64(filterPop)
 	}
 	if limit > uint64(math.MaxInt) {
 		limit = uint64(math.MaxInt)

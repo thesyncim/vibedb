@@ -1,6 +1,7 @@
 package compact
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"slices"
@@ -90,7 +91,7 @@ func forwardTerms(seg segmentReader) ([][]delta.TermFreq, error) {
 		)
 		seg.ForEachTermPosting(func(term []byte, localOrd, tf uint32) bool {
 			// Intern one string per unique term instead of one per posting.
-			if len(curTermBytes) != len(term) || !bytesEqual(curTermBytes, term) {
+			if len(curTermBytes) != len(term) || !bytes.Equal(curTermBytes, term) {
 				curTermBytes = term
 				curTermStr = string(term)
 			}
@@ -103,18 +104,6 @@ func forwardTerms(seg segmentReader) ([][]delta.TermFreq, error) {
 		return nil, err
 	}
 	return out, nil
-}
-
-func bytesEqual(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // segmentDoc materializes document localOrd of seg, copying every byte so the

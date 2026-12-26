@@ -61,6 +61,7 @@ type Region struct {
 	trackID    uint64
 	data       []byte
 	release    func([]byte) error
+	arena      *heapArena
 	pins       atomic.Int64
 	closed     atomic.Bool
 	arenaOwned bool
@@ -191,15 +192,21 @@ func (r *Region) releaseInternal(strict bool) error {
 	}
 	data := r.data
 	fn := r.release
+	arena := r.arena
 	if fn != nil {
 		if err := fn(data); err != nil {
 			// Leave the Region open and charged when the underlying free/unmap fails.
 			r.closed.Store(false)
 			return err
 		}
+	} else if arena != nil {
+		arena.mu.Lock()
+		arena.active--
+		arena.mu.Unlock()
 	}
 	r.data = nil
 	r.release = nil
+	r.arena = nil
 	if !r.arenaOwned && cap(data) > 0 {
 		RecordFree(r.tag, r.trackID, uint64(cap(data)))
 	}
@@ -314,13 +321,8 @@ func (a *heapArena) Alloc(size int) (*Region, error) {
 	return &Region{
 		tag:        a.tag,
 		data:       slice,
+		arena:      a,
 		arenaOwned: true,
-		release: func([]byte) error {
-			a.mu.Lock()
-			a.active--
-			a.mu.Unlock()
-			return nil
-		},
 	}, nil
 }
 

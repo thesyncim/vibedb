@@ -62,12 +62,14 @@ func (w *FileWorkspace) Close() error {
 	if w == nil || w.release == nil {
 		return nil
 	}
-	release := w.release
+	if err := w.release(); err != nil {
+		return err
+	}
 	if w.Intersection.remote != nil {
 		*w.Intersection.remote = graphPages{cache: AnalysisScratch{fixed: true}}
 	}
 	*w = FileWorkspace{Analysis: AnalysisScratch{fixed: true}, Traversal: DistributedScratch{fixed: true}, Intersection: IntersectScratch{remote: w.Intersection.remote}}
-	return release()
+	return nil
 }
 
 // PageRankWorkspace reserves just the two global score vectors on disk.
@@ -98,13 +100,12 @@ func NewPageRankWorkspace(dir string, nodeCount uint32) (*PageRankWorkspace, err
 
 // Close releases both vectors. Finish all reads before calling it.
 func (w *PageRankWorkspace) Close() error {
-	if w == nil {
+	if w == nil || w.release == nil {
 		return nil
 	}
-	release := w.release
+	if err := w.release(); err != nil {
+		return err
+	}
 	*w = PageRankWorkspace{Analysis: AnalysisScratch{fixed: true}}
-	if release == nil {
-		return nil
-	}
-	return release()
+	return nil
 }

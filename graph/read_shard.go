@@ -1,6 +1,10 @@
 package graph
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/thesyncim/vibedb/internal/vgraph"
+)
 
 // ReadOperation identifies an optional graph read on the expansion stream.
 // Custom transports must preserve the operation when forwarding a request.
@@ -241,11 +245,14 @@ func (s *TraversalShard) payload(q *Expansion, p *ExpansionPage, id NodeID) erro
 		return nil
 	}
 	r := s.reader.inner
-	row := r.RawOutEdges(uint32(id))
-	start, _, _ := r.OutEdgeRangeUnpinned(uint32(id))
+	var row []vgraph.CSREdge
+	var start uint64
 	if q.Direction == DirIn {
 		row = r.RawInEdges(uint32(id))
 		start, _, _ = r.InEdgeRangeUnpinned(uint32(id))
+	} else {
+		row = r.RawOutEdges(uint32(id))
+		start, _, _ = r.OutEdgeRangeUnpinned(uint32(id))
 	}
 	if q.Skip > uint64(len(row)) {
 		return ErrExpansion

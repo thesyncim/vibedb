@@ -397,7 +397,7 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 			return fmt.Errorf("%w: SQ8 codes must be all zero when scale is zero", ErrInvalidInput)
 		}
 		hasVec = true
-		sq8Codes = slices.Clone(doc.SQ8.Codes)
+		sq8Codes = doc.SQ8.Codes
 		sq8Meta = builderSQ8Meta{minVal: minVal, scale: scale}
 		sq8RawMin = float64(minVal)
 		sq8RawMax = upper
@@ -460,7 +460,12 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 		}
 	}
 
-	// All validations passed; commit state mutations.
+	// All validations passed; guard postingNodes int32 index range before mutating state.
+	if len(doc.Terms) > 0 && uint64(len(b.postingNodes))+uint64(b.docTerms.Len()) > math.MaxInt32 {
+		return fmt.Errorf("%w: posting count exceeds int32", ErrTooLarge)
+	}
+
+	// Commit state mutations.
 	var payloadOff uint64
 	if len(doc.Payload) > 0 {
 		payloadOff = uint64(len(b.payloadBlob))

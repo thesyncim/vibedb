@@ -1517,10 +1517,14 @@ func pushPPRInto(
 				neigh, weights, _, _ = appendPushPPREdges(edges, filter, filterZero, typeWeights, neigh[:0], weights[:0], 0, 0)
 				scratch.neighBuf, scratch.weightBuf = neigh, weights
 			}
+			var uniformShare uint64
+			if typeWeights == nil {
+				uniformShare = rem / deg
+			}
 			for i, v := range neigh {
 				var share uint64
 				if typeWeights == nil {
-					share = rem / deg
+					share = uniformShare
 				} else {
 					share = (rem * uint64(weights[i])) / totalW
 				}

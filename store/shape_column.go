@@ -520,13 +520,45 @@ func (c *ShapeCache) AppendFields(dst [][]vibejson.RawValue, s *Segment, names .
 		skip       int
 		// The shape-taped inline cache: one proven ordinal per name for the
 		// value-array documents, backed by stack storage up to 16 fields.
-		tapeRec  *ShapeRecord
-		tapeOrds []int32
+		tapeRec      *ShapeRecord
+		tapeOrds     []int32
+		templateRec  *DocumentTemplate
+		templateOrds []int32
+		templateBuf  [shapeColumnStackFields]int32
 	)
 	pureClassic := s.mappedDocs == nil && len(s.tapeRefs) == 0
 	n := s.Len()
 	for i := 0; i < n; i++ {
 		if !pureClassic {
+			if template, templateOK := s.TemplateAt(i); templateOK {
+				if template != templateRec {
+					templateRec = template
+					if templateOrds == nil {
+						if len(names) <= shapeColumnStackFields {
+							templateOrds = templateBuf[:len(names)]
+						} else {
+							templateOrds = make([]int32, len(names))
+						}
+					}
+					for j := range keys {
+						var hint storeTemplateFieldHint
+						templateOrds[j] = int32(hint.lookup(templateRec, keys[j]))
+					}
+				}
+				for j, ord := range templateOrds {
+					if ord >= 0 {
+						src, span := s.templateRowSpanRaw(i, template, int(ord))
+						raw := vibejson.RawValue{Src: src[span&0xffff : span>>16]}
+						if s.ValueDict {
+							raw = s.valueRaw(i, span&0xffff, raw)
+						}
+						dst[j] = append(dst[j], raw)
+					} else {
+						dst[j] = append(dst[j], vibejson.RawValue{})
+					}
+				}
+				continue
+			}
 			if r := s.ShapeTapeRefAt(i); r.Rec != nil {
 				doc := s.DocAt(i)
 				if r.Rec != tapeRec {

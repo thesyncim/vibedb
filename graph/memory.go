@@ -212,10 +212,14 @@ func appendMemPayload(slots *[][][]byte, totalNodes int, id NodeID, prevLen int,
 		*slots = make([][][]byte, totalNodes)
 	}
 	cur := (*slots)[id]
-	if len(cur) < prevLen {
-		padded := make([][]byte, prevLen, prevLen+1)
+	if cap(cur) < prevLen+1 {
+		newCap := max(prevLen+1, len(cur)*2)
+		padded := make([][]byte, prevLen, newCap)
 		copy(padded, cur)
 		cur = padded
+	} else if len(cur) < prevLen {
+		clear(cur[len(cur):prevLen])
+		cur = cur[:prevLen]
 	}
 	(*slots)[id] = append(cur, cp)
 }

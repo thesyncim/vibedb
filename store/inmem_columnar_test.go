@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 
@@ -262,6 +263,68 @@ func TestInMemSnapshotToPAXTableParity(t *testing.T) {
 	}
 	if _, found, err := paxSnap.LookupPK(1234, &qs); err != nil || !found {
 		t.Fatalf("expected PK 1234 in PAXTable")
+	}
+}
+
+func TestInMemColumnarBoundsAndOverflow(t *testing.T) {
+	schema := InMemSchema{
+		Cols: []InMemColSpec{
+			{Name: "id", Kind: InMemColInt64},
+			{Name: "val", Kind: InMemColInt64},
+			{Name: "tag", Kind: InMemColDictString},
+		},
+		PKCol: 0,
+	}
+	tbl, err := NewInMemColumnarTable(schema)
+	if err != nil {
+		t.Fatalf("NewInMemColumnarTable: %v", err)
+	}
+	vals := []int64{-100, -50, 0, 50, 100}
+	b := tbl.NewBuilder()
+	for i, v := range vals {
+		b.SetInt64(0, int64(i+1))
+		b.SetInt64(1, v)
+		b.SetDictBytes(2, []byte("t"))
+		b.CommitRow()
+	}
+	snap, err := b.Publish()
+	if err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	// Signed int64 subtraction overflow: fBase < 0, hi == math.MaxInt64.
+	c, s := snap.FilterSumInt64(1, -100, math.MaxInt64, 1)
+	if c != int64(len(vals)) || s != 0 {
+		t.Fatalf("FilterSumInt64(-100, MaxInt64) = (%d, %d), want (%d, 0)", c, s, len(vals))
+	}
+	c, s = snap.FilterSumInt64(1, math.MinInt64, 50, 1)
+	if c != 4 || s != -100 {
+		t.Fatalf("FilterSumInt64(MinInt64, 50) = (%d, %d), want (4, -100)", c, s)
+	}
+	// Bounds and column-kind guards must fail closed without panicking.
+	if _, ok := snap.GetInt64(-1, 0); ok {
+		t.Fatal("GetInt64(-1) succeeded")
+	}
+	if _, ok := snap.GetInt64(2, 0); ok {
+		t.Fatal("GetInt64 on dict string col succeeded")
+	}
+	if _, ok := snap.GetDictBytes(1, 0); ok {
+		t.Fatal("GetDictBytes on int64 col succeeded")
+	}
+	if c, s := snap.FilterSumInt64(-1, 0, 1, 1); c != 0 || s != 0 {
+		t.Fatal("FilterSumInt64(-1) returned non-zero")
+	}
+	if c, s := snap.FilterSumInt64(2, 0, 1, 1); c != 0 || s != 0 {
+		t.Fatal("FilterSumInt64 on dict string col returned non-zero")
+	}
+	var dc, ds [4]int64
+	if snap.GroupByDictSumInt64(1, 1, dc[:], ds[:]) {
+		t.Fatal("GroupByDictSumInt64 with int64 dictCol succeeded")
+	}
+	if snap.GroupByDictSumInt64(2, 2, dc[:], ds[:]) {
+		t.Fatal("GroupByDictSumInt64 with dict string sumCol succeeded")
+	}
+	if snap.GroupByDictSumInt64(99, 1, dc[:], ds[:]) {
+		t.Fatal("GroupByDictSumInt64 out-of-bounds col succeeded")
 	}
 }
 

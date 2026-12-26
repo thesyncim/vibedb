@@ -470,7 +470,7 @@ func (snap *InMemSnapshot) LookupInt64PK(pk int64) (uint32, bool) {
 
 // GetInt64 decodes one int64 cell directly from its bit-packed FOR-delta stripe.
 func (snap *InMemSnapshot) GetInt64(col int, rowID uint32) (int64, bool) {
-	if snap == nil || col < 0 || col >= len(snap.colSlot) || uint64(rowID) >= snap.totalRows {
+	if snap == nil || col < 0 || col >= len(snap.colSlot) || snap.schema.Cols[col].Kind != InMemColInt64 || uint64(rowID) >= snap.totalRows {
 		return 0, false
 	}
 	st := &snap.stripes[rowID>>inMemStripeShift]
@@ -483,7 +483,7 @@ func (snap *InMemSnapshot) GetInt64(col int, rowID uint32) (int64, bool) {
 
 // GetDictBytes returns a zero-copy view of one dictionary-encoded string cell.
 func (snap *InMemSnapshot) GetDictBytes(col int, rowID uint32) ([]byte, bool) {
-	if snap == nil || col < 0 || col >= len(snap.colSlot) || uint64(rowID) >= snap.totalRows {
+	if snap == nil || col < 0 || col >= len(snap.colSlot) || snap.schema.Cols[col].Kind != InMemColDictString || uint64(rowID) >= snap.totalRows {
 		return nil, false
 	}
 	st := &snap.stripes[rowID>>inMemStripeShift]
@@ -759,6 +759,12 @@ func (snap *InMemSnapshot) FilterSumInt64(filterCol int, lo, hi int64, sumCol in
 	if snap == nil || lo > hi {
 		return 0, 0
 	}
+	if filterCol < 0 || filterCol >= len(snap.colSlot) || snap.schema.Cols[filterCol].Kind != InMemColInt64 {
+		return 0, 0
+	}
+	if sumCol < 0 || sumCol >= len(snap.colSlot) || snap.schema.Cols[sumCol].Kind != InMemColInt64 {
+		return 0, 0
+	}
 	fSlot := snap.colSlot[filterCol]
 	sSlot := snap.colSlot[sumCol]
 	for si := range snap.stripes {
@@ -803,14 +809,19 @@ func filterSumAlignedInt64(fc, sc *inMemIntStripe, n int, lo, hi, count, sum int
 	}
 	fBase := fc.base
 	sBase := sc.base
-	loRel := lo - fBase
-	hiRel := hi - fBase
-	if loRel < 0 {
-		loRel = 0
+	var loRel uint64
+	if lo > fBase {
+		loRel = uint64(lo) - uint64(fBase)
+	}
+	var hiRel uint64
+	if hi < fc.maxVal {
+		hiRel = uint64(hi) - uint64(fBase)
+	} else {
+		hiRel = uint64(fc.maxVal) - uint64(fBase)
 	}
 	// Fast branchless unsigned-range path: (v - loU) <= spanU cuts 2 compares to 1.
 	if fc.bitWidth == 8 {
-		if loRel > 255 || hiRel < 0 {
+		if loRel > 255 || loRel > hiRel {
 			return count, sum
 		}
 		if hiRel > 255 {
@@ -885,7 +896,7 @@ func filterSumAlignedInt64(fc, sc *inMemIntStripe, n int, lo, hi, count, sum int
 		}
 	}
 	if fc.bitWidth == 16 && sc.bitWidth == 16 {
-		if loRel > 65535 || hiRel < 0 {
+		if loRel > 65535 || loRel > hiRel {
 			return count, sum
 		}
 		if hiRel > 65535 {
@@ -909,7 +920,7 @@ func filterSumAlignedInt64(fc, sc *inMemIntStripe, n int, lo, hi, count, sum int
 		return count + c, sum + dsum + c*sBase
 	}
 	if fc.bitWidth == 32 && sc.bitWidth == 32 {
-		if loRel > math.MaxUint32 || hiRel < 0 {
+		if loRel > math.MaxUint32 || loRel > hiRel {
 			return count, sum
 		}
 		if hiRel > math.MaxUint32 {
@@ -949,6 +960,12 @@ func filterSumAlignedInt64(fc, sc *inMemIntStripe, n int, lo, hi, count, sum int
 // Executes with 0 B/0 allocs warm.
 func (snap *InMemSnapshot) GroupByDictSumInt64(dictCol, sumCol int, dstCounts, dstSums []int64) bool {
 	if snap == nil || len(dstCounts) == 0 || len(dstCounts) != len(dstSums) {
+		return false
+	}
+	if dictCol < 0 || dictCol >= len(snap.colSlot) || snap.schema.Cols[dictCol].Kind != InMemColDictString {
+		return false
+	}
+	if sumCol < 0 || sumCol >= len(snap.colSlot) || snap.schema.Cols[sumCol].Kind != InMemColInt64 {
 		return false
 	}
 	dSlot := snap.colSlot[dictCol]

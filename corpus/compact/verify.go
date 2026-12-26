@@ -342,13 +342,44 @@ func verifyOrdinals(rep *EquivalenceReport, before, after View, beforeLive, afte
 				remap.SourceOrdinalEnd(), beforeLive.ordinalEnd)
 		}
 	}
-	afterOrd := make(map[uint64]uint32, len(afterLive.docs))
-	for i := range afterLive.docs {
-		afterOrd[afterLive.docs[i].ExternalID] = afterLive.docs[i].Ordinal
+	sortedBoth := true
+	for i := 1; i < len(beforeLive.docs); i++ {
+		if beforeLive.docs[i-1].ExternalID >= beforeLive.docs[i].ExternalID {
+			sortedBoth = false
+			break
+		}
 	}
+	if sortedBoth {
+		for i := 1; i < len(afterLive.docs); i++ {
+			if afterLive.docs[i-1].ExternalID >= afterLive.docs[i].ExternalID {
+				sortedBoth = false
+				break
+			}
+		}
+	}
+	var afterOrd map[uint64]uint32
+	if !sortedBoth {
+		afterOrd = make(map[uint64]uint32, len(afterLive.docs))
+		for i := range afterLive.docs {
+			afterOrd[afterLive.docs[i].ExternalID] = afterLive.docs[i].Ordinal
+		}
+	}
+	j := 0
 	for i := range beforeLive.docs {
 		doc := &beforeLive.docs[i]
-		got, ok := afterOrd[doc.ExternalID]
+		var got uint32
+		var ok bool
+		if sortedBoth {
+			for j < len(afterLive.docs) && afterLive.docs[j].ExternalID < doc.ExternalID {
+				j++
+			}
+			if j < len(afterLive.docs) && afterLive.docs[j].ExternalID == doc.ExternalID {
+				got = afterLive.docs[j].Ordinal
+				ok = true
+			}
+		} else {
+			got, ok = afterOrd[doc.ExternalID]
+		}
 		if !ok {
 			fail("external ID 0x%016x is missing from the candidate", doc.ExternalID)
 			continue

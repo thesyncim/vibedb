@@ -2,13 +2,12 @@ package compact
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"math"
+	"math/bits"
 	"os"
 	"path"
 	"path/filepath"
@@ -106,19 +105,6 @@ func (o StageOptions) artifactDir() (string, error) {
 	return dir, nil
 }
 
-func fileSHA256(p string) (string, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
 func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
@@ -152,15 +138,18 @@ func publishTemp(tmp, final string) error {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("%w: %q is not a regular file", ErrArtifactConflict, final)
 		}
-		want, herr := fileSHA256(tmp)
+		want, wantSize, herr := manifest.HashFile(tmp)
 		if herr != nil {
 			return herr
 		}
-		got, herr := fileSHA256(final)
+		if info.Size() != wantSize {
+			return fmt.Errorf("%w: %q", ErrArtifactConflict, final)
+		}
+		got, gotSize, herr := manifest.HashFile(final)
 		if herr != nil {
 			return herr
 		}
-		if got != want {
+		if gotSize != wantSize || got != want {
 			return fmt.Errorf("%w: %q", ErrArtifactConflict, final)
 		}
 		return nil
@@ -205,8 +194,20 @@ func writeRecordArtifact(final string, write func(tmp string) error) error {
 	return publishTemp(tmp, final)
 }
 
+func saturatingAdd64(a, b uint64) uint64 {
+	sum, carry := bits.Add64(a, b, 0)
+	if carry != 0 {
+		return math.MaxUint64
+	}
+	return sum
+}
+
 func recordFileBytes(records, recordSize uint64) uint64 {
-	return recfile.HeaderSize + records*recordSize
+	hi, lo := bits.Mul64(records, recordSize)
+	if hi != 0 {
+		return math.MaxUint64
+	}
+	return saturatingAdd64(recfile.HeaderSize, lo)
 }
 
 // SweepOrphanTemps removes temporary staging files in dir that are older than
@@ -345,9 +346,13 @@ func StageBaseCompaction(mgr *manifest.Manager, res *BaseResult, opts StageOptio
 	if err != nil {
 		return nil, err
 	}
-	estimate := uint64(len(res.Segment)) + uint64(len(res.Stats)) +
-		recordFileBytes(uint64(res.Remap.Len())+1, RemapRecordSize) +
-		recordFileBytes(uint64(len(res.Graveyard)), 8)
+	estimate := saturatingAdd64(
+		saturatingAdd64(uint64(len(res.Segment)), uint64(len(res.Stats))),
+		saturatingAdd64(
+			recordFileBytes(saturatingAdd64(uint64(res.Remap.Len()), 1), RemapRecordSize),
+			recordFileBytes(uint64(len(res.Graveyard)), 8),
+		),
+	)
 	s, err := newStager(mgr, opts, estimate)
 	if err != nil {
 		return nil, err

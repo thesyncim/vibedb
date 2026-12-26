@@ -60,7 +60,7 @@ func openPinsFile(root *os.Root, rel string, flags int) (*os.File, error) {
 	if info, lerr := root.Lstat(rel); lerr == nil && !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: %q is not a regular file", ErrUnsafePath, rel)
 	}
-	f, err := root.OpenFile(rel, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	f, err := root.OpenFile(rel, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK|unix.O_NOCTTY, 0o600)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EMLINK) {
 			return nil, fmt.Errorf("%w: %q traverses a symbolic link", ErrUnsafePath, rel)
@@ -72,5 +72,6 @@ func openPinsFile(root *os.Root, rel string, flags int) (*os.File, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("%w: %q is not a regular file", ErrUnsafePath, rel)
 	}
+	_ = unix.SetNonblock(int(f.Fd()), false)
 	return f, nil
 }

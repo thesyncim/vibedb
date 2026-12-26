@@ -575,9 +575,9 @@ func (b *Builder) buildImage() ([]byte, error) {
 
 	buf := make([]byte, int(hdr.FileSize))
 
-	// Populate HashTable deterministically in ascending NodeID order.
+	// Populate HashTable deterministically directly into the zeroed image buffer.
 	if hashCap > 0 {
-		slots := make([]HashSlot, hashCap)
+		dst := buf[hdr.Sections[SecHashTable].Offset : hdr.Sections[SecHashTable].Offset+hdr.Sections[SecHashTable].Length]
 		mask := uint64(hashCap - 1)
 		for id := uint32(0); id < uint32(nodeCount); id++ {
 			kh := b.nodes[id].KeyHash
@@ -585,17 +585,12 @@ func (b *Builder) buildImage() ([]byte, error) {
 				continue
 			}
 			idx := hashSlotStart(b.hashSeed, kh, mask)
-			for slots[idx].KeyHash != 0 {
+			for binary.LittleEndian.Uint64(dst[idx*16:idx*16+8]) != 0 {
 				idx = (idx + 1) & mask
 			}
-			slots[idx] = HashSlot{KeyHash: kh, NodeID: id}
-		}
-		dst := buf[hdr.Sections[SecHashTable].Offset : hdr.Sections[SecHashTable].Offset+hdr.Sections[SecHashTable].Length]
-		for i, sl := range slots {
-			off := i * 16
-			binary.LittleEndian.PutUint64(dst[off:off+8], sl.KeyHash)
-			binary.LittleEndian.PutUint32(dst[off+8:off+12], sl.NodeID)
-			binary.LittleEndian.PutUint32(dst[off+12:off+16], 0)
+			off := idx * 16
+			binary.LittleEndian.PutUint64(dst[off:off+8], kh)
+			binary.LittleEndian.PutUint32(dst[off+8:off+12], id)
 		}
 	}
 

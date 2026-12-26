@@ -43,6 +43,19 @@ type Writer struct {
 	closed    bool
 }
 
+type hashWriter struct {
+	w *os.File
+	h *xxhash.Digest
+}
+
+func (hw hashWriter) Write(p []byte) (int, error) {
+	n, err := hw.w.Write(p)
+	if n > 0 {
+		_, _ = hw.h.Write(p[:n])
+	}
+	return n, err
+}
+
 // NewWriter creates a streaming VREC0001 Writer targeting path. A zero-record
 // file is valid: calling Finalize immediately after NewWriter publishes a
 // valid 64-byte empty VREC0001 file.
@@ -72,9 +85,8 @@ func NewWriter(path string, cfg Config) (*Writer, error) {
 		return nil, fmt.Errorf("recfile: chmod temp file: %w", err)
 	}
 
-	bw := bufio.NewWriterSize(tmp, writerIOBufSize)
 	var placeholder [HeaderSize]byte
-	if _, err := bw.Write(placeholder[:]); err != nil {
+	if _, err := tmp.Write(placeholder[:]); err != nil {
 		return nil, fmt.Errorf("recfile: write header placeholder: %w", err)
 	}
 
@@ -91,10 +103,10 @@ func NewWriter(path string, cfg Config) (*Writer, error) {
 		allowDup: (cfg.Flags & FlagAllowDuplicateKeys) != 0,
 		tmp:      tmp,
 		tmpPath:  tmpPath,
-		bw:       bw,
 		prevKey:  prevKey,
 	}
 	w.hasher.Reset()
+	w.bw = bufio.NewWriterSize(hashWriter{w: tmp, h: &w.hasher}, writerIOBufSize)
 	cleanup = false
 	return w, nil
 }
@@ -203,7 +215,6 @@ func (w *Writer) Append(rec []byte) error {
 		w.stickyErr = fmt.Errorf("recfile: write record %d: %w", w.count, err)
 		return w.stickyErr
 	}
-	_, _ = w.hasher.Write(rec)
 
 	if w.cfg.KeyLen > 0 {
 		switch w.keyOrder {

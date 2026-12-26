@@ -114,6 +114,7 @@ type Reader struct {
 	maxManifestBytes int64
 
 	mu         sync.Mutex
+	ioMu       sync.RWMutex
 	closed     bool
 	activePins int
 }
@@ -222,6 +223,11 @@ func (r *Reader) loadManifest(gen uint64) (*GenerationManifest, error) {
 // It returns ErrNoGeneration before the first publication and
 // ErrGenerationRegressed when CURRENT is behind GEN_HWM.
 func (r *Reader) CurrentGen() (uint64, error) {
+	if r == nil {
+		return 0, ErrClosed
+	}
+	r.ioMu.RLock()
+	defer r.ioMu.RUnlock()
 	if err := r.checkOpen(); err != nil {
 		return 0, err
 	}
@@ -232,6 +238,11 @@ func (r *Reader) CurrentGen() (uint64, error) {
 // artifacts it references may be collected at any time; use PinLatest to read
 // them.
 func (r *Reader) Latest() (*GenerationManifest, error) {
+	if r == nil {
+		return nil, ErrClosed
+	}
+	r.ioMu.RLock()
+	defer r.ioMu.RUnlock()
 	if err := r.checkOpen(); err != nil {
 		return nil, err
 	}
@@ -363,6 +374,8 @@ func (r *Reader) Close() error {
 	if r == nil {
 		return nil
 	}
+	r.ioMu.Lock()
+	defer r.ioMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -448,7 +461,7 @@ func (p *ReaderPin) Verify() error {
 	if p.released.Load() {
 		return ErrPinReleased
 	}
-	for _, ref := range p.manifest.allFileRefs() {
+	for _, ref := range p.refs {
 		if _, err := verifyFileRefInRoot(p.reader.root, p.reader.dirFile, ref, false); err != nil {
 			return err
 		}

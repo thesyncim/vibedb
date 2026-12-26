@@ -595,7 +595,7 @@ func verifyManifestSidecar(dir string, entry *sidecarManifestEntry, expectedName
 		return "", fmt.Errorf("%w: invalid manifest metadata for %q", ErrCorruptManifest, expectedName)
 	}
 	p := filepath.Join(dir, expectedName)
-	actual, err := hashSidecarFile(p, expectedName)
+	actual, err := hashSidecarFileChecked(p, expectedName, entry.Size)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrCorruptManifest, err)
 	}
@@ -610,11 +610,26 @@ func verifyManifestSidecar(dir string, entry *sidecarManifestEntry, expectedName
 }
 
 func hashSidecarFile(path, name string) (*sidecarManifestEntry, error) {
+	return hashSidecarFileChecked(path, name, -1)
+}
+
+func hashSidecarFileChecked(path, name string, expectedSize int64) (*sidecarManifestEntry, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%q is not a regular file", name)
+	}
+	if expectedSize >= 0 && info.Size() != expectedSize {
+		return nil, fmt.Errorf("%s size mismatch: got %d, want %d", name, info.Size(), expectedSize)
+	}
 
 	h := sha256.New()
 	n, err := io.Copy(h, f)
