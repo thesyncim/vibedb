@@ -960,6 +960,7 @@ func (o *primaryUnifiedOverlay) markBucketFolded(bucket storeio.BucketID, genera
 	if entry.head.Load() == 0 {
 		return
 	}
+	o.folds.Add(1)
 	o.recordBucketFoldBoundary(slot, generation)
 	entry.foldedGen.Store(generation)
 	o.hasBucketFold.Store(true)
@@ -1003,6 +1004,7 @@ func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 	if o == nil {
 		return
 	}
+	o.folds.Add(1)
 	if !recycle {
 		// Publish the fold boundary before advancing folded: any reader that
 		// observes the new folded value also observes the full boundary prefix.

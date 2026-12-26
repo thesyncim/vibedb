@@ -33,6 +33,7 @@ type ResidentPrimaryRouter struct {
 	version         atomic.Uint64
 	buildNS         int64
 	generation      atomic.Uint64
+	bounds          uint64 // the generation of the leaf boundaries
 	tree            *residentRouteNode
 	buckets         *residentBucketIndex
 	treeBytes       int
@@ -130,6 +131,7 @@ func BuildResidentPrimaryRouter(
 	router.rows = nil
 	router.empty = nil
 	router.generation.Store(bounds.SelectedRootGeneration)
+	router.bounds = bounds.SelectedRootGeneration
 	router.buildNS = time.Since(started).Nanoseconds()
 	return router, nil
 }
@@ -425,6 +427,10 @@ func (r *ResidentPrimaryRouter) Generation() uint64 {
 	}
 	return r.generation.Load()
 }
+
+// BoundsGeneration is the generation that set the leaf boundaries. A reader at
+// it or a later one finds every row of its cut under the leaves of r.
+func (r *ResidentPrimaryRouter) BoundsGeneration() uint64 { return r.bounds }
 
 // TabletUpdates borrows the caller's leaves until publication. The serialized
 // writer keeps the tree and leaf descriptors stable across durable admission.

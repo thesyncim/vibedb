@@ -41,6 +41,9 @@ const maxPointCachedShapes = 4
 // last single-shape compact leaf template and owns reusable decode buffers so
 // repeated point projections execute with zero heap allocations.
 type CompactPointScratch struct {
+	// KeepRaw is that of MaskProjectScratch.
+	KeepRaw bool
+
 	lastStatic []byte
 	lastEnds   []byte
 	lastHoles  int
@@ -1216,7 +1219,7 @@ func decodeCompactPointCellVCC1(stream compactStreamView, hole, row int, vccRefs
 		return CompactPointValue{}, false
 	}
 	sc.valueBuf = out
-	return parseCompactPointRaw(out[start:])
+	return parseCompactPointScalar(out[start:], sc.KeepRaw)
 }
 
 func decodeCompactPointCell(stream compactStreamView, row int, sc *CompactPointScratch) (CompactPointValue, bool) {
@@ -1258,7 +1261,17 @@ func decodeCompactPointCell(stream compactStreamView, row int, sc *CompactPointS
 		return CompactPointValue{}, false
 	}
 	sc.valueBuf = out
-	return parseCompactPointRaw(out[start:])
+	return parseCompactPointScalar(out[start:], sc.KeepRaw)
+}
+
+// parseCompactPointScalar is parseCompactPointRaw, which may keep what that
+// declines as it is.
+func parseCompactPointScalar(raw []byte, keepRaw bool) (CompactPointValue, bool) {
+	v, ok := parseCompactPointRaw(raw)
+	if !ok && keepRaw && len(raw) != 0 {
+		return CompactPointValue{Kind: CompactPointRaw, Raw: raw}, true
+	}
+	return v, ok
 }
 
 func parseCompactPointRaw(raw []byte) (CompactPointValue, bool) {

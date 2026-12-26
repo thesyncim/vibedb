@@ -66,7 +66,7 @@ func (v *CompactPrimaryStripeView) MergeMaskWaitingRows(
 			sc.keyBuf = append(sc.keyBuf, rows[i].Key...)
 			sc.keyEnds[at] = uint32(len(sc.keyBuf))
 		}
-		if !projectWaitingRow(rows[i].Value, projKeys, sc.cols[at:], total) {
+		if !projectWaitingRow(rows[i].Value, projKeys, sc.cols[at:], total, sc.KeepRaw) {
 			sc.rowCount = 0
 			return 0, false
 		}
@@ -91,14 +91,14 @@ func moveMaskRows[T any](values []T, shift, n int, at []int) {
 
 // ProjectRow reads the members projKeys of one stored document into dst. The
 // values borrow from value. It declines the documents a leaf's projection
-// declines.
-func ProjectRow(value []byte, projKeys []string, dst []CompactPointValue) bool {
-	return projectWaitingRow(value, projKeys, dst, 1)
+// declines, for which keepRaw is KeepRaw.
+func ProjectRow(value []byte, projKeys []string, dst []CompactPointValue, keepRaw bool) bool {
+	return projectWaitingRow(value, projKeys, dst, 1, keepRaw)
 }
 
 // projectWaitingRow reads the wanted members of one stored document into cols,
 // stride apart.
-func projectWaitingRow(value []byte, projKeys []string, cols []CompactPointValue, stride int) bool {
+func projectWaitingRow(value []byte, projKeys []string, cols []CompactPointValue, stride int, keepRaw bool) bool {
 	for c := range projKeys {
 		cols[c*stride] = CompactPointValue{Kind: CompactPointMissing}
 	}
@@ -138,7 +138,7 @@ func projectWaitingRow(value []byte, projKeys []string, cols []CompactPointValue
 				*cell = CompactPointValue{Kind: CompactPointRaw, Raw: raw}
 				continue
 			}
-			parsed, ok := parseCompactPointRaw(raw)
+			parsed, ok := parseCompactPointScalar(raw, keepRaw)
 			if !ok {
 				return false
 			}

@@ -627,6 +627,7 @@ func (r *ResidentPrimaryRouter) replacePersistentRange(rank, remove int, repl []
 		next.tree = initOwnedResidentRouteLeaf(&image.node, image.index.one.entries[:])
 		next.treeBytes = next.tree.bytes
 		next.generation.Store(generation)
+		next.bounds = generation
 		next.refreshTreeFloor()
 		return next
 	}
@@ -646,6 +647,7 @@ func (r *ResidentPrimaryRouter) replacePersistentRange(rank, remove int, repl []
 		next.treeBytes = root.bytes
 	}
 	next.generation.Store(generation)
+	next.bounds = generation
 	next.refreshTreeFloor()
 	return next
 }
@@ -745,6 +747,7 @@ func (r *ResidentPrimaryRouter) replacePersistent(rank int, repl []residentRoute
 	}
 	next.storeID, next.tree, next.treeBytes = r.storeID, root, root.bytes
 	next.generation.Store(generation)
+	next.bounds = generation
 	next.refreshTreeFloor()
 	return next
 }
