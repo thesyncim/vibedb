@@ -6,6 +6,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
+	"sync"
 )
 
 const (
@@ -70,6 +71,30 @@ type RANSScratch struct {
 	cand      []byte
 }
 
+const ransPoolMaxScratch = 1 << 20
+
+var ransScratchPool = sync.Pool{
+	New: func() any { return new(RANSScratch) },
+}
+
+func acquireRANSScratch(sc *RANSScratch) (*RANSScratch, bool) {
+	if sc != nil {
+		return sc, false
+	}
+	return ransScratchPool.Get().(*RANSScratch), true
+}
+
+func releaseRANSScratch(sc *RANSScratch, pooled bool) {
+	if !pooled {
+		return
+	}
+	if cap(sc.revStream) > ransPoolMaxScratch || cap(sc.work) > ransPoolMaxScratch ||
+		cap(sc.trial) > ransPoolMaxScratch || cap(sc.cand) > ransPoolMaxScratch {
+		return
+	}
+	ransScratchPool.Put(sc)
+}
+
 // EncodeRANSInto encodes src into a CRC32C-protected VRA1 frame appended to dst,
 // automatically choosing the smallest of raw, const, direct rANS, order-1
 // delta+rANS, and order-1 XOR+rANS. When sc is non-nil and warmed, encoding
@@ -77,9 +102,6 @@ type RANSScratch struct {
 func EncodeRANSInto(dst, src []byte, sc *RANSScratch) ([]byte, RANSMode, error) {
 	if uint64(len(src)) > math.MaxUint32 {
 		return dst, RANSModeRaw, ErrRANSInputLimit
-	}
-	if sc == nil {
-		sc = &RANSScratch{}
 	}
 	n := len(src)
 	if n == 0 {
@@ -100,6 +122,9 @@ func EncodeRANSInto(dst, src []byte, sc *RANSScratch) ([]byte, RANSMode, error) 
 	if n < 32 {
 		return appendRANSRaw(dst, src), RANSModeRaw, nil
 	}
+
+	sc, pooled := acquireRANSScratch(sc)
+	defer releaseRANSScratch(sc, pooled)
 
 	bestMode := RANSModeRaw
 	bestLen := ransHeaderSize + n + ransCRCSize
@@ -154,9 +179,8 @@ func EncodeRANSModeInto(dst, src []byte, mode RANSMode, sc *RANSScratch) ([]byte
 	if uint64(len(src)) > math.MaxUint32 {
 		return dst, ErrRANSInputLimit
 	}
-	if sc == nil {
-		sc = &RANSScratch{}
-	}
+	sc, pooled := acquireRANSScratch(sc)
+	defer releaseRANSScratch(sc, pooled)
 	n := len(src)
 	switch mode {
 	case RANSModeRaw:
@@ -279,72 +303,206 @@ func tryEncodeRANSMode(dst, data []byte, mode RANSMode, origLen int, sc *RANSScr
 		sc.rcp[s] = (uint64(1)<<32 + f - 1) / f
 	}
 
-	// Reserve worst-case uint16 stream capacity (<= len(data) uint16 words).
-	if cap(sc.revStream) < origLen+16 {
-		sc.revStream = make([]uint16, 0, origLen+16)
+	// Reserve worst-case uint16 stream capacity (at most 1 word per symbol).
+	if cap(sc.revStream) < origLen {
+		sc.revStream = make([]uint16, origLen)
 	}
-	rev := sc.revStream[:0]
+	rev := sc.revStream[:origLen]
+	revLen := 0
 
-	var states [ransLanes]uint32
-	for l := range ransLanes {
-		states[l] = ransL
-	}
+	var s0, s1, s2, s3, s4, s5, s6, s7 uint32 = ransL, ransL, ransL, ransL, ransL, ransL, ransL, ransL
+	rcpTab := &sc.rcp
+	freqTab := &sc.freqs
+	cumTab := &sc.cumFreq
 
 	// rANS is LIFO: encode strictly backward so decoder consumes symbols forward
 	// from index 0..origLen-1 in lane order (i & 7).
-	for i := origLen - 1; i >= 0; i-- {
-		lane := i & (ransLanes - 1)
-		s := data[i]
-		freq := uint32(sc.freqs[s])
-		xMax := freq << (16 + (16 - ransProbBits)) // freq << 20
-		x := states[lane]
-		if x >= xMax {
-			rev = append(rev, uint16(x))
-			x >>= 16
+	i := origLen - 1
+	if rem := i & 7; rem != 7 {
+		states := [ransLanes]uint32{s0, s1, s2, s3, s4, s5, s6, s7}
+		for ; i >= 0; i-- {
+			lane := i & 7
+			s := data[i]
+			freq := uint32(freqTab[s])
+			x := states[lane]
+			if x >= freq<<20 {
+				rev[revLen] = uint16(x)
+				revLen++
+				x >>= 16
+			}
+			q := uint32((uint64(x) * rcpTab[s]) >> 32)
+			if q*freq > x {
+				q--
+			}
+			states[lane] = (q << ransProbBits) + uint32(cumTab[s]) + (x - q*freq)
+			if lane == 0 {
+				i--
+				break
+			}
 		}
-		// Exact quotient q = x / freq via reciprocal multiply.
-		q := uint32((uint64(x) * sc.rcp[s]) >> 32)
-		if q*freq > x {
-			q--
-		}
-		r := x - q*freq
-		states[lane] = (q << ransProbBits) + uint32(sc.cumFreq[s]) + r
+		s0, s1, s2, s3, s4, s5, s6, s7 = states[0], states[1], states[2], states[3], states[4], states[5], states[6], states[7]
 	}
+	for ; i >= 7; i -= 8 {
+		block := data[i-7 : i+1]
+		{
+			s := block[7]
+			freq := uint32(freqTab[s])
+			if s7 >= freq<<20 {
+				rev[revLen] = uint16(s7)
+				revLen++
+				s7 >>= 16
+			}
+			q := uint32((uint64(s7) * rcpTab[s]) >> 32)
+			if q*freq > s7 {
+				q--
+			}
+			s7 = (q << ransProbBits) + uint32(cumTab[s]) + (s7 - q*freq)
+		}
+		{
+			s := block[6]
+			freq := uint32(freqTab[s])
+			if s6 >= freq<<20 {
+				rev[revLen] = uint16(s6)
+				revLen++
+				s6 >>= 16
+			}
+			q := uint32((uint64(s6) * rcpTab[s]) >> 32)
+			if q*freq > s6 {
+				q--
+			}
+			s6 = (q << ransProbBits) + uint32(cumTab[s]) + (s6 - q*freq)
+		}
+		{
+			s := block[5]
+			freq := uint32(freqTab[s])
+			if s5 >= freq<<20 {
+				rev[revLen] = uint16(s5)
+				revLen++
+				s5 >>= 16
+			}
+			q := uint32((uint64(s5) * rcpTab[s]) >> 32)
+			if q*freq > s5 {
+				q--
+			}
+			s5 = (q << ransProbBits) + uint32(cumTab[s]) + (s5 - q*freq)
+		}
+		{
+			s := block[4]
+			freq := uint32(freqTab[s])
+			if s4 >= freq<<20 {
+				rev[revLen] = uint16(s4)
+				revLen++
+				s4 >>= 16
+			}
+			q := uint32((uint64(s4) * rcpTab[s]) >> 32)
+			if q*freq > s4 {
+				q--
+			}
+			s4 = (q << ransProbBits) + uint32(cumTab[s]) + (s4 - q*freq)
+		}
+		{
+			s := block[3]
+			freq := uint32(freqTab[s])
+			if s3 >= freq<<20 {
+				rev[revLen] = uint16(s3)
+				revLen++
+				s3 >>= 16
+			}
+			q := uint32((uint64(s3) * rcpTab[s]) >> 32)
+			if q*freq > s3 {
+				q--
+			}
+			s3 = (q << ransProbBits) + uint32(cumTab[s]) + (s3 - q*freq)
+		}
+		{
+			s := block[2]
+			freq := uint32(freqTab[s])
+			if s2 >= freq<<20 {
+				rev[revLen] = uint16(s2)
+				revLen++
+				s2 >>= 16
+			}
+			q := uint32((uint64(s2) * rcpTab[s]) >> 32)
+			if q*freq > s2 {
+				q--
+			}
+			s2 = (q << ransProbBits) + uint32(cumTab[s]) + (s2 - q*freq)
+		}
+		{
+			s := block[1]
+			freq := uint32(freqTab[s])
+			if s1 >= freq<<20 {
+				rev[revLen] = uint16(s1)
+				revLen++
+				s1 >>= 16
+			}
+			q := uint32((uint64(s1) * rcpTab[s]) >> 32)
+			if q*freq > s1 {
+				q--
+			}
+			s1 = (q << ransProbBits) + uint32(cumTab[s]) + (s1 - q*freq)
+		}
+		{
+			s := block[0]
+			freq := uint32(freqTab[s])
+			if s0 >= freq<<20 {
+				rev[revLen] = uint16(s0)
+				revLen++
+				s0 >>= 16
+			}
+			q := uint32((uint64(s0) * rcpTab[s]) >> 32)
+			if q*freq > s0 {
+				q--
+			}
+			s0 = (q << ransProbBits) + uint32(cumTab[s]) + (s0 - q*freq)
+		}
+	}
+	rev = rev[:revLen]
 	sc.revStream = rev
 
 	base := len(dst)
-	out := appendRANSHeader(dst, mode, uint32(origLen))
-	var ns [2]byte
-	binary.LittleEndian.PutUint16(ns[:], uint16(numSyms))
-	out = append(out, ns[:]...)
-	for i := range numSyms {
-		s := sc.symList[i]
-		var ent [3]byte
-		ent[0] = s
-		binary.LittleEndian.PutUint16(ent[1:3], sc.freqs[s])
-		out = append(out, ent[:]...)
-	}
-	var stBuf [ransLanes * 4]byte
-	for l := range ransLanes {
-		binary.LittleEndian.PutUint32(stBuf[l*4:l*4+4], states[l])
-	}
-	out = append(out, stBuf[:]...)
-	var wc [4]byte
-	binary.LittleEndian.PutUint32(wc[:], uint32(len(rev)))
-	out = append(out, wc[:]...)
-	// Emit uint16 words in reverse so decoder reads sequentially forward.
-	startStream := len(out)
-	need := len(rev) * 2
-	if cap(out)-startStream < need {
-		grown := make([]byte, startStream, startStream+need+ransCRCSize)
+	needStream := revLen * 2
+	totalFrame := ransHeaderSize + 2 + numSyms*3 + ransLanes*4 + 4 + needStream + ransCRCSize
+	out := dst
+	if cap(out)-base < totalFrame {
+		grown := make([]byte, base, base+totalFrame)
 		copy(grown, out)
 		out = grown
 	}
-	out = out[:startStream+need]
-	for i := range rev {
-		binary.LittleEndian.PutUint16(out[startStream+i*2:startStream+i*2+2], rev[len(rev)-1-i])
+	out = out[:base+totalFrame]
+	pos := base
+	copy(out[pos:pos+4], ransMagic)
+	out[pos+4] = byte(mode)
+	out[pos+5] = 0 // flags
+	binary.LittleEndian.PutUint32(out[pos+6:pos+10], uint32(origLen))
+	pos += ransHeaderSize
+	binary.LittleEndian.PutUint16(out[pos:pos+2], uint16(numSyms))
+	pos += 2
+	for i := range numSyms {
+		s := sc.symList[i]
+		out[pos] = s
+		binary.LittleEndian.PutUint16(out[pos+1:pos+3], freqTab[s])
+		pos += 3
 	}
-	out = appendRANSCRC(out, out[base:])
+	binary.LittleEndian.PutUint32(out[pos:pos+4], s0)
+	binary.LittleEndian.PutUint32(out[pos+4:pos+8], s1)
+	binary.LittleEndian.PutUint32(out[pos+8:pos+12], s2)
+	binary.LittleEndian.PutUint32(out[pos+12:pos+16], s3)
+	binary.LittleEndian.PutUint32(out[pos+16:pos+20], s4)
+	binary.LittleEndian.PutUint32(out[pos+20:pos+24], s5)
+	binary.LittleEndian.PutUint32(out[pos+24:pos+28], s6)
+	binary.LittleEndian.PutUint32(out[pos+28:pos+32], s7)
+	pos += ransLanes * 4
+	binary.LittleEndian.PutUint32(out[pos:pos+4], uint32(revLen))
+	pos += 4
+	// Emit uint16 words in reverse so decoder reads sequentially forward.
+	streamOut := out[pos : pos+needStream]
+	for i, j := 0, revLen-1; i < revLen; i, j = i+1, j-1 {
+		binary.LittleEndian.PutUint16(streamOut[i*2:], rev[j])
+	}
+	pos += needStream
+	crc := crc32.Checksum(out[base:pos], ransCRCTable)
+	binary.LittleEndian.PutUint32(out[pos:pos+ransCRCSize], crc)
 	return out[base:], true
 }
 

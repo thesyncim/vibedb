@@ -477,6 +477,9 @@ func (b *VSK1Builder) AddLeaf(leaf VSK1LeafInput) error {
 		}
 
 		capacity := int(segCount) * int(segLen)
+		if uint64(len(b.filters)) > math.MaxUint32 {
+			return ErrVSK1Corrupt
+		}
 		desc.filterOff = uint32(len(b.filters))
 		desc.segLen = segLen
 		desc.segCount = segCount
@@ -525,12 +528,17 @@ func (b *VSK1Builder) MarshalAppend(dst []byte) ([]byte, error) {
 		return nil, ErrVSK1Corrupt
 	}
 	numLeaves := len(b.leaves)
-	bboxBytes := 0
+	bboxBytes := uint64(0)
 	if b.cfg.BBoxDims > 0 {
-		bboxBytes = numLeaves * (16 + 8*b.cfg.BBoxDims)
+		bboxBytes = uint64(numLeaves) * uint64(16+8*b.cfg.BBoxDims)
 	}
-	metaLen := numLeaves*4 + bboxBytes + len(b.descs)*vsk1DescSize
-	filterLen := len(b.filters)
+	metaLen64 := uint64(numLeaves)*4 + bboxBytes + uint64(len(b.descs))*vsk1DescSize
+	filterLen64 := uint64(len(b.filters))
+	if metaLen64 > math.MaxUint32 || filterLen64 > math.MaxUint32 {
+		return nil, ErrVSK1Corrupt
+	}
+	metaLen := int(metaLen64)
+	filterLen := int(filterLen64)
 	payloadLen := metaLen + filterLen
 
 	var flags uint8
