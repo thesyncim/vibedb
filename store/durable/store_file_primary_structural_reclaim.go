@@ -75,7 +75,7 @@ func (c *Table) primaryLeafEmpty(keyBytes []byte) (bool, error) {
 	state := logical.planningState()
 	route, err := c.currentPrimaryResidentRoute(&state, keyBytes)
 	if err != nil {
-		return false, nil
+		return false, err
 	}
 	lease, err := c.primaryRouter.Load().AcquireLeaf(c.cache, route)
 	if err != nil {
@@ -229,7 +229,7 @@ func (c *Table) structuralMergeUnderfilledPrimaryLeaf(
 	}
 	route, err := c.currentPrimaryResidentRoute(state, keyBytes)
 	if err != nil {
-		return false, nil
+		return false, err
 	}
 	var path filePrimaryMutationPath
 	if err := c.acquirePrimaryRoutingPath(

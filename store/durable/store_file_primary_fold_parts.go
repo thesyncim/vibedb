@@ -193,7 +193,10 @@ func (o *primaryUnifiedOverlay) firstLeaves(leaves []primaryWaitingLeaf, limit u
 	slices.SortFunc(leaves, func(a, b primaryWaitingLeaf) int { return cmp.Compare(a.bucket, b.bucket) })
 	total := uint64(0)
 	for i := range leaves {
-		slot, _ := o.bucketSlot(leaves[i].bucket)
+		slot, ok := o.bucketSlot(leaves[i].bucket)
+		if !ok {
+			continue
+		}
 		total += uint64(o.buckets[slot].reservedBytes.Load())
 		if i != 0 && total > limit || i == int(o.bucketLimit) {
 			return leaves[:i]

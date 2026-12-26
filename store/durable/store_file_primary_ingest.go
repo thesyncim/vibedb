@@ -535,6 +535,11 @@ func (c *Table) ingestTyped(src *CopyTypedIngestSource) (stats IngestStats, err 
 		return IngestStats{}, ErrIngestUnsupported
 	}
 	ws := getIngestWorkspace()
+	winCols := ws.typedWin[:0]
+	defer func() {
+		ws.typedWin = winCols[:0]
+		putIngestWorkspace(ws)
+	}()
 	ws.stats = IngestStats{}
 	ws.hint = 0
 	ws.limit, ws.keep = ingestTabletLeafLimit, 0
@@ -550,11 +555,6 @@ func (c *Table) ingestTyped(src *CopyTypedIngestSource) (stats IngestStats, err 
 		return IngestStats{}, err
 	}
 
-	winCols := ws.typedWin[:0]
-	defer func() {
-		ws.typedWin = winCols[:0]
-		putIngestWorkspace(ws)
-	}()
 	var firstKeyBuf, lastKeyBuf, savedPrevMax []byte
 
 	c.ingestDeferFlush = c.redoOwned
@@ -1560,6 +1560,9 @@ func (c *Table) ingestMoveTabletSuffix(ws *ingestWorkspace, from int) error {
 	moved := false
 	for {
 		state := c.state.Load()
+		if state == nil {
+			return ErrClosed
+		}
 		first := ws.headKey
 		if ws.pendingSpans() != 0 {
 			s := ws.firstSpan()
@@ -1574,9 +1577,13 @@ func (c *Table) ingestMoveTabletSuffix(ws *ingestWorkspace, from int) error {
 			return err
 		}
 		current, err := c.enumeratePathTabletLeaves(&path)
-		if err != nil || path.directLeaf {
+		if err != nil {
 			path.Release()
 			return err
+		}
+		if path.directLeaf {
+			path.Release()
+			return storeio.ErrSegmentedTabletRouterCorrupt
 		}
 		if len(current) <= from {
 			// Nothing right of the splice to move: the step cannot fail

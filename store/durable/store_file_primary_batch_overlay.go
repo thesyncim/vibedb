@@ -565,7 +565,6 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 		}
 		return stagedPrimaryBatch{}, true, false, prepareErr
 	}
-	overlay.runs = runs
 	preparedExact, exactPressure, exactErr :=
 		c.preparePrimaryBatchExactOverlayDeltas(generation)
 	if exactErr != nil {
@@ -594,6 +593,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 				return stagedPrimaryBatch{}, true, false, exactErr
 			}
 			if !exactPressure {
+				overlay.runs = runs
 				return stagedPrimaryBatch{
 					state:           base,
 					generation:      generation,
@@ -609,6 +609,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 		}
 		return stagedPrimaryBatch{}, false, overlay.hasPending(), nil
 	}
+	overlay.runs = runs
 	return stagedPrimaryBatch{
 		state:           base,
 		generation:      generation,
