@@ -259,6 +259,21 @@ func wrongViewTableTarget(
 	}
 }
 
+func newWrongMatViewTargetError(statement *sqlast.Statement, target viewTableTarget) error {
+	hint := "materialized views are read-only; use REFRESH MATERIALIZED VIEW to update their contents"
+	if statement.Kind == sqlast.KindDropTable {
+		hint = "use DROP MATERIALIZED VIEW to remove a materialized view"
+	}
+	return &wrongObjectTypeError{
+		operation: target.operation,
+		name:      target.name,
+		actual:    "materialized view",
+		expected:  "table",
+		hint:      hint,
+		pos:       target.pos,
+	}
+}
+
 func wrongMaterializedViewTableTarget(
 	statement *sqlast.Statement,
 	tables map[string]*table,
@@ -278,18 +293,7 @@ func wrongMaterializedViewTableTarget(
 	if t == nil || !t.meta.isMaterializedView() {
 		return nil
 	}
-	hint := "materialized views are read-only; use REFRESH MATERIALIZED VIEW to update their contents"
-	if statement.Kind == sqlast.KindDropTable {
-		hint = "use DROP MATERIALIZED VIEW to remove a materialized view"
-	}
-	return &wrongObjectTypeError{
-		operation: target.operation,
-		name:      target.name,
-		actual:    "materialized view",
-		expected:  "table",
-		hint:      hint,
-		pos:       target.pos,
-	}
+	return newWrongMatViewTargetError(statement, target)
 }
 
 func wrongMaterializedViewTxTarget(
@@ -310,18 +314,7 @@ func wrongMaterializedViewTxTarget(
 	if state == nil || state.incarnation == nil || !state.incarnation.meta.isMaterializedView() {
 		return nil
 	}
-	hint := "materialized views are read-only; use REFRESH MATERIALIZED VIEW to update their contents"
-	if statement.Kind == sqlast.KindDropTable {
-		hint = "use DROP MATERIALIZED VIEW to remove a materialized view"
-	}
-	return &wrongObjectTypeError{
-		operation: target.operation,
-		name:      target.name,
-		actual:    "materialized view",
-		expected:  "table",
-		hint:      hint,
-		pos:       target.pos,
-	}
+	return newWrongMatViewTargetError(statement, target)
 }
 
 // validateViewStatementContext performs the exact view-catalog checks needed
@@ -386,7 +379,7 @@ func wrongDropViewPropertyGraphObjectType(name string, pos int) error {
 	}
 }
 
-func wrongPropertyGraphTableTarget(statement *sqlast.Statement, graphs map[string]*propertyGraphMeta) error {
+func wrongPropertyGraphTarget[V any](statement *sqlast.Statement, graphs map[string]*V) error {
 	if len(graphs) == 0 {
 		return nil
 	}
@@ -400,18 +393,12 @@ func wrongPropertyGraphTableTarget(statement *sqlast.Statement, graphs map[strin
 	return nil
 }
 
+func wrongPropertyGraphTableTarget(statement *sqlast.Statement, graphs map[string]*propertyGraphMeta) error {
+	return wrongPropertyGraphTarget(statement, graphs)
+}
+
 func wrongMemoryPropertyGraphTableTarget(statement *sqlast.Statement, graphs map[string]*propertyGraph) error {
-	if len(graphs) == 0 {
-		return nil
-	}
-	target, ok := tableTargetRequiringBaseRelation(statement)
-	if !ok {
-		return nil
-	}
-	if graphs[target.name] != nil {
-		return wrongPropertyGraphObjectType(target.operation, target.name, target.pos)
-	}
-	return nil
+	return wrongPropertyGraphTarget(statement, graphs)
 }
 
 // validateViewTableTargetLocked closes the prepare/execute race. Callers hold
