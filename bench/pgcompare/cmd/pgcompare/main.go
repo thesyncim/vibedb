@@ -194,7 +194,7 @@ func main() {
 
 func printPGVacuumNote(pgRep pgcompare.EngineReport) {
 	if pgRep.PGVacuumDur > 0 {
-		fmt.Printf("PG final VACUUM (FULL, ANALYZE) + CHECKPOINT: %s (VibeDB never runs VACUUM; Peak RSS sampled at process exit).\n",
+		fmt.Printf("PG final VACUUM (FULL, ANALYZE) + CHECKPOINT: %s (VibeDB never runs VACUUM; peak memory sampled while it runs).\n",
 			pgRep.PGVacuumDur.Round(time.Millisecond))
 	}
 }
@@ -271,6 +271,6 @@ func runEngine(name string, isPostgres bool, start func() (*pgcompare.ServerProc
 		DataDirKB:           sizeKB,
 		DataDirPostVacuumKB: postVacKB,
 		PGVacuumDur:         vacDur,
-		PeakRSSKB:           srv.PeakRSSKB(),
+		PeakMemoryKB:        srv.PeakMemoryKB(),
 	}, vdb1Rep, nil
 }

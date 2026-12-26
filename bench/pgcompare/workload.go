@@ -60,7 +60,7 @@ type EngineReport struct {
 	DataDirKB           int64
 	DataDirPostVacuumKB int64
 	PGVacuumDur         time.Duration
-	PeakRSSKB           int64
+	PeakMemoryKB        int64
 	LoadNote            string
 }
 
@@ -1036,13 +1036,13 @@ func FormatComparisonTable(vibe, pg EngineReport) string {
 				float64(vibe.DataDirKB)/1024.0, float64(pg.DataDirKB)/1024.0, ratio)
 		}
 	}
-	if vibe.PeakRSSKB > 0 || pg.PeakRSSKB > 0 {
+	if vibe.PeakMemoryKB > 0 || pg.PeakMemoryKB > 0 {
 		ratio := ""
-		if vibe.PeakRSSKB > 0 {
-			ratio = fmt.Sprintf("%.2fx smaller", float64(pg.PeakRSSKB)/float64(vibe.PeakRSSKB))
+		if vibe.PeakMemoryKB > 0 {
+			ratio = fmt.Sprintf("%.2fx smaller", float64(pg.PeakMemoryKB)/float64(vibe.PeakMemoryKB))
 		}
-		fmt.Fprintf(&sb, "| Memory: Server peak RSS | %.2f MiB | %.2f MiB | %s | - |\n",
-			float64(vibe.PeakRSSKB)/1024.0, float64(pg.PeakRSSKB)/1024.0, ratio)
+		fmt.Fprintf(&sb, "| "+memoryRow+" | %.2f MiB | %.2f MiB | %s | - |\n",
+			float64(vibe.PeakMemoryKB)/1024.0, float64(pg.PeakMemoryKB)/1024.0, ratio)
 	}
 	return sb.String()
 }
@@ -1079,16 +1079,16 @@ func FormatMatchedComparisonTable(vibe, pgDefault, pgFullSync EngineReport) stri
 			float64(pgDefault.DataDirKB)/1024.0, rDef,
 			float64(pgFullSync.DataDirKB)/1024.0, rFull)
 	}
-	if vibe.PeakRSSKB > 0 || pgDefault.PeakRSSKB > 0 || pgFullSync.PeakRSSKB > 0 {
+	if vibe.PeakMemoryKB > 0 || pgDefault.PeakMemoryKB > 0 || pgFullSync.PeakMemoryKB > 0 {
 		rDef, rFull := "", ""
-		if vibe.PeakRSSKB > 0 {
-			rDef = fmt.Sprintf("%.2fx smaller", float64(pgDefault.PeakRSSKB)/float64(vibe.PeakRSSKB))
-			rFull = fmt.Sprintf("%.2fx smaller", float64(pgFullSync.PeakRSSKB)/float64(vibe.PeakRSSKB))
+		if vibe.PeakMemoryKB > 0 {
+			rDef = fmt.Sprintf("%.2fx smaller", float64(pgDefault.PeakMemoryKB)/float64(vibe.PeakMemoryKB))
+			rFull = fmt.Sprintf("%.2fx smaller", float64(pgFullSync.PeakMemoryKB)/float64(vibe.PeakMemoryKB))
 		}
-		fmt.Fprintf(&sb, "| Memory: Server peak RSS | %.2f MiB | %.2f MiB | %s | %.2f MiB | %s | - |\n",
-			float64(vibe.PeakRSSKB)/1024.0,
-			float64(pgDefault.PeakRSSKB)/1024.0, rDef,
-			float64(pgFullSync.PeakRSSKB)/1024.0, rFull)
+		fmt.Fprintf(&sb, "| "+memoryRow+" | %.2f MiB | %.2f MiB | %s | %.2f MiB | %s | - |\n",
+			float64(vibe.PeakMemoryKB)/1024.0,
+			float64(pgDefault.PeakMemoryKB)/1024.0, rDef,
+			float64(pgFullSync.PeakMemoryKB)/1024.0, rFull)
 	}
 	return sb.String()
 }
