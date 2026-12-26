@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
@@ -78,13 +79,28 @@ func evalJSONBConcat(
 			k string
 			v vibejson.RawValue
 		}
-		var merged []kv
-		indexByKey := make(map[string]int)
+		var mergedStack [8]kv
+		merged := mergedStack[:0]
+		var indexByKey bytemap.Table[uint32]
 		var outNeed int64 = 2
 		const entryOverhead int64 = 64
+		const concatMapThreshold = 16
 
 		addEntry := func(k string, v vibejson.RawValue) error {
-			if idx, exists := indexByKey[k]; exists {
+			idx := -1
+			if indexByKey.Len() > 0 {
+				if existing, exists := indexByKey.GetString(k); exists {
+					idx = int(existing)
+				}
+			} else {
+				for i := range merged {
+					if merged[i].k == k {
+						idx = i
+						break
+					}
+				}
+			}
+			if idx >= 0 {
 				// Overwrite in place, preserving key position and accounting any size delta.
 				oldLen := int64(len(merged[idx].v.Bytes()))
 				newLen := int64(len(v.Bytes()))
@@ -97,8 +113,16 @@ func evalJSONBConcat(
 			if err := reserveScalarArena(intermediate, charge, arena, entryOverhead, resource); err != nil {
 				return err
 			}
-			indexByKey[k] = len(merged)
+			pos := uint32(len(merged))
 			merged = append(merged, kv{k: k, v: v})
+			if indexByKey.Len() > 0 {
+				indexByKey.PutString(k, pos)
+			} else if len(merged) >= concatMapThreshold {
+				indexByKey.Reserve(len(merged) * 2)
+				for i := range merged {
+					indexByKey.PutString(merged[i].k, uint32(i))
+				}
+			}
 			entryBytes := saturatedBytes(saturatedBytes(jsonStringEncodedLen(k), int64(len(v.Bytes()))), 2)
 			outNeed = saturatedBytes(outNeed, entryBytes)
 			return nil
@@ -252,7 +276,8 @@ func evalJSONBDelete(
 		return arenaJSONValueBounded(arena, start, intermediate, charge, resource)
 
 	case kindString:
-		return evalJSONBDeleteKeys(lf, leftRaw, map[string]struct{}{right.value.sval: {}}, arena, intermediate, charge, resource)
+		ks := jsonbKeySet{single: right.value.sval, hasSingle: true}
+		return evalJSONBDeleteKeys(lf, leftRaw, &ks, arena, intermediate, charge, resource)
 
 	case kindContainer:
 		rightRaw, err := scalarJSONBytesBounded(right, arena, intermediate, charge, resource)
@@ -265,8 +290,9 @@ func evalJSONBDelete(
 				Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value),
 			}
 		}
-		keys := make(map[string]struct{})
-		var keyBuf []byte
+		var ks jsonbKeySet
+		var keyStack [64]byte
+		keyBuf := keyStack[:0]
 		if err := vibejson.EachArray(rightRaw, func(_ int, v vibejson.RawValue) error {
 			if v.Kind() == document.Null {
 				return nil
@@ -280,7 +306,7 @@ func evalJSONBDelete(
 			if !ok || decErr != nil {
 				return ErrScalarType
 			}
-			keys[string(keyBuf)] = struct{}{}
+			ks.addBytes(keyBuf)
 			return nil
 		}); err != nil {
 			return statementScalarValue{}, &ScalarTypeError{
@@ -288,7 +314,7 @@ func evalJSONBDelete(
 				Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value),
 			}
 		}
-		return evalJSONBDeleteKeys(lf, leftRaw, keys, arena, intermediate, charge, resource)
+		return evalJSONBDeleteKeys(lf, leftRaw, &ks, arena, intermediate, charge, resource)
 
 	default:
 		return statementScalarValue{}, &ScalarTypeError{
@@ -298,10 +324,82 @@ func evalJSONBDelete(
 	}
 }
 
+type jsonbInlineKey struct {
+	off uint16
+	len uint16
+}
+
+type jsonbKeySet struct {
+	single     string
+	hasSingle  bool
+	inlineBuf  [128]byte
+	inlineUsed int
+	inlineKeys [8]jsonbInlineKey
+	inlineLen  int
+	useSet     bool
+	set        bytemap.Set
+}
+
+func (ks *jsonbKeySet) addBytes(b []byte) {
+	if !ks.useSet {
+		if ks.inlineLen < len(ks.inlineKeys) && ks.inlineUsed+len(b) <= len(ks.inlineBuf) {
+			off := ks.inlineUsed
+			copy(ks.inlineBuf[off:], b)
+			ks.inlineUsed += len(b)
+			ks.inlineKeys[ks.inlineLen] = jsonbInlineKey{off: uint16(off), len: uint16(len(b))}
+			ks.inlineLen++
+			return
+		}
+		ks.useSet = true
+		ks.set.Reserve(ks.inlineLen + 8)
+		for i := range ks.inlineLen {
+			e := ks.inlineKeys[i]
+			ks.set.Add(ks.inlineBuf[e.off : e.off+e.len])
+		}
+	}
+	ks.set.Add(b)
+}
+
+func (ks *jsonbKeySet) empty() bool {
+	return !ks.hasSingle && ks.inlineLen == 0 && !ks.useSet
+}
+
+func (ks *jsonbKeySet) hasString(k string) bool {
+	if ks.hasSingle {
+		return ks.single == k
+	}
+	if ks.useSet {
+		return ks.set.HasString(k)
+	}
+	for i := range ks.inlineLen {
+		e := ks.inlineKeys[i]
+		if len(k) == int(e.len) && string(ks.inlineBuf[e.off:e.off+e.len]) == k {
+			return true
+		}
+	}
+	return false
+}
+
+func (ks *jsonbKeySet) hasBytes(b []byte) bool {
+	if ks.hasSingle {
+		return ks.single == byteview.String(b)
+	}
+	if ks.useSet {
+		return ks.set.Has(b)
+	}
+	for i := range ks.inlineLen {
+		e := ks.inlineKeys[i]
+		if len(b) == int(e.len) && string(ks.inlineBuf[e.off:e.off+e.len]) == byteview.String(b) {
+			return true
+		}
+	}
+	return false
+}
+
 func evalJSONBDeleteKeys(
 	lf byte,
 	leftRaw []byte,
-	keys map[string]struct{},
+	keys *jsonbKeySet,
 	arena *[]byte,
 	intermediate *intermediateBudget,
 	charge *int64,
@@ -311,7 +409,7 @@ func evalJSONBDeleteKeys(
 		// Reserve accurately for re-escaped keys + values before writing into arena.
 		var outNeed int64 = 2
 		if err := vibejson.EachObject(leftRaw, func(k string, v vibejson.RawValue) error {
-			if _, drop := keys[k]; drop {
+			if keys.hasString(k) {
 				return nil
 			}
 			outNeed = saturatedBytes(outNeed, saturatedBytes(saturatedBytes(jsonStringEncodedLen(k), int64(len(v.Bytes()))), 2))
@@ -326,7 +424,7 @@ func evalJSONBDeleteKeys(
 		*arena = append(*arena, '{')
 		wrote := false
 		if err := vibejson.EachObject(leftRaw, func(k string, v vibejson.RawValue) error {
-			if _, drop := keys[k]; drop {
+			if keys.hasString(k) {
 				return nil
 			}
 			if wrote {
@@ -347,16 +445,16 @@ func evalJSONBDeleteKeys(
 	start := len(*arena)
 	*arena = append(*arena, '[')
 	wrote := false
-	var elemBuf []byte
+	hasKeys := !keys.empty()
+	var elemStack [64]byte
+	elemBuf := elemStack[:0]
 	if err := vibejson.EachArray(leftRaw, func(_ int, v vibejson.RawValue) error {
-		if v.Kind() == document.String {
+		if hasKeys && v.Kind() == document.String {
 			var ok bool
 			var decErr error
 			elemBuf, ok, decErr = v.AppendText(elemBuf[:0])
-			if ok && decErr == nil {
-				if _, drop := keys[string(elemBuf)]; drop {
-					return nil
-				}
+			if ok && decErr == nil && keys.hasBytes(elemBuf) {
+				return nil
 			}
 		}
 		if wrote {
