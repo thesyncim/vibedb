@@ -149,69 +149,125 @@ func appendCopyCellExportFast(
 	return appendCopyCellTyped(dst, cellScratch, cell, kind, cmd)
 }
 
-func appendCopyTextFieldSWAR(dst, src []byte, delimiter byte) []byte {
-	first := swarFindTextEscape(src, delimiter)
-	if first < 0 {
-		return append(dst, src...)
+func copyTextEscapeChar(c, delimiter byte) byte {
+	switch c {
+	case '\\':
+		return '\\'
+	case '\b':
+		return 'b'
+	case '\f':
+		return 'f'
+	case '\n':
+		return 'n'
+	case '\r':
+		return 'r'
+	case '\t':
+		return 't'
+	case '\v':
+		return 'v'
+	default:
+		return delimiter
 	}
-	dst = append(dst, src[:first]...)
+}
+
+func appendCopyTextEscapedTailScalar(dst, src []byte, start int, delimiter byte) []byte {
 	n := len(src)
-	i := first
-	start := first
-	for i < n {
-		rel := swarFindTextEscape(src[i:], delimiter)
-		if rel < 0 {
-			break
+	if delimiter >= '\b' && delimiter <= '\r' {
+		for i := start; i < n; i++ {
+			c := src[i]
+			if c == '\\' || uint8(c-'\b') <= '\r'-'\b' {
+				dst = append(dst, src[start:i]...)
+				dst = append(dst, '\\', copyTextEscapeChar(c, delimiter))
+				start = i + 1
+			}
 		}
-		i += rel
+		return append(dst, src[start:]...)
+	}
+	for i := start; i < n; i++ {
 		c := src[i]
-		var esc byte
-		switch c {
-		case '\\':
-			esc = '\\'
-		case '\b':
-			esc = 'b'
-		case '\f':
-			esc = 'f'
-		case '\n':
-			esc = 'n'
-		case '\r':
-			esc = 'r'
-		case '\t':
-			esc = 't'
-		case '\v':
-			esc = 'v'
-		default:
-			esc = delimiter
+		if c == '\\' || c == delimiter || uint8(c-'\b') <= '\r'-'\b' {
+			dst = append(dst, src[start:i]...)
+			dst = append(dst, '\\', copyTextEscapeChar(c, delimiter))
+			start = i + 1
 		}
-		dst = append(dst, src[start:i]...)
-		dst = append(dst, '\\', esc)
-		i++
-		start = i
 	}
 	return append(dst, src[start:]...)
 }
 
+func appendCopyTextFieldSWAR(dst, src []byte, delimiter byte) []byte {
+	n := len(src)
+	var first int
+	if n < 8 {
+		first = -1
+		if delimiter >= '\b' && delimiter <= '\r' {
+			for i := 0; i < n; i++ {
+				if c := src[i]; c == '\\' || uint8(c-'\b') <= '\r'-'\b' {
+					first = i
+					break
+				}
+			}
+		} else {
+			for i := 0; i < n; i++ {
+				if c := src[i]; c == '\\' || c == delimiter || uint8(c-'\b') <= '\r'-'\b' {
+					first = i
+					break
+				}
+			}
+		}
+	} else {
+		first = swarFindTextEscape(src, delimiter)
+	}
+	if first < 0 {
+		return append(dst, src...)
+	}
+	dst = append(dst, src[:first]...)
+	dst = append(dst, '\\', copyTextEscapeChar(src[first], delimiter))
+	i := first + 1
+	start := i
+	for n-i >= 16 {
+		rel := swarFindTextEscape(src[i:], delimiter)
+		if rel < 0 {
+			return append(dst, src[start:]...)
+		}
+		i += rel
+		dst = append(dst, src[start:i]...)
+		dst = append(dst, '\\', copyTextEscapeChar(src[i], delimiter))
+		i++
+		start = i
+	}
+	return appendCopyTextEscapedTailScalar(dst, src, start, delimiter)
+}
+
 func appendCopyCSVFieldSWAR(dst, src []byte, delimiter, quote, escape byte, nullStr string, checkNull bool) []byte {
-	needsQuote := checkNull && len(src) == len(nullStr) && byteview.String(src) == nullStr
+	n := len(src)
+	sameEsc := escape == quote
+	needsQuote := checkNull && n == len(nullStr) && byteview.String(src) == nullStr
 	first := -1
 	if !needsQuote {
-		first = swarFindCSVSpecial(src, delimiter, quote, escape)
+		if n < 8 {
+			for i := 0; i < n; i++ {
+				c := src[i]
+				if c == delimiter || c == quote || c == '\n' || c == '\r' || (!sameEsc && c == escape) {
+					first = i
+					break
+				}
+			}
+		} else {
+			first = swarFindCSVSpecial(src, delimiter, quote, escape)
+		}
 		if first < 0 {
 			return append(dst, src...)
 		}
 	}
 	dst = append(dst, quote)
-	n := len(src)
 	i := 0
 	if first >= 0 {
 		i = first
 	}
 	start := 0
-	quoteMask := uint64(quote) * swarMask01
-	escMask := uint64(escape) * swarMask01
-	sameEsc := escape == quote
-	for i < n {
+	if n-i >= 8 {
+		quoteMask := uint64(quote) * swarMask01
+		escMask := uint64(escape) * swarMask01
 		for n-i >= 8 {
 			w := binary.LittleEndian.Uint64(src[i : i+8])
 			xq := w ^ quoteMask
@@ -222,20 +278,22 @@ func appendCopyCSVFieldSWAR(dst, src []byte, delimiter, quote, escape byte, null
 			}
 			if m &= swarMask80; m != 0 {
 				i += bits.TrailingZeros64(m) >> 3
-				break
+				dst = append(dst, src[start:i]...)
+				dst = append(dst, escape, src[i])
+				start = i + 1
+				i++
+				continue
 			}
 			i += 8
 		}
-		if i >= n {
-			break
-		}
+	}
+	for ; i < n; i++ {
 		c := src[i]
-		if c == quote || c == escape {
+		if c == quote || (!sameEsc && c == escape) {
 			dst = append(dst, src[start:i]...)
 			dst = append(dst, escape, c)
 			start = i + 1
 		}
-		i++
 	}
 	dst = append(dst, src[start:]...)
 	return append(dst, quote)

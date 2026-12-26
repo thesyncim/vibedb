@@ -100,3 +100,65 @@ func TestCopyExportFastZeroAllocsWarm(t *testing.T) {
 		t.Fatalf("binary fast export warm allocs=%.2f, want 0", a)
 	}
 }
+
+func TestCopyShortFieldEscapingParity(t *testing.T) {
+	textCases := []struct {
+		in    string
+		delim byte
+		want  string
+	}{
+		{"", '\t', ""},
+		{"a", '\t', "a"},
+		{"abcdefg", '\t', "abcdefg"},
+		{"abcdefgh", '\t', "abcdefgh"},
+		{"\t", '\t', `\t`},
+		{"a\tb\nc", '\t', `a\tb\nc`},
+		{"hello\tworld", '\t', `hello\tworld`},
+		{"hello\tworld\nend", '\t', `hello\tworld\nend`},
+		{"a|b|c", '|', `a\|b\|c`},
+		{"0123456789abcdef|x\\y\tz", '|', `0123456789abcdef\|x\\y\tz`},
+		{"\b\f\n\r\t\v\\", '\t', `\b\f\n\r\t\v\\`},
+	}
+	var dst []byte
+	for _, tc := range textCases {
+		dst = appendCopyTextFieldSWAR(dst[:0], []byte(tc.in), tc.delim)
+		if string(dst) != tc.want {
+			t.Fatalf("text(%q, delim=%q) = %q, want %q", tc.in, tc.delim, dst, tc.want)
+		}
+	}
+
+	csvCases := []struct {
+		in        string
+		delim     byte
+		quote     byte
+		esc       byte
+		nullStr   string
+		checkNull bool
+		want      string
+	}{
+		{"", ',', '"', '"', "", true, `""`},
+		{"", ',', '"', '"', "", false, ""},
+		{"a", ',', '"', '"', "", true, "a"},
+		{"abcdefg", ',', '"', '"', "", true, "abcdefg"},
+		{`\N`, ',', '"', '"', `\N`, true, `"\N"`},
+		{`\N`, ',', '"', '"', `\N`, false, `\N`},
+		{`a,"b`, ',', '"', '"', "", true, `"a,""b"`},
+		{`gamma, "inc"`, ',', '"', '"', "", true, `"gamma, ""inc"""`},
+		{`a\b"c`, ',', '"', '\\', "", true, `"a\\b\"c"`},
+		{`0123456789, "quoted" tail "end"`, ',', '"', '"', "", true, `"0123456789, ""quoted"" tail ""end"""`},
+		{`0123456789, \esc "q"`, ',', '"', '\\', "", true, `"0123456789, \\esc \"q\""`},
+	}
+	for _, tc := range csvCases {
+		dst = appendCopyCSVFieldSWAR(dst[:0], []byte(tc.in), tc.delim, tc.quote, tc.esc, tc.nullStr, tc.checkNull)
+		if string(dst) != tc.want {
+			t.Fatalf("csv(%q) = %q, want %q", tc.in, dst, tc.want)
+		}
+	}
+
+	if a := testing.AllocsPerRun(500, func() {
+		dst = appendCopyTextFieldSWAR(dst[:0], []byte("hello\tworld"), '\t')
+		dst = appendCopyCSVFieldSWAR(dst[:0], []byte(`gamma, "inc"`), ',', '"', '"', "", true)
+	}); a != 0 {
+		t.Fatalf("short field COPY warm allocs=%.2f, want 0", a)
+	}
+}
