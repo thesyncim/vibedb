@@ -43,6 +43,9 @@ func FullSyncFD(descriptor int) error {
 	fd := uintptr(descriptor)
 	for retries := 0; ; retries++ {
 		_, err := unix.FcntlInt(fd, unix.F_FULLFSYNC, 0)
+		if err == nil {
+			return nil
+		}
 		if !errors.Is(err, unix.EINTR) || retries == darwinSyncMaxEINTRRetries {
 			return err
 		}
@@ -52,6 +55,9 @@ func FullSyncFD(descriptor int) error {
 func fsyncFD(fd int) error {
 	for retries := 0; ; retries++ {
 		err := unix.Fsync(fd)
+		if err == nil {
+			return nil
+		}
 		if !errors.Is(err, unix.EINTR) || retries == darwinSyncMaxEINTRRetries {
 			return err
 		}
@@ -79,6 +85,9 @@ func DataBarrier(file *os.File) error {
 	var err error
 	for retries := 0; ; retries++ {
 		_, err = unix.FcntlInt(fd, unix.F_BARRIERFSYNC, 0)
+		if err == nil {
+			break
+		}
 		if !errors.Is(err, unix.EINTR) || retries == darwinSyncMaxEINTRRetries {
 			break
 		}

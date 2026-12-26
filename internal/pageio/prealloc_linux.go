@@ -21,6 +21,9 @@ func PreallocateFile(f *os.File, minBytes int64) error {
 	}
 	err := unix.Fallocate(int(f.Fd()), unix.FALLOC_FL_KEEP_SIZE, 0, minBytes)
 	runtime.KeepAlive(f)
+	if err == nil {
+		return nil
+	}
 	if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) {
 		return nil
 	}

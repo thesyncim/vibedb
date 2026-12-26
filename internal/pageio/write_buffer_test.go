@@ -78,3 +78,28 @@ func TestWriteBufferAlignedReuseAndSync(t *testing.T) {
 		t.Fatalf("warm WriteBuffer allocs = %.2f, want 0", allocs)
 	}
 }
+
+func BenchmarkWriteBufferWarmFlush(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "wb_bench.bin")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.Close()
+	if err := PreallocateExact(f, 4096); err != nil {
+		b.Fatal(err)
+	}
+	wb := NewWriteBuffer(512, 512)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		wb.Reset()
+		s := wb.Reserve(512)
+		s[0] = byte(i)
+		s[511] = byte(i >> 8)
+		wb.Advance(512)
+		if err := wb.FlushAt(f, 0); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

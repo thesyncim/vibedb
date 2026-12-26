@@ -41,6 +41,9 @@ func FullSync(file *os.File) error {
 func FullSyncFD(fd int) error {
 	for retries := 0; ; retries++ {
 		err := unix.Fsync(fd)
+		if err == nil {
+			return nil
+		}
 		if !errors.Is(err, unix.EINTR) || retries == linuxSyncMaxEINTRRetries {
 			return err
 		}
@@ -50,6 +53,9 @@ func FullSyncFD(fd int) error {
 func fdatasyncFD(fd int) error {
 	for retries := 0; ; retries++ {
 		err := unix.Fdatasync(fd)
+		if err == nil {
+			return nil
+		}
 		if !errors.Is(err, unix.EINTR) || retries == linuxSyncMaxEINTRRetries {
 			return err
 		}
