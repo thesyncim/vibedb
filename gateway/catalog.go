@@ -201,8 +201,12 @@ func NewSnapshotWithPlannerMetadata(
 	}
 	for _, m := range config.Manifests {
 		for i := 0; i < m.ShardCount(); i++ {
-			shard, _ := m.ShardInfo(i)
-			for _, ep := range shard.Leaders {
+			shard, _ := m.ShardMetadataAt(i)
+			for li := 0; li < shard.LeaderCount; li++ {
+				ep, ok := m.ShardLeaderAt(i, li)
+				if !ok {
+					continue
+				}
 				if _, ok := endpoints[ep]; !ok {
 					return nil, &CatalogError{Reason: fmt.Sprintf(
 						"distribution %q shard %q leader endpoint %q resolves to no address",

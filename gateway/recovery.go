@@ -134,8 +134,12 @@ func transactionCatalogCalls(snapshot *Snapshot, profile Profile) ([]shardCall, 
 	calls := make([]shardCall, 0, count)
 	for _, manifest := range snapshot.config.Manifests {
 		for i := 0; i < manifest.ShardCount(); i++ {
-			shard, ok := manifest.ShardInfo(i)
-			if !ok || len(shard.Leaders) == 0 {
+			shard, ok := manifest.ShardMetadataAt(i)
+			if !ok || shard.LeaderCount == 0 {
+				return nil, ErrTransactionConflict
+			}
+			leader, ok := manifest.ShardLeaderAt(i, 0)
+			if !ok {
 				return nil, ErrTransactionConflict
 			}
 			// This scanner speaks only the legacy shard-local journal protocol.
@@ -145,7 +149,7 @@ func transactionCatalogCalls(snapshot *Snapshot, profile Profile) ([]shardCall, 
 			if _, replicated := snapshot.replicatedShardAt(manifest.Distribution(), shard.ID); replicated {
 				continue
 			}
-			address, err := snapshot.Address(shard.Leaders[0])
+			address, err := snapshot.Address(leader)
 			if err != nil {
 				return nil, err
 			}
@@ -529,11 +533,15 @@ func buildRecoveryRouteIndex(
 	routes := make(recoveryRouteIndex, count)
 	for _, manifest := range snapshot.config.Manifests {
 		for index := 0; index < manifest.ShardCount(); index++ {
-			shard, ok := manifest.ShardInfo(index)
-			if !ok || len(shard.Leaders) == 0 {
+			shard, ok := manifest.ShardMetadataAt(index)
+			if !ok || shard.LeaderCount == 0 {
 				return nil, ErrTransactionConflict
 			}
-			address, err := snapshot.Address(shard.Leaders[0])
+			leader, ok := manifest.ShardLeaderAt(index, 0)
+			if !ok {
+				return nil, ErrTransactionConflict
+			}
+			address, err := snapshot.Address(leader)
 			if err != nil {
 				return nil, err
 			}
@@ -913,15 +921,19 @@ func resolveRecoveryTargets(
 		}
 		found := false
 		for shardIndex := 0; shardIndex < matched.ShardCount(); shardIndex++ {
-			shard, ok := matched.ShardInfo(shardIndex)
+			shard, ok := matched.ShardMetadataAt(shardIndex)
 			if !ok || string(ref.Shard) != string(shard.ID) {
 				continue
 			}
 			if uint64(shard.AllocationGeneration) != ref.AllocationGeneration ||
-				uint64(shard.Epoch) != ref.OwnershipEpoch || len(shard.Leaders) == 0 {
+				uint64(shard.Epoch) != ref.OwnershipEpoch || shard.LeaderCount == 0 {
 				return nil, ErrTransactionConflict
 			}
-			address, err := snapshot.Address(shard.Leaders[0])
+			leader, ok := matched.ShardLeaderAt(shardIndex, 0)
+			if !ok {
+				return nil, ErrTransactionConflict
+			}
+			address, err := snapshot.Address(leader)
 			if err != nil {
 				return nil, err
 			}

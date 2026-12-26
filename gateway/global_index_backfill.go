@@ -219,21 +219,25 @@ func resolveBackfillBaseTarget(
 	task GlobalIndexBackfillTask,
 ) (distribution.Target, string, error) {
 	for i := 0; i < program.baseManifest.ShardCount(); i++ {
-		shard, ok := program.baseManifest.ShardInfo(i)
+		shard, ok := program.baseManifest.ShardMetadataAt(i)
 		if !ok || shard.ID != task.BaseShard {
 			continue
 		}
-		if shard.AllocationGeneration != task.BaseAllocation || len(shard.Leaders) == 0 {
+		if shard.AllocationGeneration != task.BaseAllocation || shard.LeaderCount == 0 {
 			return distribution.Target{}, "", ErrIndexBackfillTask
 		}
-		address, err := snapshot.Address(shard.Leaders[0])
+		leader, ok := program.baseManifest.ShardLeaderAt(i, 0)
+		if !ok {
+			return distribution.Target{}, "", ErrIndexBackfillTask
+		}
+		address, err := snapshot.Address(leader)
 		if err != nil {
 			return distribution.Target{}, "", err
 		}
 		return distribution.Target{
 			Shard: shard.ID, AllocationGeneration: shard.AllocationGeneration,
 			ManifestOrdinal: i,
-			Endpoint:        shard.Leaders[0], OwnershipEpoch: shard.Epoch, Role: distribution.RoleLeader,
+			Endpoint:        leader, OwnershipEpoch: shard.Epoch, Role: distribution.RoleLeader,
 		}, address, nil
 	}
 	return distribution.Target{}, "", ErrIndexBackfillTask

@@ -209,7 +209,13 @@ func mergeAggregateRows(
 		}
 	}
 	row := make([]queryengine.Cell, len(kinds))
-	cells := make([]queryengine.Cell, len(results))
+	var cellsStack [16]queryengine.Cell
+	var cells []queryengine.Cell
+	if len(results) <= len(cellsStack) {
+		cells = cellsStack[:len(results)]
+	} else {
+		cells = make([]queryengine.Cell, len(results))
+	}
 	for column, kind := range kinds {
 		for shard := range results {
 			cells[shard] = results[shard].Rows.Cell(0, column)
@@ -344,6 +350,23 @@ func concatRows(results []*shardservice.ShardResponse, from, to int) colwire.Row
 
 // kwayMerge returns rows [from, to) of the merge of already-ordered shards.
 func kwayMerge(results []*shardservice.ShardResponse, order []OrderKey, from, to int) colwire.Rows {
+	nonEmpty := 0
+	onlyRun := -1
+	for i, resp := range results {
+		if resp.Rows.Len() > 0 {
+			nonEmpty++
+			onlyRun = i
+			if nonEmpty > 1 {
+				break
+			}
+		}
+	}
+	if nonEmpty == 0 {
+		return colwire.Rows{}
+	}
+	if nonEmpty == 1 {
+		return results[onlyRun].Rows.Slice(from, to)
+	}
 	sc := mergeScratchPool.Get().(*mergeScratch)
 	defer func() {
 		sc.merger.Reset(nil, 0)

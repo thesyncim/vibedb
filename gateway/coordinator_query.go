@@ -248,7 +248,7 @@ type coordinatorSource struct {
 	columns [][]query.Cell
 	tables  []query.Cell // the ordinal of each row's table, or nil
 	// members holds what comes before each value of a table's rows: a brace or
-	// a comma, and the quoted name.
+	// a comma, and the quoted name. Shared across shards in evalCoordinatorRowsWithStats.
 	members [][]string
 	doc     []byte
 }
@@ -444,23 +444,34 @@ func evalCoordinatorRowsWithStats(
 	} else {
 		inputs = make([]coordinatorSource, len(received))
 	}
+	var colSlotsBuf [16][]query.Cell
 	var colSlots [][]query.Cell
 	mult := 1
 	if batched {
 		mult = 2
 	}
 	if totalSlots := len(received) * sources.width * mult; totalSlots > 0 {
-		colSlots = make([][]query.Cell, totalSlots)
+		if totalSlots <= len(colSlotsBuf) {
+			colSlots = colSlotsBuf[:totalSlots]
+		} else {
+			colSlots = make([][]query.Cell, totalSlots)
+		}
 	}
+	var sharedMembers [][]string
 	total := 0
 	for i := range received {
 		input, err := newCoordinatorSource(&received[i], sources, &colSlots)
 		if err != nil {
 			return colwire.Rows{}, err
 		}
-		if !batched {
-			if err := input.nameMembers(); err != nil {
-				return colwire.Rows{}, err
+		if !batched && input.rows > 0 {
+			if sharedMembers == nil {
+				if err := input.nameMembers(); err != nil {
+					return colwire.Rows{}, err
+				}
+				sharedMembers = input.members
+			} else {
+				input.members = sharedMembers
 			}
 		}
 		inputs[i] = input

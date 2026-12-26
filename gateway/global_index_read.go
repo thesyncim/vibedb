@@ -58,14 +58,18 @@ func globalIndexExplainRoute(
 		baseShards = min(baseShards, keyCount)
 	}
 	for i := 0; i < baseShards; i++ {
-		shard, ok := bound.manifest.ShardInfo(i)
-		if !ok || len(shard.Leaders) == 0 {
+		shard, ok := bound.manifest.ShardMetadataAt(i)
+		if !ok || shard.LeaderCount == 0 {
+			continue
+		}
+		leader, ok := bound.manifest.ShardLeaderAt(i, 0)
+		if !ok {
 			continue
 		}
 		route.Targets = append(route.Targets, distribution.Target{
 			Shard: shard.ID, AllocationGeneration: shard.AllocationGeneration,
 			ManifestOrdinal: i,
-			Endpoint:        shard.Leaders[0], OwnershipEpoch: shard.Epoch,
+			Endpoint:        leader, OwnershipEpoch: shard.Epoch,
 			Role: distribution.RoleLeader,
 		})
 	}

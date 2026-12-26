@@ -70,7 +70,7 @@ func RestoreCatalogProjection(operation clusterrestore.Operation, snapshot *Snap
 			return nil, ErrRestoreActivation
 		}
 		for i := 0; i < m.ShardCount(); i++ {
-			shard, _ := m.ShardInfo(i)
+			shard, _ := m.ShardMetadataAt(i)
 			if shard.Epoch != 1 {
 				return nil, ErrRestoreActivation
 			}
