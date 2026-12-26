@@ -28,11 +28,11 @@ type directRead struct {
 	limit  *sqlast.Operand
 
 	vals    []durable.PointFieldValue
-	scratch durable.PointFieldScratch
+	scratch *durable.PointFieldScratch
 	doc     []byte // a row that has not reached the columns yet
 	text    []byte
 
-	span         durable.FieldRangeScratch
+	span         *durable.FieldRangeScratch
 	lower, upper []byte
 
 	// The range being read.
@@ -71,9 +71,10 @@ func (s *stmt) directRead() *directRead {
 	d := s.direct
 	if d == nil || d.epoch != epoch {
 		db.mu.RLock()
+		prev := d
 		d = &directRead{epoch: db.layoutEpoch.Load()}
 		if t := db.tables[s.tree.Select.From[0].Name]; t != nil {
-			d.plan(s, t)
+			d.plan(s, t, prev)
 		}
 		db.mu.RUnlock()
 		s.direct = d
@@ -84,7 +85,7 @@ func (s *stmt) directRead() *directRead {
 	return d
 }
 
-func (d *directRead) plan(s *stmt, t *table) {
+func (d *directRead) plan(s *stmt, t *table, prev *directRead) {
 	meta, sel := t.meta, s.tree.Select
 	if t.collection == nil || meta == nil || meta.Schema == nil || meta.Columnar || meta.isMaterializedView() ||
 		meta.PrimaryKey == "" || len(meta.PrimaryKeys) != 0 {
@@ -157,8 +158,34 @@ func (d *directRead) plan(s *stmt, t *table) {
 		return
 	}
 	d.key, d.cols = key, cols
-	d.vals = make([]durable.PointFieldValue, len(cols))
-	d.scratch.KeepRaw = true
+	if d.bounds == nil {
+		if prev != nil && cap(prev.vals) >= len(cols) {
+			d.vals = prev.vals[:len(cols)]
+		} else {
+			d.vals = make([]durable.PointFieldValue, len(cols))
+		}
+		if prev != nil && prev.scratch != nil {
+			d.scratch = prev.scratch
+		} else {
+			d.scratch = new(durable.PointFieldScratch)
+		}
+		d.scratch.KeepRaw = true
+		if prev != nil {
+			d.doc = prev.doc[:0]
+			d.text = prev.text[:0]
+		}
+	} else {
+		if prev != nil && prev.span != nil {
+			d.span = prev.span
+		} else {
+			d.span = new(durable.FieldRangeScratch)
+		}
+		if prev != nil {
+			d.lower = prev.lower[:0]
+			d.upper = prev.upper[:0]
+			d.text = prev.text[:0]
+		}
+	}
 	d.table = t.collection
 }
 
@@ -216,7 +243,7 @@ func (d *directRead) append(dst []byte, oids []int32, formats []int16, params [2
 	if !ok {
 		return dst, 0, false
 	}
-	_, found, supported, err := d.table.ProjectPointFields(key, d.key, d.cols, d.vals, &d.scratch)
+	_, found, supported, err := d.table.ProjectPointFields(key, d.key, d.cols, d.vals, d.scratch)
 	if err != nil {
 		return dst, 0, false
 	}
@@ -288,7 +315,7 @@ func (d *directRead) appendRange(dst []byte, oids []int32, formats []int16, para
 	for range directRangeAttempts {
 		d.out, d.rows = dst, 0
 		if ok = d.table.ProjectRangeFields(
-			d.lower, d.upper, int(min(limit, math.MaxInt)), d.cols, &d.span, d,
+			d.lower, d.upper, int(min(limit, math.MaxInt)), d.cols, d.span, d,
 		); ok || d.rows < 0 {
 			break
 		}
