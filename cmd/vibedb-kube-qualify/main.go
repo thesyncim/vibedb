@@ -202,10 +202,15 @@ func runMeasure(arguments []string) error {
 			evidence.RSSBytes, *maximumRSS, evidence.StorageBytes, *maximumStorage,
 			evidence.WALBytes, *maximumWAL)
 	}
-	raw, err := vibejson.Marshal(&evidence)
-	if err == nil {
-		_, err = os.Stdout.Write(append(raw, '\n'))
+	return writeEvidenceLine(os.Stdout, &evidence)
+}
+
+func writeEvidenceLine[T any](w io.Writer, value *T) error {
+	raw, err := vibejson.Marshal(value)
+	if err != nil {
+		return err
 	}
+	_, err = w.Write(append(raw, '\n'))
 	return err
 }
 
@@ -234,11 +239,7 @@ func runDNS(arguments []string) error {
 		}
 	}
 	evidence := dnsEvidence{Format: 1, Namespace: *namespace, Resolved: len(hosts)}
-	raw, err := vibejson.Marshal(&evidence)
-	if err == nil {
-		_, err = os.Stdout.Write(append(raw, '\n'))
-	}
-	return err
+	return writeEvidenceLine(os.Stdout, &evidence)
 }
 
 func validDNSLabel(value string) bool {
@@ -385,11 +386,7 @@ func runClient(mode string, options clientOptions) error {
 			latencies[((len(latencies)-1)*99)/100], options.maximumP99,
 			latencies[len(latencies)-1], options.maximumLatency)
 	}
-	raw, err := vibejson.Marshal(&evidence)
-	if err == nil {
-		_, err = os.Stdout.Write(append(raw, '\n'))
-	}
-	return err
+	return writeEvidenceLine(os.Stdout, &evidence)
 }
 
 func decodeNode(value string) (rafttransport.NodeID, error) {
@@ -448,7 +445,14 @@ func loadOrCreateRequest(ctx context.Context, mode, path string, wire *qualifica
 			return nil, err
 		}
 		defer file.Close()
-		return io.ReadAll(io.LimitReader(file, qualificationMaxResponseBytes+1))
+		raw, err := io.ReadAll(io.LimitReader(file, qualificationMaxResponseBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) > qualificationMaxResponseBytes {
+			return nil, errQualification
+		}
+		return raw, nil
 	}
 	if _, err := os.Lstat(path); err == nil || !errors.Is(err, os.ErrNotExist) {
 		return nil, errQualification

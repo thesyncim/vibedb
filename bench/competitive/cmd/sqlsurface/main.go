@@ -79,12 +79,9 @@ func run(args []string, out io.Writer) error {
 			return fmt.Errorf("seed %d: %w", i, err)
 		}
 	}
-	before, known, err := hostmetrics.LinuxPhysicalWriteBytes()
+	writeCounter, err := hostmetrics.StartPhysicalWriteCounter(cfg.requireWrites)
 	if err != nil {
 		return err
-	}
-	if cfg.requireWrites && !known {
-		return errors.New("Linux process write_bytes is required")
 	}
 	latencies := make([]int64, cfg.operations)
 	updated := make([]bool, cfg.corpus)
@@ -109,25 +106,9 @@ func run(args []string, out io.Writer) error {
 		latencies[operation] = time.Since(begin).Nanoseconds()
 	}
 	elapsed := time.Since(started)
-	after, afterKnown, err := hostmetrics.LinuxPhysicalWriteBytes()
+	writes, known, err := writeCounter.Finish(cfg.requireWrites, true, cfg.maxWrites)
 	if err != nil {
 		return err
-	}
-	known = known && afterKnown
-	writes := int64(0)
-	if known {
-		writes = after - before
-		if writes < 0 {
-			return errors.New("process write counter regressed")
-		}
-		if cfg.requireWrites && writes == 0 {
-			return errors.New("process write counter stayed zero")
-		}
-		if cfg.maxWrites > 0 && writes > cfg.maxWrites {
-			return fmt.Errorf("process writes %d exceed %d", writes, cfg.maxWrites)
-		}
-	} else if cfg.requireWrites {
-		return errors.New("process write counter became unavailable")
 	}
 	for i, want := range docs {
 		got, err := client.query(ctx, selectSQL(cfg.engine, i))
@@ -153,14 +134,10 @@ func run(args []string, out io.Writer) error {
 	p999 := percentile(latencies, 999, 1000)
 	maximum := latencies[len(latencies)-1]
 	throughput := float64(cfg.operations) / elapsed.Seconds()
-	source := "unavailable"
-	if known {
-		source = "linux-proc-self-io-write_bytes"
-	}
 	fmt.Fprintln(out, "engine\tinterface\tdurability\texact-indexes\tdocument-shape\tdocs\toperations\treads\twrites\tp99.9-us\tmax-us\ttotal-ops/s\tlogical-write-bytes\tphysical-write-known\tphysical-write-source\tphysical-write-bytes\tmax-physical-write-bytes\tpeak-rss-bytes\tmax-rss-bytes")
 	fmt.Fprintf(out, "%s\t%s\tpower-safe\t1\tinline\t%d\t%d\t%d\t%d\t%.3f\t%.3f\t%.0f\t%d\t%t\t%s\t%d\t%d\t%d\t%d\n",
 		cfg.engine, cfg.surface, cfg.corpus, cfg.operations, (cfg.operations+1)/2, cfg.operations/2,
-		float64(p999)/1000, float64(maximum)/1000, throughput, logicalBytes, known, source,
+		float64(p999)/1000, float64(maximum)/1000, throughput, logicalBytes, known, hostmetrics.PhysicalWriteSource(known),
 		writes, cfg.maxWrites, rss, cfg.maxRSS)
 	return nil
 }
@@ -207,8 +184,14 @@ func (client databaseSQLClient) query(ctx context.Context, statement string) ([]
 	}
 	defer rows.Close()
 	columns, err := rows.Columns()
-	if err != nil || !rows.Next() {
-		return nil, errors.Join(err, rows.Err(), sql.ErrNoRows)
+	if err != nil {
+		return nil, err
+	}
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return nil, sql.ErrNoRows
 	}
 	values := make([][]byte, len(columns))
 	destinations := make([]any, len(columns))
@@ -263,6 +246,7 @@ func openClient(cfg config, dir string) (sqlClient, func(), error) {
 	if err != nil {
 		_ = server.Close()
 		_ = listener.Close()
+		<-serveDone
 		_ = database.Close()
 		return nil, nil, err
 	}
@@ -310,10 +294,7 @@ func updateSQL(engine string, i int, document []byte) string {
 	}
 	return fmt.Sprintf("UPDATE docs SET \"$doc\"=%s WHERE id='%s'", literal(document), sqlKey(i))
 }
-func indexedSQL(engine string) string {
-	if engine == "sqlite" {
-		return "SELECT id FROM docs WHERE grp='g00' ORDER BY id LIMIT 1"
-	}
+func indexedSQL(_ string) string {
 	return "SELECT id FROM docs WHERE grp='g00' ORDER BY id LIMIT 1"
 }
 func percentile(sorted []int64, numerator, denominator int) int64 {

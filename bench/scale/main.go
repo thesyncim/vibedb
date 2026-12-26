@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -52,9 +53,10 @@ func main() {
 }
 
 func run(cfg config) error {
-	if cfg.rows < 1 || cfg.cacheMB < 1 || cfg.writers < 1 || cfg.payloadBytes < 16 || cfg.batchSize < 1 {
-		return fmt.Errorf("invalid flags: rows=%d cache-mb=%d writers=%d payload-bytes=%d batch-size=%d",
-			cfg.rows, cfg.cacheMB, cfg.writers, cfg.payloadBytes, cfg.batchSize)
+	if cfg.rows < 1 || cfg.cacheMB < 1 || cfg.writers < 1 || cfg.payloadBytes < 16 || cfg.batchSize < 1 ||
+		cfg.duration < 0 || (cfg.duration == 0 && cfg.ops < 1) {
+		return fmt.Errorf("invalid flags: rows=%d cache-mb=%d writers=%d payload-bytes=%d batch-size=%d duration=%s ops=%d",
+			cfg.rows, cfg.cacheMB, cfg.writers, cfg.payloadBytes, cfg.batchSize, cfg.duration, cfg.ops)
 	}
 
 	dir := cfg.dir
@@ -97,6 +99,12 @@ func run(cfg config) error {
 		_ = f.Close()
 		return err
 	}
+	tblClosed := false
+	defer func() {
+		if !tblClosed {
+			_ = tbl.Close()
+		}
+	}()
 
 	// Seed dataset sequentially using caller-owned scratch.
 	seedStart := time.Now()
@@ -116,12 +124,10 @@ func run(cfg config) error {
 			}
 			return nil
 		}); err != nil {
-			_ = tbl.Close()
 			return fmt.Errorf("seed batch %d: %w", start, err)
 		}
 	}
 	if err := tbl.Flush(); err != nil {
-		_ = tbl.Close()
 		return fmt.Errorf("seed flush: %w", err)
 	}
 	seedElapsed := time.Since(seedStart)
@@ -205,15 +211,14 @@ func run(cfg config) error {
 	runElapsed := time.Since(runStart)
 
 	if errPtr := firstErr.Load(); errPtr != nil {
-		_ = tbl.Close()
 		return *errPtr
 	}
 	if err := tbl.Flush(); err != nil {
-		_ = tbl.Close()
 		return fmt.Errorf("final flush: %w", err)
 	}
 
 	st := tbl.Stats()
+	tblClosed = true
 	if err := tbl.Close(); err != nil {
 		return fmt.Errorf("close: %w", err)
 	}
@@ -293,22 +298,8 @@ func makeDoc(dst []byte, id, version uint64, payloadBytes int, seed uint64) []by
 		}
 	}
 	dst = append(dst, `","v":`...)
-	dst = appendUint(dst, version)
+	dst = strconv.AppendUint(dst, version, 10)
 	return append(dst, '}')
-}
-
-func appendUint(dst []byte, v uint64) []byte {
-	if v == 0 {
-		return append(dst, '0')
-	}
-	var buf [20]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
-	}
-	return append(dst, buf[i:]...)
 }
 
 func percentiles(samples []int64) (p50, p95, p99 int64) {

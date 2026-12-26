@@ -110,6 +110,7 @@ type config struct {
 	RequestTimeout time.Duration
 	MaxBytes       int64
 	Nodes          []nodeConfig
+	NodeAddresses  map[rafttransport.NodeID]string
 	Groups         []groupConfig
 	Profile        *rafttransport.PeerTLS
 }
@@ -466,7 +467,7 @@ func main() {
 	}
 }
 
-func run(args []string) error {
+func run(args []string) (retErr error) {
 	flags := flag.NewFlagSet("rf3-diagnostic", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	root := flags.String("root", "/data/vibe", "candidate RF3 durable root")
@@ -505,7 +506,11 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() {
+		if closeErr := file.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
 	writer := &boundedWriter{writer: file, left: cfg.MaxBytes}
 	expectedCuts := expectedValidCuts(cfg)
 	if expectedCuts == 0 {
@@ -650,7 +655,7 @@ func loadConfig(root string, interval, timeout time.Duration, maxBytes int64) (c
 	}
 	sort.Slice(groups, func(left, right int) bool { return groups[left].ID < groups[right].ID })
 	return config{Root: root, Output: "", Interval: interval, RequestTimeout: timeout, MaxBytes: maxBytes,
-		Nodes: nodes, Groups: groups, Profile: profile}, nil
+		Nodes: nodes, NodeAddresses: addresses, Groups: groups, Profile: profile}, nil
 }
 
 func nodeIDFromGroup(group manifestGroup, domain rafttransport.TrustDomain) (rafttransport.NodeID, error) {
@@ -725,16 +730,11 @@ func decode16(value string) ([16]byte, error) {
 }
 
 func parseNodeID(value string) (rafttransport.NodeID, error) {
-	var result rafttransport.NodeID
-	decoded, err := hex.DecodeString(value)
-	if err != nil || len(decoded) != len(result) {
-		return result, errors.New("expected 16-byte node hex")
+	raw, err := decode16(value)
+	if err != nil {
+		return rafttransport.NodeID{}, err
 	}
-	copy(result[:], decoded)
-	if result == (rafttransport.NodeID{}) {
-		return result, errors.New("zero node identity")
-	}
-	return result, nil
+	return rafttransport.NodeID(raw), nil
 }
 
 func capture(ctx context.Context, cfg config, sequence uint64) cycle {
@@ -802,7 +802,7 @@ func captureNodeMetrics(ctx context.Context, cfg config, node nodeConfig) (resul
 	}
 	metricsCtx, cancel := context.WithTimeout(ctx, cfg.RequestTimeout)
 	defer cancel()
-	opener := controlOpener{profile: cfg.Profile, addresses: nodeAddresses(cfg.Nodes), deadline: cfg.RequestTimeout}
+	opener := controlOpener{profile: cfg.Profile, addresses: cfg.NodeAddresses, deadline: cfg.RequestTimeout}
 	client := servicemetrics.Client{Open: func(ctx context.Context) (rafttransport.PeerConnection, error) {
 		return opener.OpenShardControl(ctx, node.ID)
 	}}
@@ -933,7 +933,7 @@ func captureMember(ctx context.Context, cfg config, group groupConfig, member ma
 	step := [32]byte(sha256.Sum256([]byte("vibedb/rf3-diagnostic/step")))
 	targetMember := group.Members[0].MemberID
 	request := replicacontrol.Request{Operation: operation, Step: step, Group: group.Key, TargetMember: targetMember}
-	opener := controlOpener{profile: cfg.Profile, addresses: nodeAddresses(cfg.Nodes), deadline: cfg.RequestTimeout}
+	opener := controlOpener{profile: cfg.Profile, addresses: cfg.NodeAddresses, deadline: cfg.RequestTimeout}
 	client, err := replicacontrol.NewClient(replicacontrol.ClientOptions{Opener: opener,
 		ReadDeadline:  func() time.Time { return time.Now().Add(cfg.RequestTimeout) },
 		WriteDeadline: func() time.Time { return time.Now().Add(cfg.RequestTimeout) }})
@@ -990,16 +990,8 @@ func captureMember(ctx context.Context, cfg config, group groupConfig, member ma
 	return result
 }
 
-func nodeAddresses(nodes []nodeConfig) map[rafttransport.NodeID]string {
-	result := make(map[rafttransport.NodeID]string, len(nodes))
-	for _, node := range nodes {
-		result[node.ID] = node.Address
-	}
-	return result
-}
-
 func readGroupMetrics(ctx context.Context, cfg config, node rafttransport.NodeID, group raftmember.GroupKey) (servicemetrics.Snapshot, error) {
-	opener := controlOpener{profile: cfg.Profile, addresses: nodeAddresses(cfg.Nodes), deadline: cfg.RequestTimeout}
+	opener := controlOpener{profile: cfg.Profile, addresses: cfg.NodeAddresses, deadline: cfg.RequestTimeout}
 	client := servicemetrics.Client{Open: func(ctx context.Context) (rafttransport.PeerConnection, error) {
 		return opener.OpenShardControl(ctx, node)
 	}}

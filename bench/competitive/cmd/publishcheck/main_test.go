@@ -146,6 +146,29 @@ func chaosFixture(revision string) string {
 	return b.String()
 }
 
+func TestValidateOutOfRAMRejectsUnparseableMetrics(t *testing.T) {
+	tbl := table{lines: [][]string{
+		{"engine", "goos", "durability", "document-shape", "logical-bytes", "physical-memory-bytes", "peak-rss-bytes", "max-rss-bytes", "physical-write-known", "physical-write-bytes", "apparent-bytes", "allocated-bytes"},
+		{"vibedb", "linux", "ordinary-sync", "overflow-heavy", "10", "5", "not-a-number", "8", "true", "4", "10", "10"},
+	}}
+	if err := validateOutOfRAM(tbl, "vibedb"); err == nil {
+		t.Fatal("validateOutOfRAM accepted unparseable peak-rss-bytes")
+	}
+}
+
+func TestValidateChaosRejectsDuplicateMeta(t *testing.T) {
+	rev := strings.Repeat("a", 40)
+	tbl := table{lines: [][]string{
+		{"schema", "vibedb.rf3.chaos-evidence", "2"},
+		{"meta", "vcs_modified", "false"},
+		{"meta", "vcs_modified", "true"},
+		{"meta", "vcs_revision", rev},
+	}}
+	if err := validateChaosAtLeast(tbl, rev, 1); err == nil {
+		t.Fatal("validateChaosAtLeast accepted duplicate meta key")
+	}
+}
+
 func writeFixture(t *testing.T, root, name, value string) {
 	t.Helper()
 	path := filepath.Join(root, name)

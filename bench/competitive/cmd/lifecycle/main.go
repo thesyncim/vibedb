@@ -222,7 +222,7 @@ func timedVerify(cfg config, out io.Writer) error {
 		return err
 	}
 	defer file.Close()
-	before, known, err := hostmetrics.LinuxPhysicalWriteBytes()
+	writeCounter, err := hostmetrics.StartPhysicalWriteCounter(false)
 	if err != nil {
 		return err
 	}
@@ -232,31 +232,19 @@ func timedVerify(cfg config, out io.Writer) error {
 	if verifyErr != nil || !report.OK() {
 		return fmt.Errorf("verify report OK=%t findings=%d: %w", report.OK(), len(report.Findings), verifyErr)
 	}
-	after, afterKnown, err := hostmetrics.LinuxPhysicalWriteBytes()
+	writes, known, err := writeCounter.Finish(cfg.requirePhysicalWrite, false, cfg.maxPhysicalWriteBytes)
 	if err != nil {
 		return err
 	}
-	known = known && afterKnown
-	if cfg.requirePhysicalWrite && !known {
-		return errors.New("Linux process write_bytes is required")
-	}
-	writes := int64(0)
-	if known {
-		writes = after - before
-		if writes < 0 || writes > cfg.maxPhysicalWriteBytes {
-			return fmt.Errorf("verify physical writes %d outside [0,%d]", writes, cfg.maxPhysicalWriteBytes)
-		}
+	if known && writes > cfg.maxPhysicalWriteBytes {
+		return fmt.Errorf("verify physical writes %d outside [0,%d]", writes, cfg.maxPhysicalWriteBytes)
 	}
 	rss, maxRSS, err := boundedRSS(cfg)
 	if err != nil {
 		return err
 	}
-	source := "unavailable"
-	if known {
-		source = "linux-proc-self-io-write_bytes"
-	}
 	fmt.Fprintf(out, "%d\t%d\t%d\t%t\t%s\t%d\t%d\t%d\t%d\t%d", elapsed.Nanoseconds(), rss, maxRSS,
-		known, source, writes, cfg.maxPhysicalWriteBytes, report.Generation, report.FileEnd, len(report.Findings))
+		known, hostmetrics.PhysicalWriteSource(known), writes, cfg.maxPhysicalWriteBytes, report.Generation, report.FileEnd, len(report.Findings))
 	return nil
 }
 
@@ -280,9 +268,16 @@ func timedRepack(cfg config, out io.Writer) error {
 		_ = source.Close()
 		return err
 	}
-	defer source.Close()
-	defer output.Close()
-	before, known, err := hostmetrics.LinuxPhysicalWriteBytes()
+	sourceClosed, outputClosed := false, false
+	defer func() {
+		if !sourceClosed {
+			_ = source.Close()
+		}
+		if !outputClosed {
+			_ = output.Close()
+		}
+	}()
+	writeCounter, err := hostmetrics.StartPhysicalWriteCounter(false)
 	if err != nil {
 		return err
 	}
@@ -299,11 +294,15 @@ func timedRepack(cfg config, out io.Writer) error {
 		return fmt.Errorf("repacked output verify OK=%t: %w", verify.OK(), err)
 	}
 	if err := source.Close(); err != nil {
+		sourceClosed = true
 		return err
 	}
+	sourceClosed = true
 	if err := output.Close(); err != nil {
+		outputClosed = true
 		return err
 	}
+	outputClosed = true
 	backupPath := sourcePath + ".pre-repack"
 	sourceJournal := durable.RecoveryJournalPath(sourcePath)
 	outputJournal := durable.RecoveryJournalPath(outputPath)
@@ -328,23 +327,12 @@ func timedRepack(cfg config, out io.Writer) error {
 	if err := os.Remove(backupJournal); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	after, afterKnown, err := hostmetrics.LinuxPhysicalWriteBytes()
+	writes, known, err := writeCounter.Finish(cfg.requirePhysicalWrite, true, cfg.maxPhysicalWriteBytes)
 	if err != nil {
 		return err
 	}
-	known = known && afterKnown
-	if cfg.requirePhysicalWrite && !known {
-		return errors.New("Linux process write_bytes is required")
-	}
-	writes := int64(0)
-	if known {
-		writes = after - before
-		if writes < 0 || writes > cfg.maxPhysicalWriteBytes {
-			return fmt.Errorf("repack physical writes %d outside [0,%d]", writes, cfg.maxPhysicalWriteBytes)
-		}
-		if cfg.requirePhysicalWrite && writes == 0 {
-			return errors.New("repack process write_bytes reported zero")
-		}
+	if known && writes > cfg.maxPhysicalWriteBytes {
+		return fmt.Errorf("repack physical writes %d outside [0,%d]", writes, cfg.maxPhysicalWriteBytes)
 	}
 	factory, _, _, _, err := resolved(cfg)
 	if err != nil {
@@ -363,12 +351,8 @@ func timedRepack(cfg config, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	sourceName := "unavailable"
-	if known {
-		sourceName = "linux-proc-self-io-write_bytes"
-	}
 	fmt.Fprintf(out, "%d\t%d\tbenchmark-primary-two-rename\t%d\t%d\t%t\t%s\t%d\t%d\t%d\t%d\t%d",
-		repackElapsed.Nanoseconds(), cutoverElapsed.Nanoseconds(), rss, maxRSS, known, sourceName, writes,
+		repackElapsed.Nanoseconds(), cutoverElapsed.Nanoseconds(), rss, maxRSS, known, hostmetrics.PhysicalWriteSource(known), writes,
 		cfg.maxPhysicalWriteBytes, report.SourceFileEnd, report.OutputFileEnd, report.Documents)
 	return nil
 }
@@ -451,7 +435,7 @@ func timedOpen(cfg config, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	before, writeKnown, err := hostmetrics.LinuxPhysicalWriteBytes()
+	writeCounter, err := hostmetrics.StartPhysicalWriteCounter(false)
 	if err != nil {
 		return err
 	}
@@ -462,37 +446,16 @@ func timedOpen(cfg config, out io.Writer) error {
 		return err
 	}
 	defer engine.Close()
-	after, afterKnown, err := hostmetrics.LinuxPhysicalWriteBytes()
+	physicalWrites, writeKnown, err := writeCounter.Finish(cfg.requirePhysicalWrite, false, cfg.maxPhysicalWriteBytes)
 	if err != nil {
 		return err
 	}
-	writeKnown = writeKnown && afterKnown
-	if cfg.requirePhysicalWrite && !writeKnown {
-		return errors.New("Linux process write_bytes is required")
+	if writeKnown && physicalWrites > cfg.maxPhysicalWriteBytes {
+		return fmt.Errorf("open physical writes %d exceed hard bound %d", physicalWrites, cfg.maxPhysicalWriteBytes)
 	}
-	physicalWrites := int64(0)
-	if writeKnown {
-		physicalWrites = after - before
-		if physicalWrites < 0 {
-			return errors.New("physical write counter regressed")
-		}
-		if physicalWrites > cfg.maxPhysicalWriteBytes {
-			return fmt.Errorf("open physical writes %d exceed hard bound %d", physicalWrites, cfg.maxPhysicalWriteBytes)
-		}
-	}
-	rss, err := hostmetrics.MaxRSSBytes()
+	rss, maxRSS, err := boundedRSS(cfg)
 	if err != nil {
 		return err
-	}
-	maxRSS := cfg.maxRSSBytes
-	if maxRSS == 0 {
-		maxRSS, err = hostmetrics.PhysicalMemoryBytes()
-		if err != nil {
-			return err
-		}
-	}
-	if rss > maxRSS {
-		return fmt.Errorf("peak RSS %d exceeds hard bound %d", rss, maxRSS)
 	}
 	n, err := engine.ScanAllBytes()
 	if err != nil {
@@ -518,18 +481,11 @@ func timedOpen(cfg config, out io.Writer) error {
 			return fmt.Errorf("recovery oracle mismatch: bytes=%d want=%d err=%v", len(got), len(want), err)
 		}
 	}
-	rss, err = hostmetrics.MaxRSSBytes()
+	rss, maxRSS, err = boundedRSS(cfg)
 	if err != nil {
 		return err
 	}
-	if rss > maxRSS {
-		return fmt.Errorf("post-oracle peak RSS %d exceeds hard bound %d", rss, maxRSS)
-	}
-	writeSource := "unavailable"
-	if writeKnown {
-		writeSource = "linux-proc-self-io-write_bytes"
-	}
-	fmt.Fprintf(out, "%d\t%d\t%d\t%t\t%s\t%d\t%d", elapsed.Nanoseconds(), rss, maxRSS, writeKnown, writeSource, physicalWrites, cfg.maxPhysicalWriteBytes)
+	fmt.Fprintf(out, "%d\t%d\t%d\t%t\t%s\t%d\t%d", elapsed.Nanoseconds(), rss, maxRSS, writeKnown, hostmetrics.PhysicalWriteSource(writeKnown), physicalWrites, cfg.maxPhysicalWriteBytes)
 	return nil
 }
 

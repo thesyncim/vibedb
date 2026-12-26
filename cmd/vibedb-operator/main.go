@@ -196,7 +196,7 @@ func prepare(arguments []string) error {
 		return nil
 	} else if statErr == nil {
 		return errors.New("existing serve manifest is not a regular file")
-	} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return statErr
 	}
 	manifest := filepath.Join(*manifestDirectory, role+"-"+strconv.Itoa(ordinal)+".vibejson")

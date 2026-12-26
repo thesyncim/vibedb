@@ -38,7 +38,7 @@ func main() {
 	}
 }
 
-func run(args []string, out io.Writer) error {
+func run(args []string, out io.Writer) (retErr error) {
 	cfg, err := parseFlags(args)
 	if err != nil {
 		return err
@@ -65,7 +65,11 @@ func run(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer engine.Close()
+	defer func() {
+		if closeErr := engine.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
 	if err := engine.Load(docs); err != nil {
 		return err
 	}
@@ -87,11 +91,8 @@ func run(args []string, out io.Writer) error {
 	}
 	pinned, phaseErr := measurePhase(cfg, engine, dir, docs, updated, "pinned")
 	closeErr := lease.Close()
-	if phaseErr != nil {
-		return phaseErr
-	}
-	if closeErr != nil {
-		return closeErr
+	if phaseErr != nil || closeErr != nil {
+		return errors.Join(phaseErr, closeErr)
 	}
 	if err := engine.Checkpoint(); err != nil {
 		return err
@@ -119,26 +120,19 @@ func run(args []string, out io.Writer) error {
 	}
 	fmt.Fprintln(out, "engine\tphase\tdurability\texact-indexes\tdocument-shape\tdocs\toperations\tcheckpoint-mutations\tp99.9-us\tmax-us\ttotal-ops/s\tallocated-bytes\tmax-allocated-bytes\tphysical-write-known\tphysical-write-source\tphysical-write-bytes\tmax-physical-write-bytes\tpeak-rss-bytes\tmax-rss-bytes\tmax-operation-ns")
 	for _, result := range []phaseResult{control, pinned} {
-		source := "unavailable"
-		if result.physicalKnown {
-			source = "linux-proc-self-io-write_bytes"
-		}
 		fmt.Fprintf(out, "%s\t%s\t%s\t%d\tinline\t%d\t%d\t%d\t%.3f\t%.3f\t%.0f\t%d\t%d\t%t\t%s\t%d\t%d\t%d\t%d\t%d\n",
 			cfg.engine, result.name, mode, cfg.exactIndexes, cfg.corpus, cfg.operations, cfg.checkpoint,
 			float64(result.p999)/1000, float64(result.maximum)/1000, float64(cfg.operations)/result.elapsed.Seconds(),
-			result.allocated, cfg.maxAllocated, result.physicalKnown, source, result.physicalWrites, cfg.maxWrites,
+			result.allocated, cfg.maxAllocated, result.physicalKnown, hostmetrics.PhysicalWriteSource(result.physicalKnown), result.physicalWrites, cfg.maxWrites,
 			rss, cfg.maxRSS, cfg.maxOperationNS)
 	}
 	return nil
 }
 
 func measurePhase(cfg config, engine competitive.Engine, dir string, docs []competitive.Doc, updated []bool, name string) (phaseResult, error) {
-	before, known, err := hostmetrics.LinuxPhysicalWriteBytes()
+	writeCounter, err := hostmetrics.StartPhysicalWriteCounter(cfg.requireWrites)
 	if err != nil {
 		return phaseResult{}, err
-	}
-	if cfg.requireWrites && !known {
-		return phaseResult{}, errors.New("Linux process write_bytes is required")
 	}
 	latencies := make([]int64, cfg.operations)
 	started := time.Now()
@@ -169,25 +163,9 @@ func measurePhase(cfg config, engine competitive.Engine, dir string, docs []comp
 		}
 	}
 	elapsed := time.Since(started)
-	after, afterKnown, err := hostmetrics.LinuxPhysicalWriteBytes()
+	writes, known, err := writeCounter.Finish(cfg.requireWrites, true, cfg.maxWrites)
 	if err != nil {
 		return phaseResult{}, err
-	}
-	known = known && afterKnown
-	writes := int64(0)
-	if known {
-		writes = after - before
-		if writes < 0 {
-			return phaseResult{}, errors.New("process write counter regressed")
-		}
-		if cfg.requireWrites && writes == 0 {
-			return phaseResult{}, errors.New("process write counter stayed zero")
-		}
-		if cfg.maxWrites > 0 && writes > cfg.maxWrites {
-			return phaseResult{}, fmt.Errorf("writes %d exceed %d", writes, cfg.maxWrites)
-		}
-	} else if cfg.requireWrites {
-		return phaseResult{}, errors.New("process write counter became unavailable")
 	}
 	footprint, err := competitive.MeasureDiskFootprint(dir)
 	if err != nil {
