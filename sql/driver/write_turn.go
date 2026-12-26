@@ -357,7 +357,28 @@ func (t *writeTurn) briefLocked() bool {
 		return len(tree.Insert.Rows) <= writeTurnRows
 	}
 	table := t.conn.db.tables[t.statement.Table()]
-	return table != nil && table.meta.Partitioning == nil && t.prepared.pointCandidate && t.prepared.pointPath == table.rowKeyPath()
+	if table == nil || table.meta.Partitioning != nil {
+		return false
+	}
+	if t.prepared.pointCandidate && t.prepared.pointPath == table.rowKeyPath() {
+		return true
+	}
+	if len(table.primaries) > 1 && len(table.meta.PrimaryKeys) > 1 && len(table.meta.PrimaryKeys) <= compositePKMaxCols {
+		var where *sqlast.Expr
+		switch tree.Kind {
+		case sqlast.KindUpdate:
+			if tree.Update != nil && tree.Update.Filter != nil {
+				where = tree.Update.Filter.Where
+			}
+		case sqlast.KindDelete:
+			if tree.Delete != nil && tree.Delete.Filter != nil {
+				where = tree.Delete.Filter.Where
+			}
+		}
+		_, _, ok := matchCompositePKPointPredicate(where, table.meta.PrimaryKeys)
+		return ok
+	}
+	return false
 }
 
 // changeTableLocked runs an INSERT, UPDATE or DELETE. It sets held to the table
