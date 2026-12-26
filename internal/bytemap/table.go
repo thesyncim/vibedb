@@ -31,6 +31,8 @@ const (
 	hashSeed0 uint64 = 0xa0761d6478bd642f
 	hashSeed1 uint64 = 0xe7037ed1a0b428db
 	hashSeed2 uint64 = 0x8ebc6af09c88c6e3
+	hashSeed3 uint64 = 0x589965cc75374cc3
+	hashSeed4 uint64 = 0x1d8e4e27c47d124f
 
 	minCompactDeadBytes = 4096
 )
@@ -222,8 +224,9 @@ func wymix(a, b uint64) uint64 {
 }
 
 // hashBytes hashes b in pure Go without unsafe or allocations using a single
-// 64x64->128 multiply for keys up to 16 bytes and straight-line 2-mul for
-// 17..32 bytes (zero loop overhead on common key lengths).
+// 64x64->128 multiply for keys up to 16 bytes, straight-line multi-lane ILP
+// multiplies for 17..64 bytes, and a 4-lane 64-byte-stride loop (wyhash/rapidhash
+// style) for longer keys so independent multiplies overlap on superscalar CPUs.
 func hashBytes(b []byte) uint64 {
 	n := len(b)
 	if n >= 16 {
@@ -234,11 +237,47 @@ func hashBytes(b []byte) uint64 {
 			s := wymix(binary.LittleEndian.Uint64(b)^hashSeed2, binary.LittleEndian.Uint64(b[8:])^(hashSeed0^uint64(n)))
 			return wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed1, binary.LittleEndian.Uint64(b[n-8:])^s)
 		}
-		s := hashSeed0 ^ uint64(n)
-		for i := 0; i+16 < n; i += 16 {
-			s = wymix(binary.LittleEndian.Uint64(b[i:])^hashSeed2, binary.LittleEndian.Uint64(b[i+8:])^s)
+		if n <= 48 {
+			s0 := wymix(binary.LittleEndian.Uint64(b)^hashSeed0, binary.LittleEndian.Uint64(b[8:])^(hashSeed1^uint64(n)))
+			s1 := wymix(binary.LittleEndian.Uint64(b[16:])^hashSeed2, binary.LittleEndian.Uint64(b[24:])^hashSeed3)
+			s2 := wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed4, binary.LittleEndian.Uint64(b[n-8:])^hashSeed0)
+			return wymix(s0^s1, s2^(hashSeed1^uint64(n)))
 		}
-		return wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed1, binary.LittleEndian.Uint64(b[n-8:])^s)
+		if n <= 64 {
+			s0 := wymix(binary.LittleEndian.Uint64(b)^hashSeed0, binary.LittleEndian.Uint64(b[8:])^(hashSeed1^uint64(n)))
+			s1 := wymix(binary.LittleEndian.Uint64(b[16:])^hashSeed2, binary.LittleEndian.Uint64(b[24:])^hashSeed3)
+			s2 := wymix(binary.LittleEndian.Uint64(b[32:])^hashSeed4, binary.LittleEndian.Uint64(b[40:])^hashSeed0)
+			s3 := wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed1, binary.LittleEndian.Uint64(b[n-8:])^hashSeed2)
+			return wymix(s0^s1, s2^s3^uint64(n))
+		}
+		s0 := hashSeed0 ^ uint64(n)
+		s1 := hashSeed1 ^ uint64(n)
+		s2 := hashSeed2 ^ uint64(n)
+		s3 := hashSeed3 ^ uint64(n)
+		p := b
+		for len(p) >= 64 {
+			s0 = wymix(binary.LittleEndian.Uint64(p[0:8])^hashSeed0, binary.LittleEndian.Uint64(p[8:16])^s0)
+			s1 = wymix(binary.LittleEndian.Uint64(p[16:24])^hashSeed1, binary.LittleEndian.Uint64(p[24:32])^s1)
+			s2 = wymix(binary.LittleEndian.Uint64(p[32:40])^hashSeed2, binary.LittleEndian.Uint64(p[40:48])^s2)
+			s3 = wymix(binary.LittleEndian.Uint64(p[48:56])^hashSeed3, binary.LittleEndian.Uint64(p[56:64])^s3)
+			p = p[64:]
+		}
+		if len(p) > 48 {
+			s0 = wymix(binary.LittleEndian.Uint64(p[0:8])^hashSeed0, binary.LittleEndian.Uint64(p[8:16])^s0)
+			s1 = wymix(binary.LittleEndian.Uint64(p[16:24])^hashSeed1, binary.LittleEndian.Uint64(p[24:32])^s1)
+			s2 = wymix(binary.LittleEndian.Uint64(p[32:40])^hashSeed2, binary.LittleEndian.Uint64(p[40:48])^s2)
+			s3 = wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed3, binary.LittleEndian.Uint64(b[n-8:])^s3)
+		} else if len(p) > 32 {
+			s0 = wymix(binary.LittleEndian.Uint64(p[0:8])^hashSeed0, binary.LittleEndian.Uint64(p[8:16])^s0)
+			s1 = wymix(binary.LittleEndian.Uint64(p[16:24])^hashSeed1, binary.LittleEndian.Uint64(p[24:32])^s1)
+			s2 = wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed2, binary.LittleEndian.Uint64(b[n-8:])^s2)
+		} else if len(p) > 16 {
+			s0 = wymix(binary.LittleEndian.Uint64(p[0:8])^hashSeed0, binary.LittleEndian.Uint64(p[8:16])^s0)
+			s1 = wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed1, binary.LittleEndian.Uint64(b[n-8:])^s1)
+		} else if len(p) > 0 {
+			s0 = wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed0, binary.LittleEndian.Uint64(b[n-8:])^s0)
+		}
+		return wymix(s0^s2, s1^s3^hashSeed4)
 	}
 	if n >= 8 {
 		return wymix(binary.LittleEndian.Uint64(b)^hashSeed0, binary.LittleEndian.Uint64(b[n-8:])^(hashSeed1^uint64(n)))
@@ -275,11 +314,47 @@ func hashString(s string) uint64 {
 			st := wymix(leUint64String(s)^hashSeed2, leUint64String(s[8:])^(hashSeed0^uint64(n)))
 			return wymix(leUint64String(s[n-16:])^hashSeed1, leUint64String(s[n-8:])^st)
 		}
-		st := hashSeed0 ^ uint64(n)
-		for i := 0; i+16 < n; i += 16 {
-			st = wymix(leUint64String(s[i:])^hashSeed2, leUint64String(s[i+8:])^st)
+		if n <= 48 {
+			s0 := wymix(leUint64String(s)^hashSeed0, leUint64String(s[8:])^(hashSeed1^uint64(n)))
+			s1 := wymix(leUint64String(s[16:])^hashSeed2, leUint64String(s[24:])^hashSeed3)
+			s2 := wymix(leUint64String(s[n-16:])^hashSeed4, leUint64String(s[n-8:])^hashSeed0)
+			return wymix(s0^s1, s2^(hashSeed1^uint64(n)))
 		}
-		return wymix(leUint64String(s[n-16:])^hashSeed1, leUint64String(s[n-8:])^st)
+		if n <= 64 {
+			s0 := wymix(leUint64String(s)^hashSeed0, leUint64String(s[8:])^(hashSeed1^uint64(n)))
+			s1 := wymix(leUint64String(s[16:])^hashSeed2, leUint64String(s[24:])^hashSeed3)
+			s2 := wymix(leUint64String(s[32:])^hashSeed4, leUint64String(s[40:])^hashSeed0)
+			s3 := wymix(leUint64String(s[n-16:])^hashSeed1, leUint64String(s[n-8:])^hashSeed2)
+			return wymix(s0^s1, s2^s3^uint64(n))
+		}
+		s0 := hashSeed0 ^ uint64(n)
+		s1 := hashSeed1 ^ uint64(n)
+		s2 := hashSeed2 ^ uint64(n)
+		s3 := hashSeed3 ^ uint64(n)
+		p := s
+		for len(p) >= 64 {
+			s0 = wymix(leUint64String(p[0:8])^hashSeed0, leUint64String(p[8:16])^s0)
+			s1 = wymix(leUint64String(p[16:24])^hashSeed1, leUint64String(p[24:32])^s1)
+			s2 = wymix(leUint64String(p[32:40])^hashSeed2, leUint64String(p[40:48])^s2)
+			s3 = wymix(leUint64String(p[48:56])^hashSeed3, leUint64String(p[56:64])^s3)
+			p = p[64:]
+		}
+		if len(p) > 48 {
+			s0 = wymix(leUint64String(p[0:8])^hashSeed0, leUint64String(p[8:16])^s0)
+			s1 = wymix(leUint64String(p[16:24])^hashSeed1, leUint64String(p[24:32])^s1)
+			s2 = wymix(leUint64String(p[32:40])^hashSeed2, leUint64String(p[40:48])^s2)
+			s3 = wymix(leUint64String(s[n-16:])^hashSeed3, leUint64String(s[n-8:])^s3)
+		} else if len(p) > 32 {
+			s0 = wymix(leUint64String(p[0:8])^hashSeed0, leUint64String(p[8:16])^s0)
+			s1 = wymix(leUint64String(p[16:24])^hashSeed1, leUint64String(p[24:32])^s1)
+			s2 = wymix(leUint64String(s[n-16:])^hashSeed2, leUint64String(s[n-8:])^s2)
+		} else if len(p) > 16 {
+			s0 = wymix(leUint64String(p[0:8])^hashSeed0, leUint64String(p[8:16])^s0)
+			s1 = wymix(leUint64String(s[n-16:])^hashSeed1, leUint64String(s[n-8:])^s1)
+		} else if len(p) > 0 {
+			s0 = wymix(leUint64String(s[n-16:])^hashSeed0, leUint64String(s[n-8:])^s0)
+		}
+		return wymix(s0^s2, s1^s3^hashSeed4)
 	}
 	if n >= 8 {
 		return wymix(leUint64String(s)^hashSeed0, leUint64String(s[n-8:])^(hashSeed1^uint64(n)))

@@ -1057,10 +1057,9 @@ func (v *CommonPrimaryUnifiedLeafView) appendExistingPlanToken(
 func (v *CommonPrimaryUnifiedLeafView) patchDictionaryStable(
 	b *UnifiedPrimaryLeafBuilder,
 ) bool {
-	if b.counts == nil {
-		b.counts = make(map[string]int, 128)
-	} else {
-		clear(b.counts)
+	b.counts.Reset()
+	if b.counts.SlotCount() == 0 {
+		b.counts.Reserve(128)
 	}
 	for rank := 0; rank < v.env.Len(); rank++ {
 		_, body, overflow, rowOK := v.RowRawAt(rank)
@@ -1081,7 +1080,11 @@ func (v *CommonPrimaryUnifiedLeafView) patchDictionaryStable(
 			}
 			cursor = next
 			if unifiedDictionaryEligible(value) {
-				b.counts[byteview.String(value)]++
+				if p, ok := b.counts.GetPtr(value); ok {
+					*p++
+				} else {
+					b.counts.Put(value, 1)
+				}
 			}
 		}
 		if cursor != len(body) {
@@ -1089,14 +1092,15 @@ func (v *CommonPrimaryUnifiedLeafView) patchDictionaryStable(
 		}
 	}
 	for _, delta := range b.patchValues {
-		after := b.counts[delta.value] + delta.delta
+		cur, _ := b.counts.GetString(delta.value)
+		after := cur + delta.delta
 		if after < 0 {
 			return false
 		}
 		if after == 0 {
-			delete(b.counts, delta.value)
+			b.counts.DeleteString(delta.value)
 		} else {
-			b.counts[delta.value] = after
+			b.counts.PutString(delta.value, after)
 		}
 	}
 	b.selectUnifiedDictionary()

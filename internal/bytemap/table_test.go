@@ -549,7 +549,7 @@ func TestMemoryAndGCCost100k(t *testing.T) {
 
 func TestHashStringMatchesHashBytes(t *testing.T) {
 	rng := rand.New(rand.NewPCG(99, 123))
-	for n := range 257 {
+	for n := range 4097 {
 		buf := make([]byte, n)
 		for i := range buf {
 			buf[i] = byte(rng.IntN(256))
@@ -557,6 +557,24 @@ func TestHashStringMatchesHashBytes(t *testing.T) {
 		s := string(buf)
 		if hb, hs := hashBytes(buf), hashString(s); hb != hs {
 			t.Fatalf("len=%d: hashBytes=0x%016x != hashString=0x%016x", n, hb, hs)
+		}
+	}
+	// Verify every byte position affects the hash across all branch boundaries.
+	for _, n := range []int{1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 80, 96, 112, 127, 128, 129, 255, 256, 512, 1024} {
+		buf := make([]byte, n)
+		for i := range buf {
+			buf[i] = byte(rng.IntN(256))
+		}
+		base := hashBytes(buf)
+		for pos := range n {
+			buf[pos] ^= 0x01
+			if h := hashBytes(buf); h == base {
+				t.Fatalf("len=%d pos=%d: bit flip did not change hash (0x%016x)", n, pos, base)
+			}
+			if hs := hashString(string(buf)); hs != hashBytes(buf) {
+				t.Fatalf("len=%d pos=%d: hashString != hashBytes after flip", n, pos)
+			}
+			buf[pos] ^= 0x01
 		}
 	}
 }

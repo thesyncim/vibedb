@@ -510,4 +510,100 @@ func BenchmarkBytemapVsGoMap(b *testing.B) {
 			}
 		})
 	}
+
+	// Long-key benchmarks (48B, 128B, 512B) comparing bytemap []byte and
+	// *String against Go's built-in map[string] (ARM64 aeshash).
+	const longN = 4096
+	longMask := longN - 1
+	for _, keyLen := range []int{48, 128, 512} {
+		keys := make([][]byte, longN)
+		strKeys := make([]string, longN)
+		pad := make([]byte, keyLen)
+		for i := range pad {
+			pad[i] = byte('a' + (i % 26))
+		}
+		for i := range longN {
+			buf := append([]byte(nil), pad...)
+			copy(buf, fmt.Sprintf("k:%04d:%06d:", i%16, i))
+			copy(buf[keyLen-8:], fmt.Sprintf("%08x", i))
+			keys[i] = buf
+			strKeys[i] = string(buf)
+		}
+		prefix := fmt.Sprintf("LongKey%dB/N%d/", keyLen, longN)
+
+		b.Run(prefix+"TableU64/GetHit/bytemap", func(b *testing.B) {
+			tbl := NewTable[uint64](longN)
+			defer tbl.Close()
+			for i := range longN {
+				tbl.Put(keys[i], uint64(i))
+			}
+			var sink uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				v, _ := tbl.Get(keys[i&longMask])
+				sink += v
+			}
+			_ = sink
+		})
+		b.Run(prefix+"TableU64/GetHit/gomapBytes", func(b *testing.B) {
+			m := make(map[string]uint64, longN)
+			for i := range longN {
+				m[strKeys[i]] = uint64(i)
+			}
+			var sink uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				sink += m[string(keys[i&longMask])]
+			}
+			_ = sink
+		})
+		b.Run(prefix+"TableU64/GetHit/bytemapStr", func(b *testing.B) {
+			tbl := NewTable[uint64](longN)
+			defer tbl.Close()
+			for i := range longN {
+				tbl.PutString(strKeys[i], uint64(i))
+			}
+			var sink uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				v, _ := tbl.GetString(strKeys[i&longMask])
+				sink += v
+			}
+			_ = sink
+		})
+		b.Run(prefix+"TableU64/GetHit/gomapStr", func(b *testing.B) {
+			m := make(map[string]uint64, longN)
+			for i := range longN {
+				m[strKeys[i]] = uint64(i)
+			}
+			var sink uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				sink += m[strKeys[i&longMask]]
+			}
+			_ = sink
+		})
+		b.Run(prefix+"Hash/bytes", func(b *testing.B) {
+			var sink uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				sink += hashBytes(keys[i&longMask])
+			}
+			_ = sink
+		})
+		b.Run(prefix+"Hash/string", func(b *testing.B) {
+			var sink uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				sink += hashString(strKeys[i&longMask])
+			}
+			_ = sink
+		})
+	}
 }
