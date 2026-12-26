@@ -54,9 +54,12 @@ func TestLocalTerminalRetirementValidatesBeforeRevocationAndCollectsOnce(t *test
 	}
 	grants, _ := NewDynamicShardActionGrants(1)
 	binder, _ := NewBoundPlanAdmissionBinder(&planAdmissionGrantFactoryStub{}, grants)
-	binder.active = map[OperationID]boundPlanAdmission{operation: {
-		digest: planDigest, catalogGeneration: 9, catalogDigest: catalogDigest,
-		leases: []*RuntimeStoreLease{lease}, registries: []*RuntimeStoreRegistry{registry},
+	binder.activeIdx.Put(operation[:], 0)
+	binder.leases = []leaseSlot{{lease: lease, prev: -1}}
+	binder.registries = []registrySlot{{registry: registry, prev: -1}}
+	binder.active = []boundPlanAdmission{{
+		operation: operation, digest: planDigest, catalogGeneration: 9, catalogDigest: catalogDigest,
+		leaseHead: 0, regHead: 0,
 	}}
 	target := ShardActionTarget{}
 	key := shardActionGrantKey{operation: operation, digest: planDigest, target: target}

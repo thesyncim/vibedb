@@ -39,10 +39,10 @@ func TestVerifyMixedVersionInvariantsAndPlanExecution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	peersV10 := map[string]NodeVersionReport{
-		"n1": makeNodeReport("n1", V1_0, V1_0, V1_0, NodeStateReady),
-		"n2": makeNodeReport("n2", V1_0, V1_0, V1_0, NodeStateReady),
-		"n3": makeNodeReport("n3", V1_0, V1_0, V1_0, NodeStateReady),
+	peersV10 := []NodeVersionReport{
+		makeNodeReport("n1", V1_0, V1_0, V1_0, NodeStateReady),
+		makeNodeReport("n2", V1_0, V1_0, V1_0, NodeStateReady),
+		makeNodeReport("n3", V1_0, V1_0, V1_0, NodeStateReady),
 	}
 	groups := []RaftGroupTopology{
 		{GroupID: "g-data-0", LeaderNode: "n1", Replicas: []string{"n1", "n2", "n3"}},
@@ -62,24 +62,32 @@ func TestVerifyMixedVersionInvariantsAndPlanExecution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mixed := map[string]NodeVersionReport{
-		"n1": makeNodeReport("n1", V1_0, V1_0, V1_0, NodeStateReady),
-		"n2": makeNodeReport("n2", V1_0, V1_1, V1_1, NodeStateUpgraded),
-		"n3": makeNodeReport("n3", V1_0, V1_0, V1_0, NodeStateReady),
+	mixed := []NodeVersionReport{
+		makeNodeReport("n1", V1_0, V1_0, V1_0, NodeStateReady),
+		makeNodeReport("n2", V1_0, V1_1, V1_1, NodeStateUpgraded),
+		makeNodeReport("n3", V1_0, V1_0, V1_0, NodeStateReady),
 	}
 	rolling, err := prep.BeginRolling(mixed, now.Add(2*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	gatesV10 := map[string]Version{"n1": V1_0, "n2": V1_0, "n3": V1_0}
+	gatesV10 := []NodeGateVersion{
+		{NodeID: "n1", Version: V1_0},
+		{NodeID: "n2", Version: V1_0},
+		{NodeID: "n3", Version: V1_0},
+	}
 	nPlusOne := []Feature{FeatureRollingUpgradeV1, FeatureMultiColumnUnique}
 	if err := VerifyMixedVersionInvariants(rolling, mixed, groups, gatesV10, nPlusOne); err != nil {
 		t.Fatalf("valid mixed cluster rejected: %v", err)
 	}
 
 	// Premature gate activation on n2 while mixed MUST fail invariant check.
-	badGates := map[string]Version{"n1": V1_0, "n2": V1_1, "n3": V1_0}
+	badGates := []NodeGateVersion{
+		{NodeID: "n1", Version: V1_0},
+		{NodeID: "n2", Version: V1_1},
+		{NodeID: "n3", Version: V1_0},
+	}
 	if err := VerifyMixedVersionInvariants(rolling, mixed, groups, badGates, nPlusOne); !errors.Is(err, ErrQualificationInvariant) {
 		t.Fatalf("premature gate activation = %v, want ErrQualificationInvariant", err)
 	}
@@ -129,10 +137,10 @@ func TestVerifyMixedVersionInvariantsAndPlanExecution(t *testing.T) {
 	}
 
 	// Downgrade fencing verification after finalize.
-	allV11 := map[string]NodeVersionReport{
-		"n1": makeNodeReport("n1", V1_0, V1_1, V1_1, NodeStateReady),
-		"n2": makeNodeReport("n2", V1_0, V1_1, V1_1, NodeStateReady),
-		"n3": makeNodeReport("n3", V1_0, V1_1, V1_1, NodeStateReady),
+	allV11 := []NodeVersionReport{
+		makeNodeReport("n1", V1_0, V1_1, V1_1, NodeStateReady),
+		makeNodeReport("n2", V1_0, V1_1, V1_1, NodeStateReady),
+		makeNodeReport("n3", V1_0, V1_1, V1_1, NodeStateReady),
 	}
 	finalized, err := rolling.Finalize(allV11, now.Add(5*time.Second))
 	if err != nil {

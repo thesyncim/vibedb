@@ -3,7 +3,8 @@ package clusterversion
 import (
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -141,17 +142,41 @@ func (r NodeVersionReport) Clone() NodeVersionReport {
 }
 
 // ClusterUpgradeState is the canonical CAS-versioned state of cluster version
-// negotiation and rolling upgrades.
+// negotiation and rolling upgrades. NodeVersions is kept sorted by NodeID.
 type ClusterUpgradeState struct {
-	Generation           uint64                       `json:"generation"`
-	ActiveVersion        Version                      `json:"active_version"`
-	TargetVersion        *Version                     `json:"target_version,omitempty"`
-	Phase                UpgradePhase                 `json:"phase"`
-	MinCompatibleVersion Version                      `json:"min_compatible_version"`
-	UpdatedAt            time.Time                    `json:"updated_at"`
-	StartedBy            string                       `json:"started_by,omitempty"`
-	AbortReason          string                       `json:"abort_reason,omitempty"`
-	NodeVersions         map[string]NodeVersionReport `json:"node_versions,omitempty"`
+	Generation           uint64              `json:"generation"`
+	ActiveVersion        Version             `json:"active_version"`
+	TargetVersion        *Version            `json:"target_version,omitempty"`
+	Phase                UpgradePhase        `json:"phase"`
+	MinCompatibleVersion Version             `json:"min_compatible_version"`
+	UpdatedAt            time.Time           `json:"updated_at"`
+	StartedBy            string              `json:"started_by,omitempty"`
+	AbortReason          string              `json:"abort_reason,omitempty"`
+	NodeVersions         []NodeVersionReport `json:"node_versions,omitempty"`
+}
+
+// FindNodeVersion looks up nodeID in s.NodeVersions.
+func (s ClusterUpgradeState) FindNodeVersion(nodeID string) (NodeVersionReport, bool) {
+	if idx, ok := findNodeReportIndex(s.NodeVersions, nodeID); ok {
+		return s.NodeVersions[idx], true
+	}
+	return NodeVersionReport{}, false
+}
+
+func findNodeReportIndex(reports []NodeVersionReport, nodeID string) (int, bool) {
+	idx, ok := slices.BinarySearchFunc(reports, nodeID, func(rep NodeVersionReport, id string) int {
+		return strings.Compare(rep.NodeID, id)
+	})
+	if ok {
+		return idx, true
+	}
+	// Tolerate unsorted input (e.g. hand-constructed state or unmarshaled JSON).
+	for i := range reports {
+		if reports[i].NodeID == nodeID {
+			return i, true
+		}
+	}
+	return -1, false
 }
 
 // InitialUpgradeState constructs a fresh generation-1 idle ClusterUpgradeState
@@ -171,17 +196,16 @@ func InitialUpgradeState(active Version, now time.Time) (ClusterUpgradeState, er
 		Phase:                PhaseIdle,
 		MinCompatibleVersion: active,
 		UpdatedAt:            now,
-		NodeVersions:         map[string]NodeVersionReport{},
 	}, nil
 }
 
-// Clone returns a deep copy of s so callers cannot mutate shared maps or pointers.
+// Clone returns a deep copy of s so callers cannot mutate shared slices or pointers.
 func (s ClusterUpgradeState) Clone() ClusterUpgradeState {
 	out := s.cloneWithoutReports()
-	if s.NodeVersions != nil {
-		out.NodeVersions = make(map[string]NodeVersionReport, len(s.NodeVersions))
-		for k, v := range s.NodeVersions {
-			out.NodeVersions[k] = v.Clone()
+	if len(s.NodeVersions) > 0 {
+		out.NodeVersions = make([]NodeVersionReport, len(s.NodeVersions))
+		for i := range s.NodeVersions {
+			out.NodeVersions[i] = s.NodeVersions[i].Clone()
 		}
 	}
 	return out
@@ -194,6 +218,12 @@ func (s ClusterUpgradeState) cloneWithoutReports() ClusterUpgradeState {
 		tv := *s.TargetVersion
 		s.TargetVersion = &tv
 	}
+	return s
+}
+
+func (s ClusterUpgradeState) cloneWithoutReportsAndTarget() ClusterUpgradeState {
+	s.NodeVersions = nil
+	s.TargetVersion = nil
 	return s
 }
 
@@ -226,12 +256,15 @@ func (s ClusterUpgradeState) Valid() error {
 	if s.Phase.Active() && s.TargetVersion == nil {
 		return fmt.Errorf("%w: phase %q requires target_version", ErrInvalidTransition, s.Phase)
 	}
-	for id, rep := range s.NodeVersions {
-		if rep.NodeID == "" {
-			rep.NodeID = id
+	for i := range s.NodeVersions {
+		rep := s.NodeVersions[i]
+		if rep.NodeID == "" || !rep.Valid() {
+			return fmt.Errorf("%w: invalid node report for %q", ErrInvalidVersion, rep.NodeID)
 		}
-		if rep.NodeID != id || !rep.Valid() {
-			return fmt.Errorf("%w: invalid node report for %q", ErrInvalidVersion, id)
+		for j := 0; j < i; j++ {
+			if s.NodeVersions[j].NodeID == rep.NodeID {
+				return fmt.Errorf("%w: duplicate node report for %q", ErrInvalidVersion, rep.NodeID)
+			}
 		}
 	}
 	return nil
@@ -352,51 +385,61 @@ func ValidateJoiningPeer(state ClusterUpgradeState, peer NodeVersionReport) erro
 
 // validateRoster prevents a shortened probe list or replacement node from
 // silently erasing a participant. Addresses may change during restart.
-func (s ClusterUpgradeState) validateRoster(peers map[string]NodeVersionReport) error {
+func (s ClusterUpgradeState) validateRoster(peers []NodeVersionReport) error {
 	if s.Phase.Active() && (len(s.NodeVersions) == 0 || len(peers) != len(s.NodeVersions)) {
 		return fmt.Errorf("%w: expected %d prepared nodes, observed %d", ErrUpgradeConflict, len(s.NodeVersions), len(peers))
 	}
-	for id, rep := range peers {
-		if id == "" || (rep.NodeID != "" && rep.NodeID != id) {
-			return fmt.Errorf("%w: invalid node identity %q for %q", ErrInvalidVersion, rep.NodeID, id)
+	for i := range peers {
+		id := peers[i].NodeID
+		if id == "" {
+			return fmt.Errorf("%w: empty node identity", ErrInvalidVersion)
 		}
-		if _, ok := s.NodeVersions[id]; s.Phase.Active() && !ok {
-			return fmt.Errorf("%w: node %q was absent at prepare", ErrUpgradeConflict, id)
+		for j := 0; j < i; j++ {
+			if peers[j].NodeID == id {
+				return fmt.Errorf("%w: duplicate node identity %q", ErrInvalidVersion, id)
+			}
+		}
+		if s.Phase.Active() {
+			if _, ok := findNodeReportIndex(s.NodeVersions, id); !ok {
+				return fmt.Errorf("%w: node %q was absent at prepare", ErrUpgradeConflict, id)
+			}
 		}
 	}
 	return nil
 }
 
-func sortedPeerSlice(peers map[string]NodeVersionReport) []NodeVersionReport {
-	keys := make([]string, 0, len(peers))
-	for k := range peers {
-		keys = append(keys, k)
+// normalizePeerReportsInto clones peers into dst[:0], sorts by NodeID, and
+// promotes ready nodes supporting target to NodeStateUpgraded.
+func normalizePeerReportsInto(dst, peers []NodeVersionReport, target *Version) []NodeVersionReport {
+	if cap(dst) < len(peers) {
+		dst = make([]NodeVersionReport, 0, len(peers))
+	} else {
+		dst = dst[:0]
 	}
-	sort.Strings(keys)
-	out := make([]NodeVersionReport, 0, len(keys))
-	for _, k := range keys {
-		rep := peers[k] // Validation only reads capabilities.
-		if rep.NodeID == "" {
-			rep.NodeID = k
-		}
-		out = append(out, rep)
-	}
-	return out
-}
-
-func clonePeerMapNormalized(peers map[string]NodeVersionReport, target *Version) map[string]NodeVersionReport {
-	out := make(map[string]NodeVersionReport, len(peers))
-	for id, rep := range peers {
-		cp := rep.Clone()
-		if cp.NodeID == "" {
-			cp.NodeID = id
-		}
+	for i := range peers {
+		cp := peers[i].Clone()
 		if target != nil && cp.State == NodeStateReady && cp.Supports(*target) && cp.NodeVersion().BinaryVersion.Compare(*target) >= 0 {
 			cp.State = NodeStateUpgraded
 		}
-		out[id] = cp
+		dst = append(dst, cp)
 	}
-	return out
+	slices.SortFunc(dst, func(a, b NodeVersionReport) int {
+		return strings.Compare(a.NodeID, b.NodeID)
+	})
+	return dst
+}
+
+func sortPeerReportsInto(dst, peers []NodeVersionReport) []NodeVersionReport {
+	if cap(dst) < len(peers) {
+		dst = make([]NodeVersionReport, 0, len(peers))
+	} else {
+		dst = dst[:0]
+	}
+	dst = append(dst, peers...)
+	slices.SortFunc(dst, func(a, b NodeVersionReport) int {
+		return strings.Compare(a.NodeID, b.NodeID)
+	})
+	return dst
 }
 
 // Prepare locks target in a new ClusterUpgradeState in PhasePreparing.
@@ -405,7 +448,7 @@ func clonePeerMapNormalized(peers map[string]NodeVersionReport, target *Version)
 func (s ClusterUpgradeState) Prepare(
 	target Version,
 	startedBy string,
-	peers map[string]NodeVersionReport,
+	peers []NodeVersionReport,
 	now time.Time,
 ) (ClusterUpgradeState, error) {
 	if err := s.Valid(); err != nil {
@@ -429,7 +472,8 @@ func (s ClusterUpgradeState) Prepare(
 	if err := s.validateRoster(peers); err != nil {
 		return ClusterUpgradeState{}, err
 	}
-	peerSlice := sortedPeerSlice(peers)
+	var peerBuf [8]NodeVersionReport
+	peerSlice := sortPeerReportsInto(peerBuf[:0], peers)
 	if _, err := ValidateMixedVersionCluster(s.ActiveVersion, peerSlice); err != nil {
 		return ClusterUpgradeState{}, err
 	}
@@ -441,7 +485,7 @@ func (s ClusterUpgradeState) Prepare(
 	} else {
 		now = now.UTC()
 	}
-	next := s.cloneWithoutReports()
+	next := s.cloneWithoutReportsAndTarget()
 	next.Generation++
 	tv := target
 	next.TargetVersion = &tv
@@ -449,14 +493,14 @@ func (s ClusterUpgradeState) Prepare(
 	next.UpdatedAt = now
 	next.StartedBy = startedBy
 	next.AbortReason = ""
-	next.NodeVersions = clonePeerMapNormalized(peers, &tv)
+	next.NodeVersions = normalizePeerReportsInto(nil, peerSlice, &tv)
 	return next, nil
 }
 
 // BeginRolling transitions from PhasePreparing to PhaseRolling (or refreshes
 // observed node versions while already in PhaseRolling).
 func (s ClusterUpgradeState) BeginRolling(
-	peers map[string]NodeVersionReport,
+	peers []NodeVersionReport,
 	now time.Time,
 ) (ClusterUpgradeState, error) {
 	if err := s.Valid(); err != nil {
@@ -471,7 +515,8 @@ func (s ClusterUpgradeState) BeginRolling(
 	if err := s.validateRoster(peers); err != nil {
 		return ClusterUpgradeState{}, err
 	}
-	peerSlice := sortedPeerSlice(peers)
+	var peerBuf [8]NodeVersionReport
+	peerSlice := sortPeerReportsInto(peerBuf[:0], peers)
 	if _, err := ValidateMixedVersionCluster(s.ActiveVersion, peerSlice); err != nil {
 		return ClusterUpgradeState{}, err
 	}
@@ -484,14 +529,14 @@ func (s ClusterUpgradeState) BeginRolling(
 	next.Generation++
 	next.Phase = PhaseRolling
 	next.UpdatedAt = now
-	next.NodeVersions = clonePeerMapNormalized(peers, next.TargetVersion)
+	next.NodeVersions = normalizePeerReportsInto(nil, peerSlice, next.TargetVersion)
 	return next, nil
 }
 
 // MarkVerifying transitions from PhasePreparing or PhaseRolling to
 // PhaseVerifying once every live peer is healthy and supports TargetVersion.
 func (s ClusterUpgradeState) MarkVerifying(
-	peers map[string]NodeVersionReport,
+	peers []NodeVersionReport,
 	now time.Time,
 ) (ClusterUpgradeState, error) {
 	if err := s.Valid(); err != nil {
@@ -506,7 +551,8 @@ func (s ClusterUpgradeState) MarkVerifying(
 	if err := s.validateRoster(peers); err != nil {
 		return ClusterUpgradeState{}, err
 	}
-	peerSlice := sortedPeerSlice(peers)
+	var peerBuf [8]NodeVersionReport
+	peerSlice := sortPeerReportsInto(peerBuf[:0], peers)
 	if err := validateAllNodesSupportTarget(s.ActiveVersion, *s.TargetVersion, peerSlice); err != nil {
 		return ClusterUpgradeState{}, err
 	}
@@ -519,7 +565,7 @@ func (s ClusterUpgradeState) MarkVerifying(
 	next.Generation++
 	next.Phase = PhaseVerifying
 	next.UpdatedAt = now
-	next.NodeVersions = clonePeerMapNormalized(peers, next.TargetVersion)
+	next.NodeVersions = normalizePeerReportsInto(nil, peerSlice, next.TargetVersion)
 	return next, nil
 }
 
@@ -527,7 +573,7 @@ func (s ClusterUpgradeState) MarkVerifying(
 // then atomically advances ActiveVersion and MinCompatibleVersion to
 // TargetVersion, fencing older binaries from rejoining.
 func (s ClusterUpgradeState) Finalize(
-	peers map[string]NodeVersionReport,
+	peers []NodeVersionReport,
 	now time.Time,
 ) (ClusterUpgradeState, error) {
 	if err := s.Valid(); err != nil {
@@ -543,11 +589,18 @@ func (s ClusterUpgradeState) Finalize(
 	if err := s.validateRoster(peers); err != nil {
 		return ClusterUpgradeState{}, err
 	}
-	peerSlice := sortedPeerSlice(peers)
+	var peerBuf [8]NodeVersionReport
+	peerSlice := sortPeerReportsInto(peerBuf[:0], peers)
 	if err := validateAllNodesSupportTarget(s.ActiveVersion, target, peerSlice); err != nil {
 		return ClusterUpgradeState{}, err
 	}
-	nodeVersions := make([]NodeVersion, 0, len(peerSlice))
+	var nvBuf [8]NodeVersion
+	var nodeVersions []NodeVersion
+	if len(peerSlice) <= len(nvBuf) {
+		nodeVersions = nvBuf[:0]
+	} else {
+		nodeVersions = make([]NodeVersion, 0, len(peerSlice))
+	}
 	for _, peer := range peerSlice {
 		nodeVersions = append(nodeVersions, peer.NodeVersion())
 	}
@@ -559,15 +612,14 @@ func (s ClusterUpgradeState) Finalize(
 	} else {
 		now = now.UTC()
 	}
-	next := s.cloneWithoutReports()
+	next := s.cloneWithoutReportsAndTarget()
 	next.Generation++
 	next.ActiveVersion = target
 	next.MinCompatibleVersion = target
-	next.TargetVersion = nil
 	next.Phase = PhaseFinalized
 	next.UpdatedAt = now
 	next.AbortReason = ""
-	next.NodeVersions = clonePeerMapNormalized(peers, &target)
+	next.NodeVersions = normalizePeerReportsInto(nil, peerSlice, &target)
 	return next, nil
 }
 

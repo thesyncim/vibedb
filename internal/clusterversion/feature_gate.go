@@ -2,10 +2,12 @@ package clusterversion
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 const featureGateLinearLimit = 16
@@ -17,7 +19,7 @@ type featureGateEntry struct {
 
 type featureGateSnapshot struct {
 	entries []featureGateEntry
-	byName  map[string]uint32 // populated when len(entries) > featureGateLinearLimit
+	byName  *bytemap.Table[uint32] // populated when len(entries) > featureGateLinearLimit
 }
 
 func (s *featureGateSnapshot) lookup(name string) (uint32, bool) {
@@ -25,8 +27,7 @@ func (s *featureGateSnapshot) lookup(name string) (uint32, bool) {
 		return 0, false
 	}
 	if s.byName != nil {
-		p, ok := s.byName[name]
-		return p, ok
+		return s.byName.GetString(name)
 	}
 	for i := range s.entries {
 		if s.entries[i].name == name {
@@ -39,11 +40,11 @@ func (s *featureGateSnapshot) lookup(name string) (uint32, bool) {
 func newFeatureGateSnapshot(entries []featureGateEntry) *featureGateSnapshot {
 	snap := &featureGateSnapshot{entries: entries}
 	if len(entries) > featureGateLinearLimit {
-		m := make(map[string]uint32, len(entries))
+		tbl := bytemap.NewTable[uint32](len(entries))
 		for _, e := range entries {
-			m[e.name] = e.minPack
+			tbl.PutString(e.name, e.minPack)
 		}
-		snap.byName = m
+		snap.byName = tbl
 	}
 	return snap
 }
@@ -216,6 +217,6 @@ func (g *FeatureGate) EnabledFeatures() []string {
 			out = append(out, e.name)
 		}
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }

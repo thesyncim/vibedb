@@ -42,10 +42,10 @@ func TestClusterUpgradeStateMachineAndTransitions(t *testing.T) {
 		t.Fatalf("round-tripped state invalid: %+v err=%v", decoded, err)
 	}
 
-	peersV10 := map[string]NodeVersionReport{
-		"n1": makeNodeReport("n1", V1_0, V1_0, V1_0, NodeStateReady),
-		"n2": makeNodeReport("n2", V1_0, V1_0, V1_0, NodeStateReady),
-		"n3": makeNodeReport("n3", V1_0, V1_0, V1_0, NodeStateReady),
+	peersV10 := []NodeVersionReport{
+		makeNodeReport("n1", V1_0, V1_0, V1_0, NodeStateReady),
+		makeNodeReport("n2", V1_0, V1_0, V1_0, NodeStateReady),
+		makeNodeReport("n3", V1_0, V1_0, V1_0, NodeStateReady),
 	}
 
 	// Reject version skip (1.0 -> 1.2) and major skip (1.0 -> 2.1).
@@ -93,16 +93,16 @@ func TestClusterUpgradeStateMachineAndTransitions(t *testing.T) {
 	}
 
 	// Begin rolling with mixed nodes (n2 upgraded to 1.1, n1 & n3 still 1.0).
-	peersMixed := map[string]NodeVersionReport{
-		"n1": makeNodeReport("n1", V1_0, V1_0, V1_0, NodeStateReady),
-		"n2": makeNodeReport("n2", V1_0, V1_1, V1_1, NodeStateReady),
-		"n3": makeNodeReport("n3", V1_0, V1_0, V1_0, NodeStateReady),
+	peersMixed := []NodeVersionReport{
+		makeNodeReport("n1", V1_0, V1_0, V1_0, NodeStateReady),
+		makeNodeReport("n2", V1_0, V1_1, V1_1, NodeStateReady),
+		makeNodeReport("n3", V1_0, V1_0, V1_0, NodeStateReady),
 	}
 	rolling, err := prep.BeginRolling(peersMixed, now.Add(4*time.Second))
 	if err != nil {
 		t.Fatalf("BeginRolling: %v", err)
 	}
-	if rolling.Phase != PhaseRolling || rolling.NodeVersions["n2"].State != NodeStateUpgraded {
+	if n2, ok := rolling.FindNodeVersion("n2"); rolling.Phase != PhaseRolling || !ok || n2.State != NodeStateUpgraded {
 		t.Fatalf("unexpected rolling state: %+v", rolling)
 	}
 
@@ -115,10 +115,10 @@ func TestClusterUpgradeStateMachineAndTransitions(t *testing.T) {
 	}
 
 	// Upgrade all 3 nodes to [1.0, 1.1].
-	peersAllV11 := map[string]NodeVersionReport{
-		"n1": makeNodeReport("n1", V1_0, V1_1, V1_1, NodeStateReady),
-		"n2": makeNodeReport("n2", V1_0, V1_1, V1_1, NodeStateReady),
-		"n3": makeNodeReport("n3", V1_0, V1_1, V1_1, NodeStateReady),
+	peersAllV11 := []NodeVersionReport{
+		makeNodeReport("n1", V1_0, V1_1, V1_1, NodeStateReady),
+		makeNodeReport("n2", V1_0, V1_1, V1_1, NodeStateReady),
+		makeNodeReport("n3", V1_0, V1_1, V1_1, NodeStateReady),
 	}
 	verifying, err := rolling.MarkVerifying(peersAllV11, now.Add(6*time.Second))
 	if err != nil || verifying.Phase != PhaseVerifying {
@@ -245,10 +245,10 @@ func TestFeatureGateMonotonicAndConcurrent(t *testing.T) {
 }
 
 func TestBuildRollingUpgradePlanQuorumSafetyAndOrdering(t *testing.T) {
-	nodesRF3 := map[string]NodeVersionReport{
-		"node-1": makeNodeReport("node-1", V1_0, V1_0, V1_0, NodeStateReady),
-		"node-2": makeNodeReport("node-2", V1_0, V1_0, V1_0, NodeStateReady),
-		"node-3": makeNodeReport("node-3", V1_0, V1_0, V1_0, NodeStateReady),
+	nodesRF3 := []NodeVersionReport{
+		makeNodeReport("node-1", V1_0, V1_0, V1_0, NodeStateReady),
+		makeNodeReport("node-2", V1_0, V1_0, V1_0, NodeStateReady),
+		makeNodeReport("node-3", V1_0, V1_0, V1_0, NodeStateReady),
 	}
 
 	t.Run("RF3 non-leaders ordered before leader with explicit leader transfer", func(t *testing.T) {
@@ -294,10 +294,10 @@ func TestBuildRollingUpgradePlanQuorumSafetyAndOrdering(t *testing.T) {
 	})
 
 	t.Run("RF3 degraded quorum aborts plan", func(t *testing.T) {
-		degraded := map[string]NodeVersionReport{
-			"node-1": makeNodeReport("node-1", V1_0, V1_0, V1_0, NodeStateReady),
-			"node-2": makeNodeReport("node-2", V1_0, V1_0, V1_0, NodeStateReady),
-			"node-3": makeNodeReport("node-3", V1_0, V1_0, V1_0, NodeStateUnreachable),
+		degraded := []NodeVersionReport{
+			makeNodeReport("node-1", V1_0, V1_0, V1_0, NodeStateReady),
+			makeNodeReport("node-2", V1_0, V1_0, V1_0, NodeStateReady),
+			makeNodeReport("node-3", V1_0, V1_0, V1_0, NodeStateUnreachable),
 		}
 		if _, err := BuildRollingUpgradePlan(RollingPlanInput{
 			ActiveVersion: V1_0,
@@ -309,8 +309,8 @@ func TestBuildRollingUpgradePlanQuorumSafetyAndOrdering(t *testing.T) {
 	})
 
 	t.Run("RF1 cannot drain without losing quorum", func(t *testing.T) {
-		rf1 := map[string]NodeVersionReport{
-			"node-1": makeNodeReport("node-1", V1_0, V1_0, V1_0, NodeStateReady),
+		rf1 := []NodeVersionReport{
+			makeNodeReport("node-1", V1_0, V1_0, V1_0, NodeStateReady),
 		}
 		if _, err := BuildRollingUpgradePlan(RollingPlanInput{
 			ActiveVersion: V1_0,
@@ -322,10 +322,10 @@ func TestBuildRollingUpgradePlanQuorumSafetyAndOrdering(t *testing.T) {
 	})
 
 	t.Run("RF3 partial upgrade skips already upgraded node", func(t *testing.T) {
-		partial := map[string]NodeVersionReport{
-			"node-1": makeNodeReport("node-1", V1_0, V1_0, V1_0, NodeStateReady),
-			"node-2": makeNodeReport("node-2", V1_0, V1_1, V1_1, NodeStateUpgraded),
-			"node-3": makeNodeReport("node-3", V1_0, V1_0, V1_0, NodeStateReady),
+		partial := []NodeVersionReport{
+			makeNodeReport("node-1", V1_0, V1_0, V1_0, NodeStateReady),
+			makeNodeReport("node-2", V1_0, V1_1, V1_1, NodeStateUpgraded),
+			makeNodeReport("node-3", V1_0, V1_0, V1_0, NodeStateReady),
 		}
 		plan, err := BuildRollingUpgradePlan(RollingPlanInput{
 			ActiveVersion: V1_0,
@@ -347,12 +347,12 @@ func TestBuildRollingUpgradePlanQuorumSafetyAndOrdering(t *testing.T) {
 	})
 
 	t.Run("RF5 healthy preserves 4 >= 3 quorum margin", func(t *testing.T) {
-		nodesRF5 := map[string]NodeVersionReport{
-			"n1": makeNodeReport("n1", V1_0, V1_0, V1_0, NodeStateReady),
-			"n2": makeNodeReport("n2", V1_0, V1_0, V1_0, NodeStateReady),
-			"n3": makeNodeReport("n3", V1_0, V1_0, V1_0, NodeStateReady),
-			"n4": makeNodeReport("n4", V1_0, V1_0, V1_0, NodeStateReady),
-			"n5": makeNodeReport("n5", V1_0, V1_0, V1_0, NodeStateReady),
+		nodesRF5 := []NodeVersionReport{
+			makeNodeReport("n1", V1_0, V1_0, V1_0, NodeStateReady),
+			makeNodeReport("n2", V1_0, V1_0, V1_0, NodeStateReady),
+			makeNodeReport("n3", V1_0, V1_0, V1_0, NodeStateReady),
+			makeNodeReport("n4", V1_0, V1_0, V1_0, NodeStateReady),
+			makeNodeReport("n5", V1_0, V1_0, V1_0, NodeStateReady),
 		}
 		plan, err := BuildRollingUpgradePlan(RollingPlanInput{
 			ActiveVersion: V1_0,
@@ -399,7 +399,7 @@ func FuzzUpgradeStateAndWindowValidation(f *testing.F) {
 			BinaryVersion: pMax,
 			State:         NodeStateReady,
 		}
-		peers := map[string]NodeVersionReport{"n1": peer}
+		peers := []NodeVersionReport{peer}
 
 		// Invariant 1: Prepare must never allow downgrades or version skips.
 		next, perr := st.Prepare(target, "fuzz", peers, time.Unix(2, 0))
@@ -429,11 +429,11 @@ func FuzzUpgradeStateAndWindowValidation(f *testing.F) {
 
 func BenchmarkUpgradeChecks(b *testing.B) {
 	now := time.Unix(100, 0)
-	peers := map[string]NodeVersionReport{}
+	var peers []NodeVersionReport
 	for _, id := range []string{"a", "b", "c"} {
 		r := makeNodeReport(id, V1_0, V1_1, V1_1, NodeStateReady)
 		r.Capabilities = []string{"base_rf3", "rolling_upgrade_v1"}
-		peers[id] = r
+		peers = append(peers, r)
 	}
 	s, err := InitialUpgradeState(V1_0, now)
 	if err != nil {
@@ -443,11 +443,10 @@ func BenchmarkUpgradeChecks(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	reports := sortedPeerSlice(peers)
 	b.Run("window", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, err := ValidateMixedVersionCluster(V1_0, reports); err != nil {
+			if _, err := ValidateMixedVersionCluster(V1_0, peers); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -464,9 +463,10 @@ func BenchmarkUpgradeChecks(b *testing.B) {
 
 func TestUpgradeRosterSurvivesRestart(t *testing.T) {
 	now := time.Unix(100, 0)
-	peers := map[string]NodeVersionReport{}
-	for _, id := range []string{"a", "b", "c"} {
-		peers[id] = makeNodeReport(id, V1_0, V1_1, V1_1, NodeStateReady)
+	peers := []NodeVersionReport{
+		makeNodeReport("a", V1_0, V1_1, V1_1, NodeStateReady),
+		makeNodeReport("b", V1_0, V1_1, V1_1, NodeStateReady),
+		makeNodeReport("c", V1_0, V1_1, V1_1, NodeStateReady),
 	}
 	s, err := InitialUpgradeState(V1_0, now)
 	if err != nil {
@@ -483,22 +483,20 @@ func TestUpgradeRosterSurvivesRestart(t *testing.T) {
 	if err = json.Unmarshal(raw, &s); err != nil {
 		t.Fatal(err)
 	}
-	assertBlocked := func(want error) {
+	assertBlocked := func(list []NodeVersionReport, want error) {
 		t.Helper()
-		for _, transition := range []func(map[string]NodeVersionReport, time.Time) (ClusterUpgradeState, error){s.BeginRolling, s.MarkVerifying, s.Finalize} {
-			if _, err := transition(peers, now); !errors.Is(err, want) {
+		for _, transition := range []func([]NodeVersionReport, time.Time) (ClusterUpgradeState, error){s.BeginRolling, s.MarkVerifying, s.Finalize} {
+			if _, err := transition(list, now); !errors.Is(err, want) {
 				t.Fatalf("transition got %v, want %v", err, want)
 			}
 		}
 	}
-	c := peers["c"]
-	delete(peers, "c")
-	assertBlocked(ErrUpgradeConflict)
-	peers["d"] = makeNodeReport("d", V1_0, V1_1, V1_1, NodeStateReady)
-	assertBlocked(ErrUpgradeConflict)
-	peers["c"] = peers["d"]
-	delete(peers, "d")
-	assertBlocked(ErrInvalidVersion)
+	c := peers[2]
+	assertBlocked(peers[:2], ErrUpgradeConflict)
+	replaced := []NodeVersionReport{peers[0], peers[1], makeNodeReport("d", V1_0, V1_1, V1_1, NodeStateReady)}
+	assertBlocked(replaced, ErrUpgradeConflict)
+	dup := []NodeVersionReport{peers[0], peers[1], peers[1]}
+	assertBlocked(dup, ErrInvalidVersion)
 	for _, change := range []func(*NodeVersionReport){
 		func(r *NodeVersionReport) { r.DiskGrammarDigest = "different" },
 		func(r *NodeVersionReport) { r.WireGrammarDigest = "different" },
@@ -506,17 +504,17 @@ func TestUpgradeRosterSurvivesRestart(t *testing.T) {
 	} {
 		bad := c
 		change(&bad)
-		peers["c"] = bad
-		if _, err := s.MarkVerifying(peers, now); err == nil {
+		badPeers := []NodeVersionReport{peers[0], peers[1], bad}
+		if _, err := s.MarkVerifying(badPeers, now); err == nil {
 			t.Fatal("verified incompatible node")
 		}
-		if _, err := s.Finalize(peers, now); err == nil {
+		if _, err := s.Finalize(badPeers, now); err == nil {
 			t.Fatal("finalized incompatible node")
 		}
 	}
 	c.Endpoint = "new-address"
-	peers["c"] = c
-	if _, err := s.Finalize(peers, now); err != nil {
+	updated := []NodeVersionReport{peers[0], peers[1], c}
+	if _, err := s.Finalize(updated, now); err != nil {
 		t.Fatal(err)
 	}
 }

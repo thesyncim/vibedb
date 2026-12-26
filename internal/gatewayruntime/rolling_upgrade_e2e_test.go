@@ -1046,14 +1046,17 @@ func TestRollingUpgradeLiveRF3RaftTrafficAndZeroLostWrites(t *testing.T) {
 					}
 
 					// Verify ALL 3 nodes keep ActiveVersion=1.0 and N+1 features OFF.
-					observedNodes := make(map[string]clusterversion.NodeVersionReport, len(nodeIDs))
-					gateVersions := make(map[string]clusterversion.Version, len(nodeIDs))
+					observedNodes := make([]clusterversion.NodeVersionReport, 0, len(nodeIDs))
+					gateVersions := make([]clusterversion.NodeGateVersion, 0, len(nodeIDs))
 					for _, id := range nodeIDs {
 						if _, serr := nodes[id].coordinator().Sync(ctx); serr != nil {
 							t.Fatalf("Sync %s: %v", id, serr)
 						}
-						observedNodes[id] = nodes[id].coordinator().LocalReport()
-						gateVersions[id] = nodes[id].coordinator().FeatureGate().ActiveVersion()
+						observedNodes = append(observedNodes, nodes[id].coordinator().LocalReport())
+						gateVersions = append(gateVersions, clusterversion.NodeGateVersion{
+							NodeID:  id,
+							Version: nodes[id].coordinator().FeatureGate().ActiveVersion(),
+						})
 					}
 					if err := clusterversion.VerifyMixedVersionInvariants(curState, observedNodes, raftCluster.Topology(), gateVersions, nPlusOneFeatures); err != nil {
 						t.Fatalf("mixed-version invariants violated after %s: %v", targetNodeID, err)
@@ -1327,7 +1330,8 @@ func TestRollingUpgradeMidRollCrashRecoveryAndAbort(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Advance mid-roll: %v", err)
 			}
-			if midState.Phase != clusterversion.PhaseRolling || midState.ActiveVersion != clusterversion.V1_0 || midState.NodeVersions["node-2"].State != clusterversion.NodeStateUpgraded {
+			n2Mid, n2OK := midState.FindNodeVersion("node-2")
+			if midState.Phase != clusterversion.PhaseRolling || midState.ActiveVersion != clusterversion.V1_0 || !n2OK || n2Mid.State != clusterversion.NodeStateUpgraded {
 				t.Fatalf("unexpected mid-roll state: %+v", midState)
 			}
 
@@ -1340,12 +1344,13 @@ func TestRollingUpgradeMidRollCrashRecoveryAndAbort(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Status after coordinator crash-restart: %v", err)
 			}
+			n2Rec, n2RecOK := recovered.State.FindNodeVersion("node-2")
 			if recovered.State.Generation != midState.Generation ||
 				recovered.State.Phase != clusterversion.PhaseRolling ||
 				recovered.State.ActiveVersion != clusterversion.V1_0 ||
 				recovered.State.TargetVersion == nil ||
 				*recovered.State.TargetVersion != clusterversion.V1_1 ||
-				recovered.State.NodeVersions["node-2"].State != clusterversion.NodeStateUpgraded {
+				!n2RecOK || n2Rec.State != clusterversion.NodeStateUpgraded {
 				t.Fatalf("recovered CAS state mismatch: got %+v, want gen=%d rolling target=1.1", recovered.State, midState.Generation)
 			}
 

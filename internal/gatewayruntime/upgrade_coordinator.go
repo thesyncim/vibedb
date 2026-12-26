@@ -10,12 +10,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/buildgate"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
 	"github.com/thesyncim/vibedb/internal/controllerlease"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -481,12 +482,12 @@ type UpgradePlanRequest struct {
 
 // UpgradePlanResponse is returned by POST /admin/v1/upgrade/plan.
 type UpgradePlanResponse struct {
-	State         clusterversion.ClusterUpgradeState          `json:"state"`
-	Plan          clusterversion.RollingUpgradePlan           `json:"plan"`
-	Peers         map[string]clusterversion.NodeVersionReport `json:"peers"`
-	Compatible    bool                                        `json:"compatible"`
-	NegotiatedMin string                                      `json:"negotiated_min,omitempty"`
-	NegotiatedMax string                                      `json:"negotiated_max,omitempty"`
+	State         clusterversion.ClusterUpgradeState `json:"state"`
+	Plan          clusterversion.RollingUpgradePlan  `json:"plan"`
+	Peers         []clusterversion.NodeVersionReport `json:"peers"`
+	Compatible    bool                               `json:"compatible"`
+	NegotiatedMin string                             `json:"negotiated_min,omitempty"`
+	NegotiatedMax string                             `json:"negotiated_max,omitempty"`
 }
 
 // UpgradePrepareRequest is the payload for POST /admin/v1/upgrade/prepare.
@@ -731,18 +732,23 @@ func (c *UpgradeCoordinator) Status(ctx context.Context) (UpgradeStatusResponse,
 		return UpgradeStatusResponse{}, err
 	}
 	local := c.LocalReport()
-	// Merge local report into a non-mutated copy of peer reports for compatibility summary.
-	allPeers := make(map[string]clusterversion.NodeVersionReport, len(state.NodeVersions)+1)
-	for id, rep := range state.NodeVersions {
-		allPeers[id] = rep.Clone()
-	}
-	allPeers[local.NodeID] = local
-
-	peerSlice := make([]clusterversion.NodeVersionReport, 0, len(allPeers))
-	for _, rep := range allPeers {
+	// Merge local report into a non-mutated sorted slice copy of peer reports.
+	peerSlice := make([]clusterversion.NodeVersionReport, 0, len(state.NodeVersions)+1)
+	replacedLocal := false
+	for i := range state.NodeVersions {
+		rep := state.NodeVersions[i].Clone()
+		if rep.NodeID == local.NodeID {
+			rep = local
+			replacedLocal = true
+		}
 		peerSlice = append(peerSlice, rep)
 	}
-	sort.Slice(peerSlice, func(i, j int) bool { return peerSlice[i].NodeID < peerSlice[j].NodeID })
+	if !replacedLocal {
+		peerSlice = append(peerSlice, local)
+	}
+	slices.SortFunc(peerSlice, func(a, b clusterversion.NodeVersionReport) int {
+		return strings.Compare(a.NodeID, b.NodeID)
+	})
 
 	resp := UpgradeStatusResponse{
 		LocalNode:       local,
@@ -768,7 +774,7 @@ func (c *UpgradeCoordinator) Status(ctx context.Context) (UpgradeStatusResponse,
 		if plan, perr := clusterversion.BuildRollingUpgradePlan(clusterversion.RollingPlanInput{
 			ActiveVersion: state.ActiveVersion,
 			TargetVersion: *state.TargetVersion,
-			Nodes:         allPeers,
+			Nodes:         peerSlice,
 			Groups:        groups,
 		}); perr == nil {
 			resp.PendingSteps = plan.Steps
@@ -797,8 +803,7 @@ func (c *UpgradeCoordinator) Plan(ctx context.Context, req UpgradePlanRequest) (
 			return UpgradePlanResponse{}, fmt.Errorf("read upgrade topology: %w", err)
 		}
 	}
-	peerSlice := peerMapToSortedSlice(peers)
-	win, err := clusterversion.ValidateMixedVersionCluster(state.ActiveVersion, peerSlice)
+	win, err := clusterversion.ValidateMixedVersionCluster(state.ActiveVersion, peers)
 	if err != nil {
 		return UpgradePlanResponse{}, err
 	}
@@ -1014,51 +1019,61 @@ func (c *UpgradeCoordinator) probeClusterPeers(
 	ctx context.Context,
 	overrideEndpoints []string,
 	state clusterversion.ClusterUpgradeState,
-) map[string]clusterversion.NodeVersionReport {
+) []clusterversion.NodeVersionReport {
 	endpoints := overrideEndpoints
 	if len(endpoints) == 0 {
 		endpoints = c.peerEndpoints
 	}
 
-	// Index known endpoint -> nodeID from persisted state so unreachable peers
-	// keep their canonical node ID when possible.
-	knownByEndpoint := make(map[string]string, len(state.NodeVersions))
-	for id, rep := range state.NodeVersions {
-		if ep := normalizeEndpointKey(rep.Endpoint); ep != "" {
-			knownByEndpoint[ep] = id
+	// Index known endpoint -> nodeID index from persisted state so unreachable
+	// peers keep their canonical node ID when possible.
+	var knownByEndpoint bytemap.Table[uint32]
+	knownByEndpoint.Reserve(len(state.NodeVersions))
+	for i := range state.NodeVersions {
+		if ep := normalizeEndpointKey(state.NodeVersions[i].Endpoint); ep != "" {
+			knownByEndpoint.PutString(ep, uint32(i))
 		}
 	}
 
-	result := make(map[string]clusterversion.NodeVersionReport, len(endpoints)+1)
 	local := c.LocalReport()
-	result[local.NodeID] = local
+	result := make([]clusterversion.NodeVersionReport, 0, len(endpoints)+1)
+	var resultIdx bytemap.Table[uint32]
+	resultIdx.Reserve(len(endpoints) + 1)
+	resultIdx.PutString(local.NodeID, 0)
+	result = append(result, local)
 	localEP := normalizeEndpointKey(c.endpoint)
 
-	seenEP := make(map[string]struct{}, len(endpoints))
+	var seenEP bytemap.Set
+	seenEP.Reserve(len(endpoints))
 	for _, rawEP := range endpoints {
 		rawEP = strings.TrimSpace(rawEP)
 		if rawEP == "" {
 			continue
 		}
 		normEP := normalizeEndpointKey(rawEP)
-		if _, dup := seenEP[normEP]; dup {
+		if !seenEP.AddString(normEP) {
 			continue
 		}
-		seenEP[normEP] = struct{}{}
 		if localEP != "" && normEP == localEP {
 			continue
 		}
 		rep, err := c.prober.ProbePeer(ctx, rawEP)
 		if err != nil {
-			id := knownByEndpoint[normEP]
-			if id == "" {
-				id = rawEP
+			id := rawEP
+			if ki, ok := knownByEndpoint.GetString(normEP); ok {
+				id = state.NodeVersions[ki].NodeID
 			}
-			result[id] = clusterversion.NodeVersionReport{
+			rep = clusterversion.NodeVersionReport{
 				NodeID:     id,
 				Endpoint:   rawEP,
 				State:      clusterversion.NodeStateUnreachable,
 				LastSeenAt: c.now(),
+			}
+			if idx, ok := resultIdx.GetString(id); ok {
+				result[idx] = rep
+			} else {
+				resultIdx.PutString(id, uint32(len(result)))
+				result = append(result, rep)
 			}
 			continue
 		}
@@ -1075,11 +1090,19 @@ func (c *UpgradeCoordinator) probeClusterPeers(
 			rep.State = clusterversion.NodeStateReady
 		}
 		if rep.NodeID == local.NodeID {
-			result[local.NodeID] = local
+			result[0] = local
 			continue
 		}
-		result[rep.NodeID] = rep
+		if idx, ok := resultIdx.GetString(rep.NodeID); ok {
+			result[idx] = rep
+		} else {
+			resultIdx.PutString(rep.NodeID, uint32(len(result)))
+			result = append(result, rep)
+		}
 	}
+	slices.SortFunc(result, func(a, b clusterversion.NodeVersionReport) int {
+		return strings.Compare(a.NodeID, b.NodeID)
+	})
 	return result
 }
 
@@ -1087,15 +1110,6 @@ func normalizeEndpointKey(ep string) string {
 	ep = strings.TrimSpace(ep)
 	ep = strings.TrimRight(ep, "/")
 	return ep
-}
-
-func peerMapToSortedSlice(peers map[string]clusterversion.NodeVersionReport) []clusterversion.NodeVersionReport {
-	out := make([]clusterversion.NodeVersionReport, 0, len(peers))
-	for _, rep := range peers {
-		out = append(out, rep)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
-	return out
 }
 
 func buildNodeReport(

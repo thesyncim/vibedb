@@ -2,8 +2,31 @@ package clusterversion
 
 import (
 	"fmt"
-	"sort"
+	"slices"
+	"strings"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
+
+const (
+	rollingNodeHealthy uint8 = 1 << iota
+	rollingNodeAlreadyAtTarget
+	rollingNodeSimUpgraded
+)
+
+type rollingNodeEntry struct {
+	id       string
+	rep      NodeVersionReport
+	ledCount uint32
+	flags    uint8
+}
+
+type rollingGroupEntry struct {
+	groupID   string
+	leader    int32
+	simLeader int32
+	replicas  []uint32
+}
 
 // RaftGroupTopology describes the voting replica placement and current leader
 // of one Raft group for safe rolling-upgrade drain ordering.
@@ -16,10 +39,10 @@ type RaftGroupTopology struct {
 // RollingPlanInput specifies the current cluster version, desired target
 // version, live node reports, and optional per-group Raft leadership topology.
 type RollingPlanInput struct {
-	ActiveVersion Version                      `json:"active_version"`
-	TargetVersion Version                      `json:"target_version"`
-	Nodes         map[string]NodeVersionReport `json:"nodes"`
-	Groups        []RaftGroupTopology          `json:"groups,omitempty"`
+	ActiveVersion Version             `json:"active_version"`
+	TargetVersion Version             `json:"target_version"`
+	Nodes         []NodeVersionReport `json:"nodes"`
+	Groups        []RaftGroupTopology `json:"groups,omitempty"`
 }
 
 // UpgradeStepAction identifies one ordered step in a RollingUpgradePlan.
@@ -87,31 +110,54 @@ func BuildRollingUpgradePlan(in RollingPlanInput) (RollingUpgradePlan, error) {
 		return RollingUpgradePlan{}, fmt.Errorf("%w: empty node set", ErrQuorumDegraded)
 	}
 
-	// Normalize nodes and check version-window compatibility for every reachable node.
-	nodeIDs := make([]string, 0, len(in.Nodes))
-	nodes := make(map[string]NodeVersionReport, len(in.Nodes))
-	for id, rep := range in.Nodes {
-		cp := rep.Clone()
-		if cp.NodeID == "" {
-			cp.NodeID = id
+	// Normalize nodes into a single sorted contiguous slice indexed by one
+	// lazy bytemap.Table[uint32] (zero internal Go maps).
+	nNodes := len(in.Nodes)
+	nodeEntries := make([]rollingNodeEntry, 0, nNodes)
+	for i := range in.Nodes {
+		cp := in.Nodes[i].Clone()
+		if !cp.Valid() {
+			return RollingUpgradePlan{}, fmt.Errorf("%w: invalid node report for %q", ErrInvalidVersion, cp.NodeID)
 		}
-		if cp.NodeID != id || !cp.Valid() {
-			return RollingUpgradePlan{}, fmt.Errorf("%w: invalid node report for %q", ErrInvalidVersion, id)
+		var flags uint8
+		if cp.State.Healthy() {
+			flags |= rollingNodeHealthy
 		}
-		nodes[id] = cp
-		nodeIDs = append(nodeIDs, id)
+		nodeEntries = append(nodeEntries, rollingNodeEntry{
+			id:    cp.NodeID,
+			rep:   cp,
+			flags: flags,
+		})
 	}
-	sort.Strings(nodeIDs)
+	slices.SortFunc(nodeEntries, func(a, b rollingNodeEntry) int {
+		return strings.Compare(a.id, b.id)
+	})
+	for i := 1; i < len(nodeEntries); i++ {
+		if nodeEntries[i].id == nodeEntries[i-1].id {
+			return RollingUpgradePlan{}, fmt.Errorf("%w: duplicate node report for %q", ErrInvalidVersion, nodeEntries[i].id)
+		}
+	}
+	var nodeIdx bytemap.Table[uint32]
+	nodeIdx.Reserve(nNodes)
+	for i := range nodeEntries {
+		nodeIdx.PutString(nodeEntries[i].id, uint32(i))
+	}
 
+	var reachBuf [8]NodeVersionReport
 	var reachable []NodeVersionReport
+	if nNodes <= len(reachBuf) {
+		reachable = reachBuf[:0]
+	} else {
+		reachable = make([]NodeVersionReport, 0, nNodes)
+	}
 	var unhealthyIDs []string
-	for _, id := range nodeIDs {
-		rep := nodes[id]
+	for i := range nodeEntries {
+		rep := nodeEntries[i].rep
 		if rep.State == NodeStateIncompatible {
-			return RollingUpgradePlan{}, fmt.Errorf("%w: node %q is incompatible", ErrPeerOutOfWindow, id)
+			return RollingUpgradePlan{}, fmt.Errorf("%w: node %q is incompatible", ErrPeerOutOfWindow, rep.NodeID)
 		}
 		if rep.State == NodeStateUnreachable {
-			unhealthyIDs = append(unhealthyIDs, id)
+			unhealthyIDs = append(unhealthyIDs, rep.NodeID)
 			continue
 		}
 		reachable = append(reachable, rep)
@@ -123,160 +169,201 @@ func BuildRollingUpgradePlan(in RollingPlanInput) (RollingUpgradePlan, error) {
 		return RollingUpgradePlan{}, err
 	}
 
-	// Build normalized copy of Raft groups (if supplied) or synthesize a single
-	// cluster-wide quorum group covering all known nodes.
-	groups := make([]RaftGroupTopology, 0, max(1, len(in.Groups)))
+	// Build normalized copy of Raft groups backed by one flat replica slab and
+	// a generation-stamped dedup slice (zero per-group maps or slices).
+	var groups []rollingGroupEntry
 	if len(in.Groups) == 0 {
-		groups = append(groups, RaftGroupTopology{
-			GroupID:  "cluster-quorum",
-			Replicas: append([]string(nil), nodeIDs...),
-		})
+		reps := make([]uint32, nNodes)
+		for i := range nNodes {
+			reps[i] = uint32(i)
+		}
+		groups = []rollingGroupEntry{{
+			groupID:   "cluster-quorum",
+			leader:    -1,
+			simLeader: -1,
+			replicas:  reps,
+		}}
 	} else {
+		totalReplicas := 0
+		for _, g := range in.Groups {
+			totalReplicas += len(g.Replicas)
+		}
+		replicaSlab := make([]uint32, 0, totalReplicas)
+		seenGen := make([]uint32, nNodes)
+		var gen uint32
+		groups = make([]rollingGroupEntry, 0, len(in.Groups))
 		for _, g := range in.Groups {
 			if g.GroupID == "" || len(g.Replicas) == 0 {
 				return RollingUpgradePlan{}, fmt.Errorf("%w: invalid raft group topology %q", ErrInvalidVersion, g.GroupID)
 			}
-			reps := make([]string, 0, len(g.Replicas))
-			seen := make(map[string]struct{}, len(g.Replicas))
+			gen++
+			start := len(replicaSlab)
 			for _, r := range g.Replicas {
-				if _, ok := nodes[r]; !ok {
+				idx, ok := nodeIdx.GetString(r)
+				if !ok {
 					return RollingUpgradePlan{}, fmt.Errorf("%w: group %q references unknown node %q", ErrQuorumDegraded, g.GroupID, r)
 				}
-				if _, dup := seen[r]; dup {
+				if seenGen[idx] == gen {
 					continue
 				}
-				seen[r] = struct{}{}
-				reps = append(reps, r)
+				seenGen[idx] = gen
+				replicaSlab = append(replicaSlab, idx)
 			}
-			sort.Strings(reps)
-			groups = append(groups, RaftGroupTopology{
-				GroupID:    g.GroupID,
-				LeaderNode: g.LeaderNode,
-				Replicas:   reps,
+			reps := replicaSlab[start:len(replicaSlab):len(replicaSlab)]
+			slices.Sort(reps)
+			leader := int32(-1)
+			if g.LeaderNode != "" {
+				if lidx, ok := nodeIdx.GetString(g.LeaderNode); ok {
+					leader = int32(lidx)
+				}
+			}
+			groups = append(groups, rollingGroupEntry{
+				groupID:   g.GroupID,
+				leader:    leader,
+				simLeader: leader,
+				replicas:  reps,
 			})
 		}
-		sort.Slice(groups, func(i, j int) bool {
-			return groups[i].GroupID < groups[j].GroupID
+		slices.SortFunc(groups, func(a, b rollingGroupEntry) int {
+			return strings.Compare(a.groupID, b.groupID)
 		})
 	}
 
-	// Partition nodes into already-upgraded vs needing binary upgrade.
-	alreadyAtTarget := make(map[string]bool, len(nodeIDs))
+	// Partition nodes into already-upgraded vs needing binary upgrade using bitflags.
 	var alreadyList []string
-	var pendingNodes []string
-	for _, id := range nodeIDs {
-		rep := nodes[id]
+	pendingIdx := make([]uint32, 0, nNodes)
+	for i := range nodeEntries {
+		rep := nodeEntries[i].rep
 		if rep.State == NodeStateUnreachable {
 			return RollingUpgradePlan{}, fmt.Errorf(
 				"%w: node %q is unreachable; restore node health before starting rolling upgrade",
-				ErrQuorumDegraded, id,
+				ErrQuorumDegraded, rep.NodeID,
 			)
 		}
 		if rep.State == NodeStateDraining {
 			return RollingUpgradePlan{}, fmt.Errorf(
 				"%w: node %q is already draining; wait for drain to settle before planning",
-				ErrQuorumDegraded, id,
+				ErrQuorumDegraded, rep.NodeID,
 			)
 		}
 		if rep.Supports(in.TargetVersion) && rep.NodeVersion().BinaryVersion.Compare(in.TargetVersion) >= 0 {
-			alreadyAtTarget[id] = true
-			alreadyList = append(alreadyList, id)
+			nodeEntries[i].flags |= rollingNodeAlreadyAtTarget | rollingNodeSimUpgraded
+			alreadyList = append(alreadyList, rep.NodeID)
 		} else {
-			pendingNodes = append(pendingNodes, id)
+			pendingIdx = append(pendingIdx, uint32(i))
 		}
 	}
 
 	// Validate per-group quorum safety before draining any pending node.
 	// Every group must retain at least floor(RF/2)+1 healthy replicas while any
 	// pending replica is drained.
-	for _, g := range groups {
-		rf := len(g.Replicas)
+	for i := range groups {
+		g := &groups[i]
+		rf := len(g.replicas)
 		quorum := rf/2 + 1
 		healthyCount := 0
 		replicaNeedsUpgrade := false
-		for _, r := range g.Replicas {
-			if nodes[r].State.Healthy() {
+		for _, r := range g.replicas {
+			f := nodeEntries[r].flags
+			if f&rollingNodeHealthy != 0 {
 				healthyCount++
 			}
-			if !alreadyAtTarget[r] {
+			if f&rollingNodeAlreadyAtTarget == 0 {
 				replicaNeedsUpgrade = true
 			}
 		}
 		if healthyCount < quorum {
 			return RollingUpgradePlan{}, fmt.Errorf(
 				"%w: group %q has only %d/%d healthy replicas (quorum requires %d)",
-				ErrQuorumDegraded, g.GroupID, healthyCount, rf, quorum,
+				ErrQuorumDegraded, g.groupID, healthyCount, rf, quorum,
 			)
 		}
 		if replicaNeedsUpgrade && healthyCount-1 < quorum {
 			return RollingUpgradePlan{}, fmt.Errorf(
 				"%w: group %q (RF=%d, healthy=%d, quorum=%d) cannot tolerate draining a node without losing quorum",
-				ErrQuorumDegraded, g.GroupID, rf, healthyCount, quorum,
+				ErrQuorumDegraded, g.groupID, rf, healthyCount, quorum,
 			)
 		}
 	}
 
 	// Order pending nodes: non-leaders first (ascending led-group count),
-	// deterministic NodeID tie-break.
-	ledCount := make(map[string]int, len(nodeIDs))
-	for _, g := range groups {
-		if g.LeaderNode != "" {
-			ledCount[g.LeaderNode]++
+	// deterministic index tie-break (indices are ordered by NodeID).
+	for i := range groups {
+		if l := groups[i].leader; l >= 0 {
+			nodeEntries[l].ledCount++
 		}
 	}
-	sort.Slice(pendingNodes, func(i, j int) bool {
-		li, lj := ledCount[pendingNodes[i]], ledCount[pendingNodes[j]]
-		if li != lj {
-			return li < lj
+	slices.SortFunc(pendingIdx, func(a, b uint32) int {
+		la, lb := nodeEntries[a].ledCount, nodeEntries[b].ledCount
+		if la != lb {
+			if la < lb {
+				return -1
+			}
+			return 1
 		}
-		return pendingNodes[i] < pendingNodes[j]
+		if a < b {
+			return -1
+		}
+		if a > b {
+			return 1
+		}
+		return 0
 	})
 
-	// Build simulated leadership map so leader transfers prefer already-upgraded
-	// replicas and reflect prior transfers across subsequent drain steps.
-	simLeader := make(map[string]string, len(groups))
-	for _, g := range groups {
-		simLeader[g.GroupID] = g.LeaderNode
-	}
-	simUpgraded := make(map[string]bool, len(nodeIDs))
-	for id := range alreadyAtTarget {
-		simUpgraded[id] = true
+	pendingNodes := make([]string, len(pendingIdx))
+	for i, idx := range pendingIdx {
+		pendingNodes[i] = nodeEntries[idx].id
 	}
 
-	var steps []RollingUpgradeStep
-	order := 1
+	// Allocate per-step TargetVersion values from one contiguous slice.
+	nTargets := len(pendingIdx) * 2
+	if in.TargetVersion.Compare(in.ActiveVersion) > 0 {
+		nTargets++
+	}
+	targetSlab := make([]Version, nTargets)
+	for i := range targetSlab {
+		targetSlab[i] = in.TargetVersion
+	}
+	targetCursor := 0
 	targetCopy := func() *Version {
-		v := in.TargetVersion
-		return &v
+		p := &targetSlab[targetCursor]
+		targetCursor++
+		return p
 	}
 
-	for _, nodeID := range pendingNodes {
+	steps := make([]RollingUpgradeStep, 0, len(pendingIdx)*3+1)
+	order := 1
+
+	for _, nIdx := range pendingIdx {
+		nodeID := nodeEntries[nIdx].id
 		// 1. Transfer Raft leadership off nodeID for every group it currently leads.
-		for _, g := range groups {
-			if simLeader[g.GroupID] != nodeID {
+		for i := range groups {
+			g := &groups[i]
+			if g.simLeader != int32(nIdx) {
 				continue
 			}
-			transferTarget, ok := selectLeaderTransferTarget(g.Replicas, nodeID, nodes, simUpgraded)
+			transferIdx, ok := selectLeaderTransferTargetIdx(g.replicas, nIdx, nodeEntries)
 			if !ok {
 				return RollingUpgradePlan{}, fmt.Errorf(
 					"%w: group %q has no healthy replica to take leadership from %q",
-					ErrQuorumDegraded, g.GroupID, nodeID,
+					ErrQuorumDegraded, g.groupID, nodeID,
 				)
 			}
+			transferTarget := nodeEntries[transferIdx].id
 			steps = append(steps, RollingUpgradeStep{
 				Order:              order,
 				NodeID:             nodeID,
 				Action:             StepActionTransferLeader,
-				GroupID:            g.GroupID,
+				GroupID:            g.groupID,
 				TransferTargetNode: transferTarget,
-				Reason:             fmt.Sprintf("transfer leader of group %s off %s to %s before drain", g.GroupID, nodeID, transferTarget),
+				Reason:             fmt.Sprintf("transfer leader of group %s off %s to %s before drain", g.groupID, nodeID, transferTarget),
 			})
 			order++
-			simLeader[g.GroupID] = transferTarget
+			g.simLeader = int32(transferIdx)
 		}
 
 		// Compute worst-case quorum margin across all groups containing nodeID.
-		minHealthyBefore, minHealthyDuring, maxQuorumReq := computeDrainQuorumMargin(nodeID, groups, nodes)
+		minHealthyBefore, minHealthyDuring, maxQuorumReq := computeDrainQuorumMarginIdx(nIdx, groups, nodeEntries)
 
 		// 2. Drain nodeID.
 		steps = append(steps, RollingUpgradeStep{
@@ -309,7 +396,7 @@ func BuildRollingUpgradePlan(in RollingPlanInput) (RollingUpgradePlan, error) {
 			Reason:        fmt.Sprintf("verify %s rejoined healthy supporting [%s, %s]", nodeID, in.ActiveVersion, in.TargetVersion),
 		})
 		order++
-		simUpgraded[nodeID] = true
+		nodeEntries[nIdx].flags |= rollingNodeSimUpgraded
 	}
 
 	// 5. Finalize cluster ActiveVersion -> TargetVersion once all nodes are upgraded.
@@ -336,19 +423,18 @@ func BuildRollingUpgradePlan(in RollingPlanInput) (RollingUpgradePlan, error) {
 	return plan, nil
 }
 
-func selectLeaderTransferTarget(
-	replicas []string,
-	currentLeader string,
-	nodes map[string]NodeVersionReport,
-	upgraded map[string]bool,
-) (string, bool) {
+func selectLeaderTransferTargetIdx(
+	replicas []uint32,
+	currentLeader uint32,
+	nodes []rollingNodeEntry,
+) (uint32, bool) {
 	// Prefer an already-upgraded healthy replica so leadership converges onto
 	// new binaries as the rolling upgrade progresses.
 	for _, r := range replicas {
 		if r == currentLeader {
 			continue
 		}
-		if nodes[r].State.Healthy() && upgraded[r] {
+		if nodes[r].flags&(rollingNodeHealthy|rollingNodeSimUpgraded) == (rollingNodeHealthy | rollingNodeSimUpgraded) {
 			return r, true
 		}
 	}
@@ -356,34 +442,35 @@ func selectLeaderTransferTarget(
 		if r == currentLeader {
 			continue
 		}
-		if nodes[r].State.Healthy() {
+		if nodes[r].flags&rollingNodeHealthy != 0 {
 			return r, true
 		}
 	}
-	return "", false
+	return 0, false
 }
 
-func computeDrainQuorumMargin(
-	nodeID string,
-	groups []RaftGroupTopology,
-	nodes map[string]NodeVersionReport,
+func computeDrainQuorumMarginIdx(
+	nodeIdx uint32,
+	groups []rollingGroupEntry,
+	nodes []rollingNodeEntry,
 ) (healthyBefore, healthyDuring, quorumReq int) {
 	first := true
-	for _, g := range groups {
+	for i := range groups {
+		g := &groups[i]
 		member := false
 		healthy := 0
-		for _, r := range g.Replicas {
-			if r == nodeID {
+		for _, r := range g.replicas {
+			if r == nodeIdx {
 				member = true
 			}
-			if nodes[r].State.Healthy() {
+			if nodes[r].flags&rollingNodeHealthy != 0 {
 				healthy++
 			}
 		}
 		if !member {
 			continue
 		}
-		req := len(g.Replicas)/2 + 1
+		req := len(g.replicas)/2 + 1
 		during := healthy - 1
 		if first || (during-req) < (healthyDuring-quorumReq) {
 			first = false
