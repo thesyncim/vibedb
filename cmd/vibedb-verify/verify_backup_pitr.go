@@ -71,16 +71,7 @@ func runVerifyBackup(args []string) int {
 	}
 
 	if *asJSON {
-		raw, err := vibejson.Marshal(&report)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error encode json: %v\n", err)
-			return 1
-		}
-		_, _ = os.Stdout.Write(append(raw, '\n'))
-		if report.OK {
-			return 0
-		}
-		return 1
+		return writeVerifyReportJSON(&report, report.OK)
 	}
 
 	for _, b := range report.Backups {
@@ -109,12 +100,7 @@ func runVerifyBackup(args []string) int {
 		report.LogicalBytes, report.OnDiskBytes, report.ParentChainsClosed, report.RangeCoverageOK,
 		len(report.OrphanFiles), len(report.UnreferencedChunks), len(report.Findings),
 	)
-	if report.OK {
-		fmt.Println("result ok")
-		return 0
-	}
-	fmt.Printf("result fail findings=%d\n", len(report.Findings))
-	return 1
+	return printVerifyResult(report.OK, len(report.Findings))
 }
 
 func runVerifyPITR(args []string) int {
@@ -140,21 +126,6 @@ func runVerifyPITR(args []string) int {
 	}
 	target := strings.TrimSpace(fs.Arg(0))
 
-	// For local filesystem targets, verify the directory exists before opening
-	// FileStore so vibedb-verify remains strictly read-only and never creates a
-	// missing directory.
-	if !strings.HasPrefix(target, "s3://") && !strings.HasPrefix(target, "file://") {
-		info, err := os.Stat(target)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error open=%q: %v\n", target, err)
-			return 1
-		}
-		if !info.IsDir() {
-			fmt.Fprintf(os.Stderr, "error open=%q: PITR archive path is not a directory\n", target)
-			return 1
-		}
-	}
-
 	cfg, err := pitr.ParseArchiveURI(target)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error open=%q: %v\n", target, err)
@@ -169,9 +140,16 @@ func runVerifyPITR(args []string) int {
 	if *s3PathStyle {
 		cfg.S3UsePathStyle = true
 	}
+	// Verify local archive directories exist before opening FileStore so
+	// vibedb-verify remains strictly read-only and never creates one.
 	if cfg.ArchiveDir != "" {
-		if info, statErr := os.Stat(cfg.ArchiveDir); statErr != nil || !info.IsDir() {
+		info, statErr := os.Stat(cfg.ArchiveDir)
+		if statErr != nil {
 			fmt.Fprintf(os.Stderr, "error open=%q: %v\n", target, statErr)
+			return 1
+		}
+		if !info.IsDir() {
+			fmt.Fprintf(os.Stderr, "error open=%q: PITR archive path is not a directory\n", target)
 			return 1
 		}
 	}
@@ -194,16 +172,7 @@ func runVerifyPITR(args []string) int {
 	}
 
 	if *asJSON {
-		raw, err := vibejson.Marshal(&report)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error encode json: %v\n", err)
-			return 1
-		}
-		_, _ = os.Stdout.Write(append(raw, '\n'))
-		if report.OK {
-			return 0
-		}
-		return 1
+		return writeVerifyReportJSON(&report, report.OK)
 	}
 
 	for _, b := range report.Backups {
@@ -232,11 +201,28 @@ func runVerifyPITR(args []string) int {
 		report.EarliestLSN, report.LatestLSN, report.ChainVerified, report.Continuous,
 		report.ParentChainsClosed, len(report.OrphanBlobs), len(report.OrphanTempFiles), len(report.Findings),
 	)
-	if report.OK {
+	return printVerifyResult(report.OK, len(report.Findings))
+}
+
+func writeVerifyReportJSON[T any](report *T, ok bool) int {
+	raw, err := vibejson.Marshal(report)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error encode json: %v\n", err)
+		return 1
+	}
+	_, _ = os.Stdout.Write(append(raw, '\n'))
+	if ok {
+		return 0
+	}
+	return 1
+}
+
+func printVerifyResult(ok bool, findings int) int {
+	if ok {
 		fmt.Println("result ok")
 		return 0
 	}
-	fmt.Printf("result fail findings=%d\n", len(report.Findings))
+	fmt.Printf("result fail findings=%d\n", findings)
 	return 1
 }
 

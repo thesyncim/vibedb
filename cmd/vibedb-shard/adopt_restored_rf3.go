@@ -60,11 +60,7 @@ func adoptRestoredRF3Member(input prepareRF3Manifest) error {
 			return errPrepareRF3
 		}
 	}
-	paths := map[string]string{
-		"wal": filepath.Join(input.Root, "member.wal"), "sql": filepath.Join(input.Root, "member.vdb"),
-		"identity": filepath.Join(input.Root, "sql-identity.vibejson"),
-		"apply":    filepath.Join(input.Root, "apply-identity.vibejson"), "key": filepath.Join(input.Root, "wal-key"),
-	}
+	paths := preparedRF3MemberPaths(input.Root)
 	manifest := buildPreparedRF3Manifest(input, nodes, paths)
 	manifestRaw, err := vibejson.Marshal(&manifest)
 	if err != nil {

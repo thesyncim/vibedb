@@ -75,7 +75,7 @@ func runClusterVersionTo(args []string, stdout, stderr io.Writer) int {
 		Current:      local.BinaryVersion.String(),
 		MinSupported: local.MinSupported.String(),
 		MaxSupported: local.MaxSupported.String(),
-		Features:     enabledFeatureNames(local.BinaryVersion),
+		Features:     clusterversion.EnabledFeatureNames(local.BinaryVersion),
 	}
 
 	exitCode := 0
@@ -183,12 +183,15 @@ func probeLiveEndpointsVersion(
 	caCert, clientCert, clientKey string,
 	report *clusterVersionReport,
 ) int {
-	tlsCfg, err := loadUpgradeClientTLS(caCert, clientCert, clientKey)
-	if err != nil {
+	fail := func(msg string) int {
 		compat := false
 		report.Compatible = &compat
-		report.Error = err.Error()
+		report.Error = msg
 		return 1
+	}
+	tlsCfg, err := loadUpgradeClientTLS(caCert, clientCert, clientKey)
+	if err != nil {
+		return fail(err.Error())
 	}
 	client := gatewayruntime.NewUpgradeAdminClient(tlsCfg, timeout)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -251,20 +254,14 @@ func probeLiveEndpointsVersion(
 	report.Peers = peers
 
 	if len(probeErrs) > 0 {
-		compat := false
-		report.Compatible = &compat
-		report.Error = strings.Join(probeErrs, "; ")
-		return 1
+		return fail(strings.Join(probeErrs, "; "))
 	}
 
 	activeToValidate := observedActive
 	if strings.TrimSpace(activeFlag) != "" {
 		parsed, perr := clusterversion.ParseVersion(strings.TrimSpace(activeFlag))
 		if perr != nil {
-			compat := false
-			report.Compatible = &compat
-			report.Error = perr.Error()
-			return 1
+			return fail(perr.Error())
 		}
 		activeToValidate = parsed
 		report.ActiveVersion = parsed.String()
@@ -281,10 +278,7 @@ func probeLiveEndpointsVersion(
 	}
 	win, verr := clusterversion.ValidateMixedVersionCluster(activeToValidate, nodeReports)
 	if verr != nil {
-		compat := false
-		report.Compatible = &compat
-		report.Error = verr.Error()
-		return 1
+		return fail(verr.Error())
 	}
 
 	compat := true
@@ -324,8 +318,4 @@ func parsePeerVersionSpec(spec string) (clusterversion.NodeVersion, error) {
 		MaxSupported:  v,
 		BinaryVersion: v,
 	}, nil
-}
-
-func enabledFeatureNames(active clusterversion.Version) []string {
-	return clusterversion.EnabledFeatureNames(active)
 }

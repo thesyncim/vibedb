@@ -56,6 +56,10 @@ func runClusterUpgradeTo(args []string, stdout, stderr io.Writer) int {
 	defer cancel()
 	coordEndpoint := endpoints[0]
 
+	var (
+		payload any
+		printFn func()
+	)
 	switch sub {
 	case "status":
 		resp, err := client.Status(ctx, coordEndpoint)
@@ -63,12 +67,7 @@ func runClusterUpgradeTo(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "cluster upgrade status: %v\n", err)
 			return 1
 		}
-		if *asJSON {
-			return writeUpgradeCLIJSON(stdout, resp)
-		}
-		printUpgradeStatus(stdout, resp)
-		return 0
-
+		payload, printFn = resp, func() { printUpgradeStatus(stdout, resp) }
 	case "plan":
 		if strings.TrimSpace(*targetFlag) == "" {
 			return usageError(stderr, "cluster upgrade plan", "--target is required")
@@ -81,12 +80,7 @@ func runClusterUpgradeTo(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "cluster upgrade plan: %v\n", err)
 			return 1
 		}
-		if *asJSON {
-			return writeUpgradeCLIJSON(stdout, resp)
-		}
-		printUpgradePlan(stdout, resp)
-		return 0
-
+		payload, printFn = resp, func() { printUpgradePlan(stdout, resp) }
 	case "prepare":
 		if strings.TrimSpace(*targetFlag) == "" {
 			return usageError(stderr, "cluster upgrade prepare", "--target is required")
@@ -100,12 +94,7 @@ func runClusterUpgradeTo(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "cluster upgrade prepare: %v\n", err)
 			return 1
 		}
-		if *asJSON {
-			return writeUpgradeCLIJSON(stdout, state)
-		}
-		printUpgradeState(stdout, "prepare", state)
-		return 0
-
+		payload, printFn = state, func() { printUpgradeState(stdout, "prepare", state) }
 	case "advance":
 		state, err := client.Advance(ctx, coordEndpoint, gatewayruntime.UpgradeAdvanceRequest{
 			Phase:     clusterversion.UpgradePhase(strings.TrimSpace(*phaseFlag)),
@@ -115,12 +104,7 @@ func runClusterUpgradeTo(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "cluster upgrade advance: %v\n", err)
 			return 1
 		}
-		if *asJSON {
-			return writeUpgradeCLIJSON(stdout, state)
-		}
-		printUpgradeState(stdout, "advance", state)
-		return 0
-
+		payload, printFn = state, func() { printUpgradeState(stdout, "advance", state) }
 	case "finalize":
 		state, err := client.Finalize(ctx, coordEndpoint, gatewayruntime.UpgradeFinalizeRequest{
 			Endpoints: endpoints,
@@ -129,12 +113,7 @@ func runClusterUpgradeTo(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "cluster upgrade finalize: %v\n", err)
 			return 1
 		}
-		if *asJSON {
-			return writeUpgradeCLIJSON(stdout, state)
-		}
-		printUpgradeState(stdout, "finalize", state)
-		return 0
-
+		payload, printFn = state, func() { printUpgradeState(stdout, "finalize", state) }
 	case "abort":
 		state, err := client.Abort(ctx, coordEndpoint, gatewayruntime.UpgradeAbortRequest{
 			Reason: strings.TrimSpace(*reason),
@@ -143,15 +122,15 @@ func runClusterUpgradeTo(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "cluster upgrade abort: %v\n", err)
 			return 1
 		}
-		if *asJSON {
-			return writeUpgradeCLIJSON(stdout, state)
-		}
-		printUpgradeState(stdout, "abort", state)
-		return 0
-
+		payload, printFn = state, func() { printUpgradeState(stdout, "abort", state) }
 	default:
 		return usageError(stderr, "cluster upgrade", "unknown subcommand %q", sub)
 	}
+	if *asJSON {
+		return writeUpgradeCLIJSON(stdout, payload)
+	}
+	printFn()
+	return 0
 }
 
 func clusterUpgradeUsage(w io.Writer) {

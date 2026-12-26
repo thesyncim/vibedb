@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -111,7 +110,7 @@ func bootstrapPreparedRF3(
 	parent context.Context,
 	bootstrap bootstrapRF3Manifest,
 	member rf3Manifest,
-) error {
+) (resultErr error) {
 	if parent == nil || bootstrap.MaxArtifactBytes == 0 {
 		return errInvalidBootstrapRF3Manifest
 	}
@@ -143,8 +142,7 @@ func bootstrapPreparedRF3(
 	if err != nil {
 		return err
 	}
-	topologyNodes := policy.NodesWith(serviceauthz.CapabilityTopology)
-	authorizer, err := servicetls.NewNodeAuthorizer(topologyNodes)
+	authorizer, err := servicetls.NewNodeAuthorizer(policy.NodesWith(serviceauthz.CapabilityTopology))
 	if err != nil {
 		return err
 	}
@@ -160,7 +158,7 @@ func bootstrapPreparedRF3(
 	}
 	defer listener.Close()
 
-	base, applyIdentity, err := loadRF3RetainedIdentities(member)
+	base, _, err := loadRF3RetainedIdentities(member)
 	if err != nil {
 		return err
 	}
@@ -216,54 +214,6 @@ func bootstrapPreparedRF3(
 	if err != nil {
 		return err
 	}
-	database, err := sqldriver.OpenReplicatedSnapshotTarget(member.SQL.Path, base, applyIdentity,
-		sqldriver.ReplicatedOpenOptions{WriterLockContext: parent, WriterLockDeadline: time.Now().Add(rf3StartupWriterLockWait)})
-	if err != nil {
-		return err
-	}
-	databaseOwned := true
-	defer func() {
-		if databaseOwned {
-			_ = database.Close()
-		}
-	}()
-	if _, err = database.RequireReplicatedShardStore(base); err != nil {
-		return err
-	}
-	staticRaw, err := readRF3BoundedFile(
-		bootstrap.StaticBootstrapPath, replicatedstate.MaxStaticBootstrapEnvelopeBytes,
-	)
-	if err != nil {
-		return err
-	}
-	staticBootstrap := new(pb.Snapshot)
-	if err = proto.Unmarshal(staticRaw, staticBootstrap); err != nil {
-		return err
-	}
-	clear(staticRaw)
-
-	repository, err := snapshottransfer.OpenRepository(
-		bootstrap.RepositoryPath,
-		snapshottransfer.Limits{
-			MaxArtifacts: 1, MaxArtifactBytes: bootstrap.MaxArtifactBytes,
-			MaxDiskBytes: bootstrap.MaxArtifactBytes + snapshottransfer.DescriptorBytes + 1<<20,
-			Budget:       migrationBudget,
-		},
-	)
-	if err != nil {
-		return err
-	}
-	defer repository.Close()
-	cursor, err := replicatedstate.OpenSnapshotCursorStore(bootstrap.CursorPath)
-	if err != nil {
-		return err
-	}
-	defer cursor.Close()
-	journal, err := snapshottransfer.OpenBootstrapFileJournal(bootstrap.JournalPath, 1)
-	if err != nil {
-		return err
-	}
-	defer journal.Close()
 	host, err := multiraft.NewHost(rf3HostLimits())
 	if err != nil {
 		return err
@@ -271,48 +221,23 @@ func bootstrapPreparedRF3(
 	hostOwned := true
 	defer func() {
 		if hostOwned {
-			_ = host.Close()
+			resultErr = errors.Join(resultErr, host.Close())
 		}
 	}()
-
-	key, err := loadRF3WALKey(member.WAL.KeyID, member.WAL.KeyMaterialPath)
+	openOptions := sqldriver.ReplicatedOpenOptions{
+		WriterLockContext: parent, WriterLockDeadline: time.Now().Add(rf3StartupWriterLockWait),
+	}
+	prepared, err := prepareColdRF3Group(
+		bootstrap, member, profile, gate, deadline, host, openOptions, migrationBudget, false,
+	)
 	if err != nil {
 		return err
 	}
-	defer clear(key.Material[:])
-	// Serving opens can recover provider metadata from an existing WAL. A cold
-	// target has no WAL yet, so creation must use the provisioned exact bytes.
-	key.Wrapped = bytes.Clone(bootstrap.WALWrappedKey)
-	defer clear(key.Wrapped)
-	opener := rafttransport.TLSSnapshotStreamOpener{
-		TLS: profile,
-		Open: func(ctx context.Context, node rafttransport.NodeID) (net.Conn, error) {
-			if node != bootstrap.SourceNode {
-				return nil, snapshottransfer.ErrBootstrapUnauthorized
-			}
-			var dialer net.Dialer
-			return dialer.DialContext(ctx, "tcp", bootstrap.SourceSnapshotAddress)
-		},
-		HandshakeDeadline: func() time.Time { return time.Now().Add(bootstrapRF3NetworkTimeout) },
-	}
-	receiver := &snapshottransfer.Receiver{
-		Repository: repository, Opener: opener,
-		Budget:        migrationBudget,
-		ReadDeadline:  func() time.Time { return time.Now().Add(bootstrapRF3NetworkTimeout) },
-		WriteDeadline: func() time.Time { return time.Now().Add(bootstrapRF3NetworkTimeout) },
-	}
-	installer := &coldRF3Installer{
-		repository: repository, cursor: cursor, database: database,
-		base: base, apply: applyIdentity, staticBootstrap: staticBootstrap,
-		walPath: member.WAL.Path, walKey: key, walOptions: member.WAL.Options,
-		host: host, settlement: new(snapshottransfer.LearnerInstallSettlement),
-		budget: migrationBudget,
-	}
-	coldCapacityGroup := &preparedColdRF3Group{group: groupFromBinding(base.Binding),
-		authority:  coldRF3GrantAuthority{group: groupFromBinding(base.Binding), members: member.Members, target: *target},
-		repository: repository, cursor: cursor, journal: journal, database: database, key: key, installer: installer}
+	defer func() {
+		resultErr = errors.Join(resultErr, prepared.close())
+	}()
 	var capacityRevision atomic.Uint64
-	capacityDirectory, err := newRF3CapacitySourceDirectory(nil, []*preparedColdRF3Group{coldCapacityGroup}, nil,
+	capacityDirectory, err := newRF3CapacitySourceDirectory(nil, []*preparedColdRF3Group{prepared}, nil,
 		func(ctx context.Context, _ replicacontrol.CapacityRequest, samples []replicacontrol.CapacitySourceSample) (replicacontrol.NodeCapacity, error) {
 			return RF3CapacityNodeFromPhysical(ctx, profile.LocalIdentity().Node, target.NodeIncarnation,
 				uint64(max(raftstore.DefaultMaxFileBytes, int64(member.WAL.Options.MaxFileBytes))), migrationBudget, &capacityRevision, samples)
@@ -333,26 +258,6 @@ func bootstrapPreparedRF3(
 		},
 		ReadDeadline: deadline, WriteDeadline: deadline, MaxConcurrent: 4,
 	})
-	if err != nil {
-		return err
-	}
-	service, err := snapshottransfer.NewBootstrapControlService(
-		snapshottransfer.BootstrapControlOptions{
-			Journal: journal, Receiver: receiver, Installer: installer, Releaser: repository,
-			Authorize: func(identity rafttransport.PeerIdentity, request snapshottransfer.BootstrapRequest) bool {
-				return identity.TrustDomain == profile.LocalIdentity().TrustDomain &&
-					gate.Check(identity.Node, gate.Generation(), serviceauthz.CapabilityTopology) == serviceauthz.DecisionAllow &&
-					request.Descriptor.TargetMember == base.Binding.MemberID &&
-					request.Descriptor.TargetStore == base.Binding.StoreID
-			},
-			SourceNode: func(descriptor snapshottransfer.Descriptor) (rafttransport.NodeID, bool) {
-				return bootstrap.SourceNode, descriptor.SourceMember == sourceMemberForBootstrap(bootstrap, member)
-			},
-			ReadDeadline:  func() time.Time { return time.Now().Add(bootstrapRF3NetworkTimeout) },
-			WriteDeadline: func() time.Time { return time.Now().Add(bootstrapRF3NetworkTimeout) },
-			MaxConcurrent: 1,
-		},
-	)
 	if err != nil {
 		return err
 	}
@@ -377,7 +282,7 @@ func bootstrapPreparedRF3(
 		shardcontrol.Route{
 			Discriminator: snapshottransfer.BootstrapRequestDiscriminator(),
 			Handler: rf3BootstrapCompletionHandler{
-				Handler: service, Complete: complete,
+				Handler: prepared.service, Complete: complete,
 			},
 		},
 		shardcontrol.Route{Discriminator: replicacontrol.CapacityRequestDiscriminator(), Handler: capacityControl},
@@ -395,7 +300,7 @@ func bootstrapPreparedRF3(
 	go func() {
 		done <- controlTLS.Serve(controlCtx, listener, servicetls.Limits{
 			MaxConnections: 8, MaxHandshakes: 4,
-			HandshakeDeadline: func() time.Time { return time.Now().Add(bootstrapRF3NetworkTimeout) },
+			HandshakeDeadline: deadline,
 		}, func(ctx context.Context, connection rafttransport.PeerConnection) {
 			if err := controlMux.Serve(ctx, connection); err != nil && ctx.Err() == nil {
 				fmt.Fprintf(os.Stderr, "RF3 cold bootstrap control failed: %v\n", err)
@@ -418,10 +323,10 @@ func bootstrapPreparedRF3(
 		return err
 	}
 	hostOwned = false
-	databaseOwned = false // ownership transferred to the installed runtime and closed by Host.
-	if err = errors.Join(repository.Close(), cursor.Close(), journal.Close()); err != nil {
+	if err = prepared.close(); err != nil {
 		return err
 	}
+	prepared = nil
 	return servePreparedRF3(parent, member)
 }
 

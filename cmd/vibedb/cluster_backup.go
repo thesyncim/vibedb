@@ -335,71 +335,52 @@ func writeClusterBackupResponse(
 	if asJSON {
 		return writeLine(out, rawLine)
 	}
+	var b strings.Builder
 	if action == "list" {
 		if len(resp.Backups) == 0 {
 			_, err := fmt.Fprintln(out, "backups=0")
 			return err
 		}
 		for _, entry := range resp.Backups {
-			_, err := fmt.Fprintf(out, "backup_id=%s backup_proof=%s catalog_generation=%d groups=%d bytes=%d consistent=%t",
+			fmt.Fprintf(&b, "backup_id=%s backup_proof=%s catalog_generation=%d groups=%d bytes=%d consistent=%t",
 				entry.BackupID, entry.BackupProof, entry.CatalogGeneration, entry.Groups, entry.Bytes, entry.Consistent)
-			if err != nil {
-				return err
+			if entry.Consistent {
+				writeSnapshotCutFields(&b, entry.SnapshotTimestamp, entry.SnapshotLogical)
 			}
-			if entry.Consistent && entry.SnapshotTimestamp != 0 {
-				if _, err := fmt.Fprintf(out, " snapshot_timestamp=%d", entry.SnapshotTimestamp); err != nil {
-					return err
-				}
-				if entry.SnapshotLogical != 0 {
-					if _, err := fmt.Fprintf(out, " snapshot_logical=%d", entry.SnapshotLogical); err != nil {
-						return err
-					}
-				}
-			}
-			if _, err := fmt.Fprintln(out); err != nil {
-				return err
-			}
+			b.WriteByte('\n')
 		}
-		return nil
-	}
-	_, err := fmt.Fprintf(out, "backup_id=%s", resp.BackupID)
-	if err != nil {
+		_, err := io.WriteString(out, b.String())
 		return err
 	}
+	fmt.Fprintf(&b, "backup_id=%s", resp.BackupID)
 	if resp.BackupStage != 0 {
-		if _, err := fmt.Fprintf(out, " backup_stage=%d", resp.BackupStage); err != nil {
-			return err
-		}
+		fmt.Fprintf(&b, " backup_stage=%d", resp.BackupStage)
 	}
 	if resp.BackupProof != "" {
-		if _, err := fmt.Fprintf(out, " backup_proof=%s", resp.BackupProof); err != nil {
-			return err
-		}
+		fmt.Fprintf(&b, " backup_proof=%s", resp.BackupProof)
 	}
 	if action == "create" || resp.Consistent {
-		if _, err := fmt.Fprintf(out, " consistent=%t", resp.Consistent); err != nil {
-			return err
-		}
+		fmt.Fprintf(&b, " consistent=%t", resp.Consistent)
 	}
 	if resp.Consistent {
-		if resp.SnapshotTimestamp != 0 {
-			if _, err := fmt.Fprintf(out, " snapshot_timestamp=%d", resp.SnapshotTimestamp); err != nil {
-				return err
-			}
-			if resp.SnapshotLogical != 0 {
-				if _, err := fmt.Fprintf(out, " snapshot_logical=%d", resp.SnapshotLogical); err != nil {
-					return err
-				}
-			}
-		}
+		writeSnapshotCutFields(&b, resp.SnapshotTimestamp, resp.SnapshotLogical)
 	}
 	if resp.BackupReleased {
-		if _, err := fmt.Fprint(out, " backup_released=true"); err != nil {
-			return err
-		}
+		b.WriteString(" backup_released=true")
 	}
-	_, err = fmt.Fprintln(out)
+	b.WriteByte('\n')
+	_, err := io.WriteString(out, b.String())
 	return err
+}
+
+func writeSnapshotCutFields(b *strings.Builder, ts uint64, logical uint32) {
+	if ts == 0 {
+		return
+	}
+	fmt.Fprintf(b, " snapshot_timestamp=%d", ts)
+	if logical != 0 {
+		fmt.Fprintf(b, " snapshot_logical=%d", logical)
+	}
 }
 
 func writeLine(out io.Writer, raw []byte) error {

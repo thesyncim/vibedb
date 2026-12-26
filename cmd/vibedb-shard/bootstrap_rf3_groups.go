@@ -152,7 +152,7 @@ func bootstrapPreparedRF3Groups(
 		WriterLockDeadline: time.Now().Add(rf3StartupWriterLockWait)}
 	for _, index := range pending {
 		group, prepareErr := prepareColdRF3Group(bootstrap.withGroup(bootstrap.Groups[index]),
-			members[index], profile, gate, deadline, host, openOptions, migrationBudget)
+			members[index], profile, gate, deadline, host, openOptions, migrationBudget, true)
 		if prepareErr != nil {
 			return prepareErr
 		}
@@ -316,6 +316,7 @@ func prepareColdRF3Group(
 	bootstrap bootstrapRF3Manifest, member rf3Manifest, profile *rafttransport.PeerTLS,
 	gate *serviceauthz.Gate, deadline rafttransport.DeadlineFunc, host *multiraft.Host,
 	openOptions sqldriver.ReplicatedOpenOptions, migrationBudget *migrationbudget.Budget,
+	strictGroup bool,
 ) (_ *preparedColdRF3Group, resultErr error) {
 	if host == nil {
 		return nil, errInvalidBootstrapRF3Manifest
@@ -395,12 +396,14 @@ func prepareColdRF3Group(
 		Journal: prepared.journal, Receiver: receiver, Installer: prepared.installer, Releaser: prepared.repository,
 		Authorize: func(identity rafttransport.PeerIdentity, request snapshottransfer.BootstrapRequest) bool {
 			d := request.Descriptor
-			return identity.TrustDomain == profile.LocalIdentity().TrustDomain &&
-				gate.Check(identity.Node, gate.Generation(), serviceauthz.CapabilityTopology) == serviceauthz.DecisionAllow &&
-				d.Group == group && d.TargetMember == base.Binding.MemberID && d.TargetStore == base.Binding.StoreID &&
-				d.TargetIncarnation == target.NodeIncarnation
+			if identity.TrustDomain != profile.LocalIdentity().TrustDomain ||
+				gate.Check(identity.Node, gate.Generation(), serviceauthz.CapabilityTopology) != serviceauthz.DecisionAllow ||
+				d.TargetMember != base.Binding.MemberID || d.TargetStore != base.Binding.StoreID {
+				return false
+			}
+			return !strictGroup || (d.Group == group && d.TargetIncarnation == target.NodeIncarnation)
 		}, SourceNode: func(descriptor snapshottransfer.Descriptor) (rafttransport.NodeID, bool) {
-			return bootstrap.SourceNode, descriptor.Group == group &&
+			return bootstrap.SourceNode, (!strictGroup || descriptor.Group == group) &&
 				descriptor.SourceMember == sourceMemberForBootstrap(bootstrap, member)
 		}, ReadDeadline: deadline, WriteDeadline: deadline, MaxConcurrent: 1})
 	if err != nil {
