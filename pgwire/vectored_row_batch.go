@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+
+	"github.com/thesyncim/vibedb/internal/pginput"
 )
 
 // VectoredRowFrameTarget is the coalesced output buffer threshold (128 KiB)
@@ -271,7 +273,7 @@ func (e *VectoredRowBatchEncoder) EncodeBatchFormats(
 					lenPos := len(frame)
 					frame = append(frame, 0, 0, 0, 0)
 					valStart := len(frame)
-					frame = appendFloat8Text(frame, v)
+					frame = pginput.AppendFloat8(frame, v)
 					binary.BigEndian.PutUint32(frame[lenPos:lenPos+4], uint32(len(frame)-valStart))
 				}
 			case VectoredBool:

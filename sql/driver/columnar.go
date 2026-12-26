@@ -14,6 +14,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -502,7 +503,7 @@ func (c *conn) tryInsertColumnarValuesDirect(
 			}
 			keyArena, _ = orderedkey.AppendNumber(keyArena, nb, orderedkey.Ascending)
 		case columnbatch.TypeFloat64:
-			nb := strconv.AppendFloat(numBuf[:0], pkF64, 'g', -1, 64)
+			nb := pginput.AppendFloat8(numBuf[:0], pkF64)
 			size, ok := orderedkey.NumberEncodedSize(nb)
 			if !ok {
 				return nil, false, nil
@@ -1025,7 +1026,7 @@ func appendColumnarBatchRowJSON(dst []byte, b *columnbatch.Batch, row int) []byt
 				if math.IsNaN(f) || math.IsInf(f, 0) {
 					dst = append(dst, "null"...)
 				} else {
-					dst = strconv.AppendFloat(dst, f, 'g', -1, 64)
+					dst = pginput.AppendFloat8(dst, f)
 				}
 			case columnbatch.DynBytes:
 				off, length := columnbatch.UnpackRef(word)
@@ -1051,7 +1052,7 @@ func appendColumnarBatchRowJSON(dst []byte, b *columnbatch.Batch, row int) []byt
 
 func appendColumnarFloat64JSON(dst []byte, f float64) []byte {
 	start := len(dst)
-	dst = strconv.AppendFloat(dst, f, 'g', -1, 64)
+	dst = pginput.AppendFloat8(dst, f)
 	for i := start; i < len(dst); i++ {
 		if dst[i] == '.' || dst[i] == 'e' || dst[i] == 'E' {
 			return dst

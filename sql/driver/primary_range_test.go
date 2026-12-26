@@ -65,6 +65,8 @@ func TestPrimaryRangePredicateCoverage(t *testing.T) {
 
 func TestPrimaryRangePredicatesSeekDurableOrderedGraph(t *testing.T) {
 	db := openTestDB(t)
+	db.SetMaxOpenConns(1)
+	useRowExecutor(t, db)
 	if _, err := db.Exec(`CREATE TABLE docs (id STRING PRIMARY KEY, kind STRING)`); err != nil {
 		t.Fatal(err)
 	}

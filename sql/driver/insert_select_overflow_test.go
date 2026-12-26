@@ -464,6 +464,7 @@ func requireInsertSelectOverflowExactRows(
 	requireIndex bool,
 ) {
 	t.Helper()
+	session.conn.exec.Options.RowExecutor = true // which uses the index of a small table
 	prepared := prepareInsertSelectOverflowSQL(t, session,
 		`SELECT id, tag, pad FROM `+table+` WHERE tag = ? ORDER BY id`)
 	cursor, err := prepared.Query(context.Background(), []any{tag})

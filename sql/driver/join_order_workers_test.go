@@ -856,6 +856,9 @@ func TestJoinsDoNotCopyTheirTables(t *testing.T) {
 	}
 }
 
+// UseRowExecutor is useRowExecutor for the tests outside the package.
+var UseRowExecutor = useRowExecutor
+
 // useRowExecutor keeps the statements of db's only connection off column plans.
 func useRowExecutor(t *testing.T, db *stdsql.DB) {
 	t.Helper()

@@ -445,6 +445,8 @@ type colOutput struct {
 	sel     []int32
 	keep    int // OFFSET plus LIMIT, or negative
 	skip    int
+	dropped int  // rows of OFFSET left out on arrival
+	sorted  bool // rows arrive in order
 	charged int64
 	bounded bool // no row whose first key sorts after bound is in the result
 	bound   int64
@@ -461,7 +463,7 @@ func (o *colOutput) reset(run *colRun) {
 		o.types = append(o.types, e.typ)
 	}
 	o.rows.reset(o.types, &run.texts)
-	o.charged, o.bounded = 0, false
+	o.charged, o.bounded, o.dropped = 0, false, 0
 }
 
 func (o *colOutput) add(run *colRun, b *colBatch) error {
@@ -469,8 +471,15 @@ func (o *colOutput) add(run *colRun, b *colBatch) error {
 	if o.keep == 0 {
 		return errColumnDone
 	}
-	if len(o.order) == 0 && o.keep > 0 {
-		n = min(n, o.keep-o.rows.n)
+	if o.unsorted() && o.keep > 0 {
+		n = min(n, o.keep-o.dropped-o.rows.n)
+	}
+	from := 0
+	if o.unsorted() && o.dropped < o.skip {
+		from = min(n, o.skip-o.dropped)
+		if o.dropped += from; from == n {
+			return nil
+		}
 	}
 	o.vecs = colGrow(o.vecs, len(o.exprs))
 	var sel []int32
@@ -502,8 +511,18 @@ func (o *colOutput) add(run *colRun, b *colBatch) error {
 		}
 		o.vecs[i] = v
 	}
+	if from != 0 {
+		o.sel = colGrow(o.sel, n-from)
+		for i := range o.sel {
+			o.sel[i] = int32(from + i)
+		}
+		sel = o.sel
+	}
 	return o.append(run, n, sel)
 }
+
+// unsorted reports whether rows leave in the order that they arrive in.
+func (o *colOutput) unsorted() bool { return len(o.order) == 0 || o.sorted }
 
 // append adds the rows sel, or all n when it is nil, of o.vecs.
 func (o *colOutput) append(run *colRun, n int, sel []int32) error {
@@ -520,8 +539,8 @@ func (o *colOutput) append(run *colRun, n int, sel []int32) error {
 		return err
 	}
 	if o.keep > 0 {
-		if len(o.order) == 0 {
-			if o.rows.n >= o.keep {
+		if o.unsorted() {
+			if o.rows.n >= o.keep-o.dropped {
 				return errColumnDone
 			}
 		} else if o.rows.n >= 2*o.keep+colJoinRows {
@@ -556,7 +575,7 @@ func (o *colOutput) sort() {
 	for i := range o.idx {
 		o.idx[i] = int32(i)
 	}
-	if len(o.order) != 0 {
+	if !o.unsorted() {
 		o.views = colGrow(o.views, len(o.types))
 		for i := range o.views {
 			o.views[i] = o.rows.vec(i)
@@ -574,7 +593,7 @@ func (o *colOutput) sort() {
 		}
 	}
 	if o.keep >= 0 {
-		o.idx = o.idx[:min(n, o.keep)]
+		o.idx = o.idx[:min(n, o.keep-o.dropped)]
 	}
 }
 
@@ -650,5 +669,5 @@ func (o *colOutput) compare(a, b int32, from int) int {
 // result returns the numbers of the block's rows in o.rows.
 func (o *colOutput) result() []int32 {
 	o.sort()
-	return o.idx[min(o.skip, len(o.idx)):]
+	return o.idx[min(o.skip-o.dropped, len(o.idx)):]
 }

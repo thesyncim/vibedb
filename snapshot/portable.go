@@ -240,13 +240,15 @@ func copyPortableTable(ctx context.Context, db vibedb.DB, out *vibedb.Session, t
 }
 
 // portableSQLType reports whether a column's SQL type survives the portable
-// copy: none, or an integer width over an integer column.
+// copy: none, an integer width over an integer column, or a double.
 func portableSQLType(c driver.ColumnInfo) bool {
 	switch c.SQLType {
 	case "":
 		return true
 	case "SMALLINT", "INTEGER", "BIGINT":
 		return c.Types&^sql.TypeNull == sql.TypeInteger
+	case "DOUBLE PRECISION":
+		return c.Types&^sql.TypeNull == sql.TypeNumber
 	}
 	return false
 }

@@ -11,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
-	vibejsonsimd "github.com/thesyncim/vibejson/simd"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -325,12 +324,8 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 				case CopyColumnInt64:
 					exactLen += len(strconv.AppendInt(s.numBuf[:0], col.ints[r], 10))
 				case CopyColumnFloat64:
-					fb, ok := vibejsonsimd.AppendFloat64(s.valBuf[:0], col.floats[r])
-					if !ok {
-						fb = strconv.AppendFloat(s.valBuf[:0], col.floats[r], 'g', -1, 64)
-					}
-					s.valBuf = fb
-					exactLen += len(fb)
+					s.valBuf, _ = appendStoredFloat(s.valBuf[:0], col.floats[r])
+					exactLen += len(s.valBuf)
 				case CopyColumnBool:
 					if col.bools[r] {
 						exactLen += 4
@@ -743,12 +738,7 @@ func (state *txTable) materializeCopyBulkSlab() error {
 			case CopyColumnInt64:
 				doc = strconv.AppendInt(doc, col.ints[off], 10)
 			case CopyColumnFloat64:
-				encoded, ok := vibejsonsimd.AppendFloat64(s.valBuf[:0], col.floats[off])
-				if !ok {
-					encoded = strconv.AppendFloat(s.valBuf[:0], col.floats[off], 'g', -1, 64)
-				}
-				s.valBuf = encoded
-				doc = append(doc, encoded...)
+				doc, _ = appendStoredFloat(doc, col.floats[off])
 			case CopyColumnBool:
 				if col.bools[off] {
 					doc = append(doc, "true"...)

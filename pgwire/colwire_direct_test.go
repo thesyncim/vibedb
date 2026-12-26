@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/query"
 )
 
@@ -536,7 +537,7 @@ func TestColwireDirectMatchesRowEncoder(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s text: %v", sp.raw, err)
 			}
-			wantTxt := appendFloat8Text(nil, sp.val)
+			wantTxt := pginput.AppendFloat8(nil, sp.val)
 			if !bytes.Equal(gotTxt[4:], wantTxt) {
 				t.Fatalf("%s text = %q, want %q", sp.raw, gotTxt[4:], wantTxt)
 			}

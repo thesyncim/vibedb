@@ -1468,6 +1468,8 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 		sqlType = "BYTEA"
 	case "NUMERIC", "DECIMAL", "MONEY":
 		sqlType = "NUMERIC"
+	case "DOUBLE", "FLOAT", "FLOAT8", "REAL", "FLOAT4":
+		sqlType = "DOUBLE PRECISION"
 	case "SMALLINT", "INT2", "SMALLSERIAL", "SERIAL2", "TINYINT":
 		sqlType = "SMALLINT"
 	case "INTEGER", "INT", "INT4", "SERIAL", "SERIAL4":

@@ -3,7 +3,6 @@ package query
 import (
 	"errors"
 	"math"
-	"math/bits"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,10 +38,9 @@ type colRun struct {
 
 	// index probes
 	needle  []byte
-	entries [store.MaxIndexColumns]vibejson.IndexEntry
-	needles [store.MaxIndexColumns]vibejson.Index
+	entries [store.MaxIndexColumns + 2]vibejson.IndexEntry
+	needles [store.MaxIndexColumns + 2]vibejson.Index
 	probe   durable.IndexWorkspace
-	masks   []store.Mask
 
 	// averages
 	decimal sqlScalarDecimal
@@ -78,7 +76,7 @@ func (r *colRun) canceled() error { return cancellationError(r.exec.Options.Canc
 func (r *colRun) snapshot(table string) (*durable.Snapshot, bool) {
 	var snap *durable.Snapshot
 	switch r.src.kind {
-	case sourceFileSnapshot:
+	case sourceFileSnapshot, sourceFileRange:
 		snap = r.src.file
 	case sourceFileDatabase:
 		var ok bool
@@ -145,6 +143,60 @@ func (b *colBlock) attach(run *colRun) {
 	}
 }
 
+// restrict confines the only table to a primary range.
+func (b *colBlock) restrict(span *FileRangeSource) bool {
+	if len(b.sources) != 1 || b.sources[0].query != nil || len(b.sources[0].slots) == 0 {
+		return false
+	}
+	s := b.sources[0]
+	s.lower, s.upper = append(s.lower[:0], span.lower...), append(s.upper[:0], span.upper...)
+	if span.lowerExclusive && len(s.lower) != 0 {
+		s.lower = append(s.lower, 0)
+	}
+	b.run.stats.PrimaryRangeBounded = true
+	return true
+}
+
+// useKeyOrder drops a sort that the scan of a single table makes pointless.
+func (b *colBlock) useKeyOrder(run *colRun, span *FileRangeSource) {
+	o := &b.output
+	o.sorted = false
+	if len(b.sources) != 1 || b.sources[0].query != nil || b.group != nil || o.keep < 0 || len(o.order) == 0 || o.order[0].desc {
+		return
+	}
+	e := o.exprs[o.order[0].col]
+	if e.op != colOpSlot {
+		return
+	}
+	path := b.slots[e.slot].path
+	if span != nil && span.orderedPath != "" {
+		o.sorted = path == span.orderedPath
+		return
+	}
+	run.loadIndexes(b.sources[0].table)
+	for i := range run.indexes {
+		if x := &run.indexes[i]; x.Primary && x.ColumnCount == 1 {
+			o.sorted = path[1:] == strings.TrimPrefix(x.Columns[0], "/")
+		}
+	}
+}
+
+// colEarlyRows is how many rows a scan reads at a time when it may end early.
+const colEarlyRows = 256
+
+// stopEarly keeps a scan that ends at a LIMIT from reading far beyond it.
+func (b *colBlock) stopEarly() {
+	o := &b.output
+	if o.keep < 0 || b.group != nil || !o.unsorted() || len(b.sources) != 1 {
+		return
+	}
+	s := b.sources[0]
+	s.scan.chunk = colEarlyRows
+	if len(s.filter.preds)+len(s.filter.semis)+len(b.preds) == 0 {
+		s.scan.limit = o.keep
+	}
+}
+
 // markKeys notes the columns that are keys by themselves.
 func (b *colBlock) markKeys(keys ...*colExpr) {
 	for _, e := range keys {
@@ -157,7 +209,17 @@ func (b *colBlock) markKeys(keys ...*colExpr) {
 // runColumnPlan executes s over columns. It reports false when the row
 // executor must run the statement instead, from the start.
 func (s *Statement) runColumnPlan(e *Exec, src Source, args []any) (Cursor, bool, error) {
-	if src.kind != sourceFileDatabase && src.kind != sourceFileSnapshot || e.Options.RowExecutor {
+	if e.Options.RowExecutor {
+		return Cursor{}, false, nil
+	}
+	var span *FileRangeSource
+	switch src.kind {
+	case sourceFileDatabase, sourceFileSnapshot:
+	case sourceFileRange:
+		if span = (*FileRangeSource)(src.payload); span == nil || span.keep.filter != nil {
+			return Cursor{}, false, nil
+		}
+	default:
 		return Cursor{}, false, nil
 	}
 	limit, err := normalizeIntermediateBytes(e.Options)
@@ -191,6 +253,11 @@ func (s *Statement) runColumnPlan(e *Exec, src Source, args []any) (Cursor, bool
 	if err != nil || !ok || p.block.prefersRows(run) {
 		return Cursor{}, false, err
 	}
+	if span != nil && !p.block.restrict(span) {
+		return Cursor{}, false, nil
+	}
+	p.block.useKeyOrder(run, span)
+	p.block.stopEarly()
 	rows, err := p.block.collect()
 	if err == nil {
 		err = p.block.write(run, &e.Result, s.names, rows)
@@ -233,6 +300,8 @@ func (b *colBlock) bind(run *colRun) (bool, error) {
 			return false, nil
 		}
 		s.rows, s.scan.charged = int(snap.Len()), 0
+		s.lower, s.upper = s.lower[:0], s.upper[:0]
+		s.scan.limit, s.scan.chunk = -1, 0
 		run.stats.RowsTotal += uint64(s.rows)
 	}
 	for _, q := range b.scalars {
@@ -743,10 +812,14 @@ func (b *colBlock) write(run *colRun, r *Result, names []string, rows []int32) e
 
 // Rough costs in nanoseconds that weigh a scan against index probes.
 const (
-	colProbeCost  = 4500 // finding and reading one row through an index
+	colProbeCost  = 4500 // finding and joining one row through an index
 	colNumberCost = 8    // reading one number or boolean of a column
 	colTextCost   = 60   // reading and numbering one string of a column
 )
+
+// colIndexShare is the part of a single table, as a divisor, that an index
+// still reads faster than a scan does.
+const colIndexShare = 3
 
 // cost estimates the time that scanning the columns of s takes.
 func (b *colBlock) cost(s *colSource) uint64 {
@@ -776,8 +849,11 @@ func (b *colBlock) prefersRows(run *colRun) bool {
 		scan += b.cost(s)
 	}
 	reached := uint64(0)
-	if !b.grouped() && b.limit.set && len(b.output.order) == 0 {
-		// LIMIT stops a scan of the first table early.
+	if len(b.sources) > 1 && !b.grouped() && b.limit.set && len(b.output.order) == 0 {
+		// LIMIT stops the rows of the first table early, but not a hash table.
+		reached, matches = 1, uint64(b.output.keep)
+	}
+	if run.ordered(b) {
 		reached, matches = 1, uint64(b.output.keep)
 	}
 	for grew := true; grew; {
@@ -804,20 +880,24 @@ func (b *colBlock) prefersRows(run *colRun) bool {
 		scan += q.cost(q.sources[0])
 	}
 	limit := scan / (colProbeCost * uint64(len(b.sources)+len(b.semis)))
+	if len(b.sources)+len(b.semis) == 1 {
+		// Without a join the rows of an index are read leaf by leaf too.
+		limit = uint64(b.sources[0].rows) / colIndexShare
+	}
 	for _, s := range b.sources {
 		if matches <= limit {
 			break
 		}
-		matches = min(matches, run.matches(b, s, limit))
+		matches = min(matches, run.matches(b, s))
 	}
 	return matches <= limit
 }
 
 // binds reports whether a constant or a source in reached fixes the column
-// path of s.
-func (b *colBlock) binds(s *colSource, path string, reached uint64) bool {
+// path of s, or limits it for an index that is not the primary one.
+func (b *colBlock) binds(s *colSource, path string, primary bool, reached uint64) bool {
 	path = strings.TrimPrefix(path, "/")
-	if b.constant(s, path) != nil {
+	if b.constant(s, path) != nil || !primary && b.bounded(s, path) {
 		return true
 	}
 	for i := range b.edges {
@@ -875,6 +955,27 @@ func (r *colRun) leads(path string) bool {
 	return false
 }
 
+// ordered reports whether an index yields the rows that LIMIT keeps first.
+func (r *colRun) ordered(b *colBlock) bool {
+	o := &b.output
+	if len(b.sources) != 1 || b.grouped() || o.keep < 0 || len(o.order) == 0 || o.exprs[o.order[0].col].op != colOpSlot {
+		return false
+	}
+	s, path := b.sources[0], b.slots[o.exprs[o.order[0].col].slot].path[1:]
+	r.loadIndexes(s.table)
+	for i := range r.indexes {
+		x := &r.indexes[i]
+		n := 0
+		for n < int(x.ColumnCount) && b.constant(s, x.Columns[n]) != nil {
+			n++
+		}
+		if n < int(x.ColumnCount) && strings.TrimPrefix(x.Columns[n], "/") == path && (!x.Primary || o.order[0].desc) {
+			return true
+		}
+	}
+	return false
+}
+
 // reaches reports whether an index finds the rows of s from constants and the
 // sources in reached: a key needs all its columns, another index the first.
 func (r *colRun) reaches(b *colBlock, s *colSource, reached uint64) bool {
@@ -886,7 +987,7 @@ func (r *colRun) reaches(b *colBlock, s *colSource, reached uint64) bool {
 			need = int(x.ColumnCount)
 		}
 		bound := 0
-		for bound < need && b.binds(s, x.Columns[bound], reached) {
+		for bound < need && b.binds(s, x.Columns[bound], x.Primary, reached) {
 			bound++
 		}
 		if need != 0 && bound == need {
@@ -897,21 +998,26 @@ func (r *colRun) reaches(b *colBlock, s *colSource, reached uint64) bool {
 }
 
 // matches returns how many rows of s an index finds for the constants its
-// leading columns must equal, or a large number once it knows of more than limit.
-// It asks the index with the most such columns.
-func (r *colRun) matches(b *colBlock, s *colSource, limit uint64) uint64 {
+// leading columns must equal. It asks the index with the most such columns.
+func (r *colRun) matches(b *colBlock, s *colSource) uint64 {
 	const unknown = math.MaxInt64
 	snap, ok := r.snapshot(s.table)
 	if !ok {
 		return unknown
 	}
 	r.loadIndexes(s.table)
-	name, most := "", 0
+	name, most, prefix := "", 0, 0
+	var span store.IndexRange
+	var list *colExpr // a column that equals one of several constants
 	for i := range r.indexes {
 		x := &r.indexes[i]
 		n := 0
 		for n < int(x.ColumnCount) && b.constant(s, x.Columns[n]) != nil {
 			n++
+		}
+		score := 2 * n
+		if !x.Primary && n < int(x.ColumnCount) && b.bounded(s, x.Columns[n]) {
+			score++
 		}
 		if x.Primary {
 			if n != 0 && n == int(x.ColumnCount) {
@@ -919,31 +1025,112 @@ func (r *colRun) matches(b *colBlock, s *colSource, limit uint64) uint64 {
 			}
 			continue
 		}
-		if n <= most {
+		if score <= most {
 			continue
 		}
-		name, most = x.Name, n
+		name, most, prefix = x.Name, score, n
+		span, list = store.IndexRange{}, nil
 		r.needle = r.needle[:0]
 		for j := range n {
 			if !r.appendNeedle(j, b.constant(s, x.Columns[j])) {
 				return unknown
 			}
 		}
+		if score&1 == 0 {
+			continue
+		}
+		if list = b.listed(s, x.Columns[n]); list == nil && !r.appendRange(b, s, x.Columns[n], &span) {
+			return unknown
+		}
 	}
 	if most == 0 {
 		return unknown
 	}
-	r.probe.MaxTerms = int(min(limit, math.MaxInt32)) + 1
-	masks, bounded, err := snap.AppendIndexPrefixCandidateMasksInto(r.masks[:0], &r.probe, name, r.needles[:most]...)
-	r.masks = masks
-	if err != nil || !bounded {
-		return unknown
+	if list == nil {
+		return r.count(snap, name, prefix, span)
 	}
-	count := uint64(0)
-	for _, m := range masks {
-		count += uint64(bits.OnesCount64(m.Bits))
+	total := uint64(0)
+	for i := range list.list {
+		mark := len(r.needle)
+		if !r.appendNeedle(prefix, &list.list[i]) {
+			return unknown
+		}
+		n := r.count(snap, name, prefix+1, span)
+		if r.needle = r.needle[:mark]; n == unknown {
+			return unknown
+		}
+		total += n
 	}
-	return count
+	return total
+}
+
+// count returns about how many rows the index has for the first n needles and
+// span.
+func (r *colRun) count(snap *durable.Snapshot, name string, n int, span store.IndexRange) uint64 {
+	rows, err := snap.EstimateIndexRows(&r.probe, name, r.needles[:n], span)
+	if err != nil {
+		return math.MaxInt64
+	}
+	return rows
+}
+
+// bound returns the constant that e compares a column of path to by order.
+func (b *colBlock) bound(e *colExpr, path string) *colExpr {
+	if e.op != colOpCompare || e.kids[0].op != colOpSlot || e.kids[1].op != colOpConst ||
+		b.slots[e.kids[0].slot].path[1:] != strings.TrimPrefix(path, "/") {
+		return nil
+	}
+	switch e.cmp {
+	case sqlast.OpLt, sqlast.OpLe, sqlast.OpGt, sqlast.OpGe:
+		return e.kids[1]
+	}
+	return nil
+}
+
+// listed returns the condition of s that the column at path is in a list.
+func (b *colBlock) listed(s *colSource, path string) *colExpr {
+	for _, e := range s.filter.preds {
+		if e.op == colOpIn && !e.negated && e.kids[0].op == colOpSlot &&
+			b.slots[e.kids[0].slot].path[1:] == strings.TrimPrefix(path, "/") {
+			return e
+		}
+	}
+	return nil
+}
+
+// bounded reports whether the condition of s limits the column at path.
+func (b *colBlock) bounded(s *colSource, path string) bool {
+	if b.listed(s, path) != nil {
+		return true
+	}
+	for _, e := range s.filter.preds {
+		if b.bound(e, path) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// appendRange writes the bounds of the column at path as index components.
+func (r *colRun) appendRange(b *colBlock, s *colSource, path string, span *store.IndexRange) bool {
+	for _, e := range s.filter.preds {
+		value := b.bound(e, path)
+		if value == nil {
+			continue
+		}
+		if e.cmp == sqlast.OpLt || e.cmp == sqlast.OpLe {
+			if !r.appendNeedle(store.MaxIndexColumns, value) {
+				return false
+			}
+			span.Upper, span.HasUpper, span.UpperInclusive = r.needles[store.MaxIndexColumns], true, e.cmp == sqlast.OpLe
+			continue
+		}
+		if !r.appendNeedle(store.MaxIndexColumns+1, value) {
+			return false
+		}
+		span.Lower, span.HasLower, span.LowerInclusive = r.needles[store.MaxIndexColumns+1], true, e.cmp == sqlast.OpGe
+	}
+	return true
 }
 
 // constant returns what the condition of s fixes the column at path to, or nil.

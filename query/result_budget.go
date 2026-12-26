@@ -4,7 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
+
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"unsafe"
 )
 
@@ -240,7 +241,7 @@ func resultCellPayloadBytes(cell Cell) int64 {
 		}
 		return bytes + int64(digits)
 	case cell.flag&cellNumberRaw == 0:
-		dst = strconv.AppendFloat(dst, math.Float64frombits(cell.word), 'g', -1, 64)
+		dst = pginput.AppendFloat8(dst, math.Float64frombits(cell.word))
 	}
 	return bytes + int64(len(dst))
 }

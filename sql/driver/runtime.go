@@ -7,12 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -1294,7 +1294,7 @@ func (fr *fastQueryResult) setSingleInt64(headers []string, v int64) (query.Curs
 
 func (fr *fastQueryResult) appendFloat64Cell(v float64) query.Cell {
 	start := len(fr.rawBuf)
-	fr.rawBuf = strconv.AppendFloat(fr.rawBuf, v, 'g', -1, 64)
+	fr.rawBuf = pginput.AppendFloat8(fr.rawBuf, v)
 	return query.FloatSpellingCell(v, fr.rawBuf[start:len(fr.rawBuf):len(fr.rawBuf)])
 }
 

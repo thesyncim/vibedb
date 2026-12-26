@@ -2,6 +2,7 @@ package driver
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"github.com/thesyncim/vibedb/internal/fastconv"
 	"math"
@@ -42,6 +43,8 @@ const (
 	typedInt2
 	typedInt4
 	typedInt8
+	// DOUBLE PRECISION, REAL and FLOAT: stored as float8out spells the value.
+	typedFloat8
 )
 
 var typedColumnLabels = [...]string{
@@ -60,6 +63,7 @@ var typedColumnLabels = [...]string{
 	typedInt2:        "smallint",
 	typedInt4:        "integer",
 	typedInt8:        "bigint",
+	typedFloat8:      "double precision",
 }
 
 // typedColumn is one top-level column with a typed input function.
@@ -109,6 +113,10 @@ func classifyTypedSQLType(sqlType string) (typedColumnKind, int) {
 			return typedInterval, 0
 		case eqFoldASCII(sqlType, "SMALLINT"):
 			return typedInt2, 0
+		}
+	case 16:
+		if eqFoldASCII(sqlType, "DOUBLE PRECISION") {
+			return typedFloat8, 0
 		}
 	}
 	if dim, ok := vectorSQLTypeDim(sqlType); ok {
@@ -539,7 +547,11 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 			continue
 		}
 		if col.kind >= typedInt2 {
-			out, changed, err := assignInteger(col, val.Src, &val, textScratch[:0], outScratch[:0])
+			assign := assignInteger
+			if col.kind == typedFloat8 {
+				assign = assignFloat
+			}
+			out, changed, err := assign(col, val.Src, &val, textScratch[:0], outScratch[:0])
 			if err != nil {
 				releasePooledJSONIndex(poolBuf)
 				releaseCoerceTypedScratch(scratch)
@@ -791,6 +803,56 @@ func assignInteger(col *typedColumn, src []byte, val *vibejson.RawValue, textBuf
 		return strconv.AppendInt(dst, v, 10), true, nil
 	}
 	return nil, false, nil
+}
+
+// assignFloat is PostgreSQL's assignment of a number or text to a float8
+// column. A number already spelled as float8out spells it is stored as written.
+// NaN and the infinities have no JSON spelling; the schema check refuses them.
+func assignFloat(col *typedColumn, src []byte, val *vibejson.RawValue, textBuf, dst []byte) ([]byte, bool, error) {
+	if len(src) == 0 || src[0] != '"' && src[0] != '-' && (src[0] < '0' || src[0] > '9') {
+		return nil, false, nil
+	}
+	text, isText := src, src[0] == '"'
+	if isText {
+		decoded, clean := val.StringBytes()
+		if !clean {
+			var ok bool
+			var err error
+			if decoded, ok, err = val.AppendText(textBuf); err != nil || !ok {
+				return nil, false, typedSyntaxError(col)
+			}
+		}
+		text = bytes.TrimSpace(decoded)
+	} else if pginput.IsPlainFloat8(src) {
+		return nil, false, nil
+	}
+	v, ok := fastconv.ParseFloat64Fast(text)
+	if !ok {
+		var err error
+		if v, err = strconv.ParseFloat(byteview.String(text), 64); errors.Is(err, strconv.ErrRange) || v == 0 && err == nil && bytes.ContainsAny(text, "123456789") {
+			return nil, false, floatRangeError(col)
+		}
+	}
+	if isText && !ok {
+		if valid, err := pginput.Float(byteview.String(text), 64, nil); err != nil || !valid {
+			return nil, false, typedSyntaxError(col)
+		}
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil, false, nil
+	}
+	if v == 0 {
+		v = 0 // not -0
+	}
+	dst = pginput.AppendFloat8(dst, v)
+	return dst, isText || !bytes.Equal(dst, src), nil
+}
+
+// isPlainFloatInt reports whether float8out spells v with its plain digits.
+func isPlainFloatInt(v int64) bool { return v > -1e15 && v < 1e15 }
+
+func floatRangeError(col *typedColumn) error {
+	return &columnInputError{code: "22003", msg: typedColumnLabels[col.kind] + " out of range"}
 }
 
 // parsePlainJSONInt parses a JSON number written as an optionally negative

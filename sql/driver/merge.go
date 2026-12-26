@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibejson/x/byteview"
 
 	"github.com/thesyncim/vibedb/query"
@@ -620,7 +621,7 @@ func appendMergeSourceRowJSON(out []byte, cols []string, row []sqldriver.Value) 
 		case int64:
 			out = strconv.AppendInt(out, v, 10)
 		case float64:
-			out = strconv.AppendFloat(out, v, 'g', -1, 64)
+			out = pginput.AppendFloat8(out, v)
 		case query.Number:
 			out = append(out, v...)
 		case string:

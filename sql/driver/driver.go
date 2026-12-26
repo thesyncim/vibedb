@@ -1348,10 +1348,15 @@ func (c *conn) tryExecSimpleInsertLiteral(ctx context.Context, src string) (sqld
 			lit := &spec.values[matched]
 			switch lit.kind {
 			case simpleInsertLitInt:
-				if f.SQLType != "" && !strings.EqualFold(f.SQLType, "int") &&
+				kind, _ := classifyTypedSQLType(f.SQLType)
+				if f.SQLType != "" && kind != typedFloat8 && !strings.EqualFold(f.SQLType, "int") &&
 					!strings.EqualFold(f.SQLType, "integer") &&
 					!strings.EqualFold(f.SQLType, "bigint") &&
 					!strings.EqualFold(f.SQLType, "smallint") {
+					d.mu.RUnlock()
+					return nil, false, nil
+				}
+				if kind == typedFloat8 && !isPlainFloatInt(lit.i64) {
 					d.mu.RUnlock()
 					return nil, false, nil
 				}

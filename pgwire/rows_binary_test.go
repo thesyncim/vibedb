@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -254,16 +255,16 @@ func TestAppendDataRowErrorPathsAndTruncate(t *testing.T) {
 }
 
 func TestFloat8SpecialValuesAndFixedRow(t *testing.T) {
-	if got := string(appendFloat8Text(nil, math.NaN())); got != "NaN" {
+	if got := string(pginput.AppendFloat8(nil, math.NaN())); got != "NaN" {
 		t.Fatalf("NaN text = %q, want NaN", got)
 	}
-	if got := string(appendFloat8Text(nil, math.Inf(1))); got != "Infinity" {
+	if got := string(pginput.AppendFloat8(nil, math.Inf(1))); got != "Infinity" {
 		t.Fatalf("+Inf text = %q, want Infinity", got)
 	}
-	if got := string(appendFloat8Text(nil, math.Inf(-1))); got != "-Infinity" {
+	if got := string(pginput.AppendFloat8(nil, math.Inf(-1))); got != "-Infinity" {
 		t.Fatalf("-Inf text = %q, want -Infinity", got)
 	}
-	if got := string(appendFloat8Text(nil, math.Copysign(0, -1))); got != "-0" {
+	if got := string(pginput.AppendFloat8(nil, math.Copysign(0, -1))); got != "-0" {
 		t.Fatalf("-0.0 text = %q, want -0", got)
 	}
 

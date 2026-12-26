@@ -1080,6 +1080,9 @@ func (v IndexTermLeafView) Ordered() IndexTermLeafIterator {
 	return IndexTermLeafIterator{leaf: v, end: v.termCount}
 }
 
+// Len returns how many terms are left.
+func (it *IndexTermLeafIterator) Len() int { return int(it.end - it.next) }
+
 func (it *IndexTermLeafIterator) Next() (
 	key []byte,
 	match IndexTermLeafMatch,

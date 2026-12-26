@@ -7,7 +7,6 @@ import (
 	"math"
 	"math/bits"
 	"slices"
-	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/pgv3enc"
@@ -908,24 +907,6 @@ func appendIntField(dst []byte, v int64) []byte {
 		out[i-1] = byte('0' + u)
 	}
 	return dst
-}
-
-// appendFloat8Text appends float8out's spelling of v: the shortest digits that
-// read back as v, positional for exponents from -4 to 14.
-func appendFloat8Text(dst []byte, v float64) []byte {
-	switch abs := math.Abs(v); {
-	case v != v:
-		return append(dst, "NaN"...)
-	case abs > math.MaxFloat64:
-		if v < 0 {
-			dst = append(dst, '-')
-		}
-		return append(dst, "Infinity"...)
-	case abs >= 1e-4 && abs < 1e15 || abs == 0:
-		return strconv.AppendFloat(dst, v, 'f', -1, 64)
-	default:
-		return strconv.AppendFloat(dst, v, 'e', -1, 64)
-	}
 }
 
 // spelledInt reads a computed integer that carries its digits only. It refuses

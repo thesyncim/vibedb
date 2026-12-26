@@ -30,6 +30,7 @@ func TestVRS1QueriesAfterChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer session.Close()
+	session.conn.exec.Options.RowExecutor = true // which copies the table
 	exec := func(statement string) {
 		t.Helper()
 		if _, err := session.Exec(ctx, statement); err != nil {
