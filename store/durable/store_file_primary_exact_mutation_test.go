@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -620,27 +619,4 @@ func TestFilePrimaryIndexedCommitCrashBoundary(t *testing.T) {
 		t.Fatal("no indexed crash points were exercised")
 	}
 	t.Logf("indexed commit crash sweep: %d points exercised", exercised)
-}
-
-func TestExactDiffTermScratch(t *testing.T) {
-	before := map[string]uint16{"c": 1, "b": 2}
-	after := map[string]uint16{"a": 1, "b": 2}
-	want := []string{"a", "b", "c"}
-	if allocs := alloctest.PerRun(100, func() {
-		var scratch [16]string
-		if !slices.Equal(unionSortedExactDiffTerms(scratch[:0], after, before), want) {
-			t.Fatal("wrong term order or duplicate")
-		}
-	}); allocs != 0 {
-		t.Fatalf("small term union allocated %v times", allocs)
-	}
-	for i := 0; i < 32; i++ {
-		term := fmt.Sprintf("d%02d", i)
-		after[term] = uint16(i + 3)
-		want = append(want, term)
-	}
-	var scratch [16]string
-	if got := unionSortedExactDiffTerms(scratch[:0], after, before); !slices.Equal(got, want) {
-		t.Fatal(got)
-	}
 }

@@ -73,12 +73,19 @@ func (e *PrimaryExactPackEncoder) Reset() {
 	}
 }
 
+// PrimaryExactPackHasRoom reports whether a pack of members leaves with used
+// bytes takes another one, when all of them may have leafCap bytes.
+func PrimaryExactPackHasRoom(members, used, leaf, leafCap int) bool {
+	return leaf > 0 && members < PrimaryExactPackMaxMembers && leaf <= leafCap-used &&
+		PrimaryExactPackEnvelopeBytes+PrimaryExactPackHeaderBytes+
+			(members+1)*PrimaryExactPackMemberBytes+used+leaf <= PrimaryExactPackMaxDecodedBytes
+}
+
 func (e *PrimaryExactPackEncoder) Append(indexID uint32, leaf []byte) error {
 	if e == nil {
 		return ErrPrimaryExactPackBounds
 	}
-	used := PrimaryExactPackEnvelopeBytes + PrimaryExactPackHeaderBytes + (len(e.members)+1)*PrimaryExactPackMemberBytes + len(e.leaves) + len(leaf)
-	if len(leaf) == 0 || len(e.members) >= e.memberCap || len(leaf) > e.leafCap-len(e.leaves) || used > PrimaryExactPackMaxDecodedBytes {
+	if len(e.members) >= e.memberCap || !PrimaryExactPackHasRoom(len(e.members), len(e.leaves), len(leaf), e.leafCap) {
 		return ErrPrimaryExactPackBounds
 	}
 	offset := len(e.leaves)

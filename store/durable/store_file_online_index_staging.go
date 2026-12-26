@@ -1,9 +1,11 @@
 package durable
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/pageio"
@@ -17,8 +19,8 @@ import (
 // hold grew with the index, and the transaction's fixed page arena bounded
 // how large an index could be built at all.
 //
-// The build now measures the packs of its prepared base off the writer,
-// reserves exactly that many bytes and logical IDs at the file end in one
+// The build now compresses the packs of its prepared base off the writer, on
+// all cores, reserves exactly their bytes and logical IDs at the file end in one
 // short commit, and writes the packs into the reserved region without the
 // writer. The root names the region (StateRoot.StagingRegion) for as long as
 // it exists. The region is neither reachable nor free: no allocator, free-log
@@ -30,9 +32,8 @@ import (
 // reference it. Pages carry the reservation's generation, which is at or
 // below every root that can name them.
 
-// onlineIndexStagingBatchBytes bounds the off-writer write buffer. Packs are
-// written in offset order, so one positional write covers many of them.
-const onlineIndexStagingBatchBytes = 1 << 20
+// onlineIndexStagingBatchBytes is how much one positional write covers.
+const onlineIndexStagingBatchBytes = 256 << 10
 
 // onlineIndexAfterStageHook runs, in tests, after a build wrote its packs into
 // the staging region and before it takes the writer to close. An error
@@ -49,134 +50,118 @@ type onlineIndexStaging struct {
 	written []storeio.PageRef
 }
 
-// onlineIndexStagingSink places packs contiguously from a base offset. With
-// no file it only measures, so the reservation can be exact; the second pass
-// over the same leaves produces byte-identical extents.
-type onlineIndexStagingSink struct {
-	c          *Table
-	measure    bool
-	base       uint64
-	limit      uint64
-	generation uint64
-	nextID     uint64
-	idLimit    uint64
-	used       uint64
-	pages      uint64
-	buffer     []byte
-	bufferAt   uint64
-	page       onlineIndexStagingPage
-	written    []storeio.PageRef
+// onlineIndexPack is one pack of the leaves [first, end).
+type onlineIndexPack struct {
+	first, end int
+	wire       []byte
+	offset     uint64 // in the region
+	extent     uint32
 }
 
-type onlineIndexStagingPage struct {
-	sink  *onlineIndexStagingSink
-	ref   storeio.PageRef
-	bytes []byte
-}
-
-func (p *onlineIndexStagingPage) Bytes() []byte        { return p.bytes }
-func (p *onlineIndexStagingPage) Ref() storeio.PageRef { return p.ref }
-func (p *onlineIndexStagingPage) Stage() error {
-	s := p.sink
-	if s.measure {
-		return nil
-	}
-	header, _, err := storeio.OpenPage(p.bytes)
-	if err != nil {
-		return err
-	}
-	if header.StoreID != s.c.storeID || header.Generation != s.generation ||
-		header.LogicalID != p.ref.LogicalID || header.Kind != p.ref.Kind ||
-		header.PageSize != p.ref.Length {
-		return fmt.Errorf("%w: staged index page identity", storeio.ErrInvalidWrite)
-	}
-	s.written = append(s.written, p.ref)
-	return nil
-}
-
-func (s *onlineIndexStagingSink) AllocatePage(
-	kind storeio.PageKind, length uint32, logicalID uint64,
-) (storeio.PrimaryGraphBuildPage, error) {
-	if length == 0 || logicalID != 0 {
-		return nil, storeio.ErrInvalidWrite
-	}
-	if !s.measure {
-		if uint64(length) > s.limit-s.used || s.nextID >= s.idLimit {
-			return nil, fmt.Errorf("%w: staged index exceeds its reservation", storeio.ErrInvalidWrite)
+// encodeOnlineIndexPacks compresses the leaves into packs and places them one
+// after another. It returns them and the bytes they take.
+func (c *Table) encodeOnlineIndexPacks(indexID uint32, leaves []primaryExactLeaf) ([]onlineIndexPack, uint64, error) {
+	pageSize, maxPageSize := uint32(c.options.PageSize), uint32(c.options.MaxPageSize)
+	limit := storeio.IndexTermLeafPackCutBudget(maxPageSize)
+	var packs []onlineIndexPack
+	used := 0
+	for i := range leaves {
+		size := len(leaves[i].encoded)
+		if len(leaves[i].firstKey) == 0 || !storeio.PrimaryExactPackHasRoom(0, 0, size, limit) {
+			return nil, 0, storeio.ErrInvalidWrite
 		}
-		if len(s.buffer)+int(length) > cap(s.buffer) {
-			if err := s.flush(); err != nil {
-				return nil, err
+		last := len(packs) - 1
+		if last < 0 || !storeio.PrimaryExactPackHasRoom(i-packs[last].first, used, size, limit) {
+			packs = append(packs, onlineIndexPack{first: i})
+			last, used = last+1, 0
+		}
+		packs[last].end = i + 1
+		used += size
+	}
+	workers := runtime.GOMAXPROCS(0)
+	encoders := make([]struct {
+		storeio.PrimaryExactPackEncoder
+		wire []byte
+	}, workers)
+	err := eachInParallel(workers, len(packs), func(worker, i int) (err error) {
+		encoder, pack := &encoders[worker], &packs[i]
+		if encoder.wire == nil {
+			if err := encoder.Prepare(storeio.PrimaryExactPackMaxMembers, limit); err != nil {
+				return err
+			}
+			encoder.wire = make([]byte, 0, storeio.PrimaryExactPackMaxPayloadBytes)
+		}
+		encoder.Reset()
+		for at := pack.first; at < pack.end; at++ {
+			if err := encoder.Append(indexID, leaves[at].encoded); err != nil {
+				return err
 			}
 		}
-	}
-	at := len(s.buffer)
-	if s.measure {
-		at = 0
-		s.buffer = s.buffer[:0]
-	}
-	if cap(s.buffer)-at < int(length) {
-		s.buffer = slices.Grow(s.buffer[:at], int(length))
-	}
-	s.buffer = s.buffer[:at+int(length)]
-	bytes := s.buffer[at : at+int(length)]
-	clear(bytes)
-	s.page = onlineIndexStagingPage{
-		sink: s,
-		ref: storeio.PageRef{
-			Offset: s.base + s.used, LogicalID: s.nextID,
-			Generation: s.generation, Length: length, Kind: kind,
-		},
-		bytes: bytes,
-	}
-	s.used += uint64(length)
-	s.nextID++
-	s.pages++
-	return &s.page, nil
-}
-
-// flush writes the buffered packs at their region offsets.
-func (s *onlineIndexStagingSink) flush() error {
-	for at := 0; at < len(s.buffer); {
-		n, err := s.c.file.WriteAt(s.buffer[at:], int64(s.bufferAt)+int64(at))
-		if err != nil {
+		if encoder.wire, err = encoder.Encode(encoder.wire[:0], int(pageSize)); err != nil {
 			return err
 		}
-		if n == 0 {
-			return fmt.Errorf("%w: zero-length staging write", storeio.ErrInvalidWrite)
+		var ok bool
+		if pack.extent, ok = primaryExactPackExtent(len(encoder.wire), pageSize, maxPageSize); !ok {
+			return fmt.Errorf("%w: exact pack extent", storeio.ErrPrimaryExactIndexCorrupt)
 		}
-		at += n
+		pack.wire = bytes.Clone(encoder.wire)
+		return nil
+	})
+	total := uint64(0)
+	for i := range packs {
+		packs[i].offset = total
+		total += uint64(packs[i].extent)
 	}
-	s.bufferAt += uint64(len(s.buffer))
-	s.buffer = s.buffer[:0]
-	return nil
+	return packs, total, err
 }
 
-func (s *onlineIndexStagingSink) StoreIdentity() [16]byte    { return s.c.storeID }
-func (s *onlineIndexStagingSink) BuildGeneration() uint64    { return s.generation }
-func (s *onlineIndexStagingSink) BuildFileEnd() uint64       { return s.base + s.limit }
-func (s *onlineIndexStagingSink) BuildNextLogicalID() uint64 { return s.nextID }
-func (s *onlineIndexStagingSink) MaxBuildPageBytes() int     { return int(s.c.options.MaxPageSize) }
-
-// stageOnlineIndexLeaves packs leaves through sink. It assigns region refs to
-// every leaf when sink writes, and restores unassigned refs after measuring.
-func (c *Table) stageOnlineIndexLeaves(
-	sink *onlineIndexStagingSink, indexID uint32, leaves []primaryExactLeaf,
-	encoder *storeio.PrimaryExactPackEncoder, wire *[]byte,
-) error {
-	_, err := stagePackedExactLeaves(
-		sink, uint32(c.options.PageSize), uint32(c.options.MaxPageSize),
-		indexID, leaves, nil, encoder, wire,
-	)
-	if sink.measure || err != nil {
-		for i := range leaves {
-			leaves[i].ref, leaves[i].member = storeio.PageRef{}, 0
+// writeOnlineIndexPacks writes the packs into their region and returns their
+// references.
+func (c *Table) writeOnlineIndexPacks(
+	staging *onlineIndexStaging, packs []onlineIndexPack, leaves []primaryExactLeaf,
+) ([]storeio.PageRef, error) {
+	var writes []int // the first pack of each
+	for i := range packs {
+		if len(writes) == 0 || packs[i].offset+uint64(packs[i].extent)-packs[writes[len(writes)-1]].offset > onlineIndexStagingBatchBytes {
+			writes = append(writes, i)
 		}
 	}
-	return err
+	workers := runtime.GOMAXPROCS(0)
+	buffers := make([][]byte, workers)
+	refs := make([]storeio.PageRef, len(packs))
+	return refs, eachInParallel(workers, len(writes), func(worker, w int) error {
+		first, end := writes[w], len(packs)
+		if w+1 < len(writes) {
+			end = writes[w+1]
+		}
+		buffer := buffers[worker][:0]
+		for i := first; i < end; i++ {
+			pack := &packs[i]
+			at := len(buffer)
+			buffer = slices.Grow(buffer, int(pack.extent))[:at+int(pack.extent)]
+			page := buffer[at:]
+			clear(page)
+			refs[i] = storeio.PageRef{
+				Offset: staging.region.Offset + pack.offset, LogicalID: staging.firstID + uint64(i),
+				Generation: staging.generation, Length: pack.extent, Kind: storeio.PagePrimaryExactPack,
+			}
+			if _, err := storeio.EncodePrimaryExactPackPage(
+				page, c.storeID, staging.generation, refs[i].LogicalID, pack.wire,
+			); err != nil {
+				return err
+			}
+			pack.wire = nil
+			for at := pack.first; at < pack.end; at++ {
+				leaves[at].ref, leaves[at].member = refs[i], uint16(at-pack.first)
+			}
+		}
+		buffers[worker] = buffer
+		_, err := c.file.WriteAt(buffer, int64(refs[first].Offset))
+		return err
+	})
 }
 
-// stageOnlineIndexOffWriter measures, reserves and writes the target index's
+// stageOnlineIndexOffWriter encodes, reserves and writes the target index's
 // packs of a prepared base. Only the reservation commit holds the writer.
 // The returned staging is owned by the caller, which must hand it to the
 // publication or release it.
@@ -195,21 +180,16 @@ func (c *Table) stageOnlineIndexOffWriter(
 			return nil, storeio.ErrInvalidWrite
 		}
 	}
-	var encoder storeio.PrimaryExactPackEncoder
-	var wire []byte
-	measure := onlineIndexStagingSink{c: c, measure: true, generation: 1, nextID: 1}
-	if err := c.stageOnlineIndexLeaves(&measure, targetID, leaves, &encoder, &wire); err != nil {
+	packs, size, err := c.encodeOnlineIndexPacks(targetID, leaves)
+	if err != nil {
 		return nil, err
-	}
-	if measure.used == 0 {
-		return nil, nil
 	}
 
 	owner.lock(c)
-	staging, err := c.reserveOnlineIndexStagingLocked(owner, measure.used, measure.pages)
+	staging, err := c.reserveOnlineIndexStagingLocked(owner, size, uint64(len(packs)))
 	if err != nil {
 		if err = owner.relieve(c, err); err == nil {
-			staging, err = c.reserveOnlineIndexStagingLocked(owner, measure.used, measure.pages)
+			staging, err = c.reserveOnlineIndexStagingLocked(owner, size, uint64(len(packs)))
 		}
 	}
 	owner.unlock(c)
@@ -217,18 +197,7 @@ func (c *Table) stageOnlineIndexOffWriter(
 		return nil, err
 	}
 
-	sink := onlineIndexStagingSink{
-		c: c, base: staging.region.Offset, limit: staging.region.Length,
-		generation: staging.generation,
-		nextID:     staging.firstID, idLimit: staging.firstID + staging.ids,
-		buffer:   make([]byte, 0, max(onlineIndexStagingBatchBytes, int(c.options.MaxPageSize))),
-		bufferAt: staging.region.Offset,
-		written:  make([]storeio.PageRef, 0, measure.pages),
-	}
-	err = c.stageOnlineIndexLeaves(&sink, targetID, leaves, &encoder, &wire)
-	if err == nil {
-		err = sink.flush()
-	}
+	staging.written, err = c.writeOnlineIndexPacks(staging, packs, leaves)
 	if err == nil {
 		// The publication's own checkpoint barrier covers these writes on
 		// every device backend today, but a per-write data-sync backend would
@@ -236,10 +205,6 @@ func (c *Table) stageOnlineIndexOffWriter(
 		// durability independent of how the committer syncs its own pages.
 		err = pageio.DataSync(c.file)
 	}
-	if err == nil && (sink.used != staging.region.Length || sink.pages != staging.ids) {
-		err = fmt.Errorf("%w: staged index pages differ from their measurement", storeio.ErrInvalidWrite)
-	}
-	staging.written = sink.written
 	if err != nil {
 		for i := range leaves {
 			leaves[i].ref, leaves[i].member = storeio.PageRef{}, 0

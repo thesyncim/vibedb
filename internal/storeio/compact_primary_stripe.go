@@ -4134,6 +4134,51 @@ func (v *CompactPrimaryStripeView) AppendResolvedHole(
 	return dst, false, false
 }
 
+// CompactScalarColumn reads the scalar at one path from every row of a leaf.
+type CompactScalarColumn struct {
+	stream compactStreamView
+	absent bool
+}
+
+// OpenScalarColumn prepares the column at the resolver's path. It reports false
+// when the rows differ in shape, keep values elsewhere or have more than a
+// scalar at the path; their documents must then be read.
+func (v *CompactPrimaryStripeView) OpenScalarColumn(resolver *UnifiedHoleResolver) (column CompactScalarColumn, ok bool) {
+	if v == nil || v.hasUnion || v.shapeCount != 1 || len(v.overflow) != 0 {
+		return column, false
+	}
+	entry, ok := v.shapeEntry(0)
+	if !ok {
+		return column, false
+	}
+	hole := resolver.resolveCompactTemplate(entry.template)
+	if hole == UnifiedHoleAbsent {
+		return CompactScalarColumn{absent: true}, true
+	}
+	if hole < 0 || hole >= entry.template.holes {
+		return column, false
+	}
+	streamRaw := entry.streamRaw
+	for at := 0; ; at++ {
+		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
+		if !admitted {
+			return column, false
+		}
+		if at == hole {
+			return CompactScalarColumn{stream: stream}, true
+		}
+		streamRaw = streamRaw[stream.encoded:]
+	}
+}
+
+// Absent reports that no row has a value.
+func (c *CompactScalarColumn) Absent() bool { return c.absent }
+
+// AppendValue appends the JSON of a row's value to dst.
+func (c *CompactScalarColumn) AppendValue(dst []byte, row int) ([]byte, bool) {
+	return c.stream.appendValue(dst, row)
+}
+
 func (v *CompactPrimaryStripeView) ResolveHoles(
 	dst []int,
 	resolver *UnifiedHoleResolver,

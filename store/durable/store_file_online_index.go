@@ -5,12 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	mathbits "math/bits"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // ErrIndexBuildInProgress reports a second online index declaration against a
@@ -19,96 +17,22 @@ var ErrIndexBuildInProgress = errors.New(
 	"vibedb: durable table index build is already in progress",
 )
 
-type onlineIndexBucket struct {
-	ref            storeio.PageRef
-	overlayVersion uint64
-	live           [4]uint64
-	terms          map[string]uint16
-	termMasks      [][4]uint64
-	keyArena       []byte
-}
-
-type onlineIndexTermEntry struct {
-	key    string
-	termID uint16
-}
-
-type onlineIndexTermSource struct {
-	bucket    storeio.BucketID
-	entries   []onlineIndexTermEntry
-	termMasks [][4]uint64
-	at        int
-}
-
-type onlineIndexTermHeap struct {
-	sources []onlineIndexTermSource
-	order   []int
-}
-
-func (h *onlineIndexTermHeap) less(left, right int) bool {
-	a := &h.sources[h.order[left]]
-	b := &h.sources[h.order[right]]
-	aKey := a.entries[a.at].key
-	bKey := b.entries[b.at].key
-	return aKey < bKey || aKey == bKey && a.bucket < b.bucket
-}
-
-func (h *onlineIndexTermHeap) push(source int) {
-	h.order = append(h.order, source)
-	at := len(h.order) - 1
-	for at > 0 {
-		parent := (at - 1) >> 1
-		if !h.less(at, parent) {
-			break
-		}
-		h.order[at], h.order[parent] = h.order[parent], h.order[at]
-		at = parent
-	}
-}
-
-func (h *onlineIndexTermHeap) pop() int {
-	source := h.order[0]
-	last := len(h.order) - 1
-	h.order[0] = h.order[last]
-	h.order = h.order[:last]
-	at := 0
-	for {
-		left := at*2 + 1
-		if left >= len(h.order) {
-			break
-		}
-		smallest := left
-		if right := left + 1; right < len(h.order) &&
-			h.less(right, left) {
-			smallest = right
-		}
-		if !h.less(smallest, at) {
-			break
-		}
-		h.order[at], h.order[smallest] =
-			h.order[smallest], h.order[at]
-		at = smallest
-	}
-	return source
-}
-
 type onlineIndexBuild struct {
 	exact    *store.ExactIndex
 	unique   bool
 	buckets  map[storeio.BucketID]onlineIndexBucket
 	nextRank int
-	// uniqueOwners names, for a unique build, the one bucket holding each
-	// non-exempt term when validateUnique last succeeded, stored in pointer-free
-	// noscan flat slabs so GC never scans per-term string headers.
-	uniqueOwners onlineUniqueOwners
+	// order is that of the buckets' terms, for as long as none has changed since
+	// validateUnique needed it.
+	order *onlineIndexOrder
+	// owners names the bucket with each term of a unique build.
+	owners onlineUniqueOwners
 	// uniqueDuplicate is the term a failed validateUnique found on more than
 	// one row, with the rows each bucket held. The closing step decides from
 	// the moved buckets alone whether the duplicate is still current.
-	splitKey            []byte
 	uniqueDuplicate     string
 	uniqueDuplicateRows map[storeio.BucketID]int
-	overflowScratch     []byte
-	valueScratch        []byte
+	scratch             onlineIndexScratch
 }
 
 const onlineIndexRouteCheckBudget = 64
@@ -309,7 +233,18 @@ func (c *Table) createIndexOwned(
 			map[storeio.BucketID]onlineIndexBucket, routeCount,
 		),
 	}
-	// Scan every bucket once without holding the writer across buckets.
+	// Leaves of a table without exact indexes may hold more rows than postings
+	// address. Split those first, so that the scan meets each leaf once.
+	owner.lock(c)
+	err = c.repartitionPrimaryForExactIndexOwnedLocked(ctx, owner)
+	owner.unlock(c)
+	if err != nil {
+		return store.IndexInfo{}, err
+	}
+	if err := build.scanSettled(ctx, c, owner); err != nil {
+		return store.IndexInfo{}, err
+	}
+	// Scan the other buckets one by one under the writer.
 	for {
 		if err := ctx.Err(); err != nil {
 			return store.IndexInfo{}, err
@@ -681,7 +616,11 @@ func (c *Table) repartitionPrimaryForExactIndexOwnedLocked(
 		if err := owner.checkpointIfDue(c); err != nil {
 			return err
 		}
-		if err := c.partitionPrimaryLeafForIndex(splitKey); err != nil {
+		handled, err := c.partitionPrimaryTabletForIndex(splitKey)
+		if err == nil && !handled {
+			err = c.partitionPrimaryLeafForIndex(splitKey)
+		}
+		if err != nil {
 			if err = owner.relieve(c, err); err != nil {
 				return err
 			}
@@ -760,7 +699,7 @@ func (b *onlineIndexBuild) reconcileOneLocked(
 			// The split replaces the routing vector; the pass continues from
 			// the same rank over the new vector.
 			b.nextRank--
-			return false, c.partitionPrimaryLeafForIndex(b.splitKey)
+			return false, c.partitionPrimaryLeafForIndex(b.scratch.splitKey)
 		}
 		if err != nil {
 			return false, err
@@ -796,29 +735,34 @@ func (b *onlineIndexBuild) scanBucket(
 	router *storeio.ResidentPrimaryRouter,
 	route storeio.ResidentPrimaryRoute,
 ) (onlineIndexBucket, error) {
-	bucket := onlineIndexBucket{
-		ref: route.Ref,
-		overlayVersion: c.overlay().bucketVersion(
-			route.Bucket, state.root.Generation,
-		),
-		terms:     make(map[string]uint16, 32),
-		termMasks: make([][4]uint64, 0, 32),
-		keyArena:  make([]byte, 0, 1024),
-	}
 	lease, err := router.AcquireLeaf(c.cache, route)
 	if err != nil {
 		return onlineIndexBucket{}, err
 	}
 	defer lease.Release()
+	return b.scanLeaf(c, state, &lease, route, c.overlay(), &b.scratch)
+}
+
+// scanLeaf derives the terms of a leaf and of its rows in overlay, which is nil
+// when none wait. It then needs no writer.
+func (b *onlineIndexBuild) scanLeaf(
+	c *Table, state *fileStoreState, lease *storeio.PageLease, route storeio.ResidentPrimaryRoute,
+	overlay *primaryUnifiedOverlay, work *onlineIndexScratch,
+) (bucket onlineIndexBucket, err error) {
+	bucket.ref = route.Ref
+	if overlay != nil {
+		bucket.overlayVersion = overlay.bucketVersion(route.Bucket, state.root.Generation)
+	}
+	work.reset()
 	var (
 		components [store.MaxIndexColumns]storeio.IndexTermComponent
 		canonical  [storeio.IndexTermMaxKeyBytes]byte
-		overflow   = b.overflowScratch[:0]
-		scratch    = b.valueScratch[:0]
+		overflow   = work.overflow[:0]
+		scratch    = work.value[:0]
 	)
 	defer func() {
-		b.overflowScratch = overflow[:0]
-		b.valueScratch = scratch[:0]
+		work.overflow = overflow[:0]
+		work.value = scratch[:0]
 	}()
 	bounds := c.primaryLeafBounds(state)
 	visit := func(slot uint8, raw []byte, outOfLine bool) error {
@@ -842,24 +786,7 @@ func (b *onlineIndexBuild) scanBucket(
 		if termErr != nil || !present {
 			return termErr
 		}
-		identity := byteview.String(key)
-		termID, exists := bucket.terms[identity]
-		if !exists {
-			if len(bucket.termMasks) == int(^uint16(0)) {
-				return storeio.ErrInvalidWrite
-			}
-			termID = uint16(len(bucket.termMasks))
-			start := len(bucket.keyArena)
-			bucket.keyArena = append(bucket.keyArena, key...)
-			stored := byteview.String(
-				bucket.keyArena[start:len(bucket.keyArena):len(bucket.keyArena)],
-			)
-			bucket.terms[stored] = termID
-			bucket.termMasks = append(
-				bucket.termMasks, [4]uint64{},
-			)
-		}
-		bucket.termMasks[termID][quadrant] |= bit
+		work.add(key, slot)
 		return nil
 	}
 	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
@@ -877,18 +804,31 @@ func (b *onlineIndexBuild) scanBucket(
 		if !decoded {
 			return onlineIndexBucket{}, storeio.ErrCommonPrimaryLeafCorrupt
 		}
-		b.splitKey = append(b.splitKey[:0], key...)
+		work.splitKey = append(work.splitKey[:0], key...)
 		return onlineIndexBucket{}, errOnlineIndexWideBucket
 	}
-	overlay := c.overlay()
 	var overlayIndexes [storeio.CommonPrimaryLeafWideSlots]uint32
-	overlayCount, overlayErr := overlay.latestBucketRecords(
-		&overlayIndexes, route.Bucket, state.root.Generation,
-	)
-	if overlayErr != nil {
-		return onlineIndexBucket{}, errors.Join(
-			storeio.ErrPrimaryExactIndexCorrupt, overlayErr,
+	if overlay == nil {
+		if done, err := b.scanColumns(&stripe, &bucket.live, work); err != nil {
+			return onlineIndexBucket{}, err
+		} else if done {
+			bucket.postings, bucket.keys = work.postings()
+			return bucket, nil
+		}
+		work.reset()
+		bucket.live = [4]uint64{}
+	}
+	overlayCount := 0
+	if overlay != nil {
+		var overlayErr error
+		overlayCount, overlayErr = overlay.latestBucketRecords(
+			&overlayIndexes, route.Bucket, state.root.Generation,
 		)
+		if overlayErr != nil {
+			return onlineIndexBucket{}, errors.Join(
+				storeio.ErrPrimaryExactIndexCorrupt, overlayErr,
+			)
+		}
 	}
 	baseRank, overlayAt := 0, 0
 	var keyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
@@ -967,7 +907,7 @@ func (b *onlineIndexBuild) scanBucket(
 			baseRank++
 		}
 	}
-	_ = scratch
+	bucket.postings, bucket.keys = work.postings()
 	return bucket, nil
 }
 
@@ -1071,23 +1011,10 @@ func (b *onlineIndexBuild) prepareResident(
 		}
 	}
 	fresh.live = newPrimaryLiveTableWords(live)
-	terms, err := c.buildOnlineIndexTerms(
-		b.buckets, func(tileID uint32) bool {
-			_, ok := fresh.live.lookupWord(tileID)
-			return ok
-		},
-	)
-	if err != nil {
-		return primaryExactPrepared{}, err
-	}
 	fresh.baseGen = 0
 	for candidateID, candidateIndex := range candidate.indexes {
 		if uint32(candidateID) == targetID {
-			leaves, cutErr := c.foldEmitCutLeaves(
-				fresh, terms,
-				storeio.IndexTermLeafPackCutBudget(uint32(c.options.MaxPageSize)),
-				fresh.exact[candidateID].leaves[:0], false,
-			)
+			leaves, cutErr := b.cutLeaves(c, fresh, fresh.exact[candidateID].leaves[:0])
 			if cutErr != nil {
 				return primaryExactPrepared{}, cutErr
 			}
@@ -1114,261 +1041,6 @@ func (b *onlineIndexBuild) prepareResident(
 		)
 	}
 	return primaryExactPrepared{active: true, epoch: fresh}, nil
-}
-
-// buildOnlineIndexTerms merges sorted per-bucket contributions directly
-// into the canonical codec input. It deliberately avoids constructing a second
-// complete term->tile map: temporary space is the sorted string headers, the
-// merge heap (one entry per leaf), and the final cutter input.
-func (c *Table) buildOnlineIndexTerms(
-	buckets map[storeio.BucketID]onlineIndexBucket,
-	hasLive func(tileID uint32) bool,
-) ([]storeio.IndexTermLeafTerm, error) {
-	totalContributions := 0
-	totalPostings := 0
-	for _, bucket := range buckets {
-		if len(bucket.terms) == 0 {
-			continue
-		}
-		totalContributions += len(bucket.terms)
-		for _, masks := range bucket.termMasks {
-			for _, bits := range masks {
-				if bits != 0 {
-					totalPostings++
-				}
-			}
-		}
-	}
-	if totalContributions == 0 {
-		return nil, nil
-	}
-	allEntries := make([]onlineIndexTermEntry, 0, totalContributions)
-	heap := onlineIndexTermHeap{
-		sources: make([]onlineIndexTermSource, 0, len(buckets)),
-		order:   make([]int, 0, len(buckets)),
-	}
-	for bucketID, bucket := range buckets {
-		if len(bucket.terms) == 0 {
-			continue
-		}
-		start := len(allEntries)
-		for key, termID := range bucket.terms {
-			if int(termID) >= len(bucket.termMasks) {
-				return nil, storeio.ErrPrimaryExactIndexCorrupt
-			}
-			allEntries = append(allEntries, onlineIndexTermEntry{
-				key:    key,
-				termID: termID,
-			})
-		}
-		entries := allEntries[start:len(allEntries):len(allEntries)]
-		slices.SortFunc(entries, func(a, b onlineIndexTermEntry) int {
-			if a.key < b.key {
-				return -1
-			}
-			if a.key > b.key {
-				return 1
-			}
-			return 0
-		})
-		sourceID := len(heap.sources)
-		heap.sources = append(heap.sources, onlineIndexTermSource{
-			bucket: bucketID, entries: entries, termMasks: bucket.termMasks,
-		})
-		heap.push(sourceID)
-	}
-	if len(heap.order) == 0 {
-		return nil, nil
-	}
-
-	terms := make(
-		[]storeio.IndexTermLeafTerm, 0, min(totalContributions, 1024),
-	)
-	// Postings outnumber unique terms but their exact count is already known
-	// from the contribution walk. One flat arena removes an allocation per
-	// high-cardinality term without reserving a worst-case term×tile matrix.
-	allPostings := make(
-		[]storeio.IndexTermLeafPosting, 0, totalPostings,
-	)
-	for len(heap.order) != 0 {
-		sourceID := heap.pop()
-		source := &heap.sources[sourceID]
-		key := source.entries[source.at].key
-		postingStart := len(allPostings)
-		for {
-			masks := source.termMasks[source.entries[source.at].termID]
-			for quadrant, bits := range masks {
-				if bits == 0 {
-					continue
-				}
-				tileID := uint32(source.bucket)<<2 | uint32(quadrant)
-				if !hasLive(tileID) {
-					return nil, storeio.ErrPrimaryExactIndexCorrupt
-				}
-				// Ordered-primary postings are chunk-0-only by construction.
-				// Supplying that fact lets the canonical leaf builder choose
-				// its direct codec without materializing a component payload,
-				// exactly like the streamed checkpoint fold.
-				allPostings = append(allPostings, storeio.IndexTermLeafPosting{
-					Posting: storeio.TermPosting{
-						TileID: tileID,
-						Rows:   uint16(mathbits.OnesCount64(bits)),
-					},
-					Live:       &primaryExactChunk0LiveSentinel,
-					Chunk0Bits: bits, Chunk0Only: true,
-				})
-			}
-			source.at++
-			if source.at < len(source.entries) {
-				heap.push(sourceID)
-			}
-			if len(heap.order) == 0 {
-				break
-			}
-			next := &heap.sources[heap.order[0]]
-			if next.entries[next.at].key != key {
-				break
-			}
-			sourceID = heap.pop()
-			source = &heap.sources[sourceID]
-		}
-		record, ok := storeio.OpenIndexTermKeyRecord(
-			c.storeID, byteview.Bytes(key),
-		)
-		if !ok {
-			return nil, fmt.Errorf(
-				"%w: canonical exact term", storeio.ErrInvalidWrite,
-			)
-		}
-		terms = append(terms, storeio.IndexTermLeafTerm{
-			Key:      record,
-			Postings: allPostings[postingStart:len(allPostings):len(allPostings)],
-		})
-	}
-	return terms, nil
-}
-
-// validateUnique performs a k-way merge over the per-primary-leaf canonical
-// terms captured by the stable online build. It caps the row count at two and
-// therefore does not need a second term-to-posting map. SQL unique constraints
-// permit any number of rows when at least one compound component is NULL.
-func (b *onlineIndexBuild) validateUnique() error {
-	totalContributions := 0
-	for _, bucket := range b.buckets {
-		totalContributions += len(bucket.terms)
-	}
-	var owners onlineUniqueOwners
-	owners.reserve(totalContributions)
-	if totalContributions == 0 {
-		b.uniqueOwners = owners
-		return nil
-	}
-	allEntries := make([]onlineIndexTermEntry, 0, totalContributions)
-	heap := onlineIndexTermHeap{
-		sources: make([]onlineIndexTermSource, 0, len(b.buckets)),
-		order:   make([]int, 0, len(b.buckets)),
-	}
-	for bucketID, bucket := range b.buckets {
-		if len(bucket.terms) == 0 {
-			continue
-		}
-		start := len(allEntries)
-		for key, termID := range bucket.terms {
-			if int(termID) >= len(bucket.termMasks) {
-				return storeio.ErrPrimaryExactIndexCorrupt
-			}
-			allEntries = append(allEntries, onlineIndexTermEntry{
-				key:    key,
-				termID: termID,
-			})
-		}
-		entries := allEntries[start:len(allEntries):len(allEntries)]
-		slices.SortFunc(entries, func(a, b onlineIndexTermEntry) int {
-			if a.key < b.key {
-				return -1
-			}
-			if a.key > b.key {
-				return 1
-			}
-			return 0
-		})
-		sourceID := len(heap.sources)
-		heap.sources = append(heap.sources, onlineIndexTermSource{
-			bucket: bucketID, entries: entries, termMasks: bucket.termMasks,
-		})
-		heap.push(sourceID)
-	}
-
-	for len(heap.order) != 0 {
-		sourceID := heap.pop()
-		source := &heap.sources[sourceID]
-		key := source.entries[source.at].key
-		arity, containsNull, valid := primaryExactTermArityAndNull(
-			byteview.Bytes(key),
-		)
-		if !valid {
-			return fmt.Errorf(
-				"%w: canonical exact term", storeio.ErrInvalidWrite,
-			)
-		}
-		exempt := containsNull || arity != int(b.exact.N)
-		rows := 0
-		owner := source.bucket
-		for {
-			if !exempt && rows == 0 {
-				owner = source.bucket
-			}
-			if !exempt && rows < 2 {
-				for _, bits := range source.termMasks[source.entries[source.at].termID] {
-					rows += mathbits.OnesCount64(bits)
-					if rows > 1 {
-						break
-					}
-				}
-			}
-			source.at++
-			if source.at < len(source.entries) {
-				heap.push(sourceID)
-			}
-			if len(heap.order) == 0 {
-				break
-			}
-			next := &heap.sources[heap.order[0]]
-			if next.entries[next.at].key != key {
-				break
-			}
-			sourceID = heap.pop()
-			source = &heap.sources[sourceID]
-		}
-		if !containsNull && rows > 1 {
-			b.recordDuplicate(key)
-			return fmt.Errorf(
-				"%w: duplicate canonical term",
-				store.ErrUniqueIndexViolation,
-			)
-		}
-		if !exempt && rows == 1 {
-			owners.set(byteview.Bytes(key), owner)
-		}
-	}
-	b.uniqueOwners = owners
-	return nil
-}
-
-// encodeOnlineIndexBuckets preserves the single-leaf oracle used by focused
-// merge tests. Production online index creation sends the same ordered terms
-// through the shared deterministic cutter.
-func (c *Table) encodeOnlineIndexBuckets(
-	buckets map[storeio.BucketID]onlineIndexBucket,
-	liveLookup storeio.IndexTermLeafLiveLookup,
-) ([]byte, error) {
-	terms, err := c.buildOnlineIndexTerms(buckets, func(tileID uint32) bool {
-		return liveLookup(tileID) != nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return storeio.AppendIndexTermLeaf(nil, c.storeID, terms)
 }
 
 func (c *Table) publishOnlineIndexLocked(
