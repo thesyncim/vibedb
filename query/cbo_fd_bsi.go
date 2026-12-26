@@ -932,19 +932,7 @@ func EstimateExactCardinality(
 
 	// Fast path 0: pure RoaringView intersection without 32 KB stack zeroing or CRC32C.
 	if bmCount > 0 && colCount == 0 {
-		for i := range bmCount {
-			sc.bmOrder[i] = i
-		}
-		for i := 1; i < bmCount; i++ {
-			key := sc.bmOrder[i]
-			kc := sc.bmPtrs[key].Count()
-			j := i - 1
-			for j >= 0 && sc.bmPtrs[sc.bmOrder[j]].Count() > kc {
-				sc.bmOrder[j+1] = sc.bmOrder[j]
-				j--
-			}
-			sc.bmOrder[j+1] = key
-		}
+		sortBitmapOrder(sc, bmCount)
 		first := sc.bmPtrs[sc.bmOrder[0]]
 		if first.Count() == 0 {
 			exact = 0
@@ -953,105 +941,36 @@ func EstimateExactCardinality(
 		} else if bmCount == 2 {
 			exact = vrp1CountAndFast(first, sc.bmPtrs[sc.bmOrder[1]], totalRows, sc)
 		} else {
-			exact = vrp1CountAndManyFast(sc.bmPtrs[:bmCount], sc.bmOrder[:bmCount], totalRows, sc)
+			exact = vrp1CountAndManyFast(&sc.bmPtrs, bmCount, sc.bmOrder[:bmCount], totalRows, sc)
 		}
-		indep := indepEstimateRows(stats, preds, totalRows)
-		exactF := float64(exact)
-		denom, num := indep, exactF
-		if denom < 1 {
-			denom = 1
-		}
-		if num < 1 {
-			num = 1
-		}
-		skew := num / denom
-		if denom > num {
-			skew = denom / num
-		}
-		return BSICardEstimate{
-			ExactRows:        exact,
-			TotalRows:        totalRows,
-			ExactSelectivity: clamp01(exactF / float64(totalRows)),
-			IndepRows:        indep,
-			SkewFactor:       skew,
-			UsedBSI:          true,
-			Empty:            exact == 0,
-			PredsEvaluated:   len(preds),
-		}, true
+		return finalizeBSICardEstimate(stats, preds, totalRows, exact), true
 	}
 
 	// Fast path 0b: pure live BSI1 conjunction evaluated chunk-by-chunk directly
 	// on L1-resident [1024]uint64 words — zero VRP1 encoding, zero CRC32C!
 	if allLiveBSIWords(tbl, preds, colCount, sc.colIdx[:colCount]) {
-		if cnt, ok := evalLiveBSIWordPopCount(tbl, preds, bmCount, sc.bmPtrs[:bmCount], colCount, sc.colIdx[:colCount], totalRows, sc); ok {
-			exact = cnt
-			indep := indepEstimateRows(stats, preds, totalRows)
-			exactF := float64(exact)
-			denom, num := indep, exactF
-			if denom < 1 {
-				denom = 1
-			}
-			if num < 1 {
-				num = 1
-			}
-			skew := num / denom
-			if denom > num {
-				skew = denom / num
-			}
-			return BSICardEstimate{
-				ExactRows:        exact,
-				TotalRows:        totalRows,
-				ExactSelectivity: clamp01(exactF / float64(totalRows)),
-				IndepRows:        indep,
-				SkewFactor:       skew,
-				UsedBSI:          true,
-				Empty:            exact == 0,
-				PredsEvaluated:   len(preds),
-			}, true
+		if cnt, ok := evalLiveBSIWordPopCount(tbl, preds, bmCount, &sc.bmPtrs, colCount, sc.colIdx[:colCount], totalRows, sc); ok {
+			return finalizeBSICardEstimate(stats, preds, totalRows, cnt), true
 		}
 	}
 
 	// Fast path 1: intersect pre-indexed RoaringView bitmaps smallest-first.
+	// Fast path 0 already handled bmCount > 0 && colCount == 0, so colCount > 0 here.
 	if bmCount > 0 {
-		for i := range bmCount {
-			sc.bmOrder[i] = i
-		}
-		for i := 1; i < bmCount; i++ {
-			key := sc.bmOrder[i]
-			kc := sc.bmPtrs[key].Count()
-			j := i - 1
-			for j >= 0 && sc.bmPtrs[sc.bmOrder[j]].Count() > kc {
-				sc.bmOrder[j+1] = sc.bmOrder[j]
-				j--
-			}
-			sc.bmOrder[j+1] = key
-		}
+		sortBitmapOrder(sc, bmCount)
 		first := sc.bmPtrs[sc.bmOrder[0]]
 		if first.Count() == 0 {
 			exact = 0
 			colCount = 0 // short-circuit remaining live BSI predicates
 		} else if bmCount == 1 {
 			mask = first
-			if colCount == 0 {
-				exact = first.Count()
-			}
-		} else if bmCount == 2 && colCount == 0 {
-			// Pure zero-buffer, zero-CRC32C SIMD popcount intersection!
-			exact = storeio.CountAnd(first, sc.bmPtrs[sc.bmOrder[1]])
 		} else {
 			cur := first
-			lastStep := bmCount - 1
-			if colCount == 0 {
-				// Leave the last bitmap for pure CountAnd without materializing output.
-				lastStep = bmCount - 2
-			}
-			aborted := false
-			for s := 1; s <= lastStep; s++ {
+			for s := 1; s < bmCount; s++ {
 				next := sc.bmPtrs[sc.bmOrder[s]]
 				if next.Count() == 0 {
 					exact = 0
 					colCount = 0
-					aborted = true
 					break
 				}
 				var err error
@@ -1078,16 +997,11 @@ func EstimateExactCardinality(
 				if cur.Count() == 0 {
 					exact = 0
 					colCount = 0
-					aborted = true
 					break
 				}
 			}
-			if !aborted {
-				if colCount == 0 {
-					exact = storeio.CountAnd(cur, sc.bmPtrs[sc.bmOrder[bmCount-1]])
-				} else {
-					mask = cur
-				}
+			if colCount > 0 {
+				mask = cur
 			}
 		}
 	}
@@ -1185,13 +1099,32 @@ func EstimateExactCardinality(
 		}
 	}
 
+	return finalizeBSICardEstimate(stats, preds, totalRows, exact), true
+}
+
+func sortBitmapOrder(sc *SOTACBOScratch, bmCount int) {
+	for i := range bmCount {
+		sc.bmOrder[i] = i
+	}
+	for i := 1; i < bmCount; i++ {
+		key := sc.bmOrder[i]
+		kc := sc.bmPtrs[key].Count()
+		j := i - 1
+		for j >= 0 && sc.bmPtrs[sc.bmOrder[j]].Count() > kc {
+			sc.bmOrder[j+1] = sc.bmOrder[j]
+			j--
+		}
+		sc.bmOrder[j+1] = key
+	}
+}
+
+func finalizeBSICardEstimate(stats *storeio.VCS1StatsView, preds []CBOPredicate, totalRows, exact uint64) BSICardEstimate {
 	indep := indepEstimateRows(stats, preds, totalRows)
 	exactF := float64(exact)
-	denom := indep
+	denom, num := indep, exactF
 	if denom < 1 {
 		denom = 1
 	}
-	num := exactF
 	if num < 1 {
 		num = 1
 	}
@@ -1199,7 +1132,7 @@ func EstimateExactCardinality(
 	if denom > num {
 		skew = denom / num
 	}
-	est = BSICardEstimate{
+	return BSICardEstimate{
 		ExactRows:        exact,
 		TotalRows:        totalRows,
 		ExactSelectivity: clamp01(exactF / float64(totalRows)),
@@ -1209,7 +1142,6 @@ func EstimateExactCardinality(
 		Empty:            exact == 0,
 		PredsEvaluated:   len(preds),
 	}
-	return est, true
 }
 
 func evalBSIPredInto(dst []byte, bsi *storeio.BSIView, kind storeio.VCS1Kind, p CBOPredicate, mask *storeio.RoaringView, sc *SOTACBOScratch) ([]byte, error) {
@@ -1648,10 +1580,13 @@ func vrp1FindChunk(dir, payload []byte, chunks int, target uint16) (kind storeio
 }
 
 func efDecodeFast(dst []uint16, data []byte, card int) []uint16 {
-	if card <= 0 || len(data) < 4 {
+	if card <= 0 || card > len(dst) || len(data) < 4 {
 		return dst[:0]
 	}
 	lowBits := uint(data[0])
+	if lowBits > 16 {
+		return dst[:0]
+	}
 	lowBytes := (card*int(lowBits) + 7) >> 3
 	if 4+lowBytes > len(data) {
 		return dst[:0]
@@ -1720,13 +1655,22 @@ func vrp1ScatterIntoWords(dst []uint64, kind storeio.RoaringKind, card, elemCoun
 		return
 	}
 	clear(dst[:wCount])
+	maxBit := wCount * 64
 	switch kind {
 	case storeio.RoaringArray:
+		if len(data) < elemCount*2 {
+			return
+		}
 		for i := range elemCount {
-			v := binary.LittleEndian.Uint16(data[i*2:])
-			dst[v>>6] |= uint64(1) << (v & 63)
+			v := int(binary.LittleEndian.Uint16(data[i*2:]))
+			if v < maxBit {
+				dst[v>>6] |= uint64(1) << (uint(v) & 63)
+			}
 		}
 	case storeio.RoaringRun:
+		if len(data) < elemCount*4 {
+			return
+		}
 		for i := range elemCount {
 			s := int(binary.LittleEndian.Uint16(data[i*4:]))
 			e := s + int(binary.LittleEndian.Uint16(data[i*4+2:]))
@@ -1735,7 +1679,9 @@ func vrp1ScatterIntoWords(dst []uint64, kind storeio.RoaringKind, card, elemCoun
 	case storeio.RoaringEliasFano:
 		vals := efDecodeFast(efScratch[:], data, card)
 		for _, v := range vals {
-			dst[v>>6] |= uint64(1) << (v & 63)
+			if int(v) < maxBit {
+				dst[v>>6] |= uint64(1) << (v & 63)
+			}
 		}
 	}
 }
@@ -1829,9 +1775,18 @@ func orWordsInto(dst, a, b []uint64) {
 }
 
 func efAndCountSameLowBits(dA []byte, cardA int, dB []byte, cardB int) int {
+	if cardA <= 0 || cardB <= 0 || len(dA) < 4 || len(dB) < 4 {
+		return 0
+	}
 	loBits := uint(dA[0])
+	if loBits > 16 {
+		return 0
+	}
 	loBytesA := (cardA*int(loBits) + 7) >> 3
 	loBytesB := (cardB*int(loBits) + 7) >> 3
+	if 4+loBytesA > len(dA) || 4+loBytesB > len(dB) {
+		return 0
+	}
 	lowA := dA[4 : 4+loBytesA]
 	highA := dA[4+loBytesA:]
 	lowB := dB[4 : 4+loBytesB]
@@ -1990,13 +1945,22 @@ func vrp1ChunkAndCountFast(kA storeio.RoaringKind, cA, nA int, dA []byte, kB sto
 	if kA == storeio.RoaringEliasFano {
 		va := efDecodeFast(sc.efTmpA[:], dA, cA)
 		if kB == storeio.RoaringBitmap {
+			if len(dB) < wCount*8 {
+				return 0
+			}
+			maxBit := wCount * 64
 			var cnt uint64
 			for _, v := range va {
-				cnt += (binary.LittleEndian.Uint64(dB[(v>>6)*8:]) >> (v & 63)) & 1
+				if int(v) < maxBit {
+					cnt += (binary.LittleEndian.Uint64(dB[(v>>6)*8:]) >> (v & 63)) & 1
+				}
 			}
 			return cnt
 		}
 		if kB == storeio.RoaringArray {
+			if len(dB) < nB*2 {
+				return 0
+			}
 			var cnt uint64
 			i, j := 0, 0
 			for i < len(va) && j < nB {
@@ -2019,10 +1983,16 @@ func vrp1ChunkAndCountFast(kA storeio.RoaringKind, cA, nA int, dA []byte, kB sto
 		return vrp1ChunkAndCountFast(kB, cB, nB, dB, kA, cA, nA, dA, wCount, sc)
 	}
 	if kA == storeio.RoaringArray && kB == storeio.RoaringBitmap {
+		if len(dA) < nA*2 || len(dB) < wCount*8 {
+			return 0
+		}
+		maxBit := wCount * 64
 		var cnt uint64
 		for i := range nA {
 			v := binary.LittleEndian.Uint16(dA[i*2:])
-			cnt += (binary.LittleEndian.Uint64(dB[(v>>6)*8:]) >> (v & 63)) & 1
+			if int(v) < maxBit {
+				cnt += (binary.LittleEndian.Uint64(dB[(v>>6)*8:]) >> (v & 63)) & 1
+			}
 		}
 		return cnt
 	}
@@ -2030,6 +2000,9 @@ func vrp1ChunkAndCountFast(kA storeio.RoaringKind, cA, nA int, dA []byte, kB sto
 		return vrp1ChunkAndCountFast(kB, cB, nB, dB, kA, cA, nA, dA, wCount, sc)
 	}
 	if kA == storeio.RoaringArray && kB == storeio.RoaringArray {
+		if len(dA) < nA*2 || len(dB) < nB*2 {
+			return 0
+		}
 		var cnt uint64
 		i, j := 0, 0
 		for i < nA && j < nB {
@@ -2047,11 +2020,17 @@ func vrp1ChunkAndCountFast(kA storeio.RoaringKind, cA, nA int, dA []byte, kB sto
 		}
 		return cnt
 	}
-	// General fallback: scatter both into 1024-word scratch and PopCount(AND).
-	vrp1ScatterIntoWords(sc.curWords[:], kA, cA, nA, dA, &sc.efTmpA, 1024)
-	vrp1ScatterIntoWords(sc.sliceWords[:], kB, cB, nB, dB, &sc.efTmpB, 1024)
+	// General fallback: scatter both into wCount-word scratch and PopCount(AND).
+	if wCount <= 0 {
+		return 0
+	}
+	if wCount > len(sc.curWords) {
+		wCount = len(sc.curWords)
+	}
+	vrp1ScatterIntoWords(sc.curWords[:wCount], kA, cA, nA, dA, &sc.efTmpA, wCount)
+	vrp1ScatterIntoWords(sc.sliceWords[:wCount], kB, cB, nB, dB, &sc.efTmpB, wCount)
 	var cnt uint64
-	for w := range 1024 {
+	for w := range wCount {
 		cnt += uint64(bits.OnesCount64(sc.curWords[w] & sc.sliceWords[w]))
 	}
 	return cnt
@@ -2105,21 +2084,38 @@ func vrp1CountAndFast(a, b *storeio.RoaringView, totalRows uint64, sc *SOTACBOSc
 	return total
 }
 
-func vrp1CountAndManyFast(bms []*storeio.RoaringView, order []int, totalRows uint64, sc *SOTACBOScratch) uint64 {
+func vrp1CountAndManyFast(bms *[sotaMaxBMSlots]*storeio.RoaringView, bmCount int, order []int, totalRows uint64, sc *SOTACBOScratch) uint64 {
+	if bmCount == 0 || len(order) == 0 {
+		return 0
+	}
 	first := bms[order[0]]
 	dir0, pay0, c0 := vrp1Parts(first)
 	if c0 == 0 {
 		return 0
 	}
+	type bmSliceParts struct {
+		dir    []byte
+		pay    []byte
+		chunks int
+	}
+	var others [sotaMaxBMSlots]bmSliceParts
+	nOthers := len(order) - 1
+	for s := range nOthers {
+		d, p, c := vrp1Parts(bms[order[s+1]])
+		if c == 0 {
+			return 0
+		}
+		others[s] = bmSliceParts{dir: d, pay: p, chunks: c}
+	}
 	var total uint64
 	for ci := range c0 {
 		key, k0, card0, n0, d0 := vrp1ChunkAt(dir0, pay0, c0, ci)
 		wCount := chunkWordCount(key, totalRows)
-		vrp1ScatterIntoWords(sc.curWords[:], k0, card0, n0, d0, &sc.efTmpA, wCount)
+		vrp1ScatterIntoWords(sc.curWords[:wCount], k0, card0, n0, d0, &sc.efTmpA, wCount)
 		alive := true
-		for s := 1; s < len(order); s++ {
-			ds, ps, cs := vrp1Parts(bms[order[s]])
-			ks, cardS, nS, dataS, ok := vrp1FindChunk(ds, ps, cs, key)
+		for s := range nOthers {
+			o := &others[s]
+			ks, cardS, nS, dataS, ok := vrp1FindChunk(o.dir, o.pay, o.chunks, key)
 			if !ok {
 				alive = false
 				break
@@ -2136,7 +2132,7 @@ func vrp1CountAndManyFast(bms []*storeio.RoaringView, order []int, totalRows uin
 					break
 				}
 			} else {
-				vrp1ScatterIntoWords(sc.sliceWords[:], ks, cardS, nS, dataS, &sc.efTmpB, wCount)
+				vrp1ScatterIntoWords(sc.sliceWords[:wCount], ks, cardS, nS, dataS, &sc.efTmpB, wCount)
 				if !andWordsInto(sc.curWords[:wCount], sc.curWords[:wCount], sc.sliceWords[:wCount]) {
 					alive = false
 					break
@@ -2330,7 +2326,7 @@ func applyChunkAnd(cur []uint64, kind storeio.RoaringKind, card, elemCount int, 
 		}
 		return any != 0
 	}
-	if kind == storeio.RoaringRun {
+	if kind == storeio.RoaringRun && len(data) >= elemCount*4 {
 		// In-place gap clearing eliminates sWords zeroing + full bitmap AND pass.
 		prev := 0
 		for i := range elemCount {
@@ -2371,8 +2367,12 @@ func applyChunkAndNot(cur []uint64, kind storeio.RoaringKind, card, elemCount in
 		}
 		return any != 0
 	}
+	maxBit := wCount * 64
 	switch kind {
 	case storeio.RoaringRun:
+		if len(data) < elemCount*4 {
+			return anyNonZeroWords(cur)
+		}
 		for i := range elemCount {
 			s := int(binary.LittleEndian.Uint16(data[i*4:]))
 			e := s + int(binary.LittleEndian.Uint16(data[i*4+2:]))
@@ -2380,15 +2380,22 @@ func applyChunkAndNot(cur []uint64, kind storeio.RoaringKind, card, elemCount in
 		}
 		return anyNonZeroWords(cur)
 	case storeio.RoaringArray:
+		if len(data) < elemCount*2 {
+			return anyNonZeroWords(cur)
+		}
 		for i := range elemCount {
-			v := binary.LittleEndian.Uint16(data[i*2:])
-			cur[v>>6] &^= uint64(1) << (v & 63)
+			v := int(binary.LittleEndian.Uint16(data[i*2:]))
+			if v < maxBit {
+				cur[v>>6] &^= uint64(1) << (uint(v) & 63)
+			}
 		}
 		return anyNonZeroWords(cur)
 	case storeio.RoaringEliasFano:
 		vals := efDecodeFast(ef[:], data, card)
 		for _, v := range vals {
-			cur[v>>6] &^= uint64(1) << (v & 63)
+			if int(v) < maxBit {
+				cur[v>>6] &^= uint64(1) << (v & 63)
+			}
 		}
 		return anyNonZeroWords(cur)
 	}
@@ -2396,11 +2403,32 @@ func applyChunkAndNot(cur []uint64, kind storeio.RoaringKind, card, elemCount in
 	return andNotWordsInto(cur, cur, sWords)
 }
 
+func bsiChunkFilterWordsEq(dst, sWords []uint64, bsi *storeio.BSIView, key uint16, u uint64, bw int, ef *[4096]uint16) bool {
+	wCount := len(dst)
+	for b := bw - 1; b >= 0; b-- {
+		sd, sp, scs := vrp1Parts(bsi.Slice(b))
+		sk, sCard, sN, sData, sOk := vrp1FindChunk(sd, sp, scs, key)
+		if (u>>uint(b))&1 != 0 {
+			if !sOk {
+				return false
+			}
+			if !applyChunkAnd(dst, sk, sCard, sN, sData, sWords, ef, wCount) {
+				return false
+			}
+		} else if sOk {
+			if !applyChunkAndNot(dst, sk, sCard, sN, sData, sWords, ef, wCount) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func evalLiveBSIWordPopCount(
 	tbl *BSITableIndex,
 	preds []CBOPredicate,
 	bmCount int,
-	bms []*storeio.RoaringView,
+	bms *[sotaMaxBMSlots]*storeio.RoaringView,
 	colCount int,
 	colIdx []int,
 	totalRows uint64,
@@ -2536,19 +2564,7 @@ func evalLiveBSIWordPopCount(
 					continue
 				}
 				u := uint64(int64FromOrderKey(p.Key, cb.Kind)) - uint64(minV)
-				for b := bw - 1; b >= 0 && alive; b-- {
-					sd, sp, scs := vrp1Parts(bsi.Slice(b))
-					sk, sCard, sN, sData, sOk := vrp1FindChunk(sd, sp, scs, key)
-					if (u>>uint(b))&1 != 0 {
-						if !sOk {
-							alive = false
-						} else {
-							alive = applyChunkAnd(cur, sk, sCard, sN, sData, sc.sliceWords[:wCount], &sc.efTmpB, wCount)
-						}
-					} else if sOk {
-						alive = applyChunkAndNot(cur, sk, sCard, sN, sData, sc.sliceWords[:wCount], &sc.efTmpB, wCount)
-					}
-				}
+				alive = bsiChunkFilterWordsEq(cur, sc.sliceWords[:wCount], bsi, key, u, bw, &sc.efTmpB)
 			case CBOPredNEq:
 				t := int64FromOrderKey(p.Key, cb.Kind)
 				if t < minV || t > maxV {
@@ -2559,22 +2575,8 @@ func evalLiveBSIWordPopCount(
 					continue
 				}
 				copy(sc.rangeOut[:wCount], cur)
-				eqAlive := true
 				u := uint64(t) - uint64(minV)
-				for b := bw - 1; b >= 0 && eqAlive; b-- {
-					sd, sp, scs := vrp1Parts(bsi.Slice(b))
-					sk, sCard, sN, sData, sOk := vrp1FindChunk(sd, sp, scs, key)
-					if (u>>uint(b))&1 != 0 {
-						if !sOk {
-							eqAlive = false
-						} else {
-							eqAlive = applyChunkAnd(sc.rangeOut[:wCount], sk, sCard, sN, sData, sc.sliceWords[:wCount], &sc.efTmpB, wCount)
-						}
-					} else if sOk {
-						eqAlive = applyChunkAndNot(sc.rangeOut[:wCount], sk, sCard, sN, sData, sc.sliceWords[:wCount], &sc.efTmpB, wCount)
-					}
-				}
-				if eqAlive {
+				if bsiChunkFilterWordsEq(sc.rangeOut[:wCount], sc.sliceWords[:wCount], bsi, key, u, bw, &sc.efTmpB) {
 					alive = andNotWordsInto(cur, cur, sc.rangeOut[:wCount])
 				}
 			case CBOPredGE:

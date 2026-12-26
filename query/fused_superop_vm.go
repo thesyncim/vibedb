@@ -223,17 +223,57 @@ func unpack8(packed []byte, bw int, mask uint64, pos int, acc uint64, accBits, b
 		dst[7] = (hi >> 20) & 0xfff
 		return pos + 12, 0, 0
 	}
-	if bw >= 1 && bw <= 7 && chunk == 8 && accBits == 0 && pos+8 <= len(packed) {
-		w := binary.LittleEndian.Uint64(packed[pos : pos+8])
-		dst[0] = w & mask
-		dst[1] = (w >> uint(bw)) & mask
-		dst[2] = (w >> uint(2*bw)) & mask
-		dst[3] = (w >> uint(3*bw)) & mask
-		dst[4] = (w >> uint(4*bw)) & mask
-		dst[5] = (w >> uint(5*bw)) & mask
-		dst[6] = (w >> uint(6*bw)) & mask
-		dst[7] = (w >> uint(7*bw)) & mask
-		return pos + 8, w >> uint(8*bw), 64 - 8*bw
+	if chunk == 8 && accBits == 0 {
+		switch {
+		case bw >= 1 && bw <= 7 && pos+8 <= len(packed):
+			w := binary.LittleEndian.Uint64(packed[pos : pos+8])
+			dst[0] = w & mask
+			dst[1] = (w >> uint(bw)) & mask
+			dst[2] = (w >> uint(2*bw)) & mask
+			dst[3] = (w >> uint(3*bw)) & mask
+			dst[4] = (w >> uint(4*bw)) & mask
+			dst[5] = (w >> uint(5*bw)) & mask
+			dst[6] = (w >> uint(6*bw)) & mask
+			dst[7] = (w >> uint(7*bw)) & mask
+			return pos + 8, w >> uint(8*bw), 64 - 8*bw
+		case bw == 8 && pos+8 <= len(packed):
+			w := binary.LittleEndian.Uint64(packed[pos : pos+8])
+			dst[0] = w & 0xff
+			dst[1] = (w >> 8) & 0xff
+			dst[2] = (w >> 16) & 0xff
+			dst[3] = (w >> 24) & 0xff
+			dst[4] = (w >> 32) & 0xff
+			dst[5] = (w >> 40) & 0xff
+			dst[6] = (w >> 48) & 0xff
+			dst[7] = w >> 56
+			return pos + 8, 0, 0
+		case bw == 16 && pos+16 <= len(packed):
+			w0 := binary.LittleEndian.Uint64(packed[pos : pos+8])
+			w1 := binary.LittleEndian.Uint64(packed[pos+8 : pos+16])
+			dst[0] = w0 & 0xffff
+			dst[1] = (w0 >> 16) & 0xffff
+			dst[2] = (w0 >> 32) & 0xffff
+			dst[3] = w0 >> 48
+			dst[4] = w1 & 0xffff
+			dst[5] = (w1 >> 16) & 0xffff
+			dst[6] = (w1 >> 32) & 0xffff
+			dst[7] = w1 >> 48
+			return pos + 16, 0, 0
+		case bw == 32 && pos+32 <= len(packed):
+			w0 := binary.LittleEndian.Uint64(packed[pos : pos+8])
+			w1 := binary.LittleEndian.Uint64(packed[pos+8 : pos+16])
+			w2 := binary.LittleEndian.Uint64(packed[pos+16 : pos+24])
+			w3 := binary.LittleEndian.Uint64(packed[pos+24 : pos+32])
+			dst[0] = w0 & 0xffffffff
+			dst[1] = w0 >> 32
+			dst[2] = w1 & 0xffffffff
+			dst[3] = w1 >> 32
+			dst[4] = w2 & 0xffffffff
+			dst[5] = w2 >> 32
+			dst[6] = w3 & 0xffffffff
+			dst[7] = w3 >> 32
+			return pos + 32, 0, 0
+		}
 	}
 	n := len(packed)
 	for i := range chunk {
@@ -539,11 +579,12 @@ func (p *FusedProgram) execFORScalarAgg(col *FusedColInput, n int) FusedResult {
 	var sumOff uint64
 	var minOff, maxOff uint64 = math.MaxUint64, 0
 	var regs [fusedBatchWidth]uint64
+	packed := col.Packed
 	pos, acc, accBits, bw := 0, uint64(0), 0, int(col.BitWidth)
 	if ok && all {
 		for base := 0; base < n; base += fusedBatchWidth {
 			chunk := min(fusedBatchWidth, n-base)
-			pos, acc, accBits = unpack8(col.Packed, bw, mask, pos, acc, accBits, base, chunk, &regs)
+			pos, acc, accBits = unpack8(packed, bw, mask, pos, acc, accBits, base, chunk, &regs)
 			for lane := range chunk {
 				off := regs[lane]
 				sumOff += off
@@ -561,7 +602,7 @@ func (p *FusedProgram) execFORScalarAgg(col *FusedColInput, n int) FusedResult {
 	if ok {
 		for base := 0; base < n; base += fusedBatchWidth {
 			chunk := min(fusedBatchWidth, n-base)
-			pos, acc, accBits = unpack8(col.Packed, bw, mask, pos, acc, accBits, base, chunk, &regs)
+			pos, acc, accBits = unpack8(packed, bw, mask, pos, acc, accBits, base, chunk, &regs)
 			for lane := range chunk {
 				off := regs[lane]
 				if (off-loOff <= span) == invert {
@@ -586,7 +627,7 @@ func (p *FusedProgram) execFORScalarAgg(col *FusedColInput, n int) FusedResult {
 	minV, maxV := int64(math.MaxInt64), int64(math.MinInt64)
 	for base := 0; base < n; base += fusedBatchWidth {
 		chunk := min(fusedBatchWidth, n-base)
-		pos, acc, accBits = unpack8(col.Packed, bw, mask, pos, acc, accBits, base, chunk, &regs)
+		pos, acc, accBits = unpack8(packed, bw, mask, pos, acc, accBits, base, chunk, &regs)
 		for lane := range chunk {
 			v := baseVal + int64(regs[lane])
 			if !evalFusedPred(pred, v, true) {
@@ -610,6 +651,7 @@ func (p *FusedProgram) execFORTopK(col *FusedColInput, n int, sc *FusedVMScratch
 	limit, better, heapBuf := p.spec.TopKLimit, p.topKBetterFn, sc.TopKHeap
 	var matched uint64
 	var regs [fusedBatchWidth]uint64
+	packed := col.Packed
 	pos, acc, accBits, bw := 0, uint64(0), 0, int(col.BitWidth)
 	for base := 0; base < n; base += fusedBatchWidth {
 		chunk := min(fusedBatchWidth, n-base)
@@ -618,17 +660,21 @@ func (p *FusedProgram) execFORTopK(col *FusedColInput, n int, sc *FusedVMScratch
 				regs[i] = 0
 			}
 		} else {
-			pos, acc, accBits = unpack8(col.Packed, bw, mask, pos, acc, accBits, base, chunk, &regs)
+			pos, acc, accBits = unpack8(packed, bw, mask, pos, acc, accBits, base, chunk, &regs)
 		}
 		for lane := range chunk {
 			off := regs[lane]
-			v := baseVal + int64(off)
+			var v int64
 			if ok {
 				if !all && (off-loOff <= span) == invert {
 					continue
 				}
-			} else if !evalFusedPred(pred, v, true) {
-				continue
+				v = baseVal + int64(off)
+			} else {
+				v = baseVal + int64(off)
+				if !evalFusedPred(pred, v, true) {
+					continue
+				}
 			}
 			if arithOn {
 				v = v*mul + add
@@ -652,6 +698,7 @@ func (p *FusedProgram) execFORAndDictGroupAgg(batch *FusedBatch, agg *DirectCode
 		}
 	}
 	maskA, maskB := bitMask(colA.BitWidth), bitMask(colB.BitWidth)
+	fullDict := maskB < dl
 	loOff, span, invert, empty, all, ok := forPredBounds(colA.Base, maskA, p.spec.PredA)
 	if ok && empty {
 		return FusedResult{}, nil
@@ -659,6 +706,7 @@ func (p *FusedProgram) execFORAndDictGroupAgg(batch *FusedBatch, agg *DirectCode
 	baseVal := colA.Base
 	arithOn, mul, add := p.spec.Arith.Enabled, p.spec.Arith.Mul, p.spec.Arith.Add
 	groups := batch.GroupCodes
+	packedA, packedB := colA.Packed, colB.Packed
 	var matched uint64
 	var regA, regB [fusedBatchWidth]uint64
 	posA, accA, bitsA, bwA := 0, uint64(0), 0, int(colA.BitWidth)
@@ -670,25 +718,29 @@ func (p *FusedProgram) execFORAndDictGroupAgg(batch *FusedBatch, agg *DirectCode
 				regA[i] = 0
 			}
 		} else {
-			posA, accA, bitsA = unpack8(colA.Packed, bwA, maskA, posA, accA, bitsA, base, chunk, &regA)
+			posA, accA, bitsA = unpack8(packedA, bwA, maskA, posA, accA, bitsA, base, chunk, &regA)
 		}
-		posB, accB, bitsB = unpack8(colB.Packed, bwB, maskB, posB, accB, bitsB, base, chunk, &regB)
+		posB, accB, bitsB = unpack8(packedB, bwB, maskB, posB, accB, bitsB, base, chunk, &regB)
 		for lane := range chunk {
 			code := regB[lane]
-			if code >= dl {
+			if !fullDict && code >= dl {
 				return FusedResult{}, fmt.Errorf("%w: packed dict code %d out of range [0,%d)", errFusedInvalidBatch, code, dl)
 			}
 			if dictMask&(uint64(1)<<code) == 0 {
 				continue
 			}
 			off := regA[lane]
-			v := baseVal + int64(off)
+			var v int64
 			if ok {
 				if !all && (off-loOff <= span) == invert {
 					continue
 				}
-			} else if !evalFusedPred(p.spec.PredA, v, true) {
-				continue
+				v = baseVal + int64(off)
+			} else {
+				v = baseVal + int64(off)
+				if !evalFusedPred(p.spec.PredA, v, true) {
+					continue
+				}
 			}
 			if arithOn {
 				v = v*mul + add
@@ -796,6 +848,9 @@ func evalFusedPred(pred FusedPred, val int64, valid bool) bool {
 func (p *FusedProgram) validateBatch(batch *FusedBatch) error {
 	if batch.Rows < 0 || len(batch.Cols) < p.spec.NumCols {
 		return errFusedInvalidBatch
+	}
+	if p.spec.Sink == FusedSinkTopK && batch.Rows > math.MaxUint32 {
+		return fmt.Errorf("%w: TopK batch rows %d exceeds uint32 RowID range", errFusedInvalidBatch, batch.Rows)
 	}
 	if p.spec.Sink == FusedSinkDirectCodeAgg {
 		if len(batch.GroupCodes) < batch.Rows || (batch.GroupValid != nil && len(batch.GroupValid) < (batch.Rows+63)>>6) {

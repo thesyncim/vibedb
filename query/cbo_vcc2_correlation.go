@@ -79,10 +79,10 @@ func (g *CorrelationGraph) ResetFromEdges(colCount int, edges []CorrelationEdge)
 		}
 		e.Strength = clampUnit(e.Strength)
 		e.ResidualRate = clampUnit(e.ResidualRate)
-		if e.ParentCard < 0 || math.IsNaN(e.ParentCard) {
+		if e.ParentCard < 0 || math.IsNaN(e.ParentCard) || math.IsInf(e.ParentCard, 0) {
 			e.ParentCard = 0
 		}
-		if e.ChildCard < 0 || math.IsNaN(e.ChildCard) {
+		if e.ChildCard < 0 || math.IsNaN(e.ChildCard) || math.IsInf(e.ChildCard, 0) {
 			e.ChildCard = 0
 		}
 		slot := g.edgeLen
@@ -211,9 +211,6 @@ func EstimateJointSelectivity(graph *CorrelationGraph, preds []CorrelationPred) 
 
 	var present uint64
 	var colSel [MaxCorrelationCols]float64
-	for i := range MaxCorrelationCols {
-		colSel[i] = 1.0
-	}
 	minSel := 1.0
 	overflowFactor := 1.0
 

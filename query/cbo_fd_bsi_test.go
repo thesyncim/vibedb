@@ -839,3 +839,30 @@ func BenchmarkVFD1Pushdown_DecodeBVsZeroDecode(b *testing.B) {
 }
 
 var _ = fmt.Sprintf
+
+func TestVRP1CorruptShortBuffersFailSafe(t *testing.T) {
+	var dst [8]uint16
+	if got := efDecodeFast(dst[:], []byte{17, 0, 0, 0}, 1); len(got) != 0 {
+		t.Fatalf("expected empty decode for invalid lowBits=17, got %v", got)
+	}
+	if got := efDecodeFast(dst[:4], []byte{4, 0, 0, 0, 0, 0, 0, 0}, 8); len(got) != 0 {
+		t.Fatalf("expected empty decode when card > len(dst), got %v", got)
+	}
+	if got := efAndCountSameLowBits([]byte{8, 0, 0, 0}, 10, []byte{8, 0, 0, 0}, 10); got != 0 {
+		t.Fatalf("expected 0 for truncated EF intersection, got %d", got)
+	}
+
+	sc := NewSOTACBOScratch()
+	var words [4]uint64
+	vrp1ScatterIntoWords(words[:], storeio.RoaringArray, 2, 2, []byte{1}, &sc.efTmpA, 4)
+	vrp1ScatterIntoWords(words[:], storeio.RoaringRun, 2, 2, []byte{1, 2}, &sc.efTmpA, 4)
+	if words[0]|words[1]|words[2]|words[3] != 0 {
+		t.Fatalf("expected zero words for truncated scatter, got %v", words)
+	}
+	if got := vrp1ChunkAndCountFast(storeio.RoaringArray, 2, 2, []byte{0}, storeio.RoaringArray, 2, 2, []byte{0}, 4, sc); got != 0 {
+		t.Fatalf("expected 0 for truncated array intersection, got %d", got)
+	}
+	if got := vrp1ChunkAndCountFast(storeio.RoaringArray, 1, 1, []byte{0, 0}, storeio.RoaringBitmap, 1, 1, []byte{0}, 4, sc); got != 0 {
+		t.Fatalf("expected 0 for truncated array-bitmap intersection, got %d", got)
+	}
+}

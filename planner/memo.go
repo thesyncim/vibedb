@@ -257,14 +257,38 @@ func (m *Memo) Intern(expr Expression, logical LogicalProperties) (GroupID, Expr
 	if err != nil {
 		return NoGroup, NoExpr, err
 	}
-	id, _, err := m.Add(group, expr)
+	id, err := m.addNewGroupExpr(group, expr, h32)
 	if err != nil {
-		// Add validates and checks its budget before mutation. Rolling back the
-		// last group keeps Intern atomic if those invariants ever change.
+		// Rolling back the last group keeps Intern atomic on any error.
 		m.rollbackLastGroup()
 		return NoGroup, NoExpr, err
 	}
-	return group, id, err
+	return group, id, nil
+}
+
+// addNewGroupExpr inserts expr into a freshly created empty group, reusing the
+// caller's already-computed intern hash and skipping the guaranteed-miss
+// group-expression table probe.
+func (m *Memo) addNewGroupExpr(group GroupID, expr Expression, internHash uint32) (ExprID, error) {
+	if uint64(len(m.expressions)) >= uint64(m.limits.MaxExpressions) {
+		return NoExpr, fmt.Errorf("%w: expressions reached %d", ErrSearchBudget, m.limits.MaxExpressions)
+	}
+	payload, ok := expressionPayloadBytes(expr)
+	if !ok || m.payloadBytes > m.limits.MaxMemoPayloadBytes ||
+		payload > m.limits.MaxMemoPayloadBytes-m.payloadBytes {
+		return NoExpr, fmt.Errorf("%w: memo payload exceeds %d bytes", ErrSearchBudget, m.limits.MaxMemoPayloadBytes)
+	}
+	id := ExprID(len(m.expressions))
+	m.expressions = append(m.expressions, memoExpression{group: group, expr: cloneExpression(expr), next: NoExpr})
+	owner := &m.groups[group]
+	owner.firstExpression = id
+	owner.lastExpression = id
+	owner.expressionCount = 1
+	gh32 := foldIndexHash(groupExpressionHash(m.indexSalt, group, expr))
+	m.addIndexEntry(gh32, id)
+	m.addIndexEntry(internHash, id)
+	m.payloadBytes += payload
+	return id, nil
 }
 
 // Add inserts an expression equivalent to group. added is false for an exact

@@ -95,3 +95,34 @@ func TestExchangeMergerOrderWindowAndZeroAllocsWarm(t *testing.T) {
 		t.Fatalf("warm ExchangeTopKPositions allocs = %v, want 0", sortAllocs)
 	}
 }
+
+func TestExchangeBoundsAndEmptyOrder(t *testing.T) {
+	if from, to := ExchangeWindow(-5, -1, -2, true); from != 0 || to != 0 {
+		t.Fatalf("ExchangeWindow(-5,-1,-2,true) = (%d,%d), want (0,0)", from, to)
+	}
+	if from, to := ExchangeWindow(10, -3, 4, true); from != 0 || to != 4 {
+		t.Fatalf("ExchangeWindow(10,-3,4,true) = (%d,%d), want (0,4)", from, to)
+	}
+	if from, to := ExchangeWindow(10, 2, -3, true); from != 2 || to != 2 {
+		t.Fatalf("ExchangeWindow(10,2,-3,true) = (%d,%d), want (2,2)", from, to)
+	}
+
+	var scratch ExchangeSortScratch
+	pos := ExchangeTopKPositions(nil, 5, 3, nil, &scratch)
+	if len(pos) != 3 || pos[0] != 0 || pos[1] != 1 || pos[2] != 2 {
+		t.Fatalf("ExchangeTopKPositions empty order = %v, want [0 1 2]", pos)
+	}
+
+	r0 := [][]Cell{intCells(1, 2)}
+	var m ExchangeMerger
+	m.Reset([]ExchangeOrderKey{{Column: 0}}, 1)
+	m.AddRun(0, r0, 2)
+	m.BuildHeap()
+	m.ReplaceTop([][]Cell{}, 1)
+	if m.keyCols[0] != nil {
+		t.Fatalf("expected nil keyCol for out-of-range ReplaceTop column")
+	}
+	if got := m.MaterializeColumn(make([]Cell, 0, 2), 99, nil); len(got) != 0 {
+		t.Fatalf("expected empty materialized slice for nil picks, got len=%d", len(got))
+	}
+}
