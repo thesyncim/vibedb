@@ -513,6 +513,20 @@ func (b *typeBinder) scalar(owner *SelectStmt, e *ScalarExpr) {
 		b.scalar(owner, e.Whens[i].Match)
 		b.scalar(owner, e.Whens[i].Result)
 	}
+	if e.Kind == ScalarBinary && e.Op == ScalarConcat {
+		e.Left, e.Right = concatOperand(e.Left, e.Right), concatOperand(e.Right, e.Left)
+	}
+}
+
+// concatOperand is e as an operand of || beside other. PostgreSQL's
+// anynonarray || text spells a number or a boolean as a cast to text does. Two
+// operands that aren't text stay as they are, and are an error.
+func concatOperand(e, other *ScalarExpr) *ScalarExpr {
+	if t := ScalarType(e); t != SQLTypeBool && !t.IsNumeric() ||
+		ScalarType(other) != SQLTypeText && !isUnknownLiteral(other) {
+		return e
+	}
+	return &ScalarExpr{Kind: ScalarCast, Cast: ScalarCastText, Left: e, Pos: e.Pos}
 }
 
 // path annotates p, a path occurring in owner's scope.

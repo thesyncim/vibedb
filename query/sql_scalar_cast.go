@@ -42,6 +42,17 @@ func (r *statementScalar) evalCast(
 	}
 	switch node.cast {
 	case sqlast.ScalarCastText, sqlast.ScalarCastVector:
+		if source := r.nodes[node.left].sqlType; left.value.kind == kindNumber && source.IsFloat() && node.cast == sqlast.ScalarCastText {
+			if v, ok := scalarNumberToFloat64(left.value); ok {
+				start := len(*arena)
+				if source == sqlast.SQLTypeFloat4 {
+					*arena = pginput.AppendFloat4(*arena, float32(v))
+				} else {
+					*arena = pginput.AppendFloat8(*arena, v)
+				}
+				return arenaStringValue(arena, start), nil
+			}
+		}
 		out := castScalarText(left)
 		if node.isTimestamp && out.value.kind == kindString {
 			var parsed time.Time
