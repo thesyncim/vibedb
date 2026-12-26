@@ -319,9 +319,9 @@ type tableWriteLane struct {
 	// replayingPartialFold is set while Open replays a journal over a root with
 	// StateOptionPartialFold. A root in between is as incomplete.
 	replayingPartialFold bool
-	// ramSplitFlushing keeps every root of a flush of RAM splits in memory until
+	// runsFlushing keeps every root of a flush of runs in memory until
 	// the last one, because only that one holds all rows of its generation.
-	ramSplitFlushing  bool
+	runsFlushing      bool
 	orderSplitHeader  bool
 	pendingSplitFence uint64
 	// primaryNextTabletID is the writer-owned monotonic identity high-water.

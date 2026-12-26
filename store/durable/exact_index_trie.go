@@ -1051,7 +1051,7 @@ func (c *Table) putPrimaryInRAM(key, src []byte, cols []ExactTypedColumn) (creat
 // and the ordinary lane must still decide the outcome, as it does on tables
 // without an index, whose leaves the batch lane splits in the file.
 func (c *Table) putPrimaryViaBatchLocked(key, src []byte) (created, handled bool, err error) {
-	if c.closed || c.PersistenceError() != nil || !c.canSplitIndexedOverlay() {
+	if c.closed || c.PersistenceError() != nil || !c.splitsLeavesInMemory() {
 		return false, false, nil
 	}
 	present, err := c.primaryKeyPresentLocked(key)

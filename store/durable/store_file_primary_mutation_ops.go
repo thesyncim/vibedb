@@ -116,7 +116,7 @@ retryAfterUnifiedFold:
 		if handled, inserted, err := c.mutateOnSyncCut(key, src, canonicalReady, false); handled || err != nil {
 			return inserted, err
 		}
-		if !mayFold && c.canSplitIndexedOverlay() {
+		if !mayFold && c.splitsLeavesInMemory() {
 			return false, errPrimaryPutPressure
 		}
 		if err := c.materializePrimaryOverlayPressureLocked(); err != nil {
@@ -189,7 +189,7 @@ retryAfterUnifiedFold:
 		}
 	}
 	if !overlayPath && c.overlay().hasPending() {
-		if !mayFold && c.canSplitIndexedOverlay() {
+		if !mayFold && c.splitsLeavesInMemory() {
 			return false, errPrimaryPutPressure
 		}
 		if err := c.materializePrimaryOverlayPressureLocked(); err != nil {
@@ -231,7 +231,7 @@ retryAfterUnifiedFold:
 		}
 		if pressure || c.overlay().hasPending() {
 			leafLease.Release()
-			if !mayFold && c.canSplitIndexedOverlay() {
+			if !mayFold && c.splitsLeavesInMemory() {
 				return false, errPrimaryPutPressure
 			}
 			if err := c.materializePrimaryOverlayPressureLocked(); err != nil {

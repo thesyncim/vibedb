@@ -84,8 +84,15 @@ func (c *Table) primaryBatchShouldSkipInsertOverlay(
 // Indexed batches can keep a single bucket in the overlay across a split
 // when the structural commit owns both the root and the journal cut.
 func (c *Table) canSplitIndexedOverlay() bool {
+	return !c.journalReplaying && c.splitsLeavesInMemory()
+}
+
+// splitsLeavesInMemory reports whether full leaves of the table split in memory
+// and reach the file with the next checkpoint. They do so also while Open
+// applies the journal.
+func (c *Table) splitsLeavesInMemory() bool {
 	return c.primaryExactActive() && c.syncJournalLane() &&
-		c.checkpointGroup.Load() == nil && !c.journalReplaying &&
+		c.checkpointGroup.Load() == nil &&
 		!c.journalBypass && c.journalEnabled() && !c.isColumnar()
 }
 
@@ -140,8 +147,10 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	if run {
 		perLeaf = runBatchRowsPerLeaf
 	}
-	if !conditional && len(c.batchPrimaryMutations) > perLeaf*len(c.batchPrimaryLeaves) {
-		// Each leaf gets enough rows to pay for its own rewrite.
+	if !conditional && len(c.batchPrimaryMutations) > perLeaf*len(c.batchPrimaryLeaves) &&
+		len(c.overlay().ramSplits) == 0 {
+		// Each leaf gets enough rows to pay for its own rewrite. After a split
+		// in memory that rewrite would need a checkpoint first.
 		return stagedPrimaryBatch{}, false, false, nil
 	}
 	allowDeletes := state.root.Options&storeio.StateOptionTinIndexes == 0
@@ -233,7 +242,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 			return slot, ok && occupied[slot>>6]&(uint64(1)<<uint(slot&63)) == 0
 		}
 		leafWasEmpty := stripe.Len()+pendingRows == 0
-		denseSlots := !conditional && c.canSplitIndexedOverlay()
+		denseSlots := !conditional && c.splitsLeavesInMemory()
 		filledEmpty := false
 		leafInserts := 0
 		leafRowDelta := 0
@@ -499,7 +508,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 	if !conditional && c.canSplitIndexedOverlay() &&
 		len(c.batchPrimaryLeaves) == 2 &&
 		len(c.batchPrimaryMutations) >= 64 &&
-		overlay.bucketCount.Load() == 0 &&
+		overlay.bucketCount.Load() == 0 && len(overlay.ramSplits) == 0 &&
 		overlayDocDelta*2 > len(c.batchPrimaryMutations) {
 		// Keep large insert-majority 2-leaf batches (e.g., right after a
 		// rightmost topology split) off the row overlay so bucketCount does

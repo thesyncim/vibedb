@@ -1108,6 +1108,7 @@ func (c *Table) foldOverlayLocked(generation uint64, readers bool) {
 	if o == nil {
 		return
 	}
+	o.partial.Store(false)
 	o.markFolded(generation, !readers)
 	if !readers {
 		// Nothing reads the older windows either.

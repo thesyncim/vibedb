@@ -115,6 +115,10 @@ var (
 	ingestMoveLeavesPerGeneration = 256
 	// ingestTabletLeafLimit is the starting leaf limit per tablet.
 	ingestTabletLeafLimit = storeio.TabletLocalIdentityLocalCount
+	// ingestTabletFillLeaves is where rows added past a tablet's last leaf start
+	// the next tablet. The free half lets every leaf split once in place, before
+	// leaves have to move to another tablet.
+	ingestTabletFillLeaves = storeio.TabletLocalIdentityLocalCount / 2
 )
 
 const (
@@ -213,6 +217,11 @@ type ingestWorkspace struct {
 	changes     []storeio.CompactPrimaryChange
 	typedEnc    storeio.CompactPrimaryTypedIngestEncoder
 	typedWin    []storeio.TypedIngestColumn
+}
+
+// hasRoom reports whether a tablet of the given leaves takes another one.
+func (ws *ingestWorkspace) hasRoom(leaves int) bool {
+	return leaves < ws.limit && (ws.keep != 0 || leaves < ingestTabletFillLeaves)
 }
 
 // CanIngestSorted reports whether IngestSorted can build into the table.
@@ -481,7 +490,7 @@ func (ws *ingestWorkspace) reset(src IngestSource) {
 	ws.lastKey = ws.lastKey[:0]
 	ws.spans, ws.arena = ws.spans[:0], ws.arena[:0]
 	ws.hint = 0
-	ws.limit = ingestTabletLeafLimit
+	ws.limit, ws.keep = ingestTabletLeafLimit, 0
 	ws.rows = storeio.CompactPrimaryStripeMaxRows
 }
 
@@ -518,7 +527,7 @@ func (c *Table) ingestTyped(src *CopyTypedIngestSource) (stats IngestStats, err 
 	ws := getIngestWorkspace()
 	ws.stats = IngestStats{}
 	ws.hint = 0
-	ws.limit = ingestTabletLeafLimit
+	ws.limit, ws.keep = ingestTabletLeafLimit, 0
 	ws.rows = storeio.CompactPrimaryStripeMaxRows
 	if primarySlotGeometryMaintained(c.state.Load().root) {
 		ws.rows = storeio.CommonPrimaryLeafWideSlots
@@ -661,7 +670,7 @@ func (c *Table) ingestTyped(src *CopyTypedIngestSource) (stats IngestStats, err 
 					var tablet uint32
 					var local uint16
 					switch {
-					case !ws.siblingOn && inTablet < ws.limit:
+					case !ws.siblingOn && ws.hasRoom(inTablet):
 						id, ok := ws.freeLocal()
 						if !ok {
 							return nil, nil, nil, ErrPrimaryMacroSplitRequired
@@ -1352,7 +1361,7 @@ func (c *Table) ingestEmit(ws *ingestWorkspace, rows []storeio.CommonPrimaryLeaf
 	var tablet uint32
 	var local uint16
 	switch {
-	case !ws.siblingOn && inTablet < ws.limit:
+	case !ws.siblingOn && ws.hasRoom(inTablet):
 		id, ok := ws.freeLocal()
 		if !ok {
 			return errIngestTabletFull{from: ws.cur + 1}

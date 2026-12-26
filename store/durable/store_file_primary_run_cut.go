@@ -49,6 +49,70 @@ const (
 	runCutAttempts = 4
 )
 
+// flushWaitingRunsLocked cuts the leaves that hold runs, and then folds the
+// rows that wait for other leaves. Only the root after that fold reaches the
+// file.
+func (c *Table) flushWaitingRunsLocked() error {
+	overlay := c.overlay()
+	if c.packedLogicalCutPending() {
+		if err := c.expandSyncCutLocked(); err != nil {
+			return err
+		}
+	}
+	deferRecycle := c.syncJournalLane() && c.checkpointGroup.Load() == nil &&
+		!c.journalReplaying && !c.journalBypass && c.journalEnabled()
+	c.deferTopologyRecycle = deferRecycle
+	defer func() { c.deferTopologyRecycle = false }()
+
+	c.runsFlushing = deferRecycle
+	defer func() { c.runsFlushing = false }()
+	if err := c.cutWaitingRunsLocked(); err != nil {
+		return err
+	}
+
+	if overlay.bucketCount.Load() > 0 {
+		// commitPrimaryStructural advanced both base and state to G+1. Advance
+		// only the unpublished logical view to G+2 so materializePrimaryParents
+		// satisfies visible > base while folding the remaining overlay buckets
+		// (deferTopologyRecycle keeps the recovery journal intact until G+2).
+		after := c.state.Load()
+		nextGen := after.root.Generation + 1
+		if nextGen == 0 || nextGen >= uint64(1)<<48 {
+			return storeio.ErrGenerationOrder
+		}
+		nextRoot := after.root
+		nextRoot.Generation = nextGen
+		nextState := c.nextFileState(nextRoot, after.fileEnd, after.freeHead)
+		c.snapshotGate.Lock()
+		c.beginReaderFence()
+		if curRouter := c.primaryRouter.Load(); curRouter != nil {
+			curRouter.AdvanceGeneration(nextGen)
+		}
+		c.pageValidator.update(nextState)
+		c.declareSameRows(nextGen)
+		c.publishFileState(nextState)
+		c.endReaderFence()
+		c.snapshotGate.Unlock()
+		if err := c.flushPendingForStructural(); err != nil {
+			return err
+		}
+	} else if deferRecycle {
+		if err := c.flushPublishedPhysicalLocked(); err != nil {
+			return err
+		}
+	}
+	c.deferTopologyRecycle = false
+	if deferRecycle {
+		durableGen := c.committer.DurableGeneration()
+		if durableGen > c.journal.BaseGeneration() {
+			if err := c.completePhysicalDurabilityLocked(durableGen); err != nil && !errors.Is(err, storeio.ErrGenerationOrder) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // cutWaitingRunsLocked splits each leaf that holds a run into the leaves its
 // rows need. The rows of other leaves keep waiting, so the caller must not let the
 // new root reach the file before their fold.

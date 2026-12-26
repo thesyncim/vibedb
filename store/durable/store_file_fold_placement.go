@@ -148,9 +148,11 @@ func (c *Table) primaryFoldPlacementLocked(
 	copies := placement.UnfencedExtents - retired + write.place +
 		write.placeValues + write.deferred
 	unrouted := write.unroutedLeaves
-	// A batch that absorbs the overlay carries its buckets as batch leaves.
+	// A batch that absorbs the overlay carries its buckets as batch leaves. A
+	// checkpoint of several parts folds them after the buffered leaves.
 	if overlay := c.overlay(); overlay.hasPending() &&
-		!(write.batch && c.absorbOverlayOnCOW) {
+		!(write.batch && c.absorbOverlayOnCOW) &&
+		!(len(c.primaryPendingParents) == 0 && c.canFoldInPartsLocked()) {
 		buckets := int(overlay.bucketCount.Load())
 		copies += buckets
 		unrouted += buckets

@@ -222,6 +222,9 @@ type primaryUnifiedOverlay struct {
 	// overlay bursts. Flushed to disk before any checkpoint/snapshot/close.
 	ramSplits      []overlayRAMSplitTablet
 	ramSplitActive atomic.Bool
+	// partial is set from the first part of a checkpoint to its last commit. The
+	// checkpoint needs that commit even when no more rows wait.
+	partial atomic.Bool
 	// ramSplitStart is the durable file end below which no pending split leaf
 	// lives. Every leaf at or above it exists only in memory.
 	ramSplitStart uint64
@@ -518,7 +521,7 @@ func (o *primaryUnifiedOverlay) hasPending() bool {
 	if o == nil {
 		return false
 	}
-	return o.bucketCount.Load() != 0 || o.ramSplitActive.Load()
+	return o.bucketCount.Load() != 0 || o.ramSplitActive.Load() || o.partial.Load()
 }
 
 // foldedLeafBytes bounds the image of a leaf after a fold: its waiting rows as

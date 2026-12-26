@@ -166,12 +166,19 @@ func (c *Table) installFileState(state *fileStoreState) {
 func (c *Table) recordPendingFileStateLocked(
 	state *fileStoreState, durableGeneration uint64,
 ) {
-	// The writer publishes in generation order. Index by publication, since
-	// a single grouped write can advance by an entire ring of generations.
+	// Index by publication, since a single grouped write can advance by an
+	// entire ring of generations.
 	ring := c.pendingVisible
 	mask := len(ring) - 1
-	if c.pendingCount > 0 && ring[(c.pendingHead+c.pendingCount-1)&mask].root.Generation == state.root.Generation {
-		// A replacement at the same generation takes no additional slot.
+	for c.pendingCount > 0 {
+		// A state at the same generation replaces the last one. The root of a
+		// checkpoint's part takes a generation below that of the newest rows,
+		// and the states in between only showed rows over the root before it.
+		last := (c.pendingHead + c.pendingCount - 1) & mask
+		if ring[last].root.Generation < state.root.Generation {
+			break
+		}
+		ring[last] = nil
 		c.pendingCount--
 	}
 	if c.pendingCount == len(ring) {

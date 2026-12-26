@@ -514,8 +514,8 @@ func (c *Table) preparePrimaryUnifiedOverlayParentsLocked(
 	if overlay == nil || !overlay.hasPending() {
 		return nil
 	}
-	if overlay.ramSplitActive.Load() || overlay.runs.count != 0 {
-		return c.flushOverlayRAMSplitsLocked()
+	if overlay.runs.count != 0 {
+		return c.flushWaitingRunsLocked()
 	}
 	leaves, err := overlay.appendWaitingLeaves(c.waitingLeaves[:0])
 	c.waitingLeaves = leaves

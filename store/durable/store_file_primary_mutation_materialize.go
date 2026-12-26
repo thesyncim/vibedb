@@ -107,7 +107,7 @@ func (c *Table) materializePrimaryParentsLocked(
 	// cuts and retry the unchanged VCS1 overlay against the newly durable base.
 	// The internal sentinel is bounded backpressure, not a user-visible
 	// mutation failure.
-	if c.ramSplitFlushing {
+	if c.runsFlushing {
 		// The published roots miss rows that this fold adds, so none of them may
 		// become the durable one. Admission leaves a flush of RAM splits enough
 		// room that this does not happen.
@@ -218,10 +218,16 @@ func (c *Table) stageFoldedPrimaryLeaf(
 }
 
 func (c *Table) materializePrimaryParentsOnceLocked() error {
+	if err := c.flushRAMSplitsLocked(); err != nil {
+		return err
+	}
 	for c.foldNeedsPartsLocked() {
 		if err := c.foldPartLocked(); err != nil {
 			return err
 		}
+	}
+	if err := c.leaveLastPartGenerationLocked(); err != nil {
+		return err
 	}
 	if err := c.materializePrimaryCutLocked(0); err != nil || !c.journal.WindowEnded() {
 		return err
@@ -272,7 +278,7 @@ func (c *Table) materializePrimaryCutLocked(partGeneration uint64) (err error) {
 			return err
 		}
 	}
-	if len(c.primaryPendingParents) == 0 && c.primaryTailSplit == nil {
+	if len(c.primaryPendingParents) == 0 && c.primaryTailSplit == nil && !c.overlay().hasPending() {
 		return nil
 	}
 	c.clearPrimaryVolatileRetiredLocked()
@@ -387,7 +393,7 @@ func (c *Table) materializePrimaryCutLocked(partGeneration uint64) (err error) {
 		if err != nil {
 			return err
 		}
-	} else {
+	} else if len(c.primaryPendingParents) != 0 {
 		// Allocate the checkpointed leaves in ascending lexical rank so consecutive
 		// ranks claim consecutive reusable extents. The nearest-fit placement below
 		// only preserves order if the requests arrive in order: an out-of-order high
@@ -648,7 +654,7 @@ func (c *Table) materializePrimaryCutLocked(partGeneration uint64) (err error) {
 		}
 	}
 
-	var nextPrimaryRoot storeio.PageRef
+	nextPrimaryRoot := base.root.PrimaryRoot
 	promotedDirectLeaf := false
 	if base.root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf {
 		if len(c.primaryPendingParents) != 1 ||
@@ -673,7 +679,7 @@ func (c *Table) materializePrimaryCutLocked(partGeneration uint64) (err error) {
 		goto stageCheckpointExactAndState
 	}
 
-	{
+	if len(c.primaryPendingParents) != 0 || c.primaryTailSplit != nil {
 		bounds := func() storeio.GlobalTabletCatalogBounds {
 			return storeio.GlobalTabletCatalogBounds{
 				StoreID:                c.storeID,
