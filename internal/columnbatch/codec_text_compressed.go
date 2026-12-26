@@ -1699,3 +1699,167 @@ func decodeTemplateRow(col *Column, colFlags uint8, nullBytes []byte, rows, rowI
 	col.Rows = 1
 	return nil
 }
+
+// decodeTemplateSelectedRows decodes ONLY the strictly ascending row indices in
+// sel from an EncTemplate payload into col (col.Rows = len(sel)), reusing
+// nullsScratch and tmpBatch to avoid per-call heap allocations.
+func decodeTemplateSelectedRows(
+	col *Column,
+	colFlags uint8,
+	nullBytes []byte,
+	rows int,
+	sel []uint32,
+	data []byte,
+	nullsScratch []uint64,
+	tmpBatch *Batch,
+	tmpCol *Column,
+) ([]uint64, error) {
+	hasNulls := colFlags == 0
+	if hasNulls {
+		nw := NullWords(rows)
+		if len(nullBytes) < nw*8 {
+			return nullsScratch, ErrCorruptStream
+		}
+		if cap(nullsScratch) < nw {
+			nullsScratch = make([]uint64, nw)
+		} else {
+			nullsScratch = nullsScratch[:nw]
+		}
+		for w := 0; w < nw; w++ {
+			nullsScratch[w] = binary.LittleEndian.Uint64(nullBytes[w*8 : w*8+8])
+		}
+	} else {
+		nullsScratch = nullsScratch[:0]
+	}
+	v, err := parseTemplateMeta(data, rows, hasNulls, nullsScratch)
+	if err != nil {
+		return nullsScratch, err
+	}
+	n := len(sel)
+	col.DictRefs = col.DictRefs[:0]
+	col.DictCodes = col.DictCodes[:0]
+	col.resizeRefs(n)
+	col.resizeNulls(n)
+	clear(col.Nulls)
+	col.hasNulls = false
+	arena := col.Arena[:0]
+	if n == 0 {
+		col.Arena = arena
+		col.Rows = 0
+		return nullsScratch, nil
+	}
+
+	var tplCursor [tplMaxTemplates + 1]int
+	curRow := 0
+	var localCol Column
+	sc := tmpCol
+	if sc == nil {
+		sc = &localCol
+	}
+	var totalArena uint64
+	if tmpBatch == nil {
+		tmpBatch = &Batch{}
+	}
+
+	for i, rU32 := range sel {
+		r := int(rU32)
+		if r >= rows || r < curRow {
+			return nullsScratch, ErrBoundsExceeded
+		}
+		for curRow < r {
+			if !hasNulls || (nullsScratch[curRow>>6]>>(uint(curRow)&63))&1 == 0 {
+				pid := int(unpackBitWidthAt(v.idsPacked, curRow, v.idBW))
+				if pid > v.numTemplates {
+					return nullsScratch, ErrCorruptStream
+				}
+				tplCursor[pid]++
+			}
+			curRow++
+		}
+		if hasNulls && (nullsScratch[r>>6]>>(uint(r)&63))&1 != 0 {
+			col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+			col.hasNulls = true
+			col.Refs[i] = 0
+			curRow = r + 1
+			continue
+		}
+		id := int(unpackBitWidthAt(v.idsPacked, r, v.idBW))
+		if id > v.numTemplates || (id == v.numTemplates && v.residualRows == 0) {
+			return nullsScratch, ErrCorruptStream
+		}
+		subIdx := tplCursor[id]
+		tplCursor[id]++
+		curRow = r + 1
+
+		start := len(arena)
+		if id == v.numTemplates {
+			if subIdx >= v.residualRows {
+				return nullsScratch, ErrCorruptStream
+			}
+			sc.Reset()
+			sc.Type = TypeBytes
+			if err := decodeColumnRow(tmpBatch, sc, v.resEnc, colFlagAllValid, v.residualRows, subIdx, v.resData); err != nil {
+				return nullsScratch, err
+			}
+			sb := sc.Bytes(0)
+			totalArena += uint64(len(sb))
+			if totalArena > stripeMaxArenaSize {
+				return nullsScratch, ErrBoundsExceeded
+			}
+			arena = append(arena, sb...)
+		} else {
+			td := &v.tpls[id]
+			if subIdx >= td.rows {
+				return nullsScratch, ErrCorruptStream
+			}
+			for s := 0; s < td.numSlots; s++ {
+				part := td.parts[s]
+				totalArena += uint64(len(part))
+				if totalArena > stripeMaxArenaSize {
+					return nullsScratch, ErrBoundsExceeded
+				}
+				arena = append(arena, part...)
+				sm := &td.slots[s]
+				sc.Reset()
+				if sm.kind == tplSlotInt64 {
+					sc.Type = TypeInt64
+					if err := decodeColumnRow(tmpBatch, sc, sm.enc, colFlagAllValid, td.rows, subIdx, sm.data); err != nil {
+						return nullsScratch, err
+					}
+					var numBuf [24]byte
+					nb := strconv.AppendInt(numBuf[:0], sc.I64[0], 10)
+					totalArena += uint64(len(nb))
+					if totalArena > stripeMaxArenaSize {
+						return nullsScratch, ErrBoundsExceeded
+					}
+					arena = append(arena, nb...)
+				} else {
+					sc.Type = TypeBytes
+					if err := decodeColumnRow(tmpBatch, sc, sm.enc, colFlagAllValid, td.rows, subIdx, sm.data); err != nil {
+						return nullsScratch, err
+					}
+					sb := sc.Bytes(0)
+					totalArena += uint64(len(sb))
+					if totalArena > stripeMaxArenaSize {
+						return nullsScratch, ErrBoundsExceeded
+					}
+					arena = append(arena, sb...)
+				}
+			}
+			tail := td.parts[td.numSlots]
+			totalArena += uint64(len(tail))
+			if totalArena > stripeMaxArenaSize {
+				return nullsScratch, ErrBoundsExceeded
+			}
+			arena = append(arena, tail...)
+		}
+		cellLen := len(arena) - start
+		if cellLen > MaxCellLen {
+			return nullsScratch, ErrBoundsExceeded
+		}
+		col.Refs[i] = PackRef(start, cellLen)
+	}
+	col.Arena = arena
+	col.Rows = n
+	return nullsScratch, nil
+}

@@ -98,6 +98,7 @@ type CompressedExecScratch struct {
 	stripeBuf   []byte
 	dimStripe   []byte
 	opScratch   columnbatch.CompressedOpScratch
+	verified    columnbatch.VerifiedStripe
 	sel         []uint32
 	predSel     []uint32
 	nextSel     []uint32
@@ -113,6 +114,8 @@ type CompressedExecScratch struct {
 	tbResult    columnbatch.TimeBucketDictResult
 	tbDeclined  bool
 	tbScratch   tbMergeScratch
+	parBlocks   [][]byte
+	parRows     []int
 }
 
 type tbGroupKey struct {
@@ -171,19 +174,23 @@ type joinExecScratch struct {
 	rowCells     []Cell
 	rowSlices    [][]Cell
 	// Per-worker join buffers (reused across queries on fileColumnarWorker.cSc).
-	matched     []columnbatch.JoinPair
-	matchedDim  []uint32
-	sortIdx     []int
-	sortMatched []columnbatch.JoinPair
-	sortDim     []uint32
-	arena       []byte
-	single      []columnarAggState
-	groups      []joinGroupEntry
-	groupAggs   []columnarAggState
-	groupTab    []uint32
-	projVals    []columnarGroupKeyVal
-	pairs       uint64
-	declined    bool
+	matched      []columnbatch.JoinPair
+	matchedDim   []uint32
+	sortIdx      []int
+	sortMatched  []columnbatch.JoinPair
+	sortDim      []uint32
+	arena        []byte
+	single       []columnarAggState
+	groups       []joinGroupEntry
+	groupAggs    []columnarAggState
+	groupTab     []uint32
+	projVals     []columnarGroupKeyVal
+	dimKeysBytes [][]byte
+	dimKeysI64   []int64
+	dimBuildRows []uint32
+	probeSel     []uint32
+	pairs        uint64
+	declined     bool
 }
 
 func joinFindOrInsertGroup(
@@ -349,6 +356,44 @@ func intersectSortedU32(dst, a, b []uint32) []uint32 {
 	return dst
 }
 
+const sparseDecodeThreshold = 256
+const maxUnboundedOrderRows = 65536
+
+func predSelectivityCost(kind CompressedPredKind, enc columnbatch.Encoding) int {
+	switch kind {
+	case PredBytesEq:
+		switch enc {
+		case columnbatch.EncConst, columnbatch.EncRLE, columnbatch.EncDict:
+			return 0
+		default:
+			return 3
+		}
+	case PredInt64Range:
+		switch enc {
+		case columnbatch.EncConst, columnbatch.EncRLE, columnbatch.EncDict, columnbatch.EncDoD, columnbatch.EncDeltaFOR:
+			return 1
+		default:
+			return 2
+		}
+	case PredFloat64Range, PredBytesRange:
+		switch enc {
+		case columnbatch.EncConst, columnbatch.EncRLE, columnbatch.EncDict, columnbatch.EncALP:
+			return 2
+		default:
+			return 3
+		}
+	case PredBytesLike:
+		switch enc {
+		case columnbatch.EncConst, columnbatch.EncRLE, columnbatch.EncDict:
+			return 4
+		default:
+			return 5
+		}
+	default:
+		return 6
+	}
+}
+
 func evalCompressedPreds(
 	stripe []byte,
 	rows int,
@@ -356,21 +401,98 @@ func evalCompressedPreds(
 	sc *CompressedExecScratch,
 ) (sel []uint32, hasSel bool, residual []CompressedPredicate, err error) {
 	residual = sc.residual[:0]
-	for i := range preds {
-		p := &preds[i]
+	n := len(preds)
+	var orderBuf [16]int
+	var costBuf [16]int
+	var colBuf [16]int
+	var encBuf [16]columnbatch.Encoding
+	var order []int
+	if n <= len(orderBuf) {
+		order = orderBuf[:n]
+	} else {
+		order = make([]int, n)
+	}
+	for i := 0; i < n; i++ {
+		order[i] = i
+	}
+	// Validate VCSB header + CRC32C ONCE per block for all predicates, and
+	// evaluate predicates in selectivity/cost order (EncConst/EncRLE/EncDict Eq FIRST,
+	// numeric ranges next, text LIKE/ILIKE LAST) so selective filters narrow the row
+	// range before expensive text codecs run.
+	hasVerified := columnbatch.OpenVerifiedStripe(stripe, &sc.verified) == nil
+	if n > 1 {
+		var costs []int
+		if n <= len(costBuf) {
+			costs = costBuf[:n]
+		} else {
+			costs = make([]int, n)
+		}
+		if hasVerified {
+			for i := 0; i < n; i++ {
+				costs[i] = predSelectivityCost(preds[i].Kind, sc.verified.ColEncoding(preds[i].Col))
+			}
+		} else {
+			var cols []int
+			var encs []columnbatch.Encoding
+			if n <= len(colBuf) {
+				cols = colBuf[:n]
+				encs = encBuf[:n]
+			} else {
+				cols = make([]int, n)
+				encs = make([]columnbatch.Encoding, n)
+			}
+			for i := 0; i < n; i++ {
+				cols[i] = preds[i].Col
+			}
+			if eErr := columnbatch.StripeColEncodings(stripe, cols, encs); eErr == nil {
+				for i := 0; i < n; i++ {
+					costs[i] = predSelectivityCost(preds[i].Kind, encs[i])
+				}
+			} else {
+				for i := 0; i < n; i++ {
+					costs[i] = predSelectivityCost(preds[i].Kind, columnbatch.EncRaw)
+				}
+			}
+		}
+		for i := 1; i < n; i++ {
+			idx := order[i]
+			c := costs[idx]
+			j := i - 1
+			for j >= 0 && costs[order[j]] > c {
+				order[j+1] = order[j]
+				j--
+			}
+			order[j+1] = idx
+		}
+	}
+
+	for oi := 0; oi < n; oi++ {
+		p := &preds[order[oi]]
 		var (
 			matched []uint32
 			handled bool
 		)
 		switch p.Kind {
 		case PredInt64Range:
-			matched, handled, err = columnbatch.FilterEncodedInt64Range(
-				stripe, p.Col, p.LoI64, p.HiI64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch,
-			)
+			if hasVerified {
+				matched, handled, err = sc.verified.FilterInt64Range(
+					p.Col, p.LoI64, p.HiI64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch,
+				)
+			} else {
+				matched, handled, err = columnbatch.FilterEncodedInt64Range(
+					stripe, p.Col, p.LoI64, p.HiI64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch,
+				)
+			}
 		case PredFloat64Range:
-			matched, handled, err = columnbatch.FilterEncodedFloat64Range(
-				stripe, p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch,
-			)
+			if hasVerified {
+				matched, handled, err = sc.verified.FilterFloat64Range(
+					p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch,
+				)
+			} else {
+				matched, handled, err = columnbatch.FilterEncodedFloat64Range(
+					stripe, p.Col, p.LoF64, p.HiF64, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch,
+				)
+			}
 			if err == nil && handled && (p.StrictLo || p.StrictHi) {
 				// FilterEncodedFloat64Range is inclusive; keep boundary exclusion in residual.
 				sc.predSel = matched
@@ -389,18 +511,35 @@ func evalCompressedPreds(
 				continue
 			}
 		case PredBytesEq:
-			matched, handled, err = columnbatch.FilterEncodedDictEq(
-				stripe, p.Col, p.BytesVal, sc.predSel, &sc.opScratch,
-			)
-			if err == nil && !handled {
-				matched, handled, err = columnbatch.MatchEncodedTextEq(
+			if hasVerified {
+				matched, handled, err = sc.verified.FilterDictEq(
+					p.Col, p.BytesVal, sc.predSel, &sc.opScratch,
+				)
+				if err == nil && !handled {
+					matched, handled, err = sc.verified.MatchTextEq(
+						p.Col, p.BytesVal, sc.predSel, &sc.opScratch,
+					)
+				}
+			} else {
+				matched, handled, err = columnbatch.FilterEncodedDictEq(
 					stripe, p.Col, p.BytesVal, sc.predSel, &sc.opScratch,
 				)
+				if err == nil && !handled {
+					matched, handled, err = columnbatch.MatchEncodedTextEq(
+						stripe, p.Col, p.BytesVal, sc.predSel, &sc.opScratch,
+					)
+				}
 			}
 		case PredBytesRange:
-			matched, handled, err = columnbatch.FilterEncodedDictRange(
-				stripe, p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch,
-			)
+			if hasVerified {
+				matched, handled, err = sc.verified.FilterDictRange(
+					p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch,
+				)
+			} else {
+				matched, handled, err = columnbatch.FilterEncodedDictRange(
+					stripe, p.Col, p.LoBytes, p.HiBytes, p.HasLo, p.HasHi, sc.predSel, &sc.opScratch,
+				)
+			}
 			if err == nil && handled && (p.StrictLo || p.StrictHi) {
 				sc.predSel = matched
 				if !hasSel {
@@ -418,10 +557,20 @@ func evalCompressedPreds(
 				continue
 			}
 		case PredBytesLike:
-			matched, handled, err = columnbatch.FilterEncodedDictLike(
-				stripe, p.Col, p.Pattern, p.CaseInsensitive, sc.predSel, &sc.opScratch,
-			)
-			if err == nil && !handled {
+			rowLo, rowHi := 0, rows
+			if hasSel && len(sc.sel) > 0 {
+				rowLo = int(sc.sel[0])
+				rowHi = int(sc.sel[len(sc.sel)-1]) + 1
+			}
+			if hasVerified {
+				matched, handled, err = sc.verified.MatchTextLikeRange(
+					p.Col, p.Pattern, p.CaseInsensitive, rowLo, rowHi, sc.predSel, &sc.opScratch,
+				)
+			} else if hasSel && len(sc.sel) > 0 {
+				matched, handled, err = columnbatch.MatchEncodedTextLikeRange(
+					stripe, p.Col, p.Pattern, p.CaseInsensitive, rowLo, rowHi, sc.predSel, &sc.opScratch,
+				)
+			} else {
 				matched, handled, err = columnbatch.MatchEncodedTextLike(
 					stripe, p.Col, p.Pattern, p.CaseInsensitive, sc.predSel, &sc.opScratch,
 				)
@@ -1346,6 +1495,143 @@ func scanWideSnapshotsParallel(
 	return totalStats, firstErr
 }
 
+// scanWideBlocksParallel executes fn over every non-skipped block across snaps.
+// When len(snaps) == 1 and workers > 1, it collects non-skipped blocks and
+// fans out across bounded per-query workers whenever blockCount >= 2.
+func scanWideBlocksParallel(
+	snaps []*durable.Snapshot,
+	workers int,
+	preds []CompressedPredicate,
+	workerScratches []*CompressedExecScratch,
+	fn func(workerIdx int, blockRows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error,
+) (CompressedExecStats, error) {
+	if len(snaps) != 1 || workers <= 1 || len(workerScratches) <= 1 {
+		return scanWideSnapshotsParallel(snaps, workers, preds, workerScratches,
+			func(wIdx int, v *durable.ColumnarRawBlockView, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+				return fn(wIdx, v.Rows(), stripe, sel, hasSel, residual)
+			})
+	}
+	snap := snaps[0]
+	var totalStats CompressedExecStats
+	if snap == nil || snap.Len() == 0 {
+		return totalStats, nil
+	}
+	coord := workerScratches[0]
+	blocks := coord.parBlocks[:0]
+	bRows := coord.parRows[:0]
+	err := snap.ScanColumnarRawStripesInto(&coord.rawScan, func(v *durable.ColumnarRawBlockView) error {
+		totalStats.BlocksTotal++
+		rows := uint64(v.Rows())
+		totalStats.RowsTotal += rows
+		if skip, viaVTT1 := canSkipBlock(v.SkipMeta(), preds); skip {
+			if viaVTT1 {
+				totalStats.BlocksSkippedVTT1++
+			} else {
+				totalStats.BlocksSkippedMinMax++
+			}
+			totalStats.RowsSkipped += rows
+			return nil
+		}
+		totalStats.BlocksScanned++
+		totalStats.RowsScanned += rows
+		if v.HasStripeOverflow() {
+			totalStats.OverflowBlocksRead++
+		} else {
+			totalStats.InlineBlocksRead++
+		}
+		idx := len(blocks)
+		var buf []byte
+		if idx < cap(blocks) {
+			buf = blocks[:cap(blocks)][idx][:0]
+		}
+		stripe, merr := v.MaterializeStripeInto(buf)
+		if merr != nil {
+			return merr
+		}
+		if !v.HasStripeOverflow() {
+			buf = append(buf[:0], stripe...)
+			stripe = buf
+		}
+		blocks = append(blocks, stripe)
+		bRows = append(bRows, v.Rows())
+		return nil
+	})
+	coord.parBlocks = blocks
+	coord.parRows = bRows
+	if err != nil {
+		return totalStats, err
+	}
+	nBlocks := len(blocks)
+	if nBlocks == 0 {
+		return totalStats, nil
+	}
+	processBlock := func(wIdx int, sc *CompressedExecScratch, bi int) (uint64, error) {
+		stripe := blocks[bi]
+		rows := bRows[bi]
+		var (
+			sel      []uint32
+			hasSel   bool
+			residual []CompressedPredicate
+			merr     error
+		)
+		if len(preds) > 0 {
+			sel, hasSel, residual, merr = evalCompressedPreds(stripe, rows, preds, sc)
+			if merr != nil {
+				return 0, merr
+			}
+			if hasSel && len(sel) == 0 {
+				return 0, nil
+			}
+		}
+		var matched uint64
+		if hasSel {
+			matched = uint64(len(sel))
+		} else {
+			matched = uint64(rows)
+		}
+		return matched, fn(wIdx, rows, stripe, sel, hasSel, residual)
+	}
+	if nBlocks == 1 {
+		matched, perr := processBlock(0, coord, 0)
+		totalStats.RowsMatched += matched
+		return totalStats, perr
+	}
+	effWorkers := workers
+	if effWorkers > nBlocks {
+		effWorkers = nBlocks
+	}
+	if effWorkers > len(workerScratches) {
+		effWorkers = len(workerScratches)
+	}
+	perWorkerMatched := make([]uint64, effWorkers)
+	perWorkerErr := make([]error, effWorkers)
+	var wg sync.WaitGroup
+	for w := 0; w < effWorkers; w++ {
+		wg.Add(1)
+		go func(workerIdx int) {
+			defer wg.Done()
+			sc := workerScratches[workerIdx]
+			for bi := workerIdx; bi < nBlocks; bi += effWorkers {
+				m, perr := processBlock(workerIdx, sc, bi)
+				perWorkerMatched[workerIdx] += m
+				if perr != nil {
+					perWorkerErr[workerIdx] = perr
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	var firstErr error
+	for w := 0; w < effWorkers; w++ {
+		totalStats.RowsMatched += perWorkerMatched[w]
+		if firstErr == nil && perWorkerErr[w] != nil {
+			firstErr = perWorkerErr[w]
+		}
+	}
+	return totalStats, firstErr
+}
+
 // decodeSelectedWideChunks decodes ONLY <= 4096-row chunks containing at least
 // one row in sel (or all chunks when !hasSel) for projCols, and invokes fn with
 // the chunk Batch and chunk-local uint16 selection vector (nil if all rows).
@@ -1476,6 +1762,42 @@ func (s *fileColumnarScratch) ensureCompressedWorkers(n int) []*CompressedExecSc
 	return s.cWorkerScs
 }
 
+func (p *plan) canRunColumnarUnboundedOrder() bool {
+	if len(p.order) == 0 || p.grouped || p.singleRow || p.hasLimit {
+		return false
+	}
+	if len(p.joins) != 0 || len(p.marks) != 0 || p.matchCount != 0 || p.correlationSlots != 0 || p.tinTopK.set {
+		return false
+	}
+	if p.runtimeSQLPaths {
+		return false
+	}
+	for i := range p.order {
+		if p.order[i].value < 0 {
+			return false
+		}
+	}
+	for i := range p.columns {
+		if p.columns[i].value < 0 {
+			return false
+		}
+	}
+	for i := range p.valuePaths {
+		if !p.valuePaths[i].topLevel {
+			return false
+		}
+	}
+	for i := range p.numPaths {
+		if !p.numPaths[i].topLevel {
+			return false
+		}
+	}
+	if p.where != nil && !canColumnarPredicate(p.where) {
+		return false
+	}
+	return true
+}
+
 func (p *plan) runMultiFileColumnarSnapshots(
 	e *Exec,
 	snaps []*durable.Snapshot,
@@ -1508,6 +1830,15 @@ func (p *plan) runMultiFileColumnarSnapshots(
 		default:
 			handled, err = p.runMultiColumnarProjection(e, snaps, projCols, preds, hasUnhandled, sc, stats)
 		}
+		if handled {
+			return err
+		}
+		if errors.Is(err, durable.ErrColumnarLeafMismatch) {
+			return err
+		}
+	} else if p.canRunColumnarUnboundedOrder() {
+		projCols := p.buildColumnarProjection(colNames, sc)
+		handled, err := p.runMultiColumnarTopN(e, snaps, projCols, preds, hasUnhandled, sc, stats)
 		if handled {
 			return err
 		}
@@ -1576,10 +1907,9 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 	}
 
 	workers := stats.Workers
-	if workers < 1 || len(snaps) <= 1 {
+	if workers < 1 || len(snaps) == 0 {
 		workers = 1
-	}
-	if workers > len(snaps) {
+	} else if len(snaps) > 1 && workers > len(snaps) {
 		workers = len(snaps)
 	}
 	ws := sc.ensureWorkers(workers)
@@ -1599,8 +1929,8 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 	}
 
 	isCountStarOnly := p.allColumnarCountStar()
-	cs, scanErr := scanWideSnapshotsParallel(snaps, workers, preds, cScs,
-		func(wIdx int, v *durable.ColumnarRawBlockView, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	cs, scanErr := scanWideBlocksParallel(snaps, workers, preds, cScs,
+		func(wIdx int, blockRows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 			ww := &ws[wIdx]
 			if err := e.Workspace.checkCanceled(); err != nil {
 				return err
@@ -1611,7 +1941,7 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 				if hasSel {
 					matched = int64(len(sel))
 				} else {
-					matched = int64(v.Rows())
+					matched = int64(blockRows)
 				}
 				for ci := range p.columns {
 					ww.aggs[ci].count += matched
@@ -1622,7 +1952,7 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 			dst := ww.cSc.ensureDecodeBatch()
 			needEval := p.where != nil && (hasUnhandled || len(residual) > 0)
 			var err error
-			ww.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, v.Rows(), projCols, sel, hasSel, ww.sel16Buf,
+			ww.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, blockRows, projCols, sel, hasSel, ww.sel16Buf,
 				func(b *columnbatch.Batch, sel16 []uint16, filtered bool) error {
 					if ok, aerr := acceptColumnarBatch(&e.Workspace, b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
 						return aerr
@@ -2000,8 +2330,11 @@ func (p *plan) runMultiColumnarTopN(
 	sc *fileColumnarScratch,
 	stats ExecStats,
 ) (bool, error) {
+	unbounded := !p.hasLimit
 	k := p.limit
-	if k == 0 {
+	if unbounded {
+		k = maxUnboundedOrderRows
+	} else if k == 0 {
 		if err := prepareResult(&e.Result, p, 0); err != nil {
 			return true, err
 		}
@@ -2023,10 +2356,9 @@ func (p *plan) runMultiColumnarTopN(
 	}
 
 	workers := stats.Workers
-	if workers < 1 || len(snaps) <= 1 {
+	if workers < 1 || len(snaps) == 0 {
 		workers = 1
-	}
-	if workers > len(snaps) {
+	} else if len(snaps) > 1 && workers > len(snaps) {
 		workers = len(snaps)
 	}
 	ws := sc.ensureWorkers(workers)
@@ -2039,56 +2371,67 @@ func (p *plan) runMultiColumnarTopN(
 	}
 
 	needEval := p.where != nil && hasUnhandled
-	cs, scanErr := scanWideSnapshotsParallel(snaps, workers, preds, cScs,
-		func(wIdx int, v *durable.ColumnarRawBlockView, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	cs, scanErr := scanWideBlocksParallel(snaps, workers, preds, cScs,
+		func(wIdx int, blockRows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 			ww := &ws[wIdx]
 			if err := e.Workspace.checkCanceled(); err != nil {
 				return err
 			}
 			dst := ww.cSc.ensureDecodeBatch()
 			evalNow := needEval || len(residual) > 0
-			var err error
-			ww.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, v.Rows(), projCols, sel, hasSel, ww.sel16Buf,
-				func(b *columnbatch.Batch, sel16 []uint16, filtered bool) error {
-					if ok, aerr := acceptColumnarBatch(&e.Workspace, b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
-						return aerr
+			processBatch := func(b *columnbatch.Batch, sel16 []uint16, filtered bool) error {
+				if ok, aerr := acceptColumnarBatch(&e.Workspace, b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+					return aerr
+				}
+				for _, os := range orderSlots {
+					if os >= 0 && b.Cols[os].Type == columnbatch.TypeDynamic {
+						return errColumnarNeedFallback
 					}
-					for _, os := range orderSlots {
-						if os >= 0 && b.Cols[os].Type == columnbatch.TypeDynamic {
-							return errColumnarNeedFallback
-						}
+				}
+				for _, ps := range projSlots {
+					if ps >= 0 && b.Cols[ps].Type == columnbatch.TypeDynamic {
+						return errColumnarNeedFallback
 					}
-					for _, ps := range projSlots {
-						if ps >= 0 && b.Cols[ps].Type == columnbatch.TypeDynamic {
-							return errColumnarNeedFallback
-						}
+				}
+				if evalNow {
+					var ok bool
+					sel16, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, sel16, &ww.pred)
+					if !ok {
+						return errColumnarNeedFallback
 					}
-					if evalNow {
-						var ok bool
-						sel16, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, sel16, &ww.pred)
-						if !ok {
-							return errColumnarNeedFallback
-						}
-						filtered = true
-						if len(sel16) == 0 {
-							return nil
-						}
+					filtered = true
+					if len(sel16) == 0 {
+						return nil
 					}
-					active := b.Rows
+				}
+				active := b.Rows
+				if filtered {
+					active = len(sel16)
+				}
+				for idx := 0; idx < active; idx++ {
+					row := idx
 					if filtered {
-						active = len(sel16)
+						row = int(sel16[idx])
 					}
-					for idx := 0; idx < active; idx++ {
-						row := idx
-						if filtered {
-							row = int(sel16[idx])
+					if unbounded {
+						if ww.topN.count >= maxUnboundedOrderRows {
+							return errColumnarNeedFallback
 						}
-						if ww.topN.count < k || rowBeatsHeapRoot(b, row, &ww.topN, orderSlots, 0) {
-							ww.topN.pushFromBatch(b, row, orderSlots, projSlots)
-						}
+						ww.topN.pushFromBatch(b, row, orderSlots, projSlots)
+					} else if ww.topN.count < k || rowBeatsHeapRoot(b, row, &ww.topN, orderSlots, 0) {
+						ww.topN.pushFromBatch(b, row, orderSlots, projSlots)
 					}
-					return nil
-				})
+				}
+				return nil
+			}
+			if hasSel && len(sel) <= sparseDecodeThreshold && !evalNow {
+				if derr := columnbatch.DecodeSelectedRowsInto(dst, stripe, sel, projCols, &ww.cSc.opScratch); derr != nil {
+					return derr
+				}
+				return processBatch(dst, nil, false)
+			}
+			var err error
+			ww.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, blockRows, projCols, sel, hasSel, ww.sel16Buf, processBatch)
 			return err
 		})
 	if errors.Is(scanErr, errColumnarNeedFallback) {
@@ -2100,6 +2443,13 @@ func (p *plan) runMultiColumnarTopN(
 
 	var totalBatches uint64
 	var peakRows int
+	totalCount := 0
+	for w := 0; w < workers; w++ {
+		totalCount += ws[w].topN.count
+	}
+	if unbounded && totalCount > maxUnboundedOrderRows {
+		return false, nil
+	}
 	h := &ws[0].topN
 	for w := 0; w < workers; w++ {
 		totalBatches += ws[w].batches
@@ -2185,70 +2535,80 @@ func (p *plan) runMultiColumnarProjection(
 			}
 			dst := cScs[0].ensureDecodeBatch()
 			needEval := p.where != nil && (hasUnhandled || len(residual) > 0)
-			var err error
-			sc.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, v.Rows(), projCols, sel, hasSel, sc.sel16Buf,
-				func(b *columnbatch.Batch, sel16 []uint16, filtered bool) error {
-					if ok, aerr := acceptColumnarBatch(&e.Workspace, b.Rows, &rowsScanned, &batches, &peakRows); !ok {
-						return aerr
+			processBatch := func(b *columnbatch.Batch, sel16 []uint16, filtered bool) error {
+				if ok, aerr := acceptColumnarBatch(&e.Workspace, b.Rows, &rowsScanned, &batches, &peakRows); !ok {
+					return aerr
+				}
+				if needEval {
+					var ok bool
+					sel16, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, sel16, &sc.pred)
+					if !ok {
+						return errColumnarNeedFallback
 					}
-					if needEval {
-						var ok bool
-						sel16, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, sel16, &sc.pred)
-						if !ok {
-							return errColumnarNeedFallback
-						}
-						filtered = true
-						if len(sel16) == 0 {
-							return nil
-						}
+					filtered = true
+					if len(sel16) == 0 {
+						return nil
 					}
-					addCount := b.Rows
-					if filtered {
-						addCount = len(sel16)
+				}
+				addCount := b.Rows
+				if filtered {
+					addCount = len(sel16)
+				}
+				if limit >= 0 && r.RowCount+addCount > limit {
+					addCount = limit - r.RowCount
+				}
+				if err := r.admitResultShape(len(p.columns), r.RowCount+addCount); err != nil {
+					return err
+				}
+				for _, pc := range p.columns {
+					if pc.value < 0 {
+						return errColumnarNeedFallback
 					}
-					if limit >= 0 && r.RowCount+addCount > limit {
-						addCount = limit - r.RowCount
+					slot := sc.valToBatch[pc.value]
+					if slot >= 0 && b.Cols[slot].Type == columnbatch.TypeDynamic {
+						return errColumnarNeedFallback
 					}
-					if err := r.admitResultShape(len(p.columns), r.RowCount+addCount); err != nil {
-						return err
-					}
-					for _, pc := range p.columns {
-						if pc.value < 0 {
-							return errColumnarNeedFallback
-						}
-						slot := sc.valToBatch[pc.value]
-						if slot >= 0 && b.Cols[slot].Type == columnbatch.TypeDynamic {
-							return errColumnarNeedFallback
-						}
-					}
-					for ci, pc := range p.columns {
-						slot := sc.valToBatch[pc.value]
-						dstCells := r.Columns[ci].Cells
-						if slot < 0 {
-							for k := 0; k < addCount; k++ {
-								dstCells = append(dstCells, nullCell())
-							}
-							r.Columns[ci].Cells = dstCells
-							continue
-						}
-						col := &b.Cols[slot]
-						if filtered {
-							for k := 0; k < addCount; k++ {
-								dstCells = append(dstCells, columnarCellAt(col, int(sel16[k]), r))
-							}
-						} else {
-							for k := 0; k < addCount; k++ {
-								dstCells = append(dstCells, columnarCellAt(col, k, r))
-							}
+				}
+				for ci, pc := range p.columns {
+					slot := sc.valToBatch[pc.value]
+					dstCells := r.Columns[ci].Cells
+					if slot < 0 {
+						for k := 0; k < addCount; k++ {
+							dstCells = append(dstCells, nullCell())
 						}
 						r.Columns[ci].Cells = dstCells
+						continue
 					}
-					r.RowCount += addCount
-					if limit >= 0 && r.RowCount >= limit {
-						return errStopColumnarScan
+					col := &b.Cols[slot]
+					if filtered {
+						for k := 0; k < addCount; k++ {
+							dstCells = append(dstCells, columnarCellAt(col, int(sel16[k]), r))
+						}
+					} else {
+						for k := 0; k < addCount; k++ {
+							dstCells = append(dstCells, columnarCellAt(col, k, r))
+						}
 					}
-					return nil
-				})
+					r.Columns[ci].Cells = dstCells
+				}
+				r.RowCount += addCount
+				if limit >= 0 && r.RowCount >= limit {
+					return errStopColumnarScan
+				}
+				return nil
+			}
+			if hasSel && len(sel) <= sparseDecodeThreshold && !needEval {
+				useSel := sel
+				if limit >= 0 && r.RowCount+len(useSel) > limit {
+					useSel = useSel[:limit-r.RowCount]
+				}
+				if derr := columnbatch.DecodeSelectedRowsInto(dst, stripe, useSel, projCols, &cScs[0].opScratch); derr != nil {
+					return derr
+				}
+				return processBatch(dst, nil, false)
+			}
+			var err error
+			sc.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, v.Rows(), projCols, sel, hasSel, sc.sel16Buf, processBatch)
 			return err
 		})
 	if errors.Is(scanErr, errColumnarNeedFallback) {
@@ -2865,12 +3225,9 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	}
 
 	workers := spec.Workers
-	if workers < 1 {
+	if workers < 1 || len(spec.FactSnaps) == 0 {
 		workers = 1
-	}
-	if len(spec.FactSnaps) <= 1 {
-		workers = 1
-	} else if workers > len(spec.FactSnaps) {
+	} else if len(spec.FactSnaps) > 1 && workers > len(spec.FactSnaps) {
 		workers = len(spec.FactSnaps)
 	}
 
@@ -2921,8 +3278,8 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	}
 	dimJoinSlot := joinColPos(dimCols, spec.DimCol)
 
-	cs, scanErr := scanWideSnapshotsParallel(spec.FactSnaps, workers, spec.FactPreds, cScs,
-		func(wIdx int, v *durable.ColumnarRawBlockView, factStripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+	cs, scanErr := scanWideBlocksParallel(spec.FactSnaps, workers, spec.FactPreds, cScs,
+		func(wIdx int, blockRows int, factStripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
 			wSc := cScs[wIdx]
 			jw := &wSc.join
 			hasResidual := len(residual) > 0
@@ -2959,7 +3316,36 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 					return merr
 				}
 				if ok {
-					pairs, jok, jerr := columnbatch.JoinEncodedDictStripes(
+					var (
+						pairs []columnbatch.JoinPair
+						jok   bool
+						jerr  error
+					)
+					if hasSel {
+						// Fused pre-filtered probe: intersect EncRLE runs directly
+						// with sel in O(runs + |sel|) and skip full-block expansion!
+						pairs, jok, jerr = columnbatch.ProbeEncodedDictSelected(
+							dStripe, spec.DimCol, factStripe, spec.FactCol,
+							sel, &wSc.codeMap, wSc.joinPairs, &wSc.opScratch,
+						)
+						if jerr != nil {
+							return jerr
+						}
+						if !jok {
+							jw.declined = true
+							return errColumnarNeedFallback
+						}
+						wSc.joinPairs = pairs
+						for i := range pairs {
+							br := pairs[i].BuildRow
+							if !dimRowAllowed(db, br) {
+								continue
+							}
+							emitPair(di, br, pairs[i].ProbeRow)
+						}
+						continue
+					}
+					pairs, jok, jerr = columnbatch.JoinEncodedDictStripes(
 						dStripe, spec.DimCol, factStripe, spec.FactCol,
 						columnbatch.JoinInner, &wSc.codeMap, wSc.joinPairs, &wSc.opScratch,
 					)
@@ -2976,22 +3362,14 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 						if !dimRowAllowed(db, br) {
 							continue
 						}
-						pr := pairs[i].ProbeRow
-						if hasSel {
-							if _, found := slices.BinarySearch(sel, pr); !found {
-								continue
-							}
-						}
-						emitPair(di, br, pr)
+						emitPair(di, br, pairs[i].ProbeRow)
 					}
 					continue
 				}
 
-				// Star-schema fallback: dimension tables frequently have unique
-				// PK/name strings (encoded as EncPlain/EncFSST rather than EncDict).
-				// Probe each non-null dim value directly into the compressed fact
-				// stripe via FilterEncodedDictEq / FilterEncodedInt64Range (zero
-				// fact string decompression!).
+				// Star-schema fast path: probe all allowed dim rows in ONE pass
+				// (1 CRC32C check, 1 dict/RLE meta parse, two-pointer EncRLE x sel,
+				// output strictly sorted by ProbeRow — zero per-dim-row rescans!).
 				if db.rows > 256 {
 					jw.declined = true
 					return errColumnarNeedFallback
@@ -3000,6 +3378,10 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 					jw.declined = true
 					return errColumnarNeedFallback
 				}
+				dimBuildRows := jw.dimBuildRows[:0]
+				dimKeysBytes := jw.dimKeysBytes[:0]
+				dimKeysI64 := jw.dimKeysI64[:0]
+				var keyType columnbatch.ColType
 				for br := 0; br < db.rows; br++ {
 					if !dimRowAllowed(db, uint32(br)) {
 						continue
@@ -3016,54 +3398,61 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 					if dc.IsNull(dl) {
 						continue
 					}
-					var (
-						hits    []uint32
-						handled bool
-						ferr    error
-					)
+					keyType = dc.Type
 					switch dc.Type {
 					case columnbatch.TypeBytes:
-						hits, handled, ferr = columnbatch.FilterEncodedDictEq(
-							factStripe, spec.FactCol, dc.Bytes(dl), wSc.predSel, &wSc.opScratch,
-						)
+						dimKeysBytes = append(dimKeysBytes, dc.Bytes(dl))
+						dimBuildRows = append(dimBuildRows, uint32(br))
 					case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-						val := dc.I64[dl]
-						hits, handled, ferr = columnbatch.FilterEncodedInt64Range(
-							factStripe, spec.FactCol, val, val, true, true, wSc.predSel, &wSc.opScratch,
-						)
+						dimKeysI64 = append(dimKeysI64, dc.I64[dl])
+						dimBuildRows = append(dimBuildRows, uint32(br))
 					default:
-						handled = false
-					}
-					if ferr != nil {
-						return ferr
-					}
-					if !handled {
 						jw.declined = true
 						return errColumnarNeedFallback
 					}
-					wSc.predSel = hits
-					if !hasSel {
-						for _, pr := range hits {
-							emitPair(di, uint32(br), pr)
-						}
-					} else {
-						// Both hits and sel are strictly ascending uint32 slices:
-						// two-pointer intersection avoids O(|hits| log |sel|) binary search.
-						si := 0
-						selLen := len(sel)
-						for _, pr := range hits {
-							for si < selLen && sel[si] < pr {
-								si++
-							}
-							if si >= selLen {
-								break
-							}
-							if sel[si] == pr {
-								emitPair(di, uint32(br), pr)
-								si++
-							}
-						}
+				}
+				jw.dimBuildRows = dimBuildRows
+				jw.dimKeysBytes = dimKeysBytes
+				jw.dimKeysI64 = dimKeysI64
+				if len(dimBuildRows) == 0 {
+					continue
+				}
+				var (
+					pairs   []columnbatch.JoinPair
+					handled bool
+					ferr    error
+				)
+				if keyType == columnbatch.TypeBytes {
+					pairs, handled, ferr = columnbatch.JoinSmallDimBytesToEncodedFact(
+						factStripe, spec.FactCol, dimKeysBytes, dimBuildRows, sel, hasSel, wSc.joinPairs, &wSc.opScratch,
+					)
+				} else {
+					pairs, handled, ferr = columnbatch.JoinSmallDimInt64ToEncodedFact(
+						factStripe, spec.FactCol, dimKeysI64, dimBuildRows, sel, hasSel, wSc.joinPairs, &wSc.opScratch,
+					)
+				}
+				if ferr != nil {
+					return ferr
+				}
+				if !handled {
+					jw.declined = true
+					return errColumnarNeedFallback
+				}
+				wSc.joinPairs = pairs
+				if blockCountOnly {
+					cnt := int64(len(pairs))
+					for ci := range spec.Outputs {
+						jw.single[ci].count += cnt
 					}
+					jw.pairs += uint64(cnt)
+					continue
+				}
+				for i := range pairs {
+					matched = append(matched, pairs[i])
+					matchedDim = append(matchedDim, uint32(di))
+				}
+				if !hasResidual {
+					jw.pairs += uint64(len(pairs))
 				}
 			}
 			jw.matched = matched
@@ -3115,13 +3504,34 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 				}
 			}
 
-			// Cache decoded fact chunk on demand using zero-alloc scratch decoder.
+			// Sparse decode optimization: when no residual preds and <=25% of rows
+			// matched (e.g. status >= 500 -> ~3%), decode ONLY the matched fact rows
+			// (avoiding full-block EncALP float64 conversion & chunk inflation!).
 			var factBatch *columnbatch.Batch
+			useSparse := !hasResidual && len(decodeFactCols) > 0 && len(matched)*4 <= blockRows
+			var probeSel []uint32
+			probeIdx := 0
+			if useSparse {
+				probeSel = jw.probeSel[:0]
+				var prev uint32
+				for i := range matched {
+					pr := matched[i].ProbeRow
+					if i == 0 || pr != prev {
+						probeSel = append(probeSel, pr)
+						prev = pr
+					}
+				}
+				jw.probeSel = probeSel
+				factBatch = wSc.ensureDecodeBatch()
+				if derr := columnbatch.DecodeSelectedRowsInto(factBatch, factStripe, probeSel, decodeFactCols, &wSc.opScratch); derr != nil {
+					return derr
+				}
+			}
 			curChunkStart := -1
 			ensureFactChunk := func(probeRow int) (int, error) {
 				chunkStart := (probeRow / columnbatch.MaxBatchRows) * columnbatch.MaxBatchRows
 				if chunkStart != curChunkStart {
-					chunkRows := min(columnbatch.MaxBatchRows, v.Rows()-chunkStart)
+					chunkRows := min(columnbatch.MaxBatchRows, blockRows-chunkStart)
 					factBatch = wSc.ensureDecodeBatch()
 					if derr := columnbatch.DecodeWideStripeChunkWithScratchInto(factBatch, factStripe, chunkStart, chunkRows, decodeFactCols, &wSc.opScratch); derr != nil {
 						return 0, derr
@@ -3131,6 +3541,13 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 				return probeRow - curChunkStart, nil
 			}
 			factValCol := func(colIdx int, probeRow int) (*columnbatch.Column, int, error) {
+				if useSparse {
+					prU32 := uint32(probeRow)
+					for probeIdx < len(probeSel) && probeSel[probeIdx] < prU32 {
+						probeIdx++
+					}
+					return &factBatch.Cols[joinColPos(decodeFactCols, colIdx)], probeIdx, nil
+				}
 				local, derr := ensureFactChunk(probeRow)
 				if derr != nil {
 					return nil, 0, derr
@@ -4125,9 +4542,9 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 			return Cursor{}, true, 0, nerr
 		}
 		workers := nOpt.workers
-		if workers < 1 || len(snaps) <= 1 {
+		if workers < 1 || len(snaps) == 0 {
 			workers = 1
-		} else if workers > len(snaps) {
+		} else if len(snaps) > 1 && workers > len(snaps) {
 			workers = len(snaps)
 		}
 		usedWorkers = workers
@@ -4139,8 +4556,9 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 		}
 
 		var scanErr error
-		cs, scanErr = scanWideSnapshotsParallel(snaps, workers, preds, cScs,
-			func(wIdx int, v *durable.ColumnarRawBlockView, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+		cs, scanErr = scanWideBlocksParallel(snaps, workers, preds, cScs,
+			func(wIdx int, blockRows int, stripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
+				_ = blockRows
 				if len(residual) > 0 {
 					cScs[wIdx].tbDeclined = true
 					return errColumnarNeedFallback

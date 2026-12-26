@@ -6,6 +6,8 @@ import (
 	"math"
 	"math/bits"
 	"strconv"
+
+	"github.com/pierrec/lz4/v4"
 )
 
 // CompressedOpScratch owns reusable, pointer-free scratch buffers for
@@ -46,6 +48,11 @@ type CompressedOpScratch struct {
 	tplCursor [tplMaxTemplates]int
 	tplIntBuf [tplMaxTemplates][]int64
 	tplStrOff [tplMaxTemplates][]uint32
+	nullsU64  []uint64
+	// Reusable small-dim join lookup buffers (0 allocs warm).
+	joinDimOff []uint32
+	joinDimCnt []uint32
+	joinDimIdx []uint32
 	// Scratch for FSST/LIKE literal parsing.
 	kmpLPS []int
 	// Reusable wide-stripe chunk decode scratch.
@@ -258,6 +265,286 @@ func locateStripeCol(src []byte, colIdx int) (stripeColInfo, error) {
 	return ci, nil
 }
 
+// VerifiedStripe caches validated VCSB header and column metadata after ONE
+// CRC32C check so multi-predicate evaluation validates each immutable stripe
+// exactly once instead of once per predicate.
+type VerifiedStripe struct {
+	rows int
+	cols []stripeColInfo
+}
+
+// OpenVerifiedStripe validates magic, version, flags, bounds, column framing,
+// and CRC32C once, populating dst for zero-CRC multi-predicate evaluation.
+func OpenVerifiedStripe(src []byte, dst *VerifiedStripe) error {
+	if dst == nil {
+		return ErrInvalidBatch
+	}
+	if len(src) < stripeHeaderSize {
+		return ErrCorruptStream
+	}
+	if src[0] != StripeMagic[0] || src[1] != StripeMagic[1] || src[2] != StripeMagic[2] || src[3] != StripeMagic[3] {
+		return ErrBadMagic
+	}
+	if src[4] != StripeVersion {
+		return ErrBadVersion
+	}
+	if src[5] != 0 {
+		return ErrBadFlags
+	}
+	colsU16 := binary.LittleEndian.Uint16(src[6:8])
+	rowsU32 := binary.LittleEndian.Uint32(src[8:12])
+	wantCRC := binary.LittleEndian.Uint32(src[12:16])
+	if int(colsU16) > MaxBatchCols || rowsU32 > MaxWideStripeRows {
+		return ErrBoundsExceeded
+	}
+	if gotCRC := computeStripeCRC(src); gotCRC != wantCRC {
+		return ErrBadCRC
+	}
+	numCols := int(colsU16)
+	rows := int(rowsU32)
+	if cap(dst.cols) < numCols {
+		dst.cols = make([]stripeColInfo, numCols)
+	} else {
+		dst.cols = dst.cols[:numCols]
+	}
+	pos := stripeHeaderSize
+	for i := 0; i < numCols; i++ {
+		if pos+2 > len(src) {
+			return ErrCorruptStream
+		}
+		nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
+		pos += 2
+		if nameLen > stripeMaxColName || pos+nameLen+8 > len(src) {
+			return ErrCorruptStream
+		}
+		pos += nameLen
+		colType := ColType(src[pos])
+		enc := Encoding(src[pos+1])
+		colFlags := src[pos+2]
+		scale := int8(src[pos+3])
+		payloadLenU32 := binary.LittleEndian.Uint32(src[pos+4 : pos+8])
+		pos += 8
+		if !colType.Valid() {
+			return ErrInvalidColumn
+		}
+		if !enc.valid() {
+			return ErrInvalidEncoding
+		}
+		if colFlags&^colFlagKnown != 0 || colFlags == colFlagKnown {
+			return ErrBadFlags
+		}
+		if uint64(payloadLenU32) > uint64(len(src)-pos) {
+			return ErrCorruptStream
+		}
+		payload := src[pos : pos+int(payloadLenU32)]
+		pos += int(payloadLenU32)
+		ci := stripeColInfo{
+			rows:     rows,
+			colType:  colType,
+			enc:      enc,
+			colFlags: colFlags,
+			scale:    scale,
+		}
+		if rows > 0 {
+			switch colFlags {
+			case colFlagAllValid:
+				ci.data = payload
+			case colFlagAllNull:
+				ci.hasNulls = true
+				ci.allNull = true
+				ci.data = payload
+			case 0:
+				nb := NullWords(rows) * 8
+				if len(payload) < nb {
+					return ErrCorruptStream
+				}
+				ci.hasNulls = true
+				ci.nullData = payload[:nb]
+				ci.data = payload[nb:]
+			}
+		} else {
+			ci.data = payload
+		}
+		dst.cols[i] = ci
+	}
+	if pos != len(src) {
+		return ErrCorruptStream
+	}
+	dst.rows = rows
+	return nil
+}
+
+// NumCols returns the number of columns in the verified stripe.
+func (vs *VerifiedStripe) NumCols() int { return len(vs.cols) }
+
+// ColEncoding returns the Encoding of column colIdx (or EncRaw if out of range).
+func (vs *VerifiedStripe) ColEncoding(colIdx int) Encoding {
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return EncRaw
+	}
+	return vs.cols[colIdx].enc
+}
+
+// FilterInt64Range evaluates lo <= col <= hi without re-computing CRC32C.
+func (vs *VerifiedStripe) FilterInt64Range(colIdx int, lo, hi int64, hasLo, hasHi bool, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	dst = dst[:0]
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return dst, false, ErrBoundsExceeded
+	}
+	return filterEncodedInt64RangeCol(vs.cols[colIdx], lo, hi, hasLo, hasHi, dst, sc)
+}
+
+// FilterFloat64Range evaluates lo <= col <= hi without re-computing CRC32C.
+func (vs *VerifiedStripe) FilterFloat64Range(colIdx int, lo, hi float64, hasLo, hasHi bool, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	dst = dst[:0]
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return dst, false, ErrBoundsExceeded
+	}
+	return filterEncodedFloat64RangeCol(vs.cols[colIdx], lo, hi, hasLo, hasHi, dst, sc)
+}
+
+// FilterDictEq evaluates col == needle without re-computing CRC32C.
+func (vs *VerifiedStripe) FilterDictEq(colIdx int, needle []byte, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	dst = dst[:0]
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return dst, false, ErrBoundsExceeded
+	}
+	return filterEncodedDictEqCol(vs.cols[colIdx], needle, dst, sc)
+}
+
+// FilterDictRange evaluates lo <= col <= hi without re-computing CRC32C.
+func (vs *VerifiedStripe) FilterDictRange(colIdx int, lo, hi []byte, hasLo, hasHi bool, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	dst = dst[:0]
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return dst, false, ErrBoundsExceeded
+	}
+	return filterEncodedDictRangeCol(vs.cols[colIdx], lo, hi, hasLo, hasHi, dst, sc)
+}
+
+// MatchTextEq evaluates exact text equality without re-computing CRC32C.
+func (vs *VerifiedStripe) MatchTextEq(colIdx int, needle []byte, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	dst = dst[:0]
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return dst, false, ErrBoundsExceeded
+	}
+	ci := vs.cols[colIdx]
+	if ci.colType != TypeBytes {
+		return dst, false, nil
+	}
+	if ci.rows == 0 || ci.allNull || ci.enc == EncAllNull {
+		return dst, true, nil
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	return matchBytesPayloadEq(&ci, ci.enc, ci.data, ci.rows, needle, dst, sc)
+}
+
+// MatchTextLikeRange evaluates SQL LIKE / ILIKE over [rowLo, rowHi) without re-computing CRC32C.
+func (vs *VerifiedStripe) MatchTextLikeRange(colIdx int, pattern string, caseInsensitive bool, rowLo, rowHi int, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	dst = dst[:0]
+	if caseInsensitive && !isASCIIString(pattern) {
+		return dst, false, nil
+	}
+	if colIdx < 0 || colIdx >= len(vs.cols) {
+		return dst, false, ErrBoundsExceeded
+	}
+	ci := vs.cols[colIdx]
+	if ci.colType != TypeBytes {
+		return dst, false, nil
+	}
+	if rowLo < 0 {
+		rowLo = 0
+	}
+	if rowHi > ci.rows {
+		rowHi = ci.rows
+	}
+	if ci.rows == 0 || rowLo >= rowHi || ci.allNull || ci.enc == EncAllNull {
+		return dst, true, nil
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	return matchBytesPayloadLikeRange(&ci, ci.enc, ci.data, ci.rows, pattern, caseInsensitive, rowLo, rowHi, dst, sc)
+}
+
+// StripeColEncodings validates the VCSB stripe header and CRC32C once and fills
+// dst[k] with the Encoding of column colIdxs[k] (zero heap allocations).
+func StripeColEncodings(src []byte, colIdxs []int, dst []Encoding) error {
+	if len(colIdxs) == 0 {
+		return nil
+	}
+	if len(dst) < len(colIdxs) {
+		return ErrBoundsExceeded
+	}
+	if len(src) < stripeHeaderSize {
+		return ErrCorruptStream
+	}
+	if src[0] != StripeMagic[0] || src[1] != StripeMagic[1] || src[2] != StripeMagic[2] || src[3] != StripeMagic[3] {
+		return ErrBadMagic
+	}
+	if src[4] != StripeVersion {
+		return ErrBadVersion
+	}
+	if src[5] != 0 {
+		return ErrBadFlags
+	}
+	colsU16 := binary.LittleEndian.Uint16(src[6:8])
+	rowsU32 := binary.LittleEndian.Uint32(src[8:12])
+	wantCRC := binary.LittleEndian.Uint32(src[12:16])
+	if int(colsU16) > MaxBatchCols || rowsU32 > MaxWideStripeRows {
+		return ErrBoundsExceeded
+	}
+	if gotCRC := computeStripeCRC(src); gotCRC != wantCRC {
+		return ErrBadCRC
+	}
+	numCols := int(colsU16)
+	for _, ci := range colIdxs {
+		if ci < 0 || ci >= numCols {
+			return ErrBoundsExceeded
+		}
+	}
+	pos := stripeHeaderSize
+	for i := 0; i < numCols; i++ {
+		if pos+2 > len(src) {
+			return ErrCorruptStream
+		}
+		nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
+		pos += 2
+		if nameLen > stripeMaxColName || pos+nameLen+8 > len(src) {
+			return ErrCorruptStream
+		}
+		pos += nameLen
+		colType := ColType(src[pos])
+		enc := Encoding(src[pos+1])
+		colFlags := src[pos+2]
+		payloadLenU32 := binary.LittleEndian.Uint32(src[pos+4 : pos+8])
+		pos += 8
+		if !colType.Valid() {
+			return ErrInvalidColumn
+		}
+		if !enc.valid() {
+			return ErrInvalidEncoding
+		}
+		if colFlags&^colFlagKnown != 0 || colFlags == colFlagKnown {
+			return ErrBadFlags
+		}
+		if uint64(payloadLenU32) > uint64(len(src)-pos) {
+			return ErrCorruptStream
+		}
+		pos += int(payloadLenU32)
+		for k, target := range colIdxs {
+			if target == i {
+				dst[k] = enc
+			}
+		}
+	}
+	if pos != len(src) {
+		return ErrCorruptStream
+	}
+	return nil
+}
+
 func emitNonNullRange(ci *stripeColInfo, start, end int, dst []uint32) []uint32 {
 	if start >= end || (ci != nil && ci.allNull) {
 		return dst
@@ -346,6 +633,16 @@ func FilterEncodedInt64Range(
 	if err != nil {
 		return dst, false, err
 	}
+	return filterEncodedInt64RangeCol(ci, lo, hi, hasLo, hasHi, dst, sc)
+}
+
+func filterEncodedInt64RangeCol(
+	ci stripeColInfo,
+	lo, hi int64,
+	hasLo, hasHi bool,
+	dst []uint32,
+	sc *CompressedOpScratch,
+) ([]uint32, bool, error) {
 	if ci.colType != TypeInt64 && ci.colType != TypeDecimal {
 		return dst, false, nil
 	}
@@ -879,6 +1176,16 @@ func FilterEncodedFloat64Range(
 	if err != nil {
 		return dst, false, err
 	}
+	return filterEncodedFloat64RangeCol(ci, lo, hi, hasLo, hasHi, dst, sc)
+}
+
+func filterEncodedFloat64RangeCol(
+	ci stripeColInfo,
+	lo, hi float64,
+	hasLo, hasHi bool,
+	dst []uint32,
+	sc *CompressedOpScratch,
+) ([]uint32, bool, error) {
 	if ci.colType != TypeFloat64 {
 		return dst, false, nil
 	}
@@ -1724,6 +2031,596 @@ func JoinEncodedDictStripes(
 	}
 }
 
+// ProbeEncodedDictSelected probes ONLY the strictly ascending rows in sel from
+// an EncDict, EncRLE, or EncConst fact stripe against the prebuilt codeMap,
+// emitting matching (BuildRow, ProbeRow) pairs in strictly ascending ProbeRow order.
+// For EncRLE, runs are intersected directly with sel via two-pointer scan in
+// O(runs + |sel|) time with zero full-block expansion.
+func ProbeEncodedDictSelected(
+	dimStripe []byte,
+	dimCol int,
+	factStripe []byte,
+	factCol int,
+	sel []uint32,
+	codeMap *EncodedDictCodeMap,
+	dst []JoinPair,
+	sc *CompressedOpScratch,
+) ([]JoinPair, bool, error) {
+	dst = dst[:0]
+	if len(sel) == 0 {
+		return dst, true, nil
+	}
+	if codeMap == nil || len(codeMap.ProbeToBuild) == 0 {
+		return dst, false, nil
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	bci, err := locateStripeCol(dimStripe, dimCol)
+	if err != nil {
+		return dst, false, err
+	}
+	pci, err := locateStripeCol(factStripe, factCol)
+	if err != nil {
+		return dst, false, err
+	}
+	if bci.colType != pci.colType || bci.rows == 0 || pci.rows == 0 || bci.allNull || pci.allNull {
+		return dst, true, nil
+	}
+	bv, bOffs, bOK, err := parseDictLikeMeta(&bci, sc.dictOffs)
+	sc.dictOffs = bOffs
+	if err != nil {
+		return dst, false, err
+	}
+	pv, pOffs, pOK, err := parseDictLikeMeta(&pci, sc.dictOffsB)
+	sc.dictOffsB = pOffs
+	if err != nil {
+		return dst, false, err
+	}
+	if !bOK || !pOK || bv.dictCount != codeMap.BuildCount || pv.dictCount != codeMap.ProbeCount {
+		return dst, false, nil
+	}
+	if len(codeMap.ProbeToBuild) < pv.dictCount {
+		return dst, false, nil
+	}
+
+	// Build CSR index of build rows by build code.
+	if cap(sc.joinCounts) < bv.dictCount {
+		sc.joinCounts = make([]uint32, bv.dictCount)
+	} else {
+		sc.joinCounts = sc.joinCounts[:bv.dictCount]
+		clear(sc.joinCounts)
+	}
+	if cap(sc.joinOffsets) < bv.dictCount+1 {
+		sc.joinOffsets = make([]uint32, bv.dictCount+1)
+	} else {
+		sc.joinOffsets = sc.joinOffsets[:bv.dictCount+1]
+	}
+	if cap(sc.joinCursor) < bv.dictCount {
+		sc.joinCursor = make([]uint32, bv.dictCount)
+	} else {
+		sc.joinCursor = sc.joinCursor[:bv.dictCount]
+	}
+	switch bci.enc {
+	case EncConst:
+		if !bci.hasNulls {
+			sc.joinCounts[0] = uint32(bci.rows)
+		} else {
+			sc.joinCounts[0] = uint32(nonNullInRange(&bci, 0, bci.rows))
+		}
+		sc.joinOffsets[0] = 0
+		sc.joinOffsets[1] = sc.joinCounts[0]
+		total := int(sc.joinCounts[0])
+		if cap(sc.joinRows) < total {
+			sc.joinRows = make([]uint32, total)
+		} else {
+			sc.joinRows = sc.joinRows[:total]
+		}
+		if !bci.hasNulls {
+			for i := 0; i < bci.rows; i++ {
+				sc.joinRows[i] = uint32(i)
+			}
+		} else {
+			sc.joinRows = emitAllNonNull(&bci, sc.joinRows[:0])
+		}
+	case EncRLE:
+		row := 0
+		off := 0
+		for r := 0; r < bv.rleRuns; r++ {
+			runLen := int(binary.LittleEndian.Uint16(bv.rleData[off : off+2]))
+			code := uint32(binary.LittleEndian.Uint16(bv.rleData[off+2 : off+4]))
+			off += 4
+			if runLen == 0 || row+runLen > bci.rows || code >= uint32(bv.dictCount) {
+				return dst, false, ErrCorruptStream
+			}
+			sc.joinCounts[code] += uint32(nonNullInRange(&bci, row, row+runLen))
+			row += runLen
+		}
+		if row != bci.rows {
+			return dst, false, ErrCorruptStream
+		}
+		var total uint32
+		for c := 0; c < bv.dictCount; c++ {
+			sc.joinOffsets[c] = total
+			sc.joinCursor[c] = total
+			total += sc.joinCounts[c]
+		}
+		sc.joinOffsets[bv.dictCount] = total
+		if cap(sc.joinRows) < int(total) {
+			sc.joinRows = make([]uint32, total)
+		} else {
+			sc.joinRows = sc.joinRows[:total]
+		}
+		row = 0
+		off = 0
+		for r := 0; r < bv.rleRuns; r++ {
+			runLen := int(binary.LittleEndian.Uint16(bv.rleData[off : off+2]))
+			code := uint32(binary.LittleEndian.Uint16(bv.rleData[off+2 : off+4]))
+			off += 4
+			cur := sc.joinCursor[code]
+			for br := row; br < row+runLen; br++ {
+				if bci.isNull(br) {
+					continue
+				}
+				sc.joinRows[cur] = uint32(br)
+				cur++
+			}
+			sc.joinCursor[code] = cur
+			row += runLen
+		}
+	default: // EncDict
+		var bBW int
+		var bPacked []byte
+		if bv.colType == TypeBytes {
+			bBW, bPacked = bv.bytesView.bw, bv.bytesView.packed
+		} else {
+			bBW, bPacked = bv.i64View.bw, bv.i64View.packed
+		}
+		bCodes := sc.ensureU32(bci.rows)
+		unpackUint32(bCodes, bPacked, bBW)
+		for br := 0; br < bci.rows; br++ {
+			if bci.isNull(br) {
+				continue
+			}
+			bc := bCodes[br]
+			if bc >= uint32(bv.dictCount) {
+				return dst, false, ErrCorruptStream
+			}
+			sc.joinCounts[bc]++
+		}
+		var total uint32
+		for c := 0; c < bv.dictCount; c++ {
+			sc.joinOffsets[c] = total
+			sc.joinCursor[c] = total
+			total += sc.joinCounts[c]
+		}
+		sc.joinOffsets[bv.dictCount] = total
+		if cap(sc.joinRows) < int(total) {
+			sc.joinRows = make([]uint32, total)
+		} else {
+			sc.joinRows = sc.joinRows[:total]
+		}
+		for br := 0; br < bci.rows; br++ {
+			if bci.isNull(br) {
+				continue
+			}
+			bc := bCodes[br]
+			cur := sc.joinCursor[bc]
+			sc.joinRows[cur] = uint32(br)
+			sc.joinCursor[bc] = cur + 1
+		}
+	}
+
+	// Probe ONLY sel rows in strictly ascending ProbeRow order.
+	switch pci.enc {
+	case EncConst:
+		bc := codeMap.ProbeToBuild[0]
+		if bc < 0 {
+			return dst, true, nil
+		}
+		start := sc.joinOffsets[bc]
+		end := sc.joinOffsets[bc+1]
+		for _, prU32 := range sel {
+			pr := int(prU32)
+			if pr >= pci.rows {
+				return dst, false, ErrBoundsExceeded
+			}
+			if pci.isNull(pr) {
+				continue
+			}
+			for k := start; k < end; k++ {
+				dst = append(dst, JoinPair{BuildRow: sc.joinRows[k], ProbeRow: prU32})
+			}
+		}
+		return dst, true, nil
+
+	case EncRLE:
+		row := 0
+		off := 0
+		si := 0
+		selLen := len(sel)
+		for r := 0; r < pv.rleRuns && si < selLen; r++ {
+			runLen := int(binary.LittleEndian.Uint16(pv.rleData[off : off+2]))
+			code := uint32(binary.LittleEndian.Uint16(pv.rleData[off+2 : off+4]))
+			off += 4
+			if runLen == 0 || row+runLen > pci.rows || code >= uint32(pv.dictCount) {
+				return dst, false, ErrCorruptStream
+			}
+			runEnd := row + runLen
+			bc := codeMap.ProbeToBuild[code]
+			if bc < 0 {
+				for si < selLen && int(sel[si]) < runEnd {
+					si++
+				}
+				row = runEnd
+				continue
+			}
+			start := sc.joinOffsets[bc]
+			end := sc.joinOffsets[bc+1]
+			for si < selLen && int(sel[si]) < runEnd {
+				prU32 := sel[si]
+				pr := int(prU32)
+				if !pci.isNull(pr) {
+					for k := start; k < end; k++ {
+						dst = append(dst, JoinPair{BuildRow: sc.joinRows[k], ProbeRow: prU32})
+					}
+				}
+				si++
+			}
+			row = runEnd
+		}
+		return dst, true, nil
+
+	default: // EncDict
+		var pBW int
+		var pPacked []byte
+		if pv.colType == TypeBytes {
+			pBW, pPacked = pv.bytesView.bw, pv.bytesView.packed
+		} else {
+			pBW, pPacked = pv.i64View.bw, pv.i64View.packed
+		}
+		if len(sel)*4 <= pci.rows {
+			for _, prU32 := range sel {
+				pr := int(prU32)
+				if pr >= pci.rows {
+					return dst, false, ErrBoundsExceeded
+				}
+				if pci.isNull(pr) {
+					continue
+				}
+				pc := uint32(unpackBitWidthAt(pPacked, pr, pBW))
+				if pc >= uint32(pv.dictCount) {
+					return dst, false, ErrCorruptStream
+				}
+				bc := codeMap.ProbeToBuild[pc]
+				if bc < 0 {
+					continue
+				}
+				start := sc.joinOffsets[bc]
+				end := sc.joinOffsets[bc+1]
+				for k := start; k < end; k++ {
+					dst = append(dst, JoinPair{BuildRow: sc.joinRows[k], ProbeRow: prU32})
+				}
+			}
+			return dst, true, nil
+		}
+		pCodes := sc.ensureU32b(pci.rows)
+		unpackUint32(pCodes, pPacked, pBW)
+		for _, prU32 := range sel {
+			pr := int(prU32)
+			if pr >= pci.rows {
+				return dst, false, ErrBoundsExceeded
+			}
+			if pci.isNull(pr) {
+				continue
+			}
+			pc := pCodes[pr]
+			if pc >= uint32(pv.dictCount) {
+				return dst, false, ErrCorruptStream
+			}
+			bc := codeMap.ProbeToBuild[pc]
+			if bc < 0 {
+				continue
+			}
+			start := sc.joinOffsets[bc]
+			end := sc.joinOffsets[bc+1]
+			for k := start; k < end; k++ {
+				dst = append(dst, JoinPair{BuildRow: sc.joinRows[k], ProbeRow: prU32})
+			}
+		}
+		return dst, true, nil
+	}
+}
+
+// JoinSmallDimBytesToEncodedFact probes a small dimension key list (bytes)
+// against an EncDict, EncRLE, or EncConst fact stripe with ONE header+CRC32C
+// validation. When hasSel is true, only rows in sel (strictly ascending) are
+// probed; for EncRLE, runs are intersected directly with sel in O(runs + |sel|).
+// Emits (BuildRow, ProbeRow) pairs in strictly ascending ProbeRow order.
+func JoinSmallDimBytesToEncodedFact(
+	factStripe []byte,
+	factCol int,
+	dimKeys [][]byte,
+	dimBuildRows []uint32,
+	sel []uint32,
+	hasSel bool,
+	dst []JoinPair,
+	sc *CompressedOpScratch,
+) ([]JoinPair, bool, error) {
+	return joinSmallDimToEncodedFact(factStripe, factCol, TypeBytes, dimKeys, nil, dimBuildRows, sel, hasSel, dst, sc)
+}
+
+// JoinSmallDimInt64ToEncodedFact is the int64/decimal counterpart to JoinSmallDimBytesToEncodedFact.
+func JoinSmallDimInt64ToEncodedFact(
+	factStripe []byte,
+	factCol int,
+	dimKeys []int64,
+	dimBuildRows []uint32,
+	sel []uint32,
+	hasSel bool,
+	dst []JoinPair,
+	sc *CompressedOpScratch,
+) ([]JoinPair, bool, error) {
+	return joinSmallDimToEncodedFact(factStripe, factCol, TypeInt64, nil, dimKeys, dimBuildRows, sel, hasSel, dst, sc)
+}
+
+func joinSmallDimToEncodedFact(
+	factStripe []byte,
+	factCol int,
+	wantType ColType,
+	dimBytes [][]byte,
+	dimI64 []int64,
+	dimBuildRows []uint32,
+	sel []uint32,
+	hasSel bool,
+	dst []JoinPair,
+	sc *CompressedOpScratch,
+) ([]JoinPair, bool, error) {
+	dst = dst[:0]
+	nDim := len(dimBuildRows)
+	if nDim == 0 || (hasSel && len(sel) == 0) {
+		return dst, true, nil
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	pci, err := locateStripeCol(factStripe, factCol)
+	if err != nil {
+		return dst, false, err
+	}
+	if wantType == TypeBytes {
+		if pci.colType != TypeBytes {
+			return dst, false, nil
+		}
+	} else {
+		if pci.colType != TypeInt64 && pci.colType != TypeDecimal {
+			return dst, false, nil
+		}
+	}
+	if pci.rows == 0 || pci.allNull || pci.enc == EncAllNull {
+		return dst, true, nil
+	}
+	pv, pOffs, pOK, err := parseDictLikeMeta(&pci, sc.dictOffs)
+	sc.dictOffs = pOffs
+	if err != nil {
+		return dst, false, err
+	}
+	if !pOK {
+		return dst, false, nil
+	}
+	dc := pv.dictCount
+	if cap(sc.joinDimOff) < dc {
+		sc.joinDimOff = make([]uint32, dc)
+		sc.joinDimCnt = make([]uint32, dc)
+	} else {
+		sc.joinDimOff = sc.joinDimOff[:dc]
+		sc.joinDimCnt = sc.joinDimCnt[:dc]
+		clear(sc.joinDimCnt)
+	}
+	sc.joinDimIdx = sc.joinDimIdx[:0]
+	// Map each fact dictionary entry to matching dim build rows (handles duplicates too).
+	anyMatch := false
+	for d := 0; d < dc; d++ {
+		sc.joinDimOff[d] = uint32(len(sc.joinDimIdx))
+		var cnt uint32
+		if wantType == TypeBytes {
+			entry := pv.bytesAt(d)
+			for i := 0; i < nDim; i++ {
+				if bytes.Equal(entry, dimBytes[i]) {
+					sc.joinDimIdx = append(sc.joinDimIdx, dimBuildRows[i])
+					cnt++
+				}
+			}
+		} else {
+			entry := pv.int64At(d)
+			for i := 0; i < nDim; i++ {
+				if entry == dimI64[i] {
+					sc.joinDimIdx = append(sc.joinDimIdx, dimBuildRows[i])
+					cnt++
+				}
+			}
+		}
+		sc.joinDimCnt[d] = cnt
+		if cnt > 0 {
+			anyMatch = true
+		}
+	}
+	if !anyMatch {
+		return dst, true, nil
+	}
+
+	dimOff := sc.joinDimOff
+	dimCnt := sc.joinDimCnt
+	dimIdx := sc.joinDimIdx
+
+	switch pci.enc {
+	case EncConst:
+		cnt := dimCnt[0]
+		if cnt == 0 {
+			return dst, true, nil
+		}
+		start := dimOff[0]
+		end := start + cnt
+		if hasSel {
+			for _, prU32 := range sel {
+				pr := int(prU32)
+				if pr >= pci.rows {
+					return dst, false, ErrBoundsExceeded
+				}
+				if pci.isNull(pr) {
+					continue
+				}
+				for k := start; k < end; k++ {
+					dst = append(dst, JoinPair{BuildRow: dimIdx[k], ProbeRow: prU32})
+				}
+			}
+		} else {
+			for pr := 0; pr < pci.rows; pr++ {
+				if pci.isNull(pr) {
+					continue
+				}
+				for k := start; k < end; k++ {
+					dst = append(dst, JoinPair{BuildRow: dimIdx[k], ProbeRow: uint32(pr)})
+				}
+			}
+		}
+		return dst, true, nil
+
+	case EncRLE:
+		row := 0
+		off := 0
+		si := 0
+		selLen := len(sel)
+		for r := 0; r < pv.rleRuns; r++ {
+			runLen := int(binary.LittleEndian.Uint16(pv.rleData[off : off+2]))
+			code := uint32(binary.LittleEndian.Uint16(pv.rleData[off+2 : off+4]))
+			off += 4
+			if runLen == 0 || row+runLen > pci.rows || code >= uint32(dc) {
+				return dst, false, ErrCorruptStream
+			}
+			runEnd := row + runLen
+			cnt := dimCnt[code]
+			if hasSel {
+				if si >= selLen {
+					break
+				}
+				if cnt == 0 {
+					for si < selLen && int(sel[si]) < runEnd {
+						si++
+					}
+					row = runEnd
+					continue
+				}
+				start := dimOff[code]
+				end := start + cnt
+				for si < selLen && int(sel[si]) < runEnd {
+					prU32 := sel[si]
+					pr := int(prU32)
+					if !pci.isNull(pr) {
+						for k := start; k < end; k++ {
+							dst = append(dst, JoinPair{BuildRow: dimIdx[k], ProbeRow: prU32})
+						}
+					}
+					si++
+				}
+			} else if cnt > 0 {
+				start := dimOff[code]
+				end := start + cnt
+				for pr := row; pr < runEnd; pr++ {
+					if pci.isNull(pr) {
+						continue
+					}
+					for k := start; k < end; k++ {
+						dst = append(dst, JoinPair{BuildRow: dimIdx[k], ProbeRow: uint32(pr)})
+					}
+				}
+			}
+			row = runEnd
+		}
+		return dst, true, nil
+
+	default: // EncDict
+		var pBW int
+		var pPacked []byte
+		if pv.colType == TypeBytes {
+			pBW, pPacked = pv.bytesView.bw, pv.bytesView.packed
+		} else {
+			pBW, pPacked = pv.i64View.bw, pv.i64View.packed
+		}
+		if hasSel && len(sel)*4 <= pci.rows {
+			for _, prU32 := range sel {
+				pr := int(prU32)
+				if pr >= pci.rows {
+					return dst, false, ErrBoundsExceeded
+				}
+				if pci.isNull(pr) {
+					continue
+				}
+				pc := uint32(unpackBitWidthAt(pPacked, pr, pBW))
+				if pc >= uint32(dc) {
+					return dst, false, ErrCorruptStream
+				}
+				cnt := dimCnt[pc]
+				if cnt == 0 {
+					continue
+				}
+				start := dimOff[pc]
+				end := start + cnt
+				for k := start; k < end; k++ {
+					dst = append(dst, JoinPair{BuildRow: dimIdx[k], ProbeRow: prU32})
+				}
+			}
+			return dst, true, nil
+		}
+		pCodes := sc.ensureU32(pci.rows)
+		unpackUint32(pCodes, pPacked, pBW)
+		if hasSel {
+			for _, prU32 := range sel {
+				pr := int(prU32)
+				if pr >= pci.rows {
+					return dst, false, ErrBoundsExceeded
+				}
+				if pci.isNull(pr) {
+					continue
+				}
+				pc := pCodes[pr]
+				if pc >= uint32(dc) {
+					return dst, false, ErrCorruptStream
+				}
+				cnt := dimCnt[pc]
+				if cnt == 0 {
+					continue
+				}
+				start := dimOff[pc]
+				end := start + cnt
+				for k := start; k < end; k++ {
+					dst = append(dst, JoinPair{BuildRow: dimIdx[k], ProbeRow: prU32})
+				}
+			}
+		} else {
+			for pr := 0; pr < pci.rows; pr++ {
+				if pci.isNull(pr) {
+					continue
+				}
+				pc := pCodes[pr]
+				if pc >= uint32(dc) {
+					return dst, false, ErrCorruptStream
+				}
+				cnt := dimCnt[pc]
+				if cnt == 0 {
+					continue
+				}
+				start := dimOff[pc]
+				end := start + cnt
+				for k := start; k < end; k++ {
+					dst = append(dst, JoinPair{BuildRow: dimIdx[k], ProbeRow: uint32(pr)})
+				}
+			}
+		}
+		return dst, true, nil
+	}
+}
+
 // FilterEncodedDictEq finds all non-null rows equal to needle in an EncDict,
 // EncRLE, or EncConst TypeBytes column using O(1) Const, O(runs) RLE, or SWAR
 // 64-bit word-parallel code filtering on EncDict.
@@ -1735,6 +2632,12 @@ func FilterEncodedDictEq(
 	if err != nil {
 		return dst, false, err
 	}
+	return filterEncodedDictEqCol(ci, needle, dst, sc)
+}
+
+func filterEncodedDictEqCol(
+	ci stripeColInfo, needle []byte, dst []uint32, sc *CompressedOpScratch,
+) ([]uint32, bool, error) {
 	if ci.colType != TypeBytes {
 		return dst, false, nil
 	}
@@ -1839,6 +2742,12 @@ func FilterEncodedDictRange(
 	if err != nil {
 		return dst, false, err
 	}
+	return filterEncodedDictRangeCol(ci, lo, hi, hasLo, hasHi, dst, sc)
+}
+
+func filterEncodedDictRangeCol(
+	ci stripeColInfo, lo, hi []byte, hasLo, hasHi bool, dst []uint32, sc *CompressedOpScratch,
+) ([]uint32, bool, error) {
 	if ci.colType != TypeBytes {
 		return dst, false, nil
 	}
@@ -2885,10 +3794,59 @@ func MatchEncodedTextLike(
 	if sc == nil {
 		sc = &CompressedOpScratch{}
 	}
-	return matchBytesPayloadLike(&ci, ci.enc, ci.data, ci.rows, pattern, caseInsensitive, dst, sc)
+	return matchBytesPayloadLikeRange(&ci, ci.enc, ci.data, ci.rows, pattern, caseInsensitive, 0, ci.rows, dst, sc)
 }
 
-func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows int, pattern string, caseInsensitive bool, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+// MatchEncodedTextLikeRange evaluates SQL LIKE / ILIKE against ONLY rows in
+// [rowLo, rowHi) of an EncDict, EncConst, EncRLE, EncFSST, or EncTemplate column.
+// On EncFSST it skips all 64-row mini-blocks outside [rowLo, rowHi), and on
+// EncTemplate it skips decoding/matching rows outside [rowLo, rowHi).
+func MatchEncodedTextLikeRange(
+	stripe []byte,
+	colIdx int,
+	pattern string,
+	caseInsensitive bool,
+	rowLo, rowHi int,
+	dst []uint32,
+	sc *CompressedOpScratch,
+) ([]uint32, bool, error) {
+	dst = dst[:0]
+	if caseInsensitive && !isASCIIString(pattern) {
+		return dst, false, nil
+	}
+	ci, err := locateStripeCol(stripe, colIdx)
+	if err != nil {
+		return dst, false, err
+	}
+	if ci.colType != TypeBytes {
+		return dst, false, nil
+	}
+	if rowLo < 0 {
+		rowLo = 0
+	}
+	if rowHi > ci.rows {
+		rowHi = ci.rows
+	}
+	if ci.rows == 0 || rowLo >= rowHi || ci.allNull || ci.enc == EncAllNull {
+		return dst, true, nil
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	return matchBytesPayloadLikeRange(&ci, ci.enc, ci.data, ci.rows, pattern, caseInsensitive, rowLo, rowHi, dst, sc)
+}
+
+func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, rows int, pattern string, caseInsensitive bool, rowLo, rowHi int, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	var litBuf [128]byte
+	if rowLo < 0 {
+		rowLo = 0
+	}
+	if rowHi > rows {
+		rowHi = rows
+	}
+	if rowLo >= rowHi {
+		return dst, true, nil
+	}
 	switch enc {
 	case EncConst:
 		if len(data) < 4 {
@@ -2904,9 +3862,9 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 		}
 		if matchLikeBytes(val, pattern, caseInsensitive) {
 			if ci != nil {
-				return emitAllNonNull(ci, dst), true, nil
+				return emitNonNullRange(ci, rowLo, rowHi, dst), true, nil
 			}
-			for i := 0; i < rows; i++ {
+			for i := rowLo; i < rowHi; i++ {
 				dst = append(dst, uint32(i))
 			}
 		}
@@ -2936,9 +3894,9 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 		}
 		if matchCount == dc {
 			if ci != nil {
-				return emitAllNonNull(ci, dst), true, nil
+				return emitNonNullRange(ci, rowLo, rowHi, dst), true, nil
 			}
-			for i := 0; i < rows; i++ {
+			for i := rowLo; i < rowHi; i++ {
 				dst = append(dst, uint32(i))
 			}
 			return dst, true, nil
@@ -2952,10 +3910,19 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 			if runLen == 0 || row+runLen > rows || code >= uint32(dc) {
 				return dst, false, ErrCorruptStream
 			}
-			if (sc.matchBits[code>>6]>>(code&63))&1 != 0 {
-				dst = emitNonNullRange(ci, row, row+runLen, dst)
+			runEnd := row + runLen
+			if runEnd > rowLo && row < rowHi && (sc.matchBits[code>>6]>>(code&63))&1 != 0 {
+				lo := row
+				if lo < rowLo {
+					lo = rowLo
+				}
+				hi := runEnd
+				if hi > rowHi {
+					hi = rowHi
+				}
+				dst = emitNonNullRange(ci, lo, hi, dst)
 			}
-			row += runLen
+			row = runEnd
 		}
 		if row != rows {
 			return dst, false, ErrCorruptStream
@@ -2968,15 +3935,44 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 		if err != nil {
 			return dst, false, err
 		}
+		subLit, isPureSub := asPureSubstringPattern(pattern)
+		var subLitBytes []byte
+		if isPureSub {
+			subLitBytes = litBuf[:copy(litBuf[:], subLit)]
+			if len(subLit) > len(litBuf) {
+				subLitBytes = []byte(subLit)
+			}
+			if len(subLitBytes) == 0 {
+				if ci != nil {
+					return emitNonNullRange(ci, rowLo, rowHi, dst), true, nil
+				}
+				for i := rowLo; i < rowHi; i++ {
+					dst = append(dst, uint32(i))
+				}
+				return dst, true, nil
+			}
+		}
 		words := NullWords(v.dictCount)
 		clear(sc.matchBits[:words])
 		matchCount := 0
+		longLit, hasLongLit := "", false
+		if !isPureSub {
+			longLit, hasLongLit = longestUnescapedLiteralRun(pattern)
+		}
 		for d := 0; d < v.dictCount; d++ {
 			entry := v.entryAt(d)
 			if caseInsensitive && !isASCIIBytes(entry) {
 				return dst, false, nil
 			}
-			if matchLikeBytes(entry, pattern, caseInsensitive) {
+			var matched bool
+			if isPureSub {
+				matched = bytesContainsFold(entry, subLitBytes, caseInsensitive)
+			} else if hasLongLit && !bytesContainsFoldString(entry, longLit, caseInsensitive) {
+				matched = false
+			} else {
+				matched = matchLikeBytes(entry, pattern, caseInsensitive)
+			}
+			if matched {
 				sc.matchBits[d>>6] |= uint64(1) << (uint(d) & 63)
 				matchCount++
 			}
@@ -2986,16 +3982,31 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 		}
 		if matchCount == v.dictCount {
 			if ci != nil {
-				return emitAllNonNull(ci, dst), true, nil
+				return emitNonNullRange(ci, rowLo, rowHi, dst), true, nil
 			}
-			for i := 0; i < rows; i++ {
+			for i := rowLo; i < rowHi; i++ {
 				dst = append(dst, uint32(i))
+			}
+			return dst, true, nil
+		}
+		if (rowHi-rowLo)*4 <= rows {
+			for i := rowLo; i < rowHi; i++ {
+				if ci != nil && ci.isNull(i) {
+					continue
+				}
+				c := uint32(unpackBitWidthAt(v.packed, i, v.bw))
+				if c >= uint32(v.dictCount) {
+					return dst, false, ErrCorruptStream
+				}
+				if (sc.matchBits[c>>6]>>(c&63))&1 != 0 {
+					dst = append(dst, uint32(i))
+				}
 			}
 			return dst, true, nil
 		}
 		codes := sc.ensureU32(rows)
 		unpackUint32(codes, v.packed, v.bw)
-		for i := 0; i < rows; i++ {
+		for i := rowLo; i < rowHi; i++ {
 			if ci != nil && ci.isNull(i) {
 				continue
 			}
@@ -3016,7 +4027,6 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 		}
 		qBloom, hasQBloom := extractLikeTrigramBloom(pattern)
 
-		// Precompute whether the symbol table contains any non-ASCII byte (checked only if a block survives!).
 		symNonASCII := false
 		if caseInsensitive {
 			for c := 0; c < v.symCount; c++ {
@@ -3027,9 +4037,16 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 			}
 		}
 
+		blkLo := rowLo >> 6
+		blkHi := (rowHi - 1) >> 6
+
 		// Fast path 1: pure prefix pattern "lit%" (no '_', inner '%', or '\').
 		if lit, ok := asPurePrefixPattern(pattern); ok {
-			for b := 0; b < v.numBlocks; b++ {
+			litBytes := litBuf[:copy(litBuf[:], lit)]
+			if len(lit) > len(litBuf) {
+				litBytes = []byte(lit)
+			}
+			for b := blkLo; b <= blkHi; b++ {
 				hasFold := caseInsensitive && v.blockHasFoldToASCII(b)
 				if !hasFold && hasQBloom && !v.blockMatchesBloom(b, &qBloom) {
 					continue
@@ -3038,9 +4055,12 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 					return dst, false, nil
 				}
 				rowStart := b << 6
-				rowEnd := rowStart + fsstMiniBlockRows
-				if rowEnd > rows {
-					rowEnd = rows
+				if rowStart < rowLo {
+					rowStart = rowLo
+				}
+				rowEnd := (b << 6) + fsstMiniBlockRows
+				if rowEnd > rowHi {
+					rowEnd = rowHi
 				}
 				for i := rowStart; i < rowEnd; i++ {
 					if ci != nil && ci.isNull(i) {
@@ -3049,7 +4069,7 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 					if symNonASCII {
 						return dst, false, nil
 					}
-					if fsstRowHasPrefix(&v, i, lit, caseInsensitive) {
+					if fsstRowHasPrefix(&v, i, litBytes, caseInsensitive) {
 						dst = append(dst, uint32(i))
 					}
 				}
@@ -3061,16 +4081,20 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 		if lit, ok := asPureSubstringPattern(pattern); ok {
 			if len(lit) == 0 {
 				if ci != nil {
-					return emitAllNonNull(ci, dst), true, nil
+					return emitNonNullRange(ci, rowLo, rowHi, dst), true, nil
 				}
-				for i := 0; i < rows; i++ {
+				for i := rowLo; i < rowHi; i++ {
 					dst = append(dst, uint32(i))
 				}
 				return dst, true, nil
 			}
-			lps := buildKMPLPS(sc, lit, caseInsensitive)
+			litBytes := litBuf[:copy(litBuf[:], lit)]
+			if len(lit) > len(litBuf) {
+				litBytes = []byte(lit)
+			}
+			lps := buildKMPLPS(sc, litBytes, caseInsensitive)
 			var symHasFirst [fsstMaxSymbols]bool
-			firstByte := lit[0]
+			firstByte := litBytes[0]
 			if caseInsensitive {
 				firstByte = toLowerASCII(firstByte)
 			}
@@ -3086,7 +4110,7 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 					}
 				}
 			}
-			for b := 0; b < v.numBlocks; b++ {
+			for b := blkLo; b <= blkHi; b++ {
 				hasFold := caseInsensitive && v.blockHasFoldToASCII(b)
 				if !hasFold && hasQBloom && !v.blockMatchesBloom(b, &qBloom) {
 					continue
@@ -3098,9 +4122,12 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 					return dst, false, nil
 				}
 				rowStart := b << 6
-				rowEnd := rowStart + fsstMiniBlockRows
-				if rowEnd > rows {
-					rowEnd = rows
+				if rowStart < rowLo {
+					rowStart = rowLo
+				}
+				rowEnd := (b << 6) + fsstMiniBlockRows
+				if rowEnd > rowHi {
+					rowEnd = rowHi
 				}
 				for i := rowStart; i < rowEnd; i++ {
 					if ci != nil && ci.isNull(i) {
@@ -3122,7 +4149,7 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 							return dst, false, nil
 						}
 					}
-					if fsstRowContainsKMP(&v, i, lit, lps, &symHasFirst, caseInsensitive) {
+					if fsstRowContainsKMP(&v, i, litBytes, lps, &symHasFirst, caseInsensitive) {
 						dst = append(dst, uint32(i))
 					}
 				}
@@ -3130,11 +4157,9 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 			return dst, true, nil
 		}
 
-		// General LIKE pattern (including '_', inner '%', and '\' escapes):
-		// test 256-bit mini-block trigram bloom FIRST, then SIMD-reject rows via
-		// the longest contiguous unescaped literal run before invoking matchLikeBytes.
+		// General LIKE pattern (including '_', inner '%', and '\' escapes).
 		longLit, hasLongLit := longestUnescapedLiteralRun(pattern)
-		for b := 0; b < v.numBlocks; b++ {
+		for b := blkLo; b <= blkHi; b++ {
 			hasFold := caseInsensitive && v.blockHasFoldToASCII(b)
 			if !hasFold && hasQBloom && !v.blockMatchesBloom(b, &qBloom) {
 				continue
@@ -3143,9 +4168,12 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 				return dst, false, nil
 			}
 			rowStart := b << 6
-			rowEnd := rowStart + fsstMiniBlockRows
-			if rowEnd > rows {
-				rowEnd = rows
+			if rowStart < rowLo {
+				rowStart = rowLo
+			}
+			rowEnd := (b << 6) + fsstMiniBlockRows
+			if rowEnd > rowHi {
+				rowEnd = rowHi
 			}
 			for i := rowStart; i < rowEnd; i++ {
 				if ci != nil && ci.isNull(i) {
@@ -3175,7 +4203,12 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 		if ci != nil && ci.hasNulls && !ci.allNull {
 			hasNulls = true
 			nw := NullWords(rows)
-			nulls = make([]uint64, nw)
+			if cap(sc.nullsU64) < nw {
+				sc.nullsU64 = make([]uint64, nw)
+			} else {
+				sc.nullsU64 = sc.nullsU64[:nw]
+			}
+			nulls = sc.nullsU64
 			for w := 0; w < nw; w++ {
 				nulls[w] = binary.LittleEndian.Uint64(ci.nullData[w*8 : w*8+8])
 			}
@@ -3187,7 +4220,6 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 		ids := sc.ensureU32(rows)
 		unpackUint32(ids, v.idsPacked, v.idBW)
 
-		// Template-level static pruning & guaranteed full-template hits!
 		const (
 			tplSkip   uint8 = 0
 			tplHitAll uint8 = 1
@@ -3196,12 +4228,15 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 		var tplState [tplMaxTemplates]uint8
 		for t := 0; t < v.numTemplates; t++ {
 			td := &v.tpls[t]
-			// Check pure substring "%lit%": if lit is inside ANY static part -> HIT ALL rows!
 			if lit, ok := asPureSubstringPattern(pattern); ok {
-				foundStatic := len(lit) == 0
+				litBytes := litBuf[:copy(litBuf[:], lit)]
+				if len(lit) > len(litBuf) {
+					litBytes = []byte(lit)
+				}
+				foundStatic := len(litBytes) == 0
 				if !foundStatic {
 					for p := 0; p <= td.numSlots; p++ {
-						if bytesContainsFold(td.parts[p], lit, caseInsensitive) {
+						if bytesContainsFold(td.parts[p], litBytes, caseInsensitive) {
 							foundStatic = true
 							break
 						}
@@ -3211,21 +4246,53 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 					tplState[t] = tplHitAll
 					continue
 				}
-				// If lit cannot straddle any static part boundary, check whether any
-				// variable slot can possibly match lit (using EncFSST blooms, EncConst,
-				// EncDict/EncRLE, or digit check for tplSlotInt64) before decoding slots!
-				if tplLitContainedInSingleSlot(td, lit, caseInsensitive) {
+				if tplLitContainedInSingleSlot(td, litBytes, caseInsensitive) {
 					anySlotPossible := false
 					for s := 0; s < td.numSlots; s++ {
 						sm := &td.slots[s]
 						if sm.kind == tplSlotInt64 {
-							if isAllASCIIDigits(lit) {
+							if isAllASCIIDigits(litBytes) {
 								anySlotPossible = true
 								break
 							}
 							continue
 						}
-						if tplBytesSlotCanMatchSubstring(sm.enc, sm.data, td.rows, lit, pattern, caseInsensitive) {
+						if tplBytesSlotCanMatchSubstring(sm.enc, sm.data, td.rows, litBytes, pattern, caseInsensitive, sc) {
+							anySlotPossible = true
+							break
+						}
+					}
+					if !anySlotPossible {
+						tplState[t] = tplSkip
+						continue
+					}
+				}
+			} else if longLit, hasLongLit := longestUnescapedLiteralRun(pattern); hasLongLit {
+				// Necessary-condition pruning for general LIKE patterns containing '_'
+				// (e.g. "%upstream_timeout%" -> longest literal run "upstream").
+				litBytes := litBuf[:copy(litBuf[:], longLit)]
+				if len(longLit) > len(litBuf) {
+					litBytes = []byte(longLit)
+				}
+				foundStatic := false
+				for p := 0; p <= td.numSlots; p++ {
+					if bytesContainsFold(td.parts[p], litBytes, caseInsensitive) {
+						foundStatic = true
+						break
+					}
+				}
+				if !foundStatic && tplLitContainedInSingleSlot(td, litBytes, caseInsensitive) {
+					anySlotPossible := false
+					for s := 0; s < td.numSlots; s++ {
+						sm := &td.slots[s]
+						if sm.kind == tplSlotInt64 {
+							if isAllASCIIDigits(litBytes) {
+								anySlotPossible = true
+								break
+							}
+							continue
+						}
+						if tplBytesSlotCanMatchSubstring(sm.enc, sm.data, td.rows, litBytes, pattern, caseInsensitive, sc) {
 							anySlotPossible = true
 							break
 						}
@@ -3236,18 +4303,21 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 					}
 				}
 			}
-			// Check pure prefix "lit%": compare against static prefix td.parts[0].
 			if lit, ok := asPurePrefixPattern(pattern); ok {
+				litBytes := litBuf[:copy(litBuf[:], lit)]
+				if len(lit) > len(litBuf) {
+					litBytes = []byte(lit)
+				}
 				p0 := td.parts[0]
-				if len(lit) <= len(p0) {
-					if bytesHasPrefixFold(p0, lit, caseInsensitive) {
+				if len(litBytes) <= len(p0) {
+					if bytesHasPrefixFold(p0, litBytes, caseInsensitive) {
 						tplState[t] = tplHitAll
 					} else {
 						tplState[t] = tplSkip
 					}
 					continue
 				}
-				if !bytesHasPrefixFold(lit, p0, caseInsensitive) {
+				if !bytesHasPrefixFold(litBytes, p0, caseInsensitive) {
 					tplState[t] = tplSkip
 					continue
 				}
@@ -3255,7 +4325,6 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 			tplState[t] = tplCheck
 		}
 
-		// Fast check if every template is resolved at template level with no residual.
 		needDecode := v.residualRows > 0
 		for t := 0; t < v.numTemplates; t++ {
 			if tplState[t] == tplCheck {
@@ -3264,7 +4333,7 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 			}
 		}
 		if !needDecode {
-			for i := 0; i < rows; i++ {
+			for i := rowLo; i < rowHi; i++ {
 				if ci != nil && ci.isNull(i) {
 					continue
 				}
@@ -3276,11 +4345,36 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 			return dst, true, nil
 		}
 
-		// Decode only templates marked tplCheck.
+		var tplStart [tplMaxTemplates]int
+		var tplCount [tplMaxTemplates]int
+		resStart, resCount := 0, 0
+		for i := 0; i < rowLo; i++ {
+			if ci != nil && ci.isNull(i) {
+				continue
+			}
+			id := int(ids[i])
+			if id < v.numTemplates {
+				tplStart[id]++
+			} else if id == v.numTemplates {
+				resStart++
+			}
+		}
+		for i := rowLo; i < rowHi; i++ {
+			if ci != nil && ci.isNull(i) {
+				continue
+			}
+			id := int(ids[i])
+			if id < v.numTemplates {
+				tplCount[id]++
+			} else if id == v.numTemplates {
+				resCount++
+			}
+		}
+
 		var tplCols [tplMaxTemplates][tplMaxSlots]Column
 		var tmpBatch Batch
 		for t := 0; t < v.numTemplates; t++ {
-			if tplState[t] != tplCheck {
+			if tplState[t] != tplCheck || tplCount[t] == 0 {
 				continue
 			}
 			td := &v.tpls[t]
@@ -3299,25 +4393,33 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 		}
 
 		var resHit []bool
-		if v.residualRows > 0 {
-			resHit = make([]bool, v.residualRows)
-			subDst, ok, err := matchBytesPayloadLike(nil, v.resEnc, v.resData, v.residualRows, pattern, caseInsensitive, nil, sc)
+		var resHitBuf [256]bool
+		if v.residualRows > 0 && resCount > 0 {
+			if resCount <= len(resHitBuf) {
+				resHit = resHitBuf[:resCount]
+				clear(resHit)
+			} else {
+				resHit = make([]bool, resCount)
+			}
+			subDst, ok, err := matchBytesPayloadLikeRange(nil, v.resEnc, v.resData, v.residualRows, pattern, caseInsensitive, resStart, resStart+resCount, sc.u32b[:0], sc)
+			sc.u32b = subDst
 			if err != nil {
 				return dst, false, err
 			}
 			if ok {
 				for _, idx := range subDst {
-					resHit[idx] = true
+					resHit[int(idx)-resStart] = true
 				}
 			} else {
-				var rc Column
+				rc := &sc.wideCol
+				rc.Reset()
 				rc.Type = TypeBytes
 				rc.Rows = v.residualRows
-				if err := decodeColumn(&tmpBatch, &rc, v.resEnc, colFlagAllValid, v.residualRows, v.resData); err != nil {
+				if err := decodeColumn(&sc.wideBatch, rc, v.resEnc, colFlagAllValid, v.residualRows, v.resData); err != nil {
 					return dst, false, err
 				}
-				for k := 0; k < v.residualRows; k++ {
-					rb := rc.Bytes(k)
+				for k := 0; k < resCount; k++ {
+					rb := rc.Bytes(resStart + k)
 					if caseInsensitive && !isASCIIBytes(rb) {
 						return dst, false, nil
 					}
@@ -3329,9 +4431,10 @@ func matchBytesPayloadLike(ci *stripeColInfo, enc Encoding, data []byte, rows in
 		}
 
 		var cur [tplMaxTemplates]int
+		copy(cur[:], tplStart[:])
 		resCur := 0
 		var numBuf [24]byte
-		for i := 0; i < rows; i++ {
+		for i := rowLo; i < rowHi; i++ {
 			if ci != nil && ci.isNull(i) {
 				continue
 			}
@@ -3519,28 +4622,28 @@ func bytesContainsFoldString(s []byte, sub string, caseInsensitive bool) bool {
 	return false
 }
 
-func asPurePrefixPattern(p string) ([]byte, bool) {
+func asPurePrefixPattern(p string) (string, bool) {
 	if len(p) == 0 || p[len(p)-1] != '%' {
-		return nil, false
+		return "", false
 	}
 	for i := 0; i < len(p)-1; i++ {
 		if p[i] == '%' || p[i] == '_' || p[i] == '\\' {
-			return nil, false
+			return "", false
 		}
 	}
-	return []byte(p[:len(p)-1]), true
+	return p[:len(p)-1], true
 }
 
-func asPureSubstringPattern(p string) ([]byte, bool) {
+func asPureSubstringPattern(p string) (string, bool) {
 	if len(p) < 2 || p[0] != '%' || p[len(p)-1] != '%' {
-		return nil, false
+		return "", false
 	}
 	for i := 1; i < len(p)-1; i++ {
 		if p[i] == '%' || p[i] == '_' || p[i] == '\\' {
-			return nil, false
+			return "", false
 		}
 	}
-	return []byte(p[1 : len(p)-1]), true
+	return p[1 : len(p)-1], true
 }
 
 func buildKMPLPS(sc *CompressedOpScratch, pat []byte, caseInsensitive bool) []int {
@@ -3703,7 +4806,7 @@ func isAllASCIIDigits(b []byte) bool {
 	return len(b) > 0
 }
 
-func tplBytesSlotCanMatchSubstring(enc Encoding, data []byte, rows int, lit []byte, pattern string, caseInsensitive bool) bool {
+func tplBytesSlotCanMatchSubstring(enc Encoding, data []byte, rows int, lit []byte, pattern string, caseInsensitive bool, sc *CompressedOpScratch) bool {
 	switch enc {
 	case EncConst:
 		if len(data) < 4 {
@@ -3714,6 +4817,50 @@ func tplBytesSlotCanMatchSubstring(enc Encoding, data []byte, rows int, lit []by
 			return true
 		}
 		return bytesContainsFold(val, lit, caseInsensitive)
+	case EncDict:
+		var offsBuf []uint32
+		if sc != nil {
+			offsBuf = sc.dictOffs
+		}
+		v, offs, err := parseDictBytesMeta(data, rows, offsBuf)
+		if sc != nil {
+			sc.dictOffs = offs
+		}
+		if err != nil {
+			return true
+		}
+		for d := 0; d < v.dictCount; d++ {
+			entry := v.entryAt(d)
+			if caseInsensitive && !isASCIIBytes(entry) {
+				return true
+			}
+			if bytesContainsFold(entry, lit, caseInsensitive) {
+				return true
+			}
+		}
+		return false
+	case EncRLE:
+		var offsBuf []uint32
+		if sc != nil {
+			offsBuf = sc.dictOffs
+		}
+		dc, lens, arena, offs, _, _, err := parseRLEBytesMeta(data, rows, offsBuf)
+		if sc != nil {
+			sc.dictOffs = offs
+		}
+		if err != nil {
+			return true
+		}
+		for d := 0; d < dc; d++ {
+			entry := rleBytesEntryAt(lens, arena, offs, d)
+			if caseInsensitive && !isASCIIBytes(entry) {
+				return true
+			}
+			if bytesContainsFold(entry, lit, caseInsensitive) {
+				return true
+			}
+		}
+		return false
 	case EncFSST:
 		fv, err := parseFSSTMeta(data, rows)
 		if err != nil {
@@ -3787,6 +4934,828 @@ func stringEqualsBytes(s string, b []byte) bool {
 		}
 	}
 	return true
+}
+
+// DecodeSelectedRowsInto decodes ONLY the strictly ascending row indices in sel
+// for projCols (nil for all) from a standard or wide VCSB stripe into dst.
+// Unlike DecodeWideStripeChunkWithScratchInto (which inflates <=4096-row chunks),
+// every encoding reads only the selected rows (O(1) for Const/Dict/FOR/Raw,
+// two-pointer sweep for RLE, mini-block-cached for DoD, direct row decode for
+// ALP/FSST/Template). Warm steady-state calls allocate 0 B/op when dst & sc are reused.
+func DecodeSelectedRowsInto(
+	dst *Batch,
+	src []byte,
+	sel []uint32,
+	projCols []int,
+	sc *CompressedOpScratch,
+) error {
+	if dst == nil {
+		return ErrInvalidBatch
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	numCols, numRows, err := validateStripeHeaderAndCols(src, true)
+	if err != nil {
+		return err
+	}
+	for i := range sel {
+		r := int(sel[i])
+		if r >= numRows {
+			return ErrBoundsExceeded
+		}
+		if i > 0 && sel[i] < sel[i-1] {
+			return ErrBoundsExceeded
+		}
+	}
+	var stackCols [64]int
+	if projCols == nil {
+		if numCols <= len(stackCols) {
+			projCols = stackCols[:numCols]
+		} else {
+			projCols = make([]int, numCols)
+		}
+		for i := range projCols {
+			projCols[i] = i
+		}
+	}
+	for _, idx := range projCols {
+		if idx < 0 || idx >= numCols {
+			return ErrBoundsExceeded
+		}
+	}
+
+	var stackSpans [64]stripeColSpan
+	var spans []stripeColSpan
+	if numCols <= len(stackSpans) {
+		spans = stackSpans[:numCols]
+	} else {
+		spans = make([]stripeColSpan, numCols)
+	}
+	pos := stripeHeaderSize
+	for i := 0; i < numCols; i++ {
+		nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
+		nameStart := pos + 2
+		nameEnd := nameStart + nameLen
+		colType := ColType(src[nameEnd])
+		enc := Encoding(src[nameEnd+1])
+		colFlags := src[nameEnd+2]
+		scale := int8(src[nameEnd+3])
+		payloadLen := int(binary.LittleEndian.Uint32(src[nameEnd+4 : nameEnd+8]))
+		payloadStart := nameEnd + 8
+		payloadEnd := payloadStart + payloadLen
+		spans[i] = stripeColSpan{
+			nameStart: nameStart, nameEnd: nameEnd,
+			colType: colType, enc: enc, colFlags: colFlags, scale: scale,
+			payloadStart: payloadStart, payloadEnd: payloadEnd,
+		}
+		pos = payloadEnd
+	}
+
+	nSel := len(sel)
+	outCols := len(projCols)
+	dst.Rows = nSel
+	dst.ClearSel()
+	if cap(dst.Cols) >= outCols {
+		dst.Cols = dst.Cols[:outCols]
+	} else {
+		dst.Cols = make([]Column, outCols)
+	}
+	for outIdx, srcIdx := range projCols {
+		sp := &spans[srcIdx]
+		col := &dst.Cols[outIdx]
+		nameBytes := src[sp.nameStart:sp.nameEnd]
+		if len(col.Name) != len(nameBytes) || !stringEqualsBytes(col.Name, nameBytes) {
+			col.Name = string(nameBytes)
+		}
+		col.Type = sp.colType
+		col.Scale = sp.scale
+		col.Reset()
+		if nSel == 0 {
+			continue
+		}
+		payload := src[sp.payloadStart:sp.payloadEnd]
+		if err := decodeColumnSelectedRows(col, sp.enc, sp.colFlags, numRows, sel, payload, sc); err != nil {
+			dst.Reset()
+			return err
+		}
+		col.Rows = nSel
+	}
+	return nil
+}
+
+func decodeColumnSelectedRows(
+	col *Column,
+	enc Encoding,
+	colFlags uint8,
+	rows int,
+	sel []uint32,
+	payload []byte,
+	sc *CompressedOpScratch,
+) error {
+	n := len(sel)
+	var nullData []byte
+	hasNulls := false
+	data := payload
+	switch colFlags {
+	case colFlagAllValid:
+	case colFlagAllNull:
+		col.resizeNulls(n)
+		for i := range col.Nulls {
+			col.Nulls[i] = ^uint64(0)
+		}
+		if rem := n & 63; rem != 0 {
+			col.Nulls[len(col.Nulls)-1] = (uint64(1) << uint(rem)) - 1
+		}
+		col.hasNulls = true
+		switch col.Type {
+		case TypeInt64, TypeDecimal:
+			col.resizeI64(n)
+			clear(col.I64)
+		case TypeFloat64:
+			col.resizeF64(n)
+			clear(col.F64)
+		case TypeBool:
+			col.resizeBools(n)
+			clear(col.Bools)
+		case TypeBytes:
+			col.resizeRefs(n)
+			clear(col.Refs)
+			col.Arena = col.Arena[:0]
+		case TypeDynamic:
+			for i := 0; i < n; i++ {
+				col.AppendNull()
+			}
+			col.Rows = n
+			return nil
+		}
+		col.Rows = n
+		return nil
+	case 0:
+		nw := NullWords(rows)
+		nullBytes := nw * 8
+		if len(data) < nullBytes {
+			return ErrCorruptStream
+		}
+		nullData = data[:nullBytes]
+		data = data[nullBytes:]
+		hasNulls = true
+	default:
+		return ErrBadFlags
+	}
+
+	if enc == EncAllNull {
+		return ErrInvalidEncoding
+	}
+	if enc == EncLZ4 {
+		if len(data) < 4 {
+			return ErrCorruptStream
+		}
+		rawLenU32 := binary.LittleEndian.Uint32(data[:4])
+		if rawLenU32 == 0 || uint64(rawLenU32) > stripeMaxArenaSize {
+			return ErrBoundsExceeded
+		}
+		rawLen := int(rawLenU32)
+		if cap(sc.wideBatch.scratch) < rawLen {
+			sc.wideBatch.scratch = make([]byte, rawLen)
+		} else {
+			sc.wideBatch.scratch = sc.wideBatch.scratch[:rawLen]
+		}
+		decLen, err := lz4.UncompressBlock(data[4:], sc.wideBatch.scratch)
+		if err != nil || decLen != rawLen {
+			return ErrCorruptStream
+		}
+		data = sc.wideBatch.scratch[:decLen]
+		enc = EncRaw
+	}
+
+	isSelNull := func(r int) bool {
+		if !hasNulls {
+			return false
+		}
+		w := binary.LittleEndian.Uint64(nullData[(r>>6)*8 : (r>>6)*8+8])
+		return (w>>uint(r&63))&1 != 0
+	}
+
+	switch col.Type {
+	case TypeInt64, TypeDecimal:
+		col.resizeI64(n)
+		col.resizeNulls(n)
+		clear(col.Nulls)
+		col.hasNulls = false
+		dst := col.I64
+		switch enc {
+		case EncRaw:
+			if len(data) != rows*8 {
+				return ErrCorruptStream
+			}
+			for i, rU32 := range sel {
+				r := int(rU32)
+				if isSelNull(r) {
+					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+					col.hasNulls = true
+					dst[i] = 0
+					continue
+				}
+				dst[i] = int64(binary.LittleEndian.Uint64(data[r*8 : r*8+8]))
+			}
+			return nil
+		case EncConst:
+			if len(data) != 8 {
+				return ErrCorruptStream
+			}
+			v := int64(binary.LittleEndian.Uint64(data))
+			for i, rU32 := range sel {
+				if isSelNull(int(rU32)) {
+					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+					col.hasNulls = true
+					dst[i] = 0
+					continue
+				}
+				dst[i] = v
+			}
+			return nil
+		case EncDict:
+			v, err := parseDictInt64Meta(data, rows)
+			if err != nil {
+				return err
+			}
+			for i, rU32 := range sel {
+				r := int(rU32)
+				if isSelNull(r) {
+					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+					col.hasNulls = true
+					dst[i] = 0
+					continue
+				}
+				code := uint32(unpackBitWidthAt(v.packed, r, v.bw))
+				if code >= uint32(v.dictCount) {
+					return ErrCorruptStream
+				}
+				dst[i] = v.valueAt(int(code))
+			}
+			return nil
+		case EncRLE:
+			if len(data) < 4 {
+				return ErrCorruptStream
+			}
+			runsU32 := binary.LittleEndian.Uint32(data[:4])
+			if runsU32 == 0 || runsU32 > uint32(rows) {
+				return ErrCorruptStream
+			}
+			runs := int(runsU32)
+			if len(data) != 4+runs*10 {
+				return ErrCorruptStream
+			}
+			curRow := 0
+			off := 4
+			si := 0
+			for r := 0; r < runs && si < n; r++ {
+				runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
+				if runLen == 0 || curRow+runLen > rows {
+					return ErrCorruptStream
+				}
+				runEnd := curRow + runLen
+				val := int64(binary.LittleEndian.Uint64(data[off+2 : off+10]))
+				off += 10
+				for si < n && int(sel[si]) < runEnd {
+					row := int(sel[si])
+					if isSelNull(row) {
+						col.Nulls[si>>6] |= uint64(1) << uint(si&63)
+						col.hasNulls = true
+						dst[si] = 0
+					} else {
+						dst[si] = val
+					}
+					si++
+				}
+				curRow = runEnd
+			}
+			if si < n {
+				return ErrCorruptStream
+			}
+			return nil
+		case EncDeltaFOR:
+			if len(data) < 10 {
+				return ErrCorruptStream
+			}
+			mode := data[0]
+			bw := int(data[1])
+			if bw > 64 {
+				return ErrCorruptStream
+			}
+			base := int64(binary.LittleEndian.Uint64(data[2:10]))
+			if mode == 0 {
+				packed := data[10:]
+				if len(packed) != packedByteLen(rows, bw) {
+					return ErrCorruptStream
+				}
+				for i, rU32 := range sel {
+					r := int(rU32)
+					if isSelNull(r) {
+						col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+						col.hasNulls = true
+						dst[i] = 0
+						continue
+					}
+					u := unpackBitWidthAt(packed, r, bw)
+					dst[i] = int64(uint64(base) + u)
+				}
+				return nil
+			}
+			if mode == 1 {
+				if len(data) < 18 {
+					return ErrCorruptStream
+				}
+				minDelta := uint64(binary.LittleEndian.Uint64(data[10:18]))
+				packed := data[18:]
+				if len(packed) != packedByteLen(rows-1, bw) {
+					return ErrCorruptStream
+				}
+				curRow := 0
+				curV := uint64(base)
+				for i, rU32 := range sel {
+					r := int(rU32)
+					for curRow < r {
+						curV += minDelta + unpackBitWidthAt(packed, curRow, bw)
+						curRow++
+					}
+					if isSelNull(r) {
+						col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+						col.hasNulls = true
+						dst[i] = 0
+						continue
+					}
+					dst[i] = int64(curV)
+				}
+				return nil
+			}
+			return ErrCorruptStream
+		case EncDoD:
+			numBlocks, blocksStart, err := validateDoDHeader(data, rows)
+			if err != nil {
+				return err
+			}
+			var tmp [dodMiniBlockRows]int64
+			cachedBlock := -1
+			for i, rU32 := range sel {
+				r := int(rU32)
+				if isSelNull(r) {
+					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+					col.hasNulls = true
+					dst[i] = 0
+					continue
+				}
+				b := r >> 6
+				if b != cachedBlock {
+					blockData, err := dodBlockSlice(data, numBlocks, blocksStart, b)
+					if err != nil {
+						return err
+					}
+					rowStart := b << 6
+					blockRows := rows - rowStart
+					if blockRows > dodMiniBlockRows {
+						blockRows = dodMiniBlockRows
+					}
+					var nw uint64
+					if hasNulls {
+						nw = binary.LittleEndian.Uint64(nullData[b*8 : b*8+8])
+						if blockRows < 64 {
+							nw &= (uint64(1) << uint(blockRows)) - 1
+						}
+					}
+					if _, _, err := decodeDoDBlock(blockData, blockRows, nw, tmp[:blockRows]); err != nil {
+						return err
+					}
+					cachedBlock = b
+				}
+				dst[i] = tmp[r&63]
+			}
+			return nil
+		default:
+			return ErrInvalidEncoding
+		}
+
+	case TypeFloat64:
+		if enc == EncALP {
+			return decodeALPSelectedRows(col, rows, sel, nullData, hasNulls, data)
+		}
+		col.resizeF64(n)
+		col.resizeNulls(n)
+		clear(col.Nulls)
+		col.hasNulls = false
+		dst := col.F64
+		switch enc {
+		case EncRaw:
+			if len(data) != rows*8 {
+				return ErrCorruptStream
+			}
+			for i, rU32 := range sel {
+				r := int(rU32)
+				if isSelNull(r) {
+					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+					col.hasNulls = true
+					dst[i] = 0
+					continue
+				}
+				dst[i] = math.Float64frombits(binary.LittleEndian.Uint64(data[r*8 : r*8+8]))
+			}
+			return nil
+		case EncConst:
+			if len(data) != 8 {
+				return ErrCorruptStream
+			}
+			v := math.Float64frombits(binary.LittleEndian.Uint64(data))
+			for i, rU32 := range sel {
+				if isSelNull(int(rU32)) {
+					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+					col.hasNulls = true
+					dst[i] = 0
+					continue
+				}
+				dst[i] = v
+			}
+			return nil
+		case EncDict:
+			if len(data) < 3 {
+				return ErrCorruptStream
+			}
+			dictCount := int(binary.LittleEndian.Uint16(data[0:2]))
+			bw := int(data[2])
+			if dictCount == 0 || dictCount > maxScalarDictEntries || dictCount > rows || bw > 8 {
+				return ErrCorruptStream
+			}
+			valsEnd := 3 + dictCount*8
+			if len(data) != valsEnd+packedByteLen(rows, bw) {
+				return ErrCorruptStream
+			}
+			for i, rU32 := range sel {
+				r := int(rU32)
+				if isSelNull(r) {
+					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+					col.hasNulls = true
+					dst[i] = 0
+					continue
+				}
+				code := unpackBitWidthAt(data[valsEnd:], r, bw)
+				if code >= uint64(dictCount) {
+					return ErrCorruptStream
+				}
+				off := 3 + int(code)*8
+				dst[i] = math.Float64frombits(binary.LittleEndian.Uint64(data[off : off+8]))
+			}
+			return nil
+		case EncDeltaFOR:
+			if len(data) < 1 {
+				return ErrCorruptStream
+			}
+			tzBytes := int(data[0])
+			if tzBytes < 1 || tzBytes > 7 {
+				return ErrCorruptStream
+			}
+			keep := 8 - tzBytes
+			if len(data) != 1+rows*keep {
+				return ErrCorruptStream
+			}
+			p := data[1:]
+			for i, rU32 := range sel {
+				r := int(rU32)
+				if isSelNull(r) {
+					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+					col.hasNulls = true
+					dst[i] = 0
+					continue
+				}
+				off := r * keep
+				if keep == 4 {
+					dst[i] = math.Float64frombits(uint64(binary.LittleEndian.Uint32(p[off:off+4])) << 32)
+					continue
+				}
+				var u uint64
+				for k := 0; k < keep; k++ {
+					u |= uint64(p[off+k]) << uint(k*8)
+				}
+				dst[i] = math.Float64frombits(u << uint(tzBytes*8))
+			}
+			return nil
+		case EncRLE:
+			if len(data) < 4 {
+				return ErrCorruptStream
+			}
+			runsU32 := binary.LittleEndian.Uint32(data[:4])
+			if runsU32 == 0 || runsU32 > uint32(rows) {
+				return ErrCorruptStream
+			}
+			runs := int(runsU32)
+			if len(data) != 4+runs*10 {
+				return ErrCorruptStream
+			}
+			curRow := 0
+			off := 4
+			si := 0
+			for r := 0; r < runs && si < n; r++ {
+				runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
+				if runLen == 0 || curRow+runLen > rows {
+					return ErrCorruptStream
+				}
+				runEnd := curRow + runLen
+				fv := math.Float64frombits(binary.LittleEndian.Uint64(data[off+2 : off+10]))
+				off += 10
+				for si < n && int(sel[si]) < runEnd {
+					row := int(sel[si])
+					if isSelNull(row) {
+						col.Nulls[si>>6] |= uint64(1) << uint(si&63)
+						col.hasNulls = true
+						dst[si] = 0
+					} else {
+						dst[si] = fv
+					}
+					si++
+				}
+				curRow = runEnd
+			}
+			if si < n {
+				return ErrCorruptStream
+			}
+			return nil
+		default:
+			return ErrInvalidEncoding
+		}
+
+	case TypeBool:
+		col.resizeBools(n)
+		clear(col.Bools)
+		col.resizeNulls(n)
+		clear(col.Nulls)
+		col.hasNulls = false
+		switch enc {
+		case EncRaw:
+			nw := NullWords(rows)
+			if len(data) != nw*8 {
+				return ErrCorruptStream
+			}
+			for i, rU32 := range sel {
+				r := int(rU32)
+				if isSelNull(r) {
+					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+					col.hasNulls = true
+					continue
+				}
+				word := binary.LittleEndian.Uint64(data[(r>>6)*8 : (r>>6)*8+8])
+				if (word>>uint(r&63))&1 != 0 {
+					col.Bools[i>>6] |= uint64(1) << uint(i&63)
+				}
+			}
+			return nil
+		case EncConst:
+			if len(data) != 1 || (data[0] != 0 && data[0] != 1) {
+				return ErrCorruptStream
+			}
+			bval := data[0] == 1
+			for i, rU32 := range sel {
+				if isSelNull(int(rU32)) {
+					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+					col.hasNulls = true
+					continue
+				}
+				if bval {
+					col.Bools[i>>6] |= uint64(1) << uint(i&63)
+				}
+			}
+			return nil
+		case EncRLE:
+			if len(data) < 5 || (data[0] != 0 && data[0] != 1) {
+				return ErrCorruptStream
+			}
+			runsU32 := binary.LittleEndian.Uint32(data[1:5])
+			if runsU32 == 0 || runsU32 > uint32(rows) {
+				return ErrCorruptStream
+			}
+			runs := int(runsU32)
+			if len(data) != 5+runs*2 {
+				return ErrCorruptStream
+			}
+			bit := data[0]
+			curRow := 0
+			off := 5
+			si := 0
+			for r := 0; r < runs && si < n; r++ {
+				runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
+				off += 2
+				if runLen == 0 || curRow+runLen > rows {
+					return ErrCorruptStream
+				}
+				runEnd := curRow + runLen
+				for si < n && int(sel[si]) < runEnd {
+					row := int(sel[si])
+					if isSelNull(row) {
+						col.Nulls[si>>6] |= uint64(1) << uint(si&63)
+						col.hasNulls = true
+					} else if bit == 1 {
+						col.Bools[si>>6] |= uint64(1) << uint(si&63)
+					}
+					si++
+				}
+				curRow = runEnd
+				bit ^= 1
+			}
+			if si < n {
+				return ErrCorruptStream
+			}
+			return nil
+		default:
+			return ErrInvalidEncoding
+		}
+
+	case TypeBytes:
+		if enc == EncTemplate {
+			var err error
+			sc.nullsU64, err = decodeTemplateSelectedRows(col, colFlags, nullData, rows, sel, data, sc.nullsU64, &sc.wideBatch, &sc.wideCol)
+			return err
+		}
+		col.DictRefs = col.DictRefs[:0]
+		col.DictCodes = col.DictCodes[:0]
+		col.resizeRefs(n)
+		col.resizeNulls(n)
+		clear(col.Nulls)
+		col.hasNulls = false
+		arena := col.Arena[:0]
+		switch enc {
+		case EncRaw:
+			if len(data) < 4 {
+				return ErrCorruptStream
+			}
+			arenaLen := binary.LittleEndian.Uint32(data[0:4])
+			lensBytes := uint64(rows) * 4
+			if uint64(4)+lensBytes+uint64(arenaLen) != uint64(len(data)) {
+				return ErrCorruptStream
+			}
+			if cap(sc.dictOffs) < rows+1 {
+				sc.dictOffs = make([]uint32, rows+1)
+			} else {
+				sc.dictOffs = sc.dictOffs[:rows+1]
+			}
+			offs := sc.dictOffs
+			offs[0] = 0
+			maxRow := int(sel[n-1])
+			var acc uint32
+			for i := 0; i <= maxRow; i++ {
+				l := binary.LittleEndian.Uint32(data[4+i*4 : 8+i*4])
+				acc += l
+				offs[i+1] = acc
+			}
+			rawArena := data[4+int(lensBytes):]
+			for i, rU32 := range sel {
+				r := int(rU32)
+				if isSelNull(r) {
+					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+					col.hasNulls = true
+					col.Refs[i] = 0
+					continue
+				}
+				s := rawArena[offs[r]:offs[r+1]]
+				start := len(arena)
+				arena = append(arena, s...)
+				col.Refs[i] = PackRef(start, len(s))
+			}
+			col.Arena = arena
+			return nil
+		case EncConst:
+			if len(data) < 4 {
+				return ErrCorruptStream
+			}
+			nU32 := binary.LittleEndian.Uint32(data[:4])
+			if nU32 > MaxCellLen || uint64(nU32) != uint64(len(data)-4) {
+				return ErrCorruptStream
+			}
+			val := data[4:]
+			arena = append(arena, val...)
+			constRef := PackRef(0, len(val))
+			for i, rU32 := range sel {
+				if isSelNull(int(rU32)) {
+					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+					col.hasNulls = true
+					col.Refs[i] = 0
+					continue
+				}
+				col.Refs[i] = constRef
+			}
+			col.Arena = arena
+			return nil
+		case EncDict:
+			v, offs, err := parseDictBytesMeta(data, rows, sc.dictOffs)
+			sc.dictOffs = offs
+			if err != nil {
+				return err
+			}
+			for i, rU32 := range sel {
+				r := int(rU32)
+				if isSelNull(r) {
+					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+					col.hasNulls = true
+					col.Refs[i] = 0
+					continue
+				}
+				code := uint32(unpackBitWidthAt(v.packed, r, v.bw))
+				if code >= uint32(v.dictCount) {
+					return ErrCorruptStream
+				}
+				s := v.entryAt(int(code))
+				start := len(arena)
+				arena = append(arena, s...)
+				col.Refs[i] = PackRef(start, len(s))
+			}
+			col.Arena = arena
+			return nil
+		case EncRLE:
+			dc, lens, rArena, offs, runs, rData, err := parseRLEBytesMeta(data, rows, sc.dictOffs)
+			sc.dictOffs = offs
+			if err != nil {
+				return err
+			}
+			curRow := 0
+			off := 0
+			si := 0
+			for r := 0; r < runs && si < n; r++ {
+				runLen := int(binary.LittleEndian.Uint16(rData[off : off+2]))
+				code := uint32(binary.LittleEndian.Uint16(rData[off+2 : off+4]))
+				off += 4
+				if runLen == 0 || curRow+runLen > rows || code >= uint32(dc) {
+					return ErrCorruptStream
+				}
+				runEnd := curRow + runLen
+				if si < n && int(sel[si]) < runEnd {
+					s := rleBytesEntryAt(lens, rArena, offs, int(code))
+					start := len(arena)
+					arena = append(arena, s...)
+					runRef := PackRef(start, len(s))
+					for si < n && int(sel[si]) < runEnd {
+						row := int(sel[si])
+						if isSelNull(row) {
+							col.Nulls[si>>6] |= uint64(1) << uint(si&63)
+							col.hasNulls = true
+							col.Refs[si] = 0
+						} else {
+							col.Refs[si] = runRef
+						}
+						si++
+					}
+				}
+				curRow = runEnd
+			}
+			if si < n {
+				return ErrCorruptStream
+			}
+			col.Arena = arena
+			return nil
+		case EncFSST:
+			v, err := parseFSSTMeta(data, rows)
+			if err != nil {
+				return err
+			}
+			for i, rU32 := range sel {
+				r := int(rU32)
+				if isSelNull(r) {
+					col.Nulls[i>>6] |= uint64(1) << uint(i&63)
+					col.hasNulls = true
+					col.Refs[i] = 0
+					continue
+				}
+				start := len(arena)
+				arena, err = v.decodeRowInto(arena, r)
+				if err != nil {
+					return err
+				}
+				cellLen := len(arena) - start
+				if cellLen > MaxCellLen {
+					return ErrBoundsExceeded
+				}
+				col.Refs[i] = PackRef(start, cellLen)
+			}
+			col.Arena = arena
+			return nil
+		default:
+			return ErrInvalidEncoding
+		}
+
+	case TypeDynamic:
+		if enc != EncRaw {
+			return ErrInvalidEncoding
+		}
+		for _, rU32 := range sel {
+			r := int(rU32)
+			if isSelNull(r) {
+				col.AppendNull()
+				continue
+			}
+			if err := decodeRawDynamicColumnRow(col, rows, r, data); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return ErrInvalidColumn
+	}
 }
 
 // DecodeWideStripeChunkWithScratchInto decodes rows [rowStart, rowStart+rowCount)
@@ -3980,7 +5949,11 @@ type TimeBucketDictResult struct {
 	aggF64Bufs     [][]float64
 	aggConstI      []int64
 	aggConstF      []float64
-	aggMode        []uint8 // 0=none/allNull, 1=constI64, 2=constF64, 3=i64Buf, 4=f64Buf, 5=nullCheckOnly
+	aggMode        []uint8 // 0=none/allNull, 1=constI64, 2=constF64, 3=i64Buf, 4=f64Buf, 5=nullCheckOnly, 6=alpFusedInt
+	aggALPMeta     []alpMeta
+	aggALPExcPos   []int
+	aggALPExcNext  []int
+	alpIntSet      []uint8 // 1 when integer accumulator holds >=1 non-exception ALP mantissa
 	hasCachedBk    bool
 	cachedBk       int64
 	cachedBkNull   bool
@@ -4080,6 +6053,15 @@ func (r *TimeBucketDictResult) findOrInsert(bucket int64, bucketNull bool, gCode
 				grown := make([]TimeBucketAggState, need, newCap)
 				copy(grown, r.Aggs)
 				r.Aggs = grown
+			}
+			if cap(r.alpIntSet) >= need {
+				r.alpIntSet = r.alpIntSet[:need]
+				clear(r.alpIntSet[base:need])
+			} else {
+				newCap := max(cap(r.alpIntSet)*2, need, 64)
+				grown := make([]uint8, need, newCap)
+				copy(grown, r.alpIntSet)
+				r.alpIntSet = grown
 			}
 			tab[h] = uint32(idx + 1)
 			break
@@ -4388,6 +6370,9 @@ func AggregateEncodedTimeBucketDict(
 		dst.aggConstI = make([]int64, nSpecs)
 		dst.aggConstF = make([]float64, nSpecs)
 		dst.aggMode = make([]uint8, nSpecs)
+		dst.aggALPMeta = make([]alpMeta, nSpecs)
+		dst.aggALPExcPos = make([]int, nSpecs)
+		dst.aggALPExcNext = make([]int, nSpecs)
 	} else {
 		dst.aggCols = dst.aggCols[:nSpecs]
 		dst.aggI64Bufs = dst.aggI64Bufs[:nSpecs]
@@ -4395,7 +6380,12 @@ func AggregateEncodedTimeBucketDict(
 		dst.aggConstI = dst.aggConstI[:nSpecs]
 		dst.aggConstF = dst.aggConstF[:nSpecs]
 		dst.aggMode = dst.aggMode[:nSpecs]
+		dst.aggALPMeta = dst.aggALPMeta[:nSpecs]
+		dst.aggALPExcPos = dst.aggALPExcPos[:nSpecs]
+		dst.aggALPExcNext = dst.aggALPExcNext[:nSpecs]
 	}
+	dst.alpIntSet = dst.alpIntSet[:0]
+	hasALPIntAgg := false
 	allCountStar := true
 	for i := 0; i < nSpecs; i++ {
 		op := aggSpecs[i].Op
@@ -4454,6 +6444,30 @@ func AggregateEncodedTimeBucketDict(
 				}
 				dst.aggConstF[i] = v
 				dst.aggMode[i] = 2
+			} else if aci.enc == EncALP && (op == TimeBucketAggMin || op == TimeBucketAggMax || op == TimeBucketAggSum) {
+				// Fused integer-domain EncALP aggregation: unpack mantissas directly
+				// into int64 with zero per-row float64 conversion, converting ONCE per group!
+				am, err := parseALPMeta(aci.data, rows)
+				if err != nil {
+					return false, err
+				}
+				buf := dst.aggI64Bufs[i]
+				if cap(buf) < rows {
+					buf = make([]int64, rows)
+				} else {
+					buf = buf[:rows]
+				}
+				am.unpackMantissas(buf)
+				dst.aggI64Bufs[i] = buf
+				dst.aggALPMeta[i] = am
+				dst.aggALPExcPos[i] = 0
+				if am.excCount > 0 {
+					dst.aggALPExcNext[i] = int(binary.LittleEndian.Uint32(am.excIdx[0:4]))
+				} else {
+					dst.aggALPExcNext[i] = rows
+				}
+				dst.aggMode[i] = 6
+				hasALPIntAgg = true
 			} else {
 				buf := dst.aggF64Bufs[i]
 				if cap(buf) < rows {
@@ -4565,6 +6579,80 @@ func AggregateEncodedTimeBucketDict(
 						st.MinF64 = v
 					} else if v > st.MaxF64 {
 						st.MaxF64 = v
+					}
+					st.Count++
+				}
+			case 6: // Fused integer-domain EncALP (row advances strictly ascending).
+				am := &dst.aggALPMeta[i]
+				excPos := dst.aggALPExcPos[i]
+				excNext := dst.aggALPExcNext[i]
+				if excPos < am.excCount {
+					for excPos < am.excCount && excNext < row {
+						excPos++
+						if excPos < am.excCount {
+							excNext = int(binary.LittleEndian.Uint32(am.excIdx[excPos*4 : excPos*4+4]))
+						} else {
+							excNext = rows
+						}
+					}
+					if excPos < am.excCount && excNext == row {
+						fv := math.Float64frombits(binary.LittleEndian.Uint64(am.excBits[excPos*8 : excPos*8+8]))
+						excPos++
+						if excPos < am.excCount {
+							excNext = int(binary.LittleEndian.Uint32(am.excIdx[excPos*4 : excPos*4+4]))
+						} else {
+							excNext = rows
+						}
+						dst.aggALPExcPos[i] = excPos
+						dst.aggALPExcNext[i] = excNext
+						if math.IsNaN(fv) && (op == TimeBucketAggMin || op == TimeBucketAggMax) {
+							declined = true
+							return
+						}
+						st.ColType = TypeFloat64
+						switch op {
+						case TimeBucketAggSum:
+							st.SumF64 += fv
+							st.Count++
+						case TimeBucketAggMin, TimeBucketAggMax:
+							if !st.HasExtreme {
+								st.MinF64 = fv
+								st.MaxF64 = fv
+								st.HasExtreme = true
+							} else if fv < st.MinF64 {
+								st.MinF64 = fv
+							} else if fv > st.MaxF64 {
+								st.MaxF64 = fv
+							}
+							st.Count++
+						}
+						continue
+					}
+					dst.aggALPExcPos[i] = excPos
+					dst.aggALPExcNext[i] = excNext
+				}
+				m := dst.aggI64Bufs[i][row]
+				slot := gIdx*nSpecs + i
+				st.ColType = TypeFloat64
+				switch op {
+				case TimeBucketAggSum:
+					sum, ok := checkedAddInt64TB(st.SumI64, m)
+					if !ok || sum > alpMaxSafeMantissa || sum < alpMinSafeMantissa {
+						declined = true
+						return
+					}
+					st.SumI64 = sum
+					dst.alpIntSet[slot] = 1
+					st.Count++
+				case TimeBucketAggMin, TimeBucketAggMax:
+					if dst.alpIntSet[slot] == 0 {
+						st.MinI64 = m
+						st.MaxI64 = m
+						dst.alpIntSet[slot] = 1
+					} else if m < st.MinI64 {
+						st.MinI64 = m
+					} else if m > st.MaxI64 {
+						st.MaxI64 = m
 					}
 					st.Count++
 				}
@@ -4790,6 +6878,47 @@ func AggregateEncodedTimeBucketDict(
 				}
 				if declined {
 					return false, nil
+				}
+			}
+		}
+	}
+
+	// Convert fused integer-domain EncALP accumulators to float64 ONCE per group!
+	if hasALPIntAgg && len(dst.Keys) > 0 {
+		nGroups := len(dst.Keys)
+		for i := 0; i < nSpecs; i++ {
+			if dst.aggMode[i] != 6 {
+				continue
+			}
+			am := &dst.aggALPMeta[i]
+			op := aggSpecs[i].Op
+			scale := alpPow10[am.exp]
+			fac := alpPow10[am.fac]
+			for g := 0; g < nGroups; g++ {
+				slot := g*nSpecs + i
+				if dst.alpIntSet[slot] == 0 {
+					continue
+				}
+				st := &dst.Aggs[slot]
+				switch op {
+				case TimeBucketAggSum:
+					st.SumF64 += float64(st.SumI64) * fac / scale
+					st.SumI64 = 0
+				case TimeBucketAggMin, TimeBucketAggMax:
+					minF := float64(st.MinI64) * fac / scale
+					maxF := float64(st.MaxI64) * fac / scale
+					if !st.HasExtreme {
+						st.MinF64 = minF
+						st.MaxF64 = maxF
+						st.HasExtreme = true
+					} else {
+						if minF < st.MinF64 {
+							st.MinF64 = minF
+						}
+						if maxF > st.MaxF64 {
+							st.MaxF64 = maxF
+						}
+					}
 				}
 			}
 		}
