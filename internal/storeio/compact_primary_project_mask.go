@@ -1652,6 +1652,28 @@ func (sc *MaskProjectScratch) decodeSingleShapeDirectColumn(
 		base := int64(binary.LittleEndian.Uint64(st.data))
 		width := int(st.width)
 		bitsData := st.data[8:]
+		if width == 0 {
+			for ri := range ranks {
+				cols[ri] = CompactPointValue{Kind: CompactPointInt64, IntVal: base}
+			}
+			return true
+		}
+		if width <= 56 {
+			mask := (uint64(1) << uint(width)) - 1
+			for ri, rank := range ranks {
+				coord := st.shapeCoordinate(rank, ords[ri])
+				bitPos := coord * width
+				byteAt := bitPos >> 3
+				var off uint64
+				if byteAt+8 <= len(bitsData) {
+					off = (binary.LittleEndian.Uint64(bitsData[byteAt:]) >> uint(bitPos&7)) & mask
+				} else {
+					off = compactReadBits(bitsData, bitPos, width)
+				}
+				cols[ri] = CompactPointValue{Kind: CompactPointInt64, IntVal: base + int64(off)}
+			}
+			return true
+		}
 		for ri, rank := range ranks {
 			coord := st.shapeCoordinate(rank, ords[ri])
 			iv := base + int64(compactReadBits(bitsData, coord*width, width))
@@ -1660,10 +1682,24 @@ func (sc *MaskProjectScratch) decodeSingleShapeDirectColumn(
 		return true
 	case compactStreamDictionary:
 		width := int(st.width)
+		mask := uint64(0)
+		if width > 0 {
+			mask = (uint64(1) << uint(width)) - 1
+		}
+		dictData := st.data
 		var seen uint64
 		for ri, rank := range ranks {
 			coord := st.shapeCoordinate(rank, ords[ri])
-			id := int(compactReadBits(st.data, coord*width, width))
+			var id int
+			if width != 0 {
+				bitPos := coord * width
+				byteAt := bitPos >> 3
+				if width <= 16 && byteAt+8 <= len(dictData) {
+					id = int((binary.LittleEndian.Uint64(dictData[byteAt:]) >> uint(bitPos&7)) & mask)
+				} else {
+					id = int(compactReadBits(dictData, bitPos, width))
+				}
+			}
 			if id >= 0 && id < 64 && seen&(uint64(1)<<uint(id)) != 0 {
 				cols[ri] = sc.dictVals[id]
 				continue

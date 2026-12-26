@@ -171,7 +171,20 @@ func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPo
 			cmpLen = keyLen
 		}
 		cmp := 0
-		for i := 0; i < cmpLen; i++ {
+		i := 0
+		for ; i+8 <= cmpLen; i += 8 {
+			hw := binary.BigEndian.Uint64(head[i:])
+			kw := binary.BigEndian.Uint64(key[i:])
+			if hw != kw {
+				if hw < kw {
+					cmp = -1
+				} else {
+					cmp = 1
+				}
+				goto headCmpDone
+			}
+		}
+		for ; i < cmpLen; i++ {
 			if head[i] != key[i] {
 				if head[i] < key[i] {
 					cmp = -1
@@ -181,6 +194,7 @@ func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPo
 				break
 			}
 		}
+	headCmpDone:
 		if cmp == 0 {
 			if length == keyLen {
 				return midBlock * compactStreamRestart, true
@@ -235,9 +249,18 @@ func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPo
 	if keyLen < minHead {
 		minHead = keyLen
 	}
+	for matched+8 <= minHead {
+		diff := binary.LittleEndian.Uint64(head[matched:]) ^ binary.LittleEndian.Uint64(key[matched:])
+		if diff != 0 {
+			matched += bits.TrailingZeros64(diff) >> 3
+			goto headMatchedDone
+		}
+		matched += 8
+	}
 	for matched < minHead && head[matched] == key[matched] {
 		matched++
 	}
+headMatchedDone:
 	cursor += length
 	for row := rowStart + 1; row < rowEnd; row++ {
 		if cursor >= len(data) {
@@ -296,9 +319,18 @@ func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPo
 		if restLen < cmpLen {
 			cmpLen = restLen
 		}
+		for same+8 <= cmpLen {
+			diff := binary.LittleEndian.Uint64(data[tailStart+same:]) ^ binary.LittleEndian.Uint64(key[prefix+same:])
+			if diff != 0 {
+				same += bits.TrailingZeros64(diff) >> 3
+				goto tailSameDone
+			}
+			same += 8
+		}
 		for same < cmpLen && data[tailStart+same] == key[prefix+same] {
 			same++
 		}
+	tailSameDone:
 		if same == restLen {
 			return row, same == suffix
 		}
@@ -938,6 +970,14 @@ func (v *CompactPrimaryStripeView) ProjectPointFields(
 	hasVCC1 := len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0
 	var vccRefs [vccMaxRefHoles]compactStreamView
 	for h := 0; h <= maxHole; h++ {
+		if sc.needed[h] == 0 && !(hasVCC1 && h < vccMaxRefHoles) {
+			encLen, okLen := compactStreamEncodedLen(streamRaw)
+			if !okLen {
+				return CompactPointValue{}, false, false
+			}
+			streamRaw = streamRaw[encLen:]
+			continue
+		}
 		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
 		if !admitted {
 			return CompactPointValue{}, false, false
@@ -1290,7 +1330,20 @@ func parseCompactPointRaw(raw []byte) (CompactPointValue, bool) {
 			return CompactPointValue{}, false
 		}
 		inner := raw[1 : len(raw)-1]
-		for _, c := range inner {
+		i := 0
+		for ; i+8 <= len(inner); i += 8 {
+			w := binary.LittleEndian.Uint64(inner[i : i+8])
+			xq := w ^ 0x2222222222222222
+			xb := w ^ 0x5c5c5c5c5c5c5c5c
+			bad := (((w - 0x2020202020202020) &^ w) |
+				((xq - 0x0101010101010101) &^ xq) |
+				((xb - 0x0101010101010101) &^ xb)) & 0x8080808080808080
+			if bad != 0 {
+				return CompactPointValue{}, false
+			}
+		}
+		for ; i < len(inner); i++ {
+			c := inner[i]
 			if c == '\\' || c < 0x20 || c == '"' {
 				return CompactPointValue{}, false
 			}

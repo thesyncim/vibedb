@@ -1,6 +1,32 @@
 package orderedkey
 
-import "slices"
+import (
+	"math/bits"
+	"slices"
+)
+
+var pow10Uint64 = [20]uint64{
+	1,
+	10,
+	100,
+	1_000,
+	10_000,
+	100_000,
+	1_000_000,
+	10_000_000,
+	100_000_000,
+	1_000_000_000,
+	10_000_000_000,
+	100_000_000_000,
+	1_000_000_000_000,
+	10_000_000_000_000,
+	100_000_000_000_000,
+	1_000_000_000_000_000,
+	10_000_000_000_000_000,
+	100_000_000_000_000_000,
+	1_000_000_000_000_000_000,
+	10_000_000_000_000_000_000,
+}
 
 // AppendInt64Ascending appends the exact canonical ascending orderedkey
 // encoding of v to dst without formatting v as decimal ASCII or allocating.
@@ -25,74 +51,25 @@ func AppendInt64Ascending(dst []byte, v int64) []byte {
 		u = uint64(v)
 	}
 
-	// Count decimal digits (1..19) without division.
-	var digits int
-	switch {
-	case u < 10:
-		digits = 1
-	case u < 100:
-		digits = 2
-	case u < 1_000:
-		digits = 3
-	case u < 10_000:
-		digits = 4
-	case u < 100_000:
-		digits = 5
-	case u < 1_000_000:
-		digits = 6
-	case u < 10_000_000:
-		digits = 7
-	case u < 100_000_000:
-		digits = 8
-	case u < 1_000_000_000:
-		digits = 9
-	case u < 10_000_000_000:
-		digits = 10
-	case u < 100_000_000_000:
-		digits = 11
-	case u < 1_000_000_000_000:
-		digits = 12
-	case u < 10_000_000_000_000:
-		digits = 13
-	case u < 100_000_000_000_000:
-		digits = 14
-	case u < 1_000_000_000_000_000:
-		digits = 15
-	case u < 10_000_000_000_000_000:
-		digits = 16
-	case u < 100_000_000_000_000_000:
-		digits = 17
-	case u < 1_000_000_000_000_000_000:
-		digits = 18
-	default:
-		digits = 19
+	// Branchless decimal digit count (1..19) via bit-length approximation.
+	digits := (bits.Len64(u) * 1233) >> 12
+	if u >= pow10Uint64[digits] {
+		digits++
 	}
 
 	// Preserve original decimal exponent (= digits), then strip trailing zeros
-	// and align base-100 pairs from the most significant digit.
+	// two at a time first and align base-100 pairs from the most significant digit.
 	adjExp := byte(digits)
 	sig := digits
-	for u%10 == 0 {
+	for u%100 == 0 {
+		u /= 100
+		sig -= 2
+	}
+	if u%10 == 0 {
 		u /= 10
 		sig--
 	}
 	pairCount := (sig + 1) >> 1
-
-	var pairs [10]byte
-	i := pairCount - 1
-	if sig&1 == 1 {
-		// Handle odd trailing digit without multiplying u by 10 (prevents
-		// uint64 overflow on 19-digit magnitudes including math.MinInt64).
-		q := u / 10
-		pairs[i] = byte((u-q*10)*10+1) ^ xorMask
-		u = q
-		i--
-	}
-	for ; i >= 0; i-- {
-		q := u / 100
-		pairs[i] = byte(u-q*100+1) ^ xorMask
-		u = q
-	}
 
 	total := 5 + pairCount
 	start := len(dst)
@@ -100,11 +77,26 @@ func AppendInt64Ascending(dst []byte, v int64) []byte {
 		dst = slices.Grow(dst, total)
 	}
 	out := dst[start : start+total]
+	_ = out[total-1]
 	out[0] = tagNumber
 	out[1] = sign
 	out[2] = (expHeaderZero + 1) ^ xorMask
 	out[3] = adjExp ^ xorMask
-	copy(out[4:4+pairCount], pairs[:pairCount])
 	out[4+pairCount] = xorMask
+
+	i := pairCount - 1
+	if sig&1 == 1 {
+		// Handle odd trailing digit without multiplying u by 10 (prevents
+		// uint64 overflow on 19-digit magnitudes including math.MinInt64).
+		q := u / 10
+		out[4+i] = byte((u-q*10)*10+1) ^ xorMask
+		u = q
+		i--
+	}
+	for ; i >= 0; i-- {
+		q := u / 100
+		out[4+i] = byte(u-q*100+1) ^ xorMask
+		u = q
+	}
 	return dst[:start+total]
 }

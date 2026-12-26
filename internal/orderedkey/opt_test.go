@@ -129,3 +129,143 @@ func TestSWARStringBoundariesAndParity(t *testing.T) {
 		}
 	}
 }
+
+func TestLane30CSWARJSONAndInt64Edges(t *testing.T) {
+	dirs := []Direction{Ascending, Descending}
+
+	// Clean printable ASCII JSON strings across lengths 0..80 (including 0x7f).
+	for n := 0; n <= 80; n++ {
+		inner := bytes.Repeat([]byte("A"), n)
+		if n > 0 {
+			inner[n-1] = 0x7f
+		}
+		raw := append(append([]byte{'"'}, inner...), '"')
+		for _, dir := range dirs {
+			gotJ, okJ := AppendJSONString(nil, raw, dir)
+			wantS, okS := AppendString(nil, inner, dir)
+			if !okJ || !okS || !bytes.Equal(gotJ, wantS) {
+				t.Fatalf("clean JSON len=%d dir=%v mismatch", n, dir)
+			}
+			sz, okSz := JSONStringEncodedSize(raw)
+			if !okSz || sz != len(gotJ) {
+				t.Fatalf("clean JSON size len=%d got=%d,%v want %d", n, sz, okSz, len(gotJ))
+			}
+		}
+	}
+
+	// Control bytes, quote, backslash, and non-ASCII at every lane 0..17.
+	for pos := 0; pos <= 17; pos++ {
+		for _, esc := range []struct {
+			raw string
+			dec []byte
+		}{
+			{`\"`, []byte{'"'}},
+			{`\\`, []byte{'\\'}},
+			{`\n`, []byte{'\n'}},
+			{`\u0000`, []byte{0}},
+			{"é", []byte("é")},
+		} {
+			raw := `"` + strings.Repeat("b", pos) + esc.raw + strings.Repeat("c", 11) + `"`
+			dec := append(bytes.Repeat([]byte("b"), pos), esc.dec...)
+			dec = append(dec, bytes.Repeat([]byte("c"), 11)...)
+			for _, dir := range dirs {
+				gotJ, okJ := AppendJSONString(nil, []byte(raw), dir)
+				wantS, okS := AppendString(nil, dec, dir)
+				if !okJ || !okS || !bytes.Equal(gotJ, wantS) {
+					t.Fatalf("esc pos=%d raw=%s dir=%v mismatch", pos, raw, dir)
+				}
+			}
+		}
+		// Unescaped control byte 0x1f and 0x00 must fail closed.
+		for _, ctrl := range []byte{0x00, 0x01, 0x1f} {
+			raw := append([]byte{'"'}, bytes.Repeat([]byte("a"), pos)...)
+			raw = append(raw, ctrl, 'x', '"')
+			if _, ok := AppendJSONString(nil, raw, Ascending); ok {
+				t.Fatalf("accepted unescaped ctrl 0x%02x at pos=%d", ctrl, pos)
+			}
+			if _, ok := JSONStringEncodedSize(raw); ok {
+				t.Fatalf("sized unescaped ctrl 0x%02x at pos=%d", ctrl, pos)
+			}
+		}
+	}
+
+	// AppendInt64Ascending + SmallInteger around every power of 2 and power of 10.
+	check := func(v int64) {
+		got := AppendInt64Ascending(nil, v)
+		got2, ok := AppendNumber(nil, []byte(strings.TrimSpace(string(appendInt(nil, v)))), Ascending)
+		if !ok || !bytes.Equal(got, got2) {
+			t.Fatalf("AppendInt64Ascending(%d) mismatch: %x vs %x", v, got, got2)
+		}
+		if v > -1_000_000_000_000_000_000 && v < 1_000_000_000_000_000_000 {
+			sv, ok := SmallInteger(string(got))
+			if !ok || sv != v {
+				t.Fatalf("SmallInteger(%d) = %d,%v", v, sv, ok)
+			}
+		}
+	}
+	check(0)
+	check(1)
+	check(-1)
+	check(1<<63 - 1)
+	check(-1 << 63)
+	for _, p := range pow10Uint64[:19] {
+		if p <= 1<<63-1 {
+			check(int64(p))
+			check(int64(p - 1))
+			check(-int64(p))
+			check(-int64(p - 1))
+			if p < 1<<63-1 {
+				check(int64(p + 1))
+				check(-int64(p + 1))
+			}
+		}
+	}
+	for k := uint(0); k < 63; k++ {
+		v := int64(1) << k
+		check(v)
+		check(v - 1)
+		check(-v)
+		check(-(v - 1))
+	}
+
+	// decodeExponent 1-byte fast path edge cases.
+	if _, _, err := decodeExponent([]byte{expHeaderZero + 1}, 0, 0); err != ErrKeyTruncated {
+		t.Fatalf("truncated 1-byte exp: got %v want ErrKeyTruncated", err)
+	}
+	if _, _, err := decodeExponent([]byte{expHeaderZero + 1, 0}, 0, 0); err != ErrMalformedKey {
+		t.Fatalf("zero 1-byte exp: got %v want ErrMalformedKey", err)
+	}
+	if e, next, err := decodeExponent([]byte{expHeaderZero + 1, 42}, 0, 0); err != nil || e.compact != 42 || next != 2 {
+		t.Fatalf("valid 1-byte exp: got %+v,%d,%v", e, next, err)
+	}
+	if e, next, err := decodeExponent([]byte{^(expHeaderZero + 1), ^byte(255)}, 0, 0xff); err != nil || e.compact != 255 || next != 2 {
+		t.Fatalf("valid desc 1-byte exp: got %+v,%d,%v", e, next, err)
+	}
+}
+
+func appendInt(dst []byte, v int64) []byte {
+	if v == 0 {
+		return append(dst, '0')
+	}
+	if v < 0 {
+		dst = append(dst, '-')
+		u := uint64(-v)
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 {
+			i--
+			buf[i] = byte('0' + u%10)
+			u /= 10
+		}
+		return append(dst, buf[i:]...)
+	}
+	u := uint64(v)
+	var buf [20]byte
+	i := len(buf)
+	for u > 0 {
+		i--
+		buf[i] = byte('0' + u%10)
+		u /= 10
+	}
+	return append(dst, buf[i:]...)
+}
