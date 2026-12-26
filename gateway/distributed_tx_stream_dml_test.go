@@ -172,8 +172,9 @@ func TestDistributedTxStreamedDMLReadSideMemory(t *testing.T) {
 	}
 	small, large := peak(400), peak(4000)
 	// The large table holds 3600 more rows of ~850 bytes (key and
-	// document): ~3 MB if the scan kept them. Allow a tenth of that.
-	if grow := int64(large) - int64(small); grow > 300<<10 {
+	// document): ~3 MB if the scan kept them. Allow a fifth of that: a sample
+	// can meet buffers of ~160 KB in use, two of them at times.
+	if grow := int64(large) - int64(small); grow > 600<<10 {
 		t.Fatalf("read-side live heap grew %d bytes from 400 to 4000 rows (peak %d vs %d)", grow, small, large)
 	}
 	t.Logf("read-side peak live heap: 400 rows %d B, 4000 rows %d B", small, large)

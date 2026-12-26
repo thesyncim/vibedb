@@ -32,6 +32,10 @@ type ColumnBlockScratch struct {
 // document shape; see [storeio.ColumnBlockShape].
 func (s *ColumnBlockScratch) SplitShapes(split bool) { s.storage.SplitShapes = split }
 
+// NullInts makes VisitColumnBlocks deliver integers among nulls as numbers; see
+// [storeio.ColumnBlockNullInts].
+func (s *ColumnBlockScratch) NullInts(ints bool) { s.storage.NullInts = ints }
+
 // AppendKey appends the primary key of row i of the block being delivered, or
 // of the single row when i is 0 and a row is. It reports false outside
 // VisitColumnBlocks' callbacks.

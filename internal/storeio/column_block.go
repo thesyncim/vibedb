@@ -29,6 +29,9 @@ const (
 	// ColumnBlockShape carries objects or arrays of one shape by column: value
 	// i is row i of Shape. Only a workspace with SplitShapes set produces it.
 	ColumnBlockShape
+	// ColumnBlockNullInts carries integers like ColumnBlockInts, or a stored
+	// null where IsNull is set. Only a workspace with NullInts set produces it.
+	ColumnBlockNullInts
 )
 
 // ColumnShape is the values of a ColumnBlockShape column. A value's exact JSON
@@ -58,6 +61,7 @@ type ColumnBlock struct {
 	// Count is the number of values.
 	Count   int
 	Ints    []int64
+	IsNull  []bool
 	Codes   []int64
 	Entries [][]byte
 	Prefix  []byte
@@ -75,6 +79,9 @@ type ColumnBlockWorkspace struct {
 	// its text, where a leaf's selected rows have at least splitMinRows objects
 	// or arrays there, all of one shape that repeats enough text.
 	SplitShapes bool
+	// NullInts delivers integers among stored nulls as ColumnBlockNullInts
+	// instead of rendering their text, where a leaf keeps them as packed digits.
+	NullInts bool
 
 	holes     []uint32
 	holeCols  []ColumnBlock
@@ -106,6 +113,7 @@ type ColumnBlockWorkspace struct {
 
 type columnBlockScratch struct {
 	nulls   []uint64
+	isNull  []bool
 	ints    []int64
 	entries [][]byte
 	data    []byte
@@ -169,7 +177,7 @@ func (w *ColumnBlockWorkspace) Bytes() int64 {
 		for i := range columns {
 			c := &columns[i]
 			n += int64(cap(c.nulls)+cap(c.ints)+cap(c.spans)+cap(c.parts))*8 +
-				int64(cap(c.entries))*24 + int64(cap(c.data))
+				int64(cap(c.entries))*24 + int64(cap(c.data)+cap(c.isNull))
 		}
 	}
 	return n
@@ -726,6 +734,17 @@ func (w *ColumnBlockWorkspace) loadColumn(col, start, rows int) bool {
 	}
 	if b.Kind == ColumnBlockDigits {
 		b.setAffixes(lead)
+	}
+	if w.NullInts && b.Kind == ColumnBlockJSON && carriers == 1 && lead != nil {
+		if digits, ok := alphabetDigits(lead); ok {
+			scratch.ints, scratch.isNull = columnGrow(scratch.ints, b.Count), columnGrow(scratch.isNull, b.Count)
+			if anyNull, ok := alphabetInts(lead, &digits, w.counts[carrier].first, scratch.ints, scratch.isNull); ok {
+				if b.Kind, b.Ints = ColumnBlockInts, scratch.ints; anyNull {
+					b.Kind, b.IsNull = ColumnBlockNullInts, scratch.isNull
+				}
+				return true
+			}
+		}
 	}
 
 	// Each shape's values decode into one run. A column one shape carries is
