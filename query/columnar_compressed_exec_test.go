@@ -873,3 +873,45 @@ func TestSingleSnapshotMultiBlockParallelAndSparseOrder(t *testing.T) {
 		t.Fatalf("RowsMatched=%d want %d", cs.RowsMatched, totalMatched)
 	}
 }
+
+func TestContainsFoldASCIIAndResidualZeroAlloc(t *testing.T) {
+	cases := []struct {
+		h, n string
+		want bool
+	}{
+		{"Hello World", "", true},
+		{"", "a", false},
+		{"Upstream_Timeout_Cluster", "upstream_timeout", true},
+		{"UPSTREAM_TIMEOUT", "TIMEOUT", true},
+		{"upstream", "downstream", false},
+		{"abc", "abcd", false},
+		{"Café Résumé", "café", true},
+		{"Café Résumé", "RÉSUMÉ", true},
+		{"Café Résumé", "espresso", false},
+	}
+	for _, tc := range cases {
+		if got := containsFoldASCII([]byte(tc.h), []byte(tc.n)); got != tc.want {
+			t.Fatalf("containsFoldASCII(%q, %q) = %v, want %v", tc.h, tc.n, got, tc.want)
+		}
+	}
+
+	b := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(b)
+	b.ResetSchema(columnbatch.ColSpec{Name: "msg", Type: columnbatch.TypeBytes})
+	b.Cols[0].AppendBytes([]byte("ERROR Upstream_Timeout shard=09"))
+	b.Rows = 1
+	cols := []int{0}
+	preds := []CompressedPredicate{
+		{Kind: PredBytesTokens, Col: 0, Tokens: [][]byte{[]byte("error"), []byte("upstream_timeout")}},
+	}
+	if !evalResidualRow(b, 0, cols, preds) {
+		t.Fatal("expected residual tokens predicate to match")
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if !evalResidualRow(b, 0, cols, preds) {
+			t.Fatal("unexpected mismatch")
+		}
+	}); allocs != 0 {
+		t.Fatalf("evalResidualRow ASCII tokens allocs = %.2f, want 0", allocs)
+	}
+}

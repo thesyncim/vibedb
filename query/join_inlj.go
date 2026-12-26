@@ -987,11 +987,11 @@ func (j *statementRelationJoin) configureINLJ(
 		firstIdx = j.execPlan.firstOperand
 	}
 	var outerEst float64 = 100
-	if j.operands[firstIdx].physical {
+	if j.provenDomains {
 		if m, ok := resolve(j.operands[firstIdx].ref.Name); ok {
 			outerEst = estimateOperandRowsWithIndexes(m, st.operandFilters[firstIdx].eqs)
-			if j.provenDomains && hasLocalIndexMatch(m.Indexes, st.operandFilters[firstIdx].eqs) {
-				if pks, ok := collectOperandProjectedKeys(owner, j, -1, firstIdx); ok && len(pks) <= MaxProjectedJoinFields {
+			if hasLocalIndexMatch(m.Indexes, st.operandFilters[firstIdx].eqs) {
+				if pks, ok := appendOperandProjectedKeys(st.operandFilters[firstIdx].projKeys[:0], owner, j, -1, firstIdx); ok && len(pks) <= MaxProjectedJoinFields {
 					st.operandFilters[firstIdx].projKeys = pks
 				}
 			}
@@ -1046,7 +1046,7 @@ func (j *statementRelationJoin) configureINLJ(
 		if stage.ref.Join == sqlast.JoinInner && !st.operandFilters[opIdx].nullable {
 			innerEqs = st.operandFilters[opIdx].eqs
 		} else if stage.ref.Join == sqlast.JoinLeft && stage.ref.On != nil && stage.ref.On.Expr != nil && stage.ref.On.Residual {
-			innerEqs = extractSourceEqualities(stage.ref.On.Expr, stage.index)
+			innerEqs = appendSourceEqualities(st.stagePlans[i].leftOnEqs[:0], stage.ref.On.Expr, stage.index)
 			st.stagePlans[i].leftOnEqs = innerEqs
 		}
 		match, matched := matchStageJoinIndex(stage, innerMeta.Indexes, innerEqs)
@@ -1058,12 +1058,12 @@ func (j *statementRelationJoin) configureINLJ(
 			st.stagePlans[i].match = match
 			stage.algorithm = joinAlgoIndexNestedLoop
 			if match.index.Primary && match.fullMatch && j.provenDomains {
-				if pks, ok := collectOperandProjectedKeys(owner, j, i, opIdx); ok && len(pks) <= MaxProjectedJoinFields {
+				if pks, ok := appendOperandProjectedKeys(st.stagePlans[i].projKeys[:0], owner, j, i, opIdx); ok && len(pks) <= MaxProjectedJoinFields {
 					st.stagePlans[i].projKeys = pks
 				}
 			}
 		} else if match.index.Primary && match.fullMatch && j.provenDomains && outerEst <= float64(innerMeta.RowCount) {
-			if pks, ok := collectOperandProjectedKeys(owner, j, i, opIdx); ok && len(pks) > 0 && len(pks) <= 4 {
+			if pks, ok := appendOperandProjectedKeys(st.stagePlans[i].projKeys[:0], owner, j, i, opIdx); ok && len(pks) > 0 && len(pks) <= 4 {
 				st.stagePlans[i].projKeys = pks
 			}
 		}
@@ -1635,7 +1635,7 @@ func (j *statementRelationJoin) attachStageExtraWhere(owner *Statement) {
 		}
 		if stage.ref.Join == sqlast.JoinLeft && stage.ref.On != nil && stage.ref.On.Expr != nil && stage.ref.On.Residual &&
 			len(st.stagePlans[i].leftOnEqs) == 0 {
-			st.stagePlans[i].leftOnEqs = extractSourceEqualities(stage.ref.On.Expr, stage.index)
+			st.stagePlans[i].leftOnEqs = appendSourceEqualities(st.stagePlans[i].leftOnEqs[:0], stage.ref.On.Expr, stage.index)
 		}
 		if stage.ref.Join != sqlast.JoinInner || st.operandFilters[opIdx].nullable {
 			continue
@@ -1690,20 +1690,21 @@ func (j *statementRelationJoin) attachStageExtraWhere(owner *Statement) {
 // key equality match (SELECT, WHERE, HAVING, GROUP BY, ORDER BY, and all other
 // join stages). It returns ok=false when a whole-row reference, nested path,
 // USING merge, window, or subquery requires full JSON materialization.
-func collectOperandProjectedKeys(
+func appendOperandProjectedKeys(
+	dst []string,
 	owner *Statement,
 	j *statementRelationJoin,
 	stageIdx int,
 	opIdx int,
 ) ([]string, bool) {
 	if owner == nil || owner.tree == nil || j == nil {
-		return nil, false
+		return dst, false
 	}
 	tree := owner.tree
 	if tree.Set != nil || owner.window() != nil || owner.distinctOn != nil || owner.extAgg != nil {
-		return nil, false
+		return dst, false
 	}
-	var keys []string
+	keys := dst[:0]
 	addKey := func(p *sqlast.PathExpr) bool {
 		if p == nil {
 			return true
@@ -2026,13 +2027,13 @@ func extractSelectLocalEqualities(
 	}
 }
 
-func extractSourceEqualities(expr *sqlast.Expr, source int) []inljLocalEq {
+func appendSourceEqualities(dst []inljLocalEq, expr *sqlast.Expr, source int) []inljLocalEq {
 	if expr == nil {
-		return nil
+		return dst[:0]
 	}
 	var conjuncts []*sqlast.Expr
 	collectWhereConjuncts(expr, &conjuncts)
-	var out []inljLocalEq
+	out := dst[:0]
 	for _, c := range conjuncts {
 		if c == nil || c.Kind != sqlast.ExprCompare || c.Op != sqlast.OpEq || c.Negated ||
 			c.Path == nil || c.RightPath != nil || c.Subquery != nil ||
