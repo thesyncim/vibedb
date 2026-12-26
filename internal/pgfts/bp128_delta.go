@@ -738,7 +738,7 @@ func CountExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q *TSQu
 	return total, true, nil
 }
 
-func (idx *BP128Index) countDeadInTerm(ti int, deadBits []uint64, sc *BP128Scratch) int {
+func (idx *BP128Index) countDeadInTerm(ti int, deadBits []uint64, deadMinDoc, deadMaxDoc uint32, sc *BP128Scratch) int {
 	if len(deadBits) == 0 || ti < 0 || ti >= len(idx.termDF) {
 		return 0
 	}
@@ -751,19 +751,22 @@ func (idx *BP128Index) countDeadInTerm(ti int, deadBits []uint64, sc *BP128Scrat
 	c.termIdx = ti
 	c.blockStart = bs
 	c.blockEnd = be
-	idx.loadBlockDocs(&c, bs)
 	dead := 0
-	for {
+	for bi := bs; bi < be; bi++ {
+		firstDoc := uint32(0)
+		if bi > bs {
+			firstDoc = idx.blockMeta[bi-1].lastDocID + 1
+		}
+		lastDoc := idx.blockMeta[bi].lastDocID
+		if !bp128BlockHasAnyDead(deadBits, deadMinDoc, deadMaxDoc, firstDoc, lastDoc) {
+			continue
+		}
+		idx.loadBlockDocs(&c, bi)
 		for i := range c.docCount {
 			if bp128BitsetTest(deadBits, c.docs[i]) {
 				dead++
 			}
 		}
-		next := c.blockIdx + 1
-		if next >= be {
-			break
-		}
-		idx.loadBlockDocs(&c, next)
 	}
 	_ = sc
 	return dead
@@ -842,8 +845,10 @@ func SearchBM25ExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q 
 	baseActive := 0
 	deltaActive := 0
 	var deadBits []uint64
+	var deadMinDoc, deadMaxDoc uint32
 	if delta.deadBaseCount > 0 {
 		deadBits = delta.deadBase
+		deadMinDoc, deadMaxDoc, _ = bp128DeadBitRange(deadBits)
 	}
 	var bind func(nodeIdx int32, negated bool)
 	bind = func(nodeIdx int32, negated bool) {
@@ -866,7 +871,7 @@ func SearchBM25ExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q 
 			if ti >= 0 {
 				baseDF := int(base.termDF[ti])
 				if len(deadBits) > 0 {
-					baseDF -= base.countDeadInTerm(ti, deadBits, sc)
+					baseDF -= base.countDeadInTerm(ti, deadBits, deadMinDoc, deadMaxDoc, sc)
 				}
 				if baseDF > 0 {
 					df += baseDF
@@ -951,12 +956,17 @@ func SearchBM25ExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q 
 	}
 	bind(q.Root, false)
 
+	var k1BOverAvg float64
+	if liveAvgLen > 0 {
+		k1BOverAvg = bp128DefaultK1 * bp128DefaultB / liveAvgLen
+	}
 	threshold := 0.0
 	baseCursors := sc.cursors[:baseActive]
 	if base.numDocs > 0 && bp128HasMatchableDoc(q, q.Root, sc.nodeTerm) {
 		for {
 			minDoc := uint32(math.MaxUint32)
 			totalMax := 0.0
+			docBlockUpper := 0.0
 			livePos := 0
 			for i := range baseCursors {
 				c := &baseCursors[i]
@@ -966,13 +976,18 @@ func SearchBM25ExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q 
 				livePos++
 				if c.curDoc < minDoc {
 					minDoc = c.curDoc
+					docBlockUpper = c.blockMax
+				} else if c.curDoc == minDoc {
+					docBlockUpper += c.blockMax
 				}
 				totalMax += c.termMax
 			}
-			if livePos == 0 || (len(dst) == k && float32(totalMax+totalMax*1e-12) < float32(threshold)) {
+			heapFull := len(dst) == k
+			thF32 := float32(threshold)
+			if livePos == 0 || (heapFull && bmwCannotBeat(totalMax, thF32)) {
 				break
 			}
-			if !bp128BitsetTest(deadBits, minDoc) {
+			if !bp128BitsetTest(deadBits, minDoc) && (!heapFull || !bmwCannotBeat(docBlockUpper, thF32)) {
 				for i := range baseCursors {
 					c := &baseCursors[i]
 					if !c.positive && !c.exhausted && c.curDoc < minDoc {
@@ -980,16 +995,29 @@ func SearchBM25ExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q 
 					}
 				}
 				if evalBP128Node(q, q.Root, sc.nodeTerm, baseCursors, minDoc) {
-					docScore := 0.0
 					dl := base.docLens[minDoc]
-					for i := range baseCursors {
-						c := &baseCursors[i]
-						if c.positive && !c.exhausted && c.curDoc == minDoc {
-							docScore += bm25Score(c.idf, c.curTF, dl, liveAvgLen)
+					fastOK := !heapFull
+					if heapFull {
+						fastScore := 0.0
+						for i := range baseCursors {
+							c := &baseCursors[i]
+							if c.positive && !c.exhausted && c.curDoc == minDoc {
+								fastScore += bm25ScoreFast(c.idf*(bp128DefaultK1+1.0), c.curTF, dl, k1BOverAvg)
+							}
 						}
+						fastOK = !bmwCannotBeat(fastScore, thF32)
 					}
-					if len(dst) < k || docScore > threshold {
-						dst, threshold = insertBM25Hit(dst, k, minDoc, float32(docScore))
+					if fastOK {
+						docScore := 0.0
+						for i := range baseCursors {
+							c := &baseCursors[i]
+							if c.positive && !c.exhausted && c.curDoc == minDoc {
+								docScore += bm25Score(c.idf, c.curTF, dl, liveAvgLen)
+							}
+						}
+						if !heapFull || docScore > threshold {
+							dst, threshold = insertBM25Hit(dst, k, minDoc, float32(docScore))
+						}
 					}
 				}
 			}
@@ -1028,16 +1056,30 @@ func SearchBM25ExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q 
 					}
 				}
 				if evalBP128DeltaNode(q, q.Root, sc.deltaNodeTerm, deltaCursors, minDoc) {
-					docScore := 0.0
 					dl := delta.deltaDocLens[minDoc-delta.baseDocs]
-					for i := range deltaCursors {
-						c := &deltaCursors[i]
-						if c.positive && !c.exhausted && c.curDoc == minDoc {
-							docScore += bm25Score(c.idf, c.curTF, dl, liveAvgLen)
+					heapFull := len(dst) == k
+					fastOK := !heapFull
+					if heapFull {
+						fastScore := 0.0
+						for i := range deltaCursors {
+							c := &deltaCursors[i]
+							if c.positive && !c.exhausted && c.curDoc == minDoc {
+								fastScore += bm25ScoreFast(c.idf*(bp128DefaultK1+1.0), c.curTF, dl, k1BOverAvg)
+							}
 						}
+						fastOK = !bmwCannotBeat(fastScore, float32(threshold))
 					}
-					if len(dst) < k || docScore > threshold {
-						dst, threshold = insertBM25Hit(dst, k, minDoc, float32(docScore))
+					if fastOK {
+						docScore := 0.0
+						for i := range deltaCursors {
+							c := &deltaCursors[i]
+							if c.positive && !c.exhausted && c.curDoc == minDoc {
+								docScore += bm25Score(c.idf, c.curTF, dl, liveAvgLen)
+							}
+						}
+						if !heapFull || docScore > threshold {
+							dst, threshold = insertBM25Hit(dst, k, minDoc, float32(docScore))
+						}
 					}
 				}
 			}

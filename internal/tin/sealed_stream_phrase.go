@@ -117,19 +117,27 @@ func (sr *SealedReader) appendTermDocPositions(
 	if len(tc.hdrs) == 0 {
 		return dst, nil
 	}
-	lo, hi := 0, len(tc.hdrs)
-	for lo < hi {
-		m := lo + (hi-lo)/2
-		if DocID(tc.hdrs[m].firstDocID) <= doc {
-			lo = m + 1
-		} else {
-			hi = m
+	// O(1) hit when doc falls in the already-cached block before binary search.
+	b := -1
+	if tc.blk >= 0 && tc.blk < len(tc.hdrs) &&
+		DocID(tc.hdrs[tc.blk].firstDocID) <= doc &&
+		(tc.blk+1 >= len(tc.hdrs) || doc < DocID(tc.hdrs[tc.blk+1].firstDocID)) {
+		b = tc.blk
+	} else {
+		lo, hi := 0, len(tc.hdrs)
+		for lo < hi {
+			m := int(uint(lo+hi) >> 1)
+			if DocID(tc.hdrs[m].firstDocID) <= doc {
+				lo = m + 1
+			} else {
+				hi = m
+			}
 		}
+		if lo == 0 {
+			return dst, nil
+		}
+		b = lo - 1
 	}
-	if lo == 0 {
-		return dst, nil
-	}
-	b := lo - 1
 	if tc.blk != b {
 		bl := &tc.hdrs[b]
 		nRead, err := sr.readAndUnpackBlock(tc.payBase, bl, sc, tc.ids[:], tc.cnts[:])
@@ -183,17 +191,57 @@ func (sr *SealedReader) appendTermDocPositions(
 	return dst, nil
 }
 
-func (sr *SealedReader) collectTermDocIDs(
+func (sr *SealedReader) collectTermDocIDsRange(
 	tc *streamPosTermCache,
+	hasRange bool,
+	minDoc, maxDoc DocID,
 	sc *SealedReadScratch,
 	stats *StreamStats,
 	dst []DocID,
 ) ([]DocID, error) {
 	if tc.entry.isInlineHapax() {
-		return append(dst, tc.entry.inlineDocID()), nil
+		d := tc.entry.inlineDocID()
+		if !hasRange || (d >= minDoc && d <= maxDoc) {
+			dst = append(dst, d)
+		}
+		return dst, nil
 	}
-	for b := range tc.hdrs {
-		bl := &tc.hdrs[b]
+	hdrs := tc.hdrs
+	if len(hdrs) == 0 {
+		return dst, nil
+	}
+	bStart, bEnd := 0, len(hdrs)
+	if hasRange {
+		// First block that may contain minDoc is the last block with firstDocID <= minDoc.
+		lo, hi := 0, len(hdrs)
+		for lo < hi {
+			m := int(uint(lo+hi) >> 1)
+			if DocID(hdrs[m].firstDocID) <= minDoc {
+				lo = m + 1
+			} else {
+				hi = m
+			}
+		}
+		if lo > 0 {
+			bStart = lo - 1
+		}
+		// Last block that may contain maxDoc is the last block with firstDocID <= maxDoc.
+		lo, hi = bStart, len(hdrs)
+		for lo < hi {
+			m := int(uint(lo+hi) >> 1)
+			if DocID(hdrs[m].firstDocID) <= maxDoc {
+				lo = m + 1
+			} else {
+				hi = m
+			}
+		}
+		bEnd = lo
+		if bStart >= bEnd {
+			return dst, nil
+		}
+	}
+	for b := bStart; b < bEnd; b++ {
+		bl := &hdrs[b]
 		nRead, err := sr.readAndUnpackBlock(tc.payBase, bl, sc, sc.ids[:], sc.cnts[:])
 		if err != nil {
 			return dst, err
@@ -298,21 +346,54 @@ func (sr *SealedReader) phraseCollect(
 		}
 	}
 
+	// Order constrained slots by ascending total docFreq so the rarest slot
+	// drives candidate intersection and later slots skip non-overlapping blocks.
+	slotOrder := extendN(sc.wandOrder[:0], 0)
+	for t, slot := range ph {
+		if !slot.Any {
+			slotOrder = append(slotOrder, t)
+		}
+	}
+	for i := 1; i < len(slotOrder); i++ {
+		key := slotOrder[i]
+		keyDF := uint64(0)
+		for _, ci := range sc.slotCaches(key) {
+			keyDF += uint64(sc.posCaches[ci].entry.docFreq)
+		}
+		j := i - 1
+		for j >= 0 {
+			jDF := uint64(0)
+			for _, ci := range sc.slotCaches(slotOrder[j]) {
+				jDF += uint64(sc.posCaches[ci].entry.docFreq)
+			}
+			if jDF <= keyDF {
+				break
+			}
+			slotOrder[j+1] = slotOrder[j]
+			j--
+		}
+		slotOrder[j+1] = key
+	}
+
 	// Collect candidate docs by intersecting all constrained slots' doc sets.
 	cands := sc.phCands[:0]
 	firstSlot := true
-	for t, slot := range ph {
-		if slot.Any {
-			continue
-		}
+	for _, t := range slotOrder {
+		slot := ph[t]
 		slotDocs := sc.phSlotDocs[:0]
+		hasRange := !firstSlot && len(cands) > 0
+		var minDoc, maxDoc DocID
+		if hasRange {
+			minDoc = cands[0]
+			maxDoc = cands[len(cands)-1]
+		}
 		for _, ci := range sc.slotCaches(t) {
 			tc := &sc.posCaches[ci]
 			if !tc.hasPostings() {
 				continue
 			}
 			var err error
-			slotDocs, err = sr.collectTermDocIDs(tc, sc, stats, slotDocs)
+			slotDocs, err = sr.collectTermDocIDsRange(tc, hasRange, minDoc, maxDoc, sc, stats, slotDocs)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -329,10 +410,12 @@ func (sr *SealedReader) phraseCollect(
 		}
 		sc.phSlotDocs = slotDocs[:0]
 		if len(cands) == 0 {
+			sc.wandOrder = slotOrder[:0]
 			sc.phCands = cands
 			return nil, nil, nil, nil
 		}
 	}
+	sc.wandOrder = slotOrder[:0]
 
 	// Verify positional chains on candidate documents only.
 	slotsBuf := extendN(sc.phSlots[:0], len(ph))

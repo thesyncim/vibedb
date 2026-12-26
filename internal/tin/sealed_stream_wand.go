@@ -229,10 +229,13 @@ func (sr *SealedReader) topKTermStats(
 	dl := sc.dl[:0]
 	scores := sc.sc[:0]
 
+	var maxOrd uint64
+	if fs != nil && res == nil {
+		maxOrd = uint64(fs.MaxOrd())
+	}
 	for b := range sc.blkHdrs {
 		bl := &sc.blkHdrs[b]
 		if fs != nil && res == nil {
-			maxOrd := uint64(fs.MaxOrd())
 			if bl.firstDocID >= maxOrd {
 				stats.BlocksSkipped += len(sc.blkHdrs) - b
 				break
@@ -435,59 +438,90 @@ func (sr *SealedReader) topKOrWAND(
 		return out, stats, nil
 	}
 
+	// Sort cursors indirectly via wandOrder so each swap moves an 8-byte index
+	// instead of a ~1.6 KiB streamWandCursor struct.
+	nCurs := len(curs)
+	order := extendN(sc.wandOrder[:0], nCurs)
+	for i := range nCurs {
+		order[i] = i
+	}
 	h := sc.heap[:0]
+	bar := 0.0
+	threshValid := false
 	for {
-		for i := 1; i < len(curs); i++ {
-			for j := i; j > 0 && (curs[j].doc < curs[j-1].doc || (curs[j].doc == curs[j-1].doc && curs[j].kidIdx < curs[j-1].kidIdx)); j-- {
-				curs[j], curs[j-1] = curs[j-1], curs[j]
+		if nCurs == 2 {
+			c0, c1 := &curs[order[0]], &curs[order[1]]
+			if c1.doc < c0.doc || (c1.doc == c0.doc && c1.kidIdx < c0.kidIdx) {
+				order[0], order[1] = order[1], order[0]
+			}
+		} else {
+			for i := 1; i < nCurs; i++ {
+				key := order[i]
+				kd := curs[key].doc
+				kk := curs[key].kidIdx
+				j := i - 1
+				if !(kd < curs[order[j]].doc || (kd == curs[order[j]].doc && kk < curs[order[j]].kidIdx)) {
+					continue
+				}
+				for j >= 0 && (kd < curs[order[j]].doc || (kd == curs[order[j]].doc && kk < curs[order[j]].kidIdx)) {
+					order[j+1] = order[j]
+					j--
+				}
+				order[j+1] = key
 			}
 		}
-		if curs[0].doc == wandExhausted {
+		if curs[order[0]].doc == wandExhausted {
 			break
 		}
 		var pivot DocID
 		pivotIdx := 0
 		if !bounded || len(h) < topK || negBoost {
-			pivot = curs[0].doc
+			pivot = curs[order[0]].doc
 		} else {
-			thresh := h[0].Score
-			limit := thresh
-			if outerBoost != 0 {
-				limit = thresh / outerBoost
+			if !threshValid {
+				thresh := h[0].Score
+				limit := thresh
+				if outerBoost != 0 {
+					limit = thresh / outerBoost
+				}
+				bar = limit * (1 - 1e-9)
+				threshValid = true
 			}
-			bar := limit * (1 - 1e-9)
 			cum := 0.0
 			pivot = wandExhausted
-			for i := range curs {
-				if curs[i].doc == wandExhausted {
+			for i := range nCurs {
+				c := &curs[order[i]]
+				if c.doc == wandExhausted {
 					break
 				}
-				cum += curs[i].ub
+				cum += c.ub
 				if cum > bar {
-					pivot = curs[i].doc
+					pivot = c.doc
 					pivotIdx = i
 					break
 				}
 			}
 			if pivot == wandExhausted {
 				minEnd := wandExhausted
-				for i := range curs {
-					if curs[i].doc == wandExhausted {
+				for i := range nCurs {
+					c := &curs[order[i]]
+					if c.doc == wandExhausted {
 						break
 					}
-					if curs[i].blkEnd < minEnd {
-						minEnd = curs[i].blkEnd
+					if c.blkEnd < minEnd {
+						minEnd = c.blkEnd
 					}
 				}
 				if minEnd == wandExhausted {
 					break
 				}
 				target := minEnd + 1
-				for i := range curs {
-					if curs[i].doc >= target {
+				for i := range nCurs {
+					c := &curs[order[i]]
+					if c.doc >= target {
 						break
 					}
-					if err := sr.streamWandAdvance(&curs[i], wandHdrs, target, negBoost, sc, &stats); err != nil {
+					if err := sr.streamWandAdvance(c, wandHdrs, target, negBoost, sc, &stats); err != nil {
 						return out, stats, err
 					}
 				}
@@ -495,7 +529,7 @@ func (sr *SealedReader) topKOrWAND(
 			}
 		}
 
-		if curs[0].doc == pivot {
+		if curs[order[0]].doc == pivot {
 			if fs != nil && res == nil && !fs.HasUint64(uint64(pivot)) {
 				if uint64(pivot) >= uint64(fs.MaxOrd()) {
 					break
@@ -505,55 +539,59 @@ func (sr *SealedReader) topKOrWAND(
 					break
 				}
 				target := DocID(nextSet)
-				for j := range curs {
-					if curs[j].doc >= target {
+				for j := range nCurs {
+					c := &curs[order[j]]
+					if c.doc >= target {
 						break
 					}
-					if err := sr.streamWandAdvance(&curs[j], wandHdrs, target, negBoost, sc, &stats); err != nil {
+					if err := sr.streamWandAdvance(c, wandHdrs, target, negBoost, sc, &stats); err != nil {
 						return out, stats, err
 					}
 				}
 				continue
 			}
 			i := 0
-			for i < len(curs) && curs[i].doc == pivot {
+			for i < nCurs && curs[order[i]].doc == pivot {
 				i++
 			}
 			if !dead.Has(pivot) && filterAllowsDoc(fs, res, pivot) {
 				dl := float64(sr.docLength(pivot))
 				sum := 0.0
 				for j := 0; j < i; j++ {
-					if err := sr.streamWandEnsureLoaded(&curs[j], wandHdrs, sc, &stats); err != nil {
+					cj := &curs[order[j]]
+					if err := sr.streamWandEnsureLoaded(cj, wandHdrs, sc, &stats); err != nil {
 						return out, stats, err
 					}
-					sum += bm25One(curs[j].idfV, avg, curs[j].boost, float64(curs[j].cnts[curs[j].wrow]), dl)
+					sum += bm25One(cj.idfV, avg, cj.boost, float64(cj.cnts[cj.wrow]), dl)
 				}
 				c := Scored{Doc: pivot, Score: sum * outerBoost}
 				if bounded {
 					if len(h) < topK || worseScored(h[0], c) {
 						h = heapPush(h, topK, c)
+						threshValid = false
 					}
 				} else {
 					h = append(h, c)
 				}
 			}
 			for j := 0; j < i; j++ {
-				if err := sr.streamWandAdvance(&curs[j], wandHdrs, pivot+1, negBoost, sc, &stats); err != nil {
+				if err := sr.streamWandAdvance(&curs[order[j]], wandHdrs, pivot+1, negBoost, sc, &stats); err != nil {
 					return out, stats, err
 				}
 			}
 		} else {
 			target := pivot
 			for i := 0; i < pivotIdx; i++ {
-				if curs[i].blkEnd < target {
-					target = curs[i].blkEnd + 1
+				if curs[order[i]].blkEnd < target {
+					target = curs[order[i]].blkEnd + 1
 				}
 			}
-			for i := range curs {
-				if curs[i].doc >= target {
+			for i := range nCurs {
+				c := &curs[order[i]]
+				if c.doc >= target {
 					break
 				}
-				if err := sr.streamWandAdvance(&curs[i], wandHdrs, target, negBoost, sc, &stats); err != nil {
+				if err := sr.streamWandAdvance(c, wandHdrs, target, negBoost, sc, &stats); err != nil {
 					return out, stats, err
 				}
 			}
@@ -561,6 +599,7 @@ func (sr *SealedReader) topKOrWAND(
 	}
 
 	stats.BlocksSkipped = stats.BlocksTotal - stats.BlocksRead
+	sc.wandOrder = order[:0]
 	sc.wandCurs = curs[:0]
 	sc.wandHdrs = wandHdrs[:0]
 	sc.heap = h[:0]
@@ -846,20 +885,35 @@ func (sr *SealedReader) streamWandAdvance(
 	scratch *SealedReadScratch,
 	stats *StreamStats,
 ) error {
-	// Binary-search forward across block headers without reading skipped blocks.
+	// Skip across block headers without reading skipped blocks: O(1) next-block
+	// check followed by exponential gallop + binary search.
 	if c.blk+1 < c.hdrLen {
 		hdrs := allHdrs[c.hdrStart : c.hdrStart+c.hdrLen]
 		if DocID(hdrs[c.blk+1].firstDocID) <= target {
-			lo, hi := c.blk+1, c.hdrLen
-			for lo < hi {
-				m := lo + (hi-lo)/2
-				if DocID(hdrs[m].firstDocID) <= target {
-					lo = m + 1
-				} else {
-					hi = m
+			if c.blk+2 >= c.hdrLen || DocID(hdrs[c.blk+2].firstDocID) > target {
+				c.blk++
+			} else {
+				lo := c.blk + 1
+				step := 1
+				for step < c.hdrLen-lo && DocID(hdrs[lo+step].firstDocID) <= target {
+					lo += step
+					step <<= 1
 				}
+				hi := c.hdrLen
+				if step < c.hdrLen-lo {
+					hi = lo + step
+				}
+				lo++
+				for lo < hi {
+					m := int(uint(lo+hi) >> 1)
+					if DocID(hdrs[m].firstDocID) <= target {
+						lo = m + 1
+					} else {
+						hi = m
+					}
+				}
+				c.blk = lo - 1
 			}
-			c.blk = lo - 1
 			sr.streamWandSetBlock(c, allHdrs, negBoost)
 			if c.doc >= target {
 				return nil
@@ -870,16 +924,32 @@ func (sr *SealedReader) streamWandAdvance(
 	if err := sr.streamWandEnsureLoaded(c, allHdrs, scratch, stats); err != nil {
 		return err
 	}
-	lo, hi := c.wrow, c.nRows
+	nRows := c.nRows
+	lo := c.wrow
+	if lo+1 < nRows && c.ids[lo+1] >= target {
+		c.wrow = lo + 1
+		c.doc = c.ids[lo+1]
+		return nil
+	}
+	step := 1
+	for step < nRows-lo && c.ids[lo+step] < target {
+		lo += step
+		step <<= 1
+	}
+	hi := nRows
+	if step < nRows-lo {
+		hi = lo + step
+	}
+	lo++
 	for lo < hi {
-		m := lo + (hi-lo)/2
+		m := int(uint(lo+hi) >> 1)
 		if c.ids[m] < target {
 			lo = m + 1
 		} else {
 			hi = m
 		}
 	}
-	if lo < c.nRows {
+	if lo < nRows {
 		c.wrow = lo
 		c.doc = c.ids[lo]
 		return nil

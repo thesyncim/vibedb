@@ -293,37 +293,40 @@ func ExtractSnippets(text string, q Query, opts HighlightOptions) []Snippet {
 			hitEnd:   hi + 1,
 		})
 	}
-	// Rank windows by hit count descending, tie-breaking by earliest byte offset.
-	slices.SortStableFunc(windows, func(a, b window) int {
-		na := a.hitEnd - a.hitStart
-		nb := b.hitEnd - b.hitStart
-		if na != nb {
-			if na > nb {
+	// Rank windows by hit count descending only when truncation is needed;
+	// otherwise all windows survive and are sorted by document order below.
+	if len(windows) > opts.MaxSnippets {
+		slices.SortStableFunc(windows, func(a, b window) int {
+			na := a.hitEnd - a.hitStart
+			nb := b.hitEnd - b.hitStart
+			if na != nb {
+				if na > nb {
+					return -1
+				}
+				return 1
+			}
+			if a.start < b.start {
 				return -1
 			}
-			return 1
-		}
-		if a.start < b.start {
-			return -1
-		}
-		if a.start > b.start {
-			return 1
-		}
-		return 0
-	})
-	if len(windows) > opts.MaxSnippets {
+			if a.start > b.start {
+				return 1
+			}
+			return 0
+		})
 		windows = windows[:opts.MaxSnippets]
 	}
 	// Present selected snippets in document order.
-	slices.SortFunc(windows, func(a, b window) int {
-		if a.start < b.start {
-			return -1
-		}
-		if a.start > b.start {
-			return 1
-		}
-		return 0
-	})
+	if len(windows) > 1 {
+		slices.SortFunc(windows, func(a, b window) int {
+			if a.start < b.start {
+				return -1
+			}
+			if a.start > b.start {
+				return 1
+			}
+			return 0
+		})
+	}
 	tagBytes := len(opts.OpenTag) + len(opts.CloseTag)
 	out := make([]Snippet, 0, len(windows))
 	for _, w := range windows {
