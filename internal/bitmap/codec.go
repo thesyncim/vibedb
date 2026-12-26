@@ -112,13 +112,19 @@ func (b *Bitmap) reset() {
 // capacity (0 B/op, 0 allocs/op on warm calls). On error, dst is reset to an
 // empty Bitmap so callers never observe a partially decoded frame.
 func UnmarshalInto(src []byte, dst *Bitmap) error {
-	if dst == nil || len(src) < vbmHdrLen+vbmTrailerLen {
+	if dst == nil {
+		return ErrCorrupt
+	}
+	if len(src) < vbmHdrLen+vbmTrailerLen {
+		dst.reset()
 		return ErrCorrupt
 	}
 	if src[0] != vbmMagic0 || src[1] != vbmMagic1 || src[2] != vbmMagic2 || src[3] != vbmMagic3 {
+		dst.reset()
 		return ErrCorrupt
 	}
 	if src[4] != vbmVersion || src[5] != 0 || src[6] != 0 || src[7] != 0 {
+		dst.reset()
 		return ErrCorrupt
 	}
 	card := binary.LittleEndian.Uint32(src[8:12])
@@ -128,14 +134,17 @@ func UnmarshalInto(src []byte, dst *Bitmap) error {
 	runLen := uint64(binary.LittleEndian.Uint32(src[24:28]))
 
 	if chunkCount > math.MaxUint16+1 {
+		dst.reset()
 		return ErrCorrupt
 	}
 	need := uint64(vbmHdrLen) + chunkCount*vbmChunkLen + arrLen*2 + bmpLen*8 + runLen*4 + uint64(vbmTrailerLen)
 	if need != uint64(len(src)) {
+		dst.reset()
 		return ErrCorrupt
 	}
 	crcOff := len(src) - vbmTrailerLen
 	if crc32.Checksum(src[:crcOff], vbmCRCTable) != binary.LittleEndian.Uint32(src[crcOff:]) {
+		dst.reset()
 		return ErrCorrupt
 	}
 

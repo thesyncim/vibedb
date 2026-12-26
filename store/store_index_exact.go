@@ -244,13 +244,13 @@ func storeIndexUpdateSlot(root *storeIndexPostingNode, exact *ExactIndex, chunkI
 	bit := uint64(1) << uint(slot)
 	if oldOK && nextOK {
 		oldMasks, _ := storeIndexPostingLookup(root, oldHash)
-		oldMasks = oldMasks.set(chunkID, oldMasks.get(chunkID)&^bit)
+		oldMasks = oldMasks.update(chunkID, 0, bit)
 		var oldLeaf *storeIndexPostingLeaf
 		if !oldMasks.empty() {
 			oldLeaf = &storeIndexPostingLeaf{hash: oldHash, masks: oldMasks}
 		}
 		nextMasks, _ := storeIndexPostingLookup(root, nextHash)
-		nextMasks = nextMasks.set(chunkID, nextMasks.get(chunkID)|bit)
+		nextMasks = nextMasks.update(chunkID, bit, 0)
 		nextLeaf := &storeIndexPostingLeaf{hash: nextHash, masks: nextMasks}
 		return storeIndexPostingUpdatePair(root, 0, oldHash, oldLeaf, nextHash, nextLeaf)
 	}

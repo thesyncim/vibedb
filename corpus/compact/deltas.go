@@ -103,6 +103,10 @@ func CompactDeltas(v View, opts DeltaOptions) (*DeltaResult, error) {
 			return nil, err
 		}
 		for localOrd := range seg.DocCount() {
+			if ids.fn == nil && v.Stack.IsDeltaDocShadowed(i, localOrd) {
+				dropped++
+				continue
+			}
 			doc, err := segmentDoc(seg, localOrd, fwd)
 			if err != nil {
 				return nil, err

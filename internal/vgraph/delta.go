@@ -677,10 +677,14 @@ func setPayloadSlot(m *map[uint32][][]byte, id uint32, idx, total int, cp []byte
 		*m = make(map[uint32][][]byte)
 	}
 	ps := (*m)[id]
-	if len(ps) < total {
-		padded := make([][]byte, total)
+	if cap(ps) < total {
+		newCap := max(total, len(ps)*2)
+		padded := make([][]byte, total, newCap)
 		copy(padded, ps)
 		ps = padded
+	} else if len(ps) < total {
+		clear(ps[len(ps):total])
+		ps = ps[:total]
 	}
 	ps[idx] = cp
 	(*m)[id] = ps

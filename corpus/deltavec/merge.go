@@ -264,9 +264,11 @@ func mergeIntoScratch(
 	// 2a. Process BaseHits that carry an ExternalID first, dropping shadowed or
 	// delta-superseded entries and recording their BaseOrdinal in the base-only
 	// keyspace so Pass 2b deduplicates any ID-less duplicate of the same BaseOrdinal.
+	sawNoExt := false
 	for _, bh := range baseHits {
 		hasExt := bh.HasExternalID || bh.ExternalID != 0
 		if !hasExt {
+			sawNoExt = true
 			continue
 		}
 		if hasStack && (ps.IsBaseShadowed(bh.BaseOrdinal) || ps.IsBaseExternalIDShadowed(bh.ExternalID)) {
@@ -317,52 +319,54 @@ func mergeIntoScratch(
 	}
 
 	// 2b. Process BaseHits with omitted ExternalID (ExternalID == 0 && !HasExternalID).
-	for _, bh := range baseHits {
-		if bh.HasExternalID || bh.ExternalID != 0 {
-			continue
-		}
-		if hasStack && ps.IsBaseShadowed(bh.BaseOrdinal) {
-			continue
-		}
-
-		cand := mergeEntry{
-			hit: MergedHit{
-				Ordinal:    bh.BaseOrdinal,
-				ExternalID: 0,
-				Score:      normalizeF32Zero(bh.Score),
-				FromDelta:  false,
-				DeltaIndex: -1,
-				LocalOrd:   0,
-			},
-		}
-
-		key := uint64(bh.BaseOrdinal)
-		slot := fmix64(key^(seed^baseOnlySalt)) & mask
-		for {
-			cur := &table[slot]
-			if cur.gen != gen {
-				cur.gen = gen
-				cur.isBaseOnly = true
-				cur.key = key
-				cur.entryIdx = len(buf)
-				buf = append(buf, cand)
-				break
+	if sawNoExt {
+		for _, bh := range baseHits {
+			if bh.HasExternalID || bh.ExternalID != 0 {
+				continue
 			}
-			if cur.isBaseOnly && cur.key == key {
-				if cur.entryIdx < 0 {
-					// Shadowed or superseded by a delta hit via Pass 2a.
+			if hasStack && ps.IsBaseShadowed(bh.BaseOrdinal) {
+				continue
+			}
+
+			cand := mergeEntry{
+				hit: MergedHit{
+					Ordinal:    bh.BaseOrdinal,
+					ExternalID: 0,
+					Score:      normalizeF32Zero(bh.Score),
+					FromDelta:  false,
+					DeltaIndex: -1,
+					LocalOrd:   0,
+				},
+			}
+
+			key := uint64(bh.BaseOrdinal)
+			slot := fmix64(key^(seed^baseOnlySalt)) & mask
+			for {
+				cur := &table[slot]
+				if cur.gen != gen {
+					cur.gen = gen
+					cur.isBaseOnly = true
+					cur.key = key
+					cur.entryIdx = len(buf)
+					buf = append(buf, cand)
 					break
 				}
-				prev := &buf[cur.entryIdx]
-				// Keep the better score while preserving any ExternalID known from Pass 2a.
-				mergedCand := cand
-				mergedCand.hit.ExternalID = prev.hit.ExternalID
-				if mergedHitBetter(mergedCand.hit, prev.hit, higherIsBetter) {
-					*prev = mergedCand
+				if cur.isBaseOnly && cur.key == key {
+					if cur.entryIdx < 0 {
+						// Shadowed or superseded by a delta hit via Pass 2a.
+						break
+					}
+					prev := &buf[cur.entryIdx]
+					// Keep the better score while preserving any ExternalID known from Pass 2a.
+					mergedCand := cand
+					mergedCand.hit.ExternalID = prev.hit.ExternalID
+					if mergedHitBetter(mergedCand.hit, prev.hit, higherIsBetter) {
+						*prev = mergedCand
+					}
+					break
 				}
-				break
+				slot = (slot + 1) & mask
 			}
-			slot = (slot + 1) & mask
 		}
 	}
 

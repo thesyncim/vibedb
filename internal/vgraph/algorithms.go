@@ -69,20 +69,26 @@ func (s *ShortestPathScratch) Prepare(nodeCount uint32) {
 }
 
 func (s *ShortestPathScratch) grow(n int) {
-	if len(s.fState) >= n && len(s.bState) >= n && len(s.fCost) >= n && len(s.bCost) >= n &&
+	if len(s.fState) >= n && len(s.bState) >= n &&
 		len(s.fHops) >= n && len(s.bHops) >= n && len(s.fQueue) >= n && len(s.bQueue) >= n {
 		return
 	}
 	s.fState = make([]uint32, n)
 	s.bState = make([]uint32, n)
-	s.fCost = make([]uint64, n)
-	s.bCost = make([]uint64, n)
 	s.fHops = make([]uint32, n)
 	s.bHops = make([]uint32, n)
 	s.fQueue = make([]uint32, n)
 	s.bQueue = make([]uint32, n)
 	// Fresh zeroed state arrays: every node is unlabeled for any epoch >= 1.
 	s.epoch = 0
+}
+
+func (s *ShortestPathScratch) growCosts(n int) {
+	if len(s.fCost) >= n && len(s.bCost) >= n {
+		return
+	}
+	s.fCost = make([]uint64, n)
+	s.bCost = make([]uint64, n)
 }
 
 func (s *ShortestPathScratch) nextEpoch(n uint32) uint32 {
@@ -647,6 +653,7 @@ func (p *pathSearch) dijkstra(src, dst uint32, path []uint32) ([]uint32, uint64,
 	s := p.s
 	e := p.e
 	n := p.n
+	s.growCosts(int(n))
 	settled := e + 1
 	marked := e + 2
 	fState, bState := s.fState, s.bState
@@ -1187,11 +1194,9 @@ func weaklyConnectedComponentsInto(
 	scratch.grow(int(n))
 	parent := scratch.a[:n]
 	size := scratch.b[:n]
-	minMember := scratch.c[:n]
 	for i := range n {
 		parent[i] = i
 		size[i] = 1
-		minMember[i] = i
 	}
 	find := func(x uint32) uint32 {
 		for parent[x] != x {
@@ -1229,9 +1234,6 @@ func weaklyConnectedComponentsInto(
 					}
 					parent[rv] = ru
 					size[ru] += size[rv]
-					if minMember[rv] < minMember[ru] {
-						minMember[ru] = minMember[rv]
-					}
 				}
 			}
 		} else if filter.HasType && !filter.HasMaxFromDay && filter.MinConfidence == 0 {
@@ -1262,9 +1264,6 @@ func weaklyConnectedComponentsInto(
 					}
 					parent[rv] = ru
 					size[ru] += size[rv]
-					if minMember[rv] < minMember[ru] {
-						minMember[ru] = minMember[rv]
-					}
 				}
 			}
 		} else {
@@ -1294,9 +1293,6 @@ func weaklyConnectedComponentsInto(
 					}
 					parent[rv] = ru
 					size[ru] += size[rv]
-					if minMember[rv] < minMember[ru] {
-						minMember[ru] = minMember[rv]
-					}
 				}
 			}
 		}
@@ -1323,21 +1319,25 @@ func weaklyConnectedComponentsInto(
 				}
 				parent[rv] = ru
 				size[ru] += size[rv]
-				if minMember[rv] < minMember[ru] {
-					minMember[ru] = minMember[rv]
-				}
 			}
 		}
 	}
 
-	// Scan nodes ascending: a component is first met at its smallest member,
-	// which reserves its slot range; later members fill it in ascending order.
+	// Scan nodes ascending: a component is first met at its smallest member.
+	// Mark its root with InvalidNodeID and reuse size[r] as the write cursor.
 	members = slices.Grow(members, int(n))[:m0+int(n)]
 	out := members[m0:]
 	var cursor uint32
 	for i := range n {
-		r := find(i)
-		if minMember[r] == i {
+		r := i
+		for parent[r] != r && parent[r] != InvalidNodeID {
+			r = parent[r]
+		}
+		if r != i {
+			parent[i] = r
+		}
+		if parent[r] == r {
+			parent[r] = InvalidNodeID
 			sz := size[r]
 			size[r] = cursor // size slot now holds the component's write cursor
 			cursor += sz

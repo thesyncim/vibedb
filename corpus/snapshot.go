@@ -125,7 +125,7 @@ func newSnapshot(
 		textSourceID = nextTextSourceID.Add(1)
 	}
 	spaceToken := nextFilterSpaceToken.Add(1)
-	if spaceToken == 0 || spaceToken == invalidSpaceToken {
+	for spaceToken == 0 || spaceToken == invalidSpaceToken {
 		spaceToken = nextFilterSpaceToken.Add(1)
 	}
 	return &Snapshot{

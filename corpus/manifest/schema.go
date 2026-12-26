@@ -313,6 +313,9 @@ func (m *GenerationManifest) validateBody() error {
 	if n := max(len(m.Deltas), len(m.Sidecars)); n > 0 {
 		seenNames.Reserve(n)
 	}
+	if len(m.Deltas) > 0 {
+		lastSeqBySource.Reserve(len(m.Deltas))
+	}
 	for i, d := range m.Deltas {
 		if err := d.Validate(); err != nil {
 			return fmt.Errorf("delta[%d]: %w", i, err)
@@ -1443,8 +1446,16 @@ func ValidateRelativePath(p string) error {
 		return fmt.Errorf("%w: path %q is not a clean local relative path", ErrUnsafePath, p)
 	}
 
-	parts := strings.Split(p, "/")
-	for i, seg := range parts {
+	rest := p
+	for i := 0; ; i++ {
+		var seg string
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			seg = rest[:slash]
+			rest = rest[slash+1:]
+		} else {
+			seg = rest
+			rest = ""
+		}
 		if seg == "" || seg == "." || seg == ".." {
 			return fmt.Errorf("%w: path %q contains invalid segment %q", ErrUnsafePath, p, seg)
 		}
@@ -1459,6 +1470,9 @@ func ValidateRelativePath(p string) error {
 		}
 		if i == 0 && isReservedControlName(seg) {
 			return fmt.Errorf("%w: path %q collides with reserved manifest control file", ErrUnsafePath, p)
+		}
+		if rest == "" {
+			break
 		}
 	}
 	return nil

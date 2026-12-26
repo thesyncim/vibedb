@@ -457,9 +457,7 @@ func (t *PAXTable) Snapshot() *PAXSnapshot {
 		var err error
 		hotClone, err = t.cloneHotLocked()
 		if err != nil {
-			// Should never occur for a valid live hot block.
-			hotClone = nil
-			hotRows = 0
+			panic("store: PAXTable.Snapshot failed to clone live hot block: " + err.Error())
 		}
 	}
 	snap := &PAXSnapshot{
@@ -1026,7 +1024,8 @@ func (s *PAXSnapshot) IsNull(col, row int) bool {
 		_, isNull, err := blk.ReadCellBool(col, local, q)
 		return err != nil || isNull
 	case paxblock.ColBytes:
-		_, isNull, err := blk.ReadCellBytesInto(col, local, nil, q)
+		var buf [64]byte
+		_, isNull, err := blk.ReadCellBytesInto(col, local, buf[:0], q)
 		return err != nil || isNull
 	default:
 		return true

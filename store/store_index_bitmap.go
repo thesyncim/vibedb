@@ -91,6 +91,44 @@ func (m storeIndexMasks) set(chunk uint32, mask uint64) storeIndexMasks {
 	return m
 }
 
+func (m storeIndexMasks) update(chunk uint32, setBits, clearBits uint64) storeIndexMasks {
+	if m.wide.root != nil {
+		m.wide = m.wide.update(chunk, setBits, clearBits)
+		if m.wide.words <= storeIndexInlineMasks {
+			var compact storeIndexMasks
+			m.wide.each(func(id uint32, word uint64) bool {
+				compact = compact.set(id, word)
+				return true
+			})
+			return compact
+		}
+		return m
+	}
+	for i := 0; i < int(m.n); i++ {
+		if m.chunks[i] != chunk {
+			continue
+		}
+		mask := (m.masks[i] &^ clearBits) | setBits
+		if mask == m.masks[i] {
+			return m
+		}
+		if mask == 0 {
+			copy(m.chunks[i:], m.chunks[i+1:int(m.n)])
+			copy(m.masks[i:], m.masks[i+1:int(m.n)])
+			m.n--
+			m.chunks[m.n] = 0
+			m.masks[m.n] = 0
+		} else {
+			m.masks[i] = mask
+		}
+		return m
+	}
+	if setBits == 0 {
+		return m
+	}
+	return m.set(chunk, setBits)
+}
+
 func (m storeIndexMasks) empty() bool {
 	return m.n == 0 && m.wide.words == 0
 }
@@ -364,6 +402,77 @@ func (v storeIndexMaskVector) set(id uint32, mask uint64) storeIndexMaskVector {
 		v.depth--
 	}
 	return v
+}
+
+func (v storeIndexMaskVector) update(id uint32, setBits, clearBits uint64) storeIndexMaskVector {
+	if v.root == nil {
+		if setBits == 0 {
+			return v
+		}
+		return v.set(id, setBits)
+	}
+	if uint64(id) >= storeIndexMaskCapacity(v.depth) {
+		if setBits == 0 {
+			return v
+		}
+		return v.set(id, setBits)
+	}
+	root, old, mask := storeIndexMaskBranchUpdate(v.root, v.depth, id, setBits, clearBits)
+	if old == mask {
+		return v
+	}
+	v.root = root
+	if old == 0 {
+		v.words++
+	} else if mask == 0 {
+		v.words--
+	}
+	if v.words == 0 {
+		return storeIndexMaskVector{}
+	}
+	for v.depth > storeIndexMaskMinDepth && storeIndexMaskOnlyFirstChild(v.root, v.depth) {
+		v.root = v.root.children[0]
+		v.depth--
+	}
+	return v
+}
+
+func storeIndexMaskBranchUpdate(node *storeIndexMaskBranch, level uint8, id uint32, setBits, clearBits uint64) (*storeIndexMaskBranch, uint64, uint64) {
+	if node == nil {
+		if setBits == 0 {
+			return nil, 0, 0
+		}
+		return storeIndexMaskBranchSet(nil, level, id, setBits), 0, setBits
+	}
+	if level == 1 {
+		i := (id >> 5) & 31
+		leaf := node.leaves[i]
+		var old uint64
+		if leaf != nil {
+			old = leaf.masks[id&31]
+		}
+		mask := (old &^ clearBits) | setBits
+		if mask == old {
+			return node, old, old
+		}
+		out := *node
+		out.leaves[i] = storeIndexMaskLeafSet(leaf, id, mask)
+		if mask == 0 && storeIndexMaskBranchEmpty(&out, level) {
+			return nil, old, 0
+		}
+		return &out, old, mask
+	}
+	i := (id >> (uint(level) * 5)) & 31
+	child, old, mask := storeIndexMaskBranchUpdate(node.children[i], level-1, id, setBits, clearBits)
+	if old == mask {
+		return node, old, old
+	}
+	out := *node
+	out.children[i] = child
+	if mask == 0 && storeIndexMaskBranchEmpty(&out, level) {
+		return nil, old, 0
+	}
+	return &out, old, mask
 }
 
 func storeIndexMaskOnlyFirstChild(node *storeIndexMaskBranch, level uint8) bool {
@@ -811,13 +920,11 @@ func storeIndexPostingSet(root *storeIndexPostingNode, hash uint64, chunk uint32
 
 func storeIndexPostingSetMask(root *storeIndexPostingNode, hash uint64, chunk uint32, change uint64, present bool) *storeIndexPostingNode {
 	masks, _ := storeIndexPostingLookup(root, hash)
-	word := masks.get(chunk)
 	if present {
-		word |= change
+		masks = masks.update(chunk, change, 0)
 	} else {
-		word &^= change
+		masks = masks.update(chunk, 0, change)
 	}
-	masks = masks.set(chunk, word)
 	if masks.empty() {
 		return storeIndexPostingDelete(root, 0, hash)
 	}

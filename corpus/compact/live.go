@@ -99,6 +99,9 @@ func (c *identityChecker) check(doc *Doc, where string) error {
 	if c.fn == nil {
 		return nil
 	}
+	if c.seen == nil {
+		c.seen = make(map[uint64][]byte)
+	}
 	id, err := c.fn(doc.Payload)
 	if err != nil {
 		return fmt.Errorf("compact: identity of external ID 0x%016x (%s): %w", doc.ExternalID, where, err)
@@ -129,7 +132,7 @@ func collectLive(v View, identity IdentityFunc) (*liveSet, error) {
 		return nil, err
 	}
 	ls := &liveSet{vectorDim: dim, quant: quant}
-	ids := identityChecker{fn: identity, seen: make(map[uint64][]byte)}
+	ids := identityChecker{fn: identity}
 
 	baseCount := v.Base.DocCount()
 	baseExt := make(map[uint64]uint32, baseCount)
@@ -181,6 +184,12 @@ func collectLive(v View, identity IdentityFunc) (*liveSet, error) {
 			return nil, err
 		}
 		for localOrd := range seg.DocCount() {
+			if ids.fn == nil && v.Stack.IsDeltaDocShadowed(i, localOrd) {
+				if meta, ok := seg.Doc(localOrd); ok {
+					ls.ordinalEnd = max(ls.ordinalEnd, uint64(meta.GlobalOrdinal)+1)
+					continue
+				}
+			}
 			doc, err := segmentDoc(seg, localOrd, fwd)
 			if err != nil {
 				return nil, err

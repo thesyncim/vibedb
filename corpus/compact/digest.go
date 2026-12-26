@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"hash"
+	"io"
 	"math"
 	"math/bits"
 )
@@ -61,15 +63,21 @@ type Digests struct {
 
 type digester struct {
 	live, lex, vec multisetHasher
+	h              hash.Hash
+	scratch        []byte
 }
 
 func (d *digester) add(doc *Doc) {
+	if d.h == nil {
+		d.h = sha256.New()
+	}
+	h := d.h
 	var ext [8]byte
 	binary.LittleEndian.PutUint64(ext[:], doc.ExternalID)
 	var u32 [4]byte
 
 	payloadSum := sha256.Sum256(doc.Payload)
-	h := sha256.New()
+	h.Reset()
 	h.Write([]byte("live\x00"))
 	h.Write(ext[:])
 	h.Write(payloadSum[:])
@@ -87,7 +95,7 @@ func (d *digester) add(doc *Doc) {
 	for _, tf := range doc.Terms {
 		binary.LittleEndian.PutUint32(u32[:], uint32(len(tf.Term)))
 		h.Write(u32[:])
-		h.Write([]byte(tf.Term))
+		_, _ = io.WriteString(h, tf.Term)
 		binary.LittleEndian.PutUint32(u32[:], tf.TF)
 		h.Write(u32[:])
 	}
@@ -109,10 +117,15 @@ func (d *digester) add(doc *Doc) {
 		h.Write(sq.Codes)
 	} else {
 		h.Write([]byte{'f'})
-		for _, c := range doc.Vector.Float32 {
-			binary.LittleEndian.PutUint32(u32[:], math.Float32bits(c))
-			h.Write(u32[:])
+		need := len(doc.Vector.Float32) * 4
+		if cap(d.scratch) < need {
+			d.scratch = make([]byte, need)
 		}
+		buf := d.scratch[:need]
+		for i, c := range doc.Vector.Float32 {
+			binary.LittleEndian.PutUint32(buf[i*4:i*4+4], math.Float32bits(c))
+		}
+		h.Write(buf)
 	}
 	h.Sum(sum[:0])
 	d.vec.add(sum)

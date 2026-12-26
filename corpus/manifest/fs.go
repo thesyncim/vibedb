@@ -13,7 +13,15 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 )
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
 
 func splitSafeSegments(relPath string) ([]string, error) {
 	if relPath == "" || strings.HasPrefix(relPath, "/") || strings.HasSuffix(relPath, "/") || strings.ContainsRune(relPath, '\\') {
@@ -45,7 +53,9 @@ func hashRegularInRoot(root *os.Root, dirFile *os.File, relPath string) (string,
 	defer func() { _ = f.Close() }()
 
 	h := sha256.New()
-	n, err := io.Copy(h, f)
+	bufp := copyBufPool.Get().(*[]byte)
+	n, err := io.CopyBuffer(h, f, *bufp)
+	copyBufPool.Put(bufp)
 	if err != nil {
 		return "", 0, fmt.Errorf("manifest: read %q: %w", relPath, err)
 	}
@@ -53,7 +63,9 @@ func hashRegularInRoot(root *os.Root, dirFile *os.File, relPath string) (string,
 		return "", 0, fmt.Errorf("%w: %q changed size during hash (read %d, stat %d)",
 			ErrSizeMismatch, relPath, n, info.Size())
 	}
-	return hex.EncodeToString(h.Sum(nil)), n, nil
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return hex.EncodeToString(sum[:]), n, nil
 }
 
 // verifyFileRefInRoot opens ref.path without following symlinks, verifies its
@@ -75,7 +87,9 @@ func verifyFileRefInRoot(root *os.Root, dirFile *os.File, ref fileRef, syncFile 
 	}
 
 	h := sha256.New()
-	n, err := io.Copy(h, f)
+	bufp := copyBufPool.Get().(*[]byte)
+	n, err := io.CopyBuffer(h, f, *bufp)
+	copyBufPool.Put(bufp)
 	if err != nil {
 		return nil, fmt.Errorf("%s (%q): read: %w", ref.role, ref.path, err)
 	}
@@ -83,10 +97,13 @@ func verifyFileRefInRoot(root *os.Root, dirFile *os.File, ref fileRef, syncFile 
 		return nil, fmt.Errorf("%s (%q): %w: read %d bytes, want %d",
 			ref.role, ref.path, ErrSizeMismatch, n, ref.sizeBytes)
 	}
-	actual := hex.EncodeToString(h.Sum(nil))
-	if subtle.ConstantTimeCompare([]byte(actual), []byte(ref.sha256)) != 1 {
+	var sum [sha256.Size]byte
+	var hexBuf [sha256.Size * 2]byte
+	h.Sum(sum[:0])
+	hex.Encode(hexBuf[:], sum[:])
+	if subtle.ConstantTimeCompare(hexBuf[:], []byte(ref.sha256)) != 1 {
 		return nil, fmt.Errorf("%s (%q): %w: got %s, want %s",
-			ref.role, ref.path, ErrChecksumMismatch, actual, ref.sha256)
+			ref.role, ref.path, ErrChecksumMismatch, string(hexBuf[:]), ref.sha256)
 	}
 	if syncFile {
 		if err := syncRegularArtifact(root, dirFile, f, ref.path, info); err != nil {

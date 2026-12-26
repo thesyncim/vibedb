@@ -97,8 +97,29 @@ func (c *ShapeCache) AppendFieldInt64(dst []int64, valid []bool, s *Segment, nam
 		return dst, valid
 	}
 	var th shapeTapeHint
+	var templateHint storeTemplateFieldHint
 	docCount := s.Len()
 	for i := 0; i < docCount; i++ {
+		if template, templateOK := s.TemplateAt(i); templateOK {
+			var n int64
+			var ok bool
+			if ord := templateHint.lookup(template, fs.key); ord >= 0 {
+				src, span := s.templateRowSpanRaw(i, template, ord)
+				c.wide = template.Index.Entries[ord]
+				c.wide.Start, c.wide.End = span&0xffff, span>>16
+				if c.wide.Info&infoIntNumberMask == infoIntNumberBits {
+					n, ok = tapeInt64(&src[0], c.wide.Start, c.wide.End)
+				} else {
+					n, ok = (vibejson.Node{Src: &src[0], Entry: &c.wide}).Int64()
+				}
+				if !ok {
+					n = 0
+				}
+			}
+			dst = append(dst, n)
+			valid = append(valid, ok)
+			continue
+		}
 		if r := s.ShapeTapeRefAt(i); r.Rec != nil {
 			// A shape-taped document's proven value entry takes the same
 			// kernel dispatch as a proven positional read below.
@@ -435,8 +456,23 @@ func (c *ShapeCache) AppendFieldBool(dst []bool, valid []bool, s *Segment, name 
 		return dst, valid
 	}
 	var th shapeTapeHint
+	var templateHint storeTemplateFieldHint
 	docCount := s.Len()
 	for i := 0; i < docCount; i++ {
+		if template, templateOK := s.TemplateAt(i); templateOK {
+			var b bool
+			var ok bool
+			if ord := templateHint.lookup(template, fs.key); ord >= 0 {
+				src, span := s.templateRowSpanRaw(i, template, ord)
+				if template.Index.Entries[ord].Info&document.InfoKindMask == infoBoolKindBits {
+					b = src[span&0xffff] == 't'
+					ok = true
+				}
+			}
+			dst = append(dst, b)
+			valid = append(valid, ok)
+			continue
+		}
 		if r := s.ShapeTapeRefAt(i); r.Rec != nil {
 			var b bool
 			var ok bool

@@ -255,7 +255,7 @@ func serveTraversal(s Expander, stream io.ReadWriter) error {
 			if err == ErrTraversalRange {
 				le.PutUint32(b[4:], staleRange)
 				clear(b[8:responseHeader])
-				if _, e := stream.Write(b[:responseHeader]); e != nil {
+				if _, e := writer.Write(b[:responseHeader]); e != nil {
 					return e
 				}
 			}

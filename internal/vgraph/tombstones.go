@@ -71,8 +71,16 @@ func (t *Tombstones) Set(ord uint64) bool {
 	}
 	c := ord >> tombChunkShift
 	if c >= uint64(len(t.chunks)) {
+		const maxInt = uint64(^uint(0) >> 1)
+		if c >= maxInt {
+			panic("vgraph: tombstone chunk index overflows int")
+		}
 		needed := int(c) + 1
-		grown := make([]*tombChunk, needed)
+		newCap := max(needed, len(t.chunks)*2)
+		if newCap < needed {
+			newCap = needed
+		}
+		grown := make([]*tombChunk, needed, newCap)
 		copy(grown, t.chunks)
 		t.chunks = grown
 	}

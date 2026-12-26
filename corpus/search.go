@@ -2,6 +2,7 @@ package corpus
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/thesyncim/vibedb/graph"
 	"github.com/thesyncim/vibedb/internal/colbert"
@@ -107,6 +108,12 @@ func (s *Snapshot) ParseNaturalTextQuery(text string) TextQuery {
 	}
 }
 
+var searchScratchPool = sync.Pool{
+	New: func() any {
+		return NewSearchScratch()
+	},
+}
+
 // Search executes a multi-signal hybrid query and returns an owned slice of up
 // to q.TopK ranked SearchResult hits.
 func (s *Snapshot) Search(q *Query) ([]SearchResult, error) {
@@ -115,13 +122,18 @@ func (s *Snapshot) Search(q *Query) ([]SearchResult, error) {
 	}
 	defer s.Release()
 
-	sc := NewSearchScratch()
+	sc := searchScratchPool.Get().(*SearchScratch)
 	hits, err := s.searchIntoPinned(q, sc)
+	var out []SearchResult
+	if err == nil {
+		out = make([]SearchResult, len(hits))
+		copy(out, hits)
+	}
+	sc.resetTransient()
+	searchScratchPool.Put(sc)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]SearchResult, len(hits))
-	copy(out, hits)
 	return out, nil
 }
 

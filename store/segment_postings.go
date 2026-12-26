@@ -382,9 +382,12 @@ func (s *Segment) AppendWhereExists(dst []int, path string) []int {
 		}
 	}
 	remMark := len(dst)
-	for _, ord := range p.remainder {
-		if _, ok := s.DocAt(int(ord)).Root().Get(path); ok {
-			dst = append(dst, int(ord))
+	if len(p.remainder) > 0 {
+		key := vibejson.CompileKey(path)
+		for _, ord := range p.remainder {
+			if _, ok := s.DocAt(int(ord)).Root().GetCompiled(key); ok {
+				dst = append(dst, int(ord))
+			}
 		}
 	}
 	if len(dst) > remMark {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"slices"
 	"time"
@@ -76,7 +77,10 @@ func (m *Manager) StageCandidate(in GenerationManifest) (*StagedCandidate, error
 	if err := cand.validateBody(); err != nil {
 		return nil, err
 	}
-	if wantGen := m.latestGen.Load() + 1; cand.Gen != wantGen {
+	if m.currentGen == math.MaxUint64 {
+		return nil, fmt.Errorf("%w: generation counter exhausted", ErrNonMonotonicGen)
+	}
+	if wantGen := m.currentGen + 1; cand.Gen != wantGen {
 		return nil, fmt.Errorf("%w: staged candidate gen %d, want %d", ErrNonMonotonicGen, cand.Gen, wantGen)
 	}
 	if err := m.checkRollbackTarget(cand); err != nil {
@@ -196,6 +200,10 @@ func (m *Manager) loadStaged(id string) (*StagedCandidate, error) {
 	if err != nil {
 		return nil, fmt.Errorf("manifest: read staged candidate %s: %w", id, err)
 	}
+	if int64(len(raw)) > m.maxManifestBytes {
+		return nil, fmt.Errorf("%w: staged candidate %s exceeds limit %d",
+			ErrCorruptManifest, id, m.maxManifestBytes)
+	}
 	parsed, err := ParseManifestJSON(raw)
 	if err != nil {
 		return nil, fmt.Errorf("staged candidate %s: %w", id, err)
@@ -303,6 +311,9 @@ func (m *Manager) DiscardStaged(id string) error {
 	defer m.pubMu.Unlock()
 	if m.closed.Load() {
 		return ErrClosed
+	}
+	if perr := m.checkPoisoned(); perr != nil {
+		return perr
 	}
 	if err := ValidateSHA256(id); err != nil {
 		return fmt.Errorf("%w: staged candidate id: %w", ErrInvalidConfig, err)

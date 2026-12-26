@@ -292,14 +292,20 @@ func computeDeltaReconciliation(
 					}
 				}
 			}
-			sv.ForEachTerm(func(term []byte, _ uint32) bool {
-				internReconcileTerm(&termTable, &termStats, term).flags |= reconcileTermDelta
+			sv.ForEachTerm(func(term []byte, df uint32) bool {
+				st := internReconcileTerm(&termTable, &termStats, term)
+				st.flags |= reconcileTermDelta
+				if nSegs == 1 && df > 0 {
+					st.deltaLiveDF = uint64(df)
+				}
 				return true
 			})
 			if baseDocTermsFn == nil && ex.sec5Count > 0 {
 				sv.ForEachShadowedTermDF(func(term []byte, df uint32) bool {
 					if df > 0 {
-						internReconcileTerm(&termTable, &termStats, term).flags |= reconcileTermSec5
+						st := internReconcileTerm(&termTable, &termStats, term)
+						st.flags |= reconcileTermSec5
+						st.shadowedBaseDF += uint64(df)
 					}
 					return true
 				})
@@ -307,20 +313,20 @@ func computeDeltaReconciliation(
 			extracts[di] = ex
 		}
 
-		// Query DeltaStack.TermDFDeltaBytes for exact live delta DF (subtracting
-		// shadowed earlier-delta docs) and Section 5 shadowed DF across all
-		// touched terms without string allocations.
-		termTable.Iterate(func(term []byte, idx uint32) bool {
-			st := &termStats[idx]
-			added, shadowed := stack.TermDFDeltaBytes(term)
-			if st.flags&reconcileTermDelta != 0 && added > 0 {
-				st.deltaLiveDF = uint64(added)
-			}
-			if baseDocTermsFn == nil && shadowed > 0 {
-				st.shadowedBaseDF = uint64(shadowed)
-			}
-			return true
-		})
+		// For multi-segment stacks, query TermDFDeltaBytes for exact live delta
+		// DF (subtracting shadowed earlier-delta docs). Single-segment stacks
+		// already captured exact deltaLiveDF and shadowedBaseDF above.
+		if nSegs > 1 {
+			termTable.Iterate(func(term []byte, idx uint32) bool {
+				st := &termStats[idx]
+				if st.flags&reconcileTermDelta != 0 {
+					if added, _ := stack.TermDFDeltaBytes(term); added > 0 {
+						st.deltaLiveDF = uint64(added)
+					}
+				}
+				return true
+			})
+		}
 
 		if stack.Closed() {
 			return ErrClosed
@@ -347,10 +353,6 @@ func computeDeltaReconciliation(
 
 	for di, ex := range extracts {
 		checkExplicit := baseDocTermsFn == nil && baseHasVocab && resolveExtID != nil && (len(ex.extTombIDs) > 0 || len(ex.docExtIDs) > 0)
-		if checkExplicit {
-			slices.Sort(ex.shadowBaseOrds)
-			ex.shadowBaseOrds = slices.Compact(ex.shadowBaseOrds)
-		}
 		if len(ex.shadowBaseOrds) > 0 {
 			sortedShadowOrds = append(sortedShadowOrds, ex.shadowBaseOrds...)
 			segShadowsBase[di] = true
@@ -1455,6 +1457,9 @@ func (o *StatsOverlay) toBuilder() (*Builder, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	if o.vocabSize > 0 && o.vocabSize <= uint64(math.MaxInt) {
+		b.Reserve(int(o.vocabSize))
 	}
 
 	// Collect all surviving base terms using pinned internal accessors inside
