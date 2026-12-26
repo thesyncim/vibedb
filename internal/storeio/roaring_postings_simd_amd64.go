@@ -216,3 +216,7 @@ func rpArrayAndCountU16(a []byte, nA int, b []byte, nB int) int {
 func rpArrayAndU16Into(dst []uint16, a []byte, nA int, b []byte, nB int) []uint16 {
 	return rpArrayAndU16IntoScalar(dst, a, nA, b, nB)
 }
+
+func rpBitmapAndAndNotInto(dstAnd, dstAndNot, a, b []byte) (int, int) {
+	return rpBitmapAndAndNotIntoScalar(dstAnd, dstAndNot, a, b)
+}

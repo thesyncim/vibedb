@@ -59,19 +59,20 @@ type DictBSIScratch struct {
 	prefixBuf []byte
 	idBuf     []int64
 	// Zero-CRC32C chunk-bitmap workspace (pointer-free noscan slabs).
-	grpBM   [][8192]byte
-	aggBM   [][8192]byte
-	lvlBM   [][8192]byte
-	rootBM  [8192]byte
-	maskBM  [8192]byte
-	aggEBMB [8192]byte
-	outBM   [8192]byte
-	grpPtrs [][]byte
-	aggPtrs [][]byte
-	inKeys  []uint64
-	dictMap bytemap.Table[int32]
-	unique  [][]byte
-	bsiBuf  []byte
+	grpBM    [][8192]byte
+	aggBM    [][8192]byte
+	lvlBM    [][8192]byte
+	lvlAndBM [][8192]byte
+	rootBM   [8192]byte
+	maskBM   [8192]byte
+	aggEBMB  [8192]byte
+	outBM    [8192]byte
+	grpPtrs  [][]byte
+	aggPtrs  [][]byte
+	inKeys   []uint64
+	dictMap  bytemap.Table[int32]
+	unique   [][]byte
+	bsiBuf   []byte
 }
 
 // DictBSIView is a zero-copy, pointer-free validated view over a VBD1 block.
@@ -589,6 +590,10 @@ func (sc *DictBSIScratch) ensureSliceBMs(bw int, isAgg bool) {
 		sc.lvlBM = make([][8192]byte, bw)
 	}
 	sc.lvlBM = sc.lvlBM[:bw]
+	if cap(sc.lvlAndBM) < bw {
+		sc.lvlAndBM = make([][8192]byte, bw)
+	}
+	sc.lvlAndBM = sc.lvlAndBM[:bw]
 }
 
 func (v *DictBSIView) inIDsChunkBMInto(dst []byte, ids []int64, mask *RoaringView, sc *DictBSIScratch) []byte {
@@ -612,37 +617,85 @@ func (v *DictBSIView) inIDsChunkBMInto(dst []byte, ids []int64, mask *RoaringVie
 	for ci := range nChunks {
 		key, eKind, eCard, eCount, eData := v.bsi.ebm.chunkMeta(ci)
 		var root []byte
+		var rootCnt int
 		if mask != nil {
 			mBM := resolveChunkBM(&sc.maskBM, mask, key, &rp.arrBuf)
 			if mBM == nil {
 				continue
 			}
 			eBM := fillChunkBM(&sc.rootBM, eKind, eCard, eCount, eData, &rp.arrBuf)
-			if rpBitmapAndInto(sc.rootBM[:], eBM, mBM) == 0 {
+			rootCnt = rpBitmapAndInto(sc.rootBM[:], eBM, mBM)
+			if rootCnt == 0 {
 				continue
 			}
 			root = sc.rootBM[:]
 		} else {
 			root = fillChunkBM(&sc.rootBM, eKind, eCard, eCount, eData, &rp.arrBuf)
+			rootCnt = int(eCard)
 		}
 
 		for b := range bw {
 			sc.grpPtrs[b] = resolveChunkBM(&sc.grpBM[b], &v.bsi.slices[b], key, &rp.arrBuf)
 		}
 		clear(sc.outBM[:])
+		outCnt := 0
 		hasAny := false
-		inChunkBMRecurse(keys, root, bw-1, sc.grpPtrs, sc.lvlBM, &sc.outBM, &hasAny)
-		if !hasAny {
+		inChunkBMRecurseCount(keys, root, rootCnt, bw-1, sc.grpPtrs, sc.lvlBM, &sc.outBM, &outCnt, &hasAny)
+		if !hasAny || outCnt == 0 {
 			continue
 		}
-		cnt := rpBitmapPopCount(sc.outBM[:])
-		if cnt > 0 {
-			rp.emitOptimalFromBitmap(key, sc.outBM[:], cnt)
-			chunks++
-			total += uint64(cnt)
-		}
+		rp.emitOptimalFromBitmap(key, sc.outBM[:], outCnt)
+		chunks++
+		total += uint64(outCnt)
 	}
 	return finalizeVRP1(dst, chunks, total, rp.dirBuf, rp.payloadBuf)
+}
+
+func inChunkBMRecurseCount(keys []uint64, cur []byte, curCnt int, b int, slicePtrs [][]byte, lvlBM [][8192]byte, out *[8192]byte, outCnt *int, hasAny *bool) {
+	if len(keys) == 0 || curCnt == 0 {
+		return
+	}
+	if b < 0 {
+		if !*hasAny {
+			copy(out[:], cur)
+			*outCnt = curCnt
+			*hasAny = true
+			return
+		}
+		*outCnt = rpBitmapOrInto(out[:], out[:], cur)
+		return
+	}
+	bit := uint64(1) << uint(b)
+	lo, hi := 0, len(keys)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if keys[mid]&bit == 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	mid := lo
+	sb := slicePtrs[b]
+	if sb == nil {
+		// All rows in this chunk have bit b == 0.
+		if mid > 0 {
+			inChunkBMRecurseCount(keys[:mid], cur, curCnt, b-1, slicePtrs, lvlBM, out, outCnt, hasAny)
+		}
+		return
+	}
+	// Left branch: bit b == 0.
+	if mid > 0 {
+		if cnt := rpBitmapAndNotInto(lvlBM[b][:], cur, sb); cnt > 0 {
+			inChunkBMRecurseCount(keys[:mid], lvlBM[b][:], cnt, b-1, slicePtrs, lvlBM, out, outCnt, hasAny)
+		}
+	}
+	// Right branch: bit b == 1.
+	if mid < len(keys) {
+		if cnt := rpBitmapAndInto(lvlBM[b][:], cur, sb); cnt > 0 {
+			inChunkBMRecurseCount(keys[mid:], lvlBM[b][:], cnt, b-1, slicePtrs, lvlBM, out, outCnt, hasAny)
+		}
+	}
 }
 
 func inChunkBMRecurse(keys []uint64, cur []byte, b int, slicePtrs [][]byte, lvlBM [][8192]byte, out *[8192]byte, hasAny *bool) {
@@ -667,19 +720,16 @@ func inChunkBMRecurse(keys []uint64, cur []byte, b int, slicePtrs [][]byte, lvlB
 	mid := lo
 	sb := slicePtrs[b]
 	if sb == nil {
-		// All rows in this chunk have bit b == 0.
 		if mid > 0 {
 			inChunkBMRecurse(keys[:mid], cur, b-1, slicePtrs, lvlBM, out, hasAny)
 		}
 		return
 	}
-	// Left branch: bit b == 0.
 	if mid > 0 {
 		if rpBitmapAndNotInto(lvlBM[b][:], cur, sb) > 0 {
 			inChunkBMRecurse(keys[:mid], lvlBM[b][:], b-1, slicePtrs, lvlBM, out, hasAny)
 		}
 	}
-	// Right branch: bit b == 1.
 	if mid < len(keys) {
 		if rpBitmapAndInto(lvlBM[b][:], cur, sb) > 0 {
 			inChunkBMRecurse(keys[mid:], lvlBM[b][:], b-1, slicePtrs, lvlBM, out, hasAny)
@@ -746,7 +796,7 @@ func (v *DictBSIView) GroupByStringCountSum(
 			}
 		}
 		minID := uint64(v.bsi.MinBound())
-		groupDictBMRecurse(v, root, rootCnt, minID, 0, bw-1, sc.grpPtrs, sc.lvlBM, agg != nil, aggEBM, aggMin, sc.aggPtrs, emit)
+		groupDictBMRecurse(v, root, rootCnt, minID, 0, bw-1, sc.grpPtrs, sc.lvlBM, sc.lvlAndBM, agg != nil, aggEBM, aggMin, sc.aggPtrs, emit)
 		return nil
 	}
 
@@ -764,6 +814,7 @@ func groupDictBMRecurse(
 	b int,
 	slicePtrs [][]byte,
 	lvlBM [][8192]byte,
+	lvlAndBM [][8192]byte,
 	hasAgg bool,
 	aggEBM []byte,
 	aggMin int64,
@@ -783,29 +834,19 @@ func groupDictBMRecurse(
 	}
 	sb := slicePtrs[b]
 	if sb == nil {
-		return groupDictBMRecurse(v, cur, curCnt, minID, prefix, b-1, slicePtrs, lvlBM, hasAgg, aggEBM, aggMin, aggPtrs, emit)
+		return groupDictBMRecurse(v, cur, curCnt, minID, prefix, b-1, slicePtrs, lvlBM, lvlAndBM, hasAgg, aggEBM, aggMin, aggPtrs, emit)
 	}
-	withB := rpBitmapAndCount(cur, sb)
-	zeros := curCnt - withB
+	// Single-pass fused split: reads cur and sb once instead of three times.
+	withB, zeros := rpBitmapAndAndNotInto(lvlAndBM[b][:], lvlBM[b][:], cur, sb)
 	// Left subtree: bit b == 0.
 	if zeros > 0 {
-		next := cur
-		if withB > 0 {
-			rpBitmapAndNotInto(lvlBM[b][:], cur, sb)
-			next = lvlBM[b][:]
-		}
-		if !groupDictBMRecurse(v, next, zeros, minID, prefix, b-1, slicePtrs, lvlBM, hasAgg, aggEBM, aggMin, aggPtrs, emit) {
+		if !groupDictBMRecurse(v, lvlBM[b][:], zeros, minID, prefix, b-1, slicePtrs, lvlBM, lvlAndBM, hasAgg, aggEBM, aggMin, aggPtrs, emit) {
 			return false
 		}
 	}
 	// Right subtree: bit b == 1.
 	if withB > 0 {
-		next := cur
-		if zeros > 0 {
-			rpBitmapAndInto(lvlBM[b][:], cur, sb)
-			next = lvlBM[b][:]
-		}
-		if !groupDictBMRecurse(v, next, withB, minID, prefix|(uint64(1)<<uint(b)), b-1, slicePtrs, lvlBM, hasAgg, aggEBM, aggMin, aggPtrs, emit) {
+		if !groupDictBMRecurse(v, lvlAndBM[b][:], withB, minID, prefix|(uint64(1)<<uint(b)), b-1, slicePtrs, lvlBM, lvlAndBM, hasAgg, aggEBM, aggMin, aggPtrs, emit) {
 			return false
 		}
 	}
