@@ -404,6 +404,43 @@ func OpenBSIInto(src []byte, dst *BSIView) error {
 	if err := OpenVRP1Into(src[pos:pos+ebmLen], &dst.ebm); err != nil {
 		return ErrBSI1Corrupt
 	}
+	if dst.ebm.Count() > uint64(rows) {
+		return ErrBSI1Corrupt
+	}
+	if nChunks := dst.ebm.Chunks(); nChunks > 0 {
+		key, kind, card, elemCount, data := dst.ebm.chunkMeta(nChunks - 1)
+		base := uint64(key) << 16
+		if base >= uint64(rows) {
+			return ErrBSI1Corrupt
+		}
+		if base+65535 >= uint64(rows) {
+			limit := uint64(rows) - base
+			var maxLow uint32
+			switch kind {
+			case RoaringArray:
+				maxLow = uint32(binary.LittleEndian.Uint16(data[(int(elemCount)-1)*2:]))
+			case RoaringRun:
+				j := (int(elemCount) - 1) * 4
+				maxLow = uint32(binary.LittleEndian.Uint16(data[j:])) + uint32(binary.LittleEndian.Uint16(data[j+2:]))
+			case RoaringBitmap:
+				for bi := vrpBmpBytes - 1; bi >= 0; bi-- {
+					if data[bi] != 0 {
+						maxLow = uint32(bi*8 + 7 - bits.LeadingZeros8(data[bi]))
+						break
+					}
+				}
+			case RoaringEliasFano:
+				var tmp [vrpMaxArr]uint16
+				vals := efDecodeInto(tmp[:0], data, int(card))
+				if len(vals) > 0 {
+					maxLow = uint32(vals[len(vals)-1])
+				}
+			}
+			if uint64(maxLow) >= limit {
+				return ErrBSI1Corrupt
+			}
+		}
+	}
 	pos += ebmLen
 	if cap(dst.slices) < int(bitWidth) {
 		dst.slices = make([]RoaringView, bitWidth)

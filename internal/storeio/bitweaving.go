@@ -234,12 +234,6 @@ func encodeBitWeaving(dst []byte, uvals []uint64, ivals []int64, isSigned bool, 
 
 	slicesDst := out[bwvHdrLen+nullBytes : bwvHdrLen+bodyLen]
 	if bitWidth > 0 && n > 0 {
-		if sc == nil {
-			sc = &BitWeavingScratch{}
-		}
-		if cap(sc.words) < int(bitWidth) {
-			sc.words = make([]uint64, int(bitWidth))
-		}
 		numGroups := (numWords + bwvGroupWords - 1) / bwvGroupWords
 		bw := int(bitWidth)
 		for g := range numGroups {
@@ -302,23 +296,27 @@ func OpenBitWeavingInto(src []byte, dst *BitWeavingView) error {
 	if flags&^(bwvFlagNulls|bwvFlagSigned) != 0 {
 		return ErrBitWeavingCorrupt
 	}
-	rows := int(binary.LittleEndian.Uint32(src[8:]))
-	bodyLen := int(binary.LittleEndian.Uint32(src[12:]))
+	rowsU := binary.LittleEndian.Uint32(src[8:])
+	bodyLenU := binary.LittleEndian.Uint32(src[12:])
 	base := binary.LittleEndian.Uint64(src[16:])
-	if rows < 0 || bodyLen < 0 || bwvHdrLen+bodyLen+bwvCRCLen != len(src) {
+	if uint64(bwvHdrLen)+uint64(bodyLenU)+uint64(bwvCRCLen) != uint64(len(src)) {
 		return ErrBitWeavingCorrupt
 	}
-	numWords := (rows + 63) >> 6
+	numWordsU := (uint64(rowsU) + 63) >> 6
 	hasNulls := flags&bwvFlagNulls != 0
 	isSigned := flags&bwvFlagSigned != 0
-	nullBytes := 0
+	var nullBytesU uint64
 	if hasNulls {
-		nullBytes = numWords * 8
+		nullBytesU = numWordsU * 8
 	}
-	sliceBytes := numWords * int(bitWidth) * 8
-	if bodyLen != nullBytes+sliceBytes {
+	sliceBytesU := numWordsU * uint64(bitWidth) * 8
+	if uint64(bodyLenU) != nullBytesU+sliceBytesU {
 		return ErrBitWeavingCorrupt
 	}
+	rows := int(rowsU)
+	bodyLen := int(bodyLenU)
+	numWords := int(numWordsU)
+	nullBytes := int(nullBytesU)
 	if bitWidth < 64 && base > math.MaxUint64-bwvMask(bitWidth) {
 		// Reject impossible overflowed base/width headers.
 		return ErrBitWeavingCorrupt

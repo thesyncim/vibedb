@@ -581,7 +581,13 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		if shape != 0 {
 			shapeOffset = int(binary.LittleEndian.Uint32(v.shapeDir[(shape-1)*4:]))
 		}
-		templateBytes := 8 + (entry.template.holes+1)*4 + len(entry.template.static)
+		if shapeOffset < 0 || shapeOffset+compactPrimaryShapeHeader > len(v.shapeData) {
+			return nil, false, corrupt("group shape header")
+		}
+		templateBytes := int(binary.LittleEndian.Uint32(v.shapeData[shapeOffset+8:]))
+		if templateBytes < 0 || compactPrimaryShapeHeader+templateBytes > len(v.shapeData)-shapeOffset {
+			return nil, false, corrupt("group template bounds")
+		}
 		streamRaw := entry.streamRaw
 		oldStreamOffset := 0
 		var oldStream compactStreamView

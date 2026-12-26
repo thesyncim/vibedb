@@ -164,7 +164,8 @@ func AdmittedCommonPrimaryUnifiedLeaf(
 		return CommonPrimaryUnifiedLeafView{}, false
 	}
 	payloadEnd := PageHeaderSize + int(pageHeader.PayloadLength)
-	if payloadEnd > len(src) ||
+	if int(pageHeader.PageSize) > len(src) ||
+		payloadEnd > len(src) ||
 		int(pageHeader.PayloadLength) < commonPrimaryLeafPayloadHeader {
 		return CommonPrimaryUnifiedLeafView{}, false
 	}

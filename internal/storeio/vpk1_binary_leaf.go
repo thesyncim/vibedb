@@ -1084,6 +1084,9 @@ func OpenVPK1WithDictInto(src []byte, expectedSchemaHash uint64, dict *VPKTableD
 		return ErrVPK1Corrupt
 	}
 	hFlags := src[5]
+	if hFlags&^vpk1FlagHasPK != 0 {
+		return ErrVPK1Corrupt
+	}
 	colCount := int(binary.LittleEndian.Uint16(src[6:8]))
 	rowsU := binary.LittleEndian.Uint32(src[8:12])
 	schemaHash := binary.LittleEndian.Uint64(src[12:20])
@@ -1136,6 +1139,9 @@ func OpenVPK1WithDictInto(src []byte, expectedSchemaHash uint64, dict *VPKTableD
 		off := int(binary.LittleEndian.Uint32(de[4:8]))
 		dLen := int(binary.LittleEndian.Uint32(de[8:12]))
 		nonNull := binary.LittleEndian.Uint32(de[12:16])
+		if flags&^(vpk1ColFlagAllValid|vpk1ColFlagHasZoneMap) != 0 {
+			return ErrVPK1Corrupt
+		}
 		if off < dirBytes || dLen < 0 || uint64(off)+uint64(dLen) > uint64(dataLimit) || int(nonNull) > rows {
 			return ErrVPK1Corrupt
 		}
@@ -1154,7 +1160,19 @@ func OpenVPK1WithDictInto(src []byte, expectedSchemaHash uint64, dict *VPKTableD
 			if cur+nullBmpBytes > end {
 				return ErrVPK1Corrupt
 			}
+			bmp := payload[cur : cur+nullBmpBytes]
+			if rows > 0 && rows&7 != 0 {
+				tailMask := byte((1 << uint(rows&7)) - 1)
+				if bmp[nullBmpBytes-1]&^tailMask != 0 {
+					return ErrVPK1Corrupt
+				}
+			}
+			if popcountBytesSIMD(bmp) != uint64(nonNull) {
+				return ErrVPK1Corrupt
+			}
 			cur += nullBmpBytes
+		} else if int(nonNull) != rows {
+			return ErrVPK1Corrupt
 		}
 		cm.bodyOff = uint32(cur)
 		switch kind {
@@ -1171,6 +1189,9 @@ func OpenVPK1WithDictInto(src []byte, expectedSchemaHash uint64, dict *VPKTableD
 					return ErrVPK1Corrupt
 				}
 				break
+			}
+			if cm.minInt > cm.maxInt {
+				return ErrVPK1Corrupt
 			}
 			if enc == vpk1IntBWV1 {
 				if flags&vpk1ColFlagAllValid == 0 {
@@ -1352,11 +1373,36 @@ func OpenVPK1WithDictInto(src []byte, expectedSchemaHash uint64, dict *VPKTableD
 				if uint64(cur)+uint64(bytesLen)+uint64(codeBytes) != uint64(end) {
 					return ErrVPK1Corrupt
 				}
+				codesOff := cur + bytesLen
+				if dictCount == 0 && nonNull > 0 {
+					return ErrVPK1Corrupt
+				}
+				if dictCount > 0 {
+					if enc == vpk1StrDict8 {
+						for r := range rows {
+							if flags&vpk1ColFlagAllValid == 0 && payload[off+(r>>3)]&(byte(1)<<uint(r&7)) == 0 {
+								continue
+							}
+							if int(payload[codesOff+r]) >= dictCount {
+								return ErrVPK1Corrupt
+							}
+						}
+					} else {
+						for r := range rows {
+							if flags&vpk1ColFlagAllValid == 0 && payload[off+(r>>3)]&(byte(1)<<uint(r&7)) == 0 {
+								continue
+							}
+							if int(binary.LittleEndian.Uint16(payload[codesOff+r*2:])) >= dictCount {
+								return ErrVPK1Corrupt
+							}
+						}
+					}
+				}
 				cm.dictCount = uint32(dictCount)
 				cm.dictOffStart = uint32(offStart)
 				cm.dictBytesOff = uint32(cur)
 				cm.dictBytesLen = prev
-				cm.codesOff = uint32(cur + bytesLen)
+				cm.codesOff = uint32(codesOff)
 			case vpk1StrRaw:
 				offBytes := (rows + 1) * 4
 				if cur+offBytes > end {
@@ -1390,8 +1436,23 @@ func OpenVPK1WithDictInto(src []byte, expectedSchemaHash uint64, dict *VPKTableD
 		dst.cols[i] = cm
 	}
 
-	if hasPK && dst.cols[0].kind != VPK1Int64 {
+	if hasPK && (dst.cols[0].kind != VPK1Int64 || dst.cols[0].flags&vpk1ColFlagAllValid == 0) {
 		return ErrVPK1Corrupt
+	}
+	if anchorCount > 0 {
+		var prevRow uint32
+		var prevKey int64
+		for a := range anchorCount {
+			ap := payload[dataLimit+a*vpk1AnchorBytes : dataLimit+(a+1)*vpk1AnchorBytes]
+			aKey := int64(binary.LittleEndian.Uint64(ap[0:8]))
+			aRow := binary.LittleEndian.Uint32(ap[8:12])
+			aRes := binary.LittleEndian.Uint32(ap[12:16])
+			if aRes != 0 || int(aRow) >= rows || (a > 0 && (aRow <= prevRow || aKey <= prevKey)) {
+				return ErrVPK1Corrupt
+			}
+			prevRow = aRow
+			prevKey = aKey
+		}
 	}
 	dst.raw = src
 	dst.payload = payload
@@ -1771,27 +1832,28 @@ func (v *VPK1View) LookupInt64PK(pk int64) (int, bool) {
 		span := uint64(cm.maxInt) - uint64(cm.minInt)
 		if span > 0 {
 			rel := uint64(pk) - uint64(cm.minInt)
-			// 128-bit multiply to avoid overflow on wide int64 key spans.
-			hiP, _ := bits.Mul64(rel, uint64(v.anchorCount-1))
 			// Safe approximate anchor index using floating slope.
 			aGuess := int(float64(rel) / float64(span) * float64(v.anchorCount-1))
-			_ = hiP
 			if aGuess < 0 {
 				aGuess = 0
 			} else if aGuess >= v.anchorCount {
 				aGuess = v.anchorCount - 1
 			}
 			aKey := int64(binary.LittleEndian.Uint64(v.payload[v.anchorOff+aGuess*vpk1AnchorBytes:]))
+			aRow := int(binary.LittleEndian.Uint32(v.payload[v.anchorOff+aGuess*vpk1AnchorBytes+8:]))
+			if aRow < 0 || aRow >= v.rows {
+				return 0, false
+			}
 			if aKey == pk {
-				return int(binary.LittleEndian.Uint32(v.payload[v.anchorOff+aGuess*vpk1AnchorBytes+8:])), true
+				return aRow, true
 			}
 			if aKey < pk {
-				lo = int(binary.LittleEndian.Uint32(v.payload[v.anchorOff+aGuess*vpk1AnchorBytes+8:])) + 1
+				lo = aRow + 1
 				if aGuess+1 < v.anchorCount {
 					hi = int(binary.LittleEndian.Uint32(v.payload[v.anchorOff+(aGuess+1)*vpk1AnchorBytes+8:])) - 1
 				}
 			} else {
-				hi = int(binary.LittleEndian.Uint32(v.payload[v.anchorOff+aGuess*vpk1AnchorBytes+8:])) - 1
+				hi = aRow - 1
 				if aGuess > 0 {
 					lo = int(binary.LittleEndian.Uint32(v.payload[v.anchorOff+(aGuess-1)*vpk1AnchorBytes+8:])) + 1
 				}
@@ -1918,19 +1980,25 @@ func (v *VPK1View) FilterSumInt64(filterCol int, lo, hi int64, sumCol int) (coun
 		return int64(v.rows), sc.sumInt
 	}
 	if fAll && sAll && fc.enc == vpk1IntU8 && sc.enc == vpk1IntU16 {
-		loRel := lo - fc.baseInt
-		hiRel := hi - fc.baseInt
-		if loRel < 0 {
-			loRel = 0
-		}
-		if loRel > 255 || hiRel < 0 {
+		if hi < fc.baseInt {
 			return 0, 0
 		}
-		if hiRel > 255 {
-			hiRel = 255
+		var loU uint8
+		if lo > fc.baseInt {
+			loDiff := uint64(lo) - uint64(fc.baseInt)
+			if loDiff > 255 {
+				return 0, 0
+			}
+			loU = uint8(loDiff)
 		}
-		loU := uint8(loRel)
-		spanU := uint8(hiRel - loRel)
+		hiU := uint8(255)
+		if hiDiff := uint64(hi) - uint64(fc.baseInt); hiDiff < 255 {
+			hiU = uint8(hiDiff)
+		}
+		if loU > hiU {
+			return 0, 0
+		}
+		spanU := hiU - loU
 		fp := v.payload[fc.bodyOff : int(fc.bodyOff)+v.rows]
 		sp := v.payload[sc.bodyOff : int(sc.bodyOff)+v.rows*2]
 		_ = fp[v.rows-1]

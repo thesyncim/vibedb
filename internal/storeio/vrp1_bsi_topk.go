@@ -214,7 +214,7 @@ func appendNullRowsInto(dst []BSITopKEntry, v *BSIView, mask *RoaringView, need 
 	}
 
 	// No mask: scan 0..totalRows-1 chunk-by-chunk, subtracting v.ebm.
-	nChunks := int((totalRows + 65535) >> 16)
+	nChunks := int((uint64(totalRows) + 65535) >> 16)
 	for ci := range nChunks {
 		if need <= 0 {
 			break
@@ -656,15 +656,11 @@ func (v *DictBSIView) CountDistinct(mask *RoaringView, sc *BSITopKScratch) uint6
 		sc = &BSITopKScratch{}
 	}
 	card := int(v.card)
-	if mask == nil {
-		// Every entry in VBD1 dictionary is present in at least one row.
-		return uint64(card)
-	}
-	if mask.Count() == 0 {
+	if mask != nil && mask.Count() == 0 {
 		return 0
 	}
 	if card == 1 {
-		if CountAnd(v.bsi.EBM(), mask) > 0 {
+		if mask == nil || CountAnd(v.bsi.EBM(), mask) > 0 {
 			return 1
 		}
 		return 0
@@ -688,19 +684,27 @@ func (v *DictBSIView) CountDistinct(mask *RoaringView, sc *BSITopKScratch) uint6
 			break
 		}
 		key, eKind, eCard, eCount, eData := v.bsi.ebm.chunkMeta(ci)
-		mBM := resolveChunkBM(&sc.maskBM, mask, key, &sc.arrScratch)
-		if mBM == nil {
-			continue
-		}
-		eBM := fillChunkBM(&sc.ebmBM, eKind, eCard, eCount, eData, &sc.arrScratch)
-		rootCnt := rpBitmapAndInto(sc.tmpBM[:], eBM, mBM)
-		if rootCnt == 0 {
-			continue
+		var root []byte
+		var rootCnt int
+		if mask != nil {
+			mBM := resolveChunkBM(&sc.maskBM, mask, key, &sc.arrScratch)
+			if mBM == nil {
+				continue
+			}
+			eBM := fillChunkBM(&sc.ebmBM, eKind, eCard, eCount, eData, &sc.arrScratch)
+			rootCnt = rpBitmapAndInto(sc.tmpBM[:], eBM, mBM)
+			if rootCnt == 0 {
+				continue
+			}
+			root = sc.tmpBM[:]
+		} else {
+			root = fillChunkBM(&sc.ebmBM, eKind, eCard, eCount, eData, &sc.arrScratch)
+			rootCnt = int(eCard)
 		}
 		for b := range bw {
 			sc.grpPtrs[b] = resolveChunkBM(&sc.grpBM[b], &v.bsi.slices[b], key, &sc.arrScratch)
 		}
-		countDistinctRecurse(sc.tmpBM[:], rootCnt, minID, 0, bw-1, sc.grpPtrs, sc.lvlBM, seen, card, &distinct)
+		countDistinctRecurse(root, rootCnt, minID, 0, bw-1, sc.grpPtrs, sc.lvlBM, seen, card, &distinct)
 	}
 	return distinct
 }
@@ -721,8 +725,11 @@ func countDistinctRecurse(
 		return
 	}
 	if b < 0 {
-		id := int(minID + prefix)
-		w := id >> 6
+		id := minID + prefix
+		if id >= uint64(card) {
+			return
+		}
+		w := int(id >> 6)
 		bit := uint64(1) << uint(id&63)
 		if (seen[w] & bit) == 0 {
 			seen[w] |= bit
@@ -1067,12 +1074,20 @@ func evalBSIInChunkBM(curBM *[8192]byte, v *BSIView, key uint16, ids []int64, sc
 		return 0
 	}
 	bw := v.BitWidth()
-	minU := uint64(v.MinBound())
+	minBound := v.MinBound()
+	maxBound := v.MaxBound()
+	minU := uint64(minBound)
 	keys := sc.dictKeys[:0]
 	for _, id := range ids {
+		if id < minBound || id > maxBound {
+			continue
+		}
 		keys = append(keys, uint64(id)-minU)
 	}
 	sc.dictKeys = keys
+	if len(keys) == 0 {
+		return 0
+	}
 	sc.ensureGrpSlices(bw)
 	for b := range bw {
 		sc.grpPtrs[b] = resolveChunkBM(&sc.grpBM[b], &v.slices[b], key, &sc.arrScratch)
@@ -1102,11 +1117,21 @@ func CompoundCountSum(
 	if sc == nil {
 		sc = &BSITopKScratch{}
 	}
+	for i := range dictPreds {
+		if dictPreds[i].View == nil {
+			return 0, 0, false, true
+		}
+	}
+	for i := range intPreds {
+		if intPreds[i].View == nil {
+			return 0, 0, false, true
+		}
+	}
 	// Pick driver EBM from the first predicate (or agg).
 	var driver *RoaringView
-	if len(dictPreds) > 0 && dictPreds[0].View != nil {
+	if len(dictPreds) > 0 {
 		driver = dictPreds[0].View.bsi.EBM()
-	} else if len(intPreds) > 0 && intPreds[0].View != nil {
+	} else if len(intPreds) > 0 {
 		driver = intPreds[0].View.EBM()
 	} else if agg != nil {
 		driver = agg.EBM()
@@ -1160,21 +1185,13 @@ func CompoundCountSum(
 				for b := range aggBW {
 					sc.slicePtrs[b] = resolveChunkBM(&sc.sliceBM[b], &agg.slices[b], key, &sc.arrScratch)
 				}
-				cs, cnn, cok := sumChunkBM128(sc.candBM[:], aggEBM, aggMin, sc.slicePtrs)
+				cHi, cLo, cnn, cok := sumChunkBM128Raw(sc.candBM[:], aggEBM, aggMin, sc.slicePtrs)
 				if !cok {
 					sumOK = false
 				} else if cnn {
 					sumNonNull = true
 					// Exact 128-bit accumulation across chunks to avoid false intermediate overflow.
-					var cHi int64
-					if cs < 0 {
-						cHi = -1
-					}
-					var carry uint64
-					newLo := accLo + uint64(cs)
-					if newLo < accLo {
-						carry = 1
-					}
+					newLo, carry := bits.Add64(accLo, cLo, 0)
 					accLo = newLo
 					accHi += cHi + int64(carry)
 				}

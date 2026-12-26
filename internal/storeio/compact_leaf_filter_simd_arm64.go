@@ -4,6 +4,7 @@ package storeio
 
 import (
 	"encoding/binary"
+	"math"
 	"math/bits"
 	"simd/archsimd"
 )
@@ -111,7 +112,7 @@ func sumMinMaxPacked8SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
 // little-endian 16-bit packed FOR deltas using 4-way unrolled NEON widened
 // lane accumulation into uint64 lanes (never overflows for count < 2^32).
 func sumMinMaxPacked16SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
-	if count < 8 || len(data) < count*2 {
+	if count < 8 || count > math.MaxInt/2 || len(data) < count*2 {
 		return sumMinMaxPacked16Scalar(data, count)
 	}
 	data = data[:count*2]
@@ -192,25 +193,29 @@ func sumMinMaxPacked16SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
 // little-endian 32-bit packed FOR deltas using NEON widened uint64 lanes
 // (overflow-free for any count < 2^32).
 func sumMinMaxPacked32SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
-	if count < 4 || len(data) < count*4 {
+	if count < 4 || count > math.MaxInt/4 || len(data) < count*4 {
 		return sumMinMaxPacked32Scalar(data, count)
 	}
 	data = data[:count*4]
 	mnV0 := archsimd.BroadcastUint32x4(0xffffffff)
 	mnV1 := mnV0
 	var mxV0, mxV1 archsimd.Uint32x4
-	var acc0, acc1 archsimd.Uint64x2
+	var acc0, acc1, acc2, acc3 archsimd.Uint64x2
 	i := 0
-	for ; i+8 <= count; i += 8 {
+	for ; i+16 <= count; i += 16 {
 		off := i * 4
 		v0 := archsimd.LoadUint8x16Array((*[16]uint8)(data[off : off+16])).ReshapeToUint32s()
 		v1 := archsimd.LoadUint8x16Array((*[16]uint8)(data[off+16 : off+32])).ReshapeToUint32s()
-		mnV0 = mnV0.Min(v0)
-		mnV1 = mnV1.Min(v1)
-		mxV0 = mxV0.Max(v0)
-		mxV1 = mxV1.Max(v1)
-		acc0 = acc0.Add(v0.ExtendLo2ToUint64()).Add(v1.ExtendLo2ToUint64())
-		acc1 = acc1.Add(v0.HiToLo().ExtendLo2ToUint64()).Add(v1.HiToLo().ExtendLo2ToUint64())
+		v2 := archsimd.LoadUint8x16Array((*[16]uint8)(data[off+32 : off+48])).ReshapeToUint32s()
+		v3 := archsimd.LoadUint8x16Array((*[16]uint8)(data[off+48 : off+64])).ReshapeToUint32s()
+		mnV0 = mnV0.Min(v0).Min(v2)
+		mnV1 = mnV1.Min(v1).Min(v3)
+		mxV0 = mxV0.Max(v0).Max(v2)
+		mxV1 = mxV1.Max(v1).Max(v3)
+		acc0 = acc0.Add(v0.ExtendLo2ToUint64()).Add(v2.ExtendLo2ToUint64())
+		acc1 = acc1.Add(v0.HiToLo().ExtendLo2ToUint64()).Add(v2.HiToLo().ExtendLo2ToUint64())
+		acc2 = acc2.Add(v1.ExtendLo2ToUint64()).Add(v3.ExtendLo2ToUint64())
+		acc3 = acc3.Add(v1.HiToLo().ExtendLo2ToUint64()).Add(v3.HiToLo().ExtendLo2ToUint64())
 	}
 	for ; i+4 <= count; i += 4 {
 		off := i * 4
@@ -220,6 +225,8 @@ func sumMinMaxPacked32SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
 		acc0 = acc0.Add(v.ExtendLo2ToUint64())
 		acc1 = acc1.Add(v.HiToLo().ExtendLo2ToUint64())
 	}
+	acc0 = acc0.Add(acc2)
+	acc1 = acc1.Add(acc3)
 	sum = acc0.GetElem(0) + acc0.GetElem(1) + acc1.GetElem(0) + acc1.GetElem(1)
 	mn = uint64(mnV0.Min(mnV1).ReduceMin())
 	mx = uint64(mxV0.Max(mxV1).ReduceMax())

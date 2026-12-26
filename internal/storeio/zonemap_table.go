@@ -6,6 +6,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
+	"math/bits"
 )
 
 const (
@@ -1419,14 +1420,10 @@ func vzmFilterIsNullScalar(nulls []byte, leaves int, out []uint32) []uint32 {
 	i := 0
 	for i+32 <= leaves {
 		w := binary.LittleEndian.Uint64(nulls[i>>2:])
-		if w == 0 {
-			i += 32
-			continue
-		}
-		for k := range 32 {
-			if (w>>(uint(k)*2))&0x03 != 0 {
-				out = append(out, uint32(i+k))
-			}
+		for w != 0 {
+			k := bits.TrailingZeros64(w) >> 1
+			out = append(out, uint32(i+k))
+			w &^= uint64(3) << (uint(k) * 2)
 		}
 		i += 32
 	}
@@ -1442,22 +1439,23 @@ func vzmFilterNotNullScalar(nulls []byte, leaves int, out []uint32) []uint32 {
 	const allNullWord = uint64(0xaaaaaaaaaaaaaaaa)
 	i := 0
 	for i+32 <= leaves {
-		w := binary.LittleEndian.Uint64(nulls[i>>2:])
-		if w&allNullWord == allNullWord {
+		w := binary.LittleEndian.Uint64(nulls[i>>2:]) & allNullWord
+		if w == allNullWord {
 			i += 32
 			continue
 		}
-		if w&allNullWord == 0 {
+		if w == 0 {
 			for k := range 32 {
 				out = append(out, uint32(i+k))
 			}
 			i += 32
 			continue
 		}
-		for k := range 32 {
-			if (w>>(uint(k)*2))&uint64(vzmNullAll) == 0 {
-				out = append(out, uint32(i+k))
-			}
+		m := ^w & allNullWord
+		for m != 0 {
+			k := bits.TrailingZeros64(m) >> 1
+			out = append(out, uint32(i+k))
+			m &= m - 1
 		}
 		i += 32
 	}

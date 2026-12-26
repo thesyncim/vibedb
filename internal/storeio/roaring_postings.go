@@ -765,6 +765,9 @@ func OpenVRP1Into(src []byte, dst *RoaringView) error {
 	}
 	dir := src[vrpHdrLen : vrpHdrLen+dirBytes]
 	payload := src[vrpHdrLen+dirBytes : payloadEnd]
+	if uint64(len(payload)) > uint64(^uint32(0)) {
+		return ErrVRP1Corrupt
+	}
 
 	var sumCard uint64
 	var curOff uint32

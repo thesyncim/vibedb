@@ -4,29 +4,43 @@ package storeio
 
 import (
 	"encoding/binary"
+	"math"
 	"math/bits"
 	"simd/archsimd"
 )
 
 func sumMinMaxPacked8SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
-	if count < 16 || len(data) < 16 {
+	if count < 16 || len(data) < count {
 		return sumMinMaxPacked8Scalar(data, count)
 	}
 	mnV := archsimd.BroadcastUint8x16(0xff)
 	mxV := archsimd.Uint8x16{}
+	const laneMask = uint64(0x00ff00ff00ff00ff)
+	var accLo, accHi uint64
+	iters := 0
+	flush := func() {
+		sum += (accLo & 0xffff) + ((accLo >> 16) & 0xffff) + ((accLo >> 32) & 0xffff) + (accLo >> 48) +
+			(accHi & 0xffff) + ((accHi >> 16) & 0xffff) + ((accHi >> 32) & 0xffff) + (accHi >> 48)
+		accLo, accHi = 0, 0
+		iters = 0
+	}
 	i := 0
 	for ; i+16 <= count; i += 16 {
 		v := archsimd.LoadUint8x16Array((*[16]uint8)(data[i : i+16]))
 		mnV = mnV.Min(v)
 		mxV = mxV.Max(v)
-		// Exact unsigned byte sum using two uint64 loads + horizontal scalar sum
-		// (AVX2 archsimd lane min/max are vectorized; keep exact zero-overflow sum).
+		// SWAR 16-bit lane accumulation: 255*64 = 16320 <= 65535 per flush.
 		lo := binary.LittleEndian.Uint64(data[i : i+8])
 		hi := binary.LittleEndian.Uint64(data[i+8 : i+16])
-		sum += uint64(lo&0xff) + uint64((lo>>8)&0xff) + uint64((lo>>16)&0xff) + uint64((lo>>24)&0xff) +
-			uint64((lo>>32)&0xff) + uint64((lo>>40)&0xff) + uint64((lo>>48)&0xff) + uint64(lo>>56) +
-			uint64(hi&0xff) + uint64((hi>>8)&0xff) + uint64((hi>>16)&0xff) + uint64((hi>>24)&0xff) +
-			uint64((hi>>32)&0xff) + uint64((hi>>40)&0xff) + uint64((hi>>48)&0xff) + uint64(hi>>56)
+		accLo += (lo & laneMask) + (hi & laneMask)
+		accHi += ((lo >> 8) & laneMask) + ((hi >> 8) & laneMask)
+		iters++
+		if iters == 64 {
+			flush()
+		}
+	}
+	if iters > 0 {
+		flush()
 	}
 	mn = uint64(mnV.GetElem(0))
 	mx = uint64(mxV.GetElem(0))
@@ -52,7 +66,7 @@ func sumMinMaxPacked8SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
 }
 
 func sumMinMaxPacked16SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
-	if count < 8 || len(data) < 16 {
+	if count < 8 || count > math.MaxInt/2 || len(data) < count*2 {
 		return sumMinMaxPacked16Scalar(data, count)
 	}
 	mnV := archsimd.BroadcastUint16x8(0xffff)
@@ -96,7 +110,7 @@ func sumMinMaxPacked16SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
 }
 
 func sumMinMaxPacked32SIMD(data []byte, count int) (sum uint64, mn, mx uint64) {
-	if count < 4 || len(data) < 16 {
+	if count < 4 || count > math.MaxInt/4 || len(data) < count*4 {
 		return sumMinMaxPacked32Scalar(data, count)
 	}
 	mnV := archsimd.BroadcastUint32x4(0xffffffff)

@@ -372,14 +372,13 @@ func (k *CompactStripeColumnKernel) DecodeDictIDsRange(dst []uint32, start, end 
 		limit := k.dictCount
 		for i := range n {
 			id, ok := decodeCrossFDValueIDAt(&k.stream, &k.refs.streams, k.refs.count, start+i)
-			if !ok {
+			if !ok || id < 0 || uint64(id) >= uint64(limit) {
 				return 0, false
 			}
-			uid := uint32(id)
-			out[i] = uid
-			bad |= limit - 1 - uid
+			out[i] = uint32(id)
 		}
-		return n, bad>>31 == 0
+		_ = bad
+		return n, true
 	default:
 		return 0, false
 	}
@@ -538,11 +537,13 @@ func (k *CompactStripeColumnKernel) DecodeDictIDsMask(dst []uint32, mask [4]uint
 				}
 			}
 			dst[written] = id
-			bad |= limit - 1 - id
+			if id >= limit {
+				bad = 1
+			}
 			written++
 		}
 	}
-	return written, k.exactDict || bad>>31 == 0
+	return written, k.exactDict || bad == 0
 }
 
 func decodePackedInt64Range(out []int64, data []byte, start, width int, mask uint64, base int64) bool {
@@ -715,13 +716,17 @@ func decodePackedDictIDsRange(out []uint32, data []byte, start, width int, mask 
 			out[i+1] = v1
 			out[i+2] = v2
 			out[i+3] = v3
-			bad |= (limit - 1 - v0) | (limit - 1 - v1) | (limit - 1 - v2) | (limit - 1 - v3)
+			if v0 >= limit || v1 >= limit || v2 >= limit || v3 >= limit {
+				bad = 1
+			}
 		}
 		for ; start+i < safe; i++ {
 			v := uint32((binary.LittleEndian.Uint16(data[bp>>3:]) >> uint(bp&7)) & m)
 			bp += width
 			out[i] = v
-			bad |= limit - 1 - v
+			if v >= limit {
+				bad = 1
+			}
 		}
 	} else {
 		safe := compactSafeUnpackRows(len(data), width, 8, end)
@@ -739,13 +744,17 @@ func decodePackedDictIDsRange(out []uint32, data []byte, start, width int, mask 
 			out[i+1] = v1
 			out[i+2] = v2
 			out[i+3] = v3
-			bad |= (limit - 1 - v0) | (limit - 1 - v1) | (limit - 1 - v2) | (limit - 1 - v3)
+			if v0 >= limit || v1 >= limit || v2 >= limit || v3 >= limit {
+				bad = 1
+			}
 		}
 		for ; start+i < safe; i++ {
 			v := uint32((binary.LittleEndian.Uint64(data[bp>>3:]) >> uint(bp&7)) & mask)
 			bp += width
 			out[i] = v
-			bad |= limit - 1 - v
+			if v >= limit {
+				bad = 1
+			}
 		}
 	}
 	for ; i < n; i++ {
@@ -755,7 +764,9 @@ func decodePackedDictIDsRange(out []uint32, data []byte, start, width int, mask 
 		}
 		uid := uint32(v)
 		out[i] = uid
-		bad |= limit - 1 - uid
+		if uid >= limit {
+			bad = 1
+		}
 	}
-	return exact || bad>>31 == 0
+	return exact || bad == 0
 }

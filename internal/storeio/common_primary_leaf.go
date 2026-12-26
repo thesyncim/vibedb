@@ -606,7 +606,9 @@ func EncodeCommonPrimaryLeaf(
 		extent > 64<<10 || !validPhysicalPageSize(header.PageSize) ||
 		len(dst) < extent || header.StoreID == ([16]byte{}) ||
 		header.Generation == 0 || header.Generation >= uint64(1)<<48 ||
-		seed == ([16]byte{}) || len(records) > class.slots() || !logicalOK ||
+		seed == ([16]byte{}) || len(records) > class.slots() ||
+		(extent == CommonPrimaryLeafNarrowBytes && class != CommonPrimaryLeafNarrow && len(records) > unifiedNarrowExtentMaxRows) ||
+		!logicalOK ||
 		!commonPrimaryLeafValidateBounds(bounds) {
 		return nil, fmt.Errorf("%w: primary leaf identity/class/bounds", ErrInvalidWrite)
 	}
