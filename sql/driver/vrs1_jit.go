@@ -241,7 +241,7 @@ func (vc *stmtVRS1Cache) ensureCachedWorkCol(idx *durable.TableVRS1Index, col in
 	}
 	for i, c := range vc.jitWorkMap {
 		if c == col {
-			return vc.jitWorkCols[i], vc.jitNullWords[i], vc.jitSafeSum[i], nil
+			return &vc.jitWorkCols[i], vc.jitNullWords[i], vc.jitSafeSum[i], nil
 		}
 	}
 	cb, err := vc.jitFactCache.getCol(col, kind)
@@ -256,11 +256,12 @@ func (vc *stmtVRS1Cache) ensureCachedWorkCol(idx *durable.TableVRS1Index, col in
 	if (kind == durable.TypedColInt64 || kind == durable.TypedColTimestamp) && len(cb.ints) == idx.RowCount {
 		safeSum = vrs1Int64SliceSafeSum(cb.ints)
 	}
+	slot := len(vc.jitWorkCols)
 	vc.jitWorkMap = append(vc.jitWorkMap, col)
-	vc.jitWorkCols = append(vc.jitWorkCols, cb)
+	vc.jitWorkCols = append(vc.jitWorkCols, *cb)
 	vc.jitNullWords = append(vc.jitNullWords, nullWords)
 	vc.jitSafeSum = append(vc.jitSafeSum, safeSum)
-	return cb, nullWords, safeSum, nil
+	return &vc.jitWorkCols[slot], nullWords, safeSum, nil
 }
 
 // vrs1Int64SliceSafeSum reports whether the sum of any subset of vals is
@@ -1528,7 +1529,13 @@ func (r *vrs1Rows) prepareTaggedRowOutput(
 			for pos, tag := range tags {
 				if isColNull(src, tag) {
 					if len(dst.nulls) == 0 {
-						dst.nulls = append(dst.nulls, make([]byte, (nRows+7)/8)...)
+						need := (nRows + 7) >> 3
+						if cap(dst.nulls) < need {
+							dst.nulls = make([]byte, need)
+						} else {
+							dst.nulls = dst.nulls[:need]
+							clear(dst.nulls)
+						}
 					}
 					dst.nulls[pos>>3] |= 1 << (uint(pos) & 7)
 				}

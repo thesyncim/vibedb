@@ -737,7 +737,8 @@ func (e *vrs1WireFrameEntry) encodeRow(dst []byte, row int) ([]byte, bool) {
 var (
 	vrs1WireFrameMu      sync.RWMutex
 	vrs1WireFrameBuildMu sync.Mutex
-	vrs1WireFrameCache   []*vrs1WireFrameEntry
+	vrs1WireFrameCache   [wireFrameMaxEntries]*vrs1WireFrameEntry
+	vrs1WireFrameLen     int
 )
 
 func newVRS1WireFrameFailed(
@@ -774,7 +775,7 @@ func (vc *stmtVRS1Cache) tryEnsureFactCache(idx *durable.TableVRS1Index) (bool, 
 	fc := getOrBuildVRS1FactCache(idx)
 	n := len(vc.plan.projCols)
 	if cap(vc.projCols) < n {
-		vc.projCols = make([]*vrs1ColBuf, n)
+		vc.projCols = make([]vrs1ColBuf, n)
 	} else {
 		vc.projCols = vc.projCols[:n]
 	}
@@ -792,7 +793,7 @@ func (vc *stmtVRS1Cache) tryEnsureFactCache(idx *durable.TableVRS1Index) (bool, 
 			clear(vc.projCols)
 			return false, nil
 		}
-		vc.projCols[i] = cb
+		vc.projCols[i] = *cb
 	}
 	vc.factCache = fc
 	vc.factCacheOwner = idx
@@ -820,7 +821,8 @@ func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOI
 	}
 	// Check shared global cache so 16 connections share one read-only byte arena.
 	vrs1WireFrameMu.RLock()
-	for _, e := range vrs1WireFrameCache {
+	for i := range vrs1WireFrameLen {
+		e := vrs1WireFrameCache[i]
 		if e.matches(idx, plan.projCols, colOIDs, formats) {
 			vrs1WireFrameMu.RUnlock()
 			vc.wfOwner = idx
@@ -842,7 +844,8 @@ func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOI
 	}
 	defer vrs1WireFrameBuildMu.Unlock()
 	vrs1WireFrameMu.RLock()
-	for _, e := range vrs1WireFrameCache {
+	for i := range vrs1WireFrameLen {
+		e := vrs1WireFrameCache[i]
 		if e.matches(idx, plan.projCols, colOIDs, formats) {
 			vrs1WireFrameMu.RUnlock()
 			vc.wfOwner = idx
@@ -862,7 +865,8 @@ func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOI
 		built = newVRS1WireFrameFailed(idx, plan.projCols, colOIDs, formats)
 	}
 	vrs1WireFrameMu.Lock()
-	for _, e := range vrs1WireFrameCache {
+	for i := range vrs1WireFrameLen {
+		e := vrs1WireFrameCache[i]
 		if e.matches(idx, plan.projCols, colOIDs, formats) {
 			vrs1WireFrameMu.Unlock()
 			vc.wfOwner = idx
@@ -873,11 +877,12 @@ func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOI
 			return e
 		}
 	}
-	if len(vrs1WireFrameCache) >= wireFrameMaxEntries {
-		copy(vrs1WireFrameCache, vrs1WireFrameCache[1:])
-		vrs1WireFrameCache[len(vrs1WireFrameCache)-1] = built
+	if vrs1WireFrameLen >= wireFrameMaxEntries {
+		copy(vrs1WireFrameCache[:], vrs1WireFrameCache[1:])
+		vrs1WireFrameCache[wireFrameMaxEntries-1] = built
 	} else {
-		vrs1WireFrameCache = append(vrs1WireFrameCache, built)
+		vrs1WireFrameCache[vrs1WireFrameLen] = built
+		vrs1WireFrameLen++
 	}
 	vrs1WireFrameMu.Unlock()
 	vc.wfOwner = idx
@@ -890,7 +895,7 @@ func (vc *stmtVRS1Cache) ensureWireFrameEntry(idx *durable.TableVRS1Index, colOI
 
 func buildVRS1WireFrameEntry(
 	idx *durable.TableVRS1Index,
-	cols []*vrs1ColBuf,
+	cols []vrs1ColBuf,
 	projCols []int,
 	colKinds []durable.TypedColumnKind,
 	colOIDs []int32,
@@ -916,8 +921,8 @@ func buildVRS1WireFrameEntry(
 		colBase := r * width
 		for i := range width {
 			colOffs[colBase+i] = uint32(len(frames) - rowStart)
-			cb := cols[i]
-			if cb == nil || (len(cb.nulls) != 0 && (cb.nulls[r>>3]&(1<<(uint(r)&7))) != 0) {
+			cb := &cols[i]
+			if cb.kind == durable.TypedColInvalid || (len(cb.nulls) != 0 && (cb.nulls[r>>3]&(1<<(uint(r)&7))) != 0) {
 				frames = pgv3enc.AppendNull(frames)
 				continue
 			}
@@ -975,7 +980,7 @@ func buildVRS1WireFrameEntry(
 
 func encodeVRS1CachedRowDirectPGv3(
 	dst []byte,
-	cols []*vrs1ColBuf,
+	cols []vrs1ColBuf,
 	row int,
 	colOIDs []int32,
 	formats []int16,
@@ -983,8 +988,8 @@ func encodeVRS1CachedRowDirectPGv3(
 	width := len(colOIDs)
 	dst, start := pgv3enc.BeginDataRow(dst, uint16(width))
 	for i := range width {
-		cb := cols[i]
-		if cb == nil {
+		cb := &cols[i]
+		if cb.kind == durable.TypedColInvalid {
 			dst = pgv3enc.AppendNull(dst)
 			continue
 		}
@@ -1343,24 +1348,6 @@ func encodeVRS1RowsDirectPGv3(
 	}
 
 	// Fast path 4: Range, scan, filter-scan, and ORDER BY LIMIT K rows.
-	var colBufs [16]*vrs1ColBuf
-	var colSlice []*vrs1ColBuf
-	if width <= len(colBufs) {
-		colSlice = colBufs[:width]
-	} else {
-		colSlice = make([]*vrs1ColBuf, width)
-	}
-	useCached := len(r.cachedCols) == width && !r.reverseSeq && !r.useRowList && !r.lateMat
-	for i := range width {
-		if useCached {
-			colSlice[i] = r.cachedCols[i]
-		} else if i < len(r.cachedCols) {
-			colSlice[i] = r.cachedCols[i]
-		} else if i < len(r.cols) {
-			colSlice[i] = &r.cols[i]
-		}
-	}
-
 	for outRow := range numRows {
 		if flush != nil && outRow > 0 && len(dst) >= pgDirectFlushThreshold {
 			if anyFallible {
@@ -1409,7 +1396,12 @@ func encodeVRS1RowsDirectPGv3(
 				}
 				continue
 			}
-			cb := colSlice[i]
+			var cb *vrs1ColBuf
+			if i < len(r.cachedCols) {
+				cb = &r.cachedCols[i]
+			} else if i < len(r.cols) {
+				cb = &r.cols[i]
+			}
 			if cb == nil {
 				dst = pgv3enc.AppendNull(dst)
 				continue

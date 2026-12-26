@@ -306,7 +306,7 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 		ops = make([]durable.FieldDeltaBatchOp, k)
 	}
 
-	var extraKeys [][]byte
+	var extraKeySlab []byte
 	db.mu.RLock()
 	if db.closed || db.catalogNeedsSettleLocked() {
 		db.mu.RUnlock()
@@ -343,11 +343,11 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 		if i < inlineCap {
 			pkKey = orderedkey.AppendInt64Ascending(scratch.keys[i][:0], params[i][pkParamIdx])
 		} else {
-			if extraKeys == nil {
-				extraKeys = make([][]byte, k-inlineCap)
+			if extraKeySlab == nil {
+				extraKeySlab = make([]byte, (k-inlineCap)*32)
 			}
-			pkKey = orderedkey.AppendInt64Ascending(extraKeys[i-inlineCap][:0], params[i][pkParamIdx])
-			extraKeys[i-inlineCap] = pkKey
+			off := (i - inlineCap) * 32
+			pkKey = orderedkey.AppendInt64Ascending(extraKeySlab[off:off:off+32], params[i][pkParamIdx])
 		}
 		if len(pkKey) == 0 {
 			db.mu.RUnlock()
@@ -399,7 +399,13 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 				outAffected[i] = 1
 			}
 		default:
-			vals := make([]any, paramCount)
+			var valsBuf [8]any
+			var vals []any
+			if paramCount <= len(valsBuf) {
+				vals = valsBuf[:paramCount]
+			} else {
+				vals = make([]any, paramCount)
+			}
 			for j := range vals {
 				vals[j] = params[i][j]
 			}

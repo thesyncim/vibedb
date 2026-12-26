@@ -455,8 +455,10 @@ func TestDirectWriteCombinerSameKeyWaveAndCancellation(t *testing.T) {
 	r2 := mkUpdate(7)
 	r3 := mkInsert(99) // duplicate PK mid-wave; must fail without aborting siblings
 	r4 := mkUpdate(3)
-	dc.queue = append(dc.queue, r1, r2, r3, r4)
-	dc.queueLen.Store(int32(len(dc.queue)))
+	dc.enqueueLocked(r1)
+	dc.enqueueLocked(r2)
+	dc.enqueueLocked(r3)
+	dc.enqueueLocked(r4)
 	dc.mu.Unlock()
 
 	d.mu.RLock()

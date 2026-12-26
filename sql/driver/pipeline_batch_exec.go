@@ -146,6 +146,8 @@ type GroupCommitRequest struct {
 	Affected int64
 	Err      error
 	done     chan struct{}
+	next     *GroupCommitRequest
+	failed   bool
 }
 
 // Init prepares a reusable request slot once.
@@ -165,13 +167,14 @@ func (r *GroupCommitRequest) Init() {
 // (for example, a duplicate primary key), the leader isolates and excludes the
 // failing op so valid peers in the same batch still commit cleanly.
 type GroupCommitter struct {
-	mu       sync.Mutex
-	closed   bool
-	leading  bool
-	maxBatch int
-	pending  []*GroupCommitRequest
-	active   []*GroupCommitRequest
-	failed   []bool
+	mu          sync.Mutex
+	closed      bool
+	leading     bool
+	maxBatch    int
+	pendingHead *GroupCommitRequest
+	pendingTail *GroupCommitRequest
+	pendingLen  int
+	activeHead  *GroupCommitRequest
 
 	batcher *PipelineWriteBatcher
 	commits int64
@@ -191,9 +194,6 @@ func NewGroupCommitter(ctx context.Context, db *Database, maxBatch int) (*GroupC
 	}
 	return &GroupCommitter{
 		maxBatch: maxBatch,
-		pending:  make([]*GroupCommitRequest, 0, maxBatch),
-		active:   make([]*GroupCommitRequest, 0, maxBatch),
-		failed:   make([]bool, 0, maxBatch),
 		batcher:  b,
 	}, nil
 }
@@ -224,11 +224,16 @@ func (g *GroupCommitter) Close() error {
 		return nil
 	}
 	g.closed = true
-	for _, req := range g.pending {
+	for req := g.pendingHead; req != nil; {
+		next := req.next
+		req.next = nil
 		req.Err = ErrPipelineWriteBatchClosed
 		req.done <- struct{}{}
+		req = next
 	}
-	g.pending = g.pending[:0]
+	g.pendingHead = nil
+	g.pendingTail = nil
+	g.pendingLen = 0
 	b := g.batcher
 	g.batcher = nil
 	leading := g.leading
@@ -253,13 +258,22 @@ func (g *GroupCommitter) Submit(ctx context.Context, req *GroupCommitRequest) er
 	}
 	req.Affected = 0
 	req.Err = nil
+	req.next = nil
+	req.failed = false
 
 	g.mu.Lock()
 	if g.closed || g.batcher == nil {
 		g.mu.Unlock()
 		return ErrPipelineWriteBatchClosed
 	}
-	g.pending = append(g.pending, req)
+	if g.pendingTail == nil {
+		g.pendingHead = req
+		g.pendingTail = req
+	} else {
+		g.pendingTail.next = req
+		g.pendingTail = req
+	}
+	g.pendingLen++
 	if g.leading {
 		g.mu.Unlock()
 		<-req.done
@@ -276,7 +290,7 @@ func (g *GroupCommitter) Submit(ctx context.Context, req *GroupCommitRequest) er
 func (g *GroupCommitter) drainLoop() {
 	for {
 		g.mu.Lock()
-		if len(g.pending) == 0 {
+		if g.pendingHead == nil {
 			g.leading = false
 			var toClose *PipelineWriteBatcher
 			if g.closed {
@@ -289,11 +303,19 @@ func (g *GroupCommitter) drainLoop() {
 			}
 			return
 		}
-		n := min(len(g.pending), g.maxBatch)
-		g.active = append(g.active[:0], g.pending[:n]...)
-		remaining := copy(g.pending, g.pending[n:])
-		clear(g.pending[remaining:])
-		g.pending = g.pending[:remaining]
+		n := min(g.pendingLen, g.maxBatch)
+		head := g.pendingHead
+		tail := head
+		for i := 1; i < n; i++ {
+			tail = tail.next
+		}
+		g.pendingHead = tail.next
+		if g.pendingHead == nil {
+			g.pendingTail = nil
+		}
+		tail.next = nil
+		g.pendingLen -= n
+		g.activeHead = head
 		b := g.batcher
 		g.mu.Unlock()
 
@@ -303,21 +325,17 @@ func (g *GroupCommitter) drainLoop() {
 }
 
 func (g *GroupCommitter) commitActive(ctx context.Context, b *PipelineWriteBatcher) {
-	batch := g.active
+	head := g.activeHead
+	g.activeHead = nil
 	if b == nil {
-		for _, req := range batch {
+		for req := head; req != nil; {
+			next := req.next
+			req.next = nil
 			req.Err = ErrPipelineWriteBatchClosed
 			req.done <- struct{}{}
+			req = next
 		}
-		clear(batch)
-		g.active = batch[:0]
 		return
-	}
-	if cap(g.failed) < len(batch) {
-		g.failed = make([]bool, len(batch))
-	} else {
-		g.failed = g.failed[:len(batch)]
-		clear(g.failed)
 	}
 
 	// Happy path: all requests succeed in ONE Begin/Commit (1 DataSync).
@@ -327,8 +345,8 @@ func (g *GroupCommitter) commitActive(ctx context.Context, b *PipelineWriteBatch
 	var didCommit bool
 	for {
 		validCount := 0
-		for i := range batch {
-			if !g.failed[i] {
+		for req := head; req != nil; req = req.next {
+			if !req.failed {
 				validCount++
 			}
 		}
@@ -336,42 +354,42 @@ func (g *GroupCommitter) commitActive(ctx context.Context, b *PipelineWriteBatch
 			break
 		}
 		if err := b.session.Begin(ctx, TxOptions{}); err != nil {
-			for i, req := range batch {
-				if !g.failed[i] {
+			for req := head; req != nil; req = req.next {
+				if !req.failed {
 					req.Err = err
-					g.failed[i] = true
+					req.failed = true
 				}
 			}
 			break
 		}
-		failedIdx := -1
-		for i, req := range batch {
-			if g.failed[i] {
+		failedAny := false
+		for req := head; req != nil; req = req.next {
+			if req.failed {
 				continue
 			}
 			if req.StmtID < 0 || req.StmtID >= len(b.stmts) || b.stmts[req.StmtID] == nil {
 				req.Err = errors.New("vibedb: invalid prepared statement id")
-				g.failed[i] = true
-				failedIdx = i
+				req.failed = true
+				failedAny = true
 				break
 			}
 			r, err := b.stmts[req.StmtID].Exec(ctx, req.Args)
 			if err != nil {
 				req.Err = err
-				g.failed[i] = true
-				failedIdx = i
+				req.failed = true
+				failedAny = true
 				break
 			}
 			req.Affected = r.RowsAffected
 		}
-		if failedIdx >= 0 {
+		if failedAny {
 			_ = b.session.Rollback(ctx)
 			continue
 		}
 		if err := b.session.Commit(ctx); err != nil {
 			_ = b.session.Rollback(ctx)
-			for i, req := range batch {
-				if !g.failed[i] {
+			for req := head; req != nil; req = req.next {
+				if !req.failed {
 					req.Err = err
 				}
 			}
@@ -390,9 +408,10 @@ func (g *GroupCommitter) commitActive(ctx context.Context, b *PipelineWriteBatch
 		g.mu.Unlock()
 	}
 
-	for _, req := range batch {
+	for req := head; req != nil; {
+		next := req.next
+		req.next = nil
 		req.done <- struct{}{}
+		req = next
 	}
-	clear(batch)
-	g.active = batch[:0]
 }
