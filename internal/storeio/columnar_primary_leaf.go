@@ -232,7 +232,7 @@ func appendColumnarKey(dst []byte, i int, prev, cur []byte) []byte {
 // caller supplies the complete extended batch. Only the final restart
 // interval needs decoding. Restart offsets are absolute within the block.
 func (v *ColumnarPrimaryLeafView) EncodeAppended(dst []byte, h CommonPrimaryLeafHeader, key []byte, batch *columnbatch.Batch, b *ColumnarPrimaryLeafBuilder) ([]byte, error) {
-	if b == nil || batch == nil || v.rows <= 0 || v.rows >= ColumnarPrimaryLeafMaxRows || batch.Rows != v.rows+1 || len(batch.Cols) != v.cols || len(key) == 0 || len(key) > CommonPrimaryLeafMaxKeyBytes {
+	if b == nil || batch == nil || v.flags != 0 || v.rows <= 0 || v.rows >= ColumnarPrimaryLeafMaxRows || batch.Rows != v.rows+1 || len(batch.Cols) != v.cols || len(key) == 0 || len(key) > CommonPrimaryLeafMaxKeyBytes {
 		return nil, ErrInvalidWrite
 	}
 	var buf [CommonPrimaryLeafMaxKeyBytes]byte
@@ -263,15 +263,23 @@ func (v *ColumnarPrimaryLeafView) EncodeAppended(dst []byte, h CommonPrimaryLeaf
 }
 
 // ColumnarPrimaryLeafView is a zero-copy immutable view over a validated "VCSB"
-// typed columnar PagePrimaryLeaf.
+// typed columnar PagePrimaryLeaf (legacy v1 or wide WSK1/overflow).
 type ColumnarPrimaryLeafView struct {
-	page       []byte
-	header     CommonPrimaryLeafHeader
-	rows       int
-	cols       int
-	keyBlock   []byte
-	stripeData []byte
-	trustedCRC bool
+	page               []byte
+	header             CommonPrimaryLeafHeader
+	flags              uint8
+	rows               int
+	cols               int
+	keyBlock           []byte
+	stripeData         []byte
+	skipSection        []byte
+	stripeOverflowHead PageRef
+	stripeTotal        uint32
+	keyOverflowHead    PageRef
+	keyBlockTotal      uint32
+	extFirstKey        []byte
+	extLastKey         []byte
+	trustedCRC         bool
 }
 
 // OpenColumnarPrimaryLeaf validates and opens a "VCSB" primary leaf from raw
@@ -405,7 +413,7 @@ func openColumnarPrimaryLeafPayload(
 		return corrupt("version")
 	}
 	if payload[5] != 0 {
-		return corrupt("flags")
+		return openColumnarWideLeafPayload(payload, pageHeader, bucket, fullValidate)
 	}
 	colCount := int(binary.LittleEndian.Uint16(payload[6:8]))
 	rowCountU32 := binary.LittleEndian.Uint32(payload[8:12])
@@ -549,8 +557,67 @@ func (v *ColumnarPrimaryLeafView) Len() int { return v.rows }
 // NumCols returns the number of columns in the leaf.
 func (v *ColumnarPrimaryLeafView) NumCols() int { return v.cols }
 
+// IsWide reports whether this leaf carries wide WSK1 skip metadata.
+func (v *ColumnarPrimaryLeafView) IsWide() bool { return v.flags&columnarFlagWideSkip != 0 }
+
+// HasStripeOverflow reports whether the VCSB stripe lives in PageOverflow extents.
+func (v *ColumnarPrimaryLeafView) HasStripeOverflow() bool {
+	return v.flags&columnarFlagStripeOverflow != 0
+}
+
+// HasKeysOverflow reports whether the keyBlock lives in PageOverflow extents.
+func (v *ColumnarPrimaryLeafView) HasKeysOverflow() bool {
+	return v.flags&columnarFlagKeysOverflow != 0
+}
+
+// StripeOverflowHead returns the head PageRef of the stripe overflow chain.
+func (v *ColumnarPrimaryLeafView) StripeOverflowHead() PageRef { return v.stripeOverflowHead }
+
+// StripeTotalBytes returns the total length of the VCSB stripe payload.
+func (v *ColumnarPrimaryLeafView) StripeTotalBytes() uint32 {
+	if v.HasStripeOverflow() {
+		return v.stripeTotal
+	}
+	return uint32(len(v.stripeData))
+}
+
+// KeyOverflowHead returns the head PageRef of the keyBlock overflow chain.
+func (v *ColumnarPrimaryLeafView) KeyOverflowHead() PageRef { return v.keyOverflowHead }
+
+// KeyBlockTotalBytes returns the total length of the encoded keyBlock payload.
+func (v *ColumnarPrimaryLeafView) KeyBlockTotalBytes() uint32 {
+	if v.HasKeysOverflow() {
+		return v.keyBlockTotal
+	}
+	return uint32(len(v.keyBlock))
+}
+
+// ExtLastKey returns the inline max key when HasKeysOverflow is true.
+func (v *ColumnarPrimaryLeafView) ExtLastKey() ([]byte, bool) {
+	if v.HasKeysOverflow() && len(v.extLastKey) > 0 {
+		return v.extLastKey, true
+	}
+	return nil, false
+}
+
+// InlineStripe returns the raw inline VCSB stripe bytes (nil when overflowed).
+func (v *ColumnarPrimaryLeafView) InlineStripe() []byte { return v.stripeData }
+
+// DecodeKeyBlockInto decodes all keys from a standalone front-coded keyBlock
+// buffer (e.g. gathered from a keyBlock overflow chain) into reusable slices.
+func DecodeKeyBlockInto(data []byte, rows int, dst [][]byte, arena []byte) ([][]byte, []byte, bool) {
+	v := ColumnarPrimaryLeafView{rows: rows, keyBlock: data}
+	return v.DecodeKeysInto(dst, arena)
+}
+
 // FirstKey returns a zero-copy slice of the leaf's first key, or (nil, false) if empty.
 func (v *ColumnarPrimaryLeafView) FirstKey() ([]byte, bool) {
+	if v.HasKeysOverflow() {
+		if len(v.extFirstKey) == 0 {
+			return nil, false
+		}
+		return v.extFirstKey, true
+	}
 	if v.rows == 0 || len(v.keyBlock) < 4 {
 		return nil, false
 	}
@@ -662,6 +729,15 @@ func (v *ColumnarPrimaryLeafView) FindKey(key []byte) (int, bool) {
 // AppendKey appends the primary key for row onto dst. Zero allocations when dst
 // has sufficient capacity.
 func (v *ColumnarPrimaryLeafView) AppendKey(dst []byte, row int) ([]byte, bool) {
+	if v.HasKeysOverflow() {
+		if row == 0 && len(v.extFirstKey) > 0 {
+			return append(dst, v.extFirstKey...), true
+		}
+		if row == v.rows-1 && len(v.extLastKey) > 0 {
+			return append(dst, v.extLastKey...), true
+		}
+		return dst, false
+	}
 	if row < 0 || row >= v.rows {
 		return dst, false
 	}

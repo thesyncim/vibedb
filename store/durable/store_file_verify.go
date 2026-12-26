@@ -934,6 +934,12 @@ func (w *verifyWalker) walkLeaf(route storeio.SegmentedTabletRouterRoute) {
 			return
 		}
 		w.count("primary-leaf")
+		if colLeaf.HasStripeOverflow() {
+			w.walkOverflowChain(colLeaf.StripeOverflowHead())
+		}
+		if colLeaf.HasKeysOverflow() {
+			w.walkOverflowChain(colLeaf.KeyOverflowHead())
+		}
 		if w.idx != nil && !w.idx.disabled {
 			// derivePrimaryLiveFromRouter refuses a columnar leaf, so an
 			// indexed store holding one does not open.
@@ -943,15 +949,32 @@ func (w *verifyWalker) walkLeaf(route storeio.SegmentedTabletRouterRoute) {
 			w.idx.disabled = true
 			w.idx.skipped = "columnar leaf"
 		}
-		var keyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
-		for rank := 0; rank < colLeaf.Len(); rank++ {
-			key, ok := colLeaf.AppendKey(keyScratch[:0], rank)
-			if !ok {
-				w.fail("primary-leaf", route.Ref.Offset, route.Ref.LogicalID,
-					"columnar row %d", rank)
-				return
+		if colLeaf.HasKeysOverflow() {
+			checked := 0
+			if fk, ok := colLeaf.FirstKey(); ok {
+				w.checkLeafOrder(route, fk)
+				checked++
 			}
-			w.checkLeafOrder(route, key)
+			if lk, ok := colLeaf.ExtLastKey(); ok {
+				if colLeaf.Len() > 1 {
+					w.checkLeafOrder(route, lk)
+					checked++
+				}
+			}
+			if colLeaf.Len() > checked {
+				w.report.Documents += colLeaf.Len() - checked
+			}
+		} else {
+			var keyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
+			for rank := 0; rank < colLeaf.Len(); rank++ {
+				key, ok := colLeaf.AppendKey(keyScratch[:0], rank)
+				if !ok {
+					w.fail("primary-leaf", route.Ref.Offset, route.Ref.LogicalID,
+						"columnar row %d", rank)
+					return
+				}
+				w.checkLeafOrder(route, key)
+			}
 		}
 	default:
 		w.fail("primary-leaf", route.Ref.Offset, route.Ref.LogicalID,

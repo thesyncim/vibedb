@@ -285,16 +285,32 @@ func (w *primaryGraphRefWalker) leaf(route SegmentedTabletRouterRoute) error {
 		return err
 	}
 	if PrimaryLeafClass(lease.Page()) == CommonPrimaryLeafColumnar {
-		if _, err := OpenColumnarPrimaryLeaf(
+		colView, err := OpenColumnarPrimaryLeaf(
 			lease.Page(), w.bounds.StoreID, route.Bucket, route.Ref,
 			w.bounds.SelectedRootGeneration, w.leafBounds,
-		); err != nil {
+		)
+		if err != nil {
 			lease.Release()
 			return err
 		}
-		err = w.visit(route.Ref)
+		if err := w.visit(route.Ref); err != nil {
+			lease.Release()
+			return err
+		}
+		if colView.HasStripeOverflow() {
+			if err := w.overflow(colView.StripeOverflowHead()); err != nil {
+				lease.Release()
+				return err
+			}
+		}
+		if colView.HasKeysOverflow() {
+			if err := w.overflow(colView.KeyOverflowHead()); err != nil {
+				lease.Release()
+				return err
+			}
+		}
 		lease.Release()
-		return err
+		return nil
 	}
 	view, err := OpenCompactPrimaryStripe(
 		lease.Page(), w.bounds.StoreID, route.Bucket, route.Ref,

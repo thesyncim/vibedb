@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -1353,7 +1354,39 @@ func (d *database) sealTableStorage(ctx context.Context, name string, t *table) 
 	if t.collection == nil || !t.isColumnar() {
 		return nil
 	}
-	return nil
+	var clusterByCols []int
+	var skipTextCols []int
+	if pm := t.meta.Partitioning; pm != nil {
+		for _, colName := range pm.ClusterBy {
+			if idx := findColumnarColIndex(t.columnarCols, colName); idx >= 0 {
+				clusterByCols = append(clusterByCols, idx)
+			}
+		}
+		for _, colName := range pm.SkipColumns {
+			if idx := findColumnarColIndex(t.columnarCols, colName); idx >= 0 {
+				skipTextCols = append(skipTextCols, idx)
+			}
+		}
+	}
+	if len(skipTextCols) == 0 {
+		for i := range t.columnarCols {
+			if t.columnarCols[i].Type == columnbatch.TypeBytes {
+				skipTextCols = append(skipTextCols, i)
+			}
+		}
+	}
+	_, err := t.collection.SealWideColumnar(clusterByCols, skipTextCols)
+	return err
+}
+
+func findColumnarColIndex(cols []columnbatch.ColSpec, name string) int {
+	clean := strings.TrimPrefix(name, "/")
+	for i := range cols {
+		if cols[i].Name == clean {
+			return i
+		}
+	}
+	return -1
 }
 
 // --- Write Routing ----------------------------------------------------------
