@@ -122,9 +122,9 @@ func (s *session) parseAgain(data []byte) int {
 	if s.unnamedStmt == nil && len(s.parked) == 0 {
 		return 0
 	}
-	if len(data) < 5 || len(s.directPending) != 0 || s.failed ||
+	if len(data) < 5 || s.rate != nil || len(s.directPending) != 0 || s.failed ||
 		s.implicitExtended || s.extendedStandalone || s.extendedSessionChange ||
-		s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
+		s.notifyPending.Load() || s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
 		return 0
 	}
 	size := int(binary.BigEndian.Uint32(data[1:5]))

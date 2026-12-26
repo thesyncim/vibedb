@@ -103,6 +103,7 @@ func (s *session) runWrites(stmt *prepared, k int) bool {
 	if stmt.runtime.Kind() == sqlast.KindInsert {
 		ok = stmt.runtime.(BackendDirectPGv3InsertBatch).ExecDirectPGv3InsertBatch(
 			s.operationContext(), f.insRows[:k], stmt.directArgs(), affected, errs)
+		clear(f.insRows[:k])
 	} else {
 		ok = stmt.runtime.(BackendDirectPGv3ExecInt64Batch).ExecDirectPGv3Int64Batch(
 			s.operationContext(), f.dmlParams[:k], stmt.directArgs(), affected, errs)
@@ -347,11 +348,16 @@ func (s *session) trySimpleDMLInline(data []byte) (consumed int, handled, alive 
 				_ = s.takeCancel()
 				s.destroyUnnamed()
 				if err != nil {
-					if s.writeDMLError(err, text, false) != nil {
+					if pg := s.writeDMLError(err, text, false); pg != nil {
+						s.endErr = pg
 						return end, true, false
 					}
 					s.writeReadyForQuery()
-					return end, true, s.flush() == nil
+					if ferr := s.flush(); ferr != nil {
+						s.endErr = ferr
+						return end, true, false
+					}
+					return end, true, true
 				}
 				if !execStart.IsZero() {
 					s.server.recordBorrowedStatementStat(s.database, s.user, text, time.Since(execStart), rows)
@@ -360,7 +366,11 @@ func (s *session) trySimpleDMLInline(data []byte) (consumed int, handled, alive 
 				w.out = appendFusedCommandCompleteDML(w.out[:0], sqlast.KindInsert, rows)
 				w.out = appendReadyForQuery(w.out, s.transactionStatus())
 				w.sent += int64(len(w.out))
-				return end, true, s.flush() == nil
+				if ferr := s.flush(); ferr != nil {
+					s.endErr = ferr
+					return end, true, false
+				}
+				return end, true, true
 			}
 		}
 		if !hasShapeCache {
@@ -375,6 +385,7 @@ func (s *session) trySimpleDMLInline(data []byte) (consumed int, handled, alive 
 			return 0, false, true
 		}
 		if err != nil {
+			s.endErr = err
 			return end, true, false
 		}
 		return end, true, s.w.err == nil
@@ -394,6 +405,7 @@ func (s *session) trySimpleDMLInline(data []byte) (consumed int, handled, alive 
 		return 0, false, true
 	}
 	if err != nil {
+		s.endErr = err
 		return end, true, false
 	}
 	return end, true, s.w.err == nil
@@ -429,7 +441,11 @@ func (s *session) tryFusedWritesInline(data []byte) (consumed int, handled, aliv
 		return 0, false, true
 	}
 	s.endImplicitTransaction()
-	return len(parse) + end + run.used, true, s.replyWrites(&run, false) == nil
+	if err := s.replyWrites(&run, false); err != nil {
+		s.endErr = err
+		return len(parse) + end + run.used, true, false
+	}
+	return len(parse) + end + run.used, true, true
 }
 
 // tryFusedWrites runs the writes at the start of what the session has read,

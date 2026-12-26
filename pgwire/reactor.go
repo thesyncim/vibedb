@@ -244,7 +244,7 @@ func (p *reactorPool) handOff(sess *session, origConn net.Conn) bool {
 	sess.handedOff = true
 	sess.conn = rc
 	p.activeConns.Add(1)
-	sess.r.br.Reset(rc)
+	sess.r.reset(rc)
 	sess.w.reset(rc)
 	sess.configureBeforeWrite(rc)
 

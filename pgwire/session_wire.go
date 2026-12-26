@@ -361,7 +361,7 @@ func hasPipelineFlushOrSync(in []byte) bool {
 		if frameLen > uint64(len(in)-pos) {
 			return false
 		}
-		if tag == msgSync || tag == msgFlush {
+		if tag == msgSync || tag == msgFlush || tag == msgTerminate {
 			return true
 		}
 		pos += int(frameLen)

@@ -299,8 +299,7 @@ func TestProtocolPipelineZeroAllocs(t *testing.T) {
 		r := newReader(&br, 16<<10)
 		run := func() {
 			br.Reset(wire)
-			r.br.Reset(&br)
-			r.pending = 0
+			r.reset(&br)
 			for r.buffered() > 0 || r.br.Buffered() == 0 {
 				tag, body, err := r.next(maxMessageBody)
 				if err == io.EOF {
@@ -446,8 +445,7 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 		b.ResetTimer()
 		for range b.N {
 			br.Reset(wire)
-			r.br.Reset(&br)
-			r.pending = 0
+			r.reset(&br)
 			for {
 				tag, body, err := r.next(maxMessageBody)
 				if err == io.EOF {
@@ -619,8 +617,7 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 			conn.resetCounters()
 			s.terminated = false
 			s.failed = false
-			s.r.br.Reset(conn)
-			s.r.pending = 0
+			s.r.reset(conn)
 			s.w.reset(conn)
 			s.w.err = nil
 			if err := s.loop(); err != nil {
