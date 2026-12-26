@@ -2,7 +2,6 @@ package pgwire
 
 import (
 	"encoding/binary"
-	"math"
 	"math/bits"
 	"sync"
 
@@ -143,7 +142,7 @@ func appendCopyCellExportFast(
 			break
 		}
 		if cmd.format == copyFormatCSV {
-			return appendCopyCSVFieldSWAR(dst, val, cmd.delimiter, cmd.quote, cmd.escape, cmd.nullStr), cellScratch
+			return appendCopyCSVFieldSWAR(dst, val, cmd.delimiter, cmd.quote, cmd.escape, cmd.nullStr, true), cellScratch
 		}
 		return appendCopyTextFieldSWAR(dst, val, cmd.delimiter), cellScratch
 	}
@@ -193,8 +192,8 @@ func appendCopyTextFieldSWAR(dst, src []byte, delimiter byte) []byte {
 	return append(dst, src[start:]...)
 }
 
-func appendCopyCSVFieldSWAR(dst, src []byte, delimiter, quote, escape byte, nullStr string) []byte {
-	needsQuote := len(src) == len(nullStr) && byteview.String(src) == nullStr
+func appendCopyCSVFieldSWAR(dst, src []byte, delimiter, quote, escape byte, nullStr string, checkNull bool) []byte {
+	needsQuote := checkNull && len(src) == len(nullStr) && byteview.String(src) == nullStr
 	first := -1
 	if !needsQuote {
 		first = swarFindCSVSpecial(src, delimiter, quote, escape)
@@ -240,85 +239,4 @@ func appendCopyCSVFieldSWAR(dst, src []byte, delimiter, quote, escape byte, null
 	}
 	dst = append(dst, src[start:]...)
 	return append(dst, quote)
-}
-
-// appendCopyBinaryCellFast writes common fixed-width PG COPY BINARY cells
-// directly into dst without stack array copies. Falls back to
-// appendCopyBinaryCell for variable-length or uncommon types.
-func appendCopyBinaryCellFast(dst, scratch []byte, cell query.Cell, kind copyBinaryKind) ([]byte, []byte, error) {
-	if cell.IsNull() {
-		return append(dst, 0xff, 0xff, 0xff, 0xff), scratch, nil
-	}
-	switch kind {
-	case copyBinInt8:
-		v, ok := copyCellInt64(cell)
-		if !ok {
-			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-integer cell as binary bigint")
-		}
-		dst = binary.BigEndian.AppendUint32(dst, 8)
-		dst = binary.BigEndian.AppendUint64(dst, uint64(v))
-		return dst, scratch, nil
-	case copyBinInt4:
-		v, ok := copyCellInt64(cell)
-		if !ok {
-			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-integer cell as binary integer")
-		}
-		dst = binary.BigEndian.AppendUint32(dst, 4)
-		dst = binary.BigEndian.AppendUint32(dst, uint32(int32(v)))
-		return dst, scratch, nil
-	case copyBinInt2:
-		v, ok := copyCellInt64(cell)
-		if !ok {
-			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-integer cell as binary smallint")
-		}
-		dst = binary.BigEndian.AppendUint32(dst, 2)
-		dst = binary.BigEndian.AppendUint16(dst, uint16(int16(v)))
-		return dst, scratch, nil
-	case copyBinFloat8, copyBinFloatAny:
-		v, ok := copyCellFloat64(cell)
-		if !ok {
-			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-numeric cell as binary double precision")
-		}
-		dst = binary.BigEndian.AppendUint32(dst, 8)
-		dst = binary.BigEndian.AppendUint64(dst, math.Float64bits(v))
-		return dst, scratch, nil
-	case copyBinFloat4:
-		v, ok := copyCellFloat64(cell)
-		if !ok {
-			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-numeric cell as binary real")
-		}
-		dst = binary.BigEndian.AppendUint32(dst, 4)
-		dst = binary.BigEndian.AppendUint32(dst, math.Float32bits(float32(v)))
-		return dst, scratch, nil
-	case copyBinBool:
-		b, ok := cell.Bool()
-		if !ok {
-			return dst, scratch, newError(sqlstateInvalidTextRepresentation, "cannot encode non-boolean cell as binary bool")
-		}
-		if b {
-			return append(dst, 0, 0, 0, 1, 1), scratch, nil
-		}
-		return append(dst, 0, 0, 0, 1, 0), scratch, nil
-	case copyBinTimestamptz, copyBinTimestamp:
-		raw, ok := cell.TextBytes()
-		if !ok {
-			raw = cell.Payload()
-		}
-		var us int64
-		if at, frac, okISO := isoTimestamp(raw); okISO {
-			us = at.micros(frac)
-		} else {
-			y, m, d, h, mi, se, micros, offset, okPG := parsePGTimestampText(trimASCIIBytes(raw))
-			if !okPG {
-				return dst, scratch, newError(sqlstateInvalidTextRepresentation, "invalid timestamp value for COPY binary output")
-			}
-			sec := daysFromCivil(y, m, d)*86400 + int64(h)*3600 + int64(mi)*60 + int64(se) - int64(offset)
-			us = (sec-pgEpochDays*86400)*1_000_000 + int64(micros)
-		}
-		dst = binary.BigEndian.AppendUint32(dst, 8)
-		dst = binary.BigEndian.AppendUint64(dst, uint64(us))
-		return dst, scratch, nil
-	default:
-		return appendCopyBinaryCell(dst, scratch, cell, kind)
-	}
 }

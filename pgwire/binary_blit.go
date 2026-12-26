@@ -215,74 +215,65 @@ func BlitBinaryDataRowsInto(dst []byte, cols []BlitColumn, nRows int) ([]byte, e
 			col := &cols[c]
 			switch col.Kind {
 			case BlitInt32:
+				pos := colOff
 				if col.Raw != nil {
 					src := col.Raw
 					_ = src[nRows*4-1]
 					for r := range nRows {
-						pos := r*rowStride + colOff
 						binary.BigEndian.PutUint64(out[pos:pos+8], lenTag32|uint64(binary.LittleEndian.Uint32(src[r*4:r*4+4])))
+						pos += rowStride
 					}
 				} else {
 					vals := col.Int32
 					_ = vals[nRows-1]
 					for r := range nRows {
-						pos := r*rowStride + colOff
 						binary.BigEndian.PutUint64(out[pos:pos+8], lenTag32|uint64(uint32(vals[r])))
+						pos += rowStride
 					}
 				}
 				colOff += 8
-			case BlitInt64:
+			case BlitInt64, BlitFloat64:
+				pos := colOff
 				if col.Raw != nil {
 					src := col.Raw
 					_ = src[nRows*8-1]
 					for r := range nRows {
-						pos := r*rowStride + colOff
 						d := out[pos : pos+12]
 						binary.BigEndian.PutUint32(d[0:4], 8)
 						binary.BigEndian.PutUint64(d[4:12], binary.LittleEndian.Uint64(src[r*8:r*8+8]))
+						pos += rowStride
 					}
-				} else {
+				} else if col.Kind == BlitInt64 {
 					vals := col.Int64
 					_ = vals[nRows-1]
 					for r := range nRows {
-						pos := r*rowStride + colOff
 						d := out[pos : pos+12]
 						binary.BigEndian.PutUint32(d[0:4], 8)
 						binary.BigEndian.PutUint64(d[4:12], uint64(vals[r]))
-					}
-				}
-				colOff += 12
-			case BlitFloat64:
-				if col.Raw != nil {
-					src := col.Raw
-					_ = src[nRows*8-1]
-					for r := range nRows {
-						pos := r*rowStride + colOff
-						d := out[pos : pos+12]
-						binary.BigEndian.PutUint32(d[0:4], 8)
-						binary.BigEndian.PutUint64(d[4:12], binary.LittleEndian.Uint64(src[r*8:r*8+8]))
+						pos += rowStride
 					}
 				} else {
 					vals := col.Float64
 					_ = vals[nRows-1]
 					for r := range nRows {
-						pos := r*rowStride + colOff
 						d := out[pos : pos+12]
 						binary.BigEndian.PutUint32(d[0:4], 8)
 						binary.BigEndian.PutUint64(d[4:12], math.Float64bits(vals[r]))
+						pos += rowStride
 					}
 				}
 				colOff += 12
 			case BlitUUID:
 				src := col.UUIDData
 				_ = src[nRows*16-1]
+				pos := colOff
 				for r := range nRows {
-					pos := r*rowStride + colOff
 					d := out[pos : pos+20]
 					s := src[r*16 : r*16+16]
 					binary.BigEndian.PutUint32(d[0:4], 16)
 					binary.LittleEndian.PutUint64(d[4:12], binary.LittleEndian.Uint64(s[0:8]))
 					binary.LittleEndian.PutUint64(d[12:20], binary.LittleEndian.Uint64(s[8:16]))
+					pos += rowStride
 				}
 				colOff += 20
 			}
@@ -457,10 +448,30 @@ func blitSingleInt32LERows(out, src []byte, nRows int, msgLen uint32) {
 	_ = out[nRows*rowStride-1]
 	_ = src[nRows*4-1]
 	hdr0 := (uint64(msgDataRow) << 56) | (uint64(msgLen) << 24) | (uint64(1) << 8)
-	for r := range nRows {
+	r := 0
+	for ; r+4 <= nRows; r += 4 {
+		s := src[r*4 : r*4+16]
+		d := out[r*rowStride : r*rowStride+rowStride*4]
+		binary.BigEndian.PutUint64(d[0:8], hdr0)
+		d[8], d[9], d[10] = 0, 0, 4
+		binary.BigEndian.PutUint32(d[11:15], binary.LittleEndian.Uint32(s[0:4]))
+
+		binary.BigEndian.PutUint64(d[15:23], hdr0)
+		d[23], d[24], d[25] = 0, 0, 4
+		binary.BigEndian.PutUint32(d[26:30], binary.LittleEndian.Uint32(s[4:8]))
+
+		binary.BigEndian.PutUint64(d[30:38], hdr0)
+		d[38], d[39], d[40] = 0, 0, 4
+		binary.BigEndian.PutUint32(d[41:45], binary.LittleEndian.Uint32(s[8:12]))
+
+		binary.BigEndian.PutUint64(d[45:53], hdr0)
+		d[53], d[54], d[55] = 0, 0, 4
+		binary.BigEndian.PutUint32(d[56:60], binary.LittleEndian.Uint32(s[12:16]))
+	}
+	for ; r < nRows; r++ {
 		row := out[r*rowStride : r*rowStride+rowStride]
 		binary.BigEndian.PutUint64(row[0:8], hdr0)
-		binary.BigEndian.PutUint32(row[7:11], 4)
+		row[8], row[9], row[10] = 0, 0, 4
 		binary.BigEndian.PutUint32(row[11:15], binary.LittleEndian.Uint32(src[r*4:r*4+4]))
 	}
 }
@@ -475,10 +486,30 @@ func blitSingleInt64LERows(out, src []byte, nRows int, msgLen uint32) {
 	_ = out[nRows*rowStride-1]
 	_ = src[nRows*8-1]
 	hdr0 := (uint64(msgDataRow) << 56) | (uint64(msgLen) << 24) | (uint64(1) << 8)
-	for r := range nRows {
+	r := 0
+	for ; r+4 <= nRows; r += 4 {
+		s := src[r*8 : r*8+32]
+		d := out[r*rowStride : r*rowStride+rowStride*4]
+		binary.BigEndian.PutUint64(d[0:8], hdr0)
+		d[8], d[9], d[10] = 0, 0, 8
+		binary.BigEndian.PutUint64(d[11:19], binary.LittleEndian.Uint64(s[0:8]))
+
+		binary.BigEndian.PutUint64(d[19:27], hdr0)
+		d[27], d[28], d[29] = 0, 0, 8
+		binary.BigEndian.PutUint64(d[30:38], binary.LittleEndian.Uint64(s[8:16]))
+
+		binary.BigEndian.PutUint64(d[38:46], hdr0)
+		d[46], d[47], d[48] = 0, 0, 8
+		binary.BigEndian.PutUint64(d[49:57], binary.LittleEndian.Uint64(s[16:24]))
+
+		binary.BigEndian.PutUint64(d[57:65], hdr0)
+		d[65], d[66], d[67] = 0, 0, 8
+		binary.BigEndian.PutUint64(d[68:76], binary.LittleEndian.Uint64(s[24:32]))
+	}
+	for ; r < nRows; r++ {
 		row := out[r*rowStride : r*rowStride+rowStride]
 		binary.BigEndian.PutUint64(row[0:8], hdr0)
-		binary.BigEndian.PutUint32(row[7:11], 8)
+		row[8], row[9], row[10] = 0, 0, 8
 		binary.BigEndian.PutUint64(row[11:19], binary.LittleEndian.Uint64(src[r*8:r*8+8]))
 	}
 }

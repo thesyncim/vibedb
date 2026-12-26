@@ -75,7 +75,6 @@ func (p *vectoredPreDict) reset() {
 type VectoredRowBatchEncoder struct {
 	frame         []byte
 	preDict       []vectoredPreDict
-	fmtBuf        []byte
 	rowsEmitted   int64
 	framesFlushed int64
 }
@@ -83,15 +82,13 @@ type VectoredRowBatchEncoder struct {
 // NewVectoredRowBatchEncoder allocates a reusable 128 KiB PG v3 batch encoder.
 func NewVectoredRowBatchEncoder() *VectoredRowBatchEncoder {
 	return &VectoredRowBatchEncoder{
-		frame:  make([]byte, 0, VectoredRowFrameTarget+4096),
-		fmtBuf: make([]byte, 0, 64),
+		frame: make([]byte, 0, VectoredRowFrameTarget+4096),
 	}
 }
 
 // Reset clears counters and buffers while retaining all allocated capacities.
 func (e *VectoredRowBatchEncoder) Reset() {
 	e.frame = e.frame[:0]
-	e.fmtBuf = e.fmtBuf[:0]
 	e.rowsEmitted = 0
 	e.framesFlushed = 0
 }
@@ -142,6 +139,44 @@ func (e *VectoredRowBatchEncoder) EncodeBatchFormats(
 		return err
 	}
 
+	// Resolve uniform vs mixed format once per batch so hot inner loops never
+	// branch on per-column format codes.
+	uniform := true
+	uniformBin := false
+	var isBinStack [32]bool
+	var isBin []bool
+	if len(colFormats) == 0 {
+		uniformBin = false
+	} else if len(colFormats) == 1 {
+		if colFormats[0] != formatText && colFormats[0] != formatBinary {
+			return ErrVectoredBatchInvalid
+		}
+		uniformBin = colFormats[0] == formatBinary
+	} else {
+		if numCols <= len(isBinStack) {
+			isBin = isBinStack[:numCols]
+		} else {
+			isBin = make([]bool, numCols)
+		}
+		first := colFormats[0]
+		if first != formatText && first != formatBinary {
+			return ErrVectoredBatchInvalid
+		}
+		uniformBin = first == formatBinary
+		isBin[0] = uniformBin
+		for c := 1; c < numCols; c++ {
+			fc := colFormats[c]
+			if fc != formatText && fc != formatBinary {
+				return ErrVectoredBatchInvalid
+			}
+			b := fc == formatBinary
+			isBin[c] = b
+			if b != uniformBin {
+				uniform = false
+			}
+		}
+	}
+
 	// Ensure reusable per-column pre-formatted dictionary slabs.
 	if cap(e.preDict) < numCols {
 		e.preDict = make([]vectoredPreDict, numCols)
@@ -151,40 +186,26 @@ func (e *VectoredRowBatchEncoder) EncodeBatchFormats(
 
 	// Pre-format every VectoredDict column ONCE per batch and compute the
 	// worst-case fixed/dict row byte budget for single-check reservation.
-	maxFixedRow := 7 + numCols*4 // 'D' + len32 + colCount16 + null headers
+	maxFixedRow := 7 + numCols*4 // 'D' + len32 + colCount16 + null/length headers
 	var varBytesStack [8]int
 	varBytesCols := varBytesStack[:0]
 	varBytesOverflow := false
-	var isBinStack [32]bool
-	var isBin []bool
-	if numCols <= len(isBinStack) {
-		isBin = isBinStack[:numCols]
-	} else {
-		isBin = make([]bool, numCols)
-	}
 
 	for c := range numCols {
-		fc := formatText
-		if len(colFormats) == 1 {
-			fc = int(colFormats[0])
-		} else if len(colFormats) == numCols {
-			fc = int(colFormats[c])
+		binCol := uniformBin
+		if !uniform {
+			binCol = isBin[c]
 		}
-		if fc != formatText && fc != formatBinary {
-			return ErrVectoredBatchInvalid
-		}
-		isBin[c] = fc == formatBinary
-
 		col := &cols[c]
 		switch col.Kind {
 		case VectoredInt64:
-			if isBin[c] {
+			if binCol {
 				maxFixedRow += 8
 			} else {
 				maxFixedRow += 20 // max int64 digits including '-'
 			}
 		case VectoredFloat64:
-			if isBin[c] {
+			if binCol {
 				maxFixedRow += 8
 			} else {
 				maxFixedRow += 32 // generous bound for float8out shortest spelling
@@ -201,9 +222,7 @@ func (e *VectoredRowBatchEncoder) EncodeBatchFormats(
 			pd := &e.preDict[c]
 			pd.reset()
 			for _, entry := range col.Dict {
-				var l [4]byte
-				binary.BigEndian.PutUint32(l[:], uint32(len(entry)))
-				pd.data = append(pd.data, l[:]...)
+				pd.data = binary.BigEndian.AppendUint32(pd.data, uint32(len(entry)))
 				pd.data = append(pd.data, entry...)
 				if uint64(len(pd.data)) > math.MaxUint32 {
 					return ErrVectoredBatchInvalid
@@ -232,41 +251,39 @@ func (e *VectoredRowBatchEncoder) EncodeBatchFormats(
 			e.framesFlushed++
 			pos = 0
 		}
+		wBit := uint64(1) << (uint(r) & 63)
+		wIdx := r >> 6
 		need := maxFixedRow
 		if hasVarBytes {
-			wBit := uint64(1) << (uint(r) & 63)
-			wIdx := r >> 6
 			if !varBytesOverflow {
 				for _, c := range varBytesCols {
 					col := &cols[c]
 					if col.Nulls == nil || (col.Nulls[wIdx]&wBit) == 0 {
-						s0, s1 := col.Offsets[r], col.Offsets[r+1]
-						if s1 < s0 || int(s1) > len(col.Data) {
-							e.frame = buf[:0]
-							return ErrVectoredBatchInvalid
-						}
-						need += int(s1 - s0)
+						need += int(col.Offsets[r+1] - col.Offsets[r])
 					}
 				}
 			} else {
 				for c := range numCols {
 					col := &cols[c]
 					if col.Kind == VectoredBytes && (col.Nulls == nil || (col.Nulls[wIdx]&wBit) == 0) {
-						s0, s1 := col.Offsets[r], col.Offsets[r+1]
-						if s1 < s0 || int(s1) > len(col.Data) {
-							e.frame = buf[:0]
-							return ErrVectoredBatchInvalid
-						}
-						need += int(s1 - s0)
+						need += int(col.Offsets[r+1] - col.Offsets[r])
 					}
 				}
 			}
 		}
 		if len(buf)-pos < need {
-			grow := max(need, VectoredRowFrameTarget)
-			grown := make([]byte, pos, pos+grow)
-			copy(grown, buf[:pos])
-			buf = grown[:cap(grown)]
+			if pos > 0 {
+				if err := flush(buf[:pos]); err != nil {
+					e.frame = buf[:0]
+					return err
+				}
+				e.framesFlushed++
+				pos = 0
+			}
+			if len(buf) < need {
+				grown := make([]byte, 0, max(need, VectoredRowFrameTarget+4096))
+				buf = grown[:cap(grown)]
+			}
 		}
 
 		msgStart := pos
@@ -274,77 +291,143 @@ func (e *VectoredRowBatchEncoder) EncodeBatchFormats(
 		buf[pos+5] = colCountHi
 		buf[pos+6] = colCountLo
 		pos += 7
-		wBit := uint64(1) << (uint(r) & 63)
-		wIdx := r >> 6
 
-		for c := range numCols {
-			col := &cols[c]
-			if col.Nulls != nil && (col.Nulls[wIdx]&wBit) != 0 {
-				binary.BigEndian.PutUint32(buf[pos:pos+4], 0xffffffff)
-				pos += 4
-				continue
-			}
-			switch col.Kind {
-			case VectoredInt64:
-				v := col.Ints[r]
-				if isBin[c] {
-					binary.BigEndian.PutUint32(buf[pos:pos+4], 8)
-					binary.BigEndian.PutUint64(buf[pos+4:pos+12], uint64(v))
-					pos += 12
-				} else {
-					pos = writeInt64TextAt(buf, pos, v)
+		if uniform && uniformBin {
+			for c := range numCols {
+				col := &cols[c]
+				if col.Nulls != nil && (col.Nulls[wIdx]&wBit) != 0 {
+					binary.BigEndian.PutUint32(buf[pos:pos+4], 0xffffffff)
+					pos += 4
+					continue
 				}
-			case VectoredFloat64:
-				v := col.Floats[r]
-				if isBin[c] {
+				switch col.Kind {
+				case VectoredInt64:
 					binary.BigEndian.PutUint32(buf[pos:pos+4], 8)
-					binary.BigEndian.PutUint64(buf[pos+4:pos+12], math.Float64bits(v))
+					binary.BigEndian.PutUint64(buf[pos+4:pos+12], uint64(col.Ints[r]))
 					pos += 12
-				} else {
-					lenPos := pos
-					valStart := pos + 4
-					out := pginput.AppendFloat8(buf[:valStart], v)
-					if cap(out) != cap(buf) {
-						buf = out[:cap(out)]
-					}
-					pos = len(out)
-					binary.BigEndian.PutUint32(buf[lenPos:lenPos+4], uint32(pos-valStart))
-				}
-			case VectoredBool:
-				binary.BigEndian.PutUint32(buf[pos:pos+4], 1)
-				if isBin[c] {
+				case VectoredFloat64:
+					binary.BigEndian.PutUint32(buf[pos:pos+4], 8)
+					binary.BigEndian.PutUint64(buf[pos+4:pos+12], math.Float64bits(col.Floats[r]))
+					pos += 12
+				case VectoredBool:
+					binary.BigEndian.PutUint32(buf[pos:pos+4], 1)
 					if col.Bools[r] {
 						buf[pos+4] = 1
 					} else {
 						buf[pos+4] = 0
 					}
-				} else {
+					pos += 5
+				case VectoredBytes:
+					s0, s1 := col.Offsets[r], col.Offsets[r+1]
+					raw := col.Data[s0:s1]
+					binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(raw)))
+					pos += 4
+					pos += copy(buf[pos:], raw)
+				case VectoredDict:
+					code := col.Codes[r]
+					pd := &e.preDict[c]
+					pos += copy(buf[pos:], pd.data[pd.offsets[code]:pd.offsets[code+1]])
+				}
+			}
+		} else if uniform {
+			for c := range numCols {
+				col := &cols[c]
+				if col.Nulls != nil && (col.Nulls[wIdx]&wBit) != 0 {
+					binary.BigEndian.PutUint32(buf[pos:pos+4], 0xffffffff)
+					pos += 4
+					continue
+				}
+				switch col.Kind {
+				case VectoredInt64:
+					pos = writeInt64TextAt(buf, pos, col.Ints[r])
+				case VectoredFloat64:
+					lenPos := pos
+					valStart := pos + 4
+					out := pginput.AppendFloat8(buf[:valStart], col.Floats[r])
+					if cap(out) != cap(buf) {
+						buf = out[:cap(out)]
+					}
+					pos = len(out)
+					binary.BigEndian.PutUint32(buf[lenPos:lenPos+4], uint32(pos-valStart))
+				case VectoredBool:
+					binary.BigEndian.PutUint32(buf[pos:pos+4], 1)
 					if col.Bools[r] {
 						buf[pos+4] = 't'
 					} else {
 						buf[pos+4] = 'f'
 					}
+					pos += 5
+				case VectoredBytes:
+					s0, s1 := col.Offsets[r], col.Offsets[r+1]
+					raw := col.Data[s0:s1]
+					binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(raw)))
+					pos += 4
+					pos += copy(buf[pos:], raw)
+				case VectoredDict:
+					code := col.Codes[r]
+					pd := &e.preDict[c]
+					pos += copy(buf[pos:], pd.data[pd.offsets[code]:pd.offsets[code+1]])
 				}
-				pos += 5
-			case VectoredBytes:
-				s0 := col.Offsets[r]
-				s1 := col.Offsets[r+1]
-				if s1 < s0 || int(s1) > len(col.Data) {
-					e.frame = buf[:0]
-					return ErrVectoredBatchInvalid
+			}
+		} else {
+			for c := range numCols {
+				col := &cols[c]
+				if col.Nulls != nil && (col.Nulls[wIdx]&wBit) != 0 {
+					binary.BigEndian.PutUint32(buf[pos:pos+4], 0xffffffff)
+					pos += 4
+					continue
 				}
-				raw := col.Data[s0:s1]
-				binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(raw)))
-				pos += 4
-				pos += copy(buf[pos:], raw)
-			case VectoredDict:
-				code := col.Codes[r]
-				pd := &e.preDict[c]
-				if len(pd.offsets) == 0 || code >= uint32(len(pd.offsets)-1) {
-					e.frame = buf[:0]
-					return ErrVectoredBatchInvalid
+				switch col.Kind {
+				case VectoredInt64:
+					if isBin[c] {
+						binary.BigEndian.PutUint32(buf[pos:pos+4], 8)
+						binary.BigEndian.PutUint64(buf[pos+4:pos+12], uint64(col.Ints[r]))
+						pos += 12
+					} else {
+						pos = writeInt64TextAt(buf, pos, col.Ints[r])
+					}
+				case VectoredFloat64:
+					if isBin[c] {
+						binary.BigEndian.PutUint32(buf[pos:pos+4], 8)
+						binary.BigEndian.PutUint64(buf[pos+4:pos+12], math.Float64bits(col.Floats[r]))
+						pos += 12
+					} else {
+						lenPos := pos
+						valStart := pos + 4
+						out := pginput.AppendFloat8(buf[:valStart], col.Floats[r])
+						if cap(out) != cap(buf) {
+							buf = out[:cap(out)]
+						}
+						pos = len(out)
+						binary.BigEndian.PutUint32(buf[lenPos:lenPos+4], uint32(pos-valStart))
+					}
+				case VectoredBool:
+					binary.BigEndian.PutUint32(buf[pos:pos+4], 1)
+					if isBin[c] {
+						if col.Bools[r] {
+							buf[pos+4] = 1
+						} else {
+							buf[pos+4] = 0
+						}
+					} else {
+						if col.Bools[r] {
+							buf[pos+4] = 't'
+						} else {
+							buf[pos+4] = 'f'
+						}
+					}
+					pos += 5
+				case VectoredBytes:
+					s0, s1 := col.Offsets[r], col.Offsets[r+1]
+					raw := col.Data[s0:s1]
+					binary.BigEndian.PutUint32(buf[pos:pos+4], uint32(len(raw)))
+					pos += 4
+					pos += copy(buf[pos:], raw)
+				case VectoredDict:
+					code := col.Codes[r]
+					pd := &e.preDict[c]
+					pos += copy(buf[pos:], pd.data[pd.offsets[code]:pd.offsets[code+1]])
 				}
-				pos += copy(buf[pos:], pd.data[pd.offsets[code]:pd.offsets[code+1]])
 			}
 		}
 		binary.BigEndian.PutUint32(buf[msgStart+1:msgStart+5], uint32(pos-msgStart-1))
@@ -390,9 +473,46 @@ func validateVectoredCols(cols []VectoredColumn, rows, nullWords int) error {
 			if len(c.Offsets) < rows+1 {
 				return ErrVectoredBatchInvalid
 			}
+			dataLen := uint32(len(c.Data))
+			if uint64(len(c.Data)) > math.MaxUint32 {
+				return ErrVectoredBatchInvalid
+			}
+			offs := c.Offsets[:rows+1]
+			if c.Nulls == nil {
+				for r := range rows {
+					if offs[r+1] < offs[r] || offs[r+1] > dataLen {
+						return ErrVectoredBatchInvalid
+					}
+				}
+			} else {
+				nulls := c.Nulls
+				for r := range rows {
+					if (nulls[r>>6] & (uint64(1) << (uint(r) & 63))) == 0 {
+						if offs[r+1] < offs[r] || offs[r+1] > dataLen {
+							return ErrVectoredBatchInvalid
+						}
+					}
+				}
+			}
 		case VectoredDict:
 			if len(c.Codes) < rows {
 				return ErrVectoredBatchInvalid
+			}
+			dictLen := uint32(len(c.Dict))
+			codes := c.Codes[:rows]
+			if c.Nulls == nil {
+				for _, code := range codes {
+					if code >= dictLen {
+						return ErrVectoredBatchInvalid
+					}
+				}
+			} else {
+				nulls := c.Nulls
+				for r, code := range codes {
+					if (nulls[r>>6]&(uint64(1)<<(uint(r)&63))) == 0 && code >= dictLen {
+						return ErrVectoredBatchInvalid
+					}
+				}
 			}
 		default:
 			return ErrVectoredBatchInvalid

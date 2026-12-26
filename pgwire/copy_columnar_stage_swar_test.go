@@ -96,9 +96,51 @@ func TestCopyStageSWARParityAndFuzz(t *testing.T) {
 			if got := swarFindCSVSpecial(buf, delim, quote, esc); got != wantCS {
 				t.Fatalf("iter=%d csvSpecial got=%d want=%d", iter, got, wantCS)
 			}
-			// swarFindCSVRecord vs scanCSVRecord
-			if got, want := swarFindCSVRecord(buf, ',', quote, esc), scanCSVRecord(buf, ',', quote, esc); got != want {
-				t.Fatalf("iter=%d csvRecord got=%d want=%d esc=%q buf=%q", iter, got, want, esc, buf)
+			// swarFindCSVRecord vs scalar reference
+			wantCR := -1
+			inQ, atStart := false, true
+			for i := 0; i < len(buf); {
+				c := buf[i]
+				if inQ {
+					if c == esc {
+						if esc == quote {
+							if i+1 < len(buf) {
+								if buf[i+1] == quote {
+									i += 2
+									continue
+								}
+								inQ = false
+								i++
+								continue
+							}
+							break
+						}
+						if i+1 < len(buf) {
+							i += 2
+							continue
+						}
+						break
+					}
+					if c == quote {
+						inQ = false
+					}
+					i++
+					continue
+				}
+				if atStart && c == quote {
+					inQ, atStart = true, false
+					i++
+					continue
+				}
+				if c == '\n' {
+					wantCR = i
+					break
+				}
+				atStart = c == ','
+				i++
+			}
+			if got := swarFindCSVRecord(buf, ',', quote, esc); got != wantCR {
+				t.Fatalf("iter=%d csvRecord got=%d want=%d esc=%q buf=%q", iter, got, wantCR, esc, buf)
 			}
 		}
 	})
@@ -166,8 +208,15 @@ func TestCopyStageSWARParityAndFuzz(t *testing.T) {
 			case 3:
 				delim = 0x0e
 			}
-			if got, want := swarFindTextEscape(buf, delim), findCopyTextSpecial(buf, delim); got != want {
-				t.Fatalf("iter=%d delim=0x%02x got=%d want=%d buf=%q", iter, delim, got, want, buf)
+			wantTE := -1
+			for i, c := range buf {
+				if c == '\\' || c == delim || (c >= '\b' && c <= '\r') {
+					wantTE = i
+					break
+				}
+			}
+			if got := swarFindTextEscape(buf, delim); got != wantTE {
+				t.Fatalf("iter=%d delim=0x%02x got=%d want=%d buf=%q", iter, delim, got, wantTE, buf)
 			}
 		}
 	})
