@@ -6,6 +6,7 @@ import (
 	"math/bits"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // JoinStrategy identifies the distributed/local physical join algorithm
@@ -436,6 +437,80 @@ const (
 	defaultMaxCsgCmpPairs    = 100_000
 )
 
+var dphypScratchPool = sync.Pool{New: func() any { return new(dphypScratch) }}
+
+type dphypScratch struct {
+	adjInline   [16]RelMask
+	binaryAdj   []RelMask
+	predsInline [8]JoinEdgeInput
+	dpInline    [64]*JoinTreeNode
+	dpFlatBuf   []*JoinTreeNode
+	dpTable     []dphypDPSlot
+	dpDirty     []uint32
+	dpDirtyAll  bool
+	dpLen       int
+	hyperEdges  []int
+	normEdges   []JoinHyperedge
+	leafSlab    []JoinTreeNode
+	leaves      []*JoinTreeNode
+	arena       joinNodeArena
+	solver      dphypSolver
+}
+
+func (sc *dphypScratch) resetAndRelease(n int) {
+	if n > 0 && n <= len(sc.leafSlab) {
+		clear(sc.leafSlab[:n])
+	}
+	if n > 0 && n <= len(sc.leaves) {
+		clear(sc.leaves[:n])
+	}
+	if sc.dpLen > 0 {
+		if n <= 6 {
+			clear(sc.dpInline[:sc.dpLen])
+		} else if sc.dpLen <= len(sc.dpFlatBuf) {
+			clear(sc.dpFlatBuf[:sc.dpLen])
+		}
+	}
+	sc.dpLen = 0
+	if sc.dpDirtyAll || len(sc.dpDirty)*4 >= len(sc.dpTable) {
+		clear(sc.dpTable)
+	} else {
+		for _, pos := range sc.dpDirty {
+			sc.dpTable[pos] = dphypDPSlot{}
+		}
+	}
+	sc.dpDirty = sc.dpDirty[:0]
+	sc.dpDirtyAll = false
+	if n <= len(sc.adjInline) {
+		clear(sc.adjInline[:n])
+	} else if n <= len(sc.binaryAdj) {
+		clear(sc.binaryAdj[:n])
+	}
+	sc.hyperEdges = sc.hyperEdges[:0]
+	clear(sc.normEdges)
+	sc.normEdges = sc.normEdges[:0]
+	sc.solver.predsBuf = sc.solver.predsBuf[:0]
+	sc.arena.reset()
+	sc.solver.hg = JoinHypergraph{}
+	sc.solver.leaves = nil
+	sc.solver.dpFlat = nil
+	sc.solver.dpTable = nil
+	sc.solver.dpDirty = nil
+	sc.solver.hyperEdges = nil
+	dphypScratchPool.Put(sc)
+}
+
+func buildOwnedLeaves(hg JoinHypergraph) []*JoinTreeNode {
+	n := len(hg.Relations)
+	leafSlab := make([]JoinTreeNode, n)
+	leaves := make([]*JoinTreeNode, n)
+	for i := range n {
+		leafSlab[i] = buildLeafJoinNodeValue(i, hg.Relations[i], hg.Config, hg.Objective)
+		leaves[i] = &leafSlab[i]
+	}
+	return leaves
+}
+
 // PlanJoinTree enumerates optimal bushy physical join trees over hg.
 // For N <= DPhypMaxRelations (default 16) it executes Moerkotte & Neumann's
 // exact DPhyp algorithm over the hypergraph (supporting bushy trees,
@@ -461,73 +536,117 @@ func PlanJoinTree(hg JoinHypergraph) JoinTreePlan {
 		hg.MaxCsgCmpPairs = defaultMaxCsgCmpPairs
 	}
 
-	leafSlab := make([]JoinTreeNode, n)
-	leaves := make([]*JoinTreeNode, n)
-	for i := range n {
-		leafSlab[i] = buildLeafJoinNodeValue(i, hg.Relations[i], hg.Config, hg.Objective)
-		leaves[i] = &leafSlab[i]
-	}
 	if n == 1 {
+		leaf := buildLeafJoinNodeValue(0, hg.Relations[0], hg.Config, hg.Objective)
 		return JoinTreePlan{
-			Root:      leaves[0],
+			Root:      &leaf,
 			Algorithm: "dphyp",
 			Subplans:  1,
 		}
 	}
 
-	// Normalize hyperedges so Left/Right/TES are always populated.
-	edges := normalizeHyperedges(hg.Edges, n)
-	hg.Edges = edges
-
 	if n <= hg.DPhypMaxRelations {
-		solver := dphypSolver{
-			hg:     hg,
-			n:      n,
-			leaves: leaves,
+		sc := dphypScratchPool.Get().(*dphypScratch)
+		if cap(sc.leafSlab) < n {
+			sc.leafSlab = make([]JoinTreeNode, n)
+		} else {
+			sc.leafSlab = sc.leafSlab[:n]
 		}
+		if cap(sc.leaves) < n {
+			sc.leaves = make([]*JoinTreeNode, n)
+		} else {
+			sc.leaves = sc.leaves[:n]
+		}
+		for i := range n {
+			sc.leafSlab[i] = buildLeafJoinNodeValue(i, hg.Relations[i], hg.Config, hg.Objective)
+			sc.leaves[i] = &sc.leafSlab[i]
+		}
+
+		sc.normEdges = normalizeHyperedgesInto(sc.normEdges[:0], hg.Edges, n)
+		hgDPhyp := hg
+		hgDPhyp.Edges = sc.normEdges
+
+		var dpFlat []*JoinTreeNode
+		var dpTable []dphypDPSlot
 		if n <= 6 {
-			solver.dpFlat = solver.dpInline[:1<<uint(n)]
+			size := 1 << uint(n)
+			dpFlat = sc.dpInline[:size]
+			sc.dpLen = size
 		} else if n <= dphypFlatMaxRelations {
-			solver.dpFlat = make([]*JoinTreeNode, 1<<uint(n))
+			size := 1 << uint(n)
+			if cap(sc.dpFlatBuf) < size {
+				sc.dpFlatBuf = make([]*JoinTreeNode, size)
+			} else {
+				sc.dpFlatBuf = sc.dpFlatBuf[:size]
+			}
+			dpFlat = sc.dpFlatBuf
+			sc.dpLen = size
 		} else {
-			solver.dpTable = make([]dphypDPSlot, nextIndexPow2(min(1<<min(n, 12), 4096)))
+			if len(sc.dpTable) == 0 {
+				sc.dpTable = make([]dphypDPSlot, nextIndexPow2(min(1<<min(n, 12), 256)))
+			}
+			dpTable = sc.dpTable
+			sc.dpDirty = sc.dpDirty[:0]
+			sc.dpDirtyAll = false
 		}
-		if n <= 16 {
-			var adjBuf [16]RelMask
-			for i := range edges {
-				e := &edges[i]
-				if e.Left.Count() == 1 && e.Right.Count() == 1 {
-					u := e.Left.LowestBit()
-					v := e.Right.LowestBit()
-					adjBuf[u] |= SingletonRel(v)
-					adjBuf[v] |= SingletonRel(u)
-				} else {
-					solver.hyperEdges = append(solver.hyperEdges, i)
-				}
-			}
-			if plan, ok := solver.solve(adjBuf[:n]); ok {
-				return plan
-			}
+
+		var binaryAdj []RelMask
+		if n <= len(sc.adjInline) {
+			binaryAdj = sc.adjInline[:n]
 		} else {
-			binaryAdj := make([]RelMask, n)
-			for i := range edges {
-				e := &edges[i]
-				if e.Left.Count() == 1 && e.Right.Count() == 1 {
-					u := e.Left.LowestBit()
-					v := e.Right.LowestBit()
-					binaryAdj[u] |= SingletonRel(v)
-					binaryAdj[v] |= SingletonRel(u)
-				} else {
-					solver.hyperEdges = append(solver.hyperEdges, i)
-				}
+			if cap(sc.binaryAdj) < n {
+				sc.binaryAdj = make([]RelMask, n)
+			} else {
+				sc.binaryAdj = sc.binaryAdj[:n]
 			}
-			if plan, ok := solver.solve(binaryAdj); ok {
-				return plan
+			binaryAdj = sc.binaryAdj
+		}
+
+		hyperEdges := sc.hyperEdges[:0]
+		for i := range sc.normEdges {
+			e := &sc.normEdges[i]
+			if e.Left.Count() == 1 && e.Right.Count() == 1 {
+				u := e.Left.LowestBit()
+				v := e.Right.LowestBit()
+				binaryAdj[u] |= SingletonRel(v)
+				binaryAdj[v] |= SingletonRel(u)
+			} else {
+				hyperEdges = append(hyperEdges, i)
 			}
 		}
+		sc.hyperEdges = hyperEdges
+
+		predsBuf := sc.solver.predsBuf[:0]
+		if cap(predsBuf) == 0 {
+			predsBuf = sc.predsInline[:0]
+		}
+		sc.solver = dphypSolver{
+			hg:         hgDPhyp,
+			n:          n,
+			dpFlat:     dpFlat,
+			dpTable:    dpTable,
+			dpDirty:    sc.dpDirty[:0],
+			hyperEdges: hyperEdges,
+			leaves:     sc.leaves,
+			arena:      sc.arena,
+			predsBuf:   predsBuf,
+		}
+		plan, ok := sc.solver.solve(binaryAdj)
+		// Sync arena/dpTable/dpDirty back so release clears and pools grown slices.
+		sc.arena = sc.solver.arena
+		sc.dpTable = sc.solver.dpTable
+		sc.dpDirty = sc.solver.dpDirty
+		sc.dpDirtyAll = sc.solver.dpDirtyAll
+		if ok {
+			plan.Root = cloneJoinTreeOwned(plan.Root)
+			sc.resetAndRelease(n)
+			return plan
+		}
+		sc.resetAndRelease(n)
 	}
 
-	return planJoinTreeGOO(hg, leaves)
+	hg.Edges = normalizeHyperedgesInto(make([]JoinHyperedge, 0, len(hg.Edges)), hg.Edges, n)
+	return planJoinTreeGOO(hg, buildOwnedLeaves(hg))
 }
 
 const dphypFlatMaxRelations = 12
@@ -720,8 +839,12 @@ func extractEdgeSideSets(e JoinHyperedge, n int) (leftSet, rightSet ColSet) {
 	return leftSet, rightSet
 }
 
-func normalizeHyperedges(edges []JoinHyperedge, n int) []JoinHyperedge {
-	out := make([]JoinHyperedge, 0, len(edges))
+func normalizeHyperedgesInto(out []JoinHyperedge, edges []JoinHyperedge, n int) []JoinHyperedge {
+	if cap(out) < len(edges) {
+		out = make([]JoinHyperedge, 0, len(edges))
+	} else {
+		out = out[:0]
+	}
 	for _, e := range edges {
 		leftSet, rightSet := extractEdgeSideSets(e, n)
 		if leftSet.Empty() || rightSet.Empty() || leftSet.Overlaps(rightSet) {
@@ -750,46 +873,175 @@ func normalizeHyperedges(edges []JoinHyperedge, n int) []JoinHyperedge {
 	return out
 }
 
+type chunkBuf[T any] struct {
+	head   []T
+	chunks [][]T
+	at     int
+	used   int
+}
+
+func (c *chunkBuf[T]) alloc(n, minFirst int) []T {
+	if n <= 0 {
+		return nil
+	}
+	if c.head == nil {
+		size := max(minFirst, 32)
+		for size < n {
+			size *= 2
+		}
+		c.head = make([]T, size)
+		c.used = n
+		return c.head[:n:n]
+	}
+	if c.at == 0 {
+		if n <= len(c.head)-c.used {
+			start := c.used
+			c.used += n
+			return c.head[start:c.used:c.used]
+		}
+		c.at, c.used = 1, 0
+	}
+	for c.at <= len(c.chunks) {
+		chunk := c.chunks[c.at-1]
+		if n <= len(chunk)-c.used {
+			start := c.used
+			c.used += n
+			return chunk[start:c.used:c.used]
+		}
+		c.at++
+		c.used = 0
+	}
+	size := len(c.head) * 2
+	if len(c.chunks) != 0 {
+		size = len(c.chunks[len(c.chunks)-1]) * 2
+	}
+	for size < n {
+		size *= 2
+	}
+	chunk := make([]T, size)
+	c.chunks = append(c.chunks, chunk)
+	c.used = n
+	return chunk[:n:n]
+}
+
+func (c *chunkBuf[T]) reset() {
+	if c.head == nil {
+		return
+	}
+	if c.at == 0 {
+		if c.used > 0 {
+			clear(c.head[:c.used])
+		}
+	} else {
+		clear(c.head)
+		for i := 0; i < c.at-1 && i < len(c.chunks); i++ {
+			clear(c.chunks[i])
+		}
+		if c.at-1 < len(c.chunks) && c.used > 0 {
+			clear(c.chunks[c.at-1][:c.used])
+		}
+	}
+	c.at = 0
+	c.used = 0
+}
+
 type joinNodeArena struct {
-	nodes []JoinTreeNode
-	edges []JoinEdgeInput
-	cols  []string
+	nodes chunkBuf[JoinTreeNode]
+	edges chunkBuf[JoinEdgeInput]
+	cols  chunkBuf[string]
 }
 
 func (a *joinNodeArena) allocNode() *JoinTreeNode {
-	if len(a.nodes) == cap(a.nodes) {
-		nextCap := max(32, cap(a.nodes)*2)
-		a.nodes = make([]JoinTreeNode, 0, nextCap)
-	}
-	idx := len(a.nodes)
-	a.nodes = a.nodes[:idx+1]
-	return &a.nodes[idx]
+	return &a.nodes.alloc(1, 64)[0]
 }
 
 func (a *joinNodeArena) copyEdges(preds []JoinEdgeInput) []JoinEdgeInput {
 	if len(preds) == 0 {
 		return nil
 	}
-	if len(a.edges)+len(preds) > cap(a.edges) {
-		nextCap := max(len(preds)*2, max(32, cap(a.edges)*2))
-		a.edges = make([]JoinEdgeInput, 0, nextCap)
-	}
-	start := len(a.edges)
-	a.edges = append(a.edges, preds...)
-	return a.edges[start : start+len(preds) : start+len(preds)]
+	dst := a.edges.alloc(len(preds), 64)
+	copy(dst, preds)
+	return dst
 }
 
 func (a *joinNodeArena) copyStrings(vals []string) []string {
 	if len(vals) == 0 {
 		return nil
 	}
-	if len(a.cols)+len(vals) > cap(a.cols) {
-		nextCap := max(len(vals)*2, max(32, cap(a.cols)*2))
-		a.cols = make([]string, 0, nextCap)
+	dst := a.cols.alloc(len(vals), 32)
+	copy(dst, vals)
+	return dst
+}
+
+func (a *joinNodeArena) reset() {
+	a.nodes.reset()
+	a.edges.reset()
+	a.cols.reset()
+}
+
+func cloneJoinTreeOwned(root *JoinTreeNode) *JoinTreeNode {
+	if root == nil {
+		return nil
 	}
-	start := len(a.cols)
-	a.cols = append(a.cols, vals...)
-	return a.cols[start : start+len(vals) : start+len(vals)]
+	var numNodes, numEdges, numCols int
+	var count func(*JoinTreeNode)
+	count = func(n *JoinTreeNode) {
+		if n == nil {
+			return
+		}
+		numNodes++
+		if !n.IsLeaf {
+			numEdges += len(n.Edges)
+			numCols += len(n.OutputDistCols) + len(n.OutputOrdering)
+			count(n.Left)
+			count(n.Right)
+		}
+	}
+	count(root)
+	nodes := make([]JoinTreeNode, numNodes)
+	var edges []JoinEdgeInput
+	if numEdges > 0 {
+		edges = make([]JoinEdgeInput, numEdges)
+	}
+	var cols []string
+	if numCols > 0 {
+		cols = make([]string, numCols)
+	}
+	ni, ei, ci := 0, 0, 0
+	var clone func(*JoinTreeNode) *JoinTreeNode
+	clone = func(n *JoinTreeNode) *JoinTreeNode {
+		if n == nil {
+			return nil
+		}
+		dst := &nodes[ni]
+		ni++
+		*dst = *n
+		if n.IsLeaf {
+			return dst
+		}
+		if len(n.Edges) > 0 {
+			end := ei + len(n.Edges)
+			copy(edges[ei:end], n.Edges)
+			dst.Edges = edges[ei:end:end]
+			ei = end
+		}
+		if len(n.OutputDistCols) > 0 {
+			end := ci + len(n.OutputDistCols)
+			copy(cols[ci:end], n.OutputDistCols)
+			dst.OutputDistCols = cols[ci:end:end]
+			ci = end
+		}
+		if len(n.OutputOrdering) > 0 {
+			end := ci + len(n.OutputOrdering)
+			copy(cols[ci:end], n.OutputOrdering)
+			dst.OutputOrdering = cols[ci:end:end]
+			ci = end
+		}
+		dst.Left = clone(n.Left)
+		dst.Right = clone(n.Right)
+		return dst
+	}
+	return clone(root)
 }
 
 type dphypDPSlot struct {
@@ -800,9 +1052,10 @@ type dphypDPSlot struct {
 type dphypSolver struct {
 	hg         JoinHypergraph
 	n          int
-	dpInline   [64]*JoinTreeNode
 	dpFlat     []*JoinTreeNode
 	dpTable    []dphypDPSlot
+	dpDirty    []uint32
+	dpDirtyAll bool
 	dpCount    int
 	hyperEdges []int
 	subplans   int
@@ -855,6 +1108,8 @@ func (s *dphypSolver) growDPTable() {
 		next[pos] = slot
 	}
 	s.dpTable = next
+	s.dpDirty = s.dpDirty[:0]
+	s.dpDirtyAll = true
 }
 
 func (s *dphypSolver) setDP(mask RelMask, node *JoinTreeNode) {
@@ -875,6 +1130,9 @@ func (s *dphypSolver) setDP(mask RelMask, node *JoinTreeNode) {
 			slot.mask = mask
 			slot.node = node
 			s.dpCount++
+			if !s.dpDirtyAll {
+				s.dpDirty = append(s.dpDirty, uint32(pos))
+			}
 			if node != nil {
 				s.subplans++
 			}
@@ -1198,10 +1456,11 @@ func planJoinTreeGOO(hg JoinHypergraph, leaves []*JoinTreeNode) JoinTreePlan {
 	// relToTree[r] gives the current index in trees containing relation r.
 	// Intrusive linked lists (headRel/tailRel/nextRel) track members per tree
 	// without allocating per-tree slices.
-	relToTree := make([]int, n)
-	headRel := make([]int, n)
-	tailRel := make([]int, n)
-	nextRel := make([]int, n)
+	intSlab := make([]int, 4*n)
+	relToTree := intSlab[:n]
+	headRel := intSlab[n : 2*n]
+	tailRel := intSlab[2*n : 3*n]
+	nextRel := intSlab[3*n : 4*n]
 	treeSets := make([]ColSet, n)
 	for i := 0; i < n; i++ {
 		relToTree[i] = i
@@ -1340,10 +1599,9 @@ func planJoinTreeGOO(hg JoinHypergraph, leaves []*JoinTreeNode) JoinTreePlan {
 	}
 	accums := make([]pairAccum, 0, len(edges))
 	pairOrder := make([]pairKey, 0, len(edges))
-	arena := joinNodeArena{
-		nodes: make([]JoinTreeNode, 0, max(1, n-1)),
-		edges: make([]JoinEdgeInput, 0, max(1, len(edges))),
-	}
+	arena := joinNodeArena{}
+	arena.nodes.head = make([]JoinTreeNode, max(1, n-1))
+	arena.edges.head = make([]JoinEdgeInput, max(1, len(edges)))
 
 	pairs := 0
 	for len(trees) > 1 {
