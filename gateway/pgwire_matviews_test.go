@@ -28,38 +28,40 @@ import (
 
 func TestMatViewReadRewritingAndTransparency(t *testing.T) {
 	reg := newDistributedViewRegistry(nil)
-	reg.views["mv_pop"] = sqldriver.ViewInfo{
-		Name:         "mv_pop",
-		Query:        "SELECT id, cat, price FROM items",
-		Outputs:      []string{"item_id", "cat", "price"},
-		Materialized: true,
-		Populated:    true,
-		BackingTable: "__vibedb_mv_mv_pop_12345678_g1",
-	}
-	reg.views["mv_empty"] = sqldriver.ViewInfo{
-		Name:         "mv_empty",
-		Query:        "SELECT id, cat FROM items",
-		Outputs:      []string{"id", "cat"},
-		Materialized: true,
-		Populated:    false,
-		BackingTable: "__vibedb_mv_mv_empty_87654321_g1",
-	}
-	reg.views["v_over_pop"] = sqldriver.ViewInfo{
-		Name:  "v_over_pop",
-		Query: "SELECT item_id, price FROM mv_pop WHERE cat = 'books'",
-	}
-	reg.views["v_over_empty"] = sqldriver.ViewInfo{
-		Name:  "v_over_empty",
-		Query: "SELECT id FROM mv_empty",
-	}
-	reg.views["mv_over_empty"] = sqldriver.ViewInfo{
-		Name:         "mv_over_empty",
-		Query:        "SELECT id FROM mv_empty",
-		Outputs:      []string{"id"},
-		Materialized: true,
-		Populated:    true,
-		BackingTable: "__vibedb_mv_mv_over_empty_abcdef01_g1",
-	}
+	reg.views.replaceAll([]sqldriver.ViewInfo{
+		{
+			Name:         "mv_pop",
+			Query:        "SELECT id, cat, price FROM items",
+			Outputs:      []string{"item_id", "cat", "price"},
+			Materialized: true,
+			Populated:    true,
+			BackingTable: "__vibedb_mv_mv_pop_12345678_g1",
+		},
+		{
+			Name:         "mv_empty",
+			Query:        "SELECT id, cat FROM items",
+			Outputs:      []string{"id", "cat"},
+			Materialized: true,
+			Populated:    false,
+			BackingTable: "__vibedb_mv_mv_empty_87654321_g1",
+		},
+		{
+			Name:  "v_over_pop",
+			Query: "SELECT item_id, price FROM mv_pop WHERE cat = 'books'",
+		},
+		{
+			Name:  "v_over_empty",
+			Query: "SELECT id FROM mv_empty",
+		},
+		{
+			Name:         "mv_over_empty",
+			Query:        "SELECT id FROM mv_empty",
+			Outputs:      []string{"id"},
+			Materialized: true,
+			Populated:    true,
+			BackingTable: "__vibedb_mv_mv_over_empty_abcdef01_g1",
+		},
+	})
 
 	// 1. Single-table SELECT * on populated matview inlines directly and hides __vibedb_mv_row.
 	got, changed, err := expandViewText(`SELECT * FROM mv_pop WHERE cat = 'books'`, reg.expandViews)

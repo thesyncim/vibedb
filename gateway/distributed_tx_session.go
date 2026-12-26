@@ -47,24 +47,31 @@ func EncodeDistributedNumberKey(table, number string) []byte {
 	return EncodeDistributedOrderedKey(table, ordered)
 }
 
+// AppendDistributedOrderedKey appends (table, orderedKey) to dst, where
+// orderedKey is the orderedkey tuple of the row's primary key. The NUL after
+// the table separator keeps every row key inside AppendDistributedTablePrefix(dst, table).
+func AppendDistributedOrderedKey(dst []byte, table string, orderedKey []byte) []byte {
+	dst = append(dst, table...)
+	dst = append(dst, 0, 0)
+	return append(dst, orderedKey...)
+}
+
 // EncodeDistributedOrderedKey encodes (table, orderedKey), where orderedKey is
 // the orderedkey tuple of the row's primary key. The NUL after the table
 // separator keeps every row key inside EncodeDistributedTablePrefix(table).
 func EncodeDistributedOrderedKey(table string, orderedKey []byte) []byte {
-	key := make([]byte, len(table)+2+len(orderedKey))
-	copy(key, table)
-	key[len(table)] = 0
-	key[len(table)+1] = 0
-	copy(key[len(table)+2:], orderedKey)
-	return key
+	return AppendDistributedOrderedKey(make([]byte, 0, len(table)+2+len(orderedKey)), table, orderedKey)
+}
+
+// AppendDistributedTablePrefix appends the byte prefix matching all keys of table to dst.
+func AppendDistributedTablePrefix(dst []byte, table string) []byte {
+	dst = append(dst, table...)
+	return append(dst, 0)
 }
 
 // EncodeDistributedTablePrefix returns the byte prefix matching all keys of table.
 func EncodeDistributedTablePrefix(table string) []byte {
-	prefix := make([]byte, len(table)+1)
-	copy(prefix, table)
-	prefix[len(table)] = 0
-	return prefix
+	return AppendDistributedTablePrefix(make([]byte, 0, len(table)+1), table)
 }
 
 // DecodeDistributedKey splits an encoded row key into its table and, for a
@@ -95,13 +102,33 @@ func splitDistributedKey(encoded []byte) (table string, orderedKey []byte, ok bo
 	return byteview.String(encoded[:sep]), encoded[sep+2:], true
 }
 
+func appendOrderedTupleKey(dst []byte, scalars []distribution.Scalar) ([]byte, error) {
+	key, ok := appendReplicatedSQLTupleKey(dst, scalars)
+	if !ok || len(key) == len(dst) {
+		return dst, ErrReplicatedTransaction
+	}
+	return key, nil
+}
+
 func encodeOrderedTupleKey(scalars []distribution.Scalar) ([]byte, error) {
 	var buf [replication.MaxMutationKeyBytes]byte
-	key, ok := appendReplicatedSQLTupleKey(buf[:0], scalars)
-	if !ok || len(key) == 0 {
-		return nil, ErrReplicatedTransaction
+	key, err := appendOrderedTupleKey(buf[:0], scalars)
+	if err != nil {
+		return nil, err
 	}
 	return bytes.Clone(key), nil
+}
+
+// appendTableDistributedKey appends the stored key of a row to dst and returns
+// the appended key and the "\x00"+tuple string rows are matched by.
+func appendTableDistributedKey(dst []byte, table string, orderedKey []byte) ([]byte, string, error) {
+	if len(orderedKey) == 0 {
+		return dst, "", ErrReplicatedTransaction
+	}
+	start := len(dst)
+	dst = AppendDistributedOrderedKey(dst, table, orderedKey)
+	key := dst[start:]
+	return dst, byteview.String(key[len(table)+1:]), nil
 }
 
 // encodeTableDistributedKey returns the stored key of a row and the
@@ -1141,14 +1168,16 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 		if !fullText && len(tables) == 1 && tree != nil && tree.With == nil && tree.Set == nil &&
 			len(tree.From) == 1 && tree.From[0].Kind == sqlast.RelationTable &&
 			!dmlExprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointers) {
-			if orderedKey, ok := exactPrimaryKeyFromExpr(tree.Where, pkCols, args); ok {
+			var ordBuf [replication.MaxMutationKeyBytes]byte
+			if orderedKey, ok := appendExactPrimaryKeyFromExpr(ordBuf[:0], tree.Where, pkCols, args); ok {
 				groupID, _, routeErr := s.routeTableKey(snap, table, orderedKey)
 				if routeErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, routeErr
 				}
 				addGroup(groupID)
 				pointLookup = true
-				key, pkKey, keyErr := encodeTableDistributedKey(table, orderedKey)
+				var keyBuf [replication.MaxMutationKeyBytes + 128]byte
+				key, pkKey, keyErr := appendTableDistributedKey(keyBuf[:0], table, orderedKey)
 				if keyErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, keyErr
 				}
@@ -1160,7 +1189,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 					if !compiled.RequiresCatalog() && compiled.NumJoins() == 0 {
 						return runPointRead(compiled, doc, args, execOpts)
 					}
-					rows = append(rows, distributedCandidateRow{pk: pkKey, doc: doc})
+					rows = append(rows, distributedCandidateRow{pk: strings.Clone(pkKey), doc: doc})
 				}
 			}
 		}
@@ -1333,19 +1362,30 @@ func exprHasSubquery(expr *sqlast.Expr) bool {
 // exactPrimaryKeyFromExpr returns the orderedkey tuple an expression pins the
 // primary key to, if it pins every key column to one value.
 func exactPrimaryKeyFromExpr(expr *sqlast.Expr, pkCols []string, args []any) ([]byte, bool) {
-	if expr == nil || len(pkCols) == 0 || len(pkCols) > distribution.KeyspaceWidth {
+	var buf [replication.MaxMutationKeyBytes]byte
+	key, ok := appendExactPrimaryKeyFromExpr(buf[:0], expr, pkCols, args)
+	if !ok {
 		return nil, false
+	}
+	return bytes.Clone(key), true
+}
+
+// appendExactPrimaryKeyFromExpr appends the orderedkey tuple an expression pins
+// the primary key to into dst, avoiding heap allocation when dst is stack-backed.
+func appendExactPrimaryKeyFromExpr(dst []byte, expr *sqlast.Expr, pkCols []string, args []any) ([]byte, bool) {
+	if expr == nil || len(pkCols) == 0 || len(pkCols) > distribution.KeyspaceWidth {
+		return dst, false
 	}
 	if len(pkCols) == 1 {
 		scalar, _, ok := extractExactPKFromExpr(expr, pkCols[0], args)
 		if !ok {
-			return nil, false
+			return dst, false
 		}
 		var one [1]distribution.Scalar
 		one[0] = scalar
-		orderedKey, err := encodeOrderedTupleKey(one[:])
+		orderedKey, err := appendOrderedTupleKey(dst, one[:])
 		if err != nil {
-			return nil, false
+			return dst, false
 		}
 		return orderedKey, true
 	}
@@ -1408,16 +1448,16 @@ func exactPrimaryKeyFromExpr(expr *sqlast.Expr, pkCols []string, args []any) ([]
 	}
 	collect(expr)
 	if conflict {
-		return nil, false
+		return dst, false
 	}
 	for _, ok := range found {
 		if !ok {
-			return nil, false
+			return dst, false
 		}
 	}
-	orderedKey, err := encodeOrderedTupleKey(scalars)
+	orderedKey, err := appendOrderedTupleKey(dst, scalars)
 	if err != nil {
-		return nil, false
+		return dst, false
 	}
 	return orderedKey, true
 }
@@ -1573,7 +1613,8 @@ func extractDistributedPrimaryKey(doc []byte, pkPointers []string) ([]byte, stri
 // The scan buffers may be reused immediately after UpdateTables returns.
 // Avoid rebuilding a persistent tree and a chunk for every visible document.
 func (s *DistributedTxSession) loadSearchCorpus(ctx context.Context, table string, shards []distributedShardTarget, col *store.Table, opts query.ExecOptions) error {
-	prefix := EncodeDistributedTablePrefix(table)
+	var prefixBuf [128]byte
+	prefix := AppendDistributedTablePrefix(prefixBuf[:0], table)
 	var scratch distributedtxn.ScanScratch
 	var cursor distributedtxn.ScanCursor
 	var charged, sourceBytes int64

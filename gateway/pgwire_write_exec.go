@@ -50,8 +50,7 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 	// Writes targeting a table created, altered, truncated, or dropped inside
 	// the current DDL transaction execute against the session's shadow state.
 	if s.state == driver.SessionInTransaction && s.txDDL != nil &&
-		(p.txDDLTarget || s.txDDL.createdTables[p.table] || s.txDDL.alteredTables[p.table] ||
-			s.txDDL.truncatedTables[p.table] || s.txDDL.droppedTables[p.table]) {
+		(p.txDDLTarget || s.txDDL.tableNeedsTxDDLWrite(p.table)) {
 		if s.backend.Executor.catalog.Current().declaredTableConstraints(p.table).HasRowActions() {
 			return driver.Result{}, nil, errTriggerNeedsInteractive
 		}

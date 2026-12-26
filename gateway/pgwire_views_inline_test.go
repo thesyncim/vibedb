@@ -377,77 +377,77 @@ func runSessionQuery(
 
 func TestTransparentViewInlineRewriteUnit(t *testing.T) {
 	reg := newDistributedViewRegistry(nil)
-	reg.views = map[string]sqldriver.ViewInfo{
-		"active_users": {
+	reg.views.replaceAll([]sqldriver.ViewInfo{
+		{
 			Name:  "active_users",
 			Query: `SELECT id, name, tenant_id, status, tier FROM users WHERE status = 'active'`,
 		},
-		"all_users": {
+		{
 			Name:  "all_users",
 			Query: `SELECT * FROM users WHERE status = 'active'`,
 		},
-		"or_users": {
+		{
 			Name:  "or_users",
 			Query: `SELECT id, name, status, tier FROM users WHERE status = 'active' OR status = 'x'`,
 		},
-		"aliased_source_view": {
+		{
 			Name:  "aliased_source_view",
 			Query: `SELECT u.id, u.name, u.tier FROM users AS u WHERE u.status = 'active'`,
 		},
-		"active_gold": {
+		{
 			Name:  "active_gold",
 			Query: `SELECT id, name FROM active_users WHERE tier = 'gold'`,
 		},
-		"tier3_view": {
+		{
 			Name:  "tier3_view",
 			Query: `SELECT id FROM active_gold WHERE id > 10`,
 		},
-		"renamed_view": {
+		{
 			Name:    "renamed_view",
 			Columns: []string{"uid", "uname"},
 			Query:   `SELECT id, name FROM users WHERE status = 'active'`,
 		},
-		"grouped_view": {
+		{
 			Name:  "grouped_view",
 			Query: `SELECT tenant_id, COUNT(*) AS cnt FROM users GROUP BY tenant_id`,
 		},
-		"limited_view": {
+		{
 			Name:  "limited_view",
 			Query: `SELECT id, name FROM users ORDER BY id LIMIT 5`,
 		},
-		"distinct_view": {
+		{
 			Name:  "distinct_view",
 			Query: `SELECT DISTINCT tenant_id FROM users`,
 		},
-		"distinct_on_view": {
+		{
 			Name:  "distinct_on_view",
 			Query: `SELECT DISTINCT ON (tenant_id) tenant_id, id FROM users ORDER BY tenant_id, id`,
 		},
-		"joined_view": {
+		{
 			Name:  "joined_view",
 			Query: `SELECT u.id, o.total FROM users u JOIN orders o ON u.id = o.user_id`,
 		},
-		"computed_view": {
+		{
 			Name:  "computed_view",
 			Query: `SELECT id, price * 2 AS doubled FROM users`,
 		},
-		"union_view": {
+		{
 			Name:  "union_view",
 			Query: `SELECT id FROM users WHERE status = 'active' UNION ALL SELECT id FROM users WHERE tier = 'gold'`,
 		},
-		"window_view": {
+		{
 			Name:  "window_view",
 			Query: `SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM users`,
 		},
-		"cyc_a": {
+		{
 			Name:  "cyc_a",
 			Query: `SELECT id FROM cyc_b`,
 		},
-		"cyc_b": {
+		{
 			Name:  "cyc_b",
 			Query: `SELECT id FROM cyc_a`,
 		},
-	}
+	})
 
 	for _, tc := range []struct{ name, sql, want string }{
 		{"point_lookup_explicit_view",
@@ -1156,16 +1156,16 @@ func BenchmarkDistributedViewFilteredTopK(b *testing.B) {
 
 func BenchmarkExpandViewSQLTransparentInline(b *testing.B) {
 	reg := newDistributedViewRegistry(nil)
-	reg.views = map[string]sqldriver.ViewInfo{
-		"active_users": {
+	reg.views.replaceAll([]sqldriver.ViewInfo{
+		{
 			Name:  "active_users",
 			Query: `SELECT id, name, tenant_id, status, tier FROM users WHERE status = 'active'`,
 		},
-		"active_gold": {
+		{
 			Name:  "active_gold",
 			Query: `SELECT id, name FROM active_users WHERE tier = 'gold'`,
 		},
-	}
+	})
 	const q = `SELECT id, name FROM active_gold WHERE id = ?`
 	b.ReportAllocs()
 	b.ResetTimer()

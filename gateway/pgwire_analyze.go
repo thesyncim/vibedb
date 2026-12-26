@@ -28,6 +28,7 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -224,14 +225,23 @@ func (h *CatalogHolder) UpdateTableStatistics(
 		return ErrNoCatalog
 	}
 
-	byTable := make(map[string]TableStatistics)
+	byTableIdx := bytemap.NewTable[uint32](len(updates))
+	byTable := make([]TableStatistics, 0, len(updates))
+	putTable := func(desc TableStatistics) {
+		if idx, exists := byTableIdx.GetString(desc.Table); exists {
+			byTable[idx] = desc
+			return
+		}
+		byTableIdx.PutString(desc.Table, uint32(len(byTable)))
+		byTable = append(byTable, desc)
+	}
 	if existing := h.liveStats.Load(); existing != nil {
 		for _, desc := range existing.Descriptors() {
-			byTable[desc.Table] = desc
+			putTable(desc)
 		}
 	} else if cur.statistics != nil {
 		for _, desc := range cur.statistics.Descriptors() {
-			byTable[desc.Table] = desc
+			putTable(desc)
 		}
 	}
 
@@ -240,30 +250,32 @@ func (h *CatalogHolder) UpdateTableStatistics(
 			continue
 		}
 		if partialColumns != nil && partialColumns[upd.Table] {
-			if prev, exists := byTable[upd.Table]; exists {
-				upd = mergePartialTableStatistics(prev, upd)
+			if idx, exists := byTableIdx.GetString(upd.Table); exists {
+				upd = mergePartialTableStatistics(byTable[idx], upd)
 			}
 		}
-		byTable[upd.Table] = upd
+		putTable(upd)
 	}
 
 	// Prune tables that are no longer placed in the current catalog and filter
 	// partitions to those active in cur.
 	merged := make([]TableStatistics, 0, len(byTable))
-	for table, desc := range byTable {
-		_, _, manifest, placed := cur.plannerTableFor(table)
+	activeParts := bytemap.NewSet(8)
+	for _, desc := range byTable {
+		_, _, manifest, placed := cur.plannerTableFor(desc.Table)
 		if !placed || manifest == nil {
 			continue
 		}
-		activeParts := make(map[string]struct{}, manifest.ShardCount())
+		activeParts.Reset()
+		activeParts.Reserve(manifest.ShardCount())
 		for i := 0; i < manifest.ShardCount(); i++ {
 			md, _ := manifest.ShardMetadataAt(i)
-			activeParts[string(md.ID)] = struct{}{}
+			activeParts.Add([]byte(md.ID))
 		}
 		if len(desc.Partitions) > 0 {
 			kept := make([]PartitionStatistics, 0, len(desc.Partitions))
 			for _, p := range desc.Partitions {
-				if _, ok := activeParts[p.Partition]; ok {
+				if activeParts.HasString(p.Partition) {
 					kept = append(kept, p)
 				}
 			}
@@ -301,59 +313,93 @@ func (h *CatalogHolder) LiveStatisticsDescriptors() []TableStatistics {
 func mergePartialTableStatistics(prev, upd TableStatistics) TableStatistics {
 	out := upd
 
-	colByPath := make(map[string]ColumnStatistics, len(prev.Columns)+len(upd.Columns))
+	colIdx := bytemap.NewTable[uint32](len(prev.Columns) + len(upd.Columns))
+	out.Columns = make([]ColumnStatistics, 0, len(prev.Columns)+len(upd.Columns))
 	for _, c := range prev.Columns {
-		colByPath[c.Path] = c
+		colIdx.PutString(c.Path, uint32(len(out.Columns)))
+		out.Columns = append(out.Columns, c)
 	}
 	for _, c := range upd.Columns {
-		colByPath[c.Path] = c
-	}
-	out.Columns = make([]ColumnStatistics, 0, len(colByPath))
-	for _, c := range colByPath {
+		if idx, ok := colIdx.GetString(c.Path); ok {
+			out.Columns[idx] = c
+			continue
+		}
+		colIdx.PutString(c.Path, uint32(len(out.Columns)))
 		out.Columns = append(out.Columns, c)
 	}
 	slices.SortFunc(out.Columns, func(a, b ColumnStatistics) int {
 		return strings.Compare(a.Path, b.Path)
 	})
 
-	groupKey := func(paths []string) string {
-		sorted := slices.Clone(paths)
-		slices.Sort(sorted)
-		return strings.Join(sorted, "\x00")
+	var keyBuf []byte
+	var sortedPaths []string
+	appendGroupKey := func(paths []string) []byte {
+		sortedPaths = append(sortedPaths[:0], paths...)
+		slices.Sort(sortedPaths)
+		keyBuf = keyBuf[:0]
+		for i, p := range sortedPaths {
+			if i > 0 {
+				keyBuf = append(keyBuf, 0)
+			}
+			keyBuf = append(keyBuf, p...)
+		}
+		return keyBuf
 	}
-	grpByKey := make(map[string]GroupStatistics, len(prev.Groups)+len(upd.Groups))
+	grpIdx := bytemap.NewTable[uint32](len(prev.Groups) + len(upd.Groups))
+	out.Groups = make([]GroupStatistics, 0, len(prev.Groups)+len(upd.Groups))
 	for _, g := range prev.Groups {
-		grpByKey[groupKey(g.Paths)] = g
+		k := appendGroupKey(g.Paths)
+		if idx, ok := grpIdx.Get(k); ok {
+			out.Groups[idx] = g
+			continue
+		}
+		grpIdx.Put(k, uint32(len(out.Groups)))
+		out.Groups = append(out.Groups, g)
 	}
 	for _, g := range upd.Groups {
-		grpByKey[groupKey(g.Paths)] = g
-	}
-	out.Groups = make([]GroupStatistics, 0, len(grpByKey))
-	for _, g := range grpByKey {
+		k := appendGroupKey(g.Paths)
+		if idx, ok := grpIdx.Get(k); ok {
+			out.Groups[idx] = g
+			continue
+		}
+		grpIdx.Put(k, uint32(len(out.Groups)))
 		out.Groups = append(out.Groups, g)
 	}
 
-	prevPartByName := make(map[string]PartitionStatistics, len(prev.Partitions))
-	for _, p := range prev.Partitions {
-		prevPartByName[p.Partition] = p
+	prevPartIdx := bytemap.NewTable[uint32](len(prev.Partitions))
+	for i := range prev.Partitions {
+		prevPartIdx.PutString(prev.Partitions[i].Partition, uint32(i))
 	}
+	pgIdx := bytemap.NewTable[uint32](0)
 	for i := range out.Partitions {
 		p := &out.Partitions[i]
-		prevPart, ok := prevPartByName[p.Partition]
-		if !ok || len(prevPart.Groups) == 0 {
+		pIdx, ok := prevPartIdx.GetString(p.Partition)
+		if !ok || len(prev.Partitions[pIdx].Groups) == 0 {
 			continue
 		}
-		pg := make(map[string]GroupStatistics, len(prevPart.Groups)+len(p.Groups))
-		for _, g := range prevPart.Groups {
-			pg[groupKey(g.Paths)] = g
+		prevGroups := prev.Partitions[pIdx].Groups
+		pgIdx.Reset()
+		pgIdx.Reserve(len(prevGroups) + len(p.Groups))
+		mergedGroups := make([]GroupStatistics, 0, len(prevGroups)+len(p.Groups))
+		for _, g := range prevGroups {
+			k := appendGroupKey(g.Paths)
+			if idx, exists := pgIdx.Get(k); exists {
+				mergedGroups[idx] = g
+				continue
+			}
+			pgIdx.Put(k, uint32(len(mergedGroups)))
+			mergedGroups = append(mergedGroups, g)
 		}
 		for _, g := range p.Groups {
-			pg[groupKey(g.Paths)] = g
+			k := appendGroupKey(g.Paths)
+			if idx, exists := pgIdx.Get(k); exists {
+				mergedGroups[idx] = g
+				continue
+			}
+			pgIdx.Put(k, uint32(len(mergedGroups)))
+			mergedGroups = append(mergedGroups, g)
 		}
-		p.Groups = make([]GroupStatistics, 0, len(pg))
-		for _, g := range pg {
-			p.Groups = append(p.Groups, g)
-		}
+		p.Groups = mergedGroups
 	}
 	return out
 }
@@ -662,7 +708,7 @@ func analyzeUserTables(snap *Snapshot) []string {
 		slices.Sort(names)
 		return slices.Compact(names)
 	}
-	globalRelations := make(map[string]struct{})
+	globalRelations := bytemap.NewSet(0)
 	for i := 0; i < snap.PlacementCount(); i++ {
 		p, ok := snap.PlacementAt(i)
 		if !ok {
@@ -672,7 +718,7 @@ func analyzeUserTables(snap *Snapshot) []string {
 		for idx := 0; idx < indexes.Len(); idx++ {
 			meta, ok := indexes.At(idx)
 			if ok && meta.Global() && meta.Relation != "" {
-				globalRelations[meta.Relation] = struct{}{}
+				globalRelations.AddString(meta.Relation)
 			}
 		}
 	}
@@ -682,7 +728,7 @@ func analyzeUserTables(snap *Snapshot) []string {
 		if !ok || p.Table == "" {
 			continue
 		}
-		if _, isGlobalIdx := globalRelations[p.Table]; isGlobalIdx {
+		if globalRelations.HasString(p.Table) {
 			continue
 		}
 		names = append(names, p.Table)
@@ -716,12 +762,12 @@ func validateClusterAnalyzeColumns(snap *Snapshot, table string, columns []strin
 	if !hasDecl {
 		return nil
 	}
-	allowed := make(map[string]struct{}, len(declared))
+	allowed := bytemap.NewSet(len(declared))
 	for _, c := range declared {
-		allowed[c] = struct{}{}
+		allowed.AddString(c)
 	}
 	for _, col := range columns {
-		if _, ok := allowed[col]; !ok {
+		if !allowed.HasString(col) {
 			return fmt.Errorf("%w: column %q of relation %q does not exist", query.ErrUndefinedColumn, col, table)
 		}
 	}
@@ -867,9 +913,9 @@ type shardColumnAnalysis struct {
 	valueBytes     uint64
 	sketch         analyzeDistinctSketch
 	hasMin         bool
-	minVal         string
+	minVal         []byte
 	hasMax         bool
-	maxVal         string
+	maxVal         []byte
 	valueCounts    bytemap.Table[uint64]
 	valueMapCapped bool
 }
@@ -882,16 +928,17 @@ func newShardColumnAnalysis(name string) *shardColumnAnalysis {
 	}
 }
 
-func (c *shardColumnAnalysis) updateMinMax(canonical string) {
+func (c *shardColumnAnalysis) updateMinMaxBytes(canonical []byte) {
+	view := byteview.String(canonical)
 	if !c.hasMin {
-		c.minVal, c.hasMin = canonical, true
-	} else if cmp, err := queryplanner.CompareCanonicalScalarJSON(canonical, c.minVal); err == nil && cmp < 0 {
-		c.minVal = canonical
+		c.minVal, c.hasMin = append(c.minVal[:0], canonical...), true
+	} else if cmp, err := queryplanner.CompareCanonicalScalarJSON(view, byteview.String(c.minVal)); err == nil && cmp < 0 {
+		c.minVal = append(c.minVal[:0], canonical...)
 	}
 	if !c.hasMax {
-		c.maxVal, c.hasMax = canonical, true
-	} else if cmp, err := queryplanner.CompareCanonicalScalarJSON(canonical, c.maxVal); err == nil && cmp > 0 {
-		c.maxVal = canonical
+		c.maxVal, c.hasMax = append(c.maxVal[:0], canonical...), true
+	} else if cmp, err := queryplanner.CompareCanonicalScalarJSON(view, byteview.String(c.maxVal)); err == nil && cmp > 0 {
+		c.maxVal = append(c.maxVal[:0], canonical...)
 	}
 }
 
@@ -922,9 +969,9 @@ func (c *shardColumnAnalysis) observeRawValue(raw []byte, kind byte, scratch []b
 			if c.valueCounts.Len() >= analyzeMaxTrackedValues {
 				c.valueMapCapped = true
 			}
-			c.updateMinMax(string(canonicalBytes))
+			c.updateMinMaxBytes(canonicalBytes)
 		} else {
-			c.updateMinMax(string(canonicalBytes))
+			c.updateMinMaxBytes(canonicalBytes)
 		}
 	}
 	return canonicalBytes
@@ -1200,12 +1247,12 @@ func (e *Executor) analyzeShard(
 					}
 					if value, ok := documentAt(&resp.Rows, 0, cellIdx+1); ok {
 						if canon, err := queryplanner.CanonicalScalarJSON(string(value)); err == nil && canon != "null" && len(canon) <= analyzeMaxScalarBytes {
-							ca.minVal, ca.hasMin = canon, true
+							ca.minVal, ca.hasMin = append(ca.minVal[:0], canon...), true
 						}
 					}
 					if value, ok := documentAt(&resp.Rows, 0, cellIdx+2); ok {
 						if canon, err := queryplanner.CanonicalScalarJSON(string(value)); err == nil && canon != "null" && len(canon) <= analyzeMaxScalarBytes {
-							ca.maxVal, ca.hasMax = canon, true
+							ca.maxVal, ca.hasMax = append(ca.maxVal[:0], canon...), true
 						}
 					}
 					cellIdx += 3
@@ -1365,9 +1412,15 @@ func mergeShardTableAnalyses(
 	var totalRows uint64
 	var weightedDocBytes float64
 	allCensus := true
-	colSet := make(map[string]struct{}, len(seedCols))
+	colSet := bytemap.NewSet(len(seedCols))
+	allCols := make([]string, 0, len(seedCols))
+	addCol := func(name string) {
+		if colSet.AddString(name) {
+			allCols = append(allCols, name)
+		}
+	}
 	for _, c := range seedCols {
-		colSet[c] = struct{}{}
+		addCol(c)
 	}
 	for _, sh := range ordered {
 		if sh == nil {
@@ -1382,13 +1435,8 @@ func mergeShardTableAnalyses(
 			weightedDocBytes += avg * float64(sh.exactRows)
 		}
 		for name := range sh.columns {
-			colSet[name] = struct{}{}
+			addCol(name)
 		}
-	}
-
-	allCols := make([]string, 0, len(colSet))
-	for name := range colSet {
-		allCols = append(allCols, name)
 	}
 	slices.SortFunc(allCols, func(a, b string) int {
 		return strings.Compare(columnToJSONPointer(a), columnToJSONPointer(b))
@@ -1476,7 +1524,7 @@ func mergeColumnAcrossShards(
 		totalScannedNN   uint64
 		weightedValBytes float64
 		hasMin, hasMax   bool
-		minVal, maxVal   string
+		minVal, maxVal   []byte
 		weightedValues   = bytemap.NewTable[float64](64)
 		rawSampleCounts  = bytemap.NewTable[uint64](64)
 		anyValueCapped   bool
@@ -1514,14 +1562,14 @@ func mergeColumnAcrossShards(
 		if ca.hasMin {
 			if !hasMin {
 				minVal, hasMin = ca.minVal, true
-			} else if cmp, err := queryplanner.CompareCanonicalScalarJSON(ca.minVal, minVal); err == nil && cmp < 0 {
+			} else if cmp, err := queryplanner.CompareCanonicalScalarJSON(byteview.String(ca.minVal), byteview.String(minVal)); err == nil && cmp < 0 {
 				minVal = ca.minVal
 			}
 		}
 		if ca.hasMax {
 			if !hasMax {
 				maxVal, hasMax = ca.maxVal, true
-			} else if cmp, err := queryplanner.CompareCanonicalScalarJSON(ca.maxVal, maxVal); err == nil && cmp > 0 {
+			} else if cmp, err := queryplanner.CompareCanonicalScalarJSON(byteview.String(ca.maxVal), byteview.String(maxVal)); err == nil && cmp > 0 {
 				maxVal = ca.maxVal
 			}
 		}
@@ -1587,7 +1635,7 @@ func mergeColumnAcrossShards(
 	if totalNonNull > 0 && nonNullFrac > 0 {
 		entries, totalWeight := collectWeightedScalarEntries(weightedValues)
 		mostCommon = buildAnalyzeMostCommon(entries, totalWeight, nonNullFrac, float64(totalNonNull), distinct.Value, allCensus && !anyValueCapped)
-		histogram = buildAnalyzeHistogram(entries, totalWeight, weightedValues, nonNullFrac, distinct.Value, hasMin, minVal, hasMax, maxVal)
+		histogram = buildAnalyzeHistogram(entries, totalWeight, weightedValues, nonNullFrac, distinct.Value, hasMin, byteview.String(minVal), hasMax, byteview.String(maxVal))
 	}
 
 	// GroupStatistics distinct includes NULL as one group when NULLs exist.
@@ -1692,7 +1740,7 @@ func countShardSingletons(ca *shardColumnAnalysis) float64 {
 }
 
 type weightedScalarEntry struct {
-	value  string
+	value  []byte
 	weight float64
 }
 
@@ -1707,7 +1755,7 @@ func collectWeightedScalarEntries(weightedValues *bytemap.Table[float64]) ([]wei
 			return true
 		}
 		totalWeight += w
-		entries = append(entries, weightedScalarEntry{value: string(val), weight: w})
+		entries = append(entries, weightedScalarEntry{value: val, weight: w})
 		return true
 	})
 	return entries, totalWeight
@@ -1731,7 +1779,7 @@ func buildAnalyzeMostCommon(
 			}
 			return 1
 		}
-		return strings.Compare(a.value, b.value)
+		return bytes.Compare(a.value, b.value)
 	})
 
 	denom := totalWeight
@@ -1761,7 +1809,7 @@ func buildAnalyzeMostCommon(
 				break
 			}
 		}
-		out = append(out, ValueFrequency{Value: entries[i].value, Frequency: freq})
+		out = append(out, ValueFrequency{Value: string(entries[i].value), Frequency: freq})
 		sum += freq
 	}
 	return out
@@ -1784,22 +1832,26 @@ func buildAnalyzeHistogram(
 	// Anchor exact min/max if absent from the tracked value map.
 	var keyBuf [128]byte
 	if hasMin {
-		if weightedValues == nil || !weightedValues.Has(appendStringKey(keyBuf[:0], minVal)) {
-			entries = append(entries, weightedScalarEntry{value: minVal, weight: 0})
+		minBytes := appendStringKey(keyBuf[:0], minVal)
+		if weightedValues == nil || !weightedValues.Has(minBytes) {
+			entries = append(entries, weightedScalarEntry{value: byteview.Bytes(minVal), weight: 0})
 		}
 	}
 	if hasMax && (!hasMin || maxVal != minVal) {
-		if weightedValues == nil || !weightedValues.Has(appendStringKey(keyBuf[:0], maxVal)) {
-			entries = append(entries, weightedScalarEntry{value: maxVal, weight: 0})
+		maxBytes := appendStringKey(keyBuf[:0], maxVal)
+		if weightedValues == nil || !weightedValues.Has(maxBytes) {
+			entries = append(entries, weightedScalarEntry{value: byteview.Bytes(maxVal), weight: 0})
 		}
 	}
 	if len(entries) == 0 {
 		return nil
 	}
 	slices.SortFunc(entries, func(a, b weightedScalarEntry) int {
-		cmp, err := queryplanner.CompareCanonicalScalarJSON(a.value, b.value)
+		av := byteview.String(a.value)
+		bv := byteview.String(b.value)
+		cmp, err := queryplanner.CompareCanonicalScalarJSON(av, bv)
 		if err != nil {
-			return strings.Compare(a.value, b.value)
+			return bytes.Compare(a.value, b.value)
 		}
 		return cmp
 	})
@@ -1807,7 +1859,9 @@ func buildAnalyzeHistogram(
 	deduped := entries[:0]
 	for _, e := range entries {
 		if len(deduped) > 0 {
-			if cmp, err := queryplanner.CompareCanonicalScalarJSON(deduped[len(deduped)-1].value, e.value); err == nil && cmp == 0 {
+			prev := byteview.String(deduped[len(deduped)-1].value)
+			cur := byteview.String(e.value)
+			if cmp, err := queryplanner.CompareCanonicalScalarJSON(prev, cur); err == nil && cmp == 0 {
 				deduped[len(deduped)-1].weight += e.weight
 				continue
 			}
@@ -1822,7 +1876,7 @@ func buildAnalyzeHistogram(
 	maxFreq := min(1.0, nonNullFrac)
 	if len(entries) == 1 {
 		return []HistogramBucket{{
-			Upper:     entries[0].value,
+			Upper:     string(entries[0].value),
 			Frequency: maxFreq,
 			Distinct:  max(1.0, min(distinct, 1.0)),
 		}}
@@ -1844,7 +1898,7 @@ func buildAnalyzeHistogram(
 		minFreq = maxFreq * 0.5
 	}
 	buckets = append(buckets, HistogramBucket{
-		Upper:     entries[0].value,
+		Upper:     string(entries[0].value),
 		Frequency: minFreq,
 		Distinct:  1,
 	})
@@ -1867,12 +1921,12 @@ func buildAnalyzeHistogram(
 			if freq <= prev.Frequency+1e-9 || freq >= maxFreq-1e-9 {
 				continue
 			}
-			if cmp, err := queryplanner.CompareCanonicalScalarJSON(prev.Upper, entries[i].value); err != nil || cmp >= 0 {
+			if cmp, err := queryplanner.CompareCanonicalScalarJSON(prev.Upper, byteview.String(entries[i].value)); err != nil || cmp >= 0 {
 				continue
 			}
 			distAt := max(prev.Distinct, math.Round(totalDistinct*(freq/maxFreq)))
 			buckets = append(buckets, HistogramBucket{
-				Upper:     entries[i].value,
+				Upper:     string(entries[i].value),
 				Frequency: freq,
 				Distinct:  distAt,
 			})
@@ -1884,9 +1938,9 @@ func buildAnalyzeHistogram(
 
 	last := entries[len(entries)-1]
 	prev := buckets[len(buckets)-1]
-	if cmp, err := queryplanner.CompareCanonicalScalarJSON(prev.Upper, last.value); err == nil && cmp < 0 && maxFreq > prev.Frequency {
+	if cmp, err := queryplanner.CompareCanonicalScalarJSON(prev.Upper, byteview.String(last.value)); err == nil && cmp < 0 && maxFreq > prev.Frequency {
 		buckets = append(buckets, HistogramBucket{
-			Upper:     last.value,
+			Upper:     string(last.value),
 			Frequency: maxFreq,
 			Distinct:  max(prev.Distinct, totalDistinct),
 		})
@@ -1910,7 +1964,7 @@ func parseAnalyzeUint64Cell(resp *shardservice.ShardResponse, rowIdx, colIdx int
 	if n, ok := cell.Int64(); ok && n >= 0 {
 		return uint64(n), nil
 	}
-	s := string(cell.JSON())
+	s := byteview.String(cell.JSON())
 	if u, err := strconv.ParseUint(s, 10, 64); err == nil {
 		return u, nil
 	}

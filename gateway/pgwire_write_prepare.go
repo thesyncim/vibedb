@@ -35,13 +35,13 @@ func (s *postgresSession) prepareWrite(
 		}
 	}
 	if s.txDDL != nil {
-		if info, ok := s.txDDL.shadowViews[parsed.Table()]; ok {
+		if info, ok := s.txDDL.shadowView(parsed.Table()); ok {
 			if info.Materialized {
 				return nil, fmt.Errorf("%w: cannot modify materialized view %q", driver.ErrWrongObjectType, info.Name)
 			}
 			return nil, fmt.Errorf("%w: cannot modify view %q", driver.ErrWrongObjectType, info.Name)
 		}
-		if s.txDDL.droppedTables[parsed.Table()] {
+		if s.txDDL.isDroppedTable(parsed.Table()) {
 			return nil, fmt.Errorf("%w: %q", driver.ErrTableNotFound, parsed.Table())
 		}
 	} else if s.backend != nil {
@@ -156,8 +156,7 @@ func (s *postgresSession) prepareWrite(
 			compiled = nil
 		}
 	}
-	txDDLTarget := s.txDDL != nil && (s.txDDL.createdTables[parsed.Table()] ||
-		s.txDDL.alteredTables[parsed.Table()] || s.txDDL.truncatedTables[parsed.Table()])
+	txDDLTarget := s.txDDL != nil && s.txDDL.tableNeedsShadowWrite(parsed.Table())
 	if !txDDLTarget {
 		// The catalog prepare below compiles routing only and never analyzes scalar
 		// input types. The typed DML compile above is the sole semantic authority.

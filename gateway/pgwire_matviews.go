@@ -139,7 +139,8 @@ func (s *postgresSession) hasUserClusterTable(name string) bool {
 
 func (r *distributedViewRegistry) firstDependentOrdinaryViewLocked(target string) string {
 	var dependents []string
-	for _, info := range r.views {
+	for i := range r.views.entries {
+		info := &r.views.entries[i]
 		if info.Materialized || info.Name == target {
 			continue
 		}
@@ -230,7 +231,7 @@ func (s *postgresSession) resolveMatViewDefinition(
 
 	// A parent without rows has columns, which is enough to check this one.
 	reg.mu.RLock()
-	expanded, viewed, err := viewReader{views: reg.views, unpopulated: true}.expand(parsed.Select)
+	expanded, viewed, err := viewReader{views: &reg.views, unpopulated: true}.expand(parsed.Select)
 	reg.mu.RUnlock()
 	if err != nil {
 		return "", nil, err
@@ -390,7 +391,7 @@ func (p *postgresDDLStatement) execCreateMaterializedView(
 		return driver.Result{}, errViewsNeedCatalog
 	}
 	reg.mu.RLock()
-	existing, exists := reg.views[name]
+	existing, exists := reg.views.get(name)
 	reg.mu.RUnlock()
 	if exists {
 		if existing.Materialized {
@@ -443,7 +444,7 @@ func (p *postgresDDLStatement) execCreateMaterializedView(
 	}
 
 	reg.mu.Lock()
-	if prev, dup := reg.views[name]; dup {
+	if prev, dup := reg.views.get(name); dup {
 		reg.mu.Unlock()
 		s.dropMatViewBackingBestEffort(ctx, backing)
 		if prev.Materialized && stmt.IfNotExists {
@@ -451,9 +452,9 @@ func (p *postgresDDLStatement) execCreateMaterializedView(
 		}
 		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrMaterializedViewExists, name)
 	}
-	reg.views[name] = info
+	reg.views.set(info)
 	if err := reg.saveLocked(ctx); err != nil {
-		delete(reg.views, name)
+		reg.views.delete(name)
 		reg.mu.Unlock()
 		s.dropMatViewBackingBestEffort(ctx, backing)
 		return driver.Result{}, err
@@ -481,7 +482,7 @@ func (p *postgresDDLStatement) execRefreshMaterializedView(
 	defer reg.matviewMu.Unlock()
 
 	reg.mu.RLock()
-	prev, exists := reg.views[name]
+	prev, exists := reg.views.get(name)
 	reg.mu.RUnlock()
 	if !exists {
 		if s.hasUserClusterTable(name) {
@@ -501,9 +502,9 @@ func (p *postgresDDLStatement) execRefreshMaterializedView(
 		updated.Populated = false
 
 		reg.mu.Lock()
-		reg.views[name] = updated
+		reg.views.set(updated)
 		if err := reg.saveLocked(ctx); err != nil {
-			reg.views[name] = prev
+			reg.views.set(prev)
 			reg.mu.Unlock()
 			return driver.Result{}, err
 		}
@@ -511,7 +512,7 @@ func (p *postgresDDLStatement) execRefreshMaterializedView(
 
 		if err := s.backend.DDL(ctx, s.authority, "TRUNCATE TABLE "+quoteSQLIdentifier(prev.BackingTable)); err != nil {
 			reg.mu.Lock()
-			reg.views[name] = prev
+			reg.views.set(prev)
 			if reg.saveLocked(context.WithoutCancel(ctx)) != nil {
 				reg.generation++
 			}
@@ -567,9 +568,9 @@ func (p *postgresDDLStatement) execRefreshMaterializedView(
 	updated.Populated = true
 
 	reg.mu.Lock()
-	reg.views[name] = updated
+	reg.views.set(updated)
 	if err := reg.saveLocked(ctx); err != nil {
-		reg.views[name] = prev
+		reg.views.set(prev)
 		reg.mu.Unlock()
 		s.dropMatViewBackingBestEffort(child, newBacking)
 		return driver.Result{}, err
@@ -602,7 +603,7 @@ func (p *postgresDDLStatement) execDropMaterializedView(
 	defer reg.matviewMu.Unlock()
 
 	reg.mu.Lock()
-	prev, exists := reg.views[name]
+	prev, exists := reg.views.get(name)
 	if exists && !prev.Materialized {
 		reg.mu.Unlock()
 		return driver.Result{}, fmt.Errorf("%w: %q is a view, not a materialized view", driver.ErrWrongObjectType, name)
@@ -624,9 +625,9 @@ func (p *postgresDDLStatement) execDropMaterializedView(
 			driver.ErrDependentObjects, name, dep,
 		)
 	}
-	delete(reg.views, name)
+	reg.views.delete(name)
 	if err := reg.saveLocked(ctx); err != nil {
-		reg.views[name] = prev
+		reg.views.set(prev)
 		reg.mu.Unlock()
 		return driver.Result{}, err
 	}
@@ -635,7 +636,7 @@ func (p *postgresDDLStatement) execDropMaterializedView(
 	if prev.BackingTable != "" {
 		if err := s.backend.DDL(ctx, s.authority, "DROP TABLE IF EXISTS "+quoteSQLIdentifier(prev.BackingTable)); err != nil {
 			reg.mu.Lock()
-			reg.views[name] = prev
+			reg.views.set(prev)
 			if reg.saveLocked(context.WithoutCancel(ctx)) != nil {
 				reg.generation++
 			}
