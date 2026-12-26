@@ -666,7 +666,10 @@ func (s *colSource) each(emit func(*colBatch) error) error {
 			paths = append(paths, q.slots[slot].path)
 			s.scan.pointers = append(s.scan.pointers, pointer)
 			s.scan.readers = append(s.scan.readers, colReader{
-				typ: q.slots[slot].typ, key: q.slots[slot].key, unlisted: !q.slots[slot].listed && len(q.sources) == 1,
+				typ:      q.slots[slot].typ,
+				key:      q.slots[slot].key,
+				unlisted: !q.slots[slot].listed && len(q.sources) == 1,
+				eqExpr:   exclusiveTextEqConst(s, slot),
 			})
 		}
 		if len(paths) == 0 {
@@ -948,12 +951,81 @@ func (run *colRun) cell(r *Result, typ colType, v *colVec, row int32) (cell Cell
 
 // Rough costs in nanoseconds that weigh a scan against index probes.
 const (
-	colProbeCost  = 4500 // finding and joining one row through an index
-	colFetchCost  = 3000 // reading one row that an index of the only table lists
-	colLateCost   = 2000 // reading the late columns of one row of the result
-	colNumberCost = 8    // reading one number or boolean of a column
-	colTextCost   = 60   // reading and numbering one string of a column
+	colProbeCost        = 4500 // finding and joining one row through an index
+	colFusedPKProbeCost = 450  // batched 3-way INNER+LEFT exact-PK lookup join
+	colFetchCost        = 3000 // reading one row that an index of the only table lists
+	colLateCost         = 2000 // reading the late columns of one row of the result
+	colNumberCost       = 8    // reading one number or boolean of a column
+	colTextCost         = 60   // reading and numbering one string of a column
 )
+
+// exclusiveTextEqConst returns the constant expression when slot is a colText
+// column that is read solely by OpEq/OpNe comparisons against that constant
+// inside s.filter.preds (and never carried downstream).
+func exclusiveTextEqConst(s *colSource, slot int) *colExpr {
+	if s.block == nil || s.block.slots[slot].typ.kind != colText {
+		return nil
+	}
+	for _, c := range s.filter.carry {
+		if c == slot {
+			return nil
+		}
+	}
+	for _, semi := range s.filter.semis {
+		for _, e := range semi.outer.exprs {
+			if exprUsesSlot(e, slot) {
+				return nil
+			}
+		}
+	}
+	var match *colExpr
+	ok := true
+	var visit func(e *colExpr)
+	visit = func(e *colExpr) {
+		if e == nil || !ok {
+			return
+		}
+		if e.op == colOpCompare && (e.cmp == sqlast.OpEq || e.cmp == sqlast.OpNe) &&
+			e.kids[0].op == colOpSlot && e.kids[0].slot == slot &&
+			e.kids[1].op == colOpConst && e.kids[1].typ.kind == colText {
+			if match == nil || match == e.kids[1] {
+				match = e.kids[1]
+				return
+			}
+			ok = false
+			return
+		}
+		if e.op == colOpSlot && e.slot == slot {
+			ok = false
+			return
+		}
+		for _, kid := range e.kids {
+			visit(kid)
+		}
+	}
+	for _, p := range s.filter.preds {
+		visit(p)
+	}
+	if !ok {
+		return nil
+	}
+	return match
+}
+
+func exprUsesSlot(e *colExpr, slot int) bool {
+	if e == nil {
+		return false
+	}
+	if e.op == colOpSlot && e.slot == slot {
+		return true
+	}
+	for _, kid := range e.kids {
+		if exprUsesSlot(kid, slot) {
+			return true
+		}
+	}
+	return false
+}
 
 // cost estimates the time that scanning the columns of s takes.
 func (b *colBlock) cost(s *colSource) uint64 {
@@ -1023,7 +1095,11 @@ func (b *colBlock) prefersRows(run *colRun) bool {
 		}
 		scan += q.cost(q.sources[0])
 	}
-	limit := scan / (colProbeCost * uint64(len(b.sources)+len(b.semis)))
+	probeCost := uint64(colProbeCost)
+	if b.fusedLeftPKProbeEligible(run) {
+		probeCost = colFusedPKProbeCost
+	}
+	limit := scan / (probeCost * uint64(len(b.sources)+len(b.semis)))
 	if len(b.sources)+len(b.semis) == 1 {
 		limit = scan / colFetchCost
 		if len(b.late) != 0 {
@@ -1037,9 +1113,129 @@ func (b *colBlock) prefersRows(run *colRun) bool {
 		if matches <= limit {
 			break
 		}
-		matches = min(matches, run.matches(b, s))
+		matches = min(matches, run.matches(b, s, limit))
 	}
 	return matches <= limit
+}
+
+// fusedLeftPKProbeEligible reports whether b matches the batched 3-way
+// (driving INNER PK LEFT PK) LIMIT+ORDER BY shape accelerated by
+// tryRunFused3WayLeftPK, whose per-row probe cost is far lower than generic
+// document-level INLJ.
+func (b *colBlock) fusedLeftPKProbeEligible(run *colRun) bool {
+	if len(b.sources) != 3 || len(b.steps) != 2 || len(b.semis) != 0 ||
+		b.grouped() || !b.limit.set || b.offset.n != 0 ||
+		b.output.keep <= 0 || b.output.keep > maxFusedLeftPKLimit ||
+		len(b.output.order) < 1 || len(b.output.order) > 2 {
+		return false
+	}
+	// Exactly one source must be the LEFT JOIN target (nullable).
+	leftIdx := -1
+	for i, s := range b.sources {
+		if s.nullable {
+			if leftIdx >= 0 {
+				return false
+			}
+			leftIdx = i
+		}
+	}
+	if leftIdx < 0 {
+		return false
+	}
+	// Try either of the two non-nullable sources as the driving indexed scan,
+	// requiring the other non-nullable source and the LEFT source to both be
+	// reachable by full primary-key lookups.
+	for driveIdx := range 3 {
+		if driveIdx == leftIdx {
+			continue
+		}
+		innerIdx := 3 - driveIdx - leftIdx
+		drive := b.sources[driveIdx]
+		run.loadIndexes(drive.table)
+		hasDriveIdx := false
+		for i := range run.indexes {
+			x := &run.indexes[i]
+			if !x.Primary && x.ColumnCount != 0 && b.constOrEquiv(drive, x.Columns[0]) {
+				hasDriveIdx = true
+				break
+			}
+		}
+		if !hasDriveIdx {
+			continue
+		}
+		reached := uint64(1 << driveIdx)
+		if !b.fullPKBound(run, innerIdx, reached) {
+			continue
+		}
+		reached |= 1 << innerIdx
+		if !b.fullPKBound(run, leftIdx, reached) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// constOrEquivExpr returns the constant expression that path on s is equated to
+// directly or through an inner equality join edge to another non-nullable source.
+func (b *colBlock) constOrEquivExpr(s *colSource, path string) *colExpr {
+	if c := b.constant(s, path); c != nil {
+		return c
+	}
+	if s.nullable {
+		return nil
+	}
+	path = strings.TrimPrefix(path, "/")
+	for i := range b.edges {
+		edge := &b.edges[i]
+		if edge.on >= 0 {
+			continue
+		}
+		for side, at := range edge.sources {
+			if b.sources[at] != s {
+				continue
+			}
+			key, other := edge.left, edge.right
+			otherSrc := b.sources[edge.sources[1-side]]
+			if side == 1 {
+				key, other = edge.right, edge.left
+			}
+			if otherSrc.nullable || key.op != colOpSlot || other.op != colOpSlot {
+				continue
+			}
+			if b.slots[key.slot].path[1:] == path {
+				if c := b.constant(otherSrc, b.slots[other.slot].path); c != nil {
+					return c
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (b *colBlock) constOrEquiv(s *colSource, path string) bool {
+	return b.constOrEquivExpr(s, path) != nil
+}
+
+// fullPKBound reports whether every column of b.sources[idx]'s primary key is
+// bound by constants or sources in reached.
+func (b *colBlock) fullPKBound(run *colRun, idx int, reached uint64) bool {
+	s := b.sources[idx]
+	run.loadIndexes(s.table)
+	for i := range run.indexes {
+		x := &run.indexes[i]
+		if !x.Primary || x.ColumnCount == 0 {
+			continue
+		}
+		bound := 0
+		for bound < int(x.ColumnCount) && b.binds(s, x.Columns[bound], true, reached) {
+			bound++
+		}
+		if bound == int(x.ColumnCount) {
+			return true
+		}
+	}
+	return false
 }
 
 // binds reports whether a constant or a source in reached fixes the column
@@ -1147,8 +1343,9 @@ func (r *colRun) reaches(b *colBlock, s *colSource, reached uint64) bool {
 }
 
 // matches returns how many rows of s an index finds for the constants its
-// leading columns must equal. It asks the index with the most such columns.
-func (r *colRun) matches(b *colBlock, s *colSource) uint64 {
+// leading columns must equal. It asks the index with the most such columns and
+// stops summing an IN list once the total exceeds stopAt.
+func (r *colRun) matches(b *colBlock, s *colSource, stopAt uint64) uint64 {
 	const unknown = math.MaxInt64
 	snap, ok := r.snapshot(s.table)
 	if !ok {
@@ -1161,7 +1358,7 @@ func (r *colRun) matches(b *colBlock, s *colSource) uint64 {
 	for i := range r.indexes {
 		x := &r.indexes[i]
 		n := 0
-		for n < int(x.ColumnCount) && b.constant(s, x.Columns[n]) != nil {
+		for n < int(x.ColumnCount) && b.constOrEquivExpr(s, x.Columns[n]) != nil {
 			n++
 		}
 		score := 2 * n
@@ -1181,7 +1378,7 @@ func (r *colRun) matches(b *colBlock, s *colSource) uint64 {
 		span, list = store.IndexRange{}, nil
 		r.needle = r.needle[:0]
 		for j := range n {
-			if !r.appendNeedle(j, b.constant(s, x.Columns[j])) {
+			if !r.appendNeedle(j, b.constOrEquivExpr(s, x.Columns[j])) {
 				return unknown
 			}
 		}
@@ -1209,6 +1406,9 @@ func (r *colRun) matches(b *colBlock, s *colSource) uint64 {
 			return unknown
 		}
 		total += n
+		if total > stopAt {
+			return total
+		}
 	}
 	return total
 }

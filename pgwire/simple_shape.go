@@ -268,6 +268,9 @@ func (p *simpleShape) parameterized() string {
 // shaped returns the plan of the statements that differ from text only in
 // values, or nil, and leaves the values of text in s.shape.
 func (s *session) shaped(text string) *prepared {
+	if len(s.simpleCache) != 0 && len(text) != 0 && text[0]|0x20 == 's' && s.cachedSimple(text, false) != nil {
+		return nil
+	}
 	if !s.shape.scan(text) {
 		return nil
 	}
