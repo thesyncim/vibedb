@@ -131,39 +131,57 @@ func FilterDictCodes(col *Column, matchBits *[32]uint64, matchCount int, singleC
 	hasNulls := col.hasNulls
 	nulls := col.Nulls
 
-	// SIMD fast paths for dense scans with 1 or 2 matching dictionary codes
-	// (covers FilterBytesEQ and common FilterBytesPrefix/IN predicates for any
-	// dictionary cardinality up to MaxDictFilterEntries).
+	// Fast paths for dense scans with 1, 2, 3-4, or contiguous-range matching
+	// dictionary codes (SIMD on amd64/arm64, 8-wide LUT compaction otherwise).
 	if selIn == nil {
 		if matchCount == 1 {
 			return filterDictCodeSingleDense(col, singleCode, selOut)
 		}
-		if matchCount == 2 {
-			var c0, c1 uint32
+		if matchCount <= 4 {
+			var cs [4]uint32
 			found := 0
 			words := (len(col.DictRefs) + 63) >> 6
-			for w := 0; w < words && found < 2; w++ {
+			for w := 0; w < words && found < matchCount; w++ {
 				word := matchBits[w]
 				for word != 0 {
 					tz := uint32(bits.TrailingZeros64(word))
-					code := uint32(w<<6) + tz
-					if found == 0 {
-						c0 = code
-					} else {
-						c1 = code
-					}
+					cs[found] = uint32(w<<6) + tz
 					found++
 					word &= word - 1
 				}
 			}
 			if found == 2 {
-				return filterDictCodeDualDense(col, c0, c1, selOut)
+				return filterDictCodeDualDense(col, cs[0], cs[1], selOut)
+			}
+			if found == 3 {
+				return filterDictCodeIn4Dense(col, cs[0], cs[1], cs[2], cs[2], selOut)
+			}
+			if found == 4 {
+				return filterDictCodeIn4Dense(col, cs[0], cs[1], cs[2], cs[3], selOut)
+			}
+		} else {
+			// Detect contiguous code range [lo, hi] for SIMD range compare.
+			words := (len(col.DictRefs) + 63) >> 6
+			lo, hi := -1, -1
+			for w := 0; w < words; w++ {
+				word := matchBits[w]
+				if word == 0 {
+					continue
+				}
+				if lo < 0 {
+					lo = (w << 6) + bits.TrailingZeros64(word)
+				}
+				hi = (w << 6) + 63 - bits.LeadingZeros64(word)
+			}
+			if lo >= 0 && hi-lo+1 == matchCount {
+				return filterDictCodeRangeDense(col, uint32(lo), uint32(hi), selOut)
 			}
 		}
 	}
 
 	// Fast path: <= 64 dictionary entries fit in a single uint64 register.
-	// Uses branchless compaction to avoid branch mispredictions at any selectivity.
+	// Uses 8-wide unrolled branchless bitset-lookup + LUT compaction to avoid
+	// branch mispredictions at any selectivity.
 	if len(col.DictRefs) <= 64 {
 		m0 := matchBits[0]
 		if selIn == nil {
@@ -175,38 +193,30 @@ func FilterDictCodes(col *Column, matchBits *[32]uint64, matchCount int, singleC
 				dst = make([]uint16, rows)
 			}
 			n := 0
-			if !hasNulls {
-				for i, c := range codes {
+			i := 0
+			for ; i+8 <= rows; i += 8 {
+				cs := codes[i : i+8 : i+8]
+				mask := uint8(
+					((m0 >> (cs[0] & 63)) & 1) |
+						(((m0 >> (cs[1] & 63)) & 1) << 1) |
+						(((m0 >> (cs[2] & 63)) & 1) << 2) |
+						(((m0 >> (cs[3] & 63)) & 1) << 3) |
+						(((m0 >> (cs[4] & 63)) & 1) << 4) |
+						(((m0 >> (cs[5] & 63)) & 1) << 5) |
+						(((m0 >> (cs[6] & 63)) & 1) << 6) |
+						(((m0 >> (cs[7] & 63)) & 1) << 7),
+				)
+				if hasNulls {
+					mask &^= uint8(nulls[i>>6] >> (uint(i) & 63))
+				}
+				if mask != 0 {
+					n = emitMask8U16(dst, n, uint16(i), mask)
+				}
+			}
+			for ; i < rows; i++ {
+				if (m0>>(codes[i]&63))&1 != 0 && (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) {
 					dst[n] = uint16(i)
-					n += int((m0 >> (c & 63)) & 1)
-				}
-				return dst[:n]
-			}
-			fullWords := rows >> 6
-			for w := 0; w < fullWords; w++ {
-				nw := nulls[w]
-				base := w << 6
-				cs := codes[base : base+64 : base+64]
-				if nw == 0 {
-					for k, c := range cs {
-						dst[n] = uint16(base + k)
-						n += int((m0 >> (c & 63)) & 1)
-					}
-					continue
-				}
-				valid := ^nw
-				for k, c := range cs {
-					dst[n] = uint16(base + k)
-					n += int(((m0 >> (c & 63)) & (valid >> uint(k))) & 1)
-				}
-			}
-			if rem := rows & 63; rem != 0 {
-				valid := ^nulls[fullWords]
-				base := fullWords << 6
-				for k := 0; k < rem; k++ {
-					c := codes[base+k]
-					dst[n] = uint16(base + k)
-					n += int(((m0 >> (c & 63)) & (valid >> uint(k))) & 1)
+					n++
 				}
 			}
 			return dst[:n]
@@ -240,20 +250,7 @@ func FilterDictCodes(col *Column, matchBits *[32]uint64, matchCount int, singleC
 
 	if matchCount == 1 {
 		if selIn == nil {
-			if !hasNulls {
-				for i, c := range codes {
-					if c == singleCode {
-						out = append(out, uint16(i))
-					}
-				}
-				return out
-			}
-			for i, c := range codes {
-				if c == singleCode && (nulls[i>>6]>>(uint(i)&63))&1 == 0 {
-					out = append(out, uint16(i))
-				}
-			}
-			return out
+			return filterDictCodeSingleDense(col, singleCode, selOut)
 		}
 		if !hasNulls {
 			for _, r := range selIn {
@@ -272,20 +269,44 @@ func FilterDictCodes(col *Column, matchBits *[32]uint64, matchCount int, singleC
 	}
 
 	if selIn == nil {
-		if !hasNulls {
-			for i, c := range codes {
-				if (matchBits[(c>>6)&31]>>(c&63))&1 != 0 {
-					out = append(out, uint16(i))
-				}
-			}
-			return out
+		rows := len(codes)
+		var dst []uint16
+		if cap(selOut) >= rows {
+			dst = selOut[:rows]
+		} else {
+			dst = make([]uint16, rows)
 		}
-		for i, c := range codes {
-			if (matchBits[(c>>6)&31]>>(c&63))&1 != 0 && (nulls[i>>6]>>(uint(i)&63))&1 == 0 {
-				out = append(out, uint16(i))
+		n := 0
+		i := 0
+		for ; i+8 <= rows; i += 8 {
+			cs := codes[i : i+8 : i+8]
+			c0, c1, c2, c3 := cs[0], cs[1], cs[2], cs[3]
+			c4, c5, c6, c7 := cs[4], cs[5], cs[6], cs[7]
+			mask := uint8(
+				((matchBits[(c0>>6)&31] >> (c0 & 63)) & 1) |
+					(((matchBits[(c1>>6)&31] >> (c1 & 63)) & 1) << 1) |
+					(((matchBits[(c2>>6)&31] >> (c2 & 63)) & 1) << 2) |
+					(((matchBits[(c3>>6)&31] >> (c3 & 63)) & 1) << 3) |
+					(((matchBits[(c4>>6)&31] >> (c4 & 63)) & 1) << 4) |
+					(((matchBits[(c5>>6)&31] >> (c5 & 63)) & 1) << 5) |
+					(((matchBits[(c6>>6)&31] >> (c6 & 63)) & 1) << 6) |
+					(((matchBits[(c7>>6)&31] >> (c7 & 63)) & 1) << 7),
+			)
+			if hasNulls {
+				mask &^= uint8(nulls[i>>6] >> (uint(i) & 63))
+			}
+			if mask != 0 {
+				n = emitMask8U16(dst, n, uint16(i), mask)
 			}
 		}
-		return out
+		for ; i < rows; i++ {
+			c := codes[i]
+			if (matchBits[(c>>6)&31]>>(c&63))&1 != 0 && (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) {
+				dst[n] = uint16(i)
+				n++
+			}
+		}
+		return dst[:n]
 	}
 	if !hasNulls {
 		for _, r := range selIn {

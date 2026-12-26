@@ -1144,3 +1144,141 @@ func maxUint32Slice(vals []uint32) uint32 {
 	}
 	return mx
 }
+
+func filterDictCodeRangeDense(col *Column, lo, hi uint32, selOut []uint16) []uint16 {
+	codes := col.DictCodes[:col.Rows]
+	n := len(codes)
+	if n == 0 {
+		return selOut[:0]
+	}
+	var dst []uint16
+	if cap(selOut) >= n {
+		dst = selOut[:n]
+	} else {
+		dst = make([]uint16, n)
+	}
+	pos := 0
+	span := hi - lo
+	loVec := archsimd.BroadcastUint32x4(lo)
+	spanVec := archsimd.BroadcastUint32x4(span)
+	w0 := archsimd.LoadUint32x4Array(&neonBitWeights32_03)
+	w1 := archsimd.LoadUint32x4Array(&neonBitWeights32_47)
+	baseVec := archsimd.BroadcastUint16x8(0)
+	eightVec := archsimd.BroadcastUint16x8(8)
+	hasNulls := col.hasNulls
+	nulls := col.Nulls
+	lut := &compressOffsets8
+	cnt := &compressCount8
+
+	i := 0
+	for ; i+16 <= n; i += 16 {
+		cw := codes[i : i+16 : i+16]
+		v0 := archsimd.LoadUint32x4(cw[0:4]).Sub(loVec)
+		v1 := archsimd.LoadUint32x4(cw[4:8]).Sub(loVec)
+		v2 := archsimd.LoadUint32x4(cw[8:12]).Sub(loVec)
+		v3 := archsimd.LoadUint32x4(cw[12:16]).Sub(loVec)
+
+		m01 := v0.LessEqual(spanVec).ToInt32x4().ToBits().And(w0).
+			Or(v1.LessEqual(spanVec).ToInt32x4().ToBits().And(w1))
+		m23 := v2.LessEqual(spanVec).ToInt32x4().ToBits().And(w0).
+			Or(v3.LessEqual(spanVec).ToInt32x4().ToBits().And(w1))
+		p := m01.ConcatAddPairs(m23)
+		p = p.ConcatAddPairs(p)
+		mask0 := uint8(p.GetElem(0))
+		mask1 := uint8(p.GetElem(1))
+		if hasNulls {
+			nw := uint16(nulls[i>>6] >> (uint(i) & 63))
+			mask0 &^= uint8(nw)
+			mask1 &^= uint8(nw >> 8)
+		}
+		if mask0 != 0 {
+			archsimd.LoadUint16x8Array(&lut[mask0]).Add(baseVec).Store(dst[pos : pos+8])
+			pos += int(cnt[mask0])
+		}
+		baseVec = baseVec.Add(eightVec)
+		if mask1 != 0 {
+			archsimd.LoadUint16x8Array(&lut[mask1]).Add(baseVec).Store(dst[pos : pos+8])
+			pos += int(cnt[mask1])
+		}
+		baseVec = baseVec.Add(eightVec)
+	}
+	for ; i < n; i++ {
+		if codes[i]-lo <= span && (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) {
+			dst[pos] = uint16(i)
+			pos++
+		}
+	}
+	return dst[:pos]
+}
+
+func filterDictCodeIn4Dense(col *Column, c0, c1, c2, c3 uint32, selOut []uint16) []uint16 {
+	codes := col.DictCodes[:col.Rows]
+	n := len(codes)
+	if n == 0 {
+		return selOut[:0]
+	}
+	var dst []uint16
+	if cap(selOut) >= n {
+		dst = selOut[:n]
+	} else {
+		dst = make([]uint16, n)
+	}
+	pos := 0
+	t0 := archsimd.BroadcastUint32x4(c0)
+	t1 := archsimd.BroadcastUint32x4(c1)
+	t2 := archsimd.BroadcastUint32x4(c2)
+	t3 := archsimd.BroadcastUint32x4(c3)
+	w0 := archsimd.LoadUint32x4Array(&neonBitWeights32_03)
+	w1 := archsimd.LoadUint32x4Array(&neonBitWeights32_47)
+	baseVec := archsimd.BroadcastUint16x8(0)
+	eightVec := archsimd.BroadcastUint16x8(8)
+	hasNulls := col.hasNulls
+	nulls := col.Nulls
+	lut := &compressOffsets8
+	cnt := &compressCount8
+
+	i := 0
+	for ; i+16 <= n; i += 16 {
+		cw := codes[i : i+16 : i+16]
+		v0 := archsimd.LoadUint32x4(cw[0:4])
+		v1 := archsimd.LoadUint32x4(cw[4:8])
+		v2 := archsimd.LoadUint32x4(cw[8:12])
+		v3 := archsimd.LoadUint32x4(cw[12:16])
+
+		m0 := v0.Equal(t0).Or(v0.Equal(t1)).Or(v0.Equal(t2).Or(v0.Equal(t3))).ToInt32x4().ToBits().And(w0)
+		m1 := v1.Equal(t0).Or(v1.Equal(t1)).Or(v1.Equal(t2).Or(v1.Equal(t3))).ToInt32x4().ToBits().And(w1)
+		m2 := v2.Equal(t0).Or(v2.Equal(t1)).Or(v2.Equal(t2).Or(v2.Equal(t3))).ToInt32x4().ToBits().And(w0)
+		m3 := v3.Equal(t0).Or(v3.Equal(t1)).Or(v3.Equal(t2).Or(v3.Equal(t3))).ToInt32x4().ToBits().And(w1)
+		p := m0.Or(m1).ConcatAddPairs(m2.Or(m3))
+		p = p.ConcatAddPairs(p)
+		mask0 := uint8(p.GetElem(0))
+		mask1 := uint8(p.GetElem(1))
+		if hasNulls {
+			nw := uint16(nulls[i>>6] >> (uint(i) & 63))
+			mask0 &^= uint8(nw)
+			mask1 &^= uint8(nw >> 8)
+		}
+		if mask0 != 0 {
+			archsimd.LoadUint16x8Array(&lut[mask0]).Add(baseVec).Store(dst[pos : pos+8])
+			pos += int(cnt[mask0])
+		}
+		baseVec = baseVec.Add(eightVec)
+		if mask1 != 0 {
+			archsimd.LoadUint16x8Array(&lut[mask1]).Add(baseVec).Store(dst[pos : pos+8])
+			pos += int(cnt[mask1])
+		}
+		baseVec = baseVec.Add(eightVec)
+	}
+	for ; i < n; i++ {
+		v := codes[i]
+		if (v == c0 || v == c1 || v == c2 || v == c3) && (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) {
+			dst[pos] = uint16(i)
+			pos++
+		}
+	}
+	return dst[:pos]
+}
+
+func sumInt64ByDictBitsetDense(codes []uint32, vals []int64, mask []uint64) (sum int64, count int64, overflow bool) {
+	return sumInt64ByDictBitsetDenseScalar(codes, vals, mask)
+}

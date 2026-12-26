@@ -735,9 +735,10 @@ func cdeHashBytes(b []byte) uint32 {
 // CDEDictFilterScratch holds the O(|dict|) compiled predicate table reused
 // across queries (0 B/op, 0 allocs/op warm).
 type CDEDictFilterScratch struct {
-	Allow      []uint8 // len = DictLen(); 1 = matches
-	MatchCount int     // number of matching dictionary entries
-	SingleCode uint32  // valid iff MatchCount == 1
+	Allow      []uint8  // len = DictLen(); 1 = matches
+	Mask       []uint64 // compact bitset: 1 bit per dictionary entry
+	MatchCount int      // number of matching dictionary entries
+	SingleCode uint32   // valid iff MatchCount == 1
 }
 
 func (s *CDEDictFilterScratch) ensure(dictLen int) {
@@ -746,6 +747,13 @@ func (s *CDEDictFilterScratch) ensure(dictLen int) {
 	} else {
 		s.Allow = s.Allow[:dictLen]
 		clear(s.Allow)
+	}
+	words := (dictLen + 63) >> 6
+	if cap(s.Mask) < words {
+		s.Mask = make([]uint64, words)
+	} else {
+		s.Mask = s.Mask[:words]
+		clear(s.Mask)
 	}
 	s.MatchCount = 0
 	s.SingleCode = CDEDictNoMatch
@@ -766,6 +774,7 @@ func (d *CDEDictColumn) PrepareEq(needle []byte, scratch *CDEDictFilterScratch) 
 		}
 		if bytes.Equal(d.DictData[lo:hi], needle) {
 			scratch.Allow[code] = 1
+			scratch.Mask[code>>6] |= uint64(1) << (uint(code) & 63)
 			scratch.MatchCount++
 			scratch.SingleCode = uint32(code)
 			break // dictionary entries are unique
@@ -825,6 +834,7 @@ func (d *CDEDictColumn) PrepareLike(pattern []byte, scratch *CDEDictFilterScratc
 		}
 		if ok {
 			scratch.Allow[code] = 1
+			scratch.Mask[code>>6] |= uint64(1) << (uint(code) & 63)
 			scratch.MatchCount++
 			scratch.SingleCode = uint32(code)
 		}
@@ -924,127 +934,187 @@ func cdeMatchLikeGeneric(s, p []byte) bool {
 }
 
 // CountMatching counts rows passing the prepared dictionary predicate directly
-// on Codes with zero string reads and zero hashing.
+// on Codes with zero string reads and zero hashing, using 8-wide unrolled
+// branchless bitset lookup.
 func (d *CDEDictColumn) CountMatching(scratch *CDEDictFilterScratch) uint64 {
 	if scratch == nil || scratch.MatchCount == 0 {
 		return 0
 	}
 	codes := d.Codes
+	n := len(codes)
+	if n == 0 {
+		return 0
+	}
+	mask := scratch.Mask
+	al := uint64(len(scratch.Allow))
 	if scratch.MatchCount == 1 {
 		target := scratch.SingleCode
-		var c0, c1, c2, c3 uint64
+		var c0, c1, c2, c3, c4, c5, c6, c7 uint64
 		i := 0
-		n := len(codes)
-		for ; i+3 < n; i += 4 {
-			if codes[i] == target {
+		for ; i+8 <= n; i += 8 {
+			cw := codes[i : i+8 : i+8]
+			if cw[0] == target {
 				c0++
 			}
-			if codes[i+1] == target {
+			if cw[1] == target {
 				c1++
 			}
-			if codes[i+2] == target {
+			if cw[2] == target {
 				c2++
 			}
-			if codes[i+3] == target {
+			if cw[3] == target {
 				c3++
 			}
+			if cw[4] == target {
+				c4++
+			}
+			if cw[5] == target {
+				c5++
+			}
+			if cw[6] == target {
+				c6++
+			}
+			if cw[7] == target {
+				c7++
+			}
 		}
-		cnt := c0 + c1 + c2 + c3
+		cnt := c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7
 		for ; i < n; i++ {
 			if codes[i] == target {
 				cnt++
+			}
+		}
+		return cnt
+	}
+	if scratch.MatchCount == len(scratch.Allow) {
+		var c0, c1, c2, c3, c4, c5, c6, c7 uint64
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			cw := codes[i : i+8 : i+8]
+			if cw[0] != CDEDictNullCode {
+				c0++
+			}
+			if cw[1] != CDEDictNullCode {
+				c1++
+			}
+			if cw[2] != CDEDictNullCode {
+				c2++
+			}
+			if cw[3] != CDEDictNullCode {
+				c3++
+			}
+			if cw[4] != CDEDictNullCode {
+				c4++
+			}
+			if cw[5] != CDEDictNullCode {
+				c5++
+			}
+			if cw[6] != CDEDictNullCode {
+				c6++
+			}
+			if cw[7] != CDEDictNullCode {
+				c7++
+			}
+		}
+		cnt := c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7
+		for ; i < n; i++ {
+			if codes[i] != CDEDictNullCode {
+				cnt++
+			}
+		}
+		return cnt
+	}
+	// Single-register 64-entry dictionary fast path: 8-wide completely branchless
+	// bitset lookup (exact for all uint32 codes including CDEDictNullCode).
+	if len(mask) == 1 {
+		m0 := mask[0]
+		var c0, c1, c2, c3, c4, c5, c6, c7 uint64
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			cw := codes[i : i+8 : i+8]
+			v0, v1, v2, v3 := uint64(cw[0]), uint64(cw[1]), uint64(cw[2]), uint64(cw[3])
+			v4, v5, v6, v7 := uint64(cw[4]), uint64(cw[5]), uint64(cw[6]), uint64(cw[7])
+			c0 += (m0 >> (v0 & 63)) & ((v0 - al) >> 63)
+			c1 += (m0 >> (v1 & 63)) & ((v1 - al) >> 63)
+			c2 += (m0 >> (v2 & 63)) & ((v2 - al) >> 63)
+			c3 += (m0 >> (v3 & 63)) & ((v3 - al) >> 63)
+			c4 += (m0 >> (v4 & 63)) & ((v4 - al) >> 63)
+			c5 += (m0 >> (v5 & 63)) & ((v5 - al) >> 63)
+			c6 += (m0 >> (v6 & 63)) & ((v6 - al) >> 63)
+			c7 += (m0 >> (v7 & 63)) & ((v7 - al) >> 63)
+		}
+		cnt := c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7
+		for ; i < n; i++ {
+			v := uint64(codes[i])
+			cnt += (m0 >> (v & 63)) & ((v - al) >> 63)
+		}
+		return cnt
+	}
+	// General multi-word bitset path: 8-wide unrolled lookup (8x smaller than byte table).
+	if len(mask) > 1 {
+		al32 := uint32(al)
+		var c0, c1, c2, c3, c4, c5, c6, c7 uint64
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			cw := codes[i : i+8 : i+8]
+			v0, v1, v2, v3 := cw[0], cw[1], cw[2], cw[3]
+			v4, v5, v6, v7 := cw[4], cw[5], cw[6], cw[7]
+			if v0 < al32 {
+				c0 += (mask[v0>>6] >> (v0 & 63)) & 1
+			}
+			if v1 < al32 {
+				c1 += (mask[v1>>6] >> (v1 & 63)) & 1
+			}
+			if v2 < al32 {
+				c2 += (mask[v2>>6] >> (v2 & 63)) & 1
+			}
+			if v3 < al32 {
+				c3 += (mask[v3>>6] >> (v3 & 63)) & 1
+			}
+			if v4 < al32 {
+				c4 += (mask[v4>>6] >> (v4 & 63)) & 1
+			}
+			if v5 < al32 {
+				c5 += (mask[v5>>6] >> (v5 & 63)) & 1
+			}
+			if v6 < al32 {
+				c6 += (mask[v6>>6] >> (v6 & 63)) & 1
+			}
+			if v7 < al32 {
+				c7 += (mask[v7>>6] >> (v7 & 63)) & 1
+			}
+		}
+		cnt := c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7
+		for ; i < n; i++ {
+			v := codes[i]
+			if v < al32 {
+				cnt += (mask[v>>6] >> (v & 63)) & 1
 			}
 		}
 		return cnt
 	}
 	allow := scratch.Allow
-	if scratch.MatchCount == len(allow) {
-		var c0, c1, c2, c3 uint64
-		i := 0
-		n := len(codes)
-		for ; i+3 < n; i += 4 {
-			if codes[i] != CDEDictNullCode {
-				c0++
-			}
-			if codes[i+1] != CDEDictNullCode {
-				c1++
-			}
-			if codes[i+2] != CDEDictNullCode {
-				c2++
-			}
-			if codes[i+3] != CDEDictNullCode {
-				c3++
-			}
-		}
-		cnt := c0 + c1 + c2 + c3
-		for ; i < n; i++ {
-			if codes[i] != CDEDictNullCode {
-				cnt++
-			}
-		}
-		return cnt
-	}
-	if scratch.MatchCount == 2 {
-		var t0, t1 uint32
-		found := 0
-		for code, ok := range allow {
-			if ok != 0 {
-				if found == 0 {
-					t0 = uint32(code)
-				} else {
-					t1 = uint32(code)
-					break
-				}
-				found++
-			}
-		}
-		var c0, c1, c2, c3 uint64
-		i := 0
-		n := len(codes)
-		for ; i+3 < n; i += 4 {
-			if codes[i] == t0 || codes[i] == t1 {
-				c0++
-			}
-			if codes[i+1] == t0 || codes[i+1] == t1 {
-				c1++
-			}
-			if codes[i+2] == t0 || codes[i+2] == t1 {
-				c2++
-			}
-			if codes[i+3] == t0 || codes[i+3] == t1 {
-				c3++
-			}
-		}
-		cnt := c0 + c1 + c2 + c3
-		for ; i < n; i++ {
-			if codes[i] == t0 || codes[i] == t1 {
-				cnt++
-			}
-		}
-		return cnt
-	}
-	al := uint32(len(allow))
+	al32 := uint32(len(allow))
 	var c0, c1, c2, c3 uint64
 	i := 0
-	n := len(codes)
 	for ; i+3 < n; i += 4 {
 		v0, v1, v2, v3 := codes[i], codes[i+1], codes[i+2], codes[i+3]
-		if v0 < al {
+		if v0 < al32 {
 			c0 += uint64(allow[v0])
 		}
-		if v1 < al {
+		if v1 < al32 {
 			c1 += uint64(allow[v1])
 		}
-		if v2 < al {
+		if v2 < al32 {
 			c2 += uint64(allow[v2])
 		}
-		if v3 < al {
+		if v3 < al32 {
 			c3 += uint64(allow[v3])
 		}
 	}
 	cnt := c0 + c1 + c2 + c3
 	for ; i < n; i++ {
-		if codes[i] < al {
+		if codes[i] < al32 {
 			cnt += uint64(allow[codes[i]])
 		}
 	}
@@ -1060,6 +1130,7 @@ func (d *CDEDictColumn) SumMatchingI64(vals []int64, scratch *CDEDictFilterScrat
 		return CDEInt128{}, 0, nil
 	}
 	codes := d.Codes
+	n := len(codes)
 	var sum CDEInt128
 	var cnt uint64
 	if scratch.MatchCount == 1 {
@@ -1072,10 +1143,84 @@ func (d *CDEDictColumn) SumMatchingI64(vals []int64, scratch *CDEDictFilterScrat
 		}
 		return sum, cnt, nil
 	}
+	mask := scratch.Mask
+	al := uint64(len(scratch.Allow))
+	if scratch.MatchCount == len(scratch.Allow) {
+		for i, c := range codes {
+			if c != CDEDictNullCode {
+				sum = sum.AddInt64(vals[i])
+				cnt++
+			}
+		}
+		return sum, cnt, nil
+	}
+	if len(mask) == 1 {
+		m0 := mask[0]
+		const chunk = 4096
+		for start := 0; start < n; start += chunk {
+			end := start + chunk
+			if end > n {
+				end = n
+			}
+			var s0, s1, s2, s3 int64
+			var c0, c1, c2, c3 uint64
+			var mag uint64
+			i := start
+			for ; i+4 <= end; i += 4 {
+				cw := codes[i : i+4 : i+4]
+				vw := vals[i : i+4 : i+4]
+				x0, x1, x2, x3 := vw[0], vw[1], vw[2], vw[3]
+				mag |= uint64(x0^(x0>>63)) | uint64(x1^(x1>>63)) | uint64(x2^(x2>>63)) | uint64(x3^(x3>>63))
+				u0, u1, u2, u3 := uint64(cw[0]), uint64(cw[1]), uint64(cw[2]), uint64(cw[3])
+				h0 := (m0 >> (u0 & 63)) & ((u0 - al) >> 63)
+				h1 := (m0 >> (u1 & 63)) & ((u1 - al) >> 63)
+				h2 := (m0 >> (u2 & 63)) & ((u2 - al) >> 63)
+				h3 := (m0 >> (u3 & 63)) & ((u3 - al) >> 63)
+				s0 += x0 & -int64(h0)
+				s1 += x1 & -int64(h1)
+				s2 += x2 & -int64(h2)
+				s3 += x3 & -int64(h3)
+				c0 += h0
+				c1 += h1
+				c2 += h2
+				c3 += h3
+			}
+			if (mag >> 50) == 0 {
+				sum = sum.AddInt64(s0 + s1 + s2 + s3)
+				cnt += c0 + c1 + c2 + c3
+				for ; i < end; i++ {
+					u := uint64(codes[i])
+					if ((m0 >> (u & 63)) & ((u - al) >> 63)) != 0 {
+						sum = sum.AddInt64(vals[i])
+						cnt++
+					}
+				}
+			} else {
+				for j := start; j < end; j++ {
+					u := uint64(codes[j])
+					if ((m0 >> (u & 63)) & ((u - al) >> 63)) != 0 {
+						sum = sum.AddInt64(vals[j])
+						cnt++
+					}
+				}
+			}
+		}
+		return sum, cnt, nil
+	}
+	if len(mask) > 1 {
+		al32 := uint32(al)
+		for i, c := range codes {
+			if c < al32 && (mask[c>>6]>>(c&63))&1 != 0 {
+				sum = sum.AddInt64(vals[i])
+				cnt++
+			}
+		}
+		return sum, cnt, nil
+	}
 	allow := scratch.Allow
-	al := uint32(len(allow))
+	al32 := uint32(len(allow))
 	for i, c := range codes {
-		if c < al && allow[c] != 0 {
+		if c < al32 && allow[c] != 0 {
 			sum = sum.AddInt64(vals[i])
 			cnt++
 		}
@@ -1089,9 +1234,13 @@ func (d *CDEDictColumn) FilterRowIndicesInto(dst []uint32, scratch *CDEDictFilte
 	if scratch == nil || scratch.MatchCount == 0 {
 		return dst[:0]
 	}
-	out := dst[:0]
 	codes := d.Codes
+	n := len(codes)
+	if n == 0 {
+		return dst[:0]
+	}
 	if scratch.MatchCount == 1 {
+		out := dst[:0]
 		target := scratch.SingleCode
 		for i, c := range codes {
 			if c == target {
@@ -1100,10 +1249,33 @@ func (d *CDEDictColumn) FilterRowIndicesInto(dst []uint32, scratch *CDEDictFilte
 		}
 		return out
 	}
+	mask := scratch.Mask
+	al := uint64(len(scratch.Allow))
+	if len(mask) == 1 && cap(dst) >= n {
+		out := dst[:n]
+		m0 := mask[0]
+		pos := 0
+		for i, c := range codes {
+			u := uint64(c)
+			out[pos] = uint32(i)
+			pos += int((m0 >> (u & 63)) & ((u - al) >> 63))
+		}
+		return out[:pos]
+	}
+	out := dst[:0]
+	if len(mask) > 0 {
+		al32 := uint32(al)
+		for i, c := range codes {
+			if c < al32 && (mask[c>>6]>>(c&63))&1 != 0 {
+				out = append(out, uint32(i))
+			}
+		}
+		return out
+	}
 	allow := scratch.Allow
-	al := uint32(len(allow))
+	al32 := uint32(len(allow))
 	for i, c := range codes {
-		if c < al && allow[c] != 0 {
+		if c < al32 && allow[c] != 0 {
 			out = append(out, uint32(i))
 		}
 	}
