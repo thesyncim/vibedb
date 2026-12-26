@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"os"
 	"runtime"
 	"sync"
@@ -27,6 +28,23 @@ type pageCachePinSlot struct {
 	frame atomic.Uint32 // 0 = empty, frameIndex+1 = pinned
 	hits  atomic.Uint64 // sole-writer per-token hit total (summed exactly in Stats)
 	_     [112]byte
+}
+
+// pageCacheShardIDs holds immutable shard indices (0..pageCacheShards-1) so
+// pageCacheShardPool recycles static pointers with zero heap allocations even
+// immediately after runtime.GC(), and retains no reference to any PageCache.
+// pageCacheNextShard is global to match pageCacheShardPool so newly opened
+// caches never hand out shard indices already cached on active Ps.
+var (
+	pageCacheShardIDs  [pageCacheShards]uint8
+	pageCacheShardPool sync.Pool
+	pageCacheNextShard atomic.Uint32
+)
+
+func init() {
+	for i := range pageCacheShardIDs {
+		pageCacheShardIDs[i] = uint8(i)
+	}
 }
 
 var (
@@ -208,30 +226,28 @@ type pageCacheS3State struct {
 type pageCacheFrame struct {
 	// The pin fast path (tryPinFrameReady) runs without frame.lock, so every
 	// field it touches is atomic: pins and epoch form the Add-first seqlock
-	// pair, state gates readiness, and referenced/hits/flags carry per-hit
-	// accounting. All other fields change only under identities the fast
-	// path has already refused (non-ready) or drained (reset paths bump
-	// epoch, then spin until pins reach zero before mutating).
+	// pair, state gates readiness, and referenced/flags carry saturating hit
+	// state. Once referenced is true and S3-FIFO freq is saturated, the first
+	// 56 bytes are strictly read-only across concurrent readers.
 	//
-	// The first 60 bytes contain all the atomic fields of the hit path.
-	epoch atomic.Uint64
-	pins  atomic.Uint32
-	state atomic.Uint32
-	// One identity for both locked readers and lock-free validators.
-	// Words: offset, logical ID, generation, length<<8|kind.
+	// Write-hot and mutation fields follow in the trailing 32 bytes, staying
+	// within the 88-byte frame budget enforced by TestPageCacheFrameControlIsPointerFree.
+	epoch                                     atomic.Uint64
+	state                                     atomic.Uint32
+	payloadLength                             uint32
 	offset, logicalID, generation, lengthKind atomic.Uint64
 	flags                                     atomic.Uint32
-	hits                                      atomic.Uint32
 	referenced                                atomic.Bool
+
+	pins  atomic.Uint32
+	hits  atomic.Uint32
+	dirty uint64
 	// One-based position in dirtyFrames, or zero when clean. Owned by c.mu.
 	dirtyPosition uint32
-	dirty         uint64
 	lock          sync.Mutex
-	payloadLength uint32
 	// reservationSpan is the exact number of owned allocation-quantum slots.
 	// key.length remains the exact logical extent length exposed to readers and
-	// used for I/O/accounting. The byte fits in the frame's existing cache-line
-	// tail; MaxPageSize bounds it far below 255.
+	// used for I/O/accounting. MaxPageSize bounds it far below 255.
 	reservationSpan uint8
 }
 
@@ -301,11 +317,14 @@ type PageCache struct {
 	options PageCacheOptions
 	// dataStart is fixed once at construction so the Acquire hot path rejects
 	// allocator-excluded roots and journals with one comparison.
-	dataStart   uint64
-	arena       []byte
-	firstFrames []pageCacheFrame // first block, stored inline in the directory
-	frameCount  int
-	frameBlocks []atomic.Pointer[pageCacheFrameBlock]
+	dataStart     uint64
+	pageSizeMask  uint64
+	pageSizeShift uint8
+	zoneShift     uint8
+	arena         []byte
+	firstFrames   []pageCacheFrame // first block, stored inline in the directory
+	frameCount    int
+	frameBlocks   []atomic.Pointer[pageCacheFrameBlock]
 	// stripeBlocks holds the parsed leaf headers of the frames, one block for
 	// each frame block. Frames keep no pointers, so the collector skips them.
 	stripeBlocks []atomic.Pointer[pageCacheStripeBlock]
@@ -386,15 +405,31 @@ type PageCache struct {
 	asyncReadBatches uint64
 	largestReadBatch uint32
 
-	nextPinSlot atomic.Uint32
-	pinSlots    [pageCacheShards]pageCachePinSlot
+	_        [128]byte
+	pinSlots [pageCacheShards]pageCachePinSlot
 }
 
 func (c *PageCache) acquirePinSlot(index int) uint8 {
-	slotIdx := c.nextPinSlot.Add(1) & (pageCacheShards - 1)
-	if c.pinSlots[slotIdx].frame.CompareAndSwap(0, uint32(index+1)) {
-		return uint8(slotIdx + 1)
+	var slotIdx uint8
+	if p := pageCacheShardPool.Get(); p != nil {
+		slotIdx = *p.(*uint8)
+	} else {
+		slotIdx = uint8(pageCacheNextShard.Add(1) & (pageCacheShards - 1))
 	}
+	target := uint32(index + 1)
+	if c.pinSlots[slotIdx].frame.CompareAndSwap(0, target) {
+		return slotIdx + 1
+	}
+	// Probe a few alternate slots before falling back to frame.pins so a
+	// transient shard collision never bounces the shared frame cache line.
+	for step := uint8(1); step <= 4; step++ {
+		alt := (slotIdx + step*17) & (pageCacheShards - 1)
+		if c.pinSlots[alt].frame.Load() == 0 &&
+			c.pinSlots[alt].frame.CompareAndSwap(0, target) {
+			return alt + 1
+		}
+	}
+	pageCacheShardPool.Put(&pageCacheShardIDs[slotIdx])
 	return 0
 }
 
@@ -453,6 +488,9 @@ func NewPageCache(file *os.File, options PageCacheOptions) (*PageCache, error) {
 		file:           file,
 		options:        normalized,
 		dataStart:      layout.DataStart,
+		pageSizeMask:   uint64(normalized.PageSize - 1),
+		pageSizeShift:  uint8(bits.TrailingZeros32(uint32(normalized.PageSize))),
+		zoneShift:      uint8(bits.TrailingZeros32(uint32(zoneSlots))),
 		arena:          arena,
 		dirtyFreeZones: fullZones,
 		fullZones:      fullZones,
@@ -1834,7 +1872,7 @@ func (c *PageCache) resetExtentLocked(index int) bool {
 }
 
 func (c *PageCache) extentBytes(index int, length uint32) []byte {
-	start := index * c.options.PageSize
+	start := index << c.pageSizeShift
 	end := start + int(length)
 	return c.arena[start:end:end]
 }
@@ -1852,8 +1890,11 @@ func (c *PageCache) tryPinReady(hash uint64, key pageCacheKey, lease *PageLease)
 		return false
 	}
 	slots := tbl.slots
-	mask := tbl.mask
-	for probe := uint64(0); probe < uint64(len(slots)); probe++ {
+	if len(slots) == 0 {
+		return false
+	}
+	mask := uint64(len(slots) - 1)
+	for probe := uint64(0); probe <= mask; probe++ {
 		entry := slots[(hash+probe)&mask].Load()
 		if entry == cacheTableEmpty {
 			return false
@@ -1862,7 +1903,14 @@ func (c *PageCache) tryPinReady(hash uint64, key pageCacheKey, lease *PageLease)
 			continue
 		}
 		index := int(entry - 1)
-		if c.tryPinFrameReady(index, key, lease) {
+		if index < 0 || index >= c.frameCount {
+			continue
+		}
+		frame := c.residentFrame(index)
+		if frame == nil || frame.offset.Load() != key.offset || frame.generation.Load() != key.generation {
+			continue
+		}
+		if c.tryPinFrameReadyActive(index, frame, key, lease) {
 			return true
 		}
 	}
@@ -1975,7 +2023,16 @@ func (c *PageCache) tryPinFrameReady(
 	if frame == nil {
 		return false
 	}
-	// Fast path: announce first (Add), then validate. Every identity
+	return c.tryPinFrameReadyActive(index, frame, key, lease)
+}
+
+func (c *PageCache) tryPinFrameReadyActive(
+	index int,
+	frame *pageCacheFrame,
+	key pageCacheKey,
+	lease *PageLease,
+) bool {
+	// Fast path: announce first (Add/CAS), then validate. Every identity
 	// destroyer bumps epoch before checking pins, and every check-then-act
 	// on pins observes either our announcement (and defers) or our
 	// validation observes their bump (and we abort): the pair cannot both
@@ -1984,9 +2041,6 @@ func (c *PageCache) tryPinFrameReady(
 	// no mutation overlaps the byte window below, and aborting only ever
 	// undoes our own announcement, keeping the count exact.
 	epoch := frame.epoch.Load()
-	if c.closing.Load() {
-		return false
-	}
 	pinSlot := c.acquirePinSlot(index)
 	usedSlot := pinSlot != 0
 	var slot *pageCachePinSlot
@@ -2003,6 +2057,7 @@ func (c *PageCache) tryPinFrameReady(
 		frame.state.Load() != uint32(pageCacheReady) || !matchFrameKey(frame, &key) {
 		if usedSlot {
 			slot.frame.Store(0)
+			pageCacheShardPool.Put(&pageCacheShardIDs[pinSlot-1])
 			if !c.framePinned(index, frame) && frame.flags.Load()&pageCacheFrameDoomed != 0 {
 				c.releaseDoomedAny(index)
 			}
@@ -2013,24 +2068,29 @@ func (c *PageCache) tryPinFrameReady(
 		return false
 	}
 	// Pinned and stable. On the sharded slot path, zero atomic RMWs and zero
-	// dirty writes touch pageCacheFrame once its clock bit is set: all 16+
-	// cores read the shared frame from L1 while updating only their own
-	// 128-byte-isolated pinSlot.
+	// dirty writes touch pageCacheFrame once its clock bit is set and S3-FIFO
+	// frequency is saturated: all cores read the shared frame from L1 while
+	// updating only their own P-local, 128-byte-isolated pinSlot.
 	if !frame.referenced.Load() {
 		frame.referenced.Store(true)
 	}
-	recordS3FrameHit(frame)
+	if flags := frame.flags.Load(); flags&(pageCacheFrameS3FreqMask|pageCacheFramePrefetched) != pageCacheFrameS3FreqMask {
+		if flags&pageCacheFrameS3FreqMask != pageCacheFrameS3FreqMask {
+			recordS3FrameHit(frame)
+			flags = frame.flags.Load()
+		}
+		if flags&pageCacheFramePrefetched != 0 {
+			if frame.flags.CompareAndSwap(flags, flags&^pageCacheFramePrefetched) {
+				c.prefetchHits.Add(1)
+			}
+		}
+	}
 	if usedSlot {
 		// pinSlot exclusively owns slot, so a plain atomic Store avoids a costly
 		// LOCK XADD / LDADDAL RMW while remaining exact and -race clean.
 		slot.hits.Store(slot.hits.Load() + 1)
 	} else if hits := frame.hits.Add(1); hits == 0 {
 		c.cacheHitsBase.Add(1 << 32)
-	}
-	if flags := frame.flags.Load(); flags&pageCacheFramePrefetched != 0 {
-		if frame.flags.CompareAndSwap(flags, flags&^pageCacheFramePrefetched) {
-			c.prefetchHits.Add(1)
-		}
 	}
 	*lease = PageLease{cache: c, frame: index, key: key,
 		payloadLength: frame.payloadLength, page: c.extentBytes(index, key.length),
@@ -2167,7 +2227,7 @@ func (c *PageCache) validateRef(ref PageRef) (pageCacheKey, error) {
 	pageSize := uint64(c.options.PageSize)
 	length := uint64(ref.Length)
 	if length < pageSize || length > uint64(c.options.MaxPageSize) ||
-		!validPageExtentSize(ref.Kind, ref.Length) || length%pageSize != 0 ||
+		!validPageExtentSize(ref.Kind, ref.Length) || length&c.pageSizeMask != 0 ||
 		ref.Length != uint32(c.options.PageSize) &&
 			ref.Kind != PageOverflow && ref.Kind != PagePrimaryCatalog &&
 			ref.Kind != PagePrimaryLocator &&
@@ -2179,7 +2239,7 @@ func (c *PageCache) validateRef(ref PageRef) (pageCacheKey, error) {
 		!validPageKind(ref.Kind) ||
 		ref.LogicalID == 0 ||
 		ref.Generation == 0 ||
-		ref.Offset < c.dataStart || ref.Offset%pageSize != 0 ||
+		ref.Offset < c.dataStart || ref.Offset&c.pageSizeMask != 0 ||
 		ref.Offset > uint64(^uint64(0)>>1)-length {
 		return pageCacheKey{}, fmt.Errorf("%w: offset, identity, kind, or length", ErrPageCacheReference)
 	}
@@ -2198,7 +2258,9 @@ func (c *PageCache) releaseWithSlot(index int, key pageCacheKey, epoch uint64, p
 		return
 	}
 	if pinSlot != 0 {
-		c.pinSlots[pinSlot-1].frame.Store(0)
+		slotIdx := pinSlot - 1
+		c.pinSlots[slotIdx].frame.Store(0)
+		pageCacheShardPool.Put(&pageCacheShardIDs[slotIdx])
 		if frame.flags.Load()&pageCacheFrameDoomed == 0 {
 			return
 		}

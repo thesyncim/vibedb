@@ -73,7 +73,7 @@ func (c *PageCache) chargeDirtyLocked(index int, span uint8, generation uint64) 
 		c.countUnfencedLocked(index, span, 1)
 	}
 	c.dirtyReservedBytes += uint64(span) * uint64(c.options.PageSize)
-	zone := index / int(c.blocks.zoneSlots)
+	zone := index >> c.zoneShift
 	if c.dirtyZoneSlots[zone] == 0 && zone < c.fullZones {
 		c.dirtyFreeZones--
 	}
@@ -86,7 +86,7 @@ func (c *PageCache) dischargeDirtyLocked(index int, span uint8, generation uint6
 		c.countUnfencedLocked(index, span, -1)
 	}
 	c.dirtyReservedBytes -= uint64(span) * uint64(c.options.PageSize)
-	zone := index / int(c.blocks.zoneSlots)
+	zone := index >> c.zoneShift
 	c.dirtyZoneSlots[zone] -= uint16(span)
 	if c.dirtyZoneSlots[zone] == 0 && zone < c.fullZones {
 		c.dirtyFreeZones++
@@ -118,9 +118,9 @@ func (c *PageCache) countUnfencedLocked(index int, span uint8, delta int) {
 // partial zone, which is never counted.
 func (c *PageCache) refreshOpenZoneLocked(zone int) {
 	zoneSlots := int(c.blocks.zoneSlots)
-	capacity := min(zoneSlots, c.frameCount-zone*zoneSlots)
+	capacity := min(zoneSlots, c.frameCount-(zone<<c.zoneShift))
 	dirty := int(c.dirtyZoneSlots[zone])
-	word, bit := zone/64, uint64(1)<<(zone%64)
+	word, bit := zone>>6, uint64(1)<<(zone&63)
 	if dirty < capacity && (dirty != 0 || zone >= c.fullZones) {
 		c.dirtyOpenZones[word] |= bit
 	} else {
@@ -142,12 +142,14 @@ func (c *PageCache) resetOpenZonesLocked() {
 // caller holds c.mu.
 func (c *PageCache) reserveOpenSlotLocked() (int, bool) {
 	zoneSlots := int(c.blocks.zoneSlots)
+	zoneShift := c.zoneShift
+	frameCount := c.frameCount
 	for word, open := range c.dirtyOpenZones {
 		for open != 0 {
-			zone := word*64 + bits.TrailingZeros64(open)
+			zone := (word << 6) + bits.TrailingZeros64(open)
 			open &= open - 1
-			start := zone * zoneSlots
-			if index, ok := c.claimOpenSlotLocked(start, min(start+zoneSlots, c.frameCount)); ok {
+			start := zone << zoneShift
+			if index, ok := c.claimOpenSlotLocked(start, min(start+zoneSlots, frameCount)); ok {
 				return index, true
 			}
 		}
