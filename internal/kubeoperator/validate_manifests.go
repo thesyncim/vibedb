@@ -19,14 +19,7 @@ var (
 // retains the canonical vibedb.io/v1alpha1 CRD identity, status subresource,
 // printer columns, OpenAPI v3 schema fields, and strict 2-space YAML hygiene.
 func ValidateCRDManifest(raw []byte) error {
-	if len(raw) == 0 || len(raw) > MaxManifestBytes {
-		return fmt.Errorf("%w: empty or oversized (%d bytes)", ErrInvalidCRDManifest, len(raw))
-	}
-	content := string(raw)
-	if strings.Contains(content, "\t") || strings.Contains(content, "\r") {
-		return fmt.Errorf("%w: YAML must not contain tabs or CR line endings", ErrInvalidCRDManifest)
-	}
-	requiredSnippets := []string{
+	return validateYAMLManifest(raw, ErrInvalidCRDManifest, 0, "schema entry", []string{
 		"apiVersion: apiextensions.k8s.io/v1",
 		"kind: CustomResourceDefinition",
 		"name: vibedbclusters.vibedb.io",
@@ -81,23 +74,7 @@ func ValidateCRDManifest(raw []byte) error {
 		"- QuorumHealthy",
 		"- BackupHealthy",
 		"- TLSCertsValid",
-	}
-	for _, want := range requiredSnippets {
-		if !strings.Contains(content, want) {
-			return fmt.Errorf("%w: missing required schema entry %q", ErrInvalidCRDManifest, want)
-		}
-	}
-	for lineNum, line := range strings.Split(content, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		leading := len(line) - len(strings.TrimLeft(line, " "))
-		if leading%2 != 0 {
-			return fmt.Errorf("%w: line %d has odd indentation (%d spaces)", ErrInvalidCRDManifest, lineNum+1, leading)
-		}
-	}
-	return nil
+	})
 }
 
 // ValidateOperatorManifest verifies deploy/kubernetes/operator.yaml contains
@@ -105,18 +82,7 @@ func ValidateCRDManifest(raw []byte) error {
 // ClusterRoleBinding, Service, Deployment), RBAC rules, hardened security
 // context, and liveness/readiness probes.
 func ValidateOperatorManifest(raw []byte) error {
-	if len(raw) == 0 || len(raw) > MaxManifestBytes {
-		return fmt.Errorf("%w: empty or oversized (%d bytes)", ErrInvalidOperatorManifest, len(raw))
-	}
-	content := string(raw)
-	if strings.Contains(content, "\t") || strings.Contains(content, "\r") {
-		return fmt.Errorf("%w: YAML must not contain tabs or CR line endings", ErrInvalidOperatorManifest)
-	}
-	docs := strings.Split(content, "\n---\n")
-	if len(docs) != 6 {
-		return fmt.Errorf("%w: expected 6 YAML documents, got %d", ErrInvalidOperatorManifest, len(docs))
-	}
-	requiredSnippets := []string{
+	return validateYAMLManifest(raw, ErrInvalidOperatorManifest, 6, "entry", []string{
 		"kind: Namespace",
 		"name: vibedb-system",
 		"kind: ServiceAccount",
@@ -142,20 +108,35 @@ func ValidateOperatorManifest(raw []byte) error {
 		"readOnlyRootFilesystem: true",
 		"type: RuntimeDefault",
 		"- ALL",
+	})
+}
+
+func validateYAMLManifest(raw []byte, sentinel error, expectedDocs int, entryLabel string, required []string) error {
+	if len(raw) == 0 || len(raw) > MaxManifestBytes {
+		return fmt.Errorf("%w: empty or oversized (%d bytes)", sentinel, len(raw))
 	}
-	for _, want := range requiredSnippets {
+	content := string(raw)
+	if strings.Contains(content, "\t") || strings.Contains(content, "\r") {
+		return fmt.Errorf("%w: YAML must not contain tabs or CR line endings", sentinel)
+	}
+	if expectedDocs > 0 {
+		if docs := strings.Split(content, "\n---\n"); len(docs) != expectedDocs {
+			return fmt.Errorf("%w: expected %d YAML documents, got %d", sentinel, expectedDocs, len(docs))
+		}
+	}
+	for _, want := range required {
 		if !strings.Contains(content, want) {
-			return fmt.Errorf("%w: missing required entry %q", ErrInvalidOperatorManifest, want)
+			return fmt.Errorf("%w: missing required %s %q", sentinel, entryLabel, want)
 		}
 	}
 	for lineNum, line := range strings.Split(content, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || trimmed == "---" {
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || (expectedDocs > 0 && trimmed == "---") {
 			continue
 		}
 		leading := len(line) - len(strings.TrimLeft(line, " "))
 		if leading%2 != 0 {
-			return fmt.Errorf("%w: line %d has odd indentation (%d spaces)", ErrInvalidOperatorManifest, lineNum+1, leading)
+			return fmt.Errorf("%w: line %d has odd indentation (%d spaces)", sentinel, lineNum+1, leading)
 		}
 	}
 	return nil

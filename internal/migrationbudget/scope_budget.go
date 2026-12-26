@@ -236,6 +236,12 @@ func (budget *ConcurrencyBudget) AcquireSplit(ctx context.Context, table string)
 	if budget == nil || ctx == nil || table == "" {
 		return nil, ErrInvalidConfig
 	}
+	return budget.acquire(ctx, func() (*ScopeLease, error) {
+		return budget.tryAcquireSplitLocked(table)
+	})
+}
+
+func (budget *ConcurrencyBudget) acquire(ctx context.Context, tryLocked func() (*ScopeLease, error)) (*ScopeLease, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -246,7 +252,7 @@ func (budget *ConcurrencyBudget) AcquireSplit(ctx context.Context, table string)
 			}
 		}
 		budget.mu.Lock()
-		lease, err := budget.tryAcquireSplitLocked(table)
+		lease, err := tryLocked()
 		if err == nil {
 			budget.mu.Unlock()
 			return lease, nil
@@ -257,11 +263,6 @@ func (budget *ConcurrencyBudget) AcquireSplit(ctx context.Context, table string)
 		}
 		if errors.Is(err, ErrPressurePaused) {
 			budget.mu.Unlock()
-			if budget.policy.NodeBudget != nil {
-				if waitErr := budget.policy.NodeBudget.WaitPressure(ctx); waitErr != nil {
-					return nil, waitErr
-				}
-			}
 			continue
 		}
 		budget.waiters++
@@ -321,43 +322,9 @@ func (budget *ConcurrencyBudget) AcquireMove(ctx context.Context, sourceNode, ta
 	if budget == nil || ctx == nil || sourceNode == "" || targetNode == "" || sourceNode == targetNode {
 		return nil, ErrInvalidConfig
 	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if budget.policy.NodeBudget != nil {
-			if err := budget.policy.NodeBudget.WaitPressure(ctx); err != nil {
-				return nil, err
-			}
-		}
-		budget.mu.Lock()
-		lease, err := budget.tryAcquireMoveLocked(sourceNode, targetNode)
-		if err == nil {
-			budget.mu.Unlock()
-			return lease, nil
-		}
-		if errors.Is(err, ErrClosed) {
-			budget.mu.Unlock()
-			return nil, ErrClosed
-		}
-		if errors.Is(err, ErrPressurePaused) {
-			budget.mu.Unlock()
-			if budget.policy.NodeBudget != nil {
-				if waitErr := budget.policy.NodeBudget.WaitPressure(ctx); waitErr != nil {
-					return nil, waitErr
-				}
-			}
-			continue
-		}
-		budget.waiters++
-		wake := budget.wake
-		budget.mu.Unlock()
-		select {
-		case <-wake:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
+	return budget.acquire(ctx, func() (*ScopeLease, error) {
+		return budget.tryAcquireMoveLocked(sourceNode, targetNode)
+	})
 }
 
 func (budget *ConcurrencyBudget) tryAcquireMoveLocked(sourceNode, targetNode string) (*ScopeLease, error) {

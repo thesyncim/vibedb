@@ -60,15 +60,15 @@ func (controller *pressureController) apply(sample PressureSample) (uint32, uint
 	if controller.config.SevereMemoryPPM != 0 && sample.MemoryCapacityBytes != 0 {
 		memoryPressure = pressureRatio(sample.MemoryUsedBytes, sample.MemoryCapacityBytes)
 	}
+	controller.state.Sequence = sample.Sequence
+	controller.state.Timestamp = sample.Timestamp
+	controller.state.QueuePressurePPM = queuePressure
+	controller.state.WaitPressurePPM = waitPressure
+	controller.state.SchedulingPressurePPM = schedulingPressure
+	controller.state.DiskPressurePPM = diskPressure
+	controller.state.MemoryPressurePPM = memoryPressure
+	controller.state.BackpressureSubmissions = sample.BackpressureSubmissions
 	if sample.Initial {
-		controller.state.Sequence = sample.Sequence
-		controller.state.Timestamp = sample.Timestamp
-		controller.state.QueuePressurePPM = queuePressure
-		controller.state.WaitPressurePPM = waitPressure
-		controller.state.SchedulingPressurePPM = schedulingPressure
-		controller.state.DiskPressurePPM = diskPressure
-		controller.state.MemoryPressurePPM = memoryPressure
-		controller.state.BackpressureSubmissions = sample.BackpressureSubmissions
 		controller.state.BackpressureTotal = sample.BackpressureSubmissions
 		if controller.state.ScalePPM == 0 {
 			controller.state.ScalePPM = pressureScaleMax
@@ -82,14 +82,6 @@ func (controller *pressureController) apply(sample PressureSample) (uint32, uint
 		previousScale = pressureScaleMax
 	}
 	oldScale := previousScale
-	controller.state.Sequence = sample.Sequence
-	controller.state.Timestamp = sample.Timestamp
-	controller.state.QueuePressurePPM = queuePressure
-	controller.state.WaitPressurePPM = waitPressure
-	controller.state.SchedulingPressurePPM = schedulingPressure
-	controller.state.DiskPressurePPM = diskPressure
-	controller.state.MemoryPressurePPM = memoryPressure
-	controller.state.BackpressureSubmissions = sample.BackpressureSubmissions
 	if sample.BackpressureSubmissions > ^uint64(0)-controller.state.BackpressureTotal {
 		controller.state.BackpressureTotal = ^uint64(0)
 	} else {
@@ -190,10 +182,7 @@ func (controller *pressureController) wait(ctx context.Context, closed <-chan st
 	}
 }
 
-func pressureRatio(numerator, denominator uint64) uint32 {
-	if denominator == 0 {
-		return 0
-	}
+func scaledRatio(numerator, denominator uint64) uint32 {
 	if numerator >= denominator {
 		return pressureScaleMax
 	}
@@ -211,20 +200,19 @@ func pressureRatio(numerator, denominator uint64) uint32 {
 	return result
 }
 
+func pressureRatio(numerator, denominator uint64) uint32 {
+	if denominator == 0 {
+		return 0
+	}
+	return scaledRatio(numerator, denominator)
+}
+
 func waitRatio(averageNanos, severeNanos uint64) uint32 {
-	if severeNanos == 0 || averageNanos >= severeNanos {
+	if severeNanos == 0 {
 		if averageNanos == 0 {
 			return 0
 		}
 		return pressureScaleMax
 	}
-	const maxUint64 = ^uint64(0)
-	if averageNanos <= maxUint64/uint64(pressureScaleMax) {
-		return uint32((averageNanos * uint64(pressureScaleMax)) / severeNanos)
-	}
-	result := uint32(float64(averageNanos) / float64(severeNanos) * float64(pressureScaleMax))
-	if result >= pressureScaleMax {
-		return pressureScaleMax - 1
-	}
-	return result
+	return scaledRatio(averageNanos, severeNanos)
 }

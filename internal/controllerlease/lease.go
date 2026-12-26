@@ -779,10 +779,7 @@ func (e *Elector) Run(ctx context.Context) error {
 		if leader {
 			wait = e.cfg.RenewInterval
 			e.mu.Lock()
-			rem := time.Until(time.Unix(0, e.record.ExpiresAtUnixNano))
-			if e.cfg.Clock != nil {
-				rem = time.Unix(0, e.record.ExpiresAtUnixNano).Sub(e.cfg.Clock())
-			}
+			rem := time.Unix(0, e.record.ExpiresAtUnixNano).Sub(e.cfg.Clock())
 			e.mu.Unlock()
 			if rem > 0 && rem < wait {
 				wait = rem

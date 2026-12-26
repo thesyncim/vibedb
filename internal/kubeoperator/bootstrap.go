@@ -390,7 +390,7 @@ func bootstrapResult(state bootstrapState, size int) BootstrapResult {
 }
 
 func validBootstrapConfig(c BootstrapConfig) bool {
-	return dnsLabel.MatchString(c.Namespace) && dnsLabel.MatchString(c.ManifestConfigMap) && dnsLabel.MatchString(c.TLSSecret) && dnsLabel.MatchString(c.GatewayConfigMap) && dnsLabel.MatchString(c.GatewayTLSSecret) && filepath.IsAbs(c.StateDirectory) && filepath.Clean(c.StateDirectory) == c.StateDirectory && c.StateDirectory != "/"
+	return isDNSLabel(c.Namespace) && isDNSLabel(c.ManifestConfigMap) && isDNSLabel(c.TLSSecret) && isDNSLabel(c.GatewayConfigMap) && isDNSLabel(c.GatewayTLSSecret) && filepath.IsAbs(c.StateDirectory) && filepath.Clean(c.StateDirectory) == c.StateDirectory && c.StateDirectory != "/"
 }
 func validBootstrapStateDirectory(path string) bool {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == string(filepath.Separator) {

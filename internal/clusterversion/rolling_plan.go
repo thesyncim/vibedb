@@ -1,6 +1,7 @@
 package clusterversion
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -150,14 +151,12 @@ func BuildRollingUpgradePlan(in RollingPlanInput) (RollingUpgradePlan, error) {
 	} else {
 		reachable = make([]NodeVersionReport, 0, nNodes)
 	}
-	var unhealthyIDs []string
 	for i := range nodeEntries {
 		rep := nodeEntries[i].rep
 		if rep.State == NodeStateIncompatible {
 			return RollingUpgradePlan{}, fmt.Errorf("%w: node %q is incompatible", ErrPeerOutOfWindow, rep.NodeID)
 		}
 		if rep.State == NodeStateUnreachable {
-			unhealthyIDs = append(unhealthyIDs, rep.NodeID)
 			continue
 		}
 		reachable = append(reachable, rep)
@@ -294,20 +293,10 @@ func BuildRollingUpgradePlan(in RollingPlanInput) (RollingUpgradePlan, error) {
 		}
 	}
 	slices.SortFunc(pendingIdx, func(a, b uint32) int {
-		la, lb := nodeEntries[a].ledCount, nodeEntries[b].ledCount
-		if la != lb {
-			if la < lb {
-				return -1
-			}
-			return 1
+		if c := cmp.Compare(nodeEntries[a].ledCount, nodeEntries[b].ledCount); c != 0 {
+			return c
 		}
-		if a < b {
-			return -1
-		}
-		if a > b {
-			return 1
-		}
-		return 0
+		return cmp.Compare(a, b)
 	})
 
 	pendingNodes := make([]string, len(pendingIdx))
@@ -409,18 +398,14 @@ func BuildRollingUpgradePlan(in RollingPlanInput) (RollingUpgradePlan, error) {
 		})
 	}
 
-	plan := RollingUpgradePlan{
+	return RollingUpgradePlan{
 		ActiveVersion:        in.ActiveVersion,
 		TargetVersion:        in.TargetVersion,
 		Safe:                 true,
 		NodesAlreadyAtTarget: alreadyList,
 		NodeOrder:            pendingNodes,
 		Steps:                steps,
-	}
-	if len(unhealthyIDs) > 0 {
-		plan.Warnings = append(plan.Warnings, fmt.Sprintf("unhealthy nodes excluded: %v", unhealthyIDs))
-	}
-	return plan, nil
+	}, nil
 }
 
 func selectLeaderTransferTargetIdx(
@@ -430,23 +415,25 @@ func selectLeaderTransferTargetIdx(
 ) (uint32, bool) {
 	// Prefer an already-upgraded healthy replica so leadership converges onto
 	// new binaries as the rolling upgrade progresses.
+	var fallback uint32
+	hasFallback := false
 	for _, r := range replicas {
 		if r == currentLeader {
 			continue
 		}
-		if nodes[r].flags&(rollingNodeHealthy|rollingNodeSimUpgraded) == (rollingNodeHealthy | rollingNodeSimUpgraded) {
-			return r, true
-		}
-	}
-	for _, r := range replicas {
-		if r == currentLeader {
+		flags := nodes[r].flags
+		if flags&rollingNodeHealthy == 0 {
 			continue
 		}
-		if nodes[r].flags&rollingNodeHealthy != 0 {
+		if flags&rollingNodeSimUpgraded != 0 {
 			return r, true
 		}
+		if !hasFallback {
+			fallback = r
+			hasFallback = true
+		}
 	}
-	return 0, false
+	return fallback, hasFallback
 }
 
 func computeDrainQuorumMarginIdx(

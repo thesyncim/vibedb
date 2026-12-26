@@ -179,23 +179,25 @@ func findNodeReportIndex(reports []NodeVersionReport, nodeID string) (int, bool)
 	return -1, false
 }
 
+func nowUTC(t time.Time) time.Time {
+	if t.IsZero() {
+		return time.Now().UTC()
+	}
+	return t.UTC()
+}
+
 // InitialUpgradeState constructs a fresh generation-1 idle ClusterUpgradeState
 // pinned at active.
 func InitialUpgradeState(active Version, now time.Time) (ClusterUpgradeState, error) {
 	if !active.Valid() {
 		return ClusterUpgradeState{}, fmt.Errorf("%w: zero initial active version", ErrInvalidVersion)
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
 	return ClusterUpgradeState{
 		Generation:           1,
 		ActiveVersion:        active,
 		Phase:                PhaseIdle,
 		MinCompatibleVersion: active,
-		UpdatedAt:            now,
+		UpdatedAt:            nowUTC(now),
 	}, nil
 }
 
@@ -480,17 +482,12 @@ func (s ClusterUpgradeState) Prepare(
 	if err := validateClusterQuorumHealthy(peerSlice); err != nil {
 		return ClusterUpgradeState{}, err
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
 	next := s.cloneWithoutReportsAndTarget()
 	next.Generation++
 	tv := target
 	next.TargetVersion = &tv
 	next.Phase = PhasePreparing
-	next.UpdatedAt = now
+	next.UpdatedAt = nowUTC(now)
 	next.StartedBy = startedBy
 	next.AbortReason = ""
 	next.NodeVersions = normalizePeerReportsInto(nil, peerSlice, &tv)
@@ -520,15 +517,10 @@ func (s ClusterUpgradeState) BeginRolling(
 	if _, err := ValidateMixedVersionCluster(s.ActiveVersion, peerSlice); err != nil {
 		return ClusterUpgradeState{}, err
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
 	next := s.cloneWithoutReports()
 	next.Generation++
 	next.Phase = PhaseRolling
-	next.UpdatedAt = now
+	next.UpdatedAt = nowUTC(now)
 	next.NodeVersions = normalizePeerReportsInto(nil, peerSlice, next.TargetVersion)
 	return next, nil
 }
@@ -556,15 +548,10 @@ func (s ClusterUpgradeState) MarkVerifying(
 	if err := validateAllNodesSupportTarget(s.ActiveVersion, *s.TargetVersion, peerSlice); err != nil {
 		return ClusterUpgradeState{}, err
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
 	next := s.cloneWithoutReports()
 	next.Generation++
 	next.Phase = PhaseVerifying
-	next.UpdatedAt = now
+	next.UpdatedAt = nowUTC(now)
 	next.NodeVersions = normalizePeerReportsInto(nil, peerSlice, next.TargetVersion)
 	return next, nil
 }
@@ -607,67 +594,44 @@ func (s ClusterUpgradeState) Finalize(
 	if err := ValidateAdvance(s.ActiveVersion, target, nodeVersions); err != nil {
 		return ClusterUpgradeState{}, err
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
 	next := s.cloneWithoutReportsAndTarget()
 	next.Generation++
 	next.ActiveVersion = target
 	next.MinCompatibleVersion = target
 	next.Phase = PhaseFinalized
-	next.UpdatedAt = now
+	next.UpdatedAt = nowUTC(now)
 	next.AbortReason = ""
 	next.NodeVersions = normalizePeerReportsInto(nil, peerSlice, &target)
+	return next, nil
+}
+
+func (s ClusterUpgradeState) abortTo(phase UpgradePhase, action, reason string, now time.Time) (ClusterUpgradeState, error) {
+	if err := s.Valid(); err != nil {
+		return ClusterUpgradeState{}, err
+	}
+	if !s.Phase.Active() {
+		return ClusterUpgradeState{}, fmt.Errorf("%w: cannot %s from phase %q", ErrInvalidTransition, action, s.Phase)
+	}
+	next := s.Clone()
+	next.Generation++
+	next.TargetVersion = nil
+	next.Phase = phase
+	next.UpdatedAt = nowUTC(now)
+	next.AbortReason = reason
 	return next, nil
 }
 
 // Abort cleanly aborts an in-progress pre-finalize upgrade back to PhaseIdle
 // while preserving ActiveVersion unchanged. Finalized upgrades cannot be aborted.
 func (s ClusterUpgradeState) Abort(reason string, now time.Time) (ClusterUpgradeState, error) {
-	if err := s.Valid(); err != nil {
-		return ClusterUpgradeState{}, err
-	}
-	if !s.Phase.Active() {
-		return ClusterUpgradeState{}, fmt.Errorf("%w: cannot abort from phase %q", ErrInvalidTransition, s.Phase)
-	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
-	next := s.Clone()
-	next.Generation++
-	next.TargetVersion = nil
-	next.Phase = PhaseIdle
-	next.UpdatedAt = now
-	next.AbortReason = reason
-	return next, nil
+	return s.abortTo(PhaseIdle, "abort", reason, now)
 }
 
 // MarkAborted records an aborted upgrade terminal marker in PhaseAborted (e.g.,
 // when an automated preflight or safety invariant aborts an active rollout).
 // Call ResetToIdle to return PhaseAborted to PhaseIdle.
 func (s ClusterUpgradeState) MarkAborted(reason string, now time.Time) (ClusterUpgradeState, error) {
-	if err := s.Valid(); err != nil {
-		return ClusterUpgradeState{}, err
-	}
-	if !s.Phase.Active() {
-		return ClusterUpgradeState{}, fmt.Errorf("%w: cannot mark aborted from phase %q", ErrInvalidTransition, s.Phase)
-	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
-	next := s.Clone()
-	next.Generation++
-	next.TargetVersion = nil
-	next.Phase = PhaseAborted
-	next.UpdatedAt = now
-	next.AbortReason = reason
-	return next, nil
+	return s.abortTo(PhaseAborted, "mark aborted", reason, now)
 }
 
 // ResetToIdle returns a completed (PhaseFinalized or PhaseAborted) state back
@@ -679,16 +643,11 @@ func (s ClusterUpgradeState) ResetToIdle(now time.Time) (ClusterUpgradeState, er
 	if s.Phase != PhaseFinalized && s.Phase != PhaseAborted {
 		return ClusterUpgradeState{}, fmt.Errorf("%w: cannot reset to idle from phase %q", ErrInvalidTransition, s.Phase)
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
 	next := s.Clone()
 	next.Generation++
 	next.TargetVersion = nil
 	next.Phase = PhaseIdle
-	next.UpdatedAt = now
+	next.UpdatedAt = nowUTC(now)
 	return next, nil
 }
 

@@ -1,7 +1,6 @@
 package controllerlease
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -72,18 +71,9 @@ func readCheckedLeaseFile(path string) (LeaseRecord, bool, error) {
 		}
 		return LeaseRecord{}, false, err
 	}
-	if len(raw) < sha256.Size+19 {
-		return LeaseRecord{}, false, fmt.Errorf("%w: truncated lease file %q", ErrInvalidRecord, path)
-	}
-	payload := raw[:len(raw)-sha256.Size]
-	trailer := raw[len(raw)-sha256.Size:]
-	sum := sha256.Sum256(payload)
-	if !bytes.Equal(sum[:], trailer) {
-		return LeaseRecord{}, false, fmt.Errorf("%w: checksum mismatch in %q", ErrInvalidRecord, path)
-	}
-	rec, err := UnmarshalBinary(payload)
+	rec, err := decodeCheckedLease(raw)
 	if err != nil {
-		return LeaseRecord{}, false, err
+		return LeaseRecord{}, false, fmt.Errorf("%w: file %q", err, path)
 	}
 	return rec, true, nil
 }
@@ -174,20 +164,15 @@ func (s *FileStore) CompareAndSwap(
 				observed = current
 				return nil
 			}
-			if werr := writeCheckedLeaseFile(s.dir, dataPath, next); werr != nil {
-				return werr
+		} else {
+			if !exists || current != *expected {
+				observed = current
+				return nil
 			}
-			swapped = true
-			observed = next
-			return nil
-		}
-		if !exists || current != *expected {
-			observed = current
-			return nil
-		}
-		if next.Epoch < current.Epoch {
-			observed = current
-			return ErrStaleEpoch
+			if next.Epoch < current.Epoch {
+				observed = current
+				return ErrStaleEpoch
+			}
 		}
 		if werr := writeCheckedLeaseFile(s.dir, dataPath, next); werr != nil {
 			return werr

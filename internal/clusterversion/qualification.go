@@ -212,13 +212,13 @@ func VerifyMixedVersionInvariants(
 		}
 		if g.LeaderNode != "" {
 			idx, ok := findNodeReportIndex(sortedNodes, g.LeaderNode)
-			if !ok {
+			if !ok || !sortedNodes[idx].State.Healthy() {
+				var state NodeUpgradeState
+				if ok {
+					state = sortedNodes[idx].State
+				}
 				return fmt.Errorf("%w: group %q leader %q is not healthy (state=%q)",
-					ErrQualificationInvariant, g.GroupID, g.LeaderNode, "")
-			}
-			if !sortedNodes[idx].State.Healthy() {
-				return fmt.Errorf("%w: group %q leader %q is not healthy (state=%q)",
-					ErrQualificationInvariant, g.GroupID, g.LeaderNode, sortedNodes[idx].State)
+					ErrQualificationInvariant, g.GroupID, g.LeaderNode, state)
 			}
 		}
 	}
@@ -301,6 +301,10 @@ func VerifyPlanExecutionOrder(
 			}
 			srcIdx := internNode(ev.NodeID)
 			dstIdx := internNode(ev.TransferTargetNode)
+			if nodeFlags[dstIdx]&qualNodeDraining != 0 {
+				return fmt.Errorf("%w: event %d transfer target %q is currently draining",
+					ErrQualificationInvariant, i, ev.TransferTargetNode)
+			}
 			if gi, ok := groupIdx.GetString(ev.GroupID); ok {
 				g := &groups[gi]
 				if g.leader >= 0 && g.leader != int32(srcIdx) {
@@ -311,16 +315,8 @@ func VerifyPlanExecutionOrder(
 					return fmt.Errorf("%w: event %d transfer target %q is not a replica of %q",
 						ErrQualificationInvariant, i, ev.TransferTargetNode, ev.GroupID)
 				}
-				if nodeFlags[dstIdx]&qualNodeDraining != 0 {
-					return fmt.Errorf("%w: event %d transfer target %q is currently draining",
-						ErrQualificationInvariant, i, ev.TransferTargetNode)
-				}
 				g.leader = int32(dstIdx)
 			} else {
-				if nodeFlags[dstIdx]&qualNodeDraining != 0 {
-					return fmt.Errorf("%w: event %d transfer target %q is currently draining",
-						ErrQualificationInvariant, i, ev.TransferTargetNode)
-				}
 				groupIdx.PutString(ev.GroupID, uint32(len(groups)))
 				groups = append(groups, qualGroupState{id: ev.GroupID, leader: int32(dstIdx)})
 			}

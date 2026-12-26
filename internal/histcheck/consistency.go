@@ -3,6 +3,7 @@ package histcheck
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 
@@ -37,8 +38,6 @@ func span(lo, hi hlc.Timestamp) tsSet {
 	}
 	return tsSet{{lo, hi}}
 }
-
-func atMost(t hlc.Timestamp) tsSet { return span(minTS, t) }
 
 func above(t hlc.Timestamp) tsSet {
 	if t == maxTS {
@@ -465,10 +464,7 @@ func (s *solver) search(pending []disj, doms map[int]dom, edges []edge) (bool, e
 		return true, nil
 	}
 	for _, a := range pending[0].alts {
-		next := make(map[int]dom, len(doms))
-		for k, v := range doms {
-			next[k] = v
-		}
+		next := maps.Clone(doms)
 		nextEdges := edges
 		if !apply(a, next, &nextEdges) || !feasible(next, nextEdges) {
 			continue
@@ -494,11 +490,12 @@ func apply(a alt, doms map[int]dom, edges *[]edge) bool {
 			d.set = d.set.intersect(at.set)
 			doms[at.v] = d
 		case atomLess:
-			for _, v := range []int{at.v, at.w} {
-				d := doms[v]
-				d.mayAbort = false
-				doms[v] = d
-			}
+			dv := doms[at.v]
+			dv.mayAbort = false
+			doms[at.v] = dv
+			dw := doms[at.w]
+			dw.mayAbort = false
+			doms[at.w] = dw
 			*edges = append(append([]edge(nil), (*edges)...), edge{at.v, at.w})
 		}
 	}
