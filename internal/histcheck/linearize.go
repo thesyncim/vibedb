@@ -3,6 +3,8 @@ package histcheck
 import (
 	"fmt"
 	"sort"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // Per-key linearizability of writes, leader reads and strong reads (each
@@ -40,37 +42,53 @@ type linEvent struct {
 }
 
 func checkLinearizable(ix *index, budget int) ([]Violation, []Inconclusive) {
-	perKey := make(map[string][]linOp)
+	type keyLinOps struct {
+		key     string
+		ops     []linOp
+		hasRead bool
+	}
+	var perKeyIdx bytemap.Table[uint32]
+	var perKey []keyLinOps
+	addOp := func(key string, lo linOp) {
+		if id, ok := perKeyIdx.GetString(key); ok {
+			entry := &perKey[id]
+			entry.ops = append(entry.ops, lo)
+			if !lo.write {
+				entry.hasRead = true
+			}
+			return
+		}
+		id := uint32(len(perKey))
+		perKeyIdx.PutString(key, id)
+		perKey = append(perKey, keyLinOps{key: key, ops: []linOp{lo}, hasRead: !lo.write})
+	}
 	for i := range ix.h.Ops {
 		op := &ix.h.Ops[i]
 		switch {
 		case op.Kind == KindWrite && committable(op):
 			for _, m := range op.Writes {
-				perKey[m.Key] = append(perKey[m.Key], linOp{id: op.ID, invoke: op.Invoke,
+				addOp(m.Key, linOp{id: op.ID, invoke: op.Invoke,
 					complete: op.Complete, write: true, present: !m.Delete, value: m.Value})
 			}
 		case (op.Kind == KindLeaderRead || op.Kind == KindStrongRead) && op.Outcome == OK:
 			for _, o := range op.Reads {
-				perKey[o.Key] = append(perKey[o.Key], linOp{id: op.ID, invoke: op.Invoke,
+				addOp(o.Key, linOp{id: op.ID, invoke: op.Invoke,
 					complete: op.Complete, present: !o.Absent, value: o.Value})
 			}
 		}
 	}
-	keys := make([]string, 0, len(perKey))
-	for key, ops := range perKey {
-		hasRead := false
-		for _, o := range ops {
-			hasRead = hasRead || !o.write
-		}
-		if hasRead {
-			keys = append(keys, key)
+	var active []keyLinOps
+	for _, entry := range perKey {
+		if entry.hasRead {
+			active = append(active, entry)
 		}
 	}
-	sort.Strings(keys)
+	sort.Slice(active, func(a, b int) bool { return active[a].key < active[b].key })
 	var violations []Violation
 	var inconclusive []Inconclusive
-	for _, key := range keys {
-		ops := perKey[key]
+	for _, entry := range active {
+		key := entry.key
+		ops := entry.ops
 		ok, explored, witness := linearizeKey(ops, budget)
 		switch {
 		case explored > budget:
@@ -147,9 +165,11 @@ func linearizeKey(ops []linOp, budget int) (bool, int, []uint64) {
 	}
 	words := (len(ops) + 63) / 64
 	linearized := make([]uint64, words)
-	cache := make(map[string]struct{})
-	cacheKey := func(state register) string {
-		b := make([]byte, 0, words*8+len(state.value)+1)
+	var cache bytemap.Set
+	cache.Reserve(max(len(ops)*2, 8))
+	keyBuf := make([]byte, 0, words*8+32)
+	fillCacheKey := func(state register) []byte {
+		b := keyBuf[:0]
 		for _, w := range linearized {
 			for s := 0; s < 64; s += 8 {
 				b = append(b, byte(w>>s))
@@ -161,7 +181,8 @@ func linearizeKey(ops []linOp, budget int) (bool, int, []uint64) {
 		} else {
 			b = append(b, 0)
 		}
-		return string(b)
+		keyBuf = b
+		return b
 	}
 	var stack []frame
 	state := register{}
@@ -187,9 +208,7 @@ func linearizeKey(ops []linOp, budget int) (bool, int, []uint64) {
 			}
 			if ok {
 				linearized[entry.op/64] |= 1 << (entry.op % 64)
-				key := cacheKey(next)
-				if _, seen := cache[key]; !seen {
-					cache[key] = struct{}{}
+				if cache.Add(fillCacheKey(next)) {
 					stack = append(stack, frame{entry, state})
 					state = next
 					lift(entry)

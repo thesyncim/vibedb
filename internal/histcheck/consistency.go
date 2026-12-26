@@ -149,18 +149,30 @@ func (d *disj) vars() []int {
 
 type consistency struct {
 	ix *index
-	// fixed lists, per key, the committable writes with a reported
-	// timestamp, sorted by it.
-	fixed map[string][]int
-	// variables lists, per key, the committable writes without one.
-	variables map[string][]int
+	// fixed lists, indexed by ix.writesByKey key ID, the committable writes
+	// with a reported timestamp, sorted by it.
+	fixed [][]int
+	// variables lists, indexed by ix.writesByKey key ID, the committable
+	// writes without one.
+	variables [][]int
 }
 
 func (c *consistency) isFixed(w int) bool { return c.ix.h.Ops[w].HasTS }
 
+func (c *consistency) keyVars(key string) []int {
+	if id, ok := c.ix.writesByKey.id(key); ok {
+		return c.variables[id]
+	}
+	return nil
+}
+
 // latestFixed is the fixed write of key with the largest ts <= t, or -1.
 func (c *consistency) latestFixed(key string, t hlc.Timestamp) int {
-	list := c.fixed[key]
+	id, ok := c.ix.writesByKey.id(key)
+	if !ok {
+		return -1
+	}
+	list := c.fixed[id]
 	n := sort.Search(len(list), func(i int) bool { return t.Less(c.ix.h.Ops[list[i]].TS) })
 	if n == 0 {
 		return -1
@@ -178,11 +190,12 @@ func (c *consistency) observation(r int, o Observation) (ds []disj, ok bool) {
 	f := c.latestFixed(o.Key, T)
 	var candidates []int
 	if o.Absent {
-		candidates = append([]int{initialState}, c.ix.deleters[o.Key]...)
+		candidates = append([]int{initialState}, c.ix.deleters.get(o.Key)...)
 	} else {
 		w := c.ix.writer[[2]string{o.Key, o.Value}]
 		candidates = []int{w}
 	}
+	vars := c.keyVars(o.Key)
 	var options []alt
 	for _, cand := range candidates {
 		var opt alt
@@ -191,7 +204,7 @@ func (c *consistency) observation(r int, o Observation) (ds []disj, ok bool) {
 			if f >= 0 {
 				continue
 			}
-			for _, x := range c.variables[o.Key] {
+			for _, x := range vars {
 				opt.atoms = append(opt.atoms, atom{kind: atomAbortOr, v: x, set: above(T)})
 			}
 		case c.isFixed(cand):
@@ -199,7 +212,7 @@ func (c *consistency) observation(r int, o Observation) (ds []disj, ok bool) {
 				continue
 			}
 			ts := h.Ops[cand].TS
-			for _, x := range c.variables[o.Key] {
+			for _, x := range vars {
 				opt.atoms = append(opt.atoms, atom{kind: atomAbortOr, v: x, set: outside(ts, T)})
 			}
 		default:
@@ -210,7 +223,7 @@ func (c *consistency) observation(r int, o Observation) (ds []disj, ok bool) {
 			opt.atoms = append(opt.atoms, atom{kind: atomCommitIn, v: cand, set: span(lo, T)})
 			// Every other untimestamped writer of the key did not commit,
 			// committed after T, or committed before the observed version.
-			for _, x := range c.variables[o.Key] {
+			for _, x := range vars {
 				if x == cand {
 					continue
 				}
@@ -235,16 +248,21 @@ func (c *consistency) observation(r int, o Observation) (ds []disj, ok bool) {
 
 func checkSnapshotConsistency(ix *index, budget int) ([]Violation, []Inconclusive) {
 	h := ix.h
-	c := &consistency{ix: ix, fixed: make(map[string][]int), variables: make(map[string][]int)}
-	for key, writes := range ix.writesByKey {
+	nKeys := len(ix.writesByKey.lists)
+	c := &consistency{
+		ix:        ix,
+		fixed:     make([][]int, nKeys),
+		variables: make([][]int, nKeys),
+	}
+	for id, writes := range ix.writesByKey.lists {
 		for _, w := range writes {
 			if h.Ops[w].HasTS {
-				c.fixed[key] = append(c.fixed[key], w)
+				c.fixed[id] = append(c.fixed[id], w)
 			} else {
-				c.variables[key] = append(c.variables[key], w)
+				c.variables[id] = append(c.variables[id], w)
 			}
 		}
-		list := c.fixed[key]
+		list := c.fixed[id]
 		sort.Slice(list, func(a, b int) bool { return h.Ops[list[a]].TS.Less(h.Ops[list[b]].TS) })
 	}
 	var violations []Violation

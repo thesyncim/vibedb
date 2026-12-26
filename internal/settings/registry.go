@@ -36,6 +36,8 @@ import (
 	"math"
 	"slices"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // Kind is the type of a setting's value.
@@ -234,17 +236,17 @@ const (
 
 // registry is the complete table. It is built once and read-only afterwards.
 var (
-	registry = func() map[string]*Setting {
-		m := make(map[string]*Setting, len(definitions))
+	registry = func() bytemap.Table[uint32] {
+		var t bytemap.Table[uint32]
+		t.Reserve(len(definitions))
 		for i := range definitions {
-			s := &definitions[i]
-			key := strings.ToLower(s.Name)
-			if _, dup := m[key]; dup {
-				panic("settings: duplicate definition " + s.Name)
+			key := strings.ToLower(definitions[i].Name)
+			if t.HasString(key) {
+				panic("settings: duplicate definition " + definitions[i].Name)
 			}
-			m[key] = s
+			t.PutString(key, uint32(i))
 		}
-		return m
+		return t
 	}()
 	sortedDefinitions = func() []*Setting {
 		out := make([]*Setting, len(definitions))
@@ -260,8 +262,8 @@ var (
 
 // Lookup finds a registered setting by its case-insensitive name.
 func Lookup(name string) (*Setting, bool) {
-	if s, ok := registry[name]; ok {
-		return s, true
+	if idx, ok := registry.GetString(name); ok {
+		return &definitions[idx], true
 	}
 	if len(name) <= 64 {
 		var buf [64]byte
@@ -278,12 +280,16 @@ func Lookup(name string) (*Setting, bool) {
 			buf[i] = c
 		}
 		if ascii {
-			s, found := registry[string(buf[:len(name)])]
-			return s, found
+			if idx, found := registry.Get(buf[:len(name)]); found {
+				return &definitions[idx], true
+			}
+			return nil, false
 		}
 	}
-	s, ok := registry[strings.ToLower(name)]
-	return s, ok
+	if idx, ok := registry.GetString(strings.ToLower(name)); ok {
+		return &definitions[idx], true
+	}
+	return nil, false
 }
 
 // All returns every registered setting sorted by name.

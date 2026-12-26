@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -77,13 +78,18 @@ func Compile(ctx context.Context, wasmBytes []byte, cfg Config) (*Module, error)
 
 	// Register custom user host imports grouped by module name.
 	if len(cfg.HostImports) > 0 {
-		byMod := make(map[string][]HostImport)
-		for _, hi := range cfg.HostImports {
-			byMod[hi.Module] = append(byMod[hi.Module], hi)
-		}
-		for modName, imports := range byMod {
+		sorted := slices.Clone(cfg.HostImports)
+		slices.SortStableFunc(sorted, func(a, b HostImport) int {
+			return strings.Compare(a.Module, b.Module)
+		})
+		for i := 0; i < len(sorted); {
+			modName := sorted[i].Module
+			j := i + 1
+			for j < len(sorted) && sorted[j].Module == modName {
+				j++
+			}
 			hb := rt.NewHostModuleBuilder(modName)
-			for _, hi := range imports {
+			for _, hi := range sorted[i:j] {
 				fn := hi.Fn
 				hb.NewFunctionBuilder().
 					WithGoModuleFunction(api.GoModuleFunc(fn), hi.Params, hi.Results).
@@ -92,6 +98,7 @@ func Compile(ctx context.Context, wasmBytes []byte, cfg Config) (*Module, error)
 			if _, err := hb.Instantiate(ctx); err != nil {
 				return nil, fmt.Errorf("wasmext: register host module %q: %w", modName, err)
 			}
+			i = j
 		}
 	}
 
