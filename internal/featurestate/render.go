@@ -2,8 +2,10 @@ package featurestate
 
 import (
 	"bytes"
-	_ "embed"
+	"embed"
 	"fmt"
+	"io/fs"
+	"strconv"
 	"strings"
 )
 
@@ -40,8 +42,43 @@ var guidance = map[string]string{
 	"Node migration budget and pressure feedback":     "The default rates need tuning for the target device.",
 }
 
-//go:embed manifest.go
-var manifestSource []byte
+type manifestLocation struct {
+	file string
+	line int
+}
+
+//go:embed manifest_*.go
+var manifestSources embed.FS
+
+func manifestSourceIndex() map[string]manifestLocation {
+	entries, err := fs.ReadDir(manifestSources, ".")
+	if err != nil {
+		panic("read embedded manifest sources: " + err.Error())
+	}
+	index := make(map[string]manifestLocation, len(Distributed))
+	for _, entry := range entries {
+		data, err := fs.ReadFile(manifestSources, entry.Name())
+		if err != nil {
+			panic("read embedded manifest " + entry.Name() + ": " + err.Error())
+		}
+		for i, line := range strings.Split(string(data), "\n") {
+			quoted, ok := strings.CutPrefix(strings.TrimSpace(line), "Name: ")
+			if !ok {
+				continue
+			}
+			name, err := strconv.Unquote(strings.TrimSuffix(quoted, ","))
+			if err != nil {
+				continue
+			}
+			if prev, exists := index[name]; exists {
+				panic(fmt.Sprintf("duplicate feature declaration %q in %s:%d and %s:%d",
+					name, prev.file, prev.line, entry.Name(), i+1))
+			}
+			index[name] = manifestLocation{file: entry.Name(), line: i + 1}
+		}
+	}
+	return index
+}
 
 func RenderMarkdown() []byte {
 	var out bytes.Buffer
@@ -61,8 +98,9 @@ against your deployment before relying on the feature.
 | Feature | Command | Qualification | What to check | Evidence |
 | --- | --- | --- | --- | --- |
 `)
+	locations := manifestSourceIndex()
 	for _, f := range Distributed {
-		line, _, found := bytes.Cut(manifestSource, []byte(fmt.Sprintf("Name: %q", f.Name)))
+		loc, found := locations[f.Name]
 		if !found || guidance[f.Name] == "" {
 			panic("missing feature summary or declaration for " + f.Name)
 		}
@@ -74,7 +112,7 @@ against your deployment before relying on the feature.
 				break
 			}
 		}
-		fmt.Fprintf(&out, "| <a id=%q></a>[%s](../internal/featurestate/manifest.go#L%d) | %s | %s | %s | %s |\n", id, f.Name, bytes.Count(line, []byte("\n"))+1, f.Shipped.Status.label(), f.Qualification.Status.label(), guidance[f.Name], evidence)
+		fmt.Fprintf(&out, "| <a id=%q></a>[%s](../internal/featurestate/%s#L%d) | %s | %s | %s | %s |\n", id, f.Name, loc.file, loc.line, f.Shipped.Status.label(), f.Qualification.Status.label(), guidance[f.Name], evidence)
 	}
 	out.WriteString(`
 ## Evidence index
