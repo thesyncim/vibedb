@@ -153,11 +153,21 @@ func vsk1BuildFuse8Filter(
 	seedBase uint32,
 	sc *VSK1TokenScratch,
 ) (fp []uint8, segLen uint32, segCount uint16, seed uint32, ok bool) {
+	fp, segLen, segCount, seed, _, ok = vsk1BuildFuse8FilterDistinct(hashes, seedBase, sc)
+	return fp, segLen, segCount, seed, ok
+}
+
+func vsk1BuildFuse8FilterDistinct(
+	hashes []uint64,
+	seedBase uint32,
+	sc *VSK1TokenScratch,
+) (fp []uint8, segLen uint32, segCount uint16, seed uint32, distinct int, ok bool) {
 	hashes = vsk1DedupHashes(hashes)
 	if len(hashes) == 0 {
-		return nil, 0, 0, 0, false
+		return nil, 0, 0, 0, 0, false
 	}
-	segLen, segCount = vsk1FuseParams(len(hashes))
+	distinct = len(hashes)
+	segLen, segCount = vsk1FuseParams(distinct)
 	order, seed, ok := vsk1PeelBuildInto(hashes, segLen, segCount, seedBase, sc)
 	if !ok {
 		if segCount == 3 {
@@ -168,7 +178,7 @@ func vsk1BuildFuse8Filter(
 			order, seed, ok = vsk1PeelBuildInto(hashes, segLen, segCount, seedBase^0x27d4eb2d, sc)
 		}
 		if !ok {
-			return nil, 0, 0, 0, false
+			return nil, 0, 0, 0, distinct, false
 		}
 	}
 	capacity := int(segCount) * int(segLen)
@@ -186,7 +196,7 @@ func vsk1BuildFuse8Filter(
 		h0, h1, h2 := vsk1FuseSlots(ent.key, seed, segLen, segCount)
 		fp[ent.slot] = vsk1Fingerprint8(ent.key) ^ fp[h0] ^ fp[h1] ^ fp[h2]
 	}
-	return fp, segLen, segCount, seed, true
+	return fp, segLen, segCount, seed, distinct, true
 }
 
 func vsk1ProbeFuse8(fb []byte, segLen uint32, segCount uint16, seed uint32, h uint64) bool {
@@ -260,7 +270,7 @@ func (b *VSK1Builder) AddLeafTokens(leafID, colID int, values [][]byte, scratch 
 		return nil
 	}
 	seedBase := b.cfg.Seed ^ (uint32(leafID) * 0x9e3779b1) ^ (uint32(colID) * 0x85ebca6b) ^ 0x544f4b4e
-	fp, segLen, segCount, seed, ok := vsk1BuildFuse8Filter(hashes, seedBase, scratch)
+	fp, segLen, segCount, seed, distinct, ok := vsk1BuildFuse8FilterDistinct(hashes, seedBase, scratch)
 	if !ok {
 		desc.kind = VSK1FilterNone
 		desc.filterOff = 0
@@ -269,8 +279,11 @@ func (b *VSK1Builder) AddLeafTokens(leafID, colID int, values [][]byte, scratch 
 		desc.seed = 0
 		return nil
 	}
+	if uint64(len(b.filters)) > math.MaxUint32 {
+		return ErrVSK1Corrupt
+	}
 	desc.kind = VSK1FilterTokenFuse8
-	desc.distinct = uint32(len(vsk1DedupHashes(hashes)))
+	desc.distinct = uint32(distinct)
 	desc.filterOff = uint32(len(b.filters))
 	desc.segLen = segLen
 	desc.segCount = segCount
@@ -309,7 +322,7 @@ func (b *VSK1Builder) AddLeafTrigrams(leafID, colID int, values [][]byte, scratc
 		return nil
 	}
 	seedBase := b.cfg.Seed ^ (uint32(leafID) * 0x9e3779b1) ^ (uint32(colID) * 0x85ebca6b) ^ 0x54524947
-	fp, segLen, segCount, seed, ok := vsk1BuildFuse8Filter(hashes, seedBase, scratch)
+	fp, segLen, segCount, seed, distinct, ok := vsk1BuildFuse8FilterDistinct(hashes, seedBase, scratch)
 	if !ok {
 		desc.kind = VSK1FilterNone
 		desc.filterOff = 0
@@ -318,8 +331,11 @@ func (b *VSK1Builder) AddLeafTrigrams(leafID, colID int, values [][]byte, scratc
 		desc.seed = 0
 		return nil
 	}
+	if uint64(len(b.filters)) > math.MaxUint32 {
+		return ErrVSK1Corrupt
+	}
 	desc.kind = VSK1FilterTrigramFuse8
-	desc.distinct = uint32(len(vsk1DedupHashes(hashes)))
+	desc.distinct = uint32(distinct)
 	desc.filterOff = uint32(len(b.filters))
 	desc.segLen = segLen
 	desc.segCount = segCount

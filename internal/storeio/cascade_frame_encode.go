@@ -488,7 +488,7 @@ func tryEncodeBytesRLE(dst []byte, vals [][]byte, maxBytes int) ([]byte, bool) {
 			cnt++
 			continue
 		}
-		if len(dst)+8+len(cur) >= maxBytes {
+		if uint64(len(dst))+8+uint64(len(cur)) >= uint64(maxBytes) {
 			return dst[:0], false
 		}
 		dst = binary.LittleEndian.AppendUint32(dst, cnt)
@@ -498,7 +498,7 @@ func tryEncodeBytesRLE(dst []byte, vals [][]byte, maxBytes int) ([]byte, bool) {
 		cur = vals[i]
 		cnt = 1
 	}
-	if len(dst)+8+len(cur) >= maxBytes {
+	if uint64(len(dst))+8+uint64(len(cur)) >= uint64(maxBytes) {
 		return dst[:0], false
 	}
 	dst = binary.LittleEndian.AppendUint32(dst, cnt)
@@ -522,7 +522,7 @@ func tryEncodeBytesDict(dst []byte, vals [][]byte, scratch *CascadeScratch, maxB
 		for {
 			slot := &scratch.dictSlots[pos]
 			if slot.used == 0 {
-				if len(scratch.dictSpans) >= vpc2MaxDictCount || dictBytesLen+len(s) >= maxBytes {
+				if len(scratch.dictSpans) >= vpc2MaxDictCount || uint64(dictBytesLen)+uint64(len(s)) >= uint64(maxBytes) {
 					scratch.codes = codes
 					return dst[:0], false
 				}

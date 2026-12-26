@@ -675,8 +675,14 @@ func OpenVCD1Into(raw []byte, dst *CrossDeltaView) error {
 	excCount := binary.LittleEndian.Uint32(raw[20:24])
 	nullLen := binary.LittleEndian.Uint32(raw[24:28])
 	packedLen := binary.LittleEndian.Uint32(raw[28:32])
+	if uint64(rows) > math.MaxInt32 {
+		return ErrVCC1Corrupt
+	}
 
-	wantPacked := uint64(vccPackedBytes(int(rows), bw))
+	var wantPacked uint64
+	if bw > 0 && rows > 0 {
+		wantPacked = (uint64(rows)*uint64(bw) + 7) >> 3
+	}
 	if uint64(packedLen) != wantPacked {
 		return ErrVCC1Corrupt
 	}
@@ -936,7 +942,7 @@ func BuildFuncDepInto(
 		if ca == VFDNullCode {
 			continue
 		}
-		if int(ca) >= cardA {
+		if uint64(ca) >= uint64(cardA) {
 			return dst, errors.New("storeio: BuildFuncDepInto codeA >= cardA")
 		}
 		cb := codesB[i]
@@ -1060,6 +1066,9 @@ func OpenVFD1Into(raw []byte, dst *FuncDepView) error {
 	cardB := binary.LittleEndian.Uint32(raw[16:20])
 	excCount := binary.LittleEndian.Uint32(raw[20:24])
 	dataBLen := binary.LittleEndian.Uint32(raw[24:28])
+	if uint64(rows) > math.MaxInt32 || uint64(cardA) > math.MaxInt32 || uint64(cardB) > math.MaxInt32 {
+		return ErrVCC1Corrupt
+	}
 
 	mapBytes := uint64(cardA) * 4
 	offBytes := (uint64(cardB) + 1) * 4

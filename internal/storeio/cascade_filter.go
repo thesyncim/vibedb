@@ -118,6 +118,126 @@ func filterIntNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, lo
 				bitPos += int(w)
 			}
 			return dst, nil
+		case CascadeOpLt:
+			if lo <= base {
+				return dst, nil
+			}
+			limit := uint64(lo - base)
+			if limit > maxOff {
+				for i := range rows {
+					dst = append(dst, uint32(i))
+				}
+				return dst, nil
+			}
+			bitPos := 0
+			i := 0
+			if w <= 57 && len(packed) >= 8 {
+				safeBytes := len(packed) - 8
+				wi := int(w)
+				for ; i < rows && (bitPos>>3) <= safeBytes; i++ {
+					if ((binary.LittleEndian.Uint64(packed[bitPos>>3:]) >> uint(bitPos&7)) & maxOff) < limit {
+						dst = append(dst, uint32(i))
+					}
+					bitPos += wi
+				}
+			}
+			for ; i < rows; i++ {
+				if cascadeReadBits(packed, bitPos, w) < limit {
+					dst = append(dst, uint32(i))
+				}
+				bitPos += int(w)
+			}
+			return dst, nil
+		case CascadeOpLe:
+			if lo < base {
+				return dst, nil
+			}
+			limit := uint64(lo - base)
+			if limit >= maxOff {
+				for i := range rows {
+					dst = append(dst, uint32(i))
+				}
+				return dst, nil
+			}
+			bitPos := 0
+			i := 0
+			if w <= 57 && len(packed) >= 8 {
+				safeBytes := len(packed) - 8
+				wi := int(w)
+				for ; i < rows && (bitPos>>3) <= safeBytes; i++ {
+					if ((binary.LittleEndian.Uint64(packed[bitPos>>3:]) >> uint(bitPos&7)) & maxOff) <= limit {
+						dst = append(dst, uint32(i))
+					}
+					bitPos += wi
+				}
+			}
+			for ; i < rows; i++ {
+				if cascadeReadBits(packed, bitPos, w) <= limit {
+					dst = append(dst, uint32(i))
+				}
+				bitPos += int(w)
+			}
+			return dst, nil
+		case CascadeOpGt:
+			if lo < base {
+				for i := range rows {
+					dst = append(dst, uint32(i))
+				}
+				return dst, nil
+			}
+			off := uint64(lo - base)
+			if off >= maxOff {
+				return dst, nil
+			}
+			bitPos := 0
+			i := 0
+			if w <= 57 && len(packed) >= 8 {
+				safeBytes := len(packed) - 8
+				wi := int(w)
+				for ; i < rows && (bitPos>>3) <= safeBytes; i++ {
+					if ((binary.LittleEndian.Uint64(packed[bitPos>>3:]) >> uint(bitPos&7)) & maxOff) > off {
+						dst = append(dst, uint32(i))
+					}
+					bitPos += wi
+				}
+			}
+			for ; i < rows; i++ {
+				if cascadeReadBits(packed, bitPos, w) > off {
+					dst = append(dst, uint32(i))
+				}
+				bitPos += int(w)
+			}
+			return dst, nil
+		case CascadeOpGe:
+			if lo <= base {
+				for i := range rows {
+					dst = append(dst, uint32(i))
+				}
+				return dst, nil
+			}
+			off := uint64(lo - base)
+			if off > maxOff {
+				return dst, nil
+			}
+			bitPos := 0
+			i := 0
+			if w <= 57 && len(packed) >= 8 {
+				safeBytes := len(packed) - 8
+				wi := int(w)
+				for ; i < rows && (bitPos>>3) <= safeBytes; i++ {
+					if ((binary.LittleEndian.Uint64(packed[bitPos>>3:]) >> uint(bitPos&7)) & maxOff) >= off {
+						dst = append(dst, uint32(i))
+					}
+					bitPos += wi
+				}
+			}
+			for ; i < rows; i++ {
+				if cascadeReadBits(packed, bitPos, w) >= off {
+					dst = append(dst, uint32(i))
+				}
+				bitPos += int(w)
+			}
+			return dst, nil
 		case CascadeOpBetween:
 			if hi < base {
 				return dst, nil
@@ -331,8 +451,10 @@ func filterFloatNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, 
 		mul := cscPow10F[scale]
 		excData := body[5+ml:]
 		// Fast path: filter directly on integer mantissas for range/eq predicates!
+		// Guard against extreme/infinite float bounds before converting to int64.
 		if (op == CascadeOpBetween || op == CascadeOpEq || op == CascadeOpLt || op == CascadeOpLe || op == CascadeOpGt || op == CascadeOpGe) &&
-			!math.IsNaN(lo) && !math.IsNaN(hi) && excN == 0 {
+			!math.IsNaN(lo) && !math.IsNaN(hi) && excN == 0 &&
+			math.Abs(lo*mul) < 9e15 && (op != CascadeOpBetween || math.Abs(hi*mul) < 9e15) {
 			loM, hiM := int64(math.MinInt64), int64(math.MaxInt64)
 			var iOp CascadePredOp = CascadeOpBetween
 			switch op {
@@ -391,10 +513,7 @@ func filterFloatNodeInto(dst []uint32, node []byte, rows int, op CascadePredOp, 
 				iOp = CascadeOpLe
 				loM = hiM
 			}
-			// Guard against extreme float bounds overflowing int64 mantissa range.
-			if math.Abs(lo*mul) < 9e15 && (op != CascadeOpBetween || math.Abs(hi*mul) < 9e15) {
-				return filterIntNodeInto(dst, body[5:5+ml], rows, iOp, loM, hiM, nil, sc)
-			}
+			return filterIntNodeInto(dst, body[5:5+ml], rows, iOp, loM, hiM, nil, sc)
 		}
 		vals, err := decodeCascadeFloatNodeInto(sc.fltScratch, node, rows, sc)
 		if err != nil {

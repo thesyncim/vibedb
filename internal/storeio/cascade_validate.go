@@ -91,11 +91,11 @@ func validateCascadeNode(src []byte, colType CascadeType, rows, depth int) ([]by
 			if len(body) < 4 {
 				return nil, ErrSotaCascadeCorrupt
 			}
-			l := int(binary.LittleEndian.Uint32(body))
-			if l < 0 || len(body)-4 < l {
+			lU := binary.LittleEndian.Uint32(body)
+			if uint64(len(body)-4) < uint64(lU) {
 				return nil, ErrSotaCascadeCorrupt
 			}
-			return body[4+l:], nil
+			return body[4+int(lU):], nil
 		}
 		if len(body) < 8 {
 			return nil, ErrSotaCascadeCorrupt
@@ -148,15 +148,15 @@ func validateCascadeNode(src []byte, colType CascadeType, rows, depth int) ([]by
 		if err != nil {
 			return nil, err
 		}
-		// Verify exact sum of run lengths == rows.
+		// Verify exact sum of run lengths == rows (overflow-safe).
 		var sum int64
 		if err := walkCascadeInt(afterVals[:len(afterVals)-len(afterLens)], rc, func(_ int, v int64) bool {
-			if v <= 0 {
+			if v <= 0 || v > int64(rows)-sum {
 				sum = -1
 				return false
 			}
 			sum += v
-			return sum <= int64(rows)
+			return true
 		}); err != nil || sum != int64(rows) {
 			return nil, ErrSotaCascadeCorrupt
 		}
@@ -222,7 +222,7 @@ func validateCascadeNode(src []byte, colType CascadeType, rows, depth int) ([]by
 		var prev uint32
 		for i := range excN {
 			pos := binary.LittleEndian.Uint32(afterMants[i*12:])
-			if int(pos) >= rows || (i > 0 && pos <= prev) {
+			if uint64(pos) >= uint64(rows) || (i > 0 && pos <= prev) {
 				return nil, ErrSotaCascadeCorrupt
 			}
 			prev = pos
@@ -232,10 +232,11 @@ func validateCascadeNode(src []byte, colType CascadeType, rows, depth int) ([]by
 		if colType != CascadeTypeBytes || len(body) < 4 {
 			return nil, ErrSotaCascadeCorrupt
 		}
-		fl := int(binary.LittleEndian.Uint32(body))
-		if fl < 0 || len(body)-4 < fl {
+		flU := binary.LittleEndian.Uint32(body)
+		if uint64(len(body)-4) < uint64(flU) {
 			return nil, ErrSotaCascadeCorrupt
 		}
+		fl := int(flU)
 		var col StructuralColumn
 		if err := DecodeStructuralColumnInto(&col, body[4:4+fl]); err != nil || col.Kind() != StructuralFSST || col.Len() != rows {
 			return nil, ErrSotaCascadeCorrupt

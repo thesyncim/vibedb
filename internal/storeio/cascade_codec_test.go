@@ -642,3 +642,82 @@ func TestCascadeBytesNullNestedNoScratchAliasing(t *testing.T) {
 		t.Fatalf("DecodeBytesInto(hasNulls, nested) warm allocs=%.2f, want 0", allocs)
 	}
 }
+
+func TestCascadeBitPackFORExtremeBoundsAndRLEOverflow(t *testing.T) {
+	// 1. Verify offset-domain Lt/Le/Gt/Ge/Eq/Between on extreme signed bounds.
+	vals := []int64{math.MinInt64, math.MinInt64 + 1, math.MinInt64 + 5, math.MinInt64 + 100}
+	var sc SotaCascadeScratch
+	enc, _ := EncodeSotaCascadeInt64Into(nil, vals, nil, &sc)
+	var v CascadeView
+	if err := OpenCascadeInto(enc, &v); err != nil {
+		t.Fatal(err)
+	}
+	probes := []int64{math.MinInt64, math.MinInt64 + 1, math.MinInt64 + 4, math.MinInt64 + 5, math.MinInt64 + 100, 0, math.MaxInt64}
+	ops := []CascadePredOp{CascadeOpEq, CascadeOpLt, CascadeOpLe, CascadeOpGt, CascadeOpGe}
+	var got []uint32
+	for _, op := range ops {
+		for _, p := range probes {
+			var err error
+			got, err = v.FilterInt64Into(got[:0], op, p, p, nil, &sc)
+			if err != nil {
+				t.Fatalf("FilterInt64Into op=%d p=%d: %v", op, p, err)
+			}
+			var want []uint32
+			for i, val := range vals {
+				if evalOrderedPred(val, op, p, p, nil) {
+					want = append(want, uint32(i))
+				}
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("extreme FOR op=%d p=%d: got=%v want=%v", op, p, got, want)
+			}
+		}
+	}
+
+	// 2. Verify signed int64 overflow in CascadeRLE run lengths fails closed.
+	var node []byte
+	node = append(node, byte(CascadeRLE), 2, 0, 0, 0) // rc = 2
+	node = append(node, byte(CascadeUncompressedInt))
+	node = append(node, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0)
+	node = append(node, byte(CascadeUncompressedInt))
+	// Sum of (math.MaxInt64 + 2) + (math.MaxInt64 + 10) wraps around to 10 in int64!
+	l1 := uint64(math.MaxInt64)
+	l2 := uint64(math.MaxInt64)
+	var b [8]byte
+	for _, lv := range []uint64{l1, l2} {
+		for i := range 8 {
+			b[i] = byte(lv >> (uint(i) * 8))
+		}
+		node = append(node, b[:]...)
+	}
+	frame := cscFinalizeFrame(nil, CascadeTypeInt64, false, 10, nil, node)
+	if err := OpenCascadeInto(frame, &v); err == nil {
+		t.Fatal("accepted CascadeRLE frame with overflowing int64 run-length sum")
+	}
+
+	// 3. Verify CascadePseudoDecimal filter handles infinite/extreme bounds cleanly.
+	prices := []float64{1.25, 2.50, 3.75, 10.00, 100.50}
+	pEnc, _ := EncodeSotaCascadeFloat64Into(nil, prices, nil, &sc)
+	if err := OpenCascadeInto(pEnc, &v); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		op     CascadePredOp
+		lo, hi float64
+		want   []uint32
+	}{
+		{CascadeOpBetween, math.Inf(-1), math.Inf(1), []uint32{0, 1, 2, 3, 4}},
+		{CascadeOpBetween, -1e30, 5.0, []uint32{0, 1, 2}},
+		{CascadeOpLt, math.Inf(1), 0, []uint32{0, 1, 2, 3, 4}},
+		{CascadeOpGt, math.Inf(-1), 0, []uint32{0, 1, 2, 3, 4}},
+	} {
+		var err error
+		got, err = v.FilterFloat64Into(got[:0], tc.op, tc.lo, tc.hi, nil, &sc)
+		if err != nil {
+			t.Fatalf("pseudo-decimal extreme filter op=%d: %v", tc.op, err)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("pseudo-decimal extreme op=%d [%v,%v]: got=%v want=%v", tc.op, tc.lo, tc.hi, got, tc.want)
+		}
+	}
+}

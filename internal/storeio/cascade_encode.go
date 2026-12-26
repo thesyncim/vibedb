@@ -70,13 +70,13 @@ func encodeCascadeIntNode(dst []byte, vals []int64, depth int, sc *SotaCascadeSc
 		if sampled == CascadeRLE {
 			runStart := len(dst)
 			if cand, ok := tryEncodeIntRLE(dst[runStart:runStart], vals, depth+1, sc); ok && len(cand) < best {
-				return cand
+				return append(dst[:runStart], cand...)
 			}
 		}
 		// Try Dict when sampled.
 		if sampled == CascadeDict {
 			if cand, ok := tryEncodeIntDict(dst[:0], vals, depth+1, sc); ok && len(cand) < best {
-				return append(dst[:0], cand...)
+				return cand
 			}
 		}
 	}

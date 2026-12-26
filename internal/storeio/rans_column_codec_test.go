@@ -246,6 +246,45 @@ func TestVRA1WarmZeroAllocs(t *testing.T) {
 	}
 }
 
+func TestVRA1NilScratchPooledRoundTrip(t *testing.T) {
+	corpora := makeRANSCorpora(4096)
+	src := corpora["delta_smooth"]
+	refEnc, refMode, err := EncodeRANSInto(nil, src, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, gotMode, err := DecodeRANSInto(nil, refEnc, len(src), nil)
+	if err != nil || gotMode != refMode || !bytes.Equal(dec, src) {
+		t.Fatalf("nil-scratch roundtrip failed: err=%v mode=%d/%d", err, gotMode, refMode)
+	}
+	// Concurrent nil-scratch encode+decode safety check (exercised under -race).
+	done := make(chan error, 4)
+	for range 4 {
+		go func() {
+			var eBuf, dBuf []byte
+			for range 16 {
+				var e error
+				eBuf, _, e = EncodeRANSInto(eBuf[:0], src, nil)
+				if e != nil {
+					done <- e
+					return
+				}
+				dBuf, _, e = DecodeRANSInto(dBuf[:0], eBuf, len(src), nil)
+				if e != nil || !bytes.Equal(dBuf, src) {
+					done <- ErrRANSCorrupt
+					return
+				}
+			}
+			done <- nil
+		}()
+	}
+	for range 4 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkVRA1EncodeDecode(b *testing.B) {
 	const size = 65536
 	corpora := makeRANSCorpora(size)

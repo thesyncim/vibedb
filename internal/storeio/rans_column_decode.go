@@ -63,9 +63,8 @@ func DecodeRANSInto(dst, frame []byte, maxOrigLen int, sc *RANSScratch) ([]byte,
 		if origLen == 0 {
 			return dst[:0], mode, ErrRANSCorrupt
 		}
-		if sc == nil {
-			sc = &RANSScratch{}
-		}
+		sc, pooled := acquireRANSScratch(sc)
+		defer releaseRANSScratch(sc, pooled)
 		if err := decodeRANSStream(dst, payload, sc); err != nil {
 			return dst[:0], mode, err
 		}
