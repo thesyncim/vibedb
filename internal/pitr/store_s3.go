@@ -426,7 +426,7 @@ func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 		if secs <= 0 {
 			return 0, true
 		}
-		if secs > math.MaxInt64/int(time.Second) {
+		if int64(secs) > math.MaxInt64/int64(time.Second) {
 			return time.Duration(math.MaxInt64), true
 		}
 		return time.Duration(secs) * time.Second, true

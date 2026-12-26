@@ -560,7 +560,7 @@ func (b *retainedEntryBatch) appendRaw(entryType pb.EntryType, term, index uint6
 		b.data = nil
 		b.borrowed = false
 	}
-	if len(payload) > math.MaxUint32 || uint64(len(b.data)) > math.MaxUint32-uint64(len(payload)) {
+	if uint64(len(payload)) > math.MaxUint32 || uint64(len(b.data)) > math.MaxUint32-uint64(len(payload)) {
 		return ErrBounds
 	}
 	off := uint32(len(b.data))
@@ -784,7 +784,7 @@ func unmarshalRetainedEntryBatchInto(
 		var dataOff uint32
 		if detach {
 			if len(payload) > 0 {
-				if arenaOff+len(payload) > len(dst.data) || arenaOff > math.MaxUint32 {
+				if arenaOff+len(payload) > len(dst.data) || uint64(arenaOff) > math.MaxUint32 {
 					dst.reset()
 					return fmt.Errorf("%w: retained data length", ErrCorrupt)
 				}
@@ -793,7 +793,7 @@ func unmarshalRetainedEntryBatchInto(
 				arenaOff += copied
 			}
 		} else if len(payload) > 0 {
-			if payloadOff < 0 || payloadOff > math.MaxUint32 {
+			if payloadOff < 0 || uint64(payloadOff) > math.MaxUint32 {
 				dst.reset()
 				return fmt.Errorf("%w: retained payload offset", ErrCorrupt)
 			}

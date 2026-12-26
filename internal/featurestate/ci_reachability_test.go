@@ -47,6 +47,9 @@ func ciText(t *testing.T, root string) string {
 			t.Fatal(err)
 		}
 		for _, path := range paths {
+			if info, err := os.Stat(path); err == nil && info.IsDir() {
+				continue
+			}
 			contents, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)

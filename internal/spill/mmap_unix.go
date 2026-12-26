@@ -20,7 +20,7 @@ const supported = true
 // mapping, not its lifetime total.
 var addressPool struct {
 	sync.Mutex
-	free     map[int][]uintptr
+	free     map[int][]unsafe.Pointer
 	retained atomic.Uint64
 }
 
@@ -39,7 +39,7 @@ func mapRegion(file *fileHandle, offset uint64, length int) ([]byte, error) {
 	flags := unix.MAP_SHARED
 	addressPool.Lock()
 	if list := addressPool.free[length]; len(list) > 0 {
-		addr = unsafe.Pointer(list[len(list)-1])
+		addr = list[len(list)-1]
 		addressPool.free[length] = list[:len(list)-1]
 		addressPool.retained.Add(uint64(-length))
 		flags |= unix.MAP_FIXED
@@ -78,9 +78,9 @@ func retireRegion(region []byte) bool {
 func releaseAddress(addr unsafe.Pointer, length int) {
 	addressPool.Lock()
 	if addressPool.free == nil {
-		addressPool.free = make(map[int][]uintptr)
+		addressPool.free = make(map[int][]unsafe.Pointer)
 	}
-	addressPool.free[length] = append(addressPool.free[length], uintptr(addr))
+	addressPool.free[length] = append(addressPool.free[length], addr)
 	addressPool.retained.Add(uint64(length))
 	addressPool.Unlock()
 }
