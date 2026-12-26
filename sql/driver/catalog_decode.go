@@ -357,14 +357,18 @@ func (c *catalogFileVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.T
 	return w.RawByteUnchecked('}')
 }
 
-func appendCatalogTables(w vibejson.TrustedAppender, values map[string]*tableMeta) vibejson.TrustedAppender {
-	w = w.RawByteUnchecked('{')
+func sortedCatalogKeys[T any](values map[string]*T) []string {
 	names := make([]string, 0, len(values))
 	for name := range values {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	for ordinal, name := range names {
+	return names
+}
+
+func appendCatalogTables(w vibejson.TrustedAppender, values map[string]*tableMeta) vibejson.TrustedAppender {
+	w = w.RawByteUnchecked('{')
+	for ordinal, name := range sortedCatalogKeys(values) {
 		if ordinal != 0 {
 			w = w.RawByteUnchecked(',')
 		}
@@ -380,12 +384,7 @@ func appendCatalogTables(w vibejson.TrustedAppender, values map[string]*tableMet
 
 func appendCatalogViews(w vibejson.TrustedAppender, values map[string]*viewMeta) vibejson.TrustedAppender {
 	w = w.RawByteUnchecked('{')
-	names := make([]string, 0, len(values))
-	for name := range values {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	for ordinal, name := range names {
+	for ordinal, name := range sortedCatalogKeys(values) {
 		if ordinal != 0 {
 			w = w.RawByteUnchecked(',')
 		}
@@ -401,12 +400,7 @@ func appendCatalogViews(w vibejson.TrustedAppender, values map[string]*viewMeta)
 
 func appendCatalogPropertyGraphs(w vibejson.TrustedAppender, values map[string]*propertyGraphMeta) vibejson.TrustedAppender {
 	w = w.RawByteUnchecked('{')
-	names := make([]string, 0, len(values))
-	for name := range values {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	for ordinal, name := range names {
+	for ordinal, name := range sortedCatalogKeys(values) {
 		if ordinal != 0 {
 			w = w.RawByteUnchecked(',')
 		}
@@ -442,12 +436,7 @@ func appendPropertyGraphMeta(w vibejson.TrustedAppender, m propertyGraphMeta) vi
 
 func appendCatalogSequences(w vibejson.TrustedAppender, values map[string]*sequenceMeta) vibejson.TrustedAppender {
 	w = w.RawByteUnchecked('{')
-	names := make([]string, 0, len(values))
-	for name := range values {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	for ordinal, name := range names {
+	for ordinal, name := range sortedCatalogKeys(values) {
 		if ordinal != 0 {
 			w = w.RawByteUnchecked(',')
 		}

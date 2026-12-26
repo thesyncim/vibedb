@@ -46,10 +46,7 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 	}
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return nil, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
+	if err := a.checkActiveLocked(); err != nil {
 		return nil, err
 	}
 	base := a.database.catalog.ReplicatedShardStore
@@ -62,12 +59,7 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 		options.Workers = driverQueryWorkers
 	}
 	reader := &ReplicatedReadSession{}
-	transaction := &tx{
-		conn: &reader.conn, readOnly: true, isolation: IsolationRepeatableRead,
-		borrowedSnapshots: true, layoutEpoch: a.database.layoutEpoch.Load(),
-		tables: make(map[string]*txTable, int(base.RelationCount)),
-	}
-	transaction.views = transaction.layoutEpoch.views
+	transaction := newReplicatedReadTx(a.database, reader, base.RelationCount)
 	for ordinal := uint16(0); ordinal < base.RelationCount; ordinal++ {
 		id := replication.RelationID(ordinal + 1)
 		snapshot, admitted := baseCut.Relation(id)
@@ -121,16 +113,7 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 		}
 		transaction.tables[name] = state
 	}
-	reader.conn.db = a.database
-	reader.conn.directWritesFenced = true
-	reader.conn.exec.Options = options
-	reader.conn.adoptClock(options.Clock)
-	transaction.conn = &reader.conn
-	reader.conn.tx = transaction
-	reader.session = Session{
-		conn: &reader.conn, state: SessionInTransaction,
-	}
-	return reader, nil
+	return finishReplicatedReadSession(a.database, reader, transaction, options, nil), nil
 }
 
 // newDataReadSessionInto is the constructor used by both the public cold path
@@ -139,6 +122,34 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 // the transaction, read cut, and executor are replaced with fresh state. A
 // prepared statement retained by the reuse lane points at those addresses, so
 // it never observes an old cut or a closed connection.
+func newReplicatedReadTx(db *database, reader *ReplicatedReadSession, relationCount uint16) *tx {
+	epoch := db.layoutEpoch.Load()
+	return &tx{
+		conn: &reader.conn, readOnly: true, isolation: IsolationRepeatableRead,
+		borrowedSnapshots: true, layoutEpoch: epoch, views: epoch.views,
+		tables: make(map[string]*txTable, int(relationCount)),
+	}
+}
+
+func finishReplicatedReadSession(
+	db *database,
+	reader *ReplicatedReadSession,
+	transaction *tx,
+	options query.ExecOptions,
+	prepared map[*Prepared]struct{},
+) *ReplicatedReadSession {
+	reader.conn.db = db
+	reader.conn.directWritesFenced = true
+	reader.conn.exec.Options = options
+	reader.conn.adoptClock(options.Clock)
+	transaction.conn = &reader.conn
+	reader.conn.tx = transaction
+	reader.session = Session{
+		conn: &reader.conn, state: SessionInTransaction, prepared: prepared,
+	}
+	return reader
+}
+
 func (a *ReplicatedApply) newDataReadSessionInto(
 	ctx context.Context,
 	cut *replicatedstate.DataReadCut,
@@ -153,10 +164,7 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 	}
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return nil, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
+	if err := a.checkActiveLocked(); err != nil {
 		return nil, err
 	}
 	base := a.database.catalog.ReplicatedShardStore
@@ -180,12 +188,7 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 		}
 		prepared = reader.session.prepared
 	}
-	transaction := &tx{
-		conn: &reader.conn, readOnly: true, isolation: IsolationRepeatableRead,
-		borrowedSnapshots: true, layoutEpoch: a.database.layoutEpoch.Load(),
-		tables: make(map[string]*txTable, int(base.RelationCount)),
-	}
-	transaction.views = transaction.layoutEpoch.views
+	transaction := newReplicatedReadTx(a.database, reader, base.RelationCount)
 	for ordinal := uint16(0); ordinal < base.RelationCount; ordinal++ {
 		id := replication.RelationID(ordinal + 1)
 		snapshot, admitted := cut.Relation(id)
@@ -207,16 +210,7 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 	}
 	// Only the reuse lane supplies a reader, after scrubbing and charging its
 	// bounded result/scalar arrays. Preserve those across the fresh cut bind.
-	reader.conn.db = a.database
-	reader.conn.directWritesFenced = true
-	reader.conn.exec.Options = options
-	reader.conn.adoptClock(options.Clock)
-	transaction.conn = &reader.conn
-	reader.conn.tx = transaction
-	reader.session = Session{
-		conn: &reader.conn, state: SessionInTransaction, prepared: prepared,
-	}
-	return reader, nil
+	return finishReplicatedReadSession(a.database, reader, transaction, options, prepared), nil
 }
 
 func (reader *ReplicatedReadSession) Prepare(ctx context.Context, text string) (*Prepared, error) {

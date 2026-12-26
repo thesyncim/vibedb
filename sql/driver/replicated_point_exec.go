@@ -50,10 +50,7 @@ func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relatio
 	}
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
+	if err := a.checkActiveLocked(); err != nil {
 		return err
 	}
 	capacity, err := a.machine.SessionCapacityState()

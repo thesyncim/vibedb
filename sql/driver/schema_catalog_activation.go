@@ -676,6 +676,57 @@ func (a *ReplicatedApply) PublishReplicatedSchemaCatalog() (published bool, err 
 	return true, nil
 }
 
+func validateReplicatedOpenRequest(
+	path string,
+	expected ReplicatedShardStoreIdentity,
+	expectedApply ReplicatedApplyIdentity,
+	opening []ReplicatedOpenOptions,
+) (string, ReplicatedOpenOptions, error) {
+	openOptions, err := replicatedOpeningOptions(opening)
+	if err != nil {
+		return "", ReplicatedOpenOptions{}, err
+	}
+	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
+		return "", ReplicatedOpenOptions{}, err
+	}
+	if err := validateReplicatedApplyIdentity(expectedApply, expected); err != nil {
+		return "", ReplicatedOpenOptions{}, err
+	}
+	absolute, err := canonicalCatalogPath(path)
+	if err != nil {
+		return "", ReplicatedOpenOptions{}, err
+	}
+	return absolute, openOptions, nil
+}
+
+func resolveCommittedSchemaTransition(
+	transition replicatedstate.SchemaTransitionView,
+	rawCommand []byte,
+	committedRaw string,
+) ([]byte, replicatedstate.SchemaTransitionView, error) {
+	if committedRaw == "" {
+		return rawCommand, transition, nil
+	}
+	committed, committedErr := replicatedstate.OpenSchemaTransition([]byte(committedRaw))
+	if committedErr != nil || !transition.SameChange(committed) {
+		return nil, replicatedstate.SchemaTransitionView{}, errors.Join(committedErr, ErrReplicatedSchemaCatalogImage)
+	}
+	return []byte(committedRaw), committed, nil
+}
+
+func verifyReplicatedSchemaCatalogIdentity(
+	raw []byte,
+	expected ReplicatedShardStoreIdentity,
+	expectedApply ReplicatedApplyIdentity,
+) error {
+	selected, _, err := openReplicatedSchemaCatalogImage(raw)
+	if err != nil || selected.ReplicatedShardStore == nil || selected.ReplicatedApply == nil ||
+		!selected.ReplicatedShardStore.Equal(expected) || !selected.ReplicatedApply.identity().Equal(expectedApply) {
+		return errors.Join(err, ErrReplicatedSchemaCatalogImage)
+	}
+	return nil
+}
+
 // OpenReplicatedShardStoreWithSchemaTransition is the sole target-generation
 // opener after catalog publication. It recovers the exact checkpoint
 // membership and authenticates the persisted Raft transition while opening;
@@ -686,17 +737,7 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 	expectedApply ReplicatedApplyIdentity,
 	opening ...ReplicatedOpenOptions,
 ) (*Database, error) {
-	openOptions, err := replicatedOpeningOptions(opening)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
-		return nil, err
-	}
-	if err := validateReplicatedApplyIdentity(expectedApply, expected); err != nil {
-		return nil, err
-	}
-	absolute, err := canonicalCatalogPath(path)
+	absolute, openOptions, err := validateReplicatedOpenRequest(path, expected, expectedApply, opening)
 	if err != nil {
 		return nil, err
 	}
@@ -720,15 +761,11 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 		transition.ToApplyContract == ([32]byte{}) {
 		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	machineCommand := record.command
-	machineTransition := transition
-	if openOptions.SchemaCommittedTransition != "" {
-		committed, committedErr := replicatedstate.OpenSchemaTransition([]byte(openOptions.SchemaCommittedTransition))
-		if committedErr != nil || !transition.SameChange(committed) {
-			return nil, errors.Join(committedErr, ErrReplicatedSchemaCatalogImage)
-		}
-		machineCommand = []byte(openOptions.SchemaCommittedTransition)
-		machineTransition = committed
+	machineCommand, machineTransition, err := resolveCommittedSchemaTransition(
+		transition, record.command, openOptions.SchemaCommittedTransition,
+	)
+	if err != nil {
+		return nil, err
 	}
 	marker, markerFound, err := readReplicatedSchemaStageMarker(dataDir)
 	if err != nil || !markerFound || marker.catalogDigest != image.Digest ||
@@ -737,10 +774,8 @@ func OpenReplicatedShardStoreWithSchemaTransition(
 		marker.applyContract != transition.ToApplyContract || marker.placementDigest != transition.ToPlacementDigest {
 		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	selected, _, err := openReplicatedSchemaCatalogImage(raw)
-	if err != nil || selected.ReplicatedShardStore == nil || selected.ReplicatedApply == nil ||
-		!selected.ReplicatedShardStore.Equal(expected) || !selected.ReplicatedApply.identity().Equal(expectedApply) {
-		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)
+	if err := verifyReplicatedSchemaCatalogIdentity(raw, expected, expectedApply); err != nil {
+		return nil, err
 	}
 	if err := fencePublishedReplicatedSchemaCatalog(absolute); err != nil {
 		return nil, err

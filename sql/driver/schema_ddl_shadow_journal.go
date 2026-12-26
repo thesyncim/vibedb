@@ -3,17 +3,12 @@
 package driver
 
 import (
-	"bytes"
-	"crypto/sha256"
 	"errors"
-	"io"
 	"os"
 
 	"github.com/thesyncim/vibedb/internal/schemachange"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibejson"
 )
 
 // Cold-path fault seam; never consulted by source mutation/apply.
@@ -67,90 +62,11 @@ func validateSchemaDDLShadowRecord(r schemaDDLShadowRecord) error {
 }
 
 func readSchemaDDLShadowRecord(root *os.Root) (schemaDDLShadowRecord, bool, error) {
-	var record schemaDDLShadowRecord
-	file, err := openSchemaDDLRegular(root, schemaDDLShadowName, os.O_RDONLY)
-	if os.IsNotExist(err) {
-		return record, false, nil
-	}
-	if err != nil {
-		return record, false, err
-	}
-	raw, err := io.ReadAll(io.LimitReader(file, schemaDDLJournalMaxBytes+1))
-	if err == nil {
-		err = file.Sync()
-	}
-	err = errors.Join(err, file.Close())
-	if err != nil {
-		return record, false, err
-	}
-	if len(raw) <= sha256.Size || len(raw) > schemaDDLJournalMaxBytes {
-		return record, false, ErrReplicatedSchemaDDLConflict
-	}
-	h := sha256.New()
-	_, _ = h.Write(schemaDDLShadowDomain)
-	_, _ = h.Write(raw[sha256.Size:])
-	if !bytes.Equal(raw[:sha256.Size], h.Sum(nil)) {
-		return record, false, ErrReplicatedSchemaDDLConflict
-	}
-	if err := vibejson.Unmarshal(raw[sha256.Size:], &record); err != nil {
-		return record, false, err
-	}
-	if err := validateSchemaDDLShadowRecord(record); err != nil {
-		return record, false, err
-	}
-	canonical, err := vibejson.Marshal(&record)
-	if err != nil || !bytes.Equal(canonical, raw[sha256.Size:]) {
-		return record, false, errors.Join(err, ErrReplicatedSchemaDDLConflict)
-	}
-	if err := syncSchemaNamespaceDirectory(root, "."); err != nil {
-		return record, false, err
-	}
-	return record, true, nil
+	return readSchemaDDLRecord(root, schemaDDLShadowName, schemaDDLShadowDomain, validateSchemaDDLShadowRecord)
 }
 
 func writeSchemaDDLShadowRecord(root *os.Root, record schemaDDLShadowRecord) error {
-	if err := validateSchemaDDLShadowRecord(record); err != nil {
-		return err
-	}
-	body, err := vibejson.Marshal(&record)
-	if err != nil {
-		return err
-	}
-	if len(body)+sha256.Size > schemaDDLJournalMaxBytes {
-		return ErrReplicatedSchemaDDLConflict
-	}
-	h := sha256.New()
-	_, _ = h.Write(schemaDDLShadowDomain)
-	_, _ = h.Write(body)
-	raw := append(h.Sum(nil), body...)
-	const pending = schemaDDLShadowName + ".tmp"
-	if err := root.Remove(pending); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	file, err := openSchemaDDLRegular(root, pending, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
-	if err == nil {
-		var written int
-		written, err = file.Write(raw)
-		if err == nil && written != len(raw) {
-			err = io.ErrShortWrite
-		}
-	}
-	if err == nil {
-		err = file.Sync()
-	}
-	if file != nil {
-		err = errors.Join(err, file.Close())
-	}
-	if err == nil {
-		err = root.Rename(pending, schemaDDLShadowName)
-	}
-	if err == nil {
-		err = syncSchemaNamespaceDirectory(root, ".")
-	}
-	if err != nil {
-		return errors.Join(durable.ErrCommitOutcomeUnknown, err)
-	}
-	return nil
+	return writeSchemaDDLRecord(root, schemaDDLShadowName, schemaDDLShadowDomain, record, validateSchemaDDLShadowRecord)
 }
 
 func rejectMutableSchemaShadow(directory string) error {

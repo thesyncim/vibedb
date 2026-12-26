@@ -158,30 +158,11 @@ func (c *conn) execPermUpdateWithTempDep(
 	returning *query.Statement,
 	returned *query.Cursor,
 ) (sqldriver.Result, error) {
-	if c.db == nil {
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, s.tree.Update.Table)
-	}
-	if err := c.requireDirectWriteAllowed(); err != nil {
-		return nil, err
-	}
 	tree := s.tree.Update
 	jf := s.mutation.JoinFilter()
-	if jf == nil {
-		return nil, errors.New("vibedb: expected join/subquery filter for permanent UPDATE referencing temp table")
-	}
-	if err := rlockContext(ctx, &c.db.mu); err != nil {
+	permTbl, pkPath, triggered, err := c.prepareTempDepMutation(ctx, tree.Table, "UPDATE", jf, false)
+	if err != nil {
 		return nil, err
-	}
-	permTbl, ok := c.db.tables[tree.Table]
-	var pkPath string
-	triggered := false
-	if ok && permTbl != nil && permTbl.meta != nil {
-		pkPath = permTbl.meta.PrimaryKey
-		triggered = hasTriggerActions(permTbl.meta)
-	}
-	c.db.mu.RUnlock()
-	if !ok || pkPath == "" {
-		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
 	}
 	if triggered {
 		return c.execTriggeredTempDependentMutation(ctx, s, args, returning, returned, tree.Filter)
@@ -259,11 +240,9 @@ func (c *conn) execPermUpdateWithTempDep(
 	if len(rowsToUpdate) == 0 {
 		if returning != nil && returned != nil {
 			c.pointDocs.Reset()
-			rc, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
-			if err != nil {
+			if err := c.runReturningFromPointDocs(returning, returned); err != nil {
 				return nil, err
 			}
-			*returned = rc
 		}
 		return result{affected: 0}, nil
 	}
@@ -277,12 +256,7 @@ func (c *conn) execPermUpdateWithTempDep(
 	var uArgs [2]any
 	for i, r := range rowsToUpdate {
 		uArgs[0], uArgs[1] = r.newDoc, r.pkVal
-		if c.tx != nil {
-			_, err = c.tx.execPreparedMutationContext(ctx, updStmt, uArgs[:])
-		} else {
-			_, err = c.execPreparedMutationContext(ctx, updStmt, uArgs[:])
-		}
-		if err != nil {
+		if _, err := c.execOptionalTxMutation(ctx, updStmt, uArgs[:]); err != nil {
 			return nil, err
 		}
 		if returning != nil {
@@ -292,11 +266,9 @@ func (c *conn) execPermUpdateWithTempDep(
 		}
 	}
 	if returning != nil {
-		rc, err := returning.RunInto(&c.exec, query.FromSegment(&c.pointDocs), nil)
-		if err != nil {
+		if err := c.runReturningFromPointDocs(returning, returned); err != nil {
 			return nil, err
 		}
-		*returned = rc
 	}
 	return result{affected: int64(len(rowsToUpdate))}, nil
 }

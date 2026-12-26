@@ -68,10 +68,7 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 	a.database.mu.RLock()
 	defer a.database.mu.RUnlock()
 
-	if err := a.checkLocked(); err != nil {
-		return nil, err
-	}
-	if err := a.checkActivationBaseLocked(); err != nil {
+	if err := a.checkActiveLocked(); err != nil {
 		return nil, err
 	}
 	capacity, err := a.machine.SessionCapacityState()

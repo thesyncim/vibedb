@@ -26,17 +26,7 @@ func OpenReplicatedShardStoreWithSchemaSourceTransition(
 	command []byte,
 	opening ...ReplicatedOpenOptions,
 ) (*Database, error) {
-	openOptions, err := replicatedOpeningOptions(opening)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateReplicatedShardStoreIdentity(expected); err != nil {
-		return nil, err
-	}
-	if err := validateReplicatedApplyIdentity(expectedApply, expected); err != nil {
-		return nil, err
-	}
-	absolute, err := canonicalCatalogPath(path)
+	absolute, openOptions, err := validateReplicatedOpenRequest(path, expected, expectedApply, opening)
 	if err != nil {
 		return nil, err
 	}
@@ -53,10 +43,8 @@ func OpenReplicatedShardStoreWithSchemaSourceTransition(
 		image.RelationManifestDigest != transition.FromManifest {
 		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
-	selected, _, err := openReplicatedSchemaCatalogImage(raw)
-	if err != nil || selected.ReplicatedShardStore == nil || selected.ReplicatedApply == nil ||
-		!selected.ReplicatedShardStore.Equal(expected) || !selected.ReplicatedApply.identity().Equal(expectedApply) {
-		return nil, errors.Join(err, ErrReplicatedSchemaCatalogImage)
+	if err := verifyReplicatedSchemaCatalogIdentity(raw, expected, expectedApply); err != nil {
+		return nil, err
 	}
 	marker, found, err := readReplicatedSchemaStageMarker(absolute + ".tables")
 	if err != nil || !found || marker.sourceApplied == ^uint64(0) ||

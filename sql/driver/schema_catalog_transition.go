@@ -28,6 +28,36 @@ type ReplicatedSchemaTransitionAuthority struct {
 	CoordinationTarget   [sha256.Size]byte
 }
 
+func matchesStageMarkerBase(
+	marker replicatedSchemaStageMarker,
+	proof ReplicatedSchemaTargetProof,
+	requestDigest [sha256.Size]byte,
+) bool {
+	return marker.schemaGeneration == proof.Catalog.SchemaGeneration &&
+		marker.sourceApplied == proof.SourceApplied &&
+		marker.membership == proof.Membership &&
+		marker.catalogDigest == proof.Catalog.Digest &&
+		marker.relationWitness == proof.Relations.Witness &&
+		marker.placementDigest == proof.Relations.PlacementDigest &&
+		marker.applyContract == proof.ApplyContract &&
+		marker.authorization == requestDigest
+}
+
+func resolveTransitionMembership(
+	proof ReplicatedSchemaTargetProof,
+	authority ReplicatedSchemaTransitionAuthority,
+) (uint64, [sha256.Size]byte, [sha256.Size]byte, error) {
+	if authority.CoordinationSequence != 0 || authority.CoordinationSource != ([sha256.Size]byte{}) ||
+		authority.CoordinationTarget != ([sha256.Size]byte{}) {
+		if authority.CoordinationSequence == 0 || authority.CoordinationSource == ([sha256.Size]byte{}) ||
+			authority.CoordinationTarget == ([sha256.Size]byte{}) || authority.CoordinationSource == authority.CoordinationTarget {
+			return 0, [sha256.Size]byte{}, [sha256.Size]byte{}, ErrReplicatedSchemaCatalogImage
+		}
+		return authority.CoordinationSequence, authority.CoordinationSource, authority.CoordinationTarget, nil
+	}
+	return proof.Membership.Sequence, proof.Membership.Source, proof.Membership.Target, nil
+}
+
 // AppendReplicatedSchemaTransition appends the canonical Raft command for one
 // durably prepared target. It is allocation-free when dst has sufficient
 // capacity and does not propose or publish anything by itself.
@@ -46,12 +76,7 @@ func (a *ReplicatedApply) AppendReplicatedSchemaTransition(
 		return dst, ErrReplicatedSchemaCatalogImage
 	}
 	marker, found, err := readReplicatedSchemaStageMarker(a.database.dataDir)
-	if err != nil || !found || marker.schemaGeneration != proof.Catalog.SchemaGeneration ||
-		marker.sourceApplied != proof.SourceApplied || marker.membership != proof.Membership ||
-		marker.catalogDigest != proof.Catalog.Digest ||
-		marker.relationWitness != proof.Relations.Witness ||
-		marker.placementDigest != proof.Relations.PlacementDigest ||
-		marker.applyContract != proof.ApplyContract || marker.authorization != authority.RequestDigest {
+	if err != nil || !found || !matchesStageMarkerBase(marker, proof, authority.RequestDigest) {
 		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
 	a.database.mu.RLock()
@@ -82,16 +107,9 @@ func (a *ReplicatedApply) AppendReplicatedSchemaTransition(
 		return dst, ErrReplicatedSchemaCatalogImage
 	}
 	from := replicatedStateBindingAt(*base, apply.Placement.Range)
-	membershipSequence := proof.Membership.Sequence
-	membershipSource, membershipTarget := proof.Membership.Source, proof.Membership.Target
-	if authority.CoordinationSequence != 0 || authority.CoordinationSource != ([sha256.Size]byte{}) ||
-		authority.CoordinationTarget != ([sha256.Size]byte{}) {
-		if authority.CoordinationSequence == 0 || authority.CoordinationSource == ([sha256.Size]byte{}) ||
-			authority.CoordinationTarget == ([sha256.Size]byte{}) || authority.CoordinationSource == authority.CoordinationTarget {
-			return dst, ErrReplicatedSchemaCatalogImage
-		}
-		membershipSequence = authority.CoordinationSequence
-		membershipSource, membershipTarget = authority.CoordinationSource, authority.CoordinationTarget
+	membershipSequence, membershipSource, membershipTarget, err := resolveTransitionMembership(proof, authority)
+	if err != nil {
+		return dst, err
 	}
 	return replicatedstate.AppendSchemaTransition(dst, replicatedstate.SchemaTransition{
 		From: from, ToSchemaGeneration: proof.Catalog.SchemaGeneration,
@@ -167,11 +185,7 @@ func (a *ReplicatedApply) AppendReplicatedSchemaTransitionAlias(
 	}
 
 	marker, found, err := readReplicatedSchemaStageMarker(a.database.dataDir)
-	if err != nil || !found || marker.schemaGeneration != proof.Catalog.SchemaGeneration ||
-		marker.sourceApplied != proof.SourceApplied || marker.membership != proof.Membership ||
-		marker.catalogDigest != proof.Catalog.Digest || marker.relationWitness != proof.Relations.Witness ||
-		marker.placementDigest != proof.Relations.PlacementDigest ||
-		marker.applyContract != proof.ApplyContract || marker.authorization != authority.RequestDigest ||
+	if err != nil || !found || !matchesStageMarkerBase(marker, proof, authority.RequestDigest) ||
 		marker.targetWitness != proof.Witness || proof.Witness != replicatedSchemaTargetProofDigest(proof) {
 		return dst, errors.Join(err, ErrReplicatedSchemaCatalogImage)
 	}
@@ -190,16 +204,9 @@ func (a *ReplicatedApply) AppendReplicatedSchemaTransitionAlias(
 		transition.ToPlacementDigest != proof.Relations.PlacementDigest {
 		return dst, ErrReplicatedSchemaCatalogImage
 	}
-	membershipSequence := proof.Membership.Sequence
-	membershipSource, membershipTarget := proof.Membership.Source, proof.Membership.Target
-	if authority.CoordinationSequence != 0 || authority.CoordinationSource != ([sha256.Size]byte{}) ||
-		authority.CoordinationTarget != ([sha256.Size]byte{}) {
-		if authority.CoordinationSequence == 0 || authority.CoordinationSource == ([sha256.Size]byte{}) ||
-			authority.CoordinationTarget == ([sha256.Size]byte{}) || authority.CoordinationSource == authority.CoordinationTarget {
-			return dst, ErrReplicatedSchemaCatalogImage
-		}
-		membershipSequence = authority.CoordinationSequence
-		membershipSource, membershipTarget = authority.CoordinationSource, authority.CoordinationTarget
+	membershipSequence, membershipSource, membershipTarget, err := resolveTransitionMembership(proof, authority)
+	if err != nil {
+		return dst, err
 	}
 	if transition.MembershipSequence != membershipSequence ||
 		transition.MembershipSource != membershipSource || transition.MembershipTarget != membershipTarget {
