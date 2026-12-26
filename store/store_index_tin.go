@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibejson"
 )
@@ -64,6 +65,23 @@ func CompileTinDefinition(def IndexDefinition) (tinDefinition, error) {
 // createTinIndexLocked records a tin definition and publishes it in the next
 // snapshot. Content builds lazily on first query use (or eagerly via
 // BackfillIndex), so creation never scans.
+func (c *Table) tinDefLookupLocked(name string) (tinDefinition, bool) {
+	idx, ok := c.tinDefByName.GetString(name)
+	if !ok {
+		return tinDefinition{}, false
+	}
+	return c.tinDefs[idx], true
+}
+
+func (c *Table) putTinDefLocked(tdef tinDefinition) {
+	if idx, ok := c.tinDefByName.GetString(tdef.name); ok {
+		c.tinDefs[idx] = tdef
+		return
+	}
+	c.tinDefByName.PutString(tdef.name, uint32(len(c.tinDefs)))
+	c.tinDefs = append(c.tinDefs, tdef)
+}
+
 func (c *Table) createTinIndexLocked(def IndexDefinition) (IndexInfo, error) {
 	tdef, err := CompileTinDefinition(def)
 	if err != nil {
@@ -73,16 +91,13 @@ func (c *Table) createTinIndexLocked(def IndexDefinition) (IndexInfo, error) {
 	if err != nil {
 		return IndexInfo{}, err
 	}
-	if c.tinDefs == nil {
-		c.tinDefs = make(map[string]tinDefinition)
-	}
-	if _, exists := c.indexes[def.Name]; exists {
+	if c.indexByName.HasString(def.Name) {
 		return IndexInfo{}, ErrIndexExists
 	}
-	if _, exists := c.tinDefs[tdef.name]; exists {
+	if c.tinDefByName.HasString(tdef.name) {
 		return IndexInfo{}, ErrIndexExists
 	}
-	c.tinDefs[tdef.name] = tdef
+	c.putTinDefLocked(tdef)
 	next := *state
 	next.Generation++
 	next.Indexes = c.indexInfosLocked()
@@ -102,10 +117,18 @@ func tinIndexInfo(tdef tinDefinition) IndexInfo {
 // snapshots stay valid through their own references; the garbage collector
 // reclaims them with their states.
 func (c *Table) dropTinIndexLocked(name string) bool {
-	if _, ok := c.tinDefs[name]; !ok {
+	idx, ok := c.tinDefByName.DeleteString(name)
+	if !ok {
 		return false
 	}
-	delete(c.tinDefs, name)
+	last := len(c.tinDefs) - 1
+	if int(idx) != last {
+		moved := c.tinDefs[last]
+		c.tinDefs[idx] = moved
+		c.tinDefByName.PutString(moved.name, idx)
+	}
+	c.tinDefs[last] = tinDefinition{}
+	c.tinDefs = c.tinDefs[:last]
 	return true
 }
 
@@ -115,6 +138,37 @@ func (c *Table) dropTinIndexLocked(name string) bool {
 type tinCacheEntry struct {
 	path  string
 	index *tin.Index
+}
+
+// tinStateCache stores cached tin indexes for one snapshot State using a
+// pointer-free bytemap index over a contiguous entry slice.
+type tinStateCache struct {
+	idx     bytemap.Table[uint32]
+	entries []tinCacheEntry
+}
+
+func newTinStateCache() *tinStateCache {
+	return &tinStateCache{}
+}
+
+func (sc *tinStateCache) get(name string) (tinCacheEntry, bool) {
+	if sc == nil {
+		return tinCacheEntry{}, false
+	}
+	i, ok := sc.idx.GetString(name)
+	if !ok {
+		return tinCacheEntry{}, false
+	}
+	return sc.entries[i], true
+}
+
+func (sc *tinStateCache) put(name string, entry tinCacheEntry) {
+	if i, ok := sc.idx.GetString(name); ok {
+		sc.entries[i] = entry
+		return
+	}
+	sc.idx.PutString(name, uint32(len(sc.entries)))
+	sc.entries = append(sc.entries, entry)
 }
 
 // TinIndex returns the tin index built over snapshot s for the named index,
@@ -128,7 +182,7 @@ func (c *Table) TinIndex(s Snapshot, name string) (*tin.Index, error) {
 }
 
 func (c *Table) tinIndexLocked(s Snapshot, name string) (*tin.Index, error) {
-	tdef, ok := c.tinDefs[name]
+	tdef, ok := c.tinDefLookupLocked(name)
 	if !ok {
 		return nil, ErrIndexNotFound
 	}
@@ -137,7 +191,7 @@ func (c *Table) tinIndexLocked(s Snapshot, name string) (*tin.Index, error) {
 		return nil, fmt.Errorf("%w: snapshot has no state", ErrIndexNotFound)
 	}
 	if entry, ok := c.tinCache[state]; ok {
-		if cached, ok := entry[name]; ok && cached.path == tdef.path {
+		if cached, ok := entry.get(name); ok && cached.path == tdef.path {
 			return cached.index, nil
 		}
 	}
@@ -150,7 +204,7 @@ func (c *Table) tinIndexLocked(s Snapshot, name string) (*tin.Index, error) {
 		if st == nil || st == state {
 			continue
 		}
-		cached, ok := entry[name]
+		cached, ok := entry.get(name)
 		if !ok || cached.index == nil || cached.path != tdef.path {
 			continue
 		}
@@ -200,14 +254,14 @@ func (c *Table) tinIndexLocked(s Snapshot, name string) (*tin.Index, error) {
 		}
 	}
 	if c.tinCache == nil {
-		c.tinCache = make(map[*State]map[string]tinCacheEntry)
+		c.tinCache = make(map[*State]*tinStateCache)
 	}
 	entry := c.tinCache[state]
 	if entry == nil {
-		entry = make(map[string]tinCacheEntry)
+		entry = newTinStateCache()
 		c.tinCache[state] = entry
 	}
-	entry[name] = tinCacheEntry{path: tdef.path, index: ix}
+	entry.put(name, tinCacheEntry{path: tdef.path, index: ix})
 	return ix, nil
 }
 
@@ -238,7 +292,7 @@ func (c *Table) TinSegments(s Snapshot, name string, n int) ([]*tin.Index, error
 }
 
 func (c *Table) tinSegmentsLocked(s Snapshot, name string, n int) ([]*tin.Index, error) {
-	tdef, ok := c.tinDefs[name]
+	tdef, ok := c.tinDefLookupLocked(name)
 	if !ok {
 		return nil, ErrIndexNotFound
 	}
@@ -342,9 +396,9 @@ func (c *Table) TinSegmentsForPath(s Snapshot, path string, n int) ([]*tin.Index
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	name := ""
-	for candidate, tdef := range c.tinDefs {
-		if tdef.path == path && (name == "" || candidate < name) {
-			name = candidate
+	for _, tdef := range c.tinDefs {
+		if tdef.path == path && (name == "" || tdef.name < name) {
+			name = tdef.name
 		}
 	}
 	if name == "" {
@@ -571,13 +625,13 @@ func (c *Table) TinIndexForPath(s Snapshot, path string) (*tin.Index, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	name := ""
-	for candidate, tdef := range c.tinDefs {
+	for _, tdef := range c.tinDefs {
 		// Definitions over one path hold identical content, but the
-		// winner must still be deterministic: Go map order is random,
-		// so resolve to the smallest catalog name, matching the
-		// name-sorted catalog indexInfosLocked publishes.
-		if tdef.path == path && (name == "" || candidate < name) {
-			name = candidate
+		// winner must still be deterministic: resolve to the smallest
+		// catalog name, matching the name-sorted catalog
+		// indexInfosLocked publishes.
+		if tdef.path == path && (name == "" || tdef.name < name) {
+			name = tdef.name
 		}
 	}
 	if name == "" {

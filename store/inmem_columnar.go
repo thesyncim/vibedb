@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/colview"
 	"github.com/thesyncim/vibedb/internal/paxblock"
 )
@@ -1092,14 +1093,17 @@ type InMemColumnarBuilder struct {
 	totalRows    uint64
 	rawJSONBytes uint64
 
-	curInts   [][]int64
-	curIntV   [][inMemBitWords]uint64
-	curFloats [][]float64
-	curFloatV [][inMemBitWords]uint64
-	curBools  [][inMemBitWords]uint64
-	curBoolV  [][inMemBitWords]uint64
-	curDicts  [][][]byte
-	curDictV  [][inMemBitWords]uint64
+	curInts      [][]int64
+	curIntV      [][inMemBitWords]uint64
+	curFloats    [][]float64
+	curFloatV    [][inMemBitWords]uint64
+	curBools     [][inMemBitWords]uint64
+	curBoolV     [][inMemBitWords]uint64
+	curDictArena [][]byte
+	curDictOff   [][InMemStripeSize]uint32
+	curDictLen   [][InMemStripeSize]uint32
+	curDictV     [][inMemBitWords]uint64
+	dictMap      *bytemap.Table[uint16]
 
 	stripes []inMemStripe
 	pkKeys  []int64
@@ -1139,10 +1143,12 @@ func (t *InMemColumnarTable) NewBuilder() *InMemColumnarBuilder {
 	}
 	b.curBools = make([][inMemBitWords]uint64, b.nBools)
 	b.curBoolV = make([][inMemBitWords]uint64, b.nBools)
-	b.curDicts = make([][][]byte, b.nDicts)
+	b.curDictArena = make([][]byte, b.nDicts)
+	b.curDictOff = make([][InMemStripeSize]uint32, b.nDicts)
+	b.curDictLen = make([][InMemStripeSize]uint32, b.nDicts)
 	b.curDictV = make([][inMemBitWords]uint64, b.nDicts)
-	for i := range b.curDicts {
-		b.curDicts[i] = make([][]byte, InMemStripeSize)
+	if b.nDicts > 0 {
+		b.dictMap = bytemap.NewTable[uint16](32)
 	}
 	return b
 }
@@ -1183,9 +1189,14 @@ func (b *InMemColumnarBuilder) SetBool(col int, v bool) {
 func (b *InMemColumnarBuilder) SetDictBytes(col int, v []byte) {
 	slot := b.colSlot[col]
 	r := b.rowsInStripe
-	cp := make([]byte, len(v))
-	copy(cp, v)
-	b.curDicts[slot][r] = cp
+	arena := b.curDictArena[slot]
+	if uint64(len(arena))+uint64(len(v)) > math.MaxUint32 {
+		panic(bytemap.ErrArenaOverflow)
+	}
+	off := uint32(len(arena))
+	b.curDictArena[slot] = append(arena, v...)
+	b.curDictOff[slot][r] = off
+	b.curDictLen[slot][r] = uint32(len(v))
 	b.curDictV[slot][r>>6] |= uint64(1) << uint(r&63)
 	b.rawJSONBytes += uint64(len(b.table.schema.Cols[col].Name) + len(v) + 6)
 }
@@ -1226,8 +1237,8 @@ func (b *InMemColumnarBuilder) flushStripe() {
 		clear(b.curBoolV[i][:])
 	}
 	for i := range b.nDicts {
-		st.dicts[i] = encodeInMemDictStripe(b.curDicts[i][:n], b.curDictV[i], n)
-		clear(b.curDicts[i][:n])
+		st.dicts[i] = encodeInMemDictStripe(b.curDictArena[i], &b.curDictOff[i], &b.curDictLen[i], b.curDictV[i], n, b.dictMap)
+		b.curDictArena[i] = b.curDictArena[i][:0]
 		clear(b.curDictV[i][:])
 	}
 	b.stripes = append(b.stripes, st)
@@ -1396,8 +1407,8 @@ func encodeInMemBoolStripe(bitsArr, valid [inMemBitWords]uint64, n int) inMemBoo
 	}
 }
 
-func encodeInMemDictStripe(vals [][]byte, valid [inMemBitWords]uint64, n int) inMemDictStripe {
-	dictMap := make(map[string]uint16, 32)
+func encodeInMemDictStripe(arena []byte, offs, lens *[InMemStripeSize]uint32, valid [inMemBitWords]uint64, n int, dictMap *bytemap.Table[uint16]) inMemDictStripe {
+	dictMap.Reset()
 	dictOff := make([]uint32, 1, 33)
 	var dictBytes []byte
 	codes := make([]uint16, n)
@@ -1407,11 +1418,12 @@ func encodeInMemDictStripe(vals [][]byte, valid [inMemBitWords]uint64, n int) in
 			continue
 		}
 		nonNull++
-		v := vals[r]
-		code, ok := dictMap[string(v)]
+		off := offs[r]
+		v := arena[off : off+lens[r]]
+		code, ok := dictMap.Get(v)
 		if !ok {
 			code = uint16(len(dictOff) - 1)
-			dictMap[string(v)] = code
+			dictMap.Put(v, code)
 			dictBytes = append(dictBytes, v...)
 			dictOff = append(dictOff, uint32(len(dictBytes)))
 		}

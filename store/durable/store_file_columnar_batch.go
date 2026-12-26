@@ -736,7 +736,13 @@ func (c *Table) fitColumnarStructuralLeaf(
 	batch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(batch)
 	batch.ResetSchema(cols...)
-	keys := make([][]byte, len(rows))
+	var keysStack [64][]byte
+	var keys [][]byte
+	if len(rows) <= len(keysStack) {
+		keys = keysStack[:len(rows)]
+	} else {
+		keys = make([][]byte, len(rows))
+	}
 	var textBuf []byte
 	for i := range rows {
 		keys[i] = rows[i].Key
@@ -848,13 +854,12 @@ func (c *Table) planColumnarPrimaryBatchTopologyCuts(
 	return cuts, unionKeys, nil
 }
 
-func columnarPrefixUpperBound(prefix []byte) ([]byte, bool) {
+func appendColumnarPrefixUpperBound(dst, prefix []byte) ([]byte, bool) {
 	for i := len(prefix) - 1; i >= 0; i-- {
 		if prefix[i] != 0xff {
-			out := make([]byte, i+1)
-			copy(out, prefix[:i+1])
-			out[i]++
-			return out, true
+			dst = append(dst, prefix[:i+1]...)
+			dst[len(dst)-1]++
+			return dst, true
 		}
 	}
 	return nil, false
@@ -878,7 +883,8 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 		if len(effLower) == 0 || bytes.Compare(prefix, effLower) > 0 {
 			effLower = prefix
 		}
-		if pUpper, ok := columnarPrefixUpperBound(prefix); ok {
+		var pUpperBuf [64]byte
+		if pUpper, ok := appendColumnarPrefixUpperBound(pUpperBuf[:0], prefix); ok {
 			if len(effUpper) == 0 || bytes.Compare(pUpper, effUpper) < 0 {
 				effUpper = pUpper
 			}

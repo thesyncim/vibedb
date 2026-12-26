@@ -89,6 +89,51 @@ func storeExactIndexEqual(a, b *ExactIndex) bool {
 	return true
 }
 
+func (c *Table) indexLookupLocked(name string) (*storeIndexBuild, bool) {
+	idx, ok := c.indexByName.GetString(name)
+	if !ok {
+		return nil, false
+	}
+	return c.indexes[idx], true
+}
+
+func (c *Table) indexByNameLocked(name string) *storeIndexBuild {
+	b, _ := c.indexLookupLocked(name)
+	return b
+}
+
+func (c *Table) putIndexLocked(name string, b *storeIndexBuild) {
+	if idx, ok := c.indexByName.GetString(name); ok {
+		c.indexes[idx] = b
+		c.indexNames[idx] = name
+		return
+	}
+	c.indexByName.PutString(name, uint32(len(c.indexes)))
+	c.indexes = append(c.indexes, b)
+	c.indexNames = append(c.indexNames, name)
+}
+
+func (c *Table) deleteIndexLocked(name string) (*storeIndexBuild, bool) {
+	idx, ok := c.indexByName.DeleteString(name)
+	if !ok {
+		return nil, false
+	}
+	b := c.indexes[idx]
+	last := len(c.indexes) - 1
+	if int(idx) != last {
+		moved := c.indexes[last]
+		movedName := c.indexNames[last]
+		c.indexes[idx] = moved
+		c.indexNames[idx] = movedName
+		c.indexByName.PutString(movedName, idx)
+	}
+	c.indexes[last] = nil
+	c.indexes = c.indexes[:last]
+	c.indexNames[last] = ""
+	c.indexNames = c.indexNames[:last]
+	return b, true
+}
+
 func (c *Table) equivalentExactIndexLocked(exact *ExactIndex) *storeIndexBuild {
 	for _, existing := range c.indexes {
 		if storeExactIndexEqual(existing.exact, exact) {
@@ -149,20 +194,17 @@ func (c *Table) CreateIndex(def IndexDefinition) (IndexInfo, error) {
 	if err != nil {
 		return IndexInfo{}, err
 	}
-	if c.indexes == nil {
-		c.indexes = make(map[string]*storeIndexBuild)
-	}
-	if _, exists := c.indexes[def.Name]; exists {
+	if c.indexByName.HasString(def.Name) {
 		return IndexInfo{}, ErrIndexExists
 	}
-	if _, exists := c.tinDefs[def.Name]; exists {
+	if c.tinDefByName.HasString(def.Name) {
 		return IndexInfo{}, ErrIndexExists
 	}
 	name := strings.Clone(def.Name)
 	if shared := c.equivalentExactIndexLocked(exact); shared != nil {
 		shared.refs++
 		c.exactAliases++
-		c.indexes[name] = shared
+		c.putIndexLocked(name, shared)
 		next := *state
 		next.Generation++
 		next.Indexes = c.indexInfosLocked()
@@ -180,7 +222,7 @@ func (c *Table) CreateIndex(def IndexDefinition) (IndexInfo, error) {
 	b.info.ColumnCount = exact.N
 	copy(b.info.Columns[:], exact.Specs[:exact.N])
 	b.updateState()
-	c.indexes[name] = b
+	c.putIndexLocked(name, b)
 	next := *state
 	next.Generation++
 	next.Indexes = c.indexInfosLocked()
@@ -197,7 +239,7 @@ func (c *Table) CreateIndex(def IndexDefinition) (IndexInfo, error) {
 func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if tdef, ok := c.tinDefs[name]; ok {
+	if tdef, ok := c.tinDefLookupLocked(name); ok {
 		// Warm the sidecar for the current state; queries build lazily
 		// anyway, so backfill is an eager cache fill, never a requirement.
 		if state := c.state.Load(); state != nil {
@@ -206,19 +248,19 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 				return IndexInfo{}, err
 			}
 			if c.tinCache == nil {
-				c.tinCache = make(map[*State]map[string]tinCacheEntry)
+				c.tinCache = make(map[*State]*tinStateCache)
 			}
 			entry := c.tinCache[state]
 			if entry == nil {
-				entry = make(map[string]tinCacheEntry)
+				entry = newTinStateCache()
 				c.tinCache[state] = entry
 			}
-			entry[name] = tinCacheEntry{path: tdef.path, index: ix}
+			entry.put(name, tinCacheEntry{path: tdef.path, index: ix})
 			c.tinFullBuilds++
 		}
 		return tinIndexInfo(tdef), nil
 	}
-	b := c.indexes[name]
+	b := c.indexByNameLocked(name)
 	if b == nil {
 		return IndexInfo{}, ErrIndexNotFound
 	}
@@ -326,7 +368,7 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 func (c *Table) DropIndex(name string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, ok := c.tinDefs[name]; ok {
+	if c.tinDefByName.HasString(name) {
 		c.dropTinIndexLocked(name)
 		state := c.state.Load()
 		if state == nil {
@@ -339,11 +381,10 @@ func (c *Table) DropIndex(name string) error {
 		c.state.Store(&next)
 		return nil
 	}
-	if c.indexes == nil || c.indexes[name] == nil {
+	b, ok := c.deleteIndexLocked(name)
+	if !ok {
 		return ErrIndexNotFound
 	}
-	b := c.indexes[name]
-	delete(c.indexes, name)
 	if b.refs > 1 {
 		b.refs--
 		c.exactAliases--
@@ -473,9 +514,9 @@ func (c *Table) indexSnapshotsLocked() []storeIndexSnapshot {
 		return nil
 	}
 	out := make([]storeIndexSnapshot, 0, len(c.indexes))
-	for name, b := range c.indexes {
+	for i, b := range c.indexes {
 		out = append(out, storeIndexSnapshot{
-			name:  name,
+			name:  c.indexNames[i],
 			state: b.info.State,
 			exact: b.exact, root: b.root, base: b.base, dirty: b.dirty,
 		})
@@ -497,8 +538,8 @@ func (c *Table) indexInfosLocked() []IndexInfo {
 		return nil
 	}
 	out := make([]IndexInfo, 0, len(c.indexes)+len(c.tinDefs))
-	for name, b := range c.indexes {
-		out = append(out, storeLogicalIndexInfo(name, b))
+	for i, b := range c.indexes {
+		out = append(out, storeLogicalIndexInfo(c.indexNames[i], b))
 	}
 	for _, tdef := range c.tinDefs {
 		out = append(out, tinIndexInfo(tdef))

@@ -111,18 +111,18 @@ func TestStoreExactIndexPhysicalAliasDeduplication(t *testing.T) {
 	if primary.Name != "primary" || alias.Name != "alias" {
 		t.Fatalf("logical names = (%q,%q)", primary.Name, alias.Name)
 	}
-	if collection.indexes["primary"] != collection.indexes["alias"] {
+	if collection.indexByNameLocked("primary") != collection.indexByNameLocked("alias") {
 		t.Fatal("identical ordered paths did not share one physical build")
 	}
-	if collection.exactAliases != 1 || collection.indexes["primary"].refs != 2 {
-		t.Fatalf("alias accounting = (%d,%d)", collection.exactAliases, collection.indexes["primary"].refs)
+	if collection.exactAliases != 1 || collection.indexByNameLocked("primary").refs != 2 {
+		t.Fatalf("alias accounting = (%d,%d)", collection.exactAliases, collection.indexByNameLocked("primary").refs)
 	}
 	if _, err := collection.CreateIndex(IndexDefinition{
 		Name: "reverse", Paths: []string{"/status", "/tenant"},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if collection.indexes["primary"] == collection.indexes["reverse"] {
+	if collection.indexByNameLocked("primary") == collection.indexByNameLocked("reverse") {
 		t.Fatal("order-sensitive compound indexes were incorrectly aliased")
 	}
 	if stats := collection.Stats(); stats.Indexes != 3 || stats.PhysicalIndexes != 2 {
@@ -133,7 +133,7 @@ func TestStoreExactIndexPhysicalAliasDeduplication(t *testing.T) {
 	if err != nil || info.Name != "alias" || info.CoveredChunks != 1 {
 		t.Fatalf("alias partial backfill = (%+v,%v)", info, err)
 	}
-	if got := storeLogicalIndexInfo("primary", collection.indexes["primary"]); got.CoveredChunks != 1 {
+	if got := storeLogicalIndexInfo("primary", collection.indexByNameLocked("primary")); got.CoveredChunks != 1 {
 		t.Fatalf("primary coverage after alias backfill = %+v", got)
 	}
 	if info, err = collection.BackfillIndex("primary", 0); err != nil || info.State != IndexReady {
@@ -159,8 +159,8 @@ func TestStoreExactIndexPhysicalAliasDeduplication(t *testing.T) {
 	if err := collection.DropIndex("primary"); err != nil {
 		t.Fatal(err)
 	}
-	if collection.exactAliases != 0 || collection.indexes["alias"].refs != 1 {
-		t.Fatalf("post-drop alias accounting = (%d,%d)", collection.exactAliases, collection.indexes["alias"].refs)
+	if collection.exactAliases != 0 || collection.indexByNameLocked("alias").refs != 1 {
+		t.Fatalf("post-drop alias accounting = (%d,%d)", collection.exactAliases, collection.indexByNameLocked("alias").refs)
 	}
 	if _, err := collection.IndexRawKeys("primary", []byte(`"acme"`), []byte(`"active"`)); err != ErrIndexNotFound {
 		t.Fatalf("dropped primary lookup error = %v", err)
@@ -212,10 +212,10 @@ func TestStoreBuilderTableIndexesThroughCreateIndex(t *testing.T) {
 			t.Fatalf("BackfillIndex(%s) = (%+v,%v)", def.Name, info, err)
 		}
 	}
-	if collection.indexes["a"] != collection.indexes["b"] {
+	if collection.indexByNameLocked("a") != collection.indexByNameLocked("b") {
 		t.Fatal("CreateIndex duplicated identical physical indexes")
 	}
-	if collection.indexes["a"] == collection.indexes["other"] {
+	if collection.indexByNameLocked("a") == collection.indexByNameLocked("other") {
 		t.Fatal("CreateIndex merged different physical indexes")
 	}
 	if got, err := collection.IndexRawKeys("b", []byte(`1`)); err != nil ||

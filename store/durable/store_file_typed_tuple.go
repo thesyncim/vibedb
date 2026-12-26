@@ -63,19 +63,26 @@ type typedColumnLayout struct {
 // TypedTupleSchema is the compiled, immutable, pointer-free (except the
 // optional column name table) layout descriptor for VRT1 tuples.
 type TypedTupleSchema struct {
-	cols          []typedColumnLayout
-	names         []string
-	jsonOrder     []int
-	jsonKeyTokens [][]byte
-	notNull       []byte // same layout as the tuple NULL bitmap
-	bitmapBytes   int
-	fixedStart    int
-	fixedBytes    int
-	varCount      int
-	varOffStart   int
-	varDataOff    int
-	stripe        *storeio.VRT1Schema
-	decodeOnly    bool // derived from a table schema; see typedTupleSchemaFromCatalog
+	cols        []typedColumnLayout
+	names       []string
+	jsonOrder   []int
+	jsonKeyData []byte
+	jsonKeyOffs []uint32
+	notNull     []byte // same layout as the tuple NULL bitmap
+	bitmapBytes int
+	fixedStart  int
+	fixedBytes  int
+	varCount    int
+	varOffStart int
+	varDataOff  int
+	stripe      *storeio.VRT1Schema
+	decodeOnly  bool // derived from a table schema; see typedTupleSchemaFromCatalog
+}
+
+func (s *TypedTupleSchema) appendJSONKeyToken(dst []byte, col int) []byte {
+	start := s.jsonKeyOffs[col]
+	end := s.jsonKeyOffs[col+1]
+	return append(dst, s.jsonKeyData[start:end]...)
 }
 
 // SetTypedTupleSchema attaches an immutable compiled VRT1 schema to c so
@@ -209,7 +216,7 @@ func AppendVRT1AsCanonicalJSON(dst []byte, schema *TypedTupleSchema, src []byte)
 		if pos > 0 {
 			dst = append(dst, ',')
 		}
-		dst = append(dst, schema.jsonKeyTokens[i]...)
+		dst = schema.appendJSONKeyToken(dst, i)
 		c := schema.cols[i]
 		isNull := (bitmap[i>>3] & (1 << (uint(i) & 7))) != 0
 		if isNull {
@@ -401,30 +408,34 @@ func CompileTypedTupleSchema(specs []TypedColumnSpec) (*TypedTupleSchema, error)
 	varDataOff := varOffStart + varCount*4
 	notNull := make([]byte, bitmapBytes)
 	jsonOrder := make([]int, len(specs))
-	jsonKeyTokens := make([][]byte, len(specs))
+	jsonKeyOffs := make([]uint32, len(specs)+1)
+	jsonKeyData := make([]byte, 0, len(specs)*16)
 	for i, spec := range specs {
 		jsonOrder[i] = i
 		if spec.NotNull {
 			notNull[i>>3] |= 1 << (uint(i) & 7)
 		}
-		jsonKeyTokens[i] = append(appendJSONQuotedBytes(nil, []byte(spec.Name)), ':')
+		jsonKeyOffs[i] = uint32(len(jsonKeyData))
+		jsonKeyData = append(appendJSONQuotedBytes(jsonKeyData, []byte(spec.Name)), ':')
 	}
+	jsonKeyOffs[len(specs)] = uint32(len(jsonKeyData))
 	slices.SortFunc(jsonOrder, func(a, b int) int {
 		return strings.Compare(names[a], names[b])
 	})
 	return &TypedTupleSchema{
-		cols:          cols,
-		names:         names,
-		jsonOrder:     jsonOrder,
-		jsonKeyTokens: jsonKeyTokens,
-		notNull:       notNull,
-		bitmapBytes:   bitmapBytes,
-		fixedStart:    fixedStart,
-		fixedBytes:    int(fixedBytes),
-		varCount:      varCount,
-		varOffStart:   varOffStart,
-		varDataOff:    varDataOff,
-		stripe:        stripeSchema,
+		cols:        cols,
+		names:       names,
+		jsonOrder:   jsonOrder,
+		jsonKeyData: jsonKeyData,
+		jsonKeyOffs: jsonKeyOffs,
+		notNull:     notNull,
+		bitmapBytes: bitmapBytes,
+		fixedStart:  fixedStart,
+		fixedBytes:  int(fixedBytes),
+		varCount:    varCount,
+		varOffStart: varOffStart,
+		varDataOff:  varDataOff,
+		stripe:      stripeSchema,
 	}, nil
 }
 
@@ -870,21 +881,21 @@ func (s *TypedTupleSchema) StripeSchema() *storeio.VRT1Schema {
 // bridging a batch of VRT1 tuples into a compressed VRS1 columnar stripe
 // allocates zero bytes warm.
 type TypedTupleStripeScratch struct {
-	inputs []storeio.VRT1ColumnInput
-	nulls  [][]byte
-	ints   [][]int64
-	floats [][]float64
-	bools  [][]bool
-	texts  [][][]byte
-	uuids  [][][16]byte
-	stripe storeio.VRT1StripeScratch
+	inputs     []storeio.VRT1ColumnInput
+	nullArena  []byte
+	nullStride int
+	ints       [][]int64
+	floats     [][]float64
+	bools      [][]bool
+	texts      [][][]byte
+	uuids      [][][16]byte
+	stripe     storeio.VRT1StripeScratch
 }
 
 func (sc *TypedTupleStripeScratch) ensure(schema *TypedTupleSchema, rows int) {
 	ncols := len(schema.cols)
 	if cap(sc.inputs) < ncols {
 		sc.inputs = make([]storeio.VRT1ColumnInput, ncols)
-		sc.nulls = make([][]byte, ncols)
 		sc.ints = make([][]int64, ncols)
 		sc.floats = make([][]float64, ncols)
 		sc.bools = make([][]bool, ncols)
@@ -892,7 +903,6 @@ func (sc *TypedTupleStripeScratch) ensure(schema *TypedTupleSchema, rows int) {
 		sc.uuids = make([][][16]byte, ncols)
 	} else {
 		sc.inputs = sc.inputs[:ncols]
-		sc.nulls = sc.nulls[:ncols]
 		sc.ints = sc.ints[:ncols]
 		sc.floats = sc.floats[:ncols]
 		sc.bools = sc.bools[:ncols]
@@ -900,13 +910,16 @@ func (sc *TypedTupleStripeScratch) ensure(schema *TypedTupleSchema, rows int) {
 		sc.uuids = sc.uuids[:ncols]
 	}
 	nb := (rows + 7) / 8
+	needNull := ncols * nb
+	if cap(sc.nullArena) < needNull {
+		sc.nullArena = make([]byte, needNull)
+	} else {
+		sc.nullArena = sc.nullArena[:needNull]
+		clear(sc.nullArena)
+	}
+	sc.nullStride = nb
 	for i, c := range schema.cols {
-		if cap(sc.nulls[i]) < nb {
-			sc.nulls[i] = make([]byte, nb)
-		} else {
-			sc.nulls[i] = sc.nulls[i][:nb]
-			clear(sc.nulls[i])
-		}
+		nulls := sc.nullArena[i*nb : (i+1)*nb : (i+1)*nb]
 		switch c.kind {
 		case TypedColInt64, TypedColTimestamp:
 			if cap(sc.ints[i]) < rows {
@@ -914,35 +927,35 @@ func (sc *TypedTupleStripeScratch) ensure(schema *TypedTupleSchema, rows int) {
 			} else {
 				sc.ints[i] = sc.ints[i][:rows]
 			}
-			sc.inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColumnKind(c.kind), Nulls: sc.nulls[i], Ints: sc.ints[i]}
+			sc.inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColumnKind(c.kind), Nulls: nulls, Ints: sc.ints[i]}
 		case TypedColFloat64:
 			if cap(sc.floats[i]) < rows {
 				sc.floats[i] = make([]float64, rows)
 			} else {
 				sc.floats[i] = sc.floats[i][:rows]
 			}
-			sc.inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColFloat64, Nulls: sc.nulls[i], Floats: sc.floats[i]}
+			sc.inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColFloat64, Nulls: nulls, Floats: sc.floats[i]}
 		case TypedColBool:
 			if cap(sc.bools[i]) < rows {
 				sc.bools[i] = make([]bool, rows)
 			} else {
 				sc.bools[i] = sc.bools[i][:rows]
 			}
-			sc.inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColBool, Nulls: sc.nulls[i], Bools: sc.bools[i]}
+			sc.inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColBool, Nulls: nulls, Bools: sc.bools[i]}
 		case TypedColText:
 			if cap(sc.texts[i]) < rows {
 				sc.texts[i] = make([][]byte, rows)
 			} else {
 				sc.texts[i] = sc.texts[i][:rows]
 			}
-			sc.inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColText, Nulls: sc.nulls[i], Texts: sc.texts[i]}
+			sc.inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColText, Nulls: nulls, Texts: sc.texts[i]}
 		case TypedColUUID:
 			if cap(sc.uuids[i]) < rows {
 				sc.uuids[i] = make([][16]byte, rows)
 			} else {
 				sc.uuids[i] = sc.uuids[i][:rows]
 			}
-			sc.inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColUUID, Nulls: sc.nulls[i], UUIDs: sc.uuids[i]}
+			sc.inputs[i] = storeio.VRT1ColumnInput{Kind: storeio.VRT1ColUUID, Nulls: nulls, UUIDs: sc.uuids[i]}
 		}
 	}
 }
@@ -978,7 +991,8 @@ func EncodeTypedTuplesToStripeInto(
 			c := schema.cols[i]
 			isNull := (bitmap[i>>3] & (1 << (uint(i) & 7))) != 0
 			if isNull {
-				scratch.nulls[i][r>>3] |= 1 << (uint(r) & 7)
+				scIdx := i*scratch.nullStride + (r >> 3)
+				scratch.nullArena[scIdx] |= 1 << (uint(r) & 7)
 			}
 			if c.kind == TypedColText {
 				end := binary.LittleEndian.Uint32(varOff[int(c.offset)*4:])

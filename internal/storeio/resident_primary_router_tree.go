@@ -61,7 +61,8 @@ func initOwnedResidentRouteLeaf(n *residentRouteNode, owned []residentRouteEntry
 
 func newResidentRouteBranch(children []*residentRouteNode) *residentRouteNode {
 	var n *residentRouteNode
-	if len(children) == 2 {
+	switch len(children) {
+	case 2:
 		// The first branch after a split owns all three arrays for its lifetime.
 		image := new(struct {
 			node   residentRouteNode
@@ -72,8 +73,32 @@ func newResidentRouteBranch(children []*residentRouteNode) *residentRouteNode {
 		n = &image.node
 		copy(image.kids[:], children)
 		n.children, n.counts, n.searchKeys = image.kids[:], image.counts[:], image.keys[:]
-	} else {
-		n = &residentRouteNode{children: append([]*residentRouteNode(nil), children...), counts: make([]int, len(children))}
+	case 3:
+		image := new(struct {
+			node   residentRouteNode
+			kids   [3]*residentRouteNode
+			counts [3]int
+			keys   [3]uint64
+		})
+		n = &image.node
+		copy(image.kids[:], children)
+		n.children, n.counts, n.searchKeys = image.kids[:], image.counts[:], image.keys[:]
+	case 4:
+		image := new(struct {
+			node   residentRouteNode
+			kids   [4]*residentRouteNode
+			counts [4]int
+			keys   [4]uint64
+		})
+		n = &image.node
+		copy(image.kids[:], children)
+		n.children, n.counts, n.searchKeys = image.kids[:], image.counts[:], image.keys[:]
+	default:
+		n = &residentRouteNode{
+			children:   append([]*residentRouteNode(nil), children...),
+			counts:     make([]int, len(children)),
+			searchKeys: make([]uint64, len(children)),
+		}
 	}
 	if len(children) > 0 {
 		n.first = children[0].first
@@ -528,11 +553,21 @@ func (r *ResidentPrimaryRouter) flatFence(rank int) []byte {
 }
 
 func (r *ResidentPrimaryRouter) treeEntries() []residentRouteEntry {
-	entries := make([]residentRouteEntry, r.Len())
-	for i := range entries {
-		entries[i], _ = r.tree.at(i)
+	entries := make([]residentRouteEntry, 0, r.Len())
+	return appendResidentTreeEntries(entries, r.tree)
+}
+
+func appendResidentTreeEntries(dst []residentRouteEntry, node *residentRouteNode) []residentRouteEntry {
+	if node == nil {
+		return dst
 	}
-	return entries
+	if len(node.children) == 0 {
+		return append(dst, node.leaves...)
+	}
+	for _, child := range node.children {
+		dst = appendResidentTreeEntries(dst, child)
+	}
+	return dst
 }
 
 func replaceResidentTreeRange(root *residentRouteNode, rank, remove int, repl []residentRouteEntry) *residentRouteNode {

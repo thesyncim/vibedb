@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storekey"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibejson"
@@ -147,13 +148,16 @@ type Table struct {
 	// single-document chunk rebuilds (bounded to singleAppendTapeMaxCap).
 	putScratch []vibejson.IndexEntry
 
-	indexes      map[string]*storeIndexBuild
+	indexes      []*storeIndexBuild
+	indexNames   []string
+	indexByName  bytemap.Table[uint32]
 	indexVisit   uint32
 	exactAliases uint32
-	// tinDefs records full-text index definitions by name; tinCache pins
-	// built tin indexes per snapshot State (see store_index_tin.go).
-	tinDefs              map[string]tinDefinition
-	tinCache             map[*State]map[string]tinCacheEntry
+	// tinDefs records full-text index definitions indexed by tinDefByName;
+	// tinCache pins built tin indexes per snapshot State (see store_index_tin.go).
+	tinDefs              []tinDefinition
+	tinDefByName         bytemap.Table[uint32]
+	tinCache             map[*State]*tinStateCache
 	tinFullBuilds        uint64
 	tinIncrementalBuilds uint64
 	// tinSegCache pins segmented tin builds per State, keyed by index
