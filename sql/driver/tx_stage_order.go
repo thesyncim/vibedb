@@ -54,6 +54,13 @@ type txSortRecord struct {
 // keyPrefix packs the first 16 bytes of key big-endian, zero padded, so
 // comparing prefixes orders keys except when they tie.
 func keyPrefix(key string) (uint64, uint64) {
+	if len(key) >= 16 {
+		p0 := uint64(key[0])<<56 | uint64(key[1])<<48 | uint64(key[2])<<40 | uint64(key[3])<<32 |
+			uint64(key[4])<<24 | uint64(key[5])<<16 | uint64(key[6])<<8 | uint64(key[7])
+		p1 := uint64(key[8])<<56 | uint64(key[9])<<48 | uint64(key[10])<<40 | uint64(key[11])<<32 |
+			uint64(key[12])<<24 | uint64(key[13])<<16 | uint64(key[14])<<8 | uint64(key[15])
+		return p0, p1
+	}
 	var b [16]byte
 	copy(b[:], key)
 	return binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:])
@@ -100,7 +107,6 @@ func (s *txStage) orderStageTable(st *txStageTable) error {
 	sc := &txSortScratch{set: set}
 	runLen := uint64(txStageSortRunRecords)
 	sc.recs = make([]txSortRecord, 0, min(set.count, runLen))
-	sc.buf = make([]byte, 0, txStageOrderChunk*txStageSortRecordBytes)
 	last := make([]uint64, len(set.data))
 	var runs []txSpillRegion
 	var runCounts []uint64
@@ -114,8 +120,8 @@ func (s *txStage) orderStageTable(st *txStageTable) error {
 		}
 		slices.SortFunc(sc.recs, func(a, b txSortRecord) int { return sc.compare(&a, &b) })
 		if first == 0 && end == set.count {
-			// One run: write the order directly.
-			w := orderWriter{s: s, st: st, last: last}
+			// One run: write the order directly without allocating the 4 MiB run buffer.
+			w := orderWriter{s: s, st: st, last: last, maxRows: set.count}
 			for i := range sc.recs {
 				if err := w.add(&sc.recs[i]); err != nil {
 					return err
@@ -126,6 +132,9 @@ func (s *txStage) orderStageTable(st *txStageTable) error {
 			}
 			set.dataLast = last
 			return nil
+		}
+		if sc.buf == nil {
+			sc.buf = make([]byte, 0, min(int(runLen), txStageOrderChunk)*txStageSortRecordBytes)
 		}
 		size := alignSpill(uint64(len(sc.recs)) * txStageSortRecordBytes)
 		off, mem, err := sp.region(size)
@@ -159,7 +168,7 @@ func (s *txStage) orderStageTable(st *txStageTable) error {
 		m.cursors = append(m.cursors, c)
 	}
 	heap.Init(m)
-	w := orderWriter{s: s, st: st, last: last}
+	w := orderWriter{s: s, st: st, last: last, maxRows: set.count}
 	for m.Len() != 0 {
 		c := &m.cursors[0]
 		rec := c.cur
@@ -193,16 +202,21 @@ func (s *txStage) orderStageTable(st *txStageTable) error {
 // orderWriter appends sorted ordinals to the order region and tracks, per
 // data region, one past the last sorted position whose row lives there.
 type orderWriter struct {
-	s    *txStage
-	st   *txStageTable
-	last []uint64
-	buf  []byte
-	pos  uint64
+	s       *txStage
+	st      *txStageTable
+	last    []uint64
+	buf     []byte
+	pos     uint64
+	maxRows uint64
 }
 
 func (w *orderWriter) add(r *txSortRecord) error {
 	if w.buf == nil {
-		w.buf = make([]byte, 0, txStageOrderChunk*8)
+		chunk := uint64(txStageOrderChunk)
+		if w.maxRows > 0 && w.maxRows < chunk {
+			chunk = w.maxRows
+		}
+		w.buf = make([]byte, 0, chunk*8)
 	}
 	w.buf = binary.LittleEndian.AppendUint64(w.buf, r.ord)
 	w.pos++

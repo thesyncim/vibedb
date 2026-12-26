@@ -11,10 +11,11 @@ import (
 
 // Only a hint for choosing scratch storage. A cache miss always goes through the parser.
 func mutationPrefix(text string) bool {
-	text = strings.TrimSpace(text)
-	if len(text) <= 6 {
+	i := skipASCIIWhitespace(text, 0)
+	if len(text)-i <= 6 {
 		return false
 	}
+	text = text[i:]
 	return matchPrefix6FoldASCII(text, "update") ||
 		matchPrefix6FoldASCII(text, "delete") ||
 		matchPrefix6FoldASCII(text, "insert")

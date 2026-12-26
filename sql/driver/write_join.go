@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -90,17 +91,16 @@ func (c *conn) matchingJoinKeysLocked(
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[string]struct{})
+	var seen bytemap.Set
 	var keys []string
 	for cursor.Next() {
 		key, err := joinedTargetKey(t, &cursor, width, limits.MaxKeyBytes)
 		if err != nil {
 			return nil, err
 		}
-		if _, dup := seen[key]; dup {
+		if !seen.AddString(key) {
 			continue
 		}
-		seen[key] = struct{}{}
 		keys = append(keys, key)
 	}
 	return keys, nil

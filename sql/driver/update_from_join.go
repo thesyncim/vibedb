@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/rowkey"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -32,7 +33,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 	if err != nil {
 		return nil, nil, err
 	}
-	seen := make(map[string]struct{})
+	var seen bytemap.Set
 	var seeds []seedDocument
 	var keys []string
 	var patchBuf [8]jsonObjectPatch
@@ -52,10 +53,9 @@ func (c *conn) materializeUpdateFromJoinLocked(
 		if err != nil {
 			return nil, nil, err
 		}
-		if _, dup := seen[key]; dup {
+		if !seen.AddString(key) {
 			continue
 		}
-		seen[key] = struct{}{}
 		oldDoc := cursor.Cell(0).Payload()
 		if statement.JoinKey() != 0 {
 			var found bool
