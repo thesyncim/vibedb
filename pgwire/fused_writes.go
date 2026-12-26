@@ -216,6 +216,10 @@ func (s *session) replyWrites(run *writeRun, hold bool) error {
 	status := s.transactionStatus()
 	start := len(w.out)
 	for i := range run.n {
+		if w.err != nil {
+			clear(f.dmlErrs[i:run.n])
+			return w.err
+		}
 		w.out = append(w.out, fusedBindCompleteBytes[:]...)
 		if run.describe {
 			w.out = append(w.out, fusedNoData[:]...)
@@ -226,10 +230,15 @@ func (s *session) replyWrites(run *writeRun, hold bool) error {
 			pg := s.backendError(err, run.stmt.sql)
 			w.errorResponse(pg)
 			if pg.severity == "FATAL" {
+				clear(f.dmlErrs[i+1 : run.n])
 				_ = s.flush()
 				return pg
 			}
 			s.writeReadyForQuery()
+			if w.err != nil {
+				clear(f.dmlErrs[i+1 : run.n])
+				return w.err
+			}
 			start = len(w.out)
 			continue
 		}
