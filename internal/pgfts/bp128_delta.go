@@ -1,25 +1,250 @@
 package pgfts
 
 import (
+	"bytes"
+	"encoding/binary"
 	"math"
 	"math/bits"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // DefaultBP128DeltaMaxDocs bounds buffered delta documents before callers merge
 // BP128DeltaOverlay back into the immutable BP128Index.
 const DefaultBP128DeltaMaxDocs = 1024
 
-type bp128DeltaPosting struct {
-	docID uint32
-	tf    uint32
+const (
+	bp128DictGroupWidth = 8
+	bp128DictInitGroups = 4 // 32 slots
+	bp128CtrlEmpty      = 0x80
+	bp128LoBits         = uint64(0x0101010101010101)
+	bp128HiBits         = uint64(0x8080808080808080)
+	bp128Mask7F         = uint64(0x7F7F7F7F7F7F7F7F)
+
+	bp128HashSeed0 uint64 = 0xa0761d6478bd642f
+	bp128HashSeed1 uint64 = 0xe7037ed1a0b428db
+	bp128HashSeed2 uint64 = 0x8ebc6af09c88c6e3
+)
+
+func bp128Wymix(a, b uint64) uint64 {
+	hi, lo := bits.Mul64(a, b)
+	return hi ^ lo
+}
+
+func bp128HashBytes(b []byte) uint64 {
+	n := len(b)
+	seed := bp128HashSeed0 ^ bp128Wymix(bp128HashSeed1, uint64(n))
+	var a, c uint64
+	switch {
+	case n == 0:
+		return bp128Wymix(seed, bp128HashSeed2)
+	case n <= 3:
+		a = (uint64(b[0]) << 16) | (uint64(b[n>>1]) << 8) | uint64(b[n-1])
+	case n <= 8:
+		a = uint64(binary.LittleEndian.Uint32(b))
+		c = uint64(binary.LittleEndian.Uint32(b[n-4:]))
+	case n <= 16:
+		a = binary.LittleEndian.Uint64(b)
+		c = binary.LittleEndian.Uint64(b[n-8:])
+	default:
+		s := seed
+		for i := 0; i+16 < n; i += 16 {
+			s = bp128Wymix(
+				binary.LittleEndian.Uint64(b[i:])^bp128HashSeed2,
+				binary.LittleEndian.Uint64(b[i+8:])^s,
+			)
+		}
+		seed = s
+		a = binary.LittleEndian.Uint64(b[n-16:])
+		c = binary.LittleEndian.Uint64(b[n-8:])
+	}
+	return bp128Wymix(bp128HashSeed1^uint64(n), bp128Wymix(a^bp128HashSeed2, c^seed))
+}
+
+func bp128MatchH2(g uint64, tag uint8) uint64 {
+	x := g ^ (uint64(tag) * bp128LoBits)
+	return ^(((x & bp128Mask7F) + bp128Mask7F) | x | bp128Mask7F)
+}
+
+func bp128FillEmpty(ctrl []byte) {
+	for i := range ctrl {
+		ctrl[i] = bp128CtrlEmpty
+	}
+}
+
+// bp128TermDict is an append-only, pointer-free []byte -> termID interner.
+// Term bytes are stored once in bytemap.OrderedSlab and indexed by an 8-way
+// carry-free SWAR table (5 bytes per slot, zero Go pointers).
+type bp128TermDict struct {
+	names      bytemap.OrderedSlab
+	ctrl       []byte
+	slots      []int32
+	groupMask  uint64
+	growthLeft int
+}
+
+func (d *bp128TermDict) Len() int { return d.names.Len() }
+
+func (d *bp128TermDict) Get(tid int) []byte { return d.names.Get(tid) }
+
+func (d *bp128TermDict) init(numGroups int) {
+	capacity := numGroups * bp128DictGroupWidth
+	d.ctrl = make([]byte, capacity)
+	bp128FillEmpty(d.ctrl)
+	d.slots = make([]int32, capacity)
+	d.groupMask = uint64(numGroups - 1)
+	d.growthLeft = (capacity * 7) / 8
+}
+
+func (d *bp128TermDict) Reset() {
+	d.names.Reset()
+	if len(d.ctrl) > 0 {
+		bp128FillEmpty(d.ctrl)
+		d.growthLeft = (len(d.ctrl) * 7) / 8
+	}
+}
+
+func (d *bp128TermDict) grow() {
+	newGroups := (len(d.ctrl) / bp128DictGroupWidth) * 2
+	if newGroups < bp128DictInitGroups {
+		newGroups = bp128DictInitGroups
+	}
+	newCap := newGroups * bp128DictGroupWidth
+	newCtrl := make([]byte, newCap)
+	bp128FillEmpty(newCtrl)
+	newSlots := make([]int32, newCap)
+	newMask := uint64(newGroups - 1)
+	n := d.names.Len()
+	for tid := range n {
+		h := bp128HashBytes(d.names.Get(tid))
+		tag := uint8(h >> 57)
+		gIdx := h & newMask
+		step := uint64(0)
+		for {
+			base := int(gIdx) * bp128DictGroupWidth
+			g := binary.LittleEndian.Uint64(newCtrl[base:])
+			if emp := g & bp128HiBits; emp != 0 {
+				slot := base + (bits.TrailingZeros64(emp) >> 3)
+				newCtrl[slot] = tag
+				newSlots[slot] = int32(tid)
+				break
+			}
+			step++
+			gIdx = (gIdx + step) & newMask
+		}
+	}
+	d.ctrl = newCtrl
+	d.slots = newSlots
+	d.groupMask = newMask
+	d.growthLeft = (newCap*7)/8 - n
+}
+
+func (d *bp128TermDict) Lookup(key []byte) int {
+	if d == nil || d.names.Len() == 0 {
+		return -1
+	}
+	h := bp128HashBytes(key)
+	tag := uint8(h >> 57)
+	gIdx := h & d.groupMask
+	step := uint64(0)
+	for {
+		base := int(gIdx) * bp128DictGroupWidth
+		g := binary.LittleEndian.Uint64(d.ctrl[base:])
+		for m := bp128MatchH2(g, tag); m != 0; m &= m - 1 {
+			slot := base + (bits.TrailingZeros64(m) >> 3)
+			tid := int(d.slots[slot])
+			if bytes.Equal(d.names.Get(tid), key) {
+				return tid
+			}
+		}
+		if g&bp128HiBits != 0 {
+			return -1
+		}
+		step++
+		gIdx = (gIdx + step) & d.groupMask
+	}
+}
+
+func (d *bp128TermDict) Intern(key []byte) (int, bool) {
+	if len(d.ctrl) == 0 {
+		d.init(bp128DictInitGroups)
+	}
+	h := bp128HashBytes(key)
+	tag := uint8(h >> 57)
+	gIdx := h & d.groupMask
+	step := uint64(0)
+	insertSlot := -1
+	for {
+		base := int(gIdx) * bp128DictGroupWidth
+		g := binary.LittleEndian.Uint64(d.ctrl[base:])
+		for m := bp128MatchH2(g, tag); m != 0; m &= m - 1 {
+			slot := base + (bits.TrailingZeros64(m) >> 3)
+			tid := int(d.slots[slot])
+			if bytes.Equal(d.names.Get(tid), key) {
+				return tid, false
+			}
+		}
+		if emp := g & bp128HiBits; emp != 0 {
+			insertSlot = base + (bits.TrailingZeros64(emp) >> 3)
+			break
+		}
+		step++
+		gIdx = (gIdx + step) & d.groupMask
+	}
+	tid := d.names.Len()
+	d.names.Append(key)
+	if d.growthLeft == 0 {
+		d.grow()
+		return tid, true
+	}
+	d.ctrl[insertSlot] = tag
+	d.slots[insertSlot] = int32(tid)
+	d.growthLeft--
+	return tid, true
+}
+
+const (
+	bp128PostTFBits  = 12
+	bp128PostTFMask  = (1 << bp128PostTFBits) - 1 // 0xFFF (1..4095 inline; 0 = overflow)
+	bp128PostMaxSlot = (1 << (32 - bp128PostTFBits)) - 1
+)
+
+// bp128DeltaPostingNode is an 8-byte pointer-free linked posting node.
+// Normal postings (slot < 1M, 1 <= tf <= 4095) pack inline into slotTF with
+// low 12 bits non-zero. Overflow postings set low 12 bits to 0 and store the
+// exact (docID, tf) at index slotTF >> 12 in the owner's postOverflow slice.
+type bp128DeltaPostingNode struct {
+	slotTF uint32
+	next   int32
+}
+
+func encodeBP128PostingNode(baseDocs, docID, tf uint32, overflow []bp128Posting) (bp128DeltaPostingNode, []bp128Posting) {
+	slot := docID - baseDocs
+	if docID >= baseDocs && slot <= bp128PostMaxSlot && tf >= 1 && tf <= bp128PostTFMask {
+		return bp128DeltaPostingNode{slotTF: (slot << bp128PostTFBits) | tf, next: -1}, overflow
+	}
+	ovIdx := uint32(len(overflow))
+	overflow = append(overflow, bp128Posting{docID: docID, tf: tf})
+	return bp128DeltaPostingNode{slotTF: ovIdx << bp128PostTFBits, next: -1}, overflow
+}
+
+func decodeBP128PostingNode(p bp128DeltaPostingNode, baseDocs uint32, overflow []bp128Posting) (docID, tf uint32) {
+	st := p.slotTF
+	if tf = st & bp128PostTFMask; tf != 0 {
+		return baseDocs + (st >> bp128PostTFBits), tf
+	}
+	ov := overflow[st>>bp128PostTFBits]
+	return ov.docID, ov.tf
 }
 
 type bp128DeltaCursor struct {
 	termID    int
 	idf       float64
-	postings  []bp128DeltaPosting
-	pos       int
+	baseDocs  uint32
+	postPool  []bp128DeltaPostingNode
+	overflow  []bp128Posting
+	curNode   int32
 	curDoc    uint32
 	curTF     uint32
 	positive  bool
@@ -45,11 +270,14 @@ type BP128DeltaOverlay struct {
 	deadDeltaCount int
 	deltaDocLens   []uint32
 	deltaTotalLen  uint64
-	termNames      []string
-	termIDByName   map[string]int
-	termPostings   [][]bp128DeltaPosting
+	termDict       bp128TermDict
+	termPostHead   []int32
+	termPostTail   []int32
+	postPool       []bp128DeltaPostingNode
+	postOverflow   []bp128Posting
 	termLiveDF     []uint32
-	docTerms       [][]int // per delta slot term IDs for exact DF decrement on Kill
+	docTermOffs    []uint32 // end offset per delta slot in docTermIDs
+	docTermIDs     []uint32 // flat per-doc term IDs for exact DF decrement on Kill
 }
 
 // NewBP128DeltaOverlay creates an empty delta overlay stacked on baseDocs.
@@ -83,18 +311,14 @@ func (d *BP128DeltaOverlay) Reset(baseDocs int) {
 	d.deadDeltaCount = 0
 	d.deltaDocLens = d.deltaDocLens[:0]
 	d.deltaTotalLen = 0
-	clear(d.termNames)
-	d.termNames = d.termNames[:0]
-	clear(d.termIDByName)
-	for i := range d.termPostings {
-		d.termPostings[i] = d.termPostings[i][:0]
-	}
-	d.termPostings = d.termPostings[:0]
+	d.termDict.Reset()
+	d.termPostHead = d.termPostHead[:0]
+	d.termPostTail = d.termPostTail[:0]
+	d.postPool = d.postPool[:0]
+	d.postOverflow = d.postOverflow[:0]
 	d.termLiveDF = d.termLiveDF[:0]
-	for i := range d.docTerms {
-		d.docTerms[i] = d.docTerms[i][:0]
-	}
-	d.docTerms = d.docTerms[:0]
+	d.docTermOffs = d.docTermOffs[:0]
+	d.docTermIDs = d.docTermIDs[:0]
 }
 
 // BaseDocs returns the number of documents in the anchored base BP128Index.
@@ -243,7 +467,12 @@ func (d *BP128DeltaOverlay) Kill(docID uint32, baseDocLen uint32) bool {
 	}
 	d.deadDeltaCount++
 	d.deltaTotalLen -= uint64(d.deltaDocLens[slot])
-	for _, tid := range d.docTerms[slot] {
+	var start uint32
+	if slot > 0 {
+		start = d.docTermOffs[slot-1]
+	}
+	end := d.docTermOffs[slot]
+	for _, tid := range d.docTermIDs[start:end] {
 		if d.termLiveDF[tid] > 0 {
 			d.termLiveDF[tid]--
 		}
@@ -252,22 +481,12 @@ func (d *BP128DeltaOverlay) Kill(docID uint32, baseDocLen uint32) bool {
 }
 
 func (d *BP128DeltaOverlay) internTerm(lex []byte) int {
-	if d.termIDByName == nil {
-		d.termIDByName = make(map[string]int, 32)
-	}
-	if tid, ok := d.termIDByName[string(lex)]; ok {
+	tid, added := d.termDict.Intern(lex)
+	if !added {
 		return tid
 	}
-	s := string(lex)
-	tid := len(d.termNames)
-	d.termNames = append(d.termNames, s)
-	d.termIDByName[s] = tid
-	if tid < cap(d.termPostings) {
-		d.termPostings = d.termPostings[:tid+1]
-		d.termPostings[tid] = d.termPostings[tid][:0]
-	} else {
-		d.termPostings = append(d.termPostings, nil)
-	}
+	d.termPostHead = append(d.termPostHead, -1)
+	d.termPostTail = append(d.termPostTail, -1)
 	d.termLiveDF = append(d.termLiveDF, 0)
 	return tid
 }
@@ -276,15 +495,7 @@ func (d *BP128DeltaOverlay) internTerm(lex []byte) int {
 func (d *BP128DeltaOverlay) AddTSVector(v *TSVector) uint32 {
 	docID := d.nextDocID
 	d.nextDocID++
-	slot := int(docID - d.baseDocs)
 	var docLen uint32
-	var termList []int
-	if slot < cap(d.docTerms) {
-		d.docTerms = d.docTerms[:slot+1]
-		termList = d.docTerms[slot][:0]
-	} else {
-		d.docTerms = append(d.docTerms, nil)
-	}
 	if v != nil {
 		for i := range v.Entries {
 			e := v.Entries[i]
@@ -295,60 +506,73 @@ func (d *BP128DeltaOverlay) AddTSVector(v *TSVector) uint32 {
 			docLen += tf
 			lex := v.Arena[e.ArenaOff : e.ArenaOff+e.ArenaLen]
 			tid := d.internTerm(lex)
-			d.termPostings[tid] = append(d.termPostings[tid], bp128DeltaPosting{docID: docID, tf: tf})
+			nodeIdx := int32(len(d.postPool))
+			var node bp128DeltaPostingNode
+			node, d.postOverflow = encodeBP128PostingNode(d.baseDocs, docID, tf, d.postOverflow)
+			d.postPool = append(d.postPool, node)
+			if tail := d.termPostTail[tid]; tail >= 0 {
+				d.postPool[tail].next = nodeIdx
+			} else {
+				d.termPostHead[tid] = nodeIdx
+			}
+			d.termPostTail[tid] = nodeIdx
 			d.termLiveDF[tid]++
-			termList = append(termList, tid)
+			d.docTermIDs = append(d.docTermIDs, uint32(tid))
 		}
 	}
-	d.docTerms[slot] = termList
+	d.docTermOffs = append(d.docTermOffs, uint32(len(d.docTermIDs)))
 	d.deltaDocLens = append(d.deltaDocLens, docLen)
 	d.deltaTotalLen += uint64(docLen)
 	return docID
 }
 
 func (d *BP128DeltaOverlay) lookupTerm(lex []byte) int {
-	if d == nil || len(d.termIDByName) == 0 {
+	if d == nil {
 		return -1
 	}
-	if tid, ok := d.termIDByName[string(lex)]; ok {
-		return tid
-	}
-	return -1
+	return d.termDict.Lookup(lex)
 }
 
 func (d *BP128DeltaOverlay) advanceCursor(c *bp128DeltaCursor, target uint32) {
 	if c.exhausted || c.curDoc >= target {
 		return
 	}
-	p := c.pos + 1
-	pl := c.postings
-	for p < len(pl) && pl[p].docID < target {
-		p++
+	pool := c.postPool
+	idx := pool[c.curNode].next
+	var docID, tf uint32
+	for idx >= 0 {
+		docID, tf = decodeBP128PostingNode(pool[idx], c.baseDocs, c.overflow)
+		if docID >= target {
+			break
+		}
+		idx = pool[idx].next
 	}
-	if p >= len(pl) {
+	if idx < 0 {
+		c.curNode = -1
 		c.exhausted = true
-		c.pos = len(pl)
 		return
 	}
-	c.pos = p
-	c.curDoc = pl[p].docID
-	c.curTF = pl[p].tf
+	c.curNode = idx
+	c.curDoc = docID
+	c.curTF = tf
 }
 
 func (d *BP128DeltaOverlay) loadCursor(c *bp128DeltaCursor, tid int, positive bool, idf float64) {
-	pl := d.termPostings[tid]
+	head := d.termPostHead[tid]
 	c.termID = tid
 	c.idf = idf
-	c.postings = pl
-	c.pos = 0
+	c.baseDocs = d.baseDocs
+	c.postPool = d.postPool
+	c.overflow = d.postOverflow
 	c.positive = positive
-	if len(pl) == 0 {
+	if head < 0 {
+		c.curNode = -1
 		c.exhausted = true
 		return
 	}
+	c.curNode = head
 	c.exhausted = false
-	c.curDoc = pl[0].docID
-	c.curTF = pl[0].tf
+	c.curDoc, c.curTF = decodeBP128PostingNode(d.postPool[head], d.baseDocs, d.postOverflow)
 }
 
 func evalBP128DeltaNode(q *TSQuery, nodeIdx int32, nodeTerm []int, cursors []bp128DeltaCursor, docID uint32) bool {
@@ -1034,7 +1258,7 @@ func mergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128B
 
 	// Sort only the terms touched by delta.
 	deltaOrder := sc.deltaOrder[:0]
-	nDelta := len(delta.termNames)
+	nDelta := delta.termDict.Len()
 	if cap(deltaOrder) < nDelta {
 		deltaOrder = make([]int, nDelta)
 	} else {
@@ -1044,13 +1268,7 @@ func mergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128B
 		deltaOrder[i] = i
 	}
 	slices.SortFunc(deltaOrder, func(a, b int) int {
-		if delta.termNames[a] < delta.termNames[b] {
-			return -1
-		}
-		if delta.termNames[a] > delta.termNames[b] {
-			return 1
-		}
-		return 0
+		return bytes.Compare(delta.termDict.Get(a), delta.termDict.Get(b))
 	})
 	sc.deltaOrder = deltaOrder
 
@@ -1286,47 +1504,52 @@ func mergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128B
 		return prevDoc, dstMax
 	}
 
-	packDeltaPostings := func(plist []bp128DeltaPosting, hasPrev bool, prevDoc uint32, computeBM25 bool, idf float64, dstMax []float64) (uint32, []float64) {
-		for off := 0; off < len(plist); off += bp128BlockDocs {
-			end := min(off+bp128BlockDocs, len(plist))
-			cnt := end - off
+	packDeltaPostings := func(head int32, hasPrev bool, prevDoc uint32, computeBM25 bool, idf float64, dstMax []float64) (uint32, []float64) {
+		pool := delta.postPool
+		overflow := delta.postOverflow
+		dBase := delta.baseDocs
+		for idx := head; idx >= 0; {
+			cnt := 0
 			var maxDD, maxTFD, maxTF uint32
 			minDL := uint32(math.MaxUint32)
 			var bmax float64
-			for i := range cnt {
-				p := plist[off+i]
+			for idx >= 0 && cnt < bp128BlockDocs {
+				p := pool[idx]
+				idx = p.next
+				pDocID, pTF := decodeBP128PostingNode(p, dBase, overflow)
 				var dd uint32
 				if hasPrev {
-					dd = p.docID - prevDoc - 1
+					dd = pDocID - prevDoc - 1
 				} else {
-					dd = p.docID
+					dd = pDocID
 					hasPrev = true
 				}
-				prevDoc = p.docID
-				dDeltas[i] = dd
+				prevDoc = pDocID
+				dDeltas[cnt] = dd
 				if dd > maxDD {
 					maxDD = dd
 				}
 				tfd := uint32(0)
-				if p.tf > 1 {
-					tfd = p.tf - 1
+				if pTF > 1 {
+					tfd = pTF - 1
 				}
-				tfDeltas[i] = tfd
+				tfDeltas[cnt] = tfd
 				if tfd > maxTFD {
 					maxTFD = tfd
 				}
-				if p.tf > maxTF {
-					maxTF = p.tf
+				if pTF > maxTF {
+					maxTF = pTF
 				}
-				dl := docLens[p.docID]
+				dl := docLens[pDocID]
 				if dl < minDL {
 					minDL = dl
 				}
 				if computeBM25 {
-					if scv := bm25Score(idf, p.tf, dl, avgDocLen); scv > bmax {
+					if scv := bm25Score(idf, pTF, dl, avgDocLen); scv > bmax {
 						bmax = scv
 					}
 				}
+				cnt++
 			}
 			if minDL > math.MaxUint16 {
 				minDL = math.MaxUint16
@@ -1392,9 +1615,13 @@ func mergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128B
 	}
 
 	appendDeltaTerm := func(tid int, dst []bp128Posting) []bp128Posting {
-		for _, p := range delta.termPostings[tid] {
-			if delta.deadDeltaCount == 0 || !delta.IsDeltaDead(p.docID) {
-				dst = append(dst, bp128Posting{docID: p.docID, tf: p.tf})
+		pool := delta.postPool
+		overflow := delta.postOverflow
+		dBase := delta.baseDocs
+		for idx := delta.termPostHead[tid]; idx >= 0; idx = pool[idx].next {
+			pDocID, pTF := decodeBP128PostingNode(pool[idx], dBase, overflow)
+			if delta.deadDeltaCount == 0 || !delta.IsDeltaDead(pDocID) {
+				dst = append(dst, bp128Posting{docID: pDocID, tf: pTF})
 			}
 		}
 		return dst
@@ -1603,7 +1830,7 @@ func mergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128B
 			return
 		}
 		termOffs = append(termOffs, uint32(len(termData)))
-		termData = append(termData, delta.termNames[dtid]...)
+		termData = append(termData, delta.termDict.Get(dtid)...)
 		termStartBlk := len(blockMeta)
 		termBlockOffs = append(termBlockOffs, uint32(termStartBlk))
 		termDF = append(termDF, liveDF)
@@ -1613,7 +1840,7 @@ func mergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128B
 			touchedMax = touchedMax[:0]
 		}
 		if delta.deadDeltaCount == 0 {
-			_, touchedMax = packDeltaPostings(delta.termPostings[dtid], false, 0, canIncrBMW, newIDF, touchedMax)
+			_, touchedMax = packDeltaPostings(delta.termPostHead[dtid], false, 0, canIncrBMW, newIDF, touchedMax)
 		} else {
 			merged = appendDeltaTerm(dtid, merged[:0])
 			_, touchedMax = packPostings(merged, false, 0, canIncrBMW, newIDF, touchedMax)
@@ -1668,7 +1895,7 @@ func mergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128B
 			return
 		}
 		termOffs = append(termOffs, uint32(len(termData)))
-		termData = append(termData, delta.termNames[dtid]...)
+		termData = append(termData, delta.termDict.Get(dtid)...)
 		termStartBlk := len(blockMeta)
 		termBlockOffs = append(termBlockOffs, uint32(termStartBlk))
 		termDF = append(termDF, newDF)
@@ -1699,7 +1926,7 @@ func mergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128B
 			}
 		}
 		if useDirectDelta {
-			_, touchedMax = packDeltaPostings(delta.termPostings[dtid], hasPrev, prevDoc, canIncrBMW, newIDF, touchedMax)
+			_, touchedMax = packDeltaPostings(delta.termPostHead[dtid], hasPrev, prevDoc, canIncrBMW, newIDF, touchedMax)
 		} else {
 			_, touchedMax = packPostings(merged, hasPrev, prevDoc, canIncrBMW, newIDF, touchedMax)
 		}
@@ -1720,15 +1947,15 @@ func mergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128B
 			continue
 		}
 		dtid := deltaOrder[di]
-		dt := delta.termNames[dtid]
+		dt := delta.termDict.Get(dtid)
 		if !hasDeadBase {
 			// Gallop + binary search to skip contiguous untouched base terms in O(log skip).
 			runStart := bi
-			if bi < baseTerms && compareBytesToString(base.termBytes(bi), dt) < 0 {
+			if bi < baseTerms && bytes.Compare(base.termBytes(bi), dt) < 0 {
 				lo := bi
 				step := 1
 				hi := bi + step
-				for hi < baseTerms && compareBytesToString(base.termBytes(hi), dt) < 0 {
+				for hi < baseTerms && bytes.Compare(base.termBytes(hi), dt) < 0 {
 					lo = hi
 					step <<= 1
 					hi = lo + step
@@ -1739,7 +1966,7 @@ func mergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128B
 				l, r := lo+1, hi
 				for l < r {
 					mid := int(uint(l+r) >> 1)
-					if compareBytesToString(base.termBytes(mid), dt) < 0 {
+					if bytes.Compare(base.termBytes(mid), dt) < 0 {
 						l = mid + 1
 					} else {
 						r = mid
@@ -1754,7 +1981,7 @@ func mergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128B
 				continue
 			}
 		}
-		cmp := compareBytesToString(base.termBytes(bi), dt)
+		cmp := bytes.Compare(base.termBytes(bi), dt)
 		switch {
 		case cmp < 0:
 			copyUntouchedBaseRun(bi, bi+1)

@@ -79,10 +79,15 @@ type BP128Index struct {
 // BP128Builder collects documents via AddTSVector or AddDocBytes and seals them
 // into an immutable, 100% noscan BP128Index.
 type BP128Builder struct {
-	cfg     Config
-	docLens []uint32
-	terms   map[string][]bp128Posting
-	scratch TSVector
+	cfg          Config
+	docLens      []uint32
+	termDict     bp128TermDict
+	postHead     []int32
+	postTail     []int32
+	termDF       []uint32
+	postPool     []bp128DeltaPostingNode
+	postOverflow []bp128Posting
+	scratch      TSVector
 }
 
 type bp128Posting struct {
@@ -168,8 +173,7 @@ type bp128Cursor struct {
 // NewBP128Builder creates a builder for a BP128 inverted index under cfg.
 func NewBP128Builder(cfg Config) *BP128Builder {
 	return &BP128Builder{
-		cfg:   cfg,
-		terms: make(map[string][]bp128Posting),
+		cfg: cfg,
 	}
 }
 
@@ -192,8 +196,24 @@ func (b *BP128Builder) AddTSVector(v *TSVector) uint32 {
 				tf = 1 // stripped tsvector counts each distinct lexeme once
 			}
 			docLen += tf
-			term := string(v.Arena[e.ArenaOff : e.ArenaOff+e.ArenaLen])
-			b.terms[term] = append(b.terms[term], bp128Posting{docID: docID, tf: tf})
+			lex := v.Arena[e.ArenaOff : e.ArenaOff+e.ArenaLen]
+			tid, added := b.termDict.Intern(lex)
+			if added {
+				b.postHead = append(b.postHead, -1)
+				b.postTail = append(b.postTail, -1)
+				b.termDF = append(b.termDF, 0)
+			}
+			nodeIdx := int32(len(b.postPool))
+			var node bp128DeltaPostingNode
+			node, b.postOverflow = encodeBP128PostingNode(0, docID, tf, b.postOverflow)
+			b.postPool = append(b.postPool, node)
+			if tail := b.postTail[tid]; tail >= 0 {
+				b.postPool[tail].next = nodeIdx
+			} else {
+				b.postHead[tid] = nodeIdx
+			}
+			b.postTail[tid] = nodeIdx
+			b.termDF[tid]++
 		}
 	}
 	b.docLens = append(b.docLens, docLen)
@@ -211,64 +231,70 @@ func (b *BP128Builder) Build() *BP128Index {
 	if numDocs > 0 {
 		avgLen = float64(totalLen) / float64(numDocs)
 	}
-	termList := make([]string, 0, len(b.terms))
-	for term := range b.terms {
-		termList = append(termList, term)
+	nTerms := b.termDict.Len()
+	termOrder := make([]int, nTerms)
+	for i := range termOrder {
+		termOrder[i] = i
 	}
-	slices.Sort(termList)
+	slices.SortFunc(termOrder, func(a, c int) int {
+		return bytes.Compare(b.termDict.Get(a), b.termDict.Get(c))
+	})
 
-	termOffs := make([]uint32, len(termList)+1)
-	termBlockOffs := make([]uint32, len(termList)+1)
-	termDF := make([]uint32, len(termList))
+	termOffs := make([]uint32, nTerms+1)
+	termBlockOffs := make([]uint32, nTerms+1)
+	termDF := make([]uint32, nTerms)
 	var termData []byte
 	var blockMeta []bp128Block
 	var postings []byte
 
 	var dDeltas [bp128BlockDocs]uint32
 	var tfDeltas [bp128BlockDocs]uint32
+	pool := b.postPool
+	overflow := b.postOverflow
 
-	for ti, term := range termList {
+	for ti, tid := range termOrder {
 		termOffs[ti] = uint32(len(termData))
-		termData = append(termData, term...)
+		termData = append(termData, b.termDict.Get(tid)...)
 		termBlockOffs[ti] = uint32(len(blockMeta))
-		plist := b.terms[term]
-		termDF[ti] = uint32(len(plist))
+		termDF[ti] = b.termDF[tid]
 
 		var prevDoc uint32
 		hasPrev := false
-		for off := 0; off < len(plist); off += bp128BlockDocs {
-			end := min(off+bp128BlockDocs, len(plist))
-			cnt := end - off
+		for idx := b.postHead[tid]; idx >= 0; {
+			cnt := 0
 			var maxDD, maxTFD, maxTF uint32
 			minDL := uint32(math.MaxUint32)
-			for i := range cnt {
-				p := plist[off+i]
+			for idx >= 0 && cnt < bp128BlockDocs {
+				p := pool[idx]
+				idx = p.next
+				pDocID, pTF := decodeBP128PostingNode(p, 0, overflow)
 				var dd uint32
 				if hasPrev {
-					dd = p.docID - prevDoc - 1
+					dd = pDocID - prevDoc - 1
 				} else {
-					dd = p.docID
+					dd = pDocID
 					hasPrev = true
 				}
-				prevDoc = p.docID
-				dDeltas[i] = dd
+				prevDoc = pDocID
+				dDeltas[cnt] = dd
 				if dd > maxDD {
 					maxDD = dd
 				}
 				tfd := uint32(0)
-				if p.tf > 1 {
-					tfd = p.tf - 1
+				if pTF > 1 {
+					tfd = pTF - 1
 				}
-				tfDeltas[i] = tfd
+				tfDeltas[cnt] = tfd
 				if tfd > maxTFD {
 					maxTFD = tfd
 				}
-				if p.tf > maxTF {
-					maxTF = p.tf
+				if pTF > maxTF {
+					maxTF = pTF
 				}
-				if dl := b.docLens[p.docID]; dl < minDL {
+				if dl := b.docLens[pDocID]; dl < minDL {
 					minDL = dl
 				}
+				cnt++
 			}
 			if minDL > math.MaxUint16 {
 				minDL = math.MaxUint16
@@ -292,8 +318,8 @@ func (b *BP128Builder) Build() *BP128Index {
 			})
 		}
 	}
-	termOffs[len(termList)] = uint32(len(termData))
-	termBlockOffs[len(termList)] = uint32(len(blockMeta))
+	termOffs[nTerms] = uint32(len(termData))
+	termBlockOffs[nTerms] = uint32(len(blockMeta))
 
 	return &BP128Index{
 		cfg:           b.cfg,

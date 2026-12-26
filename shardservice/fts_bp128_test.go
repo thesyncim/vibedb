@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/tin"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func TestFTSBP128LiveDispatchParity(t *testing.T) {
@@ -199,7 +200,7 @@ func TestFTSBP128WarmZeroAllocs(t *testing.T) {
 			rowDocIDs[i] = ftsNoDocID
 			continue
 		}
-		rowDocIDs[i] = entry.textToDoc[s]
+		rowDocIDs[i], _ = entry.textToDoc.Get(byteview.Bytes(s))
 	}
 	scores := make([]float64, n)
 	order, allMatched, handled := sc.tryScoreTopKWithBP128(entry, "quantum lattice", 11, 10, rowDocIDs, textCells, &gs, scores)

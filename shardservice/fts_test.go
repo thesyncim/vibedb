@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/tin"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -664,10 +665,15 @@ func TestFTSMatchSQLAdversarialAndNestedPaths(t *testing.T) {
 
 	cache := newFTSIndexCache()
 	gen := cache.generation()
-	eBody := &ftsCacheEntry{ix: tin.NewIndex(), textToDoc: map[string]tin.DocID{"b": 0}}
-	eTitle := &ftsCacheEntry{ix: tin.NewIndex(), textToDoc: map[string]tin.DocID{"t": 0}}
-	eMetaBody := &ftsCacheEntry{ix: tin.NewIndex(), textToDoc: map[string]tin.DocID{"mb": 0}}
-	eOtherBody := &ftsCacheEntry{ix: tin.NewIndex(), textToDoc: map[string]tin.DocID{"ob": 0}}
+	newTestTextToDoc := func(s string) *bytemap.Table[tin.DocID] {
+		tbl := bytemap.NewTable[tin.DocID](1)
+		tbl.Put([]byte(s), 0)
+		return tbl
+	}
+	eBody := &ftsCacheEntry{ix: tin.NewIndex(), textToDoc: newTestTextToDoc("b")}
+	eTitle := &ftsCacheEntry{ix: tin.NewIndex(), textToDoc: newTestTextToDoc("t")}
+	eMetaBody := &ftsCacheEntry{ix: tin.NewIndex(), textToDoc: newTestTextToDoc("mb")}
+	eOtherBody := &ftsCacheEntry{ix: tin.NewIndex(), textToDoc: newTestTextToDoc("ob")}
 
 	// Case 1: Only /title cached on docs; query on /body must NOT bind to /title.
 	cache.putIfGen(ftsCacheKey{table: "docs", path: "/title"}, gen, eTitle)
@@ -1628,5 +1634,19 @@ func TestFTSPerTableWriteInvalidationKeepsUnrelatedTableWarm(t *testing.T) {
 	exec(t, conn, ownedRequest(`CREATE TABLE table_c (id STRING PRIMARY KEY, body STRING NOT NULL)`))
 	if srv.ftsCache.tableGeneration("table_b") <= genBInitial {
 		t.Fatalf("expected DDL to fall back to global invalidation and advance table_b generation")
+	}
+}
+
+func TestFTSTextToDocBufferOverwriteSafe(t *testing.T) {
+	tbl := bytemap.NewTable[tin.DocID](4)
+	buf := []byte("alpha bravo charlie")
+	tbl.Put(buf, 7)
+	// Overwrite the caller buffer in place and verify the table retained an owned copy.
+	copy(buf, "zzzzz zzzzz zzzzzzz")
+	if id, ok := tbl.Get([]byte("alpha bravo charlie")); !ok || id != 7 {
+		t.Fatalf("Get after overwrite = (%d, %v), want (7, true)", id, ok)
+	}
+	if _, ok := tbl.Get(buf); ok {
+		t.Fatalf("overwritten buffer unexpectedly matched table entry")
 	}
 }
