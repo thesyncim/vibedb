@@ -825,8 +825,8 @@ func (t *tx) execPropertyGraphDDL(ctx context.Context, src string, tree *sqlast.
 		t.recordBasePropertyGraphLocked(drop.Name)
 		graphs := t.ensurePropertyGraphsClonedLocked()
 		delete(graphs, drop.Name)
-		delete(t.ddl.createdPropertyGraphs, drop.Name)
-		t.ddl.droppedPropertyGraphs[drop.Name] = true
+		deleteDDLNameSet(t.ddl.createdPropertyGraphs, drop.Name)
+		addDDLNameSet(&t.ddl.droppedPropertyGraphs, drop.Name)
 		t.ddl.opCount++
 		return result{}, nil
 	}
@@ -875,8 +875,8 @@ func (t *tx) execPropertyGraphDDL(ctx context.Context, src string, tree *sqlast.
 	t.recordBaseTableLocked(p.Edges)
 	graphs := t.ensurePropertyGraphsClonedLocked()
 	graphs[p.Name] = propertyGraphMetaFromDef(p.SessionGraphDefinition)
-	t.ddl.createdPropertyGraphs[p.Name] = true
-	delete(t.ddl.droppedPropertyGraphs, p.Name)
+	addDDLNameSet(&t.ddl.createdPropertyGraphs, p.Name)
+	deleteDDLNameSet(t.ddl.droppedPropertyGraphs, p.Name)
 	t.ddl.opCount++
 	return result{}, nil
 }

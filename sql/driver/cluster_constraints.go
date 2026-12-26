@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	vibesql "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // ClusterForeignKey describes a 1-to-4-column FOREIGN KEY declared on a
@@ -35,8 +37,8 @@ type ClusterTableConstraints struct {
 	hasCheck      bool
 	hasJSONCols   bool
 	hasTypedCols  bool
-	hasSeqDefault bool                // explicit DEFAULT calling nextval(...)
-	identitySeqs  map[string]struct{} // SERIAL/IDENTITY implicit sequence names
+	hasSeqDefault bool        // explicit DEFAULT calling nextval(...)
+	identitySeqs  bytemap.Set // SERIAL/IDENTITY implicit sequence names
 	fks           []ClusterForeignKey
 	writeRefusal  error               // see WriteRefusal
 	autoPaths     map[string]struct{} // JSON pointers with DEFAULT or SERIAL/IDENTITY
@@ -65,19 +67,38 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 	var fields []schemaFieldMeta
 	var checks, checkNames []string
 	var fks []ClusterForeignKey
-	seenFKs := make(map[string]struct{})
+	var seenFKs bytemap.Set
+	var fkSigBuf []byte
 	addFK := func(fk ClusterForeignKey) {
-		sig := fk.Name + "\x00" + strings.Join(fk.Pointers, "\x01") + "\x00" +
-			fk.RefTable + "\x00" + strings.Join(fk.RefColumns, "\x01") + "\x00" +
-			fk.OnDelete.String() + "\x00" + fk.OnUpdate.String()
-		if _, dup := seenFKs[sig]; dup {
+		fkSigBuf = fkSigBuf[:0]
+		fkSigBuf = append(fkSigBuf, fk.Name...)
+		fkSigBuf = append(fkSigBuf, 0)
+		for i, p := range fk.Pointers {
+			if i > 0 {
+				fkSigBuf = append(fkSigBuf, 1)
+			}
+			fkSigBuf = append(fkSigBuf, p...)
+		}
+		fkSigBuf = append(fkSigBuf, 0)
+		fkSigBuf = append(fkSigBuf, fk.RefTable...)
+		fkSigBuf = append(fkSigBuf, 0)
+		for i, rc := range fk.RefColumns {
+			if i > 0 {
+				fkSigBuf = append(fkSigBuf, 1)
+			}
+			fkSigBuf = append(fkSigBuf, rc...)
+		}
+		fkSigBuf = append(fkSigBuf, 0)
+		fkSigBuf = append(fkSigBuf, fk.OnDelete.String()...)
+		fkSigBuf = append(fkSigBuf, 0)
+		fkSigBuf = append(fkSigBuf, fk.OnUpdate.String()...)
+		if !seenFKs.Add(fkSigBuf) {
 			return
 		}
-		seenFKs[sig] = struct{}{}
 		fks = append(fks, fk)
 	}
 	var autoPaths map[string]struct{}
-	var identitySeqs map[string]struct{}
+	var identitySeqs bytemap.Set
 	hasGenerated := false
 	hasIdentity := false
 	hasSeqDefault := false
@@ -90,10 +111,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		autoPaths[ptr] = struct{}{}
 	}
 	markIdentitySeq := func(seqName string) {
-		if identitySeqs == nil {
-			identitySeqs = make(map[string]struct{}, 1)
-		}
-		identitySeqs[seqName] = struct{}{}
+		identitySeqs.Add(byteview.Bytes(seqName))
 	}
 	for _, col := range ct.Columns {
 		if col.Path != nil {
@@ -431,7 +449,7 @@ type ClusterIdentitySource interface {
 }
 
 type clusterSeqDispatchProvider struct {
-	identitySeqs map[string]struct{}
+	identitySeqs *bytemap.Set
 	idGen        query.SequenceProvider
 	sequences    query.SequenceProvider
 }
@@ -444,7 +462,7 @@ func (p *clusterSeqDispatchProvider) ExpectRows(n int) {
 }
 
 func (p *clusterSeqDispatchProvider) NextVal(name string) (int64, error) {
-	if _, isIdentity := p.identitySeqs[name]; isIdentity && p.idGen != nil {
+	if p.identitySeqs != nil && p.identitySeqs.Has(byteview.Bytes(name)) && p.idGen != nil {
 		return p.idGen.NextVal(name)
 	}
 	if p.sequences != nil {
@@ -483,7 +501,7 @@ func (c *ClusterTableConstraints) resolveSequenceProvider(env ExprEnv) ExprEnv {
 			return env
 		}
 		env.Sequences = &clusterSeqDispatchProvider{
-			identitySeqs: c.identitySeqs,
+			identitySeqs: &c.identitySeqs,
 			idGen:        seq,
 			sequences:    seq.boundSequences(),
 		}
@@ -492,11 +510,11 @@ func (c *ClusterTableConstraints) resolveSequenceProvider(env ExprEnv) ExprEnv {
 		// lastval); SERIAL and IDENTITY columns still draw from the
 		// cluster's ID generator, exactly as autocommit statements do.
 		idGen := seq.ClusterIdentityGenerator()
-		if idGen == nil || len(c.identitySeqs) == 0 {
+		if idGen == nil || c.identitySeqs.Len() == 0 {
 			return env
 		}
 		env.Sequences = &clusterSeqDispatchProvider{
-			identitySeqs: c.identitySeqs,
+			identitySeqs: &c.identitySeqs,
 			idGen:        idGen,
 			sequences:    seq,
 		}

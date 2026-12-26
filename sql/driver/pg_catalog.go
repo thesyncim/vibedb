@@ -9,10 +9,12 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -410,6 +412,8 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 	slices.Sort(tableNames)
 
 	snap.tables = make([]pgCatalogTableSnap, 0, len(tableNames))
+	var pkSet bytemap.Set
+	var seenPtr bytemap.Set
 	for _, name := range tableNames {
 		t := d.tables[name]
 		if t == nil || t.meta == nil {
@@ -417,23 +421,23 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 		}
 		tblOID := snap.oids.oidFor("rel:" + name)
 		pkPtrs := tablePrimaryKeyPointers(t.meta)
-		pkSet := make(map[string]struct{}, len(pkPtrs))
+		pkSet.Reset()
 		for _, p := range pkPtrs {
-			pkSet[p] = struct{}{}
+			pkSet.Add(byteview.Bytes(p))
 		}
 
 		cols := make([]pgCatalogColSnap, 0)
 		colByPtr := make(map[string]int64)
-		seenPtr := make(map[string]struct{})
+		seenPtr.Reset()
 
 		if t.meta.Schema != nil && len(t.meta.Schema.Fields) > 0 {
 			for _, f := range t.meta.Schema.Fields {
-				if _, dup := seenPtr[f.Path]; dup {
+				fp := byteview.Bytes(f.Path)
+				if !seenPtr.Add(fp) {
 					continue
 				}
-				seenPtr[f.Path] = struct{}{}
 				attnum := int64(len(cols) + 1)
-				_, isPK := pkSet[f.Path]
+				isPK := pkSet.Has(fp)
 				cols = append(cols, pgCatalogColSnap{
 					attnum:           attnum,
 					name:             columnNameFromPointer(f.Path),
@@ -452,10 +456,9 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 		}
 		// Ensure every primary key path appears even for schema-free tables.
 		for _, ptr := range pkPtrs {
-			if _, ok := seenPtr[ptr]; ok {
+			if !seenPtr.Add(byteview.Bytes(ptr)) {
 				continue
 			}
-			seenPtr[ptr] = struct{}{}
 			attnum := int64(len(cols) + 1)
 			cols = append(cols, pgCatalogColSnap{
 				attnum:  attnum,
@@ -469,10 +472,9 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 		// Ensure every indexed path appears so pg_index.indkey resolves cleanly.
 		for _, idx := range t.meta.Indexes {
 			for _, ptr := range idx.Paths {
-				if _, ok := seenPtr[ptr]; ok {
+				if !seenPtr.Add(byteview.Bytes(ptr)) {
 					continue
 				}
-				seenPtr[ptr] = struct{}{}
 				attnum := int64(len(cols) + 1)
 				cols = append(cols, pgCatalogColSnap{
 					attnum:  attnum,
@@ -642,12 +644,12 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 	// Partition dependencies into virtual pg_catalog tables vs physical user tables.
 	var virtualDeps []string
 	var physicalDeps []physicalDependency
-	seenDep := make(map[string]struct{}, len(deps))
+	var seenDep bytemap.Set
+	seenDep.Reserve(len(deps))
 	for _, dep := range deps {
-		if _, dup := seenDep[dep.name]; dup {
+		if !seenDep.Add(byteview.Bytes(dep.name)) {
 			continue
 		}
-		seenDep[dep.name] = struct{}{}
 		isVirtual := isVirtualCatalogTable(dep.name) &&
 			(sota5HasPrefixFoldASCII(dep.name, "pg_catalog.") ||
 				sota5HasPrefixFoldASCII(dep.name, "information_schema.") ||

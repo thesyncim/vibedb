@@ -21,10 +21,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -223,13 +225,14 @@ func (s RBACCatalogSnapshot) Validate() error {
 	if err := checkCatalogRoleCount(len(s.Roles)); err != nil {
 		return err
 	}
-	roleMap := make(map[string]*RBACRole, len(s.Roles))
+	var roleMap bytemap.Table[*RBACRole]
+	roleMap.Reserve(len(s.Roles))
 	for i := range s.Roles {
 		r := &s.Roles[i]
 		if r.Name == "" || len(r.Name) > maxCatalogTableNameBytes || sota5EqFoldASCII(r.Name, sqlast.PublicRole) {
 			return fmt.Errorf("vibedb: invalid SQL role name %q", r.Name)
 		}
-		if _, dup := roleMap[r.Name]; dup {
+		if roleMap.Has(byteview.Bytes(r.Name)) {
 			return fmt.Errorf("vibedb: duplicate SQL role %q", r.Name)
 		}
 		if r.ConnLimit < -1 {
@@ -240,17 +243,22 @@ func (s RBACCatalogSnapshot) Validate() error {
 				return fmt.Errorf("vibedb: SQL role %q has invalid SCRAM password hash: %w", r.Name, err)
 			}
 		}
-		roleMap[r.Name] = r
+		roleMap.Put(byteview.Bytes(r.Name), r)
 	}
 	for _, r := range s.Roles {
 		for _, parent := range r.MemberOf {
-			if _, ok := roleMap[parent]; !ok {
+			if !roleMap.Has(byteview.Bytes(parent)) {
 				return fmt.Errorf("vibedb: SQL role %q references unknown parent role %q", r.Name, parent)
 			}
 		}
 	}
-	for name := range roleMap {
-		if rbacRoleHasAncestor(roleMap, name, name) {
+	var visited bytemap.Set
+	visited.Reserve(len(s.Roles))
+	var stack []string
+	for i := range s.Roles {
+		name := s.Roles[i].Name
+		visited.Reset()
+		if rbacRoleHasAncestor(&roleMap, &visited, &stack, name, name) {
 			return fmt.Errorf("%w: role %q is in a membership cycle", ErrRoleCycle, name)
 		}
 	}
@@ -262,7 +270,7 @@ func (s RBACCatalogSnapshot) Validate() error {
 	seenGrants := make(map[grantKey]struct{}, len(s.Grants))
 	for _, g := range s.Grants {
 		if g.Grantee != sqlast.PublicRole {
-			if _, ok := roleMap[g.Grantee]; !ok {
+			if !roleMap.Has(byteview.Bytes(g.Grantee)) {
 				return fmt.Errorf("vibedb: SQL RBAC grant references unknown role %q", g.Grantee)
 			}
 		}
@@ -283,12 +291,12 @@ func (s RBACCatalogSnapshot) Validate() error {
 	}
 	for _, dp := range s.DefaultPrivileges {
 		if dp.OwnerRole != "" {
-			if _, ok := roleMap[dp.OwnerRole]; !ok {
+			if !roleMap.Has(byteview.Bytes(dp.OwnerRole)) {
 				return fmt.Errorf("vibedb: default privilege references unknown owner role %q", dp.OwnerRole)
 			}
 		}
 		if dp.Grantee != sqlast.PublicRole {
-			if _, ok := roleMap[dp.Grantee]; !ok {
+			if !roleMap.Has(byteview.Bytes(dp.Grantee)) {
 				return fmt.Errorf("vibedb: default privilege references unknown grantee %q", dp.Grantee)
 			}
 		}
@@ -304,7 +312,7 @@ func (s RBACCatalogSnapshot) Validate() error {
 	}
 	for _, row := range s.Settings.DBRole {
 		if row.Role != "" {
-			if _, ok := roleMap[row.Role]; !ok {
+			if !roleMap.Has(byteview.Bytes(row.Role)) {
 				return fmt.Errorf("vibedb: setting defaults reference unknown role %q", row.Role)
 			}
 		}
@@ -312,25 +320,36 @@ func (s RBACCatalogSnapshot) Validate() error {
 	return nil
 }
 
-func rbacRoleHasAncestor(roles map[string]*RBACRole, start, target string) bool {
-	visited := make(map[string]struct{})
-	stack := []string{start}
+func rbacRoleHasAncestor(roles *bytemap.Table[*RBACRole], visited *bytemap.Set, stackBuf *[]string, start, target string) bool {
+	if visited == nil {
+		visited = bytemap.NewSet(0)
+	}
+	var stack []string
+	if stackBuf != nil {
+		stack = (*stackBuf)[:0]
+	}
+	stack = append(stack, start)
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		r := roles[cur]
+		r, _ := roles.Get(byteview.Bytes(cur))
 		if r == nil {
 			continue
 		}
 		for _, parent := range r.MemberOf {
 			if parent == target {
+				if stackBuf != nil {
+					*stackBuf = stack
+				}
 				return true
 			}
-			if _, seen := visited[parent]; !seen {
-				visited[parent] = struct{}{}
+			if visited.Add(byteview.Bytes(parent)) {
 				stack = append(stack, parent)
 			}
 		}
+	}
+	if stackBuf != nil {
+		*stackBuf = stack
 	}
 	return false
 }
@@ -778,25 +797,48 @@ func (s *FileRBACStore) SaveCAS(
 
 // --- Immutable Compiled RBAC Snapshot (O(1) lock-free evaluator) -------------
 
-type rbacObjectKey struct {
-	kind RBACObjectKind
-	name string
+func (k RBACObjectKind) byteTag() byte {
+	switch k {
+	case RBACObjectTable:
+		return 1
+	case RBACObjectSchema:
+		return 2
+	case RBACObjectSequence:
+		return 3
+	case RBACObjectDatabase:
+		return 4
+	default:
+		return 0
+	}
+}
+
+func encodeRBACObjKey(buf []byte, kind RBACObjectKind, name string) []byte {
+	n := 1 + len(name)
+	var out []byte
+	if n <= len(buf) {
+		out = buf[:n]
+	} else {
+		out = make([]byte, n)
+	}
+	out[0] = kind.byteTag()
+	copy(out[1:], name)
+	return out
 }
 
 type compiledRoleEntry struct {
 	role        RBACRole
-	tablePrivs  map[string]uint8
-	objectPrivs map[rbacObjectKey]uint8
-	memberOf    map[string]struct{}
+	tablePrivs  bytemap.Table[uint8]
+	objectPrivs bytemap.Table[uint8]
+	memberOf    bytemap.Set
 }
 
 // CompiledRBAC is an immutable, pre-flattened privilege evaluation index built
 // from an RBACCatalogSnapshot. Readers evaluate checks lock-free in O(1).
 type CompiledRBAC struct {
 	snapshot    RBACCatalogSnapshot
-	roles       map[string]compiledRoleEntry
-	publicTable map[string]uint8
-	publicObj   map[rbacObjectKey]uint8
+	roles       bytemap.Table[compiledRoleEntry]
+	publicTable bytemap.Table[uint8]
+	publicObj   bytemap.Table[uint8]
 }
 
 // CompileRBAC compiles snap into an immutable CompiledRBAC index.
@@ -805,58 +847,79 @@ func CompileRBAC(snap RBACCatalogSnapshot) *CompiledRBAC {
 	cp.Normalize()
 	c := &CompiledRBAC{
 		snapshot: cp,
-		roles:    make(map[string]compiledRoleEntry, len(cp.Roles)),
 	}
+	c.roles.Reserve(len(cp.Roles))
 	// Index direct grants by grantee.
-	directTable := make(map[string]map[string]uint8)
-	directObj := make(map[string]map[rbacObjectKey]uint8)
+	var directTable bytemap.Table[*bytemap.Table[uint8]]
+	var directObj bytemap.Table[*bytemap.Table[uint8]]
+	directTable.Reserve(len(cp.Roles) + 1)
+	directObj.Reserve(len(cp.Roles) + 1)
+	var objKeyBuf [64]byte
 	for _, g := range cp.Grants {
 		if g.Privileges == 0 {
 			continue
 		}
+		granteeBytes := byteview.Bytes(g.Grantee)
 		if g.ObjectKind == RBACObjectTable {
-			m := directTable[g.Grantee]
+			m, _ := directTable.Get(granteeBytes)
 			if m == nil {
-				m = make(map[string]uint8)
-				directTable[g.Grantee] = m
+				m = &bytemap.Table[uint8]{}
+				directTable.Put(granteeBytes, m)
 			}
-			m[g.ObjectName] |= g.Privileges
+			objNameBytes := byteview.Bytes(g.ObjectName)
+			if ptr, ok := m.GetPtr(objNameBytes); ok {
+				*ptr |= g.Privileges
+			} else {
+				m.Put(objNameBytes, g.Privileges)
+			}
 		}
-		om := directObj[g.Grantee]
+		om, _ := directObj.Get(granteeBytes)
 		if om == nil {
-			om = make(map[rbacObjectKey]uint8)
-			directObj[g.Grantee] = om
+			om = &bytemap.Table[uint8]{}
+			directObj.Put(granteeBytes, om)
 		}
-		om[rbacObjectKey{kind: g.ObjectKind, name: g.ObjectName}] |= g.Privileges
+		okBytes := encodeRBACObjKey(objKeyBuf[:], g.ObjectKind, g.ObjectName)
+		if ptr, ok := om.GetPtr(okBytes); ok {
+			*ptr |= g.Privileges
+		} else {
+			om.Put(okBytes, g.Privileges)
+		}
 	}
-	c.publicTable = directTable[sqlast.PublicRole]
-	c.publicObj = directObj[sqlast.PublicRole]
+	pubTblPtr, _ := directTable.Get(byteview.Bytes(sqlast.PublicRole))
+	if pubTblPtr != nil {
+		c.publicTable = *pubTblPtr
+	}
+	pubObjPtr, _ := directObj.Get(byteview.Bytes(sqlast.PublicRole))
+	if pubObjPtr != nil {
+		c.publicObj = *pubObjPtr
+	}
 
-	roleByName := make(map[string]*RBACRole, len(cp.Roles))
+	var roleByName bytemap.Table[*RBACRole]
+	roleByName.Reserve(len(cp.Roles))
 	for i := range cp.Roles {
-		roleByName[cp.Roles[i].Name] = &cp.Roles[i]
+		roleByName.Put(byteview.Bytes(cp.Roles[i].Name), &cp.Roles[i])
 	}
 
+	var inheritedFrom bytemap.Set
+	var stack []string
 	for i := range cp.Roles {
 		r := cp.Roles[i]
+		entry := compiledRoleEntry{role: r}
 		// Full transitive membership closure for SET ROLE authorization.
-		var memberOf map[string]struct{}
 		if len(r.MemberOf) != 0 {
-			memberOf = make(map[string]struct{}, len(r.MemberOf))
-			stack := make([]string, 0, len(r.MemberOf))
+			entry.memberOf.Reserve(len(r.MemberOf))
+			stack = stack[:0]
 			for _, p := range r.MemberOf {
-				if _, seen := memberOf[p]; !seen {
-					memberOf[p] = struct{}{}
+				if entry.memberOf.Add(byteview.Bytes(p)) {
 					stack = append(stack, p)
 				}
 			}
 			for len(stack) > 0 {
 				cur := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
-				if pm := roleByName[cur]; pm != nil {
+				if pm, _ := roleByName.Get(byteview.Bytes(cur)); pm != nil {
 					for _, gp := range pm.MemberOf {
-						if _, seen := memberOf[gp]; !seen {
-							memberOf[gp] = struct{}{}
+						if entry.memberOf.Add(byteview.Bytes(gp)) {
 							stack = append(stack, gp)
 						}
 					}
@@ -865,23 +928,20 @@ func CompileRBAC(snap RBACCatalogSnapshot) *CompiledRBAC {
 		}
 
 		// Inheritable ancestor closure (follows edges only through roles with Inherit == true).
-		var inheritedFrom map[string]struct{}
+		inheritedFrom.Reset()
 		if r.Inherit && len(r.MemberOf) != 0 {
-			inheritedFrom = make(map[string]struct{}, len(r.MemberOf))
-			stack := make([]string, 0, len(r.MemberOf))
+			stack = stack[:0]
 			for _, p := range r.MemberOf {
-				if _, seen := inheritedFrom[p]; !seen {
-					inheritedFrom[p] = struct{}{}
+				if inheritedFrom.Add(byteview.Bytes(p)) {
 					stack = append(stack, p)
 				}
 			}
 			for len(stack) > 0 {
 				cur := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
-				if pm := roleByName[cur]; pm != nil && pm.Inherit {
+				if pm, _ := roleByName.Get(byteview.Bytes(cur)); pm != nil && pm.Inherit {
 					for _, gp := range pm.MemberOf {
-						if _, seen := inheritedFrom[gp]; !seen {
-							inheritedFrom[gp] = struct{}{}
+						if inheritedFrom.Add(byteview.Bytes(gp)) {
 							stack = append(stack, gp)
 						}
 					}
@@ -889,50 +949,81 @@ func CompileRBAC(snap RBACCatalogSnapshot) *CompiledRBAC {
 			}
 		}
 
-		entry := compiledRoleEntry{
-			role:     r,
-			memberOf: memberOf,
-		}
 		if !r.Superuser {
-			var tblMerged map[string]uint8
-			mergeTbl := func(src map[string]uint8) {
-				if len(src) == 0 {
-					return
-				}
-				if tblMerged == nil {
-					tblMerged = make(map[string]uint8, len(src))
-				}
-				for k, v := range src {
-					tblMerged[k] |= v
-				}
+			roleBytes := byteview.Bytes(r.Name)
+			tblTotal := c.publicTable.Len()
+			dtSelf, _ := directTable.Get(roleBytes)
+			if dtSelf != nil {
+				tblTotal += dtSelf.Len()
 			}
-			mergeTbl(c.publicTable)
-			mergeTbl(directTable[r.Name])
-			for parent := range inheritedFrom {
-				mergeTbl(directTable[parent])
+			inheritedFrom.Iterate(func(parent []byte) bool {
+				if dt, _ := directTable.Get(parent); dt != nil {
+					tblTotal += dt.Len()
+				}
+				return true
+			})
+			if tblTotal > 0 {
+				entry.tablePrivs.Reserve(tblTotal)
+				mergeByteTbl := func(src *bytemap.Table[uint8]) {
+					if src == nil || src.Len() == 0 {
+						return
+					}
+					src.Iterate(func(k []byte, v uint8) bool {
+						if ptr, ok := entry.tablePrivs.GetPtr(k); ok {
+							*ptr |= v
+						} else {
+							entry.tablePrivs.Put(k, v)
+						}
+						return true
+					})
+				}
+				mergeByteTbl(pubTblPtr)
+				mergeByteTbl(dtSelf)
+				inheritedFrom.Iterate(func(parent []byte) bool {
+					if dt, _ := directTable.Get(parent); dt != nil {
+						mergeByteTbl(dt)
+					}
+					return true
+				})
 			}
-			entry.tablePrivs = tblMerged
 
-			var objMerged map[rbacObjectKey]uint8
-			mergeObj := func(src map[rbacObjectKey]uint8) {
-				if len(src) == 0 {
-					return
-				}
-				if objMerged == nil {
-					objMerged = make(map[rbacObjectKey]uint8, len(src))
-				}
-				for k, v := range src {
-					objMerged[k] |= v
-				}
+			objTotal := c.publicObj.Len()
+			dobSelf, _ := directObj.Get(roleBytes)
+			if dobSelf != nil {
+				objTotal += dobSelf.Len()
 			}
-			mergeObj(c.publicObj)
-			mergeObj(directObj[r.Name])
-			for parent := range inheritedFrom {
-				mergeObj(directObj[parent])
+			inheritedFrom.Iterate(func(parent []byte) bool {
+				if dob, _ := directObj.Get(parent); dob != nil {
+					objTotal += dob.Len()
+				}
+				return true
+			})
+			if objTotal > 0 {
+				entry.objectPrivs.Reserve(objTotal)
+				mergeObjTbl := func(src *bytemap.Table[uint8]) {
+					if src == nil || src.Len() == 0 {
+						return
+					}
+					src.Iterate(func(k []byte, v uint8) bool {
+						if ptr, ok := entry.objectPrivs.GetPtr(k); ok {
+							*ptr |= v
+						} else {
+							entry.objectPrivs.Put(k, v)
+						}
+						return true
+					})
+				}
+				mergeObjTbl(pubObjPtr)
+				mergeObjTbl(dobSelf)
+				inheritedFrom.Iterate(func(parent []byte) bool {
+					if dob, _ := directObj.Get(parent); dob != nil {
+						mergeObjTbl(dob)
+					}
+					return true
+				})
 			}
-			entry.objectPrivs = objMerged
 		}
-		c.roles[r.Name] = entry
+		c.roles.Put(byteview.Bytes(r.Name), entry)
 	}
 	return c
 }
@@ -947,7 +1038,7 @@ func (c *CompiledRBAC) Generation() uint64 {
 
 // HasRoles reports whether at least one role is defined in this snapshot.
 func (c *CompiledRBAC) HasRoles() bool {
-	return c != nil && len(c.roles) > 0
+	return c != nil && c.roles.Len() > 0
 }
 
 // Snapshot returns a deep copy of the underlying RBACCatalogSnapshot.
@@ -963,7 +1054,7 @@ func (c *CompiledRBAC) Role(name string) (RBACRole, bool) {
 	if c == nil {
 		return RBACRole{}, false
 	}
-	e, ok := c.roles[name]
+	e, ok := c.roles.GetPtr(byteview.Bytes(name))
 	if !ok {
 		return RBACRole{}, false
 	}
@@ -976,7 +1067,7 @@ func (c *CompiledRBAC) CanAuthenticate(name string, now time.Time) (string, bool
 	if c == nil || name == "" {
 		return "", false
 	}
-	e, ok := c.roles[name]
+	e, ok := c.roles.GetPtr(byteview.Bytes(name))
 	if !ok || !e.role.CanLogin || e.role.PasswordHash == "" {
 		return "", false
 	}
@@ -997,14 +1088,14 @@ func (c *CompiledRBAC) CheckTablePrivilege(role, table string, need uint8) error
 	if c == nil {
 		return permissionDeniedError(role, table, need)
 	}
-	entry, ok := c.roles[role]
+	entry, ok := c.roles.GetPtr(byteview.Bytes(role))
 	if !ok {
 		return permissionDeniedError(role, table, need)
 	}
 	if entry.role.Superuser {
 		return nil
 	}
-	if entry.tablePrivs[table]&need == need {
+	if privs, ok := entry.tablePrivs.Get(byteview.Bytes(table)); ok && privs&need == need {
 		return nil
 	}
 	return permissionDeniedError(role, table, need)
@@ -1021,14 +1112,15 @@ func (c *CompiledRBAC) CheckObjectPrivilege(role string, kind RBACObjectKind, na
 	if c == nil {
 		return permissionDeniedError(role, name, need)
 	}
-	entry, ok := c.roles[role]
+	entry, ok := c.roles.GetPtr(byteview.Bytes(role))
 	if !ok {
 		return permissionDeniedError(role, name, need)
 	}
 	if entry.role.Superuser {
 		return nil
 	}
-	if entry.objectPrivs[rbacObjectKey{kind: kind, name: name}]&need == need {
+	var keyBuf [64]byte
+	if privs, ok := entry.objectPrivs.Get(encodeRBACObjKey(keyBuf[:], kind, name)); ok && privs&need == need {
 		return nil
 	}
 	return permissionDeniedError(role, name, need)
@@ -1042,7 +1134,7 @@ func (c *CompiledRBAC) CheckSuperuser(role, action string) error {
 	if c == nil {
 		return superuserDeniedError(role, action)
 	}
-	entry, ok := c.roles[role]
+	entry, ok := c.roles.GetPtr(byteview.Bytes(role))
 	if !ok || !entry.role.Superuser {
 		return superuserDeniedError(role, action)
 	}
@@ -1058,7 +1150,7 @@ func (c *CompiledRBAC) CheckRoleAdmin(role string, touchesSuperuser bool, action
 	if c == nil {
 		return superuserDeniedError(role, action)
 	}
-	entry, ok := c.roles[role]
+	entry, ok := c.roles.GetPtr(byteview.Bytes(role))
 	if !ok {
 		return superuserDeniedError(role, action)
 	}
@@ -1077,7 +1169,7 @@ func (c *CompiledRBAC) CanSetRole(activeRole, loginRole, target string) error {
 	if c == nil {
 		return fmt.Errorf("%w: %q", ErrRoleNotFound, target)
 	}
-	if _, exists := c.roles[target]; !exists {
+	if !c.roles.Has(byteview.Bytes(target)) {
 		return fmt.Errorf("%w: %q", ErrRoleNotFound, target)
 	}
 	if activeRole == "" || activeRole == target {
@@ -1086,7 +1178,7 @@ func (c *CompiledRBAC) CanSetRole(activeRole, loginRole, target string) error {
 	if loginRole != "" && target == loginRole {
 		return nil
 	}
-	curEntry, ok := c.roles[activeRole]
+	curEntry, ok := c.roles.GetPtr(byteview.Bytes(activeRole))
 	if !ok {
 		return &PermissionDeniedError{
 			Detail: fmt.Sprintf("active role %q no longer exists", activeRole),
@@ -1095,7 +1187,7 @@ func (c *CompiledRBAC) CanSetRole(activeRole, loginRole, target string) error {
 	if curEntry.role.Superuser {
 		return nil
 	}
-	if _, isMember := curEntry.memberOf[target]; isMember {
+	if curEntry.memberOf.Has(byteview.Bytes(target)) {
 		return nil
 	}
 	return &PermissionDeniedError{
@@ -1442,35 +1534,38 @@ func ApplyGrant(cur RBACCatalogSnapshot, s *sqlast.GrantStmt, v RBACObjectValida
 		return cur, false, errors.New("vibedb: internal GRANT statement is nil")
 	}
 	next := cur.Clone()
-	roleMap := make(map[string]*RBACRole, len(next.Roles))
+	roleMap := bytemap.NewTable[*RBACRole](len(next.Roles))
 	for i := range next.Roles {
-		roleMap[next.Roles[i].Name] = &next.Roles[i]
+		roleMap.Put(byteview.Bytes(next.Roles[i].Name), &next.Roles[i])
 	}
 
 	if s.IsRoleGrant {
 		for _, parent := range s.Roles {
-			if _, ok := roleMap[parent]; !ok {
+			if !roleMap.Has(byteview.Bytes(parent)) {
 				return cur, false, fmt.Errorf("%w: %q", ErrRoleNotFound, parent)
 			}
 		}
 		for _, grantee := range s.Grantees {
-			if _, ok := roleMap[grantee]; !ok {
+			if !roleMap.Has(byteview.Bytes(grantee)) {
 				return cur, false, fmt.Errorf("%w: %q", ErrRoleNotFound, grantee)
 			}
 		}
+		visited := bytemap.NewSet(len(next.Roles))
+		var stack []string
 		for _, parent := range s.Roles {
 			for _, grantee := range s.Grantees {
 				if parent == grantee {
 					return cur, false, fmt.Errorf("%w: role %q cannot be a member of itself", ErrRoleCycle, grantee)
 				}
-				if rbacRoleHasAncestor(roleMap, parent, grantee) {
+				visited.Reset()
+				if rbacRoleHasAncestor(roleMap, visited, &stack, parent, grantee) {
 					return cur, false, fmt.Errorf("%w: role %q is already a member of %q", ErrRoleCycle, parent, grantee)
 				}
 			}
 		}
 		changed := false
 		for _, grantee := range s.Grantees {
-			r := roleMap[grantee]
+			r, _ := roleMap.Get(byteview.Bytes(grantee))
 			for _, parent := range s.Roles {
 				if !slices.Contains(r.MemberOf, parent) {
 					r.MemberOf = append(r.MemberOf, strings.Clone(parent))
@@ -1482,7 +1577,8 @@ func ApplyGrant(cur RBACCatalogSnapshot, s *sqlast.GrantStmt, v RBACObjectValida
 			return cur, false, nil
 		}
 		for _, grantee := range s.Grantees {
-			if rbacRoleHasAncestor(roleMap, grantee, grantee) {
+			visited.Reset()
+			if rbacRoleHasAncestor(roleMap, visited, &stack, grantee, grantee) {
 				return cur, false, fmt.Errorf("%w: role membership cycle detected for %q", ErrRoleCycle, grantee)
 			}
 		}
@@ -1502,7 +1598,7 @@ func ApplyGrant(cur RBACCatalogSnapshot, s *sqlast.GrantStmt, v RBACObjectValida
 	}
 	for _, grantee := range s.Grantees {
 		if grantee != sqlast.PublicRole {
-			if _, ok := roleMap[grantee]; !ok {
+			if !roleMap.Has(byteview.Bytes(grantee)) {
 				return cur, false, fmt.Errorf("%w: %q", ErrRoleNotFound, grantee)
 			}
 		}
@@ -1552,25 +1648,25 @@ func ApplyRevoke(cur RBACCatalogSnapshot, s *sqlast.RevokeStmt, v RBACObjectVali
 		return cur, false, errors.New("vibedb: internal REVOKE statement is nil")
 	}
 	next := cur.Clone()
-	roleMap := make(map[string]*RBACRole, len(next.Roles))
+	roleMap := bytemap.NewTable[*RBACRole](len(next.Roles))
 	for i := range next.Roles {
-		roleMap[next.Roles[i].Name] = &next.Roles[i]
+		roleMap.Put(byteview.Bytes(next.Roles[i].Name), &next.Roles[i])
 	}
 
 	if s.IsRoleRevoke {
 		for _, parent := range s.Roles {
-			if _, ok := roleMap[parent]; !ok {
+			if !roleMap.Has(byteview.Bytes(parent)) {
 				return cur, false, fmt.Errorf("%w: %q", ErrRoleNotFound, parent)
 			}
 		}
 		for _, grantee := range s.Grantees {
-			if _, ok := roleMap[grantee]; !ok {
+			if !roleMap.Has(byteview.Bytes(grantee)) {
 				return cur, false, fmt.Errorf("%w: %q", ErrRoleNotFound, grantee)
 			}
 		}
 		changed := false
 		for _, grantee := range s.Grantees {
-			r := roleMap[grantee]
+			r, _ := roleMap.Get(byteview.Bytes(grantee))
 			for _, parent := range s.Roles {
 				if idx := slices.Index(r.MemberOf, parent); idx >= 0 {
 					r.MemberOf = slices.Delete(r.MemberOf, idx, idx+1)
@@ -1597,7 +1693,7 @@ func ApplyRevoke(cur RBACCatalogSnapshot, s *sqlast.RevokeStmt, v RBACObjectVali
 	}
 	for _, grantee := range s.Grantees {
 		if grantee != sqlast.PublicRole {
-			if _, ok := roleMap[grantee]; !ok {
+			if !roleMap.Has(byteview.Bytes(grantee)) {
 				return cur, false, fmt.Errorf("%w: %q", ErrRoleNotFound, grantee)
 			}
 		}
