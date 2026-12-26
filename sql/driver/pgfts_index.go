@@ -67,10 +67,10 @@ type pgftsIndexEntry struct {
 	bp128HasDead    bool
 	bp128Stale      bool
 	bp128DirtyOps   int
-	docIDBaseSorted int // docIDToKey[1 : docIDBaseSorted+1] strictly sorted (ignoring "" tombstones)
+	docIDBaseSorted int // docIDToKey[1 : docIDBaseSorted+1] strictly sorted (ignoring tombstones)
 	nextDocID       uint64
-	docIDToKey      []string
-	keyArena        []byte
+	docIDToKey      *bytemap.OrderedSlab
+	docIDDead       []uint64
 	keyToDocID      *bytemap.Table[uint64]
 	strBuf          []byte
 	tsvScratch      pgfts.TSVector
@@ -261,7 +261,7 @@ func newPGFTSIndexEntry(dataDir string, meta pgftsIndexMeta) (*pgftsIndexEntry, 
 		mapPath:    filepath.Join(dataDir, meta.FileBase+".vfmap"),
 		colPtr:     ptr,
 		idx:        tin.NewIndexWithAnalyzer(tin.AnalyzerDefault),
-		docIDToKey: make([]string, 1),
+		docIDToKey: newDocIDKeySlab(1, 0),
 		keyToDocID: bytemap.NewTable[uint64](0),
 	}, nil
 }
@@ -355,10 +355,14 @@ func (e *pgftsIndexEntry) ensureKeyMapLocked() {
 	if e.keyToDocID != nil {
 		return
 	}
-	m := bytemap.NewTable[uint64](len(e.docIDToKey))
-	for i := 1; i < len(e.docIDToKey); i++ {
-		if k := e.docIDToKey[i]; k != "" {
-			m.Put(byteview.Bytes(k), uint64(i))
+	n := 0
+	if e.docIDToKey != nil {
+		n = e.docIDToKey.Len()
+	}
+	m := bytemap.NewTable[uint64](n)
+	for i := 1; i < n; i++ {
+		if k := docIDSlabKey(e.docIDToKey, e.docIDDead, uint64(i)); len(k) > 0 {
+			m.Put(k, uint64(i))
 		}
 	}
 	e.keyToDocID = m
@@ -455,7 +459,7 @@ func (e *pgftsIndexEntry) persistLocked(tableGen uint64, syncDirFn func(string) 
 		_ = os.Remove(e.vbp1Path)
 	}
 	e.ensureKeyMapLocked()
-	if err := saveSidecarMapByteTable(e.mapPath, pgftsMapMagic, tableGen, e.nextDocID, e.docIDToKey, e.keyToDocID, syncDirFn); err != nil {
+	if err := saveSidecarMapSlab(e.mapPath, pgftsMapMagic, tableGen, e.nextDocID, e.docIDToKey, e.docIDDead, e.keyToDocID, syncDirFn); err != nil {
 		return fmt.Errorf("vibedb: save pgfts map %q: %w", e.meta.Name, err)
 	}
 	e.dirty = false
@@ -500,9 +504,9 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 			tableGen = t.collection.Generation()
 		}
 		loaded := false
-		mapGen, nextID, idToKey, _, mErr := loadSidecarMapFile(entry.mapPath, pgftsMapMagic)
+		mapGen, nextID, idToKey, idDead, mErr := loadSidecarMapSlab(entry.mapPath, pgftsMapMagic)
 		if mErr == nil && mapGen == tableGen {
-			if isDenseDocIDMap(idToKey, nextID) {
+			if isDenseDocIDSlab(idToKey, idDead, nextID) {
 				if rawBP, bpErr := os.ReadFile(entry.vbp1Path); bpErr == nil {
 					if bp, uBPErr := pgfts.UnmarshalBP128Index(rawBP); uBPErr == nil && bp.NumDocs() == int(nextID) {
 						// BP128 serves all exact queries without loading the duplicate tin.Index
@@ -510,7 +514,8 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 						entry.setBP128Locked(bp)
 						entry.nextDocID = nextID
 						entry.docIDToKey = idToKey
-						entry.docIDBaseSorted = sortedDocIDKeyPrefix(idToKey)
+						entry.docIDDead = idDead
+						entry.docIDBaseSorted = sortedDocIDKeyPrefix(idToKey, idDead)
 						entry.releaseRedundantTINLocked()
 						loaded = true
 					}
@@ -522,19 +527,21 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 						entry.idx = idx
 						entry.nextDocID = nextID
 						entry.docIDToKey = idToKey
-						km := bytemap.NewTable[uint64](len(idToKey))
-						for i := 1; i < len(idToKey); i++ {
-							if idToKey[i] == "" {
+						entry.docIDDead = idDead
+						n := idToKey.Len()
+						km := bytemap.NewTable[uint64](n)
+						for i := 1; i < n; i++ {
+							if k := docIDSlabKey(idToKey, idDead, uint64(i)); len(k) == 0 {
 								entry.deadDocs++
 							} else {
-								km.Put(byteview.Bytes(idToKey[i]), uint64(i))
+								km.Put(k, uint64(i))
 							}
 						}
 						entry.keyToDocID = km
 						loaded = true
 						if rawBP, bpErr := os.ReadFile(entry.vbp1Path); bpErr == nil {
 							if bp, uBPErr := pgfts.UnmarshalBP128Index(rawBP); uBPErr == nil &&
-								bp.NumDocs() == int(nextID) && isDenseDocIDMap(idToKey, nextID) {
+								bp.NumDocs() == int(nextID) && isDenseDocIDSlab(idToKey, idDead, nextID) {
 								entry.setBP128Locked(bp)
 								entry.releaseRedundantTINLocked()
 							}
@@ -557,39 +564,85 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 	return reg, nil
 }
 
-func isDenseDocIDMap(idToKey []string, nextID uint64) bool {
-	if uint64(len(idToKey)) != nextID+1 {
+func newDocIDKeySlab(countHint, byteHint int) *bytemap.OrderedSlab {
+	s := bytemap.NewOrderedSlab(max(countHint, 1), byteHint)
+	s.Append(nil) // slot 0 unused (docIDs are 1-based)
+	return s
+}
+
+func resetDocIDKeySlab(s *bytemap.OrderedSlab) *bytemap.OrderedSlab {
+	if s == nil {
+		return newDocIDKeySlab(0, 0)
+	}
+	s.Reset()
+	s.Append(nil)
+	return s
+}
+
+func bitsetTest(bits []uint64, id uint64) bool {
+	w := int(id >> 6)
+	return w < len(bits) && (bits[w]&(1<<(id&63))) != 0
+}
+
+func bitsetSet(bits []uint64, id uint64) []uint64 {
+	w := int(id >> 6)
+	if w >= len(bits) {
+		grow := make([]uint64, w+1)
+		copy(grow, bits)
+		bits = grow
+	}
+	bits[w] |= 1 << (id & 63)
+	return bits
+}
+
+func docIDSlabKey(slab *bytemap.OrderedSlab, dead []uint64, docID uint64) []byte {
+	if slab == nil || docID == 0 || int(docID) >= slab.Len() {
+		return nil
+	}
+	if len(dead) != 0 && bitsetTest(dead, docID) {
+		return nil
+	}
+	k := slab.Get(int(docID))
+	if len(k) == 0 {
+		return nil
+	}
+	return k
+}
+
+func isDenseDocIDSlab(slab *bytemap.OrderedSlab, dead []uint64, nextID uint64) bool {
+	if slab == nil || uint64(slab.Len()) != nextID+1 {
 		return false
 	}
-	for i := 1; i < len(idToKey); i++ {
-		if idToKey[i] == "" {
+	for i := uint64(1); i <= nextID; i++ {
+		if len(docIDSlabKey(slab, dead, i)) == 0 {
 			return false
 		}
 	}
 	return true
 }
 
-// sortedDocIDKeyPrefix returns len(idToKey)-1 iff every non-empty key in
-// idToKey[1:] is strictly greater than the previous non-empty key, enabling
+// sortedDocIDKeyPrefix returns slab.Len()-1 iff every live key in
+// slab[1:] is strictly greater than the previous live key, enabling
 // zero-alloc binary search without rebuilding keyToDocID.
-func sortedDocIDKeyPrefix(idToKey []string) int {
-	var prev string
+func sortedDocIDKeyPrefix(slab *bytemap.OrderedSlab, dead []uint64) int {
+	if slab == nil || slab.Len() <= 1 {
+		return 0
+	}
+	var prev []byte
 	hasPrev := false
-	for i := 1; i < len(idToKey); i++ {
-		k := idToKey[i]
-		if k == "" {
+	n := slab.Len()
+	for i := 1; i < n; i++ {
+		k := docIDSlabKey(slab, dead, uint64(i))
+		if len(k) == 0 {
 			continue
 		}
-		if hasPrev && k <= prev {
+		if hasPrev && bytes.Compare(k, prev) <= 0 {
 			return 0
 		}
 		prev = k
 		hasPrev = true
 	}
-	if len(idToKey) <= 1 {
-		return 0
-	}
-	return len(idToKey) - 1
+	return n - 1
 }
 
 func (e *pgftsIndexEntry) canUseBP128DeltaLocked() bool {
@@ -632,12 +685,13 @@ func (e *pgftsIndexEntry) mergeBP128DeltaLocked() {
 	e.bp128DirtyOps = 0
 }
 
-func saveSidecarMapByteTable(
+func saveSidecarMapSlab(
 	path string,
 	magic [8]byte,
 	tableGen uint64,
 	nextDocID uint64,
-	docIDToKey []string,
+	docIDToKey *bytemap.OrderedSlab,
+	docIDDead []uint64,
 	keyToDocID *bytemap.Table[uint64],
 	syncDirFn func(string) error,
 ) error {
@@ -660,13 +714,14 @@ func saveSidecarMapByteTable(
 
 	off := headerSize
 	written := uint32(0)
-	if keyToDocID != nil {
-		for docID := uint64(1); docID < uint64(len(docIDToKey)); docID++ {
-			k := docIDToKey[docID]
-			if k == "" {
+	if keyToDocID != nil && docIDToKey != nil {
+		n := uint64(docIDToKey.Len())
+		for docID := uint64(1); docID < n; docID++ {
+			k := docIDSlabKey(docIDToKey, docIDDead, docID)
+			if len(k) == 0 {
 				continue
 			}
-			if cur, ok := keyToDocID.Get(byteview.Bytes(k)); !ok || cur != docID {
+			if cur, ok := keyToDocID.Get(k); !ok || cur != docID {
 				continue
 			}
 			binary.LittleEndian.PutUint64(buf[off:off+8], docID)
@@ -685,23 +740,153 @@ func saveSidecarMapByteTable(
 	return atomicWriteFile(path, buf, syncDirFn)
 }
 
+func loadSidecarMapSlab(path string, magic [8]byte) (tableGen uint64, nextDocID uint64, docIDToKey *bytemap.OrderedSlab, docIDDead []uint64, err error) {
+	raw, err := readFileChecked(path, magic)
+	if err != nil {
+		return 0, 0, nil, nil, err
+	}
+	payloadEnd := len(raw) - sha256.Size
+	tableGen = binary.LittleEndian.Uint64(raw[12:20])
+	nextDocID = binary.LittleEndian.Uint64(raw[20:28])
+	count := binary.LittleEndian.Uint32(raw[28:32])
+	if nextDocID > 1<<28 {
+		return 0, 0, nil, nil, errors.New("vibedb: sidecar map nextDocID exceeds bounds")
+	}
+	totalKeyBytes := 0
+	sorted := true
+	prevID := uint64(0)
+	off := 32
+	for i := uint32(0); i < count; i++ {
+		if off+12 > payloadEnd {
+			return 0, 0, nil, nil, errors.New("vibedb: truncated sidecar map entry")
+		}
+		docID := binary.LittleEndian.Uint64(raw[off : off+8])
+		off += 8
+		klen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+		if klen < 0 || off+klen > payloadEnd {
+			return 0, 0, nil, nil, errors.New("vibedb: truncated sidecar map key")
+		}
+		if docID == 0 || docID > nextDocID {
+			return 0, 0, nil, nil, errors.New("vibedb: sidecar map docID out of range")
+		}
+		if docID <= prevID {
+			sorted = false
+		}
+		prevID = docID
+		totalKeyBytes += klen
+		off += klen
+	}
+	if off != payloadEnd {
+		return 0, 0, nil, nil, errors.New("vibedb: trailing bytes in sidecar map file")
+	}
+	slab := newDocIDKeySlab(int(nextDocID)+1, totalKeyBytes)
+	if sorted {
+		off = 32
+		for i := uint32(0); i < count; i++ {
+			docID := binary.LittleEndian.Uint64(raw[off : off+8])
+			off += 8
+			klen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
+			off += 4
+			kb := raw[off : off+klen]
+			off += klen
+			for uint64(slab.Len()) < docID {
+				slab.Append(nil)
+			}
+			slab.Append(kb)
+		}
+		for uint64(slab.Len()) <= nextDocID {
+			slab.Append(nil)
+		}
+		return tableGen, nextDocID, slab, nil, nil
+	}
+	type keySpan struct {
+		off  uint32
+		klen uint32
+	}
+	spans := make([]keySpan, nextDocID+1)
+	off = 32
+	for i := uint32(0); i < count; i++ {
+		docID := binary.LittleEndian.Uint64(raw[off : off+8])
+		off += 8
+		klen := uint32(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+		spans[docID] = keySpan{off: uint32(off), klen: klen}
+		off += int(klen)
+	}
+	for docID := uint64(1); docID <= nextDocID; docID++ {
+		sp := spans[docID]
+		if sp.klen == 0 {
+			slab.Append(nil)
+		} else {
+			slab.Append(raw[sp.off : sp.off+sp.klen])
+		}
+	}
+	return tableGen, nextDocID, slab, nil, nil
+}
+
+func (c *conn) materializeDocIDSlabToSegment(
+	ctx context.Context,
+	t *table,
+	snap *durable.Snapshot,
+	docIDToKey *bytemap.OrderedSlab,
+	docIDDead []uint64,
+	docIDs []uint64,
+) (query.Source, error) {
+	if len(docIDs) == 0 {
+		return query.FromSnapshot(store.Snapshot{}), nil
+	}
+	c.pointDocs.Reset()
+	document := c.pointRaw[:0]
+	for i, docID := range docIDs {
+		if i&31 == 0 {
+			if err := contextCheckpoint(ctx); err != nil {
+				c.pointRaw = document
+				c.pointDocs.Reset()
+				return query.Source{}, err
+			}
+		}
+		key := docIDSlabKey(docIDToKey, docIDDead, docID)
+		if len(key) == 0 {
+			continue
+		}
+		var found bool
+		var err error
+		document, found, err = snapshotAppendRawForTable(t, snap, document[:0], key)
+		if err != nil {
+			c.pointRaw = document
+			c.pointDocs.Reset()
+			return query.Source{}, err
+		}
+		if !found {
+			continue
+		}
+		if _, err := c.pointDocs.Append(document); err != nil {
+			c.pointRaw = document
+			c.pointDocs.Reset()
+			return query.Source{}, err
+		}
+	}
+	c.pointRaw = document
+	return query.FromSegment(&c.pointDocs), nil
+}
+
 func (e *pgftsIndexEntry) binarySearchBaseKeyLocked(key []byte) uint64 {
-	ks := byteview.String(key)
 	lo, hi := 1, e.docIDBaseSorted+1
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
 		p := mid
-		for p < hi && e.docIDToKey[p] == "" {
+		for p < hi && len(docIDSlabKey(e.docIDToKey, e.docIDDead, uint64(p))) == 0 {
 			p++
 		}
 		if p == hi {
 			hi = mid
 			continue
 		}
-		k := e.docIDToKey[p]
-		if k < ks {
+		cmp := bytes.Compare(e.docIDToKey.Get(p), key)
+		if cmp < 0 {
 			lo = p + 1
-		} else if k > ks {
+		} else if cmp > 0 {
 			hi = mid
 		} else {
 			return uint64(p)
@@ -727,7 +912,7 @@ func (e *pgftsIndexEntry) lookupDocIDNoTINLocked(key []byte) uint64 {
 		// All live documents reside solely in bp128DeltaKeys; skip keyToDocID allocation.
 		return 0
 	}
-	if len(e.docIDToKey) > 1 {
+	if e.docIDToKey != nil && e.docIDToKey.Len() > 1 {
 		e.ensureKeyMapLocked()
 		id, _ := e.keyToDocID.Get(key)
 		return id
@@ -739,8 +924,8 @@ func (e *pgftsIndexEntry) killBP128DeltaIDLocked(oldID uint64, key []byte) {
 	if oldID == 0 {
 		return
 	}
-	if int(oldID) < len(e.docIDToKey) {
-		e.docIDToKey[oldID] = ""
+	if e.docIDToKey != nil && int(oldID) < e.docIDToKey.Len() {
+		e.docIDDead = bitsetSet(e.docIDDead, oldID)
 	}
 	if e.bp128DeltaKeys != nil {
 		e.bp128DeltaKeys.Delete(key)
@@ -753,23 +938,6 @@ func (e *pgftsIndexEntry) killBP128DeltaIDLocked(oldID uint64, key []byte) {
 	delta.Kill(bpID, e.bp128.DocLen(bpID))
 	e.bp128HasDead = true
 	e.deadDocs++
-}
-
-func (e *pgftsIndexEntry) internKeyLocked(key []byte) string {
-	n := len(key)
-	if n == 0 {
-		return ""
-	}
-	if cap(e.keyArena)-len(e.keyArena) < n {
-		capSize := 4096
-		if n > capSize {
-			capSize = n
-		}
-		e.keyArena = make([]byte, 0, capSize)
-	}
-	start := len(e.keyArena)
-	e.keyArena = append(e.keyArena, key...)
-	return byteview.String(e.keyArena[start : start+n : start+n])
 }
 
 func (e *pgftsIndexEntry) upsertDeltaTSVLocked(key []byte, tsv *pgfts.TSVector, knownNew bool) {
@@ -786,8 +954,7 @@ func (e *pgftsIndexEntry) upsertDeltaTSVLocked(key []byte, tsv *pgfts.TSVector, 
 	}
 	e.nextDocID++
 	docID := e.nextDocID
-	ownedKey := e.internKeyLocked(key)
-	e.docIDToKey = append(e.docIDToKey, ownedKey)
+	e.docIDToKey.Append(key)
 	if e.bp128DeltaKeys == nil {
 		e.bp128DeltaKeys = bytemap.NewTable[uint64](64)
 	}
@@ -933,8 +1100,7 @@ func (e *pgftsIndexEntry) upsertDeltaDocLocked(key []byte, doc []byte, knownNew 
 	}
 	e.nextDocID++
 	docID := e.nextDocID
-	ownedKey := e.internKeyLocked(key)
-	e.docIDToKey = append(e.docIDToKey, ownedKey)
+	e.docIDToKey.Append(key)
 	if e.bp128DeltaKeys == nil {
 		e.bp128DeltaKeys = bytemap.NewTable[uint64](64)
 	}
@@ -1063,8 +1229,7 @@ func (e *pgftsIndexEntry) rebuildBP128Locked(t *table) error {
 	e.bp128DirtyOps = 0
 	e.bp128Delta = nil
 	e.bp128DeltaKeys = nil
-	e.keyArena = nil
-	e.docIDBaseSorted = sortedDocIDKeyPrefix(e.docIDToKey)
+	e.docIDBaseSorted = sortedDocIDKeyPrefix(e.docIDToKey, e.docIDDead)
 	return nil
 }
 
@@ -1084,7 +1249,8 @@ func (d *database) rebuildPGFTSEntryLocked(e *pgftsIndexEntry, t *table) error {
 func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error {
 	e.nextDocID = 0
 	e.deadDocs = 0
-	e.docIDToKey = make([]string, 1)
+	e.docIDToKey = resetDocIDKeySlab(e.docIDToKey)
+	e.docIDDead = e.docIDDead[:0]
 	e.keyToDocID = nil
 	e.idx = nil
 	e.bp128DocIDs = nil
@@ -1095,7 +1261,6 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 	e.bp128DirtyOps = 0
 	e.bp128Delta = nil
 	e.bp128DeltaKeys = nil
-	e.keyArena = nil
 	e.docIDBaseSorted = 0
 	builder := pgfts.NewBP128Builder(pgfts.ConfigSimple)
 	if t == nil || t.collection == nil {
@@ -1112,8 +1277,6 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 		return err
 	}
 	defer snap.Close()
-	var prevKey string
-	hasPrev := false
 	sorted := true
 	err = rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
 		var hasStr bool
@@ -1128,14 +1291,11 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 		if len(e.tsvScratch.Entries) == 0 {
 			return nil
 		}
-		ownedKey := e.internKeyLocked(key)
-		if hasPrev && ownedKey <= prevKey {
+		if sorted && e.nextDocID > 0 && bytes.Compare(key, e.docIDToKey.Get(int(e.nextDocID))) <= 0 {
 			sorted = false
 		}
-		prevKey = ownedKey
-		hasPrev = true
 		e.nextDocID++
-		e.docIDToKey = append(e.docIDToKey, ownedKey)
+		e.docIDToKey.Append(key)
 		builder.AddTSVector(&e.tsvScratch)
 		return nil
 	})
@@ -1261,8 +1421,7 @@ func (e *pgftsIndexEntry) upsertDocLocked(key []byte, doc []byte) {
 	}
 	e.nextDocID++
 	docID := e.nextDocID
-	ownedKey := e.internKeyLocked(key)
-	e.docIDToKey = append(e.docIDToKey, ownedKey)
+	e.docIDToKey.Append(key)
 	e.keyToDocID.Put(key, docID)
 	e.idx.AddBytes(tin.DocID(docID), tokens)
 	e.bp128Stale = true
@@ -1276,8 +1435,8 @@ func (e *pgftsIndexEntry) deleteKeyLocked(key []byte) {
 	if !exists {
 		return
 	}
-	if int(oldID) < len(e.docIDToKey) {
-		e.docIDToKey[oldID] = ""
+	if e.docIDToKey != nil && int(oldID) < e.docIDToKey.Len() {
+		e.docIDDead = bitsetSet(e.docIDDead, oldID)
 	}
 	e.idx.Remove(tin.DocID(oldID))
 	e.markBP128DeadLocked(oldID)
@@ -1449,7 +1608,8 @@ func (d *database) pgftsOnTruncateTableLocked(tableName string, t *table) {
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.deadDocs = 0
-		e.docIDToKey = make([]string, 1)
+		e.docIDToKey = resetDocIDKeySlab(e.docIDToKey)
+		e.docIDDead = nil
 		e.keyToDocID = bytemap.NewTable[uint64](0)
 		e.idx = tin.NewIndexWithAnalyzer(tin.AnalyzerDefault)
 		e.setBP128Locked(pgfts.NewBP128Builder(pgfts.ConfigSimple).Build())
@@ -1461,7 +1621,6 @@ func (d *database) pgftsOnTruncateTableLocked(tableName string, t *table) {
 		e.bp128DirtyOps = 0
 		e.bp128Delta = nil
 		e.bp128DeltaKeys = nil
-		e.keyArena = nil
 		e.docIDBaseSorted = 0
 		_ = e.persistLocked(tableGen, d.directorySync)
 		e.mu.Unlock()
@@ -2054,14 +2213,11 @@ func (e *pgftsIndexEntry) collectBP128MatchKeys(t *table, q *pgfts.TSQuery, dst 
 		} else {
 			continue
 		}
-		if docID == 0 || docID >= uint64(len(e.docIDToKey)) {
+		k := docIDSlabKey(e.docIDToKey, e.docIDDead, docID)
+		if len(k) == 0 {
 			continue
 		}
-		k := e.docIDToKey[docID]
-		if k == "" {
-			continue
-		}
-		out = append(out, k)
+		out = append(out, string(k))
 	}
 	_ = hasDelta
 	pgftsBP128Pool.Put(w)
@@ -2251,7 +2407,7 @@ func (c *conn) pgftsQuerySource(
 	if ownSnap {
 		defer sc.snap.Close()
 	}
-	src, err := c.materializeDocIDsToSegment(ctx, t, snap, entry.docIDToKey, docIDs)
+	src, err := c.materializeDocIDSlabToSegment(ctx, t, snap, entry.docIDToKey, entry.docIDDead, docIDs)
 	entry.mu.RUnlock()
 	if err != nil {
 		return query.Source{}, false, err

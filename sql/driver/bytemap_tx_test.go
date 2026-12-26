@@ -56,7 +56,7 @@ func TestBytemapRangeIndexKeyAndPartRoundTrip(t *testing.T) {
 	e1 := &rangeIndexEntry{
 		meta:        rangeIndexMeta{Kind: "gist", Name: "idx_r"},
 		mapPath:     filepath.Join(dir, "r.vrmap"),
-		docIDToKey:  make([]string, 1),
+		docIDToKey:  newDocIDKeySlab(1, 0),
 		partSlab:    bytemap.NewOrderedSlab(0, 0),
 		docPartSlot: make([]int32, 1),
 		keyMap:      bytemap.NewTable[uint64](16),
@@ -65,7 +65,7 @@ func TestBytemapRangeIndexKeyAndPartRoundTrip(t *testing.T) {
 	for i := uint64(1); i <= 16; i++ {
 		k := fmt.Sprintf("row-%03d", i)
 		e1.nextDocID = i
-		e1.docIDToKey = append(e1.docIDToKey, k)
+		e1.docIDToKey.Append(byteview.Bytes(k))
 		e1.keyMap.Put(byteview.Bytes(k), i)
 	}
 	// Delete one entry to verify tombstoned/deleted keys are omitted from disk.
@@ -84,11 +84,11 @@ func TestBytemapRangeIndexKeyAndPartRoundTrip(t *testing.T) {
 		t.Fatalf("v1 reload entry mismatch: idToKey[5]=%q row-007=%d", idToKey[5], keyToID["row-007"])
 	}
 
-	// 2. v2 map format (exclude) persists and reloads partSlab + docPartSlot + keyMap.
+	// 2. v2 map format (exclude) persists and reloads docIDToKey + partSlab + docPartSlot + keyMap.
 	e2 := &rangeIndexEntry{
 		meta:        rangeIndexMeta{Kind: "exclude", Name: "excl_r"},
 		mapPath:     filepath.Join(dir, "ex.vrmap"),
-		docIDToKey:  make([]string, 1),
+		docIDToKey:  newDocIDKeySlab(1, 0),
 		partSlab:    bytemap.NewOrderedSlab(16, 256),
 		docPartSlot: make([]int32, 1),
 		keyMap:      bytemap.NewTable[uint64](16),
@@ -98,7 +98,7 @@ func TestBytemapRangeIndexKeyAndPartRoundTrip(t *testing.T) {
 		k := fmt.Sprintf("ev-%03d", i)
 		pk := fmt.Sprintf("tenant-%d", i%3)
 		e2.nextDocID = i
-		e2.docIDToKey = append(e2.docIDToKey, k)
+		e2.docIDToKey.Append(byteview.Bytes(k))
 		e2.keyMap.Put(byteview.Bytes(k), i)
 		e2.setDocPart(i, []byte(pk))
 	}
@@ -119,8 +119,8 @@ func TestBytemapRangeIndexKeyAndPartRoundTrip(t *testing.T) {
 	if got := rSlab.Get(int(rSlots[3] - 1)); !bytes.Equal(got, []byte("tenant-updated-000299")) {
 		t.Fatalf("v2 partKey[3] = %q, want tenant-updated-000299", got)
 	}
-	if gotID, ok := rMap.Get([]byte("ev-010")); !ok || gotID != 10 || rKeys[10] != "ev-010" {
-		t.Fatalf("v2 keyMap[ev-010] = (%d, %v), key=%q", gotID, ok, rKeys[10])
+	if gotID, ok := rMap.Get([]byte("ev-010")); !ok || gotID != 10 || !bytes.Equal(rKeys.Get(10), []byte("ev-010")) {
+		t.Fatalf("v2 keyMap[ev-010] = (%d, %v), key=%q", gotID, ok, rKeys.Get(10))
 	}
 
 	// Warm 0 allocs/run lookup gate on keyMap.Get + getDocPart.
