@@ -8,6 +8,13 @@ import "strings"
 // (health checks, polls, dashboard refreshes).
 const simpleCacheMaxEntries = 16
 
+// simpleCacheMaxSQLBytes bounds the SQL length eligible for the simple-query
+// preparation cache. Larger statements (such as unique multi-row INSERT ...
+// VALUES batches) are rarely repeated verbatim and would otherwise clone the
+// full SQL text, pin up to simpleCacheMaxEntries parsed trees open, and starve
+// parser arena reuse.
+const simpleCacheMaxSQLBytes = 4 << 10
+
 // cachedSimple returns the reusable simple preparation for text, or nil.
 // A stored statement has wire parameters only when text is a shape, see
 // simpleShape. A hit skips protocol classification, parameter rewriting, semantic compilation,
@@ -57,10 +64,11 @@ func (s *session) prepareSimple(text string) (stmt *prepared, release func(), er
 // simpleCacheInput owns a bounded source before handing it to any backend
 // compiler. Whether the preparation is a runtime statement, has wire
 // parameters, and is reusable is known only after compilation; those checks
-// decide whether this owned source enters the cache. Inputs too large even for
-// the prepared-input budget stay on the ordinary borrowed path.
+// decide whether this owned source enters the cache. Inputs above
+// simpleCacheMaxSQLBytes or too large for the prepared-input budget stay on
+// the ordinary borrowed path without cloning.
 func simpleCacheInput(text string) (string, bool) {
-	if preparedInputCharge("", text, 0) > maxPreparedInputBytes {
+	if len(text) > simpleCacheMaxSQLBytes || preparedInputCharge("", text, 0) > maxPreparedInputBytes {
 		return text, false
 	}
 	return strings.Clone(text), true
@@ -71,6 +79,9 @@ func simpleCacheInput(text string) (string, bool) {
 // the statement was stored; over-budget statements simply run uncached, so
 // caching can never fail a query that would otherwise succeed.
 func (s *session) storeSimple(text string, stmt *prepared) bool {
+	if len(text) > simpleCacheMaxSQLBytes {
+		return false
+	}
 	evicted := false
 	if old, ok := s.simpleCache[text]; ok {
 		// A generation boundary retired this entry; drop it before the

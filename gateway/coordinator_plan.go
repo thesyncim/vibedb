@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -327,19 +328,23 @@ func coordinatorEquivContradictory(stmt *sqlast.SelectStmt, args []any) bool {
 		}
 	}
 	eq := queryplanner.NewEquivClasses()
-	colIDs := make(map[string]queryplanner.ColumnID)
+	var colIDs bytemap.Table[queryplanner.ColumnID]
+	var stackKey [128]byte
+	keyBuf := stackKey[:0]
 	nextID := queryplanner.ColumnID(1)
 	internCol := func(path *sqlast.PathExpr) (queryplanner.ColumnID, bool) {
 		if path == nil || path.MergedUsing != 0 || len(path.Segments) == 0 {
 			return 0, false
 		}
-		key := strconv.Itoa(path.Source) + ":" + string(path.AppendPointer(nil))
-		if id, ok := colIDs[key]; ok {
+		keyBuf = strconv.AppendInt(keyBuf[:0], int64(path.Source), 10)
+		keyBuf = append(keyBuf, ':')
+		keyBuf = path.AppendPointer(keyBuf)
+		if id, ok := colIDs.Get(keyBuf); ok {
 			return id, true
 		}
 		id := nextID
 		nextID++
-		colIDs[key] = id
+		colIDs.Put(keyBuf, id)
 		return id, true
 	}
 	for i := 1; i < len(stmt.From); i++ {
@@ -593,19 +598,13 @@ func coordinatorLocalSourceFiltersWithStatus(stmt *sqlast.SelectStmt, args []any
 		clauses []string
 		params  []shardservice.Param
 	}
-	type eqKey struct {
-		table string
-		col   string
-		kind  shardservice.ParamKind
-		text  string
-		bval  bool
-	}
 	type srcCol struct {
 		src int
 		col string
 	}
 	byTable := make(map[string]*builder)
-	seenEq := make(map[eqKey]bool)
+	var seenEq bytemap.Set
+	var eqKeyBuf [128]byte
 	propagatedConsts := make(map[srcCol]shardservice.Param)
 	hasPushedDirect := make([]bool, len(stmt.From))
 	unpushedLocal := make([]bool, len(stmt.From))
@@ -627,17 +626,19 @@ func coordinatorLocalSourceFiltersWithStatus(stmt *sqlast.SelectStmt, args []any
 		if tableCount[table] != 1 {
 			return
 		}
-		ek := eqKey{
-			table: table,
-			col:   colKey,
-			kind:  param.Kind,
-			text:  string(param.Bytes),
-			bval:  param.Bool,
+		kb := append(eqKeyBuf[:0], table...)
+		kb = append(kb, 0)
+		kb = append(kb, colKey...)
+		kb = append(kb, 0, byte(param.Kind))
+		if param.Bool {
+			kb = append(kb, 1)
+		} else {
+			kb = append(kb, 0)
 		}
-		if seenEq[ek] {
+		kb = append(kb, param.Bytes...)
+		if !seenEq.Add(kb) {
 			return
 		}
-		seenEq[ek] = true
 		addClause(table, quoteSQLIdentifier(colKey)+" = ?", []shardservice.Param{param})
 		if recordDirect {
 			hasPushedDirect[src] = true

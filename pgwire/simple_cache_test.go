@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
@@ -183,5 +184,84 @@ func TestTypedResultsToggleNoStatementBytesOrShareConnectionsLeak(t *testing.T) 
 	srv.Close()
 	if used := ledger.Connections.Used(); used != 0 {
 		t.Fatalf("ShareConnections.Used() after server Close = %d, want 0", used)
+	}
+}
+
+func TestSimpleCacheSkipsOversizedSQL(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("INSERT INTO users (id, name) VALUES ")
+	for i := range 250 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "('bulk-%04d','user-%04d-padding-text')", i, i)
+	}
+	bigSQL := b.String()
+	if len(bigSQL) <= simpleCacheMaxSQLBytes {
+		t.Fatalf("test SQL len = %d, want > %d", len(bigSQL), simpleCacheMaxSQLBytes)
+	}
+
+	if got, owns := simpleCacheInput(bigSQL); owns || got != bigSQL {
+		t.Fatalf("simpleCacheInput owned oversized SQL: owns=%v", owns)
+	}
+
+	var s session
+	if stored := s.storeSimple(bigSQL, &prepared{}); stored {
+		t.Fatalf("storeSimple unexpectedly cached oversized SQL")
+	}
+	if len(s.simpleCache) != 0 || len(s.simpleOrder) != 0 || s.statementBytes != 0 {
+		t.Fatalf("oversized storeSimple mutated session cache: cache=%d order=%d bytes=%d",
+			len(s.simpleCache), len(s.simpleOrder), s.statementBytes)
+	}
+
+	srv := newTestServer(t, Options{})
+	c := dial(t, srv)
+	c.startup(map[string]string{"user": "tester", "database": "app"})
+
+	requireWireOK(t, c.query(`CREATE TABLE bulk_cache_probe (id STRING PRIMARY KEY, name STRING)`))
+	requireWireOK(t, c.query(`DISCARD ALL`))
+	var ins strings.Builder
+	ins.WriteString("INSERT INTO bulk_cache_probe (id, name) VALUES ")
+	for i := range 200 {
+		if i > 0 {
+			ins.WriteByte(',')
+		}
+		fmt.Fprintf(&ins, "('id-%04d','payload-value-%04d-extra')", i, i)
+	}
+	if ins.Len() <= simpleCacheMaxSQLBytes {
+		t.Fatalf("insert SQL len = %d, want > %d", ins.Len(), simpleCacheMaxSQLBytes)
+	}
+	requireWireOK(t, c.query(ins.String()))
+
+	srv.mu.Lock()
+	var gotCache, gotBytes int
+	var gotKeys []string
+	for _, sess := range srv.sessions {
+		gotCache += len(sess.simpleCache)
+		gotBytes += sess.statementBytes
+		for k := range sess.simpleCache {
+			gotKeys = append(gotKeys, k)
+		}
+	}
+	srv.mu.Unlock()
+	c.terminate()
+	srv.Close()
+	if gotCache != 0 {
+		t.Fatalf("simpleCache retained %d entries after oversized INSERT (keys=%q)", gotCache, gotKeys)
+	}
+	if gotBytes != 0 {
+		t.Fatalf("statementBytes = %d after oversized INSERT, want 0", gotBytes)
+	}
+}
+
+func BenchmarkSimpleCacheInputOversized(b *testing.B) {
+	bigSQL := "INSERT INTO items (id, note) VALUES " + strings.Repeat("('k','0123456789abcdef'),", 260) + "('last','end')"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, owns := simpleCacheInput(bigSQL)
+		if owns {
+			b.Fatal("expected oversized SQL to bypass clone")
+		}
 	}
 }

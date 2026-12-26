@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -120,10 +122,11 @@ func ValidateClusterCreateTableForeignKeys(snap *Snapshot, create *sqlast.Create
 	if create == nil {
 		return nil
 	}
-	colSet := make(map[string]struct{}, len(create.Columns))
+	colSet := bytemap.NewSet(len(create.Columns))
+	var ptrBuf [128]byte
 	for i := range create.Columns {
 		if create.Columns[i].Path != nil {
-			colSet[string(create.Columns[i].Path.AppendPointer(nil))] = struct{}{}
+			colSet.Add(create.Columns[i].Path.AppendPointer(ptrBuf[:0]))
 		}
 	}
 	selfUniqueSets := make([][]string, 0, 1+len(create.UniqueConstraints))
@@ -165,9 +168,9 @@ func ValidateClusterCreateTableForeignKeys(snap *Snapshot, create *sqlast.Create
 		if len(childPtrs) < 1 || len(childPtrs) > 4 {
 			return fmt.Errorf("%w: foreign key must specify between 1 and 4 columns", sqldriver.ErrInvalidForeignKey)
 		}
-		if len(colSet) > 0 {
+		if colSet.Len() > 0 {
 			for _, cp := range childPtrs {
-				if _, exists := colSet[cp]; !exists {
+				if !colSet.Has(appendStringKey(ptrBuf[:0], cp)) {
 					return fmt.Errorf("%w: column %q referenced in foreign key constraint does not exist",
 						query.ErrUndefinedColumn, unescapePointerColumn(cp))
 				}
@@ -507,9 +510,9 @@ func (e *Executor) validateClusterForeignKeysAutocommit(
 			continue
 		}
 		var foundBits uint16
-		var found map[string]struct{}
+		var found *bytemap.Set
 		if len(distinct) > 16 {
-			found = make(map[string]struct{}, len(distinct))
+			found = bytemap.NewSet(len(distinct))
 		}
 		batchSize := fkCompositeBatchLimit(len(refCols))
 		if batchSize == 0 || batchSize > len(tuples) {
@@ -544,20 +547,22 @@ func (e *Executor) validateClusterForeignKeysAutocommit(
 				}
 				return queryErr
 			}
+			var keyBuf [128]byte
 			for row := range res.Rows.Len() {
 				if _, key, ok := rowToScalarTuple(&res.Rows, row, len(refCols)); ok {
 					if found != nil {
-						found[key] = struct{}{}
+						found.Add(appendStringKey(keyBuf[:0], key))
 					} else if idx := slices.Index(distinct, key); idx >= 0 {
 						foundBits |= 1 << uint(idx)
 					}
 				}
 			}
 		}
+		var keyBuf [128]byte
 		for i, key := range distinct {
 			var hit bool
 			if found != nil {
-				_, hit = found[key]
+				hit = found.Has(appendStringKey(keyBuf[:0], key))
 			} else {
 				hit = foundBits&(1<<uint(i)) != 0
 			}
@@ -570,34 +575,45 @@ func (e *Executor) validateClusterForeignKeysAutocommit(
 	return nil
 }
 
+func slabContainsBytes(slab *bytemap.OrderedSlab, key []byte) bool {
+	n := slab.Len()
+	for i := range n {
+		if bytes.Equal(slab.Get(i), key) {
+			return true
+		}
+	}
+	return false
+}
+
 func distinctScalarTuples(tuples [][]distribution.Scalar) [][]distribution.Scalar {
-	var keysBuf [16]string
-	keys := keysBuf[:0]
-	var seen map[string]struct{}
+	var stackKey [128]byte
+	keyBuf := stackKey[:0]
+	var slab bytemap.OrderedSlab
+	var seen *bytemap.Set
 	out := make([][]distribution.Scalar, 0, len(tuples))
 	for _, tup := range tuples {
 		if len(tup) == 0 {
 			continue
 		}
-		key, err := canonicalScalarTupleKey(tup)
+		var err error
+		keyBuf, err = distribution.CurrentTupleCodec.AppendTuple(keyBuf[:0], tup)
 		if err != nil {
 			continue
 		}
 		if seen != nil {
-			if _, dup := seen[key]; dup {
+			if !seen.Add(keyBuf) {
 				continue
 			}
-			seen[key] = struct{}{}
-		} else if slices.Contains(keys, key) {
+		} else if slabContainsBytes(&slab, keyBuf) {
 			continue
-		} else if len(keys) < len(keysBuf) {
-			keys = append(keys, key)
+		} else if slab.Len() < 16 {
+			slab.Append(keyBuf)
 		} else {
-			seen = make(map[string]struct{}, len(tuples))
-			for _, k := range keys {
-				seen[k] = struct{}{}
+			seen = bytemap.NewSet(len(tuples))
+			for i := range slab.Len() {
+				seen.Add(slab.Get(i))
 			}
-			seen[key] = struct{}{}
+			seen.Add(keyBuf)
 		}
 		out = append(out, tup)
 	}
@@ -763,18 +779,23 @@ func (e *Executor) validateClusterForeignKeysOnUpdateAutocommit(
 		if err != nil {
 			return err
 		}
-		var newKeys map[string]struct{}
+		var newKeys *bytemap.Set
+		var stackOld [128]byte
+		var stackNew [128]byte
+		oldKeyBuf := stackOld[:0]
+		newKeyBuf := stackNew[:0]
 		if ref.fk.OnUpdate == sqlast.ReferentialNoAction {
-			newKeys = make(map[string]struct{}, len(updates))
+			newKeys = bytemap.NewSet(len(updates))
 			for _, u := range updates {
 				if newTuple, ok, extErr := extractScalarTuple(u.newDoc, refPtrs); extErr == nil && ok {
-					if key, kErr := canonicalScalarTupleKey(newTuple); kErr == nil {
-						newKeys[key] = struct{}{}
+					var kErr error
+					if newKeyBuf, kErr = distribution.CurrentTupleCodec.AppendTuple(newKeyBuf[:0], newTuple); kErr == nil {
+						newKeys.Add(newKeyBuf)
 					}
 				}
 			}
 		}
-		seenOld := make(map[string]struct{}, len(updates))
+		seenOld := bytemap.NewSet(len(updates))
 		tuples := make([][]distribution.Scalar, 0, len(updates))
 		for _, u := range updates {
 			oldTuple, oldFound, extErr := extractScalarTuple(u.oldDoc, refPtrs)
@@ -784,7 +805,8 @@ func (e *Executor) validateClusterForeignKeysOnUpdateAutocommit(
 			if !oldFound {
 				continue
 			}
-			oldKey, kErr := canonicalScalarTupleKey(oldTuple)
+			var kErr error
+			oldKeyBuf, kErr = distribution.CurrentTupleCodec.AppendTuple(oldKeyBuf[:0], oldTuple)
 			if kErr != nil {
 				return kErr
 			}
@@ -793,23 +815,23 @@ func (e *Executor) validateClusterForeignKeysOnUpdateAutocommit(
 				return extErr
 			}
 			if newFound {
-				newKey, nkErr := canonicalScalarTupleKey(newTuple)
+				var nkErr error
+				newKeyBuf, nkErr = distribution.CurrentTupleCodec.AppendTuple(newKeyBuf[:0], newTuple)
 				if nkErr != nil {
 					return nkErr
 				}
-				if newKey == oldKey {
+				if bytes.Equal(newKeyBuf, oldKeyBuf) {
 					continue
 				}
 			}
 			if newKeys != nil {
-				if _, stillPresent := newKeys[oldKey]; stillPresent {
+				if newKeys.Has(oldKeyBuf) {
 					continue
 				}
 			}
-			if _, dup := seenOld[oldKey]; dup {
+			if !seenOld.Add(oldKeyBuf) {
 				continue
 			}
-			seenOld[oldKey] = struct{}{}
 			tuples = append(tuples, oldTuple)
 		}
 		if len(tuples) == 0 {
@@ -929,7 +951,9 @@ func extractDistinctFKTuples(docs [][]byte, ptrs []vibejson.CompiledPointer) ([]
 	var stackEntries [64]vibejson.IndexEntry
 	entries := stackEntries[:]
 	var stackVals [4]distribution.Scalar
-	var seen map[string]struct{}
+	var stackKey [128]byte
+	keyBuf := stackKey[:0]
+	var seen *bytemap.Set
 	var distinct []string
 	var tuples [][]distribution.Scalar
 	var scalarSlab []distribution.Scalar
@@ -949,23 +973,23 @@ func extractDistinctFKTuples(docs [][]byte, ptrs []vibejson.CompiledPointer) ([]
 		if !complete {
 			continue
 		}
-		k, err := canonicalScalarTupleKey(vals)
+		keyBuf, err = distribution.CurrentTupleCodec.AppendTuple(keyBuf[:0], vals)
 		if err != nil {
 			return nil, nil, err
 		}
 		if seen != nil {
-			if _, dup := seen[k]; dup {
+			if !seen.Add(keyBuf) {
 				continue
 			}
-			seen[k] = struct{}{}
-		} else if slices.Contains(distinct, k) {
+		} else if containsStringBytes(distinct, keyBuf) {
 			continue
 		} else if len(distinct) >= 16 {
-			seen = make(map[string]struct{}, max(len(docs), len(distinct)*2))
+			seen = bytemap.NewSet(max(len(docs), len(distinct)*2))
+			var tmpBuf [128]byte
 			for _, existing := range distinct {
-				seen[existing] = struct{}{}
+				seen.Add(appendStringKey(tmpBuf[:0], existing))
 			}
-			seen[k] = struct{}{}
+			seen.Add(keyBuf)
 		}
 		if distinct == nil {
 			distinct = make([]string, 0, len(docs))
@@ -974,10 +998,29 @@ func extractDistinctFKTuples(docs [][]byte, ptrs []vibejson.CompiledPointer) ([]
 		}
 		start := len(scalarSlab)
 		scalarSlab = append(scalarSlab, vals...)
-		distinct = append(distinct, k)
+		distinct = append(distinct, string(keyBuf))
 		tuples = append(tuples, scalarSlab[start:start+len(vals):start+len(vals)])
 	}
 	return distinct, tuples, nil
+}
+
+func containsStringBytes(xs []string, b []byte) bool {
+	for _, s := range xs {
+		if len(s) != len(b) {
+			continue
+		}
+		match := true
+		for i := range len(b) {
+			if s[i] != b[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 func extractScalarTupleInto(

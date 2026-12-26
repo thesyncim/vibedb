@@ -18,6 +18,7 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -869,7 +870,7 @@ type shardColumnAnalysis struct {
 	minVal         string
 	hasMax         bool
 	maxVal         string
-	valueCounts    map[string]uint64
+	valueCounts    bytemap.Table[uint64]
 	valueMapCapped bool
 }
 
@@ -877,7 +878,7 @@ func newShardColumnAnalysis(name string) *shardColumnAnalysis {
 	return &shardColumnAnalysis{
 		name:        strings.Clone(name),
 		sketch:      newAnalyzeDistinctSketch(analyzeDistinctSketchCap),
-		valueCounts: make(map[string]uint64, 32),
+		valueCounts: *bytemap.NewTable[uint64](32),
 	}
 }
 
@@ -914,15 +915,14 @@ func (c *shardColumnAnalysis) observeRawValue(raw []byte, kind byte, scratch []b
 	c.valueBytes += uint64(len(canonicalBytes))
 	c.sketch.add(xxhash.Sum64(canonicalBytes))
 	if len(canonicalBytes) <= analyzeMaxScalarBytes {
-		if count, exists := c.valueCounts[string(canonicalBytes)]; exists {
-			c.valueCounts[string(canonicalBytes)] = count + 1
+		if ptr, exists := c.valueCounts.GetPtr(canonicalBytes); exists {
+			*ptr++
 		} else if !c.valueMapCapped {
-			owned := string(canonicalBytes)
-			c.valueCounts[owned] = 1
-			if len(c.valueCounts) >= analyzeMaxTrackedValues {
+			c.valueCounts.Put(canonicalBytes, 1)
+			if c.valueCounts.Len() >= analyzeMaxTrackedValues {
 				c.valueMapCapped = true
 			}
-			c.updateMinMax(owned)
+			c.updateMinMax(string(canonicalBytes))
 		} else {
 			c.updateMinMax(string(canonicalBytes))
 		}
@@ -1300,9 +1300,10 @@ func (e *Executor) analyzeShard(
 
 	// Full JSON document scan: exact physical RowBytes and automatic column discovery.
 	colList := make([]*shardColumnAnalysis, 0, len(result.columns))
-	colIdx := make(map[string]int, len(result.columns))
+	colIdx := bytemap.NewTable[int](len(result.columns))
+	var colKeyBuf [128]byte
 	for _, col := range targetCols {
-		colIdx[col] = len(colList)
+		colIdx.Put(appendStringKey(colKeyBuf[:0], col), len(colList))
 		colList = append(colList, result.columns[col])
 	}
 	seen := make([]uint64, (analyzeMaxDiscoveredColumns+63)/64)
@@ -1320,7 +1321,7 @@ func (e *Executor) analyzeShard(
 		clear(seen)
 
 		scanAnalyzeTopLevelJSONObject(doc, func(key, rawVal []byte, kind byte) {
-			idx, ok := colIdx[string(key)]
+			idx, ok := colIdx.Get(key)
 			if !ok {
 				if !allowDiscovery || len(colList) >= analyzeMaxDiscoveredColumns {
 					return
@@ -1330,7 +1331,7 @@ func (e *Executor) analyzeShard(
 				ca.scannedNulls = result.scannedRows - 1
 				result.columns[ca.name] = ca
 				idx = len(colList)
-				colIdx[ca.name] = idx
+				colIdx.Put(key, idx)
 				colList = append(colList, ca)
 				if idx/64 >= len(seen) {
 					seen = append(seen, 0)
@@ -1476,8 +1477,8 @@ func mergeColumnAcrossShards(
 		weightedValBytes float64
 		hasMin, hasMax   bool
 		minVal, maxVal   string
-		weightedValues   = make(map[string]float64, 64)
-		rawSampleCounts  = make(map[string]uint64, 64)
+		weightedValues   = bytemap.NewTable[float64](64)
+		rawSampleCounts  = bytemap.NewTable[uint64](64)
 		anyValueCapped   bool
 	)
 
@@ -1527,10 +1528,19 @@ func mergeColumnAcrossShards(
 		if ca.valueMapCapped {
 			anyValueCapped = true
 		}
-		for val, cnt := range ca.valueCounts {
-			weightedValues[val] += float64(cnt) * weight
-			rawSampleCounts[val] += cnt
-		}
+		ca.valueCounts.Iterate(func(val []byte, cnt uint64) bool {
+			if wp, ok := weightedValues.GetPtr(val); ok {
+				*wp += float64(cnt) * weight
+			} else {
+				weightedValues.Put(val, float64(cnt)*weight)
+			}
+			if rp, ok := rawSampleCounts.GetPtr(val); ok {
+				*rp += cnt
+			} else {
+				rawSampleCounts.Put(val, cnt)
+			}
+			return true
+		})
 	}
 
 	var totalNonNull uint64
@@ -1559,13 +1569,14 @@ func mergeColumnAcrossShards(
 	} else {
 		sampleEst := mergedSketch.estimate(float64(max(totalScannedNN, 1)))
 		singletons := 0.0
-		for _, cnt := range rawSampleCounts {
+		rawSampleCounts.Iterate(func(_ []byte, cnt uint64) bool {
 			if cnt == 1 {
 				singletons++
 			}
-		}
-		if anyValueCapped && sampleEst.Value > float64(len(rawSampleCounts)) {
-			singletons += sampleEst.Value - float64(len(rawSampleCounts))
+			return true
+		})
+		if anyValueCapped && sampleEst.Value > float64(rawSampleCounts.Len()) {
+			singletons += sampleEst.Value - float64(rawSampleCounts.Len())
 		}
 		distinct = scaleSampledDistinct(sampleEst, float64(totalScannedNN), float64(totalNonNull), singletons)
 	}
@@ -1574,8 +1585,9 @@ func mergeColumnAcrossShards(
 	var mostCommon []ValueFrequency
 	var histogram []HistogramBucket
 	if totalNonNull > 0 && nonNullFrac > 0 {
-		mostCommon = buildAnalyzeMostCommon(weightedValues, nonNullFrac, float64(totalNonNull), distinct.Value, allCensus && !anyValueCapped)
-		histogram = buildAnalyzeHistogram(weightedValues, nonNullFrac, distinct.Value, hasMin, minVal, hasMax, maxVal)
+		entries, totalWeight := collectWeightedScalarEntries(weightedValues)
+		mostCommon = buildAnalyzeMostCommon(entries, totalWeight, nonNullFrac, float64(totalNonNull), distinct.Value, allCensus && !anyValueCapped)
+		histogram = buildAnalyzeHistogram(entries, totalWeight, weightedValues, nonNullFrac, distinct.Value, hasMin, minVal, hasMax, maxVal)
 	}
 
 	// GroupStatistics distinct includes NULL as one group when NULLs exist.
@@ -1670,11 +1682,12 @@ func countShardSingletons(ca *shardColumnAnalysis) float64 {
 		return 0
 	}
 	var f1 float64
-	for _, cnt := range ca.valueCounts {
+	ca.valueCounts.Iterate(func(_ []byte, cnt uint64) bool {
 		if cnt == 1 {
 			f1++
 		}
-	}
+		return true
+	})
 	return f1
 }
 
@@ -1683,26 +1696,32 @@ type weightedScalarEntry struct {
 	weight float64
 }
 
+func collectWeightedScalarEntries(weightedValues *bytemap.Table[float64]) ([]weightedScalarEntry, float64) {
+	if weightedValues == nil || weightedValues.Len() == 0 {
+		return nil, 0
+	}
+	var totalWeight float64
+	entries := make([]weightedScalarEntry, 0, weightedValues.Len())
+	weightedValues.Iterate(func(val []byte, w float64) bool {
+		if w <= 0 {
+			return true
+		}
+		totalWeight += w
+		entries = append(entries, weightedScalarEntry{value: string(val), weight: w})
+		return true
+	})
+	return entries, totalWeight
+}
+
 func buildAnalyzeMostCommon(
-	weightedValues map[string]float64,
+	entries []weightedScalarEntry,
+	totalWeight float64,
 	nonNullFrac float64,
 	totalNonNull float64,
 	distinct float64,
 	exactMap bool,
 ) []ValueFrequency {
-	if len(weightedValues) == 0 || nonNullFrac <= 0 {
-		return nil
-	}
-	var totalWeight float64
-	entries := make([]weightedScalarEntry, 0, len(weightedValues))
-	for val, w := range weightedValues {
-		if w <= 0 {
-			continue
-		}
-		totalWeight += w
-		entries = append(entries, weightedScalarEntry{value: val, weight: w})
-	}
-	if totalWeight <= 0 {
+	if len(entries) == 0 || totalWeight <= 0 || nonNullFrac <= 0 {
 		return nil
 	}
 	slices.SortFunc(entries, func(a, b weightedScalarEntry) int {
@@ -1749,7 +1768,9 @@ func buildAnalyzeMostCommon(
 }
 
 func buildAnalyzeHistogram(
-	weightedValues map[string]float64,
+	entries []weightedScalarEntry,
+	totalWeight float64,
+	weightedValues *bytemap.Table[float64],
 	nonNullFrac float64,
 	distinct float64,
 	hasMin bool,
@@ -1760,23 +1781,15 @@ func buildAnalyzeHistogram(
 	if nonNullFrac <= 0 {
 		return nil
 	}
-	// Collect sorted canonical scalar entries, anchored by exact min/max.
-	entries := make([]weightedScalarEntry, 0, len(weightedValues)+2)
-	var totalWeight float64
-	for val, w := range weightedValues {
-		if w <= 0 {
-			continue
-		}
-		totalWeight += w
-		entries = append(entries, weightedScalarEntry{value: val, weight: w})
-	}
+	// Anchor exact min/max if absent from the tracked value map.
+	var keyBuf [128]byte
 	if hasMin {
-		if _, exists := weightedValues[minVal]; !exists {
+		if weightedValues == nil || !weightedValues.Has(appendStringKey(keyBuf[:0], minVal)) {
 			entries = append(entries, weightedScalarEntry{value: minVal, weight: 0})
 		}
 	}
 	if hasMax && (!hasMin || maxVal != minVal) {
-		if _, exists := weightedValues[maxVal]; !exists {
+		if weightedValues == nil || !weightedValues.Has(appendStringKey(keyBuf[:0], maxVal)) {
 			entries = append(entries, weightedScalarEntry{value: maxVal, weight: 0})
 		}
 	}
@@ -2062,6 +2075,10 @@ func skipAnalyzeJSONValue(b []byte, i int) (int, byte) {
 		}
 		return i, 0
 	}
+}
+
+func appendStringKey(dst []byte, s string) []byte {
+	return append(dst, s...)
 }
 
 func dedupeStrings(in []string) []string {
