@@ -24,7 +24,15 @@ type ColumnarPrimaryLeafBuilder struct {
 	keyBlock  []byte
 	stripeBuf []byte
 	encoder   columnbatch.StripeEncoder
+	size      int // of the payload that EncodeBestColumnarPrimaryLeaf built last
 }
+
+// ColumnarPrimaryLeafMaxPayload is the size of the largest payload of a leaf.
+const ColumnarPrimaryLeafMaxPayload = CommonPrimaryLeafMaxExtentBytes - PageHeaderSize - PageTrailerSize
+
+// Size returns the payload size of the last EncodeBestColumnarPrimaryLeaf,
+// also when it did not fit, and 0 if there was no payload.
+func (b *ColumnarPrimaryLeafBuilder) Size() int { return b.size }
 
 // ResetScratch bounds retained temporary encodings after oversized leaf
 // attempts. No returned payload may still be in use.
@@ -126,10 +134,12 @@ func EncodeBestColumnarPrimaryLeaf(
 	if builder == nil {
 		return nil, fmt.Errorf("%w: columnar leaf builder", ErrInvalidWrite)
 	}
+	builder.size = 0
 	payloadBytes, err := BuildColumnarPrimaryLeafPayload(keys, batch, builder)
 	if err != nil {
 		return nil, err
 	}
+	builder.size = len(payloadBytes)
 	return sealColumnarPayload(dst, header, payloadBytes)
 }
 

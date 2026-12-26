@@ -809,35 +809,37 @@ func (c *Table) planColumnarPrimaryBatchTopologyCuts(
 	}
 
 	var cuts [][]byte
-	var partition func(chunk []storeio.CommonPrimaryLeafRecord) error
-	partition = func(chunk []storeio.CommonPrimaryLeafRecord) error {
-		ok, err := fits(chunk)
-		if err != nil {
-			return err
-		}
-		if ok {
-			return nil
+	// size is about how many bytes chunk takes, or 0. A chunk that is clearly
+	// too large is split without encoding it.
+	var partition func(chunk []storeio.CommonPrimaryLeafRecord, size int) error
+	partition = func(chunk []storeio.CommonPrimaryLeafRecord, size int) error {
+		if size <= storeio.ColumnarPrimaryLeafMaxPayload*5/4 {
+			ok, err := fits(chunk)
+			if ok || err != nil {
+				return err
+			}
+			size = split.scratch.builder.Size()
 		}
 		if len(chunk) < 2 {
 			return ErrDocumentTooLarge
 		}
 		mid := len(chunk) / 2
-		if err := partition(chunk[:mid]); err != nil {
+		if err := partition(chunk[:mid], size/2); err != nil {
 			return err
 		}
 		cuts = append(cuts, chunk[mid].Key)
-		return partition(chunk[mid:])
+		return partition(chunk[mid:], size/2)
 	}
 
 	mid := len(prospective) / 2
-	if err := partition(prospective[:mid]); err != nil {
+	if err := partition(prospective[:mid], 0); err != nil {
 		if errors.Is(err, ErrDocumentTooLarge) {
 			return nil, unionKeys, nil
 		}
 		return nil, nil, err
 	}
 	cuts = append(cuts, prospective[mid].Key)
-	if err := partition(prospective[mid:]); err != nil {
+	if err := partition(prospective[mid:], 0); err != nil {
 		if errors.Is(err, ErrDocumentTooLarge) {
 			return nil, unionKeys, nil
 		}
