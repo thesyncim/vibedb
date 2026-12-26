@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -249,27 +250,37 @@ func structuralFreeLocalID(leaves []structuralLeaf) (uint16, bool) {
 	return 0, false
 }
 
-// structuralFreeLocalIDs returns count distinct unused local IDs in the tablet,
-// or false when fewer than count remain.
-func structuralFreeLocalIDs(leaves []structuralLeaf, count int) ([]uint16, bool) {
+// appendStructuralFreeLocalIDs appends count distinct unused local IDs in the
+// tablet to dst, or reports false when fewer than count remain.
+func appendStructuralFreeLocalIDs(dst []uint16, leaves []structuralLeaf, count int) ([]uint16, bool) {
 	if count <= 0 {
-		return nil, true
+		return dst, true
 	}
 	var used [storeio.TabletLocalIdentityLocalCount / 64]uint64
 	for i := range leaves {
 		id := leaves[i].localID
 		used[id>>6] |= uint64(1) << (id & 63)
 	}
-	ids := make([]uint16, 0, count)
-	for id := 0; id < storeio.TabletLocalIdentityLocalCount && len(ids) < count; id++ {
+	start := len(dst)
+	dst = slices.Grow(dst, count)
+	for id := 0; id < storeio.TabletLocalIdentityLocalCount && len(dst)-start < count; id++ {
 		if used[id>>6]&(uint64(1)<<uint(id&63)) == 0 {
-			ids = append(ids, uint16(id))
+			dst = append(dst, uint16(id))
 		}
 	}
-	if len(ids) < count {
-		return nil, false
+	if len(dst)-start < count {
+		return dst[:start], false
 	}
-	return ids, true
+	return dst, true
+}
+
+// structuralFreeLocalIDs returns count distinct unused local IDs in the tablet,
+// or false when fewer than count remain.
+func structuralFreeLocalIDs(leaves []structuralLeaf, count int) ([]uint16, bool) {
+	if count <= 0 {
+		return nil, true
+	}
+	return appendStructuralFreeLocalIDs(make([]uint16, 0, count), leaves, count)
 }
 
 // splitLeafNeedsMoreParts reports whether splitting rows into parts equal
@@ -440,7 +451,13 @@ func (c *Table) stageNewPrimaryTablet(
 	if pageCount > len(anchorPages) {
 		anchorPages = make([]storeio.TransactionPage, pageCount)
 	}
-	anchorRefs := make([]storeio.PageRef, pageCount)
+	var smallRefs [4]storeio.PageRef
+	anchorRefs := smallRefs[:]
+	if pageCount > len(anchorRefs) {
+		anchorRefs = make([]storeio.PageRef, pageCount)
+	} else {
+		anchorRefs = anchorRefs[:pageCount]
+	}
 	for pageID := range pageCount {
 		logicalID, ok := storeio.GlobalTabletCatalogAnchorLogicalID(
 			tabletID, uint8(pageID),
@@ -481,11 +498,12 @@ func (c *Table) stageNewPrimaryTablet(
 		return storeio.PageRef{}, 0, err
 	}
 
-	rawRoot := make([]byte, storeio.SegmentedTabletRouterRootBytes)
-	rawLocator := make([]byte, storeio.SegmentedTabletRouterLocatorBytes)
-	rawAnchors := make(
-		[]byte, pageCount*storeio.SegmentedTabletRouterAnchorPageBytes,
-	)
+	const locatorEnd = storeio.SegmentedTabletRouterRootBytes + storeio.SegmentedTabletRouterLocatorBytes
+	anchorBytes := pageCount * storeio.SegmentedTabletRouterAnchorPageBytes
+	rawBuf := make([]byte, locatorEnd+anchorBytes)
+	rawRoot := rawBuf[:storeio.SegmentedTabletRouterRootBytes:storeio.SegmentedTabletRouterRootBytes]
+	rawLocator := rawBuf[storeio.SegmentedTabletRouterRootBytes:locatorEnd:locatorEnd]
+	rawAnchors := rawBuf[locatorEnd : locatorEnd+anchorBytes : locatorEnd+anchorBytes]
 	if _, _, _, _, err := layout.Encode(
 		rawRoot, rawLocator, rawAnchors,
 		storeio.SegmentedTabletRouterHeader{
@@ -1099,9 +1117,12 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 		// anchor (plus one new anchor only for the scalar split path when its exact
 		// encoded-byte capacity requires it), locator, and segmented root.
 		var oldAnchorRefs []storeio.PageRef
+		var singleOldAnchor [1]storeio.PageRef
+		var smallOldAnchors [4]storeio.PageRef
 		var rawRoot []byte
 		if isLocalized {
-			oldAnchorRefs = []storeio.PageRef{path.anchorRoute.Ref}
+			singleOldAnchor[0] = path.anchorRoute.Ref
+			oldAnchorRefs = singleOldAnchor[:]
 			leftLogical, logicalOK := storeio.GlobalTabletCatalogAnchorLogicalID(
 				tabletID, path.anchorRoute.PageID,
 			)
@@ -1158,7 +1179,11 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 				locatorLease.Release()
 				return openErr
 			}
-			rawRoot = make([]byte, storeio.SegmentedTabletRouterRootBytes)
+			if len(c.primaryRootScratch) >= storeio.SegmentedTabletRouterRootBytes {
+				rawRoot = c.primaryRootScratch[:storeio.SegmentedTabletRouterRootBytes]
+			} else {
+				rawRoot = make([]byte, storeio.SegmentedTabletRouterRootBytes)
+			}
 			if localized.partition != nil {
 				_, err = path.tablet.InsertLeafPartition(
 					rawRoot, locatorPage.Bytes(), leftAnchor.Bytes(), generation,
@@ -1227,8 +1252,13 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 		} else {
 			// Allocate every anchor page (COW copies of the live stable IDs, fresh
 			// for any trailing IDs), then encode the complete bounded tablet.
-			oldAnchorRefs = make([]storeio.PageRef, path.tablet.AnchorCount())
-			for rank := 0; rank < path.tablet.AnchorCount(); rank++ {
+			anchorCount := path.tablet.AnchorCount()
+			if anchorCount <= len(smallOldAnchors) {
+				oldAnchorRefs = smallOldAnchors[:anchorCount]
+			} else {
+				oldAnchorRefs = make([]storeio.PageRef, anchorCount)
+			}
+			for rank := 0; rank < anchorCount; rank++ {
 				route, routeOK := path.tablet.AnchorAt(rank)
 				if !routeOK || int(route.PageID) >= len(oldAnchorRefs) {
 					return storeio.ErrGlobalTabletCatalogCorrupt
@@ -1240,7 +1270,13 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 			if pageCount > len(anchorPages) {
 				anchorPages = make([]storeio.TransactionPage, pageCount)
 			}
-			anchorRefs := make([]storeio.PageRef, pageCount)
+			var smallRefs [4]storeio.PageRef
+			anchorRefs := smallRefs[:]
+			if pageCount > len(anchorRefs) {
+				anchorRefs = make([]storeio.PageRef, pageCount)
+			} else {
+				anchorRefs = anchorRefs[:pageCount]
+			}
 			for pageID := 0; pageID < pageCount; pageID++ {
 				logicalID, logicalOK := storeio.GlobalTabletCatalogAnchorLogicalID(
 					tabletID, uint8(pageID),
@@ -1760,7 +1796,8 @@ func (c *Table) structuralSplitPrimaryLeaf(keyBytes []byte) (retErr error) {
 				parts++
 			}
 			if parts > 2 {
-				extraLocalIDs, ok := structuralFreeLocalIDs(current, parts-1)
+				var idStack [16]uint16
+				extraLocalIDs, ok := appendStructuralFreeLocalIDs(idStack[:0], current, parts-1)
 				if !ok {
 					c.primaryMacroSplitRequired.Add(1)
 					return nil, nil, nil, ErrPrimaryMacroSplitRequired
@@ -1841,7 +1878,13 @@ func (c *Table) structuralSplitPrimaryLeaf(keyBytes []byte) (retErr error) {
 				return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
 			}
 			rightBucket := storeio.BucketID(rightBucketU)
-			fenceScratch := make([]byte, len(rows[median].Key))
+			var fenceBuf [128]byte
+			var fenceScratch []byte
+			if len(rows[median].Key) <= len(fenceBuf) {
+				fenceScratch = fenceBuf[:len(rows[median].Key)]
+			} else {
+				fenceScratch = make([]byte, len(rows[median].Key))
+			}
 			rightFence, fenceErr := storeio.ShortestPrimaryFence(
 				fenceScratch, rows[median-1].Key, rows[median].Key,
 			)
