@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -516,6 +517,87 @@ func (s *session) bindShape(p *portal, stmt *prepared, text string) error {
 	p.resetForBind("", stmt)
 	p.session = s
 	return s.bindInto(p, m, stmt)
+}
+
+// bindShapeFast populates p.args directly from the scanned shape values for
+// plain scalar integer and text parameters (including composite-PK UPDATE/DELETE
+// with arbitrary parameter counts), avoiding integer re-parsing and byte
+// copies into p.argStore. Returns false when any parameter requires bindInto.
+func (s *session) bindShapeFast(p *portal, stmt *prepared, text string) bool {
+	values := s.shape.values
+	nWire := len(values)
+	if nWire != stmt.wireParams || nWire == 0 {
+		return false
+	}
+	for i := range nWire {
+		if stmt.paramKind(i) != sqldriver.ParamScalar {
+			return false
+		}
+		if t := stmt.paramType(i); t != sqldriver.ParamTypeUnspecified && !t.Unlike() {
+			return false
+		}
+		oid := stmt.parameterOID(i)
+		v := values[i]
+		switch v.kind {
+		case shapeInt4, shapeInt8:
+			switch oid {
+			case 0, oidInt8:
+			case oidInt4:
+				if v.number < math.MinInt32 || v.number > math.MaxInt32 {
+					return false
+				}
+			case oidInt2:
+				if v.number < math.MinInt16 || v.number > math.MaxInt16 {
+					return false
+				}
+			default:
+				return false
+			}
+		case shapeString:
+			if oid != 0 && oid != oidText {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	raws := s.shape.bind(text)
+	p.resetForBind("", stmt)
+	p.session = s
+	if cap(p.valueSlots) < nWire {
+		p.valueSlots = make([]boundValueSlot, nWire)
+	} else {
+		p.valueSlots = p.valueSlots[:nWire]
+	}
+	if cap(p.wireArgs) < nWire {
+		p.wireArgs = make([]any, nWire)
+	} else {
+		p.wireArgs = p.wireArgs[:nWire]
+	}
+	for i := range nWire {
+		v := values[i]
+		slot := &p.valueSlots[i]
+		if v.kind == shapeString {
+			if !utf8.Valid(raws[i]) {
+				return false
+			}
+			slot.text = byteview.String(raws[i])
+			p.wireArgs[i] = &slot.text
+		} else {
+			slot.integer = v.number
+			p.wireArgs[i] = &slot.integer
+		}
+	}
+	nArgs := stmt.directArgs()
+	if cap(p.args) < nArgs {
+		p.args = make([]any, nArgs)
+	} else {
+		p.args = p.args[:nArgs]
+	}
+	for i := range nArgs {
+		p.args[i] = p.wireArgs[stmt.directParam(i)]
+	}
+	return true
 }
 
 // appendShaped answers the simple Query text into dst when it reads rows by

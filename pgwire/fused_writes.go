@@ -262,10 +262,12 @@ func (s *session) replyWrites(run *writeRun, hold bool) error {
 	return s.flush()
 }
 
-// trySimpleInsertInline executes a single literal autocommit INSERT from a
-// simple-protocol 'Q' frame directly inside stickyWaitOrInline, avoiding the
-// rxRing copy, bufio reader/writer round-trips, and runOneReactorTurn bounce.
-func (s *session) trySimpleInsertInline(data []byte) (consumed int, handled, alive bool) {
+// trySimpleDMLInline executes a single literal autocommit INSERT (or
+// multi-row INSERT via simpleMultiInsertFastExecutor), or a cached shaped
+// UPDATE/DELETE (including string parameters and composite PKs), directly from
+// a simple-protocol 'Q' frame inside stickyWaitOrInline, avoiding the rxRing
+// copy, bufio reader/writer round-trips, and runOneReactorTurn bounce.
+func (s *session) trySimpleDMLInline(data []byte) (consumed int, handled, alive bool) {
 	if s.rate != nil || len(s.directPending) != 0 || s.failed ||
 		s.notifyPending.Load() || s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
 		return 0, false, true
@@ -280,48 +282,80 @@ func (s *session) trySimpleInsertInline(data []byte) (consumed int, handled, ali
 	}
 	raw := data[5:end]
 	last := len(raw) - 1
-	if last <= 6 || (raw[0]|0x20) != 'i' || bytes.IndexByte(raw, 0) != last {
+	if last <= 6 || bytes.IndexByte(raw, 0) != last {
 		return 0, false, true
 	}
-	fast, ok := s.sql.(simpleInsertFastExecutor)
-	if !ok {
+	lead := raw[0] | 0x20
+	if lead == 'i' {
+		fast, okSingle := s.sql.(simpleInsertFastExecutor)
+		multi, okMulti := s.sql.(simpleMultiInsertFastExecutor)
+		if !okSingle && !okMulti {
+			return 0, false, true
+		}
+		s.beginCancelable()
+		defer s.endCancelable()
+		if s.takeCancel() {
+			return 0, false, true
+		}
+		var execStart time.Time
+		hasStats := s.server != nil && s.server.stmtStats != nil
+		if hasStats {
+			execStart = time.Now()
+		}
+		text := byteview.String(raw[:last])
+		var (
+			rows int64
+			ok   bool
+			err  error
+		)
+		if okSingle {
+			rows, ok, err = fast.TryExecSimpleInsert(s.operationContext(), text)
+		}
+		if !ok && okMulti {
+			rows, ok, err = multi.TryExecSimpleMultiInsert(s.operationContext(), text)
+		}
+		if !ok {
+			return 0, false, true
+		}
+		_ = s.takeCancel()
+		s.destroyUnnamed()
+		w := s.w
+		if err != nil {
+			pg := s.backendError(err, text)
+			w.errorResponse(pg)
+			if pg.severity == "FATAL" {
+				_ = s.flush()
+				return end, true, false
+			}
+			s.writeReadyForQuery()
+			return end, true, s.flush() == nil
+		}
+		if hasStats {
+			s.server.recordBorrowedStatementStat(s.database, s.user, text, time.Since(execStart), rows)
+		}
+		w.out = appendFusedCommandCompleteDML(w.out[:0], sqlast.KindInsert, rows)
+		w.out = append(w.out, msgReadyForQuery, 0, 0, 0, 5, s.transactionStatus())
+		w.sent += int64(len(w.out))
+		return end, true, s.flush() == nil
+	}
+	if (lead != 'u' && lead != 'd') || s.simpleCacheLen() == 0 {
+		return 0, false, true
+	}
+	text := byteview.String(raw[:last])
+	stmt := s.shaped(text)
+	if stmt == nil {
 		return 0, false, true
 	}
 	s.beginCancelable()
 	defer s.endCancelable()
-	if s.takeCancel() {
+	handled, err := s.execShapedWrite(stmt, text, true)
+	if !handled {
 		return 0, false, true
 	}
-	var execStart time.Time
-	hasStats := s.server != nil && s.server.stmtStats != nil
-	if hasStats {
-		execStart = time.Now()
-	}
-	text := byteview.String(raw[:last])
-	rows, ok, err := fast.TryExecSimpleInsert(s.operationContext(), text)
-	if !ok {
-		return 0, false, true
-	}
-	_ = s.takeCancel()
-	s.destroyUnnamed()
-	w := s.w
 	if err != nil {
-		pg := s.backendError(err, text)
-		w.errorResponse(pg)
-		if pg.severity == "FATAL" {
-			_ = s.flush()
-			return end, true, false
-		}
-		s.writeReadyForQuery()
-		return end, true, s.flush() == nil
+		return end, true, false
 	}
-	if hasStats {
-		s.server.recordBorrowedStatementStat(s.database, s.user, text, time.Since(execStart), rows)
-	}
-	w.out = appendFusedCommandCompleteDML(w.out[:0], sqlast.KindInsert, rows)
-	w.out = append(w.out, msgReadyForQuery, 0, 0, 0, 5, s.transactionStatus())
-	w.sent += int64(len(w.out))
-	return end, true, s.flush() == nil
+	return end, true, s.w.err == nil
 }
 
 // tryFusedWritesInline runs the writes at the start of data, which has come
@@ -332,7 +366,7 @@ func (s *session) tryFusedWritesInline(data []byte) (consumed int, handled, aliv
 		return 0, false, true
 	}
 	if len(data) > 0 && data[0] == msgQuery {
-		return s.trySimpleInsertInline(data)
+		return s.trySimpleDMLInline(data)
 	}
 	var parse []byte
 	if len(data) > 0 && data[0] == msgParse {
@@ -377,38 +411,116 @@ func (s *session) tryFusedWrites(body []byte) (bool, error) {
 }
 
 // tryShapedWrite answers the simple Query text if a plan of its shape writes
-// its row without the executor.
+// its row without preflight/implicit-tx overhead, supporting both direct
+// int64/insert fast paths and shaped string-param/composite-PK UPDATE/DELETE.
 func (s *session) tryShapedWrite(text string) (bool, error) {
-	if s.simpleCacheLen() == 0 || s.sql.State() != sqldriver.SessionIdle || len(text) == 0 || text[0]|0x20 == 's' {
+	if s.simpleCacheLen() == 0 || s.sql == nil || s.sql.State() != sqldriver.SessionIdle ||
+		s.rate != nil || len(s.directPending) != 0 || s.failed ||
+		s.notifyPending.Load() || len(text) == 0 {
+		return false, nil
+	}
+	lead := text[0] | 0x20
+	if lead != 'i' && lead != 'u' && lead != 'd' {
 		return false, nil
 	}
 	stmt := s.shaped(text)
-	if stmt == nil || !stmt.writesDirectly(len(s.shape.values)) {
+	if stmt == nil {
 		return false, nil
 	}
-	f := &s.fusedFlusher
-	insert := stmt.runtime.Kind() == sqlast.KindInsert
-	raws := s.shape.bind(text)
-	for i := range stmt.directArgs() {
-		p := stmt.directParam(i)
-		v := s.shape.values[p]
-		switch {
-		case v.kind == shapeString && !insert:
-			return false, nil
-		case v.kind == shapeString:
-			f.insRows[0].Args[i] = sqldriver.DirectInsertArg{TextVal: raws[p], IsText: true}
-		case insert:
-			f.insRows[0].Args[i] = sqldriver.DirectInsertArg{IntVal: v.number}
-		default:
-			f.dmlParams[0][i] = v.number
+	return s.execShapedWrite(stmt, text, false)
+}
+
+func (s *session) execShapedWrite(stmt *prepared, text string, destroyUnnamed bool) (bool, error) {
+	if stmt.runtime == nil || stmt.runtime.ReturnsRows() {
+		return false, nil
+	}
+	kind := stmt.runtime.Kind()
+	if kind != sqlast.KindInsert && kind != sqlast.KindUpdate && kind != sqlast.KindDelete {
+		return false, nil
+	}
+	if stmt.writesDirectly(len(s.shape.values)) {
+		f := &s.fusedFlusher
+		insert := kind == sqlast.KindInsert
+		raws := s.shape.bind(text)
+		directOK := true
+		for i := range stmt.directArgs() {
+			p := stmt.directParam(i)
+			v := s.shape.values[p]
+			switch {
+			case v.kind == shapeString && !insert:
+				directOK = false
+			case v.kind == shapeString:
+				f.insRows[0].Args[i] = sqldriver.DirectInsertArg{TextVal: raws[p], IsText: true}
+			case insert:
+				f.insRows[0].Args[i] = sqldriver.DirectInsertArg{IntVal: v.number}
+			default:
+				f.dmlParams[0][i] = v.number
+			}
+			if !directOK {
+				break
+			}
+		}
+		if directOK {
+			if s.takeCancel() {
+				return false, nil
+			}
+			if s.runWrites(stmt, 1) {
+				_ = s.takeCancel()
+				if destroyUnnamed {
+					s.destroyUnnamed()
+				}
+				if err := f.dmlErrs[0]; err != nil {
+					f.dmlErrs[0] = nil
+					pg := s.backendError(err, stmt.sql)
+					_ = s.shapeError(pg)
+					s.w.errorResponse(pg)
+					if pg.severity == "FATAL" {
+						_ = s.flush()
+						return true, pg
+					}
+				} else {
+					start := len(s.w.out)
+					s.w.out = appendFusedCommandCompleteDML(s.w.out, kind, f.dmlAffected[0])
+					s.w.sent += int64(len(s.w.out) - start)
+				}
+				s.writeReadyForQuery()
+				return true, s.flush()
+			}
 		}
 	}
-	if s.takeCancel() || !s.runWrites(stmt, 1) {
+	// Shaped UPDATE/DELETE fallback for string parameters, composite PKs,
+	// >2 parameters, DELETE, or statements the direct batch path declined.
+	if kind != sqlast.KindUpdate && kind != sqlast.KindDelete {
 		return false, nil
 	}
+	if s.takeCancel() {
+		return false, nil
+	}
+	p := s.sparePortal
+	s.sparePortal = nil
+	if p == nil {
+		p = new(portal)
+	}
+	defer s.recyclePortal(p)
+	if !s.bindShapeFast(p, stmt, text) && s.bindShape(p, stmt, text) != nil {
+		return false, nil
+	}
+	if destroyUnnamed {
+		s.destroyUnnamed()
+	}
+	if len(s.portals) != 0 {
+		s.invalidateRuntimePortals(p)
+	}
+	var execStart time.Time
+	var stats *stmtStatsRegistry
+	if s.server != nil {
+		if stats = s.server.stmtStats; stats != nil {
+			execStart = time.Now()
+		}
+	}
+	res, err := stmt.runtime.Exec(s.operationContext(), p.args)
 	_ = s.takeCancel()
-	if err := f.dmlErrs[0]; err != nil {
-		f.dmlErrs[0] = nil
+	if err != nil {
 		pg := s.backendError(err, stmt.sql)
 		_ = s.shapeError(pg)
 		s.w.errorResponse(pg)
@@ -417,8 +529,11 @@ func (s *session) tryShapedWrite(text string) (bool, error) {
 			return true, pg
 		}
 	} else {
+		if stats != nil {
+			stats.recordForPreparedShard(stmt, s.database, s.user, uint64(s.pid), time.Since(execStart), res.RowsAffected)
+		}
 		start := len(s.w.out)
-		s.w.out = appendFusedCommandCompleteDML(s.w.out, stmt.runtime.Kind(), f.dmlAffected[0])
+		s.w.out = appendFusedCommandCompleteDML(s.w.out, kind, res.RowsAffected)
 		s.w.sent += int64(len(s.w.out) - start)
 	}
 	s.writeReadyForQuery()
