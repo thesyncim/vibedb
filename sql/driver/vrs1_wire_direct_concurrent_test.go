@@ -744,6 +744,19 @@ func BenchmarkWireFrameCache(b *testing.B) {
 	}
 	vc := p.statement.vrs1Cache
 	wf := vc.wfEntry
+	if wf == nil {
+		idx := db.TableVRS1Index("items")
+		if idx == nil {
+			b.Fatal("expected live VRS1 index")
+		}
+		if err := vc.ensureFactCache(idx); err != nil {
+			b.Fatal(err)
+		}
+		wf = vc.ensureWireFrameEntry(idx, colOIDs, nil)
+		if wf == nil {
+			b.Fatal("expected wire-frame cache entry")
+		}
+	}
 
 	b.Run("wire_frame_clean", func(b *testing.B) {
 		b.ReportAllocs()
@@ -1024,6 +1037,19 @@ func BenchmarkWireFrameRange64(b *testing.B) {
 	}
 	vc := p.statement.vrs1Cache
 	wf := vc.wfEntry
+	if wf == nil {
+		idx := db.TableVRS1Index("items")
+		if idx == nil {
+			b.Fatal("expected live VRS1 index")
+		}
+		if err := vc.ensureFactCache(idx); err != nil {
+			b.Fatal(err)
+		}
+		wf = vc.ensureWireFrameEntry(idx, colOIDs, nil)
+		if wf == nil {
+			b.Fatal("expected wire-frame cache entry")
+		}
+	}
 	projCols := vc.projCols
 
 	b.Run("before_per_row_loop", func(b *testing.B) {

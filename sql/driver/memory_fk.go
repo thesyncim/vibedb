@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
@@ -17,12 +17,13 @@ import (
 // non-null child key into its parent's list. Moving an edge never copies a
 // high-degree list. Slot zero is the end marker. Retired slots are reused.
 type memoryFK struct {
-	paths           []vibejson.CompiledPointer
-	primary         bool
-	heads, children map[string]int
-	pages           []*[linksPerPage]memoryLink
-	used, free      int
-	scratch, spare  []byte
+	paths          []vibejson.CompiledPointer
+	primary        bool
+	heads          map[string]int
+	children       bytemap.Table[uint32]
+	pages          []*[linksPerPage]memoryLink
+	used, free     int
+	scratch, spare []byte
 }
 
 // Grow by fixed pages. A high-degree insert never copies existing links.
@@ -40,7 +41,7 @@ type memoryLink struct {
 
 func (f *memoryFK) reset() {
 	f.heads = make(map[string]int)
-	f.children = make(map[string]int)
+	f.children.Reset()
 	f.pages = nil
 	f.used = 0
 	f.free = 0
@@ -52,7 +53,14 @@ func cloneMemoryFKs(src []memoryFK) []memoryFK {
 	for i := range out {
 		f := &out[i]
 		f.heads = make(map[string]int, len(src[i].heads))
-		f.children = maps.Clone(f.children)
+		f.children = bytemap.Table[uint32]{}
+		if n := src[i].children.Len(); n > 0 {
+			f.children.Reserve(n)
+			src[i].children.Iterate(func(key []byte, val uint32) bool {
+				f.children.Put(key, val)
+				return true
+			})
+		}
 		f.pages = slices.Clone(f.pages)
 		for j, page := range f.pages {
 			f.pages[j] = new([linksPerPage]memoryLink)
@@ -73,10 +81,11 @@ func cloneMemoryFKs(src []memoryFK) []memoryFK {
 }
 
 func (f *memoryFK) unlink(child string) {
-	i := f.children[child]
-	if i == 0 {
+	v, ok := f.children.GetString(child)
+	if !ok || v == 0 {
 		return
 	}
+	i := int(v)
 	s := *f.slot(i)
 	if s.prev != 0 {
 		f.slot(s.prev).next = s.next
@@ -92,14 +101,14 @@ func (f *memoryFK) unlink(child string) {
 	if s.next != 0 {
 		f.slot(s.next).prev = s.prev
 	}
-	delete(f.children, child)
+	f.children.DeleteString(child)
 	*f.slot(i) = memoryLink{next: f.free}
 	f.free = i
 }
 
 func (f *memoryFK) link(child string, parent []byte) {
-	if i := f.children[child]; i != 0 {
-		if bytes.Equal(f.slot(i).parent, parent) {
+	if v, ok := f.children.GetString(child); ok && v != 0 {
+		if bytes.Equal(f.slot(int(v)).parent, parent) {
 			return
 		}
 		f.unlink(child)
@@ -129,7 +138,7 @@ func (f *memoryFK) link(child string, parent []byte) {
 		f.slot(h).prev = i
 	}
 	f.heads[byteview.String(parent)] = i
-	f.children[child] = i
+	f.children.PutString(child, uint32(i))
 }
 
 func (f *memoryFK) encode(doc []byte) error {

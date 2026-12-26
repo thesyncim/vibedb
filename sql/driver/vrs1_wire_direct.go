@@ -728,7 +728,7 @@ func (e *vrs1WireFrameEntry) encodeRange(
 }
 
 func (e *vrs1WireFrameEntry) encodeRow(dst []byte, row int) ([]byte, bool) {
-	if row < 0 || row+1 >= len(e.frameOffs) {
+	if e == nil || row < 0 || row+1 >= len(e.frameOffs) {
 		return dst, false
 	}
 	return append(dst, e.frames[e.frameOffs[row]:e.frameOffs[row+1]]...), true

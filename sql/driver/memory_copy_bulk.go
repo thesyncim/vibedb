@@ -207,7 +207,7 @@ func (s *Session) BeginMemoryCopyBulk(ctx context.Context, tableName string, col
 					d.keys = &memoryTextKeys{maxBytes: tempMutationLimits().MaxKeyBytes}
 				}
 			} else if mc.isText {
-				f.text = &memoryDictionary{codes: make(map[string]byte)}
+				f.text = &memoryDictionary{}
 			}
 		}
 		if d.primary < 0 {
