@@ -121,6 +121,32 @@ type fileSmallScan struct {
 	topKConstBuf  []byte
 	topKPrefixIdx int
 	topKPrefixLen int
+	topKPredNodes []topKPredNode
+	topKPredRoot  int // -1 if none/unsupported, -2 if always true
+}
+
+type topKPredOp uint8
+
+const (
+	topKPredAnd topKPredOp = iota + 1
+	topKPredOr
+	topKPredIsNull
+	topKPredCmpInt
+	topKPredCmpStr
+	topKPredCmpBool
+	topKPredContains
+)
+
+type topKPredNode struct {
+	op       topKPredOp
+	cmpOp    Op
+	colIdx   int // index into vals[] (s.maskValColMap[pred.col])
+	firstKid int // for And/Or
+	kidCount int // for And/Or
+	ival     int64
+	bval     bool
+	sval     string
+	needle   vibejson.Index
 }
 
 func (s *fileSmallScan) maskProject() *storeio.MaskProjectScratch {
@@ -2105,6 +2131,10 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 			}
 		}
 	}
+	// Compile flat direct CompactPointValue predicate (dropping prefix-proven
+	// equalities and short-circuiting OR/AND branches).
+	s.topKPredNodes = s.topKPredNodes[:0]
+	s.topKPredRoot = s.compileTopKPred(p.where)
 
 	s.p, s.e, s.stats, s.opts, s.ordered, s.covered, s.payload = p, e, stats, n, false, false, 0
 	s.span = span
@@ -2113,6 +2143,12 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	s.topKOutCells = s.topKOutCells[:0]
 	s.topKOutSpans = s.topKOutSpans[:0]
 	s.topKOutText = s.topKOutText[:0]
+	directResult := p.limit > 0 && p.limit <= 1024
+	if directResult {
+		if err := prepareResult(&e.Result, p, p.limit); err != nil {
+			return Result{}, ExecStats{}, true, err
+		}
+	}
 	s.topKRowSlots = resize(s.topKRowSlots, len(p.valuePaths))
 	s.topKRowVals = resize(s.topKRowVals, len(p.valuePaths))
 	for i := range p.valuePaths {
@@ -2128,7 +2164,9 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	s.work.eval.bindCorrelations(e.Workspace.correlations)
 	defer func() {
 		clear(s.topKRowSlots)
-		clear(s.topKOutCells)
+		if !directResult {
+			clear(s.topKOutCells)
+		}
 		s.topKOutCells = s.topKOutCells[:0]
 		s.topKOutSpans = s.topKOutSpans[:0]
 		s.span = nil
@@ -2144,6 +2182,10 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	if span != nil {
 		lower, upper, lowerExclusive = span.lower, span.upper, span.lowerExclusive
 	}
+	rowFn := s.topKRowFn
+	if directResult {
+		rowFn = s.onOrderedTopKRowDirect
+	}
 	res, err := snapshot.VisitIndexPrefixOrderedTopK(
 		indexes[bestIdxPos].Name,
 		bestPrefix[:bestPrefixLen],
@@ -2155,12 +2197,15 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 		p.limit,
 		lower, upper, lowerExclusive,
 		s.orderedScratch(),
-		s.topKRowFn,
+		rowFn,
 	)
 	if err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
 	if !res.Supported {
+		if directResult {
+			clearExecBorrowedViews(e)
+		}
 		return Result{}, ExecStats{}, false, nil
 	}
 	if err := s.work.eval.firstError(); err != nil {
@@ -2168,32 +2213,39 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	}
 
 	outRows := s.topKOutRows
-	if err := prepareResult(&e.Result, p, outRows); err != nil {
-		return Result{}, ExecStats{}, true, err
-	}
-	// Resolve deferred string/raw spans now that s.topKOutText has finished growing.
-	for i := range s.topKOutSpans {
-		sp := s.topKOutSpans[i]
-		raw := s.topKOutText[sp.start:sp.end:sp.end]
-		if sp.isStr {
-			s.topKOutCells[sp.row*s.topKOutCols+sp.col] = scalar{
-				kind: kindString,
-				sval: byteview.String(raw[1 : len(raw)-1]),
-				raw:  raw,
-			}
-		} else {
-			s.topKOutCells[sp.row*s.topKOutCols+sp.col] = classifyRawInto(vibejson.RawValue{Src: raw}, &s.work.text)
+	if directResult {
+		for col := range s.topKOutCols {
+			e.Result.Columns[col].Cells = e.Result.Columns[col].Cells[:outRows]
 		}
-	}
-	numCols := s.topKOutCols
-	for row := range outRows {
-		base := row * numCols
-		for col := range numCols {
-			cell := cellFromScalar(s.topKOutCells[base+col])
-			if err := e.Result.admitResultCell(cell); err != nil {
-				return Result{}, ExecStats{}, true, err
+		e.Result.RowCount = outRows
+	} else {
+		if err := prepareResult(&e.Result, p, outRows); err != nil {
+			return Result{}, ExecStats{}, true, err
+		}
+		// Resolve deferred string/raw spans now that s.topKOutText has finished growing.
+		for i := range s.topKOutSpans {
+			sp := s.topKOutSpans[i]
+			raw := s.topKOutText[sp.start:sp.end:sp.end]
+			if sp.isStr {
+				s.topKOutCells[sp.row*s.topKOutCols+sp.col] = scalar{
+					kind: kindString,
+					sval: byteview.String(raw[1 : len(raw)-1]),
+					raw:  raw,
+				}
+			} else {
+				s.topKOutCells[sp.row*s.topKOutCols+sp.col] = classifyRawInto(vibejson.RawValue{Src: raw}, &s.work.text)
 			}
-			e.Result.Columns[col].Cells[row] = e.Result.ownFileCell(cell)
+		}
+		numCols := s.topKOutCols
+		for row := range outRows {
+			base := row * numCols
+			for col := range numCols {
+				cell := cellFromScalar(s.topKOutCells[base+col])
+				if err := e.Result.admitResultCell(cell); err != nil {
+					return Result{}, ExecStats{}, true, err
+				}
+				e.Result.Columns[col].Cells[row] = e.Result.ownFileCell(cell)
+			}
 		}
 	}
 	stats.Workers = 1
@@ -2208,7 +2260,7 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	return e.Result, stats, true, s.work.checkCanceled()
 }
 
-func (s *fileSmallScan) onOrderedTopKRow(key []byte, vals []storeio.CompactPointValue) (bool, error) {
+func (s *fileSmallScan) onOrderedTopKRowDirect(key []byte, vals []storeio.CompactPointValue) (bool, error) {
 	if err := s.work.checkCanceled(); err != nil {
 		return false, err
 	}
@@ -2216,6 +2268,273 @@ func (s *fileSmallScan) onOrderedTopKRow(key []byte, vals []storeio.CompactPoint
 		return false, nil
 	}
 	p := s.p
+	if !s.evalOrderedTopKRow(p, vals) {
+		return false, s.work.eval.firstError()
+	}
+	if err := s.work.eval.firstError(); err != nil {
+		return false, err
+	}
+	row := s.topKOutRows
+	s.topKOutRows++
+	numCols := s.topKOutCols
+	res := &s.e.Result
+	// VisitIndexPrefixOrderedTopK may probe one extra tie row (res.Matched > need)
+	// before returning Supported=false; skip writing past the pre-allocated limit.
+	if numCols == 0 || row >= len(res.Columns[0].Cells) {
+		return true, nil
+	}
+	for col := range numCols {
+		vc := p.columns[col].value
+		var cell Cell
+		switch {
+		case vc < 0:
+			cell = Cell{kind: TypeNull}
+		case vc < len(s.topKIsConst) && s.topKIsConst[vc]:
+			cell = cellFromScalar(s.topKConst[vc])
+			if err := res.admitResultCell(cell); err != nil {
+				return false, err
+			}
+			cell = res.ownFileCell(cell)
+		default:
+			cv := vals[s.maskValColMap[vc]]
+			switch cv.Kind {
+			case storeio.CompactPointInt64:
+				cell = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(cv.IntVal)}
+			case storeio.CompactPointString:
+				raw := res.fileData.appendBytes(cv.Raw)
+				var txt string
+				if len(raw) == len(cv.Text)+2 {
+					txt = byteview.String(raw[1 : len(raw)-1])
+				} else {
+					txt = byteview.String(res.fileData.appendBytes(cv.Text))
+				}
+				cell = Cell{kind: TypeString, raw: raw, text: txt}
+				if err := res.admitResultCell(cell); err != nil {
+					return false, err
+				}
+			case storeio.CompactPointRaw:
+				raw := res.fileData.appendBytes(cv.Raw)
+				sc := classifyRawInto(vibejson.RawValue{Src: raw}, &s.work.text)
+				cell = cellFromScalar(sc)
+				if err := res.admitResultCell(cell); err != nil {
+					return false, err
+				}
+				cell = res.ownFileCell(cell)
+			case storeio.CompactPointNull:
+				cell = Cell{kind: TypeNull, raw: nullBytes}
+			case storeio.CompactPointBool:
+				if cv.BoolVal {
+					cell = Cell{kind: TypeBool, flag: cellTrue, raw: trueBytes}
+				} else {
+					cell = Cell{kind: TypeBool, raw: falseBytes}
+				}
+			}
+		}
+		res.Columns[col].Cells[row] = cell
+	}
+	return true, nil
+}
+
+func (s *fileSmallScan) compileTopKPred(pred *compiledPredicate) int {
+	if pred == nil {
+		return -2 // always true
+	}
+	switch pred.kind {
+	case predAnd:
+		return s.appendTopKBool(topKPredAnd, pred.kids)
+	case predOr:
+		return s.appendTopKBool(topKPredOr, pred.kids)
+	case predIsNull:
+		if pred.col < 0 || pred.col >= len(s.maskValColMap) || s.topKIsConst[pred.col] {
+			return -1
+		}
+		idx := len(s.topKPredNodes)
+		s.topKPredNodes = append(s.topKPredNodes, topKPredNode{
+			op:     topKPredIsNull,
+			colIdx: s.maskValColMap[pred.col],
+		})
+		return idx
+	case predCmp:
+		if pred.col < 0 || pred.col >= len(s.maskValColMap) {
+			return -1
+		}
+		if s.topKIsConst[pred.col] {
+			if pred.op == Eq && pred.lit.kind != kindNull && compareScalar(s.topKConst[pred.col], pred.lit) == 0 {
+				return -2
+			}
+			return -1
+		}
+		colIdx := s.maskValColMap[pred.col]
+		idx := len(s.topKPredNodes)
+		switch {
+		case pred.lit.kind == kindNumber && pred.lit.isInt:
+			s.topKPredNodes = append(s.topKPredNodes, topKPredNode{
+				op: topKPredCmpInt, cmpOp: pred.op, colIdx: colIdx, ival: pred.lit.ival,
+			})
+			return idx
+		case pred.lit.kind == kindString:
+			s.topKPredNodes = append(s.topKPredNodes, topKPredNode{
+				op: topKPredCmpStr, cmpOp: pred.op, colIdx: colIdx, sval: pred.lit.sval,
+			})
+			return idx
+		case pred.lit.kind == kindBool:
+			if pred.op != Eq && pred.op != Ne {
+				return -1
+			}
+			s.topKPredNodes = append(s.topKPredNodes, topKPredNode{
+				op: topKPredCmpBool, cmpOp: pred.op, colIdx: colIdx, bval: pred.lit.bval,
+			})
+			return idx
+		}
+		return -1
+	case predContains:
+		if pred.col < 0 || pred.col >= len(s.maskValColMap) || s.topKIsConst[pred.col] {
+			return -1
+		}
+		idx := len(s.topKPredNodes)
+		s.topKPredNodes = append(s.topKPredNodes, topKPredNode{
+			op: topKPredContains, colIdx: s.maskValColMap[pred.col], needle: pred.needle,
+		})
+		return idx
+	default:
+		return -1
+	}
+}
+
+func (s *fileSmallScan) appendTopKBool(op topKPredOp, kids []*compiledPredicate) int {
+	// Reserve contiguous slot headers for direct children first; then fill nested
+	// children beneath each slot's own index.
+	var childIdx [16]int
+	if len(kids) == 0 || len(kids) > len(childIdx) {
+		return -1
+	}
+	base := len(s.topKPredNodes)
+	for range len(kids) {
+		s.topKPredNodes = append(s.topKPredNodes, topKPredNode{})
+	}
+	n := 0
+	for _, k := range kids {
+		idx := s.compileTopKPred(k)
+		if idx == -1 {
+			return -1
+		}
+		if op == topKPredAnd && idx == -2 {
+			continue
+		}
+		if op == topKPredOr && idx == -2 {
+			return -2
+		}
+		childIdx[n] = idx
+		n++
+	}
+	if n == 0 {
+		if op == topKPredAnd {
+			return -2
+		}
+		return -1
+	}
+	if n == 1 {
+		return childIdx[0]
+	}
+	// Copy resolved child headers into the contiguous [base..base+n) slice.
+	for i := range n {
+		s.topKPredNodes[base+i] = s.topKPredNodes[childIdx[i]]
+	}
+	idx := len(s.topKPredNodes)
+	s.topKPredNodes = append(s.topKPredNodes, topKPredNode{
+		op:       op,
+		firstKid: base,
+		kidCount: n,
+	})
+	return idx
+}
+
+func (s *fileSmallScan) evalTopKNode(idx int, vals []storeio.CompactPointValue) bool {
+	nd := &s.topKPredNodes[idx]
+	switch nd.op {
+	case topKPredAnd:
+		for i := range nd.kidCount {
+			if !s.evalTopKNode(nd.firstKid+i, vals) {
+				return false
+			}
+		}
+		return true
+	case topKPredOr:
+		for i := range nd.kidCount {
+			if s.evalTopKNode(nd.firstKid+i, vals) {
+				return true
+			}
+		}
+		return false
+	case topKPredIsNull:
+		k := vals[nd.colIdx].Kind
+		return k == storeio.CompactPointMissing || k == storeio.CompactPointNull
+	case topKPredCmpInt:
+		cv := vals[nd.colIdx]
+		if cv.Kind != storeio.CompactPointInt64 {
+			return false
+		}
+		switch nd.cmpOp {
+		case Eq:
+			return cv.IntVal == nd.ival
+		case Ne:
+			return cv.IntVal != nd.ival
+		case Lt:
+			return cv.IntVal < nd.ival
+		case Le:
+			return cv.IntVal <= nd.ival
+		case Gt:
+			return cv.IntVal > nd.ival
+		case Ge:
+			return cv.IntVal >= nd.ival
+		}
+	case topKPredCmpStr:
+		cv := vals[nd.colIdx]
+		if cv.Kind != storeio.CompactPointString {
+			return false
+		}
+		c := cmp.Compare(byteview.String(cv.Text), nd.sval)
+		switch nd.cmpOp {
+		case Eq:
+			return c == 0
+		case Ne:
+			return c != 0
+		case Lt:
+			return c < 0
+		case Le:
+			return c <= 0
+		case Gt:
+			return c > 0
+		case Ge:
+			return c >= 0
+		}
+	case topKPredCmpBool:
+		cv := vals[nd.colIdx]
+		if cv.Kind != storeio.CompactPointBool {
+			return false
+		}
+		if nd.cmpOp == Eq {
+			return cv.BoolVal == nd.bval
+		}
+		return cv.BoolVal != nd.bval
+	case topKPredContains:
+		cv := vals[nd.colIdx]
+		if cv.Kind != storeio.CompactPointRaw || len(cv.Raw) == 0 {
+			return false
+		}
+		haystack, err := s.work.eval.containsTape(cv.Raw)
+		return err == nil && haystack.Root().Contains(nd.needle.Root())
+	}
+	return false
+}
+
+func (s *fileSmallScan) evalOrderedTopKRow(p *plan, vals []storeio.CompactPointValue) bool {
+	if s.topKPredRoot == -2 {
+		return true
+	}
+	if s.topKPredRoot >= 0 {
+		return s.evalTopKNode(s.topKPredRoot, vals)
+	}
 	s.maskText = s.maskText[:0]
 	for ci := range p.valuePaths {
 		if ci < len(s.topKIsConst) && s.topKIsConst[ci] {
@@ -2253,7 +2572,18 @@ func (s *fileSmallScan) onOrderedTopKRow(key []byte, vals []storeio.CompactPoint
 			s.topKRowSlots[ci] = scalar{}
 		}
 	}
-	if !p.where.eval(s.topKRowVals, 0, &s.work.eval) {
+	return p.where.eval(s.topKRowVals, 0, &s.work.eval)
+}
+
+func (s *fileSmallScan) onOrderedTopKRow(key []byte, vals []storeio.CompactPointValue) (bool, error) {
+	if err := s.work.checkCanceled(); err != nil {
+		return false, err
+	}
+	if s.span != nil && !s.span.kept(key) {
+		return false, nil
+	}
+	p := s.p
+	if !s.evalOrderedTopKRow(p, vals) {
 		return false, s.work.eval.firstError()
 	}
 	if err := s.work.eval.firstError(); err != nil {

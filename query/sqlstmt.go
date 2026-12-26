@@ -1871,6 +1871,13 @@ func (s *Statement) runIntoFrameMode(
 		if len(correlations) == 0 && s.canFuseCTE() {
 			return s.runFusedCTE(e, src, frame, intermediateResource)
 		}
+		if len(correlations) == 0 && intermediateResource == "" {
+			if cursor, handled, err := s.tryRunFused2WayInnerPK(e, runSource, args, frame); err != nil {
+				return Cursor{}, err
+			} else if handled {
+				return cursor, nil
+			}
+		}
 		var err error
 		runSource, err = s.runRelations(e, runSource, args, frame)
 		if err != nil {
