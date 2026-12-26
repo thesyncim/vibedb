@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/buildgate"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/kubeoperator"
@@ -273,6 +274,179 @@ func (p *qualifyPodNode) coordinator() *gatewayruntime.UpgradeCoordinator {
 	return p.coord
 }
 
+const (
+	qualifyMemberFlagLeader uint8 = 1 << iota
+	qualifyMemberFlagHealthy
+	qualifyMemberFlagCaughtUp
+)
+
+func qualifyMemberFlags(m kubeoperator.ShardMemberHealth) uint8 {
+	var flags uint8
+	if m.Role == kubeoperator.ShardRoleLeader {
+		flags |= qualifyMemberFlagLeader
+	}
+	if m.Healthy {
+		flags |= qualifyMemberFlagHealthy
+	}
+	if m.CaughtUp {
+		flags |= qualifyMemberFlagCaughtUp
+	}
+	return flags
+}
+
+type qualifyPodSlot struct {
+	name string
+	node *qualifyPodNode
+}
+
+type qualifyPodIndex struct {
+	byName  bytemap.Table[uint32]
+	entries []qualifyPodSlot
+}
+
+func (idx *qualifyPodIndex) get(name string) (*qualifyPodNode, bool) {
+	slot, ok := idx.byName.GetString(name)
+	if !ok {
+		return nil, false
+	}
+	return idx.entries[slot].node, true
+}
+
+func (idx *qualifyPodIndex) put(name string, node *qualifyPodNode) {
+	if slot, ok := idx.byName.GetString(name); ok {
+		idx.entries[slot].node = node
+		return
+	}
+	slot := uint32(len(idx.entries))
+	idx.entries = append(idx.entries, qualifyPodSlot{name: name, node: node})
+	idx.byName.PutString(name, slot)
+}
+
+func (idx *qualifyPodIndex) delete(name string) (*qualifyPodNode, bool) {
+	slot, ok := idx.byName.GetString(name)
+	if !ok {
+		return nil, false
+	}
+	removed := idx.entries[slot].node
+	last := len(idx.entries) - 1
+	if int(slot) != last {
+		moved := idx.entries[last]
+		idx.entries[slot] = moved
+		idx.byName.PutString(moved.name, slot)
+	}
+	idx.entries[last] = qualifyPodSlot{}
+	idx.entries = idx.entries[:last]
+	idx.byName.DeleteString(name)
+	return removed, true
+}
+
+func (idx *qualifyPodIndex) appendNames(dst []string) []string {
+	start := len(dst)
+	for i := range idx.entries {
+		dst = append(dst, idx.entries[i].name)
+	}
+	slices.Sort(dst[start:])
+	return dst
+}
+
+func (idx *qualifyPodIndex) appendNodes(dst []*qualifyPodNode) []*qualifyPodNode {
+	for i := range idx.entries {
+		dst = append(dst, idx.entries[i].node)
+	}
+	return dst
+}
+
+type qualifyMemberSlot struct {
+	health kubeoperator.ShardMemberHealth
+	flags  uint8
+}
+
+type qualifyMemberIndex struct {
+	byName  bytemap.Table[uint32]
+	entries []qualifyMemberSlot
+}
+
+func (idx *qualifyMemberIndex) get(name string) (kubeoperator.ShardMemberHealth, bool) {
+	slot, ok := idx.byName.GetString(name)
+	if !ok {
+		return kubeoperator.ShardMemberHealth{}, false
+	}
+	return idx.entries[slot].health, true
+}
+
+func (idx *qualifyMemberIndex) put(m kubeoperator.ShardMemberHealth) {
+	flags := qualifyMemberFlags(m)
+	if slot, ok := idx.byName.GetString(m.PodName); ok {
+		idx.entries[slot] = qualifyMemberSlot{health: m, flags: flags}
+		return
+	}
+	slot := uint32(len(idx.entries))
+	idx.entries = append(idx.entries, qualifyMemberSlot{health: m, flags: flags})
+	idx.byName.PutString(m.PodName, slot)
+}
+
+func (idx *qualifyMemberIndex) delete(name string) {
+	slot, ok := idx.byName.GetString(name)
+	if !ok {
+		return
+	}
+	last := len(idx.entries) - 1
+	if int(slot) != last {
+		moved := idx.entries[last]
+		idx.entries[slot] = moved
+		idx.byName.PutString(moved.health.PodName, slot)
+	}
+	idx.entries[last] = qualifyMemberSlot{}
+	idx.entries = idx.entries[:last]
+	idx.byName.DeleteString(name)
+}
+
+func (idx *qualifyMemberIndex) appendNames(dst []string) []string {
+	start := len(dst)
+	for i := range idx.entries {
+		dst = append(dst, idx.entries[i].health.PodName)
+	}
+	slices.Sort(dst[start:])
+	return dst
+}
+
+func (idx *qualifyMemberIndex) appendSortedHealths(dst []kubeoperator.ShardMemberHealth) ([]kubeoperator.ShardMemberHealth, int) {
+	start := len(dst)
+	healthy := 0
+	for i := range idx.entries {
+		dst = append(dst, idx.entries[i].health)
+		if idx.entries[i].flags&qualifyMemberFlagHealthy != 0 {
+			healthy++
+		}
+	}
+	sort.Slice(dst[start:], func(i, j int) bool {
+		return dst[start+i].PodName < dst[start+j].PodName
+	})
+	return dst, healthy
+}
+
+type qualifyLabelPair struct {
+	key string
+	val string
+}
+
+func parseQualifyLabelSelector(raw string, dst []qualifyLabelPair) []qualifyLabelPair {
+	for _, part := range strings.Split(raw, ",") {
+		if lk, lv, ok := strings.Cut(part, "="); ok {
+			dst = append(dst, qualifyLabelPair{
+				key: strings.TrimSpace(lk),
+				val: strings.TrimSpace(lv),
+			})
+		}
+	}
+	return dst
+}
+
+type qualifyWatchFrame struct {
+	Type   kubeoperator.WatchEventType `json:"type"`
+	Object json.RawMessage             `json:"object"`
+}
+
 type qualifyRuntimeCluster struct {
 	clusterName string
 	store       gatewayruntime.UpgradeStateStore
@@ -285,9 +459,9 @@ type qualifyRuntimeCluster struct {
 	targetProf  buildgate.Profile
 
 	mu          sync.Mutex
-	pods        map[string]*qualifyPodNode
+	pods        qualifyPodIndex
 	leaderPod   string
-	members     map[string]kubeoperator.ShardMemberHealth
+	members     qualifyMemberIndex
 	adminServer *httptest.Server
 }
 
@@ -316,9 +490,7 @@ func newQualifyRuntimeCluster(
 		targetNode:  clusterversion.NodeVersion{MinSupported: initVer, MaxSupported: targetVer, BinaryVersion: targetVer},
 		initProf:    initProf,
 		targetProf:  targetProf,
-		pods:        make(map[string]*qualifyPodNode),
 		leaderPod:   clusterName + "-shards-0",
-		members:     make(map[string]kubeoperator.ShardMemberHealth),
 	}
 
 	for i := 0; i < 3; i++ {
@@ -327,14 +499,14 @@ func newQualifyRuntimeCluster(
 		if i == 0 {
 			role = kubeoperator.ShardRoleLeader
 		}
-		rc.members[name] = kubeoperator.ShardMemberHealth{
+		rc.members.put(kubeoperator.ShardMemberHealth{
 			PodName:  name,
 			NodeID:   name,
 			Role:     role,
 			Healthy:  true,
 			CaughtUp: true,
 			Version:  initVer.String(),
-		}
+		})
 		if err := rc.bootPod(ctx, name, "shard", rc.initNode, rc.initProf, "vibedb-"+initVer.String()); err != nil {
 			rc.close()
 			return nil, err
@@ -357,10 +529,8 @@ func (rc *qualifyRuntimeCluster) close() {
 		rc.adminServer.Close()
 	}
 	rc.mu.Lock()
-	pods := make([]*qualifyPodNode, 0, len(rc.pods))
-	for _, p := range rc.pods {
-		pods = append(pods, p)
-	}
+	var podBuf [8]*qualifyPodNode
+	pods := rc.pods.appendNodes(podBuf[:0])
 	rc.mu.Unlock()
 	for _, p := range pods {
 		if p.server != nil {
@@ -377,7 +547,7 @@ func (rc *qualifyRuntimeCluster) bootPod(
 	buildID string,
 ) error {
 	rc.mu.Lock()
-	p, ok := rc.pods[name]
+	p, ok := rc.pods.get(name)
 	if !ok {
 		p = &qualifyPodNode{name: name, component: component}
 		p.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -390,7 +560,7 @@ func (rc *qualifyRuntimeCluster) bootPod(
 			}
 			h.ServeHTTP(w, r)
 		}))
-		rc.pods[name] = p
+		rc.pods.put(name, p)
 	}
 	rc.mu.Unlock()
 
@@ -425,9 +595,9 @@ func (rc *qualifyRuntimeCluster) upgradePodToImage(ctx context.Context, name, co
 		return err
 	}
 	rc.mu.Lock()
-	if m, ok := rc.members[name]; ok {
+	if m, ok := rc.members.get(name); ok {
 		m.Version = ver.BinaryVersion.String()
-		rc.members[name] = m
+		rc.members.put(m)
 	}
 	rc.mu.Unlock()
 	return nil
@@ -436,7 +606,7 @@ func (rc *qualifyRuntimeCluster) upgradePodToImage(ctx context.Context, name, co
 func (rc *qualifyRuntimeCluster) coordinatorURL() string {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	if p, ok := rc.pods[rc.clusterName+"-gateways-0"]; ok {
+	if p, ok := rc.pods.get(rc.clusterName + "-gateways-0"); ok {
 		return p.server.URL
 	}
 	return ""
@@ -445,14 +615,13 @@ func (rc *qualifyRuntimeCluster) coordinatorURL() string {
 func (rc *qualifyRuntimeCluster) allPeerEndpoints() []string {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	names := make([]string, 0, len(rc.pods))
-	for name := range rc.pods {
-		names = append(names, name)
-	}
-	sort.Strings(names)
+	var nameBuf [8]string
+	names := rc.pods.appendNames(nameBuf[:0])
 	out := make([]string, 0, len(names))
 	for _, name := range names {
-		out = append(out, rc.pods[name].server.URL)
+		if p, ok := rc.pods.get(name); ok {
+			out = append(out, p.server.URL)
+		}
 	}
 	return out
 }
@@ -460,28 +629,20 @@ func (rc *qualifyRuntimeCluster) allPeerEndpoints() []string {
 func (rc *qualifyRuntimeCluster) allPodNames() []string {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	names := make([]string, 0, len(rc.pods))
-	for name := range rc.pods {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
+	return rc.pods.appendNames(make([]string, 0, len(rc.pods.entries)))
 }
 
 func (rc *qualifyRuntimeCluster) pod(name string) *qualifyPodNode {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	return rc.pods[name]
+	p, _ := rc.pods.get(name)
+	return p
 }
 
 func (rc *qualifyRuntimeCluster) raftGroups() []clusterversion.RaftGroupTopology {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	replicas := make([]string, 0, len(rc.members))
-	for name := range rc.members {
-		replicas = append(replicas, name)
-	}
-	sort.Strings(replicas)
+	replicas := rc.members.appendNames(make([]string, 0, len(rc.members.entries)))
 	return []clusterversion.RaftGroupTopology{
 		{GroupID: rc.clusterName + "-raft-0", LeaderNode: rc.leaderPod, Replicas: replicas},
 	}
@@ -489,10 +650,10 @@ func (rc *qualifyRuntimeCluster) raftGroups() []clusterversion.RaftGroupTopology
 
 func (rc *qualifyRuntimeCluster) setCaughtUp(podName string, caughtUp bool, lag uint64) {
 	rc.mu.Lock()
-	if m, ok := rc.members[podName]; ok {
+	if m, ok := rc.members.get(podName); ok {
 		m.CaughtUp = caughtUp
 		m.LagEntries = lag
-		rc.members[podName] = m
+		rc.members.put(m)
 	}
 	rc.mu.Unlock()
 }
@@ -503,17 +664,9 @@ func (rc *qualifyRuntimeCluster) serveAdminHTTP(w http.ResponseWriter, r *http.R
 	switch {
 	case r.Method == http.MethodGet && path == "/v1/admin/quorum":
 		rc.mu.Lock()
-		members := make([]kubeoperator.ShardMemberHealth, 0, len(rc.members))
-		healthy := 0
-		for _, m := range rc.members {
-			members = append(members, m)
-			if m.Healthy {
-				healthy++
-			}
-		}
-		sort.Slice(members, func(i, j int) bool { return members[i].PodName < members[j].PodName })
+		members, healthy := rc.members.appendSortedHealths(make([]kubeoperator.ShardMemberHealth, 0, len(rc.members.entries)))
 		leader := rc.leaderPod
-		gw := rc.pods[rc.clusterName+"-gateways-0"]
+		gw, _ := rc.pods.get(rc.clusterName + "-gateways-0")
 		rc.mu.Unlock()
 		activeVer := rc.initVer.String()
 		if gw != nil && gw.coordinator() != nil {
@@ -532,7 +685,7 @@ func (rc *qualifyRuntimeCluster) serveAdminHTTP(w http.ResponseWriter, r *http.R
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/v1/admin/pods/") && strings.HasSuffix(path, "/health"):
 		podName := strings.TrimSuffix(strings.TrimPrefix(path, "/v1/admin/pods/"), "/health")
 		rc.mu.Lock()
-		m, ok := rc.members[podName]
+		m, ok := rc.members.get(podName)
 		rc.mu.Unlock()
 		if !ok {
 			m = kubeoperator.ShardMemberHealth{PodName: podName, Role: kubeoperator.ShardRoleFollower}
@@ -542,22 +695,19 @@ func (rc *qualifyRuntimeCluster) serveAdminHTTP(w http.ResponseWriter, r *http.R
 		podName := strings.TrimSuffix(strings.TrimPrefix(path, "/v1/admin/pods/"), "/transfer-and-drain")
 		rc.log.Record("transfer-and-drain:" + podName)
 		rc.mu.Lock()
-		if m, ok := rc.members[podName]; ok {
+		if m, ok := rc.members.get(podName); ok {
 			m.Role = kubeoperator.ShardRoleFollower
-			rc.members[podName] = m
+			rc.members.put(m)
 		}
-		var names []string
-		for name := range rc.members {
-			if name != podName {
-				names = append(names, name)
-			}
-		}
-		sort.Strings(names)
+		var nameBuf [8]string
+		names := rc.members.appendNames(nameBuf[:0])
 		for _, name := range names {
-			if rc.members[name].Healthy {
-				m := rc.members[name]
+			if name == podName {
+				continue
+			}
+			if m, ok := rc.members.get(name); ok && m.Healthy {
 				m.Role = kubeoperator.ShardRoleLeader
-				rc.members[name] = m
+				rc.members.put(m)
 				rc.leaderPod = name
 				break
 			}
@@ -571,14 +721,14 @@ func (rc *qualifyRuntimeCluster) serveAdminHTTP(w http.ResponseWriter, r *http.R
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		rc.log.Record("join-node:" + req.PodName)
 		rc.mu.Lock()
-		rc.members[req.PodName] = kubeoperator.ShardMemberHealth{
+		rc.members.put(kubeoperator.ShardMemberHealth{
 			PodName:  req.PodName,
 			NodeID:   req.PodName,
 			Role:     kubeoperator.ShardRoleFollower,
 			Healthy:  true,
 			CaughtUp: true,
 			Version:  rc.targetVer.String(),
-		}
+		})
 		rc.mu.Unlock()
 		_ = rc.bootPod(r.Context(), req.PodName, "shard", rc.targetNode, rc.targetProf, "vibedb-"+rc.targetVer.String())
 		_, _ = w.Write([]byte(`{"ok":true}`))
@@ -589,20 +739,15 @@ func (rc *qualifyRuntimeCluster) serveAdminHTTP(w http.ResponseWriter, r *http.R
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		rc.log.Record("drain-and-remove:" + req.PodName)
 		rc.mu.Lock()
-		delete(rc.members, req.PodName)
-		if p, ok := rc.pods[req.PodName]; ok {
-			delete(rc.pods, req.PodName)
-			if p.server != nil {
-				defer p.server.Close()
-			}
+		rc.members.delete(req.PodName)
+		if p, ok := rc.pods.delete(req.PodName); ok && p.server != nil {
+			defer p.server.Close()
 		}
-		if rc.leaderPod == req.PodName {
-			for name, m := range rc.members {
-				m.Role = kubeoperator.ShardRoleLeader
-				rc.members[name] = m
-				rc.leaderPod = name
-				break
-			}
+		if rc.leaderPod == req.PodName && len(rc.members.entries) > 0 {
+			m := rc.members.entries[0].health
+			m.Role = kubeoperator.ShardRoleLeader
+			rc.members.put(m)
+			rc.leaderPod = m.PodName
 		}
 		rc.mu.Unlock()
 		_, _ = w.Write([]byte(`{"ok":true}`))
@@ -887,6 +1032,15 @@ func qualifyPodOrdinal(name string) int {
 	return n
 }
 
+func qualifyLabelsMatchPairs(labels map[string]string, sel []qualifyLabelPair) bool {
+	for _, p := range sel {
+		if labels[p.key] != p.val {
+			return false
+		}
+	}
+	return true
+}
+
 func qualifyLabelsMatch(labels, sel map[string]string) bool {
 	for k, v := range sel {
 		if labels[k] != v {
@@ -1079,7 +1233,7 @@ func (k *qualifyKubeServer) handleWatch(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 			raw, _ := json.Marshal(ev.obj)
-			_ = enc.Encode(map[string]any{"type": ev.evType, "object": json.RawMessage(raw)})
+			_ = enc.Encode(qualifyWatchFrame{Type: ev.evType, Object: json.RawMessage(raw)})
 			flusher.Flush()
 		}
 	}
@@ -1269,16 +1423,12 @@ func (k *qualifyKubeServer) handleCronJobs(w http.ResponseWriter, r *http.Reques
 func (k *qualifyKubeServer) handlePods(w http.ResponseWriter, r *http.Request, ns, name string) {
 	switch r.Method {
 	case http.MethodGet:
-		sel := map[string]string{}
-		for _, part := range strings.Split(r.URL.Query().Get("labelSelector"), ",") {
-			if lk, lv, ok := strings.Cut(part, "="); ok {
-				sel[strings.TrimSpace(lk)] = strings.TrimSpace(lv)
-			}
-		}
+		var selBuf [8]qualifyLabelPair
+		sel := parseQualifyLabelSelector(r.URL.Query().Get("labelSelector"), selBuf[:0])
 		k.mu.Lock()
 		var items []kubeoperator.Pod
 		for key, p := range k.pods {
-			if key.Namespace == ns && qualifyLabelsMatch(p.Metadata.Labels, sel) {
+			if key.Namespace == ns && qualifyLabelsMatchPairs(p.Metadata.Labels, sel) {
 				items = append(items, *p)
 			}
 		}

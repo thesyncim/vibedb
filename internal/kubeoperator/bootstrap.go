@@ -25,6 +25,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -34,6 +35,42 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
+
+const (
+	bootstrapEntryBinary uint8 = 1 << iota
+	bootstrapEntrySecret
+)
+
+type bootstrapDataEntry struct {
+	key   string
+	val   []byte
+	flags uint8
+}
+
+type bootstrapDataTable struct {
+	index   bytemap.Table[uint32]
+	entries []bootstrapDataEntry
+}
+
+func (t *bootstrapDataTable) putString(key string, val []byte, flags uint8) {
+	if slot, ok := t.index.GetString(key); ok {
+		t.entries[slot].val = val
+		t.entries[slot].flags = flags
+		return
+	}
+	slot := uint32(len(t.entries))
+	t.entries = append(t.entries, bootstrapDataEntry{key: key, val: val, flags: flags})
+	t.index.PutString(key, slot)
+}
+
+func (t *bootstrapDataTable) appendSortedEntries(dst []bootstrapDataEntry) []bootstrapDataEntry {
+	start := len(dst)
+	dst = append(dst, t.entries...)
+	sort.Slice(dst[start:], func(i, j int) bool {
+		return dst[start+i].key < dst[start+j].key
+	})
+	return dst
+}
 
 var ErrBootstrap = errors.New("kubeoperator: invalid bootstrap")
 
@@ -581,10 +618,16 @@ func buildBootstrap(c BootstrapConfig, random io.Reader) ([]byte, bootstrapState
 	if _, err = io.ReadFull(random, ack[:]); err != nil {
 		return nil, state, err
 	}
-	manifests := map[string][]byte{}
-	shardSecret := map[string][]byte{"cluster-roots.pem": roots, "wal-key-source": walKey[:]}
-	gatewaySecret := map[string][]byte{"cluster-roots.pem": roots, "gateway-cert.pem": certs[9].cert, "gateway-key.pem": certs[9].key, "durable-ack-key": []byte(hex.EncodeToString(ack[:]))}
-	clientSecret := map[string][]byte{"cluster-roots.pem": roots, "client-cert.pem": certs[10].cert, "client-key.pem": certs[10].key}
+	var manifests, shardSecret, gatewaySecret, clientSecret, gatewayConfig bootstrapDataTable
+	shardSecret.putString("cluster-roots.pem", roots, bootstrapEntrySecret)
+	shardSecret.putString("wal-key-source", walKey[:], bootstrapEntrySecret)
+	gatewaySecret.putString("cluster-roots.pem", roots, bootstrapEntrySecret)
+	gatewaySecret.putString("gateway-cert.pem", certs[9].cert, bootstrapEntrySecret)
+	gatewaySecret.putString("gateway-key.pem", certs[9].key, bootstrapEntrySecret)
+	gatewaySecret.putString("durable-ack-key", []byte(hex.EncodeToString(ack[:])), bootstrapEntrySecret)
+	clientSecret.putString("cluster-roots.pem", roots, bootstrapEntrySecret)
+	clientSecret.putString("client-cert.pem", certs[10].cert, bootstrapEntrySecret)
+	clientSecret.putString("client-key.pem", certs[10].key, bootstrapEntrySecret)
 	var peerKeys [3][]bootstrapPeerKey
 	for ri := range roles {
 		for mi := 0; mi < 3; mi++ {
@@ -620,7 +663,8 @@ func buildBootstrap(c BootstrapConfig, random io.Reader) ([]byte, bootstrapState
 		for mi := 0; mi < 3; mi++ {
 			prefix := roles[ri].name + "-" + fmt.Sprint(mi)
 			certName, keyName := prefix+"-cert.pem", prefix+"-key.pem"
-			shardSecret[certName], shardSecret[keyName] = certs[ri*3+mi].cert, certs[ri*3+mi].key
+			shardSecret.putString(certName, certs[ri*3+mi].cert, bootstrapEntrySecret)
+			shardSecret.putString(keyName, certs[ri*3+mi].key, bootstrapEntrySecret)
 			apply := bootstrapApply{MaxSessions: 128, RetryWindow: 8, MaxTables: 16, MaxDocuments: 4096, MaxBytes: 384 << 20, ShardKeys: []string{roles[ri].primary}}
 			if ri == 1 {
 				z := strings.Repeat("0", 64)
@@ -645,29 +689,32 @@ func buildBootstrap(c BootstrapConfig, random io.Reader) ([]byte, bootstrapState
 					return nil, state, planErr
 				}
 				node.CatalogGenesis = &config
-				manifests[fmt.Sprintf("catalog-genesis-plan-catalog-%d.vibejson", mi)] = plan
+				manifests.putString(fmt.Sprintf("catalog-genesis-plan-catalog-%d.vibejson", mi), plan, bootstrapEntryBinary)
 			}
 			raw, e := vibejson.Marshal(&node)
 			if e != nil {
 				return nil, state, e
 			}
-			manifests[fmt.Sprintf("%s-%d.vibejson", roles[ri].name, mi)] = raw
+			manifests.putString(fmt.Sprintf("%s-%d.vibejson", roles[ri].name, mi), raw, bootstrapEntryBinary)
 		}
 	}
 	controlRaw, err := bootstrapReplicaControl(roles, state)
 	if err != nil {
 		return nil, state, err
 	}
-	manifests["cluster.vibejson"] = catalogRaw
-	manifests["initial-node-directory.vibejson"] = directoryRaw
-	gatewayConfig := map[string][]byte{"cluster.vibejson": catalogRaw, "authorization-policy.vibejson": policyRaw, "replica-control.vibejson": controlRaw, "initial-node-directory.vibejson": directoryRaw}
-	manifests["authorization-policy.vibejson"] = policyRaw
+	manifests.putString("cluster.vibejson", catalogRaw, bootstrapEntryBinary)
+	manifests.putString("initial-node-directory.vibejson", directoryRaw, bootstrapEntryBinary)
+	gatewayConfig.putString("cluster.vibejson", catalogRaw, bootstrapEntryBinary)
+	gatewayConfig.putString("authorization-policy.vibejson", policyRaw, bootstrapEntryBinary)
+	gatewayConfig.putString("replica-control.vibejson", controlRaw, bootstrapEntryBinary)
+	gatewayConfig.putString("initial-node-directory.vibejson", directoryRaw, bootstrapEntryBinary)
+	manifests.putString("authorization-policy.vibejson", policyRaw, bootstrapEntryBinary)
 	var out bytes.Buffer
-	appendConfigMap(&out, c.Namespace, c.ManifestConfigMap, manifests)
-	appendSecret(&out, c.Namespace, c.TLSSecret, shardSecret)
-	appendConfigMap(&out, c.Namespace, c.GatewayConfigMap, gatewayConfig)
-	appendSecret(&out, c.Namespace, c.GatewayTLSSecret, gatewaySecret)
-	appendSecret(&out, c.Namespace, "vibedb-qualification-client-tls", clientSecret)
+	appendConfigMap(&out, c.Namespace, c.ManifestConfigMap, &manifests)
+	appendSecret(&out, c.Namespace, c.TLSSecret, &shardSecret)
+	appendConfigMap(&out, c.Namespace, c.GatewayConfigMap, &gatewayConfig)
+	appendSecret(&out, c.Namespace, c.GatewayTLSSecret, &gatewaySecret)
+	appendSecret(&out, c.Namespace, "vibedb-qualification-client-tls", &clientSecret)
 	return out.Bytes(), state, nil
 }
 
@@ -809,29 +856,21 @@ func bootstrapCredentials(random io.Reader, now time.Time, domain rafttransport.
 	return result, roots, nil
 }
 
-func appendConfigMap(w *bytes.Buffer, ns, name string, data map[string][]byte) {
+func appendConfigMap(w *bytes.Buffer, ns, name string, data *bootstrapDataTable) {
 	fmt.Fprintf(w, "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: %s, namespace: %s}\nbinaryData:\n", name, ns)
-	keys := sortedKeys(data)
-	for _, k := range keys {
-		fmt.Fprintf(w, "  %s: %s\n", k, base64.StdEncoding.EncodeToString(data[k]))
+	var stack [32]bootstrapDataEntry
+	for _, e := range data.appendSortedEntries(stack[:0]) {
+		fmt.Fprintf(w, "  %s: %s\n", e.key, base64.StdEncoding.EncodeToString(e.val))
 	}
 	w.WriteString("---\n")
 }
-func appendSecret(w *bytes.Buffer, ns, name string, data map[string][]byte) {
+func appendSecret(w *bytes.Buffer, ns, name string, data *bootstrapDataTable) {
 	fmt.Fprintf(w, "apiVersion: v1\nkind: Secret\nmetadata: {name: %s, namespace: %s}\ntype: Opaque\ndata:\n", name, ns)
-	keys := sortedKeys(data)
-	for _, k := range keys {
-		fmt.Fprintf(w, "  %s: %s\n", k, base64.StdEncoding.EncodeToString(data[k]))
+	var stack [32]bootstrapDataEntry
+	for _, e := range data.appendSortedEntries(stack[:0]) {
+		fmt.Fprintf(w, "  %s: %s\n", e.key, base64.StdEncoding.EncodeToString(e.val))
 	}
 	w.WriteString("---\n")
-}
-func sortedKeys(m map[string][]byte) []string {
-	r := make([]string, 0, len(m))
-	for k := range m {
-		r = append(r, k)
-	}
-	sort.Strings(r)
-	return r
 }
 
 func writeExclusive(path string, raw []byte, mode os.FileMode) error {

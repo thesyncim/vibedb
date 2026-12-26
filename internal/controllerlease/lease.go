@@ -19,11 +19,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 const (
@@ -141,20 +142,41 @@ type Store interface {
 	CompareAndSwap(ctx context.Context, key string, expected *LeaseRecord, next LeaseRecord) (bool, LeaseRecord, error)
 }
 
+const (
+	leaseFlagActive uint8 = 1 << iota
+	leaseFlagReleased
+)
+
+type leaseEntry struct {
+	record LeaseRecord
+	flags  uint8
+}
+
+func leaseFlagsFor(rec LeaseRecord) uint8 {
+	if rec.Holder == "" {
+		return leaseFlagReleased
+	}
+	return leaseFlagActive
+}
+
+type memoryStoreSnap struct {
+	index   *bytemap.Table[uint32]
+	entries []leaseEntry
+}
+
 // MemoryStore is a race-free in-memory Store for deterministic tests and
 // single-process multi-frontend topologies. Reads are wait-free via an RCU
-// snapshot pointer; writes copy-on-write under mu.
+// snapshot pointer backed by a pointer-free bytemap index and contiguous entry
+// slice; writes copy-on-write under mu.
 type MemoryStore struct {
-	mu      sync.Mutex
-	records map[string]LeaseRecord
-	snap    atomic.Pointer[map[string]LeaseRecord]
+	mu   sync.Mutex
+	snap atomic.Pointer[memoryStoreSnap]
 }
 
 // NewMemoryStore creates an empty MemoryStore.
 func NewMemoryStore() *MemoryStore {
-	m := make(map[string]LeaseRecord)
-	s := &MemoryStore{records: m}
-	s.snap.Store(&m)
+	s := &MemoryStore{}
+	s.snap.Store(&memoryStoreSnap{})
 	return s
 }
 
@@ -163,12 +185,60 @@ func (s *MemoryStore) Read(ctx context.Context, key string) (LeaseRecord, bool, 
 	if err := ctx.Err(); err != nil {
 		return LeaseRecord{}, false, err
 	}
-	m := s.snap.Load()
-	if m == nil {
+	snap := s.snap.Load()
+	if snap == nil || snap.index == nil {
 		return LeaseRecord{}, false, nil
 	}
-	rec, ok := (*m)[key]
-	return rec, ok, nil
+	slot, ok := snap.index.GetString(key)
+	if !ok {
+		return LeaseRecord{}, false, nil
+	}
+	return snap.entries[slot].record, true, nil
+}
+
+// ReadInto writes the current LeaseRecord for key into dst without locking or
+// allocating. Returns (false, nil) if key is absent.
+func (s *MemoryStore) ReadInto(ctx context.Context, key string, dst *LeaseRecord) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	snap := s.snap.Load()
+	if snap == nil || snap.index == nil {
+		return false, nil
+	}
+	slot, ok := snap.index.GetString(key)
+	if !ok {
+		return false, nil
+	}
+	if dst != nil {
+		*dst = snap.entries[slot].record
+	}
+	return true, nil
+}
+
+// ReadBinaryInto appends the canonical binary lease frame for key to dst
+// without locking, allocating nothing when dst has sufficient capacity.
+func (s *MemoryStore) ReadBinaryInto(ctx context.Context, key string, dst []byte) ([]byte, bool, error) {
+	var rec LeaseRecord
+	ok, err := s.ReadInto(ctx, key, &rec)
+	if err != nil || !ok {
+		return dst, ok, err
+	}
+	out, err := rec.AppendBinary(dst)
+	return out, true, err
+}
+
+// AppendRecords appends a snapshot of all stored LeaseRecords to dst.
+func (s *MemoryStore) AppendRecords(dst []LeaseRecord) []LeaseRecord {
+	snap := s.snap.Load()
+	if snap == nil || len(snap.entries) == 0 {
+		return dst
+	}
+	dst = slices.Grow(dst, len(snap.entries))
+	for i := range snap.entries {
+		dst = append(dst, snap.entries[i].record)
+	}
+	return dst
 }
 
 // CompareAndSwap implements Store.
@@ -186,16 +256,39 @@ func (s *MemoryStore) CompareAndSwap(
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	current, exists := s.records[key]
+	cur := s.snap.Load()
+	var (
+		slot    uint32
+		exists  bool
+		current LeaseRecord
+	)
+	if cur != nil && cur.index != nil {
+		if slot, exists = cur.index.GetString(key); exists {
+			current = cur.entries[slot].record
+		}
+	}
 	if expected == nil {
 		if exists {
 			return false, current, nil
 		}
-		updated := make(map[string]LeaseRecord, len(s.records)+1)
-		maps.Copy(updated, s.records)
-		updated[key] = next
-		s.records = updated
-		s.snap.Store(&updated)
+		var n int
+		if cur != nil {
+			n = len(cur.entries)
+		}
+		entries := make([]leaseEntry, n+1)
+		if n > 0 {
+			copy(entries, cur.entries)
+		}
+		entries[n] = leaseEntry{record: next, flags: leaseFlagsFor(next)}
+		index := bytemap.NewTable[uint32](n + 1)
+		if cur != nil && cur.index != nil {
+			cur.index.Iterate(func(k []byte, v uint32) bool {
+				index.Put(k, v)
+				return true
+			})
+		}
+		index.PutString(key, uint32(n))
+		s.snap.Store(&memoryStoreSnap{index: index, entries: entries})
 		return true, next, nil
 	}
 	if !exists || current != *expected {
@@ -205,11 +298,11 @@ func (s *MemoryStore) CompareAndSwap(
 	if next.Epoch < current.Epoch {
 		return false, current, ErrStaleEpoch
 	}
-	updated := make(map[string]LeaseRecord, len(s.records))
-	maps.Copy(updated, s.records)
-	updated[key] = next
-	s.records = updated
-	s.snap.Store(&updated)
+	entries := make([]leaseEntry, len(cur.entries))
+	copy(entries, cur.entries)
+	entries[slot] = leaseEntry{record: next, flags: leaseFlagsFor(next)}
+	// Reuse the immutable key index since the key-to-slot mapping did not change.
+	s.snap.Store(&memoryStoreSnap{index: cur.index, entries: entries})
 	return true, next, nil
 }
 
