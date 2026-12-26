@@ -183,6 +183,20 @@ func (runtime *Runtime) SetFrontendDrainIdentity(identity FrontendDrainIdentity)
 	runtime.frontend.mu.Unlock()
 }
 
+// frontendDrainIdentityOf returns the identity that a node's record gives its
+// frontend. Grants and scans compare it with the record, whose catalog
+// generation is the one the node registered at, not the catalog's newest.
+func frontendDrainIdentityOf(record gateway.NodeRecord, directoryRevision uint64) FrontendDrainIdentity {
+	return FrontendDrainIdentity{
+		NodeID: record.NodeID, Incarnation: record.Incarnation,
+		GatewayNodeID: record.Gateway.NodeID, GatewayIncarnation: record.Gateway.Incarnation,
+		GatewayServiceKeyDigest: record.Gateway.ServiceKeyDigest,
+		SessionID:               record.Gateway.SessionID, SessionRevision: record.Gateway.SessionRevision,
+		NodeRevision: record.Revision, CatalogGeneration: record.CatalogGeneration,
+		DirectoryRevision: directoryRevision,
+	}
+}
+
 // syncFrontendDrainFromDirectory binds this frontend's gateway principal to
 // the physical node record that owns it. Gateway and storage identities are
 // deliberately distinct, so matching the TLS principal against NodeRecord's
@@ -219,14 +233,7 @@ func (runtime *Runtime) syncFrontendDrainFromDirectoryWithAdmission(
 			haveGatewayServiceKey && record.Gateway.ServiceKeyDigest != gatewayServiceKey {
 			continue
 		}
-		identity := FrontendDrainIdentity{
-			NodeID: record.NodeID, Incarnation: record.Incarnation,
-			GatewayNodeID: record.Gateway.NodeID, GatewayIncarnation: record.Gateway.Incarnation,
-			GatewayServiceKeyDigest: record.Gateway.ServiceKeyDigest,
-			SessionID:               record.Gateway.SessionID, SessionRevision: record.Gateway.SessionRevision,
-			NodeRevision: record.Revision, CatalogGeneration: record.CatalogGeneration,
-			DirectoryRevision: directoryRevision,
-		}
+		identity := frontendDrainIdentityOf(record, directoryRevision)
 		runtime.frontend.mu.Lock()
 		wasDraining := runtime.frontend.draining
 		priorIdentity := runtime.frontend.identity
