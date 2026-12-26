@@ -502,7 +502,7 @@ func (store *Store) RecoveredTornCurrentSlot() bool {
 	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
-	return store != nil && store.recoveredTornSlot
+	return store.recoveredTornSlot
 }
 
 func (store *Store) SyncCount() uint64 {

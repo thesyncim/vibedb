@@ -17,6 +17,7 @@ package raft
 
 import (
 	"fmt"
+	"slices"
 
 	"go.etcd.io/raft/v3/confchange"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -105,22 +106,20 @@ func (r *raft) handleAppendEntries(m *pb.Message) {
 	// message, and validate it before taking any action (e.g. bumping term).
 	a := logSliceFromMsgApp(m)
 
+	var respIndex uint64
+	accepted := false
 	if a.prev.index < r.raftLog.committed {
-		s := r.allocSyncMsgSlab()
-		s.from = r.id
-		s.to = m.GetFrom()
-		s.index = r.raftLog.committed
-		s.term = r.Term
-		s.msg = pb.Message{From: &s.from, To: &s.to, Type: &ptrMsgAppResp, Index: &s.index, Term: &s.term}
-		r.msgsAfterAppend = append(r.msgsAfterAppend, &s.msg)
-		traceSendMessage(r, &s.msg)
-		return
+		respIndex = r.raftLog.committed
+		accepted = true
+	} else if mlastIndex, ok := r.raftLog.maybeAppend(a, m.GetCommit()); ok {
+		respIndex = mlastIndex
+		accepted = true
 	}
-	if mlastIndex, ok := r.raftLog.maybeAppend(a, m.GetCommit()); ok {
+	if accepted {
 		s := r.allocSyncMsgSlab()
 		s.from = r.id
 		s.to = m.GetFrom()
-		s.index = mlastIndex
+		s.index = respIndex
 		s.term = r.Term
 		s.msg = pb.Message{From: &s.from, To: &s.to, Type: &ptrMsgAppResp, Index: &s.index, Term: &s.term}
 		r.msgsAfterAppend = append(r.msgsAfterAppend, &s.msg)
@@ -162,8 +161,7 @@ func (r *raft) handleHeartbeat(m *pb.Message) {
 func (r *raft) handleSnapshot(m *pb.Message) {
 	// MsgSnap messages should always carry a non-nil Snapshot, but err on the
 	// side of safety and treat a nil Snapshot as a zero-valued Snapshot.
-	s := m.GetSnapshot()
-	s = pb.EnsureSnapshot(s)
+	s := pb.EnsureSnapshot(m.GetSnapshot())
 	sindex, sterm := s.GetMetadata().GetIndex(), s.GetMetadata().GetTerm()
 	if r.restore(s) {
 		r.logger.Infof("%x [commit: %d] restored snapshot [index: %d, term: %d]",
@@ -199,27 +197,12 @@ func (r *raft) restore(s *pb.Snapshot) bool {
 	// More defense-in-depth: throw away snapshot if recipient is not in the
 	// config. This shouldn't ever happen (at the time of writing) but lots of
 	// code here and there assumes that r.id is in the progress tracker.
-	found := false
-	cs := s.GetMetadata().GetConfState()
-	cs = pb.EnsureConfState(cs)
-
-	for _, set := range [][]uint64{
-		cs.Voters,
-		cs.Learners,
-		cs.VotersOutgoing,
-		// `LearnersNext` doesn't need to be checked. According to the rules, if a peer in
-		// `LearnersNext`, it has to be in `VotersOutgoing`.
-	} {
-		for _, id := range set {
-			if id == r.id {
-				found = true
-				break
-			}
-		}
-		if found {
-			break
-		}
-	}
+	cs := pb.EnsureConfState(s.GetMetadata().GetConfState())
+	// `LearnersNext` doesn't need to be checked. According to the rules, if a peer in
+	// `LearnersNext`, it has to be in `VotersOutgoing`.
+	found := slices.Contains(cs.Voters, r.id) ||
+		slices.Contains(cs.Learners, r.id) ||
+		slices.Contains(cs.VotersOutgoing, r.id)
 	if !found {
 		r.logger.Warningf(
 			"%x attempted to restore snapshot but it is not in the ConfState %v; should never happen",
@@ -264,18 +247,20 @@ func (r *raft) restore(s *pb.Snapshot) bool {
 }
 
 func (r *raft) applyConfChange(cc *pb.ConfChangeV2) *pb.ConfState {
-	cfg, trk, err := func() (tracker.Config, tracker.ProgressMap, error) {
-		changer := confchange.Changer{
-			Tracker:   r.trk,
-			LastIndex: r.raftLog.lastIndex(),
-		}
-		if cc.LeaveJoint() {
-			return changer.LeaveJoint()
-		} else if autoLeave, ok := cc.EnterJoint(); ok {
-			return changer.EnterJoint(autoLeave, cc.Changes...)
-		}
-		return changer.Simple(cc.Changes...)
-	}()
+	changer := confchange.Changer{
+		Tracker:   r.trk,
+		LastIndex: r.raftLog.lastIndex(),
+	}
+	var cfg tracker.Config
+	var trk tracker.ProgressMap
+	var err error
+	if cc.LeaveJoint() {
+		cfg, trk, err = changer.LeaveJoint()
+	} else if autoLeave, ok := cc.EnterJoint(); ok {
+		cfg, trk, err = changer.EnterJoint(autoLeave, cc.Changes...)
+	} else {
+		cfg, trk, err = changer.Simple(cc.Changes...)
+	}
 
 	if err != nil {
 		// TODO(tbg): return the error to the caller.

@@ -31,7 +31,7 @@ func (n *Node) ApplyNext() (Publication, bool, error) {
 		return Publication{}, false, err
 	}
 	n.entryPos++
-	if entry.GetType() == pb.EntryType_EntryConfChange || entry.GetType() == pb.EntryType_EntryConfChangeV2 {
+	if isConfigurationEntry(entry) {
 		n.refreshPendingConfiguration()
 	}
 	if n.entryPos == len(n.ready.CommittedEntries) {
@@ -78,100 +78,10 @@ func (n *Node) ApplyNextBatch(workspace *NormalApplyBatchWorkspace) (ApplyBatchR
 	batchMachine, canBatch := n.machine.(NormalBatchStateMachine)
 	if workspace != nil && canBatch && first != nil &&
 		first.GetType() == pb.EntryType_EntryNormal {
-		count := n.selectNormalApplyBatch(workspace)
-		if count > 0 {
-			entries := workspace.entries[:count]
-			witnesses := workspace.witnesses[:count]
-			workspace.completions.Reset()
-			var applied int
-			var publication Publication
-			var err error
-			if completionMachine, ok := n.machine.(NormalCompletionBatchStateMachine); ok {
-				applied, publication, err = completionMachine.ApplyNormalBatchWithCompletions(
-					entries, witnesses, &workspace.completions,
-				)
-			} else {
-				applied, publication, err = batchMachine.ApplyNormalBatch(entries, witnesses)
-			}
-			if err != nil {
-				workspace.completions.Reset()
-				clear(entries)
-				clear(witnesses)
-				if errors.Is(err, ErrApplyDeferred) && applied == 0 && publication == (Publication{}) {
-					return ApplyBatchResult{}, n.deferApply(first.GetIndex(), nil)
-				}
-				return ApplyBatchResult{}, n.fail(PhaseEntriesApplied, first.GetIndex(), err)
-			}
-			if applied < 0 || applied > count {
-				workspace.completions.Reset()
-				clear(entries)
-				clear(witnesses)
-				return ApplyBatchResult{}, n.fail(
-					PhaseEntriesApplied, first.GetIndex(),
-					fmt.Errorf("normal batch applied %d entries from candidate length %d", applied, count),
-				)
-			}
-			if applied > 0 {
-				for index := 0; index < count; index++ {
-					completion, present := workspace.completions.Completion(index)
-					if index >= applied && present || present && len(entries[index].Data) == 0 ||
-						present && (len(completion) > MaxNormalApplyCompletionBytes || cap(completion) > MaxNormalApplyCompletionBytes) {
-						workspace.completions.Reset()
-						clear(entries)
-						clear(witnesses)
-						return ApplyBatchResult{}, n.fail(
-							PhaseEntriesApplied, first.GetIndex(),
-							errors.New("invalid normal batch completion bound"),
-						)
-					}
-				}
-				if err := n.acceptNormalBatchPublication(
-					entries, witnesses, applied, publication,
-				); err != nil {
-					clear(entries)
-					clear(witnesses)
-					return ApplyBatchResult{}, n.fail(PhaseEntriesApplied, first.GetIndex(), err)
-				}
-				for index := 0; index < applied; index++ {
-					n.recordAppliedTerm(entries[index].Meta.Term)
-				}
-				clear(entries)
-				clear(witnesses)
-				n.entryPos += applied
-				n.settlementReadyID = n.readyID
-				n.settlementStart = start
-				n.settlementCount = applied
-				n.settlementCompletions = &workspace.completions
-				return ApplyBatchResult{
-					Applied: applied,
-					Normal:  n.pendingAppliedNormalBatch(),
-				}, nil
-			}
-			for witnessIndex := range count {
-				if witnesses[witnessIndex] != ([32]byte{}) {
-					clear(entries)
-					clear(witnesses)
-					return ApplyBatchResult{}, n.fail(
-						PhaseEntriesApplied, first.GetIndex(),
-						fmt.Errorf("clean normal-batch boundary left witness %d nonzero", witnessIndex),
-					)
-				}
-			}
-			clear(entries)
-			clear(witnesses)
-			workspace.completions.Reset()
-			if publication != (Publication{}) {
-				return ApplyBatchResult{}, n.fail(
-					PhaseEntriesApplied, first.GetIndex(),
-					errors.New("clean normal-batch boundary returned a publication"),
-				)
-			}
-			if appliedIndex := n.machine.Applied(); appliedIndex != n.published.Applied ||
-				!equalPublication(n.machine.Published(), n.published) {
-				return ApplyBatchResult{}, n.fail(
-					PhaseEntriesApplied, first.GetIndex(),
-					errors.New("clean normal-batch boundary changed publication"),
-				)
+		if count := n.selectNormalApplyBatch(workspace); count > 0 {
+			result, handled, err := n.applyNormalBatchCandidate(start, count, first, batchMachine, workspace)
+			if handled || err != nil {
+				return result, err
 			}
 		}
 	}
@@ -188,14 +98,116 @@ func (n *Node) ApplyNextBatch(workspace *NormalApplyBatchWorkspace) (ApplyBatchR
 		result.Normal = n.pendingAppliedNormalBatch()
 		return result, nil
 	}
-	if first != nil && (first.GetType() == pb.EntryType_EntryConfChange ||
-		first.GetType() == pb.EntryType_EntryConfChangeV2) {
+	if isConfigurationEntry(first) {
 		n.refreshPendingConfiguration()
 	}
 	if n.entryPos == len(n.ready.CommittedEntries) {
 		n.phase = PhaseEntriesApplied
 	}
 	return result, nil
+}
+
+func (n *Node) applyNormalBatchCandidate(
+	start, count int,
+	first *pb.Entry,
+	batchMachine NormalBatchStateMachine,
+	workspace *NormalApplyBatchWorkspace,
+) (ApplyBatchResult, bool, error) {
+	entries := workspace.entries[:count]
+	witnesses := workspace.witnesses[:count]
+	workspace.completions.Reset()
+	var applied int
+	var publication Publication
+	var err error
+	if completionMachine, ok := n.machine.(NormalCompletionBatchStateMachine); ok {
+		applied, publication, err = completionMachine.ApplyNormalBatchWithCompletions(
+			entries, witnesses, &workspace.completions,
+		)
+	} else {
+		applied, publication, err = batchMachine.ApplyNormalBatch(entries, witnesses)
+	}
+	if err != nil {
+		workspace.completions.Reset()
+		clear(entries)
+		clear(witnesses)
+		if errors.Is(err, ErrApplyDeferred) && applied == 0 && publication == (Publication{}) {
+			return ApplyBatchResult{}, true, n.deferApply(first.GetIndex(), nil)
+		}
+		return ApplyBatchResult{}, true, n.fail(PhaseEntriesApplied, first.GetIndex(), err)
+	}
+	if applied < 0 || applied > count {
+		workspace.completions.Reset()
+		clear(entries)
+		clear(witnesses)
+		return ApplyBatchResult{}, true, n.fail(
+			PhaseEntriesApplied, first.GetIndex(),
+			fmt.Errorf("normal batch applied %d entries from candidate length %d", applied, count),
+		)
+	}
+	if applied > 0 {
+		for index := 0; index < count; index++ {
+			completion, present := workspace.completions.Completion(index)
+			if index >= applied && present || present && len(entries[index].Data) == 0 ||
+				present && (len(completion) > MaxNormalApplyCompletionBytes || cap(completion) > MaxNormalApplyCompletionBytes) {
+				workspace.completions.Reset()
+				clear(entries)
+				clear(witnesses)
+				return ApplyBatchResult{}, true, n.fail(
+					PhaseEntriesApplied, first.GetIndex(),
+					errors.New("invalid normal batch completion bound"),
+				)
+			}
+		}
+		if err := n.acceptNormalBatchPublication(entries, witnesses, applied, publication); err != nil {
+			clear(entries)
+			clear(witnesses)
+			return ApplyBatchResult{}, true, n.fail(PhaseEntriesApplied, first.GetIndex(), err)
+		}
+		for index := 0; index < applied; index++ {
+			n.recordAppliedTerm(entries[index].Meta.Term)
+		}
+		clear(entries)
+		clear(witnesses)
+		n.entryPos += applied
+		n.settlementReadyID = n.readyID
+		n.settlementStart = start
+		n.settlementCount = applied
+		n.settlementCompletions = &workspace.completions
+		return ApplyBatchResult{
+			Applied: applied,
+			Normal:  n.pendingAppliedNormalBatch(),
+		}, true, nil
+	}
+	nonzeroWitness := -1
+	for witnessIndex := range count {
+		if witnesses[witnessIndex] != ([32]byte{}) {
+			nonzeroWitness = witnessIndex
+			break
+		}
+	}
+	clear(entries)
+	clear(witnesses)
+	workspace.completions.Reset()
+	if nonzeroWitness >= 0 {
+		return ApplyBatchResult{}, true, n.fail(
+			PhaseEntriesApplied, first.GetIndex(),
+			fmt.Errorf("clean normal-batch boundary left witness %d nonzero", nonzeroWitness),
+		)
+	}
+	if publication != (Publication{}) {
+		return ApplyBatchResult{}, true, n.fail(
+			PhaseEntriesApplied, first.GetIndex(),
+			errors.New("clean normal-batch boundary returned a publication"),
+		)
+	}
+	if appliedIndex := n.machine.Applied(); appliedIndex != n.published.Applied ||
+		!equalPublication(n.machine.Published(), n.published) {
+		return ApplyBatchResult{}, true, n.fail(
+			PhaseEntriesApplied, first.GetIndex(),
+			errors.New("clean normal-batch boundary changed publication"),
+		)
+	}
+	return ApplyBatchResult{}, false, nil
 }
 
 func (n *Node) selectNormalApplyBatch(workspace *NormalApplyBatchWorkspace) int {

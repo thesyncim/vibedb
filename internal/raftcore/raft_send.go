@@ -114,12 +114,6 @@ func (r *raft) send(m *pb.Message) {
 	}
 }
 
-// sendAppend sends an append RPC with new entries (if any) and the
-// current commit index to the given peer.
-func (r *raft) sendAppend(to uint64) {
-	r.maybeSendAppend(to, true)
-}
-
 func (r *raft) sendAppendWithProgress(to uint64, pr *tracker.Progress) {
 	r.maybeSendAppendWithProgress(to, pr, true)
 }
@@ -223,11 +217,6 @@ func (r *raft) maybeSendSnapshot(to uint64, pr *tracker.Progress) bool {
 
 	r.send(&pb.Message{To: new(to), Type: pb.MsgSnap.Enum(), Snapshot: snapshot})
 	return true
-}
-
-// sendHeartbeat sends a heartbeat RPC to the given peer.
-func (r *raft) sendHeartbeat(to uint64, ctx []byte) {
-	r.sendHeartbeatWithProgress(to, r.lookupProgress(to), ctx)
 }
 
 func (r *raft) sendHeartbeatWithProgress(to uint64, pr *tracker.Progress, ctx []byte) {
@@ -375,20 +364,7 @@ func (r *raft) abortLeaderTransfer() {
 	r.leadTransferee = None
 }
 
-// increaseUncommittedSizeOne computes the size of the proposed entry and
-// determines whether it would push leader over its maxUncommittedSize limit.
-// Empty payloads are never refused.
-func (r *raft) increaseUncommittedSizeOne(e *pb.Entry) bool {
-	s := payloadSize(e)
-	if r.uncommittedSize > 0 && s > 0 && (s > r.maxUncommittedSize || r.uncommittedSize > r.maxUncommittedSize-s) {
-		return false
-	}
-	r.uncommittedSize += s
-	return true
-}
-
-func (r *raft) increaseUncommittedSize(ents []*pb.Entry) bool {
-	s := payloadsSize(ents)
+func (r *raft) increaseUncommittedSizeBy(s entryPayloadSize) bool {
 	if r.uncommittedSize > 0 && s > 0 && (s > r.maxUncommittedSize || r.uncommittedSize > r.maxUncommittedSize-s) {
 		// If the uncommitted tail of the Raft log is empty, allow any size
 		// proposal. Otherwise, limit the size of the uncommitted tail of the
@@ -401,6 +377,17 @@ func (r *raft) increaseUncommittedSize(ents []*pb.Entry) bool {
 	}
 	r.uncommittedSize += s
 	return true
+}
+
+// increaseUncommittedSizeOne computes the size of the proposed entry and
+// determines whether it would push leader over its maxUncommittedSize limit.
+// Empty payloads are never refused.
+func (r *raft) increaseUncommittedSizeOne(e *pb.Entry) bool {
+	return r.increaseUncommittedSizeBy(payloadSize(e))
+}
+
+func (r *raft) increaseUncommittedSize(ents []*pb.Entry) bool {
+	return r.increaseUncommittedSizeBy(payloadsSize(ents))
 }
 
 // reduceUncommittedSize accounts for the newly committed entries by decreasing
