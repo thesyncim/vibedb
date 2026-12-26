@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -269,7 +270,10 @@ func (s *postgresSession) resolveMatViewDefinition(
 			outputs[i] = rawOutputs[i]
 		}
 	}
-	seen := make(map[string]struct{}, len(outputs))
+	var seen bytemap.Table[uint32]
+	if len(outputs) > 0 {
+		seen.Reserve(len(outputs))
+	}
 	for _, out := range outputs {
 		if out == "" || out == "*" {
 			return "", nil, sqlast.NewFeatureNotSupportedError(
@@ -283,13 +287,12 @@ func (s *postgresSession) resolveMatViewDefinition(
 				`column name "__vibedb_mv_row" is reserved for materialized view storage`,
 			)
 		}
-		if _, dup := seen[out]; dup {
+		if _, dup := seen.PutString(out, 1); dup {
 			return "", nil, fmt.Errorf(
 				"%w: materialized view %q output %q appears more than once; use an explicit column list",
 				driver.ErrDuplicateViewColumn, stmt.Name, out,
 			)
 		}
-		seen[out] = struct{}{}
 	}
 
 	// Verify referenced physical tables exist in the cluster catalog.
@@ -700,15 +703,16 @@ func (s *postgresSession) attachMatViewTableInfos(
 	if s.backend != nil {
 		matviews = s.backend.viewRegistry().listMatViews()
 	}
-	backingByName := make(map[string]driver.TableInfo, len(matviews))
+	var backingIdx bytemap.Table[uint32]
 	filtered := make([]driver.TableInfo, 0, len(tables)+len(matviews))
-	for _, t := range tables {
-		if isMatViewBackingTable(t.Name) {
-			backingByName[t.Name] = t
+	for i := range tables {
+		if isMatViewBackingTable(tables[i].Name) {
+			backingIdx.PutString(tables[i].Name, uint32(i))
 			continue
 		}
-		filtered = append(filtered, t)
+		filtered = append(filtered, tables[i])
 	}
+	var colIdx bytemap.Table[uint32]
 	for _, mv := range matviews {
 		ti := driver.TableInfo{
 			Name: mv.Name,
@@ -719,14 +723,18 @@ func (s *postgresSession) attachMatViewTableInfos(
 				Populated: mv.Populated,
 			},
 		}
-		colByPath := make(map[string]driver.ColumnInfo, len(mv.Outputs))
-		if bt, ok := backingByName[mv.BackingTable]; ok {
+		var backingCols []driver.ColumnInfo
+		colIdx.Reset()
+		if bi, ok := backingIdx.GetString(mv.BackingTable); ok {
+			bt := &tables[bi]
 			ti.Indexes = slices.Clone(bt.Indexes)
-			for _, col := range bt.Columns {
-				if col.Path == clusterMatViewRowIDPointer {
+			backingCols = bt.Columns
+			for ci := range backingCols {
+				path := backingCols[ci].Path
+				if path == clusterMatViewRowIDPointer {
 					continue
 				}
-				colByPath[col.Path] = col
+				colIdx.PutString(path, uint32(ci))
 			}
 		} else if snapshot != nil && mv.BackingTable != "" {
 			indexes := snapshot.Indexes(mv.BackingTable)
@@ -746,8 +754,8 @@ func (s *postgresSession) attachMatViewTableInfos(
 			ti.Columns = make([]driver.ColumnInfo, 0, len(mv.Outputs))
 			for _, out := range mv.Outputs {
 				ptr := "/" + escapeJSONPointerSegment(out)
-				if col, ok := colByPath[ptr]; ok {
-					ti.Columns = append(ti.Columns, col)
+				if ci, ok := colIdx.GetString(ptr); ok {
+					ti.Columns = append(ti.Columns, backingCols[ci])
 				} else {
 					ti.Columns = append(ti.Columns, driver.ColumnInfo{
 						Path:  ptr,

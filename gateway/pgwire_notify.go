@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/pgwire"
 )
 
@@ -130,11 +131,12 @@ type busSubscriber struct {
 }
 
 type peerRelay struct {
-	peerID string
-	ch     chan pgwire.NotificationEvent
-	stop   chan struct{}
-	done   chan struct{}
-	once   sync.Once
+	peerID    string
+	lastEpoch uint32
+	ch        chan pgwire.NotificationEvent
+	stop      chan struct{}
+	done      chan struct{}
+	once      sync.Once
 }
 
 // ClusterNotificationBus is a bounded, race-free pgwire.NotificationBroker that
@@ -167,7 +169,9 @@ type ClusterNotificationBus struct {
 	closed          bool
 	nextSubID       uint64
 	subs            map[uint64]*busSubscriber
-	peers           map[string]*peerRelay
+	peerIdx         bytemap.Table[uint32]
+	peers           []*peerRelay
+	peerEpoch       uint32
 	ring            []ClusterNotificationRecord
 	ringHead        int
 	ringLen         int
@@ -219,7 +223,6 @@ func NewClusterNotificationBus(opts ClusterNotificationBusOptions) *ClusterNotif
 		ctx:             ctx,
 		cancel:          cancel,
 		subs:            make(map[uint64]*busSubscriber),
-		peers:           make(map[string]*peerRelay),
 		ring:            make([]ClusterNotificationRecord, maxRing),
 	}
 }
@@ -418,27 +421,38 @@ func (b *ClusterNotificationBus) enqueuePeers(peerIDs []string, ev pgwire.Notifi
 		b.mu.Unlock()
 		return
 	}
-	active := make(map[string]struct{}, len(peerIDs))
+	b.peerEpoch++
+	if b.peerEpoch == 0 {
+		for _, pr := range b.peers {
+			pr.lastEpoch = 0
+		}
+		b.peerEpoch = 1
+	}
+	epoch := b.peerEpoch
 	for _, peerID := range peerIDs {
 		if peerID == "" {
 			continue
 		}
-		if _, dup := active[peerID]; dup {
-			continue
-		}
-		active[peerID] = struct{}{}
-		pr := b.peers[peerID]
-		if pr == nil {
+		var pr *peerRelay
+		if idx, ok := b.peerIdx.GetString(peerID); ok {
+			pr = b.peers[idx]
+			if pr.lastEpoch == epoch {
+				continue
+			}
+		} else {
 			pr = &peerRelay{
 				peerID: peerID,
 				ch:     make(chan pgwire.NotificationEvent, b.peerBuf),
 				stop:   make(chan struct{}),
 				done:   make(chan struct{}),
 			}
-			b.peers[peerID] = pr
+			idx = uint32(len(b.peers))
+			b.peers = append(b.peers, pr)
+			b.peerIdx.PutString(peerID, idx)
 			b.wg.Add(1)
 			go b.runPeerRelay(pr)
 		}
+		pr.lastEpoch = epoch
 		select {
 		case pr.ch <- ev:
 			b.forwardedPeer++
@@ -446,11 +460,21 @@ func (b *ClusterNotificationBus) enqueuePeers(peerIDs []string, ev pgwire.Notifi
 			b.droppedPeer++
 		}
 	}
-	for id, pr := range b.peers {
-		if _, stillActive := active[id]; !stillActive {
-			delete(b.peers, id)
-			removed = append(removed, pr)
+	for i := len(b.peers) - 1; i >= 0; i-- {
+		pr := b.peers[i]
+		if pr.lastEpoch == epoch {
+			continue
 		}
+		b.peerIdx.DeleteString(pr.peerID)
+		last := len(b.peers) - 1
+		if i != last {
+			moved := b.peers[last]
+			b.peers[i] = moved
+			b.peerIdx.PutString(moved.peerID, uint32(i))
+		}
+		b.peers[last] = nil
+		b.peers = b.peers[:last]
+		removed = append(removed, pr)
 	}
 	b.mu.Unlock()
 
@@ -564,11 +588,11 @@ func (b *ClusterNotificationBus) Close() error {
 			subs = append(subs, sub)
 			delete(b.subs, id)
 		}
-		peers := make([]*peerRelay, 0, len(b.peers))
-		for id, pr := range b.peers {
-			peers = append(peers, pr)
-			delete(b.peers, id)
-		}
+		peers := make([]*peerRelay, len(b.peers))
+		copy(peers, b.peers)
+		clear(b.peers)
+		b.peers = b.peers[:0]
+		b.peerIdx.Reset()
 		b.mu.Unlock()
 
 		b.cancel()

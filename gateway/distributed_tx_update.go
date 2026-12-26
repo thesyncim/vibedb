@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -283,16 +284,19 @@ func filterDistributedCandidates(
 	default:
 		return nil, errUnfilteredMutation(sel)
 	}
-	byPK := make(map[string]distributedCandidateRow, len(candidates))
-	for _, c := range candidates {
-		byPK[c.pk] = c
+	var byPK bytemap.Table[uint32]
+	if len(candidates) > 0 {
+		byPK.Reserve(len(candidates))
+	}
+	for i := range candidates {
+		byPK.PutString(candidates[i].pk, uint32(i))
 	}
 	exec := &query.Exec{Options: query.ExecOptions{Clock: clock}}
 	defer exec.Release()
 	matched := make([]distributedCandidateRow, 0, len(candidates))
 	f, err := dml.Filter(exec, args, func(key, _ []byte) error {
-		if row, ok := byPK[string(key)]; ok {
-			matched = append(matched, row)
+		if idx, ok := byPK.Get(key); ok {
+			matched = append(matched, candidates[idx])
 		}
 		return nil
 	})
@@ -471,18 +475,18 @@ func (s *DistributedTxSession) selectDistributedMutationCandidates(
 		}
 	}()
 
-	seen := make(map[string]struct{})
+	var seen bytemap.Table[uint32]
 	var rows []distributedCandidateRow
 	for cursor.Next() {
-		doc := bytes.Clone(cursor.Cell(0).Payload())
-		orderedKey, pkKey, pkErr := extractDistributedPrimaryKey(doc, pkPointers)
+		rawDoc := cursor.Cell(0).Payload()
+		orderedKey, pkKey, pkErr := extractDistributedPrimaryKey(rawDoc, pkPointers)
 		if pkErr != nil {
 			return nil, pkErr
 		}
-		if _, dup := seen[pkKey]; dup {
+		if _, dup := seen.PutString(pkKey, 1); dup {
 			continue
 		}
-		seen[pkKey] = struct{}{}
+		doc := bytes.Clone(rawDoc)
 		groupID, _, routeErr := s.routeTableKey(snap, table, orderedKey)
 		if routeErr != nil {
 			return nil, routeErr
@@ -533,19 +537,19 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 		}
 	}()
 
-	seen := make(map[string]struct{})
+	var seen bytemap.Table[uint32]
 	patches := make([]interactiveJSONPatch, len(update.Assignments))
 	var staged []distributedRowUpdate
 	for cursor.Next() {
-		oldDoc := bytes.Clone(cursor.Cell(0).Payload())
-		orderedKey, pkKey, pkErr := extractDistributedPrimaryKey(oldDoc, pkPointers)
+		rawDoc := cursor.Cell(0).Payload()
+		orderedKey, pkKey, pkErr := extractDistributedPrimaryKey(rawDoc, pkPointers)
 		if pkErr != nil {
 			return nil, pkErr
 		}
-		if _, dup := seen[pkKey]; dup {
+		if _, dup := seen.PutString(pkKey, 1); dup {
 			continue
 		}
-		seen[pkKey] = struct{}{}
+		oldDoc := bytes.Clone(rawDoc)
 
 		for i := range update.Assignments {
 			a := &update.Assignments[i]
