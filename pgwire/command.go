@@ -1189,156 +1189,157 @@ type parameter struct {
 	why string
 }
 
-// parameters is the complete set of run-time settings this server provides.
-// resolveSetting (settings.go) classifies every other name: a custom
-// placeholder, a PostgreSQL parameter this server does not provide, or an
-// unknown name.
-var parameters = map[string]*parameter{
-	"search_path": {initial: "public", check: requirePublicSearchPath, why: "public is the only namespace; qualification resolves to the same catalog"},
-	"application_name": {
+// initialParameters is the base set of run-time settings this server provides.
+// registry.go merges settings.All() into parameters and indexes it in
+// paramIndexTable for O(1) case-insensitive lookup. resolveSetting (settings.go)
+// classifies every other name: a custom placeholder, a PostgreSQL parameter
+// this server does not provide, or an unknown name.
+var initialParameters = []paramIndexEntry{
+	{canonical: "search_path", p: &parameter{initial: "public", check: requirePublicSearchPath, why: "public is the only namespace; qualification resolves to the same catalog"}},
+	{canonical: "application_name", p: &parameter{
 		report: true, initial: "",
 		why: "a label carried for the client's own logs; nothing here reads it",
-	},
-	"client_encoding": {
+	}},
+	{canonical: "client_encoding", p: &parameter{
 		report: true, initial: "UTF8", check: requireEncoding,
 		why: "this server emits UTF-8 and only UTF-8, so the only accepted value is the one already in effect",
-	},
-	"DateStyle": {
+	}},
+	{canonical: "DateStyle", p: &parameter{
 		report: true, initial: "ISO, MDY",
 		why: "no column this server produces is a date or a timestamp, so output formatting cannot be affected",
-	},
-	"IntervalStyle": {
+	}},
+	{canonical: "IntervalStyle", p: &parameter{
 		report: true, initial: "postgres",
 		why: "no column this server produces is an interval",
-	},
-	"TimeZone": {
+	}},
+	{canonical: "TimeZone", p: &parameter{
 		report: true, initial: "UTC",
 		why: "no column this server produces carries a time zone",
-	},
-	"extra_float_digits": {
+	}},
+	{canonical: "extra_float_digits", p: &parameter{
 		initial: "1",
 		why:     "this server formats no floats: a projected number is sent as the document's own decimal digits and an aggregate as the engine's own rendering",
-	},
-	"standard_conforming_strings": {
+	}},
+	{canonical: "standard_conforming_strings", p: &parameter{
 		report: true, initial: "on", check: requireOn,
 		why: "this dialect's lexer treats a backslash in a string literal as an ordinary byte, which is what 'on' means; 'off' would change how the client escapes what it sends",
-	},
-	"bytea_output": {
+	}},
+	{canonical: "bytea_output", p: &parameter{
 		initial: "hex",
 		why:     "no column this server produces is a bytea",
-	},
-	"statement_timeout": {
+	}},
+	{canonical: "statement_timeout", p: &parameter{
 		initial: "0", check: requireDurationGUC,
 		why: "enforced per statement via session context timeout when > 0; a session starts at the server's StatementTimeout",
-	},
-	"lock_timeout": {
+	}},
+	{canonical: "lock_timeout", p: &parameter{
 		initial: "0", check: requireDurationGUC,
 		why: "enforced on pessimistic row-lock waits (SELECT ... FOR UPDATE/SHARE) returning SQLSTATE 55P03 when > 0",
-	},
-	"idle_in_transaction_session_timeout": {
+	}},
+	{canonical: "idle_in_transaction_session_timeout", p: &parameter{
 		initial: "0", check: requireDurationGUC,
 		why: "enforced on idle open transactions via socket read deadline and FATAL 25P03 termination when > 0; a session starts at the server's IdleInTransactionSessionTimeout",
-	},
-	"idle_session_timeout": {
+	}},
+	{canonical: "idle_session_timeout", p: &parameter{
 		initial: "0", check: requireDurationGUC,
 		why: "enforced on idle sessions outside a transaction block via socket read deadline and FATAL 57P05 termination when > 0; a session starts at the server's IdleSessionTimeout",
-	},
-	"default_transaction_isolation": {
+	}},
+	{canonical: "default_transaction_isolation", p: &parameter{
 		initial: "read committed", check: requireIsolationGUC,
 		why: "applied to BEGIN statements that do not specify an explicit isolation level",
-	},
-	"default_transaction_read_only": {
+	}},
+	{canonical: "default_transaction_read_only", p: &parameter{
 		initial: "off", check: requireBoolGUC,
 		why: "applied to BEGIN statements that do not specify READ ONLY or READ WRITE",
-	},
-	"default_transaction_deferrable": {
+	}},
+	{canonical: "default_transaction_deferrable", p: &parameter{
 		initial: "off", check: requireBoolGUC,
 		why: "applied to BEGIN statements that do not specify DEFERRABLE or NOT DEFERRABLE",
-	},
-	"client_min_messages": {
+	}},
+	{canonical: "client_min_messages", p: &parameter{
 		initial: "notice",
 		why:     "advisory client message severity threshold",
-	},
-	"check_function_bodies": {
+	}},
+	{canonical: "check_function_bodies", p: &parameter{
 		initial: "on", check: requireBoolGUC,
 		why: "accepted for pg_dump compatibility; function body validation runs at CREATE FUNCTION time",
-	},
-	"xmloption": {
+	}},
+	{canonical: "xmloption", p: &parameter{
 		initial: "content",
 		why:     "accepted for pg_dump preamble compatibility",
-	},
-	"row_security": {
+	}},
+	{canonical: "row_security", p: &parameter{
 		initial: "on", check: requireBoolGUC,
 		why: "accepted for pg_dump preamble compatibility",
-	},
-	"default_tablespace": {
+	}},
+	{canonical: "default_tablespace", p: &parameter{
 		initial: "",
 		why:     "accepted for pg_dump preamble compatibility; VibeDB stores all tables in the single database directory",
-	},
-	"default_table_access_method": {
+	}},
+	{canonical: "default_table_access_method", p: &parameter{
 		initial: "heap",
 		why:     "accepted for pg_dump preamble compatibility",
-	},
-	"transaction_timeout": {
+	}},
+	{canonical: "transaction_timeout", p: &parameter{
 		initial: "0", check: requireDurationGUC,
 		why: "enforced on every transaction, explicit or implicit, with FATAL 25P04 termination when > 0",
-	},
-	"synchronous_commit": {
+	}},
+	{canonical: "synchronous_commit", p: &parameter{
 		initial: "on",
 		why:     "durable sync-journal commit profile is active",
-	},
-	"work_mem": {
+	}},
+	{canonical: "work_mem", p: &parameter{
 		initial: "64MB",
 		why:     "advisory workspace memory setting",
-	},
-	"server_encoding": {
+	}},
+	{canonical: "server_encoding", p: &parameter{
 		initial: "UTF8", fixed: true,
 		why: "this server always uses UTF-8 encoding",
-	},
-	"server_version": {
+	}},
+	{canonical: "server_version", p: &parameter{
 		initial: serverVersion, fixed: true,
 		why: "the version version() and the startup ParameterStatus report",
-	},
-	"server_version_num": {
+	}},
+	{canonical: "server_version_num", p: &parameter{
 		initial: serverVersionNum, fixed: true,
 		why: "server_version as an integer",
-	},
-	"integer_datetimes": {
+	}},
+	{canonical: "integer_datetimes", p: &parameter{
 		initial: "on", fixed: true,
 		why: "standard PostgreSQL integer datetimes flag",
-	},
-	readPolicyParameter: {
+	}},
+	{canonical: readPolicyParameter, p: &parameter{
 		initial: "strong", check: requireReadPolicy,
 		why: "applied by the backend to read-only statements outside explicit transaction blocks; a backend that cannot serve follower or stale reads refuses the value",
-	},
-	readStalenessParameter: {
+	}},
+	{canonical: readStalenessParameter, p: &parameter{
 		initial: "3s", check: requireReadStaleness,
 		why: "the bound vibedb.read_policy = stale reads at; validated and applied by the backend, which refuses a bound below its servable minimum",
-	},
-	typedResultsParameter: {
+	}},
+	{canonical: typedResultsParameter, p: &parameter{
 		initial: "off", check: requireBoolGUC,
 		why: "when on, plain column projections on declared tables emit native PostgreSQL column OIDs (text, int8, float8, bool, date, time, timestamp, timestamptz, uuid, bytea, numeric) instead of json",
-	},
-	copyChunkRowsParameter: {
+	}},
+	{canonical: copyChunkRowsParameter, p: &parameter{
 		initial: "0", check: requireCopyChunkRows,
 		why: "when positive and outside an explicit transaction block, COPY FROM commits in streaming chunks of at most this many rows instead of one atomic transaction",
-	},
-	hnswEfSearchParameter: {
+	}},
+	{canonical: hnswEfSearchParameter, p: &parameter{
 		initial: "40", check: requirePositiveRangeGUC(hnswEfSearchParameter, 1, 65536),
 		why: "controls HNSW beam width (ef_search) for vector ANN index searches",
-	},
-	ivfflatProbesParameter: {
+	}},
+	{canonical: ivfflatProbesParameter, p: &parameter{
 		initial: "1", check: requirePositiveRangeGUC(ivfflatProbesParameter, 1, 65536),
 		why: "controls IVFFlat probe count for vector ANN index searches",
-	},
-	pgTrgmSimThresholdParameter: {
+	}},
+	{canonical: pgTrgmSimThresholdParameter, p: &parameter{
 		initial: "0.3", check: requireUnitFloatGUC(pgTrgmSimThresholdParameter),
 		why: "minimum trigram similarity threshold for the pg_trgm % operator",
-	},
-	pgTrgmWordSimThresholdParameter: {
+	}},
+	{canonical: pgTrgmWordSimThresholdParameter, p: &parameter{
 		initial: "0.6", check: requireUnitFloatGUC(pgTrgmWordSimThresholdParameter),
 		why: "minimum trigram word similarity threshold for pg_trgm <% and %> operators",
-	},
+	}},
 }
 
 // readPolicyParameter, readStalenessParameter, typedResultsParameter, and
@@ -1517,12 +1518,7 @@ func requireOn(v string) error {
 // spelling the client happened to use would answer SHOW with whichever it set
 // last.
 func lookupParameter(name string) (string, *parameter, bool) {
-	for canonical, p := range parameters {
-		if strings.EqualFold(canonical, name) {
-			return canonical, p, true
-		}
-	}
-	return name, nil, false
+	return lookupParameterFast(name)
 }
 
 // unsupportedParameter builds the 0A000 for a setting this server will not

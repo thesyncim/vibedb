@@ -275,13 +275,9 @@ func allocateEnrollmentIdentity(
 	base = append(base, scalar[:]...)
 	usedMembers := make(map[uint64]struct{}, len(serving)+1)
 	usedStores := make(map[[16]byte]struct{}, len(serving)+1)
-	usedEndpoints := make(map[string]struct{}, len(serving)*3)
 	for _, replica := range serving {
 		usedMembers[replica.Member] = struct{}{}
 		usedStores[replica.StoreID] = struct{}{}
-		for _, endpoint := range []string{string(replica.Endpoint), string(replica.NativeEndpoint), string(replica.ControlEndpoint)} {
-			usedEndpoints[endpoint] = struct{}{}
-		}
 	}
 	for salt := uint64(0); salt < 1024; salt++ {
 		var saltBytes [8]byte

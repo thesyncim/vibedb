@@ -10,7 +10,8 @@ import (
 func TestRegistrySessionParamsSOTAParityAndZeroAllocs(t *testing.T) {
 	// 1. lookupParameterFast == lookupParameter across every registered parameter
 	//    (lower, upper, mixed) plus unknown/custom/reserved names.
-	for canonical, wantP := range parameters {
+	for _, e := range parameters {
+		canonical, wantP := e.canonical, e.p
 		for _, probe := range []string{canonical, strings.ToUpper(canonical)} {
 			gotC, gotP, gotOK := lookupParameterFast(probe)
 			if !gotOK || gotC != canonical || gotP != wantP {

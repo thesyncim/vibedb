@@ -123,26 +123,7 @@ func asciiLowerIfUpper(s string) string {
 }
 
 func lookupPGParameterContext(name string) (pgParameterContext, bool) {
-	if ctx, ok := pgParameterContexts[name]; ok {
-		return ctx, true
-	}
-	if !hasASCIIUpper(name) {
-		return 0, false
-	}
-	var stack [64]byte
-	if len(name) <= len(stack) {
-		for i := 0; i < len(name); i++ {
-			c := name[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			stack[i] = c
-		}
-		ctx, ok := pgParameterContexts[string(stack[:len(name)])]
-		return ctx, ok
-	}
-	ctx, ok := pgParameterContexts[strings.ToLower(name)]
-	return ctx, ok
+	return getLowerBytemap(&pgParameterContextTable, name)
 }
 
 // resolveSetting resolves name, or returns PostgreSQL's error for a name that

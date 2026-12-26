@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -43,15 +44,14 @@ func loadGatewayTableCatalogPaths(path string) ([]string, error) {
 	if err != nil || !bytes.Equal(raw, canonical) {
 		return nil, errors.Join(ErrInvalidConfig, err)
 	}
-	seen := make(map[string]struct{}, len(paths))
+	seen := bytemap.NewSet(len(paths))
 	for _, entry := range paths {
 		if err := validateGatewayConfigPath("table catalog fragment", entry, true); err != nil {
 			return nil, err
 		}
-		if _, duplicate := seen[entry]; duplicate {
+		if !seen.AddString(entry) {
 			return nil, fmt.Errorf("%w: duplicate table catalog fragment", ErrInvalidConfig)
 		}
-		seen[entry] = struct{}{}
 	}
 	return paths, nil
 }

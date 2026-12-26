@@ -172,7 +172,8 @@ func (s *session) negotiate(body []byte) error {
 	if err := s.reserveConnMem(); err != nil {
 		return err
 	}
-	for name, p := range parameters {
+	for _, e := range parameters {
+		name, p := e.canonical, e.p
 		initial := s.initialParam(name, p)
 		s.setParamRaw(name, initial)
 		s.updateCachedParam(name, initial)
@@ -463,7 +464,8 @@ func (s *session) reportParameters() {
 	if wireMode := s.getParam(SOTAWireParam); wireMode != "" {
 		s.w.parameterStatus(SOTAWireParam, wireMode)
 	}
-	for name, p := range parameters {
+	for _, e := range parameters {
+		name, p := e.canonical, e.p
 		if p.report {
 			val, _ := s.getParamView(name)
 			s.w.parameterStatus(name, val)

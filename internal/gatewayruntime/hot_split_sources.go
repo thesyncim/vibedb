@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hotshard"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -181,10 +182,10 @@ func gatewayHotSplitSources(manifest gatewayReplicaControlManifest, catalog *gat
 	for _, descriptor := range descriptors {
 		byGroup[descriptor.Group] = descriptor
 	}
-	byTable := make(map[string]gateway.ReplicatedTableProfile, len(profiles))
+	byTable := bytemap.NewTable[gateway.ReplicatedTableProfile](len(profiles))
 	byDistribution := make(map[distribution.DistributionName][]gateway.ReplicatedTableProfile)
 	for _, profile := range profiles {
-		byTable[profile.Table] = profile
+		byTable.PutString(profile.Table, profile)
 		placement, ok := catalog.Placement(profile.Table)
 		if !ok {
 			return nil, hotshard.ErrInvalidPressureCut
@@ -201,7 +202,7 @@ func gatewayHotSplitSources(manifest gatewayReplicaControlManifest, catalog *gat
 		}
 		source.LogicalSchemaDigest = replication.Digest(logical)
 		descriptor, found := byGroup[source.Group]
-		profile, tableFound := byTable[source.Table]
+		profile, tableFound := byTable.GetString(source.Table)
 		placement, placed := catalog.Placement(source.Table)
 		if !found || !tableFound || !placed || placement.Distribution != descriptor.Distribution ||
 			len(placement.Columns) < 1 || len(placement.Columns) > distribution.KeyspaceWidth ||

@@ -35,7 +35,8 @@ func newBenchSimpleSession(b *testing.B, query string) (*Server, *session) {
 	s.r = newReader(nil, 4<<10)
 	s.user = "tester"
 	s.database = "app"
-	for name, p := range parameters {
+	for _, e := range parameters {
+		name, p := e.canonical, e.p
 		initial := s.initialParam(name, p)
 		s.setParamRaw(name, initial)
 		s.updateCachedParam(name, initial)
@@ -134,7 +135,8 @@ func BenchmarkSessionParamsOps(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			s := newSession(srv, nil)
-			for name, p := range parameters {
+			for _, e := range parameters {
+				name, p := e.canonical, e.p
 				initial := s.initialParam(name, p)
 				s.setParamRaw(name, initial)
 				s.updateCachedParam(name, initial)
@@ -145,22 +147,25 @@ func BenchmarkSessionParamsOps(b *testing.B) {
 	b.Run("set_show_tx_cycle", func(b *testing.B) {
 		_, s := newBenchSimpleSession(b, "")
 		s.setResetValue("application_name", "boot", settings.SourceClient)
+		appParam, _ := parameterByName("application_name")
+		searchParam, _ := parameterByName("search_path")
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			s.saveTxParam("application_name", true, false)
-			s.setParameter("application_name", parameters["application_name"], "bench")
+			s.setParameter("application_name", appParam, "bench")
 			s.saveTxParam("search_path", true, true)
-			s.setParameter("search_path", parameters["search_path"], "app")
-			_ = s.paramSource("application_name", parameters["application_name"])
-			_ = s.initialParam("application_name", parameters["application_name"])
+			s.setParameter("search_path", searchParam, "app")
+			_ = s.paramSource("application_name", appParam)
+			_ = s.initialParam("application_name", appParam)
 			s.restoreTxParams(i&1 == 0)
 		}
 	})
 
 	b.Run("app_name_read", func(b *testing.B) {
 		_, s := newBenchSimpleSession(b, "")
-		s.setParameter("application_name", parameters["application_name"], "vibedb-bench")
+		appParam, _ := parameterByName("application_name")
+		s.setParameter("application_name", appParam, "vibedb-bench")
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {

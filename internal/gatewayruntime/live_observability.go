@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/statstatements"
@@ -225,17 +226,16 @@ func normalizePeerEndpoints(raw []string) []string {
 		return nil
 	}
 	out := make([]string, 0, len(raw))
-	seen := make(map[string]struct{}, len(raw))
+	seen := bytemap.NewSet(len(raw))
 	for _, entry := range raw {
 		for _, part := range strings.Split(entry, ",") {
 			ep := strings.TrimRight(strings.TrimSpace(part), "/")
 			if ep == "" {
 				continue
 			}
-			if _, dup := seen[ep]; dup {
+			if !seen.AddString(ep) {
 				continue
 			}
-			seen[ep] = struct{}{}
 			out = append(out, ep)
 		}
 	}

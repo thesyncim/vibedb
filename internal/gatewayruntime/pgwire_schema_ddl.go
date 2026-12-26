@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -1115,10 +1116,10 @@ func (r *gatewaySchemaDDLRuntime) recoverRetainedTableDrop(ctx context.Context) 
 	if err != nil || !exists {
 		return err
 	}
-	retained := make(map[string]struct{}, len(entries))
+	retained := bytemap.NewSet(len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() && len(entry.Name()) == sha256.Size*2 {
-			retained[entry.Name()] = struct{}{}
+			retained.AddString(entry.Name())
 		}
 	}
 	// No statement can start or finish a drop while this looks.
@@ -1140,12 +1141,14 @@ func (r *gatewaySchemaDDLRuntime) recoverRetainedTableDrop(ctx context.Context) 
 		}
 		return nil
 	}
+	var opHex [sha256.Size * 2]byte
 	for _, profile := range current.ReplicatedTableProfiles() {
 		operation, operationErr := gatewayTableDropOperation(current, profile.Table)
 		if operationErr != nil {
 			return operationErr
 		}
-		if _, found := retained[hex.EncodeToString(operation[:])]; !found {
+		hex.Encode(opHex[:], operation[:])
+		if !retained.Has(opHex[:]) {
 			continue
 		}
 		placement, found := current.Placement(profile.Table)
