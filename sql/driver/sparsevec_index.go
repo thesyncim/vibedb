@@ -4,8 +4,11 @@ package driver
 
 import (
 	"context"
+	"crypto/sha256"
 	sqldriver "database/sql/driver"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/sparsevec"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -57,7 +61,7 @@ type sparseIndexEntry struct {
 	idx        *sparsevec.SparseIndex
 	nextDocID  uint64
 	docIDToKey []string
-	keyToDocID map[string]uint64
+	keyToDocID *bytemap.Table[uint64]
 	strBuf     []byte
 	parseVec   sparsevec.SparseVec
 	dirty      bool
@@ -261,8 +265,110 @@ func newSparseIndexEntry(dataDir string, meta sparseIndexMeta) (*sparseIndexEntr
 		colPtr:     ptr,
 		idx:        idx,
 		docIDToKey: make([]string, 1),
-		keyToDocID: make(map[string]uint64),
+		keyToDocID: bytemap.NewTable[uint64](0),
 	}, nil
+}
+
+func (e *sparseIndexEntry) resetKeyToDocID(hint int) {
+	if e.keyToDocID == nil {
+		e.keyToDocID = bytemap.NewTable[uint64](hint)
+		return
+	}
+	e.keyToDocID.Reset()
+	if hint > 0 {
+		e.keyToDocID.Reserve(hint)
+	}
+}
+
+func saveSparseMapFile(
+	path string,
+	magic [8]byte,
+	tableGen uint64,
+	nextDocID uint64,
+	docIDToKey []string,
+	keyToDocID *bytemap.Table[uint64],
+	syncDirFn func(string) error,
+) error {
+	totalKeyBytes := 0
+	for docID := uint64(1); docID < uint64(len(docIDToKey)); docID++ {
+		totalKeyBytes += len(docIDToKey[docID])
+	}
+	keyCount := 0
+	if keyToDocID != nil {
+		keyCount = keyToDocID.Len()
+	}
+	const headerSize = 8 + 4 + 8 + 8 + 4
+	bodySize := headerSize + keyCount*(8+4) + totalKeyBytes
+	buf := make([]byte, bodySize+sha256.Size)
+	copy(buf[0:8], magic[:])
+	binary.LittleEndian.PutUint32(buf[8:12], 1)
+	binary.LittleEndian.PutUint64(buf[12:20], tableGen)
+	binary.LittleEndian.PutUint64(buf[20:28], nextDocID)
+
+	off := headerSize
+	written := uint32(0)
+	for docID := uint64(1); docID < uint64(len(docIDToKey)); docID++ {
+		k := docIDToKey[docID]
+		if k == "" || keyToDocID == nil {
+			continue
+		}
+		if cur, ok := keyToDocID.Get(byteview.Bytes(k)); !ok || cur != docID {
+			continue
+		}
+		binary.LittleEndian.PutUint64(buf[off:off+8], docID)
+		off += 8
+		binary.LittleEndian.PutUint32(buf[off:off+4], uint32(len(k)))
+		off += 4
+		copy(buf[off:off+len(k)], k)
+		off += len(k)
+		written++
+	}
+	binary.LittleEndian.PutUint32(buf[28:32], written)
+	buf = buf[:off+sha256.Size]
+	sum := sha256.Sum256(buf[:off])
+	copy(buf[off:], sum[:])
+	return atomicWriteFile(path, buf, syncDirFn)
+}
+
+func loadSparseMapFile(path string, magic [8]byte) (tableGen uint64, nextDocID uint64, docIDToKey []string, keyToDocID *bytemap.Table[uint64], err error) {
+	raw, err := readFileChecked(path, magic)
+	if err != nil {
+		return 0, 0, nil, nil, err
+	}
+	payloadEnd := len(raw) - sha256.Size
+	tableGen = binary.LittleEndian.Uint64(raw[12:20])
+	nextDocID = binary.LittleEndian.Uint64(raw[20:28])
+	count := binary.LittleEndian.Uint32(raw[28:32])
+	if nextDocID > 1<<28 {
+		return 0, 0, nil, nil, errors.New("vibedb: sidecar map nextDocID exceeds bounds")
+	}
+	docIDToKey = make([]string, nextDocID+1)
+	keyToDocID = bytemap.NewTable[uint64](int(count))
+
+	off := 32
+	for i := uint32(0); i < count; i++ {
+		if off+12 > payloadEnd {
+			return 0, 0, nil, nil, errors.New("vibedb: truncated sidecar map entry")
+		}
+		docID := binary.LittleEndian.Uint64(raw[off : off+8])
+		off += 8
+		klen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+		if klen < 0 || off+klen > payloadEnd {
+			return 0, 0, nil, nil, errors.New("vibedb: truncated sidecar map key")
+		}
+		rawKey := raw[off : off+klen]
+		off += klen
+		if docID == 0 || docID > nextDocID {
+			return 0, 0, nil, nil, errors.New("vibedb: sidecar map docID out of range")
+		}
+		docIDToKey[docID] = string(rawKey)
+		keyToDocID.Put(rawKey, docID)
+	}
+	if off != payloadEnd {
+		return 0, 0, nil, nil, errors.New("vibedb: trailing bytes in sidecar map file")
+	}
+	return tableGen, nextDocID, docIDToKey, keyToDocID, nil
 }
 
 func (e *sparseIndexEntry) persistLocked(tableGen uint64, syncDirFn func(string) error) error {
@@ -271,7 +377,7 @@ func (e *sparseIndexEntry) persistLocked(tableGen uint64, syncDirFn func(string)
 			return fmt.Errorf("vibedb: save sparsevec index %q: %w", e.meta.Name, err)
 		}
 	}
-	if err := saveSidecarMapFile(e.mapPath, sparseMapMagic, tableGen, e.nextDocID, e.docIDToKey, e.keyToDocID, syncDirFn); err != nil {
+	if err := saveSparseMapFile(e.mapPath, sparseMapMagic, tableGen, e.nextDocID, e.docIDToKey, e.keyToDocID, syncDirFn); err != nil {
 		return fmt.Errorf("vibedb: save sparsevec map %q: %w", e.meta.Name, err)
 	}
 	e.dirty = false
@@ -315,7 +421,7 @@ func (d *database) sparseRegistryLocked() (*sparseRegistry, error) {
 			tableGen = t.collection.Generation()
 		}
 		loaded := false
-		mapGen, nextID, idToKey, keyToID, mErr := loadSidecarMapFile(entry.mapPath, sparseMapMagic)
+		mapGen, nextID, idToKey, keyToID, mErr := loadSparseMapFile(entry.mapPath, sparseMapMagic)
 		if mErr == nil && mapGen == tableGen {
 			if idx, oErr := sparsevec.Open(entry.vspvPath); oErr == nil {
 				entry.idx = idx
@@ -344,7 +450,7 @@ func (d *database) rebuildSparseEntryLocked(e *sparseIndexEntry, t *table) error
 	defer e.mu.Unlock()
 	e.nextDocID = 0
 	e.docIDToKey = make([]string, 1)
-	e.keyToDocID = make(map[string]uint64)
+	e.resetKeyToDocID(0)
 	dim := e.meta.Dim
 	if dim == 0 {
 		dim = sparsevec.DefaultBGEM3Dim
@@ -394,9 +500,8 @@ func (d *database) rebuildSparseEntryLocked(e *sparseIndexEntry, t *table) error
 		}
 		e.nextDocID++
 		docID := e.nextDocID
-		keyStr := string(key)
-		e.docIDToKey = append(e.docIDToKey, keyStr)
-		e.keyToDocID[keyStr] = docID
+		e.docIDToKey = append(e.docIDToKey, string(key))
+		e.keyToDocID.Put(key, docID)
 		return e.idx.Insert(docID, e.parseVec)
 	}); err != nil {
 		return err
@@ -534,7 +639,10 @@ func (e *sparseIndexEntry) upsertDocLocked(key string, doc []byte) {
 			e.idx = reIdx
 		}
 	}
-	if oldID, exists := e.keyToDocID[key]; exists {
+	if e.keyToDocID == nil {
+		e.keyToDocID = bytemap.NewTable[uint64](0)
+	}
+	if oldID, exists := e.keyToDocID.Get(byteview.Bytes(key)); exists {
 		e.idx.Delete(oldID)
 		if err := e.idx.Insert(oldID, e.parseVec); err == nil {
 			e.dirty = true
@@ -546,7 +654,7 @@ func (e *sparseIndexEntry) upsertDocLocked(key string, doc []byte) {
 	docID := e.nextDocID
 	ownedKey := strings.Clone(key)
 	e.docIDToKey = append(e.docIDToKey, ownedKey)
-	e.keyToDocID[ownedKey] = docID
+	e.keyToDocID.Put(byteview.Bytes(ownedKey), docID)
 	if err := e.idx.Insert(docID, e.parseVec); err == nil {
 		e.dirty = true
 		e.dirtyOps++
@@ -554,11 +662,14 @@ func (e *sparseIndexEntry) upsertDocLocked(key string, doc []byte) {
 }
 
 func (e *sparseIndexEntry) deleteKeyLocked(key string) {
-	oldID, exists := e.keyToDocID[key]
+	if e.keyToDocID == nil {
+		return
+	}
+	oldID, exists := e.keyToDocID.Get(byteview.Bytes(key))
 	if !exists {
 		return
 	}
-	delete(e.keyToDocID, key)
+	e.keyToDocID.Delete(byteview.Bytes(key))
 	if int(oldID) < len(e.docIDToKey) {
 		e.docIDToKey[oldID] = ""
 	}
@@ -671,7 +782,7 @@ func (d *database) sparseOnTruncateTableLocked(tableName string, t *table) {
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.docIDToKey = make([]string, 1)
-		e.keyToDocID = make(map[string]uint64)
+		e.resetKeyToDocID(0)
 		dim := e.meta.Dim
 		if dim == 0 {
 			dim = sparsevec.DefaultBGEM3Dim

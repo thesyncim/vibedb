@@ -923,12 +923,12 @@ func TestHNSWRebuildParallelPipeline(t *testing.T) {
 	if !slices.Equal(entry.docIDToKey[1:], wantKeys) {
 		t.Fatalf("docIDToKey differs from serial scan order (%d vs %d keys)", len(entry.docIDToKey)-1, len(wantKeys))
 	}
-	if entry.nextDocID != uint64(len(wantKeys)) || len(entry.keyToDocID) != len(wantKeys) || entry.idx.Len() != len(wantKeys) {
-		t.Fatalf("nextDocID=%d keyToDocID=%d idx.Len=%d, want %d", entry.nextDocID, len(entry.keyToDocID), entry.idx.Len(), len(wantKeys))
+	if entry.nextDocID != uint64(len(wantKeys)) || entry.keyToDocID.Len() != len(wantKeys) || entry.idx.Len() != len(wantKeys) {
+		t.Fatalf("nextDocID=%d keyToDocID=%d idx.Len=%d, want %d", entry.nextDocID, entry.keyToDocID.Len(), entry.idx.Len(), len(wantKeys))
 	}
 	for i, k := range wantKeys {
-		if entry.keyToDocID[k] != uint64(i+1) {
-			t.Fatalf("keyToDocID[%q] = %d, want %d", k, entry.keyToDocID[k], i+1)
+		if got, ok := entry.keyToDocID.Get([]byte(k)); !ok || got != uint64(i+1) {
+			t.Fatalf("keyToDocID[%q] = (%d, %v), want (%d, true)", k, got, ok, i+1)
 		}
 	}
 	// Every sampled vector must be its own nearest neighbour, and the docID
