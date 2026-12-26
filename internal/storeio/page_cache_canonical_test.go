@@ -293,3 +293,59 @@ func TestPageCacheCanonicalReplaceRestoreWarmAllocations(t *testing.T) {
 		t.Fatalf("canonical replace+restore allocations = %g, want 0", allocs)
 	}
 }
+
+func TestPageCacheReplaceCanonicalDirtyRejectsWritePinnedAndDoomed(t *testing.T) {
+	file, storeID, refs := newPageCacheFixture(t, 1)
+	cache, err := NewPageCache(file, PageCacheOptions{
+		PageSize: pageCacheTestPageSize, ResidentBytes: pageCacheTestPageSize,
+		StoreID: storeID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+
+	lease, err := cache.Acquire(refs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, after := canonicalCacheImages(t, lease.Page(), refs[0], 42)
+	lease.Release()
+
+	key, err := cache.validateRef(refs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache.mu.Lock()
+	idx, ok := cache.lookupLocked(cacheKeyHash(key), key)
+	cache.mu.Unlock()
+	if !ok {
+		t.Fatal("frame missing from cache")
+	}
+	frame := cache.frameAt(idx)
+
+	for _, tc := range []struct {
+		name string
+		flag uint32
+	}{
+		{name: "write-pinned", flag: pageCacheFrameWritePinned},
+		{name: "doomed", flag: pageCacheFrameDoomed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame.flags.Or(tc.flag)
+			defer frame.flags.And(^tc.flag)
+			if err := cache.ReplaceCanonicalDirty(refs[0], before, after, 2); !errors.Is(err, ErrCanonicalPageBusy) {
+				t.Fatalf("ReplaceCanonicalDirty(%s) = %v, want ErrCanonicalPageBusy", tc.name, err)
+			}
+			lease, err := cache.Acquire(refs[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			same := bytes.Equal(lease.Page(), before)
+			lease.Release()
+			if !same {
+				t.Fatalf("ReplaceCanonicalDirty(%s) mutated bytes", tc.name)
+			}
+		})
+	}
+}

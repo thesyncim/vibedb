@@ -96,3 +96,63 @@ func TestCommitterBufferInitFailureClosesDeviceAndNotifiesDrained(t *testing.T) 
 		t.Fatal("expected failureNotified to be closed on Buffer init failure")
 	}
 }
+
+func TestCommitterLockFrameWritesOrdersAndRejectsDuplicates(t *testing.T) {
+	file, storeID, refs := newPageCacheFixture(t, 2)
+	cache, err := NewPageCache(file, PageCacheOptions{
+		PageSize: pageCacheTestPageSize, ResidentBytes: 2 * pageCacheTestPageSize,
+		StoreID: storeID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+
+	var writes [2]Write
+	for i, ref := range refs {
+		lease, acqErr := cache.Acquire(ref)
+		if acqErr != nil {
+			t.Fatal(acqErr)
+		}
+		pageCopy := append([]byte(nil), lease.Page()...)
+		lease.Release()
+		if !cache.Invalidate(ref) {
+			t.Fatalf("Invalidate[%d] failed", i)
+		}
+		if err := cache.AdmitDirty(ref, pageCopy, ref.Generation); err != nil {
+			t.Fatalf("AdmitDirty[%d]: %v", i, err)
+		}
+		key, _ := cache.validateRef(ref)
+		cache.mu.Lock()
+		idx, ok := cache.lookupLocked(cacheKeyHash(key), key)
+		cache.mu.Unlock()
+		if !ok {
+			t.Fatalf("dirty frame %d missing", i)
+		}
+		cache.frameAt(idx).flags.Or(pageCacheFrameWritePinned)
+		writes[i] = Write{
+			Offset:       int64(ref.Offset),
+			Length:       ref.Length,
+			frameIndex:   uint32(idx),
+			kind:         ref.Kind,
+			pendingFlags: pendingWriteFrameNative,
+		}
+	}
+
+	c := &Committer{}
+	c.frameCache.Store(cache)
+
+	// Reverse order must succeed without lock-order inversion.
+	reversed := []Write{writes[1], writes[0]}
+	locked, err := c.lockFrameWrites(reversed)
+	if err != nil || locked != 2 {
+		t.Fatalf("lockFrameWrites(reversed) = (%d, %v), want (2, nil)", locked, err)
+	}
+	c.unlockFrameWrites(reversed, locked)
+
+	// Duplicate frameIndex must fail closed instead of self-deadlocking.
+	dup := []Write{writes[0], writes[0]}
+	if locked, err := c.lockFrameWrites(dup); !errors.Is(err, ErrInvalidWrite) || locked != 0 {
+		t.Fatalf("lockFrameWrites(dup) = (%d, %v), want (0, ErrInvalidWrite)", locked, err)
+	}
+}
