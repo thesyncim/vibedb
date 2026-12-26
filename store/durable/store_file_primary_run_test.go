@@ -132,7 +132,7 @@ func TestWaitingRunMatchesModel(t *testing.T) {
 						delete(model, k)
 					}
 				}
-				if c.overlay().runCount != 0 {
+				if c.overlay().runs.count != 0 {
 					runs++
 				}
 				if step%13 == 12 {

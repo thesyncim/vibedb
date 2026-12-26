@@ -505,7 +505,7 @@ func (o *primaryUnifiedOverlay) prepareWithResolvedBucket(
 	}
 	slotEmpty := !bucketFound || o.buckets[bucketSlot].head.Load() == 0
 	if slotEmpty &&
-		o.bucketCount.Load() >= o.bucketLimit {
+		o.bucketCount.Load() >= o.leafLimit() {
 		return primaryUnifiedOverlayPrepared{}, fmt.Errorf(
 			"%w: unified row overlay bucket pressure",
 			storeio.ErrPageCachePinned,
@@ -721,9 +721,6 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 	}
 	currentDirty := o.dirtyBytes.Load()
 	publishedBuckets := o.bucketCount.Load()
-	if publishedBuckets > o.bucketLimit {
-		return primaryUnifiedOverlayBatchPrepared{}, storeio.ErrCommonPrimaryLeafCorrupt
-	}
 
 	o.prepareBatchRecords = slices.Grow(o.prepareBatchRecords[:0], len(mutations))
 	o.prepareBatchRecords = o.prepareBatchRecords[:len(mutations)]
@@ -761,7 +758,7 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 		if bucketIndex < 0 {
 			slotEmpty := !bucketFound || o.buckets[bucketSlot].head.Load() == 0
 			if slotEmpty {
-				if uint64(publishedBuckets)+newBucketCount+1 > uint64(o.bucketLimit) {
+				if uint64(publishedBuckets)+newBucketCount+1 > uint64(o.leafLimit()) {
 					return primaryUnifiedOverlayBatchPrepared{}, fmt.Errorf(
 						"%w: unified row overlay bucket pressure",
 						storeio.ErrPageCachePinned,
@@ -1054,7 +1051,7 @@ func (o *primaryUnifiedOverlay) publishBatch(
 	// advertises the previous generation's length.
 	for index := range prepared.buckets {
 		state := &prepared.buckets[index]
-		o.buckets[state.slot].head.Store(state.head)
+		o.setBucketHead(state.slot, state.head)
 	}
 	for index := range prepared.hashes {
 		hash := &prepared.hashes[index]
@@ -1115,7 +1112,7 @@ func (o *primaryUnifiedOverlay) publish(prepared primaryUnifiedOverlayPrepared) 
 	// Publish the bucket chain before the global count/hash words. A reader
 	// that reaches it before the table state advances filters the future
 	// generation; after state publication every directory aggregate is ready.
-	bucket.head.Store(prepared.index + 1)
+	o.setBucketHead(prepared.bucketSlot, prepared.index+1)
 	o.used.Store(prepared.usedAfter)
 	o.count.Store(prepared.index + 1)
 	o.heads[prepared.headSlot].Store(prepared.index + 1)

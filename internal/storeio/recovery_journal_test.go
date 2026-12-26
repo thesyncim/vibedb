@@ -561,6 +561,84 @@ func TestRecoveryJournalReorderHoleStopsReplay(t *testing.T) {
 	}
 }
 
+func TestRecoveryJournalRaiseAdaptiveMax(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "j")
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := testJournalHeader(t, 128*RecoveryJournalMinSectorSize)
+	header.AdaptiveCapacity, header.MaxCapacity = true, header.Capacity
+	header.InitialCapacity = header.Capacity
+	rj, err := CreateRecoveryJournal(file, header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := 0
+	fill := func() {
+		for ; rj.Fits(1, 1); records++ {
+			if _, err := rj.Append(recoveryRecordKindPut, header.BaseGeneration+1+uint64(records), []byte("k"), []byte("v")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	fill()
+	if records != 128 {
+		t.Fatalf("%d records", records)
+	}
+	if err := rj.RaiseAdaptiveMax(4*rj.MaxCapacity(), false); err != nil {
+		t.Fatal(err)
+	}
+	fill()
+	if err := rj.Sync(false); err != nil {
+		t.Fatal(err)
+	}
+	if records != 512 {
+		t.Fatalf("%d records", records)
+	}
+	if err := rj.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if file, err = os.OpenFile(path, os.O_RDWR, 0); err != nil {
+		t.Fatal(err)
+	}
+	if rj, err = OpenRecoveryJournal(file); err != nil {
+		t.Fatal(err)
+	}
+	defer rj.Close()
+	if got := replayAll(t, rj, header.BaseGeneration); len(got) != 512 || rj.MaxCapacity() != 4*header.Capacity {
+		t.Fatalf("%d records in %d bytes", len(got), rj.MaxCapacity())
+	}
+}
+
+// A window that ended takes no record, and keeps those it has, until the
+// recycle that starts the next one.
+func TestRecoveryJournalEndWindow(t *testing.T) {
+	rj, _ := createTestJournal(t, 64*RecoveryJournalMinSectorSize)
+	if _, err := rj.Append(recoveryRecordKindPut, 2, []byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	rj.EndWindow()
+	if !rj.WindowEnded() || rj.Fits(1, 1) || rj.FitsBatch([]RecoveryBatchEntry{{Key: []byte("k"), Value: []byte("v")}}) {
+		t.Fatal("an ended window has room")
+	}
+	if _, err := rj.Append(recoveryRecordKindPut, 3, []byte("k"), []byte("v")); !errors.Is(err, ErrRecoveryJournalFull) {
+		t.Fatal(err)
+	}
+	if err := rj.Sync(false); err != nil {
+		t.Fatal(err)
+	}
+	if all := replayAll(t, rj, 1); len(all) != 1 {
+		t.Fatalf("%d records", len(all))
+	}
+	if err := rj.Recycle(5, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rj.Append(recoveryRecordKindPut, 6, []byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRecoveryJournalFullForcesRecycle(t *testing.T) {
 	// Small capacity so a handful of records exhaust it.
 	rj, path := createTestJournal(t, 4*RecoveryJournalMinSectorSize)

@@ -471,12 +471,8 @@ func TestFilePrimaryBufferedOverlayFoldRewritesParentChainOnce(t *testing.T) {
 				index, got,
 			)
 		}
-		var dirty [primaryUnifiedOverlayBuckets]storeio.BucketID
-		var representatives [primaryUnifiedOverlayBuckets][]byte
-		gotDirty, dirtyErr := collection.overlay().pendingBuckets(
-			&dirty, &representatives,
-		)
-		if dirtyErr != nil || gotDirty != update.dirtyBuckets {
+		dirty, dirtyErr := collection.overlay().appendWaitingLeaves(nil)
+		if gotDirty := len(dirty); dirtyErr != nil || gotDirty != update.dirtyBuckets {
 			t.Fatalf(
 				"Put %d dirty class-5 buckets = %d,%v, want %d,nil",
 				index, gotDirty, dirtyErr, update.dirtyBuckets,

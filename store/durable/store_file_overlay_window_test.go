@@ -12,9 +12,9 @@ import (
 // several windows, and a window goes once its last reader does.
 func TestOverlayWindowsOutliveTheirReaders(t *testing.T) {
 	const keys, batchRows = 3000, 64
-	batches := 1500
+	batches := 3000
 	if testing.Short() {
-		batches = 700
+		batches = 1700
 	}
 	key := func(at int) []byte { return fmt.Appendf(nil, "k%05d", at) }
 	docs := map[string][]byte{}

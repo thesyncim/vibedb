@@ -134,7 +134,8 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	}
 	c.primaryUnifiedSeen = true
 	c.recyclePrimaryUnifiedOverlayIfSafe()
-	overlay.inParts = c.canHoldRunLocked(state)
+	run := c.canHoldRunLocked(state)
+	overlay.inParts = run
 	stripe, ok := lease.CompactPrimaryStripe(c.storeID, route.Bucket)
 	if !ok {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
@@ -221,12 +222,14 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	}
 	// The maximum physical extent cannot absorb an adverse change in compact
 	// stream or dictionary encoding. Only a byte-identical immutable-base Put is
-	// provably safe there. Route every other Put through the exact COW encoder
-	// while this bucket has no pending delta; it can return the structural split
-	// signal immediately instead of leaving Flush with an unsplittable overlay.
-	if route.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes &&
+	// provably safe there. Every other Put makes the leaf a run, which the next
+	// fold may cut, or goes through the exact COW encoder while this bucket has
+	// no pending delta; that can return the structural split signal immediately
+	// instead of leaving Flush with an unsplittable overlay.
+	full := route.Ref.Length == storeio.CommonPrimaryLeafMaxExtentBytes &&
 		(!baseFound || disposition != primaryUnifiedOverlayMissing ||
-			!bytes.Equal(canonical, oldRaw)) {
+			!bytes.Equal(canonical, oldRaw))
+	if full && !run {
 		return false, false, false, nil
 	}
 	pendingRaw, pendingRows := bInfo.rawBytes, bInfo.rows
@@ -255,10 +258,19 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	if largeUnindexed {
 		rowLimit = storeio.CompactPrimaryStripeMaxRows
 	}
-	if stripe.Len()+pendingRows+countDelta > rowLimit ||
-		stripe.EncodedPayloadBytes()+pendingRaw+rawDelta >
-			storeio.CommonPrimaryLeafMaxExtentBytes-storeio.PageHeaderSize-storeio.PageTrailerSize {
+	rows, payload := stripe.Len()+pendingRows+countDelta, stripe.EncodedPayloadBytes()+pendingRaw+rawDelta
+	if rows > rowLimit && !(run && largeUnindexed) {
 		return false, false, false, nil
+	}
+	if full || rows > rowLimit || payload > runPayload {
+		if !run || len(key)+len(canonical) > runPayload/2 {
+			return false, false, false, nil
+		}
+		// A leaf listed without the row of a failed write costs the fold a look.
+		if !c.admitRunLocked(&overlay.runs, c.primaryRouter.Load(), route.Bucket, &stripe,
+			payload, pendingRows+countDelta, len(key)) {
+			return false, false, overlay.hasPending(), nil
+		}
 	}
 	if state.root.Generation >= fileLogicalCutGenerationMask {
 		return false, false, false, storeio.ErrGenerationOrder
@@ -502,12 +514,11 @@ func (c *Table) preparePrimaryUnifiedOverlayParentsLocked(
 	if overlay == nil || !overlay.hasPending() {
 		return nil
 	}
-	if overlay.ramSplitActive.Load() || overlay.runCount != 0 {
+	if overlay.ramSplitActive.Load() || overlay.runs.count != 0 {
 		return c.flushOverlayRAMSplitsLocked()
 	}
-	var buckets [primaryUnifiedOverlayBuckets]storeio.BucketID
-	var keys [primaryUnifiedOverlayBuckets][]byte
-	count, err := overlay.pendingBuckets(&buckets, &keys)
+	leaves, err := overlay.appendWaitingLeaves(c.waitingLeaves[:0])
+	c.waitingLeaves = leaves
 	if err != nil {
 		return err
 	}
@@ -518,25 +529,25 @@ func (c *Table) preparePrimaryUnifiedOverlayParentsLocked(
 	// With no previously staged parents the distinct bucket count is the
 	// exact reservation. Mixed batches can overlap and still admit per key.
 	if limit != 0 {
-		count = overlay.firstBuckets(buckets[:count], keys[:count], limit)
+		leaves = overlay.firstLeaves(leaves, limit)
 	}
-	if len(c.primaryPendingParents) == 0 && !c.reservePrimaryParents(count) {
+	if len(c.primaryPendingParents) == 0 && !c.reservePrimaryParents(len(leaves)) {
 		return storeio.ErrCheckpointRequired
 	}
-	for i := 0; i < count; i++ {
-		if c.primaryPendingParentIndex(buckets[i]) >= 0 {
+	for _, leaf := range leaves {
+		if c.primaryPendingParentIndex(leaf.bucket) >= 0 {
 			continue
 		}
 		if !c.reservePrimaryParents(len(c.primaryPendingParents) + 1) {
 			return storeio.ErrCheckpointRequired
 		}
-		resident, ok := router.Route(keys[i])
-		if !ok || resident.Bucket != buckets[i] {
+		resident, ok := router.Route(leaf.key)
+		if !ok || resident.Bucket != leaf.bucket {
 			return storeio.ErrSegmentedTabletRouterCorrupt
 		}
 		var path filePrimaryMutationPath
 		if err := c.acquirePrimaryRoutingPath(
-			&path, state, keys[i], resident,
+			&path, state, leaf.key, resident,
 		); err != nil {
 			return err
 		}

@@ -528,6 +528,11 @@ func (c *Table) ensurePrimaryBatchJournalRoom() error {
 		if c.journal.PreparedBatchFits(plan) {
 			return nil
 		}
+		if grown, err := c.growJournalWindowLocked(plan.PaddedSize()); err != nil {
+			return err
+		} else if grown && c.journal.PreparedBatchFits(plan) {
+			return nil
+		}
 	}
 	if err := c.checkpointBufferedLocked(); err != nil {
 		return err

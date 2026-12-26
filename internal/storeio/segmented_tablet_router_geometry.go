@@ -128,6 +128,56 @@ func (b *TabletFenceBudget) Fits() bool {
 		SegmentedTabletRouterMaxPages
 }
 
+// TabletFitsCuts reports whether a tablet has room for its leaves after some of
+// them are cut. cut returns the leaves that the leaf at rank turns into at most,
+// and the longest fence between them. The fences are not known yet, but each lies
+// between that leaf's fence and the next one, and so shares their prefix.
+//
+// It packs pages as the exact planner does, but counts only the prefix that all
+// fences of a page share. Fewer or shorter fences never need more pages.
+func TabletFitsCuts(leaves []SegmentedTabletRouterLeaf, cut func(rank int) (leaves, longest int)) bool {
+	const rootFences = segmentedTabletRouterRootTrailerAt - segmentedTabletRouterRootKeysAt
+	var first []byte // fence that the page's others are compared with
+	pages, rows, bytes, common, root, total := 0, 0, 0, 0, 0, 0
+	add := func(fence []byte, length, shared int) bool {
+		total++
+		if rows != 0 {
+			shared = min(shared, common, vjwCommonPrefix(first, fence))
+			rows, bytes = rows+1, bytes+1+length
+			if rows <= SegmentedTabletRouterRowsPerPage &&
+				bytes-rows*shared <= segmentedTabletRouterAnchorKeyCapacity-shared {
+				common = shared
+				return true
+			}
+			shared = length
+		}
+		pages, rows, bytes, root = pages+1, 1, 1+length, root+length
+		first, common = fence, min(shared, 255)
+		return length <= 255 && 1+length <= segmentedTabletRouterAnchorKeyCapacity
+	}
+	for rank := range leaves {
+		fence := leaves[rank].Fence
+		if !add(fence, len(fence), len(fence)) {
+			return false
+		}
+		more, longest := cut(rank)
+		if more <= 1 {
+			continue
+		}
+		shared := 0
+		if rank+1 < len(leaves) {
+			shared = vjwCommonPrefix(fence, leaves[rank+1].Fence)
+		}
+		for range more - 1 {
+			if !add(fence, max(longest, shared), shared) {
+				return false
+			}
+			common = min(common, shared)
+		}
+	}
+	return pages <= SegmentedTabletRouterMaxPages && root <= rootFences && total <= TabletLocalIdentityLocalCount
+}
+
 // validateSegmentedTabletAnchorFenceGeometry mirrors the exact fence-byte
 // arithmetic in segmentedTabletRouterEncodeAnchor. Keeping it beside the
 // public preflight makes the allocation boundary explicit while the encoder

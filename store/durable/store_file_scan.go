@@ -200,7 +200,7 @@ func (d *primaryCurrentScanOverlayCapture) capture(overlay *primaryUnifiedOverla
 	if overlay == nil || !overlay.directoryReady.Load() || overlay.bucketCount.Load() == 0 {
 		return nil
 	}
-	for index := range overlay.buckets {
+	for index := range overlay.usedBuckets {
 		head := overlay.buckets[index].head.Load()
 		if head == 0 {
 			continue

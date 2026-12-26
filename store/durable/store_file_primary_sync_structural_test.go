@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 // primaryStructuralSplitValue is deliberately stream-incompressible enough to
@@ -194,7 +196,13 @@ func TestFilePrimarySyncRoutedSplitDifferential(t *testing.T) {
 	if stats := coll.Stats(); stats.PrimaryLeafSplits == 0 {
 		t.Fatalf("net growth to %d keys fired no leaf splits", target)
 	} else {
-		assertLocalizedPrimarySplitRoutingBytes(t, stats)
+		// A leaf that is cut into more than two takes no more routing pages than
+		// one that is cut in two.
+		const most = storeio.GlobalTabletCatalogLocatorBytes + storeio.GlobalTabletCatalogTabletBytes +
+			2*storeio.SegmentedTabletRouterAnchorPageBytes
+		if got := stats.PrimaryStructuralRoutingStagedBytes; got == 0 || got > stats.PrimaryLeafSplits*most {
+			t.Fatalf("%d splits staged %d routing bytes", stats.PrimaryLeafSplits, got)
+		}
 	}
 	if got := int(coll.Len()); got != len(oracle) {
 		t.Fatalf("Len = %d, want %d", got, len(oracle))
