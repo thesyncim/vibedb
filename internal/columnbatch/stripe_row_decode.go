@@ -230,13 +230,13 @@ func validEncodingForColType(colType ColType, enc Encoding) bool {
 	}
 	switch colType {
 	case TypeInt64, TypeDecimal:
-		return enc == EncRaw || enc == EncConst || enc == EncRLE || enc == EncDeltaFOR || enc == EncDict || enc == EncDoD || enc == EncDictHash
+		return enc == EncRaw || enc == EncConst || enc == EncRLE || enc == EncDeltaFOR || enc == EncDict || enc == EncDoD
 	case TypeFloat64:
 		return enc == EncRaw || enc == EncConst || enc == EncRLE || enc == EncDeltaFOR || enc == EncDict || enc == EncALP
 	case TypeBool:
 		return enc == EncRaw || enc == EncConst || enc == EncRLE
 	case TypeBytes:
-		return enc == EncRaw || enc == EncConst || enc == EncDict || enc == EncRLE || enc == EncDictHash || enc == EncFSST || enc == EncTemplate
+		return enc == EncRaw || enc == EncConst || enc == EncDict || enc == EncRLE || enc == EncFSST || enc == EncTemplate
 	case TypeDynamic:
 		return enc == EncRaw
 	default:
@@ -366,26 +366,7 @@ func decodeInt64ColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []by
 		return nil
 
 	case EncDict:
-		if len(data) < 3 {
-			return ErrCorruptStream
-		}
-		dictCount := int(binary.LittleEndian.Uint16(data[0:2]))
-		bw := int(data[2])
-		if dictCount == 0 || dictCount > maxScalarDictEntries || dictCount > rows || bw > 8 {
-			return ErrCorruptStream
-		}
-		valsEnd := 3 + dictCount*8
-		packedLen := packedByteLen(rows, bw)
-		if len(data) != valsEnd+packedLen {
-			return ErrCorruptStream
-		}
-		code := unpackBitWidthAt(data[valsEnd:], rowIdx, bw)
-		if code >= uint64(dictCount) {
-			return ErrCorruptStream
-		}
-		off := 3 + int(code)*8
-		col.AppendInt64(int64(binary.LittleEndian.Uint64(data[off : off+8])))
-		return nil
+		return decodeDictInt64Row(col, rows, rowIdx, data)
 
 	case EncRLE:
 		if len(data) < 4 {
@@ -457,9 +438,6 @@ func decodeInt64ColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []by
 
 	case EncDoD:
 		return decodeDoDRow(col, rows, rowIdx, data)
-
-	case EncDictHash:
-		return decodeDictHashInt64Row(col, rows, rowIdx, data)
 
 	default:
 		return ErrInvalidEncoding
@@ -840,55 +818,7 @@ func decodeBytesColumnRow(batch *Batch, col *Column, enc Encoding, colFlags uint
 		return nil
 
 	case EncDict:
-		if len(data) < 8 {
-			return ErrCorruptStream
-		}
-		dictCountU32 := binary.LittleEndian.Uint32(data[0:4])
-		dictArenaLenU32 := binary.LittleEndian.Uint32(data[4:8])
-		if dictCountU32 == 0 || dictCountU32 > uint32(rows) || uint64(dictArenaLenU32) > stripeMaxArenaSize {
-			return ErrCorruptStream
-		}
-		dictCount := int(dictCountU32)
-		dictArenaLen := int(dictArenaLenU32)
-		lensBytes := uint64(dictCount) * 4
-		headerAndArena := uint64(8) + lensBytes + uint64(dictArenaLen) + 1
-		if headerAndArena > uint64(len(data)) {
-			return ErrCorruptStream
-		}
-		arenaBase := 8 + int(lensBytes)
-		bwOff := arenaBase + dictArenaLen
-		bw := int(data[bwOff])
-		if bw > 16 {
-			return ErrCorruptStream
-		}
-		packed := data[bwOff+1:]
-		if len(packed) != packedByteLen(rows, bw) {
-			return ErrCorruptStream
-		}
-		code := uint32(unpackBitWidthAt(packed, rowIdx, bw))
-		if code >= dictCountU32 {
-			return ErrCorruptStream
-		}
-		var entryOff uint64
-		off := 8
-		for d := uint32(0); d < code; d++ {
-			lU32 := binary.LittleEndian.Uint32(data[off : off+4])
-			off += 4
-			if lU32 > MaxCellLen || entryOff+uint64(lU32) > uint64(dictArenaLen) {
-				return ErrCorruptStream
-			}
-			entryOff += uint64(lU32)
-		}
-		entryLen := binary.LittleEndian.Uint32(data[off : off+4])
-		if entryLen > MaxCellLen || entryOff+uint64(entryLen) > uint64(dictArenaLen) {
-			return ErrCorruptStream
-		}
-		start := arenaBase + int(entryOff)
-		col.AppendBytes(data[start : start+int(entryLen)])
-		return nil
-
-	case EncDictHash:
-		return decodeDictHashBytesRow(batch, col, rows, rowIdx, data)
+		return decodeDictBytesRow(batch, col, rows, rowIdx, data)
 
 	case EncFSST:
 		return decodeFSSTRow(col, rows, rowIdx, data)

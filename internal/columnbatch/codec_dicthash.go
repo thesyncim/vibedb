@@ -7,11 +7,11 @@ import (
 )
 
 const (
-	// MaxDictHashEntries is the maximum number of distinct values stored in an EncDictHash dictionary.
-	MaxDictHashEntries = 8192
+	// MaxDictEntries is the maximum number of distinct values stored in an EncDict dictionary.
+	MaxDictEntries = 8192
 
-	dictHashBuildTableSize = 16384 // power of 2, load factor <= 0.5 for MaxDictHashEntries
-	dictHashBuildTableMask = dictHashBuildTableSize - 1
+	dictBuildTableSize = 16384 // power of 2, load factor <= 0.5 for MaxDictEntries
+	dictBuildTableMask = dictBuildTableSize - 1
 )
 
 // CanonicalHash64 computes a fixed, deterministic, cross-architecture,
@@ -102,9 +102,9 @@ func CanonicalHash64Int64(v int64) uint64 {
 	return CanonicalHash64(buf[:])
 }
 
-func (e *StripeEncoder) resetDictHashTable() {
-	if len(e.dhTable) != dictHashBuildTableSize {
-		e.dhTable = make([]uint64, dictHashBuildTableSize)
+func (e *StripeEncoder) resetDictTable() {
+	if len(e.dhTable) != dictBuildTableSize {
+		e.dhTable = make([]uint64, dictBuildTableSize)
 		e.dictGen = 1
 		return
 	}
@@ -115,10 +115,10 @@ func (e *StripeEncoder) resetDictHashTable() {
 	}
 }
 
-// tryEncodeDictHashBytes encodes a TypeBytes column as a sorted, canonical-hash-anchored
-// dictionary supporting up to MaxDictHashEntries (8192) unique values.
+// tryEncodeDictBytes encodes a TypeBytes column as a sorted, canonical-hash-anchored
+// dictionary supporting up to MaxDictEntries (8192) unique values.
 // Returns (encoded, true) when strictly smaller than sizeLimit.
-func (e *StripeEncoder) tryEncodeDictHashBytes(col *Column, rows int, sizeLimit int) ([]byte, bool, error) {
+func (e *StripeEncoder) tryEncodeDictBytes(col *Column, rows int, sizeLimit int) ([]byte, bool, error) {
 	if rows < 2 || len(col.Refs) < rows {
 		return nil, false, nil
 	}
@@ -129,15 +129,15 @@ func (e *StripeEncoder) tryEncodeDictHashBytes(col *Column, rows int, sizeLimit 
 	nulls := col.Nulls
 
 	dictLimit := rows / 2
-	if dictLimit > MaxDictHashEntries {
-		dictLimit = MaxDictHashEntries
+	if dictLimit > MaxDictEntries {
+		dictLimit = MaxDictEntries
 	}
 	if dictLimit < 1 {
 		return nil, false, nil
 	}
 
-	e.resetDictHashTable()
-	table := (*[dictHashBuildTableSize]uint64)(e.dhTable)
+	e.resetDictTable()
+	table := (*[dictBuildTableSize]uint64)(e.dhTable)
 	gen := uint64(e.dictGen)
 	genPrefix := gen << 48
 	entries := e.dictEntries[:0]
@@ -175,7 +175,7 @@ func (e *StripeEncoder) tryEncodeDictHashBytes(col *Column, rows int, sizeLimit 
 			head = uint64(s[0]) | (uint64(s[n>>1]) << 8) | (uint64(s[n-1]) << 16)
 		}
 		genTag := genPrefix | (uint64(uint32(h>>32)) << 16)
-		pos := int(h) & dictHashBuildTableMask
+		pos := int(h) & dictBuildTableMask
 		var idx uint32
 		found := false
 		for {
@@ -200,7 +200,7 @@ func (e *StripeEncoder) tryEncodeDictHashBytes(col *Column, rows int, sizeLimit 
 			} else if slot>>48 != gen {
 				break
 			}
-			pos = (pos + 1) & dictHashBuildTableMask
+			pos = (pos + 1) & dictBuildTableMask
 		}
 		if !found {
 			if len(entries) >= dictLimit {
@@ -220,7 +220,7 @@ func (e *StripeEncoder) tryEncodeDictHashBytes(col *Column, rows int, sizeLimit 
 				if i >= 255 {
 					probed127 = true
 				}
-				if !e.dictHashProbeHasRepeat(col, refs, arena, arenaLenU64, entries, rows, i+1) {
+				if !e.dictProbeHasRepeat(col, refs, arena, arenaLenU64, entries, rows, i+1) {
 					e.dictEntries = entries[:0]
 					return nil, false, nil
 				}
@@ -305,7 +305,7 @@ func (e *StripeEncoder) tryEncodeDictHashBytes(col *Column, rows int, sizeLimit 
 	return e.dhScratch, true, nil
 }
 
-func (e *StripeEncoder) dictHashProbeHasRepeat(
+func (e *StripeEncoder) dictProbeHasRepeat(
 	col *Column,
 	refs []uint64,
 	arena []byte,
@@ -321,7 +321,7 @@ func (e *StripeEncoder) dictHashProbeHasRepeat(
 	} else if step > 1 {
 		step |= 1
 	}
-	table := (*[dictHashBuildTableSize]uint64)(e.dhTable)
+	table := (*[dictBuildTableSize]uint64)(e.dhTable)
 	gen := uint64(e.dictGen)
 	genPrefix := gen << 48
 	hasNulls := col.hasNulls
@@ -352,7 +352,7 @@ func (e *StripeEncoder) dictHashProbeHasRepeat(
 
 		h := CanonicalHash64(s)
 		genTag := genPrefix | (uint64(uint32(h>>32)) << 16)
-		pos := int(h) & dictHashBuildTableMask
+		pos := int(h) & dictBuildTableMask
 		for {
 			slot := table[pos]
 			if slot>>48 != gen {
@@ -368,15 +368,15 @@ func (e *StripeEncoder) dictHashProbeHasRepeat(
 					}
 				}
 			}
-			pos = (pos + 1) & dictHashBuildTableMask
+			pos = (pos + 1) & dictBuildTableMask
 		}
 	}
 	return false
 }
 
-// tryEncodeDictHashInt64 encodes a TypeInt64/TypeDecimal column as a sorted,
-// canonical-hash-anchored dictionary supporting up to MaxDictHashEntries (8192).
-func (e *StripeEncoder) tryEncodeDictHashInt64(col *Column, rows int, sizeLimit int) ([]byte, bool) {
+// tryEncodeDictInt64 encodes a TypeInt64/TypeDecimal column as a sorted,
+// canonical-hash-anchored dictionary supporting up to MaxDictEntries (8192).
+func (e *StripeEncoder) tryEncodeDictInt64(col *Column, rows int, sizeLimit int) ([]byte, bool) {
 	if rows < 8 || len(col.I64) < rows {
 		return nil, false
 	}
@@ -385,15 +385,15 @@ func (e *StripeEncoder) tryEncodeDictHashInt64(col *Column, rows int, sizeLimit 
 	nulls := col.Nulls
 
 	dictLimit := rows / 2
-	if dictLimit > MaxDictHashEntries {
-		dictLimit = MaxDictHashEntries
+	if dictLimit > MaxDictEntries {
+		dictLimit = MaxDictEntries
 	}
 	if dictLimit < 1 {
 		return nil, false
 	}
 
-	e.resetDictHashTable()
-	table := (*[dictHashBuildTableSize]uint64)(e.dhTable)
+	e.resetDictTable()
+	table := (*[dictBuildTableSize]uint64)(e.dhTable)
 	gen := uint64(e.dictGen)
 	genPrefix := gen << 48
 	dictU64 := e.dictU64[:0]
@@ -408,7 +408,7 @@ func (e *StripeEncoder) tryEncodeDictHashInt64(col *Column, rows int, sizeLimit 
 		u := uint64(v)
 		h := CanonicalHash64Int64(v)
 		genTag := genPrefix | (uint64(uint32(h>>32)) << 16)
-		pos := int(h) & dictHashBuildTableMask
+		pos := int(h) & dictBuildTableMask
 		var idx uint32
 		found := false
 		for {
@@ -423,7 +423,7 @@ func (e *StripeEncoder) tryEncodeDictHashInt64(col *Column, rows int, sizeLimit 
 			} else if slot>>48 != gen {
 				break
 			}
-			pos = (pos + 1) & dictHashBuildTableMask
+			pos = (pos + 1) & dictBuildTableMask
 		}
 		if !found {
 			if len(dictU64) >= dictLimit {
@@ -532,8 +532,8 @@ func heapsortUint32(a []uint32, less func(uint32, uint32) bool) {
 	}
 }
 
-// dictHashBytesView provides zero-allocation random access to a validated EncDictHash bytes payload.
-type dictHashBytesView struct {
+// dictBytesView provides zero-allocation random access to a validated EncDict bytes payload.
+type dictBytesView struct {
 	dictCount int
 	hashes    []byte // [dictCount]uint64 LE
 	lengths   []byte // [dictCount]uint32 LE
@@ -543,14 +543,14 @@ type dictHashBytesView struct {
 	offsets   []uint32 // optional precomputed entry start offsets into arena
 }
 
-func parseDictHashBytesMeta(data []byte, rows int, offsetsBuf []uint32) (dictHashBytesView, []uint32, error) {
-	var v dictHashBytesView
+func parseDictBytesMeta(data []byte, rows int, offsetsBuf []uint32) (dictBytesView, []uint32, error) {
+	var v dictBytesView
 	if rows <= 0 || len(data) < 8 {
 		return v, offsetsBuf, ErrCorruptStream
 	}
 	dictCountU32 := binary.LittleEndian.Uint32(data[0:4])
 	dictArenaLenU32 := binary.LittleEndian.Uint32(data[4:8])
-	if dictCountU32 == 0 || dictCountU32 > MaxDictHashEntries || dictCountU32 > uint32(rows) || uint64(dictArenaLenU32) > stripeMaxArenaSize {
+	if dictCountU32 == 0 || dictCountU32 > MaxDictEntries || dictCountU32 > uint32(rows) || uint64(dictArenaLenU32) > stripeMaxArenaSize {
 		return v, offsetsBuf, ErrCorruptStream
 	}
 	dictCount := int(dictCountU32)
@@ -606,18 +606,18 @@ func parseDictHashBytesMeta(data []byte, rows int, offsetsBuf []uint32) (dictHas
 	return v, offsetsBuf, nil
 }
 
-func (v *dictHashBytesView) hashAt(d int) uint64 {
+func (v *dictBytesView) hashAt(d int) uint64 {
 	return binary.LittleEndian.Uint64(v.hashes[d*8 : d*8+8])
 }
 
-func (v *dictHashBytesView) entryAt(d int) []byte {
+func (v *dictBytesView) entryAt(d int) []byte {
 	off := int(v.offsets[d])
 	l := int(binary.LittleEndian.Uint32(v.lengths[d*4 : d*4+4]))
 	return v.arena[off : off+l]
 }
 
 // lowerBound finds the first dictionary index d with entryAt(d) >= target (O(log |D|)).
-func (v *dictHashBytesView) lowerBound(target []byte) int {
+func (v *dictBytesView) lowerBound(target []byte) int {
 	lo, hi := 0, v.dictCount
 	for lo < hi {
 		mid := lo + (hi-lo)/2
@@ -631,7 +631,7 @@ func (v *dictHashBytesView) lowerBound(target []byte) int {
 }
 
 // upperBound finds the first dictionary index d with entryAt(d) > target (O(log |D|)).
-func (v *dictHashBytesView) upperBound(target []byte) int {
+func (v *dictBytesView) upperBound(target []byte) int {
 	lo, hi := 0, v.dictCount
 	for lo < hi {
 		mid := lo + (hi-lo)/2
@@ -644,7 +644,7 @@ func (v *dictHashBytesView) upperBound(target []byte) int {
 	return lo
 }
 
-type dictHashInt64View struct {
+type dictInt64View struct {
 	dictCount int
 	hashes    []byte // [dictCount]uint64 LE
 	values    []byte // [dictCount]int64 LE
@@ -652,13 +652,13 @@ type dictHashInt64View struct {
 	packed    []byte
 }
 
-func parseDictHashInt64Meta(data []byte, rows int) (dictHashInt64View, error) {
-	var v dictHashInt64View
+func parseDictInt64Meta(data []byte, rows int) (dictInt64View, error) {
+	var v dictInt64View
 	if rows <= 0 || len(data) < 4 {
 		return v, ErrCorruptStream
 	}
 	dictCountU32 := binary.LittleEndian.Uint32(data[0:4])
-	if dictCountU32 == 0 || dictCountU32 > MaxDictHashEntries || dictCountU32 > uint32(rows) {
+	if dictCountU32 == 0 || dictCountU32 > MaxDictEntries || dictCountU32 > uint32(rows) {
 		return v, ErrCorruptStream
 	}
 	dictCount := int(dictCountU32)
@@ -695,20 +695,20 @@ func parseDictHashInt64Meta(data []byte, rows int) (dictHashInt64View, error) {
 	return v, nil
 }
 
-func (v *dictHashInt64View) hashAt(d int) uint64 {
+func (v *dictInt64View) hashAt(d int) uint64 {
 	return binary.LittleEndian.Uint64(v.hashes[d*8 : d*8+8])
 }
 
-func (v *dictHashInt64View) valueAt(d int) int64 {
+func (v *dictInt64View) valueAt(d int) int64 {
 	return int64(binary.LittleEndian.Uint64(v.values[d*8 : d*8+8]))
 }
 
-func decodeDictHashBytesColumn(batch *Batch, col *Column, rows int, data []byte) error {
+func decodeDictBytesColumn(batch *Batch, col *Column, rows int, data []byte) error {
 	var offsetsBuf []uint32
 	if batch != nil {
 		offsetsBuf = batch.auxU32
 	}
-	v, newOffs, err := parseDictHashBytesMeta(data, rows, offsetsBuf)
+	v, newOffs, err := parseDictBytesMeta(data, rows, offsetsBuf)
 	if batch != nil {
 		batch.auxU32 = newOffs
 	}
@@ -754,8 +754,8 @@ func decodeDictHashBytesColumn(batch *Batch, col *Column, rows int, data []byte)
 	return nil
 }
 
-func decodeDictHashInt64Column(batch *Batch, col *Column, rows int, data []byte) error {
-	v, err := parseDictHashInt64Meta(data, rows)
+func decodeDictInt64Column(batch *Batch, col *Column, rows int, data []byte) error {
+	v, err := parseDictInt64Meta(data, rows)
 	if err != nil {
 		return err
 	}
@@ -779,12 +779,12 @@ func decodeDictHashInt64Column(batch *Batch, col *Column, rows int, data []byte)
 	return nil
 }
 
-func decodeDictHashBytesRow(batch *Batch, col *Column, rows, rowIdx int, data []byte) error {
+func decodeDictBytesRow(batch *Batch, col *Column, rows, rowIdx int, data []byte) error {
 	var offsetsBuf []uint32
 	if batch != nil {
 		offsetsBuf = batch.auxU32
 	}
-	v, newOffs, err := parseDictHashBytesMeta(data, rows, offsetsBuf)
+	v, newOffs, err := parseDictBytesMeta(data, rows, offsetsBuf)
 	if batch != nil {
 		batch.auxU32 = newOffs
 	}
@@ -806,8 +806,8 @@ func decodeDictHashBytesRow(batch *Batch, col *Column, rows, rowIdx int, data []
 	return nil
 }
 
-func decodeDictHashInt64Row(col *Column, rows, rowIdx int, data []byte) error {
-	v, err := parseDictHashInt64Meta(data, rows)
+func decodeDictInt64Row(col *Column, rows, rowIdx int, data []byte) error {
+	v, err := parseDictInt64Meta(data, rows)
 	if err != nil {
 		return err
 	}

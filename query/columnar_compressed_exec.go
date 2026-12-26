@@ -486,7 +486,7 @@ func ScanCompressedFiltered(
 }
 
 // CompressedDictHashJoin performs an Inner, Semi, or Anti equi-JOIN between a
-// build snapshot and a probe snapshot directly on bit-packed EncDictHash codes
+// build snapshot and a probe snapshot directly on EncDict/EncRLE/EncConst codes
 // using BuildEncodedDictCodeMap + JoinEncodedDictStripes (zero string
 // decompression, deterministic CanonicalHash64). Probe blocks disjoint from
 // probePreds are skipped via WSK1/VTT1 before reading overflow pages.
@@ -575,7 +575,7 @@ func CompressedDictHashJoin(
 				return merr
 			}
 			if !ok {
-				return fmt.Errorf("vibedb: compressed dict join requires EncDictHash columns on both sides")
+				return fmt.Errorf("vibedb: compressed dict join requires EncDict/EncRLE/EncConst columns on both sides")
 			}
 			pairs, ok, merr := columnbatch.JoinEncodedDictStripes(bStripe, buildCol, pStripe, probeCol, mode, &sc.codeMap, sc.joinPairs, &sc.opScratch)
 			if merr != nil {

@@ -606,9 +606,11 @@ func TestColumnarFastPathParitySnapshotsAndConcurrentWrites(t *testing.T) {
 	}
 	defer col.Close()
 
-	// Phase 1: Insert 6,000 rich rows in 2 batches (> MaxBatchRows=4096) to force multi-leaf splits.
-	exp1 := make(map[string]richColumnarRow, 6000)
-	for base := 0; base < 6000; base += 3000 {
+	// Phase 1: Insert 12,000 rich rows in 4 batches (> MaxBatchRows=4096) to force multi-leaf splits
+	// even with tight EncDict/EncDoD/EncALP/EncRLE compression.
+	const phase1Rows = 12000
+	exp1 := make(map[string]richColumnarRow, phase1Rows)
+	for base := 0; base < phase1Rows; base += 3000 {
 		keysPart, batchPart, expPart := buildRichColumnarRows(base, 3000, 1)
 		if err := col.PutColumnarBatch(keysPart, batchPart); err != nil {
 			columnbatch.PutBatch(batchPart)
@@ -645,7 +647,7 @@ func TestColumnarFastPathParitySnapshotsAndConcurrentWrites(t *testing.T) {
 			dst := columnbatch.GetBatch()
 			defer columnbatch.PutBatch(dst)
 			for iter := 0; !stop.Load() && iter < 500; iter++ {
-				id := (worker*131 + iter*17) % 6700
+				id := (worker*131 + iter*17) % (phase1Rows + 700)
 				k := []byte(fmt.Sprintf("ck:%08d", id))
 				found, err := col.GetColumnarInto(k, nil, dst)
 				if err != nil {
@@ -708,8 +710,8 @@ func TestColumnarFastPathParitySnapshotsAndConcurrentWrites(t *testing.T) {
 				errCh <- fmt.Errorf("snap1 ScanColumnarParallel: %w", err)
 				return
 			}
-			if rows.Load() != 6000 {
-				errCh <- fmt.Errorf("snap1 ScanColumnarParallel rows=%d want 6000", rows.Load())
+			if rows.Load() != phase1Rows {
+				errCh <- fmt.Errorf("snap1 ScanColumnarParallel rows=%d want %d", rows.Load(), phase1Rows)
 				return
 			}
 		}
@@ -723,7 +725,7 @@ func TestColumnarFastPathParitySnapshotsAndConcurrentWrites(t *testing.T) {
 	}
 	columnbatch.PutBatch(updBatch)
 
-	newKeys, newBatch, expNew := buildRichColumnarRows(6000, 700, 3)
+	newKeys, newBatch, expNew := buildRichColumnarRows(phase1Rows, 700, 3)
 	if err := col.PutColumnarBatch(newKeys, newBatch); err != nil {
 		columnbatch.PutBatch(newBatch)
 		t.Fatalf("PutColumnarBatch append: %v", err)
@@ -763,7 +765,7 @@ func TestColumnarFastPathParitySnapshotsAndConcurrentWrites(t *testing.T) {
 	// Verify historical snap1 exact bit-for-bit parity (exercises rooted fallback path!).
 	dst := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(dst)
-	for id := 0; id < 6000; id += 19 {
+	for id := 0; id < phase1Rows; id += 19 {
 		k := fmt.Sprintf("ck:%08d", id)
 		found, err := snap1.GetColumnarInto([]byte(k), nil, dst)
 		if err != nil || !found {
@@ -772,12 +774,12 @@ func TestColumnarFastPathParitySnapshotsAndConcurrentWrites(t *testing.T) {
 		assertRichBatchRow(t, dst, 0, exp1[k])
 	}
 	// Keys added after snap1 must NOT exist in snap1.
-	if found, err := snap1.GetColumnarInto([]byte("ck:00006300"), nil, dst); err != nil || found {
+	if found, err := snap1.GetColumnarInto([]byte("ck:00012300"), nil, dst); err != nil || found {
 		t.Fatalf("snap1 exposed future key: found=%v err=%v", found, err)
 	}
 
 	// Verify latest table via ResidentPrimaryRouter fast path: exact parity on every sampled row!
-	for id := 0; id < 6700; id += 7 {
+	for id := 0; id < phase1Rows+700; id += 7 {
 		k := fmt.Sprintf("ck:%08d", id)
 		want, wantFound := expFinal[k]
 		found, err := col.GetColumnarInto([]byte(k), nil, dst)
@@ -798,7 +800,7 @@ func TestColumnarFastPathParitySnapshotsAndConcurrentWrites(t *testing.T) {
 	}
 
 	// Verify ContainsAnyColumnarKey: tail fast-reject, absent mid-range, and present hit.
-	if hit, ok, err := col.ContainsAnyColumnarKey([][]byte{[]byte("ck:00009000"), []byte("ck:00009001")}); err != nil || ok || hit != nil {
+	if hit, ok, err := col.ContainsAnyColumnarKey([][]byte{[]byte("ck:00015000"), []byte("ck:00015001")}); err != nil || ok || hit != nil {
 		t.Fatalf("tail fast-reject: hit=%q ok=%v err=%v", hit, ok, err)
 	}
 	if hit, ok, err := col.ContainsAnyColumnarKey([][]byte{[]byte("ck:00000000"), []byte("ck:00000005")}); err != nil || ok || hit != nil {

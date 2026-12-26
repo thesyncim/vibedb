@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestEncDictHashCanonicalHash64(t *testing.T) {
+func TestEncDictCanonicalHash64(t *testing.T) {
 	inputs := [][]byte{
 		{},
 		[]byte("a"),
@@ -33,7 +33,7 @@ func TestEncDictHashCanonicalHash64(t *testing.T) {
 	}
 }
 
-func TestEncDictHashBytesAndInt64RoundTrip(t *testing.T) {
+func TestEncDictBytesAndInt64RoundTrip(t *testing.T) {
 	// 1. TypeBytes: verify sorted dictionary, CanonicalHash64 anchors, HasDict(), NULLs, empty string.
 	src := GetBatch()
 	defer PutBatch(src)
@@ -53,8 +53,8 @@ func TestEncDictHashBytesAndInt64RoundTrip(t *testing.T) {
 		t.Fatalf("EncodeBatch: %v", err)
 	}
 	encs := inspectStripeColEncodings(t, stripe)
-	if encs[0] != EncDictHash {
-		t.Fatalf("expected EncDictHash, got %v", encs[0])
+	if encs[0] != EncDict {
+		t.Fatalf("expected EncDict, got %v", encs[0])
 	}
 
 	dst := GetBatch()
@@ -64,7 +64,7 @@ func TestEncDictHashBytesAndInt64RoundTrip(t *testing.T) {
 	}
 	assertBatchesEqual(t, src, dst)
 	if !dst.Cols[0].HasDict() {
-		t.Fatal("expected HasDict() == true for decoded EncDictHash")
+		t.Fatal("expected HasDict() == true for decoded EncDict")
 	}
 	// Verify dictionary entries are strictly sorted lexicographically.
 	for d := 1; d < len(dst.Cols[0].DictRefs); d++ {
@@ -78,7 +78,7 @@ func TestEncDictHashBytesAndInt64RoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}); allocs != 0 {
-		t.Fatalf("warm DecodeBatchInto(EncDictHash) allocated %.2f allocs/op, want 0", allocs)
+		t.Fatalf("warm DecodeBatchInto(EncDict) allocated %.2f allocs/op, want 0", allocs)
 	}
 
 	// 2. TypeBytes > 2048 distinct entries (up to 4096 on a 16384-row wide stripe).
@@ -102,11 +102,11 @@ func TestEncDictHashBytesAndInt64RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("locateStripeCol: %v", err)
 	}
-	if ci.enc != EncDictHash {
-		t.Fatalf("expected EncDictHash for %d distinct values, got %v", distinct, ci.enc)
+	if ci.enc != EncDict {
+		t.Fatalf("expected EncDict for %d distinct values, got %v", distinct, ci.enc)
 	}
 
-	// 3. TypeInt64 EncDictHash round-trip.
+	// 3. TypeInt64 EncDict round-trip.
 	var enc StripeEncoder
 	var iCol Column
 	iCol.Init(ColSpec{Name: "id", Type: TypeInt64})
@@ -118,9 +118,9 @@ func TestEncDictHashBytesAndInt64RoundTrip(t *testing.T) {
 			iCol.AppendInt64(sparseIDs[i%len(sparseIDs)])
 		}
 	}
-	dhInt, ok := enc.tryEncodeDictHashInt64(&iCol, 256, math.MaxInt)
+	dhInt, ok := enc.tryEncodeDictInt64(&iCol, 256, math.MaxInt)
 	if !ok {
-		t.Fatal("tryEncodeDictHashInt64 failed")
+		t.Fatal("tryEncodeDictInt64 failed")
 	}
 	var iDst Column
 	iDst.Init(ColSpec{Name: "id", Type: TypeInt64})
@@ -129,8 +129,8 @@ func TestEncDictHashBytesAndInt64RoundTrip(t *testing.T) {
 	iDst.hasNulls = iCol.hasNulls
 	iDst.Rows = 256
 	var b Batch
-	if err := decodeDictHashInt64Column(&b, &iDst, 256, dhInt); err != nil {
-		t.Fatalf("decodeDictHashInt64Column: %v", err)
+	if err := decodeDictInt64Column(&b, &iDst, 256, dhInt); err != nil {
+		t.Fatalf("decodeDictInt64Column: %v", err)
 	}
 	for i := 0; i < 256; i++ {
 		if !iCol.IsNull(i) && iDst.I64[i] != iCol.I64[i] {
@@ -139,8 +139,8 @@ func TestEncDictHashBytesAndInt64RoundTrip(t *testing.T) {
 	}
 }
 
-func TestEncDictHashFailClosed(t *testing.T) {
-	// Craft unsorted EncDictHash bytes payload ("z" before "a") -> must fail closed.
+func TestEncDictFailClosed(t *testing.T) {
+	// Craft unsorted EncDict bytes payload ("z" before "a") -> must fail closed.
 	var p []byte
 	p = binary.LittleEndian.AppendUint32(p, 2)
 	p = binary.LittleEndian.AppendUint32(p, 2)
@@ -150,11 +150,11 @@ func TestEncDictHashFailClosed(t *testing.T) {
 	p = binary.LittleEndian.AppendUint32(p, 1)
 	p = append(p, 'z', 'a')
 	p = append(p, 1, 0x00) // bw=1, 4 rows
-	stripe := craftSingleColStripe(t, TypeBytes, 4, EncDictHash, p)
+	stripe := craftSingleColStripe(t, TypeBytes, 4, EncDict, p)
 	dst := GetBatch()
 	defer PutBatch(dst)
 	if err := DecodeBatchInto(dst, stripe); err == nil {
-		t.Fatal("expected error for unsorted EncDictHash dictionary")
+		t.Fatal("expected error for unsorted EncDict dictionary")
 	}
 
 	// Out-of-bounds code (>= dictCount=3 with bw=2).
@@ -169,25 +169,23 @@ func TestEncDictHashFailClosed(t *testing.T) {
 	p2 = binary.LittleEndian.AppendUint32(p2, 1)
 	p2 = append(p2, 'a', 'b', 'c')
 	p2 = append(p2, 2, 0xFF) // codes 3,3,3,3 >= 3
-	stripe2 := craftSingleColStripe(t, TypeBytes, 4, EncDictHash, p2)
+	stripe2 := craftSingleColStripe(t, TypeBytes, 4, EncDict, p2)
 	if err := DecodeBatchInto(dst, stripe2); err == nil {
-		t.Fatal("expected error for OOB EncDictHash code")
+		t.Fatal("expected error for OOB EncDict code")
 	}
 
-	// Legacy EncDict v1 stripe must still decode intact.
-	var leg []byte
-	leg = binary.LittleEndian.AppendUint32(leg, 2)
-	leg = binary.LittleEndian.AppendUint32(leg, 6)
-	leg = binary.LittleEndian.AppendUint32(leg, 3)
-	leg = binary.LittleEndian.AppendUint32(leg, 3)
-	leg = append(leg, "foo"...)
-	leg = append(leg, "bar"...)
-	leg = append(leg, 1, 0b00001010) // rows: foo, bar, foo, bar
-	legStripe := craftSingleColStripe(t, TypeBytes, 4, EncDict, leg)
-	if err := DecodeBatchInto(dst, legStripe); err != nil {
-		t.Fatalf("legacy EncDict decode failed: %v", err)
-	}
-	if string(dst.Cols[0].Bytes(0)) != "foo" || string(dst.Cols[0].Bytes(1)) != "bar" {
-		t.Fatalf("legacy EncDict mismatch: %q %q", dst.Cols[0].Bytes(0), dst.Cols[0].Bytes(1))
+	// Duplicate entries ("dup" == "dup") must also fail closed under sorted EncDict.
+	var p3 []byte
+	p3 = binary.LittleEndian.AppendUint32(p3, 2)
+	p3 = binary.LittleEndian.AppendUint32(p3, 6)
+	p3 = binary.LittleEndian.AppendUint64(p3, CanonicalHash64([]byte("dup")))
+	p3 = binary.LittleEndian.AppendUint64(p3, CanonicalHash64([]byte("dup")))
+	p3 = binary.LittleEndian.AppendUint32(p3, 3)
+	p3 = binary.LittleEndian.AppendUint32(p3, 3)
+	p3 = append(p3, "dupdup"...)
+	p3 = append(p3, 1, 0x00)
+	stripe3 := craftSingleColStripe(t, TypeBytes, 4, EncDict, p3)
+	if err := DecodeBatchInto(dst, stripe3); err == nil {
+		t.Fatal("expected error for duplicate EncDict entries")
 	}
 }

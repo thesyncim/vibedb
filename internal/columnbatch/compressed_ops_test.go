@@ -585,11 +585,11 @@ func TestWideStripeRoundTripAndFailClosed(t *testing.T) {
 	if err != nil || nCols != 3 || nRows != rows {
 		t.Fatalf("ValidateWideStripe: cols=%d rows=%d err=%v", nCols, nRows, err)
 	}
-	// Standard MaxBatchRows decoder MUST reject wide stripe with ErrBadFlags.
+	// Standard MaxBatchRows decoder MUST reject wide stripe with ErrBoundsExceeded.
 	stdDst := GetBatch()
 	defer PutBatch(stdDst)
-	if err := DecodeBatchInto(stdDst, stripe); err != ErrBadFlags {
-		t.Fatalf("DecodeBatchInto on wide stripe: got %v, want ErrBadFlags", err)
+	if err := DecodeBatchInto(stdDst, stripe); err != ErrBoundsExceeded {
+		t.Fatalf("DecodeBatchInto on wide stripe: got %v, want ErrBoundsExceeded", err)
 	}
 
 	// Chunked decode across first, middle, and last 4096-row windows.
@@ -700,7 +700,7 @@ func BenchmarkNewCodecsVsLZ4(b *testing.B) {
 		}
 	})
 
-	// 4. Equi-JOIN on EncDictHash
+	// 4. Equi-JOIN on EncDict
 	bBatch := &Batch{}
 	bBatch.ResetSchema(ColSpec{Name: "region", Type: TypeBytes})
 	pBatch := &Batch{}
@@ -716,7 +716,7 @@ func BenchmarkNewCodecsVsLZ4(b *testing.B) {
 	var cm EncodedDictCodeMap
 	_, _ = BuildEncodedDictCodeMap(bStripe, 0, pStripe, 0, &cm, &sc)
 	pairs := make([]JoinPair, 0, 16384)
-	b.Run("DictHash_SemiJoin_ZeroDecompress", func(b *testing.B) {
+	b.Run("Dict_SemiJoin_ZeroDecompress", func(b *testing.B) {
 		b.SetBytes(int64(rows))
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
