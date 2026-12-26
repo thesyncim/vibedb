@@ -91,6 +91,10 @@ type inljFused2WayInnerPKState struct {
 
 	outSpecs []inner2PKOutSpec
 
+	// Reusable projection key slices to avoid per-run heap growth.
+	aProjKeysBuf []string
+	bProjKeysBuf []string
+
 	cancel   *CancelFlag
 	declined bool
 	probes   uint64
@@ -473,8 +477,8 @@ func (s *Statement) tryRunFused2WayInnerPK(
 		return Cursor{}, false, nil
 	}
 
-	aProjKeys := plan.aProjKeys[:0]
-	bProjKeys := plan.bProjKeys[:0]
+	aProjKeys := fs.aProjKeysBuf[:0]
+	bProjKeys := fs.bProjKeysBuf[:0]
 	for i := range plan.aFastPredCount {
 		var col int
 		aProjKeys, col, ok = addUniqueKey(aProjKeys, plan.aFastPreds[i].key)
@@ -570,6 +574,8 @@ func (s *Statement) tryRunFused2WayInnerPK(
 	plan.aProjKeys = aProjKeys
 	plan.bProjKeys = bProjKeys
 	plan.outSpecs = outSpecs
+	fs.aProjKeysBuf = aProjKeys
+	fs.bProjKeysBuf = bProjKeys
 
 	for c := range matchA.arity {
 		val, known, vErr := j.joinOperand(matchA.sources[c].operand, args)

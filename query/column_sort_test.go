@@ -6,6 +6,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // However many keys the packed integers hold, the order is that of comparing
@@ -63,6 +65,90 @@ func TestColumnSortMatchesComparisons(t *testing.T) {
 					t.Fatalf("round %d: rows %d and %d in %d of %d keys, %d packed", round, i-1, i, k, len(keys), s.packed)
 				}
 			}
+		}
+	}
+}
+
+func TestColumnMaskSingleRowAggEligible(t *testing.T) {
+	baseBlock := func() *colBlock {
+		b := &colBlock{
+			slots: []colSlot{
+				{source: 0, path: "/tenant_id", typ: colType{kind: colInt, width: 8}},
+				{source: 0, path: "/account_id", typ: colType{kind: colText}},
+				{source: 0, path: "/unread_count", typ: colType{kind: colInt, width: 8}},
+				{source: 0, path: "/deleted_at", typ: colType{kind: colInt, width: 8}},
+			},
+			sources: []*colSource{
+				{
+					table: "read_markers",
+					filter: colFilter{
+						preds: []*colExpr{
+							{op: colOpCompare, cmp: sqlast.OpEq, kids: []*colExpr{
+								{op: colOpSlot, slot: 0, typ: colType{kind: colInt, width: 8}},
+								{op: colOpConst, typ: colType{kind: colInt, width: 8}},
+							}},
+							{op: colOpCompare, cmp: sqlast.OpEq, kids: []*colExpr{
+								{op: colOpSlot, slot: 1, typ: colType{kind: colText}},
+								{op: colOpConst, typ: colType{kind: colText}},
+							}},
+							{op: colOpCompare, cmp: sqlast.OpGt, kids: []*colExpr{
+								{op: colOpSlot, slot: 2, typ: colType{kind: colInt, width: 8}},
+								{op: colOpConst, typ: colType{kind: colInt, width: 8}},
+							}},
+						},
+					},
+				},
+			},
+			group: &colGrouping{
+				aggs: []colAgg{
+					{kind: sqlast.AggCount},
+					{kind: sqlast.AggSum, arg: &colExpr{op: colOpSlot, slot: 2, typ: colType{kind: colInt, width: 8}}},
+				},
+			},
+		}
+		b.output.keep = -1
+		return b
+	}
+
+	if !baseBlock().maskSingleRowAggEligible() {
+		t.Fatal("expected base p13-shape block to be eligible")
+	}
+
+	withIsNull := baseBlock()
+	withIsNull.sources[0].filter.preds = append(withIsNull.sources[0].filter.preds,
+		&colExpr{op: colOpIsNull, negated: false, kids: []*colExpr{{op: colOpSlot, slot: 3}}},
+		&colExpr{op: colOpIsNull, negated: true, kids: []*colExpr{{op: colOpSlot, slot: 3}}},
+	)
+	if !withIsNull.maskSingleRowAggEligible() {
+		t.Fatal("expected block with IS NULL / IS NOT NULL to be eligible")
+	}
+
+	ineligible := []struct {
+		name   string
+		mutate func(*colBlock)
+	}{
+		{"grouped", func(b *colBlock) { b.group.keys.exprs = []*colExpr{{op: colOpSlot, slot: 0}} }},
+		{"ungrouped_nil", func(b *colBlock) { b.group = nil }},
+		{"having", func(b *colBlock) { b.having.preds = []*colExpr{{op: colOpConst}} }},
+		{"order_by", func(b *colBlock) { b.output.order = []colOrder{{col: 0}} }},
+		{"limit", func(b *colBlock) { b.limit.set = true }},
+		{"offset", func(b *colBlock) { b.offset.n = 1 }},
+		{"late_cols", func(b *colBlock) { b.late = []colLate{{}} }},
+		{"multi_source", func(b *colBlock) { b.sources = append(b.sources, &colSource{table: "t2"}) }},
+		{"semi_join", func(b *colBlock) { b.semis = []*colSemi{{}} }},
+		{"distinct_agg", func(b *colBlock) { b.group.aggs[0].distinct = true }},
+		{"filter_agg", func(b *colBlock) { b.group.aggs[0].filter = &colExpr{} }},
+		{"non_int_sum", func(b *colBlock) { b.group.aggs[1].arg.typ.kind = colText }},
+		{"avg_agg", func(b *colBlock) { b.group.aggs[0].kind = sqlast.AggAvg }},
+		{"or_pred", func(b *colBlock) { b.sources[0].filter.preds[0].op = colOpOr }},
+		{"negated_cmp", func(b *colBlock) { b.sources[0].filter.preds[0].negated = true }},
+		{"null_const", func(b *colBlock) { b.sources[0].filter.preds[0].kids[1].konstN = true }},
+	}
+	for _, tc := range ineligible {
+		b := baseBlock()
+		tc.mutate(b)
+		if b.maskSingleRowAggEligible() {
+			t.Errorf("%s: expected maskSingleRowAggEligible=false", tc.name)
 		}
 	}
 }

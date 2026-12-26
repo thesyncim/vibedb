@@ -964,6 +964,7 @@ const (
 	colProbeCost        = 4500 // finding and joining one row through an index
 	colFusedPKProbeCost = 450  // batched 3-way INNER+LEFT exact-PK lookup join
 	colFetchCost        = 3000 // reading one row that an index of the only table lists
+	colMaskAggCost      = 300  // aggregating one matched row via fused mask scan (compileMaskSingleRowAgg)
 	colLateCost         = 2000 // reading the late columns of one row of the result
 	colNumberCost       = 8    // reading one number or boolean of a column
 	colTextCost         = 60   // reading and numbering one string of a column
@@ -1111,7 +1112,11 @@ func (b *colBlock) prefersRows(run *colRun) bool {
 	}
 	limit := scan / (probeCost * uint64(len(b.sources)+len(b.semis)))
 	if len(b.sources)+len(b.semis) == 1 {
-		limit = scan / colFetchCost
+		fetchCost := uint64(colFetchCost)
+		if b.maskSingleRowAggEligible() {
+			fetchCost = colMaskAggCost
+		}
+		limit = scan / fetchCost
 		if len(b.late) != 0 {
 			// Both ways read the rows that stay, but the index reads all it finds.
 			if limit = scan / (colFetchCost - colLateCost); b.output.keep >= 0 {
@@ -1126,6 +1131,65 @@ func (b *colBlock) prefersRows(run *colRun) bool {
 		matches = min(matches, run.matches(b, s, limit))
 	}
 	return matches <= limit
+}
+
+// maskSingleRowAggEligible reports whether b is a single-table ungrouped
+// aggregate matching runFileSmall's compileMaskSingleRowAgg fused mask-scan
+// path (only COUNT/integer SUM over conjunctive simple predicates, with no
+// HAVING, ORDER BY, LIMIT, OFFSET, or late columns).
+func (b *colBlock) maskSingleRowAggEligible() bool {
+	if len(b.sources) != 1 || len(b.semis) != 0 || len(b.late) != 0 ||
+		b.group == nil || len(b.group.keys.exprs) != 0 ||
+		len(b.group.aggs) == 0 || len(b.group.aggs) > 8 ||
+		len(b.having.preds) != 0 || len(b.output.order) != 0 ||
+		b.limit.set || b.offset.n != 0 {
+		return false
+	}
+	for i := range b.group.aggs {
+		a := &b.group.aggs[i]
+		if a.distinct || a.filter != nil {
+			return false
+		}
+		switch a.kind {
+		case sqlast.AggCount:
+			if a.arg != nil && a.arg.op != colOpSlot {
+				return false
+			}
+		case sqlast.AggSum:
+			if a.arg == nil || a.arg.op != colOpSlot || a.arg.typ.kind != colInt {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	preds := b.sources[0].filter.preds
+	if len(preds) > 8 {
+		return false
+	}
+	for _, e := range preds {
+		if e == nil {
+			return false
+		}
+		switch e.op {
+		case colOpIsNull:
+			if len(e.kids) != 1 || e.kids[0].op != colOpSlot {
+				return false
+			}
+		case colOpCompare:
+			if e.negated || len(e.kids) != 2 || e.kids[0].op != colOpSlot || e.kids[1].op != colOpConst || e.kids[1].konstN {
+				return false
+			}
+			switch e.kids[1].typ.kind {
+			case colInt, colText, colBool:
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // fusedLeftPKProbeEligible reports whether b matches the batched 3-way
