@@ -741,6 +741,40 @@ func (d *database) pgftsOnPutNewTSVLocked(tableName string, t *table, key string
 	}
 }
 
+// pgftsOnPutNewTSVBatchLocked applies a wave of newly inserted rows to each
+// pgfts index on tableName under a single e.mu acquisition per index.
+func (d *database) pgftsOnPutNewTSVBatchLocked(tableName string, t *table, reqs []*directWriteReq, pub []bool) {
+	if d.pgftsIdx == nil || !d.pgftsIdx.hasTableIndexes(tableName) {
+		return
+	}
+	for _, e := range d.pgftsIdx.tableEntries(tableName) {
+		e.mu.Lock()
+		if e.canUseBP128DeltaLocked() {
+			colPath := e.meta.ColumnPath
+			for i, r := range reqs {
+				if !pub[i] {
+					continue
+				}
+				if r.hasGen && colPath == r.genColPath && r.tsv != nil {
+					e.upsertDeltaTSVLocked(string(r.key), r.tsv, true)
+				} else {
+					e.upsertDeltaDocLocked(string(r.key), r.doc, true)
+				}
+			}
+			e.mu.Unlock()
+			continue
+		}
+		e.ensureTINLoadedLocked(t)
+		for i, r := range reqs {
+			if !pub[i] {
+				continue
+			}
+			e.upsertDocLocked(string(r.key), r.doc)
+		}
+		e.mu.Unlock()
+	}
+}
+
 func (e *pgftsIndexEntry) upsertDeltaDocLocked(key string, doc []byte, knownNew bool) {
 	var hasStr bool
 	var err error

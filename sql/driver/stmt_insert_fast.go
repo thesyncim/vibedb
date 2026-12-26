@@ -688,7 +688,29 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 		}
 		nTyped++
 	}
-	d.claimTable(t)
+	if t.directCombiner.shouldQueue(t) {
+		req := directWriteReqPool.Get().(*directWriteReq)
+		req.kind = directWriteInsert
+		req.tableName = plan.table
+		req.epoch = epoch
+		req.key = key
+		req.doc = buf
+		req.typedCols = c.simpleInserts.typedCols[:nTyped]
+		req.hasGen = plan.hasGen
+		req.genColPath = plan.genColPath
+		req.tsv = tsv
+		_, _, retry, derr := d.submitDirectWrite(t, req)
+		if retry {
+			return nil, false, true, nil
+		}
+		if derr != nil {
+			return nil, true, false, mapDurableUniqueConstraintError(derr)
+		}
+		return affectedResult(1), true, false, nil
+	}
+	// shouldQueue succeeded in t.claim.TryLock(); hold table directly.
+	d.mu.list(t.collection)
+	t.collection.HoldAcks()
 	col := t.collection
 	drainNow := false
 	found, err := col.LatestContainsKey(key)

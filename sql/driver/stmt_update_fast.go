@@ -133,68 +133,93 @@ func (p *Prepared) ExecDirectPGv3Int64(
 	}
 
 	tableName := upd.Table
-	db.mu.RLock()
-	if db.closed || db.catalogNeedsSettleLocked() {
-		db.mu.RUnlock()
-		return 0, false, nil
-	}
-	tbl := db.tables[tableName]
-	if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
-		db.mu.RUnlock()
-		return 0, false, nil
-	}
-	if db.hasReferencingForeignKeysLocked(tableName) ||
-		(db.rangeIdx != nil && db.rangeIdx.hasExcludes(tableName)) {
-		db.mu.RUnlock()
-		return 0, false, nil
-	}
-	epoch := db.layoutEpoch.Load()
-	entry, cached := fastIntUpdateCache.lookup(tableName, targetCol, tbl.meta, epoch, tbl)
-	if !cached {
-		var ok bool
-		entry, ok = validateFastIntUpdateCol(tableName, targetCol, tbl, epoch)
+	for {
+		db.mu.RLock()
+		if db.closed || db.catalogNeedsSettleLocked() {
+			db.mu.RUnlock()
+			return 0, false, nil
+		}
+		tbl := db.tables[tableName]
+		if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
+			db.mu.RUnlock()
+			return 0, false, nil
+		}
+		if db.hasReferencingForeignKeysLocked(tableName) ||
+			(db.rangeIdx != nil && db.rangeIdx.hasExcludes(tableName)) {
+			db.mu.RUnlock()
+			return 0, false, nil
+		}
+		epoch := db.layoutEpoch.Load()
+		entry, cached := fastIntUpdateCache.lookup(tableName, targetCol, tbl.meta, epoch, tbl)
+		if !cached {
+			var ok bool
+			entry, ok = validateFastIntUpdateCol(tableName, targetCol, tbl, epoch)
+			if !ok {
+				db.mu.RUnlock()
+				return 0, false, nil
+			}
+			fastIntUpdateCache.store(entry)
+		}
+		op, pkParamIdx, operand, ok := matchFastIntUpdateOperands(upd, assign, entry, params, paramCount)
 		if !ok {
 			db.mu.RUnlock()
 			return 0, false, nil
 		}
-		fastIntUpdateCache.store(entry)
+		op = op.Within(entry.bits)
+		pkKey := orderedkey.AppendInt64Ascending(c.pointKeyRaw[:0], params[pkParamIdx])
+		c.pointKeyRaw = pkKey
+		if len(pkKey) == 0 {
+			db.mu.RUnlock()
+			return 0, false, nil
+		}
+		var (
+			h       bool
+			updated bool
+			derr    error
+		)
+		if tbl.directCombiner.shouldQueue(tbl) {
+			req := directWriteReqPool.Get().(*directWriteReq)
+			req.kind = directWriteUpdate
+			req.tableName = entry.table
+			req.epoch = epoch
+			req.key = pkKey
+			req.fieldKey = entry.fieldKey
+			req.op = op
+			req.operand = operand
+			var retry bool
+			h, updated, retry, derr = db.submitDirectWrite(tbl, req)
+			if retry {
+				continue
+			}
+		} else {
+			// shouldQueue succeeded in tbl.claim.TryLock(); hold table directly.
+			db.mu.list(tbl.collection)
+			tbl.collection.HoldAcks()
+			h, updated, derr = tbl.collection.UpdateJSONIntFieldDirect(pkKey, entry.fieldKey, op, operand)
+			drainNow := h && updated && derr == nil && !tbl.conflicts.recordWriteNoActiveAtomic() &&
+				enqueuePendingConflict(db, tbl, string(pkKey), nil, 0)
+			ack := tbl.releaseTable()
+			db.mu.RUnlock()
+			if drainNow {
+				db.mu.Lock()
+				db.drainPendingConflictsLocked()
+				db.mu.Unlock()
+			}
+			if ackErr := ack.Wait(); derr == nil {
+				derr = ackErr
+			}
+		}
+		if derr != nil {
+			return 0, true, derr
+		}
+		if !h {
+			return 0, false, nil
+		}
+		if updated {
+			return 1, true, nil
+		}
+		return 0, true, nil
 	}
-	op, pkParamIdx, operand, ok := matchFastIntUpdateOperands(upd, assign, entry, params, paramCount)
-	if !ok {
-		db.mu.RUnlock()
-		return 0, false, nil
-	}
-	op = op.Within(entry.bits)
-	pkKey := orderedkey.AppendInt64Ascending(c.pointKeyRaw[:0], params[pkParamIdx])
-	c.pointKeyRaw = pkKey
-	if len(pkKey) == 0 {
-		db.mu.RUnlock()
-		return 0, false, nil
-	}
-	db.claimTable(tbl)
-	h, updated, derr := tbl.collection.UpdateJSONIntFieldDirect(pkKey, entry.fieldKey, op, operand)
-	drainNow := h && updated && derr == nil && !tbl.conflicts.recordWriteNoActiveAtomic() &&
-		enqueuePendingConflict(db, tbl, string(pkKey), nil, 0)
-	ack := tbl.releaseTable()
-	db.mu.RUnlock()
-	if drainNow {
-		db.mu.Lock()
-		db.drainPendingConflictsLocked()
-		db.mu.Unlock()
-	}
-	if ackErr := ack.Wait(); derr == nil {
-		derr = ackErr
-	}
-	if derr != nil {
-		return 0, true, derr
-	}
-	if !h {
-		return 0, false, nil
-	}
-	if updated {
-		return 1, true, nil
-	}
-	return 0, true, nil
 }
 
 // ExecDirectPGv3Int64Batch executes K eligible single-PK integer-field UPDATEs
