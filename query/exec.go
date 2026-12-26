@@ -5,6 +5,7 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -28,6 +29,7 @@ const (
 	sourceRelationSpool
 	sourceFileFiltered
 	sourceFileColumnar
+	sourceMultiFileColumnar
 	sourceTableBatches
 )
 
@@ -121,7 +123,7 @@ func (s Source) subquerySource(outer, collection string) (Source, error) {
 		return Source{kind: sourceDatabase, catalog: s.catalog, name: collection}, nil
 	case sourceFileDatabase:
 		return FromFileDatabase(s.files, collection), nil
-	case sourceHeapSnapshot, sourceFileSnapshot, sourceFileColumnar, sourceSegment, sourceFileFiltered:
+	case sourceHeapSnapshot, sourceFileSnapshot, sourceFileColumnar, sourceMultiFileColumnar, sourceSegment, sourceFileFiltered:
 		if collection == outer {
 			return s, nil
 		}
@@ -208,6 +210,16 @@ func FromFile(s *durable.Snapshot) Source {
 // directly to ScanColumnarInto without probing the first leaf on every call.
 type ColumnarSchema struct {
 	Columns []string
+	Types   []columnbatch.ColType
+}
+
+// TypeAt returns the declared ColType for column ordinal idx, or TypeDynamic
+// if Types is not populated or idx is out of bounds.
+func (s *ColumnarSchema) TypeAt(idx int) columnbatch.ColType {
+	if s == nil || idx < 0 || idx >= len(s.Types) {
+		return columnbatch.TypeDynamic
+	}
+	return s.Types[idx]
 }
 
 // IndexOf returns the 0-based column ordinal for name, or -1 if absent.
@@ -228,6 +240,21 @@ func (s *ColumnarSchema) IndexOf(name string) int {
 // in which case execution discovers the schema from the first leaf.
 func FromFileColumnar(s *durable.Snapshot, schema *ColumnarSchema) Source {
 	return Source{kind: sourceFileColumnar, file: s, payload: unsafe.Pointer(schema)}
+}
+
+type multiFileColumnarPayload struct {
+	snaps  []*durable.Snapshot
+	schema *ColumnarSchema
+}
+
+// FromMultiFileColumnar names zero, one, or more page-backed [durable.Snapshot]
+// partitions backed by "VCSB" columnar leaves along with their shared column
+// layout. Execution prunes wide blocks via WSK1/VTT1 metadata, evaluates
+// conjunctive predicates directly on compressed stripes, and late-materializes
+// surviving rows in parallel across cores without JSON conversion.
+func FromMultiFileColumnar(snaps []*durable.Snapshot, schema *ColumnarSchema) Source {
+	p := &multiFileColumnarPayload{snaps: snaps, schema: schema}
+	return Source{kind: sourceMultiFileColumnar, payload: unsafe.Pointer(p)}
 }
 
 // FileRangeSource is one reusable native ordered-primary scan bound. Its lower
@@ -735,6 +762,15 @@ func (q *Query) runIntoWithTableBatch(e *Exec, src Source, correlations []scalar
 		}
 		schema := (*ColumnarSchema)(src.payload)
 		return p.runFileColumnarSourceInto(e, src.file, schema)
+	case sourceMultiFileColumnar:
+		if err := rejectJoins(p, "FromMultiFileColumnar"); err != nil {
+			return err
+		}
+		mp := (*multiFileColumnarPayload)(src.payload)
+		if mp == nil {
+			return fmt.Errorf("query: FromMultiFileColumnar was given a nil payload")
+		}
+		return p.runMultiFileColumnarSourceInto(e, mp.snaps, mp.schema)
 	case sourceFileRange:
 		if err := rejectJoins(p, "FromFileRange"); err != nil {
 			return err

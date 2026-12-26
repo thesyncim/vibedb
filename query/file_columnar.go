@@ -55,6 +55,10 @@ type fileColumnarWorker struct {
 	groups      columnarGroupTable
 	topN        columnarTopNHeap
 	aggOps      []columnarAggOp
+	cSc         CompressedExecScratch
+	sel16Buf    []uint16
+	fallbackSeg store.Segment
+	rowJSON     []byte
 	rowsScanned uint64
 	batches     uint64
 	peakRows    int
@@ -67,6 +71,10 @@ func (w *fileColumnarWorker) release() {
 	w.groups.release()
 	w.topN.release()
 	w.aggOps = nil
+	w.cSc.Release()
+	w.sel16Buf = nil
+	w.fallbackSeg.Reset()
+	w.rowJSON = nil
 }
 
 // fileColumnarScratch owns reusable buffers for direct "VCSB" columnar scans,
@@ -87,6 +95,11 @@ type fileColumnarScratch struct {
 	partOrder       []uint64
 	topN            columnarTopNHeap
 	workers         []fileColumnarWorker
+	cSc             CompressedExecScratch
+	cPreds          []CompressedPredicate
+	cWorkerScs      []*CompressedExecScratch
+	sel16Buf        []uint16
+	compressedStats CompressedExecStats
 	mergeWG         sync.WaitGroup
 	mergeOKs        [64]bool
 	cachedNames     []string
@@ -119,6 +132,11 @@ func (s *fileColumnarScratch) release() {
 		s.workers[i].release()
 	}
 	s.workers = nil
+	s.cSc.Release()
+	s.cPreds = nil
+	s.cWorkerScs = nil
+	s.sel16Buf = nil
+	s.compressedStats = CompressedExecStats{}
 	s.cachedNames = nil
 	s.fallbackSeg.Reset()
 	s.rowJSON = nil
@@ -198,8 +216,10 @@ func (p *plan) runFileColumnarSourceInto(
 }
 
 // tryRunFileColumnar detects whether snapshot is backed by "VCSB" columnar
-// leaves and executes the plan directly over ScanColumnarInto. If snapshot is
-// backed by "VCS1" leaves, it returns (false, nil) with 0 allocs/op.
+// leaves and executes the plan directly over ScanColumnarRawStripesInto (wide
+// block skip pruning + compressed predicates + late materialization) or
+// ScanColumnarInto. If snapshot is backed by "VCS1" leaves, it returns
+// (false, nil) with 0 allocs/op.
 func (p *plan) tryRunFileColumnar(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -207,35 +227,63 @@ func (p *plan) tryRunFileColumnar(
 	stats ExecStats,
 ) (bool, error) {
 	sc := e.file.ensureColumnar()
+	sc.compressedStats = CompressedExecStats{}
 
-	// Discover schema if caller did not supply one.
+	// Probe whether the snapshot contains wide VCSB blocks or legacy VCSB leaves
+	// (and discover column names when schema is nil). On VCS1 this returns
+	// ErrColumnarLeafMismatch in 0 allocs.
+	isWide := false
+	needSchema := schema == nil || len(schema.Columns) == 0
 	var colNames []string
-	if schema != nil && len(schema.Columns) > 0 {
+	if !needSchema {
 		colNames = schema.Columns
-	} else {
-		// Probe the first leaf: on VCS1 this returns ErrColumnarLeafMismatch
-		// in 0 allocs; on VCSB we read the column names from the first leaf.
-		probeErr := snapshot.ScanColumnarInto(nil, &sc.batch, func(b *columnbatch.Batch) error {
+	}
+	probeErr := snapshot.ScanColumnarRawStripesInto(&sc.cSc.rawScan, func(v *durable.ColumnarRawBlockView) error {
+		isWide = v.IsWide()
+		return errColumnarProbeHit
+	})
+	if errors.Is(probeErr, durable.ErrColumnarLeafMismatch) {
+		return false, nil
+	}
+	if probeErr != nil && !errors.Is(probeErr, errColumnarProbeHit) {
+		return true, probeErr
+	}
+	if !errors.Is(probeErr, errColumnarProbeHit) {
+		return false, nil
+	}
+	if needSchema {
+		nameErr := snapshot.ScanColumnarInto(nil, &sc.batch, func(b *columnbatch.Batch) error {
 			sc.cachedNames = sc.cachedNames[:0]
 			for i := range b.Cols {
 				sc.cachedNames = append(sc.cachedNames, b.Cols[i].Name)
 			}
 			return errColumnarProbeHit
 		})
-		if errors.Is(probeErr, durable.ErrColumnarLeafMismatch) {
+		if errors.Is(nameErr, durable.ErrColumnarLeafMismatch) {
 			return false, nil
 		}
-		if probeErr != nil && !errors.Is(probeErr, errColumnarProbeHit) {
-			return true, probeErr
+		if nameErr != nil && !errors.Is(nameErr, errColumnarProbeHit) {
+			return true, nameErr
 		}
-		if !errors.Is(probeErr, errColumnarProbeHit) {
-			// Empty snapshot (all leaves had 0 rows).
+		if !errors.Is(nameErr, errColumnarProbeHit) {
 			return false, nil
 		}
 		colNames = sc.cachedNames
 	}
 
-	// Attempt the direct zero-JSON SIMD fast path first.
+	// Route wide VCSB blocks through the unified compressed-domain executor
+	// (WSK1/VTT1 skip pruning + zero-decompress WHERE + late materialization).
+	if isWide {
+		var single [1]*durable.Snapshot
+		single[0] = snapshot
+		err := p.runMultiFileColumnarSnapshots(e, single[:], colNames, schema, sc, stats)
+		if errors.Is(err, durable.ErrColumnarLeafMismatch) {
+			return false, nil
+		}
+		return true, err
+	}
+
+	// Legacy 4096-row VCSB leaves: retain existing parallel SIMD fast path.
 	if p.canRunColumnarFastPlan() {
 		handled, err := p.runFileColumnarFast(e, snapshot, colNames, sc, stats)
 		if handled {
@@ -355,8 +403,7 @@ func canColumnarPredicate(pred *compiledPredicate) bool {
 	case predCmp:
 		return pred.lit.kind == kindNumber || pred.lit.kind == kindString || pred.lit.kind == kindBool
 	case predLike:
-		_, ok := likePurePrefix(pred.pattern, pred.insensitive)
-		return ok
+		return true
 	case predIsNull:
 		return true
 	case predNot:
@@ -3159,10 +3206,6 @@ func evalColumnarPredicateDepth(
 		}
 
 	case predLike:
-		prefix, ok := likePurePrefix(pred.pattern, pred.insensitive)
-		if !ok {
-			return nil, false
-		}
 		slot := valToBatch[pred.col]
 		if slot < 0 {
 			return sc.selA[:0], true
@@ -3171,7 +3214,26 @@ func evalColumnarPredicateDepth(
 		if col.Type != columnbatch.TypeBytes {
 			return nil, false
 		}
-		sc.selA = columnbatch.FilterBytesPrefix(col, byteview.Bytes(prefix), selIn, sc.selA)
+		if prefix, ok := likePurePrefix(pred.pattern, pred.insensitive); ok {
+			sc.selA = columnbatch.FilterBytesPrefix(col, byteview.Bytes(prefix), selIn, sc.selA)
+			return sc.selA, true
+		}
+		out := sc.selA[:0]
+		if selIn == nil {
+			for r := 0; r < b.Rows; r++ {
+				if !col.IsNull(r) && likeMatch(pred.pattern, byteview.String(col.Bytes(r)), pred.insensitive) {
+					out = append(out, uint16(r))
+				}
+			}
+		} else {
+			for _, r := range selIn {
+				i := int(r)
+				if !col.IsNull(i) && likeMatch(pred.pattern, byteview.String(col.Bytes(i)), pred.insensitive) {
+					out = append(out, r)
+				}
+			}
+		}
+		sc.selA = out
 		return sc.selA, true
 
 	case predIsNull:
