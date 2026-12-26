@@ -223,6 +223,27 @@ func (b *colBlock) markKeys(keys ...*colExpr) {
 	}
 }
 
+// compileColumns reports whether s can run over stored columns.
+func (s *Statement) compileColumns() bool {
+	if s.columnTree == nil {
+		return false
+	}
+	if s.columns != nil && s.columns.block != nil {
+		return true
+	}
+	block := compileColumnPlan(s.columnTree)
+	if block == nil {
+		s.columnTree, s.columns = nil, nil
+		return false
+	}
+	if s.columns == nil {
+		s.columns = &colPlan{tree: s.columnTree}
+	}
+	s.columns.block, block.plan = block, s.columns
+	block.attach(&s.columns.run)
+	return true
+}
+
 // runColumnPlan executes s over columns. It reports false when the row
 // executor must run the statement instead, from the start.
 func (s *Statement) runColumnPlan(e *Exec, src Source, args []any) (Cursor, bool, error) {
@@ -250,14 +271,10 @@ func (s *Statement) runColumnPlan(e *Exec, src Source, args []any) (Cursor, bool
 	if limit < 0 || memory < limit {
 		limit = memory
 	}
-	p, run := s.columns, &s.columns.run
-	if p.block == nil {
-		if p.block = compileColumnPlan(p.tree); p.block == nil {
-			return Cursor{}, false, nil
-		}
-		p.block.attach(run)
-		p.block.plan = p
+	if !s.compileColumns() {
+		return Cursor{}, false, nil
 	}
+	p, run := s.columns, &s.columns.run
 	run.exec, run.src, run.args, run.limit, run.used = e, src, args, limit, 0
 	run.node.bind(e.Options.Memory)
 	run.texts.reset()

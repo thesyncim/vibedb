@@ -535,6 +535,7 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	if errors.As(err, &ambiguousReference) {
 		return newError(sqlstateAmbiguousColumn, ambiguousReference.Msg)
 	}
+	var integerRange *query.ScalarIntegerRangeError
 	switch {
 	case errors.Is(err, resourceguard.ErrMemoryWatermarkExceeded):
 		// A tripped watermark admitted nothing; the statement can be retried
@@ -556,7 +557,9 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	case errors.Is(err, query.ErrScalarType):
 		return newError(sqlstateDatatypeMismatch, err.Error())
 	case errors.Is(err, query.ErrScalarDivisionByZero):
-		return newError(sqlstateDivisionByZero, err.Error())
+		return newError(sqlstateDivisionByZero, "division by zero")
+	case errors.As(err, &integerRange):
+		return newError(sqlstateNumericValueOutOfRange, integerRange.Type.String()+" out of range")
 	case errors.Is(err, query.ErrScalarNumericRange):
 		return newError(sqlstateNumericValueOutOfRange, err.Error())
 	case errors.Is(err, query.ErrScalarInvalidText):

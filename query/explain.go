@@ -609,7 +609,7 @@ func (s *Statement) explainJSON(
 		context.ctes = window.input.explainCTEs()
 		context.relationJoins = window.input.explainRelationJoins(analysis != nil)
 	}
-	context.columnPlan = s.columns != nil
+	context.columnPlan = s.compileColumns()
 	if analysis != nil {
 		if context.columnPlan = analysis.Stats.ColumnPlan; context.columnPlan {
 			context.relationJoins = s.columns.explainJoins()

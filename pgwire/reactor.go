@@ -3,6 +3,7 @@
 package pgwire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"io"
 	"math"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thesyncim/vibejson/x/byteview"
 	"golang.org/x/sys/unix"
 )
 
@@ -489,7 +491,7 @@ func drainInlineFrames(sess *session, data, out []byte) ([]byte, int) {
 		}
 		return out, pos
 	}
-	for pos+5 <= len(data) && data[pos] == msgBind {
+	for pos+5 <= len(data) && (data[pos] == msgBind || data[pos] == msgQuery) {
 		msgLen := int(binary.BigEndian.Uint32(data[pos+1 : pos+5]))
 		if msgLen < 4 {
 			break
@@ -497,6 +499,19 @@ func drainInlineFrames(sess *session, data, out []byte) ([]byte, int) {
 		bindEnd := pos + 1 + msgLen
 		if bindEnd > len(data) {
 			break
+		}
+		if data[pos] == msgQuery {
+			text := data[pos+5 : bindEnd]
+			end := len(text) - 1
+			if end < 0 || bytes.IndexByte(text, 0) != end {
+				break
+			}
+			nextOut, ok := sess.appendShaped(byteview.String(text[:end]), out)
+			if !ok {
+				break
+			}
+			out, pos = nextOut, bindEnd
+			continue
 		}
 		tail, describe := fusedSelectTail(data[bindEnd:])
 		if tail == 0 {

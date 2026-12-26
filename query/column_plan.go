@@ -327,6 +327,9 @@ func (c *colCompiler) column(source int, key string, typ sqlast.SQLType) *colExp
 }
 
 func colPointer(key string) string {
+	if !strings.ContainsAny(key, "~/") {
+		return "/" + key
+	}
 	return "/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(key)
 }
 

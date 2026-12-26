@@ -337,8 +337,8 @@ func (s *Session) prepare(
 	}
 	// Capture the published layout generation before parsing so a reuse
 	// stamp can prove the lowered plan was built entirely within one
-	// generation. A transaction pins its own begin layout, so preparations
-	// made under a transaction are never stamped reusable.
+	// generation. A transaction's generation is the one it began with, and
+	// none once it changes the schema.
 	layoutBefore := pinnedLayoutToken(s.conn)
 	statement, err := s.conn.prepareContextMode(ctx, text, partialAggregate, parameterTypes)
 	if err != nil {
@@ -357,8 +357,14 @@ func (s *Session) prepare(
 // generation, or nil when the connection cannot pin one: a transaction
 // observes its begin layout instead of the published generation.
 func pinnedLayoutToken(conn *conn) *catalogLayoutIdentity {
-	if conn == nil || conn.db == nil || conn.tx != nil {
+	if conn == nil || conn.db == nil {
 		return nil
+	}
+	if tx := conn.tx; tx != nil {
+		if tx.ddl != nil {
+			return nil
+		}
+		return layoutIdentityToken(tx.layoutEpoch)
 	}
 	return layoutIdentityToken(conn.db.layoutEpoch.Load())
 }
@@ -780,7 +786,7 @@ type Prepared struct {
 	statement *stmt
 	// layout is the catalog/layout generation the statement was lowered
 	// against, or nil when the preparation is not provably reusable (made
-	// under a transaction, or straddling a DDL publish).
+	// after its transaction changed the schema, or straddling a DDL publish).
 	layout    *catalogLayoutIdentity
 	tempEpoch uint64
 	closed    bool
@@ -797,14 +803,9 @@ func (p *Prepared) pinLayout(before *catalogLayoutIdentity) {
 	if p.statement != nil && (p.statement.tempOp || p.statement.hasTempDep) {
 		return
 	}
-	conn := p.session.conn
-	if conn.tx != nil || conn.db == nil {
-		return
-	}
-	after := layoutIdentityToken(conn.db.layoutEpoch.Load())
-	if after == before {
+	if pinnedLayoutToken(p.session.conn) == before {
 		p.layout = before
-		p.tempEpoch = conn.tempEpoch()
+		p.tempEpoch = p.session.conn.tempEpoch()
 	}
 }
 
@@ -825,7 +826,8 @@ func (p *Prepared) ReusableForParse() bool {
 
 // LayoutCurrent reports whether the catalog/layout generation the statement
 // was lowered against still governs execution: the published generation when
-// autocommitting, or the transaction's begin generation inside a transaction.
+// autocommitting, or the transaction's begin generation inside a transaction
+// that has not changed the schema.
 // A reused statement must pass this check on every use; DDL anywhere in
 // between fails it and forces a fresh preparation.
 func (p *Prepared) LayoutCurrent() bool {
@@ -837,11 +839,7 @@ func (p *Prepared) LayoutCurrent() bool {
 	if conn.tempEpoch() != p.tempEpoch {
 		return false
 	}
-	db := conn.db
-	if conn.tx != nil {
-		return layoutIdentityToken(conn.tx.layoutEpoch) == p.layout
-	}
-	return layoutIdentityToken(db.layoutEpoch.Load()) == p.layout
+	return pinnedLayoutToken(conn) == p.layout
 }
 
 // Kind reports the parsed statement kind. Call it before Close; sql.Kind has no

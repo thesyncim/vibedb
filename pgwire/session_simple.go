@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -315,6 +316,9 @@ func (s *session) destroyUnnamed() {
 // throughout, as the protocol requires: the simple query message has no place
 // to request a format, so every column is text.
 func (s *session) runSimple(text string) error {
+	if ran, err := s.runShaped(text); ran {
+		return err
+	}
 	stmt, release, err := s.prepareSimple(text)
 	if err != nil {
 		return err
@@ -323,6 +327,7 @@ func (s *session) runSimple(text string) error {
 	// released as soon as the rows are gone; a borrowed cache hit runs
 	// under a no-op release instead.
 	defer release()
+	s.planShape(text, stmt)
 
 	if stmt.kind == kindEmpty {
 		s.w.emptyQueryResponse()
@@ -347,6 +352,40 @@ func (s *session) runSimple(text string) error {
 		}
 	}
 	return s.execute(p, 0)
+}
+
+// runShaped is runSimple with the plan of another statement of its shape. It
+// reports false when there is none, or when text has a value that only its own
+// plan reads, such as 'today' or one that is wrong.
+func (s *session) runShaped(text string) (bool, error) {
+	stmt := s.shaped(text)
+	if stmt == nil {
+		return false, nil
+	}
+	p := s.sparePortal
+	s.sparePortal = nil
+	if p == nil {
+		p = new(portal)
+	}
+	defer s.recyclePortal(p)
+	if s.bindShape(p, stmt, text) != nil {
+		return false, nil
+	}
+	if len(stmt.cols) != 0 {
+		if err := s.w.preparedRowDescription(stmt, nil); err != nil {
+			return true, err
+		}
+	}
+	return true, s.shapeError(s.execute(p, 0))
+}
+
+// shapeError points err into the text of the statement that ran.
+func (s *session) shapeError(err error) error {
+	var pg *pgError
+	if errors.As(err, &pg) && pg != nil && pg.position != 0 {
+		pg.position = s.shape.position(pg.position-1) + 1
+	}
+	return err
 }
 
 func appendRuntimeCommandTag(dst []byte, kind sqlast.Kind, rows int64, src string) []byte {
