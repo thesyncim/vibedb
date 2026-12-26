@@ -311,69 +311,82 @@ func (g *UniversalGroupBy) findOrInsertGroup(keyBytes []byte) uint32 {
 // optional valCol (nil for COUNT(*)), and optional selection vector sel.
 // Warm calls execute with 0 B/op, 0 allocs/op.
 func (g *UniversalGroupBy) AddBatch(keyCols []UVecReg, valCol *UVecReg, rows int, sel []uint16, strArena []byte) {
-	applyRow := func(r int) {
-		kb := g.encodeRowKey(keyCols, r, strArena)
-		gid := g.findOrInsertGroup(kb)
-		ag := &g.Aggs[gid]
-		ag.Count++
-		if valCol == nil || valCol.Null.IsNull(r) {
+	if valCol == nil {
+		if sel != nil {
+			for _, r := range sel {
+				gid := g.findOrInsertGroup(g.encodeRowKey(keyCols, int(r), strArena))
+				g.Aggs[gid].Count++
+			}
 			return
 		}
-		switch valCol.Kind {
-		case UVecTypeFloat64:
-			fv := valCol.F64[r]
-			if ag.ValCount == 0 {
-				ag.SumF64, ag.MinF64, ag.MaxF64 = fv, fv, fv
-			} else {
-				ag.SumF64 += fv
-				ag.MinF64 = min(ag.MinF64, fv)
-				ag.MaxF64 = max(ag.MaxF64, fv)
-			}
-			ag.ValCount++
-			if g.trackDistinct {
-				binary.LittleEndian.PutUint64(g.valScratch[:8], uvecCanonicalFloat64Bits(fv))
-				if g.distinct.add(gid, g.valScratch[:8]) {
-					ag.DistinctCount++
-				}
-			}
-		case UVecTypeString:
-			sb := valCol.Str[r].Bytes(strArena, &g.strBuf)
-			ag.ValCount++
-			if g.trackDistinct && g.distinct.add(gid, sb) {
-				ag.DistinctCount++
-			}
-		default:
-			iv := valCol.I64[r]
-			fv := float64(iv)
-			if ag.ValCount == 0 {
-				ag.SumInt, ag.MinInt, ag.MaxInt = iv, iv, iv
-				ag.SumF64, ag.MinF64, ag.MaxF64 = fv, fv, fv
-			} else {
-				ag.SumInt += iv
-				ag.MinInt = min(ag.MinInt, iv)
-				ag.MaxInt = max(ag.MaxInt, iv)
-				ag.SumF64 += fv
-				ag.MinF64 = min(ag.MinF64, fv)
-				ag.MaxF64 = max(ag.MaxF64, fv)
-			}
-			ag.ValCount++
-			if g.trackDistinct {
-				binary.LittleEndian.PutUint64(g.valScratch[:8], uint64(iv))
-				if g.distinct.add(gid, g.valScratch[:8]) {
-					ag.DistinctCount++
-				}
-			}
+		for r := range rows {
+			gid := g.findOrInsertGroup(g.encodeRowKey(keyCols, r, strArena))
+			g.Aggs[gid].Count++
 		}
+		return
 	}
-
 	if sel != nil {
 		for _, r := range sel {
-			applyRow(int(r))
+			g.applyBatchValueRow(keyCols, valCol, int(r), strArena)
 		}
 		return
 	}
 	for r := range rows {
-		applyRow(r)
+		g.applyBatchValueRow(keyCols, valCol, r, strArena)
+	}
+}
+
+func (g *UniversalGroupBy) applyBatchValueRow(keyCols []UVecReg, valCol *UVecReg, r int, strArena []byte) {
+	gid := g.findOrInsertGroup(g.encodeRowKey(keyCols, r, strArena))
+	ag := &g.Aggs[gid]
+	ag.Count++
+	if valCol.Null.IsNull(r) {
+		return
+	}
+	switch valCol.Kind {
+	case UVecTypeFloat64:
+		fv := valCol.F64[r]
+		if ag.ValCount == 0 {
+			ag.SumF64, ag.MinF64, ag.MaxF64 = fv, fv, fv
+		} else {
+			ag.SumF64 += fv
+			ag.MinF64 = min(ag.MinF64, fv)
+			ag.MaxF64 = max(ag.MaxF64, fv)
+		}
+		ag.ValCount++
+		if g.trackDistinct {
+			binary.LittleEndian.PutUint64(g.valScratch[:8], uvecCanonicalFloat64Bits(fv))
+			if g.distinct.add(gid, g.valScratch[:8]) {
+				ag.DistinctCount++
+			}
+		}
+	case UVecTypeString:
+		sb := valCol.Str[r].Bytes(strArena, &g.strBuf)
+		ag.ValCount++
+		if g.trackDistinct && g.distinct.add(gid, sb) {
+			ag.DistinctCount++
+		}
+	default:
+		iv := valCol.I64[r]
+		fv := float64(iv)
+		if ag.ValCount == 0 {
+			ag.SumInt, ag.MinInt, ag.MaxInt = iv, iv, iv
+			ag.SumF64, ag.MinF64, ag.MaxF64 = fv, fv, fv
+		} else {
+			ag.SumInt += iv
+			ag.MinInt = min(ag.MinInt, iv)
+			ag.MaxInt = max(ag.MaxInt, iv)
+			ag.SumF64 += fv
+			ag.MinF64 = min(ag.MinF64, fv)
+			ag.MaxF64 = max(ag.MaxF64, fv)
+		}
+		ag.ValCount++
+		if g.trackDistinct {
+			binary.LittleEndian.PutUint64(g.valScratch[:8], uint64(iv))
+			if g.distinct.add(gid, g.valScratch[:8]) {
+				ag.DistinctCount++
+			}
+		}
 	}
 }
 

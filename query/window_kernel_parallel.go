@@ -908,13 +908,15 @@ func (e *windowExecutor) preparePartitionScratch(shape windowExecutionShape, can
 		} else {
 			e.distinctCtrl = e.distinctCtrl[:ctrlLen]
 		}
-		for i := 0; i < ctrlLen; i += swissGroupWidth {
-			if i&4095 == 0 {
+		if cancel == nil {
+			fillSwissCtrlEmpty(e.distinctCtrl)
+		} else {
+			for i := 0; i < ctrlLen; i += 4096 {
 				if err := cancellationCheckpoint(cancel, i); err != nil {
 					return err
 				}
+				fillSwissCtrlEmpty(e.distinctCtrl[i:min(i+4096, ctrlLen)])
 			}
-			copy(e.distinctCtrl[i:i+swissGroupWidth], windowEmptyCtrlGroup[:])
 		}
 		if cap(e.distinctSlots) < shape.distinctSlots {
 			e.distinctSlots = make([]uint32, shape.distinctSlots)
