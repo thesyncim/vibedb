@@ -3,6 +3,7 @@ package shardservice
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -35,7 +36,7 @@ func AppendReplicatedExecutionPinReadValue(
 		return dst, ErrReplicatedWire
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, replicatedExecutionPinReadValueBytes)...)
+	dst = appendZeroReplicatedBytes(dst, replicatedExecutionPinReadValueBytes)
 	frame := dst[start:]
 	copy(frame[:4], replicatedExecutionPinReadValueMagic[:])
 	if value.Found {
@@ -82,9 +83,22 @@ func validReplicatedExecutionPinReadValue(raw []byte) bool {
 	return err == nil
 }
 
+func appendZeroReplicatedBytes(dst []byte, n int) []byte {
+	start := len(dst)
+	dst = slices.Grow(dst, n)[:start+n]
+	clear(dst[start:])
+	return dst
+}
+
 func allZeroReplicatedBytes(raw []byte) bool {
-	for _, value := range raw {
-		if value != 0 {
+	i := 0
+	for ; i+8 <= len(raw); i += 8 {
+		if binary.LittleEndian.Uint64(raw[i:]) != 0 {
+			return false
+		}
+	}
+	for ; i < len(raw); i++ {
+		if raw[i] != 0 {
 			return false
 		}
 	}

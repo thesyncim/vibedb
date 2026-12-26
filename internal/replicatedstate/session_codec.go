@@ -56,6 +56,17 @@ var (
 // a bounded session image is released. The corresponding durable binding row
 // prevents the same tenant/client identity from crossing authority classes.
 func AuthorityIdentityKey(tenant []byte, clientID replication.ID128) [sha256.Size]byte {
+	const stackCap = 512
+	total := len(authorityIdentityKeyDomain) + 8 + len(tenant) + len(clientID)
+	if total <= stackCap {
+		var buf [stackCap]byte
+		n := copy(buf[:], authorityIdentityKeyDomain)
+		binary.LittleEndian.PutUint64(buf[n:n+8], uint64(len(tenant)))
+		n += 8
+		n += copy(buf[n:], tenant)
+		copy(buf[n:], clientID[:])
+		return sha256.Sum256(buf[:total])
+	}
 	h := sha256.New()
 	_, _ = h.Write(authorityIdentityKeyDomain)
 	var length [8]byte
@@ -103,7 +114,7 @@ func AppendAuthorityBinding(dst []byte, tenant []byte, clientID replication.ID12
 	if byteSlicesOverlap(writableAppendRegion(dst, total), tenant) {
 		return dst, ErrCodecAlias
 	}
-	dst = append(dst, make([]byte, total)...)
+	dst = appendZeroBytes(dst, total)
 	frame := dst[start:]
 	copy(frame[0:8], authorityBindingMagic[:])
 	binary.LittleEndian.PutUint16(frame[8:10], sessionRecordCodecSentinel)
@@ -209,6 +220,21 @@ func (v SessionView) Bytes() []byte { return v.raw[:len(v.raw):len(v.raw)] }
 // alternate session keys.
 func SessionKey(authorityClass replication.CommandAuthorityClass, tenant []byte,
 	clientID replication.ID128) [sha256.Size]byte {
+	const stackCap = 512
+	total := len(sessionKeyDomain) + 1 + 8 + len(tenant) + 8 + len(clientID)
+	if total <= stackCap {
+		var buf [stackCap]byte
+		n := copy(buf[:], sessionKeyDomain)
+		buf[n] = byte(authorityClass)
+		n++
+		binary.LittleEndian.PutUint64(buf[n:n+8], uint64(len(tenant)))
+		n += 8
+		n += copy(buf[n:], tenant)
+		binary.LittleEndian.PutUint64(buf[n:n+8], uint64(len(clientID)))
+		n += 8
+		copy(buf[n:], clientID[:])
+		return sha256.Sum256(buf[:total])
+	}
 	h := sha256.New()
 	_, _ = h.Write(sessionKeyDomain)
 	var authority [1]byte
@@ -257,7 +283,8 @@ func SessionSlotStorageKey(
 // dst's current backing array; aliases into an old backing array are safe when
 // append relocates.
 func AppendSessionRecord(dst []byte, record SessionRecord) ([]byte, error) {
-	if err := validateSessionRecord(record); err != nil {
+	digest, err := validateSessionRecord(record)
+	if err != nil {
 		return dst, err
 	}
 	total := sessionRecordHeaderBytes + len(record.Tenant) + recordChecksumLen
@@ -266,9 +293,8 @@ func AppendSessionRecord(dst []byte, record SessionRecord) ([]byte, error) {
 		return dst, ErrCodecAlias
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
+	dst = appendZeroBytes(dst, total)
 	frame := dst[start:]
-	digest := SessionKey(record.AuthorityClass, record.Tenant, record.ClientID)
 
 	copy(frame[0:8], sessionRecordMagic[:])
 	binary.LittleEndian.PutUint16(frame[8:10], sessionRecordCodecSentinel)
@@ -306,7 +332,7 @@ func OpenSessionRecord(src []byte) (SessionView, error) {
 		binary.LittleEndian.Uint32(src[12:16]) != uint32(len(src)) ||
 		!allZero(src[28:32]) || src[120] != sessionLeaseMarker ||
 		!allZero(src[121:sessionRecordHeaderBytes]) ||
-		!verifySessionChecksum(src, sessionRecordChecksumDomain) {
+		!verifyRecord(src, sessionRecordChecksumDomain) {
 		return SessionView{}, fmt.Errorf("%w: session envelope", ErrSessionCorrupt)
 	}
 	tenantBytes := int(binary.LittleEndian.Uint16(src[26:28]))
@@ -332,15 +358,16 @@ func OpenSessionRecord(src []byte) (SessionView, error) {
 	copy(view.ClientID[:], src[32:48])
 	copy(view.Digest[:], src[48:80])
 	copy(view.RetryHome[:], src[104:112])
-	if err := validateSessionView(view); err != nil {
+	if err := validateSessionView(view, true); err != nil {
 		return SessionView{}, err
 	}
 	return view, nil
 }
 
-func validateSessionRecord(record SessionRecord) error {
+func validateSessionRecord(record SessionRecord) ([sha256.Size]byte, error) {
+	digest := SessionKey(record.AuthorityClass, record.Tenant, record.ClientID)
 	view := SessionView{
-		Digest:                SessionKey(record.AuthorityClass, record.Tenant, record.ClientID),
+		Digest:                digest,
 		Tenant:                record.Tenant,
 		ClientID:              record.ClientID,
 		AuthorityClass:        record.AuthorityClass,
@@ -353,10 +380,13 @@ func validateSessionRecord(record SessionRecord) error {
 		RetryWindow:           record.RetryWindow,
 		PhysicalSlotCount:     record.PhysicalSlotCount,
 	}
-	return validateSessionView(view)
+	if err := validateSessionView(view, false); err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return digest, nil
 }
 
-func validateSessionView(view SessionView) error {
+func validateSessionView(view SessionView, verifyDigest bool) error {
 	minimumSlots := uint64(view.RetryWindow)
 	if view.HighSequence < minimumSlots {
 		minimumSlots = view.HighSequence
@@ -383,7 +413,7 @@ func validateSessionView(view SessionView) error {
 	if view.Status == SessionActive && view.HighSequence == math.MaxUint64 {
 		return fmt.Errorf("%w: active session exhausted sequence space", ErrSessionCorrupt)
 	}
-	if view.Digest != SessionKey(view.AuthorityClass, view.Tenant, view.ClientID) {
+	if verifyDigest && view.Digest != SessionKey(view.AuthorityClass, view.Tenant, view.ClientID) {
 		return fmt.Errorf("%w: session identity digest", ErrSessionCorrupt)
 	}
 	return nil
@@ -442,7 +472,7 @@ func AppendSessionSlot(dst []byte, slot SessionSlot) ([]byte, error) {
 	}
 	const total = MaxSessionSlotRecordBytes
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
+	dst = appendZeroBytes(dst, total)
 	frame := dst[start:]
 
 	copy(frame[0:8], sessionSlotMagic[:])
@@ -479,7 +509,7 @@ func OpenSessionSlot(src []byte) (SessionSlotView, error) {
 		binary.LittleEndian.Uint16(src[10:12]) != sessionSlotHeaderBytes ||
 		binary.LittleEndian.Uint32(src[12:16]) != uint32(len(src)) ||
 		src[19] != 0 ||
-		!verifySessionChecksum(src, sessionSlotChecksumDomain) {
+		!verifyRecord(src, sessionSlotChecksumDomain) {
 		return SessionSlotView{}, fmt.Errorf("%w: session slot envelope", ErrSessionCorrupt)
 	}
 
@@ -552,19 +582,4 @@ func validSessionAuthorityClass(class replication.CommandAuthorityClass) bool {
 	return replication.IsDataAuthority(class) ||
 		class == replication.CommandAuthorityTopology ||
 		replication.IsScopedSessionAuthority(class)
-}
-
-// verifySessionChecksum is verifyRecord's allocation-free borrowed-decode
-// form. It deliberately uses the same SHA-256 framing and domains as
-// sealRecord.
-func verifySessionChecksum(frame, domain []byte) bool {
-	if len(frame) < recordChecksumLen {
-		return false
-	}
-	h := sha256.New()
-	_, _ = h.Write(domain)
-	_, _ = h.Write(frame[:len(frame)-recordChecksumLen])
-	var want [sha256.Size]byte
-	_ = h.Sum(want[:0])
-	return bytes.Equal(want[:], frame[len(frame)-recordChecksumLen:])
 }

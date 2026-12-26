@@ -45,7 +45,7 @@ func AppendRequestLedgerCompletionResult(
 		return dst, ErrCompletionCorrupt
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, RequestLedgerCompletionResultBytes)...)
+	dst = appendZeroBytes(dst, RequestLedgerCompletionResultBytes)
 	out := dst[start:]
 	out[0] = byte(result.Operation)
 	out[1] = byte(result.Phase)

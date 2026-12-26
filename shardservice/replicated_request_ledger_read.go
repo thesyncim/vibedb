@@ -3,6 +3,7 @@ package shardservice
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
@@ -27,9 +28,8 @@ func AppendReplicatedRequestLedgerReadValue(
 	if !validReplicatedRequestLedgerReadValueParts(value) {
 		return dst, ErrReplicatedWire
 	}
-	start := len(dst)
-	dst = append(dst, make([]byte, replicatedRequestLedgerReadValueHeaderBytes)...)
-	header := dst[start:]
+	dst = slices.Grow(dst, replicatedRequestLedgerReadValueHeaderBytes+len(value.Value))
+	var header [replicatedRequestLedgerReadValueHeaderBytes]byte
 	copy(header[:4], replicatedRequestLedgerReadValueMagic[:])
 	header[4] = 1
 	if value.Found {
@@ -37,6 +37,7 @@ func AppendReplicatedRequestLedgerReadValue(
 		header[6] = byte(value.AuthoritativeKind)
 	}
 	binary.BigEndian.PutUint32(header[8:12], uint32(len(value.Value)))
+	dst = append(dst, header[:]...)
 	return append(dst, value.Value...), nil
 }
 
@@ -46,7 +47,7 @@ func OpenReplicatedRequestLedgerReadValue(
 	if len(raw) < replicatedRequestLedgerReadValueHeaderBytes ||
 		!bytes.Equal(raw[:4], replicatedRequestLedgerReadValueMagic[:]) || raw[4] != 1 ||
 		raw[5] > 1 || raw[7] != 0 ||
-		int(binary.BigEndian.Uint32(raw[8:12])) != len(raw)-replicatedRequestLedgerReadValueHeaderBytes {
+		uint64(binary.BigEndian.Uint32(raw[8:12])) != uint64(len(raw)-replicatedRequestLedgerReadValueHeaderBytes) {
 		return ReplicatedRequestLedgerReadValue{}, ErrReplicatedWire
 	}
 	value := ReplicatedRequestLedgerReadValue{

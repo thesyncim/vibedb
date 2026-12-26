@@ -68,7 +68,7 @@ func appendRouteGateResult(dst []byte, record routeGateResultRecord) ([]byte, er
 		return dst, ErrSessionCorrupt
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, routeGateResultBytes)...)
+	dst = appendZeroBytes(dst, routeGateResultBytes)
 	frame := dst[start:]
 	copy(frame[:8], routeGateResultMagic[:])
 	binary.LittleEndian.PutUint16(frame[8:10], uint16(routeGateResultBytes))

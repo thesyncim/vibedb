@@ -428,7 +428,7 @@ func AppendTransactionControl(dst []byte, control TransactionControl) ([]byte, e
 	}
 	total := header + len(control.IntentScopes)*8 + recordChecksumLen
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
+	dst = appendZeroBytes(dst, total)
 	frame := dst[start:]
 	copy(frame[0:8], transactionControlMagic[:])
 	frame[8] = byte(transactionCodecSentinel)
@@ -705,7 +705,7 @@ func AppendTransactionCoordinatorPayload(
 		return dst, ErrCodecAlias
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
+	dst = appendZeroBytes(dst, total)
 	frame := dst[start:]
 	copy(frame[0:8], transactionPayloadMagic[:])
 	binary.LittleEndian.PutUint16(frame[8:10], transactionCodecSentinel)
@@ -789,7 +789,7 @@ func AppendTransactionManifestPage(
 		return dst, ErrCodecAlias
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
+	dst = appendZeroBytes(dst, total)
 	frame := dst[start:]
 	copy(frame[0:8], transactionManifestMagic[:])
 	binary.LittleEndian.PutUint16(frame[8:10], transactionCodecSentinel)
@@ -870,9 +870,6 @@ func TransactionNativeMutationDigest(
 	ordinal uint32,
 	mutation replication.Mutation,
 ) distributedtxn.Digest {
-	h := sha256.New()
-	_, _ = h.Write(transactionMutationDigestDomain)
-	_, _ = h.Write(id[:])
 	var fixed [48]byte
 	binary.LittleEndian.PutUint16(fixed[0:2], uint16(relation))
 	binary.LittleEndian.PutUint32(fixed[4:8], ordinal)
@@ -883,6 +880,28 @@ func TransactionNativeMutationDigest(
 	binary.LittleEndian.PutUint32(fixed[12:16], uint32(len(mutation.Key)))
 	binary.LittleEndian.PutUint32(fixed[16:20], uint32(len(mutation.Value)))
 	binary.LittleEndian.PutUint64(fixed[20:28], mutation.ExpectedValueLength)
+	const stackCap = 512
+	total := len(transactionMutationDigestDomain) + len(id) + 28 +
+		len(mutation.ExpectedValueDigest) + len(mutation.Key) + len(mutation.Value)
+	if mutation.Times != nil {
+		total += len(mutation.Times)
+	}
+	if total <= stackCap {
+		var buf [stackCap]byte
+		n := copy(buf[:], transactionMutationDigestDomain)
+		n += copy(buf[n:], id[:])
+		n += copy(buf[n:], fixed[:28])
+		n += copy(buf[n:], mutation.ExpectedValueDigest[:])
+		n += copy(buf[n:], mutation.Key)
+		n += copy(buf[n:], mutation.Value)
+		if mutation.Times != nil {
+			copy(buf[n:], mutation.Times[:])
+		}
+		return sha256.Sum256(buf[:total])
+	}
+	h := sha256.New()
+	_, _ = h.Write(transactionMutationDigestDomain)
+	_, _ = h.Write(id[:])
 	_, _ = h.Write(fixed[:28])
 	_, _ = h.Write(mutation.ExpectedValueDigest[:])
 	_, _ = h.Write(mutation.Key)
@@ -915,7 +934,7 @@ func AppendTransactionNativeMutation(
 		return dst, ErrCodecAlias
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
+	dst = appendZeroBytes(dst, total)
 	frame := dst[start:]
 	copy(frame[0:8], transactionMutationMagic[:])
 	binary.LittleEndian.PutUint16(frame[8:10], transactionCodecSentinel)
@@ -1027,7 +1046,7 @@ func AppendTransactionIntent(
 		return dst, ErrCodecAlias
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
+	dst = appendZeroBytes(dst, total)
 	frame := dst[start:]
 	copy(frame[0:8], transactionIntentMagic[:])
 	binary.LittleEndian.PutUint16(frame[8:10], transactionCodecSentinel)

@@ -198,9 +198,11 @@ func (r *retiredTransactionControls) selectEligible(
 		maxCount = maxRetiredTransactionReclaimPerApply
 	}
 	var (
-		selected []retiredTransactionEntry
-		popped   []retiredTransactionEntry
+		selectedBuf [maxRetiredTransactionReclaimPerApply]retiredTransactionEntry
+		poppedBuf   [maxRetiredTransactionReclaimPerApply + 10]retiredTransactionEntry
 	)
+	selected := selectedBuf[:0]
+	popped := poppedBuf[:0]
 	// Cap inspections to keep planning strictly bounded even when a few oldest
 	// entries are excluded by the current command or batch.
 	maxInspect := maxCount + len(batchExcluded) + 2
@@ -309,9 +311,7 @@ func (m *Machine) attachRetiredTransactionReclaim(
 			view.LastAppliedIndex != entry.lastApplied {
 			continue
 		}
-		keyCopy := make([]byte, transactionControlStorageKeyBytes)
-		copy(keyCopy, entry.key[:])
-		plan.rows = append(plan.rows, newTransactionDelete(keyCopy))
+		plan.rows = append(plan.rows, newTransactionDelete(bytes.Clone(entry.key[:])))
 		plan.delta.controls--
 		plan.delta.residentByte -= int64(entry.residentBytes)
 		// The floor moves past the reclaimed begin wall, so a delayed

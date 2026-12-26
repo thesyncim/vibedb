@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -175,20 +176,12 @@ func AppendMutationBatch(dst []byte, statements []MutationStatement) ([]byte, er
 			// the expected locator and does not need another wire bit.
 			return dst, ErrMutationBatch
 		}
-		if statement.Kind != MutationGlobalIndexPut && statement.Unique {
-			return dst, ErrMutationBatch
-		}
-		if statement.Kind == MutationGlobalIndexDelete && len(statement.Value) == 0 {
-			return dst, ErrMutationBatch
-		}
-		if statement.Kind != MutationGlobalIndexPut && statement.Kind != MutationGlobalIndexDelete {
-			return dst, ErrMutationBatch
-		}
 	}
 	if total > distributedtxn.MaxMutationBytes {
 		return dst, distributedtxn.ErrTooLarge
 	}
 	start := len(dst)
+	dst = slices.Grow(dst, total)
 	dst = append(dst, mutationBatchMagic[:]...)
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(statements)))
 	for i := range statements {

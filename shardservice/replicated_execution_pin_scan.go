@@ -54,7 +54,7 @@ func AppendReplicatedExecutionPinScanValue(
 	}
 	start := len(dst)
 	total := ReplicatedExecutionPinScanValueHeaderBytes + len(value.Records)*executionpin.RecordBytes
-	dst = append(dst, make([]byte, total)...)
+	dst = appendZeroReplicatedBytes(dst, total)
 	frame := dst[start:]
 	copy(frame[:4], replicatedExecutionPinScanValueMagic[:])
 	binary.BigEndian.PutUint32(frame[4:8], uint32(len(value.Records)))

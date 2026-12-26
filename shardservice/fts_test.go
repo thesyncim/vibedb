@@ -995,8 +995,8 @@ func BenchmarkFTSStatsWarm(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		resp := roundTripTB(b, conn, req)
-		if resp.Kind != ResponseRows {
-			b.Fatalf("unexpected error: %s", resp.ErrorMessage)
+		if resp.Kind != ResponseRecords {
+			b.Fatalf("unexpected kind %v: %s", resp.Kind, resp.ErrorMessage)
 		}
 	}
 	b.StopTimer()
@@ -1015,8 +1015,8 @@ func BenchmarkFTSStatsCold(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		srv.invalidateFTSCache()
 		resp := roundTripTB(b, conn, req)
-		if resp.Kind != ResponseRows {
-			b.Fatalf("unexpected error: %s", resp.ErrorMessage)
+		if resp.Kind != ResponseRecords {
+			b.Fatalf("unexpected kind %v: %s", resp.Kind, resp.ErrorMessage)
 		}
 	}
 }
@@ -1114,16 +1114,16 @@ func BenchmarkFTSStatsHandlerWarmDirect(b *testing.B) {
 	req := ftsStatsReq("docs", "/body", "quantum lattice", 0)
 	req.Deadline = 5 * time.Second
 	// Warm the cache once.
-	if resp := sc.executeFTSStats(req); resp.Kind != ResponseRows {
-		b.Fatalf("warm executeFTSStats failed: %s", resp.ErrorMessage)
+	if resp := sc.executeFTSStats(req); resp.Kind != ResponseRecords {
+		b.Fatalf("warm executeFTSStats failed (kind=%v): %s", resp.Kind, resp.ErrorMessage)
 	}
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		resp := sc.executeFTSStats(req)
-		if resp.Kind != ResponseRows {
-			b.Fatalf("executeFTSStats failed: %s", resp.ErrorMessage)
+		if resp.Kind != ResponseRecords {
+			b.Fatalf("executeFTSStats failed (kind=%v): %s", resp.Kind, resp.ErrorMessage)
 		}
 	}
 }

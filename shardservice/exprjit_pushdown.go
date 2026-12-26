@@ -339,6 +339,10 @@ func MergePartialAggInto(dst *MergedScalarAgg, frame []byte) error {
 	if err != nil {
 		return err
 	}
+	return mergeScalarBody(dst, sink, flags, hasMin, body)
+}
+
+func mergeScalarBody(dst *MergedScalarAgg, sink exprjit.SinkKind, flags uint8, hasMin bool, body []byte) error {
 	if flags != 0 {
 		return ErrPartialAggCorrupt
 	}
@@ -397,11 +401,12 @@ func MergePartialAggs(frames [][]byte) (MergedPartialAgg, error) {
 	var out MergedPartialAgg
 	out.MinI64 = math.MaxInt64
 	out.MaxI64 = math.MinInt64
+	var scalar MergedScalarAgg
 	var sc codec.UnifiedTableScratch
 	var dec codec.UnifiedDecoded
 
 	for fi, frame := range frames {
-		flags, sink, _, rows, body, err := validatePJAHeader(frame)
+		flags, sink, hasMin, rows, body, err := validatePJAHeader(frame)
 		if err != nil {
 			return MergedPartialAgg{}, err
 		}
@@ -412,11 +417,10 @@ func MergePartialAggs(frames [][]byte) (MergedPartialAgg, error) {
 		}
 		switch sink {
 		case exprjit.SinkCount, exprjit.SinkSumI64, exprjit.SinkMinMaxSumCount:
-			s := MergedScalarAgg{Sink: out.Sink, Count: out.Count, SumI64: out.SumI64, MinI64: out.MinI64, MaxI64: out.MaxI64, HasMin: out.HasMin, init: fi > 0}
-			if err := MergePartialAggInto(&s, frame); err != nil {
+			if err := mergeScalarBody(&scalar, sink, flags, hasMin, body); err != nil {
 				return MergedPartialAgg{}, err
 			}
-			out.Count, out.SumI64, out.MinI64, out.MaxI64, out.HasMin = s.Count, s.SumI64, s.MinI64, s.MaxI64, s.HasMin
+			out.Count, out.SumI64, out.MinI64, out.MaxI64, out.HasMin = scalar.Count, scalar.SumI64, scalar.MinI64, scalar.MaxI64, scalar.HasMin
 		case exprjit.SinkHashGroupSum:
 			if out.Groups == nil {
 				out.Groups = make(map[int64]GroupAgg, 64)
@@ -433,6 +437,9 @@ func MergePartialAggs(frames [][]byte) (MergedPartialAgg, error) {
 					return MergedPartialAgg{}, ErrPartialAggCorrupt
 				}
 				for i := range keys {
+					if cnts[i] < 0 {
+						return MergedPartialAgg{}, ErrPartialAggCorrupt
+					}
 					prev := out.Groups[keys[i]]
 					prev.Sum += sums[i]
 					prev.Count += uint64(cnts[i])
@@ -470,6 +477,7 @@ func MergePartialAggs(frames [][]byte) (MergedPartialAgg, error) {
 			if 8+uint64(words)*8 != uint64(len(body)) {
 				return MergedPartialAgg{}, ErrPartialAggCorrupt
 			}
+			out.Bitmask = slices.Grow(out.Bitmask, words)
 			pos := 8
 			for range words {
 				out.Bitmask = append(out.Bitmask, binary.LittleEndian.Uint64(body[pos:pos+8]))

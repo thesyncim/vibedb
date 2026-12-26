@@ -303,3 +303,25 @@ func TestSessionFenceCurrentPlanHasNoExtraRowsOrAllocations(t *testing.T) {
 		t.Fatalf("allocations=%v", got)
 	}
 }
+
+func TestSessionFenceAccountInlineAndOverflow(t *testing.T) {
+	var a sessionFenceAccount
+	for i := uint64(1); i <= 12; i++ {
+		k := sessionFenceKey(i, i)
+		a.addRemoval(k)
+		a.addRemoval(k)
+	}
+	if a.nInline != len(a.inline) || len(a.overflow) != 4 {
+		t.Fatalf("nInline=%d overflow=%d, want 8 and 4", a.nInline, len(a.overflow))
+	}
+	for i := range a.nInline {
+		if a.inline[i].count != 2 {
+			t.Fatalf("inline[%d].count=%d, want 2", i, a.inline[i].count)
+		}
+	}
+	for i := range a.overflow {
+		if a.overflow[i].count != 2 {
+			t.Fatalf("overflow[%d].count=%d, want 2", i, a.overflow[i].count)
+		}
+	}
+}
