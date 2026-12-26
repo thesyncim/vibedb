@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 )
 
@@ -36,9 +35,7 @@ func (resolver RF3TailSinkResolver) ResolveSplitTailSinks(
 		if err != nil {
 			return nil, err
 		}
-		trust := rafttransport.TrustDomain{
-			ClusterID: target.WAL.ClusterID, ClusterIncarnation: target.WAL.ClusterIncarnation,
-		}
+		trust := trustDomainFromChildTarget(target)
 		remotes := make([]*RemoteTailSink, len(target.Replicas))
 		for index, replica := range target.Replicas {
 			remotes[index], err = NewRemoteTailSink(

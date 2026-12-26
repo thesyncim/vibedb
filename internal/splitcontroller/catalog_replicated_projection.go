@@ -5,8 +5,6 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/internal/raftmember"
-	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 )
 
@@ -68,8 +66,7 @@ func (p *Plan) projectReplicatedSplitDescriptors(current *gateway.Snapshot, cuto
 		if len(target.Replicas) != gateway.ServingReplicaCount || p.validateReplicatedChildSchema(target) != nil {
 			return nil, ErrTopologyConflict
 		}
-		group := raftmember.GroupKey{ClusterID: target.WAL.ClusterID, ClusterIncarnation: target.WAL.ClusterIncarnation,
-			TopologyRecoveryEpoch: target.TopologyRecoveryEpoch, ShardIncarnation: target.WAL.ShardIncarnation, GroupID: target.WAL.GroupID}
+		group := groupFromChildTarget(target)
 		creation, err := p.ReplicatedChildCreation(child)
 		if err != nil {
 			return nil, err
@@ -110,9 +107,5 @@ func (p *Plan) ReplicatedChildCreation(child uint8) (gateway.ReplicatedSplitCrea
 		return gateway.ReplicatedSplitCreation{}, ErrTopologyConflict
 	}
 	return gateway.ReplicatedSplitCreation{Range: p.children[child].Range, Member: target.Replicas[0].Member,
-		Fence: raftservice.CommandFence{ReplicaSetVersion: target.ReplicaSetVersion,
-			ActivePolicyGeneration: target.Authority.ActivePolicyGeneration, ProtectionEpoch: target.Authority.ProtectionEpoch,
-			OwnershipEpoch: target.Authority.OwnershipEpoch, SchemaGeneration: target.Authority.SchemaGeneration,
-			RelationManifestDigest: target.RelationManifestDigest, RoutingVersion: target.Authority.RoutingVersion,
-			RouteGeneration: target.Authority.RouteGeneration}}, nil
+		Fence: commandFenceFromChildTarget(target)}, nil
 }

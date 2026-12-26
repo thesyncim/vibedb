@@ -188,6 +188,15 @@ func (p *Partitioner) PartitionSnapshot(
 	return p.partitionRows(snapshot.State(), user.RangeDocuments, sinks, workspace)
 }
 
+func newPartitionStats(planDigest [sha256.Size]byte, state replicatedstate.State) PartitionStats {
+	return PartitionStats{
+		PlanDigest: planDigest, SourceDigest: state.DataChainDigest,
+		SourceBase: state.SnapshotBaseDigest, SourceEntry: state.LastEntryDigest,
+		SourceApplied: state.Applied, SourceTerm: state.LastTerm,
+		RouteGeneration: state.Binding.RouteGeneration,
+	}
+}
+
 func (p *Partitioner) partitionRows(
 	state replicatedstate.State,
 	rangeRows func(func(key, value []byte) error) error,
@@ -195,38 +204,11 @@ func (p *Partitioner) partitionRows(
 	workspace *PartitionWorkspace,
 ) (PartitionStats, error) {
 	if p == nil || p.RelationCount() != 1 || rangeRows == nil || workspace == nil ||
-		len(sinks) != int(p.childCount) || !p.matchesSource(state) {
-		if p != nil && rangeRows != nil && workspace != nil &&
-			len(sinks) == int(p.childCount) {
-			return PartitionStats{}, ErrSourceFence
-		}
+		len(sinks) != int(p.childCount) {
 		return PartitionStats{}, ErrInvalidPartition
 	}
-	for child, sink := range sinks {
-		if sink == nil && child != int(p.retained) {
-			return PartitionStats{}, ErrInvalidPartition
-		}
-	}
-	workspace.scan.partitioner = p
-	workspace.scan.relation = 1
-	workspace.scan.sinks = sinks
-	workspace.scan.document = &workspace.document
-	workspace.scan.stats = PartitionStats{
-		PlanDigest: p.digest, SourceDigest: state.DataChainDigest,
-		SourceBase: state.SnapshotBaseDigest, SourceEntry: state.LastEntryDigest,
-		SourceApplied: state.Applied,
-		SourceTerm:    state.LastTerm, RouteGeneration: state.Binding.RouteGeneration,
-	}
-	if workspace.visit == nil || workspace.bound != &workspace.scan {
-		workspace.visit = workspace.scan.visitRow
-		workspace.bound = &workspace.scan
-	}
-	err := rangeRows(workspace.visit)
-	stats := workspace.scan.stats
-	workspace.scan.partitioner = nil
-	workspace.scan.sinks = nil
-	workspace.scan.document = nil
-	if err != nil {
+	stats := newPartitionStats(p.digest, state)
+	if err := p.partitionRelationRows(1, &state, rangeRows, sinks, workspace, &stats); err != nil {
 		return PartitionStats{}, err
 	}
 	return stats, nil
@@ -234,14 +216,14 @@ func (p *Partitioner) partitionRows(
 
 func (p *Partitioner) partitionRelationRows(
 	relation replication.RelationID,
-	state replicatedstate.State,
+	state *replicatedstate.State,
 	rangeRows func(func(key, value []byte) error) error,
 	sinks []RowSink,
 	workspace *PartitionWorkspace,
 	stats *PartitionStats,
 ) error {
 	if p == nil || relation == 0 || int(relation) > p.RelationCount() || rangeRows == nil ||
-		workspace == nil || stats == nil || len(sinks) != int(p.childCount) || !p.matchesSource(state) {
+		workspace == nil || stats == nil || state == nil || len(sinks) != int(p.childCount) || !p.matchesSource(*state) {
 		return ErrSourceFence
 	}
 	for child, sink := range sinks {

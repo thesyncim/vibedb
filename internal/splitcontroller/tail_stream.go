@@ -343,10 +343,8 @@ func ResolveLocalTailStreamTarget(
 	target := plan.targets[child]
 	return TailStreamResolvedTarget{
 		Operation: plan.operation, Partitioner: plan.partitioner,
-		Manifest: artifacts.Children[child],
-		TrustDomain: rafttransport.TrustDomain{
-			ClusterID: target.WAL.ClusterID, ClusterIncarnation: target.WAL.ClusterIncarnation,
-		},
+		Manifest:    artifacts.Children[child],
+		TrustDomain: trustDomainFromChildTarget(target),
 		Target: LocalTailStreamTarget{
 			Plan: plan, Artifacts: artifacts, Child: child, Actions: actions,
 		},

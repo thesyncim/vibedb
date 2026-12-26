@@ -173,11 +173,9 @@ func (registry *DynamicSplitData) ResolveSplitTail(
 	}
 	return TailStreamResolvedTarget{
 		Operation: plan.OperationID(), Partitioner: plan.partitioner,
-		Manifest: artifacts.Children[child],
-		TrustDomain: rafttransport.TrustDomain{
-			ClusterID: target.WAL.ClusterID, ClusterIncarnation: target.WAL.ClusterIncarnation,
-		},
-		Target: actions,
+		Manifest:    artifacts.Children[child],
+		TrustDomain: trustDomainFromChildTarget(target),
+		Target:      actions,
 	}, nil
 }
 
@@ -192,9 +190,7 @@ func (registry *DynamicSplitData) AuthorizeArtifact(
 		return false
 	}
 	target, ok := entry.plan.Target(identity.Child)
-	if !ok || peer.TrustDomain != (rafttransport.TrustDomain{
-		ClusterID: target.WAL.ClusterID, ClusterIncarnation: target.WAL.ClusterIncarnation,
-	}) {
+	if !ok || peer.TrustDomain != trustDomainFromChildTarget(target) {
 		return false
 	}
 	for _, replica := range target.Replicas {
@@ -216,9 +212,7 @@ func (registry *DynamicSplitData) AuthorizeTail(
 		return false
 	}
 	target, ok := entry.plan.Target(binding.Child)
-	if !ok || peer.TrustDomain != (rafttransport.TrustDomain{
-		ClusterID: target.WAL.ClusterID, ClusterIncarnation: target.WAL.ClusterIncarnation,
-	}) {
+	if !ok || peer.TrustDomain != trustDomainFromChildTarget(target) {
 		return false
 	}
 	for _, node := range entry.sourceNodes {

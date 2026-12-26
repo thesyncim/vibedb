@@ -79,10 +79,8 @@ type PlanAdmissionClient struct {
 }
 
 func NewPlanAdmissionClient(options PlanAdmissionClientOptions) (*PlanAdmissionClient, error) {
-	if options.Opener == nil || options.ReadDeadline == nil || options.WriteDeadline == nil ||
-		options.MaxConcurrent <= 0 || options.MaxConcurrent > AbsoluteMaxPlanAdmissionConcurrency ||
-		options.MaxInflightBytes < uint64(MaxPlanAdmissionRequestBytes) ||
-		options.MaxInflightBytes > uint64(MaxPlanAdmissionRequestBytes)*uint64(options.MaxConcurrent) {
+	if options.Opener == nil ||
+		!validBoundedTransportOptions(options.ReadDeadline, options.WriteDeadline, options.MaxConcurrent, AbsoluteMaxPlanAdmissionConcurrency, uint64(MaxPlanAdmissionRequestBytes), options.MaxInflightBytes) {
 		return nil, ErrPlanAdmission
 	}
 	return &PlanAdmissionClient{
@@ -141,12 +139,20 @@ type planAdmissionByteBudget struct {
 	used, max uint64
 }
 
+func validBoundedTransportOptions(
+	readDeadline, writeDeadline rafttransport.DeadlineFunc,
+	maxConcurrent, maxAllowed int,
+	unitBytes, maxInflightBytes uint64,
+) bool {
+	return readDeadline != nil && writeDeadline != nil &&
+		maxConcurrent > 0 && maxConcurrent <= maxAllowed &&
+		maxInflightBytes >= unitBytes &&
+		maxInflightBytes <= unitBytes*uint64(maxConcurrent)
+}
+
 func NewPlanAdmissionService(options PlanAdmissionServiceOptions) (*PlanAdmissionService, error) {
-	if options.Installer == nil || options.Authorize == nil || options.ReadDeadline == nil ||
-		options.WriteDeadline == nil || options.MaxConcurrent <= 0 ||
-		options.MaxConcurrent > AbsoluteMaxPlanAdmissionConcurrency ||
-		options.MaxInflightBytes < uint64(MaxPlanAdmissionRequestBytes) ||
-		options.MaxInflightBytes > uint64(MaxPlanAdmissionRequestBytes)*uint64(options.MaxConcurrent) {
+	if options.Installer == nil || options.Authorize == nil ||
+		!validBoundedTransportOptions(options.ReadDeadline, options.WriteDeadline, options.MaxConcurrent, AbsoluteMaxPlanAdmissionConcurrency, uint64(MaxPlanAdmissionRequestBytes), options.MaxInflightBytes) {
 		return nil, ErrPlanAdmission
 	}
 	return &PlanAdmissionService{

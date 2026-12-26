@@ -171,25 +171,10 @@ func (p *Partitioner) ValidateRetainedPruneAuthorityWithWorkspace(
 		published.Version() != p.target {
 		return ErrRetainedPrune
 	}
-	for ordinal := 0; ordinal < published.ShardCount(); ordinal++ {
-		first, ok := published.ShardMetadataAt(ordinal)
-		if !ok || first.Range.Start != p.source.Range.Start {
-			continue
-		}
-		if ordinal+int(p.childCount) > published.ShardCount() {
-			return ErrRetainedPrune
-		}
-		for child := 0; child < int(p.childCount); child++ {
-			shard, childOK := published.ShardMetadataAt(ordinal + child)
-			if !childOK || !splitChildMatches(
-				published, ordinal+child, shard, p.children[child],
-			) {
-				return ErrRetainedPrune
-			}
-		}
-		return nil
+	if !p.hasPublishedChildren(published) {
+		return ErrRetainedPrune
 	}
-	return ErrRetainedPrune
+	return nil
 }
 
 // ValidateManifestTransition proves that next changes exactly one source shard
@@ -261,28 +246,30 @@ func (p *Partitioner) ValidatePublishedManifestTransition(
 		current.Version() != p.source.RoutingVersion || published.Version() != p.target {
 		return ErrManifestTransition
 	}
-	if _, ok := p.sourceOrdinal(current); !ok {
+	if _, ok := p.sourceOrdinal(current); !ok || !p.hasPublishedChildren(published) {
 		return ErrManifestTransition
 	}
+	return nil
+}
+
+func (p *Partitioner) hasPublishedChildren(published *distribution.Manifest) bool {
 	for ordinal := 0; ordinal < published.ShardCount(); ordinal++ {
 		first, ok := published.ShardMetadataAt(ordinal)
 		if !ok || first.Range.Start != p.source.Range.Start {
 			continue
 		}
 		if ordinal+int(p.childCount) > published.ShardCount() {
-			return ErrManifestTransition
+			return false
 		}
 		for child := 0; child < int(p.childCount); child++ {
-			shard, ok := published.ShardMetadataAt(ordinal + child)
-			if !ok || !splitChildMatches(
-				published, ordinal+child, shard, p.children[child],
-			) {
-				return ErrManifestTransition
+			shard, childOK := published.ShardMetadataAt(ordinal + child)
+			if !childOK || !splitChildMatches(published, ordinal+child, shard, p.children[child]) {
+				return false
 			}
 		}
-		return nil
+		return true
 	}
-	return ErrManifestTransition
+	return false
 }
 
 func (p *Partitioner) sourceOrdinal(manifest *distribution.Manifest) (int, bool) {
@@ -301,28 +288,25 @@ func (p *Partitioner) sourceOrdinal(manifest *distribution.Manifest) (int, bool)
 }
 
 func sourceShardMatches(
-	manifest *distribution.Manifest,
-	ordinal int,
-	shard distribution.ShardMetadata,
-	source autosplit.SourceIdentity,
-	leaders []distribution.EndpointID,
+	manifest *distribution.Manifest, ordinal int, shard distribution.ShardMetadata,
+	source autosplit.SourceIdentity, leaders []distribution.EndpointID,
 ) bool {
-	return shard.ID == source.Shard &&
-		shard.AllocationGeneration == source.AllocationGeneration &&
-		shard.Range == source.Range && shard.Epoch == source.OwnershipEpoch &&
-		manifest.ShardLeadersEqual(ordinal, leaders)
+	return shardMatches(manifest, ordinal, shard, source.Shard, source.AllocationGeneration, source.Range, source.OwnershipEpoch, leaders)
 }
 
 func splitChildMatches(
-	manifest *distribution.Manifest,
-	ordinal int,
-	shard distribution.ShardMetadata,
-	child autosplit.SplitChild,
+	manifest *distribution.Manifest, ordinal int, shard distribution.ShardMetadata, child autosplit.SplitChild,
 ) bool {
-	return shard.ID == child.Shard &&
-		shard.AllocationGeneration == child.AllocationGeneration &&
-		shard.Range == child.Range && shard.Epoch == child.OwnershipEpoch &&
-		manifest.ShardLeadersEqual(ordinal, child.Leaders)
+	return shardMatches(manifest, ordinal, shard, child.Shard, child.AllocationGeneration, child.Range, child.OwnershipEpoch, child.Leaders)
+}
+
+func shardMatches(
+	manifest *distribution.Manifest, ordinal int, shard distribution.ShardMetadata,
+	id distribution.ShardID, alloc distribution.ShardAllocationGeneration,
+	r distribution.KeyRange, epoch distribution.OwnershipEpoch, leaders []distribution.EndpointID,
+) bool {
+	return shard.ID == id && shard.AllocationGeneration == alloc &&
+		shard.Range == r && shard.Epoch == epoch && manifest.ShardLeadersEqual(ordinal, leaders)
 }
 
 func equalManifestShard(left, right distribution.ShardMetadata) bool {

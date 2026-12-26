@@ -7,8 +7,6 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/internal/raftmember"
-	"github.com/thesyncim/vibedb/internal/raftservice"
 )
 
 // PreparedPlanObservationPeerDirectory resolves both published groups and the
@@ -76,21 +74,8 @@ func preparedObservationTargetMatches(
 	target ChildTarget,
 ) bool {
 	binding := target.SQL.Binding
-	group := raftmember.GroupKey{
-		ClusterID: target.WAL.ClusterID, ClusterIncarnation: target.WAL.ClusterIncarnation,
-		TopologyRecoveryEpoch: target.TopologyRecoveryEpoch,
-		ShardIncarnation:      target.WAL.ShardIncarnation, GroupID: target.WAL.GroupID,
-	}
-	command := raftservice.CommandFence{
-		ReplicaSetVersion:      target.ReplicaSetVersion,
-		ActivePolicyGeneration: target.Authority.ActivePolicyGeneration,
-		ProtectionEpoch:        target.Authority.ProtectionEpoch,
-		OwnershipEpoch:         target.Authority.OwnershipEpoch,
-		SchemaGeneration:       target.Authority.SchemaGeneration,
-		RelationManifestDigest: target.RelationManifestDigest,
-		RoutingVersion:         target.Authority.RoutingVersion,
-		RouteGeneration:        target.Authority.RouteGeneration,
-	}
+	group := groupFromChildTarget(target)
+	command := commandFenceFromChildTarget(target)
 	return request.Group == group && request.Command == command &&
 		request.Distribution == distribution.DistributionName(binding.Distribution) &&
 		request.Shard == distribution.ShardID(binding.Shard) &&

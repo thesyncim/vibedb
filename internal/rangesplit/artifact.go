@@ -258,49 +258,11 @@ func (p *Partitioner) writeChildBundleArtifacts(
 	if !p.matchesSource(state) {
 		return ChildArtifactSet{}, ErrSourceFence
 	}
-	target, err := normalizeChildArtifactTarget(options.TargetChunkBytes)
-	if err != nil {
+	cut := sourceCut(state)
+	if err := p.prepareChildArtifactWriters(&cut, &options, workspace); err != nil {
 		return ChildArtifactSet{}, err
 	}
-	cut := sourceCut(state)
-	for child := 0; child < int(p.childCount); child++ {
-		writer := &workspace.writers[child]
-		if child == int(p.retained) {
-			if options.Writers[child] != nil {
-				return ChildArtifactSet{}, ErrInvalidPartition
-			}
-			workspace.sinks[child] = nil
-			*writer = childArtifactWriter{}
-			continue
-		}
-		if options.Writers[child] == nil {
-			return ChildArtifactSet{}, ErrInvalidPartition
-		}
-		if err := writer.prepare(
-			p, uint8(child), cut, target, options.Writers[child],
-			options.PayloadBuffers[child],
-		); err != nil {
-			return ChildArtifactSet{}, err
-		}
-		if workspace.bound[child] != writer {
-			workspace.sinks[child] = writer.accept
-			workspace.bound[child] = writer
-		}
-	}
-	for child := 0; child < int(p.childCount); child++ {
-		if child == int(p.retained) {
-			continue
-		}
-		if err := workspace.writers[child].writeHeader(); err != nil {
-			return ChildArtifactSet{}, err
-		}
-	}
-	stats := PartitionStats{
-		PlanDigest: p.digest, SourceDigest: state.DataChainDigest,
-		SourceBase: state.SnapshotBaseDigest, SourceEntry: state.LastEntryDigest,
-		SourceApplied: state.Applied, SourceTerm: state.LastTerm,
-		RouteGeneration: state.Binding.RouteGeneration,
-	}
+	stats := newPartitionStats(p.digest, state)
 	for rel := replication.RelationID(1); int(rel) <= p.RelationCount(); rel++ {
 		collection, ok := snapshot.Relation(rel)
 		if !ok || collection == nil {
@@ -315,27 +277,12 @@ func (p *Partitioner) writeChildBundleArtifacts(
 			}
 		}
 		if err := p.partitionRelationRows(
-			rel, state, collection.RangeDocuments, workspace.sinks[:p.childCount], &workspace.partition, &stats,
+			rel, &state, collection.RangeDocuments, workspace.sinks[:p.childCount], &workspace.partition, &stats,
 		); err != nil {
 			return ChildArtifactSet{}, err
 		}
 	}
-	set := ChildArtifactSet{Partition: stats}
-	for child := 0; child < int(p.childCount); child++ {
-		if child == int(p.retained) {
-			continue
-		}
-		writer := &workspace.writers[child]
-		if writer.rows != stats.Rows[child] || writer.rowBytes != stats.Bytes[child] {
-			return ChildArtifactSet{}, ErrChildArtifact
-		}
-		manifest, err := writer.finish(p, cut)
-		if err != nil {
-			return ChildArtifactSet{}, err
-		}
-		set.Children[child] = manifest
-	}
-	return set, nil
+	return p.finishChildArtifactWriters(&cut, &stats, workspace)
 }
 
 func (p *Partitioner) writeChildArtifacts(
@@ -347,29 +294,46 @@ func (p *Partitioner) writeChildArtifacts(
 	if p == nil || p.RelationCount() != 1 || rangeRows == nil || workspace == nil || !p.matchesSource(state) {
 		return ChildArtifactSet{}, ErrSourceFence
 	}
-	target, err := normalizeChildArtifactTarget(options.TargetChunkBytes)
+	cut := sourceCut(state)
+	if err := p.prepareChildArtifactWriters(&cut, &options, workspace); err != nil {
+		return ChildArtifactSet{}, err
+	}
+	stats, err := p.partitionRows(
+		state, rangeRows, workspace.sinks[:p.childCount], &workspace.partition,
+	)
 	if err != nil {
 		return ChildArtifactSet{}, err
 	}
-	cut := sourceCut(state)
+	return p.finishChildArtifactWriters(&cut, &stats, workspace)
+}
+
+func (p *Partitioner) prepareChildArtifactWriters(
+	cut *ChildArtifactSourceCut,
+	options *ChildArtifactOptions,
+	workspace *ChildArtifactWorkspace,
+) error {
+	target, err := normalizeChildArtifactTarget(options.TargetChunkBytes)
+	if err != nil {
+		return err
+	}
 	for child := 0; child < int(p.childCount); child++ {
 		writer := &workspace.writers[child]
 		if child == int(p.retained) {
 			if options.Writers[child] != nil {
-				return ChildArtifactSet{}, ErrInvalidPartition
+				return ErrInvalidPartition
 			}
 			workspace.sinks[child] = nil
 			*writer = childArtifactWriter{}
 			continue
 		}
 		if options.Writers[child] == nil {
-			return ChildArtifactSet{}, ErrInvalidPartition
+			return ErrInvalidPartition
 		}
 		if err := writer.prepare(
-			p, uint8(child), cut, target, options.Writers[child],
+			p, uint8(child), *cut, target, options.Writers[child],
 			options.PayloadBuffers[child],
 		); err != nil {
-			return ChildArtifactSet{}, err
+			return err
 		}
 		if workspace.bound[child] != writer {
 			workspace.sinks[child] = writer.accept
@@ -381,16 +345,18 @@ func (p *Partitioner) writeChildArtifacts(
 			continue
 		}
 		if err := workspace.writers[child].writeHeader(); err != nil {
-			return ChildArtifactSet{}, err
+			return err
 		}
 	}
-	stats, err := p.partitionRows(
-		state, rangeRows, workspace.sinks[:p.childCount], &workspace.partition,
-	)
-	if err != nil {
-		return ChildArtifactSet{}, err
-	}
-	set := ChildArtifactSet{Partition: stats}
+	return nil
+}
+
+func (p *Partitioner) finishChildArtifactWriters(
+	cut *ChildArtifactSourceCut,
+	stats *PartitionStats,
+	workspace *ChildArtifactWorkspace,
+) (ChildArtifactSet, error) {
+	set := ChildArtifactSet{Partition: *stats}
 	for child := 0; child < int(p.childCount); child++ {
 		if child == int(p.retained) {
 			continue
@@ -399,7 +365,7 @@ func (p *Partitioner) writeChildArtifacts(
 		if writer.rows != stats.Rows[child] || writer.rowBytes != stats.Bytes[child] {
 			return ChildArtifactSet{}, ErrChildArtifact
 		}
-		manifest, err := writer.finish(p, cut)
+		manifest, err := writer.finish(p, *cut)
 		if err != nil {
 			return ChildArtifactSet{}, err
 		}

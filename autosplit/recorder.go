@@ -301,14 +301,7 @@ func mergeHeavy(dst *[HeavyHitterCount]heavyHitter, candidate heavyHitter, overf
 			return
 		}
 	}
-	victim := 0
-	for i := 1; i < len(dst); i++ {
-		if dst[i].estimate < dst[victim].estimate ||
-			(dst[i].estimate == dst[victim].estimate &&
-				distribution.ComparePoints(dst[i].point, dst[victim].point) > 0) {
-			victim = i
-		}
-	}
+	victim := selectHeavyVictim(dst)
 	base := dst[victim].estimate
 	candidate.estimate = saturatingAdd64(base, candidate.estimate, overflow)
 	candidate.error = saturatingAdd64(base, candidate.error, overflow)

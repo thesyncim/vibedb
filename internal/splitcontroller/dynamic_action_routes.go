@@ -10,7 +10,6 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
-	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/shardcontrol"
 )
 
@@ -164,16 +163,7 @@ func exactPreparedChildRoute(
 		TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch,
 		ShardIncarnation:      binding.ShardIncarnation, GroupID: binding.GroupID,
 	}
-	command := raftservice.CommandFence{
-		ReplicaSetVersion:      target.ReplicaSetVersion,
-		ActivePolicyGeneration: target.Authority.ActivePolicyGeneration,
-		ProtectionEpoch:        target.Authority.ProtectionEpoch,
-		OwnershipEpoch:         target.Authority.OwnershipEpoch,
-		SchemaGeneration:       target.Authority.SchemaGeneration,
-		RelationManifestDigest: target.RelationManifestDigest,
-		RoutingVersion:         target.Authority.RoutingVersion,
-		RouteGeneration:        target.Authority.RouteGeneration,
-	}
+	command := commandFenceFromChildTarget(target)
 	if child >= plan.childCount {
 		return gateway.ReplicatedRoute{}, ErrShardControlRoute
 	}

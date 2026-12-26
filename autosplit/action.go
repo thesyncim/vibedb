@@ -113,24 +113,13 @@ func (p *SplitPlan) Manifest() *distribution.Manifest {
 // separate from cutover: a recommendation never gains publication authority.
 func PlanSplit(current *distribution.Manifest, request SplitRequest) (*SplitPlan, error) {
 	rec := request.Recommendation
-	if current == nil || rec.Source.Distribution != current.Distribution() ||
-		rec.Source.RoutingVersion != current.Version() ||
-		current.Version() == ^distribution.RoutingVersion(0) ||
-		request.NextRoutingVersion != current.Version()+1 || !actionableRecommendation(rec) {
-		return nil, ErrInvalidSplit
-	}
-	sourceOrdinal, source, ok := exactSourceShard(current, rec.Source)
-	if !ok || rec.BoundaryCount == 0 || rec.BoundaryCount >= MaxSplitChildren {
-		return nil, ErrInvalidSplit
-	}
-	if !distribution.VirtualBucketBoundary(source.Range.Start, rec.Source.BucketBits) ||
-		(!source.Range.End.Max &&
-			!distribution.VirtualBucketBoundary(source.Range.End.Point, rec.Source.BucketBits)) {
+	sourceOrdinal, source, ok := validSplitManifestSource(current, rec.Source)
+	if !ok || request.NextRoutingVersion != current.Version()+1 || !actionableRecommendation(rec) ||
+		rec.BoundaryCount == 0 || rec.BoundaryCount >= MaxSplitChildren {
 		return nil, ErrInvalidSplit
 	}
 	childCount := int(rec.BoundaryCount) + 1
-	if int(request.RetainChild) >= childCount || len(request.Destinations) != childCount-1 ||
-		source.Epoch == ^distribution.OwnershipEpoch(0) {
+	if int(request.RetainChild) >= childCount || len(request.Destinations) != childCount-1 {
 		return nil, ErrInvalidSplit
 	}
 
@@ -171,20 +160,11 @@ func PlanSplit(current *distribution.Manifest, request SplitRequest) (*SplitPlan
 		} else {
 			destination := request.Destinations[destinationOrdinal]
 			destinationOrdinal++
-			if destination.Shard == "" || len(destination.Leaders) == 0 ||
+			if destination.Shard == "" || !validLeaders(destination.Leaders) ||
 				destination.OwnershipEpoch == 0 ||
-				destination.AllocationGeneration <= lastAllocation {
+				destination.AllocationGeneration <= lastAllocation ||
+				destinationConflicts(current, request.Destinations[:destinationOrdinal-1], destination) {
 				return nil, ErrInvalidSplit
-			}
-			if destinationConflicts(
-				current, request.Destinations[:destinationOrdinal-1], destination,
-			) {
-				return nil, ErrInvalidSplit
-			}
-			for _, leader := range destination.Leaders {
-				if leader == "" {
-					return nil, ErrInvalidSplit
-				}
 			}
 			lastAllocation = destination.AllocationGeneration
 			child.Shard = destination.Shard
@@ -195,19 +175,9 @@ func PlanSplit(current *distribution.Manifest, request SplitRequest) (*SplitPlan
 		plan.children[i] = child
 	}
 
-	var replacements [MaxSplitChildren]distribution.Shard
-	for child := 0; child < childCount; child++ {
-		descriptor := &plan.children[child]
-		replacements[child] = distribution.Shard{
-			ID: descriptor.Shard, AllocationGeneration: descriptor.AllocationGeneration,
-			Range: descriptor.Range, Leaders: descriptor.Leaders, Epoch: descriptor.OwnershipEpoch,
-		}
-	}
-	manifest, err := current.ReplaceShard(
-		sourceOrdinal, request.NextRoutingVersion, replacements[:childCount],
-	)
+	manifest, err := buildSplitManifest(current, sourceOrdinal, request.NextRoutingVersion, plan)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidSplit, err)
+		return nil, err
 	}
 	plan.manifest = manifest
 	return plan, nil
@@ -225,17 +195,9 @@ func RestoreSplitPlan(
 	retained uint8,
 	children []SplitChild,
 ) (*SplitPlan, error) {
-	if current == nil || source.Distribution != current.Distribution() ||
-		source.RoutingVersion != current.Version() || current.Version() == ^distribution.RoutingVersion(0) ||
-		len(children) < 2 || len(children) > MaxSplitChildren || int(retained) >= len(children) ||
-		!source.valid() {
-		return nil, ErrInvalidSplit
-	}
-	sourceOrdinal, sourceShard, ok := exactSourceShard(current, source)
-	if !ok || sourceShard.Epoch == ^distribution.OwnershipEpoch(0) ||
-		!distribution.VirtualBucketBoundary(sourceShard.Range.Start, source.BucketBits) ||
-		(!sourceShard.Range.End.Max &&
-			!distribution.VirtualBucketBoundary(sourceShard.Range.End.Point, source.BucketBits)) {
+	sourceOrdinal, sourceShard, ok := validSplitManifestSource(current, source)
+	if !ok || len(children) < 2 || len(children) > MaxSplitChildren ||
+		int(retained) >= len(children) || !source.valid() {
 		return nil, ErrInvalidSplit
 	}
 	var activeHighWater distribution.ShardAllocationGeneration
@@ -254,7 +216,7 @@ func RestoreSplitPlan(
 	lastAllocation := activeHighWater
 	for index := range children {
 		child := children[index]
-		if child.Range.Start != start || !child.Range.Valid() || len(child.Leaders) == 0 {
+		if child.Range.Start != start || !child.Range.Valid() || !validLeaders(child.Leaders) {
 			return nil, ErrInvalidSplit
 		}
 		if index+1 < len(children) {
@@ -266,11 +228,6 @@ func RestoreSplitPlan(
 		} else if child.Range.End != source.Range.End {
 			return nil, ErrInvalidSplit
 		}
-		for _, leader := range child.Leaders {
-			if leader == "" {
-				return nil, ErrInvalidSplit
-			}
-		}
 		if index == int(retained) {
 			if !child.Retained || child.Shard != sourceShard.ID ||
 				child.AllocationGeneration != sourceShard.AllocationGeneration ||
@@ -280,15 +237,9 @@ func RestoreSplitPlan(
 			}
 		} else {
 			if child.Retained || child.Shard == "" || child.OwnershipEpoch == 0 ||
-				child.AllocationGeneration <= lastAllocation {
+				child.AllocationGeneration <= lastAllocation ||
+				manifestShardConflicts(current, child.Shard, child.AllocationGeneration) {
 				return nil, ErrInvalidSplit
-			}
-			for ordinal := 0; ordinal < current.ShardCount(); ordinal++ {
-				metadata, _ := current.ShardMetadataAt(ordinal)
-				if child.Shard == metadata.ID ||
-					child.AllocationGeneration == metadata.AllocationGeneration {
-					return nil, ErrInvalidSplit
-				}
 			}
 			for prior := 0; prior < index; prior++ {
 				if children[prior].Shard == child.Shard ||
@@ -302,39 +253,72 @@ func RestoreSplitPlan(
 		plan.children[index] = child
 	}
 
-	var replacements [MaxSplitChildren]distribution.Shard
-	for index := range children {
-		child := &plan.children[index]
-		replacements[index] = distribution.Shard{
-			ID: child.Shard, AllocationGeneration: child.AllocationGeneration,
-			Range: child.Range, Leaders: child.Leaders, Epoch: child.OwnershipEpoch,
-		}
-	}
-	manifest, err := current.ReplaceShard(
-		sourceOrdinal, current.Version()+1, replacements[:len(children)],
-	)
+	manifest, err := buildSplitManifest(current, sourceOrdinal, current.Version()+1, plan)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidSplit, err)
+		return nil, err
 	}
 	plan.manifest = manifest
 	return plan, nil
 }
 
-func destinationConflicts(
-	current *distribution.Manifest,
-	prior []Destination,
-	destination Destination,
-) bool {
+func validSplitManifestSource(current *distribution.Manifest, source SourceIdentity) (int, distribution.Shard, bool) {
+	if current == nil || source.Distribution != current.Distribution() || source.RoutingVersion != current.Version() ||
+		current.Version() == ^distribution.RoutingVersion(0) {
+		return 0, distribution.Shard{}, false
+	}
+	ordinal, shard, ok := exactSourceShard(current, source)
+	if !ok || shard.Epoch == ^distribution.OwnershipEpoch(0) ||
+		!distribution.VirtualBucketBoundary(shard.Range.Start, source.BucketBits) ||
+		(!shard.Range.End.Max && !distribution.VirtualBucketBoundary(shard.Range.End.Point, source.BucketBits)) {
+		return 0, distribution.Shard{}, false
+	}
+	return ordinal, shard, true
+}
+
+func validLeaders(leaders []distribution.EndpointID) bool {
+	if len(leaders) == 0 {
+		return false
+	}
+	for _, leader := range leaders {
+		if leader == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func buildSplitManifest(current *distribution.Manifest, sourceOrdinal int, nextVersion distribution.RoutingVersion, plan *SplitPlan) (*distribution.Manifest, error) {
+	var replacements [MaxSplitChildren]distribution.Shard
+	childCount := int(plan.ChildCount)
+	for child := 0; child < childCount; child++ {
+		d := &plan.children[child]
+		replacements[child] = distribution.Shard{
+			ID: d.Shard, AllocationGeneration: d.AllocationGeneration,
+			Range: d.Range, Leaders: d.Leaders, Epoch: d.OwnershipEpoch,
+		}
+	}
+	manifest, err := current.ReplaceShard(sourceOrdinal, nextVersion, replacements[:childCount])
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidSplit, err)
+	}
+	return manifest, nil
+}
+
+func manifestShardConflicts(current *distribution.Manifest, shard distribution.ShardID, allocation distribution.ShardAllocationGeneration) bool {
 	for index := 0; index < current.ShardCount(); index++ {
-		metadata, _ := current.ShardMetadataAt(index)
-		if destination.Shard == metadata.ID ||
-			destination.AllocationGeneration == metadata.AllocationGeneration {
+		if m, _ := current.ShardMetadataAt(index); shard == m.ID || allocation == m.AllocationGeneration {
 			return true
 		}
 	}
+	return false
+}
+
+func destinationConflicts(current *distribution.Manifest, prior []Destination, destination Destination) bool {
+	if manifestShardConflicts(current, destination.Shard, destination.AllocationGeneration) {
+		return true
+	}
 	for index := range prior {
-		if destination.Shard == prior[index].Shard ||
-			destination.AllocationGeneration == prior[index].AllocationGeneration {
+		if destination.Shard == prior[index].Shard || destination.AllocationGeneration == prior[index].AllocationGeneration {
 			return true
 		}
 	}

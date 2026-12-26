@@ -272,22 +272,28 @@ func (s *Sketch) observeHeavy(point distribution.KeyspacePoint, load LoadVector,
 		}
 	}
 
-	// Stable tie-breaking makes an identical observation stream byte-for-byte
-	// reproducible: among equal minima, replace the lexically greatest point.
-	victim := 0
-	for i := 1; i < len(s.heavy); i++ {
-		if s.heavy[i].estimate < s.heavy[victim].estimate ||
-			(s.heavy[i].estimate == s.heavy[victim].estimate &&
-				distribution.ComparePoints(s.heavy[i].point, s.heavy[victim].point) > 0) {
-			victim = i
-		}
-	}
+	victim := selectHeavyVictim(&s.heavy)
 	base := s.heavy[victim].estimate
 	s.heavy[victim] = heavyHitter{
 		point: point, estimate: saturatingAdd64(base, weight, &s.overflow),
 		error: base, used: true,
 	}
 	addHeavyLoad(&s.heavy[victim], load, &s.overflow)
+}
+
+// selectHeavyVictim picks the replacement slot with stable tie-breaking so an
+// identical observation stream is byte-for-byte reproducible: among equal
+// minima, replace the lexically greatest point.
+func selectHeavyVictim(heavy *[HeavyHitterCount]heavyHitter) int {
+	victim := 0
+	for i := 1; i < len(heavy); i++ {
+		if heavy[i].estimate < heavy[victim].estimate ||
+			(heavy[i].estimate == heavy[victim].estimate &&
+				distribution.ComparePoints(heavy[i].point, heavy[victim].point) > 0) {
+			victim = i
+		}
+	}
+	return victim
 }
 
 func addHeavyLoad(h *heavyHitter, load LoadVector, overflow *bool) {
