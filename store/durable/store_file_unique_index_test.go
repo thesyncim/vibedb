@@ -556,6 +556,8 @@ func TestRecoveryJournalUniqueEmptyBaseFinalImage(t *testing.T) {
 }
 
 func TestRecoveryJournalUniqueSameLeafExactPressure(t *testing.T) {
+	lowerExactWindow(t)
+	exactWindowMost = 4096
 	const (
 		rows    = 130
 		indexes = 17

@@ -54,6 +54,7 @@ func TestGCInvisibleSlabPointerAudit(t *testing.T) {
 		{"primaryExactTileRecord", reflect.TypeFor[primaryExactTileRecord]()},
 		{"primaryExactTermEntry", reflect.TypeFor[primaryExactTermEntry]()},
 		{"primaryExactTileEntry", reflect.TypeFor[primaryExactTileEntry]()},
+		{"primaryExactPosting", reflect.TypeFor[primaryExactPosting]()},
 		{"primaryExactLink", reflect.TypeFor[primaryExactLink]()},
 	}
 	for _, tc := range zeroPointerTypes {
@@ -64,10 +65,9 @@ func TestGCInvisibleSlabPointerAudit(t *testing.T) {
 
 	epochType := reflect.TypeFor[primaryExactEpoch]()
 	slabFields := []string{
-		"termTable", "tileTable",
-		"termEntries", "tileEntries",
-		"termRecords.first", "termRecords.tail",
-		"tileRecords.first", "tileRecords.tail",
+		"termTable.initial.slots", "tileTable.initial.slots", "postingTable.initial.slots",
+		"termEntries.first", "postings.first", "tileEntries.first",
+		"termRecords.first", "tileRecords.first", "towers.first",
 	}
 	for _, fieldName := range slabFields {
 		typ := epochType
@@ -185,7 +185,7 @@ func TestPrimaryExactEpochSlabLockFreeConcurrency(t *testing.T) {
 	epoch.live = newPrimaryLiveTableWords(live)
 
 	var publishedGen atomic.Uint64
-	const totalWrites = 2 * primaryExactInitialRecords
+	const totalWrites = 2 * exactFirstChunk
 	const numReaders = 4
 
 	var wg sync.WaitGroup
@@ -201,10 +201,10 @@ func TestPrimaryExactEpochSlabLockFreeConcurrency(t *testing.T) {
 						storeio.IndexTermRouteHash([16]byte{}, term), 0,
 					)
 					if entryIdx := epoch.lookupTermEntry(hash, 0, term); entryIdx != primaryExactNilIdx {
-						entry := &epoch.termEntries[entryIdx-1]
-						for recIdx := entry.head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords.at(recIdx).next {
-							rec := epoch.termRecords.at(recIdx)
-							if rec.gen <= gen && rec.bits == 0 {
+						entry := epoch.termEntries.at(entryIdx)
+						for id := entry.newest.Load(); id != primaryExactNilIdx; id = epoch.postings.at(id).next {
+							rec := epoch.recordAt(epoch.postings.at(id).head.Load(), gen)
+							if rec != nil && rec.bits == 0 {
 								t.Errorf("reader %d saw zero bits at gen %d", readerID, rec.gen)
 								return
 							}
@@ -236,14 +236,17 @@ func TestPrimaryExactEpochSlabLockFreeConcurrency(t *testing.T) {
 		if !ok {
 			t.Fatalf("allocTermRecord failed at gen %d", g)
 		}
-		prevHead := epoch.termEntries[entryIdx-1].head.Load()
-		*epoch.termRecords.at(recIdx) = primaryExactTermRecord{
-			gen:    g,
-			bits:   uint64(1) << (g & 63),
-			tileID: uint32(k),
-			next:   prevHead,
+		posting, ok := epoch.reservePosting(entryIdx, uint32(k))
+		if !ok {
+			t.Fatalf("reservePosting failed at gen %d", g)
 		}
-		epoch.termEntries[entryIdx-1].head.Store(recIdx)
+		head := &epoch.postings.at(posting).head
+		*epoch.termRecords.at(recIdx) = primaryExactTermRecord{
+			gen:  g,
+			bits: uint64(1) << (g & 63),
+			next: head.Load(),
+		}
+		head.Store(recIdx)
 		epoch.termRecordCount.Add(1)
 
 		tileEntryIdx, ok := epoch.reserveTileEntry(uint32(k))
@@ -254,14 +257,14 @@ func TestPrimaryExactEpochSlabLockFreeConcurrency(t *testing.T) {
 		if !ok {
 			t.Fatalf("allocTileRecord failed at gen %d", g)
 		}
-		prevTileHead := epoch.tileEntries[tileEntryIdx-1].head.Load()
+		prevTileHead := epoch.tileEntries.at(tileEntryIdx).head.Load()
 		*epoch.tileRecords.at(tileRecIdx) = primaryExactTileRecord{
 			gen:     g,
 			live:    ^uint64(0),
 			next:    prevTileHead,
 			rebased: g%32 == 0,
 		}
-		epoch.tileEntries[tileEntryIdx-1].head.Store(tileRecIdx)
+		epoch.tileEntries.at(tileEntryIdx).head.Store(tileRecIdx)
 		epoch.tileRecordCount.Add(1)
 
 		publishedGen.Store(g)
@@ -302,17 +305,18 @@ func TestPrimaryExactEpochSlabLockFreeConcurrency(t *testing.T) {
 			if !ok {
 				t.Fatalf("cycle %d: allocTermRecord failed", cycle)
 			}
-			prev := epoch.termEntries[entryIdx-1].head.Load()
-			if prev != primaryExactNilIdx {
-				t.Fatalf("cycle %d: fresh entry had stale head %d", cycle, prev)
+			if prev := epoch.termEntries.at(entryIdx).newest.Load(); prev != primaryExactNilIdx {
+				t.Fatalf("cycle %d: fresh entry had stale posting %d", cycle, prev)
+			}
+			posting, ok := epoch.reservePosting(entryIdx, uint32(100*cycle+i))
+			if !ok {
+				t.Fatalf("cycle %d: reservePosting failed", cycle)
 			}
 			*epoch.termRecords.at(recIdx) = primaryExactTermRecord{
-				gen:    baseGen + uint64(i),
-				bits:   uint64(1) << (i & 63),
-				tileID: uint32(100*cycle + i),
-				next:   prev,
+				gen:  baseGen + uint64(i),
+				bits: uint64(1) << (i & 63),
 			}
-			epoch.termEntries[entryIdx-1].head.Store(recIdx)
+			epoch.postings.at(posting).head.Store(recIdx)
 			epoch.termRecordCount.Add(1)
 		}
 		if got := epoch.termRecordCount.Load(); got != 16 {
@@ -533,7 +537,7 @@ func BenchmarkPrimaryLiveTableWordAndPatch(b *testing.B) {
 }
 
 func TestExactTermArenaGrowth(t *testing.T) {
-	epoch := newPrimaryExactEpoch(1)
+	epoch := newPrimaryExactEpoch(2)
 	if epoch.overlayAllocated() || epoch.termBytes.Load() != nil || epoch.initialTerms != nil {
 		t.Fatal("allocated overlay storage before the first write")
 	}
@@ -541,14 +545,14 @@ func TestExactTermArenaGrowth(t *testing.T) {
 	if epoch.termBytes.Load() != &epoch.initialTerms || len(epoch.initialTerms) != primaryExactInitialTermBytes {
 		t.Fatal("overlay did not publish its inline term arena")
 	}
-	const width = 1024
+	const width = primaryExactInitialTermBytes
 	var term [width]byte
 	term[0] = 1
 	id, ok := epoch.reserveTermEntry(1, 1, term[:])
 	if !ok || epoch.termBytes.Load() != &epoch.initialTerms {
 		t.Fatal("first term replaced the inline term arena")
 	}
-	pinned := epoch.termBytesFor(&epoch.termEntries[id-1])
+	pinned := epoch.termBytesFor(epoch.termEntries.at(id))
 	var stop atomic.Bool
 	started := make(chan struct{})
 	var readers sync.WaitGroup
@@ -590,7 +594,17 @@ func TestExactTermArenaGrowth(t *testing.T) {
 		}
 	}
 	epoch.reset()
-	if _, ok := epoch.reserveTermEntry(2, 1, term[:]); !ok || epoch.termBytes.Load() != buf {
+	if epoch.termBytes.Load() != &epoch.initialTerms {
+		t.Fatal("reset kept an arena of the largest size")
+	}
+	for id := uint64(1); id <= 3; id++ {
+		term[0] = byte(id)
+		if _, ok := epoch.reserveTermEntry(id, 1, term[:]); !ok {
+			t.Fatal("no room after reset")
+		}
+	}
+	buf = epoch.termBytes.Load()
+	if epoch.reset(); epoch.termBytes.Load() != buf {
 		t.Fatal("reset discarded warm storage")
 	}
 	epoch.dropOverlaySlabs()
@@ -671,117 +685,6 @@ func TestStructuralEpochIsolation(t *testing.T) {
 	base.ensureOverlayLocked()
 	if structuralEpoch(base, cost) != nil {
 		t.Fatal("borrowed over active workspace")
-	}
-}
-
-func TestExactSlotsCapacityAndWrap(t *testing.T) {
-	if size := unsafe.Sizeof(primaryExactSlabs{}); size > 168<<10 {
-		t.Fatalf("overlay grew to %d bytes", size)
-	}
-	e := newPrimaryExactEpoch(1)
-	// Force pairs of equal-length terms into adjacent slots, including
-	// a collision at the final slot that must wrap back to slot zero.
-	for i := range primaryExactOverlayTermEntryCap {
-		hash := uint64((2*(i/2) + primaryExactOverlayTermTableSlots - 1) % primaryExactOverlayTermTableSlots)
-		term := []byte{byte(i), byte(i >> 8)}
-		if id, ok := e.reserveTermEntry(hash, 0, term); !ok || id != uint32(i+1) {
-			t.Fatal(i, id, ok)
-		}
-	}
-	for i := range primaryExactOverlayTileEntryCap {
-		if id, ok := e.reserveTileEntry(uint32(i)); !ok || id != uint32(i+1) {
-			t.Fatal(i, id, ok)
-		}
-	}
-	for i := range primaryExactOverlayTermEntryCap {
-		hash := uint64((2*(i/2) + primaryExactOverlayTermTableSlots - 1) % primaryExactOverlayTermTableSlots)
-		term := []byte{byte(i), byte(i >> 8)}
-		if id := e.lookupTermEntry(hash, 0, term); id != uint32(i+1) {
-			t.Fatal(i, id)
-		}
-		if id := e.lookupTermEntry(hash, 1, term); id != 0 {
-			t.Fatal("wrong index", i, id)
-		}
-	}
-	for i := range primaryExactOverlayTileEntryCap {
-		if id := e.lookupTileEntry(uint32(i)); id != uint32(i+1) {
-			t.Fatal(i, id)
-		}
-	}
-	e.reset()
-	if e.lookupTileEntry(0) != 0 || e.lookupTermEntry(primaryExactOverlayTermTableSlots-1, 0, []byte{0, 0}) != 0 {
-		t.Fatal("stale slots after reset")
-	}
-}
-
-func TestExactSlotsConcurrentPublication(t *testing.T) {
-	slots := make(exactSlots, 1024)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for i := uint32(0); i < uint32(slots.slots()); i += 2 {
-			slots.fill(i+1, i+2)
-			slots.fill(i, i+1)
-		}
-	}()
-	for i := uint32(0); i < uint32(slots.slots()); i += 2 {
-		if slots.load(i) != 0 && slots.load(i+1) != i+2 {
-			t.Fatal("lost adjacent slot", i)
-		}
-	}
-	<-done
-	for i := range slots.slots() {
-		if slots.load(uint32(i)) != uint32(i+1) {
-			t.Fatal(i)
-		}
-	}
-}
-
-func TestExactRecordGrowthAndReuse(t *testing.T) {
-	e := newPrimaryExactEpoch(1)
-	e.ensureOverlayLocked()
-	if e.termRecords.tail != nil || e.tileRecords.tail != nil {
-		t.Fatal("eager tail")
-	}
-	fill := func() {
-		e.reset()
-		for i := range primaryExactOverlayTermRecordCap {
-			id, ok := e.allocTermRecord()
-			if !ok || id != uint32(i+1) {
-				t.Fatal(i, id, ok)
-			}
-			*e.termRecords.at(id) = primaryExactTermRecord{gen: uint64(id)}
-		}
-		if _, ok := e.allocTermRecord(); ok {
-			t.Fatal("term overflow")
-		}
-	}
-	fill()
-	if e.tileRecords.tail != nil {
-		t.Fatal("terms grew tile storage")
-	}
-	for i := range primaryExactOverlayTermRecordCap {
-		if e.termRecords.at(uint32(i+1)).gen != uint64(i+1) {
-			t.Fatal(i)
-		}
-	}
-	if n := alloctest.PerRun(10, fill); n != 0 {
-		t.Fatal("warmed allocations", n)
-	}
-	for i := range primaryExactOverlayTileRecordCap {
-		id, ok := e.allocTileRecord()
-		if !ok || id != uint32(i+1) {
-			t.Fatal(i, id, ok)
-		}
-		*e.tileRecords.at(id) = primaryExactTileRecord{gen: uint64(id)}
-	}
-	if _, ok := e.allocTileRecord(); ok {
-		t.Fatal("tile overflow")
-	}
-	e.reset()
-	e.dropOverlaySlabs()
-	if e.termRecords.tail != nil || e.tileRecords.tail != nil {
-		t.Fatal("retained tails")
 	}
 }
 

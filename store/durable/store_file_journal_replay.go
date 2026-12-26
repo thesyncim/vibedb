@@ -313,6 +313,8 @@ func (c *Table) verifyCoveredEntry(d *recoveryDifferences, kind uint16, key, val
 	return d.observe(storeio.KeyHashBytes(c.storeID, key), key, match)
 }
 
+var errReplayedFieldGone = errors.New("the row has no integer in the field of a field delta")
+
 func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	rootGeneration uint64,
 	resolve recoveryJournalDecisionResolver,
@@ -343,6 +345,9 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		keep = false
 		c.replayingPartialFold = true
 		defer func() { c.replayingPartialFold = false }()
+		if err := c.rebuildPrimaryExactLocked(); err != nil {
+			return err
+		}
 	}
 	conditionalOutcomes := make(map[uint64]bool)
 	recycleOutcomes := make(map[recoveryConditionalOutcomeIdentity]bool)
@@ -479,6 +484,15 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 	// complete conditional batch was applied.
 	replayCoveredAtomicSuffix := c.replayingPartialFold
 	applyFieldDelta := func(key, value []byte) (newDoc []byte, present, unchanged bool, err error) {
+		if c.replayingPartialFold {
+			// The leaf can have a later version of the row, without the field.
+			// The record of that version follows.
+			defer func() {
+				if errors.Is(err, errReplayedFieldGone) {
+					newDoc, present, unchanged, err = nil, false, true, nil
+				}
+			}()
+		}
 		op, operand, fieldKey, ok := storeio.DecodeRecoveryFieldDeltaValue(value)
 		if !ok {
 			return nil, false, false, fmt.Errorf("%w: corrupt field-delta payload", storeio.ErrRecoveryJournalRecord)
@@ -490,7 +504,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		if !found {
 			return nil, false, true, nil
 		}
-		c.primaryLeafScratch = raw
+		c.primaryLeafScratch = raw[:cap(raw)]
 		var fdOp FieldDeltaOp
 		switch op {
 		case storeio.RecoveryFieldDeltaOpAddInt64:
@@ -511,7 +525,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 			}
 			oldVal, isNull, rok := ReadTypedTupleInt64(raw, schema, colIdx)
 			if !rok || isNull {
-				return nil, false, false, fmt.Errorf("%w: VRT1 field-delta read failed", storeio.ErrRecoveryJournalRecord)
+				return nil, false, false, fmt.Errorf("%w: %w", storeio.ErrRecoveryJournalRecord, errReplayedFieldGone)
 			}
 			newVal, ok := applyFieldDeltaInt64(oldVal, fdOp, operand)
 			if !ok {
@@ -540,7 +554,7 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		)
 		c.primaryUnifiedCanonical = splicedDoc
 		if !spliced {
-			return nil, false, false, fmt.Errorf("%w: field-delta splice failed", storeio.ErrRecoveryJournalRecord)
+			return nil, false, false, fmt.Errorf("%w: %w", storeio.ErrRecoveryJournalRecord, errReplayedFieldGone)
 		}
 		if same {
 			return nil, true, true, nil
@@ -598,8 +612,10 @@ func (c *Table) replayRecoveryJournalResolvedPolicyLocked(
 		// or structurally split a saturated compact leaf. Validate the complete
 		// unique final image first, then suppress only per-point admission while
 		// Open remains private. Exact-index deltas are still maintained normally.
-		if err := c.validatePrimaryUniqueRecoveryBatch(rec.Entries); err != nil {
-			return err
+		if !c.uniqueReplayed() {
+			if err := c.validatePrimaryUniqueRecoveryBatch(rec.Entries); err != nil {
+				return err
+			}
 		}
 		bypassUnique := len(c.options.uniqueIndexIDs) != 0
 		if bypassUnique {

@@ -135,7 +135,7 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	c.primaryUnifiedSeen = true
 	c.recyclePrimaryUnifiedOverlayIfSafe()
 	run := c.canHoldRunLocked(state)
-	overlay.inParts = run
+	overlay.inParts = c.waitsInPartsLocked(state)
 	stripe, ok := lease.CompactPrimaryStripe(c.storeID, route.Bucket)
 	if !ok {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
@@ -359,7 +359,7 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	}
 	c.primaryUnifiedSeen = true
 	c.recyclePrimaryUnifiedOverlayIfSafe()
-	overlay.inParts = c.canHoldRunLocked(state)
+	overlay.inParts = c.waitsInPartsLocked(state)
 	stripe, ok := lease.CompactPrimaryStripe(c.storeID, route.Bucket)
 	if !ok {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt

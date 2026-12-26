@@ -175,11 +175,9 @@ type tableHotRead struct {
 	residentGrant                 int64
 	rcuUnindexedSnapshotReady     atomic.Bool
 	primaryPendingParentsNonEmpty atomic.Bool
-	// packedLogicalCutDisabled is a one-way certificate. A table built
-	// without indexes owns the fixed concurrent contexts for its lifetime, but
-	// a successful online index cutover permanently removes it from the packed
-	// publication lane. Keeping that state separate avoids charging every later
-	// indexed read for a cut load and recheck.
+	// packedLogicalCutDisabled is set for good when a table that was opened
+	// for concurrent buffered writers gets an index: those writers do not
+	// maintain one. A table with syncPointCuts keeps its cuts.
 	packedLogicalCutDisabled atomic.Bool
 	journalReady             atomic.Bool
 	autoSidecarLoaded        atomic.Bool

@@ -752,7 +752,7 @@ func TestStructuralPostingScratchOwnership(t *testing.T) {
 func TestExactRebaseVisibilityAcrossRecordGrowth(t *testing.T) {
 	e := newPrimaryExactEpoch(1)
 	c := &Table{primaryEpoch: e}
-	const first = primaryExactInitialRecords + 1
+	const first = exactFirstChunk + 1
 	for gen := uint64(1); gen <= first+1; gen++ {
 		prepared := primaryExactPrepared{active: true}
 		if !c.emitPrimaryExactTileRecord(e, &prepared, 7, gen, gen, gen == first) {

@@ -170,6 +170,10 @@ func Verify(file *os.File) (VerifyReport, error) {
 	w.initSkipIndexCheck()
 	if root.ExactIndexRoot != (storeio.PageRef{}) {
 		w.idx = newVerifyIndexCheck(w)
+		if root.Options&storeio.StateOptionPartialFold != 0 {
+			// The checkpoint's last commit would have written the indexes.
+			w.idx.disabled, w.idx.skipped = true, "interrupted checkpoint, indexes are derived again on open"
+		}
 	} else if root.IndexCount != 0 {
 		w.fail("index-root", 0, 0,
 			"root records %d physical exact indexes but no exact-index root",

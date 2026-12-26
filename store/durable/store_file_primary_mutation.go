@@ -638,10 +638,9 @@ func (c *Table) ensureBufferedPrimaryMutationCapacity(
 		need := 2*len(c.options.indexes) + 2
 		if epoch.termRecordCap()-epoch.termRecordN < need ||
 			epoch.tileRecordCap()-epoch.tileRecordN < 8 ||
-			min(epoch.termEntryCap(), epoch.termTableCap()/4)-
-				epoch.termEntryN < need ||
-			min(epoch.tileEntryCap(), epoch.tileTableCap()/4)-
-				epoch.tileEntryN < 8 {
+			epoch.termEntryCap()-epoch.termEntryN < need ||
+			epoch.termEntryCap()-epoch.postingN < need ||
+			epoch.tileEntryCap()-epoch.tileEntryN < 8 {
 			if err := c.checkpointBufferedLocked(); err != nil {
 				return err
 			}

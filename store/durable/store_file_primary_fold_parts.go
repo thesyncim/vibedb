@@ -22,16 +22,31 @@ import (
 var foldPartHook func()
 
 // canFoldInPartsLocked reports whether the journal can restore the leaves that a
-// part leaves out. An index has one overlay for all leaves, so its table can't
-// fold only some of them.
+// part leaves out. An exact index keeps the changes of all leaves until the
+// last commit.
 func (c *Table) canFoldInPartsLocked() bool {
 	if !c.syncPointCuts || !c.packedLogicalCutEnabled() || !c.syncJournalLane() ||
-		c.isColumnar() || c.primaryTailSplit != nil || c.checkpointGroup.Load() != nil ||
-		c.primaryExactActive() {
+		c.primaryTailSplit != nil {
 		return false
 	}
 	state := c.state.Load()
-	return state != nil && !primarySlotGeometryMaintained(state.root)
+	return state != nil && c.waitsForPartsLocked(state)
+}
+
+// waitsForPartsLocked reports whether a table with that state takes parts at
+// all.
+func (c *Table) waitsForPartsLocked(state *fileStoreState) bool {
+	return !c.isColumnar() && c.checkpointGroup.Load() == nil &&
+		(c.primaryExactActive() && state.root.Options&storeio.StateOptionTinIndexes == 0 ||
+			!primarySlotGeometryMaintained(state.root))
+}
+
+// waitsInPartsLocked reports whether the next rows may wait for a checkpoint of
+// several parts. Those that Open replays may as well: the journal keeps them
+// until the last commit.
+func (c *Table) waitsInPartsLocked(state *fileStoreState) bool {
+	return c.waitsForPartsLocked(state) &&
+		(c.useSyncPointCut() || c.journalReplaying && c.canFoldInPartsLocked())
 }
 
 // foldNeedsPartsLocked reports whether the waiting rows need another part

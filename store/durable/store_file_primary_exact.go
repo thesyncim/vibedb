@@ -360,6 +360,7 @@ func (c *Table) openPrimaryExactEpochLazy(
 		return nil, err
 	}
 	epoch := newPrimaryExactEpoch(root.Len())
+	epoch.recordLimit = exactWindowLimit(c.options.ResidentBytes)
 	epoch.baseGen = state.root.Generation
 	var entries []storeio.PrimaryExactCatalogEntry
 	var prefixArena []byte
@@ -531,6 +532,7 @@ func (c *Table) buildPrimaryExactEpoch(
 		return nil, err
 	}
 	epoch := newPrimaryExactEpoch(root.Len())
+	epoch.recordLimit = exactWindowLimit(c.options.ResidentBytes)
 	epoch.live = newPrimaryLiveTableWords(live)
 	epoch.baseGen = state.root.Generation
 	// Views close over this epoch's flat table, not the table field: a
@@ -830,10 +832,9 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 	// postings. Avoid walking every tile chain twice in that case.
 	checkRebase := overlayTiles && epoch.mayHaveRebase.Load()
 	// Mid-window merged path. Overlay contributions collect into workspace
-	// scratch as one sorted-insert-dedup pass: the chain is newest-first, so
-	// the first record ≤ G per tile wins and a later hit on an already
-	// collected tile is simply skipped; records older than the tile's newest
-	// rebase ≤ G contribute "no bits". The sorted set then merges with the
+	// scratch, one for each posting of the term: the newest record ≤ G wins, and
+	// a record older than the tile's newest rebase ≤ G contributes "no bits". The
+	// sorted set then merges with the
 	// base's ascending mask stream so the output tile order matches the
 	// post-fold path exactly.
 	var overlay []primaryExactProbeTile
@@ -841,35 +842,23 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 		overlay = workspace.overlayTiles[:0]
 	}
 	if entryIdx != primaryExactNilIdx {
-		for recIdx := epoch.termEntries[entryIdx-1].head.Load(); recIdx != primaryExactNilIdx; {
-			record := epoch.termRecords.at(recIdx)
-			recIdx = record.next
-			if record.gen > atGen {
+		for id := epoch.termEntries.at(entryIdx).newest.Load(); id != primaryExactNilIdx; {
+			posting := epoch.postings.at(id)
+			id = posting.next
+			record := epoch.recordAt(posting.head.Load(), atGen)
+			if record == nil {
 				continue
-			}
-			lo, hi := 0, len(overlay)
-			for lo < hi {
-				mid := int(uint(lo+hi) >> 1)
-				if overlay[mid].tileID < record.tileID {
-					lo = mid + 1
-				} else {
-					hi = mid
-				}
-			}
-			if lo < len(overlay) && overlay[lo].tileID == record.tileID {
-				continue // a newer record for this tile is already collected
 			}
 			recordBits := record.bits
 			if checkRebase &&
-				record.gen < epoch.rebaseFloor(record.tileID, atGen) {
+				record.gen < epoch.rebaseFloor(posting.tileID, atGen) {
 				recordBits = 0 // pre-rebase record: superseded slot assignment
 			}
-			overlay = append(overlay, primaryExactProbeTile{})
-			copy(overlay[lo+1:], overlay[lo:])
-			overlay[lo] = primaryExactProbeTile{
-				tileID: record.tileID, bits: recordBits,
-			}
+			overlay = append(overlay, primaryExactProbeTile{
+				tileID: posting.tileID, bits: recordBits,
+			})
 		}
+		sortProbeTiles(overlay)
 	}
 	// Decode the base postings into the second workspace scratch, applying
 	// the rebase-void rule, so the emission below is one fused two-array
@@ -970,7 +959,7 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 		}
 		if overlayTiles {
 			if tileEntryIdx := epoch.lookupTileEntry(tileID); tileEntryIdx != primaryExactNilIdx {
-				for recIdx := epoch.tileEntries[tileEntryIdx-1].head.Load(); recIdx != primaryExactNilIdx; {
+				for recIdx := epoch.tileEntries.at(tileEntryIdx).head.Load(); recIdx != primaryExactNilIdx; {
 					record := epoch.tileRecords.at(recIdx)
 					recIdx = record.next
 					if record.gen <= atGen {
@@ -1568,25 +1557,19 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 			}
 		}
 
-		// A term created after the fold base is absent from the resident leaf walk.
-		// Overlay entries are published atomically into a fixed table, so scanning
-		// its bounded slots is race-free. Base-backed entries were already resolved
+		// A term created after the fold base is absent from the resident leaf
+		// walk, and the window keeps its terms in order. Base-backed entries were already resolved
 		// above and are skipped to avoid duplicate physical work.
 		if epoch.termRecordCount.Load() != 0 {
-			for slot := range epoch.termTable.slots() {
-				entryIdx := epoch.termTable.load(uint32(slot))
-				if entryIdx == primaryExactNilIdx {
-					continue
-				}
-				entry := &epoch.termEntries[entryIdx-1]
-				if entry.indexID != indexID {
-					continue
-				}
+			for id := epoch.firstTerm(indexID, lower); id != primaryExactNilIdx; id = epoch.nextTerm(id) {
+				entry := epoch.termEntries.at(id)
 				key := epoch.termBytesFor(entry)
-				if !primaryExactRangeContains(key, lower, upper) ||
-					primaryExactResidentHasTerm(
-						resident, s.collection.storeID, key,
-					) ||
+				if len(upper) != 0 && bytes.Compare(key, upper) >= 0 {
+					break
+				}
+				if primaryExactResidentHasTerm(
+					resident, s.collection.storeID, key,
+				) ||
 					!primaryExactEntryVisible(epoch, entry, s.state.root.Generation) {
 					continue
 				}
@@ -2004,18 +1987,13 @@ func (s *Snapshot) AppendIndexPrefixCandidateMasksUnboundedInto(
 			}
 		}
 		if epoch.termRecordCount.Load() != 0 {
-			for slot := range epoch.termTable.slots() {
-				entryIdx := epoch.termTable.load(uint32(slot))
-				if entryIdx == primaryExactNilIdx {
-					continue
-				}
-				entry := &epoch.termEntries[entryIdx-1]
-				if entry.indexID != indexID {
-					continue
-				}
+			for id := epoch.firstTerm(indexID, lower); id != primaryExactNilIdx; id = epoch.nextTerm(id) {
+				entry := epoch.termEntries.at(id)
 				key := epoch.termBytesFor(entry)
-				if !primaryExactRangeContains(key, lower, upper) ||
-					primaryExactResidentHasTerm(resident, s.collection.storeID, key) ||
+				if len(upper) != 0 && bytes.Compare(key, upper) >= 0 {
+					break
+				}
+				if primaryExactResidentHasTerm(resident, s.collection.storeID, key) ||
 					!primaryExactEntryVisible(epoch, entry, s.state.root.Generation) {
 					continue
 				}
@@ -2042,22 +2020,6 @@ func (s *Snapshot) AppendIndexPrefixCandidateMasksUnboundedInto(
 	stats.PostingPages = postingPages
 	sc.ws.lastProbe = stats
 	return out, true, nil
-}
-
-func primaryExactRangeContains(key, lower, upper []byte) bool {
-	return (len(lower) == 0 || bytes.Compare(key, lower) >= 0) &&
-		(len(upper) == 0 || bytes.Compare(key, upper) < 0)
-}
-
-func primaryExactEntryVisible(
-	epoch *primaryExactEpoch, entry *primaryExactTermEntry, atGen uint64,
-) bool {
-	for recIdx := entry.head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords.at(recIdx).next {
-		if epoch.termRecords.at(recIdx).gen <= atGen {
-			return true
-		}
-	}
-	return false
 }
 
 func primaryExactResidentHasTerm(
