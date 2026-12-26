@@ -2919,6 +2919,12 @@ func (t *tx) finish() {
 	t.done = true
 	t.stagingErr = nil
 	t.releaseSnapshots()
+	for _, state := range t.tables {
+		if state != nil && state.copyWide != nil {
+			state.copyWide.discard()
+			state.copyWide = nil
+		}
+	}
 	if t.spill != nil {
 		// Write sets that referenced the file are dropped below; a stray
 		// slice into a retired mapping reads zeros rather than faulting.

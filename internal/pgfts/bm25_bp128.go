@@ -485,7 +485,9 @@ func (idx *BP128Index) CompactPostings(scratch []byte) []byte {
 		liveNeed = 0
 	}
 	out := scratch[:0]
-	if cap(out) < liveNeed {
+	aliasesPostings := cap(out) > 0 && cap(idx.postings) > 0 &&
+		&out[:cap(out)][cap(out)-1] == &idx.postings[:cap(idx.postings)][cap(idx.postings)-1]
+	if aliasesPostings || cap(out) < liveNeed {
 		out = make([]byte, 0, liveNeed)
 	}
 	for i := range idx.blockMeta {

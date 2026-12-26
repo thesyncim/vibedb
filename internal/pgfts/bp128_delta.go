@@ -1107,6 +1107,7 @@ func mergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128B
 			postings = base.postings
 		} else {
 			postings = sc.postings[:0]
+			sc.postings = nil
 		}
 	} else {
 		termOffs = make([]uint32, 0, capTerms+1)

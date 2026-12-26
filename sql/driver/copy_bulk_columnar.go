@@ -1260,7 +1260,7 @@ func (w *wideColumnarCopyWriter) writeBatch(cols []CopyColumnBatch, rows int) er
 	// Fast path for numeric range-partitioned batches (e.g. chronological logs):
 	// check whether the entire batch falls in a single partition bucket before
 	// falling back to per-row routing.
-	if w.partKeyType == columnbatch.TypeInt64 && w.pm != nil && w.pm.IntervalNS > 0 {
+	if w.partKeyType == columnbatch.TypeInt64 && w.pm != nil && w.pm.IntervalNS > 0 && cols[w.inputForPhys[w.partKeyPhysIdx]].NullCount == 0 {
 		pkCB := &cols[w.inputForPhys[w.partKeyPhysIdx]]
 		k0 := pkCB.Ints[0]
 		if bStart, bEnd, ok := alignedBucket(k0, w.pm.IntervalNS); ok {
@@ -1500,10 +1500,15 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 		hasMinMax bool
 		minI64    int64
 		maxI64    int64
+		minF64    float64
+		maxF64    float64
 		minB      []byte
 		maxB      []byte
 		i64Set    map[int64]struct{}
+		f64Set    map[float64]struct{}
 		strSet    map[string]struct{}
+		wantFalse bool
+		wantTrue  bool
 		rawSc     durable.ColumnarRawScanScratch
 		stripeBuf []byte
 		decodeB   = columnbatch.GetBatch()
@@ -1529,6 +1534,40 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 				}
 			}
 			i64Set[v] = struct{}{}
+		}
+	case columnbatch.TypeFloat64:
+		f64Set = make(map[float64]struct{}, pb.wb.Rows)
+		for r := 0; r < pb.wb.Rows; r++ {
+			if pkCol.IsNull(r) {
+				continue
+			}
+			v := pkCol.F64[r]
+			if v == 0 {
+				v = 0
+			}
+			if !hasMinMax {
+				minF64, maxF64, hasMinMax = v, v, true
+			} else {
+				if v < minF64 {
+					minF64 = v
+				}
+				if v > maxF64 {
+					maxF64 = v
+				}
+			}
+			f64Set[v] = struct{}{}
+		}
+	case columnbatch.TypeBool:
+		for r := 0; r < pb.wb.Rows; r++ {
+			if pkCol.IsNull(r) {
+				continue
+			}
+			if pkCol.Bool(r) {
+				wantTrue = true
+			} else {
+				wantFalse = true
+			}
+			hasMinMax = true
 		}
 	case columnbatch.TypeBytes:
 		strSet = make(map[string]struct{}, pb.wb.Rows)
@@ -1572,6 +1611,14 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 			if w.pkType == columnbatch.TypeInt64 && sm.CanSkipInt64Range(w.pkPhysIdx, minI64, maxI64, true, true) {
 				return nil
 			}
+			if w.pkType == columnbatch.TypeFloat64 && sm.CanSkipFloat64Range(w.pkPhysIdx, minF64, maxF64, true, true) {
+				return nil
+			}
+			if w.pkType == columnbatch.TypeBool {
+				if (!wantFalse || sm.CanSkipBoolEq(w.pkPhysIdx, false)) && (!wantTrue || sm.CanSkipBoolEq(w.pkPhysIdx, true)) {
+					return nil
+				}
+			}
 			if w.pkType == columnbatch.TypeBytes && sm.CanSkipBytesRange(w.pkPhysIdx, minB, maxB, true, true) {
 				return nil
 			}
@@ -1593,14 +1640,32 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 				if col.IsNull(r) {
 					continue
 				}
-				if w.pkType == columnbatch.TypeInt64 {
+				switch w.pkType {
+				case columnbatch.TypeInt64:
 					val := col.I64[r]
 					if _, dup := i64Set[val]; dup {
 						dupFound = true
 						dupDesc = strconv.FormatInt(val, 10)
 						return ErrDuplicatePrimaryKey
 					}
-				} else {
+				case columnbatch.TypeFloat64:
+					val := col.F64[r]
+					if val == 0 {
+						val = 0
+					}
+					if _, dup := f64Set[val]; dup {
+						dupFound = true
+						dupDesc = strconv.FormatFloat(val, 'g', -1, 64)
+						return ErrDuplicatePrimaryKey
+					}
+				case columnbatch.TypeBool:
+					b := col.Bool(r)
+					if (b && wantTrue) || (!b && wantFalse) {
+						dupFound = true
+						dupDesc = strconv.FormatBool(b)
+						return ErrDuplicatePrimaryKey
+					}
+				default:
 					val := string(col.Bytes(r))
 					if _, dup := strSet[val]; dup {
 						dupFound = true
@@ -1626,10 +1691,13 @@ func (w *wideColumnarCopyWriter) checkPendingBlocksPKDup(pb *widePartitionBuf) e
 	}
 	pkCol := &pb.wb.Cols[w.pkPhysIdx]
 	var (
-		i64Set  map[int64]struct{}
-		strSet  map[string]struct{}
-		decodeB = columnbatch.GetBatch()
-		pkCols  = []int{w.pkPhysIdx}
+		i64Set    map[int64]struct{}
+		f64Set    map[float64]struct{}
+		strSet    map[string]struct{}
+		wantFalse bool
+		wantTrue  bool
+		decodeB   = columnbatch.GetBatch()
+		pkCols    = []int{w.pkPhysIdx}
 	)
 	defer columnbatch.PutBatch(decodeB)
 
@@ -1641,6 +1709,30 @@ func (w *wideColumnarCopyWriter) checkPendingBlocksPKDup(pb *widePartitionBuf) e
 				i64Set[pkCol.I64[r]] = struct{}{}
 			}
 		}
+	case columnbatch.TypeFloat64:
+		f64Set = make(map[float64]struct{}, pb.wb.Rows)
+		for r := 0; r < pb.wb.Rows; r++ {
+			if !pkCol.IsNull(r) {
+				v := pkCol.F64[r]
+				if v == 0 {
+					v = 0
+				}
+				f64Set[v] = struct{}{}
+			}
+		}
+	case columnbatch.TypeBool:
+		for r := 0; r < pb.wb.Rows; r++ {
+			if !pkCol.IsNull(r) {
+				if pkCol.Bool(r) {
+					wantTrue = true
+				} else {
+					wantFalse = true
+				}
+			}
+		}
+		if !wantFalse && !wantTrue {
+			return nil
+		}
 	case columnbatch.TypeBytes:
 		strSet = make(map[string]struct{}, pb.wb.Rows)
 		for r := 0; r < pb.wb.Rows; r++ {
@@ -1649,7 +1741,6 @@ func (w *wideColumnarCopyWriter) checkPendingBlocksPKDup(pb *widePartitionBuf) e
 			}
 		}
 	default:
-		// Non-int/bytes PKs fall back to seenKeys map which tracks every key.
 		return nil
 	}
 	for bi := range pb.pendingBlocks {
@@ -1666,12 +1757,26 @@ func (w *wideColumnarCopyWriter) checkPendingBlocksPKDup(pb *widePartitionBuf) e
 				if col.IsNull(r) {
 					continue
 				}
-				if w.pkType == columnbatch.TypeInt64 {
+				switch w.pkType {
+				case columnbatch.TypeInt64:
 					val := col.I64[r]
 					if _, dup := i64Set[val]; dup {
 						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, strconv.FormatInt(val, 10))
 					}
-				} else {
+				case columnbatch.TypeFloat64:
+					val := col.F64[r]
+					if val == 0 {
+						val = 0
+					}
+					if _, dup := f64Set[val]; dup {
+						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, strconv.FormatFloat(val, 'g', -1, 64))
+					}
+				case columnbatch.TypeBool:
+					b := col.Bool(r)
+					if (b && wantTrue) || (!b && wantFalse) {
+						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, strconv.FormatBool(b))
+					}
+				default:
 					val := string(col.Bytes(r))
 					if _, dup := strSet[val]; dup {
 						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, val)

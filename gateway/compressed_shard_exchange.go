@@ -487,7 +487,7 @@ func MergeShardTimeBucketAgg(
 			dst.GroupType = part.GroupType
 			dst.GroupScale = part.GroupScale
 			hasGroupSet = true
-		} else if dst.HasGroupCol != part.HasGroupCol || (dst.HasGroupCol && dst.GroupType != part.GroupType) {
+		} else if dst.HasGroupCol != part.HasGroupCol || (dst.HasGroupCol && (dst.GroupType != part.GroupType || dst.GroupScale != part.GroupScale)) {
 			return ErrCompressedShardExchangeFallback
 		}
 
@@ -780,6 +780,8 @@ func mergeTimeBucketAggState(
 	if dst.Count == 0 && !dst.HasExtreme {
 		dst.ColType = src.ColType
 		dst.Scale = src.Scale
+	} else if src.ColType == columnbatch.TypeDecimal && dst.ColType == columnbatch.TypeDecimal && dst.Scale != src.Scale {
+		return ErrCompressedShardExchangeFallback
 	}
 	switch src.ColType {
 	case columnbatch.TypeFloat64:
