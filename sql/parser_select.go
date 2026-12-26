@@ -251,32 +251,7 @@ func (p *Parser) parseResultColumn() (ResultColumn, error) {
 		if err != nil {
 			return col, err
 		}
-		if p.booleanContinues() {
-			if expr.Kind == ScalarPath && expr.Path != nil {
-				expr, err = p.continueSelectPredicate(ResultColumn{Path: expr.Path, Pos: expr.Pos}, nil)
-			} else {
-				expr, err = p.continueSelectPredicate(col, expr)
-			}
-			if err != nil {
-				return col, err
-			}
-		}
-		col.Scalar = expr
-		alias, err := p.parseColumnAlias(true)
-		if err != nil {
-			return col, err
-		}
-		col.Alias = alias
-		if col.Alias == "" {
-			col.Alias = typedConstantOutputName(expr)
-		}
-		if expr.Kind == ScalarPath {
-			// A BOOL/TEXT type head without a following string is an ordinary
-			// path. Restore the native projection shape so fields with those
-			// names pay no scalar execution sidecar.
-			col.Path, col.Scalar = expr.Path, nil
-		}
-		return col, nil
+		return p.finishScalarResultColumn(col, expr, true)
 	}
 	if kind, ok := windowOnlyFunctionOf(p.tok.kw); ok {
 		head := p.tok
@@ -450,22 +425,7 @@ func (p *Parser) parseTypedHeadResultColumn(col ResultColumn) (ResultColumn, err
 		if err != nil {
 			return col, err
 		}
-		if p.booleanContinues() {
-			expr, err = p.continueSelectPredicate(col, expr)
-			if err != nil {
-				return col, err
-			}
-		}
-		col.Scalar = expr
-		alias, err := p.parseColumnAlias(true)
-		if err != nil {
-			return col, err
-		}
-		col.Alias = alias
-		if col.Alias == "" {
-			col.Alias = typedConstantOutputName(expr)
-		}
-		return col, nil
+		return p.finishScalarResultColumn(col, expr, false)
 	}
 	p.consumeTypedHeadTimestampQualifier(&head)
 	if p.tok.kind != tokString {
@@ -514,8 +474,17 @@ func (p *Parser) parseTypedHeadResultColumn(col ResultColumn) (ResultColumn, err
 	if err != nil {
 		return col, err
 	}
+	return p.finishScalarResultColumn(col, expr, false)
+}
+
+func (p *Parser) finishScalarResultColumn(col ResultColumn, expr *ScalarExpr, restorePath bool) (ResultColumn, error) {
+	var err error
 	if p.booleanContinues() {
-		expr, err = p.continueSelectPredicate(col, expr)
+		if restorePath && expr.Kind == ScalarPath && expr.Path != nil {
+			expr, err = p.continueSelectPredicate(ResultColumn{Path: expr.Path, Pos: expr.Pos}, nil)
+		} else {
+			expr, err = p.continueSelectPredicate(col, expr)
+		}
 		if err != nil {
 			return col, err
 		}
@@ -528,6 +497,12 @@ func (p *Parser) parseTypedHeadResultColumn(col ResultColumn) (ResultColumn, err
 	col.Alias = alias
 	if col.Alias == "" {
 		col.Alias = typedConstantOutputName(expr)
+	}
+	if restorePath && expr.Kind == ScalarPath {
+		// A BOOL/TEXT type head without a following string is an ordinary
+		// path. Restore the native projection shape so fields with those
+		// names pay no scalar execution sidecar.
+		col.Path, col.Scalar = expr.Path, nil
 	}
 	return col, nil
 }

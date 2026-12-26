@@ -754,19 +754,7 @@ func (p *Parser) parseConflictAssignment() (
 		}
 		return Operand{}, false, assignment, nil
 	}
-	switch expr.Kind {
-	case ScalarLiteral:
-		assignment.Value = expr.Value
-	case ScalarNull:
-		assignment.Value = Operand{Kind: OperandNull, Pos: expr.Pos}
-	default:
-		if value, ok := directTypedConstantOperand(expr); ok {
-			assignment.Value = value
-		} else {
-			assignment.Value = Operand{Kind: OperandExpression, Pos: expr.Pos}
-			assignment.Expr = expr
-		}
-	}
+	setUpdateValue(&assignment, expr)
 	return Operand{}, false, assignment, nil
 }
 

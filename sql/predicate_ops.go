@@ -186,32 +186,16 @@ func (p *Parser) parseJSONMultiKeyExistsTail(agg AggKind, path *PathExpr, pos in
 	return e, nil
 }
 
-func (p *Parser) parseOverlapsTail(ctx exprContext, left *ScalarExpr, pos int) (*Expr, error) {
+func (p *Parser) parseScalarBinaryTruthTail(ctx exprContext, left *ScalarExpr, pos int, op ScalarOp) (*Expr, error) {
 	opPos := p.tok.pos
-	p.advance() // &&
+	p.advance()
 	right, err := p.parseScalarExpression(scalarContextForPredicate(ctx))
 	if err != nil {
 		return nil, err
 	}
 	cmp := p.newScalar(ScalarBinary, opPos)
-	cmp.Op, cmp.Left, cmp.Right = ScalarOverlaps, left, right
-	node := p.exprs.one()
-	*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: cmp, Pos: pos}
-	return node, nil
-}
-
-func (p *Parser) parseTSMatchTail(ctx exprContext, left *ScalarExpr, pos int) (*Expr, error) {
-	opPos := p.tok.pos
-	p.advance() // @@
-	right, err := p.parseScalarExpression(scalarContextForPredicate(ctx))
-	if err != nil {
-		return nil, err
-	}
-	cmp := p.newScalar(ScalarBinary, opPos)
-	cmp.Op, cmp.Left, cmp.Right = ScalarTSMatch, left, right
-	node := p.exprs.one()
-	*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: cmp, Pos: pos}
-	return node, nil
+	cmp.Op, cmp.Left, cmp.Right = op, left, right
+	return p.newScalarTruth(cmp, false, pos), nil
 }
 
 // consumeArrayCastType parses one trailing `::[pg_catalog.]type [mod] [[]]*`
@@ -443,19 +427,76 @@ func (p *Parser) combinePathQuantItems(
 	return e
 }
 
+func (p *Parser) scalarFromOperand(v Operand) *ScalarExpr {
+	sc := p.newScalar(ScalarLiteral, v.Pos)
+	if v.Kind == OperandNull {
+		sc.Kind = ScalarNull
+	} else {
+		sc.Value = v
+	}
+	return sc
+}
+
+func (p *Parser) parseArrayQuantHeader(opPos int) (bool, error) {
+	isAll := tokenTextEqual(p.tok, "ALL")
+	p.advance() // ANY / SOME / ALL
+	if err := p.expect(tokLParen, "'(' after ANY/ALL"); err != nil {
+		return false, err
+	}
+	if p.atKeyword(kwSelect) || p.atKeyword(kwWith) {
+		return false, newFeatureNotSupportedError(p.lx.src, opPos, "quantified subqueries in ANY/ALL(SELECT ...) are not supported yet")
+	}
+	return isAll, nil
+}
+
+func (p *Parser) parseArrayQuantLiteralRHS() (*ScalarExpr, error) {
+	v, err := p.parseOperand()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.consumeOptionalArrayTypeCast(); err != nil {
+		return nil, err
+	}
+	if err := p.expect(tokRParen, "')' after ANY/ALL(...)"); err != nil {
+		return nil, err
+	}
+	return p.scalarFromOperand(v), nil
+}
+
+func (p *Parser) newArrayQuantExpr(
+	op CmpOp,
+	agg AggKind,
+	isAll bool,
+	path *PathExpr,
+	val Operand,
+	left, right *ScalarExpr,
+	pos int,
+) *Expr {
+	e := p.exprs.one()
+	*e = Expr{
+		Kind:        ExprArrayQuant,
+		Op:          op,
+		Agg:         agg,
+		Insensitive: isAll,
+		Column:      -1,
+		Path:        path,
+		Value:       val,
+		ScalarLeft:  left,
+		ScalarRight: right,
+		Pos:         pos,
+	}
+	return e
+}
+
 func (p *Parser) parseScalarArrayQuantTail(
 	scalarCtx scalarExprContext,
 	left *ScalarExpr,
 	op CmpOp,
 	pos, opPos int,
 ) (*Expr, error) {
-	isAll := tokenTextEqual(p.tok, "ALL")
-	p.advance() // ANY / SOME / ALL
-	if err := p.expect(tokLParen, "'(' after ANY/ALL"); err != nil {
+	isAll, err := p.parseArrayQuantHeader(opPos)
+	if err != nil {
 		return nil, err
-	}
-	if p.atKeyword(kwSelect) || p.atKeyword(kwWith) {
-		return nil, newFeatureNotSupportedError(p.lx.src, opPos, "quantified subqueries in ANY/ALL(SELECT ...) are not supported yet")
 	}
 	if p.tok.kind == tokIdent && tokenTextEqual(p.tok, "ARRAY") {
 		p.advance()
@@ -500,40 +541,16 @@ func (p *Parser) parseScalarArrayQuantTail(
 		var itemBuf [2]*ScalarExpr
 		items := itemBuf[:len(list)]
 		for i, opnd := range list {
-			sc := p.newScalar(ScalarLiteral, opnd.Pos)
-			sc.Value = opnd
-			items[i] = sc
+			items[i] = p.scalarFromOperand(opnd)
 		}
 		return p.combineScalarQuantItems(left, items, op, isAll, pos), nil
 	}
 	if p.tok.kind == tokParam || p.tok.kind == tokString || p.atKeyword(kwNull) {
-		v, err := p.parseOperand()
+		rhs, err := p.parseArrayQuantLiteralRHS()
 		if err != nil {
 			return nil, err
 		}
-		if err := p.consumeOptionalArrayTypeCast(); err != nil {
-			return nil, err
-		}
-		if err := p.expect(tokRParen, "')' after ANY/ALL(...)"); err != nil {
-			return nil, err
-		}
-		rhs := p.newScalar(ScalarLiteral, v.Pos)
-		if v.Kind == OperandNull {
-			rhs.Kind = ScalarNull
-		} else {
-			rhs.Value = v
-		}
-		e := p.exprs.one()
-		*e = Expr{
-			Kind:        ExprArrayQuant,
-			Op:          op,
-			Insensitive: isAll,
-			Column:      -1,
-			ScalarLeft:  left,
-			ScalarRight: rhs,
-			Pos:         pos,
-		}
-		return e, nil
+		return p.newArrayQuantExpr(op, AggNone, isAll, nil, Operand{}, left, rhs, pos), nil
 	}
 	if p.atFunctionCall() {
 		// ANY(f(...)): the array is a computed scalar such as
@@ -545,17 +562,7 @@ func (p *Parser) parseScalarArrayQuantTail(
 		if err := p.expect(tokRParen, "')' after ANY/ALL array"); err != nil {
 			return nil, err
 		}
-		e := p.exprs.one()
-		*e = Expr{
-			Kind:        ExprArrayQuant,
-			Op:          op,
-			Insensitive: isAll,
-			Column:      -1,
-			ScalarLeft:  left,
-			ScalarRight: arr,
-			Pos:         pos,
-		}
-		return e, nil
+		return p.newArrayQuantExpr(op, AggNone, isAll, nil, Operand{}, left, arr, pos), nil
 	}
 	arrPath, err := p.parsePath(false)
 	if err != nil {
@@ -565,29 +572,9 @@ func (p *Parser) parseScalarArrayQuantTail(
 		return nil, err
 	}
 	if left.Kind == ScalarLiteral {
-		e := p.exprs.one()
-		*e = Expr{
-			Kind:        ExprArrayQuant,
-			Op:          op,
-			Insensitive: isAll,
-			Column:      -1,
-			Path:        arrPath,
-			Value:       left.Value,
-			Pos:         pos,
-		}
-		return e, nil
+		return p.newArrayQuantExpr(op, AggNone, isAll, arrPath, left.Value, nil, nil, pos), nil
 	}
-	e := p.exprs.one()
-	*e = Expr{
-		Kind:        ExprArrayQuant,
-		Op:          op,
-		Insensitive: isAll,
-		Column:      -1,
-		Path:        arrPath,
-		ScalarLeft:  left,
-		Pos:         pos,
-	}
-	return e, nil
+	return p.newArrayQuantExpr(op, AggNone, isAll, arrPath, Operand{}, left, nil, pos), nil
 }
 
 func (p *Parser) parsePathArrayQuantTail(
@@ -597,13 +584,9 @@ func (p *Parser) parsePathArrayQuantTail(
 	op CmpOp,
 	pos, opPos int,
 ) (*Expr, error) {
-	isAll := tokenTextEqual(p.tok, "ALL")
-	p.advance() // ANY / SOME / ALL
-	if err := p.expect(tokLParen, "'(' after ANY/ALL"); err != nil {
+	isAll, err := p.parseArrayQuantHeader(opPos)
+	if err != nil {
 		return nil, err
-	}
-	if p.atKeyword(kwSelect) || p.atKeyword(kwWith) {
-		return nil, newFeatureNotSupportedError(p.lx.src, opPos, "quantified subqueries in ANY/ALL(SELECT ...) are not supported yet")
 	}
 	if p.tok.kind == tokIdent && tokenTextEqual(p.tok, "ARRAY") {
 		p.advance()
@@ -614,6 +597,13 @@ func (p *Parser) parsePathArrayQuantTail(
 		var scalarItemBuf [8]*ScalarExpr
 		scalarItems := scalarItemBuf[:0]
 		allOperands := true
+		flushScratch := func() {
+			allOperands = false
+			for _, prev := range p.opScratch[start:] {
+				scalarItems = append(scalarItems, p.scalarFromOperand(prev))
+			}
+			p.opScratch = p.opScratch[:start]
+		}
 		scalarCtx := scalarContextForPredicate(ctx)
 		count := 0
 		if p.tok.kind != tokRBracket {
@@ -633,24 +623,8 @@ func (p *Parser) parsePathArrayQuantTail(
 						p.opScratch = append(p.opScratch, v)
 					} else {
 						// Element continues as a compound scalar expression (e.g. 'a' || 'b').
-						allOperands = false
-						for _, prev := range p.opScratch[start:] {
-							sc := p.newScalar(ScalarLiteral, prev.Pos)
-							if prev.Kind == OperandNull {
-								sc.Kind = ScalarNull
-							} else {
-								sc.Value = prev
-							}
-							scalarItems = append(scalarItems, sc)
-						}
-						p.opScratch = p.opScratch[:start]
-						firstSc := p.newScalar(ScalarLiteral, v.Pos)
-						if v.Kind == OperandNull {
-							firstSc.Kind = ScalarNull
-						} else {
-							firstSc.Value = v
-						}
-						cont, err := p.continueScalarExpression(firstSc, scalarCtx)
+						flushScratch()
+						cont, err := p.continueScalarExpression(p.scalarFromOperand(v), scalarCtx)
 						if err != nil {
 							return nil, err
 						}
@@ -658,17 +632,7 @@ func (p *Parser) parsePathArrayQuantTail(
 					}
 				} else {
 					if allOperands {
-						allOperands = false
-						for _, prev := range p.opScratch[start:] {
-							sc := p.newScalar(ScalarLiteral, prev.Pos)
-							if prev.Kind == OperandNull {
-								sc.Kind = ScalarNull
-							} else {
-								sc.Value = prev
-							}
-							scalarItems = append(scalarItems, sc)
-						}
-						p.opScratch = p.opScratch[:start]
+						flushScratch()
 					}
 					item, err := p.parseScalarExpression(scalarCtx)
 					if err != nil {
@@ -715,34 +679,11 @@ func (p *Parser) parsePathArrayQuantTail(
 		return p.combinePathQuantItems(agg, path, list, op, isAll, pos), nil
 	}
 	if p.tok.kind == tokParam || p.tok.kind == tokString || p.atKeyword(kwNull) {
-		v, err := p.parseOperand()
+		rhs, err := p.parseArrayQuantLiteralRHS()
 		if err != nil {
 			return nil, err
 		}
-		if err := p.consumeOptionalArrayTypeCast(); err != nil {
-			return nil, err
-		}
-		if err := p.expect(tokRParen, "')' after ANY/ALL(...)"); err != nil {
-			return nil, err
-		}
-		rhs := p.newScalar(ScalarLiteral, v.Pos)
-		if v.Kind == OperandNull {
-			rhs.Kind = ScalarNull
-		} else {
-			rhs.Value = v
-		}
-		e := p.exprs.one()
-		*e = Expr{
-			Kind:        ExprArrayQuant,
-			Op:          op,
-			Agg:         agg,
-			Insensitive: isAll,
-			Column:      -1,
-			Path:        path,
-			ScalarRight: rhs,
-			Pos:         pos,
-		}
-		return e, nil
+		return p.newArrayQuantExpr(op, agg, isAll, path, Operand{}, nil, rhs, pos), nil
 	}
 	if p.atFunctionCall() {
 		arr, err := p.parseScalarExpression(scalarContextForPredicate(ctx))
@@ -752,17 +693,8 @@ func (p *Parser) parsePathArrayQuantTail(
 		if err := p.expect(tokRParen, "')' after ANY/ALL(...)"); err != nil {
 			return nil, err
 		}
-		e := p.exprs.one()
-		*e = Expr{
-			Kind:        ExprArrayQuant,
-			Op:          op,
-			Insensitive: isAll,
-			Column:      -1,
-			ScalarLeft:  p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos}),
-			ScalarRight: arr,
-			Pos:         pos,
-		}
-		return e, nil
+		left := p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos})
+		return p.newArrayQuantExpr(op, AggNone, isAll, nil, Operand{}, left, arr, pos), nil
 	}
 	arrPath, err := p.parsePath(false)
 	if err != nil {
@@ -772,17 +704,7 @@ func (p *Parser) parsePathArrayQuantTail(
 		return nil, err
 	}
 	left := p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos})
-	e := p.exprs.one()
-	*e = Expr{
-		Kind:        ExprArrayQuant,
-		Op:          op,
-		Insensitive: isAll,
-		Column:      -1,
-		Path:        arrPath,
-		ScalarLeft:  left,
-		Pos:         pos,
-	}
-	return e, nil
+	return p.newArrayQuantExpr(op, AggNone, isAll, arrPath, Operand{}, left, nil, pos), nil
 }
 
 func (p *Parser) atSimpleOperandStart() bool {
@@ -1017,8 +939,7 @@ func (p *Parser) scalarBooleanTest(left *ScalarExpr, truth, negated bool, pos in
 	if state.caseItems > maxClauseItems {
 		return nil, p.errfAt(pos, "a statement may hold at most %d CASE and Boolean test arms", maxClauseItems)
 	}
-	condition := p.exprs.one()
-	*condition = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: left, Pos: pos}
+	condition := p.newScalarTruth(left, false, pos)
 	if !truth {
 		condition = p.wrapNegated(condition, pos, true)
 	}
@@ -1029,9 +950,7 @@ func (p *Parser) scalarBooleanTest(left *ScalarExpr, truth, negated bool, pos in
 	arms[0] = ScalarWhen{Predicate: condition, Result: yes, Pos: pos}
 	value := p.newScalar(ScalarCase, pos)
 	value.Whens, value.Else = arms, no
-	result := p.exprs.one()
-	*result = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: value, Negated: negated, Pos: pos}
-	return result, nil
+	return p.newScalarTruth(value, negated, pos), nil
 }
 
 // parseInTail parses the alternatives of IN, which the engine answers with a
@@ -1566,9 +1485,7 @@ func (p *Parser) buildDateRangeContainsPredicate(fnName string, path *PathExpr, 
 	arms[0] = ScalarWhen{Result: left, Pos: left.Pos}
 	arms[1] = ScalarWhen{Result: right, Pos: right.Pos}
 	fn.Whens = arms
-	node := p.exprs.one()
-	*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: fn, Pos: pos}
-	return node
+	return p.newScalarTruth(fn, false, pos)
 }
 
 // containsCast is the type a '@>' operand was cast to.

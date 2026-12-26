@@ -16,9 +16,7 @@ func (p *Parser) parseDistinctTail(ctx exprContext, left *ScalarExpr, negated bo
 	if negated {
 		comparison.Op = ScalarNotDistinct
 	}
-	node := p.exprs.one()
-	*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: comparison, Pos: pos}
-	return node, nil
+	return p.newScalarTruth(comparison, false, pos), nil
 }
 
 // NullSafeEqualityPathOperand identifies a necessary equality domain for a
