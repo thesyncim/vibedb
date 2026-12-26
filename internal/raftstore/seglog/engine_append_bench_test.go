@@ -2,9 +2,11 @@ package seglog
 
 import (
 	"encoding/binary"
+	"errors"
 	"math"
 	"os"
 	"testing"
+	"time"
 )
 
 func TestUvarintBytesParity(t *testing.T) {
@@ -169,8 +171,23 @@ func BenchmarkPersistWaveWarm(b *testing.B) {
 					if err := e.PersistWave(Wave{ID: twID, Batches: batches}); err != nil {
 						b.Fatalf("truncate wave=%d idx=%d: %v", waveSeq, entryIdx, err)
 					}
-					if err := e.Rotate(nil); err != nil {
-						b.Fatal(err)
+					for attempt := 0; ; attempt++ {
+						err := e.Rotate(nil)
+						if !errors.Is(err, ErrBackpressure) {
+							if err != nil {
+								b.Fatal(err)
+							}
+							break
+						}
+						if err := e.WaitSeal(); err != nil {
+							b.Fatal(err)
+						}
+						if attempt >= 2000 {
+							b.Fatalf("Rotate stayed backpressured: %v", err)
+						}
+						// Autonomous maintenance ticker can start prefix reclamation
+						// between rotations; yield until it clears maintenanceBusy.
+						time.Sleep(500 * time.Microsecond)
 					}
 					if err := e.WaitSeal(); err != nil {
 						b.Fatal(err)
