@@ -182,6 +182,9 @@ func (*InstancePool) Release(_ *Instance) {}
 // Close is a no-op when built with -tags nowasm.
 func (*InstancePool) Close() {}
 
+// Drain is a no-op when built with -tags nowasm.
+func (*InstancePool) Drain(_ context.Context) error { return nil }
+
 // BatchRunner is a stub columnar batch runner when built with -tags nowasm.
 type BatchRunner struct{}
 
@@ -192,6 +195,9 @@ func NewBatchRunner(_ context.Context, _ *Module, _ PoolConfig) (*BatchRunner, e
 
 // Close is a no-op when built with -tags nowasm.
 func (*BatchRunner) Close() {}
+
+// Drain is a no-op when built with -tags nowasm.
+func (*BatchRunner) Drain(_ context.Context) error { return nil }
 
 // Pool returns nil when built with -tags nowasm.
 func (*BatchRunner) Pool() *InstancePool { return nil }

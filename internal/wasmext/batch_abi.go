@@ -183,6 +183,15 @@ func (r *BatchRunner) Close() {
 	}
 }
 
+// Drain closes the underlying InstancePool and waits until all in-flight
+// instances are released and destroyed, or until ctx expires.
+func (r *BatchRunner) Drain(ctx context.Context) error {
+	if r == nil || r.pool == nil {
+		return nil
+	}
+	return r.pool.Drain(ctx)
+}
+
 // Pool returns the underlying InstancePool for telemetry or direct scalar calls.
 func (r *BatchRunner) Pool() *InstancePool { return r.pool }
 

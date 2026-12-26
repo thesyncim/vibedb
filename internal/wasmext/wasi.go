@@ -79,6 +79,13 @@ func (w *wasiRegistry) detach(mod api.Module) {
 	w.mu.Unlock()
 }
 
+func (w *wasiRegistry) clear() {
+	w.mu.Lock()
+	clear(w.states)
+	w.snap.Store(nil)
+	w.mu.Unlock()
+}
+
 func (w *wasiRegistry) lookup(mod api.Module) *wasiInstanceState {
 	snap := w.snap.Load()
 	if snap == nil {

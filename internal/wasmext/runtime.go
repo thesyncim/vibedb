@@ -181,7 +181,11 @@ func (m *Module) Close(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return m.rt.Close(ctx)
+	err := m.rt.Close(ctx)
+	if m.wasi != nil {
+		m.wasi.clear()
+	}
+	return err
 }
 
 // Closed reports whether Close has been called on m.
@@ -199,7 +203,9 @@ type Instance struct {
 	funcs     []api.Function // Indexed directly by FuncHandle.slot (0-alloc O(1) dispatch).
 	wasiState *wasiInstanceState
 	callStack [16]uint64 // Embedded stack reused by CallWithStack (0 B/op, 0 allocs/op!).
+	pool      *InstancePool
 	poolSlot  int
+	inPool    atomic.Bool
 	poisoned  bool
 	closed    bool
 
@@ -289,6 +295,10 @@ func (inst *Instance) Close(ctx context.Context) {
 	inst.mem = nil
 	inst.funcs = nil
 	inst.wasiState = nil
+	inst.batchInit = false
+	inst.scratchPtr = 0
+	inst.scratchCap = 0
+	inst.poisoned = true
 }
 
 // Poisoned reports whether the instance trapped or was canceled/closed.
