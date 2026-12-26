@@ -39,7 +39,7 @@ type Procedure struct {
 }
 
 type procedureSnap struct {
-	index      *bytemap.Table[uint32]
+	index      bytemap.Table[uint32]
 	procs      []*Procedure
 	generation uint64
 }
@@ -48,17 +48,16 @@ func buildProcedureSnap(entries map[string]*Procedure, generation uint64) *proce
 	if len(entries) == 0 {
 		return &procedureSnap{generation: generation}
 	}
-	idx := bytemap.NewTable[uint32](len(entries))
-	procs := make([]*Procedure, 0, len(entries))
-	for name, proc := range entries {
-		idx.PutString(name, uint32(len(procs)))
-		procs = append(procs, proc)
-	}
-	return &procedureSnap{
-		index:      idx,
-		procs:      procs,
+	snap := &procedureSnap{
+		procs:      make([]*Procedure, 0, len(entries)),
 		generation: generation,
 	}
+	snap.index.Reserve(len(entries))
+	for name, proc := range entries {
+		snap.index.PutString(name, uint32(len(snap.procs)))
+		snap.procs = append(snap.procs, proc)
+	}
+	return snap
 }
 
 type procedureCatalog struct {
@@ -70,7 +69,7 @@ type procedureCatalog struct {
 
 func (r *procedureCatalog) lookup(name string) (*Procedure, uint64, bool) {
 	if snap := r.snap.Load(); snap != nil {
-		if snap.index == nil {
+		if snap.index.Len() == 0 {
 			return nil, snap.generation, true
 		}
 		if idx, ok := snap.index.GetString(name); ok {

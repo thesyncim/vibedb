@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -61,32 +62,38 @@ func propertyGraphInfoFromMeta(name string, m *propertyGraphMeta) PropertyGraphI
 	}
 }
 
-func catalogPropertyGraphInfos(graphs map[string]*propertyGraphMeta) []PropertyGraphInfo {
+func appendCatalogPropertyGraphInfos(dst []PropertyGraphInfo, graphs map[string]*propertyGraphMeta) []PropertyGraphInfo {
 	if len(graphs) == 0 {
-		return nil
+		return dst
 	}
-	out := make([]PropertyGraphInfo, 0, len(graphs))
+	start := len(dst)
+	if cap(dst)-len(dst) < len(graphs) {
+		dst = slices.Grow(dst, len(graphs))
+	}
 	for name, meta := range graphs {
 		if meta == nil {
 			continue
 		}
-		out = append(out, propertyGraphInfoFromMeta(name, meta))
+		dst = append(dst, propertyGraphInfoFromMeta(name, meta))
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
+	slices.SortFunc(dst[start:], func(a, b PropertyGraphInfo) int { return cmp.Compare(a.Name, b.Name) })
+	return dst
 }
 
-func propertyGraphInfosFromMap(graphs map[string]*propertyGraph) []PropertyGraphInfo {
+func appendPropertyGraphInfos(dst []PropertyGraphInfo, graphs map[string]*propertyGraph) []PropertyGraphInfo {
 	if len(graphs) == 0 {
-		return nil
+		return dst
 	}
-	out := make([]PropertyGraphInfo, 0, len(graphs))
+	start := len(dst)
+	if cap(dst)-len(dst) < len(graphs) {
+		dst = slices.Grow(dst, len(graphs))
+	}
 	for name, p := range graphs {
 		if p == nil {
 			continue
 		}
 		alias, where := SplitPropertyGraphPredicate(p.Predicate)
-		out = append(out, PropertyGraphInfo{
+		dst = append(dst, PropertyGraphInfo{
 			Name:      name,
 			Vertices:  p.Vertices,
 			Edges:     p.Edges,
@@ -98,8 +105,12 @@ func propertyGraphInfosFromMap(graphs map[string]*propertyGraph) []PropertyGraph
 			EdgeWhere: where,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
+	slices.SortFunc(dst[start:], func(a, b PropertyGraphInfo) int { return cmp.Compare(a.Name, b.Name) })
+	return dst
+}
+
+func propertyGraphInfosFromMap(graphs map[string]*propertyGraph) []PropertyGraphInfo {
+	return appendPropertyGraphInfos(nil, graphs)
 }
 
 func compilePropertyGraphFromMeta(name string, meta *propertyGraphMeta) (*propertyGraph, error) {
@@ -128,7 +139,11 @@ func (d *database) validatePropertyGraphCatalog() error {
 	if d.propertyGraphs == nil {
 		d.propertyGraphs = make(map[string]*propertyGraph, len(d.catalog.PropertyGraphs))
 	}
-	names := make([]string, 0, len(d.catalog.PropertyGraphs))
+	var stackNames [8]string
+	names := stackNames[:0]
+	if len(d.catalog.PropertyGraphs) > len(stackNames) {
+		names = make([]string, 0, len(d.catalog.PropertyGraphs))
+	}
 	for name := range d.catalog.PropertyGraphs {
 		names = append(names, name)
 	}
@@ -268,13 +283,13 @@ func (s *Session) PropertyGraphs(ctx context.Context) ([]PropertyGraphInfo, erro
 		return nil, nil
 	}
 	if c.tx != nil && c.tx.ddl != nil && c.tx.ddl.propertyGraphsCloned {
-		return catalogPropertyGraphInfos(c.tx.propertyGraphs), nil
+		return appendCatalogPropertyGraphInfos(nil, c.tx.propertyGraphs), nil
 	}
 	if err := rlockContext(ctx, &c.db.mu); err != nil {
 		return nil, err
 	}
 	defer c.db.mu.RUnlock()
-	return catalogPropertyGraphInfos(c.db.catalog.PropertyGraphs), nil
+	return appendCatalogPropertyGraphInfos(nil, c.db.catalog.PropertyGraphs), nil
 }
 
 func (c *conn) execPropertyGraphDDL(ctx context.Context, src string, tree *sqlast.Statement) (result, error) {
@@ -539,7 +554,8 @@ func (d *database) firstDependentPropertyGraphLocked(tableName string) string {
 }
 
 func (d *database) dropDependentPropertyGraphsLocked(tableName string) ([]string, map[string]*propertyGraphMeta, map[string]*propertyGraph) {
-	var dropped []string
+	var stackDropped [8]string
+	dropped := stackDropped[:0]
 	for name, meta := range d.catalog.PropertyGraphs {
 		if meta != nil && (meta.Vertices == tableName || meta.Edges == tableName) {
 			dropped = append(dropped, name)
@@ -549,15 +565,17 @@ func (d *database) dropDependentPropertyGraphsLocked(tableName string) ([]string
 		return nil, nil, nil
 	}
 	slices.Sort(dropped)
-	savedMeta := make(map[string]*propertyGraphMeta, len(dropped))
-	savedGraph := make(map[string]*propertyGraph, len(dropped))
-	for _, name := range dropped {
+	out := make([]string, len(dropped))
+	copy(out, dropped)
+	savedMeta := make(map[string]*propertyGraphMeta, len(out))
+	savedGraph := make(map[string]*propertyGraph, len(out))
+	for _, name := range out {
 		savedMeta[name] = d.catalog.PropertyGraphs[name]
 		savedGraph[name] = d.propertyGraphs[name]
 		delete(d.catalog.PropertyGraphs, name)
 		delete(d.propertyGraphs, name)
 	}
-	return dropped, savedMeta, savedGraph
+	return out, savedMeta, savedGraph
 }
 
 func (d *database) checkDropIndexPropertyGraphLocked(tableName, indexName string) error {
@@ -568,11 +586,15 @@ func (d *database) checkDropIndexPropertyGraphLocked(tableName, indexName string
 	if edge == nil || edge.meta == nil {
 		return nil
 	}
-	names := make([]string, 0, len(d.catalog.PropertyGraphs))
+	var stackNames [8]string
+	names := stackNames[:0]
 	for name, meta := range d.catalog.PropertyGraphs {
 		if meta != nil && meta.Edges == tableName {
 			names = append(names, name)
 		}
+	}
+	if len(names) == 0 {
+		return nil
 	}
 	sort.Strings(names)
 	for _, name := range names {
@@ -606,11 +628,15 @@ func checkPropertyGraphsForTableAlter(
 	if len(graphs) == 0 {
 		return nil
 	}
-	names := make([]string, 0, len(graphs))
+	var stackNames [8]string
+	names := stackNames[:0]
 	for name, meta := range graphs {
 		if meta != nil && (meta.Vertices == tableName || meta.Edges == tableName) {
 			names = append(names, name)
 		}
+	}
+	if len(names) == 0 {
+		return nil
 	}
 	sort.Strings(names)
 	for _, name := range names {

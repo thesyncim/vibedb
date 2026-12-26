@@ -25,37 +25,68 @@ func (r viewCatalogResolver) ResolveSQLView(
 
 type viewOverlayResolver struct {
 	base    map[string]*viewMeta
-	idx     *bytemap.Table[uint32]
+	idx     bytemap.Table[uint32]
 	overlay []namedViewMeta
 }
 
+const viewOverlayIndexThreshold = 8
+
 func (r *viewOverlayResolver) lookup(name string) *viewMeta {
-	if r.idx != nil {
-		if slot, ok := r.idx.GetString(name); ok {
-			return r.overlay[slot].meta
+	if len(r.overlay) > 0 {
+		if r.idx.Len() != 0 {
+			if slot, ok := r.idx.GetString(name); ok {
+				return r.overlay[slot].meta
+			}
+		} else {
+			for i := range r.overlay {
+				if r.overlay[i].name == name {
+					return r.overlay[i].meta
+				}
+			}
 		}
 	}
 	return r.base[name]
 }
 
 func (r *viewOverlayResolver) set(name string, meta *viewMeta) {
-	if r.idx == nil {
-		r.idx = bytemap.NewTable[uint32](4)
-	}
-	if slot, ok := r.idx.GetString(name); ok {
-		r.overlay[slot].meta = meta
+	if r.idx.Len() != 0 {
+		if slot, ok := r.idx.GetString(name); ok {
+			r.overlay[slot].meta = meta
+			return
+		}
+		r.idx.PutString(name, uint32(len(r.overlay)))
+		r.overlay = append(r.overlay, namedViewMeta{name: name, meta: meta})
 		return
 	}
-	r.idx.PutString(name, uint32(len(r.overlay)))
+	for i := range r.overlay {
+		if r.overlay[i].name == name {
+			r.overlay[i].meta = meta
+			return
+		}
+	}
 	r.overlay = append(r.overlay, namedViewMeta{name: name, meta: meta})
+	if len(r.overlay) > viewOverlayIndexThreshold {
+		r.idx.Reserve(len(r.overlay))
+		for i := range r.overlay {
+			r.idx.PutString(r.overlay[i].name, uint32(i))
+		}
+	}
 }
 
 func (r *viewOverlayResolver) ResolveSQLView(
 	name string,
 ) (query.SQLViewDefinition, bool, error) {
-	if r.idx != nil {
-		if slot, ok := r.idx.GetString(name); ok {
-			return resolveViewDef(r.overlay[slot].meta, true, name)
+	if len(r.overlay) > 0 {
+		if r.idx.Len() != 0 {
+			if slot, ok := r.idx.GetString(name); ok {
+				return resolveViewDef(r.overlay[slot].meta, true, name)
+			}
+		} else {
+			for i := range r.overlay {
+				if r.overlay[i].name == name {
+					return resolveViewDef(r.overlay[i].meta, true, name)
+				}
+			}
 		}
 	}
 	meta, ok := r.base[name]
@@ -94,7 +125,11 @@ func (d *database) validateViewCatalog() error {
 	if len(d.catalog.Views) == 0 {
 		return nil
 	}
-	names := make([]string, 0, len(d.catalog.Views))
+	var stackNames [8]string
+	names := stackNames[:0]
+	if len(d.catalog.Views) > len(stackNames) {
+		names = make([]string, 0, len(d.catalog.Views))
+	}
 	for name := range d.catalog.Views {
 		names = append(names, name)
 	}
@@ -187,6 +222,10 @@ func buildViewMetaWithResolver[T *table | *tempTable](
 			positionBase,
 		)
 	}
+	var seenOutputs bytemap.Set
+	if len(outputs) > 16 {
+		seenOutputs.Reserve(len(outputs))
+	}
 	for i := range outputs {
 		if outputs[i] == "" || outputs[i] == "*" {
 			prepared.Release()
@@ -194,6 +233,16 @@ func buildViewMetaWithResolver[T *table | *tempTable](
 				querySQL, 0,
 				"a durable view requires an explicit stable name for every output column",
 			), positionBase)
+		}
+		if len(outputs) > 16 {
+			if !seenOutputs.AddString(outputs[i]) {
+				prepared.Release()
+				return nil, rebaseViewDefinitionError(fmt.Errorf(
+					"%w: view %q output %q appears more than once; use an explicit view column list",
+					ErrDuplicateViewColumn, name, outputs[i],
+				), positionBase)
+			}
+			continue
 		}
 		for previous := 0; previous < i; previous++ {
 			if outputs[previous] == outputs[i] {
