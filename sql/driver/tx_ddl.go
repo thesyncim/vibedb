@@ -44,31 +44,134 @@ type txShadowTableMeta struct {
 	renamedFrom string
 }
 
+// ddlRecordMap stores per-object DDL state in a lazy pointer-free byte-keyed
+// index paired with a contiguous value slice, avoiding eager map allocations
+// and parallel map[string]bool / map[string]T tables.
+type ddlRecordMap[R any] struct {
+	idx  *bytemap.Table[uint32]
+	rows []R
+}
+
+func (m *ddlRecordMap[R]) get(name string) (*R, bool) {
+	if m == nil || m.idx == nil {
+		return nil, false
+	}
+	i, ok := m.idx.GetString(name)
+	if !ok {
+		return nil, false
+	}
+	return &m.rows[i], true
+}
+
+func (m *ddlRecordMap[R]) getOrAdd(name string) *R {
+	if m.idx == nil {
+		m.idx = bytemap.NewTable[uint32](4)
+	}
+	if i, ok := m.idx.GetString(name); ok {
+		return &m.rows[i]
+	}
+	i := uint32(len(m.rows))
+	var zero R
+	m.rows = append(m.rows, zero)
+	m.idx.PutString(name, i)
+	return &m.rows[i]
+}
+
+func (m *ddlRecordMap[R]) clone() ddlRecordMap[R] {
+	if m.idx == nil || m.idx.Len() == 0 {
+		return ddlRecordMap[R]{}
+	}
+	out := ddlRecordMap[R]{
+		idx:  bytemap.NewTable[uint32](m.idx.Len()),
+		rows: slices.Clone(m.rows),
+	}
+	m.idx.Iterate(func(key []byte, val uint32) bool {
+		out.idx.Put(key, val)
+		return true
+	})
+	return out
+}
+
+func (m *ddlRecordMap[R]) each(fn func(key []byte, rec *R) bool) {
+	if m == nil || m.idx == nil {
+		return
+	}
+	m.idx.Iterate(func(key []byte, val uint32) bool {
+		return fn(key, &m.rows[val])
+	})
+}
+
+func (m *ddlRecordMap[R]) any(pred func(*R) bool) bool {
+	if m == nil {
+		return false
+	}
+	for i := range m.rows {
+		if pred(&m.rows[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+const (
+	ddlTableHasBase uint8 = 1 << iota
+	ddlTableHasInfo
+	ddlTableDropped
+	ddlTableDroppedOrig
+	ddlTableDroppedCascade
+)
+
+type ddlTableRecord struct {
+	flags uint8
+	base  txDDLBaseTable
+	info  txShadowTableMeta
+}
+
+const (
+	ddlViewHasBase uint8 = 1 << iota
+	ddlViewCreated
+	ddlViewDropped
+)
+
+type ddlViewRecord struct {
+	flags uint8
+	base  *viewMeta
+}
+
+const (
+	ddlGraphHasBase uint8 = 1 << iota
+	ddlGraphCreated
+	ddlGraphDropped
+)
+
+type ddlPropGraphRecord struct {
+	flags uint8
+	base  *propertyGraphMeta
+}
+
+const (
+	ddlSeqHasBase uint8 = 1 << iota
+	ddlSeqDropped
+)
+
+type ddlSeqRecord struct {
+	flags  uint8
+	base   txDDLBaseSeq
+	shadow *localSequence
+}
+
 type txDDLState struct {
 	opCount int
 
-	baseTables         map[string]txDDLBaseTable
-	baseViews          map[string]*viewMeta
-	basePropertyGraphs map[string]*propertyGraphMeta
-	baseSequences      map[string]txDDLBaseSeq
+	tables ddlRecordMap[ddlTableRecord]
+	views  ddlRecordMap[ddlViewRecord]
+	graphs ddlRecordMap[ddlPropGraphRecord]
+	// seqs.shadow holds created/altered sequences and those whose owning column
+	// was renamed, which share the live sequence.
+	seqs ddlRecordMap[ddlSeqRecord]
 
-	tableInfo        map[string]txShadowTableMeta
-	droppedTables    *bytemap.Set
-	droppedOrigNames *bytemap.Set
-	droppedCascade   *bytemap.Set
-
-	viewsCloned  bool
-	createdViews map[string]bool
-	droppedViews map[string]bool
-
-	propertyGraphsCloned  bool
-	createdPropertyGraphs *bytemap.Set
-	droppedPropertyGraphs *bytemap.Set
-
-	// shadowSequences holds the created and altered sequences, and those
-	// whose owning column was renamed, which share the live sequence.
-	shadowSequences  map[string]*localSequence
-	droppedSequences map[string]bool
+	viewsCloned          bool
+	propertyGraphsCloned bool
 
 	retainedSnapshots []*durable.Snapshot
 }
@@ -94,80 +197,110 @@ type txTableDDLSnapshot struct {
 type txSavepointDDLBackup struct {
 	opCount int
 
-	baseTables         map[string]txDDLBaseTable
-	baseViews          map[string]*viewMeta
-	basePropertyGraphs map[string]*propertyGraphMeta
-	baseSequences      map[string]txDDLBaseSeq
+	tableRecords ddlRecordMap[ddlTableRecord]
+	viewRecords  ddlRecordMap[ddlViewRecord]
+	graphRecords ddlRecordMap[ddlPropGraphRecord]
+	seqRecords   ddlRecordMap[ddlSeqRecord]
 
-	tableInfo        map[string]txShadowTableMeta
-	droppedTables    *bytemap.Set
-	droppedOrigNames *bytemap.Set
-	droppedCascade   *bytemap.Set
-
-	viewsCloned  bool
-	views        map[string]*viewMeta
-	createdViews map[string]bool
-	droppedViews map[string]bool
-
-	propertyGraphsCloned  bool
-	propertyGraphs        map[string]*propertyGraphMeta
-	createdPropertyGraphs *bytemap.Set
-	droppedPropertyGraphs *bytemap.Set
-
-	shadowSequences  map[string]*localSequence
-	droppedSequences map[string]bool
+	viewsCloned          bool
+	views                map[string]*viewMeta
+	propertyGraphsCloned bool
+	propertyGraphs       map[string]*propertyGraphMeta
 
 	tables map[string]*txTableDDLSnapshot
 }
 
-func addDDLNameSet(dst **bytemap.Set, name string) {
-	if *dst == nil {
-		*dst = bytemap.NewSet(2)
+func newTxDDLState() *txDDLState {
+	return &txDDLState{}
+}
+
+func (ddl *txDDLState) tableInfo(name string) (txShadowTableMeta, bool) {
+	if ddl == nil {
+		return txShadowTableMeta{}, false
 	}
-	(*dst).Add(byteview.Bytes(name))
+	rec, ok := ddl.tables.get(name)
+	if !ok || rec.flags&ddlTableHasInfo == 0 {
+		return txShadowTableMeta{}, false
+	}
+	return rec.info, true
 }
 
-func deleteDDLNameSet(s *bytemap.Set, name string) {
-	if s != nil {
-		s.Delete(byteview.Bytes(name))
+func (ddl *txDDLState) setTableInfo(name string, info txShadowTableMeta) {
+	rec := ddl.tables.getOrAdd(name)
+	rec.flags |= ddlTableHasInfo
+	rec.info = info
+}
+
+func (ddl *txDDLState) markTableDropped(name string) {
+	rec := ddl.tables.getOrAdd(name)
+	rec.flags &^= ddlTableHasInfo
+	rec.flags |= ddlTableDropped
+	rec.info = txShadowTableMeta{}
+}
+
+func (ddl *txDDLState) unmarkTableDropped(name string) {
+	if rec, ok := ddl.tables.get(name); ok {
+		rec.flags &^= ddlTableDropped
 	}
 }
 
-func hasDDLNameSet(s *bytemap.Set, name string) bool {
-	return s != nil && s.Has(byteview.Bytes(name))
-}
-
-func lenDDLNameSet(s *bytemap.Set) int {
-	if s == nil {
-		return 0
+func (ddl *txDDLState) isTableDropped(name string) bool {
+	if ddl == nil {
+		return false
 	}
-	return s.Len()
+	rec, ok := ddl.tables.get(name)
+	return ok && rec.flags&ddlTableDropped != 0
 }
 
-func cloneDDLNameSet(s *bytemap.Set) *bytemap.Set {
-	if s == nil || s.Len() == 0 {
+func (ddl *txDDLState) markViewCreated(name string) {
+	rec := ddl.views.getOrAdd(name)
+	rec.flags |= ddlViewCreated
+	rec.flags &^= ddlViewDropped
+}
+
+func (ddl *txDDLState) markViewDropped(name string) {
+	rec := ddl.views.getOrAdd(name)
+	rec.flags &^= ddlViewCreated
+	rec.flags |= ddlViewDropped
+}
+
+func (ddl *txDDLState) viewChanged(name string) bool {
+	if ddl == nil {
+		return false
+	}
+	rec, ok := ddl.views.get(name)
+	return ok && rec.flags&(ddlViewCreated|ddlViewDropped) != 0
+}
+
+func (ddl *txDDLState) markGraphCreated(name string) {
+	rec := ddl.graphs.getOrAdd(name)
+	rec.flags |= ddlGraphCreated
+	rec.flags &^= ddlGraphDropped
+}
+
+func (ddl *txDDLState) markGraphDropped(name string) {
+	rec := ddl.graphs.getOrAdd(name)
+	rec.flags &^= ddlGraphCreated
+	rec.flags |= ddlGraphDropped
+}
+
+func (ddl *txDDLState) shadowSequence(name string) *localSequence {
+	if ddl == nil {
 		return nil
 	}
-	out := bytemap.NewSet(s.Len())
-	s.Iterate(func(k []byte) bool {
-		out.Add(k)
-		return true
-	})
-	return out
+	rec, ok := ddl.seqs.get(name)
+	if !ok {
+		return nil
+	}
+	return rec.shadow
 }
 
-func newTxDDLState() *txDDLState {
-	return &txDDLState{
-		baseTables:         make(map[string]txDDLBaseTable),
-		baseViews:          make(map[string]*viewMeta),
-		basePropertyGraphs: make(map[string]*propertyGraphMeta),
-		baseSequences:      make(map[string]txDDLBaseSeq),
-		tableInfo:          make(map[string]txShadowTableMeta),
-		createdViews:       make(map[string]bool),
-		droppedViews:       make(map[string]bool),
-		shadowSequences:    make(map[string]*localSequence),
-		droppedSequences:   make(map[string]bool),
+func (ddl *txDDLState) isSequenceDropped(name string) bool {
+	if ddl == nil {
+		return false
 	}
+	rec, ok := ddl.seqs.get(name)
+	return ok && rec.flags&ddlSeqDropped != 0
 }
 
 func (t *tx) hasPendingDDL() bool {
@@ -182,14 +315,14 @@ func (t *tx) ensureDDLState() *txDDLState {
 }
 
 func (t *tx) isDroppedTable(name string) bool {
-	return t != nil && t.ddl != nil && hasDDLNameSet(t.ddl.droppedTables, name)
+	return t != nil && t.ddl != nil && t.ddl.isTableDropped(name)
 }
 
 func (t *tx) isShadowManagedTable(name string) bool {
 	if t == nil || t.ddl == nil {
 		return false
 	}
-	_, ok := t.ddl.tableInfo[name]
+	_, ok := t.ddl.tableInfo(name)
 	return ok
 }
 
@@ -198,7 +331,7 @@ func (t *tx) shadowTableLocked(name string) (*table, bool) {
 		return nil, false
 	}
 	if t.ddl != nil {
-		if hasDDLNameSet(t.ddl.droppedTables, name) {
+		if t.ddl.isTableDropped(name) {
 			return nil, false
 		}
 		if st := t.tables[name]; st != nil && st.incarnation != nil {
@@ -220,7 +353,7 @@ func (t *tx) shadowTableExists(name string) bool {
 		return false
 	}
 	if t.ddl != nil {
-		if hasDDLNameSet(t.ddl.droppedTables, name) {
+		if t.ddl.isTableDropped(name) {
 			return false
 		}
 		if st := t.tables[name]; st != nil && st.incarnation != nil {
@@ -255,9 +388,11 @@ func (t *tx) effectiveTablesLocked() map[string]*table {
 			out[name] = tbl
 		}
 	}
-	if t.ddl != nil && t.ddl.droppedTables != nil {
-		t.ddl.droppedTables.Iterate(func(name []byte) bool {
-			delete(out, byteview.String(name))
+	if t.ddl != nil {
+		t.ddl.tables.each(func(key []byte, rec *ddlTableRecord) bool {
+			if rec.flags&ddlTableDropped != 0 {
+				delete(out, byteview.String(key))
+			}
 			return true
 		})
 	}
@@ -271,11 +406,13 @@ func (t *tx) effectiveTablesLocked() map[string]*table {
 
 func (t *tx) effectiveSequenceExistsLocked(name string) bool {
 	if t.ddl != nil {
-		if t.ddl.droppedSequences[name] {
-			return false
-		}
-		if _, ok := t.ddl.shadowSequences[name]; ok {
-			return true
+		if rec, ok := t.ddl.seqs.get(name); ok {
+			if rec.flags&ddlSeqDropped != 0 {
+				return false
+			}
+			if rec.shadow != nil {
+				return true
+			}
 		}
 	}
 	_, ok := t.conn.db.catalog.Sequences[name]
@@ -284,12 +421,14 @@ func (t *tx) effectiveSequenceExistsLocked(name string) bool {
 
 func (t *tx) recordBaseTableLocked(name string) {
 	ddl := t.ensureDDLState()
-	if _, recorded := ddl.baseTables[name]; recorded {
+	rec := ddl.tables.getOrAdd(name)
+	if rec.flags&ddlTableHasBase != 0 {
 		return
 	}
+	rec.flags |= ddlTableHasBase
 	if t.layoutEpoch != nil {
 		if layout, ok := t.layoutEpoch.tables[name]; ok && layout.incarnation != nil {
-			ddl.baseTables[name] = txDDLBaseTable{
+			rec.base = txDDLBaseTable{
 				existed:     true,
 				incarnation: layout.incarnation,
 				schemaRev:   layout.schemaRev,
@@ -298,38 +437,42 @@ func (t *tx) recordBaseTableLocked(name string) {
 		}
 	}
 	if tbl, ok := t.conn.db.tables[name]; ok && tbl != nil {
-		ddl.baseTables[name] = txDDLBaseTable{
+		rec.base = txDDLBaseTable{
 			existed:     true,
 			incarnation: tbl,
 			schemaRev:   tbl.schemaRev,
 		}
 		return
 	}
-	ddl.baseTables[name] = txDDLBaseTable{existed: false}
+	rec.base = txDDLBaseTable{existed: false}
 }
 
 func (t *tx) recordBaseViewLocked(name string) {
 	ddl := t.ensureDDLState()
-	if _, recorded := ddl.baseViews[name]; recorded {
+	rec := ddl.views.getOrAdd(name)
+	if rec.flags&ddlViewHasBase != 0 {
 		return
 	}
+	rec.flags |= ddlViewHasBase
 	if t.layoutEpoch != nil {
-		ddl.baseViews[name] = t.layoutEpoch.views[name]
+		rec.base = t.layoutEpoch.views[name]
 		return
 	}
-	ddl.baseViews[name] = t.conn.db.catalog.Views[name]
+	rec.base = t.conn.db.catalog.Views[name]
 }
 
 func (t *tx) recordBaseSequenceLocked(name string) {
 	ddl := t.ensureDDLState()
-	if _, recorded := ddl.baseSequences[name]; recorded {
+	rec := ddl.seqs.getOrAdd(name)
+	if rec.flags&ddlSeqHasBase != 0 {
 		return
 	}
+	rec.flags |= ddlSeqHasBase
 	if sm, ok := t.conn.db.catalog.Sequences[name]; ok && sm != nil {
-		ddl.baseSequences[name] = txDDLBaseSeq{existed: true, version: sm.Version}
+		rec.base = txDDLBaseSeq{existed: true, version: sm.Version}
 		return
 	}
-	ddl.baseSequences[name] = txDDLBaseSeq{existed: false}
+	rec.base = txDDLBaseSeq{existed: false}
 }
 
 // ensureShadowTableMaterializedLocked ensures an existing table is loaded into
@@ -408,19 +551,10 @@ func (t *tx) ddlSavepointBackupAllowed() error {
 
 func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointDDLBackup {
 	backup := &txSavepointDDLBackup{
-		opCount:            0,
-		baseTables:         make(map[string]txDDLBaseTable),
-		baseViews:          make(map[string]*viewMeta),
-		basePropertyGraphs: make(map[string]*propertyGraphMeta),
-		baseSequences:      make(map[string]txDDLBaseSeq),
-		tableInfo:          make(map[string]txShadowTableMeta),
-		views:              cloneViewMetaMap(t.views),
-		createdViews:       make(map[string]bool),
-		droppedViews:       make(map[string]bool),
-		propertyGraphs:     cloneMap(t.propertyGraphs),
-		shadowSequences:    make(map[string]*localSequence),
-		droppedSequences:   make(map[string]bool),
-		tables:             make(map[string]*txTableDDLSnapshot, len(t.tables)),
+		opCount:        0,
+		views:          cloneViewMetaMap(t.views),
+		propertyGraphs: cloneMap(t.propertyGraphs),
+		tables:         make(map[string]*txTableDDLSnapshot, len(t.tables)),
 	}
 	for name, state := range t.tables {
 		if state == nil {
@@ -429,7 +563,7 @@ func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointD
 		snap := cloneTxTableForDDLSavepoint(state)
 		if mark := frame.tables[name]; mark != nil {
 			// Rewind cloned pending/order back to the exact state at frame.
-			snap.writes.truncate(mark.orderLen, nil)
+			snap.writes.truncate(mark.orderLen)
 			for key, prev := range mark.undo {
 				if entry, ok := snap.writes.entry(key); ok {
 					entry.existed = prev.existed
@@ -458,32 +592,12 @@ func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
 	}
 	if ddl != nil {
 		backup.opCount = ddl.opCount
-		backup.baseTables = cloneMap(ddl.baseTables)
-		backup.baseViews = cloneMap(ddl.baseViews)
-		backup.basePropertyGraphs = cloneMap(ddl.basePropertyGraphs)
-		backup.baseSequences = cloneMap(ddl.baseSequences)
-		backup.tableInfo = cloneMap(ddl.tableInfo)
-		backup.droppedTables = cloneDDLNameSet(ddl.droppedTables)
-		backup.droppedOrigNames = cloneDDLNameSet(ddl.droppedOrigNames)
-		backup.droppedCascade = cloneDDLNameSet(ddl.droppedCascade)
+		backup.tableRecords = ddl.tables.clone()
+		backup.viewRecords = ddl.views.clone()
+		backup.graphRecords = ddl.graphs.clone()
+		backup.seqRecords = ddl.seqs.clone()
 		backup.viewsCloned = ddl.viewsCloned
-		backup.createdViews = cloneMap(ddl.createdViews)
-		backup.droppedViews = cloneMap(ddl.droppedViews)
 		backup.propertyGraphsCloned = ddl.propertyGraphsCloned
-		backup.createdPropertyGraphs = cloneDDLNameSet(ddl.createdPropertyGraphs)
-		backup.droppedPropertyGraphs = cloneDDLNameSet(ddl.droppedPropertyGraphs)
-		backup.droppedSequences = cloneMap(ddl.droppedSequences)
-		backup.shadowSequences = cloneMap(ddl.shadowSequences)
-	} else {
-		backup.baseTables = make(map[string]txDDLBaseTable)
-		backup.baseViews = make(map[string]*viewMeta)
-		backup.basePropertyGraphs = make(map[string]*propertyGraphMeta)
-		backup.baseSequences = make(map[string]txDDLBaseSeq)
-		backup.tableInfo = make(map[string]txShadowTableMeta)
-		backup.createdViews = make(map[string]bool)
-		backup.droppedViews = make(map[string]bool)
-		backup.shadowSequences = make(map[string]*localSequence)
-		backup.droppedSequences = make(map[string]bool)
 	}
 	for name, state := range t.tables {
 		if state == nil {
@@ -511,24 +625,14 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 	}
 
 	ddl := &txDDLState{
-		opCount:               backup.opCount,
-		baseTables:            cloneMap(backup.baseTables),
-		baseViews:             cloneMap(backup.baseViews),
-		basePropertyGraphs:    cloneMap(backup.basePropertyGraphs),
-		baseSequences:         cloneMap(backup.baseSequences),
-		tableInfo:             cloneMap(backup.tableInfo),
-		droppedTables:         cloneDDLNameSet(backup.droppedTables),
-		droppedOrigNames:      cloneDDLNameSet(backup.droppedOrigNames),
-		droppedCascade:        cloneDDLNameSet(backup.droppedCascade),
-		viewsCloned:           backup.viewsCloned,
-		createdViews:          cloneMap(backup.createdViews),
-		droppedViews:          cloneMap(backup.droppedViews),
-		propertyGraphsCloned:  backup.propertyGraphsCloned,
-		createdPropertyGraphs: cloneDDLNameSet(backup.createdPropertyGraphs),
-		droppedPropertyGraphs: cloneDDLNameSet(backup.droppedPropertyGraphs),
-		shadowSequences:       cloneMap(backup.shadowSequences),
-		droppedSequences:      cloneMap(backup.droppedSequences),
-		retainedSnapshots:     retained,
+		opCount:              backup.opCount,
+		tables:               backup.tableRecords.clone(),
+		views:                backup.viewRecords.clone(),
+		graphs:               backup.graphRecords.clone(),
+		seqs:                 backup.seqRecords.clone(),
+		viewsCloned:          backup.viewsCloned,
+		propertyGraphsCloned: backup.propertyGraphsCloned,
+		retainedSnapshots:    retained,
 	}
 	t.ddl = ddl
 	t.views = cloneViewMetaMap(backup.views)
@@ -954,8 +1058,8 @@ func (t *tx) stageCreateTable(
 	t.tables[definition.Name] = state
 	t.attachTableToSavepoints(state)
 
-	deleteDDLNameSet(ddl.droppedTables, definition.Name)
-	ddl.tableInfo[definition.Name] = txShadowTableMeta{originName: ""}
+	ddl.unmarkTableDropped(definition.Name)
+	ddl.setTableInfo(definition.Name, txShadowTableMeta{originName: ""})
 	for seqName, seqMeta := range createdSeqs {
 		t.createSequenceLocked(seqName, *seqMeta)
 	}
@@ -1172,8 +1276,7 @@ func (t *tx) stageDropTable(
 			for _, dep := range depViews {
 				t.recordBaseViewLocked(dep)
 				delete(t.views, dep)
-				delete(ddl.createdViews, dep)
-				ddl.droppedViews[dep] = true
+				ddl.markViewDropped(dep)
 			}
 		}
 		for gName, gMeta := range cloneMap(t.effectivePropertyGraphsLocked()) {
@@ -1181,8 +1284,7 @@ func (t *tx) stageDropTable(
 				t.recordBasePropertyGraphLocked(gName)
 				graphs := t.ensurePropertyGraphsClonedLocked()
 				delete(graphs, gName)
-				deleteDDLNameSet(ddl.createdPropertyGraphs, gName)
-				addDDLNameSet(&ddl.droppedPropertyGraphs, gName)
+				ddl.markGraphDropped(gName)
 			}
 		}
 		for otherName, otherTbl := range effTables {
@@ -1213,24 +1315,25 @@ func (t *tx) stageDropTable(
 			}
 			cloned.meta.ForeignKeys = remaining
 			otherState.incarnation = cloned
-			info, ok := ddl.tableInfo[otherName]
+			info, ok := ddl.tableInfo(otherName)
 			if !ok {
 				info = txShadowTableMeta{originName: otherName}
 			}
 			info.altered = true
-			ddl.tableInfo[otherName] = info
+			ddl.setTableInfo(otherName, info)
 		}
 	}
 
 	// Track whether an original committed table needs to be dropped on commit.
 	origName := name
-	if info, ok := ddl.tableInfo[name]; ok {
+	if info, ok := ddl.tableInfo(name); ok {
 		origName = info.originName
 	}
 	if origName != "" {
-		addDDLNameSet(&ddl.droppedOrigNames, origName)
+		rec := ddl.tables.getOrAdd(origName)
+		rec.flags |= ddlTableDroppedOrig
 		if drop.Cascade {
-			addDDLNameSet(&ddl.droppedCascade, origName)
+			rec.flags |= ddlTableDroppedCascade
 		}
 	}
 
@@ -1241,8 +1344,7 @@ func (t *tx) stageDropTable(
 		}
 		delete(t.tables, name)
 	}
-	delete(ddl.tableInfo, name)
-	addDDLNameSet(&ddl.droppedTables, name)
+	ddl.markTableDropped(name)
 
 	for _, seqName := range t.ownedSequencesLocked(name, "") {
 		t.dropSequenceLocked(seqName)
@@ -1817,7 +1919,7 @@ func (t *tx) stageAlterTable(
 		}
 		ddl := t.ensureDDLState()
 		t.recordBaseTableLocked(definition.NewName)
-		info, hasInfo := ddl.tableInfo[definition.Table]
+		info, hasInfo := ddl.tableInfo(definition.Table)
 		if !hasInfo {
 			info = txShadowTableMeta{originName: definition.Table}
 		}
@@ -1825,10 +1927,9 @@ func (t *tx) stageAlterTable(
 		if info.renamedFrom == "" {
 			info.renamedFrom = definition.Table
 		}
-		delete(ddl.tableInfo, definition.Table)
-		ddl.tableInfo[definition.NewName] = info
-		addDDLNameSet(&ddl.droppedTables, definition.Table)
-		deleteDDLNameSet(ddl.droppedTables, definition.NewName)
+		ddl.markTableDropped(definition.Table)
+		ddl.unmarkTableDropped(definition.NewName)
+		ddl.setTableInfo(definition.NewName, info)
 
 		state.name = definition.NewName
 		delete(t.tables, definition.Table)
@@ -1860,12 +1961,12 @@ func (t *tx) stageAlterTable(
 				}
 			}
 			otherState.incarnation = otherCloned
-			otherInfo, ok := ddl.tableInfo[otherName]
+			otherInfo, ok := ddl.tableInfo(otherName)
 			if !ok {
 				otherInfo = txShadowTableMeta{originName: otherName}
 			}
 			otherInfo.altered = true
-			ddl.tableInfo[otherName] = otherInfo
+			ddl.setTableInfo(otherName, otherInfo)
 		}
 		ddl.opCount++
 		return result{}, nil
@@ -1978,15 +2079,15 @@ func (t *tx) stageAlterTable(
 			t.recordBaseSequenceLocked(seqName)
 			renamed := *t.sequenceLocked(seqName)
 			renamed.column = renameColNew
-			ddl.shadowSequences[seqName] = &renamed
+			ddl.seqs.getOrAdd(seqName).shadow = &renamed
 		}
 	}
-	info, hasInfo := ddl.tableInfo[definition.Table]
+	info, hasInfo := ddl.tableInfo(definition.Table)
 	if !hasInfo {
 		info = txShadowTableMeta{originName: definition.Table}
 	}
 	info.altered = true
-	ddl.tableInfo[definition.Table] = info
+	ddl.setTableInfo(definition.Table, info)
 	ddl.opCount++
 	return result{}, nil
 }
@@ -2074,12 +2175,12 @@ func (t *tx) stageCreateIndex(
 	state.incarnation = nextTable
 	state.uniqueIndexes = cloneUniqueIndexMeta(nextTable.meta.Indexes)
 	state.limits = nextLimits
-	info, hasInfo := ddl.tableInfo[definition.Table]
+	info, hasInfo := ddl.tableInfo(definition.Table)
 	if !hasInfo {
 		info = txShadowTableMeta{originName: definition.Table}
 	}
 	info.altered = true
-	ddl.tableInfo[definition.Table] = info
+	ddl.setTableInfo(definition.Table, info)
 	ddl.opCount++
 	return result{}, nil
 }
@@ -2228,12 +2329,12 @@ func (t *tx) stageDropIndex(
 	state.incarnation = nextTable
 	state.uniqueIndexes = cloneUniqueIndexMeta(remaining)
 	state.limits = nextLimits
-	info, hasInfo := ddl.tableInfo[tableName]
+	info, hasInfo := ddl.tableInfo(tableName)
 	if !hasInfo {
 		info = txShadowTableMeta{originName: tableName}
 	}
 	info.altered = true
-	ddl.tableInfo[tableName] = info
+	ddl.setTableInfo(tableName, info)
 	ddl.opCount++
 	return result{}, nil
 }
@@ -2348,12 +2449,12 @@ func (t *tx) stageTruncate(
 		state.truncated = true
 		state.writes.clear()
 		state.stagedBytes = 0
-		info, hasInfo := ddl.tableInfo[name]
+		info, hasInfo := ddl.tableInfo(name)
 		if !hasInfo {
 			info = txShadowTableMeta{originName: name}
 		}
 		info.truncated = true
-		ddl.tableInfo[name] = info
+		ddl.setTableInfo(name, info)
 	}
 
 	if trunc.RestartIdentity {
@@ -2460,12 +2561,11 @@ func (t *tx) stageCreateView(
 		}
 		t.recordBaseViewLocked(name)
 		t.views[name] = meta
-		ddl.createdViews[name] = true
-		delete(ddl.droppedViews, name)
+		ddl.markViewCreated(name)
 		for depName, depMeta := range updatedDependents {
 			t.recordBaseViewLocked(depName)
 			t.views[depName] = depMeta
-			ddl.createdViews[depName] = true
+			ddl.markViewCreated(depName)
 		}
 		ddl.opCount++
 		return result{}, nil
@@ -2502,8 +2602,7 @@ func (t *tx) stageCreateView(
 	}
 	t.recordBaseViewLocked(name)
 	t.views[name] = meta
-	ddl.createdViews[name] = true
-	delete(ddl.droppedViews, name)
+	ddl.markViewCreated(name)
 	ddl.opCount++
 	return result{}, nil
 }
@@ -2597,8 +2696,7 @@ func (t *tx) stageDropView(
 	}
 	t.recordBaseViewLocked(drop.Name)
 	delete(t.views, drop.Name)
-	delete(ddl.createdViews, drop.Name)
-	ddl.droppedViews[drop.Name] = true
+	ddl.markViewDropped(drop.Name)
 	ddl.opCount++
 	return result{}, nil
 }
@@ -2709,8 +2807,8 @@ func (t *tx) stageCreateMaterializedView(
 	}
 	t.tables[name] = state
 	t.attachTableToSavepoints(state)
-	deleteDDLNameSet(ddl.droppedTables, name)
-	ddl.tableInfo[name] = txShadowTableMeta{originName: ""}
+	ddl.unmarkTableDropped(name)
+	ddl.setTableInfo(name, txShadowTableMeta{originName: ""})
 	ddl.opCount++
 	return result{}, nil
 }
@@ -2755,11 +2853,11 @@ func (t *tx) stageDropMaterializedView(
 	t.recordBaseTableLocked(name)
 
 	origName := name
-	if info, ok := ddl.tableInfo[name]; ok {
+	if info, ok := ddl.tableInfo(name); ok {
 		origName = info.originName
 	}
 	if origName != "" {
-		addDDLNameSet(&ddl.droppedOrigNames, origName)
+		ddl.tables.getOrAdd(origName).flags |= ddlTableDroppedOrig
 	}
 	if st := t.tables[name]; st != nil {
 		if st.snapshot != nil {
@@ -2767,8 +2865,7 @@ func (t *tx) stageDropMaterializedView(
 		}
 		delete(t.tables, name)
 	}
-	delete(ddl.tableInfo, name)
-	addDDLNameSet(&ddl.droppedTables, name)
+	ddl.markTableDropped(name)
 	ddl.opCount++
 	return result{}, nil
 }
@@ -2844,13 +2941,13 @@ func (t *tx) stageRefreshMaterializedView(
 			return nil, err
 		}
 	}
-	info, hasInfo := ddl.tableInfo[name]
+	info, hasInfo := ddl.tableInfo(name)
 	if !hasInfo {
 		info = txShadowTableMeta{originName: name}
 	}
 	info.altered = true
 	info.truncated = true
-	ddl.tableInfo[name] = info
+	ddl.setTableInfo(name, info)
 	ddl.opCount++
 	return result{}, nil
 }
@@ -2897,7 +2994,12 @@ func (t *tx) execSequenceDDL(
 	}
 	names.count = len(d.catalog.Sequences)
 	if t.ddl != nil {
-		names.count += len(t.ddl.shadowSequences)
+		t.ddl.seqs.each(func(_ []byte, rec *ddlSeqRecord) bool {
+			if rec.shadow != nil {
+				names.count++
+			}
+			return true
+		})
 	}
 	name, found, err := names.resolve(prepared)
 	if err != nil {
@@ -2949,11 +3051,13 @@ func (t *tx) execSequenceDDL(
 func (t *tx) sequenceLocked(name string) *localSequence {
 	d := t.conn.db
 	if t.ddl != nil {
-		if seq := t.ddl.shadowSequences[name]; seq != nil {
-			return seq
-		}
-		if t.ddl.droppedSequences[name] {
-			return nil
+		if rec, ok := t.ddl.seqs.get(name); ok {
+			if rec.shadow != nil {
+				return rec.shadow
+			}
+			if rec.flags&ddlSeqDropped != 0 {
+				return nil
+			}
 		}
 	}
 	meta, live := d.catalog.Sequences[name], d.sequence(name)
@@ -2973,11 +3077,15 @@ func (t *tx) ownedSequencesLocked(table, column string) []string {
 		}
 	}
 	ddl := t.ensureDDLState()
-	for name, seq := range ddl.shadowSequences {
-		add(name, seq.table, seq.column)
-	}
+	ddl.seqs.each(func(key []byte, rec *ddlSeqRecord) bool {
+		if rec.shadow != nil {
+			add(byteview.String(key), rec.shadow.table, rec.shadow.column)
+		}
+		return true
+	})
 	for name, meta := range t.conn.db.catalog.Sequences {
-		if ddl.shadowSequences[name] == nil && !ddl.droppedSequences[name] {
+		rec, ok := ddl.seqs.get(name)
+		if !ok || (rec.shadow == nil && rec.flags&ddlSeqDropped == 0) {
 			add(name, meta.OwnerTable, meta.OwnerColumn)
 		}
 	}
@@ -2993,15 +3101,17 @@ func (t *tx) putSequenceLocked(seq *localSequence) {
 	name := seq.Name()
 	t.recordBaseSequenceLocked(name)
 	ddl := t.ensureDDLState()
-	delete(ddl.droppedSequences, name)
-	ddl.shadowSequences[name] = seq
+	rec := ddl.seqs.getOrAdd(name)
+	rec.flags &^= ddlSeqDropped
+	rec.shadow = seq
 }
 
 func (t *tx) dropSequenceLocked(name string) {
 	t.recordBaseSequenceLocked(name)
 	ddl := t.ensureDDLState()
-	delete(ddl.shadowSequences, name)
-	ddl.droppedSequences[name] = true
+	rec := ddl.seqs.getOrAdd(name)
+	rec.shadow = nil
+	rec.flags |= ddlSeqDropped
 }
 
 // alterSequenceLocked gives the transaction its own altered copy of a
@@ -3020,14 +3130,13 @@ func (t *tx) alterSequenceLocked(name string, restart bool, change func(sequence
 	}
 	t.recordBaseSequenceLocked(name)
 	ddl := t.ensureDDLState()
+	rec := ddl.seqs.getOrAdd(name)
 	if seq.Sequence == t.conn.db.sequence(name) {
-		base := ddl.baseSequences[name]
-		base.altered, base.state = true, at
-		ddl.baseSequences[name] = base
+		rec.base.altered, rec.base.state = true, at
 	}
 	altered := seq.with(next)
 	altered.restarted = altered.restarted || restart
-	ddl.shadowSequences[name] = altered
+	rec.shadow = altered
 	return nil
 }
 
@@ -3053,60 +3162,109 @@ func (t *tx) commitWithDDL() error {
 	}
 
 	ddl := t.ddl
-	// 1. Catalog-revision CAS conflict detection on all touched base tables, views, and sequences.
-	for name, base := range ddl.baseTables {
+	var casErr error
+	ddl.tables.each(func(key []byte, rec *ddlTableRecord) bool {
+		if rec.flags&ddlTableHasBase == 0 {
+			return true
+		}
+		name := byteview.String(key)
 		cur := d.tables[name]
-		if !base.existed {
+		if !rec.base.existed {
 			if cur != nil {
-				return fmt.Errorf("%w: table %q was created concurrently", ErrTransactionConflict, name)
+				casErr = fmt.Errorf("%w: table %q was created concurrently", ErrTransactionConflict, name)
+				return false
 			}
-			continue
+			return true
 		}
-		if cur == nil || cur != base.incarnation || cur.schemaRev != base.schemaRev {
-			return fmt.Errorf("%w: table %q schema was modified concurrently", ErrTransactionConflict, name)
+		if cur == nil || cur != rec.base.incarnation || cur.schemaRev != rec.base.schemaRev {
+			casErr = fmt.Errorf("%w: table %q schema was modified concurrently", ErrTransactionConflict, name)
+			return false
 		}
+		return true
+	})
+	if casErr != nil {
+		return casErr
 	}
-	for name, baseView := range ddl.baseViews {
-		if d.catalog.Views[name] != baseView {
-			return fmt.Errorf("%w: view %q was modified concurrently", ErrTransactionConflict, name)
+	ddl.views.each(func(key []byte, rec *ddlViewRecord) bool {
+		if rec.flags&ddlViewHasBase == 0 {
+			return true
 		}
-	}
-	for name, baseGraph := range ddl.basePropertyGraphs {
-		if d.catalog.PropertyGraphs[name] != baseGraph {
-			return fmt.Errorf("%w: property graph %q was modified concurrently", ErrTransactionConflict, name)
+		name := byteview.String(key)
+		if d.catalog.Views[name] != rec.base {
+			casErr = fmt.Errorf("%w: view %q was modified concurrently", ErrTransactionConflict, name)
+			return false
 		}
+		return true
+	})
+	if casErr != nil {
+		return casErr
 	}
-	for name, baseSeq := range ddl.baseSequences {
+	ddl.graphs.each(func(key []byte, rec *ddlPropGraphRecord) bool {
+		if rec.flags&ddlGraphHasBase == 0 {
+			return true
+		}
+		name := byteview.String(key)
+		if d.catalog.PropertyGraphs[name] != rec.base {
+			casErr = fmt.Errorf("%w: property graph %q was modified concurrently", ErrTransactionConflict, name)
+			return false
+		}
+		return true
+	})
+	if casErr != nil {
+		return casErr
+	}
+	ddl.seqs.each(func(key []byte, rec *ddlSeqRecord) bool {
+		if rec.flags&ddlSeqHasBase == 0 {
+			return true
+		}
+		name := byteview.String(key)
 		curSeq := d.catalog.Sequences[name]
-		if !baseSeq.existed {
+		if !rec.base.existed {
 			if curSeq != nil {
-				return fmt.Errorf("%w: sequence %q was created concurrently", ErrTransactionConflict, name)
+				casErr = fmt.Errorf("%w: sequence %q was created concurrently", ErrTransactionConflict, name)
+				return false
 			}
-			continue
+			return true
 		}
-		if curSeq == nil || curSeq.Version != baseSeq.version {
-			return fmt.Errorf("%w: sequence %q was modified concurrently", ErrTransactionConflict, name)
+		if curSeq == nil || curSeq.Version != rec.base.version {
+			casErr = fmt.Errorf("%w: sequence %q was modified concurrently", ErrTransactionConflict, name)
+			return false
 		}
+		return true
+	})
+	if casErr != nil {
+		return casErr
 	}
 	// Draws from an altered sequence wait until the commit is through.
 	merged := make(map[string]sequence.State)
-	for name, shadow := range ddl.shadowSequences {
-		base, live := ddl.baseSequences[name], d.sequence(name)
-		if !base.altered || live == nil || shadow.Sequence == live {
-			continue
+	var seqErr error
+	ddl.seqs.each(func(key []byte, rec *ddlSeqRecord) bool {
+		shadow := rec.shadow
+		if shadow == nil {
+			return true
+		}
+		name := byteview.String(key)
+		live := d.sequence(name)
+		if !rec.base.altered || live == nil || shadow.Sequence == live {
+			return true
 		}
 		if id, _ := shadow.ID(); !live.Is(id) {
-			continue // dropped and created again after the ALTER
+			return true // dropped and created again after the ALTER
 		}
 		live.Lock()
 		defer live.Unlock()
 		now := live.Position()
-		now.OwnerTable, now.OwnerColumn = base.state.OwnerTable, base.state.OwnerColumn
-		state, ok := shadow.Position().Merge(base.state, now, shadow.restarted)
+		now.OwnerTable, now.OwnerColumn = rec.base.state.OwnerTable, rec.base.state.OwnerColumn
+		state, ok := shadow.Position().Merge(rec.base.state, now, shadow.restarted)
 		if !ok {
-			return fmt.Errorf("%w: sequence %q was used or altered concurrently", ErrTransactionConflict, name)
+			seqErr = fmt.Errorf("%w: sequence %q was used or altered concurrently", ErrTransactionConflict, name)
+			return false
 		}
-		merged[name] = state
+		merged[string(key)] = state
+		return true
+	})
+	if seqErr != nil {
+		return seqErr
 	}
 
 	// 2. Serializable read-set checks on untouched existing tables.
@@ -3116,7 +3274,7 @@ func (t *tx) commitWithDDL() error {
 			if state == nil || (!state.serialReadCoarse && len(state.serialReadOrder) == 0) {
 				continue
 			}
-			if info, managed := ddl.tableInfo[name]; managed && info.originName == "" {
+			if info, managed := ddl.tableInfo(name); managed && info.originName == "" {
 				continue
 			}
 			readNames = append(readNames, name)
@@ -3125,7 +3283,7 @@ func (t *tx) commitWithDDL() error {
 		for _, name := range readNames {
 			state := t.tables[name]
 			origName := name
-			if info, managed := ddl.tableInfo[name]; managed && info.originName != "" {
+			if info, managed := ddl.tableInfo(name); managed && info.originName != "" {
 				origName = info.originName
 			}
 			tbl := d.tables[origName]
@@ -3179,7 +3337,7 @@ func (t *tx) commitWithDDL() error {
 		if state == nil {
 			continue
 		}
-		info, managed := ddl.tableInfo[name]
+		info, managed := ddl.tableInfo(name)
 		if !managed {
 			if !stateHasDirtyOverlay(state) {
 				continue
@@ -3252,20 +3410,20 @@ func (t *tx) commitWithDDL() error {
 
 	// Collect purely dropped original tables.
 	var dropOrigNames []string
-	if ddl.droppedOrigNames != nil {
-		ddl.droppedOrigNames.Iterate(func(origName []byte) bool {
-			if _, ok := d.tables[byteview.String(origName)]; ok {
-				dropOrigNames = append(dropOrigNames, string(origName))
+	ddl.tables.each(func(key []byte, rec *ddlTableRecord) bool {
+		if rec.flags&ddlTableDroppedOrig != 0 {
+			if _, ok := d.tables[byteview.String(key)]; ok {
+				dropOrigNames = append(dropOrigNames, string(key))
 			}
-			return true
-		})
-	}
+		}
+		return true
+	})
 	slices.Sort(dropOrigNames)
 
 	// Check if the entire transaction coalesced to a complete no-op!
-	hasViewChanges := len(ddl.createdViews) > 0 || len(ddl.droppedViews) > 0
-	hasPropertyGraphChanges := lenDDLNameSet(ddl.createdPropertyGraphs) > 0 || lenDDLNameSet(ddl.droppedPropertyGraphs) > 0
-	hasSeqChanges := len(ddl.shadowSequences) > 0 || len(ddl.droppedSequences) > 0
+	hasViewChanges := ddl.views.any(func(r *ddlViewRecord) bool { return r.flags&(ddlViewCreated|ddlViewDropped) != 0 })
+	hasPropertyGraphChanges := ddl.graphs.any(func(r *ddlPropGraphRecord) bool { return r.flags&(ddlGraphCreated|ddlGraphDropped) != 0 })
+	hasSeqChanges := ddl.seqs.any(func(r *ddlSeqRecord) bool { return r.shadow != nil || r.flags&ddlSeqDropped != 0 })
 	if len(ddlPlans) == 0 && len(dropOrigNames) == 0 && len(dmlOnlyDirty) == 0 && !hasViewChanges && !hasPropertyGraphChanges && !hasSeqChanges && t.distributedTarget == nil {
 		return nil
 	}
@@ -3490,17 +3648,27 @@ func (t *tx) commitWithDDL() error {
 		if d.catalog.Views == nil {
 			d.catalog.Views = make(map[string]*viewMeta)
 		}
-		for viewName := range ddl.droppedViews {
+		ddl.views.each(func(key []byte, rec *ddlViewRecord) bool {
+			if rec.flags&ddlViewDropped == 0 {
+				return true
+			}
+			viewName := byteview.String(key)
 			delete(d.catalog.Views, viewName)
 			if d.removeObjectGrantsLocked(viewName) {
 				grantsChanged = true
 			}
-		}
-		for viewName := range ddl.createdViews {
+			return true
+		})
+		ddl.views.each(func(key []byte, rec *ddlViewRecord) bool {
+			if rec.flags&ddlViewCreated == 0 {
+				return true
+			}
+			viewName := string(key)
 			if vm, ok := t.views[viewName]; ok && vm != nil {
 				d.catalog.Views[viewName] = vm
 			}
-		}
+			return true
+		})
 	}
 
 	// Apply persistent property graphs.
@@ -3511,30 +3679,32 @@ func (t *tx) commitWithDDL() error {
 		if d.propertyGraphs == nil {
 			d.propertyGraphs = make(map[string]*propertyGraph)
 		}
-		if ddl.droppedPropertyGraphs != nil {
-			ddl.droppedPropertyGraphs.Iterate(func(gName []byte) bool {
-				key := byteview.String(gName)
-				delete(d.catalog.PropertyGraphs, key)
-				delete(d.propertyGraphs, key)
+		ddl.graphs.each(func(key []byte, rec *ddlPropGraphRecord) bool {
+			if rec.flags&ddlGraphDropped == 0 {
 				return true
-			})
-		}
+			}
+			gName := byteview.String(key)
+			delete(d.catalog.PropertyGraphs, gName)
+			delete(d.propertyGraphs, gName)
+			return true
+		})
 		var pgCompileErr error
-		if ddl.createdPropertyGraphs != nil {
-			ddl.createdPropertyGraphs.Iterate(func(gName []byte) bool {
-				name := string(gName)
-				if gm, ok := t.propertyGraphs[name]; ok && gm != nil {
-					compiled, cErr := compilePropertyGraphFromMeta(name, gm)
-					if cErr != nil {
-						pgCompileErr = cErr
-						return false
-					}
-					d.catalog.PropertyGraphs[name] = gm
-					d.propertyGraphs[name] = compiled
-				}
+		ddl.graphs.each(func(key []byte, rec *ddlPropGraphRecord) bool {
+			if rec.flags&ddlGraphCreated == 0 {
 				return true
-			})
-		}
+			}
+			name := string(key)
+			if gm, ok := t.propertyGraphs[name]; ok && gm != nil {
+				compiled, cErr := compilePropertyGraphFromMeta(name, gm)
+				if cErr != nil {
+					pgCompileErr = cErr
+					return false
+				}
+				d.catalog.PropertyGraphs[name] = gm
+				d.propertyGraphs[name] = compiled
+			}
+			return true
+		})
 		if pgCompileErr != nil {
 			d.tables = savedTables
 			d.catalog.Tables = savedCatalogTables
@@ -3553,13 +3723,23 @@ func (t *tx) commitWithDDL() error {
 
 	// Apply sequences into d.catalog.Sequences.
 	var droppedSeqNames []string
-	for seqName := range ddl.droppedSequences {
-		if ddl.shadowSequences[seqName] == nil && d.catalog.Sequences[seqName] != nil {
-			delete(d.catalog.Sequences, seqName)
-			droppedSeqNames = append(droppedSeqNames, seqName)
+	ddl.seqs.each(func(key []byte, rec *ddlSeqRecord) bool {
+		if rec.flags&ddlSeqDropped == 0 || rec.shadow != nil {
+			return true
 		}
-	}
-	for seqName, shadow := range ddl.shadowSequences {
+		seqName := byteview.String(key)
+		if d.catalog.Sequences[seqName] != nil {
+			delete(d.catalog.Sequences, seqName)
+			droppedSeqNames = append(droppedSeqNames, string(key))
+		}
+		return true
+	})
+	ddl.seqs.each(func(key []byte, rec *ddlSeqRecord) bool {
+		shadow := rec.shadow
+		if shadow == nil {
+			return true
+		}
+		seqName := string(key)
 		state, ok := merged[seqName]
 		if !ok {
 			state = shadow.Position()
@@ -3571,7 +3751,8 @@ func (t *tx) commitWithDDL() error {
 		}
 		state.OwnerTable, state.OwnerColumn = shadow.table, shadow.column
 		d.catalog.Sequences[seqName] = &state
-	}
+		return true
+	})
 
 	// 8. Atomically persist the entire catalog cut!
 	published, persistErr := d.persistCatalogLocked()
@@ -3591,11 +3772,16 @@ func (t *tx) commitWithDDL() error {
 	}
 
 	_ = d.retireSequences(droppedSeqNames)
-	for seqName, shadow := range ddl.shadowSequences {
+	ddl.seqs.each(func(key []byte, rec *ddlSeqRecord) bool {
+		shadow := rec.shadow
+		if shadow == nil {
+			return true
+		}
+		seqName := string(key)
 		live, state := d.sequence(seqName), d.catalog.Sequences[seqName]
 		switch {
 		case shadow.Sequence == live:
-		case ddl.baseSequences[seqName].altered && live != nil && live.Is(state.ID):
+		case rec.base.altered && live != nil && live.Is(state.ID):
 			live.Reset(*state)
 		default:
 			if live != nil {
@@ -3603,7 +3789,8 @@ func (t *tx) commitWithDDL() error {
 			}
 			d.installSequence(seqName, *state)
 		}
-	}
+		return true
+	})
 
 	if grantsChanged {
 		d.publishRBACSnapshotLocked()

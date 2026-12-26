@@ -745,14 +745,16 @@ func wrongPropertyGraphObjectType(operation, name string, pos int) error {
 // tx property graph DDL mirrors view DDL inside transactions and savepoints.
 func (t *tx) recordBasePropertyGraphLocked(name string) {
 	ddl := t.ensureDDLState()
-	if _, recorded := ddl.basePropertyGraphs[name]; recorded {
+	rec := ddl.graphs.getOrAdd(name)
+	if rec.flags&ddlGraphHasBase != 0 {
 		return
 	}
+	rec.flags |= ddlGraphHasBase
 	if t.layoutEpoch != nil {
-		ddl.basePropertyGraphs[name] = t.layoutEpoch.propertyGraphs[name]
+		rec.base = t.layoutEpoch.propertyGraphs[name]
 		return
 	}
-	ddl.basePropertyGraphs[name] = t.conn.db.catalog.PropertyGraphs[name]
+	rec.base = t.conn.db.catalog.PropertyGraphs[name]
 }
 
 func (t *tx) ensurePropertyGraphsClonedLocked() map[string]*propertyGraphMeta {
@@ -825,8 +827,7 @@ func (t *tx) execPropertyGraphDDL(ctx context.Context, src string, tree *sqlast.
 		t.recordBasePropertyGraphLocked(drop.Name)
 		graphs := t.ensurePropertyGraphsClonedLocked()
 		delete(graphs, drop.Name)
-		deleteDDLNameSet(t.ddl.createdPropertyGraphs, drop.Name)
-		addDDLNameSet(&t.ddl.droppedPropertyGraphs, drop.Name)
+		t.ddl.markGraphDropped(drop.Name)
 		t.ddl.opCount++
 		return result{}, nil
 	}
@@ -875,8 +876,7 @@ func (t *tx) execPropertyGraphDDL(ctx context.Context, src string, tree *sqlast.
 	t.recordBaseTableLocked(p.Edges)
 	graphs := t.ensurePropertyGraphsClonedLocked()
 	graphs[p.Name] = propertyGraphMetaFromDef(p.SessionGraphDefinition)
-	addDDLNameSet(&t.ddl.createdPropertyGraphs, p.Name)
-	deleteDDLNameSet(t.ddl.droppedPropertyGraphs, p.Name)
+	t.ddl.markGraphCreated(p.Name)
 	t.ddl.opCount++
 	return result{}, nil
 }

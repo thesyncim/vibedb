@@ -256,12 +256,8 @@ func TestSota9TransactionAndStagedUnique(t *testing.T) {
 	t.Run("validate_unique_run_staged_shadows_write_set", func(t *testing.T) {
 		k100, _ := primaryScalarKey(int64(100))
 		k101, _ := primaryScalarKey(int64(101))
-		w := txWriteSet{
-			pending: map[string]*txMutation{
-				k100: {bytes: []byte(`{"id":100,"email":"dup_run@example.com"}`)},
-			},
-			order: []string{k100},
-		}
+		var w txWriteSet
+		w.insertValue(k100, txMutation{bytes: []byte(`{"id":100,"email":"dup_run@example.com"}`)})
 		state := &txTable{snapshot: snap, uniqueIndexes: metas, writes: w}
 		scope := &uniqueRunScope{
 			state:   state,

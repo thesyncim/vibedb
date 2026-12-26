@@ -2,46 +2,61 @@ package driver
 
 import "testing"
 
-func TestMutationPoolBudget(t *testing.T) {
-	var pool mutationPool
-	for range 64 {
-		pool.put(&txMutation{bytes: make([]byte, 1, 2048)})
+func TestWriteSetSlabReleaseOversized(t *testing.T) {
+	var w txWriteSet
+	const oversized = maxReusableMutations*2 + 64
+	w.reserve(oversized)
+	for i := range oversized {
+		var buf [8]byte
+		buf[0] = byte(i)
+		buf[1] = byte(i >> 8)
+		w.insertBytes(buf[:2], txMutation{bytes: make([]byte, 4)})
 	}
-	if pool.retained != 64<<10 || len(pool.entries) != 32 {
-		t.Fatalf("retained %d bytes in %d entries", pool.retained, len(pool.entries))
+	w.clear()
+	if w.count() != 0 {
+		t.Fatalf("count after clear = %d, want 0", w.count())
 	}
-	m := pool.take()
-	m.bytes = make([]byte, 1, 4096)
-	pool.put(m)
-	if pool.retained != 62<<10 || len(pool.entries) != 31 {
-		t.Fatal("oversized replacement retained or capacity charged incorrectly")
+	if cap(w.entries) > maxReusableMutations || cap(w.keySpans) > maxReusableMutations || cap(w.keyArena) > maxReusableKeyBytes {
+		t.Fatalf("oversized slab retained: entries=%d spans=%d keyArena=%d",
+			cap(w.entries), cap(w.keySpans), cap(w.keyArena))
 	}
-	for range 300 {
-		pool.put(new(txMutation))
-	}
-	if len(pool.entries) != 256 {
-		t.Fatal("empty rows bypassed entry limit")
+	if w.index != nil {
+		t.Fatalf("oversized index retained with %d slots", w.index.SlotCount())
 	}
 }
 
-func TestMutationPoolRepeatedBatch(t *testing.T) {
-	var state txTable
-	var rows [64]*txMutation
-	for i := range rows {
-		rows[i] = &txMutation{bytes: make([]byte, 1, i+1)}
-		state.writes.insert(string(rune(i+1)), rows[i])
+func TestWriteSetSlabTruncateAndReuse(t *testing.T) {
+	var w txWriteSet
+	var keys [64]string
+	for i := range keys {
+		keys[i] = string([]byte{byte('a' + i/16), byte('0' + i%16)})
 	}
-	if got := testing.AllocsPerRun(100, func() {
-		state.reusable = state.writes.recycle(state.reusable)
-		for _, want := range rows {
-			if state.reusable.take() != want {
-				t.Fatal("repeated batch lost row buffer")
-			}
+	// Warm once.
+	for i, k := range keys {
+		w.insertValue(k, txMutation{bytes: []byte{byte(i)}})
+	}
+	if err := w.truncate(16); err != nil {
+		t.Fatal(err)
+	}
+	if w.count() != 16 {
+		t.Fatalf("count after truncate(16) = %d, want 16", w.count())
+	}
+	for i, k := range keys {
+		got := w.has(k)
+		if got != (i < 16) {
+			t.Fatalf("has(%q) = %v, want %v", k, got, i < 16)
 		}
-		if state.reusable.retained != 0 {
-			t.Fatal("checked out buffers still charged")
+	}
+	w.reset(true)
+	if got := testing.AllocsPerRun(100, func() {
+		w.reset(true)
+		for i, k := range keys {
+			w.insertValue(k, txMutation{existed: i&1 == 0})
+		}
+		if err := w.truncate(32); err != nil {
+			t.Fatal(err)
 		}
 	}); got != 0 {
-		t.Fatalf("warm recycle allocated %v times", got)
+		t.Fatalf("warm slab insert/truncate/reset allocated %v times", got)
 	}
 }

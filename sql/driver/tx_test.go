@@ -249,10 +249,10 @@ func TestFailedFirstTransactionCommitMayLeaveEmptyTableResidue(t *testing.T) {
 	conflicts := &database.tables["docs"].conflicts
 	conflictRevision := conflicts.begin()
 	database.mu.Unlock()
+	var writes txWriteSet
+	writes.insertValue(`"broken"`, txMutation{bytes: []byte(`{"id":"broken"`)})
 	state := &txTable{
-		writes: txWriteSet{pending: map[string]*txMutation{
-			`"broken"`: {bytes: []byte(`{"id":"broken"`)},
-		}, order: []string{`"broken"`}},
+		writes:           writes,
 		conflicts:        conflicts,
 		conflictRevision: conflictRevision,
 	}
@@ -1038,7 +1038,8 @@ func TestTransactionDeleteRetainsOneBoundedExistenceScratch(t *testing.T) {
 		t.Fatalf("staged delete bytes = %d, want key-only %d", got, want)
 	}
 	retained := cap(state.existenceScratch)
-	for _, mutation := range state.writes.pending {
+	for i := range state.writes.count() {
+		_, mutation := state.writes.at(i)
 		retained += cap(mutation.document())
 		if mutation.document() != nil {
 			t.Fatal("DELETE retained a staged or BEGIN document")
@@ -1064,14 +1065,14 @@ func TestTransactionDeleteRetainsOneBoundedExistenceScratch(t *testing.T) {
 func TestFinishedTransactionReleasesRetainedState(t *testing.T) {
 	database := &database{}
 	connection := &conn{db: database}
+	var txWrites txWriteSet
+	txWrites.insertValue("key", txMutation{bytes: make([]byte, 1<<20)})
 	transaction := &tx{
 		conn: connection,
 		tables: map[string]*txTable{
 			"docs": {
-				name: "docs",
-				writes: txWriteSet{pending: map[string]*txMutation{
-					"key": {bytes: make([]byte, 1<<20)},
-				}, order: []string{"key"}},
+				name:           "docs",
+				writes:         txWrites,
 				validationTape: make([]vibejson.IndexEntry, 1024),
 			},
 		},
@@ -1207,14 +1208,14 @@ func TestTransactionOversizedValuesNeverEnterPendingState(t *testing.T) {
 
 func TestFailedStatementDoesNotPartiallyChangeTransactionOverlay(t *testing.T) {
 	original := []byte(`{"id":"existing","value":"original"}`)
+	var existingWrites txWriteSet
+	existingWrites.insertValue("existing", txMutation{
+		bytes:   append([]byte(nil), original...),
+		existed: true,
+	})
 	state := &txTable{
-		snapshot: &durable.Snapshot{},
-		writes: txWriteSet{pending: map[string]*txMutation{
-			"existing": {
-				bytes:   append([]byte(nil), original...),
-				existed: true,
-			},
-		}, order: []string{"existing"}},
+		snapshot:    &durable.Snapshot{},
+		writes:      existingWrites,
 		stagedBytes: len("existing") + len(original),
 	}
 	transaction := &tx{}
@@ -1232,19 +1233,19 @@ func TestFailedStatementDoesNotPartiallyChangeTransactionOverlay(t *testing.T) {
 	if !errors.Is(err, durable.ErrClosed) {
 		t.Fatalf("staging with closed BEGIN snapshot = %v, want ErrClosed", err)
 	}
-	if got := state.writes.pending["existing"]; got == nil ||
+	if got, ok := state.writes.get("existing"); !ok ||
 		string(got.document()) != string(original) ||
 		got.remove || !got.existed {
 		t.Fatalf("failed statement changed existing pending entry: %#v", got)
 	}
-	if _, exists := state.writes.pending["unreadable"]; exists {
+	if state.writes.has("unreadable") {
 		t.Fatal("failed statement installed its later pending entry")
 	}
-	if len(state.writes.order) != 1 || state.writes.order[0] != "existing" ||
+	if k, _ := state.writes.at(0); state.writes.count() != 1 || k != "existing" ||
 		state.stagedBytes != beforeBytes {
 		t.Fatalf(
-			"failed statement changed overlay accounting: order=%v bytes=%d want %d",
-			state.writes.order, state.stagedBytes, beforeBytes,
+			"failed statement changed overlay accounting: count=%d first=%q bytes=%d want %d",
+			state.writes.count(), k, state.stagedBytes, beforeBytes,
 		)
 	}
 	raw, found, readErr := state.appendRaw(nil, "existing")
@@ -1327,11 +1328,10 @@ func TestTransactionInsertCanReplacePendingDeleteAtBatchLimit(t *testing.T) {
 	); err != nil {
 		t.Fatalf("replacement INSERT at batch limit: %v", err)
 	}
-	if len(state.writes.order) != 1 || len(state.writes.pending) != 1 ||
-		state.writes.pending[keys[0]].remove {
+	if got, ok := state.writes.get(keys[0]); state.writes.count() != 1 || !ok || got.remove {
 		t.Fatalf(
-			"replacement changed distinct pending keys: order %d entries %d remove %v",
-			len(state.writes.order), len(state.writes.pending), state.writes.pending[keys[0]].remove,
+			"replacement changed distinct pending keys: count %d ok %v remove %v",
+			state.writes.count(), ok, got.remove,
 		)
 	}
 }
@@ -1422,11 +1422,11 @@ func beginRawDocsTransaction(
 
 func assertEmptyTransactionPending(t *testing.T, state *txTable) {
 	t.Helper()
-	if len(state.writes.pending) != 0 || len(state.writes.order) != 0 ||
+	if state.writes.count() != 0 ||
 		state.stagedBytes != 0 || cap(state.existenceScratch) != 0 {
 		t.Fatalf(
-			"failed oversized statement retained pending state: entries %d, order %d, bytes %d, scratch %d",
-			len(state.writes.pending), len(state.writes.order), state.stagedBytes,
+			"failed oversized statement retained pending state: count %d, bytes %d, scratch %d",
+			state.writes.count(), state.stagedBytes,
 			cap(state.existenceScratch),
 		)
 	}

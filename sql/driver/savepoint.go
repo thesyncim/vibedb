@@ -2,6 +2,8 @@ package driver
 
 import (
 	"fmt"
+
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // maxSavepointFrames bounds nested SAVEPOINT marks in one transaction. The
@@ -248,7 +250,7 @@ func (t *tx) savepointIndex(name string) (int, bool) {
 // mark that has not yet observed this key. Only overwrites of keys already in
 // the overlay need undo; keys appended after a mark are removed by truncating
 // order on ROLLBACK TO.
-func (t *tx) recordSavepointOverwrite(state *txTable, key string, entry *txMutation) {
+func (t *tx) recordSavepointOverwrite(state *txTable, key string, at int, entry *txMutation) {
 	if len(t.savepoints) == 0 || state == nil || entry == nil {
 		return
 	}
@@ -264,9 +266,9 @@ func (t *tx) recordSavepointOverwrite(state *txTable, key string, entry *txMutat
 			continue
 		}
 		// The caller's key can point into reusable statement scratch.
-		owned := ""
+		var owned string
 		if state.writes.spill == nil {
-			owned = state.writes.order[entry.at]
+			owned = byteview.String(state.writes.keyBytes(at))
 		} else {
 			owned = state.ownMutationKey(key)
 		}
@@ -282,7 +284,7 @@ func restoreSavepointTable(state *txTable, mark *savepointTableMark) error {
 	if state == nil || mark == nil {
 		return nil
 	}
-	if err := state.writes.truncate(mark.orderLen, state.reusable.put); err != nil {
+	if err := state.writes.truncate(mark.orderLen); err != nil {
 		return err
 	}
 	for key, previous := range mark.undo {
@@ -317,7 +319,7 @@ func cloneTxMutation(src *txMutation) *txMutation {
 	}
 	dst := &txMutation{
 		remove: src.remove, existed: src.existed,
-		conflictRevision: src.conflictRevision, at: src.at,
+		conflictRevision: src.conflictRevision,
 	}
 	if len(src.document()) != 0 {
 		dst.bytes = append([]byte(nil), src.document()...)

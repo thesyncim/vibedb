@@ -708,8 +708,8 @@ func (state *txTable) materializeCopyBulkSlab() error {
 		return err
 	}
 	holes := len(s.emitted)
-	if state.writes.spill == nil && state.writes.pending == nil {
-		state.writes.pending = make(map[string]*txMutation, s.rows)
+	if state.writes.spill == nil && state.writes.index == nil {
+		state.writes.reserve(s.rows)
 	}
 	keyArena := make([]byte, 0, s.rows*12)
 	docArena := make([]byte, 0, s.rows*88)
@@ -760,21 +760,7 @@ func (state *txTable) materializeCopyBulkSlab() error {
 	}
 	rev := state.statementRevision
 	if state.writes.spill == nil {
-		allKeys := string(keyArena)
-		muts := make([]txMutation, s.rows)
-		baseOrder := len(state.writes.order)
-		state.writes.order = slices.Grow(state.writes.order, s.rows)[:baseOrder+s.rows]
-		order := state.writes.order[baseOrder : baseOrder+s.rows]
-		pending := state.writes.pending
-		for r := range s.rows {
-			ks := allKeys[keyOffs[r]:keyOffs[r+1]]
-			m := &muts[r]
-			m.bytes = docArena[docOffs[r]:docOffs[r+1]:docOffs[r+1]]
-			m.conflictRevision = rev
-			m.at = baseOrder + r
-			pending[ks] = m
-			order[r] = ks
-		}
+		state.writes.appendBulk(keyArena, keyOffs, docArena, docOffs, s.rows, rev)
 		state.writes.delta += int64(s.rows)
 		state.stagedBytes += len(keyArena) + len(docArena)
 		if state.writes.count() > state.highWaterKeys {

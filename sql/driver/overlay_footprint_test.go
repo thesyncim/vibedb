@@ -64,16 +64,16 @@ func TestOverlayFootprint(t *testing.T) {
 	var docLen, docCap, keyLen, keyChunk, pendingLen, orderCap int
 	if err := c.Raw(func(dc any) error {
 		state := dc.(*conn).tx.tables["t"]
-		pendingLen, orderCap = len(state.writes.pending), cap(state.writes.order)
-		for _, key := range state.writes.order {
-			entry := state.writes.pending[key]
+		pendingLen, orderCap = len(state.writes.entries), cap(state.writes.keySpans)
+		for i := range state.writes.entries {
+			entry := &state.writes.entries[i]
 			docLen += len(entry.document())
 			docCap += cap(entry.document())
-			keyLen += len(key)
+			keyLen += int(state.writes.keySpans[i].len)
 		}
-		keyChunk = cap(state.keyChunk)
-		for _, chunk := range state.keyChunks {
-			keyChunk += cap(chunk)
+		keyChunk = cap(state.writes.keyArena)
+		if state.writes.index != nil {
+			keyChunk += state.writes.index.ArenaBytes()
 		}
 		return nil
 	}); err != nil {
