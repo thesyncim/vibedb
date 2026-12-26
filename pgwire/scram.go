@@ -474,12 +474,9 @@ func parseClientFirst(msg string) (clientFirst, error) {
 	first := clientFirst{gs2Header: flag + "," + authzid + ",", bare: bare}
 
 	attrs := scramAttributeScanner{text: bare}
-	name, username, err := attrs.next()
+	name, username, err := attrs.nextAttr()
 	if err != nil {
-		return clientFirst{}, scramAttributeError(name, err)
-	}
-	if name == 'm' {
-		return clientFirst{}, unsupportedSCRAMMandatoryExtension()
+		return clientFirst{}, err
 	}
 	// PostgreSQL clients commonly leave n= empty because the protocol startup
 	// packet already carries the authentication identity. A non-empty spelling
@@ -487,12 +484,9 @@ func parseClientFirst(msg string) (clientFirst, error) {
 	if name != 'n' || !validSCRAMName(username, true) {
 		return clientFirst{}, malformedSCRAM()
 	}
-	name, nonce, err := attrs.next()
+	name, nonce, err := attrs.nextAttr()
 	if err != nil {
-		return clientFirst{}, scramAttributeError(name, err)
-	}
-	if name == 'm' {
-		return clientFirst{}, unsupportedSCRAMMandatoryExtension()
+		return clientFirst{}, err
 	}
 	if name != 'r' || !validSCRAMNonce(nonce) {
 		return clientFirst{}, malformedSCRAM()
@@ -500,15 +494,12 @@ func parseClientFirst(msg string) (clientFirst, error) {
 	first.nonce = nonce
 	for {
 		var value string
-		name, value, err = attrs.next()
+		name, value, err = attrs.nextAttr()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return clientFirst{}, scramAttributeError(name, err)
-		}
-		if name == 'm' {
-			return clientFirst{}, unsupportedSCRAMMandatoryExtension()
+			return clientFirst{}, err
 		}
 		if isDefinedSCRAMAttribute(name) || value == "" {
 			return clientFirst{}, malformedSCRAM()
@@ -532,12 +523,9 @@ func parseClientFinal(msg, expectedNonce, gs2Header string) (proof []byte, witho
 	}
 
 	attrs := scramAttributeScanner{text: withoutProof}
-	name, binding, scanErr := attrs.next()
+	name, binding, scanErr := attrs.nextAttr()
 	if scanErr != nil {
-		return nil, "", scramAttributeError(name, scanErr)
-	}
-	if name == 'm' {
-		return nil, "", unsupportedSCRAMMandatoryExtension()
+		return nil, "", scanErr
 	}
 	if name != 'c' || binding == "" {
 		return nil, "", malformedSCRAM()
@@ -549,12 +537,9 @@ func parseClientFinal(msg, expectedNonce, gs2Header string) (proof []byte, witho
 				"it sent, which is what a stripped-mechanism downgrade looks like")
 	}
 
-	name, nonce, scanErr := attrs.next()
+	name, nonce, scanErr := attrs.nextAttr()
 	if scanErr != nil {
-		return nil, "", scramAttributeError(name, scanErr)
-	}
-	if name == 'm' {
-		return nil, "", unsupportedSCRAMMandatoryExtension()
+		return nil, "", scanErr
 	}
 	if name != 'r' || !validSCRAMNonce(nonce) {
 		return nil, "", malformedSCRAM()
@@ -568,26 +553,17 @@ func parseClientFinal(msg, expectedNonce, gs2Header string) (proof []byte, witho
 
 	for {
 		var value string
-		name, value, scanErr = attrs.next()
+		name, value, scanErr = attrs.nextAttr()
 		if errors.Is(scanErr, io.EOF) {
 			break
 		}
 		if scanErr != nil {
-			return nil, "", scramAttributeError(name, scanErr)
+			return nil, "", scanErr
 		}
-		switch name {
-		case 'm':
-			return nil, "", unsupportedSCRAMMandatoryExtension()
-		case 'p':
-			// CutLast above locates the real final proof, so seeing another
-			// proof here means the client sent it outside its designated slot.
+		// CutLast above locates the real final proof, so seeing another proof
+		// or any RFC 5802-defined attribute here is malformed.
+		if isDefinedSCRAMAttribute(name) || value == "" {
 			return nil, "", malformedSCRAM()
-		default:
-			// Every attribute defined by RFC 5802 has one designated position;
-			// only as-yet unassigned names are optional extensions.
-			if isDefinedSCRAMAttribute(name) || value == "" {
-				return nil, "", malformedSCRAM()
-			}
 		}
 	}
 
@@ -677,11 +653,12 @@ func validSCRAMName(value string, emptyOK bool) bool {
 	return true
 }
 
-func scramAttributeError(name byte, err error) error {
+func (s *scramAttributeScanner) nextAttr() (byte, string, error) {
+	name, value, err := s.next()
 	if name == 'm' {
-		return unsupportedSCRAMMandatoryExtension()
+		return name, "", unsupportedSCRAMMandatoryExtension()
 	}
-	return err
+	return name, value, err
 }
 
 func unsupportedSCRAMMandatoryExtension() error {

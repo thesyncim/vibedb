@@ -366,46 +366,32 @@ func (w *writer) errorResponse(e *pgError) {
 		w.fatalSent = true
 	}
 	w.begin(msgErrorResponse)
-	w.byte('S')
-	w.str(e.severity)
-	w.byte('V')
-	w.str(e.severity)
-	w.byte('C')
-	w.str(e.code)
-	w.byte('M')
-	w.str(truncateErrorField(e.message))
-	if e.detail != "" {
-		w.byte('D')
-		w.str(truncateErrorField(e.detail))
+	field := func(code byte, val string) {
+		if val != "" {
+			w.byte(code)
+			w.str(val)
+		}
 	}
-	if e.hint != "" {
-		w.byte('H')
-		w.str(truncateErrorField(e.hint))
+	optField := func(code byte, val string) {
+		if val != "" {
+			w.byte(code)
+			w.str(truncateErrorField(val))
+		}
 	}
-	if e.where != "" {
-		w.byte('W')
-		w.str(truncateErrorField(e.where))
-	}
+	field('S', e.severity)
+	field('V', e.severity)
+	field('C', e.code)
+	optField('M', e.message)
+	optField('D', e.detail)
+	optField('H', e.hint)
+	optField('W', e.where)
 	if e.position > 0 {
-		w.byte('P')
-		w.str(strconv.Itoa(e.position))
+		field('P', strconv.Itoa(e.position))
 	}
-	if e.schema != "" {
-		w.byte('s')
-		w.str(truncateErrorField(e.schema))
-	}
-	if e.table != "" {
-		w.byte('t')
-		w.str(truncateErrorField(e.table))
-	}
-	if e.column != "" {
-		w.byte('c')
-		w.str(truncateErrorField(e.column))
-	}
-	if e.constraint != "" {
-		w.byte('n')
-		w.str(truncateErrorField(e.constraint))
-	}
+	optField('s', e.schema)
+	optField('t', e.table)
+	optField('c', e.column)
+	optField('n', e.constraint)
 	w.byte(0)
 	w.end()
 }
@@ -500,28 +486,8 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		return asPGError(&settings.LimitError{What: "temporary file size", Setting: def.Name,
 			Limit: def.FormatInt(spill.Limit / 1024)})
 	}
-	if errors.Is(err, query.ErrResultBudget) ||
-		errors.Is(err, query.ErrIntermediateBudget) ||
-		errors.Is(err, query.ErrAggregateBudget) ||
-		errors.Is(err, query.ErrJoinPairBudget) ||
-		errors.Is(err, query.ErrWorkBudget) ||
-		errors.Is(err, query.ErrSpillBudget) ||
-		errors.Is(err, query.ErrSQLViewExpansionLimit) ||
-		errors.Is(err, sqldriver.ErrCatalogTooLarge) ||
-		errors.Is(err, sqldriver.ErrTooManyTables) ||
-		errors.Is(err, sqldriver.ErrTooManyViews) ||
-		errors.Is(err, sqldriver.ErrTooManyRetiredTables) ||
-		errors.Is(err, sqldriver.ErrTooManyStorageFiles) ||
-		errors.Is(err, sqldriver.ErrArgumentsTooLarge) ||
-		errors.Is(err, sqldriver.ErrTransactionTooLarge) ||
-		errors.Is(err, sqldriver.ErrJoinMaterializationTooLarge) ||
-		errors.Is(err, store.ErrTooLarge) ||
-		errors.Is(err, store.ErrCheckpointTooLarge) ||
-		errors.Is(err, durable.ErrBatchTooLarge) ||
-		errors.Is(err, durable.ErrDocumentTooLarge) ||
-		errors.Is(err, durable.ErrKeyTooLarge) ||
-		errors.Is(err, schemainstall.ErrBound) {
-		return newError(sqlstateProgramLimitExceeded, err.Error())
+	if code, ok := matchSQLState(err, sqlstateExactMappings); ok {
+		return newError(code, err.Error())
 	}
 	var undefinedColumn *sqlast.UndefinedColumnError
 	if errors.As(err, &undefinedColumn) {
@@ -538,106 +504,24 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	var integerRange *query.ScalarIntegerRangeError
 	switch {
 	case errors.Is(err, resourceguard.ErrMemoryWatermarkExceeded):
-		// A tripped watermark admitted nothing; the statement can be retried
-		// once the node's memory recovers.
 		return newError(sqlstateOutOfMemory, err.Error())
 	case errors.Is(err, resourceguard.ErrDiskWatermarkExceeded),
 		errors.Is(err, syscall.ENOSPC):
-		// ENOSPC reaches here from a large transaction's scratch file.
 		return newError(sqlstateDiskFull, err.Error())
 	case errors.Is(err, schemainstall.ErrConflict):
 		return newError(sqlstateSerializationFailure, err.Error())
 	case errors.Is(err, query.ErrCanceled):
 		return queryCanceled()
-	case errors.Is(err, query.ErrCardinalityViolation),
-		errors.Is(err, sqldriver.ErrMergeCardinality):
-		return newError(sqlstateCardinalityViolation, err.Error())
-	case errors.Is(err, query.ErrParameterType):
-		return newError(sqlstateDatatypeMismatch, err.Error())
-	case errors.Is(err, query.ErrScalarType):
-		return newError(sqlstateDatatypeMismatch, err.Error())
 	case errors.Is(err, query.ErrScalarDivisionByZero):
 		return newError(sqlstateDivisionByZero, "division by zero")
 	case errors.As(err, &integerRange):
 		return newError(sqlstateNumericValueOutOfRange, integerRange.Type.String()+" out of range")
-	case errors.Is(err, query.ErrScalarNumericRange):
-		return newError(sqlstateNumericValueOutOfRange, err.Error())
-	case errors.Is(err, query.ErrScalarInvalidText):
-		return newError(sqlstateInvalidTextRepresentation, err.Error())
-	case errors.Is(err, query.ErrUndefinedColumn):
-		return newError(sqlstateUndefinedColumn, err.Error())
-	case errors.Is(err, query.ErrAmbiguousColumn):
-		return newError(sqlstateAmbiguousColumn, err.Error())
-	case errors.Is(err, query.ErrInvalidPattern):
-		return newError(sqlstateInvalidParameterValue, err.Error())
-	case errors.Is(err, query.ErrWindowArgument):
-		return newError(sqlstateInvalidParameterValue, err.Error())
-	case errors.Is(err, query.ErrSetTreeArity):
-		return newError(sqlstateSyntaxError, err.Error())
-	case errors.Is(err, query.ErrSQLViewCycle),
-		errors.Is(err, sqldriver.ErrNotImmutable):
-		return newError(sqlstateInvalidObjectDefinition, err.Error())
-	case errors.Is(err, query.ErrSQLViewColumnArity),
-		errors.Is(err, sqldriver.ErrInvalidTableDefinition):
-		return newError(sqlstateInvalidTableDefinition, err.Error())
-	case errors.Is(err, sqldriver.ErrTableNotFound):
-		return newError(sqlstateUndefinedTable, err.Error())
-	case errors.Is(err, sqldriver.ErrViewNotFound):
-		return newError(sqlstateUndefinedTable, err.Error())
-	case errors.Is(err, sqldriver.ErrSequenceNotFound):
-		return newError(sqlstateUndefinedTable, err.Error())
-	case errors.Is(err, sqldriver.ErrSequenceExists):
-		return newError(sqlstateDuplicateTable, err.Error())
-	case errors.Is(err, sqldriver.ErrSequenceExhausted):
-		return newError(sqlstateSequenceGeneratorLimitExceeded, err.Error())
-	case errors.Is(err, sqldriver.ErrSequenceStateNotInitialized):
-		return newError(sqlstateObjectNotInPrereqState, err.Error())
-	case errors.Is(err, sqldriver.ErrSequenceValueOutOfRange):
-		return newError(sqlstateNumericValueOutOfRange, err.Error())
-	case errors.Is(err, sqldriver.ErrInvalidSequenceDefinition):
-		return newError(sqlstateInvalidParameterValue, err.Error())
 	case errors.Is(err, sqldriver.ErrIdentityAlwaysViolation):
 		return newError(sqlstateGeneratedAlways, err.Error()).
 			withHint("Use OVERRIDING SYSTEM VALUE to override.")
-	case errors.Is(err, sqldriver.ErrGeneratedColumnWrite):
-		return newError(sqlstateGeneratedAlways, err.Error())
-	case errors.Is(err, sqldriver.ErrTooManySequences):
-		return newError(sqlstateProgramLimitExceeded, err.Error())
 	case errors.Is(err, sqldriver.ErrViewChanged):
 		return newError(sqlstateFeatureNotSupported, err.Error()).
 			withHint("prepare the statement again so it binds the current view definition")
-	case errors.Is(err, sqldriver.ErrPermissionDenied):
-		return newError(sqlstateInsufficientPrivilege, err.Error())
-	case errors.Is(err, sqldriver.ErrMaterializedViewNotPopulated):
-		return newError(sqlstateObjectNotInPrereqState, err.Error())
-	case errors.Is(err, sqldriver.ErrMaterializedViewNotFound):
-		return newError(sqlstateUndefinedTable, err.Error())
-	case errors.Is(err, sqldriver.ErrMaterializedViewExists):
-		return newError(sqlstateDuplicateTable, err.Error())
-	case errors.Is(err, sqldriver.ErrRoleNotFound):
-		return newError(sqlstateUndefinedObject, err.Error())
-	case errors.Is(err, sqldriver.ErrRoleExists):
-		return newError(sqlstateDuplicateObject, err.Error())
-	case errors.Is(err, sqldriver.ErrRoleCycle):
-		return newError(sqlstateInvalidParameterValue, err.Error())
-	case errors.Is(err, sqldriver.ErrTooManyRoles):
-		return newError(sqlstateProgramLimitExceeded, err.Error())
-	case errors.Is(err, sqldriver.ErrTableExists):
-		return newError(sqlstateDuplicateTable, err.Error())
-	case errors.Is(err, sqldriver.ErrViewExists):
-		return newError(sqlstateDuplicateTable, err.Error())
-	case errors.Is(err, sqldriver.ErrPropertyGraphExists):
-		return newError(sqlstateDuplicateTable, err.Error())
-	case errors.Is(err, sqldriver.ErrPropertyGraphNotFound):
-		return newError(sqlstateUndefinedObject, err.Error())
-	case errors.Is(err, sqldriver.ErrTooManyPropertyGraphs):
-		return newError(sqlstateProgramLimitExceeded, err.Error())
-	case errors.Is(err, sqldriver.ErrDependentObjects):
-		return newError(sqlstateDependentObjectsStillExist, err.Error())
-	case errors.Is(err, sqldriver.ErrColumnExists):
-		return newError(sqlstateDuplicateColumn, err.Error())
-	case errors.Is(err, sqldriver.ErrDuplicateViewColumn):
-		return newError(sqlstateDuplicateColumn, err.Error())
 	case errors.Is(err, sqldriver.ErrWrongObjectType):
 		result := newError(sqlstateWrongObjectType, err.Error())
 		var hinted interface{ SQLHint() string }
@@ -645,62 +529,17 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 			result.withHint(hinted.SQLHint())
 		}
 		return result
-	case errors.Is(err, sqldriver.ErrIndexExists),
-		errors.Is(err, sqldriver.ErrConstraintExists):
-		return newError(sqlstateDuplicateObject, err.Error())
-	case errors.Is(err, sqldriver.ErrIndexNotFound),
-		errors.Is(err, sqldriver.ErrConstraintNotFound):
-		return newError(sqlstateUndefinedObject, err.Error())
-	case errors.Is(err, sqldriver.ErrIndexAmbiguous):
-		return newError(sqlstateAmbiguousAlias, err.Error())
-	case errors.Is(err, sqldriver.ErrDuplicatePrimaryKey),
-		errors.Is(err, sqldriver.ErrUniqueConstraint):
-		return newError(sqlstateUniqueViolation, err.Error())
-	case errors.Is(err, sqldriver.ErrForeignKeyViolation):
-		return newError(sqlstateForeignKeyViolation, err.Error())
-	case errors.Is(err, sqldriver.ErrInvalidForeignKey):
-		return newError(sqlstateInvalidForeignKey, err.Error())
 	case store.IsNotNullViolation(err):
 		return newError(sqlstateNotNullViolation, err.Error())
-	case errors.Is(err, store.ErrSchemaViolation),
-		errors.Is(err, sqldriver.ErrCheckViolation):
-		return newError(sqlstateCheckViolation, err.Error())
-	case errors.Is(err, sqldriver.ErrExclusionViolation):
-		return newError(sqlstateExclusionViolation, err.Error())
-	case errors.Is(err, store.ErrSchemaDefinition),
-		errors.Is(err, store.ErrIndexDefinition):
-		return newError(sqlstateInvalidObjectDefinition, err.Error())
-	case errors.Is(err, sqldriver.ErrTransactionConflict),
-		errors.Is(err, sqldriver.ErrSequenceBusy):
-		return newError(sqlstateSerializationFailure, err.Error())
-	case errors.Is(err, sqldriver.ErrTransactionFailed):
-		return newError(sqlstateFailedTransaction, err.Error())
-	case errors.Is(err, sqldriver.ErrSavepointNotFound):
-		return newError(sqlstateInvalidSavepointSpecification, err.Error())
-	case errors.Is(err, sqldriver.ErrTooManySavepoints):
-		return newError(sqlstateProgramLimitExceeded, err.Error())
-	case errors.Is(err, sqldriver.ErrNoTransaction):
-		return newError(sqlstateNoActiveTransaction, err.Error())
-	case errors.Is(err, sqldriver.ErrTransactionActive):
-		return newError(sqlstateActiveSQLTransaction, err.Error())
-	default:
-		if pe := mapDistributedTxnError(err); pe != nil {
-			return pe
-		}
 	}
-	switch {
-	case errors.Is(err, sqldriver.ErrCursorOpen):
-		return newError(sqlstateObjectNotInPrereqState, err.Error())
-	case errors.Is(err, sqldriver.ErrIndexBuildInProgress):
-		return newError(sqlstateObjectNotInPrereqState, err.Error())
-	case errors.Is(err, sqldriver.ErrReadOnlyTransaction):
-		return newError(sqlstateReadOnlyTransaction, err.Error())
-	case errors.Is(err, sqldriver.ErrDDLInTransaction):
-		return newError(sqlstateActiveSQLTransaction, err.Error())
-	case errors.Is(err, sqldriver.ErrUnsupportedIsolation),
-		errors.Is(err, sqldriver.ErrUpdatePrimaryKey),
-		errors.Is(err, sqldriver.ErrTransactionUnsupportedLane):
-		return newError(sqlstateFeatureNotSupported, err.Error())
+	if code, ok := matchSQLState(err, sqlstateRuntimeMappings); ok {
+		return newError(code, err.Error())
+	}
+	if pe := mapDistributedTxnError(err); pe != nil {
+		return pe
+	}
+	if code, ok := matchSQLState(err, sqlstatePostDistributedMappings); ok {
+		return newError(code, err.Error())
 	}
 	var unsupported *sqlast.FeatureNotSupportedError
 	if errors.As(err, &unsupported) {
@@ -814,6 +653,120 @@ func asPGErrorIn(err error, src string) *pgError {
 	return e
 }
 
+type sqlstateMapping struct {
+	target error
+	code   string
+}
+
+func matchSQLState(err error, table []sqlstateMapping) (string, bool) {
+	for _, m := range table {
+		if errors.Is(err, m.target) {
+			return m.code, true
+		}
+	}
+	return "", false
+}
+
+var sqlstateExactMappings = []sqlstateMapping{
+	{query.ErrResultBudget, sqlstateProgramLimitExceeded},
+	{query.ErrIntermediateBudget, sqlstateProgramLimitExceeded},
+	{query.ErrAggregateBudget, sqlstateProgramLimitExceeded},
+	{query.ErrJoinPairBudget, sqlstateProgramLimitExceeded},
+	{query.ErrWorkBudget, sqlstateProgramLimitExceeded},
+	{query.ErrSpillBudget, sqlstateProgramLimitExceeded},
+	{query.ErrSQLViewExpansionLimit, sqlstateProgramLimitExceeded},
+	{sqldriver.ErrCatalogTooLarge, sqlstateProgramLimitExceeded},
+	{sqldriver.ErrTooManyTables, sqlstateProgramLimitExceeded},
+	{sqldriver.ErrTooManyViews, sqlstateProgramLimitExceeded},
+	{sqldriver.ErrTooManyRetiredTables, sqlstateProgramLimitExceeded},
+	{sqldriver.ErrTooManyStorageFiles, sqlstateProgramLimitExceeded},
+	{sqldriver.ErrArgumentsTooLarge, sqlstateProgramLimitExceeded},
+	{sqldriver.ErrTransactionTooLarge, sqlstateProgramLimitExceeded},
+	{sqldriver.ErrJoinMaterializationTooLarge, sqlstateProgramLimitExceeded},
+	{store.ErrTooLarge, sqlstateProgramLimitExceeded},
+	{store.ErrCheckpointTooLarge, sqlstateProgramLimitExceeded},
+	{durable.ErrBatchTooLarge, sqlstateProgramLimitExceeded},
+	{durable.ErrDocumentTooLarge, sqlstateProgramLimitExceeded},
+	{durable.ErrKeyTooLarge, sqlstateProgramLimitExceeded},
+	{schemainstall.ErrBound, sqlstateProgramLimitExceeded},
+}
+
+var sqlstateRuntimeMappings = []sqlstateMapping{
+	{query.ErrCardinalityViolation, sqlstateCardinalityViolation},
+	{sqldriver.ErrMergeCardinality, sqlstateCardinalityViolation},
+	{query.ErrParameterType, sqlstateDatatypeMismatch},
+	{query.ErrScalarType, sqlstateDatatypeMismatch},
+	{query.ErrScalarNumericRange, sqlstateNumericValueOutOfRange},
+	{query.ErrScalarInvalidText, sqlstateInvalidTextRepresentation},
+	{query.ErrUndefinedColumn, sqlstateUndefinedColumn},
+	{query.ErrAmbiguousColumn, sqlstateAmbiguousColumn},
+	{query.ErrInvalidPattern, sqlstateInvalidParameterValue},
+	{query.ErrWindowArgument, sqlstateInvalidParameterValue},
+	{query.ErrSetTreeArity, sqlstateSyntaxError},
+	{query.ErrSQLViewCycle, sqlstateInvalidObjectDefinition},
+	{sqldriver.ErrNotImmutable, sqlstateInvalidObjectDefinition},
+	{query.ErrSQLViewColumnArity, sqlstateInvalidTableDefinition},
+	{sqldriver.ErrInvalidTableDefinition, sqlstateInvalidTableDefinition},
+	{sqldriver.ErrTableNotFound, sqlstateUndefinedTable},
+	{sqldriver.ErrViewNotFound, sqlstateUndefinedTable},
+	{sqldriver.ErrSequenceNotFound, sqlstateUndefinedTable},
+	{sqldriver.ErrSequenceExists, sqlstateDuplicateTable},
+	{sqldriver.ErrSequenceExhausted, sqlstateSequenceGeneratorLimitExceeded},
+	{sqldriver.ErrSequenceStateNotInitialized, sqlstateObjectNotInPrereqState},
+	{sqldriver.ErrSequenceValueOutOfRange, sqlstateNumericValueOutOfRange},
+	{sqldriver.ErrInvalidSequenceDefinition, sqlstateInvalidParameterValue},
+	{sqldriver.ErrGeneratedColumnWrite, sqlstateGeneratedAlways},
+	{sqldriver.ErrTooManySequences, sqlstateProgramLimitExceeded},
+	{sqldriver.ErrPermissionDenied, sqlstateInsufficientPrivilege},
+	{sqldriver.ErrMaterializedViewNotPopulated, sqlstateObjectNotInPrereqState},
+	{sqldriver.ErrMaterializedViewNotFound, sqlstateUndefinedTable},
+	{sqldriver.ErrMaterializedViewExists, sqlstateDuplicateTable},
+	{sqldriver.ErrRoleNotFound, sqlstateUndefinedObject},
+	{sqldriver.ErrRoleExists, sqlstateDuplicateObject},
+	{sqldriver.ErrRoleCycle, sqlstateInvalidParameterValue},
+	{sqldriver.ErrTooManyRoles, sqlstateProgramLimitExceeded},
+	{sqldriver.ErrTableExists, sqlstateDuplicateTable},
+	{sqldriver.ErrViewExists, sqlstateDuplicateTable},
+	{sqldriver.ErrPropertyGraphExists, sqlstateDuplicateTable},
+	{sqldriver.ErrPropertyGraphNotFound, sqlstateUndefinedObject},
+	{sqldriver.ErrTooManyPropertyGraphs, sqlstateProgramLimitExceeded},
+	{sqldriver.ErrDependentObjects, sqlstateDependentObjectsStillExist},
+	{sqldriver.ErrColumnExists, sqlstateDuplicateColumn},
+	{sqldriver.ErrDuplicateViewColumn, sqlstateDuplicateColumn},
+	{sqldriver.ErrIndexExists, sqlstateDuplicateObject},
+	{sqldriver.ErrConstraintExists, sqlstateDuplicateObject},
+	{sqldriver.ErrIndexNotFound, sqlstateUndefinedObject},
+	{sqldriver.ErrConstraintNotFound, sqlstateUndefinedObject},
+	{sqldriver.ErrIndexAmbiguous, sqlstateAmbiguousAlias},
+	{sqldriver.ErrDuplicatePrimaryKey, sqlstateUniqueViolation},
+	{sqldriver.ErrUniqueConstraint, sqlstateUniqueViolation},
+	{sqldriver.ErrForeignKeyViolation, sqlstateForeignKeyViolation},
+	{sqldriver.ErrInvalidForeignKey, sqlstateInvalidForeignKey},
+	{store.ErrSchemaViolation, sqlstateCheckViolation},
+	{sqldriver.ErrCheckViolation, sqlstateCheckViolation},
+	{sqldriver.ErrExclusionViolation, sqlstateExclusionViolation},
+	{store.ErrSchemaDefinition, sqlstateInvalidObjectDefinition},
+	{store.ErrIndexDefinition, sqlstateInvalidObjectDefinition},
+	{sqldriver.ErrTransactionConflict, sqlstateSerializationFailure},
+	{sqldriver.ErrSequenceBusy, sqlstateSerializationFailure},
+	{sqldriver.ErrTransactionFailed, sqlstateFailedTransaction},
+	{sqldriver.ErrSavepointNotFound, sqlstateInvalidSavepointSpecification},
+	{sqldriver.ErrTooManySavepoints, sqlstateProgramLimitExceeded},
+	{sqldriver.ErrNoTransaction, sqlstateNoActiveTransaction},
+	{sqldriver.ErrTransactionActive, sqlstateActiveSQLTransaction},
+}
+
+var sqlstatePostDistributedMappings = []sqlstateMapping{
+	{sqldriver.ErrCursorOpen, sqlstateObjectNotInPrereqState},
+	{sqldriver.ErrIndexBuildInProgress, sqlstateObjectNotInPrereqState},
+	{sqldriver.ErrReadOnlyTransaction, sqlstateReadOnlyTransaction},
+	{sqldriver.ErrDDLInTransaction, sqlstateActiveSQLTransaction},
+	{sqldriver.ErrUnsupportedIsolation, sqlstateFeatureNotSupported},
+	{sqldriver.ErrUpdatePrimaryKey, sqlstateFeatureNotSupported},
+	{sqldriver.ErrTransactionUnsupportedLane, sqlstateFeatureNotSupported},
+}
+
+// validSQLState reports whether code is a five-character ASCII SQLSTATE.
 func validSQLState(code string) bool {
 	if len(code) != 5 {
 		return false

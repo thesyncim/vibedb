@@ -61,17 +61,54 @@ type catalogTableMeta struct {
 	ForeignKeys []catalogForeignKeyMeta
 }
 
-func (tm *catalogTableMeta) findColumn(name string) (int, bool) {
-	if tm.colIdx != nil {
-		idx, ok := tm.colIdx.GetString(name)
-		return int(idx), ok
+func findIndexed[T any](items []T, idx *bytemap.Table[uint32], target string, name func(*T) string) (int, bool) {
+	if idx != nil {
+		i, ok := idx.GetString(target)
+		return int(i), ok
 	}
-	for i := range tm.Columns {
-		if tm.Columns[i].Name == name {
+	for i := range items {
+		if name(&items[i]) == target {
 			return i, true
 		}
 	}
 	return -1, false
+}
+
+func ensureSliceIdx[T any](items []T, idx **bytemap.Table[uint32], name func(*T) string) {
+	if *idx != nil || len(items) <= catalogMetaIndexThreshold {
+		return
+	}
+	tbl := bytemap.NewTable[uint32](len(items))
+	for i := range items {
+		tbl.PutString(name(&items[i]), uint32(i))
+	}
+	*idx = tbl
+}
+
+func deleteIndexedAt[T any](items []T, idx *bytemap.Table[uint32], i int, name func(*T) string) []T {
+	last := len(items) - 1
+	if idx != nil {
+		idx.DeleteString(name(&items[i]))
+	}
+	if i < last {
+		items[i] = items[last]
+		if idx != nil {
+			idx.PutString(name(&items[i]), uint32(i))
+		}
+	}
+	var zero T
+	items[last] = zero
+	return items[:last]
+}
+
+func colMetaName(c *catalogColumnMeta) string  { return c.Name }
+func tableMetaName(t *catalogTableMeta) string { return t.Name }
+func seqMetaName(s *catalogSequenceMeta) string {
+	return s.Name
+}
+
+func (tm *catalogTableMeta) findColumn(name string) (int, bool) {
+	return findIndexed(tm.Columns, tm.colIdx, name, colMetaName)
 }
 
 func (tm *catalogTableMeta) columnByName(name string) (catalogColumnMeta, bool) {
@@ -80,17 +117,6 @@ func (tm *catalogTableMeta) columnByName(name string) (catalogColumnMeta, bool) 
 		return catalogColumnMeta{}, false
 	}
 	return tm.Columns[idx], true
-}
-
-func (tm *catalogTableMeta) ensureColIndex() {
-	if tm.colIdx != nil || len(tm.Columns) <= catalogMetaIndexThreshold {
-		return
-	}
-	idx := bytemap.NewTable[uint32](len(tm.Columns))
-	for i := range tm.Columns {
-		idx.PutString(tm.Columns[i].Name, uint32(i))
-	}
-	tm.colIdx = idx
 }
 
 func (tm *catalogTableMeta) setColumn(cm catalogColumnMeta) {
@@ -103,28 +129,14 @@ func (tm *catalogTableMeta) setColumn(cm catalogColumnMeta) {
 	if tm.colIdx != nil {
 		tm.colIdx.PutString(cm.Name, i)
 	} else {
-		tm.ensureColIndex()
+		ensureSliceIdx(tm.Columns, &tm.colIdx, colMetaName)
 	}
 }
 
 func (tm *catalogTableMeta) deleteColumn(name string) {
-	i, ok := tm.findColumn(name)
-	if !ok {
-		return
+	if i, ok := tm.findColumn(name); ok {
+		tm.Columns = deleteIndexedAt(tm.Columns, tm.colIdx, i, colMetaName)
 	}
-	last := len(tm.Columns) - 1
-	if tm.colIdx != nil {
-		tm.colIdx.DeleteString(name)
-	}
-	if i < last {
-		moved := tm.Columns[last]
-		tm.Columns[i] = moved
-		if tm.colIdx != nil {
-			tm.colIdx.PutString(moved.Name, uint32(i))
-		}
-	}
-	tm.Columns[last] = catalogColumnMeta{}
-	tm.Columns = tm.Columns[:last]
 }
 
 func (tm *catalogTableMeta) renameColumn(oldName, newName string) {
@@ -205,27 +217,7 @@ func newCatalogMetadataRegistry() *catalogMetadataRegistry {
 }
 
 func (r *catalogMetadataRegistry) findTableLocked(name string) (int, bool) {
-	if r.tableIdx != nil {
-		idx, ok := r.tableIdx.GetString(name)
-		return int(idx), ok
-	}
-	for i := range r.tables {
-		if r.tables[i].Name == name {
-			return i, true
-		}
-	}
-	return -1, false
-}
-
-func (r *catalogMetadataRegistry) ensureTableIdxLocked() {
-	if r.tableIdx != nil || len(r.tables) <= catalogMetaIndexThreshold {
-		return
-	}
-	idx := bytemap.NewTable[uint32](len(r.tables))
-	for i := range r.tables {
-		idx.PutString(r.tables[i].Name, uint32(i))
-	}
-	r.tableIdx = idx
+	return findIndexed(r.tables, r.tableIdx, name, tableMetaName)
 }
 
 func (r *catalogMetadataRegistry) putTableLocked(tm catalogTableMeta) int {
@@ -238,49 +230,17 @@ func (r *catalogMetadataRegistry) putTableLocked(tm catalogTableMeta) int {
 	if r.tableIdx != nil {
 		r.tableIdx.PutString(tm.Name, uint32(i))
 	} else {
-		r.ensureTableIdxLocked()
+		ensureSliceIdx(r.tables, &r.tableIdx, tableMetaName)
 	}
 	return i
 }
 
 func (r *catalogMetadataRegistry) deleteTableAtLocked(i int) {
-	last := len(r.tables) - 1
-	if r.tableIdx != nil {
-		r.tableIdx.DeleteString(r.tables[i].Name)
-	}
-	if i < last {
-		moved := r.tables[last]
-		r.tables[i] = moved
-		if r.tableIdx != nil {
-			r.tableIdx.PutString(moved.Name, uint32(i))
-		}
-	}
-	r.tables[last] = catalogTableMeta{}
-	r.tables = r.tables[:last]
+	r.tables = deleteIndexedAt(r.tables, r.tableIdx, i, tableMetaName)
 }
 
 func (r *catalogMetadataRegistry) findSequenceLocked(name string) (int, bool) {
-	if r.seqIdx != nil {
-		idx, ok := r.seqIdx.GetString(name)
-		return int(idx), ok
-	}
-	for i := range r.seqs {
-		if r.seqs[i].Name == name {
-			return i, true
-		}
-	}
-	return -1, false
-}
-
-func (r *catalogMetadataRegistry) ensureSeqIdxLocked() {
-	if r.seqIdx != nil || len(r.seqs) <= catalogMetaIndexThreshold {
-		return
-	}
-	idx := bytemap.NewTable[uint32](len(r.seqs))
-	for i := range r.seqs {
-		idx.PutString(r.seqs[i].Name, uint32(i))
-	}
-	r.seqIdx = idx
+	return findIndexed(r.seqs, r.seqIdx, name, seqMetaName)
 }
 
 func (r *catalogMetadataRegistry) putSequenceLocked(seq catalogSequenceMeta) {
@@ -293,24 +253,12 @@ func (r *catalogMetadataRegistry) putSequenceLocked(seq catalogSequenceMeta) {
 	if r.seqIdx != nil {
 		r.seqIdx.PutString(seq.Name, uint32(i))
 	} else {
-		r.ensureSeqIdxLocked()
+		ensureSliceIdx(r.seqs, &r.seqIdx, seqMetaName)
 	}
 }
 
 func (r *catalogMetadataRegistry) deleteSequenceAtLocked(i int) {
-	last := len(r.seqs) - 1
-	if r.seqIdx != nil {
-		r.seqIdx.DeleteString(r.seqs[i].Name)
-	}
-	if i < last {
-		moved := r.seqs[last]
-		r.seqs[i] = moved
-		if r.seqIdx != nil {
-			r.seqIdx.PutString(moved.Name, uint32(i))
-		}
-	}
-	r.seqs[last] = catalogSequenceMeta{}
-	r.seqs = r.seqs[:last]
+	r.seqs = deleteIndexedAt(r.seqs, r.seqIdx, i, seqMetaName)
 }
 
 func (srv *Server) recordCatalogDDL(src string) {
@@ -515,38 +463,30 @@ func pathsToColumnNames(paths []*sqlast.PathExpr) []string {
 	return out
 }
 
-func (r *catalogMetadataRegistry) allocateOwnedSequenceNameLocked(tableName, colName string) string {
-	base := tableName + "_" + colName + "_seq"
-	if _, exists := r.findSequenceLocked(base); !exists {
-		return base
-	}
-	for suffix := 1; ; suffix++ {
-		candidate := fmt.Sprintf("%s%d", base, suffix)
-		if _, exists := r.findSequenceLocked(candidate); !exists {
-			return candidate
-		}
-	}
-}
-
-func (r *catalogMetadataRegistry) allocateUniqueNameLocked(tm *catalogTableMeta, tableName string, cols []string) string {
-	base := fmt.Sprintf("%s_%s_key", tableName, strings.Join(cols, "_"))
-	exists := func(cand string) bool {
-		for _, u := range tm.Uniques {
-			if u.Name == cand {
-				return true
-			}
-		}
-		return false
-	}
+func allocateCatalogName(base, sep string, exists func(string) bool) string {
 	if !exists(base) {
 		return base
 	}
 	for suffix := 1; ; suffix++ {
-		cand := fmt.Sprintf("%s%d", base, suffix)
+		cand := fmt.Sprintf("%s%s%d", base, sep, suffix)
 		if !exists(cand) {
 			return cand
 		}
 	}
+}
+
+func (r *catalogMetadataRegistry) allocateOwnedSequenceNameLocked(tableName, colName string) string {
+	return allocateCatalogName(tableName+"_"+colName+"_seq", "", func(cand string) bool {
+		_, exists := r.findSequenceLocked(cand)
+		return exists
+	})
+}
+
+func (r *catalogMetadataRegistry) allocateUniqueNameLocked(tm *catalogTableMeta, tableName string, cols []string) string {
+	base := fmt.Sprintf("%s_%s_key", tableName, strings.Join(cols, "_"))
+	return allocateCatalogName(base, "", func(cand string) bool {
+		return slices.ContainsFunc(tm.Uniques, func(u catalogUniqueMeta) bool { return u.Name == cand })
+	})
 }
 
 func (r *catalogMetadataRegistry) allocateCheckNameLocked(tm *catalogTableMeta, tableName, colName string) string {
@@ -554,44 +494,16 @@ func (r *catalogMetadataRegistry) allocateCheckNameLocked(tm *catalogTableMeta, 
 	if colName != "" {
 		base = tableName + "_" + colName + "_check"
 	}
-	exists := func(cand string) bool {
-		for _, c := range tm.Checks {
-			if c.Name == cand {
-				return true
-			}
-		}
-		return false
-	}
-	if !exists(base) {
-		return base
-	}
-	for suffix := 1; ; suffix++ {
-		cand := fmt.Sprintf("%s%d", base, suffix)
-		if !exists(cand) {
-			return cand
-		}
-	}
+	return allocateCatalogName(base, "", func(cand string) bool {
+		return slices.ContainsFunc(tm.Checks, func(c catalogCheckMeta) bool { return c.Name == cand })
+	})
 }
 
 func (r *catalogMetadataRegistry) allocateForeignKeyNameLocked(tm *catalogTableMeta, tableName string, cols []string) string {
 	base := fmt.Sprintf("%s_%s_fkey", tableName, strings.Join(cols, "_"))
-	exists := func(cand string) bool {
-		for _, fk := range tm.ForeignKeys {
-			if fk.Name == cand {
-				return true
-			}
-		}
-		return false
-	}
-	if !exists(base) {
-		return base
-	}
-	for suffix := 1; ; suffix++ {
-		cand := fmt.Sprintf("%s_%d", base, suffix)
-		if !exists(cand) {
-			return cand
-		}
-	}
+	return allocateCatalogName(base, "_", func(cand string) bool {
+		return slices.ContainsFunc(tm.ForeignKeys, func(fk catalogForeignKeyMeta) bool { return fk.Name == cand })
+	})
 }
 
 func (r *catalogMetadataRegistry) applyCreateTableLocked(ct *sqlast.CreateTableStmt) {
@@ -944,9 +856,9 @@ func (r *catalogMetadataRegistry) applyAlterSequenceLocked(as *sqlast.AlterSeque
 
 func catalogSequenceTypeBounds(dataType string) (int64, int64) {
 	switch {
-	case eqUpperASCII(dataType, "SMALLINT"):
+	case eqFoldASCIIUpper(dataType, "SMALLINT"):
 		return math.MinInt16, math.MaxInt16
-	case eqUpperASCII(dataType, "INTEGER"):
+	case eqFoldASCIIUpper(dataType, "INTEGER"):
 		return math.MinInt32, math.MaxInt32
 	default:
 		return math.MinInt64, math.MaxInt64
@@ -955,9 +867,9 @@ func catalogSequenceTypeBounds(dataType string) (int64, int64) {
 
 func catalogSequenceNumericPrecision(dataType string) string {
 	switch {
-	case eqUpperASCII(dataType, "SMALLINT"):
+	case eqFoldASCIIUpper(dataType, "SMALLINT"):
 		return "16"
-	case eqUpperASCII(dataType, "INTEGER"):
+	case eqFoldASCIIUpper(dataType, "INTEGER"):
 		return "32"
 	default:
 		return "64"

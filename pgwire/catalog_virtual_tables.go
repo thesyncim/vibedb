@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -144,6 +145,39 @@ func findCatalogColIndex(cols []column, name string) (int, bool) {
 	return -1, false
 }
 
+func resolveCatalogPredIdxs(allCols []column, preds []virtualCatalogPred) ([]int, bool) {
+	predIdxs := make([]int, len(preds))
+	for i, pred := range preds {
+		idx, exists := findCatalogColIndex(allCols, pred.col)
+		if !exists {
+			return nil, false
+		}
+		predIdxs[i] = idx
+	}
+	return predIdxs, true
+}
+
+func catalogPredMatches(val string, valid bool, pred virtualCatalogPred) bool {
+	if pred.isNullCheck {
+		return pred.negated != !valid
+	}
+	return valid && (pred.negated == (val != pred.val))
+}
+
+func normalizeCatalogColName(col string) string {
+	if dot := strings.LastIndexByte(col, '.'); dot >= 0 {
+		col = col[dot+1:]
+	}
+	return asciiLowerIfUpper(strings.Trim(col, `"`))
+}
+
+func boolWord(v bool, trueWord, falseWord string) string {
+	if v {
+		return trueWord
+	}
+	return falseWord
+}
+
 func resolveCatalogProjection(allCols []column, q *virtualCatalogQuery) ([]column, []int, bool) {
 	if q.star {
 		idxs := make([]int, len(allCols))
@@ -265,34 +299,23 @@ func (s *session) virtualCatalogRows(q virtualCatalogQuery, describe bool) (*fix
 		return nil, false, nil
 	}
 
-	predIdxs := make([]int, len(q.preds))
-	for i, pred := range q.preds {
-		idx, exists := findCatalogColIndex(allCols, pred.col)
-		if !exists {
-			return nil, false, nil
-		}
-		predIdxs[i] = idx
+	predIdxs, ok := resolveCatalogPredIdxs(allCols, q.preds)
+	if !ok {
+		return nil, false, nil
 	}
 
 	nrows := table.rowCount()
 	matched := make([]int, 0, nrows)
 	for r := range nrows {
-		ok := true
+		match := true
 		for pi, pred := range q.preds {
 			c := table.cell(r, predIdxs[pi])
-			if pred.isNullCheck {
-				if pred.negated == !c.valid {
-					ok = false
-					break
-				}
-				continue
-			}
-			if !c.valid || (pred.negated && c.val == pred.val) || (!pred.negated && c.val != pred.val) {
-				ok = false
+			if !catalogPredMatches(c.val, c.valid, pred) {
+				match = false
 				break
 			}
 		}
-		if ok {
+		if match {
 			matched = append(matched, r)
 		}
 	}
@@ -321,33 +344,20 @@ func filterSortProjectFixedRows(allCols []column, allRows [][]*string, q *virtua
 	if len(allCols) == 0 {
 		return nil, false, nil
 	}
-	predIdxs := make([]int, len(q.preds))
-	for i, pred := range q.preds {
-		idx, exists := findCatalogColIndex(allCols, pred.col)
-		if !exists {
-			return nil, false, nil
-		}
-		predIdxs[i] = idx
+	predIdxs, ok := resolveCatalogPredIdxs(allCols, q.preds)
+	if !ok {
+		return nil, false, nil
 	}
 	filtered := make([][]*string, 0, len(allRows))
 	for _, row := range allRows {
 		match := true
 		for pi, pred := range q.preds {
-			idx := predIdxs[pi]
-			if pred.isNullCheck {
-				isNull := row[idx] == nil
-				if pred.negated == isNull {
-					match = false
-					break
-				}
-				continue
+			p := row[predIdxs[pi]]
+			var val string
+			if p != nil {
+				val = *p
 			}
-			if row[idx] == nil {
-				match = false
-				break
-			}
-			val := *row[idx]
-			if (pred.negated && val == pred.val) || (!pred.negated && val != pred.val) {
+			if !catalogPredMatches(val, p != nil, pred) {
 				match = false
 				break
 			}
@@ -603,11 +613,7 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 			} else {
 				colExpr = item
 			}
-			if dot := strings.LastIndexByte(colExpr, '.'); dot >= 0 {
-				colExpr = colExpr[dot+1:]
-			}
-			colExpr = asciiLowerIfUpper(strings.Trim(colExpr, `"`))
-			q.proj = append(q.proj, virtualCatalogProj{col: colExpr, alias: alias})
+			q.proj = append(q.proj, virtualCatalogProj{col: normalizeCatalogColName(colExpr), alias: alias})
 		}
 	}
 
@@ -647,20 +653,12 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 				continue
 			}
 			if hasSuffixFoldASCIIUpper(clause, " IS NOT NULL") {
-				col := strings.TrimSpace(clause[:len(clause)-len(" IS NOT NULL")])
-				if dot := strings.LastIndexByte(col, '.'); dot >= 0 {
-					col = col[dot+1:]
-				}
-				col = asciiLowerIfUpper(strings.Trim(col, `"`))
+				col := normalizeCatalogColName(strings.TrimSpace(clause[:len(clause)-len(" IS NOT NULL")]))
 				q.preds = append(q.preds, virtualCatalogPred{col: col, isNullCheck: true, negated: true})
 				continue
 			}
 			if hasSuffixFoldASCIIUpper(clause, " IS NULL") {
-				col := strings.TrimSpace(clause[:len(clause)-len(" IS NULL")])
-				if dot := strings.LastIndexByte(col, '.'); dot >= 0 {
-					col = col[dot+1:]
-				}
-				col = asciiLowerIfUpper(strings.Trim(col, `"`))
+				col := normalizeCatalogColName(strings.TrimSpace(clause[:len(clause)-len(" IS NULL")]))
 				q.preds = append(q.preds, virtualCatalogPred{col: col, isNullCheck: true})
 				continue
 			}
@@ -684,11 +682,7 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 			} else if _, err := strconv.ParseInt(val, 10, 64); err != nil {
 				return virtualCatalogQuery{}, false
 			}
-			if dot := strings.LastIndexByte(col, '.'); dot >= 0 {
-				col = col[dot+1:]
-			}
-			col = asciiLowerIfUpper(strings.Trim(col, `"`))
-			q.preds = append(q.preds, virtualCatalogPred{col: col, val: val, negated: negated})
+			q.preds = append(q.preds, virtualCatalogPred{col: normalizeCatalogColName(col), val: val, negated: negated})
 		}
 	}
 	if orderPart != "" {
@@ -698,11 +692,7 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 		}
 		fields := strings.Fields(first)
 		if len(fields) >= 1 {
-			col := fields[0]
-			if dot := strings.LastIndexByte(col, '.'); dot >= 0 {
-				col = col[dot+1:]
-			}
-			q.orderCol = asciiLowerIfUpper(strings.Trim(col, `"`))
+			q.orderCol = normalizeCatalogColName(fields[0])
 			if len(fields) >= 2 && eqFoldASCIIUpper(fields[1], "DESC") {
 				q.orderDesc = true
 			}
@@ -809,6 +799,18 @@ func buildStatStatementsTable(srv *Server) ([]column, catalogRowBuilder) {
 	return cols, b
 }
 
+func parseSequenceCellInt64(cell query.Cell) (int64, bool) {
+	if val, ok := cell.Int64(); ok {
+		return val, true
+	}
+	if !cell.IsNull() {
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(string(cell.JSON())), 10, 64); err == nil {
+			return parsed, true
+		}
+	}
+	return 0, false
+}
+
 func (s *session) probeSequenceCurrval(name string) (int64, bool) {
 	if s == nil || s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
 		return 0, false
@@ -828,16 +830,7 @@ func (s *session) probeSequenceCurrval(name string) (int64, bool) {
 	if !rows.Next() {
 		return 0, false
 	}
-	cell := rows.Cell(0)
-	if val, ok := cell.Int64(); ok {
-		return val, true
-	}
-	if !cell.IsNull() {
-		if parsed, err := strconv.ParseInt(strings.TrimSpace(string(cell.JSON())), 10, 64); err == nil {
-			return parsed, true
-		}
-	}
-	return 0, false
+	return parseSequenceCellInt64(rows.Cell(0))
 }
 
 func (s *session) probeSequenceLastValues(meta *catalogMetadataSnapshot) []catalogSequenceMeta {
@@ -857,14 +850,7 @@ func (s *session) probeSequenceLastValues(meta *catalogMetadataSnapshot) []catal
 		qErr := stmt.QueryInto(ctx, nil, &rows)
 		if qErr == nil {
 			if rows.Next() {
-				cell := rows.Cell(0)
-				val, ok := cell.Int64()
-				if !ok && !cell.IsNull() {
-					if parsed, pErr := strconv.ParseInt(strings.TrimSpace(string(cell.JSON())), 10, 64); pErr == nil {
-						val, ok = parsed, true
-					}
-				}
-				if ok {
+				if val, ok := parseSequenceCellInt64(rows.Cell(0)); ok {
 					if !seq.restarted || val != seq.preRestartLast {
 						seq.HasLast = true
 						seq.LastValue = val
@@ -909,10 +895,6 @@ func buildSequenceCatalogTable(
 		)
 		b := newCatalogRowBuilder(len(cols), len(seqs))
 		for _, seq := range seqs {
-			cycleStr := "false"
-			if seq.Cycle {
-				cycleStr = "true"
-			}
 			b.add("public")
 			b.add(seq.Name)
 			b.add(user)
@@ -921,7 +903,7 @@ func buildSequenceCatalogTable(
 			b.addInt64(seq.MinValue)
 			b.addInt64(seq.MaxValue)
 			b.addInt64(seq.IncrementBy)
-			b.add(cycleStr)
+			b.add(boolWord(seq.Cycle, "true", "false"))
 			b.addInt64(seq.CacheSize)
 			if seq.HasLast {
 				b.addInt64(seq.LastValue)
@@ -947,10 +929,6 @@ func buildSequenceCatalogTable(
 		)
 		b := newCatalogRowBuilder(len(cols), len(seqs))
 		for _, seq := range seqs {
-			cycleOpt := "NO"
-			if seq.Cycle {
-				cycleOpt = "YES"
-			}
 			b.add(database)
 			b.add("public")
 			b.add(seq.Name)
@@ -962,7 +940,7 @@ func buildSequenceCatalogTable(
 			b.addInt64(seq.MinValue)
 			b.addInt64(seq.MaxValue)
 			b.addInt64(seq.IncrementBy)
-			b.add(cycleOpt)
+			b.add(boolWord(seq.Cycle, "YES", "NO"))
 		}
 		return cols, b
 	default:
@@ -1141,31 +1119,20 @@ func buildVirtualCatalogTableWithMeta(
 		for _, t := range tables {
 			tm, hasTM := meta.tableByName(t.Name)
 			for i, c := range t.Columns {
-				nullable := "YES"
-				if c.Required {
-					nullable = "NO"
-				}
 				colName := strings.TrimPrefix(c.Path, "/")
 				var colDefault, idGen, genExpr string
-				var hasDefault, hasIDGen, hasGenExpr bool
 				isIdentity := "NO"
 				isGenerated := "NEVER"
 				if hasTM {
 					if cm, ok := tm.columnByName(colName); ok {
-						if cm.DefaultSQL != "" {
-							colDefault, hasDefault = cm.DefaultSQL, true
-						}
+						colDefault = cm.DefaultSQL
 						if cm.IsIdentity {
 							isIdentity = "YES"
-							if cm.IdentityGeneration != "" {
-								idGen, hasIDGen = cm.IdentityGeneration, true
-							}
+							idGen = cm.IdentityGeneration
 						}
 						if cm.IsGenerated {
 							isGenerated = "ALWAYS"
-							if cm.GenerationExpr != "" {
-								genExpr, hasGenExpr = cm.GenerationExpr, true
-							}
+							genExpr = cm.GenerationExpr
 						}
 					}
 				}
@@ -1174,13 +1141,13 @@ func buildVirtualCatalogTableWithMeta(
 				b.add(t.Name)
 				b.add(colName)
 				b.addInt64(int64(i + 1))
-				b.addOpt(colDefault, hasDefault)
-				b.add(nullable)
+				b.addOpt(colDefault, colDefault != "")
+				b.add(boolWord(c.Required, "NO", "YES"))
 				b.add(asciiLowerIfUpper(c.Types.String()))
 				b.add(isIdentity)
-				b.addOpt(idGen, hasIDGen)
+				b.addOpt(idGen, idGen != "")
 				b.add(isGenerated)
-				b.addOpt(genExpr, hasGenExpr)
+				b.addOpt(genExpr, genExpr != "")
 			}
 		}
 		return cols, b
@@ -1336,14 +1303,10 @@ func buildVirtualCatalogTableWithMeta(
 			if t.MaterializedView != nil {
 				continue
 			}
-			hasIdx := "false"
-			if len(t.Indexes) > 0 || t.PrimaryKey != "" {
-				hasIdx = "true"
-			}
 			b.add("public")
 			b.add(t.Name)
 			b.add(user)
-			b.add(hasIdx)
+			b.add(boolWord(len(t.Indexes) > 0 || t.PrimaryKey != "", "true", "false"))
 		}
 		return cols, b
 	case "pg_catalog.pg_views", "pg_views":
@@ -1363,20 +1326,12 @@ func buildVirtualCatalogTableWithMeta(
 			if t.MaterializedView == nil {
 				continue
 			}
-			hasIdx := "false"
-			if len(t.Indexes) > 0 {
-				hasIdx = "true"
-			}
-			populated := "false"
-			if t.MaterializedView.Populated {
-				populated = "true"
-			}
 			b.add("public")
 			b.add(t.Name)
 			b.add(user)
 			b.addNull()
-			b.add(hasIdx)
-			b.add(populated)
+			b.add(boolWord(len(t.Indexes) > 0, "true", "false"))
+			b.add(boolWord(t.MaterializedView.Populated, "true", "false"))
 			b.add(t.MaterializedView.Query)
 		}
 		return cols, b

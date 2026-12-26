@@ -302,6 +302,14 @@ func isTransactionShowParameter(name string) bool {
 	}
 }
 
+func singleTextResult(col, val, tag string) *fixedResult {
+	return &fixedResult{
+		cols: []column{{name: col, typ: typeText}},
+		rows: [][]*string{{strPtr(val)}},
+		tag:  tag,
+	}
+}
+
 // showResult builds the one-row, one-column result SHOW returns.
 func (s *session) showResult(name string) (*fixedResult, error) {
 	// Outside a block each statement is a transaction of its own, begun
@@ -312,14 +320,14 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 		if inBlock {
 			on = s.transactionReadOnly
 		}
-		return &fixedResult{cols: textCols("transaction_read_only"), rows: [][]*string{{strPtr(boolSetting(on))}}, tag: "SHOW"}, nil
+		return singleTextResult("transaction_read_only", boolSetting(on), "SHOW"), nil
 	}
 	if eqFoldASCIIUpper(name, "TRANSACTION_DEFERRABLE") {
 		on := s.boolParam("default_transaction_deferrable")
 		if inBlock {
 			on = s.transactionDeferrable
 		}
-		return &fixedResult{cols: textCols("transaction_deferrable"), rows: [][]*string{{strPtr(boolSetting(on))}}, tag: "SHOW"}, nil
+		return singleTextResult("transaction_deferrable", boolSetting(on), "SHOW"), nil
 	}
 	if eqFoldASCIIUpper(name, "TRANSACTION_ISOLATION") {
 		isoRaw, _ := s.getParamView("default_transaction_isolation")
@@ -327,10 +335,10 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 		if inBlock {
 			level, uncommitted = s.transactionIsolation, s.transactionUncommitted
 		}
-		return &fixedResult{cols: textCols("transaction_isolation"), rows: [][]*string{{strPtr(isolationName(level, uncommitted))}}, tag: "SHOW"}, nil
+		return singleTextResult("transaction_isolation", isolationName(level, uncommitted), "SHOW"), nil
 	}
 	if eqFoldASCIIUpper(name, "WAL_SYNC_METHOD") {
-		return &fixedResult{cols: textCols("wal_sync_method"), rows: [][]*string{{strPtr(pageio.EffectiveWALSyncMethod().String())}}, tag: "SHOW"}, nil
+		return singleTextResult("wal_sync_method", pageio.EffectiveWALSyncMethod().String(), "SHOW"), nil
 	}
 	if eqFoldASCIIUpper(name, "ALL") {
 		result := &fixedResult{
@@ -378,12 +386,7 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 			return nil, unrecognizedParameter(name)
 		}
 	}
-	value := s.getParam(canonical)
-	return &fixedResult{
-		cols: []column{{name: canonical, typ: typeText}},
-		rows: [][]*string{{strPtr(value)}},
-		tag:  "SHOW",
-	}, nil
+	return singleTextResult(canonical, s.getParam(canonical), "SHOW"), nil
 }
 
 func strPtr(s string) *string { return &s }
