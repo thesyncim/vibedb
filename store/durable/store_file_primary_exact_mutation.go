@@ -698,11 +698,13 @@ func (c *Table) emitPrimaryExactTermDelta(
 	add bool,
 ) (bool, error) {
 	entryIdx := epoch.lookupTermEntry(chainHash, indexID, term)
+	var entry *primaryExactTermEntry
 	postingID := primaryExactNilIdx
 	var bits uint64
 	resolved := false
 	if entryIdx != primaryExactNilIdx {
-		postingID = epoch.lookupPosting(entryIdx, tileID)
+		entry = epoch.termEntries.at(entryIdx)
+		postingID = epoch.lookupPostingEntry(entry, entryIdx, tileID)
 		if postingID != primaryExactNilIdx {
 			if recIdx := pendingPostingHead(epoch, prepared, postingID); recIdx != primaryExactNilIdx {
 				record := epoch.termRecords.at(recIdx)
@@ -741,14 +743,15 @@ func (c *Table) emitPrimaryExactTermDelta(
 		if !ok {
 			return false, nil
 		}
+		entry = epoch.termEntries.at(entryIdx)
 	}
 	if postingID == primaryExactNilIdx {
-		postingID, ok = epoch.reservePostingMiss(entryIdx, tileID)
+		postingID, ok = epoch.reservePostingMissEntry(entry, entryIdx, tileID)
 		if !ok {
 			return false, nil
 		}
 	}
-	recIdx, ok := epoch.allocTermRecord()
+	recIdx, ok := epoch.allocTermRecordReady()
 	if !ok {
 		return false, nil
 	}
@@ -1705,11 +1708,12 @@ func (c *Table) preparePrimaryExactDeltaRaw(
 	tileLookedUp := false
 	tileEntryIdx := primaryExactNilIdx
 	rebase := uint64(0)
+	mayHaveRebase := epoch.mayHaveRebase.Load()
 	ensureTile := func() uint32 {
 		if !tileLookedUp {
 			tileLookedUp = true
 			tileEntryIdx = epoch.lookupTileEntry(tileID)
-			if tileEntryIdx != primaryExactNilIdx && epoch.mayHaveRebase.Load() {
+			if tileEntryIdx != primaryExactNilIdx && mayHaveRebase {
 				rebase = epoch.rebaseFrom(pendingTileHead(epoch, prepared, tileEntryIdx), ^uint64(0))
 			}
 		}
@@ -1719,7 +1723,7 @@ func (c *Table) preparePrimaryExactDeltaRaw(
 	emitTerm := func(
 		indexID int, term []byte, add bool,
 	) (bool, error) {
-		if epoch.mayHaveRebase.Load() {
+		if mayHaveRebase {
 			ensureTile()
 		}
 		route := storeio.IndexTermRouteHash(c.storeID, term)
