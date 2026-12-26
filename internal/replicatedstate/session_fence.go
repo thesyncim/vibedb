@@ -72,17 +72,18 @@ func appendSessionFence(dst []byte, f sessionFence) ([]byte, error) {
 		return dst, ErrSessionCorrupt
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, sessionFenceBytes)...)
+	dst = appendZeroBytes(dst, sessionFenceBytes)
 	raw := dst[start:]
 	copy(raw[:8], "VDBFENCE")
 	for i, v := range [...]uint64{f.routing, f.generation, f.start, f.end, f.refs} {
 		binary.LittleEndian.PutUint64(raw[8+i*8:16+i*8], v)
 	}
 	copy(raw[48:80], f.origin[:])
-	h := sha256.New()
-	_, _ = h.Write(sessionFenceDomain)
-	_, _ = h.Write(raw[:80])
-	_ = h.Sum(raw[80:80])
+	var material [len("vibedb/session-fence\x00") + 80]byte
+	n := copy(material[:], sessionFenceDomain)
+	copy(material[n:], raw[:80])
+	digest := sha256.Sum256(material[:n+80])
+	copy(raw[80:], digest[:])
 	return dst, nil
 }
 
@@ -185,12 +186,40 @@ func accountSessionFencePlan(state State, snapshot pointSnapshot, plan commandPl
 	return plan, nil
 }
 
+type sessionFenceRemoval struct {
+	key   [18]byte
+	count uint64
+}
+
 // sessionFenceAccount accumulates the fence references of every stored slot
 // one entry removes or replaces, so each historical fence row is rewritten
 // once however many sessions the entry touches.
 type sessionFenceAccount struct {
-	removals map[[18]byte]uint64
+	inline   [8]sessionFenceRemoval
+	nInline  int
+	overflow []sessionFenceRemoval
 	delta    sessionFenceDelta
+}
+
+func (a *sessionFenceAccount) addRemoval(key [18]byte) {
+	for i := range a.nInline {
+		if a.inline[i].key == key {
+			a.inline[i].count++
+			return
+		}
+	}
+	if a.nInline < len(a.inline) {
+		a.inline[a.nInline] = sessionFenceRemoval{key: key, count: 1}
+		a.nInline++
+		return
+	}
+	for i := range a.overflow {
+		if a.overflow[i].key == key {
+			a.overflow[i].count++
+			return
+		}
+	}
+	a.overflow = append(a.overflow, sessionFenceRemoval{key: key, count: 1})
 }
 
 func (a *sessionFenceAccount) removeSession(state State, snapshot pointSnapshot, victim sessionReclaimVictim) error {
@@ -230,10 +259,7 @@ func (a *sessionFenceAccount) removeSlot(state State, snapshot pointSnapshot, ke
 	if slot.RoutingVersion == state.Binding.RoutingVersion && slot.RouteGeneration == state.Binding.RouteGeneration {
 		return nil
 	}
-	if a.removals == nil {
-		a.removals = make(map[[18]byte]uint64)
-	}
-	a.removals[sessionFenceKey(slot.RoutingVersion, slot.RouteGeneration)]++
+	a.addRemoval(sessionFenceKey(slot.RoutingVersion, slot.RouteGeneration))
 	a.delta.historicalSlotsRemoved++
 	return nil
 }
@@ -245,16 +271,23 @@ func (a *sessionFenceAccount) appendRows(
 	snapshot pointSnapshot,
 	rows []transactionRowMutation,
 ) ([]transactionRowMutation, error) {
-	if len(a.removals) == 0 {
+	if a.nInline == 0 {
 		return rows, nil
 	}
-	keys := make([][18]byte, 0, len(a.removals))
-	for key := range a.removals {
-		keys = append(keys, key)
+	var removals []sessionFenceRemoval
+	if len(a.overflow) == 0 {
+		removals = a.inline[:a.nInline]
+	} else {
+		removals = make([]sessionFenceRemoval, 0, a.nInline+len(a.overflow))
+		removals = append(removals, a.inline[:a.nInline]...)
+		removals = append(removals, a.overflow...)
 	}
-	slices.SortFunc(keys, func(left, right [18]byte) int { return bytes.Compare(left[:], right[:]) })
-	for _, key := range keys {
-		count := a.removals[key]
+	slices.SortFunc(removals, func(left, right sessionFenceRemoval) int {
+		return bytes.Compare(left.key[:], right.key[:])
+	})
+	for _, entry := range removals {
+		key := entry.key
+		count := entry.count
 		f, err := sessionFenceAt(snapshot, state, binary.BigEndian.Uint64(key[2:10]), binary.BigEndian.Uint64(key[10:18]))
 		if err != nil || f.refs < count {
 			return rows, ErrSessionCorrupt

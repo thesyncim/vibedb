@@ -72,7 +72,7 @@ func AppendReplicatedTransactionReadValue(
 	}
 	start := len(dst)
 	total := replicatedTransactionReadValueHeaderBytes + recordBytes + payloadBytes
-	dst = append(dst, make([]byte, total)...)
+	dst = appendZeroReplicatedBytes(dst, total)
 	out := dst[start:]
 	out[0] = byte(value.Kind)
 	if value.Complete {

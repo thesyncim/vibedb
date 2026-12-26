@@ -66,7 +66,7 @@ func AppendSnapshotArtifactCursor(
 		}
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
+	dst = appendZeroBytes(dst, total)
 	frame := dst[start:]
 	copy(frame[0:8], snapshotArtifactCursorMagic[:])
 	binary.LittleEndian.PutUint16(frame[8:10], snapshotArtifactCursorFormat)

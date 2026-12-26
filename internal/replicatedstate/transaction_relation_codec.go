@@ -178,7 +178,7 @@ func appendTransactionRelationPayload(
 		return dst, ErrCodecAlias
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
+	dst = appendZeroBytes(dst, total)
 	frame := dst[start:]
 	copy(frame[:8], transactionRelationPayloadMagic[:])
 	binary.LittleEndian.PutUint16(frame[8:10], transactionCodecSentinel)

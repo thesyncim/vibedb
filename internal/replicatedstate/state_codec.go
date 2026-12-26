@@ -28,6 +28,7 @@ const (
 	stateExecutionSessionHeaderBytes  = 680
 	stateReclaimFloorHeaderBytes      = 688
 	recordChecksumLen                 = sha256.Size
+	stackRecordChecksumBytes          = 1024
 )
 
 var (
@@ -320,9 +321,7 @@ func appendStateWithConf(dst []byte, state State, conf []byte) ([]byte, error) {
 		return dst, ErrCodecAlias
 	}
 	start := len(dst)
-	dst = slices.Grow(dst, total)
-	dst = dst[:start+total]
-	clear(dst[start:])
+	dst = appendZeroBytes(dst, total)
 	frame := dst[start:]
 	copy(frame[0:8], stateMagic[:])
 	binary.LittleEndian.PutUint16(frame[8:10], stateCodecFormat)
@@ -729,28 +728,52 @@ func validateStateRecord(state State) error {
 	return nil
 }
 
-func sealRecord(frame, domain []byte) {
+func appendZeroBytes(dst []byte, n int) []byte {
+	start := len(dst)
+	dst = slices.Grow(dst, n)[:start+n]
+	clear(dst[start:])
+	return dst
+}
+
+func recordChecksum(frame, domain []byte) [sha256.Size]byte {
+	payloadLen := len(frame) - recordChecksumLen
+	total := len(domain) + payloadLen
+	if total <= stackRecordChecksumBytes {
+		var buf [stackRecordChecksumBytes]byte
+		n := copy(buf[:], domain)
+		copy(buf[n:], frame[:payloadLen])
+		return sha256.Sum256(buf[:total])
+	}
 	h := sha256.New()
 	_, _ = h.Write(domain)
-	_, _ = h.Write(frame[:len(frame)-recordChecksumLen])
-	_ = h.Sum(frame[len(frame)-recordChecksumLen : len(frame)-recordChecksumLen])
+	_, _ = h.Write(frame[:payloadLen])
+	var digest [sha256.Size]byte
+	_ = h.Sum(digest[:0])
+	return digest
+}
+
+func sealRecord(frame, domain []byte) {
+	digest := recordChecksum(frame, domain)
+	copy(frame[len(frame)-recordChecksumLen:], digest[:])
 }
 
 func verifyRecord(frame, domain []byte) bool {
 	if len(frame) < recordChecksumLen {
 		return false
 	}
-	h := sha256.New()
-	_, _ = h.Write(domain)
-	_, _ = h.Write(frame[:len(frame)-recordChecksumLen])
-	var want [sha256.Size]byte
-	_ = h.Sum(want[:0])
+	want := recordChecksum(frame, domain)
 	return bytes.Equal(want[:], frame[len(frame)-recordChecksumLen:])
 }
 
 func allZero(src []byte) bool {
-	for _, b := range src {
-		if b != 0 {
+	i := 0
+	for ; i+8 <= len(src); i += 8 {
+		if binary.LittleEndian.Uint64(src[i:]) != 0 {
+			return false
+		}
+	}
+	for ; i < len(src); i++ {
+		if src[i] != 0 {
 			return false
 		}
 	}

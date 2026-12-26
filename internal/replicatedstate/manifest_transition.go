@@ -133,7 +133,7 @@ func AppendManifestTransition(dst []byte, t ManifestTransition) ([]byte, error) 
 		return dst, fmt.Errorf("%w: record bound", ErrManifestTransition)
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
+	dst = appendZeroBytes(dst, total)
 	frame := dst[start:]
 	copy(frame[:8], manifestTransitionMagic[:])
 	binary.LittleEndian.PutUint16(frame[8:10], manifestTransitionFormat)
@@ -632,7 +632,8 @@ func appendManifestOverlay(dst []byte, overlay manifestOverlay) ([]byte, error) 
 		return dst, ErrManifestTransition
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, manifestOverlayHeaderBytes)...)
+	dst = slices.Grow(dst, manifestOverlaySize(overlay))
+	dst = appendZeroBytes(dst, manifestOverlayHeaderBytes)
 	frame := dst[start:]
 	binary.LittleEndian.PutUint16(frame[0:2], manifestOverlayFormat)
 	binary.LittleEndian.PutUint16(frame[2:4], uint16(len(overlay.relations)))
@@ -649,7 +650,7 @@ func appendManifestOverlay(dst []byte, overlay manifestOverlay) ([]byte, error) 
 		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(relation.Name)))
 		dst = append(dst, relation.Name...)
 		at := len(dst)
-		dst = append(dst, make([]byte, manifestRelationBlockBytes)...)
+		dst = appendZeroBytes(dst, manifestRelationBlockBytes)
 		putManifestRelationBlock(dst[at:], relation.ManifestRelation)
 		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(relation.indexes)))
 		for _, index := range relation.indexes {
@@ -669,7 +670,7 @@ func appendManifestOverlay(dst []byte, overlay manifestOverlay) ([]byte, error) 
 			}
 		}
 	}
-	dst = append(dst, make([]byte, recordChecksumLen)...)
+	dst = appendZeroBytes(dst, recordChecksumLen)
 	if len(dst)-start != manifestOverlaySize(overlay) {
 		panic("replicatedstate: manifest overlay size diverged")
 	}

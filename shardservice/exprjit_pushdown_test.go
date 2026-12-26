@@ -2,11 +2,14 @@ package shardservice
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math"
 	"math/rand/v2"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb/internal/codec"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"github.com/thesyncim/vibedb/internal/exprjit"
 )
 
@@ -205,6 +208,35 @@ func TestShardExprJITPushdownParityAndSecurity(t *testing.T) {
 		}
 	}); a != 0 {
 		t.Fatalf("MergePartialAggInto warm allocs: got %.2f, want 0", a)
+	}
+}
+
+func TestMergePartialAggsRejectsNegativeUCT1Count(t *testing.T) {
+	keys := []int64{1}
+	sums := []int64{10}
+	cnts := []int64{-1}
+	cols := [3]codec.UnifiedColumn{
+		{Kind: codec.UnifiedInt64, Ints: keys},
+		{Kind: codec.UnifiedInt64, Ints: sums},
+		{Kind: codec.UnifiedInt64, Ints: cnts},
+	}
+	var sc codec.UnifiedTableScratch
+	body, _, err := codec.EncodeUnifiedTableInto(nil, cols[:], &sc)
+	if err != nil {
+		t.Fatalf("EncodeUnifiedTableInto: %v", err)
+	}
+	frame := make([]byte, pjaHeaderLen+len(body)+pjaCRCLen)
+	copy(frame[:4], PartialAggMagic)
+	frame[4] = PartialAggVersion
+	frame[5] = pjaFlagUCT1
+	frame[6] = byte(exprjit.SinkHashGroupSum)
+	frame[7] = 0
+	binary.LittleEndian.PutUint64(frame[8:16], 1)
+	binary.LittleEndian.PutUint32(frame[16:20], uint32(len(body)))
+	copy(frame[pjaHeaderLen:], body)
+	binary.LittleEndian.PutUint32(frame[len(frame)-pjaCRCLen:], crc32c.Checksum(frame[:len(frame)-pjaCRCLen]))
+	if _, err := MergePartialAggs([][]byte{frame}); err != ErrPartialAggCorrupt {
+		t.Fatalf("got err=%v, want ErrPartialAggCorrupt", err)
 	}
 }
 

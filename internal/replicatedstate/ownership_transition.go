@@ -88,7 +88,7 @@ func AppendOwnershipTransition(dst []byte, transition OwnershipTransition) ([]by
 		return dst, ErrCodecAlias
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
+	dst = appendZeroBytes(dst, total)
 	frame := dst[start:]
 	copy(frame[0:8], ownershipTransitionMagic[:])
 	binary.LittleEndian.PutUint16(frame[8:10], ownershipTransitionFormat)
@@ -276,10 +276,5 @@ func memberInSorted(members []uint64, member uint64) bool {
 }
 
 func zeroBytes(data []byte) bool {
-	for _, value := range data {
-		if value != 0 {
-			return false
-		}
-	}
-	return true
+	return allZero(data)
 }
