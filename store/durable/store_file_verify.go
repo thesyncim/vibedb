@@ -659,7 +659,10 @@ func (w *verifyWalker) walkPageCatalog() {
 			continue
 		}
 		if header.Kind != storeio.PageCatalogSegment ||
-			header.LogicalID != ref.LogicalID || header.StoreID != w.storeID {
+			header.LogicalID != ref.LogicalID ||
+			header.Generation != ref.Generation ||
+			header.PageSize != ref.Length ||
+			header.StoreID != w.storeID {
 			w.fail("page-catalog", ref.Offset, ref.LogicalID,
 				"catalog segment identity")
 			continue
@@ -899,7 +902,7 @@ func (w *verifyWalker) walkLeaf(route storeio.SegmentedTabletRouterRoute) {
 			}
 			w.checkLeafOrder(route, key)
 			if head, ok := stripe.OverflowRef(rank); ok {
-				w.walkOverflowChain(head)
+				w.walkOverflowChain(head, 0, uint64(w.root.MaxDocumentBytes))
 			}
 		}
 		if w.idx != nil {
@@ -917,10 +920,12 @@ func (w *verifyWalker) walkLeaf(route storeio.SegmentedTabletRouterRoute) {
 		}
 		w.count("primary-leaf")
 		if colLeaf.HasStripeOverflow() {
-			w.walkOverflowChain(colLeaf.StripeOverflowHead())
+			total := uint64(colLeaf.StripeTotalBytes())
+			w.walkOverflowChain(colLeaf.StripeOverflowHead(), total, total)
 		}
 		if colLeaf.HasKeysOverflow() {
-			w.walkOverflowChain(colLeaf.KeyOverflowHead())
+			total := uint64(colLeaf.KeyBlockTotalBytes())
+			w.walkOverflowChain(colLeaf.KeyOverflowHead(), total, total)
 		}
 		if w.idx != nil && !w.idx.disabled {
 			// derivePrimaryLiveFromRouter refuses a columnar leaf, so an
@@ -966,15 +971,24 @@ func (w *verifyWalker) walkLeaf(route storeio.SegmentedTabletRouterRoute) {
 }
 
 // walkOverflowChain records and authenticates every page of one value's
-// overflow chain, so overflow pages take part in the aliasing, free-overlap,
-// and space-accounting checks like every other reachable page.
-func (w *verifyWalker) walkOverflowChain(ref storeio.PageRef) {
+// overflow chain, enforcing cross-page offset continuity, agreed Total, and
+// final byte-length completeness so overflow pages participate in aliasing,
+// free-overlap, and space-accounting checks like every other reachable page.
+// When expectedTotal is non-zero, the chain's declared Total must match it
+// exactly; maxTotal caps Total in all cases.
+func (w *verifyWalker) walkOverflowChain(ref storeio.PageRef, expectedTotal, maxTotal uint64) {
+	var total, have uint64
 	for steps := uint64(0); ref != (storeio.PageRef{}); steps++ {
 		if steps > w.fileEnd/uint64(w.pageSize) {
 			w.fail("overflow", ref.Offset, ref.LogicalID, "overflow chain does not terminate")
 			return
 		}
 		w.record(ref, "overflow")
+		if ref.Kind != storeio.PageOverflow {
+			w.fail("overflow", ref.Offset, ref.LogicalID,
+				"overflow chain reference has kind %d, want %d", ref.Kind, storeio.PageOverflow)
+			return
+		}
 		page, ok := w.openAndCheckIdentity(ref, "overflow")
 		if !ok {
 			return
@@ -984,8 +998,36 @@ func (w *verifyWalker) walkOverflowChain(ref storeio.PageRef) {
 			w.fail("overflow", ref.Offset, ref.LogicalID, "open: %v", err)
 			return
 		}
+		header := view.Header()
+		if steps == 0 {
+			if header.Offset != 0 || header.Total == 0 ||
+				header.Total > maxTotal ||
+				(expectedTotal != 0 && header.Total != expectedTotal) {
+				w.fail("overflow", ref.Offset, ref.LogicalID,
+					"invalid chain head offset=%d total=%d expected=%d max=%d",
+					header.Offset, header.Total, expectedTotal, maxTotal)
+				return
+			}
+			total = header.Total
+		} else if header.Total != total || header.Offset != have {
+			w.fail("overflow", ref.Offset, ref.LogicalID,
+				"chain discontinuity offset=%d want=%d total=%d want=%d",
+				header.Offset, have, header.Total, total)
+			return
+		}
+		pieceLen := uint64(view.UncompressedLen())
+		if pieceLen > total-have {
+			w.fail("overflow", ref.Offset, ref.LogicalID,
+				"chain piece length %d exceeds remaining total %d", pieceLen, total-have)
+			return
+		}
+		have += pieceLen
 		w.count("overflow")
-		ref = view.Header().Next
+		ref = header.Next
+	}
+	if have != total {
+		w.fail("overflow", 0, 0,
+			"overflow chain truncated: have=%d want=%d", have, total)
 	}
 }
 

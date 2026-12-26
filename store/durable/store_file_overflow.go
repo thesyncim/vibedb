@@ -830,11 +830,29 @@ func (c *Table) collectPrimaryOverflowExtents(
 			return dst, err
 		}
 		header := view.Header()
+		if header.StoreID != c.storeID || header.LogicalID != ref.LogicalID ||
+			header.Generation != ref.Generation {
+			lease.Release()
+			return dst, ErrOverflowChainCorrupt
+		}
 		if pages == 0 {
+			if header.Offset != 0 || header.Total == 0 ||
+				header.Total > uint64(c.options.MaxDocumentBytes) {
+				lease.Release()
+				return dst, ErrOverflowChainCorrupt
+			}
 			total = header.Total
+		} else if header.Total != total || header.Offset != have {
+			lease.Release()
+			return dst, ErrOverflowChainCorrupt
+		}
+		pieceLen := uint64(view.UncompressedLen())
+		if pieceLen > total-have {
+			lease.Release()
+			return dst, ErrOverflowChainCorrupt
 		}
 		dst = append(dst, ref)
-		have += uint64(view.UncompressedLen())
+		have += pieceLen
 		ref = header.Next
 		lease.Release()
 	}

@@ -101,7 +101,8 @@ func Repack(src, out *os.File, options Options) (RepackReport, error) {
 	// once with zero intermediate backing growth. Larger stores, schema stores,
 	// and opaque stores stream cleanly through the bounded 4 MiB WriteBatch
 	// path below so multi-GB repacks never OOM the node.
-	bulkEligible := options.Table.Schema == nil && !normalized.OpaqueValues
+	bulkEligible := options.Table.Schema == nil && !normalized.OpaqueValues &&
+		len(normalized.ColumnarCols) == 0
 	bulkDocuments := 0
 	var totalArenaBytes int64
 	bulkCeiling := repackBulkArenaCeiling(options)
@@ -112,11 +113,15 @@ func Repack(src, out *os.File, options Options) (RepackReport, error) {
 				bulkEligible = false
 				return errRepackUseStreaming
 			}
-			totalArenaBytes += int64(len(key)) + int64(len(value))
-			estimatedBytes := totalArenaBytes +
-				int64(bulkDocuments)*repackBulkRecordBytes
-			if totalArenaBytes > bulkCeiling ||
-				estimatedBytes > bulkCeiling ||
+			keyLen := int64(len(key))
+			valLen := int64(len(value))
+			if keyLen > bulkCeiling-totalArenaBytes ||
+				valLen > bulkCeiling-totalArenaBytes-keyLen {
+				bulkEligible = false
+				return errRepackUseStreaming
+			}
+			totalArenaBytes += keyLen + valLen
+			if int64(bulkDocuments) > (bulkCeiling-totalArenaBytes)/repackBulkRecordBytes ||
 				totalArenaBytes > int64(math.MaxInt) {
 				bulkEligible = false
 				return errRepackUseStreaming
@@ -176,7 +181,7 @@ func Repack(src, out *os.File, options Options) (RepackReport, error) {
 	targetOpen := true
 	defer func() {
 		if targetOpen {
-			_ = target.Close()
+			_ = target.CloseDiscard()
 		}
 	}()
 

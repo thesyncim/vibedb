@@ -3,9 +3,11 @@ package durable
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -427,5 +429,408 @@ func TestSalvageRoundTripAfterCatalogLoss(t *testing.T) {
 		if !bytes.Equal(have, want) {
 			t.Fatalf("salvaged value for %q = %q, want %q", key, have, want)
 		}
+	}
+}
+
+func writeTestOverflowPage(
+	t *testing.T,
+	file *os.File,
+	storeID [16]byte,
+	ref storeio.PageRef,
+	total, offset uint64,
+	next storeio.PageRef,
+	data []byte,
+	fileEnd, nextLogicalID uint64,
+	pageSize uint32,
+) {
+	t.Helper()
+	buf := make([]byte, ref.Length)
+	page, err := storeio.EncodeOverflowPage(
+		buf,
+		storeio.OverflowPageHeader{
+			StoreID:    storeID,
+			Generation: ref.Generation,
+			LogicalID:  ref.LogicalID,
+			PageSize:   ref.Length,
+			Total:      total,
+			Offset:     offset,
+			Next:       next,
+		},
+		data,
+		fileEnd,
+		nextLogicalID,
+		pageSize,
+	)
+	if err != nil {
+		t.Fatalf("EncodeOverflowPage: %v", err)
+	}
+	if _, err := file.WriteAt(page, int64(ref.Offset)); err != nil {
+		t.Fatalf("WriteAt overflow page: %v", err)
+	}
+}
+
+func TestVerifyDetectsOverflowChainCorruption(t *testing.T) {
+	const pageSize = uint32(4096)
+	layout, err := storeio.MutableStoreLayout(pageSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := layout.DataStart
+	fileEnd := base + 4096*8
+	const nextLogical = uint64(100)
+	var storeID [16]byte
+	storeID[0] = 0x55
+
+	newWalker := func(t *testing.T) (*verifyWalker, *os.File) {
+		t.Helper()
+		f, err := os.CreateTemp(t.TempDir(), "overflow-verify-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(int64(fileEnd)); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		return &verifyWalker{
+			file:     f,
+			fileEnd:  fileEnd,
+			pageSize: pageSize,
+			storeID:  storeID,
+			root: storeio.StateRoot{
+				StoreID:          storeID,
+				Generation:       1,
+				PageSize:         pageSize,
+				NextLogicalID:    nextLogical,
+				MaxDocumentBytes: 8192,
+			},
+			report: &VerifyReport{PageCounts: map[string]int{}},
+		}, f
+	}
+
+	t.Run("truncated single page", func(t *testing.T) {
+		w, f := newWalker(t)
+		ref := storeio.PageRef{Offset: base, LogicalID: 10, Generation: 1, Length: pageSize, Kind: storeio.PageOverflow}
+		writeTestOverflowPage(t, f, storeID, ref, 32, 0, storeio.PageRef{}, bytes.Repeat([]byte("a"), 32), fileEnd, nextLogical, pageSize)
+		page := make([]byte, pageSize)
+		if _, err := f.ReadAt(page, int64(ref.Offset)); err != nil {
+			t.Fatal(err)
+		}
+		// Patch overflow header Total (payload[40:48]) past written length and reseal.
+		binary.LittleEndian.PutUint64(page[storeio.PageHeaderSize+40:storeio.PageHeaderSize+48], 100)
+		if _, err := storeio.SealPage(page); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt(page, int64(ref.Offset)); err != nil {
+			t.Fatal(err)
+		}
+		w.walkOverflowChain(ref, 0, 8192)
+		if w.report.OK() {
+			t.Fatalf("expected finding for truncated single page, got ok")
+		}
+	})
+
+	t.Run("non-zero head offset", func(t *testing.T) {
+		w, f := newWalker(t)
+		ref := storeio.PageRef{Offset: base, LogicalID: 10, Generation: 1, Length: pageSize, Kind: storeio.PageOverflow}
+		writeTestOverflowPage(t, f, storeID, ref, 64, 32, storeio.PageRef{}, bytes.Repeat([]byte("a"), 32), fileEnd, nextLogical, pageSize)
+		w.walkOverflowChain(ref, 0, 8192)
+		if w.report.OK() || !strings.Contains(w.report.Findings[0].Detail, "invalid chain head") {
+			t.Fatalf("expected invalid chain head finding, got %+v", w.report.Findings)
+		}
+	})
+
+	t.Run("continuation offset discontinuity", func(t *testing.T) {
+		w, f := newWalker(t)
+		p1 := storeio.PageRef{Offset: base, LogicalID: 10, Generation: 1, Length: pageSize, Kind: storeio.PageOverflow}
+		p2 := storeio.PageRef{Offset: base + 4096, LogicalID: 11, Generation: 1, Length: pageSize, Kind: storeio.PageOverflow}
+		writeTestOverflowPage(t, f, storeID, p1, 96, 0, p2, bytes.Repeat([]byte("a"), 32), fileEnd, nextLogical, pageSize)
+		writeTestOverflowPage(t, f, storeID, p2, 96, 64, storeio.PageRef{}, bytes.Repeat([]byte("b"), 32), fileEnd, nextLogical, pageSize)
+		w.walkOverflowChain(p1, 0, 8192)
+		if w.report.OK() || !strings.Contains(w.report.Findings[0].Detail, "discontinuity") {
+			t.Fatalf("expected discontinuity finding, got %+v", w.report.Findings)
+		}
+	})
+
+	t.Run("expected total mismatch", func(t *testing.T) {
+		w, f := newWalker(t)
+		ref := storeio.PageRef{Offset: base, LogicalID: 10, Generation: 1, Length: pageSize, Kind: storeio.PageOverflow}
+		writeTestOverflowPage(t, f, storeID, ref, 32, 0, storeio.PageRef{}, bytes.Repeat([]byte("a"), 32), fileEnd, nextLogical, pageSize)
+		w.walkOverflowChain(ref, 64, 64)
+		if w.report.OK() || !strings.Contains(w.report.Findings[0].Detail, "invalid chain head") {
+			t.Fatalf("expected expected-total mismatch finding, got %+v", w.report.Findings)
+		}
+	})
+
+	t.Run("wrong ref kind", func(t *testing.T) {
+		w, _ := newWalker(t)
+		ref := storeio.PageRef{Offset: base, LogicalID: 10, Generation: 1, Length: pageSize, Kind: storeio.PagePrimaryLeaf}
+		w.walkOverflowChain(ref, 0, 8192)
+		if w.report.OK() || !strings.Contains(w.report.Findings[0].Detail, "reference has kind") {
+			t.Fatalf("expected wrong kind finding, got %+v", w.report.Findings)
+		}
+	})
+
+	t.Run("valid two-page chain", func(t *testing.T) {
+		w, f := newWalker(t)
+		p1 := storeio.PageRef{Offset: base, LogicalID: 10, Generation: 1, Length: pageSize, Kind: storeio.PageOverflow}
+		p2 := storeio.PageRef{Offset: base + 4096, LogicalID: 11, Generation: 1, Length: pageSize, Kind: storeio.PageOverflow}
+		writeTestOverflowPage(t, f, storeID, p1, 64, 0, p2, bytes.Repeat([]byte("a"), 32), fileEnd, nextLogical, pageSize)
+		writeTestOverflowPage(t, f, storeID, p2, 64, 32, storeio.PageRef{}, bytes.Repeat([]byte("b"), 32), fileEnd, nextLogical, pageSize)
+		w.walkOverflowChain(p1, 64, 8192)
+		if !w.report.OK() || w.report.PageCounts["overflow"] != 2 {
+			t.Fatalf("expected clean 2-page chain, got ok=%t counts=%+v findings=%+v", w.report.OK(), w.report.PageCounts, w.report.Findings)
+		}
+	})
+}
+
+func TestVerifyDetectsPageCatalogGenerationMismatch(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "catgen.vibe")
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	options := Options{
+		Backend:       BackendPortable,
+		ResidentBytes: 32 << 20,
+		Indexes:       []store.IndexDefinition{{Name: "k", Paths: []string{"/k"}}},
+	}
+	tbl, err := Create(file, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.Put([]byte("k1"), []byte(`{"k":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	segs := verifyScanFile(t, file, storeio.PageCatalogSegment)
+	if len(segs) == 0 {
+		t.Fatal("expected page catalog segments")
+	}
+	seg := segs[0]
+	page := make([]byte, seg.Length)
+	if _, err := file.ReadAt(page, int64(seg.Offset)); err != nil {
+		t.Fatal(err)
+	}
+	// Bump Generation in common page header (bytes 24..32) and reseal.
+	gen := binary.LittleEndian.Uint64(page[24:32])
+	binary.LittleEndian.PutUint64(page[24:32], gen+1)
+	if _, err := storeio.SealPage(page); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt(page, int64(seg.Offset)); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := Verify(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, finding := range report.Findings {
+		if finding.Kind == "page-catalog" && finding.Offset == seg.Offset {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected page-catalog finding at %d, got %+v", seg.Offset, report.Findings)
+	}
+}
+
+func TestVerifySpaceAccountingDetectsDoubleFreeAndOutOfBounds(t *testing.T) {
+	t.Run("double free", func(t *testing.T) {
+		layout, err := storeio.MutableStoreLayout(4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := VerifyReport{PageCounts: map[string]int{}}
+		w := &verifyWalker{
+			pageSize:     4096,
+			fileEnd:      layout.DataStart + 4096*4,
+			freeReplayed: true,
+			free: []storeio.FreeExtent{
+				{Offset: layout.DataStart, Length: 4096 * 2},
+				{Offset: layout.DataStart + 4096, Length: 4096 * 2},
+			},
+			report: &report,
+		}
+		w.checkSpaceAccounting()
+		found := false
+		for _, finding := range report.Findings {
+			if finding.Kind == "overlap" && strings.Contains(finding.Detail, "both free and free") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected double-free overlap finding, got %+v", report.Findings)
+		}
+	})
+
+	t.Run("out of bounds staging", func(t *testing.T) {
+		layout, err := storeio.MutableStoreLayout(4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fileEnd := layout.DataStart + 4096*4
+		report := VerifyReport{PageCounts: map[string]int{}}
+		w := &verifyWalker{
+			pageSize:     4096,
+			fileEnd:      fileEnd,
+			freeReplayed: true,
+			root: storeio.StateRoot{
+				StagingRegion: storeio.FreeExtent{Offset: fileEnd - 4096, Length: 4096 * 2},
+			},
+			report: &report,
+		}
+		w.checkSpaceAccounting()
+		found := false
+		for _, finding := range report.Findings {
+			if finding.Kind == "bounds" && strings.Contains(finding.Detail, "extends past file end") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected bounds finding for staging past fileEnd, got %+v", report.Findings)
+		}
+	})
+}
+
+func TestOverflowCollectExtentsRejectsCorruptChain(t *testing.T) {
+	const pageSize = uint32(4096)
+	layout, err := storeio.MutableStoreLayout(pageSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := layout.DataStart
+	fileEnd := base + 4096*8
+	const nextLogical = uint64(100)
+	var storeID [16]byte
+	storeID[0] = 0x77
+
+	f, err := os.CreateTemp(t.TempDir(), "overflow-collect-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(int64(fileEnd)); err != nil {
+		t.Fatal(err)
+	}
+	cache, err := storeio.NewPageCache(f, storeio.PageCacheOptions{
+		PageSize:      int(pageSize),
+		MaxPageSize:   64 << 10,
+		ResidentBytes: 8 << 20,
+		StoreID:       storeID,
+		Backend:       storeio.BackendPortable,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+
+	tbl := &Table{
+		storeID: storeID,
+		cache:   cache,
+		options: normalizedFileStoreOptions{
+			Options: Options{
+				PageSize:         int(pageSize),
+				MaxPageSize:      64 << 10,
+				MaxDocumentBytes: 8192,
+			},
+		},
+	}
+	bounds := storeio.CommonPrimaryLeafBounds{
+		FileEnd:           fileEnd,
+		NextLogicalID:     nextLogical,
+		AllocationQuantum: pageSize,
+	}
+
+	p1 := storeio.PageRef{Offset: base, LogicalID: 10, Generation: 1, Length: pageSize, Kind: storeio.PageOverflow}
+	p2 := storeio.PageRef{Offset: base + 4096, LogicalID: 11, Generation: 1, Length: pageSize, Kind: storeio.PageOverflow}
+	writeTestOverflowPage(t, f, storeID, p1, 96, 0, p2, bytes.Repeat([]byte("a"), 32), fileEnd, nextLogical, pageSize)
+	writeTestOverflowPage(t, f, storeID, p2, 96, 64, storeio.PageRef{}, bytes.Repeat([]byte("b"), 32), fileEnd, nextLogical, pageSize)
+	if _, err := tbl.collectPrimaryOverflowExtents(nil, p1, bounds); !errors.Is(err, ErrOverflowChainCorrupt) {
+		t.Fatalf("discontinuous chain err = %v, want ErrOverflowChainCorrupt", err)
+	}
+
+	// Non-zero head offset must also fail.
+	p3 := storeio.PageRef{Offset: base + 4096*2, LogicalID: 12, Generation: 1, Length: pageSize, Kind: storeio.PageOverflow}
+	writeTestOverflowPage(t, f, storeID, p3, 64, 32, storeio.PageRef{}, bytes.Repeat([]byte("c"), 32), fileEnd, nextLogical, pageSize)
+	if _, err := tbl.collectPrimaryOverflowExtents(nil, p3, bounds); !errors.Is(err, ErrOverflowChainCorrupt) {
+		t.Fatalf("non-zero head offset err = %v, want ErrOverflowChainCorrupt", err)
+	}
+
+	// Total exceeding MaxDocumentBytes must fail inside collectPrimaryOverflowExtents
+	// even when the individual page passes codec validation.
+	p4 := storeio.PageRef{Offset: base + 4096*3, LogicalID: 13, Generation: 1, Length: pageSize, Kind: storeio.PageOverflow}
+	writeTestOverflowPage(t, f, storeID, p4, 32, 0, storeio.PageRef{}, bytes.Repeat([]byte("d"), 32), fileEnd, nextLogical, pageSize)
+	tbl.options.MaxDocumentBytes = 16
+	if _, err := tbl.collectPrimaryOverflowExtents(nil, p4, bounds); !errors.Is(err, ErrOverflowChainCorrupt) {
+		t.Fatalf("oversized Total err = %v, want ErrOverflowChainCorrupt", err)
+	}
+}
+
+func TestStoreFileRetryRetirementAfterPressureSyncJournalLane(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sync-retire.vibe")
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	opts := Options{
+		Backend:       BackendPortable,
+		Durability:    DurabilitySync,
+		ResidentBytes: 32 << 20,
+	}
+	tbl, err := Create(f, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+	if !tbl.syncJournalLane() || tbl.buffered() {
+		t.Fatalf("expected syncJournalLane=true buffered=false, got %t/%t", tbl.syncJournalLane(), tbl.buffered())
+	}
+	if _, err := tbl.Put([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	// Pin a direct lease without materializing pending frames.
+	gen := tbl.visibleLogicalViewNoError().generation
+	lease, err := tbl.leases.Acquire(gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+
+	tbl.writer.Lock()
+	pendingBefore := len(tbl.primaryPendingParents)
+	journalBefore := tbl.journal.Cursor()
+	if pendingBefore == 0 && journalBefore == 0 {
+		tbl.writer.Unlock()
+		t.Fatal("expected deferred canonical state or journal entries before retryRetirementAfterPressure")
+	}
+	err = tbl.retryRetirementAfterPressure()
+	pendingAfter := len(tbl.primaryPendingParents)
+	journalAfter := tbl.journal.Cursor()
+	checkpoints := tbl.retirementPressureCheckpoints.Load()
+	tbl.writer.Unlock()
+
+	if checkpoints != 1 {
+		t.Fatalf("retirementPressureCheckpoints = %d, want 1", checkpoints)
+	}
+	if err != nil && !errors.Is(err, storeio.ErrRetiredExtentCapacity) {
+		t.Fatalf("unexpected retryRetirementAfterPressure error: %v", err)
+	}
+	if pendingAfter != 0 || journalAfter != 0 {
+		t.Fatalf("syncJournalLane retirement pressure did not checkpoint deferred frames: pending %d->%d journal %d->%d",
+			pendingBefore, pendingAfter, journalBefore, journalAfter)
 	}
 }
