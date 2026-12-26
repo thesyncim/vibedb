@@ -108,6 +108,16 @@ func TestSIMDVsScalarParity(t *testing.T) {
 			if !slices.Equal(got2, want2) {
 				t.Fatalf("filterDictCodeDualDense(n=%d, nulls=%v) mismatch", n, withNulls)
 			}
+			gotR := filterDictCodeRangeDense(col, 2, 4, nil)
+			wantR := filterDictCodeRangeDenseScalar(col, 2, 4, nil)
+			if !slices.Equal(gotR, wantR) {
+				t.Fatalf("filterDictCodeRangeDense(n=%d, nulls=%v) mismatch", n, withNulls)
+			}
+			got4 := filterDictCodeIn4Dense(col, 0, 2, 4, 6, nil)
+			want4 := filterDictCodeIn4DenseScalar(col, 0, 2, 4, 6, nil)
+			if !slices.Equal(got4, want4) {
+				t.Fatalf("filterDictCodeIn4Dense(n=%d, nulls=%v) mismatch", n, withNulls)
+			}
 		}
 	}
 
