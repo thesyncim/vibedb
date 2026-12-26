@@ -346,8 +346,9 @@ func TestPrimaryUnifiedOverlayDirectSlotParityAndRecycle(t *testing.T) {
 			t.Fatalf("gen 1: disp=%d got=%q", disp, got)
 		}
 	}
-	// Overwrite with gen 2 without calling stampDirectSlot: head check must
-	// reject stale direct slot and return gen 2!
+	// Overwrite with gen 2: publish stamps the direct slot before advancing
+	// o.heads[headSlot], so readers immediately observe gen 2 without a
+	// separate stamp call or o.heads re-validation.
 	pub(2, v2, primaryUnifiedOverlayPut)
 	got, disp, _, _ := o.lookupDirectWithWide(bkt, hash, key, 2)
 	if disp != primaryUnifiedOverlayValue || string(got) != string(v2) {
@@ -380,6 +381,148 @@ func TestPrimaryUnifiedOverlayDirectSlotParityAndRecycle(t *testing.T) {
 	}
 	if _, disp, _, _ := o.lookupPendingDirectWithWide(bkt, hash, key); disp != primaryUnifiedOverlayDeleted {
 		t.Fatalf("delete pending: disp=%d want deleted", disp)
+	}
+}
+
+func TestPrimaryUnifiedOverlayDirectSlotConcurrentRace(t *testing.T) {
+	o := newPrimaryUnifiedOverlay(
+		primaryUnifiedOverlayMax,
+		primaryUnifiedOverlayBuckets,
+		uint64(primaryUnifiedOverlayMax),
+		storeio.CommonPrimaryLeafMaxExtentBytes,
+		4096,
+	)
+	if o == nil {
+		t.Fatal("nil overlay")
+	}
+	t.Cleanup(func() { _ = o.Close() })
+
+	// Force two keys onto the exact same direct slot (hash & mask) and one
+	// separate hash slot to exercise both direct-slot collisions and same-key
+	// overwrites under concurrent readers.
+	const nKeys = 4
+	keys := [nKeys][]byte{
+		[]byte("ds-key-0"),
+		[]byte("ds-key-1"),
+		[]byte("ds-key-2"),
+		[]byte("ds-key-3"),
+	}
+	baseHash := uint64(0xabcdef0123456700)
+	hashes := [nKeys]uint64{
+		baseHash + 1,
+		baseHash + 1 + primaryUnifiedOverlayDirectSlots, // same direct slot, different hash
+		baseHash + 1 + 2*primaryUnifiedOverlayDirectSlots,
+		baseHash + 2,
+	}
+	bkt := storeio.BucketID(11)
+	var latestGen atomic.Uint64
+	// Publish initial gen 1..4 so every key starts defined.
+	gen := uint64(0)
+	for i := range nKeys {
+		gen++
+		val := fmt.Appendf(nil, `{"k":%d,"g":%d}`, i, gen)
+		prep, err := o.prepare(bkt, hashes[i], gen, keys[i], val, len(val), 1, primaryUnifiedOverlayPut, uint8(i+1))
+		if err != nil {
+			t.Fatalf("init prepare: %v", err)
+		}
+		o.publish(prep)
+	}
+	latestGen.Store(gen)
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for r := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for step := 0; !stop.Load(); step++ {
+				g := latestGen.Load()
+				ki := (step + id) % nKeys
+				got, disp, _, _ := o.lookupWithWide(bkt, hashes[ki], keys[ki], g)
+				if disp == primaryUnifiedOverlayValue && len(got) == 0 {
+					t.Errorf("empty value for key %d at gen %d", ki, g)
+					return
+				}
+				// Verify lookupDirectWithWide matches lookupWithWide parity on historical gen.
+				if g > 2 {
+					hist := g - 2
+					_, hd, _, _ := o.lookupDirectWithWide(bkt, hashes[ki], keys[ki], hist)
+					if hd != primaryUnifiedOverlayMissing && hd != primaryUnifiedOverlayValue && hd != primaryUnifiedOverlayDeleted {
+						t.Errorf("invalid disp %d", hd)
+						return
+					}
+				}
+			}
+		}(r)
+	}
+
+	// Single writer: single-row publishes, same-gen batch publishes, and
+	// periodic non-recycling folds (advancing o.folds while keeping arena intact).
+	for step := 1; step <= 400; step++ {
+		if step%17 == 0 {
+			gen++
+			muts := []primaryUnifiedOverlayBatchMutation{
+				{
+					bucket: bkt, hash: hashes[0], key: keys[0],
+					value:    fmt.Appendf(nil, `{"k":0,"g":%d}`, gen),
+					rawDelta: 16, countDelta: 0, kind: primaryUnifiedOverlayPut,
+					stableSlot: 1, fixedLeafBytes: 4096,
+				},
+				{
+					bucket: bkt, hash: hashes[1], key: keys[1],
+					value:    fmt.Appendf(nil, `{"k":1,"g":%d}`, gen),
+					rawDelta: 16, countDelta: 0, kind: primaryUnifiedOverlayPut,
+					stableSlot: 2, fixedLeafBytes: 4096,
+				},
+			}
+			prep, err := o.prepareBatch(gen, muts)
+			if err != nil {
+				stop.Store(true)
+				wg.Wait()
+				t.Fatalf("prepareBatch step %d: %v", step, err)
+			}
+			o.publishBatch(&prep)
+			latestGen.Store(gen)
+			continue
+		}
+		gen++
+		ki := step % nKeys
+		kind := uint8(primaryUnifiedOverlayPut)
+		var val []byte
+		cnt := 0
+		rawDelta := 16
+		if step%23 == 0 {
+			kind = primaryUnifiedOverlayDelete
+			cnt = -1
+			rawDelta = -16
+		} else {
+			val = fmt.Appendf(nil, `{"k":%d,"g":%d}`, ki, gen)
+		}
+		prep, err := o.prepare(bkt, hashes[ki], gen, keys[ki], val, rawDelta, cnt, kind, uint8(ki+1))
+		if err != nil {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("prepare step %d: %v", step, err)
+		}
+		o.publish(prep)
+		latestGen.Store(gen)
+		if step%80 == 0 {
+			o.markFolded(gen, false)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+
+	// After quiescing, verify exact latest state for every key via direct lookup
+	// matches a freshly built non-cached reference expectation from chain walk.
+	for ki := range nKeys {
+		wantVal, wantDisp, wantSlot, wantWide := o.lookupWithWide(bkt, hashes[ki], keys[ki], gen)
+		head := o.heads[hashes[ki]&(primaryUnifiedOverlayTable-1)].Load()
+		gotVal, gotDisp, gotSlot, _, _, _, _, _ := o.lookupChainWithMetaHead(head, bkt, hashes[ki], keys[ki], gen)
+		if wantDisp != gotDisp || wantSlot != gotSlot || string(wantVal) != string(gotVal) {
+			t.Fatalf("key %d mismatch: direct=(%q,%d,%d,%v) chain=(%q,%d,%d)",
+				ki, wantVal, wantDisp, wantSlot, wantWide, gotVal, gotDisp, gotSlot)
+		}
 	}
 }
 

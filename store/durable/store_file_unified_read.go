@@ -163,16 +163,7 @@ type FilterIntegerExtremaResult struct {
 // into reused scratch and evaluates there. Overflow documents reassemble
 // through the snapshot's reused chain buffer. A warmed filter scan allocates
 // nothing.
-func (s *Snapshot) FilterEqCount(f *EqFilter) (FilterEqResult, error) {
-	if s == nil || s.collection == nil || s.state == nil {
-		return FilterEqResult{}, ErrClosed
-	}
-	if s.live != nil {
-		return FilterEqResult{}, ErrLiveSnapshot
-	}
-	if f == nil || f.inner == nil {
-		return FilterEqResult{}, fmt.Errorf("vibedb: nil unified filter")
-	}
+func (s *Snapshot) initUnifiedCursor(cursor *storeio.PrimaryGraphCursor) (storeio.CommonPrimaryLeafBounds, error) {
 	state := s.state
 	catalogBounds := storeio.GlobalTabletCatalogBounds{
 		StoreID:                state.root.StoreID,
@@ -185,11 +176,28 @@ func (s *Snapshot) FilterEqCount(f *EqFilter) (FilterEqResult, error) {
 		NextLogicalID:     state.root.NextLogicalID,
 		AllocationQuantum: state.root.PageSize,
 	}
-	var cursor storeio.PrimaryGraphCursor
 	if err := storeio.InitPrimaryGraphCursor(
-		&cursor, s.collection.cache, state.root.PrimaryRoot,
+		cursor, s.collection.cache, state.root.PrimaryRoot,
 		catalogBounds, leafBounds, nil, nil,
 	); err != nil {
+		return storeio.CommonPrimaryLeafBounds{}, err
+	}
+	return leafBounds, nil
+}
+
+func (s *Snapshot) FilterEqCount(f *EqFilter) (FilterEqResult, error) {
+	if s == nil || s.collection == nil || s.state == nil {
+		return FilterEqResult{}, ErrClosed
+	}
+	if s.live != nil {
+		return FilterEqResult{}, ErrLiveSnapshot
+	}
+	if f == nil || f.inner == nil {
+		return FilterEqResult{}, fmt.Errorf("vibedb: nil unified filter")
+	}
+	var cursor storeio.PrimaryGraphCursor
+	leafBounds, err := s.initUnifiedCursor(&cursor)
+	if err != nil {
 		return FilterEqResult{}, err
 	}
 	cursor.AdoptSpliceScratch(s.scanSpliceScratch)
@@ -245,23 +253,8 @@ func (s *Snapshot) FilterIntegerOrderCount(
 	if f == nil || f.inner == nil {
 		return FilterIntegerOrderResult{}, fmt.Errorf("vibedb: nil unified integer filter")
 	}
-	state := s.state
-	catalogBounds := storeio.GlobalTabletCatalogBounds{
-		StoreID:                state.root.StoreID,
-		SelectedRootGeneration: state.root.Generation,
-		FileEnd:                state.fileEnd,
-		NextLogicalID:          state.root.NextLogicalID,
-	}
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           state.fileEnd,
-		NextLogicalID:     state.root.NextLogicalID,
-		AllocationQuantum: state.root.PageSize,
-	}
 	var cursor storeio.PrimaryGraphCursor
-	if err := storeio.InitPrimaryGraphCursor(
-		&cursor, s.collection.cache, state.root.PrimaryRoot,
-		catalogBounds, leafBounds, nil, nil,
-	); err != nil {
+	if _, err := s.initUnifiedCursor(&cursor); err != nil {
 		return FilterIntegerOrderResult{}, err
 	}
 	defer cursor.Close()
@@ -297,23 +290,8 @@ func (s *Snapshot) FilterIntegerIntervalCount(
 	if f == nil || f.inner == nil {
 		return FilterIntegerIntervalResult{}, fmt.Errorf("vibedb: nil unified integer interval filter")
 	}
-	state := s.state
-	catalogBounds := storeio.GlobalTabletCatalogBounds{
-		StoreID:                state.root.StoreID,
-		SelectedRootGeneration: state.root.Generation,
-		FileEnd:                state.fileEnd,
-		NextLogicalID:          state.root.NextLogicalID,
-	}
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           state.fileEnd,
-		NextLogicalID:     state.root.NextLogicalID,
-		AllocationQuantum: state.root.PageSize,
-	}
 	var cursor storeio.PrimaryGraphCursor
-	if err := storeio.InitPrimaryGraphCursor(
-		&cursor, s.collection.cache, state.root.PrimaryRoot,
-		catalogBounds, leafBounds, nil, nil,
-	); err != nil {
+	if _, err := s.initUnifiedCursor(&cursor); err != nil {
 		return FilterIntegerIntervalResult{}, err
 	}
 	defer cursor.Close()
@@ -349,23 +327,8 @@ func (s *Snapshot) FilterIntegerExtrema(
 	if f == nil || f.inner == nil {
 		return FilterIntegerExtremaResult{}, fmt.Errorf("vibedb: nil unified integer extrema filter")
 	}
-	state := s.state
-	catalogBounds := storeio.GlobalTabletCatalogBounds{
-		StoreID:                state.root.StoreID,
-		SelectedRootGeneration: state.root.Generation,
-		FileEnd:                state.fileEnd,
-		NextLogicalID:          state.root.NextLogicalID,
-	}
-	leafBounds := storeio.CommonPrimaryLeafBounds{
-		FileEnd:           state.fileEnd,
-		NextLogicalID:     state.root.NextLogicalID,
-		AllocationQuantum: state.root.PageSize,
-	}
 	var cursor storeio.PrimaryGraphCursor
-	if err := storeio.InitPrimaryGraphCursor(
-		&cursor, s.collection.cache, state.root.PrimaryRoot,
-		catalogBounds, leafBounds, nil, nil,
-	); err != nil {
+	if _, err := s.initUnifiedCursor(&cursor); err != nil {
 		return FilterIntegerExtremaResult{}, err
 	}
 	defer cursor.Close()
@@ -457,24 +420,27 @@ func (s *Snapshot) AppendField(
 	if err != nil {
 		return dst, false, err
 	}
-	defer leafLease.Release()
 	payload := leafLease.Payload()
 	if storeio.PrimaryLeafClassPayload(payload) != storeio.CommonPrimaryLeafCompact {
+		leafLease.Release()
 		return s.appendFieldFallback(dst, p, key)
 	}
 	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
 		leafLease.Header(), payload, state.root.StoreID, route.Bucket,
 	)
 	if !ok {
+		leafLease.Release()
 		return dst, false, fmt.Errorf(
 			"%w: unified primary leaf", storeio.ErrCommonPrimaryLeafCorrupt,
 		)
 	}
 	rank, found := stripe.FindKey(key)
 	if !found {
+		leafLease.Release()
 		return dst, false, nil
 	}
 	out, found, supported := stripe.AppendResolvedHole(dst, rank, &p.resolver)
+	leafLease.Release()
 	if supported {
 		return out, found, nil
 	}

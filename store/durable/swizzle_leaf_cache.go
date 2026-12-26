@@ -83,6 +83,22 @@ func (t *swizzlePageTable) get(pageID uint64) (storeio.SwizzleHandle, bool) {
 	return storeio.SwizzleHandle{}, false
 }
 
+func (t *swizzlePageTable) rehash(newCap int, pageID, packed uint64) *swizzlePageTable {
+	nt := &swizzlePageTable{
+		slots: make([]swizzlePageSlot, newCap),
+		mask:  uint64(newCap - 1),
+	}
+	for i := range t.slots {
+		hv := t.slots[i].handle.Load()
+		if uint32(hv) == 0 {
+			continue
+		}
+		nt.insertFresh(t.slots[i].key.Load(), hv)
+	}
+	nt.insertFresh(pageID, packed)
+	return nt
+}
+
 func (t *swizzlePageTable) put(pageID uint64, h storeio.SwizzleHandle) *swizzlePageTable {
 	packed := packSwizzleHandle(h)
 	if (t.used+1)*10 >= len(t.slots)*7 {
@@ -90,19 +106,7 @@ func (t *swizzlePageTable) put(pageID uint64, h storeio.SwizzleHandle) *swizzleP
 		if t.live*4 < len(t.slots) {
 			newCap = len(t.slots)
 		}
-		nt := &swizzlePageTable{
-			slots: make([]swizzlePageSlot, newCap),
-			mask:  uint64(newCap - 1),
-		}
-		for i := range t.slots {
-			hv := t.slots[i].handle.Load()
-			if uint32(hv) == 0 {
-				continue
-			}
-			nt.insertFresh(t.slots[i].key.Load(), hv)
-		}
-		nt.insertFresh(pageID, packed)
-		return nt
+		return t.rehash(newCap, pageID, packed)
 	}
 	idx := swizzleHashPageID(pageID) & t.mask
 	firstTomb := -1
@@ -131,17 +135,7 @@ func (t *swizzlePageTable) put(pageID uint64, h storeio.SwizzleHandle) *swizzleP
 		}
 		idx = (idx + 1) & t.mask
 	}
-	// Fallback (unreachable given load factor <= 0.7): grow and insert.
-	nt := newSwizzlePageTable(len(t.slots))
-	for i := range t.slots {
-		hv := t.slots[i].handle.Load()
-		if uint32(hv) == 0 {
-			continue
-		}
-		nt.insertFresh(t.slots[i].key.Load(), hv)
-	}
-	nt.insertFresh(pageID, packed)
-	return nt
+	return t.rehash(len(t.slots)*2, pageID, packed)
 }
 
 func (t *swizzlePageTable) insertFresh(pageID, packed uint64) {
@@ -199,9 +193,8 @@ type SwizzleLeafCache[T any] struct {
 	pageIndex atomic.Pointer[swizzlePageTable]
 	_         [112]byte
 
-	mu         sync.Mutex // serializes Install / EvictHandle writers only
-	slotToPage []uint64   // reverse map for O(1) EvictHandle, guarded by mu
-	onEvict    func(pageID uint64, val *T)
+	mu      sync.Mutex // serializes Install / EvictHandle writers only
+	onEvict func(pageID uint64, val *T)
 }
 
 // NewSwizzleLeafCache constructs a typed swizzle cache holding up to capacity
@@ -212,8 +205,7 @@ func NewSwizzleLeafCache[T any](capacity int, maxBytes uint64, onEvict func(page
 		capacity = 1
 	}
 	c := &SwizzleLeafCache[T]{
-		slotToPage: make([]uint64, capacity),
-		onEvict:    onEvict,
+		onEvict: onEvict,
 	}
 	c.pageIndex.Store(newSwizzlePageTable(capacity))
 	// Note: dir.Install/dir.Evict are called while c.mu is held, so mutating
@@ -295,16 +287,18 @@ func (c *SwizzleLeafCache[T]) Install(pageID uint64, node *T, nodeBytes uint64) 
 	defer c.mu.Unlock()
 
 	if prev, exists := c.pageIndex.Load().get(pageID); exists {
-		c.dir.Evict(prev)
-		c.seq.Add(1)
-		c.pageIndex.Load().delete(pageID)
-		c.seq.Add(1)
+		// dir.Evict removes pageID via onEvict when prev is unpinned; only
+		// delete manually when prev was pinned and stayed resident.
+		if _, evicted := c.dir.Evict(prev); !evicted {
+			c.seq.Add(1)
+			c.pageIndex.Load().delete(pageID)
+			c.seq.Add(1)
+		}
 	}
 	h, err := c.dir.Install(pageID, node, nodeBytes)
 	if err != nil {
 		return storeio.SwizzleHandle{}, err
 	}
-	c.slotToPage[h.Slot] = pageID
 	c.seq.Add(1)
 	tbl := c.pageIndex.Load()
 	if next := tbl.put(pageID, h); next != tbl {
@@ -314,22 +308,12 @@ func (c *SwizzleLeafCache[T]) Install(pageID uint64, node *T, nodeBytes uint64) 
 	return h, nil
 }
 
-// EvictHandle explicitly evicts h and clears its pageID mapping in O(1).
+// EvictHandle explicitly evicts h and clears its pageID mapping in O(1) via
+// the directory's synchronous onEvict callback.
 func (c *SwizzleLeafCache[T]) EvictHandle(h storeio.SwizzleHandle) (*T, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	node, ok := c.dir.Evict(h)
-	if !ok {
-		return nil, false
-	}
-	if int(h.Slot) < len(c.slotToPage) {
-		pid := c.slotToPage[h.Slot]
-		c.slotToPage[h.Slot] = 0
-		c.seq.Add(1)
-		c.pageIndex.Load().delete(pid)
-		c.seq.Add(1)
-	}
-	return node, true
+	return c.dir.Evict(h)
 }
 
 // Stats returns point-in-time residency, cooling, and eviction telemetry.

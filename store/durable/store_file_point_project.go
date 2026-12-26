@@ -90,16 +90,43 @@ func (c *Table) ProjectPointFields(
 	}
 	overlay := c.overlayAt(state.root.Generation)
 	if overlay != nil && overlay.count.Load() != 0 && overlay.directoryReady.Load() {
-		if head := overlay.heads[route.Hash&(primaryUnifiedOverlayTable-1)].Load(); head != 0 {
+		var (
+			value       []byte
+			disposition primaryUnifiedOverlayDisposition
+			recGen      uint64
+			keyOff      uint32
+			valOff      uint32
+			stampFolds  uint64
+			head        uint32
+			stampable   bool
+			handled     bool
+		)
+		if v, d, _, _, rg, ko, vo, idx1, sf, hit := overlay.probeDirectSlot(
+			uint32(route.Bucket), route.Hash, keyBytes, true, generation,
+		); hit {
 			if whereVal, found, ok := overlay.lookupScalarDeltaFastWithHead(
-				head, route.Bucket, route.Hash, keyBytes, generation, whereKey, projKeys, dst, sc,
+				idx1, route.Bucket, route.Hash, keyBytes, generation, whereKey, projKeys, dst, sc,
+				true, sf, ko,
 			); ok {
 				exit()
 				return whereVal, found, true, nil
 			}
-			value, disposition, _, recGen, keyOff, valOff, stampFolds, stampable := overlay.lookupDirectWithMetaHead(
-				head, route.Bucket, route.Hash, keyBytes, generation,
+			value, disposition, recGen, keyOff, valOff, stampFolds, head, stampable, handled = v, d, rg, ko, vo, sf, idx1, true, true
+		} else if h := overlay.heads[route.Hash&(primaryUnifiedOverlayTable-1)].Load(); h != 0 {
+			if whereVal, found, ok := overlay.lookupScalarDeltaFastWithHead(
+				h, route.Bucket, route.Hash, keyBytes, generation, whereKey, projKeys, dst, sc,
+				false, 0, 0,
+			); ok {
+				exit()
+				return whereVal, found, true, nil
+			}
+			value, disposition, _, recGen, keyOff, valOff, stampFolds, stampable = overlay.lookupChainWithMetaHead(
+				h, route.Bucket, route.Hash, keyBytes, generation,
 			)
+			head = h
+			handled = true
+		}
+		if handled {
 			if disposition == primaryUnifiedOverlayDeleted {
 				exit()
 				return PointFieldValue{}, false, true, nil

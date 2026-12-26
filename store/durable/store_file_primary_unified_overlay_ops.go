@@ -333,7 +333,6 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	overlay.publish(prepared)
-	overlay.stampDirectSlot(prepared.index)
 	c.installPrimaryExactInRAMLocked(preparedExact)
 	router := c.primaryRouter.Load()
 	if !found && leafWasEmpty && router.ClearEmpty(route) {
@@ -490,7 +489,6 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	overlay.publish(prepared)
-	overlay.stampDirectSlot(prepared.index)
 	c.installPrimaryExactInRAMLocked(preparedExact)
 	router := c.primaryRouter.Load()
 	if becomesEmpty && router.MarkEmpty(route) {
