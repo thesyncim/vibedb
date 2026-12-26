@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/controllerlease"
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
@@ -727,7 +728,7 @@ func rf3EmbeddedGatewayPeers(manifest rf3Manifest, configured []rf3ManifestGatew
 	}
 	peers := make([]servicetls.Endpoint, 0, len(configured))
 	seen := make(map[rafttransport.NodeID]struct{}, len(configured))
-	seenAddresses := make(map[string]struct{}, len(configured))
+	seenAddresses := bytemap.NewSet(len(configured))
 	for _, configuredPeer := range configured {
 		node, ok := rf3GatewayNodeID(configuredPeer.NodeID)
 		if !ok || validateRF3Address(configuredPeer.Address, false) != nil {
@@ -736,11 +737,10 @@ func rf3EmbeddedGatewayPeers(manifest rf3Manifest, configured []rf3ManifestGatew
 		if _, duplicate := seen[node]; duplicate {
 			return nil, fmt.Errorf("%w: embedded gateway shard peer is duplicated", errRF3Serving)
 		}
-		if _, duplicate := seenAddresses[configuredPeer.Address]; duplicate {
+		if !seenAddresses.AddString(configuredPeer.Address) {
 			return nil, fmt.Errorf("%w: embedded gateway shard peer address is duplicated", errRF3Serving)
 		}
 		seen[node] = struct{}{}
-		seenAddresses[configuredPeer.Address] = struct{}{}
 		peers = append(peers, servicetls.Endpoint{Address: configuredPeer.Address, Node: node})
 	}
 	for node := range expected {

@@ -86,13 +86,12 @@ func (a *Arena) AppendSorted(ids []uint32, runBuf []uint32) (Span, []uint32) {
 		for j < len(ids) && uint16(ids[j]>>ChunkBits) == ck {
 			j++
 		}
-		card := uint32(j - i)
-		totalCard += card
 		var ch ChunkMeta
 		ch, runBuf = appendChunk(
 			&a.Arrays, &a.Bitmaps, &a.Runs,
 			ck, ids[i:j], runBuf,
 		)
+		totalCard += ch.Card
 		a.Chunks = append(a.Chunks, ch)
 		i = j
 	}
@@ -139,7 +138,7 @@ func (b *Bitmap) SetSorted(ids []uint32, runBuf []uint32) []uint32 {
 	b.Arrays = b.Arrays[:0]
 	b.Bitmaps = b.Bitmaps[:0]
 	b.Runs = b.Runs[:0]
-	b.Card = uint32(len(ids))
+	b.Card = 0
 	i := 0
 	for i < len(ids) {
 		ck := uint16(ids[i] >> ChunkBits)
@@ -149,6 +148,7 @@ func (b *Bitmap) SetSorted(ids []uint32, runBuf []uint32) []uint32 {
 		}
 		var ch ChunkMeta
 		ch, runBuf = appendChunk(&b.Arrays, &b.Bitmaps, &b.Runs, ck, ids[i:j], runBuf)
+		b.Card += ch.Card
 		b.Chunks = append(b.Chunks, ch)
 		i = j
 	}
@@ -163,12 +163,18 @@ func appendChunk(
 	ids []uint32,
 	runBuf []uint32,
 ) (ChunkMeta, []uint32) {
-	card := len(ids)
 	runBuf = runBuf[:0]
 	s := uint16(ids[0])
 	prev := s
-	for k := 1; k < card; k++ {
+	unique := 1
+	hasDup := false
+	for k := 1; k < len(ids); k++ {
 		v := uint16(ids[k])
+		if v == prev {
+			hasDup = true
+			continue
+		}
+		unique++
 		if v == prev+1 {
 			prev = v
 			continue
@@ -179,22 +185,34 @@ func appendChunk(
 	runBuf = append(runBuf, uint32(s)|uint32(prev-s)<<16)
 
 	runBytes := len(runBuf) * 4
-	arrBytes := card * 2
+	arrBytes := unique * 2
 	bmpBytes := ChunkWords * 8
 
-	ch := ChunkMeta{Key: ck, Card: uint32(card)}
+	ch := ChunkMeta{Key: ck, Card: uint32(unique)}
 	switch {
 	case runBytes <= arrBytes && runBytes <= bmpBytes:
 		ch.Kind = ChunkRun
 		ch.RunOff = uint32(len(*runs))
 		ch.RunLen = uint16(len(runBuf))
 		*runs = append(*runs, runBuf...)
-	case card <= MaxArrayCard:
+	case unique <= MaxArrayCard:
 		ch.Kind = ChunkArray
 		ch.ArrOff = uint32(len(*arrs))
-		ch.ArrLen = uint16(card)
-		for _, id := range ids {
-			*arrs = append(*arrs, uint16(id))
+		ch.ArrLen = uint16(unique)
+		if !hasDup {
+			for _, id := range ids {
+				*arrs = append(*arrs, uint16(id))
+			}
+		} else {
+			last := uint16(ids[0])
+			*arrs = append(*arrs, last)
+			for _, id := range ids[1:] {
+				lo := uint16(id)
+				if lo != last {
+					*arrs = append(*arrs, lo)
+					last = lo
+				}
+			}
 		}
 	default:
 		ch.Kind = ChunkBitmap

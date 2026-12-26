@@ -98,7 +98,7 @@ func adoptRestoredRF3Member(input prepareRF3Manifest) error {
 	key := raftstore.Key{ID: input.WAL.KeyID, Wrapped: []byte(input.WAL.WrappedKey)}
 	copy(key.Material[:], keyMaterial)
 	database, actualApply, err := driver.OpenReplicatedShardStoreWithApplyForSettlement(
-		paths["sql"], state.Identity, applyOptions,
+		paths.sql, state.Identity, applyOptions,
 	)
 	if err != nil || !actualApply.Equal(state.Apply) {
 		if database != nil {
@@ -126,14 +126,14 @@ func adoptRestoredRF3Member(input prepareRF3Manifest) error {
 	var wal *raftstore.Store
 	if resumed {
 		wal, err = raftmember.OpenOrCreateStagedChildWAL(
-			paths["wal"], walIdentity, key, input.TopologyRecoveryEpoch, authority,
+			paths.wal, walIdentity, key, input.TopologyRecoveryEpoch, authority,
 			state.Identity, activation, options,
 		)
 		if err == nil {
 			_, err = activation.Apply.InstallSnapshot(state.SnapshotBase)
 		}
 	} else {
-		wal, err = raftstore.Open(paths["wal"], walIdentity, input.TopologyRecoveryEpoch, key, options)
+		wal, err = raftstore.Open(paths.wal, walIdentity, input.TopologyRecoveryEpoch, key, options)
 		if err == nil {
 			var retained *raftpb.Snapshot
 			retained, err = wal.Snapshot()
@@ -184,7 +184,7 @@ func adoptRestoredRF3Member(input prepareRF3Manifest) error {
 		path string
 		raw  []byte
 	}{
-		{paths["identity"], identityRaw}, {paths["apply"], applyRaw}, {paths["key"], keyMaterial},
+		{paths.identity, identityRaw}, {paths.apply, applyRaw}, {paths.key, keyMaterial},
 	} {
 		if err = writeRestoredRF3Artifact(artifact.path, artifact.raw); err != nil {
 			return err

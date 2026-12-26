@@ -57,12 +57,13 @@ type Arena interface {
 //     returns ErrDoubleFree.
 //   - Active Pin calls block Close/Release with ErrPinned until matched by Unpin.
 type Region struct {
-	tag     Tag
-	trackID uint64
-	data    []byte
-	release func([]byte) error
-	pins    atomic.Int64
-	closed  atomic.Bool
+	tag        Tag
+	trackID    uint64
+	data       []byte
+	release    func([]byte) error
+	pins       atomic.Int64
+	closed     atomic.Bool
+	arenaOwned bool
 }
 
 // NewRegion wraps an already-allocated backing slice with strict ownership and
@@ -199,7 +200,7 @@ func (r *Region) releaseInternal(strict bool) error {
 	}
 	r.data = nil
 	r.release = nil
-	if cap(data) > 0 {
+	if !r.arenaOwned && cap(data) > 0 {
 		RecordFree(r.tag, r.trackID, uint64(cap(data)))
 	}
 	r.trackID = 0
@@ -311,8 +312,9 @@ func (a *heapArena) Alloc(size int) (*Region, error) {
 	a.active++
 	slice := a.buf[start : start+size : start+size]
 	return &Region{
-		tag:  a.tag,
-		data: slice,
+		tag:        a.tag,
+		data:       slice,
+		arenaOwned: true,
 		release: func([]byte) error {
 			a.mu.Lock()
 			a.active--

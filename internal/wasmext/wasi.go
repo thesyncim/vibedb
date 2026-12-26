@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -201,6 +202,10 @@ func (w *wasiRegistry) fdWrite(_ context.Context, mod api.Module, stack []uint64
 				}
 				st.logBuf = append(st.logBuf, chunk[:copyLen]...)
 			}
+		}
+		if uint64(total)+uint64(bufLen) > math.MaxUint32 {
+			stack[0] = wasiEINVAL
+			return
 		}
 		total += bufLen
 	}

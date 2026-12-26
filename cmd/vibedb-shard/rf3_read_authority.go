@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -113,7 +114,7 @@ func validateRF3ReadAuthority(
 		return errRF3ReadAuthority
 	}
 	nativeByNode := make(map[rafttransport.NodeID]string, len(policy.Voters))
-	nodeByNative := make(map[string]rafttransport.NodeID, len(policy.Voters))
+	nodeByNative := bytemap.NewTable[rafttransport.NodeID](len(policy.Voters))
 	for _, group := range groups {
 		if group.MemberCount != rf3ManifestMembers {
 			return errRF3ReadAuthority
@@ -127,10 +128,11 @@ func validateRF3ReadAuthority(
 			if prior, found := nativeByNode[member.NodeID]; found && prior != member.NativeAddress {
 				return errRF3ReadAuthority
 			}
-			if prior, found := nodeByNative[member.NativeAddress]; found && prior != member.NodeID {
+			if prior, found := nodeByNative.GetString(member.NativeAddress); found && prior != member.NodeID {
 				return errRF3ReadAuthority
 			}
-			nativeByNode[member.NodeID], nodeByNative[member.NativeAddress] = member.NativeAddress, member.NodeID
+			nativeByNode[member.NodeID] = member.NativeAddress
+			nodeByNative.PutString(member.NativeAddress, member.NodeID)
 			voters[index] = member.MemberID
 		}
 		if !slices.Equal(voters, policy.Voters) {
