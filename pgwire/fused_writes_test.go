@@ -1,3 +1,5 @@
+//go:build darwin || freebsd || netbsd || openbsd || linux
+
 package pgwire
 
 import (

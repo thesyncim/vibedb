@@ -1,3 +1,5 @@
+//go:build darwin || freebsd || netbsd || openbsd || linux
+
 package pgwire
 
 import (
@@ -104,7 +106,7 @@ func TestSimpleQueriesOfOneShape(t *testing.T) {
 		shaped bool
 		args   []any
 	}{
-		{`SELECT id, i, s, f, b, t, v FROM %%T WHERE id = %v`, true, []any{1, 2, 3, 77, -1, 3000000000, "'5'", "'x'", "'7'", 2.5, "NULL"}},
+		{`SELECT id, i, s, f, b, t, v FROM %%T WHERE id = %v`, true, []any{1, 2, 3, 77, -1, int64(3000000000), "'5'", "'x'", "'7'", 2.5, "NULL"}},
 		{`SELECT * FROM %%T WHERE id = %v`, true, []any{1, 2, 3, 401}},
 		{`SELECT id FROM %%T WHERE i = %v ORDER BY id`, true, []any{3, 6, 9, "'12'", "'15'", "'18'"}},
 		{`SELECT id FROM %%T WHERE t = %v`, true, []any{"'text 1'", "'text 2'", "'text 3'", "''", 5, 6, 7}},
@@ -129,7 +131,7 @@ func TestSimpleQueriesOfOneShape(t *testing.T) {
 		{`SELECT t || %v FROM %%T WHERE id = 1`, false, []any{"'a'", "'b'", "'c'"}},
 		{`SELECT id FROM %%T WHERE t LIKE %v ORDER BY id LIMIT 2`, false, []any{"'text 1%%'", "'text 2%%'", "'%%3'"}},
 		{`SELECT i %% %v, count(*) FROM %%T GROUP BY 1 ORDER BY 1`, false, []any{2, 3, 4}},
-		{`UPDATE %%T SET i = i + %v WHERE id = 5`, true, []any{1, 2, 3, -4, 5000000, 6000000, 7000000, 3000000000, 4000000000, 5000000000}},
+		{`UPDATE %%T SET i = i + %v WHERE id = 5`, true, []any{1, 2, 3, -4, 5000000, 6000000, 7000000, int64(3000000000), int64(4000000000), int64(5000000000)}},
 		{`UPDATE %%T SET i = %v, t = 'it''s' WHERE id = 6`, true, []any{1, 2, 3, "'4'", "'5'", "'bad'"}},
 		{`UPDATE %%T SET s = %v WHERE id = 7`, true, []any{1, 2, 3, 40000, 50000}},
 		{`UPDATE %%T SET t = %v WHERE id = 8`, true, []any{"'a'", "'b'", "'c'"}},
@@ -139,7 +141,7 @@ func TestSimpleQueriesOfOneShape(t *testing.T) {
 		{`UPDATE %%T SET b = i > %v WHERE id = 12`, false, []any{1, 2, 3}},
 		{`UPDATE %%T SET ts = %v, d = '2020-02-02' WHERE id = 13`, true, []any{"'2024-05-05'", "'2024-05-05 01:02:03'", "'2024-05-05 01:02:03.5'"}},
 		{`DELETE FROM %%T WHERE id = %v`, true, []any{20, 21, 22, 22}},
-		{`INSERT INTO %%T (id, i, s, f, n, t, v) VALUES (%v, 4, 5, 6, 7, 'it''s', 'v')`, true, []any{1001, 1002, 1003, 1003, 5000000000, 5000000001, 5000000002}},
+		{`INSERT INTO %%T (id, i, s, f, n, t, v) VALUES (%v, 4, 5, 6, 7, 'it''s', 'v')`, true, []any{1001, 1002, 1003, 1003, int64(5000000000), int64(5000000001), int64(5000000002)}},
 		{`INSERT INTO %%T (id, i) VALUES (2001, %v), (2002, 5) ON CONFLICT (id) DO NOTHING`, true, []any{1, 2, 3}},
 		{`INSERT INTO %%T (id, i) VALUES (2001, %v) ON CONFLICT (id) DO UPDATE SET i = 77`, false, []any{1, 2, 3}},
 		{`INSERT INTO %%T (id, i, t) VALUES (3000, 1, %v) RETURNING id, t`, true, []any{"'a'", "'b'", "'c'"}},
