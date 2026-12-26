@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -298,12 +299,12 @@ func (p *plan) bindFileOverlayMatches(
 		w.matchTinRouter = snapshot.PrimaryRouter()
 	}
 	queries := w.matchQueries
-	var stagedByPath map[string]*tin.Index
+	var stagedByPath stagedOverlayTinSet
 	if hasPending {
 		stagedByPath = buildStagedOverlayTinIndexes(p.where, p, overlay)
 	}
 	if err := bindFilePredMatchesWithOverlay(
-		p.where, p, fileTinResolver(snapshot), stagedByPath, queries, w.matchTinBuilds,
+		p.where, p, fileTinResolver(snapshot), &stagedByPath, queries, w.matchTinBuilds,
 	); err != nil {
 		return err
 	}
@@ -315,7 +316,7 @@ func bindFilePredMatchesWithOverlay(
 	pd *compiledPredicate,
 	owner *plan,
 	resolve func(path string) (*durable.TinBuild, error),
-	stagedByPath map[string]*tin.Index,
+	stagedByPath *stagedOverlayTinSet,
 	queries []tin.Query,
 	builds []*durable.TinBuild,
 ) error {
@@ -346,7 +347,7 @@ func bindFilePredMatchesWithOverlay(
 		}
 		var extra *tin.Index
 		if stagedByPath != nil {
-			extra = stagedByPath[path]
+			extra = stagedByPath.lookup(path)
 		}
 		q, err := build.ParseTINQLWithOverlay(pd.pattern, extra)
 		if err != nil {
@@ -363,18 +364,58 @@ func bindFilePredMatchesWithOverlay(
 	return nil
 }
 
+type stagedOverlayTin struct {
+	path string
+	ix   *tin.Index
+}
+
+type stagedOverlayTinSet struct {
+	items []stagedOverlayTin
+	index bytemap.Table[uint32]
+}
+
+func (s *stagedOverlayTinSet) lookup(path string) *tin.Index {
+	if len(s.items) == 0 {
+		return nil
+	}
+	if s.index.Len() > 0 {
+		if idx, ok := s.index.GetString(path); ok {
+			return s.items[idx].ix
+		}
+		return nil
+	}
+	for i := range s.items {
+		if s.items[i].path == path {
+			return s.items[i].ix
+		}
+	}
+	return nil
+}
+
 // buildStagedOverlayTinIndexes builds small in-memory tin indexes over staged
 // overlay documents for every ==> path referenced by pd so dictionary-expanded
 // queries (wildcard, fuzzy, range, regex) include terms introduced by pending
 // transaction writes.
-func buildStagedOverlayTinIndexes(pd *compiledPredicate, owner *plan, overlay FileOverlay) map[string]*tin.Index {
+func buildStagedOverlayTinIndexes(pd *compiledPredicate, owner *plan, overlay FileOverlay) stagedOverlayTinSet {
 	type target struct {
 		path string
 		ptr  vibejson.CompiledPointer
 		ix   *tin.Index
 	}
 	var targets []target
-	seen := make(map[string]struct{})
+	var seen bytemap.Set
+	const overlayMapThreshold = 8
+	hasTarget := func(path string) bool {
+		if seen.Len() > 0 {
+			return seen.HasString(path)
+		}
+		for i := range targets {
+			if targets[i].path == path {
+				return true
+			}
+		}
+		return false
+	}
 	var collect func(node *compiledPredicate)
 	collect = func(node *compiledPredicate) {
 		if node == nil {
@@ -382,10 +423,17 @@ func buildStagedOverlayTinIndexes(pd *compiledPredicate, owner *plan, overlay Fi
 		}
 		if node.kind == predMatch && node.col >= 0 && node.col < len(owner.valuePaths) {
 			path := owner.valuePaths[node.col].indexPath()
-			if _, ok := seen[path]; !ok {
-				seen[path] = struct{}{}
+			if !hasTarget(path) {
 				if ptr, err := vibejson.CompilePointer(path); err == nil {
 					targets = append(targets, target{path: path, ptr: ptr, ix: tin.NewIndex()})
+					if seen.Len() > 0 {
+						seen.AddString(path)
+					} else if len(targets) > overlayMapThreshold {
+						seen.Reserve(len(targets))
+						for i := range targets {
+							seen.AddString(targets[i].path)
+						}
+					}
 				}
 			}
 		}
@@ -395,7 +443,7 @@ func buildStagedOverlayTinIndexes(pd *compiledPredicate, owner *plan, overlay Fi
 	}
 	collect(pd)
 	if len(targets) == 0 {
-		return nil
+		return stagedOverlayTinSet{}
 	}
 	var nextDoc tin.DocID
 	entries := make([]vibejson.IndexEntry, 64)
@@ -430,10 +478,16 @@ func buildStagedOverlayTinIndexes(pd *compiledPredicate, owner *plan, overlay Fi
 		return nil
 	}
 	_ = overlay.RangePresent(indexDoc)
-	out := make(map[string]*tin.Index, len(targets))
+	var out stagedOverlayTinSet
 	for _, t := range targets {
 		if t.ix.Docs() > 0 {
-			out[t.path] = t.ix
+			out.items = append(out.items, stagedOverlayTin{path: t.path, ix: t.ix})
+		}
+	}
+	if len(out.items) > overlayMapThreshold {
+		out.index.Reserve(len(out.items))
+		for i := range out.items {
+			out.index.PutString(out.items[i].path, uint32(i))
 		}
 	}
 	return out

@@ -154,15 +154,15 @@ type tableBatchPlan struct {
 	numPaths   []tableBatchPath
 }
 
-func (s *Statement) tryBindTableBatches(columns map[string][]string, seen map[*Statement]bool) {
+func (s *Statement) tryBindTableBatches(columns map[string][]string, seen *[]*Statement) {
 	if s == nil {
 		return
 	}
 	if seen != nil {
-		if seen[s] {
+		if slices.Contains(*seen, s) {
 			return
 		}
-		seen[s] = true
+		*seen = append(*seen, s)
 	}
 	if s.distinctOn != nil {
 		s.distinctOn.input.tryBindTableBatches(columns, seen)
@@ -179,8 +179,9 @@ func (s *Statement) tryBindTableBatches(columns map[string][]string, seen map[*S
 		}
 		if s.nested.ctes != nil && s.nested.ownsCTEs {
 			if seen == nil {
-				seen = make(map[*Statement]bool)
-				seen[s] = true
+				var seenStack [8]*Statement
+				buf := append(seenStack[:0], s)
+				seen = &buf
 			}
 			for _, def := range s.nested.ctes.defs {
 				if def != nil {
@@ -224,15 +225,15 @@ func (s *Statement) tryBindTableBatches(columns map[string][]string, seen map[*S
 	s.tryBindSingleTableBatch(s.tree, columns)
 }
 
-func (s *Statement) allReadsTableBatches(seen map[*Statement]bool) bool {
+func (s *Statement) allReadsTableBatches(seen *[]*Statement) bool {
 	if s == nil {
 		return true
 	}
 	if seen != nil {
-		if seen[s] {
+		if slices.Contains(*seen, s) {
 			return true
 		}
-		seen[s] = true
+		*seen = append(*seen, s)
 	}
 	if s.distinctOn != nil {
 		return s.distinctOn.input.allReadsTableBatches(seen)
@@ -249,8 +250,9 @@ func (s *Statement) allReadsTableBatches(seen map[*Statement]bool) bool {
 		}
 		if s.nested.ctes != nil && s.nested.ownsCTEs {
 			if seen == nil {
-				seen = make(map[*Statement]bool)
-				seen[s] = true
+				var seenStack [8]*Statement
+				buf := append(seenStack[:0], s)
+				seen = &buf
 			}
 			for _, def := range s.nested.ctes.defs {
 				if def != nil && !def.stmt.allReadsTableBatches(seen) {

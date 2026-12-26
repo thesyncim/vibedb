@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -206,19 +207,47 @@ type sqlViewExpansionPatch struct {
 	replacement sqlast.TableRef
 }
 
+const sqlViewEntryMapThreshold = 8
+
 type sqlViewExpander struct {
 	source   string
 	resolver SQLViewResolver
 	options  SQLViewExpansionOptions
 
 	entries      []sqlViewExpansionEntry
-	entryByName  map[string]int
+	entryByName  bytemap.Table[uint32]
 	completed    []int // entries in dependency order
 	dependencies []SQLViewDependency
 	patches      []sqlViewExpansionPatch
 	stack        []string
 	totalBytes   int
 	references   int
+}
+
+func (x *sqlViewExpander) lookupEntry(name string) (int, bool) {
+	if x.entryByName.Len() > 0 {
+		idx, ok := x.entryByName.GetString(name)
+		return int(idx), ok
+	}
+	for i := range x.entries {
+		if x.entries[i].name == name {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func (x *sqlViewExpander) indexEntry(name string, index int) {
+	if x.entryByName.Len() > 0 {
+		x.entryByName.PutString(name, uint32(index))
+		return
+	}
+	if len(x.entries) > sqlViewEntryMapThreshold {
+		x.entryByName.Reserve(len(x.entries))
+		for i := range x.entries {
+			x.entryByName.PutString(x.entries[i].name, uint32(i))
+		}
+	}
 }
 
 // ExpandSQLViews expands every durable view reference reachable from root.
@@ -249,10 +278,9 @@ func expandSQLViews(
 		return SQLViewExpansion{}, nil
 	}
 	expander := sqlViewExpander{
-		source:      source,
-		resolver:    resolver,
-		options:     options,
-		entryByName: make(map[string]int),
+		source:   source,
+		resolver: resolver,
+		options:  options,
 	}
 	if options.RootName != "" {
 		expander.stack = append(expander.stack, options.RootName)
@@ -383,7 +411,7 @@ func (x *sqlViewExpander) expandDefinition(
 	if definition.Name == "" {
 		return nil, errors.New("query: SQL view resolver returned an empty definition name")
 	}
-	if existing, ok := x.entryByName[definition.Name]; ok {
+	if existing, ok := x.lookupEntry(definition.Name); ok {
 		entry := &x.entries[existing]
 		if entry.state == 2 {
 			if !sqlViewDepthAdmitted(depth, entry.height) {
@@ -439,7 +467,7 @@ func (x *sqlViewExpander) expandDefinition(
 	x.entries = append(x.entries, sqlViewExpansionEntry{
 		name: definition.Name, tree: tree, state: 1, height: 1,
 	})
-	x.entryByName[definition.Name] = index
+	x.indexEntry(definition.Name, index)
 	x.stack = append(x.stack, definition.Name)
 	if err := x.expandSelect(tree, depth, origin); err != nil {
 		x.stack = x.stack[:len(x.stack)-1]
@@ -555,7 +583,7 @@ func (x *sqlViewExpander) recordChildHeight(childHeight int) {
 	if childHeight < 1 || len(x.stack) == 0 {
 		return
 	}
-	parent, ok := x.entryByName[x.stack[len(x.stack)-1]]
+	parent, ok := x.lookupEntry(x.stack[len(x.stack)-1])
 	if !ok {
 		// ExpandSQLViewDefinition installs its unpublished root only in stack;
 		// it is not a memoized resolver entry and needs no reusable height.
