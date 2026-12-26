@@ -16,6 +16,7 @@ const (
 	fusedTailLo         uint64 = uint64(msgExecute)<<56 | 9<<24
 	fusedTailHi         uint64 = uint64(msgSync)<<32 | 4
 	pipeDMLMaxBatch            = 16
+	pipeReadMaxBatch           = 32
 )
 
 var (
@@ -98,12 +99,91 @@ func appendFusedCommandCompleteSelect(dst []byte, rows int64) []byte {
 	}
 }
 
-// tryFusedBindExecuteSyncRaw fuses a raw Bind body + buffered Execute(0) + Sync
-// straight from the session read buffer using a fixed [16]pgParamSpan table and
-// inline int64 decoding with zero [][]byte or []int16 slice allocations.
+// resolveFusedSelectStmt parses a raw Bind body, resolves its prepared SELECT
+// statement (reusing cachedStmt when the statement name matches cachedName),
+// and decodes up to 2 non-NULL int64 parameters and result formats with zero
+// heap allocations.
+func (s *session) resolveFusedSelectStmt(
+	body []byte,
+	view *pgBindView,
+	cachedName []byte,
+	cachedStmt *prepared,
+	cachedDW BackendDirectPGv3Int64Writer,
+) (name []byte, stmt *prepared, dw BackendDirectPGv3Int64Writer, params [2]int64, nParams int, resultFormats []int16, ok bool) {
+	if !parseBindZeroCopy(body, view) || view.portalLen != 0 {
+		return nil, nil, nil, params, 0, nil, false
+	}
+	name = view.stmtName(body)
+	if cachedStmt != nil && bytes.Equal(name, cachedName) {
+		stmt, dw = cachedStmt, cachedDW
+	} else {
+		var found bool
+		if view.stmtLen == 0 {
+			stmt, found = s.unnamedStmt, s.unnamedStmt != nil
+		} else {
+			stmt, found = s.statements[string(name)]
+		}
+		if !found || stmt == nil || stmt.runtime == nil ||
+			len(stmt.directColOIDs) == 0 || !stmt.runtime.ReturnsRows() ||
+			stmt.runtime.Kind() != sqlast.KindSelect {
+			return nil, nil, nil, params, 0, nil, false
+		}
+		dw, found = stmt.runtime.(BackendDirectPGv3Int64Writer)
+		if !found {
+			return nil, nil, nil, params, 0, nil, false
+		}
+	}
+	nParams = int(view.paramCount)
+	if nParams != stmt.wireParams || nParams > 2 {
+		return nil, nil, nil, params, 0, nil, false
+	}
+	if !view.resultFormatsValidFor(len(stmt.cols)) {
+		return nil, nil, nil, params, 0, nil, false
+	}
+	if stmt.paramOrder != nil {
+		if len(stmt.paramOrder) != nParams {
+			return nil, nil, nil, params, 0, nil, false
+		}
+		for i := range nParams {
+			if stmt.paramOrder[i] != i+1 {
+				return nil, nil, nil, params, 0, nil, false
+			}
+		}
+	}
+	for i := range nParams {
+		if i < len(stmt.paramKinds) && stmt.paramKinds[i] != sqldriver.ParamScalar {
+			return nil, nil, nil, params, 0, nil, false
+		}
+		if i < len(stmt.paramTypes) &&
+			stmt.paramTypes[i] != sqldriver.ParamTypeUnspecified &&
+			!stmt.paramTypes[i].Unlike() {
+			return nil, nil, nil, params, 0, nil, false
+		}
+		var declaredOID int32
+		if i < len(stmt.paramOIDs) {
+			declaredOID = stmt.paramOIDs[i]
+		}
+		v, isNull, parsed := view.decodeInt64(body, i, declaredOID)
+		if !parsed || isNull {
+			return nil, nil, nil, params, 0, nil, false
+		}
+		params[i] = v
+	}
+	resultFormats, ok = view.copyResultFormats(s.fusedFlusher.resultFmts[:], body)
+	if !ok {
+		return nil, nil, nil, params, 0, nil, false
+	}
+	return name, stmt, dw, params, nParams, resultFormats, true
+}
+
+// tryFusedBindExecuteSyncRaw fuses a raw Bind body + buffered
+// (Describe(P)+)Execute(0)+Sync — and any consecutive eligible frames already
+// sitting in the session read buffer up to pipeReadMaxBatch — straight into one
+// coalesced reply buffer with one cancel window, minimal atomic cancel checks,
+// statement-pointer reuse, and zero heap allocations.
 //
 // Returns handled=false with zero bytes emitted and reader state unchanged on
-// any malformed frame or ineligible statement.
+// any malformed frame or ineligible first statement.
 func (s *session) tryFusedBindExecuteSyncRaw(body []byte) (bool, error) {
 	if len(s.directPending) != 0 || s.failed ||
 		s.implicitExtended || s.extendedStandalone || s.extendedSessionChange {
@@ -115,79 +195,20 @@ func (s *session) tryFusedBindExecuteSyncRaw(body []byte) (bool, error) {
 	if s.r == nil || s.r.br == nil || s.r.buffered() < fusedExecuteSyncLen {
 		return false, nil
 	}
-	peek, err := s.r.br.Peek(s.r.pending + fusedExecuteSyncLen)
+	peek, err := s.r.br.Peek(s.r.br.Buffered())
 	if err != nil || len(peek) < s.r.pending+fusedExecuteSyncLen {
 		return false, nil
 	}
-	if !fusedTailMatches(peek[s.r.pending:]) {
+	tailLen, describe := fusedSelectTail(peek[s.r.pending:])
+	if tailLen == 0 {
 		return false, nil
 	}
 	var view pgBindView
-	if !parseBindZeroCopy(body, &view) {
-		return false, nil
-	}
-	if view.portalLen != 0 {
-		return false, nil
-	}
-	var stmt *prepared
-	var ok bool
-	if view.stmtLen == 0 {
-		stmt, ok = s.unnamedStmt, s.unnamedStmt != nil
-	} else {
-		stmt, ok = s.statements[string(view.stmtName(body))]
-	}
-	if !ok || stmt == nil || stmt.runtime == nil {
-		return false, nil
-	}
-	if len(stmt.directColOIDs) == 0 || !stmt.runtime.ReturnsRows() || stmt.runtime.Kind() != sqlast.KindSelect {
-		return false, nil
-	}
-	dw, ok := stmt.runtime.(BackendDirectPGv3Int64Writer)
+	name, stmt, dw, params, nParams, resultFormats, ok := s.resolveFusedSelectStmt(body, &view, nil, nil, nil)
 	if !ok {
 		return false, nil
 	}
-	nParams := int(view.paramCount)
-	if nParams != stmt.wireParams || nParams > 2 {
-		return false, nil
-	}
-	if !view.resultFormatsValidFor(len(stmt.cols)) {
-		return false, nil
-	}
-	if stmt.paramOrder != nil {
-		if len(stmt.paramOrder) != nParams {
-			return false, nil
-		}
-		for i := range nParams {
-			if stmt.paramOrder[i] != i+1 {
-				return false, nil
-			}
-		}
-	}
-	var params [2]int64
-	for i := range nParams {
-		if i < len(stmt.paramKinds) && stmt.paramKinds[i] != sqldriver.ParamScalar {
-			return false, nil
-		}
-		if i < len(stmt.paramTypes) &&
-			stmt.paramTypes[i] != sqldriver.ParamTypeUnspecified &&
-			!stmt.paramTypes[i].Unlike() {
-			return false, nil
-		}
-		var declaredOID int32
-		if i < len(stmt.paramOIDs) {
-			declaredOID = stmt.paramOIDs[i]
-		}
-		v, isNull, parsed := view.decodeInt64(body, i, declaredOID)
-		if !parsed || isNull {
-			return false, nil
-		}
-		params[i] = v
-	}
-	resultFormats, ok := view.copyResultFormats(s.fusedFlusher.resultFmts[:], body)
-	if !ok {
-		return false, nil
-	}
-	return s.execFusedDirect(stmt, dw, params, nParams, resultFormats)
+	return s.execFusedReadBurst(peek[s.r.pending:], tailLen, describe, name, stmt, dw, params, nParams, resultFormats)
 }
 
 func inlineRejectFlush(_ []byte) error {
@@ -218,58 +239,7 @@ func (s *session) tryFusedBindExecuteSyncInline(bindBody, dst []byte, describe b
 		return dst, false
 	}
 	var view pgBindView
-	if !parseBindZeroCopy(bindBody, &view) || view.portalLen != 0 {
-		return dst, false
-	}
-	var stmt *prepared
-	var ok bool
-	if view.stmtLen == 0 {
-		stmt, ok = s.unnamedStmt, s.unnamedStmt != nil
-	} else {
-		stmt, ok = s.statements[string(view.stmtName(bindBody))]
-	}
-	if !ok || stmt == nil || stmt.runtime == nil || len(stmt.directColOIDs) == 0 ||
-		!stmt.runtime.ReturnsRows() || stmt.runtime.Kind() != sqlast.KindSelect {
-		return dst, false
-	}
-	nParams := int(view.paramCount)
-	if nParams != stmt.wireParams || nParams > 2 {
-		return dst, false
-	}
-	if !view.resultFormatsValidFor(len(stmt.cols)) {
-		return dst, false
-	}
-	if stmt.paramOrder != nil {
-		if len(stmt.paramOrder) != nParams {
-			return dst, false
-		}
-		for i := range nParams {
-			if stmt.paramOrder[i] != i+1 {
-				return dst, false
-			}
-		}
-	}
-	var params [2]int64
-	for i := range nParams {
-		if i < len(stmt.paramKinds) && stmt.paramKinds[i] != sqldriver.ParamScalar {
-			return dst, false
-		}
-		if i < len(stmt.paramTypes) &&
-			stmt.paramTypes[i] != sqldriver.ParamTypeUnspecified &&
-			!stmt.paramTypes[i].Unlike() {
-			return dst, false
-		}
-		var declaredOID int32
-		if i < len(stmt.paramOIDs) {
-			declaredOID = stmt.paramOIDs[i]
-		}
-		v, isNull, parsed := view.decodeInt64(bindBody, i, declaredOID)
-		if !parsed || isNull {
-			return dst, false
-		}
-		params[i] = v
-	}
-	resultFormats, ok := view.copyResultFormats(s.fusedFlusher.resultFmts[:], bindBody)
+	_, stmt, _, params, nParams, resultFormats, ok := s.resolveFusedSelectStmt(bindBody, &view, nil, nil, nil)
 	if !ok {
 		return dst, false
 	}
@@ -332,7 +302,15 @@ func appendFusedCommandCompleteDML(dst []byte, kind sqlast.Kind, affected int64)
 		if affected == 1 {
 			return append(dst, fusedInsert1Bytes[:]...)
 		}
-		return append(dst, msgCommandComplete, 0, 0, 0, 15, 'I', 'N', 'S', 'E', 'R', 'T', ' ', '0', ' ', '0'+byte(affected), 0)
+		if affected >= 0 && affected <= 9 {
+			return append(dst, msgCommandComplete, 0, 0, 0, 15, 'I', 'N', 'S', 'E', 'R', 'T', ' ', '0', ' ', '0'+byte(affected), 0)
+		}
+		start := len(dst)
+		dst = append(dst, msgCommandComplete, 0, 0, 0, 0, 'I', 'N', 'S', 'E', 'R', 'T', ' ', '0', ' ')
+		dst = strconv.AppendInt(dst, affected, 10)
+		dst = append(dst, 0)
+		binary.BigEndian.PutUint32(dst[start+1:start+5], uint32(len(dst)-start-1))
+		return dst
 	}
 	switch kind {
 	case sqlast.KindUpdate:
@@ -392,7 +370,11 @@ func decodeFusedInsertArg(view *pgBindView, body []byte, i int, declaredOID int3
 	return false
 }
 
-func (s *session) execFusedDirect(
+func (s *session) execFusedReadBurst(
+	tail []byte,
+	firstTailLen int,
+	describe bool,
+	name []byte,
 	stmt *prepared,
 	dw BackendDirectPGv3Int64Writer,
 	params [2]int64,
@@ -405,10 +387,12 @@ func (s *session) execFusedDirect(
 		return false, nil
 	}
 	var stats *stmtStatsRegistry
-	var execStart time.Time
+	var burstStart time.Time
+	var statStmts [pipeReadMaxBatch]*prepared
+	var statRows [pipeReadMaxBatch]int64
 	if s.server != nil {
 		if stats = s.server.stmtStats; stats != nil {
-			execStart = time.Now()
+			burstStart = time.Now()
 		}
 	}
 
@@ -421,35 +405,118 @@ func (s *session) execFusedDirect(
 
 	w := s.w
 	base := len(w.out)
-	// Pre-place BindComplete right before the DataRows so the entire
-	// BindComplete + DataRows + CommandComplete + ReadyForQuery reply stays
-	// contiguous in w.out for one direct write.
-	dst := append(w.out, fusedBindCompleteBytes[:]...)
-	written, rows, handled, werr := dw.WriteDirectPGv3Int64(
-		s.operationContext(),
-		dst,
-		stmt.directColOIDs,
-		resultFormats,
-		params,
-		nParams,
-		f.fn,
-	)
-	sentAny := f.sent
+	consumed := 0
+	executed := 0
+	sentAny := false
+	frameUsed := firstTailLen
+	var view pgBindView
+
+	for {
+		if executed > 0 {
+			if executed >= pipeReadMaxBatch || s.queryCancel.Canceled() || s.notifyPending.Load() || w.available() < 256 {
+				break
+			}
+			next := tail[consumed:]
+			if len(next) < 5+fusedExecuteSyncLen || next[0] != msgBind {
+				break
+			}
+			size := int(binary.BigEndian.Uint32(next[1:5]))
+			if size < 4 || 1+size > len(next) {
+				break
+			}
+			nextTail, nextDescribe := fusedSelectTail(next[1+size:])
+			if nextTail == 0 {
+				break
+			}
+			nextName, nextStmt, nextDW, nextParams, nextNParams, nextFormats, ok := s.resolveFusedSelectStmt(
+				next[5:1+size], &view, name, stmt, dw,
+			)
+			if !ok {
+				break
+			}
+			name, stmt, dw = nextName, nextStmt, nextDW
+			params, nParams, resultFormats, describe = nextParams, nextNParams, nextFormats, nextDescribe
+			frameUsed = 1 + size + nextTail
+		}
+
+		var desc []byte
+		if describe {
+			var derr error
+			desc, derr = stmt.rowDescription(resultFormats)
+			if derr != nil {
+				if executed == 0 {
+					f.s = nil
+					f.sent = false
+					s.endCancelable()
+					return false, nil
+				}
+				break
+			}
+		}
+
+		frameStart := len(w.out)
+		// Pre-place BindComplete (and RowDescription when Describe(P) was sent)
+		// right before DataRows so every frame stays contiguous in w.out.
+		dst := append(w.out, fusedBindCompleteBytes[:]...)
+		if len(desc) != 0 {
+			dst = append(dst, desc...)
+		}
+		written, rows, handled, werr := dw.WriteDirectPGv3Int64(
+			s.operationContext(),
+			dst,
+			stmt.directColOIDs,
+			resultFormats,
+			params,
+			nParams,
+			f.fn,
+		)
+		sentAny = f.sent
+		w.out = written
+		if !handled {
+			w.out = w.out[:frameStart]
+			if executed == 0 {
+				f.s = nil
+				f.sent = false
+				s.endCancelable()
+				return false, nil
+			}
+			break
+		}
+		if werr != nil && !sentAny {
+			w.out = w.out[:frameStart]
+			if executed == 0 {
+				f.s = nil
+				f.sent = false
+				_ = s.takeCancel()
+				s.endCancelable()
+				return false, nil
+			}
+			break
+		}
+		if werr != nil && sentAny {
+			f.s = nil
+			f.sent = false
+			w.out = w.out[:0]
+			_ = s.takeCancel()
+			s.endCancelable()
+			return true, asPGErrorIn(werr, stmt.sql)
+		}
+
+		w.out = appendFusedCommandCompleteSelect(w.out, rows)
+		w.out = append(w.out, fusedReadyIdle[:]...)
+		consumed += frameUsed
+		if stats != nil {
+			statStmts[executed] = stmt
+			statRows[executed] = rows
+		}
+		executed++
+		if sentAny {
+			break
+		}
+	}
+
 	f.s = nil
 	f.sent = false
-
-	w.out = written
-	if !handled {
-		w.out = w.out[:base]
-		s.endCancelable()
-		return false, nil
-	}
-	if werr != nil && !sentAny {
-		w.out = w.out[:base]
-		_ = s.takeCancel()
-		s.endCancelable()
-		return false, nil
-	}
 
 	// Replace any lingering unnamed portal cleanly, matching PostgreSQL Bind.
 	if old := s.unnamedPortal; old != nil {
@@ -457,18 +524,15 @@ func (s *session) execFusedDirect(
 		s.portalBytes -= old.retainedBytes
 		s.recyclePortal(old)
 	}
-	// Consume the fused Execute(0) + Sync bytes right behind the borrowed Bind.
-	s.r.pending += fusedExecuteSyncLen
-	s.r.received += fusedExecuteSyncLen
+	s.r.pending += consumed
+	s.r.received += int64(consumed)
 	_ = s.takeCancel()
 
-	if werr != nil {
-		w.out = w.out[:0]
-		s.endCancelable()
-		return true, asPGErrorIn(werr, stmt.sql)
-	}
 	if stats != nil {
-		stats.recordForPreparedShard(stmt, s.database, s.user, uint64(s.pid), time.Since(execStart), rows)
+		each := time.Since(burstStart) / time.Duration(executed)
+		for i := range executed {
+			stats.recordForPreparedShard(statStmts[i], s.database, s.user, uint64(s.pid), each, statRows[i])
+		}
 	}
 
 	flushBase := base
@@ -479,21 +543,11 @@ func (s *session) execFusedDirect(
 		w.sent += int64(len(w.out) - flushBase)
 	}
 
-	// Fast single-packet reply: keep BindComplete + DataRows + CommandComplete
-	// + ReadyForQuery contiguous in w.out and flush in one write.
-	pipelineWait := s.r.hasCompleteMessage() && w.available() >= 256 && !s.failed
+	pipelineWait := !sentAny && s.r.hasCompleteMessage() && w.available() >= 256 && !s.failed
 	if !pipelineWait && !s.notifyPending.Load() {
 		s.endCancelable()
-		status := s.transactionStatus()
-		start := len(w.out)
-		w.out = appendFusedCommandCompleteSelect(w.out, rows)
-		w.out = append(w.out, msgReadyForQuery, 0, 0, 0, 5, status)
-		w.sent += int64(len(w.out) - start)
 		return true, w.flush()
 	}
-
-	w.commandCompleteSelect(int(rows))
-	s.writeReadyForQuery()
 	if pipelineWait {
 		return true, nil
 	}

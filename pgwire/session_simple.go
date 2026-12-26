@@ -18,6 +18,36 @@ type simpleInsertFastExecutor interface {
 	TryExecSimpleInsert(ctx context.Context, sql string) (rows int64, handled bool, err error)
 }
 
+// simpleMultiInsertFastExecutor is an optional session hook for executing a
+// multi-row literal autocommit INSERT without opening an implicit transaction
+// envelope or double-scanning the simple Query text.
+type simpleMultiInsertFastExecutor interface {
+	TryExecSimpleMultiInsert(ctx context.Context, sql string) (rows int64, handled bool, err error)
+}
+
+func (s *session) replySimpleFastInsert(sql string, rows int64, execStart time.Time, err error) error {
+	if err != nil {
+		pg := s.backendError(err, sql)
+		s.w.errorResponse(pg)
+		if pg.severity == "FATAL" {
+			_ = s.flush()
+			return pg
+		}
+	} else {
+		s.server.recordBorrowedStatementStat(s.database, s.user, sql, time.Since(execStart), rows)
+		if rows == 1 {
+			s.w.commandComplete("INSERT 0 1")
+		} else {
+			var tagBuf [24]byte
+			tag := strconv.AppendInt(append(tagBuf[:0], "INSERT 0 "...), rows, 10)
+			s.w.commandCompleteBytes(tag)
+		}
+	}
+	_ = s.takeCancel()
+	s.writeReadyForQuery()
+	return s.flush()
+}
+
 // simpleQuery runs the 'Q' path: split, run each statement, and finish with one
 // ReadyForQuery.
 //
@@ -46,7 +76,9 @@ func (s *session) simpleQuery(sql string) error {
 		return err
 	}
 	if s.sql.State() == sqldriver.SessionIdle {
-		if fast, ok := s.sql.(simpleInsertFastExecutor); ok {
+		fast, okSingle := s.sql.(simpleInsertFastExecutor)
+		multi, okMulti := s.sql.(simpleMultiInsertFastExecutor)
+		if okSingle || okMulti {
 			if s.takeCancel() {
 				s.w.errorResponse(s.queryCanceledError())
 				s.writeReadyForQuery()
@@ -56,26 +88,15 @@ func (s *session) simpleQuery(sql string) error {
 			if s.server != nil && s.server.stmtStats != nil {
 				execStart = time.Now()
 			}
-			if rows, handled, err := fast.TryExecSimpleInsert(s.operationContext(), sql); handled {
-				if err != nil {
-					pg := s.backendError(err, sql)
-					s.w.errorResponse(pg)
-					if pg.severity == "FATAL" {
-						_ = s.flush()
-						return pg
-					}
-				} else if rows == 1 {
-					s.server.recordBorrowedStatementStat(s.database, s.user, sql, time.Since(execStart), rows)
-					s.w.commandComplete("INSERT 0 1")
-				} else {
-					s.server.recordBorrowedStatementStat(s.database, s.user, sql, time.Since(execStart), rows)
-					var tagBuf [24]byte
-					tag := strconv.AppendInt(append(tagBuf[:0], "INSERT 0 "...), rows, 10)
-					s.w.commandCompleteBytes(tag)
+			if okSingle {
+				if rows, handled, err := fast.TryExecSimpleInsert(s.operationContext(), sql); handled {
+					return s.replySimpleFastInsert(sql, rows, execStart, err)
 				}
-				_ = s.takeCancel()
-				s.writeReadyForQuery()
-				return s.flush()
+			}
+			if okMulti {
+				if rows, handled, err := multi.TryExecSimpleMultiInsert(s.operationContext(), sql); handled {
+					return s.replySimpleFastInsert(sql, rows, execStart, err)
+				}
 			}
 		}
 	}
