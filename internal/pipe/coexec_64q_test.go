@@ -324,3 +324,17 @@ func BenchmarkCoExec64QVsIndependent(b *testing.B) {
 		}
 	})
 }
+
+func TestCoExec64QDuplicateIntPredRejected(t *testing.T) {
+	queries := []CoExecQuery{{
+		Sink:   CoExecSinkScalarAgg,
+		ValCol: 0,
+		Preds: []CoExecPred{
+			{Kind: CoExecColInt, Col: 0, Op: CoExecPredGt, Lo: 10},
+			{Kind: CoExecColInt, Col: 0, Op: CoExecPredLt, Lo: 20},
+		},
+	}}
+	if _, err := CompileCoExec64Q(queries, nil, 1); !errors.Is(err, ErrCoExecInvalid) {
+		t.Fatalf("duplicate int predicate err = %v, want ErrCoExecInvalid", err)
+	}
+}

@@ -1,6 +1,7 @@
 package resourceguard
 
 import (
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -159,7 +160,7 @@ func cgroupWalkLimit(mount cgroupMount, cgroupPath, file string, read func(strin
 	dir := point
 	if relative, ok := cgroupRelative(mount.Root, cgroupPath); ok {
 		dir = filepath.Join(point, filepath.FromSlash(relative))
-		if !strings.HasPrefix(dir, point) {
+		if dir != point && !strings.HasPrefix(dir, point+string(os.PathSeparator)) {
 			dir = point
 		}
 	}

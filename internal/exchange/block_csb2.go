@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"github.com/thesyncim/vibedb/internal/crc32c"
-	"hash/crc32"
 	"math"
 	"slices"
 	"strconv"
@@ -41,8 +40,6 @@ const (
 )
 
 var (
-	xcb2CRCTable = crc32c.Table
-
 	csb2EncPool = sync.Pool{New: func() any { return new(csb2EncState) }}
 	csb2DecPool = sync.Pool{New: func() any { return new(csb2DecState) }}
 )
@@ -796,7 +793,7 @@ func (e *csb2EncState) encodeStages(dst []byte, stages []csb2ColStage, n int) ([
 	hdr[5] = flags
 	binary.LittleEndian.PutUint16(hdr[6:8], uint16(numCols))
 	copy(hdr[8:], e.kinds)
-	hdrCRC := crc32.Checksum(hdr, xcb2CRCTable)
+	hdrCRC := crc32c.Checksum(hdr)
 	binary.LittleEndian.PutUint32(dst[start+xcb2HeaderFixed+numCols:start+hdrLen], hdrCRC)
 	bodyStart := len(dst)
 	if flags&xcb2FlagLZ4 != 0 {
@@ -804,7 +801,7 @@ func (e *csb2EncState) encodeStages(dst []byte, stages []csb2ColStage, n int) ([
 	}
 	dst = append(dst, payload...)
 	if flags&xcb2FlagLZ4 != 0 || sideLen > 0 || csbCols == 0 {
-		dst = binary.LittleEndian.AppendUint32(dst, crc32.Checksum(dst[bodyStart:], xcb2CRCTable))
+		dst = binary.LittleEndian.AppendUint32(dst, crc32c.Checksum(dst[bodyStart:]))
 	}
 	return dst, true
 }
@@ -846,7 +843,7 @@ func parseXCB2Header(data []byte, wantCols int) (kinds []uint8, flags uint8, bod
 		return nil, 0, nil, ErrBlockData
 	}
 	wantCRC := binary.LittleEndian.Uint32(data[hdrEnd:frameStart])
-	if crc32.Checksum(data[:hdrEnd], xcb2CRCTable) != wantCRC {
+	if crc32c.Checksum(data[:hdrEnd]) != wantCRC {
 		return nil, 0, nil, ErrBlockData
 	}
 	kinds = data[xcb2HeaderFixed:hdrEnd]
@@ -1037,16 +1034,17 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 	rawPayload := body
 	if flags&xcb2FlagLZ4 != 0 || sideLen > 0 || csbCols == 0 {
 		bodyPayloadLen := len(body) - xcb2CRCBytes
-		if crc32.Checksum(body[:bodyPayloadLen], xcb2CRCTable) != binary.LittleEndian.Uint32(body[bodyPayloadLen:]) {
+		if crc32c.Checksum(body[:bodyPayloadLen]) != binary.LittleEndian.Uint32(body[bodyPayloadLen:]) {
 			return ErrBlockData
 		}
 		rawPayload = body[:bodyPayloadLen]
 	}
 	if flags&xcb2FlagLZ4 != 0 {
-		rawLen := int(binary.LittleEndian.Uint32(rawPayload[:4]))
-		if rawLen < sideLen || rawLen > maxDecodedBlock {
+		rawLenU := uint64(binary.LittleEndian.Uint32(rawPayload[:4]))
+		if rawLenU < uint64(sideLen) || rawLenU > uint64(maxDecodedBlock) {
 			return ErrBlockData
 		}
+		rawLen := int(rawLenU)
 		st.lz4Buf = slices.Grow(st.lz4Buf[:0], rawLen)[:rawLen]
 		uncomp, uerr := lz4.UncompressBlock(rawPayload[4:], st.lz4Buf)
 		if uerr != nil || uncomp != rawLen {
@@ -1079,7 +1077,7 @@ func readXCB2WithState(st *csb2DecState, rows *colwire.Rows, batch *Batch, colum
 		if err := dec.DecodeBatchInto(&st.out, frame); err != nil {
 			return errors.Join(ErrBlockData, err)
 		}
-		if st.out.RowCount != n {
+		if st.out.RowCount != n || len(st.out.Cols) != csbCols {
 			return ErrBlockData
 		}
 	}

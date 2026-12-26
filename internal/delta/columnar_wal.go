@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"math"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -176,12 +177,16 @@ func cwlEncodePayloadStripe(dst, alt []byte, batch []WALMutation) ([]byte, []byt
 	n := len(batch)
 	firstLen := len(batch[0].Payload)
 	constLen := true
+	hasEqualAdj := false
 	totalBytes := 0
 	for i := range n {
 		l := len(batch[i].Payload)
 		totalBytes += l
 		if l != firstLen {
 			constLen = false
+		}
+		if i > 0 && l == len(batch[i-1].Payload) {
+			hasEqualAdj = true
 		}
 	}
 
@@ -203,6 +208,9 @@ func cwlEncodePayloadStripe(dst, alt []byte, batch []WALMutation) ([]byte, []byt
 	dst = slices.Grow(dst, totalBytes)
 	for i := range n {
 		dst = append(dst, batch[i].Payload...)
+	}
+	if !hasEqualAdj {
+		return dst, alt
 	}
 
 	// Candidate 1: XOR with previous equal-length payload (crushes hot-row updates).
@@ -286,12 +294,18 @@ func EncodeCWL1Into(dst []byte, batchSeq uint64, batch []WALMutation, sc *CWL1Sc
 			chosen = sc.trialBuf
 			stats.StripeFlags |= uint32(1) << uint(s)
 		}
+		if uint64(len(chosen)) > math.MaxUint32 {
+			return dst, CWL1Stats{}, ErrCWLInvalidBatch
+		}
 		binary.LittleEndian.PutUint32(sc.bodyBuf[s*4:(s+1)*4], uint32(len(chosen)))
 		stats.StripeSizes[s] = len(chosen)
 		sc.bodyBuf = append(sc.bodyBuf, chosen...)
 	}
 
 	bodyLen := len(sc.bodyBuf)
+	if uint64(bodyLen) > math.MaxUint32 {
+		return dst, CWL1Stats{}, ErrCWLInvalidBatch
+	}
 	frameLen := CWL1HeaderSize + bodyLen + CWL1TrailerSize
 	start := len(dst)
 	dst = slices.Grow(dst, frameLen)[:start+frameLen]

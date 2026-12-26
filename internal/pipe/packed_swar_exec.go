@@ -90,6 +90,12 @@ func (c *PackedSWARColumn) PackInto(bitWidth int, vals []uint32) error {
 	}
 	lay := packedLayouts[bitWidth]
 	n := len(vals)
+	maxVal := uint32(lay.laneMask)
+	for _, v := range vals {
+		if v > maxVal {
+			return ErrValueOutOfRange
+		}
+	}
 	nw := (n + lay.lanes - 1) / lay.lanes
 	if cap(c.words) < nw {
 		c.words = make([]uint64, nw)
@@ -97,17 +103,12 @@ func (c *PackedSWARColumn) PackInto(bitWidth int, vals []uint32) error {
 		c.words = c.words[:nw]
 	}
 	lw := uint(lay.laneWidth)
-	maxVal := uint32(lay.laneMask)
 	idx := 0
 	for w := range nw {
 		var word uint64
 		limit := min(lay.lanes, n-idx)
 		for lane := range limit {
-			v := vals[idx]
-			if v > maxVal {
-				return ErrValueOutOfRange
-			}
-			word |= uint64(v) << (uint(lane) * lw)
+			word |= uint64(vals[idx]) << (uint(lane) * lw)
 			idx++
 		}
 		c.words[w] = word

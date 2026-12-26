@@ -18,9 +18,12 @@ package paxblock
 import (
 	"errors"
 	"math"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/index"
 )
+
+var nextBlockGen atomic.Uint64
 
 const (
 	// DefaultMaxRows is the default L1-resident micro-block row capacity.
@@ -230,16 +233,15 @@ type Block struct {
 	zones [MaxCols]ZoneMap
 
 	// Sealed immutable state.
-	sealedRaw    []byte
-	uctSlice     []byte
-	postSlice    []byte
-	pkFilter     index.BinaryFuse8
-	hasPKFilter  bool
-	hasPostings  bool
-	postingCols  []uint8
-	postingOffs  []uint32
-	postingRows  []uint16
-	nullByteLens int
+	sealedRaw   []byte
+	uctSlice    []byte
+	gen         uint64
+	pkFilter    index.BinaryFuse8
+	hasPKFilter bool
+	hasPostings bool
+	postingCols []uint8
+	postingOffs []uint32
+	postingRows []uint16
 }
 
 func pkMix(k int64) uint64 {
@@ -338,7 +340,7 @@ func (b *Block) Reset() {
 	b.sealed = false
 	b.sealedRaw = b.sealedRaw[:0]
 	b.uctSlice = nil
-	b.postSlice = nil
+	b.gen = 0
 	b.hasPKFilter = false
 	b.hasPostings = false
 	for c, cs := range b.schema {
@@ -469,8 +471,13 @@ func (b *Block) SetInt64(col, row int, val int64) error {
 		return err
 	}
 	if col == b.pkCol {
+		oldKey := b.ints[col][row]
+		wasNull := b.isNullHot(col, row)
 		if err := b.insertPK(val, uint16(row)); err != nil {
 			return err
+		}
+		if !wasNull && oldKey != val {
+			b.deletePK(oldKey, uint16(row))
 		}
 	}
 	b.ints[col][row] = val
@@ -524,6 +531,9 @@ func (b *Block) SetNull(col, row int) error {
 	if col < 0 || col >= len(b.schema) || !b.schema[col].Nullable || row < 0 || row >= b.rows {
 		return ErrOutOfRange
 	}
+	if col == b.pkCol && !b.isNullHot(col, row) {
+		b.deletePK(b.ints[col][row], uint16(row))
+	}
 	b.nulls[col][row>>6] |= uint64(1) << uint(row&63)
 	b.zones[col].HasNull = true
 	return nil
@@ -558,6 +568,41 @@ func (b *Block) insertPK(key int64, row uint16) error {
 	}
 }
 
+func (b *Block) deletePK(key int64, row uint16) {
+	h := pkMix(key)
+	h2 := uint8(h >> 57)
+	mask := b.pkMask
+	pos := h & mask
+	for {
+		ctrl := b.pkCtrl[pos]
+		if ctrl == pkCtrlEmpty {
+			return
+		}
+		if ctrl == h2 && b.pkKeys[pos] == key && b.pkSlot[pos] == row {
+			break
+		}
+		pos = (pos + 1) & mask
+	}
+	// Backward-shift deletion preserves tombstone-free linear probing.
+	hole := pos
+	for {
+		pos = (pos + 1) & mask
+		ctrl := b.pkCtrl[pos]
+		if ctrl == pkCtrlEmpty {
+			b.pkCtrl[hole] = pkCtrlEmpty
+			b.pkSlot[hole] = noPKSlot
+			return
+		}
+		ideal := pkMix(b.pkKeys[pos]) & mask
+		if ((pos - ideal) & mask) >= ((pos - hole) & mask) {
+			b.pkCtrl[hole] = ctrl
+			b.pkKeys[hole] = b.pkKeys[pos]
+			b.pkSlot[hole] = b.pkSlot[pos]
+			hole = pos
+		}
+	}
+}
+
 func (b *Block) lookupPKHot(key int64) (int, bool) {
 	if b.pkCol < 0 || b.rows == 0 {
 		return -1, false
@@ -565,7 +610,7 @@ func (b *Block) lookupPKHot(key int64) (int, bool) {
 	h := pkMix(key)
 	h2 := uint8(h >> 57)
 	pos := h & b.pkMask
-	// SWAR-accelerated probe loop: fast linear scan staying inside L1 cache.
+	// Open-addressed H2-tagged linear probe loop inside L1 cache.
 	for {
 		ctrl := b.pkCtrl[pos]
 		if ctrl == pkCtrlEmpty {

@@ -465,3 +465,72 @@ func BenchmarkPAXBlock(b *testing.B) {
 		}
 	})
 }
+
+func TestQueryScratchNoStaleCacheAcrossReset(t *testing.T) {
+	schema := []ColSchema{{Kind: ColInt64}, {Kind: ColInt64}}
+	blk, err := NewBlock(schema, 0, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sc SealScratch
+	var qs QueryScratch
+
+	fillAndSeal := func(pk, val int64) {
+		blk.Reset()
+		r, err := blk.ReserveRow()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := blk.SetInt64(0, r, pk); err != nil {
+			t.Fatal(err)
+		}
+		if err := blk.SetInt64(1, r, val); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := blk.Seal(&sc); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fillAndSeal(10, 100)
+	got, _, err := blk.ReadCellI64(1, 0, &qs)
+	if err != nil || got != 100 {
+		t.Fatalf("first block read = %d, %v; want 100", got, err)
+	}
+
+	fillAndSeal(20, 200)
+	got, _, err = blk.ReadCellI64(1, 0, &qs)
+	if err != nil || got != 200 {
+		t.Fatalf("second block read after Reset+Seal = %d, %v; want 200", got, err)
+	}
+}
+
+func TestPKOverwriteAndSetNullRemoveOldEntry(t *testing.T) {
+	schema := []ColSchema{{Kind: ColInt64, Nullable: true}, {Kind: ColInt64}}
+	blk, err := NewBlock(schema, 0, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := blk.ReserveRow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := blk.SetInt64(0, r, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := blk.SetInt64(0, r, 20); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := blk.LookupPK(10, nil); err != nil || found {
+		t.Fatalf("old PK 10 still found after overwrite: found=%v err=%v", found, err)
+	}
+	if gotRow, found, err := blk.LookupPK(20, nil); err != nil || !found || gotRow != r {
+		t.Fatalf("new PK 20 lookup = (%d, %v, %v), want (%d, true, nil)", gotRow, found, err, r)
+	}
+	if err := blk.SetNull(0, r); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := blk.LookupPK(20, nil); err != nil || found {
+		t.Fatalf("PK 20 still found after SetNull: found=%v err=%v", found, err)
+	}
+}

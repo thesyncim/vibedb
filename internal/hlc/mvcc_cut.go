@@ -102,9 +102,70 @@ func (rc ReadCut) IsClosed() bool {
 }
 
 const (
-	closedTimestampShards = 64
-	fibHashMul64          = 0x9e3779b97f4a7c15
+	closedTimestampShards    = 64
+	closedTimestampLinearCap = 16
+	fibHashMul64             = 0x9e3779b97f4a7c15
 )
+
+type closedTimestampEntry struct {
+	groupID uint64
+	slot    *closedTimestampSlot
+}
+
+type closedTimestampTable struct {
+	entries []closedTimestampEntry
+	table   []uint32 // open-addressed 1-based indices into entries; nil when len(entries) <= closedTimestampLinearCap
+}
+
+func newClosedTimestampTable(groups map[uint64]*closedTimestampSlot) *closedTimestampTable {
+	entries := make([]closedTimestampEntry, 0, len(groups))
+	for k, v := range groups {
+		entries = append(entries, closedTimestampEntry{groupID: k, slot: v})
+	}
+	t := &closedTimestampTable{entries: entries}
+	if len(entries) > closedTimestampLinearCap {
+		size := 16
+		for size < len(entries)*2 {
+			size <<= 1
+		}
+		table := make([]uint32, size)
+		mask := uint64(size - 1)
+		for i := range entries {
+			pos := (entries[i].groupID * fibHashMul64) & mask
+			for table[pos] != 0 {
+				pos = (pos + 1) & mask
+			}
+			table[pos] = uint32(i + 1)
+		}
+		t.table = table
+	}
+	return t
+}
+
+func (t *closedTimestampTable) lookup(groupID uint64) *closedTimestampSlot {
+	if t == nil {
+		return nil
+	}
+	if t.table != nil {
+		mask := uint64(len(t.table) - 1)
+		for pos := (groupID * fibHashMul64) & mask; ; pos = (pos + 1) & mask {
+			slot := t.table[pos]
+			if slot == 0 {
+				return nil
+			}
+			e := &t.entries[slot-1]
+			if e.groupID == groupID {
+				return e.slot
+			}
+		}
+	}
+	for i := range t.entries {
+		if t.entries[i].groupID == groupID {
+			return t.entries[i].slot
+		}
+	}
+	return nil
+}
 
 type closedTimestampSlot struct {
 	baseWall int64
@@ -142,10 +203,10 @@ func (s *closedTimestampSlot) retire() (Timestamp, bool) {
 }
 
 type closedTimestampShard struct {
-	snap atomic.Pointer[map[uint64]*closedTimestampSlot]
+	snap atomic.Pointer[closedTimestampTable]
 	_    [cacheLinePad - 8]byte
 	mu   sync.Mutex
-	// groups is mutated only under mu; snap always publishes an immutable clone.
+	// groups is mutated only under mu; snap always publishes an immutable flat table.
 	groups map[uint64]*closedTimestampSlot
 	_      [cacheLinePad - 16]byte
 }
@@ -155,11 +216,7 @@ func (s *closedTimestampShard) publishLocked() {
 		s.snap.Store(nil)
 		return
 	}
-	clone := make(map[uint64]*closedTimestampSlot, len(s.groups))
-	for k, v := range s.groups {
-		clone[k] = v
-	}
-	s.snap.Store(&clone)
+	s.snap.Store(newClosedTimestampTable(s.groups))
 }
 
 // ClosedTimestampTracker is a sharded, cache-line-padded tracker of per-group
@@ -219,11 +276,9 @@ func (t *ClosedTimestampTracker) Advance(groupID uint64, closedTS Timestamp) boo
 	shard := &t.shards[closedShardIdx(groupID)]
 
 	// Lock-free fast path: check/advance existing slot without acquiring shard.mu.
-	if snap := shard.snap.Load(); snap != nil {
-		if slot := (*snap)[groupID]; slot != nil {
-			if done, advanced := slot.tryAdvance(closedTS, true); done {
-				return advanced
-			}
+	if slot := shard.snap.Load().lookup(groupID); slot != nil {
+		if done, advanced := slot.tryAdvance(closedTS, true); done {
+			return advanced
 		}
 	}
 
@@ -259,11 +314,7 @@ func (t *ClosedTimestampTracker) Advance(groupID uint64, closedTS Timestamp) boo
 func (t *ClosedTimestampTracker) SafeFollowerReadTS(groupID uint64) Timestamp {
 	shard := &t.shards[closedShardIdx(groupID)]
 	for spins := 0; ; spins++ {
-		snap := shard.snap.Load()
-		if snap == nil {
-			return Timestamp{}
-		}
-		slot := (*snap)[groupID]
+		slot := shard.snap.Load().lookup(groupID)
 		if slot == nil {
 			return Timestamp{}
 		}

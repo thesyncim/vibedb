@@ -77,7 +77,9 @@ func Replay(
 			}
 			recOff := uint64(off + int64(pos))
 			pos += consumed
-			res.LastValidLSN = rv.Header.LSN
+			if rv.Header.LSN > res.LastValidLSN {
+				res.LastValidLSN = rv.Header.LSN
+			}
 			res.LastValidOffset = off + int64(pos)
 
 			if rv.Header.LSN < fromLSN {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -133,7 +134,7 @@ type NVMeGroupCommitWAL struct {
 	stats             NVMeGroupCommitStats
 
 	// Leader-only scratch (accessed strictly by the single active leader).
-	tailOff    int64
+	tailOff    atomic.Int64
 	nextSeq    uint64
 	elision    *WriteElisionBuffer
 	welBuf     []byte
@@ -170,13 +171,13 @@ func OpenNVMeGroupCommitWAL(io BlockIO, cfg NVMeGroupCommitConfig) (*NVMeGroupCo
 		completedBatchSeq: 0,
 		waiting:           make([]nvmeWaiter, 0, nc.MaxBatch),
 		flushing:          make([]nvmeWaiter, 0, nc.MaxBatch),
-		tailOff:           tail,
 		nextSeq:           1,
 		elision:           elision,
 		welBuf:            make([]byte, 0, 4096),
 		cwlBuf:            make([]byte, 0, 4096),
 		alignedBuf:        make([]byte, 0, 4096),
 	}
+	w.tailOff.Store(tail)
 	w.cond.L = &w.mu
 	return w, nil
 }
@@ -190,9 +191,7 @@ func (w *NVMeGroupCommitWAL) Stats() NVMeGroupCommitStats {
 
 // TailOffset returns the current sector-aligned end offset of the WAL.
 func (w *NVMeGroupCommitWAL) TailOffset() int64 {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.tailOff
+	return w.tailOff.Load()
 }
 
 // Close rejects new CommitTx calls and wakes any blocked waiters. Waiters
@@ -248,6 +247,7 @@ func (w *NVMeGroupCommitWAL) CommitTx(leafID uint32, key uint64, before, after [
 			w.mu.Unlock()
 
 			batchStats, err := w.flushBatchAsLeader(flushSeq, w.flushing)
+			clear(w.flushing)
 
 			w.mu.Lock()
 			w.stats.CommittedTx += batchStats.CommittedTx
@@ -398,14 +398,14 @@ func (w *NVMeGroupCommitWAL) emitElisionFrame(commitTS uint64, leafID uint32, sy
 	copy(w.alignedBuf[:len(w.cwlBuf)], w.cwlBuf)
 	clear(w.alignedBuf[len(w.cwlBuf):alignedLen])
 
-	n, err := w.io.WriteAt(w.alignedBuf, w.tailOff)
+	n, err := w.io.WriteAt(w.alignedBuf, w.tailOff.Load())
 	if err != nil {
 		return st, err
 	}
 	if n != alignedLen {
 		return st, errors.New("delta: short NVMe WAL write")
 	}
-	w.tailOff += int64(alignedLen)
+	w.tailOff.Add(int64(alignedLen))
 
 	st.DirtyBatches = 1
 	st.EmittedKeys = uint64(dirtyEntries)
@@ -475,12 +475,12 @@ func ReplayNVMeGroupCommitInto(
 		if !padOK {
 			break
 		}
-		// Pre-validate WEL1 completely before emitting any column delta.
+		// Pre-validate WEL1 once (including CRC32C) before emitting any column delta.
 		if _, wErr := ApplyWEL1(decoded[0].Payload, nil); wErr != nil {
 			break
 		}
 		if onDelta != nil {
-			if _, wErr := ApplyWEL1(decoded[0].Payload, onDelta); wErr != nil {
+			if _, wErr := applyWEL1(decoded[0].Payload, false, onDelta); wErr != nil {
 				return off, batches, prevSeq, wErr
 			}
 		}

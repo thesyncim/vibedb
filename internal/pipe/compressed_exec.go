@@ -5,6 +5,8 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // FDNullCode marks a NULL value in an FDMapping table or residual override.
@@ -456,18 +458,18 @@ func BuildDictColumn(rows [][]byte, nulls []uint64) *DictColumn {
 		Codes:   make([]uint32, len(rows)),
 		Nulls:   nulls,
 	}
-	index := make(map[string]uint32)
+	var index bytemap.Table[uint32]
 	for i, r := range rows {
 		if isFORRowNull(nulls, i) {
 			dc.Codes[i] = FDNullCode
 			continue
 		}
-		code, ok := index[string(r)]
+		code, ok := index.Get(r)
 		if !ok {
 			code = uint32(len(dc.Offsets) - 1)
 			dc.Data = append(dc.Data, r...)
 			dc.Offsets = append(dc.Offsets, uint32(len(dc.Data)))
-			index[string(r)] = code
+			index.Put(r, code)
 		}
 		dc.Codes[i] = code
 	}
@@ -495,6 +497,10 @@ func EvalDictEqFilter(dict *DictColumn, target []byte, bs *DictBitset, selDst []
 	card := dict.Card()
 	if card == 0 || len(dict.Codes) == 0 {
 		return out
+	}
+	if bs == nil {
+		var tmp DictBitset
+		bs = &tmp
 	}
 	var firstCode uint32
 	hits := 0
@@ -525,6 +531,10 @@ func EvalDictInFilter(dict *DictColumn, targets [][]byte, bs *DictBitset, selDst
 	if card == 0 || len(dict.Codes) == 0 || len(targets) == 0 {
 		return out
 	}
+	if bs == nil {
+		var tmp DictBitset
+		bs = &tmp
+	}
 	bs.Reset(card)
 	var firstCode uint32
 	hits := 0
@@ -554,6 +564,10 @@ func EvalDictPrefixFilter(dict *DictColumn, prefix []byte, bs *DictBitset, selDs
 	card := dict.Card()
 	if card == 0 || len(dict.Codes) == 0 {
 		return out
+	}
+	if bs == nil {
+		var tmp DictBitset
+		bs = &tmp
 	}
 	var firstCode uint32
 	hits := 0

@@ -164,3 +164,25 @@ func TestMergerAddZeroAlloc(t *testing.T) {
 		t.Errorf("%v allocations per page of known groups", n)
 	}
 }
+
+func TestGroupTableEmptyStringGrow(t *testing.T) {
+	merger, err := NewMerger([]Kind{None, Count}, []uint16{0}, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page colwire.Rows
+	page.AppendRow(queryengine.QuotedStringCell([]byte(`""`)), queryengine.Int64Cell(1))
+	if _, err := merger.Add(&page); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 64 {
+		page.AppendRow(queryengine.QuotedStringCell(fmt.Appendf(nil, `"g%d"`, i)), queryengine.Int64Cell(1))
+	}
+	if _, err := merger.Add(&page); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := merger.Finish()
+	if err != nil || rows.Len() != 65 {
+		t.Fatalf("Finish() = %d rows, %v; want 65, nil", rows.Len(), err)
+	}
+}

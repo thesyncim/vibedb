@@ -245,8 +245,7 @@ func LoadRawSealedBlock(src []byte, dst *Block) error {
 	dst.pkCol = h.pkCol
 	dst.sealed = true
 	dst.uctSlice = dst.sealedRaw[h.uctStart : h.uctStart+h.uctLen]
-	dst.postSlice = dst.sealedRaw[h.pstStart : h.pstStart+h.pstLen]
-	dst.nullByteLens = (h.rows + 7) >> 3
-	dst.parsePostingsView(dst.postSlice)
+	dst.gen = nextBlockGen.Add(1)
+	dst.parsePostingsView(dst.sealedRaw[h.pstStart : h.pstStart+h.pstLen])
 	return nil
 }

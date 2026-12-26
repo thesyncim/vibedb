@@ -390,3 +390,29 @@ func BenchmarkDiskSpaceGuardAdmitUserParallel64(b *testing.B) {
 		}
 	})
 }
+
+func TestDiskSpaceGuardProbeErrorPreservesTier(t *testing.T) {
+	var clock int64 = 100
+	failProbe := false
+	dg := NewDiskSpaceGuard(DiskSpaceOptions{
+		Paths:            []string{"/data"},
+		HardReserveBytes: 2 << 30,
+		SoftReserveBytes: 4 << 30,
+		SampleInterval:   time.Nanosecond,
+		now:              func() int64 { return clock },
+		Probe: func(string) (DiskStat, error) {
+			if failProbe {
+				return DiskStat{}, errors.New("transient statfs error")
+			}
+			return DiskStat{TotalBytes: 10 << 30, AvailableBytes: 1 << 30}, nil
+		},
+	})
+	if err := dg.AdmitUserWrite(); !errors.Is(err, ErrDiskHardReserve) {
+		t.Fatalf("initial hard reserve err = %v, want ErrDiskHardReserve", err)
+	}
+	failProbe = true
+	clock += int64(time.Second)
+	if err := dg.AdmitUserWrite(); !errors.Is(err, ErrDiskHardReserve) {
+		t.Fatalf("probe-error refresh cleared tier: err = %v, want ErrDiskHardReserve", err)
+	}
+}

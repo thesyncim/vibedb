@@ -2,6 +2,7 @@ package exchange
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"math/bits"
 	"sync"
@@ -40,7 +41,18 @@ type registryEntry struct {
 
 type registryShardSnap struct {
 	entries []registryEntry
-	byKey   map[Key]*Mailbox // nil when len(entries) <= registryLinearCap
+	table   []uint32 // open-addressed 1-based indices into entries; nil when len(entries) <= registryLinearCap
+}
+
+func registryKeyHash(key Key) uint64 {
+	lo := binary.LittleEndian.Uint64(key.Operation[:8])
+	hi := binary.LittleEndian.Uint64(key.Operation[8:])
+	h := lo ^ (hi * 0x9e3779b97f4a7c15) ^ (uint64(key.Stage) << 32) ^ uint64(key.Partition) ^ (uint64(key.Attempt) * 0xbf58476d1ce4e5b9)
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	return h ^ (h >> 31)
 }
 
 func newRegistryShardSnap(entries []registryEntry) *registryShardSnap {
@@ -49,11 +61,17 @@ func newRegistryShardSnap(entries []registryEntry) *registryShardSnap {
 	}
 	snap := &registryShardSnap{entries: entries}
 	if len(entries) > registryLinearCap {
-		byKey := make(map[Key]*Mailbox, len(entries))
+		size := 1 << bits.Len(uint(len(entries)*2-1))
+		table := make([]uint32, size)
+		mask := uint64(size - 1)
 		for i := range entries {
-			byKey[entries[i].key] = entries[i].box
+			pos := registryKeyHash(entries[i].key) & mask
+			for table[pos] != 0 {
+				pos = (pos + 1) & mask
+			}
+			table[pos] = uint32(i + 1)
 		}
-		snap.byKey = byKey
+		snap.table = table
 	}
 	return snap
 }
@@ -62,8 +80,18 @@ func (s *registryShardSnap) lookup(key Key) *Mailbox {
 	if s == nil {
 		return nil
 	}
-	if s.byKey != nil {
-		return s.byKey[key]
+	if s.table != nil {
+		mask := uint64(len(s.table) - 1)
+		for pos := registryKeyHash(key) & mask; ; pos = (pos + 1) & mask {
+			slot := s.table[pos]
+			if slot == 0 {
+				return nil
+			}
+			e := &s.entries[slot-1]
+			if e.key == key {
+				return e.box
+			}
+		}
 	}
 	for i := range s.entries {
 		if s.entries[i].key == key {
@@ -79,7 +107,7 @@ type registryShard struct {
 }
 
 func registryShardIndex(key Key) uint32 {
-	return (uint32(key.Operation[0]) ^ key.Stage ^ key.Partition ^ key.Attempt) & (registryShards - 1)
+	return uint32(registryKeyHash(key)) & (registryShards - 1)
 }
 
 // Registry owns the bounded mailbox directory for one worker. Open reserves
@@ -89,12 +117,12 @@ func registryShardIndex(key Key) uint32 {
 // Lookup reads a wait-free sharded RCU snapshot isolated on its own cache line
 // so concurrent workers never contend on a shared lock, while writers clone
 // only the single shard they mutate. Normal shards store a flat entry slice with
-// zero map allocations, promoting to a map only above registryLinearCap.
+// zero extra allocations, promoting to a pointer-free open-addressed index
+// above registryLinearCap.
 type Registry struct {
 	shards [registryShards]registryShard
 
 	mu       sync.Mutex
-	boxes    [registryShards]*registryShardSnap
 	count    int
 	max      int
 	maxBytes uint64
@@ -127,7 +155,7 @@ func (r *Registry) Open(spec Spec) (*Mailbox, error) {
 	if r.closed {
 		return nil, ErrClosed
 	}
-	cur := r.boxes[s]
+	cur := r.shards[s].snap.Load()
 	if existing := cur.lookup(spec.Key); existing != nil {
 		if !sameOpenSpec(existing.spec, spec) {
 			return nil, ErrSpecConflict
@@ -151,7 +179,6 @@ func (r *Registry) Open(spec Spec) (*Mailbox, error) {
 	}
 	entries[curLen] = registryEntry{key: spec.Key, box: box}
 	next := newRegistryShardSnap(entries)
-	r.boxes[s] = next
 	r.count++
 	r.reserved += spec.BufferedBytes
 	r.shards[s].snap.Store(next)
@@ -182,7 +209,7 @@ func (r *Registry) Delete(key Key, cause error) bool {
 	}
 	s := registryShardIndex(key)
 	r.mu.Lock()
-	cur := r.boxes[s]
+	cur := r.shards[s].snap.Load()
 	var box *Mailbox
 	if cur != nil {
 		idx := -1
@@ -199,10 +226,8 @@ func (r *Registry) Delete(key Key, cause error) bool {
 				entries = append(entries, cur.entries[:idx]...)
 				entries = append(entries, cur.entries[idx+1:]...)
 				next := newRegistryShardSnap(entries)
-				r.boxes[s] = next
 				r.shards[s].snap.Store(next)
 			} else {
-				r.boxes[s] = nil
 				r.shards[s].snap.Store(nil)
 			}
 			r.count--
@@ -229,8 +254,8 @@ func (r *Registry) Reap(now time.Time) int {
 	var expiredBuf [8]*Mailbox
 	expired := expiredBuf[:0]
 	r.mu.Lock()
-	for s := range r.boxes {
-		cur := r.boxes[s]
+	for s := range r.shards {
+		cur := r.shards[s].snap.Load()
 		if cur == nil {
 			continue
 		}
@@ -250,7 +275,6 @@ func (r *Registry) Reap(now time.Time) int {
 				r.reserved -= box.spec.BufferedBytes
 				expired = append(expired, box)
 			}
-			r.boxes[s] = nil
 			r.shards[s].snap.Store(nil)
 		} else {
 			entries := make([]registryEntry, 0, len(cur.entries)-shardExpired)
@@ -265,16 +289,15 @@ func (r *Registry) Reap(now time.Time) int {
 				expired = append(expired, e.box)
 			}
 			next := newRegistryShardSnap(entries)
-			r.boxes[s] = next
 			r.shards[s].snap.Store(next)
 		}
 		r.count -= shardExpired
 		reaped += shardExpired
 	}
+	r.mu.Unlock()
 	for _, box := range expired {
 		box.Cancel(context.DeadlineExceeded)
 	}
-	r.mu.Unlock()
 	return reaped
 }
 
@@ -290,13 +313,13 @@ func (r *Registry) Close() {
 	}
 	r.closed = true
 	var old [registryShards]*registryShardSnap
-	for s := range r.boxes {
-		old[s] = r.boxes[s]
-		r.boxes[s] = nil
+	for s := range r.shards {
+		old[s] = r.shards[s].snap.Load()
 		r.shards[s].snap.Store(nil)
 	}
 	r.count = 0
 	r.reserved = 0
+	r.mu.Unlock()
 	for s := range old {
 		if old[s] == nil {
 			continue
@@ -305,7 +328,6 @@ func (r *Registry) Close() {
 			old[s].entries[i].box.Cancel(ErrClosed)
 		}
 	}
-	r.mu.Unlock()
 }
 
 // PartitionFor maps a canonical 64-bit key hash onto a fixed stage partition

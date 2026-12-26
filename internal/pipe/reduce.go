@@ -353,7 +353,8 @@ func edgeColsFor(ed JoinEdge, node int) (nodeCol, otherCol int) {
 func initLiveMask(dst []uint64, rel *JoinRelation) int {
 	n := rel.RowCount
 	if rel.BaseMask != nil {
-		copy(dst, rel.BaseMask)
+		copied := copy(dst, rel.BaseMask)
+		clear(dst[copied:])
 		// Clear any trailing bits beyond RowCount in the final word.
 		if len(dst) > 0 && (n&63) != 0 {
 			dst[len(dst)-1] &= (uint64(1) << uint(n&63)) - 1
@@ -606,7 +607,7 @@ func leafMayMatch(pres LeafPresence, active *bitmap.Bitmap, mask [4]uint64, mask
 	if pres.MaxCode < minC || pres.MinCode > maxC {
 		return false
 	}
-	if !pres.Overflow && maskValid {
+	if !pres.Overflow {
 		if (pres.Mask[0]&mask[0] | pres.Mask[1]&mask[1] | pres.Mask[2]&mask[2] | pres.Mask[3]&mask[3]) == 0 {
 			return false
 		}
