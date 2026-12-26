@@ -32,17 +32,20 @@ const (
 type VSK1FilterKind uint8
 
 const (
-	VSK1FilterNone   VSK1FilterKind = iota // empty or all-null (0 filter bytes)
-	VSK1FilterSingle                       // single distinct value stored inline as min==max (0 filter bytes)
-	VSK1FilterFuse8                        // 8-bit Binary-Fuse / XOR filter (FPR ~ 1/256)
-	VSK1FilterFuse16                       // 16-bit Binary-Fuse / XOR filter (FPR ~ 1/65536)
+	VSK1FilterNone         VSK1FilterKind = iota // empty or all-null (0 filter bytes)
+	VSK1FilterSingle                             // single distinct value stored inline as min==max (0 filter bytes)
+	VSK1FilterFuse8                              // 8-bit Binary-Fuse / XOR filter (FPR ~ 1/256)
+	VSK1FilterFuse16                             // 16-bit Binary-Fuse / XOR filter (FPR ~ 1/65536)
+	VSK1FilterTokenFuse8                         // 8-bit Binary-Fuse3 / XOR filter over ASCII-lowercased [a-z0-9_]+ tokens (min len 2)
+	VSK1FilterTrigramFuse8                       // 8-bit Binary-Fuse3 / XOR filter over ASCII-lowercased 3-byte trigrams
 )
 
 // VSK1 per-(leaf, col) flag bits.
 const (
-	VSK1ColHasNull      uint8 = 1 << 0
-	VSK1ColAllNull      uint8 = 1 << 1
-	VSK1ColIsStringHash uint8 = 1 << 2
+	VSK1ColHasNull        uint8 = 1 << 0
+	VSK1ColAllNull        uint8 = 1 << 1
+	VSK1ColIsStringHash   uint8 = 1 << 2
+	VSK1ColHasFoldToASCII uint8 = 1 << 3
 )
 
 // ErrVSK1Corrupt reports a truncated, overflowed, out-of-bounds, or CRC-failed VSK1 buffer.
@@ -147,12 +150,38 @@ type vsk1BuildEntry struct {
 
 // vsk1PeelBuild builds a Binary-Fuse / XOR 3-wise peel order for deduplicated hashes.
 func vsk1PeelBuild(hashes []uint64, segLen uint32, segCount uint16, seedBase uint32) (order []vsk1BuildEntry, seed uint32, ok bool) {
+	return vsk1PeelBuildInto(hashes, segLen, segCount, seedBase, nil)
+}
+
+func vsk1PeelBuildInto(hashes []uint64, segLen uint32, segCount uint16, seedBase uint32, sc *VSK1TokenScratch) (order []vsk1BuildEntry, seed uint32, ok bool) {
 	n := len(hashes)
 	capacity := int(segCount) * int(segLen)
-	t2count := make([]uint8, capacity)
-	t2hash := make([]uint64, capacity)
-	queue := make([]uint32, 0, capacity)
-	order = make([]vsk1BuildEntry, 0, n)
+	var t2count []uint8
+	var t2hash []uint64
+	var queue []uint32
+	if sc != nil {
+		if cap(sc.t2count) < capacity {
+			sc.t2count = make([]uint8, capacity)
+		}
+		t2count = sc.t2count[:capacity]
+		if cap(sc.t2hash) < capacity {
+			sc.t2hash = make([]uint64, capacity)
+		}
+		t2hash = sc.t2hash[:capacity]
+		if cap(sc.queue) < capacity {
+			sc.queue = make([]uint32, 0, capacity)
+		}
+		queue = sc.queue[:0]
+		if cap(sc.order) < n {
+			sc.order = make([]vsk1BuildEntry, 0, n)
+		}
+		order = sc.order[:0]
+	} else {
+		t2count = make([]uint8, capacity)
+		t2hash = make([]uint64, capacity)
+		queue = make([]uint32, 0, capacity)
+		order = make([]vsk1BuildEntry, 0, n)
+	}
 
 	for attempt := range uint32(vsk1MaxRetries) {
 		seed = seedBase + attempt
@@ -210,8 +239,16 @@ func vsk1PeelBuild(hashes []uint64, segLen uint32, segCount uint16, seedBase uin
 			}
 		}
 		if len(order) == n {
+			if sc != nil {
+				sc.queue = queue
+				sc.order = order
+			}
 			return order, seed, true
 		}
+	}
+	if sc != nil {
+		sc.queue = queue
+		sc.order = order
 	}
 	return nil, 0, false
 }
@@ -635,7 +672,7 @@ func OpenVSK1ZeroCopy(src []byte) (*VSK1View, error) {
 		segCount := uint64(binary.LittleEndian.Uint16(rawDescs[off+32 : off+34]))
 		kind := VSK1FilterKind(rawDescs[off+34])
 		colFlags := rawDescs[off+35]
-		if colFlags&^(VSK1ColHasNull|VSK1ColAllNull|VSK1ColIsStringHash) != 0 {
+		if colFlags&^(VSK1ColHasNull|VSK1ColAllNull|VSK1ColIsStringHash|VSK1ColHasFoldToASCII) != 0 {
 			return nil, ErrVSK1Corrupt
 		}
 		switch kind {
@@ -643,7 +680,7 @@ func OpenVSK1ZeroCopy(src []byte) (*VSK1View, error) {
 			if filterOff != 0 || segLen != 0 || segCount != 0 {
 				return nil, ErrVSK1Corrupt
 			}
-		case VSK1FilterFuse8, VSK1FilterFuse16:
+		case VSK1FilterFuse8, VSK1FilterFuse16, VSK1FilterTokenFuse8, VSK1FilterTrigramFuse8:
 			if segLen == 0 || segCount < 3 || (segCount > 3 && segLen&(segLen-1) != 0) {
 				return nil, ErrVSK1Corrupt
 			}

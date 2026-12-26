@@ -54,7 +54,25 @@ func appendDataSkippingPredicates(
 			Path: paths[predicate.col].indexPath(),
 			Op:   op, Value: predicate.needle,
 		})
+	case predLike:
+		if predicate.col < 0 || predicate.col >= len(paths) ||
+			paths[predicate.col].join != joinPathOuter ||
+			len(predicate.pattern) == 0 {
+			return dst
+		}
+		op := durable.DataSkippingLike
+		if predicate.insensitive {
+			op = durable.DataSkippingILike
+		}
+		return append(dst, durable.DataSkippingPredicate{
+			Path:    paths[predicate.col].indexPath(),
+			Op:      op,
+			Pattern: predicate.pattern,
+		})
 	default:
+		// predMatch (TINQL) is ignored fail-closed here: it supports
+		// disjunctions, negation, fuzzy/wildcard expansions, and stemming
+		// analyzers that do not guarantee raw [a-z0-9_]+ token presence.
 		return dst
 	}
 }
