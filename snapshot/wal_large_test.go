@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 func TestLargeWALAppendRecovery(t *testing.T) {
@@ -75,5 +77,52 @@ func TestLargeWALAppendRecovery(t *testing.T) {
 	}
 	if err != errWAL {
 		t.Fatalf("corrupted payload: %v", err)
+	}
+}
+
+func TestRestoreGroupInitializesNilBlocksDigest(t *testing.T) {
+	root, id := t.TempDir(), strings.Repeat("c", 64)
+	var w walLog
+	if err := w.open(root, id); err != nil {
+		t.Fatal(err)
+	}
+	defer w.f.Close()
+	// Build a minimal group frame whose entry writes one byte at offset 1.
+	const payloadLen = 1
+	name := "a.vjc.rjournal"
+	entry := make([]byte, 21+len(name)+payloadLen)
+	entry[0] = byte(len(name))
+	entry[1] = 1
+	entry[17] = payloadLen
+	copy(entry[21:], name)
+	entry[21+len(name)] = 0x42
+	if err := w.appendRecord("", 0, entry); err != nil {
+		t.Fatal(err)
+	}
+	pos, err := ParsePosition(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate prior readBody(walPayload) leaving blocks != nil with digest == nil.
+	r := walLog{pos: pos, blocks: &walBlocks{}}
+	f, err := os.Open(filepath.Join(root, id+".wal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	size, err := r.readSize(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotName string
+	var gotOff int64
+	var gotData []byte
+	var inflater storeio.ImageInflater
+	err = r.restoreGroup(f, size, &inflater, func(n string, off int64, _ uint64, data []byte) error {
+		gotName, gotOff, gotData = n, off, append([]byte(nil), data...)
+		return nil
+	})
+	if err != nil || gotName != name || gotOff != 1 || !bytes.Equal(gotData, []byte{0x42}) {
+		t.Fatalf("restoreGroup got (%q,%d,%x,%v)", gotName, gotOff, gotData, err)
 	}
 }

@@ -79,11 +79,25 @@ func BenchmarkJournalChanges(b *testing.B) {
 	p, m, _ := streamPair(b, db)
 	var changes JournalChanges
 	defer changes.Close()
-	read := func(i int) {
-		from := p.Position()
-		txPair(b, db, i)
-		step(b, p)
-		to := step(b, m)
+	var rebases int64
+	nextID := 2
+	read := func() {
+		var from, to Position
+		for range 2 {
+			id := nextID
+			nextID++
+			from = p.Position()
+			txPair(b, db, id)
+			step(b, p)
+			to = step(b, m)
+			if from.Base == to.Base {
+				break
+			}
+			rebases++
+		}
+		if from.Base != to.Base {
+			b.Fatalf("repeated rebase: from=%s to=%s", from, to)
+		}
 		b.StartTimer()
 		count := 0
 		err := changes.Visit(m.root, from, to, func(_ string, rows []storeio.RecoveryBatchEntry) error { count += len(rows); return nil })
@@ -93,12 +107,13 @@ func BenchmarkJournalChanges(b *testing.B) {
 		b.StopTimer()
 	}
 	b.StopTimer()
-	read(2)
+	read()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		read(i + 3)
+		read()
 	}
+	b.ReportMetric(float64(rebases), "rebases")
 }
 
 func TestColumnarSplitResumeChanges(t *testing.T) {

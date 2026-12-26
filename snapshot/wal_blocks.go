@@ -152,6 +152,8 @@ func (l *walLog) restoreGroup(f *os.File, size int, inflater *storeio.ImageInfla
 	}
 	if l.blocks == nil {
 		l.blocks = &walBlocks{digest: sha256.New()}
+	} else if l.blocks.digest == nil {
+		l.blocks.digest = sha256.New()
 	}
 	b := l.blocks
 	b.offset, b.limit = walHeader, size-sha256.Size

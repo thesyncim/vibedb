@@ -311,11 +311,12 @@ func (f *FileStore) SweepTempFiles(ctx context.Context) (int, int64, error) {
 			return deleted, bytes, err
 		}
 		target := filepath.Join(f.root, filepath.FromSlash(tmp.Key))
-		if err := os.Remove(target); err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
+		removed, err := f.removeIfNotActive(target)
+		if err != nil {
 			return deleted, bytes, fmt.Errorf("pitr: remove temp file %q: %w", tmp.Key, err)
+		}
+		if !removed {
+			continue
 		}
 		deleted++
 		bytes += tmp.Size
@@ -325,7 +326,9 @@ func (f *FileStore) SweepTempFiles(ctx context.Context) (int, int64, error) {
 		}
 	}
 	for _, dir := range syncedDirList {
-		_ = syncDir(dir)
+		if err := syncDir(dir); err != nil {
+			return deleted, bytes, fmt.Errorf("pitr: fsync dir after temp sweep: %w", err)
+		}
 	}
 	return deleted, bytes, nil
 }

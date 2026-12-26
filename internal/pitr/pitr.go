@@ -248,7 +248,7 @@ func (a *Archiver) archiveBackup(
 			outcomes[idx] = uploadOutcome{reused: false, bytes: uint64(len(item.data))}
 			return nil
 		}
-		if info.Size != int64(len(item.data)) {
+		if info.Size != int64(len(item.data)) || (isValidSHA256Hex(info.ETag) && info.ETag != item.digest) {
 			if err := putObjectWithSHA256(uctx, a.store, bKey, item.data, item.digest); err != nil {
 				return fmt.Errorf("pitr: repair blob %q: %w", bKey, err)
 			}
