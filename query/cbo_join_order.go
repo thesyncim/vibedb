@@ -79,11 +79,13 @@ type CBODPScratch struct {
 	relTab  [MaxCBODPRelations]uint32
 
 	// Inline edge arrays avoid heap slices on typical <= 32-edge join graphs.
-	edgeSel  [32]float64
-	edgeL    [32]uint8
-	edgeR    [32]uint8
-	edgeEqui [32]bool
-	edgeLen  int
+	edgeSel     [32]float64
+	edgeL       [32]uint8
+	edgeR       [32]uint8
+	edgeEqui    [32]bool
+	edgeLen     int
+	relEdgeMask [MaxCBODPRelations]uint32
+	subEdgeMask [cboDPSubsets]uint32
 }
 
 // NewCBODPScratch allocates a reusable CBODPScratch.
@@ -334,6 +336,7 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 
 	for i := range n {
 		sc.relAdj[i] = 0
+		sc.relEdgeMask[i] = 0
 		r := &in.Relations[i]
 		ac := cboRelationAccessChoice(r, params)
 		w := float64(r.Caps.RowBytes)
@@ -378,6 +381,8 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 
 	var edgeLSB, edgeRSB [32]*SafeBoundColStats
 	eLen := 0
+	allEdgesInMask := true
+	hasSafeBound := false
 	for _, e := range in.Edges {
 		if int(e.Left) >= n || int(e.Right) >= n || e.Left == e.Right {
 			continue
@@ -385,16 +390,27 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 		sc.relAdj[e.Left] |= uint16(1) << uint(e.Right)
 		sc.relAdj[e.Right] |= uint16(1) << uint(e.Left)
 		if eLen < len(sc.edgeSel) {
+			eb := uint32(1) << uint(eLen)
+			sc.relEdgeMask[e.Left] |= eb
+			sc.relEdgeMask[e.Right] |= eb
 			sc.edgeL[eLen] = e.Left
 			sc.edgeR[eLen] = e.Right
 			sc.edgeEqui[eLen] = e.EquiJoin
 			sc.edgeSel[eLen] = cboEdgeSelectivity(in.Relations, e)
 			edgeLSB[eLen] = e.LeftSafeBound
 			edgeRSB[eLen] = e.RightSafeBound
+			if e.LeftSafeBound != nil && e.RightSafeBound != nil {
+				hasSafeBound = true
+			}
 			eLen++
+		} else {
+			allEdgesInMask = false
 		}
 	}
 	sc.edgeLen = eLen
+	for i := range n {
+		sc.subEdgeMask[uint16(1)<<uint(i)] = sc.relEdgeMask[i]
+	}
 
 	fullMask := (uint16(1) << uint(n)) - 1
 	// Iterate subsets in increasing mask order (every proper subset has a
@@ -402,6 +418,11 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 	for mask := uint16(3); mask <= fullMask; mask++ {
 		if mask&(mask-1) == 0 {
 			continue // singleton
+		}
+		lowBit := mask & -mask
+		rest := mask ^ lowBit
+		if allEdgesInMask {
+			sc.subEdgeMask[mask] = sc.subEdgeMask[lowBit] | sc.subEdgeMask[rest]
 		}
 		bestCost := math.Inf(1)
 		bestConn := false
@@ -413,99 +434,125 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 			bestBuildR   bool
 		)
 
-		// Fix lowest set bit in `sub` to visit each unordered partition {sub, comp} exactly once.
-		lowBit := mask & -mask
-		for sub := (mask - 1) & mask; sub != 0; sub = (sub - 1) & mask {
-			if sub&lowBit == 0 {
-				continue
-			}
-			comp := mask ^ sub
-			if sc.validGen[sub] != gen || sc.validGen[comp] != gen {
-				continue
-			}
-			// 1-cycle bitmask adjacency check before inspecting edge list.
-			var subAdj uint16
-			for tmp := sub; tmp != 0; tmp &= tmp - 1 {
-				subAdj |= sc.relAdj[bits.TrailingZeros16(tmp)]
-			}
-			hasEdge := subAdj&comp != 0
-			bothConn := hasEdge && sc.connected[sub] && sc.connected[comp]
-			// Strictly prefer cross-join-free connected trees whenever one exists.
-			if !bothConn && bestConn {
-				continue
-			}
-			var (
-				hasEqui  bool
-				crossSel = 1.0
-			)
-			if hasEdge {
-				for ei := range eLen {
-					lb := uint16(1) << uint(sc.edgeL[ei])
-					rb := uint16(1) << uint(sc.edgeR[ei])
-					if (sub&lb != 0 && comp&rb != 0) || (sub&rb != 0 && comp&lb != 0) {
-						if sc.edgeEqui[ei] {
-							hasEqui = true
+		// Fix lowest set bit in `sub` to visit each unordered partition {sub, comp}
+		// exactly once with zero skipped iterations.
+		for subRest := (rest - 1) & rest; ; subRest = (subRest - 1) & rest {
+			sub := lowBit | subRest
+			comp := rest ^ subRest
+			if sc.validGen[sub] == gen && sc.validGen[comp] == gen {
+				var (
+					crossEdges uint32
+					hasEdge    bool
+				)
+				if allEdgesInMask {
+					crossEdges = sc.subEdgeMask[sub] & sc.subEdgeMask[comp]
+					hasEdge = crossEdges != 0
+				} else {
+					var subAdj uint16
+					for tmp := sub; tmp != 0; tmp &= tmp - 1 {
+						subAdj |= sc.relAdj[bits.TrailingZeros16(tmp)]
+					}
+					hasEdge = subAdj&comp != 0
+				}
+				bothConn := hasEdge && sc.connected[sub] && sc.connected[comp]
+				// Strictly prefer cross-join-free connected trees whenever one exists.
+				if bothConn || !bestConn {
+					var (
+						hasEqui  bool
+						crossSel = 1.0
+					)
+					lRows := sc.rows[sub]
+					rRows := sc.rows[comp]
+					lW := sc.width[sub]
+					rW := sc.width[comp]
+					var outRows float64
+					if hasEdge {
+						if allEdgesInMask {
+							for ce := crossEdges; ce != 0; ce &= ce - 1 {
+								ei := bits.TrailingZeros32(ce)
+								if sc.edgeEqui[ei] {
+									hasEqui = true
+								}
+								crossSel *= sc.edgeSel[ei]
+							}
+							outRows = lRows * rRows * crossSel
+							if hasSafeBound {
+								for ce := crossEdges; ce != 0; ce &= ce - 1 {
+									ei := bits.TrailingZeros32(ce)
+									outRows = cboApplySafeBound(outRows, edgeLSB[ei], edgeRSB[ei])
+								}
+							}
+						} else {
+							for ei := range eLen {
+								lb := uint16(1) << uint(sc.edgeL[ei])
+								rb := uint16(1) << uint(sc.edgeR[ei])
+								if (sub&lb != 0 && comp&rb != 0) || (sub&rb != 0 && comp&lb != 0) {
+									if sc.edgeEqui[ei] {
+										hasEqui = true
+									}
+									crossSel *= sc.edgeSel[ei]
+								}
+							}
+							outRows = lRows * rRows * crossSel
+							if hasSafeBound {
+								for ei := range eLen {
+									lb := uint16(1) << uint(sc.edgeL[ei])
+									rb := uint16(1) << uint(sc.edgeR[ei])
+									if (sub&lb != 0 && comp&rb != 0) || (sub&rb != 0 && comp&lb != 0) {
+										outRows = cboApplySafeBound(outRows, edgeLSB[ei], edgeRSB[ei])
+									}
+								}
+							}
 						}
-						crossSel *= sc.edgeSel[ei]
+					} else {
+						outRows = lRows * rRows
+					}
+					if in.LEO != nil {
+						ep := cboJoinMaskEpoch(in.TableEpochs, mask)
+						if adj, ok := in.LEO.AdjustEstimate(MakeLEOKey(uint64(mask), uint64(sub), uint64(comp), in.JoinGraphKey), ep, outRows); ok {
+							outRows = adj
+						}
+					}
+					if outRows < 1 {
+						outRows = 1
+					}
+
+					jc := ChooseJoinStrategy(
+						uint64(math.Max(1, math.Round(lRows))),
+						uint64(math.Max(1, math.Round(rRows))),
+						uint32(math.Max(1, math.Round(lW))),
+						uint32(math.Max(1, math.Round(rW))),
+						in.NodeCount,
+						hasEqui,
+						params,
+					)
+					joinCost := jc.Cost
+					if !hasEdge {
+						// Heavy cross-product penalty ensures connected plans strictly win.
+						joinCost += lRows * rRows * (params.NestedLoopPair + 1.0)
+					}
+					total := sc.cost[sub] + sc.cost[comp] + joinCost
+
+					better := false
+					if bothConn && !bestConn {
+						better = true
+					} else if (bothConn == bestConn) && total < bestCost {
+						better = true
+					}
+					if better {
+						bestConn = bothConn
+						bestCost = total
+						bestL = sub
+						bestR = comp
+						bestRows = outRows
+						bestWidth = lW + rW
+						bestStrat = jc.Strategy
+						bestBuildR = jc.BuildRight
 					}
 				}
 			}
-
-			lRows := sc.rows[sub]
-			rRows := sc.rows[comp]
-			lW := sc.width[sub]
-			rW := sc.width[comp]
-			outRows := lRows * rRows * crossSel
-			if hasEdge {
-				for ei := range eLen {
-					lb := uint16(1) << uint(sc.edgeL[ei])
-					rb := uint16(1) << uint(sc.edgeR[ei])
-					if (sub&lb != 0 && comp&rb != 0) || (sub&rb != 0 && comp&lb != 0) {
-						outRows = cboApplySafeBound(outRows, edgeLSB[ei], edgeRSB[ei])
-					}
-				}
-			}
-			if in.LEO != nil {
-				ep := cboJoinMaskEpoch(in.TableEpochs, mask)
-				if adj, ok := in.LEO.AdjustEstimate(MakeLEOKey(uint64(mask), uint64(sub), uint64(comp), in.JoinGraphKey), ep, outRows); ok {
-					outRows = adj
-				}
-			}
-			if outRows < 1 {
-				outRows = 1
-			}
-
-			jc := ChooseJoinStrategy(
-				uint64(math.Max(1, math.Round(lRows))),
-				uint64(math.Max(1, math.Round(rRows))),
-				uint32(math.Max(1, math.Round(lW))),
-				uint32(math.Max(1, math.Round(rW))),
-				in.NodeCount,
-				hasEqui,
-				params,
-			)
-			joinCost := jc.Cost
-			if !hasEdge {
-				// Heavy cross-product penalty ensures connected plans strictly win.
-				joinCost += lRows * rRows * (params.NestedLoopPair + 1.0)
-			}
-			total := sc.cost[sub] + sc.cost[comp] + joinCost
-
-			better := false
-			if bothConn && !bestConn {
-				better = true
-			} else if (bothConn == bestConn) && total < bestCost {
-				better = true
-			}
-			if better {
-				bestConn = bothConn
-				bestCost = total
-				bestL = sub
-				bestR = comp
-				bestRows = outRows
-				bestWidth = lW + rW
-				bestStrat = jc.Strategy
-				bestBuildR = jc.BuildRight
+			if subRest == 0 {
+				break
 			}
 		}
 
@@ -585,18 +632,20 @@ func optimizeJoinOrderGreedy(in CBOJoinOrderInput, params CBOCostParams) (Physic
 	plan.Reset()
 
 	type comp struct {
-		nodeIdx int16
-		rows    float64
-		width   float64
-		cost    float64
-		mask    uint64
-		active  bool
+		nodeIdx  int16
+		rows     float64
+		width    float64
+		cost     float64
+		mask     uint64
+		edgeMask uint64
+		active   bool
 	}
 	n := len(in.Relations)
 	if n > 32 {
 		return plan, false // PhysicalPlan has 64 nodes max (2n-1 <= 63).
 	}
-	comps := make([]comp, n)
+	var compsBuf [32]comp
+	comps := compsBuf[:n]
 	for i := range n {
 		r := &in.Relations[i]
 		ac := cboRelationAccessChoice(r, params)
@@ -633,10 +682,26 @@ func optimizeJoinOrderGreedy(in CBOJoinOrderInput, params CBOCostParams) (Physic
 		}
 	}
 
-	edgeSels := make([]float64, len(in.Edges))
+	var edgeSelsBuf [64]float64
+	var edgeSels []float64
+	useEdgeMask := len(in.Edges) <= 64
+	var edgeEquiMask uint64
+	if len(in.Edges) <= len(edgeSelsBuf) {
+		edgeSels = edgeSelsBuf[:len(in.Edges)]
+	} else {
+		edgeSels = make([]float64, len(in.Edges))
+	}
 	for i, e := range in.Edges {
 		if int(e.Left) < n && int(e.Right) < n && e.Left != e.Right {
 			edgeSels[i] = cboEdgeSelectivity(in.Relations, e)
+			if useEdgeMask {
+				eb := uint64(1) << uint(i)
+				comps[e.Left].edgeMask |= eb
+				comps[e.Right].edgeMask |= eb
+				if e.EquiJoin {
+					edgeEquiMask |= eb
+				}
+			}
 		}
 	}
 
@@ -662,19 +727,30 @@ func optimizeJoinOrderGreedy(in CBOJoinOrderInput, params CBOCostParams) (Physic
 				hasEdge := false
 				hasEqui := false
 				crossSel := 1.0
-				for ei, e := range in.Edges {
-					if int(e.Left) >= n || int(e.Right) >= n || e.Left == e.Right {
-						continue
-					}
-					lb := uint64(1) << uint(e.Left)
-					rb := uint64(1) << uint(e.Right)
-					if (comps[i].mask&lb != 0 && comps[j].mask&rb != 0) ||
-						(comps[i].mask&rb != 0 && comps[j].mask&lb != 0) {
+				if useEdgeMask {
+					cross := comps[i].edgeMask & comps[j].edgeMask
+					if cross != 0 {
 						hasEdge = true
-						if e.EquiJoin {
-							hasEqui = true
+						hasEqui = cross&edgeEquiMask != 0
+						for ce := cross; ce != 0; ce &= ce - 1 {
+							crossSel *= edgeSels[bits.TrailingZeros64(ce)]
 						}
-						crossSel *= edgeSels[ei]
+					}
+				} else {
+					for ei, e := range in.Edges {
+						if int(e.Left) >= n || int(e.Right) >= n || e.Left == e.Right {
+							continue
+						}
+						lb := uint64(1) << uint(e.Left)
+						rb := uint64(1) << uint(e.Right)
+						if (comps[i].mask&lb != 0 && comps[j].mask&rb != 0) ||
+							(comps[i].mask&rb != 0 && comps[j].mask&lb != 0) {
+							hasEdge = true
+							if e.EquiJoin {
+								hasEqui = true
+							}
+							crossSel *= edgeSels[ei]
+						}
 					}
 				}
 				if !hasEdge && bestConn {
@@ -727,12 +803,13 @@ func optimizeJoinOrderGreedy(in CBOJoinOrderInput, params CBOCostParams) (Physic
 			return plan, false
 		}
 		comps[bestI] = comp{
-			nodeIdx: jIdx,
-			rows:    bestRows,
-			width:   comps[bestI].width + comps[bestJ].width,
-			cost:    bestCost,
-			mask:    comps[bestI].mask | comps[bestJ].mask,
-			active:  true,
+			nodeIdx:  jIdx,
+			rows:     bestRows,
+			width:    comps[bestI].width + comps[bestJ].width,
+			cost:     bestCost,
+			mask:     comps[bestI].mask | comps[bestJ].mask,
+			edgeMask: comps[bestI].edgeMask | comps[bestJ].edgeMask,
+			active:   true,
 		}
 		comps[bestJ].active = false
 		remaining--

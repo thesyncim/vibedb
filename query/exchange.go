@@ -220,6 +220,27 @@ func (m *ExchangeMerger) MergePicks(from, to int) []ExchangePick {
 		m.picks = m.picks[:0]
 	}
 	for at := 0; at < to && len(m.heap) > 0; at++ {
+		if len(m.heap) == 1 {
+			topIdx := m.heap[0]
+			r := &m.runs[topIdx]
+			take := min(to-at, r.Len-r.Pos)
+			if at < from {
+				skip := min(from-at, take)
+				r.Pos += skip
+				at += skip
+				take -= skip
+			}
+			pos := r.Pos
+			for range take {
+				m.picks = append(m.picks, ExchangePick{Run: topIdx, Row: pos})
+				pos++
+			}
+			r.Pos = pos
+			if r.Pos == r.Len {
+				m.heap = m.heap[:0]
+			}
+			break
+		}
 		topIdx := m.heap[0]
 		r := &m.runs[topIdx]
 		if at >= from {

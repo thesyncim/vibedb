@@ -237,6 +237,7 @@ type HyperDPhypScratch struct {
 	edges        []hyperNormEdge
 	complexEdges []int32
 	fdPairs      []HyperFD
+	relHasFD     uint64 // bit dstRel set if any fdPairs entry targets dstRel
 
 	// Reusable per-solve configuration.
 	n                   int
@@ -289,6 +290,7 @@ func (sc *HyperDPhypScratch) Reset() {
 	sc.edges = sc.edges[:0]
 	sc.complexEdges = sc.complexEdges[:0]
 	sc.fdPairs = sc.fdPairs[:0]
+	sc.relHasFD = 0
 	sc.subsetsEval = 0
 	sc.pairsEval = 0
 	sc.truncated = false
@@ -489,6 +491,11 @@ func OptimizeHypergraph(g *HyperGraph, sc *HyperDPhypScratch) (HyperPlan, error)
 	sc.useEdgeMasks = len(g.Edges) <= 64
 
 	sc.fdPairs = append(sc.fdPairs, g.FDs...)
+	for i := range sc.fdPairs {
+		if d := sc.fdPairs[i].DstRel; d < HyperMaxRelations {
+			sc.relHasFD |= uint64(1) << uint(d)
+		}
+	}
 
 	for idx := range g.Edges {
 		e := g.Edges[idx]
@@ -611,7 +618,10 @@ func OptimizeHypergraph(g *HyperGraph, sc *HyperDPhypScratch) (HyperPlan, error)
 	// Exact Moerkotte-Neumann DPhyp outer loop: descending vertex order.
 	for i := sc.n - 1; i >= 0 && !sc.truncated; i-- {
 		s := uint64(1) << uint(i)
-		sc.emitCsg(s)
+		if slot, ok := sc.lookup(s); ok {
+			b := sc.bucketAt(slot)
+			sc.emitCsgWithBucket(s, b)
+		}
 		excl := (s - 1) | s
 		sc.enumerateCsgRec(s, excl)
 	}
@@ -687,8 +697,9 @@ func (sc *HyperDPhypScratch) enumerateCsgRec(s1, x uint64) {
 		if sub == 0 {
 			break
 		}
-		if _, ok := sc.lookup(s1 | sub); ok {
-			sc.emitCsg(s1 | sub)
+		c1 := s1 | sub
+		if slot, ok := sc.lookup(c1); ok {
+			sc.emitCsgWithBucket(c1, sc.bucketAt(slot))
 			if sc.truncated {
 				return
 			}
@@ -708,7 +719,7 @@ func (sc *HyperDPhypScratch) enumerateCsgRec(s1, x uint64) {
 	}
 }
 
-func (sc *HyperDPhypScratch) emitCsg(s1 uint64) {
+func (sc *HyperDPhypScratch) emitCsgWithBucket(s1 uint64, b1 hyperDPBucket) {
 	if sc.truncated {
 		return
 	}
@@ -727,15 +738,15 @@ func (sc *HyperDPhypScratch) emitCsg(s1 uint64) {
 			sc.truncated = true
 			return
 		}
-		if _, ok := sc.lookup(s2); ok && sc.hasConnectingEdge(s1, s2) {
-			sc.emitCsgCmp(s1, s2)
+		if slot2, ok := sc.lookup(s2); ok && sc.hasConnectingEdge(s1, s2) {
+			sc.emitCsgCmpWithBuckets(s1, b1, s2, sc.bucketAt(slot2))
 		}
 		nextX := x | (n & ((s2 << 1) - 1))
-		sc.enumerateCmpRec(s1, s2, nextX)
+		sc.enumerateCmpRecWithBucket(s1, b1, s2, nextX)
 	}
 }
 
-func (sc *HyperDPhypScratch) enumerateCmpRec(s1, s2, x uint64) {
+func (sc *HyperDPhypScratch) enumerateCmpRecWithBucket(s1 uint64, b1 hyperDPBucket, s2, x uint64) {
 	if sc.truncated {
 		return
 	}
@@ -750,8 +761,8 @@ func (sc *HyperDPhypScratch) enumerateCmpRec(s1, s2, x uint64) {
 			break
 		}
 		c2 := s2 | sub
-		if _, ok := sc.lookup(c2); ok && sc.hasConnectingEdge(s1, c2) {
-			sc.emitCsgCmp(s1, c2)
+		if slot2, ok := sc.lookup(c2); ok && sc.hasConnectingEdge(s1, c2) {
+			sc.emitCsgCmpWithBuckets(s1, b1, c2, sc.bucketAt(slot2))
 			if sc.truncated {
 				return
 			}
@@ -764,7 +775,7 @@ func (sc *HyperDPhypScratch) enumerateCmpRec(s1, s2, x uint64) {
 		if sub == 0 {
 			break
 		}
-		sc.enumerateCmpRec(s1, s2|sub, nextX)
+		sc.enumerateCmpRecWithBucket(s1, b1, s2|sub, nextX)
 		if sc.truncated {
 			return
 		}
@@ -835,6 +846,9 @@ func (sc *HyperDPhypScratch) fdDetermines(sideMask uint64, targetRel uint8, targ
 			return true
 		}
 	}
+	if sc.relHasFD&(uint64(1)<<uint(targetRel)) == 0 {
+		return false
+	}
 	for i := range sc.fdPairs {
 		fd := sc.fdPairs[i]
 		if fd.DstRel == targetRel && fd.DstCol == targetCol {
@@ -846,96 +860,92 @@ func (sc *HyperDPhypScratch) fdDetermines(sideMask uint64, targetRel uint8, targ
 	return false
 }
 
-func (sc *HyperDPhypScratch) emitCsgCmp(s1, s2 uint64) {
-	slot1, ok1 := sc.lookup(s1)
-	slot2, ok2 := sc.lookup(s2)
-	if !ok1 || !ok2 {
+func (sc *HyperDPhypScratch) applyEdgeToPair(
+	i int, s1, s2 uint64, b1, b2 hyperDPBucket,
+	sel *float64, upper *float64, repEdge *int32, hasSemiOrAnti *bool,
+) {
+	e := &sc.edges[i]
+	fwd, rev := sc.edgeConnects(e, s1, s2)
+	if !fwd && !rev {
 		return
 	}
+	if *repEdge < 0 {
+		*repEdge = e.origIdx
+	}
+	if e.kind == HyperSemi || e.kind == HyperAnti {
+		*hasSemiOrAnti = true
+		*sel *= e.sel
+		if fwd && b1.upper < *upper {
+			*upper = b1.upper
+		} else if rev && b2.upper < *upper {
+			*upper = b2.upper
+		}
+		return
+	}
+	*sel *= e.sel
+	if e.equi {
+		// SafeBound & FD-aware upper-bound tightening.
+		if fwd {
+			if sc.fdDetermines(s1, e.rightRel, e.rightCol) {
+				if b1.upper < *upper {
+					*upper = b1.upper
+				}
+			} else if e.rightMaxD > 0 {
+				if cand := b1.upper * e.rightMaxD; cand < *upper {
+					*upper = cand
+				}
+			}
+			if sc.fdDetermines(s2, e.leftRel, e.leftCol) {
+				if b2.upper < *upper {
+					*upper = b2.upper
+				}
+			} else if e.leftMaxD > 0 {
+				if cand := b2.upper * e.leftMaxD; cand < *upper {
+					*upper = cand
+				}
+			}
+		} else {
+			if sc.fdDetermines(s1, e.leftRel, e.leftCol) {
+				if b1.upper < *upper {
+					*upper = b1.upper
+				}
+			} else if e.leftMaxD > 0 {
+				if cand := b1.upper * e.leftMaxD; cand < *upper {
+					*upper = cand
+				}
+			}
+			if sc.fdDetermines(s2, e.rightRel, e.rightCol) {
+				if b2.upper < *upper {
+					*upper = b2.upper
+				}
+			} else if e.rightMaxD > 0 {
+				if cand := b2.upper * e.rightMaxD; cand < *upper {
+					*upper = cand
+				}
+			}
+		}
+	}
+}
+
+func (sc *HyperDPhypScratch) emitCsgCmpWithBuckets(s1 uint64, b1 hyperDPBucket, s2 uint64, b2 hyperDPBucket) {
 	sc.pairsEval++
 	if sc.pairsEval >= sc.maxPairs {
 		sc.truncated = true
 	}
-
-	b1 := sc.bucketAt(slot1)
-	b2 := sc.bucketAt(slot2)
 
 	// Accumulate selectivity and SafeBound upper bound across all connecting edges.
 	sel := 1.0
 	upper := b1.upper * b2.upper
 	repEdge := int32(-1)
 	hasSemiOrAnti := false
-	applyEdge := func(i int) {
-		e := &sc.edges[i]
-		fwd, rev := sc.edgeConnects(e, s1, s2)
-		if !fwd && !rev {
-			return
-		}
-		if repEdge < 0 {
-			repEdge = e.origIdx
-		}
-		if e.kind == HyperSemi || e.kind == HyperAnti {
-			hasSemiOrAnti = true
-			sel *= e.sel
-			if fwd && b1.upper < upper {
-				upper = b1.upper
-			} else if rev && b2.upper < upper {
-				upper = b2.upper
-			}
-			return
-		}
-		sel *= e.sel
-		if e.equi {
-			// SafeBound & FD-aware upper-bound tightening.
-			if fwd {
-				if sc.fdDetermines(s1, e.rightRel, e.rightCol) {
-					if b1.upper < upper {
-						upper = b1.upper
-					}
-				} else if e.rightMaxD > 0 {
-					if cand := b1.upper * e.rightMaxD; cand < upper {
-						upper = cand
-					}
-				}
-				if sc.fdDetermines(s2, e.leftRel, e.leftCol) {
-					if b2.upper < upper {
-						upper = b2.upper
-					}
-				} else if e.leftMaxD > 0 {
-					if cand := b2.upper * e.leftMaxD; cand < upper {
-						upper = cand
-					}
-				}
-			} else {
-				if sc.fdDetermines(s1, e.leftRel, e.leftCol) {
-					if b1.upper < upper {
-						upper = b1.upper
-					}
-				} else if e.leftMaxD > 0 {
-					if cand := b1.upper * e.leftMaxD; cand < upper {
-						upper = cand
-					}
-				}
-				if sc.fdDetermines(s2, e.rightRel, e.rightCol) {
-					if b2.upper < upper {
-						upper = b2.upper
-					}
-				} else if e.rightMaxD > 0 {
-					if cand := b2.upper * e.rightMaxD; cand < upper {
-						upper = cand
-					}
-				}
-			}
-		}
-	}
 	if sc.useEdgeMasks {
 		cand := sc.incidentEdgeMask(s1) & sc.incidentEdgeMask(s2)
 		for rem := cand; rem != 0; rem &= rem - 1 {
-			applyEdge(bits.TrailingZeros64(rem))
+			sc.applyEdgeToPair(bits.TrailingZeros64(rem), s1, s2, b1, b2, &sel, &upper, &repEdge, &hasSemiOrAnti)
 		}
 	} else {
 		for i := range sc.edges {
-			applyEdge(i)
+			sc.applyEdgeToPair(i, s1, s2, b1, b2, &sel, &upper, &repEdge, &hasSemiOrAnti)
 		}
 	}
 	if upper < 1 {
