@@ -285,6 +285,12 @@ func (c *colReader) numbers(b *storeio.ColumnBlock) (values []int64, holes bool,
 			return nil, false, errColumnPlan
 		}
 		return b.Ints[:b.Count], false, nil
+	case storeio.ColumnBlockNullInts:
+		if c.typ.kind != colInt {
+			return nil, false, errColumnPlan
+		}
+		c.holes = b.IsNull
+		return b.Ints[:b.Count], true, nil
 	case storeio.ColumnBlockDict:
 		c.ids = colGrow(c.ids, len(b.Entries))
 		c.nulls = colGrow(c.nulls, len(b.Entries))
@@ -353,7 +359,7 @@ func (c *colReader) strings(b *storeio.ColumnBlock) (codes []int64, holes bool, 
 	switch b.Kind {
 	case storeio.ColumnBlockDict:
 		entries, codes = len(b.Entries), b.Codes[:n]
-	case storeio.ColumnBlockInts:
+	case storeio.ColumnBlockInts, storeio.ColumnBlockNullInts:
 		if c.typ.kind == colText {
 			return nil, false, errColumnPlan
 		}
@@ -381,7 +387,11 @@ func (c *colReader) strings(b *storeio.ColumnBlock) (codes []int64, holes bool, 
 			raw = b.Entries[i]
 		case storeio.ColumnBlockJSON:
 			raw = b.Data[b.Spans[i].Start:b.Spans[i].End]
-		case storeio.ColumnBlockInts:
+		case storeio.ColumnBlockInts, storeio.ColumnBlockNullInts:
+			if b.IsNull != nil && b.IsNull[i] {
+				raw = nullBytes
+				break
+			}
 			c.data = strconv.AppendInt(c.data, b.Ints[i], 10)
 			raw = c.data[start:]
 		case storeio.ColumnBlockDigits:
@@ -605,6 +615,7 @@ func (s *colScan) each(run *colRun, snap *durable.Snapshot, lower, upper []byte,
 		s.visit, s.row = s.visitBlocks, s.visitRow
 	}
 	s.scratch.Offset = s.offset
+	s.scratch.NullInts(true)
 	_, err := snap.VisitColumnBlocks(s.filter, lower, upper, false, s.limit, s.chunk, nil, &s.scratch, s.visit, s.row)
 	clear(s.batch.cols)
 	s.run, s.emit = nil, nil

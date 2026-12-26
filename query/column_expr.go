@@ -739,14 +739,21 @@ func (e *colExpr) evalIn(b *colBatch) (*colVec, error) {
 		})
 	} else {
 		n := e.begin(b.n, x)
-		clear(e.ints)
-		for i := range e.list {
-			if e.list[i].konstN {
-				continue
-			}
-			c := e.list[i].out.ints[0]
+		if low, set, ok := e.listSet(); ok {
 			for r, v := range x.ints[:n] {
-				e.ints[r] |= colBit(v == c)
+				off := uint64(v) - uint64(low)
+				e.ints[r] = int64(set >> (off & 63) & uint64(colBit(off < 64)))
+			}
+		} else {
+			clear(e.ints)
+			for i := range e.list {
+				if e.list[i].konstN {
+					continue
+				}
+				c := e.list[i].out.ints[0]
+				for r, v := range x.ints[:n] {
+					e.ints[r] |= colBit(v == c)
+				}
 			}
 		}
 		out = e.finish(x, n)
@@ -764,6 +771,26 @@ func (e *colExpr) evalIn(b *colBatch) (*colVec, error) {
 		}
 	}
 	return out, nil
+}
+
+// listSet returns e's list as bits above its least value, if they fit a word.
+func (e *colExpr) listSet() (low int64, set uint64, ok bool) {
+	low = math.MaxInt64
+	for i := range e.list {
+		if c := &e.list[i]; !c.konstN {
+			low = min(low, c.out.ints[0])
+		}
+	}
+	for i := range e.list {
+		if c := &e.list[i]; !c.konstN {
+			off := uint64(c.out.ints[0]) - uint64(low)
+			if off >= 64 {
+				return 0, 0, false
+			}
+			set |= 1 << off
+		}
+	}
+	return low, set, true
 }
 
 // take copies row r of x into row r of e's result. Strings go to e.dict.
