@@ -349,3 +349,31 @@ func TestAggregatesOverStagedRows(t *testing.T) {
 		t.Errorf("text of a subquery: %q", got)
 	}
 }
+
+// Writes that differ in their values share a plan, with and without a list of
+// columns.
+func TestWritesShareAPlan(t *testing.T) {
+	_, srv := setupReactorTestDB(t)
+	s, conn := newFusedTestSession(t, srv, true)
+	run := func(query string) string {
+		return string(runSessionBytes(t, s, conn, appendPGMsg(nil, msgQuery, append([]byte(query), 0))))
+	}
+	run(`CREATE TABLE sw (id BIGINT PRIMARY KEY, g INT, t TEXT)`)
+	for _, query := range []string{
+		`INSERT INTO sw VALUES (%d, 5, 'x')`,
+		`INSERT INTO sw VALUES (1%d, 5, 'x') ON CONFLICT DO NOTHING`,
+		`INSERT INTO sw (id, t) VALUES (2%d, 'x') ON CONFLICT DO NOTHING`,
+		`UPDATE sw SET g = %d WHERE id = 1`,
+		`DELETE FROM sw WHERE id = %d`,
+	} {
+		for i := 1; i < 6; i++ {
+			text := fmt.Sprintf(query, i)
+			if out := run(text); strings.Contains(out, "SERROR") {
+				t.Fatalf("%s: %q", text, out)
+			}
+		}
+		if s.shaped(fmt.Sprintf(query, 7)) == nil {
+			t.Errorf("%s has no shared plan", query)
+		}
+	}
+}

@@ -199,7 +199,7 @@ func runLivePGWireQuery(t testing.TB, mode string, cols []column, formats []int1
 		cols:    cols,
 		runtime: &fakeColwireStmt{b: &fakeColwireBackend{mode: mode, cols: cols, wire: wire, chunks: chunks}},
 	}
-	s.statements["s1"] = stmt
+	s.setStmt("s1", stmt)
 	if err := s.loop(); err != nil {
 		t.Fatalf("mode=%s loop: %v", mode, err)
 	}
