@@ -599,16 +599,18 @@ func postgresDirectServingFenceRetry(err error) bool {
 // replanned or resubmitted under a new identity. A definitive guard abort can
 // safely retry an implicit single-statement transaction using a fresh preimage.
 func (p *postgresDirectPool) Write(ctx context.Context, q gateway.Query) (*gateway.Result, bool, error) {
-	select {
-	case <-ctx.Done():
-		return nil, true, ctx.Err()
-	default:
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
 	}
 	var slot *postgresDirectSlot
 	select {
-	case <-ctx.Done():
-		return nil, true, ctx.Err()
 	case slot = <-p.slots:
+	default:
+		select {
+		case <-ctx.Done():
+			return nil, true, ctx.Err()
+		case slot = <-p.slots:
+		}
 	}
 	defer func() {
 		if slot.pending != nil {

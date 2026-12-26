@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/bytemap"
@@ -115,14 +116,80 @@ func (w *postgresTableWriters) publishDirLocked() {
 }
 
 func (w *postgresTableWriters) acquireActive(shard *postgresTableActiveShard) bool {
-	for {
-		s := shard.state.Load()
-		if s&postgresTableClosingBit != 0 {
-			return false
-		}
-		if shard.state.CompareAndSwap(s, s+1) {
-			return true
-		}
+	if shard.state.Add(1)&postgresTableClosingBit != 0 {
+		w.releaseActive(shard)
+		return false
+	}
+	return true
+}
+
+// postgresWriteCtx merges a caller context with the writer's shutdown context
+// without registering two context.AfterFunc callbacks when Done is never used.
+// If any callee observes Done, the standard parent/shutdown link is wired
+// lazily under mu and torn down by cleanup on return.
+type postgresWriteCtx struct {
+	parent  context.Context
+	stopCtx context.Context
+	state   atomic.Int32 // 0=unlinked, 1=linked, 2=closed
+	mu      sync.Mutex
+	cancel  context.CancelFunc
+	stop    func() bool
+	done    <-chan struct{}
+}
+
+var closedWriteCtxChan = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
+func (c *postgresWriteCtx) Deadline() (time.Time, bool) { return c.parent.Deadline() }
+
+func (c *postgresWriteCtx) Value(key any) any { return c.parent.Value(key) }
+
+func (c *postgresWriteCtx) Err() error {
+	if c.state.Load() == 2 {
+		return context.Canceled
+	}
+	if err := c.parent.Err(); err != nil {
+		return err
+	}
+	return c.stopCtx.Err()
+}
+
+func (c *postgresWriteCtx) Done() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.done != nil {
+		return c.done
+	}
+	if c.state.Load() == 2 {
+		c.done = closedWriteCtxChan
+		return c.done
+	}
+	merged, cancel := context.WithCancel(c.parent)
+	stop := context.AfterFunc(c.stopCtx, cancel)
+	c.cancel = cancel
+	c.stop = stop
+	c.done = merged.Done()
+	c.state.Store(1)
+	return c.done
+}
+
+func (c *postgresWriteCtx) cleanup() {
+	if c.state.CompareAndSwap(0, 2) {
+		return
+	}
+	c.mu.Lock()
+	stop, cancel := c.stop, c.cancel
+	c.stop, c.cancel = nil, nil
+	c.state.Store(2)
+	c.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -334,16 +401,18 @@ func (w *postgresTableWriters) Write(ctx context.Context, authority serviceauthz
 		}
 		w.publishDirLocked()
 		shard = &w.activeShards[idx&(postgresTableActiveShards-1)]
-		if !w.acquireActive(shard) {
-			w.mu.Unlock()
-			return nil, errInvalidDurableRequestAdapter
-		}
+		// w.mu is held and w.closed was checked false above, so Close cannot
+		// have set postgresTableClosingBit on this shard yet.
+		shard.state.Add(1)
 		w.mu.Unlock()
 	}
 	defer w.releaseActive(shard)
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(w.childCtxs[w.ctxPick.Add(1)&(postgresDirectLanes-1)], cancel)
-	defer func() { stop(); cancel() }()
+	wctx := &postgresWriteCtx{
+		parent:  ctx,
+		stopCtx: w.childCtxs[w.ctxPick.Add(1)&(postgresDirectLanes-1)],
+	}
+	defer wctx.cleanup()
+	ctx = wctx
 	if w.direct != nil {
 		if err = gate.acquireShared(ctx); err != nil {
 			return nil, err

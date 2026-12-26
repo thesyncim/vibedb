@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -111,10 +112,13 @@ func (s *admissionScriptStub) ReplayBatchMode(_ context.Context, _ serviceauthz.
 
 // admissionTestEndpoint serves a PostgreSQL endpoint whose writes go through
 // the writer *current points at, so a test can reopen the outbox between
-// statements.
-func admissionTestEndpoint(t *testing.T, authority serviceauthz.Authority, current **postgresDurableWriter) (func(string) map[byte]string, func(string)) {
+// statements. mu establishes a Go memory-model happens-before edge between the
+// test goroutine and the server reactor goroutine across the loopback socket.
+func admissionTestEndpoint(t *testing.T, authority serviceauthz.Authority, mu *sync.Mutex, current **postgresDurableWriter) (func(string) map[byte]string, func(string)) {
 	t.Helper()
 	conn, r := startAvailabilityTestEndpoint(t, authority, func(ctx context.Context, a serviceauthz.Authority, q gateway.Query) (*gateway.Result, error) {
+		mu.Lock()
+		defer mu.Unlock()
 		return (*current).Write(ctx, a, q)
 	})
 	fails := func(sql string) map[byte]string { return simpleQueryError(t, conn, r, sql) }
@@ -165,30 +169,46 @@ func TestPostgreSQLBarrierDeadlineRefusalRetainsNoRecipe(t *testing.T) {
 			authority.Node[0] = 7
 			path := filepath.Join(t.TempDir(), "writes")
 			stub := tc.stub
+			var mu sync.Mutex
 			writer := openAdmissionWriter(t, path, authority, stub)
-			t.Cleanup(func() { _ = writer.Close() })
-			fails, succeeds := admissionTestEndpoint(t, authority, &writer)
+			t.Cleanup(func() {
+				mu.Lock()
+				w := writer
+				mu.Unlock()
+				_ = w.Close()
+			})
+			fails, succeeds := admissionTestEndpoint(t, authority, &mu, &writer)
 
 			if fields := fails(admissionTestInsert); fields['C'] != "40001" {
 				t.Fatalf("barrier deadline: fields=%q, want SQLSTATE 40001", fields)
 			}
+			mu.Lock()
 			if writer.record.Query != nil || len(stub.applied) != 0 {
-				t.Fatalf("40001 left a retained recipe %+v or an application %d", writer.record.Query, len(stub.applied))
+				q, applied := writer.record.Query, len(stub.applied)
+				mu.Unlock()
+				t.Fatalf("40001 left a retained recipe %+v or an application %d", q, applied)
 			}
 			if err := writer.Close(); err != nil {
+				mu.Unlock()
 				t.Fatal(err)
 			}
 			writer = openAdmissionWriter(t, path, authority, stub)
 			if writer.record.Query != nil {
-				t.Fatalf("reopened outbox retains the refused recipe %+v", writer.record)
+				rec := writer.record
+				mu.Unlock()
+				t.Fatalf("reopened outbox retains the refused recipe %+v", rec)
 			}
 
 			refused := len(stub.executed)
 			if (stub.directRefusal == nil) != (refused != 0) {
+				mu.Unlock()
 				t.Fatalf("%d coordinated executions refused on the %s path", refused, tc.name)
 			}
 			stub.script, stub.directRefusal = nil, nil
+			mu.Unlock()
 			succeeds(admissionTestInsert) // the client's retry after 40001
+			mu.Lock()
+			defer mu.Unlock()
 			if len(stub.applied) != 1 || len(stub.executed) != refused+1 ||
 				stub.executed[refused] != stub.applied[0] {
 				t.Fatalf("retry executed %d identities (%d before), applied %d", len(stub.executed), refused, len(stub.applied))
@@ -214,18 +234,30 @@ func TestPostgreSQLRefusalAfterPossibleAdmissionIsUnknownAndRetained(t *testing.
 	for range 16 {
 		stub.script = append(stub.script, barrierDeadlineRefusal())
 	}
+	var mu sync.Mutex
 	writer := openAdmissionWriter(t, path, authority, stub)
-	t.Cleanup(func() { _ = writer.Close() })
-	fails, succeeds := admissionTestEndpoint(t, authority, &writer)
+	t.Cleanup(func() {
+		mu.Lock()
+		w := writer
+		mu.Unlock()
+		_ = w.Close()
+	})
+	fails, succeeds := admissionTestEndpoint(t, authority, &mu, &writer)
 	if fields := fails(admissionTestInsert); fields['C'] != "40003" {
 		t.Fatalf("possibly admitted statement: fields=%q, want SQLSTATE 40003", fields)
 	}
+	mu.Lock()
 	retained := writer.record.Identity.RequestID
 	if writer.record.Query == nil || retained != stub.executed[0] {
-		t.Fatalf("40003 without the statement's retained recipe: %+v", writer.record)
+		rec := writer.record
+		mu.Unlock()
+		t.Fatalf("40003 without the statement's retained recipe: %+v", rec)
 	}
 	stub.script = nil
+	mu.Unlock()
 	succeeds(`INSERT INTO messages (tenant_id, id) VALUES ('t', 'b')`)
+	mu.Lock()
+	defer mu.Unlock()
 	if len(stub.applied) != 2 || stub.applied[0] != retained || stub.applied[1] == retained {
 		t.Fatalf("applied %x, want the retained identity once and then the new statement", stub.applied)
 	}
@@ -245,20 +277,34 @@ func TestPostgreSQLUnrebindableDirectRecipeAfterPossibleAdmissionIsNotReplanned(
 	path := filepath.Join(t.TempDir(), "writes")
 	stub := &admissionScriptStub{directPlans: true,
 		script: []error{gateway.ErrReplicatedLeader, barrierDeadlineRefusal()}}
+	var mu sync.Mutex
 	writer := openAdmissionWriter(t, path, authority, stub)
-	t.Cleanup(func() { _ = writer.Close() })
-	fails, succeeds := admissionTestEndpoint(t, authority, &writer)
+	t.Cleanup(func() {
+		mu.Lock()
+		w := writer
+		mu.Unlock()
+		_ = w.Close()
+	})
+	fails, succeeds := admissionTestEndpoint(t, authority, &mu, &writer)
 	if fields := fails(admissionTestInsert); fields['C'] != "40003" {
 		t.Fatalf("possibly admitted direct statement: fields=%q, want SQLSTATE 40003", fields)
 	}
+	mu.Lock()
 	if len(stub.executed) != 2 || stub.executed[0] != stub.executed[1] || len(stub.applied) != 0 {
-		t.Fatalf("executed %x and applied %x, want the one identity twice and nothing applied", stub.executed, stub.applied)
+		execd, appl := stub.executed, stub.applied
+		mu.Unlock()
+		t.Fatalf("executed %x and applied %x, want the one identity twice and nothing applied", execd, appl)
 	}
 	retained := writer.record.Identity.RequestID
 	if writer.record.Query == nil || writer.record.DirectPlan == nil || retained != stub.executed[0] {
-		t.Fatalf("40003 without the statement's retained direct recipe: %+v", writer.record)
+		rec := writer.record
+		mu.Unlock()
+		t.Fatalf("40003 without the statement's retained direct recipe: %+v", rec)
 	}
+	mu.Unlock()
 	succeeds(`INSERT INTO messages (tenant_id, id) VALUES ('t', 'b')`)
+	mu.Lock()
+	defer mu.Unlock()
 	if len(stub.applied) != 2 || stub.applied[0] != retained || stub.applied[1] == retained {
 		t.Fatalf("applied %x, want the retained identity once and then the new statement", stub.applied)
 	}
@@ -278,37 +324,55 @@ func TestPostgreSQLReopenedRecipeRefusalIsUnknownAndRetained(t *testing.T) {
 	// Before the restart: the statement's execution returns without a
 	// definite outcome, and the recipe stays in the journal.
 	stub := &admissionScriptStub{script: []error{errors.New("connection lost after the proposal")}}
+	var mu sync.Mutex
 	writer := openAdmissionWriter(t, path, authority, stub)
-	fails, succeeds := admissionTestEndpoint(t, authority, &writer)
+	t.Cleanup(func() {
+		mu.Lock()
+		w := writer
+		mu.Unlock()
+		_ = w.Close()
+	})
+	fails, succeeds := admissionTestEndpoint(t, authority, &mu, &writer)
 	if fields := fails(admissionTestInsert); fields['C'] != "40003" {
 		t.Fatalf("unknown outcome: fields=%q, want SQLSTATE 40003", fields)
 	}
+	mu.Lock()
 	retained := writer.record.Identity.RequestID
 	if writer.record.Query == nil {
+		mu.Unlock()
 		t.Fatal("unknown outcome left no recipe")
 	}
 	if err := writer.Close(); err != nil {
+		mu.Unlock()
 		t.Fatal(err)
 	}
 	writer = openAdmissionWriter(t, path, authority, stub)
-	t.Cleanup(func() { _ = writer.Close() })
 	if writer.record.Identity.RequestID != retained || !writer.recipeMayBeAdmitted {
+		gotID, may := writer.record.Identity.RequestID, writer.recipeMayBeAdmitted
+		mu.Unlock()
 		t.Fatalf("reopened recipe %x may-be-admitted=%v, want %x treated as possibly admitted",
-			writer.record.Identity.RequestID, writer.recipeMayBeAdmitted, retained)
+			gotID, may, retained)
 	}
 
 	// After the restart every re-drive is refused before admission.
 	for range 16 {
 		stub.script = append(stub.script, barrierDeadlineRefusal())
 	}
+	mu.Unlock()
 	if fields := fails(`INSERT INTO messages (tenant_id, id) VALUES ('t', 'b')`); fields['C'] != "40003" {
 		t.Fatalf("refused re-drive of a reopened recipe: fields=%q, want SQLSTATE 40003", fields)
 	}
+	mu.Lock()
 	if writer.record.Query == nil || writer.record.Identity.RequestID != retained || len(stub.applied) != 0 {
-		t.Fatalf("refused re-drive dropped the reopened recipe %+v or applied %x", writer.record, stub.applied)
+		rec, appl := writer.record, stub.applied
+		mu.Unlock()
+		t.Fatalf("refused re-drive dropped the reopened recipe %+v or applied %x", rec, appl)
 	}
 	stub.script = nil
+	mu.Unlock()
 	succeeds(`INSERT INTO messages (tenant_id, id) VALUES ('t', 'c')`)
+	mu.Lock()
+	defer mu.Unlock()
 	if len(stub.applied) != 2 || stub.applied[0] != retained || stub.applied[1] == retained {
 		t.Fatalf("applied %x, want the retained identity once and then the new statement", stub.applied)
 	}
@@ -322,10 +386,18 @@ func TestPostgreSQLDirectRetryUsesRetainedParent(t *testing.T) {
 	authority := serviceauthz.Authority{Generation: 1}
 	authority.Node[0] = 7
 	stub := &retainedParentStub{&admissionScriptStub{directPlans: true, script: []error{gateway.ErrReplicatedLeader, barrierDeadlineRefusal()}}}
+	var mu sync.Mutex
 	writer := openAdmissionWriter(t, filepath.Join(t.TempDir(), "writes"), authority, stub)
-	defer writer.Close()
-	_, succeeds := admissionTestEndpoint(t, authority, &writer)
+	t.Cleanup(func() {
+		mu.Lock()
+		w := writer
+		mu.Unlock()
+		_ = w.Close()
+	})
+	_, succeeds := admissionTestEndpoint(t, authority, &mu, &writer)
 	succeeds(admissionTestInsert)
+	mu.Lock()
+	defer mu.Unlock()
 	if stub.prepares != 1 || len(stub.executed) != 3 || len(stub.applied) != 1 || stub.executed[0] != stub.applied[0] || stub.executed[1] != stub.applied[0] {
 		t.Fatalf("prepared %d, executed %x, applied %x", stub.prepares, stub.executed, stub.applied)
 	}
