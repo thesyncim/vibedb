@@ -66,9 +66,12 @@ func TestTerminalSplitOperationRetirementRevokesAllLiveStateAndIsIdempotent(t *t
 		t.Fatal(err)
 	}
 	binder.limit = 1
-	binder.active = map[OperationID]boundPlanAdmission{
-		operation: {digest: admission.PlanDigest, leases: []*RuntimeStoreLease{lease}, registries: []*RuntimeStoreRegistry{registry}},
-	}
+	binder.activeIdx.Put(operation[:], 0)
+	binder.leases = []leaseSlot{{lease: lease, prev: -1}}
+	binder.registries = []registrySlot{{registry: registry, prev: -1}}
+	binder.active = []boundPlanAdmission{{
+		operation: operation, digest: admission.PlanDigest, leaseHead: 0, regHead: 0,
+	}}
 	grantKey := shardActionGrantKey{
 		operation: operation, digest: admission.PlanDigest,
 		// The exact target value is irrelevant to retirement's operation-wide scan.

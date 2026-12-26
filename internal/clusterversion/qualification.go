@@ -4,11 +4,30 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
+
+const (
+	qualNodeDraining uint8 = 1 << iota
+	qualNodeUpgraded
+	qualNodeVerified
+)
+
+type qualGroupState struct {
+	id       string
+	leader   int32
+	replicas []uint32
+}
+
+// NodeGateVersion pairs a node ID with its runtime FeatureGate active version.
+type NodeGateVersion struct {
+	NodeID  string  `json:"node_id"`
+	Version Version `json:"version"`
+}
 
 var (
 	// ErrQualificationInvariant is returned when a rolling-upgrade safety,
@@ -82,34 +101,50 @@ type PlanExecutionEvent struct {
 //     leadership across every supplied RaftGroupTopology.
 func VerifyMixedVersionInvariants(
 	state ClusterUpgradeState,
-	observedNodes map[string]NodeVersionReport,
+	observedNodes []NodeVersionReport,
 	groups []RaftGroupTopology,
-	gateVersions map[string]Version,
+	gateVersions []NodeGateVersion,
 	nPlusOneFeatures []Feature,
 ) error {
 	if err := state.Valid(); err != nil {
 		return fmt.Errorf("%w: invalid upgrade state: %v", ErrQualificationInvariant, err)
 	}
 	if len(observedNodes) == 0 {
-		return fmt.Errorf("%w: empty observed node map", ErrQualificationInvariant)
+		return fmt.Errorf("%w: empty observed node slice", ErrQualificationInvariant)
 	}
 
-	nodeIDs := make([]string, 0, len(observedNodes))
-	for id := range observedNodes {
-		nodeIDs = append(nodeIDs, id)
+	var sortedBuf [8]NodeVersionReport
+	var sortedNodes []NodeVersionReport
+	if len(observedNodes) <= len(sortedBuf) {
+		sortedNodes = sortedBuf[:0]
+	} else {
+		sortedNodes = make([]NodeVersionReport, 0, len(observedNodes))
 	}
-	sort.Strings(nodeIDs)
+	for i := range observedNodes {
+		rep := observedNodes[i]
+		if !rep.Valid() {
+			return fmt.Errorf("%w: invalid report for node %q", ErrQualificationInvariant, rep.NodeID)
+		}
+		sortedNodes = append(sortedNodes, rep)
+	}
+	slices.SortFunc(sortedNodes, func(a, b NodeVersionReport) int {
+		return strings.Compare(a.NodeID, b.NodeID)
+	})
+	for i := 1; i < len(sortedNodes); i++ {
+		if sortedNodes[i].NodeID == sortedNodes[i-1].NodeID {
+			return fmt.Errorf("%w: duplicate report for node %q", ErrQualificationInvariant, sortedNodes[i].NodeID)
+		}
+	}
 
+	var reachBuf [8]NodeVersionReport
 	var reachable []NodeVersionReport
+	if len(sortedNodes) <= len(reachBuf) {
+		reachable = reachBuf[:0]
+	} else {
+		reachable = make([]NodeVersionReport, 0, len(sortedNodes))
+	}
 	allSupportTarget := state.TargetVersion != nil
-	for _, id := range nodeIDs {
-		rep := observedNodes[id]
-		if rep.NodeID == "" {
-			rep.NodeID = id
-		}
-		if rep.NodeID != id || !rep.Valid() {
-			return fmt.Errorf("%w: invalid report for node %q", ErrQualificationInvariant, id)
-		}
+	for _, rep := range sortedNodes {
 		if rep.State != NodeStateUnreachable {
 			reachable = append(reachable, rep)
 		}
@@ -123,27 +158,32 @@ func VerifyMixedVersionInvariants(
 
 	// Verify every node's runtime FeatureGate matches state.ActiveVersion and
 	// keeps N+1 features gated OFF whenever the cluster is still mixed.
-	gateIDs := make([]string, 0, len(gateVersions))
-	for id := range gateVersions {
-		gateIDs = append(gateIDs, id)
+	var gateBuf [8]NodeGateVersion
+	var gates []NodeGateVersion
+	if len(gateVersions) <= len(gateBuf) {
+		gates = gateBuf[:0]
+	} else {
+		gates = make([]NodeGateVersion, 0, len(gateVersions))
 	}
-	sort.Strings(gateIDs)
+	gates = append(gates, gateVersions...)
+	slices.SortFunc(gates, func(a, b NodeGateVersion) int {
+		return strings.Compare(a.NodeID, b.NodeID)
+	})
 	mixedCluster := state.TargetVersion != nil && !allSupportTarget
 	if mixedCluster && state.ActiveVersion.Compare(*state.TargetVersion) >= 0 {
 		return fmt.Errorf("%w: active_version %s advanced to target %s while cluster is still mixed",
 			ErrQualificationInvariant, state.ActiveVersion, *state.TargetVersion)
 	}
-	for _, id := range gateIDs {
-		gv := gateVersions[id]
-		if gv != state.ActiveVersion {
+	for _, g := range gates {
+		if g.Version != state.ActiveVersion {
 			return fmt.Errorf("%w: node %q feature gate active=%s disagrees with cluster active=%s",
-				ErrQualificationInvariant, id, gv, state.ActiveVersion)
+				ErrQualificationInvariant, g.NodeID, g.Version, state.ActiveVersion)
 		}
 		if mixedCluster {
 			for _, f := range nPlusOneFeatures {
-				if f.Enabled(gv) {
+				if f.Enabled(g.Version) {
 					return fmt.Errorf("%w: N+1 feature %q enabled on node %q while cluster is mixed (active=%s target=%s)",
-						ErrQualificationInvariant, FeatureName(f), id, gv, *state.TargetVersion)
+						ErrQualificationInvariant, FeatureName(f), g.NodeID, g.Version, *state.TargetVersion)
 				}
 			}
 		}
@@ -158,11 +198,11 @@ func VerifyMixedVersionInvariants(
 		quorum := rf/2 + 1
 		healthy := 0
 		for _, r := range g.Replicas {
-			rep, ok := observedNodes[r]
+			idx, ok := findNodeReportIndex(sortedNodes, r)
 			if !ok {
 				return fmt.Errorf("%w: group %q replica %q missing from observed nodes", ErrQualificationInvariant, g.GroupID, r)
 			}
-			if rep.State.Healthy() {
+			if sortedNodes[idx].State.Healthy() {
 				healthy++
 			}
 		}
@@ -171,10 +211,14 @@ func VerifyMixedVersionInvariants(
 				ErrQualificationInvariant, g.GroupID, healthy, rf, quorum)
 		}
 		if g.LeaderNode != "" {
-			leaderRep, ok := observedNodes[g.LeaderNode]
-			if !ok || !leaderRep.State.Healthy() {
+			idx, ok := findNodeReportIndex(sortedNodes, g.LeaderNode)
+			if !ok {
 				return fmt.Errorf("%w: group %q leader %q is not healthy (state=%q)",
-					ErrQualificationInvariant, g.GroupID, g.LeaderNode, leaderRep.State)
+					ErrQualificationInvariant, g.GroupID, g.LeaderNode, "")
+			}
+			if !sortedNodes[idx].State.Healthy() {
+				return fmt.Errorf("%w: group %q leader %q is not healthy (state=%q)",
+					ErrQualificationInvariant, g.GroupID, g.LeaderNode, sortedNodes[idx].State)
 			}
 		}
 	}
@@ -198,21 +242,49 @@ func VerifyPlanExecutionOrder(
 		return fmt.Errorf("%w: plan is not marked safe", ErrQualificationInvariant)
 	}
 
-	leaders := make(map[string]string, len(initialGroups))
-	groupReplicas := make(map[string][]string, len(initialGroups))
-	draining := make(map[string]bool)
-	upgraded := make(map[string]bool)
-	verified := make(map[string]bool)
-	for _, id := range plan.NodesAlreadyAtTarget {
-		upgraded[id] = true
-		verified[id] = true
-	}
-	for _, g := range initialGroups {
-		leaders[g.GroupID] = g.LeaderNode
-		groupReplicas[g.GroupID] = append([]string(nil), g.Replicas...)
+	var nodeIdx bytemap.Table[uint32]
+	var nodeFlags []uint8
+	internNode := func(id string) uint32 {
+		if idx, ok := nodeIdx.GetString(id); ok {
+			return idx
+		}
+		idx := uint32(len(nodeFlags))
+		nodeIdx.PutString(id, idx)
+		nodeFlags = append(nodeFlags, 0)
+		return idx
 	}
 
-	var drainOrder []string
+	var groupIdx bytemap.Table[uint32]
+	groups := make([]qualGroupState, 0, len(initialGroups))
+	totalReplicas := 0
+	for _, g := range initialGroups {
+		totalReplicas += len(g.Replicas)
+	}
+	replicaSlab := make([]uint32, 0, totalReplicas)
+
+	for _, id := range plan.NodesAlreadyAtTarget {
+		idx := internNode(id)
+		nodeFlags[idx] |= qualNodeUpgraded | qualNodeVerified
+	}
+	for _, g := range initialGroups {
+		leader := int32(-1)
+		if g.LeaderNode != "" {
+			leader = int32(internNode(g.LeaderNode))
+		}
+		start := len(replicaSlab)
+		for _, r := range g.Replicas {
+			replicaSlab = append(replicaSlab, internNode(r))
+		}
+		reps := replicaSlab[start:len(replicaSlab):len(replicaSlab)]
+		if gi, ok := groupIdx.GetString(g.GroupID); ok {
+			groups[gi] = qualGroupState{id: g.GroupID, leader: leader, replicas: reps}
+		} else {
+			groupIdx.PutString(g.GroupID, uint32(len(groups)))
+			groups = append(groups, qualGroupState{id: g.GroupID, leader: leader, replicas: reps})
+		}
+	}
+
+	drainOrder := make([]uint32, 0, len(plan.NodeOrder))
 	finalized := false
 
 	for i, ev := range events {
@@ -227,65 +299,82 @@ func VerifyPlanExecutionOrder(
 			if ev.NodeID == ev.TransferTargetNode {
 				return fmt.Errorf("%w: event %d transfer_leader self-transfer on %q", ErrQualificationInvariant, i, ev.NodeID)
 			}
-			if cur, ok := leaders[ev.GroupID]; ok && cur != "" && cur != ev.NodeID {
-				return fmt.Errorf("%w: event %d transfer_leader from %q but current leader of %q is %q",
-					ErrQualificationInvariant, i, ev.NodeID, ev.GroupID, cur)
+			srcIdx := internNode(ev.NodeID)
+			dstIdx := internNode(ev.TransferTargetNode)
+			if gi, ok := groupIdx.GetString(ev.GroupID); ok {
+				g := &groups[gi]
+				if g.leader >= 0 && g.leader != int32(srcIdx) {
+					return fmt.Errorf("%w: event %d transfer_leader from %q but current leader of %q is not %q",
+						ErrQualificationInvariant, i, ev.NodeID, ev.GroupID, ev.NodeID)
+				}
+				if g.replicas != nil && !slices.Contains(g.replicas, dstIdx) {
+					return fmt.Errorf("%w: event %d transfer target %q is not a replica of %q",
+						ErrQualificationInvariant, i, ev.TransferTargetNode, ev.GroupID)
+				}
+				if nodeFlags[dstIdx]&qualNodeDraining != 0 {
+					return fmt.Errorf("%w: event %d transfer target %q is currently draining",
+						ErrQualificationInvariant, i, ev.TransferTargetNode)
+				}
+				g.leader = int32(dstIdx)
+			} else {
+				if nodeFlags[dstIdx]&qualNodeDraining != 0 {
+					return fmt.Errorf("%w: event %d transfer target %q is currently draining",
+						ErrQualificationInvariant, i, ev.TransferTargetNode)
+				}
+				groupIdx.PutString(ev.GroupID, uint32(len(groups)))
+				groups = append(groups, qualGroupState{id: ev.GroupID, leader: int32(dstIdx)})
 			}
-			if reps, ok := groupReplicas[ev.GroupID]; ok && !slices.Contains(reps, ev.TransferTargetNode) {
-				return fmt.Errorf("%w: event %d transfer target %q is not a replica of %q",
-					ErrQualificationInvariant, i, ev.TransferTargetNode, ev.GroupID)
-			}
-			if draining[ev.TransferTargetNode] {
-				return fmt.Errorf("%w: event %d transfer target %q is currently draining",
-					ErrQualificationInvariant, i, ev.TransferTargetNode)
-			}
-			leaders[ev.GroupID] = ev.TransferTargetNode
 
 		case StepActionDrainNode:
 			if ev.NodeID == "" {
 				return fmt.Errorf("%w: event %d drain_node missing node_id", ErrQualificationInvariant, i)
 			}
-			for gID, leader := range leaders {
-				if leader == ev.NodeID {
+			nIdx := internNode(ev.NodeID)
+			for gi := range groups {
+				if groups[gi].leader == int32(nIdx) {
 					return fmt.Errorf("%w: event %d drained leader %q of group %q without prior transfer_leader",
-						ErrQualificationInvariant, i, ev.NodeID, gID)
+						ErrQualificationInvariant, i, ev.NodeID, groups[gi].id)
 				}
 			}
-			draining[ev.NodeID] = true
-			for gID, reps := range groupReplicas {
-				if !slices.Contains(reps, ev.NodeID) {
+			nodeFlags[nIdx] |= qualNodeDraining
+			for gi := range groups {
+				g := &groups[gi]
+				if !slices.Contains(g.replicas, nIdx) {
 					continue
 				}
-				quorum := len(reps)/2 + 1
+				quorum := len(g.replicas)/2 + 1
 				healthy := 0
-				for _, r := range reps {
-					if !draining[r] {
+				for _, r := range g.replicas {
+					if nodeFlags[r]&qualNodeDraining == 0 {
 						healthy++
 					}
 				}
 				if healthy < quorum {
 					return fmt.Errorf("%w: event %d draining %q dropped group %q healthy count to %d < quorum %d",
-						ErrQualificationInvariant, i, ev.NodeID, gID, healthy, quorum)
+						ErrQualificationInvariant, i, ev.NodeID, g.id, healthy, quorum)
 				}
 			}
-			drainOrder = append(drainOrder, ev.NodeID)
+			drainOrder = append(drainOrder, nIdx)
 
 		case StepActionUpgradeNode:
-			if !draining[ev.NodeID] {
+			nIdx := internNode(ev.NodeID)
+			if nodeFlags[nIdx]&qualNodeDraining == 0 {
 				return fmt.Errorf("%w: event %d upgrade_node %q without prior drain_node", ErrQualificationInvariant, i, ev.NodeID)
 			}
-			upgraded[ev.NodeID] = true
+			nodeFlags[nIdx] |= qualNodeUpgraded
 
 		case StepActionVerifyNode:
-			if !upgraded[ev.NodeID] {
+			nIdx := internNode(ev.NodeID)
+			if nodeFlags[nIdx]&qualNodeUpgraded == 0 {
 				return fmt.Errorf("%w: event %d verify_node %q without prior upgrade_node", ErrQualificationInvariant, i, ev.NodeID)
 			}
-			delete(draining, ev.NodeID)
-			verified[ev.NodeID] = true
+			nodeFlags[nIdx] &^= qualNodeDraining
+			nodeFlags[nIdx] |= qualNodeVerified
 
 		case StepActionFinalize:
 			for _, nodeID := range plan.NodeOrder {
-				if !verified[nodeID] {
+				nIdx, ok := nodeIdx.GetString(nodeID)
+				if !ok || nodeFlags[nIdx]&qualNodeVerified == 0 {
 					return fmt.Errorf("%w: event %d finalize attempted before node %q verified",
 						ErrQualificationInvariant, i, nodeID)
 				}
@@ -297,9 +386,16 @@ func VerifyPlanExecutionOrder(
 		}
 	}
 
-	if !slices.Equal(drainOrder, plan.NodeOrder) {
-		return fmt.Errorf("%w: executed drain order %v does not match planned order %v",
-			ErrQualificationInvariant, drainOrder, plan.NodeOrder)
+	if len(drainOrder) != len(plan.NodeOrder) {
+		return fmt.Errorf("%w: executed drain order length %d does not match planned order %v",
+			ErrQualificationInvariant, len(drainOrder), plan.NodeOrder)
+	}
+	for i, wantID := range plan.NodeOrder {
+		wantIdx, ok := nodeIdx.GetString(wantID)
+		if !ok || drainOrder[i] != wantIdx {
+			return fmt.Errorf("%w: executed drain order does not match planned order %v",
+				ErrQualificationInvariant, plan.NodeOrder)
+		}
 	}
 	if plan.TargetVersion.Compare(plan.ActiveVersion) > 0 && !finalized {
 		return fmt.Errorf("%w: rolling upgrade trace never finalized target %s", ErrQualificationInvariant, plan.TargetVersion)
@@ -347,7 +443,7 @@ func VerifyDowngradeFencing(
 	if _, err := finalized.Prepare(
 		stalePeer.NodeVersion().BinaryVersion,
 		"downgrade-fence-check",
-		map[string]NodeVersionReport{localReport.NodeID: localReport},
+		[]NodeVersionReport{localReport},
 		time.Now().UTC(),
 	); !errors.Is(err, ErrVersionDowngrade) {
 		return fmt.Errorf("%w: Prepare(downgrade %s -> %s) = %v, want ErrVersionDowngrade",

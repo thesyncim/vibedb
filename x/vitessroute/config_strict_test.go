@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/distribution"
 )
 
 func TestLoadKeyspaceStrictJSONEnvelope(t *testing.T) {
@@ -67,6 +69,23 @@ func BenchmarkLoadKeyspaceStrictJSON(b *testing.B) {
 		}
 	})
 	b.Run("encoding-json-former", func(b *testing.B) {
+		type rawColumnVindex struct {
+			Column  string   `json:"column"`
+			Columns []string `json:"columns"`
+			Name    string   `json:"name"`
+		}
+		type rawTable struct {
+			ColumnVindexes []rawColumnVindex `json:"column_vindexes"`
+		}
+		type rawVindex struct {
+			Type   string            `json:"type"`
+			Params map[string]string `json:"params"`
+		}
+		type rawKeyspace struct {
+			Sharded  *bool                `json:"sharded"`
+			Vindexes map[string]rawVindex `json:"vindexes"`
+			Tables   map[string]rawTable  `json:"tables"`
+		}
 		b.ReportAllocs()
 		for b.Loop() {
 			decoder := json.NewDecoder(bytes.NewReader(data))
@@ -78,11 +97,19 @@ func BenchmarkLoadKeyspaceStrictJSON(b *testing.B) {
 			if decoder.More() {
 				b.Fatal("trailing data")
 			}
-			keyspace, err := buildKeyspace(raw)
-			if err != nil {
-				b.Fatal(err)
+			ks := &Keyspace{}
+			ks.vindexIdx.Reserve(len(raw.Vindexes))
+			ks.mappers = make([]distribution.Mapper, 0, len(raw.Vindexes))
+			for name := range raw.Vindexes {
+				ks.vindexIdx.PutString(name, uint32(len(ks.mappers)))
+				ks.mappers = append(ks.mappers, NewXXHashMapper())
 			}
-			benchmarkKeyspaceSink = keyspace
+			ks.tableIdx.Reserve(len(raw.Tables))
+			for tname, t := range raw.Tables {
+				idx, _ := ks.vindexIdx.GetString(t.ColumnVindexes[0].Name)
+				ks.tableIdx.PutString(tname, idx)
+			}
+			benchmarkKeyspaceSink = ks
 		}
 	})
 }

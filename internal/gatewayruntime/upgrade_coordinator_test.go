@@ -63,10 +63,10 @@ func TestUpgradeStateStoresCASPersistenceAndCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	peersV10 := map[string]clusterversion.NodeVersionReport{
-		"n1": {NodeID: "n1", MinVersion: clusterversion.V1_0, MaxVersion: clusterversion.V1_0, BinaryVersion: clusterversion.V1_0, State: clusterversion.NodeStateReady},
-		"n2": {NodeID: "n2", MinVersion: clusterversion.V1_0, MaxVersion: clusterversion.V1_0, BinaryVersion: clusterversion.V1_0, State: clusterversion.NodeStateReady},
-		"n3": {NodeID: "n3", MinVersion: clusterversion.V1_0, MaxVersion: clusterversion.V1_0, BinaryVersion: clusterversion.V1_0, State: clusterversion.NodeStateReady},
+	peersV10 := []clusterversion.NodeVersionReport{
+		{NodeID: "n1", MinVersion: clusterversion.V1_0, MaxVersion: clusterversion.V1_0, BinaryVersion: clusterversion.V1_0, State: clusterversion.NodeStateReady},
+		{NodeID: "n2", MinVersion: clusterversion.V1_0, MaxVersion: clusterversion.V1_0, BinaryVersion: clusterversion.V1_0, State: clusterversion.NodeStateReady},
+		{NodeID: "n3", MinVersion: clusterversion.V1_0, MaxVersion: clusterversion.V1_0, BinaryVersion: clusterversion.V1_0, State: clusterversion.NodeStateReady},
 	}
 	prepState, err := initState.Prepare(clusterversion.V1_1, "test", peersV10, now.Add(time.Second))
 	if err != nil {
@@ -100,10 +100,10 @@ func TestUpgradeStateStoresCASPersistenceAndCorruption(t *testing.T) {
 			t.Fatalf("stale CAS = (%v, %+v, %v)", swapped, obs, err)
 		}
 		// Store-level active version downgrade refusal.
-		peersV11 := map[string]clusterversion.NodeVersionReport{
-			"n1": {NodeID: "n1", MinVersion: clusterversion.V1_0, MaxVersion: clusterversion.V1_1, BinaryVersion: clusterversion.V1_1, State: clusterversion.NodeStateReady},
-			"n2": {NodeID: "n2", MinVersion: clusterversion.V1_0, MaxVersion: clusterversion.V1_1, BinaryVersion: clusterversion.V1_1, State: clusterversion.NodeStateReady},
-			"n3": {NodeID: "n3", MinVersion: clusterversion.V1_0, MaxVersion: clusterversion.V1_1, BinaryVersion: clusterversion.V1_1, State: clusterversion.NodeStateReady},
+		peersV11 := []clusterversion.NodeVersionReport{
+			{NodeID: "n1", MinVersion: clusterversion.V1_0, MaxVersion: clusterversion.V1_1, BinaryVersion: clusterversion.V1_1, State: clusterversion.NodeStateReady},
+			{NodeID: "n2", MinVersion: clusterversion.V1_0, MaxVersion: clusterversion.V1_1, BinaryVersion: clusterversion.V1_1, State: clusterversion.NodeStateReady},
+			{NodeID: "n3", MinVersion: clusterversion.V1_0, MaxVersion: clusterversion.V1_1, BinaryVersion: clusterversion.V1_1, State: clusterversion.NodeStateReady},
 		}
 		finalState, err := prepState.Finalize(peersV11, now.Add(2*time.Second))
 		if err != nil {

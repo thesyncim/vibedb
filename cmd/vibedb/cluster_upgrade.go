@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"sort"
 	"strings"
 	"time"
 
@@ -231,7 +230,7 @@ func printUpgradeStatus(w io.Writer, resp gatewayruntime.UpgradeStatusResponse) 
 	}
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "features:       %s\n", strings.Join(resp.EnabledFeatures, ", "))
-	printPeerMap(w, resp.State.NodeVersions)
+	printPeerReports(w, resp.State.NodeVersions)
 	if len(resp.PendingSteps) > 0 {
 		fmt.Fprintf(w, "pending_steps:  %d\n", len(resp.PendingSteps))
 		for _, step := range resp.PendingSteps {
@@ -269,20 +268,11 @@ func printUpgradeState(w io.Writer, op string, state clusterversion.ClusterUpgra
 	if state.AbortReason != "" {
 		fmt.Fprintf(w, "abort_reason:   %s\n", state.AbortReason)
 	}
-	printPeerMap(w, state.NodeVersions)
+	printPeerReports(w, state.NodeVersions)
 }
 
-func printPeerMap(w io.Writer, peers map[string]clusterversion.NodeVersionReport) {
-	if len(peers) == 0 {
-		return
-	}
-	ids := make([]string, 0, len(peers))
-	for id := range peers {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		p := peers[id]
+func printPeerReports(w io.Writer, peers []clusterversion.NodeVersionReport) {
+	for _, p := range peers {
 		fmt.Fprintf(w, "node:           %s window=%s..%s binary=%s state=%s\n",
 			p.NodeID, p.MinVersion, p.MaxVersion, p.BinaryVersion, p.State)
 	}

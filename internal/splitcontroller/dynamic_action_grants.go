@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"slices"
 	"sync"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // DynamicShardActionGrants is the bounded serving index populated only after
@@ -188,21 +188,37 @@ type AdmittedShardExecutorActivation interface {
 // the live action dispatcher. The factory receives the already-authenticated
 // Plan and may bind only local manifest-owned observers/executors.
 type BoundPlanAdmissionBinder struct {
-	mu      sync.Mutex
-	factory PlanAdmissionGrantFactory
-	grants  *DynamicShardActionGrants
-	active  map[OperationID]boundPlanAdmission
-	limit   int
-	closed  bool
+	mu          sync.Mutex
+	factory     PlanAdmissionGrantFactory
+	grants      *DynamicShardActionGrants
+	activeIdx   bytemap.Table[uint32]
+	active      []boundPlanAdmission
+	leases      []leaseSlot
+	registries  []registrySlot
+	activations []AdmittedShardExecutorActivation
+	limit       int
+	closed      bool
+}
+
+type leaseSlot struct {
+	lease *RuntimeStoreLease
+	prev  int32
+}
+
+type registrySlot struct {
+	registry *RuntimeStoreRegistry
+	prev     int32
 }
 
 type boundPlanAdmission struct {
+	operation         OperationID
 	digest            [32]byte
 	catalogGeneration uint64
 	catalogDigest     [32]byte
-	leases            []*RuntimeStoreLease
-	registries        []*RuntimeStoreRegistry
-	activations       []AdmittedShardExecutorActivation
+	leaseHead         int32
+	regHead           int32
+	actOff            uint32
+	actLen            uint32
 }
 
 func NewBoundPlanAdmissionBinder(
@@ -213,6 +229,69 @@ func NewBoundPlanAdmissionBinder(
 		return nil, ErrRemoteExecution
 	}
 	return &BoundPlanAdmissionBinder{factory: factory, grants: grants}, nil
+}
+
+func (binder *BoundPlanAdmissionBinder) pushLeases(head int32, leases []*RuntimeStoreLease) int32 {
+	for _, lease := range leases {
+		next := int32(len(binder.leases))
+		binder.leases = append(binder.leases, leaseSlot{lease: lease, prev: head})
+		head = next
+	}
+	return head
+}
+
+func (binder *BoundPlanAdmissionBinder) pushRegistries(head int32, leases []*RuntimeStoreLease) int32 {
+	for _, lease := range leases {
+		if lease == nil || lease.registry == nil {
+			continue
+		}
+		dup := false
+		for cur := head; cur >= 0; cur = binder.registries[cur].prev {
+			if binder.registries[cur].registry == lease.registry {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		next := int32(len(binder.registries))
+		binder.registries = append(binder.registries, registrySlot{registry: lease.registry, prev: head})
+		head = next
+	}
+	return head
+}
+
+func (binder *BoundPlanAdmissionBinder) pushActivations(grants []ShardActionGrant) (off, length uint32) {
+	start := len(binder.activations)
+	for index := range grants {
+		if activation, ok := grants[index].Executor.(AdmittedShardExecutorActivation); ok {
+			binder.activations = append(binder.activations, activation)
+		}
+	}
+	return uint32(start), uint32(len(binder.activations) - start)
+}
+
+func (binder *BoundPlanAdmissionBinder) removeActiveLocked(idx uint32) {
+	last := len(binder.active) - 1
+	removedOp := binder.active[idx].operation
+	binder.activeIdx.Delete(removedOp[:])
+	if int(idx) != last {
+		moved := binder.active[last]
+		binder.active[idx] = moved
+		binder.activeIdx.Put(moved.operation[:], idx)
+	}
+	binder.active[last] = boundPlanAdmission{}
+	binder.active = binder.active[:last]
+	if len(binder.active) == 0 {
+		clear(binder.leases)
+		binder.leases = binder.leases[:0]
+		clear(binder.registries)
+		binder.registries = binder.registries[:0]
+		clear(binder.activations)
+		binder.activations = binder.activations[:0]
+		binder.activeIdx.Reset()
+	}
 }
 
 func (binder *BoundPlanAdmissionBinder) BindPlanAdmission(
@@ -229,11 +308,12 @@ func (binder *BoundPlanAdmissionBinder) BindPlanAdmission(
 	if binder.closed {
 		return ErrRemoteExecution
 	}
-	if binder.active == nil {
+	if binder.limit == 0 {
 		binder.limit = binder.grants.limit
-		binder.active = make(map[OperationID]boundPlanAdmission, min(binder.limit, 64))
 	}
-	if current, found := binder.active[admission.Operation]; found {
+	op := admission.Operation
+	if idx, found := binder.activeIdx.Get(op[:]); found {
+		current := &binder.active[idx]
 		if current.digest != admission.PlanDigest ||
 			admission.CatalogGeneration < current.catalogGeneration ||
 			admission.CatalogGeneration == current.catalogGeneration &&
@@ -253,13 +333,10 @@ func (binder *BoundPlanAdmissionBinder) BindPlanAdmission(
 		); err != nil {
 			return err
 		}
-		binder.active[admission.Operation] = boundPlanAdmission{
-			digest: admission.PlanDigest, catalogGeneration: admission.CatalogGeneration,
-			catalogDigest: admission.CatalogDigest,
-			leases:        append(append([]*RuntimeStoreLease(nil), current.leases...), leases...),
-			registries:    mergeAdmissionRegistries(current.registries, leases),
-			activations:   current.activations,
-		}
+		current.catalogGeneration = admission.CatalogGeneration
+		current.catalogDigest = admission.CatalogDigest
+		current.leaseHead = binder.pushLeases(current.leaseHead, leases)
+		current.regHead = binder.pushRegistries(current.regHead, leases)
 		return nil
 	}
 	if len(binder.active) == binder.limit {
@@ -299,13 +376,19 @@ func (binder *BoundPlanAdmissionBinder) BindPlanAdmission(
 			return errors.Join(ErrRemoteExecution, err)
 		}
 	}
-	binder.active[admission.Operation] = boundPlanAdmission{
-		digest: admission.PlanDigest, catalogGeneration: admission.CatalogGeneration,
-		catalogDigest: admission.CatalogDigest,
-		leases:        append([]*RuntimeStoreLease(nil), leases...),
-		registries:    mergeAdmissionRegistries(nil, leases),
-		activations:   admittedExecutorActivations(created),
-	}
+	actOff, actLen := binder.pushActivations(created)
+	idx := uint32(len(binder.active))
+	binder.active = append(binder.active, boundPlanAdmission{
+		operation:         op,
+		digest:            admission.PlanDigest,
+		catalogGeneration: admission.CatalogGeneration,
+		catalogDigest:     admission.CatalogDigest,
+		leaseHead:         binder.pushLeases(-1, leases),
+		regHead:           binder.pushRegistries(-1, leases),
+		actOff:            actOff,
+		actLen:            actLen,
+	})
+	binder.activeIdx.Put(op[:], idx)
 	return nil
 }
 
@@ -323,26 +406,25 @@ func (binder *BoundPlanAdmissionBinder) Close() error {
 	}
 	binder.closed = true
 	var result error
-	for operation, current := range binder.active {
-		binder.grants.retire(operation, current.digest)
-		for _, activation := range current.activations {
+	for i := range binder.active {
+		current := binder.active[i]
+		binder.grants.retire(current.operation, current.digest)
+		for _, activation := range binder.activations[current.actOff : current.actOff+current.actLen] {
 			result = errors.Join(result, activation.AbortAdmittedShardExecutor())
 		}
-		for _, lease := range current.leases {
-			result = errors.Join(result, lease.Release())
+		for cur := current.leaseHead; cur >= 0; cur = binder.leases[cur].prev {
+			result = errors.Join(result, binder.leases[cur].lease.Release())
 		}
 	}
 	clear(binder.active)
-	return result
-}
-
-func admittedExecutorActivations(grants []ShardActionGrant) []AdmittedShardExecutorActivation {
-	result := make([]AdmittedShardExecutorActivation, 0, len(grants))
-	for index := range grants {
-		if activation, ok := grants[index].Executor.(AdmittedShardExecutorActivation); ok {
-			result = append(result, activation)
-		}
-	}
+	binder.active = binder.active[:0]
+	clear(binder.leases)
+	binder.leases = binder.leases[:0]
+	clear(binder.registries)
+	binder.registries = binder.registries[:0]
+	clear(binder.activations)
+	binder.activations = binder.activations[:0]
+	binder.activeIdx.Reset()
 	return result
 }
 
@@ -358,18 +440,20 @@ func (binder *BoundPlanAdmissionBinder) retire(
 	}
 	binder.mu.Lock()
 	defer binder.mu.Unlock()
-	current, found := binder.active[operation]
+	idx, found := binder.activeIdx.Get(operation[:])
 	if !found {
 		return nil
 	}
+	current := binder.active[idx]
 	if current.digest != digest {
 		return ErrRemoteExecution
 	}
 	var releaseErr error
-	for _, activation := range current.activations {
+	for _, activation := range binder.activations[current.actOff : current.actOff+current.actLen] {
 		releaseErr = errors.Join(releaseErr, activation.AbortAdmittedShardExecutor())
 	}
-	for _, lease := range current.leases {
+	for cur := current.leaseHead; cur >= 0; cur = binder.leases[cur].prev {
+		lease := binder.leases[cur].lease
 		if lease == nil {
 			releaseErr = errors.Join(releaseErr, ErrRemoteExecution)
 			continue
@@ -377,7 +461,8 @@ func (binder *BoundPlanAdmissionBinder) retire(
 		releaseErr = errors.Join(releaseErr, lease.Release())
 	}
 	if releaseErr == nil {
-		for _, registry := range current.registries {
+		for cur := current.regHead; cur >= 0; cur = binder.registries[cur].prev {
+			registry := binder.registries[cur].registry
 			if registry == nil || registry.authority == nil {
 				continue
 			}
@@ -387,7 +472,7 @@ func (binder *BoundPlanAdmissionBinder) retire(
 			}
 		}
 		if releaseErr == nil {
-			delete(binder.active, operation)
+			binder.removeActiveLocked(idx)
 		}
 	}
 	return releaseErr
@@ -403,26 +488,28 @@ func (binder *BoundPlanAdmissionBinder) retireCertified(
 	}
 	binder.mu.Lock()
 	defer binder.mu.Unlock()
-	current, found := binder.active[operation]
+	idx, found := binder.activeIdx.Get(operation[:])
 	if !found {
 		return nil
 	}
+	current := binder.active[idx]
 	if current.digest != digest || current.catalogGeneration != catalogGeneration ||
 		current.catalogDigest != catalogDigest {
 		return ErrRemoteExecution
 	}
 	binder.grants.retire(operation, digest)
 	var result error
-	for _, activation := range current.activations {
+	for _, activation := range binder.activations[current.actOff : current.actOff+current.actLen] {
 		result = errors.Join(result, activation.AbortAdmittedShardExecutor())
 	}
-	for _, lease := range current.leases {
-		result = errors.Join(result, lease.Release())
+	for cur := current.leaseHead; cur >= 0; cur = binder.leases[cur].prev {
+		result = errors.Join(result, binder.leases[cur].lease.Release())
 	}
 	if result != nil {
 		return result
 	}
-	for _, registry := range current.registries {
+	for cur := current.regHead; cur >= 0; cur = binder.registries[cur].prev {
+		registry := binder.registries[cur].registry
 		if registry == nil {
 			return ErrRemoteExecution
 		}
@@ -431,7 +518,7 @@ func (binder *BoundPlanAdmissionBinder) retireCertified(
 			return result
 		}
 	}
-	delete(binder.active, operation)
+	binder.removeActiveLocked(idx)
 	return nil
 }
 
@@ -448,28 +535,16 @@ func (binder *BoundPlanAdmissionBinder) validateCertifiedRetirement(
 	}
 	binder.mu.Lock()
 	defer binder.mu.Unlock()
-	current, found := binder.active[operation]
+	idx, found := binder.activeIdx.Get(operation[:])
 	if !found {
 		return nil
 	}
+	current := binder.active[idx]
 	if current.digest != digest || current.catalogGeneration != catalogGeneration ||
 		current.catalogDigest != catalogDigest {
 		return ErrRemoteExecution
 	}
 	return nil
-}
-
-func mergeAdmissionRegistries(
-	current []*RuntimeStoreRegistry, leases []*RuntimeStoreLease,
-) []*RuntimeStoreRegistry {
-	result := append([]*RuntimeStoreRegistry(nil), current...)
-	for _, lease := range leases {
-		if lease == nil || lease.registry == nil || slices.Contains(result, lease.registry) {
-			continue
-		}
-		result = append(result, lease.registry)
-	}
-	return result
 }
 
 func validShardActionGrant(grant ShardActionGrant) bool {
