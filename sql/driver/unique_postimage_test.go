@@ -191,11 +191,13 @@ func TestSota9TransactionAndStagedUnique(t *testing.T) {
 	t.Run("tx_unique_image_single_staged", func(t *testing.T) {
 		state := &txTable{}
 		doc := []byte(`{"id":50,"email":"s@example.com"}`)
-		post, affected := transactionUniqueImage(state, []stagedTxMutation{{key: "k50", document: doc}})
+		var postBuf [4]seedDocument
+		var keyBuf [4]string
+		post, affected := transactionUniqueImageInto(postBuf[:0], keyBuf[:0], state, []stagedTxMutation{{key: "k50", document: doc}})
 		if len(post) != 1 || post[0].key != "k50" || len(affected) != 1 || affected[0] != "k50" {
 			t.Fatalf("unexpected single insert image: post=%v affected=%v", post, affected)
 		}
-		post, affected = transactionUniqueImage(state, []stagedTxMutation{{key: "k50", remove: true}})
+		post, affected = transactionUniqueImageInto(postBuf[:0], keyBuf[:0], state, []stagedTxMutation{{key: "k50", remove: true}})
 		if len(post) != 0 || len(affected) != 1 || affected[0] != "k50" {
 			t.Fatalf("unexpected single remove image: post=%v affected=%v", post, affected)
 		}

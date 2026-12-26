@@ -705,7 +705,7 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 		return s, nil
 	}
 
-	var selfSeedByKey map[string][]byte
+	var selfSeedKeys *bytemap.Set
 	var rawBuf [store.MaxIndexColumns][]byte
 	var keyStack [128]byte
 	var workspace durable.IndexWorkspace
@@ -739,10 +739,10 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 		var selfUniqueTuples *bytemap.Set
 		if isSelf {
 			if isPK {
-				if selfSeedByKey == nil {
-					selfSeedByKey = make(map[string][]byte, len(seeds))
+				if selfSeedKeys == nil {
+					selfSeedKeys = bytemap.NewSet(len(seeds))
 					for i := range seeds {
-						selfSeedByKey[seeds[i].key] = seeds[i].document
+						selfSeedKeys.AddString(seeds[i].key)
 					}
 				}
 			} else {
@@ -785,10 +785,8 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 				if !ok {
 					return fmt.Errorf("%w: constraint %q on table %q: invalid key value", ErrForeignKeyViolation, fk.Name, childName)
 				}
-				if isSelf {
-					if _, inBatch := selfSeedByKey[byteview.String(keyBytes)]; inBatch {
-						continue
-					}
+				if isSelf && selfSeedKeys.Has(keyBytes) {
+					continue
 				}
 				var exists bool
 				if direct && parentTable.collection != nil {
@@ -957,8 +955,9 @@ type fkPlannedEdit struct {
 }
 
 type fkMatchedRow struct {
-	key string
-	doc []byte
+	keyOff uint32
+	keyLen uint32
+	doc    []byte
 }
 
 // fkMutationPlan stages a primary mutation and all recursively cascaded
@@ -982,10 +981,8 @@ type fkMutationPlan struct {
 	commitWritesInline [4]sota6CommitWrite
 	commitWritesN      int
 	commitWrites       map[string]*txWriteSet
-	snapshots          map[string]*durable.Snapshot
-	edits              map[string]map[string]*fkPlannedEdit
-	editOrder          map[string][]string
-	dirtyTables        []string
+	tables             []fkTablePlan
+	tableIdx           map[string]int // lazily created when len(tables) > fkTableIndexThreshold
 	scratch            fkPlanScratch
 	insertTape         []vibejson.IndexEntry
 }
@@ -1053,8 +1050,9 @@ func (p *fkMutationPlan) txPendingCount(tableName string) int {
 // effectiveDoc returns the current visible document for (tableName, key)
 // observing plan edits -> tx pending overlay -> committed snapshot.
 func (p *fkMutationPlan) effectiveDoc(tableName, key string) ([]byte, bool, error) {
-	if tableEdits := p.edits[tableName]; tableEdits != nil {
-		if ed, ok := tableEdits[key]; ok {
+	if tp := p.tablePlan(tableName); tp != nil {
+		if idx := tp.findEditString(key); idx >= 0 {
+			ed := &tp.edits[idx]
 			if ed.remove {
 				return nil, false, nil
 			}
@@ -1081,7 +1079,7 @@ func (p *fkMutationPlan) effectiveDoc(tableName, key string) ([]byte, bool, erro
 	if err != nil {
 		return nil, false, err
 	}
-	raw, found, err := snapshotAppendRawForTable(tbl, snap, nil, []byte(key))
+	raw, found, err := snapshotAppendRawForTable(tbl, snap, nil, byteview.Bytes(key))
 	if err != nil || !found {
 		return nil, false, err
 	}
@@ -1089,31 +1087,23 @@ func (p *fkMutationPlan) effectiveDoc(tableName, key string) ([]byte, bool, erro
 }
 
 func (p *fkMutationPlan) recordEdit(tableName, key string, oldDoc, newDoc []byte, remove, existed bool) {
-	tableEdits := p.edits[tableName]
-	if tableEdits == nil {
-		tableEdits = p.initEdits(tableName)
-		p.dirtyTables = append(p.dirtyTables, tableName)
-	}
-	if existing, ok := tableEdits[key]; ok {
-		existing.newDoc = newDoc
-		existing.remove = remove
-		existing.stored = false
-		return
-	}
-	ed := p.nextEdit()
-	tableEdits[key] = ed
-	*ed = fkPlannedEdit{
-		oldDoc:  oldDoc,
-		newDoc:  newDoc,
-		remove:  remove,
-		existed: existed,
-	}
-	p.editOrder[tableName] = append(p.editOrder[tableName], key)
+	tp := p.ensureTablePlan(tableName)
+	tp.upsertEdit(byteview.Bytes(key), oldDoc, newDoc, remove, existed, false)
+}
+
+func (p *fkMutationPlan) recordEditBytes(tableName string, key, oldDoc, newDoc []byte, remove, existed bool) {
+	tp := p.ensureTablePlan(tableName)
+	tp.upsertEdit(key, oldDoc, newDoc, remove, existed, false)
+}
+
+func (p *fkMutationPlan) recordStoredEdit(tableName, key string, oldDoc, newDoc []byte, remove, existed bool) {
+	tp := p.ensureTablePlan(tableName)
+	tp.upsertEdit(byteview.Bytes(key), oldDoc, newDoc, remove, existed, true)
 }
 
 func (p *fkMutationPlan) isKeyShadowed(tableName, key string) bool {
-	if tableEdits := p.edits[tableName]; tableEdits != nil {
-		if _, ok := tableEdits[key]; ok {
+	if tp := p.tablePlan(tableName); tp != nil {
+		if tp.findEditString(key) >= 0 {
 			return true
 		}
 	}
@@ -1142,15 +1132,15 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 		if !ok {
 			return false, nil
 		}
-		keyStr := string(keyBytes)
+		keyStr := byteview.String(keyBytes)
 		if p.tx != nil && p.tx.isolation == IsolationSerializable {
 			if st := p.tx.tables[parentName]; st != nil {
 				p.tx.trackSerializablePointRead(st, keyStr)
 			}
 		}
-		if tableEdits := p.edits[parentName]; tableEdits != nil {
-			if ed, found := tableEdits[keyStr]; found {
-				return !ed.remove, nil
+		if tp := p.tablePlan(parentName); tp != nil {
+			if idx := tp.findEdit(keyBytes); idx >= 0 {
+				return !tp.edits[idx].remove, nil
 			}
 		}
 		if pending := p.txPending(parentName); pending != nil {
@@ -1195,8 +1185,10 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 	}
 
 	// 1. Check plan edits first.
-	if tableEdits := p.edits[parentName]; len(tableEdits) > 0 {
-		for _, ed := range tableEdits {
+	parentPlan := p.tablePlan(parentName)
+	if parentPlan != nil && len(parentPlan.edits) > 0 {
+		for i := range parentPlan.edits {
+			ed := &parentPlan.edits[i]
 			if ed.remove {
 				continue
 			}
@@ -1211,16 +1203,13 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 	}
 	// 2. Check tx pending overlay (excluding keys overridden by plan edits).
 	if pending := p.txPending(parentName); pending != nil && pending.count() > 0 {
-		tableEdits := p.edits[parentName]
 		for wi := range pending.count() {
 			k, m := pending.at(wi)
 			if m.remove {
 				continue
 			}
-			if tableEdits != nil {
-				if _, overridden := tableEdits[k]; overridden {
-					continue
-				}
+			if parentPlan != nil && parentPlan.findEditString(k) >= 0 {
+				continue
 			}
 			matched, err := docMatches(m.document())
 			if err != nil {
@@ -1263,7 +1252,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 	if len(masks) == 0 {
 		return false, nil
 	}
-	hasOverlay := len(p.edits[parentName]) > 0 || p.txPendingCount(parentName) > 0
+	hasOverlay := p.tableEditsLen(parentName) > 0 || p.txPendingCount(parentName) > 0
 	if !hasOverlay {
 		for _, m := range masks {
 			if m.Bits != 0 {
@@ -1330,7 +1319,7 @@ func (p *fkMutationPlan) scanReferencingChildren(
 		if !ok {
 			return nil, nil
 		}
-		pkStr := string(pkBytes)
+		pkStr := byteview.String(pkBytes)
 		if p.tx != nil && p.tx.isolation == IsolationSerializable {
 			if st := p.tx.tables[childName]; st != nil {
 				p.tx.trackSerializablePointRead(st, pkStr)
@@ -1343,7 +1332,9 @@ func (p *fkMutationPlan) scanReferencingChildren(
 		if existsOnly {
 			return nil, errFKMatch
 		}
-		return []fkMatchedRow{{key: pkStr, doc: bytes.Clone(doc)}}, nil
+		start := len(p.scratch.children)
+		p.scratch.children = p.appendMatchRow(p.scratch.children, pkBytes, bytes.Clone(doc))
+		return p.scratch.children[start:len(p.scratch.children):len(p.scratch.children)], nil
 	}
 	if p.tx != nil && p.tx.isolation == IsolationSerializable {
 		if st := p.tx.tables[childName]; st != nil {
@@ -1401,7 +1392,7 @@ func (p *fkMutationPlan) scanReferencingChildren(
 		if existsOnly {
 			return errFKMatch
 		}
-		matched = append(matched, fkMatchedRow{key: string(key), doc: bytes.Clone(doc)})
+		matched = p.appendMatchRow(matched, key, bytes.Clone(doc))
 		return nil
 	}
 	if snap != nil {
@@ -1434,17 +1425,15 @@ func (p *fkMutationPlan) scanReferencingChildren(
 	}
 
 	// 2. Check tx pending overlay (skipping keys overridden by plan edits).
+	childPlan := p.tablePlan(childName)
 	if pending := p.txPending(childName); pending != nil && pending.count() > 0 {
-		tableEdits := p.edits[childName]
 		for wi := range pending.count() {
 			k, m := pending.at(wi)
 			if m.remove {
 				continue
 			}
-			if tableEdits != nil {
-				if _, overridden := tableEdits[k]; overridden {
-					continue
-				}
+			if childPlan != nil && childPlan.findEditString(k) >= 0 {
+				continue
 			}
 			ok, err := docMatches(m.document())
 			if err != nil {
@@ -1454,16 +1443,16 @@ func (p *fkMutationPlan) scanReferencingChildren(
 				if existsOnly {
 					return nil, errFKMatch
 				}
-				matched = append(matched, fkMatchedRow{key: k, doc: bytes.Clone(m.document())})
+				matched = p.appendMatchRow(matched, byteview.Bytes(k), bytes.Clone(m.document()))
 			}
 		}
 	}
 
 	// 3. Check plan edits (e.g. rows inserted/updated earlier in this cascade or statement).
-	if tableEdits := p.edits[childName]; len(tableEdits) > 0 {
-		for _, k := range p.editOrder[childName] {
-			ed := tableEdits[k]
-			if ed == nil || ed.remove {
+	if childPlan != nil && len(childPlan.edits) > 0 {
+		for i := range childPlan.edits {
+			ed := &childPlan.edits[i]
+			if ed.remove {
 				continue
 			}
 			ok, err := docMatches(ed.newDoc)
@@ -1474,7 +1463,7 @@ func (p *fkMutationPlan) scanReferencingChildren(
 				if existsOnly {
 					return nil, errFKMatch
 				}
-				matched = append(matched, fkMatchedRow{key: k, doc: bytes.Clone(ed.newDoc)})
+				matched = p.appendMatchRow(matched, childPlan.Key(i), bytes.Clone(ed.newDoc))
 			}
 		}
 	}
@@ -1533,12 +1522,16 @@ func (p *fkMutationPlan) propagateDelete(
 			for _, child := range children {
 				// The match already owns the visible image. Only an earlier
 				// branch of this cascade can have changed it since the scan.
+				childKey := p.matchKeyBytes(child)
 				old := child.doc
-				if edit := p.edits[ref.childTable][child.key]; edit != nil {
-					if edit.remove {
-						continue
+				if tp := p.tablePlan(ref.childTable); tp != nil {
+					if idx := tp.findEdit(childKey); idx >= 0 {
+						edit := &tp.edits[idx]
+						if edit.remove {
+							continue
+						}
+						old = edit.newDoc
 					}
-					old = edit.newDoc
 				}
 				if hasDeleteTriggers(target.meta) {
 					if _, err := rewriteTriggerImagesInto(nil, target.meta, nil, old, sqlast.TriggerDelete, 0); err != nil {
@@ -1548,16 +1541,14 @@ func (p *fkMutationPlan) propagateDelete(
 						return err
 					}
 				}
-				p.recordEdit(ref.childTable, child.key, old, nil, true, true)
+				p.recordEditBytes(ref.childTable, childKey, old, nil, true, true)
 				if err := p.propagateDelete(ctx, ref.childTable, old, depth+1); err != nil {
 					return err
 				}
 			}
 		case fkActionSetNull:
-			nullVals := make([][]byte, len(ref.fk.Columns))
-			for i := range nullVals {
-				nullVals[i] = []byte("null")
-			}
+			var nullBuf [store.MaxIndexColumns][]byte
+			nullVals := fkNullValues(&nullBuf, len(ref.fk.Columns))
 			if err := p.applyChildColumnUpdatesBatch(ctx, ref.childTable, ref.fk.Columns, []fkChildUpdateGroup{{children: children, newRawVals: nullVals}}, depth+1); err != nil {
 				return err
 			}
@@ -1676,10 +1667,8 @@ func (p *fkMutationPlan) propagateUpdateBatch(
 			case fkActionCascade:
 				var targetVals [][]byte
 				if newNull {
-					targetVals = make([][]byte, len(ref.fk.Columns))
-					for j := range targetVals {
-						targetVals[j] = []byte("null")
-					}
+					var nullBuf [store.MaxIndexColumns][]byte
+					targetVals = fkNullValues(&nullBuf, len(ref.fk.Columns))
 				} else {
 					if depth == 0 && len(updates) == 1 && len(newVals) <= len(p.scratch.single) {
 						// Child planning consumes the values before the next top-level reference.
@@ -1690,10 +1679,8 @@ func (p *fkMutationPlan) propagateUpdateBatch(
 				}
 				groups = append(groups, fkChildUpdateGroup{children: children, newRawVals: targetVals})
 			case fkActionSetNull:
-				nullVals := make([][]byte, len(ref.fk.Columns))
-				for j := range nullVals {
-					nullVals[j] = []byte("null")
-				}
+				var nullBuf [store.MaxIndexColumns][]byte
+				nullVals := fkNullValues(&nullBuf, len(ref.fk.Columns))
 				groups = append(groups, fkChildUpdateGroup{children: children, newRawVals: nullVals})
 			case fkActionSetDefault:
 				childTable, err := p.getTable(ref.childTable)
@@ -1736,27 +1723,36 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 		return err
 	}
 	type plannedChildWrite struct {
-		oldKey  string
-		newKey  string
-		curDoc  []byte
-		patched []byte
+		oldKeyOff uint32
+		oldKeyLen uint32
+		newKeyOff uint32
+		newKeyLen uint32
+		changed   bool
+		curDoc    []byte
+		patched   []byte
 	}
 	var firstWrites [4]plannedChildWrite
 	planned := firstWrites[:0]
-	var seenOld sota6SeenStrings
+	var seenOld sota6SeenTuples
+	defer func() {
+		if seenOld.overflow != nil {
+			seenOld.overflow = nil
+		}
+	}()
 	for _, g := range groups {
 		for _, child := range g.children {
-			if seenOld.has(child.key) {
+			childKey := p.matchKeyBytes(child)
+			if seenOld.has(childKey) {
 				continue
 			}
-			curDoc, present, err := p.effectiveDoc(childName, child.key)
+			curDoc, present, err := p.effectiveDoc(childName, byteview.String(childKey))
 			if err != nil {
 				return err
 			}
 			if !present {
 				continue
 			}
-			seenOld.add(child.key)
+			seenOld.add(childKey)
 			slot := -1
 			var oldBuf, patchBuf, rewriteBuf []byte
 			if p.memory != nil && p.scratch.ndocs < len(p.scratch.docs) {
@@ -1794,7 +1790,8 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 			if err := validateAfterBeforeRow(childTable.meta, patched, p.env.Clock); err != nil {
 				return err
 			}
-			newKey := child.key
+			var newKeyOff, newKeyLen uint32
+			changed := false
 			if p.memory == nil || !p.memory.tables[childName].syntheticPK {
 				if len(childTable.primaries) <= 1 {
 					var keyBuf [128]byte
@@ -1802,21 +1799,33 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 					if keyErr != nil {
 						return keyErr
 					}
-					if string(keyBytes) != child.key {
-						newKey = string(keyBytes)
+					if !bytes.Equal(keyBytes, childKey) {
+						changed = true
+						newKeyOff = uint32(len(p.scratch.matchKeys))
+						newKeyLen = uint32(len(keyBytes))
+						p.scratch.matchKeys = append(p.scratch.matchKeys, keyBytes...)
 					}
 				} else {
-					newKey, err = tableDocumentKey(childTable, patched, limits.MaxKeyBytes)
+					keyStr, keyErr := tableDocumentKey(childTable, patched, limits.MaxKeyBytes)
+					if keyErr != nil {
+						return keyErr
+					}
+					if keyStr != byteview.String(childKey) {
+						changed = true
+						newKeyOff = uint32(len(p.scratch.matchKeys))
+						newKeyLen = uint32(len(keyStr))
+						p.scratch.matchKeys = append(p.scratch.matchKeys, keyStr...)
+					}
 				}
 			}
-			if err != nil {
-				return err
-			}
 			planned = append(planned, plannedChildWrite{
-				oldKey:  child.key,
-				newKey:  newKey,
-				curDoc:  curDocClone,
-				patched: patched,
+				oldKeyOff: child.keyOff,
+				oldKeyLen: child.keyLen,
+				newKeyOff: newKeyOff,
+				newKeyLen: newKeyLen,
+				changed:   changed,
+				curDoc:    curDocClone,
+				patched:   patched,
 			})
 		}
 	}
@@ -1826,8 +1835,9 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 	// Phase 1: remove all old keys for rows whose primary key changed so that
 	// multi-row PK shifts (10->20, 20->30) and swaps (10<->20) do not collide.
 	for i := range planned {
-		if planned[i].newKey != planned[i].oldKey {
-			p.recordEdit(childName, planned[i].oldKey, planned[i].curDoc, nil, true, true)
+		if planned[i].changed {
+			oldKey := p.scratch.matchKeys[planned[i].oldKeyOff : planned[i].oldKeyOff+planned[i].oldKeyLen]
+			p.recordEditBytes(childName, oldKey, planned[i].curDoc, nil, true, true)
 		}
 	}
 	// Phase 2: write all updated rows, verifying no PK collision with surviving rows.
@@ -1835,15 +1845,17 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 	nextUpdates := firstUpdates[:0]
 	for i := range planned {
 		w := &planned[i]
-		if w.newKey != w.oldKey {
-			if _, exists, err := p.effectiveDoc(childName, w.newKey); err != nil {
+		if w.changed {
+			newKey := p.scratch.matchKeys[w.newKeyOff : w.newKeyOff+w.newKeyLen]
+			if _, exists, err := p.effectiveDoc(childName, byteview.String(newKey)); err != nil {
 				return err
 			} else if exists {
-				return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, w.newKey)
+				return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, string(newKey))
 			}
-			p.recordEdit(childName, w.newKey, nil, w.patched, false, false)
+			p.recordEditBytes(childName, newKey, nil, w.patched, false, false)
 		} else {
-			p.recordEdit(childName, w.oldKey, w.curDoc, w.patched, false, true)
+			oldKey := p.scratch.matchKeys[w.oldKeyOff : w.oldKeyOff+w.oldKeyLen]
+			p.recordEditBytes(childName, oldKey, w.curDoc, w.patched, false, true)
 		}
 		if hasTriggerActions(childTable.meta) {
 			if err := p.queueCascade(childTable.meta, sqlast.TriggerUpdate, w.curDoc, w.patched); err != nil {
@@ -1855,11 +1867,29 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 	return p.propagateUpdateBatch(ctx, childName, nextUpdates, depth)
 }
 
+func fkNullValues(buf *[store.MaxIndexColumns][]byte, n int) [][]byte {
+	if n <= len(buf) {
+		for i := range n {
+			buf[i] = jsonNullBytes
+		}
+		return buf[:n]
+	}
+	out := make([][]byte, n)
+	for i := range out {
+		out[i] = jsonNullBytes
+	}
+	return out
+}
+
 // validateAllFinalOutgoingFKs checks every non-removed document in the plan
 // against its table's outgoing foreign keys (observing the full final plan state).
 func (p *fkMutationPlan) validateAllFinalOutgoingFKs(ctx context.Context) error {
 	var rawBuf [store.MaxIndexColumns][]byte
-	for _, tableName := range p.dirtyTables {
+	for ti := range p.tables {
+		if len(p.tables[ti].edits) == 0 {
+			continue
+		}
+		tableName := p.tables[ti].name
 		t, err := p.getTable(tableName)
 		if err != nil {
 			return err
@@ -1867,18 +1897,17 @@ func (p *fkMutationPlan) validateAllFinalOutgoingFKs(ctx context.Context) error 
 		if t.meta == nil || len(t.meta.ForeignKeys) == 0 {
 			continue
 		}
-		tableEdits := p.edits[tableName]
 		for _, fk := range t.meta.ForeignKeys {
 			childPtrs, err := p.pointers(fk.Columns)
 			if err != nil {
 				return err
 			}
-			for _, key := range p.editOrder[tableName] {
+			for ei := range p.tables[ti].edits {
 				if err := contextCheckpoint(ctx); err != nil {
 					return err
 				}
-				ed := tableEdits[key]
-				if ed == nil || ed.remove {
+				ed := &p.tables[ti].edits[ei]
+				if ed.remove {
 					continue
 				}
 				rawVals, hasNull, err := extractFKRawValues(ed.newDoc, childPtrs, rawBuf[:0])
@@ -1904,7 +1933,14 @@ func (p *fkMutationPlan) validateAllFinalOutgoingFKs(ctx context.Context) error 
 // validateAllFinalUniqueConstraints checks unique indexes on every dirty table
 // in the plan (necessary when cascades update child rows).
 func (p *fkMutationPlan) validateAllFinalUniqueConstraints(ctx context.Context) error {
-	for _, tableName := range p.dirtyTables {
+	var stagedBuf [8]stagedTxMutation
+	var postBuf [8]seedDocument
+	var affBuf [8]string
+	for ti := range p.tables {
+		if len(p.tables[ti].edits) == 0 {
+			continue
+		}
+		tableName := p.tables[ti].name
 		t, err := p.getTable(tableName)
 		if err != nil {
 			return err
@@ -1912,14 +1948,17 @@ func (p *fkMutationPlan) validateAllFinalUniqueConstraints(ctx context.Context) 
 		if !tableHasUniqueIndexes(t) {
 			continue
 		}
-		tableEdits := p.edits[tableName]
+		tp := &p.tables[ti]
 		if p.tx != nil {
 			st := p.tx.tables[tableName]
-			staged := make([]stagedTxMutation, 0, len(tableEdits))
-			for _, key := range p.editOrder[tableName] {
-				ed := tableEdits[key]
+			staged := stagedBuf[:0]
+			if len(tp.edits) > len(stagedBuf) {
+				staged = make([]stagedTxMutation, 0, len(tp.edits))
+			}
+			for ei := range tp.edits {
+				ed := &tp.edits[ei]
 				staged = append(staged, stagedTxMutation{
-					key: key, document: ed.newDoc, remove: ed.remove,
+					key: tp.KeyString(ei), document: ed.newDoc, remove: ed.remove,
 				})
 			}
 			if err := validateTransactionUniqueStatement(ctx, st, staged); err != nil {
@@ -1930,13 +1969,19 @@ func (p *fkMutationPlan) validateAllFinalUniqueConstraints(ctx context.Context) 
 			if err != nil {
 				return err
 			}
-			var postimages []seedDocument
-			affected := make([]string, 0, len(tableEdits))
-			for _, key := range p.editOrder[tableName] {
-				ed := tableEdits[key]
-				affected = append(affected, key)
+			tp = &p.tables[ti]
+			postimages := postBuf[:0]
+			affected := affBuf[:0]
+			if len(tp.edits) > len(affBuf) {
+				affected = make([]string, 0, len(tp.edits))
+				postimages = make([]seedDocument, 0, len(tp.edits))
+			}
+			for ei := range tp.edits {
+				ed := &tp.edits[ei]
+				k := tp.KeyString(ei)
+				affected = append(affected, k)
 				if !ed.remove {
-					postimages = append(postimages, seedDocument{key: key, document: ed.newDoc})
+					postimages = append(postimages, seedDocument{key: k, document: ed.newDoc})
 				}
 			}
 			if len(postimages) > 0 {
@@ -1952,7 +1997,7 @@ func (p *fkMutationPlan) validateAllFinalUniqueConstraints(ctx context.Context) 
 // applyToTx validates all constraints and stages every dirty table's edits into
 // p.tx.tables atomically (nothing is staged if any check fails).
 func (p *fkMutationPlan) applyToTx(ctx context.Context) error {
-	if p.tx == nil || len(p.dirtyTables) == 0 {
+	if p.tx == nil || !p.hasDirtyTables() {
 		return nil
 	}
 	if err := p.validateAllFinalOutgoingFKs(ctx); err != nil {
@@ -1963,35 +2008,40 @@ func (p *fkMutationPlan) applyToTx(ctx context.Context) error {
 	}
 	// Resolve all staged mutations across all dirty tables before mutating any txTable.
 	type resolvedTableBatch struct {
-		state  *txTable
-		staged []stagedTxMutation
+		state      *txTable
+		start, end int
 	}
-	batches := make([]resolvedTableBatch, 0, len(p.dirtyTables))
-	for _, name := range p.dirtyTables {
-		keys := p.editOrder[name]
-		if len(keys) == 0 {
+	var batchBuf [4]resolvedTableBatch
+	batches := batchBuf[:0]
+	var stagedBuf [8]stagedTxMutation
+	stagedAll := stagedBuf[:0]
+	for ti := range p.tables {
+		if len(p.tables[ti].edits) == 0 {
 			continue
 		}
+		name := p.tables[ti].name
 		if _, err := p.getTable(name); err != nil {
 			return err
 		}
 		st := p.tx.tables[name]
-		tableEdits := p.edits[name]
-		staged := make([]stagedTxMutation, 0, len(keys))
-		for _, k := range keys {
-			if ed := tableEdits[k]; !ed.stored {
-				staged = append(staged, stagedTxMutation{
-					key: k, document: ed.newDoc, remove: ed.remove,
+		tp := &p.tables[ti]
+		start := len(stagedAll)
+		for ei := range tp.edits {
+			if ed := &tp.edits[ei]; !ed.stored {
+				stagedAll = append(stagedAll, stagedTxMutation{
+					key: tp.KeyString(ei), document: ed.newDoc, remove: ed.remove,
 				})
 			}
 		}
-		if err := p.tx.resolveStagedMutationsContext(ctx, st, staged); err != nil {
+		end := len(stagedAll)
+		if err := p.tx.resolveStagedMutationsContext(ctx, st, stagedAll[start:end]); err != nil {
 			return err
 		}
-		batches = append(batches, resolvedTableBatch{state: st, staged: staged})
+		batches = append(batches, resolvedTableBatch{state: st, start: start, end: end})
 	}
 	for i := range batches {
-		if err := p.tx.applyResolvedMutations(batches[i].state, batches[i].staged); err != nil {
+		b := &batches[i]
+		if err := p.tx.applyResolvedMutations(b.state, stagedAll[b.start:b.end]); err != nil {
 			return err
 		}
 	}

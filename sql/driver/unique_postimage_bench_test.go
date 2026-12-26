@@ -131,10 +131,12 @@ func BenchmarkSota9ValidateUniquePostimages24RowsSnap(b *testing.B) {
 func BenchmarkSota9TransactionUniqueImage1Row(b *testing.B) {
 	state := &txTable{}
 	staged := []stagedTxMutation{{key: "k50", document: []byte(`{"id":50,"email":"s@example.com"}`)}}
+	var postBuf [4]seedDocument
+	var keyBuf [4]string
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		post, affected := transactionUniqueImage(state, staged)
+		post, affected := transactionUniqueImageInto(postBuf[:0], keyBuf[:0], state, staged)
 		if len(post) != 1 || len(affected) != 1 {
 			b.Fatal("bad image")
 		}

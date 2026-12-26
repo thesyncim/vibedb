@@ -11,6 +11,7 @@ import (
 
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 
 	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/jsonb"
@@ -732,10 +733,22 @@ func applyGeneratedColumnsWithRuntime(
 			slots[i].value = jsonNullBytes
 		}
 	} else {
+		var valBuf [256]byte
+		valArena := valBuf[:0]
+		type valSpan struct {
+			off  uint32
+			size uint32
+			null bool
+		}
+		var spansBuf [8]valSpan
+		spans := spansBuf[:0]
+		if len(slots) > len(spansBuf) {
+			spans = make([]valSpan, 0, len(slots))
+		}
 		for i := range slots {
 			cell := cur.Cell(i)
 			if cell.IsNull() {
-				slots[i].value = jsonNullBytes
+				spans = append(spans, valSpan{null: true})
 				continue
 			}
 			raw := cell.JSON()
@@ -744,9 +757,18 @@ func applyGeneratedColumnsWithRuntime(
 					raw = integer
 				}
 			}
-			cp := make([]byte, len(raw))
-			copy(cp, raw)
-			slots[i].value = cp
+			off := uint32(len(valArena))
+			valArena = append(valArena, raw...)
+			spans = append(spans, valSpan{off: off, size: uint32(len(raw))})
+		}
+		for i := range slots {
+			sp := spans[i]
+			if sp.null {
+				slots[i].value = jsonNullBytes
+			} else {
+				end := sp.off + sp.size
+				slots[i].value = valArena[sp.off:end:end]
+			}
 		}
 	}
 	runner.exec.Options.Extensions = nil
@@ -931,11 +953,12 @@ func applyUpdateAssignmentDefaults(
 	}
 	var patchesBuf [8]jsonObjectPatch
 	patches := patchesBuf[:0]
+	var ptrBuf [64]byte
 	for i := range assignments {
 		if assignments[i].Value.Kind != sqlast.OperandDefault {
 			continue
 		}
-		ptr := string(appendUpdateColumnPointer(nil, assignments[i].Column))
+		ptr := byteview.String(appendUpdateColumnPointer(ptrBuf[:0], assignments[i].Column))
 		for j := range meta.Schema.Fields {
 			f := meta.Schema.Fields[j]
 			if f.Path != ptr {

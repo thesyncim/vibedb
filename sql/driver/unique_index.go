@@ -384,74 +384,99 @@ func validateUniquePostimages(
 		return validateUniquePostimagesSmall(ctx, compiled, snapshot, postimages, affectedKeys, raw, &masks, &workspace)
 	}
 
-	finalByKey := make(map[string][]byte, len(postimages))
+	var finalIdx bytemap.Table[uint32]
+	finalIdx.Reserve(len(postimages))
 	for i := range postimages {
-		finalByKey[postimages[i].key] = postimages[i].document
+		finalIdx.PutString(postimages[i].key, uint32(i))
 	}
-	if len(affectedKeys) == 0 {
-		affectedKeys = make([]string, 0, len(finalByKey))
-		for key := range finalByKey {
-			affectedKeys = append(affectedKeys, key)
+	var affectedSet bytemap.Set
+	if len(affectedKeys) > 0 {
+		affectedSet.Reserve(len(affectedKeys))
+		for _, key := range affectedKeys {
+			affectedSet.AddString(key)
 		}
-	}
-	affected := make(map[string]struct{}, len(affectedKeys))
-	for _, key := range affectedKeys {
-		affected[key] = struct{}{}
 	}
 
 	var tupleBuf [128]byte
 	var byTuple bytemap.Table[int]
+	var repsBuf [32]uniquePostimageRep
 	var reps []uniquePostimageRep
+	if finalIdx.Len() <= len(repsBuf) {
+		reps = repsBuf[:0]
+	} else {
+		reps = make([]uniquePostimageRep, 0, finalIdx.Len())
+	}
 	for _, index := range compiled {
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
 		}
 		reps = reps[:0]
 		byTuple.Reset()
-		byTuple.Reserve(len(finalByKey))
-		for key, document := range finalByKey {
-			tuple, present, err := appendUniqueTupleKey(tupleBuf[:0], document, index)
+		byTuple.Reserve(finalIdx.Len())
+		var iterErr error
+		finalIdx.Iterate(func(_ []byte, docIdx uint32) bool {
+			doc := &postimages[docIdx]
+			tuple, present, err := appendUniqueTupleKey(tupleBuf[:0], doc.document, index)
 			if err != nil {
-				return err
+				iterErr = err
+				return false
 			}
 			if !present {
-				continue
+				return true
 			}
 			if idx, duplicate := byTuple.Get(tuple); duplicate {
-				if reps[idx].key != key {
-					return uniqueConstraintError(index.name, key)
+				if reps[idx].key != doc.key {
+					iterErr = uniqueConstraintError(index.name, doc.key)
+					return false
 				}
-				reps[idx].document = document
-				continue
+				reps[idx].document = doc.document
+				return true
 			}
 			byTuple.Put(tuple, len(reps))
-			reps = append(reps, uniquePostimageRep{key: key, document: document})
+			reps = append(reps, uniquePostimageRep{key: doc.key, document: doc.document})
+			return true
+		})
+		if iterErr != nil {
+			return iterErr
 		}
 		if snapshot == nil || len(reps) == 0 {
 			continue
 		}
 
-		for key := range affected {
+		visitAffected := func(key []byte) bool {
 			if err := contextCheckpoint(ctx); err != nil {
-				return err
+				iterErr = err
+				return false
 			}
 			var found bool
-			raw, found, err = snapshot.AppendDocument(raw[:0], byteview.Bytes(key))
-			if err != nil {
-				return err
+			raw, found, iterErr = snapshot.AppendDocument(raw[:0], key)
+			if iterErr != nil {
+				return false
 			}
 			if !found {
-				continue
+				return true
 			}
 			tuple, present, tupleErr := appendUniqueTupleKey(tupleBuf[:0], raw, index)
 			if tupleErr != nil {
-				return tupleErr
+				iterErr = tupleErr
+				return false
 			}
 			if present {
 				if idx, needed := byTuple.Get(tuple); needed {
 					reps[idx].oldCount++
 				}
 			}
+			return true
+		}
+		if affectedSet.Len() > 0 {
+			affectedSet.Iterate(visitAffected)
+		} else {
+			finalIdx.Iterate(func(key []byte, _ uint32) bool {
+				return visitAffected(key)
+			})
+		}
+		if iterErr != nil {
+			return iterErr
 		}
 
 		var values [store.MaxIndexColumns]vibejson.Index
@@ -781,44 +806,62 @@ func hasUniqueIndex(indexes []indexMeta) bool {
 	return false
 }
 
-func transactionUniqueImage(
+func transactionUniqueImageInto(
+	dstDocs []seedDocument,
+	dstKeys []string,
 	state *txTable,
 	staged []stagedTxMutation,
 ) ([]seedDocument, []string) {
-	if state.writes.count() == 0 && len(staged) == 1 {
+	wCount := state.writes.count()
+	if wCount == 0 && len(staged) == 1 {
 		m := &staged[0]
-		if m.remove {
-			return nil, []string{m.key}
+		dstKeys = append(dstKeys, m.key)
+		if !m.remove {
+			dstDocs = append(dstDocs, seedDocument{key: m.key, document: m.document})
 		}
-		return []seedDocument{{key: m.key, document: m.document}}, []string{m.key}
+		return dstDocs, dstKeys
 	}
-	final := make(map[string][]byte, state.writes.count()+len(staged))
-	affected := make(map[string]struct{}, state.writes.count()+len(staged))
-	for wi := range state.writes.count() {
+	const deletedSentinel = ^uint32(0)
+	var seen bytemap.Table[uint32]
+	seen.Reserve(wCount + len(staged))
+	for wi := range wCount {
 		key, mutation := state.writes.at(wi)
-		affected[key] = struct{}{}
+		var val uint32 = deletedSentinel
 		if !mutation.remove {
-			final[key] = mutation.document()
+			val = uint32(len(dstDocs))
+			dstDocs = append(dstDocs, seedDocument{key: key, document: mutation.document()})
 		}
+		seen.PutString(key, val)
+		dstKeys = append(dstKeys, key)
 	}
 	for i := range staged {
 		mutation := &staged[i]
-		affected[mutation.key] = struct{}{}
+		prev, exists := seen.GetString(mutation.key)
+		if !exists {
+			dstKeys = append(dstKeys, mutation.key)
+		}
 		if mutation.remove {
-			delete(final, mutation.key)
+			if exists && prev != deletedSentinel {
+				dstDocs[prev].document = nil
+			}
+			seen.PutString(mutation.key, deletedSentinel)
+			continue
+		}
+		if exists && prev != deletedSentinel {
+			dstDocs[prev].document = mutation.document
 		} else {
-			final[mutation.key] = mutation.document
+			seen.PutString(mutation.key, uint32(len(dstDocs)))
+			dstDocs = append(dstDocs, seedDocument{key: mutation.key, document: mutation.document})
 		}
 	}
-	postimages := make([]seedDocument, 0, len(final))
-	for key, document := range final {
-		postimages = append(postimages, seedDocument{key: key, document: document})
+	// Compact any rows removed by staged mutations after being added from writes.
+	out := dstDocs[:0]
+	for i := range dstDocs {
+		if dstDocs[i].document != nil {
+			out = append(out, dstDocs[i])
+		}
 	}
-	keys := make([]string, 0, len(affected))
-	for key := range affected {
-		keys = append(keys, key)
-	}
-	return postimages, keys
+	return out, dstKeys
 }
 
 // validateTransactionUniqueStatement checks the final image of staged, for a
@@ -844,7 +887,9 @@ func validateTransactionUniqueStatement(
 			mark: &savepointTableMark{orderLen: state.writes.count()}, staged: staged,
 		})
 	}
-	postimages, affected := transactionUniqueImage(state, staged)
+	var postBuf [16]seedDocument
+	var keyBuf [16]string
+	postimages, affected := transactionUniqueImageInto(postBuf[:0], keyBuf[:0], state, staged)
 	if len(postimages) == 0 {
 		return nil
 	}
@@ -921,17 +966,16 @@ func validateStagedUniqueIndexesAgainstSnapshot(
 	if len(compiled) == 0 {
 		return nil
 	}
-	var affected map[string]struct{}
+	var affected bytemap.Set
 	if len(affectedKeys) > 16 {
-		affected = make(map[string]struct{}, len(affectedKeys))
+		affected.Reserve(len(affectedKeys))
 		for _, k := range affectedKeys {
-			affected[k] = struct{}{}
+			affected.AddString(k)
 		}
 	}
 	isAffected := func(key []byte) bool {
-		if affected != nil {
-			_, ok := affected[byteview.String(key)]
-			return ok
+		if affected.Len() > 0 {
+			return affected.Has(key)
 		}
 		ks := byteview.String(key)
 		for _, k := range affectedKeys {
@@ -1013,7 +1057,9 @@ func validateTransactionUniqueCommit(
 			state: state, indexes: table.meta.Indexes, table: table, snap: snapshot,
 		})
 	}
-	postimages, affected := transactionUniqueImage(state, nil)
+	var postBuf [16]seedDocument
+	var keyBuf [16]string
+	postimages, affected := transactionUniqueImageInto(postBuf[:0], keyBuf[:0], state, nil)
 	if len(postimages) == 0 {
 		return nil
 	}

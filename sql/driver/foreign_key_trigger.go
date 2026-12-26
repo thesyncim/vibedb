@@ -232,8 +232,11 @@ func (p *fkMutationPlan) stageTriggeredMemory(ctx context.Context, s *stmt) erro
 }
 
 func (p *fkMutationPlan) independentEffects(lp *localTriggerPlan) bool {
-	for _, name := range p.dirtyTables {
-		if !lp.addTriggerTargets(p.memory.tables[name].meta) {
+	for i := range p.tables {
+		if len(p.tables[i].edits) == 0 {
+			continue
+		}
+		if !lp.addTriggerTargets(p.memory.tables[p.tables[i].name].meta) {
 			return false
 		}
 	}
@@ -241,7 +244,7 @@ func (p *fkMutationPlan) independentEffects(lp *localTriggerPlan) bool {
 		return false
 	}
 	for _, m := range lp.marks {
-		if len(p.edits[m.table.name]) != 0 {
+		if p.tableEditsLen(m.table.name) != 0 {
 			return false
 		}
 	}

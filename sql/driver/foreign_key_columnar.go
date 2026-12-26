@@ -35,7 +35,7 @@ func (p *fkMutationPlan) scanColumnarFKChildren(
 	fk foreignKeyMeta, parent [][]byte, matches func([]byte) (bool, error),
 	existsOnly bool, matched *[]fkMatchedRow,
 ) error {
-	needKey := !existsOnly || len(p.edits[childName]) > 0 || p.txPendingCount(childName) > 0
+	needKey := !existsOnly || p.tableEditsLen(childName) > 0 || p.txPendingCount(childName) > 0
 	if snap.Len() == 0 {
 		return nil
 	}
@@ -94,7 +94,7 @@ func (p *fkMutationPlan) scanColumnarFKChildren(
 			if existsOnly {
 				return errFKMatch
 			}
-			*matched = append(*matched, fkMatchedRow{key: key, doc: bytes.Clone(doc)})
+			*matched = p.appendMatchRow(*matched, byteview.Bytes(key), bytes.Clone(doc))
 		}
 		return nil
 	})

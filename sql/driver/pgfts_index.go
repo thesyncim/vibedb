@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/pgfts"
@@ -82,89 +81,40 @@ type pgftsIndexEntry struct {
 	compactRuns     uint64
 }
 
-type pgftsRegistrySnap struct {
-	byName  map[string]*pgftsIndexEntry
-	byTable map[string][]*pgftsIndexEntry
-}
-
 type pgftsRegistry struct {
-	mu      sync.RWMutex
-	snap    atomic.Pointer[pgftsRegistrySnap]
-	byName  map[string]*pgftsIndexEntry
-	byTable map[string][]*pgftsIndexEntry
-}
-
-func (r *pgftsRegistry) publishLocked() {
-	if len(r.byName) == 0 {
-		r.snap.Store(nil)
-		return
-	}
-	byName := make(map[string]*pgftsIndexEntry, len(r.byName))
-	for k, v := range r.byName {
-		byName[k] = v
-	}
-	var byTable map[string][]*pgftsIndexEntry
-	if len(r.byTable) != 0 {
-		byTable = make(map[string][]*pgftsIndexEntry, len(r.byTable))
-		for k, v := range r.byTable {
-			cp := make([]*pgftsIndexEntry, len(v))
-			copy(cp, v)
-			byTable[k] = cp[:len(cp):len(cp)]
-		}
-	}
-	r.snap.Store(&pgftsRegistrySnap{byName: byName, byTable: byTable})
+	sidecarRegistry[pgftsIndexEntry]
 }
 
 func newPGFTSRegistry() *pgftsRegistry {
-	return &pgftsRegistry{
-		byName:  make(map[string]*pgftsIndexEntry),
-		byTable: make(map[string][]*pgftsIndexEntry),
-	}
+	return &pgftsRegistry{}
 }
 
 func (r *pgftsRegistry) hasIndexName(name string) bool {
 	if r == nil {
 		return false
 	}
-	snap := r.snap.Load()
-	if snap == nil {
-		return false
-	}
-	_, ok := snap.byName[name]
-	return ok
+	return r.snap.Load().findName(name) != nil
 }
 
 func (r *pgftsRegistry) hasTableIndexes(tableName string) bool {
 	if r == nil {
 		return false
 	}
-	snap := r.snap.Load()
-	if snap == nil {
-		return false
-	}
-	return len(snap.byTable[tableName]) > 0
+	return r.snap.Load().findTable(tableName) != nil
 }
 
 func (r *pgftsRegistry) tableEntries(tableName string) []*pgftsIndexEntry {
 	if r == nil {
 		return nil
 	}
-	snap := r.snap.Load()
-	if snap == nil {
-		return nil
-	}
-	return snap.byTable[tableName]
+	return r.snap.Load().tableEntries(tableName)
 }
 
 func (r *pgftsRegistry) lookup(tableName, colPath string) *pgftsIndexEntry {
 	if r == nil {
 		return nil
 	}
-	snap := r.snap.Load()
-	if snap == nil {
-		return nil
-	}
-	for _, e := range snap.byTable[tableName] {
+	for _, e := range r.snap.Load().tableEntries(tableName) {
 		if e.meta.ColumnPath == colPath {
 			return e
 		}
@@ -174,34 +124,14 @@ func (r *pgftsRegistry) lookup(tableName, colPath string) *pgftsIndexEntry {
 
 func (r *pgftsRegistry) addEntry(e *pgftsIndexEntry) {
 	r.mu.Lock()
-	r.byName[e.meta.Name] = e
-	r.byTable[e.meta.Table] = append(r.byTable[e.meta.Table], e)
-	r.publishLocked()
+	r.addLocked(e.meta.Name, e.meta.Table, 0, e)
 	r.mu.Unlock()
 }
 
 func (r *pgftsRegistry) removeEntry(name string) *pgftsIndexEntry {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	e, ok := r.byName[name]
-	if !ok {
-		return nil
-	}
-	delete(r.byName, name)
-	list := r.byTable[e.meta.Table]
-	for i := range list {
-		if list[i] == e {
-			list = append(list[:i], list[i+1:]...)
-			break
-		}
-	}
-	if len(list) == 0 {
-		delete(r.byTable, e.meta.Table)
-	} else {
-		r.byTable[e.meta.Table] = list
-	}
-	r.publishLocked()
-	return e
+	return r.removeLocked(name)
 }
 
 func (r *pgftsRegistry) snapshotMetas() []pgftsIndexMeta {
@@ -210,11 +140,12 @@ func (r *pgftsRegistry) snapshotMetas() []pgftsIndexMeta {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if len(r.byName) == 0 {
+	if len(r.entries) == 0 {
 		return nil
 	}
-	out := make([]pgftsIndexMeta, 0, len(r.byName))
-	for _, e := range r.byName {
+	out := make([]pgftsIndexMeta, 0, len(r.entries))
+	for i := range r.entries {
+		e := r.entries[i].entry
 		e.mu.RLock()
 		out = append(out, e.meta)
 		e.mu.RUnlock()
@@ -1325,7 +1256,7 @@ func (c *conn) execPGFTSIndexDDL(ctx context.Context, ddl *preparedSidecarIndexD
 		return nil, err
 	}
 	if reg.hasIndexName(ddl.indexName) || c.db.sidecarIndexNameExistsLocked(ddl.indexName) ||
-		(c.db.hnsw != nil && c.db.hnsw.byName[ddl.indexName] != nil) {
+		(c.db.hnsw != nil && c.db.hnsw.hasIndexName(ddl.indexName)) {
 		if ddl.ifNotExists {
 			return result{}, nil
 		}
@@ -1559,37 +1490,39 @@ func (d *database) pgftsOnTxTableCommitLocked(tableName string, t *table, state 
 	}
 }
 
-func (d *database) pgftsOnFKEditsLocked(tableName string, t *table, keys []string, edits map[string]*fkPlannedEdit) {
-	if d.pgftsIdx == nil || len(keys) == 0 || !d.pgftsIdx.hasTableIndexes(tableName) {
+func (d *database) pgftsOnFKEditsLocked(tableName string, t *table, tp *fkTablePlan) {
+	if d.pgftsIdx == nil || tp == nil || len(tp.edits) == 0 || !d.pgftsIdx.hasTableIndexes(tableName) {
 		return
 	}
 	for _, e := range d.pgftsIdx.tableEntries(tableName) {
 		e.mu.Lock()
 		if e.canUseBP128DeltaLocked() {
-			for _, k := range keys {
-				ed := edits[k]
-				if ed == nil || (!ed.existed && ed.remove) {
+			for i := range tp.edits {
+				ed := &tp.edits[i]
+				if !ed.existed && ed.remove {
 					continue
 				}
+				k := tp.Key(i)
 				if ed.remove || len(ed.newDoc) == 0 {
-					e.deleteDeltaKeyLocked(byteview.Bytes(k))
+					e.deleteDeltaKeyLocked(k)
 				} else {
-					e.upsertDeltaDocLocked(byteview.Bytes(k), ed.newDoc, !ed.existed)
+					e.upsertDeltaDocLocked(k, ed.newDoc, !ed.existed)
 				}
 			}
 			e.mu.Unlock()
 			continue
 		}
 		e.ensureTINLoadedLocked(t)
-		for _, k := range keys {
-			ed := edits[k]
-			if ed == nil || (!ed.existed && ed.remove) {
+		for i := range tp.edits {
+			ed := &tp.edits[i]
+			if !ed.existed && ed.remove {
 				continue
 			}
+			k := tp.Key(i)
 			if ed.remove || len(ed.newDoc) == 0 {
-				e.deleteKeyLocked(byteview.Bytes(k))
+				e.deleteKeyLocked(k)
 			} else {
-				e.upsertDocLocked(byteview.Bytes(k), ed.newDoc)
+				e.upsertDocLocked(k, ed.newDoc)
 			}
 		}
 		e.mu.Unlock()
@@ -1645,12 +1578,7 @@ func (d *database) flushPGFTSIndexesLocked() error {
 	if d.pgftsIdx == nil {
 		return nil
 	}
-	d.pgftsIdx.mu.RLock()
-	entries := make([]*pgftsIndexEntry, 0, len(d.pgftsIdx.byName))
-	for _, e := range d.pgftsIdx.byName {
-		entries = append(entries, e)
-	}
-	d.pgftsIdx.mu.RUnlock()
+	entries := d.pgftsIdx.snapshotEntries()
 	var firstErr error
 	for _, e := range entries {
 		t := d.tables[e.meta.Table]

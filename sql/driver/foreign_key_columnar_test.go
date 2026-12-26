@@ -120,13 +120,13 @@ func TestColumnarFKScan(t *testing.T) {
 	composite := foreignKeyMeta{Columns: []string{"/note", "/parent_id"}}
 	hit := check(composite, 1, `"a"`, "-7")[0]
 	check(composite, 1, `"b"`, "-7")
-	plan.recordEdit("children", hit.key, hit.doc, nil, true, true)
+	plan.recordEditBytes("children", plan.matchKeyBytes(hit), hit.doc, nil, true, true)
 	check(composite, 0, `"a"`, "-7")
 	probe(ref.fk.OnDelete, true, 0)
 	last := check(fk, 1, "-7")[0]
-	plan.recordEdit("children", last.key, last.doc, nil, true, true)
+	plan.recordEditBytes("children", plan.matchKeyBytes(last), last.doc, nil, true, true)
 	probe(ref.fk.OnDelete, false, 0)
-	plan.recordEdit("children", last.key, nil, last.doc, false, true)
+	plan.recordEditBytes("children", plan.matchKeyBytes(last), nil, last.doc, false, true)
 	probe(fkActionNoAction, true, 0)
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()

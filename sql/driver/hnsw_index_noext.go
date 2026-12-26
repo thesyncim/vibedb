@@ -26,11 +26,10 @@ type hnswIndexMeta struct {
 	ColumnPath string
 }
 
-type hnswRegistry struct {
-	byName map[string]*hnswIndexEntry
-}
+type hnswRegistry struct{}
 
 func (r *hnswRegistry) snapshotMetas() []hnswIndexMeta                   { return nil }
+func (r *hnswRegistry) hasIndexName(_ string) bool                       { return false }
 func (r *hnswRegistry) hasTableIndexes(_ string) bool                    { return false }
 func (r *hnswRegistry) vectorFallbackExt(base *ext.Manager) *ext.Manager { return base }
 
@@ -69,7 +68,7 @@ func (c *conn) hnswQuerySource(
 func (d *database) hnswOnPutSeedsLocked(_ string, _ *table, _ []seedDocument) {}
 func (d *database) hnswOnDeleteKeysLocked(_ string, _ *table, _ []string)     {}
 func (d *database) hnswOnTxTableCommitLocked(_ string, _ *table, _ *txTable)  {}
-func (d *database) hnswOnFKEditsLocked(_ string, _ *table, _ []string, _ map[string]*fkPlannedEdit) {
+func (d *database) hnswOnFKEditsLocked(_ string, _ *table, _ *fkTablePlan) {
 }
 func (d *database) hnswOnTruncateTableLocked(_ string, _ *table) {}
 func (d *database) hnswOnDropTableLocked(_ string)               {}

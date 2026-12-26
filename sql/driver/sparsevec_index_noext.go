@@ -55,7 +55,7 @@ func (c *conn) sparseQuerySource(
 func (d *database) sparseOnPutSeedsLocked(_ string, _ *table, _ []seedDocument) {}
 func (d *database) sparseOnDeleteKeysLocked(_ string, _ *table, _ []string)     {}
 func (d *database) sparseOnTxTableCommitLocked(_ string, _ *table, _ *txTable)  {}
-func (d *database) sparseOnFKEditsLocked(_ string, _ *table, _ []string, _ map[string]*fkPlannedEdit) {
+func (d *database) sparseOnFKEditsLocked(_ string, _ *table, _ *fkTablePlan) {
 }
 func (d *database) sparseOnTruncateTableLocked(_ string, _ *table) {}
 func (d *database) sparseOnDropTableLocked(_ string)               {}

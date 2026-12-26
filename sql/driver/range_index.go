@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/rangeidx"
@@ -77,126 +76,57 @@ type rangeIndexEntry struct {
 	dirtyOps      int
 }
 
-type rangeRegistrySnap struct {
-	byName          map[string]*rangeIndexEntry
-	byTable         map[string][]*rangeIndexEntry
-	excludesByTable map[string][]*rangeIndexEntry
-	gistByTable     map[string][]*rangeIndexEntry
-}
+const rangeEntryExclude uint8 = 1 << 0
 
 type rangeRegistry struct {
-	mu              sync.RWMutex
-	snap            atomic.Pointer[rangeRegistrySnap]
-	byName          map[string]*rangeIndexEntry
-	byTable         map[string][]*rangeIndexEntry
-	excludesByTable map[string][]*rangeIndexEntry
-	gistByTable     map[string][]*rangeIndexEntry
-}
-
-func cloneRangeSliceMap(src map[string][]*rangeIndexEntry) map[string][]*rangeIndexEntry {
-	if len(src) == 0 {
-		return nil
-	}
-	dst := make(map[string][]*rangeIndexEntry, len(src))
-	for k, v := range src {
-		cp := make([]*rangeIndexEntry, len(v))
-		copy(cp, v)
-		dst[k] = cp[:len(cp):len(cp)]
-	}
-	return dst
-}
-
-func (r *rangeRegistry) publishLocked() {
-	if len(r.byName) == 0 {
-		r.snap.Store(nil)
-		return
-	}
-	byName := make(map[string]*rangeIndexEntry, len(r.byName))
-	for k, v := range r.byName {
-		byName[k] = v
-	}
-	r.snap.Store(&rangeRegistrySnap{
-		byName:          byName,
-		byTable:         cloneRangeSliceMap(r.byTable),
-		excludesByTable: cloneRangeSliceMap(r.excludesByTable),
-		gistByTable:     cloneRangeSliceMap(r.gistByTable),
-	})
+	sidecarRegistry[rangeIndexEntry]
 }
 
 func newRangeRegistry() *rangeRegistry {
-	return &rangeRegistry{
-		byName:          make(map[string]*rangeIndexEntry),
-		byTable:         make(map[string][]*rangeIndexEntry),
-		excludesByTable: make(map[string][]*rangeIndexEntry),
-		gistByTable:     make(map[string][]*rangeIndexEntry),
-	}
+	return &rangeRegistry{}
 }
 
 func (r *rangeRegistry) hasIndexName(name string) bool {
 	if r == nil {
 		return false
 	}
-	snap := r.snap.Load()
-	if snap == nil {
-		return false
-	}
-	_, ok := snap.byName[name]
-	return ok
+	return r.snap.Load().findName(name) != nil
 }
 
 func (r *rangeRegistry) hasTableEntries(tableName string) bool {
 	if r == nil {
 		return false
 	}
-	snap := r.snap.Load()
-	if snap == nil {
-		return false
-	}
-	return len(snap.byTable[tableName]) > 0
+	return r.snap.Load().findTable(tableName) != nil
 }
 
 func (r *rangeRegistry) hasExcludes(tableName string) bool {
 	if r == nil {
 		return false
 	}
-	snap := r.snap.Load()
-	if snap == nil {
-		return false
-	}
-	return len(snap.excludesByTable[tableName]) > 0
+	sp := r.snap.Load().findTable(tableName)
+	return sp != nil && sp.flags&rangeEntryExclude != 0
 }
 
 func (r *rangeRegistry) tableEntries(tableName string) []*rangeIndexEntry {
 	if r == nil {
 		return nil
 	}
-	snap := r.snap.Load()
-	if snap == nil {
-		return nil
-	}
-	return snap.byTable[tableName]
+	return r.snap.Load().tableEntries(tableName)
 }
 
 func (r *rangeRegistry) tableExcludes(tableName string) []*rangeIndexEntry {
 	if r == nil {
 		return nil
 	}
-	snap := r.snap.Load()
-	if snap == nil {
-		return nil
-	}
-	return snap.excludesByTable[tableName]
+	return r.snap.Load().flaggedTableEntries(tableName)
 }
 
 func (r *rangeRegistry) lookupGiST(tableName, colPath string) *rangeIndexEntry {
 	if r == nil {
 		return nil
 	}
-	snap := r.snap.Load()
-	if snap == nil {
-		return nil
-	}
-	for _, e := range snap.gistByTable[tableName] {
+	for _, e := range r.snap.Load().unflaggedTableEntries(tableName) {
 		if e.meta.RangeColumn == colPath {
 			return e
 		}
@@ -205,17 +135,13 @@ func (r *rangeRegistry) lookupGiST(tableName, colPath string) *rangeIndexEntry {
 }
 
 func (r *rangeRegistry) addEntry(e *rangeIndexEntry) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	key := rangeRegistryKey(e.meta)
-	r.byName[key] = e
-	r.byTable[e.meta.Table] = append(r.byTable[e.meta.Table], e)
+	var flags uint8
 	if e.meta.Kind == "exclude" {
-		r.excludesByTable[e.meta.Table] = append(r.excludesByTable[e.meta.Table], e)
-	} else {
-		r.gistByTable[e.meta.Table] = append(r.gistByTable[e.meta.Table], e)
+		flags = rangeEntryExclude
 	}
-	r.publishLocked()
+	r.mu.Lock()
+	r.addLocked(rangeRegistryKey(e.meta), e.meta.Table, flags, e)
+	r.mu.Unlock()
 }
 
 func rangeRegistryKey(m rangeIndexMeta) string {
@@ -228,33 +154,7 @@ func rangeRegistryKey(m rangeIndexMeta) string {
 func (r *rangeRegistry) removeByKey(key string) *rangeIndexEntry {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	e, ok := r.byName[key]
-	if !ok {
-		return nil
-	}
-	delete(r.byName, key)
-	removeFromSlice := func(m map[string][]*rangeIndexEntry) {
-		list := m[e.meta.Table]
-		for i := range list {
-			if list[i] == e {
-				list = append(list[:i], list[i+1:]...)
-				break
-			}
-		}
-		if len(list) == 0 {
-			delete(m, e.meta.Table)
-		} else {
-			m[e.meta.Table] = list
-		}
-	}
-	removeFromSlice(r.byTable)
-	if e.meta.Kind == "exclude" {
-		removeFromSlice(r.excludesByTable)
-	} else {
-		removeFromSlice(r.gistByTable)
-	}
-	r.publishLocked()
-	return e
+	return r.removeLocked(key)
 }
 
 func (r *rangeRegistry) snapshotMetas() []rangeIndexMeta {
@@ -263,11 +163,12 @@ func (r *rangeRegistry) snapshotMetas() []rangeIndexMeta {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if len(r.byName) == 0 {
+	if len(r.entries) == 0 {
 		return nil
 	}
-	out := make([]rangeIndexMeta, 0, len(r.byName))
-	for _, e := range r.byName {
+	out := make([]rangeIndexMeta, 0, len(r.entries))
+	for i := range r.entries {
+		e := r.entries[i].entry
 		e.mu.RLock()
 		out = append(out, e.meta)
 		e.mu.RUnlock()
@@ -1239,7 +1140,7 @@ func (c *conn) execRangeGiSTIndexDDL(ctx context.Context, ddl *preparedSidecarIn
 		return nil, err
 	}
 	if reg.hasIndexName(ddl.indexName) || c.db.sidecarIndexNameExistsLocked(ddl.indexName) ||
-		(c.db.hnsw != nil && c.db.hnsw.byName[ddl.indexName] != nil) {
+		(c.db.hnsw != nil && c.db.hnsw.hasIndexName(ddl.indexName)) {
 		if ddl.ifNotExists {
 			return result{}, nil
 		}
@@ -1430,17 +1331,18 @@ func (d *database) rangeOnTxTableCommitLocked(tableName string, t *table, state 
 	}
 }
 
-func (d *database) rangeOnFKEditsLocked(tableName string, t *table, keys []string, edits map[string]*fkPlannedEdit) {
-	if d.rangeIdx == nil || len(keys) == 0 || !d.rangeIdx.hasTableEntries(tableName) {
+func (d *database) rangeOnFKEditsLocked(tableName string, t *table, tp *fkTablePlan) {
+	if d.rangeIdx == nil || tp == nil || len(tp.edits) == 0 || !d.rangeIdx.hasTableEntries(tableName) {
 		return
 	}
 	for _, e := range d.rangeIdx.tableEntries(tableName) {
 		e.mu.Lock()
-		for _, k := range keys {
-			ed := edits[k]
-			if ed == nil || (!ed.existed && ed.remove) {
+		for i := range tp.edits {
+			ed := &tp.edits[i]
+			if !ed.existed && ed.remove {
 				continue
 			}
+			k := tp.KeyString(i)
 			if ed.remove || len(ed.newDoc) == 0 {
 				e.deleteKeyLocked(k)
 			} else {
@@ -1494,12 +1396,7 @@ func (d *database) flushRangeIndexesLocked() error {
 	if d.rangeIdx == nil {
 		return nil
 	}
-	d.rangeIdx.mu.RLock()
-	entries := make([]*rangeIndexEntry, 0, len(d.rangeIdx.byName))
-	for _, e := range d.rangeIdx.byName {
-		entries = append(entries, e)
-	}
-	d.rangeIdx.mu.RUnlock()
+	entries := d.rangeIdx.snapshotEntries()
 	var firstErr error
 	for _, e := range entries {
 		t := d.tables[e.meta.Table]
