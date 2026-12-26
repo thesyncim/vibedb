@@ -122,6 +122,13 @@ type fsstTable struct {
 	bStart [256]uint16 // first symbol index with leading byte b
 	bLen   [256]uint16 // number of symbols with leading byte b (sorted longest-first)
 	order  [fsstMaxSymbols]uint8
+	words  [fsstMaxSymbols]fsstWord // the symbols in that order
+}
+
+// fsstWord is a symbol as the little-endian word that begins with it.
+type fsstWord struct {
+	val, mask uint64
+	len       uint8
 }
 
 // fsstPairEntry tracks bigram frequency during training.
@@ -194,26 +201,33 @@ func (f *fsstTable) rebuildIndex() {
 			f.order[j+1] = key
 		}
 	}
+	for i := range pos {
+		c := f.order[i]
+		l := f.lens[c]
+		f.words[i] = fsstWord{
+			val:  binary.LittleEndian.Uint64(f.syms[c][:]) & (^uint64(0) >> (64 - 8*uint(l))),
+			mask: ^uint64(0) >> (64 - 8*uint(l)),
+			len:  l,
+		}
+	}
 }
 
+// findLongest returns the longest symbol that s, which is not empty, begins
+// with, or 0, 0, false.
 func (f *fsstTable) findLongest(s []byte) (code uint8, symLen int, ok bool) {
-	if len(s) == 0 {
-		return 0, 0, false
+	var w uint64
+	if len(s) >= 8 {
+		w = binary.LittleEndian.Uint64(s)
+	} else {
+		for i, b := range s {
+			w |= uint64(b) << (8 * uint(i))
+		}
 	}
-	b := s[0]
-	start := int(f.bStart[b])
-	end := start + int(f.bLen[b])
-	for i := start; i < end; i++ {
-		c := f.order[i]
-		l := int(f.lens[c])
-		if l > len(s) {
-			continue
-		}
-		if l == 1 {
-			return c, 1, true
-		}
-		if bytes.Equal(f.syms[c][:l], s[:l]) {
-			return c, l, true
+	start := int(f.bStart[s[0]])
+	words := f.words[start : start+int(f.bLen[s[0]])]
+	for i := range words {
+		if e := &words[i]; (w^e.val)&e.mask == 0 && int(e.len) <= len(s) {
+			return f.order[start+i], int(e.len), true
 		}
 	}
 	return 0, 0, false
@@ -234,7 +248,9 @@ func (f *fsstTable) encodeInto(dst []byte, s []byte) []byte {
 	return dst
 }
 
-func (s *fsstEncoderScratch) train(col *Column, rows int) {
+// train selects the symbols for col from a sample. It reports false when they
+// would not bring the text below limit bytes.
+func (s *fsstEncoderScratch) train(col *Column, rows, limit int) bool {
 	// Collect up to fsstTrainBytes evenly sampled non-null rows.
 	s.sample = s.sample[:0]
 	s.sampleOf = s.sampleOf[:0]
@@ -266,7 +282,13 @@ func (s *fsstEncoderScratch) train(col *Column, rows int) {
 	if len(s.sample) == 0 {
 		s.table.count = 0
 		s.table.rebuildIndex()
-		return
+		return false
+	}
+	total := 0
+	for i, ref := range refs {
+		if !hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0 {
+			total += int(ref & refLenMask)
+		}
 	}
 
 	// Round 0: seed with most frequent single bytes (up to 255).
@@ -284,14 +306,13 @@ func (s *fsstEncoderScratch) train(col *Column, rows int) {
 			cands = append(cands, c)
 		}
 	}
-	sortCandidatesByGain(cands)
-	if len(cands) > fsstMaxSymbols {
-		cands = cands[:fsstMaxSymbols]
-	}
-	s.table.count = len(cands)
-	for i, c := range cands {
-		s.table.syms[i] = c.data
-		s.table.lens[i] = c.len
+	s.cands = cands
+	heapCandidatesByGain(cands)
+	s.table.count = min(len(cands), fsstMaxSymbols)
+	for i, left := 0, cands; i < s.table.count; i++ {
+		var c fsstCandidate
+		c, left = popCandidate(left)
+		s.table.syms[i], s.table.lens[i] = c.data, c.len
 	}
 	s.table.rebuildIndex()
 
@@ -304,6 +325,7 @@ func (s *fsstEncoderScratch) train(col *Column, rows int) {
 			s.pairs[s.pairUsed[k]].cnt = 0
 		}
 		s.pairCnt = 0
+		size := 0 // of the sample with the symbols so far
 
 		for r := 1; r < len(s.sampleOf); r++ {
 			row := s.sample[s.sampleOf[r-1]:s.sampleOf[r]]
@@ -314,10 +336,12 @@ func (s *fsstEncoderScratch) train(col *Column, rows int) {
 				if code, l, ok := s.table.findLongest(row[i:]); ok {
 					curSym = uint16(code)
 					s.symFreq[code]++
+					size++
 					i += l
 				} else {
 					curSym = 256 + uint16(row[i])
 					s.escFreq[row[i]]++
+					size += 2
 					i++
 				}
 				if prevSym != 0xFFFF {
@@ -325,6 +349,17 @@ func (s *fsstEncoderScratch) train(col *Column, rows int) {
 				}
 				prevSym = curSym
 			}
+		}
+
+		// Symbols grow from pairs. When the first pairs save less than an
+		// eighth of the sample they were picked for, the text is close to
+		// random: they save half as much of the rest, and longer symbols are
+		// rarer still. The last round changes the size only a little.
+		if round == 1 && size > len(s.sample)-len(s.sample)/8 {
+			return false
+		}
+		if whole := total * size / len(s.sample); round == fsstRounds-1 && whole-whole/8 > limit {
+			return false
 		}
 
 		cands = cands[:0]
@@ -371,17 +406,17 @@ func (s *fsstEncoderScratch) train(col *Column, rows int) {
 			cand.gain = pe.cnt * uint32(totalL)
 			cands = append(cands, cand)
 		}
-		sortCandidatesByGain(cands)
 
 		// Deduplicate and select top fsstMaxSymbols.
+		s.cands = cands
+		heapCandidatesByGain(cands)
 		s.table.count = 0
-		for _, cand := range cands {
-			if s.table.count >= fsstMaxSymbols {
-				break
-			}
+		for left := cands; len(left) != 0 && s.table.count < fsstMaxSymbols; {
+			var cand fsstCandidate
+			cand, left = popCandidate(left)
 			dup := false
 			for j := 0; j < s.table.count; j++ {
-				if s.table.lens[j] == cand.len && bytes.Equal(s.table.syms[j][:cand.len], cand.data[:cand.len]) {
+				if s.table.lens[j] == cand.len && s.table.syms[j] == cand.data {
 					dup = true
 					break
 				}
@@ -396,7 +431,7 @@ func (s *fsstEncoderScratch) train(col *Column, rows int) {
 		}
 		s.table.rebuildIndex()
 	}
-	s.cands = cands
+	return true
 }
 
 func (s *fsstEncoderScratch) decodeSymBytes(sym uint16, dst []byte) int {
@@ -430,41 +465,44 @@ func (s *fsstEncoderScratch) countPair(a, b uint16) {
 	}
 }
 
-func sortCandidatesByGain(cands []fsstCandidate) {
-	// Heapsort (0 allocs, descending gain, tie-break by descending length).
-	n := len(cands)
-	if n <= 1 {
-		return
+// better orders candidates by descending gain, then by descending length.
+func (c *fsstCandidate) better(than *fsstCandidate) bool {
+	if c.gain != than.gain {
+		return c.gain > than.gain
 	}
-	less := func(i, j int) bool {
-		if cands[i].gain != cands[j].gain {
-			return cands[i].gain > cands[j].gain
+	return c.len > than.len
+}
+
+// heapCandidatesByGain arranges cands for popCandidate.
+func heapCandidatesByGain(cands []fsstCandidate) {
+	for i := len(cands)/2 - 1; i >= 0; i-- {
+		siftCandidate(cands, i)
+	}
+}
+
+// popCandidate returns the best of cands, and the others.
+func popCandidate(cands []fsstCandidate) (fsstCandidate, []fsstCandidate) {
+	best, last := cands[0], len(cands)-1
+	cands[0] = cands[last]
+	cands = cands[:last]
+	siftCandidate(cands, 0)
+	return best, cands
+}
+
+func siftCandidate(cands []fsstCandidate, at int) {
+	for {
+		child := 2*at + 1
+		if child >= len(cands) {
+			return
 		}
-		return cands[i].len > cands[j].len
-	}
-	siftDown := func(lo, hi int) {
-		root := lo
-		for {
-			child := 2*root + 1
-			if child >= hi {
-				break
-			}
-			if child+1 < hi && less(child, child+1) {
-				child++
-			}
-			if !less(root, child) {
-				break
-			}
-			cands[root], cands[child] = cands[child], cands[root]
-			root = child
+		if child+1 < len(cands) && cands[child+1].better(&cands[child]) {
+			child++
 		}
-	}
-	for i := (n - 2) / 2; i >= 0; i-- {
-		siftDown(i, n)
-	}
-	for end := n - 1; end > 0; end-- {
-		cands[0], cands[end] = cands[end], cands[0]
-		siftDown(0, end)
+		if !cands[child].better(&cands[at]) {
+			return
+		}
+		cands[at], cands[child] = cands[child], cands[at]
+		at = child
 	}
 }
 
@@ -478,8 +516,7 @@ func (e *StripeEncoder) tryEncodeFSST(col *Column, rows int, sizeLimit int) ([]b
 		e.fsst = &fsstEncoderScratch{}
 	}
 	fs := e.fsst
-	fs.train(col, rows)
-	if fs.table.count == 0 {
+	if !fs.train(col, rows, sizeLimit) {
 		return nil, false
 	}
 
@@ -1072,7 +1109,7 @@ func (e *StripeEncoder) tryEncodeTemplate(col *Column, rows int, sizeLimit int) 
 		step = 1
 	}
 	var templates [tplMaxTemplates]tplPattern
-	numTemplates := 0
+	numTemplates, repeats := 0, false
 	sampleBacking := ts.sampleBacking[:0]
 	var tmpBack [1024]byte
 
@@ -1100,7 +1137,7 @@ func (e *StripeEncoder) tryEncodeTemplate(col *Column, rows int, sizeLimit int) 
 		for t := 0; t < numTemplates; t++ {
 			if templates[t].equal(&cand) {
 				templates[t].count++
-				matched = true
+				matched, repeats = true, true
 				break
 			}
 		}
@@ -1120,6 +1157,11 @@ func (e *StripeEncoder) tryEncodeTemplate(col *Column, rows int, sizeLimit int) 
 			}
 			templates[numTemplates] = stored
 			numTemplates++
+			if numTemplates == tplMaxTemplates && !repeats {
+				// Every row so far has its own pattern.
+				ts.sampleBacking = sampleBacking
+				return nil, false, nil
+			}
 		}
 	}
 	ts.sampleBacking = sampleBacking

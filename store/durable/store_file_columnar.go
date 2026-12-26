@@ -1176,7 +1176,6 @@ func (c *Table) PutColumnarBatches(keys [][]byte, batches []*columnbatch.Batch) 
 	// macro-split it into two balanced tablets and re-route remaining keys.
 	idx := 0
 	chunkLimit := len(sortedKeys)
-	hintRows := 0
 	for idx < len(sortedKeys) {
 		state := c.state.Load()
 		if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
@@ -1218,7 +1217,6 @@ func (c *Table) PutColumnarBatches(keys [][]byte, batches []*columnbatch.Batch) 
 			sortedKeys[idx:subEnd],
 			sortedOrder.from(idx),
 			&src,
-			&hintRows,
 		)
 		// Each chunk is one structural transaction over an empty buffered
 		// window, so a chunk the cache cannot place (no zone left for its next
@@ -1398,6 +1396,31 @@ type columnarRewrite struct {
 	decoded, output               [][]byte
 	arena                         []byte
 	page                          [storeio.CommonPrimaryLeafMaxExtentBytes]byte
+	fit                           columnarFit
+}
+
+const (
+	// A leaf is full when a payload this large fits.
+	columnarLeafFull = storeio.ColumnarPrimaryLeafMaxPayload * 31 / 32
+	// columnarLeafTries is how often to try for a fuller one.
+	columnarLeafTries = 4
+)
+
+// columnarFit is how many rows of the last leaf took how many bytes. It says
+// about how many rows the next leaf takes.
+type columnarFit struct{ rows, bytes int }
+
+// fill estimates how many of n rows fill a leaf. It says n when that may be
+// all of them, so that no leaf with a few rows is split off.
+func (f columnarFit) fill(n int) int {
+	if f.bytes == 0 {
+		return n
+	}
+	rows := f.rows * storeio.ColumnarPrimaryLeafMaxPayload / f.bytes
+	if rows+rows/16 >= n {
+		return n
+	}
+	return max(1, rows)
 }
 
 var columnarRewrites scratchlease.Pool[columnarRewrite]
@@ -1524,7 +1547,6 @@ func (c *Table) putColumnarTabletLocked(
 	inKeys [][]byte,
 	inOrder columnarOrder,
 	inSrc *columnarRowSource,
-	hintRows *int,
 ) error {
 	w := acquireColumnarRewrite()
 	defer w.release()
@@ -1695,7 +1717,7 @@ func (c *Table) putColumnarTabletLocked(
 				w.outputKeys(len(w.decoded)+(r.end-r.start)), mergedBatch, splitBatch,
 				c.storeID, generation,
 				firstBucket, firstLocalID, firstFence,
-				allocLocalID, w, hintRows,
+				allocLocalID, w,
 			)
 			if encErr != nil {
 				if errors.Is(encErr, ErrPrimaryMacroSplitRequired) && len(inKeys) > 1 && len(stagedImages) > len(current) {
@@ -1722,7 +1744,7 @@ func (c *Table) putColumnarTabletLocked(
 				w.outputKeys(len(w.decoded)+(r.end-r.start)), mergedBatch, splitBatch,
 				c.storeID, generation,
 				leaf.bucket, leaf.localID, leaf.fence,
-				allocLocalID, w, hintRows,
+				allocLocalID, w,
 			)
 			if err != nil {
 				if errors.Is(err, ErrPrimaryMacroSplitRequired) && len(inKeys) > 1 && len(stagedImages) > len(current) {
@@ -1957,7 +1979,6 @@ func mergeAndEncodeColumnarLeaf(
 	firstFence []byte,
 	allocLocalID func() (uint16, storeio.BucketID, error),
 	w *columnarRewrite,
-	hintRows *int,
 ) ([]columnarEncodedLeaf, int, error) {
 	out := w.merged[:0]
 	var prevLastKey []byte
@@ -1998,7 +2019,7 @@ func mergeAndEncodeColumnarLeaf(
 				chunkKeys, chunkBatch, splitBatch,
 				storeID, generation,
 				bucket, localID, fence,
-				w, hintRows,
+				w,
 			)
 			if err != nil {
 				return err
@@ -2026,7 +2047,7 @@ func mergeAndEncodeColumnarLeaf(
 			chunkKeys, chunkBatch, splitBatch,
 			storeID, generation,
 			bucket, localID, fence,
-			allocLocalID, w, hintRows,
+			allocLocalID, w,
 		)
 		if err != nil {
 			return err
@@ -2087,10 +2108,9 @@ func mergeAndEncodeColumnarLeaf(
 	return out, inserted, nil
 }
 
-// encodeOneColumnarLeafFitting packs a maximal prefix of (keys, batch) into a
-// single <= 64 KiB "VCSB" leaf page and returns the encoded leaf and the number
-// of rows consumed. Uses hintRows to avoid repeated binary-search encodes on
-// uniform bulk streams.
+// encodeOneColumnarLeafFitting packs a prefix of (keys, batch) that fills it into
+// a single <= 64 KiB "VCSB" leaf page and returns the encoded leaf and the number
+// of rows consumed.
 func encodeOneColumnarLeafFitting(
 	keys [][]byte,
 	batch *columnbatch.Batch,
@@ -2101,120 +2121,65 @@ func encodeOneColumnarLeafFitting(
 	localID uint16,
 	fence []byte,
 	w *columnarRewrite,
-	hintRows *int,
 ) (columnarEncodedLeaf, int, error) {
 	hdr := storeio.CommonPrimaryLeafHeader{
 		StoreID:    storeID,
 		Generation: generation,
 		Bucket:     bucket,
 	}
-	// If we have a hint smaller than len(keys), probe the hint first so steady-state
-	// bulk loads pack each 64 KiB leaf in 1-2 encodes instead of ~12.
-	lo, hi := 1, len(keys)
-	bestCount := 0
-	var bestPage []byte
-	bestMatchesScratch := false
-
-	if hintRows != nil && *hintRows > 0 && *hintRows < len(keys) {
-		cand := *hintRows
-		if err := batch.SliceRowsInto(splitBatch, 0, cand); err != nil {
-			return columnarEncodedLeaf{}, 0, err
-		}
-		p, encErr := storeio.EncodeBestColumnarPrimaryLeaf(w.page[:], hdr, keys[:cand], splitBatch, &w.builder)
-		if encErr == nil {
-			bestCount = cand
-			bestPage = p
-			bestMatchesScratch = true
-			// If this hint already filled a 64 KiB extent, check if a slightly
-			// larger probe overflows; if cand+32 overflows, accept cand without
-			// full binary search (already >= 97% full).
-			probe := min(len(keys), cand+64)
-			if len(p) == storeio.CommonPrimaryLeafMaxExtentBytes && probe > cand {
-				if err := batch.SliceRowsInto(splitBatch, 0, probe); err != nil {
-					return columnarEncodedLeaf{}, 0, err
-				}
-				p2, err2 := storeio.EncodeBestColumnarPrimaryLeaf(w.page[:], hdr, keys[:probe], splitBatch, &w.builder)
-				if errors.Is(err2, storeio.ErrCommonPrimaryLeafFull) {
-					bestMatchesScratch = false
-					lo = hi + 1 // accept bestCount directly
-				} else if err2 == nil {
-					bestCount = probe
-					bestPage = p2
-					bestMatchesScratch = true
-					lo = probe + 1
-				} else {
-					return columnarEncodedLeaf{}, 0, err2
-				}
-			} else {
-				lo = cand + 1
+	// The size of each attempt says how many rows the next one takes, so that
+	// a leaf after another one usually takes one. count rows fit, over do not.
+	count, over := 0, len(keys)+1
+	var page []byte // of count rows, unless a later attempt took its place
+	encode := func(rows int) error {
+		view := batch
+		if rows < len(keys) {
+			view = splitBatch
+			if err := batch.SliceRowsInto(splitBatch, 0, rows); err != nil {
+				return err
 			}
-		} else if errors.Is(encErr, storeio.ErrCommonPrimaryLeafFull) {
-			hi = cand - 1
-		} else {
-			return columnarEncodedLeaf{}, 0, encErr
-		}
-	} else {
-		// Try encoding all rows first.
-		p, encErr := storeio.EncodeBestColumnarPrimaryLeaf(w.page[:], hdr, keys, batch, &w.builder)
-		if encErr == nil {
-			img := w.stage(p)
-			return columnarEncodedLeaf{
-				bucket:  bucket,
-				localID: localID,
-				fence:   fence,
-				image:   img,
-			}, len(keys), nil
-		}
-		if !errors.Is(encErr, storeio.ErrCommonPrimaryLeafFull) {
-			return columnarEncodedLeaf{}, 0, encErr
-		}
-		if len(keys) <= 1 {
-			return columnarEncodedLeaf{}, 0, storeio.ErrCommonPrimaryLeafFull
-		}
-		hi = len(keys) - 1
-	}
-
-	for lo <= hi {
-		mid := lo + (hi-lo)/2
-		if err := batch.SliceRowsInto(splitBatch, 0, mid); err != nil {
-			return columnarEncodedLeaf{}, 0, err
-		}
-		p, encErr := storeio.EncodeBestColumnarPrimaryLeaf(w.page[:], hdr, keys[:mid], splitBatch, &w.builder)
-		if encErr == nil {
-			bestCount = mid
-			bestPage = p
-			bestMatchesScratch = true
-			lo = mid + 1
-		} else if errors.Is(encErr, storeio.ErrCommonPrimaryLeafFull) {
-			bestMatchesScratch = false
-			hi = mid - 1
-		} else {
-			return columnarEncodedLeaf{}, 0, encErr
-		}
-	}
-	if bestCount == 0 {
-		return columnarEncodedLeaf{}, 0, storeio.ErrCommonPrimaryLeafFull
-	}
-	if hintRows != nil {
-		*hintRows = bestCount
-	}
-	if !bestMatchesScratch {
-		if err := batch.SliceRowsInto(splitBatch, 0, bestCount); err != nil {
-			return columnarEncodedLeaf{}, 0, err
 		}
 		var err error
-		bestPage, err = storeio.EncodeBestColumnarPrimaryLeaf(w.page[:], hdr, keys[:bestCount], splitBatch, &w.builder)
-		if err != nil {
+		page, err = storeio.EncodeBestColumnarPrimaryLeaf(w.page[:], hdr, keys[:rows], view, &w.builder)
+		return err
+	}
+	for try, rows := 1, w.fit.fill(len(keys)); ; try++ {
+		err := encode(rows)
+		size := w.builder.Size()
+		switch {
+		case err == nil:
+			count = rows
+			w.fit = columnarFit{rows, size}
+		case errors.Is(err, storeio.ErrCommonPrimaryLeafFull):
+			over, page = rows, nil
+		default:
+			return columnarEncodedLeaf{}, 0, err
+		}
+		full := err == nil && size > columnarLeafFull && (over <= len(keys) || w.fit.fill(len(keys)) < len(keys))
+		if full || over-count == 1 || count != 0 && try >= columnarLeafTries {
+			break
+		}
+		next := (count + over) / 2
+		if size != 0 && try < columnarLeafTries {
+			next = columnarFit{rows, size}.fill(len(keys))
+		}
+		rows = min(max(next, count+1), over-1)
+	}
+	if count == 0 {
+		return columnarEncodedLeaf{}, 0, storeio.ErrCommonPrimaryLeafFull
+	}
+	if page == nil {
+		if err := encode(count); err != nil {
 			return columnarEncodedLeaf{}, 0, err
 		}
 	}
-	img := w.stage(bestPage)
+	img := w.stage(page)
 	return columnarEncodedLeaf{
 		bucket:  bucket,
 		localID: localID,
 		fence:   fence,
 		image:   img,
-	}, bestCount, nil
+	}, count, nil
 }
 
 // encodeColumnarLeavesFitting encodes (keys, batch) into 1 or more <= 64 KiB
@@ -2231,37 +2196,13 @@ func encodeColumnarLeavesFitting(
 	firstFence []byte,
 	allocLocalID func() (uint16, storeio.BucketID, error),
 	w *columnarRewrite,
-	hintRows *int,
 ) ([]columnarEncodedLeaf, error) {
-	// Fast path: try encoding all rows into a single leaf.
-	page, err := storeio.EncodeBestColumnarPrimaryLeaf(
-		w.page[:],
-		storeio.CommonPrimaryLeafHeader{
-			StoreID:    storeID,
-			Generation: generation,
-			Bucket:     firstBucket,
-		},
-		keys, batch, &w.builder,
-	)
-	if err == nil {
-		img := w.stage(page)
-		w.encoded[0] = columnarEncodedLeaf{
-			bucket:  firstBucket,
-			localID: firstLocalID,
-			fence:   firstFence,
-			image:   img,
-		}
-		return w.encoded[:1], nil
-	}
-	if !errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
-		return nil, err
-	}
-	if len(keys) <= 1 {
+	if len(keys) == 0 {
 		return nil, storeio.ErrCommonPrimaryLeafFull
 	}
-
-	// Greedily pack maximal prefixes that fit within 64 KiB.
+	// Greedily pack prefixes that fill 64 KiB.
 	out := w.encoded[:0]
+	var err error
 	start := 0
 	for start < len(keys) {
 		var (
@@ -2300,7 +2241,7 @@ func encodeColumnarLeavesFitting(
 			keys[start:], subBatch, splitBatch,
 			storeID, generation,
 			bucket, localID, fence,
-			w, hintRows,
+			w,
 		)
 		if pooledSub != nil {
 			columnbatch.PutBatch(pooledSub)
@@ -2566,7 +2507,7 @@ func (c *Table) deleteColumnarTabletLocked(
 			keptKeys, keptBatch, splitBatch,
 			c.storeID, generation,
 			leaf.bucket, leaf.localID, leaf.fence,
-			allocLocalID, w, nil,
+			allocLocalID, w,
 		)
 		if err != nil {
 			return 0, err
