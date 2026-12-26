@@ -33,7 +33,9 @@ func countInt64Order(vals []int64, op Op, target int64) int64 {
 			acc0 = acc0.Add(archsimd.LoadInt64x4(w[0:4]).Equal(tgt).ToInt64x4())
 			acc1 = acc1.Add(archsimd.LoadInt64x4(w[4:8]).Equal(tgt).ToInt64x4())
 		}
-		return int64(i) + sumInt64x4(acc0.Add(acc1)) + countInt64OrderScalar(vals[i:], op, target)
+		result := int64(i) + sumInt64x4(acc0.Add(acc1)) + countInt64OrderScalar(vals[i:], op, target)
+		archsimd.ClearAVXUpperBits()
+		return result
 	case Gt:
 		for ; i+8 <= n; i += 8 {
 			w := vals[i : i+8 : i+8]
@@ -52,21 +54,27 @@ func countInt64Order(vals []int64, op Op, target int64) int64 {
 			acc0 = acc0.Add(archsimd.LoadInt64x4(w[0:4]).Greater(tgt).ToInt64x4())
 			acc1 = acc1.Add(archsimd.LoadInt64x4(w[4:8]).Greater(tgt).ToInt64x4())
 		}
-		return int64(i) + sumInt64x4(acc0.Add(acc1)) + countInt64OrderScalar(vals[i:], op, target)
+		result := int64(i) + sumInt64x4(acc0.Add(acc1)) + countInt64OrderScalar(vals[i:], op, target)
+		archsimd.ClearAVXUpperBits()
+		return result
 	case Ge:
 		for ; i+8 <= n; i += 8 {
 			w := vals[i : i+8 : i+8]
 			acc0 = acc0.Add(tgt.Greater(archsimd.LoadInt64x4(w[0:4])).ToInt64x4())
 			acc1 = acc1.Add(tgt.Greater(archsimd.LoadInt64x4(w[4:8])).ToInt64x4())
 		}
-		return int64(i) + sumInt64x4(acc0.Add(acc1)) + countInt64OrderScalar(vals[i:], op, target)
+		result := int64(i) + sumInt64x4(acc0.Add(acc1)) + countInt64OrderScalar(vals[i:], op, target)
+		archsimd.ClearAVXUpperBits()
+		return result
 	default:
+		archsimd.ClearAVXUpperBits()
 		return 0
 	}
 	count := sumInt64x4(acc0.Add(acc1))
 	if i < n {
 		count += countInt64OrderScalar(vals[i:], op, target)
 	}
+	archsimd.ClearAVXUpperBits()
 	return count
 }
 
@@ -97,5 +105,7 @@ func countInt64Interval(vals []int64, lower, upper int64, upperUnbounded bool) i
 		acc0 = acc0.Add(s0.Greater(vSpan).ToInt64x4())
 		acc1 = acc1.Add(s1.Greater(vSpan).ToInt64x4())
 	}
-	return int64(i) + sumInt64x4(acc0.Add(acc1)) + countInt64IntervalScalar(vals[i:], lower, upper, false)
+	result := int64(i) + sumInt64x4(acc0.Add(acc1)) + countInt64IntervalScalar(vals[i:], lower, upper, false)
+	archsimd.ClearAVXUpperBits()
+	return result
 }

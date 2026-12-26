@@ -40,6 +40,7 @@ func andWordsAVX2(dst, a, b []uint64) int {
 	if i < n {
 		pop += andWordsScalar(dst[i:], a[i:], b[i:])
 	}
+	archsimd.ClearAVXUpperBits()
 	return pop
 }
 
@@ -64,6 +65,7 @@ func orWordsCommonAVX2(dst, a, b []uint64) int {
 	if i < n {
 		pop += orWordsCommonScalar(dst[i:], a[i:], b[i:])
 	}
+	archsimd.ClearAVXUpperBits()
 	return pop
 }
 
@@ -88,6 +90,7 @@ func andNotCommonAVX2(dst, a, ex []uint64) int {
 	if i < n {
 		pop += andNotCommonScalar(dst[i:], a[i:], ex[i:])
 	}
+	archsimd.ClearAVXUpperBits()
 	return pop
 }
 
@@ -118,15 +121,18 @@ func anyNonZeroAVX2(words []uint64) bool {
 		v0 := archsimd.LoadUint64x4Array((*[4]uint64)(wa[0:4]))
 		v1 := archsimd.LoadUint64x4Array((*[4]uint64)(wa[4:8]))
 		if v0.Or(v1).Equal(zero).ToBits() != 0xf {
+			archsimd.ClearAVXUpperBits()
 			return true
 		}
 	}
 	for ; i+4 <= n; i += 4 {
 		v := archsimd.LoadUint64x4Array((*[4]uint64)(words[i : i+4]))
 		if v.Equal(zero).ToBits() != 0xf {
+			archsimd.ClearAVXUpperBits()
 			return true
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return anyNonZeroScalar(words[i:])
 }
 
@@ -141,14 +147,17 @@ func equalWordsAVX2(a, b []uint64) bool {
 		x0 := archsimd.LoadUint64x4Array((*[4]uint64)(aa[0:4])).Xor(archsimd.LoadUint64x4Array((*[4]uint64)(ba[0:4])))
 		x1 := archsimd.LoadUint64x4Array((*[4]uint64)(aa[4:8])).Xor(archsimd.LoadUint64x4Array((*[4]uint64)(ba[4:8])))
 		if x0.Or(x1).Equal(zero).ToBits() != 0xf {
+			archsimd.ClearAVXUpperBits()
 			return false
 		}
 	}
 	for ; i+4 <= n; i += 4 {
 		x := archsimd.LoadUint64x4Array((*[4]uint64)(a[i : i+4])).Xor(archsimd.LoadUint64x4Array((*[4]uint64)(b[i : i+4])))
 		if x.Equal(zero).ToBits() != 0xf {
+			archsimd.ClearAVXUpperBits()
 			return false
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return equalWordsScalar(a[i:], b[i:])
 }

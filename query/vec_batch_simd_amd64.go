@@ -49,6 +49,7 @@ func vecAddInt64AVX2(dst, a, b []int64) {
 	for ; i < n; i++ {
 		dst[i] = a[i] + b[i]
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func vecSubInt64AVX2(dst, a, b []int64) {
@@ -63,6 +64,7 @@ func vecSubInt64AVX2(dst, a, b []int64) {
 	for ; i < n; i++ {
 		dst[i] = a[i] - b[i]
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func vecAddFloat64AVX2(dst, a, b []float64) {
@@ -77,6 +79,7 @@ func vecAddFloat64AVX2(dst, a, b []float64) {
 	for ; i < n; i++ {
 		dst[i] = a[i] + b[i]
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func vecSubFloat64AVX2(dst, a, b []float64) {
@@ -91,6 +94,7 @@ func vecSubFloat64AVX2(dst, a, b []float64) {
 	for ; i < n; i++ {
 		dst[i] = a[i] - b[i]
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func vecMulFloat64AVX2(dst, a, b []float64) {
@@ -105,6 +109,7 @@ func vecMulFloat64AVX2(dst, a, b []float64) {
 	for ; i < n; i++ {
 		dst[i] = a[i] * b[i]
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func vecDivFloat64AVX2(dst, a, b []float64) {
@@ -119,6 +124,7 @@ func vecDivFloat64AVX2(dst, a, b []float64) {
 	for ; i < n; i++ {
 		dst[i] = a[i] / b[i]
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func vecFilterInt64GTAVX2(vals []int64, thresh int64, mask *[VecMaskWords]uint64) {
@@ -139,6 +145,7 @@ func vecFilterInt64GTAVX2(vals []int64, thresh int64, mask *[VecMaskWords]uint64
 			mask[i>>6] |= uint64(1) << uint(i&63)
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func vecFilterInt64EQAVX2(vals []int64, thresh int64, mask *[VecMaskWords]uint64) {
@@ -159,6 +166,7 @@ func vecFilterInt64EQAVX2(vals []int64, thresh int64, mask *[VecMaskWords]uint64
 			mask[i>>6] |= uint64(1) << uint(i&63)
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func vecFilterInt64LTAVX2(vals []int64, thresh int64, mask *[VecMaskWords]uint64) {
@@ -179,6 +187,7 @@ func vecFilterInt64LTAVX2(vals []int64, thresh int64, mask *[VecMaskWords]uint64
 			mask[i>>6] |= uint64(1) << uint(i&63)
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func vecFilterFloat64GTAVX2(vals []float64, thresh float64, mask *[VecMaskWords]uint64) {
@@ -199,6 +208,7 @@ func vecFilterFloat64GTAVX2(vals []float64, thresh float64, mask *[VecMaskWords]
 			mask[i>>6] |= uint64(1) << uint(i&63)
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func vecSumInt64AllAVX2(vals []int64) int64 {
@@ -214,6 +224,7 @@ func vecSumInt64AllAVX2(vals []int64) int64 {
 	for ; i < n; i++ {
 		sum += vals[i]
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -230,5 +241,6 @@ func vecSumFloat64AllAVX2(vals []float64) float64 {
 	for ; i < n; i++ {
 		sum += vals[i]
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }

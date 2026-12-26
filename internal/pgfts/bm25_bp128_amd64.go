@@ -53,4 +53,5 @@ func bp128Unpack128Impl(src []byte, bw uint8, dst *[bp128BlockDocs]uint32) {
 	default:
 		bp128Unpack128Scalar(src, bw, dst)
 	}
+	archsimd.ClearAVXUpperBits()
 }

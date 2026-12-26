@@ -60,5 +60,6 @@ func rabitqDot4Impl(code, planes []uint64, words int) uint32 {
 		s2 += uint32(bits.OnesCount64(c & p2[w]))
 		s3 += uint32(bits.OnesCount64(c & p3[w]))
 	}
+	archsimd.ClearAVXUpperBits()
 	return s0 + (s1 << 1) + (s2 << 2) + (s3 << 3)
 }

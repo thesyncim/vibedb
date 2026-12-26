@@ -75,6 +75,7 @@ func dotF32AVX2(a, b []float32) float32 {
 	for ; i < n; i++ {
 		sum += float64(a[i]) * float64(b[i])
 	}
+	archsimd.ClearAVXUpperBits()
 	return float32(sum)
 }
 
@@ -113,6 +114,7 @@ func l2SqF32AVX2(a, b []float32) float32 {
 		d := float64(a[i]) - float64(b[i])
 		sum += d * d
 	}
+	archsimd.ClearAVXUpperBits()
 	return float32(sum)
 }
 
@@ -162,6 +164,7 @@ func cosineF32AVX2(a, b []float32) float32 {
 		na += av * av
 		nb += bv * bv
 	}
+	archsimd.ClearAVXUpperBits()
 	return finalizeCosineF32(dot, na, nb)
 }
 
@@ -196,6 +199,7 @@ func normSqF32AVX2(a []float32) float32 {
 		v := float64(a[i])
 		sum += v * v
 	}
+	archsimd.ClearAVXUpperBits()
 	return float32(sum)
 }
 
@@ -229,6 +233,7 @@ func dotSQ8AVX2(a, b []uint8) uint32 {
 	for ; i < n; i++ {
 		sum += uint32(a[i]) * uint32(b[i])
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -267,6 +272,7 @@ func l2SqSQ8AVX2(a, b []uint8) uint32 {
 		d := int32(a[i]) - int32(b[i])
 		sum += uint32(d * d)
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -300,6 +306,7 @@ func dotSQ8SignedByteAVX2(a, b []byte) int32 {
 	for ; i < n; i++ {
 		sum += int32(int8(a[i])) * int32(int8(b[i]))
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -330,6 +337,7 @@ func dotF32SQ8SignedAVX2(q []float32, code []byte) float32 {
 	for ; i < n; i++ {
 		sum += float64(q[i]) * float64(int8(code[i]))
 	}
+	archsimd.ClearAVXUpperBits()
 	return float32(sum)
 }
 
@@ -366,6 +374,7 @@ func l2SqF32SQ8SignedAVX2(q []float32, code []byte, offset, scale float32) float
 		d := float64(q[i]) - (float64(offset) + float64(scale)*float64(int8(code[i])))
 		sum += d * d
 	}
+	archsimd.ClearAVXUpperBits()
 	return float32(sum)
 }
 
@@ -415,6 +424,7 @@ func dotSQ4AVX2(a, b []byte, dim int) uint32 {
 	if dim&1 == 1 {
 		sum += uint32(a[fullBytes]&0x0F) * uint32(b[fullBytes]&0x0F)
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -487,6 +497,7 @@ func dotAndSumSQ4AVX2(a, b []byte, dim int) (dot, sumA, sumB uint32) {
 		sumA += a0
 		sumB += b0
 	}
+	archsimd.ClearAVXUpperBits()
 	return dot, sumA, sumB
 }
 
@@ -543,6 +554,7 @@ func dotI8SQ4SplitAVX2(qEven, qOdd, packed []byte, dim int) int32 {
 	if dim&1 == 1 {
 		sum += int32(int8(qEven[fullBytes])) * int32(packed[fullBytes]&0x0F)
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -590,6 +602,7 @@ func dotF32SQ4AVX2(q []float32, packed []byte, dim int) float32 {
 	if dim&1 == 1 {
 		sum += float64(q[d]) * float64(packed[fullBytes]&0x0F)
 	}
+	archsimd.ClearAVXUpperBits()
 	return float32(sum)
 }
 
@@ -644,6 +657,7 @@ func l2SqF32SQ4AVX2(q []float32, packed []byte, dim int, minVal, scale float32) 
 		da := float64(q[d]) - (float64(minVal) + float64(scale)*float64(packed[fullBytes]&0x0F))
 		sum += da * da
 	}
+	archsimd.ClearAVXUpperBits()
 	return float32(sum)
 }
 
@@ -697,5 +711,6 @@ func l2SqSQ4NodesAVX2(a, b []byte, dim int, minA, scaleA, minB, scaleB float32) 
 		df0 := dMin64 + sa64*float64(a[fullBytes]&0x0F) - sb64*float64(b[fullBytes]&0x0F)
 		sum += df0 * df0
 	}
+	archsimd.ClearAVXUpperBits()
 	return float32(sum)
 }

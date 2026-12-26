@@ -90,6 +90,7 @@ func intersectSortedUint32CountAVX2(a, b []uint32) int {
 	if i < na && j < nb {
 		count += intersectSortedUint32CountScalar(a[i:], b[j:])
 	}
+	archsimd.ClearAVXUpperBits()
 	return count
 }
 
@@ -161,6 +162,7 @@ func intersectCountGallopAVX2(a, b []uint32) int {
 			}
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return count
 }
 
@@ -233,6 +235,7 @@ func intersectSortedUint32AppendAVX2(dst, a, b []uint32) []uint32 {
 	if i < na && j < nb {
 		dst = intersectSortedUint32AppendScalar(dst, a[i:], b[j:])
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst
 }
 
@@ -303,6 +306,7 @@ func intersectAppendGallopAVX2(dst, a, b []uint32) []uint32 {
 			}
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst
 }
 

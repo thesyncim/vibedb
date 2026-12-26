@@ -66,6 +66,7 @@ func l2DistSqF32AVX2(a, b []float32) float64 {
 		d := float64(a[i]) - float64(b[i])
 		sum += d * d
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -115,6 +116,7 @@ func cosineDistF32AVX2(a, b []float32) float64 {
 		na += av * av
 		nb += bv * bv
 	}
+	archsimd.ClearAVXUpperBits()
 	return finalizeCosine(dot, na, nb)
 }
 
@@ -143,6 +145,7 @@ func innerProductF32AVX2(a, b []float32) float64 {
 	for ; i < n; i++ {
 		sum += float64(a[i]) * float64(b[i])
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -174,6 +177,7 @@ func l1DistF32AVX2(a, b []float32) float64 {
 	for ; i < n; i++ {
 		sum += math.Abs(float64(a[i]) - float64(b[i]))
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -202,6 +206,7 @@ func normSqF32AVX2(a []float32) float64 {
 		v := float64(a[i])
 		sum += v * v
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -234,6 +239,7 @@ func l2DistSqF64AVX2(a, b []float64) float64 {
 		d := a[i] - b[i]
 		sum += d * d
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -283,6 +289,7 @@ func cosineDistF64AVX2(a, b []float64) float64 {
 		na += av * av
 		nb += bv * bv
 	}
+	archsimd.ClearAVXUpperBits()
 	return finalizeCosine(dot, na, nb)
 }
 
@@ -311,6 +318,7 @@ func innerProductF64AVX2(a, b []float64) float64 {
 	for ; i < n; i++ {
 		sum += a[i] * b[i]
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -342,6 +350,7 @@ func l1DistF64AVX2(a, b []float64) float64 {
 	for ; i < n; i++ {
 		sum += math.Abs(a[i] - b[i])
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -369,5 +378,6 @@ func normSqF64AVX2(a []float64) float64 {
 	for ; i < n; i++ {
 		sum += a[i] * a[i]
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }

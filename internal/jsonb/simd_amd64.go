@@ -27,10 +27,12 @@ func scanStringPlainLong(s []byte, i int) int {
 		v := archsimd.LoadUint8x32Array((*[32]uint8)(s[i:]))
 		m := v.Equal(q).Or(v.Equal(bs)).Or(v.Less(sp)).Or(v.Greater(hi)).ToBits()
 		if m != 0 {
+			archsimd.ClearAVXUpperBits()
 			return i + bits.TrailingZeros32(m)
 		}
 		i += 32
 	}
+	archsimd.ClearAVXUpperBits()
 	return scanStringPlainScalar(s, i)
 }
 
@@ -46,10 +48,12 @@ func scanEscapeLong(s []byte, i int) int {
 		v := archsimd.LoadUint8x32Array((*[32]uint8)(s[i:]))
 		m := v.Equal(q).Or(v.Equal(bs)).Or(v.Less(sp)).ToBits()
 		if m != 0 {
+			archsimd.ClearAVXUpperBits()
 			return i + bits.TrailingZeros32(m)
 		}
 		i += 32
 	}
+	archsimd.ClearAVXUpperBits()
 	return scanEscapeScalar(s, i)
 }
 
@@ -67,13 +71,16 @@ func validStringLong(s []byte) bool {
 		if m != 0 {
 			for j := i; j < n; j++ {
 				if s[j] == 0 {
+					archsimd.ClearAVXUpperBits()
 					return false
 				}
 			}
+			archsimd.ClearAVXUpperBits()
 			return utf8.Valid(s[i:])
 		}
 		i += 32
 	}
+	archsimd.ClearAVXUpperBits()
 	return validStringScalar(s[i:])
 }
 
@@ -90,9 +97,11 @@ func skipSpaceLong(s []byte, i int) int {
 		v := archsimd.LoadUint8x32Array((*[32]uint8)(s[i:]))
 		nonWS := v.Equal(sp).Or(v.Equal(tab)).Or(v.Equal(nl)).Or(v.Equal(cr)).ToBits()
 		if nonWS != 0xffffffff {
+			archsimd.ClearAVXUpperBits()
 			return i + bits.TrailingZeros32(^nonWS)
 		}
 		i += 32
 	}
+	archsimd.ClearAVXUpperBits()
 	return skipSpaceScalar(s, i)
 }

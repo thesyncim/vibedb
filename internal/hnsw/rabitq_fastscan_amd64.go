@@ -145,6 +145,7 @@ func rabitqFastScan4Impl(codes4, planes []uint64, words int, out *[4]uint32) {
 	for j := range 4 {
 		out[j] = t[j][0] + (t[j][1] << 1) + (t[j][2] << 2) + (t[j][3] << 3)
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 // rabitqLUTScan16Impl scores 16 RaBitQ-ex vectors simultaneously using pure
@@ -187,4 +188,5 @@ func rabitqLUTScan16Impl(blk, lut []byte, byteGroups int, out *[16]uint32) {
 			out[2*k+1] += uint32(o[k]) + uint32(o[8+k])
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 }

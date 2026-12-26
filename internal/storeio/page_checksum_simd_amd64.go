@@ -191,8 +191,10 @@ func pageChecksumAVX512(data []byte) uint32 {
 		Xor(x0.GetHi().GetHi())
 	crc := reduceCRC32C128PCLMUL(residue)
 	if i == len(data) {
+		archsimd.ClearAVXUpperBits()
 		return ^crc
 	}
+	archsimd.ClearAVXUpperBits()
 	return crc32.Update(^crc, pageChecksumTable, data[i:])
 }
 

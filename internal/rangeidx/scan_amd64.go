@@ -84,6 +84,7 @@ func scanPointBlockAVX2(
 			dst = append(dst, docIDs[i])
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst
 }
 
@@ -127,6 +128,7 @@ func scanOverlapBlockAVX2(
 			dst = append(dst, docIDs[i])
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst
 }
 
@@ -170,6 +172,7 @@ func scanContainedByBlockAVX2(
 			dst = append(dst, docIDs[i])
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst
 }
 
@@ -213,6 +216,7 @@ func scanContainsRangeBlockAVX2(
 			dst = append(dst, docIDs[i])
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst
 }
 
@@ -256,6 +260,7 @@ func scanAdjacentBlockAVX2(
 			dst = append(dst, docIDs[i])
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst
 }
 
@@ -296,6 +301,7 @@ func scanUpperEqBlockAVX2(
 			dst = append(dst, docIDs[i])
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst
 }
 
@@ -326,6 +332,7 @@ func findFirstOverlapAVX2(
 			lane := bits.TrailingZeros32(bm)
 			idx := i + lane
 			if !hasExclude || docIDs[idx] != excludeDocID {
+				archsimd.ClearAVXUpperBits()
 				return docIDs[idx], idx, true
 			}
 			bm &= bm - 1
@@ -338,6 +345,7 @@ func findFirstOverlapAVX2(
 			lane := bits.TrailingZeros32(bm)
 			idx := i + lane
 			if !hasExclude || docIDs[idx] != excludeDocID {
+				archsimd.ClearAVXUpperBits()
 				return docIDs[idx], idx, true
 			}
 			bm &= bm - 1
@@ -345,9 +353,11 @@ func findFirstOverlapAVX2(
 	}
 	for ; i < n; i++ {
 		if lowers[i] < qUpper && qLower < uppers[i] && (!hasExclude || docIDs[i] != excludeDocID) {
+			archsimd.ClearAVXUpperBits()
 			return docIDs[i], i, true
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return 0, -1, false
 }
 
@@ -447,6 +457,7 @@ func scanUpperGreaterBlocksAVX2(
 			dst = scanUpperGreaterBlockAVX2(uppers[lo:hi], docIDs[lo:hi], deleted, lo, vT, dst)
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst
 }
 
@@ -575,6 +586,7 @@ func scanContainsRangeBlocksAVX2(
 		}
 		dst = scanContainsRangeBlockAVX2(lowers[lo:hi], uppers[lo:hi], docIDs[lo:hi], deleted, lo, qLower, qUpper, dst)
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst
 }
 
@@ -633,5 +645,6 @@ func scanUpperEqBlocksAVX2(
 		}
 		dst = scanUpperEqBlockAVX2(uppers[lo:hi], docIDs[lo:hi], deleted, lo, target, dst)
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst
 }

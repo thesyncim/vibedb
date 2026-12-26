@@ -16,6 +16,7 @@ func joinBloomInsertBlock(block *joinBloomBlock, low uint32) {
 	positions := h.Mul(archsimd.LoadUint32x8Array(&joinBloomSalt)).ShiftAllRight(27)
 	w := archsimd.BroadcastUint32x8(1).ShiftLeft(positions)
 	archsimd.LoadUint32x8Array((*[8]uint32)(block)).Or(w).StoreArray((*[8]uint32)(block))
+	archsimd.ClearAVXUpperBits()
 }
 
 func joinBloomInsertBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64) {
@@ -31,6 +32,7 @@ func joinBloomInsertBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64)
 		w := one.ShiftLeft(h.Mul(salt).ShiftAllRight(27))
 		archsimd.LoadUint32x8Array((*[8]uint32)(block)).Or(w).StoreArray((*[8]uint32)(block))
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 // joinBloomTestBatch probes eight keys at a time in AVX2 lanes with a
@@ -90,6 +92,7 @@ func joinBloomTestBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64, a
 	if i < n {
 		hits += joinBloomTestBatchScalar(blocks, mask, hashes[i:], admitted[i:])
 	}
+	archsimd.ClearAVXUpperBits()
 	return hits
 }
 
@@ -150,5 +153,6 @@ func joinBloomTestSelectBatch(blocks []joinBloomBlock, mask uint32, hashes []uin
 			hits++
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return hits
 }

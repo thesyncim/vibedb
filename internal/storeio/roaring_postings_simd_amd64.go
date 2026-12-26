@@ -49,6 +49,7 @@ func rpBitmapPopCount(b []byte) int {
 			acc1 = archsimd.Uint8x32{}
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return total
 }
 
@@ -79,6 +80,7 @@ func rpBitmapAndCount(a, b []byte) int {
 			acc1 = archsimd.Uint8x32{}
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return total
 }
 
@@ -112,6 +114,7 @@ func rpBitmapAndInto(dst, a, b []byte) int {
 			acc1 = archsimd.Uint8x32{}
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return total
 }
 
@@ -145,6 +148,7 @@ func rpBitmapOrInto(dst, a, b []byte) int {
 			acc1 = archsimd.Uint8x32{}
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return total
 }
 
@@ -178,6 +182,7 @@ func rpBitmapAndNotInto(dst, a, b []byte) int {
 			acc1 = archsimd.Uint8x32{}
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return total
 }
 
@@ -189,15 +194,18 @@ func rpArrayContainsU16(data []byte, n int, x uint16) bool {
 	i := 0
 	for i+16 <= n {
 		if archsimd.LoadUint8x32Array((*[32]uint8)(data[i*2:])).ReshapeToUint16s().Equal(needle).ToInt16x16().ToBits().ReshapeToUint8s().AsInt8x32().Less(zero).ToBits() != 0 {
+			archsimd.ClearAVXUpperBits()
 			return true
 		}
 		i += 16
 	}
 	for ; i < n; i++ {
 		if uint16(data[i*2])|uint16(data[i*2+1])<<8 == x {
+			archsimd.ClearAVXUpperBits()
 			return true
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return false
 }
 

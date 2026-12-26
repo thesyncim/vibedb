@@ -39,10 +39,12 @@ func allBits01AVX2(s string) bool {
 	i := 0
 	for n-i >= 32 {
 		if archsimd.LoadUint8x32Array(strPtr32(s, i)).And(vMask).Equal(vZero).ToBits() != 0xffffffff {
+			archsimd.ClearAVXUpperBits()
 			return false
 		}
 		i += 32
 	}
+	archsimd.ClearAVXUpperBits()
 	return allBits01Scalar(s[i:])
 }
 
@@ -60,10 +62,12 @@ func allHexASCIIAVX2(s string) bool {
 	for n-i >= 32 {
 		v := archsimd.LoadUint8x32Array(strPtr32(s, i))
 		if v.Sub(vZero).Less(vTen).Or(v.Or(vCase).Sub(vA).Less(vSix)).ToBits() != 0xffffffff {
+			archsimd.ClearAVXUpperBits()
 			return false
 		}
 		i += 32
 	}
+	archsimd.ClearAVXUpperBits()
 	return allHexASCIIScalar(s[i:])
 }
 
@@ -78,13 +82,16 @@ func findQuoteOrSlashAVX2(s string) int {
 	for n-i >= 32 {
 		v := archsimd.LoadUint8x32Array(strPtr32(s, i))
 		if m := v.Equal(vQuote).Or(v.Equal(vSlash)).ToBits(); m != 0 {
+			archsimd.ClearAVXUpperBits()
 			return i + bits.TrailingZeros32(m)
 		}
 		i += 32
 	}
 	if tail := findQuoteOrSlashScalar(s[i:]); tail >= 0 {
+		archsimd.ClearAVXUpperBits()
 		return i + tail
 	}
+	archsimd.ClearAVXUpperBits()
 	return -1
 }
 
@@ -101,12 +108,15 @@ func findJSONBOutsideSpecialAVX2(s string) int {
 	for n-i >= 32 {
 		v := archsimd.LoadUint8x32Array(strPtr32(s, i))
 		if m := v.Equal(vQuote).Or(v.Equal(vDash)).Or(v.Sub(vZero).Less(vTen)).ToBits(); m != 0 {
+			archsimd.ClearAVXUpperBits()
 			return i + bits.TrailingZeros32(m)
 		}
 		i += 32
 	}
 	if tail := findJSONBOutsideSpecialScalar(s[i:]); tail >= 0 {
+		archsimd.ClearAVXUpperBits()
 		return i + tail
 	}
+	archsimd.ClearAVXUpperBits()
 	return -1
 }

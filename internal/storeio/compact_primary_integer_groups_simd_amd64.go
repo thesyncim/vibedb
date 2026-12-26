@@ -31,11 +31,14 @@ func compactPacked4MaxBelowSIMD(data []byte, count, limit int) bool {
 		rem = rem[32:]
 	}
 	if int(reduceUint8x32MaxAVX2(maxVec)) >= limit {
+		archsimd.ClearAVXUpperBits()
 		return false
 	}
 	if row < count {
+		archsimd.ClearAVXUpperBits()
 		return compactPacked4MaxBelowScalar(rem, count-row, limit)
 	}
+	archsimd.ClearAVXUpperBits()
 	return true
 }
 
@@ -48,6 +51,7 @@ func compactUnpackPacked4x32SIMD(dst *[32]uint8, src *[16]uint8) {
 	lo := w.And(archsimd.BroadcastUint16x16(0x000f))
 	hi := w.And(archsimd.BroadcastUint16x16(0x00f0)).ShiftAllLeft(4)
 	lo.Or(hi).ReshapeToUint8s().StoreArray(dst)
+	archsimd.ClearAVXUpperBits()
 }
 
 func compactUnpackPacked7x16SIMD(dst *[16]uint16, src *[16]uint8) {

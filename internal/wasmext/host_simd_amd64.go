@@ -54,6 +54,7 @@ func dotF32Bytes(a, b []byte) float32 {
 		sum += math.Float32frombits(binary.LittleEndian.Uint32(a[i:i+4])) *
 			math.Float32frombits(binary.LittleEndian.Uint32(b[i:i+4]))
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -97,8 +98,10 @@ func cosineF32Bytes(a, b []byte) float32 {
 	}
 	denom := float32(math.Sqrt(float64(na) * float64(nb)))
 	if denom == 0 {
+		archsimd.ClearAVXUpperBits()
 		return 0
 	}
+	archsimd.ClearAVXUpperBits()
 	return dot / denom
 }
 
@@ -135,6 +138,7 @@ func l2F32Bytes(a, b []byte) float32 {
 			math.Float32frombits(binary.LittleEndian.Uint32(b[i:i+4]))
 		sum += d * d
 	}
+	archsimd.ClearAVXUpperBits()
 	return sum
 }
 
@@ -160,6 +164,7 @@ func packI64ToLE(dst []byte, src []int64) {
 	for ; i < n; i++ {
 		binary.LittleEndian.PutUint64(dst[i*8:i*8+8], uint64(src[i]))
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func unpackLEToI64(dst []int64, src []byte) {
@@ -181,6 +186,7 @@ func unpackLEToI64(dst []int64, src []byte) {
 	for ; i < n; i++ {
 		dst[i] = int64(binary.LittleEndian.Uint64(src[i*8 : i*8+8]))
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func packF64ToLE(dst []byte, src []float64) {
@@ -202,6 +208,7 @@ func packF64ToLE(dst []byte, src []float64) {
 	for ; i < n; i++ {
 		binary.LittleEndian.PutUint64(dst[i*8:i*8+8], math.Float64bits(src[i]))
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func unpackLEToF64(dst []float64, src []byte) {
@@ -223,6 +230,7 @@ func unpackLEToF64(dst []float64, src []byte) {
 	for ; i < n; i++ {
 		dst[i] = math.Float64frombits(binary.LittleEndian.Uint64(src[i*8 : i*8+8]))
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func packF32ToLE(dst []byte, src []float32) {
@@ -244,6 +252,7 @@ func packF32ToLE(dst []byte, src []float32) {
 	for ; i < n; i++ {
 		binary.LittleEndian.PutUint32(dst[i*4:i*4+4], math.Float32bits(src[i]))
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 func unpackLEToF32(dst []float32, src []byte) {
@@ -265,4 +274,5 @@ func unpackLEToF32(dst []float32, src []byte) {
 	for ; i < n; i++ {
 		dst[i] = math.Float32frombits(binary.LittleEndian.Uint32(src[i*4 : i*4+4]))
 	}
+	archsimd.ClearAVXUpperBits()
 }

@@ -49,6 +49,7 @@ func chunkMaxes16AVX2(scores []float32, dst []float32) {
 		}
 		dst[c] = m
 	}
+	archsimd.ClearAVXUpperBits()
 }
 
 // collectWindowCandsAVX2 scans 16 float32 window accumulators per iteration via
@@ -86,6 +87,7 @@ func collectWindowCandsAVX2(scores []float32, cutoff float32, dst []windowCand) 
 			scores[i] = 0
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return dst
 }
 
@@ -127,6 +129,7 @@ func normSqAVX2(vals []float32) float32 {
 		v := float64(vals[i])
 		sum += v * v
 	}
+	archsimd.ClearAVXUpperBits()
 	return float32(sum)
 }
 
@@ -220,6 +223,7 @@ func dotAVX2(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) float
 			j++
 		}
 	}
+	archsimd.ClearAVXUpperBits()
 	return float32(sum)
 }
 
@@ -284,5 +288,6 @@ func l2SqAVX2(aIdx []uint32, aVal []float32, bIdx []uint32, bVal []float32) floa
 	if j < nb {
 		sum += float64(normSqAVX2(bVal[j:]))
 	}
+	archsimd.ClearAVXUpperBits()
 	return float32(sum)
 }

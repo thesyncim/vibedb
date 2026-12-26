@@ -15,12 +15,14 @@ func containsWide(ids []byte, target uint32) bool {
 		a := v.Equal(archsimd.LoadUint8x32Array((*[32]uint8)(b[0:32])).ReshapeToUint32s())
 		c := v.Equal(archsimd.LoadUint8x32Array((*[32]uint8)(b[32:64])).ReshapeToUint32s())
 		if a.Or(c).ToBits() != 0 {
+			archsimd.ClearAVXUpperBits()
 			return true
 		}
 		i += 64
 	}
 	if i+32 <= len(ids) {
 		if v.Equal(archsimd.LoadUint8x32Array((*[32]uint8)(ids[i:i+32])).ReshapeToUint32s()).ToBits() != 0 {
+			archsimd.ClearAVXUpperBits()
 			return true
 		}
 		i += 32
@@ -28,10 +30,12 @@ func containsWide(ids []byte, target uint32) bool {
 	if i+16 <= len(ids) {
 		v4 := archsimd.BroadcastUint32x4(target)
 		if v4.Equal(archsimd.LoadUint8x16Array((*[16]uint8)(ids[i:i+16])).ReshapeToUint32s()).ToBits() != 0 {
+			archsimd.ClearAVXUpperBits()
 			return true
 		}
 		i += 16
 	}
+	archsimd.ClearAVXUpperBits()
 	return containsScalar(ids[i:], target)
 }
 
@@ -53,5 +57,6 @@ func skipWeights(data []byte, bound int64, stride int) int {
 		}
 		i += stride
 	}
+	archsimd.ClearAVXUpperBits()
 	return i
 }
