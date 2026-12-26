@@ -92,9 +92,8 @@ type GraphCSR struct {
 // When undirected is true, each edge (u, v) is stored in both directions with
 // self-loops removed so CountTriangles and bidirectional BFS are exact.
 func BuildGraphCSR(numVertices uint32, rawEdges [][2]uint32, undirected bool) (*GraphCSR, error) {
-	v := int(numVertices)
 	for _, e := range rawEdges {
-		if int(e[0]) >= v || int(e[1]) >= v {
+		if e[0] >= numVertices || e[1] >= numVertices {
 			return nil, ErrGraphInvalid
 		}
 	}

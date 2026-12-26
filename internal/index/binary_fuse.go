@@ -125,21 +125,7 @@ func (f *BinaryFuse8) BuildInto(keys []uint64, sc *BinaryFuseScratch) error {
 		f.fp = f.fp[:p.arrayLen]
 		clear(f.fp)
 	}
-	fp := f.fp
-	for i := int(p.numKeys) - 1; i >= 0; i-- {
-		h := p.reverseOrder[i]
-		found := p.reverseH[i]
-		h0, h1, h2 := bffHash3(h, p.segLen, p.segLenMask, p.segCountLen)
-		v := uint8(bffFingerprint64(h))
-		switch found {
-		case 0:
-			fp[h0] = v ^ fp[h1] ^ fp[h2]
-		case 1:
-			fp[h1] = v ^ fp[h0] ^ fp[h2]
-		default:
-			fp[h2] = v ^ fp[h0] ^ fp[h1]
-		}
-	}
+	assignBinaryFuseFP(f.fp, p)
 	f.seed = p.seed
 	f.segLen = p.segLen
 	f.segLenMask = p.segLenMask
@@ -265,21 +251,7 @@ func (f *BinaryFuse16) BuildInto(keys []uint64, sc *BinaryFuseScratch) error {
 		f.fp = f.fp[:p.arrayLen]
 		clear(f.fp)
 	}
-	fp := f.fp
-	for i := int(p.numKeys) - 1; i >= 0; i-- {
-		h := p.reverseOrder[i]
-		found := p.reverseH[i]
-		h0, h1, h2 := bffHash3(h, p.segLen, p.segLenMask, p.segCountLen)
-		v := uint16(bffFingerprint64(h))
-		switch found {
-		case 0:
-			fp[h0] = v ^ fp[h1] ^ fp[h2]
-		case 1:
-			fp[h1] = v ^ fp[h0] ^ fp[h2]
-		default:
-			fp[h2] = v ^ fp[h0] ^ fp[h1]
-		}
-	}
+	assignBinaryFuseFP(f.fp, p)
 	f.seed = p.seed
 	f.segLen = p.segLen
 	f.segLenMask = p.segLenMask
@@ -395,13 +367,13 @@ func buildBinaryFuseSkeleton(keys []uint64, sc *BinaryFuseScratch) (bffParams, e
 		segLenMask := segLen - 1
 		segCountLen := segCount * segLen
 
-		sc.t2count = bffReuseU8(sc.t2count, int(arrayLen))
-		sc.t2hash = bffReuseU64(sc.t2hash, int(arrayLen))
-		sc.reverseOrder = bffReuseU64(sc.reverseOrder, int(size))
-		sc.reverseH = bffReuseU8(sc.reverseH, int(size))
-		sc.alone = bffReuseU32(sc.alone, int(arrayLen))
-		sc.startPos = bffReuseU32(sc.startPos, int(segCount))
-		sc.sortedHashes = bffReuseU64(sc.sortedHashes, int(size))
+		sc.t2count = bffReuseSlice(sc.t2count, int(arrayLen))
+		sc.t2hash = bffReuseSlice(sc.t2hash, int(arrayLen))
+		sc.reverseOrder = bffReuseSlice(sc.reverseOrder, int(size))
+		sc.reverseH = bffReuseSlice(sc.reverseH, int(size))
+		sc.alone = bffReuseSlice(sc.alone, int(arrayLen))
+		sc.startPos = bffReuseSlice(sc.startPos, int(segCount))
+		sc.sortedHashes = bffReuseSlice(sc.sortedHashes, int(size))
 
 		t2count := sc.t2count
 		t2hash := sc.t2hash
@@ -659,23 +631,26 @@ func validateBFFHeader(src []byte, wantWidth uint8) (seed uint64, numKeys, segCo
 	return seed, numKeys, segCount, arrayLen, segLenLog2, nil
 }
 
-func bffReuseU8(buf []uint8, n int) []uint8 {
-	if cap(buf) < n {
-		return make([]uint8, n)
+func assignBinaryFuseFP[T ~uint8 | ~uint16](fp []T, p bffParams) {
+	for i := int(p.numKeys) - 1; i >= 0; i-- {
+		h := p.reverseOrder[i]
+		found := p.reverseH[i]
+		h0, h1, h2 := bffHash3(h, p.segLen, p.segLenMask, p.segCountLen)
+		v := T(bffFingerprint64(h))
+		switch found {
+		case 0:
+			fp[h0] = v ^ fp[h1] ^ fp[h2]
+		case 1:
+			fp[h1] = v ^ fp[h0] ^ fp[h2]
+		default:
+			fp[h2] = v ^ fp[h0] ^ fp[h1]
+		}
 	}
-	return buf[:n]
 }
 
-func bffReuseU32(buf []uint32, n int) []uint32 {
+func bffReuseSlice[T any](buf []T, n int) []T {
 	if cap(buf) < n {
-		return make([]uint32, n)
-	}
-	return buf[:n]
-}
-
-func bffReuseU64(buf []uint64, n int) []uint64 {
-	if cap(buf) < n {
-		return make([]uint64, n)
+		return make([]T, n)
 	}
 	return buf[:n]
 }

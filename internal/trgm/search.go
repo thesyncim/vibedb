@@ -841,7 +841,7 @@ func (idx *TrigramIndex) SearchTopKInto(
 		}
 
 		// Exact seed-tightening: once rare lists (docFreq <= 512) are scanned and we have
-		// at least k candidates, evaluate exact final similarities of up to 64 promising
+		// at least k candidates, evaluate exact final similarities of up to 96 promising
 		// touched candidates (without mutating acc) to tighten tau to the exact k-th best
 		// similarity floor immediately before hitting high-frequency posting lists.
 		if !seeded && len(heap) == k && ti+1 < m && scratch.terms[ti+1].docFreq > 512 {
