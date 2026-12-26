@@ -2,7 +2,6 @@ package pgdiff_test
 
 import (
 	"context"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -13,24 +12,12 @@ import (
 // PostgreSQL objects live only in this connection's temporary namespace.
 // Explicit schema qualification is required for pg_temp routines.
 func TestLivePostgresRoutines(t *testing.T) {
-	dsn := strings.TrimSpace(os.Getenv("VIBEDB_PGDIFF_PG_DSN"))
-	if dsn == "" {
-		t.Skip("VIBEDB_PGDIFF_PG_DSN not set")
-	}
-	vibeDSN, stop := startInProcessVibeDB(t)
-	defer stop()
+	dsn := requireLivePostgresDSN(t)
+	vibeDSN := startInProcessVibeDB(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	pg, err := pgdiff.Dial(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pg.Close()
-	vb, err := pgdiff.Dial(ctx, vibeDSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer vb.Close()
+	pg := dialTestClient(t, ctx, dsn)
+	vb := dialTestClient(t, ctx, vibeDSN)
 	check := func(sql string, reject bool) {
 		t.Helper()
 		refSQL := strings.ReplaceAll(sql, "public.", "pg_temp.")
