@@ -624,7 +624,8 @@ func clusterSortWideBlock(
 }
 
 type wideBlockPrepared struct {
-	keys     [][]byte
+	firstKey []byte
+	lastKey  []byte
 	rowCount int
 	colCount int
 	keyBlock []byte
@@ -632,7 +633,66 @@ type wideBlockPrepared struct {
 	skipMeta []byte
 }
 
+// PreparedWideBlock is an immutable, pre-encoded wide "VCSB" columnar block
+// ready to be committed via PutColumnarWideBlocks or AppendColumnarWideBlocks
+// without re-decoding or re-compressing.
+type PreparedWideBlock struct {
+	blk wideBlockPrepared
+}
+
+// Rows returns the number of rows encoded in the prepared wide block.
+func (b PreparedWideBlock) Rows() int { return b.blk.rowCount }
+
+// ApproxBytes returns the approximate encoded byte footprint of the block.
+func (b PreparedWideBlock) ApproxBytes() int {
+	return len(b.blk.keyBlock) + len(b.blk.stripe) + len(b.blk.skipMeta)
+}
+
+// FirstKey returns a copy-free view of the block's minimum physical key.
+func (b PreparedWideBlock) FirstKey() []byte { return b.blk.firstKey }
+
+// LastKey returns a copy-free view of the block's maximum physical key.
+func (b PreparedWideBlock) LastKey() []byte { return b.blk.lastKey }
+
+// Stripe returns a copy-free view of the block's encoded VCSB wide stripe.
+func (b PreparedWideBlock) Stripe() []byte { return b.blk.stripe }
+
+// PrepareColumnarWideBlock encodes wb (up to 65,536 rows) into a self-contained
+// PreparedWideBlock with optional clustering sort and inline WSK1/VTT1 skip
+// metadata. When clusterByCols is non-empty, rows are sorted by clusterByCols
+// and assigned strictly ascending 8-byte big-endian physical keys starting at
+// blockBaseRow.
+func PrepareColumnarWideBlock(
+	keys [][]byte,
+	wb *columnbatch.WideBatch,
+	clusterByCols []int,
+	skipTextCols []int,
+	blockBaseRow uint64,
+	builder *storeio.ColumnarWideLeafBuilder,
+) (PreparedWideBlock, error) {
+	var localBuilder storeio.ColumnarWideLeafBuilder
+	if builder == nil {
+		builder = &localBuilder
+	}
+	blk, err := prepareWideBlockData(wb, keys, clusterByCols, skipTextCols, blockBaseRow, builder)
+	if err != nil {
+		return PreparedWideBlock{}, err
+	}
+	return PreparedWideBlock{blk: blk}, nil
+}
+
 func (c *Table) prepareWideBlock(
+	wb *columnbatch.WideBatch,
+	keys [][]byte,
+	clusterByCols []int,
+	skipTextCols []int,
+	blockBaseRow uint64,
+	builder *storeio.ColumnarWideLeafBuilder,
+) (wideBlockPrepared, error) {
+	return prepareWideBlockData(wb, keys, clusterByCols, skipTextCols, blockBaseRow, builder)
+}
+
+func prepareWideBlockData(
 	wb *columnbatch.WideBatch,
 	keys [][]byte,
 	clusterByCols []int,
@@ -665,7 +725,10 @@ func (c *Table) prepareWideBlock(
 		return wideBlockPrepared{}, err
 	}
 	return wideBlockPrepared{
-		keys:     keys,
+		// Clone boundary keys so callers may safely reuse their key arena for
+		// subsequent blocks without aliasing earlier blocks' firstKey/lastKey.
+		firstKey: bytes.Clone(keys[0]),
+		lastKey:  bytes.Clone(keys[len(keys)-1]),
 		rowCount: wb.Rows,
 		colCount: len(wb.Cols),
 		keyBlock: keyBlock,
@@ -674,13 +737,163 @@ func (c *Table) prepareWideBlock(
 	}, nil
 }
 
+func (c *Table) collectColumnarOverflowRefs(
+	head storeio.PageRef,
+	state *fileStoreState,
+	dst map[storeio.PageRef]struct{},
+) error {
+	if head == (storeio.PageRef{}) || head.Kind != storeio.PageOverflow {
+		return ErrOverflowChainCorrupt
+	}
+	quantum := uint32(c.options.PageSize)
+	fileEnd := state.fileEnd
+	nextLogicalID := state.root.NextLogicalID
+	ref := head
+	for ref != (storeio.PageRef{}) {
+		if _, dup := dst[ref]; dup {
+			return ErrOverflowChainCorrupt
+		}
+		dst[ref] = struct{}{}
+		lease, err := c.cache.Acquire(ref)
+		if err != nil {
+			return err
+		}
+		hdr, _, rerr := storeio.ReadAdmittedCachedOverflowPage(
+			nil, lease.Header(), lease.Payload(), fileEnd, nextLogicalID, quantum,
+		)
+		lease.Release()
+		if rerr != nil {
+			return rerr
+		}
+		ref = hdr.Next
+	}
+	return nil
+}
+
+func (c *Table) stagePreparedWideBlock(
+	tx *storeio.WriteTransaction,
+	colBuilder *storeio.ColumnarPrimaryGraphStreamBuilder,
+	blk *wideBlockPrepared,
+	generation uint64,
+	leafBuf []byte,
+	wideBuilder *storeio.ColumnarWideLeafBuilder,
+	stats *WideSealStats,
+) error {
+	maxLeafPayload := storeio.CommonPrimaryLeafMaxExtentBytes - storeio.PageHeaderSize - storeio.PageTrailerSize
+	stats.KeyBlockBytes += uint64(len(blk.keyBlock))
+	stats.StripeBytes += uint64(len(blk.stripe))
+	stats.SkipTrailerBytes += uint64(len(blk.skipMeta))
+
+	hdr := storeio.CommonPrimaryLeafHeader{
+		StoreID:    c.storeID,
+		Generation: generation,
+		Bucket:     storeio.BucketID(0), // restamped by StageRawLeaf
+	}
+	page, inlined, err := storeio.BuildColumnarWideLeafInline(
+		leafBuf, hdr, blk.keyBlock, blk.stripe, blk.skipMeta,
+		blk.rowCount, blk.colCount, wideBuilder,
+	)
+	if err != nil {
+		return err
+	}
+	if inlined {
+		stats.InlineBlocks++
+		stats.DiskBytes += uint64(len(page))
+	} else {
+		stats.OverflowBlocks++
+		stripeOverflow := true
+		stripeRef, sPages, sBytes, sErr := c.stageColumnarOverflowChain(tx, blk.stripe, generation)
+		if sErr != nil {
+			return sErr
+		}
+		stats.OverflowPages += sPages
+		stats.DiskBytes += sBytes
+
+		// Keep keys inline when header + keyBlock + stripeRef + skipMeta fits in 64 KiB.
+		// Otherwise spill keyBlock to its own <= 64 KiB PageOverflow chain.
+		const headerAndStripeRef = 24 + storeio.PageRefSize + 4
+		needWithInlineKeys := uint64(headerAndStripeRef) + uint64(len(blk.keyBlock)) + uint64(len(blk.skipMeta))
+		var (
+			keysOverflow  bool
+			keyRef        storeio.PageRef
+			inlineKeyData []byte
+		)
+		if needWithInlineKeys <= uint64(maxLeafPayload) {
+			inlineKeyData = blk.keyBlock
+		} else {
+			keysOverflow = true
+			var kPages int
+			var kBytes uint64
+			keyRef, kPages, kBytes, err = c.stageColumnarOverflowChain(tx, blk.keyBlock, generation)
+			if err != nil {
+				return err
+			}
+			stats.OverflowPages += kPages
+			stats.DiskBytes += kBytes
+		}
+		page, err = storeio.BuildColumnarWideLeafExternal(
+			leafBuf, hdr, blk.rowCount, blk.colCount,
+			inlineKeyData, keysOverflow,
+			blk.firstKey, blk.lastKey,
+			keyRef, uint32(len(blk.keyBlock)),
+			nil, stripeOverflow,
+			stripeRef, uint32(len(blk.stripe)),
+			blk.skipMeta, wideBuilder,
+		)
+		if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
+			// Last-resort safety net: strip embedded VTT1 filters while preserving
+			// every column's null flags and min/max bounds so COPY/SEAL never fails
+			// with ErrCommonPrimaryLeafFull due to skip filters.
+			var stripped []byte
+			stripped, err = storeio.StripColumnarWideSkipVTT1Into(nil, blk.skipMeta, blk.colCount)
+			if err != nil {
+				return err
+			}
+			if !keysOverflow && uint64(headerAndStripeRef)+uint64(len(blk.keyBlock))+uint64(len(stripped)) > uint64(maxLeafPayload) {
+				keysOverflow = true
+				var kPages int
+				var kBytes uint64
+				keyRef, kPages, kBytes, err = c.stageColumnarOverflowChain(tx, blk.keyBlock, generation)
+				if err != nil {
+					return err
+				}
+				stats.OverflowPages += kPages
+				stats.DiskBytes += kBytes
+				inlineKeyData = nil
+			}
+			page, err = storeio.BuildColumnarWideLeafExternal(
+				leafBuf, hdr, blk.rowCount, blk.colCount,
+				inlineKeyData, keysOverflow,
+				blk.firstKey, blk.lastKey,
+				keyRef, uint32(len(blk.keyBlock)),
+				nil, stripeOverflow,
+				stripeRef, uint32(len(blk.stripe)),
+				stripped, wideBuilder,
+			)
+		}
+		if err != nil {
+			return err
+		}
+		stats.DiskBytes += uint64(len(page))
+	}
+	return colBuilder.StageRawLeaf(page, blk.firstKey, blk.lastKey, uint64(blk.rowCount))
+}
+
 func (c *Table) publishWideBlocksLocked(
 	state *fileStoreState,
 	blocks []wideBlockPrepared,
 	totalRows uint64,
 ) (WideSealStats, error) {
+	return c.publishWideBlocksModeLocked(state, blocks, totalRows, false)
+}
+
+func (c *Table) publishWideBlocksModeLocked(
+	state *fileStoreState,
+	blocks []wideBlockPrepared,
+	newRows uint64,
+	appendExisting bool,
+) (WideSealStats, error) {
 	var stats WideSealStats
-	stats.RowsSealed = totalRows
 	stats.WideBlocks = len(blocks)
 
 	if err := c.checkpointGroupPhysicalFence(); err != nil {
@@ -692,24 +905,6 @@ func (c *Table) publishWideBlocksLocked(
 	generation := state.root.Generation + 1
 	if generation == 0 || generation >= uint64(1)<<48 {
 		return stats, storeio.ErrGenerationOrder
-	}
-
-	// Collect all existing reachable primary refs so COW swap retires every old
-	// catalog, routing page, leaf, and overflow extent cleanly.
-	var oldRefs []storeio.PageRef
-	if state.root.PrimaryRoot != (storeio.PageRef{}) {
-		catBounds := storeio.GlobalTabletCatalogBounds{
-			StoreID:                c.storeID,
-			SelectedRootGeneration: state.root.Generation,
-			FileEnd:                state.fileEnd,
-			NextLogicalID:          state.root.NextLogicalID,
-		}
-		if err := storeio.VisitPrimaryGraphRefs(c.cache, state.root.PrimaryRoot, catBounds, func(ref storeio.PageRef) error {
-			oldRefs = append(oldRefs, ref)
-			return nil
-		}); err != nil {
-			return stats, err
-		}
 	}
 
 	c.retireScratch = c.retireScratch[:0]
@@ -744,91 +939,119 @@ func (c *Table) publishWideBlocksLocked(
 	}
 	var wideBuilder storeio.ColumnarWideLeafBuilder
 	leafBuf := make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes)
-	maxLeafPayload := storeio.CommonPrimaryLeafMaxExtentBytes - storeio.PageHeaderSize - storeio.PageTrailerSize
+
+	var keptOverflowRefs map[storeio.PageRef]struct{}
+	var totalRows uint64
+	if appendExisting && state.root.PrimaryRoot != (storeio.PageRef{}) {
+		keptOverflowRefs = make(map[storeio.PageRef]struct{})
+		catBounds := storeio.GlobalTabletCatalogBounds{
+			StoreID:                c.storeID,
+			SelectedRootGeneration: state.root.Generation,
+			FileEnd:                state.fileEnd,
+			NextLogicalID:          state.root.NextLogicalID,
+		}
+		var lastKeyBuf []byte
+		var existingRows uint64
+		walkErr := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
+			lease, err := c.cache.Acquire(route.Ref)
+			if err != nil {
+				return err
+			}
+			payload := lease.Payload()
+			if storeio.PrimaryLeafClassPayload(payload) != storeio.CommonPrimaryLeafColumnar {
+				lease.Release()
+				return ErrColumnarLeafMismatch
+			}
+			wv, ok := storeio.AdmittedCachedColumnarWideLeaf(lease.Header(), payload, c.storeID, route.Bucket)
+			if !ok {
+				lease.Release()
+				return storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			if wv.Rows() == 0 {
+				lease.Release()
+				return nil
+			}
+			fk, fkOK := wv.FirstKey()
+			var lk []byte
+			var lkOK bool
+			lk, lkOK = wv.LastKey(lastKeyBuf[:0])
+			if !fkOK || !lkOK {
+				lease.Release()
+				return storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			lastKeyBuf = lk
+			rawPage := lease.Page()
+			stageErr := colBuilder.StageRawLeaf(rawPage, fk, lastKeyBuf, uint64(wv.Rows()))
+			hasStripeOv := wv.HasStripeOverflow()
+			sHead := wv.StripeOverflowHead()
+			hasKeysOv := wv.HasKeysOverflow()
+			kHead := wv.KeyOverflowHead()
+			rows := uint64(wv.Rows())
+			lease.Release()
+			if stageErr != nil {
+				return stageErr
+			}
+			if hasStripeOv {
+				if cerr := c.collectColumnarOverflowRefs(sHead, state, keptOverflowRefs); cerr != nil {
+					return cerr
+				}
+			}
+			if hasKeysOv {
+				if cerr := c.collectColumnarOverflowRefs(kHead, state, keptOverflowRefs); cerr != nil {
+					return cerr
+				}
+			}
+			existingRows += rows
+			return nil
+		})
+		if walkErr != nil {
+			return stats, walkErr
+		}
+		if len(blocks) > 0 && len(lastKeyBuf) > 0 && bytes.Compare(lastKeyBuf, blocks[0].firstKey) >= 0 {
+			return stats, fmt.Errorf("%w: append wide block first key not greater than existing last key", storeio.ErrInvalidWrite)
+		}
+		totalRows = existingRows
+	}
 
 	for bi := range blocks {
-		blk := &blocks[bi]
-		stats.KeyBlockBytes += uint64(len(blk.keyBlock))
-		stats.StripeBytes += uint64(len(blk.stripe))
-		stats.SkipTrailerBytes += uint64(len(blk.skipMeta))
-
-		hdr := storeio.CommonPrimaryLeafHeader{
-			StoreID:    c.storeID,
-			Generation: generation,
-			Bucket:     storeio.BucketID(0), // restamped by StageRawLeaf
-		}
-		page, inlined, err := storeio.BuildColumnarWideLeafInline(
-			leafBuf, hdr, blk.keyBlock, blk.stripe, blk.skipMeta,
-			blk.rowCount, blk.colCount, &wideBuilder,
-		)
-		if err != nil {
+		if err := c.stagePreparedWideBlock(tx, colBuilder, &blocks[bi], generation, leafBuf, &wideBuilder, &stats); err != nil {
 			return stats, err
 		}
-		if inlined {
-			stats.InlineBlocks++
-			stats.DiskBytes += uint64(len(page))
-		} else {
-			stats.OverflowBlocks++
-			stripeOverflow := true
-			stripeRef, sPages, sBytes, sErr := c.stageColumnarOverflowChain(tx, blk.stripe, generation)
-			if sErr != nil {
-				return stats, sErr
-			}
-			stats.OverflowPages += sPages
-			stats.DiskBytes += sBytes
-
-			// Keep keys inline when header + keyBlock + stripeRef + skipMeta fits in 64 KiB.
-			// Otherwise spill keyBlock to its own <= 64 KiB PageOverflow chain.
-			const headerAndStripeRef = 24 + storeio.PageRefSize + 4
-			needWithInlineKeys := uint64(headerAndStripeRef) + uint64(len(blk.keyBlock)) + uint64(len(blk.skipMeta))
-			var (
-				keysOverflow  bool
-				keyRef        storeio.PageRef
-				inlineKeyData []byte
-			)
-			if needWithInlineKeys <= uint64(maxLeafPayload) {
-				inlineKeyData = blk.keyBlock
-			} else {
-				keysOverflow = true
-				var kPages int
-				var kBytes uint64
-				keyRef, kPages, kBytes, err = c.stageColumnarOverflowChain(tx, blk.keyBlock, generation)
-				if err != nil {
-					return stats, err
-				}
-				stats.OverflowPages += kPages
-				stats.DiskBytes += kBytes
-			}
-			page, err = storeio.BuildColumnarWideLeafExternal(
-				leafBuf, hdr, blk.rowCount, blk.colCount,
-				inlineKeyData, keysOverflow,
-				blk.keys[0], blk.keys[len(blk.keys)-1],
-				keyRef, uint32(len(blk.keyBlock)),
-				nil, stripeOverflow,
-				stripeRef, uint32(len(blk.stripe)),
-				blk.skipMeta, &wideBuilder,
-			)
-			if err != nil {
-				return stats, err
-			}
-			stats.DiskBytes += uint64(len(page))
-		}
-		firstKey := blk.keys[0]
-		lastKey := blk.keys[len(blk.keys)-1]
-		if err := colBuilder.StageRawLeaf(page, firstKey, lastKey, uint64(blk.rowCount)); err != nil {
-			return stats, err
-		}
+		totalRows += uint64(blocks[bi].rowCount)
+	}
+	stats.RowsSealed = totalRows
+	if !appendExisting && newRows != totalRows {
+		stats.RowsSealed = newRows
+		totalRows = newRows
 	}
 
 	newRoot, err := colBuilder.Finish()
 	if err != nil {
 		return stats, err
 	}
-	for _, ref := range oldRefs {
-		if err := c.appendPrimaryRetirement(state, ref); err != nil {
+
+	// Collect all existing reachable primary refs so COW swap retires every old
+	// catalog, routing page, replaced leaf, and (for non-append rebuilds) old
+	// overflow chain cleanly.
+	if state.root.PrimaryRoot != (storeio.PageRef{}) {
+		catBounds := storeio.GlobalTabletCatalogBounds{
+			StoreID:                c.storeID,
+			SelectedRootGeneration: state.root.Generation,
+			FileEnd:                state.fileEnd,
+			NextLogicalID:          state.root.NextLogicalID,
+		}
+		if err := storeio.VisitPrimaryGraphRefs(c.cache, state.root.PrimaryRoot, catBounds, func(ref storeio.PageRef) error {
+			if len(keptOverflowRefs) > 0 {
+				if _, keep := keptOverflowRefs[ref]; keep {
+					return nil
+				}
+			}
+			return c.appendPrimaryRetirement(state, ref)
+		}); err != nil {
 			return stats, err
 		}
 	}
+
 	freeLog, err := c.syncFreeLogFor(tx, state, c.options.freeFoldLimit)
 	if err != nil {
 		return stats, fmt.Errorf("vibedb: persist wide seal reusable extents: %w", err)
@@ -901,6 +1124,169 @@ func (c *Table) publishWideBlocksLocked(
 		c.primaryRouter.Store(nextRouter)
 	}
 	return stats, nil
+}
+
+// PutColumnarWideBlocks atomically replaces the table contents with one or more
+// pre-encoded wide "VCSB" blocks in a single COW root swap and fsync. Blocks
+// must have strictly ascending, non-overlapping physical key ranges.
+func (c *Table) PutColumnarWideBlocks(blocks []PreparedWideBlock) error {
+	if c == nil {
+		return ErrClosed
+	}
+	if !c.isColumnar() || len(c.options.indexes) != 0 {
+		return ErrColumnarLeafMismatch
+	}
+	if len(blocks) == 0 {
+		return nil
+	}
+	prepared := make([]wideBlockPrepared, len(blocks))
+	var totalRows uint64
+	for i := range blocks {
+		blk := blocks[i].blk
+		if blk.rowCount == 0 || len(blk.firstKey) == 0 || len(blk.lastKey) == 0 {
+			return columnbatch.ErrInvalidBatch
+		}
+		if i > 0 && bytes.Compare(prepared[i-1].lastKey, blk.firstKey) >= 0 {
+			return fmt.Errorf("%w: wide blocks not strictly ordered", storeio.ErrInvalidWrite)
+		}
+		prepared[i] = blk
+		totalRows += uint64(blk.rowCount)
+	}
+	c.writer.Lock()
+	defer c.writer.Unlock()
+	if c.closed {
+		return ErrClosed
+	}
+	state := c.state.Load()
+	_, err := c.publishWideBlocksModeLocked(state, prepared, totalRows, false)
+	return err
+}
+
+// AppendColumnarWideBlocks atomically appends one or more pre-encoded wide
+// "VCSB" blocks after the table's existing leaves in a single COW root swap
+// without decoding, re-compressing, or rewriting existing PageOverflow chains.
+// Existing leaves' keys must be strictly less than blocks[0].FirstKey().
+func (c *Table) AppendColumnarWideBlocks(blocks []PreparedWideBlock) error {
+	if c == nil {
+		return ErrClosed
+	}
+	if !c.isColumnar() || len(c.options.indexes) != 0 {
+		return ErrColumnarLeafMismatch
+	}
+	if len(blocks) == 0 {
+		return nil
+	}
+	prepared := make([]wideBlockPrepared, len(blocks))
+	var newRows uint64
+	for i := range blocks {
+		blk := blocks[i].blk
+		if blk.rowCount == 0 || len(blk.firstKey) == 0 || len(blk.lastKey) == 0 {
+			return columnbatch.ErrInvalidBatch
+		}
+		if i > 0 && bytes.Compare(prepared[i-1].lastKey, blk.firstKey) >= 0 {
+			return fmt.Errorf("%w: wide blocks not strictly ordered", storeio.ErrInvalidWrite)
+		}
+		prepared[i] = blk
+		newRows += uint64(blk.rowCount)
+	}
+	c.writer.Lock()
+	defer c.writer.Unlock()
+	if c.closed {
+		return ErrClosed
+	}
+	state := c.state.Load()
+	_, err := c.publishWideBlocksModeLocked(state, prepared, newRows, true)
+	return err
+}
+
+// AppendColumnarWideBatch encodes up to 65,536 rows directly as a wide "VCSB"
+// block and appends it after existing leaves in a single COW root swap without
+// rewriting prior overflow chains. When clusterByCols is non-empty and the
+// table already contains 8-byte BE clustered keys, the new block is assigned
+// monotonically increasing physical keys starting immediately after the last
+// existing block's max key.
+func (c *Table) AppendColumnarWideBatch(
+	keys [][]byte,
+	wb *columnbatch.WideBatch,
+	clusterByCols []int,
+	skipTextCols []int,
+) error {
+	if c == nil {
+		return ErrClosed
+	}
+	if !c.isColumnar() || len(c.options.indexes) != 0 {
+		return ErrColumnarLeafMismatch
+	}
+	if wb == nil || len(keys) != wb.Rows {
+		return columnbatch.ErrInvalidBatch
+	}
+	if wb.Rows == 0 {
+		return nil
+	}
+	if wb.Rows > storeio.ColumnarWideLeafMaxRows {
+		return fmt.Errorf("%w: rows=%d exceeds %d", columnbatch.ErrBoundsExceeded, wb.Rows, storeio.ColumnarWideLeafMaxRows)
+	}
+	c.writer.Lock()
+	defer c.writer.Unlock()
+	if c.closed {
+		return ErrClosed
+	}
+	state := c.state.Load()
+	blockBase := uint64(1)
+	if len(clusterByCols) > 0 && state.root.PrimaryRoot != (storeio.PageRef{}) {
+		catBounds := storeio.GlobalTabletCatalogBounds{
+			StoreID:                c.storeID,
+			SelectedRootGeneration: state.root.Generation,
+			FileEnd:                state.fileEnd,
+			NextLogicalID:          state.root.NextLogicalID,
+		}
+		var lastKeyBuf []byte
+		if err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
+			lease, err := c.cache.Acquire(route.Ref)
+			if err != nil {
+				return err
+			}
+			payload := lease.Payload()
+			if storeio.PrimaryLeafClassPayload(payload) != storeio.CommonPrimaryLeafColumnar {
+				lease.Release()
+				return ErrColumnarLeafMismatch
+			}
+			wv, ok := storeio.AdmittedCachedColumnarWideLeaf(lease.Header(), payload, c.storeID, route.Bucket)
+			if !ok {
+				lease.Release()
+				return storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			if wv.Rows() > 0 {
+				var lkOK bool
+				lastKeyBuf, lkOK = wv.LastKey(lastKeyBuf[:0])
+				if !lkOK {
+					lease.Release()
+					return storeio.ErrCommonPrimaryLeafCorrupt
+				}
+			}
+			lease.Release()
+			return nil
+		}); err != nil {
+			return err
+		}
+		if len(lastKeyBuf) > 0 {
+			if len(lastKeyBuf) != 8 {
+				return fmt.Errorf("%w: cannot auto-sequence clustered wide append after %d-byte key", storeio.ErrInvalidWrite, len(lastKeyBuf))
+			}
+			prev := binary.BigEndian.Uint64(lastKeyBuf)
+			if prev == math.MaxUint64 {
+				return fmt.Errorf("%w: clustered wide block key overflow", storeio.ErrInvalidWrite)
+			}
+			blockBase = prev + 1
+		}
+	}
+	var builder storeio.ColumnarWideLeafBuilder
+	blk, err := c.prepareWideBlock(wb, keys, clusterByCols, skipTextCols, blockBase, &builder)
+	if err != nil {
+		return err
+	}
+	_, err = c.publishWideBlocksModeLocked(state, []wideBlockPrepared{blk}, uint64(blk.rowCount), true)
+	return err
 }
 
 // PutColumnarWideBatch writes up to 65,536 rows directly as a wide "VCSB" cold

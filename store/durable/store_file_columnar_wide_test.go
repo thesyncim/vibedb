@@ -387,3 +387,94 @@ func TestWideColumnarOverflowCorruptionFailsClosed(t *testing.T) {
 		t.Fatal("expected CRC corruption on overflow page to fail closed")
 	}
 }
+
+func TestWideColumnarMultiBlockSealAppendAndVerify(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "multiblock.vjc")
+	f := openTestFile(t, path)
+	tbl, err := Create(f, Options{
+		ColumnarCols: logColumnarSpecs(),
+		Durability:   DurabilitySync,
+	})
+	if err != nil {
+		f.Close()
+		t.Fatalf("Create: %v", err)
+	}
+
+	const block0Rows = storeio.ColumnarWideLeafMaxRows
+	const block1Rows = 12_000
+	keys0, wb0 := makeLogWideBatch(block0Rows, 1_700_000_000_000, 1000, "needle_blk0")
+	keys1, wb1 := makeLogWideBatch(block1Rows, 1_700_000_000_000+int64(block0Rows)*100, 500, "needle_blk1")
+
+	var bldr storeio.ColumnarWideLeafBuilder
+	p0, err := PrepareColumnarWideBlock(keys0, wb0, []int{3, 0}, []int{3, 4}, 1, &bldr)
+	if err != nil {
+		t.Fatalf("PrepareColumnarWideBlock 0: %v", err)
+	}
+	p1, err := PrepareColumnarWideBlock(keys1, wb1, []int{3, 0}, []int{3, 4}, uint64(block0Rows+1), &bldr)
+	if err != nil {
+		t.Fatalf("PrepareColumnarWideBlock 1: %v", err)
+	}
+	if err := tbl.PutColumnarWideBlocks([]PreparedWideBlock{p0, p1}); err != nil {
+		t.Fatalf("PutColumnarWideBlocks: %v", err)
+	}
+
+	// Re-seal multi-block overflowed-key table (previously failed with
+	// "wide external key overflow metadata" due to curKeyArena aliasing).
+	stats, err := tbl.SealWideColumnar(nil, []int{3, 4})
+	if err != nil {
+		t.Fatalf("SealWideColumnar after multi-block wide write: %v", err)
+	}
+	if stats.RowsSealed != block0Rows+block1Rows || stats.WideBlocks != 2 {
+		t.Fatalf("unexpected seal stats: %+v", stats)
+	}
+
+	// Append a third block directly without rewriting existing overflow chains.
+	const block2Rows = 5_000
+	keys2, wb2 := makeLogWideBatch(block2Rows, 1_700_100_000_000, 250, "needle_blk2")
+	if err := tbl.AppendColumnarWideBatch(keys2, wb2, []int{3, 0}, []int{3, 4}); err != nil {
+		t.Fatalf("AppendColumnarWideBatch: %v", err)
+	}
+
+	if err := tbl.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	f.Close()
+
+	rf := openTestFile(t, path)
+	defer rf.Close()
+	report, err := Verify(rf)
+	if err != nil || !report.OK() {
+		t.Fatalf("Verify failed: err=%v findings=%+v", err, report.Findings)
+	}
+	reopened, err := Open(rf, Options{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer reopened.Close()
+
+	scanDst := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(scanDst)
+	var total int
+	var found0, found1, found2 bool
+	if err := reopened.ScanColumnarInto([]int{4}, scanDst, func(b *columnbatch.Batch) error {
+		total += b.Rows
+		for r := 0; r < b.Rows; r++ {
+			switch string(b.Cols[0].Bytes(r)) {
+			case "needle_blk0":
+				found0 = true
+			case "needle_blk1":
+				found1 = true
+			case "needle_blk2":
+				found2 = true
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("ScanColumnarInto: %v", err)
+	}
+	wantTotal := block0Rows + block1Rows + block2Rows
+	if total != wantTotal || !found0 || !found1 || !found2 {
+		t.Fatalf("got total=%d (want %d) needles=(%v,%v,%v)", total, wantTotal, found0, found1, found2)
+	}
+}

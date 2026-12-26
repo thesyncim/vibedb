@@ -34,6 +34,18 @@ const (
 	// in WSK1 so wide leaves stay compact inside <= 64 KiB PagePrimaryLeaf extents.
 	ColumnarWideSkipMaxBoundBytes = 64
 
+	// ColumnarWideSkipMaxInlineVTT1BytesPerCol caps each column's inline VTT1
+	// token+trigram filter inside a wide <= 64 KiB leaf. High-cardinality unique
+	// columns (such as UUIDs or trace_id values) exceed this budget and have low
+	// filter skip selectivity, so their VTT1 filter is omitted while preserving
+	// their min/max bounds.
+	ColumnarWideSkipMaxInlineVTT1BytesPerCol = 8 << 10
+
+	// ColumnarWideSkipMaxTotalBytes bounds the total WSK1 skip trailer size so
+	// header + worst-case overflow refs + first/last keys + WSK1 always fit
+	// cleanly inside a <= 64 KiB PagePrimaryLeaf extent.
+	ColumnarWideSkipMaxTotalBytes = 56 << 10
+
 	columnarWideSkipHeaderBytes  = 12 // magic(4) + ver(1) + flags(1) + colCount(2) + crc32c(4)
 	columnarWideOverflowRefBytes = PageRefSize + 4
 
@@ -269,27 +281,54 @@ func BuildColumnarWideSkipMetaInto(
 			dst = append(dst, maxB...)
 
 			if wantVTT[ci] {
-				textVals = textVals[:0]
-				if cap(textVals) < nonNull {
-					textVals = make([][]byte, 0, nonNull)
-				}
-				for r := 0; r < wb.Rows; r++ {
-					if col.IsNull(r) {
-						continue
+				// Reserve worst-case min/max metadata space for all remaining columns
+				// so VTT1 filters never crowd out min/max bounds or push the leaf past
+				// the 64 KiB PagePrimaryLeaf extent limit.
+				remMinMax := 0
+				for rci := ci + 1; rci < numCols; rci++ {
+					switch wb.Cols[rci].Type {
+					case columnbatch.TypeBytes:
+						remMinMax += 2 + 2 + ColumnarWideSkipMaxBoundBytes + 2 + ColumnarWideSkipMaxBoundBytes
+					case columnbatch.TypeInt64, columnbatch.TypeDecimal, columnbatch.TypeFloat64:
+						remMinMax += 2 + 16
+					case columnbatch.TypeBool:
+						remMinMax += 2 + 2
+					default:
+						remMinMax += 2
 					}
-					textVals = append(textVals, col.Bytes(r))
 				}
-				vttLenPos := len(dst)
-				dst = binary.LittleEndian.AppendUint32(dst, 0)
-				vttStart := len(dst)
-				var err error
-				dst, err = EncodeTokenTrigramFilterInto(dst, textVals, true, true, vttScratch)
-				if err != nil {
-					return dst[:start], fmt.Errorf("%w: build VTT1 col %d: %w", ErrInvalidWrite, ci, err)
+				used := len(dst) - start
+				remBudget := ColumnarWideSkipMaxTotalBytes - used - remMinMax - 4
+				colVTTBudget := min(ColumnarWideSkipMaxInlineVTT1BytesPerCol, remBudget)
+				if colVTTBudget > 0 {
+					textVals = textVals[:0]
+					if cap(textVals) < nonNull {
+						textVals = make([][]byte, 0, nonNull)
+					}
+					for r := 0; r < wb.Rows; r++ {
+						if col.IsNull(r) {
+							continue
+						}
+						textVals = append(textVals, col.Bytes(r))
+					}
+					vttLenPos := len(dst)
+					dst = binary.LittleEndian.AppendUint32(dst, 0)
+					vttStart := len(dst)
+					var err error
+					dst, err = EncodeTokenTrigramFilterInto(dst, textVals, true, true, vttScratch)
+					if err != nil {
+						return dst[:start], fmt.Errorf("%w: build VTT1 col %d: %w", ErrInvalidWrite, ci, err)
+					}
+					vttLen := len(dst) - vttStart
+					if vttLen <= colVTTBudget {
+						binary.LittleEndian.PutUint32(dst[vttLenPos:], uint32(vttLen))
+						flags |= wideSkipHasVTT1
+					} else {
+						// Omit oversized VTT1 filter (e.g. unique UUID/trace_id) while
+						// keeping min/max bounds intact.
+						dst = dst[:vttLenPos]
+					}
 				}
-				vttLen := len(dst) - vttStart
-				binary.LittleEndian.PutUint32(dst[vttLenPos:], uint32(vttLen))
-				flags |= wideSkipHasVTT1
 			}
 		}
 		dst[metaPos+1] = flags
@@ -303,6 +342,53 @@ func BuildColumnarWideSkipMetaInto(
 	hdr[4] = ColumnarWideSkipVersion
 	hdr[5] = 0
 	binary.LittleEndian.PutUint16(hdr[6:8], uint16(numCols))
+	crc := crc32.Checksum(dst[start+columnarWideSkipHeaderBytes:], wideSkipCRCTable)
+	binary.LittleEndian.PutUint32(hdr[8:12], crc)
+	return dst, nil
+}
+
+// StripColumnarWideSkipVTT1Into copies a validated WSK1 skip trailer into dst
+// with all embedded VTT1 token+trigram filters removed while preserving every
+// column's null flags and min/max bounds. Used as a last-resort fallback if a
+// leaf with huge keys or many columns would otherwise exceed 64 KiB.
+func StripColumnarWideSkipVTT1Into(dst, src []byte, expectCols int) ([]byte, error) {
+	if _, err := OpenWideBlockSkipView(src, expectCols); err != nil {
+		return dst, err
+	}
+	colCount := expectCols
+	start := len(dst)
+	tableEnd := columnarWideSkipHeaderBytes + colCount*4
+	dst = slices.Grow(dst, tableEnd)[:start+tableEnd]
+	for ci := range colCount {
+		relOff := len(dst) - start
+		binary.LittleEndian.PutUint32(dst[start+columnarWideSkipHeaderBytes+ci*4:], uint32(relOff))
+		entryStart := int(binary.LittleEndian.Uint32(src[columnarWideSkipHeaderBytes+ci*4:]))
+		entryEnd := len(src)
+		if ci+1 < colCount {
+			entryEnd = int(binary.LittleEndian.Uint32(src[columnarWideSkipHeaderBytes+(ci+1)*4:]))
+		}
+		entry := src[entryStart:entryEnd]
+		flags := entry[1]
+		if flags&wideSkipHasVTT1 == 0 {
+			dst = append(dst, entry...)
+			continue
+		}
+		// Strip trailing vttLen(4) + VTT1 bytes and clear wideSkipHasVTT1.
+		pos := 2
+		if flags&wideSkipHasMinMax != 0 {
+			minLen := int(binary.LittleEndian.Uint16(entry[pos : pos+2]))
+			pos += 2 + minLen
+			maxLen := int(binary.LittleEndian.Uint16(entry[pos : pos+2]))
+			pos += 2 + maxLen
+		}
+		dst = append(dst, entry[0], flags&^wideSkipHasVTT1)
+		dst = append(dst, entry[2:pos]...)
+	}
+	hdr := dst[start : start+columnarWideSkipHeaderBytes]
+	copy(hdr[0:4], ColumnarWideSkipMagic)
+	hdr[4] = ColumnarWideSkipVersion
+	hdr[5] = 0
+	binary.LittleEndian.PutUint16(hdr[6:8], uint16(colCount))
 	crc := crc32.Checksum(dst[start+columnarWideSkipHeaderBytes:], wideSkipCRCTable)
 	binary.LittleEndian.PutUint32(hdr[8:12], crc)
 	return dst, nil

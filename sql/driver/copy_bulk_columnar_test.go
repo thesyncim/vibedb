@@ -285,3 +285,175 @@ func TestCopyBulkWriterRotatedDuplicateRollback(t *testing.T) {
 		t.Fatalf("expected 0 committed rows after rollbacks, got %d (ok=%v)", got, ok)
 	}
 }
+
+func TestWideColumnarCopyNoSkipHighCardMultiBlockAndSeal(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "widecopy.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	execSQL := func(q string) {
+		t.Helper()
+		st, err := sess.Prepare(ctx, q)
+		if err != nil {
+			t.Fatalf("prepare %q: %v", q, err)
+		}
+		defer st.Close()
+		if _, err := st.Exec(ctx, nil); err != nil {
+			t.Fatalf("exec %q: %v", q, err)
+		}
+	}
+	queryCount := func(q string) int64 {
+		t.Helper()
+		st, err := sess.Prepare(ctx, q)
+		if err != nil {
+			t.Fatalf("prepare %q: %v", q, err)
+		}
+		defer st.Close()
+		cur, err := st.Query(ctx, nil)
+		if err != nil {
+			t.Fatalf("query %q: %v", q, err)
+		}
+		defer cur.Close()
+		if !cur.Next() {
+			t.Fatalf("expected row from %q", q)
+		}
+		n, ok := cur.Cell(0).Int64()
+		if !ok {
+			t.Fatalf("expected int64 from %q", q)
+		}
+		return n
+	}
+
+	// No skip_columns specified: trace_id is unique high-cardinality TEXT.
+	execSQL(`CREATE TABLE logs (
+		id BIGINT PRIMARY KEY,
+		ts BIGINT NOT NULL,
+		service TEXT NOT NULL,
+		trace_id TEXT NOT NULL,
+		body TEXT NOT NULL
+	) USING columnar PARTITION BY RANGE (ts) WITH (cluster_by = 'service,ts', partition_interval = '3600000', retention = '7d')`)
+
+	const totalRows = 72_000
+	const baseTS int64 = 1_767_225_600_000
+	cols := []string{"id", "ts", "service", "trace_id", "body"}
+
+	if err := sess.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	bw, ok, err := sess.BeginCopyBulk(ctx, "logs", cols)
+	if err != nil || !ok || bw == nil {
+		t.Fatalf("BeginCopyBulk: ok=%v err=%v", ok, err)
+	}
+	const chunk = 4096
+	for start := 0; start < totalRows; start += chunk {
+		n := min(chunk, totalRows-start)
+		ids := make([]int64, n)
+		tss := make([]int64, n)
+		svcs := make([]string, n)
+		traces := make([]string, n)
+		bodies := make([]string, n)
+		for i := range n {
+			id := int64(start + i + 1)
+			ids[i] = id
+			tss[i] = baseTS + id
+			svcs[i] = "svc-" + string(rune('a'+id%8))
+			traces[i] = "tr-" + string([]byte{
+				'0' + byte((id/100000)%10),
+				'0' + byte((id/10000)%10),
+				'0' + byte((id/1000)%10),
+				'0' + byte((id/100)%10),
+				'0' + byte((id/10)%10),
+				'0' + byte(id%10),
+			}) + "-abcdef012345"
+			if id == 68_000 {
+				bodies[i] = "fatal upstream_timeout needle"
+			} else {
+				bodies[i] = "request completed ok"
+			}
+		}
+		nulls, nc := copyTestNulls(n, func(int) bool { return false })
+		batch := []CopyColumnBatch{
+			{Kind: CopyColumnInt64, Ints: ids, Nulls: nulls, NullCount: nc},
+			{Kind: CopyColumnInt64, Ints: tss, Nulls: nulls, NullCount: nc},
+			copyTestBytesCol(svcs, func(int) bool { return false }),
+			copyTestBytesCol(traces, func(int) bool { return false }),
+			copyTestBytesCol(bodies, func(int) bool { return false }),
+		}
+		if err := bw.WriteBatch(batch, n); err != nil {
+			t.Fatalf("WriteBatch start=%d: %v", start, err)
+		}
+	}
+	bw.Close()
+	if err := sess.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	if got := queryCount(`SELECT COUNT(*) FROM logs`); got != totalRows {
+		t.Fatalf("COUNT(*) after COPY = %d, want %d", got, totalRows)
+	}
+	// ALTER TABLE logs SEAL on already-sealed >65,536-row overflowed-key partition must succeed.
+	execSQL(`ALTER TABLE logs SEAL`)
+	if got := queryCount(`SELECT COUNT(*) FROM logs`); got != totalRows {
+		t.Fatalf("COUNT(*) after SEAL = %d, want %d", got, totalRows)
+	}
+	if got := queryCount(`SELECT COUNT(*) FROM logs WHERE body LIKE '%upstream_timeout%'`); got != 1 {
+		t.Fatalf("needle COUNT(*) = %d, want 1", got)
+	}
+
+	// Verify duplicate PK crossing the 65,536-row block boundary fails closed with zero partial rows.
+	execSQL(`CREATE TABLE logs_dup (
+		id BIGINT PRIMARY KEY,
+		ts BIGINT NOT NULL,
+		service TEXT NOT NULL
+	) USING columnar PARTITION BY RANGE (ts) WITH (cluster_by = 'service,ts', partition_interval = '3600000', retention = '7d')`)
+	if err := sess.Begin(ctx, TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	bw2, ok, err := sess.BeginCopyBulk(ctx, "logs_dup", []string{"id", "ts", "service"})
+	if err != nil || !ok {
+		t.Fatalf("BeginCopyBulk dup: ok=%v err=%v", ok, err)
+	}
+	var dupErr error
+	for start := 0; start < 70_000 && dupErr == nil; start += chunk {
+		n := min(chunk, 70_000-start)
+		ids := make([]int64, n)
+		tss := make([]int64, n)
+		svcs := make([]string, n)
+		for i := range n {
+			id := int64(start + i + 1)
+			if id == 69_000 {
+				id = 123 // duplicate from block 0!
+			}
+			ids[i] = id
+			tss[i] = baseTS + int64(start+i+1)
+			svcs[i] = "svc-a"
+		}
+		nulls, nc := copyTestNulls(n, func(int) bool { return false })
+		dupErr = bw2.WriteBatch([]CopyColumnBatch{
+			{Kind: CopyColumnInt64, Ints: ids, Nulls: nulls, NullCount: nc},
+			{Kind: CopyColumnInt64, Ints: tss, Nulls: nulls, NullCount: nc},
+			copyTestBytesCol(svcs, func(int) bool { return false }),
+		}, n)
+	}
+	bw2.Close()
+	if dupErr == nil {
+		dupErr = sess.Commit(ctx)
+	} else {
+		_ = sess.Rollback(ctx)
+	}
+	if dupErr == nil {
+		t.Fatal("expected duplicate PK across 65,536-row block boundary to fail")
+	}
+	if got := queryCount(`SELECT COUNT(*) FROM logs_dup`); got != 0 {
+		t.Fatalf("expected 0 committed rows in logs_dup after failed COPY, got %d", got)
+	}
+}
