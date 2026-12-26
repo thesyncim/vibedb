@@ -533,74 +533,43 @@ func (s *NodeStore) loadExtentWithLease(ws *nodeReadWorkspace, loc seglog.EntryL
 }
 
 func (s *NodeStore) decodeExtentEntryInto(entryBytes []byte, dst []byte, ws *nodeReadWorkspace) ([]byte, error) {
-	if len(entryBytes) < len(nodeExtentMagic) ||
-		entryBytes[0] != nodeExtentMagic[0] || entryBytes[1] != nodeExtentMagic[1] ||
-		entryBytes[2] != nodeExtentMagic[2] || entryBytes[3] != nodeExtentMagic[3] {
-		return entryBytes, nil
+	codec, origLen, payload, err := s.inspectExtentEntry(entryBytes)
+	if err != nil {
+		return nil, err
 	}
-	if len(entryBytes) < nodeExtentHeaderRawBytes {
+	if codec == nodeExtentCodecRaw {
+		return payload, nil
+	}
+	if cap(dst) < origLen {
+		return nil, ErrBounds
+	}
+	if cap(ws.lz4Buf) < len(payload) {
+		ws.lz4Buf = make([]byte, len(payload))
+	}
+	ws.lz4Buf = ws.lz4Buf[:len(payload)]
+	copy(ws.lz4Buf, payload)
+	out := dst[:origLen]
+	n, err := lz4.UncompressBlock(ws.lz4Buf, out)
+	if err != nil || n != origLen {
 		return nil, ErrCorrupt
 	}
-	switch entryBytes[4] {
-	case nodeExtentCodecRaw:
-		return entryBytes[nodeExtentHeaderRawBytes:], nil
-	case nodeExtentCodecLZ4:
-		if len(entryBytes) < nodeExtentHeaderLZ4Bytes {
-			return nil, ErrCorrupt
-		}
-		origLen := uint64(binary.LittleEndian.Uint32(entryBytes[5:9]))
-		if origLen == 0 || origLen > s.bounds.maxWaveBytes || origLen > uint64(math.MaxInt) {
-			return nil, ErrCorrupt
-		}
-		if uint64(cap(dst)) < origLen {
-			return nil, ErrBounds
-		}
-		comp := entryBytes[nodeExtentHeaderLZ4Bytes:]
-		if cap(ws.lz4Buf) < len(comp) {
-			ws.lz4Buf = make([]byte, len(comp))
-		}
-		ws.lz4Buf = ws.lz4Buf[:len(comp)]
-		copy(ws.lz4Buf, comp)
-		out := dst[:int(origLen)]
-		n, err := lz4.UncompressBlock(ws.lz4Buf, out)
-		if err != nil || uint64(n) != origLen {
-			return nil, ErrCorrupt
-		}
-		return out, nil
-	default:
-		return nil, ErrCorrupt
-	}
+	return out, nil
 }
 
 func (s *NodeStore) decodeExtentEntryAlloc(entryBytes []byte) ([]byte, error) {
-	if len(entryBytes) < len(nodeExtentMagic) ||
-		entryBytes[0] != nodeExtentMagic[0] || entryBytes[1] != nodeExtentMagic[1] ||
-		entryBytes[2] != nodeExtentMagic[2] || entryBytes[3] != nodeExtentMagic[3] {
-		return append([]byte(nil), entryBytes...), nil
+	codec, origLen, payload, err := s.inspectExtentEntry(entryBytes)
+	if err != nil {
+		return nil, err
 	}
-	if len(entryBytes) < nodeExtentHeaderRawBytes {
+	if codec == nodeExtentCodecRaw {
+		return append([]byte(nil), payload...), nil
+	}
+	out := make([]byte, origLen)
+	n, err := lz4.UncompressBlock(payload, out)
+	if err != nil || n != origLen {
 		return nil, ErrCorrupt
 	}
-	switch entryBytes[4] {
-	case nodeExtentCodecRaw:
-		return append([]byte(nil), entryBytes[nodeExtentHeaderRawBytes:]...), nil
-	case nodeExtentCodecLZ4:
-		if len(entryBytes) < nodeExtentHeaderLZ4Bytes {
-			return nil, ErrCorrupt
-		}
-		origLen := uint64(binary.LittleEndian.Uint32(entryBytes[5:9]))
-		if origLen == 0 || origLen > s.bounds.maxWaveBytes || origLen > uint64(math.MaxInt) {
-			return nil, ErrCorrupt
-		}
-		out := make([]byte, int(origLen))
-		n, err := lz4.UncompressBlock(entryBytes[nodeExtentHeaderLZ4Bytes:], out)
-		if err != nil || uint64(n) != origLen {
-			return nil, ErrCorrupt
-		}
-		return out, nil
-	default:
-		return nil, ErrCorrupt
-	}
+	return out, nil
 }
 
 func (s *NodeStore) readEntry(group uint64, loc seglog.EntryLocation) (*pb.Entry, error) {
@@ -620,33 +589,19 @@ func (s *NodeStore) readEntryWithWorkspace(ws *nodeReadWorkspace, loc seglog.Ent
 		if loc.Bytes > s.bounds.maxWaveBytes || loc.Bytes > uint64(math.MaxInt) {
 			return nil, ErrBounds
 		}
-		overhead := uint64(s.crypto.aead.Overhead())
-		if loc.Bytes < overhead {
+		if loc.Bytes < uint64(s.crypto.aead.Overhead()) {
 			return nil, ErrCorrupt
 		}
-		plainBytes := loc.Bytes - overhead
 		if uint64(cap(ws.cipherBuf)) < loc.Bytes {
 			ws.cipherBuf = make([]byte, int(loc.Bytes))
-		}
-		if uint64(cap(ws.plainBuf)) < plainBytes {
-			ws.plainBuf = make([]byte, 0, int(plainBytes))
 		}
 		ciphertext, err := s.engine.ReadLocation(loc, ws.cipherBuf[:int(loc.Bytes)])
 		if err != nil {
 			return nil, err
 		}
-		logID := s.engine.LogID()
-		copy(ws.aad[:16], logID[:])
-		copy(ws.aad[16:32], loc.BatchID[:])
-		binary.LittleEndian.PutUint64(ws.aad[32:40], loc.ExtentID)
-		nonceDigest := sha256.Sum256(ws.aad[:])
-		ws.nonce = ws.cryptoWork.deriveObjectNonce("node-page", loc.ExtentID, nonceDigest)
-		ws.plainBuf, err = s.crypto.aead.Open(ws.plainBuf[:0], ws.nonce[:], ciphertext, ws.aad[:])
-		if err != nil {
-			ws.cacheValid = false
-			return nil, ErrCorrupt
+		if err = s.decryptExtentIntoWorkspace(ws, loc, ciphertext); err != nil {
+			return nil, err
 		}
-		ws.cachedSegment, ws.cachedOffset, ws.cachedBatch, ws.cachedExtent, ws.cacheValid = loc.SegmentID, loc.Offset, loc.BatchID, loc.ExtentID, true
 	}
 	if loc.DataOffset > uint64(len(ws.plainBuf)) || loc.DataBytes > uint64(len(ws.plainBuf))-loc.DataOffset {
 		return nil, ErrCorrupt

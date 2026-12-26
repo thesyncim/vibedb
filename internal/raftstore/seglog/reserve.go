@@ -112,24 +112,7 @@ func cleanupUnpublishedPath(opened os.FileInfo, path, dir string) {
 // when the exact inode is absent and that namespace change is directory-durable.
 // A substituted path is corruption, not something reclamation may unlink.
 func removeExactPublishedPath(opened os.FileInfo, path, dir string) error {
-	check, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		// The path may be absent because a previous unlink succeeded but its
-		// directory sync failed. Re-sync before retiring the durable intent.
-		return reclaimSyncDir(dir)
-	}
-	if err != nil {
-		return err
-	}
-	if opened == nil || !os.SameFile(opened, check) {
-		return ErrCorrupt
-	}
-	if err = reclaimRemove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if _, err = os.Lstat(path); err == nil {
-		return ErrCorrupt
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if err := removeExactPublishedPathNoSync(opened, path); err != nil {
 		return err
 	}
 	return reclaimSyncDir(dir)

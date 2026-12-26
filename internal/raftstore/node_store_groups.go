@@ -144,14 +144,7 @@ func (s *NodeStore) persistIncarnationsLocked(requests []GroupIncarnation) error
 	copy(id[:], digest[:16])
 	wave := seglog.Wave{ID: id, Batches: s.waveBatches[:mapped]}
 	if err := s.engine.PersistWave(wave); err != nil {
-		if fatal := s.engine.FatalError(); fatal != nil {
-			s.poisonWithStateLock(fatal)
-			return errors.Join(ErrPersistenceUnknown, err, fatal)
-		}
-		if errors.Is(err, seglog.ErrBackpressure) {
-			return errors.Join(ErrDurabilityBackpressure, err)
-		}
-		return s.rejectedWave("persist group incarnations", wave, err)
+		return s.classifyPersistWaveError("persist group incarnations", wave, err)
 	}
 	if err := s.proveNamespace(); err != nil {
 		s.poisonWithStateLock(err)

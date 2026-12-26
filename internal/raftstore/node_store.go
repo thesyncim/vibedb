@@ -476,8 +476,7 @@ func OpenNodeStore(dir string, expected NodeIdentity, key Key, options NodeStore
 		err = engine.ReserveReaders(options.ReaderSlots)
 	}
 	if err == nil {
-		if err = engine.ReserveGroup(nodeDescriptorGroup, options.MaxGroups); err != nil {
-		}
+		err = engine.ReserveGroup(nodeDescriptorGroup, options.MaxGroups)
 	}
 	if err == nil {
 		for _, group := range engine.GroupIDs() {
@@ -678,14 +677,7 @@ func (s *NodeStore) flushCommitHintsDecoupledLocked(groups []uint64) error {
 		err = s.engine.PersistWave(wave)
 	}
 	if err != nil {
-		if fatal := s.engine.FatalError(); fatal != nil {
-			s.poisonWithStateLock(fatal)
-			return errors.Join(ErrPersistenceUnknown, err, fatal)
-		}
-		if errors.Is(err, seglog.ErrBackpressure) {
-			return errors.Join(ErrDurabilityBackpressure, err)
-		}
-		return s.rejectedWave("flush commit hints", wave, err)
+		return s.classifyPersistWaveError("flush commit hints", wave, err)
 	}
 	if err = s.proveNamespace(); err != nil {
 		s.poisonWithStateLock(err)
@@ -774,7 +766,7 @@ func (s *NodeStore) usableReadLocked() error {
 }
 
 func (s *NodeStore) bootstrap(bootstraps []NodeBootstrap) error {
-	if !slices.IsSortedFunc(bootstraps, func(a, b NodeBootstrap) int { return intCompare(a.Descriptor.LogKey, b.Descriptor.LogKey) }) {
+	if !slices.IsSortedFunc(bootstraps, func(a, b NodeBootstrap) int { return cmp.Compare(a.Descriptor.LogKey, b.Descriptor.LogKey) }) {
 		return ErrInvalid
 	}
 	batches := make([]seglog.ReadyBatch, len(bootstraps)+1)
@@ -848,16 +840,6 @@ func (s *NodeStore) proveNamespace() error {
 		return s.namespaceProofTest()
 	}
 	return provePinnedNamedFile(s.pinnedDir, s.dirPathNUL, s.metaNameNUL, s.metaFile, s.metaSize)
-}
-
-func intCompare(a, b uint64) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
 }
 
 func bootstrapWaveID(batches []seglog.ReadyBatch) seglog.WaveID {
@@ -1280,6 +1262,20 @@ func replacementDescriptor(previous, next GroupDescriptor) bool {
 	}
 	next.LogKey, next.MemberID, next.StoreID = previous.LogKey, previous.MemberID, previous.StoreID
 	return next == previous
+}
+
+// classifyPersistWaveError maps a PersistWave failure to its store-level
+// error class while poisoning the store if seglog reported a fatal error.
+// Callers must hold s.mu and must not hold s.stateMu.
+func (s *NodeStore) classifyPersistWaveError(op string, wave seglog.Wave, err error) error {
+	if fatal := s.engine.FatalError(); fatal != nil {
+		s.poisonWithStateLock(fatal)
+		return errors.Join(ErrPersistenceUnknown, err, fatal)
+	}
+	if errors.Is(err, seglog.ErrBackpressure) {
+		return errors.Join(ErrDurabilityBackpressure, err)
+	}
+	return s.rejectedWave(op, wave, err)
 }
 
 // rejectedWave classifies a deterministic append rejection as ErrInvalid and

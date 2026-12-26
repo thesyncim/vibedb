@@ -288,34 +288,27 @@ func validateExistingCatalogCheckpoint(dir string, checkpoint catalogCheckpoint,
 		return [32]byte{}, err
 	}
 	stat, err := file.Stat()
-	if err != nil || stat.Size() < catalogCheckpointTrailerBytes || stat.Size() > int64(catalogCheckpointMaxBytes) {
+	reject := func(cause error, removeTemp bool) ([32]byte, error) {
 		_ = file.Close()
-		if temporary && err == nil {
+		if temporary && removeTemp {
 			cleanupInvalidCheckpointTemp(stat, path, dir)
 			return [32]byte{}, errCheckpointTempRemoved
 		}
-		return [32]byte{}, errors.Join(ErrCorrupt, err)
+		return [32]byte{}, cause
+	}
+	if err != nil || stat.Size() < catalogCheckpointTrailerBytes || stat.Size() > int64(catalogCheckpointMaxBytes) {
+		return reject(errors.Join(ErrCorrupt, err), err == nil)
 	}
 	var trailer [catalogCheckpointTrailerBytes]byte
 	if err = readFullAt(file, trailer[:], stat.Size()-catalogCheckpointTrailerBytes); err != nil {
-		_ = file.Close()
-		if temporary {
-			cleanupInvalidCheckpointTemp(stat, path, dir)
-			return [32]byte{}, errCheckpointTempRemoved
-		}
-		return [32]byte{}, err
+		return reject(err, true)
 	}
 	var digest [32]byte
 	copy(digest[:], trailer[:32])
 	slot := metadataSlot{Generation: checkpoint.Generation, LogID: checkpoint.LogID, CatalogTail: checkpoint.Tail, CatalogHash: checkpoint.CatalogHash, CheckpointID: [16]byte(checkpoint.ID), CheckpointTail: checkpoint.Tail, CheckpointHash: digest, AnchorID: checkpoint.AnchorID, AnchorGeneration: checkpoint.AnchorGeneration, AnchorHash: checkpoint.AnchorHash}
 	segments, base, _, _, _, err := readCatalogCheckpointFile(file, slot, key)
 	if err != nil || len(segments) != len(checkpoint.Segments) || base.Sequence != checkpoint.BaseSequence || len(base.Groups) != len(checkpoint.GroupIDs) {
-		_ = file.Close()
-		if temporary {
-			cleanupInvalidCheckpointTemp(stat, path, dir)
-			return [32]byte{}, errCheckpointTempRemoved
-		}
-		return [32]byte{}, errors.Join(ErrCorrupt, err)
+		return reject(errors.Join(ErrCorrupt, err), true)
 	}
 	for i := range segments {
 		want := checkpoint.Segments[i]
@@ -323,23 +316,13 @@ func validateExistingCatalogCheckpoint(dir string, checkpoint catalogCheckpoint,
 			want = checkpoint.Final
 		}
 		if !sameCheckpointSegment(segments[i], want) {
-			_ = file.Close()
-			if temporary {
-				cleanupInvalidCheckpointTemp(stat, path, dir)
-				return [32]byte{}, errCheckpointTempRemoved
-			}
-			return [32]byte{}, ErrCorrupt
+			return reject(ErrCorrupt, true)
 		}
 	}
 	for i := range base.Groups {
 		want, ok := checkpoint.GroupSummaries[checkpoint.GroupIDs[i]]
 		if !ok || base.Groups[i].GroupID != checkpoint.GroupIDs[i] || base.Groups[i].Summary != want {
-			_ = file.Close()
-			if temporary {
-				cleanupInvalidCheckpointTemp(stat, path, dir)
-				return [32]byte{}, errCheckpointTempRemoved
-			}
-			return [32]byte{}, ErrCorrupt
+			return reject(ErrCorrupt, true)
 		}
 	}
 	if err = file.Close(); err != nil {
@@ -393,30 +376,9 @@ func authenticateCheckpointPath(path string, wantID fileID, wantLogID [16]byte, 
 		_ = file.Close()
 		return nil, ErrCorrupt
 	}
-	mac := hmac.New(sha256.New, key[:])
-	crc := crc32.New(crcTable)
-	section := io.NewSectionReader(file, 0, int64(contentBytes))
-	var scratch [32 << 10]byte
-	for {
-		n, readErr := section.Read(scratch[:])
-		if n != 0 {
-			_, _ = mac.Write(scratch[:n])
-			_, _ = crc.Write(scratch[:n])
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			_ = file.Close()
-			return nil, readErr
-		}
-	}
-	var authenticated [32]byte
-	_ = mac.Sum(authenticated[:0])
-	_, _ = crc.Write(trailer[:32])
-	if !hmac.Equal(authenticated[:], trailer[:32]) || binary.LittleEndian.Uint32(trailer[32:36]) != crc.Sum32() {
+	if _, err = verifyCatalogCheckpointMAC(file, contentBytes, trailer[:], key); err != nil {
 		_ = file.Close()
-		return nil, ErrCorrupt
+		return nil, err
 	}
 	if err = file.Close(); err != nil {
 		return nil, err
@@ -477,27 +439,11 @@ func readCatalogCheckpointFile(file *os.File, slot metadataSlot, key [32]byte) (
 	if err = readFullAt(file, trailer[:], int64(contentBytes)); err != nil {
 		return nil, checkpointBase{}, 0, zero, 0, err
 	}
-	mac := hmac.New(sha256.New, key[:])
-	crc := crc32.New(crcTable)
-	section := io.NewSectionReader(file, 0, int64(contentBytes))
-	var verifyScratch [32 << 10]byte
-	for {
-		n, readErr := section.Read(verifyScratch[:])
-		if n != 0 {
-			_, _ = mac.Write(verifyScratch[:n])
-			_, _ = crc.Write(verifyScratch[:n])
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return nil, checkpointBase{}, 0, zero, 0, readErr
-		}
+	digest, err := verifyCatalogCheckpointMAC(file, contentBytes, trailer[:], key)
+	if err != nil {
+		return nil, checkpointBase{}, 0, zero, 0, err
 	}
-	var digest [32]byte
-	_ = mac.Sum(digest[:0])
-	_, _ = crc.Write(trailer[:32])
-	if !hmac.Equal(digest[:], trailer[:32]) || digest != slot.CheckpointHash || binary.LittleEndian.Uint32(trailer[32:36]) != crc.Sum32() {
+	if digest != slot.CheckpointHash {
 		return nil, checkpointBase{}, 0, zero, 0, ErrCorrupt
 	}
 	segments := make([]SegmentMeta, 0, count)
@@ -536,6 +482,33 @@ func readCatalogCheckpointFile(file *os.File, slot metadataSlot, key [32]byte) (
 		return nil, checkpointBase{}, 0, zero, 0, ErrCorrupt
 	}
 	return segments, base, tail, catalogHash, generation, nil
+}
+
+func verifyCatalogCheckpointMAC(file *os.File, contentBytes uint64, trailer []byte, key [32]byte) ([32]byte, error) {
+	mac := hmac.New(sha256.New, key[:])
+	crc := crc32.New(crcTable)
+	section := io.NewSectionReader(file, 0, int64(contentBytes))
+	var scratch [32 << 10]byte
+	for {
+		n, readErr := section.Read(scratch[:])
+		if n != 0 {
+			_, _ = mac.Write(scratch[:n])
+			_, _ = crc.Write(scratch[:n])
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return [32]byte{}, readErr
+		}
+	}
+	var digest [32]byte
+	_ = mac.Sum(digest[:0])
+	_, _ = crc.Write(trailer[:32])
+	if !hmac.Equal(digest[:], trailer[:32]) || binary.LittleEndian.Uint32(trailer[32:36]) != crc.Sum32() {
+		return [32]byte{}, ErrCorrupt
+	}
+	return digest, nil
 }
 
 func cleanupUnpublishedCheckpoint(dir string, checkpoint catalogCheckpoint, digest [32]byte, key [32]byte) {

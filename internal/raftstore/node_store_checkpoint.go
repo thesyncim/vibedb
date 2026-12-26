@@ -13,6 +13,16 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
+func checkpointAAD(logID [16]byte, group, index, term uint64, id [16]byte) [56]byte {
+	var aad [56]byte
+	copy(aad[:16], logID[:])
+	binary.LittleEndian.PutUint64(aad[16:24], group)
+	binary.LittleEndian.PutUint64(aad[24:32], index)
+	binary.LittleEndian.PutUint64(aad[32:40], term)
+	copy(aad[40:56], id[:])
+	return aad
+}
+
 // publishCheckpointPinnedKey durably writes and syncs the group checkpoint
 // file and leaves (group, cp.ID) pinned in s.inFlightCheckpoints on success.
 // Callers MUST call s.unpinCheckpoint(group, cp.ID) once the referencing log
@@ -36,16 +46,10 @@ func (s *NodeStore) publishCheckpointPinnedKey(group uint64, snapshot *pb.Snapsh
 		}
 	}()
 	index, term := snapshot.GetMetadata().GetIndex(), snapshot.GetMetadata().GetTerm()
-	var aad [56]byte
-	logID := s.engine.LogID()
-	copy(aad[:16], logID[:])
-	binary.LittleEndian.PutUint64(aad[16:24], group)
-	binary.LittleEndian.PutUint64(aad[24:32], index)
-	binary.LittleEndian.PutUint64(aad[32:40], term)
-	copy(aad[40:56], id[:])
+	aad := checkpointAAD(s.engine.LogID(), group, index, term, id)
 	nonce := s.cryptoWork.deriveObjectNonce("node-checkpoint", group, digest)
 	ciphertext := s.crypto.aead.Seal(nil, nonce[:], plain, aad[:])
-	header := make([]byte, 96)
+	var header [96]byte
 	copy(header[:8], []byte("VDBCKP\x00\x00"))
 	binary.LittleEndian.PutUint16(header[8:10], 1)
 	binary.LittleEndian.PutUint64(header[16:24], group)
@@ -83,7 +87,7 @@ func (s *NodeStore) publishCheckpointPinnedKey(group uint64, snapshot *pb.Snapsh
 		return seglog.Checkpoint{}, statErr
 	}
 	if orphan, readErr := os.ReadFile(tmp); readErr == nil {
-		if len(orphan) == len(header)+len(ciphertext) && bytes.Equal(orphan[:len(header)], header) && bytes.Equal(orphan[len(header):], ciphertext) {
+		if len(orphan) == len(header)+len(ciphertext) && bytes.Equal(orphan[:len(header)], header[:]) && bytes.Equal(orphan[len(header):], ciphertext) {
 			orphanFile, openErr := os.OpenFile(tmp, os.O_RDWR, 0)
 			if openErr != nil {
 				return seglog.Checkpoint{}, openErr
@@ -113,7 +117,7 @@ func (s *NodeStore) publishCheckpointPinnedKey(group uint64, snapshot *pb.Snapsh
 	if err != nil {
 		return seglog.Checkpoint{}, errors.Join(ErrCheckpointUnwritten, err)
 	}
-	if _, err = f.Write(header); err == nil {
+	if _, err = f.Write(header[:]); err == nil {
 		_, err = f.Write(ciphertext)
 	}
 	if err == nil && s.checkpointHookTest != nil {
@@ -285,14 +289,7 @@ func (s *NodeStore) publishGroupCheckpointSequencedLocked(group uint64, snapshot
 		err = s.engine.PersistWave(wave)
 	}
 	if err != nil {
-		if fatal := s.engine.FatalError(); fatal != nil {
-			s.poisonWithStateLock(fatal)
-			return [16]byte{}, errors.Join(ErrPersistenceUnknown, err, fatal)
-		}
-		if errors.Is(err, seglog.ErrBackpressure) {
-			return [16]byte{}, errors.Join(ErrDurabilityBackpressure, err)
-		}
-		return [16]byte{}, s.rejectedWave("publish group checkpoint", wave, err)
+		return [16]byte{}, s.classifyPersistWaveError("publish group checkpoint", wave, err)
 	}
 	if err = s.proveNamespace(); err != nil {
 		s.poisonWithStateLock(err)
@@ -340,13 +337,7 @@ func (s *NodeStore) loadCheckpointForMember(group, memberID uint64, cp seglog.Ch
 	if length != len(data)-96 {
 		return nil, ErrCorrupt
 	}
-	var aad [56]byte
-	logID := s.engine.LogID()
-	copy(aad[:16], logID[:])
-	binary.LittleEndian.PutUint64(aad[16:24], group)
-	binary.LittleEndian.PutUint64(aad[24:32], cp.Index)
-	binary.LittleEndian.PutUint64(aad[32:40], cp.Term)
-	copy(aad[40:56], cp.ID[:])
+	aad := checkpointAAD(s.engine.LogID(), group, cp.Index, cp.Term, cp.ID)
 	ws := s.getReadWorkspace()
 	wantNonce := ws.cryptoWork.deriveObjectNonce("node-checkpoint", group, digest)
 	s.putReadWorkspace(ws)
