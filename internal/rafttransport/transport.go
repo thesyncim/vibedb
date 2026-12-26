@@ -579,6 +579,28 @@ const (
 	globalQueueBytesMask  = (uint64(1) << globalQueueFrameShift) - 1
 )
 
+const transportLinearPeerCap = 16
+
+type peerDirectorySnap struct {
+	peers []*ordinaryPeer
+	byKey map[NodeID]*ordinaryPeer // nil when len(peers) <= transportLinearPeerCap
+}
+
+func (s *peerDirectorySnap) lookup(node NodeID) *ordinaryPeer {
+	if s == nil {
+		return nil
+	}
+	if s.byKey != nil {
+		return s.byKey[node]
+	}
+	for _, peer := range s.peers {
+		if peer.node == node {
+			return peer
+		}
+	}
+	return nil
+}
+
 // OrdinaryTransport is a bounded, fail-fast outbound ordinary-message lane.
 // One worker and one persistent authenticated stream belong to each peer, so a
 // stalled peer cannot block another peer's queue or writer.
@@ -596,12 +618,12 @@ type OrdinaryTransport struct {
 	frames           boundedFrameBufferCache
 
 	// peers and byNode are mutated only under mu. Hot-path lookups read the
-	// immutable COW map published in byNodeSnap without acquiring mu.
-	peers      []*ordinaryPeer
-	peersSnap  atomic.Pointer[[]*ordinaryPeer]
-	byNode     map[NodeID]*ordinaryPeer
-	byNodeSnap atomic.Pointer[map[NodeID]*ordinaryPeer]
-	workerWG   sync.WaitGroup
+	// immutable COW snapshot published in dirSnap without acquiring mu.
+	// byNode stays nil while len(peers) <= transportLinearPeerCap.
+	peers    []*ordinaryPeer
+	byNode   map[NodeID]*ordinaryPeer
+	dirSnap  atomic.Pointer[peerDirectorySnap]
+	workerWG sync.WaitGroup
 
 	// mu serializes cold control-plane peer membership changes and workerWG
 	// admission shutdown (workersClosed).
@@ -649,14 +671,12 @@ func NewOrdinaryTransport(options OrdinaryTransportOptions) (*OrdinaryTransport,
 			options.Queue.GlobalFrames, options.Queue.GlobalBytes, retain,
 		),
 		peers:   make([]*ordinaryPeer, 0, len(options.Peers)),
-		byNode:  make(map[NodeID]*ordinaryPeer, len(options.Peers)),
 		started: make(chan struct{}), ctx: ctx, cancel: cancel,
 		epoch: time.Now(),
 	}
 	for _, node := range options.Peers {
 		peer := transport.newPeer(node)
-		transport.peers = append(transport.peers, peer)
-		transport.byNode[node] = peer
+		transport.addPeerLocked(peer)
 	}
 	if int64(len(transport.peers))*options.Queue.PerPeerBytes > options.Queue.GlobalBytes {
 		transport.enforceGlobalBytes.Store(true)
@@ -673,22 +693,68 @@ func peerCacheShard(node NodeID) uint8 {
 	return h & (frameCacheShards - 1)
 }
 
-func (transport *OrdinaryTransport) publishByNodeLocked() {
-	snap := make(map[NodeID]*ordinaryPeer, len(transport.byNode))
-	for k, v := range transport.byNode {
-		snap[k] = v
+func (transport *OrdinaryTransport) peerByNodeLocked(node NodeID) *ordinaryPeer {
+	if transport.byNode != nil {
+		return transport.byNode[node]
 	}
+	for _, peer := range transport.peers {
+		if peer.node == node {
+			return peer
+		}
+	}
+	return nil
+}
+
+func (transport *OrdinaryTransport) addPeerLocked(peer *ordinaryPeer) {
+	transport.peers = append(transport.peers, peer)
+	if transport.byNode != nil {
+		transport.byNode[peer.node] = peer
+	} else if len(transport.peers) > transportLinearPeerCap {
+		byNode := make(map[NodeID]*ordinaryPeer, len(transport.peers)*2)
+		for _, p := range transport.peers {
+			byNode[p.node] = p
+		}
+		transport.byNode = byNode
+	}
+}
+
+func (transport *OrdinaryTransport) removePeerLocked(peer *ordinaryPeer) bool {
+	if transport.peerByNodeLocked(peer.node) != peer {
+		return false
+	}
+	if transport.byNode != nil {
+		delete(transport.byNode, peer.node)
+	}
+	for index, candidate := range transport.peers {
+		if candidate == peer {
+			copy(transport.peers[index:], transport.peers[index+1:])
+			transport.peers[len(transport.peers)-1] = nil
+			transport.peers = transport.peers[:len(transport.peers)-1]
+			break
+		}
+	}
+	if len(transport.peers) <= transportLinearPeerCap {
+		transport.byNode = nil
+	}
+	return true
+}
+
+func (transport *OrdinaryTransport) publishByNodeLocked() {
 	peers := make([]*ordinaryPeer, len(transport.peers))
 	copy(peers, transport.peers)
-	transport.peersSnap.Store(&peers)
-	transport.byNodeSnap.Store(&snap)
+	snap := &peerDirectorySnap{peers: peers}
+	if len(peers) > transportLinearPeerCap {
+		byKey := make(map[NodeID]*ordinaryPeer, len(peers))
+		for _, p := range peers {
+			byKey[p.node] = p
+		}
+		snap.byKey = byKey
+	}
+	transport.dirSnap.Store(snap)
 }
 
 func (transport *OrdinaryTransport) lookupPeer(node NodeID) *ordinaryPeer {
-	if snap := transport.byNodeSnap.Load(); snap != nil {
-		return (*snap)[node]
-	}
-	return nil
+	return transport.dirSnap.Load().lookup(node)
 }
 
 func (transport *OrdinaryTransport) newPeer(node NodeID) *ordinaryPeer {
@@ -730,19 +796,30 @@ func validateOrdinaryTransportOptions(options OrdinaryTransportOptions, retain i
 		options.MaxReconnectDelay < 0 || options.MaxReconnectDelay > AbsoluteMaxReconnectDelay {
 		return ErrInvalidTransport
 	}
-	seen := make(map[NodeID]struct{}, peers)
+	var seen map[NodeID]struct{}
+	if peers > transportLinearPeerCap {
+		seen = make(map[NodeID]struct{}, peers)
+	}
 	local := options.Registry.LocalNode()
-	for _, node := range options.Peers {
+	for i, node := range options.Peers {
 		if node == (NodeID{}) || node == local {
 			return ErrInvalidTransport
 		}
 		if !options.Registry.IsPeerEnrolled(node) {
 			return ErrInvalidTransport
 		}
-		if _, duplicate := seen[node]; duplicate {
-			return ErrInvalidTransport
+		if seen != nil {
+			if _, duplicate := seen[node]; duplicate {
+				return ErrInvalidTransport
+			}
+			seen[node] = struct{}{}
+		} else {
+			for j := range i {
+				if options.Peers[j] == node {
+					return ErrInvalidTransport
+				}
+			}
 		}
-		seen[node] = struct{}{}
 	}
 	return nil
 }
@@ -867,7 +944,7 @@ func (transport *OrdinaryTransport) AddPeer(node NodeID) error {
 	}
 	transport.reclaimUnusedPeers(node)
 	transport.mu.Lock()
-	if existing := transport.byNode[node]; existing != nil {
+	if existing := transport.peerByNodeLocked(node); existing != nil {
 		existing.mu.Lock()
 		retiring := existing.state.isRetiring()
 		existing.mu.Unlock()
@@ -893,8 +970,7 @@ func (transport *OrdinaryTransport) AddPeer(node NodeID) error {
 		return ErrBackpressure
 	}
 	peer := transport.newPeer(node)
-	transport.peers = append(transport.peers, peer)
-	transport.byNode[node] = peer
+	transport.addPeerLocked(peer)
 	if !transport.enforceGlobalBytes.Load() &&
 		int64(len(transport.peers))*transport.queueLimits.PerPeerBytes > transport.queueLimits.GlobalBytes {
 		transport.enableGlobalBytesLocked()
@@ -1056,16 +1132,7 @@ func (transport *OrdinaryTransport) releaseRetiredPeer(peer *ordinaryPeer) {
 	}
 	peer.mu.Unlock()
 	transport.mu.Lock()
-	if transport.byNode[peer.node] == peer {
-		delete(transport.byNode, peer.node)
-		for index, candidate := range transport.peers {
-			if candidate == peer {
-				copy(transport.peers[index:], transport.peers[index+1:])
-				transport.peers[len(transport.peers)-1] = nil
-				transport.peers = transport.peers[:len(transport.peers)-1]
-				break
-			}
-		}
+	if transport.removePeerLocked(peer) {
 		transport.publishByNodeLocked()
 	}
 	transport.mu.Unlock()
@@ -1140,7 +1207,7 @@ func (transport *OrdinaryTransport) RetirePeerWithProof(proof PeerRetirementProo
 	err := transport.registry.RetirePhysicalPeer(proof, func() error {
 		transport.mu.Lock()
 		defer transport.mu.Unlock()
-		peer = transport.byNode[proof.NodeID]
+		peer = transport.peerByNodeLocked(proof.NodeID)
 		if peer == nil {
 			// A registry may be used without a local queue (for example before
 			// an empty node starts its transport).  Retiring its directory entry
@@ -1365,11 +1432,11 @@ func (transport *OrdinaryTransport) PingIdlePeers(now time.Time, bootIncarnation
 		context.Cause(transport.ctx) != nil || bootIncarnation == 0 || idle <= 0 {
 		return 0
 	}
-	snap := transport.peersSnap.Load()
+	snap := transport.dirSnap.Load()
 	if snap == nil {
 		return 0
 	}
-	peers := *snap
+	peers := snap.peers
 	at := transport.sinceEpoch(now)
 	sent := 0
 	for _, peer := range peers {
@@ -2002,8 +2069,8 @@ func (transport *OrdinaryTransport) GlobalQueueStats() (frames int, bytes int64)
 		packed := transport.globalQueue.Load()
 		return int(packed >> globalQueueFrameShift), int64(packed & globalQueueBytesMask)
 	}
-	if snap := transport.byNodeSnap.Load(); snap != nil {
-		for _, peer := range *snap {
+	if snap := transport.dirSnap.Load(); snap != nil {
+		for _, peer := range snap.peers {
 			frames += int(peer.queuedCount.Load()) + int(peer.reservedCount.Load())
 			bytes += peer.queuedBytes.Load() + peer.reservedBytesStats.Load()
 		}

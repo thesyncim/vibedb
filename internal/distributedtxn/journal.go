@@ -160,6 +160,13 @@ type journalCommitBatch struct {
 	err  error
 }
 
+const journalInFlightLinearCap = 32
+
+type inFlightIDEntry struct {
+	id   ID
+	done chan struct{}
+}
+
 type inFlightTargetScope struct {
 	id         ID
 	bucketBits uint8
@@ -234,7 +241,8 @@ type Journal struct {
 	pendingRetainedBytes  uint64
 	pendingManifestBytes  uint64
 	pendingControlReserve uint64
-	inFlightIDs           map[ID]chan struct{}
+	inFlightIDs           []inFlightIDEntry
+	inFlightIDMap         map[ID]chan struct{}
 	inFlightTargets       []inFlightTargetScope
 	pendingBatch          *journalCommitBatch
 	pendingBuf            []byte
@@ -449,7 +457,6 @@ func OpenJournal(path string) (*Journal, error) {
 		decisions:           make(map[uint64]*journalDecisionRecord),
 		unresolvedDecisions: make(map[uint64]struct{}),
 		barrierChanged:      make(chan struct{}), path: path,
-		inFlightIDs:  make(map[ID]chan struct{}),
 		pendingBuf:   make([]byte, 0, 4096),
 		flushBuf:     make([]byte, 0, 4096),
 		preallocFile: file,
@@ -1182,7 +1189,7 @@ func (j *Journal) waitForWriteGateLocked(id ID, entryBytes uint64) error {
 			j.mu.Lock()
 			continue
 		}
-		if ch := j.inFlightIDs[id]; ch != nil {
+		if ch := j.inFlightChanLocked(id); ch != nil {
 			j.mu.Unlock()
 			<-ch
 			j.mu.Lock()
@@ -1241,6 +1248,76 @@ func scopesOverlap(a, b []IntentScope) bool {
 		}
 	}
 	return false
+}
+
+func (j *Journal) inFlightChanLocked(id ID) chan struct{} {
+	if j.inFlightIDMap != nil {
+		return j.inFlightIDMap[id]
+	}
+	for i := range j.inFlightIDs {
+		if j.inFlightIDs[i].id == id {
+			return j.inFlightIDs[i].done
+		}
+	}
+	return nil
+}
+
+func (j *Journal) addInFlightIDLocked(id ID, done chan struct{}) {
+	if j.inFlightIDMap != nil {
+		j.inFlightIDMap[id] = done
+		return
+	}
+	j.inFlightIDs = append(j.inFlightIDs, inFlightIDEntry{id: id, done: done})
+	if len(j.inFlightIDs) > journalInFlightLinearCap {
+		m := make(map[ID]chan struct{}, len(j.inFlightIDs)*2)
+		for i := range j.inFlightIDs {
+			m[j.inFlightIDs[i].id] = j.inFlightIDs[i].done
+		}
+		j.inFlightIDMap = m
+		clear(j.inFlightIDs)
+		j.inFlightIDs = j.inFlightIDs[:0]
+	}
+}
+
+func (j *Journal) removeInFlightIDsLocked(ops []journalCommitOp) {
+	if j.inFlightOps <= 0 {
+		if len(j.inFlightIDs) > 0 {
+			clear(j.inFlightIDs)
+			j.inFlightIDs = j.inFlightIDs[:0]
+		}
+		if j.inFlightIDMap != nil {
+			clear(j.inFlightIDMap)
+			j.inFlightIDMap = nil
+		}
+		return
+	}
+	if j.inFlightIDMap != nil {
+		for i := range ops {
+			delete(j.inFlightIDMap, ops[i].id)
+		}
+		return
+	}
+	if len(j.inFlightIDs) == 0 || len(ops) == 0 {
+		return
+	}
+	// Each flushed batch sits as a prefix or subset of inFlightIDs.
+	write := 0
+	for i := range j.inFlightIDs {
+		id := j.inFlightIDs[i].id
+		removed := false
+		for k := range ops {
+			if ops[k].id == id {
+				removed = true
+				break
+			}
+		}
+		if !removed {
+			j.inFlightIDs[write] = j.inFlightIDs[i]
+			write++
+		}
+	}
+	clear(j.inFlightIDs[write:])
+	j.inFlightIDs = j.inFlightIDs[:write]
 }
 
 func (j *Journal) removeInFlightTargetsLocked(done chan struct{}) {
@@ -1312,10 +1389,7 @@ func (j *Journal) commitOpAndUnlock(
 	j.pendingRetainedBytes += entryBytes
 	j.pendingControlReserve += op.reserve
 	j.pendingManifestBytes += op.manifest
-	if j.inFlightIDs == nil {
-		j.inFlightIDs = make(map[ID]chan struct{})
-	}
-	j.inFlightIDs[op.id] = batch.done
+	j.addInFlightIDLocked(op.id, batch.done)
 	if op.kind == journalTargetStage {
 		j.inFlightTargets = append(j.inFlightTargets, inFlightTargetScope{
 			id:         op.id,
@@ -1445,9 +1519,9 @@ func (j *Journal) flushPendingAsLeaderLocked() error {
 		batchRetained += ops[i].entryBytes
 		batchReserve += ops[i].reserve
 		batchManifest += ops[i].manifest
-		delete(j.inFlightIDs, ops[i].id)
 	}
 	j.inFlightOps -= len(ops)
+	j.removeInFlightIDsLocked(ops)
 	j.pendingRetainedBytes -= batchRetained
 	j.pendingControlReserve -= batchReserve
 	j.pendingManifestBytes -= batchManifest

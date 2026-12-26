@@ -1,6 +1,7 @@
 package sqlfunc
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -9,29 +10,31 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 const snapshotFormatVersion = 1
-
-type overloadKey struct {
-	schema string
-	name   string
-	arity  int
-}
-
-type nameKey struct {
-	schema string
-	name   string
-}
 
 type registrySnapshot struct {
 	Version   int        `json:"version"`
 	Functions []FuncSpec `json:"functions"`
 }
 
+type funcRange struct {
+	start uint32
+	end   uint32
+}
+
+type sqlfuncGroup struct {
+	schema string
+	name   string
+	fns    []*CompiledFunc // sorted by maxArgs
+}
+
 type sqlfuncRegistrySnap struct {
-	exact  map[overloadKey]*CompiledFunc
-	byName map[nameKey][]*CompiledFunc
+	byName bytemap.Table[funcRange]
+	funcs  []*CompiledFunc
 	count  int
 }
 
@@ -40,40 +43,85 @@ type sqlfuncRegistrySnap struct {
 // atomic JSON snapshot persistence, and wait-free RCU concurrent reads.
 type Registry struct {
 	mu        sync.Mutex
-	exact     map[overloadKey]*CompiledFunc
-	byName    map[nameKey][]*CompiledFunc
+	index     bytemap.Table[uint32]
+	groups    []sqlfuncGroup
 	snap      atomic.Pointer[sqlfuncRegistrySnap]
 	extLookup atomic.Pointer[ExtLookupFunc]
 }
 
 // NewRegistry creates an empty, concurrency-safe function Registry.
 func NewRegistry() *Registry {
-	return &Registry{
-		exact:  make(map[overloadKey]*CompiledFunc),
-		byName: make(map[nameKey][]*CompiledFunc),
+	return &Registry{}
+}
+
+// encodeFuncKey builds an injective byte key for (schema, name) into dst when
+// it fits (zero allocations for normal identifiers). Schema is never empty, so
+// leading byte 0 is a compact tag for the default "public" schema.
+func encodeFuncKey(dst []byte, schema, name string) []byte {
+	if schema == "public" {
+		need := 1 + len(name)
+		var out []byte
+		if need <= len(dst) {
+			out = dst[:need]
+		} else {
+			out = make([]byte, need)
+		}
+		out[0] = 0
+		copy(out[1:], name)
+		return out
 	}
+	sLen := len(schema)
+	hdr := 1
+	if sLen >= 0xFF {
+		hdr = 5
+	}
+	need := hdr + sLen + len(name)
+	var out []byte
+	if need <= len(dst) {
+		out = dst[:need]
+	} else {
+		out = make([]byte, need)
+	}
+	if sLen < 0xFF {
+		out[0] = byte(sLen)
+		copy(out[1:], schema)
+		copy(out[1+sLen:], name)
+	} else {
+		out[0] = 0xFF
+		binary.LittleEndian.PutUint32(out[1:5], uint32(sLen))
+		copy(out[5:], schema)
+		copy(out[5+sLen:], name)
+	}
+	return out
 }
 
 func (r *Registry) publishLocked() {
-	if len(r.exact) == 0 {
+	total := 0
+	for i := range r.groups {
+		total += len(r.groups[i].fns)
+	}
+	if total == 0 {
 		r.snap.Store(nil)
 		return
 	}
-	exact := make(map[overloadKey]*CompiledFunc, len(r.exact))
-	for k, v := range r.exact {
-		exact[k] = v
+	funcs := make([]*CompiledFunc, 0, total)
+	snap := &sqlfuncRegistrySnap{
+		funcs: funcs,
+		count: total,
 	}
-	byName := make(map[nameKey][]*CompiledFunc, len(r.byName))
-	for k, list := range r.byName {
-		cp := make([]*CompiledFunc, len(list))
-		copy(cp, list)
-		byName[k] = cp[:len(cp):len(cp)]
+	snap.byName.Reserve(len(r.groups))
+	var keyBuf [128]byte
+	for i := range r.groups {
+		g := &r.groups[i]
+		if len(g.fns) == 0 {
+			continue
+		}
+		start := uint32(len(snap.funcs))
+		snap.funcs = append(snap.funcs, g.fns...)
+		end := uint32(len(snap.funcs))
+		snap.byName.Put(encodeFuncKey(keyBuf[:], g.schema, g.name), funcRange{start: start, end: end})
 	}
-	r.snap.Store(&sqlfuncRegistrySnap{
-		exact:  exact,
-		byName: byName,
-		count:  len(exact),
-	})
+	r.snap.Store(snap)
 }
 
 // SetExtLookup registers (or clears, if fn == nil) an external scalar function
@@ -106,21 +154,39 @@ func (r *Registry) Register(spec FuncSpec) (*CompiledFunc, error) {
 	}
 	attachRegistry(fn, r)
 
-	key := overloadKey{
-		schema: fn.spec.Schema,
-		name:   fn.spec.Name,
-		arity:  fn.maxArgs,
-	}
-	nk := nameKey{schema: fn.spec.Schema, name: fn.spec.Name}
+	var keyBuf [128]byte
+	key := encodeFuncKey(keyBuf[:], fn.spec.Schema, fn.spec.Name)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if _, exists := r.exact[key]; exists && !spec.OrReplace {
-		return nil, fmt.Errorf("%w: %s(%d args)", ErrFunctionExists, fn.spec.QualifiedName(), key.arity)
+	if gIdx, ok := r.index.Get(key); ok {
+		g := &r.groups[gIdx]
+		for i, existing := range g.fns {
+			if existing.maxArgs == fn.maxArgs {
+				if !spec.OrReplace {
+					return nil, fmt.Errorf("%w: %s(%d args)", ErrFunctionExists, fn.spec.QualifiedName(), fn.maxArgs)
+				}
+				g.fns[i] = fn
+				r.publishLocked()
+				return fn, nil
+			}
+		}
+		g.fns = append(g.fns, fn)
+		sort.Slice(g.fns, func(i, j int) bool {
+			return g.fns[i].maxArgs < g.fns[j].maxArgs
+		})
+		r.publishLocked()
+		return fn, nil
 	}
-	r.exact[key] = fn
-	r.upsertByNameLocked(nk, fn)
+
+	gIdx := uint32(len(r.groups))
+	r.groups = append(r.groups, sqlfuncGroup{
+		schema: fn.spec.Schema,
+		name:   fn.spec.Name,
+		fns:    []*CompiledFunc{fn},
+	})
+	r.index.Put(key, gIdx)
 	r.publishLocked()
 	return fn, nil
 }
@@ -135,23 +201,17 @@ func (r *Registry) RegisterDDL(ddl string) (*CompiledFunc, error) {
 	return r.Register(spec)
 }
 
-func (r *Registry) upsertByNameLocked(nk nameKey, fn *CompiledFunc) {
-	list := r.byName[nk]
-	replaced := false
-	for i, existing := range list {
-		if existing.maxArgs == fn.maxArgs {
-			list[i] = fn
-			replaced = true
-			break
-		}
+func (r *Registry) removeGroupLocked(key []byte, gIdx uint32) {
+	lastIdx := uint32(len(r.groups) - 1)
+	if gIdx != lastIdx {
+		moved := r.groups[lastIdx]
+		r.groups[gIdx] = moved
+		var movedKeyBuf [128]byte
+		r.index.Put(encodeFuncKey(movedKeyBuf[:], moved.schema, moved.name), gIdx)
 	}
-	if !replaced {
-		list = append(list, fn)
-		sort.Slice(list, func(i, j int) bool {
-			return list[i].maxArgs < list[j].maxArgs
-		})
-	}
-	r.byName[nk] = list
+	r.groups[lastIdx] = sqlfuncGroup{}
+	r.groups = r.groups[:lastIdx]
+	r.index.Delete(key)
 }
 
 // Drop removes a registered function overload matching (name, arity).
@@ -172,41 +232,36 @@ func (r *Registry) DropIfExists(name string, arity int) bool {
 	if fnName == "" {
 		return false
 	}
-	nk := nameKey{schema: schema, name: fnName}
+	var keyBuf [128]byte
+	key := encodeFuncKey(keyBuf[:], schema, fnName)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	gIdx, ok := r.index.Get(key)
+	if !ok {
+		return false
+	}
 	if arity < 0 {
-		list := r.byName[nk]
-		if len(list) == 0 {
-			return false
-		}
-		for _, fn := range list {
-			delete(r.exact, overloadKey{schema: schema, name: fnName, arity: fn.maxArgs})
-		}
-		delete(r.byName, nk)
+		r.removeGroupLocked(key, gIdx)
 		r.publishLocked()
 		return true
 	}
 
-	key := overloadKey{schema: schema, name: fnName, arity: arity}
-	if _, ok := r.exact[key]; !ok {
-		return false
-	}
-	delete(r.exact, key)
-
-	list := r.byName[nk]
-	for i, fn := range list {
+	g := &r.groups[gIdx]
+	found := false
+	for i, fn := range g.fns {
 		if fn.maxArgs == arity {
-			list = append(list[:i], list[i+1:]...)
+			g.fns = append(g.fns[:i], g.fns[i+1:]...)
+			found = true
 			break
 		}
 	}
-	if len(list) == 0 {
-		delete(r.byName, nk)
-	} else {
-		r.byName[nk] = list
+	if !found {
+		return false
+	}
+	if len(g.fns) == 0 {
+		r.removeGroupLocked(key, gIdx)
 	}
 	r.publishLocked()
 	return true
@@ -231,14 +286,30 @@ func (r *Registry) lookupNormalized(schema, name string, arity int) (*CompiledFu
 	if snap == nil {
 		return nil, false
 	}
-	if fn, ok := snap.exact[overloadKey{schema: schema, name: name, arity: arity}]; ok {
-		return fn, true
+	var keyBuf [128]byte
+	rng, ok := snap.byName.Get(encodeFuncKey(keyBuf[:], schema, name))
+	if !ok {
+		return nil, false
 	}
-	list := snap.byName[nameKey{schema: schema, name: name}]
-	for _, cand := range list {
-		if arity >= cand.minArgs && arity <= cand.maxArgs {
+	if rng.end-rng.start == 1 {
+		fn := snap.funcs[rng.start]
+		if arity >= fn.minArgs && arity <= fn.maxArgs {
+			return fn, true
+		}
+		return nil, false
+	}
+	var defMatch *CompiledFunc
+	for i := rng.start; i < rng.end; i++ {
+		cand := snap.funcs[i]
+		if cand.maxArgs == arity {
 			return cand, true
 		}
+		if defMatch == nil && arity >= cand.minArgs && arity <= cand.maxArgs {
+			defMatch = cand
+		}
+	}
+	if defMatch != nil {
+		return defMatch, true
 	}
 	return nil, false
 }
@@ -257,11 +328,11 @@ func (r *Registry) EvalInto(name string, args []Value, scratch *EvalScratch) (Va
 // suitable for backing pg_catalog.pg_proc queries or catalog inspection.
 func (r *Registry) List() []FuncSpec {
 	snap := r.snap.Load()
-	if snap == nil || len(snap.exact) == 0 {
+	if snap == nil || len(snap.funcs) == 0 {
 		return []FuncSpec{}
 	}
-	specs := make([]FuncSpec, 0, len(snap.exact))
-	for _, fn := range snap.exact {
+	specs := make([]FuncSpec, 0, len(snap.funcs))
+	for _, fn := range snap.funcs {
 		specs = append(specs, fn.Spec())
 	}
 
@@ -356,8 +427,10 @@ func (r *Registry) Load(path string) error {
 		return fmt.Errorf("%w: unsupported snapshot version %d", ErrInvalidSpec, snap.Version)
 	}
 
-	newExact := make(map[overloadKey]*CompiledFunc, len(snap.Functions))
-	newByName := make(map[nameKey][]*CompiledFunc, len(snap.Functions))
+	var newIndex bytemap.Table[uint32]
+	newIndex.Reserve(len(snap.Functions))
+	newGroups := make([]sqlfuncGroup, 0, len(snap.Functions))
+	var keyBuf [128]byte
 
 	for i, spec := range snap.Functions {
 		fn, err := Compile(spec)
@@ -365,28 +438,37 @@ func (r *Registry) Load(path string) error {
 			return fmt.Errorf("sqlfunc: compile snapshot entry %d (%s): %w", i, spec.Name, err)
 		}
 		attachRegistry(fn, r)
-		key := overloadKey{
-			schema: fn.spec.Schema,
-			name:   fn.spec.Name,
-			arity:  fn.maxArgs,
+		key := encodeFuncKey(keyBuf[:], fn.spec.Schema, fn.spec.Name)
+		if gIdx, ok := newIndex.Get(key); ok {
+			g := &newGroups[gIdx]
+			for _, existing := range g.fns {
+				if existing.maxArgs == fn.maxArgs {
+					return fmt.Errorf("%w: duplicate overload %s(%d args) in snapshot", ErrFunctionExists, fn.spec.QualifiedName(), fn.maxArgs)
+				}
+			}
+			g.fns = append(g.fns, fn)
+		} else {
+			gIdx := uint32(len(newGroups))
+			newGroups = append(newGroups, sqlfuncGroup{
+				schema: fn.spec.Schema,
+				name:   fn.spec.Name,
+				fns:    []*CompiledFunc{fn},
+			})
+			newIndex.Put(key, gIdx)
 		}
-		if _, dup := newExact[key]; dup {
-			return fmt.Errorf("%w: duplicate overload %s(%d args) in snapshot", ErrFunctionExists, fn.spec.QualifiedName(), key.arity)
-		}
-		newExact[key] = fn
-		nk := nameKey{schema: fn.spec.Schema, name: fn.spec.Name}
-		newByName[nk] = append(newByName[nk], fn)
 	}
-	for nk, list := range newByName {
-		sort.Slice(list, func(i, j int) bool {
-			return list[i].maxArgs < list[j].maxArgs
-		})
-		newByName[nk] = list
+	for i := range newGroups {
+		g := &newGroups[i]
+		if len(g.fns) > 1 {
+			sort.Slice(g.fns, func(a, b int) bool {
+				return g.fns[a].maxArgs < g.fns[b].maxArgs
+			})
+		}
 	}
 
 	r.mu.Lock()
-	r.exact = newExact
-	r.byName = newByName
+	r.index = newIndex
+	r.groups = newGroups
 	r.publishLocked()
 	r.mu.Unlock()
 	return nil

@@ -2,7 +2,9 @@ package tableaccess
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"slices"
 	"testing"
 )
 
@@ -128,5 +130,89 @@ func BenchmarkWriteSetStageOverwriteRollback(b *testing.B) {
 		}
 		ws.log.rollback(mark)
 		ws.log.rollback(0)
+	}
+}
+
+func TestLocalTxnMultiTableGrowthAndRollback(t *testing.T) {
+	const numTables = 16
+	tables := make(map[string]LocalTable, numTables)
+	readerFns := make([]func() Reader, numTables)
+	closers := make([]func(), 0, numTables)
+	names := make([]string, numTables)
+	for i := range numTables {
+		name := fmt.Sprintf("tbl_%02d", i)
+		names[i] = name
+		reader, publisher, closeFn := openHeap(t, nil)
+		readerFns[i] = reader
+		closers = append(closers, closeFn)
+		tables[name] = LocalTable{Reader: reader(), Publisher: publisher}
+	}
+	defer func() {
+		for _, c := range closers {
+			c()
+		}
+	}()
+
+	ctx := context.Background()
+	txn := NewLocalTxn(tables, false)
+
+	// Hold readers and writers across many table openings so txn.entries reallocates repeatedly.
+	readers := make([]Reader, numTables)
+	writers := make([]Writer, numTables)
+	for i, name := range names {
+		var err error
+		if readers[i], err = txn.Reader(name); err != nil {
+			t.Fatal(err)
+		}
+		if writers[i], err = txn.Writer(name); err != nil {
+			t.Fatal(err)
+		}
+		if err := storeRow(ctx, writers[i], []byte("k1"), fmt.Appendf(nil, `{"t":%d,"v":1}`, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mark, err := txn.Mark(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range numTables {
+		if err := storeRow(ctx, writers[i], []byte("k2"), fmt.Appendf(nil, `{"t":%d,"v":2}`, i)); err != nil {
+			t.Fatal(err)
+		}
+		if err := storeRow(ctx, writers[i], []byte("k1"), fmt.Appendf(nil, `{"t":%d,"v":99}`, i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Earlier Reader handles must observe writes made after subsequent tables forced slice growth.
+	for i := range numTables {
+		got := scanAll(t, readers[i], Span{}, 0)
+		want := []string{
+			fmt.Sprintf(`k1={"t":%d,"v":99}`, i),
+			fmt.Sprintf(`k2={"t":%d,"v":2}`, i),
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("table %s pre-rollback scan = %v, want %v", names[i], got, want)
+		}
+	}
+	if err := txn.RollbackTo(ctx, mark); err != nil {
+		t.Fatal(err)
+	}
+	for i := range numTables {
+		got := scanAll(t, readers[i], Span{}, 0)
+		want := []string{fmt.Sprintf(`k1={"t":%d,"v":1}`, i)}
+		if !slices.Equal(got, want) {
+			t.Fatalf("table %s post-rollback scan = %v, want %v", names[i], got, want)
+		}
+	}
+	if err := txn.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range names {
+		got := scanAll(t, readerFns[i](), Span{}, 0)
+		want := []string{fmt.Sprintf(`k1={"t":%d,"v":1}`, i)}
+		if !slices.Equal(got, want) {
+			t.Fatalf("table %s committed scan = %v, want %v", name, got, want)
+		}
 	}
 }

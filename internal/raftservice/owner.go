@@ -14,6 +14,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
@@ -425,7 +426,7 @@ type Owner struct {
 	nodeWakePending atomic.Bool
 	// scannedLed is owner-goroutine state: the Host's quiescence entry count
 	// at the last scan for each lapsed node.
-	scannedLed map[rafttransport.NodeID]uint64
+	scannedLed bytemap.Table[uint64]
 	// uncountedEntries stands in for a Host that does not count quiescence
 	// entries: it changes on every read.
 	uncountedEntries atomic.Uint64
@@ -728,24 +729,43 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		inFlight            int
 		consecutiveTimeouts int
 	}
-	var lastWaveGroup raftmember.GroupKey
-	var lastWaveState *proposalWaveGroupState
-	var waveStates map[raftmember.GroupKey]*proposalWaveGroupState
+	type proposalWaveGroupEntry struct {
+		group raftmember.GroupKey
+		state proposalWaveGroupState
+	}
+	const waveLinearCap = 16
+	lastWaveIdx := -1
+	var waveStates []proposalWaveGroupEntry
+	var waveStateIdx map[raftmember.GroupKey]int
 	waveStateFor := func(group raftmember.GroupKey) *proposalWaveGroupState {
-		if lastWaveState != nil && lastWaveGroup == group {
-			return lastWaveState
+		if lastWaveIdx >= 0 && waveStates[lastWaveIdx].group == group {
+			return &waveStates[lastWaveIdx].state
 		}
-		if waveStates == nil {
-			waveStates = make(map[raftmember.GroupKey]*proposalWaveGroupState, 4)
+		if waveStateIdx != nil {
+			if idx, ok := waveStateIdx[group]; ok {
+				lastWaveIdx = idx
+				return &waveStates[idx].state
+			}
+		} else {
+			for i := range waveStates {
+				if waveStates[i].group == group {
+					lastWaveIdx = i
+					return &waveStates[i].state
+				}
+			}
 		}
-		state := waveStates[group]
-		if state == nil {
-			state = &proposalWaveGroupState{}
-			waveStates[group] = state
+		idx := len(waveStates)
+		waveStates = append(waveStates, proposalWaveGroupEntry{group: group})
+		if waveStateIdx != nil {
+			waveStateIdx[group] = idx
+		} else if len(waveStates) > waveLinearCap {
+			waveStateIdx = make(map[raftmember.GroupKey]int, len(waveStates)*2)
+			for i := range waveStates {
+				waveStateIdx[waveStates[i].group] = i
+			}
 		}
-		lastWaveGroup = group
-		lastWaveState = state
-		return state
+		lastWaveIdx = idx
+		return &waveStates[idx].state
 	}
 	var proposalWaveTimer *time.Timer
 	var proposalWaveTimerC <-chan time.Time
@@ -3009,7 +3029,7 @@ func (owner *Owner) applyNodeWakes() {
 	}
 	if counted {
 		for node := range led {
-			if scanned, ok := owner.scannedLed[node]; ok && scanned == entries {
+			if scanned, ok := owner.scannedLed.Get(node[:]); ok && scanned == entries {
 				delete(led, node)
 			}
 		}
@@ -3021,11 +3041,8 @@ func (owner *Owner) applyNodeWakes() {
 			all.WakeAll()
 		}
 		if counted {
-			if owner.scannedLed == nil {
-				owner.scannedLed = make(map[rafttransport.NodeID]uint64, len(led))
-			}
 			for node := range led {
-				owner.scannedLed[node] = entries
+				owner.scannedLed.Put(node[:], entries)
 			}
 		}
 	}

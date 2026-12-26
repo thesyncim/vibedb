@@ -73,7 +73,7 @@ func TestOrdinaryTransportRepeatedReplacementReclaimsQueues(t *testing.T) {
 		transportTestEventually(t, func() bool {
 			transport.mu.Lock()
 			defer transport.mu.Unlock()
-			peer := transport.byNode[testNode(byte(target))]
+			peer := transport.peerByNodeLocked(testNode(byte(target)))
 			gf, gb := transport.GlobalQueueStats()
 			return peer != nil && peer.sentFrames.Load() == 1 && gf == 0 && gb == 0
 		})
@@ -139,7 +139,7 @@ func TestQueueReclamationJoinsWorkerAndEncoderBeforeReuse(t *testing.T) {
 	go func() { oldSend <- transport.Send(fixture.outbound(0, 2)) }()
 	<-entered
 	transport.mu.Lock()
-	old := transport.byNode[testNode(2)]
+	old := transport.peerByNodeLocked(testNode(2))
 	old.mu.Lock()
 	if old.count != 1 || old.reservedFrames != 1 {
 		old.mu.Unlock()
@@ -159,7 +159,7 @@ func TestQueueReclamationJoinsWorkerAndEncoderBeforeReuse(t *testing.T) {
 		return old.state.isRetiring()
 	})
 	transport.mu.Lock()
-	if transport.byNode[testNode(2)] != old || transport.byNode[testNode(4)] != nil {
+	if transport.peerByNodeLocked(testNode(2)) != old || transport.peerByNodeLocked(testNode(4)) != nil {
 		t.Fatal("reused capacity before the old encoder released its handle")
 	}
 	transport.mu.Unlock()
@@ -177,13 +177,13 @@ func TestQueueReclamationJoinsWorkerAndEncoderBeforeReuse(t *testing.T) {
 	}
 	transport.mu.Lock()
 	old.mu.Lock()
-	if transport.byNode[testNode(2)] != nil || old.count != 0 || old.reservedFrames != 0 || old.bytes != 0 || old.reservedBytes != 0 {
+	if transport.peerByNodeLocked(testNode(2)) != nil || old.count != 0 || old.reservedFrames != 0 || old.bytes != 0 || old.reservedBytes != 0 {
 		old.mu.Unlock()
 		transport.mu.Unlock()
 		t.Fatal("old queue retained frames or reservations")
 	}
 	old.mu.Unlock()
-	current := transport.byNode[testNode(4)]
+	current := transport.peerByNodeLocked(testNode(4))
 	current.mu.Lock()
 	gf, gb := transport.GlobalQueueStats()
 	if gf != 1 || gb != current.bytes || current.count != 1 || len(transport.peers) != 2 {
@@ -219,14 +219,14 @@ func TestQueueReclamationKeepsParticipantsOfOtherGroups(t *testing.T) {
 	defer transport.Close()
 	publishQueueTestReplacement(t, registry, group)
 	transport.reclaimUnusedPeers(testNode(4))
-	if transport.byNode[testNode(2)] == nil {
+	if transport.lookupPeer(testNode(2)) == nil {
 		t.Fatal("reclaimed a voter still used by another group")
 	}
 	if err := registry.RemoveGroup(other, func(withdraw func()) error { withdraw(); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	transport.reclaimUnusedPeers(testNode(4))
-	if transport.byNode[testNode(2)] != nil {
+	if transport.lookupPeer(testNode(2)) != nil {
 		t.Fatal("completed historical grant retained an obsolete queue")
 	}
 
@@ -246,7 +246,7 @@ func TestQueueReclamationKeepsParticipantsOfOtherGroups(t *testing.T) {
 		t.Fatal(err)
 	}
 	reopened.mu.Lock()
-	if len(reopened.peers) != 1 || reopened.byNode[testNode(4)] == nil || reopened.byNode[testNode(2)] != nil {
+	if len(reopened.peers) != 1 || reopened.peerByNodeLocked(testNode(4)) == nil || reopened.peerByNodeLocked(testNode(2)) != nil {
 		t.Fatal("cold queue reconstruction did not follow recovered membership")
 	}
 	reopened.mu.Unlock()

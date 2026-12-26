@@ -66,10 +66,14 @@ func (p HeapPublisher) Publish(_ context.Context, ws *WriteSet) error {
 // all its tables. A row written twice has two versions, linked newest first,
 // so a scan reads the version of its start and a rollback to a mark drops the
 // versions made since.
-type writeLog struct{ versions []writeVersion }
+type writeLog struct {
+	txn      *LocalTxn
+	versions []writeVersion
+}
 
 type writeVersion struct {
-	table      *WriteSet
+	table      *WriteSet // nil when owned by LocalTxn (use tableIdx)
+	tableIdx   uint32
 	orderIdx   uint32 // index into table.order
 	start, end uint32 // document in the table's arena
 	prior      int32  // the row's version before this one, or -1
@@ -80,10 +84,11 @@ type writeVersion struct {
 // pointer-free arenas, so staging a row copies each once with zero GC key
 // pointers.
 type WriteSet struct {
-	log    *writeLog
-	latest bytemap.Table[int32] // newest version of each row written
-	order  bytemap.OrderedSlab  // first-staged order, for deterministic publication
-	arena  []byte
+	log      *writeLog
+	tableIdx uint32
+	latest   bytemap.Table[int32] // newest version of each row written
+	order    bytemap.OrderedSlab  // first-staged order, for deterministic publication
+	arena    []byte
 }
 
 func (ws *WriteSet) doc(v writeVersion) []byte { return ws.arena[v.start:v.end:v.end] }
@@ -95,7 +100,10 @@ func (ws *WriteSet) stage(key, doc []byte, deleted bool) {
 	if ws.latest.SlotCount() == 0 {
 		ws.latest.Reserve(8)
 	}
-	v := writeVersion{table: ws, start: uint32(len(ws.arena)), prior: -1, deleted: deleted}
+	v := writeVersion{tableIdx: ws.tableIdx, start: uint32(len(ws.arena)), prior: -1, deleted: deleted}
+	if ws.log.txn == nil {
+		v.table = ws
+	}
 	ws.arena = append(ws.arena, doc...)
 	v.end = uint32(len(ws.arena))
 	nextIdx := int32(len(ws.log.versions))
@@ -130,12 +138,16 @@ func (ws *WriteSet) lookup(key []byte) (writeVersion, bool) {
 func (l *writeLog) rollback(mark int) {
 	for i := len(l.versions) - 1; i >= mark; i-- {
 		v := &l.versions[i]
-		key := v.table.order.Get(int(v.orderIdx))
+		ws := v.table
+		if ws == nil {
+			ws = &l.txn.entries[v.tableIdx].writes
+		}
+		key := ws.order.Get(int(v.orderIdx))
 		if v.prior >= 0 {
-			v.table.latest.Put(key, v.prior)
+			ws.latest.Put(key, v.prior)
 		} else {
-			v.table.latest.Delete(key)
-			v.table.order.Truncate(int(v.orderIdx))
+			ws.latest.Delete(key)
+			ws.order.Truncate(int(v.orderIdx))
 		}
 	}
 	clear(l.versions[mark:])
@@ -149,15 +161,20 @@ type LocalTable struct {
 	Publisher Publisher
 }
 
+type localTxnTable struct {
+	name   string
+	view   *overlayReader
+	writes WriteSet
+}
+
 // LocalTxn is a transaction over local tables: writes are staged in memory,
 // readers see them, and Commit publishes each table's write set atomically.
 // Atomicity across tables is the owner's job (the SQL driver's transaction
 // log); within one table it is the backend's.
 type LocalTxn struct {
 	tables   map[string]LocalTable
-	views    map[string]*overlayReader
-	writes   map[string]*WriteSet
-	names    []string
+	idx      bytemap.Table[uint32] // lazy: table name -> index into entries
+	entries  []localTxnTable
 	log      writeLog
 	readOnly bool
 	done     bool
@@ -165,26 +182,41 @@ type LocalTxn struct {
 
 // NewLocalTxn opens a transaction over tables.
 func NewLocalTxn(tables map[string]LocalTable, readOnly bool) *LocalTxn {
-	return &LocalTxn{tables: tables, readOnly: readOnly}
+	t := &LocalTxn{tables: tables, readOnly: readOnly}
+	t.log.txn = t
+	return t
+}
+
+func (t *LocalTxn) ensureTable(table string) (uint32, error) {
+	if idx, ok := t.idx.GetString(table); ok {
+		return idx, nil
+	}
+	lt, ok := t.tables[table]
+	if !ok {
+		return 0, ErrUnknownTable
+	}
+	if t.log.txn == nil {
+		t.log.txn = t
+	}
+	idx := uint32(len(t.entries))
+	t.entries = append(t.entries, localTxnTable{
+		name:   table,
+		writes: WriteSet{log: &t.log, tableIdx: idx},
+	})
+	t.entries[idx].view = &overlayReader{base: lt.Reader, txn: t, tableIdx: idx}
+	t.idx.PutString(table, idx)
+	return idx, nil
 }
 
 func (t *LocalTxn) Reader(table string) (Reader, error) {
 	if t.done {
 		return nil, ErrTxnDone
 	}
-	if v := t.views[table]; v != nil {
-		return v, nil
+	idx, err := t.ensureTable(table)
+	if err != nil {
+		return nil, err
 	}
-	lt, ok := t.tables[table]
-	if !ok {
-		return nil, ErrUnknownTable
-	}
-	if t.views == nil {
-		t.views = make(map[string]*overlayReader, 2)
-	}
-	v := &overlayReader{base: lt.Reader, writes: t.writeSet(table)}
-	t.views[table] = v
-	return v, nil
+	return t.entries[idx].view, nil
 }
 
 func (t *LocalTxn) Writer(table string) (Writer, error) {
@@ -194,27 +226,11 @@ func (t *LocalTxn) Writer(table string) (Writer, error) {
 	if t.readOnly {
 		return nil, ErrReadOnly
 	}
-	if _, ok := t.tables[table]; !ok {
-		return nil, ErrUnknownTable
-	}
-	view, err := t.Reader(table)
+	idx, err := t.ensureTable(table)
 	if err != nil {
 		return nil, err
 	}
-	return &localWriter{txn: t, view: view, writes: t.writeSet(table)}, nil
-}
-
-func (t *LocalTxn) writeSet(table string) *WriteSet {
-	if ws := t.writes[table]; ws != nil {
-		return ws
-	}
-	if t.writes == nil {
-		t.writes = make(map[string]*WriteSet, 2)
-	}
-	ws := &WriteSet{log: &t.log}
-	t.writes[table] = ws
-	t.names = append(t.names, table)
-	return ws
+	return &localWriter{txn: t, view: t.entries[idx].view, tableIdx: idx}, nil
 }
 
 // Commit publishes every table's writes in the order the tables were first
@@ -224,12 +240,12 @@ func (t *LocalTxn) Commit(ctx context.Context) error {
 		return ErrTxnDone
 	}
 	t.done = true
-	for _, name := range t.names {
-		ws := t.writes[name]
-		if ws.Len() == 0 {
+	for i := range t.entries {
+		e := &t.entries[i]
+		if e.writes.Len() == 0 {
 			continue
 		}
-		if err := t.tables[name].Publisher.Publish(ctx, ws); err != nil {
+		if err := t.tables[e.name].Publisher.Publish(ctx, &e.writes); err != nil {
 			return err
 		}
 	}
@@ -268,11 +284,13 @@ func (t *LocalTxn) RollbackTo(_ context.Context, mark Mark) error {
 func (t *LocalTxn) Release(context.Context, Mark) error { return nil }
 
 type localWriter struct {
-	txn    *LocalTxn
-	view   Reader
-	writes *WriteSet
-	claims Claims
+	txn      *LocalTxn
+	view     Reader
+	tableIdx uint32
+	claims   Claims
 }
+
+func (w *localWriter) ws() *WriteSet { return &w.txn.entries[w.tableIdx].writes }
 
 func (w *localWriter) Apply(ctx context.Context, c *Changes) (int, error) {
 	if w.txn.done {
@@ -281,17 +299,18 @@ func (w *localWriter) Apply(ctx context.Context, c *Changes) (int, error) {
 	if err := w.claims.Read(ctx, w.view, c); err != nil {
 		return 0, err
 	}
+	ws := w.ws()
 	for i := range c.Len() {
 		if !w.claims.Take(c, i) {
 			return i, ErrKeyExists
 		}
 		if c.Kind(i) == Delete || c.Moves(i) {
 			key, _ := c.Old(i)
-			w.writes.stage(key, nil, true)
+			ws.stage(key, nil, true)
 		}
 		if c.Kind(i) != Delete {
 			key, doc := c.New(i)
-			w.writes.stage(key, doc, false)
+			ws.stage(key, doc, false)
 		}
 	}
 	return c.Len(), nil
@@ -301,8 +320,9 @@ func (w *localWriter) Touched(_ context.Context, since Mark, keys [][]byte, touc
 	if w.txn.done {
 		return ErrTxnDone
 	}
+	ws := w.ws()
 	for i, key := range keys {
-		at, ok := w.writes.latest.Get(key)
+		at, ok := ws.latest.Get(key)
 		touched[i] = ok && uint64(at) >= since.At
 	}
 	return nil
@@ -312,32 +332,36 @@ func (w *localWriter) Touched(_ context.Context, since Mark, keys [][]byte, touc
 // With no writes it forwards every call, so an untouched table costs one
 // extra indirect call per batch.
 type overlayReader struct {
-	base   Reader
-	writes *WriteSet
+	base     Reader
+	txn      *LocalTxn
+	tableIdx uint32
 
 	one   [1][]byte
 	found [1]bool
 	merge mergeState
 }
 
+func (r *overlayReader) ws() *WriteSet { return &r.txn.entries[r.tableIdx].writes }
+
 func (r *overlayReader) Ordered() bool { return r.base.Ordered() }
 
 func (r *overlayReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, found []bool) error {
-	if r.writes.Len() == 0 {
+	ws := r.ws()
+	if ws.Len() == 0 {
 		return r.base.Get(ctx, keys, dst, found)
 	}
 	_, lending := r.base.(interface{ lends() bool })
 	for i, key := range keys {
-		if e, ok := r.writes.lookup(key); ok {
+		if e, ok := ws.lookup(key); ok {
 			found[i] = !e.deleted
 			if !e.deleted {
 				// Match the base's batch mode: a lending base fills dst with
 				// views, so staged rows are lent too (valid until the next
 				// write through this transaction).
 				if lending {
-					dst.appendBorrowed(key, r.writes.doc(e))
+					dst.appendBorrowed(key, ws.doc(e))
 				} else {
-					dst.Append(key, r.writes.doc(e))
+					dst.Append(key, ws.doc(e))
 				}
 			}
 			continue
@@ -369,23 +393,24 @@ type mergeState struct {
 }
 
 func (r *overlayReader) Scan(ctx context.Context, span Span, push *Pushdown, batchRows int, sink Sink) error {
-	if r.writes.Len() == 0 {
+	ws := r.ws()
+	if ws.Len() == 0 {
 		return r.base.Scan(ctx, span, push, batchRows, sink)
 	}
 	if batchRows <= 0 {
 		batchRows = DefaultBatchRows
 	}
 	m := &r.merge
-	m.upTo = len(r.writes.log.versions)
+	m.upTo = len(ws.log.versions)
 	m.staged = m.staged[:0]
-	for i := range r.writes.order.Len() {
-		key := r.writes.order.Get(i)
-		if e, _ := r.writes.lookup(key); !e.deleted && span.Contains(key) {
+	for i := range ws.order.Len() {
+		key := ws.order.Get(i)
+		if e, _ := ws.lookup(key); !e.deleted && span.Contains(key) {
 			m.staged = append(m.staged, uint32(i))
 		}
 	}
 	slices.SortFunc(m.staged, func(a, b uint32) int {
-		return bytes.Compare(r.writes.order.Get(int(a)), r.writes.order.Get(int(b)))
+		return bytes.Compare(ws.order.Get(int(a)), ws.order.Get(int(b)))
 	})
 	m.next, m.batchRows, m.sink, m.ordered, m.push = 0, batchRows, sink, r.base.Ordered(), push
 	m.out.Reset()
@@ -400,7 +425,7 @@ func (r *overlayReader) Scan(ctx context.Context, span Span, push *Pushdown, bat
 		// Staged puts after the last base row (or every staged put when the
 		// base is unordered).
 		for ; m.next < len(m.staged) && err == nil; m.next++ {
-			err = r.emit(r.writes.order.Get(int(m.staged[m.next])), nil, true)
+			err = r.emit(ws, ws.order.Get(int(m.staged[m.next])), nil, true)
 		}
 	}
 	if err == nil && m.out.Len() > 0 {
@@ -416,44 +441,45 @@ func (r *overlayReader) Scan(ctx context.Context, span Span, push *Pushdown, bat
 }
 
 func (r *overlayReader) mergeBatch(b *RowBatch) error {
+	ws := r.ws()
 	m := &r.merge
 	for i := 0; i < b.Len(); i++ {
 		key := b.Key(i)
 		if m.ordered {
 			for m.next < len(m.staged) {
-				skey := r.writes.order.Get(int(m.staged[m.next]))
+				skey := ws.order.Get(int(m.staged[m.next]))
 				if bytes.Compare(skey, key) >= 0 {
 					break
 				}
-				if err := r.emit(skey, nil, true); err != nil {
+				if err := r.emit(ws, skey, nil, true); err != nil {
 					return err
 				}
 				m.next++
 			}
 		}
-		if _, staged := r.writes.at(key, m.upTo); staged {
+		if _, staged := ws.at(key, m.upTo); staged {
 			// The staged row (or its deletion) replaces the base row; an
 			// ordered merge emits it in place, an unordered one at the end.
-			if m.ordered && m.next < len(m.staged) && bytes.Equal(r.writes.order.Get(int(m.staged[m.next])), key) {
-				if err := r.emit(key, nil, true); err != nil {
+			if m.ordered && m.next < len(m.staged) && bytes.Equal(ws.order.Get(int(m.staged[m.next])), key) {
+				if err := r.emit(ws, key, nil, true); err != nil {
 					return err
 				}
 				m.next++
 			}
 			continue
 		}
-		if err := r.emit(key, b.Doc(i), false); err != nil {
+		if err := r.emit(ws, key, b.Doc(i), false); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *overlayReader) emit(key, doc []byte, fromWrites bool) error {
+func (r *overlayReader) emit(ws *WriteSet, key, doc []byte, fromWrites bool) error {
 	m := &r.merge
 	if fromWrites {
-		e, _ := r.writes.at(key, m.upTo)
-		doc = r.writes.doc(e)
+		e, _ := ws.at(key, m.upTo)
+		doc = ws.doc(e)
 		if m.push != nil {
 			m.one.Reset()
 			m.one.Append(key, doc)

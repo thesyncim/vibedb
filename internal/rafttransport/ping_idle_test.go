@@ -27,8 +27,8 @@ func TestOrdinaryTransportPingsOnlyIdlePeers(t *testing.T) {
 		_ = transport.Close()
 	}()
 	const idle = 100 * time.Millisecond
-	busy := transport.byNode[fixture.remote[0].Node]
-	quiet := transport.byNode[fixture.remote[1].Node]
+	busy := transport.lookupPeer(fixture.remote[0].Node)
+	quiet := transport.lookupPeer(fixture.remote[1].Node)
 	t0 := transport.epoch.Add(time.Second)
 	if sent := transport.PingIdlePeers(t0, 77, idle); sent != 2 {
 		t.Fatalf("first pulse pinged %d peers, want both never-sent peers", sent)
