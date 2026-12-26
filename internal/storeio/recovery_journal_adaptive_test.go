@@ -533,6 +533,43 @@ func TestRecoveryJournalAdaptiveWarmAppendZeroAlloc(t *testing.T) {
 	}
 }
 
+// A journal that grew to an odd number of sectors halves to a whole one.
+func TestRecoveryJournalHalvesToWholeSectors(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "odd.rjournal")
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rj, err := CreateRecoveryJournal(file, RecoveryJournalHeader{
+		StoreID: [16]byte{1}, JournalID: [16]byte{2},
+		PageSize: 4096, SectorSize: RecoveryJournalMinSectorSize,
+		BaseGeneration: 1, AdaptiveCapacity: true, MaxCapacity: 2 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const sector = RecoveryJournalMinSectorSize
+	if err := rj.GrowCapacity(1025*sector, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rj.Append(RecoveryRecordKindPut, 2, []byte("k"), []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rj.Recycle(2, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := rj.Capacity(); got != 512*sector {
+		t.Fatalf("capacity %d", got)
+	}
+	if err := rj.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rj = reopenTestJournal(t, path)
+	if err := rj.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func BenchmarkRecoveryJournalAdaptiveSmallTableFootprintAndAppend(b *testing.B) {
 	b.Run("SmallTableDiskFootprint_AdaptiveVsEager", func(b *testing.B) {
 		const maxCap = uint64(2 << 20)

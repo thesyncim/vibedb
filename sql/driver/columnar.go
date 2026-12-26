@@ -995,7 +995,7 @@ func appendColumnarBatchRowJSON(dst []byte, b *columnbatch.Batch, row int) []byt
 			if math.IsNaN(f) || math.IsInf(f, 0) {
 				dst = append(dst, "null"...)
 			} else {
-				dst = appendColumnarFloat64JSON(dst, f)
+				dst = pginput.AppendFloat8(dst, f)
 			}
 		case columnbatch.TypeBool:
 			if col.Bool(row) {
@@ -1048,17 +1048,6 @@ func appendColumnarBatchRowJSON(dst []byte, b *columnbatch.Batch, row int) []byt
 	}
 	dst = append(dst, '}')
 	return dst
-}
-
-func appendColumnarFloat64JSON(dst []byte, f float64) []byte {
-	start := len(dst)
-	dst = pginput.AppendFloat8(dst, f)
-	for i := start; i < len(dst); i++ {
-		if dst[i] == '.' || dst[i] == 'e' || dst[i] == 'E' {
-			return dst
-		}
-	}
-	return append(dst, '.', '0')
 }
 
 func appendColumnarScaledInt64(dst []byte, v int64, scale int) []byte {

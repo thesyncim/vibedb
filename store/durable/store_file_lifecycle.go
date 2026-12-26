@@ -303,6 +303,8 @@ func (c *Table) Close() error {
 		c.primaryConcurrentContexts.close()
 	}
 	c.writer.Unlock()
+	c.warming.Lock() // The last WarmKey that got in is done.
+	c.warming.Unlock()
 	if c.mutationCombiner != nil {
 		for _, request := range c.mutationCombiner.stop() {
 			request.err = ErrClosed

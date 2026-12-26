@@ -243,6 +243,8 @@ func (c *Table) WarmKey(key []byte) {
 	if !c.packedLogicalCutEnabled() || len(key) == 0 || len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
 		return
 	}
+	c.warming.RLock()
+	defer c.warming.RUnlock()
 	view, epoch, ok := c.enterPackedReadEpoch()
 	if !ok {
 		return

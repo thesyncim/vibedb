@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -179,17 +180,6 @@ func appendColumnarJSONString[S ~[]byte | ~string](dst []byte, raw S) []byte {
 	return append(dst, '"')
 }
 
-func appendColumnarFloat64JSON(dst []byte, f float64) []byte {
-	start := len(dst)
-	dst = strconv.AppendFloat(dst, f, 'g', -1, 64)
-	for i := start; i < len(dst); i++ {
-		if dst[i] == '.' || dst[i] == 'e' || dst[i] == 'E' {
-			return dst
-		}
-	}
-	return append(dst, '.', '0')
-}
-
 func appendColumnarScaledInt64(dst []byte, v int64, scale int) []byte {
 	if scale <= 0 {
 		return strconv.AppendInt(dst, v, 10)
@@ -234,7 +224,7 @@ func appendColumnarBatchRowJSON(dst []byte, b *columnbatch.Batch, row int) []byt
 			if math.IsNaN(f) || math.IsInf(f, 0) {
 				dst = append(dst, "null"...)
 			} else {
-				dst = appendColumnarFloat64JSON(dst, f)
+				dst = pginput.AppendFloat8(dst, f)
 			}
 		case columnbatch.TypeBool:
 			if col.Bool(row) {

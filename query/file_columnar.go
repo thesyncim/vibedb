@@ -3738,18 +3738,7 @@ func appendColumnarRowJSON(dst []byte, b *columnbatch.Batch, row int) []byte {
 			if math.IsNaN(f) || math.IsInf(f, 0) {
 				dst = append(dst, "null"...)
 			} else {
-				start := len(dst)
 				dst = pginput.AppendFloat8(dst, f)
-				hasFrac := false
-				for i := start; i < len(dst); i++ {
-					if dst[i] == '.' || dst[i] == 'e' || dst[i] == 'E' {
-						hasFrac = true
-						break
-					}
-				}
-				if !hasFrac {
-					dst = append(dst, '.', '0')
-				}
 			}
 		case columnbatch.TypeBool:
 			if col.Bool(row) {
