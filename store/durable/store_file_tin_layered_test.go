@@ -124,10 +124,10 @@ func setTinCompactRows(t *testing.T, rows int) {
 }
 
 // scoredByKey maps a ranking to keys through keys.
-func scoredByKey(keys [][]byte, scored []tin.Scored) []TinHit {
+func scoredByKey(keys tinKeySlab, scored []tin.Scored) []TinHit {
 	hits := make([]TinHit, 0, len(scored))
 	for _, s := range scored {
-		hits = append(hits, TinHit{Key: string(keys[s.Doc]), Score: s.Score})
+		hits = append(hits, TinHit{Key: string(keys.at(int(s.Doc))), Score: s.Score})
 	}
 	return hits
 }

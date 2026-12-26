@@ -1028,3 +1028,22 @@ func TestCompactPrefixIntOverflowDeclinesWithoutChangingValues(t *testing.T) {
 	}
 	compactCodecRoundTrip(t, encodeCompactScalarStream(values), values)
 }
+
+func BenchmarkEncodeCompactDictionary(b *testing.B) {
+	terms := make([][]byte, 64)
+	for i := range terms {
+		terms[i] = append(append([]byte(`"region-`), leftPadDecimal(i, 2)...), '"')
+	}
+	values := make([][]byte, 4096)
+	for i := range values {
+		values[i] = terms[(i*17+3)%len(terms)]
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		enc := encodeCompactDictionary(values)
+		if enc.kind != compactStreamDictionary || len(enc.dict) != len(terms) {
+			b.Fatalf("unexpected encoding: kind=%d dict=%d", enc.kind, len(enc.dict))
+		}
+	}
+}

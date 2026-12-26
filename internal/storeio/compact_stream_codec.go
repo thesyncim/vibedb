@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibejson/x/jsoncmp"
 )
 
@@ -1285,23 +1286,44 @@ func (s *compactStreamScratch) encodeDate(slot int, values []int32) compactStrea
 }
 
 func encodeCompactDictionary(values [][]byte) compactStreamEncoding {
-	unique := make(map[string]struct{}, min(len(values), 256))
-	for _, value := range values {
-		unique[string(value)] = struct{}{}
+	if len(values) == 0 {
+		return compactStreamEncoding{kind: compactStreamDictionary}
 	}
-	dictionary := make([][]byte, 0, len(unique))
-	for value := range unique {
-		dictionary = append(dictionary, []byte(value))
-	}
-	slices.SortFunc(dictionary, bytes.Compare)
-	width := bits.Len(uint(max(0, len(dictionary)-1)))
-	data := make([]byte, (len(values)*width+7)/8)
-	ids := make(map[string]int, len(dictionary))
-	for id := range dictionary {
-		ids[string(dictionary[id])] = id
-	}
+	hint := min(len(values), 256)
+	ids := bytemap.NewTable[int](hint)
+	defer ids.Close()
+	rawIDs := make([]int, len(values))
+	dictArena := make([]byte, 0, hint*16)
+	dictOff := make([]int, 1, hint+1)
 	for row, value := range values {
-		compactPutBits(data, row*width, width, uint64(ids[string(value)]))
+		if id, ok := ids.Get(value); ok {
+			rawIDs[row] = id
+			continue
+		}
+		id := len(dictOff) - 1
+		ids.Put(value, id)
+		dictArena = append(dictArena, value...)
+		dictOff = append(dictOff, len(dictArena))
+		rawIDs[row] = id
+	}
+	nDict := len(dictOff) - 1
+	order := make([]int, nDict)
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		return bytes.Compare(dictArena[dictOff[a]:dictOff[a+1]], dictArena[dictOff[b]:dictOff[b+1]])
+	})
+	dictionary := make([][]byte, nDict)
+	remap := make([]uint64, nDict)
+	for rank, origID := range order {
+		dictionary[rank] = dictArena[dictOff[origID]:dictOff[origID+1]:dictOff[origID+1]]
+		remap[origID] = uint64(rank)
+	}
+	width := bits.Len(uint(max(0, nDict-1)))
+	data := make([]byte, (len(values)*width+7)/8)
+	for row, rawID := range rawIDs {
+		compactPutBits(data, row*width, width, remap[rawID])
 	}
 	return compactStreamEncoding{
 		kind: compactStreamDictionary, width: uint8(width), count: len(values),

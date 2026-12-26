@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -582,6 +584,44 @@ func compareWideColRows(col *columnbatch.Column, a, b int) int {
 	}
 }
 
+type bytesRankScratch struct {
+	dict          *bytemap.Table[uint32]
+	distinctArena []byte
+	distinctOff   []uint32
+	perm          []uint32
+	remap         []uint32
+}
+
+var bytesRankScratchPool = sync.Pool{
+	New: func() any {
+		return &bytesRankScratch{
+			dict:        bytemap.NewTable[uint32](64),
+			distinctOff: make([]uint32, 0, 65),
+		}
+	},
+}
+
+func acquireBytesRankScratch() *bytesRankScratch {
+	s := bytesRankScratchPool.Get().(*bytesRankScratch)
+	s.dict.Reset()
+	s.distinctArena = s.distinctArena[:0]
+	s.distinctOff = append(s.distinctOff[:0], 0)
+	s.perm = s.perm[:0]
+	s.remap = s.remap[:0]
+	return s
+}
+
+func releaseBytesRankScratch(s *bytesRankScratch) {
+	if s == nil {
+		return
+	}
+	if s.dict.Len() > 16384 || cap(s.distinctArena) > 1<<20 {
+		return
+	}
+	s.dict.Reset()
+	bytesRankScratchPool.Put(s)
+}
+
 // encodeBytesColRanks assigns dense lexicographic integer ranks (0 = NULL,
 // 1..K = sorted distinct values) to a low-cardinality TypeBytes column so
 // clustering sort compares uint32 integers instead of calling bytes.Compare
@@ -590,47 +630,54 @@ func encodeBytesColRanks(col *columnbatch.Column, rows, maxCard int) ([]uint32, 
 	if col.Type != columnbatch.TypeBytes || rows == 0 {
 		return nil, 0, false
 	}
-	dict := make(map[string]uint32, 64)
+	s := acquireBytesRankScratch()
+	defer releaseBytesRankScratch(s)
 	rawIDs := make([]uint32, rows)
-	var distinct []string
 	for r := 0; r < rows; r++ {
 		if col.IsNull(r) {
 			rawIDs[r] = 0
 			continue
 		}
 		b := col.Bytes(r)
-		if id, ok := dict[string(b)]; ok {
+		if id, ok := s.dict.Get(b); ok {
 			rawIDs[r] = id
 			continue
 		}
-		if len(distinct) >= maxCard {
+		nDistinct := len(s.distinctOff) - 1
+		if nDistinct >= maxCard || uint64(len(s.distinctArena))+uint64(len(b)) > math.MaxUint32 {
 			return nil, 0, false
 		}
-		s := string(b)
-		id := uint32(len(distinct) + 1)
-		dict[s] = id
-		distinct = append(distinct, s)
+		id := uint32(nDistinct + 1)
+		s.dict.Put(b, id)
+		s.distinctArena = append(s.distinctArena, b...)
+		s.distinctOff = append(s.distinctOff, uint32(len(s.distinctArena)))
 		rawIDs[r] = id
 	}
-	if len(distinct) == 0 {
+	nDistinct := len(s.distinctOff) - 1
+	if nDistinct == 0 {
 		return rawIDs, 1, true
 	}
 	// Map original insertion IDs (1..K) to lexicographically sorted ranks (1..K).
-	perm := make([]uint32, len(distinct))
+	perm := slices.Grow(s.perm[:0], nDistinct)[:nDistinct]
 	for i := range perm {
 		perm[i] = uint32(i)
 	}
+	arena := s.distinctArena
+	offs := s.distinctOff
 	slices.SortFunc(perm, func(a, b uint32) int {
-		return cmp.Compare(distinct[a], distinct[b])
+		return bytes.Compare(arena[offs[a]:offs[a+1]], arena[offs[b]:offs[b+1]])
 	})
-	remap := make([]uint32, len(distinct)+1)
+	remap := slices.Grow(s.remap[:0], nDistinct+1)[:nDistinct+1]
+	remap[0] = 0
 	for rankIdx, origIdx := range perm {
 		remap[origIdx+1] = uint32(rankIdx + 1)
 	}
 	for r, id := range rawIDs {
 		rawIDs[r] = remap[id]
 	}
-	return rawIDs, len(distinct) + 1, true
+	s.perm = perm
+	s.remap = remap
+	return rawIDs, nDistinct + 1, true
 }
 
 func reorderWideColumn(dst, src *columnbatch.Column, order []int) error {
@@ -1032,11 +1079,15 @@ func prepareWideBlockData(
 	if err != nil {
 		return wideBlockPrepared{}, err
 	}
+	// Clone both boundary keys into one backing slice so callers may safely
+	// reuse their key arena for subsequent blocks without aliasing.
+	k0, k1 := keys[0], keys[len(keys)-1]
+	bounds := make([]byte, len(k0)+len(k1))
+	copy(bounds, k0)
+	copy(bounds[len(k0):], k1)
 	return wideBlockPrepared{
-		// Clone boundary keys so callers may safely reuse their key arena for
-		// subsequent blocks without aliasing earlier blocks' firstKey/lastKey.
-		firstKey: bytes.Clone(keys[0]),
-		lastKey:  bytes.Clone(keys[len(keys)-1]),
+		firstKey: bounds[:len(k0):len(k0)],
+		lastKey:  bounds[len(k0):],
 		rowCount: wb.Rows,
 		colCount: len(wb.Cols),
 		keyBlock: keyBlock,

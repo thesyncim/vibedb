@@ -433,7 +433,10 @@ func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild, remap []ui
 	if metaLen > math.MaxUint32 {
 		return nil, fmt.Errorf("vibedb: tin sidecar metadata exceeds 4GiB")
 	}
-	out = append(out, make([]byte, len(build.paths)*16+tinSidecarCRCSize)...)
+	tail := len(build.paths)*16 + tinSidecarCRCSize
+	baseLen := len(out)
+	out = slices.Grow(out, tail)[:baseLen+tail]
+	clear(out[baseLen:])
 	binary.LittleEndian.PutUint32(out[5:9], uint32(metaLen))
 	return out, nil
 }
@@ -608,9 +611,7 @@ func openTinSnapshotBuildWithOptions(
 		}
 		totalKeyBytes += kLen
 	}
-	keyArena := make([]byte, totalKeyBytes)
-	keyOff := 0
-	keys := make([][]byte, nKeys)
+	keys := makeTinKeySlab(nKeys, totalKeyBytes)
 	slots := make([]TinSlotHit, nKeys)
 	keyToOrdinal = bytemap.NewTable[uint64](liveRows)
 	liveCount := 0
@@ -620,6 +621,7 @@ func openTinSnapshotBuildWithOptions(
 			return closeOnErr(r.err)
 		}
 		if present == 0 {
+			keys.appendNil()
 			continue
 		}
 		kLen := int(r.u32())
@@ -629,10 +631,8 @@ func openTinSnapshotBuildWithOptions(
 		if r.err != nil {
 			return closeOnErr(r.err)
 		}
-		k := keyArena[keyOff : keyOff+kLen : keyOff+kLen]
-		copy(k, rawKey)
-		keyOff += kLen
-		keys[i] = k
+		keys.appendKey(rawKey)
+		k := keys.at(i)
 		slots[i] = TinSlotHit{Chunk: chunk, Bit: bit}
 		keyToOrdinal.Put(k, uint64(i))
 		liveCount++
@@ -673,10 +673,14 @@ func openTinSnapshotBuildWithOptions(
 		}
 		for j := 0; j < nBKeys; j++ {
 			ord := r.u64()
-			if r.err != nil || ord >= uint64(len(keys)) || keys[ord] == nil {
+			if r.err != nil || ord >= uint64(keys.len()) {
 				return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad bucket key ordinal %d", ord))
 			}
-			bKeys[j] = keys[ord]
+			k := keys.at(int(ord))
+			if k == nil {
+				return closeOnErr(fmt.Errorf("vibedb: tin sidecar bad bucket key ordinal %d", ord))
+			}
+			bKeys[j] = k
 		}
 		leafRefs[b] = ref
 		bucketKeys[b] = bKeys

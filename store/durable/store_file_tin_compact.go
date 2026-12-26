@@ -206,8 +206,8 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 		if len(build.layers) > 0 && nOrds != build.liveRows {
 			est += int64(nOrds)*8 + int64(build.liveRows)*32
 		} else {
-			if len(build.keyOverrides) > 0 || len(build.keyAppended) > 0 {
-				est += int64(nOrds) * 24
+			if len(build.keyOverrides) > 0 || build.keyAppended.len() > 0 {
+				est += int64(nOrds) * 8
 			}
 			if len(build.slots.overrides) > 0 || len(build.slots.appended) > 0 {
 				est += int64(nOrds) * 8
@@ -243,7 +243,7 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 	// documents and deleted keys vacated; the ordinal metadata is rebuilt
 	// under it below. A heap build streams its indexes as they are.
 	var (
-		ordKeys     [][]byte
+		ordKeys     tinKeySlab
 		ordSlots    []TinSlotHit
 		ordKeyToOrd *bytemap.Table[uint64]
 		remap       []uint64
@@ -259,7 +259,7 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 	}
 	if len(build.layers) > 0 && nOrds != build.liveRows {
 		remap = make([]uint64, nOrds)
-		ordKeys = make([][]byte, 0, build.liveRows)
+		ordKeys = makeTinKeySlab(build.liveRows, len(build.keys.arena)+len(build.keyAppended.arena))
 		ordSlots = make([]TinSlotHit, 0, build.liveRows)
 		ordKeyToOrd = bytemap.NewTable[uint64](build.liveRows)
 		for o := 0; o < nOrds; o++ {
@@ -267,13 +267,14 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 			if k == nil {
 				continue
 			}
-			rank := uint64(len(ordKeys))
+			rank := uint64(ordKeys.len())
 			remap[o] = rank
 			ordKeyToOrd.Put(k, rank)
-			ordKeys = append(ordKeys, k)
+			ordKeys.appendKey(k)
 			slot, _ := build.slots.slotAt(uint64(o))
 			ordSlots = append(ordSlots, slot)
 		}
+		ordKeys.seal()
 	} else {
 		ordKeys = build.flattenKeys()
 		ordSlots = build.slots.flatten()
@@ -281,8 +282,8 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 			ordKeyToOrd = build.baseKeyToOrdinal
 		} else {
 			ordKeyToOrd = bytemap.NewTable[uint64](build.liveRows)
-			for o, k := range ordKeys {
-				if k != nil {
+			for o := 0; o < ordKeys.len(); o++ {
+				if k := ordKeys.at(o); k != nil {
 					ordKeyToOrd.Put(k, uint64(o))
 				}
 			}

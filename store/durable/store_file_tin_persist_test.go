@@ -742,12 +742,13 @@ func TestTinSaveReaderBuildRawCopyAndSlabPackedKeys(t *testing.T) {
 		t.Fatalf("openTinSnapshotBuild: %v", err)
 	}
 	defer openedFile.Close()
-	if len(opened.keys) != 120 || opened.liveRows != 120 || len(opened.readerSections) != len(compacted.paths) {
+	if opened.keys.len() != 120 || opened.liveRows != 120 || len(opened.readerSections) != len(compacted.paths) {
 		t.Fatalf("opened build mismatch: keys=%d live=%d sections=%d",
-			len(opened.keys), opened.liveRows, len(opened.readerSections))
+			opened.keys.len(), opened.liveRows, len(opened.readerSections))
 	}
 	// Verify keys are slab-packed (cap == len, non-empty, exact values).
-	for i, k := range opened.keys {
+	for i := 0; i < opened.keys.len(); i++ {
+		k := opened.keys.at(i)
 		if len(k) == 0 || cap(k) != len(k) {
 			t.Fatalf("key[%d] len=%d cap=%d want exact slab sub-slice", i, len(k), cap(k))
 		}

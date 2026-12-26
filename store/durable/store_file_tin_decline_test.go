@@ -53,8 +53,8 @@ func TestTinDerivationCopiesOrdinalTables(t *testing.T) {
 	if len(derived.layers) == 0 || derived.sharesBase {
 		t.Fatal("setup: the derived build is not a layered derivation")
 	}
-	if &derived.keys[0] != &base.keys[0] || &derived.slots.slots[0] != &base.slots.slots[0] {
-		t.Fatal("expected COW derived build to share immutable base key and slot slices")
+	if &derived.keys.spans[0] != &base.keys.spans[0] || &derived.keys.arena[0] != &base.keys.arena[0] || &derived.slots.slots[0] != &base.slots.slots[0] {
+		t.Fatal("expected COW derived build to share immutable base key slab and slot slices")
 	}
 	// Verify base ordinal metadata was not mutated by the derived update.
 	if baseSlot, ok := base.slots.slotAt(42); !ok || base.keyAt(42) == nil {
