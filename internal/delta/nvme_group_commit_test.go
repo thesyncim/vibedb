@@ -478,3 +478,70 @@ func runConcurrentGroupCommitBench(b *testing.B, workers int) {
 	b.ReportMetric(st.SyncsPerTx(), "syncs/tx")
 	b.ReportMetric(st.BytesPerTx(), "bytes/tx")
 }
+
+func TestNVMeGroupCommitReopenResumesSequenceAndTruncatesTornTail(t *testing.T) {
+	const cols = 4
+	bio := &faultBlockIO{}
+	wal, err := OpenNVMeGroupCommitWAL(bio, NVMeGroupCommitConfig{Cols: cols, SectorSize: 512})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make(map[uint64][cols]uint64)
+	for i := 1; i <= 3; i++ {
+		var before, after [cols]uint64
+		col := i % cols
+		after[col] = uint64(i * 11)
+		if _, err := wal.CommitTx(0, uint64(i), before[:], after[:]); err != nil {
+			t.Fatal(err)
+		}
+		r := want[uint64(i)]
+		r[col] ^= after[col]
+		want[uint64(i)] = r
+	}
+	_ = wal.Close()
+
+	// Inject a torn 123-byte tail past the last synced sector boundary.
+	torn := make([]byte, 123)
+	for i := range torn {
+		torn[i] = byte(0xa5 ^ i)
+	}
+	if _, err := bio.WriteAt(torn, int64(len(bio.buf))); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen MUST truncate the torn tail and resume nextSeq strictly after 3.
+	wal2, err := OpenNVMeGroupCommitWAL(bio, NVMeGroupCommitConfig{Cols: cols, SectorSize: 512})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 4; i <= 5; i++ {
+		var before, after [cols]uint64
+		col := i % cols
+		after[col] = uint64(i * 17)
+		if _, err := wal2.CommitTx(0, uint64(i), before[:], after[:]); err != nil {
+			t.Fatal(err)
+		}
+		r := want[uint64(i)]
+		r[col] ^= after[col]
+		want[uint64(i)] = r
+	}
+
+	got := make(map[uint64][cols]uint64)
+	valid, batches, lastSeq, err := ReplayNVMeGroupCommitInto(bio.buf, 512, nil, func(key uint64, col int, xorDelta uint64) {
+		r := got[key]
+		r[col] ^= xorDelta
+		got[key] = r
+	})
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if valid != len(bio.buf) || batches != 5 || lastSeq != 5 {
+		t.Fatalf("replay got valid=%d/%d batches=%d lastSeq=%d, want full 5 batches lastSeq=5",
+			valid, len(bio.buf), batches, lastSeq)
+	}
+	for k, w := range want {
+		if g := got[k]; g != w {
+			t.Fatalf("key=%d got=%v want=%v", k, g, w)
+		}
+	}
+}

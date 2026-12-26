@@ -53,6 +53,8 @@ func mapRegion(file *fileHandle, offset uint64, length int) ([]byte, error) {
 		return nil, err
 	}
 	if addr != nil && ptr != addr {
+		_ = unix.Munmap(unsafe.Slice((*byte)(ptr), length))
+		releaseAddress(addr, length)
 		return nil, unix.EINVAL
 	}
 	return unsafe.Slice((*byte)(ptr), length), nil

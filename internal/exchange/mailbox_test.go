@@ -397,3 +397,142 @@ func TestPushRetryAfterCancelReturnsErr(t *testing.T) {
 		t.Fatalf("retry Push after Cancel = %v, want ErrClosed", err)
 	}
 }
+
+func TestMailboxMultiProducerBackpressureNoDeadlock(t *testing.T) {
+	// QueuedBatches=2, ProducerBatches=1: both producers block on their own
+	// per-producer credit. Acking P0's batch must wake P0 even if P1 wakes
+	// first and finds P1.queued still full.
+	for range 200 {
+		spec := testSpec()
+		spec.Producers = 2
+		spec.QueuedBatches = 2
+		spec.ProducerBatches = 1
+		spec.BufferedRows = 4
+		spec.BufferedBytes = 64
+		spec.TotalRows = 8
+		spec.TotalBytes = 128
+		box := newMailbox(spec)
+
+		if err := box.Push(context.Background(), Batch{
+			Producer: 0, Sequence: 0, Rows: 1, Data: []byte("p0-0"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := box.Push(context.Background(), Batch{
+			Producer: 1, Sequence: 0, Rows: 1, Data: []byte("p1-0"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		errs := make(chan error, 2)
+		for p := uint16(0); p < 2; p++ {
+			go func(prod uint16) {
+				errs <- box.Push(ctx, Batch{
+					Producer: prod, Sequence: 1, Rows: 1, Data: []byte("next"), Final: true,
+				})
+			}(p)
+		}
+
+		deadline := time.Now().Add(time.Second)
+		for {
+			box.mu.Lock()
+			both := box.pushWaiters == 2
+			box.mu.Unlock()
+			if both {
+				break
+			}
+			if time.Now().After(deadline) {
+				cancel()
+				t.Fatal("both producers did not block")
+			}
+			runtime.Gosched()
+		}
+
+		for range 4 {
+			b, err := box.Pull(ctx)
+			if err != nil {
+				cancel()
+				t.Fatalf("Pull failed (possible deadlock): %v", err)
+			}
+			if err := box.Ack(b.Producer, b.Sequence); err != nil {
+				cancel()
+				t.Fatalf("Ack failed: %v", err)
+			}
+		}
+		for range 2 {
+			if err := <-errs; err != nil {
+				cancel()
+				t.Fatalf("blocked Push failed (possible deadlock): %v", err)
+			}
+		}
+		if _, err := box.Pull(ctx); !errors.Is(err, io.EOF) {
+			cancel()
+			t.Fatalf("expected EOF, got %v", err)
+		}
+		cancel()
+	}
+}
+
+func TestMailboxPartialFreedSpaceWakesAllEligibleProducers(t *testing.T) {
+	// Freeing one 40-byte batch must wake BOTH 16-byte waiting producers,
+	// not just whichever goroutine happens to consume a single signal token.
+	for range 50 {
+		spec := Spec{
+			Key:             Key{Operation: testID(9), Stage: 1, Partition: 0, Attempt: 1},
+			Producers:       3,
+			QueuedBatches:   3,
+			ProducerBatches: 1,
+			BufferedRows:    4,
+			BufferedBytes:   40,
+			TotalRows:       16,
+			TotalBytes:      128,
+		}
+		box := newMailbox(spec)
+		if err := box.Push(context.Background(), Batch{
+			Producer: 0, Sequence: 0, Rows: 1, Data: make([]byte, 40), Final: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		errs := make(chan error, 2)
+		for p := uint16(1); p <= 2; p++ {
+			go func(prod uint16) {
+				errs <- box.Push(ctx, Batch{
+					Producer: prod, Sequence: 0, Rows: 1, Data: make([]byte, 16), Final: true,
+				})
+			}(p)
+		}
+		deadline := time.Now().Add(time.Second)
+		for {
+			box.mu.Lock()
+			both := box.pushWaiters == 2
+			box.mu.Unlock()
+			if both {
+				break
+			}
+			if time.Now().After(deadline) {
+				cancel()
+				t.Fatal("producers did not block")
+			}
+			runtime.Gosched()
+		}
+		b, err := box.Pull(ctx)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		if err := box.Ack(b.Producer, b.Sequence); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		// Both producers MUST finish WITHOUT pulling/acking either of them.
+		for range 2 {
+			if err := <-errs; err != nil {
+				cancel()
+				t.Fatalf("producer starved on partial freed space: %v", err)
+			}
+		}
+		cancel()
+	}
+}

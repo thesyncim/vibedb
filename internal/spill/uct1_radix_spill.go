@@ -87,15 +87,16 @@ func (s UCT1SpillStats) CompressionRatio() float64 {
 }
 
 type uctSpillPart struct {
-	keys     []int64
-	vals     []int64
-	payloads [][]byte
-	arena    []byte
-	hasPay   bool
-	bytes    int64
-	file     *os.File
-	path     string
-	blocks   uint64
+	keys      []int64
+	vals      []int64
+	payloads  [][]byte
+	arena     []byte
+	hasPay    bool
+	bytes     int64
+	fileBytes int64
+	file      *os.File
+	path      string
+	blocks    uint64
 }
 
 // UCT1RadixSpiller radix-partitions (key, val[, payload]) tuples into P disk
@@ -283,6 +284,7 @@ func (s *UCT1RadixSpiller) flushPart(idx int) error {
 		}
 	}
 
+	startOff := p.fileBytes
 	var frame []byte
 	var frameLen int
 	var err error
@@ -304,14 +306,30 @@ func (s *UCT1RadixSpiller) flushPart(idx int) error {
 		binary.LittleEndian.PutUint32(hdr[12:16], crc32c.Checksum(hdr[0:12]))
 		var trl [uctSpillTrailerLen]byte
 		binary.LittleEndian.PutUint32(trl[0:4], crc32c.Checksum(frame))
-		if _, err := p.file.Write(hdr[:]); err != nil {
-			return err
+		rollback := func() {
+			_ = p.file.Truncate(startOff)
+			_, _ = p.file.Seek(startOff, io.SeekStart)
 		}
-		if _, err := p.file.Write(frame); err != nil {
-			return err
+		if n, err := p.file.Write(hdr[:]); err != nil || n != len(hdr) {
+			rollback()
+			if err != nil {
+				return err
+			}
+			return io.ErrShortWrite
 		}
-		if _, err := p.file.Write(trl[:]); err != nil {
-			return err
+		if n, err := p.file.Write(frame); err != nil || n != len(frame) {
+			rollback()
+			if err != nil {
+				return err
+			}
+			return io.ErrShortWrite
+		}
+		if n, err := p.file.Write(trl[:]); err != nil || n != len(trl) {
+			rollback()
+			if err != nil {
+				return err
+			}
+			return io.ErrShortWrite
 		}
 	} else {
 		// Coalesce header + frame + trailer into one buffer and one Write syscall.
@@ -327,13 +345,20 @@ func (s *UCT1RadixSpiller) flushPart(idx int) error {
 		binary.LittleEndian.PutUint32(s.encBuf[12:16], crc32c.Checksum(s.encBuf[0:12]))
 		crc := crc32c.Checksum(s.encBuf[uctSpillHeaderLen:])
 		s.encBuf = binary.LittleEndian.AppendUint32(s.encBuf, crc)
-		if _, err := p.file.Write(s.encBuf); err != nil {
-			return err
+		if n, err := p.file.Write(s.encBuf); err != nil || n != len(s.encBuf) {
+			_ = p.file.Truncate(startOff)
+			_, _ = p.file.Seek(startOff, io.SeekStart)
+			if err != nil {
+				return err
+			}
+			return io.ErrShortWrite
 		}
 	}
 
+	written := int64(uctSpillHeaderLen + frameLen + uctSpillTrailerLen)
+	p.fileBytes += written
 	s.rawBytes += rawBytes
-	s.spilled += uint64(uctSpillHeaderLen + frameLen + uctSpillTrailerLen)
+	s.spilled += uint64(written)
 	s.blocks++
 	p.blocks++
 

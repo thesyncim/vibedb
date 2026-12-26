@@ -157,6 +157,99 @@ func TestUCT1RadixSpillWithPayloadsAndFailClosedCorruption(t *testing.T) {
 	}
 }
 
+type failingSpillCodec struct {
+	failNext bool
+	err      error
+}
+
+func (c *failingSpillCodec) EncodeBlock(dst []byte, keys, vals []int64, _ [][]byte) ([]byte, error) {
+	if c.failNext {
+		c.failNext = false
+		return dst, c.err
+	}
+	// Tiny deterministic encoding: count + raw pairs.
+	dst = append(dst, byte(len(keys)))
+	for i := range keys {
+		dst = append(dst, byte(keys[i]), byte(vals[i]))
+	}
+	return dst, nil
+}
+
+func (c *failingSpillCodec) DecodeBlock(frame []byte, dstKeys, dstVals []int64, dstPay [][]byte, arena []byte) ([]int64, []int64, [][]byte, []byte, error) {
+	if len(frame) < 1 {
+		return dstKeys, dstVals, dstPay, arena, ErrUCTSpillCorrupt
+	}
+	n := int(frame[0])
+	if len(frame) != 1+2*n {
+		return dstKeys, dstVals, dstPay, arena, ErrUCTSpillCorrupt
+	}
+	for i := range n {
+		dstKeys = append(dstKeys, int64(frame[1+2*i]))
+		dstVals = append(dstVals, int64(frame[2+2*i]))
+	}
+	return dstKeys, dstVals, dstPay, arena, nil
+}
+
+func TestUCT1RadixSpillCustomCodecFileBytesAndRollback(t *testing.T) {
+	sentinel := errors.New("codec encode boom")
+	codec := &failingSpillCodec{err: sentinel}
+	sp, err := NewUCT1RadixSpiller(UCT1SpillConfig{
+		Partitions:     1,
+		MemBudgetBytes: 64 << 10,
+		Codec:          codec,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sp.Close() }()
+
+	if err := sp.Append(1, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := sp.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := sp.parts[0].file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() != sp.parts[0].fileBytes {
+		t.Fatalf("fileBytes=%d != stat.Size=%d", sp.parts[0].fileBytes, fi.Size())
+	}
+
+	// Failed encode must leave existing spilled block intact and readable.
+	codec.failNext = true
+	if err := sp.Append(2, 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := sp.Flush(); !errors.Is(err, sentinel) {
+		t.Fatalf("expected sentinel codec error, got %v", err)
+	}
+	fi2, err := sp.parts[0].file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi2.Size() != fi.Size() || sp.parts[0].fileBytes != fi.Size() {
+		t.Fatalf("failed flush altered partition size: before=%d after=%d tracked=%d", fi.Size(), fi2.Size(), sp.parts[0].fileBytes)
+	}
+
+	// Subsequent flush succeeds and both rows round-trip cleanly.
+	if err := sp.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	var gotKeys, gotVals []int64
+	if err := sp.ReadPartition(0, func(keys, vals []int64, _ [][]byte) error {
+		gotKeys = append(gotKeys, keys...)
+		gotVals = append(gotVals, vals...)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotKeys) != 2 || gotKeys[0] != 1 || gotVals[0] != 10 || gotKeys[1] != 2 || gotVals[1] != 20 {
+		t.Fatalf("unexpected rows: keys=%v vals=%v", gotKeys, gotVals)
+	}
+}
+
 func BenchmarkUCT1RadixSpill262k(b *testing.B) {
 	const rows = 262144
 	keys := make([]int64, rows)

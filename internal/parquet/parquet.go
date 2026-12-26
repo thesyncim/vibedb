@@ -2098,6 +2098,9 @@ func writeColumnChunk(
 				sc.idxBuf = append(sc.idxBuf, 1)
 			}
 		}
+		if !cs.Optional && nullCount > 0 {
+			return ColumnChunkMeta{}, out, ErrInvalidInput
+		}
 	}
 	nonNull := n - int(nullCount)
 	st := computeStats(cs.Type, in, start, end, nullCount)

@@ -540,10 +540,9 @@ func (e *UltraEngine) Flush(disk *sim.Disk) (FlushStats, error) {
 	var st FlushStats
 	st.CommitTS = e.commitTS
 
-	welBefore := len(e.welBuf)
 	var dirty int
 	e.welBuf, dirty = e.wel.FlushInto(e.welBuf[:0])
-	st.WELBytes = len(e.welBuf) - welBefore
+	st.WELBytes = len(e.welBuf)
 	st.DirtyRows = dirty
 
 	if dirty > 0 && disk != nil {

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"math"
 	"math/bits"
 	"slices"
 )
@@ -540,6 +541,9 @@ func OpenMVCCBitset(src []byte) (*MVCCBitset, error) {
 	numRows := binary.LittleEndian.Uint64(src[8:16])
 	numLeaves := binary.LittleEndian.Uint32(src[16:20])
 	dirtyCount := binary.LittleEndian.Uint32(src[20:24])
+	if numRows > math.MaxUint64-(MVBLeafRows-1) || numRows > uint64(math.MaxInt) {
+		return nil, ErrCorruptMVB1
+	}
 	wantLeaves := uint64(0)
 	if numRows > 0 {
 		wantLeaves = (numRows + MVBLeafRows - 1) >> mvbLeafShift
@@ -584,9 +588,17 @@ func OpenMVCCBitset(src []byte) (*MVCCBitset, error) {
 		dl.hasDeleted = flagByte == 1
 		dl.maxCommitTS = maxTS
 		dl.blockMask = blockMask
+		anyDeleted := false
 		for blk := range mvbBlocks {
-			dl.deletedBits[blk] = binary.LittleEndian.Uint64(src[pos : pos+8])
+			w := binary.LittleEndian.Uint64(src[pos : pos+8])
+			dl.deletedBits[blk] = w
+			if w != 0 {
+				anyDeleted = true
+			}
 			pos += 8
+		}
+		if anyDeleted && !dl.hasDeleted {
+			return nil, ErrCorruptMVB1
 		}
 		blockCount := binary.LittleEndian.Uint32(src[pos : pos+4])
 		pos += 4

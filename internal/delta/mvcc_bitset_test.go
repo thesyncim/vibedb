@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"math"
 	"math/rand"
 	"reflect"
 	"testing"
@@ -202,6 +203,36 @@ func TestMVCCBitsetCodecRoundTripAndFailClosed(t *testing.T) {
 				t.Fatalf("%s: got %v, want ErrCorruptMVB1", tc.name, err)
 			}
 		})
+	}
+}
+
+func TestOpenMVCCBitsetRejectsNumRowsOverflowAndDeletedMismatch(t *testing.T) {
+	// 1. numRows near math.MaxUint64 wraps (numRows+4095)>>12 to 0.
+	empty := NewMVCCBitset(0).MarshalInto(nil)
+	binary.LittleEndian.PutUint64(empty[8:16], math.MaxUint64)
+	crc := crc32.Checksum(empty[:len(empty)-4], castagnoliTable)
+	binary.LittleEndian.PutUint32(empty[len(empty)-4:], crc)
+	if _, err := OpenMVCCBitset(empty); !errors.Is(err, ErrCorruptMVB1) {
+		t.Fatalf("numRows overflow got %v, want ErrCorruptMVB1", err)
+	}
+
+	// 2. Tampered hasDeleted=0 while deletedBits has live tombstone bits.
+	m := NewMVCCBitset(128)
+	base := make([]uint64, 128)
+	if err := m.Delete(7, 1, base); err != nil {
+		t.Fatal(err)
+	}
+	frame := m.MarshalInto(nil)
+	// Offset: 24B header + 8B allVisibleBits (1 word) + 4B leafID = 36 (flagByte).
+	flagOff := mvbHeaderSize + len(m.allVisibleBits)*8 + 4
+	if frame[flagOff] != 1 {
+		t.Fatalf("expected hasDeleted flag=1 at offset %d, got %d", flagOff, frame[flagOff])
+	}
+	frame[flagOff] = 0
+	crc = crc32.Checksum(frame[:len(frame)-4], castagnoliTable)
+	binary.LittleEndian.PutUint32(frame[len(frame)-4:], crc)
+	if _, err := OpenMVCCBitset(frame); !errors.Is(err, ErrCorruptMVB1) {
+		t.Fatalf("hasDeleted mismatch got %v, want ErrCorruptMVB1", err)
 	}
 }
 
