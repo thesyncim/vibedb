@@ -10,7 +10,6 @@ import (
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // stagedAt is a write set as it was when the log had upTo versions.
@@ -29,8 +28,8 @@ func (s *stagedAt) Lookup(key []byte) ([]byte, bool, bool) {
 
 func (s *stagedAt) RangePresent(visit func(key, doc []byte) error) error {
 	// Apply may add keys while visit runs; those are later than upTo.
-	for i := 0; i < len(s.ws.order); i++ {
-		key := byteview.Bytes(s.ws.order[i])
+	for i := 0; i < s.ws.order.Len(); i++ {
+		key := s.ws.order.Get(i)
 		if v, ok := s.ws.at(key, s.upTo); ok && !v.deleted {
 			if err := visit(key, s.ws.doc(v)); err != nil {
 				return err
