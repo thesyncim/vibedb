@@ -257,7 +257,8 @@ func TestOversizedRestoreTrailer(t *testing.T) {
 	}
 	// Reapply an unchanged region so a valid trailer yields a usable database.
 	var frame []byte
-	for name, id := range m.Files {
+	for _, entry := range m.Files {
+		name, id := entry.Name, entry.Hash
 		if !validJournal(name) {
 			continue
 		}

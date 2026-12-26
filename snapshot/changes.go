@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
-	"fmt"
 	"io"
 	"path/filepath"
 	"slices"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -22,7 +22,7 @@ import (
 type JournalChanges struct {
 	root     string
 	log      walLog
-	headers  map[string]journalSource
+	headers  bytemap.Table[journalSource]
 	marker   storeio.TxnMarkerHeader
 	rows     []storeio.RecoveryBatchEntry
 	decoder  storeio.ImageDecoder
@@ -44,17 +44,18 @@ func (c *JournalChanges) open(root string, from Position) error {
 		return e
 	}
 	c.root = root
-	c.headers = make(map[string]journalSource)
+	c.headers.Reset()
 	c.log.pos, e = ParsePosition(from.Base)
 	if e != nil {
 		return e
 	}
 	var headers [1024]byte
-	for name, sum := range m.Files {
+	for _, entry := range m.Files {
+		name, sum := entry.Name, entry.Hash
 		if !validJournal(name) && name != "txn.vtm" {
 			continue
 		}
-		f, e := openSnapshotObject(filepath.Join(root, fmt.Sprintf("%x.blob", sum)))
+		f, e := openSnapshotObject(filepath.Join(root, blobName(sum)))
 		if e != nil {
 			return e
 		}
@@ -70,7 +71,7 @@ func (c *JournalChanges) open(root string, from Position) error {
 			continue
 		}
 		var best storeio.RecoveryJournalHeader
-		for _, slot := range [][]byte{headers[:512], headers[512:]} {
+		for _, slot := range [2][]byte{headers[:512], headers[512:]} {
 			if h, e := storeio.DecodeRecoveryJournalHeader(slot); e == nil && h.RecycleCount > best.RecycleCount {
 				best = h
 			}
@@ -78,7 +79,7 @@ func (c *JournalChanges) open(root string, from Position) error {
 		if best.RecycleCount == 0 {
 			return errWAL
 		}
-		c.headers[name] = journalSource{name, best}
+		c.headers.PutString(name, journalSource{name, best})
 	}
 	c.log.f, e = openSnapshotObject(filepath.Join(root, from.Base+".wal"))
 	return e
@@ -90,6 +91,7 @@ func (c *JournalChanges) Close() error {
 	if c.log.f != nil {
 		e = c.log.f.Close()
 	}
+	_ = c.headers.Close()
 	*c = JournalChanges{}
 	return e
 }
@@ -102,7 +104,7 @@ func updateJournalMarker(marker *storeio.TxnMarkerHeader, b []byte) error {
 	if len(b) < 1024 {
 		return errWAL
 	}
-	for _, slot := range [][]byte{b[:512], b[512:1024]} {
+	for _, slot := range [2][]byte{b[:512], b[512:1024]} {
 		if h, e := storeio.DecodeTxnMarkerHeader(slot); e == nil && h.RecycleCount > marker.RecycleCount {
 			*marker = h
 		}
@@ -292,7 +294,7 @@ func (c *JournalChanges) visit(from, to Position, visit JournalVisitor) error {
 	return nil
 }
 func (c *JournalChanges) deliver(name, data []byte, decisions *storeio.ImageDecisions, visit JournalVisitor) error {
-	h, ok := c.headers[string(name)]
+	h, ok := c.headers.Get(name)
 	if !ok {
 		return errWAL
 	}

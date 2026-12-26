@@ -1060,7 +1060,7 @@ func TestPublisherResumeMetadataScratch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blob := filepath.Join(dir, blobName(m.Files["data.vdb"]))
+	blob := filepath.Join(dir, blobName(m.Files.Hash("data.vdb")))
 	if err = os.Rename(blob, blob+".moved"); err != nil {
 		t.Fatal(err)
 	}

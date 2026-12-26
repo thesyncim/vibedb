@@ -7,13 +7,16 @@
 package snapshot
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,11 +24,143 @@ import (
 	"github.com/thesyncim/vibedb/internal/imageblock"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
 )
+
+type manifestFile struct {
+	Name string
+	Hash [32]byte
+}
+
+// manifestFiles stores snapshot manifest entries sorted by Name so JSON
+// serialization matches encoding/json's sorted map output byte-for-byte
+// without heap-allocated string maps.
+type manifestFiles []manifestFile
+
+func newManifestFiles() manifestFiles {
+	return make(manifestFiles, 0)
+}
+
+func (f manifestFiles) search(name string) (int, bool) {
+	return slices.BinarySearchFunc(f, name, func(e manifestFile, target string) int {
+		return strings.Compare(e.Name, target)
+	})
+}
+
+func (f manifestFiles) Get(name string) ([32]byte, bool) {
+	if i, ok := f.search(name); ok {
+		return f[i].Hash, true
+	}
+	return [32]byte{}, false
+}
+
+func (f manifestFiles) Hash(name string) [32]byte {
+	sum, _ := f.Get(name)
+	return sum
+}
+
+func (f *manifestFiles) Set(name string, sum [32]byte) {
+	if *f == nil {
+		*f = make(manifestFiles, 0, 4)
+	}
+	i, ok := f.search(name)
+	if ok {
+		(*f)[i].Hash = sum
+		return
+	}
+	*f = slices.Insert(*f, i, manifestFile{Name: name, Hash: sum})
+}
+
+func (f manifestFiles) MarshalJSON() ([]byte, error) {
+	if f == nil {
+		return []byte("null"), nil
+	}
+	buf := make([]byte, 0, 2+len(f)*140)
+	buf = append(buf, '{')
+	for i, entry := range f {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = vibejson.AppendStringHTML(buf, entry.Name)
+		buf = append(buf, ':', '[')
+		for j, b := range entry.Hash {
+			if j > 0 {
+				buf = append(buf, ',')
+			}
+			buf = strconv.AppendUint(buf, uint64(b), 10)
+		}
+		buf = append(buf, ']')
+	}
+	buf = append(buf, '}')
+	return buf, nil
+}
+
+func (f *manifestFiles) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*f = nil
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return errors.New("invalid manifest files object")
+	}
+	out := make(manifestFiles, 0, 4)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		name, ok := keyTok.(string)
+		if !ok {
+			return errors.New("invalid manifest file name")
+		}
+		var sum [32]byte
+		if err := dec.Decode(&sum); err != nil {
+			return err
+		}
+		out = append(out, manifestFile{Name: name, Hash: sum})
+	}
+	tok, err = dec.Token()
+	if err != nil {
+		return err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '}' {
+		return errors.New("invalid manifest files object terminator")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected trailing manifest files token")
+	}
+	slices.SortStableFunc(out, func(a, b manifestFile) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	n := 0
+	for i := range out {
+		if i+1 < len(out) && out[i].Name == out[i+1].Name {
+			continue
+		}
+		out[n] = out[i]
+		n++
+	}
+	*f = out[:n]
+	return nil
+}
+
+func hexSum(data []byte) string {
+	sum := sha256.Sum256(data)
+	var buf [64]byte
+	hex.Encode(buf[:], sum[:])
+	return string(buf[:])
+}
 
 type snapshotManifest struct {
 	Version int
-	Files   map[string][32]byte
+	Files   manifestFiles
 }
 
 // Pin a continuous repository to one source across supervisor changes.
@@ -75,13 +210,13 @@ func captureSnapshot(src, root string) (string, error) {
 		block := imageblock.Borrow()
 		defer block.Release()
 		buf := block[:]
-		m := snapshotManifest{Version: 1, Files: make(map[string][32]byte)}
+		m := snapshotManifest{Version: 1, Files: newManifestFiles()}
 		add := func(name, path string) error {
 			hash, e := dbimage.Digest(path, buf)
 			if e != nil {
 				return e
 			}
-			m.Files[name] = hash
+			m.Files.Set(name, hash)
 			return (dbimage.File{Path: path, Digest: hash}).Install(filepath.Join(root, blobName(hash)), buf)
 		}
 		if e := add("data.vdb", src); e != nil {
@@ -108,7 +243,7 @@ func captureSnapshot(src, root string) (string, error) {
 			if t.Path == "" {
 				continue
 			}
-			m.Files[filepath.Base(t.Path)] = t.Digest
+			m.Files.Set(filepath.Base(t.Path), t.Digest)
 			if e := t.Install(filepath.Join(root, blobName(t.Digest)), buf); e != nil {
 				return e
 			}
@@ -120,7 +255,7 @@ func captureSnapshot(src, root string) (string, error) {
 		if len(data) > 4<<20 {
 			return errors.New("snapshot manifest too large")
 		}
-		id = fmt.Sprintf("%x", sha256.Sum256(data))
+		id = hexSum(data)
 		return publishSnapshot(root, id, data)
 	})
 	return id, err
@@ -160,10 +295,11 @@ func parseSnapshot(id string, data []byte) (snapshotManifest, error) {
 	if string(name[:]) != id {
 		return m, errors.New("snapshot manifest checksum mismatch")
 	}
-	if json.Unmarshal(data, &m) != nil || (m.Version != 1 && m.Version != 2) || m.Files["data.vdb"] == ([32]byte{}) {
+	if json.Unmarshal(data, &m) != nil || (m.Version != 1 && m.Version != 2) || m.Files.Hash("data.vdb") == ([32]byte{}) {
 		return m, errors.New("invalid snapshot manifest")
 	}
-	for name := range m.Files {
+	for _, entry := range m.Files {
+		name := entry.Name
 		if name != "data.vdb" && name != "data.vdb.jobs" && !imageMember(name, m.Version) {
 			return m, errors.New("invalid snapshot table")
 		}
@@ -227,7 +363,8 @@ func restore(root, id, dst string, private bool) error {
 	block := imageblock.Borrow()
 	defer block.Release()
 	buf := block[:]
-	for name, hash := range m.Files {
+	for _, entry := range m.Files {
+		name, hash := entry.Name, entry.Hash
 		table := name != "data.vdb" && name != "data.vdb.jobs"
 		path := filepath.Join(stage, name)
 		if table {

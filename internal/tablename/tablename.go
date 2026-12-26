@@ -3,10 +3,11 @@
 package tablename
 
 import (
-	"encoding/hex"
 	"strings"
 	"unicode/utf8"
 )
+
+const hexDigits = "0123456789abcdef"
 
 const (
 	FilePrefix    = "c-"
@@ -37,12 +38,72 @@ func Encode(name string) (string, bool) {
 	if !Valid(name) {
 		return "", false
 	}
-	encoded := make([]byte, len(FilePrefix)+hex.EncodedLen(len(name))+len(PrimarySuffix))
-	copy(encoded, FilePrefix)
-	at := len(FilePrefix)
-	hex.Encode(encoded[at:at+hex.EncodedLen(len(name))], []byte(name))
-	copy(encoded[len(encoded)-len(PrimarySuffix):], PrimarySuffix)
-	return string(encoded), true
+	var buf [MaxComponentBytes]byte
+	n := copy(buf[:], FilePrefix)
+	for i := range len(name) {
+		c := name[i]
+		buf[n] = hexDigits[c>>4]
+		buf[n+1] = hexDigits[c&0x0f]
+		n += 2
+	}
+	n += copy(buf[n:], PrimarySuffix)
+	return string(buf[:n]), true
+}
+
+func fromHexLower(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func fromHexAny(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func lowerASCII(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+func hasPrefixFold(s, prefix string) bool {
+	if len(s) < len(prefix) {
+		return false
+	}
+	for i := range len(prefix) {
+		if lowerASCII(s[i]) != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasSuffixFold(s, suffix string) bool {
+	if len(s) < len(suffix) {
+		return false
+	}
+	off := len(s) - len(suffix)
+	for i := range len(suffix) {
+		if lowerASCII(s[off+i]) != suffix[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Decode reverses an Encode filename. It accepts only the canonical lowercase
@@ -55,18 +116,28 @@ func Decode(filename string) (string, bool) {
 		return "", false
 	}
 	encoded := filename[len(FilePrefix) : len(filename)-len(PrimarySuffix)]
-	if encoded == "" || len(encoded)&1 != 0 || strings.ToLower(encoded) != encoded {
+	if encoded == "" || len(encoded)&1 != 0 || len(encoded) > MaxNameBytes*2 {
 		return "", false
 	}
-	raw := make([]byte, hex.DecodedLen(len(encoded)))
-	if _, err := hex.Decode(raw, []byte(encoded)); err != nil {
+	var raw [MaxNameBytes]byte
+	n := len(encoded) / 2
+	for i := range n {
+		hi, ok1 := fromHexLower(encoded[i*2])
+		lo, ok2 := fromHexLower(encoded[i*2+1])
+		if !ok1 || !ok2 {
+			return "", false
+		}
+		raw[i] = hi<<4 | lo
+	}
+	if !utf8.Valid(raw[:n]) {
 		return "", false
 	}
-	name := string(raw)
-	if !Valid(name) {
-		return "", false
+	for _, b := range raw[:n] {
+		if b == 0 {
+			return "", false
+		}
 	}
-	return name, true
+	return string(raw[:n]), true
 }
 
 // DecodeJournal reverses the canonical journal filename paired with an
@@ -76,26 +147,64 @@ func DecodeJournal(filename string) (string, bool) {
 	if !strings.HasSuffix(filename, JournalSuffix) {
 		return "", false
 	}
-	return Decode(strings.TrimSuffix(filename, JournalSuffix))
+	return Decode(filename[:len(filename)-len(JournalSuffix)])
+}
+
+func isCanonicalAlias(filename string) bool {
+	if !hasPrefixFold(filename, FilePrefix) || !hasSuffixFold(filename, PrimarySuffix) {
+		return false
+	}
+	if strings.HasPrefix(filename, FilePrefix) && strings.HasSuffix(filename, PrimarySuffix) {
+		encoded := filename[len(FilePrefix) : len(filename)-len(PrimarySuffix)]
+		hasUpper := false
+		for i := range len(encoded) {
+			if encoded[i] >= 'A' && encoded[i] <= 'F' {
+				hasUpper = true
+				break
+			}
+		}
+		if !hasUpper {
+			return false
+		}
+	}
+	encoded := filename[len(FilePrefix) : len(filename)-len(PrimarySuffix)]
+	if encoded == "" || len(encoded)&1 != 0 || len(encoded) > MaxNameBytes*2 {
+		return false
+	}
+	var raw [MaxNameBytes]byte
+	n := len(encoded) / 2
+	for i := range n {
+		hi, ok1 := fromHexAny(encoded[i*2])
+		lo, ok2 := fromHexAny(encoded[i*2+1])
+		if !ok1 || !ok2 {
+			return false
+		}
+		b := hi<<4 | lo
+		if b == 0 {
+			return false
+		}
+		raw[i] = b
+	}
+	return utf8.Valid(raw[:n])
 }
 
 // PrimaryCaseAlias reports a non-canonical case spelling which folds to one
 // valid encoded primary filename.
 func PrimaryCaseAlias(filename string) bool {
-	lower := strings.ToLower(filename)
-	if lower == filename {
-		return false
-	}
-	_, ok := Decode(lower)
-	return ok
+	return isCanonicalAlias(filename)
 }
 
 // JournalCaseAlias is the journal counterpart to [PrimaryCaseAlias].
 func JournalCaseAlias(filename string) bool {
-	lower := strings.ToLower(filename)
-	if lower == filename {
+	if !hasSuffixFold(filename, JournalSuffix) {
 		return false
 	}
-	_, ok := DecodeJournal(lower)
-	return ok
+	base := filename[:len(filename)-len(JournalSuffix)]
+	if strings.HasSuffix(filename, JournalSuffix) {
+		return isCanonicalAlias(base)
+	}
+	if _, ok := Decode(base); ok {
+		return true
+	}
+	return isCanonicalAlias(base)
 }

@@ -23,8 +23,8 @@ const manifestLimit = 4 << 20
 
 func bundleHashes(m snapshotManifest) [][32]byte {
 	hashes := make([][32]byte, 0, len(m.Files))
-	for _, h := range m.Files {
-		hashes = append(hashes, h)
+	for _, entry := range m.Files {
+		hashes = append(hashes, entry.Hash)
 	}
 	slices.SortFunc(hashes, func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) })
 	return slices.Compact(hashes)

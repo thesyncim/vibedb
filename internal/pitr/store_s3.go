@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -964,8 +965,41 @@ func signV4(req *http.Request, payloadHash, accessKey, secretKey, region string,
 	signV4WithKey(req, payloadHash, accessKey, signingKey, region, now, dateStamp)
 }
 
+type s3Header struct {
+	key  string
+	vals []string
+}
+
+func appendCollapsedHeaderVal(dst []byte, s string) []byte {
+	s = strings.TrimSpace(s)
+	inSpace := false
+	for i := range len(s) {
+		c := s[i]
+		if c == ' ' || c == '\t' {
+			if !inSpace {
+				dst = append(dst, ' ')
+				inSpace = true
+			}
+			continue
+		}
+		inSpace = false
+		dst = append(dst, c)
+	}
+	return dst
+}
+
+func lowerHeaderKey(k string) string {
+	for i := range len(k) {
+		if k[i] >= 'A' && k[i] <= 'Z' {
+			return strings.ToLower(k)
+		}
+	}
+	return k
+}
+
 func signV4WithKey(req *http.Request, payloadHash, accessKey string, signingKey []byte, region string, now time.Time, dateStamp string) {
-	amzDate := now.Format("20060102T150405Z")
+	var dateBuf [16]byte
+	amzDate := string(now.AppendFormat(dateBuf[:0], "20060102T150405Z"))
 
 	req.Header.Set("X-Amz-Date", amzDate)
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
@@ -981,60 +1015,105 @@ func signV4WithKey(req *http.Request, payloadHash, accessKey string, signingKey 
 	}
 	canonicalQuery := canonicalQueryString(req.URL.Query())
 
-	headerMap := make(map[string][]string, len(req.Header)+1)
-	headerMap["host"] = []string{host}
+	var hdrBuf [8]s3Header
+	var hostVal [1]string
+	hostVal[0] = host
+	headers := hdrBuf[:0]
+	headers = append(headers, s3Header{key: "host", vals: hostVal[:]})
 	for k, vals := range req.Header {
-		lk := strings.ToLower(k)
+		lk := lowerHeaderKey(k)
 		if lk == "authorization" || lk == "host" {
 			continue
 		}
-		headerMap[lk] = append(headerMap[lk], vals...)
+		headers = append(headers, s3Header{key: lk, vals: vals})
 	}
+	slices.SortFunc(headers, func(a, b s3Header) int {
+		return strings.Compare(a.key, b.key)
+	})
 
-	headerNames := make([]string, 0, len(headerMap))
-	for k := range headerMap {
-		headerNames = append(headerNames, k)
-	}
-	sort.Strings(headerNames)
+	var reqBuf [512]byte
+	creq := reqBuf[:0]
+	creq = append(creq, req.Method...)
+	creq = append(creq, '\n')
+	creq = append(creq, canonicalURI...)
+	creq = append(creq, '\n')
+	creq = append(creq, canonicalQuery...)
+	creq = append(creq, '\n')
 
-	var canonicalHeaders strings.Builder
-	for _, name := range headerNames {
-		canonicalHeaders.WriteString(name)
-		canonicalHeaders.WriteByte(':')
-		vals := headerMap[name]
-		for i, v := range vals {
-			if i > 0 {
-				canonicalHeaders.WriteByte(',')
+	for i := 0; i < len(headers); {
+		key := headers[i].key
+		creq = append(creq, key...)
+		creq = append(creq, ':')
+		first := true
+		for i < len(headers) && headers[i].key == key {
+			for _, v := range headers[i].vals {
+				if !first {
+					creq = append(creq, ',')
+				}
+				first = false
+				creq = appendCollapsedHeaderVal(creq, v)
 			}
-			canonicalHeaders.WriteString(collapseSpaces(strings.TrimSpace(v)))
+			i++
 		}
-		canonicalHeaders.WriteByte('\n')
+		creq = append(creq, '\n')
 	}
-	signedHeaders := strings.Join(headerNames, ";")
+	creq = append(creq, '\n')
 
-	canonicalRequest := strings.Join([]string{
-		req.Method,
-		canonicalURI,
-		canonicalQuery,
-		canonicalHeaders.String(),
-		signedHeaders,
-		payloadHash,
-	}, "\n")
+	signedStart := len(creq)
+	firstKey := true
+	for i := 0; i < len(headers); {
+		key := headers[i].key
+		if !firstKey {
+			creq = append(creq, ';')
+		}
+		firstKey = false
+		creq = append(creq, key...)
+		for i < len(headers) && headers[i].key == key {
+			i++
+		}
+	}
+	signedEnd := len(creq)
+	creq = append(creq, '\n')
+	creq = append(creq, payloadHash...)
 
-	canonicalReqSum := sha256.Sum256([]byte(canonicalRequest))
-	credentialScope := dateStamp + "/" + region + "/" + s3ServiceName + "/" + sigV4Terminator
-	stringToSign := strings.Join([]string{
-		sigV4Algorithm,
-		amzDate,
-		credentialScope,
-		hex.EncodeToString(canonicalReqSum[:]),
-	}, "\n")
+	canonicalReqSum := sha256.Sum256(creq)
+	signedHeaders := creq[signedStart:signedEnd]
 
-	signature := hex.EncodeToString(hmacSHA256(signingKey, []byte(stringToSign)))
+	var stsBuf [256]byte
+	sts := stsBuf[:0]
+	sts = append(sts, sigV4Algorithm...)
+	sts = append(sts, '\n')
+	sts = append(sts, amzDate...)
+	sts = append(sts, '\n')
+	scopeStart := len(sts)
+	sts = append(sts, dateStamp...)
+	sts = append(sts, '/')
+	sts = append(sts, region...)
+	sts = append(sts, '/')
+	sts = append(sts, s3ServiceName...)
+	sts = append(sts, '/')
+	sts = append(sts, sigV4Terminator...)
+	scopeEnd := len(sts)
+	sts = append(sts, '\n')
+	sts = hex.AppendEncode(sts, canonicalReqSum[:])
 
-	authHeader := fmt.Sprintf("%s Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-		sigV4Algorithm, accessKey, credentialScope, signedHeaders, signature)
-	req.Header.Set("Authorization", authHeader)
+	mac := hmac.New(sha256.New, signingKey)
+	_, _ = mac.Write(sts)
+	var sigBuf [32]byte
+	sig := mac.Sum(sigBuf[:0])
+
+	var authBuf [256]byte
+	auth := authBuf[:0]
+	auth = append(auth, sigV4Algorithm...)
+	auth = append(auth, " Credential="...)
+	auth = append(auth, accessKey...)
+	auth = append(auth, '/')
+	auth = append(auth, sts[scopeStart:scopeEnd]...)
+	auth = append(auth, ", SignedHeaders="...)
+	auth = append(auth, signedHeaders...)
+	auth = append(auth, ", Signature="...)
+	auth = hex.AppendEncode(auth, sig)
+	req.Header.Set("Authorization", string(auth))
 }
 
 func deriveSigV4SigningKey(secretKey, dateStamp, region, service string) []byte {
@@ -1104,24 +1183,6 @@ func awsURIEncode(s string, encodeSlash bool) string {
 		b.WriteByte('%')
 		b.WriteByte(hexDigits[c>>4])
 		b.WriteByte(hexDigits[c&0x0F])
-	}
-	return b.String()
-}
-
-func collapseSpaces(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	inSpace := false
-	for i := 0; i < len(s); i++ {
-		if s[i] == ' ' || s[i] == '\t' {
-			if !inSpace {
-				b.WriteByte(' ')
-				inSpace = true
-			}
-			continue
-		}
-		inSpace = false
-		b.WriteByte(s[i])
 	}
 	return b.String()
 }
