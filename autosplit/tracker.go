@@ -277,7 +277,7 @@ func (t *Tracker) Qualify(rec Recommendation, policy TrackerPolicy) bool {
 		t.fast, t.slow = pressure, pressure
 	} else {
 		t.fast = average(t.fast, pressure)
-		t.slow = saturatingAdd(saturatingMul(t.slow, 7), pressure) / 8
+		t.slow = saturatingPlainAdd(saturatingPlainMul(t.slow, 7), pressure) / 8
 	}
 
 	if qualifies {
@@ -433,17 +433,3 @@ func distance(a, b uint8) uint8 {
 }
 
 func average(a, b uint64) uint64 { return (a & b) + ((a ^ b) >> 1) }
-
-func saturatingMul(value, multiplier uint64) uint64 {
-	if multiplier != 0 && value > ^uint64(0)/multiplier {
-		return ^uint64(0)
-	}
-	return value * multiplier
-}
-
-func saturatingAdd(a, b uint64) uint64 {
-	if ^uint64(0)-a < b {
-		return ^uint64(0)
-	}
-	return a + b
-}

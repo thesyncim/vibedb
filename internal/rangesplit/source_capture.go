@@ -503,21 +503,7 @@ func (c *SourceCapture) NextTailEntry(
 		record.BeforeRouteGeneration != cursor.routeGeneration {
 		return TailEntry{}, false, errors.Join(ErrSourceCapture, err)
 	}
-	entry := TailEntry{
-		Applied: record.Applied, Term: record.Term,
-		BeforeOwnershipEpoch:  record.BeforeOwnershipEpoch,
-		AfterOwnershipEpoch:   record.AfterOwnershipEpoch,
-		BeforeRoutingVersion:  record.BeforeRoutingVersion,
-		AfterRoutingVersion:   record.AfterRoutingVersion,
-		BeforeRouteGeneration: record.BeforeRouteGeneration,
-		AfterRouteGeneration:  record.AfterRouteGeneration,
-		PreviousEntryDigest:   record.PreviousEntryDigest,
-		EntryDigest:           record.EntryDigest,
-		BeforeDataChainDigest: record.BeforeDataChainDigest,
-		AfterDataChainDigest:  record.AfterDataChainDigest,
-		Transitions:           record.Transitions,
-	}
-	return entry, true, nil
+	return tailEntryFromCaptureRecord(record), true, nil
 }
 
 type sourceCaptureEntry struct {
@@ -543,11 +529,7 @@ func (c *SourceCapture) appendHeader(
 	state replicatedstate.State,
 	workspace *SourceCaptureWorkspace,
 ) ([]byte, ChildArtifactSourceCut, error) {
-	cut := ChildArtifactSourceCut{
-		DataChainDigest: state.DataChainDigest, BaseDigest: state.SnapshotBaseDigest,
-		EntryDigest: state.LastEntryDigest, Applied: state.Applied,
-		Term: state.LastTerm, RouteGeneration: state.Binding.RouteGeneration,
-	}
+	cut := sourceCut(state)
 	collection := byteview.Bytes(c.partitioner.collection)
 	total := uint64(sourceCaptureHeaderFixedBytes) + uint64(len(collection))
 	if cut.Applied == 0 || cut.Applied == math.MaxUint64 ||

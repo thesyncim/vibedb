@@ -499,21 +499,8 @@ func newPlanObservationRequest(
 		request.Group, request.Command = route.Group, route.Command
 	} else if child != plan.retained {
 		target := plan.targets[child]
-		request.Group = raftmember.GroupKey{
-			ClusterID: target.WAL.ClusterID, ClusterIncarnation: target.WAL.ClusterIncarnation,
-			TopologyRecoveryEpoch: target.TopologyRecoveryEpoch,
-			ShardIncarnation:      target.WAL.ShardIncarnation, GroupID: target.WAL.GroupID,
-		}
-		request.Command = raftservice.CommandFence{
-			ReplicaSetVersion:      target.ReplicaSetVersion,
-			ActivePolicyGeneration: target.Authority.ActivePolicyGeneration,
-			ProtectionEpoch:        target.Authority.ProtectionEpoch,
-			OwnershipEpoch:         target.Authority.OwnershipEpoch,
-			SchemaGeneration:       target.Authority.SchemaGeneration,
-			RelationManifestDigest: target.RelationManifestDigest,
-			RoutingVersion:         target.Authority.RoutingVersion,
-			RouteGeneration:        target.Authority.RouteGeneration,
-		}
+		request.Group = groupFromChildTarget(target)
+		request.Command = commandFenceFromChildTarget(target)
 	}
 	request.RequestDigest = planObservationRequestDigest(request)
 	return request
@@ -563,14 +550,6 @@ func planObservationRequestDigest(request PlanObservationRequest) [sha256.Size]b
 func appendObservationString(dst []byte, value string) []byte {
 	dst = binary.LittleEndian.AppendUint64(dst, uint64(len(value)))
 	return append(dst, value...)
-}
-
-type observationHashWriter interface{ Write([]byte) (int, error) }
-
-func writeObservationString(hash observationHashWriter, value string, scalar *[8]byte) {
-	binary.LittleEndian.PutUint64(scalar[:], uint64(len(value)))
-	_, _ = hash.Write(scalar[:])
-	_, _ = hash.Write([]byte(value))
 }
 
 func planCatalogDrainRequest(

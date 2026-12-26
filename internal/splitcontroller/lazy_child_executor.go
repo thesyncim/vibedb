@@ -383,14 +383,6 @@ func replicatedApplyOptions(identity sqldriver.ReplicatedApplyIdentity) sqldrive
 	}
 }
 
-func groupFromChildTarget(target ChildTarget) raftmember.GroupKey {
-	return raftmember.GroupKey{
-		ClusterID: target.WAL.ClusterID, ClusterIncarnation: target.WAL.ClusterIncarnation,
-		TopologyRecoveryEpoch: target.TopologyRecoveryEpoch,
-		ShardIncarnation:      target.WAL.ShardIncarnation, GroupID: target.WAL.GroupID,
-	}
-}
-
 var _ AuthorizedShardActionExecutor = (*LazyReplicatedChildExecutor)(nil)
 var _ ShardActionExecutor = (*LazyReplicatedChildExecutor)(nil)
 var _ LocalChildRuntimeObserver = (*LazyReplicatedChildExecutor)(nil)

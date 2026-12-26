@@ -88,6 +88,33 @@ type ChildTarget struct {
 	LocalIndexes           []store.IndexDefinition
 }
 
+func groupFromChildTarget(target ChildTarget) raftmember.GroupKey {
+	return raftmember.GroupKey{
+		ClusterID: target.WAL.ClusterID, ClusterIncarnation: target.WAL.ClusterIncarnation,
+		TopologyRecoveryEpoch: target.TopologyRecoveryEpoch,
+		ShardIncarnation:      target.WAL.ShardIncarnation, GroupID: target.WAL.GroupID,
+	}
+}
+
+func commandFenceFromChildTarget(target ChildTarget) raftservice.CommandFence {
+	return raftservice.CommandFence{
+		ReplicaSetVersion:      target.ReplicaSetVersion,
+		ActivePolicyGeneration: target.Authority.ActivePolicyGeneration,
+		ProtectionEpoch:        target.Authority.ProtectionEpoch,
+		OwnershipEpoch:         target.Authority.OwnershipEpoch,
+		SchemaGeneration:       target.Authority.SchemaGeneration,
+		RelationManifestDigest: target.RelationManifestDigest,
+		RoutingVersion:         target.Authority.RoutingVersion,
+		RouteGeneration:        target.Authority.RouteGeneration,
+	}
+}
+
+func trustDomainFromChildTarget(target ChildTarget) rafttransport.TrustDomain {
+	return rafttransport.TrustDomain{
+		ClusterID: target.WAL.ClusterID, ClusterIncarnation: target.WAL.ClusterIncarnation,
+	}
+}
+
 // ChildReplicaTarget is one exact pre-published RF3 member route. A split plan
 // carries the complete voter set because DNS and an uncommitted catalog cannot
 // establish member, node, store, or certificate identity.
@@ -1087,21 +1114,20 @@ func (p *Plan) sourceStateAfterPublication(
 	certificate rangesplit.CutoverCertificate,
 	prune *rangesplit.RetainedPruneCursor,
 ) bool {
+	if prune == nil {
+		return p.sourceStateAfterCutover(state, certificate)
+	}
 	cut := certificate.SourceCut()
 	coordinates := certificate.SourceCoordinates()
-	if state.Binding.OwnershipEpoch != coordinates.OwnershipEpoch ||
-		state.Binding.RoutingVersion != coordinates.RoutingVersion ||
-		state.Binding.RouteGeneration != coordinates.RouteGeneration ||
-		state.Binding.OwnedRange != p.children[p.retained].Range ||
-		state.SnapshotBaseDigest != cut.BaseDigest || state.Applied < cut.Applied {
-		return false
-	}
-	if prune == nil {
-		return cutHolds(state, cut, coordinates)
-	}
 	pruneCut := prune.SourceCut()
-	return prune.SourceCoordinates() == coordinates && state.Applied == pruneCut.Applied &&
-		state.LastTerm == pruneCut.Term && state.DataChainDigest == pruneCut.DataChainDigest &&
+	return state.Binding.OwnedRange == p.children[p.retained].Range &&
+		state.SnapshotBaseDigest == cut.BaseDigest && state.Applied >= cut.Applied &&
+		prune.SourceCoordinates() == coordinates &&
+		state.Binding.OwnershipEpoch == coordinates.OwnershipEpoch &&
+		state.Binding.RoutingVersion == coordinates.RoutingVersion &&
+		state.Binding.RouteGeneration == coordinates.RouteGeneration &&
+		state.Applied == pruneCut.Applied && state.LastTerm == pruneCut.Term &&
+		state.DataChainDigest == pruneCut.DataChainDigest &&
 		state.LastEntryDigest == pruneCut.EntryDigest &&
 		state.SnapshotBaseDigest == pruneCut.BaseDigest
 }
@@ -1433,16 +1459,8 @@ func sourceLeader(status raftmember.RuntimeStatus, state replicatedstate.State) 
 }
 
 func runtimeIdentityMatches(target ChildTarget, identity raftmember.RuntimeIdentity) bool {
-	return identity.Group.ClusterID == target.WAL.ClusterID &&
-		identity.Group.ClusterIncarnation == target.WAL.ClusterIncarnation &&
-		identity.Group.TopologyRecoveryEpoch == target.TopologyRecoveryEpoch &&
-		identity.Group.ShardIncarnation == target.WAL.ShardIncarnation &&
-		identity.Group.GroupID == target.WAL.GroupID &&
-		identity.Distribution == target.WAL.Distribution &&
-		identity.Shard == target.WAL.Shard &&
-		identity.AllocationGeneration == target.WAL.AllocationGeneration &&
-		identity.MemberID == target.WAL.MemberID && identity.StoreID == target.WAL.StoreID &&
-		identity.NodeIncarnation != 0
+	return runtimeGroupMatches(target, identity) &&
+		identity.MemberID == target.WAL.MemberID && identity.StoreID == target.WAL.StoreID
 }
 
 func cloneChildTarget(target ChildTarget) ChildTarget {

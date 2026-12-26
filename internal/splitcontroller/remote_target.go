@@ -255,21 +255,30 @@ func NewStaticShardActionGrants(grants []ShardActionGrant) (*StaticShardActionGr
 			return nil, ErrRemoteExecution
 		}
 	}
-	slices.SortFunc(owned, func(left, right ShardActionGrant) int {
-		return compareShardActionGrantKey(
-			shardActionGrantKey{left.Operation, left.PlanDigest, left.Target},
-			shardActionGrantKey{right.Operation, right.PlanDigest, right.Target},
-		)
-	})
-	for index := 1; index < len(owned); index++ {
-		if compareShardActionGrantKey(
-			shardActionGrantKey{owned[index-1].Operation, owned[index-1].PlanDigest, owned[index-1].Target},
-			shardActionGrantKey{owned[index].Operation, owned[index].PlanDigest, owned[index].Target},
-		) == 0 {
-			return nil, ErrRemoteExecution
-		}
+	if err := sortUniqueShardActionGrants(owned, staticGrantKey, ErrRemoteExecution); err != nil {
+		return nil, err
 	}
 	return &StaticShardActionGrants{grants: owned}, nil
+}
+
+func staticGrantKey(grant ShardActionGrant) shardActionGrantKey {
+	return shardActionGrantKey{grant.Operation, grant.PlanDigest, grant.Target}
+}
+
+func routeGrantKey(grant ShardActionRouteGrant) shardActionGrantKey {
+	return shardActionGrantKey{grant.Operation, grant.PlanDigest, grant.Target}
+}
+
+func sortUniqueShardActionGrants[T any](items []T, key func(T) shardActionGrantKey, errDup error) error {
+	slices.SortFunc(items, func(left, right T) int {
+		return compareShardActionGrantKey(key(left), key(right))
+	})
+	for index := 1; index < len(items); index++ {
+		if compareShardActionGrantKey(key(items[index-1]), key(items[index])) == 0 {
+			return errDup
+		}
+	}
+	return nil
 }
 
 func (grants *StaticShardActionGrants) resolve(
@@ -527,19 +536,8 @@ func NewExactShardActionRouteResolver(
 		}
 		grant.Route.Replicas = slices.Clone(grant.Route.Replicas)
 	}
-	slices.SortFunc(owned, func(left, right ShardActionRouteGrant) int {
-		return compareShardActionGrantKey(
-			shardActionGrantKey{left.Operation, left.PlanDigest, left.Target},
-			shardActionGrantKey{right.Operation, right.PlanDigest, right.Target},
-		)
-	})
-	for index := 1; index < len(owned); index++ {
-		if compareShardActionGrantKey(
-			shardActionGrantKey{owned[index-1].Operation, owned[index-1].PlanDigest, owned[index-1].Target},
-			shardActionGrantKey{owned[index].Operation, owned[index].PlanDigest, owned[index].Target},
-		) == 0 {
-			return nil, ErrShardControlRoute
-		}
+	if err := sortUniqueShardActionGrants(owned, routeGrantKey, ErrShardControlRoute); err != nil {
+		return nil, err
 	}
 	return &ExactShardActionRouteResolver{grants: owned}, nil
 }

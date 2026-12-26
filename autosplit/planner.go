@@ -217,14 +217,8 @@ func Recommend(sketch *Sketch, capacities CapacitySet, policy Policy) Recommenda
 		if policy.MaxChildPressurePPM != 0 && loadCost > policy.MaxChildPressurePPM {
 			continue
 		}
-		fanoutNumerator := saturatingPlainAdd(uint64(max(crossing, 0)), sketch.unbounded)
-		fanoutTax := uint64(0)
-		if queries != 0 && policy.FanoutWeightPPM != 0 {
-			fanoutTax = mulPPM(ratioPPM(fanoutNumerator, queries), policy.FanoutWeightPPM)
-		}
-		objective := saturatingPlainAdd(loadCost, policy.UncertaintyPPM)
-		objective = saturatingPlainAdd(objective, fanoutTax)
-		objective = saturatingPlainAdd(objective, migrationTax)
+		fanoutTax := fanoutTaxPPM(saturatingPlainAdd(uint64(max(crossing, 0)), sketch.unbounded), queries, policy.FanoutWeightPPM)
+		objective := addPressurePenalties(loadCost, policy.UncertaintyPPM, fanoutTax, migrationTax)
 		if objective < bestObjective || (objective == bestObjective && betterBalancedBin(k, bestBin)) {
 			bestObjective, bestLoad, bestFanout, bestBin = objective, loadCost, fanoutTax, k
 		}
@@ -299,17 +293,10 @@ func Recommend(sketch *Sketch, capacities CapacitySet, policy Policy) Recommenda
 		// Exact point boundaries are finer than the 64-bin crossing sketch. Charge
 		// every bounded and unbounded request to every new boundary: conservative
 		// for admission and never optimistic about scatter amplification.
-		fanoutNumerator := saturatingPlainMul(spanQueries, uint64(out.BoundaryCount))
-		fanoutTax := uint64(0)
-		if queries != 0 && policy.FanoutWeightPPM != 0 {
-			fanoutTax = mulPPM(ratioPPM(fanoutNumerator, queries), policy.FanoutWeightPPM)
-		}
+		fanoutTax := fanoutTaxPPM(saturatingPlainMul(spanQueries, uint64(out.BoundaryCount)), queries, policy.FanoutWeightPPM)
 		out.FanoutTaxPPM = fanoutTax
 		out.MigrationTaxPPM = migrationTax
-		out.PredictedPressurePPM = isolationLoad
-		out.PredictedPressurePPM = saturatingPlainAdd(out.PredictedPressurePPM, policy.UncertaintyPPM)
-		out.PredictedPressurePPM = saturatingPlainAdd(out.PredictedPressurePPM, fanoutTax)
-		out.PredictedPressurePPM = saturatingPlainAdd(out.PredictedPressurePPM, migrationTax)
+		out.PredictedPressurePPM = addPressurePenalties(isolationLoad, policy.UncertaintyPPM, fanoutTax, migrationTax)
 		out.Kind = RecommendationIsolateBucket
 		if current > out.PredictedPressurePPM {
 			out.BenefitPPM = current - out.PredictedPressurePPM
@@ -478,6 +465,17 @@ func proportional(value, numerator, denominator uint64) uint64 {
 	}
 	quotient, remainder := value/denominator, value%denominator
 	return quotient*numerator + remainder*numerator/denominator
+}
+
+func fanoutTaxPPM(numerator, queries, weightPPM uint64) uint64 {
+	if queries == 0 || weightPPM == 0 {
+		return 0
+	}
+	return mulPPM(ratioPPM(numerator, queries), weightPPM)
+}
+
+func addPressurePenalties(load, uncertainty, fanout, migration uint64) uint64 {
+	return saturatingPlainAdd(saturatingPlainAdd(saturatingPlainAdd(load, uncertainty), fanout), migration)
 }
 
 func saturatingPlainAdd(a, b uint64) uint64 {

@@ -63,11 +63,8 @@ type ChildPrepareClient struct {
 }
 
 func NewChildPrepareService(options ChildPrepareServiceOptions) (*ChildPrepareService, error) {
-	if options.Preparer == nil || options.Authorize == nil || options.ReadDeadline == nil ||
-		options.WriteDeadline == nil || options.MaxConcurrent <= 0 ||
-		options.MaxConcurrent > MaxChildPrepareConcurrent ||
-		options.MaxInflightBytes < MaxChildPrepareWireBytes ||
-		options.MaxInflightBytes > uint64(MaxChildPrepareWireBytes)*uint64(options.MaxConcurrent) {
+	if options.Preparer == nil || options.Authorize == nil ||
+		!validBoundedTransportOptions(options.ReadDeadline, options.WriteDeadline, options.MaxConcurrent, MaxChildPrepareConcurrent, MaxChildPrepareWireBytes, options.MaxInflightBytes) {
 		return nil, ErrChildPreparation
 	}
 	return &ChildPrepareService{
@@ -79,10 +76,8 @@ func NewChildPrepareService(options ChildPrepareServiceOptions) (*ChildPrepareSe
 }
 
 func NewChildPrepareClient(options ChildPrepareClientOptions) (*ChildPrepareClient, error) {
-	if options.Opener == nil || options.ReadDeadline == nil || options.WriteDeadline == nil ||
-		options.MaxConcurrent <= 0 || options.MaxConcurrent > MaxChildPrepareConcurrent ||
-		options.MaxInflightBytes < MaxChildPrepareWireBytes ||
-		options.MaxInflightBytes > uint64(MaxChildPrepareWireBytes)*uint64(options.MaxConcurrent) {
+	if options.Opener == nil ||
+		!validBoundedTransportOptions(options.ReadDeadline, options.WriteDeadline, options.MaxConcurrent, MaxChildPrepareConcurrent, MaxChildPrepareWireBytes, options.MaxInflightBytes) {
 		return nil, ErrChildPreparation
 	}
 	return &ChildPrepareClient{
@@ -163,21 +158,27 @@ func (client *ChildPrepareClient) Prepare(
 	if err != nil || !client.budget.acquire(uint64(len(request))) {
 		return ChildPrepareReceipt{}, errors.Join(ErrChildPreparation, err)
 	}
+	reqBytes := uint64(len(request))
+	reqReleased := false
+	releaseRequest := func() {
+		if !reqReleased {
+			reqReleased = true
+			client.budget.release(reqBytes)
+		}
+	}
+	defer releaseRequest()
 	connection, err := client.opener.OpenShardControl(ctx, node)
 	if err != nil {
-		client.budget.release(uint64(len(request)))
 		return ChildPrepareReceipt{}, errors.Join(ErrChildPreparation, err)
 	}
 	defer connection.Close()
 	if err = setPlanObservationWriteDeadline(ctx, connection, client.writeDeadline); err != nil {
-		client.budget.release(uint64(len(request)))
 		return ChildPrepareReceipt{}, err
 	}
 	if err = writePlanObservationFull(connection, request); err != nil {
-		client.budget.release(uint64(len(request)))
 		return ChildPrepareReceipt{}, errors.Join(ErrRuntimeStoreOutcomeUnknown, err)
 	}
-	client.budget.release(uint64(len(request)))
+	releaseRequest()
 	if err = setPlanObservationReadDeadline(ctx, connection, client.readDeadline); err != nil {
 		return ChildPrepareReceipt{}, errors.Join(ErrRuntimeStoreOutcomeUnknown, err)
 	}
