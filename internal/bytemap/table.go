@@ -22,7 +22,6 @@ const (
 
 	loBits uint64 = 0x0101010101010101
 	hiBits uint64 = 0x8080808080808080
-	mask7F uint64 = 0x7F7F7F7F7F7F7F7F
 
 	// Load factor ceiling: 7/8 = 87.5%.
 	loadNum = 7
@@ -213,8 +212,7 @@ func fillEmptyGroups[V any](groups []group[V]) {
 	}
 }
 
-func setCtrlWord(ctrl *uint64, lane int, tag uint8) {
-	shift := uint(lane) << 3
+func setCtrlShift(ctrl *uint64, shift uint, tag uint8) {
 	*ctrl = (*ctrl &^ (uint64(0xFF) << shift)) | (uint64(tag) << shift)
 }
 
@@ -373,11 +371,12 @@ func h2Tag(h uint64) uint8 {
 }
 
 // matchH2 returns a word with bit 7 set in every byte lane equal to tag.
-// Masking x with mask7F before adding mask7F prevents inter-byte carry when a
-// byte of x exceeds 0x80, keeping the check exact for all 2^64 inputs.
+// Setting bit 7 via (x | hiBits) before subtracting loBits prevents any
+// inter-byte borrow, keeping the check exact for all 2^64 inputs while reusing
+// the hiBits constant register shared by matchEmpty and matchEmptyOrDeleted.
 func matchH2(g uint64, tag uint8) uint64 {
 	x := g ^ (uint64(tag) * loBits)
-	return ^(((x & mask7F) + mask7F) | x | mask7F)
+	return ^(((x | hiBits) - loBits) | x) & hiBits
 }
 
 // matchEmpty returns a word with bit 7 set in every lane equal to ctrlEmpty (0x80).
@@ -464,7 +463,7 @@ func (t *Table[V]) Put(key []byte, val V) (prev V, replaced bool) {
 	gIdx := h & t.groupMask
 	step := uint64(0)
 	insertGroup := -1
-	insertLane := 0
+	insertShift := uint(0)
 	insertFromEmpty := false
 	arena := t.arena
 	klen := len(key)
@@ -474,8 +473,7 @@ func (t *Table[V]) Put(key []byte, val V) (prev V, replaced bool) {
 		g := grp.ctrl
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
-			lane := bits.TrailingZeros64(m) >> 3
-			e := &grp.entries[lane]
+			e := &grp.entries[bits.TrailingZeros64(m)>>3]
 			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == string(key) {
 				prev = e.val
 				e.val = val
@@ -486,8 +484,8 @@ func (t *Table[V]) Put(key []byte, val V) (prev V, replaced bool) {
 		if insertGroup < 0 {
 			if avail := matchEmptyOrDeleted(g); avail != 0 {
 				insertGroup = int(gIdx)
-				insertLane = bits.TrailingZeros64(avail) >> 3
-				insertFromEmpty = uint8(g>>(uint(insertLane)<<3)) == ctrlEmpty
+				insertShift = uint(bits.TrailingZeros64(avail)) &^ 7
+				insertFromEmpty = uint8(g>>insertShift) == ctrlEmpty
 			}
 		}
 
@@ -505,8 +503,8 @@ func (t *Table[V]) Put(key []byte, val V) (prev V, replaced bool) {
 
 	off, kLen := t.appendKey(key)
 	grp := &t.groups[insertGroup]
-	setCtrlWord(&grp.ctrl, insertLane, tag)
-	grp.entries[insertLane] = entry[V]{
+	setCtrlShift(&grp.ctrl, insertShift, tag)
+	grp.entries[insertShift>>3] = entry[V]{
 		off: off,
 		len: kLen,
 		val: val,
@@ -516,6 +514,69 @@ func (t *Table[V]) Put(key []byte, val V) (prev V, replaced bool) {
 		t.growthLeft--
 	}
 	return prev, false
+}
+
+// GetOrPut returns the existing value for key (with inserted=false) if present,
+// otherwise inserts val and returns (val, true) in a single probe pass.
+func (t *Table[V]) GetOrPut(key []byte, val V) (out V, inserted bool) {
+	if len(t.groups) == 0 {
+		t.init(1, max(len(key), 64))
+	}
+	h := hashBytes(key)
+	tag := h2Tag(h)
+	gIdx := h & t.groupMask
+	step := uint64(0)
+	insertGroup := -1
+	insertShift := uint(0)
+	insertFromEmpty := false
+	arena := t.arena
+	klen := len(key)
+
+	for {
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
+
+		for m := matchH2(g, tag); m != 0; m &= m - 1 {
+			e := &grp.entries[bits.TrailingZeros64(m)>>3]
+			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == string(key) {
+				return e.val, false
+			}
+		}
+
+		if insertGroup < 0 {
+			if avail := matchEmptyOrDeleted(g); avail != 0 {
+				insertGroup = int(gIdx)
+				insertShift = uint(bits.TrailingZeros64(avail)) &^ 7
+				insertFromEmpty = uint8(g>>insertShift) == ctrlEmpty
+			}
+		}
+
+		if matchEmpty(g) != 0 {
+			break
+		}
+		step++
+		gIdx = (gIdx + step) & t.groupMask
+	}
+
+	if (insertFromEmpty && t.growthLeft == 0) || insertGroup < 0 {
+		t.growOrCompact()
+		t.insertUnique(h, tag, key, val)
+		return val, true
+	}
+
+	off, kLen := t.appendKey(key)
+	grp := &t.groups[insertGroup]
+	setCtrlShift(&grp.ctrl, insertShift, tag)
+	grp.entries[insertShift>>3] = entry[V]{
+		off: off,
+		len: kLen,
+		val: val,
+	}
+	t.len++
+	if insertFromEmpty {
+		t.growthLeft--
+	}
+	return val, true
 }
 
 func (t *Table[V]) insertUnique(h uint64, tag uint8, key []byte, val V) (zero V) {
@@ -528,11 +589,11 @@ func (t *Table[V]) insertUnique(h uint64, tag uint8, key []byte, val V) (zero V)
 		grp := &t.groups[gIdx]
 		g := grp.ctrl
 		if avail := matchEmptyOrDeleted(g); avail != 0 {
-			lane := bits.TrailingZeros64(avail) >> 3
-			fromEmpty := uint8(g>>(uint(lane)<<3)) == ctrlEmpty
+			shift := uint(bits.TrailingZeros64(avail)) &^ 7
+			fromEmpty := uint8(g>>shift) == ctrlEmpty
 			off, klen := t.appendKey(key)
-			setCtrlWord(&grp.ctrl, lane, tag)
-			grp.entries[lane] = entry[V]{off: off, len: klen, val: val}
+			setCtrlShift(&grp.ctrl, shift, tag)
+			grp.entries[shift>>3] = entry[V]{off: off, len: klen, val: val}
 			t.len++
 			if fromEmpty {
 				t.growthLeft--
@@ -556,7 +617,7 @@ func (t *Table[V]) PutString(key string, val V) (prev V, replaced bool) {
 	gIdx := h & t.groupMask
 	step := uint64(0)
 	insertGroup := -1
-	insertLane := 0
+	insertShift := uint(0)
 	insertFromEmpty := false
 	arena := t.arena
 	klen := len(key)
@@ -566,8 +627,7 @@ func (t *Table[V]) PutString(key string, val V) (prev V, replaced bool) {
 		g := grp.ctrl
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
-			lane := bits.TrailingZeros64(m) >> 3
-			e := &grp.entries[lane]
+			e := &grp.entries[bits.TrailingZeros64(m)>>3]
 			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == key {
 				prev = e.val
 				e.val = val
@@ -578,8 +638,8 @@ func (t *Table[V]) PutString(key string, val V) (prev V, replaced bool) {
 		if insertGroup < 0 {
 			if avail := matchEmptyOrDeleted(g); avail != 0 {
 				insertGroup = int(gIdx)
-				insertLane = bits.TrailingZeros64(avail) >> 3
-				insertFromEmpty = uint8(g>>(uint(insertLane)<<3)) == ctrlEmpty
+				insertShift = uint(bits.TrailingZeros64(avail)) &^ 7
+				insertFromEmpty = uint8(g>>insertShift) == ctrlEmpty
 			}
 		}
 
@@ -597,8 +657,8 @@ func (t *Table[V]) PutString(key string, val V) (prev V, replaced bool) {
 
 	off, kLen := t.appendKeyString(key)
 	grp := &t.groups[insertGroup]
-	setCtrlWord(&grp.ctrl, insertLane, tag)
-	grp.entries[insertLane] = entry[V]{
+	setCtrlShift(&grp.ctrl, insertShift, tag)
+	grp.entries[insertShift>>3] = entry[V]{
 		off: off,
 		len: kLen,
 		val: val,
@@ -620,11 +680,11 @@ func (t *Table[V]) insertUniqueString(h uint64, tag uint8, key string, val V) (z
 		grp := &t.groups[gIdx]
 		g := grp.ctrl
 		if avail := matchEmptyOrDeleted(g); avail != 0 {
-			lane := bits.TrailingZeros64(avail) >> 3
-			fromEmpty := uint8(g>>(uint(lane)<<3)) == ctrlEmpty
+			shift := uint(bits.TrailingZeros64(avail)) &^ 7
+			fromEmpty := uint8(g>>shift) == ctrlEmpty
 			off, klen := t.appendKeyString(key)
-			setCtrlWord(&grp.ctrl, lane, tag)
-			grp.entries[lane] = entry[V]{off: off, len: klen, val: val}
+			setCtrlShift(&grp.ctrl, shift, tag)
+			grp.entries[shift>>3] = entry[V]{off: off, len: klen, val: val}
 			t.len++
 			if fromEmpty {
 				t.growthLeft--
@@ -738,9 +798,9 @@ func (t *Table[V]) rehash(newGroups int, compactArena bool) {
 			for {
 				ng := &dst[gIdx]
 				if emp := matchEmpty(ng.ctrl); emp != 0 {
-					lane := bits.TrailingZeros64(emp) >> 3
-					setCtrlWord(&ng.ctrl, lane, tag)
-					ng.entries[lane] = e
+					shift := uint(bits.TrailingZeros64(emp)) &^ 7
+					setCtrlShift(&ng.ctrl, shift, tag)
+					ng.entries[shift>>3] = e
 					break
 				}
 				step++
@@ -867,8 +927,8 @@ func (t *Table[V]) Delete(key []byte) (prev V, deleted bool) {
 		grp := &t.groups[gIdx]
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
-			lane := bits.TrailingZeros64(m) >> 3
-			e := &grp.entries[lane]
+			shift := uint(bits.TrailingZeros64(m)) &^ 7
+			e := &grp.entries[shift>>3]
 			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == string(key) {
 				prev = e.val
 				t.deadBytes += int(e.len)
@@ -877,10 +937,10 @@ func (t *Table[V]) Delete(key []byte) (prev V, deleted bool) {
 					e.val = zero
 				}
 				if matchEmpty(g) != 0 {
-					setCtrlWord(&grp.ctrl, lane, ctrlEmpty)
+					setCtrlShift(&grp.ctrl, shift, ctrlEmpty)
 					t.growthLeft++
 				} else {
-					setCtrlWord(&grp.ctrl, lane, ctrlDeleted)
+					setCtrlShift(&grp.ctrl, shift, ctrlDeleted)
 				}
 				t.len--
 				if t.len == 0 {
@@ -1008,8 +1068,8 @@ func (t *Table[V]) DeleteString(key string) (prev V, deleted bool) {
 		grp := &t.groups[gIdx]
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
-			lane := bits.TrailingZeros64(m) >> 3
-			e := &grp.entries[lane]
+			shift := uint(bits.TrailingZeros64(m)) &^ 7
+			e := &grp.entries[shift>>3]
 			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == key {
 				prev = e.val
 				t.deadBytes += int(e.len)
@@ -1018,10 +1078,10 @@ func (t *Table[V]) DeleteString(key string) (prev V, deleted bool) {
 					e.val = zero
 				}
 				if matchEmpty(g) != 0 {
-					setCtrlWord(&grp.ctrl, lane, ctrlEmpty)
+					setCtrlShift(&grp.ctrl, shift, ctrlEmpty)
 					t.growthLeft++
 				} else {
-					setCtrlWord(&grp.ctrl, lane, ctrlDeleted)
+					setCtrlShift(&grp.ctrl, shift, ctrlDeleted)
 				}
 				t.len--
 				if t.len == 0 {

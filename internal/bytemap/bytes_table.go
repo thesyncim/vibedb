@@ -183,7 +183,7 @@ func (t *BytesTable) Put(key, val []byte) (replaced bool) {
 	gIdx := h & t.groupMask
 	step := uint64(0)
 	insertGroup := -1
-	insertLane := 0
+	insertShift := uint(0)
 	insertFromEmpty := false
 	kArena := t.keyArena
 	kLen := len(key)
@@ -193,8 +193,7 @@ func (t *BytesTable) Put(key, val []byte) (replaced bool) {
 		g := grp.ctrl
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
-			lane := bits.TrailingZeros64(m) >> 3
-			e := &grp.entries[lane]
+			e := &grp.entries[bits.TrailingZeros64(m)>>3]
 			if int(e.keyLen) == kLen && string(kArena[e.keyOff:e.keyOff+e.keyLen]) == string(key) {
 				if len(val) <= int(e.valLen) {
 					copy(t.valArena[e.valOff:], val)
@@ -203,7 +202,6 @@ func (t *BytesTable) Put(key, val []byte) (replaced bool) {
 				} else {
 					t.valDeadBytes += int(e.valLen)
 					vOff, vLen := t.appendVal(val)
-					e = &grp.entries[lane]
 					e.valOff = vOff
 					e.valLen = vLen
 				}
@@ -214,8 +212,8 @@ func (t *BytesTable) Put(key, val []byte) (replaced bool) {
 		if insertGroup < 0 {
 			if avail := matchEmptyOrDeleted(g); avail != 0 {
 				insertGroup = int(gIdx)
-				insertLane = bits.TrailingZeros64(avail) >> 3
-				insertFromEmpty = uint8(g>>(uint(insertLane)<<3)) == ctrlEmpty
+				insertShift = uint(bits.TrailingZeros64(avail)) &^ 7
+				insertFromEmpty = uint8(g>>insertShift) == ctrlEmpty
 			}
 		}
 
@@ -235,8 +233,8 @@ func (t *BytesTable) Put(key, val []byte) (replaced bool) {
 	kOff, kL := t.appendKey(key)
 	vOff, vL := t.appendVal(val)
 	grp := &t.groups[insertGroup]
-	setCtrlWord(&grp.ctrl, insertLane, tag)
-	grp.entries[insertLane] = bytesEntry{
+	setCtrlShift(&grp.ctrl, insertShift, tag)
+	grp.entries[insertShift>>3] = bytesEntry{
 		keyOff: kOff,
 		keyLen: kL,
 		valOff: vOff,
@@ -259,12 +257,12 @@ func (t *BytesTable) insertUnique(h uint64, tag uint8, key, val []byte) {
 		grp := &t.groups[gIdx]
 		g := grp.ctrl
 		if avail := matchEmptyOrDeleted(g); avail != 0 {
-			lane := bits.TrailingZeros64(avail) >> 3
-			fromEmpty := uint8(g>>(uint(lane)<<3)) == ctrlEmpty
+			shift := uint(bits.TrailingZeros64(avail)) &^ 7
+			fromEmpty := uint8(g>>shift) == ctrlEmpty
 			kOff, kL := t.appendKey(key)
 			vOff, vL := t.appendVal(val)
-			setCtrlWord(&grp.ctrl, lane, tag)
-			grp.entries[lane] = bytesEntry{
+			setCtrlShift(&grp.ctrl, shift, tag)
+			grp.entries[shift>>3] = bytesEntry{
 				keyOff: kOff,
 				keyLen: kL,
 				valOff: vOff,
@@ -293,7 +291,7 @@ func (t *BytesTable) PutString(key, val string) (replaced bool) {
 	gIdx := h & t.groupMask
 	step := uint64(0)
 	insertGroup := -1
-	insertLane := 0
+	insertShift := uint(0)
 	insertFromEmpty := false
 	kArena := t.keyArena
 	kLen := len(key)
@@ -303,8 +301,7 @@ func (t *BytesTable) PutString(key, val string) (replaced bool) {
 		g := grp.ctrl
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
-			lane := bits.TrailingZeros64(m) >> 3
-			e := &grp.entries[lane]
+			e := &grp.entries[bits.TrailingZeros64(m)>>3]
 			if int(e.keyLen) == kLen && string(kArena[e.keyOff:e.keyOff+e.keyLen]) == key {
 				if len(val) <= int(e.valLen) {
 					copy(t.valArena[e.valOff:], val)
@@ -313,7 +310,6 @@ func (t *BytesTable) PutString(key, val string) (replaced bool) {
 				} else {
 					t.valDeadBytes += int(e.valLen)
 					vOff, vLen := t.appendValString(val)
-					e = &grp.entries[lane]
 					e.valOff = vOff
 					e.valLen = vLen
 				}
@@ -324,8 +320,8 @@ func (t *BytesTable) PutString(key, val string) (replaced bool) {
 		if insertGroup < 0 {
 			if avail := matchEmptyOrDeleted(g); avail != 0 {
 				insertGroup = int(gIdx)
-				insertLane = bits.TrailingZeros64(avail) >> 3
-				insertFromEmpty = uint8(g>>(uint(insertLane)<<3)) == ctrlEmpty
+				insertShift = uint(bits.TrailingZeros64(avail)) &^ 7
+				insertFromEmpty = uint8(g>>insertShift) == ctrlEmpty
 			}
 		}
 
@@ -345,8 +341,8 @@ func (t *BytesTable) PutString(key, val string) (replaced bool) {
 	kOff, kL := t.appendKeyString(key)
 	vOff, vL := t.appendValString(val)
 	grp := &t.groups[insertGroup]
-	setCtrlWord(&grp.ctrl, insertLane, tag)
-	grp.entries[insertLane] = bytesEntry{
+	setCtrlShift(&grp.ctrl, insertShift, tag)
+	grp.entries[insertShift>>3] = bytesEntry{
 		keyOff: kOff,
 		keyLen: kL,
 		valOff: vOff,
@@ -369,12 +365,12 @@ func (t *BytesTable) insertUniqueString(h uint64, tag uint8, key, val string) {
 		grp := &t.groups[gIdx]
 		g := grp.ctrl
 		if avail := matchEmptyOrDeleted(g); avail != 0 {
-			lane := bits.TrailingZeros64(avail) >> 3
-			fromEmpty := uint8(g>>(uint(lane)<<3)) == ctrlEmpty
+			shift := uint(bits.TrailingZeros64(avail)) &^ 7
+			fromEmpty := uint8(g>>shift) == ctrlEmpty
 			kOff, kL := t.appendKeyString(key)
 			vOff, vL := t.appendValString(val)
-			setCtrlWord(&grp.ctrl, lane, tag)
-			grp.entries[lane] = bytesEntry{
+			setCtrlShift(&grp.ctrl, shift, tag)
+			grp.entries[shift>>3] = bytesEntry{
 				keyOff: kOff,
 				keyLen: kL,
 				valOff: vOff,
@@ -559,9 +555,9 @@ func (t *BytesTable) rehash(newGroups int, compactKeys, compactVals bool) {
 			for {
 				ng := &dst[gIdx]
 				if emp := matchEmpty(ng.ctrl); emp != 0 {
-					lane := bits.TrailingZeros64(emp) >> 3
-					setCtrlWord(&ng.ctrl, lane, tag)
-					ng.entries[lane] = e
+					shift := uint(bits.TrailingZeros64(emp)) &^ 7
+					setCtrlShift(&ng.ctrl, shift, tag)
+					ng.entries[shift>>3] = e
 					break
 				}
 				step++
@@ -666,16 +662,16 @@ func (t *BytesTable) Delete(key []byte) bool {
 		grp := &t.groups[gIdx]
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
-			lane := bits.TrailingZeros64(m) >> 3
-			e := &grp.entries[lane]
+			shift := uint(bits.TrailingZeros64(m)) &^ 7
+			e := &grp.entries[shift>>3]
 			if int(e.keyLen) == kLen && string(kArena[e.keyOff:e.keyOff+e.keyLen]) == string(key) {
 				t.keyDeadBytes += int(e.keyLen)
 				t.valDeadBytes += int(e.valLen)
 				if matchEmpty(g) != 0 {
-					setCtrlWord(&grp.ctrl, lane, ctrlEmpty)
+					setCtrlShift(&grp.ctrl, shift, ctrlEmpty)
 					t.growthLeft++
 				} else {
-					setCtrlWord(&grp.ctrl, lane, ctrlDeleted)
+					setCtrlShift(&grp.ctrl, shift, ctrlDeleted)
 				}
 				t.len--
 				if t.len == 0 {
@@ -774,16 +770,16 @@ func (t *BytesTable) DeleteString(key string) bool {
 		grp := &t.groups[gIdx]
 		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
-			lane := bits.TrailingZeros64(m) >> 3
-			e := &grp.entries[lane]
+			shift := uint(bits.TrailingZeros64(m)) &^ 7
+			e := &grp.entries[shift>>3]
 			if int(e.keyLen) == kLen && string(kArena[e.keyOff:e.keyOff+e.keyLen]) == key {
 				t.keyDeadBytes += int(e.keyLen)
 				t.valDeadBytes += int(e.valLen)
 				if matchEmpty(g) != 0 {
-					setCtrlWord(&grp.ctrl, lane, ctrlEmpty)
+					setCtrlShift(&grp.ctrl, shift, ctrlEmpty)
 					t.growthLeft++
 				} else {
-					setCtrlWord(&grp.ctrl, lane, ctrlDeleted)
+					setCtrlShift(&grp.ctrl, shift, ctrlDeleted)
 				}
 				t.len--
 				if t.len == 0 {

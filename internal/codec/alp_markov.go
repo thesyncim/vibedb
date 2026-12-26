@@ -594,18 +594,40 @@ func (f *ALPFrame) DecodeALPBatchInto(dst []float64, sc *ALPDecodeScratch) ([]fl
 		_ = need
 		return out, nil
 	case afmModeALP:
-		sc.ints = growInt64(sc.ints, n)
 		data := f.body[f.dataOff : f.dataOff+f.dataLen]
+		scale := alpPow10[f.exp-f.fac]
 		if f.forWidth == 0 {
-			for i := range n {
-				sc.ints[i] = int64(f.forBase)
+			if f.subMode == afmSubDeltaFOR {
+				v := int64(f.forBase)
+				for i := range n {
+					out[i] = float64(v) / scale
+					v += int64(f.forBase)
+				}
+			} else {
+				v := float64(int64(f.forBase)) / scale
+				for i := range n {
+					out[i] = v
+				}
 			}
 		} else if f.bitPacked {
 			if f.forWidth > 64 || uint64(len(data)) < packedByteLen(uint64(n), f.forWidth) {
 				return out[:0], ErrALPCorrupt
 			}
-			for i := range n {
-				sc.ints[i] = int64(f.forBase + readPackedU64(data, uint64(i), f.forWidth))
+			if f.subMode == afmSubFOR {
+				base := f.forBase
+				bw := f.forWidth
+				for i := range n {
+					out[i] = float64(int64(base+readPackedU64(data, uint64(i), bw))) / scale
+				}
+			} else {
+				base := f.forBase
+				bw := f.forWidth
+				acc := int64(base + readPackedU64(data, 0, bw))
+				out[0] = float64(acc) / scale
+				for i := 1; i < n; i++ {
+					acc += int64(base + readPackedU64(data, uint64(i), bw))
+					out[i] = float64(acc) / scale
+				}
 			}
 		} else {
 			wb := int(f.forWidth)
@@ -623,23 +645,78 @@ func (f *ALPFrame) DecodeALPBatchInto(dst []float64, sc *ALPDecodeScratch) ([]fl
 			} else if len(raw) != n*wb {
 				return out[:0], ErrALPCorrupt
 			}
-			for i := range n {
-				var d uint64
-				off := i * wb
-				for b := range wb {
-					d |= uint64(raw[off+b]) << (uint(b) * 8)
+			base := f.forBase
+			if f.subMode == afmSubFOR {
+				switch wb {
+				case 1:
+					_ = raw[n-1]
+					for i := range n {
+						out[i] = float64(int64(base+uint64(raw[i]))) / scale
+					}
+				case 2:
+					_ = raw[n*2-1]
+					for i := range n {
+						out[i] = float64(int64(base+uint64(binary.LittleEndian.Uint16(raw[i*2:])))) / scale
+					}
+				case 4:
+					_ = raw[n*4-1]
+					for i := range n {
+						out[i] = float64(int64(base+uint64(binary.LittleEndian.Uint32(raw[i*4:])))) / scale
+					}
+				default:
+					for i := range n {
+						var d uint64
+						off := i * wb
+						for b := range wb {
+							d |= uint64(raw[off+b]) << (uint(b) * 8)
+						}
+						out[i] = float64(int64(base+d)) / scale
+					}
 				}
-				sc.ints[i] = int64(f.forBase + d)
+			} else {
+				switch wb {
+				case 1:
+					_ = raw[n-1]
+					acc := int64(base + uint64(raw[0]))
+					out[0] = float64(acc) / scale
+					for i := 1; i < n; i++ {
+						acc += int64(base + uint64(raw[i]))
+						out[i] = float64(acc) / scale
+					}
+				case 2:
+					_ = raw[n*2-1]
+					acc := int64(base + uint64(binary.LittleEndian.Uint16(raw[0:])))
+					out[0] = float64(acc) / scale
+					for i := 1; i < n; i++ {
+						acc += int64(base + uint64(binary.LittleEndian.Uint16(raw[i*2:])))
+						out[i] = float64(acc) / scale
+					}
+				case 4:
+					_ = raw[n*4-1]
+					acc := int64(base + uint64(binary.LittleEndian.Uint32(raw[0:])))
+					out[0] = float64(acc) / scale
+					for i := 1; i < n; i++ {
+						acc += int64(base + uint64(binary.LittleEndian.Uint32(raw[i*4:])))
+						out[i] = float64(acc) / scale
+					}
+				default:
+					var d0 uint64
+					for b := range wb {
+						d0 |= uint64(raw[b]) << (uint(b) * 8)
+					}
+					acc := int64(base + d0)
+					out[0] = float64(acc) / scale
+					for i := 1; i < n; i++ {
+						var d uint64
+						off := i * wb
+						for b := range wb {
+							d |= uint64(raw[off+b]) << (uint(b) * 8)
+						}
+						acc += int64(base + d)
+						out[i] = float64(acc) / scale
+					}
+				}
 			}
-		}
-		if f.subMode == afmSubDeltaFOR {
-			for i := 1; i < n; i++ {
-				sc.ints[i] += sc.ints[i-1]
-			}
-		}
-		scale := alpPow10[f.exp-f.fac]
-		for i := range n {
-			out[i] = float64(sc.ints[i]) / scale
 		}
 		// Apply exact IEEE-754 bit-pattern exception patches.
 		for p := range int(f.patchCount) {

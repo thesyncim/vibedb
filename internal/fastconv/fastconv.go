@@ -2,7 +2,10 @@
 // calendar, and SWAR byte-scanning helpers.
 package fastconv
 
-import "math"
+import (
+	"encoding/binary"
+	"math"
+)
 
 // DigitPairs holds ASCII digit pairs "00".."99" in an L1-friendly fixed array
 // for two-digits-at-a-time integer and timestamp formatting.
@@ -31,7 +34,7 @@ const (
 )
 
 // AppendUint64 appends the base-10 ASCII representation of v to dst with zero
-// heap allocations.
+// heap allocations, processing 4 digits per division via DigitPairs.
 func AppendUint64(dst []byte, v uint64) []byte {
 	if v < 10 {
 		return append(dst, byte('0'+v))
@@ -42,8 +45,23 @@ func AppendUint64(dst []byte, v uint64) []byte {
 	}
 	var buf [20]byte
 	i := len(buf)
-	for v >= 100 {
-		q := v / 100
+	for v >= 10000 {
+		q := v / 10000
+		r := v - q*10000
+		// Exact for all r in [0, 9999]: 5243/2^19 = 0.0100002289.
+		hi := (r * 5243) >> 19
+		lo := r - hi*100
+		i -= 4
+		pHi := hi * 2
+		pLo := lo * 2
+		buf[i] = DigitPairs[pHi]
+		buf[i+1] = DigitPairs[pHi+1]
+		buf[i+2] = DigitPairs[pLo]
+		buf[i+3] = DigitPairs[pLo+1]
+		v = q
+	}
+	if v >= 100 {
+		q := (v * 5243) >> 19
 		p := (v - q*100) * 2
 		i -= 2
 		buf[i] = DigitPairs[p]
@@ -70,6 +88,55 @@ func AppendInt64(dst []byte, v int64) []byte {
 		return AppendUint64(dst, uint64(-v))
 	}
 	return AppendUint64(dst, uint64(v))
+}
+
+// SWARIs8Digits reports whether all 8 bytes of w are ASCII digits '0'..'9'.
+// Exact for all 2^64 inputs: any byte outside ['0','9'] sets bit 7 in either
+// (b + 0x46) or (b - 0x30) at or before any borrow/carry can propagate.
+func SWARIs8Digits(w uint64) bool {
+	return (((w + 0x4646464646464646) | (w - 0x3030303030303030)) & 0x8080808080808080) == 0
+}
+
+// parse8DigitsLE converts 8 little-endian ASCII digit bytes ('d0'..'d7') to
+// their base-10 uint64 value with zero branches and zero unsafe.
+func parse8DigitsLE(w uint64) uint64 {
+	v := w - 0x3030303030303030
+	v = ((v & 0x00FF00FF00FF00FF) * 10) + ((v >> 8) & 0x00FF00FF00FF00FF)
+	v = ((v & 0x0000FFFF0000FFFF) * 100) + ((v >> 16) & 0x0000FFFF0000FFFF)
+	return (v&0x00000000FFFFFFFF)*10000 + (v >> 32)
+}
+
+// ParseUint64Fast parses an unsigned decimal ASCII integer using SWAR 8-digit
+// chunks with exact overflow detection and zero allocations.
+func ParseUint64Fast(raw []byte) (uint64, bool) {
+	n := len(raw)
+	if n == 0 || n > 20 {
+		return 0, false
+	}
+	var v uint64
+	i := 0
+	for i < 16 && i+8 <= n {
+		w := binary.LittleEndian.Uint64(raw[i:])
+		if !SWARIs8Digits(w) {
+			break
+		}
+		v = v*100000000 + parse8DigitsLE(w)
+		i += 8
+	}
+	for i < n {
+		d := raw[i] - '0'
+		if d > 9 {
+			return 0, false
+		}
+		if v >= 1844674407370955161 {
+			if v > 1844674407370955161 || d > 5 {
+				return 0, false
+			}
+		}
+		v = v*10 + uint64(d)
+		i++
+	}
+	return v, true
 }
 
 // ParseFloat64Fast parses decimal ASCII float64 values with exact IEEE-754
@@ -99,15 +166,31 @@ func ParseFloat64Fast(raw []byte) (float64, bool) {
 	fracDigits := 0
 	sawDot := false
 	for i < n {
+		if i+8 <= n && (sigDigits > 0 || raw[i] != '0') {
+			w := binary.LittleEndian.Uint64(raw[i:])
+			if SWARIs8Digits(w) {
+				if sigDigits > 7 {
+					return 0, false
+				}
+				mant = mant*100000000 + parse8DigitsLE(w)
+				sigDigits += 8
+				totalDigits += 8
+				if sawDot {
+					fracDigits += 8
+				}
+				i += 8
+				continue
+			}
+		}
 		c := raw[i]
-		if c >= '0' && c <= '9' {
+		if d := c - '0'; d <= 9 {
 			totalDigits++
-			if sigDigits > 0 || c != '0' {
+			if sigDigits > 0 || d != 0 {
 				sigDigits++
 				if sigDigits > 15 {
 					return 0, false
 				}
-				mant = mant*10 + uint64(c-'0')
+				mant = mant*10 + uint64(d)
 			}
 			if sawDot {
 				fracDigits++
