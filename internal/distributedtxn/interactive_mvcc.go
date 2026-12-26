@@ -1043,31 +1043,6 @@ func (s *MemoryDecisionStore) ListUnresolvedDecisions(ctx context.Context) ([]De
 	return out, nil
 }
 
-func decodeAndSortDecisions(raws [][]byte) ([]DecisionRecord, error) {
-	if len(raws) == 0 {
-		return nil, nil
-	}
-	out := make([]DecisionRecord, 0, len(raws))
-	for _, raw := range raws {
-		rec, err := DecodeDecisionRecord(raw)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, rec)
-	}
-	slices.SortFunc(out, func(a, b DecisionRecord) int {
-		switch {
-		case a.TxnID < b.TxnID:
-			return -1
-		case a.TxnID > b.TxnID:
-			return 1
-		default:
-			return 0
-		}
-	})
-	return out, nil
-}
-
 // MaxDecisionTxnID returns the highest TxnID recorded in the store in O(shards).
 func (s *MemoryDecisionStore) MaxDecisionTxnID() uint64 {
 	var maxID uint64
