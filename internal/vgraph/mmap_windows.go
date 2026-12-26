@@ -5,9 +5,12 @@ package vgraph
 import (
 	"math"
 	"os"
+	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const maxMmapBytes = uint64(math.MaxInt)
@@ -40,11 +43,21 @@ func mmapFileReadOnly(f *os.File, size int64) ([]byte, func() error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	trackID := memlife.RecordAlloc(memlife.TagVGraph, uint64(n))
 	// addr is a read-only OS virtual memory mapping outside the Go heap.
 	ptr := *(*unsafe.Pointer)(unsafe.Pointer(&addr))
 	ro := unsafe.Slice((*byte)(ptr), n)[:n:n]
+	var unmapped atomic.Bool
 	unmap := func() error {
-		return windows.UnmapViewOfFile(addr)
+		if !unmapped.CompareAndSwap(false, true) {
+			return nil
+		}
+		if err := windows.UnmapViewOfFile(addr); err != nil {
+			unmapped.Store(false)
+			return err
+		}
+		memlife.RecordFree(memlife.TagVGraph, trackID, uint64(n))
+		return nil
 	}
 	return ro, unmap, nil
 }

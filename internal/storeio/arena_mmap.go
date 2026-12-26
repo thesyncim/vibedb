@@ -10,6 +10,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
@@ -31,6 +33,8 @@ type pooledArena struct {
 var (
 	arenaPoolMu        sync.Mutex
 	arenaPoolLive      map[uintptr]int
+	arenaPoolReleasing map[uintptr]struct{}
+	arenaPoolDebugIDs  map[uintptr]uint64
 	arenaPoolIdle      []pooledArena
 	arenaPoolIdleBytes int64
 	arenaPoolHits      uint64
@@ -39,11 +43,46 @@ var (
 	mincoreScratch     []byte
 )
 
+func recordArenaDebugAlloc(arena []byte) {
+	if len(arena) == 0 || !memlife.DebugTrackingEnabled() {
+		return
+	}
+	ptr := uintptr(unsafe.Pointer(&arena[0]))
+	runtime.KeepAlive(arena)
+	id := memlife.TrackDebugAlloc(memlife.TagStoreIOArena, uint64(cap(arena)))
+	arenaPoolMu.Lock()
+	if arenaPoolDebugIDs == nil {
+		arenaPoolDebugIDs = make(map[uintptr]uint64)
+	}
+	arenaPoolDebugIDs[ptr] = id
+	arenaPoolMu.Unlock()
+}
+
+func recordArenaDebugFree(arena []byte) {
+	if len(arena) == 0 {
+		return
+	}
+	ptr := uintptr(unsafe.Pointer(&arena[0]))
+	runtime.KeepAlive(arena)
+	arenaPoolMu.Lock()
+	var id uint64
+	if arenaPoolDebugIDs != nil {
+		id = arenaPoolDebugIDs[ptr]
+		if id != 0 {
+			delete(arenaPoolDebugIDs, ptr)
+		}
+	}
+	arenaPoolMu.Unlock()
+	if id != 0 {
+		memlife.TrackDebugFree(memlife.TagStoreIOArena, id)
+	}
+}
+
 // allocateArena returns an anonymous read/write mapping of size bytes.
 // For mappings in [arenaPoolMinSize, arenaPoolMaxSingleBytes], it reuses
 // exact-size pre-faulted mappings released by prior callers so subsequent
 // table creates and bulk ingests avoid repeated OS zero-fill soft page faults.
-// arenaMappedBytes always counts every successful mmap not yet unmapped,
+// ArenaMappedBytes always counts every successful mmap not yet unmapped,
 // including idle pooled mappings.
 func allocateArena(size int) ([]byte, error) {
 	if size >= arenaPoolMinSize && size <= arenaPoolMaxSingleBytes {
@@ -74,7 +113,8 @@ func allocateArena(size int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	arenaMappedBytes.Add(int64(cap(arena)))
+	memlife.AddLive(memlife.TagStoreIOArena, uint64(cap(arena)))
+	recordArenaDebugAlloc(arena)
 	if size >= arenaPoolMinSize && size <= arenaPoolMaxSingleBytes &&
 		len(arena) > 0 && len(arena) == cap(arena) {
 		ptr := uintptr(unsafe.Pointer(&arena[0]))
@@ -107,6 +147,15 @@ func releaseArenaDirectUnmap(arena []byte) error {
 	return releaseArenaWithPolicy(arena, true)
 }
 
+func isIdleArenaLocked(ptr uintptr) bool {
+	for _, entry := range arenaPoolIdle {
+		if entry.ptr == ptr {
+			return true
+		}
+	}
+	return false
+}
+
 func releaseArenaWithPolicy(arena []byte, directUnmap bool) error {
 	if len(arena) > 0 && len(arena) == cap(arena) &&
 		cap(arena) >= arenaPoolMinSize && cap(arena) <= arenaPoolMaxSingleBytes {
@@ -114,14 +163,16 @@ func releaseArenaWithPolicy(arena []byte, directUnmap bool) error {
 		runtime.KeepAlive(arena)
 
 		arenaPoolMu.Lock()
+		if _, busy := arenaPoolReleasing[ptr]; busy {
+			arenaPoolMu.Unlock()
+			memlife.RecordDoubleFree(memlife.TagStoreIOArena)
+			return syscall.EINVAL
+		}
 		wantCap, tracked := arenaPoolLive[ptr]
-		if !tracked {
-			for _, entry := range arenaPoolIdle {
-				if entry.ptr == ptr {
-					arenaPoolMu.Unlock()
-					return syscall.EINVAL
-				}
-			}
+		if !tracked && isIdleArenaLocked(ptr) {
+			arenaPoolMu.Unlock()
+			memlife.RecordDoubleFree(memlife.TagStoreIOArena)
+			return syscall.EINVAL
 		}
 		canPool := !directUnmap && tracked && wantCap == cap(arena)
 		if canPool &&
@@ -136,35 +187,63 @@ func releaseArenaWithPolicy(arena []byte, directUnmap bool) error {
 				}
 			}
 		}
+		if canPool {
+			if arenaPoolReleasing == nil {
+				arenaPoolReleasing = make(map[uintptr]struct{})
+			}
+			arenaPoolReleasing[ptr] = struct{}{}
+		}
 		arenaPoolMu.Unlock()
 
-		if canPool && clearResidentArenaPages(arena) {
+		if canPool {
+			cleared := clearResidentArenaPages(arena)
 			var evictedBuf [arenaPoolMaxEntries]pooledArena
 			evicted := evictedBuf[:0]
 			arenaPoolMu.Lock()
-			if curCap, stillLive := arenaPoolLive[ptr]; stillLive && curCap == cap(arena) {
-				delete(arenaPoolLive, ptr)
-				// Evict the oldest (coldest) idle entries to keep the most
-				// recently used hot arena resident within the byte/entry caps.
-				for len(arenaPoolIdle) > 0 &&
-					(len(arenaPoolIdle) >= arenaPoolMaxEntries ||
-						arenaPoolIdleBytes+int64(cap(arena)) > arenaPoolMaxBytes) {
-					cold := arenaPoolIdle[0]
-					copy(arenaPoolIdle, arenaPoolIdle[1:])
-					arenaPoolIdle[len(arenaPoolIdle)-1] = pooledArena{}
-					arenaPoolIdle = arenaPoolIdle[:len(arenaPoolIdle)-1]
-					arenaPoolIdleBytes -= int64(cap(cold.arena))
-					evicted = append(evicted, cold)
-				}
-				arenaPoolIdle = append(arenaPoolIdle, pooledArena{ptr: ptr, arena: arena})
-				arenaPoolIdleBytes += int64(cap(arena))
-				arenaPoolMu.Unlock()
-				for _, cold := range evicted {
-					if err := syscall.Munmap(cold.arena); err == nil {
-						arenaMappedBytes.Add(-int64(cap(cold.arena)))
+			delete(arenaPoolReleasing, ptr)
+			if cleared {
+				if curCap, stillLive := arenaPoolLive[ptr]; stillLive && curCap == cap(arena) {
+					delete(arenaPoolLive, ptr)
+					// Evict the oldest (coldest) idle entries to keep the most
+					// recently used hot arena resident within the byte/entry caps.
+					for len(arenaPoolIdle) > 0 &&
+						(len(arenaPoolIdle) >= arenaPoolMaxEntries ||
+							arenaPoolIdleBytes+int64(cap(arena)) > arenaPoolMaxBytes) {
+						cold := arenaPoolIdle[0]
+						copy(arenaPoolIdle, arenaPoolIdle[1:])
+						arenaPoolIdle[len(arenaPoolIdle)-1] = pooledArena{}
+						arenaPoolIdle = arenaPoolIdle[:len(arenaPoolIdle)-1]
+						arenaPoolIdleBytes -= int64(cap(cold.arena))
+						evicted = append(evicted, cold)
 					}
+					arenaPoolIdle = append(arenaPoolIdle, pooledArena{ptr: ptr, arena: arena})
+					arenaPoolIdleBytes += int64(cap(arena))
+					arenaPoolMu.Unlock()
+					var failedEvicted []pooledArena
+					for _, cold := range evicted {
+						if err := syscall.Munmap(cold.arena); err == nil {
+							memlife.SubLive(memlife.TagStoreIOArena, uint64(cap(cold.arena)))
+							recordArenaDebugFree(cold.arena)
+						} else {
+							failedEvicted = append(failedEvicted, cold)
+						}
+					}
+					if len(failedEvicted) > 0 {
+						arenaPoolMu.Lock()
+						for _, cold := range failedEvicted {
+							arenaPoolIdle = append(arenaPoolIdle, cold)
+							arenaPoolIdleBytes += int64(cap(cold.arena))
+						}
+						arenaPoolMu.Unlock()
+					}
+					return nil
 				}
-				return nil
+			}
+			// Never unmap an arena that another caller already returned to the idle pool.
+			if isIdleArenaLocked(ptr) {
+				arenaPoolMu.Unlock()
+				memlife.RecordDoubleFree(memlife.TagStoreIOArena)
+				return syscall.EINVAL
 			}
 			arenaPoolMu.Unlock()
 		}
@@ -172,7 +251,8 @@ func releaseArenaWithPolicy(arena []byte, directUnmap bool) error {
 		if err := syscall.Munmap(arena); err != nil {
 			return err
 		}
-		arenaMappedBytes.Add(-int64(cap(arena)))
+		memlife.SubLive(memlife.TagStoreIOArena, uint64(cap(arena)))
+		recordArenaDebugFree(arena)
 		if tracked {
 			arenaPoolMu.Lock()
 			delete(arenaPoolLive, ptr)
@@ -184,7 +264,8 @@ func releaseArenaWithPolicy(arena []byte, directUnmap bool) error {
 	if err := syscall.Munmap(arena); err != nil {
 		return err
 	}
-	arenaMappedBytes.Add(-int64(cap(arena)))
+	memlife.SubLive(memlife.TagStoreIOArena, uint64(cap(arena)))
+	recordArenaDebugFree(arena)
 	return nil
 }
 
@@ -239,8 +320,9 @@ func clearResidentArenaPages(arena []byte) bool {
 }
 
 // DrainPooledArenas unmaps every idle pooled arena and updates
-// ArenaMappedBytes accordingly. On error it leaves any un-unmapped arenas
-// charged in ArenaMappedBytes and returns the first error encountered.
+// ArenaMappedBytes accordingly. On error it retains any un-unmapped arenas in
+// the idle pool (and charged in ArenaMappedBytes) so callers can retry, and
+// returns the first error encountered.
 func DrainPooledArenas() error {
 	arenaPoolMu.Lock()
 	idle := arenaPoolIdle
@@ -249,14 +331,25 @@ func DrainPooledArenas() error {
 	arenaPoolMu.Unlock()
 
 	var firstErr error
+	var retained []pooledArena
 	for _, entry := range idle {
 		if err := syscall.Munmap(entry.arena); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
+			retained = append(retained, entry)
 			continue
 		}
-		arenaMappedBytes.Add(-int64(cap(entry.arena)))
+		memlife.SubLive(memlife.TagStoreIOArena, uint64(cap(entry.arena)))
+		recordArenaDebugFree(entry.arena)
+	}
+	if len(retained) > 0 {
+		arenaPoolMu.Lock()
+		for _, entry := range retained {
+			arenaPoolIdle = append(arenaPoolIdle, entry)
+			arenaPoolIdleBytes += int64(cap(entry.arena))
+		}
+		arenaPoolMu.Unlock()
 	}
 	return firstErr
 }

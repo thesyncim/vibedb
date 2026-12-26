@@ -5,8 +5,11 @@ package vgraph
 import (
 	"math"
 	"os"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const maxMmapBytes = uint64(math.MaxInt)
@@ -33,10 +36,20 @@ func mmapFileReadOnly(f *os.File, size int64) ([]byte, func() error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	trackID := memlife.RecordAlloc(memlife.TagVGraph, uint64(cap(data)))
 	// Enforce 3-index cap == len so appending can never write to PROT_READ memory.
 	ro := data[:n:n]
+	var unmapped atomic.Bool
 	unmap := func() error {
-		return unix.Munmap(data)
+		if !unmapped.CompareAndSwap(false, true) {
+			return nil
+		}
+		if err := unix.Munmap(data); err != nil {
+			unmapped.Store(false)
+			return err
+		}
+		memlife.RecordFree(memlife.TagVGraph, trackID, uint64(cap(data)))
+		return nil
 	}
 	return ro, unmap, nil
 }

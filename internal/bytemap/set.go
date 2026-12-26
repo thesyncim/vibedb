@@ -1,5 +1,7 @@
 package bytemap
 
+import "github.com/thesyncim/vibedb/internal/memlife"
+
 // Set is a pointer-free []byte hash set backed by Table[struct{}].
 // Each entry descriptor is 16 bytes (hash uint64, off uint32, len uint32) with
 // zero value padding and zero Go pointers scanned by the GC.
@@ -11,6 +13,16 @@ type Set struct {
 // NewSet returns a Set pre-sized for hint members.
 func NewSet(hint int) *Set {
 	s := &Set{}
+	if hint > 0 {
+		s.tbl.init(groupsForHint(hint), hint*16)
+	}
+	return s
+}
+
+// NewSetWithBackend returns a Set whose key byte arena is allocated through
+// backend (charged to memlife.TagByteMap) and released deterministically by Close.
+func NewSetWithBackend(hint int, b memlife.Backend) *Set {
+	s := &Set{tbl: Table[struct{}]{backend: b}}
 	if hint > 0 {
 		s.tbl.init(groupsForHint(hint), hint*16)
 	}
@@ -42,6 +54,10 @@ func (s *Set) Reserve(n int) { s.tbl.Reserve(n) }
 
 // Reset clears all members while keeping backing memory for zero-alloc reuse.
 func (s *Set) Reset() { s.tbl.Reset() }
+
+// Close releases any backend-managed arena region and detaches all backing
+// slices immediately. Safe to call multiple times.
+func (s *Set) Close() error { return s.tbl.Close() }
 
 // Iterate invokes fn for each member until fn returns false. The key slice
 // aliases the internal arena and must not be retained across mutating calls.

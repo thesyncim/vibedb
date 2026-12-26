@@ -2,7 +2,11 @@
 
 package storemem
 
-import "syscall"
+import (
+	"syscall"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
+)
 
 const outsideHeap = true
 
@@ -18,7 +22,7 @@ func allocate(size int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	mappedBytes.Add(int64(cap(data)))
+	memlife.AddLive(memlife.TagStoreMem, uint64(cap(data)))
 	return data, nil
 }
 
@@ -29,6 +33,6 @@ func release(data []byte) error {
 	if err := syscall.Munmap(data); err != nil {
 		return err
 	}
-	mappedBytes.Add(-int64(cap(data)))
+	memlife.SubLive(memlife.TagStoreMem, uint64(cap(data)))
 	return nil
 }

@@ -4,18 +4,21 @@
 package bytemap
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
 	"math/bits"
+	"reflect"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
 	groupWidth = 8
 
-	ctrlEmpty   uint8 = 0x80
-	ctrlDeleted uint8 = 0xFE
+	ctrlEmpty    uint8  = 0x80
+	ctrlDeleted  uint8  = 0xFE
+	ctrlAllEmpty uint64 = 0x8080808080808080
 
 	loBits uint64 = 0x0101010101010101
 	hiBits uint64 = 0x8080808080808080
@@ -28,7 +31,6 @@ const (
 	hashSeed0 uint64 = 0xa0761d6478bd642f
 	hashSeed1 uint64 = 0xe7037ed1a0b428db
 	hashSeed2 uint64 = 0x8ebc6af09c88c6e3
-	hashSeed3 uint64 = 0x589965cc75374cc3
 
 	minCompactDeadBytes = 4096
 )
@@ -37,36 +39,130 @@ const (
 // uint32 offset range (4 GiB - 1).
 var ErrArenaOverflow = errors.New("bytemap: arena exceeds uint32 offset limit")
 
+// entry omits the 8-byte cached hash: the 7-bit H2 tag already rejects
+// 127/128 mismatches per group, cutting Table[uint64]/Table[*T] entries from
+// 24B to 16B and Set entries from 16B to 8B.
 type entry[V any] struct {
-	hash uint64
-	off  uint32
-	len  uint32
-	val  V
+	off uint32
+	len uint32
+	val V
+}
+
+// group co-locates the 8-byte SWAR control word with its 8 compact entries so
+// probing a group hits a single allocation and avoids separate ctrl/entry cache
+// misses and bounds checks.
+type group[V any] struct {
+	ctrl    uint64
+	entries [groupWidth]entry[V]
 }
 
 // Table is an open-addressed hash table keyed directly by []byte.
 // Keys are stored contiguously in a flat byte arena referenced by uint32
 // offsets and lengths, so Go's GC scans zero key pointers regardless of entry
 // count. Slices returned by Get/KeyAt/Iterate are valid until the next mutating
-// call that compacts, grows, or resets the table. Not safe for concurrent use.
+// call that compacts, grows, resets, or closes the table. Not safe for
+// concurrent use.
 type Table[V any] struct {
-	ctrl       []byte
-	entries    []entry[V]
+	groups     []group[V]
 	arena      []byte
+	arenaReg   *memlife.Region
+	backend    memlife.Backend
 	len        int
 	growthLeft int
 	deadBytes  int
 	groupMask  uint64
+	hasPtr     bool
+}
+
+func typeHasPointers(t reflect.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind() {
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
+		return false
+	case reflect.Array:
+		return t.Len() > 0 && typeHasPointers(t.Elem())
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if typeHasPointers(t.Field(i).Type) {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+func valueHasPointers[V any]() bool {
+	return typeHasPointers(reflect.TypeFor[V]())
 }
 
 // NewTable returns a Table pre-sized for hint entries (0 allocates lazily on
 // first Put).
 func NewTable[V any](hint int) *Table[V] {
-	t := &Table[V]{}
+	t := &Table[V]{hasPtr: valueHasPointers[V]()}
 	if hint > 0 {
 		t.init(groupsForHint(hint), hint*16)
 	}
 	return t
+}
+
+// NewTableWithBackend returns a Table whose key byte arena is allocated through
+// backend (charged to memlife.TagByteMap) and released deterministically by Close.
+func NewTableWithBackend[V any](hint int, b memlife.Backend) *Table[V] {
+	t := &Table[V]{backend: b, hasPtr: valueHasPointers[V]()}
+	if hint > 0 {
+		t.init(groupsForHint(hint), hint*16)
+	}
+	return t
+}
+
+func allocArenaSlice(b memlife.Backend, size int) ([]byte, *memlife.Region) {
+	if size <= 0 {
+		return nil, nil
+	}
+	if b != nil {
+		if reg, err := b.Alloc(size, memlife.TagByteMap); err == nil {
+			if buf, berr := reg.Bytes(); berr == nil {
+				return buf[:0], reg
+			}
+			_ = reg.Close()
+		}
+	}
+	return make([]byte, 0, size), nil
+}
+
+func growArenaSlice(b memlife.Backend, cur []byte, curReg *memlife.Region, add int) ([]byte, *memlife.Region) {
+	if b == nil {
+		return cur, curReg
+	}
+	need := len(cur) + add
+	newCap := cap(cur) * 2
+	if newCap < need {
+		newCap = need
+	}
+	if newCap < 64 {
+		newCap = 64
+	}
+	reg, err := b.Alloc(newCap, memlife.TagByteMap)
+	if err != nil {
+		return cur, curReg
+	}
+	buf, berr := reg.Bytes()
+	if berr != nil {
+		_ = reg.Close()
+		return cur, curReg
+	}
+	buf = buf[:len(cur)]
+	copy(buf, cur)
+	if curReg != nil {
+		_ = curReg.Close()
+	}
+	return buf, reg
 }
 
 func groupsForHint(hint int) int {
@@ -91,24 +187,33 @@ func maxLoad(capacity int) int {
 
 func (t *Table[V]) init(numGroups, arenaCap int) {
 	capacity := numGroups * groupWidth
-	t.ctrl = make([]byte, capacity)
-	fillEmpty(t.ctrl)
-	t.entries = make([]entry[V], capacity)
+	t.groups = make([]group[V], numGroups)
+	fillEmptyGroups(t.groups)
 	if arenaCap > 0 {
-		t.arena = make([]byte, 0, arenaCap)
+		t.arena, t.arenaReg = allocArenaSlice(t.backend, arenaCap)
 	} else {
+		if t.arenaReg != nil {
+			_ = t.arenaReg.Close()
+			t.arenaReg = nil
+		}
 		t.arena = nil
 	}
 	t.len = 0
 	t.deadBytes = 0
 	t.growthLeft = maxLoad(capacity)
 	t.groupMask = uint64(numGroups - 1)
+	t.hasPtr = valueHasPointers[V]()
 }
 
-func fillEmpty(ctrl []byte) {
-	for i := range ctrl {
-		ctrl[i] = ctrlEmpty
+func fillEmptyGroups[V any](groups []group[V]) {
+	for i := range groups {
+		groups[i].ctrl = ctrlAllEmpty
 	}
+}
+
+func setCtrlWord(ctrl *uint64, lane int, tag uint8) {
+	shift := uint(lane) << 3
+	*ctrl = (*ctrl &^ (uint64(0xFF) << shift)) | (uint64(tag) << shift)
 }
 
 func wymix(a, b uint64) uint64 {
@@ -116,35 +221,35 @@ func wymix(a, b uint64) uint64 {
 	return hi ^ lo
 }
 
-// hashBytes hashes b in pure Go without unsafe or allocations.
+// hashBytes hashes b in pure Go without unsafe or allocations using a single
+// 64x64->128 multiply for keys up to 16 bytes and straight-line 2-mul for
+// 17..32 bytes (zero loop overhead on common key lengths).
 func hashBytes(b []byte) uint64 {
 	n := len(b)
-	seed := hashSeed0 ^ wymix(hashSeed1, uint64(n))
-	var a, c uint64
-	switch {
-	case n == 0:
-		return wymix(seed, hashSeed2)
-	case n <= 3:
-		a = (uint64(b[0]) << 16) | (uint64(b[n>>1]) << 8) | uint64(b[n-1])
-	case n <= 8:
-		a = uint64(binary.LittleEndian.Uint32(b))
-		c = uint64(binary.LittleEndian.Uint32(b[n-4:]))
-	case n <= 16:
-		a = binary.LittleEndian.Uint64(b)
-		c = binary.LittleEndian.Uint64(b[n-8:])
-	default:
-		s := seed
-		for i := 0; i+16 < n; i += 16 {
-			s = wymix(
-				binary.LittleEndian.Uint64(b[i:])^hashSeed2,
-				binary.LittleEndian.Uint64(b[i+8:])^s,
-			)
+	if n >= 16 {
+		if n == 16 {
+			return wymix(binary.LittleEndian.Uint64(b)^hashSeed0, binary.LittleEndian.Uint64(b[8:])^(hashSeed1^16))
 		}
-		seed = s
-		a = binary.LittleEndian.Uint64(b[n-16:])
-		c = binary.LittleEndian.Uint64(b[n-8:])
+		if n <= 32 {
+			s := wymix(binary.LittleEndian.Uint64(b)^hashSeed2, binary.LittleEndian.Uint64(b[8:])^(hashSeed0^uint64(n)))
+			return wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed1, binary.LittleEndian.Uint64(b[n-8:])^s)
+		}
+		s := hashSeed0 ^ uint64(n)
+		for i := 0; i+16 < n; i += 16 {
+			s = wymix(binary.LittleEndian.Uint64(b[i:])^hashSeed2, binary.LittleEndian.Uint64(b[i+8:])^s)
+		}
+		return wymix(binary.LittleEndian.Uint64(b[n-16:])^hashSeed1, binary.LittleEndian.Uint64(b[n-8:])^s)
 	}
-	return wymix(hashSeed1^uint64(n), wymix(a^hashSeed2, c^seed))
+	if n >= 8 {
+		return wymix(binary.LittleEndian.Uint64(b)^hashSeed0, binary.LittleEndian.Uint64(b[n-8:])^(hashSeed1^uint64(n)))
+	}
+	if n >= 4 {
+		return wymix(uint64(binary.LittleEndian.Uint32(b))^hashSeed0, uint64(binary.LittleEndian.Uint32(b[n-4:]))^(hashSeed1^uint64(n)))
+	}
+	if n == 0 {
+		return hashSeed2
+	}
+	return wymix((uint64(b[0])<<16|uint64(b[n>>1])<<8|uint64(b[n-1]))^hashSeed0, hashSeed1^uint64(n))
 }
 
 func h2Tag(h uint64) uint8 {
@@ -172,20 +277,48 @@ func matchEmptyOrDeleted(g uint64) uint64 {
 // Len returns the number of live entries in the table.
 func (t *Table[V]) Len() int { return t.len }
 
-// Reset clears all entries while retaining ctrl, entries, and arena backing
-// arrays so subsequent warm puts perform zero allocations.
+// Reset clears all entries while retaining groups and arena backing arrays so
+// subsequent warm puts perform zero allocations. When V is pointer-free,
+// clearing entries is skipped entirely.
 func (t *Table[V]) Reset() {
-	if len(t.ctrl) == 0 {
+	if len(t.groups) == 0 {
 		return
 	}
-	if t.len > 0 || t.deadBytes > 0 || t.growthLeft != maxLoad(len(t.ctrl)) {
-		fillEmpty(t.ctrl)
-		clear(t.entries)
+	capacity := len(t.groups) * groupWidth
+	if t.len > 0 || t.deadBytes > 0 || t.growthLeft != maxLoad(capacity) {
+		if t.hasPtr {
+			for i := range t.groups {
+				t.groups[i].ctrl = ctrlAllEmpty
+				clear(t.groups[i].entries[:])
+			}
+		} else {
+			fillEmptyGroups(t.groups)
+		}
 		t.len = 0
 		t.deadBytes = 0
-		t.growthLeft = maxLoad(len(t.ctrl))
+		t.growthLeft = maxLoad(capacity)
 	}
 	t.arena = t.arena[:0]
+}
+
+// Close releases any backend-managed arena region and detaches all backing
+// slices immediately. Safe to call multiple times.
+func (t *Table[V]) Close() error {
+	var err error
+	if t.arenaReg != nil {
+		err = t.arenaReg.Close()
+		t.arenaReg = nil
+	}
+	if t.hasPtr {
+		clear(t.groups)
+	}
+	t.groups = nil
+	t.arena = nil
+	t.len = 0
+	t.growthLeft = 0
+	t.deadBytes = 0
+	t.groupMask = 0
+	return err
 }
 
 // Reserve ensures the table can hold at least n entries without rehashing.
@@ -193,12 +326,12 @@ func (t *Table[V]) Reserve(n int) {
 	if n <= 0 {
 		return
 	}
-	if len(t.ctrl) == 0 {
+	if len(t.groups) == 0 {
 		t.init(groupsForHint(n), n*16)
 		return
 	}
 	wantGroups := groupsForHint(n)
-	if wantGroups > len(t.ctrl)/groupWidth {
+	if wantGroups > len(t.groups) {
 		t.rehash(wantGroups, t.deadBytes > 0)
 	}
 }
@@ -207,35 +340,38 @@ func (t *Table[V]) Reserve(n int) {
 // if key was already present. Key bytes are copied into the internal arena on
 // insert; overwrites update the value in place without growing the arena.
 func (t *Table[V]) Put(key []byte, val V) (prev V, replaced bool) {
-	if len(t.ctrl) == 0 {
+	if len(t.groups) == 0 {
 		t.init(1, max(len(key), 64))
 	}
 	h := hashBytes(key)
 	tag := h2Tag(h)
 	gIdx := h & t.groupMask
 	step := uint64(0)
-	insertSlot := -1
+	insertGroup := -1
+	insertLane := 0
 	insertFromEmpty := false
+	arena := t.arena
+	klen := len(key)
 
 	for {
-		base := int(gIdx) * groupWidth
-		g := binary.LittleEndian.Uint64(t.ctrl[base:])
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
 
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
-			slot := base + (bits.TrailingZeros64(m) >> 3)
-			e := &t.entries[slot]
-			if e.hash == h && int(e.len) == len(key) && bytes.Equal(t.arena[e.off:e.off+e.len], key) {
+			lane := bits.TrailingZeros64(m) >> 3
+			e := &grp.entries[lane]
+			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == string(key) {
 				prev = e.val
 				e.val = val
 				return prev, true
 			}
 		}
 
-		if insertSlot < 0 {
+		if insertGroup < 0 {
 			if avail := matchEmptyOrDeleted(g); avail != 0 {
-				bit := bits.TrailingZeros64(avail) >> 3
-				insertSlot = base + bit
-				insertFromEmpty = t.ctrl[insertSlot] == ctrlEmpty
+				insertGroup = int(gIdx)
+				insertLane = bits.TrailingZeros64(avail) >> 3
+				insertFromEmpty = uint8(g>>(uint(insertLane)<<3)) == ctrlEmpty
 			}
 		}
 
@@ -246,22 +382,18 @@ func (t *Table[V]) Put(key []byte, val V) (prev V, replaced bool) {
 		gIdx = (gIdx + step) & t.groupMask
 	}
 
-	if insertFromEmpty && t.growthLeft == 0 {
-		t.growOrCompact()
-		return t.insertUnique(h, tag, key, val), false
-	}
-	if insertSlot < 0 {
+	if (insertFromEmpty && t.growthLeft == 0) || insertGroup < 0 {
 		t.growOrCompact()
 		return t.insertUnique(h, tag, key, val), false
 	}
 
-	off, klen := t.appendKey(key)
-	t.ctrl[insertSlot] = tag
-	t.entries[insertSlot] = entry[V]{
-		hash: h,
-		off:  off,
-		len:  klen,
-		val:  val,
+	off, kLen := t.appendKey(key)
+	grp := &t.groups[insertGroup]
+	setCtrlWord(&grp.ctrl, insertLane, tag)
+	grp.entries[insertLane] = entry[V]{
+		off: off,
+		len: kLen,
+		val: val,
 	}
 	t.len++
 	if insertFromEmpty {
@@ -277,14 +409,14 @@ func (t *Table[V]) insertUnique(h uint64, tag uint8, key []byte, val V) (zero V)
 	gIdx := h & t.groupMask
 	step := uint64(0)
 	for {
-		base := int(gIdx) * groupWidth
-		g := binary.LittleEndian.Uint64(t.ctrl[base:])
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
 		if avail := matchEmptyOrDeleted(g); avail != 0 {
-			slot := base + (bits.TrailingZeros64(avail) >> 3)
-			fromEmpty := t.ctrl[slot] == ctrlEmpty
+			lane := bits.TrailingZeros64(avail) >> 3
+			fromEmpty := uint8(g>>(uint(lane)<<3)) == ctrlEmpty
 			off, klen := t.appendKey(key)
-			t.ctrl[slot] = tag
-			t.entries[slot] = entry[V]{hash: h, off: off, len: klen, val: val}
+			setCtrlWord(&grp.ctrl, lane, tag)
+			grp.entries[lane] = entry[V]{off: off, len: klen, val: val}
 			t.len++
 			if fromEmpty {
 				t.growthLeft--
@@ -307,37 +439,40 @@ func (t *Table[V]) appendKey(key []byte) (uint32, uint32) {
 	} else if len(t.arena)+len(key) > cap(t.arena) && t.deadBytes > len(t.arena)/2 && t.deadBytes >= minCompactDeadBytes {
 		t.compactArena()
 	}
+	if t.backend != nil && len(t.arena)+len(key) > cap(t.arena) {
+		t.arena, t.arenaReg = growArenaSlice(t.backend, t.arena, t.arenaReg, len(key))
+	}
 	off := uint32(len(t.arena))
 	t.arena = append(t.arena, key...)
 	return off, uint32(len(key))
 }
 
 func (t *Table[V]) compactArena() {
-	liveBytes := len(t.arena) - t.deadBytes
-	if liveBytes < 0 {
-		liveBytes = 0
-	}
-	newArena := make([]byte, 0, liveBytes)
-	for base := 0; base < len(t.ctrl); base += groupWidth {
-		g := binary.LittleEndian.Uint64(t.ctrl[base:])
-		for m := ^g & hiBits; m != 0; m &= m - 1 {
-			slot := base + (bits.TrailingZeros64(m) >> 3)
-			e := &t.entries[slot]
+	liveBytes := max(len(t.arena)-t.deadBytes, 0)
+	newArena, newReg := allocArenaSlice(t.backend, liveBytes)
+	for gi := range t.groups {
+		grp := &t.groups[gi]
+		for m := ^grp.ctrl & hiBits; m != 0; m &= m - 1 {
+			e := &grp.entries[bits.TrailingZeros64(m)>>3]
 			newOff := uint32(len(newArena))
 			newArena = append(newArena, t.arena[e.off:e.off+e.len]...)
 			e.off = newOff
 		}
 	}
+	if t.arenaReg != nil {
+		_ = t.arenaReg.Close()
+	}
 	t.arena = newArena
+	t.arenaReg = newReg
 	t.deadBytes = 0
 }
 
 func (t *Table[V]) growOrCompact() {
-	numGroups := len(t.ctrl) / groupWidth
+	numGroups := len(t.groups)
 	compactArena := t.deadBytes > len(t.arena)/2 && t.deadBytes >= minCompactDeadBytes
 	// If live occupancy is <= 50%, tombstones exhausted growthLeft; rehash in
 	// place at the same capacity to reclaim tombstones without growing.
-	if t.len*2 <= len(t.ctrl) {
+	if t.len*2 <= numGroups*groupWidth {
 		t.rehash(numGroups, compactArena || t.deadBytes > 0)
 		return
 	}
@@ -345,47 +480,40 @@ func (t *Table[V]) growOrCompact() {
 }
 
 func (t *Table[V]) rehash(newGroups int, compactArena bool) {
-	oldCtrl := t.ctrl
-	oldEntries := t.entries
+	oldGroups := t.groups
 	oldArena := t.arena
 
 	newCap := newGroups * groupWidth
-	newCtrl := make([]byte, newCap)
-	fillEmpty(newCtrl)
-	newEntries := make([]entry[V], newCap)
+	dst := make([]group[V], newGroups)
+	fillEmptyGroups(dst)
 	newMask := uint64(newGroups - 1)
 
-	var newArena []byte
+	newArena, newReg := oldArena, t.arenaReg
 	if compactArena {
-		liveBytes := len(oldArena) - t.deadBytes
-		if liveBytes < 0 {
-			liveBytes = 0
-		}
-		newArena = make([]byte, 0, liveBytes)
-	} else {
-		newArena = oldArena
+		liveBytes := max(len(oldArena)-t.deadBytes, 0)
+		newArena, newReg = allocArenaSlice(t.backend, liveBytes)
 	}
 
-	for base := 0; base < len(oldCtrl); base += groupWidth {
-		g := binary.LittleEndian.Uint64(oldCtrl[base:])
-		for m := ^g & hiBits; m != 0; m &= m - 1 {
-			oldSlot := base + (bits.TrailingZeros64(m) >> 3)
-			e := oldEntries[oldSlot]
+	for gi := range oldGroups {
+		og := &oldGroups[gi]
+		for m := ^og.ctrl & hiBits; m != 0; m &= m - 1 {
+			e := og.entries[bits.TrailingZeros64(m)>>3]
+			key := oldArena[e.off : e.off+e.len]
+			h := hashBytes(key)
 			if compactArena {
 				newOff := uint32(len(newArena))
-				newArena = append(newArena, oldArena[e.off:e.off+e.len]...)
+				newArena = append(newArena, key...)
 				e.off = newOff
 			}
-			tag := h2Tag(e.hash)
-			gIdx := e.hash & newMask
+			tag := h2Tag(h)
+			gIdx := h & newMask
 			step := uint64(0)
 			for {
-				nb := int(gIdx) * groupWidth
-				ng := binary.LittleEndian.Uint64(newCtrl[nb:])
-				if emp := matchEmpty(ng); emp != 0 {
-					ns := nb + (bits.TrailingZeros64(emp) >> 3)
-					newCtrl[ns] = tag
-					newEntries[ns] = e
+				ng := &dst[gIdx]
+				if emp := matchEmpty(ng.ctrl); emp != 0 {
+					lane := bits.TrailingZeros64(emp) >> 3
+					setCtrlWord(&ng.ctrl, lane, tag)
+					ng.entries[lane] = e
 					break
 				}
 				step++
@@ -394,9 +522,12 @@ func (t *Table[V]) rehash(newGroups int, compactArena bool) {
 		}
 	}
 
-	t.ctrl = newCtrl
-	t.entries = newEntries
+	if compactArena && t.arenaReg != nil {
+		_ = t.arenaReg.Close()
+	}
+	t.groups = dst
 	t.arena = newArena
+	t.arenaReg = newReg
 	t.growthLeft = maxLoad(newCap) - t.len
 	t.groupMask = newMask
 	if compactArena {
@@ -404,54 +535,92 @@ func (t *Table[V]) rehash(newGroups int, compactArena bool) {
 	}
 }
 
-func (t *Table[V]) findSlot(key []byte) int {
+// Get returns the value associated with key and true if present.
+func (t *Table[V]) Get(key []byte) (val V, ok bool) {
 	if t.len == 0 {
-		return -1
+		return val, false
 	}
 	h := hashBytes(key)
 	tag := h2Tag(h)
-	gIdx := h & t.groupMask
+	mask := t.groupMask
+	gIdx := h & mask
+	arena := t.arena
+	klen := len(key)
 	step := uint64(0)
 	for {
-		base := int(gIdx) * groupWidth
-		g := binary.LittleEndian.Uint64(t.ctrl[base:])
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
-			slot := base + (bits.TrailingZeros64(m) >> 3)
-			e := &t.entries[slot]
-			if e.hash == h && int(e.len) == len(key) && bytes.Equal(t.arena[e.off:e.off+e.len], key) {
-				return slot
+			e := &grp.entries[bits.TrailingZeros64(m)>>3]
+			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == string(key) {
+				return e.val, true
 			}
 		}
 		if matchEmpty(g) != 0 {
-			return -1
+			return val, false
 		}
 		step++
-		gIdx = (gIdx + step) & t.groupMask
+		gIdx = (gIdx + step) & mask
 	}
-}
-
-// Get returns the value associated with key and true if present.
-func (t *Table[V]) Get(key []byte) (val V, ok bool) {
-	slot := t.findSlot(key)
-	if slot < 0 {
-		return val, false
-	}
-	return t.entries[slot].val, true
 }
 
 // GetPtr returns a pointer to the stored value for in-place updates.
 // The pointer is invalidated by any Put that grows/rehashes, Delete of key, or Reset.
 func (t *Table[V]) GetPtr(key []byte) (*V, bool) {
-	slot := t.findSlot(key)
-	if slot < 0 {
+	if t.len == 0 {
 		return nil, false
 	}
-	return &t.entries[slot].val, true
+	h := hashBytes(key)
+	tag := h2Tag(h)
+	mask := t.groupMask
+	gIdx := h & mask
+	arena := t.arena
+	klen := len(key)
+	step := uint64(0)
+	for {
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
+		for m := matchH2(g, tag); m != 0; m &= m - 1 {
+			e := &grp.entries[bits.TrailingZeros64(m)>>3]
+			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == string(key) {
+				return &e.val, true
+			}
+		}
+		if matchEmpty(g) != 0 {
+			return nil, false
+		}
+		step++
+		gIdx = (gIdx + step) & mask
+	}
 }
 
 // Has reports whether key is present in the table.
 func (t *Table[V]) Has(key []byte) bool {
-	return t.findSlot(key) >= 0
+	if t.len == 0 {
+		return false
+	}
+	h := hashBytes(key)
+	tag := h2Tag(h)
+	mask := t.groupMask
+	gIdx := h & mask
+	arena := t.arena
+	klen := len(key)
+	step := uint64(0)
+	for {
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
+		for m := matchH2(g, tag); m != 0; m &= m - 1 {
+			e := &grp.entries[bits.TrailingZeros64(m)>>3]
+			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == string(key) {
+				return true
+			}
+		}
+		if matchEmpty(g) != 0 {
+			return false
+		}
+		step++
+		gIdx = (gIdx + step) & mask
+	}
 }
 
 // Delete removes key from the table, returning its previous value and true if
@@ -462,31 +631,36 @@ func (t *Table[V]) Delete(key []byte) (prev V, deleted bool) {
 	}
 	h := hashBytes(key)
 	tag := h2Tag(h)
-	gIdx := h & t.groupMask
+	mask := t.groupMask
+	gIdx := h & mask
+	arena := t.arena
+	klen := len(key)
 	step := uint64(0)
 	for {
-		base := int(gIdx) * groupWidth
-		g := binary.LittleEndian.Uint64(t.ctrl[base:])
+		grp := &t.groups[gIdx]
+		g := grp.ctrl
 		for m := matchH2(g, tag); m != 0; m &= m - 1 {
-			slot := base + (bits.TrailingZeros64(m) >> 3)
-			e := &t.entries[slot]
-			if e.hash == h && int(e.len) == len(key) && bytes.Equal(t.arena[e.off:e.off+e.len], key) {
+			lane := bits.TrailingZeros64(m) >> 3
+			e := &grp.entries[lane]
+			if int(e.len) == klen && string(arena[e.off:e.off+e.len]) == string(key) {
 				prev = e.val
 				t.deadBytes += int(e.len)
-				var zero V
-				e.val = zero
+				if t.hasPtr {
+					var zero V
+					e.val = zero
+				}
 				if matchEmpty(g) != 0 {
-					t.ctrl[slot] = ctrlEmpty
+					setCtrlWord(&grp.ctrl, lane, ctrlEmpty)
 					t.growthLeft++
 				} else {
-					t.ctrl[slot] = ctrlDeleted
+					setCtrlWord(&grp.ctrl, lane, ctrlDeleted)
 				}
 				t.len--
 				if t.len == 0 {
-					fillEmpty(t.ctrl)
+					fillEmptyGroups(t.groups)
 					t.arena = t.arena[:0]
 					t.deadBytes = 0
-					t.growthLeft = maxLoad(len(t.ctrl))
+					t.growthLeft = maxLoad(len(t.groups) * groupWidth)
 				}
 				return prev, true
 			}
@@ -495,7 +669,7 @@ func (t *Table[V]) Delete(key []byte) (prev V, deleted bool) {
 			return prev, false
 		}
 		step++
-		gIdx = (gIdx + step) & t.groupMask
+		gIdx = (gIdx + step) & mask
 	}
 }
 
@@ -506,11 +680,10 @@ func (t *Table[V]) Iterate(fn func(key []byte, val V) bool) {
 	if t.len == 0 {
 		return
 	}
-	for base := 0; base < len(t.ctrl); base += groupWidth {
-		g := binary.LittleEndian.Uint64(t.ctrl[base:])
-		for m := ^g & hiBits; m != 0; m &= m - 1 {
-			slot := base + (bits.TrailingZeros64(m) >> 3)
-			e := &t.entries[slot]
+	for gi := range t.groups {
+		grp := &t.groups[gi]
+		for m := ^grp.ctrl & hiBits; m != 0; m &= m - 1 {
+			e := &grp.entries[bits.TrailingZeros64(m)>>3]
 			if !fn(t.arena[e.off:e.off+e.len:e.off+e.len], e.val) {
 				return
 			}
@@ -521,10 +694,15 @@ func (t *Table[V]) Iterate(fn func(key []byte, val V) bool) {
 // KeyAt returns the key stored at raw slot idx if occupied, or nil otherwise.
 // The returned slice aliases the internal arena.
 func (t *Table[V]) KeyAt(idx int) []byte {
-	if idx < 0 || idx >= len(t.ctrl) || t.ctrl[idx] >= ctrlEmpty {
+	if idx < 0 || idx >= len(t.groups)*groupWidth {
 		return nil
 	}
-	e := &t.entries[idx]
+	grp := &t.groups[idx>>3]
+	lane := idx & 7
+	if uint8(grp.ctrl>>(uint(lane)<<3)) >= ctrlEmpty {
+		return nil
+	}
+	e := &grp.entries[lane]
 	return t.arena[e.off : e.off+e.len : e.off+e.len]
 }
 
@@ -532,4 +710,4 @@ func (t *Table[V]) KeyAt(idx int) []byte {
 func (t *Table[V]) ArenaBytes() int { return len(t.arena) }
 
 // SlotCount returns the number of backing slots in the table.
-func (t *Table[V]) SlotCount() int { return len(t.ctrl) }
+func (t *Table[V]) SlotCount() int { return len(t.groups) * groupWidth }

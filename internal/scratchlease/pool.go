@@ -2,7 +2,11 @@
 // A checked-out buffer always belongs to a single caller.
 package scratchlease
 
-import "sync/atomic"
+import (
+	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
+)
 
 type poolSlot[T any] struct {
 	ptr atomic.Pointer[T]
@@ -62,10 +66,16 @@ func (l *WithFirst[T]) Acquire() *T {
 }
 
 func (l *WithFirst[T]) Release(b *T) {
+	if b == nil {
+		memlife.RecordDoubleFree(memlife.TagScratchLease)
+		return
+	}
 	var zero T
 	*b = zero
 	if b == &l.first {
-		l.busy.Store(false)
+		if !l.busy.CompareAndSwap(true, false) {
+			memlife.RecordDoubleFree(memlife.TagScratchLease)
+		}
 	} else {
 		l.spare.Put(b)
 	}
