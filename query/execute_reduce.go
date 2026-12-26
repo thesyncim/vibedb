@@ -83,28 +83,17 @@ func (p *plan) compareRows(ctx *execCtx, a, b int) int {
 }
 
 func (p *plan) runAggregateDenseInto(dst *Result, ctx *execCtx, w *Workspace) error {
-	w.accs = resize(w.accs, len(p.columns))
-	resetAggs(w.accs)
-	if err := p.accumulateColumnBatch(w.accs, ctx, nil, true, &w.aggregateBudget, w); err != nil {
-		return err
-	}
-	rows := 1
-	if p.hasLimit && p.limit == 0 {
-		rows = 0
-	}
-	if err := prepareResult(dst, p, rows); err != nil {
-		return err
-	}
-	if rows != 0 {
-		return p.fillAggregateCells(dst, 0, w.accs, nil, w)
-	}
-	return nil
+	return p.runAggregateMode(dst, ctx, nil, true, w)
 }
 
 func (p *plan) runAggregateInto(dst *Result, ctx *execCtx, selected []int, w *Workspace) error {
+	return p.runAggregateMode(dst, ctx, selected, false, w)
+}
+
+func (p *plan) runAggregateMode(dst *Result, ctx *execCtx, selected []int, dense bool, w *Workspace) error {
 	w.accs = resize(w.accs, len(p.columns))
 	resetAggs(w.accs)
-	if err := p.accumulateColumnBatch(w.accs, ctx, selected, false, &w.aggregateBudget, w); err != nil {
+	if err := p.accumulateColumnBatch(w.accs, ctx, selected, dense, &w.aggregateBudget, w); err != nil {
 		return err
 	}
 	rows := 1

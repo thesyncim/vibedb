@@ -158,27 +158,26 @@ func appendCanonicalStatScalar(dst []byte, v scalar) ([]byte, bool) {
 func columnEqualitySelectivity(col planner.ColumnStatistic, val scalar, present bool) (sel, mcvFreq float64) {
 	distinct := col.Distinct().Value
 	mcvFreq = columnMaxMCVFreq(col)
-	if col.MostCommonCount() == 0 || !present {
-		nonNull := max(0.0, 1.0-col.NullFraction())
-		if nonNull == 0 {
-			return 0, mcvFreq
+	if col.MostCommonCount() > 0 && present {
+		var buf [128]byte
+		if canonical, ok := appendCanonicalStatScalar(buf[:0], val); ok {
+			est := col.EqualitySelectivityEstimateBytes(canonical)
+			if est.Lower == est.Upper && est.Value > 0 {
+				mcvFreq = est.Value
+			}
+			return min(1.0, max(0.0, est.Value)), mcvFreq
 		}
-		return min(1.0, nonNull/max(1.0, distinct)), mcvFreq
 	}
-	var buf [128]byte
-	canonical, ok := appendCanonicalStatScalar(buf[:0], val)
-	if !ok {
-		nonNull := max(0.0, 1.0-col.NullFraction())
-		if nonNull == 0 {
-			return 0, mcvFreq
-		}
-		return min(1.0, nonNull/max(1.0, distinct)), mcvFreq
+	nonNull := max(0.0, 1.0-col.NullFraction())
+	if nonNull == 0 {
+		return 0, mcvFreq
 	}
-	est := col.EqualitySelectivityEstimateBytes(canonical)
-	if est.Lower == est.Upper && est.Value > 0 {
-		mcvFreq = est.Value
-	}
-	return min(1.0, max(0.0, est.Value)), mcvFreq
+	return min(1.0, nonNull/max(1.0, distinct)), mcvFreq
+}
+
+func isEmptyRange(span store.IndexRange, lower, upper scalar) bool {
+	cmp := compareScalar(lower, upper)
+	return cmp > 0 || (cmp == 0 && (!span.LowerInclusive || !span.UpperInclusive))
 }
 
 func columnRangeSelectivity(
@@ -196,11 +195,8 @@ func columnRangeSelectivity(
 		return 0
 	}
 	if col.HistogramCount() == 0 {
-		if closed {
-			cmp := compareScalar(lowerScalar, upperScalar)
-			if cmp > 0 || (cmp == 0 && (!span.LowerInclusive || !span.UpperInclusive)) {
-				return 1e-9
-			}
+		if closed && isEmptyRange(span, lowerScalar, upperScalar) {
+			return 1e-9
 		}
 		return defaultSel * nonNull
 	}
@@ -224,8 +220,7 @@ func columnRangeSelectivity(
 
 	switch {
 	case closed && hasLo && hasHi:
-		cmp := compareScalar(lowerScalar, upperScalar)
-		if cmp > 0 || (cmp == 0 && (!span.LowerInclusive || !span.UpperInclusive)) {
+		if isEmptyRange(span, lowerScalar, upperScalar) {
 			return 1e-9
 		}
 		sel := hiSel - loSel
@@ -349,11 +344,8 @@ func scoreRange(
 		score.distinct = col.Distinct().Value
 		score.mcvFreq = columnMaxMCVFreq(col)
 		score.selectivity = columnRangeSelectivity(col, span, lowerScalar, upperScalar)
-	} else if closed {
-		cmp := compareScalar(lowerScalar, upperScalar)
-		if cmp > 0 || (cmp == 0 && (!span.LowerInclusive || !span.UpperInclusive)) {
-			score.selectivity = 1e-9
-		}
+	} else if closed && isEmptyRange(span, lowerScalar, upperScalar) {
+		score.selectivity = 1e-9
 	}
 	return score
 }
@@ -451,6 +443,10 @@ func scoreCompoundPlan(
 		}
 	}
 	if plan.hasRange && plan.prefixLen < int(plan.index.ColumnCount) {
+		rangeSel := 0.33
+		if plan.span.HasLower && plan.span.HasUpper {
+			rangeSel = 0.25
+		}
 		rangePath := plan.index.Columns[plan.prefixLen]
 		if col, ok := lookupColumnStat(stats, rangePath); ok {
 			anyStat = true
@@ -460,17 +456,10 @@ func scoreCompoundPlan(
 			}
 			_, loScalar, hiScalar, okBounds := p.findRangeBoundsWithScalars(rangePath, paths, w)
 			if okBounds {
-				prodSel *= columnRangeSelectivity(col, plan.span, loScalar, hiScalar)
-			} else if plan.span.HasLower && plan.span.HasUpper {
-				prodSel *= 0.25
-			} else {
-				prodSel *= 0.33
+				rangeSel = columnRangeSelectivity(col, plan.span, loScalar, hiScalar)
 			}
-		} else if plan.span.HasLower && plan.span.HasUpper {
-			prodSel *= 0.25
-		} else {
-			prodSel *= 0.33
 		}
+		prodSel *= rangeSel
 	}
 	if anyStat {
 		score.distinct = distinctProd

@@ -137,36 +137,10 @@ func (ctx *execCtx) materializeSnapshot(p *plan, snapshot store.Snapshot, select
 		return selected, nil
 	}
 	selected = p.truncateEarly(selected)
-	rows := w.lateStoreRows[:0]
-	if compact {
-		if w.cancel == nil {
-			for _, row := range selected {
-				rows = append(rows, w.storeRows[row])
-			}
-		} else {
-			for i, row := range selected {
-				if err := cancellationCheckpoint(w.cancel, i); err != nil {
-					return nil, err
-				}
-				rows = append(rows, w.storeRows[row])
-			}
-		}
-	} else {
-		// An uncompacted scan numbered its rows by position in the snapshot's
-		// live chunk/slot order, which is exactly the order AppendPointer
-		// produced them in and exactly the order the live masks enumerate. The
-		// masks are therefore the map from scan ordinal back to address.
-		w.liveMasks = snapshot.AppendLiveMasks(w.liveMasks[:0])
-		if err := w.checkCanceled(); err != nil {
-			return nil, err
-		}
-		var err error
-		rows, err = appendMaskLocations(rows, w.liveMasks, selected, w.cancel)
-		if err != nil {
-			return nil, err
-		}
+	rows, err := ctx.locateSelected(snapshot, selected, compact, w)
+	if err != nil {
+		return nil, err
 	}
-	w.lateStoreRows = rows
 	if err := ctx.extractSnapshotValues(p, snapshot, p.lateCols, rows, true, &w.lateText, w); err != nil {
 		return nil, err
 	}
@@ -360,29 +334,7 @@ func (ctx *execCtx) extractSnapshotValues(p *plan, snapshot store.Snapshot, cols
 		if err := cancellationCheckpoint(w.cancel, at); err != nil {
 			return err
 		}
-		var raws []vibejson.RawValue
-		var err error
-		cp := p.valuePaths[c]
-		switch {
-		// A single top-level field goes through the fused shape-routed column
-		// primitive, in both the dense and the gathered phase, exactly as the
-		// Segment backend's rawColumn does. That is not only the faster read:
-		// the pointer walk and the field primitive disagree on a document
-		// whose root is an array, where a named pointer token is a pointer
-		// error and an absent member is simply absent. Routing every
-		// extraction of a single field through one primitive is what keeps a
-		// query's result — and whether it reports an error at all —
-		// independent of how much of the table the planner chose to
-		// read, which block pruning and late materialization now both vary.
-		case cp.single && gather:
-			raws = snapshot.AppendFieldRows(w.raws[c][:0], rows, cp.name, &ctx.cache)
-		case cp.single:
-			raws = snapshot.AppendField(w.raws[c][:0], cp.name, &ctx.cache)
-		case gather:
-			raws, err = snapshot.AppendPointerRows(w.raws[c][:0], rows, cp.pointerForStore())
-		default:
-			raws, err = snapshot.AppendPointer(w.raws[c][:0], cp.pointerForStore())
-		}
+		raws, err := ctx.rawSnapshotColumn(w.raws[c][:0], snapshot, p.valuePaths[c], rows, gather)
 		if err != nil {
 			return err
 		}
@@ -433,6 +385,26 @@ func escapedTextBytesCancelable(raws []vibejson.RawValue, cancel *CancelFlag) (i
 	return need, nil
 }
 
+func (ctx *execCtx) classifyDenseCol(p *plan, c int, raws []vibejson.RawValue, denseReady bool, cancel *CancelFlag) (skip bool, err error) {
+	_, skipScalar := p.columnBatchValueColMode(c)
+	cb := ctx.ensureCB()
+	cb.denseCols = resize(cb.denseCols, len(p.valuePaths))
+	if denseReady && cb.denseCols[c].valid {
+		return skipScalar, nil
+	}
+	cb.denseCols[c].valid = false
+	d, ok, err := classifyDenseIntColumn(cb.denseCols[c], raws, cancel)
+	cb.denseCols[c] = d
+	if err != nil {
+		return false, err
+	}
+	if ok && skipScalar {
+		ctx.values[c] = ctx.values[c][:0]
+		return true, nil
+	}
+	return false, nil
+}
+
 func (ctx *execCtx) classifyColumns(p *plan, cols []int, text *[]byte, textNeed int, denseReady bool, w *Workspace) error {
 	if err := w.joinPairBudget.admitText(textNeed); err != nil {
 		return err
@@ -447,23 +419,10 @@ func (ctx *execCtx) classifyColumns(p *plan, cols []int, text *[]byte, textNeed 
 	if w.cancel == nil {
 		for _, c := range cols {
 			raws := w.raws[c]
-			if populateDense, skipScalar := p.columnBatchValueColMode(c); populateDense {
-				cb := ctx.ensureCB()
-				cb.denseCols = resize(cb.denseCols, len(p.valuePaths))
-				if denseReady && cb.denseCols[c].valid {
-					if skipScalar {
-						skippedAny = true
-						continue
-					}
-				} else {
-					cb.denseCols[c].valid = false
-					d, ok, _ := classifyDenseIntColumn(cb.denseCols[c], raws, nil)
-					cb.denseCols[c] = d
-					if ok && skipScalar {
-						ctx.values[c] = ctx.values[c][:0]
-						skippedAny = true
-						continue
-					}
+			if populateDense, _ := p.columnBatchValueColMode(c); populateDense {
+				if skip, _ := ctx.classifyDenseCol(p, c, raws, denseReady, nil); skip {
+					skippedAny = true
+					continue
 				}
 			} else {
 				ctx.invalidateDenseCol(c)
@@ -477,26 +436,14 @@ func (ctx *execCtx) classifyColumns(p *plan, cols []int, text *[]byte, textNeed 
 	} else {
 		for _, c := range cols {
 			raws := w.raws[c]
-			if populateDense, skipScalar := p.columnBatchValueColMode(c); populateDense {
-				cb := ctx.ensureCB()
-				cb.denseCols = resize(cb.denseCols, len(p.valuePaths))
-				if denseReady && cb.denseCols[c].valid {
-					if skipScalar {
-						skippedAny = true
-						continue
-					}
-				} else {
-					cb.denseCols[c].valid = false
-					d, ok, err := classifyDenseIntColumn(cb.denseCols[c], raws, w.cancel)
-					cb.denseCols[c] = d
-					if err != nil {
-						return err
-					}
-					if ok && skipScalar {
-						ctx.values[c] = ctx.values[c][:0]
-						skippedAny = true
-						continue
-					}
+			if populateDense, _ := p.columnBatchValueColMode(c); populateDense {
+				skip, err := ctx.classifyDenseCol(p, c, raws, denseReady, w.cancel)
+				if err != nil {
+					return err
+				}
+				if skip {
+					skippedAny = true
+					continue
 				}
 			} else {
 				ctx.invalidateDenseCol(c)
@@ -553,25 +500,7 @@ func (ctx *execCtx) extractSnapshotNumCols(p *plan, snapshot store.Snapshot, col
 		if err := cancellationCheckpoint(w.cancel, at); err != nil {
 			return err
 		}
-		cp := p.numPaths[i]
-		var raws []vibejson.RawValue
-		var err error
-		switch {
-		case cp.single && gather:
-			// The field primitive rather than the pointer walk, for the reason
-			// on AppendFieldRows — a
-			// document whose root is an array makes a named pointer token an
-			// error and a named member merely absent, and which of those a
-			// query sees must not depend on how many rows the planner decided
-			// to read.
-			raws = snapshot.AppendFieldRows(w.numRaws[:0], rows, cp.name, &ctx.cache)
-		case cp.single:
-			raws = snapshot.AppendField(w.numRaws[:0], cp.name, &ctx.cache)
-		case gather:
-			raws, err = snapshot.AppendPointerRows(w.numRaws[:0], rows, cp.pointerForStore())
-		default:
-			raws, err = snapshot.AppendPointer(w.numRaws[:0], cp.pointerForStore())
-		}
+		raws, err := ctx.rawSnapshotColumn(w.numRaws[:0], snapshot, p.numPaths[i], rows, gather)
 		if err != nil {
 			return err
 		}
@@ -585,6 +514,26 @@ func (ctx *execCtx) extractSnapshotNumCols(p *plan, snapshot store.Snapshot, col
 		}
 	}
 	return nil
+}
+
+// rawSnapshotColumn is rawColumn over a heap snapshot. A single top-level
+// field goes through the fused shape-routed column primitive in both the dense
+// and gathered phases: the pointer walk and the field primitive disagree on a
+// document whose root is an array, where a named pointer token is a pointer
+// error and an absent member is simply absent. Routing every single-field
+// extraction through one primitive keeps results independent of how much of
+// the table the planner chose to read.
+func (ctx *execCtx) rawSnapshotColumn(dst []vibejson.RawValue, snapshot store.Snapshot, cp compiledPath, rows []store.Location, gather bool) ([]vibejson.RawValue, error) {
+	if gather {
+		if cp.single {
+			return snapshot.AppendFieldRows(dst, rows, cp.name, &ctx.cache), nil
+		}
+		return snapshot.AppendPointerRows(dst, rows, cp.pointerForStore())
+	}
+	if cp.single {
+		return snapshot.AppendField(dst, cp.name, &ctx.cache), nil
+	}
+	return snapshot.AppendPointer(dst, cp.pointerForStore())
 }
 
 // rawColumn reads one value column, either as a fused sequential pass over
