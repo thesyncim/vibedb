@@ -44,8 +44,17 @@ func CompareOrderedCells(a, b *Cell, order ExchangeOrderKey) int {
 }
 
 // ExchangeWindow returns the [from, to) slice bounds for OFFSET and LIMIT within
-// a total of rows rows.
+// a total of rows rows. Negative inputs are clamped to 0.
 func ExchangeWindow(rows, offset, limit int, hasLimit bool) (from, to int) {
+	if rows <= 0 {
+		return 0, 0
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if limit < 0 {
+		limit = 0
+	}
 	from = min(offset, rows)
 	if hasLimit && limit < rows-from {
 		return from, from + limit
@@ -198,7 +207,11 @@ func (m *ExchangeMerger) ReplaceTop(cols [][]Cell, rowCount int) {
 	}
 	base := m.keyBase[runIdx]
 	for k, key := range m.order {
-		m.keyCols[base+k] = cols[key.Column]
+		if key.Column >= 0 && key.Column < len(cols) {
+			m.keyCols[base+k] = cols[key.Column]
+		} else {
+			m.keyCols[base+k] = nil
+		}
 	}
 	if len(m.heap) > 1 {
 		m.siftDown(0)
@@ -267,13 +280,16 @@ func (m *ExchangeMerger) MaterializeColumn(dst []Cell, col int, picks []Exchange
 	} else {
 		dst = dst[:len(picks)]
 	}
+	if len(picks) == 0 {
+		return dst
+	}
 	if cap(m.colsBuf) < len(m.runs) {
 		m.colsBuf = make([][]Cell, len(m.runs))
 	} else {
 		m.colsBuf = m.colsBuf[:len(m.runs)]
 	}
 	for i := range m.runs {
-		if m.runs[i].Len > 0 {
+		if m.runs[i].Len > 0 && col >= 0 && col < len(m.runs[i].Cols) {
 			m.colsBuf[i] = m.runs[i].Cols[col]
 		} else {
 			m.colsBuf[i] = nil
@@ -287,6 +303,13 @@ func (m *ExchangeMerger) MaterializeColumn(dst []Cell, col int, picks []Exchange
 
 func (m *ExchangeMerger) runLess(aIdx, bIdx int) bool {
 	ra, rb := &m.runs[aIdx], &m.runs[bIdx]
+	if m.numKeys == 1 {
+		c := CompareOrderedCells(&m.keyCols[aIdx][ra.Pos], &m.keyCols[bIdx][rb.Pos], m.order[0])
+		if c != 0 {
+			return c < 0
+		}
+		return ra.ID < rb.ID
+	}
 	baseA, baseB := m.keyBase[aIdx], m.keyBase[bIdx]
 	pa, pb := ra.Pos, rb.Pos
 	for k := range m.order {
@@ -356,18 +379,49 @@ func ExchangeTopKPositions(
 		out = make([]int, count)
 	}
 	for i, key := range order {
-		keys[i] = cols[key.Column]
+		if key.Column >= 0 && key.Column < len(cols) {
+			keys[i] = cols[key.Column]
+		} else {
+			keys[i] = nil
+		}
 	}
 	for i := range out {
 		out[i] = i
 	}
-	cmp := func(a, b int) int {
-		for i, cells := range keys {
-			if c := CompareOrderedCells(&cells[a], &cells[b], order[i]); c != 0 {
+	if len(order) == 0 {
+		return out
+	}
+	var cmp func(a, b int) int
+	if len(order) == 1 {
+		key0 := order[0]
+		cells0 := keys[0]
+		cmp = func(a, b int) int {
+			if c := CompareOrderedCells(&cells0[a], &cells0[b], key0); c != 0 {
 				return c
 			}
+			if a < b {
+				return -1
+			}
+			if a > b {
+				return 1
+			}
+			return 0
 		}
-		return a - b
+	} else {
+		cmp = func(a, b int) int {
+			for i, cells := range keys {
+				if c := CompareOrderedCells(&cells[a], &cells[b], order[i]); c != 0 {
+					return c
+				}
+			}
+			if a < b {
+				return -1
+			}
+			if a > b {
+				return 1
+			}
+			return 0
+		}
 	}
 	if count < rowCount {
 		for i := count/2 - 1; i >= 0; i-- {

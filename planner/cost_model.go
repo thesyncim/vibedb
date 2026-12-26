@@ -153,25 +153,68 @@ type CatalogFilter struct {
 }
 
 type catalogColFilterState struct {
-	path         string
-	hasEq        bool
-	eqVals       []string
-	hasUnboundEq bool
-	hasLo        bool
-	loVal        string
-	loInc        bool
-	hasHi        bool
-	hiVal        string
-	hiInc        bool
-	hasIsNull    bool
-	hasIsNotNull bool
-	hasStrict    bool
-	neqVals      []string
-	unboundNeq   int
-	likePats     []string
-	unboundLike  int
-	otherCount   int
-	rangeOther   int
+	path          string
+	hasEq         bool
+	eqSingle      string
+	eqVals        []string // non-nil only for multi-value IN/intersected domains
+	hasUnboundEq  bool
+	hasLo         bool
+	loVal         string
+	loInc         bool
+	hasHi         bool
+	hiVal         string
+	hiInc         bool
+	hasIsNull     bool
+	hasIsNotNull  bool
+	hasStrict     bool
+	hasNeqSingle  bool
+	neqSingle     string
+	neqVals       []string // extra NEQ values beyond neqSingle
+	unboundNeq    int
+	hasLikeSingle bool
+	likeSingle    string
+	likePats      []string // extra LIKE patterns beyond likeSingle
+	unboundLike   int
+	otherCount    int
+	rangeOther    int
+}
+
+func (st *catalogColFilterState) excludedByNeq(v string) bool {
+	if st.hasNeqSingle && equalCanonicalScalars(v, st.neqSingle) {
+		return true
+	}
+	for _, nv := range st.neqVals {
+		if equalCanonicalScalars(v, nv) {
+			return true
+		}
+	}
+	return false
+}
+
+func (st *catalogColFilterState) matchesAllLikes(v string) bool {
+	if !st.hasLikeSingle {
+		return true
+	}
+	decoded, ok := decodeCanonicalJSONString(v)
+	if !ok {
+		return true
+	}
+	matchOne := func(pat string) bool {
+		rawPat := pat
+		if dp, okP := decodeCanonicalJSONString(pat); okP {
+			rawPat = dp
+		}
+		return sqlLikeMatch(decoded, rawPat)
+	}
+	if !matchOne(st.likeSingle) {
+		return false
+	}
+	for _, pat := range st.likePats {
+		if !matchOne(pat) {
+			return false
+		}
+	}
+	return true
 }
 
 // EstimateTableSelectivity estimates the combined selectivity of filters over
@@ -200,6 +243,27 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 		return &cols[len(cols)-1]
 	}
 
+	applySingleEq := func(st *catalogColFilterState, raw string) bool {
+		c, err := CanonicalScalarJSON(raw)
+		if err != nil {
+			c = raw
+		}
+		if c == "null" {
+			return false
+		}
+		if !st.hasEq {
+			st.hasEq = true
+			st.eqSingle = c
+			return true
+		}
+		if len(st.eqVals) == 0 {
+			return equalCanonicalScalars(st.eqSingle, c)
+		}
+		one := [1]string{c}
+		st.eqVals = intersectCanonicalScalars(st.eqVals, one[:])
+		return len(st.eqVals) > 0
+	}
+
 	for _, f := range filters {
 		st := findOrAddCol(f.Path)
 		switch f.Op {
@@ -209,20 +273,42 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 				st.hasUnboundEq = true
 				continue
 			}
-			vals := f.Values
-			if len(vals) == 0 && f.LowerJSON != "" {
-				vals = []string{f.LowerJSON}
-			} else if len(vals) == 0 && f.UpperJSON != "" {
-				vals = []string{f.UpperJSON}
+			if len(f.Values) == 1 {
+				if !applySingleEq(st, f.Values[0]) {
+					return ExactEstimate(0)
+				}
+				continue
 			}
-			canon := canonicalizeNonNullScalars(vals)
+			if len(f.Values) == 0 {
+				raw := f.LowerJSON
+				if raw == "" {
+					raw = f.UpperJSON
+				}
+				if !applySingleEq(st, raw) {
+					return ExactEstimate(0)
+				}
+				continue
+			}
+			canon := canonicalizeNonNullScalars(f.Values)
 			if len(canon) == 0 {
 				// SQL `x = NULL` evaluates to UNKNOWN (never true).
 				return ExactEstimate(0)
 			}
+			if len(canon) == 1 {
+				if !applySingleEq(st, canon[0]) {
+					return ExactEstimate(0)
+				}
+				continue
+			}
 			if !st.hasEq {
 				st.hasEq = true
 				st.eqVals = canon
+			} else if len(st.eqVals) == 0 {
+				one := [1]string{st.eqSingle}
+				st.eqVals = intersectCanonicalScalars(canon, one[:])
+				if len(st.eqVals) == 0 {
+					return ExactEstimate(0)
+				}
 			} else {
 				st.eqVals = intersectCanonicalScalars(st.eqVals, canon)
 				if len(st.eqVals) == 0 {
@@ -231,13 +317,31 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 			}
 		case JoinFilterIn:
 			st.hasStrict = true
+			if len(f.Values) == 1 {
+				if !applySingleEq(st, f.Values[0]) {
+					return ExactEstimate(0)
+				}
+				continue
+			}
 			vals := canonicalizeNonNullScalars(f.Values)
 			if len(vals) == 0 {
 				return ExactEstimate(0)
 			}
+			if len(vals) == 1 {
+				if !applySingleEq(st, vals[0]) {
+					return ExactEstimate(0)
+				}
+				continue
+			}
 			if !st.hasEq {
 				st.hasEq = true
 				st.eqVals = vals
+			} else if len(st.eqVals) == 0 {
+				one := [1]string{st.eqSingle}
+				st.eqVals = intersectCanonicalScalars(vals, one[:])
+				if len(st.eqVals) == 0 {
+					return ExactEstimate(0)
+				}
 			} else {
 				st.eqVals = intersectCanonicalScalars(st.eqVals, vals)
 				if len(st.eqVals) == 0 {
@@ -298,7 +402,10 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 				if c, err := CanonicalScalarJSON(val); err == nil {
 					val = c
 				}
-				if !slices.Contains(st.neqVals, val) {
+				if !st.hasNeqSingle {
+					st.hasNeqSingle = true
+					st.neqSingle = val
+				} else if val != st.neqSingle && !slices.Contains(st.neqVals, val) {
 					st.neqVals = append(st.neqVals, val)
 				}
 			} else {
@@ -317,7 +424,12 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 			if isNullScalarJSON(pat) {
 				return ExactEstimate(0)
 			}
-			st.likePats = append(st.likePats, pat)
+			if !st.hasLikeSingle {
+				st.hasLikeSingle = true
+				st.likeSingle = pat
+			} else {
+				st.likePats = append(st.likePats, pat)
+			}
 		default:
 			st.otherCount++
 		}
@@ -342,66 +454,43 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 					return ExactEstimate(0)
 				}
 				if cmp == 0 && st.loInc && st.hiInc {
-					pt := []string{st.loVal}
-					if !st.hasEq {
-						st.hasEq = true
-						st.eqVals = pt
-					} else {
-						st.eqVals = intersectCanonicalScalars(st.eqVals, pt)
-						if len(st.eqVals) == 0 {
-							return ExactEstimate(0)
-						}
+					if !applySingleEq(st, st.loVal) {
+						return ExactEstimate(0)
 					}
 					st.hasLo, st.hasHi = false, false
 				}
 			}
 		}
 		if st.hasEq {
-			// Filter finite equality/IN domain against same-column range, NEQ, and LIKE.
-			filtered := st.eqVals[:0]
-			for _, v := range st.eqVals {
-				if !scalarSatisfiesRange(v, st.hasLo, st.loVal, st.loInc, st.hasHi, st.hiVal, st.hiInc) {
-					continue
-				}
-				excluded := false
-				for _, nv := range st.neqVals {
-					if equalCanonicalScalars(v, nv) {
-						excluded = true
-						break
-					}
-				}
-				if excluded {
-					continue
-				}
-				if len(st.likePats) > 0 {
-					if decoded, ok := decodeCanonicalJSONString(v); ok {
-						likeOK := true
-						for _, pat := range st.likePats {
-							rawPat := pat
-							if dp, okP := decodeCanonicalJSONString(pat); okP {
-								rawPat = dp
-							}
-							if !sqlLikeMatch(decoded, rawPat) {
-								likeOK = false
-								break
-							}
-						}
-						if !likeOK {
-							continue
-						}
-					}
-				}
-				filtered = append(filtered, v)
-			}
-			st.eqVals = filtered
+			var qVals []string
 			if len(st.eqVals) == 0 {
-				return ExactEstimate(0)
+				v := st.eqSingle
+				if !scalarSatisfiesRange(v, st.hasLo, st.loVal, st.loInc, st.hasHi, st.hiVal, st.hiInc) ||
+					st.excludedByNeq(v) || !st.matchesAllLikes(v) {
+					return ExactEstimate(0)
+				}
+				qVals = []string{v}
+			} else {
+				// Filter finite equality/IN domain against same-column range, NEQ, and LIKE.
+				filtered := st.eqVals[:0]
+				for _, v := range st.eqVals {
+					if !scalarSatisfiesRange(v, st.hasLo, st.loVal, st.loInc, st.hasHi, st.hiVal, st.hiInc) ||
+						st.excludedByNeq(v) || !st.matchesAllLikes(v) {
+						continue
+					}
+					filtered = append(filtered, v)
+				}
+				st.eqVals = filtered
+				if len(st.eqVals) == 0 {
+					return ExactEstimate(0)
+				}
+				qVals = st.eqVals
 			}
 			// Range, NEQ, LIKE, and IS NOT NULL on this column are now fully reflected in eqVals.
 			st.hasLo, st.hasHi = false, false
-			st.neqVals = nil
-			st.likePats = nil
-			eqConstraints = append(eqConstraints, EqualityConstraint{Path: st.path, Values: st.eqVals})
+			st.hasNeqSingle, st.neqVals = false, nil
+			st.hasLikeSingle, st.likePats = false, nil
+			eqConstraints = append(eqConstraints, EqualityConstraint{Path: st.path, Values: qVals})
 		}
 	}
 
@@ -467,16 +556,22 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 		for range st.rangeOther {
 			factors = append(factors, Estimate{Value: 0.33, Lower: 0, Upper: 1, Confidence: 0})
 		}
-		for _, pat := range st.likePats {
-			if hasCol {
-				factors = append(factors, col.LikeSelectivityEstimate(pat))
-			} else {
-				rawPat := pat
-				if dp, ok := decodeCanonicalJSONString(pat); ok {
-					rawPat = dp
+		if st.hasLikeSingle {
+			evalLike := func(pat string) {
+				if hasCol {
+					factors = append(factors, col.LikeSelectivityEstimate(pat))
+				} else {
+					rawPat := pat
+					if dp, ok := decodeCanonicalJSONString(pat); ok {
+						rawPat = dp
+					}
+					kind, _, litRunes := classifyLikePattern(rawPat)
+					factors = append(factors, unknownLikeSelectivity(kind, litRunes))
 				}
-				kind, _, litRunes := classifyLikePattern(rawPat)
-				factors = append(factors, unknownLikeSelectivity(kind, litRunes))
+			}
+			evalLike(st.likeSingle)
+			for _, pat := range st.likePats {
+				evalLike(pat)
 			}
 		}
 		for range st.unboundLike {
@@ -487,13 +582,18 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 				factors = append(factors, Estimate{Value: 0.15, Lower: 0, Upper: 1, Confidence: 0})
 			}
 		}
-		if len(st.neqVals) > 0 {
+		if st.hasNeqSingle {
 			if hasCol {
 				nonNull := max(0, 1-col.NullFraction())
 				exclVal, exclLo, exclHi := 0.0, 0.0, 0.0
 				conf := col.Distinct().Confidence
+				eq := col.EqualitySelectivityEstimate(st.neqSingle)
+				exclVal += eq.Value
+				exclLo += eq.Lower
+				exclHi += eq.Upper
+				conf = min(conf, eq.Confidence)
 				for _, v := range st.neqVals {
-					eq := col.EqualitySelectivityEstimate(v)
+					eq = col.EqualitySelectivityEstimate(v)
 					exclVal += eq.Value
 					exclLo += eq.Lower
 					exclHi += eq.Upper
@@ -506,7 +606,8 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 					Confidence: conf,
 				}.Normalize(0.9))
 			} else {
-				factors = append(factors, Estimate{Value: max(0.1, 1.0-0.1*float64(len(st.neqVals))), Lower: 0, Upper: 1, Confidence: 0})
+				nNeq := 1 + len(st.neqVals)
+				factors = append(factors, Estimate{Value: max(0.1, 1.0-0.1*float64(nNeq)), Lower: 0, Upper: 1, Confidence: 0})
 			}
 		}
 		for range st.unboundNeq {
@@ -756,7 +857,11 @@ func estimateHistogramRange(
 }
 
 func canonicalizeNonNullScalars(vals []string) []string {
-	out := make([]string, 0, len(vals))
+	return canonicalizeNonNullScalarsInto(make([]string, 0, len(vals)), vals)
+}
+
+func canonicalizeNonNullScalarsInto(dst, vals []string) []string {
+	out := dst[:0]
 	for _, v := range vals {
 		if c, err := CanonicalScalarJSON(v); err == nil {
 			v = c
@@ -772,7 +877,7 @@ func canonicalizeNonNullScalars(vals []string) []string {
 }
 
 func intersectCanonicalScalars(a, b []string) []string {
-	var out []string
+	out := a[:0]
 	for _, x := range a {
 		if slices.Contains(b, x) {
 			out = append(out, x)
@@ -1110,40 +1215,15 @@ func (m *DistributedPlanModel) ChildPropertyAlternatives(
 		if len(expr.Children) != 2 || meta == nil {
 			return nil, nil
 		}
-		var lBuf, rBuf [4]ColumnID
-		lKeys, rKeys := m.joinKeyColumnsInto(memo, expr.Children[0], expr.Children[1], meta.Predicate, lBuf[:0], rBuf[:0])
-		n := len(lKeys)
-		if n == 0 || n != len(rKeys) {
-			return nil, nil
-		}
-		if n <= 2 {
-			var pack struct {
-				outer [2][]PhysicalProperties
-				hash  [2]PhysicalProperties
-				keys  [4]ColumnID
-			}
-			copy(pack.keys[:n], lKeys)
-			copy(pack.keys[n:n*2], rKeys)
-			pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: pack.keys[:n:n], Partitions: shards}}
-			pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: pack.keys[n : n*2 : n*2], Partitions: shards}}
-			pack.outer[0] = pack.hash[:]
-			pack.outer[1] = staticSingletonTwoAlt[0]
-			return pack.outer[:], nil
-		}
-		combined := make([]ColumnID, n*2)
-		copy(combined[:n], lKeys)
-		copy(combined[n:], rKeys)
-		var pack struct {
-			outer [2][]PhysicalProperties
-			hash  [2]PhysicalProperties
-		}
-		pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[:n:n], Partitions: shards}}
-		pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[n:], Partitions: shards}}
-		pack.outer[0] = pack.hash[:]
-		pack.outer[1] = staticSingletonTwoAlt[0]
-		return pack.outer[:], nil
+		return m.hashJoinPropertyAlternatives(memo, expr, meta, shards, true), nil
 
 	case OpShuffleJoin:
+		if len(expr.Children) != 2 || meta == nil {
+			return nil, nil
+		}
+		return m.hashJoinPropertyAlternatives(memo, expr, meta, shards, false), nil
+
+	case OpMergeJoin:
 		if len(expr.Children) != 2 || meta == nil {
 			return nil, nil
 		}
@@ -1156,50 +1236,29 @@ func (m *DistributedPlanModel) ChildPropertyAlternatives(
 		if n <= 2 {
 			var pack struct {
 				outer [1][]PhysicalProperties
-				hash  [2]PhysicalProperties
-				keys  [4]ColumnID
+				pair  [2]PhysicalProperties
+				ords  [4]OrderingColumn
 			}
-			copy(pack.keys[:n], lKeys)
-			copy(pack.keys[n:n*2], rKeys)
-			pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: pack.keys[:n:n], Partitions: shards}}
-			pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: pack.keys[n : n*2 : n*2], Partitions: shards}}
-			pack.outer[0] = pack.hash[:]
+			for i := range n {
+				pack.ords[i] = OrderingColumn{Column: lKeys[i], Direction: Ascending, NullsFirst: true}
+				pack.ords[n+i] = OrderingColumn{Column: rKeys[i], Direction: Ascending, NullsFirst: true}
+			}
+			pack.pair[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: pack.ords[:n:n]}
+			pack.pair[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: pack.ords[n : n*2 : n*2]}
+			pack.outer[0] = pack.pair[:]
 			return pack.outer[:], nil
 		}
-		combined := make([]ColumnID, n*2)
-		copy(combined[:n], lKeys)
-		copy(combined[n:], rKeys)
-		var pack struct {
-			outer [1][]PhysicalProperties
-			hash  [2]PhysicalProperties
-		}
-		pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[:n:n], Partitions: shards}}
-		pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[n:], Partitions: shards}}
-		pack.outer[0] = pack.hash[:]
-		return pack.outer[:], nil
-
-	case OpMergeJoin:
-		if len(expr.Children) != 2 || meta == nil {
-			return nil, nil
-		}
-		var lBuf, rBuf [4]ColumnID
-		lKeys, rKeys := m.joinKeyColumnsInto(memo, expr.Children[0], expr.Children[1], meta.Predicate, lBuf[:0], rBuf[:0])
-		if len(lKeys) == 0 || len(lKeys) != len(rKeys) {
-			return nil, nil
-		}
-		ords := make([]OrderingColumn, len(lKeys)+len(rKeys))
-		lOrd := ords[:len(lKeys)]
-		rOrd := ords[len(lKeys):]
-		for i := range lKeys {
-			lOrd[i] = OrderingColumn{Column: lKeys[i], Direction: Ascending, NullsFirst: true}
-			rOrd[i] = OrderingColumn{Column: rKeys[i], Direction: Ascending, NullsFirst: true}
+		ords := make([]OrderingColumn, n*2)
+		for i := range n {
+			ords[i] = OrderingColumn{Column: lKeys[i], Direction: Ascending, NullsFirst: true}
+			ords[n+i] = OrderingColumn{Column: rKeys[i], Direction: Ascending, NullsFirst: true}
 		}
 		var pack struct {
 			outer [1][]PhysicalProperties
 			pair  [2]PhysicalProperties
 		}
-		pack.pair[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: lOrd}
-		pack.pair[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: rOrd}
+		pack.pair[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: ords[:n:n]}
+		pack.pair[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionSingleton}, Ordering: ords[n:]}
 		pack.outer[0] = pack.pair[:]
 		return pack.outer[:], nil
 
@@ -1284,29 +1343,53 @@ func (m *DistributedPlanModel) Provided(
 			// Preserve pass-through ordering and hash/range distribution keys across projection.
 			var outOrd []OrderingColumn
 			if len(prov.Ordering) > 0 {
+				prefix := 0
+				identity := true
 				for _, term := range prov.Ordering {
 					mappedCol, ok := mapPassThroughCol(meta.Projections, term.Column)
 					if !ok {
 						break
 					}
-					term.Column = mappedCol
-					outOrd = append(outOrd, term)
+					if mappedCol != term.Column {
+						identity = false
+					}
+					prefix++
+				}
+				if prefix > 0 {
+					if identity {
+						outOrd = prov.Ordering[:prefix:prefix]
+					} else {
+						outOrd = make([]OrderingColumn, prefix)
+						for i := range prefix {
+							term := prov.Ordering[i]
+							term.Column, _ = mapPassThroughCol(meta.Projections, term.Column)
+							outOrd[i] = term
+						}
+					}
 				}
 			}
 			outDist := prov.Distribution
 			if len(outDist.Keys) > 0 {
-				mappedKeys := make([]ColumnID, 0, len(outDist.Keys))
 				allMapped := true
+				identity := true
 				for _, k := range outDist.Keys {
 					mk, ok := mapPassThroughCol(meta.Projections, k)
 					if !ok {
 						allMapped = false
 						break
 					}
-					mappedKeys = append(mappedKeys, mk)
+					if mk != k {
+						identity = false
+					}
 				}
 				if allMapped {
-					outDist.Keys = mappedKeys
+					if !identity {
+						mappedKeys := make([]ColumnID, len(outDist.Keys))
+						for i, k := range outDist.Keys {
+							mappedKeys[i], _ = mapPassThroughCol(meta.Projections, k)
+						}
+						outDist.Keys = mappedKeys
+					}
 				} else {
 					outDist = Distribution{Kind: DistributionRandom, Partitions: outDist.Partitions}
 				}
@@ -1652,7 +1735,7 @@ func (m *DistributedPlanModel) Enforcers(
 						Memory:  width * shards * 16,
 					},
 				}
-				return []EnforcerChain{{mergeGather}, {gather, sortEnf}}, nil
+				return pairAlternativeEnforcerChains(mergeGather, gather, sortEnf), nil
 			}
 			return pairEnforcerChain(gather, sortEnf), nil
 		}
@@ -1668,6 +1751,53 @@ func (m *DistributedPlanModel) Enforcers(
 		return singleEnforcerChain(m.makeSortEnforcer(rows, width, target)), nil
 	}
 	return nil, nil
+}
+
+func (m *DistributedPlanModel) hashJoinPropertyAlternatives(
+	memo *Memo,
+	expr Expression,
+	meta *RelNode,
+	shards uint32,
+	includeSingleton bool,
+) [][]PhysicalProperties {
+	var lBuf, rBuf [4]ColumnID
+	lKeys, rKeys := m.joinKeyColumnsInto(memo, expr.Children[0], expr.Children[1], meta.Predicate, lBuf[:0], rBuf[:0])
+	n := len(lKeys)
+	if n == 0 || n != len(rKeys) {
+		return nil
+	}
+	if n <= 2 {
+		var pack struct {
+			outer [2][]PhysicalProperties
+			hash  [2]PhysicalProperties
+			keys  [4]ColumnID
+		}
+		copy(pack.keys[:n], lKeys)
+		copy(pack.keys[n:n*2], rKeys)
+		pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: pack.keys[:n:n], Partitions: shards}}
+		pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: pack.keys[n : n*2 : n*2], Partitions: shards}}
+		pack.outer[0] = pack.hash[:]
+		if includeSingleton {
+			pack.outer[1] = staticSingletonTwoAlt[0]
+			return pack.outer[:]
+		}
+		return pack.outer[:1]
+	}
+	combined := make([]ColumnID, n*2)
+	copy(combined[:n], lKeys)
+	copy(combined[n:], rKeys)
+	var pack struct {
+		outer [2][]PhysicalProperties
+		hash  [2]PhysicalProperties
+	}
+	pack.hash[0] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[:n:n], Partitions: shards}}
+	pack.hash[1] = PhysicalProperties{Distribution: Distribution{Kind: DistributionHash, Keys: combined[n:], Partitions: shards}}
+	pack.outer[0] = pack.hash[:]
+	if includeSingleton {
+		pack.outer[1] = staticSingletonTwoAlt[0]
+		return pack.outer[:]
+	}
+	return pack.outer[:1]
 }
 
 func singleEnforcerChain(e Enforcer) []EnforcerChain {
@@ -1688,6 +1818,20 @@ func pairEnforcerChain(a, b Enforcer) []EnforcerChain {
 	pack.steps[0] = a
 	pack.steps[1] = b
 	pack.outer[0] = pack.steps[:]
+	return pack.outer[:]
+}
+
+func pairAlternativeEnforcerChains(single, pairA, pairB Enforcer) []EnforcerChain {
+	var pack struct {
+		outer [2]EnforcerChain
+		s1    [1]Enforcer
+		s2    [2]Enforcer
+	}
+	pack.s1[0] = single
+	pack.s2[0] = pairA
+	pack.s2[1] = pairB
+	pack.outer[0] = pack.s1[:]
+	pack.outer[1] = pack.s2[:]
 	return pack.outer[:]
 }
 

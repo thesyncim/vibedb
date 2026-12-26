@@ -511,10 +511,15 @@ func ChooseJoinStrategy(
 	equiJoin bool,
 	params CBOCostParams,
 ) CBOJoinChoice {
-	lr := float64(leftRows)
-	rr := float64(rightRows)
-	lw := float64(leftWidth)
-	rw := float64(rightWidth)
+	return cboChooseJoinStrategyF64(float64(leftRows), float64(rightRows), float64(leftWidth), float64(rightWidth), nodeCount, equiJoin, params)
+}
+
+func cboChooseJoinStrategyF64(
+	lr, rr, lw, rw float64,
+	nodeCount uint16,
+	equiJoin bool,
+	params CBOCostParams,
+) CBOJoinChoice {
 	if lw <= 0 {
 		lw = 64
 	}

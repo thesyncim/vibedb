@@ -517,11 +517,11 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 						outRows = 1
 					}
 
-					jc := ChooseJoinStrategy(
-						uint64(math.Max(1, math.Round(lRows))),
-						uint64(math.Max(1, math.Round(rRows))),
-						uint32(math.Max(1, math.Round(lW))),
-						uint32(math.Max(1, math.Round(rW))),
+					jc := cboChooseJoinStrategyF64(
+						math.Max(1, lRows),
+						math.Max(1, rRows),
+						math.Max(1, lW),
+						math.Max(1, rW),
 						in.NodeCount,
 						hasEqui,
 						params,
@@ -757,11 +757,11 @@ func optimizeJoinOrderGreedy(in CBOJoinOrderInput, params CBOCostParams) (Physic
 					continue
 				}
 				outRows := math.Max(1, comps[i].rows*comps[j].rows*crossSel)
-				jc := ChooseJoinStrategy(
-					uint64(math.Max(1, math.Round(comps[i].rows))),
-					uint64(math.Max(1, math.Round(comps[j].rows))),
-					uint32(math.Max(1, math.Round(comps[i].width))),
-					uint32(math.Max(1, math.Round(comps[j].width))),
+				jc := cboChooseJoinStrategyF64(
+					math.Max(1, comps[i].rows),
+					math.Max(1, comps[j].rows),
+					math.Max(1, comps[i].width),
+					math.Max(1, comps[j].width),
 					in.NodeCount,
 					hasEqui,
 					params,
@@ -1071,27 +1071,19 @@ func pathColumnKey(p *sqlast.PathExpr) (string, bool) {
 	return p.Segments[0].Key, true
 }
 
-func (s *Statement) analyzeStatementJoinGraph(resolveColID func(fromIdx int, col string) uint32) (JoinGraphSOTAInfo, bool) {
-	if s == nil || s.tree == nil || len(s.tree.From) < 2 {
-		return JoinGraphSOTAInfo{}, false
-	}
-	n := len(s.tree.From)
-	if n > 32 {
-		return JoinGraphSOTAInfo{}, false
-	}
-	var edgeBuf [32]CBOJoinEdge
+func (s *Statement) collectStatementEquiEdges(dst []CBOJoinEdge, maxRel int, resolveColID func(fromIdx int, col string) uint32) int {
 	eLen := 0
-	for i := 1; i < n; i++ {
+	for i := 1; i < maxRel; i++ {
 		ref := &s.tree.From[i]
 		if ref.Join != sqlast.JoinInner || ref.On == nil || len(ref.On.Keys) == 0 {
 			continue
 		}
 		for _, k := range ref.On.Keys {
-			if k.Left == nil || k.Right == nil {
+			if k.Left == nil || k.Right == nil || eLen >= len(dst) {
 				continue
 			}
 			lSrc, rSrc := k.Left.Source, k.Right.Source
-			if lSrc < 0 || lSrc >= n || rSrc < 0 || rSrc >= n || lSrc == rSrc {
+			if lSrc < 0 || lSrc >= maxRel || rSrc < 0 || rSrc >= maxRel || lSrc == rSrc {
 				continue
 			}
 			var lCol, rCol uint32
@@ -1109,18 +1101,29 @@ func (s *Statement) analyzeStatementJoinGraph(resolveColID func(fromIdx int, col
 					rCol = fnv32String(name)
 				}
 			}
-			if eLen < len(edgeBuf) {
-				edgeBuf[eLen] = CBOJoinEdge{
-					Left:       uint8(lSrc),
-					Right:      uint8(rSrc),
-					LeftColID:  lCol,
-					RightColID: rCol,
-					EquiJoin:   true,
-				}
-				eLen++
+			dst[eLen] = CBOJoinEdge{
+				Left:       uint8(lSrc),
+				Right:      uint8(rSrc),
+				LeftColID:  lCol,
+				RightColID: rCol,
+				EquiJoin:   true,
 			}
+			eLen++
 		}
 	}
+	return eLen
+}
+
+func (s *Statement) analyzeStatementJoinGraph(resolveColID func(fromIdx int, col string) uint32) (JoinGraphSOTAInfo, bool) {
+	if s == nil || s.tree == nil || len(s.tree.From) < 2 {
+		return JoinGraphSOTAInfo{}, false
+	}
+	n := len(s.tree.From)
+	if n > 32 {
+		return JoinGraphSOTAInfo{}, false
+	}
+	var edgeBuf [32]CBOJoinEdge
+	eLen := s.collectStatementEquiEdges(edgeBuf[:], n, resolveColID)
 	if eLen == 0 {
 		return JoinGraphSOTAInfo{RelationCount: uint8(n), ConnectedComponents: uint8(n)}, true
 	}
@@ -1292,37 +1295,7 @@ func (s *Statement) OptimizeJoinsFromVCS1SOTA(
 			}
 		}
 		if allTables {
-			eLen := 0
-			for i := 1; i < relCount; i++ {
-				ref := &s.tree.From[i]
-				if ref.Join != sqlast.JoinInner || ref.On == nil {
-					continue
-				}
-				for _, k := range ref.On.Keys {
-					if k.Left == nil || k.Right == nil || eLen >= len(edgesBuf) {
-						continue
-					}
-					lSrc, rSrc := k.Left.Source, k.Right.Source
-					if lSrc < 0 || lSrc >= relCount || rSrc < 0 || rSrc >= relCount || lSrc == rSrc {
-						continue
-					}
-					var lCol, rCol uint32
-					if name, ok := pathColumnKey(k.Left); ok {
-						lCol = resolveColID(lSrc, name)
-					}
-					if name, ok := pathColumnKey(k.Right); ok {
-						rCol = resolveColID(rSrc, name)
-					}
-					edgesBuf[eLen] = CBOJoinEdge{
-						Left:       uint8(lSrc),
-						Right:      uint8(rSrc),
-						LeftColID:  lCol,
-						RightColID: rCol,
-						EquiJoin:   true,
-					}
-					eLen++
-				}
-			}
+			eLen := s.collectStatementEquiEdges(edgesBuf[:], relCount, resolveColID)
 			if eLen > 0 {
 				res := OptimizeJoinOrderSOTA(
 					CBOJoinOrderInput{

@@ -340,6 +340,7 @@ type SharedScanTicket struct {
 	query SharedScanQuery
 	res   SharedScanResult
 	done  chan struct{}
+	next  *SharedScanTicket // intrusive FIFO link guarded by SharedScanHub.mu
 }
 
 func (t *SharedScanTicket) init() {
@@ -367,8 +368,9 @@ type SharedScanHub struct {
 
 	mu      sync.Mutex
 	running bool
-	pending []*SharedScanTicket
-	active  []*SharedScanTicket
+	head    *SharedScanTicket
+	tail    *SharedScanTicket
+	active  [MaxSharedScanQueries]*SharedScanTicket
 	queries [MaxSharedScanQueries]SharedScanQuery
 	results [MaxSharedScanQueries]SharedScanResult
 	scratch SharedScanScratch
@@ -398,9 +400,16 @@ func (h *SharedScanHub) SubmitInto(q SharedScanQuery, topKDst []SharedScanTopKIt
 	ticket.init()
 	ticket.query = q
 	ticket.res = SharedScanResult{TopK: topKDst[:0]}
+	ticket.next = nil
 
 	h.mu.Lock()
-	h.pending = append(h.pending, ticket)
+	if h.tail == nil {
+		h.head = ticket
+		h.tail = ticket
+	} else {
+		h.tail.next = ticket
+		h.tail = ticket
+	}
 	h.stats.TotalQueries++
 	if h.running {
 		h.mu.Unlock()
@@ -408,17 +417,19 @@ func (h *SharedScanHub) SubmitInto(q SharedScanQuery, topKDst []SharedScanTopKIt
 		return ticket.res
 	}
 	h.running = true
-	for len(h.pending) > 0 {
-		n := min(len(h.pending), MaxSharedScanQueries)
-		h.active = append(h.active[:0], h.pending[:n]...)
-		// Shift remaining queued tickets left so pending never leaks capacity.
-		rem := copy(h.pending, h.pending[n:])
-		clear(h.pending[rem:])
-		h.pending = h.pending[:rem]
-
-		for i := range n {
-			h.queries[i] = h.active[i].query
-			h.results[i].TopK = h.active[i].res.TopK[:0]
+	for h.head != nil {
+		n := 0
+		for h.head != nil && n < MaxSharedScanQueries {
+			t := h.head
+			h.head = t.next
+			t.next = nil
+			h.active[n] = t
+			h.queries[n] = t.query
+			h.results[n].TopK = t.res.TopK[:0]
+			n++
+		}
+		if h.head == nil {
+			h.tail = nil
 		}
 		h.stats.TotalSweeps++
 		if uint64(n) > h.stats.MaxBatchSize {
@@ -429,9 +440,12 @@ func (h *SharedScanHub) SubmitInto(q SharedScanQuery, topKDst []SharedScanTopKIt
 		executeSharedScanChunk(h.tbl, h.queries[:n], h.results[:n], &h.scratch)
 
 		// Deliver results and wake waiting followers without holding h.mu.
+		// Clear hub references so caller tickets and TopK backing slices are not retained.
 		for i := range n {
 			t := h.active[i]
 			t.res = h.results[i]
+			h.active[i] = nil
+			h.results[i].TopK = nil
 			// Preserve ticket's result without notifying self if t == ticket.
 			if t != ticket {
 				t.done <- struct{}{}
@@ -442,9 +456,7 @@ func (h *SharedScanHub) SubmitInto(q SharedScanQuery, topKDst []SharedScanTopKIt
 	}
 	h.running = false
 	h.mu.Unlock()
-	// If this goroutine was promoted to leader and completed inside an earlier
-	// wave where another caller wasn't holding its ticket, drain ticket.done if
-	// a later wave already delivered it.
+	// Drain ticket.done defensively in case a future change wakes self.
 	select {
 	case <-ticket.done:
 	default:
