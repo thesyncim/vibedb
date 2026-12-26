@@ -1,0 +1,668 @@
+package driver
+
+import (
+	"context"
+	sqldriver "database/sql/driver"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
+)
+
+// --- DDL Execution ----------------------------------------------------------
+
+func (d *database) createPartitionChildLockedContextJob(
+	ctx context.Context,
+	statement *query.DMLStatement,
+	jobID uint64,
+) (sqldriver.Result, error) {
+	ct := statement.Tree().CreateTable
+	spec := ct.PartitionOf
+	childName := ct.Table
+	if err := validateCatalogTableName(childName); err != nil {
+		return nil, fmt.Errorf("vibedb: CREATE TABLE %q: %w", childName, err)
+	}
+	if _, exists := d.tables[childName]; exists {
+		if ct.IfNotExists {
+			return result{}, nil
+		}
+		return nil, fmt.Errorf("%w: %q", ErrTableExists, childName)
+	}
+	parent, ok := d.tables[spec.Parent]
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, spec.Parent)
+	}
+	if parent.meta == nil || !parent.meta.Partitioning.isParent() {
+		return nil, fmt.Errorf("vibedb: table %q is not a partitioned table", spec.Parent)
+	}
+	if err := checkCatalogTableCount(len(d.tables) + 1); err != nil {
+		return nil, fmt.Errorf("vibedb: CREATE TABLE %q: %w", childName, err)
+	}
+	pm := parent.meta.Partitioning
+	var desc childPartitionMeta
+	var newChildren []childPartitionMeta
+	var err error
+	if spec.Default {
+		if pm.DefaultChild != "" {
+			return nil, fmt.Errorf("vibedb: partitioned table %q already has default partition %q", spec.Parent, pm.DefaultChild)
+		}
+		desc = childPartitionMeta{Name: childName}
+	} else {
+		desc, err = buildChildPartitionMeta(childName, pm.KeyType, spec)
+		if err != nil {
+			return nil, err
+		}
+		newChildren, _, err = insertChildSorted(pm.Children, desc)
+		if err != nil {
+			return nil, err
+		}
+	}
+	columnar := parent.meta.Columnar
+	if ct.AccessMethod != "" {
+		switch ct.AccessMethod {
+		case "columnar":
+			columnar = true
+		case "row", "heap", "document":
+			columnar = false
+		default:
+			return nil, fmt.Errorf("vibedb: unsupported table access method %q", ct.AccessMethod)
+		}
+	}
+	child, childMeta, err := d.buildChildTableLocked(childName, spec.Parent, parent, desc, spec.Default, columnar)
+	if err != nil {
+		return nil, err
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return nil, err
+	}
+	oldChildren := pm.Children
+	oldDefault := pm.DefaultChild
+	if spec.Default {
+		pm.DefaultChild = childName
+	} else {
+		pm.Children = newChildren
+	}
+	d.catalog.Tables[childName] = childMeta
+	d.tables[childName] = child
+	if published, perr := d.persistCatalogJobLocked(jobID); perr != nil {
+		if !published {
+			pm.Children = oldChildren
+			pm.DefaultChild = oldDefault
+			delete(d.catalog.Tables, childName)
+			delete(d.tables, childName)
+		} else {
+			d.advanceLayoutEpochLocked()
+		}
+		return nil, perr
+	}
+	d.advanceLayoutEpochLocked()
+	return result{}, nil
+}
+
+func (d *database) buildChildTableLocked(
+	childName, parentName string,
+	parent *table,
+	desc childPartitionMeta,
+	isDefault bool,
+	columnar bool,
+) (*table, *tableMeta, error) {
+	storage, err := d.newStorageIdentityLocked()
+	if err != nil {
+		return nil, nil, err
+	}
+	childMeta := cloneTableMeta(parent.meta)
+	childMeta.Storage = storage
+	childMeta.Columnar = columnar
+	childMeta.Materialized = false
+	childMeta.SealedRecoveryJournalBytes = 0
+	childMeta.Stats = nil
+	// Scope any inherited index names to the child table to avoid collisions.
+	for i := range childMeta.Indexes {
+		childMeta.Indexes[i].Name = childName + "_" + childMeta.Indexes[i].Name
+	}
+	childPart := &tablePartitionMeta{
+		KeyColumn: parent.meta.Partitioning.KeyColumn,
+		KeyType:   parent.meta.Partitioning.KeyType,
+		Parent:    parentName,
+	}
+	if !isDefault {
+		childPart.Children = []childPartitionMeta{desc}
+	}
+	childMeta.Partitioning = childPart
+	var primaries []vibejson.CompiledPointer
+	if len(parent.primaries) > 1 {
+		primaries = slices.Clone(parent.primaries)
+	}
+	child := &table{
+		meta:      childMeta,
+		schema:    parent.schema,
+		primary:   parent.primary,
+		primaries: primaries,
+		schemaRev: d.nextTableSchemaRevLocked(),
+	}
+	if err := child.initColumnarLayout(); err != nil {
+		return nil, nil, err
+	}
+	if err := durable.ValidateOptions(durableOptions(child)); err != nil {
+		return nil, nil, fmt.Errorf("vibedb: partition %q cannot be represented durably: %w", childName, err)
+	}
+	return child, childMeta, nil
+}
+
+// ensureAutoPartitionChildrenLocked creates any missing aligned bucket children
+// in one atomic catalog persist when IntervalNS > 0. Caller holds d.mu.
+func (d *database) ensureAutoPartitionChildrenLocked(
+	ctx context.Context,
+	parentName string,
+	parent *table,
+	bucketStarts []int64,
+) error {
+	if len(bucketStarts) == 0 {
+		return nil
+	}
+	pm := parent.meta.Partitioning
+	if pm.IntervalNS <= 0 {
+		return errors.New("vibedb: no partition matches row key")
+	}
+	type pendingChild struct {
+		name string
+		tbl  *table
+		meta *tableMeta
+	}
+	oldChildren := pm.Children
+	working := slices.Clone(pm.Children)
+	var created []pendingChild
+	isTemp := isTemporalPartitionType(pm.KeyType)
+	for _, start := range bucketStarts {
+		end := start + pm.IntervalNS
+		childName := autoChildTableName(parentName, start)
+		if _, exists := d.tables[childName]; exists {
+			return fmt.Errorf("%w: auto partition %q already exists", ErrTableExists, childName)
+		}
+		if err := checkCatalogTableCount(len(d.tables) + len(created) + 1); err != nil {
+			return err
+		}
+		loStr := strconv.FormatInt(start, 10)
+		hiStr := strconv.FormatInt(end, 10)
+		if isTemp {
+			loStr = time.Unix(0, start).UTC().Format(time.RFC3339Nano)
+			hiStr = time.Unix(0, end).UTC().Format(time.RFC3339Nano)
+		}
+		desc := childPartitionMeta{
+			Name:      childName,
+			Lower:     loStr,
+			Upper:     hiStr,
+			HasLower:  true,
+			HasUpper:  true,
+			LowerNum:  start,
+			UpperNum:  end,
+			IsNumeric: true,
+		}
+		var err error
+		working, _, err = insertChildSorted(working, desc)
+		if err != nil {
+			return err
+		}
+		child, childMeta, err := d.buildChildTableLocked(childName, parentName, parent, desc, false, parent.meta.Columnar)
+		if err != nil {
+			return err
+		}
+		created = append(created, pendingChild{name: childName, tbl: child, meta: childMeta})
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return err
+	}
+	pm.Children = working
+	for _, pc := range created {
+		d.catalog.Tables[pc.name] = pc.meta
+		d.tables[pc.name] = pc.tbl
+	}
+	if published, err := d.persistCatalogLocked(); err != nil {
+		if !published {
+			pm.Children = oldChildren
+			for _, pc := range created {
+				delete(d.catalog.Tables, pc.name)
+				delete(d.tables, pc.name)
+			}
+		} else {
+			d.advanceLayoutEpochLocked()
+		}
+		return err
+	}
+	d.advanceLayoutEpochLocked()
+	return nil
+}
+
+func (d *database) attachPartitionLocked(ctx context.Context, alt *sqlast.AlterTableStmt) error {
+	parentName := alt.Table
+	childName := alt.PartitionChild
+	parent, ok := d.tables[parentName]
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrTableNotFound, parentName)
+	}
+	if parent.meta == nil || !parent.meta.Partitioning.isParent() {
+		return fmt.Errorf("vibedb: table %q is not a partitioned table", parentName)
+	}
+	child, ok := d.tables[childName]
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrTableNotFound, childName)
+	}
+	if child.meta == nil || child.meta.Partitioning.isChild() {
+		return fmt.Errorf("vibedb: table %q is already a partition of %q", childName, child.meta.Partitioning.Parent)
+	}
+	if child.meta.Partitioning.isParent() {
+		return fmt.Errorf("vibedb: cannot attach partitioned table %q as a child partition", childName)
+	}
+	if child.meta.PrimaryKey != parent.meta.PrimaryKey || !slices.Equal(child.meta.PrimaryKeys, parent.meta.PrimaryKeys) {
+		return fmt.Errorf("vibedb: partition %q primary key does not match parent %q", childName, parentName)
+	}
+	pm := parent.meta.Partitioning
+	spec := alt.PartitionBound
+	var desc childPartitionMeta
+	var newChildren []childPartitionMeta
+	var err error
+	if spec.Default {
+		if pm.DefaultChild != "" {
+			return fmt.Errorf("vibedb: partitioned table %q already has default partition %q", parentName, pm.DefaultChild)
+		}
+		desc = childPartitionMeta{Name: childName}
+	} else {
+		desc, err = buildChildPartitionMeta(childName, pm.KeyType, spec)
+		if err != nil {
+			return err
+		}
+		newChildren, _, err = insertChildSorted(pm.Children, desc)
+		if err != nil {
+			return err
+		}
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		return err
+	}
+	oldChildren := pm.Children
+	oldDefault := pm.DefaultChild
+	oldChildPart := child.meta.Partitioning
+	if spec.Default {
+		pm.DefaultChild = childName
+	} else {
+		pm.Children = newChildren
+	}
+	newChildPart := &tablePartitionMeta{
+		KeyColumn: pm.KeyColumn,
+		KeyType:   pm.KeyType,
+		Parent:    parentName,
+	}
+	if !spec.Default {
+		newChildPart.Children = []childPartitionMeta{desc}
+	}
+	child.meta.Partitioning = newChildPart
+	if published, perr := d.persistCatalogLocked(); perr != nil {
+		if !published {
+			pm.Children = oldChildren
+			pm.DefaultChild = oldDefault
+			child.meta.Partitioning = oldChildPart
+		} else {
+			d.advanceLayoutEpochLocked()
+		}
+		return perr
+	}
+	d.advanceLayoutEpochLocked()
+	return nil
+}
+
+func (d *database) detachPartitionLocked(ctx context.Context, alt *sqlast.AlterTableStmt) error {
+	parentName := alt.Table
+	childName := alt.PartitionChild
+	parent, ok := d.tables[parentName]
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrTableNotFound, parentName)
+	}
+	if parent.meta == nil || !parent.meta.Partitioning.isParent() {
+		return fmt.Errorf("vibedb: table %q is not a partitioned table", parentName)
+	}
+	pm := parent.meta.Partitioning
+	oldChildren := pm.Children
+	oldDefault := pm.DefaultChild
+	found := false
+	if pm.DefaultChild == childName {
+		pm.DefaultChild = ""
+		found = true
+	} else {
+		for i := range pm.Children {
+			if pm.Children[i].Name == childName {
+				pm.Children = append(slices.Clone(pm.Children[:i]), pm.Children[i+1:]...)
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		return fmt.Errorf("vibedb: %q is not a partition of %q", childName, parentName)
+	}
+	child := d.tables[childName]
+	var oldChildPart *tablePartitionMeta
+	if child != nil && child.meta != nil {
+		oldChildPart = child.meta.Partitioning
+		child.meta.Partitioning = nil
+	}
+	if err := contextCheckpoint(ctx); err != nil {
+		pm.Children = oldChildren
+		pm.DefaultChild = oldDefault
+		if child != nil && child.meta != nil {
+			child.meta.Partitioning = oldChildPart
+		}
+		return err
+	}
+	if published, perr := d.persistCatalogLocked(); perr != nil {
+		if !published {
+			pm.Children = oldChildren
+			pm.DefaultChild = oldDefault
+			if child != nil && child.meta != nil {
+				child.meta.Partitioning = oldChildPart
+			}
+		} else {
+			d.advanceLayoutEpochLocked()
+		}
+		return perr
+	}
+	d.advanceLayoutEpochLocked()
+	return nil
+}
+
+// expirePartitionsLocked atomically detaches all child partitions whose upper
+// bound is <= cutoff and unlinks their storage files in batched O(1) catalog
+// commits without row-level delete write amplification.
+func (d *database) expirePartitionsLocked(ctx context.Context, alt *sqlast.AlterTableStmt) (int64, error) {
+	parentName := alt.Table
+	parent, ok := d.tables[parentName]
+	if !ok {
+		if alt.IfExists {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("%w: %q", ErrTableNotFound, parentName)
+	}
+	if parent.meta == nil || !parent.meta.Partitioning.isParent() {
+		return 0, fmt.Errorf("vibedb: table %q is not a partitioned table", parentName)
+	}
+	pm := parent.meta.Partitioning
+	cutoffNum, cutoffStr, cutoffIsNum, err := parsePartitionCutoff(alt.ExpireBefore, pm)
+	if err != nil {
+		return 0, err
+	}
+	var expired []string
+	for i := range pm.Children {
+		ch := &pm.Children[i]
+		if ch.HasUpper && comparePartitionKey(ch.UpperNum, ch.Upper, cutoffNum, cutoffStr, ch.IsNumeric && cutoffIsNum) <= 0 {
+			expired = append(expired, ch.Name)
+		}
+	}
+	if len(expired) == 0 {
+		return 0, nil
+	}
+	var totalDropped int64
+	for len(expired) > 0 {
+		avail := maxRetiredTables - len(d.retired)
+		if avail <= 0 {
+			if err := d.settleDroppedTablesLocked(); err != nil {
+				return totalDropped, err
+			}
+			avail = maxRetiredTables - len(d.retired)
+			if avail <= 0 {
+				return totalDropped, fmt.Errorf("%w: retirement queue full during EXPIRE PARTITIONS", ErrTooManyRetiredTables)
+			}
+		}
+		batchSize := min(len(expired), avail)
+		batch := expired[:batchSize]
+		expired = expired[batchSize:]
+		dropped, err := d.dropPartitionBatchLocked(ctx, parentName, pm, batch)
+		totalDropped += dropped
+		if err != nil {
+			return totalDropped, err
+		}
+	}
+	return totalDropped, nil
+}
+
+func (d *database) dropPartitionBatchLocked(
+	ctx context.Context,
+	parentName string,
+	pm *tablePartitionMeta,
+	batch []string,
+) (int64, error) {
+	if err := contextCheckpoint(ctx); err != nil {
+		return 0, err
+	}
+	type savedPartitionEntry struct {
+		name string
+		meta *tableMeta
+		tbl  *table
+	}
+	var batchSet bytemap.Set
+	batchSet.Reserve(len(batch))
+	for _, name := range batch {
+		batchSet.AddString(name)
+	}
+	oldChildren := pm.Children
+	oldDefault := pm.DefaultChild
+	newChildren := make([]childPartitionMeta, 0, len(pm.Children))
+	for _, ch := range pm.Children {
+		if batchSet.HasString(ch.Name) {
+			continue
+		}
+		newChildren = append(newChildren, ch)
+	}
+	if batchSet.HasString(pm.DefaultChild) {
+		pm.DefaultChild = ""
+	}
+	pm.Children = newChildren
+
+	saved := make([]savedPartitionEntry, 0, len(batch))
+	var detached []*durable.Table
+	previousPending := d.catalogWritePending
+	retiredBefore := len(d.retired)
+
+	reattachDetached := func(baseErr error) error {
+		for _, dt := range detached {
+			if aerr := d.txnLog.AdoptTable(dt); aerr != nil {
+				d.retainTxnReattachLocked(dt)
+				baseErr = errors.Join(baseErr, aerr)
+			}
+		}
+		return baseErr
+	}
+
+	for _, name := range batch {
+		t, exists := d.tables[name]
+		if !exists {
+			continue
+		}
+		meta := d.catalog.Tables[name]
+		storagePath := d.tablePathForMeta(meta)
+		if t.collection != nil {
+			if d.txnLog == nil {
+				pm.Children = oldChildren
+				pm.DefaultChild = oldDefault
+				return 0, reattachDetached(errors.New("vibedb: database transaction log is not open"))
+			}
+			if err := d.txnLog.DetachTable(t.collection); err != nil {
+				pm.Children = oldChildren
+				pm.DefaultChild = oldDefault
+				return 0, reattachDetached(fmt.Errorf("vibedb: detach expired partition %q: %w", name, err))
+			}
+			detached = append(detached, t.collection)
+		}
+		saved = append(saved, savedPartitionEntry{name: name, meta: meta, tbl: t})
+		delete(d.catalog.Tables, name)
+		delete(d.tables, name)
+		if t.collection != nil || t.file != nil {
+			d.retired = append(d.retired, retiredTable{
+				name: name, path: storagePath,
+				journal: durable.RecoveryJournalPath(storagePath),
+				file:    t.file, collection: t.collection,
+			})
+		}
+	}
+
+	published, err := d.persistCatalogLocked()
+	if err != nil {
+		if !published {
+			pm.Children = oldChildren
+			pm.DefaultChild = oldDefault
+			for _, sv := range saved {
+				d.catalog.Tables[sv.name] = sv.meta
+				d.tables[sv.name] = sv.tbl
+			}
+			d.retired = d.retired[:retiredBefore]
+			d.catalogWritePending = previousPending
+			err = reattachDetached(err)
+		} else {
+			d.advanceLayoutEpochLocked()
+		}
+		return 0, err
+	}
+	for _, sv := range saved {
+		d.hnswOnDropTableLocked(sv.name)
+		d.sidecarsOnDropTableLocked(sv.name)
+	}
+	d.advanceLayoutEpochLocked()
+	if err := d.settleDroppedTablesLocked(); err != nil {
+		return int64(len(saved)), err
+	}
+	_ = parentName
+	return int64(len(saved)), nil
+}
+
+// detachDroppedChildFromParentLocked removes a child partition descriptor from
+// its parent tableMeta during DROP TABLE <child>. Caller holds d.mu.
+func (d *database) detachDroppedChildFromParentLocked(childName string, childMeta *tableMeta) (restore func()) {
+	if childMeta == nil || !childMeta.Partitioning.isChild() {
+		return nil
+	}
+	parent := d.tables[childMeta.Partitioning.Parent]
+	if parent == nil || parent.meta == nil || parent.meta.Partitioning == nil {
+		return nil
+	}
+	pm := parent.meta.Partitioning
+	oldChildren := pm.Children
+	oldDefault := pm.DefaultChild
+	if pm.DefaultChild == childName {
+		pm.DefaultChild = ""
+	} else {
+		for i := range pm.Children {
+			if pm.Children[i].Name == childName {
+				pm.Children = append(slices.Clone(pm.Children[:i]), pm.Children[i+1:]...)
+				break
+			}
+		}
+	}
+	return func() {
+		pm.Children = oldChildren
+		pm.DefaultChild = oldDefault
+	}
+}
+
+// sealTableStorage is the synchronous ALTER TABLE ... SEAL hook.
+// Non-columnar and empty tables succeed as a no-op; columnar wide-block
+// sealing wires into this single entry point.
+func (d *database) sealTableStorage(ctx context.Context, name string, t *table) error {
+	return d.sealTableStorageWithMeta(ctx, name, t, nil, nil)
+}
+
+func (d *database) sealTableStorageWithMeta(
+	ctx context.Context,
+	name string,
+	t *table,
+	parentClusterBy []string,
+	parentSkipColumns []string,
+) error {
+	if err := contextCheckpoint(ctx); err != nil {
+		return err
+	}
+	if t == nil || t.meta == nil {
+		return fmt.Errorf("%w: %q", ErrTableNotFound, name)
+	}
+	if t.meta.Partitioning.isParent() {
+		pm := t.meta.Partitioning
+		for i := range pm.Children {
+			chName := pm.Children[i].Name
+			if ch := d.tables[chName]; ch != nil {
+				if err := d.sealTableStorageWithMeta(ctx, chName, ch, pm.ClusterBy, pm.SkipColumns); err != nil {
+					return err
+				}
+			}
+		}
+		if pm.DefaultChild != "" {
+			if ch := d.tables[pm.DefaultChild]; ch != nil {
+				if err := d.sealTableStorageWithMeta(ctx, pm.DefaultChild, ch, pm.ClusterBy, pm.SkipColumns); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if t.collection == nil || !t.isColumnar() {
+		return nil
+	}
+	clusterByNames := parentClusterBy
+	skipColNames := parentSkipColumns
+	if pm := t.meta.Partitioning; pm != nil {
+		if len(clusterByNames) == 0 {
+			clusterByNames = pm.ClusterBy
+		}
+		if len(skipColNames) == 0 {
+			skipColNames = pm.SkipColumns
+		}
+		if pm.isChild() && (len(clusterByNames) == 0 || len(skipColNames) == 0) {
+			if parent := d.tables[pm.Parent]; parent != nil && parent.meta != nil && parent.meta.Partitioning != nil {
+				if len(clusterByNames) == 0 {
+					clusterByNames = parent.meta.Partitioning.ClusterBy
+				}
+				if len(skipColNames) == 0 {
+					skipColNames = parent.meta.Partitioning.SkipColumns
+				}
+			}
+		}
+	}
+	var clusterByCols []int
+	var skipTextCols []int
+	for _, colName := range clusterByNames {
+		if idx := findColumnarColIndex(t.columnarCols, colName); idx >= 0 {
+			clusterByCols = append(clusterByCols, idx)
+		}
+	}
+	for _, colName := range skipColNames {
+		if idx := findColumnarColIndex(t.columnarCols, colName); idx >= 0 {
+			if t.columnarCols[idx].Type == columnbatch.TypeBytes {
+				skipTextCols = append(skipTextCols, idx)
+			}
+		}
+	}
+	if len(skipTextCols) == 0 {
+		for i := range t.columnarCols {
+			if t.columnarCols[i].Type == columnbatch.TypeBytes {
+				skipTextCols = append(skipTextCols, i)
+			}
+		}
+	}
+	_, err := t.collection.SealWideColumnar(clusterByCols, skipTextCols)
+	return err
+}
+
+func findColumnarColIndex(cols []columnbatch.ColSpec, name string) int {
+	clean := strings.TrimPrefix(name, "/")
+	for i := range cols {
+		if cols[i].Name == clean {
+			return i
+		}
+	}
+	return -1
+}
