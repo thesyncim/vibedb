@@ -19,7 +19,9 @@ const (
 
 type primaryRCUEpochSlot struct {
 	word atomic.Uint64
-	_    [56]byte
+	// Pad to a full 128-byte cache line (x86-64 64 B + Apple Silicon 128 B)
+	// so adjacent active readers never bounce the same coherence line.
+	_ [120]byte
 }
 
 // primaryRCUEpochs mirrors storeio.ReadEpochs' sequentially consistent
@@ -27,10 +29,10 @@ type primaryRCUEpochSlot struct {
 // concurrent readers perform zero shared cache-line writes and never spill onto
 // snapshotGate.RLock().
 type primaryRCUEpochs struct {
-	_      [64]byte
+	_      [128]byte
 	slots  [primaryRCUEpochSlots]primaryRCUEpochSlot
 	divert atomic.Uint32
-	_      [60]byte
+	_      [124]byte
 }
 
 // primaryRCUEpoch is a single claimed slot. Its zero value is inert and Exit
