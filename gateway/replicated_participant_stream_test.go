@@ -122,7 +122,7 @@ func TestTxnReadLogSpillsPastItsBound(t *testing.T) {
 // checks the group forgets keys without intents, folding their commits
 // into the commit floor.
 func TestParticipantKeyStatesStayBounded(t *testing.T) {
-	g := &replicatedParticipantGroup{keyIdx: make(map[string]uint32)}
+	g := &replicatedParticipantGroup{}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	held := g.getOrCreateKey([]byte("held"))
@@ -131,8 +131,8 @@ func TestParticipantKeyStatesStayBounded(t *testing.T) {
 	committed.latestCommitted = hlc.Timestamp{WallTime: 99}
 	for i := 0; i < 3*maxParticipantKeyStates; i++ {
 		g.getOrCreateKey([]byte(fmt.Sprintf("read-%d", i)))
-		if len(g.keyIdx) > maxParticipantKeyStates {
-			t.Fatalf("tracked %d keys, bound %d", len(g.keyIdx), maxParticipantKeyStates)
+		if g.keyIdx.Len() > maxParticipantKeyStates {
+			t.Fatalf("tracked %d keys, bound %d", g.keyIdx.Len(), maxParticipantKeyStates)
 		}
 	}
 	if ks := g.lookupKey([]byte("held")); ks == nil || ks.activeIntentTxn != 7 {

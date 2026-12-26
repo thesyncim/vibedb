@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -640,6 +641,32 @@ func replicatedDeclarationChangedOnlyByTableRename(oldDDL, newDDL, renameOld, re
 	return renderReplicatedCreateTable(oldStmt.CreateTable) == renderReplicatedCreateTable(newStmt.CreateTable)
 }
 
+func indexSchemaDDLGlobalTopology(
+	oldDescriptors []IndexDescriptor,
+	oldTable string,
+	newDescriptors []IndexDescriptor,
+	newTable string,
+	finalRelations []sqldriver.ReplicatedShardRelationIdentity,
+) (oldIdx bytemap.Table[uint32], newIdx bytemap.Table[uint32], relIdx bytemap.Table[uint32]) {
+	for i := range oldDescriptors {
+		if oldDescriptors[i].Table == oldTable && oldDescriptors[i].Flags&IndexGlobal != 0 {
+			oldIdx.PutString(oldDescriptors[i].Relation, uint32(i))
+		}
+	}
+	for i := range newDescriptors {
+		if newDescriptors[i].Table == newTable && newDescriptors[i].Flags&IndexGlobal != 0 {
+			newIdx.PutString(newDescriptors[i].Relation, uint32(i))
+		}
+	}
+	if len(finalRelations) > 0 {
+		relIdx.Reserve(len(finalRelations))
+		for i := range finalRelations {
+			relIdx.PutString(finalRelations[i].Table, uint32(i))
+		}
+	}
+	return oldIdx, newIdx, relIdx
+}
+
 func applySchemaDDLGlobalIndexTopology(
 	state *Snapshot,
 	placement distribution.TablePlacement,
@@ -651,34 +678,24 @@ func applySchemaDDLGlobalIndexTopology(
 	profiles []ReplicatedTableProfile,
 ) (distribution.ClusterConfig, []ReplicatedTableProfile, error) {
 	config := cloneConfig(state.config)
-	oldGlobals := make(map[string]IndexDescriptor)
-	for _, idx := range state.indexDescriptors() {
-		if idx.Table == sourceProfile.Table && idx.Flags&IndexGlobal != 0 {
-			oldGlobals[idx.Relation] = idx
-		}
-	}
-	newGlobals := make(map[string]IndexDescriptor)
-	for _, idx := range indexes {
-		if idx.Table == targetTable && idx.Flags&IndexGlobal != 0 {
-			newGlobals[idx.Relation] = idx
-		}
-	}
-	relByTable := make(map[string]sqldriver.ReplicatedShardRelationIdentity, len(finalRelations))
-	for _, rel := range finalRelations {
-		relByTable[rel.Table] = rel
-	}
+	oldDescriptors := state.indexDescriptors()
+	oldGlobals, newGlobals, relByTable := indexSchemaDDLGlobalTopology(
+		oldDescriptors, sourceProfile.Table, indexes, targetTable, finalRelations,
+	)
 	// Remove placements and profiles for any dropped global index relations.
-	for oldRel := range oldGlobals {
-		if _, kept := newGlobals[oldRel]; kept {
-			continue
+	oldGlobals.Iterate(func(oldRel []byte, _ uint32) bool {
+		if newGlobals.Has(oldRel) {
+			return true
 		}
+		relName := string(oldRel)
 		config.Placements = slices.DeleteFunc(config.Placements, func(p distribution.TablePlacement) bool {
-			return p.Table == oldRel
+			return p.Table == relName
 		})
 		profiles = slices.DeleteFunc(profiles, func(p ReplicatedTableProfile) bool {
-			return p.Table == oldRel
+			return p.Table == relName
 		})
-	}
+		return true
+	})
 	// Rename base table placement when ALTER TABLE ... RENAME TO changes the table name.
 	if targetTable != sourceProfile.Table {
 		for i := range config.Placements {
@@ -699,18 +716,27 @@ func applySchemaDDLGlobalIndexTopology(
 			}
 			profiles[i].SchemaGeneration++
 			profiles[i].LogicalSchemaDigest = logical
-			if rel, ok := relByTable[profiles[i].Table]; ok {
-				profiles[i].Relation = replication.RelationID(rel.Relation)
+			if relIdx, ok := relByTable.GetString(profiles[i].Table); ok {
+				profiles[i].Relation = replication.RelationID(finalRelations[relIdx].Relation)
 			}
 		}
 	}
 	// Add placement and profile for any newly introduced global index relation.
-	for relName, idx := range newGlobals {
-		if _, existed := oldGlobals[relName]; existed {
+	for i := range indexes {
+		idx := indexes[i]
+		if idx.Table != targetTable || idx.Flags&IndexGlobal == 0 {
 			continue
 		}
-		rel, ok := relByTable[relName]
-		if !ok || rel.Kind != sqldriver.ReplicatedShardRelationGlobalIndex ||
+		relName := idx.Relation
+		if oldGlobals.HasString(relName) {
+			continue
+		}
+		relIdx, ok := relByTable.GetString(relName)
+		if !ok {
+			return distribution.ClusterConfig{}, nil, ErrSchemaRollout
+		}
+		rel := finalRelations[relIdx]
+		if rel.Kind != sqldriver.ReplicatedShardRelationGlobalIndex ||
 			len(idx.Paths) < 1 || len(idx.Paths) > 4 || int(rel.KeyArity) != len(idx.Paths) {
 			return distribution.ClusterConfig{}, nil, ErrSchemaRollout
 		}
@@ -744,33 +770,23 @@ func reconcileSchemaDDLGlobalIndexTopology(
 	profiles []ReplicatedTableProfile,
 ) (distribution.ClusterConfig, []ReplicatedTableProfile, error) {
 	config := cloneConfig(state.config)
-	oldGlobals := make(map[string]IndexDescriptor)
-	for _, idx := range state.indexDescriptors() {
-		if idx.Table == sourceProfile.Table && idx.Flags&IndexGlobal != 0 {
-			oldGlobals[idx.Relation] = idx
+	oldDescriptors := state.indexDescriptors()
+	oldGlobals, newGlobals, relByTable := indexSchemaDDLGlobalTopology(
+		oldDescriptors, sourceProfile.Table, indexes, targetTable, finalRelations,
+	)
+	oldGlobals.Iterate(func(oldRel []byte, _ uint32) bool {
+		if newGlobals.Has(oldRel) {
+			return true
 		}
-	}
-	newGlobals := make(map[string]IndexDescriptor)
-	for _, idx := range indexes {
-		if idx.Table == targetTable && idx.Flags&IndexGlobal != 0 {
-			newGlobals[idx.Relation] = idx
-		}
-	}
-	relByTable := make(map[string]sqldriver.ReplicatedShardRelationIdentity, len(finalRelations))
-	for _, rel := range finalRelations {
-		relByTable[rel.Table] = rel
-	}
-	for oldRel := range oldGlobals {
-		if _, kept := newGlobals[oldRel]; kept {
-			continue
-		}
+		relName := string(oldRel)
 		config.Placements = slices.DeleteFunc(config.Placements, func(p distribution.TablePlacement) bool {
-			return p.Table == oldRel
+			return p.Table == relName
 		})
 		profiles = slices.DeleteFunc(profiles, func(p ReplicatedTableProfile) bool {
-			return p.Table == oldRel
+			return p.Table == relName
 		})
-	}
+		return true
+	})
 	if targetTable != sourceProfile.Table {
 		for i := range config.Placements {
 			if config.Placements[i].Table == sourceProfile.Table {
@@ -783,12 +799,21 @@ func reconcileSchemaDDLGlobalIndexTopology(
 			}
 		}
 	}
-	for relName, idx := range newGlobals {
-		if _, existed := oldGlobals[relName]; existed {
+	for i := range indexes {
+		idx := indexes[i]
+		if idx.Table != targetTable || idx.Flags&IndexGlobal == 0 {
 			continue
 		}
-		rel, ok := relByTable[relName]
-		if !ok || rel.Kind != sqldriver.ReplicatedShardRelationGlobalIndex ||
+		relName := idx.Relation
+		if oldGlobals.HasString(relName) {
+			continue
+		}
+		relIdx, ok := relByTable.GetString(relName)
+		if !ok {
+			return distribution.ClusterConfig{}, nil, ErrSchemaRollout
+		}
+		rel := finalRelations[relIdx]
+		if rel.Kind != sqldriver.ReplicatedShardRelationGlobalIndex ||
 			len(idx.Paths) < 1 || len(idx.Paths) > 4 || int(rel.KeyArity) != len(idx.Paths) {
 			return distribution.ClusterConfig{}, nil, ErrSchemaRollout
 		}
@@ -1218,15 +1243,11 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 				ct.Columns[j].CheckExpr = nil
 			}
 			if len(singleTableChecks) > 0 {
-				dropSet := make(map[int]struct{}, len(singleTableChecks))
-				for _, k := range singleTableChecks {
-					dropSet[k] = struct{}{}
-				}
 				nextSQLs := make([]string, 0, len(ct.CheckSQLs)-len(singleTableChecks))
 				nextNames := make([]string, 0, len(ct.CheckNames))
 				nextExprs := make([]*sqlast.Expr, 0, len(ct.CheckConstraints))
 				for k := range ct.CheckSQLs {
-					if _, drop := dropSet[k]; drop {
+					if slices.Contains(singleTableChecks, k) {
 						continue
 					}
 					nextSQLs = append(nextSQLs, ct.CheckSQLs[k])

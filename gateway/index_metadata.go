@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -399,16 +400,13 @@ var (
 )
 
 func validateCompactPlannerDimensions(config distribution.ClusterConfig) error {
-	for kind, count := range map[string]int{
-		"distribution": len(config.Distributions),
-		"placement":    len(config.Placements),
-		"manifest":     len(config.Manifests),
-	} {
-		if err := validateCompactPlannerCount(kind, uint64(count)); err != nil {
-			return err
-		}
+	if err := validateCompactPlannerCount("distribution", uint64(len(config.Distributions))); err != nil {
+		return err
 	}
-	return nil
+	if err := validateCompactPlannerCount("placement", uint64(len(config.Placements))); err != nil {
+		return err
+	}
+	return validateCompactPlannerCount("manifest", uint64(len(config.Manifests)))
 }
 
 func validateCompactPlannerCount(kind string, count uint64) error {
@@ -426,47 +424,51 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 		return plannerIndexBuild{}, &CatalogError{Reason: "index count exceeds compact catalog capacity"}
 	}
 
-	placements := make(map[string]distribution.TablePlacement, len(config.Placements))
-	placementOrdinals := make(map[string]uint32, len(config.Placements))
+	var placementOrdinals bytemap.Table[uint32]
+	placementOrdinals.Reserve(len(config.Placements))
 	for i := range config.Placements {
-		placements[config.Placements[i].Table] = config.Placements[i]
-		placementOrdinals[config.Placements[i].Table] = uint32(i)
+		placementOrdinals.PutString(config.Placements[i].Table, uint32(i))
 	}
 	specs := make(map[distribution.DistributionName]distribution.DistributionSpec, len(config.Distributions))
 	for i := range config.Distributions {
 		specs[config.Distributions[i].Name] = config.Distributions[i]
 	}
-	ids := make(map[uint64]string, len(descriptors))
-	names := make(map[string]struct{}, len(descriptors))
-	globalRelations := make(map[string]string, len(descriptors))
+	ids := make(map[uint64]uint32, len(descriptors))
+	var names bytemap.Set
+	names.Reserve(len(descriptors))
+	var globalRelations bytemap.Table[uint32]
+	var nameKeyBuf [128]byte
 	pathCount := uint64(0)
 	for i := range descriptors {
 		d := &descriptors[i]
 		if err := validateIndexCatalogName("table", d.Table); err != nil {
 			return plannerIndexBuild{}, indexCatalogError(d, err.Error())
 		}
-		placement, ok := placements[d.Table]
+		placementOrd, ok := placementOrdinals.GetString(d.Table)
 		if !ok {
 			return plannerIndexBuild{}, indexCatalogError(d, "table has no placement")
 		}
+		placement := config.Placements[placementOrd]
 		if d.IndexID == 0 {
 			return plannerIndexBuild{}, indexCatalogError(d, "index id is zero")
 		}
-		if previous, duplicate := ids[d.IndexID]; duplicate {
-			return plannerIndexBuild{}, indexCatalogError(d, fmt.Sprintf("index id %d is also used by %s", d.IndexID, previous))
+		if prevIdx, duplicate := ids[d.IndexID]; duplicate {
+			prev := &descriptors[prevIdx]
+			return plannerIndexBuild{}, indexCatalogError(d, fmt.Sprintf("index id %d is also used by %s.%s", d.IndexID, prev.Table, prev.Name))
 		}
-		ids[d.IndexID] = d.Table + "." + d.Name
+		ids[d.IndexID] = uint32(i)
 		if d.Incarnation == 0 {
 			return plannerIndexBuild{}, indexCatalogError(d, "incarnation is zero")
 		}
 		if err := validateIndexCatalogName("name", d.Name); err != nil {
 			return plannerIndexBuild{}, indexCatalogError(d, err.Error())
 		}
-		nameKey := d.Table + "\x00" + d.Name
-		if _, duplicate := names[nameKey]; duplicate {
+		nameKey := append(nameKeyBuf[:0], d.Table...)
+		nameKey = append(nameKey, 0)
+		nameKey = append(nameKey, d.Name...)
+		if !names.Add(nameKey) {
 			return plannerIndexBuild{}, indexCatalogError(d, "duplicate index name on table")
 		}
-		names[nameKey] = struct{}{}
 		if d.Flags&^allIndexFlags != 0 {
 			return plannerIndexBuild{}, indexCatalogError(d, fmt.Sprintf("unknown flags %#x", d.Flags&^allIndexFlags))
 		}
@@ -501,20 +503,22 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 			if err := validateIndexCatalogName("relation", d.Relation); err != nil {
 				return plannerIndexBuild{}, indexCatalogError(d, err.Error())
 			}
-			relationPlacement, exists := placements[d.Relation]
+			relationOrd, exists := placementOrdinals.GetString(d.Relation)
 			if !exists {
 				return plannerIndexBuild{}, indexCatalogError(d,
 					"global index relation has no placement")
 			}
+			relationPlacement := config.Placements[relationOrd]
 			if d.Relation == d.Table {
 				return plannerIndexBuild{}, indexCatalogError(d,
 					"global index relation aliases its base table")
 			}
-			if owner, exists := globalRelations[d.Relation]; exists {
+			if ownerIdx, exists := globalRelations.GetString(d.Relation); exists {
+				owner := &descriptors[ownerIdx]
 				return plannerIndexBuild{}, indexCatalogError(d,
-					fmt.Sprintf("global index relation is already owned by %s", owner))
+					fmt.Sprintf("global index relation is already owned by %s.%s", owner.Table, owner.Name))
 			}
-			globalRelations[d.Relation] = d.Table + "." + d.Name
+			globalRelations.PutString(d.Relation, uint32(i))
 			relationSpec := specs[relationPlacement.Distribution]
 			// Colocated global index relations share the base table's arity-1
 			// distribution while routing their full 1..4-column canonical tuple
@@ -612,10 +616,11 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 	// Interning exists only while the snapshot is built. The retained form is
 	// one exact-size string plus fixed-width references, never one map per table
 	// or index.
-	refs := make(map[string]plannerStringRef, len(descriptors)+pathCountInt)
+	var refs bytemap.Table[plannerStringRef]
+	refs.Reserve(len(descriptors) + pathCountInt)
 	arenaBytes := make([]byte, 0)
 	intern := func(value string) (plannerStringRef, error) {
-		if ref, ok := refs[value]; ok {
+		if ref, ok := refs.GetString(value); ok {
 			return ref, nil
 		}
 		if uint64(len(arenaBytes))+uint64(len(value)) > arenaLimit {
@@ -623,7 +628,7 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 		}
 		ref := plannerStringRef{offset: uint32(len(arenaBytes)), length: uint32(len(value))}
 		arenaBytes = append(arenaBytes, value...)
-		refs[value] = ref
+		refs.PutString(value, ref)
 		return ref, nil
 	}
 
@@ -632,12 +637,13 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 		paths:   make([]plannerStringRef, pathCountInt),
 		spans:   make([]plannerIndexSpan, len(planner)),
 	}
-	if len(globalRelations) != 0 {
+	if globalRelations.Len() != 0 {
 		build.relations = make([]uint32, len(ordered))
 	}
-	tableOrdinals := make(map[string]uint32, len(planner))
+	var tableOrdinals bytemap.Table[uint32]
+	tableOrdinals.Reserve(len(planner))
 	for i := range planner {
-		tableOrdinals[config.Placements[planner[i].placement].Table] = uint32(i)
+		tableOrdinals.PutString(config.Placements[planner[i].placement].Table, uint32(i))
 	}
 	pathBase := uint32(0)
 	for i := range ordered {
@@ -646,7 +652,7 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 		if err != nil {
 			return plannerIndexBuild{}, err
 		}
-		tableOrdinal := tableOrdinals[d.Table]
+		tableOrdinal, _ := tableOrdinals.GetString(d.Table)
 		entry := newPlannerIndex(
 			d.IndexID, d.Incarnation, name, pathBase,
 			planner[tableOrdinal].placement,
@@ -674,7 +680,7 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 			for pi, pp := range d.PrimaryPaths {
 				primaryOrds[pi] = uint8(slices.Index(d.LocatorPaths, pp))
 			}
-			build.relations[i] = placementOrdinals[d.Relation]
+			build.relations[i], _ = placementOrdinals.GetString(d.Relation)
 			build.globalPrograms = append(build.globalPrograms, plannerGlobalIndexProgram{
 				ordinal: uint32(i), pointerBase: uint32(len(build.globalPointerRefs)),
 				keyCount: uint8(len(d.Paths)), locatorCount: uint8(len(d.LocatorPaths)),

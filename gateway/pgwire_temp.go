@@ -568,7 +568,8 @@ type gatewayHybridSelectStatement struct {
 	tree        *sqlast.SelectStmt
 	tempRefs    []string
 	permRefs    []string
-	batchedCols map[string][]string
+	tempCols    [][]string
+	permCols    [][]string
 	permSQL     []string
 	tempScratch []driver.TempTableBatchScratch
 	permBatches []hybridPermBatchScratch
@@ -611,26 +612,37 @@ func (s *postgresSession) prepareHybridSelect(
 	tree := parsed.Select
 	var (
 		compiled    *query.Statement
-		batchedCols map[string][]string
+		tempCols    [][]string
+		permCols    [][]string
 		permSQL     []string
 		tempScratch []driver.TempTableBatchScratch
 		permBatches []hybridPermBatchScratch
 		permColBuf  [][][]query.Cell
 		err         error
 	)
-	if live := coordinatorLiveColumns(tree); live != nil && allHybridTablesInMap(tempRefs, permRefs, live) {
-		compiled, err = query.PrepareTableBatchJoin(text, tree, queryParameterTypes, live)
+	if live := coordinatorLiveColumns(tree); live != nil && allHybridTablesInLive(tempRefs, permRefs, live) {
+		liveMap := make(map[string][]string, len(live))
+		for i := range live {
+			liveMap[live[i].table] = live[i].cols
+		}
+		compiled, err = query.PrepareTableBatchJoin(text, tree, queryParameterTypes, liveMap)
 		if err != nil {
 			return nil, err
 		}
 		if compiled.ReadsTableBatches() {
-			batchedCols = live
+			tempCols = make([][]string, len(tempRefs))
+			for i, ref := range tempRefs {
+				tempCols[i], _ = lookupCoordinatorLiveTable(live, ref)
+			}
+			permCols = make([][]string, len(permRefs))
 			tempScratch = make([]driver.TempTableBatchScratch, len(tempRefs))
 			permBatches = make([]hybridPermBatchScratch, len(permRefs))
 			permColBuf = make([][][]query.Cell, len(permRefs))
 			permSQL = make([]string, len(permRefs))
 			for i, permRef := range permRefs {
-				permSQL[i] = buildHybridPermSelectSQL(permRef, live[permRef])
+				cols, _ := lookupCoordinatorLiveTable(live, permRef)
+				permCols[i] = cols
+				permSQL[i] = buildHybridPermSelectSQL(permRef, cols)
 			}
 		}
 	}
@@ -650,7 +662,8 @@ func (s *postgresSession) prepareHybridSelect(
 		tree:        tree,
 		tempRefs:    tempRefs,
 		permRefs:    permRefs,
-		batchedCols: batchedCols,
+		tempCols:    tempCols,
+		permCols:    permCols,
 		permSQL:     permSQL,
 		tempScratch: tempScratch,
 		permBatches: permBatches,
@@ -672,14 +685,14 @@ func (s *postgresSession) prepareHybridSelect(
 	return st, nil
 }
 
-func allHybridTablesInMap(tempRefs, permRefs []string, live map[string][]string) bool {
+func allHybridTablesInLive(tempRefs, permRefs []string, live []coordinatorLiveTable) bool {
 	for _, name := range tempRefs {
-		if _, ok := live[name]; !ok {
+		if _, ok := lookupCoordinatorLiveTable(live, name); !ok {
 			return false
 		}
 	}
 	for _, name := range permRefs {
-		if _, ok := live[name]; !ok {
+		if _, ok := lookupCoordinatorLiveTable(live, name); !ok {
 			return false
 		}
 	}
@@ -854,10 +867,10 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 
 	started := time.Now()
 	var src query.Source
-	if p.batchedCols != nil {
+	if p.tempCols != nil || p.permCols != nil {
 		batches := p.batches[:0]
 		for i, tempRef := range p.tempRefs {
-			batch, ok, batchErr := s.tempSession.TempTableBatchInto(ctx, tempRef, p.batchedCols[tempRef], &p.tempScratch[i])
+			batch, ok, batchErr := s.tempSession.TempTableBatchInto(ctx, tempRef, p.tempCols[i], &p.tempScratch[i])
 			if batchErr != nil {
 				return batchErr
 			}
@@ -867,7 +880,7 @@ func (p *gatewayHybridSelectStatement) QueryInto(ctx context.Context, args []any
 			batches = append(batches, batch)
 		}
 		for i, permRef := range p.permRefs {
-			batch, fetchErr := s.buildPermanentTableBatchInto(ctx, permRef, p.permSQL[i], p.batchedCols[permRef], &p.permBatches[i], &p.permColBuf[i])
+			batch, fetchErr := s.buildPermanentTableBatchInto(ctx, permRef, p.permSQL[i], p.permCols[i], &p.permBatches[i], &p.permColBuf[i])
 			if fetchErr != nil {
 				return fetchErr
 			}

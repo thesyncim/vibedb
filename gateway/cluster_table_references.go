@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -27,7 +28,7 @@ const referencingSQLKeys = 1024
 type referencedKeys struct {
 	table  string
 	cols   []string
-	set    map[string]struct{}
+	set    bytemap.Set
 	tuples [][]distribution.Scalar
 	where  string
 	params []shardservice.Param
@@ -39,14 +40,16 @@ type referencedKeys struct {
 func newReferencedKeys(fk *clusterForeignKey, tuples [][]distribution.Scalar) (*referencedKeys, error) {
 	k := &referencedKeys{
 		table: fk.Child, cols: fk.ChildColumns, tuples: tuples,
-		set: make(map[string]struct{}, len(tuples)),
+	}
+	if len(tuples) > 0 {
+		k.set.Reserve(len(tuples))
 	}
 	for _, tuple := range tuples {
 		key, err := canonicalScalarTupleKey(tuple)
 		if err != nil {
 			return nil, err
 		}
-		k.set[key] = struct{}{}
+		k.set.AddString(key)
 	}
 	limit := referencingSQLKeys
 	if n := fkCompositeBatchLimit(len(k.cols)); n > 0 {
@@ -210,7 +213,7 @@ func (s *ReplicatedShardParticipantStore) referencingShardKeys(ctx context.Conte
 					if !ok {
 						return ErrReplicatedTransaction
 					}
-					if _, hit := keys.set[key]; !hit {
+					if !keys.set.HasString(key) {
 						continue
 					}
 				}
@@ -338,8 +341,7 @@ func (s *DistributedTxSession) referencingRows(ctx context.Context, snap *Snapsh
 		if err != nil {
 			return false
 		}
-		_, hit := keys.set[key]
-		return hit
+		return keys.set.HasString(key)
 	}
 	var matched []distributedCandidateRow
 	reader := s.referencingKeyReader()
@@ -364,13 +366,10 @@ func (s *DistributedTxSession) referencingRows(ctx context.Context, snap *Snapsh
 	}
 	var prefixBuf [128]byte
 	prefix := append(append(prefixBuf[:0], fk.Child...), 0, 0)
-	var own map[string]struct{}
+	var own bytemap.Set
 	for _, shard := range shards {
 		if err := s.txn.StagedWrites(shard.groupID, prefix, func(key, doc []byte) error {
-			if own == nil {
-				own = make(map[string]struct{})
-			}
-			own[string(key)] = struct{}{}
+			own.Add(key)
 			if doc == nil || !holds(doc) {
 				return nil
 			}
@@ -383,31 +382,40 @@ func (s *DistributedTxSession) referencingRows(ctx context.Context, snap *Snapsh
 			return nil, err
 		}
 	}
-	var committed map[uint64][][]byte
-	var seen map[string]struct{}
+	type committedGroupKeys struct {
+		group uint64
+		keys  [][]byte
+	}
+	var committed []committedGroupKeys
+	var seen bytemap.Set
 	if err := reader.referencingKeys(ctx, keys, 0, func(group uint64, key []byte) error {
-		if own != nil {
-			if _, ok := own[string(key)]; ok {
-				return nil
-			}
+		if own.Has(key) {
+			return nil
 		}
 		if refuse != nil {
 			return refuse
 		}
-		if seen == nil {
-			seen = make(map[string]struct{})
-			committed = make(map[uint64][][]byte)
-		}
-		if _, ok := seen[string(key)]; !ok {
+		if seen.Add(key) {
 			cloned := bytes.Clone(key)
-			seen[string(cloned)] = struct{}{}
-			committed[group] = append(committed[group], cloned)
+			slot := -1
+			for i := range committed {
+				if committed[i].group == group {
+					slot = i
+					break
+				}
+			}
+			if slot < 0 {
+				committed = append(committed, committedGroupKeys{group: group, keys: [][]byte{cloned}})
+			} else {
+				committed[slot].keys = append(committed[slot].keys, cloned)
+			}
 		}
 		return nil
 	}); err != nil {
 		return nil, wrapDistributedTxError(err)
 	}
-	for group, groupKeys := range committed {
+	for _, entry := range committed {
+		group, groupKeys := entry.group, entry.keys
 		for len(groupKeys) > 0 {
 			page := groupKeys[:min(len(groupKeys), referencingRowsPage)]
 			groupKeys = groupKeys[len(page):]

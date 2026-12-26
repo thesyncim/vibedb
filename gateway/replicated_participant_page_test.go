@@ -63,7 +63,7 @@ func TestParticipantPageSeek(t *testing.T) {
 }
 
 func historyFixture(n int) *replicatedParticipantGroup {
-	g := &replicatedParticipantGroup{keyIdx: make(map[string]uint32)}
+	g := &replicatedParticipantGroup{}
 	for i := 1; i <= n; i++ {
 		ks := g.getOrCreateKey(EncodeDistributedNumberKey("t", strconv.Itoa(i)))
 		ks.chain.Delete(hlc.Timestamp{WallTime: 1})
@@ -109,9 +109,11 @@ func TestParticipantPageHistoryLifecycle(t *testing.T) {
 	g := historyFixture(n)
 	// Remove arbitrary nodes, including internal ones, then remap all slots.
 	for i := 1; i <= n; i++ {
-		k := string(EncodeDistributedNumberKey("t", strconv.Itoa((i*97)%n+1)))
+		k := EncodeDistributedNumberKey("t", strconv.Itoa((i*97)%n+1))
 		if i%7 != 0 {
-			g.deleteKeyLocked(k, g.keyIdx[k])
+			if idx, ok := g.keyIdx.Get(k); ok {
+				g.deleteKeyLocked(k, idx)
+			}
 		}
 	}
 	if !g.maybeCompactKeyStatesLocked() {
@@ -233,7 +235,7 @@ func TestLiveRF3ScanAndReadsTrackNoKeyStates(t *testing.T) {
 	}
 	g := store.getGroup(group)
 	g.mu.RLock()
-	tracked, logged := len(g.keyIdx), g.txnReads[7].len()
+	tracked, logged := g.keyIdx.Len(), g.txnReads[7].len()
 	g.mu.RUnlock()
 	if tracked != 0 {
 		t.Fatalf("scan and reads left %d key states, want 0", tracked)

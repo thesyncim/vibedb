@@ -398,7 +398,6 @@ func TestPreparedDirectEligibleUsesPreparedPlanZeroAlloc(t *testing.T) {
 
 func TestParticipantStoreTxnReadLogZeroAllocAndLargePromotion(t *testing.T) {
 	g := &replicatedParticipantGroup{
-		keyIdx:       make(map[string]uint32),
 		stagedTxns:   make(map[uint64]*replicatedStagedTxn),
 		resolvedTxns: make(map[uint64]bool),
 	}
@@ -523,7 +522,7 @@ func TestParticipantStoreKeyStatesCompactsAfterBurstAndGC(t *testing.T) {
 	store.GC(hlc.Timestamp{WallTime: oldTS.WallTime + 1})
 
 	g.mu.RLock()
-	liveAfter := len(g.keyIdx)
+	liveAfter := g.keyIdx.Len()
 	statesLenAfter := len(g.keyStates)
 	statesCapAfter := cap(g.keyStates)
 	freeCapAfter := cap(g.freeKeySlots)
@@ -558,7 +557,7 @@ func TestParticipantStoreKeyStatesCompactsAfterBurstAndGC(t *testing.T) {
 	store.GC(hlc.Timestamp{WallTime: freshTS.WallTime + 1})
 
 	g.mu.RLock()
-	emptyLive := len(g.keyIdx)
+	emptyLive := g.keyIdx.Len()
 	emptyCap := cap(g.keyStates)
 	emptyFreeCap := cap(g.freeKeySlots)
 	g.mu.RUnlock()
@@ -615,7 +614,7 @@ func TestParticipantStoreAmortizedGCAndStaleTxnReadsSweep(t *testing.T) {
 	}
 
 	g.mu.RLock()
-	remainingKeys := len(g.keyIdx)
+	remainingKeys := g.keyIdx.Len()
 	remainingKeyCap := cap(g.keyStates)
 	remainingReads := len(g.txnReads)
 	_, hasStaged := g.txnReads[stagedTxnID]
@@ -731,7 +730,7 @@ func TestParticipantStoreScanSQLCacheStrictlyBoundedRace(t *testing.T) {
 			t.Fatalf("cachedScanSQL(%s) = %q, want %q", table, got, want)
 		}
 		store.mu.Lock()
-		size := len(store.scanSQLCache)
+		size := len(store.scanSQLQueries)
 		store.mu.Unlock()
 		if size > maxParticipantScanSQLCacheEntries {
 			t.Fatalf("scanSQLCache grew to %d > max %d", size, maxParticipantScanSQLCacheEntries)
@@ -757,7 +756,7 @@ func TestParticipantStoreScanSQLCacheStrictlyBoundedRace(t *testing.T) {
 	wg.Wait()
 
 	store.mu.Lock()
-	finalSize := len(store.scanSQLCache)
+	finalSize := len(store.scanSQLQueries)
 	store.mu.Unlock()
 	if finalSize > maxParticipantScanSQLCacheEntries {
 		t.Fatalf("concurrent scanSQLCache size = %d > max %d", finalSize, maxParticipantScanSQLCacheEntries)
@@ -800,7 +799,7 @@ func TestParticipantStoreAmortizedGCHonorsCoordinatorHorizon(t *testing.T) {
 			store.CleanupTxn(i)
 		}
 		g.mu.RLock()
-		remaining := len(g.keyIdx)
+		remaining := g.keyIdx.Len()
 		g.mu.RUnlock()
 		if evicted := remaining == 0; evicted != tc.evicted {
 			t.Fatalf("%s: remaining keys = %d, want evicted=%v", tc.name, remaining, tc.evicted)
