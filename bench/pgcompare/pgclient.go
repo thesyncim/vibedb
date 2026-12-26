@@ -4,6 +4,7 @@ package pgcompare
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -137,11 +138,7 @@ func (c *PGClient) startup(user, database string) error {
 
 // ExecSimple runs a simple query ('Q') and returns the number of DataRows seen.
 func (c *PGClient) ExecSimple(sql string) (int64, error) {
-	c.buf = c.buf[:0]
-	c.buf = append(c.buf, 'Q', 0, 0, 0, 0)
-	c.buf = appendCString(c.buf, sql)
-	binary.BigEndian.PutUint32(c.buf[1:5], uint32(len(c.buf)-1))
-	if _, err := c.conn.Write(c.buf); err != nil {
+	if err := c.writeSimpleQuery(sql); err != nil {
 		return 0, err
 	}
 	return c.drainUntilReady()
@@ -150,11 +147,7 @@ func (c *PGClient) ExecSimple(sql string) (int64, error) {
 // QuerySimpleFirstRow runs a simple query and returns total row count plus the
 // raw text cells of the first row.
 func (c *PGClient) QuerySimpleFirstRow(sql string) (int64, []string, error) {
-	c.buf = c.buf[:0]
-	c.buf = append(c.buf, 'Q', 0, 0, 0, 0)
-	c.buf = appendCString(c.buf, sql)
-	binary.BigEndian.PutUint32(c.buf[1:5], uint32(len(c.buf)-1))
-	if _, err := c.conn.Write(c.buf); err != nil {
+	if err := c.writeSimpleQuery(sql); err != nil {
 		return 0, nil, err
 	}
 	var rows int64
@@ -163,12 +156,19 @@ func (c *PGClient) QuerySimpleFirstRow(sql string) (int64, []string, error) {
 	for {
 		typ, body, err := c.readMsg()
 		if err != nil {
+			if firstErr != nil {
+				return rows, first, firstErr
+			}
 			return rows, first, err
 		}
 		switch typ {
 		case 'D':
 			if rows == 0 {
-				first = decodeDataRowText(body)
+				decoded, derr := decodeDataRowText(body, "NULL")
+				if derr != nil && firstErr == nil {
+					firstErr = derr
+				}
+				first = decoded
 			}
 			rows++
 		case 'E':
@@ -179,6 +179,178 @@ func (c *PGClient) QuerySimpleFirstRow(sql string) (int64, []string, error) {
 			return rows, first, firstErr
 		}
 	}
+}
+
+// QuerySimpleRows runs a simple query and returns all decoded text rows,
+// representing SQL NULL columns as nullText.
+func (c *PGClient) QuerySimpleRows(sql, nullText string) ([][]string, error) {
+	if err := c.writeSimpleQuery(sql); err != nil {
+		return nil, err
+	}
+	var rows [][]string
+	var firstErr error
+	for {
+		typ, body, err := c.readMsg()
+		if err != nil {
+			if firstErr != nil {
+				return rows, firstErr
+			}
+			return rows, err
+		}
+		switch typ {
+		case 'D':
+			row, derr := decodeDataRowText(body, nullText)
+			if derr != nil {
+				if firstErr == nil {
+					firstErr = derr
+				}
+				continue
+			}
+			rows = append(rows, row)
+		case 'E':
+			if firstErr == nil {
+				firstErr = parsePGError(body)
+			}
+		case 'Z':
+			return rows, firstErr
+		}
+	}
+}
+
+// CopyInStart sends sql and waits for CopyInResponse ('G'). Callers follow it
+// with zero or more SendCopyData calls and then CopyInFinish.
+func (c *PGClient) CopyInStart(sql string) error {
+	if err := c.writeSimpleQuery(sql); err != nil {
+		return err
+	}
+	var firstErr error
+	for {
+		typ, body, err := c.readMsg()
+		if err != nil {
+			if firstErr != nil {
+				return firstErr
+			}
+			return err
+		}
+		switch typ {
+		case 'G':
+			return nil
+		case 'E':
+			if firstErr == nil {
+				firstErr = parsePGError(body)
+			}
+		case 'Z':
+			if firstErr != nil {
+				return firstErr
+			}
+			return errors.New("pgcompare: unexpected ReadyForQuery before CopyInResponse")
+		}
+	}
+}
+
+// SendCopyData writes a single CopyData ('d') frame.
+func (c *PGClient) SendCopyData(chunk []byte) error {
+	return c.sendFrame('d', chunk)
+}
+
+// CopyInFinish sends CopyDone ('c') and returns the row count from CommandComplete.
+func (c *PGClient) CopyInFinish() (int64, error) {
+	if err := c.sendFrame('c', nil); err != nil {
+		return 0, err
+	}
+	var count int64
+	var firstErr error
+	for {
+		typ, body, err := c.readMsg()
+		if err != nil {
+			if firstErr != nil {
+				return count, firstErr
+			}
+			return count, err
+		}
+		switch typ {
+		case 'C':
+			tag := strings.TrimRight(string(body), "\x00")
+			if n, ok := ParseRowCountSuffix(tag); ok {
+				count = n
+			}
+		case 'E':
+			if firstErr == nil {
+				firstErr = parsePGError(body)
+			}
+		case 'Z':
+			return count, firstErr
+		}
+	}
+}
+
+// CopyIn executes a COPY ... FROM STDIN query, splitting payload into frames
+// of at most chunkBytes (defaulting to 64 KiB when chunkBytes <= 0).
+func (c *PGClient) CopyIn(sql string, payload []byte, chunkBytes int) (int64, error) {
+	if chunkBytes <= 0 {
+		chunkBytes = 64 << 10
+	}
+	if err := c.CopyInStart(sql); err != nil {
+		return 0, err
+	}
+	for off := 0; off < len(payload); off += chunkBytes {
+		end := min(off+chunkBytes, len(payload))
+		if err := c.SendCopyData(payload[off:end]); err != nil {
+			return 0, err
+		}
+	}
+	return c.CopyInFinish()
+}
+
+// CopyOut executes a COPY ... TO STDOUT query and returns all CopyData bytes.
+func (c *PGClient) CopyOut(sql string) ([]byte, error) {
+	if err := c.writeSimpleQuery(sql); err != nil {
+		return nil, err
+	}
+	var out bytes.Buffer
+	var firstErr error
+	for {
+		typ, body, err := c.readMsg()
+		if err != nil {
+			if firstErr != nil {
+				return out.Bytes(), firstErr
+			}
+			return out.Bytes(), err
+		}
+		switch typ {
+		case 'd':
+			out.Write(body)
+		case 'E':
+			if firstErr == nil {
+				firstErr = parsePGError(body)
+			}
+		case 'Z':
+			return out.Bytes(), firstErr
+		}
+	}
+}
+
+func (c *PGClient) writeSimpleQuery(sql string) error {
+	c.buf = c.buf[:0]
+	c.buf = append(c.buf, 'Q', 0, 0, 0, 0)
+	c.buf = appendCString(c.buf, sql)
+	binary.BigEndian.PutUint32(c.buf[1:5], uint32(len(c.buf)-1))
+	_, err := c.conn.Write(c.buf)
+	return err
+}
+
+func (c *PGClient) sendFrame(tag byte, payload []byte) error {
+	var hdr [5]byte
+	hdr[0] = tag
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(payload)+4))
+	if _, err := c.conn.Write(hdr[:]); err != nil {
+		return err
+	}
+	if len(payload) > 0 {
+		_, err := c.conn.Write(payload)
+		return err
+	}
+	return nil
 }
 
 // Prepare creates a named prepared statement via Parse ('P') + Sync ('S').
@@ -201,25 +373,13 @@ func (c *PGClient) Prepare(name, sql string) error {
 // Bind ('B') + Execute ('E') + Sync ('S'), returning the DataRow count.
 func (c *PGClient) QueryPrepared(name string, params ...string) (int64, error) {
 	c.buf = c.buf[:0]
-	c.buf = append(c.buf, 'B', 0, 0, 0, 0)
-	c.buf = appendCString(c.buf, "") // unnamed portal
-	c.buf = appendCString(c.buf, name)
-	c.buf = binary.BigEndian.AppendUint16(c.buf, 0) // all text param format
-	c.buf = binary.BigEndian.AppendUint16(c.buf, uint16(len(params)))
+	var bindStart int
+	c.buf, bindStart = appendBindExecSyncPrefix(c.buf, name, len(params))
 	for _, p := range params {
 		c.buf = binary.BigEndian.AppendUint32(c.buf, uint32(len(p)))
 		c.buf = append(c.buf, p...)
 	}
-	c.buf = binary.BigEndian.AppendUint16(c.buf, 0) // all text result format
-	binary.BigEndian.PutUint32(c.buf[1:5], uint32(len(c.buf)-1))
-
-	execStart := len(c.buf)
-	c.buf = append(c.buf, 'E', 0, 0, 0, 0)
-	c.buf = appendCString(c.buf, "")
-	c.buf = binary.BigEndian.AppendUint32(c.buf, 0) // unlimited rows
-	binary.BigEndian.PutUint32(c.buf[execStart+1:execStart+5], uint32(len(c.buf)-execStart-1))
-
-	c.buf = append(c.buf, 'S', 0, 0, 0, 4)
+	c.buf = appendBindExecSyncSuffix(c.buf, bindStart)
 	if _, err := c.conn.Write(c.buf); err != nil {
 		return 0, err
 	}
@@ -246,24 +406,11 @@ func (c *PGClient) QueryPreparedIntPipeline(name string, ids []int64) (int64, er
 	var tmp [24]byte
 	for _, v := range ids {
 		p := strconv.AppendInt(tmp[:0], v, 10)
-		bindStart := len(c.buf)
-		c.buf = append(c.buf, 'B', 0, 0, 0, 0)
-		c.buf = appendCString(c.buf, "")
-		c.buf = appendCString(c.buf, name)
-		c.buf = binary.BigEndian.AppendUint16(c.buf, 0)
-		c.buf = binary.BigEndian.AppendUint16(c.buf, 1)
+		var bindStart int
+		c.buf, bindStart = appendBindExecSyncPrefix(c.buf, name, 1)
 		c.buf = binary.BigEndian.AppendUint32(c.buf, uint32(len(p)))
 		c.buf = append(c.buf, p...)
-		c.buf = binary.BigEndian.AppendUint16(c.buf, 0)
-		binary.BigEndian.PutUint32(c.buf[bindStart+1:bindStart+5], uint32(len(c.buf)-bindStart-1))
-
-		execStart := len(c.buf)
-		c.buf = append(c.buf, 'E', 0, 0, 0, 0)
-		c.buf = appendCString(c.buf, "")
-		c.buf = binary.BigEndian.AppendUint32(c.buf, 0)
-		binary.BigEndian.PutUint32(c.buf[execStart+1:execStart+5], uint32(len(c.buf)-execStart-1))
-
-		c.buf = append(c.buf, 'S', 0, 0, 0, 4)
+		c.buf = appendBindExecSyncSuffix(c.buf, bindStart)
 	}
 	if _, err := c.conn.Write(c.buf); err != nil {
 		return 0, err
@@ -283,29 +430,40 @@ func (c *PGClient) QueryPreparedIntPipeline(name string, ids []int64) (int64, er
 // QueryPreparedBytes executes a prepared statement with raw text byte params.
 func (c *PGClient) QueryPreparedBytes(name string, params ...[]byte) (int64, error) {
 	c.buf = c.buf[:0]
-	c.buf = append(c.buf, 'B', 0, 0, 0, 0)
-	c.buf = appendCString(c.buf, "")
-	c.buf = appendCString(c.buf, name)
-	c.buf = binary.BigEndian.AppendUint16(c.buf, 0)
-	c.buf = binary.BigEndian.AppendUint16(c.buf, uint16(len(params)))
+	var bindStart int
+	c.buf, bindStart = appendBindExecSyncPrefix(c.buf, name, len(params))
 	for _, p := range params {
 		c.buf = binary.BigEndian.AppendUint32(c.buf, uint32(len(p)))
 		c.buf = append(c.buf, p...)
 	}
-	c.buf = binary.BigEndian.AppendUint16(c.buf, 0)
-	binary.BigEndian.PutUint32(c.buf[1:5], uint32(len(c.buf)-1))
-
-	execStart := len(c.buf)
-	c.buf = append(c.buf, 'E', 0, 0, 0, 0)
-	c.buf = appendCString(c.buf, "")
-	c.buf = binary.BigEndian.AppendUint32(c.buf, 0)
-	binary.BigEndian.PutUint32(c.buf[execStart+1:execStart+5], uint32(len(c.buf)-execStart-1))
-
-	c.buf = append(c.buf, 'S', 0, 0, 0, 4)
+	c.buf = appendBindExecSyncSuffix(c.buf, bindStart)
 	if _, err := c.conn.Write(c.buf); err != nil {
 		return 0, err
 	}
 	return c.drainUntilReady()
+}
+
+func appendBindExecSyncPrefix(dst []byte, stmt string, nParams int) ([]byte, int) {
+	bindStart := len(dst)
+	dst = append(dst, 'B', 0, 0, 0, 0)
+	dst = appendCString(dst, "") // unnamed portal
+	dst = appendCString(dst, stmt)
+	dst = binary.BigEndian.AppendUint16(dst, 0) // all text param format
+	dst = binary.BigEndian.AppendUint16(dst, uint16(nParams))
+	return dst, bindStart
+}
+
+func appendBindExecSyncSuffix(dst []byte, bindStart int) []byte {
+	dst = binary.BigEndian.AppendUint16(dst, 0) // all text result format
+	binary.BigEndian.PutUint32(dst[bindStart+1:bindStart+5], uint32(len(dst)-bindStart-1))
+
+	execStart := len(dst)
+	dst = append(dst, 'E', 0, 0, 0, 0)
+	dst = appendCString(dst, "")
+	dst = binary.BigEndian.AppendUint32(dst, 0) // unlimited rows
+	binary.BigEndian.PutUint32(dst[execStart+1:execStart+5], uint32(len(dst)-execStart-1))
+
+	return append(dst, 'S', 0, 0, 0, 4)
 }
 
 func (c *PGClient) drainUntilReady() (int64, error) {
@@ -365,11 +523,15 @@ func parsePGError(body []byte) error {
 	for i := 0; i < len(body) && body[i] != 0; {
 		kind := body[i]
 		i++
-		end := i
-		for end < len(body) && body[end] != 0 {
-			end++
+		rel := bytes.IndexByte(body[i:], 0)
+		var val string
+		if rel < 0 {
+			val = string(body[i:])
+			i = len(body)
+		} else {
+			val = string(body[i : i+rel])
+			i += rel + 1
 		}
-		val := string(body[i:end])
 		switch kind {
 		case 'C':
 			pe.Code = val
@@ -378,7 +540,6 @@ func parsePGError(body []byte) error {
 		case 'D':
 			pe.Detail = val
 		}
-		i = end + 1
 	}
 	if pe.Message == "" {
 		pe.Message = "unknown error"
@@ -386,31 +547,31 @@ func parsePGError(body []byte) error {
 	return &pe
 }
 
-func decodeDataRowText(body []byte) []string {
+func decodeDataRowText(body []byte, nullText string) ([]string, error) {
 	if len(body) < 2 {
-		return nil
+		return nil, errors.New("pgcompare: truncated DataRow")
 	}
 	cols := int(binary.BigEndian.Uint16(body[0:2]))
 	out := make([]string, cols)
 	off := 2
 	for i := range cols {
 		if off+4 > len(body) {
-			break
+			return nil, errors.New("pgcompare: truncated DataRow column")
 		}
 		sz := int32(binary.BigEndian.Uint32(body[off : off+4]))
 		off += 4
 		if sz < 0 {
-			out[i] = "NULL"
+			out[i] = nullText
 			continue
 		}
 		end := off + int(sz)
 		if end > len(body) {
-			break
+			return nil, errors.New("pgcompare: truncated DataRow value")
 		}
 		out[i] = string(body[off:end])
 		off = end
 	}
-	return out
+	return out, nil
 }
 
 // ParseRowCountSuffix extracts a trailing integer row count from a command tag

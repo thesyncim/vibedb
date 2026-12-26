@@ -83,6 +83,44 @@ func StartNativePostgres(baseDir string) (*ServerProcess, error) {
 	return StartNativePostgresWithSync(baseDir, "")
 }
 
+func prepareUnixSocket(baseDir, subDir, sockFile, tmpPrefix string, mkDir bool) (unixSock, sockDir string, cleanup bool, err error) {
+	if runtime.GOOS == "windows" {
+		return "", "", false, nil
+	}
+	sockDir = baseDir
+	if subDir != "" {
+		sockDir = filepath.Join(baseDir, subDir)
+	}
+	cand := filepath.Join(sockDir, sockFile)
+	if len(cand) >= 100 {
+		tmpSock, tmpErr := os.MkdirTemp("", tmpPrefix)
+		if tmpErr == nil {
+			sockDir = tmpSock
+			cleanup = true
+			cand = filepath.Join(sockDir, sockFile)
+		}
+	}
+	if len(cand) >= 100 {
+		if cleanup {
+			_ = os.RemoveAll(sockDir)
+		}
+		return "", "", false, nil
+	}
+	if mkDir {
+		if err := os.MkdirAll(sockDir, 0o700); err != nil {
+			if cleanup {
+				_ = os.RemoveAll(sockDir)
+			}
+			return "", "", false, err
+		}
+		return cand, sockDir, cleanup, nil
+	}
+	if !cleanup {
+		sockDir = ""
+	}
+	return cand, sockDir, cleanup, nil
+}
+
 // StartNativePostgresWithSync initializes an ephemeral cluster inside baseDir
 // and starts postgres on a free loopback port with fsync=on,
 // synchronous_commit=on, and an optional wal_sync_method (e.g.
@@ -119,36 +157,13 @@ func StartNativePostgresWithSync(baseDir, walSyncMethod string) (*ServerProcess,
 	if err != nil {
 		return nil, err
 	}
-	pgSockDir := ""
-	unixSock := ""
-	cleanupSockDir := false
-	if runtime.GOOS != "windows" {
-		shortName := "ps"
-		if walSyncMethod != "" {
-			shortName = "psw"
-		}
-		pgSockDir = filepath.Join(baseDir, shortName)
-		cand := filepath.Join(pgSockDir, fmt.Sprintf(".s.PGSQL.%d", port))
-		if len(cand) >= 100 {
-			tmpSock, tmpErr := os.MkdirTemp("", "vpgs-")
-			if tmpErr == nil {
-				pgSockDir = tmpSock
-				cleanupSockDir = true
-				cand = filepath.Join(pgSockDir, fmt.Sprintf(".s.PGSQL.%d", port))
-			}
-		}
-		if len(cand) < 100 {
-			if err := os.MkdirAll(pgSockDir, 0o700); err != nil {
-				return nil, err
-			}
-			unixSock = cand
-		} else {
-			if cleanupSockDir {
-				_ = os.RemoveAll(pgSockDir)
-			}
-			pgSockDir = ""
-			cleanupSockDir = false
-		}
+	shortName := "ps"
+	if walSyncMethod != "" {
+		shortName = "psw"
+	}
+	unixSock, pgSockDir, cleanupSockDir, err := prepareUnixSocket(baseDir, shortName, fmt.Sprintf(".s.PGSQL.%d", port), "vpgs-", true)
+	if err != nil {
+		return nil, err
 	}
 	args := []string{
 		"-D", dataDir,
@@ -173,7 +188,7 @@ func StartNativePostgresWithSync(baseDir, walSyncMethod string) (*ServerProcess,
 		if cleanupSockDir {
 			_ = os.RemoveAll(pgSockDir)
 		}
-		return nil, fmt.Errorf("postgres start failed: %v", err)
+		return nil, fmt.Errorf("postgres start failed: %w", err)
 	}
 
 	sp := &ServerProcess{
@@ -220,30 +235,13 @@ func StartVibeDBServerWithSync(binPath, baseDir, walSyncMethod string) (*ServerP
 	if err != nil {
 		return nil, err
 	}
-	vibeSockDir := ""
-	unixSock := ""
-	cleanupSockDir := false
-	if runtime.GOOS != "windows" {
-		sockFile := "vs.sock"
-		if walSyncMethod != "" && walSyncMethod != "auto" {
-			sockFile = "vsw.sock"
-		}
-		cand := filepath.Join(baseDir, sockFile)
-		if len(cand) >= 100 {
-			tmpSock, tmpErr := os.MkdirTemp("", "vvdb-")
-			if tmpErr == nil {
-				vibeSockDir = tmpSock
-				cleanupSockDir = true
-				cand = filepath.Join(vibeSockDir, "v.sock")
-			}
-		}
-		if len(cand) < 100 {
-			unixSock = cand
-		} else if cleanupSockDir {
-			_ = os.RemoveAll(vibeSockDir)
-			vibeSockDir = ""
-			cleanupSockDir = false
-		}
+	sockFile := "vs.sock"
+	if walSyncMethod != "" && walSyncMethod != "auto" {
+		sockFile = "vsw.sock"
+	}
+	unixSock, vibeSockDir, cleanupSockDir, err := prepareUnixSocket(baseDir, "", sockFile, "vvdb-", false)
+	if err != nil {
+		return nil, err
 	}
 	args := []string{
 		"-addr", addr,

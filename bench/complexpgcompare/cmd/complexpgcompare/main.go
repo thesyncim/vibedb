@@ -28,13 +28,6 @@ func main() {
 	pgVacuumFull := flag.Bool("pg-vacuum-full", true, "run PostgreSQL VACUUM (FULL, ANALYZE) + CHECKPOINT after seed and after churn (VibeDB never runs VACUUM)")
 	flag.Parse()
 
-	syncMode := *walSyncMethod
-	if m, err := pageio.ParseWALSyncMethod(syncMode); err != nil {
-		fatalf("wal-sync-method: %v", err)
-	} else {
-		syncMode = m.String()
-	}
-
 	scale := complexpgcompare.Scale{
 		Accounts:    *accounts,
 		Entities:    *entities,
@@ -46,61 +39,74 @@ func main() {
 		Seed:        20261223,
 	}
 
+	if err := run(*walSyncMethod, scale, *warmup, *iters, *churnOps, *pgVacuumFull); err != nil {
+		fmt.Fprintf(os.Stderr, "complexpgcompare: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(syncMode string, scale complexpgcompare.Scale, warmup, iters, churnOps int, pgVacuumFull bool) error {
+	if m, err := pageio.ParseWALSyncMethod(syncMode); err != nil {
+		return fmt.Errorf("wal-sync-method: %w", err)
+	} else {
+		syncMode = m.String()
+	}
+
 	tmp, err := os.MkdirTemp("", "complexpgcompare-*")
 	if err != nil {
-		fatalf("mkdtemp: %v", err)
+		return fmt.Errorf("mkdtemp: %w", err)
 	}
 	defer os.RemoveAll(tmp)
 
 	wd, err := os.Getwd()
 	if err != nil {
-		fatalf("getwd: %v", err)
+		return fmt.Errorf("getwd: %w", err)
 	}
 	vibeBin := filepath.Join(tmp, "vibesrv")
 	if err := pgcompare.BuildVibeServerBinary(wd, vibeBin); err != nil {
-		fatalf("build vibesrv: %v", err)
+		return fmt.Errorf("build vibesrv: %w", err)
 	}
 
 	pgSrv, err := pgcompare.StartNativePostgresWithSync(tmp, syncMode)
 	if err != nil {
-		fatalf("start postgres: %v", err)
+		return fmt.Errorf("start postgres: %w", err)
 	}
 	defer pgSrv.Stop()
 
 	vdbSrv, err := pgcompare.StartVibeDBServerWithSync(vibeBin, tmp, syncMode)
 	if err != nil {
-		fatalf("start vibedb: %v", err)
+		return fmt.Errorf("start vibedb: %w", err)
 	}
 	defer vdbSrv.Stop()
 
 	pgClient, err := complexpgcompare.DialSimple(pgSrv.Addr, pgSrv.User, pgSrv.Database, 5*time.Second)
 	if err != nil {
-		fatalf("dial postgres: %v", err)
+		return fmt.Errorf("dial postgres: %w", err)
 	}
 	defer pgClient.Close()
 
 	vdbClient, err := complexpgcompare.DialSimple(vdbSrv.Addr, vdbSrv.User, vdbSrv.Database, 5*time.Second)
 	if err != nil {
-		fatalf("dial vibedb: %v", err)
+		return fmt.Errorf("dial vibedb: %w", err)
 	}
 	defer vdbClient.Close()
 
 	totalRows := scale.Accounts + scale.Entities + scale.Memberships + scale.Events + scale.Annotations + scale.ReadMarkers
 	fmt.Printf("Host load: %s\n", complexpgcompare.HostLoadAvg())
 	fmt.Printf("Dataset: accounts=%d entities=%d memberships=%d events=%d annotations=%d read_markers=%d total=%d tenants=%d (warmup=%d iters=%d churn_ops=%d)\n\n",
-		scale.Accounts, scale.Entities, scale.Memberships, scale.Events, scale.Annotations, scale.ReadMarkers, totalRows, scale.Tenants, *warmup, *iters, *churnOps)
+		scale.Accounts, scale.Entities, scale.Memberships, scale.Events, scale.Annotations, scale.ReadMarkers, totalRows, scale.Tenants, warmup, iters, churnOps)
 
 	t0 := time.Now()
 	pgWarns, err := complexpgcompare.Seed(pgClient, scale)
 	if err != nil {
-		fatalf("seed postgres: %v", err)
+		return fmt.Errorf("seed postgres: %w", err)
 	}
 	pgSeed := time.Since(t0)
 
 	t1 := time.Now()
 	vdbWarns, err := complexpgcompare.Seed(vdbClient, scale)
 	if err != nil {
-		fatalf("seed vibedb: %v", err)
+		return fmt.Errorf("seed vibedb: %w", err)
 	}
 	vdbSeed := time.Since(t1)
 
@@ -113,17 +119,23 @@ func main() {
 	}
 	fmt.Println()
 
-	pgPostSeedRaw := captureStorage("post-seed (pre-VACUUM FULL)", pgClient, pgSrv.DataDir, vdbSrv.DataDir)
+	pgPostSeedRaw, err := captureStorage("post-seed (pre-VACUUM FULL)", pgClient, pgSrv.DataDir, vdbSrv.DataDir)
+	if err != nil {
+		return err
+	}
 	printStorageReport(pgPostSeedRaw)
 
 	pgPostSeed := pgPostSeedRaw
-	if *pgVacuumFull {
+	if pgVacuumFull {
 		dur, err := complexpgcompare.VacuumFullAnalyzePG(pgClient)
 		if err != nil {
-			fatalf("postgres post-seed VACUUM (FULL, ANALYZE) + CHECKPOINT: %v", err)
+			return fmt.Errorf("postgres post-seed VACUUM (FULL, ANALYZE) + CHECKPOINT: %w", err)
 		}
 		fmt.Printf("Postgres post-seed VACUUM (FULL, ANALYZE) + CHECKPOINT: %s\n\n", dur.Round(time.Millisecond))
-		pgPostSeed = captureStorage("post-seed (PG after VACUUM FULL ANALYZE)", pgClient, pgSrv.DataDir, vdbSrv.DataDir)
+		pgPostSeed, err = captureStorage("post-seed (PG after VACUUM FULL ANALYZE)", pgClient, pgSrv.DataDir, vdbSrv.DataDir)
+		if err != nil {
+			return err
+		}
 		printStorageReport(pgPostSeed)
 	}
 
@@ -150,22 +162,26 @@ func main() {
 				fmt.Printf("<!-- %s -->\n", err.Error())
 			}
 		}
-		for range *warmup {
-			_, _ = pgClient.QueryRows(pat.SQL)
-			_, _ = vdbClient.QueryRows(pat.SQL)
+		for range warmup {
+			if _, err := pgClient.QueryRows(pat.SQL); err != nil {
+				return fmt.Errorf("pg warmup %s: %w", pat.Name, err)
+			}
+			if _, err := vdbClient.QueryRows(pat.SQL); err != nil {
+				return fmt.Errorf("vdb warmup %s: %w", pat.Name, err)
+			}
 		}
-		pgDurs := make([]time.Duration, 0, *iters)
-		vdbDurs := make([]time.Duration, 0, *iters)
-		for range *iters {
+		pgDurs := make([]time.Duration, 0, iters)
+		vdbDurs := make([]time.Duration, 0, iters)
+		for range iters {
 			s := time.Now()
 			if _, err := pgClient.QueryRows(pat.SQL); err != nil {
-				fatalf("pg bench %s: %v", pat.Name, err)
+				return fmt.Errorf("pg bench %s: %w", pat.Name, err)
 			}
 			pgDurs = append(pgDurs, time.Since(s))
 
 			s = time.Now()
 			if _, err := vdbClient.QueryRows(pat.SQL); err != nil {
-				fatalf("vdb bench %s: %v", pat.Name, err)
+				return fmt.Errorf("vdb bench %s: %w", pat.Name, err)
 			}
 			vdbDurs = append(vdbDurs, time.Since(s))
 		}
@@ -179,8 +195,8 @@ func main() {
 			pat.Name, len(pgRows), parity, pgS.P50MS, pgS.P95MS, vdbS.P50MS, vdbS.P95MS, ratio)
 	}
 
-	if *churnOps > 0 {
-		ops := complexpgcompare.BuildChurnOps(scale, *churnOps)
+	if churnOps > 0 {
+		ops := complexpgcompare.BuildChurnOps(scale, churnOps)
 		fmt.Printf("\n## Write Churn (%d mixed DML ops)\n", len(ops))
 
 		pgChurn := runChurn(pgClient, ops)
@@ -197,39 +213,27 @@ func main() {
 		}
 		fmt.Println()
 
-		pgPostChurnRaw := captureStorage("post-churn (pre-VACUUM FULL)", pgClient, pgSrv.DataDir, vdbSrv.DataDir)
+		pgPostChurnRaw, err := captureStorage("post-churn (pre-VACUUM FULL)", pgClient, pgSrv.DataDir, vdbSrv.DataDir)
+		if err != nil {
+			return err
+		}
 		printStorageReport(pgPostChurnRaw)
-		fmt.Printf("Bloat delta (post-churn pre-VACUUM FULL - post-seed):\n")
-		fmt.Printf("  Postgres DataDir: %+d KiB (%+.2f MiB)\n",
-			pgPostChurnRaw.pgDirKB-pgPostSeed.pgDirKB, float64(pgPostChurnRaw.pgDirKB-pgPostSeed.pgDirKB)/1024)
-		fmt.Printf("  Postgres DB size: %+d KiB (%+.2f MiB)\n",
-			(pgPostChurnRaw.pgDBBytes-pgPostSeed.pgDBBytes)/1024, float64(pgPostChurnRaw.pgDBBytes-pgPostSeed.pgDBBytes)/(1024*1024))
-		fmt.Printf("  VibeDB DataDir:   %+d KiB (%+.2f MiB)\n",
-			pgPostChurnRaw.vdbDirKB-pgPostSeed.vdbDirKB, float64(pgPostChurnRaw.vdbDirKB-pgPostSeed.vdbDirKB)/1024)
-		if *pgVacuumFull {
-			fmt.Printf("Bloat delta (post-churn pre-VACUUM FULL - post-seed pre-VACUUM FULL):\n")
-			fmt.Printf("  Postgres DataDir: %+d KiB (%+.2f MiB)\n",
-				pgPostChurnRaw.pgDirKB-pgPostSeedRaw.pgDirKB, float64(pgPostChurnRaw.pgDirKB-pgPostSeedRaw.pgDirKB)/1024)
-			fmt.Printf("  Postgres DB size: %+d KiB (%+.2f MiB)\n",
-				(pgPostChurnRaw.pgDBBytes-pgPostSeedRaw.pgDBBytes)/1024, float64(pgPostChurnRaw.pgDBBytes-pgPostSeedRaw.pgDBBytes)/(1024*1024))
-			fmt.Printf("  VibeDB DataDir:   %+d KiB (%+.2f MiB)\n",
-				pgPostChurnRaw.vdbDirKB-pgPostSeedRaw.vdbDirKB, float64(pgPostChurnRaw.vdbDirKB-pgPostSeedRaw.vdbDirKB)/1024)
+		printSizeDelta("Bloat delta (post-churn pre-VACUUM FULL - post-seed):", pgPostChurnRaw, pgPostSeed)
+		if pgVacuumFull {
+			printSizeDelta("Bloat delta (post-churn pre-VACUUM FULL - post-seed pre-VACUUM FULL):", pgPostChurnRaw, pgPostSeedRaw)
 			fmt.Println()
 
 			dur, err := complexpgcompare.VacuumFullAnalyzePG(pgClient)
 			if err != nil {
-				fatalf("postgres post-churn VACUUM (FULL, ANALYZE) + CHECKPOINT: %v", err)
+				return fmt.Errorf("postgres post-churn VACUUM (FULL, ANALYZE) + CHECKPOINT: %w", err)
 			}
 			fmt.Printf("Postgres post-churn VACUUM (FULL, ANALYZE) + CHECKPOINT: %s\n\n", dur.Round(time.Millisecond))
-			pgPostChurn := captureStorage("post-churn (PG after VACUUM FULL ANALYZE)", pgClient, pgSrv.DataDir, vdbSrv.DataDir)
+			pgPostChurn, err := captureStorage("post-churn (PG after VACUUM FULL ANALYZE)", pgClient, pgSrv.DataDir, vdbSrv.DataDir)
+			if err != nil {
+				return err
+			}
 			printStorageReport(pgPostChurn)
-			fmt.Printf("Compacted size delta (post-churn PG after VACUUM FULL vs post-seed; VibeDB zero VACUUM):\n")
-			fmt.Printf("  Postgres DataDir: %+d KiB (%+.2f MiB)\n",
-				pgPostChurn.pgDirKB-pgPostSeed.pgDirKB, float64(pgPostChurn.pgDirKB-pgPostSeed.pgDirKB)/1024)
-			fmt.Printf("  Postgres DB size: %+d KiB (%+.2f MiB)\n",
-				(pgPostChurn.pgDBBytes-pgPostSeed.pgDBBytes)/1024, float64(pgPostChurn.pgDBBytes-pgPostSeed.pgDBBytes)/(1024*1024))
-			fmt.Printf("  VibeDB DataDir:   %+d KiB (%+.2f MiB)\n",
-				pgPostChurn.vdbDirKB-pgPostSeed.vdbDirKB, float64(pgPostChurn.vdbDirKB-pgPostSeed.vdbDirKB)/1024)
+			printSizeDelta("Compacted size delta (post-churn PG after VACUUM FULL vs post-seed; VibeDB zero VACUUM):", pgPostChurn, pgPostSeed)
 			if pgPostChurn.vdbDirKB > 0 {
 				fmt.Printf("  Final size ratio (compacted PG DataDir / VibeDB DataDir): %.2fx\n",
 					float64(pgPostChurn.pgDirKB)/float64(pgPostChurn.vdbDirKB))
@@ -238,6 +242,17 @@ func main() {
 			}
 		}
 	}
+	return nil
+}
+
+func printSizeDelta(header string, after, before storageSnapshot) {
+	fmt.Println(header)
+	fmt.Printf("  Postgres DataDir: %+d KiB (%+.2f MiB)\n",
+		after.pgDirKB-before.pgDirKB, float64(after.pgDirKB-before.pgDirKB)/1024)
+	fmt.Printf("  Postgres DB size: %+d KiB (%+.2f MiB)\n",
+		(after.pgDBBytes-before.pgDBBytes)/1024, float64(after.pgDBBytes-before.pgDBBytes)/(1024*1024))
+	fmt.Printf("  VibeDB DataDir:   %+d KiB (%+.2f MiB)\n",
+		after.vdbDirKB-before.vdbDirKB, float64(after.vdbDirKB-before.vdbDirKB)/1024)
 }
 
 type tableSize struct {
@@ -255,16 +270,29 @@ type storageSnapshot struct {
 	tables    []tableSize
 }
 
-func captureStorage(phase string, pgClient *complexpgcompare.SimpleClient, pgDir, vdbDir string) storageSnapshot {
-	pgKB, _ := pgcompare.DirSizeKB(pgDir)
-	vdbKB, _ := pgcompare.DirSizeKB(vdbDir)
+func captureStorage(phase string, pgClient *complexpgcompare.SimpleClient, pgDir, vdbDir string) (storageSnapshot, error) {
+	pgKB, err := pgcompare.DirSizeKB(pgDir)
+	if err != nil {
+		return storageSnapshot{}, fmt.Errorf("measure postgres data dir (%s): %w", phase, err)
+	}
+	vdbKB, err := pgcompare.DirSizeKB(vdbDir)
+	if err != nil {
+		return storageSnapshot{}, fmt.Errorf("measure vibedb data dir (%s): %w", phase, err)
+	}
 	snap := storageSnapshot{
 		phase:    phase,
 		pgDirKB:  pgKB,
 		vdbDirKB: vdbKB,
 	}
-	if rows, err := pgClient.QueryRows(`SELECT pg_database_size(current_database())`); err == nil && len(rows) == 1 && len(rows[0]) == 1 {
-		snap.pgDBBytes, _ = strconv.ParseInt(rows[0][0], 10, 64)
+	rows, err := pgClient.QueryRows(`SELECT pg_database_size(current_database())`)
+	if err != nil {
+		return storageSnapshot{}, fmt.Errorf("pg_database_size (%s): %w", phase, err)
+	}
+	if len(rows) == 1 && len(rows[0]) == 1 {
+		snap.pgDBBytes, err = strconv.ParseInt(rows[0][0], 10, 64)
+		if err != nil {
+			return storageSnapshot{}, fmt.Errorf("parse pg_database_size %q: %w", rows[0][0], err)
+		}
 	}
 	tblSQL := `SELECT c.relname,
 		pg_total_relation_size(c.oid),
@@ -274,23 +302,34 @@ func captureStorage(phase string, pgClient *complexpgcompare.SimpleClient, pgDir
 	JOIN pg_namespace n ON n.oid = c.relnamespace
 	WHERE n.nspname = 'public' AND c.relkind = 'r'
 	ORDER BY pg_total_relation_size(c.oid) DESC`
-	if rows, err := pgClient.QueryRows(tblSQL); err == nil {
-		for _, r := range rows {
-			if len(r) != 4 {
-				continue
-			}
-			tot, _ := strconv.ParseInt(r[1], 10, 64)
-			tbl, _ := strconv.ParseInt(r[2], 10, 64)
-			idx, _ := strconv.ParseInt(r[3], 10, 64)
-			snap.tables = append(snap.tables, tableSize{
-				name:       r[0],
-				totalBytes: tot,
-				tableBytes: tbl,
-				indexBytes: idx,
-			})
-		}
+	tblRows, err := pgClient.QueryRows(tblSQL)
+	if err != nil {
+		return storageSnapshot{}, fmt.Errorf("table sizes (%s): %w", phase, err)
 	}
-	return snap
+	for _, r := range tblRows {
+		if len(r) != 4 {
+			continue
+		}
+		tot, err := strconv.ParseInt(r[1], 10, 64)
+		if err != nil {
+			return storageSnapshot{}, fmt.Errorf("parse total size for %s: %w", r[0], err)
+		}
+		tbl, err := strconv.ParseInt(r[2], 10, 64)
+		if err != nil {
+			return storageSnapshot{}, fmt.Errorf("parse table size for %s: %w", r[0], err)
+		}
+		idx, err := strconv.ParseInt(r[3], 10, 64)
+		if err != nil {
+			return storageSnapshot{}, fmt.Errorf("parse index size for %s: %w", r[0], err)
+		}
+		snap.tables = append(snap.tables, tableSize{
+			name:       r[0],
+			totalBytes: tot,
+			tableBytes: tbl,
+			indexBytes: idx,
+		})
+	}
+	return snap, nil
 }
 
 func printStorageReport(s storageSnapshot) {
@@ -382,9 +421,4 @@ func unquotedParity(want, got [][]string) bool {
 		}
 	}
 	return true
-}
-
-func fatalf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "complexpgcompare: "+format+"\n", args...)
-	os.Exit(1)
 }

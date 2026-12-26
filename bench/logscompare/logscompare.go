@@ -4,12 +4,8 @@
 package logscompare
 
 import (
-	"bufio"
 	"bytes"
-	"encoding/binary"
-	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net"
 	"os"
@@ -483,8 +479,10 @@ func Run(cfg Config) (*Report, error) {
 			syncMethod = "fsync"
 		}
 	}
-	if m, err := pageio.ParseWALSyncMethod(syncMethod); err == nil {
-		_ = pageio.SetDefaultWALSyncMethod(m)
+	if m, err := pageio.ParseWALSyncMethod(syncMethod); err != nil {
+		return nil, fmt.Errorf("wal-sync-method %q: %w", syncMethod, err)
+	} else if err := pageio.SetDefaultWALSyncMethod(m); err != nil {
+		return nil, fmt.Errorf("set wal-sync-method %q: %w", syncMethod, err)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "vibedb-logscompare-*")
@@ -870,26 +868,15 @@ func compareRowSets(label string, got, want [][]string, eps float64) string {
 
 // MeasureVibeDisk returns (.vjc bytes, total dir bytes, .vjc file count).
 func MeasureVibeDisk(dir string) (vjcBytes, totalBytes int64, vjcCount int, err error) {
-	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() {
-			return walkErr
-		}
-		info, ierr := d.Info()
-		if ierr != nil {
-			return ierr
-		}
-		sz := info.Size()
-		totalBytes += sz
-		if strings.HasSuffix(path, ".vjc") {
-			vjcBytes += sz
-			vjcCount++
-		}
-		return nil
-	})
-	return vjcBytes, totalBytes, vjcCount, err
+	return walkDirSizes(dir, ".vjc")
 }
 
 func dirBytes(dir, suffix string) (matchBytes, totalBytes int64, err error) {
+	matchBytes, totalBytes, _, err = walkDirSizes(dir, suffix)
+	return matchBytes, totalBytes, err
+}
+
+func walkDirSizes(dir, suffix string) (matchBytes, totalBytes int64, matchCount int, err error) {
 	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() {
 			return walkErr
@@ -902,10 +889,11 @@ func dirBytes(dir, suffix string) (matchBytes, totalBytes int64, err error) {
 		totalBytes += sz
 		if suffix == "" || strings.HasSuffix(path, suffix) {
 			matchBytes += sz
+			matchCount++
 		}
 		return nil
 	})
-	return matchBytes, totalBytes, err
+	return matchBytes, totalBytes, matchCount, err
 }
 
 // FormatMarkdown renders the complete head-to-head scoreboard table.
@@ -1004,168 +992,34 @@ func (r *Report) FormatMarkdown() string {
 	return b.String()
 }
 
-// --- Minimal streaming PGv3 wire client -------------------------------------
+// --- PGv3 wire client adapter -----------------------------------------------
 
 type wireClient struct {
-	conn net.Conn
-	br   *bufio.Reader
-	hdr  [5]byte
-	msg  []byte
-	buf  []byte
+	pg *pgcompare.PGClient
 }
 
 func dialPG(addr, user, database string) (*wireClient, error) {
-	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	pg, err := pgcompare.DialPG(addr, user, database, 5*time.Second)
 	if err != nil {
 		return nil, err
 	}
-	if tc, ok := conn.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-	}
-	c := &wireClient{
-		conn: conn,
-		br:   bufio.NewReaderSize(conn, 128<<10),
-		buf:  make([]byte, 0, 4096),
-	}
-	p := c.buf[:0]
-	p = binary.BigEndian.AppendUint32(p, 0)
-	p = binary.BigEndian.AppendUint32(p, 196608)
-	p = appendCStr(p, "user")
-	p = appendCStr(p, user)
-	p = appendCStr(p, "database")
-	p = appendCStr(p, database)
-	p = appendCStr(p, "client_encoding")
-	p = appendCStr(p, "UTF8")
-	p = append(p, 0)
-	binary.BigEndian.PutUint32(p[0:4], uint32(len(p)))
-	c.buf = p
-	if _, err := c.conn.Write(p); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	for {
-		typ, body, err := c.readMsg()
-		if err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		switch typ {
-		case 'R':
-			if len(body) < 4 || binary.BigEndian.Uint32(body[0:4]) != 0 {
-				_ = conn.Close()
-				return nil, errors.New("logscompare: unsupported auth method (want trust)")
-			}
-		case 'Z':
-			return c, nil
-		case 'E':
-			_ = conn.Close()
-			return nil, parseWireErr(body)
-		}
-	}
+	return &wireClient{pg: pg}, nil
 }
 
 func (c *wireClient) Close() error {
-	if c == nil || c.conn == nil {
+	if c == nil || c.pg == nil {
 		return nil
 	}
-	_, _ = c.conn.Write([]byte{'X', 0, 0, 0, 4})
-	err := c.conn.Close()
-	c.conn = nil
-	return err
-}
-
-func (c *wireClient) readMsg() (byte, []byte, error) {
-	if _, err := io.ReadFull(c.br, c.hdr[:]); err != nil {
-		return 0, nil, err
-	}
-	n := int(binary.BigEndian.Uint32(c.hdr[1:5])) - 4
-	if n < 0 {
-		return 0, nil, fmt.Errorf("logscompare: negative frame length %d", n+4)
-	}
-	if cap(c.msg) < n {
-		c.msg = make([]byte, n)
-	} else {
-		c.msg = c.msg[:n]
-	}
-	if n > 0 {
-		if _, err := io.ReadFull(c.br, c.msg); err != nil {
-			return 0, nil, err
-		}
-	}
-	return c.hdr[0], c.msg, nil
-}
-
-func (c *wireClient) sendFrame(tag byte, payload []byte) error {
-	var h [5]byte
-	h[0] = tag
-	binary.BigEndian.PutUint32(h[1:5], uint32(len(payload)+4))
-	if _, err := c.conn.Write(h[:]); err != nil {
-		return err
-	}
-	if len(payload) > 0 {
-		_, err := c.conn.Write(payload)
-		return err
-	}
-	return nil
+	return c.pg.Close()
 }
 
 func (c *wireClient) execSimple(sql string) error {
-	c.buf = c.buf[:0]
-	c.buf = append(c.buf, 'Q', 0, 0, 0, 0)
-	c.buf = appendCStr(c.buf, sql)
-	binary.BigEndian.PutUint32(c.buf[1:5], uint32(len(c.buf)-1))
-	if _, err := c.conn.Write(c.buf); err != nil {
-		return err
-	}
-	var firstErr error
-	for {
-		typ, body, err := c.readMsg()
-		if err != nil {
-			if firstErr != nil {
-				return firstErr
-			}
-			return err
-		}
-		switch typ {
-		case 'E':
-			if firstErr == nil {
-				firstErr = parseWireErr(body)
-			}
-		case 'Z':
-			return firstErr
-		}
-	}
+	_, err := c.pg.ExecSimple(sql)
+	return err
 }
 
 func (c *wireClient) queryAllRows(sql string) ([][]string, error) {
-	c.buf = c.buf[:0]
-	c.buf = append(c.buf, 'Q', 0, 0, 0, 0)
-	c.buf = appendCStr(c.buf, sql)
-	binary.BigEndian.PutUint32(c.buf[1:5], uint32(len(c.buf)-1))
-	if _, err := c.conn.Write(c.buf); err != nil {
-		return nil, err
-	}
-	var rows [][]string
-	var firstErr error
-	for {
-		typ, body, err := c.readMsg()
-		if err != nil {
-			if firstErr != nil {
-				return rows, firstErr
-			}
-			return rows, err
-		}
-		switch typ {
-		case 'D':
-			rows = append(rows, decodeTextRow(body))
-		case 'E':
-			if firstErr == nil {
-				firstErr = parseWireErr(body)
-			}
-		case 'Z':
-			return rows, firstErr
-		}
-	}
+	return c.pg.QuerySimpleRows(sql, "NULL")
 }
 
 func (c *wireClient) queryInt64(sql string) (int64, error) {
@@ -1180,20 +1034,11 @@ func (c *wireClient) queryInt64(sql string) (int64, error) {
 }
 
 func (c *wireClient) copyFromBytes(sql string, payload []byte) (int64, error) {
-	if err := c.startCopyIn(sql); err != nil {
-		return 0, err
-	}
-	for off := 0; off < len(payload); off += CopyFrameBytes {
-		end := min(off+CopyFrameBytes, len(payload))
-		if err := c.sendFrame('d', payload[off:end]); err != nil {
-			return 0, err
-		}
-	}
-	return c.finishCopyIn()
+	return c.pg.CopyIn(sql, payload, CopyFrameBytes)
 }
 
 func (c *wireClient) copyFromStream(sql string, totalRows int) (rows int64, rawJSON int64, copyBytes int64, err error) {
-	if err := c.startCopyIn(sql); err != nil {
+	if err := c.pg.CopyInStart(sql); err != nil {
 		return 0, 0, 0, err
 	}
 	var buf bytes.Buffer
@@ -1206,7 +1051,7 @@ func (c *wireClient) copyFromStream(sql string, totalRows int) (rows int64, rawJ
 			b := buf.Bytes()
 			for off := 0; off < len(b); off += CopyFrameBytes {
 				end := min(off+CopyFrameBytes, len(b))
-				if err := c.sendFrame('d', b[off:end]); err != nil {
+				if err := c.pg.SendCopyData(b[off:end]); err != nil {
 					return 0, 0, 0, err
 				}
 			}
@@ -1214,127 +1059,6 @@ func (c *wireClient) copyFromStream(sql string, totalRows int) (rows int64, rawJ
 			buf.Reset()
 		}
 	}
-	rows, err = c.finishCopyIn()
+	rows, err = c.pg.CopyInFinish()
 	return rows, int64(jsonLen), copyBytes, err
-}
-
-func (c *wireClient) startCopyIn(sql string) error {
-	c.buf = c.buf[:0]
-	c.buf = append(c.buf, 'Q', 0, 0, 0, 0)
-	c.buf = appendCStr(c.buf, sql)
-	binary.BigEndian.PutUint32(c.buf[1:5], uint32(len(c.buf)-1))
-	if _, err := c.conn.Write(c.buf); err != nil {
-		return err
-	}
-	var firstErr error
-	for {
-		typ, body, err := c.readMsg()
-		if err != nil {
-			if firstErr != nil {
-				return firstErr
-			}
-			return err
-		}
-		switch typ {
-		case 'G':
-			return nil
-		case 'E':
-			if firstErr == nil {
-				firstErr = parseWireErr(body)
-			}
-		case 'Z':
-			if firstErr != nil {
-				return firstErr
-			}
-			return errors.New("logscompare: unexpected ReadyForQuery before CopyInResponse")
-		}
-	}
-}
-
-func (c *wireClient) finishCopyIn() (int64, error) {
-	if err := c.sendFrame('c', nil); err != nil {
-		return 0, err
-	}
-	var count int64
-	var firstErr error
-	for {
-		typ, body, err := c.readMsg()
-		if err != nil {
-			if firstErr != nil {
-				return count, firstErr
-			}
-			return count, err
-		}
-		switch typ {
-		case 'C':
-			tag := strings.TrimRight(string(body), "\x00")
-			if n, ok := pgcompare.ParseRowCountSuffix(tag); ok {
-				count = n
-			}
-		case 'E':
-			if firstErr == nil {
-				firstErr = parseWireErr(body)
-			}
-		case 'Z':
-			return count, firstErr
-		}
-	}
-}
-
-func appendCStr(dst []byte, s string) []byte {
-	dst = append(dst, s...)
-	return append(dst, 0)
-}
-
-func parseWireErr(body []byte) error {
-	var code, msg, detail string
-	for i := 0; i < len(body) && body[i] != 0; {
-		k := body[i]
-		i++
-		end := i
-		for end < len(body) && body[end] != 0 {
-			end++
-		}
-		val := string(body[i:end])
-		switch k {
-		case 'C':
-			code = val
-		case 'M':
-			msg = val
-		case 'D':
-			detail = val
-		}
-		i = end + 1
-	}
-	if detail != "" {
-		return fmt.Errorf("wire %s: %s (%s)", code, msg, detail)
-	}
-	return fmt.Errorf("wire %s: %s", code, msg)
-}
-
-func decodeTextRow(body []byte) []string {
-	if len(body) < 2 {
-		return nil
-	}
-	cols := int(binary.BigEndian.Uint16(body[0:2]))
-	out := make([]string, cols)
-	off := 2
-	for i := range cols {
-		if off+4 > len(body) {
-			break
-		}
-		sz := int32(binary.BigEndian.Uint32(body[off : off+4]))
-		off += 4
-		if sz < 0 {
-			out[i] = "NULL"
-			continue
-		}
-		end := off + int(sz)
-		if end > len(body) {
-			break
-		}
-		out[i] = string(body[off:end])
-		off = end
-	}
-	return out
 }

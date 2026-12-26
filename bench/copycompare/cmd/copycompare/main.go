@@ -5,8 +5,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/binary"
-	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -20,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thesyncim/vibedb/bench/pgcompare"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/pgwire"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -50,20 +49,25 @@ func main() {
 		os.Exit(2)
 	}
 
-	initdbPath, postgresPath, err := findPostgresBinaries()
-	if err != nil {
+	if err := run(*rows, syncMode, *cpuProfile); err != nil {
 		fmt.Fprintf(os.Stderr, "copycompare: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func run(rows int, syncMode, cpuProfile string) error {
+	initdbPath, postgresPath, err := pgcompare.FindPostgresBinaries()
+	if err != nil {
+		return err
+	}
 	tmpDir, err := os.MkdirTemp("", "vibedb-copycmp-*")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "copycompare: mkdirtemp: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("mkdirtemp: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
 	uptimeOut, _ := exec.Command("uptime").Output()
-	fmt.Printf("Dataset: %d mixed typed rows (int64, float64, text, bool, timestamptz, NULLs, escapes)\n", *rows)
+	fmt.Printf("Dataset: %d mixed typed rows (int64, float64, text, bool, timestamptz, NULLs, escapes)\n", rows)
 	fmt.Printf("Load: %s\n", strings.TrimSpace(string(uptimeOut)))
 	if runtime.GOOS == "darwin" {
 		fmt.Println("Durability note: VibeDB and PostgreSQL use matched wal_sync_method modes (fsync vs fsync; fsync_writethrough vs fsync_writethrough).")
@@ -71,7 +75,7 @@ func main() {
 	fmt.Println()
 
 	const ddl = `CREATE TABLE events (id BIGINT PRIMARY KEY, seq BIGINT, ratio DOUBLE PRECISION, label TEXT, active BOOLEAN, ts TIMESTAMPTZ)`
-	textPayload := buildTextPayload(*rows)
+	textPayload := buildTextPayload(rows)
 
 	type pgTimings struct {
 		label                         string
@@ -79,80 +83,90 @@ func main() {
 		textOut, csvOut, binOut       time.Duration
 		textBytes, csvBytes, binBytes []byte
 	}
-	runPG := func(sub, method string) pgTimings {
+	runPG := func(sub, method string) (pgTimings, error) {
 		pgDir := filepath.Join(tmpDir, sub)
 		if err := os.MkdirAll(pgDir, 0o700); err != nil {
-			fmt.Fprintf(os.Stderr, "copycompare: mkdir %s: %v\n", pgDir, err)
-			os.Exit(1)
+			return pgTimings{}, fmt.Errorf("mkdir %s: %w", pgDir, err)
 		}
 		pgAddr, stopPG, err := startPostgresWithSync(initdbPath, postgresPath, pgDir, method)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "copycompare: start pg (%s): %v\n", method, err)
-			os.Exit(1)
+			return pgTimings{}, fmt.Errorf("start pg (%s): %w", method, err)
 		}
 		defer stopPG()
 
-		pgConn, err := dialPG(pgAddr, "postgres", "postgres")
+		pgConn, err := pgcompare.DialPG(pgAddr, "postgres", "postgres", 5*time.Second)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "copycompare: dial pg (%s): %v\n", method, err)
-			os.Exit(1)
+			return pgTimings{}, fmt.Errorf("dial pg (%s): %w", method, err)
 		}
 		defer pgConn.Close()
 
-		if _, err := pgConn.execSimple(ddl); err != nil {
-			fmt.Fprintf(os.Stderr, "copycompare: pg ddl (%s): %v\n", method, err)
-			os.Exit(1)
+		if _, err := pgConn.ExecSimple(ddl); err != nil {
+			return pgTimings{}, fmt.Errorf("pg ddl (%s): %w", method, err)
 		}
 		t0 := time.Now()
-		if n, err := pgConn.copyFrom(`COPY events (id, seq, ratio, label, active, ts) FROM STDIN WITH (FORMAT text)`, textPayload); err != nil || n != int64(*rows) {
-			fmt.Fprintf(os.Stderr, "copycompare: pg seed text (%s) failed n=%d err=%v\n", method, n, err)
-			os.Exit(1)
+		if n, err := pgConn.CopyIn(`COPY events (id, seq, ratio, label, active, ts) FROM STDIN WITH (FORMAT text)`, textPayload, 64<<10); err != nil || n != int64(rows) {
+			return pgTimings{}, fmt.Errorf("pg seed text (%s) failed n=%d err=%w", method, n, err)
 		}
 		res := pgTimings{label: "PG 18.6 (" + method + ")", textIn: time.Since(t0), textBytes: textPayload}
 
 		var e error
-		res.textOut, res.textBytes, e = pgConn.benchCopyTo(`COPY events (id, seq, ratio, label, active, ts) TO STDOUT WITH (FORMAT text)`)
+		res.textOut, res.textBytes, e = benchCopyTo(pgConn, `COPY events (id, seq, ratio, label, active, ts) TO STDOUT WITH (FORMAT text)`)
 		if e != nil {
-			fmt.Fprintf(os.Stderr, "copycompare: pg export text (%s): %v\n", method, e)
-			os.Exit(1)
+			return pgTimings{}, fmt.Errorf("pg export text (%s): %w", method, e)
 		}
-		res.csvOut, res.csvBytes, e = pgConn.benchCopyTo(`COPY events (id, seq, ratio, label, active, ts) TO STDOUT WITH (FORMAT csv)`)
+		res.csvOut, res.csvBytes, e = benchCopyTo(pgConn, `COPY events (id, seq, ratio, label, active, ts) TO STDOUT WITH (FORMAT csv)`)
 		if e != nil {
-			fmt.Fprintf(os.Stderr, "copycompare: pg export csv (%s): %v\n", method, e)
-			os.Exit(1)
+			return pgTimings{}, fmt.Errorf("pg export csv (%s): %w", method, e)
 		}
-		res.binOut, res.binBytes, e = pgConn.benchCopyTo(`COPY events (id, seq, ratio, label, active, ts) TO STDOUT WITH (FORMAT binary)`)
+		res.binOut, res.binBytes, e = benchCopyTo(pgConn, `COPY events (id, seq, ratio, label, active, ts) TO STDOUT WITH (FORMAT binary)`)
 		if e != nil {
-			fmt.Fprintf(os.Stderr, "copycompare: pg export binary (%s): %v\n", method, e)
-			os.Exit(1)
+			return pgTimings{}, fmt.Errorf("pg export binary (%s): %w", method, e)
 		}
 
-		_, _ = pgConn.execSimple(`TRUNCATE TABLE events`)
+		if _, err := pgConn.ExecSimple(`TRUNCATE TABLE events`); err != nil {
+			return pgTimings{}, fmt.Errorf("pg truncate before csv (%s): %w", method, err)
+		}
 		t0 = time.Now()
-		if n, err := pgConn.copyFrom(`COPY events (id, seq, ratio, label, active, ts) FROM STDIN WITH (FORMAT csv)`, res.csvBytes); err != nil || n != int64(*rows) {
-			fmt.Fprintf(os.Stderr, "copycompare: pg import csv (%s) n=%d err=%v\n", method, n, err)
-			os.Exit(1)
+		if n, err := pgConn.CopyIn(`COPY events (id, seq, ratio, label, active, ts) FROM STDIN WITH (FORMAT csv)`, res.csvBytes, 64<<10); err != nil || n != int64(rows) {
+			return pgTimings{}, fmt.Errorf("pg import csv (%s) n=%d err=%w", method, n, err)
 		}
 		res.csvIn = time.Since(t0)
 
-		_, _ = pgConn.execSimple(`TRUNCATE TABLE events`)
+		if _, err := pgConn.ExecSimple(`TRUNCATE TABLE events`); err != nil {
+			return pgTimings{}, fmt.Errorf("pg truncate before binary (%s): %w", method, err)
+		}
 		t0 = time.Now()
-		if n, err := pgConn.copyFrom(`COPY events (id, seq, ratio, label, active, ts) FROM STDIN WITH (FORMAT binary)`, res.binBytes); err != nil || n != int64(*rows) {
-			fmt.Fprintf(os.Stderr, "copycompare: pg import binary (%s) n=%d err=%v\n", method, n, err)
-			os.Exit(1)
+		if n, err := pgConn.CopyIn(`COPY events (id, seq, ratio, label, active, ts) FROM STDIN WITH (FORMAT binary)`, res.binBytes, 64<<10); err != nil || n != int64(rows) {
+			return pgTimings{}, fmt.Errorf("pg import binary (%s) n=%d err=%w", method, n, err)
 		}
 		res.binIn = time.Since(t0)
-		return res
+		return res, nil
 	}
 
 	var pgRuns []pgTimings
 	switch syncMode {
 	case "fsync":
-		pgRuns = append(pgRuns, runPG("pg-fsync", "fsync"))
+		r, err := runPG("pg-fsync", "fsync")
+		if err != nil {
+			return err
+		}
+		pgRuns = append(pgRuns, r)
 	case "fsync_writethrough":
-		pgRuns = append(pgRuns, runPG("pg-wt", "fsync_writethrough"))
+		r, err := runPG("pg-wt", "fsync_writethrough")
+		if err != nil {
+			return err
+		}
+		pgRuns = append(pgRuns, r)
 	case "both":
-		pgRuns = append(pgRuns, runPG("pg-fsync", "fsync"), runPG("pg-wt", "fsync_writethrough"))
+		r1, err := runPG("pg-fsync", "fsync")
+		if err != nil {
+			return err
+		}
+		r2, err := runPG("pg-wt", "fsync_writethrough")
+		if err != nil {
+			return err
+		}
+		pgRuns = append(pgRuns, r1, r2)
 	}
 	pgCSVBytes := pgRuns[0].csvBytes
 	pgBinBytes := pgRuns[0].binBytes
@@ -160,35 +174,30 @@ func main() {
 
 	// Match VibeDB's wal_sync_method to the first requested PG sync mode
 	// (or each PG mode individually when comparing both).
-	vibeSyncMethod := pgRuns[0].label
-	if syncMode == "fsync_writethrough" {
-		vibeSyncMethod = "fsync_writethrough"
-	} else if syncMode == "fsync" {
-		vibeSyncMethod = "fsync"
-	} else {
-		vibeSyncMethod = pageio.DefaultWALSyncMethod().String()
+	vibeSyncMethod := pageio.DefaultWALSyncMethod().String()
+	if syncMode == "fsync" || syncMode == "fsync_writethrough" {
+		vibeSyncMethod = syncMode
 	}
-	if m, err := pageio.ParseWALSyncMethod(vibeSyncMethod); err == nil {
-		_ = pageio.SetDefaultWALSyncMethod(m)
+	if m, err := pageio.ParseWALSyncMethod(vibeSyncMethod); err != nil {
+		return fmt.Errorf("parse wal sync method %q: %w", vibeSyncMethod, err)
+	} else if err := pageio.SetDefaultWALSyncMethod(m); err != nil {
+		return fmt.Errorf("set wal sync method %q: %w", vibeSyncMethod, err)
 	}
 	// Start VibeDB live TCP pgwire server.
 	vibeAddr, stopVibe, err := startVibeDB(tmpDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "copycompare: start vibedb: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("start vibedb: %w", err)
 	}
 	defer stopVibe()
 
-	vibeConn, err := dialPG(vibeAddr, "postgres", "bench")
+	vibeConn, err := pgcompare.DialPG(vibeAddr, "postgres", "bench", 5*time.Second)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "copycompare: dial vibedb: %v\n", err)
-		os.Exit(1)
+		return fmt.Errorf("dial vibedb: %w", err)
 	}
 	defer vibeConn.Close()
 
-	if _, err := vibeConn.execSimple(ddl); err != nil {
-		fmt.Fprintf(os.Stderr, "copycompare: vibedb ddl: %v\n", err)
-		os.Exit(1)
+	if _, err := vibeConn.ExecSimple(ddl); err != nil {
+		return fmt.Errorf("vibedb ddl: %w", err)
 	}
 
 	type cell struct {
@@ -210,18 +219,16 @@ func main() {
 		{name: "BINARY export", fmtName: "binary", dir: "TO", payload: pgBinBytes},
 	}
 
-	var profFile *os.File
-	if *cpuProfile != "" {
-		profFile, err = os.Create(*cpuProfile)
+	if cpuProfile != "" {
+		profFile, err := os.Create(cpuProfile)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "copycompare: create cpuprofile: %v\n", err)
-			os.Exit(1)
+			return fmt.Errorf("create cpuprofile: %w", err)
 		}
+		defer profFile.Close()
 		if err := pprof.StartCPUProfile(profFile); err != nil {
-			_ = profFile.Close()
-			fmt.Fprintf(os.Stderr, "copycompare: start cpuprofile: %v\n", err)
-			os.Exit(1)
+			return fmt.Errorf("start cpuprofile: %w", err)
 		}
+		defer pprof.StopCPUProfile()
 	}
 
 	// Run VibeDB imports & exports, ensuring exports always read a full table.
@@ -229,41 +236,38 @@ func main() {
 		cl := &cells[i]
 		if cl.dir == "FROM" {
 			if i > 0 {
-				if _, err := vibeConn.execSimple(`DELETE FROM events`); err != nil {
-					fmt.Fprintf(os.Stderr, "copycompare: vibedb clear before %s: %v\n", cl.name, err)
-					os.Exit(1)
+				if _, err := vibeConn.ExecSimple(`DELETE FROM events`); err != nil {
+					return fmt.Errorf("vibedb clear before %s: %w", cl.name, err)
 				}
 			}
 			q := fmt.Sprintf(`COPY events (id, seq, ratio, label, active, ts) FROM STDIN WITH (FORMAT %s)`, cl.fmtName)
 			start := time.Now()
-			n, err := vibeConn.copyFrom(q, cl.payload)
+			n, err := vibeConn.CopyIn(q, cl.payload, 64<<10)
 			cl.vibeDur = time.Since(start)
 			cl.vibeErr = err
-			if err == nil && n != int64(*rows) {
-				cl.vibeErr = fmt.Errorf("row count mismatch: got %d want %d", n, *rows)
+			if err == nil && n != int64(rows) {
+				cl.vibeErr = fmt.Errorf("row count mismatch: got %d want %d", n, rows)
 			}
 			if err == nil {
 				cl.vibeBytes = len(cl.payload)
 			}
 		} else {
-			if cnt, cErr := vibeConn.queryInt(`SELECT COUNT(*) FROM events`); cErr != nil || cnt != int64(*rows) {
-				_, _ = vibeConn.execSimple(`DELETE FROM events`)
-				if _, sErr := vibeConn.copyFrom(`COPY events (id, seq, ratio, label, active, ts) FROM STDIN WITH (FORMAT text)`, textPayload); sErr != nil {
+			if cnt, cErr := queryInt(vibeConn, `SELECT COUNT(*) FROM events`); cErr != nil || cnt != int64(rows) {
+				if _, dErr := vibeConn.ExecSimple(`DELETE FROM events`); dErr != nil {
+					cl.vibeErr = dErr
+					continue
+				}
+				if _, sErr := vibeConn.CopyIn(`COPY events (id, seq, ratio, label, active, ts) FROM STDIN WITH (FORMAT text)`, textPayload, 64<<10); sErr != nil {
 					cl.vibeErr = sErr
 					continue
 				}
 			}
 			q := fmt.Sprintf(`COPY events (id, seq, ratio, label, active, ts) TO STDOUT WITH (FORMAT %s)`, cl.fmtName)
-			dur, out, err := vibeConn.benchCopyTo(q)
+			dur, out, err := benchCopyTo(vibeConn, q)
 			cl.vibeDur = dur
 			cl.vibeErr = err
 			cl.vibeBytes = len(out)
 		}
-	}
-
-	if profFile != nil {
-		pprof.StopCPUProfile()
-		_ = profFile.Close()
 	}
 
 	for rIdx, pg := range pgRuns {
@@ -275,14 +279,14 @@ func main() {
 		fmt.Println("| Cell | VibeDB rows/s | VibeDB MB/s | PG 18.6 rows/s | PG 18.6 MB/s | Speedup | Payload |")
 		fmt.Println("|---|---:|---:|---:|---:|---:|---:|")
 		for i, cl := range cells {
-			pgRPS := float64(*rows) / pgDurs[i].Seconds()
+			pgRPS := float64(rows) / pgDurs[i].Seconds()
 			pgMBs := (float64(len(cl.payload)) / (1024 * 1024)) / pgDurs[i].Seconds()
 			if cl.vibeErr != nil {
 				fmt.Printf("| %s | ERR (%s) | - | %.0f | %.1f | - | %.2f MiB |\n",
 					cl.name, cl.vibeErr, pgRPS, pgMBs, float64(len(cl.payload))/(1024*1024))
 				continue
 			}
-			vRPS := float64(*rows) / cl.vibeDur.Seconds()
+			vRPS := float64(rows) / cl.vibeDur.Seconds()
 			vMBs := (float64(cl.vibeBytes) / (1024 * 1024)) / cl.vibeDur.Seconds()
 			fmt.Printf("| %s | %.0f | %.1f | %.0f | %.1f | **%.2fx** | %.2f MiB |\n",
 				cl.name, vRPS, vMBs, pgRPS, pgMBs, vRPS/pgRPS, float64(cl.vibeBytes)/(1024*1024))
@@ -290,6 +294,24 @@ func main() {
 	}
 	uptimeEnd, _ := exec.Command("uptime").Output()
 	fmt.Printf("\nEnd load: %s\n", strings.TrimSpace(string(uptimeEnd)))
+	return nil
+}
+
+func queryInt(c *pgcompare.PGClient, q string) (int64, error) {
+	rows, first, err := c.QuerySimpleFirstRow(q)
+	if err != nil {
+		return 0, err
+	}
+	if rows == 0 || len(first) == 0 {
+		return 0, nil
+	}
+	return strconv.ParseInt(first[0], 10, 64)
+}
+
+func benchCopyTo(c *pgcompare.PGClient, q string) (time.Duration, []byte, error) {
+	start := time.Now()
+	out, err := c.CopyOut(q)
+	return time.Since(start), out, err
 }
 
 func buildTextPayload(rows int) []byte {
@@ -336,292 +358,7 @@ func buildTextPayload(rows int) []byte {
 	return buf.Bytes()
 }
 
-// --- Minimal live PGv3 TCP client --------------------------------------------
-
-type pgClient struct {
-	conn net.Conn
-	rbuf []byte
-	rpos int
-	rlen int
-}
-
-func dialPG(addr, user, db string) (*pgClient, error) {
-	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	c := &pgClient{conn: conn, rbuf: make([]byte, 128<<10)}
-	var startup bytes.Buffer
-	_ = binary.Write(&startup, binary.BigEndian, int32(0))
-	_ = binary.Write(&startup, binary.BigEndian, int32(196608))
-	startup.WriteString("user\x00" + user + "\x00database\x00" + db + "\x00\x00")
-	b := startup.Bytes()
-	binary.BigEndian.PutUint32(b[:4], uint32(len(b)))
-	if _, err := conn.Write(b); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	for {
-		tag, body, err := c.readMsg()
-		if err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		switch tag {
-		case 'R':
-			if len(body) >= 4 && binary.BigEndian.Uint32(body[:4]) != 0 {
-				_ = conn.Close()
-				return nil, fmt.Errorf("unsupported auth type %d", binary.BigEndian.Uint32(body[:4]))
-			}
-		case 'Z':
-			return c, nil
-		case 'E':
-			_ = conn.Close()
-			return nil, parsePGError(body)
-		}
-	}
-}
-
-func (c *pgClient) Close() error {
-	_, _ = c.conn.Write([]byte{'X', 0, 0, 0, 4})
-	return c.conn.Close()
-}
-
-func (c *pgClient) readExact(dst []byte) error {
-	off := 0
-	for off < len(dst) {
-		if c.rpos < c.rlen {
-			n := copy(dst[off:], c.rbuf[c.rpos:c.rlen])
-			c.rpos += n
-			off += n
-			continue
-		}
-		if len(dst)-off >= len(c.rbuf) {
-			n, err := c.conn.Read(dst[off:])
-			if n > 0 {
-				off += n
-			}
-			if err != nil {
-				return err
-			}
-			continue
-		}
-		n, err := c.conn.Read(c.rbuf)
-		if n > 0 {
-			c.rpos = 0
-			c.rlen = n
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (c *pgClient) readMsg() (byte, []byte, error) {
-	var hdr [5]byte
-	if err := c.readExact(hdr[:]); err != nil {
-		return 0, nil, err
-	}
-	n := int(binary.BigEndian.Uint32(hdr[1:5])) - 4
-	if n < 0 {
-		return 0, nil, fmt.Errorf("negative pg message length %d", n)
-	}
-	body := make([]byte, n)
-	if n > 0 {
-		if err := c.readExact(body); err != nil {
-			return 0, nil, err
-		}
-	}
-	return hdr[0], body, nil
-}
-
-func (c *pgClient) sendMsg(tag byte, body []byte) error {
-	var hdr [5]byte
-	hdr[0] = tag
-	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(body)+4))
-	if _, err := c.conn.Write(hdr[:]); err != nil {
-		return err
-	}
-	if len(body) > 0 {
-		_, err := c.conn.Write(body)
-		return err
-	}
-	return nil
-}
-
-func (c *pgClient) queryInt(q string) (int64, error) {
-	if err := c.sendMsg('Q', append([]byte(q), 0)); err != nil {
-		return 0, err
-	}
-	var val int64
-	var qErr error
-	for {
-		tag, body, err := c.readMsg()
-		if err != nil {
-			return 0, err
-		}
-		switch tag {
-		case 'D':
-			if len(body) >= 6 {
-				flen := int(int32(binary.BigEndian.Uint32(body[2:6])))
-				if flen > 0 && 6+flen <= len(body) {
-					if n, err := strconv.ParseInt(string(body[6:6+flen]), 10, 64); err == nil {
-						val = n
-					}
-				}
-			}
-		case 'E':
-			qErr = parsePGError(body)
-		case 'Z':
-			return val, qErr
-		}
-	}
-}
-
-func (c *pgClient) execSimple(q string) (int64, error) {
-	if err := c.sendMsg('Q', append([]byte(q), 0)); err != nil {
-		return 0, err
-	}
-	var count int64
-	var qErr error
-	for {
-		tag, body, err := c.readMsg()
-		if err != nil {
-			return 0, err
-		}
-		switch tag {
-		case 'D':
-			count++
-		case 'C':
-			s := strings.TrimRight(string(body), "\x00")
-			if idx := strings.LastIndexByte(s, ' '); idx >= 0 {
-				if n, err := strconv.ParseInt(s[idx+1:], 10, 64); err == nil {
-					count = n
-				}
-			}
-		case 'E':
-			qErr = parsePGError(body)
-		case 'Z':
-			return count, qErr
-		}
-	}
-}
-
-func (c *pgClient) copyFrom(q string, payload []byte) (int64, error) {
-	if err := c.sendMsg('Q', append([]byte(q), 0)); err != nil {
-		return 0, err
-	}
-	var qErr error
-	for {
-		tag, body, err := c.readMsg()
-		if err != nil {
-			return 0, err
-		}
-		switch tag {
-		case 'G':
-			goto sendData
-		case 'E':
-			qErr = parsePGError(body)
-		case 'Z':
-			return 0, qErr
-		}
-	}
-sendData:
-	const chunk = 64 << 10
-	for off := 0; off < len(payload); off += chunk {
-		end := off + chunk
-		if end > len(payload) {
-			end = len(payload)
-		}
-		if err := c.sendMsg('d', payload[off:end]); err != nil {
-			return 0, err
-		}
-	}
-	if err := c.sendMsg('c', nil); err != nil {
-		return 0, err
-	}
-	var count int64
-	for {
-		tag, body, err := c.readMsg()
-		if err != nil {
-			return 0, err
-		}
-		switch tag {
-		case 'C':
-			s := strings.TrimRight(string(body), "\x00")
-			if idx := strings.LastIndexByte(s, ' '); idx >= 0 {
-				if n, err := strconv.ParseInt(s[idx+1:], 10, 64); err == nil {
-					count = n
-				}
-			}
-		case 'E':
-			qErr = parsePGError(body)
-		case 'Z':
-			return count, qErr
-		}
-	}
-}
-
-func (c *pgClient) benchCopyTo(q string) (time.Duration, []byte, error) {
-	start := time.Now()
-	if err := c.sendMsg('Q', append([]byte(q), 0)); err != nil {
-		return 0, nil, err
-	}
-	var out bytes.Buffer
-	var qErr error
-	for {
-		tag, body, err := c.readMsg()
-		if err != nil {
-			return 0, nil, err
-		}
-		switch tag {
-		case 'd':
-			out.Write(body)
-		case 'E':
-			qErr = parsePGError(body)
-		case 'Z':
-			return time.Since(start), out.Bytes(), qErr
-		}
-	}
-}
-
-func parsePGError(body []byte) error {
-	msg := "pg error"
-	for i := 0; i < len(body) && body[i] != 0; {
-		k := body[i]
-		i++
-		end := bytes.IndexByte(body[i:], 0)
-		if end < 0 {
-			break
-		}
-		if k == 'M' {
-			msg = string(body[i : i+end])
-		}
-		i += end + 1
-	}
-	return errors.New(msg)
-}
-
 // --- Ephemeral PG 18.6 and VibeDB servers ------------------------------------
-
-func findPostgresBinaries() (string, string, error) {
-	ip, e1 := exec.LookPath("initdb")
-	pp, e2 := exec.LookPath("postgres")
-	if e1 == nil && e2 == nil {
-		return ip, pp, nil
-	}
-	for _, dir := range []string{"/opt/homebrew/bin", "/usr/local/bin"} {
-		ip = filepath.Join(dir, "initdb")
-		pp = filepath.Join(dir, "postgres")
-		if _, err1 := os.Stat(ip); err1 == nil {
-			if _, err2 := os.Stat(pp); err2 == nil {
-				return ip, pp, nil
-			}
-		}
-	}
-	return "", "", errors.New("initdb/postgres not found")
-}
 
 func freePort() (int, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -674,7 +411,7 @@ func startPostgresWithSync(initdbPath, postgresPath, baseDir, walSyncMethod stri
 	}
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		c, err := dialPG(addr, "postgres", "postgres")
+		c, err := pgcompare.DialPG(addr, "postgres", "postgres", 5*time.Second)
 		if err == nil {
 			_ = c.Close()
 			return addr, stop, nil
