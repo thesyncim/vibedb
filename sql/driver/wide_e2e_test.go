@@ -453,6 +453,125 @@ func TestWideColumnarPartitionedEndToEndParity(t *testing.T) {
 	assertWideRowsEqual(t, "after_expire", afterExpCol, afterExpRow)
 }
 
+func TestWideColumnarTimeBucketEdgeCasesParity(t *testing.T) {
+	ctx := context.Background()
+	dsn := filepath.Join(t.TempDir(), "tb_edge.vdb")
+	db, err := Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	execSQLMust(t, ctx, sess, `
+		CREATE TABLE tb_col (
+			id BIGINT PRIMARY KEY,
+			ts BIGINT NOT NULL,
+			service TEXT,
+			status BIGINT NOT NULL,
+			latency_ms DOUBLE PRECISION
+		) USING columnar
+	`)
+	execSQLMust(t, ctx, sess, `
+		CREATE TABLE tb_row (
+			id BIGINT PRIMARY KEY,
+			ts BIGINT NOT NULL,
+			service TEXT,
+			status BIGINT NOT NULL,
+			latency_ms DOUBLE PRECISION
+		)
+	`)
+
+	const rows = 400
+	svcs := []string{"auth", "billing", "catalog", "gateway"}
+	noNulls := make([]uint64, (rows+63)/64)
+	svcNulls := make([]uint64, (rows+63)/64)
+	latNulls := make([]uint64, (rows+63)/64)
+	ids := make([]int64, rows)
+	tss := make([]int64, rows)
+	statuses := make([]int64, rows)
+	lats := make([]float64, rows)
+	var sData []byte
+	sOffs := make([]uint32, 1, rows+1)
+	svcNC, latNC := 0, 0
+	for i := 0; i < rows; i++ {
+		ids[i] = int64(i + 1)
+		// Spans -200,000 ms to +199,000 ms -> tests exact SQL truncation toward zero!
+		tss[i] = int64(i-200) * 1000
+		statuses[i] = int64(200 + (i%5)*50)
+		if i%19 == 0 {
+			latNulls[i>>6] |= uint64(1) << uint(i&63)
+			latNC++
+		} else {
+			lats[i] = 1.0 + float64(i%40)*0.5
+		}
+		if i%23 == 0 {
+			svcNulls[i>>6] |= uint64(1) << uint(i&63)
+			svcNC++
+		} else {
+			sData = append(sData, svcs[i%len(svcs)]...)
+		}
+		sOffs = append(sOffs, uint32(len(sData)))
+	}
+	batch := []CopyColumnBatch{
+		{Kind: CopyColumnInt64, Ints: ids, Nulls: noNulls},
+		{Kind: CopyColumnInt64, Ints: tss, Nulls: noNulls},
+		{Kind: CopyColumnBytes, Data: sData, Offsets: sOffs, Nulls: svcNulls, NullCount: svcNC},
+		{Kind: CopyColumnInt64, Ints: statuses, Nulls: noNulls},
+		{Kind: CopyColumnFloat64, Floats: lats, Nulls: latNulls, NullCount: latNC},
+	}
+	cols := []string{"id", "ts", "service", "status", "latency_ms"}
+	for _, tbl := range []string{"tb_col", "tb_row"} {
+		if err := sess.Begin(ctx, TxOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		bw, ok, err := sess.BeginCopyBulk(ctx, tbl, cols)
+		if err != nil || !ok {
+			t.Fatalf("BeginCopyBulk(%s): ok=%v err=%v", tbl, ok, err)
+		}
+		if err := bw.WriteBatch(batch, rows); err != nil {
+			t.Fatal(err)
+		}
+		bw.Close()
+		if err := sess.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		name string
+		q    string
+	}{
+		{
+			name: "neg_mul_having_order_limit",
+			q:    `SELECT (ts / 60000) * 60000, service, COUNT(*), COUNT(latency_ms), SUM(status), MIN(latency_ms), MAX(latency_ms), AVG(latency_ms) FROM %s WHERE ts >= -180000 AND ts < 180000 GROUP BY 1, 2 HAVING COUNT(*) >= 3 ORDER BY 1 DESC, 2 ASC LIMIT 15 OFFSET 1`,
+		},
+		{
+			name: "neg_div_only",
+			q:    `SELECT ts / 60000, COUNT(*), MAX(latency_ms) FROM %s GROUP BY 1 ORDER BY 1 ASC`,
+		},
+		{
+			name: "bucket_with_null_svc_filter",
+			q:    `SELECT (ts / 60000) * 60000, service, COUNT(*) FROM %s WHERE service = 'auth' GROUP BY 1, 2 ORDER BY 1 ASC`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := queryWideAllRows(t, ctx, sess, fmt.Sprintf(tc.q, "tb_col"))
+			if !sess.conn.exec.Stats.ColumnarScan {
+				t.Fatalf("expected ColumnarScan=true for %s, got %+v", tc.name, sess.conn.exec.Stats)
+			}
+			want := queryWideAllRows(t, ctx, sess, fmt.Sprintf(tc.q, "tb_row"))
+			assertWideRowsEqual(t, tc.name, got, want)
+		})
+	}
+}
+
 func TestWideColumnarCopyEdgeCasesAndDupFailClosed(t *testing.T) {
 	ctx := context.Background()
 	dsn := filepath.Join(t.TempDir(), "wide_copy_edge.vdb")

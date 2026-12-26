@@ -48,6 +48,9 @@ type CompressedOpScratch struct {
 	tplStrOff [tplMaxTemplates][]uint32
 	// Scratch for FSST/LIKE literal parsing.
 	kmpLPS []int
+	// Reusable wide-stripe chunk decode scratch.
+	wideBatch Batch
+	wideCol   Column
 }
 
 func (sc *CompressedOpScratch) ensureI64(n int) []int64 {
@@ -498,13 +501,30 @@ func FilterEncodedInt64Range(
 			return dst, false, nil
 		}
 		bw := int(ci.data[1])
-		if bw != 0 && bw != 1 && bw != 2 && bw != 4 && bw != 8 {
-			return dst, false, nil
+		if bw > 64 {
+			return dst, false, ErrCorruptStream
 		}
 		base := int64(binary.LittleEndian.Uint64(ci.data[2:10]))
 		packed := ci.data[10:]
 		if len(packed) != packedByteLen(ci.rows, bw) {
 			return dst, false, ErrCorruptStream
+		}
+		if bw != 0 && bw != 1 && bw != 2 && bw != 4 && bw != 8 {
+			if sc == nil {
+				sc = &CompressedOpScratch{}
+			}
+			vals := sc.ensureI64(ci.rows)
+			unpackFORInt64(vals, packed, base, bw)
+			for i := 0; i < ci.rows; i++ {
+				if ci.isNull(i) {
+					continue
+				}
+				v := vals[i]
+				if (!hasLo || v >= lo) && (!hasHi || v <= hi) {
+					dst = append(dst, uint32(i))
+				}
+			}
+			return dst, true, nil
 		}
 		maxU := uint64((1 << uint(bw)) - 1)
 		uLo := uint64(0)
@@ -3753,4 +3773,1062 @@ func matchLikeBytes(s []byte, pat string, caseInsensitive bool) bool {
 		pi++
 	}
 	return pi == len(pat)
+}
+
+// ---------- 4. Zero-alloc wide-stripe chunk decode & compressed time-bucket + dict GROUP BY ----------
+
+func stringEqualsBytes(s string, b []byte) bool {
+	if len(s) != len(b) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// DecodeWideStripeChunkWithScratchInto decodes rows [rowStart, rowStart+rowCount)
+// for cols (nil for all) from a standard or wide VCSB stripe into dst, reusing
+// sc.wideBatch and sc.wideCol so steady-state chunk decodes achieve 0 B/op, 0 allocs/op.
+func DecodeWideStripeChunkWithScratchInto(
+	dst *Batch,
+	src []byte,
+	rowStart, rowCount int,
+	cols []int,
+	sc *CompressedOpScratch,
+) error {
+	if sc == nil {
+		return DecodeWideStripeChunkInto(dst, src, rowStart, rowCount, cols)
+	}
+	if dst == nil {
+		return ErrInvalidBatch
+	}
+	if rowStart < 0 || rowCount < 0 || rowCount > MaxBatchRows {
+		return ErrBoundsExceeded
+	}
+	numCols, numRows, err := validateStripeHeaderAndCols(src, true)
+	if err != nil {
+		return err
+	}
+	if rowStart+rowCount > numRows {
+		return ErrBoundsExceeded
+	}
+	var stackCols [64]int
+	if cols == nil {
+		if numCols <= len(stackCols) {
+			cols = stackCols[:numCols]
+		} else {
+			cols = make([]int, numCols)
+		}
+		for i := range cols {
+			cols[i] = i
+		}
+	}
+	for _, idx := range cols {
+		if idx < 0 || idx >= numCols {
+			return ErrBoundsExceeded
+		}
+	}
+	if numRows <= MaxBatchRows && rowStart == 0 && rowCount == numRows {
+		return DecodeBatchProjectedTrustedCRCInto(dst, src, cols)
+	}
+
+	var stackSpans [64]stripeColSpan
+	var spans []stripeColSpan
+	if numCols <= len(stackSpans) {
+		spans = stackSpans[:numCols]
+	} else {
+		spans = make([]stripeColSpan, numCols)
+	}
+	pos := stripeHeaderSize
+	for i := 0; i < numCols; i++ {
+		nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
+		nameStart := pos + 2
+		nameEnd := nameStart + nameLen
+		colType := ColType(src[nameEnd])
+		enc := Encoding(src[nameEnd+1])
+		colFlags := src[nameEnd+2]
+		scale := int8(src[nameEnd+3])
+		payloadLen := int(binary.LittleEndian.Uint32(src[nameEnd+4 : nameEnd+8]))
+		payloadStart := nameEnd + 8
+		payloadEnd := payloadStart + payloadLen
+		spans[i] = stripeColSpan{
+			nameStart: nameStart, nameEnd: nameEnd,
+			colType: colType, enc: enc, colFlags: colFlags, scale: scale,
+			payloadStart: payloadStart, payloadEnd: payloadEnd,
+		}
+		pos = payloadEnd
+	}
+
+	outCols := len(cols)
+	dst.Rows = rowCount
+	dst.ClearSel()
+	if cap(dst.Cols) >= outCols {
+		dst.Cols = dst.Cols[:outCols]
+	} else {
+		dst.Cols = make([]Column, outCols)
+	}
+	fullBatch := &sc.wideBatch
+	fullCol := &sc.wideCol
+	for outIdx, srcIdx := range cols {
+		sp := &spans[srcIdx]
+		col := &dst.Cols[outIdx]
+		nameBytes := src[sp.nameStart:sp.nameEnd]
+		if len(col.Name) != len(nameBytes) || !stringEqualsBytes(col.Name, nameBytes) {
+			col.Name = string(nameBytes)
+		}
+		col.Type = sp.colType
+		col.Scale = sp.scale
+		col.Reset()
+		if rowCount == 0 {
+			continue
+		}
+		fullCol.Type = sp.colType
+		fullCol.Scale = sp.scale
+		fullCol.Rows = numRows
+		fullCol.Reset()
+		if err := decodeColumn(fullBatch, fullCol, sp.enc, sp.colFlags, numRows, src[sp.payloadStart:sp.payloadEnd]); err != nil {
+			dst.Reset()
+			return err
+		}
+		fullCol.Rows = numRows
+		if !fullCol.HasNulls() && (fullCol.Type == TypeInt64 || fullCol.Type == TypeDecimal || fullCol.Type == TypeFloat64) {
+			if rowStart+rowCount > fullCol.Rows {
+				dst.Reset()
+				return ErrInvalidColumn
+			}
+			switch fullCol.Type {
+			case TypeInt64, TypeDecimal:
+				col.I64 = append(col.I64[:0], fullCol.I64[rowStart:rowStart+rowCount]...)
+			case TypeFloat64:
+				col.F64 = append(col.F64[:0], fullCol.F64[rowStart:rowStart+rowCount]...)
+			}
+			col.resizeNulls(rowCount)
+			clear(col.Nulls)
+			col.Rows = rowCount
+			continue
+		}
+		if err := col.copyRange(fullCol, rowStart, rowStart+rowCount); err != nil {
+			dst.Reset()
+			return err
+		}
+		col.Rows = rowCount
+	}
+	return nil
+}
+
+// TimeBucketAggOp selects an aggregate computed by AggregateEncodedTimeBucketDict.
+type TimeBucketAggOp uint8
+
+const (
+	TimeBucketAggCountStar TimeBucketAggOp = iota
+	TimeBucketAggCountCol
+	TimeBucketAggSum
+	TimeBucketAggMin
+	TimeBucketAggMax
+	TimeBucketAggAvg
+)
+
+// TimeBucketAggSpec describes one aggregate column computed per (bucket, groupCode).
+type TimeBucketAggSpec struct {
+	Col int
+	Op  TimeBucketAggOp
+}
+
+// TimeBucketAggState holds one aggregate accumulator for a (bucket, groupCode) group.
+type TimeBucketAggState struct {
+	ColType    ColType
+	Scale      int8
+	HasExtreme bool
+	Count      int64
+	SumI64     int64
+	SumF64     float64
+	MinI64     int64
+	MaxI64     int64
+	MinF64     float64
+	MaxF64     float64
+	Overflow   bool
+}
+
+// TimeBucketDictKey identifies one (bucket, groupCode) group inside a single stripe.
+type TimeBucketDictKey struct {
+	Bucket     int64
+	GroupCode  uint32 // compact index into GroupBytesOff/Len or GroupI64 when !GroupNull && HasGroupCol
+	BucketNull bool
+	GroupNull  bool
+}
+
+// TimeBucketDictResult stores a single stripe's grouped aggregates plus only the
+// distinct group dictionary values referenced by Keys (copied once per block).
+type TimeBucketDictResult struct {
+	HasGroupCol   bool
+	GroupType     ColType
+	GroupScale    int8
+	Keys          []TimeBucketDictKey
+	Aggs          []TimeBucketAggState // len == len(Keys) * len(specs)
+	GroupBytesOff []uint32
+	GroupBytesLen []uint32
+	GroupArena    []byte
+	GroupI64      []int64
+	// Reusable internal scratch:
+	tab            []uint32
+	seenCode       []uint32 // maps original dict code -> compact code+1
+	aggCols        []stripeColInfo
+	aggI64Bufs     [][]int64
+	aggF64Bufs     [][]float64
+	aggConstI      []int64
+	aggConstF      []float64
+	aggMode        []uint8 // 0=none/allNull, 1=constI64, 2=constF64, 3=i64Buf, 4=f64Buf, 5=nullCheckOnly
+	hasCachedBk    bool
+	cachedBk       int64
+	cachedBkNull   bool
+	cachedGen      uint32
+	cachedCodeGen  [65]uint32
+	cachedCodeSlot [65]uint32
+}
+
+func (r *TimeBucketDictResult) reset() {
+	r.HasGroupCol = false
+	r.GroupType = TypeDynamic
+	r.GroupScale = 0
+	r.Keys = r.Keys[:0]
+	r.Aggs = r.Aggs[:0]
+	r.GroupBytesOff = r.GroupBytesOff[:0]
+	r.GroupBytesLen = r.GroupBytesLen[:0]
+	r.GroupArena = r.GroupArena[:0]
+	r.GroupI64 = r.GroupI64[:0]
+	if len(r.tab) > 0 {
+		clear(r.tab)
+	}
+	if len(r.seenCode) > 0 {
+		clear(r.seenCode)
+	}
+	r.hasCachedBk = false
+	r.cachedGen++
+	if r.cachedGen == 0 {
+		clear(r.cachedCodeGen[:])
+		r.cachedGen = 1
+	}
+}
+
+func checkedAddInt64TB(a, b int64) (int64, bool) {
+	sum := a + b
+	if (b > 0 && sum < a) || (b < 0 && sum > a) {
+		return 0, false
+	}
+	return sum, true
+}
+
+func (r *TimeBucketDictResult) findOrInsert(bucket int64, bucketNull bool, gCode uint32, gNull bool, nSpecs int) int {
+	// Single-bucket direct array cache (handles up to 64 dict codes + NULL with 0 hashing!).
+	if r.hasCachedBk && r.cachedBk == bucket && r.cachedBkNull == bucketNull {
+		var ci int
+		if gNull {
+			ci = 64
+		} else if gCode < 64 {
+			ci = int(gCode)
+		} else {
+			ci = -1
+		}
+		if ci >= 0 && r.cachedCodeGen[ci] == r.cachedGen {
+			return int(r.cachedCodeSlot[ci])
+		}
+	}
+
+	keys := r.Keys
+	tab := r.tab
+	if len(tab) == 0 {
+		tab = make([]uint32, 64)
+		r.tab = tab
+	} else if (len(keys)+1)*2 > len(tab) {
+		newCap := len(tab) * 2
+		tab = make([]uint32, newCap)
+		mask := uint64(newCap - 1)
+		for i := range keys {
+			k := &keys[i]
+			h := hashTBKey(k.Bucket, k.BucketNull, k.GroupCode, k.GroupNull) & mask
+			for tab[h] != 0 {
+				h = (h + 1) & mask
+			}
+			tab[h] = uint32(i + 1)
+		}
+		r.tab = tab
+	}
+	mask := uint64(len(tab) - 1)
+	h := hashTBKey(bucket, bucketNull, gCode, gNull) & mask
+	var idx int
+	for {
+		entry := tab[h]
+		if entry == 0 {
+			idx = len(keys)
+			keys = append(keys, TimeBucketDictKey{
+				Bucket:     bucket,
+				GroupCode:  gCode,
+				BucketNull: bucketNull,
+				GroupNull:  gNull,
+			})
+			r.Keys = keys
+			base := len(r.Aggs)
+			need := base + nSpecs
+			if cap(r.Aggs) >= need {
+				r.Aggs = r.Aggs[:need]
+				clear(r.Aggs[base:need])
+			} else {
+				newCap := max(cap(r.Aggs)*2, need, 64)
+				grown := make([]TimeBucketAggState, need, newCap)
+				copy(grown, r.Aggs)
+				r.Aggs = grown
+			}
+			tab[h] = uint32(idx + 1)
+			break
+		}
+		cand := int(entry - 1)
+		k := &keys[cand]
+		if k.Bucket == bucket && k.BucketNull == bucketNull && k.GroupCode == gCode && k.GroupNull == gNull {
+			idx = cand
+			break
+		}
+		h = (h + 1) & mask
+	}
+
+	if !r.hasCachedBk || r.cachedBk != bucket || r.cachedBkNull != bucketNull {
+		r.hasCachedBk = true
+		r.cachedBk = bucket
+		r.cachedBkNull = bucketNull
+		r.cachedGen++
+		if r.cachedGen == 0 {
+			clear(r.cachedCodeGen[:])
+			r.cachedGen = 1
+		}
+	}
+	var ci int
+	if gNull {
+		ci = 64
+	} else if gCode < 64 {
+		ci = int(gCode)
+	} else {
+		ci = -1
+	}
+	if ci >= 0 {
+		r.cachedCodeGen[ci] = r.cachedGen
+		r.cachedCodeSlot[ci] = uint32(idx)
+	}
+	return idx
+}
+
+func hashTBKey(bucket int64, bucketNull bool, gCode uint32, gNull bool) uint64 {
+	var h uint64
+	if bucketNull {
+		h = 0x9e3779b97f4a7c15
+	} else {
+		h = uint64(bucket) * 0x9e3779b97f4a7c15
+	}
+	var g uint64
+	if gNull {
+		g = 0xbf58476d1ce4e5b9
+	} else {
+		g = (uint64(gCode) + 1) * 0x517cc1b727220a95
+	}
+	h ^= g
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	return h
+}
+
+func locateStripeColsMulti(src []byte, colIdxs []int, dst []stripeColInfo) error {
+	if len(src) < stripeHeaderSize {
+		return ErrCorruptStream
+	}
+	if src[0] != StripeMagic[0] || src[1] != StripeMagic[1] || src[2] != StripeMagic[2] || src[3] != StripeMagic[3] {
+		return ErrBadMagic
+	}
+	if src[4] != StripeVersion {
+		return ErrBadVersion
+	}
+	if src[5] != 0 {
+		return ErrBadFlags
+	}
+	colsU16 := binary.LittleEndian.Uint16(src[6:8])
+	rowsU32 := binary.LittleEndian.Uint32(src[8:12])
+	wantCRC := binary.LittleEndian.Uint32(src[12:16])
+	if int(colsU16) > MaxBatchCols || rowsU32 > MaxWideStripeRows {
+		return ErrBoundsExceeded
+	}
+	if gotCRC := computeStripeCRC(src); gotCRC != wantCRC {
+		return ErrBadCRC
+	}
+	numCols := int(colsU16)
+	rows := int(rowsU32)
+	for _, ci := range colIdxs {
+		if ci < 0 || ci >= numCols {
+			return ErrBoundsExceeded
+		}
+	}
+	pos := stripeHeaderSize
+	for i := 0; i < numCols; i++ {
+		if pos+2 > len(src) {
+			return ErrCorruptStream
+		}
+		nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
+		pos += 2
+		if nameLen > stripeMaxColName || pos+nameLen+8 > len(src) {
+			return ErrCorruptStream
+		}
+		pos += nameLen
+		colType := ColType(src[pos])
+		enc := Encoding(src[pos+1])
+		colFlags := src[pos+2]
+		scale := int8(src[pos+3])
+		payloadLenU32 := binary.LittleEndian.Uint32(src[pos+4 : pos+8])
+		pos += 8
+		if !colType.Valid() {
+			return ErrInvalidColumn
+		}
+		if !enc.valid() {
+			return ErrInvalidEncoding
+		}
+		if colFlags&^colFlagKnown != 0 || colFlags == colFlagKnown {
+			return ErrBadFlags
+		}
+		if uint64(payloadLenU32) > uint64(len(src)-pos) {
+			return ErrCorruptStream
+		}
+		payload := src[pos : pos+int(payloadLenU32)]
+		pos += int(payloadLenU32)
+		for k, target := range colIdxs {
+			if target == i {
+				ci := stripeColInfo{
+					rows:     rows,
+					colType:  colType,
+					enc:      enc,
+					colFlags: colFlags,
+					scale:    scale,
+				}
+				if rows > 0 {
+					switch colFlags {
+					case colFlagAllValid:
+						ci.data = payload
+					case colFlagAllNull:
+						ci.hasNulls = true
+						ci.allNull = true
+						ci.data = payload
+					case 0:
+						nb := NullWords(rows) * 8
+						if len(payload) < nb {
+							return ErrCorruptStream
+						}
+						ci.hasNulls = true
+						ci.nullData = payload[:nb]
+						ci.data = payload[nb:]
+					}
+				} else {
+					ci.data = payload
+				}
+				dst[k] = ci
+			}
+		}
+	}
+	if pos != len(src) {
+		return ErrCorruptStream
+	}
+	return nil
+}
+
+// AggregateEncodedTimeBucketDict aggregates GROUP BY (tsCol / bucketWidth)[*bucketWidth]
+// (exact SQL truncation-toward-zero for positive bucketWidth) and optional groupCol
+// (EncDict, EncRLE, EncConst, or EncAllNull) directly on compressed stripes.
+//
+// On EncDoD timestamps, any 64-row mini-block where minVal/bucketWidth == maxVal/bucketWidth
+// skips delta-of-delta decoding completely. When groupCol is dict/RLE/const encoded,
+// aggregation indexes directly by integer code and copies only referenced dictionary
+// entries once per block.
+//
+// Returns (true, nil) when handled, (false, nil) to decline for fallback.
+func AggregateEncodedTimeBucketDict(
+	stripe []byte,
+	tsCol int,
+	bucketWidth int64,
+	multiplyBack bool,
+	groupCol int,
+	aggSpecs []TimeBucketAggSpec,
+	sel []uint32,
+	hasSel bool,
+	dst *TimeBucketDictResult,
+	sc *CompressedOpScratch,
+) (bool, error) {
+	if bucketWidth <= 0 || dst == nil {
+		return false, nil
+	}
+	if sc == nil {
+		sc = &CompressedOpScratch{}
+	}
+	dst.reset()
+	nSpecs := len(aggSpecs)
+
+	// Locate all required columns with ONE header + CRC32C pass.
+	var stackIdxs [16]int
+	var stackInfos [16]stripeColInfo
+	needCols := 1
+	if groupCol >= 0 {
+		needCols++
+	}
+	needCols += nSpecs
+	var colIdxs []int
+	var colInfos []stripeColInfo
+	if needCols <= len(stackIdxs) {
+		colIdxs = stackIdxs[:needCols]
+		colInfos = stackInfos[:needCols]
+	} else {
+		colIdxs = make([]int, needCols)
+		colInfos = make([]stripeColInfo, needCols)
+	}
+	colIdxs[0] = tsCol
+	gSlot := -1
+	pos := 1
+	if groupCol >= 0 {
+		gSlot = pos
+		colIdxs[pos] = groupCol
+		pos++
+	}
+	aggInfoBase := pos
+	for i := 0; i < nSpecs; i++ {
+		if aggSpecs[i].Op == TimeBucketAggCountStar {
+			colIdxs[pos] = tsCol // dummy valid col index
+		} else {
+			colIdxs[pos] = aggSpecs[i].Col
+		}
+		pos++
+	}
+	if err := locateStripeColsMulti(stripe, colIdxs, colInfos); err != nil {
+		return false, err
+	}
+
+	tci := &colInfos[0]
+	if tci.colType != TypeInt64 {
+		return false, nil
+	}
+	rows := tci.rows
+	if rows == 0 || (hasSel && len(sel) == 0) {
+		return true, nil
+	}
+	switch tci.enc {
+	case EncDoD, EncRLE, EncConst, EncDeltaFOR, EncAllNull, EncRaw:
+	default:
+		return false, nil
+	}
+
+	// Prepare optional group column metadata & integer code array (zero string decoding!).
+	hasGroup := groupCol >= 0
+	var gci stripeColInfo
+	var dv dictLikeView
+	var gCodes []uint32
+	gAllNull := false
+	gConst := false
+	if hasGroup {
+		gci = colInfos[gSlot]
+		dst.HasGroupCol = true
+		dst.GroupType = gci.colType
+		dst.GroupScale = gci.scale
+		if gci.allNull || gci.enc == EncAllNull {
+			gAllNull = true
+		} else {
+			var ok bool
+			var err error
+			dv, sc.dictOffs, ok, err = parseDictLikeMeta(&gci, sc.dictOffs)
+			if err != nil {
+				return false, err
+			}
+			if !ok {
+				return false, nil
+			}
+			switch gci.enc {
+			case EncConst:
+				gConst = true
+			case EncDict:
+				var bw int
+				var packed []byte
+				if gci.colType == TypeBytes {
+					bw, packed = dv.bytesView.bw, dv.bytesView.packed
+				} else {
+					bw, packed = dv.i64View.bw, dv.i64View.packed
+				}
+				gCodes = sc.ensureU32(rows)
+				unpackUint32(gCodes, packed, bw)
+			case EncRLE:
+				gCodes = sc.ensureU32(rows)
+				row := 0
+				off := 0
+				for r := 0; r < dv.rleRuns; r++ {
+					runLen := int(binary.LittleEndian.Uint16(dv.rleData[off : off+2]))
+					code := uint32(binary.LittleEndian.Uint16(dv.rleData[off+2 : off+4]))
+					off += 4
+					if runLen == 0 || row+runLen > rows || code >= uint32(dv.dictCount) {
+						return false, ErrCorruptStream
+					}
+					for i := row; i < row+runLen; i++ {
+						gCodes[i] = code
+					}
+					row += runLen
+				}
+				if row != rows {
+					return false, ErrCorruptStream
+				}
+			}
+		}
+	}
+
+	// Prepare aggregate columns (decode numeric buffers once using reusable scratch).
+	if cap(dst.aggCols) < nSpecs {
+		dst.aggCols = make([]stripeColInfo, nSpecs)
+		dst.aggI64Bufs = make([][]int64, nSpecs)
+		dst.aggF64Bufs = make([][]float64, nSpecs)
+		dst.aggConstI = make([]int64, nSpecs)
+		dst.aggConstF = make([]float64, nSpecs)
+		dst.aggMode = make([]uint8, nSpecs)
+	} else {
+		dst.aggCols = dst.aggCols[:nSpecs]
+		dst.aggI64Bufs = dst.aggI64Bufs[:nSpecs]
+		dst.aggF64Bufs = dst.aggF64Bufs[:nSpecs]
+		dst.aggConstI = dst.aggConstI[:nSpecs]
+		dst.aggConstF = dst.aggConstF[:nSpecs]
+		dst.aggMode = dst.aggMode[:nSpecs]
+	}
+	allCountStar := true
+	for i := 0; i < nSpecs; i++ {
+		op := aggSpecs[i].Op
+		if op == TimeBucketAggCountStar {
+			dst.aggMode[i] = 0
+			continue
+		}
+		allCountStar = false
+		aci := colInfos[aggInfoBase+i]
+		dst.aggCols[i] = aci
+		if op == TimeBucketAggCountCol {
+			if aci.allNull || aci.enc == EncAllNull {
+				dst.aggMode[i] = 0
+			} else {
+				dst.aggMode[i] = 5
+			}
+			continue
+		}
+		if aci.allNull || aci.enc == EncAllNull {
+			dst.aggMode[i] = 0
+			continue
+		}
+		switch aci.colType {
+		case TypeInt64, TypeDecimal:
+			if aci.enc == EncConst {
+				if len(aci.data) != 8 {
+					return false, ErrCorruptStream
+				}
+				dst.aggConstI[i] = int64(binary.LittleEndian.Uint64(aci.data))
+				dst.aggMode[i] = 1
+			} else {
+				buf := dst.aggI64Bufs[i]
+				if cap(buf) < rows {
+					buf = make([]int64, rows)
+				} else {
+					buf = buf[:rows]
+				}
+				sc.wideCol.Reset()
+				sc.wideCol.Type = aci.colType
+				sc.wideCol.Scale = aci.scale
+				sc.wideCol.I64 = buf
+				if err := decodeInt64Column(&sc.wideBatch, &sc.wideCol, aci.enc, rows, aci.data); err != nil {
+					return false, err
+				}
+				dst.aggI64Bufs[i] = sc.wideCol.I64
+				dst.aggMode[i] = 3
+			}
+		case TypeFloat64:
+			if aci.enc == EncConst {
+				if len(aci.data) != 8 {
+					return false, ErrCorruptStream
+				}
+				v := math.Float64frombits(binary.LittleEndian.Uint64(aci.data))
+				if math.IsNaN(v) && (op == TimeBucketAggMin || op == TimeBucketAggMax) {
+					return false, nil
+				}
+				dst.aggConstF[i] = v
+				dst.aggMode[i] = 2
+			} else {
+				buf := dst.aggF64Bufs[i]
+				if cap(buf) < rows {
+					buf = make([]float64, rows)
+				} else {
+					buf = buf[:rows]
+				}
+				sc.wideCol.Reset()
+				sc.wideCol.Type = TypeFloat64
+				sc.wideCol.F64 = buf
+				if err := decodeFloat64Column(&sc.wideBatch, &sc.wideCol, aci.enc, rows, aci.data); err != nil {
+					return false, err
+				}
+				dst.aggF64Bufs[i] = sc.wideCol.F64
+				dst.aggMode[i] = 4
+			}
+		default:
+			return false, nil
+		}
+	}
+
+	// Row accumulation helper.
+	declined := false
+	addRow := func(bucket int64, bucketNull bool, row int) {
+		var gCode uint32
+		gNull := false
+		if hasGroup {
+			if gAllNull || (gci.hasNulls && gci.isNull(row)) {
+				gNull = true
+			} else if !gConst {
+				gCode = gCodes[row]
+			}
+		}
+		gIdx := dst.findOrInsert(bucket, bucketNull, gCode, gNull, nSpecs)
+		aggs := dst.Aggs[gIdx*nSpecs:]
+		for i := 0; i < nSpecs; i++ {
+			st := &aggs[i]
+			op := aggSpecs[i].Op
+			if op == TimeBucketAggCountStar {
+				st.Count++
+				continue
+			}
+			mode := dst.aggMode[i]
+			if mode == 0 {
+				continue
+			}
+			aci := &dst.aggCols[i]
+			if aci.hasNulls && aci.isNull(row) {
+				continue
+			}
+			if mode == 5 {
+				st.Count++
+				continue
+			}
+			switch mode {
+			case 1, 3:
+				var v int64
+				if mode == 1 {
+					v = dst.aggConstI[i]
+				} else {
+					v = dst.aggI64Bufs[i][row]
+				}
+				st.ColType = aci.colType
+				st.Scale = aci.scale
+				switch op {
+				case TimeBucketAggSum, TimeBucketAggAvg:
+					sum, ok := checkedAddInt64TB(st.SumI64, v)
+					if !ok {
+						st.Overflow = true
+						declined = true
+						return
+					}
+					st.SumI64 = sum
+					st.Count++
+				case TimeBucketAggMin, TimeBucketAggMax:
+					if !st.HasExtreme {
+						st.MinI64 = v
+						st.MaxI64 = v
+						st.HasExtreme = true
+					} else if v < st.MinI64 {
+						st.MinI64 = v
+					} else if v > st.MaxI64 {
+						st.MaxI64 = v
+					}
+					st.Count++
+				}
+			case 2, 4:
+				var v float64
+				if mode == 2 {
+					v = dst.aggConstF[i]
+				} else {
+					v = dst.aggF64Bufs[i][row]
+				}
+				if math.IsNaN(v) && (op == TimeBucketAggMin || op == TimeBucketAggMax) {
+					declined = true
+					return
+				}
+				st.ColType = TypeFloat64
+				switch op {
+				case TimeBucketAggSum, TimeBucketAggAvg:
+					st.SumF64 += v
+					st.Count++
+				case TimeBucketAggMin, TimeBucketAggMax:
+					if !st.HasExtreme {
+						st.MinF64 = v
+						st.MaxF64 = v
+						st.HasExtreme = true
+					} else if v < st.MinF64 {
+						st.MinF64 = v
+					} else if v > st.MaxF64 {
+						st.MaxF64 = v
+					}
+					st.Count++
+				}
+			}
+		}
+	}
+
+	// Fast bulk count-star addition for a whole mini-block or run when no group column (or const group).
+	addBulkCountStar := func(bucket int64, bucketNull bool, cnt int64) {
+		if cnt <= 0 {
+			return
+		}
+		gNull := hasGroup && gAllNull
+		gIdx := dst.findOrInsert(bucket, bucketNull, 0, gNull, nSpecs)
+		aggs := dst.Aggs[gIdx*nSpecs:]
+		for i := 0; i < nSpecs; i++ {
+			aggs[i].Count += cnt
+		}
+	}
+	canBulkCount := allCountStar && (!hasGroup || gAllNull || (gConst && !gci.hasNulls))
+
+	switch tci.enc {
+	case EncAllNull:
+		if canBulkCount {
+			if hasSel {
+				addBulkCountStar(0, true, int64(len(sel)))
+			} else {
+				addBulkCountStar(0, true, int64(rows))
+			}
+		} else if hasSel {
+			for _, r := range sel {
+				addRow(0, true, int(r))
+				if declined {
+					return false, nil
+				}
+			}
+		} else {
+			for r := 0; r < rows; r++ {
+				addRow(0, true, r)
+				if declined {
+					return false, nil
+				}
+			}
+		}
+
+	case EncConst:
+		if len(tci.data) != 8 {
+			return false, ErrCorruptStream
+		}
+		v := int64(binary.LittleEndian.Uint64(tci.data))
+		bk := v / bucketWidth
+		if multiplyBack {
+			bk *= bucketWidth
+		}
+		if canBulkCount && !tci.hasNulls {
+			if hasSel {
+				addBulkCountStar(bk, false, int64(len(sel)))
+			} else {
+				addBulkCountStar(bk, false, int64(rows))
+			}
+		} else if hasSel {
+			for _, r := range sel {
+				ri := int(r)
+				if tci.hasNulls && tci.isNull(ri) {
+					addRow(0, true, ri)
+				} else {
+					addRow(bk, false, ri)
+				}
+				if declined {
+					return false, nil
+				}
+			}
+		} else {
+			for r := 0; r < rows; r++ {
+				if tci.hasNulls && tci.isNull(r) {
+					addRow(0, true, r)
+				} else {
+					addRow(bk, false, r)
+				}
+				if declined {
+					return false, nil
+				}
+			}
+		}
+
+	case EncDoD:
+		numBlocks, blocksStart, err := validateDoDHeader(tci.data, rows)
+		if err != nil {
+			return false, err
+		}
+		var tmp [dodMiniBlockRows]int64
+		selPos := 0
+		selLen := len(sel)
+		for b := 0; b < numBlocks; b++ {
+			rowStart := b << 6
+			blockRows := rows - rowStart
+			if blockRows > dodMiniBlockRows {
+				blockRows = dodMiniBlockRows
+			}
+			rowEnd := rowStart + blockRows
+			selMask := ^uint64(0)
+			if blockRows < 64 {
+				selMask = (uint64(1) << uint(blockRows)) - 1
+			}
+			if hasSel {
+				selMask = 0
+				for selPos < selLen && int(sel[selPos]) < rowEnd {
+					r := int(sel[selPos])
+					if r >= rowStart {
+						selMask |= uint64(1) << uint(r-rowStart)
+					}
+					selPos++
+				}
+				if selMask == 0 {
+					continue
+				}
+			}
+			blockData, err := dodBlockSlice(tci.data, numBlocks, blocksStart, b)
+			if err != nil {
+				return false, err
+			}
+			nullWord := tci.nullWord(b, blockRows)
+			nullMask := selMask & nullWord
+			validMask := selMask &^ nullWord
+			if nullMask != 0 {
+				if canBulkCount {
+					addBulkCountStar(0, true, int64(bits.OnesCount64(nullMask)))
+				} else {
+					m := nullMask
+					for m != 0 {
+						bit := bits.TrailingZeros64(m)
+						addRow(0, true, rowStart+bit)
+						if declined {
+							return false, nil
+						}
+						m &= m - 1
+					}
+				}
+			}
+			if validMask == 0 {
+				continue
+			}
+			minVal := int64(binary.LittleEndian.Uint64(blockData[16:24]))
+			maxVal := int64(binary.LittleEndian.Uint64(blockData[24:32]))
+			if minVal > maxVal {
+				return false, ErrCorruptStream
+			}
+			// For positive bucketWidth, Go's truncation-toward-zero division is
+			// monotonic over ALL int64 (including negative timestamps).
+			bMin := minVal / bucketWidth
+			bMax := maxVal / bucketWidth
+			if bMin == bMax {
+				bk := bMin
+				if multiplyBack {
+					bk *= bucketWidth
+				}
+				if canBulkCount {
+					addBulkCountStar(bk, false, int64(bits.OnesCount64(validMask)))
+					continue
+				}
+				for validMask != 0 {
+					bit := bits.TrailingZeros64(validMask)
+					addRow(bk, false, rowStart+bit)
+					if declined {
+						return false, nil
+					}
+					validMask &= validMask - 1
+				}
+				continue
+			}
+			// Straddling mini-block: decode only this 64-row block.
+			if _, _, err := decodeDoDBlock(blockData, blockRows, nullWord, tmp[:blockRows]); err != nil {
+				return false, err
+			}
+			for validMask != 0 {
+				bit := bits.TrailingZeros64(validMask)
+				bk := tmp[bit] / bucketWidth
+				if multiplyBack {
+					bk *= bucketWidth
+				}
+				addRow(bk, false, rowStart+bit)
+				if declined {
+					return false, nil
+				}
+				validMask &= validMask - 1
+			}
+		}
+
+	default: // EncRLE, EncDeltaFOR, EncRaw
+		vals := sc.ensureI64(rows)
+		sc.wideCol.Reset()
+		sc.wideCol.Type = TypeInt64
+		sc.wideCol.I64 = vals
+		if err := decodeInt64Column(&sc.wideBatch, &sc.wideCol, tci.enc, rows, tci.data); err != nil {
+			return false, err
+		}
+		if hasSel {
+			for _, r := range sel {
+				ri := int(r)
+				if tci.hasNulls && tci.isNull(ri) {
+					addRow(0, true, ri)
+				} else {
+					bk := vals[ri] / bucketWidth
+					if multiplyBack {
+						bk *= bucketWidth
+					}
+					addRow(bk, false, ri)
+				}
+				if declined {
+					return false, nil
+				}
+			}
+		} else {
+			for r := 0; r < rows; r++ {
+				if tci.hasNulls && tci.isNull(r) {
+					addRow(0, true, r)
+				} else {
+					bk := vals[r] / bucketWidth
+					if multiplyBack {
+						bk *= bucketWidth
+					}
+					addRow(bk, false, r)
+				}
+				if declined {
+					return false, nil
+				}
+			}
+		}
+	}
+
+	// Copy ONLY referenced distinct group dictionary entries once per block.
+	if hasGroup && !gAllNull && len(dst.Keys) > 0 {
+		if cap(dst.seenCode) < dv.dictCount {
+			dst.seenCode = make([]uint32, dv.dictCount)
+		} else {
+			dst.seenCode = dst.seenCode[:dv.dictCount]
+			clear(dst.seenCode)
+		}
+		compactCount := uint32(0)
+		for i := range dst.Keys {
+			k := &dst.Keys[i]
+			if k.GroupNull {
+				continue
+			}
+			orig := k.GroupCode
+			if orig >= uint32(dv.dictCount) {
+				return false, ErrCorruptStream
+			}
+			mapped := dst.seenCode[orig]
+			if mapped == 0 {
+				compactCount++
+				mapped = compactCount
+				dst.seenCode[orig] = mapped
+				if gci.colType == TypeBytes {
+					b := dv.bytesAt(int(orig))
+					dst.GroupBytesOff = append(dst.GroupBytesOff, uint32(len(dst.GroupArena)))
+					dst.GroupBytesLen = append(dst.GroupBytesLen, uint32(len(b)))
+					dst.GroupArena = append(dst.GroupArena, b...)
+				} else {
+					dst.GroupI64 = append(dst.GroupI64, dv.int64At(int(orig)))
+				}
+			}
+			k.GroupCode = mapped - 1
+		}
+	}
+	return true, nil
 }

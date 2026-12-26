@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -540,4 +541,251 @@ func TestCompressedExecEndToEndBenchmarkReport(t *testing.T) {
 	)
 	t.Logf("  Compressed DictHash JOIN (%d matches): %v", joinMatches, joinDur)
 	t.Logf("  Compressed TimeBucket AGG (60s buckets): %v", aggDur)
+}
+
+func TestAggregateEncodedTimeBucketDictParityAndZeroAlloc(t *testing.T) {
+	specs := execTestLogSpecs()
+	const rows = 4096
+	var wb columnbatch.WideBatch
+	wb.ResetSchema(specs...)
+	nw := columnbatch.NullWords(rows)
+	for i := range wb.Cols {
+		wb.Cols[i].Rows = rows
+		wb.Cols[i].Nulls = make([]uint64, nw)
+	}
+	wb.Cols[0].I64 = make([]int64, rows)
+	wb.Cols[1].I64 = make([]int64, rows)
+	wb.Cols[2].F64 = make([]float64, rows)
+	wb.Cols[3].Refs = make([]uint64, rows)
+	wb.Cols[4].Refs = make([]uint64, rows)
+
+	services := []string{"auth", "billing", "catalog", "gateway"}
+	for r := 0; r < rows; r++ {
+		// Deliberately cross negative -> 0 -> positive timestamps to verify
+		// SQL truncation-toward-zero semantics (NOT floor division!).
+		ts := int64(r-2048) * 1000
+		if r%97 == 0 {
+			wb.Cols[0].SetNull(r)
+		} else {
+			wb.Cols[0].I64[r] = ts
+		}
+		if r%53 == 0 {
+			wb.Cols[1].SetNull(r)
+		} else {
+			wb.Cols[1].I64[r] = int64(200 + (r%4)*100)
+		}
+		if r%61 == 0 {
+			wb.Cols[2].SetNull(r)
+		} else {
+			wb.Cols[2].F64[r] = 1.5 + float64(r%80)*0.5
+		}
+		if r%37 == 0 {
+			wb.Cols[3].SetNull(r)
+		} else {
+			sv := services[r%len(services)]
+			off := len(wb.Cols[3].Arena)
+			wb.Cols[3].Arena = append(wb.Cols[3].Arena, sv...)
+			wb.Cols[3].Refs[r] = columnbatch.PackRef(off, len(sv))
+		}
+		off := len(wb.Cols[4].Arena)
+		wb.Cols[4].Arena = append(wb.Cols[4].Arena, "ok"...)
+		wb.Cols[4].Refs[r] = columnbatch.PackRef(off, 2)
+	}
+	wb.Rows = rows
+
+	stripe, err := columnbatch.EncodeWideStripe(nil, &wb)
+	if err != nil {
+		t.Fatalf("EncodeWideStripe: %v", err)
+	}
+
+	const bucketWidth = int64(60_000)
+	aggSpecs := []columnbatch.TimeBucketAggSpec{
+		{Col: -1, Op: columnbatch.TimeBucketAggCountStar},
+		{Col: 1, Op: columnbatch.TimeBucketAggCountCol},
+		{Col: 1, Op: columnbatch.TimeBucketAggSum},
+		{Col: 2, Op: columnbatch.TimeBucketAggMin},
+		{Col: 2, Op: columnbatch.TimeBucketAggMax},
+		{Col: 2, Op: columnbatch.TimeBucketAggAvg},
+	}
+
+	type refKey struct {
+		bk     int64
+		bkNull bool
+		sv     string
+		svNull bool
+	}
+	type refVal struct {
+		cntStar int64
+		cntCol  int64
+		sumI64  int64
+		hasF64  bool
+		minF64  float64
+		maxF64  float64
+		sumF64  float64
+		cntF64  int64
+	}
+
+	for _, tc := range []struct {
+		name     string
+		multiply bool
+		hasSel   bool
+		sel      []uint32
+	}{
+		{name: "full_mul", multiply: true},
+		{name: "full_div", multiply: false},
+		{name: "sparse_sel_mul", multiply: true, hasSel: true, sel: []uint32{0, 1, 37, 53, 61, 97, 1990, 2047, 2048, 2049, 2100, 4095}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := make(map[refKey]*refVal)
+			addRef := func(r int) {
+				var k refKey
+				if wb.Cols[0].IsNull(r) {
+					k.bkNull = true
+				} else {
+					bk := wb.Cols[0].I64[r] / bucketWidth
+					if tc.multiply {
+						bk *= bucketWidth
+					}
+					k.bk = bk
+				}
+				if wb.Cols[3].IsNull(r) {
+					k.svNull = true
+				} else {
+					k.sv = string(wb.Cols[3].Bytes(r))
+				}
+				v := want[k]
+				if v == nil {
+					v = &refVal{}
+					want[k] = v
+				}
+				v.cntStar++
+				if !wb.Cols[1].IsNull(r) {
+					v.cntCol++
+					v.sumI64 += wb.Cols[1].I64[r]
+				}
+				if !wb.Cols[2].IsNull(r) {
+					f := wb.Cols[2].F64[r]
+					if !v.hasF64 {
+						v.minF64, v.maxF64 = f, f
+						v.hasF64 = true
+					} else {
+						if f < v.minF64 {
+							v.minF64 = f
+						}
+						if f > v.maxF64 {
+							v.maxF64 = f
+						}
+					}
+					v.sumF64 += f
+					v.cntF64++
+				}
+			}
+			if tc.hasSel {
+				for _, r := range tc.sel {
+					addRef(int(r))
+				}
+			} else {
+				for r := 0; r < rows; r++ {
+					addRef(r)
+				}
+			}
+
+			var res columnbatch.TimeBucketDictResult
+			var sc columnbatch.CompressedOpScratch
+			ok, err := columnbatch.AggregateEncodedTimeBucketDict(
+				stripe, 0, bucketWidth, tc.multiply, 3, aggSpecs, tc.sel, tc.hasSel, &res, &sc,
+			)
+			if err != nil || !ok {
+				t.Fatalf("AggregateEncodedTimeBucketDict: ok=%v err=%v", ok, err)
+			}
+			if len(res.Keys) != len(want) {
+				t.Fatalf("group count got=%d want=%d", len(res.Keys), len(want))
+			}
+			nSpecs := len(aggSpecs)
+			for i := range res.Keys {
+				rk := res.Keys[i]
+				var k refKey
+				k.bk = rk.Bucket
+				k.bkNull = rk.BucketNull
+				k.svNull = rk.GroupNull
+				if !rk.GroupNull {
+					off := res.GroupBytesOff[rk.GroupCode]
+					ln := res.GroupBytesLen[rk.GroupCode]
+					k.sv = string(res.GroupArena[off : off+ln])
+				}
+				w := want[k]
+				if w == nil {
+					t.Fatalf("unexpected group key %+v", k)
+				}
+				ag := res.Aggs[i*nSpecs : (i+1)*nSpecs]
+				if ag[0].Count != w.cntStar {
+					t.Fatalf("%+v count(*): got=%d want=%d", k, ag[0].Count, w.cntStar)
+				}
+				if ag[1].Count != w.cntCol {
+					t.Fatalf("%+v count(col): got=%d want=%d", k, ag[1].Count, w.cntCol)
+				}
+				if ag[2].SumI64 != w.sumI64 {
+					t.Fatalf("%+v sum: got=%d want=%d", k, ag[2].SumI64, w.sumI64)
+				}
+				if ag[3].HasExtreme != w.hasF64 || (w.hasF64 && ag[3].MinF64 != w.minF64) {
+					t.Fatalf("%+v min: got=%v want=%v", k, ag[3].MinF64, w.minF64)
+				}
+				if ag[4].HasExtreme != w.hasF64 || (w.hasF64 && ag[4].MaxF64 != w.maxF64) {
+					t.Fatalf("%+v max: got=%v want=%v", k, ag[4].MaxF64, w.maxF64)
+				}
+				if w.cntF64 > 0 && math.Abs(ag[5].SumF64/float64(ag[5].Count)-w.sumF64/float64(w.cntF64)) > 1e-9 {
+					t.Fatalf("%+v avg mismatch", k)
+				}
+			}
+			// Warm run must be 0 allocs/op.
+			allocs := testing.AllocsPerRun(50, func() {
+				_, _ = columnbatch.AggregateEncodedTimeBucketDict(
+					stripe, 0, bucketWidth, tc.multiply, 3, aggSpecs, tc.sel, tc.hasSel, &res, &sc,
+				)
+			})
+			if allocs != 0 {
+				t.Fatalf("%s warm allocs = %.2f, want 0", tc.name, allocs)
+			}
+		})
+	}
+}
+
+func TestDecodeWideStripeChunkWithScratchParityAndZeroAlloc(t *testing.T) {
+	const rows = 8000
+	_, wb, _ := buildExecLogBlock(rows, 1_700_000_000_000, 0, -1, "")
+	stripe, err := columnbatch.EncodeWideStripe(nil, wb)
+	if err != nil {
+		t.Fatalf("EncodeWideStripe: %v", err)
+	}
+	cols := []int{0, 2}
+	refBatch := columnbatch.GetBatch()
+	gotBatch := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(refBatch)
+	defer columnbatch.PutBatch(gotBatch)
+	var sc columnbatch.CompressedOpScratch
+
+	for _, start := range []int{0, 4096} {
+		cr := min(columnbatch.MaxBatchRows, rows-start)
+		if err := columnbatch.DecodeWideStripeChunkInto(refBatch, stripe, start, cr, cols); err != nil {
+			t.Fatalf("ref decode: %v", err)
+		}
+		if err := columnbatch.DecodeWideStripeChunkWithScratchInto(gotBatch, stripe, start, cr, cols, &sc); err != nil {
+			t.Fatalf("scratch decode: %v", err)
+		}
+		for r := 0; r < cr; r++ {
+			if gotBatch.Cols[0].I64[r] != refBatch.Cols[0].I64[r] {
+				t.Fatalf("col 0 row %d mismatch", start+r)
+			}
+			if gotBatch.Cols[1].F64[r] != refBatch.Cols[1].F64[r] {
+				t.Fatalf("col 1 row %d mismatch", start+r)
+			}
+		}
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		_ = columnbatch.DecodeWideStripeChunkWithScratchInto(gotBatch, stripe, 0, 4096, cols, &sc)
+		_ = columnbatch.DecodeWideStripeChunkWithScratchInto(gotBatch, stripe, 4096, rows-4096, cols, &sc)
+	})
+	if allocs != 0 {
+		t.Fatalf("DecodeWideStripeChunkWithScratchInto warm allocs = %.2f, want 0", allocs)
+	}
 }
