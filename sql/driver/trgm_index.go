@@ -56,7 +56,8 @@ type trgmIndexEntry struct {
 	colPtr     vibejson.CompiledPointer
 	idx        *trgm.TrigramIndex
 	nextDocID  uint64
-	docIDToKey []string
+	docIDToKey *bytemap.OrderedSlab
+	docIDDead  []uint64
 	keyToDocID *bytemap.Table[uint64]
 	strBuf     []byte
 	dirty      bool
@@ -241,7 +242,7 @@ func newTrgmIndexEntry(dataDir string, meta trgmIndexMeta) (*trgmIndexEntry, err
 		mapPath:    filepath.Join(dataDir, meta.FileBase+".vtmap"),
 		colPtr:     ptr,
 		idx:        trgm.New(trgm.Config{CaseSensitive: meta.CaseSensitive, Unaccent: meta.Unaccent}),
-		docIDToKey: make([]string, 1),
+		docIDToKey: newDocIDKeySlab(1, 0),
 		keyToDocID: bytemap.NewTable[uint64](0),
 	}, nil
 }
@@ -252,7 +253,7 @@ func (e *trgmIndexEntry) persistLocked(tableGen uint64, syncDirFn func(string) e
 			return fmt.Errorf("vibedb: save trgm index %q: %w", e.meta.Name, err)
 		}
 	}
-	if err := saveSidecarMapByteTable(e.mapPath, trgmMapMagic, tableGen, e.nextDocID, e.docIDToKey, e.keyToDocID, syncDirFn); err != nil {
+	if err := saveSidecarMapSlab(e.mapPath, trgmMapMagic, tableGen, e.nextDocID, e.docIDToKey, e.docIDDead, e.keyToDocID, syncDirFn); err != nil {
 		return fmt.Errorf("vibedb: save trgm map %q: %w", e.meta.Name, err)
 	}
 	e.dirty = false
@@ -296,16 +297,18 @@ func (d *database) trgmRegistryLocked() (*trgmRegistry, error) {
 			tableGen = t.collection.Generation()
 		}
 		loaded := false
-		mapGen, nextID, idToKey, _, mErr := loadSidecarMapFile(entry.mapPath, trgmMapMagic)
+		mapGen, nextID, idToKey, idDead, mErr := loadSidecarMapSlab(entry.mapPath, trgmMapMagic)
 		if mErr == nil && mapGen == tableGen {
 			if idx, oErr := trgm.Open(entry.vtrgmPath); oErr == nil {
 				entry.idx = idx
 				entry.nextDocID = nextID
 				entry.docIDToKey = idToKey
-				km := bytemap.NewTable[uint64](len(idToKey))
-				for i := 1; i < len(idToKey); i++ {
-					if idToKey[i] != "" {
-						km.Put(byteview.Bytes(idToKey[i]), uint64(i))
+				entry.docIDDead = idDead
+				n := idToKey.Len()
+				km := bytemap.NewTable[uint64](n)
+				for i := 1; i < n; i++ {
+					if k := docIDSlabKey(idToKey, idDead, uint64(i)); len(k) > 0 {
+						km.Put(k, uint64(i))
 					}
 				}
 				entry.keyToDocID = km
@@ -330,7 +333,8 @@ func (d *database) rebuildTrgmEntryLocked(e *trgmIndexEntry, t *table) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.nextDocID = 0
-	e.docIDToKey = make([]string, 1)
+	e.docIDToKey = resetDocIDKeySlab(e.docIDToKey)
+	e.docIDDead = e.docIDDead[:0]
 	e.keyToDocID = bytemap.NewTable[uint64](0)
 	e.idx = trgm.New(trgm.Config{CaseSensitive: e.meta.CaseSensitive, Unaccent: e.meta.Unaccent})
 	if t == nil || t.collection == nil {
@@ -354,8 +358,7 @@ func (d *database) rebuildTrgmEntryLocked(e *trgmIndexEntry, t *table) error {
 		}
 		e.nextDocID++
 		docID := e.nextDocID
-		keyStr := string(key)
-		e.docIDToKey = append(e.docIDToKey, keyStr)
+		e.docIDToKey.Append(key)
 		e.keyToDocID.Put(key, docID)
 		e.idx.Insert(docID, byteview.String(e.strBuf))
 		return nil
@@ -466,11 +469,11 @@ func (e *trgmIndexEntry) upsertDocLocked(key string, doc []byte) {
 		e.dirtyOps++
 		return
 	}
+	keyBytes := byteview.Bytes(key)
 	e.nextDocID++
 	docID := e.nextDocID
-	ownedKey := strings.Clone(key)
-	e.docIDToKey = append(e.docIDToKey, ownedKey)
-	e.keyToDocID.Put(byteview.Bytes(ownedKey), docID)
+	e.docIDToKey.Append(keyBytes)
+	e.keyToDocID.Put(keyBytes, docID)
 	e.idx.Insert(docID, byteview.String(e.strBuf))
 	e.dirty = true
 	e.dirtyOps++
@@ -481,8 +484,8 @@ func (e *trgmIndexEntry) deleteKeyLocked(key string) {
 	if !exists {
 		return
 	}
-	if int(oldID) < len(e.docIDToKey) {
-		e.docIDToKey[oldID] = ""
+	if e.docIDToKey != nil && int(oldID) < e.docIDToKey.Len() {
+		e.docIDDead = bitsetSet(e.docIDDead, oldID)
 	}
 	e.idx.Delete(oldID)
 	e.dirty = true
@@ -592,7 +595,8 @@ func (d *database) trgmOnTruncateTableLocked(tableName string, t *table) {
 	for _, e := range d.trgmIdx.tableEntries(tableName) {
 		e.mu.Lock()
 		e.nextDocID = 0
-		e.docIDToKey = make([]string, 1)
+		e.docIDToKey = resetDocIDKeySlab(e.docIDToKey)
+		e.docIDDead = nil
 		e.keyToDocID = bytemap.NewTable[uint64](0)
 		e.idx = trgm.New(trgm.Config{CaseSensitive: e.meta.CaseSensitive, Unaccent: e.meta.Unaccent})
 		_ = e.persistLocked(tableGen, d.directorySync)
@@ -909,7 +913,7 @@ func (c *conn) trgmQuerySource(
 	if ownSnap {
 		defer sc.snap.Close()
 	}
-	src, err := c.materializeDocIDsToSegment(ctx, t, snap, entry.docIDToKey, docIDs)
+	src, err := c.materializeDocIDSlabToSegment(ctx, t, snap, entry.docIDToKey, entry.docIDDead, docIDs)
 	entry.mu.RUnlock()
 	if err != nil {
 		return query.Source{}, false, err

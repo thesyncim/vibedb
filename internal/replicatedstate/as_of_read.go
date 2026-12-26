@@ -1,6 +1,7 @@
 package replicatedstate
 
 import (
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
@@ -229,7 +230,7 @@ func (cut *AsOfReadCut) ForEachUndoAbove(
 	if limit == 0 {
 		limit = MaxAsOfUndoBytes
 	}
-	var seen map[string]struct{}
+	var seen *bytemap.Set
 	for i := range cut.views {
 		data := cut.views[i].data
 		for offset := 0; offset < len(data); {
@@ -238,20 +239,17 @@ func (cut *AsOfReadCut) ForEachUndoAbove(
 			if record.relation != id || !cut.at.Less(record.ts) {
 				continue
 			}
-			keyStr := string(record.key)
-			if seen != nil {
-				if _, already := seen[keyStr]; already {
-					continue
-				}
+			if seen != nil && seen.Has(record.key) {
+				continue
 			}
 			if cut.undoBytes+uint64(record.size) > limit {
 				return &AsOfUndoBoundError{Limit: limit}
 			}
 			cut.undoBytes += uint64(record.size)
 			if seen == nil {
-				seen = make(map[string]struct{}, 16)
+				seen = bytemap.NewSet(16)
 			}
-			seen[keyStr] = struct{}{}
+			seen.Add(record.key)
 			if err := visit(record.key, record.before, record.found); err != nil {
 				return err
 			}

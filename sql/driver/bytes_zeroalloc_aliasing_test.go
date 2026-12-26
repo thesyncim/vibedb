@@ -67,8 +67,8 @@ func TestByteSliceNoAliasingPGFTS(t *testing.T) {
 
 	// Verify all keys and docIDs survived caller buffer mutation intact.
 	for i := 1; i <= n; i++ {
-		if entry.docIDToKey[i] != want[i] {
-			t.Fatalf("docIDToKey[%d] = %q, want %q", i, entry.docIDToKey[i], want[i])
+		if got := string(docIDSlabKey(entry.docIDToKey, entry.docIDDead, uint64(i))); got != want[i] {
+			t.Fatalf("docIDToKey[%d] = %q, want %q", i, got, want[i])
 		}
 		probe := append(keyBuf[:0], want[i]...)
 		got := entry.lookupDocIDNoTINLocked(probe)
@@ -99,11 +99,11 @@ func TestByteSliceNoAliasingPGFTS(t *testing.T) {
 		}
 	}
 
-	// Persist via saveSidecarMapByteTable and verify reload round-trip.
+	// Persist via saveSidecarMapSlab and verify both legacy and slab reload round-trip.
 	entry.ensureKeyMapLocked()
 	mapPath := filepath.Join(dir, "roundtrip.vfmap")
-	if err := saveSidecarMapByteTable(mapPath, pgftsMapMagic, 7, entry.nextDocID, entry.docIDToKey, entry.keyToDocID, nil); err != nil {
-		t.Fatalf("saveSidecarMapByteTable: %v", err)
+	if err := saveSidecarMapSlab(mapPath, pgftsMapMagic, 7, entry.nextDocID, entry.docIDToKey, entry.docIDDead, entry.keyToDocID, nil); err != nil {
+		t.Fatalf("saveSidecarMapSlab: %v", err)
 	}
 	gen, nextID, idToKey, keyToID, err := loadSidecarMapFile(mapPath, pgftsMapMagic)
 	if err != nil {
@@ -123,11 +123,31 @@ func TestByteSliceNoAliasingPGFTS(t *testing.T) {
 			t.Fatalf("reloaded slot %d mismatch: idToKey=%q keyToID=%d", i, idToKey[i], keyToID[want[i]])
 		}
 	}
+	sGen, sNext, sSlab, sDead, err := loadSidecarMapSlab(mapPath, pgftsMapMagic)
+	if err != nil {
+		t.Fatalf("loadSidecarMapSlab: %v", err)
+	}
+	if sGen != 7 || sNext != entry.nextDocID {
+		t.Fatalf("slab reloaded gen=%d nextID=%d, want 7/%d", sGen, sNext, entry.nextDocID)
+	}
+	for i := 1; i <= n; i++ {
+		got := string(docIDSlabKey(sSlab, sDead, uint64(i)))
+		if i%2 == 1 {
+			if got != "" {
+				t.Fatalf("slab reloaded deleted slot %d = %q, want empty", i, got)
+			}
+			continue
+		}
+		if got != want[i] {
+			t.Fatalf("slab reloaded slot %d = %q, want %q", i, got, want[i])
+		}
+	}
 
 	// Verify TIN upsert/delete path with buffer mutation too.
 	entry.idx = nil
 	entry.keyToDocID = bytemap.NewTable[uint64](0)
-	entry.docIDToKey = make([]string, 1)
+	entry.docIDToKey = newDocIDKeySlab(1, 0)
+	entry.docIDDead = nil
 	entry.nextDocID = 0
 	entry.bp128 = nil
 	entry.bp128Delta = nil

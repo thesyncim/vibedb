@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"strings"
 )
 
 // ParticipantKeyPager scans in participant order. A nil after starts a scan,
@@ -324,14 +323,22 @@ func (t *InteractiveTxn) ScanPrefixPage(ctx context.Context, groupID uint64, pre
 // shares key bytes with the group map and is compacted during explicit GC.
 // The cursor also fixes an upper bound so concurrent appends cannot starve EOF.
 type scanEntry struct {
-	id  uint64
-	key string
+	id     uint64
+	keyOff uint32
+	keyLen uint32
 }
 
-func (g *memoryGroupStore) indexKey(key string, ks *mvccKeyState) {
-	g.keys[key] = ks
+func (g *memoryGroupStore) scanEntryKey(e scanEntry) []byte {
+	end := e.keyOff + e.keyLen
+	return g.scanKeyArena[e.keyOff:end:end]
+}
+
+func (g *memoryGroupStore) indexKey(key []byte, ks *mvccKeyState) {
+	g.keys.Put(key, ks)
 	g.scanID++
-	g.scanIndex = append(g.scanIndex, scanEntry{g.scanID, key})
+	off := uint32(len(g.scanKeyArena))
+	g.scanKeyArena = append(g.scanKeyArena, key...)
+	g.scanIndex = append(g.scanIndex, scanEntry{id: g.scanID, keyOff: off, keyLen: uint32(len(key))})
 }
 
 // ScanKeyPageInto borrows the caller's key arena. A sparse prefix examines
@@ -364,9 +371,10 @@ func (m *MemoryParticipantStore) ScanKeyPageInto(ctx context.Context, groupID ui
 			break
 		}
 		idx++
-		if strings.HasPrefix(e.key, string(prefix)) {
+		k := g.scanEntryKey(e)
+		if bytes.HasPrefix(k, prefix) {
 			start := len(s.keyArena)
-			s.keyArena = append(s.keyArena, e.key...)
+			s.keyArena = append(s.keyArena, k...)
 			end := len(s.keyArena)
 			s.keys = append(s.keys, s.keyArena[start:end:end])
 		}

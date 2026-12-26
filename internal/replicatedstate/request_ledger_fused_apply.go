@@ -3,6 +3,7 @@ package replicatedstate
 import (
 	"bytes"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 )
 
@@ -105,16 +106,16 @@ func requestLedgerRowsAfterStep(rows requestLedgerRows, step requestledger.Comma
 // requestLedgerLastWrites keeps, for every key a plan writes more than once,
 // only its last write, in the order of those last writes.
 func requestLedgerLastWrites(mutations []transactionRowMutation) []transactionRowMutation {
-	last := make(map[string]int, len(mutations))
+	last := bytemap.NewTable[int](len(mutations))
 	for index := range mutations {
-		last[string(mutations[index].key)] = index
+		last.Put(mutations[index].key, index)
 	}
-	if len(last) == len(mutations) {
+	if last.Len() == len(mutations) {
 		return mutations
 	}
 	kept := mutations[:0:0]
 	for index := range mutations {
-		if last[string(mutations[index].key)] == index {
+		if idx, ok := last.Get(mutations[index].key); ok && idx == index {
 			kept = append(kept, mutations[index])
 		}
 	}

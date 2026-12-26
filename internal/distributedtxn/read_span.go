@@ -362,18 +362,19 @@ func (g *memoryGroupStore) validateSpanLocked(groupID, txnID uint64, readTS hlc.
 		if e.id > through {
 			break
 		}
-		if !hasBytesPrefix(e.key, sp.Prefix) {
+		k := g.scanEntryKey(e)
+		if !bytes.HasPrefix(k, sp.Prefix) {
 			continue
 		}
-		ks := g.keys[e.key]
+		ks, _ := g.keys.Get(k)
 		if ks == nil {
 			continue
 		}
 		if ks.activeIntentTxn != 0 && ks.activeIntentTxn != txnID {
-			return &SerializationFailureError{GroupID: groupID, Key: []byte(e.key), ConflictTxnID: ks.activeIntentTxn, ConflictTS: ks.activeIntentTS}
+			return &SerializationFailureError{GroupID: groupID, Key: bytes.Clone(k), ConflictTxnID: ks.activeIntentTxn, ConflictTS: ks.activeIntentTS}
 		}
 		if readTS.Less(ks.latestCommitted) {
-			return &SerializationFailureError{GroupID: groupID, Key: []byte(e.key), ConflictTS: ks.latestCommitted}
+			return &SerializationFailureError{GroupID: groupID, Key: bytes.Clone(k), ConflictTS: ks.latestCommitted}
 		}
 	}
 	return nil

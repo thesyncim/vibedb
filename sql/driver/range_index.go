@@ -64,7 +64,8 @@ type rangeIndexEntry struct {
 	rangeIdx      *rangeidx.RangeIndex
 	partIdx       *rangeidx.PartitionedRangeIndex
 	nextDocID     uint64
-	docIDToKey    []string // 1-based docID -> storage key (passed to materializeDocIDsToSegment)
+	docIDToKey    *bytemap.OrderedSlab // 1-based docID -> storage key (pointer-free)
+	docIDDead     []uint64
 	partSlab      *bytemap.OrderedSlab
 	docPartSlot   []int32 // 1-based docID -> partSlab index + 1 (0 = empty)
 	partDeadBytes int
@@ -336,7 +337,7 @@ func newRangeIndexEntry(dataDir string, meta rangeIndexMeta, table *tableMeta) (
 		rangePtr:    rangePtr,
 		hasRangePtr: hasRangePtr,
 		wherePool:   wherePool,
-		docIDToKey:  make([]string, 1),
+		docIDToKey:  newDocIDKeySlab(1, 0),
 		partSlab:    bytemap.NewOrderedSlab(0, 0),
 		docPartSlot: make([]int32, 1),
 		keyMap:      bytemap.NewTable[uint64](0),
@@ -422,21 +423,24 @@ func (e *rangeIndexEntry) saveMapV1Locked(tableGen uint64, syncDirFn func(string
 	binary.LittleEndian.PutUint64(buf[20:28], e.nextDocID)
 	off := headerSize
 	written := uint32(0)
-	for docID := uint64(1); docID < uint64(len(e.docIDToKey)); docID++ {
-		k := e.docIDToKey[docID]
-		if k == "" {
-			continue
+	if e.docIDToKey != nil {
+		n := uint64(e.docIDToKey.Len())
+		for docID := uint64(1); docID < n; docID++ {
+			k := docIDSlabKey(e.docIDToKey, e.docIDDead, docID)
+			if len(k) == 0 {
+				continue
+			}
+			if cur, ok := e.keyMap.Get(k); !ok || cur != docID {
+				continue
+			}
+			binary.LittleEndian.PutUint64(buf[off:off+8], docID)
+			off += 8
+			binary.LittleEndian.PutUint32(buf[off:off+4], uint32(len(k)))
+			off += 4
+			copy(buf[off:off+len(k)], k)
+			off += len(k)
+			written++
 		}
-		if cur, ok := e.keyMap.Get(byteview.Bytes(k)); !ok || cur != docID {
-			continue
-		}
-		binary.LittleEndian.PutUint64(buf[off:off+8], docID)
-		off += 8
-		binary.LittleEndian.PutUint32(buf[off:off+4], uint32(len(k)))
-		off += 4
-		copy(buf[off:off+len(k)], k)
-		off += len(k)
-		written++
 	}
 	binary.LittleEndian.PutUint32(buf[28:32], written)
 	buf = buf[:off+sha256.Size]
@@ -453,12 +457,16 @@ func (e *rangeIndexEntry) saveMapLocked(tableGen uint64, syncDirFn func(string) 
 	}
 	// For exclude entries, store (docID, key, partKey) per live doc.
 	totalBytes := 0
-	for docID := uint64(1); docID < uint64(len(e.docIDToKey)); docID++ {
-		k := e.docIDToKey[docID]
-		if k == "" {
+	var docCount uint64
+	if e.docIDToKey != nil {
+		docCount = uint64(e.docIDToKey.Len())
+	}
+	for docID := uint64(1); docID < docCount; docID++ {
+		k := docIDSlabKey(e.docIDToKey, e.docIDDead, docID)
+		if len(k) == 0 {
 			continue
 		}
-		if cur, ok := e.keyMap.Get(byteview.Bytes(k)); !ok || cur != docID {
+		if cur, ok := e.keyMap.Get(k); !ok || cur != docID {
 			continue
 		}
 		pk := e.getDocPart(docID)
@@ -472,12 +480,12 @@ func (e *rangeIndexEntry) saveMapLocked(tableGen uint64, syncDirFn func(string) 
 	binary.LittleEndian.PutUint64(buf[20:28], e.nextDocID)
 	off := headerSize
 	written := uint32(0)
-	for docID := uint64(1); docID < uint64(len(e.docIDToKey)); docID++ {
-		k := e.docIDToKey[docID]
-		if k == "" {
+	for docID := uint64(1); docID < docCount; docID++ {
+		k := docIDSlabKey(e.docIDToKey, e.docIDDead, docID)
+		if len(k) == 0 {
 			continue
 		}
-		if cur, ok := e.keyMap.Get(byteview.Bytes(k)); !ok || cur != docID {
+		if cur, ok := e.keyMap.Get(k); !ok || cur != docID {
 			continue
 		}
 		pk := e.getDocPart(docID)
@@ -500,7 +508,7 @@ func (e *rangeIndexEntry) saveMapLocked(tableGen uint64, syncDirFn func(string) 
 	return atomicWriteFile(e.mapPath, buf, syncDirFn)
 }
 
-func loadRangeExcludeMapFile(path string) (tableGen, nextDocID uint64, docIDToKey []string, partSlab *bytemap.OrderedSlab, docPartSlot []int32, keyMap *bytemap.Table[uint64], err error) {
+func loadRangeExcludeMapFile(path string) (tableGen, nextDocID uint64, docIDToKey *bytemap.OrderedSlab, partSlab *bytemap.OrderedSlab, docPartSlot []int32, keyMap *bytemap.Table[uint64], err error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return 0, 0, nil, nil, nil, nil, err
@@ -523,10 +531,9 @@ func loadRangeExcludeMapFile(path string) (tableGen, nextDocID uint64, docIDToKe
 	if nextDocID > 1<<28 {
 		return 0, 0, nil, nil, nil, nil, errors.New("vibedb: range exclude map nextDocID exceeds bounds")
 	}
-	docIDToKey = make([]string, nextDocID+1)
-	partSlab = bytemap.NewOrderedSlab(int(count), int(count)*16)
-	docPartSlot = make([]int32, nextDocID+1)
-	keyMap = bytemap.NewTable[uint64](int(count))
+	totalKeyBytes := 0
+	sorted := true
+	prevID := uint64(0)
 	off := 32
 	for i := uint32(0); i < count; i++ {
 		if off+12 > payloadEnd {
@@ -539,28 +546,91 @@ func loadRangeExcludeMapFile(path string) (tableGen, nextDocID uint64, docIDToKe
 		if klen < 0 || off+klen+4 > payloadEnd {
 			return 0, 0, nil, nil, nil, nil, errors.New("vibedb: truncated range exclude map key")
 		}
-		kb := raw[off : off+klen]
 		off += klen
 		plen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
 		off += 4
 		if plen < 0 || off+plen > payloadEnd {
 			return 0, 0, nil, nil, nil, nil, errors.New("vibedb: truncated range exclude map partKey")
 		}
-		pkb := raw[off : off+plen]
 		off += plen
 		if docID == 0 || docID > nextDocID {
 			return 0, 0, nil, nil, nil, nil, errors.New("vibedb: range exclude map docID out of range")
 		}
-		docIDToKey[docID] = string(kb)
-		if plen > 0 {
-			slot := partSlab.Len()
-			partSlab.Append(pkb)
-			docPartSlot[docID] = int32(slot + 1)
+		if docID <= prevID {
+			sorted = false
 		}
-		keyMap.Put(kb, docID)
+		prevID = docID
+		totalKeyBytes += klen
 	}
 	if off != payloadEnd {
 		return 0, 0, nil, nil, nil, nil, errors.New("vibedb: trailing bytes in range exclude map")
+	}
+	docIDToKey = newDocIDKeySlab(int(nextDocID)+1, totalKeyBytes)
+	partSlab = bytemap.NewOrderedSlab(int(count), int(count)*16)
+	docPartSlot = make([]int32, nextDocID+1)
+	keyMap = bytemap.NewTable[uint64](int(count))
+	if sorted {
+		off = 32
+		for i := uint32(0); i < count; i++ {
+			docID := binary.LittleEndian.Uint64(raw[off : off+8])
+			off += 8
+			klen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
+			off += 4
+			kb := raw[off : off+klen]
+			off += klen
+			plen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
+			off += 4
+			pkb := raw[off : off+plen]
+			off += plen
+			for uint64(docIDToKey.Len()) < docID {
+				docIDToKey.Append(nil)
+			}
+			docIDToKey.Append(kb)
+			if plen > 0 {
+				slot := partSlab.Len()
+				partSlab.Append(pkb)
+				docPartSlot[docID] = int32(slot + 1)
+			}
+			keyMap.Put(kb, docID)
+		}
+		for uint64(docIDToKey.Len()) <= nextDocID {
+			docIDToKey.Append(nil)
+		}
+		return tableGen, nextDocID, docIDToKey, partSlab, docPartSlot, keyMap, nil
+	}
+	type exclSpan struct {
+		kOff, kLen uint32
+		pOff, pLen uint32
+	}
+	spans := make([]exclSpan, nextDocID+1)
+	off = 32
+	for i := uint32(0); i < count; i++ {
+		docID := binary.LittleEndian.Uint64(raw[off : off+8])
+		off += 8
+		klen := uint32(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+		kOff := uint32(off)
+		off += int(klen)
+		plen := uint32(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+		pOff := uint32(off)
+		off += int(plen)
+		spans[docID] = exclSpan{kOff: kOff, kLen: klen, pOff: pOff, pLen: plen}
+	}
+	for docID := uint64(1); docID <= nextDocID; docID++ {
+		sp := spans[docID]
+		if sp.kLen == 0 {
+			docIDToKey.Append(nil)
+			continue
+		}
+		kb := raw[sp.kOff : sp.kOff+sp.kLen]
+		docIDToKey.Append(kb)
+		if sp.pLen > 0 {
+			slot := partSlab.Len()
+			partSlab.Append(raw[sp.pOff : sp.pOff+sp.pLen])
+			docPartSlot[docID] = int32(slot + 1)
+		}
+		keyMap.Put(kb, docID)
 	}
 	return tableGen, nextDocID, docIDToKey, partSlab, docPartSlot, keyMap, nil
 }
@@ -641,15 +711,19 @@ func (d *database) rangeRegistryLocked() (*rangeRegistry, error) {
 				}
 			}
 		} else {
-			mapGen, nextID, idToKey, keyToID, mErr := loadSidecarMapFile(entry.mapPath, rangeMapMagic)
+			mapGen, nextID, idToKey, idDead, mErr := loadSidecarMapSlab(entry.mapPath, rangeMapMagic)
 			if mErr == nil && mapGen == tableGen {
 				if idx, oErr := rangeidx.OpenRangeIndex(entry.vrngPath); oErr == nil {
 					entry.rangeIdx = idx
 					entry.nextDocID = nextID
 					entry.docIDToKey = idToKey
-					km := bytemap.NewTable[uint64](len(keyToID))
-					for k, id := range keyToID {
-						km.Put(byteview.Bytes(k), id)
+					entry.docIDDead = idDead
+					n := idToKey.Len()
+					km := bytemap.NewTable[uint64](n)
+					for i := 1; i < n; i++ {
+						if k := docIDSlabKey(idToKey, idDead, uint64(i)); len(k) > 0 {
+							km.Put(k, uint64(i))
+						}
 					}
 					entry.keyMap = km
 					loaded = true
@@ -754,7 +828,8 @@ func (d *database) rebuildRangeEntryLocked(e *rangeIndexEntry, t *table) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.nextDocID = 0
-	e.docIDToKey = make([]string, 1)
+	e.docIDToKey = resetDocIDKeySlab(e.docIDToKey)
+	e.docIDDead = e.docIDDead[:0]
 	e.resetPartStorage()
 	e.keyMap.Reset()
 	if e.meta.Kind == "exclude" {
@@ -787,7 +862,7 @@ func (d *database) rebuildRangeEntryLocked(e *rangeIndexEntry, t *table) error {
 		}
 		e.nextDocID++
 		docID := e.nextDocID
-		e.docIDToKey = append(e.docIDToKey, string(key))
+		e.docIDToKey.Append(key)
 		e.keyMap.Put(key, docID)
 		if e.meta.Kind == "exclude" {
 			e.setDocPart(docID, partKey)
@@ -1250,9 +1325,8 @@ func (e *rangeIndexEntry) upsertDocLocked(key string, doc []byte) {
 	}
 	e.nextDocID++
 	docID := e.nextDocID
-	ownedKey := strings.Clone(key)
-	e.docIDToKey = append(e.docIDToKey, ownedKey)
-	e.keyMap.Put(byteview.Bytes(ownedKey), docID)
+	e.docIDToKey.Append(keyBytes)
+	e.keyMap.Put(keyBytes, docID)
 	if e.meta.Kind == "exclude" {
 		e.setDocPart(docID, partKey)
 		e.partIdx.Insert(partKey, docID, dr)
@@ -1269,8 +1343,8 @@ func (e *rangeIndexEntry) deleteKeyLocked(key string) {
 	if !exists {
 		return
 	}
-	if int(oldID) < len(e.docIDToKey) {
-		e.docIDToKey[oldID] = ""
+	if e.docIDToKey != nil && int(oldID) < e.docIDToKey.Len() {
+		e.docIDDead = bitsetSet(e.docIDDead, oldID)
 	}
 	if e.meta.Kind == "exclude" {
 		if oldPart := e.getDocPart(oldID); len(oldPart) > 0 {
@@ -1389,7 +1463,8 @@ func (d *database) rangeOnTruncateTableLocked(tableName string, t *table) {
 	for _, e := range d.rangeIdx.tableEntries(tableName) {
 		e.mu.Lock()
 		e.nextDocID = 0
-		e.docIDToKey = make([]string, 1)
+		e.docIDToKey = resetDocIDKeySlab(e.docIDToKey)
+		e.docIDDead = nil
 		e.resetPartStorage()
 		e.keyMap.Reset()
 		if e.meta.Kind == "exclude" {
@@ -1628,7 +1703,7 @@ func (c *conn) rangeQuerySource(
 	if ownSnap {
 		defer sc.snap.Close()
 	}
-	src, err := c.materializeDocIDsToSegment(ctx, t, snap, entry.docIDToKey, docIDs)
+	src, err := c.materializeDocIDSlabToSegment(ctx, t, snap, entry.docIDToKey, entry.docIDDead, docIDs)
 	entry.mu.RUnlock()
 	if err != nil {
 		return query.Source{}, false, err

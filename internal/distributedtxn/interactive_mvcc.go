@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sys/cpu"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
@@ -1073,8 +1074,9 @@ type stagedIntentRef struct {
 
 type memoryGroupStore struct {
 	mu           sync.RWMutex
-	keys         map[string]*mvccKeyState
+	keys         *bytemap.Table[*mvccKeyState]
 	scanIndex    []scanEntry
+	scanKeyArena []byte
 	scanID       uint64
 	txnIntents   map[uint64][]stagedIntentRef
 	absentReadTS hlc.Timestamp
@@ -1139,7 +1141,7 @@ func (s *MemoryParticipantStore) getOrCreateGroup(groupID uint64) *memoryGroupSt
 		return g
 	}
 	g := &memoryGroupStore{
-		keys:       make(map[string]*mvccKeyState),
+		keys:       bytemap.NewTable[*mvccKeyState](0),
 		txnIntents: make(map[uint64][]stagedIntentRef),
 	}
 	s.groups[groupID] = g
@@ -1157,10 +1159,10 @@ func (s *MemoryParticipantStore) DirectPut(groupID uint64, key, value []byte, ts
 	g := s.getOrCreateGroup(groupID)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	ks := g.keys[string(key)]
+	ks, _ := g.keys.Get(key)
 	if ks == nil {
 		ks = &mvccKeyState{}
-		g.indexKey(string(key), ks)
+		g.indexKey(key, ks)
 	}
 	ks.chain.Put(ts, g.cloneValueLocked(value))
 	if ks.latestCommitted.Less(ts) {
@@ -1173,10 +1175,10 @@ func (s *MemoryParticipantStore) DirectDelete(groupID uint64, key []byte, ts hlc
 	g := s.getOrCreateGroup(groupID)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	ks := g.keys[string(key)]
+	ks, _ := g.keys.Get(key)
 	if ks == nil {
 		ks = &mvccKeyState{}
-		g.indexKey(string(key), ks)
+		g.indexKey(key, ks)
 	}
 	ks.chain.Delete(ts)
 	if ks.latestCommitted.Less(ts) {
@@ -1196,30 +1198,40 @@ func (s *MemoryParticipantStore) GC(groupID uint64, safeTS hlc.Timestamp) int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	pruned := 0
-	for k, ks := range g.keys {
+	live := g.scanIndex[:0]
+	writeOff := uint32(0)
+	for _, e := range g.scanIndex {
+		k := g.scanKeyArena[e.keyOff : e.keyOff+e.keyLen]
+		ks, ok := g.keys.Get(k)
+		if !ok || ks == nil {
+			continue
+		}
 		pruned += ks.chain.GC(safeTS)
 		if ks.chain.Len() == 0 && ks.activeIntentTxn == 0 &&
 			ks.latestCommitted.LessEq(safeTS) && ks.lastReadTS.LessEq(safeTS) {
 			if g.absentReadTS.Less(ks.lastReadTS) {
 				g.absentReadTS = ks.lastReadTS
 			}
-			delete(g.keys, k)
+			g.keys.Delete(k)
+			continue
 		}
+		if e.keyOff != writeOff {
+			copy(g.scanKeyArena[writeOff:], k)
+			e.keyOff = writeOff
+		}
+		writeOff += e.keyLen
+		live = append(live, e)
 	}
-	if len(g.keys) != len(g.scanIndex) {
-		live := g.scanIndex[:0]
-		for _, e := range g.scanIndex {
-			if g.keys[e.key] != nil {
-				live = append(live, e)
-			}
-		}
-		clear(g.scanIndex[len(live):])
-		if len(live) < cap(live)/4 {
-			live = slices.Clone(live)
-		}
-		g.scanIndex = live
+	clear(g.scanIndex[len(live):])
+	if len(live) < cap(live)/4 {
+		live = slices.Clone(live)
 	}
-	if len(g.keys) == 0 {
+	g.scanIndex = live
+	g.scanKeyArena = g.scanKeyArena[:writeOff]
+	if len(g.scanKeyArena) < cap(g.scanKeyArena)/4 {
+		g.scanKeyArena = bytes.Clone(g.scanKeyArena)
+	}
+	if g.keys.Len() == 0 {
 		g.valSlab = g.valSlab[:0]
 	}
 	return pruned
@@ -1232,7 +1244,7 @@ func (s *MemoryParticipantStore) KeyCount(groupID uint64) int {
 		return 0
 	}
 	g.mu.RLock()
-	n := len(g.keys)
+	n := g.keys.Len()
 	g.mu.RUnlock()
 	return n
 }
@@ -1261,7 +1273,7 @@ func (s *MemoryParticipantStore) ReadMVCC(ctx context.Context, groupID uint64, k
 	g := s.getOrCreateGroup(groupID)
 
 	g.mu.Lock()
-	ks := g.keys[string(key)]
+	ks, _ := g.keys.Get(key)
 	if ks == nil {
 		if g.absentReadTS.Less(cut.ReadTS) {
 			g.absentReadTS = cut.ReadTS
@@ -1305,7 +1317,7 @@ func (s *MemoryParticipantStore) ReadMVCCBatch(ctx context.Context, groupID uint
 
 	g.mu.Lock()
 	for i, key := range keys {
-		ks := g.keys[string(key)]
+		ks, _ := g.keys.Get(key)
 		if ks == nil {
 			if g.absentReadTS.Less(cut.ReadTS) {
 				g.absentReadTS = cut.ReadTS
@@ -1361,7 +1373,7 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 		if !intents[i].Op.valid() {
 			return ErrInvalidState
 		}
-		ks := g.keys[string(intents[i].Key)]
+		ks, _ := g.keys.Get(intents[i].Key)
 		if i < len(cachedKS) {
 			cachedKS[i] = ks
 		}
@@ -1411,14 +1423,13 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 		if i < len(cachedKS) {
 			ks = cachedKS[i]
 		} else {
-			ks = g.keys[string(intents[i].Key)]
+			ks, _ = g.keys.Get(intents[i].Key)
 		}
 		if ks == nil {
-			kstr := string(intents[i].Key)
-			ks = g.keys[kstr]
+			ks, _ = g.keys.Get(intents[i].Key)
 			if ks == nil {
 				ks = &mvccKeyState{}
-				g.indexKey(kstr, ks)
+				g.indexKey(intents[i].Key, ks)
 			}
 		}
 		if ks.activeIntentTxn == txnID {
@@ -1470,7 +1481,7 @@ func (s *MemoryParticipantStore) ValidateReads(ctx context.Context, groupID uint
 	defer g.mu.RUnlock()
 
 	for _, key := range readKeys {
-		ks := g.keys[string(key)]
+		ks, _ := g.keys.Get(key)
 		if ks == nil {
 			continue
 		}
@@ -1520,7 +1531,7 @@ func (s *MemoryParticipantStore) ResolveIntent(ctx context.Context, groupID uint
 		return nil
 	}
 	for _, ref := range refs {
-		ks := g.keys[string(ref.key)]
+		ks, _ := g.keys.Get(ref.key)
 		if ks == nil {
 			continue
 		}
@@ -1579,7 +1590,7 @@ func (s *MemoryParticipantStore) commitSingleGroup(ctx context.Context, groupID 
 
 	// Validate read set (serializable check) if provided.
 	for _, key := range readKeys {
-		ks := g.keys[string(key)]
+		ks, _ := g.keys.Get(key)
 		if ks == nil {
 			continue
 		}
@@ -1614,7 +1625,7 @@ func (s *MemoryParticipantStore) commitSingleGroup(ctx context.Context, groupID 
 		if !intents[i].Op.valid() {
 			return ErrInvalidState
 		}
-		ks := g.keys[string(intents[i].Key)]
+		ks, _ := g.keys.Get(intents[i].Key)
 		if i < len(cachedKS) {
 			cachedKS[i] = ks
 		}
@@ -1660,14 +1671,13 @@ func (s *MemoryParticipantStore) commitSingleGroup(ctx context.Context, groupID 
 		if i < len(cachedKS) {
 			ks = cachedKS[i]
 		} else {
-			ks = g.keys[string(intents[i].Key)]
+			ks, _ = g.keys.Get(intents[i].Key)
 		}
 		if ks == nil {
-			kstr := string(intents[i].Key)
-			ks = g.keys[kstr]
+			ks, _ = g.keys.Get(intents[i].Key)
 			if ks == nil {
 				ks = &mvccKeyState{}
-				g.indexKey(kstr, ks)
+				g.indexKey(intents[i].Key, ks)
 			}
 		}
 		switch intents[i].Op {

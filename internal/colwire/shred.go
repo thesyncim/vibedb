@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"strconv"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // JSON object and array values are shredded into columns. A node holds the
@@ -42,10 +44,10 @@ const (
 // batch: the ones the stream's reader keeps too have a wire id.
 type jsonNode struct {
 	keys     []jsonKey
-	keyIndex map[string]int32
+	keyIndex *bytemap.Table[int32]
 	cols     []colBuilder // by key
 	shapes   []jsonShape
-	index    map[string]int32
+	index    *bytemap.Table[int32]
 	last     int32 // the shape predicted for the next object
 	ids      []int64
 	lens     []int64
@@ -224,7 +226,7 @@ func (m *nodeMark) restore() {
 }
 
 func newJSONNode() *jsonNode {
-	return &jsonNode{keyIndex: map[string]int32{}, index: map[string]int32{}, last: -1, credit: catalogCredit}
+	return &jsonNode{keyIndex: bytemap.NewTable[int32](0), index: bytemap.NewTable[int32](0), last: -1, credit: catalogCredit}
 }
 
 func (n *jsonNode) reset() {
@@ -574,7 +576,7 @@ func (s *shredder) object(i int, n *jsonNode, depth int) int {
 				i = end
 				if !plain {
 					raw = true
-				} else if c, ok := n.keyIndex[string(key)]; ok {
+				} else if c, ok := n.keyIndex.Get(key); ok {
 					col = c
 				} else if !raw && n.admitKey() {
 					col = n.addKey(key)
@@ -629,7 +631,7 @@ func (n *jsonNode) addKey(quoted []byte) int32 {
 	text := append([]byte(nil), quoted...)
 	id := int32(len(n.keys))
 	n.keys = append(n.keys, jsonKey{text: text, wire: -1})
-	n.keyIndex[string(text)] = id
+	n.keyIndex.Put(text, id)
 	n.cols = append(n.cols, colBuilder{})
 	n.cols[id].reset()
 	return id
@@ -643,7 +645,7 @@ func (n *jsonNode) shape(cols []int32, style uint8) int32 {
 		key = binary.AppendUvarint(key, uint64(c))
 	}
 	n.scratch = key
-	if id, ok := n.index[string(key)]; ok {
+	if id, ok := n.index.Get(key); ok {
 		return id
 	}
 	n.stamp++
@@ -655,7 +657,7 @@ func (n *jsonNode) shape(cols []int32, style uint8) int32 {
 	}
 	id := int32(len(n.shapes))
 	n.shapes = append(n.shapes, jsonShape{cols: append([]int32(nil), cols...), style: style, wire: -1})
-	n.index[string(key)] = id
+	n.index.Put(key, id)
 	return id
 }
 
@@ -997,7 +999,7 @@ func (n *jsonNode) compact() {
 	n.moved++
 	remap := make([]int32, len(n.keys))
 	kept := 0
-	clear(n.keyIndex)
+	n.keyIndex.Reset()
 	for i := range n.keys {
 		remap[i] = -1
 		if n.keys[i].wire < 0 {
@@ -1006,14 +1008,14 @@ func (n *jsonNode) compact() {
 		remap[i] = int32(kept)
 		n.keys[kept] = n.keys[i]
 		n.cols[kept], n.cols[i] = n.cols[i], n.cols[kept]
-		n.keyIndex[string(n.keys[kept].text)] = int32(kept)
+		n.keyIndex.Put(n.keys[kept].text, int32(kept))
 		kept++
 	}
 	clear(n.keys[kept:])
 	clear(n.cols[kept:])
 	n.keys, n.cols = n.keys[:kept], n.cols[:kept]
 	n.usedShapes = n.usedShapes[:0]
-	clear(n.index)
+	n.index.Reset()
 	shapes := 0
 	for _, s := range n.shapes {
 		if s.wire < 0 {
@@ -1026,7 +1028,7 @@ func (n *jsonNode) compact() {
 			key = binary.AppendUvarint(key, uint64(remap[c]))
 		}
 		n.scratch = key
-		n.index[string(key)] = int32(shapes)
+		n.index.Put(key, int32(shapes))
 		n.shapes[shapes] = s
 		shapes++
 	}
