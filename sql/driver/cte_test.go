@@ -4,6 +4,7 @@ import (
 	"context"
 	stdsql "database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -177,8 +178,14 @@ func TestSinglePhysicalCTEPreservesDurableExactIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	insert := runtimePrepare(t, session, `INSERT INTO docs VALUES (?)`)
-	if _, err := insert.Exec(ctx, []any{`{"id":"a","kind":"x"}`}); err != nil {
-		t.Fatal(err)
+	for i := range 200 { // enough for the index to beat a scan
+		document := fmt.Sprintf(`{"id":"b%d","kind":"y"}`, i)
+		if i == 0 {
+			document = `{"id":"a","kind":"x"}`
+		}
+		if _, err := insert.Exec(ctx, []any{document}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	prepared := runtimePrepare(t, session, `
 		WITH selected AS (

@@ -236,8 +236,9 @@ type LeafSkipper interface {
 }
 
 // VisitColumnBlocks reads the cursor's remaining rows a leaf at a time as
-// typed columns, at most limit rows when limit is not negative and at most
-// chunk rows a call when chunk is positive. Out-of-line
+// typed columns. It passes over the first offset rows, then reads at most limit
+// rows when limit is not negative, and at most chunk rows a call when chunk is
+// positive. Out-of-line
 // rows, and rows of a template too large to resolve, go to row instead, in
 // their place, so the caller sees every row exactly once and in order. row
 // receives an inline document, or a reference to an out-of-line one. A leaf that
@@ -245,7 +246,7 @@ type LeafSkipper interface {
 func (c *PrimaryGraphCursor) VisitColumnBlocks(
 	f *UnifiedProjectionFilter,
 	w *ColumnBlockWorkspace,
-	limit, chunk int,
+	offset, limit, chunk int,
 	skip LeafSkipper,
 	visit func(rows int, columns []ColumnBlock) error,
 	row func(raw []byte, overflow PageRef) error,
@@ -277,6 +278,11 @@ func (c *PrimaryGraphCursor) VisitColumnBlocks(
 			if pass {
 				c.row = end
 			}
+		}
+		if offset > 0 {
+			n := min(offset, end-c.row)
+			c.row += n
+			offset -= n
 		}
 		if limit > 0 && end-c.row >= limit {
 			end, last = c.row+limit, true

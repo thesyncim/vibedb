@@ -123,6 +123,10 @@ func (b *colBlock) attach(run *colRun) {
 		}
 		if s.query != nil {
 			s.query.attach(run)
+			s.pass = s.passBatch
+			for _, more := range s.more {
+				more.attach(run)
+			}
 		}
 	}
 	for i := range b.edges {
@@ -145,6 +149,9 @@ func (b *colBlock) attach(run *colRun) {
 
 // restrict confines the only table to a primary range.
 func (b *colBlock) restrict(span *FileRangeSource) bool {
+	if b.windows != nil {
+		return b.windows.inner.restrict(span)
+	}
 	if len(b.sources) != 1 || b.sources[0].query != nil || len(b.sources[0].slots) == 0 {
 		return false
 	}
@@ -160,6 +167,9 @@ func (b *colBlock) restrict(span *FileRangeSource) bool {
 // useKeyOrder drops a sort that the scan of a single table makes pointless.
 func (b *colBlock) useKeyOrder(run *colRun, span *FileRangeSource) {
 	o := &b.output
+	if b.windows != nil {
+		return // The windows know.
+	}
 	o.sorted = false
 	if len(b.sources) != 1 || b.sources[0].query != nil || b.group != nil || o.keep < 0 || len(o.order) == 0 || o.order[0].desc {
 		return
@@ -171,6 +181,10 @@ func (b *colBlock) useKeyOrder(run *colRun, span *FileRangeSource) {
 	path := b.slots[e.slot].path
 	if span != nil && span.orderedPath != "" {
 		o.sorted = path == span.orderedPath
+		return
+	}
+	if primary := run.exec.Options.PrimaryPath; primary != "" {
+		o.sorted = path == primary
 		return
 	}
 	run.loadIndexes(b.sources[0].table)
@@ -187,13 +201,15 @@ const colEarlyRows = 256
 // stopEarly keeps a scan that ends at a LIMIT from reading far beyond it.
 func (b *colBlock) stopEarly() {
 	o := &b.output
-	if o.keep < 0 || b.group != nil || !o.unsorted() || len(b.sources) != 1 {
+	o.passed = 0
+	if o.keep < 0 || b.group != nil || !o.unsorted() || len(b.sources) != 1 || b.sources[0].query != nil {
 		return
 	}
 	s := b.sources[0]
 	s.scan.chunk = colEarlyRows
 	if len(s.filter.preds)+len(s.filter.semis)+len(b.preds) == 0 {
-		s.scan.limit = o.keep
+		s.scan.offset, s.scan.limit = o.skip, o.keep-o.skip
+		o.passed = o.skip
 	}
 }
 
@@ -293,6 +309,12 @@ func (b *colBlock) bind(run *colRun) (bool, error) {
 				return ok, err
 			}
 			s.rows = s.query.size()
+			for _, more := range s.more {
+				if ok, err := more.bind(run); !ok || err != nil {
+					return ok, err
+				}
+				s.rows += more.size()
+			}
 			continue
 		}
 		snap, ok := run.snapshot(s.table)
@@ -301,7 +323,7 @@ func (b *colBlock) bind(run *colRun) (bool, error) {
 		}
 		s.rows, s.scan.charged = int(snap.Len()), 0
 		s.lower, s.upper = s.lower[:0], s.upper[:0]
-		s.scan.limit, s.scan.chunk = -1, 0
+		s.scan.offset, s.scan.limit, s.scan.chunk = 0, -1, 0
 		run.stats.RowsTotal += uint64(s.rows)
 	}
 	for _, q := range b.scalars {
@@ -313,6 +335,9 @@ func (b *colBlock) bind(run *colRun) (bool, error) {
 		if ok, err := s.query.bind(run); !ok || err != nil {
 			return ok, err
 		}
+	}
+	if b.windows != nil && !b.windows.bind(run) {
+		return false, nil
 	}
 	return b.arrange(func(i int) int { return b.sources[i].rows }), nil
 }
@@ -636,17 +661,76 @@ func (s *colSource) each(emit func(*colBatch) error) error {
 
 func (s *colSource) eachDerived() error {
 	q := s.block
-	rows, err := s.query.collect()
-	if err != nil {
-		return err
-	}
 	s.derived.cols = colGrow(s.derived.cols, len(q.slots))
 	s.picked = colGrow(s.picked, len(q.slots))
+	if q.windows != nil {
+		rows, err := q.windows.collect(s.run)
+		if err != nil {
+			return err
+		}
+		return s.emitRows(s.query, rows)
+	}
+	s.operand = colVec{ints: append(s.operand.ints[:0], 0), constant: true}
+	if err := s.eachOf(s.query); err != nil {
+		return err
+	}
+	for i, more := range s.more {
+		s.operand.ints[0] = int64(i + 1)
+		if err := s.eachOf(more); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// eachOf passes on the rows of a query, as they come unless they need a sort
+// or a limit.
+func (s *colSource) eachOf(query *colBlock) error {
+	if o := &query.output; len(o.order) != 0 || o.keep >= 0 {
+		rows, err := query.collect()
+		if err != nil {
+			return err
+		}
+		return s.emitRows(query, rows)
+	}
+	s.reading = query
+	return query.stream(s.pass)
+}
+
+// passBatch passes on a batch of the query that s reads.
+func (s *colSource) passBatch(b *colBatch) error {
+	s.derived.n = b.n
+	for _, slot := range s.slots {
+		at := s.block.slots[slot].output
+		if at == colOperand {
+			s.derived.cols[slot] = s.operand
+			continue
+		}
+		v, err := s.reading.output.exprs[at].eval(b)
+		if err != nil {
+			return err
+		}
+		s.derived.cols[slot] = *v
+	}
+	return s.filtered(&s.derived)
+}
+
+// emitRows passes on the numbered rows of a query's output.
+func (s *colSource) emitRows(query *colBlock, rows []int32) error {
+	q := s.block
 	for len(rows) != 0 {
 		n := min(len(rows), colJoinRows)
 		s.derived.n = n
 		for _, slot := range s.slots {
-			v := s.query.output.rows.vec(q.slots[slot].output)
+			var v colVec
+			if at := q.slots[slot].output; at == colOperand {
+				s.derived.cols[slot] = s.operand
+				continue
+			} else if at >= 0 {
+				v = query.output.rows.vec(at)
+			} else {
+				v = q.windows.vec(&q.windows.calls[-1-at])
+			}
 			s.derived.cols[slot] = s.picked[slot].pick(&v, rows[:n], false)
 		}
 		if err := s.filtered(&s.derived); err != nil {
@@ -736,6 +820,9 @@ func (b *colBlock) collect() ([]int32, error) {
 func (b *colBlock) write(run *colRun, r *Result, names []string, rows []int32) error {
 	maxRows, maxBytes, err := normalizeResultBudget(run.exec.Options)
 	if err != nil {
+		return errColumnPlan
+	}
+	if len(names) != b.width {
 		return errColumnPlan
 	}
 	r.beginResultBudget(maxRows, maxBytes)
@@ -838,6 +925,14 @@ func (b *colBlock) cost(s *colSource) uint64 {
 // costs less than scanning columns. Every table must be reachable through an
 // index, from a constant or from a table that is reached already.
 func (b *colBlock) prefersRows(run *colRun) bool {
+	if s := b.sources[0]; len(b.sources) == 1 && s.query != nil {
+		for _, more := range s.more {
+			if !more.prefersRows(run) {
+				return false
+			}
+		}
+		return s.query.prefersRows(run)
+	}
 	if len(b.scalars) != 0 {
 		return false
 	}
@@ -880,7 +975,7 @@ func (b *colBlock) prefersRows(run *colRun) bool {
 		scan += q.cost(q.sources[0])
 	}
 	limit := scan / (colProbeCost * uint64(len(b.sources)+len(b.semis)))
-	if len(b.sources)+len(b.semis) == 1 {
+	if len(b.sources)+len(b.semis) == 1 && !b.windowed {
 		// Without a join the rows of an index are read leaf by leaf too.
 		limit = uint64(b.sources[0].rows) / colIndexShare
 	}

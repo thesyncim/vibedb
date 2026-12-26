@@ -16,6 +16,9 @@ type ColumnBlockScratch struct {
 	overflow []byte
 	document []byte // a typed row as JSON
 
+	// Offset is how many rows the next visit passes over.
+	Offset int
+
 	// The scan in progress.
 	cursor storeio.PrimaryGraphCursor
 	table  *Table
@@ -69,7 +72,8 @@ func (s *Snapshot) HasDocuments() bool {
 // VisitColumnBlocks reads the primary range [lower, upper) of the snapshot in
 // key order as typed columns, with column i holding f's path i. A call gets
 // rows of one stored leaf, at most chunk of them when chunk is positive. An
-// empty bound is open. At most limit rows are read when limit is not negative. Rows of a leaf the projection cannot answer as typed
+// empty bound is open. It passes over the first scratch.Offset rows, and reads
+// at most limit rows when limit is not negative. Rows of a leaf the projection cannot answer as typed
 // scalars go to row as whole documents, in their place in key order. Rows of
 // leaves that skip, unless nil, rules out are not read; concurrent calls may
 // share skip.
@@ -126,7 +130,7 @@ func (s *Snapshot) VisitColumnBlocks(
 		skipper = (*leafSkipper)(skip)
 	}
 	rows, native, err := cursor.VisitColumnBlocks(
-		f.inner, &scratch.storage, limit, chunk, skipper, visit, scratch.inline,
+		f.inner, &scratch.storage, scratch.Offset, limit, chunk, skipper, visit, scratch.inline,
 	)
 	return ColumnBlockResult{Rows: rows, Native: native}, err
 }
@@ -155,7 +159,7 @@ func (s *ColumnBlockScratch) finish() {
 	s.fallback = s.cursor.ReleaseSpliceScratch()
 	s.cursor.Close()
 	s.cursor = storeio.PrimaryGraphCursor{}
-	s.table, s.typed, s.row = nil, nil, nil
+	s.table, s.typed, s.row, s.Offset = nil, nil, nil, 0
 }
 
 func (s *Snapshot) catalogBounds() storeio.GlobalTabletCatalogBounds {
