@@ -203,10 +203,11 @@ type SealedReadScratch struct {
 	sc       []float64
 	heap     []Scored
 	// Pointer-free flat multi-term WAND / AND staging.
-	wandHdrs []streamBlockHeader
-	wandCurs []streamWandCursor
-	andKids  []Query
-	kidDF    []int
+	wandHdrs  []streamBlockHeader
+	wandCurs  []streamWandCursor
+	wandOrder []int
+	andKids   []Query
+	kidDF     []int
 	// Phrase staging shared by TopKPhrase and the generic phrase leaf: one
 	// positional cache per distinct alternative, plus candidate, slot,
 	// and position lanes.

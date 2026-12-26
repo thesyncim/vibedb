@@ -47,6 +47,7 @@ type BP128BMWScratch struct {
 	order      []int // indices into cursors, sorted by ascending termMax
 	active     []int // indices into cursors, sorted by ascending curDoc (BMW mode)
 	prefixMax  []float64
+	tightMax   []float64 // per-non-essential-term block-max bound for active essential block
 	evalIdxs   []int     // matched cursor indices during candidate scoring
 	evalScores []float64 // cached exact per-cursor scores during candidate scoring
 	heap       []BM25Hit
@@ -358,6 +359,9 @@ func (m *BP128BMWIndex) findBlockAt(c *bmwCursor, start int, target uint32) int 
 	if bm[start].lastDocID >= target {
 		return start
 	}
+	if start+1 < end && bm[start+1].lastDocID >= target {
+		return start + 1
+	}
 	// Gallop forward.
 	lo := start
 	step := 1
@@ -630,6 +634,11 @@ func (m *BP128BMWIndex) SearchTopKBMWInto(
 	} else {
 		sc.prefixMax = sc.prefixMax[:active+1]
 	}
+	if cap(sc.tightMax) < active {
+		sc.tightMax = make([]float64, active)
+	} else {
+		sc.tightMax = sc.tightMax[:active]
+	}
 
 	if active == 1 {
 		m.searchSingleTerm(cursors, heapCap, sc)
@@ -820,12 +829,44 @@ func (m *BP128BMWIndex) lookupDocAt(c *bmwCursor, target uint32, scoreSoFar, rem
 	return 0, false
 }
 
+// spanBlockMax returns the tight upper-bound BM25 score for cursor c across
+// all blocks overlapping [firstDoc, lastDoc], scanning up to maxScan blocks
+// before falling back to the term-level max. Returns (bound, firstBlock, ok).
+func (m *BP128BMWIndex) spanBlockMax(c *bmwCursor, start int, firstDoc, lastDoc uint32, maxScan int) (float64, int, bool) {
+	bj := m.findBlockAt(c, start, firstDoc)
+	if bj >= c.blockEnd {
+		return 0, bj, false
+	}
+	bm := m.idx.blockMeta
+	bmax := m.BlockMaxScore(c.termIdx, bj)
+	if bm[bj].lastDocID >= lastDoc {
+		return bmax, bj, true
+	}
+	scanned := 1
+	cur := bj + 1
+	for cur < c.blockEnd && scanned < maxScan {
+		if sc := m.BlockMaxScore(c.termIdx, cur); sc > bmax {
+			bmax = sc
+		}
+		if bm[cur].lastDocID >= lastDoc {
+			return bmax, bj, true
+		}
+		cur++
+		scanned++
+	}
+	if cur >= c.blockEnd {
+		return bmax, bj, true
+	}
+	return c.termMax, bj, true
+}
+
 func (m *BP128BMWIndex) searchOR(cursors []bmwCursor, k int, sc *BP128BMWScratch) {
 	idx := m.idx
 	heap := sc.heap
 	order := sc.order
 	active := sc.active[:0]
 	prefixMax := sc.prefixMax
+	tightMax := sc.tightMax
 	evalIdxs := sc.evalIdxs
 	evalScores := sc.evalScores
 	docLens := idx.docLens
@@ -916,23 +957,22 @@ func (m *BP128BMWIndex) searchOR(cursors []bmwCursor, k int, sc *BP128BMWScratch
 					for j := range n - 1 {
 						cj := &cursors[order[j]]
 						if cj.exhausted {
+							tightMax[j] = 0
 							continue
 						}
 						st := cj.blockIdx
 						if cj.decoded && cj.blockLast < essFirst {
 							st = cj.blockIdx + 1
 						}
-						bj := m.findBlockAt(cj, st, essFirst)
-						if bj >= cj.blockEnd {
+						bound, _, ok := m.spanBlockMax(cj, st, essFirst, essLast, 4)
+						if !ok {
 							cj.exhausted = true
 							nonEssMax -= cj.termMax
+							tightMax[j] = 0
 							continue
 						}
-						if idx.blockMeta[bj].lastDocID >= essLast {
-							tightNonEss += m.BlockMaxScore(cj.termIdx, bj)
-						} else {
-							tightNonEss += cj.termMax
-						}
+						tightMax[j] = bound
+						tightNonEss += bound
 					}
 					if bmwCannotBeat(tightNonEss+essBMax, th) {
 						continue
@@ -962,7 +1002,7 @@ func (m *BP128BMWIndex) searchOR(cursors []bmwCursor, k int, sc *BP128BMWScratch
 						ess.curDoc = docID
 						ess.curTF = ess.tfs[di]
 						running := essScore
-						remMax := nonEssMax
+						remMax := tightNonEss
 						alive := true
 						for j := n - 2; j >= 0; j-- {
 							if bmwCannotBeat(running+remMax, th) {
@@ -973,7 +1013,7 @@ func (m *BP128BMWIndex) searchOR(cursors []bmwCursor, k int, sc *BP128BMWScratch
 							if cj.exhausted {
 								continue
 							}
-							remMax -= cj.termMax
+							remMax -= tightMax[j]
 							tf, found := m.lookupDocAt(cj, docID, running, remMax, true, th, sc)
 							if found {
 								cs := bm25Score(cj.idf, tf, dl, avgDocLen)
@@ -1031,15 +1071,21 @@ func (m *BP128BMWIndex) searchOR(cursors []bmwCursor, k int, sc *BP128BMWScratch
 
 		// Sort active cursors by ascending curDoc.
 		mActive := len(active)
-		for i := 1; i < mActive; i++ {
-			key := active[i]
-			keyDoc := cursors[key].curDoc
-			j := i - 1
-			for j >= 0 && cursors[active[j]].curDoc > keyDoc {
-				active[j+1] = active[j]
-				j--
+		if mActive == 2 {
+			if cursors[active[1]].curDoc < cursors[active[0]].curDoc {
+				active[0], active[1] = active[1], active[0]
 			}
-			active[j+1] = key
+		} else {
+			for i := 1; i < mActive; i++ {
+				key := active[i]
+				keyDoc := cursors[key].curDoc
+				j := i - 1
+				for j >= 0 && cursors[active[j]].curDoc > keyDoc {
+					active[j+1] = active[j]
+					j--
+				}
+				active[j+1] = key
+			}
 		}
 
 		if len(heap) < k {
@@ -1296,7 +1342,6 @@ func (m *BP128BMWIndex) searchAND(cursors []bmwCursor, k int, sc *BP128BMWScratc
 		}
 		if heapFull {
 			blockSum := m.BlockMaxScore(driver.termIdx, driverBlock)
-			minJump := driverLast + 1
 			for i := 1; i < n; i++ {
 				ci := &cursors[order[i]]
 				start := ci.blockStart
@@ -1307,23 +1352,17 @@ func (m *BP128BMWIndex) searchAND(cursors []bmwCursor, k int, sc *BP128BMWScratc
 						start = ci.blockIdx + 1
 					}
 				}
-				bi := m.findBlockAt(ci, start, driverFirst)
-				if bi >= ci.blockEnd {
+				bound, _, ok := m.spanBlockMax(ci, start, driverFirst, driverLast, 4)
+				if !ok {
 					if sc.RecordStats {
 						sc.Stats.BlocksSkipped += uint64(driver.blockEnd - driverBlock)
 					}
 					sc.heap = heap
 					return
 				}
-				// Only prune if we don't cross into a later block of ci.
-				if idx.blockMeta[bi].lastDocID < minJump {
-					minJump = idx.blockMeta[bi].lastDocID + 1
-				}
-				blockSum += m.BlockMaxScore(ci.termIdx, bi)
+				blockSum += bound
 			}
-			// Safe to skip entire driverBlock only when minJump > driverLast
-			// (every other term's bound covers the entire driverBlock).
-			if minJump > driverLast && bmwCannotBeat(blockSum, thresholdF32) {
+			if bmwCannotBeat(blockSum, thresholdF32) {
 				if sc.RecordStats {
 					sc.Stats.BlocksSkipped++
 				}
