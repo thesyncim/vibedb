@@ -16,22 +16,33 @@ import (
 	"github.com/thesyncim/vibedb/internal/rf3bench/rf3cluster"
 )
 
-func TestMultiRangeChaosSoakShort(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+func runSoakScenario(
+	t *testing.T,
+	label string,
+	timeout time.Duration,
+	cfg rf3bench.SoakConfig,
+	extraChecks func(t *testing.T, report *rf3bench.SoakReport),
+	afterClose func(t *testing.T, preGoroutines int, preMem runtime.MemStats),
+) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 
 	runtime.GC()
 	preTestGoroutines := runtime.NumGoroutine()
+	var preMem runtime.MemStats
+	if afterClose != nil {
+		runtime.ReadMemStats(&preMem)
+	}
 
-	const initialRanges = 4
 	cluster, err := rf3cluster.New(ctx, rf3cluster.Config{
-		InitialRanges: initialRanges,
-		MaxRanges:     initialRanges + 1,
+		InitialRanges: cfg.InitialRanges,
+		MaxRanges:     cfg.MaxRanges,
 		LanesPerNode:  2,
 		TickInterval:  15 * time.Millisecond,
 	})
 	if err != nil {
-		t.Fatalf("start real RF3 multi-range cluster: %v", err)
+		t.Fatalf("start RF3 cluster: %v", err)
 	}
 	closed := false
 	defer func() {
@@ -42,10 +53,73 @@ func TestMultiRangeChaosSoakShort(t *testing.T) {
 		}
 	}()
 
-	if got := cluster.RangeCount(); got != initialRanges {
-		t.Fatalf("initial range count = %d, want %d", got, initialRanges)
+	if got := cluster.RangeCount(); got != cfg.InitialRanges {
+		t.Fatalf("initial range count = %d, want %d", got, cfg.InitialRanges)
 	}
 
+	runner, err := rf3bench.NewSoakRunner(cfg, cluster)
+	if err != nil {
+		t.Fatalf("NewSoakRunner: %v", err)
+	}
+	report, runErr := runner.Run(ctx)
+	if report == nil {
+		t.Fatalf("Run returned nil report, err=%v", runErr)
+	}
+
+	var md bytes.Buffer
+	_ = rf3bench.RenderSoakReportMarkdown(&md, report)
+	t.Logf("\n%s", md.String())
+
+	if runErr != nil || !report.Passed {
+		t.Fatalf("%s failed: err=%v reasons=%v", label, runErr, report.FailureReasons)
+	}
+	if report.TotalOps == 0 || report.CommittedTransfers == 0 {
+		t.Fatalf("expected live OLTP progress: total_ops=%d committed_transfers=%d",
+			report.TotalOps, report.CommittedTransfers)
+	}
+	for i, inv := range report.InvariantChecks {
+		if !inv.Passed {
+			t.Fatalf("invariant check %d (%s) failed: %s", i, inv.Phase, inv.Summary)
+		}
+	}
+	if extraChecks != nil {
+		extraChecks(t, report)
+	}
+
+	if err := cluster.Close(); err != nil {
+		t.Fatalf("close cluster: %v", err)
+	}
+	closed = true
+	runtime.GC()
+	runtime.Gosched()
+	if post := runtime.NumGoroutine(); post > preTestGoroutines+16 {
+		t.Fatalf("post-close goroutine leak: pre=%d post=%d (delta=%+d)",
+			preTestGoroutines, post, post-preTestGoroutines)
+	}
+	if afterClose != nil {
+		afterClose(t, preTestGoroutines, preMem)
+	}
+}
+
+func assertAllFaultsSucceeded(t *testing.T, report *rf3bench.SoakReport, wantFaults []rf3bench.FaultKind) {
+	t.Helper()
+	seen := make(map[rf3bench.FaultKind]bool, len(wantFaults))
+	for _, ev := range report.FaultEvents {
+		if !ev.Success {
+			t.Fatalf("fault %d (%s on %s) failed: %s", ev.Sequence, ev.Kind, ev.Target, ev.Error)
+		}
+		seen[ev.Kind] = true
+	}
+	for _, want := range wantFaults {
+		if !seen[want] {
+			t.Fatalf("expected fault kind %q to execute during soak; got events=%+v", want, report.FaultEvents)
+		}
+	}
+}
+
+func TestMultiRangeChaosSoakShort(t *testing.T) {
+	const initialRanges = 4
+	faults := rf3bench.DefaultFaultMatrix()
 	cfg := rf3bench.SoakConfig{
 		Duration:             25 * time.Second,
 		Warmup:               150 * time.Millisecond,
@@ -63,120 +137,45 @@ func TestMultiRangeChaosSoakShort(t *testing.T) {
 		MaxGoroutineGrowth:   96,
 		MaxHeapGrowthBytes:   384 << 20,
 		MaxDiskGrowthBytes:   256 << 20,
-		StopAfterFaultEvents: len(rf3bench.DefaultFaultMatrix()),
+		StopAfterFaultEvents: len(faults),
 		FailFast:             true,
-		EnabledFaults:        rf3bench.DefaultFaultMatrix(),
+		EnabledFaults:        faults,
 	}
-
-	runner, err := rf3bench.NewSoakRunner(cfg, cluster)
-	if err != nil {
-		t.Fatalf("NewSoakRunner: %v", err)
-	}
-	report, runErr := runner.Run(ctx)
-	if report == nil {
-		t.Fatalf("Run returned nil report, err=%v", runErr)
-	}
-
-	var md bytes.Buffer
-	_ = rf3bench.RenderSoakReportMarkdown(&md, report)
-	t.Logf("\n%s", md.String())
-
-	if runErr != nil {
-		t.Fatalf("multi-range RF3 soak failed: %v (reasons=%v)", runErr, report.FailureReasons)
-	}
-	if !report.Passed {
-		t.Fatalf("report.Passed=false reasons=%v", report.FailureReasons)
-	}
-	if report.TotalOps == 0 || report.CommittedTransfers == 0 {
-		t.Fatalf("expected live OLTP progress: total_ops=%d committed_transfers=%d",
-			report.TotalOps, report.CommittedTransfers)
-	}
-	seenFaults := make(map[rf3bench.FaultKind]bool, len(rf3bench.DefaultFaultMatrix()))
-	for _, ev := range report.FaultEvents {
-		if !ev.Success {
-			t.Fatalf("fault %d (%s on %s) failed: %s", ev.Sequence, ev.Kind, ev.Target, ev.Error)
+	runSoakScenario(t, "multi-range RF3 soak", 60*time.Second, cfg, func(t *testing.T, report *rf3bench.SoakReport) {
+		assertAllFaultsSucceeded(t, report, faults)
+		if report.FinalRanges <= report.InitialRanges {
+			t.Fatalf("expected live range split to grow ranges: initial=%d final=%d faults=%+v",
+				report.InitialRanges, report.FinalRanges, report.FaultEvents)
 		}
-		seenFaults[ev.Kind] = true
-	}
-	for _, want := range rf3bench.DefaultFaultMatrix() {
-		if !seenFaults[want] {
-			t.Fatalf("expected fault kind %q to execute during soak; got events=%+v", want, report.FaultEvents)
+		if len(report.BackupChecks) == 0 {
+			t.Fatalf("expected live HLC-consistent backup & restore integrity check")
 		}
-	}
-	if report.FinalRanges <= report.InitialRanges {
-		t.Fatalf("expected live range split to grow ranges: initial=%d final=%d faults=%+v",
-			report.InitialRanges, report.FinalRanges, report.FaultEvents)
-	}
-	if len(report.BackupChecks) == 0 {
-		t.Fatalf("expected live HLC-consistent backup & restore integrity check")
-	}
-	for i, bk := range report.BackupChecks {
-		if !bk.PermitVerified || !bk.ConservationOK || !bk.LedgerReconciled {
-			t.Fatalf("backup check %d failed: %+v", i, bk)
+		for i, bk := range report.BackupChecks {
+			if !bk.PermitVerified || !bk.ConservationOK || !bk.LedgerReconciled {
+				t.Fatalf("backup check %d failed: %+v", i, bk)
+			}
 		}
-	}
-	for i, inv := range report.InvariantChecks {
-		if !inv.Passed {
-			t.Fatalf("invariant check %d (%s) failed: %s", i, inv.Phase, inv.Summary)
+		if !report.LeakEvaluation.Passed {
+			t.Fatalf("leak watchdog failed: %+v", report.LeakEvaluation)
 		}
-	}
-	if !report.LeakEvaluation.Passed {
-		t.Fatalf("leak watchdog failed: %+v", report.LeakEvaluation)
-	}
-	if !report.DiskSpace.Passed || report.DiskSpace.FinalDiskBytes == 0 ||
-		report.DiskSpace.PeakDiskBytes < report.DiskSpace.FinalDiskBytes ||
-		report.DiskSpace.LogicalDataBytes == 0 || report.DiskSpace.DiskSpaceAmpRatio <= 0 ||
-		report.DiskSpace.WALSegmentCount == 0 {
-		t.Fatalf("disk space watchdog invalid: %+v", report.DiskSpace)
-	}
-	if report.ENOSPCSurvivability.Injections == 0 ||
-		report.ENOSPCSurvivability.SuccessfulRecoveries != report.ENOSPCSurvivability.Injections ||
-		report.ENOSPCSurvivability.CriticalWALChecksPassed == 0 ||
-		report.ENOSPCSurvivability.TornWALRecoveries == 0 ||
-		report.ENOSPCSurvivability.TornWALBytesTruncated == 0 {
-		t.Fatalf("ENOSPC/torn-WAL survivability counters incomplete: %+v", report.ENOSPCSurvivability)
-	}
-
-	// Shut down cluster and verify goroutines reclaim cleanly back near pre-test baseline.
-	if err := cluster.Close(); err != nil {
-		t.Fatalf("close cluster: %v", err)
-	}
-	closed = true
-	runtime.GC()
-	runtime.Gosched()
-	postCloseGoroutines := runtime.NumGoroutine()
-	if postCloseGoroutines > preTestGoroutines+16 {
-		t.Fatalf("post-close goroutine leak: pre=%d post=%d (delta=%+d)",
-			preTestGoroutines, postCloseGoroutines, postCloseGoroutines-preTestGoroutines)
-	}
+		if !report.DiskSpace.Passed || report.DiskSpace.FinalDiskBytes == 0 ||
+			report.DiskSpace.PeakDiskBytes < report.DiskSpace.FinalDiskBytes ||
+			report.DiskSpace.LogicalDataBytes == 0 || report.DiskSpace.DiskSpaceAmpRatio <= 0 ||
+			report.DiskSpace.WALSegmentCount == 0 {
+			t.Fatalf("disk space watchdog invalid: %+v", report.DiskSpace)
+		}
+		if report.ENOSPCSurvivability.Injections == 0 ||
+			report.ENOSPCSurvivability.SuccessfulRecoveries != report.ENOSPCSurvivability.Injections ||
+			report.ENOSPCSurvivability.CriticalWALChecksPassed == 0 ||
+			report.ENOSPCSurvivability.TornWALRecoveries == 0 ||
+			report.ENOSPCSurvivability.TornWALBytesTruncated == 0 {
+			t.Fatalf("ENOSPC/torn-WAL survivability counters incomplete: %+v", report.ENOSPCSurvivability)
+		}
+	}, nil)
 }
 
 func TestSoakDiskPressureENOSPCAndSpaceWatchdog(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	defer cancel()
-
-	runtime.GC()
-	preTestGoroutines := runtime.NumGoroutine()
-
 	const initialRanges = 4
-	cluster, err := rf3cluster.New(ctx, rf3cluster.Config{
-		InitialRanges: initialRanges,
-		MaxRanges:     initialRanges,
-		LanesPerNode:  2,
-		TickInterval:  15 * time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("start real RF3 cluster: %v", err)
-	}
-	closed := false
-	defer func() {
-		if !closed {
-			if closeErr := cluster.Close(); closeErr != nil {
-				t.Errorf("close cluster: %v", closeErr)
-			}
-		}
-	}()
-
 	cfg := rf3bench.SoakConfig{
 		Duration:             20 * time.Second,
 		Warmup:               150 * time.Millisecond,
@@ -201,66 +200,32 @@ func TestSoakDiskPressureENOSPCAndSpaceWatchdog(t *testing.T) {
 			rf3bench.FaultTornWALCrashRestart,
 		},
 	}
-
-	runner, err := rf3bench.NewSoakRunner(cfg, cluster)
-	if err != nil {
-		t.Fatalf("NewSoakRunner: %v", err)
-	}
-	report, runErr := runner.Run(ctx)
-	if report == nil {
-		t.Fatalf("Run returned nil report, err=%v", runErr)
-	}
-
-	var md bytes.Buffer
-	_ = rf3bench.RenderSoakReportMarkdown(&md, report)
-	t.Logf("\n%s", md.String())
-
-	if runErr != nil || !report.Passed {
-		t.Fatalf("ENOSPC/torn-WAL soak failed: err=%v reasons=%v", runErr, report.FailureReasons)
-	}
-	if report.TotalOps == 0 || report.CommittedTransfers == 0 {
-		t.Fatalf("expected live OLTP commits around ENOSPC cycles: total_ops=%d committed=%d",
-			report.TotalOps, report.CommittedTransfers)
-	}
-	if report.ENOSPCSurvivability.Injections == 0 ||
-		report.ENOSPCSurvivability.SuccessfulRecoveries != report.ENOSPCSurvivability.Injections {
-		t.Fatalf("expected ENOSPC transition recovery: %+v", report.ENOSPCSurvivability)
-	}
-	if report.ENOSPCSurvivability.UserWritesRejected53100 == 0 ||
-		report.ENOSPCSurvivability.BulkWritesRejected53100 == 0 ||
-		report.ENOSPCSurvivability.ReclaimTriggers == 0 ||
-		report.ENOSPCSurvivability.CriticalWALChecksPassed == 0 {
-		t.Fatalf("expected 53100 user/bulk rejections, reclaim hooks, and critical WAL survival: %+v",
-			report.ENOSPCSurvivability)
-	}
-	if report.ENOSPCSurvivability.TornWALRecoveries == 0 ||
-		report.ENOSPCSurvivability.TornWALBytesTruncated == 0 {
-		t.Fatalf("expected torn-WAL crash recovery and tail truncation: %+v", report.ENOSPCSurvivability)
-	}
-	if !report.DiskSpace.Passed ||
-		report.DiskSpace.PeakDiskBytes == 0 ||
-		report.DiskSpace.FinalDiskBytes == 0 ||
-		report.DiskSpace.LogicalDataBytes == 0 ||
-		report.DiskSpace.DiskSpaceAmpRatio <= 0 ||
-		report.DiskSpace.WALSegmentCount < 3 ||
-		report.DiskSpace.FinalRaftWALBytes == 0 {
-		t.Fatalf("disk space watchdog reporting incomplete: %+v", report.DiskSpace)
-	}
-	for i, inv := range report.InvariantChecks {
-		if !inv.Passed {
-			t.Fatalf("invariant check %d (%s) failed: %s", i, inv.Phase, inv.Summary)
+	runSoakScenario(t, "ENOSPC/torn-WAL soak", 45*time.Second, cfg, func(t *testing.T, report *rf3bench.SoakReport) {
+		if report.ENOSPCSurvivability.Injections == 0 ||
+			report.ENOSPCSurvivability.SuccessfulRecoveries != report.ENOSPCSurvivability.Injections {
+			t.Fatalf("expected ENOSPC transition recovery: %+v", report.ENOSPCSurvivability)
 		}
-	}
-
-	if err := cluster.Close(); err != nil {
-		t.Fatalf("close cluster: %v", err)
-	}
-	closed = true
-	runtime.GC()
-	runtime.Gosched()
-	if post := runtime.NumGoroutine(); post > preTestGoroutines+16 {
-		t.Fatalf("post-close goroutine leak: pre=%d post=%d", preTestGoroutines, post)
-	}
+		if report.ENOSPCSurvivability.UserWritesRejected53100 == 0 ||
+			report.ENOSPCSurvivability.BulkWritesRejected53100 == 0 ||
+			report.ENOSPCSurvivability.ReclaimTriggers == 0 ||
+			report.ENOSPCSurvivability.CriticalWALChecksPassed == 0 {
+			t.Fatalf("expected 53100 user/bulk rejections, reclaim hooks, and critical WAL survival: %+v",
+				report.ENOSPCSurvivability)
+		}
+		if report.ENOSPCSurvivability.TornWALRecoveries == 0 ||
+			report.ENOSPCSurvivability.TornWALBytesTruncated == 0 {
+			t.Fatalf("expected torn-WAL crash recovery and tail truncation: %+v", report.ENOSPCSurvivability)
+		}
+		if !report.DiskSpace.Passed ||
+			report.DiskSpace.PeakDiskBytes == 0 ||
+			report.DiskSpace.FinalDiskBytes == 0 ||
+			report.DiskSpace.LogicalDataBytes == 0 ||
+			report.DiskSpace.DiskSpaceAmpRatio <= 0 ||
+			report.DiskSpace.WALSegmentCount < 3 ||
+			report.DiskSpace.FinalRaftWALBytes == 0 {
+			t.Fatalf("disk space watchdog reporting incomplete: %+v", report.DiskSpace)
+		}
+	}, nil)
 }
 
 func TestSoakDiskSpaceWatchdogUnit(t *testing.T) {

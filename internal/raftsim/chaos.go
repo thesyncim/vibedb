@@ -324,22 +324,27 @@ func ExecuteChaosScript(script ChaosScript, check func(*Cluster) error) (*ChaosR
 		rng:     NewRNG(script.Seed ^ 0x517cc1b727220a95),
 	}
 
+	checkAll := func() error {
+		if err := cluster.CheckInvariants(); err != nil {
+			return err
+		}
+		if err := CheckLogMatching(cluster); err != nil {
+			return err
+		}
+		if check != nil {
+			return check(cluster)
+		}
+		return nil
+	}
+
 	executed := 0
 	for _, action := range script.Actions {
 		if err := runner.applyAction(action); err != nil {
 			return nil, err
 		}
 		executed++
-		if err := cluster.CheckInvariants(); err != nil {
+		if err := checkAll(); err != nil {
 			return nil, err
-		}
-		if err := CheckLogMatching(cluster); err != nil {
-			return nil, err
-		}
-		if check != nil {
-			if err := check(cluster); err != nil {
-				return nil, err
-			}
 		}
 	}
 
@@ -347,16 +352,8 @@ func ExecuteChaosScript(script ChaosScript, check func(*Cluster) error) (*ChaosR
 		if err := runner.verifyLiveness(probeRef); err != nil {
 			return nil, err
 		}
-		if err := cluster.CheckInvariants(); err != nil {
+		if err := checkAll(); err != nil {
 			return nil, err
-		}
-		if err := CheckLogMatching(cluster); err != nil {
-			return nil, err
-		}
-		if check != nil {
-			if err := check(cluster); err != nil {
-				return nil, err
-			}
 		}
 	}
 

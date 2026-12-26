@@ -97,33 +97,16 @@ func NewDurableCatalog(options DurableCatalogOptions) (DurableCatalog, error) {
 		replicas := make([]gateway.ReplicatedReplicaDescriptor, 0, gateway.ServingReplicaCount)
 		leaders := make([]distribution.EndpointID, 0, gateway.ServingReplicaCount)
 		for replicaOrdinal := range route.Replicas {
-			replica := route.Replicas[replicaOrdinal]
-			dataAddress := firstAddress(replica.DataAddress, replica.Endpoint, replica.Address)
-			nativeAddress := firstAddress(replica.NativeEndpoint, replica.Address)
-			controlAddress := firstAddress(replica.ControlAddress, replica.ControlEndpoint, replica.Address)
-			if replica.Member == 0 || dataAddress == "" || nativeAddress == "" || controlAddress == "" {
-				return DurableCatalog{}, ErrDurableCatalogFixture
+			replica, err := registerFixtureReplica(
+				endpoints,
+				fmt.Sprintf("fixture-g%d-m%d", ordinal, route.Replicas[replicaOrdinal].Member),
+				route.Replicas[replicaOrdinal],
+			)
+			if err != nil {
+				return DurableCatalog{}, err
 			}
-			// The in-memory RF3 harness exposes only one real native listener.
-			// Catalog identity still requires traffic-class-separated addresses;
-			// retain the dialable native address and mint explicit non-dialed data
-			// and control fixture namespaces when the route aliases them.
-			if dataAddress == nativeAddress || dataAddress == controlAddress {
-				dataAddress = "fixture-data/" + dataAddress
-			}
-			if controlAddress == nativeAddress || controlAddress == dataAddress {
-				controlAddress = "fixture-control/" + controlAddress
-			}
-			dataID := distribution.EndpointID(fmt.Sprintf("fixture-g%d-m%d-data", ordinal, replica.Member))
-			nativeID := distribution.EndpointID(fmt.Sprintf("fixture-g%d-m%d-native", ordinal, replica.Member))
-			controlID := distribution.EndpointID(fmt.Sprintf("fixture-g%d-m%d-control", ordinal, replica.Member))
-			endpoints[dataID], endpoints[nativeID], endpoints[controlID] = dataAddress, nativeAddress, controlAddress
-			leaders = append(leaders, dataID)
-			replicas = append(replicas, gateway.ReplicatedReplicaDescriptor{
-				Member: replica.Member, Node: replica.Node, StoreID: replica.StoreID,
-				NodeIncarnation: replica.NodeIncarnation, Endpoint: dataID,
-				NativeEndpoint: nativeID, ControlEndpoint: controlID,
-			})
+			leaders = append(leaders, replica.Endpoint)
+			replicas = append(replicas, replica)
 		}
 		manifest, err := distribution.NewManifest(route.Distribution,
 			distribution.RoutingVersion(route.Command.RoutingVersion), []distribution.Shard{{
@@ -151,28 +134,15 @@ func NewDurableCatalog(options DurableCatalogOptions) (DurableCatalog, error) {
 			RequestLedgerRanges: group.LedgerRanges, Replicas: replicas,
 		}
 		if group.EnrolledTarget != nil {
-			target := *group.EnrolledTarget
-			dataAddress := firstAddress(target.DataAddress, target.Endpoint, target.Address)
-			nativeAddress := firstAddress(target.NativeEndpoint, target.Address)
-			controlAddress := firstAddress(target.ControlAddress, target.ControlEndpoint, target.Address)
-			if target.Member == 0 || dataAddress == "" || nativeAddress == "" || controlAddress == "" {
-				return DurableCatalog{}, ErrDurableCatalogFixture
+			target, err := registerFixtureReplica(
+				endpoints,
+				fmt.Sprintf("fixture-g%d-target", ordinal),
+				*group.EnrolledTarget,
+			)
+			if err != nil {
+				return DurableCatalog{}, err
 			}
-			if dataAddress == nativeAddress || dataAddress == controlAddress {
-				dataAddress = "fixture-data/" + dataAddress
-			}
-			if controlAddress == nativeAddress || controlAddress == dataAddress {
-				controlAddress = "fixture-control/" + controlAddress
-			}
-			dataID := distribution.EndpointID(fmt.Sprintf("fixture-g%d-target-data", ordinal))
-			nativeID := distribution.EndpointID(fmt.Sprintf("fixture-g%d-target-native", ordinal))
-			controlID := distribution.EndpointID(fmt.Sprintf("fixture-g%d-target-control", ordinal))
-			endpoints[dataID], endpoints[nativeID], endpoints[controlID] = dataAddress, nativeAddress, controlAddress
-			descriptor.EnrolledTarget = &gateway.ReplicatedReplicaDescriptor{
-				Member: target.Member, Node: target.Node, StoreID: target.StoreID,
-				NodeIncarnation: target.NodeIncarnation, Endpoint: dataID,
-				NativeEndpoint: nativeID, ControlEndpoint: controlID,
-			}
+			descriptor.EnrolledTarget = &target
 		}
 		descriptors = append(descriptors, descriptor)
 		if len(group.LedgerRanges) != 0 {
@@ -223,6 +193,38 @@ func NewDurableCatalog(options DurableCatalogOptions) (DurableCatalog, error) {
 		return DurableCatalog{}, errors.Join(ErrDurableCatalogFixture, err)
 	}
 	return DurableCatalog{Snapshot: snapshot, AckKey: options.AckKey}, nil
+}
+
+func registerFixtureReplica(
+	endpoints map[distribution.EndpointID]string,
+	prefix string,
+	ep gateway.ReplicatedEndpoint,
+) (gateway.ReplicatedReplicaDescriptor, error) {
+	dataAddress := firstAddress(ep.DataAddress, ep.Endpoint, ep.Address)
+	nativeAddress := firstAddress(ep.NativeEndpoint, ep.Address)
+	controlAddress := firstAddress(ep.ControlAddress, ep.ControlEndpoint, ep.Address)
+	if ep.Member == 0 || dataAddress == "" || nativeAddress == "" || controlAddress == "" {
+		return gateway.ReplicatedReplicaDescriptor{}, ErrDurableCatalogFixture
+	}
+	// The in-memory RF3 harness exposes only one real native listener.
+	// Catalog identity still requires traffic-class-separated addresses;
+	// retain the dialable native address and mint explicit non-dialed data
+	// and control fixture namespaces when the route aliases them.
+	if dataAddress == nativeAddress || dataAddress == controlAddress {
+		dataAddress = "fixture-data/" + dataAddress
+	}
+	if controlAddress == nativeAddress || controlAddress == dataAddress {
+		controlAddress = "fixture-control/" + controlAddress
+	}
+	dataID := distribution.EndpointID(prefix + "-data")
+	nativeID := distribution.EndpointID(prefix + "-native")
+	controlID := distribution.EndpointID(prefix + "-control")
+	endpoints[dataID], endpoints[nativeID], endpoints[controlID] = dataAddress, nativeAddress, controlAddress
+	return gateway.ReplicatedReplicaDescriptor{
+		Member: ep.Member, Node: ep.Node, StoreID: ep.StoreID,
+		NodeIncarnation: ep.NodeIncarnation, Endpoint: dataID,
+		NativeEndpoint: nativeID, ControlEndpoint: controlID,
+	}, nil
 }
 
 func firstAddress(values ...string) string {

@@ -138,105 +138,55 @@ func TestCurrentProfileDerivesFromManifestAndLedgerSemantics(t *testing.T) {
 	}
 }
 
-func TestPortableSidecarsRejectPreviousDiskGrammar(t *testing.T) {
+func assertLegacyRejected(t *testing.T, legacy Profile, wantPeerErr error, checkDisk bool) {
+	t.Helper()
 	current := CurrentProfile()
-	previous := current
-	previous.DiskGrammar = GrammarID{0xa7, 0xa8, 0x38, 0x0d, 0x94, 0x18, 0xd4, 0xcc, 0x0b, 0xf4, 0x39, 0x95, 0x9e, 0x54, 0xb4, 0xc4}
-	if _, err := CheckCompatibility(current, previous); !errors.Is(err, ErrDiskGrammar) {
-		t.Fatalf("pre-portable peer admission = %v, want disk grammar mismatch", err)
+	if errors.Is(wantPeerErr, ErrWireGrammar) && current.WireGrammar == legacy.WireGrammar {
+		t.Fatal("current manifest retained legacy wire grammar")
 	}
-	gate, err := NewCurrentDiskGate(current)
-	if err != nil {
-		t.Fatal(err)
+	if current.DiskGrammar == legacy.DiskGrammar && (checkDisk || errors.Is(wantPeerErr, ErrDiskGrammar)) {
+		t.Fatal("current manifest retained legacy disk grammar")
 	}
-	if _, err := gate.AuthorizeDiskAdoption(DiskIdentity{Grammar: previous.DiskGrammar, Required: previous.Required}); !errors.Is(err, ErrDiskGrammar) {
-		t.Fatalf("pre-portable disk adoption = %v, want disk grammar mismatch", err)
+	if _, err := CheckCompatibility(current, legacy); !errors.Is(err, wantPeerErr) {
+		t.Fatalf("legacy/current peer compatibility = %v, want %v", err, wantPeerErr)
 	}
-}
-
-func TestPreRankAffineDiskGrammarIsRejected(t *testing.T) {
-	current := CurrentProfile()
-
-	if current.DiskGrammar == buildgateBeforePrimaryRankAffineDisk {
-		t.Fatal("current manifest retained the pre-rank-affine disk grammar")
-	}
-	legacy := current
-	legacy.DiskGrammar = buildgateBeforePrimaryRankAffineDisk
-	if _, err := CheckCompatibility(current, legacy); !errors.Is(err, ErrDiskGrammar) {
-		t.Fatalf("pre-rank-affine/current peer compatibility = %v, want ErrDiskGrammar", err)
+	if !checkDisk {
+		return
 	}
 	gate, err := NewCurrentDiskGate(current)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := gate.AuthorizeDiskAdoption(DiskIdentity{
-		Grammar:  buildgateBeforePrimaryRankAffineDisk,
-		Required: current.Required,
+		Grammar:  legacy.DiskGrammar,
+		Required: legacy.Required,
 	}); !errors.Is(err, ErrDiskGrammar) {
-		t.Fatalf("pre-rank-affine disk adoption = %v, want ErrDiskGrammar", err)
+		t.Fatalf("legacy disk adoption = %v, want ErrDiskGrammar", err)
 	}
+}
+
+func TestPortableSidecarsRejectPreviousDiskGrammar(t *testing.T) {
+	legacy := CurrentProfile()
+	legacy.DiskGrammar = GrammarID{0xa7, 0xa8, 0x38, 0x0d, 0x94, 0x18, 0xd4, 0xcc, 0x0b, 0xf4, 0x39, 0x95, 0x9e, 0x54, 0xb4, 0xc4}
+	assertLegacyRejected(t, legacy, ErrDiskGrammar, true)
+}
+
+func TestPreRankAffineDiskGrammarIsRejected(t *testing.T) {
+	legacy := CurrentProfile()
+	legacy.DiskGrammar = buildgateBeforePrimaryRankAffineDisk
+	assertLegacyRejected(t, legacy, ErrDiskGrammar, true)
 }
 
 func TestBuildAt1AEB86AIsIncompatibleWithCurrentBeforeWireOrDiskAdmission(t *testing.T) {
-	current := CurrentProfile()
-	if current.WireGrammar == buildgateAt1AEB86A.WireGrammar ||
-		current.DiskGrammar == buildgateAt1AEB86A.DiskGrammar {
-		t.Fatal("current manifest retained a pre-request-ledger grammar identity")
-	}
-	if _, err := CheckCompatibility(current, buildgateAt1AEB86A); !errors.Is(err, ErrWireGrammar) {
-		t.Fatalf("old/current peer compatibility = %v, want ErrWireGrammar", err)
-	}
-	gate, err := NewCurrentDiskGate(current)
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacyDisk := DiskIdentity{
-		Grammar: buildgateAt1AEB86A.DiskGrammar, Required: buildgateAt1AEB86A.Required,
-	}
-	if _, err := gate.AuthorizeDiskAdoption(legacyDisk); !errors.Is(err, ErrDiskGrammar) {
-		t.Fatalf("old/current disk compatibility = %v, want ErrDiskGrammar", err)
-	}
+	assertLegacyRejected(t, buildgateAt1AEB86A, ErrWireGrammar, true)
 }
 
 func TestBuildBeforeSQLParameterTypesIsIncompatibleBeforeWireOrDiskAdmission(t *testing.T) {
-	current := CurrentProfile()
-	if current.WireGrammar == buildgateBeforeSQLParameterTypes.WireGrammar ||
-		current.DiskGrammar == buildgateBeforeSQLParameterTypes.DiskGrammar {
-		t.Fatal("current manifest retained the pre-parameter-metadata grammar identity")
-	}
-	if _, err := CheckCompatibility(current, buildgateBeforeSQLParameterTypes); !errors.Is(err, ErrWireGrammar) {
-		t.Fatalf("pre-parameter-metadata/current peer compatibility = %v, want ErrWireGrammar", err)
-	}
-	gate, err := NewCurrentDiskGate(current)
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacyDisk := DiskIdentity{
-		Grammar:  buildgateBeforeSQLParameterTypes.DiskGrammar,
-		Required: buildgateBeforeSQLParameterTypes.Required,
-	}
-	if _, err := gate.AuthorizeDiskAdoption(legacyDisk); !errors.Is(err, ErrDiskGrammar) {
-		t.Fatalf("pre-parameter-metadata/current disk compatibility = %v, want ErrDiskGrammar", err)
-	}
+	assertLegacyRejected(t, buildgateBeforeSQLParameterTypes, ErrWireGrammar, true)
 }
 
 func TestBuildBeforeMutationImagesAndPostimagesIsIncompatibleBeforeAdmission(t *testing.T) {
-	current := CurrentProfile()
-	legacy := buildgateBeforeMutationImagesAndPostimages
-	if current.WireGrammar == legacy.WireGrammar || current.DiskGrammar == legacy.DiskGrammar {
-		t.Fatal("current manifest retained the pre-mutation-image/postimage grammar identity")
-	}
-	if _, err := CheckCompatibility(current, legacy); !errors.Is(err, ErrWireGrammar) {
-		t.Fatalf("legacy/current peer compatibility = %v, want ErrWireGrammar", err)
-	}
-	gate, err := NewCurrentDiskGate(current)
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacyDisk := DiskIdentity{Grammar: legacy.DiskGrammar, Required: legacy.Required}
-	if _, err := gate.AuthorizeDiskAdoption(legacyDisk); !errors.Is(err, ErrDiskGrammar) {
-		t.Fatalf("legacy/current disk compatibility = %v, want ErrDiskGrammar", err)
-	}
+	assertLegacyRejected(t, buildgateBeforeMutationImagesAndPostimages, ErrWireGrammar, true)
 }
 
 func FuzzCanonicalManifestDerivation(f *testing.F) {
@@ -256,42 +206,16 @@ func FuzzCanonicalManifestDerivation(f *testing.F) {
 }
 
 func TestBeforeAtomicTerminalReleaseGrammarIsRejected(t *testing.T) {
-	current := CurrentProfile()
-	previous := current
-	previous.WireGrammar = GrammarID{0x4c, 0x17, 0xf8, 0x6e, 0x78, 0x19, 0x93, 0x02, 0x41, 0x95, 0x88, 0x90, 0xe6, 0x68, 0xbc, 0x2d}
-	previous.DiskGrammar = GrammarID{0x6e, 0x23, 0xb5, 0xc9, 0x2d, 0xf5, 0x70, 0x81, 0x55, 0x4f, 0x7d, 0x03, 0x01, 0xb3, 0x7a, 0x7b}
-	if _, err := CheckCompatibility(current, previous); !errors.Is(err, ErrWireGrammar) {
-		t.Fatalf("old release protocol accepted: %v", err)
-	}
-	gate, err := NewCurrentDiskGate(current)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := gate.AuthorizeDiskAdoption(DiskIdentity{Grammar: previous.DiskGrammar, Required: previous.Required}); !errors.Is(err, ErrDiskGrammar) {
-		t.Fatalf("old release state accepted: %v", err)
-	}
+	legacy := CurrentProfile()
+	legacy.WireGrammar = GrammarID{0x4c, 0x17, 0xf8, 0x6e, 0x78, 0x19, 0x93, 0x02, 0x41, 0x95, 0x88, 0x90, 0xe6, 0x68, 0xbc, 0x2d}
+	legacy.DiskGrammar = GrammarID{0x6e, 0x23, 0xb5, 0xc9, 0x2d, 0xf5, 0x70, 0x81, 0x55, 0x4f, 0x7d, 0x03, 0x01, 0xb3, 0x7a, 0x7b}
+	assertLegacyRejected(t, legacy, ErrWireGrammar, true)
 }
 
 func TestPreOverflowLZ4AndAdaptiveJournalDiskGrammarIsRejected(t *testing.T) {
-	current := CurrentProfile()
-	if current.DiskGrammar == buildgateBeforeOverflowLZ4AndAdaptiveJournalDisk {
-		t.Fatal("current manifest retained the pre-overflow-LZ4/adaptive-journal disk grammar")
-	}
-	legacy := current
+	legacy := CurrentProfile()
 	legacy.DiskGrammar = buildgateBeforeOverflowLZ4AndAdaptiveJournalDisk
-	if _, err := CheckCompatibility(current, legacy); !errors.Is(err, ErrDiskGrammar) {
-		t.Fatalf("pre-overflow-LZ4/current peer compatibility = %v, want ErrDiskGrammar", err)
-	}
-	gate, err := NewCurrentDiskGate(current)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := gate.AuthorizeDiskAdoption(DiskIdentity{
-		Grammar:  buildgateBeforeOverflowLZ4AndAdaptiveJournalDisk,
-		Required: current.Required,
-	}); !errors.Is(err, ErrDiskGrammar) {
-		t.Fatalf("pre-overflow-LZ4 disk adoption = %v, want ErrDiskGrammar", err)
-	}
+	assertLegacyRejected(t, legacy, ErrDiskGrammar, true)
 }
 
 // buildgateBeforeCompositePKAndColumnar freezes the wire and disk identities
@@ -315,27 +239,8 @@ var buildgateBeforeCompositePKAndColumnar = Profile{
 }
 
 func TestPreCompositePKAndColumnarGrammarIsRejected(t *testing.T) {
-	current := CurrentProfile()
-	legacy := buildgateBeforeCompositePKAndColumnar
-	if current.WireGrammar == legacy.WireGrammar || current.DiskGrammar == legacy.DiskGrammar {
-		t.Fatal("current manifest retained the pre-composite-pk/columnar grammar identity")
-	}
-	if _, err := CheckCompatibility(current, legacy); !errors.Is(err, ErrWireGrammar) {
-		t.Fatalf("pre-composite-pk/current peer compatibility = %v, want ErrWireGrammar", err)
-	}
-	diskOnlyLegacy := current
-	diskOnlyLegacy.DiskGrammar = legacy.DiskGrammar
-	if _, err := CheckCompatibility(current, diskOnlyLegacy); !errors.Is(err, ErrDiskGrammar) {
-		t.Fatalf("pre-composite-pk disk-only compatibility = %v, want ErrDiskGrammar", err)
-	}
-	gate, err := NewCurrentDiskGate(current)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := gate.AuthorizeDiskAdoption(DiskIdentity{
-		Grammar:  legacy.DiskGrammar,
-		Required: legacy.Required,
-	}); !errors.Is(err, ErrDiskGrammar) {
-		t.Fatalf("pre-composite-pk disk adoption = %v, want ErrDiskGrammar", err)
-	}
+	assertLegacyRejected(t, buildgateBeforeCompositePKAndColumnar, ErrWireGrammar, true)
+	diskOnlyLegacy := CurrentProfile()
+	diskOnlyLegacy.DiskGrammar = buildgateBeforeCompositePKAndColumnar.DiskGrammar
+	assertLegacyRejected(t, diskOnlyLegacy, ErrDiskGrammar, false)
 }

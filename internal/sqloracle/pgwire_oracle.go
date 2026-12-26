@@ -794,52 +794,35 @@ func RunPGWireDifferentialSeed(sqlDB *stdsql.DB, pgDB *sqldriver.Database, seed 
 			pgCols, pgRows, errPG = pg.QueryExtended(query, true)
 		}
 
-		if (errDriver == nil) != (errPG == nil) {
+		mismatch := func(detail string) *Discrepancy {
 			return &Discrepancy{
 				Oracle:  "PGWire-Diff(" + protoMode + ")",
 				Seed:    seed,
 				DDL:     schema.DDL,
 				Inserts: schema.Inserts,
 				Queries: []string{query},
-				Detail:  fmt.Sprintf("error parity mismatch: sql/driver=%v pgwire=%v", errDriver, errPG),
+				Detail:  detail,
 			}
+		}
+
+		if (errDriver == nil) != (errPG == nil) {
+			return mismatch(fmt.Sprintf("error parity mismatch: sql/driver=%v pgwire=%v", errDriver, errPG))
 		}
 		if errDriver != nil {
 			continue
 		}
 
 		if len(pgCols) != len(colTypes) {
-			return &Discrepancy{
-				Oracle:  "PGWire-Diff(" + protoMode + ")",
-				Seed:    seed,
-				DDL:     schema.DDL,
-				Inserts: schema.Inserts,
-				Queries: []string{query},
-				Detail:  fmt.Sprintf("column count mismatch: expected=%d pgwire=%d", len(colTypes), len(pgCols)),
-			}
+			return mismatch(fmt.Sprintf("column count mismatch: expected=%d pgwire=%d", len(colTypes), len(pgCols)))
 		}
 
 		driverCanon, err := encodeDriverRowsForDiff(rawDriver, colTypes)
 		if err != nil {
-			return &Discrepancy{
-				Oracle:  "PGWire-Diff(" + protoMode + ")",
-				Seed:    seed,
-				DDL:     schema.DDL,
-				Inserts: schema.Inserts,
-				Queries: []string{query},
-				Detail:  fmt.Sprintf("sql/driver canonicalize error: %v", err),
-			}
+			return mismatch(fmt.Sprintf("sql/driver canonicalize error: %v", err))
 		}
 		pgCanon, err := encodePGWireRows(pgCols, pgRows)
 		if err != nil {
-			return &Discrepancy{
-				Oracle:  "PGWire-Diff(" + protoMode + ")",
-				Seed:    seed,
-				DDL:     schema.DDL,
-				Inserts: schema.Inserts,
-				Queries: []string{query},
-				Detail:  fmt.Sprintf("pgwire canonicalize error: %v", err),
-			}
+			return mismatch(fmt.Sprintf("pgwire canonicalize error: %v", err))
 		}
 
 		var ok bool
@@ -850,14 +833,7 @@ func RunPGWireDifferentialSeed(sqlDB *stdsql.DB, pgDB *sqldriver.Database, seed 
 			ok, detail = multisetEqual(driverCanon, pgCanon)
 		}
 		if !ok {
-			return &Discrepancy{
-				Oracle:  "PGWire-Diff(" + protoMode + ")",
-				Seed:    seed,
-				DDL:     schema.DDL,
-				Inserts: schema.Inserts,
-				Queries: []string{query},
-				Detail:  detail,
-			}
+			return mismatch(detail)
 		}
 	}
 

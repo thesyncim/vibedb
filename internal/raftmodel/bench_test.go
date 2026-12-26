@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"go.etcd.io/raft/v3"
-	pb "go.etcd.io/raft/v3/raftpb"
 )
 
 func driveAllReadyTB(tb testing.TB, node *Node) {
@@ -21,24 +20,7 @@ func driveAllReadyTB(tb testing.TB, node *Node) {
 		if err != nil || !captured {
 			tb.Fatalf("CaptureReady() = %v, %v", captured, err)
 		}
-		if err := node.PersistReady(); err != nil {
-			tb.Fatalf("PersistReady() error = %v", err)
-		}
-		if err := node.DrainMessages(func(*pb.Message) error { return nil }); err != nil {
-			tb.Fatalf("DrainMessages() error = %v", err)
-		}
-		if err := node.InstallSnapshot(); err != nil {
-			tb.Fatalf("InstallSnapshot() error = %v", err)
-		}
-		if err := applyCommittedForTest(node); err != nil {
-			tb.Fatalf("applyCommittedForTest() error = %v", err)
-		}
-		if _, err := node.RecordReadStates(); err != nil {
-			tb.Fatalf("RecordReadStates() error = %v", err)
-		}
-		if err := node.AdvanceReady(); err != nil {
-			tb.Fatalf("AdvanceReady() error = %v", err)
-		}
+		driveCapturedReady(tb, node, nil)
 	}
 	tb.Fatal("Ready processing did not quiesce")
 }

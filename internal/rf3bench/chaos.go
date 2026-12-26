@@ -134,60 +134,30 @@ func WriteChaosTSV(destination io.Writer, report ChaosReport) error {
 	if err := report.Validate(); err != nil {
 		return err
 	}
-	buffer := make([]byte, 0, 512)
-	write := func(fields ...[]byte) error {
-		buffer = buffer[:0]
-		for index, field := range fields {
-			if index != 0 {
-				buffer = append(buffer, '\t')
-			}
-			buffer = append(buffer, field...)
-		}
-		buffer = append(buffer, '\n')
-		for len(buffer) != 0 {
-			written, err := destination.Write(buffer)
-			if written > 0 {
-				buffer = buffer[written:]
-			}
-			if err != nil {
-				return err
-			}
-			if written == 0 {
-				return io.ErrShortWrite
-			}
-		}
-		return nil
-	}
-	u64 := func(value uint64) []byte { return strconv.AppendUint(nil, value, 10) }
-	i64 := func(value int64) []byte { return strconv.AppendInt(nil, value, 10) }
-	boolean := func(value bool) []byte { return strconv.AppendBool(nil, value) }
-	if err := write([]byte("schema"), []byte("vibedb.rf3.chaos-evidence"),
-		u64(uint64(ChaosSchemaVersion))); err != nil {
+	w := newTSVWriter(destination, 512)
+	if err := w.write([]byte("schema"), []byte("vibedb.rf3.chaos-evidence"),
+		tsvU64(uint64(ChaosSchemaVersion))); err != nil {
 		return err
 	}
-	for _, entry := range []Metadata{
+	if err := w.writeMeta([]Metadata{
 		{Key: []byte("durability"), Value: []byte("power-safe")},
 		{Key: []byte("fault_harness"), Value: []byte("external-process")},
 		{Key: []byte("format"), Value: []byte("canonical-tsv")},
 		{Key: []byte("replicas"), Value: []byte("3")},
 		{Key: []byte("topology"), Value: []byte("rf3")},
-	} {
-		if err := write([]byte("meta"), entry.Key, entry.Value); err != nil {
-			return err
-		}
-	}
-	for _, entry := range report.Metadata {
-		if err := write([]byte("meta"), entry.Key, entry.Value); err != nil {
-			return err
-		}
-	}
-	if err := write([]byte("config"), []byte("runs"), u64(uint64(len(report.Runs)))); err != nil {
+	}); err != nil {
 		return err
 	}
-	if err := write([]byte("config"), []byte("timeout_ns"), u64(report.TimeoutNS)); err != nil {
+	if err := w.writeMeta(report.Metadata); err != nil {
 		return err
 	}
-	if err := write([]byte("raw_header"), []byte("ordinal"), []byte("elapsed_ns"),
+	if err := w.write([]byte("config"), []byte("runs"), tsvU64(uint64(len(report.Runs)))); err != nil {
+		return err
+	}
+	if err := w.write([]byte("config"), []byte("timeout_ns"), tsvU64(report.TimeoutNS)); err != nil {
+		return err
+	}
+	if err := w.write([]byte("raw_header"), []byte("ordinal"), []byte("elapsed_ns"),
 		[]byte("exit_code"), []byte("timed_out"), []byte("exact_run"),
 		[]byte("qualification_exact"), []byte("passed"), []byte("output_bytes"), []byte("output_sha256"),
 		[]byte("kill_before_request_cuts"), []byte("kill_admission_response_cuts"), []byte("kill_after_apply_response_cuts"),
@@ -206,20 +176,20 @@ func WriteChaosTSV(destination io.Writer, report ChaosReport) error {
 		digest := make([]byte, hex.EncodedLen(len(run.OutputSHA256)))
 		hex.Encode(digest, run.OutputSHA256[:])
 		q := run.Qualification
-		if err := write([]byte("raw"), u64(uint64(run.Ordinal)), u64(run.ElapsedNS),
-			i64(int64(run.ExitCode)), boolean(run.TimedOut), boolean(run.ExactRun),
-			boolean(run.QualificationExact), boolean(run.Passed), u64(run.OutputBytes), digest,
-			u64(uint64(q.KillBeforeRequestCuts)), u64(uint64(q.KillAdmissionResponseCuts)), u64(uint64(q.KillAfterApplyResponseCuts)),
-			u64(uint64(q.AsymmetricPartitionLoops)), u64(q.AsymmetricRejectedConnections),
-			u64(uint64(q.WaiterWaves)), u64(uint64(q.WaiterCalls)), u64(uint64(q.WaiterCompletions)), u64(uint64(q.WaiterRefusals)), u64(uint64(q.WaiterReuseCompletions)),
-			u64(q.WALBaselineBytes), u64(q.WALFinalBytes), u64(q.WALGrowthBytes), u64(q.WALGrowthBoundBytes),
-			u64(q.WaiterRSSBaselineBytes), u64(q.WaiterRSSPeakBytes), u64(q.WaiterRSSGrowthBytes), u64(q.WaiterRSSGrowthBoundBytes),
-			u64(q.LostResponseApplied), u64(q.AckOutcome)); err != nil {
+		if err := w.write([]byte("raw"), tsvU64(uint64(run.Ordinal)), tsvU64(run.ElapsedNS),
+			tsvI64(int64(run.ExitCode)), tsvBool(run.TimedOut), tsvBool(run.ExactRun),
+			tsvBool(run.QualificationExact), tsvBool(run.Passed), tsvU64(run.OutputBytes), digest,
+			tsvU64(uint64(q.KillBeforeRequestCuts)), tsvU64(uint64(q.KillAdmissionResponseCuts)), tsvU64(uint64(q.KillAfterApplyResponseCuts)),
+			tsvU64(uint64(q.AsymmetricPartitionLoops)), tsvU64(q.AsymmetricRejectedConnections),
+			tsvU64(uint64(q.WaiterWaves)), tsvU64(uint64(q.WaiterCalls)), tsvU64(uint64(q.WaiterCompletions)), tsvU64(uint64(q.WaiterRefusals)), tsvU64(uint64(q.WaiterReuseCompletions)),
+			tsvU64(q.WALBaselineBytes), tsvU64(q.WALFinalBytes), tsvU64(q.WALGrowthBytes), tsvU64(q.WALGrowthBoundBytes),
+			tsvU64(q.WaiterRSSBaselineBytes), tsvU64(q.WaiterRSSPeakBytes), tsvU64(q.WaiterRSSGrowthBytes), tsvU64(q.WaiterRSSGrowthBoundBytes),
+			tsvU64(q.LostResponseApplied), tsvU64(q.AckOutcome)); err != nil {
 			return err
 		}
 	}
-	return write([]byte("summary"), []byte("passed"), u64(passed),
-		[]byte("failed"), u64(uint64(len(report.Runs))-passed))
+	return w.write([]byte("summary"), []byte("passed"), tsvU64(passed),
+		[]byte("failed"), tsvU64(uint64(len(report.Runs))-passed))
 }
 
 var qualificationNames = []string{

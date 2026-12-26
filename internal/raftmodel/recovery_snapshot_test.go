@@ -424,7 +424,7 @@ func clusterProgress(
 
 func TestSyncNodeConvertsBaseMsgSnapToProbeAndReportsFailure(t *testing.T) {
 	node, _, _ := newTestNode(t, 1, []uint64{1, 2})
-	drain := func(send func(*pb.Message) error) []*pb.Message {
+	drain := func() []*pb.Message {
 		t.Helper()
 		var sent []*pb.Message
 		for {
@@ -435,47 +435,17 @@ func TestSyncNodeConvertsBaseMsgSnapToProbeAndReportsFailure(t *testing.T) {
 			if !captured {
 				return sent
 			}
-			if err := node.PersistReady(); err != nil {
-				t.Fatalf("PersistReady: %v", err)
-			}
-			if err := node.DrainMessages(func(msg *pb.Message) error {
-				if send != nil {
-					if err := send(msg); err != nil {
-						return err
-					}
-				}
+			driveCapturedReady(t, node, func(msg *pb.Message) error {
 				sent = append(sent, proto.Clone(msg).(*pb.Message))
 				return nil
-			}); err != nil {
-				t.Fatalf("DrainMessages: %v", err)
-			}
-			if err := node.InstallSnapshot(); err != nil {
-				t.Fatalf("InstallSnapshot: %v", err)
-			}
-			for node.Phase() == PhaseSnapshotInstalled {
-				res, err := node.ApplyNextBatch(nil)
-				if err != nil {
-					t.Fatalf("ApplyNextBatch: %v", err)
-				}
-				if res.Normal.Len() != 0 {
-					if err := node.SettleAppliedNormalBatch(res.Normal); err != nil {
-						t.Fatalf("SettleAppliedNormalBatch: %v", err)
-					}
-				}
-			}
-			if _, err := node.RecordReadStates(); err != nil {
-				t.Fatalf("RecordReadStates: %v", err)
-			}
-			if err := node.AdvanceReady(); err != nil {
-				t.Fatalf("AdvanceReady: %v", err)
-			}
+			})
 		}
 	}
 
 	if err := node.Campaign(); err != nil {
 		t.Fatalf("Campaign: %v", err)
 	}
-	msgs := drain(nil)
+	msgs := drain()
 	for _, pair := range [][2]pb.MessageType{
 		{pb.MsgPreVote, pb.MsgPreVoteResp},
 		{pb.MsgVote, pb.MsgVoteResp},
@@ -493,7 +463,7 @@ func TestSyncNodeConvertsBaseMsgSnapToProbeAndReportsFailure(t *testing.T) {
 		if err := node.Step(&pb.Message{Type: pair[1].Enum(), From: &from, To: &to, Term: &term}); err != nil {
 			t.Fatalf("Step(%s): %v", pair[1], err)
 		}
-		msgs = drain(nil)
+		msgs = drain()
 	}
 	if status := node.Status(); status.RaftState != raft.StateLeader {
 		t.Fatalf("leader status = %+v, want StateLeader", status)
@@ -552,16 +522,8 @@ func TestSyncNodeConvertsBaseMsgSnapToProbeAndReportsFailure(t *testing.T) {
 	if err := node.InstallSnapshot(); err != nil {
 		t.Fatalf("InstallSnapshot: %v", err)
 	}
-	for node.Phase() == PhaseSnapshotInstalled {
-		res, err := node.ApplyNextBatch(nil)
-		if err != nil {
-			t.Fatalf("ApplyNextBatch: %v", err)
-		}
-		if res.Normal.Len() != 0 {
-			if err := node.SettleAppliedNormalBatch(res.Normal); err != nil {
-				t.Fatalf("SettleAppliedNormalBatch: %v", err)
-			}
-		}
+	if err := applyCommittedForTest(node); err != nil {
+		t.Fatalf("ApplyCommitted: %v", err)
 	}
 	if _, err := node.RecordReadStates(); err != nil {
 		t.Fatalf("RecordReadStates: %v", err)
@@ -580,7 +542,7 @@ func TestSyncNodeConvertsBaseMsgSnapToProbeAndReportsFailure(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Step(base ack): %v", err)
 	}
-	drain(nil)
+	drain()
 	progress, ok = node.Progress(2)
 	if !ok || progress.Match != 1 || progress.PendingSnapshot != 0 || progress.State != tracker.StateReplicate.String() {
 		t.Fatalf("progress after base ack = %+v (ok=%v), want Match=1 PendingSnapshot=0 StateReplicate", progress, ok)
