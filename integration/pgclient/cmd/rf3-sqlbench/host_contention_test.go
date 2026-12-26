@@ -8,11 +8,18 @@ import (
 
 func writeCgroupFiles(t *testing.T, dir, cpuStat, cpuPressure, ioPressure string) {
 	t.Helper()
-	for name, content := range map[string]string{"cpu.stat": cpuStat, "cpu.pressure": cpuPressure, "io.pressure": ioPressure} {
-		if content == "" {
+	for _, f := range []struct {
+		name    string
+		content string
+	}{
+		{"cpu.stat", cpuStat},
+		{"cpu.pressure", cpuPressure},
+		{"io.pressure", ioPressure},
+	} {
+		if f.content == "" {
 			continue
 		}
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, f.name), []byte(f.content), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

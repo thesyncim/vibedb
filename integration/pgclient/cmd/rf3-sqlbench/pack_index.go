@@ -113,47 +113,37 @@ func payloadFor(c config, row int) string {
 }
 
 func insertColumns(c config) string {
+	cols := "id,bucket,score,payload"
 	if multiDeltaEnabled(c) {
-		if packIndexesEnabled(c) {
-			return "(id,bucket,score,payload,counter,shared,a,b)"
-		}
-		return "(id,bucket,score,payload,counter)"
+		cols += ",counter"
 	}
 	if packIndexesEnabled(c) {
-		return "(id,bucket,score,payload,shared,a,b)"
+		cols += ",shared,a,b"
 	}
-	return "(id,bucket,score,payload)"
+	return "(" + cols + ")"
 }
 
 func appendInsertRow(sql *strings.Builder, c config, row int) {
+	fmt.Fprintf(sql, "('%s',%d,%d,'%s'", key(row), row%16, row%100, payloadFor(c, row))
 	if multiDeltaEnabled(c) {
-		if packIndexesEnabled(c) {
-			fmt.Fprintf(sql, "('%s',%d,%d,'%s',%d,'%s','%s','%s')",
-				key(row), row%16, row%100, payloadFor(c, row), row%100, packSharedValue(c, row), packA(row), packB(row))
-			return
-		}
-		fmt.Fprintf(sql, "('%s',%d,%d,'%s',%d)", key(row), row%16, row%100, payloadFor(c, row), row%100)
-		return
+		fmt.Fprintf(sql, ",%d", row%100)
 	}
 	if packIndexesEnabled(c) {
-		fmt.Fprintf(sql, "('%s',%d,%d,'%s','%s','%s','%s')",
-			key(row), row%16, row%100, payloadFor(c, row), packSharedValue(c, row), packA(row), packB(row))
-		return
+		fmt.Fprintf(sql, ",'%s','%s','%s'", packSharedValue(c, row), packA(row), packB(row))
 	}
-	fmt.Fprintf(sql, "('%s',%d,%d,'%s')", key(row), row%16, row%100, payloadFor(c, row))
+	sql.WriteByte(')')
 }
 
 func verifySelectSQL(c config, table string) string {
+	cols := "id,bucket,score"
 	if multiDeltaEnabled(c) {
-		if packIndexesEnabled(c) {
-			return "SELECT id,bucket,score,counter,payload,shared,a,b FROM " + table + " WHERE id >= $1 ORDER BY id LIMIT 512"
-		}
-		return "SELECT id,bucket,score,counter,payload FROM " + table + " WHERE id >= $1 ORDER BY id LIMIT 512"
+		cols += ",counter"
 	}
+	cols += ",payload"
 	if packIndexesEnabled(c) {
-		return "SELECT id,bucket,score,payload,shared,a,b FROM " + table + " WHERE id >= $1 ORDER BY id LIMIT 512"
+		cols += ",shared,a,b"
 	}
-	return "SELECT id,bucket,score,payload FROM " + table + " WHERE id >= $1 ORDER BY id LIMIT 512"
+	return "SELECT " + cols + " FROM " + table + " WHERE id >= $1 ORDER BY id LIMIT 512"
 }
 
 func verifyColumnCount(c config) int {

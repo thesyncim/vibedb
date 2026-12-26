@@ -119,19 +119,20 @@ func runSQLAlchemyQualification(t *testing.T, ep *ormEndpoint) {
 		}
 		seenTbl := map[string]bool{}
 		var leakedShadow []string
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var name string
-			if err := rows.Scan(&name); err != nil {
-				rows.Close()
-				t.Fatalf("scan relname: %v", err)
+			if err := r.Scan(&name); err != nil {
+				return err
 			}
 			clean := unquoteWireText(name)
 			seenTbl[clean] = true
 			if strings.Contains(clean, "__uq_") {
 				leakedShadow = append(leakedShadow, clean)
 			}
+			return nil
+		}); err != nil {
+			t.Fatalf("pg_class: %v", err)
 		}
-		rows.Close()
 		if !seenTbl["sa_departments"] || !seenTbl["sa_employees"] {
 			t.Fatalf("pg_class missing sa tables: %v", seenTbl)
 		}
@@ -164,16 +165,17 @@ func runSQLAlchemyQualification(t *testing.T, ep *ormEndpoint) {
 			t.Fatalf("pg_attribute inspector: %v", err)
 		}
 		cols := map[string]string{}
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var name, typ, def string
 			var nn bool
-			if err := rows.Scan(&name, &typ, &nn, &def); err != nil {
-				rows.Close()
-				t.Fatalf("scan attr: %v", err)
+			if err := r.Scan(&name, &typ, &nn, &def); err != nil {
+				return err
 			}
 			cols[unquoteWireText(name)] = unquoteWireText(typ)
+			return nil
+		}); err != nil {
+			t.Fatalf("pg_attribute inspector: %v", err)
 		}
-		rows.Close()
 		if cols["id"] != "int8" || cols["name"] != "text" || cols["salary"] != "float8" {
 			t.Fatalf("pg_attribute types = %v, want id=int8 name=text salary=float8", cols)
 		}
@@ -191,16 +193,17 @@ func runSQLAlchemyQualification(t *testing.T, ep *ormEndpoint) {
 			t.Fatalf("pg_index inspector: %v", err)
 		}
 		seenIdx := map[string]bool{}
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var name string
 			var isPK, isUniq bool
-			if err := rows.Scan(&name, &isPK, &isUniq); err != nil {
-				rows.Close()
-				t.Fatalf("scan index: %v", err)
+			if err := r.Scan(&name, &isPK, &isUniq); err != nil {
+				return err
 			}
 			seenIdx[unquoteWireText(name)] = true
+			return nil
+		}); err != nil {
+			t.Fatalf("pg_index inspector: %v", err)
 		}
-		rows.Close()
 		if !seenIdx["sa_employees_pkey"] || !seenIdx["idx_sa_employees_dept"] {
 			t.Fatalf("pg_index missing expected indexes: %v", seenIdx)
 		}
@@ -218,11 +221,10 @@ func runSQLAlchemyQualification(t *testing.T, ep *ormEndpoint) {
 		}
 		conTypes := map[string]bool{}
 		sawFK := false
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var ct, ref string
-			if err := rows.Scan(&ct, &ref); err != nil {
-				rows.Close()
-				t.Fatalf("scan constraint: %v", err)
+			if err := r.Scan(&ct, &ref); err != nil {
+				return err
 			}
 			ctClean := unquoteWireText(ct)
 			refClean := unquoteWireText(ref)
@@ -230,8 +232,10 @@ func runSQLAlchemyQualification(t *testing.T, ep *ormEndpoint) {
 			if ctClean == "f" && refClean == "sa_departments" {
 				sawFK = true
 			}
+			return nil
+		}); err != nil {
+			t.Fatalf("pg_constraint inspector: %v", err)
 		}
-		rows.Close()
 		if !conTypes["p"] || !conTypes["c"] || !sawFK {
 			globalORMScorecard.knownGap(t, orm, "Inspector", "pg_class/namespace/attribute/index/constraint joins", ep.kind,
 				conSQL,
@@ -586,18 +590,16 @@ func runSQLAlchemyQualification(t *testing.T, ep *ormEndpoint) {
 			t.Fatalf("multi-row INSERT sa_accounts RETURNING: %v", err)
 		}
 		got := 0
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var id int64
 			var name string
-			if err := rows.Scan(&id, &name); err != nil {
-				rows.Close()
-				t.Fatalf("scan sa_accounts RETURNING: %v", err)
+			if err := r.Scan(&id, &name); err != nil {
+				return err
 			}
 			got++
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			t.Fatalf("sa_accounts RETURNING err: %v", err)
+			return nil
+		}); err != nil {
+			t.Fatalf("sa_accounts RETURNING: %v", err)
 		}
 		if got != 3 {
 			t.Fatalf("sa_accounts RETURNING count = %d, want 3", got)
@@ -644,16 +646,17 @@ func runSQLAlchemyQualification(t *testing.T, ep *ormEndpoint) {
 			return
 		}
 		var gotIDs []int64
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var id int64
 			var name string
-			if err := rows.Scan(&id, &name); err != nil {
-				rows.Close()
-				t.Fatalf("scan EXISTS: %v", err)
+			if err := r.Scan(&id, &name); err != nil {
+				return err
 			}
 			gotIDs = append(gotIDs, id)
+			return nil
+		}); err != nil {
+			t.Fatalf("correlated EXISTS: %v", err)
 		}
-		rows.Close()
 		if len(gotIDs) != 1 || gotIDs[0] != 1 {
 			t.Fatalf("correlated EXISTS ids = %v, want [1]", gotIDs)
 		}
@@ -688,16 +691,17 @@ func runSQLAlchemyQualification(t *testing.T, ep *ormEndpoint) {
 			return
 		}
 		got := map[string]int64{}
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var code string
 			var cnt int64
-			if err := rows.Scan(&code, &cnt); err != nil {
-				rows.Close()
-				t.Fatalf("scan CTE: %v", err)
+			if err := r.Scan(&code, &cnt); err != nil {
+				return err
 			}
 			got[unquoteWireText(code)] = cnt
+			return nil
+		}); err != nil {
+			t.Fatalf("CTE: %v", err)
 		}
-		rows.Close()
 		if got["ENG"] != 2 || got["PLATFORM"] != 1 {
 			t.Fatalf("CTE result = %v, want ENG:2 PLATFORM:1", got)
 		}
@@ -714,15 +718,16 @@ func runSQLAlchemyQualification(t *testing.T, ep *ormEndpoint) {
 			return
 		}
 		var vals []string
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var v string
-			if err := rows.Scan(&v); err != nil {
-				rows.Close()
-				t.Fatalf("scan UNION ALL: %v", err)
+			if err := r.Scan(&v); err != nil {
+				return err
 			}
 			vals = append(vals, unquoteWireText(v))
+			return nil
+		}); err != nil {
+			t.Fatalf("UNION ALL: %v", err)
 		}
-		rows.Close()
 		if strings.Join(vals, ",") != "Ada,Grace,ROOT" {
 			t.Fatalf("UNION ALL = %v, want [Ada Grace ROOT]", vals)
 		}

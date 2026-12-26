@@ -144,11 +144,10 @@ func probeExec(t *testing.T, ctx context.Context, conn *pgx.Conn, sql string) {
 	t.Helper()
 	for attempt := 0; ; attempt++ {
 		_, err := conn.Exec(ctx, sql)
-		var pgErr *pgconn.PgError
 		if err == nil {
 			return
 		}
-		if attempt < 20 && errors.As(err, &pgErr) && pgErr.Code == "53100" {
+		if attempt < 20 && isPGErrorCode(err, "53100") {
 			time.Sleep(500 * time.Millisecond)
 			continue
 		}

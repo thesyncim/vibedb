@@ -161,17 +161,15 @@ func runGORMQualification(t *testing.T, ep *ormEndpoint) {
 			return
 		}
 		foundTables := map[string]string{}
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var name, typ string
-			if err := rows.Scan(&name, &typ); err != nil {
-				rows.Close()
-				t.Fatalf("scan information_schema.tables: %v", err)
+			if err := r.Scan(&name, &typ); err != nil {
+				return err
 			}
 			foundTables[unquoteWireText(name)] = unquoteWireText(typ)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			t.Fatalf("information_schema.tables rows err: %v", err)
+			return nil
+		}); err != nil {
+			t.Fatalf("information_schema.tables: %v", err)
 		}
 		if foundTables["gorm_users"] != "BASE TABLE" || foundTables["gorm_orders"] != "BASE TABLE" {
 			t.Fatalf("information_schema.tables missing gorm tables: %v", foundTables)
@@ -185,15 +183,16 @@ func runGORMQualification(t *testing.T, ep *ormEndpoint) {
 			return
 		}
 		foundCols := map[string]string{}
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var colName, isNullable, dataType string
-			if err := rows.Scan(&colName, &isNullable, &dataType); err != nil {
-				rows.Close()
-				t.Fatalf("scan information_schema.columns: %v", err)
+			if err := r.Scan(&colName, &isNullable, &dataType); err != nil {
+				return err
 			}
 			foundCols[unquoteWireText(colName)] = unquoteWireText(isNullable) + ":" + unquoteWireText(dataType)
+			return nil
+		}); err != nil {
+			t.Fatalf("information_schema.columns: %v", err)
 		}
-		rows.Close()
 		for _, wantCol := range []string{"id", "email", "name", "role", "active", "deleted_at"} {
 			if _, ok := foundCols[wantCol]; !ok {
 				t.Fatalf("information_schema.columns missing column %q (got %v)", wantCol, foundCols)
@@ -211,15 +210,16 @@ func runGORMQualification(t *testing.T, ep *ormEndpoint) {
 			return
 		}
 		var idxNames []string
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var name, def string
-			if err := rows.Scan(&name, &def); err != nil {
-				rows.Close()
-				t.Fatalf("scan pg_indexes: %v", err)
+			if err := r.Scan(&name, &def); err != nil {
+				return err
 			}
 			idxNames = append(idxNames, unquoteWireText(name))
+			return nil
+		}); err != nil {
+			t.Fatalf("pg_indexes: %v", err)
 		}
-		rows.Close()
 		if len(idxNames) == 0 {
 			globalORMScorecard.knownGap(t, orm, "AutoMigrate Introspection", "pg_indexes + pg_catalog joins", ep.kind,
 				idxSQL, "returns idx_gorm_orders_user_id and pkey index rows", "returned 0 rows")
@@ -241,16 +241,17 @@ func runGORMQualification(t *testing.T, ep *ormEndpoint) {
 			return
 		}
 		colCount := 0
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var rel, att, typ string
 			var notNull bool
-			if err := rows.Scan(&rel, &att, &typ, &notNull); err != nil {
-				rows.Close()
-				t.Fatalf("scan pg_catalog join: %v", err)
+			if err := r.Scan(&rel, &att, &typ, &notNull); err != nil {
+				return err
 			}
 			colCount++
+			return nil
+		}); err != nil {
+			t.Fatalf("pg_catalog join: %v", err)
 		}
-		rows.Close()
 		if colCount != 6 {
 			t.Fatalf("pg_catalog column count for gorm_users = %d, want 6", colCount)
 		}
@@ -273,11 +274,10 @@ func runGORMQualification(t *testing.T, ep *ormEndpoint) {
 		}
 		got := map[string]bool{}
 		sawFK := false
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var contype, refRel string
-			if err := rows.Scan(&contype, &refRel); err != nil {
-				rows.Close()
-				t.Fatalf("scan pg_constraint: %v", err)
+			if err := r.Scan(&contype, &refRel); err != nil {
+				return err
 			}
 			ct := unquoteWireText(contype)
 			rr := unquoteWireText(refRel)
@@ -285,8 +285,10 @@ func runGORMQualification(t *testing.T, ep *ormEndpoint) {
 			if ct == "f" && rr == "gorm_users" {
 				sawFK = true
 			}
+			return nil
+		}); err != nil {
+			t.Fatalf("pg_constraint: %v", err)
 		}
-		rows.Close()
 		if !got["p"] || !got["c"] || !sawFK {
 			globalORMScorecard.knownGap(t, orm, "AutoMigrate Introspection", "pg_constraint PK/FK/CHECK introspection", ep.kind,
 				conSQL,
@@ -507,15 +509,16 @@ func runGORMQualification(t *testing.T, ep *ormEndpoint) {
 			t.Fatalf("SELECT WHERE deleted_at IS NULL: %v", err)
 		}
 		var activeIDs []int64
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var id int64
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				t.Fatalf("scan active id: %v", err)
+			if err := r.Scan(&id); err != nil {
+				return err
 			}
 			activeIDs = append(activeIDs, id)
+			return nil
+		}); err != nil {
+			t.Fatalf("active members query: %v", err)
 		}
-		rows.Close()
 		if len(activeIDs) != 2 {
 			t.Fatalf("active members count = %d (%v), want 2", len(activeIDs), activeIDs)
 		}
@@ -552,16 +555,17 @@ func runGORMQualification(t *testing.T, ep *ormEndpoint) {
 			t.Fatalf("GORM Preload IN query: %v", err)
 		}
 		var codes []string
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var id, uid, cents int64
 			var code string
-			if err := rows.Scan(&id, &uid, &code, &cents); err != nil {
-				rows.Close()
-				t.Fatalf("scan preload: %v", err)
+			if err := r.Scan(&id, &uid, &code, &cents); err != nil {
+				return err
 			}
 			codes = append(codes, unquoteWireText(code))
+			return nil
+		}); err != nil {
+			t.Fatalf("preload query: %v", err)
 		}
-		rows.Close()
 		if strings.Join(codes, ",") != "ORD-100,ORD-101,ORD-200" {
 			t.Fatalf("Preload IN codes = %v, want [ORD-100 ORD-101 ORD-200]", codes)
 		}
@@ -578,16 +582,17 @@ func runGORMQualification(t *testing.T, ep *ormEndpoint) {
 			t.Fatalf("GORM JOIN ORDER BY LIMIT/OFFSET: %v", err)
 		}
 		var joinCodes []string
-		for rows.Next() {
+		if err := scanAllRows(rows, func(r pgx.Rows) error {
 			var code, name string
 			var cents int64
-			if err := rows.Scan(&code, &cents, &name); err != nil {
-				rows.Close()
-				t.Fatalf("scan join: %v", err)
+			if err := r.Scan(&code, &cents, &name); err != nil {
+				return err
 			}
 			joinCodes = append(joinCodes, unquoteWireText(code))
+			return nil
+		}); err != nil {
+			t.Fatalf("join query: %v", err)
 		}
-		rows.Close()
 		if strings.Join(joinCodes, ",") != "ORD-200,ORD-100" {
 			t.Fatalf("JOIN LIMIT/OFFSET codes = %v, want [ORD-200 ORD-100]", joinCodes)
 		}

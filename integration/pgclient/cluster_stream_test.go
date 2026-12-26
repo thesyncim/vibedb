@@ -49,11 +49,14 @@ func TestClusterStreamedReads(t *testing.T) {
 
 	// Each column list starts with an integer whose sum is n*(n-1)/2.
 	const sum = int64(n) * (n - 1) / 2
-	statements := map[string]string{
-		"scan":   `SELECT n, pad FROM streamed`,
-		"order":  `SELECT n, pad FROM streamed ORDER BY n DESC`,
-		"window": `SELECT n, ROW_NUMBER() OVER (), pad FROM streamed`,
-		"join":   `SELECT a.n, b.pad FROM streamed a JOIN streamed b ON a.id = b.id`,
+	statements := []struct {
+		name string
+		sql  string
+	}{
+		{"scan", `SELECT n, pad FROM streamed`},
+		{"order", `SELECT n, pad FROM streamed ORDER BY n DESC`},
+		{"window", `SELECT n, ROW_NUMBER() OVER (), pad FROM streamed`},
+		{"join", `SELECT a.n, b.pad FROM streamed a JOIN streamed b ON a.id = b.id`},
 	}
 	// read returns the rows and the sum of the first column. between runs
 	// once, after ten rows.
@@ -85,7 +88,8 @@ func TestClusterStreamedReads(t *testing.T) {
 			t.Fatalf("read %d rows with sum %d, %v; want %d with %d", count, total, err, n, sum)
 		}
 	}
-	for name, sql := range statements {
+	for _, st := range statements {
+		name, sql := st.name, st.sql
 		t.Run(name, func(t *testing.T) {
 			complete(t, conn, sql, nil)
 
@@ -129,7 +133,7 @@ func TestClusterStreamedReads(t *testing.T) {
 			t.Errorf("the failed read returned all %d rows", count)
 		}
 		expectCode(t, "division by zero", "22012", err)
-		complete(t, conn, statements["scan"], nil)
+		complete(t, conn, statements[0].sql, nil)
 	})
 	mustExec(t, ctx, conn, `DROP TABLE streamed`)
 }

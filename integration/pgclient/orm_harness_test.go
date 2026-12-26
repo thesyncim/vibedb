@@ -115,13 +115,11 @@ func (s *ormScorecard) formatReport(ormFilter string) string {
 		orm, category, capability string
 	}
 	var order []rowKey
-	seen := make(map[rowKey]bool)
 	byKey := make(map[rowKey]map[ormEndpointKind]ormCapabilityEntry)
 
 	for _, e := range entries {
 		k := rowKey{orm: e.ORM, category: e.Category, capability: e.Capability}
-		if !seen[k] {
-			seen[k] = true
+		if _, ok := byKey[k]; !ok {
 			order = append(order, k)
 			byKey[k] = make(map[ormEndpointKind]ormCapabilityEntry, 2)
 		}
@@ -145,28 +143,24 @@ func (s *ormScorecard) formatReport(ormFilter string) string {
 
 	var embPass, embGap, clsPass, clsGap int
 	var gaps []ormCapabilityEntry
+	countStatus := func(m map[ormEndpointKind]ormCapabilityEntry, kind ormEndpointKind, pass, gap *int) string {
+		e, ok := m[kind]
+		if !ok {
+			return "NOT-RUN"
+		}
+		switch e.Status {
+		case ormStatusPass:
+			*pass++
+		case ormStatusKnownGap:
+			*gap++
+			gaps = append(gaps, e)
+		}
+		return string(e.Status)
+	}
 	for _, k := range order {
 		m := byKey[k]
-		embStatus := "NOT-RUN"
-		if e, ok := m[ormEndpointEmbedded]; ok {
-			embStatus = string(e.Status)
-			if e.Status == ormStatusPass {
-				embPass++
-			} else if e.Status == ormStatusKnownGap {
-				embGap++
-				gaps = append(gaps, e)
-			}
-		}
-		clsStatus := "NOT-RUN"
-		if e, ok := m[ormEndpointClusterRF3]; ok {
-			clsStatus = string(e.Status)
-			if e.Status == ormStatusPass {
-				clsPass++
-			} else if e.Status == ormStatusKnownGap {
-				clsGap++
-				gaps = append(gaps, e)
-			}
-		}
+		embStatus := countStatus(m, ormEndpointEmbedded, &embPass, &embGap)
+		clsStatus := countStatus(m, ormEndpointClusterRF3, &clsPass, &clsGap)
 		fmt.Fprintf(&b, "| %-10s | %-24s | %-38s | %-10s | %-11s |\n",
 			k.orm, truncateCell(k.category, 24), truncateCell(k.capability, 38), embStatus, clsStatus)
 	}
@@ -313,6 +307,18 @@ func isPGErrorCode(err error, codes ...string) bool {
 	return false
 }
 
+// scanAllRows closes rows on every path and returns the first scan or
+// iteration error.
+func scanAllRows(rows pgx.Rows, fn func(pgx.Rows) error) error {
+	defer rows.Close()
+	for rows.Next() {
+		if err := fn(rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 // sharedORMClusterManager compiles the RF3 cluster binaries once and keeps one
 // live 3-node RF3 `vibedb cluster dev` instance running across all TestORM*
 // suites in a single `go test` invocation.
@@ -385,30 +391,31 @@ func (m *sharedORMClusterManager) startLocked() (retErr error) {
 	if err != nil {
 		return err
 	}
+	listeners := []net.Listener{listener}
+	closeListeners := func() {
+		for _, l := range listeners {
+			_ = l.Close()
+		}
+		listeners = nil
+	}
+	defer closeListeners()
+
 	address := listener.Addr().String()
 	pgArgs := []string{"--pg-listen", address}
 	if m.multi {
 		addresses := []string{address}
-		var listeners []net.Listener
 		for range 2 {
 			peer, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
-				_ = listener.Close()
-				for _, p := range listeners {
-					_ = p.Close()
-				}
 				return err
 			}
+			listeners = append(listeners, peer)
 			addresses = append(addresses, peer.Addr().String())
 			m.peers = append(m.peers, fmt.Sprintf("postgres://local@%s/vibedb?sslmode=disable", peer.Addr().String()))
-			listeners = append(listeners, peer)
-		}
-		for _, p := range listeners {
-			_ = p.Close()
 		}
 		pgArgs = []string{"--pg-listens", strings.Join(addresses, ",")}
 	}
-	_ = listener.Close()
+	closeListeners()
 
 	clusterArgs := []string{"cluster", "dev", "--root", filepath.Join(root, "state")}
 	clusterArgs = append(clusterArgs, pgArgs...)
