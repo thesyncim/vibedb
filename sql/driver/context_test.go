@@ -435,9 +435,9 @@ func TestReadCommittedCanceledFirstCaptureInstallsNoLazyState(t *testing.T) {
 		t.Fatalf("canceled first capture installed %d table states, want zero",
 			len(transaction.tables))
 	}
-	if len(transaction.refreshStates) != 0 || len(transaction.refreshStaged) != 0 {
-		t.Fatalf("canceled first capture retained staging: states=%d map=%d",
-			len(transaction.refreshStates), len(transaction.refreshStaged))
+	if len(transaction.refreshStates) != 0 || transaction.refreshStaged.len() != 0 {
+		t.Fatalf("canceled first capture retained staging: states=%d staged=%d",
+			len(transaction.refreshStates), transaction.refreshStaged.len())
 	}
 	transaction.conn.db.mu.RLock()
 	defer transaction.conn.db.mu.RUnlock()

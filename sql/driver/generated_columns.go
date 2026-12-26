@@ -14,6 +14,7 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/jsonb"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -74,31 +75,28 @@ func validateGeneratedColumnDefsWithResolver(columns []sqlast.ColumnDef, funcRes
 	if !hasGen {
 		return nil
 	}
-	var genSet map[string]struct{}
-	var knownCols map[string]struct{}
+	var genSet bytemap.Set
+	var knownCols bytemap.Set
 	for i := range columns {
 		if columns[i].Path == nil {
 			continue
 		}
 		colName := strings.TrimPrefix(string(columns[i].Path.AppendPointer(nil)), "/")
-		if knownCols == nil {
-			knownCols = make(map[string]struct{}, len(columns))
+		if knownCols.Len() == 0 {
+			knownCols.Reserve(len(columns))
 		}
-		knownCols[colName] = struct{}{}
+		knownCols.AddString(colName)
 		if !columns[i].HasGenerated {
 			continue
 		}
-		if genSet == nil {
-			genSet = make(map[string]struct{})
-		}
-		genSet[colName] = struct{}{}
+		genSet.AddString(colName)
 	}
 	for i := range columns {
 		if !columns[i].HasGenerated || columns[i].Path == nil {
 			continue
 		}
 		colName := strings.TrimPrefix(string(columns[i].Path.AppendPointer(nil)), "/")
-		if err := validateSingleGeneratedExpr(colName, columns[i].GeneratedSQL, columns[i].GeneratedExpr, genSet, knownCols, funcResolver); err != nil {
+		if err := validateSingleGeneratedExpr(colName, columns[i].GeneratedSQL, columns[i].GeneratedExpr, &genSet, &knownCols, funcResolver); err != nil {
 			return err
 		}
 	}
@@ -112,29 +110,34 @@ func validateAddedGeneratedColumn(existing *schemaMeta, col sqlast.ColumnDef) er
 		return nil
 	}
 	colName := strings.TrimPrefix(string(col.Path.AppendPointer(nil)), "/")
-	genSet := map[string]struct{}{colName: {}}
-	knownCols := map[string]struct{}{colName: {}}
+	var genSet bytemap.Set
+	var knownCols bytemap.Set
+	if existing != nil {
+		knownCols.Reserve(len(existing.Fields) + 1)
+	}
+	genSet.AddString(colName)
+	knownCols.AddString(colName)
 	if existing != nil {
 		for i := range existing.Fields {
 			name := strings.TrimPrefix(existing.Fields[i].Path, "/")
 			if name == "" || strings.Contains(name, "/") {
 				continue
 			}
-			knownCols[name] = struct{}{}
+			knownCols.AddString(name)
 			if existing.Fields[i].GeneratedExpr != "" {
-				genSet[name] = struct{}{}
+				genSet.AddString(name)
 			}
 		}
 	}
-	return validateSingleGeneratedExpr(colName, col.GeneratedSQL, col.GeneratedExpr, genSet, knownCols, nil)
+	return validateSingleGeneratedExpr(colName, col.GeneratedSQL, col.GeneratedExpr, &genSet, &knownCols, nil)
 }
 
 func validateSingleGeneratedExpr(
 	colName string,
 	exprSQL string,
 	exprAST *sqlast.ScalarExpr,
-	genSet map[string]struct{},
-	knownCols map[string]struct{},
+	genSet *bytemap.Set,
+	knownCols *bytemap.Set,
 	funcResolver func(string) bool,
 ) error {
 	if strings.TrimSpace(exprSQL) == "" {
@@ -161,7 +164,7 @@ func prepareGeneratedEvalStmt(sqlText string, funcResolver func(string) bool, ta
 	return query.PrepareParsedStatement(sqlText, tree)
 }
 
-func validateGeneratedScalarAST(colName string, expr *sqlast.ScalarExpr, genSet, knownCols map[string]struct{}) error {
+func validateGeneratedScalarAST(colName string, expr *sqlast.ScalarExpr, genSet, knownCols *bytemap.Set) error {
 	if expr == nil {
 		return nil
 	}
@@ -203,7 +206,7 @@ func validateGeneratedScalarAST(colName string, expr *sqlast.ScalarExpr, genSet,
 	return nil
 }
 
-func validateGeneratedPredAST(colName string, expr *sqlast.Expr, genSet, knownCols map[string]struct{}) error {
+func validateGeneratedPredAST(colName string, expr *sqlast.Expr, genSet, knownCols *bytemap.Set) error {
 	if expr == nil {
 		return nil
 	}
@@ -234,7 +237,7 @@ func validateGeneratedPredAST(colName string, expr *sqlast.Expr, genSet, knownCo
 	return nil
 }
 
-func checkGeneratedPathRef(colName string, path *sqlast.PathExpr, genSet, knownCols map[string]struct{}) error {
+func checkGeneratedPathRef(colName string, path *sqlast.PathExpr, genSet, knownCols *bytemap.Set) error {
 	if path == nil || len(path.Segments) == 0 {
 		return nil
 	}
@@ -245,13 +248,11 @@ func checkGeneratedPathRef(colName string, path *sqlast.PathExpr, genSet, knownC
 	if ref == colName {
 		return fmt.Errorf("vibedb: cannot use generated column %q in its own generation expression", colName)
 	}
-	if _, isGen := genSet[ref]; isGen {
+	if genSet != nil && genSet.HasString(ref) {
 		return fmt.Errorf("vibedb: cannot use generated column %q in generation expression for column %q", ref, colName)
 	}
-	if knownCols != nil {
-		if _, ok := knownCols[ref]; !ok {
-			return fmt.Errorf("vibedb: generation expression for column %q references unknown column %q", colName, ref)
-		}
+	if knownCols != nil && knownCols.Len() > 0 && !knownCols.HasString(ref) {
+		return fmt.Errorf("vibedb: generation expression for column %q references unknown column %q", colName, ref)
 	}
 	return nil
 }
