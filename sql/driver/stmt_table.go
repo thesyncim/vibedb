@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"runtime"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/tableaccess"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -444,7 +444,7 @@ func (w *txTableAccess) getSplit(ctx context.Context, keys [][]byte, dst *tablea
 			}
 		}
 	}
-	workers := max(1, min(len(keys)/getSplitRows, runtime.GOMAXPROCS(0), maxGetWorkers))
+	workers := max(1, min(len(keys)/getSplitRows, cores.Count(), maxGetWorkers))
 	if err := contextCheckpoint(ctx); err != nil {
 		return true, err
 	}

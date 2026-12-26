@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
 )
@@ -106,7 +107,7 @@ func scanWorkerCount(rows, requested int) int {
 		return 1
 	}
 	workers := rows / parallelScanRowsPerWorker
-	if procs := runtime.GOMAXPROCS(0); workers > procs {
+	if procs := cores.Count(); workers > procs {
 		workers = procs
 	}
 	return max(workers, 1)

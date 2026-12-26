@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/thesyncim/vibedb/internal/cores"
 )
 
 const (
@@ -30,7 +32,7 @@ const (
 var adaptivePollActiveSpinners atomic.Int64
 
 func maxAdaptivePollSpinners() int64 {
-	n := runtime.GOMAXPROCS(0) / 2
+	n := cores.Count() / 2
 	if n <= 0 {
 		return 0
 	}

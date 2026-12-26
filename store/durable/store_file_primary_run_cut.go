@@ -3,8 +3,8 @@ package durable
 import (
 	"bytes"
 	"errors"
-	"runtime"
 
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -275,7 +275,7 @@ func (c *Table) encodeRunCuts(cuts []runCut, generation uint64) error {
 		if len(places) == 0 {
 			break
 		}
-		crew, err := c.startPrimaryCrew(max(1, min(runtime.GOMAXPROCS(0), len(places))))
+		crew, err := c.startPrimaryCrew(max(1, min(cores.Count(), len(places))))
 		if err != nil {
 			return err
 		}

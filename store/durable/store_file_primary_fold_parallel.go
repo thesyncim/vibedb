@@ -3,9 +3,9 @@ package durable
 import (
 	"errors"
 	"fmt"
-	"runtime"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -95,7 +95,7 @@ func (c *Table) setupPrimaryNativeFoldContexts() error {
 			storeio.CommonPrimaryLeafWideSlots {
 		return nil
 	}
-	workers := min(runtime.GOMAXPROCS(0), primaryNativeFoldMaxWorkers)
+	workers := min(cores.Count(), primaryNativeFoldMaxWorkers)
 	residentWorkers := int(c.options.ResidentBytes /
 		primaryNativeFoldResidentBytesPerWorker)
 	workers = min(workers, max(1, residentWorkers))
@@ -213,7 +213,7 @@ func (c *Table) primaryNativeFoldActiveContexts(pending int) int {
 	}
 	return min(
 		len(c.primaryNativeFoldContexts), pending,
-		max(1, runtime.GOMAXPROCS(0)),
+		max(1, cores.Count()),
 	)
 }
 

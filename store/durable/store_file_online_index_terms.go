@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"math"
 	mathbits "math/bits"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -285,7 +285,7 @@ func eachInParallel(workers, count int, do func(worker, i int) error) error {
 // no waiting row and no value on other pages. The writer is held only to pin
 // them.
 func (b *onlineIndexBuild) scanSettled(ctx context.Context, c *Table, owner indexDDLOwner) error {
-	workers := runtime.GOMAXPROCS(0)
+	workers := cores.Count()
 	type pinnedLeaf struct {
 		lease  storeio.PageLease
 		route  storeio.ResidentPrimaryRoute
@@ -386,7 +386,7 @@ type onlineIndexOrder struct {
 }
 
 func orderOnlineIndex(buckets map[storeio.BucketID]onlineIndexBucket) (*onlineIndexOrder, error) {
-	workers := runtime.GOMAXPROCS(0)
+	workers := cores.Count()
 	order := &onlineIndexOrder{ids: make([]storeio.BucketID, 0, len(buckets))}
 	for id := range buckets {
 		order.ids = append(order.ids, id)
@@ -585,7 +585,7 @@ func (b *onlineIndexBuild) cutLeaves(
 		_, ok := fresh.live.lookupWord(tileID)
 		return ok
 	}
-	if err := eachInParallel(runtime.GOMAXPROCS(0), len(parts), func(_, r int) (err error) {
+	if err := eachInParallel(cores.Count(), len(parts), func(_, r int) (err error) {
 		part := &parts[r]
 		return order.ranges[r].eachRun(c.storeID, hasLive, func(run *onlineIndexTermRun, cut, last bool) (err error) {
 			switch {
@@ -631,7 +631,7 @@ func (b *onlineIndexBuild) validateUnique() error {
 		return err
 	}
 	duplicates := make([][]byte, len(order.ranges))
-	if err := eachInParallel(runtime.GOMAXPROCS(0), len(order.ranges), func(_, i int) error {
+	if err := eachInParallel(cores.Count(), len(order.ranges), func(_, i int) error {
 		r := &order.ranges[i]
 		for at := 0; at < len(r.items); {
 			item, end := &r.items[at], r.termEnd(at)

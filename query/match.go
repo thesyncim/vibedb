@@ -2,8 +2,8 @@ package query
 
 import (
 	"fmt"
-	"runtime"
 
+	"github.com/thesyncim/vibedb/internal/cores"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -21,7 +21,7 @@ var tinSegmentGateDocs = 32768
 // tinSegmentShards sizes the fan-out: one segment per worker up to eight.
 // A single worker never segments.
 func tinSegmentShards() int {
-	if n := runtime.GOMAXPROCS(0); n < 8 {
+	if n := cores.Count(); n < 8 {
 		return n
 	}
 	return 8
