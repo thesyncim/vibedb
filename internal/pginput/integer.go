@@ -46,13 +46,34 @@ func Integer(text string, bits int, check func() error) (int64, error) {
 		}
 		var mag uint64
 		fastOK := true
-		for i := 0; i < len(s); i++ {
-			d := s[i] - '0'
-			if d > 9 {
+		i := 0
+		for len(s)-i >= 8 {
+			chunk, ok := swarParse8Digits(loadU64LE(s, i))
+			if !ok {
 				fastOK = false
 				break
 			}
-			mag = mag*10 + uint64(d)
+			mag = mag*100_000_000 + chunk
+			i += 8
+		}
+		if fastOK && len(s)-i >= 4 {
+			chunk, ok := swarParse4Digits(loadU32LE(s, i))
+			if !ok {
+				fastOK = false
+			} else {
+				mag = mag*10_000 + uint64(chunk)
+				i += 4
+			}
+		}
+		if fastOK {
+			for ; i < len(s); i++ {
+				d := s[i] - '0'
+				if d > 9 {
+					fastOK = false
+					break
+				}
+				mag = mag*10 + uint64(d)
+			}
 		}
 		if fastOK {
 			n := int64(mag)

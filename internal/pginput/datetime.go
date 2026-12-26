@@ -96,6 +96,32 @@ func ParseDate(text string, now time.Time) (Date, error) {
 	return finishDate(dt)
 }
 
+// UTC epoch bounds for years [MinDateYear, MaxDateYear] (0001-01-01..9999-12-31).
+const (
+	minDateUnixSec int64 = -62135596800
+	maxDateUnixSec int64 = 253402300799
+)
+
+// daysFromCivil returns the number of days since 1970-01-01 (Howard Hinnant's
+// branchless civil-to-days algorithm for the proleptic Gregorian calendar).
+func daysFromCivil(y, m, d int) int64 {
+	if m <= 2 {
+		y--
+	}
+	era := y / 400
+	if y < 0 && y%400 != 0 {
+		era--
+	}
+	yoe := y - era*400
+	mp := m - 3
+	if m <= 2 {
+		mp += 12
+	}
+	doy := (153*mp+2)/5 + d - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return int64(era)*146097 + int64(doe) - 719468
+}
+
 // ParseTimestamp parses PostgreSQL TIMESTAMP (withZone false) or TIMESTAMP
 // WITH TIME ZONE input: [ParseDate]'s forms with an optional time, rounded to
 // microseconds. TIMESTAMP ignores a zone; TIMESTAMP WITH TIME ZONE applies
@@ -105,7 +131,7 @@ func ParseTimestamp(text string, withZone bool, now time.Time) (time.Time, DateS
 	if err != nil {
 		return time.Time{}, 0, err
 	}
-	var at time.Time
+	var days int64
 	switch {
 	case dt.special != DateFinite:
 		return time.Time{}, dt.special, nil
@@ -113,7 +139,7 @@ func ParseTimestamp(text string, withZone bool, now time.Time) (time.Time, DateS
 		return now.UTC().Truncate(time.Microsecond), DateFinite, nil
 	case dt.relative:
 		y, m, d := now.UTC().AddDate(0, 0, dt.relativeDays).Date()
-		at = time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+		days = daysFromCivil(y, int(m), d)
 	case !dt.hasDate:
 		return time.Time{}, 0, ErrDateTimeSyntax
 	default:
@@ -121,16 +147,22 @@ func ParseTimestamp(text string, withZone bool, now time.Time) (time.Time, DateS
 		if err != nil {
 			return time.Time{}, 0, err
 		}
-		at = time.Date(d.Year, time.Month(d.Month), d.Day, 0, 0, 0, 0, time.UTC)
+		days = daysFromCivil(d.Year, d.Month, d.Day)
 	}
-	at = at.Add(time.Duration(dt.micros) * time.Microsecond)
+	totalMicros := dt.micros
 	if withZone && dt.hasZone {
-		at = at.Add(-time.Duration(dt.zone) * time.Second)
+		totalMicros -= int64(dt.zone) * 1_000_000
 	}
-	if y := at.Year(); y < MinDateYear || y > MaxDateYear {
+	sec := days*86400 + totalMicros/1_000_000
+	remMicros := totalMicros % 1_000_000
+	if remMicros < 0 {
+		remMicros += 1_000_000
+		sec--
+	}
+	if sec < minDateUnixSec || sec > maxDateUnixSec {
 		return time.Time{}, 0, ErrDateRange
 	}
-	return at, DateFinite, nil
+	return time.Unix(sec, remMicros*1000).UTC(), DateFinite, nil
 }
 
 func finishDate(dt dateTime) (Date, error) {
@@ -271,11 +303,11 @@ func parse2Digits(s string) int {
 }
 
 func parse4Digits(s string) int {
-	a, b, c, d := s[0]-'0', s[1]-'0', s[2]-'0', s[3]-'0'
-	if a > 9 || b > 9 || c > 9 || d > 9 {
+	v, ok := swarParse4Digits(loadU32LE(s, 0))
+	if !ok {
 		return -1
 	}
-	return int(a)*1000 + int(b)*100 + int(c)*10 + int(d)
+	return v
 }
 
 func decodeISOFast(s string) (dateTime, bool) {
@@ -766,6 +798,23 @@ func (dt *dateTime) setClock(h, m, s int, frac int64, _ bool) error {
 func parseZoneOffset(s string) (int, error) {
 	neg := s[0] == '-'
 	s = s[1:]
+	if len(s) == 5 && s[2] == ':' {
+		h, m := parse2Digits(s[:2]), parse2Digits(s[3:5])
+		if h < 0 || m < 0 {
+			return 0, ErrDateTimeSyntax
+		}
+		if m > 59 {
+			return 0, ErrDateTimeField
+		}
+		z := h*3600 + m*60
+		if z > maxZoneSeconds {
+			return 0, ErrTimeZoneRange
+		}
+		if neg {
+			return -z, nil
+		}
+		return z, nil
+	}
 	var h, m, sec int
 	switch {
 	case s == "":

@@ -57,7 +57,11 @@ func prefix(text, word string) bool {
 }
 
 func trimSpace(text string) string {
-	start, end := 0, len(text)
+	n := len(text)
+	if n == 0 || (text[0] > ' ' && text[n-1] > ' ') {
+		return text
+	}
+	start, end := 0, n
 	for start < end && isSpace(text[start]) {
 		start++
 	}

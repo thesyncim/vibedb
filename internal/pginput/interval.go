@@ -309,43 +309,61 @@ var intervalPow10 = [...]float64{
 
 // parseIntervalNumber splits "123.456" into its integer part and fraction.
 func parseIntervalNumber(s string) (int64, float64, error) {
-	dot := indexByte(s, '.', '.')
-	ip, fp := s, ""
-	if dot >= 0 {
-		ip, fp = s[:dot], s[dot+1:]
-		if fp != "" && !allDigits(fp) {
-			return 0, 0, ErrDateTimeSyntax
-		}
-	}
-	if ip == "" && fp == "" || ip != "" && !allDigits(ip) {
+	n := len(s)
+	if n == 0 {
 		return 0, 0, ErrDateTimeSyntax
 	}
 	var val int64
-	for i := 0; i < len(ip); i++ {
+	i := 0
+	for i < n {
+		c := s[i]
+		d := c - '0'
+		if d > 9 {
+			break
+		}
 		if val > (math.MaxInt64-9)/10 {
 			return 0, 0, ErrIntervalRange
 		}
-		val = val*10 + int64(ip[i]-'0')
+		val = val*10 + int64(d)
+		i++
 	}
-	var frac float64
-	if fp != "" {
-		if len(fp) <= 15 {
-			var fi uint64
-			for i := 0; i < len(fp); i++ {
-				fi = fi*10 + uint64(fp[i]-'0')
-			}
-			// Both fi < 10^15 and 10^len(fp) <= 10^15 are exact in float64, so
-			// IEEE-754 division is bit-exact against strconv.ParseFloat.
-			frac = float64(fi) / intervalPow10[len(fp)]
-		} else {
-			f, err := strconv.ParseFloat("0."+fp, 64)
-			if err != nil {
+	if i == n {
+		return val, 0, nil
+	}
+	if s[i] != '.' {
+		return 0, 0, ErrDateTimeSyntax
+	}
+	ipLen := i
+	i++
+	fpStart := i
+	if ipLen == 0 && fpStart == n {
+		return 0, 0, ErrDateTimeSyntax
+	}
+	if fpLen := n - fpStart; fpLen <= 15 {
+		var fi uint64
+		for ; i < n; i++ {
+			d := s[i] - '0'
+			if d > 9 {
 				return 0, 0, ErrDateTimeSyntax
 			}
-			frac = f
+			fi = fi*10 + uint64(d)
 		}
+		if fpLen == 0 {
+			return val, 0, nil
+		}
+		// Both fi < 10^15 and 10^fpLen <= 10^15 are exact in float64, so
+		// IEEE-754 division is bit-exact against strconv.ParseFloat.
+		return val, float64(fi) / intervalPow10[fpLen], nil
 	}
-	return val, frac, nil
+	fp := s[fpStart:]
+	if !allDigits(fp) {
+		return 0, 0, ErrDateTimeSyntax
+	}
+	f, err := strconv.ParseFloat("0."+fp, 64)
+	if err != nil {
+		return 0, 0, ErrDateTimeSyntax
+	}
+	return val, f, nil
 }
 
 // parseIntervalTime parses H:M[:S[.f]] with unbounded hours, or M:S.f when
@@ -540,9 +558,117 @@ func intervalUnitOf(w string) intervalUnit {
 			return unitCentury
 		}
 		return unitNone
+	case 2:
+		switch w[0] | 0x20 {
+		case 'u':
+			if (w[1] | 0x20) == 's' {
+				return unitMicrosecond
+			}
+		case 'm':
+			if (w[1] | 0x20) == 's' {
+				return unitMillisecond
+			}
+		case 'h':
+			if (w[1] | 0x20) == 'r' {
+				return unitHour
+			}
+		case 'y':
+			if (w[1] | 0x20) == 'r' {
+				return unitYear
+			}
+		}
+		return unitNone
+	case 3:
+		switch {
+		case equalFoldASCII(w, "day"):
+			return unitDay
+		case equalFoldASCII(w, "mon"):
+			return unitMonth
+		case equalFoldASCII(w, "sec"):
+			return unitSecond
+		case equalFoldASCII(w, "min"):
+			return unitMinute
+		case equalFoldASCII(w, "hrs"):
+			return unitHour
+		case equalFoldASCII(w, "yrs"):
+			return unitYear
+		case equalFoldASCII(w, "dec"):
+			return unitDecade
+		case equalFoldASCII(w, "mil"):
+			return unitMillennium
+		}
+		return unitNone
+	case 4:
+		switch {
+		case equalFoldASCII(w, "days"):
+			return unitDay
+		case equalFoldASCII(w, "mons"):
+			return unitMonth
+		case equalFoldASCII(w, "year"):
+			return unitYear
+		case equalFoldASCII(w, "hour"):
+			return unitHour
+		case equalFoldASCII(w, "week"):
+			return unitWeek
+		case equalFoldASCII(w, "mins"):
+			return unitMinute
+		case equalFoldASCII(w, "secs"):
+			return unitSecond
+		case equalFoldASCII(w, "usec"):
+			return unitMicrosecond
+		case equalFoldASCII(w, "msec"):
+			return unitMillisecond
+		case equalFoldASCII(w, "decs"):
+			return unitDecade
+		case equalFoldASCII(w, "cent"):
+			return unitCentury
+		case equalFoldASCII(w, "mils"):
+			return unitMillennium
+		}
+		return unitNone
+	case 5:
+		switch {
+		case equalFoldASCII(w, "years"):
+			return unitYear
+		case equalFoldASCII(w, "hours"):
+			return unitHour
+		case equalFoldASCII(w, "month"):
+			return unitMonth
+		case equalFoldASCII(w, "weeks"):
+			return unitWeek
+		case equalFoldASCII(w, "usecs"):
+			return unitMicrosecond
+		case equalFoldASCII(w, "msecs"):
+			return unitMillisecond
+		}
+		return unitNone
+	case 6:
+		switch {
+		case equalFoldASCII(w, "months"):
+			return unitMonth
+		case equalFoldASCII(w, "minute"):
+			return unitMinute
+		case equalFoldASCII(w, "second"):
+			return unitSecond
+		case equalFoldASCII(w, "decade"):
+			return unitDecade
+		}
+		return unitNone
+	case 7:
+		switch {
+		case equalFoldASCII(w, "minutes"):
+			return unitMinute
+		case equalFoldASCII(w, "seconds"):
+			return unitSecond
+		case equalFoldASCII(w, "decades"):
+			return unitDecade
+		case equalFoldASCII(w, "century"):
+			return unitCentury
+		}
+		return unitNone
 	}
 	for _, e := range intervalUnitWords {
-		if equalFoldASCII(w, e.word) {
+		if len(w) == len(e.word) && equalFoldASCII(w, e.word) {
 			return e.unit
 		}
 	}

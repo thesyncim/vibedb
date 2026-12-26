@@ -68,15 +68,21 @@ func JSONBScalars(s string, check func() error) (bool, error) {
 			continue
 		}
 		start := i - 1
-		for i < len(s) && (s[i]-'0' <= 9 || s[i] == '.' || s[i] == '-' || s[i] == '+' || s[i] == 'E' || s[i] == 'e') {
-			if check != nil && i%4096 == 0 {
-				if err := check(); err != nil {
-					return false, err
-				}
+		if check == nil {
+			for i < len(s) && (s[i]-'0' <= 9 || s[i] == '.' || s[i] == '-' || s[i] == '+' || s[i] == 'E' || s[i] == 'e') {
+				i++
 			}
-			i++
+		} else {
+			for i < len(s) && (s[i]-'0' <= 9 || s[i] == '.' || s[i] == '-' || s[i] == '+' || s[i] == 'E' || s[i] == 'e') {
+				if i%4096 == 0 {
+					if err := check(); err != nil {
+						return false, err
+					}
+				}
+				i++
+			}
 		}
-		if ok, err := Numeric(s[start:i], 0, 0, check); !ok || err != nil {
+		if ok, err := numericJSON(s[start:i], check); !ok || err != nil {
 			return false, err
 		}
 	}
@@ -87,13 +93,10 @@ func unicodeEscape(s string) int {
 	if len(s) < 5 {
 		return -1
 	}
-	n := 0
-	for i := 1; i <= 4; i++ {
-		d := hexValue[s[i]]
-		if d == 0 {
-			return -1
-		}
-		n = n*16 + int(d-1)
+	_ = s[4]
+	d0, d1, d2, d3 := hexValue[s[1]]-1, hexValue[s[2]]-1, hexValue[s[3]]-1, hexValue[s[4]]-1
+	if (d0 | d1 | d2 | d3) > 15 {
+		return -1
 	}
-	return n
+	return int(d0)<<12 | int(d1)<<8 | int(d2)<<4 | int(d3)
 }
