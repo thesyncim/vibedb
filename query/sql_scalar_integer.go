@@ -31,7 +31,7 @@ func (r *statementScalar) literalType(s *Statement, v sqlast.Operand) sqlast.SQL
 		if s == nil {
 			return sqlast.SQLTypeUnknown
 		}
-		return s.ParameterType(v.Ordinal).sqlType()
+		return s.ParameterType(v.Ordinal).SQLType()
 	}
 	return sqlast.OperandType(v)
 }

@@ -750,6 +750,11 @@ const (
 	ParamTypeName
 	// ParamTypeBPChar is PostgreSQL's blank-padded character input domain.
 	ParamTypeBPChar
+	// ParamTypeInt2, ParamTypeInt4 and ParamTypeInt8 are PostgreSQL's smallint,
+	// integer and bigint input domains.
+	ParamTypeInt2
+	ParamTypeInt4
+	ParamTypeInt8
 	// ParamTypeOther is a concrete client-declared PostgreSQL input domain the
 	// bounded analyzer does not otherwise model. It is distinct from unknown so
 	// incompatible typed operations fail during analysis instead of Bind.
@@ -757,6 +762,20 @@ const (
 	// ParamTypeInvalid reports an out-of-range parameter index.
 	ParamTypeInvalid
 )
+
+// A ParamType is the [query.ParameterType] of the same value.
+var _ = [1]struct{}{}[ParamType(query.ParameterTypeInvalid)-ParamTypeInvalid]
+
+// Text reports whether t is one of the character types.
+func (t ParamType) Text() bool {
+	return t >= ParamTypeText && t <= ParamTypeBPChar
+}
+
+// Unlike reports whether t is a declared type that is neither boolean nor a
+// character type.
+func (t ParamType) Unlike() bool {
+	return t >= ParamTypeInt2 && t <= ParamTypeOther
+}
 
 func (t ParamType) String() string {
 	switch t {
@@ -772,6 +791,8 @@ func (t ParamType) String() string {
 		return "name"
 	case ParamTypeBPChar:
 		return "character"
+	case ParamTypeInt2, ParamTypeInt4, ParamTypeInt8:
+		return query.ParameterType(t).String()
 	case ParamTypeOther:
 		return "other"
 	default:

@@ -390,6 +390,7 @@ func buildGroupedLeftJoin(
 			Source:   0,
 			Segments: k.inner.Segments,
 			Pos:      k.pos,
+			Type:     k.inner.Type,
 		}
 		derCols[i] = sqlast.ResultColumn{
 			Path:  innerPath,
@@ -402,11 +403,13 @@ func buildGroupedLeftJoin(
 			Source:   0,
 			Segments: k.outer.Segments,
 			Pos:      k.pos,
+			Type:     k.outer.Type,
 		}
 		rightPath := &sqlast.PathExpr{
 			Source:   joinIdx,
 			Segments: []sqlast.Segment{{Key: kAlias}},
 			Pos:      k.pos,
+			Type:     k.inner.Type,
 		}
 		onKeys[i] = sqlast.JoinKeyCond{
 			Left:  outerPath,
@@ -480,6 +483,7 @@ func buildGroupedLeftJoin(
 		Source:   joinIdx,
 		Segments: []sqlast.Segment{{Key: "__dec_v"}},
 		Pos:      pos,
+		Type:     sqlast.AggregateType(plan.agg, pathSQLType(plan.aggCol)),
 	}
 	return tableRef, valPath
 }

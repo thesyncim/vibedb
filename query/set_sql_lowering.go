@@ -328,14 +328,12 @@ func (r *statementSetSQL) prepare(src string) error {
 		if absolute < 0 || absolute >= len(r.parameterTypeHints) {
 			continue
 		}
-		representation := parameterTypeOutputRepresentation(
-			r.parameterTypeHints[absolute],
-		)
-		if representation != OutputJSON {
+		// The client sends every other type as its values are.
+		if hint := r.parameterTypeHints[absolute]; hint == ParameterTypeBool || parameterTypeIsString(hint) {
 			if r.paramTypes == nil {
 				r.paramTypes = make([]OutputRepresentation, r.params)
 			}
-			r.paramTypes[local] = representation
+			r.paramTypes[local] = parameterTypeOutputRepresentation(hint)
 		}
 	}
 	plan := SetTreePlan{}
@@ -871,7 +869,7 @@ func resolveSetSQLParameter(parameterType ParameterType) setSQLResolvedColumn {
 		ParameterTypeName, ParameterTypeBPChar:
 		column.kind, column.representation, column.active =
 			setSQLTextType, parameterTypeOutputRepresentation(parameterType), true
-	case ParameterTypeOther:
+	case ParameterTypeInt2, ParameterTypeInt4, ParameterTypeInt8, ParameterTypeOther:
 		column.kind, column.active = setSQLDynamicType, true
 	}
 	return column

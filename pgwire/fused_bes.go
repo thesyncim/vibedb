@@ -170,7 +170,7 @@ func (s *session) tryFusedBindExecuteSyncRaw(body []byte) (bool, error) {
 		}
 		if i < len(stmt.paramTypes) &&
 			stmt.paramTypes[i] != sqldriver.ParamTypeUnspecified &&
-			stmt.paramTypes[i] != sqldriver.ParamTypeOther {
+			!stmt.paramTypes[i].Unlike() {
 			return false, nil
 		}
 		var declaredOID int32
@@ -256,7 +256,7 @@ func (s *session) tryFusedBindExecuteSyncInline(bindBody, dst []byte, describe b
 		}
 		if i < len(stmt.paramTypes) &&
 			stmt.paramTypes[i] != sqldriver.ParamTypeUnspecified &&
-			stmt.paramTypes[i] != sqldriver.ParamTypeOther {
+			!stmt.paramTypes[i].Unlike() {
 			return dst, false
 		}
 		var declaredOID int32

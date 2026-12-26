@@ -155,23 +155,11 @@ func (s *stmt) applyPreparedParamTypes(statement preparedParameterTyper, base in
 	positioner, hasPositions := statement.(preparedParameterTypePositioner)
 	defaulter, hasTargetDefaults := statement.(preparedParameterTypeTargetDefaulter)
 	for local := range own {
-		var inferred ParamType
-		switch statement.ParameterType(local) {
-		case query.ParameterTypeUnspecified:
+		inferred := ParamType(statement.ParameterType(local))
+		if inferred == ParamTypeUnspecified {
 			continue
-		case query.ParameterTypeBool:
-			inferred = ParamTypeBool
-		case query.ParameterTypeText:
-			inferred = ParamTypeText
-		case query.ParameterTypeVarchar:
-			inferred = ParamTypeVarchar
-		case query.ParameterTypeName:
-			inferred = ParamTypeName
-		case query.ParameterTypeBPChar:
-			inferred = ParamTypeBPChar
-		case query.ParameterTypeOther:
-			inferred = ParamTypeOther
-		default:
+		}
+		if inferred >= ParamTypeInvalid {
 			return fmt.Errorf(
 				"vibedb: query returned invalid type metadata for parameter %d", local+1,
 			)

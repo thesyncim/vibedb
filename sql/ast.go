@@ -1033,7 +1033,8 @@ type Operand struct {
 	// Bool is the value of an OperandBool.
 	Bool bool
 	// Type is the type an explicit cast gave an OperandString; a bare quoted
-	// literal has none and takes the type of what it is compared with.
+	// literal has none and takes the type of what it is compared with. It is the
+	// type of an OperandParam that the client declared as an integer or text.
 	Type SQLType
 	// Ordinal is the 0-based placeholder index of an OperandParam.
 	Ordinal int

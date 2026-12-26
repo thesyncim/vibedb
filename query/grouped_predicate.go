@@ -42,7 +42,7 @@ func stageGroupedScalarPredicate(text string, tree *sqlast.SelectStmt, correlati
 		}
 		name := "__value" + strconv.Itoa(len(paths))
 		input.Columns = append(input.Columns, sqlast.ResultColumn{Path: path, Alias: name, Pos: path.Pos})
-		result := &sqlast.PathExpr{Source: 0, Segments: []sqlast.Segment{{Key: name}}, Pos: path.Pos}
+		result := &sqlast.PathExpr{Source: 0, Segments: []sqlast.Segment{{Key: name}}, Pos: path.Pos, Type: path.Type}
 		paths, mapped = append(paths, path), append(mapped, result)
 		return result
 	}

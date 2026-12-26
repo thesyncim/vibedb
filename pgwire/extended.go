@@ -1262,6 +1262,12 @@ func inferredParameterOID(paramType sqldriver.ParamType) int32 {
 		return oidName
 	case sqldriver.ParamTypeBPChar:
 		return oidBPChar
+	case sqldriver.ParamTypeInt2:
+		return oidInt2
+	case sqldriver.ParamTypeInt4:
+		return oidInt4
+	case sqldriver.ParamTypeInt8:
+		return oidInt8
 	default:
 		return 0
 	}
@@ -1300,7 +1306,7 @@ func declaredParamTypeCompatible(paramType sqldriver.ParamType, oid int32) bool 
 		// one another during common-type selection; numeric, boolean, JSON, and
 		// bytea parameters do not.
 		return isStringParameterOID(oid)
-	case sqldriver.ParamTypeOther:
+	case sqldriver.ParamTypeInt2, sqldriver.ParamTypeInt4, sqldriver.ParamTypeInt8, sqldriver.ParamTypeOther:
 		return oid != 0 && oid != oidUnknown && oid != oidBool &&
 			!isStringParameterOID(oid)
 	default:

@@ -21,6 +21,19 @@ func WalkScalars(root *SelectStmt, visit func(*ScalarExpr) error) error {
 	return w.query(root)
 }
 
+func declaresType(t SQLType) bool { return t.IsInteger() || t == SQLTypeText }
+
+// declareParams gives the parameters of tree's expressions that the client
+// declared as integers or text their type, which makes the type of an expression over
+// them that of the same expression over literals.
+func declareParams(tree *Statement, params []SQLType) error {
+	if !slices.ContainsFunc(params, declaresType) {
+		return nil
+	}
+	w := selectWalk{params: params}
+	return w.statement(tree)
+}
+
 // EachSubquery visits the subqueries in the expressions that [EachExpr] visits
 // in s, but not the queries inside those subqueries.
 func EachSubquery(s *SelectStmt, visit func(*SelectStmt) error) error {
@@ -55,8 +68,10 @@ func unknownKindError(what string, kind uint8) error {
 type selectWalk struct {
 	visit       func(*SelectStmt) error
 	scalars     func(*ScalarExpr) error
-	shallow     bool // stop at each query
-	strict      bool // fail on an unknown kind
+	shallow     bool      // stop at each query
+	strict      bool      // fail on an unknown kind
+	params      []SQLType // gives parameters their type
+	base        int       // the first parameter of the query
 	first       *SelectStmt
 	inlineSeen  [8]*SelectStmt
 	inlineSeenN uint8
@@ -254,6 +269,8 @@ func (w *selectWalk) query(s *SelectStmt) error {
 	if s == nil || !w.markSeen(s) {
 		return nil
 	}
+	w.base += s.ParamBase
+	defer func() { w.base -= s.ParamBase }()
 	if w.visit != nil {
 		if err := w.visit(s); err != nil || w.shallow {
 			return err
@@ -335,6 +352,11 @@ func (w *selectWalk) scalar(e *ScalarExpr) error {
 	if w.scalars != nil {
 		if err := w.scalars(e); err != nil {
 			return err
+		}
+	}
+	if e.Kind == ScalarLiteral && e.Value.Kind == OperandParam {
+		if slot := w.base + e.Value.Ordinal; slot < len(w.params) && declaresType(w.params[slot]) {
+			e.Value.Type = w.params[slot]
 		}
 	}
 	for _, child := range [...]*ScalarExpr{e.Left, e.Right, e.Else} {

@@ -285,7 +285,7 @@ func compileClusterMergePlan(
 			// Do not let a VALUES/target-list default (text) conflict with a
 			// client-declared non-text OID (such as INT4/INT8/FLOAT8).
 			if (st.ParameterTypeTargetDefault(i) || (st == plan.sourceCompiled && isValuesSource)) &&
-				at < len(parameterTypes) && parameterTypes[at] == query.ParameterTypeOther {
+				at < len(parameterTypes) && driver.ParamType(parameterTypes[at]).Unlike() {
 				return
 			}
 			plan.paramTypes[at] = pt

@@ -80,6 +80,9 @@ func (p *simpleShape) scan(text string) bool {
 	}
 	copied := 0       // text up to here is in the shape
 	before := byte(0) // the last byte that is not a space
+	// A number that is an item of ORDER BY or GROUP BY is a column of the
+	// output. by is one more than how deep in parentheses such a list is.
+	depth, by, item := 0, 0, false
 	for i := 0; i < len(text); {
 		c := text[i]
 		switch {
@@ -117,6 +120,10 @@ func (p *simpleShape) scan(text string) bool {
 				}
 				end++
 			}
+			if before == '>' && jsonKey(text[copied:i]) {
+				i = end + 1
+				break
+			}
 			if !p.value(text, copied, shapeValue{at: i, end: end + 1, kind: shapeString}) {
 				return false
 			}
@@ -125,6 +132,10 @@ func (p *simpleShape) scan(text string) bool {
 			end := i + 1
 			for end < len(text) && text[end] >= '0' && text[end] <= '9' {
 				end++
+			}
+			if item || before == '>' && jsonKey(text[copied:i]) {
+				i = end
+				break
 			}
 			if end < len(text) && (shapeWordByte(text[end]) || text[end] == '.') || before == '.' {
 				// Not an integer: it stays in the shape.
@@ -155,15 +166,35 @@ func (p *simpleShape) scan(text string) bool {
 			}
 			i, copied = end, end
 		case shapeWordByte(c):
+			start := i
 			for i++; i < len(text) && shapeWordByte(text[i]); i++ {
 			}
+			if i == start+2 && text[start]|0x20 == 'b' && text[start+1]|0x20 == 'y' {
+				before, by, item = 'y', depth+1, true
+				continue
+			}
 		default:
+			switch c {
+			case '(':
+				depth++
+			case ')':
+				depth--
+			}
 			i++
 		}
 		before = text[i-1]
+		item = before == ',' && by == depth+1
 	}
 	p.text = append(p.text, text[copied:]...)
 	return len(p.values) != 0
+}
+
+// jsonKey reports whether gap ends in -> or ->>, after which a constant is
+// part of the path.
+func jsonKey(gap string) bool {
+	gap = strings.TrimRight(gap, " \t\r\n")
+	return strings.HasSuffix(gap, "->") || strings.HasSuffix(gap, "->>") ||
+		strings.HasSuffix(gap, "#>") || strings.HasSuffix(gap, "#>>")
 }
 
 // negates reports whether the minus that ends gap belongs to the number after
@@ -185,7 +216,7 @@ func (p *simpleShape) value(text string, copied int, v shapeValue) bool {
 }
 
 func startsShape(text string) bool {
-	for _, word := range [...]string{"SELECT", "UPDATE", "INSERT", "DELETE"} {
+	for _, word := range [...]string{"SELECT", "UPDATE", "INSERT", "DELETE", "WITH"} {
 		if len(text) > len(word) && !shapeWordByte(text[len(word)]) && strings.EqualFold(text[:len(word)], word) {
 			return true
 		}
@@ -265,10 +296,22 @@ func (p *simpleShape) parameterized() string {
 	return byteview.String(out)
 }
 
+// placeholders is parameterized as the parser reads it.
+func (p *simpleShape) placeholders() string {
+	out := slices.Clone(p.text)
+	for i, c := range out {
+		if c != 0 && c < shapeKinds {
+			out[i] = '?'
+		}
+	}
+	return byteview.String(out)
+}
+
 // shaped returns the plan of the statements that differ from text only in
 // values, or nil, and leaves the values of text in s.shape.
 func (s *session) shaped(text string) *prepared {
-	if len(s.simpleCache) != 0 && len(text) != 0 && text[0]|0x20 == 's' && s.cachedSimple(text, false) != nil {
+	// A write is rarely sent twice with the same values.
+	if len(s.simpleCache) != 0 && len(text) != 0 && (text[0]|0x20 == 's' || text[0]|0x20 == 'w') && s.cachedSimple(text, false) != nil {
 		return nil
 	}
 	if !s.shape.scan(text) {
@@ -293,19 +336,32 @@ func (s *session) planShape(text string, stmt *prepared) {
 		if s.cachedSimple(byteview.String(p.text), true) != nil {
 			return
 		}
-		if shape := s.prepareShape(); shape == nil {
-			p.refused.add(h)
-		} else if !slices.EqualFunc(shape.cols, stmt.cols, sameColumn) || !s.storeSimple(string(p.text), shape) {
-			p.refused.add(h)
+		// A string has the type of what it is compared with, or is text.
+		for _, strings := range [...]int32{0, oidText} {
+			shape := s.prepareShape(strings)
+			if shape == nil {
+				continue
+			}
+			if slices.EqualFunc(shape.cols, stmt.cols, sameColumn) && s.storeSimple(string(p.text), shape) {
+				return
+			}
 			shape.release()
 		}
+		p.refused.add(h)
 	}
 }
 
 func sameColumn(a, b column) bool { return a == b }
 
-func (s *session) prepareShape() *prepared {
+// prepareShape prepares the shape with strings as the type of its strings.
+func (s *session) prepareShape(strings int32) *prepared {
 	p := &s.shape
+	parser := acquireRowDescParser()
+	defer releaseRowDescParser(parser, len(p.text))
+	var tree sqlast.Statement
+	if parser.ParseStatement(&tree, p.placeholders()) != nil || !p.covers(&tree) {
+		return nil
+	}
 	oids := make([]int32, len(p.values))
 	for i, v := range p.values {
 		switch v.kind {
@@ -313,6 +369,8 @@ func (s *session) prepareShape() *prepared {
 			oids[i] = oidInt4
 		case shapeInt8:
 			oids[i] = oidInt8
+		case shapeString:
+			oids[i] = strings
 		}
 	}
 	stmt, err := s.prepare("", p.parameterized(), oids)
@@ -320,8 +378,7 @@ func (s *session) prepareShape() *prepared {
 		return nil
 	}
 	reuser, ok := stmt.runtime.(BackendStatementParseReuser)
-	parsed, hasTree := stmt.runtime.(interface{ Tree() *sqlast.Statement })
-	if !ok || !hasTree || !reuser.ReusableForParse() || !p.covers(parsed.Tree()) || stmt.wireParams != len(p.values) {
+	if !ok || !reuser.ReusableForParse() || stmt.wireParams != len(p.values) {
 		stmt.release()
 		return nil
 	}
@@ -338,30 +395,40 @@ func (s *session) prepareShape() *prepared {
 // covers reports whether every value of the shape, whose tree has parameters
 // for them, stands where a parameter means what the value does.
 func (p *simpleShape) covers(tree *sqlast.Statement) bool {
-	if tree == nil || tree.Explain {
+	if tree.Explain {
 		return false
 	}
 	n := 0
+	var found [shapeMaxValues]int // where each one is
 	value := func(v *sqlast.Operand) {
-		if v != nil && v.Kind == sqlast.OperandParam {
+		if v != nil && v.Kind == sqlast.OperandParam && n < len(found) && !slices.Contains(found[:n], v.Pos) {
+			found[n] = v.Pos
 			n++
 		}
 	}
-	count := func(v *sqlast.Operand) {
-		if v != nil && v.Kind == sqlast.OperandParam && p.values[v.Ordinal].kind != shapeString {
-			n++
+	strings := slices.ContainsFunc(p.values, func(v shapeValue) bool { return v.kind == shapeString })
+	count := func(q *sqlast.SelectStmt, v *sqlast.Operand) {
+		// The ordinals of a subquery are its own.
+		if v != nil && (!strings || q == tree.Select && v.Kind == sqlast.OperandParam && p.values[v.Ordinal].kind != shapeString) {
+			value(v)
 		}
 	}
 	var predicate func(e *sqlast.Expr)
 	var scalar func(e *sqlast.ScalarExpr)
 	scalar = func(e *sqlast.ScalarExpr) {
-		switch {
-		case e == nil:
-		case e.Kind == sqlast.ScalarLiteral:
+		if e == nil {
+			return
+		}
+		if e.Kind == sqlast.ScalarLiteral {
 			value(&e.Value)
-		case e.Kind == sqlast.ScalarBinary && e.Op <= sqlast.ScalarModulo:
-			scalar(e.Left)
-			scalar(e.Right)
+		}
+		scalar(e.Left)
+		scalar(e.Right)
+		scalar(e.Else)
+		for i := range e.Whens {
+			predicate(e.Whens[i].Predicate)
+			scalar(e.Whens[i].Match)
+			scalar(e.Whens[i].Result)
 		}
 	}
 	predicate = func(e *sqlast.Expr) {
@@ -369,15 +436,16 @@ func (p *simpleShape) covers(tree *sqlast.Statement) bool {
 			return
 		}
 		switch e.Kind {
-		case sqlast.ExprCompare, sqlast.ExprBetween, sqlast.ExprIn:
+		case sqlast.ExprCompare, sqlast.ExprBetween, sqlast.ExprIn, sqlast.ExprLike:
 			value(&e.Value)
 			for i := range e.List {
 				value(&e.List[i])
 			}
-		case sqlast.ExprAnd, sqlast.ExprOr, sqlast.ExprNot:
-			for _, kid := range e.Kids {
-				predicate(kid)
-			}
+		}
+		scalar(e.ScalarLeft)
+		scalar(e.ScalarRight)
+		for _, kid := range e.Kids {
+			predicate(kid)
 		}
 	}
 	assign := func(set []sqlast.UpdateAssignment) {
@@ -389,16 +457,28 @@ func (p *simpleShape) covers(tree *sqlast.Statement) bool {
 			}
 		}
 	}
-	block := func(q *sqlast.SelectStmt) {
-		if q != nil && q.Set == nil {
+	block := func(q *sqlast.SelectStmt) error {
+		if q.Set == nil {
+			for i := range q.Columns {
+				scalar(q.Columns[i].Scalar)
+				predicate(q.Columns[i].AggFilter)
+			}
+			for i := range q.From {
+				if on := q.From[i].On; on != nil {
+					predicate(on.Expr)
+				}
+			}
 			predicate(q.Where)
-			count(q.Limit)
-			count(q.Offset)
+			predicate(q.Having)
+			count(q, q.Limit)
+			count(q, q.Offset)
 		}
+		return nil
+	}
+	if sqlast.WalkStatementSelects(tree, block) != nil {
+		return false
 	}
 	switch tree.Kind {
-	case sqlast.KindSelect:
-		block(tree.Select)
 	case sqlast.KindInsert:
 		if in := tree.Insert; in.Source == nil && len(in.Columns) != 0 {
 			for i := range in.Rows {
@@ -409,12 +489,13 @@ func (p *simpleShape) covers(tree *sqlast.Statement) bool {
 					value(&in.Rows[i].Values[j])
 				}
 			}
+			if up := in.OnConflictUpdate; up != nil {
+				assign(up.Assignments)
+				predicate(up.Where)
+			}
 		}
 	case sqlast.KindUpdate:
 		assign(tree.Update.Assignments)
-		block(tree.Update.Filter)
-	case sqlast.KindDelete:
-		block(tree.Delete.Filter)
 	}
 	return n == len(p.values)
 }
