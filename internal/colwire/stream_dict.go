@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -211,9 +212,10 @@ func (e *StreamDictEncoder) rollback(baseCount, baseDataLen int) {
 }
 
 func (e *StreamDictEncoder) intern(raw []byte) (uint32, bool) {
+	h := streamDictHash64(raw)
 	if len(e.ends) > 0 && len(e.slots) > 0 {
 		mask := uint64(len(e.slots) - 1)
-		slot := streamDictFNV64(raw) & mask
+		slot := h & mask
 		for {
 			v := e.slots[slot]
 			if v == 0 {
@@ -229,6 +231,13 @@ func (e *StreamDictEncoder) intern(raw []byte) (uint32, bool) {
 			}
 			slot = (slot + 1) & mask
 		}
+		if len(e.ends) < e.maxEntries && (len(e.ends)+1)*2 <= len(e.slots) {
+			id := uint32(len(e.ends))
+			e.data = append(e.data, raw...)
+			e.ends = append(e.ends, uint32(len(e.data)))
+			e.slots[slot] = int32(id) + 1
+			return id, true
+		}
 	}
 	if len(e.ends) >= e.maxEntries {
 		return 0, false
@@ -239,7 +248,7 @@ func (e *StreamDictEncoder) intern(raw []byte) (uint32, bool) {
 	if len(e.slots) == 0 || len(e.ends)*2 > len(e.slots) {
 		e.rehash(len(e.ends))
 	} else {
-		e.insertSlot(raw, id)
+		e.insertSlotHash(h, id)
 	}
 	return id, true
 }
@@ -262,8 +271,12 @@ func (e *StreamDictEncoder) rehash(need int) {
 }
 
 func (e *StreamDictEncoder) insertSlot(raw []byte, id uint32) {
+	e.insertSlotHash(streamDictHash64(raw), id)
+}
+
+func (e *StreamDictEncoder) insertSlotHash(h uint64, id uint32) {
 	mask := uint64(len(e.slots) - 1)
-	slot := streamDictFNV64(raw) & mask
+	slot := h & mask
 	for {
 		if e.slots[slot] == 0 {
 			e.slots[slot] = int32(id) + 1
@@ -539,19 +552,19 @@ func EncodeALPDecimalWireInto(dst []byte, rows [][]byte, sc *StreamDictScratch) 
 }
 
 func appendCSW1Frame(dst []byte, kind uint8, rows int, payload []byte) []byte {
+	total := structuralWireHeaderBytes + len(payload) + streamDictCRCBytes
 	start := len(dst)
-	var hdr [structuralWireHeaderBytes]byte
-	copy(hdr[:4], structuralWireMagic)
-	binary.LittleEndian.PutUint16(hdr[4:6], structuralWireVersion)
-	hdr[6] = kind
-	hdr[7] = 0
-	binary.LittleEndian.PutUint32(hdr[8:12], uint32(rows))
-	dst = append(dst, hdr[:]...)
-	dst = append(dst, payload...)
-	crc := storeio.PageChecksum(dst[start:])
-	var crcBuf [streamDictCRCBytes]byte
-	binary.LittleEndian.PutUint32(crcBuf[:], crc)
-	return append(dst, crcBuf[:]...)
+	dst = slices.Grow(dst, total)[:start+total]
+	copy(dst[start:start+4], structuralWireMagic)
+	binary.LittleEndian.PutUint16(dst[start+4:start+6], structuralWireVersion)
+	dst[start+6] = kind
+	dst[start+7] = 0
+	binary.LittleEndian.PutUint32(dst[start+8:start+12], uint32(rows))
+	bodyEnd := start + structuralWireHeaderBytes + len(payload)
+	copy(dst[start+structuralWireHeaderBytes:bodyEnd], payload)
+	crc := storeio.PageChecksum(dst[start:bodyEnd])
+	binary.LittleEndian.PutUint32(dst[bodyEnd:], crc)
+	return dst
 }
 
 // OpenALPWire validates CRC32C, CSW1 framing, and the inner ALP1 block,
@@ -661,34 +674,49 @@ func appendBitPackedU32(dst []byte, ids []uint32, width uint8) []byte {
 	if len(ids) == 0 || width == 0 {
 		return dst
 	}
-	if width == 8 {
-		for _, id := range ids {
-			dst = append(dst, byte(id))
+	need := bitPackedByteLen(len(ids), width)
+	start := len(dst)
+	dst = slices.Grow(dst, need)[:start+need]
+	out := dst[start : start+need]
+	switch width {
+	case 8:
+		for i, id := range ids {
+			out[i] = byte(id)
 		}
 		return dst
-	}
-	if width == 16 {
-		var buf [2]byte
-		for _, id := range ids {
-			binary.LittleEndian.PutUint16(buf[:], uint16(id))
-			dst = append(dst, buf[:]...)
+	case 16:
+		for i, id := range ids {
+			binary.LittleEndian.PutUint16(out[i*2:], uint16(id))
+		}
+		return dst
+	case 32:
+		for i, id := range ids {
+			binary.LittleEndian.PutUint32(out[i*4:], id)
 		}
 		return dst
 	}
 	var acc uint64
 	var accBits uint
 	w := uint(width)
+	pos := 0
 	for _, id := range ids {
 		acc |= uint64(id) << accBits
 		accBits += w
-		for accBits >= 8 {
-			dst = append(dst, byte(acc))
-			acc >>= 8
-			accBits -= 8
+		if accBits >= 32 && pos+4 <= need {
+			binary.LittleEndian.PutUint32(out[pos:], uint32(acc))
+			pos += 4
+			acc >>= 32
+			accBits -= 32
 		}
 	}
-	if accBits > 0 {
-		dst = append(dst, byte(acc))
+	for accBits > 0 && pos < need {
+		out[pos] = byte(acc)
+		pos++
+		acc >>= 8
+		if accBits <= 8 {
+			break
+		}
+		accBits -= 8
 	}
 	return dst
 }
@@ -704,7 +732,8 @@ func unpackBitPackedU32(dst []uint32, src []byte, width uint8, maxExclusive uint
 		clear(dst)
 		return nil
 	}
-	if width == 8 {
+	switch width {
+	case 8:
 		for i, b := range src {
 			id := uint32(b)
 			if id >= maxExclusive {
@@ -713,8 +742,7 @@ func unpackBitPackedU32(dst []uint32, src []byte, width uint8, maxExclusive uint
 			dst[i] = id
 		}
 		return nil
-	}
-	if width == 16 {
+	case 16:
 		for i := range dst {
 			id := uint32(binary.LittleEndian.Uint16(src[i*2:]))
 			if id >= maxExclusive {
@@ -723,47 +751,64 @@ func unpackBitPackedU32(dst []uint32, src []byte, width uint8, maxExclusive uint
 			dst[i] = id
 		}
 		return nil
-	}
-	var acc uint64
-	var accBits uint
-	pos := 0
-	w := uint(width)
-	mask := (uint64(1) << w) - 1
-	for i := range dst {
-		for accBits < w {
-			if pos >= len(src) {
-				return ErrStreamDictCorrupt
+	case 32:
+		for i := range dst {
+			id := binary.LittleEndian.Uint32(src[i*4:])
+			if id >= maxExclusive {
+				return ErrStreamDictID
 			}
-			acc |= uint64(src[pos]) << accBits
-			accBits += 8
-			pos++
+			dst[i] = id
 		}
-		id := uint32(acc & mask)
+		return nil
+	}
+	w := uint(width)
+	mask := uint32((uint64(1) << w) - 1)
+	var bitPos uint64
+	srcLen := len(src)
+	i := 0
+	var badID uint32
+	for i < len(dst) {
+		bytePos := int(bitPos >> 3)
+		if bytePos+8 > srcLen {
+			break
+		}
+		id := uint32(binary.LittleEndian.Uint64(src[bytePos:])>>uint(bitPos&7)) & mask
+		if id >= maxExclusive {
+			badID = 1
+			break
+		}
+		dst[i] = id
+		bitPos += uint64(w)
+		i++
+	}
+	if badID != 0 {
+		return ErrStreamDictID
+	}
+	for ; i < len(dst); i++ {
+		bytePos := int(bitPos >> 3)
+		shift := uint(bitPos & 7)
+		var v uint64
+		for k := 0; k < 8 && bytePos+k < srcLen; k++ {
+			v |= uint64(src[bytePos+k]) << (uint(k) * 8)
+		}
+		id := uint32(v>>shift) & mask
 		if id >= maxExclusive {
 			return ErrStreamDictID
 		}
 		dst[i] = id
-		acc >>= w
-		accBits -= w
+		bitPos += uint64(w)
 	}
 	// Reject nonzero padding bits in the final byte (fail-closed canonical encoding).
-	if acc != 0 {
-		return ErrStreamDictCorrupt
+	if rem := uint(bitPos & 7); rem != 0 && srcLen > 0 {
+		if src[srcLen-1]>>rem != 0 {
+			return ErrStreamDictCorrupt
+		}
 	}
 	return nil
 }
 
-func streamDictFNV64(data []byte) uint64 {
-	const (
-		offset = 14695981039346656037
-		prime  = 1099511628211
-	)
-	h := uint64(offset)
-	for _, b := range data {
-		h ^= uint64(b)
-		h *= prime
-	}
-	return h
+func streamDictHash64(data []byte) uint64 {
+	return hashBytes(data, 0x517cc1b727220a95)
 }
 
 func streamDictNextPow2(n int) int {

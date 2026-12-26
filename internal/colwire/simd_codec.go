@@ -224,9 +224,7 @@ func finishFORDeltaEncode(dst []byte, base uint64, scratch []uint64, orAll uint6
 	binary.LittleEndian.PutUint64(dst[start:start+8], base)
 	dst[start+8] = bw
 	if bw > 0 {
-		if !bitpackEncodeU64Impl(dst[start+9:start+total], scratch, bw) {
-			return dst[:start], scratch, 0, false
-		}
+		bitpackEncodeU64Unchecked(dst[start+9:start+total], scratch, bw)
 	}
 	return dst, scratch, bw, true
 }
@@ -267,13 +265,74 @@ func FORDeltaDecodeI64Into(dst []int64, src []byte, count int, scratch []uint64)
 		}
 		return dst, scratch[:0], true
 	}
+	packed := src[9 : 9+need]
+	cur := base
+	switch bw {
+	case 8:
+		for i, b := range packed[:deltas] {
+			z := uint64(b)
+			cur += uint64(int64(z>>1) ^ -int64(z&1))
+			dst[i+1] = int64(cur)
+		}
+		return dst, scratch, true
+	case 16:
+		for i := range deltas {
+			z := uint64(binary.LittleEndian.Uint16(packed[i*2:]))
+			cur += uint64(int64(z>>1) ^ -int64(z&1))
+			dst[i+1] = int64(cur)
+		}
+		return dst, scratch, true
+	case 32:
+		for i := range deltas {
+			z := uint64(binary.LittleEndian.Uint32(packed[i*4:]))
+			cur += uint64(int64(z>>1) ^ -int64(z&1))
+			dst[i+1] = int64(cur)
+		}
+		return dst, scratch, true
+	case 64:
+		for i := range deltas {
+			z := binary.LittleEndian.Uint64(packed[i*8:])
+			cur += uint64(int64(z>>1) ^ -int64(z&1))
+			dst[i+1] = int64(cur)
+		}
+		return dst, scratch, true
+	}
+	if bw <= 57 {
+		mask := (uint64(1) << bw) - 1
+		var bitPos uint64
+		srcLen := len(packed)
+		i := 0
+		for i < deltas {
+			bytePos := int(bitPos >> 3)
+			if bytePos+8 > srcLen {
+				break
+			}
+			z := (binary.LittleEndian.Uint64(packed[bytePos:]) >> uint(bitPos&7)) & mask
+			cur += uint64(int64(z>>1) ^ -int64(z&1))
+			dst[i+1] = int64(cur)
+			bitPos += uint64(bw)
+			i++
+		}
+		for ; i < deltas; i++ {
+			bytePos := int(bitPos >> 3)
+			shift := uint(bitPos & 7)
+			var v uint64
+			for k := 0; k < 8 && bytePos+k < srcLen; k++ {
+				v |= uint64(packed[bytePos+k]) << (uint(k) * 8)
+			}
+			z := (v >> shift) & mask
+			cur += uint64(int64(z>>1) ^ -int64(z&1))
+			dst[i+1] = int64(cur)
+			bitPos += uint64(bw)
+		}
+		return dst, scratch, true
+	}
 	if cap(scratch) < deltas {
 		scratch = make([]uint64, deltas)
 	} else {
 		scratch = scratch[:deltas]
 	}
-	bitpackDecodeU64Impl(scratch, src[9:9+need], bw)
-	cur := base
+	bitpackDecodeU64Impl(scratch, packed, bw)
 	for i, z := range scratch {
 		d := uint64(int64(z>>1) ^ -int64(z&1))
 		cur += d
@@ -335,7 +394,29 @@ func FindJSONEscape(b []byte) int {
 }
 
 func findJSONEscapeScalar(b []byte) int {
-	for i, c := range b {
+	const (
+		ones   = 0x0101010101010101
+		highs  = 0x8080808080808080
+		loMask = 0x7f7f7f7f7f7f7f7f
+		add20  = 0x6060606060606060
+		quotes = ones * '"'
+		backs  = ones * '\\'
+	)
+	i := 0
+	for len(b)-i >= 8 {
+		w := binary.LittleEndian.Uint64(b[i:])
+		// Unsigned byte < 0x20: (b&0x7f)+0x60 < 0x80 and b < 0x80 (no inter-byte carry).
+		ctrl := ^((w & loMask) + add20) &^ w
+		q := w ^ quotes
+		bk := w ^ backs
+		m := (ctrl | (q-ones)&^q | (bk-ones)&^bk) & highs
+		if m != 0 {
+			return i + bits.TrailingZeros64(m)>>3
+		}
+		i += 8
+	}
+	for ; i < len(b); i++ {
+		c := b[i]
 		if c < 0x20 || c == '"' || c == '\\' {
 			return i
 		}
@@ -345,9 +426,19 @@ func findJSONEscapeScalar(b []byte) int {
 
 // PopCountBits returns the total number of set bits in bm.
 func PopCountBits(bm []uint64) int {
+	return popCountBitsImpl(bm)
+}
+
+func popCountBitsScalar(bm []uint64) int {
 	total := 0
-	for _, w := range bm {
-		total += bits.OnesCount64(w)
+	i := 0
+	for len(bm)-i >= 4 {
+		total += bits.OnesCount64(bm[i]) + bits.OnesCount64(bm[i+1]) +
+			bits.OnesCount64(bm[i+2]) + bits.OnesCount64(bm[i+3])
+		i += 4
+	}
+	for ; i < len(bm); i++ {
+		total += bits.OnesCount64(bm[i])
 	}
 	return total
 }
@@ -379,17 +470,50 @@ func BitmapFilterIndicesInto(dst []uint32, bm []uint64, n int) []uint32 {
 }
 
 func bitmapAndNotScalar(dst, a, b []uint64) {
-	for i := range dst {
+	i := 0
+	for len(dst)-i >= 4 {
+		dst[i] = a[i] &^ b[i]
+		dst[i+1] = a[i+1] &^ b[i+1]
+		dst[i+2] = a[i+2] &^ b[i+2]
+		dst[i+3] = a[i+3] &^ b[i+3]
+		i += 4
+	}
+	for ; i < len(dst); i++ {
 		dst[i] = a[i] &^ b[i]
 	}
 }
 
 func bitmapFilterIndicesScalar(out []uint32, bm []uint64, n int) []uint32 {
-	for wi, w := range bm {
+	words := len(bm)
+	i := 0
+	for words-i >= 4 {
+		if (bm[i] | bm[i+1] | bm[i+2] | bm[i+3]) == 0 {
+			i += 4
+			continue
+		}
+		for k := range 4 {
+			w := bm[i+k]
+			if w == 0 {
+				continue
+			}
+			base := (i + k) << 6
+			if base+64 > n {
+				w &= (uint64(1) << uint(n-base)) - 1
+			}
+			for w != 0 {
+				tz := bits.TrailingZeros64(w)
+				out = append(out, uint32(base+tz))
+				w &= w - 1
+			}
+		}
+		i += 4
+	}
+	for ; i < words; i++ {
+		w := bm[i]
 		if w == 0 {
 			continue
 		}
-		base := wi << 6
+		base := i << 6
 		if base+64 > n {
 			w &= (uint64(1) << uint(n-base)) - 1
 		}
@@ -404,49 +528,65 @@ func bitmapFilterIndicesScalar(out []uint32, bm []uint64, n int) []uint32 {
 
 func bitpackEncodeU64Scalar(out []byte, vals []uint64, bw uint8) bool {
 	if bw < 64 {
-		limit := uint64(1) << bw
-		for _, v := range vals {
-			if v >= limit {
-				return false
-			}
+		var orAll uint64
+		i := 0
+		for len(vals)-i >= 4 {
+			orAll |= vals[i] | vals[i+1] | vals[i+2] | vals[i+3]
+			i += 4
+		}
+		for ; i < len(vals); i++ {
+			orAll |= vals[i]
+		}
+		if orAll >= (uint64(1) << bw) {
+			return false
 		}
 	}
+	bitpackEncodeU64Unchecked(out, vals, bw)
+	return true
+}
+
+func bitpackEncodeU64Unchecked(out []byte, vals []uint64, bw uint8) {
 	switch bw {
 	case 8:
 		for i, v := range vals {
 			out[i] = byte(v)
 		}
-		return true
+		return
 	case 16:
 		for i, v := range vals {
 			binary.LittleEndian.PutUint16(out[i*2:], uint16(v))
 		}
-		return true
+		return
 	case 32:
 		for i, v := range vals {
 			binary.LittleEndian.PutUint32(out[i*4:], uint32(v))
 		}
-		return true
+		return
 	case 64:
 		for i, v := range vals {
 			binary.LittleEndian.PutUint64(out[i*8:], v)
 		}
-		return true
+		return
 	}
 	var acc uint64
 	var accBits uint8
 	pos := 0
+	outLen := len(out)
 	for _, v := range vals {
 		acc |= v << accBits
 		total := accBits + bw
-		for total >= 8 {
-			out[pos] = byte(acc)
-			pos++
-			acc >>= 8
-			total -= 8
-		}
-		if accBits+bw >= 64 {
-			rem := accBits + bw - 64
+		if total >= 64 {
+			if pos+8 <= outLen {
+				binary.LittleEndian.PutUint64(out[pos:], acc)
+				pos += 8
+			} else {
+				for k := pos; k < outLen; k++ {
+					out[k] = byte(acc)
+					acc >>= 8
+				}
+				pos = outLen
+			}
+			rem := total - 64
 			if rem > 0 {
 				acc = v >> (bw - rem)
 			} else {
@@ -456,16 +596,38 @@ func bitpackEncodeU64Scalar(out []byte, vals []uint64, bw uint8) bool {
 			continue
 		}
 		accBits = total
+		if accBits >= 8 && pos+8 <= outLen {
+			// Accumulate until >=64 bits when 8 bytes remain for one LE word store.
+			continue
+		}
+		for accBits >= 8 {
+			out[pos] = byte(acc)
+			pos++
+			acc >>= 8
+			accBits -= 8
+		}
 	}
-	if accBits > 0 {
+	for accBits > 0 && pos < outLen {
 		out[pos] = byte(acc)
+		pos++
+		acc >>= 8
+		if accBits <= 8 {
+			break
+		}
+		accBits -= 8
 	}
-	return true
 }
 
 func countSetBits(bitmap []byte) int {
 	total := 0
 	i := 0
+	for len(bitmap)-i >= 32 {
+		total += bits.OnesCount64(binary.LittleEndian.Uint64(bitmap[i:])) +
+			bits.OnesCount64(binary.LittleEndian.Uint64(bitmap[i+8:])) +
+			bits.OnesCount64(binary.LittleEndian.Uint64(bitmap[i+16:])) +
+			bits.OnesCount64(binary.LittleEndian.Uint64(bitmap[i+24:]))
+		i += 32
+	}
 	for len(bitmap)-i >= 8 {
 		total += bits.OnesCount64(binary.LittleEndian.Uint64(bitmap[i:]))
 		i += 8
@@ -559,19 +721,42 @@ func bitpackDecodeU64Scalar(dst []uint64, src []byte, bw uint8) {
 	mask := (uint64(1) << bw) - 1
 	var bitPos uint64
 	srcLen := len(src)
-	for i := range dst {
+	i := 0
+	if bw <= 57 {
+		for i < len(dst) {
+			bytePos := int(bitPos >> 3)
+			if bytePos+8 > srcLen {
+				break
+			}
+			dst[i] = (binary.LittleEndian.Uint64(src[bytePos:]) >> uint(bitPos&7)) & mask
+			bitPos += uint64(bw)
+			i++
+		}
+	} else {
+		for i < len(dst) {
+			bytePos := int(bitPos >> 3)
+			if bytePos+9 > srcLen {
+				break
+			}
+			shift := uint(bitPos & 7)
+			v := binary.LittleEndian.Uint64(src[bytePos:]) >> shift
+			if shift+uint(bw) > 64 {
+				v |= uint64(src[bytePos+8]) << (64 - shift)
+			}
+			dst[i] = v & mask
+			bitPos += uint64(bw)
+			i++
+		}
+	}
+	for ; i < len(dst); i++ {
 		bytePos := int(bitPos >> 3)
 		shift := uint(bitPos & 7)
 		var v uint64
-		if bytePos+8 <= srcLen {
-			v = binary.LittleEndian.Uint64(src[bytePos:]) >> shift
-		} else {
-			for k := 0; k < 8 && bytePos+k < srcLen; k++ {
-				v |= uint64(src[bytePos+k]) << (uint(k) * 8)
-			}
-			v >>= shift
+		for k := 0; k < 8 && bytePos+k < srcLen; k++ {
+			v |= uint64(src[bytePos+k]) << (uint(k) * 8)
 		}
-		if shift+uint(bw) > 64 {
+		v >>= shift
+		if shift+uint(bw) > 64 && bytePos+8 < srcLen {
 			v |= uint64(src[bytePos+8]) << (64 - shift)
 		}
 		dst[i] = v & mask
@@ -581,11 +766,17 @@ func bitpackDecodeU64Scalar(dst []uint64, src []byte, bw uint8) {
 
 func bitpackEncodeU32Scalar(out []byte, vals []uint32, bw uint8) bool {
 	if bw < 32 {
-		limit := uint32(1) << bw
-		for _, v := range vals {
-			if v >= limit {
-				return false
-			}
+		var orAll uint32
+		i := 0
+		for len(vals)-i >= 4 {
+			orAll |= vals[i] | vals[i+1] | vals[i+2] | vals[i+3]
+			i += 4
+		}
+		for ; i < len(vals); i++ {
+			orAll |= vals[i]
+		}
+		if orAll >= (uint32(1) << bw) {
+			return false
 		}
 	}
 	switch bw {
@@ -608,18 +799,25 @@ func bitpackEncodeU32Scalar(out []byte, vals []uint32, bw uint8) bool {
 	var acc uint64
 	var accBits uint8
 	pos := 0
+	outLen := len(out)
 	for _, v := range vals {
 		acc |= uint64(v) << accBits
 		accBits += bw
-		for accBits >= 8 {
-			out[pos] = byte(acc)
-			pos++
-			acc >>= 8
-			accBits -= 8
+		if accBits >= 32 && pos+4 <= outLen {
+			binary.LittleEndian.PutUint32(out[pos:], uint32(acc))
+			pos += 4
+			acc >>= 32
+			accBits -= 32
 		}
 	}
-	if accBits > 0 {
+	for accBits > 0 && pos < outLen {
 		out[pos] = byte(acc)
+		pos++
+		acc >>= 8
+		if accBits <= 8 {
+			break
+		}
+		accBits -= 8
 	}
 	return true
 }
@@ -645,19 +843,24 @@ func bitpackDecodeU32Scalar(dst []uint32, src []byte, bw uint8) {
 	mask := uint32((uint64(1) << bw) - 1)
 	var bitPos uint64
 	srcLen := len(src)
-	for i := range dst {
+	i := 0
+	for i < len(dst) {
+		bytePos := int(bitPos >> 3)
+		if bytePos+8 > srcLen {
+			break
+		}
+		dst[i] = uint32(binary.LittleEndian.Uint64(src[bytePos:])>>uint(bitPos&7)) & mask
+		bitPos += uint64(bw)
+		i++
+	}
+	for ; i < len(dst); i++ {
 		bytePos := int(bitPos >> 3)
 		shift := uint(bitPos & 7)
 		var v uint64
-		if bytePos+8 <= srcLen {
-			v = binary.LittleEndian.Uint64(src[bytePos:]) >> shift
-		} else {
-			for k := 0; k < 8 && bytePos+k < srcLen; k++ {
-				v |= uint64(src[bytePos+k]) << (uint(k) * 8)
-			}
-			v >>= shift
+		for k := 0; k < 8 && bytePos+k < srcLen; k++ {
+			v |= uint64(src[bytePos+k]) << (uint(k) * 8)
 		}
-		dst[i] = uint32(v) & mask
+		dst[i] = uint32(v>>shift) & mask
 		bitPos += uint64(bw)
 	}
 }

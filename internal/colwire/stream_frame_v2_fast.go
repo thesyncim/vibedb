@@ -413,7 +413,7 @@ func tryAppendTimestampUTCCSW1Fast(dst []byte, rows [][]byte, fs *csb2FastScratc
 			return dst, false
 		}
 		var secNanos int64
-		if haveSec && string(s[:19]) == string(lastSec[:]) {
+		if haveSec && eq19(s, lastSec[:]) {
 			secNanos = lastSecNanos
 		} else {
 			if s[4] != '-' || s[7] != '-' || s[13] != ':' || s[16] != ':' {
@@ -685,9 +685,15 @@ func tryAppendDecimalFORCSW1Fast(dst []byte, rows [][]byte, fs *csb2FastScratch)
 	binary.LittleEndian.PutUint64(hdr[30:38], uint64(minV))
 	binary.LittleEndian.PutUint64(hdr[38:46], uint64(maxV))
 	dst = append(dst, hdr[:]...)
-	fs.packed = columnbatch.PackFORInt64(fs.packed[:0], vals, minV, bw)
-	dst = append(dst, fs.packed...)
+	dst = columnbatch.PackFORInt64(dst, vals, minV, bw)
 	return appendCSW1Wrap(dst, CSWKindALPDecimal, n, start), true
+}
+
+func eq19(a, b []byte) bool {
+	return binary.LittleEndian.Uint64(a[0:8]) == binary.LittleEndian.Uint64(b[0:8]) &&
+		binary.LittleEndian.Uint64(a[8:16]) == binary.LittleEndian.Uint64(b[8:16]) &&
+		binary.LittleEndian.Uint16(a[16:18]) == binary.LittleEndian.Uint16(b[16:18]) &&
+		a[18] == b[18]
 }
 
 const (

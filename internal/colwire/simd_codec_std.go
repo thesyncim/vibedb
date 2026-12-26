@@ -9,4 +9,5 @@ var (
 	findJSONEscapeImpl      = findJSONEscapeScalar
 	bitmapAndNotImpl        = bitmapAndNotScalar
 	bitmapFilterIndicesImpl = bitmapFilterIndicesScalar
+	popCountBitsImpl        = popCountBitsScalar
 )

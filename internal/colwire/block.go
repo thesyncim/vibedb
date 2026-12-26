@@ -288,9 +288,10 @@ func (e *Encoder) AppendKeptBlocks(rows, kept int, keep []uint64, blocks []store
 		return
 	}
 	keptIdxValid := false
+	singleOut := len(outputs) == 1
 	for col, field := range outputs {
 		blk := &blocks[field]
-		if blk.Count != 0 && blk.Nulls == nil && !keptIdxValid {
+		if blk.Count != 0 && blk.Nulls == nil && !keptIdxValid && !singleOut {
 			e.keptIdx = BitmapFilterIndicesInto(e.keptIdx, keep, rows)
 			keptIdxValid = true
 		}
@@ -312,7 +313,18 @@ func (e *Encoder) keepBlock(block *storeio.ColumnBlock, rows, kept int, keep []u
 	*k = *block
 	if block.Nulls == nil {
 		if !keptIdxValid {
-			e.keptIdx = BitmapFilterIndicesInto(e.keptIdx, keep, rows)
+			words := (rows + 63) >> 6
+			switch block.Kind {
+			case storeio.ColumnBlockInts, storeio.ColumnBlockDigits:
+				ints = copyKeptDenseValues(ints, block.Ints, kept, keep[:words])
+			case storeio.ColumnBlockDict:
+				codes = copyKeptDenseValues(codes, block.Codes, kept, keep[:words])
+			default:
+				spans = copyKeptDenseValues(spans, block.Spans, kept, keep[:words])
+			}
+			k.Ints, k.Codes, k.Spans, k.Count = ints, codes, spans, len(ints)+len(codes)+len(spans)
+			k.Nulls = nil
+			return
 		}
 		idx := e.keptIdx
 		switch block.Kind {
@@ -353,6 +365,22 @@ func (e *Encoder) keepBlock(block *storeio.ColumnBlock, rows, kept int, keep []u
 	}
 	k.Ints, k.Codes, k.Spans, k.Count = ints, codes, spans, len(ints)+len(codes)+len(spans)
 	k.Nulls, e.keptNulls = nulls, nulls
+}
+
+func copyKeptDenseValues[T any](dst, src []T, kept int, keep []uint64) []T {
+	dst = slices.Grow(dst, kept)
+	base := len(dst)
+	out := dst[:base+kept]
+	pos := base
+	rowBase := 0
+	for _, wanted := range keep {
+		for left := wanted; left != 0; left &= left - 1 {
+			out[pos] = src[rowBase+bits.TrailingZeros64(left)]
+			pos++
+		}
+		rowBase += 64
+	}
+	return out[:pos]
 }
 
 func copyKeptNullValues[T any](dst, src []T, kept int, keep, nulls, outNulls []uint64) []T {
