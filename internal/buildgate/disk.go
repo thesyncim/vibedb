@@ -1,7 +1,6 @@
 package buildgate
 
 import (
-	"encoding/binary"
 	"errors"
 	"math"
 )
@@ -33,11 +32,7 @@ func AppendDiskIdentity(dst []byte, identity DiskIdentity) ([]byte, error) {
 	start := len(dst)
 	dst = append(dst, make([]byte, DiskIdentityBytes)...)
 	copy(dst[start:start+len(identity.Grammar)], identity.Grammar[:])
-	at := start + len(identity.Grammar)
-	for _, word := range identity.Required {
-		binary.BigEndian.PutUint64(dst[at:at+8], word)
-		at += 8
-	}
+	appendCapabilitySet(dst[start+len(identity.Grammar):], identity.Required)
 	return dst, nil
 }
 
@@ -49,11 +44,7 @@ func OpenDiskIdentity(raw []byte) (DiskIdentity, error) {
 	}
 	var identity DiskIdentity
 	copy(identity.Grammar[:], raw[:len(identity.Grammar)])
-	at := len(identity.Grammar)
-	for index := range identity.Required {
-		identity.Required[index] = binary.BigEndian.Uint64(raw[at : at+8])
-		at += 8
-	}
+	identity.Required = openCapabilitySet(raw[len(identity.Grammar):])
 	if !identity.Valid() {
 		return DiskIdentity{}, ErrInvalidDiskIdentity
 	}

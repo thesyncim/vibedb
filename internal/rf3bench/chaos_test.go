@@ -46,22 +46,25 @@ func TestWriteChaosTSVCanonicalRawOutcomes(t *testing.T) {
 func TestChaosReportRejectsFalsePassingClaims(t *testing.T) {
 	base := ChaosReport{TimeoutNS: 1, Runs: []ChaosRun{{Ordinal: 1, ElapsedNS: 1,
 		ExitCode: 0, ExactRun: true, QualificationExact: true, Qualification: validQualification(), Passed: true}}}
-	for name, mutate := range map[string]func(*ChaosReport){
-		"missing timeout":               func(report *ChaosReport) { report.TimeoutNS = 0 },
-		"wrong ordinal":                 func(report *ChaosReport) { report.Runs[0].Ordinal = 2 },
-		"passing timeout":               func(report *ChaosReport) { report.Runs[0].TimedOut = true },
-		"passing nonzero":               func(report *ChaosReport) { report.Runs[0].ExitCode = 1 },
-		"passing absent test":           func(report *ChaosReport) { report.Runs[0].ExactRun = false },
-		"passing absent qualification":  func(report *ChaosReport) { report.Runs[0].QualificationExact = false },
-		"passing invalid qualification": func(report *ChaosReport) { report.Runs[0].Qualification.WaiterWaves = 0 },
-		"reserved metadata": func(report *ChaosReport) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*ChaosReport)
+	}{
+		{"missing timeout", func(report *ChaosReport) { report.TimeoutNS = 0 }},
+		{"wrong ordinal", func(report *ChaosReport) { report.Runs[0].Ordinal = 2 }},
+		{"passing timeout", func(report *ChaosReport) { report.Runs[0].TimedOut = true }},
+		{"passing nonzero", func(report *ChaosReport) { report.Runs[0].ExitCode = 1 }},
+		{"passing absent test", func(report *ChaosReport) { report.Runs[0].ExactRun = false }},
+		{"passing absent qualification", func(report *ChaosReport) { report.Runs[0].QualificationExact = false }},
+		{"passing invalid qualification", func(report *ChaosReport) { report.Runs[0].Qualification.WaiterWaves = 0 }},
+		{"reserved metadata", func(report *ChaosReport) {
 			report.Metadata = []Metadata{{Key: []byte("fault_harness"), Value: []byte("in-process")}}
-		},
+		}},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			report := base
 			report.Runs = append([]ChaosRun(nil), base.Runs...)
-			mutate(&report)
+			tc.mutate(&report)
 			if err := WriteChaosTSV(&bytes.Buffer{}, report); !errors.Is(err, ErrInvalidReport) {
 				t.Fatalf("error=%v", err)
 			}

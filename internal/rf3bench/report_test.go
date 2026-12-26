@@ -48,19 +48,22 @@ func TestReportRejectsNoncanonicalAndRegressingEvidence(t *testing.T) {
 	base := Report{Config: Config{Clients: 1, Operations: 1, ElapsedNS: 1, Workload: WorkloadRead},
 		Samples: []Sample{{Ordinal: 1, ClientSequence: 1, LatencyNS: 1,
 			Operation: OperationRead, Applied: 1, Commit: 1}}}
-	for name, mutate := range map[string]func(*Report){
-		"sample ordinal": func(report *Report) { report.Samples[0].Ordinal = 2 },
-		"metadata order": func(report *Report) { report.Metadata = []Metadata{{Key: []byte("z")}, {Key: []byte("a")}} },
-		"counter regression": func(report *Report) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Report)
+	}{
+		{"sample ordinal", func(report *Report) { report.Samples[0].Ordinal = 2 }},
+		{"metadata order", func(report *Report) { report.Metadata = []Metadata{{Key: []byte("z")}, {Key: []byte("a")}} }},
+		{"counter regression", func(report *Report) {
 			report.Counters = []Counter{{Scope: []byte("storage"), Name: []byte("bytes"), Before: 2, After: 1}}
-		},
-		"control byte":      func(report *Report) { report.Metadata = []Metadata{{Key: []byte("host"), Value: []byte("bad\nvalue")}} },
-		"reserved metadata": func(report *Report) { report.Metadata = []Metadata{{Key: []byte("topology"), Value: []byte("other")}} },
+		}},
+		{"control byte", func(report *Report) { report.Metadata = []Metadata{{Key: []byte("host"), Value: []byte("bad\nvalue")}} }},
+		{"reserved metadata", func(report *Report) { report.Metadata = []Metadata{{Key: []byte("topology"), Value: []byte("other")}} }},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			report := base
 			report.Samples = append([]Sample(nil), base.Samples...)
-			mutate(&report)
+			tc.mutate(&report)
 			if err := WriteTSV(&bytes.Buffer{}, report); !errors.Is(err, ErrInvalidReport) {
 				t.Fatalf("error=%v", err)
 			}

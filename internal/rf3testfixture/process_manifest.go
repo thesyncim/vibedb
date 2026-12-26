@@ -96,19 +96,10 @@ type PreparedEmptyNode struct {
 }
 
 type emptyNodePreparationManifest struct {
-	Root     string               `json:"root"`
-	NodeLog  emptyNodeLogManifest `json:"node_log"`
-	Services emptyNodeServices    `json:"services"`
-	Groups   []struct{}           `json:"groups"`
-}
-
-type emptyNodeLogManifest struct {
-	Format          uint16                     `json:"format"`
-	Path            string                     `json:"path"`
-	KeyID           string                     `json:"key_id"`
-	WrappedKey      string                     `json:"wrapped_key,omitempty"`
-	KeyMaterialPath string                     `json:"key_material_path"`
-	Options         raftstore.NodeStoreOptions `json:"options"`
+	Root     string                 `json:"root"`
+	NodeLog  ProcessNodeLogManifest `json:"node_log"`
+	Services emptyNodeServices      `json:"services"`
+	Groups   []struct{}             `json:"groups"`
 }
 
 type emptyNodeServices struct {
@@ -207,35 +198,33 @@ func EmptyNodePreparationManifest(options EmptyNodeOptions, keyMaterialPath stri
 		SplitControl: emptyNodeSplitControl{JournalPath: filepath.Join(root, "split-control.journal"),
 			MaxRecords: 4096, MaxFileBytes: 64 << 20, Grants: grants, MaxOperations: 8},
 	}
+	nodeStoreOpts := options.NodeStore
+	if nodeStoreOpts.MaxGroups == 0 {
+		nodeStoreOpts.MaxGroups = 64
+	}
 	manifest := emptyNodePreparationManifest{Root: root,
-		NodeLog: emptyNodeLogManifest{Format: 1, Path: filepath.Join(root, "node-log"), KeyID: options.Key.ID,
+		NodeLog: ProcessNodeLogManifest{Format: 1, Path: filepath.Join(root, "node-log"), KeyID: options.Key.ID,
 			WrappedKey: fmt.Sprintf("%x", options.Key.Wrapped), KeyMaterialPath: keyMaterialPath,
-			Options: func() raftstore.NodeStoreOptions {
-				result := options.NodeStore
-				if result.MaxGroups == 0 {
-					result.MaxGroups = 64
-				}
-				return result
-			}()},
+			Options: nodeStoreOpts},
 		Services: services, Groups: []struct{}{},
 	}
 	return vibejson.Marshal(&manifest)
 }
 
+func emptyNodeRateLimitFromConfig(limit migrationbudget.RateLimit) emptyNodeRateLimit {
+	return emptyNodeRateLimit{BytesPerSecond: limit.BytesPerSecond, BurstBytes: limit.BurstBytes}
+}
+
 func emptyNodeMigrationFromConfig(config migrationbudget.Config) emptyNodeMigration {
 	return emptyNodeMigration{
 		MaxActive:      config.MaxActive,
-		CPU:            emptyNodeRateLimit{BytesPerSecond: config.CPU.BytesPerSecond, BurstBytes: config.CPU.BurstBytes},
-		DiskRead:       emptyNodeRateLimit{BytesPerSecond: config.DiskRead.BytesPerSecond, BurstBytes: config.DiskRead.BurstBytes},
-		DiskWrite:      emptyNodeRateLimit{BytesPerSecond: config.DiskWrite.BytesPerSecond, BurstBytes: config.DiskWrite.BurstBytes},
-		NetworkSend:    emptyNodeRateLimit{BytesPerSecond: config.NetworkSend.BytesPerSecond, BurstBytes: config.NetworkSend.BurstBytes},
-		NetworkReceive: emptyNodeRateLimit{BytesPerSecond: config.NetworkReceive.BytesPerSecond, BurstBytes: config.NetworkReceive.BurstBytes},
+		CPU:            emptyNodeRateLimitFromConfig(config.CPU),
+		DiskRead:       emptyNodeRateLimitFromConfig(config.DiskRead),
+		DiskWrite:      emptyNodeRateLimitFromConfig(config.DiskWrite),
+		NetworkSend:    emptyNodeRateLimitFromConfig(config.NetworkSend),
+		NetworkReceive: emptyNodeRateLimitFromConfig(config.NetworkReceive),
 	}
 }
-
-// PrepareEmptyNode writes the exact canonical input and its local key source.
-// It does not invoke a binary; callers then run the real prepare-node-rf3 CLI
-// against PreparationPath and can start the resulting serve-rf3.vibejson.
 
 func validateEmptyNodeOptions(options EmptyNodeOptions, keyMaterialPath string) error {
 	if options.Root == "" || !filepath.IsAbs(options.Root) || filepath.Clean(options.Root) != options.Root || options.Root == string(filepath.Separator) ||
@@ -247,22 +236,12 @@ func validateEmptyNodeOptions(options EmptyNodeOptions, keyMaterialPath string) 
 	if len(options.GrantNodes) > 65536 {
 		return errors.New("rf3 process fixture: too many empty node grants")
 	}
-	if len(options.GatewaySeeds) == 0 || len(options.GatewaySeeds) > nodecontrol.MaxBootstrapGatewaySeeds {
+	if len(options.GatewaySeeds) == 0 {
 		return errors.New("rf3 process fixture: empty node requires bounded gateway seeds")
 	}
 	for _, seeds := range [][]nodecontrol.BootstrapGatewaySeed{options.GatewaySeeds, options.CanonicalSourceSeeds} {
-		if len(seeds) > nodecontrol.MaxBootstrapGatewaySeeds {
-			return errors.New("rf3 process fixture: empty node requires bounded gateway seeds")
-		}
-		seenSeeds := make(map[rafttransport.NodeID]struct{}, len(seeds))
-		for _, seed := range seeds {
-			if !seed.Valid() {
-				return errors.New("rf3 process fixture: invalid gateway seed")
-			}
-			if _, found := seenSeeds[seed.NodeID]; found {
-				return errors.New("rf3 process fixture: duplicate gateway seed")
-			}
-			seenSeeds[seed.NodeID] = struct{}{}
+		if err := validateBootstrapGatewaySeeds(seeds); err != nil {
+			return fmt.Errorf("rf3 process fixture: %w", err)
 		}
 	}
 	seen := make(map[rafttransport.NodeID]struct{}, len(options.GrantNodes))

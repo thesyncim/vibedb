@@ -113,13 +113,9 @@ func (report ChaosReport) Validate() error {
 }
 
 func reservedChaosMetadataKey(key []byte) bool {
-	for _, reserved := range [][]byte{
-		[]byte("durability"), []byte("fault_harness"), []byte("format"),
-		[]byte("replicas"), []byte("topology"),
-	} {
-		if bytes.Equal(key, reserved) {
-			return true
-		}
+	switch string(key) {
+	case "durability", "fault_harness", "format", "replicas", "topology":
+		return true
 	}
 	return false
 }
@@ -226,20 +222,7 @@ func WriteQualificationTSV(destination io.Writer, q Qualification) error {
 		row = append(row, strconv.FormatUint(value, 10))
 	}
 	fmtLine(row...)
-	encoded := []byte(out.String())
-	for len(encoded) != 0 {
-		written, err := destination.Write(encoded)
-		if written > 0 {
-			encoded = encoded[written:]
-		}
-		if err != nil {
-			return err
-		}
-		if written == 0 {
-			return io.ErrShortWrite
-		}
-	}
-	return nil
+	return writeAll(destination, []byte(out.String()))
 }
 
 // ParseQualificationTSV accepts only the exact canonical encoding.

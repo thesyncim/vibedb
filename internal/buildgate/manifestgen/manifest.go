@@ -32,35 +32,34 @@ func Derive(raw []byte, requestLedger [sha256.Size]byte) (wire, disk [16]byte, e
 	var lastDisk, lastWire []byte
 	wireTokens, diskTokens := 0, 0
 	seenWire := false
+	appendEntry := func(body []byte, domain string, last *[]byte, tokens *int, target *[][]byte) error {
+		if *last != nil && bytes.Compare(*last, body) >= 0 {
+			return errors.New("buildgate manifest: " + domain + " entries are not strictly ordered")
+		}
+		*last = body
+		*tokens += bytes.Count(body, []byte(requestLedgerToken))
+		*target = append(*target, bytes.ReplaceAll(body, []byte(requestLedgerToken), hex[:]))
+		return nil
+	}
 	for _, line := range lines {
 		if !canonicalLine(line) {
 			return wire, disk, errors.New("buildgate manifest: invalid line")
 		}
-		var body []byte
-		var target *[][]byte
-		if bytes.HasPrefix(line, []byte("disk ")) {
+		switch {
+		case bytes.HasPrefix(line, []byte("disk ")):
 			if seenWire {
 				return wire, disk, errors.New("buildgate manifest: disk entry follows wire block")
 			}
-			body, target = line[5:], &diskLines
-			if lastDisk != nil && bytes.Compare(lastDisk, body) >= 0 {
-				return wire, disk, errors.New("buildgate manifest: disk entries are not strictly ordered")
-			}
-			lastDisk = body
-			diskTokens += bytes.Count(body, []byte(requestLedgerToken))
-		} else if bytes.HasPrefix(line, []byte("wire ")) {
+			err = appendEntry(line[5:], "disk", &lastDisk, &diskTokens, &diskLines)
+		case bytes.HasPrefix(line, []byte("wire ")):
 			seenWire = true
-			body, target = line[5:], &wireLines
-			if lastWire != nil && bytes.Compare(lastWire, body) >= 0 {
-				return wire, disk, errors.New("buildgate manifest: wire entries are not strictly ordered")
-			}
-			lastWire = body
-			wireTokens += bytes.Count(body, []byte(requestLedgerToken))
-		} else {
+			err = appendEntry(line[5:], "wire", &lastWire, &wireTokens, &wireLines)
+		default:
 			return wire, disk, errors.New("buildgate manifest: unknown domain")
 		}
-		expanded := bytes.ReplaceAll(body, []byte(requestLedgerToken), hex[:])
-		*target = append(*target, expanded)
+		if err != nil {
+			return wire, disk, err
+		}
 	}
 	if len(wireLines) == 0 || len(diskLines) == 0 || wireTokens != 1 || diskTokens != 1 {
 		return wire, disk, errors.New("buildgate manifest: incomplete domain")

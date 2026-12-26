@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"runtime"
 	"slices"
@@ -531,11 +532,7 @@ func cloneRangeMap(src map[string]int) map[string]int {
 	if len(src) == 0 {
 		return nil
 	}
-	out := make(map[string]int, len(src))
-	for k, v := range src {
-		out[k] = v
-	}
-	return out
+	return maps.Clone(src)
 }
 
 // hasInvariantFailure reports an observed snapshot that violated an invariant.

@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -101,7 +102,8 @@ func WriteCredentials(
 		}
 		digest := sha256.Sum256(parsedLeaf.RawSubjectPublicKeyInfo)
 		pins[index] = CredentialPeerKey{NodeID: fmt.Sprintf("%x", node), KeyDigest: fmt.Sprintf("%x", digest)}
-		certificatePath := filepath.Join(root, "member-"+big.NewInt(int64(index+1)).String()+"-cert.pem")
+		label := strconv.Itoa(index + 1)
+		certificatePath := filepath.Join(root, "member-"+label+"-cert.pem")
 		certificatePEM := append(
 			pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
 			pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})...,
@@ -113,7 +115,7 @@ func WriteCredentials(
 		if err != nil {
 			return nil, "", err
 		}
-		keyPath := filepath.Join(root, "member-"+big.NewInt(int64(index+1)).String()+"-key.pem")
+		keyPath := filepath.Join(root, "member-"+label+"-key.pem")
 		if err := os.WriteFile(
 			keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600,
 		); err != nil {

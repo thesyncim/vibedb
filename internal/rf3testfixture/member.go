@@ -100,50 +100,44 @@ func prepareMember(options MemberOptions, coldSnapshot bool) (*PreparedMember, e
 	closeBoth := func(cause error) (*PreparedMember, error) {
 		return nil, errors.Join(cause, database.Close(), closeWAL())
 	}
+	execWithSession := func(query string, run func(*sqldriver.Prepared) error) error {
+		session, err := database.NewSession(context.Background())
+		if err != nil {
+			return err
+		}
+		statement, err := session.Prepare(context.Background(), query)
+		if err == nil {
+			err = run(statement)
+		}
+		if statement != nil {
+			err = errors.Join(err, statement.Close())
+		}
+		return errors.Join(err, session.Close())
+	}
 	for _, schema := range append([]string{options.CreateTable}, options.SchemaStatements...) {
 		if schema == "" {
 			return closeBoth(errors.New("rf3 test fixture: empty schema statement"))
 		}
-		session, sessionErr := database.NewSession(context.Background())
-		if sessionErr != nil {
-			return closeBoth(sessionErr)
-		}
-		statement, statementErr := session.Prepare(context.Background(), schema)
-		if statementErr == nil {
-			_, statementErr = statement.Exec(context.Background(), nil)
-		}
-		if statement != nil {
-			statementErr = errors.Join(statementErr, statement.Close())
-		}
-		statementErr = errors.Join(statementErr, session.Close())
-		if statementErr != nil {
-			return closeBoth(statementErr)
+		if err := execWithSession(schema, func(statement *sqldriver.Prepared) error {
+			_, execErr := statement.Exec(context.Background(), nil)
+			return execErr
+		}); err != nil {
+			return closeBoth(err)
 		}
 	}
 	if len(options.SeedDocuments) != 0 {
-		session, err := database.NewSession(context.Background())
-		if err != nil {
-			return closeBoth(err)
-		}
-		statement, prepareErr := session.Prepare(context.Background(),
-			"INSERT INTO "+options.Table+" VALUES (?)")
-		if prepareErr == nil {
+		if err := execWithSession("INSERT INTO "+options.Table+" VALUES (?)", func(statement *sqldriver.Prepared) error {
 			for _, document := range options.SeedDocuments {
 				if len(document) == 0 {
-					prepareErr = errors.New("rf3 test fixture: empty seed document")
-					break
+					return errors.New("rf3 test fixture: empty seed document")
 				}
-				if _, prepareErr = statement.Exec(context.Background(), []any{document}); prepareErr != nil {
-					break
+				if _, execErr := statement.Exec(context.Background(), []any{document}); execErr != nil {
+					return execErr
 				}
 			}
-		}
-		if statement != nil {
-			prepareErr = errors.Join(prepareErr, statement.Close())
-		}
-		prepareErr = errors.Join(prepareErr, session.Close())
-		if prepareErr != nil {
-			return closeBoth(prepareErr)
+			return nil
+		}); err != nil {
+			return closeBoth(err)
 		}
 	}
 	var base sqldriver.ReplicatedShardStoreIdentity
