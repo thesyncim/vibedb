@@ -108,8 +108,8 @@ type tinSnapshotBuild struct {
 	// baseKeyToOrdinal, leafRefs, and baseBucketKeys are immutable base maps
 	// shared read-only (COW) across derived generations; their delta* overlays
 	// hold sparse O(delta) per-derivation modifications and tombstones.
-	baseKeyToOrdinal  map[string]uint64
-	deltaKeyToOrdinal map[string]uint64
+	baseKeyToOrdinal  *bytemap.Table[uint64]
+	deltaKeyToOrdinal *bytemap.Table[uint64]
 	leafRefs          map[storeio.BucketID]storeio.PageRef
 	deltaLeafRefs     map[storeio.BucketID]tinLeafRefDelta
 	leafRefCount      int
@@ -130,24 +130,33 @@ type tinSnapshotBuild struct {
 	base *tinBaseFile
 }
 
-func (b *tinSnapshotBuild) ordinalOf(key []byte) (uint64, bool) {
-	return b.ordinalOfString(byteview.String(key))
+func tinTableLen(tbl *bytemap.Table[uint64]) int {
+	if tbl == nil {
+		return 0
+	}
+	return tbl.Len()
 }
 
-func (b *tinSnapshotBuild) ordinalOfString(k string) (uint64, bool) {
+func (b *tinSnapshotBuild) ordinalOf(key []byte) (uint64, bool) {
 	if b == nil {
 		return 0, false
 	}
 	if b.deltaKeyToOrdinal != nil {
-		if ord, ok := b.deltaKeyToOrdinal[k]; ok {
+		if ord, ok := b.deltaKeyToOrdinal.Get(key); ok {
 			if ord == tinOrdinalDeleted {
 				return 0, false
 			}
 			return ord, true
 		}
 	}
-	ord, ok := b.baseKeyToOrdinal[k]
-	return ord, ok
+	if b.baseKeyToOrdinal == nil {
+		return 0, false
+	}
+	return b.baseKeyToOrdinal.Get(key)
+}
+
+func (b *tinSnapshotBuild) ordinalOfString(k string) (uint64, bool) {
+	return b.ordinalOf([]byte(k))
 }
 
 func (b *tinSnapshotBuild) bucketKeysAt(bucket storeio.BucketID) [][]byte {
@@ -860,8 +869,16 @@ func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, er
 	}
 	// The slot map joins the leaf walk against the indexed keys and only
 	// publishes when the join proves itself exact.
-	build.slots, build.baseKeyToOrdinal, build.leafRefs, build.baseBucketKeys =
+	var baseKeyMap map[string]uint64
+	build.slots, baseKeyMap, build.leafRefs, build.baseBucketKeys =
 		joinTinSlotsWithLeaves(build.keys, snap)
+	if baseKeyMap != nil {
+		tbl := bytemap.NewTable[uint64](len(build.keys))
+		for o, key := range build.keys {
+			tbl.Put(key, uint64(o))
+		}
+		build.baseKeyToOrdinal = tbl
+	}
 	build.leafRefCount = len(build.leafRefs)
 	build.liveRows = len(build.keys)
 	return build, nil
@@ -1144,8 +1161,8 @@ type tinOrdinalTable struct {
 	slotOverridesShared bool
 	slotAppended        []TinSlotHit
 	slotAppendedShared  bool
-	baseKeyToOrdinal    map[string]uint64
-	deltaKeyToOrdinal   map[string]uint64
+	baseKeyToOrdinal    *bytemap.Table[uint64]
+	deltaKeyToOrdinal   *bytemap.Table[uint64]
 	deltaKeyToOrdShared bool
 	baseLeafRefs        map[storeio.BucketID]storeio.PageRef
 	deltaLeafRefs       map[storeio.BucketID]tinLeafRefDelta
@@ -1165,7 +1182,7 @@ func copyTinOrdinals(base *tinSnapshotBuild) *tinOrdinalTable {
 	t := &tinOrdinalTable{
 		liveRows: base.liveRows,
 	}
-	flattenOrdinals := len(base.deltaKeyToOrdinal) > len(base.baseKeyToOrdinal)/2+1024 ||
+	flattenOrdinals := tinTableLen(base.deltaKeyToOrdinal) > tinTableLen(base.baseKeyToOrdinal)/2+1024 ||
 		len(base.keyAppended) > len(base.keys)/2+1024 ||
 		len(base.keyOverrides) > len(base.keys)/2+1024 ||
 		len(base.slots.overrides) > len(base.slots.slots)/2+1024
@@ -1182,18 +1199,18 @@ func copyTinOrdinals(base *tinSnapshotBuild) *tinOrdinalTable {
 		t.slotAppendedShared = len(base.slots.appended) > 0
 		t.baseKeyToOrdinal = base.baseKeyToOrdinal
 		t.deltaKeyToOrdinal = base.deltaKeyToOrdinal
-		t.deltaKeyToOrdShared = len(base.deltaKeyToOrdinal) > 0
+		t.deltaKeyToOrdShared = tinTableLen(base.deltaKeyToOrdinal) > 0
 	} else {
 		flatKeys := base.flattenKeys()
 		t.baseKeys = flatKeys
 		t.baseSlots = base.slots.flatten()
-		if len(base.deltaKeyToOrdinal) == 0 {
+		if tinTableLen(base.deltaKeyToOrdinal) == 0 {
 			t.baseKeyToOrdinal = base.baseKeyToOrdinal
 		} else {
-			flatKeyToOrd := make(map[string]uint64, base.liveRows)
+			flatKeyToOrd := bytemap.NewTable[uint64](base.liveRows)
 			for o, k := range flatKeys {
 				if k != nil {
-					flatKeyToOrd[byteview.String(k)] = uint64(o)
+					flatKeyToOrd.Put(k, uint64(o))
 				}
 			}
 			t.baseKeyToOrdinal = flatKeyToOrd
@@ -1253,17 +1270,19 @@ func (t *tinOrdinalTable) slotAt(ord uint64) (TinSlotHit, bool) {
 	return t.slotAppended[idx], true
 }
 
-func (t *tinOrdinalTable) ordinalOf(ks string) (uint64, bool) {
+func (t *tinOrdinalTable) ordinalOf(key []byte) (uint64, bool) {
 	if t.deltaKeyToOrdinal != nil {
-		if ord, ok := t.deltaKeyToOrdinal[ks]; ok {
+		if ord, ok := t.deltaKeyToOrdinal.Get(key); ok {
 			if ord == tinOrdinalDeleted {
 				return 0, false
 			}
 			return ord, true
 		}
 	}
-	ord, ok := t.baseKeyToOrdinal[ks]
-	return ord, ok
+	if t.baseKeyToOrdinal == nil {
+		return 0, false
+	}
+	return t.baseKeyToOrdinal.Get(key)
 }
 
 func (t *tinOrdinalTable) unshareKeyOverrides(extra int) {
@@ -1314,9 +1333,12 @@ func (t *tinOrdinalTable) unshareDeltaKeyToOrdinal(extra int) {
 	if !t.deltaKeyToOrdShared && t.deltaKeyToOrdinal != nil {
 		return
 	}
-	cp := make(map[string]uint64, len(t.deltaKeyToOrdinal)+extra)
-	for k, ord := range t.deltaKeyToOrdinal {
-		cp[k] = ord
+	cp := bytemap.NewTable[uint64](tinTableLen(t.deltaKeyToOrdinal) + extra)
+	if t.deltaKeyToOrdinal != nil {
+		t.deltaKeyToOrdinal.Iterate(func(key []byte, ord uint64) bool {
+			cp.Put(key, ord)
+			return true
+		})
 	}
 	t.deltaKeyToOrdinal = cp
 	t.deltaKeyToOrdShared = false
@@ -1346,21 +1368,21 @@ func (t *tinOrdinalTable) unshareDeltaBucketKeys(extra int) {
 	t.deltaBucketShared = false
 }
 
-func (t *tinOrdinalTable) deleteOrdinal(ks string) {
-	if _, inBase := t.baseKeyToOrdinal[ks]; inBase {
+func (t *tinOrdinalTable) deleteOrdinal(key []byte) {
+	if t.baseKeyToOrdinal != nil && t.baseKeyToOrdinal.Has(key) {
 		t.unshareDeltaKeyToOrdinal(1)
-		t.deltaKeyToOrdinal[ks] = tinOrdinalDeleted
+		t.deltaKeyToOrdinal.Put(key, tinOrdinalDeleted)
 		return
 	}
-	if _, inDelta := t.deltaKeyToOrdinal[ks]; inDelta {
+	if t.deltaKeyToOrdinal != nil && t.deltaKeyToOrdinal.Has(key) {
 		t.unshareDeltaKeyToOrdinal(0)
-		delete(t.deltaKeyToOrdinal, ks)
+		t.deltaKeyToOrdinal.Delete(key)
 	}
 }
 
-func (t *tinOrdinalTable) setOrdinal(ks string, ord uint64) {
+func (t *tinOrdinalTable) setOrdinal(key []byte, ord uint64) {
 	t.unshareDeltaKeyToOrdinal(1)
-	t.deltaKeyToOrdinal[ks] = ord
+	t.deltaKeyToOrdinal.Put(key, ord)
 }
 
 func (t *tinOrdinalTable) finalize() {
@@ -1370,7 +1392,8 @@ func (t *tinOrdinalTable) finalize() {
 	if !t.slotOverridesShared && len(t.slotOverrides) == 0 {
 		t.slotOverrides = nil
 	}
-	if !t.deltaKeyToOrdShared && len(t.deltaKeyToOrdinal) == 0 {
+	if !t.deltaKeyToOrdShared && t.deltaKeyToOrdinal != nil && t.deltaKeyToOrdinal.Len() == 0 {
+		_ = t.deltaKeyToOrdinal.Close()
 		t.deltaKeyToOrdinal = nil
 	}
 	if !t.deltaLeafRefsShared && len(t.deltaLeafRefs) == 0 {
@@ -1414,12 +1437,11 @@ func (t *tinOrdinalTable) applyKeys(
 		if diff.newKeySet != nil && diff.newKeySet.Has(k) {
 			return
 		}
-		ks := byteview.String(k)
-		ord, ok := t.ordinalOf(ks)
+		ord, ok := t.ordinalOf(k)
 		if !ok {
 			return
 		}
-		t.deleteOrdinal(ks)
+		t.deleteOrdinal(k)
 		if ord < baseLen {
 			t.unshareKeyOverrides(1)
 			t.keyOverrides[ord] = nil
@@ -1465,15 +1487,14 @@ func (t *tinOrdinalTable) applyKeys(
 	}
 	for i := range diff.updatedRows {
 		row := &diff.updatedRows[i]
-		ks := byteview.String(row.key)
-		ord, existed := t.ordinalOf(ks)
+		ord, existed := t.ordinalOf(row.key)
 		if !existed {
 			ord = uint64(t.numOrdinals())
 			t.unshareKeyAppended(1)
 			t.keyAppended = append(t.keyAppended, row.key)
 			t.unshareSlotAppended(1)
 			t.slotAppended = append(t.slotAppended, row.slot)
-			t.setOrdinal(ks, ord)
+			t.setOrdinal(row.key, ord)
 			t.liveRows++
 		} else if curSlot, _ := t.slotAt(ord); curSlot != row.slot {
 			if ord < baseLen {

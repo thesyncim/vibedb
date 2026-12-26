@@ -10,10 +10,10 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tin"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Background compaction of layered tin builds.
@@ -212,7 +212,7 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 			if len(build.slots.overrides) > 0 || len(build.slots.appended) > 0 {
 				est += int64(nOrds) * 8
 			}
-			if len(build.deltaKeyToOrdinal) > 0 {
+			if tinTableLen(build.deltaKeyToOrdinal) > 0 {
 				est += int64(build.liveRows) * 32
 			}
 		}
@@ -245,14 +245,23 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 	var (
 		ordKeys     [][]byte
 		ordSlots    []TinSlotHit
-		ordKeyToOrd map[string]uint64
+		ordKeyToOrd *bytemap.Table[uint64]
 		remap       []uint64
 	)
+	fail = func(err error) error {
+		if ordKeyToOrd != nil && ordKeyToOrd != build.baseKeyToOrdinal {
+			_ = ordKeyToOrd.Close()
+			ordKeyToOrd = nil
+		}
+		_ = f.Close()
+		_ = os.Remove(name)
+		return err
+	}
 	if len(build.layers) > 0 && nOrds != build.liveRows {
 		remap = make([]uint64, nOrds)
 		ordKeys = make([][]byte, 0, build.liveRows)
 		ordSlots = make([]TinSlotHit, 0, build.liveRows)
-		ordKeyToOrd = make(map[string]uint64, build.liveRows)
+		ordKeyToOrd = bytemap.NewTable[uint64](build.liveRows)
 		for o := 0; o < nOrds; o++ {
 			k := build.keyAt(uint64(o))
 			if k == nil {
@@ -260,7 +269,7 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 			}
 			rank := uint64(len(ordKeys))
 			remap[o] = rank
-			ordKeyToOrd[byteview.String(k)] = rank
+			ordKeyToOrd.Put(k, rank)
 			ordKeys = append(ordKeys, k)
 			slot, _ := build.slots.slotAt(uint64(o))
 			ordSlots = append(ordSlots, slot)
@@ -268,13 +277,13 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 	} else {
 		ordKeys = build.flattenKeys()
 		ordSlots = build.slots.flatten()
-		if len(build.deltaKeyToOrdinal) == 0 {
+		if tinTableLen(build.deltaKeyToOrdinal) == 0 {
 			ordKeyToOrd = build.baseKeyToOrdinal
 		} else {
-			ordKeyToOrd = make(map[string]uint64, build.liveRows)
+			ordKeyToOrd = bytemap.NewTable[uint64](build.liveRows)
 			for o, k := range ordKeys {
 				if k != nil {
-					ordKeyToOrd[byteview.String(k)] = uint64(o)
+					ordKeyToOrd.Put(k, uint64(o))
 				}
 			}
 		}

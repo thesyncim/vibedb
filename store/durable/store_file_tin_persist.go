@@ -13,10 +13,10 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tin"
 	vibejson "github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Durable streaming sidecar persistence for Tin full-text builds ("vdbT").
@@ -497,7 +497,12 @@ func openTinSnapshotBuildWithOptions(
 	if err != nil {
 		return nil, nil, err
 	}
+	var keyToOrdinal *bytemap.Table[uint64]
 	closeOnErr := func(e error) (*tinSnapshotBuild, *os.File, error) {
+		if keyToOrdinal != nil {
+			_ = keyToOrdinal.Close()
+			keyToOrdinal = nil
+		}
 		_ = f.Close()
 		return nil, nil, e
 	}
@@ -607,7 +612,7 @@ func openTinSnapshotBuildWithOptions(
 	keyOff := 0
 	keys := make([][]byte, nKeys)
 	slots := make([]TinSlotHit, nKeys)
-	keyToOrdinal := make(map[string]uint64, liveRows)
+	keyToOrdinal = bytemap.NewTable[uint64](liveRows)
 	liveCount := 0
 	for i := 0; i < nKeys; i++ {
 		present := r.byte()
@@ -629,7 +634,7 @@ func openTinSnapshotBuildWithOptions(
 		keyOff += kLen
 		keys[i] = k
 		slots[i] = TinSlotHit{Chunk: chunk, Bit: bit}
-		keyToOrdinal[byteview.String(k)] = uint64(i)
+		keyToOrdinal.Put(k, uint64(i))
 		liveCount++
 	}
 	if liveCount != liveRows {

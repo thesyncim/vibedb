@@ -1338,45 +1338,121 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 
 	noOverlay := epoch.termRecordCount.Load() == 0 && epoch.tileRecordCount.Load() == 0
 	if noOverlay {
-		// Post-fold fast path: the resident leaf iterator already hands back
-		// every matching term's decoded posting match in ascending key order,
-		// so we stream masks directly without per-term SipHash or re-probing
-		// the leaf router. Concurrent overlay publications strictly carry
-		// gen > atGen and remain invisible to this snapshot.
+		// Post-fold fast path: visit masks directly across [startIdx, endIdx)
+		// without reconstructing interior keys or copying the 460-byte
+		// IndexTermLeafAggregateIterator per term. Concurrent overlay
+		// publications strictly carry gen > atGen and remain invisible here.
+		fallbackAt := -1
 		for at := start; at < len(resident.leaves); at++ {
 			leaf := &resident.leaves[at]
 			if len(upper) != 0 && bytes.Compare(leaf.firstKey, upper) >= 0 {
 				break
 			}
-			iterator := leaf.view.Range(lower, upper)
-			leafHit := false
-			firstInLeaf := true
-			var lastInLeaf []byte
-			for {
-				key, match, next := iterator.Next()
-				if !next {
+			if !useBitset {
+				fallbackAt = at
+				break
+			}
+			startIdx, endIdx := leaf.view.RangeBounds(lower, upper)
+			if endIdx <= startIdx {
+				continue
+			}
+			prevTerms := terms
+			newTerms := endIdx - startIdx
+			if startIdx == 0 && len(last) != 0 && bytes.Equal(last, leaf.firstKey) {
+				newTerms--
+			}
+			if newTerms > primaryExactRangeMaxTerms-terms {
+				workspace.rangeProbe = probe
+				workspace.rangeAcc = acc
+				workspace.rangeMerge = merge
+				workspace.rangeLast = last
+				workspace.lastProbe = IndexProbeStats{}
+				releaseBS()
+				return dst, false, nil
+			}
+			terms += newTerms
+			var (
+				corrupt    bool
+				workLimit  bool
+				bitsetFull bool
+			)
+			leaf.view.VisitRangeMasks(startIdx, endIdx, func(tileID uint32, chunk uint8, bits uint64) bool {
+				if chunk != 0 || bits == 0 || bits&^epoch.live.word(tileID) != 0 {
+					corrupt = true
+					return false
+				}
+				if mergeWork >= primaryExactRangeMaxMaskMergeWork {
+					workLimit = true
+					return false
+				}
+				mergeWork++
+				if !bs.add(tileID, bits) {
+					bitsetFull = true
+					return false
+				}
+				return true
+			})
+			if corrupt {
+				releaseBS()
+				return dst, false, storeio.ErrPrimaryExactIndexCorrupt
+			}
+			if workLimit {
+				workspace.rangeProbe = probe
+				workspace.rangeAcc = acc
+				workspace.rangeMerge = merge
+				workspace.rangeLast = last
+				workspace.lastProbe = IndexProbeStats{}
+				releaseBS()
+				return dst, false, nil
+			}
+			if bitsetFull {
+				terms = prevTerms
+				flushBitset()
+				fallbackAt = at
+				break
+			}
+			// Only reconstruct the leaf's trailing key when another leaf in
+			// range could repeat it (spanned giant term split across leaves).
+			if at+1 < len(resident.leaves) &&
+				(len(upper) == 0 || bytes.Compare(resident.leaves[at+1].firstKey, upper) < 0) {
+				last, _ = leaf.view.AppendKeyAt(endIdx-1, last[:0])
+			} else {
+				last = last[:0]
+			}
+			postingPages++
+		}
+		if fallbackAt >= 0 {
+			for at := fallbackAt; at < len(resident.leaves); at++ {
+				leaf := &resident.leaves[at]
+				if len(upper) != 0 && bytes.Compare(leaf.firstKey, upper) >= 0 {
 					break
 				}
-				leafHit = true
-				lastInLeaf = key
-				// Within one resident leaf, Range yields strictly distinct
-				// ascending keys; only the first key of a subsequent leaf can
-				// repeat the previous leaf's trailing split key.
-				if !firstInLeaf || !bytes.Equal(last, key) {
-					if terms == primaryExactRangeMaxTerms {
-						workspace.rangeProbe = probe
-						workspace.rangeAcc = acc
-						workspace.rangeMerge = merge
-						workspace.rangeLast = last
-						workspace.lastProbe = IndexProbeStats{}
-						releaseBS()
-						return dst, false, nil
+				iterator := leaf.view.Range(lower, upper)
+				leafHit := false
+				firstInLeaf := true
+				var lastInLeaf []byte
+				for {
+					key, match, next := iterator.Next()
+					if !next {
+						break
 					}
-					terms++
-				}
-				firstInLeaf = false
-				maskIt := match.MaskIterator()
-				if useBitset {
+					leafHit = true
+					lastInLeaf = key
+					if !firstInLeaf || !bytes.Equal(last, key) {
+						if terms == primaryExactRangeMaxTerms {
+							workspace.rangeProbe = probe
+							workspace.rangeAcc = acc
+							workspace.rangeMerge = merge
+							workspace.rangeLast = last
+							workspace.lastProbe = IndexProbeStats{}
+							releaseBS()
+							return dst, false, nil
+						}
+						terms++
+					}
+					firstInLeaf = false
+					maskIt := match.MaskIterator()
+					probe = probe[:0]
 					for {
 						tileID, mask, ok := maskIt.Next()
 						if !ok {
@@ -1387,88 +1463,33 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 							releaseBS()
 							return dst, false, storeio.ErrPrimaryExactIndexCorrupt
 						}
-						if mergeWork >= primaryExactRangeMaxMaskMergeWork {
-							workspace.rangeProbe = probe
-							workspace.rangeAcc = acc
-							workspace.rangeMerge = merge
-							workspace.rangeLast = last
-							workspace.lastProbe = IndexProbeStats{}
-							releaseBS()
-							return dst, false, nil
-						}
-						mergeWork++
-						if !bs.add(tileID, mask.Bits) {
-							flushBitset()
-							probe = append(probe[:0], store.Mask{Chunk: tileID, Bits: mask.Bits})
-							for {
-								tid2, m2, ok2 := maskIt.Next()
-								if !ok2 {
-									break
-								}
-								if m2.Chunk != 0 || m2.Bits == 0 ||
-									m2.Bits&^epoch.live.word(tid2) != 0 {
-									releaseBS()
-									return dst, false, storeio.ErrPrimaryExactIndexCorrupt
-								}
-								probe = append(probe, store.Mask{Chunk: tid2, Bits: m2.Bits})
-							}
-							remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
-							if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
-								workspace.rangeProbe = probe
-								workspace.rangeAcc = acc
-								workspace.rangeMerge = merge
-								workspace.rangeLast = last
-								workspace.lastProbe = IndexProbeStats{}
-								return dst, false, nil
-							}
-							mergeWork += len(acc) + len(probe)
-							if len(acc) == 0 {
-								acc, probe = probe, acc[:0]
-							} else {
-								merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
-								acc, merge = merge, acc[:0]
-							}
-							break
-						}
+						probe = append(probe, store.Mask{Chunk: tileID, Bits: mask.Bits})
 					}
-					continue
-				}
-				probe = probe[:0]
-				for {
-					tileID, mask, ok := maskIt.Next()
-					if !ok {
-						break
+					if len(probe) == 0 {
+						continue
 					}
-					if mask.Chunk != 0 || mask.Bits == 0 ||
-						mask.Bits&^epoch.live.word(tileID) != 0 {
+					remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
+					if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
+						workspace.rangeProbe = probe
+						workspace.rangeAcc = acc
+						workspace.rangeMerge = merge
+						workspace.rangeLast = last
+						workspace.lastProbe = IndexProbeStats{}
 						releaseBS()
-						return dst, false, storeio.ErrPrimaryExactIndexCorrupt
+						return dst, false, nil
 					}
-					probe = append(probe, store.Mask{Chunk: tileID, Bits: mask.Bits})
+					mergeWork += len(acc) + len(probe)
+					if len(acc) == 0 {
+						acc, probe = probe, acc[:0]
+					} else {
+						merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
+						acc, merge = merge, acc[:0]
+					}
 				}
-				if len(probe) == 0 {
-					continue
+				if leafHit {
+					last = append(last[:0], lastInLeaf...)
+					postingPages++
 				}
-				remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
-				if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
-					workspace.rangeProbe = probe
-					workspace.rangeAcc = acc
-					workspace.rangeMerge = merge
-					workspace.rangeLast = last
-					workspace.lastProbe = IndexProbeStats{}
-					return dst, false, nil
-				}
-				mergeWork += len(acc) + len(probe)
-				if len(acc) == 0 {
-					acc, probe = probe, acc[:0]
-				} else {
-					merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
-					acc, merge = merge, acc[:0]
-				}
-			}
-			if leafHit {
-				last = append(last[:0], lastInLeaf...)
-				postingPages++
 			}
 		}
 	} else {
@@ -2342,10 +2363,11 @@ func (c *Table) encodePrimaryExactLeavesWords(
 	admitLookup := table.admitLookup(&admitTile)
 	liveLookup := table.lookup
 	var leaves []primaryExactLeaf
+	var builder storeio.IndexTermLeafBuilder
 	err = storeio.CutIndexTermLeaves(
 		ordered, budget,
 		func(leafTerms []storeio.IndexTermLeafTerm, piece bool) error {
-			encoded, encErr := storeio.AppendIndexTermLeaf(
+			encoded, encErr := builder.Append(
 				nil, c.storeID, leafTerms,
 			)
 			if encErr != nil {
@@ -2388,10 +2410,11 @@ func (c *Table) encodePrimaryExactLeaves(
 	}
 	budget := storeio.IndexTermLeafPackCutBudget(uint32(c.options.MaxPageSize))
 	var leaves []primaryExactLeaf
+	var builder storeio.IndexTermLeafBuilder
 	err = storeio.CutIndexTermLeaves(
 		ordered, budget,
 		func(leafTerms []storeio.IndexTermLeafTerm, piece bool) error {
-			encoded, encErr := storeio.AppendIndexTermLeaf(
+			encoded, encErr := builder.Append(
 				nil, c.storeID, leafTerms,
 			)
 			if encErr != nil {
@@ -2878,6 +2901,7 @@ func buildPrimaryExactIndexes(
 	budget := storeio.IndexTermLeafPackCutBudget(maxPageSize)
 	rootEntries := make([]storeio.PrimaryExactRootEntry, len(indexes))
 	var catalogPages []storeio.PageRef
+	var builder storeio.IndexTermLeafBuilder
 	for indexID := range indexes {
 		ordered, err := byIndex[indexID].buildTerms(sink.StoreIdentity())
 		if err != nil {
@@ -2896,7 +2920,7 @@ func buildPrimaryExactIndexes(
 		err = storeio.CutIndexTermLeaves(
 			ordered, budget,
 			func(leafTerms []storeio.IndexTermLeafTerm, piece bool) error {
-				encoded, encErr := storeio.AppendIndexTermLeaf(
+				encoded, encErr := builder.Append(
 					nil, sink.StoreIdentity(), leafTerms,
 				)
 				if encErr != nil {
